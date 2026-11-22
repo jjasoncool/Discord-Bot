@@ -20,9 +20,6 @@
         "cache_prompt": true
       },
       "model_load_options": {
-        "Gemma-4-26B-A4B-it-GGUF": {
-          "ctx_size": 12288
-        },
         "gemma-4-26B-A4B-it-qat-GGUF-UD-Q4_K_XL": {
           "ctx_size": 16384
         },
@@ -31,9 +28,6 @@
           "llamacpp_args": "-sm none -mg 0"
         },
         "Qwen3-14B-GGUF": {
-          "ctx_size": 32768
-        },
-        "Qwen3.6-35B-A3B-GGUF-UD-Q4_K_XL": {
           "ctx_size": 32768
         },
         "Qwen3.8-27B-GGUF-UD-Q4_K_XL": {
