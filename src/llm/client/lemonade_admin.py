@@ -15,6 +15,7 @@
   `kind` 是呼叫端那個請求的種類（embedding／llm／reranking），health 查不到類型時用它驗證。
 - `LemonadeAdmin.restart(model=, recipe=)`／`verify(model=, kind=)`／`backend(model)`：重開、最小請求驗證、health 裡那顆模型的那一筆。
 - `LemonadeAdmin.check(model)`：單獨驗一顆模型（照 health 或上次自癒記下的類型送最小請求），重新偵測測主模型以外的用。
+- `LemonadeAdmin.is_loaded(model)`：這顆模型是不是已經載入（只讀 health，不觸發載入）；查不到回 None。
 - `LemonadeAdmin.replaced_since_give_up()`：放棄中的模型裡，行程換掉的（群主重啟了 Lemonade 或手動重載）；回報一次就以新行程為準。
 - `LemonadeAdmin.unwrap(data)`：拆「200 OK 但內容是錯誤」的信封；downstream 卡死丟 `UpstreamWedge`，其他當 `LlmAPIError`。
 - `allow_heal(enabled)`：這個行程要不要自癒（預設不要）。
@@ -361,6 +362,16 @@ class LemonadeAdmin:
         """/api/v1/health 裡這顆模型的那一筆（pid、type…）；沒載入或查不到回 None。"""
         loaded = self._loaded_backends()
         return loaded.get(model) if loaded is not None else None
+
+    def is_loaded(self, model: str) -> Optional[bool]:
+        """這顆模型是不是已經載入、行程還活著；health 查不到回 None。只讀狀態，不會讓 Lemonade 去載入它。
+        名稱前面的 `user.`（自己登記的模型）有沒有寫都認：health 回的名稱不帶它。"""
+        loaded = self._loaded_backends()
+        if loaded is None:
+            return None
+        wanted = model.removeprefix("user.")
+        entry = next((e for name, e in loaded.items() if name.removeprefix("user.") == wanted), None)
+        return entry is not None and entry.get("backend_alive") is not False
 
     def replaced_since_give_up(self) -> list[str]:
         """放棄中的模型裡，行程已經換掉的（群主重啟了 Lemonade、手動重載，或模型被卸載了）。回報一次就以現在的行程為準，

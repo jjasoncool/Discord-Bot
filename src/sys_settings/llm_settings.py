@@ -240,6 +240,8 @@ class LLMRuntimeConfig(BaseModel):
     #: 重新排序（rerank）用的模型；None＝沒有，情報搜尋就不重排
     rerank_model: str | None = None
     moderation_model: str | None = None
+    #: 專門把圖上的字讀出來的模型（讀圖用）；None＝沒有，讀圖就由主模型自己看圖
+    ocr_model: str | None = None
     personality_model: str | None = None
     # 背景插話/傾聽用的小模型（功能二）；None 代表沿用主 model
     ambient_model: str | None = None

@@ -277,6 +277,14 @@ class LLMService:
         candidate = (runtime_config.ambient_model or "").strip()
         return candidate or None
 
+    def resolve_ocr_model(self) -> Optional[str]:
+        """專門讀圖上文字的模型名稱；沒設定回 None（讀圖就由主模型自己看）。"""
+        runtime_config = self._load_runtime_config_cached()
+        if runtime_config is None:
+            return None
+        candidate = (runtime_config.ocr_model or "").strip()
+        return candidate or None
+
     def resolve_request_think(self, override_think: Optional[bool] = None) -> bool:
         """這次請求要不要思考：呼叫端指定的優先，否則照設定檔頂層的 `think`（讀不到設定檔時 True）。
         各家怎麼寫由 `_build_chat_extra_body` 交給 `backend_admin.chat_style_for` 翻。"""
@@ -343,6 +351,14 @@ class LLMService:
         await asyncio.to_thread(admin.unload, model=target)
         logger.info("release_model: 已卸載 backend=%s model=%s", backend, target)
         return True
+
+    async def model_loaded(self, model: str) -> Optional[bool]:
+        """這顆模型現在是不是已經載在後端、能接請求。True／False；後端說不出來（沒有這種管理 API、狀態查不到）回 None，
+        怎麼看待由呼叫端決定。只查狀態、不會觸發載入：給「不想自己把模型叫起來」的呼叫端（讀圖的讀字模型）用。"""
+        check = getattr(self._client.admin, "is_loaded", None)
+        if check is None:
+            return None
+        return await asyncio.to_thread(check, model)
 
     def replaced_backends(self) -> list[str]:
         """自癒放棄中的模型裡，行程已經換掉的（群主重啟了後端、手動重載）：介面層拿來自動重新偵測。
