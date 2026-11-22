@@ -14,8 +14,11 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional
 
+from pathlib import Path
+
 from services.search.text import html_to_text
 from services.source_urls import bahamut_floor_url, official_article_url
+from sys_settings.paths import ARTICLES_DB, sqlite_readonly_uri
 
 
 @dataclass(frozen=True)
@@ -229,3 +232,19 @@ class BahamutSource(Source):
 
 #: 來源登記表。順序就是搜尋結果裡同分時的來源順序（官方在前）。
 SOURCES: dict[str, Source] = {s.key: s for s in (ArticleSource(), FacebookSource(), PttSource(), BahamutSource())}
+
+
+def split_doc_id(doc_id: Optional[str], sources: Optional[dict[str, Source]] = None) -> Optional[tuple[Source, str]]:
+    """「來源:編號」→（來源, 原生編號）；來源不認得或編號是空的回 None。文件編號怎麼拆只寫在這裡。"""
+    source_key, _, native_key = (doc_id or "").partition(":")
+    source = (SOURCES if sources is None else sources).get(source_key)
+    return (source, native_key) if source and native_key else None
+
+
+def open_scraper_db(path: Path = ARTICLES_DB) -> sqlite3.Connection:
+    """唯讀開 scraper 的資料庫，欄位用名字取（連線字串與理由在 `sys_settings.paths`）。檔案不在就丟 FileNotFoundError。"""
+    if not Path(path).exists():
+        raise FileNotFoundError(f"找不到 scraper 的資料庫：{path}")
+    con = sqlite3.connect(sqlite_readonly_uri(path), uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con

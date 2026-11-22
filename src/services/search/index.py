@@ -46,11 +46,10 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from llm.client.gpu_gate import GpuBusy
-from services.search.sources import SOURCES, Doc, Source
+from services.search.sources import SOURCES, Doc, Source, open_scraper_db, split_doc_id
 from services.search.text import bigram_tokens, normalize, normalizer_id
 from services.search.rerank import Reranker, best_passage
 from services.search.vectors import VectorSearcher
-from sys_settings.paths import sqlite_readonly_uri
 from sys_settings.search_settings import SEARCH_SETTINGS
 from sys_settings.time_settings import APP_TZ
 from utils.rank_fusion import fuse_rankings
@@ -254,11 +253,7 @@ class SearchIndex:
 
     def _open_source(self) -> sqlite3.Connection:
         """scraper 的資料庫只能唯讀開（連線字串與理由在 `sys_settings.paths`）。"""
-        if not self.articles_db_path.exists():
-            raise FileNotFoundError(f"找不到 scraper 的資料庫：{self.articles_db_path}")
-        con = sqlite3.connect(sqlite_readonly_uri(self.articles_db_path), uri=True, timeout=30)
-        con.row_factory = sqlite3.Row
-        return con
+        return open_scraper_db(self.articles_db_path)
 
     def _open_index(self) -> sqlite3.Connection:
         self.index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -656,10 +651,10 @@ class SearchIndex:
 
     def fetch(self, doc_id: str, page: int = 1) -> FetchedDoc:
         """直接從 scraper 的資料庫讀最新的全文（附推文、留言），不經過索引。"""
-        source_key, _, native_key = (doc_id or "").partition(":")
-        source = self.sources.get(source_key)
-        if not source or not native_key:
+        found = split_doc_id(doc_id, self.sources)
+        if not found:
             raise DocumentNotFound(f"沒有這份文件：{doc_id}（格式是「來源:編號」，來源有 {', '.join(self.sources)}）")
+        source, native_key = found
         with closing(self._open_source()) as src:
             loaded = source.load(src, native_key)
         if not loaded:
