@@ -7,6 +7,7 @@
   - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；圖不合格就什麼都不送、不叫模型；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做
+  - 讀文章裡的圖：開關開著才準備；讀全文交給它加工；有讀圖工具時多給工具輪數、工具交給工具輪；經過進回應紀錄
   - 這個頻道最近被刪的訊息（`deleted_and_edited.deleted_context` 查問的那個頻道、把問題交去判斷有沒有問到）照原樣交給模型；沒有就不帶
   - 取消：模型呼叫前已取消就不叫模型、不送回覆；生成途中取消就中斷、不送；不是使用者按的取消（底層連帶取消）
     回「這次沒有順利回答」而且不往外丟
@@ -118,12 +119,13 @@ NAME_MAP = ["【名字對照】", "- 乙#2222 也叫：小乙"]
 class _Harness:
     """把 /askai 流程周邊全換成假的，留下紀錄給測試看。"""
 
-    def __init__(self, *, web_mode="off", intel_mode="off", web_triggered=False, chat_mode="off"):
+    def __init__(self, *, web_mode="off", intel_mode="off", web_triggered=False, chat_mode="off", image_mode="off"):
         self.llm = _FakeLLM()
         self.cog = lc.LLMCommands.__new__(lc.LLMCommands)
         self.cog.bot = None
         self.cog.llm_service = self.llm
         self.cog._askai_worker_task = None
+        self.cog._document_images = None
         self.discord_kwargs = None
         self.rag_call = None
         self.web_calls = []
@@ -136,7 +138,8 @@ class _Harness:
         self.deleted = None          # 這個頻道最近被刪的訊息（deleted_context 的回傳）
         self.deleted_calls = []
         self.switch = SimpleNamespace(askai_web_search_mode=web_mode, askai_intel_search_mode=intel_mode,
-                                      askai_rerank_mode="off", askai_chat_search_mode=chat_mode)
+                                      askai_rerank_mode="off", askai_chat_search_mode=chat_mode,
+                                      askai_image_read_mode=image_mode)
         self.chat_tool_kwargs = None
         self.intent = SimpleNamespace(triggered=web_triggered, reason="r", trigger_keyword="天氣" if web_triggered else None,
                                       cleaned_query="台北 天氣" if web_triggered else None,
@@ -157,8 +160,8 @@ class _Harness:
         self.web_calls.append((query, kwargs))
         return self.web_outcome
 
-    async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=()):
-        self.intel_calls.append({"question": question, "enabled": enabled, "also": list(also)})
+    async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=(), after_fetch=None):
+        self.intel_calls.append({"question": question, "enabled": enabled, "also": list(also), "after_fetch": after_fetch})
         meta["connected"] = False
         return await generate(None)
 
@@ -367,6 +370,46 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(h.intel_calls[0]["also"]), 1, "網搜工具交給工具輪")
         self.assertEqual(h.history[0]["web_meta"]["calls"], [{"kind": "general", "query": "q"}])
         self.assertEqual(h.history[0]["intel_meta"]["connected"], False)
+
+    def _with_ocr(self, harness, ocr_model):
+        harness.ocr_asked = 0
+
+        async def available_ocr():
+            harness.ocr_asked += 1
+            return ocr_model
+        harness.cog._document_images = SimpleNamespace(reader=SimpleNamespace(available_ocr=available_ocr))
+        return harness
+
+    async def test_image_reading_needs_the_intel_tools(self):
+        """圖來自情報工具讀的文章：情報關著，讀圖開著也不準備（不去問讀字模型在不在）。"""
+        h = await self._with_ocr(self._harness(intel_mode="off", image_mode="on"), "讀字模型").run()
+        self.assertEqual(h.ocr_asked, 0)
+        self.assertIsNone(h.intel_calls[0]["after_fetch"])
+        self.assertNotIn("images", h.history[0]["intel_meta"])
+
+    async def test_image_reading_stays_out_when_its_switch_is_off(self):
+        h = await self._harness(intel_mode="on").run()
+        self.assertIsNone(h.intel_calls[0]["after_fetch"])
+        self.assertEqual(h.prompt["max_tool_rounds"], lc.INTEL_SETTINGS.max_tool_rounds)
+        self.assertNotIn("images", h.history[0]["intel_meta"])
+
+    async def test_with_the_ocr_model_the_fetch_gets_the_image_text_and_no_extra_round(self):
+        """讀字模型在：讀全文時直接附上圖上的字，沒有讀圖工具，工具輪數照舊。"""
+        h = await self._with_ocr(self._harness(intel_mode="on", image_mode="on"), "讀字模型").run()
+        session = h.intel_calls[0]["after_fetch"].__self__
+        self.assertEqual(session.ocr_model, "讀字模型")
+        self.assertEqual(h.intel_calls[0]["also"], [])
+        self.assertEqual(h.prompt["max_tool_rounds"], lc.INTEL_SETTINGS.max_tool_rounds)
+        self.assertEqual(h.history[0]["intel_meta"]["images"], {"ocr_model": "讀字模型", "calls": []})
+
+    async def test_without_the_ocr_model_the_read_tool_joins_the_tool_round(self):
+        """讀字模型不在：主模型的讀圖工具交給工具輪，多給一輪（搜尋、讀全文、讀圖）。"""
+        h = await self._with_ocr(self._harness(intel_mode="on", image_mode="on"), None).run()
+        session = h.intel_calls[0]["after_fetch"].__self__
+        self.assertEqual(h.intel_calls[0]["also"], [session.tools])
+        self.assertEqual(h.prompt["max_tool_rounds"],
+                         lc.INTEL_SETTINGS.max_tool_rounds + lc.IMAGE_SETTINGS.extra_tool_rounds)
+        self.assertIsNone(h.history[0]["intel_meta"]["images"]["ocr_model"])
 
     async def test_cancel_before_generation_skips_the_model(self):
         cancel = asyncio.Event()

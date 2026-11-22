@@ -3,7 +3,7 @@
 架構定位：介面層（commands）的 cog。
   上層：`discord_bot` 的 COMMAND_MODULES 載入；主控台的「機器人狀態」直接畫 `admin_status.render_status`，重測按鈕才回到這裡；
   `admin_status` 的面板按鈕呼叫 `handle_retest`、`close_resolved_dms`。
-  下層：`utils.owner_alerts`（警報與登記表）、`commands.admin_status`（面板、其餘八項的登記）、`utils.dm_notifier`（私訊）、
+  下層：`utils.owner_alerts`（警報與登記表）、`commands.admin_status`（面板、其餘九項的登記）、`utils.dm_notifier`（私訊）、
   `utils.discord_members`（群主、權限）、`llm.client.lemonade_admin`／`services.llm_service`（Lemonade 的重測）、
   `llm.storage.ai_interactions_store`（重測成功後回填向量）、`bot.telegram_relay_worker`（叫醒補判）。
 
@@ -17,7 +17,7 @@
 
 規則：
 - 按鈕只有群主能用（`_ACCESS`）；要放寬到管理員只改那一行。
-- 各種狀況的重測在 `cog_load` 登記：模型後端在這裡（要碰 bot 的東西：轉發 worker），其餘八項在 `admin_status.register_kinds`；
+- 各種狀況的重測在 `cog_load` 登記：模型後端在這裡（要碰 bot 的東西：轉發 worker），其餘九項在 `admin_status.register_kinds`；
   純後端的探測在 `LLMService.probe`／`probe_backend`。
 - 通知文案由發警報的那層寫；這裡只加時間、結果那一行（訊息太長時保留最新那行、截掉前面的）。
 - Lemonade 自癒只在 bot 這個行程做：`cog_load` 打開（`lemonade_admin.allow_heal`）、`cog_unload` 關掉——有人收通知、

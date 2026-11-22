@@ -10,7 +10,7 @@
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的八項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的九項（模型後端由 owner_alert_commands 自己登記）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
 - `PanelRetestButton`／`StatusButton`：DynamicItem，custom_id `owner:panel:<expanded>:<kind>:<key>`、`owner:status:<action>[1][:<page>]`
@@ -45,6 +45,7 @@ import aiohttp
 import discord
 
 from llm.client import gpu_gate, lemonade_admin
+from llm.retrievers.images import reader as image_reader
 from llm.retrievers.intel import prepare_intel_session
 from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
@@ -75,7 +76,7 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
-              "intel", "settings")
+              "intel", image_reader.ALERT_KIND, "settings")
 _ICON = {"alert": "🔴", "watch": "🟡", "ok": "🟢"}
 _LEVEL_WORD = {"alert": "要處理", "watch": "觀察", "ok": "正常"}
 #: 爬蟲各來源多久沒推送算有事（秒）：公告每 15 分鐘推一次（0 筆也推），其他每小時
@@ -431,7 +432,45 @@ async def intel_retest(bot, key: str) -> RetestResult:
     return RetestResult(status.level == "ok", status.text)
 
 
-# ---------- ⑨ 設定 ----------
+# ---------- ⑨ 讀圖（讀字模型） ----------
+
+def _askai_cog(bot):
+    return bot.get_cog("LLMCommands") if hasattr(bot, "get_cog") else None
+
+
+def image_read_status(bot) -> Status:
+    """只看開關與設定（不打網路）；讀字模型沒載入、出過錯的警報由讀圖那邊發，面板會自動標黃。"""
+    if switches.current().askai_image_read_mode == "off":
+        return Status("ok", "開關 off：/askai 不讀文章裡的圖")
+    cog = _askai_cog(bot)
+    model = cog.llm_service.resolve_ocr_model() if cog is not None else None
+    if not model:
+        return Status("watch", "沒有設定讀字模型（llm_runtime_config.json 的 ocr_model）：讀圖由主模型代讀，比較慢、一次只讀兩張")
+    return Status("ok", f"讀字模型 {model}；載入與否看重測")
+
+
+async def image_read_retest(bot, key: str) -> RetestResult:
+    cog = _askai_cog(bot)
+    if cog is None:
+        return RetestResult(False, "找不到 /askai 的元件")
+    model = cog.llm_service.resolve_ocr_model()
+    if not model:
+        return RetestResult(False, "沒有設定讀字模型（llm_runtime_config.json 的 ocr_model）")
+    try:
+        loaded = await cog.llm_service.model_loaded(model)
+    except Exception as exc:  # 邊界：面板的一次探測
+        return RetestResult(False, f"查不到讀字模型的狀態：{type(exc).__name__}: {exc}"[:160])
+    if loaded is False:
+        return RetestResult(False, f"讀字模型 {model} 沒有載入：請在後端的介面載入（bot 不會自己載入它）")
+    reader = cog.image_reader()
+    if reader is not None:
+        reader.resume_ocr()
+    if loaded is None:
+        return RetestResult(True, f"後端說不出 {model} 有沒有載入，先照設定用；出錯會再通知")
+    return RetestResult(True, f"讀字模型 {model} 已載入")
+
+
+# ---------- ⑩ 設定 ----------
 
 async def settings_status(bot) -> Status:
     problems: list[str] = []
@@ -491,7 +530,7 @@ async def settings_retest(bot, key: str) -> RetestResult:
 # ---------- 登記 ----------
 
 def register_kinds(bot) -> None:
-    """登記模型後端以外的八項；狀態函式與重測都綁在這個 bot 上。"""
+    """登記模型後端以外的九項；狀態函式與重測都綁在這個 bot 上。"""
     def bind(fn: Callable[..., Any]):
         def status_fn():
             return fn(bot)
@@ -509,6 +548,8 @@ def register_kinds(bot) -> None:
     owner_alerts.register("pgvector", title="資料庫（pgvector）", status=bind(pgvector_status), retest=bind_retest(pgvector_retest))
     owner_alerts.register("telegram_scraper", title="telegram-scraper", status=bind(telegram_status), retest=bind_retest(telegram_retest))
     owner_alerts.register("intel", title="情報搜尋（search-mcp）", status=bind(intel_status), retest=bind_retest(intel_retest))
+    owner_alerts.register(image_reader.ALERT_KIND, title="讀圖（讀字模型）", status=bind(image_read_status),
+                          retest=bind_retest(image_read_retest))
     owner_alerts.register("settings", title="設定", status=bind(settings_status), retest=bind_retest(settings_retest))
 
 

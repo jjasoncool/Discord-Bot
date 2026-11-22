@@ -10,6 +10,8 @@
   - `run_with_intel`：開關關著不連線；開著就把工具交給回答流程，並記下有沒有連上、呼叫了哪些工具；
     其他工具（網路搜尋）和情報工具合成一組給模型，情報關著或連不上時照樣給
   - /askai 的接線：照開關決定、經過寫進回應紀錄、長回答切成多則
+  - 讀全文回來後可以由呼叫端再加工那一篇（/askai 讀文章裡的圖）；搜尋不經過它
+  - /askai 讀圖：開關關著不建、準備失敗照原本的方式回答；有讀圖工具時多給輪數、讀全文交給它加工
 
 測試直接連同一個行程裡的 MCP server（`llm.mcp_server.server`），索引換成假資料，不碰網路。
 
@@ -173,6 +175,33 @@ class IntelSessionTests(_IntelServerBase):
         self.assertLessEqual(SEARCH_SETTINGS.fetch_page_chars, AskAIIntelSettings().fetch_max_chars)
 
 
+class AfterFetchTests(_IntelServerBase):
+    async def test_fetched_article_goes_through_after_fetch_and_search_does_not(self):
+        seen = []
+
+        async def after(doc):
+            seen.append(doc["id"])
+            return {**doc, "image_text": "圖上的字"}
+
+        session = await prepare_intel_session(question="q", settings=AskAIIntelSettings(), server=mcp_server.server,
+                                              after_fetch=after)
+        out = json.loads(await session.execute("fetch", '{"id": "article:4930"}'))
+        self.assertEqual(out["image_text"], "圖上的字")
+        self.assertIn("演出場館", out["text"])
+        await session.execute("search", '{"query": "桃園會展中心"}')
+        self.assertEqual(seen, ["article:4930"])
+
+    async def test_run_with_intel_passes_after_fetch_on(self):
+        async def after(doc):
+            return {**doc, "image_note": "有圖"}
+
+        async def generate(session):
+            return json.loads(await session.execute("fetch", '{"id": "article:4930"}'))
+
+        out = await run_with_intel(generate, question="q", enabled=True, meta={}, server=mcp_server.server, after_fetch=after)
+        self.assertEqual(out["image_note"], "有圖")
+
+
 class RunWithIntelTests(_IntelServerBase):
     async def test_enabled_hands_the_tools_to_the_answer_and_records_the_calls(self):
         meta = {"mode": "on"}
@@ -277,11 +306,18 @@ class AskaiWiringTests(unittest.TestCase):
         self.assertIn("web_mode = switches.current().askai_web_search_mode", self.askai)
         self.assertIn('run_web = web_mode == "keyword" and intent.triggered', self.askai)
         self.assertIn('WebSearchTools(settings=WEB_SETTINGS) if web_mode == "tool" else None', self.askai)
-        self.assertIn("also=[tools for tools in (web_tools, chat_tools) if tools is not None]", self.askai)
+        self.assertIn("also=[tools for tools in (web_tools, chat_tools, image_tools) if tools is not None]", self.askai)
         self.assertIn('web_meta["calls"] = web_tools.calls', self.askai)
         # 關鍵字模式：只有直接答案（匯率、天氣）沒有網頁時，也要給模型
         self.assertIn("if outcome.results or outcome.answers:", self.askai)
         self.assertIn("format_web_context_lines(outcome.results, outcome.answers)", self.askai)
+
+    def test_image_reading_is_wired_in_behind_its_switch(self):
+        self.assertIn('if switches.current().askai_image_read_mode != "on":', self.askai)
+        self.assertIn('image_session = await self._image_read_session(inputs.trace_id) if intel_mode == "on" else None', self.askai)
+        self.assertIn("after_fetch=image_session.attach if image_session is not None else None", self.askai)
+        self.assertIn("max_tool_rounds=tool_rounds,", self.askai)
+        self.assertIn('intel_meta["images"] = {"ocr_model": image_session.ocr_model, "calls": image_session.calls}', self.askai)
 
     def test_long_replies_go_out_in_parts_and_only_the_first_mentions_the_asker(self):
         from commands import llm_commands
@@ -315,6 +351,50 @@ class AskaiWiringTests(unittest.TestCase):
                 discord_meta={}, rag_meta={}, intel_meta=meta)
 
         self.assertEqual(json.loads(written[0])["intel_meta"], meta)
+
+
+
+class ImageReadSessionWiringTests(unittest.IsolatedAsyncioTestCase):
+    """`LLMCommands._image_read_session`：開關、讀字模型在不在、準備失敗。"""
+
+    def cog(self):
+        from commands import llm_commands
+
+        cog = llm_commands.LLMCommands.__new__(llm_commands.LLMCommands)
+        cog.llm_service = SimpleNamespace()
+        cog._document_images = None
+        return cog, llm_commands
+
+    async def test_switch_off_builds_nothing(self):
+        cog, llm_commands = self.cog()
+        with mock.patch.object(llm_commands.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="off")):
+            self.assertIsNone(await cog._image_read_session("t"))
+        self.assertIsNone(cog._document_images)
+
+    async def test_switch_on_asks_whether_the_ocr_model_is_there(self):
+        cog, llm_commands = self.cog()
+
+        class Reader:
+            async def available_ocr(self):
+                return "讀字模型"
+
+        cog._document_images = SimpleNamespace(reader=Reader())
+        with mock.patch.object(llm_commands.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="on")), \
+                mock.patch.object(llm_commands, "ImageReadSession", lambda images, **kw: SimpleNamespace(**kw)):
+            session = await cog._image_read_session("t")
+        self.assertEqual(session.ocr_model, "讀字模型")
+        self.assertEqual(session.trace, "t")
+
+    async def test_failure_while_preparing_means_no_image_reading(self):
+        cog, llm_commands = self.cog()
+
+        class Reader:
+            async def available_ocr(self):
+                raise RuntimeError("壞了")
+
+        cog._document_images = SimpleNamespace(reader=Reader())
+        with mock.patch.object(llm_commands.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="on")):
+            self.assertIsNone(await cog._image_read_session("t"))
 
 
 if __name__ == "__main__":

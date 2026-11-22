@@ -6,6 +6,7 @@
   "moderation_model": "user.Qwen2.5-7B-Instruct-GGUF-Q4_K_M",
   "personality_model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL",
   "ambient_model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL",
+  "ocr_model": "GLM-OCR-GGUF-F16",
   "think": true,
   "reasoning_effort": null,
   "backends": {

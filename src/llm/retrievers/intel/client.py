@@ -40,11 +40,13 @@ class IntelSearchSession:
     """一次 /askai 請求的情報工具：宣告給模型的工具清單，以及執行模型要的工具呼叫。"""
 
     def __init__(self, target: Any, tools: list[Any], *, question: str, settings: AskAIIntelSettings,
-                 instructions: str = ""):
+                 instructions: str = "", after_fetch: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None):
         self._target = target
         self._tools = {tool.name: tool for tool in tools}
         self.question = question
         self.settings = settings
+        #: 讀全文回來之後再加工那一篇（/askai 讀文章裡的圖）；由呼叫端交進來，這層不認得讀圖
+        self._after_fetch = after_fetch
         #: 怎麼用這組工具（接在系統提示詞後面，見 `LLMService.generate_reply`）
         self.instructions = instructions
         #: 這次請求呼叫過的工具與結果摘要（寫進 /askai 的回應紀錄）
@@ -98,7 +100,8 @@ class IntelSearchSession:
             return {"results": results}
         if name == "fetch":
             record["result_ids"] = [data.get("id")]
-            return self._compact_document(data)
+            document = self._compact_document(data)
+            return await self._after_fetch(document) if self._after_fetch is not None else document
         return data
 
     def _search_limit(self, requested: Any) -> int:
@@ -131,7 +134,9 @@ def _connect(target: Any, settings: AskAIIntelSettings) -> Client:
 
 
 async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelSettings] = None,
-                                server: Any = None) -> Optional[IntelSearchSession]:
+                                server: Any = None,
+                                after_fetch: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None,
+                                ) -> Optional[IntelSearchSession]:
     """讀 search-mcp 的工具清單、準備這次請求的工具。連不上（服務沒開、網路斷）回 None：呼叫端照原本的方式回答。
 
     `server` 給單元測試用（同一個行程裡的 `MCPServer`）；正式環境連設定裡的網址。"""
@@ -145,21 +150,23 @@ async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelS
         return None
     instructions = hot_files.read_text(settings.rules_path, label="情報查詢規則")
     return IntelSearchSession(target, list(listed.tools), question=question, settings=settings,
-                              instructions=instructions)
+                              instructions=instructions, after_fetch=after_fetch)
 
 
 async def run_with_intel(generate: Callable[[Optional[ToolRunner]], Awaitable[T]], *, question: str,
                          enabled: bool, meta: dict[str, Any], settings: Optional[AskAIIntelSettings] = None,
-                         server: Any = None, also: Sequence[Optional[ToolRunner]] = ()) -> T:
+                         server: Any = None, also: Sequence[Optional[ToolRunner]] = (),
+                         after_fetch: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None) -> T:
     """開關開著就準備情報工具、交給 `generate`；關著或連不上就不給情報工具（照原本的方式回答）。
 
     `also`：其他一起交給模型的工具（/askai 的網路搜尋），和情報工具合成一組（`combine_runners`），模型在同一個
     工具輪裡挑要查哪邊；情報關著或連不上時就只給它們，都沒有時 `generate(None)`。
+    `after_fetch`：讀全文回來後再加工那一篇（/askai 讀文章裡的圖，把圖上的字接上去）。
     查情報的經過寫進 `meta`（`connected`：有沒有連上；`calls`：呼叫了哪些情報工具），給 /askai 的回應紀錄用。
     每次工具呼叫的短連線都在呼叫端的 task 裡開關：/askai 把整段包成一個 task，按取消時搜尋一起中斷。"""
     if not enabled:
         return await generate(combine_runners(*also))
-    session = await prepare_intel_session(question=question, settings=settings, server=server)
+    session = await prepare_intel_session(question=question, settings=settings, server=server, after_fetch=after_fetch)
     meta["connected"] = session is not None
     try:
         return await generate(combine_runners(session, *also))

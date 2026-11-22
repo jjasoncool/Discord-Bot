@@ -18,6 +18,7 @@
     cd src && python -m unittest test.test_admin_status -v
 """
 import os
+import re
 import sys
 import time
 import unittest
@@ -126,10 +127,10 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         view = await admin_status.render_status()
         self.assertTrue(view.is_persistent())
         text = layout_text(view)
-        self.assertIn("1 項要你處理、1 項觀察中、7 項正常", text)
+        self.assertIn(f"1 項要你處理、1 項觀察中、{len(admin_status.KIND_ORDER) - 2} 項正常", text)
         self.assertIn("🔴 **SCRAPER**", text)
         self.assertIn("🟡 **WEB**", text)
-        self.assertIn("🟢 正常 7 項：", text)
+        self.assertIn(f"🟢 正常 {len(admin_status.KIND_ORDER) - 2} 項：", text)
         self.assertNotIn("🟢 **DISCORD_PERM**", text, "正常的收成一行")
         ids = ids_of(view)
         self.assertIn("owner:panel:0:scraper:article", ids, "有警報的那項重測帶那一把的 key")
@@ -243,7 +244,7 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(order), sorted(admin_status.KIND_ORDER))
         interaction.response.edit_message.assert_not_awaited()
         text = layout_text(interaction.edit_original_response.await_args.kwargs["view"])
-        self.assertIn("全部重測：8 項正常、1 項還是壞、0 項沒測到（INTEL）", text)
+        self.assertIn(f"全部重測：{len(admin_status.KIND_ORDER) - 1} 項正常、1 項還是壞、0 項沒測到（INTEL）", text)
 
     async def test_details_is_a_paged_screen_on_the_same_message(self):
         """看詳細換在面板這一則上：每一項的完整說明、還沒解除的警報；太長就分頁（上一頁／下一頁），回上一層回到面板。"""
@@ -266,15 +267,19 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         view = await admin_status.render_details(page=99)
         text = layout_text(view)
         self.assertLessEqual(view.content_length(), 4000)
-        self.assertIn("第 3／3 頁", text, "頁碼超過夾回最後一頁")
+        page = re.search(r"第 (\d+)／(\d+) 頁", text)
+        self.assertIsNotNone(page)
+        self.assertGreater(int(page.group(2)), 1)
+        self.assertEqual(page.group(1), page.group(2), "頁碼超過夾回最後一頁")
+        last = int(page.group(2)) - 1                                   # custom_id 的頁碼從 0 起算
         ids = ids_of(view)
-        self.assertIn("owner:status:details:1", ids, "上一頁")
-        self.assertIn("owner:status:details:2", ids, "最後一頁的下一頁指著自己、灰掉")
+        self.assertIn(f"owner:status:details:{last - 1}", ids, "上一頁")
+        self.assertIn(f"owner:status:details:{last}", ids, "最後一頁的下一頁指著自己、灰掉")
         buttons = {getattr(c, "item", c).custom_id: getattr(c, "item", c) for c in view.walk_children() if isinstance(getattr(c, "item", c), discord.ui.Button)}
-        self.assertTrue(buttons["owner:status:details:2"].disabled)
-        self.assertFalse(buttons["owner:status:details:1"].disabled)
+        self.assertTrue(buttons[f"owner:status:details:{last}"].disabled)
+        self.assertFalse(buttons[f"owner:status:details:{last - 1}"].disabled)
         first = layout_text(await admin_status.render_details(page=0))
-        self.assertIn("第 1／3 頁", first)
+        self.assertIn(f"第 1／{page.group(2)} 頁", first)
         self.assertNotEqual(first, text, "每頁內容不同")
 
     async def test_a_failing_screen_is_rescued_with_a_minimal_panel(self):
@@ -342,7 +347,7 @@ def perms(**overrides):
 
 
 class KindTests(unittest.IsolatedAsyncioTestCase):
-    """九項各自的判準，用假的 bot 與假的現況。"""
+    """各項各自的判準，用假的 bot 與假的現況。"""
 
     def setUp(self):
         admin_status._LAST_PROBE.clear()
@@ -515,6 +520,34 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.ok)
             self.assertEqual(admin_status.intel_status(self.bot).level, "ok")
             self.assertIn("2 個工具", admin_status.intel_status(self.bot).text)
+
+    async def test_image_reading_status_and_retest(self):
+        loaded = {"value": False}
+        resumed = []
+
+        async def model_loaded(model):
+            return loaded["value"]
+
+        configured = {"model": None}
+        cog = SimpleNamespace(llm_service=SimpleNamespace(resolve_ocr_model=lambda: configured["model"], model_loaded=model_loaded),
+                              image_reader=lambda: SimpleNamespace(resume_ocr=lambda: resumed.append(1)))
+        self.bot.get_cog = lambda name: cog if name == "LLMCommands" else None
+        with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="off")):
+            self.assertEqual(admin_status.image_read_status(self.bot).level, "ok")
+        with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="on")):
+            self.assertEqual(admin_status.image_read_status(self.bot).level, "watch", "沒設定讀字模型：主模型代讀")
+            self.assertFalse((await admin_status.image_read_retest(self.bot, "ocr")).ok)
+            configured["model"] = "讀字模型"
+            self.assertEqual(admin_status.image_read_status(self.bot).level, "ok")
+            result = await admin_status.image_read_retest(self.bot, "ocr")
+            self.assertFalse(result.ok)
+            self.assertIn("沒有載入", result.text)
+            self.assertEqual(resumed, [])
+            loaded["value"] = True
+            self.assertTrue((await admin_status.image_read_retest(self.bot, "ocr")).ok)
+            self.assertEqual(resumed, [1], "重測確認好了就取消讀字模型的停用")
+            loaded["value"] = None
+            self.assertTrue((await admin_status.image_read_retest(self.bot, "ocr")).ok, "後端說不出來：先照設定用")
 
 
 if __name__ == "__main__":

@@ -61,6 +61,10 @@ class Switches(BaseModel):
     #: /askai 的聊天紀錄搜尋工具（llm.retrievers.chat_search）：on＝模型問到「誰說過／誰常說／之前有人提過」時自己決定查
     #: 全部頻道、所有時間的聊天紀錄（字面計數或語意），結果標頻道、名字、時間；off＝不給這個工具（只看頻道最近 100 則）
     askai_chat_search_mode: Literal["off", "on"] = "off"
+    #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
+    #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
+    #: 由主模型決定要不要自己看圖；off＝不讀圖
+    askai_image_read_mode: Literal["off", "on"] = "off"
     #: 聊天向量庫補寫（llm.storage.chat_index_backfill）：raw 備份有、聊天向量庫沒有的訊息（多半是停機前還在記憶體裡、
     #: 沒來得及寫的）定期補寫。off＝不查；dry_run＝查、記 log（幾則、會排幾則），不寫；on＝排進聊天記憶的寫入佇列。
     #: 預設 dry_run：只讀不寫，跟 off 一樣安全，又能先從 log 看到要補多少再決定切到 on

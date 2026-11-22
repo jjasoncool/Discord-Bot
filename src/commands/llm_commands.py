@@ -19,6 +19,11 @@ from llm.persona.persona_card_builder import extract_mentioned_user_ids
 from llm.retrievers.context_retriever import retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
 from llm.retrievers.intel import run_with_intel
+from llm.retrievers.images.document_images import DocumentImages
+from llm.retrievers.images.names import OfficialNames
+from llm.retrievers.images.reader import ImageReader
+from llm.retrievers.images.tools import ImageReadSession
+from llm.storage.image_text_store import ImageTextStore
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import WebSearchTools, format_web_context_lines, search_web, should_search
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
@@ -38,7 +43,9 @@ from llm.preprocess.vision_image import (
 )
 from services.llm_service import LLMService
 from sys_settings import switches
-from sys_settings.llm_settings import AskAIChatSearchSettings, AskAICommandSettings, AskAIIntelSettings, AskAIWebSettings
+from sys_settings.llm_settings import (
+    AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
+)
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import persona_system
 from llm.storage.raw_message_store import pending_deleted_ids
@@ -55,6 +62,7 @@ ASKAI_SETTINGS = AskAICommandSettings()
 WEB_SETTINGS = AskAIWebSettings()
 INTEL_SETTINGS = AskAIIntelSettings()
 CHAT_SEARCH_SETTINGS = AskAIChatSearchSettings()
+IMAGE_SETTINGS = AskAIImageReadSettings()
 PROMPT_FILE_PATH = Path(ASKAI_SETTINGS.prompt_file_path)
 IDENTITY_FILE_PATH = Path(ASKAI_SETTINGS.identity_file_path)
 GUARDRAILS_FILE_PATH = Path(ASKAI_SETTINGS.guardrails_file_path)
@@ -648,6 +656,34 @@ class LLMCommands(commands.Cog):
         self.bot = bot
         self.llm_service = LLMService()
         self._askai_worker_task: asyncio.Task | None = None
+        #: 讀文章裡的圖要用的元件，開關第一次打開時才建
+        self._document_images: DocumentImages | None = None
+
+    def _image_reading(self) -> DocumentImages:
+        """讀文章裡的圖的元件（讀圖核心、存放、照官網校正名稱），第一次用到才建。"""
+        if self._document_images is None:
+            s = IMAGE_SETTINGS
+            names = OfficialNames(min_chars=s.name_min_chars, max_chars=s.name_max_chars,
+                                  rare_per_million=s.name_rare_per_million, refresh_seconds=s.names_refresh_seconds)
+            self._document_images = DocumentImages(ImageReader(self.llm_service, s), ImageTextStore(), s, names=names)
+        return self._document_images
+
+    def image_reader(self) -> ImageReader | None:
+        """讀圖核心（開關打開過才有）：機器人狀態的「讀圖」重測成功時取消讀字模型的停用。"""
+        return self._document_images.reader if self._document_images is not None else None
+
+    async def _image_read_session(self, trace_id: str) -> ImageReadSession | None:
+        """開關 `askai_image_read_mode` 開著才讀文章裡的圖；讀字模型在不在每題問一次（只查狀態、不叫後端去載入）。
+        準備失敗就這題不讀圖、照原本的方式回答。"""
+        if switches.current().askai_image_read_mode != "on":
+            return None
+        try:
+            images = self._image_reading()
+            ocr_model = await images.reader.available_ocr()
+            return ImageReadSession(images, ocr_model=ocr_model, settings=IMAGE_SETTINGS, trace=trace_id)
+        except Exception:  # 邊界：讀圖準備失敗不影響回答
+            logger.exception("askai 讀圖準備失敗 trace=%s，這題不讀圖", trace_id)
+            return None
 
     def _ensure_askai_worker(self) -> None:
         """確保處理 AI 請求的背景任務正在運行。"""
@@ -928,6 +964,11 @@ class LLMCommands(commands.Cog):
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
         intel_meta: dict[str, object] = {"mode": intel_mode}
+        # 讀文章裡的圖：圖來自情報工具讀的文章，情報關著就不讀。有讀字模型時讀全文就附上圖上的字；
+        # 沒有時給主模型讀圖工具。有讀圖工具時多給幾輪（搜尋、讀全文之外還要讀圖）
+        image_session = await self._image_read_session(inputs.trace_id) if intel_mode == "on" else None
+        image_tools = image_session.tools if image_session is not None else None
+        tool_rounds = INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if image_tools is not None else 0)
 
         async def _generate(tool_runner=None):
             return await self.llm_service.generate_reply(
@@ -953,7 +994,7 @@ class LLMCommands(commands.Cog):
                 keep_alive="1h",
                 trace_id=inputs.trace_id,
                 tool_runner=tool_runner,
-                max_tool_rounds=INTEL_SETTINGS.max_tool_rounds,
+                max_tool_rounds=tool_rounds,
                 max_tokens=ASKAI_SETTINGS.answer_max_tokens,
             )
 
@@ -974,7 +1015,8 @@ class LLMCommands(commands.Cog):
         # 用 asyncio.Task 包裝，取消時可中斷 LLM 的 HTTP 請求；查情報、查網路都在同一個 task 裡，按取消時一起中斷
         llm_task = asyncio.create_task(run_with_intel(
             _generate, question=inputs.resolved_question, enabled=intel_mode == "on", meta=intel_meta,
-            settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
+            settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools, image_tools) if tools is not None],
+            after_fetch=image_session.attach if image_session is not None else None,
         ))
 
         # 同時等 LLM 回覆和取消事件
@@ -1009,6 +1051,11 @@ class LLMCommands(commands.Cog):
             logger.info("askai 查情報 trace=%s 連上=%s 呼叫=%s", inputs.trace_id, intel_meta.get("connected"),
                         [(c.get("tool"), c.get("elapsed_ms"), c.get("error") or len(c.get("result_ids") or []))
                          for c in intel_calls])
+        if image_session is not None:
+            intel_meta["images"] = {"ocr_model": image_session.ocr_model, "calls": image_session.calls}
+            logger.info("askai 讀圖 trace=%s 讀字模型=%s 經過=%s", inputs.trace_id, image_session.ocr_model or "沒有（主模型代讀）",
+                        [(c.get("tool"), c.get("id"), c.get("elapsed_ms"), c.get("error") or c.get("read_now"))
+                         for c in image_session.calls])
         if web_tools is not None:
             inputs.web_meta["calls"] = web_tools.calls
             logger.info("askai 網路搜尋 trace=%s 呼叫=%s", inputs.trace_id,
