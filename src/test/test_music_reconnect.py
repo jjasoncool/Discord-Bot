@@ -9,6 +9,9 @@
   - 正在播的歌被斷線中止：重連後從斷掉的地方接著播同一首，不算播完、不跳下一首、不重複記入已播；
     同一首連續被打斷太多次才放棄
   - 歌正常播完（連線還在）：照常換下一首
+  - 被斷線中止的播放，discord.py 不會把它從連線上清掉（is_playing 一直是 True）：同一條連線接回後下一輪就要播得出來，
+    不能卡在「還在播」一直重試
+  - 上一輪出錯、沒等到播完就跳出，那首真的還在播：不打斷它，等它播完才播下一首
 
 不連 Discord：語音連線、頻道、伺服器、ffmpeg 音源都是假物件；時間用 test.fake_clock.FakeClock，不真的等。
 """
@@ -63,6 +66,7 @@ class FakeVoiceClient:
         self.connect_outcome = "ok"
         self._after = None
         self._playing = False
+        self.stops = 0
 
     def is_connected(self):
         return self.connected
@@ -71,6 +75,7 @@ class FakeVoiceClient:
         return self._playing
 
     def stop(self):
+        self.stops += 1
         self._playing = False
 
     def cleanup(self):
@@ -90,14 +95,21 @@ class FakeVoiceClient:
         self.cleanup()
 
     def play(self, source, *, after=None, bitrate=None):
+        if self._playing:
+            raise music_player.discord.ClientException("Already playing audio.")
         self.sources.append(source)
         self._after = after
         self._playing = True
 
     def end_playback(self, *, connected):
-        """播放執行緒結束：connected=False 就是被斷線中止（discord.py 不會給錯誤）。"""
+        """播放執行緒結束並呼叫 after。
+
+        connected=False 是被斷線中止：discord.py 不給錯誤，也不把這個執行緒從連線上清掉，is_playing() 會一直是 True，
+        到有人 stop() 為止。正常播完才會變 False。
+        """
         self.connected = connected
-        self._playing = False
+        if connected:
+            self._playing = False
         after, self._after = self._after, None
         after(None)
 
@@ -109,12 +121,12 @@ class FakeSource:
         self.options = options
 
 
-async def until(pred, *, tries=2000):
+async def until(pred, *, tries=2000, otherwise="等不到條件成立"):
     for _ in range(tries):
         if pred():
             return
         await asyncio.sleep(0)
-    raise AssertionError("等不到條件成立")
+    raise AssertionError(otherwise)
 
 
 class VoiceReconnectTestCase(unittest.IsolatedAsyncioTestCase):
@@ -273,6 +285,62 @@ class ResumeAfterDisconnectTests(VoiceReconnectTestCase):
         task = await self.play_one_round()
         self.assertEqual("/cache/vid2.pcm", self.voice.sources[2].path, "播完才換下一首")
         self.assertNotIn("-ss", self.voice.sources[2].before_options)
+        self.voice.end_playback(connected=True)
+        await task
+
+    async def test_aborted_playback_left_on_the_client_does_not_block_the_next_round(self):
+        task = await self.play_one_round()
+        await self.clock.sleep(20)
+        self.voice.end_playback(connected=False)
+        await task
+        self.assertTrue(self.voice.is_playing(), "前提：discord.py 還記著被中止的那首在播")
+        self.voice.connected = True                      # 同一條連線接回
+
+        task = await self.play_one_round()               # 下一輪就要播出來，不是排回去再試
+
+        self.assertEqual(2, len(self.voice.sources))
+        self.assertEqual("/cache/vid1.pcm", self.voice.sources[1].path)
+        self.voice.end_playback(connected=True)
+        await task
+
+    async def round_that_ends_by_itself(self):
+        """跑一輪、等它自己結束（沒播出去或出錯）。不直接 await：它要是把歌播出去了會一直等播完，測試跟著卡住。"""
+        task = asyncio.create_task(self.player._play_next())
+        await until(task.done, otherwise="這一輪沒有自己結束：它播了一首、正在等播完")
+        return task
+
+    async def blow_up_after_play(self):
+        """一輪在 play() 送出後出錯跳出：沒人等那首播完，它還在播。"""
+        real_mark = self.player.queue.mark_played
+        self.player.queue.mark_played = mock.Mock(side_effect=RuntimeError("記已播時出錯"))
+        task = await self.round_that_ends_by_itself()
+        with self.assertRaises(RuntimeError):
+            task.result()
+        self.player.queue.mark_played = real_mark
+        self.assertTrue(self.voice.is_playing())
+
+    async def test_song_left_playing_by_a_failed_round_is_not_cut(self):
+        await self.blow_up_after_play()
+
+        (await self.round_that_ends_by_itself()).result()
+
+        self.assertEqual(0, self.voice.stops, "還在播的那首不能被停掉")
+        self.assertEqual(1, len(self.voice.sources), "也不能疊著播第二首")
+
+        self.voice.end_playback(connected=True)          # 那首播完
+        task = await self.play_one_round()
+        self.assertEqual("/cache/vid2.pcm", self.voice.sources[1].path, "排回去的那首沒有掉")
+        self.voice.end_playback(connected=True)
+        await task
+
+    async def test_failed_round_whose_song_was_then_cut_by_a_disconnect_does_not_block(self):
+        await self.blow_up_after_play()
+        self.voice.end_playback(connected=False)         # 沒人在等的那首被斷線中止
+        self.voice.connected = True
+
+        task = await self.play_one_round()
+
+        self.assertEqual("/cache/vid2.pcm", self.voice.sources[1].path)
         self.voice.end_playback(connected=True)
         await task
 

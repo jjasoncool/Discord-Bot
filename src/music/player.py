@@ -21,6 +21,10 @@
     會送出「離開頻道」把新連線踢掉、再等 30 秒才放棄，一次網路抖動變成兩次掉線、丟兩首歌。
   - 斷線時 discord.py 可能把正在播的歌直接中止、也可能讓它接著播，取決於幾毫秒的時序；所以播完與被打斷用
     「結束那一刻連線還在不在」分辨，被打斷的記下已播秒數、重連後用 ffmpeg 跳回去續播。
+  - 開播前 discord.py 說「還在播」不一定是真的：斷線重連時它會叫醒等連線的播放執行緒，執行緒看到還沒連上就直接結束，
+    卻沒把自己從連線上清掉，is_playing() 從此一直是 True、play() 一直丟 Already playing。所以看「最近一次 play() 的
+    after 回來了沒」分辨：回來了就是殘留，stop() 清掉再播；還沒回來才是真的還在播（上一輪出錯、沒等到播完就跳出），
+    排回去等它播完。不用重試次數上限分辨：次數分不出長歌和殘留。
 """
 import os
 import re
@@ -72,6 +76,7 @@ class MusicPlayer:
         self._resume: tuple[Song, float, bool] | None = None  # 被斷線打斷的歌：(歌, 從第幾秒接著播, 是不是插播)
         self._resume_song_key: str | None = None  # 連續被打斷的是哪一首
         self._resume_count = 0
+        self._playback_done: asyncio.Event | None = None  # 最近一次 play() 的 after 回來了沒；還沒回來＝那首的播放執行緒還活著
         self._reloading = False  # 重載歌單中，避免重複觸發
         self._closing = False  # 停機中：不再開新的播放迴圈
         self._playlist_titles: dict[str, str] = {}  # 歌單 key → YouTube 標題（自動命名快取）
@@ -464,13 +469,15 @@ class MusicPlayer:
                 put_back()
                 return
 
-            # 防呆：voice 仍在播時直接呼叫 play() 會丟 ClientException: Already playing audio
-            # （通常是上一輪 _play_next 因 announcer 503 等例外提早跳出，play_done 未等待）
+            # discord.py 認為還在播時 play() 會丟 ClientException: Already playing audio；真的還在播才等，殘留的清掉
             if self.voice_client.is_playing():
-                logger.warning("[MusicPlayer] voice_client 仍在播放，將歌曲排回稍後重試")
-                put_back()
-                await _sleep(2)
-                return
+                if self._playback_done is not None and not self._playback_done.is_set():
+                    logger.warning("[MusicPlayer] voice_client 仍在播放，將歌曲排回稍後重試")
+                    put_back()
+                    await _sleep(2)
+                    return
+                logger.info("[MusicPlayer] 上一首的播放已經結束，清掉 discord.py 留下的播放狀態")
+                self.voice_client.stop()
 
             started_at = _clock()
             try:
@@ -480,6 +487,7 @@ class MusicPlayer:
                 self._reset_voice_client()
                 put_back()
                 return
+            self._playback_done = play_done
 
             if resume is None:
                 # play() 已成功送出，loop 模式將歌曲循環回主歌單尾端（續播的上一輪已經記過）
