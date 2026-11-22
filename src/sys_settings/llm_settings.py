@@ -680,6 +680,114 @@ class AskAIChatSearchSettings(BaseSettings):
         return (init_settings,)
 
 
+class AskAIImageReadSettings(BaseSettings):
+    """/askai 讀文章裡的圖（`llm.retrievers.images`）的細項；開關在 settings/switches.json 的 `askai_image_read_mode`。
+    只吃 class 預設值。門檻與上限的來源（實測的圖、驗證的樣本）記在交接檔的讀圖區塊。"""
+
+    #: 讀圖工具的使用規則（改檔即生效）：檔裡每一段用【標題】開頭，只接這次真的有的那個工具的那一段
+    rules_path: str = prompt_file("askai_image_read_rules.txt")
+    #: 有讀字模型時，主模型對照縮圖整理版面用的提示詞；沒有讀字模型時，主模型自己看圖用的提示詞
+    organize_prompt_path: str = prompt_file("image_read_organize.txt")
+    self_read_prompt_path: str = prompt_file("image_read_self.txt")
+    #: 有讀圖的工具（沒有讀字模型時的讀圖、看原圖分段）時，/askai 的工具輪數多給幾輪（搜尋、讀全文之外還要讀圖）
+    extra_tool_rounds: int = 1
+    #: 有讀字模型時，給主模型「看原圖分段」的工具：讀出來的字分不清哪一塊是誰的時，請主模型對照縮圖把字分段
+    #: （一張圖只做一次、存起來）。預設關：實測模型要求看的 7 次，只靠讀出來的字其實都答得對，好處還沒量到；
+    #: 量到答對變多再打開。一次最多整理幾張
+    view_original: bool = False
+    view_max_images_per_call: int = 4
+
+    #: 一題最多讀幾張沒讀過的圖、最多讀多久（同一題讀好幾篇、叫好幾次讀圖工具都共用這一份，秒數從開始讀第一張算；
+    #: 時間到了不再開始讀新的一張）；沒讀完的下次讀那篇時接著讀（讀過的存起來，不再讀）。
+    #: 攻略文首樓的圖 85% 在 12 張以內；/askai 一次只處理一題，讀太久會擋到排隊的人。不在背景讀、不設每天的上限
+    max_images_per_call: int = 12
+    max_seconds_per_call: float = 120.0
+    #: 沒有讀字模型、改由主模型自己讀時一題最多讀幾張（主模型讀一張要幾十秒）
+    vision_max_images_per_call: int = 2
+    #: 一張圖最多讀多久：時間到了停在那一塊、讀到的照存，標成只讀了前面一部分。實測最長的官網長圖 12 塊 49 秒；
+    #: 擋的是寫滿小字、每一塊都寫到長度上限的圖（沒有上限的話一張可以佔住顯示卡十幾分鐘）
+    image_max_seconds: float = 240.0
+
+    #: 下載一張圖的大小上限與時限：連線要在 `download_connect_timeout_seconds` 秒內建立（卡住的主機早點放棄），
+    #: 整張不超過 `download_timeout_seconds` 秒；最多跟幾次轉址（每一跳都要在允許的圖床上）
+    download_max_bytes: int = 15 * 1024 * 1024
+    download_timeout_seconds: float = 20.0
+    download_connect_timeout_seconds: float = 5.0
+    max_redirects: int = 3
+    #: 像素超過這麼多的圖不解（只讀檔頭就判斷）：很小的壓縮檔可以宣告幾億像素，解開會吃掉好幾 GB 記憶體。
+    #: 量過最大的官網長圖約 1550 萬像素
+    max_image_pixels: int = 50_000_000
+    #: 抓不到的圖隔多久再試：暫時的（429、5xx、逾時、沒下載完、讀的時候出錯）從 `retry_first_seconds` 起每次加倍、
+    #: 最多 `retry_max_seconds`，連續 `retry_stuck_after` 次以上就跟模型說這張一直抓不到、不用等（照樣照間隔再試：
+    #: 一直回 429 的圖床，「晚點再問可能就有」永遠不會成真）；對方說沒有或不給（404、410、403、不是圖）第一次等
+    #: `suspect_retry_seconds` 再確認一次，第二次起當成已經不在，`gone_recheck_seconds` 後才再看；重讀的結果比原本差
+    #: （圖多半被換掉了）也等這麼久
+    retry_first_seconds: float = 600.0
+    retry_max_seconds: float = 86_400.0
+    retry_stuck_after: int = 5
+    suspect_retry_seconds: float = 3_600.0
+    gone_recheck_seconds: float = 30 * 86_400.0
+    #: 重讀變成沒字（或小圖、動圖）時，原本至少有這麼多字才保留原本的：少於這個多半是當初把沒字的圖亂讀出一兩個詞
+    reread_keep_chars: int = 20
+    #: 太小的圖不讀（表情、分隔線、圖示）：短邊不到這麼多像素，或總像素不到這麼多。這兩個門檻、`download_max_bytes`、
+    #: `max_image_pixels` 改了，之前因此沒讀的圖下次讀到那篇時照新門檻重新判斷（存著當時的尺寸與上限）
+    min_side: int = 200
+    min_pixels: int = 120_000
+
+    #: 切圖的規則（`llm.preprocess.image_slices.SliceRules`）
+    whole_max_pixels: int = 2_400_000
+    one_screen_ratio: float = 0.75
+    slice_target_pixels: int = 1_500_000
+    max_pieces: int = 12
+    #: 一個畫面大小的圖放大幾倍給讀字模型（1＝原尺寸整張給）、放大後一格大約多大（超過就分格）。
+    #: 小字的攻略圖原尺寸會把名稱讀成亂字；放大後讀的時間約變兩倍
+    screen_scale: float = 2.0
+    tile_pixels: int = 1_500_000
+    #: 讀字模型的上下文長度與一個影像 token 涵蓋的像素數：一塊圖佔的長度＝像素數除以它，剩下的才是能輸出的長度。
+    #: 要和後端載入這顆模型時的上下文一致，改了那邊這裡也要改
+    ocr_context_tokens: int = 4096
+    ocr_pixels_per_token: int = 784
+    #: 讀字模型一塊最少要留多少輸出長度；留不到就把這一塊再分成兩塊
+    ocr_min_output_tokens: int = 700
+    ocr_prompt: str = "Text Recognition:"
+    ocr_timeout_seconds: int = 90
+    #: 讀字模型讀完後，要不要請主模型對照縮圖把字分段（哪些字屬於同一區）。預設不做：這一步要再佔一次主模型，
+    #: 整張圖花的時間就和主模型自己讀差不多。讀字模型只照位置吐字，圖上沒寫出各區塊順序、常答錯「這是誰的」時再開
+    organize: bool = False
+    #: 主模型整理版面、或自己看圖時：輸出上限、時限、一次最多看幾塊
+    organize_max_tokens: int = 2500
+    organize_timeout_seconds: int = 180
+    vision_max_pieces: int = 6
+    #: 讀字模型壞掉之後多久內不再試（秒）；這段時間讀圖都由主模型自己看
+    ocr_retry_seconds: float = 3600.0
+
+    #: 照官網公告校正名稱：幾個字到幾個字的詞才校正、補回的字在公告裡每百萬字出現不超過幾次才算罕見、
+    #: 官網公告多久看一次有沒有變（秒）
+    name_min_chars: int = 3
+    name_max_chars: int = 8
+    name_rare_per_million: float = 100.0
+    names_refresh_seconds: float = 900.0
+    #: 一張夠大的圖讀出來不到這麼多字，就標成「主要不是文字」（地圖、立繪）：答案可能在圖形裡，讓模型請人看原圖
+    sparse_text_chars: int = 60
+    sparse_min_pixels: int = 1_000_000
+    #: 回給模型的圖片文字最多幾個字（工具結果也佔 context）
+    text_max_chars: int = 6000
+
+    model_config = SettingsConfigDict(extra="forbid", frozen=True)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: Any,
+        env_settings: Any,
+        dotenv_settings: Any,
+        file_secret_settings: Any,
+    ) -> Tuple[Any, ...]:
+        """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
+        return (init_settings,)
+
+
 class AmbientSearchSettings(BaseSettings):
     """插話上網查（`llm.ambient.ambient_search`）的細項；開關在 settings/switches.json 的 `ambient_search_mode`。
     只吃 class 預設值。"""

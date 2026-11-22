@@ -1,0 +1,457 @@
+"""一張圖變成文字（`llm.retrievers.images.reader`）。模型、群主通知、提示詞檔都換成假的，不碰後端。
+
+守的底線：
+  - 動圖、太小的圖、太大的圖、不是圖的東西都不叫任何模型；動圖、太小、太大是圖本身如此（skipped），
+    網頁、亂碼、沒下載完的是這次抓到的東西有問題（unreadable），上層據此決定要不要再試
+  - 有讀字模型時只叫它、不叫主模型（分段預設關）；每一塊各讀一次、照順序接起來；圖上沒字回 empty
+  - 讀字模型寫到長度上限、或整張圖放不進它的上下文：改成上下兩塊重讀，不把半截的字當結果
+  - 讀字模型出錯（含等回應逾時、行程卡死）：這張改由主模型讀、通知群主，接下來一段時間不再用讀字模型，時間到了才再試；
+    整個後端連不上不算讀字模型壞了：不停用、不通知，照原錯誤往外丟
+  - 沒有讀字模型：主模型自己讀，最多看設定的塊數；主模型什麼都沒寫算沒字；主模型出錯就往外丟
+  - 讀字模型只查「有沒有載入」：沒載入回 None 並通知群主，不叫後端去載入；它的請求出錯也不讓後端重開它
+  - 一張圖有自己的時間上限：時間到了停在那一塊，讀到的照回、標成只讀了前面一部分
+  - 太大、太小的記下當時的上限與尺寸（門檻放寬後上層照這個重讀）
+  - 夠大的圖卻只讀到幾個字，標成主要不是文字；名稱不在這裡校正
+  - 讀字模型寫成排版語法的圈號換回圈號；混進來的簡體與日文字形換回繁體，繁體用語不動
+  - 讀字模型在空白格子回的空程式碼框、英文「沒有文字」的句子都當成沒有字
+  - 開了分段：主模型拿到讀字結果與縮圖；主模型失敗就回讀字模型的原文
+  - 一個畫面大小的圖給讀字模型時放大、分格，每格的輸出長度照放大後的大小算；主模型自己看時不放大、整張給
+  - 只有一塊的圖（放大後）寫不完時，分兩塊重讀也照原本的倍率
+
+執行：
+    cd src && python -m unittest test.test_image_reader -v
+"""
+import base64
+import math
+import os
+import sys
+import unittest
+from io import BytesIO
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(HERE)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from PIL import Image, ImageDraw  # noqa: E402
+
+import llm.retrievers.images.reader as reader_module  # noqa: E402
+from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError  # noqa: E402
+from llm.preprocess.image_slices import SliceRules, decode, plan_slices  # noqa: E402
+from llm.retrievers.images.reader import ALERT_KIND, BROKEN, NO_TEXT, NOT_IMAGE, ImageReader  # noqa: E402
+from services.llm_service import TRUNCATED_NOTE  # noqa: E402
+from sys_settings.llm_settings import AskAIImageReadSettings  # noqa: E402
+from utils.chinese_text import opencc_converter  # noqa: E402
+
+OCR_MODEL = "讀字模型"
+MAIN_MODEL = "主模型"
+
+
+def picture(width: int, height: int, *, text_blocks: int = 0) -> bytes:
+    """白底的圖；`text_blocks` 個橫帶畫上密密的直條當成字，帶與帶之間留白。"""
+    image = Image.new("RGB", (width, height), "white")
+    if text_blocks:
+        draw = ImageDraw.Draw(image)
+        pitch = height // text_blocks
+        for block in range(text_blocks):
+            top = block * pitch + pitch // 4
+            for x in range(40, width - 40, 6):
+                draw.rectangle((x, top, x + 2, top + pitch // 2), fill="black")
+    out = BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()
+
+
+def animated() -> bytes:
+    frames = [Image.new("RGB", (400, 400), color) for color in ("white", "black")]
+    out = BytesIO()
+    frames[0].save(out, format="GIF", save_all=True, append_images=frames[1:], duration=100)
+    return out.getvalue()
+
+
+class FakeLLM:
+    """記下每次叫了哪顆模型、帶了什麼；回答照 `reply(model, 第幾次叫這顆模型)` 給，給例外就丟出去。"""
+
+    def __init__(self, reply=None, *, ocr_model=OCR_MODEL, loaded=True):
+        self.calls: list[dict] = []
+        self.loaded_checks: list[str] = []
+        self._reply = reply or (lambda model, nth: "")
+        self._ocr_model = ocr_model
+        self._loaded = loaded
+
+    def resolve_ocr_model(self):
+        return self._ocr_model
+
+    def resolve_request_model(self):
+        return MAIN_MODEL
+
+    async def model_loaded(self, model):
+        self.loaded_checks.append(model)
+        return self._loaded
+
+    async def chat_raw(self, *, model, messages, **kwargs):
+        nth = sum(1 for call in self.calls if call["model"] == model)
+        self.calls.append(dict(kwargs, model=model, messages=messages))
+        result = self._reply(model, nth)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    def models_called(self) -> list[str]:
+        return [call["model"] for call in self.calls]
+
+
+class Alerts:
+    def __init__(self):
+        self.emitted: list[tuple] = []
+        self.resolved: list[tuple] = []
+
+    def emit(self, kind, key, text, *, severity="error"):
+        self.emitted.append((kind, key, severity))
+        return True
+
+    def resolve(self, kind, key):
+        self.resolved.append((kind, key))
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class ReaderTestBase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.alerts = Alerts()
+        self.clock = Clock()
+        prompts = {}
+        # 這幾組測讀圖的流程本身：一個畫面大小的圖照原尺寸整張給（放大分格在 ScreenUpscaleTest 測）
+        self.settings = AskAIImageReadSettings().model_copy(update={"screen_scale": 1.0})
+        prompts[self.settings.organize_prompt_path] = "照版面分段：\n{ocr}"
+        prompts[self.settings.self_read_prompt_path] = "把圖上的字寫出來"
+        for patcher in (
+            mock.patch.object(reader_module, "owner_alerts", self.alerts),
+            mock.patch.object(reader_module.hot_files, "read_text", lambda path, label=None: prompts[path]),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def reader(self, llm, **overrides) -> ImageReader:
+        settings = self.settings.model_copy(update=overrides) if overrides else self.settings
+        return ImageReader(llm, settings, clock=self.clock)
+
+
+class SkippedImagesTest(ReaderTestBase):
+    async def test_animated_tiny_and_huge_images_are_skipped_without_a_model(self):
+        llm = FakeLLM()
+        reader = self.reader(llm, max_image_pixels=2_000_000)
+        for data, why in ((animated(), "動圖"), (picture(150, 800), "太小"), (picture(300, 300), "太小"),
+                          (picture(2000, 1200), "太大")):
+            reading = await reader.read(data, ocr_model=OCR_MODEL, trace="t")
+            self.assertEqual((reading.status, reading.engine, reading.text), ("skipped", "none", ""), why)
+            self.assertEqual(reading.detail["reason"], why)
+            if why == "太大":
+                self.assertEqual(reading.detail["limit"], 2_000_000)           # 上限放寬後上層照這個重讀
+            if why == "太小":
+                self.assertEqual(len(reading.detail["size"]), 2)
+        self.assertEqual(llm.calls, [])
+
+    async def test_pages_garbage_and_cut_off_files_are_unreadable_without_a_model(self):
+        llm = FakeLLM()
+        reader = self.reader(llm)
+        whole = picture(800, 600)
+        for data, why in ((b"<html>404</html>", NOT_IMAGE), (b"\x00" * 64, NOT_IMAGE), (whole[: len(whole) // 3], BROKEN)):
+            reading = await reader.read(data, ocr_model=OCR_MODEL, trace="t")
+            self.assertEqual((reading.status, reading.engine, reading.detail["reason"]), ("unreadable", "none", why), why)
+        self.assertEqual(llm.calls, [])
+
+
+class OcrPathTest(ReaderTestBase):
+    async def test_single_screen_image_is_read_once_by_the_ocr_model_only(self):
+        llm = FakeLLM(lambda model, nth: "武器：安魂")
+        reading = await self.reader(llm).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual((reading.text, reading.engine, reading.model, reading.status), ("武器：安魂", "ocr", OCR_MODEL, "ok"))
+        self.assertEqual(llm.models_called(), [OCR_MODEL])                 # 分段預設關：主模型一次都沒被叫
+        call = llm.calls[0]
+        image_part, text_part = call["messages"][0]["content"]
+        self.assertTrue(image_part["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(text_part["text"], self.settings.ocr_prompt)
+        self.assertTrue(call["allow_empty"])                               # 一塊圖上沒字是正常結果，不能當成後端異常
+        s = self.settings
+        self.assertEqual(call["max_tokens"], s.ocr_context_tokens - math.ceil(800 * 600 / s.ocr_pixels_per_token) - 64)
+
+    async def test_tall_image_is_read_piece_by_piece_and_joined_in_order(self):
+        data = picture(1000, 6000, text_blocks=12)
+        pieces = len(plan_slices(decode(data, max_pixels=10**9).image, SliceRules(screen_scale=1.0)).pieces)
+        self.assertGreater(pieces, 2)
+        llm = FakeLLM(lambda model, nth: "" if nth == 1 else f"第{nth + 1}塊")
+        reading = await self.reader(llm).read(data, ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(llm.models_called(), [OCR_MODEL] * pieces)
+        self.assertEqual(reading.text, "\n\n".join(f"第{n + 1}塊" for n in range(pieces) if n != 1))   # 沒字的那塊不留空段
+        self.assertEqual(reading.detail["pieces"], pieces)
+        self.assertNotIn("not_all_read", reading.detail)
+
+    async def test_one_image_stops_at_its_own_time_limit(self):
+        """每一塊都寫很久的圖：一張圖的時間到了就停在那一塊，讀到的照回、標成只讀了前面一部分。"""
+        data = picture(1000, 6000, text_blocks=12)
+        clock = self.clock
+
+        def slow(model, nth):
+            clock.now += 100
+            return f"第{nth + 1}塊"
+
+        llm = FakeLLM(slow)
+        reading = await self.reader(llm, image_max_seconds=240).read(data, ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(llm.models_called(), [OCR_MODEL] * 3)            # 0、100、200 秒各開始一塊，300 秒就停
+        self.assertEqual(reading.text, "第1塊\n\n第2塊\n\n第3塊")
+        self.assertTrue(reading.detail["not_all_read"])
+        self.assertTrue(reading.detail["out_of_time"])
+
+    async def test_image_without_text_is_empty(self):
+        reading = await self.reader(FakeLLM()).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual((reading.status, reading.text, reading.engine), ("empty", "", "ocr"))
+
+    async def test_output_cut_at_the_length_limit_is_reread_as_two_halves(self):
+        replies = ["寫到一半\n" + TRUNCATED_NOTE, "上半", "下半"]
+        llm = FakeLLM(lambda model, nth: replies[nth])
+        reading = await self.reader(llm).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(reading.text, "上半\n\n下半")
+        self.assertEqual(len(llm.calls), 3)
+        self.assertTrue(reading.detail["split_again"])
+        self.assertEqual(reading.detail["pieces"], 2)
+        self.assertNotIn("ocr_cut_short", reading.detail)
+
+    async def test_still_cut_short_after_splitting_is_reported(self):
+        llm = FakeLLM(lambda model, nth: "還是寫不完\n" + TRUNCATED_NOTE)
+        reading = await self.reader(llm).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertTrue(reading.detail["ocr_cut_short"])
+        self.assertNotIn(TRUNCATED_NOTE, reading.text)
+
+    async def test_image_too_big_for_the_ocr_context_goes_straight_to_two_halves(self):
+        """整張圖佔掉大半上下文、留不到最少的輸出長度：不白讀一次，直接分兩塊。"""
+        llm = FakeLLM(lambda model, nth: f"第{nth + 1}塊")
+        reading = await self.reader(llm, ocr_context_tokens=3600).read(picture(1900, 1200), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(reading.text, "第1塊\n\n第2塊")
+
+    @unittest.skipUnless(opencc_converter("s2t.json") is not None, "容器裡沒有 opencc")
+    async def test_simplified_glyphs_are_restored_and_names_left_for_later(self):
+        """簡體字形在這裡換回繁體；名稱校正不在這裡做（存起來的是校正前的字，拿出來時才校正）。"""
+        llm = FakeLLM(lambda model, nth: "装備：無常凶鷲；共鳴回路")
+        reading = await self.reader(llm).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(reading.text, "裝備：無常凶鷲；共鳴回路")
+        self.assertNotIn("name_fixes", reading.detail)
+
+    async def test_empty_code_fences_and_no_text_sentences_count_as_no_text(self):
+        data = picture(1000, 6000, text_blocks=12)
+        replies = ["```markdown\n\n```", "The image provided does not contain any text content.", "```markdown\n武器：安魂\n```"]
+        llm = FakeLLM(lambda model, nth: replies[nth] if nth < len(replies) else "")
+        reading = await self.reader(llm).read(data, ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(reading.text, "武器：安魂")
+
+    async def test_circled_numbers_written_as_markup_come_back_as_circled_numbers(self):
+        llm = FakeLLM(lambda model, nth: "$ \\textcircled{1} $莉莉起手；$\\textcircled{12}$收尾；$ \\textcircled{99} $照舊")
+        reading = await self.reader(llm).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(reading.text, "①莉莉起手；⑫收尾；$ \\textcircled{99} $照舊")
+
+    async def test_large_image_with_a_few_characters_is_marked_mostly_graphic(self):
+        llm = FakeLLM(lambda model, nth: "Lv. 64")
+        large = await self.reader(llm).read(picture(1200, 1000), ocr_model=OCR_MODEL, trace="t")
+        small = await self.reader(llm).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertTrue(large.detail.get("mostly_graphic"))
+        self.assertNotIn("mostly_graphic", small.detail)
+
+
+class OcrFailureTest(ReaderTestBase):
+    async def test_ocr_error_hands_this_image_to_the_main_model_and_pauses_the_ocr_model(self):
+        def reply(model, nth):
+            return LlmAPIError("HTTP 500", status=500, detail="boom") if model == OCR_MODEL else "主模型讀到的字"
+
+        llm = FakeLLM(reply)
+        reader = self.reader(llm)
+        reading = await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual((reading.text, reading.engine, reading.model), ("主模型讀到的字", "vision", MAIN_MODEL))
+        self.assertEqual(reading.detail["ocr_error"], "LlmAPIError")
+        self.assertEqual(self.alerts.emitted, [(ALERT_KIND, "ocr", "warning")])
+
+        self.assertIsNone(await reader.available_ocr())                    # 剛出過錯：這段時間不用它，也不去問後端
+        self.assertEqual(llm.loaded_checks, [])
+        self.clock.now += self.settings.ocr_retry_seconds + 1
+        self.assertEqual(await reader.available_ocr(), OCR_MODEL)          # 時間到了才再試
+
+    async def test_during_the_pause_the_given_ocr_model_is_not_tried_again(self):
+        """同一篇文章讀到一半讀字模型出錯：呼叫端手上的 ocr_model 還是舊的，後面幾張不再試它，直接由主模型讀。"""
+        llm = FakeLLM(lambda model, nth: LlmAPIError("HTTP 500", status=500) if model == OCR_MODEL else "字")
+        reader = self.reader(llm)
+        await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(llm.models_called(), [OCR_MODEL, MAIN_MODEL])
+        reading = await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(llm.models_called(), [OCR_MODEL, MAIN_MODEL, MAIN_MODEL])
+        self.assertEqual(reading.engine, "vision")
+        self.clock.now += self.settings.ocr_retry_seconds + 1
+        await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(llm.models_called()[3], OCR_MODEL)                # 停用時間過了，再試讀字模型
+
+    async def test_owner_retest_ends_the_pause_early(self):
+        llm = FakeLLM(lambda model, nth: LlmAPIError("HTTP 500", status=500) if model == OCR_MODEL else "字")
+        reader = self.reader(llm)
+        await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertIsNone(await reader.available_ocr())
+        self.assertTrue(reader.ocr_paused())
+        reader.resume_ocr()
+        self.assertFalse(reader.ocr_paused())
+        self.assertEqual(await reader.available_ocr(), OCR_MODEL)
+
+    async def test_ocr_requests_never_ask_the_backend_to_restart_the_model(self):
+        """群主在後端載入的讀字模型：出錯也不讓後端重開它（重開＝卸載再載入，載入失敗會把其他模型一起卸掉）。"""
+        llm = FakeLLM(lambda model, nth: "字")
+        await self.reader(llm).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        await self.reader(llm).read(picture(800, 600), ocr_model=None, trace="t")
+        self.assertEqual([(call["model"], call.get("self_heal", True)) for call in llm.calls],
+                         [(OCR_MODEL, False), (MAIN_MODEL, True)])
+
+    async def test_whole_backend_down_does_not_pause_the_ocr_model(self):
+        """整個後端連不上不是讀字模型的問題：不停用、不通知群主，照原錯誤往外丟（主模型一樣連不上）。"""
+        for error in (LlmConnectionError("連不上"), LlmTimeoutError("連線逾時")):
+            with self.subTest(error=type(error).__name__):
+                self.alerts.emitted.clear()
+                llm = FakeLLM(lambda model, nth, error=error: error)
+                reader = self.reader(llm)
+                with self.assertRaises(type(error)):
+                    await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+                self.assertEqual(llm.models_called(), [OCR_MODEL])
+                self.assertFalse(reader.ocr_paused())
+                self.assertEqual(self.alerts.emitted, [])
+
+    async def test_ocr_model_timing_out_or_stuck_pauses_it(self):
+        """等回應等到逾時、讀字模型的行程卡死：是讀字模型的問題，照樣停用、改由主模型讀。"""
+        for error in (LlmTimeoutError("讀太久", waited_for_reply=True), LlmConnectionError("卡死", wedged=True)):
+            with self.subTest(error=str(error)):
+                llm = FakeLLM(lambda model, nth, error=error: error if model == OCR_MODEL else "主模型讀到的字")
+                reader = self.reader(llm)
+                reading = await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+                self.assertEqual((reading.engine, reading.text), ("vision", "主模型讀到的字"))
+                self.assertTrue(reader.ocr_paused())
+
+
+class MainModelPathTest(ReaderTestBase):
+    async def test_without_an_ocr_model_the_main_model_reads_a_limited_number_of_pieces(self):
+        data = picture(1000, 6000, text_blocks=12)
+        llm = FakeLLM(lambda model, nth: "主模型讀到的字")
+        reading = await self.reader(llm, vision_max_pieces=2).read(data, ocr_model=None, trace="t")
+        self.assertEqual((reading.text, reading.engine, reading.model, reading.status), ("主模型讀到的字", "vision", MAIN_MODEL, "ok"))
+        self.assertEqual(llm.models_called(), [MAIN_MODEL])
+        message = llm.calls[0]["messages"][0]
+        self.assertEqual(message["content"], "把圖上的字寫出來")
+        self.assertEqual(len(message["images"]), 2)
+        self.assertTrue(reading.detail["not_all_read"])                    # 沒讀完要講，不能讓上一層以為整張都讀了
+
+    async def test_main_model_saying_there_is_no_text_is_empty(self):
+        reading = await self.reader(FakeLLM(lambda model, nth: NO_TEXT)).read(picture(800, 600), ocr_model=None, trace="t")
+        self.assertEqual((reading.status, reading.text), ("empty", ""))
+
+    async def test_main_model_writing_nothing_is_empty_not_an_error(self):
+        """主模型什麼都沒寫算圖上沒字：當成出錯的話，沒字的圖每次都要重讀。"""
+        llm = FakeLLM(lambda model, nth: "")
+        reading = await self.reader(llm).read(picture(800, 600), ocr_model=None, trace="t")
+        self.assertEqual((reading.status, reading.engine), ("empty", "vision"))
+        self.assertTrue(llm.calls[0]["allow_empty"])
+
+    async def test_main_model_error_is_raised_to_the_caller(self):
+        llm = FakeLLM(lambda model, nth: LlmTimeoutError("逾時"))
+        with self.assertRaises(LlmTimeoutError):
+            await self.reader(llm).read(picture(800, 600), ocr_model=None, trace="t")
+
+
+def sent_image_size(call: dict) -> tuple[int, int]:
+    """這次呼叫送出的圖的大小（讀字模型的 OpenAI 格式，或主模型的 images 欄位）。"""
+    message = call["messages"][0]
+    if "images" in message:
+        data = base64.b64decode(message["images"][0])
+    else:
+        data = base64.b64decode(message["content"][0]["image_url"]["url"].split(",", 1)[1])
+    return Image.open(BytesIO(data)).size
+
+
+class ScreenUpscaleTest(ReaderTestBase):
+    def setUp(self):
+        super().setUp()
+        self.settings = AskAIImageReadSettings()                          # 預設：放大兩倍
+
+    async def test_ocr_reads_an_upscaled_grid_with_budgets_from_the_scaled_size(self):
+        data = picture(1600, 900)
+        plan = plan_slices(decode(data, max_pixels=10**9).image, SliceRules(screen_scale=self.settings.screen_scale, tile_pixels=self.settings.tile_pixels))
+        self.assertGreater(len(plan.pieces), 1)
+        llm = FakeLLM(lambda model, nth: f"第{nth + 1}格")
+        reading = await self.reader(llm).read(data, ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(reading.text, "\n\n".join(f"第{n + 1}格" for n in range(len(plan.pieces))))
+        self.assertEqual(llm.models_called(), [OCR_MODEL] * len(plan.pieces))
+        s = self.settings
+        for call, piece in zip(llm.calls, plan.pieces):
+            left, top, right, bottom = piece.box(1600)
+            self.assertEqual(sent_image_size(call), (round((right - left) * 2), round((bottom - top) * 2)))
+            self.assertEqual(call["max_tokens"],
+                             s.ocr_context_tokens - math.ceil(piece.scaled_pixels(1600) / s.ocr_pixels_per_token) - 64)
+
+    async def test_main_model_sees_the_screen_whole_and_unscaled(self):
+        llm = FakeLLM(lambda model, nth: "主模型讀到的字")
+        await self.reader(llm).read(picture(1600, 900), ocr_model=None, trace="t")
+        self.assertEqual(llm.models_called(), [MAIN_MODEL])
+        self.assertEqual(len(llm.calls[0]["messages"][0]["images"]), 1)
+        self.assertEqual(sent_image_size(llm.calls[0]), (1600, 900))
+
+    async def test_halves_of_a_single_upscaled_piece_stay_upscaled(self):
+        replies = ["寫到一半\n" + TRUNCATED_NOTE, "上半", "下半"]
+        llm = FakeLLM(lambda model, nth: replies[nth])
+        reading = await self.reader(llm).read(picture(500, 400), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(reading.text, "上半\n\n下半")
+        self.assertEqual(sent_image_size(llm.calls[0]), (1000, 800))
+        self.assertEqual(sum(sent_image_size(call)[1] for call in llm.calls[1:]), 800)   # 兩塊加起來還是放大後的高
+
+
+class AvailableOcrTest(ReaderTestBase):
+    async def test_not_configured_means_none_without_asking_the_backend(self):
+        llm = FakeLLM(ocr_model=None)
+        self.assertIsNone(await self.reader(llm).available_ocr())
+        self.assertEqual((llm.loaded_checks, self.alerts.emitted), ([], []))
+
+    async def test_not_loaded_means_none_and_the_owner_is_told(self):
+        llm = FakeLLM(loaded=False)
+        self.assertIsNone(await self.reader(llm).available_ocr())
+        self.assertEqual(self.alerts.emitted, [(ALERT_KIND, "ocr", "warning")])
+        self.assertEqual(llm.calls, [])                                    # 只查狀態，不送任何請求去把它載入
+
+    async def test_loaded_model_is_used_and_the_alert_cleared(self):
+        self.assertEqual(await self.reader(FakeLLM(loaded=True)).available_ocr(), OCR_MODEL)
+        self.assertEqual(self.alerts.resolved, [(ALERT_KIND, "ocr")])
+
+    async def test_unknown_load_state_uses_the_configured_model(self):
+        self.assertEqual(await self.reader(FakeLLM(loaded=None)).available_ocr(), OCR_MODEL)
+        self.assertEqual((self.alerts.emitted, self.alerts.resolved), ([], []))
+
+
+class OrganizeTest(ReaderTestBase):
+    async def test_organize_gives_the_main_model_the_ocr_text_and_a_small_image(self):
+        llm = FakeLLM(lambda model, nth: "讀字模型的原文" if model == OCR_MODEL else "分段後的字")
+        reading = await self.reader(llm, organize=True).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual((reading.text, reading.engine), ("分段後的字", "ocr"))
+        self.assertEqual(llm.models_called(), [OCR_MODEL, MAIN_MODEL])
+        message = llm.calls[1]["messages"][0]
+        self.assertEqual(message["content"], "照版面分段：\n讀字模型的原文")
+        self.assertEqual(len(message["images"]), 1)
+
+    async def test_organize_failure_falls_back_to_the_ocr_text(self):
+        def reply(model, nth):
+            return "讀字模型的原文" if model == OCR_MODEL else LlmTimeoutError("逾時")
+
+        reading = await self.reader(FakeLLM(reply), organize=True).read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual(reading.text, "讀字模型的原文")
+        self.assertIs(reading.detail["organized"], False)
+        self.assertEqual(self.alerts.emitted, [])                          # 主模型整理失敗不算讀字模型壞了
+
+
+if __name__ == "__main__":
+    unittest.main()

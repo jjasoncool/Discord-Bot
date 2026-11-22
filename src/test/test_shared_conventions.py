@@ -316,6 +316,52 @@ def _find_official_media_domain(path: Path) -> list[int]:
     return hits
 
 
+_UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", "_fetch_bytes", "urlopen"}
+
+
+def _find_unchecked_image_downloads(path: Path) -> list[int]:
+    """讀文章裡的圖（`llm/retrievers/images/`）自己開連線、或用不比對圖床的下載函式。圖片網址出自群友貼文：
+    只有 `download_image`＋`public_only_session` 每一跳都比對名單、不連內部網路位址；aiohttp 預設會自己跟著轉址。"""
+    if "/llm/retrievers/images/" not in path.as_posix():
+        return []
+    hits = []
+    for node in ast.walk(_parse(path)):
+        name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+        if name in _UNCHECKED_DOWNLOADS:
+            hits.append(node.lineno)
+    return hits
+
+
+def _find_unrestricted_image_decoding(path: Path) -> list[int]:
+    """讀文章裡的圖（`llm/retrievers/images/`）自己用 Pillow 開下載來的檔案，或縮圖時沒限定格式。檔案是任何人都能
+    指定的：只有 `image_slices.decode` 只用 `DOWNLOAD_FORMATS` 的解析器開、先看像素數、解完再比一次、壞檔不往外丟；
+    ICO、ICNS 這類格式裡包著不照宣告尺寸的圖，只看檔頭擋不住。"""
+    if "/llm/retrievers/images/" not in path.as_posix():
+        return []
+    return _find_unrestricted_image_decoding_in_tree(_parse(path))
+
+
+def _find_unrestricted_image_decoding_in_tree(tree: ast.AST) -> list[int]:
+    """`Image.open`，以及每一個用到 `fit_for_vision` 的地方——直接叫、`partial` 包起來、整個函式交給 `to_thread`
+    都算——除非那次呼叫（或包它的 `partial`）有給 `formats=`。"""
+    def name_of(node: ast.AST) -> str | None:
+        return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+
+    restricted: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and any(keyword.arg == "formats" for keyword in node.keywords):
+            target = node.args[0] if name_of(node.func) == "partial" and node.args else node.func
+            restricted.add(id(target))
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "open" and name_of(node.value) == "Image":
+            hits.append(node.lineno)
+        elif name_of(node) == "fit_for_vision" and isinstance(getattr(node, "ctx", None), ast.Load) \
+                and id(node) not in restricted:
+            hits.append(node.lineno)
+    return sorted(hits)
+
+
 def _find_hardcoded_bahamut_floor_urls(path: Path) -> list[int]:
     """找寫死的巴哈「單一樓層」網址（`Co.php`）。走 AST 的理由同 `_find_hardcoded_article_urls`。
 
@@ -901,6 +947,18 @@ def _find_guardrails_path_uses(path: Path) -> list[int]:
 
 
 RULES = [
+    Rule(
+        name="讀文章裡的圖：下載網址",
+        finder=_find_unchecked_image_downloads,
+        canonical="llm.preprocess.vision_image.download_image（每一跳比對 sources.allowed_image_url）＋ public_only_session",
+        allowed=set(),
+    ),
+    Rule(
+        name="讀文章裡的圖：解開下載來的檔案",
+        finder=_find_unrestricted_image_decoding,
+        canonical="llm.preprocess.image_slices.decode；縮圖用 fit_for_vision(formats=vision_image.DOWNLOAD_FORMATS)",
+        allowed=set(),
+    ),
     Rule(
         name="OpenCC 轉換器的載入（簡繁字形）",
         pattern=r"OpenCC\(",
@@ -1556,6 +1614,31 @@ class DiscordUrlFinderTests(unittest.TestCase):
 
     def test_ignores_docstrings_and_comments(self):
         src = '"""網址長得像 https://discord.com/channels/g/t。"""\n# https://discord.com/channels/x/y\nx = 1\n'
+        self.assertEqual(self._scan(src), [])
+
+
+class ImageDecodingFinderTests(unittest.TestCase):
+    """「解開下載來的檔案只走 decode」規則的偵測器：抓 `Image.open`、沒給 `formats=` 的 `fit_for_vision`（含 partial 包起來的）。"""
+
+    def _scan(self, src):
+        return _find_unrestricted_image_decoding_in_tree(ast.parse(src))
+
+    def test_catches_direct_opening_and_unrestricted_thumbnails(self):
+        src = (
+            "im = Image.open(BytesIO(data))\n"
+            "small = fit_for_vision(data)\n"
+            "small = await asyncio.to_thread(partial(fit_for_vision, max_side=512), data)\n"
+            "small = vision_image.fit_for_vision(data, max_side=512)\n"
+            "small = await asyncio.to_thread(fit_for_vision, data)\n"
+        )
+        self.assertEqual(self._scan(src), [1, 2, 3, 4, 5])
+
+    def test_restricted_calls_pass(self):
+        src = (
+            "decoded = decode(data, max_pixels=10)\n"
+            "small = fit_for_vision(data, formats=DOWNLOAD_FORMATS)\n"
+            "small = await asyncio.to_thread(partial(fit_for_vision, formats=DOWNLOAD_FORMATS), data)\n"
+        )
         self.assertEqual(self._scan(src), [])
 
 
