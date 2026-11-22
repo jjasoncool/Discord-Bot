@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sys_settings.paths import ARTICLES_DB, sqlite_readonly_uri
+from services.source_urls import official_image_urls
 from typing import List, Optional
 
 # 注意：discord / ChannelConfig / StateDB 等相依只在 maybe_schedule_events 內 lazy import，
@@ -276,11 +277,9 @@ async def _download_image_bytes(url: Optional[str], *, max_bytes: int = 8 * 1024
 
 
 def _first_content_image(html_text: Optional[str]) -> Optional[str]:
-    """從 HTML 內文抓第一張 <img> 的 src（封面欄位皆空時的 fallback，對齊 embed 取圖）。"""
-    if not html_text:
-        return None
-    m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', html_text)
-    return m.group(1) if m else None
+    """公告內文的第一張圖（封面欄位都空的時候用；和轉發的 embed 取同一張）。"""
+    images = official_image_urls(html_text)
+    return images[0] if images else None
 
 
 # ── 規劃（純：不碰 discord/db；產出待建清單） ──

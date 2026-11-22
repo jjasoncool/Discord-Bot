@@ -14,7 +14,7 @@ from utils.discord_content import post_to_channel
 
 from .base_monitor import BaseContentMonitor, content_send_lock
 # 官方原文網址的唯一來源在 services.source_urls；這裡轉出去，舊的 import 路徑照樣能用
-from services.source_urls import OFFICIAL_ARTICLE_URL, official_article_url  # noqa: F401
+from services.source_urls import OFFICIAL_ARTICLE_URL, official_article_url, official_image_urls  # noqa: F401
 
 # 設置日誌器（使用統一配置）
 logger = logging.getLogger(__name__)
@@ -32,7 +32,6 @@ class ArticleMonitor(BaseContentMonitor):
     """官方文章更新類別"""
 
     # 網站配置
-    BASE_URL = "https://hw-media-cdn-mingchao.kurogame.com"
     WEBSITE_NAME = "鳴潮官方網站"
 
     def __init__(self, bot, scraper_api_url: str = "http://scraper:8000"):
@@ -107,22 +106,10 @@ class ArticleMonitor(BaseContentMonitor):
 
         logger.debug(f"開始解析 HTML 內容，長度: {len(html_content)} 字符")
 
-        # 使用 BeautifulSoup 提取圖片
+        # 圖片網址：公告 HTML 怎麼取圖只有 source_urls 那一份
         images = []
         try:
-            soup = BeautifulSoup(html_content, 'html.parser')
-            img_tags = soup.find_all('img')
-            logger.debug(f"找到 {len(img_tags)} 個 img 標籤")
-            for i, img in enumerate(img_tags):
-                src = img.get('src')
-                if src:
-                    if src.startswith('//'):
-                        src = 'https:' + src
-                    elif src.startswith('/'):
-                        src = self.BASE_URL + src
-                    elif not src.startswith('http'):
-                        src = f"{self.BASE_URL}/" + src.lstrip('/')
-                    images.append(src)
+            images = official_image_urls(html_content)
             logger.debug(f"最終提取到 {len(images)} 張圖片: {images}")
         except Exception as e:
             logger.error(f"BeautifulSoup 解析失敗: {e}")

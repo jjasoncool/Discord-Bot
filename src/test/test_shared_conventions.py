@@ -291,6 +291,31 @@ def _find_hardcoded_article_urls(path: Path) -> list[int]:
     return hits
 
 
+def _find_img_tag_lookups(path: Path) -> list[int]:
+    """找自己從 HTML 撈 `<img>` 的地方（`find_all("img")`、`select("img")`、`find("img")`）。走 AST 的理由同
+    `_find_hardcoded_article_urls`：標籤名只活在字串裡。
+
+    起因：官網公告取圖片網址原本公告轉發與活動排程各寫一份，相對路徑補官方媒體站的規則只有一邊有；
+    讀圖也要同一份。
+    """
+    hits = []
+    for node in ast.walk(_parse(path)):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("find_all", "findAll", "find", "select", "select_one") and node.args
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value == "img"):
+            hits.append(node.lineno)
+    return hits
+
+
+def _find_official_media_domain(path: Path) -> list[int]:
+    """找寫死的官方媒體站網域（公告圖片的完整網址前綴）。走 AST 的理由同 `_find_hardcoded_article_urls`。"""
+    hits = []
+    for node in ast.walk(_parse(path)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "hw-media-cdn-mingchao.kurogame.com" in node.value:
+            hits.append(node.lineno)
+    return hits
+
+
 def _find_hardcoded_bahamut_floor_urls(path: Path) -> list[int]:
     """找寫死的巴哈「單一樓層」網址（`Co.php`）。走 AST 的理由同 `_find_hardcoded_article_urls`。
 
@@ -1195,6 +1220,19 @@ RULES = [
         pattern=r"def\s+_?\w*rrf\w*\s*\(",
         canonical="utils.rank_fusion（rrf_score／fuse_rankings）",
         allowed={"utils/rank_fusion.py"},
+    ),
+    Rule(
+        name="從官網公告 HTML 取圖片網址（相對路徑要補成官方媒體站）",
+        finder=_find_img_tag_lookups,
+        canonical="services.source_urls.official_image_urls(html)",
+        # 爬蟲是獨立容器，看不到 services；它解析的是別的網站
+        allowed={"services/source_urls.py", "scraper/"},
+    ),
+    Rule(
+        name="官方媒體站的網域（公告圖片的相對路徑補成完整網址）",
+        finder=_find_official_media_domain,
+        canonical="services.source_urls.OFFICIAL_MEDIA_BASE",
+        allowed={"services/source_urls.py", "scraper/"},
     ),
     Rule(
         name="巴哈單一樓層網址",
