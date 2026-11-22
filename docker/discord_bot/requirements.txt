@@ -49,3 +49,8 @@ davey>=0.1.0
 mcp>=2.2,<3
 # services/search：建搜尋索引與查詢時簡轉繁（巴哈、PTT 有簡體字的文章，不轉就搜不到）
 opencc>=1.1,<2
+
+# === 讀圖 ===
+# llm/preprocess：解碼、切圖（找沒有字的列與刀口）。原本是別的套件帶進來的，切圖直接用到所以明列
+pillow
+numpy
