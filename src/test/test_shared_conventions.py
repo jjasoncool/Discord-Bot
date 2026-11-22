@@ -877,6 +877,12 @@ def _find_guardrails_path_uses(path: Path) -> list[int]:
 
 RULES = [
     Rule(
+        name="OpenCC 轉換器的載入（簡繁字形）",
+        pattern=r"OpenCC\(",
+        canonical="utils.chinese_text.opencc_converter(config)；要給人看的字只換錯的字形用 traditional_glyphs",
+        allowed={"utils/chinese_text.py"},
+    ),
+    Rule(
         name="全站時區",
         finder=_find_hardcoded_utc_offsets,
         canonical="sys_settings.time_settings.APP_TZ",

@@ -11,6 +11,8 @@ from functools import lru_cache
 
 from bs4 import BeautifulSoup
 
+from utils.chinese_text import opencc_converter
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,12 +37,10 @@ def html_to_text(html: str | None) -> str:
 @lru_cache(maxsize=1)
 def _converter():
     """簡轉繁的轉換器；沒裝 opencc 時回 None，搜尋照常可用，只是簡體內容會漏。"""
-    try:
-        import opencc
-    except ImportError:
+    converter = opencc_converter("s2t.json")
+    if converter is None:
         logger.warning("沒有安裝 opencc：簡體字不會轉成繁體，搜尋簡體寫的內容會漏")
-        return None
-    return opencc.OpenCC("s2t.json")
+    return converter
 
 
 def has_chinese_converter() -> bool:
