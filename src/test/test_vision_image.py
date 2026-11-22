@@ -6,6 +6,7 @@
 抓圖守的底線：先抓 Discord 代理的縮小版、不行才抓原檔，兩邊上限都是 10 MB；代理的寬高照原圖比例、
 簽章參數原樣留著；動圖給最多 4 張 PNG 關鍵幀（長邊 512），靜態圖給一張 JPEG（長邊 1280）；
 兩邊都抓不到時什麼都不給、記一行 log、說得出是不是太大；解碼不在主流程上跑。
+讀圖下載（網址出自群友貼文）：每一跳都比對名單、轉址全部共用一個時限；下載來的檔案縮圖時只用限定的格式開；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）。
 
 執行：
     cd src && python -m unittest test.test_vision_image -v
@@ -28,7 +29,8 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm.preprocess import vision_image
-from llm.preprocess.vision_image import (
+from llm.preprocess.vision_image import (  # noqa: E402
+    InternalAddressError, download_image, public_addresses, public_only_session,
     MAX_FETCH_BYTES,
     RemoteImage,
     extract_key_frames,
@@ -201,6 +203,14 @@ class FitForVisionTests(unittest.TestCase):
         self.assertIsNone(fit_for_vision(b"not an image"))
         self.assertIsNone(fit_for_vision(b""))
 
+    def test_formats_limit_which_parsers_open_the_file(self):
+        """下載來的檔案只用 DOWNLOAD_FORMATS 的解析器開：BMP 這類格式給了限制就打不開。"""
+        buf = BytesIO()
+        Image.new("RGB", (64, 64), (10, 200, 10)).save(buf, format="BMP")
+        self.assertIsNotNone(fit_for_vision(buf.getvalue()))
+        self.assertIsNone(fit_for_vision(buf.getvalue(), formats=vision_image.DOWNLOAD_FORMATS))
+        self.assertIsNotNone(fit_for_vision(_png(), formats=vision_image.DOWNLOAD_FORMATS))
+
 
 @unittest.skipUnless(HAS_PIL, "需要 Pillow")
 class SelectKeyFramesTests(unittest.TestCase):
@@ -302,6 +312,132 @@ class RemoteImageTests(unittest.TestCase):
         self.assertIsNone(remote_image(None))
 
 
+class DownloadImageTest(unittest.TestCase):
+    """讀圖下載（網址出自群友貼文）：轉址每一跳都比對名單、名單外的一次都不連；邊讀邊算大小；失敗分種類。"""
+
+    def test_image_comes_back_and_redirects_are_never_left_to_aiohttp(self):
+        site = _Site({A: _Page(body=b"img")})
+        with mock.patch.object(vision_image, "_monotonic", lambda: 100.0):
+            got = _download(site, A)
+        self.assertEqual((got.data, got.kind), (b"img", ""))
+        allow_redirects, timeout = site.options
+        self.assertFalse(allow_redirects)
+        self.assertEqual((timeout.total, timeout.sock_connect), (20, 5))
+
+    def test_redirects_share_one_time_limit(self):
+        """每一跳只給剩下的時間：一跳用掉 15 秒，第二跳只剩 5 秒，第三跳之前時間就到了、不再連。"""
+        clock = [100.0]
+        C = "https://truth.bahamut.com.tw/s01/c.JPG"
+        site = _Site({A: _Page(302, location=B), B: _Page(302, location=C), C: _Page(body=b"img")})
+        timeouts = []
+        original_get = site.get
+
+        def slow_get(url, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            clock[0] += 15
+            return original_get(url, **kwargs)
+
+        site.get = slow_get
+        with mock.patch.object(vision_image, "_monotonic", lambda: clock[0]):
+            got = _download(site, A)
+        self.assertEqual((got.data, got.kind, got.reason), (None, "retry", "下載超過時限"))
+        self.assertEqual(site.asked, [A, B])
+        self.assertEqual([(t.total, t.sock_connect) for t in timeouts], [(20, 5), (5, 5)])
+
+    def test_redirect_inside_the_list_is_followed_relative_or_not(self):
+        site = _Site({A: _Page(302, location="/s01/b.JPG"), B: _Page(body=b"img")})
+        self.assertEqual(_download(site, A).data, b"img")
+        self.assertEqual(site.asked, [A, B])
+
+    def test_redirect_out_of_the_list_is_never_connected(self):
+        for target in ("http://pgvector:5432/", "//evil.example/x.png", "https://127.0.0.1/x.png",
+                       "https://truth.bahamut.com.tw@evil.example/x.png", "file:///etc/passwd"):
+            with self.subTest(target=target):
+                site = _Site({A: _Page(302, location=target)})
+                got = _download(site, A)
+                self.assertEqual((got.data, got.kind), (None, "refused"))
+                self.assertEqual(site.asked, [A])                  # 名單外的那一跳一次都沒連
+
+    def test_start_outside_the_list_is_never_connected(self):
+        site = _Site({})
+        self.assertEqual(_download(site, "http://pgvector:5432/").kind, "refused")
+        self.assertEqual(site.asked, [])
+
+    def test_too_many_redirects_and_redirect_without_target_are_refused(self):
+        chain = {f"https://i.imgur.com/{n}.png": _Page(301, location=f"https://i.imgur.com/{n + 1}.png") for n in range(10)}
+        site = _Site(chain)
+        got = _download(site, "https://i.imgur.com/0.png", max_redirects=3)
+        self.assertEqual((got.kind, got.reason), ("refused", "轉址太多次"))
+        self.assertEqual(len(site.asked), 4)
+        self.assertEqual(_download(_Site({A: _Page(302)}), A).kind, "refused")
+
+    def test_status_codes_split_into_gone_and_retry(self):
+        for status, kind in ((404, "gone"), (410, "gone"), (403, "gone"), (400, "gone"), (451, "gone"),
+                             (429, "retry"), (408, "retry"), (425, "retry"), (500, "retry"), (503, "retry")):
+            with self.subTest(status=status):
+                got = _download(_Site({A: _Page(status)}), A)
+                self.assertEqual((got.data, got.kind, got.reason), (None, kind, f"HTTP {status}"))
+
+    def test_network_errors_and_empty_bodies_are_retry(self):
+        import aiohttp
+
+        for error in (aiohttp.ClientConnectionError("斷了"), aiohttp.ClientPayloadError("沒讀完"), TimeoutError()):
+            with self.subTest(error=type(error).__name__):
+                self.assertEqual(_download(_Site({A: _Page(error=error)}), A).kind, "retry")
+        self.assertEqual(_download(_Site({A: _Page(body=b"")}), A).kind, "retry")
+
+    def test_size_is_counted_while_reading(self):
+        page = _Page(body=b"x" * 50_000)                            # 對方沒先講大小
+        got = _download(_Site({A: page}), A, max_bytes=1000)
+        self.assertEqual(got.kind, "too_big")
+        self.assertLess(page.content.read_bytes, 1000 + 2 * page.content.chunk)   # 超過就停，不讀完
+        declared = _Page(body=b"x" * 5000, content_length=5000)
+        self.assertEqual(_download(_Site({A: declared}), A).kind, "too_big")
+        self.assertEqual(declared.content.read_bytes, 0)            # 先講了太大就一個位元組都不讀
+
+    def test_session_does_not_decompress_keep_cookies_use_proxies_or_send_a_user_agent(self):
+        import aiohttp
+
+        async def check():
+            session = public_only_session()
+            try:
+                self.assertFalse(session.auto_decompress)              # gzip 炸彈不在記憶體裡展開
+                self.assertIsInstance(session.cookie_jar, aiohttp.DummyCookieJar)
+                self.assertFalse(session.trust_env)
+                self.assertEqual(session.headers.get("Accept-Encoding"), "identity")
+                self.assertNotIn("User-Agent", session.headers)         # 不帶識別字串：imgur 擋程式庫預設的（429）
+                self.assertIn("User-Agent", session.skip_auto_headers) # aiohttp 也不自己補上預設的
+            finally:
+                await session.close()
+
+        asyncio.run(check())
+
+    def test_name_resolving_inside_is_refused(self):
+        """真的解析 localhost（不連外網）：解析到內部網路的主機要被擋下、算成不去，不是晚點再試。"""
+        async def run():
+            session = public_only_session()
+            try:
+                return await download_image(session, "http://localhost:9/x.png", allowed=lambda url: True,
+                                            max_bytes=1000, timeout=5, connect_timeout=2)
+            finally:
+                await session.close()
+
+        got = asyncio.run(run())
+        self.assertEqual((got.data, got.kind), (None, "refused"))
+
+
+class PublicAddressesTest(unittest.TestCase):
+    def test_only_public_addresses_are_kept(self):
+        found = [{"host": "10.0.0.5"}, {"host": "8.8.8.8"}, {"host": "2606:4700:4700::1111"}, {"host": "192.168.3.2"}]
+        self.assertEqual([item["host"] for item in public_addresses(found, "x")], ["8.8.8.8", "2606:4700:4700::1111"])
+
+    def test_nothing_public_is_an_error(self):
+        inside = ["127.0.0.1", "10.1.2.3", "172.18.0.6", "192.168.56.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",
+                  "::1", "fc00::1", "fe80::1%eth0", "::ffff:127.0.0.1", "不是位址"]
+        with self.assertRaises(InternalAddressError):
+            public_addresses([{"host": host} for host in inside], "x")
+
+
 class _Resp:
     def __init__(self, status=200, body=b"", content_length=None, error=None):
         self.status, self.body, self.content_length, self.error = status, body, content_length, error
@@ -332,6 +468,59 @@ class _Session:
 
 def _fetch(session, image, **kwargs):
     return asyncio.run(fetch_for_vision(session, image, **kwargs))
+
+
+class _Stream:
+    def __init__(self, body, chunk=64):
+        self.body, self.chunk, self.read_bytes = body, chunk, 0
+
+    async def iter_chunked(self, n):
+        for start in range(0, len(self.body), self.chunk):
+            piece = self.body[start:start + self.chunk]
+            self.read_bytes += len(piece)
+            yield piece
+
+
+class _Page:
+    """`download_image` 看到的一個回應：狀態、轉址目標、宣告的大小、分段讀的內容。"""
+
+    def __init__(self, status=200, body=b"", location=None, content_length=None, error=None):
+        self.status, self.content_length, self.error = status, content_length, error
+        self.headers = {"Location": location} if location else {}
+        self.content = _Stream(body)
+
+    async def __aenter__(self):
+        if self.error is not None:
+            raise self.error
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _Site:
+    """照網址回 `_Page`（沒列的回 404）；記下連過哪些網址、有沒有關掉自動轉址、時限怎麼設。"""
+
+    def __init__(self, pages):
+        self.pages, self.asked = pages, []
+
+    def get(self, url, *, allow_redirects=True, timeout=None):
+        self.asked.append(url)
+        self.options = (allow_redirects, timeout)
+        return self.pages.get(url) or _Page(404)
+
+
+A, B = "https://truth.bahamut.com.tw/s01/a.JPG", "https://truth.bahamut.com.tw/s01/b.JPG"
+
+
+def _allowed(url):
+    return urlsplit(url).hostname in ("truth.bahamut.com.tw", "i.imgur.com")
+
+
+def _download(site, url, **kwargs):
+    options = dict(allowed=_allowed, max_bytes=1000, timeout=20, connect_timeout=5)
+    options.update(kwargs)
+    return asyncio.run(download_image(site, url, **options))
 
 
 def _decoded(b64):

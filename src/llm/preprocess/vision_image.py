@@ -2,7 +2,8 @@
 
 架構定位：LLM 技術層（`llm.preprocess`）。依賴 Pillow、aiohttp、`utils.media_probe`（ffmpeg）；不 import discord，
 Discord 的附件、預覽物件由呼叫端交進來、這裡只讀屬性。上層：插話（附件、連結預覽）、/askai 的附件、
-看圖補字典、別的伺服器的表情、X 貼文、Telegram 過濾。
+看圖補字典、別的伺服器的表情、X 貼文、Telegram 過濾、讀文章裡的圖（`llm.retrievers.images`：下載、縮圖），
+切圖（`image_slices`：鋪白底、下載檔案的格式）。
 
 介面：
 - `remote_image(media)`：Discord 的附件或預覽上的圖 → `RemoteImage`（代理網址、原檔網址、寬高、會不會動）。
@@ -10,13 +11,20 @@ Discord 的附件、預覽物件由呼叫端交進來、這裡只讀屬性。上
 - `proxy_variant(image)`：向 Discord 媒體代理要的縮小版網址。
 - `vision_frames(data, max_frames)`：下載到的圖 → 動圖的關鍵幀（PNG）或一張靜態圖（JPEG）。
 - `download_images(session, urls, limit=)`：幾個網址各抓一張（動圖只取第一幀）。
+- `download_image(session, url, allowed=, max_bytes=, timeout=, connect_timeout=)` → `Downloaded`：讀圖抓原檔（網址出自
+  群友貼文）：每一跳都先問 `allowed`、邊讀邊算大小、轉址全部加起來不超過 `timeout`；抓不到時分成對方說沒有（`gone`）、
+  暫時的（`retry`）、不去（`refused`）、太大（`too_big`）。`public_only_session()`：給它用的連線，主機名稱解析到內部網路
+  位址就不連。下載來的檔案只用 `DOWNLOAD_FORMATS` 這幾種格式的解析器開。
 - `extract_key_frames`／`select_key_frames`／`video_key_frames`：動圖、影片挑關鍵幀；`fit_for_vision`：縮圖轉 JPEG。
+- `flatten(im)`：Pillow 圖轉 RGB，有透明度的先鋪白底。
 - `is_vision_image`、`VISION_IMAGE_EXTS`、`DEFAULT_MAX_FRAMES`、`MAX_FETCH_BYTES`：全專案唯一一份的格式、幀數、大小上限。
 
 規則：
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
 - 解碼、拆幀是 CPU 工作：`fetch_for_vision` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
 - 一張抓不到只是少一張，不往外丟例外；`fetch_for_vision` 記一行 INFO 說兩邊各是什麼原因。
+- 網址是群友寫的（文章裡的圖）就用 `download_image` 加 `public_only_session()`：aiohttp 預設會自己跟著轉址，
+  轉到哪都不再檢查，名單上的主機只要一轉址，就能把 bot 帶到任何地方（包括內部網路）。
 
 例外與決策：
 - 自己拆幀：實測當時的模型直接吃 gif 只讀得到第一幀（[全白, 紅圓, 藍方, 綠三角] 的動圖它答「空白」，追問幀數
@@ -36,12 +44,14 @@ import asyncio
 import base64
 import logging
 import shutil
+import socket
 import tempfile
+import time
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Iterable
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from utils.media_probe import probe_duration, run_media_tool
 
@@ -54,6 +64,11 @@ VISION_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
 # 單一動圖最多拆幾幀。也是唯一一份：兩邊各設一個常數遲早會漂移。
 DEFAULT_MAX_FRAMES = 4
+
+# 讀圖下載的檔案（網址出自群友貼文）只用這幾種格式的解析器開（Pillow 的格式名稱）：圖床實際只出這幾種，
+# 其他格式（TIFF、JPEG 2000、ICO、ICNS、PSD…）的解析器不對任何人都能指定的檔案開放；ICO、ICNS 這類容器裡面
+# 還包著一張不照宣告尺寸的圖，只看檔頭的像素數擋不住
+DOWNLOAD_FORMATS = ("JPEG", "PNG", "GIF", "WEBP")
 
 # 抓網路上的圖給模型：代理的縮小版、原檔都用這一個上限
 MAX_FETCH_BYTES = 10 * 1024 * 1024
@@ -82,7 +97,7 @@ def is_universal_image(data: bytes) -> bool:
     return bool(data) and (data.startswith(_JPEG_MAGIC) or data.startswith(_PNG_MAGIC))
 
 
-def _flatten(im):
+def flatten(im):
     """轉 RGB；有透明度的先鋪白底。直接 convert 會把透明的地方變成黑色，透明背景上的深色線稿就整張黑掉。"""
     if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
         from PIL import Image
@@ -96,7 +111,7 @@ def _flatten(im):
 
 def _to_png(im) -> bytes:
     buf = BytesIO()
-    _flatten(im).save(buf, format="PNG")
+    flatten(im).save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -125,7 +140,7 @@ def select_key_frames(frames: Iterable, max_frames: int = DEFAULT_MAX_FRAMES) ->
     last = None
     for idx, frame in enumerate(frames):
         # convert 一次拿到合成後的完整幀（partial frame 的 gif 直接取會破圖）
-        full = _flatten(frame)
+        full = flatten(frame)
         small = full.convert("L").resize(_COMPARE_SIZE)
         last = (idx, full, small)
         if prev_small is not None and (
@@ -174,8 +189,10 @@ def extract_key_frames(data: bytes, max_frames: int = 4, *, max_side: int | None
     return out
 
 
-def fit_for_vision(data: bytes, *, max_side: int = STATIC_MAX_SIDE, quality: int = 85) -> bytes | None:
+def fit_for_vision(data: bytes, *, max_side: int = STATIC_MAX_SIDE, quality: int = 85,
+                   formats: tuple[str, ...] | None = None) -> bytes | None:
     """縮到長邊不超過 `max_side`、轉成 JPEG（動圖取第一幀）。打不開回 None，由呼叫端決定要不要跳過這張。
+    `formats`：只用這幾種格式的解析器開（下載來的檔案給 `DOWNLOAD_FORMATS`）；None 是 Pillow 認得的都開。
 
     JPEG 是所有 vision 後端都吃的格式（`llm_service` 也一律標成 `image/jpeg` 送出），體積比 PNG 小 5～10 倍。
     """
@@ -184,9 +201,9 @@ def fit_for_vision(data: bytes, *, max_side: int = STATIC_MAX_SIDE, quality: int
     try:
         from PIL import Image
 
-        with Image.open(BytesIO(data)) as im:
+        with Image.open(BytesIO(data), formats=formats) as im:
             im.seek(0)
-            rgb = _flatten(im)
+            rgb = flatten(im)
         rgb.thumbnail((max_side, max_side))
         buf = BytesIO()
         rgb.save(buf, format="JPEG", quality=quality)
@@ -382,6 +399,125 @@ async def _fetch_bytes(session, url: str, *, max_bytes: int, timeout: float) -> 
     if len(data) > max_bytes:
         return None, f"{_TOO_BIG}（{len(data) / 1024 / 1024:.1f} MB）"
     return data, ""
+
+
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+#: 4xx 裡算暫時的：逾時、太早、請求太多；其餘 4xx 是對方說沒有或不給
+_RETRY_4XX = frozenset({408, 425, 429})
+#: 下載時限看的時鐘（測試換成假的）
+_monotonic = time.monotonic
+
+
+@dataclass(frozen=True)
+class Downloaded:
+    """一次下載的結果：`data` 有值就是抓到了。抓不到時 `reason` 給 log 與說明，`kind` 是哪一種：
+    `gone`（404、410、403 這類對方說沒有或不給）、`retry`（429、5xx、逾時、連線斷掉、空檔，晚點再試）、
+    `refused`（轉到名單外、轉址太多次、解析到內部網路位址，不去）、`too_big`（超過大小上限）。"""
+    data: bytes | None
+    reason: str = ""
+    kind: str = ""
+
+
+class InternalAddressError(OSError):
+    """主機名稱解析出來的位址都不在公開網路上。"""
+
+
+def public_addresses(found: list, host: str) -> list:
+    """DNS 解析結果只留公開網路的位址；一個都不剩就丟 `InternalAddressError`（不連過去）。"""
+    import ipaddress
+
+    public = []
+    for item in found:
+        try:
+            if ipaddress.ip_address(item["host"]).is_global:
+                public.append(item)
+        except ValueError:      # 帶網卡代號的 IPv6 這類位址：當成不是公開的
+            continue
+    if not public:
+        raise InternalAddressError(f"{host} 解析出來的位址都不在公開網路上")
+    return public
+
+
+def public_only_session():
+    """讀圖下載用的連線：名單上的主機名稱萬一解析到內部網路（DNS 被動了手腳），也連不過去。
+    不自動解壓（圖檔本來就壓縮過；開著的話對方送 gzip 壓過的回應，一小段網路資料就能在記憶體裡解出幾十 MB，
+    邊讀邊算的大小上限擋不到這一步）、不記 cookie、不看代理伺服器的環境變數。
+    不帶識別字串（User-Agent）：aiohttp 預設的 `Python/… aiohttp/…` 會被有的圖床照程式庫的名字擋（imgur 回 429），
+    不帶的話名單上每一台都照常給圖；也不假裝是瀏覽器（imgur 對瀏覽器式的請求反而轉去網頁版）。"""
+    import aiohttp
+    from aiohttp.abc import AbstractResolver
+
+    class PublicOnlyResolver(AbstractResolver):
+        def __init__(self) -> None:
+            self._inner = aiohttp.DefaultResolver()
+
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            return public_addresses(await self._inner.resolve(host, port, family), host)
+
+        async def close(self) -> None:
+            await self._inner.close()
+
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=PublicOnlyResolver()), auto_decompress=False,
+                                 cookie_jar=aiohttp.DummyCookieJar(), trust_env=False,
+                                 headers={"Accept-Encoding": "identity"}, skip_auto_headers=("User-Agent",))
+
+
+async def download_image(session, url: str, *, allowed, max_bytes: int, timeout: float, connect_timeout: float,
+                         max_redirects: int = 3) -> Downloaded:
+    """抓一張圖的原檔，不轉檔、不縮圖。網址出自群友貼文，所以不讓 aiohttp 自己跟轉址：每一跳都先問
+    `allowed(網址)`，名單外的不連；邊讀邊算大小，超過 `max_bytes` 就停；每一跳的連線要在 `connect_timeout` 秒內建立，
+    全部的轉址加起來不超過 `timeout` 秒（每一跳只給剩下的時間：各給一份的話，慢的主機轉幾次就吃掉好幾倍）。"""
+    import aiohttp
+
+    current = url
+    deadline = _monotonic() + timeout
+    for _ in range(max_redirects + 1):
+        if not allowed(current):
+            return Downloaded(None, "網址不在允許的圖床", "refused")
+        left = deadline - _monotonic()
+        if left <= 0:
+            return Downloaded(None, "下載超過時限", "retry")
+        try:
+            async with session.get(current, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=left, sock_connect=min(connect_timeout, left))) as resp:
+                if resp.status in _REDIRECT_STATUSES:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        return Downloaded(None, f"HTTP {resp.status} 沒有轉址目標", "refused")
+                    current = urljoin(current, location)
+                    continue
+                if resp.status != 200:
+                    return Downloaded(None, f"HTTP {resp.status}", _status_kind(resp.status))
+                declared = getattr(resp, "content_length", None)
+                if declared and declared > max_bytes:
+                    return Downloaded(None, f"{_TOO_BIG}（{declared / 1024 / 1024:.1f} MB）", "too_big")
+                data = await _read_capped(resp, max_bytes)
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            if isinstance(getattr(exc, "os_error", None), InternalAddressError):
+                return Downloaded(None, "主機解析到內部網路位址", "refused")
+            return Downloaded(None, type(exc).__name__, "retry")
+        if data is None:
+            return Downloaded(None, f"{_TOO_BIG}（超過 {max_bytes / 1024 / 1024:.0f} MB）", "too_big")
+        if not data:
+            return Downloaded(None, "空檔", "retry")
+        return Downloaded(data)
+    return Downloaded(None, "轉址太多次", "refused")
+
+
+async def _read_capped(resp, max_bytes: int) -> bytes | None:
+    """邊讀邊算，超過上限回 None、剩下的不讀：對方沒先講大小時，不能把整個回應先讀進記憶體再算。"""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in resp.content.iter_chunked(64 * 1024):
+        size += len(chunk)
+        if size > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _status_kind(status: int) -> str:
+    return "gone" if 400 <= status < 500 and status not in _RETRY_4XX else "retry"
 
 
 def _without_query(url: str | None) -> str:

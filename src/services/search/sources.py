@@ -1,10 +1,32 @@
-"""搜尋的來源登記表：每種來源怎麼從 scraper 的資料庫讀出「文件」。
+"""搜尋的來源登記表：每種來源怎麼從 scraper 的資料庫讀出「文件」、這份文件有哪些圖。
 
-**加來源＝寫一個 `Source` 子類別並放進 `SOURCES`**；搜尋工具的名稱與參數都不用動
-（MCP 的 `sources` 參數、結果的來源標籤都由這張表產生）。
+架構定位：服務層（`services.search`），只依賴標準庫、bs4（經 `text`、`source_urls`）與 `sys_settings.paths`；不碰搜尋索引。
+  上層：`SearchIndex`（同步索引、讀全文）、讀圖（`llm.retrievers.images`，在 bot 行程裡直接用這張表）。
+  下層：scraper 的資料庫（唯讀）。
 
-文件的定義：可以直接給人一個連結的那一篇。巴哈以「樓層」為單位，
-編號用 `sn`（樓層唯一編號）；`post_id#position` 在資料庫裡有重複，不能當 id。
+介面：
+- `SOURCES`：來源登記表（key → `Source`）；順序就是搜尋結果裡同分時的來源順序。
+- `Source.scan`／`load`／`doc_id`：掃變動、讀一份完整文件、算文件編號。
+- `Source.image_urls(con, native_key)`：這份文件裡能下載的圖片網址，照出現順序。
+- `split_doc_id(doc_id)`：把「來源:編號」拆成（來源, 原生編號）；不認得回 None。
+- `allowed_image_url(url)`：讀圖能不能去下載這個網址（主機在 `IMAGE_HOSTS`）；下載時每一次轉址都要再問一次。
+- `open_scraper_db(path)`：唯讀開 scraper 的資料庫（欄位用名字取）。
+- `ArticleSource.official_texts(con)`／`official_version(con)`：全部官網公告的標題與內文、判斷有沒有變的記號。
+
+規則：
+- **加來源＝寫一個 `Source` 子類別並放進 `SOURCES`**；搜尋工具的名稱與參數都不用動（MCP 的 `sources` 參數、
+  結果的來源標籤都由這張表產生）。哪個來源的資料在哪個欄位只寫在這裡。
+- 文件的定義：可以直接給人一個連結的那一篇。巴哈以「樓層」為單位，編號用 `sn`（樓層唯一編號）；
+  `post_id#position` 在資料庫裡有重複，不能當 id。
+
+例外與決策：
+- FB 與 PTT 的 `image_urls` 回空清單：FB 的圖片網址幾天就過期，要新的得請爬蟲重開貼文（要等幾分鐘）；
+  PTT 的圖只是內文裡的連結，有的要連過去才知道是不是圖。兩者都不是查資料庫就能給出一份可用的清單。
+- 巴哈的圖片清單不算進文件的內容 hash：圖換了文件不算變動，所以圖片文字的快取要用圖片網址當鍵。
+- `image_urls` 只回名單上的主機（`IMAGE_HOSTS`：巴哈、庫洛的官方與社群、常見的外部圖床、大公司的圖床）：網址出自
+  群友的貼文，不限主機就等於讓貼文指定 bot 去連哪一台主機。名單寫固定的主機名稱、只走預設連接埠，不用「某網域底下
+  都算」：網域底下只要有一台主機會轉址或被別人接手，名單就形同虛設。下載時每一次轉址也要在名單上
+  （`llm.preprocess.vision_image.download_image`），主機名稱解析到內部網路位址也不連。
 """
 from __future__ import annotations
 
@@ -15,9 +37,10 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional
 
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from services.search.text import html_to_text
-from services.source_urls import bahamut_floor_url, official_article_url
+from services.source_urls import OFFICIAL_MEDIA_HOSTS, bahamut_floor_url, official_article_url, official_image_urls
 from sys_settings.paths import ARTICLES_DB, sqlite_readonly_uri
 
 
@@ -49,6 +72,50 @@ def _ts(value) -> str:
     return str(value or "")[:19]
 
 
+#: 讀圖只下載這幾台主機上的圖。圖片網址是群友貼文裡寫的，不限主機的話等於讓任何人指定 bot 去連哪一台主機（包含
+#: bot 所在的內部網路）。加主機的條件：固定的主機名稱（不收「某網域底下都算」、短網址、會轉到別家的、IP、使用者能
+#: 自己開子網域的）、經營者是巴哈、庫洛或大公司、實測直接回圖。各主機在巴哈文章裡的張數與實測記在交接檔的讀圖區塊
+IMAGE_HOSTS = frozenset({
+    # 巴哈自己的：im 會轉到 p2，兩台都要在名單上轉址才走得通
+    "truth.bahamut.com.tw", "im.bahamut.com.tw", "p2.bahamut.com.tw",
+    # 常見的外部圖床；meee.com.tw 會轉到 i.meee.com.tw。meee 是例外：經營者小、和還沒加的免費小圖床同一類
+    # （網域易主的話，接手的人決定下載到的位元組與圖上的字），留著是因為巴哈文章裡很常見
+    "i.imgur.com", "i.meee.com.tw", "meee.com.tw",
+    # 庫洛的社群（庫街區）
+    "prod-alicdn-community.kurobbs.com",
+    # 大公司的圖床：X、Google Blogger、Flickr、Plurk、阿里巴巴
+    "pbs.twimg.com", "blogger.googleusercontent.com", "live.staticflickr.com", "images.plurk.com", "img.alicdn.com",
+}) | OFFICIAL_MEDIA_HOSTS
+
+
+def allowed_image_url(url) -> bool:
+    """這個網址能不能去下載：https、主機在 `IMAGE_HOSTS`、預設連接埠，沒有帳號密碼、空白與反斜線。
+    下載時每一次轉址都要再過一次，不然名單上的主機一轉址就能把 bot 帶到別處。
+    只收 https：路上能改流量的人改得了 http 回來的圖，圖上的字會當成那篇文章（可能是官方公告）的內容；
+    資料庫裡的圖片網址全是 https，名單上的主機也都有 https。"""
+    if not isinstance(url, str) or not url.startswith("https://") or any(c in url for c in "\\ \n\t\r"):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:          # 連接埠不是數字之類的壞網址
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if port is not None and port != 443:
+        return False
+    return (parts.hostname or "") in IMAGE_HOSTS
+
+
+def _downloadable(urls) -> list[str]:
+    """留下可以去下載的圖片網址（`allowed_image_url`），去掉重複、順序不變。"""
+    seen: dict[str, None] = {}
+    for url in urls:
+        if allowed_image_url(url):
+            seen.setdefault(url, None)
+    return list(seen)
+
+
 class Source:
     key: str
     label: str
@@ -65,6 +132,10 @@ class Source:
     def load(self, con: sqlite3.Connection, native_key: str) -> Optional[tuple[Doc, str]]:
         """讀一份完整文件與附加內容（推文、留言）；找不到回 None。"""
         raise NotImplementedError
+
+    def image_urls(self, con: sqlite3.Connection, native_key: str) -> list[str]:
+        """這份文件裡能下載的圖片網址，照出現順序；沒有圖、找不到文件、這種來源列不出來都回空清單。"""
+        return []
 
     def _changed_rows(self, con, cursor, columns: str):
         updated, row_id = cursor
@@ -105,6 +176,23 @@ class ArticleSource(Source):
         row = con.execute("SELECT article_id, article_title, article_content, start_time FROM article_details"
                           " WHERE article_id = ?", (int(native_key),)).fetchone()
         return (self._doc(row), "") if row else None
+
+    def image_urls(self, con, native_key):
+        if not native_key.isdigit():
+            return []
+        row = con.execute("SELECT article_content FROM article_details WHERE article_id = ?",
+                          (int(native_key),)).fetchone()
+        return _downloadable(official_image_urls(row["article_content"])) if row else []
+
+    def official_version(self, con: sqlite3.Connection) -> tuple[int, str]:
+        """公告有沒有新增或修改過的記號（篇數, 最後修改時間）：一樣就不必重讀全部內文。"""
+        row = con.execute("SELECT COUNT(*) AS n, MAX(updated_at) AS latest FROM article_details").fetchone()
+        return int(row["n"] or 0), str(row["latest"] or "")
+
+    def official_texts(self, con: sqlite3.Connection) -> Iterator[str]:
+        """每篇官網公告的標題與內文（純文字）。官方的寫法是專有名詞的準據。"""
+        for row in con.execute("SELECT article_title, article_content FROM article_details"):
+            yield f"{row['article_title'] or ''}\n{html_to_text(row['article_content'])}"
 
 
 class FacebookSource(Source):
@@ -228,6 +316,17 @@ class BahamutSource(Source):
         lines = [f"{c['user_name'] or ''}: {c['content'] or ''}" for c in comments]
         extras = ("【留言】\n" + "\n".join(lines)) if lines else ""
         return self._doc(row, thread_title), extras
+
+    def image_urls(self, con, native_key):
+        row = con.execute("SELECT content_images_json FROM bahamut_posts WHERE sn = ?"
+                          " AND COALESCE(is_deleted, 0) = 0", (native_key,)).fetchone()
+        if not row:
+            return []
+        try:
+            urls = json.loads(row["content_images_json"] or "[]")
+        except (TypeError, ValueError):
+            return []
+        return _downloadable(urls if isinstance(urls, list) else [])
 
 
 #: 來源登記表。順序就是搜尋結果裡同分時的來源順序（官方在前）。
