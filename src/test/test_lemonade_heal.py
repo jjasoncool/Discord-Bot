@@ -20,6 +20,8 @@
     沒有放棄中的模型不打 health
   - 重開失敗、還是壞、放棄經 `owner_alerts.emit` 交給介面層（私訊＋重新偵測按鈕）、救回 `inform` 一行；接的人出錯不影響原本的請求
   - 重開是後端專屬的事：只有 Lemonade 有 admin（`admin_for`），沒有 admin 的後端（Ollama）遇到同樣的 5xx 只照一般重試收尾
+  - 呼叫端說這筆不重開（`self_heal=False`，群主自己載入的讀字模型）：裝置掉了也只照一般重試
+  - 失敗分類分得出整個後端連不上（連線錯誤、連線階段逾時）和那顆模型的問題（等回應逾時、上游卡死）
   - 給人看的原因是後端自己講的那句話（`backend_message` 取最裡層的 message），不是只有「HTTP 500」
   - 四種結果各一行、帶模型與原因
 
@@ -149,6 +151,18 @@ class HealOnBackendErrorTests(HealTestBase):
         self.assertEqual(asyncio.run(client.aembedding(model="emb", input="x")), [[0.2]])
         client.admin.restart.assert_called_once()
         self.assertEqual(self.outcomes(), ["healed"])
+
+    def test_chat_request_that_must_not_heal_only_retries(self):
+        """群主自己在後端載入的模型（讀字模型）：裝置掉了也不重開它，照一般重試收尾。"""
+        ok = {"choices": [{"message": {"content": "字"}}]}
+        client = self.client(resp(500, BROKEN), resp(200, payload=ok))
+        got = asyncio.run(client.chat_completion(model="ocr", messages=[], self_heal=False))
+        self.assertEqual(got, ok)
+        client.admin.restart.assert_not_called()
+        self.assertEqual(self.events, [])
+        client = self.client(resp(500, BROKEN), resp(200, payload=ok))
+        asyncio.run(client.chat_completion(model="main", messages=[]))
+        client.admin.restart.assert_called_once()                          # 沒說不重開的照舊重開
 
     def test_unknown_5xx_is_retried_but_never_restarts(self):
         client = self.client(resp(500, "boom"), resp(500, "boom"), resp(500, "boom"))
@@ -454,6 +468,35 @@ class HealOnBackendErrorTests(HealTestBase):
         client = self.client(resp(500, BROKEN), resp(200, payload={"data": [{"embedding": [0.1]}]}))
         with self.assertLogs("utils.owner_alerts", "WARNING"):
             self.assertEqual(client.embedding(model="emb", input="x"), [[0.1]])
+
+
+class FailureKindTests(unittest.TestCase):
+    """送出失敗的分類：整個後端連不上，和「後端收到了、出事的是那顆模型或這筆請求」分得開。"""
+
+    def judge(self, exc):
+        return http_client.judge_failure(exc, label="POST", path="/chat/completions", attempt=0, max_retries=0,
+                                         retry_on_read_timeout=False).error
+
+    def test_timeouts_say_whether_the_reply_was_being_waited_for(self):
+        import httpx
+
+        waited = self.judge(httpx.ReadTimeout("讀太久"))
+        connecting = self.judge(httpx.ConnectTimeout("連不上"))
+        self.assertTrue(waited.waited_for_reply)
+        self.assertFalse(connecting.waited_for_reply)
+        self.assertFalse(http_client.is_disconnected(waited))
+        self.assertTrue(http_client.is_disconnected(connecting))
+
+    def test_stuck_upstream_is_not_the_whole_backend_being_down(self):
+        import httpx
+
+        wedged = self.judge(http_client.UpstreamWedge("upstream network_error"))
+        refused = self.judge(httpx.ConnectError("refused"))
+        self.assertTrue(wedged.wedged)
+        self.assertFalse(http_client.is_disconnected(wedged))
+        self.assertTrue(http_client.is_disconnected(refused))
+        self.assertTrue(http_client.is_unreachable(wedged))               # 寬的那個照舊都算
+        self.assertFalse(http_client.is_disconnected(LlmAPIError("HTTP 500", status=500)))
 
 
 class RestartAndVerifyTests(unittest.TestCase):

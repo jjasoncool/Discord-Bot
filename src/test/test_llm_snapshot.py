@@ -5,6 +5,7 @@
   2. backend dispatch：依 runtime.backend 從 backend_admin.snapshot_probes 挑要打哪些 endpoints
   3. 未註冊的 backend 安全跳過（不打 admin_get、不影響原本 raise）
   4. snapshot 自身爆炸時要走 warning + 仍 raise 原本錯（次要診斷不能蓋主錯）
+  5. `self_heal=False`（出錯不讓後端重開這顆模型）一路交到送出的那一層
 
 執行：
     cd src && python -m unittest test.test_llm_snapshot -v
@@ -197,6 +198,18 @@ class SnapshotOnFailureTests(unittest.TestCase):
             self._release(handler)
         msgs = [r.getMessage() for r in records]
         self.assertTrue(any("snapshot failed trace=t6" in m for m in msgs), msgs)
+
+
+class SelfHealPassThroughTests(unittest.TestCase):
+    """`chat_raw(self_heal=False)` 一路交到送出的那一層：群主自己載入的讀字模型出錯時，後端不重開它。"""
+
+    def test_self_heal_reaches_the_http_client(self):
+        svc = _make_service()
+        svc._client.chat_completion.return_value = {"choices": [{"message": {"content": "字"}}]}
+        asyncio.run(svc.chat_raw(model="ocr", messages=[], trace_id="t", self_heal=False))
+        self.assertIs(svc._client.chat_completion.await_args.kwargs["self_heal"], False)
+        asyncio.run(svc.chat_raw(model="m", messages=[], trace_id="t"))
+        self.assertIs(svc._client.chat_completion.await_args.kwargs["self_heal"], True)
 
 
 class TruncatedAnswerTests(unittest.TestCase):

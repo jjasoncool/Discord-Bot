@@ -6,9 +6,10 @@
 
 介面：
   - chat_completion／embedding／aembedding／rerank／list_models：標準端點，照 max_retries 重試。
+    chat_completion 的 `self_heal=False`：這筆出錯不叫 admin 重開模型（群主自己在後端載入、bot 不碰的那顆）。
   - chat_completion_raw／chat_completion_stream：別人組好的請求原樣送出，不重試（對方自己有退避）。
   - admin_get(path)：任何後端的唯讀觀測端點，給故障快照用；永不 raise。
-  - is_unreachable／is_backend_fault／backend_looks_broken：給呼叫端分類錯誤。
+  - is_unreachable／is_backend_fault／is_disconnected／backend_looks_broken：給呼叫端分類錯誤。
   - backend_message(exc)：錯誤裡後端自己講的那句話（給人看的原因：自癒通知、探測結果）。
   - judge_failure／raise_verdict：送出失敗的分類與丟出，admin 的管理 API 也用同一份。
   - `admin`：建構時掛上的 `BackendAdmin`（`unwrap(data)` 拆後端特有的錯誤信封、`heal(model, reason)` 重載），可為 None。
@@ -74,11 +75,31 @@ class LlmAPIError(Exception):
 
 
 class LlmConnectionError(Exception):
-    """無法連線到 LLM 後端（DNS / TCP / TLS 等已重試用盡）。"""
+    """無法連線到 LLM 後端（DNS / TCP / TLS 等已重試用盡）。`wedged`：後端有回應，是它底下那顆模型的行程卡死
+    （`UpstreamWedge`）——問題在那顆模型，不是整個後端連不上。"""
+
+    def __init__(self, message: str = "", *, wedged: bool = False) -> None:
+        super().__init__(message)
+        self.wedged = wedged
 
 
 class LlmTimeoutError(Exception):
-    """LLM 後端逾時（已重試用盡）。"""
+    """LLM 後端逾時（已重試用盡）。`waited_for_reply`：連上了、等回應等到逾時（模型還在寫或卡住，和這筆請求、
+    這顆模型有關）；False 是連線階段就逾時（連不上）。"""
+
+    def __init__(self, message: str = "", *, waited_for_reply: bool = False) -> None:
+        super().__init__(message)
+        self.waited_for_reply = waited_for_reply
+
+
+def is_disconnected(exc: BaseException) -> bool:
+    """整個後端連不上：連線錯誤、連線階段就逾時（重試用盡）。和是哪一顆模型、哪一筆請求都無關。
+
+    比 `is_unreachable` 窄：等回應等到逾時、底下那顆模型卡死不算——後端收到了這筆請求，問題出在那顆模型或這筆請求
+    （例：讀字模型逾時該停用讀字模型、改由主模型讀；整個後端連不上時停用它沒有意義，主模型一樣連不上）。"""
+    if isinstance(exc, LlmConnectionError):
+        return not exc.wedged
+    return isinstance(exc, LlmTimeoutError) and not exc.waited_for_reply
 
 
 def is_unreachable(exc: BaseException) -> bool:
@@ -192,12 +213,13 @@ def judge_failure(
     """
     more = attempt < max_retries
     if isinstance(exc, UpstreamWedge):
-        return _Verdict(LlmConnectionError(f"{label} {path} upstream backend 卡死未癒: {exc}"), more, "upstream wedge")
+        return _Verdict(LlmConnectionError(f"{label} {path} upstream backend 卡死未癒: {exc}", wedged=True), more,
+                        "upstream wedge")
     if isinstance(exc, httpx.TimeoutException):
         # 連線階段的逾時（ConnectTimeout）是網路問題照舊重試；等回應的逾時由呼叫端決定要不要
         waited_for_reply = isinstance(exc, httpx.ReadTimeout)
         retry = more and (retry_on_read_timeout or not waited_for_reply)
-        return _Verdict(LlmTimeoutError(f"{label} {path} timed out"), retry, None)
+        return _Verdict(LlmTimeoutError(f"{label} {path} timed out", waited_for_reply=waited_for_reply), retry, None)
     if isinstance(exc, httpx.RequestError):
         return _Verdict(LlmConnectionError(f"{label} {path} 連線錯誤: {exc}"), more, None)
     if isinstance(exc, LlmAPIError):
@@ -280,6 +302,7 @@ class LlmHttpClient:
         top_p: float | None = None,
         timeout: float | None = None,
         extra_body: dict[str, Any] | None = None,
+        self_heal: bool = True,
     ) -> dict[str, Any]:
         """POST /v1/chat/completions（async only）。
 
@@ -288,6 +311,8 @@ class LlmHttpClient:
 
         等回應的逾時不重試：對話請求等到逾時，代表模型還在寫（或後端卡住），不是連線抖動；
         再送兩次只會讓同一題拿著顯示卡寫三遍（實測一題卡了 12 分半）。連不上（連線階段逾時）、連線錯誤與 5xx 照樣重試。
+        `self_heal=False`：後端壞了也不叫 admin 重開這顆模型（重試照舊）。給群主自己在後端載入、bot 不該自己卸載
+        再載入的模型：有的後端載入失敗會把其他模型一起卸掉。
         """
         body: dict[str, Any] = {
             "model": model,
@@ -300,7 +325,8 @@ class LlmHttpClient:
             body["top_p"] = top_p
         if extra_body:
             body.update(extra_body)
-        return await self._apost_json("/chat/completions", body, timeout=timeout, retry_on_read_timeout=False)
+        return await self._apost_json("/chat/completions", body, timeout=timeout, retry_on_read_timeout=False,
+                                      self_heal=self_heal)
 
     async def chat_completion_raw(self, body: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         """把別人組好的 /v1/chat/completions 請求原樣送出（非串流），回後端的 JSON；**不重試**。
@@ -445,9 +471,9 @@ class LlmHttpClient:
 
     async def _asend(
         self, do_request: Callable[[], Any], *, label: str, path: str, model: str,
-        max_retries: int | None = None, retry_on_read_timeout: bool = True,
+        max_retries: int | None = None, retry_on_read_timeout: bool = True, self_heal: bool = True,
     ) -> Any:
-        """非同步版的 `_send`；重載是同步 HTTP，包 to_thread 不擋 event loop。"""
+        """非同步版的 `_send`；重載是同步 HTTP，包 to_thread 不擋 event loop。`self_heal=False` 不叫 admin 重開。"""
         max_retries = self._max_retries if max_retries is None else max_retries
         for attempt in range(max_retries + 1):
             try:
@@ -457,7 +483,7 @@ class LlmHttpClient:
             except (httpx.RequestError, LlmAPIError) as exc:
                 verdict = judge_failure(exc, label=label, path=path, attempt=attempt, max_retries=max_retries,
                                         retry_on_read_timeout=retry_on_read_timeout)
-                healed = (verdict.heal_reason is not None and self.admin is not None
+                healed = (self_heal and verdict.heal_reason is not None and self.admin is not None
                           and await asyncio.to_thread(self.admin.heal, model, verdict.heal_reason, _heal_kind(path)))
                 if not verdict.retry:
                     raise_verdict(verdict, exc)
@@ -484,11 +510,13 @@ class LlmHttpClient:
         *,
         timeout: float | None = None,
         retry_on_read_timeout: bool = True,
+        self_heal: bool = True,
     ) -> dict[str, Any]:
         eff_timeout = timeout if timeout is not None else self._timeout
         return await self._asend(
             lambda: self._async.post(self._host + "/v1" + path, json=body, timeout=eff_timeout),
             label="POST", path=path, model=str(body.get("model", "")), retry_on_read_timeout=retry_on_read_timeout,
+            self_heal=self_heal,
         )
 
     @staticmethod

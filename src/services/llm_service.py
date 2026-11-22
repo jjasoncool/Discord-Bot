@@ -516,11 +516,15 @@ class LLMService:
         trace_id: Optional[str] = None,
         max_tokens: Optional[int] = None,
         reasoning_effort: Optional[str] = None,
+        allow_empty: bool = False,
+        self_heal: bool = True,
     ) -> str:
         """底層 /v1/chat/completions：caller 自組 messages，回傳 assistant content。
 
         `max_tokens`：這次回答最多產出幾個 token（含思考），沒給就不限。/askai 給一個上限，
         一題寫不停時不會拿著顯示卡寫到逾時。
+        `allow_empty`：什麼都沒寫算正常結果，回空字串、不記異常（讀圖時一塊圖上沒有字就是這樣）。
+        `self_heal=False`：後端壞了也不重開這顆模型（群主自己在後端載入的讀字模型；重試照舊）。
 
         與 `generate_reply` 的分工：
         - `chat_raw` 只負責 HTTP、payload 組裝與錯誤分類（raise 例外）
@@ -569,6 +573,7 @@ class LLMService:
             timeout=effective_timeout,
             extra_body=extra_body,
             trace_label=trace_label,
+            self_heal=self_heal,
         )
 
         message = choice.get("message") or {}
@@ -582,6 +587,8 @@ class LLMService:
         if truncated:
             raise LLMAPIError("回答超過長度上限，沒有產出內容", kind="length",
                               detail=str({"trace": trace_label, "usage": completion.get("usage")}))
+        if allow_empty:
+            return ""
 
         # 空 content：完整 raw response 寫進 anomaly log（不污染主 log）
         anomaly_logger.error(
@@ -614,6 +621,7 @@ class LLMService:
         timeout: int,
         extra_body: dict[str, Any],
         trace_label: str,
+        self_heal: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """送出 chat completion 並做共用的失敗判讀，回傳 `(choice, completion)`。
 
@@ -639,6 +647,7 @@ class LLMService:
                     top_p=top_p,
                     timeout=float(timeout),
                     extra_body=extra_body,
+                    self_heal=self_heal,
                 )
         except (LlmTimeoutError, LlmConnectionError) as exc:
             # 連線層失敗：補一行 anomaly 並抓 Lemonade 狀態快照後 re-raise
