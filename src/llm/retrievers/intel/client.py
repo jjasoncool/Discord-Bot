@@ -156,11 +156,14 @@ async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelS
 async def run_with_intel(generate: Callable[[Optional[ToolRunner]], Awaitable[T]], *, question: str,
                          enabled: bool, meta: dict[str, Any], settings: Optional[AskAIIntelSettings] = None,
                          server: Any = None, also: Sequence[Optional[ToolRunner]] = (),
+                         with_intel: Sequence[Optional[ToolRunner]] = (),
                          after_fetch: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None) -> T:
     """開關開著就準備情報工具、交給 `generate`；關著或連不上就不給情報工具（照原本的方式回答）。
 
     `also`：其他一起交給模型的工具（/askai 的網路搜尋），和情報工具合成一組（`combine_runners`），模型在同一個
     工具輪裡挑要查哪邊；情報關著或連不上時就只給它們，都沒有時 `generate(None)`。
+    `with_intel`：只在情報工具有連上時才一起給的工具（/askai 的讀圖工具：要帶情報工具查到的文章 id，沒有情報工具
+    就沒有東西可讀，給了只會讓模型白叫一輪）。
     `after_fetch`：讀全文回來後再加工那一篇（/askai 讀文章裡的圖，把圖上的字接上去）。
     查情報的經過寫進 `meta`（`connected`：有沒有連上；`calls`：呼叫了哪些情報工具），給 /askai 的回應紀錄用。
     每次工具呼叫的短連線都在呼叫端的 task 裡開關：/askai 把整段包成一個 task，按取消時搜尋一起中斷。"""
@@ -169,7 +172,7 @@ async def run_with_intel(generate: Callable[[Optional[ToolRunner]], Awaitable[T]
     session = await prepare_intel_session(question=question, settings=settings, server=server, after_fetch=after_fetch)
     meta["connected"] = session is not None
     try:
-        return await generate(combine_runners(session, *also))
+        return await generate(combine_runners(session, *also, *(with_intel if session is not None else ())))
     finally:
         if session is not None:
             meta["calls"] = session.calls

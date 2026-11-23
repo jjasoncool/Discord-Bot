@@ -21,7 +21,7 @@ from services.search.rerank import HttpReranker
 from llm.retrievers.intel import run_with_intel
 from llm.retrievers.images.document_images import DocumentImages
 from llm.retrievers.images.names import OfficialNames
-from llm.retrievers.images.reader import ImageReader
+from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
 from llm.retrievers.images.tools import ImageReadSession
 from llm.storage.image_text_store import ImageTextStore
 from llm.retrievers.chat_search import ChatSearchTools
@@ -49,7 +49,7 @@ from sys_settings.llm_settings import (
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import persona_system
 from llm.storage.raw_message_store import pending_deleted_ids
-from utils import hot_files
+from utils import hot_files, owner_alerts
 from utils.discord_content import send_model_text
 from utils.dm_notifier import send_dm
 from utils.discord_members import home_guild, require_access
@@ -409,6 +409,14 @@ def _channel_names(guild) -> dict[str, str]:
     return {str(c.id): c.name for c in channels if getattr(c, "name", None)}
 
 
+def _offers(tool_runner, tools) -> bool:
+    """`tools` 那組的工具有沒有在交給模型的這一組裡（情報連不上時，只跟著情報給的工具不會在）。"""
+    if tool_runner is None or tools is None:
+        return False
+    offered = {tool["function"]["name"] for tool in tool_runner.tools}
+    return any(tool["function"]["name"] in offered for tool in tools.tools)
+
+
 def _start_web_search(resolved_question: str):
     """網路搜尋（開關 askai_web_search_mode）：keyword＝關鍵字判斷要不要查、背景先查好塞進 prompt（與 discord / rag
     檢索並行）；tool＝做成工具，由模型和遊戲情報一起決定查哪邊（兩邊不會同時塞資料，見 run_with_intel）；off＝不查。
@@ -665,14 +673,20 @@ class LLMCommands(commands.Cog):
             self._document_images = DocumentImages(ImageReader(self.llm_service, s), ImageTextStore(), s, names=names)
         return self._document_images
 
-    def image_reader(self) -> ImageReader | None:
-        """讀圖核心（開關打開過才有）：機器人狀態的「讀圖」重測成功時取消讀字模型的停用。"""
+    def image_reader(self) -> ImageReader:
+        """讀圖核心：機器人狀態的「讀圖」重測用它真的讀一張小圖、成功就取消讀字模型的停用；狀態那一列看停用還剩多久。"""
+        return self._image_reading().reader
+
+    def image_reader_if_built(self) -> ImageReader | None:
+        """讀圖核心，還沒用過就 None（狀態那一列只讀現況，不為了看狀態去建元件）。"""
         return self._document_images.reader if self._document_images is not None else None
 
     async def _image_read_session(self, trace_id: str) -> ImageReadSession | None:
         """開關 `askai_image_read_mode` 開著才讀文章裡的圖；讀字模型在不在每題問一次（只查狀態、不叫後端去載入）。
-        準備失敗就這題不讀圖、照原本的方式回答。"""
+        準備失敗就這題不讀圖、照原本的方式回答。開關關著時順手解除讀圖留著的警報（關了就不會再讀圖）。"""
         if switches.current().askai_image_read_mode != "on":
+            for key in ("ocr", "store"):
+                owner_alerts.resolve(IMAGE_ALERT_KIND, key)
             return None
         try:
             images = self._image_reading()
@@ -965,12 +979,14 @@ class LLMCommands(commands.Cog):
         intel_mode = switches.current().askai_intel_search_mode
         intel_meta: dict[str, object] = {"mode": intel_mode}
         # 讀文章裡的圖：圖來自情報工具讀的文章，情報關著就不讀。有讀字模型時讀全文就附上圖上的字；
-        # 沒有時給主模型讀圖工具。有讀圖工具時多給幾輪（搜尋、讀全文之外還要讀圖）
+        # 沒有時給主模型讀圖工具：一般的輪數多給一輪，只叫讀圖工具的那幾輪另外算（不佔搜尋、讀全文的輪數）
         image_session = await self._image_read_session(inputs.trace_id) if intel_mode == "on" else None
         image_tools = image_session.tools if image_session is not None else None
-        tool_rounds = INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if image_tools is not None else 0)
 
         async def _generate(tool_runner=None):
+            # 讀圖工具真的交給模型了（情報有連上）才多給：模型常把一般的輪數用在重搜、多讀一篇，讀圖那一步就沒輪到
+            offered = _offers(tool_runner, image_tools)
+            image_rounds = IMAGE_SETTINGS.image_tool_rounds if offered else 0
             return await self.llm_service.generate_reply(
                 prompt=llm_question,
                 system=inputs.system_prompt,
@@ -994,7 +1010,9 @@ class LLMCommands(commands.Cog):
                 keep_alive="1h",
                 trace_id=inputs.trace_id,
                 tool_runner=tool_runner,
-                max_tool_rounds=tool_rounds,
+                max_tool_rounds=INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if offered else 0),
+                separate_tools=frozenset(tool["function"]["name"] for tool in image_tools.tools) if offered else frozenset(),
+                separate_rounds=image_rounds,
                 max_tokens=ASKAI_SETTINGS.answer_max_tokens,
             )
 
@@ -1015,7 +1033,8 @@ class LLMCommands(commands.Cog):
         # 用 asyncio.Task 包裝，取消時可中斷 LLM 的 HTTP 請求；查情報、查網路都在同一個 task 裡，按取消時一起中斷
         llm_task = asyncio.create_task(run_with_intel(
             _generate, question=inputs.resolved_question, enabled=intel_mode == "on", meta=intel_meta,
-            settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools, image_tools) if tools is not None],
+            settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
+            with_intel=[image_tools] if image_tools is not None else [],
             after_fetch=image_session.attach if image_session is not None else None,
         ))
 

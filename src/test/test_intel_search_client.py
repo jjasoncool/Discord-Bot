@@ -12,6 +12,8 @@
   - /askai 的接線：照開關決定、經過寫進回應紀錄、長回答切成多則
   - 讀全文回來後可以由呼叫端再加工那一篇（/askai 讀文章裡的圖）；搜尋不經過它
   - /askai 讀圖：開關關著不建、準備失敗照原本的方式回答；有讀圖工具時多給輪數、讀全文交給它加工
+  - 只跟著情報給的工具（讀圖工具）：情報關著或連不上時不給，輪數也不多給（模型白叫一輪）
+  - 讀圖的元件組得起來（讀圖核心、存放、名稱校正），存放在第一次讀圖前不碰資料庫
 
 測試直接連同一個行程裡的 MCP server（`llm.mcp_server.server`），索引換成假資料，不碰網路。
 
@@ -289,6 +291,40 @@ class RunWithOtherToolsTests(_IntelServerBase):
                 self.assertEqual(seen, [web])
 
 
+class WithIntelToolsTests(_IntelServerBase):
+    async def test_tools_that_need_intel_only_come_with_it(self):
+        reader_tool = FakeWebTools()
+        reader_tool.tools = [{"type": "function", "function": {"name": "read_images", "description": "讀圖", "parameters": {}}}]
+        seen = []
+
+        async def generate(runner):
+            seen.append(runner)
+            return "回答"
+
+        await run_with_intel(generate, question="q", enabled=True, meta={"mode": "on"}, server=mcp_server.server,
+                             with_intel=[reader_tool])
+        self.assertEqual([t["function"]["name"] for t in seen[0].tools], ["search", "fetch", "read_images"])
+        for label, kwargs in (("關著", {"enabled": False}),
+                              ("連不上", {"enabled": True,
+                                        "settings": AskAIIntelSettings(mcp_url="http://127.0.0.1:9/mcp")})):
+            with self.subTest(label):
+                seen.clear()
+                with self.assertLogs("llm.retrievers.intel.client", level="WARNING") if label == "連不上" \
+                        else contextlib.nullcontext():
+                    await run_with_intel(generate, question="q", meta={"mode": "on"}, with_intel=[reader_tool], **kwargs)
+                self.assertEqual(seen, [None])
+
+    def test_extra_rounds_only_when_the_image_tool_is_offered(self):
+        from commands.llm_commands import _offers
+        image_tool = SimpleNamespace(instructions="", tools=[{"type": "function", "function": {"name": "read_images"}}])
+        web = FakeWebTools()
+        self.assertFalse(_offers(None, image_tool))
+        self.assertFalse(_offers(web, image_tool))
+        self.assertFalse(_offers(web, None))
+        both = intel_client.combine_runners(web, image_tool)
+        self.assertTrue(_offers(both, image_tool))
+
+
 class AskaiWiringTests(unittest.TestCase):
     """/askai 的指令處理要接 Discord 互動，難以整段跑；這裡守住接線的關鍵點。"""
 
@@ -306,7 +342,7 @@ class AskaiWiringTests(unittest.TestCase):
         self.assertIn("web_mode = switches.current().askai_web_search_mode", self.askai)
         self.assertIn('run_web = web_mode == "keyword" and intent.triggered', self.askai)
         self.assertIn('WebSearchTools(settings=WEB_SETTINGS) if web_mode == "tool" else None', self.askai)
-        self.assertIn("also=[tools for tools in (web_tools, chat_tools, image_tools) if tools is not None]", self.askai)
+        self.assertIn("also=[tools for tools in (web_tools, chat_tools) if tools is not None]", self.askai)
         self.assertIn('web_meta["calls"] = web_tools.calls', self.askai)
         # 關鍵字模式：只有直接答案（匯率、天氣）沒有網頁時，也要給模型
         self.assertIn("if outcome.results or outcome.answers:", self.askai)
@@ -316,7 +352,11 @@ class AskaiWiringTests(unittest.TestCase):
         self.assertIn('if switches.current().askai_image_read_mode != "on":', self.askai)
         self.assertIn('image_session = await self._image_read_session(inputs.trace_id) if intel_mode == "on" else None', self.askai)
         self.assertIn("after_fetch=image_session.attach if image_session is not None else None", self.askai)
-        self.assertIn("max_tool_rounds=tool_rounds,", self.askai)
+        self.assertIn("max_tool_rounds=INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if offered else 0),",
+                      self.askai)
+        self.assertIn("with_intel=[image_tools] if image_tools is not None else []", self.askai)
+        self.assertIn("offered = _offers(tool_runner, image_tools)", self.askai)
+        self.assertIn("separate_rounds=image_rounds,", self.askai)
         self.assertIn('intel_meta["images"] = {"ocr_model": image_session.ocr_model, "calls": image_session.calls}', self.askai)
 
     def test_long_replies_go_out_in_parts_and_only_the_first_mentions_the_asker(self):
@@ -367,9 +407,12 @@ class ImageReadSessionWiringTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_switch_off_builds_nothing(self):
         cog, llm_commands = self.cog()
-        with mock.patch.object(llm_commands.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="off")):
+        resolved = []
+        with mock.patch.object(llm_commands.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="off")), \
+                mock.patch.object(llm_commands.owner_alerts, "resolve", lambda kind, key: resolved.append((kind, key))):
             self.assertIsNone(await cog._image_read_session("t"))
         self.assertIsNone(cog._document_images)
+        self.assertEqual(sorted(resolved), [("image_read", "ocr"), ("image_read", "store")], "關了就解除讀圖留著的警報")
 
     async def test_switch_on_asks_whether_the_ocr_model_is_there(self):
         cog, llm_commands = self.cog()
@@ -384,6 +427,25 @@ class ImageReadSessionWiringTests(unittest.IsolatedAsyncioTestCase):
             session = await cog._image_read_session("t")
         self.assertEqual(session.ocr_model, "讀字模型")
         self.assertEqual(session.trace, "t")
+
+    async def test_the_real_parts_are_put_together_without_touching_the_database(self):
+        """`_image_reading()` 組真的元件：讀圖核心拿 cog 的 LLMService、名稱校正照設定、存放建了但還沒連資料庫。"""
+        cog, llm_commands = self.cog()
+        from llm.retrievers.images.document_images import DocumentImages
+        from llm.retrievers.images.reader import ImageReader
+        from llm.storage.image_text_store import ImageTextStore
+        images = cog._image_reading()
+        self.assertIsInstance(images, DocumentImages)
+        self.assertIsInstance(images.reader, ImageReader)
+        self.assertIs(images.reader._llm, cog.llm_service)
+        self.assertIsInstance(images._store, ImageTextStore)
+        self.assertFalse(images._store._ready)                        # 第一次讀圖才建表
+        self.assertIsNotNone(images._names)                           # 名稱照官網校正
+        self.assertIs(cog._image_reading(), images)                   # 只建一次
+        self.assertIs(cog.image_reader(), images.reader)
+        self.assertIs(cog.image_reader_if_built(), images.reader)
+        fresh, _ = self.cog()
+        self.assertIsNone(fresh.image_reader_if_built())
 
     async def test_failure_while_preparing_means_no_image_reading(self):
         cog, llm_commands = self.cog()

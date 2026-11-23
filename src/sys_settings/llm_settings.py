@@ -759,8 +759,10 @@ class AskAIImageReadSettings(BaseSettings):
     #: 有讀字模型時，主模型對照縮圖整理版面用的提示詞；沒有讀字模型時，主模型自己看圖用的提示詞
     organize_prompt_path: str = prompt_file("image_read_organize.txt")
     self_read_prompt_path: str = prompt_file("image_read_self.txt")
-    #: 有讀圖的工具（沒有讀字模型時的讀圖、看原圖分段）時，/askai 的工具輪數多給幾輪（搜尋、讀全文之外還要讀圖）
+    #: 有讀圖的工具（沒有讀字模型時的讀圖、看原圖分段）時：/askai 一般的工具輪多給幾輪（搜尋失敗重搜、多讀一篇），
+    #: 另外只叫讀圖工具的輪再給幾輪、不佔一般的輪數（實測模型會把一般的輪數用光在搜尋與讀全文，讀圖那一步就沒輪到）
     extra_tool_rounds: int = 1
+    image_tool_rounds: int = 1
     #: 有讀字模型時，給主模型「看原圖分段」的工具：讀出來的字分不清哪一塊是誰的時，請主模型對照縮圖把字分段
     #: （一張圖只做一次、存起來）。預設關：實測模型要求看的 7 次，只靠讀出來的字其實都答得對，好處還沒量到；
     #: 量到答對變多再打開。一次最多整理幾張

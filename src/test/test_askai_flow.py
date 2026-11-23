@@ -36,6 +36,7 @@ if SRC_DIR not in sys.path:
 
 from commands import llm_commands as lc  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
+from llm.client.tool_calls import combine_runners  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 
 
@@ -130,6 +131,8 @@ class _Harness:
         self.rag_call = None
         self.web_calls = []
         self.intel_calls = []
+        #: 情報有沒有連上（連上才把只跟著情報給的工具交給模型）
+        self.intel_connected = False
         self.history = []
         self.sent = []
         self.file_logs = {}
@@ -160,10 +163,11 @@ class _Harness:
         self.web_calls.append((query, kwargs))
         return self.web_outcome
 
-    async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=(), after_fetch=None):
-        self.intel_calls.append({"question": question, "enabled": enabled, "also": list(also), "after_fetch": after_fetch})
-        meta["connected"] = False
-        return await generate(None)
+    async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=(), with_intel=(), after_fetch=None):
+        self.intel_calls.append({"question": question, "enabled": enabled, "also": list(also),
+                                 "with_intel": list(with_intel), "after_fetch": after_fetch})
+        meta["connected"] = self.intel_connected
+        return await generate(combine_runners(*with_intel) if self.intel_connected else None)
 
     def _chat_tools(self, **kwargs):
         self.chat_tool_kwargs = kwargs
@@ -403,13 +407,24 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.history[0]["intel_meta"]["images"], {"ocr_model": "讀字模型", "calls": []})
 
     async def test_without_the_ocr_model_the_read_tool_joins_the_tool_round(self):
-        """讀字模型不在：主模型的讀圖工具交給工具輪，多給一輪（搜尋、讀全文、讀圖）。"""
-        h = await self._with_ocr(self._harness(intel_mode="on", image_mode="on"), None).run()
+        """讀字模型不在：主模型的讀圖工具跟著情報工具交給工具輪，多給一輪（搜尋、讀全文、讀圖）。"""
+        h = self._with_ocr(self._harness(intel_mode="on", image_mode="on"), None)
+        h.intel_connected = True
+        await h.run()
         session = h.intel_calls[0]["after_fetch"].__self__
-        self.assertEqual(h.intel_calls[0]["also"], [session.tools])
+        self.assertEqual(h.intel_calls[0]["with_intel"], [session.tools])
+        self.assertEqual(h.intel_calls[0]["also"], [])
         self.assertEqual(h.prompt["max_tool_rounds"],
                          lc.INTEL_SETTINGS.max_tool_rounds + lc.IMAGE_SETTINGS.extra_tool_rounds)
+        self.assertEqual(h.prompt["separate_rounds"], lc.IMAGE_SETTINGS.image_tool_rounds)  # 讀圖另外算
+        self.assertEqual(h.prompt["separate_tools"], frozenset({"read_images"}))
         self.assertIsNone(h.history[0]["intel_meta"]["images"]["ocr_model"])
+
+    async def test_read_tool_and_its_extra_round_need_the_intel_tools_connected(self):
+        """情報連不上：讀圖工具沒有文章可讀，不給、也不多給輪數。"""
+        h = await self._with_ocr(self._harness(intel_mode="on", image_mode="on"), None).run()
+        self.assertEqual(h.prompt["max_tool_rounds"], lc.INTEL_SETTINGS.max_tool_rounds)
+        self.assertEqual(h.prompt["separate_rounds"], 0)
 
     async def test_cancel_before_generation_skips_the_model(self):
         cancel = asyncio.Event()
