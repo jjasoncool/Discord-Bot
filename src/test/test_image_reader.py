@@ -27,6 +27,7 @@ import os
 import sys
 import unittest
 from io import BytesIO
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -452,6 +453,49 @@ class OrganizeTest(ReaderTestBase):
         self.assertIs(reading.detail["organized"], False)
         self.assertEqual(self.alerts.emitted, [])                          # 主模型整理失敗不算讀字模型壞了
 
+
+
+class OcrModelConfigTest(unittest.TestCase):
+    """讀字模型寫進載入選項，bot 每次對它的請求都會先推一次載入（等於 bot 自己叫後端載入它）：設定檔驗證擋下。"""
+
+    def config(self, options):
+        from sys_settings.llm_settings import BackendProfile, LLMRuntimeConfig
+        return LLMRuntimeConfig(backend="lemonade", model="main", embed_model="emb", ocr_model=" ocr ",
+                                backends={"lemonade": BackendProfile(model_load_options=options)})
+
+    def test_ocr_model_in_load_options_is_rejected(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            self.config({"main": {"ctx_size": 65536}, "ocr": {"ctx_size": 4096}})
+        self.assertEqual(self.config({"main": {"ctx_size": 65536}}).ocr_model.strip(), "ocr")
+
+    def test_resolve_ocr_model_trims_and_blank_means_none(self):
+        from services.llm_service import LLMService
+        svc = LLMService.__new__(LLMService)
+        for value, expected in ((" ocr ", "ocr"), ("  ", None), (None, None)):
+            with self.subTest(value=value):
+                svc._load_runtime_config_cached = lambda value=value: SimpleNamespace(ocr_model=value)
+                self.assertEqual(svc.resolve_ocr_model(), expected)
+        svc._load_runtime_config_cached = lambda: None
+        self.assertIsNone(svc.resolve_ocr_model())
+
+    def test_model_loaded_only_asks_the_admin_and_says_unknown_without_one(self):
+        import asyncio
+        from services.llm_service import LLMService
+        svc = LLMService.__new__(LLMService)
+        asked = []
+        svc._client = SimpleNamespace(admin=SimpleNamespace(is_loaded=lambda model: asked.append(model) or True))
+        self.assertTrue(asyncio.run(svc.model_loaded("ocr")))
+        self.assertEqual(asked, ["ocr"])
+        svc._client = SimpleNamespace(admin=None)                           # 這家後端說不出來：不知道，不是沒載入
+        self.assertIsNone(asyncio.run(svc.model_loaded("ocr")))
+
+    def test_the_shipped_config_passes(self):
+        from sys_settings.llm_settings import LLMRuntimeConfig
+        import json
+        path = os.path.join(SRC_DIR, "sys_settings", "llm_runtime_config.json")
+        with open(path, encoding="utf-8") as handle:
+            LLMRuntimeConfig.model_validate(json.load(handle))
 
 if __name__ == "__main__":
     unittest.main()

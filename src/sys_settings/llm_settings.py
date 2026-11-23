@@ -220,7 +220,7 @@ class BackendProfile(BaseModel):
       `/api/v1/load`，避免每次調 ctx_size 都要去 Lemonade UI 手動設）。
       key 是 model id，value 是 Lemonade `recipe_options` dict（如
       `{"ctx_size": 12288}`）。Ollama / vLLM 在這個欄位就空著（Ollama 的 OpenAI 相容端點收不到上下文長度，
-      要在 Modelfile 設；vLLM 是 server 啟動參數）。
+      要在 Modelfile 設；vLLM 是 server 啟動參數）。不可放讀字模型（設定檔驗證擋）：寫了 bot 就會自己叫後端載入它。
 
     `swap_in_models`：不常駐、要用時才換進來的模型（例：印象審核的小模型）。後端同時能載的對話模型格子
       都被主模型與讀字模型佔著、顯示卡也放不下第三顆時，這幾顆的請求由 `LLMService` 拿著顯示卡閘門
@@ -265,6 +265,18 @@ class LLMRuntimeConfig(BaseModel):
             wrong = sorted(forbidden.intersection(name.strip() for name in profile.swap_in_models))
             if wrong:
                 raise ValueError(f"backends.{backend}.swap_in_models 不可放主模型或讀字模型：{wrong}")
+        return self
+
+    @model_validator(mode="after")
+    def _ocr_model_has_no_load_options(self) -> "LLMRuntimeConfig":
+        """讀字模型寫進載入選項，每次對它的請求都會先推一次載入（bot 自己叫後端載入它）；這版後端載入失敗會把所有
+        模型都卸掉，所以讀字模型只由群主在後端的介面載入。寫了就整份不採用、沿用上次讀到的。"""
+        ocr = (self.ocr_model or "").strip()
+        if not ocr:
+            return self
+        for backend, profile in self.backends.items():
+            if ocr in {name.strip() for name in profile.model_load_options}:
+                raise ValueError(f"backends.{backend}.model_load_options 不可放讀字模型 {ocr}：bot 不叫後端載入它")
         return self
 
 
