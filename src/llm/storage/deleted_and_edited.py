@@ -122,7 +122,8 @@ async def edit_notes(messages: list) -> dict[int, str]:
     notes: dict[int, str] = {}
     for msg in edited:
         original = originals.get(str(msg.id))
-        if original is None or _same_words(original, msg.content or ""):
+        # 原文是空的：先貼圖、後來才補字，不是改了什麼字，標「原本打：」後面接空白只會讓模型猜
+        if original is None or not original.strip() or _same_words(original, msg.content or ""):
             continue
         shown = _compact(resolve_user_mentions(replace_custom_emoji_with_description(original), msg), ORIGINAL_MAX_CHARS)
         notes[msg.id] = f"（改過，原本打：{shown}）"

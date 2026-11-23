@@ -181,6 +181,11 @@ class EditNotesTests(unittest.IsolatedAsyncioTestCase):
         notes = await de.edit_notes([self._msg(1, "今天天氣很好")])
         self.assertEqual({1: "（改過，原本打：今天舔器很好）"}, notes)
 
+    async def test_an_empty_original_is_not_noted(self):
+        # 先貼圖、後來才補字：不是改了字，「原本打：」後面接空白只會讓模型猜
+        self.originals = {"1": "", "2": "  "}
+        self.assertEqual({}, await de.edit_notes([self._msg(1, "補一句"), self._msg(2, "再補")]))
+
     async def test_only_punctuation_or_spaces_changed_is_not_noted(self):
         self.originals = {"1": "好喔", "2": "等 一下"}
         notes = await de.edit_notes([self._msg(1, "好喔！"), self._msg(2, "等一下")])
