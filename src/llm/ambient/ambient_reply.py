@@ -35,6 +35,7 @@
   過了一段時間，就再抓它之後的訊息接在聊天紀錄後面（`_fetch_after`），她才看得到自己剛說的話。
 - 自發插話時最新那則用回覆功能回了別人：觸發那行照樣標 `↩`，<reply_to> 的說明句改成中性的（那不是對她說的）。
 - 回憶對象只認發話者自己打的 @（`_typed_mentions`）；人物卡另外連回覆時 Discord 自動 @ 的人一起算。
+- 自發插話掛回覆前，看她句首句尾叫的人是不是那則的發話者（`_check_target`，開關 `ambient_target_check_mode`）。
 - 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
@@ -2159,6 +2160,70 @@ async def _react_to_insult(bot, message, directed: bool, followup: bool, inputs:
     await ambient_insult.respond(message, insulted_reply_id=str(replied_msg.id) if to_bot else None)
 
 
+#: 句首、句尾叫人時夾著的標點與空白
+_CLAUSE_SPLIT = re.compile(r"[，,。．.！!？?～~…、；;：:「」『』（）()\s]+")
+
+
+def _ascii_edge(text: str, i: int) -> bool:
+    """`text[i-1]` 與 `text[i]` 之間能不能斷開：兩邊都是英數字才不行（「li」不算在叫「lisa」）；中文名字後面接著講話照常。"""
+    if i <= 0 or i >= len(text):
+        return True
+    left, right = text[i - 1], text[i]
+    return not (left.isascii() and left.isalnum() and right.isascii() and right.isalnum())
+
+
+def _addressed(text: str, people: dict) -> Optional[int]:
+    """這句話句首或句尾叫的是誰（「阿明你這張…」「…對吧阿明」）：`people` 是 {user_id: 他的各種名字}，回叫到的那個人；
+    沒叫人、叫到兩個人都回 None。"""
+    from llm.persona.member_names import name_parts
+
+    clauses = [c.lstrip("@") for c in _CLAUSE_SPLIT.split(text.strip()) if c.lstrip("@")]
+    if not clauses:
+        return None
+    first, last = clauses[0].lower(), clauses[-1].lower()
+    hits = set()
+    for uid, names in people.items():
+        for part in (p.lower() for p in name_parts(names)):
+            if ((first.startswith(part) and _ascii_edge(first, len(part)))
+                    or (last.endswith(part) and _ascii_edge(last, len(last) - len(part)))):
+                hits.add(uid)
+                break
+    return next(iter(hits)) if len(hits) == 1 else None
+
+
+def _discord_names(author) -> list:
+    return [getattr(author, key, None) for key in ("display_name", "global_name", "name")]
+
+
+def _addressed_author(reply: str, thread_map: dict):
+    """她句首或句尾叫的是聊天紀錄裡哪一位群友；沒叫人、叫了兩個人都回 None。
+
+    只認 Discord 上的名字（顯示名稱、全域名稱、帳號名），自介的暱稱不算：要拿來改掛回覆，寧可少認也不要認錯。"""
+    authors = {msg.author.id: msg.author for msg in thread_map.values() if not getattr(msg.author, "bot", False)}
+    named = _addressed(reply, {uid: _discord_names(author) for uid, author in authors.items()})
+    return authors.get(named) if named is not None else None
+
+
+def _check_target(anchor, line_choice: int, reply: str, inputs: _Inputs):
+    """自發插話要掛的那則，對不對得上她句首句尾叫的人（開關 `ambient_target_check_mode`）。回最後要掛的那則或 None。
+
+    她常常內容是對甲講、句尾也叫甲，第一行卻選了乙那則：Discord 上看起來是在回乙，乙會以為在說他。
+    叫的人和那則的發話者不同時，on 改掛叫的那個人在聊天紀錄裡最新的一則（叫的人只從聊天紀錄的發話者裡找，一定有）；
+    dry_run 只記一行 log，量提示詞改了之後還錯幾次、會不會誤判，再決定要不要開。"""
+    mode = switches.current().ambient_target_check_mode
+    if mode == "off" or anchor is None:
+        return anchor
+    named = _addressed_author(reply, inputs.thread_map)
+    if named is None or named.id == anchor.author.id:
+        return anchor
+    better_no = max(no for no, msg in inputs.thread_map.items() if msg.author.id == named.id)
+    logger.info(
+        "ambient 掛錯人檢查 trace=%s mode=%s：選了 #%s（%s），句首句尾叫的是 %s → 改掛 #%s",
+        inputs.trace_id, mode, line_choice, name_with_anchor(anchor.author), name_with_anchor(named), better_no,
+    )
+    return inputs.thread_map[better_no] if mode == "on" else anchor
+
+
 async def _deliver(
     message, directed: bool, inputs: _Inputs, gate: _Gate, line_choice: Optional[int], reply: str,
 ) -> Optional[tuple[discord.Message, Optional[discord.Message]]]:
@@ -2171,7 +2236,7 @@ async def _deliver(
     trace_id = inputs.trace_id
     anchor = None   # 自發時模型選的那則（reply 錨點）；directed 時維持 None
     if not directed and line_choice is not None:
-        anchor = inputs.thread_map.get(line_choice)
+        anchor = _check_target(inputs.thread_map.get(line_choice), line_choice, reply, inputs)
         if anchor is not None and anchor.author.id in gate.cold_ids:
             _log_skip(message.channel.id, f"模型選了 #{line_choice}，是最近罵過它的人的話 → 不送")
             return None

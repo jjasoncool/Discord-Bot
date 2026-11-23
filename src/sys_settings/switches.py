@@ -84,6 +84,9 @@ class Switches(BaseModel):
     #: 插話的思考強度（主模型模板的 reasoning_effort）：default＝照 llm_runtime_config.json 頂層的 reasoning_effort，
     #: 沒設就是模板預設的最高強度，開頭會叫模型仔細想；medium＝沒有那句，低一點。只影響插話。改了第一次要整段重讀提示詞，約多 40 秒
     ambient_reasoning_effort: Literal["default"] | ReasoningEffort = "default"
+    #: 自發插話送出前，看她句首、句尾叫的群友是不是她要掛的那則的發話者（llm.ambient.ambient_reply._check_target）：
+    #: on＝不是就改掛那個人在聊天紀錄裡最新的一則；dry_run＝只在 log 記「會改掛到哪」；off＝不看
+    ambient_target_check_mode: Literal["off", "dry_run", "on"] = "dry_run"
     #: 聊天向量索引用哪種形狀（sys_settings.pgvector_settings.CHAT_INDEX_PROFILES；查詢的排序表達式要和資料庫裡的索引一致）：
     #: full＝整欄 1024 維、32 位元（索引約 2.2 GB）；halfvec512＝前 512 維、16 位元（約 0.5 GB，8 GB 主機才放得進快取）。
     #: 切之前先把對應的索引建好（建法在交接檔）；對不上只是退回全表掃描變慢，不會錯

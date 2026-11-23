@@ -1193,6 +1193,64 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message())
         self.assertEqual(["她在想甲還是乙"], self.debug_writes[-1]["reasoning"])
 
+    # ── 掛錯人檢查：她叫的人跟要掛的那則的發話者不同 ──
+
+    def _named(self, mid, name, author_id):
+        msg = _message("話", author_id=author_id, mid=mid)
+        msg.author = SimpleNamespace(id=author_id, bot=False, display_name=name, name=name, global_name=None)
+        return msg
+
+    def _check(self, mode, reply):
+        ambient_reply._PROC_STATE.clear()                  # 同一個測試跑好幾輪：每輪從沒插過話開始
+        self.tracker.update(last_ts=0.0, hour_count=0)
+        self.first = self._named(6000, "阿明", EARLIER_AUTHOR)
+        self.second = self._named(6001, "小華", BYSTANDER)
+        self.window = [self.first, self.second]
+        self._model_says(reply)
+        msg = _message()
+        with mock.patch.object(switches, "current", lambda: Switches(ambient_target_check_mode=mode)), \
+                self.assertLogs(ambient_reply.logger, "INFO") as logs:
+            self._run(msg)
+        return [line for line in logs.output if "掛錯人檢查" in line]
+
+    def test_dry_run_only_logs_where_it_would_move_the_reply(self):
+        checked = self._check("dry_run", "#2\n阿明你這張圖哪來的")
+        self.second.reply.assert_awaited_once()
+        self.first.reply.assert_not_awaited()
+        self.assertEqual(1, len(checked))
+        self.assertIn("改掛 #1", checked[0])
+
+    def test_on_moves_the_reply_to_the_person_she_names(self):
+        checked = self._check("on", "#2\n這張圖是你的吧，阿明")
+        self.first.reply.assert_awaited_once()
+        self.second.reply.assert_not_awaited()
+        self.assertEqual(1, len(checked))
+
+    def test_naming_the_person_she_replies_to_changes_nothing(self):
+        checked = self._check("on", "#1\n阿明你這張圖哪來的")
+        self.first.reply.assert_awaited_once()
+        self.assertEqual([], checked)
+
+    def test_a_short_english_name_inside_a_longer_word_is_not_a_call(self):
+        """「li」不算在叫「lisa」；中文名字後面直接接著講（「阿明你…」）照算。"""
+        people = {1: ["li"], 2: ["阿明"]}
+        self.assertIsNone(ambient_reply._addressed("lisa 好強", people))
+        self.assertEqual(1, ambient_reply._addressed("li 你來", people))
+        self.assertEqual(2, ambient_reply._addressed("阿明你這張哪來的", people))
+
+    def test_naming_two_people_or_nobody_changes_nothing(self):
+        for reply in ("#2\n這張圖好看", "#2\n阿明的圖借給小華"):   # 沒叫人；句首阿明、句尾小華＝兩個人都叫到
+            with self.subTest(reply):
+                checked = self._check("on", reply)
+                self.second.reply.assert_awaited_once()
+                self.assertEqual([], checked)
+
+    def test_off_does_not_look(self):
+        checked = self._check("off", "#2\n阿明你這張圖哪來的")
+        self.second.reply.assert_awaited_once()
+        self.assertEqual([], checked)
+
+
 class FetchAfterTests(unittest.TestCase):
     """排隊等太久的那一輪：再抓觸發那則之後的訊息，前面加一行說明，編號接在聊天紀錄後面。
     被點名時全接（回觸發那則的指向 <latest_user_message>）；自發時只接她自己的話（群友後來的訊息有自己的一輪）。"""
