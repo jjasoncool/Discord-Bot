@@ -196,24 +196,24 @@ class MentionResolutionTests(unittest.TestCase):
         out = resolve_user_mentions(
             "那是 <@436506192047636490>", self._msg_with("x", mentions=[u])
         )
-        self.assertEqual("那是 克羅#6490", out)
+        self.assertEqual("那是 @克羅#6490", out)
 
     def test_falls_back_to_guild_cache(self):
         u = self._user(436506192047636490, "克羅")
         out = resolve_user_mentions(
             "<@436506192047636490> 你看", self._msg_with("x", guild_members=[u])
         )
-        self.assertEqual("克羅#6490 你看", out)
+        self.assertEqual("@克羅#6490 你看", out)
 
     def test_unknown_user_still_keeps_the_anchor(self):
         # 名字查不到也必須留下 #XXXX——那才是模型對照同一個人的依據
         out = resolve_user_mentions("問問 <@436506192047636490>", self._msg_with("x"))
-        self.assertEqual("問問 某人#6490", out)
+        self.assertEqual("問問 @某人#6490", out)
 
     def test_nickname_style_mention(self):
         u = self._user(559683594360979464, "海苔")
         out = resolve_user_mentions("<@!559683594360979464>", self._msg_with("x", mentions=[u]))
-        self.assertEqual("海苔#9464", out)
+        self.assertEqual("@海苔#9464", out)
 
     def test_multiple_mentions_in_one_line(self):
         a = self._user(111122223333444455, "阿明")
@@ -221,7 +221,7 @@ class MentionResolutionTests(unittest.TestCase):
             "<@111122223333444455> 跟 <@999988887777666655> 都在",
             self._msg_with("x", mentions=[a]),
         )
-        self.assertEqual("阿明#4455 跟 某人#6655 都在", out)
+        self.assertEqual("@阿明#4455 跟 @某人#6655 都在", out)
 
     def test_text_without_mention_is_untouched(self):
         text = "今天天氣不錯 <:emoji:123> 沒有 at"
@@ -232,7 +232,7 @@ class MentionResolutionTests(unittest.TestCase):
         u = self._user(436506192047636490, "克羅")
         m = self._msg_with("那是 <@436506192047636490>", mentions=[u])
         m.content = "那是 <@436506192047636490>"
-        self.assertEqual("那是 克羅#6490", semantic_message_text(m))
+        self.assertEqual("那是 @克羅#6490", semantic_message_text(m))
 
 
 class MessageTextTests(unittest.TestCase):

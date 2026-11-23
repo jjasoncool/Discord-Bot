@@ -19,7 +19,8 @@
 - 預覽放在 Discord 實際顯示它的那一則：被 bot 轉過的原訊息預覽已被壓掉，預覽在轉貼那行。
 - 群友的訊息全部預覽都收；bot 自己的訊息只收自動轉貼的（其他是 bot 自己組的 embed，不是連結預覽）。
 - 有暴雷 `||…||` 的訊息不給預覽與縮圖：群友遮起來的東西不先講給模型聽。
-- 回覆視窗外的那則寫 `↩(較早：誰)`（回的是圖加「的圖」），模型才分得出句子裡的「你」在指誰。
+- 句子裡提到（@）的人寫成 `@顯示名#XXXX`，跟行首的發話者分得開；回覆視窗外的那則寫 `↩(較早：誰)`（回的是圖加「的圖」），
+  模型才分得出句子裡的「你」在指誰。
 - 預覽裡的 markdown 連結只留文字、方括號換成全形：fixupx 的描述夾著一串按讚轉推的連結，`[`、`]` 也會讓
   `strip_preview_markers` 切錯位置。存進向量庫的預覽不做這些（`store_chat` 的寫法不動）。
 """
@@ -52,7 +53,10 @@ def name_with_anchor(author) -> str:
 
 
 def resolve_user_mentions(text: str, msg) -> str:
-    """把原始 `<@123456789>` 換成 `顯示名#XXXX`（與 chat_history 其他行同格式）。
+    """把原始 `<@123456789>` 換成 `@顯示名#XXXX`。
+
+    前面加 `@`：句子裡被提到的人如果跟行首的發話者長得一樣（暱稱又長又帶符號時更像），模型可能把被提到的人當成講話的人、
+    把話安反。
 
     **對照靠的是 `#XXXX`（user_id 後四碼），不是名字**——群友會改暱稱、persona card 又用
     自填別名，唯一穩定的串接點就是這個錨點。所以名字查不到也無妨：輸出 `某人#6490`，
@@ -78,8 +82,8 @@ def resolve_user_mentions(text: str, msg) -> str:
             except (ValueError, TypeError, AttributeError):
                 user = None
         if user is not None:
-            return name_with_anchor(user)
-        return person_anchor.label("某人", uid)
+            return "@" + name_with_anchor(user)
+        return "@" + person_anchor.label("某人", uid)
 
     return _MENTION_RE.sub(_sub, text)
 
