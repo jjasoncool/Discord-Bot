@@ -4,6 +4,8 @@
 import logging
 import json
 import os
+import asyncio
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -61,6 +63,50 @@ def _save_intro_submission_runtime_config(data: dict) -> None:
 def _build_intro_submission_key(*, guild_id: int, author_id: int) -> str:
     """自我介紹提交訊息的 runtime key。"""
     return f"{guild_id}:{author_id}"
+
+
+#: 他人印象送出後、審核結果出來前給本人看的那一則（審核可能要排隊、換模型）
+IMPRESSION_REVIEWING_TEXT = "⏳ 審核中，通常一分鐘內；AI 忙的時候要排隊，結果出來會更新這則。"
+#: 審核出錯（不是內容的問題）時給本人看的
+IMPRESSION_REVIEW_FAILED_TEXT = "⚠️ 審核暫時無法使用，你的印象這次沒有送出，請過一會兒再送一次。"
+#: 審核等太久（快到 Discord 互動的 15 分鐘期限）時給本人看的
+IMPRESSION_REVIEW_TOO_SLOW_TEXT = "⚠️ 審核等太久，你的印象這次沒有送出，請過一會兒再送一次。"
+#: 審核通過、發到頻道時出錯
+IMPRESSION_POST_FAILED_TEXT = "⚠️ 審核通過了，但發到頻道時出錯，這次沒有送出，請再送一次。"
+IMPRESSION_POSTED_PARTLY_TEXT = "⚠️ 你的印象已經貼出，但後面的步驟出錯了，不用重送。"
+#: 從送出算起最多等審核幾秒：Discord 互動 15 分鐘後就改不了「審核中」那則，留兩分鐘回結果
+IMPRESSION_REVIEW_MAX_SECONDS = 13 * 60
+
+
+async def _show_impression_result(interaction: discord.Interaction, content: str,
+                                  *, view: Optional[discord.ui.View] = None) -> None:
+    """把只有本人看得到的「審核中」換成結果；換不了（訊息被關掉、互動過期）就另送一則。"""
+    extra = {"view": view} if view is not None else {}
+    try:
+        await interaction.edit_original_response(content=content, **extra)
+    except discord.HTTPException as e:
+        logger.warning("改不了他人印象的「審核中」訊息，改另送一則：%s", e)
+        try:
+            await safe_send_interaction_message(interaction, content, ephemeral=True, prefer_followup=True, **extra)
+        except discord.HTTPException as again:   # 互動過期時兩條路都不通，只能記下來
+            logger.warning("他人印象的結果送不出去：%s", again)
+
+
+def _review_time_left(interaction: discord.Interaction) -> float:
+    """審核還能等幾秒：從送出算 `IMPRESSION_REVIEW_MAX_SECONDS`，最少給 1 秒。"""
+    started = getattr(interaction, "created_at", None) or discord.utils.utcnow()
+    return max(1.0, IMPRESSION_REVIEW_MAX_SECONDS - (discord.utils.utcnow() - started).total_seconds())
+
+
+def _log_late_review(task: "asyncio.Task") -> None:
+    """等太久已經回群友「沒送出」的審核，背景做完時記一行（結果不採用）。"""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("逾時之後才結束的他人印象審核失敗：%s", exc)
+    else:
+        logger.info("逾時之後才結束的他人印象審核：approved=%s（不採用）", task.result().approved)
 
 
 def _build_impression_submission_key(*, guild_id: int, author_id: int, target_user_id: int) -> str:
@@ -257,33 +303,39 @@ class IntroImpressionModal(discord.ui.Modal):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-
         if not self.target_select.values:
             await safe_send_interaction_message(interaction, "請務必選擇一個對象！", ephemeral=True)
             return
 
-        # 以下你原本的 on_submit 程式碼完全保留（從 selected_user 開始）
         selected_user = self.target_select.values[0]
         alias = self.alias_text.value.strip()
         habit = self.habit_text.value.strip()
         impression_text = self.impression.value.strip()
 
-        await self.management_cog._delete_previous_submission_messages(
-            interaction,
-            category="impression_submissions",
-            record_key=_build_impression_submission_key(
-                guild_id=interaction.guild.id,
-                author_id=interaction.user.id,
-                target_user_id=selected_user.id,
-            ),
-            message_id_fields=("impression_message_id", "success_message_id"),
-        )
+        # 審核可能要排隊、換模型（一輪約一分鐘，前面有人在用 AI 會更久）：先回一則只有本人看得到的「審核中」，結果出來再換掉它，
+        # 不然送出後畫面什麼都沒有，群友會以為沒送出去而重送
+        await safe_send_interaction_message(interaction, IMPRESSION_REVIEWING_TEXT, ephemeral=True)
 
-        moderation = await self.moderation_service.moderate(
+        # 審核放進自己的 task、有總上限：排隊、換模型的時間不在模型請求的逾時裡，互動 15 分鐘後就改不了「審核中」。
+        # 等太久只是不等了，不取消它：它可能正拿著顯示卡換模型，做到一半取消會讓後端停在換到一半的樣子
+        review = asyncio.ensure_future(self.moderation_service.moderate(
             target_display=f"{selected_user.display_name}({selected_user.id})",
             text=impression_text,
-        )
+        ))
+        done, _ = await asyncio.wait({review}, timeout=_review_time_left(interaction))
+        if not done:
+            review.add_done_callback(_log_late_review)
+            logger.warning("他人印象審核等太久 author_id=%s target_user_id=%s",
+                           interaction.user.id if interaction.user else None, selected_user.id)
+            await _show_impression_result(interaction, IMPRESSION_REVIEW_TOO_SLOW_TEXT)
+            return
+        try:
+            moderation = review.result()
+        except Exception:  # 邊界：一次表單送出；審核出任何錯都要回群友一句，不能讓「審核中」一直掛著
+            logger.error("他人印象審核失敗 author_id=%s target_user_id=%s",
+                         interaction.user.id if interaction.user else None, selected_user.id, exc_info=True)
+            await _show_impression_result(interaction, IMPRESSION_REVIEW_FAILED_TEXT)
+            return
         if not moderation.approved:
             logger.info(
                 (
@@ -312,7 +364,7 @@ class IntroImpressionModal(discord.ui.Modal):
                 habit=habit,
                 impression=impression_text,
             )
-            await safe_send_interaction_message(
+            await _show_impression_result(
                 interaction,
                 (
                     "⚠️ 這則他人印象暫時無法提交。\n"
@@ -321,52 +373,14 @@ class IntroImpressionModal(discord.ui.Modal):
                     f"```\n{impression_text}\n```\n"
                     "點下方按鈕可帶入剛剛的內容重新編修後再送出。"
                 ),
-                ephemeral=True,
-                prefer_followup=True,
                 view=retry_view,
             )
             return
 
-        display_target = f"{selected_user.mention}"
-        if alias:
-            display_target += f" (大家都叫：**{alias}**)"
-
-        embed = discord.Embed(
-            title="💬 收到對他人的新印象",
-            color=discord.Color.teal(),
-            timestamp=interaction.created_at,
-        )
-        embed.add_field(name="對象", value=display_target, inline=False)
-        if habit:
-            embed.add_field(name="常做的事", value=habit, inline=False)
-        embed.add_field(name="整體印象", value=impression_text, inline=False)
-        embed.set_footer(text=f"填寫者：{interaction.user.display_name}")
-
-        impression_message = await interaction.channel.send(content=f"{interaction.user.mention}", embed=embed)
-
+        posted = False
         try:
-            await self.intro_service.on_impression_submitted(
-                ImpressionPayload(
-                    guild_id=interaction.guild.id if interaction.guild else 0,
-                    channel_id=interaction.channel.id if interaction.channel else 0,
-                    author_id=interaction.user.id,
-                    target_user_id=selected_user.id,
-                    target_alias=alias,
-                    target_habit=habit,
-                    impression=impression_text,
-                    moderation_metadata=moderation.to_metadata(),
-                )
-            )
-        except Exception as e:
-            logger.error(f"他人印象 RAG 介面呼叫失敗: {e}", exc_info=True)
-
-        # 直接發送成功訊息（不使用 interaction 回覆）
-        success_message = await interaction.channel.send(
-            content=f"✅ 已成功送出你對 {selected_user.mention} 的印象，謝謝分享！"
-        )
-
-        try:
-            await self.management_cog._record_submission_messages(
+            # 審核通過才刪舊的：沒通過、或審核出錯時，群友原本那則印象留著
+            await self.management_cog._delete_previous_submission_messages(
                 interaction,
                 category="impression_submissions",
                 record_key=_build_impression_submission_key(
@@ -374,19 +388,79 @@ class IntroImpressionModal(discord.ui.Modal):
                     author_id=interaction.user.id,
                     target_user_id=selected_user.id,
                 ),
-                extra_fields={
-                    "target_user_id": selected_user.id,
-                    "impression_message_id": impression_message.id,
-                    "success_message_id": success_message.id,
-                },
+                message_id_fields=("impression_message_id", "success_message_id"),
             )
-        except Exception as e:
-            logger.error(f"紀錄他人印象訊息 ID 失敗: {e}", exc_info=True)
 
-        try:
-            await self.management_cog._auto_bump_intro_panel_after_submission(interaction)
-        except Exception as e:
-            logger.error(f"他人印象送出後自動 bump 面板失敗: {e}", exc_info=True)
+            display_target = f"{selected_user.mention}"
+            if alias:
+                display_target += f" (大家都叫：**{alias}**)"
+
+            embed = discord.Embed(
+                title="💬 收到對他人的新印象",
+                color=discord.Color.teal(),
+                timestamp=interaction.created_at,
+            )
+            embed.add_field(name="對象", value=display_target, inline=False)
+            if habit:
+                embed.add_field(name="常做的事", value=habit, inline=False)
+            embed.add_field(name="整體印象", value=impression_text, inline=False)
+            embed.set_footer(text=f"填寫者：{interaction.user.display_name}")
+
+            impression_message = await interaction.channel.send(content=f"{interaction.user.mention}", embed=embed)
+            posted = True
+
+            try:
+                await self.intro_service.on_impression_submitted(
+                    ImpressionPayload(
+                        guild_id=interaction.guild.id if interaction.guild else 0,
+                        channel_id=interaction.channel.id if interaction.channel else 0,
+                        author_id=interaction.user.id,
+                        target_user_id=selected_user.id,
+                        target_alias=alias,
+                        target_habit=habit,
+                        impression=impression_text,
+                        moderation_metadata=moderation.to_metadata(),
+                    )
+                )
+            except Exception as e:
+                logger.error(f"他人印象 RAG 介面呼叫失敗: {e}", exc_info=True)
+
+            # 直接發送成功訊息（不使用 interaction 回覆）
+            success_message = await interaction.channel.send(
+                content=f"✅ 已成功送出你對 {selected_user.mention} 的印象，謝謝分享！"
+            )
+            # 頻道裡已經有成功訊息，只有本人看得到的「審核中」收掉
+            try:
+                await interaction.delete_original_response()
+            except discord.HTTPException as e:
+                logger.warning("收掉他人印象的「審核中」失敗：%s", e)
+
+            try:
+                await self.management_cog._record_submission_messages(
+                    interaction,
+                    category="impression_submissions",
+                    record_key=_build_impression_submission_key(
+                        guild_id=interaction.guild.id,
+                        author_id=interaction.user.id,
+                        target_user_id=selected_user.id,
+                    ),
+                    extra_fields={
+                        "target_user_id": selected_user.id,
+                        "impression_message_id": impression_message.id,
+                        "success_message_id": success_message.id,
+                    },
+                )
+            except Exception as e:
+                logger.error(f"紀錄他人印象訊息 ID 失敗: {e}", exc_info=True)
+
+            try:
+                await self.management_cog._auto_bump_intro_panel_after_submission(interaction)
+            except Exception as e:
+                logger.error(f"他人印象送出後自動 bump 面板失敗: {e}", exc_info=True)
+        except Exception:  # 邊界：一次表單送出；審核通過之後的刪舊、發文出錯也要回本人一句，不能讓「審核中」一直掛著
+            logger.error("他人印象審核通過後發文失敗 author_id=%s target_user_id=%s posted=%s",
+                         interaction.user.id if interaction.user else None, selected_user.id, posted, exc_info=True)
+            await _show_impression_result(interaction, IMPRESSION_POSTED_PARTLY_TEXT if posted else IMPRESSION_POST_FAILED_TEXT)
 
 
 class ImpressionRetryView(discord.ui.View):

@@ -675,6 +675,23 @@ class ModelSwapSettings(BaseSettings):
         return (init_settings,)
 
 
+class ImpressionModerationSettings(BaseSettings):
+    """他人印象審核（`services.community.impression_moderation_service`）的細項。只吃 class 預設值，改了要重啟。"""
+
+    #: 回答只有七個欄位的 JSON：給上限，模型寫不停時不會拿著顯示卡寫到逾時
+    max_tokens: int = 400
+    #: 一次審核請求等回應的上限（秒；排隊等閘門、換模型的時間不算）
+    timeout_seconds: int = 90
+
+    model_config = SettingsConfigDict(extra="ignore", frozen=True)
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls: type[BaseSettings], init_settings: Any, env_settings: Any,
+                                   dotenv_settings: Any, file_secret_settings: Any) -> Tuple[Any, ...]:
+        """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
+        return (init_settings,)
+
+
 class AskAIChatSearchSettings(BaseSettings):
     """/askai 的聊天紀錄搜尋工具（`llm.retrievers.chat_search`）的細項；開關在 settings/switches.json 的
     `askai_chat_search_mode`。只吃 class 預設值。"""

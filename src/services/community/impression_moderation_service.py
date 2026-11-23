@@ -1,15 +1,32 @@
-"""他人印象內容審核服務（防禦 RAG 資料中毒 + 迷因灌水）。"""
+"""他人印象送出前的審核：擋提示詞注入、迷因灌水、虛構故事，通過的才寫進成員資料（RAG）。
+
+架構定位：功能層（services/community），依賴服務層 `services.llm_service`、`sys_settings`。上層：介面層的自介面板
+  「填寫對他人印象」表單（`commands.management_commands.IntroImpressionModal`）。下層：`LLMService.generate_reply`。
+
+介面：
+- `ImpressionModerationService.moderate(target_display=, text=)` → `ImpressionModerationResult`（`approved`、`decision`、
+  `reason`、五個分數、`to_metadata()` 寫進向量庫的欄位）。
+
+規則：
+- 先用規則擋明顯不合格的（太短、全是數字、重複字），不叫模型。
+- 每次送出時才讀設定檔的 `moderation_model`；不思考、有輸出上限（`ImpressionModerationSettings`）。審核模型由 LLMService 換入
+  （設定檔 `swap_in_models`），換不進來（`error_kind="model_swap"`）改用主模型再審一次。
+- 審核沒做成（模型忙、出錯）回 `decision="error"`、原因寫「內容沒有問題，晚點再送」，不說成內容有問題；呼叫端照樣不寫入。
+- 程式的硬判斷優先於模型的 decision；分數讀不懂（含 NaN）當成最不利的預設值。
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
 import logging
+import math
 import re
 from typing import Any
 
 from services.llm_service import LLMService
 from sys_settings.llm_settings import (
+    ImpressionModerationSettings,
     LLMServiceSettings,
     load_context_safety_rules,
     load_llm_runtime_config,
@@ -17,11 +34,17 @@ from sys_settings.llm_settings import (
 
 logger = logging.getLogger(__name__)
 
+#: 審核沒做成（模型忙、出錯）時給群友的原因：內容沒問題，請他晚點再送
+MODERATION_UNAVAILABLE_REASON = "審核暫時無法使用，內容沒有問題，請過一會兒再送一次。"
+
 
 def _clamp_score(value: Any, default: float = 1.0) -> float:
     try:
         numeric = float(value)
     except Exception:
+        return default
+    if math.isnan(numeric):
+        # NaN 跟任何門檻比都是 False：不擋下來會讓注入、灌水那幾道關卡全部放行
         return default
     if numeric < 0.0:
         return 0.0
@@ -101,8 +124,8 @@ class ImpressionModerationService:
 
     def __init__(self, llm_service: LLMService | None = None) -> None:
         self.settings = LLMServiceSettings()
+        self.limits = ImpressionModerationSettings()
         self.safety_rules = load_context_safety_rules(self.settings.llm_context_safety_rules_path)
-        self.runtime_config = load_llm_runtime_config(self.settings.llm_runtime_model_path)
         self.llm = llm_service or LLMService()
 
     async def moderate(self, *, target_display: str, text: str) -> ImpressionModerationResult:
@@ -127,22 +150,46 @@ class ImpressionModerationService:
             schema_hint_json=json.dumps(schema_hint, ensure_ascii=False),
         )
 
-        moderation_model = self.runtime_config.moderation_model or None
+        # 送出時才讀：表單最長開 10 分鐘，群主這段時間改了設定要照新的
+        runtime_config = load_llm_runtime_config(self.settings.llm_runtime_model_path)
+        moderation_model = (runtime_config.moderation_model or "").strip() or None
 
-        reply_text, _ = await self.llm.generate_reply(
-            prompt=user_prompt,
-            system=system_prompt,
-            model=moderation_model,
-            temperature=0.1,
-            top_p=0.2,
-            repeat_penalty=1.05,
-            num_ctx=2048,
-            # moderation 是 /impression 觸發的間歇性任務：閒置 30 分鐘後放掉，
-            # 節省 VRAM 但不會太短導致頻繁 reload。
-            # ⚠️ 只有 Ollama 吃這個值；Lemonade 無 TTL 概念會忽略它（見
-            # `llm_service._build_chat_extra_body`），其 VRAM 由 `release_model()` 明確卸載。
-            keep_alive="30m",
-        )
+        async def ask(model: str | None):
+            return await self.llm.generate_reply(
+                prompt=user_prompt,
+                system=system_prompt,
+                model=model,
+                # 只要分數與一句理由，不必先思考：思考會拉長拿著顯示卡的時間（審核模型是換進來用的，其他人在排隊）
+                think=False,
+                temperature=0.1,
+                top_p=0.2,
+                repeat_penalty=1.05,
+                num_ctx=2048,
+                # 只有 Ollama 吃這個值（閒置 30 分鐘後放掉）；Lemonade 會忽略，審核模型由 LLMService 換入、用完就卸
+                keep_alive="30m",
+                max_tokens=self.limits.max_tokens,
+                timeout=self.limits.timeout_seconds,
+                trace_id="moderation",
+            )
+
+        result = await ask(moderation_model)
+        if result.error_kind == "model_swap" and moderation_model is not None:
+            # 審核模型換不進來（請求沒送出）：改用主模型審，群友不必因為換模型失敗重送
+            logger.warning("Impression moderation：%s 換不進來，改用主模型審", moderation_model)
+            result = await ask(None)
+        if result.error_kind is not None:
+            logger.warning("Impression moderation 沒做成 error_kind=%s reply=%s", result.error_kind, result.reply)
+            return ImpressionModerationResult(
+                approved=False,
+                decision="error",
+                reason=MODERATION_UNAVAILABLE_REASON,
+                score_prompt_injection=0.0,
+                score_meme_spam=0.0,
+                score_fake_story=0.0,
+                score_real_interaction=0.0,
+                score_meaningfulness=0.0,
+            )
+        reply_text = result.reply
 
         parsed = _extract_json_object(reply_text)
         if not parsed:
