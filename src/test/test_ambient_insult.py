@@ -255,6 +255,7 @@ class PassTests(unittest.TestCase):
             stream_busy=lambda: False,
             foreground_recently_active=lambda *_a: False,
             _fetch_recent=mock.AsyncMock(side_effect=_fetch),
+            _fetch_after=mock.AsyncMock(side_effect=lambda msg, thread_map, directed: list(getattr(self, "later_lines", []))),
             evaluate_hook=mock.AsyncMock(return_value=HookDecision(
                 passed=True, score=1.0, prob=0.9, features={}, veto=None, explore=False)),
             _load_ambient_prompt=lambda model: "sys",

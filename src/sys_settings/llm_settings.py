@@ -478,6 +478,10 @@ class AmbientChatSettings(BaseSettings):
 
     # 背景上下文：抓近期幾則當短期對話記憶（插話模型的 context 夠大，可帶完整脈絡）
     history_limit: int = 20
+    # 觸發那則已經過了這麼多秒（排隊等著回的 @、上一輪生成時進來的那則），就再抓它之後的訊息接在聊天紀錄後面，
+    # 最多幾則：不然她看不到自己上一輪剛說的話。比靜默期長一點，剛停下來的那則不必多打一次 API
+    catchup_after_seconds: float = 20.0
+    catchup_limit: int = 8
     # Phase B 認得人：召回在場成員 persona card（intro/impression/auto_personality）
     persona_top_k: int = 5
     persona_cache_seconds: float = 60.0  # per-channel persona 快取，避免 armed 期間每則打 pgvector

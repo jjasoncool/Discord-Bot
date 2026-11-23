@@ -31,6 +31,8 @@
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
 - 回覆超過 Discord 上限只送第一段；用回覆送出時也不 @ 任何人。
 - 回 bot 的自動轉貼不算在叫它（那是群友對影片、對原貼者的反應）；內文真的打了 @ 它才算。
+- 這一輪的觸發那則可能是一陣子以前的（排隊等著回的 @、上一輪生成時進來的那則）：那則之後她又講過話、或那則已經
+  過了一段時間，就再抓它之後的訊息接在聊天紀錄後面（`_fetch_after`），她才看得到自己剛說的話。
 - 自發插話時最新那則用回覆功能回了別人：觸發那行照樣標 `↩`，<reply_to> 的說明句改成中性的（那不是對她說的）。
 - 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
@@ -76,6 +78,7 @@ from llm.storage import deleted_and_edited
 from llm.ambient.ambient_hooks import HookDecision, evaluate as evaluate_hook
 from llm.ambient.ambient_memory import enqueue_for_memory, recall_lines, recall_signature_tags
 from llm.preprocess.chat_line import (
+    continue_thread_lines,
     fetch_recent_lines,
     format_chat_line,
     image_marker,
@@ -285,6 +288,49 @@ async def _fetch_recent(
     if message.author.id not in participant_ids:
         participant_ids.append(message.author.id)
     return (collected or None, participant_ids)
+
+
+async def _fetch_after(message: discord.Message, thread_map: dict, directed: bool) -> list[str]:
+    """觸發那則之後又出現的訊息，前面加一行說明，編號接在聊天紀錄後面；沒有就回空串列。
+
+    處理器忙的時候，這一輪的觸發那則可能是一陣子以前的（排隊等著回的 @、上一輪生成時進來的最新一則）。聊天紀錄
+    只抓到它為止，她就看不到自己上一輪剛講的話、也看不到後來的人說了什麼，回出跟現場對不上的話（重複自己、
+    順著別人的否認改怪另一個人）。抓的條件：觸發那則已經過了 `catchup_after_seconds`，或她在那則之後送出過話
+    （那則才幾秒前、她的話剛好在這幾秒內送出時，光看時間抓不到）。都不是就不多打這次 API。
+    被點名時全都接上（回觸發那則的標成指向 <latest_user_message>）；自發時只接她自己的話：群友後來的訊息有自己的
+    一輪，接上的話她可能掛在排隊中的 @ 上、下一輪又回一次。抓最新的 `catchup_limit` 則，更多的話標中間沒列。"""
+    age = (datetime.now(timezone.utc) - message.created_at).total_seconds()
+    spoke_at = _get_proc_state(message.channel.id).get("last_reply_at")
+    spoke_since = spoke_at is not None and spoke_at > message.created_at
+    if age < _SETTINGS.catchup_after_seconds and not spoke_since:
+        return []
+    msgs: list = []
+    try:
+        async for msg in message.channel.history(after=message, limit=_SETTINGS.catchup_limit + 1, oldest_first=False):
+            msgs.append(msg)
+    except discord.HTTPException as exc:
+        logger.debug("ambient 補抓觸發那則之後的訊息失敗：%s", exc)
+        return []
+    left_out = len(msgs) > _SETTINGS.catchup_limit   # 多抓一則才分得出「剛好這麼多」和「還有更早的」
+    msgs = list(reversed(msgs[: _SETTINGS.catchup_limit]))
+    self_id = message.guild.me.id if message.guild and message.guild.me else None
+    if not directed:
+        msgs = [msg for msg in msgs if msg.author.id == self_id]
+    lines = continue_thread_lines(msgs, tz=APP_TZ, thread_map=thread_map, self_id=self_id, max_len=200,
+                                  pointers={message.id: "(<latest_user_message> 那則)"} if directed else None)
+    if not lines:
+        return []
+    note = _after_header(directed, pictures=any(image_marker(msg) for msg in msgs))
+    return [note, *(["（…中間還有幾則沒列出…）"] if left_out and directed else []), *lines]
+
+
+def _after_header(directed: bool, *, pictures: bool = False) -> str:
+    """補抓的那幾行前面的說明：它們排在要回的那則之後，標 (你自己) 的是她剛說的；裡面有圖的話，那些圖沒附。"""
+    unseen = "這幾行裡標 (圖) 的圖這次沒附，你沒看到。" if pictures else ""
+    if directed:
+        return ("（以下幾則是在 <latest_user_message> 那則之後才出現的：你排隊等著回它的時候群裡又講了這些，"
+                f"標 (你自己) 的是你剛說的。你要回的仍是 <latest_user_message> 那則。{unseen}）")
+    return f"（以下是觸發這一輪的那則之後你自己講的話。{unseen}）"
 
 
 def _cut_at_boundary(text: str, max_chars: int) -> str:
@@ -1627,6 +1673,8 @@ class _Inputs:
     today: str = ""
     # 被點名時：這個頻道最近群友自己刪掉的訊息與前後文（有人問才講）
     deleted_messages: Optional[list] = None
+    # 觸發那則之後補抓的訊息（含前面那行說明）；送給模型時接在 chat_context 後面
+    later_lines: Optional[list] = None
     # 只給 debug 摘要用的計數
     persona_count: int = 0
     memory_count: int = 0
@@ -1888,6 +1936,12 @@ async def _gather_inputs(
         message, directed, stripped, any(pic.source.id == message.id and pic.kind == _ATTACHED for pic in pics),
         latest_notes, chat_context, thread_map, asker_display_name, latest_link_note,
     )
+    # 補抓的另外放、送給模型時才接在聊天紀錄後面：互動紀錄的情境、被刪訊息的「有沒有人問」都要看觸發那則和它前面
+    later_lines = await _fetch_after(message, thread_map, directed)
+    trigger_no = next((no for no, msg in thread_map.items() if msg is message), None)
+    if later_lines and not directed and trigger_no is not None:
+        # 「最新一則是群友彼此在講話」：她自己剛講的話接在後面之後，最新一則變成她的，要指明觸發的是哪一號
+        prompt_text += f"\n（觸發這一輪的是 #{trigger_no} 那則；它後面標 (你自己) 的幾行是你剛講的。）"
 
     # 認得人——召回在場成員 persona card（best-effort；用真正的觸發文字當檢索 query）
     retrieval_query = stripped or "(圖片或無文字)"
@@ -1923,6 +1977,7 @@ async def _gather_inputs(
         persona_context=persona_context, recalled_context=callback_lines, style_refs=style_ref_lines,
         style_note=ambient_style_lines.NOTE if use_style_lines else None, deleted_messages=deleted_messages,
         grudge=grudge, persona_count=len(persona_cards or []), memory_count=len(memory_lines or []),
+        later_lines=later_lines or None,
     )
 
 
@@ -2045,7 +2100,7 @@ async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
     return await _get_llm().generate_reply(
         prompt=inputs.prompt_text,
         system=inputs.system_prompt,
-        chat_context=inputs.chat_context,
+        chat_context=[*(inputs.chat_context or []), *(inputs.later_lines or [])] or None,
         persona_context=inputs.persona_context,
         recalled_context=inputs.recalled_context,
         style_refs=inputs.style_refs,
@@ -2158,6 +2213,7 @@ def _bookkeep(
     state = _get_proc_state(message.channel.id)
     state["followup_armed"] = True
     state["last_reply_mono"] = time.monotonic()
+    state["last_reply_at"] = getattr(sent_msg, "created_at", None) or datetime.now(timezone.utc)
     state["last_reply_message_id"] = str(sent_msg.id) if sent_msg is not None else None
     state["last_anchor_author_id"] = (
         anchor.author.id if (not directed and anchor is not None) else message.author.id

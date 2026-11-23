@@ -182,6 +182,7 @@ class PassFlowTests(unittest.TestCase):
             stream_busy=lambda: self.stream_busy,
             foreground_recently_active=lambda *_a: self.foreground_active,
             _fetch_recent=mock.AsyncMock(side_effect=_fetch),
+            _fetch_after=mock.AsyncMock(side_effect=lambda msg, thread_map, directed: list(getattr(self, "later_lines", []))),
             evaluate_hook=mock.AsyncMock(return_value=self.hook),
             _load_ambient_prompt=lambda model: setattr(self, "prompt_model", model) or "SYS",
             _referenced_message=mock.AsyncMock(side_effect=_referenced),
@@ -204,6 +205,7 @@ class PassFlowTests(unittest.TestCase):
         self.evaluate_hook = stubs["evaluate_hook"]
         self.persona_builder = stubs["_build_persona_context"]
         self.prepare_search = stubs["_prepare_search_tools"]
+        self.fetch_after = stubs["_fetch_after"]
         with mock.patch.multiple(ambient_reply, **stubs), \
                 mock.patch.object(ambient_style_lines, "enabled", lambda: self.style_lines_on), \
                 mock.patch.object(ambient_insult, "grudges", _grudges), \
@@ -1040,6 +1042,7 @@ class PassFlowTests(unittest.TestCase):
         state = self._state()
         self.assertTrue(state["followup_armed"])
         self.assertEqual("9002", state["last_reply_message_id"])
+        self.assertIsNotNone(state.get("last_reply_at"), "下一輪要比對她是不是在觸發那則之後講過話")
         self.assertEqual(3, state["followup_chain"])
         self._run(_message(), directed=True)
         self.assertEqual(0, self._state()["followup_chain"])
@@ -1129,6 +1132,29 @@ class PassFlowTests(unittest.TestCase):
 
     # ── 排隊時補抓觸發那則之後的訊息、觸發那行的回覆標記、回覆說明 ──
 
+    def test_lines_after_the_trigger_reach_the_model_after_it(self):
+        self.later_lines = ["（說明）", "#2 [12:02] 琇紫#5848(你自己): 剛說的"]
+        self._run(_message("今天抽卡又歪了啦"))
+        chat = self._generate_kwargs()["chat_context"]
+        self.assertIn("今天抽卡又歪了啦", chat[-3], "觸發那則排在補抓的前面")
+        self.assertEqual(["（說明）", "#2 [12:02] 琇紫#5848(你自己): 剛說的"], chat[-2:])
+
+    def test_spontaneous_lines_after_the_trigger_say_which_line_triggered(self):
+        self.later_lines = ["（說明）", "#2 [12:02] 琇紫#5848(你自己): 剛說的"]
+        self._run(_message("今天抽卡又歪了啦"))
+        self.assertIn("觸發這一輪的是 #1 那則", self._generate_kwargs()["prompt"])
+
+    def test_lines_after_the_trigger_stay_out_of_the_record_and_the_deleted_question(self):
+        """互動紀錄的情境、被刪訊息的「有沒有人問」看的是觸發那則和它前面，不是補抓的尾巴。"""
+        self.later_lines = ["（說明）", "#2 [12:02] 某人: 刪了什麼"]
+        self._run(_message(), directed=True)
+        self.assertNotIn("#2 [12:02] 某人: 刪了什麼", self.record_interaction.await_args.kwargs["chat_context"])
+        self.assertNotIn("#2 [12:02] 某人: 刪了什麼", self.deleted_asked)
+
+    def test_the_fetch_is_told_whether_she_was_called(self):
+        self._run(_message(), directed=True)
+        self.assertTrue(self.fetch_after.await_args.args[2])
+
     def test_the_trigger_line_says_which_line_it_replies_to(self):
         self.earlier = _message("這是誰的圖", author_id=EARLIER_AUTHOR, mid=6000)
         msg = _message("這是你的嗎", reference=SimpleNamespace(message_id=6000, resolved=self.earlier))
@@ -1161,6 +1187,115 @@ class PassFlowTests(unittest.TestCase):
         self.llm.generate_reply = mock.AsyncMock(side_effect=think_then_answer)
         self._run(_message())
         self.assertEqual(["她在想甲還是乙"], self.debug_writes[-1]["reasoning"])
+
+class FetchAfterTests(unittest.TestCase):
+    """排隊等太久的那一輪：再抓觸發那則之後的訊息，前面加一行說明，編號接在聊天紀錄後面。
+    被點名時全接（回觸發那則的指向 <latest_user_message>）；自發時只接她自己的話（群友後來的訊息有自己的一輪）。"""
+
+    def setUp(self):
+        ambient_reply._PROC_STATE.clear()
+        self.addCleanup(ambient_reply._PROC_STATE.clear)
+
+    def _channel(self, newest_first, error=None):
+        calls = []
+
+        def history(**kwargs):
+            calls.append(kwargs)
+            # 跟 discord.py 一樣：給了 after 又沒說 oldest_first 時從最舊的開始給
+            oldest_first = kwargs.get("oldest_first", "after" in kwargs)
+            order = list(reversed(newest_first)) if oldest_first else list(newest_first)
+
+            async def gen():
+                if error is not None:
+                    raise error
+                for msg in order[: kwargs.get("limit")]:
+                    yield msg
+            return gen()
+        return SimpleNamespace(id=CHANNEL_ID, history=history), calls
+
+    def _old(self, seconds):
+        return datetime.now(timezone.utc) - timedelta(seconds=seconds)
+
+    def _mine(self, text, mid, seconds, reference=None):
+        msg = _message(text, mid=mid, created_at=self._old(seconds), reference=reference)
+        msg.author = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇紫")
+        return msg
+
+    def _fetch(self, trigger, thread_map, directed):
+        return asyncio.run(ambient_reply._fetch_after(trigger, thread_map, directed))
+
+    def test_a_fresh_trigger_is_not_fetched_again(self):
+        ambient_reply._get_proc_state(CHANNEL_ID)["last_reply_at"] = self._old(60)   # 她上次講話在那則之前
+        trigger = _message(created_at=self._old(1))
+        trigger.channel, calls = self._channel([])
+        self.assertEqual([], self._fetch(trigger, {}, True))
+        self.assertEqual([], calls)
+
+    def test_a_fresh_trigger_is_fetched_again_when_she_spoke_after_it(self):
+        """觸發那則才幾秒前，但她上一輪的話剛好在這幾秒內送出：光看時間抓不到她自己的話。"""
+        trigger = _message(created_at=self._old(4))
+        ambient_reply._get_proc_state(CHANNEL_ID)["last_reply_at"] = self._old(1)
+        trigger.channel, calls = self._channel([self._mine("我剛說的", 6002, 1)])
+        lines = self._fetch(trigger, {1: trigger}, True)
+        self.assertEqual(1, len(calls))
+        self.assertIn("(你自己)", lines[-1])
+
+    def test_an_old_trigger_gets_a_note_and_her_line_numbered_after_the_window(self):
+        earlier = _message("前一句", author_id=EARLIER_AUTHOR, mid=6000, created_at=self._old(120))
+        trigger = _message("問一句", mid=6001, created_at=self._old(90))
+        mine = self._mine("我剛說的", 6002, 30, reference=SimpleNamespace(message_id=6000, resolved=earlier))
+        trigger.channel, calls = self._channel([mine])
+        thread_map = {1: earlier, 2: trigger}
+        lines = self._fetch(trigger, thread_map, False)
+        self.assertEqual(2, len(lines))
+        self.assertIn("觸發這一輪的那則之後你自己講的話", lines[0])
+        self.assertTrue(lines[1].startswith("#3 "), lines[1])
+        self.assertTrue(lines[1].endswith(" ↩#1"), lines[1])
+        self.assertIs(mine, thread_map[3])
+        self.assertIs(trigger, calls[0]["after"])
+
+    def test_spontaneous_keeps_only_her_own_lines(self):
+        """自發時群友後來的訊息不接：她可能掛在排隊中的 @ 上，下一輪又回一次。"""
+        trigger = _message(mid=6001, created_at=self._old(90))
+        someone = _message(f"<@{BOT_ID}> 在嗎", author_id=BYSTANDER, mid=6003, created_at=self._old(20))
+        trigger.channel, _calls = self._channel([someone, self._mine("我剛說的", 6002, 30)])
+        thread_map = {1: trigger}
+        lines = self._fetch(trigger, thread_map, False)
+        self.assertEqual(2, len(lines))
+        self.assertNotIn(someone, thread_map.values())
+
+    def test_directed_keeps_everyone_and_points_replies_at_the_trigger(self):
+        trigger = _message("問一句", mid=6001, created_at=self._old(90))
+        answer = _message("我來回", author_id=BYSTANDER, mid=6003, created_at=self._old(20),
+                          reference=SimpleNamespace(message_id=6001, resolved=trigger))
+        trigger.channel, _calls = self._channel([answer])
+        lines = self._fetch(trigger, {}, True)
+        self.assertIn("你要回的仍是 <latest_user_message> 那則", lines[0])
+        self.assertTrue(lines[1].endswith(" ↩(<latest_user_message> 那則)"), lines[1])
+
+    def test_only_more_than_the_limit_says_lines_are_left_out(self):
+        limit = ambient_reply._SETTINGS.catchup_limit
+        for extra, expected in ((0, False), (1, True)):
+            with self.subTest(extra=extra):
+                trigger = _message(mid=6001, created_at=self._old(300))
+                later = [_message(f"第 {i} 句", mid=7000 + i, created_at=self._old(200 - i))
+                         for i in range(limit + extra)]
+                trigger.channel, _calls = self._channel(list(reversed(later)))
+                lines = self._fetch(trigger, {1: trigger}, True)
+                self.assertEqual(expected, "（…中間還有幾則沒列出…）" in lines)
+                self.assertIn(f"第 {extra} 句", lines[-limit], "列的是最新的那幾則，照時間由舊到新")
+
+    def test_pictures_in_the_later_lines_are_said_to_be_unseen(self):
+        trigger = _message(mid=6001, created_at=self._old(90))
+        picture = _message("", author_id=BYSTANDER, mid=6003, attachments=[_att(6003)], created_at=self._old(20))
+        trigger.channel, _calls = self._channel([picture])
+        self.assertIn("圖這次沒附", self._fetch(trigger, {}, True)[0])
+
+    def test_a_history_error_means_no_later_lines(self):
+        trigger = _message(created_at=self._old(90))
+        trigger.channel, _calls = self._channel([], error=_http_error())
+        self.assertEqual([], self._fetch(trigger, {}, True))
+
 
 class ChatSearchHereTests(unittest.TestCase):
     """插話的聊天紀錄搜尋只查它所在的那個頻道：全庫搜回來的東西會把別的頻道的名稱與原文帶到公開頻道。"""
