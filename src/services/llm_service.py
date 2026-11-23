@@ -8,7 +8,8 @@
 介面：
 - `LLMService.generate_reply(...)`：組 prompt bundle、呼叫模型（可帶工具輪）、錯誤轉成 ⚠️ 字串與 `error_kind`。
 - `LLMService.chat_raw(...)`／`chat_with_tools(...)`：自組 messages 的一問一答／工具呼叫版，錯誤往外丟。
-- `LLMService.probe(...)`／`probe_backend(model)`：拿閘門真的算一次，看後端活不活。
+- `LLMService.probe(...)`／`probe_backend(model)`：拿閘門真的算一次，看後端活不活。`probe_as_is(model, messages=)`：
+  對 bot 不管它載入的模型（讀字模型）送一次請求，不推載入選項、不自癒。
 - `LLMService.ensure_model_loaded(model)`／`release_model(model)`／`model_loaded(model)`／`replaced_backends()`：載入選項、卸載、狀態。
 - `model_swap_in_progress()`：bot 正拿著顯示卡換模型（/askai 排隊提示用）。
 - `ModelSwapError`：換模型沒做成、請求沒送出。
@@ -717,6 +718,21 @@ class LLMService:
 
         return await self._run_probe(model, attempt)
 
+    async def probe_as_is(self, model: str, *, messages: list[dict[str, object]],
+                          timeout: Optional[float] = None) -> ProbeResult:
+        """對一顆 bot 不管它載入的模型（群主在後端載入的讀字模型）真的送一次對話請求：拿 GPU 閘門（等有上限）、不重試、
+        不自癒、不先推載入選項、最多寫幾個字。`probe` 不行：它先確認載入，壞了還照一般路徑叫後端重開那顆模型——重開就是
+        卸載再載入，載入失敗會把其他模型一起卸掉。"""
+        runtime = self._load_runtime_config_cached()
+        limit = float(timeout if timeout is not None else self.settings.gated_embed_timeout)
+
+        async def attempt() -> None:
+            async with wait_at_most(gpu_exclusive("probe"), limit + _PROBE_GATE_GRACE):
+                # 不經 _probe_once：那邊先推載入選項、壞了照一般路徑自癒
+                await self._probe_chat(model, messages=messages, max_tokens=8, self_heal=False, runtime=runtime, limit=limit)
+
+        return await self._run_probe(model, attempt)
+
     @staticmethod
     async def _run_probe(target: str, attempt) -> ProbeResult:
         started = time.monotonic()
@@ -745,16 +761,23 @@ class LLMService:
                 raise LLMAPIError("embedding 回空向量", kind="empty")
             return
         await self._ensure_model_loaded(target)
-        # 不重試、短逾時：探測要的是「現在答不答得出來」，不是等它慢慢好。admin 自己建一個，關的時候才不會關到正式 client 的
+        await self._probe_chat(target, messages=[{"role": "user", "content": "ping"}], max_tokens=1, self_heal=True,
+                               runtime=runtime, limit=limit)
+
+    async def _probe_chat(self, target: str, *, messages: list[dict[str, object]], max_tokens: int, self_heal: bool,
+                          runtime: Optional[LLMRuntimeConfig], limit: float) -> None:
+        """送一次最小的對話請求（呼叫端拿著 GPU 閘門）；沒有 choices 就丟。不推載入選項：要不要先確認載入由呼叫端決定
+        （讀字模型不能推）。`self_heal=False`：後端壞了也不重開那顆模型。
+        不重試、短逾時：探測要的是「現在答不答得出來」，不是等它慢慢好。admin 自己建一個，關的時候才不會關到正式 client 的"""
         backend = runtime.backend if runtime is not None else None
         client = LlmHttpClient(base_url=self.base_url, timeout=limit, max_retries=0,
                                admin=admin_for(backend, self.base_url, heal_load_timeout=limit))
         try:
             extra_body = self._build_chat_extra_body(think=False, repeat_penalty=None, num_ctx=None, keep_alive=None)
-            extra_body["max_tokens"] = 1
+            extra_body["max_tokens"] = max_tokens
             completion = await client.chat_completion(
-                model=target, messages=[{"role": "user", "content": "ping"}],
-                temperature=0.0, timeout=limit, extra_body=extra_body,
+                model=target, messages=_convert_messages_for_openai(messages), temperature=0.0, timeout=limit,
+                extra_body=extra_body, self_heal=self_heal,
             )
         finally:
             client.close()
@@ -1163,9 +1186,14 @@ class LLMService:
         reasoning_effort: Optional[str] = None,
         nudge: Optional[str] = None,
         plain_fallback: bool = True,
+        separate_tools: frozenset[str] = frozenset(),
+        separate_rounds: int = 0,
     ) -> str:
         """讓模型自己決定要不要先用工具查，再回答。回傳回答；送出的 messages 與工具呼叫紀錄**邊做邊寫進**
         `progress`／`transcript`（呼叫端給的空 list）——中途失敗時，錯誤紀錄才看得到已經查了什麼。
+
+        `separate_tools`／`separate_rounds`：只叫這幾個工具的那一輪另外算，最多 `separate_rounds` 輪、不佔
+        `max_tool_rounds`（/askai 的讀圖：模型常把一般的輪數用在多搜一次、多讀一篇，讀圖那一步就沒輪到）。
 
         `nudge`：查滿輪數還想查時提醒模型的話，沒給就用 /askai 那句。`plain_fallback=False`：不走「改用不帶工具的
         呼叫」這條退路——第一次呼叫失敗照實往外丟、提醒後還要工具就回空字串（插話把空字串當沒話講；它每次
@@ -1187,7 +1215,9 @@ class LLMService:
         """
         progress[:] = list(messages)
         messages = progress
-        rounds = 0
+        rounds = 0              # 一共查了幾輪（紀錄的輪次編號）
+        general_rounds = 0      # 佔 max_tool_rounds 的那幾輪
+        separate_left = separate_rounds
         answered_once = False
         nudged = False
         common = dict(model=model, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
@@ -1204,7 +1234,13 @@ class LLMService:
                                trace_id or "-", exc)
                 return await self.chat_raw(messages=messages, think=think, **common)
             answered_once = True
-            if result.tool_calls and rounds < max_tool_rounds:
+            own_round = bool(result.tool_calls) and separate_left > 0 and all(
+                call_name_and_arguments(call)[0] in separate_tools for call in result.tool_calls)
+            if result.tool_calls and (own_round or general_rounds < max_tool_rounds):
+                if own_round:
+                    separate_left -= 1
+                else:
+                    general_rounds += 1
                 rounds += 1
                 messages.append(assistant_message(result.content, result.tool_calls))
                 for call in result.tool_calls:
@@ -1264,6 +1300,8 @@ class LLMService:
         trace_id: Optional[str] = None,
         tool_runner: Optional[ToolRunner] = None,
         max_tool_rounds: int = 2,
+        separate_tools: frozenset[str] = frozenset(),
+        separate_rounds: int = 0,
         max_tokens: Optional[int] = None,
         tool_nudge: Optional[str] = None,
         tools_plain_fallback: bool = True,
@@ -1283,6 +1321,7 @@ class LLMService:
         有工具時才把這組工具的使用規則（`tool_runner.instructions`）接在系統提示詞後面：沒工具時提示詞跟原本完全一樣。
         `tool_nudge`、`tools_plain_fallback`：查滿輪數時提醒模型的話、要不要「改用不帶工具的呼叫」這條退路
         （/askai 用預設；插話換成自己的提醒、關掉退路）。
+        `separate_tools`／`separate_rounds`：只叫這幾個工具的輪另外算、不佔 `max_tool_rounds`（/askai 的讀圖工具）。
         `today`：放在 user 段最前面的日期（插話傳；它的聊天行只有時:分，模型判斷不了查到的東西新不新）。
         `deleted_messages`：這個頻道最近群友自己刪掉的訊息與前後文（被點名的插話、/askai 傳），放 user 段的
         <deleted_messages>。
@@ -1341,7 +1380,7 @@ class LLMService:
                     think=target_think, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
                     keep_alive=keep_alive, trace_id=trace_id, max_tool_rounds=max_tool_rounds,
                     max_tokens=max_tokens, nudge=tool_nudge, plain_fallback=tools_plain_fallback,
-                    reasoning_effort=reasoning_effort,
+                    reasoning_effort=reasoning_effort, separate_tools=separate_tools, separate_rounds=separate_rounds,
                 )
                 return text, list(progress), list(transcript_so_far)
             text = await self.chat_raw(

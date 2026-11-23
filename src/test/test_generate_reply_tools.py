@@ -6,6 +6,8 @@
   - 每一輪的思考設定、工具清單都一樣（切換思考開關或拿掉工具，提示詞快取就接不上）
   - 最多查 `max_tool_rounds` 輪；查滿還想查（就算順手寫了一句「讓我再查一下」）先提醒一次，再不行改用不帶工具的
     呼叫，保證有文字——那句開場白不能被當成回答送出
+  - 呼叫端指定的工具（/askai 的讀圖）只叫它們的那幾輪另外算、不佔一般的輪數，用完另外的輪數才算一般的；
+    和別的工具混在同一輪就算一般的
   - 第一次呼叫就被後端拒絕（例如不支援工具）或什麼都沒產出：改用不帶工具的呼叫，照原本的方式回答
   - 查過之後才失敗：照實回報錯誤（不改用沒查的回答），錯誤紀錄裡看得到已經查了什麼
   - 給了長度上限、思考卻把上限用完還沒寫出答案：不用同樣的思考設定重跑（只會再想完一次），改成關掉思考、
@@ -161,6 +163,30 @@ class GenerateReplyToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不能再查了", self.model_calls[-1]["messages"][-1]["content"])
         self.assertEqual(result.reply, "一般回答")                   # 還是只想查 → 不帶工具的呼叫
         self.assertEqual(self.svc.chat_raw.await_args.kwargs["think"], True)
+
+    async def test_rounds_of_separate_tools_do_not_use_up_the_normal_rounds(self):
+        read = lambda cid: call(cid, "read_images", '{"id": "bahamut:1"}')  # noqa: E731
+        self.replies = [wants(call("c1")), wants(call("c2", "fetch", '{"id": "bahamut:1"}')), wants(read("c3")),
+                        wants(read("c4")), says("答")]
+        runner = FakeRunner()
+        result = await self.ask(runner, max_tool_rounds=2, separate_tools=frozenset({"read_images"}), separate_rounds=1)
+        self.assertEqual([name for name, _ in runner.executed], ["search", "fetch", "read_images"])  # 第二次讀圖沒輪到
+        self.assertEqual(result.reply, "答")
+        self.assertIn("[第 3 輪] read_images", result.prompt_record_log)
+
+    async def test_a_separate_round_first_leaves_the_normal_rounds_untouched(self):
+        read = call("c1", "read_images", '{"id": "bahamut:1"}')
+        self.replies = [wants(read), wants(call("c2")), wants(call("c3", "fetch", '{"id": "bahamut:2"}')), says("答")]
+        runner = FakeRunner()
+        await self.ask(runner, max_tool_rounds=2, separate_tools=frozenset({"read_images"}), separate_rounds=1)
+        self.assertEqual([name for name, _ in runner.executed], ["read_images", "search", "fetch"])
+
+    async def test_a_round_mixing_separate_and_normal_tools_counts_as_normal(self):
+        mixed = wants(call("c1"), call("c2", "read_images", '{"id": "bahamut:1"}'))
+        self.replies = [mixed, wants(call("c3")), says("答")]
+        runner = FakeRunner()
+        await self.ask(runner, max_tool_rounds=1, separate_tools=frozenset({"read_images"}), separate_rounds=1)
+        self.assertEqual([name for name, _ in runner.executed], ["search", "read_images"])   # 混在一起：佔掉唯一的一般輪
 
     async def test_a_preamble_with_more_tool_calls_is_not_sent_as_the_answer(self):
         self.replies = [wants(call("c1")), wants(call("c2")),

@@ -16,6 +16,7 @@
   向量模型好了才回填向量、聊天模型好了才叫醒 Telegram 補判
 - 自癒放棄中的模型行程換了（群主重啟 Lemonade）：自動重新偵測；好了一行通知、舊警報標已恢復；還是壞就重發一則警報
 - `LLMService.probe` 真的算一次：拿著閘門、不重試；碰到後端壞掉的 5xx（叫過重開）再探一次；失敗回報原因（帶後端講的那句話）
+- `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
   不往外丟；等不到閘門也回報；用完就丟的連線池會關掉
 - `OWNER_ID` 沒設：不送、不炸
 
@@ -770,6 +771,8 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await self.service.probe(embedding=False)).ok)
         factory.assert_called_once_with("lemonade", "http://backend.test", heal_load_timeout=5.0)   # 自癒每一步照探測的短時限
         [client] = created
+        self.service._ensure_model_loaded.assert_awaited_once_with("chat")      # 一般的探測先確認載入、壞了照樣自癒
+        self.assertIs(client.chat_completion.await_args.kwargs["self_heal"], True)
         client.close.assert_called_once()
         client.aclose.assert_awaited_once()
         admin.close.assert_called_once()
@@ -798,6 +801,45 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.ok)
         self.assertTrue(result.busy, "沒測到不等於壞了")
         self.assertIn("沒測到", result.detail)
+
+    async def test_probe_as_is_sends_once_without_loading_or_healing(self):
+        """讀字模型的重測：拿閘門、不先推載入、不自癒、不重試、只寫幾個字；壞了回報、閘門等不到算沒測到。"""
+        created = []
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+                self.admin = None
+                self.chat_completion = mock.AsyncMock(return_value={"choices": [{}]})
+                self.close = mock.Mock()
+                self.aclose = mock.AsyncMock()
+                created[-1]["client"] = self
+
+        messages = [{"role": "user", "content": "讀這張", "images": ["aGk="]}]
+        with mock.patch.object(llm_service, "LlmHttpClient", FakeClient), mock.patch.object(llm_service, "admin_for", return_value=None):
+            result = await self.service.probe_as_is("ocr", messages=messages, timeout=7)
+        self.assertTrue(result.ok, result.detail)
+        self.service._ensure_model_loaded.assert_not_awaited()
+        self.assertEqual(self.gate_calls, ["probe"])
+        [made] = created
+        self.assertEqual(made["max_retries"], 0)
+        call = made["client"].chat_completion.await_args.kwargs
+        self.assertIs(call["self_heal"], False)
+        self.assertEqual(call["model"], "ocr")
+        self.assertEqual(call["extra_body"]["max_tokens"], 8)
+        self.assertIsInstance(call["messages"][0]["content"], list, "圖轉成 OpenAI 的格式送")
+        made["client"].close.assert_called_once()
+
+        class Broken(FakeClient):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                from llm.client.http_client import LlmAPIError
+                self.chat_completion = mock.AsyncMock(side_effect=LlmAPIError("HTTP 500", status=500))
+
+        with mock.patch.object(llm_service, "LlmHttpClient", Broken), mock.patch.object(llm_service, "admin_for", return_value=None):
+            result = await self.service.probe_as_is("ocr", messages=messages)
+        self.assertFalse(result.ok)
+        self.assertIn("HTTP 500", result.detail)
 
     async def test_time_limit_only_covers_waiting_for_the_gate(self):
         """拿到閘門之後不再整段限時：時間到在重開做到一半時取消，會先放掉閘門、執行緒裡的重開卻還在跑。"""
