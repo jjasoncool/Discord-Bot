@@ -34,6 +34,7 @@
 - 這一輪的觸發那則可能是一陣子以前的（排隊等著回的 @、上一輪生成時進來的那則）：那則之後她又講過話、或那則已經
   過了一段時間，就再抓它之後的訊息接在聊天紀錄後面（`_fetch_after`），她才看得到自己剛說的話。
 - 自發插話時最新那則用回覆功能回了別人：觸發那行照樣標 `↩`，<reply_to> 的說明句改成中性的（那不是對她說的）。
+- 回憶對象只認發話者自己打的 @（`_typed_mentions`）；人物卡另外連回覆時 Discord 自動 @ 的人一起算。
 - 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
@@ -84,6 +85,7 @@ from llm.preprocess.chat_line import (
     image_marker,
     is_link_repost,
     link_previews,
+    mentions_to_names,
     name_with_anchor,
     preview_images,
     reply_suffix,
@@ -370,12 +372,22 @@ def _rag_to_persona_lines(rag_context: Optional[list]) -> Optional[list[str]]:
 
 def _mentioned_user_ids(message: discord.Message) -> list[str]:
     """最新這則 @ 了誰（去掉 bot 自己）：從原文的 <@id> 抽，Discord 解析好的 mentions 也算。
-    給模型看的文字已經把 @ 換成名字，從那裡抽不到；人物卡檢索、回憶對象都要用這份。"""
+    給模型看的文字已經把 @ 換成名字，從那裡抽不到。人物卡檢索、名字檢查用這份：用回覆功能時 Discord 自動 @ 的
+    被回的人也在 mentions 裡，他在這段對話裡，卡片要有。"""
+    bot_id = str(message.guild.me.id) if message.guild and message.guild.me else None
+    ids = [*_typed_mentions(message), *(str(m.id) for m in (getattr(message, "mentions", None) or []))]
+    return [uid for uid in dict.fromkeys(ids) if uid != bot_id]
+
+
+def _typed_mentions(message: discord.Message) -> list[str]:
+    """發話者自己在句子裡打的 @（原文的 <@id>，去掉 bot 自己）。回覆時 Discord 自動 @ 被回的人不在原文裡，不算。
+
+    回憶對象用這份：自動 @ 只表示「回的是他那則」，不表示在講他；算進去的話，回覆某人的圖問一句別的事，
+    撈回來的十句舊話全是被回的那個人的。"""
     from llm.persona.persona_card_builder import extract_mentioned_user_ids
 
     bot_id = str(message.guild.me.id) if message.guild and message.guild.me else None
-    ids = [*extract_mentioned_user_ids(message.content or ""), *(str(m.id) for m in (getattr(message, "mentions", None) or []))]
-    return [uid for uid in dict.fromkeys(ids) if uid != bot_id]
+    return [uid for uid in extract_mentioned_user_ids(message.content or "") if uid != bot_id]
 
 
 async def _build_persona_context(
@@ -533,9 +545,10 @@ def _log_callback_debug(
 async def _resolve_callback_target(message: discord.Message, query: str) -> Optional[str]:
     """從 query 解析「在講誰」→ 唯一 target user_id；保守，模糊就回 None（退回 topic 模式）。
 
-    1) 明確 @mention（去掉 bot 自己）剛好一個 → 用它（最可靠）。
+    1) 句子裡打的 @（去掉 bot 自己；回覆時的自動 @ 不算，見 `_typed_mentions`）剛好一個 → 用它（最可靠）。
     2) 否則別名解析（expand_alias_candidates → member_profile_store.find_user_ids_by_alias）
-       剛好命中一個 → 用它。
+       剛好命中一個 → 用它。名字要以詞的邊界對上（`member_names.names_member`）：句子裡的「一個」不算在叫
+       暱稱是「一個月亮」這種的人。
     3) 0 / 多個 / 解析失敗 → None：寧缺勿濫，不硬猜、不撈錯人的話安到別人頭上。
     """
     if message.guild is None:
@@ -543,13 +556,14 @@ async def _resolve_callback_target(message: discord.Message, query: str) -> Opti
     from llm.persona.persona_card_builder import expand_alias_candidates
 
     # 從原訊息抓 @（給模型看的 query 已把 @ 換成名字，從那裡抓不到）
-    uniq_mentions = _mentioned_user_ids(message)
+    uniq_mentions = _typed_mentions(message)
     if len(uniq_mentions) == 1:
         return uniq_mentions[0]
     if uniq_mentions:  # 多個 mention → 模糊，不猜
         return None
 
-    aliases = expand_alias_candidates(query)
+    # 整句的候選詞都要看：只取前幾個的話，名字落在句子後段就對不到（候選詞照字碼排序，「一」排第一）
+    aliases = expand_alias_candidates(query, limit=None)
     if not aliases:
         return None
     from llm.storage.member_profile_store import get_member_profile_store
@@ -698,7 +712,8 @@ async def _build_chat_callback_context(
     # 框架說明（依稀印象、別精確複述）改放 <recalled_context> 區塊的固定 header（見 llm_service）。
     lines: list[str] = []
     for _score, c in scored[: _SETTINGS.callback_top_k]:
-        gist = " ".join(c["text"].split())[: _SETTINGS.callback_line_max_chars]
+        # 存進向量庫的是原文，句子裡的 @ 還是 <@id>：先換成名字再截，不然模型只看到一串數字、也可能截在半個 <@ 上
+        gist = " ".join(mentions_to_names(c["text"], message.guild).split())[: _SETTINGS.callback_line_max_chars]
         aid = c.get("author_id") or ""
         member = message.guild.get_member(int(aid)) if aid.isdigit() else None
         author = name_with_anchor(member) if member else person_anchor.label("某人", aid)

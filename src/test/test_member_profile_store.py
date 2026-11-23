@@ -244,5 +244,33 @@ class MemberProfileWriteTests(unittest.TestCase):
         self.assertLess(self.events.index("schema"), self.events.index("embed"))
 
 
+class AliasLookupTests(unittest.TestCase):
+    """用名字找人（插話的回憶對象）：照詞的邊界認，句子裡的常用詞不算在叫暱稱以它開頭的人。"""
+
+    def lookup(self, rows, words):
+        with mock.patch.object(mps, "LLMServiceSettings", SimpleNamespace):
+            store = mps.PgVectorMemberProfileStore()
+        cur = mock.MagicMock()
+        cur.fetchall.return_value = rows
+        conn = mock.MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cur
+
+        @contextmanager
+        def db_conn():
+            yield conn
+
+        store._get_db_conn = db_conn
+        store._get_physical_table_name = lambda: "t"
+        return store.find_user_ids_by_alias(guild_id=1, aliases=words)
+
+    def test_a_common_word_is_not_the_start_of_someones_name(self):
+        rows = [("1", "一個月亮"), ("2", "阿明")]
+        self.assertEqual(["2"], self.lookup(rows, ["一個", "阿明"]))
+
+    def test_the_whole_name_and_one_of_several_names_still_match(self):
+        rows = [("1", "一個月亮"), ("3", "小甲,阿甲")]
+        self.assertEqual(["1", "3"], self.lookup(rows, ["一個月亮", "阿甲"]))
+
+
 if __name__ == "__main__":
     unittest.main()

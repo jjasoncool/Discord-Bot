@@ -622,28 +622,32 @@ class PgVectorMemberProfileStore:
         """別名字串 → 該成員 user_id（給 ambient callback 解析「在講誰」）。同步；呼叫端包 executor。
 
         以本人 alias（intro_profile / auto_personality，author_id=本人）＋ impression 的
-        target_alias（target_user_id=被描述者）做 substring ILIKE，回 distinct user_id。
+        target_alias（target_user_id=被描述者）比對，回 distinct user_id。SQL 用 substring ILIKE 先篩，
+        再照 `member_names.names_member` 的規則認：名字的一段等於這個詞、或以這個詞開頭而且到那裡是一個詞。
+        只看 substring 的話，句子裡的「一個」會對到暱稱是「一個月亮」這種的人。
         回空＝沒對到；多筆由呼叫端判斷（保守：非唯一就不採用）。失敗回空（不影響主流程）。
         """
         if not aliases:
             return []
+        from llm.persona.member_names import merge_names, name_parts, names_member
+
         table = self._get_physical_table_name()
         like_values = [f"%{a}%" for a in aliases]
         ph = ",".join(["%s"] * len(like_values))
-        uids: list[str] = []
+        rows: list[tuple[str, str]] = []
         try:
             with self._get_db_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         f"""
-                        SELECT DISTINCT uid FROM (
-                          SELECT metadata_->>'author_id' AS uid FROM {table}
+                        SELECT DISTINCT uid, alias FROM (
+                          SELECT metadata_->>'author_id' AS uid, metadata_->>'alias' AS alias FROM {table}
                           WHERE metadata_->>'doc_type'='member_profile'
                             AND metadata_->>'guild_id'=%s
                             AND metadata_->>'profile_kind' IN ('intro_profile','auto_personality')
                             AND metadata_->>'alias' ILIKE ANY(ARRAY[{ph}])
                           UNION
-                          SELECT metadata_->>'target_user_id' AS uid FROM {table}
+                          SELECT metadata_->>'target_user_id' AS uid, metadata_->>'target_alias' AS alias FROM {table}
                           WHERE metadata_->>'doc_type'='member_profile'
                             AND metadata_->>'guild_id'=%s
                             AND metadata_->>'profile_kind'='impression'
@@ -652,9 +656,14 @@ class PgVectorMemberProfileStore:
                         """,
                         [str(guild_id), *like_values, str(guild_id), *like_values],
                     )
-                    uids = [r[0] for r in cur.fetchall() if r[0]]
+                    rows = [(r[0], r[1] or "") for r in cur.fetchall() if r[0]]
         except Exception as exc:
             logger.error("find_user_ids_by_alias 失敗: %s", exc, exc_info=True)
+        uids: list[str] = []
+        for uid, alias in rows:
+            parts = name_parts(merge_names([], [alias]))   # 自介、印象一欄可能寫好幾個名字
+            if uid not in uids and any(names_member(word, parts) for word in aliases):
+                uids.append(uid)
         return uids
 
     def aliases_for_users(self, *, guild_id: int, user_ids: list[str]) -> dict[str, list[str]]:

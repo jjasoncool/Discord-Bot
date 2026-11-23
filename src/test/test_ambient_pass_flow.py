@@ -1356,6 +1356,28 @@ class MentionLookupTests(unittest.TestCase):
         target = asyncio.run(ambient_reply._resolve_callback_target(msg, "某人#7489 上次說的那個"))
         self.assertEqual(str(EARLIER_AUTHOR), target)
 
+    def test_the_automatic_mention_of_a_reply_is_not_a_recall_target(self):
+        """用回覆功能回某人時 Discord 自動 @ 他：人物卡照收，回憶對象不算（只表示回的是他那則，不表示在講他）。"""
+        msg = _message("你怎麼有這個")
+        msg.mentions = [SimpleNamespace(id=EARLIER_AUTHOR, display_name="甲", name="甲", bot=False)]
+        with mock.patch("llm.persona.persona_card_builder.expand_alias_candidates", return_value=[]):
+            target = asyncio.run(ambient_reply._resolve_callback_target(msg, "你怎麼有這個"))
+        self.assertIsNone(target)
+        self.assertEqual([str(EARLIER_AUTHOR)], ambient_reply._mentioned_user_ids(msg))
+
+    def test_mentions_in_recalled_lines_are_written_as_names(self):
+        msg = _message("上次那個梗")
+        member = SimpleNamespace(id=EARLIER_AUTHOR, display_name="甲", name="甲")
+        msg.guild.get_member = lambda uid: member if uid == EARLIER_AUTHOR else None
+        found = [{"text": f"<@{EARLIER_AUTHOR}> 你又來了這個梗", "distance": 0.1, "message_id": "1",
+                  "author_id": str(SPEAKER), "timestamp": "2026-10-01T00:00:00+00:00"}]
+        with mock.patch("llm.retrievers.context_retriever.search_chat", return_value=found), \
+                mock.patch("llm.storage.raw_message_store.get_reaction_salience", return_value={}), \
+                mock.patch.object(ambient_reply, "_resolve_callback_target", mock.AsyncMock(return_value=None)):
+            lines = asyncio.run(ambient_reply._build_chat_callback_context(msg, "上次那個梗"))
+        self.assertIn("@甲#", lines[0])
+        self.assertNotIn("<@", lines[0])
+
     def test_the_bot_itself_is_not_a_mention(self):
         msg = _message(f"<@{BOT_ID}> 在嗎")
         self.assertEqual([], ambient_reply._mentioned_user_ids(msg))

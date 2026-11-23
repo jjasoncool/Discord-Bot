@@ -36,7 +36,11 @@ def normalize_alias_text(text: str) -> str:
     return normalized
 
 
-def expand_alias_candidates(question: str) -> list[str]:
+def expand_alias_candidates(question: str, limit: int | None = 8) -> list[str]:
+    """問句裡可能是名字的詞（整段、二字、三字片段，加上「我／自己／本人」互換）。
+
+    預設照字碼排序取前 8 個（/askai 的人物卡提示用）；`limit=None` 全部都給——要「用名字找人」時只取前幾個，
+    名字落在句子後段就對不到。"""
     raw_tokens = tokens_for_debug(question)
     candidates: list[str] = []
     for token in raw_tokens:
@@ -48,7 +52,8 @@ def expand_alias_candidates(question: str) -> list[str]:
             alias_norm = normalize_alias_text(alias)
             if alias_norm:
                 candidates.append(alias_norm)
-    return list(dict.fromkeys(candidates))[:8]
+    unique = list(dict.fromkeys(candidates))
+    return unique if limit is None else unique[:limit]
 
 
 def classify_persona_intent(question: str) -> str:

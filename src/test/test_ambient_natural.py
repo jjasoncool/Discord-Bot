@@ -474,6 +474,14 @@ class ContentGateTests(unittest.TestCase):
         self.assertTrue(any(_passes_content_gate(m) for m in burst))
 
 
+class AliasCandidateTests(unittest.TestCase):
+    def test_all_candidates_can_be_asked_for(self):
+        from llm.persona.persona_card_builder import expand_alias_candidates
+        question = "一個人在那邊說今天要去打副本結果阿明又放鳥了"
+        self.assertEqual(8, len(expand_alias_candidates(question)), "預設只給前 8 個（/askai 的人物卡提示）")
+        self.assertIn("阿明", expand_alias_candidates(question, limit=None), "名字在句子後段也要找得到")
+
+
 class StructuralHookTests(unittest.TestCase):
     """結構鉤子只看 metadata，不理解內容。"""
 
