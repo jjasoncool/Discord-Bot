@@ -19,6 +19,7 @@
 - 預覽放在 Discord 實際顯示它的那一則：被 bot 轉過的原訊息預覽已被壓掉，預覽在轉貼那行。
 - 群友的訊息全部預覽都收；bot 自己的訊息只收自動轉貼的（其他是 bot 自己組的 embed，不是連結預覽）。
 - 有暴雷 `||…||` 的訊息不給預覽與縮圖：群友遮起來的東西不先講給模型聽。
+- 回覆視窗外的那則寫 `↩(較早：誰)`（回的是圖加「的圖」），模型才分得出句子裡的「你」在指誰。
 - 預覽裡的 markdown 連結只留文字、方括號換成全形：fixupx 的描述夾著一串按讚轉推的連結，`[`、`]` 也會讓
   `strip_preview_markers` 切錯位置。存進向量庫的預覽不做這些（`store_chat` 的寫法不動）。
 """
@@ -287,6 +288,19 @@ def _reply_target_placeholder(msg) -> str:
     return "(附件)" if (getattr(msg, "attachments", None) or []) else "(訊息)"
 
 
+def _earlier_reply_suffix(msg, self_id: int | None) -> str:
+    """回覆的是視窗外更早的一則：寫出那則是誰的（bot 自己的標「(你自己)」），回的是圖再加「的圖」。
+    被回那則 Discord 有一起附上（`reference.resolved`）才寫得出來，不另外查；被刪了、沒附上就只寫 `↩(較早)`。"""
+    target = getattr(getattr(msg, "reference", None), "resolved", None)
+    author = getattr(target, "author", None)
+    if author is None:
+        return " ↩(較早)"
+    who = name_with_anchor(author)
+    if self_id is not None and getattr(author, "id", None) == self_id:
+        who += "(你自己)"
+    return f" ↩(較早：{who}{' 的圖' if image_marker(target) else ''})"
+
+
 def _thread_render(
     msgs: list, tz: tzinfo, max_len: int | None, self_id: int | None, notes: Optional[dict] = None,
 ) -> tuple[list[str], dict]:
@@ -295,7 +309,8 @@ def _thread_render(
     - **每一行都給編號**（前綴 `#N `，N 從 1 依序遞增、只算實際成行的訊息）。
       舊版只編「被回覆過」的訊息，但多數人聊天不按 reply → 大部分行沒編號；模型要表態
       「我這句在接哪一條線」時無錨可指。多組人各聊各的時，這個編號就是唯一的指線方式。
-    - 是回覆的行加後綴 ` ↩#M`（M＝被回那則的編號）；被回的在視窗外 → ` ↩(較早)`。
+    - 是回覆的行加後綴 ` ↩#M`（M＝被回那則的編號）；被回的在視窗外 → ` ↩(較早：誰)`，回的是圖再加「的圖」
+      （`_earlier_reply_suffix`）。只寫 `↩(較早)` 時模型看不出這句的「你」在指誰，容易挑旁邊正在講話的人安上去。
       bot 的自動轉貼也是用回覆送出的，但它不是在回話：改標「（自動轉貼 #M 的連結）」、不加 ↩。
     - 純圖訊息成行顯示 `(圖)`：圖是另外送給模型的，聊天紀錄裡沒有這一行，模型就不知道那段時間有人貼過圖，
       也對不出手上的圖是誰貼的。其他沒有文字的訊息（純附件等）照舊跳過、不佔編號，被回覆過的才成行（才指得到）。
@@ -323,7 +338,7 @@ def _thread_render(
         if is_link_repost(m):
             target = f"#{thread_no[rid]}" if rid is not None and rid in thread_no else None
         elif rid is not None:
-            suffix = f" ↩#{thread_no[rid]}" if rid in thread_no else " ↩(較早)"
+            suffix = f" ↩#{thread_no[rid]}" if rid in thread_no else _earlier_reply_suffix(m, self_id)
         lines.append(
             format_chat_line(
                 m, tz, time_only=True, max_len=max_len, compact=False, self_id=self_id,

@@ -79,12 +79,12 @@ class _FakeChannel:
         return _gen()
 
 
-def _fetch(msgs_oldest_first, thread_map=None):
+def _fetch(msgs_oldest_first, thread_map=None, **kwargs):
     """把「舊→新」的訊息餵進 fetch_recent_lines（內部吃 newest-first）。"""
     ch = _FakeChannel(list(reversed(msgs_oldest_first)))
     return asyncio.run(
         fetch_recent_lines(
-            ch, tz=TZ8, limit=20, thread_replies=True, thread_map=thread_map
+            ch, tz=TZ8, limit=20, thread_replies=True, thread_map=thread_map, **kwargs
         )
     )
 
@@ -115,6 +115,21 @@ class LineNumberingTests(unittest.TestCase):
         msgs = [_msg("只有這則", mid=5, ref_id=999)]
         lines, _ = _fetch(msgs)
         self.assertTrue(lines[0].endswith(" ↩(較早)"), lines[0])
+
+    def test_reply_to_outside_window_names_who_was_replied_to(self):
+        """被回的在視窗外：寫出是誰的、是不是圖。只寫「較早」時，模型容易把這句的「你」安到旁邊正在講話的人身上。"""
+        earlier = _msg("", mid=999, author_name="阿明", author_id=111122223333444455, attachments=("a.png",))
+        reply = _msg("這是你的嗎", mid=5, ref_id=999)
+        reply.reference.resolved = earlier
+        lines, _ = _fetch([reply])
+        self.assertTrue(lines[0].endswith(" ↩(較早：阿明#4455 的圖)"), lines[0])
+
+    def test_reply_to_own_earlier_message_is_marked_as_self(self):
+        earlier = _msg("我之前說的", mid=999, author_name="琇紫", author_id=9999)
+        reply = _msg("你剛剛說錯了", mid=5, ref_id=999)
+        reply.reference.resolved = earlier
+        lines, _ = _fetch([reply], self_id=9999)
+        self.assertTrue(lines[0].endswith(" ↩(較早：琇紫#9999(你自己))"), lines[0])
 
     def test_empty_message_skipped_and_does_not_consume_number(self):
         # 中間那則沒文字也沒人回覆它 → 整則跳過，編號不留洞
