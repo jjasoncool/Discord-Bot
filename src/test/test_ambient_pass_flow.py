@@ -205,6 +205,7 @@ class PassFlowTests(unittest.TestCase):
         self.evaluate_hook = stubs["evaluate_hook"]
         self.persona_builder = stubs["_build_persona_context"]
         self.prepare_search = stubs["_prepare_search_tools"]
+        self.recall = stubs["recall_lines"]
         self.fetch_after = stubs["_fetch_after"]
         with mock.patch.multiple(ambient_reply, **stubs), \
                 mock.patch.object(ambient_style_lines, "enabled", lambda: self.style_lines_on), \
@@ -1178,6 +1179,10 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message("你說什麼", reference=SimpleNamespace(message_id=6000, resolved=self.replied)),
                   directed=True)
         self.assertTrue(self._generate_kwargs()["replied_to_from"].endswith("(你自己)"))
+
+    def test_memory_lines_are_asked_for_under_the_current_name(self):
+        self._run(_message(), directed=True)
+        self.assertEqual("某人#0212", self.recall.await_args.kwargs["name"])
 
     def test_the_thinking_goes_into_the_debug_log(self):
         async def think_then_answer(**_kwargs):

@@ -474,6 +474,21 @@ class ContentGateTests(unittest.TestCase):
         self.assertTrue(any(_passes_content_gate(m) for m in burst))
 
 
+class MemoryLineTests(unittest.TestCase):
+    """一個人的偏好記憶寫成一行、用他現在的名字#尾碼；沒給名字才照寫入當時的暱稱分行。"""
+
+    FACTS = [{"alias": "舊暱稱", "fact": "喜歡今汐"}, {"alias": "新暱稱", "fact": "討厭早起"}]
+
+    def test_facts_of_one_person_are_one_line_under_the_current_name(self):
+        from services.memory_service import MemoryService
+        self.assertEqual(["（你記得關於 甲#1234 的事）喜歡今汐；討厭早起"],
+                         MemoryService.format_recall(self.FACTS, name="甲#1234"))
+
+    def test_without_a_name_the_stored_aliases_are_used(self):
+        from services.memory_service import MemoryService
+        self.assertEqual(2, len(MemoryService.format_recall(self.FACTS)))
+
+
 class AliasCandidateTests(unittest.TestCase):
     def test_all_candidates_can_be_asked_for(self):
         from llm.persona.persona_card_builder import expand_alias_candidates

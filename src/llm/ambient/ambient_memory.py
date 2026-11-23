@@ -6,7 +6,7 @@
   - 下層（呼叫誰）：`services.memory_service`、`services.llm_service`（抽取用的模型）、`llm.client.gpu_gate`（前景忙不忙）、
     `llm.storage.member_profile_store`、`llm.preprocess.person_anchor`。
 
-介面：`enqueue_for_memory(message)`、`maybe_flush(force=)`、`recall_lines(guild_id, user_id)`、
+介面：`enqueue_for_memory(message)`、`maybe_flush(force=)`、`recall_lines(guild_id, user_id, name=)`、
   `recall_signature_tags(...)`。
 
 規則：抽取只在緩衝夠量、而且前景（/askai、串流）閒置時才真的跑模型，避免換模型；排程每 `memory_flush_interval_seconds` 秒檢查一次。
@@ -108,15 +108,17 @@ async def maybe_flush(*, force: bool = False) -> dict:
     return {"flushed": len(batch), **totals}
 
 
-async def recall_lines(guild_id: int, user_id: int) -> Optional[list[str]]:
-    """召回某發話者的 trusted 偏好，壓成 persona_context 風格的行（best-effort）。"""
+async def recall_lines(guild_id: int, user_id: int, name: Optional[str] = None) -> Optional[list[str]]:
+    """召回某發話者的 trusted 偏好，壓成 persona_context 風格的一行（best-effort）。
+
+    `name`：他現在的「名字#尾碼」（跟聊天紀錄同一個寫法）；給了就全部寫成一行，不照寫入當時的暱稱拆開。"""
     try:
         svc = get_memory_service()
         facts = await svc.recall(
             guild_id=guild_id, user_id=user_id,
             only_trusted=True, limit=_SETTINGS.memory_recall_top_k,
         )
-        return svc.format_recall(facts)
+        return svc.format_recall(facts, name=name)
     except Exception as exc:
         logger.debug("ambient 記憶召回失敗：%s", exc)
         return None

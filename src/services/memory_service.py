@@ -105,13 +105,16 @@ class MemoryService:
 
     # ── 召回格式化（給 prompt 注入） ─────────────────────────────────
     @staticmethod
-    def format_recall(facts: list[dict]) -> Optional[list[str]]:
-        """把召回的事實壓成 persona_context 風格的自然語言行（一人一行）。"""
+    def format_recall(facts: list[dict], name: Optional[str] = None) -> Optional[list[str]]:
+        """把召回的事實壓成 persona_context 風格的自然語言行（一人一行）。
+
+        `name`：這些事實都是同一個人的時候給他現在的「名字#尾碼」，全部併成一行。沒給才照每筆寫入當時記下的暱稱分行：
+        同一個人改過暱稱會被拆成好幾行、又不帶尾碼，模型會當成好幾個人，也對不上聊天紀錄裡的他。"""
         if not facts:
             return None
         by_alias: dict[str, list[str]] = {}
         for f in facts:
-            alias = (f.get("alias") or "對方").strip() or "對方"
+            alias = name or (f.get("alias") or "對方").strip() or "對方"
             fact = (f.get("fact") or "").strip()
             if fact:
                 by_alias.setdefault(alias, []).append(fact)

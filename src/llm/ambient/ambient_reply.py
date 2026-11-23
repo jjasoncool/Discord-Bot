@@ -1962,7 +1962,7 @@ async def _gather_inputs(
     retrieval_query = stripped or "(圖片或無文字)"
     persona_cards = await _build_persona_context(message, retrieval_query, participant_ids, _mentioned_user_ids(message))
     # 發話者的 trusted 偏好事實（best-effort）
-    memory_lines = await recall_lines(message.guild.id, message.author.id)
+    memory_lines = await recall_lines(message.guild.id, message.author.id, name=asker_display_name)
     # 招牌梗：在場成員的 trusted 標籤（衰減+三道閘；spicy 在 dark-launch 期間不召回）
     tag_lines = await recall_signature_tags(message.guild.id, participant_ids, message.guild)
     # 本頻道歷史 callback（實驗，預設關；三因子 gate 後的模糊印象）→ 獨立 <recalled_context>
