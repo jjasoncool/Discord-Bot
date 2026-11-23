@@ -13,6 +13,7 @@
 - `model_swap_in_progress()`：bot 正拿著顯示卡換模型（/askai 排隊提示用）。
 - `ModelSwapError`：換模型沒做成、請求沒送出。
 - `log_llm_usage(trace, model, completion)`：每個請求一行用量紀錄。
+- `collect_reasoning()`：一段期間裡模型回應的思考內容（插話的紀錄檔用）。
 
 規則：
 - 對話請求一律拿 GPU 閘門（`stream_exclusive`）才送，確認載入（推載入選項）也在閘門裡；閘門不可重入，拿著閘門時不可再叫
@@ -37,7 +38,9 @@ import copy
 import logging
 import time
 from collections import deque
-from typing import Any, Awaitable, Callable, List, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Awaitable, Callable, Iterator, List, Optional
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,6 +85,23 @@ _stale_think_keys_warned: set[tuple[str, tuple[str, ...]]] = set()
 SWAP_OWNER_PREFIX = "swap:"
 #: 換模型的細項（一輪上限、出事暫停多久、卸載與載入的時限）；測試換成自己的一份
 _SWAP = ModelSwapSettings()
+
+#: `collect_reasoning` 期間每次模型回應的思考內容收在這裡；沒在收時是 None
+_REASONING_SINK: ContextVar[Optional[list[str]]] = ContextVar("reasoning_sink", default=None)
+
+
+@contextmanager
+def collect_reasoning() -> Iterator[list[str]]:
+    """這段期間（同一個 task 裡）每次模型回應的思考內容依序收進回傳的 list；工具輪每一輪各一段。
+
+    後端每次都回思考內容，平常不記：插話要查「為什麼回錯人」時沒有它只能猜，所以插話的紀錄檔要它。"""
+    sink: list[str] = []
+    token = _REASONING_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _REASONING_SINK.reset(token)
+
 
 
 class ModelSwapError(LlmAPIError):
@@ -967,6 +987,11 @@ class LLMService:
             )
 
         log_llm_usage(trace_label, model, completion)
+        sink = _REASONING_SINK.get()
+        if sink is not None:
+            thought = (choices[0].get("message") or {}).get("reasoning_content") or ""
+            if thought:
+                sink.append(thought)
         if choices[0].get("finish_reason") == "length":
             logger.warning("LLM 回答撞到長度上限被截斷 trace=%s model=%s max_tokens=%s usage=%s",
                            trace_label, model, extra_body.get("max_tokens"), completion.get("usage"))

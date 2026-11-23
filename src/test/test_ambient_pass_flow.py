@@ -41,6 +41,7 @@ from llm.ambient import ambient_insult, ambient_reply, ambient_search, ambient_s
 from llm.storage import ai_interactions_store, deleted_and_edited  # noqa: E402
 from llm.ambient.ambient_hooks import HookDecision  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
+from services import llm_service  # noqa: E402
 from sys_settings import switches  # noqa: E402
 from sys_settings.switches import Switches  # noqa: E402
 
@@ -1125,6 +1126,15 @@ class PassFlowTests(unittest.TestCase):
         self._run(msg, directed=True)
         self.assertEqual([str(EARLIER_AUTHOR)], self.persona_builder.await_args.args[3], "被 @ 的人（去掉 bot）要傳進人物卡檢索")
 
+
+    def test_the_thinking_goes_into_the_debug_log(self):
+        async def think_then_answer(**_kwargs):
+            llm_service._REASONING_SINK.get().append("她在想甲還是乙")
+            return SimpleNamespace(reply="[PASS]", error_kind=None, prompt_record_log="PROMPT")
+
+        self.llm.generate_reply = mock.AsyncMock(side_effect=think_then_answer)
+        self._run(_message())
+        self.assertEqual(["她在想甲還是乙"], self.debug_writes[-1]["reasoning"])
 
 class ChatSearchHereTests(unittest.TestCase):
     """插話的聊天紀錄搜尋只查它所在的那個頻道：全庫搜回來的東西會把別的頻道的名稱與原文帶到公開頻道。"""

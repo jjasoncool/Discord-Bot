@@ -63,5 +63,27 @@ class LlmUsageLogTests(unittest.TestCase):
         self.assertNotIn("群友的秘密聊天內容", line)
 
 
+class ReasoningCollectionTests(unittest.TestCase):
+    """思考內容只在呼叫端要的那段期間收（插話的紀錄檔用），一次回應一段；其他時候照舊不記。"""
+
+    def test_reasoning_is_collected_only_inside_collect_reasoning(self):
+        svc = _make_service("lemonade")
+        svc._client.chat_completion.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": "回答", "reasoning_content": "先想甲"}}],
+            "usage": {},
+        }
+        messages = [{"role": "user", "content": "問"}]
+
+        async def run():
+            with llm_service_module.collect_reasoning() as thoughts:
+                await svc.chat_raw(model="m", messages=messages, trace_id="amb-1-2")
+                await svc.chat_raw(model="m", messages=messages, trace_id="amb-1-3")
+            await svc.chat_raw(model="m", messages=messages, trace_id="ask-1-4")
+            return thoughts
+
+        self.assertEqual(["先想甲", "先想甲"], asyncio.run(run()))
+        self.assertIsNone(llm_service_module._REASONING_SINK.get(), "出了那段就不再收")
+
+
 if __name__ == "__main__":
     unittest.main()

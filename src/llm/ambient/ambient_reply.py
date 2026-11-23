@@ -31,6 +31,7 @@
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
 - 回覆超過 Discord 上限只送第一段；用回覆送出時也不 @ 任何人。
 - 回 bot 的自動轉貼不算在叫它（那是群友對影片、對原貼者的反應）；內文真的打了 @ 它才算。
+- 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
   沒附。圖另外送，文字裡看不出哪張對哪一行，不講模型會把圖安到別人頭上。
@@ -106,7 +107,7 @@ from llm.preprocess.vision_image import (
 from llm.logger_factory import get_or_create_file_logger
 from llm.prompt.prompt_builder import persona_system
 from llm.retrievers.chat_search import ChatSearchTools
-from services.llm_service import LLMService, TRUNCATED_NOTE
+from services.llm_service import LLMService, TRUNCATED_NOTE, collect_reasoning
 from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettings
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
@@ -208,11 +209,12 @@ def _get_tracker(bot, channel_id: int) -> dict:
 
 
 def _write_ambient_debug(
-    *, trace_id: str, prompt_record_log: str, outcome: str, reply: str
+    *, trace_id: str, prompt_record_log: str, outcome: str, reply: str, reasoning: Optional[list[str]] = None,
 ) -> None:
-    """把實際送進模型的完整 prompt（含三層 context）寫進 ambient_prompt.txt，供 debug。
+    """把實際送進模型的完整 prompt（含三層 context）、它的思考內容與原樣輸出寫進 ambient_prompt.txt，供 debug。
 
-    outcome: reply | pass | error:<kind>。看這個檔就能確認「上下文有沒有被組進去」。
+    outcome: reply | pass | error:<kind>。看這個檔就能確認「上下文有沒有被組進去」；思考內容看得出它把誰當成誰，
+    回錯人時不必拿同一份 prompt 重跑十幾次去猜。工具輪每一輪的思考各一段。
     """
     if not _SETTINGS.debug_log:
         return
@@ -225,9 +227,11 @@ def _write_ambient_debug(
             backup_count=_SETTINGS.debug_log_backup_count,
         )
         line = "=" * 24
+        thinking = "\n---- (下一輪) ----\n".join(reasoning or []) or "(無)"
         dbg.info(
             f"\n{line} AMBIENT trace={trace_id} outcome={outcome} {line}\n"
             f"{prompt_record_log}\n"
+            f"---- thinking ----\n{thinking}\n"
             f"---- reply ----\n{reply or '(無)'}\n"
             f"{line} END {line}\n"
         )
@@ -1985,7 +1989,46 @@ async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tupl
         getattr(tools, "mode", "off"), len(tools.tools) if tools is not None else 0,
         len(inputs.deleted_messages or []),
     )
-    result = await _get_llm().generate_reply(
+    with collect_reasoning() as thoughts:
+        result = await _call_model(inputs, ambient_model, directed)
+
+    # 模型第一行宣告「我在接第幾則」→ 剝出來當 reply 錨點，其餘才是要講的話
+    raw_reply = (result.reply or "").strip()
+    line_choice, reply = _parse_line_choice(raw_reply)
+    if result.error_kind:
+        outcome = f"error:{result.error_kind}"
+    elif "<tool_call>" in raw_reply or "</tool_call>" in raw_reply:
+        outcome = "pass"   # 工具呼叫漏成文字：不能貼進群裡
+        logger.info("ambient 回答夾著工具呼叫的原文，整則不送 trace=%s", inputs.trace_id)
+    elif raw_reply.endswith(TRUNCATED_NOTE):
+        outcome = "pass"   # 關掉思考重答後仍被上限切斷：半句話與那行註記都不能貼進群裡
+        logger.info("ambient 回答被長度上限切斷，整則不送 trace=%s", inputs.trace_id)
+    elif _is_silence(reply, _SETTINGS.silence_sentinel):
+        outcome = "pass"
+    elif ambient_insult.is_marker(reply):
+        outcome = "insult"
+    elif ambient_insult.mentions_marker(reply):
+        outcome = "pass"   # 標記夾在文字裡：拿不定主意 → 不送、不按表情、不記仇
+        logger.info("ambient 回答夾著 [INSULT] 標記，整則不送 trace=%s", inputs.trace_id)
+    else:
+        outcome = "reply"
+
+    # 把完整 prompt（含三層 context）寫進 ambient_prompt.txt，reply/pass/error 都記，方便 debug
+    # （reply 記模型原樣輸出＝含 `#N`，才看得出它到底選了哪一條線、選得對不對；思考內容看得出它把誰當成誰）
+    _write_ambient_debug(
+        trace_id=inputs.trace_id, prompt_record_log=result.prompt_record_log,
+        outcome=outcome, reply=raw_reply, reasoning=thoughts,
+    )
+    if result.error_kind:
+        logger.info("ambient 生成失敗 kind=%s trace=%s，略過", result.error_kind, inputs.trace_id)
+    return outcome, line_choice, reply
+
+
+async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
+    """把材料交給 `generate_reply`。"""
+    hook = inputs.hook
+    tools = inputs.search_tools
+    return await _get_llm().generate_reply(
         prompt=inputs.prompt_text,
         system=inputs.system_prompt,
         chat_context=inputs.chat_context,
@@ -2018,37 +2061,6 @@ async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tupl
         # 被 @ 時給輸出上限：想太久撞到就關掉思考再答一次，點名的人一定收得到回覆
         max_tokens=_SETTINGS.directed_max_tokens if directed else None,
     )
-
-    # 模型第一行宣告「我在接第幾則」→ 剝出來當 reply 錨點，其餘才是要講的話
-    raw_reply = (result.reply or "").strip()
-    line_choice, reply = _parse_line_choice(raw_reply)
-    if result.error_kind:
-        outcome = f"error:{result.error_kind}"
-    elif "<tool_call>" in raw_reply or "</tool_call>" in raw_reply:
-        outcome = "pass"   # 工具呼叫漏成文字：不能貼進群裡
-        logger.info("ambient 回答夾著工具呼叫的原文，整則不送 trace=%s", inputs.trace_id)
-    elif raw_reply.endswith(TRUNCATED_NOTE):
-        outcome = "pass"   # 關掉思考重答後仍被上限切斷：半句話與那行註記都不能貼進群裡
-        logger.info("ambient 回答被長度上限切斷，整則不送 trace=%s", inputs.trace_id)
-    elif _is_silence(reply, _SETTINGS.silence_sentinel):
-        outcome = "pass"
-    elif ambient_insult.is_marker(reply):
-        outcome = "insult"
-    elif ambient_insult.mentions_marker(reply):
-        outcome = "pass"   # 標記夾在文字裡：拿不定主意 → 不送、不按表情、不記仇
-        logger.info("ambient 回答夾著 [INSULT] 標記，整則不送 trace=%s", inputs.trace_id)
-    else:
-        outcome = "reply"
-
-    # 把完整 prompt（含三層 context）寫進 ambient_prompt.txt，reply/pass/error 都記，方便 debug
-    # （reply 記模型原樣輸出＝含 `#N`，才看得出它到底選了哪一條線、選得對不對）
-    _write_ambient_debug(
-        trace_id=inputs.trace_id, prompt_record_log=result.prompt_record_log,
-        outcome=outcome, reply=raw_reply,
-    )
-    if result.error_kind:
-        logger.info("ambient 生成失敗 kind=%s trace=%s，略過", result.error_kind, inputs.trace_id)
-    return outcome, line_choice, reply
 
 
 async def _react_to_insult(bot, message, directed: bool, followup: bool, inputs: _Inputs) -> None:
