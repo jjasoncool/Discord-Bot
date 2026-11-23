@@ -9,6 +9,10 @@
    不放，/askai、插話、日記、人格萃取會全部靜默死掉。所以「到期會取消持有者並
    釋放閘門」必須有測試釘住，不能只靠註解。
 
+3. **換模型（審核小模型）全程拿著閘門、做完一定換回主模型。** 確認載入在閘門裡（閘門外推載入會在換模型時
+   把主模型載回來擠格子）；換入的順序、同時段的請求共用一次、換不進來時請求不送且主模型照樣載回、
+   暫停期內不再換、排在後面的主模型請求等主模型載回才送。
+
 執行：
     cd src && python -m unittest test.test_gpu_gate -v
 """
@@ -30,8 +34,13 @@ if SRC_DIR not in sys.path:
 from llm.client import gpu_gate as gate  # noqa: E402
 from test import timing_sensitive  # noqa: E402
 from test.fake_clock import FakeClock  # noqa: E402
-from services.llm_service import LLMService  # noqa: E402
-from sys_settings.llm_settings import LLMRuntimeConfig  # noqa: E402
+from llm.client.http_client import LlmAPIError  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+from services import llm_service  # noqa: E402
+from services.llm_service import LLMService, ModelSwapError  # noqa: E402
+from llm.client.lemonade_admin import LemonadeAdmin  # noqa: E402
+from llm.client.http_client import LlmTimeoutError  # noqa: E402
+from sys_settings.llm_settings import BackendProfile, LLMRuntimeConfig, ModelSwapSettings  # noqa: E402
 
 
 class _GateTestCase(unittest.IsolatedAsyncioTestCase):
@@ -445,6 +454,406 @@ class ReleaseModelTests(_GateTestCase):
             await asyncio.wait_for(svc.release_model("m1"), timeout=2)
         self.assertEqual(client.unloaded, ["m1"])
         self.assertEqual(client.chats, [], "卸載走管理端點，不走會回頭要閘門的對話路徑")
+
+
+class _SwapBackend:
+    """假的 Lemonade：記錄管理動作與請求的先後、當下閘門由誰拿著；`loaded` 是後端現在載著的模型。"""
+
+    alert_kind = "lemonade-test"
+
+    def __init__(self, loaded=("main", "ocr"), *, can_load: bool = True) -> None:
+        self.loaded = set(loaded)
+        self.events: list[tuple] = []
+        self.fail_load: set[str] = set()
+        #: 這幾顆的載入在後端其實成功了，只是用戶端等不到回應（逾時）
+        self.load_then_timeout: set[str] = set()
+        #: 給了就讓確認載入卡在執行緒裡，等它被 set 才做完
+        self.ensure_gate = None
+        self.hold: asyncio.Event | None = None
+        self.chat_started = asyncio.Event()
+        self.admin = self
+        if not can_load:   # 只有卸載的後端（像 Ollama）：沒有 load
+            self.load = None
+
+    def is_loaded(self, model: str) -> bool:
+        return model in self.loaded
+
+    def load(self, *, model_name: str, recipe_options: dict, timeout: float, save_options: bool = True) -> None:
+        self.events.append(("load", model_name, dict(recipe_options), save_options, gate.current_owner()))
+        if model_name in self.fail_load:
+            raise LlmAPIError("HTTP 500", status=500, detail='{"error": {"message": "llama-server failed to start"}}')
+        self.loaded.add(model_name)
+        if model_name in self.load_then_timeout:
+            raise LlmTimeoutError("load timed out")
+
+    def unload(self, *, model: str, timeout: float = 60.0) -> None:
+        self.events.append(("unload", model, gate.current_owner()))
+        if model not in self.loaded:
+            raise LlmAPIError("HTTP 404", status=404)
+        self.loaded.discard(model)
+
+    def ensure_loaded(self, *, model: str, options, load_timeout: float = 180.0) -> None:
+        self.events.append(("ensure", model, gate.current_owner()))
+        if self.ensure_gate is not None:
+            self.ensure_gate.wait(5)
+        self.events.append(("ensured", model))
+
+    async def chat_completion(self, *, model: str, messages, extra_body=None, self_heal: bool = True, **_kw):
+        self.events.append(("chat", model, gate.current_owner(), self_heal, model in self.loaded))
+        self.chat_started.set()
+        if self.hold is not None:
+            await self.hold.wait()
+        return {"choices": [{"message": {"content": f"answer from {model}"}, "finish_reason": "stop"}]}
+
+    def of(self, kind: str) -> list[tuple]:
+        return [e for e in self.events if e[0] == kind]
+
+
+def _swap_config(swap=("small",)) -> LLMRuntimeConfig:
+    return LLMRuntimeConfig(
+        backend="lemonade", model="main", embed_model="emb", moderation_model="small", ocr_model="ocr",
+        backends={"lemonade": BackendProfile(
+            model_load_options={"main": {"ctx_size": 65536}, "small": {"ctx_size": 4096}},
+            swap_in_models=list(swap))},
+    )
+
+
+def _swap_service(backend: _SwapBackend, config: LLMRuntimeConfig | None = None) -> LLMService:
+    svc = LLMService.__new__(LLMService)
+    config = config or _swap_config()
+    svc._load_runtime_config_cached = lambda: config  # type: ignore[method-assign]
+    svc._client = backend
+    svc.settings = llm_service.LLM_SERVICE_SETTINGS
+    svc.timeout = 30
+    svc.model_default = "main"
+    return svc
+
+
+async def _ask(svc: LLMService, model: str) -> str:
+    return await svc.chat_raw(model=model, messages=[{"role": "user", "content": "審核這段"}])
+
+
+async def _settled() -> None:
+    """等換入那一輪收尾：呼叫端拿到結果就先返回（不必等主模型載回），卸掉、載回在背景做完。"""
+    for task in list(llm_service._SWAP_ROUNDS.values()):
+        await task
+
+
+class ModelSwapTests(_GateTestCase):
+    """設定檔 `swap_in_models` 的模型：拿著閘門換掉主模型、送完換回來。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        llm_service._SWAP_JOBS.clear()
+        llm_service._SWAP_ROUNDS.clear()
+        llm_service._SWAP_FAILED_AT.clear()
+        mock.patch.object(llm_service, "_SWAP_LEFTOVERS_CHECKED", False).start()
+        mock.patch.object(llm_service, "_swap_sleep", lambda _s: asyncio.sleep(0)).start()
+        self.addCleanup(llm_service._SWAP_JOBS.clear)
+        self.addCleanup(llm_service._SWAP_ROUNDS.clear)
+        self.addCleanup(llm_service._SWAP_FAILED_AT.clear)
+        self.inform = mock.patch.object(llm_service.owner_alerts, "inform").start()
+        self.emit = mock.patch.object(llm_service.owner_alerts, "emit").start()
+        self.addCleanup(mock.patch.stopall)
+
+    async def test_loading_happens_inside_the_gate(self):
+        """一般請求的確認載入在閘門裡做：閘門外推載入會在別人換模型時把主模型載回來、擠掉格子。"""
+        backend = _SwapBackend()
+        self.assertEqual(await _ask(_swap_service(backend), "main"), "answer from main")
+        self.assertEqual([e[:3] for e in backend.events if e[0] != "ensured"],
+                         [("ensure", "main", "llm"), ("chat", "main", "llm")])
+
+    async def test_swap_runs_the_whole_sequence_under_the_gate(self):
+        backend = _SwapBackend()
+        self.assertEqual(await _ask(_swap_service(backend), "small"), "answer from small")
+        await _settled()
+        owner = llm_service.SWAP_OWNER_PREFIX + "small"
+        self.assertEqual(backend.events, [
+            ("unload", "main", owner),
+            ("load", "small", {"ctx_size": 4096}, False, owner),
+            ("chat", "small", owner, False, True),
+            ("unload", "small", owner),
+            ("load", "main", {"ctx_size": 65536}, False, owner),
+        ])
+        self.assertEqual(backend.loaded, {"main", "ocr"}, "讀字模型不動、主模型載回來")
+        self.assertIsNone(gate.current_owner())
+
+    async def test_requests_arriving_together_share_one_swap(self):
+        backend = _SwapBackend()
+        backend.hold = asyncio.Event()
+        svc = _swap_service(backend)
+        first = asyncio.create_task(_ask(svc, "small"))
+        await backend.chat_started.wait()
+        self.assertTrue(llm_service.model_swap_in_progress())
+        second = asyncio.create_task(_ask(_swap_service(backend), "small"))   # 另一份表單、另一個 LLMService
+        await asyncio.sleep(0)
+        backend.hold.set()
+        self.assertEqual(await asyncio.gather(first, second), ["answer from small"] * 2)
+        await _settled()
+        self.assertEqual(len([e for e in backend.of("load") if e[1] == "small"]), 1)
+        self.assertEqual(len([e for e in backend.of("load") if e[1] == "main"]), 1)
+        self.assertFalse(llm_service.model_swap_in_progress())
+
+    async def test_batch_limit_hands_the_gate_back_between_rounds(self):
+        """一輪送滿上限就先換回主模型、放閘門：排在後面的主模型請求先做，剩下的下一輪再換。"""
+        backend = _SwapBackend()
+        backend.hold = asyncio.Event()
+        svc = _swap_service(backend)
+        with mock.patch.object(llm_service, "_SWAP", ModelSwapSettings(batch_limit=1)):
+            first = asyncio.create_task(_ask(svc, "small"))
+            await backend.chat_started.wait()
+            second = asyncio.create_task(_ask(svc, "small"))
+            main = asyncio.create_task(_ask(svc, "main"))
+            await asyncio.sleep(0.05)
+            backend.hold.set()
+            results = await asyncio.gather(first, second, main)
+        self.assertEqual(results, ["answer from small", "answer from small", "answer from main"])
+        chats = [e[1] for e in backend.of("chat")]
+        self.assertEqual(chats, ["small", "main", "small"], "主模型請求排在兩輪之間")
+        self.assertEqual(len([e for e in backend.of("load") if e[1] == "small"]), 2)
+
+    async def test_main_requests_wait_until_main_is_back(self):
+        backend = _SwapBackend()
+        backend.hold = asyncio.Event()
+        svc = _swap_service(backend)
+        swapped = asyncio.create_task(_ask(svc, "small"))
+        await backend.chat_started.wait()
+        main = asyncio.create_task(_ask(svc, "main"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(backend.of("ensure"), [], "主模型請求還在排閘門，不能先去推載入")
+        backend.hold.set()
+        await asyncio.gather(swapped, main)
+        await _settled()
+        names = [(e[0], e[1]) for e in backend.events]
+        self.assertLess(names.index(("load", "main")), names.index(("ensure", "main")))
+        self.assertEqual(backend.of("chat")[-1], ("chat", "main", "llm", True, True), "主模型載回之後才送、照常自癒")
+
+    async def test_swap_failure_fails_the_requests_restores_main_and_pauses(self):
+        backend = _SwapBackend()
+        backend.fail_load = {"small"}
+        svc = _swap_service(backend)
+        with self.assertRaises(ModelSwapError):
+            # 有上限：換不進來卻沒把錯交給呼叫端時，隊伍會一直重換，測試要紅、不能卡住
+            await asyncio.wait_for(_ask(svc, "small"), timeout=5)
+        await asyncio.wait_for(_settled(), timeout=5)
+        self.assertEqual(backend.of("chat"), [], "換不進來就不送")
+        self.assertIn("main", backend.loaded)
+        self.assertEqual(backend.of("load")[-1][1], "main")
+        self.inform.assert_called_once()
+        self.assertEqual(self.inform.call_args.args[:2], ("lemonade-test", "swap:small"))
+
+        before = len(backend.events)
+        with self.assertRaises(ModelSwapError):
+            await _ask(svc, "small")
+        self.assertEqual(len(backend.events), before, "暫停期內不卸不載（每次載入都可能清空全部模型）")
+
+        backend.fail_load = set()
+        now = llm_service._swap_clock() + llm_service._SWAP.pause_seconds + 1
+        with mock.patch.object(llm_service, "_swap_clock", lambda: now):
+            self.assertEqual(await _ask(svc, "small"), "answer from small", "暫停期過了再換")
+
+    async def test_main_not_coming_back_alerts_the_owner(self):
+        backend = _SwapBackend()
+        backend.fail_load = {"main"}
+        self.assertEqual(await _ask(_swap_service(backend), "small"), "answer from small")
+        await _settled()
+        self.emit.assert_called_once()
+        self.assertEqual(self.emit.call_args.args[:2], ("lemonade-test", "main"))
+
+    async def test_cancelled_caller_is_not_sent_and_main_still_comes_back(self):
+        backend = _SwapBackend()
+        backend.hold = asyncio.Event()
+        svc = _swap_service(backend)
+        first = asyncio.create_task(_ask(svc, "small"))
+        await backend.chat_started.wait()
+        second = asyncio.create_task(_ask(svc, "small"))
+        await asyncio.sleep(0)
+        second.cancel()
+        backend.hold.set()
+        self.assertEqual(await first, "answer from small")
+        with self.assertRaises(asyncio.CancelledError):
+            await second
+        await _settled()
+        self.assertEqual(len(backend.of("chat")), 1)
+        self.assertIn("main", backend.loaded)
+
+    async def test_round_crash_does_not_leave_callers_waiting(self):
+        backend = _SwapBackend()
+        svc = _swap_service(backend)
+        with mock.patch.object(LLMService, "_swap_round", mock.AsyncMock(side_effect=RuntimeError("boom"))):
+            with self.assertRaises(ModelSwapError):
+                await asyncio.wait_for(_ask(svc, "small"), timeout=2)
+
+    async def test_main_not_loaded_is_left_alone(self):
+        backend = _SwapBackend(loaded=("ocr",))
+        self.assertEqual(await _ask(_swap_service(backend), "small"), "answer from small")
+        await _settled()
+        self.assertEqual([(e[0], e[1]) for e in backend.events if e[0] != "chat"],
+                         [("load", "small"), ("unload", "small")])
+
+    async def test_backend_that_cannot_load_sends_normally(self):
+        backend = _SwapBackend(can_load=False)
+        self.assertEqual(await _ask(_swap_service(backend), "small"), "answer from small")
+        self.assertEqual(backend.of("unload"), [])
+        self.assertEqual(backend.of("chat")[0][2], "llm")
+
+    async def test_generate_reply_reports_model_swap(self):
+        backend = _SwapBackend()
+        backend.fail_load = {"small"}
+        svc = LLMService()
+        config = _swap_config()
+        svc._load_runtime_config_cached = lambda: config  # type: ignore[method-assign]
+        svc._client = backend
+        result = await asyncio.wait_for(
+            svc.generate_reply(prompt="審核這段", system="你是審核員", model="small", think=False), timeout=5)
+        self.assertEqual(result.error_kind, "model_swap")
+        self.assertEqual(backend.of("chat"), [])
+
+    async def test_leftover_swap_model_is_cleared_before_main_is_loaded(self):
+        """上一個行程換到一半被重啟、7B 還佔著一格：這個行程第一次送對話請求時（拿著閘門）先卸掉它。"""
+        backend = _SwapBackend(loaded=("ocr", "small"))
+        self.assertEqual(await _ask(_swap_service(backend), "main"), "answer from main")
+        names = [(e[0], e[1]) for e in backend.events]
+        self.assertEqual(names[0], ("unload", "small"))
+        self.assertLess(names.index(("unload", "small")), names.index(("ensure", "main")))
+        self.assertEqual(backend.of("unload")[0][2], "llm", "清殘留也要拿著閘門")
+        before = len(backend.events)
+        await _ask(_swap_service(backend), "main")
+        self.assertEqual([e for e in backend.events[before:] if e[0] == "unload"], [], "一個行程只清一次")
+
+    async def test_round_start_clears_leftovers_first(self):
+        backend = _SwapBackend(loaded=("main", "small"))
+        self.assertEqual(await _ask(_swap_service(backend), "small"), "answer from small")
+        await _settled()
+        self.assertEqual([(e[0], e[1]) for e in backend.events][:2], [("unload", "small"), ("unload", "main")])
+        self.assertEqual(backend.loaded, {"main"})
+
+    async def test_round_waits_while_the_backend_is_loading_something_else(self):
+        """這個行程還在載入或重開模型（被取消的呼叫端、自癒）：等它做完才動格子。"""
+        backend = _SwapBackend()
+        answers = iter([True, True, False])
+        backend.busy = lambda: next(answers, False)
+        self.assertEqual(await _ask(_swap_service(backend), "small"), "answer from small")
+        await _settled()
+        self.assertEqual(next(answers, "done"), "done", "busy 被問到變 False 為止")
+
+    async def test_round_gives_up_when_the_backend_stays_busy(self):
+        backend = _SwapBackend()
+        backend.busy = lambda: True
+        clock = iter(range(0, 100000, 100))
+        with mock.patch.object(llm_service, "_swap_clock", lambda: next(clock)):
+            with self.assertRaises(ModelSwapError):
+                await asyncio.wait_for(_ask(_swap_service(backend), "small"), timeout=5)
+            await asyncio.wait_for(_settled(), timeout=5)
+        self.assertEqual(backend.events, [], "一直忙就不動任何一顆")
+        self.assertNotIn("small", llm_service._SWAP_FAILED_AT, "忙不是換入出事，不暫停")
+
+    async def test_load_that_times_out_is_still_unloaded_before_main_comes_back(self):
+        """用戶端等不到載入的回應，後端其實載好了：收尾照樣卸掉它，不然載回主模型時就是三顆、擠掉讀字模型。"""
+        backend = _SwapBackend()
+        backend.load_then_timeout = {"small"}
+        with self.assertRaises(ModelSwapError):
+            await asyncio.wait_for(_ask(_swap_service(backend), "small"), timeout=5)
+        await asyncio.wait_for(_settled(), timeout=5)
+        self.assertEqual(backend.loaded, {"main", "ocr"})
+        names = [(e[0], e[1]) for e in backend.events]
+        self.assertLess(names.index(("unload", "small")), names.index(("load", "main")))
+
+    async def test_owner_is_told_when_the_backend_wiped_the_ocr_model(self):
+        backend = _SwapBackend()
+        backend.fail_load = {"small"}
+        original_load = backend.load
+
+        def wipe_then_fail(**kw):
+            if kw["model_name"] == "small":
+                backend.loaded.clear()   # 啟動失敗時後端清空全部模型
+            return original_load(**kw)
+
+        backend.load = wipe_then_fail
+        with self.assertRaises(ModelSwapError):
+            await asyncio.wait_for(_ask(_swap_service(backend), "small"), timeout=5)
+        await asyncio.wait_for(_settled(), timeout=5)
+        self.assertIn("讀字模型 ocr 也不在了", self.inform.call_args.args[2])
+
+    async def test_cancelled_caller_keeps_the_gate_until_loading_finishes(self):
+        """確認載入做到一半呼叫端被取消：等載入做完才放閘門，不然換模型會在模型載到一半時動模型。"""
+        import threading
+        backend = _SwapBackend()
+        backend.ensure_gate = threading.Event()
+        task = asyncio.create_task(_ask(_swap_service(backend), "main"))
+        for _ in range(100):
+            if backend.of("ensure"):
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        self.assertTrue(gate.stream_busy(), "載入還在跑，閘門不能先放")
+        backend.ensure_gate.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        self.assertFalse(gate.stream_busy())
+        self.assertIn(("ensured", "main"), backend.events)
+
+    async def test_tool_round_does_not_resend_after_a_swap_failure(self):
+        backend = _SwapBackend()
+        backend.fail_load = {"small"}
+        svc = LLMService()
+        config = _swap_config()
+        svc._load_runtime_config_cached = lambda: config  # type: ignore[method-assign]
+        svc._client = backend
+        runner = mock.MagicMock()
+        runner.tools = [{"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}]
+        runner.instructions = ""
+        result = await asyncio.wait_for(svc.generate_reply(prompt="審核", system="你是審核員", model="small",
+                                                           think=False, tool_runner=runner), timeout=5)
+        self.assertEqual(result.error_kind, "model_swap")
+        self.assertEqual(len([e for e in backend.of("load") if e[1] == "small"]), 1, "換不進來就不再對同一顆送一次")
+
+
+class SwapCapabilityContractTests(unittest.TestCase):
+    """換模型照能力找 admin 的方法（`load`、`unload`、`is_loaded`、`alert_kind`）：真的 LemonadeAdmin 要有這幾個，
+    假後端測得再多，名字對不上時線上就靜悄悄地不換。"""
+
+    def test_lemonade_admin_offers_what_the_swap_looks_for(self):
+        for name in ("load", "unload", "is_loaded", "busy"):
+            self.assertTrue(callable(getattr(LemonadeAdmin, name, None)), name)
+        self.assertTrue(LemonadeAdmin.alert_kind)
+
+    def test_is_loaded_matches_names_with_or_without_the_user_prefix(self):
+        admin = LemonadeAdmin("http://lemonade.test")
+        self.addCleanup(admin.close)
+        health = {"Qwen2.5-7B": {"backend_alive": True}, "dead": {"backend_alive": False}}
+        with mock.patch.object(admin, "_loaded_backends", return_value=health):
+            self.assertTrue(admin.is_loaded("user.Qwen2.5-7B"))
+            self.assertTrue(admin.is_loaded("Qwen2.5-7B"))
+            self.assertFalse(admin.is_loaded("dead"), "行程死了不算載著")
+            self.assertFalse(admin.is_loaded("other"))
+        with mock.patch.object(admin, "_loaded_backends", return_value=None):
+            self.assertIsNone(admin.is_loaded("Qwen2.5-7B"), "health 查不到時說不知道")
+
+    def test_busy_sees_loads_and_heals_on_this_host_only(self):
+        import threading
+        from llm.client import lemonade_admin as la
+        admin = LemonadeAdmin("http://lemonade.test")
+        self.addCleanup(admin.close)
+        self.assertFalse(admin.busy())
+        lock = threading.Lock()
+        with mock.patch.dict(la._LOAD_LOCKS, {("http://lemonade.test", "m", "{}"): lock}):
+            with lock:
+                self.assertTrue(admin.busy())
+            self.assertFalse(admin.busy())
+        with mock.patch.object(la, "_HEALING", {("http://other.test", "m")}):
+            self.assertFalse(admin.busy(), "別台後端在重開不算")
+        with mock.patch.object(la, "_HEALING", {("http://lemonade.test", "m")}):
+            self.assertTrue(admin.busy())
+
+
+class SwapConfigTests(unittest.TestCase):
+    def test_main_and_ocr_models_cannot_be_swapped_in(self):
+        for name in ("main", "ocr"):
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                _swap_config(swap=(name,))
+        self.assertEqual(_swap_config().backends["lemonade"].swap_in_models, ["small"])
 
 
 if __name__ == "__main__":

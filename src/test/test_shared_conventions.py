@@ -248,6 +248,24 @@ def _find_backend_branching(path: Path) -> list[int]:
     return hits
 
 
+def _find_direct_model_load_unload(path: Path) -> list[int]:
+    return _find_direct_model_load_unload_in_tree(_parse(path))
+
+
+def _find_direct_model_load_unload_in_tree(tree: ast.AST) -> list[int]:
+    """直接叫後端 admin 的載入、卸載、確認載入、重開（`admin.load`、`self._client.admin.unload`，不管有沒有包 to_thread）：
+    換模型、讓出顯示卡只在 LLMService 做，別處自己卸載入會在閘門外動模型、跟換模型搶格子。
+    只認名字叫 `admin` 的變數或屬性：取別名（`a = self._client.admin`）、`getattr` 繞得過，審查時要留意。"""
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Attribute) and node.attr in ("load", "unload", "ensure_loaded", "restart")):
+            continue
+        owner = node.value
+        if (isinstance(owner, ast.Name) and owner.id == "admin") or (isinstance(owner, ast.Attribute) and owner.attr == "admin"):
+            hits.append(node.lineno)
+    return hits
+
+
 def _find_raw_runtime_json_io(path: Path) -> list[int]:
     """自己 `open()`／`read_text()`／`write_text()` 一個 bot 寫的檔（`settings/runtime/` 底下、舊名 `*_runtime.json`、價格表）的那幾行。
 
@@ -1427,6 +1445,21 @@ RULES = [
             "sys_settings/llm_settings.py",
         },
     ),
+    Rule(
+        name="直接叫後端載入、卸載模型（閘門外動模型會擠掉格子；換模型時顯示卡放不下，後端會清空全部模型）",
+        finder=_find_direct_model_load_unload,
+        canonical="LLMService：設定檔 backends.<後端>.swap_in_models 換入、release_model 讓出顯示卡（都拿著 GPU 閘門）",
+        allowed={
+            "services/llm_service.py",
+            # 各家 admin 自己的載入、卸載與自癒重開
+            "llm/client/backend_admin.py",
+            "llm/client/lemonade_admin.py",
+            "llm/client/ollama_admin.py",
+            # embedding、重排模型推自己的載入選項：不佔對話模型的格子，換模型不動它們
+            "llm/client/embedding_client.py",
+            "services/search/rerank.py",
+        },
+    ),
 ]
 
 
@@ -1614,6 +1647,30 @@ class DiscordUrlFinderTests(unittest.TestCase):
 
     def test_ignores_docstrings_and_comments(self):
         src = '"""網址長得像 https://discord.com/channels/g/t。"""\n# https://discord.com/channels/x/y\nx = 1\n'
+        self.assertEqual(self._scan(src), [])
+
+
+class DirectModelLoadFinderTests(unittest.TestCase):
+    """「直接叫後端載入、卸載模型」規則的偵測器：抓得到的寫法、刻意不抓的寫法都釘住。"""
+
+    def _scan(self, src):
+        return _find_direct_model_load_unload_in_tree(ast.parse(src))
+
+    def test_catches_admin_calls_with_or_without_to_thread(self):
+        src = (
+            "admin.load(model_name='m', recipe_options={}, timeout=1)\n"
+            "await asyncio.to_thread(self._client.admin.unload, model='m')\n"
+            "admin.ensure_loaded(model='m', options={})\n"
+            "self.admin.restart(model='m')\n"
+        )
+        self.assertEqual(sorted(self._scan(src)), [1, 2, 3, 4])
+
+    def test_unrelated_load_calls_pass(self):
+        src = (
+            "data = json.load(fp)\n"
+            "model.load(path)\n"
+            "svc.release_model('m')\n"
+        )
         self.assertEqual(self._scan(src), [])
 
 

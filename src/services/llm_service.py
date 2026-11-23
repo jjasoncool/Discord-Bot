@@ -1,8 +1,33 @@
-"""
-LLM 服務模組
-透過 OpenAI dialect (/v1/chat/completions) 與後端互動。
-切後端只需改 `.env` 的 `LLM_BASE_URL` 與 `llm_runtime_config.json` 的 `backend` 欄位。
-不依賴 `openai` SDK；透過自寫 `LlmHttpClient` 直接打 wire。
+"""LLM 服務：所有對話請求（/askai、插話、日記、審核、萃取、讀圖）送到模型後端的單一入口，含錯誤翻譯、用量紀錄與換模型。
+
+架構定位：服務層（services），依賴技術層 `llm.client`（`LlmHttpClient`、GPU 閘門、各家 admin）、`llm.prompt`、`sys_settings`、
+  `utils`；不 import discord。上層：介面層的指令與面板（/askai、狀態面板的探測）、功能層（插話、日記、印象審核、人格萃取、
+  Telegram 過濾）、Hermes 轉送。下層：OpenAI 相容的 /v1/chat/completions（不用 openai SDK）、後端的管理 API（經 admin）。
+  切後端只改 `.env` 的 `LLM_BASE_URL` 與 `llm_runtime_config.json` 的 `backend`。
+
+介面：
+- `LLMService.generate_reply(...)`：組 prompt bundle、呼叫模型（可帶工具輪）、錯誤轉成 ⚠️ 字串與 `error_kind`。
+- `LLMService.chat_raw(...)`／`chat_with_tools(...)`：自組 messages 的一問一答／工具呼叫版，錯誤往外丟。
+- `LLMService.probe(...)`／`probe_backend(model)`：拿閘門真的算一次，看後端活不活。
+- `LLMService.ensure_model_loaded(model)`／`release_model(model)`／`model_loaded(model)`／`replaced_backends()`：載入選項、卸載、狀態。
+- `model_swap_in_progress()`：bot 正拿著顯示卡換模型（/askai 排隊提示用）。
+- `ModelSwapError`：換模型沒做成、請求沒送出。
+- `log_llm_usage(trace, model, completion)`：每個請求一行用量紀錄。
+
+規則：
+- 對話請求一律拿 GPU 閘門（`stream_exclusive`）才送，確認載入（推載入選項）也在閘門裡；閘門不可重入，拿著閘門時不可再叫
+  `chat_raw`／`generate_reply`。
+- 設定檔 `backends.<後端>.swap_in_models` 的模型不常駐：它的請求排進換入隊伍，由一個背景 task 拿著閘門卸主模型、載入它、
+  依序送完（同一段時間排隊的共用一次換入，一輪最多 `ModelSwapSettings.batch_limit` 個）、卸掉、載回主模型。換不進來時請求丟
+  `ModelSwapError`（`generate_reply` 回 `error_kind="model_swap"`），暫停換入 `ModelSwapSettings.pause_seconds`、通知群主，呼叫端自己決定要不要改用主模型。
+- 後端之間的差異（思考設定的寫法、載入、自癒）交給 `llm.client.backend_admin` 與各家 admin；這裡只看能力（admin 有沒有那個方法），
+  不認得後端名字。
+
+例外與決策：
+- 換模型而不是讓後端自己擠：後端同時只能載兩顆對話模型、顯示卡也放不下第三顆，讓它照最久沒用的規則擠會擠掉讀字模型，
+  放不下時載入失敗還會清空全部模型。換掉主模型那格空間最大；代價是一輪要幾十秒、其他對話請求排隊，主模型換了行程、
+  提示詞快取變空（實測數字記在交接檔讀圖區塊 askai-image-read 換模型那段）。
+- 換入的那一輪在背景 task 裡做：呼叫端（一份表單）被取消時，卸到一半的主模型照樣載回。
 """
 from __future__ import annotations
 
@@ -11,12 +36,13 @@ import base64
 import copy
 import logging
 import time
-from typing import Any, List, Optional
+from collections import deque
+from typing import Any, Awaitable, Callable, List, Optional
 
 from dataclasses import dataclass
 from pathlib import Path
 
-from llm.client.gpu_gate import GpuBusy, gpu_exclusive, stream_exclusive, wait_at_most
+from llm.client.gpu_gate import GpuBusy, current_owner, gpu_exclusive, stream_exclusive, wait_at_most
 from llm.client.backend_admin import admin_for, chat_style_for, snapshot_probes
 from llm.client.embedding_client import make_safe_llm_embedding
 from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, tool_message
@@ -34,9 +60,12 @@ from llm.client.http_client import (
 from sys_settings.llm_settings import (
     LLMRuntimeConfig,
     LLMServiceSettings,
+    ModelSwapSettings,
     load_context_safety_rules,
     load_llm_runtime_config,
 )
+from utils import owner_alerts
+from utils.background_tasks import spawn
 
 logger = logging.getLogger(__name__)
 anomaly_logger = logging.getLogger("llm_anomaly")
@@ -48,6 +77,44 @@ _PROBE_GATE_GRACE = 30.0
 
 #: 設定檔 extra_body 裡有不會送出的欄位（思考設定改由頂層決定、這家收不到的）的警告記過了沒：(後端, 欄位)，同一組一個行程只記一次
 _stale_think_keys_warned: set[tuple[str, tuple[str, ...]]] = set()
+
+#: 換模型（設定檔 `swap_in_models`）時閘門持有者名稱的開頭：/askai 排隊時看到它，就告訴使用者在等什麼
+SWAP_OWNER_PREFIX = "swap:"
+#: 換模型的細項（一輪上限、出事暫停多久、卸載與載入的時限）；測試換成自己的一份
+_SWAP = ModelSwapSettings()
+
+
+class ModelSwapError(LlmAPIError):
+    """換模型沒做成（卸不掉主模型、要用的模型載不進來、換入暫停中、這一輪中斷）：請求根本沒送出，不是請求本身的問題，
+    呼叫端可以改用主模型。`generate_reply` 把它轉成 `error_kind="model_swap"`。"""
+
+    def __init__(self, message: str, *, detail: str = "") -> None:
+        super().__init__(message, detail=detail, kind="model_swap")
+
+
+@dataclass
+class _SwapJob:
+    """換入隊伍裡的一個請求：`send` 在閘門裡、模型換進來之後才叫（不再拿閘門）；結果或例外交給 `future`。"""
+    send: Callable[[], Awaitable[dict[str, Any]]]
+    future: "asyncio.Future[dict[str, Any]]"
+
+
+#: 每顆換入模型一條隊伍、正在跑的那個背景 task、上次換入失敗的時刻。模組層級：每份印象表單各建一個 LLMService，
+#: 同時送出的審核要排同一條隊、共用一次換入
+_SWAP_JOBS: dict[str, deque[_SwapJob]] = {}
+_SWAP_ROUNDS: dict[str, asyncio.Task] = {}
+_SWAP_FAILED_AT: dict[str, float] = {}
+#: 這個行程有沒有清過上一個行程留下的換入模型（換到一半被重啟、或載入逾時後才載好的那顆）
+_SWAP_LEFTOVERS_CHECKED = False
+#: 看時間、睡覺經過這兩個名字：測試換成假時鐘
+_swap_clock = time.monotonic
+_swap_sleep = asyncio.sleep
+
+
+def model_swap_in_progress() -> bool:
+    """bot 正拿著顯示卡換模型（一輪約一分鐘）：/askai 排隊時據此告訴使用者為什麼要等。"""
+    owner = current_owner()
+    return bool(owner and owner.startswith(SWAP_OWNER_PREFIX))
 
 
 def log_llm_usage(trace_label: str, model: str, completion: dict[str, Any]) -> None:
@@ -195,7 +262,7 @@ class GenerateReplyResult:
     reply: str
     prompt_record_log: str
     messages_sent: list[dict[str, object]]
-    error_kind: Optional[str] = None  # None=success / 'no_choices' / 'empty_content' / 'http_error' / 'timeout' / 'connection' / 'unknown'
+    error_kind: Optional[str] = None  # None=success / 'no_choices' / 'empty_content' / 'http_error' / 'timeout' / 'connection' / 'model_swap'（換模型沒做成、沒送出）/ 'unknown'
 
     def __iter__(self):
         yield self.reply
@@ -315,9 +382,17 @@ class LLMService:
         options = profile.model_load_options.get(model)
         if not options:
             return
-        # 管理 API 是 sync HTTP，包 to_thread 避免阻塞 event loop（載入可能 30～60 秒；快取命中時也包著保險）
+        # 管理 API 是 sync HTTP，包 to_thread 避免阻塞 event loop（載入要十幾到二十幾秒；快取命中時也包著保險）
+        loading = asyncio.ensure_future(asyncio.to_thread(admin.ensure_loaded, model=model, options=options))
         try:
-            await asyncio.to_thread(admin.ensure_loaded, model=model, options=options)
+            await asyncio.shield(loading)
+        except asyncio.CancelledError:
+            # 呼叫端被取消時，等這次載入做完才讓取消往外走：呼叫端拿著閘門，一往外走閘門就放掉，
+            # 執行緒裡的載入卻還在跑，下一個拿閘門的（換模型）就會在模型載到一半時動模型
+            await asyncio.wait([loading])
+            if not loading.cancelled():
+                loading.exception()   # 做完的結果不管成敗，標成已讀，免得事後記「沒人取用的例外」
+            raise
         except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
             # 載入失敗不直接 raise：讓後續 chat_completion 嘗試打舊 ctx；如果真的撞 ctx
             # 由 chat_completion 那層 raise 才有完整 detail。這裡只 log。
@@ -359,6 +434,210 @@ class LLMService:
         if check is None:
             return None
         return await asyncio.to_thread(check, model)
+
+    # ---------- 換模型：不常駐的模型用時才換進來 ----------
+
+    def _needs_swap(self, model: str) -> bool:
+        """這顆模型的請求要不要用換的送：設定檔 `swap_in_models` 有它，而且後端能載入、卸載、查狀態（只有 Lemonade）。
+        其他後端照一般請求送（Ollama 自己會換模型、vLLM 一個行程一顆）。"""
+        runtime_config = self._load_runtime_config_cached()
+        if runtime_config is None:
+            return False
+        profile = runtime_config.backends.get(runtime_config.backend)
+        if profile is None or model not in profile.swap_in_models:
+            return False
+        admin = self._client.admin
+        return all(getattr(admin, name, None) is not None for name in ("load", "unload", "is_loaded"))
+
+    async def _send_swapped(self, model: str, send: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        """把請求排進這顆模型的換入隊伍、等它送完。
+
+        隊伍沒有在跑就開一輪（背景 task）：呼叫端被取消時，做到一半的換模型照樣做完、主模型照樣載回；還沒輪到的那個請求就不送。
+        上次換入出事還在暫停期內就直接丟 `ModelSwapError`，不送也不載，由呼叫端改用主模型：不能改照一般路徑送這顆，
+        後端會自己把它載進來、擠掉別顆。"""
+        failed_at = _SWAP_FAILED_AT.get(model)
+        if failed_at is not None and _swap_clock() - failed_at < _SWAP.pause_seconds:
+            raise ModelSwapError(f"{model} 換入失敗後暫停中", detail="上次換不進來，暫停期內不再換")
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        _SWAP_JOBS.setdefault(model, deque()).append(_SwapJob(send, future))
+        running = _SWAP_ROUNDS.get(model)
+        if running is None or running.done():
+            _SWAP_ROUNDS[model] = spawn(self._swap_rounds(model), name=f"換入模型 {model}")
+        return await future
+
+    async def _swap_rounds(self, model: str) -> None:
+        """一輪一輪做到隊伍沒有人在等：每輪拿閘門（照到達順序排在其他工作後面）、換進來、最多送 `ModelSwapSettings.batch_limit` 個、
+        換回去、放閘門。放閘門之後才開下一輪，排在這一輪後面的主模型請求先做。"""
+        jobs = _SWAP_JOBS.setdefault(model, deque())
+        try:
+            while any(not job.future.done() for job in jobs):
+                async with gpu_exclusive(SWAP_OWNER_PREFIX + model):
+                    await self._swap_round(model, jobs)
+        finally:
+            # 這一輪自己出錯（程式錯、被取消）時，還在等的呼叫端不能永遠等下去
+            self._fail_swap_jobs(jobs, ModelSwapError(f"{model} 換入中斷，這次沒送出"))
+
+    async def _swap_round(self, model: str, jobs: deque[_SwapJob]) -> None:
+        """拿著閘門的一輪：卸主模型 → 載入 `model` → 依序送隊伍裡的請求 → 卸 `model` → 載回主模型。
+
+        兩顆都用設定檔的載入選項、不存進後端的設定（save_options=False）。卸主模型時 admin 會清掉它的載入快取，
+        之後的請求在閘門裡再確認一次載入（選項相同時後端什麼都不做）。換不進來時這一輪排著的請求都丟 `ModelSwapError`（沒送出）、
+        暫停換入 `ModelSwapSettings.pause_seconds`、通知群主，照樣把主模型載回。主模型換了行程，它的提示詞快取是空的：
+        之後 /askai 與插話的第一次各要重讀整份提示詞。"""
+        admin = self._client.admin
+        runtime_config = self._load_runtime_config_cached()
+        profile = runtime_config.backends.get(runtime_config.backend) if runtime_config is not None else None
+        load_options = dict(profile.model_load_options) if profile is not None else {}
+        main = self._resolve_runtime_model()
+        started = _swap_clock()
+        # 這個行程正在載入或重開模型（呼叫端被取消後還在跑的、自癒）：等它做完再動，不然會在模型載到一半時卸載入
+        if not await self._wait_backend_idle():
+            logger.warning("換入模型 model=%s：後端一直在載入或重開別的模型，這輪不換", model)
+            self._fail_swap_jobs(jobs, ModelSwapError(f"換入 {model} 沒做成：後端正在載入或重開別的模型"))
+            return
+        await self._clear_swap_leftovers(profile.swap_in_models if profile is not None else [])
+        # 主模型載著、或狀態查不到：卸掉，做完一定載回（還載著時再送一次載入，後端什麼都不做）
+        main_out = await self.model_loaded(main) is not False
+        # 讀字模型 bot 不載：換入失敗時看它還在不在，不在了（後端清空全部模型）要告訴群主自己載回
+        ocr = self.resolve_ocr_model()
+        ocr_before = await self.model_loaded(ocr) if ocr else None
+        load_sent = False
+        sent = 0
+        try:
+            try:
+                if main_out:
+                    await self._unload_for_swap(main)
+                # 先記「送過載入」再送：用戶端逾時、連線斷掉、被取消時，後端可能還在載、或已經載好，收尾都要卸
+                load_sent = True
+                await asyncio.to_thread(admin.load, model_name=model, recipe_options=dict(load_options.get(model) or {}),
+                                        timeout=_SWAP.load_timeout_seconds, save_options=False)
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                reason = (backend_message(exc) or str(exc))[:200]
+                what = f"{model} 載不進來" if load_sent else f"卸不掉主模型 {main}"
+                logger.error("換入模型失敗 model=%s（%s）：%s；暫停換入 %d 分鐘，這段時間呼叫端改用主模型",
+                             model, what, exc, _SWAP.pause_seconds // 60)
+                self._fail_swap_jobs(jobs, ModelSwapError(f"換入 {model} 沒做成：{what}", detail=reason))
+                note = ""
+                if ocr_before and await self.model_loaded(ocr) is False:
+                    note = f"讀字模型 {ocr} 也不在了（後端可能清空了全部模型），要你自己載回；"
+                self._pause_swap(model, f"換審核用的模型時{what}（{reason}）；{note}")
+            else:
+                _SWAP_FAILED_AT.pop(model, None)
+                sent = await self._send_swap_jobs(jobs)
+        finally:
+            # 做完、做壞、被取消都要收拾：先卸掉換進來的（不然載回主模型時後端照最久沒用的規則擠掉讀字模型），再載回主模型
+            if load_sent:
+                try:
+                    await self._unload_for_swap(model)
+                except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                    logger.error("換入模型用完卸不掉 model=%s：%s（照樣載回主模型）", model, exc)
+                    self._pause_swap(model, f"審核用的模型 {model} 用完卸不掉（{(backend_message(exc) or str(exc))[:200]}）；")
+            restored = await self._restore_after_swap(main, load_options.get(main)) if main_out else True
+            if load_sent and await self.model_loaded(model):
+                # 用戶端等不到回應、後端卻在後來才載好：再卸一次，不讓它一直佔著格子
+                try:
+                    await self._unload_for_swap(model)
+                except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                    logger.error("換入模型晚到的那顆卸不掉 model=%s：%s", model, exc)
+            logger.info("換入模型 model=%s：送了 %d 個，拿著閘門 %.1f 秒，主模型%s",
+                        model, sent, _swap_clock() - started,
+                        ("已載回" if restored else "沒載回") if main_out else "本來就沒載著、沒動")
+
+    def _pause_swap(self, model: str, what: str) -> None:
+        """換入出事：暫停換這顆 `ModelSwapSettings.pause_seconds`（每次換都要載入，載入失敗可能清空全部模型，出事就停手），私訊群主一行。"""
+        _SWAP_FAILED_AT[model] = _swap_clock()
+        self._swap_alert(model, f"{what}接下來 {int(_SWAP.pause_seconds // 60)} 分鐘審核改用主模型、不再換。", inform=True)
+
+    async def _wait_backend_idle(self) -> bool:
+        """等這個行程對後端的載入、重開做完（最多一次載入的時限）；後端的 admin 說不出來就不等。回有沒有等到。"""
+        busy = getattr(self._client.admin, "busy", None)
+        if busy is None:
+            return True
+        deadline = _swap_clock() + _SWAP.load_timeout_seconds
+        while busy():
+            if _swap_clock() >= deadline:
+                return False
+            await _swap_sleep(1.0)
+        return True
+
+    async def _clear_swap_leftovers(self, names) -> None:
+        """換入清單裡還載著的卸掉（拿著閘門時叫）：上一輪載入逾時後才載好的、換到一半 bot 被重啟留下的。
+        不卸的話它一直佔一格，主模型載回來時後端照最久沒用的規則擠掉讀字模型。"""
+        for name in names:
+            if await self.model_loaded(name):
+                logger.warning("換入模型還載著（上一輪沒收乾淨），先卸掉 model=%s", name)
+                try:
+                    await self._unload_for_swap(name)
+                except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                    logger.error("上一輪留下的換入模型卸不掉 model=%s：%s", name, exc)
+
+    async def _clear_swap_leftovers_once(self) -> None:
+        """這個行程第一次送對話請求時（拿著閘門）清一次上一個行程留下的換入模型；之後每一輪換入開頭也會清。"""
+        global _SWAP_LEFTOVERS_CHECKED
+        if _SWAP_LEFTOVERS_CHECKED:
+            return
+        _SWAP_LEFTOVERS_CHECKED = True
+        runtime_config = self._load_runtime_config_cached()
+        profile = runtime_config.backends.get(runtime_config.backend) if runtime_config is not None else None
+        if profile is None or not profile.swap_in_models or getattr(self._client.admin, "unload", None) is None:
+            return
+        await self._clear_swap_leftovers(profile.swap_in_models)
+
+    async def _send_swap_jobs(self, jobs: deque[_SwapJob]) -> int:
+        """依序送隊伍裡的請求，最多 `ModelSwapSettings.batch_limit` 個（呼叫端已取消的跳過、不算）；回送了幾個。"""
+        sent = 0
+        while jobs and sent < _SWAP.batch_limit:
+            job = jobs.popleft()
+            if job.future.done():
+                continue
+            sent += 1
+            try:
+                result = await job.send()
+            except Exception as exc:  # 邊界：一個請求的錯只交給它自己的呼叫端；這一輪還要送別人的、換回主模型
+                if not job.future.done():
+                    job.future.set_exception(exc)
+            else:
+                if not job.future.done():
+                    job.future.set_result(result)
+        return sent
+
+    @staticmethod
+    def _fail_swap_jobs(jobs: deque[_SwapJob], error: ModelSwapError) -> None:
+        """隊伍裡還在等的請求都丟這個錯（沒送出），清空隊伍。"""
+        while jobs:
+            job = jobs.popleft()
+            if not job.future.done():
+                job.future.set_exception(error)
+
+    async def _unload_for_swap(self, name: str) -> None:
+        """換模型時卸掉這顆；本來就不在（卸載回 404：被擠掉了、或後端重啟過）不算錯。"""
+        try:
+            await asyncio.to_thread(self._client.admin.unload, model=name, timeout=_SWAP.unload_timeout_seconds)
+        except LlmAPIError as exc:
+            if exc.status != 404:
+                raise
+
+    async def _restore_after_swap(self, main: str, options: Optional[dict[str, Any]]) -> bool:
+        """換模型做完（或做壞）後把主模型載回去；失敗不重試，通知群主（「重新偵測」會再載一次主模型）。"""
+        try:
+            await asyncio.to_thread(self._client.admin.load, model_name=main, recipe_options=dict(options or {}),
+                                    timeout=_SWAP.load_timeout_seconds, save_options=False)
+            return True
+        except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+            logger.error("換模型後主模型載不回來 model=%s：%s", main, exc)
+            self._swap_alert(main, f"換模型（審核用）之後主模型 {main} 載不回來（{(backend_message(exc) or str(exc))[:200]}）。"
+                                   "下一個請求會再試著載入；按「重新偵測」可以馬上測，測過才會轉綠。")
+            return False
+
+    def _swap_alert(self, key: str, text: str, *, inform: bool = False) -> None:
+        """換模型出事交給群主：後端的 admin 有自己的通知種類才發（沒有就只記 log）。"""
+        kind = getattr(self._client.admin, "alert_kind", None)
+        if kind is None:
+            return
+        if inform:
+            owner_alerts.inform(kind, SWAP_OWNER_PREFIX + key, text)
+        else:
+            owner_alerts.emit(kind, key, text)
 
     def replaced_backends(self) -> list[str]:
         """自癒放棄中的模型裡，行程已經換掉的（群主重啟了後端、手動重載）：介面層拿來自動重新偵測。
@@ -630,25 +909,33 @@ class LLMService:
         快照、以及 `no_choices` 判讀。**空 content 的判讀不在這裡**——那對 chat_raw
         是錯誤，對 tool-calling 卻是正常結果，交由各自的呼叫端決定。
         """
-        # 確認 Lemonade 已用對的 ctx_size 載入此 model（其他後端 short-circuit）
-        await self._ensure_model_loaded(model)
-
         # 把 Ollama 風格 images=[base64...] 轉成 OpenAI vision content array
         openai_messages = _convert_messages_for_openai(messages)
 
+        async def send(heal: bool) -> dict[str, Any]:
+            return await self._client.chat_completion(
+                model=model,
+                messages=openai_messages,
+                temperature=temperature,
+                top_p=top_p,
+                timeout=float(timeout),
+                extra_body=extra_body,
+                self_heal=heal,
+            )
+
         try:
-            # 對稱 gate：stream 期間擋背景 embedding flush，避免 lemonade
-            # 把進行中的連線 reset（gpu_gate.py 有詳細說明）。
-            async with stream_exclusive():
-                completion = await self._client.chat_completion(
-                    model=model,
-                    messages=openai_messages,
-                    temperature=temperature,
-                    top_p=top_p,
-                    timeout=float(timeout),
-                    extra_body=extra_body,
-                    self_heal=self_heal,
-                )
+            if self._needs_swap(model):
+                # 換進來的模型出錯時不在這一輪裡重開它：多一次載入，壞了就交給呼叫端改用主模型
+                completion = await self._send_swapped(model, lambda: send(False))
+            else:
+                # 對稱 gate：stream 期間擋背景 embedding flush，避免 lemonade
+                # 把進行中的連線 reset（gpu_gate.py 有詳細說明）。
+                # 確認載入（推 ctx_size 這類選項）也在閘門裡：閘門外推載入，會在別人換模型、或別的模型正在算的時候把模型
+                # 載進來，擠掉格子，顯示卡放不下時後端還會清空全部模型
+                async with stream_exclusive():
+                    await self._clear_swap_leftovers_once()
+                    await self._ensure_model_loaded(model)
+                    completion = await send(self_heal)
         except (LlmTimeoutError, LlmConnectionError) as exc:
             # 連線層失敗：補一行 anomaly 並抓 Lemonade 狀態快照後 re-raise
             kind = "timeout" if isinstance(exc, LlmTimeoutError) else "connection"
@@ -885,7 +1172,8 @@ class LLMService:
             try:
                 result = await self.chat_with_tools(messages=messages, tools=runner.tools, think=think, **common)
             except LLMAPIError as exc:
-                if answered_once or exc.kind == "length" or not plain_fallback:
+                # 換模型沒做成（model_swap）是請求根本沒送出、跟工具無關，不再對同一顆換入模型送一次
+                if answered_once or exc.kind in ("length", "model_swap") or not plain_fallback:
                     raise
                 logger.warning("工具輪 trace=%s 帶工具的第一次呼叫失敗（%s），這次不查、照原本的方式回答",
                                trace_id or "-", exc)
@@ -1079,7 +1367,8 @@ class LLMService:
             # 帶了非 jpeg/png 的圖而請求失敗 → 可能是後端解不了那個格式（gif/webp 支援度看模型）。
             # 退成 PNG 第一幀重試一次。刻意不預先轉檔：那會把「讀得懂 gif 的模型」一起打死。
             # 想太久（length）跟圖的格式無關，退成 PNG 只會再想完一次
-            downgraded = _downgrade_images(sent_messages) if exc.kind != "length" else None
+            # 換模型沒做成（model_swap）是請求根本沒送出，也跟圖無關
+            downgraded = _downgrade_images(sent_messages) if exc.kind not in ("length", "model_swap") else None
             if downgraded is not None:
                 logger.warning(
                     "LLM 帶圖請求失敗 trace=%s status=%s → 把圖退成 PNG 重試一次",
@@ -1095,6 +1384,14 @@ class LLMService:
                     )
                 except Exception as retry_exc:
                     logger.warning("退成 PNG 後仍失敗 trace=%s：%s", trace_label, retry_exc)
+            if exc.kind == "model_swap":
+                logger.warning("LLM 換模型沒做成、請求沒送出 trace=%s：%s %s", trace_label, exc, exc.detail)
+                return GenerateReplyResult(
+                    reply="⚠️ 暫時換不到這個模型，請稍後再試。",
+                    prompt_record_log=record_log(transcript_so_far),
+                    messages_sent=list(progress) or list(bundle.messages),
+                    error_kind="model_swap",
+                )
             if exc.status is not None:
                 logger.error("LLM 回應失敗 trace=%s status=%s detail=%s", trace_label, exc.status, exc.detail)
                 return GenerateReplyResult(

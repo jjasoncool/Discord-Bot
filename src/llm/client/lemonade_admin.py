@@ -16,6 +16,7 @@
 - `LemonadeAdmin.restart(model=, recipe=)`／`verify(model=, kind=)`／`backend(model)`：重開、最小請求驗證、health 裡那顆模型的那一筆。
 - `LemonadeAdmin.check(model)`：單獨驗一顆模型（照 health 或上次自癒記下的類型送最小請求），重新偵測測主模型以外的用。
 - `LemonadeAdmin.is_loaded(model)`：這顆模型是不是已經載入（只讀 health，不觸發載入）；查不到回 None。
+- `LemonadeAdmin.busy()`：這個行程正在載入或重開模型（換模型等它做完再動）。
 - `LemonadeAdmin.replaced_since_give_up()`：放棄中的模型裡，行程換掉的（群主重啟了 Lemonade 或手動重載）；回報一次就以新行程為準。
 - `LemonadeAdmin.unwrap(data)`：拆「200 OK 但內容是錯誤」的信封；downstream 卡死丟 `UpstreamWedge`，其他當 `LlmAPIError`。
 - `allow_heal(enabled)`：這個行程要不要自癒（預設不要）。
@@ -24,6 +25,7 @@
 - `heal_notice(outcome, model, reason, heals, pids)`：四種結果給群主看的一行（管理員訊息可以帶技術原因）。
 - `heal_summary()`：狀態面板用的一行：誰放棄中、這一小時重開了幾次。
 - `LemonadeAdmin.close()`：關掉管理 API 的連線池（探測這種用完就丟的呼叫端用）。
+- `LemonadeAdmin.alert_kind`：這家的群主通知種類（`LLMService` 換模型出事時用）。
 
 規則：
 - 載入選項（recipe_options）只准放非 reserved 的選項（ctx_size、llamacpp_args）；絕不可放 Lemonade 自己管的旗標
@@ -204,6 +206,9 @@ def _pid(entry: Optional[dict[str, Any]]) -> Optional[int]:
 class LemonadeAdmin:
     """Lemonade 的管理 API 與自癒；給 `LlmHttpClient(admin=…)`。"""
 
+    #: 這家的群主通知種類：上層（換模型）出事要通知時照能力取用，不必認得是哪一家
+    alert_kind = ALERT_KIND
+
     def __init__(self, host: str, *, api_key: str = "no-auth", heal_load_timeout: float = 120.0) -> None:
         self._host = host.rstrip("/")
         # 自癒重開、驗證每一步最多等幾秒：拿著 GPU 閘門的呼叫端給短一點，後端卡住時早點放鎖
@@ -372,6 +377,14 @@ class LemonadeAdmin:
         wanted = model.removeprefix("user.")
         entry = next((e for name, e in loaded.items() if name.removeprefix("user.") == wanted), None)
         return entry is not None and entry.get("backend_alive") is not False
+
+    def busy(self) -> bool:
+        """這個行程正在對這台後端載入（`ensure_loaded`）或重開（自癒）模型。只看行程內的狀態、不打網路：
+        換模型要等它做完再動格子，不然會在模型載到一半時卸載入。"""
+        with _LOCK:
+            healing = any(key[0] == self._host for key in _HEALING)
+            loading = any(key[0] == self._host and lock.locked() for key, lock in _LOAD_LOCKS.items())
+        return healing or loading
 
     def replaced_since_give_up(self) -> list[str]:
         """放棄中的模型裡，行程已經換掉的（群主重啟了 Lemonade、手動重載，或模型被卸載了）。回報一次就以現在的行程為準，

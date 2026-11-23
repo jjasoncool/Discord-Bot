@@ -41,7 +41,7 @@ from llm.preprocess.vision_image import (
     is_vision_image,
     remote_image,
 )
-from services.llm_service import LLMService
+from services.llm_service import LLMService, model_swap_in_progress
 from sys_settings import switches
 from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
@@ -727,6 +727,9 @@ class LLMCommands(commands.Cog):
         elif pending:
             pending_list = "\n".join(f"  • {q}" for q in pending)
             queue_msg = f"🧾 已加入 AI 排隊（前面 {len(pending)} 則）"
+        elif model_swap_in_progress():
+            # 前面沒人排、AI 卻在換模型（審核，一輪約一分鐘）：講清楚在等什麼，不然停在「思考中」看起來像卡住
+            queue_msg = "⏳ 已加入 AI 排隊（前面 0 則）；AI 正在處理另一件事，大約一分鐘後輪到你"
         else:
             queue_msg = "🧾 已加入 AI 排隊（前面 0 則），馬上處理..."
         await safe_send_interaction_message(interaction, queue_msg, ephemeral=True)

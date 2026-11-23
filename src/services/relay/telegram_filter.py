@@ -303,7 +303,7 @@ def _passed(reason: str, started: float, images: int = 0, answer: str = "", *, r
 
 
 async def _wait_for_imagegen(trace_id: str) -> None:
-    """產圖佔著 GPU 時等它做完：這時叫模型會把 LLM 載回去搶 VRAM（載入在排 GPU 之前）。"""
+    """產圖佔著 GPU 時先在這裡等它做完再判，記一行 log：產圖一次佔幾十分鐘，看得出這則為什麼慢。"""
     if gpu_gate.imagegen_busy():
         logger.info("Telegram 過濾：產圖中，等它做完再判（%s）", trace_id)
     while gpu_gate.imagegen_busy():

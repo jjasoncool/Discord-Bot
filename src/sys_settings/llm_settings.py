@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal, Tuple
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sys_settings.paths import LOGS_DIR, SYS_SETTINGS_DIR, prompt_file
@@ -221,10 +221,16 @@ class BackendProfile(BaseModel):
       key 是 model id，value 是 Lemonade `recipe_options` dict（如
       `{"ctx_size": 12288}`）。Ollama / vLLM 在這個欄位就空著（Ollama 的 OpenAI 相容端點收不到上下文長度，
       要在 Modelfile 設；vLLM 是 server 啟動參數）。
+
+    `swap_in_models`：不常駐、要用時才換進來的模型（例：印象審核的小模型）。後端同時能載的對話模型格子
+      都被主模型與讀字模型佔著、顯示卡也放不下第三顆時，這幾顆的請求由 `LLMService` 拿著顯示卡閘門
+      卸掉主模型、載入它、送完、卸掉、載回主模型（同一段時間排隊的請求共用一次換入）。只有能載入與卸載的
+      後端做得到，其他後端照一般請求送。不可放主模型、讀字模型（bot 不叫後端載入讀字模型）。
     """
 
     extra_body: dict[str, Any] = Field(default_factory=dict)
     model_load_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    swap_in_models: list[str] = Field(default_factory=list)
 
 
 class LLMRuntimeConfig(BaseModel):
@@ -250,6 +256,16 @@ class LLMRuntimeConfig(BaseModel):
     think: bool = True
     #: 思考強度；None＝不送，用模型模板的預設。插話另有開關 ambient_reasoning_effort 可以只改插話
     reasoning_effort: ReasoningEffort | None = None
+
+    @model_validator(mode="after")
+    def _swap_in_models_are_extra(self) -> "LLMRuntimeConfig":
+        """換入清單裡出現主模型（換出去又換進來）或讀字模型（bot 不叫後端載入它）就是寫錯：整份不採用、沿用上次讀到的。"""
+        forbidden = {name.strip() for name in (self.model, self.ocr_model or "") if name and name.strip()}
+        for backend, profile in self.backends.items():
+            wrong = sorted(forbidden.intersection(name.strip() for name in profile.swap_in_models))
+            if wrong:
+                raise ValueError(f"backends.{backend}.swap_in_models 不可放主模型或讀字模型：{wrong}")
+        return self
 
 
 class AskAICommandSettings(BaseSettings):
@@ -634,6 +650,27 @@ class AmbientChatSettings(BaseSettings):
         dotenv_settings: Any,
         file_secret_settings: Any,
     ) -> Tuple[Any, ...]:
+        """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
+        return (init_settings,)
+
+
+class ModelSwapSettings(BaseSettings):
+    """換模型（設定檔 `backends.<後端>.swap_in_models`，`LLMService` 拿著閘門卸主模型、載入、送完、載回）的細項。只吃 class 預設值，
+    改了要重啟。實測數字記在交接檔讀圖區塊 askai-image-read 換模型那段。"""
+
+    #: 一輪換進來最多連續送幾個請求，就先換回主模型、放閘門：排在後面的 /askai、插話不能一直等；剩下的下一輪再換
+    batch_limit: int = 8
+    #: 換入出事後暫停幾秒不再換：每次換都要載入，載入失敗可能讓後端清空全部模型，出事就停手、通知群主
+    pause_seconds: float = 3600.0
+    #: 卸載、載入各等多久（秒）：載入是冷啟動，留實測的好幾倍；等太短是 bot 先放棄、後端照樣在載，收尾更難收
+    unload_timeout_seconds: float = 60.0
+    load_timeout_seconds: float = 180.0
+
+    model_config = SettingsConfigDict(extra="ignore", frozen=True)
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls: type[BaseSettings], init_settings: Any, env_settings: Any,
+                                   dotenv_settings: Any, file_secret_settings: Any) -> Tuple[Any, ...]:
         """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
         return (init_settings,)
 

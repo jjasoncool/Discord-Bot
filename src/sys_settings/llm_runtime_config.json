@@ -44,7 +44,10 @@
           "ctx_size": 4096,
           "llamacpp_args": "-sm none -mg 0 -ub 1024 -b 1024"
         }
-      }
+      },
+      "swap_in_models": [
+        "user.Qwen2.5-7B-Instruct-GGUF-Q4_K_M"
+      ]
     },
     "vllm": {
       "extra_body": {}
