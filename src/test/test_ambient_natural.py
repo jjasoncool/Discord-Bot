@@ -40,10 +40,12 @@ from llm.storage import ai_interactions_store
 from llm.ambient.ambient_reply import _is_silence, _parse_line_choice, _passes_content_gate
 from llm.preprocess import chat_line
 from llm.preprocess.chat_line import (
+    continue_thread_lines,
     fetch_recent_lines,
     format_chat_line,
     image_marker,
     mentions_to_names,
+    reply_suffix,
     resolve_user_mentions,
     semantic_message_text,
 )
@@ -131,6 +133,31 @@ class LineNumberingTests(unittest.TestCase):
         reply.reference.resolved = earlier
         lines, _ = _fetch([reply], self_id=9999)
         self.assertTrue(lines[0].endswith(" ↩(較早：琇紫#9999(你自己))"), lines[0])
+
+    def test_lines_continued_after_the_window_keep_counting_and_point_back(self):
+        """排隊時補抓的訊息接在聊天紀錄後面：編號從下一號起、回前面的照樣寫 ↩#M、她自己的標 (你自己)。"""
+        tmap = {}
+        _fetch([_msg("原句", mid=1), _msg("觸發", mid=2)], thread_map=tmap)
+        mine = _msg("我剛說的", mid=3, author_name="琇紫", author_id=9999, bot=True, ref_id=1)
+        other = _msg("後來的話", mid=4)
+        lines = continue_thread_lines([mine, other], tz=TZ8, thread_map=tmap, self_id=9999)
+        self.assertEqual(2, len(lines))
+        self.assertTrue(lines[0].startswith("#3 "), lines[0])
+        self.assertIn("琇紫#9999(你自己)", lines[0])
+        self.assertTrue(lines[0].endswith(" ↩#1"), lines[0])
+        self.assertTrue(lines[1].startswith("#4 "), lines[1])
+        self.assertEqual({3: 3, 4: 4}, {no: tmap[no].id for no in (3, 4)})
+
+    def test_reply_suffix_for_a_line_built_by_the_caller(self):
+        """插話自己組觸發那一行：回覆標記跟其他行一樣（視窗裡寫 ↩#M、視窗外寫是誰、不是回覆就沒有）。"""
+        tmap = {}
+        _fetch([_msg("原句", mid=1)], thread_map=tmap)
+        self.assertEqual(" ↩#1", reply_suffix(_msg("回你", mid=5, ref_id=1), tmap))
+        far = _msg("這是你的嗎", mid=6, ref_id=999)
+        far.reference.resolved = _msg("", mid=999, author_name="阿明", author_id=111122223333444455,
+                                      attachments=("a.png",))
+        self.assertEqual(" ↩(較早：阿明#4455 的圖)", reply_suffix(far, tmap))
+        self.assertEqual("", reply_suffix(_msg("沒回誰", mid=7), tmap))
 
     def test_empty_message_skipped_and_does_not_consume_number(self):
         # 中間那則沒文字也沒人回覆它 → 整則跳過，編號不留洞

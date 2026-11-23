@@ -11,6 +11,8 @@
 - `semantic_message_text(msg)`：發話者自己的內容（文字、表情、@、貼圖），不含預覽與標記。
 - `name_with_anchor(author)`、`resolve_user_mentions(text, msg)`（手上只有字串時用 `mentions_to_names(text, guild)`）、
   `image_marker(msg)`。
+- `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
+  聊天紀錄後面再編幾則。
 - `is_link_repost(msg)`、`repost_note(target)`：bot 的自動轉貼與它的標記。
 - `link_previews(msg, skip_tweets=)`、`preview_images(msg, …)`：Discord 抓到的連結預覽文字與預覽上的圖。
 
@@ -313,8 +315,42 @@ def _earlier_reply_suffix(msg, self_id: int | None) -> str:
     return f" ↩(較早：{who}{' 的圖' if image_marker(target) else ''})"
 
 
+def _ref_id(msg) -> Optional[int]:
+    ref = getattr(msg, "reference", None)
+    return getattr(ref, "message_id", None) if ref is not None else None
+
+
+def reply_suffix(msg, thread_map: dict, self_id: int | None = None) -> str:
+    """這則是回覆時接在行尾的標記：被回的那則有編號寫 ` ↩#M`，沒有（視窗外）寫 ` ↩(較早：誰)`，不是回覆回空字串。
+
+    `thread_map` 是 `{編號: 訊息}`（`fetch_recent_lines(thread_map=)` 填好的那份）。給呼叫端自己組的那一行用
+    （插話把觸發的那則另外接在聊天紀錄最後），標法和其他行一樣。"""
+    rid = _ref_id(msg)
+    if rid is None:
+        return ""
+    numbers = {m.id: no for no, m in thread_map.items()}
+    return f" ↩#{numbers[rid]}" if rid in numbers else _earlier_reply_suffix(msg, self_id)
+
+
+def continue_thread_lines(
+    msgs: list, *, tz: tzinfo, thread_map: dict, self_id: int | None = None, max_len: int | None = None,
+    pointers: Optional[dict] = None,
+) -> list[str]:
+    """接在已經編好號的聊天紀錄後面的幾則（時序舊→新）：編號從 `thread_map` 最大號的下一號起，回覆前面的行照樣寫
+    ` ↩#M`，新編的號也登記進 `thread_map`。插話排隊時補抓觸發那則之後的訊息用。
+
+    `pointers`：{訊息 id: 標記} 給不在編號裡、但 prompt 別處有的那幾則（被點名時要回的那則在 <latest_user_message>），
+    回覆它們寫 ` ↩標記`，不寫成「較早」。"""
+    start = (max(thread_map) if thread_map else 0) + 1
+    known = {m.id: no for no, m in thread_map.items()}
+    lines, no_to_msg = _thread_render(msgs, tz, max_len, self_id, start=start, known=known, pointers=pointers)
+    thread_map.update(no_to_msg)
+    return lines
+
+
 def _thread_render(
     msgs: list, tz: tzinfo, max_len: int | None, self_id: int | None, notes: Optional[dict] = None,
+    *, start: int = 1, known: Optional[dict] = None, pointers: Optional[dict] = None,
 ) -> tuple[list[str], dict]:
     """把時序訊息渲染成帶編號的行；回 (行, {編號: 訊息})。
 
@@ -327,12 +363,10 @@ def _thread_render(
     - 純圖訊息成行顯示 `(圖)`：圖是另外送給模型的，聊天紀錄裡沒有這一行，模型就不知道那段時間有人貼過圖，
       也對不出手上的圖是誰貼的。其他沒有文字的訊息（純附件等）照舊跳過、不佔編號，被回覆過的才成行（才指得到）。
     回覆只會指向更早的訊息 → 目標必在其回覆者之前出現，編號無前向引用問題。
+    `start`／`known`：接在別處已經編好號的行後面（`continue_thread_lines`）——編號從 `start` 起，`known` 是前面那些
+    {訊息 id: 編號}，回覆它們的照樣寫 ` ↩#M`。
     """
     in_window = {m.id for m in msgs}
-
-    def _ref_id(m):
-        ref = getattr(m, "reference", None)
-        return getattr(ref, "message_id", None) if ref is not None else None
 
     referenced = {rid for m in msgs if (rid := _ref_id(m)) is not None and rid in in_window}
 
@@ -340,7 +374,8 @@ def _thread_render(
     texts = {m.id: semantic_message_text(m) for m in msgs}
     # 先決定哪些會成行，再依序編號 → 編號連續、不因跳過的空訊息而跳號
     rendered = [m for m in msgs if texts[m.id] or m.id in referenced or image_marker(m)]
-    thread_no = {m.id: i + 1 for i, m in enumerate(rendered)}
+    new_no = {m.id: start + i for i, m in enumerate(rendered)}
+    thread_no = {**(known or {}), **new_no}
 
     lines: list[str] = []
     for m in rendered:
@@ -350,7 +385,12 @@ def _thread_render(
         if is_link_repost(m):
             target = f"#{thread_no[rid]}" if rid is not None and rid in thread_no else None
         elif rid is not None:
-            suffix = f" ↩#{thread_no[rid]}" if rid in thread_no else _earlier_reply_suffix(m, self_id)
+            if rid in thread_no:
+                suffix = f" ↩#{thread_no[rid]}"
+            elif rid in (pointers or {}):
+                suffix = f" ↩{pointers[rid]}"
+            else:
+                suffix = _earlier_reply_suffix(m, self_id)
         lines.append(
             format_chat_line(
                 m, tz, time_only=True, max_len=max_len, compact=False, self_id=self_id,
