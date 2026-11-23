@@ -35,7 +35,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm.ambient import ambient_hooks, ambient_reply
-from llm.ambient.ambient_hooks import _structural_features, _text_features
+from llm.ambient.ambient_hooks import _structural_features, _text_features, describe_signals
 from llm.storage import ai_interactions_store
 from llm.ambient.ambient_reply import _is_silence, _parse_line_choice, _passes_content_gate
 from llm.preprocess import chat_line
@@ -534,6 +534,44 @@ class StructuralHookTests(unittest.TestCase):
         feats, veto = _structural_features(msgs, self._now(120))
         self.assertIsNone(veto)
         self.assertEqual(1.0, feats["dangling_question"])
+
+    def test_question_put_to_someone_is_not_dangling(self):
+        """用回覆功能問某個人、或句子裡 @ 了群友：那是在等那個人回，她接下去等於替別人回答。"""
+        to_someone = _msg("這是你的嗎？", mid=2, author_id=2, created=self._at(10), ref_id=1)
+        at_someone = _msg("<@1> 你那張哪來的？", mid=3, author_id=2, created=self._at(10))
+        at_someone.mentions = [SimpleNamespace(id=1, bot=False)]
+        for question in (to_someone, at_someone):
+            with self.subTest(question.content):
+                msgs = [_msg("貼一張圖", mid=1, author_id=1, created=self._at(0)), question]
+                feats, _veto = _structural_features(msgs, self._now(120))
+                self.assertEqual(0.0, feats["dangling_question"])
+
+    def test_question_replying_to_a_bot_message_still_counts(self):
+        """回 bot 的自動轉貼問「這是誰」是在問全場，不是在問某個群友。"""
+        repost = _msg("（轉貼的影片連結）", mid=1, author_id=9, bot=True, created=self._at(0))
+        question = _msg("這是哪個角色？", mid=2, author_id=2, created=self._at(10), ref_id=1)
+        question.reference.resolved = repost
+        feats, _veto = _structural_features([question], self._now(120))
+        self.assertEqual(1.0, feats["dangling_question"])
+
+    def test_question_replying_to_your_own_message_still_counts(self):
+        """回覆自己剛貼的圖問「有人知道這是哪嗎」是在問全場。"""
+        mine = _msg("(貼一張圖)", mid=1, author_id=2, created=self._at(0))
+        question = _msg("有人知道這是哪嗎？", mid=2, author_id=2, created=self._at(10), ref_id=1)
+        question.reference.resolved = mine
+        feats, _veto = _structural_features([mine, question], self._now(120))
+        self.assertEqual(1.0, feats["dangling_question"])
+
+    def test_question_that_only_mentions_the_bot_still_counts(self):
+        question = _msg("<@9> 有人知道這副本幾人嗎？", mid=2, author_id=2, created=self._at(10))
+        question.mentions = [SimpleNamespace(id=9, bot=True)]
+        feats, _veto = _structural_features([question], self._now(120))
+        self.assertEqual(1.0, feats["dangling_question"])
+
+    def test_dangling_question_is_described_as_open_to_everyone(self):
+        obs = {}
+        _structural_features([_msg("這副本要幾人？", mid=1, author_id=2, created=self._at(0))], self._now(120), obs)
+        self.assertIn("沒有指名問誰", describe_signals(obs)[0])
 
     def test_answered_question_is_not_dangling(self):
         msgs = [

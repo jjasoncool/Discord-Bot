@@ -5,7 +5,7 @@
 
     結構演算法（主，零 I/O）→ 少量 regex → k-NN 檢索（軟，一次 embedding）
 
-**結構優於關鍵詞**：只看 `author_id` / `created_at` / `reference`，不理解內容——不會誤判語言、
+**結構優於關鍵詞**：只看 `author_id` / `created_at` / `reference` / `mentions`，不理解內容——不會誤判語言、
 規則數量不會膨脹，而且「人為什麼插話」本來就是時機問題多過內容問題。regex 只用在
 「這則是不是問句」這種很窄的判定上，不拿來判「有沒有梗」。
 
@@ -54,6 +54,19 @@ def _is_question(text: str) -> bool:
     if t.endswith("?") or t.endswith("？"):
         return True
     return any(w in t for w in _QUESTION_WORDS)
+
+
+def _asks_someone(msg) -> bool:
+    """這句是不是指名問某個群友：用回覆功能回了群友的某一則，或句子裡 @ 了 bot 以外的人。
+
+    回的是 bot 的訊息、或他自己的訊息不算（回她的話走被點名那條路；回自動轉貼的影片連結問「這是誰」、回自己剛貼的圖
+    問「有人知道這是哪嗎」都是在問全場）。回的那則 Discord 沒一起附上、看不出是誰的：當成問群友，寧可少叫醒她一次。"""
+    ref = getattr(msg, "reference", None)
+    if ref is not None:
+        author = getattr(getattr(ref, "resolved", None), "author", None)
+        if author is None or (not getattr(author, "bot", False) and author.id != msg.author.id):
+            return True
+    return any(not getattr(u, "bot", False) for u in (getattr(msg, "mentions", None) or []))
 
 
 def _sigmoid(x: float) -> float:
@@ -150,9 +163,13 @@ def _structural_features(
             )]
 
     # ── 懸空問句：最近 10 則裡有人問了問題，之後沒有別人回，且已過靜默期 ──
+    # 指名問某個人的不算（用回覆功能回某一則，或句子裡 @ 了群友）：那是在等那個人回，不是丟給全場的問題，
+    # 她接下去等於替別人回答。
     for m in reversed(recent[-10:]):
         if not _is_question(getattr(m, "content", "") or ""):
             continue
+        if _asks_someone(m):
+            break  # 最近那個問句是問別人的：這一項不成立（不再往前找更早的問句）
         answered = any(
             x.author.id != m.author.id and _ts(x) > _ts(m) for x in recent
         )
@@ -217,7 +234,7 @@ def describe_signals(obs: dict) -> list[str]:
     if "question" in obs:
         author, ago = obs["question"]
         lines.append(
-            f"・{name_with_anchor(author)} 問了一句（{_ago(ago)}），到現在沒有人回應。"
+            f"・{name_with_anchor(author)} 問了一句（{_ago(ago)}），沒有指名問誰，到現在沒有人回應。"
         )
     if "monologue" in obs:
         author, streak, ago = obs["monologue"]
