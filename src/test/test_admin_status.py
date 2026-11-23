@@ -522,33 +522,77 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("2 個工具", admin_status.intel_status(self.bot).text)
 
     async def test_image_reading_status_and_retest(self):
-        loaded = {"value": False}
-        resumed = []
-
-        async def model_loaded(model):
-            return loaded["value"]
-
         configured = {"model": None}
-        cog = SimpleNamespace(llm_service=SimpleNamespace(resolve_ocr_model=lambda: configured["model"], model_loaded=model_loaded),
-                              image_reader=lambda: SimpleNamespace(resume_ocr=lambda: resumed.append(1)))
-        self.bot.get_cog = lambda name: cog if name == "LLMCommands" else None
-        with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="off")):
-            self.assertEqual(admin_status.image_read_status(self.bot).level, "ok")
-        with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="on")):
-            self.assertEqual(admin_status.image_read_status(self.bot).level, "watch", "沒設定讀字模型：主模型代讀")
-            self.assertFalse((await admin_status.image_read_retest(self.bot, "ocr")).ok)
-            configured["model"] = "讀字模型"
-            self.assertEqual(admin_status.image_read_status(self.bot).level, "ok")
-            result = await admin_status.image_read_retest(self.bot, "ocr")
-            self.assertFalse(result.ok)
-            self.assertIn("沒有載入", result.text)
-            self.assertEqual(resumed, [])
-            loaded["value"] = True
-            self.assertTrue((await admin_status.image_read_retest(self.bot, "ocr")).ok)
-            self.assertEqual(resumed, [1], "重測確認好了就取消讀字模型的停用")
-            loaded["value"] = None
-            self.assertTrue((await admin_status.image_read_retest(self.bot, "ocr")).ok, "後端說不出來：先照設定用")
+        paused = {"seconds": 0.0}
+        probes = []
+        verdict = {"value": RetestResult(True, "讀字模型 讀字模型 讀了一張小圖（1.0 秒）")}
 
+        async def probe_ocr():
+            probes.append(1)
+            return verdict["value"]
+
+        reader = SimpleNamespace(ocr_paused_seconds=lambda: paused["seconds"], probe_ocr=probe_ocr)
+        cog = SimpleNamespace(llm_service=SimpleNamespace(resolve_ocr_model=lambda: configured["model"]),
+                              image_reader=lambda: reader, image_reader_if_built=lambda: reader)
+        self.bot.get_cog = lambda name: cog if name == "LLMCommands" else None
+
+        def modes(image, intel="on"):
+            return mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(
+                askai_image_read_mode=image, askai_intel_search_mode=intel))
+
+        resolved = []
+        with mock.patch.object(admin_status.owner_alerts, "resolve", lambda kind, key: resolved.append((kind, key))):
+            with modes("off"):
+                self.assertEqual(admin_status.image_read_status(self.bot).level, "ok")
+                self.assertEqual(resolved, [], "狀態函式只讀現況，不動警報")
+                for key in ("*", "ocr", "store"):
+                    result = await admin_status.image_read_retest(self.bot, key)
+                    self.assertTrue(result.ok)
+                self.assertEqual(probes, [], "開關關著不探測、不建元件")
+            self.assertEqual(sorted(set(resolved)), [("image_read", "ocr"), ("image_read", "store")], "重測時解除讀圖的警報")
+            with modes("on", intel="off"):
+                status = admin_status.image_read_status(self.bot)
+                self.assertEqual(status.level, "watch")
+                self.assertIn("情報搜尋關著", status.text)
+            with modes("on"):
+                self.assertEqual(admin_status.image_read_status(self.bot).level, "watch", "沒設定讀字模型：主模型代讀")
+                configured["model"] = "讀字模型"
+                self.assertEqual(admin_status.image_read_status(self.bot).level, "ok")
+                paused["seconds"] = 1500
+                status = admin_status.image_read_status(self.bot)
+                self.assertEqual(status.level, "watch")
+                self.assertIn("25 分鐘", status.text)
+                result = await admin_status.image_read_retest(self.bot, "*")
+                self.assertTrue(result.ok)
+                self.assertEqual(probes, [1], "重測交給讀圖核心真的讀一張小圖")
+                verdict["value"] = RetestResult(False, "顯示卡被別的工作佔著，這次沒測到", untested=True)
+                result = await admin_status.image_read_retest(self.bot, "ocr")
+                self.assertEqual((result.ok, result.untested), (False, True), "沒測到照實帶出去，不能寫成還是壞")
+                self.bot.get_cog = lambda name: None
+                status = admin_status.image_read_status(self.bot)
+                self.assertEqual(status.level, "watch")
+                self.assertIn("LLMCommands 沒有載入", status.text)
+                self.assertFalse((await admin_status.image_read_retest(self.bot, "ocr")).ok)
+
+    async def test_image_store_retest_really_tries_to_write(self):
+        self.bot.get_cog = lambda name: SimpleNamespace() if name == "LLMCommands" else None
+        checks = []
+
+        class Store:
+            def check_writable(self):
+                checks.append(1)
+
+            def get_many(self, urls):
+                raise AssertionError("只讀一次不算存放好了")
+
+        with mock.patch.object(admin_status, "ImageTextStore", Store), \
+                mock.patch.object(admin_status.owner_alerts, "resolve", lambda kind, key: None):
+            with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="off")):
+                self.assertTrue((await admin_status.image_read_retest(self.bot, "store")).ok)
+            self.assertEqual(checks, [], "開關關著不為了重測去建表")
+            with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="on")):
+                self.assertTrue((await admin_status.image_read_retest(self.bot, "store")).ok)
+            self.assertEqual(checks, [1])
 
 if __name__ == "__main__":
     unittest.main()

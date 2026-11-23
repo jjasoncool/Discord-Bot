@@ -49,6 +49,7 @@ from llm.retrievers.images import reader as image_reader
 from llm.retrievers.intel import prepare_intel_session
 from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
+from llm.storage.image_text_store import ImageTextStore
 from services import notify_server
 from services.events import event_scheduler
 from services.relay.base_monitor import SCRAPER_API_URL
@@ -439,35 +440,44 @@ def _askai_cog(bot):
 
 
 def image_read_status(bot) -> Status:
-    """只看開關與設定（不打網路）；讀字模型沒載入、出過錯的警報由讀圖那邊發，面板會自動標黃。"""
+    """只讀現況（開關、設定、讀圖核心手上的停用時間），不打網路、不動警報；讀字模型不在、出過錯、存放出錯的警報由讀圖那邊發，
+    面板會自動標色。開關關掉之後留著的警報，在重測或下一次 /askai 時解除。"""
     if switches.current().askai_image_read_mode == "off":
         return Status("ok", "開關 off：/askai 不讀文章裡的圖")
+    if switches.current().askai_intel_search_mode != "on":
+        return Status("watch", "情報搜尋關著（askai_intel_search_mode）：讀圖用不到，圖來自情報工具讀的文章")
     cog = _askai_cog(bot)
-    model = cog.llm_service.resolve_ocr_model() if cog is not None else None
+    if cog is None:
+        return Status("watch", "找不到 /askai 的元件（LLMCommands 沒有載入），不會讀圖；請看 log")
+    model = cog.llm_service.resolve_ocr_model()
     if not model:
         return Status("watch", "沒有設定讀字模型（llm_runtime_config.json 的 ocr_model）：讀圖由主模型代讀，比較慢、一次只讀兩張")
+    reader = cog.image_reader_if_built()
+    paused = reader.ocr_paused_seconds() if reader is not None else 0.0
+    if paused > 0:
+        return Status("watch", f"讀字模型 {model} 出錯停用中，還有約 {max(1, round(paused / 60))} 分鐘；"
+                               "這段時間由主模型讀（按重測可以提早恢復）")
     return Status("ok", f"讀字模型 {model}；載入與否看重測")
 
 
 async def image_read_retest(bot, key: str) -> RetestResult:
+    """開關關著：解除讀圖的警報、不探測（不為了關著的功能建元件、拿顯示卡、建表）。開著時存放那一項真的試寫一次
+    （交易不提交），讀字模型那一項交給讀圖核心真的讀一張小圖（不重試、不自癒）。"""
+    if switches.current().askai_image_read_mode != "on":
+        for alert_key in ("ocr", "store"):
+            owner_alerts.resolve(image_reader.ALERT_KIND, alert_key)
+        return RetestResult(True, "開關 off：/askai 不讀文章裡的圖，不用測")
     cog = _askai_cog(bot)
     if cog is None:
-        return RetestResult(False, "找不到 /askai 的元件")
-    model = cog.llm_service.resolve_ocr_model()
-    if not model:
-        return RetestResult(False, "沒有設定讀字模型（llm_runtime_config.json 的 ocr_model）")
+        return RetestResult(False, "找不到 /askai 的元件（LLMCommands 沒有載入）")
     try:
-        loaded = await cog.llm_service.model_loaded(model)
+        if key == "store":
+            await asyncio.to_thread(ImageTextStore().check_writable)
+            owner_alerts.resolve(image_reader.ALERT_KIND, "store")
+            return RetestResult(True, "讀圖的存放讀寫得到")
+        return await cog.image_reader().probe_ocr()
     except Exception as exc:  # 邊界：面板的一次探測
-        return RetestResult(False, f"查不到讀字模型的狀態：{type(exc).__name__}: {exc}"[:160])
-    if loaded is False:
-        return RetestResult(False, f"讀字模型 {model} 沒有載入：請在後端的介面載入（bot 不會自己載入它）")
-    reader = cog.image_reader()
-    if reader is not None:
-        reader.resume_ocr()
-    if loaded is None:
-        return RetestResult(True, f"後端說不出 {model} 有沒有載入，先照設定用；出錯會再通知")
-    return RetestResult(True, f"讀字模型 {model} 已載入")
+        return RetestResult(False, f"{type(exc).__name__}: {exc}"[:160])
 
 
 # ---------- ⑩ 設定 ----------
