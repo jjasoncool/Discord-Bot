@@ -6,22 +6,36 @@
 
 介面：
 - `ImageReader(llm, settings)`。
-- `await reader.available_ocr()`：現在能用的讀字模型名稱；沒設定、沒載入、剛出過錯都回 None。`resume_ocr()`：取消出錯後的停用。
-  `ocr_paused()`：讀字模型是不是剛出錯、停用中（同一題讀到一半停用時，上層照沒有讀字模型處理）。
+- `await reader.available_ocr()`：現在能用的讀字模型名稱；沒設定、沒載入、查不到載入狀態、剛出過錯都回 None。
+  `await reader.ocr_still_loaded(model)`：讀每一張之前再問一次（一題讀好幾張的途中可能被卸掉）。
+  `resume_ocr()`：取消出錯後的停用。`ocr_paused()`／`ocr_paused_seconds()`：讀字模型是不是剛出錯、停用中、還剩幾秒
+  （同一題讀到一半停用時，上層照沒有讀字模型處理）。
+- `await reader.probe_ocr()` → `RetestResult`：群主按重測時真的讓讀字模型讀一張很小的圖（查不到狀態、等不到閘門是
+  `untested`）。
 - `await reader.read(data, ocr_model=, trace=)` → `ImageReading`（文字、用什麼讀的、狀態、細節）。狀態 `unreadable`
   （`NOT_IMAGE` 不是圖、`BROKEN` 圖檔不完整）是下載到的東西有問題，呼叫端當成這次沒抓到，不要存成讀過。
+  這張圖本身讓模型讀不了（讀字模型回 4xx、寫到長度上限卻一個字都沒有、讀字模型出錯而這張的時間也到了）丟
+  `ImageReadError`：呼叫端記成這張的暫時失敗，不是讀字模型壞了。
 - `await reader.organize(raw, data, trace=)`：主模型對照縮圖把讀出來的字分段；做不到回 None（「看原圖分段」用）。
 - `read_method(engine, model)`：一次讀圖的「讀法」標籤（引擎、模型、`READ_VERSION`），存放用它判斷存好的字要不要重讀。
 - `ALERT_KIND`：讀字模型不能用時通知群主用的種類。
 
 規則：
 - 呼叫端不要拿著顯示卡閘門叫這裡：每次叫模型由 `chat_raw` 自己排隊，拿著再叫會卡死。
-- 讀字模型只查「是不是已經載入」，不叫後端去載入它；請求出錯也不讓後端重開它（`self_heal=False`）。
-- 讀字模型出錯一次就停用一段時間（`ocr_retry_seconds`），這段時間都由主模型讀，不重試；呼叫端交進來的
-  `ocr_model` 在停用期間也不用（同一篇文章讀到一半出錯，後面幾張直接由主模型讀）。整個後端連不上
-  （`is_disconnected`）不算讀字模型壞了：不停用、不通知，照原錯誤往外丟（主模型一樣連不上）。
+- 讀字模型只查「是不是已經載入」，不叫後端去載入它；請求出錯也不讓後端重開它（`self_heal=False`）。後端說不出
+  它有沒有載入（查不到狀態）也當成不在：讀字請求送到沒載入的模型，Lemonade 會自己去載入它。
+- 讀字模型不在時只在第一次發現時私訊群主（之後只是面板上的黃燈），載回來時再說一聲。「通知過了」看警報還在不在：
+  警報被解除（開關關掉、重測）之後再發現不在，重新登記、私訊一次。
+- 讀字模型出錯（5xx、等回應逾時、行程卡死）就停用一段時間（`ocr_retry_seconds`），這段時間都由主模型讀，不重試；
+  呼叫端交進來的 `ocr_model` 在停用期間也不用（同一篇文章讀到一半出錯，後面幾張直接由主模型讀）。整個後端連不上
+  （`is_disconnected`）不算讀字模型壞了：不停用、不通知，照原錯誤往外丟（主模型一樣連不上）。回 4xx 是這張圖的
+  請求有問題（太大、格式），不算讀字模型壞了：不停用、不通知，丟 `ImageReadError`。寫到長度上限卻一個字都沒有
+  （後端丟 `kind="length"`）也一樣，照「分兩塊重讀、還是沒字就算這張的問題」處理。
 - 主模型也出錯（後端連不上、逾時）照樣往外丟，由上層決定停手還是記在這張圖上。
-- 一張圖最多讀 `image_max_seconds` 秒：時間到了停在那一塊，讀到的照回、標「只讀了前面一部分」。
+- 一張圖最多讀 `image_max_seconds` 秒：時間到了停在那一塊，讀到的照回、標「只讀了前面一部分」與 `incomplete`
+  （上層下次有讀字模型時整張重讀）。讀字模型讀到一半出錯時也一樣：前面讀到的塊照回、標 `incomplete`，不丟掉讀到的
+  再請主模型從頭讀；一塊都還沒讀到才換主模型讀，時間也到了就丟 `ImageReadError`。
+- 有一塊寫到長度上限（讀字模型分兩塊重讀後仍是，或主模型自己讀時）在細節標 `cut_short`：上層告訴模型這張少了一段。
 
 例外與決策：
 - 讀字模型讀完就回，預設不再請主模型對照縮圖分段（設定 `organize`）：讀字模型只照位置吐字、不分區塊，分段能補上
@@ -30,6 +44,8 @@
 - 不讓 bot 自己載入讀字模型：這版後端載入失敗會把所有模型都卸掉，由群主在後端的介面載入比較安全。自癒的重開
   （先卸載再載入）也是載入，所以讀字模型的請求不自癒：壞了就停用、改由主模型讀、通知群主。
 - 讀字模型一塊寫到長度上限、而這張圖只有一塊：改分成上下兩塊（倍率不變）重讀一次。它的上下文不長，影像本身就佔掉大半。
+- 重測用一張很小的白圖真的請讀字模型讀一次（拿閘門、等有上限、不重試、不自癒，`LLMService.probe_as_is`）：只看
+  health 列著它不夠，後端裝置掉了時 health 照樣列著；不能用 `LLMService.probe`，它會照一般路徑叫後端重開那顆模型。
 - 一個畫面大小的圖給讀字模型時放大再分格（`image_slices`），給主模型自己看時不放大：主模型讀一格要好幾十秒，
   放大後格數變成好幾倍，一張圖就要好幾分鐘。
 - 有開分段時，主模型整理失敗就回讀字模型的原文（沒分段也比沒有好）；整理用的縮圖做不出來時也一樣。
@@ -54,7 +70,10 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
+from io import BytesIO
 from typing import Any, Callable, Optional
+
+from PIL import Image
 
 from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError, backend_message, is_disconnected
 from llm.preprocess.image_slices import (
@@ -64,6 +83,7 @@ from llm.preprocess.vision_image import DOWNLOAD_FORMATS, fit_for_vision
 from services.llm_service import TRUNCATED_NOTE, LLMService
 from sys_settings.llm_settings import AskAIImageReadSettings
 from utils import hot_files, owner_alerts
+from utils.owner_alerts import RetestResult
 from utils.chinese_text import traditional_glyphs
 
 logger = logging.getLogger(__name__)
@@ -109,8 +129,16 @@ def read_method(engine: str, model: str) -> str:
     return f"{engine}:{model}:v{READ_VERSION}"
 
 
+class ImageReadError(Exception):
+    """這張圖本身讓模型讀不了（不是模型壞了）：呼叫端記成這張的暫時失敗、其他張照讀。"""
+
+
 class _OcrFailed(Exception):
-    """讀字模型那一步出錯（和主模型整理出錯分開：後者不算讀字模型壞了）。"""
+    """讀字模型那一步出錯（和主模型整理出錯分開：後者不算讀字模型壞了）；`texts` 是出錯前已經讀到的那幾塊。"""
+
+    def __init__(self, message: str, texts: Optional[list[str]] = None) -> None:
+        super().__init__(message)
+        self.texts = list(texts or [])
 
 
 class ImageReader:
@@ -121,6 +149,8 @@ class ImageReader:
         self._clock = clock
         #: 讀字模型出過錯，這個時刻之前不再用它
         self._ocr_down_until = 0.0
+        #: 上次問的時候讀字模型不在（沒載入、查不到）：只在變成不在的那一次私訊群主，載回來時再說一聲
+        self._ocr_absent = False
 
     # ---------- 讀字模型能不能用 ----------
 
@@ -128,15 +158,35 @@ class ImageReader:
         model = self._llm.resolve_ocr_model()
         if not model or self._clock() < self._ocr_down_until:
             return None
+        return model if await self.ocr_still_loaded(model) else None
+
+    async def ocr_still_loaded(self, model: str) -> bool:
+        """後端說這顆讀字模型現在載入著。說沒有、或查不到狀態都算不在：第一次發現時私訊群主，之後只留著警報（面板黃燈）；
+        不在之後又載回來時說一聲。"""
         loaded = await self._llm.model_loaded(model)
-        if loaded is False:
-            if owner_alerts.emit(ALERT_KIND, "ocr", f"讀字模型 {model} 沒有載入，讀圖改由主模型自己看（比較慢、小字比較容易錯）。"
-                                 "要用它的話請在後端的介面把它載入。", severity="warning"):
-                logger.warning("讀字模型 %s 沒有載入，讀圖改由主模型自己看", model)
-            return None
-        if loaded:
+        if loaded is True:
+            self._note_present(model)
+            return True
+        # 「已經通知過」跟著警報本身走：警報被解除了（開關關掉、重測），再發現不在就重新登記、私訊一次，
+        # 不然面板一直是綠燈，讀圖卻都由主模型代讀
+        noticed = self._ocr_absent and _alert_active("ocr")
+        self._ocr_absent = True
+        if not noticed:
+            why = "沒有載入" if loaded is False else "查不到有沒有載入（後端的狀態查詢沒有回應）"
+            owner_alerts.emit(ALERT_KIND, "ocr", f"讀字模型 {model} {why}，讀圖改由主模型自己看（比較慢、小字比較容易錯）。"
+                              "要用它的話請在後端的介面把它載入，載回來會再通知。", severity="warning")
+            logger.warning("讀字模型 %s %s，讀圖改由主模型自己看", model, why)
+        return False
+
+    def _note_present(self, model: str) -> None:
+        """讀字模型載入著：之前發現它不在、警報還在，就說一聲載回來了（順便解除）；沒在停用就解除警報。"""
+        if self._ocr_absent:
+            self._ocr_absent = False
+            if _alert_active("ocr"):
+                owner_alerts.inform(ALERT_KIND, "ocr", f"讀字模型 {model} 載回來了，讀圖改回由它讀。")
+                return
+        if not self.ocr_paused():
             owner_alerts.resolve(ALERT_KIND, "ocr")
-        return model    # 後端說不出來（沒有這種查詢、狀態查不到）就照設定用，出錯再停用
 
     def resume_ocr(self) -> None:
         """群主重測確認讀字模型好了：不等停用的時間到，下一張就用回它。"""
@@ -145,6 +195,34 @@ class ImageReader:
     def ocr_paused(self) -> bool:
         """讀字模型剛出過錯、還在停用中。"""
         return self._clock() < self._ocr_down_until
+
+    def ocr_paused_seconds(self) -> float:
+        """停用還剩幾秒（沒停用是 0）。"""
+        return max(0.0, self._ocr_down_until - self._clock())
+
+    async def probe_ocr(self) -> RetestResult:
+        """真的讓讀字模型讀一張很小的白圖：health 列著才送，拿閘門、等有上限、不重試、不自癒。成功就取消停用。
+        查不到載入狀態、等不到閘門都是「這次沒測到」（`untested`），不是壞了。"""
+        model = self._llm.resolve_ocr_model()
+        if not model:
+            return RetestResult(False, "沒有設定讀字模型（llm_runtime_config.json 的 ocr_model）")
+        loaded = await self._llm.model_loaded(model)
+        if loaded is None:
+            return RetestResult(False, f"查不到 {model} 有沒有載入（後端的狀態查詢沒有回應），這次沒測成", untested=True)
+        if loaded is False:
+            return RetestResult(False, f"讀字模型 {model} 沒有載入：請在後端的介面載入（bot 不會自己載入它）")
+        tiny = await asyncio.to_thread(_tiny_jpeg)
+        content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(tiny).decode("ascii")}},
+                   {"type": "text", "text": self.settings.ocr_prompt}]
+        result = await self._llm.probe_as_is(model, messages=[{"role": "user", "content": content}],
+                                             timeout=self.settings.probe_timeout_seconds)
+        if result.busy:
+            return RetestResult(False, result.detail, untested=True)
+        if not result.ok:
+            return RetestResult(False, f"讀字模型 {model} 讀不了一張小圖：{result.detail}"[:200])
+        self.resume_ocr()
+        self._note_present(model)
+        return RetestResult(True, f"讀字模型 {model} 讀了一張小圖（{result.seconds:.1f} 秒）")
 
     def _ocr_failed(self, model: str, exc: BaseException) -> None:
         wait = self.settings.ocr_retry_seconds
@@ -185,6 +263,13 @@ class ImageReader:
             except _OcrFailed as failed:
                 self._ocr_failed(ocr_model, failed.__cause__ or failed)
                 detail["ocr_error"] = type(failed.__cause__ or failed).__name__
+                if any(part.strip() for part in failed.texts):
+                    # 前面幾塊已經讀到了：照用、標成沒讀完（下次整張重讀），不丟掉再請主模型從頭讀
+                    text = "\n\n".join(part.strip() for part in failed.texts if part.strip())
+                    engine, model = OCR, ocr_model
+                    detail.update(not_all_read=True, incomplete=True)
+                elif self._clock() >= deadline:
+                    raise ImageReadError("讀字模型出錯，這張的時間也到了") from failed
         if text is None:
             text = await self._read_with_vision(image, replace(rules, screen_scale=1.0), model, trace, detail)
 
@@ -206,11 +291,14 @@ class ImageReader:
             halves = await asyncio.to_thread(partial(plan_halves, scale=plan.pieces[0].scale), image, rules)
             texts, cut_short, out_of_time = await self._ocr_pieces(image, halves.pieces, ocr_model, trace, deadline)
             detail.update(pieces=len(halves.pieces), hard_cuts=halves.hard_cuts, split_again=True)
-        if cut_short:
-            detail["ocr_cut_short"] = True
         if out_of_time:
-            detail.update(not_all_read=True, out_of_time=True)
+            detail.update(not_all_read=True, out_of_time=True, incomplete=True)
         raw = "\n\n".join(part.strip() for part in texts if part.strip())
+        if cut_short:
+            if not raw:
+                # 寫到長度上限卻一個字都沒有：多半是在格子上一直重複空白或亂碼，不是圖上沒有字
+                raise ImageReadError("讀字模型寫到長度上限，卻沒有讀到字")
+            detail["cut_short"] = True
         if not raw:
             return ""
         if not self.settings.organize:
@@ -246,7 +334,16 @@ class ImageReader:
             except _MODEL_ERRORS as exc:
                 if is_disconnected(exc):
                     raise           # 整個後端連不上：不是讀字模型的問題，不停用它；主模型一樣連不上，交給上層停手
-                raise _OcrFailed(str(exc)) from exc
+                if isinstance(exc, LlmAPIError) and exc.kind == "length":
+                    # 寫到長度上限、一個字都沒寫出來（輸出被後端整段當成思考、或只吐空白）：和結尾帶截斷註記的一樣，
+                    # 是這一塊寫不完，不是讀字模型壞了；交給「分兩塊重讀、還是沒字就算這張的問題」
+                    cut_short = True
+                    texts.append("")
+                    continue
+                if _rejected_request(exc):
+                    # 4xx：這一塊的請求本身被拒（太大、格式），讀字模型沒壞；記在這張圖上
+                    raise ImageReadError(f"讀字模型不收這張圖（{backend_message(exc) or exc}）"[:200]) from exc
+                raise _OcrFailed(str(exc), texts) from exc
             if reply.endswith(TRUNCATED_NOTE):
                 cut_short = True
                 reply = reply[: -len(TRUNCATED_NOTE)]
@@ -296,11 +393,31 @@ class ImageReader:
             detail["not_all_read"] = True
         images = [base64.b64encode(await asyncio.to_thread(render, image, piece)).decode("ascii") for piece in pieces]
         prompt = hot_files.read_text(s.self_read_prompt_path, label="主模型看圖的提示詞").strip() or _DEFAULT_SELF_PROMPT
-        return await self._llm.chat_raw(
+        reply = await self._llm.chat_raw(
             model=model, messages=[{"role": "user", "content": prompt, "images": images}], think=False, temperature=0.0,
             max_tokens=s.organize_max_tokens, timeout=s.organize_timeout_seconds, trace_id=f"{trace}-vis",
             allow_empty=True,
         )
+        if reply.rstrip().endswith(TRUNCATED_NOTE) and reply.replace(TRUNCATED_NOTE, "").strip():
+            detail["cut_short"] = True
+        return reply
+
+
+def _alert_active(key: str) -> bool:
+    """讀圖那一把警報現在還在（還沒被解除）。"""
+    return any(alert.kind == ALERT_KIND and alert.key == key for alert in owner_alerts.active())
+
+
+def _rejected_request(exc: BaseException) -> bool:
+    """後端回 4xx：這筆請求本身被拒（圖太大、格式不對），不是模型壞了。"""
+    return isinstance(exc, LlmAPIError) and exc.status is not None and 400 <= exc.status < 500
+
+
+def _tiny_jpeg() -> bytes:
+    """重測用的小白圖。"""
+    out = BytesIO()
+    Image.new("RGB", (64, 64), "white").save(out, format="JPEG")
+    return out.getvalue()
 
 
 def _tidy_piece(reply: str) -> str:

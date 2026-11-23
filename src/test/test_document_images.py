@@ -21,6 +21,13 @@
     原圖抓不到的記下失敗、不佔名額；網址上的圖和讀字時不是同一張的不分段
   - 只拿存好的字：不下載、不讀、不管當初的讀法；沒讀過的算「下次再讀」，還在等再試的照失敗種類算；
     已經不在、一直抓不到的過了再試的時間也不算還沒讀
+  - 這張讓模型讀不了（讀字模型不收、寫到上限卻沒字）：記成這張的暫時失敗、算一張，其他張照讀
+  - 用讀字模型讀每一張之前再問一次它還載入著；途中被卸掉，剩下的照沒有讀字模型處理（主模型的張數上限）
+  - 當初沒讀完的（時間到、讀字模型讀到一半出錯）：有讀字模型時整張重讀一次；還是沒讀完就留字多的那份、不再重讀
+  - 這次每一張是哪個引擎讀的、讀到一半不再用讀字模型，都交給上層記
+  - 同一篇讀到一半讀字模型出錯停用了：後面存著讀字模型的字的圖照用，不讓主模型重讀、蓋掉，也不佔主模型的名額
+  - 存著讀完的字（舊讀法），這次整張重讀沒讀完、字還比較少：不蓋，原本的字照給、記一次暫時失敗，下次再重讀
+  - 這次有沒有真的寫進存放（存了字或失敗紀錄）交給上層；只讀存好的不算
 
 執行：
     cd src && python -m unittest test.test_document_images -v
@@ -68,9 +75,16 @@ class FakeReader:
         self.outcomes = dict(outcomes or {})
         self._organize_fails = organize_fails
         self.paused = False
+        #: 讀每一張之前問的「讀字模型還載入著」照順序回；用完了都回 True
+        self.still_loaded: list[bool] = []
+        self.load_checks = 0
 
     def ocr_paused(self):
         return self.paused
+
+    async def ocr_still_loaded(self, model):
+        self.load_checks += 1
+        return self.still_loaded.pop(0) if self.still_loaded else True
 
     async def organize(self, raw, data, *, trace):
         self.organized.append(raw)
@@ -84,9 +98,13 @@ class FakeReader:
         outcome = self.outcomes.get(data)
         if isinstance(outcome, BaseException):
             raise outcome
+        if callable(outcome):
+            outcome = outcome()
         if outcome is not None:
             return outcome
-        return ImageReading(f"字{data.decode()}", "ocr" if ocr_model else "vision", ocr_model or "主模型", "ok", {"pieces": 1})
+        # 和真的讀圖核心一樣：讀字模型停用中，給了也由主模型讀
+        engine = "ocr" if ocr_model and not self.paused else "vision"
+        return ImageReading(f"字{data.decode()}", engine, ocr_model if engine == "ocr" else "主模型", "ok", {"pieces": 1})
 
 
 class FakeStore:
@@ -303,6 +321,131 @@ class ReadingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.rows[url(1)].text, "字無常凶鷲")
         again = await images.read(DOC, ocr_model="讀字模型", trace="t")        # 存好的那份拿出來也照樣校正
         self.assertEqual((again.read_now, again.images[0].text), (0, "字無常凶鷺"))
+
+
+class OcrComesAndGoesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ocr_model_unloaded_midway_hands_the_rest_to_the_main_model(self):
+        reader = FakeReader()
+        reader.still_loaded = [True, False]
+        images, _, _ = make([url(n) for n in range(1, 6)], reader=reader)
+        result = await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(reader.models, ["讀字模型", None, None])           # 第二張之前發現被卸掉：之後由主模型讀
+        self.assertEqual(result.engines, ("ocr", "vision", "vision"))
+        self.assertTrue(result.ocr_dropped)
+        self.assertEqual((result.read_now, result.pending), (3, 2))       # 主模型只讀得到它的上限
+
+    async def test_stale_reading_is_kept_when_the_ocr_model_goes_away_midway(self):
+        """讀到一半讀字模型被卸掉：後面那張存著舊讀法的字，照用、不讓主模型重讀。"""
+        reader = FakeReader()
+        reader.still_loaded = [True, False]
+        images, _, _ = make([url(1), url(2)], store=FakeStore({url(2): stale(2)}), reader=reader)
+        result = await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(reader.models, ["讀字模型"])
+        self.assertEqual([item.text for item in result.images], ["字01", "舊讀法的字"])
+
+    async def test_ocr_paused_midway_keeps_what_the_ocr_model_stored(self):
+        """讀第 1 張時讀字模型出錯停用了（主模型讀了第 1 張）：第 2 張存著讀字模型沒讀完的字，照用、不重讀；
+        第 3 張沒讀過，由主模型讀（主模型一題 2 張，還剩 1 張）。"""
+        reader = FakeReader()
+        partial = ImageText(url(2), DOC, "讀字模型讀的前半", "ocr", "讀字模型", "ok", {"incomplete": True}, "b" * 64, FRESH)
+        store = FakeStore({url(2): partial})
+
+        def first_pauses():
+            reader.paused = True                                          # 讀字模型在這張出錯、停用，這張改由主模型讀
+            return ImageReading("主模型讀的第一張", "vision", "主模型", "ok", {"ocr_error": "LlmAPIError"})
+
+        reader.outcomes[b"01"] = first_pauses
+        images, _, _ = make([url(1), url(2), url(3)], store=store, reader=reader)
+        result = await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(len(reader.calls), 2)                            # 第 2 張沒交給模型
+        self.assertEqual([item.text for item in result.images], ["主模型讀的第一張", "讀字模型讀的前半", "字03"])
+        self.assertEqual(store.rows[url(2)].engine, "ocr")                # 讀字模型的字沒被主模型的蓋掉
+        self.assertEqual(result.engines, ("vision", "vision"))
+        self.assertTrue(result.ocr_dropped)
+
+    async def test_an_incomplete_reread_does_not_replace_a_complete_old_reading(self):
+        complete = ImageText(url(1), DOC, LONG_TEXT, "vision", "主模型", "ok", {}, "a" * 64, read_method("vision", "主模型"))
+        store = FakeStore({url(1): complete})
+        reader = FakeReader(outcomes={b"01": ImageReading("前面一塊", "ocr", "讀字模型", "ok", {"incomplete": True})})
+        images, _, _ = make([url(1)], store=store, reader=reader)
+        result = await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(result.images[0].text, LONG_TEXT)                # 這一題照給完整的舊字
+        self.assertEqual((store.rows[url(1)].text, store.rows[url(1)].method), (LONG_TEXT, complete.method))
+        self.assertEqual(store.rows[url(1)].fail_kind, RETRY)             # 記一次暫時失敗，過一陣子再重讀
+        self.assertEqual(result.read_now, 1)
+
+    async def test_an_incomplete_reread_longer_than_the_old_one_is_kept(self):
+        short = ImageText(url(1), DOC, "短", "vision", "主模型", "ok", {}, "a" * 64, read_method("vision", "主模型"))
+        store = FakeStore({url(1): short})
+        reader = FakeReader(outcomes={b"01": ImageReading(LONG_TEXT, "ocr", "讀字模型", "ok", {"incomplete": True})})
+        images, _, _ = make([url(1)], store=store, reader=reader)
+        await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(store.rows[url(1)].text, LONG_TEXT)
+
+    async def test_whether_the_store_was_written_is_reported(self):
+        store = FakeStore()
+        images, _, _ = make([url(1)], store=store)
+        self.assertTrue((await images.read(DOC, ocr_model="讀字模型", trace="t")).wrote)
+        self.assertFalse((await images.read(DOC, ocr_model="讀字模型", trace="t")).wrote)   # 都存好了：只讀
+        self.assertFalse((await images.stored(DOC)).wrote)
+        failing, _, _ = make([url(2)], store=FakeStore(), contents={url(2): None})
+        self.assertTrue((await failing.read(DOC, ocr_model="讀字模型", trace="t")).wrote)   # 記失敗紀錄也是寫
+
+    async def test_main_model_path_does_not_ask_about_the_ocr_model(self):
+        reader = FakeReader()
+        images, _, _ = make([url(1), url(2)], reader=reader)
+        result = await images.read(DOC, ocr_model=None, trace="t")
+        self.assertEqual(reader.load_checks, 0)
+        self.assertEqual((result.engines, result.ocr_dropped), (("vision", "vision"), False))
+
+    async def test_an_image_the_model_cannot_read_is_recorded_and_the_rest_read(self):
+        from llm.retrievers.images.reader import ImageReadError
+        reader = FakeReader(outcomes={b"02": ImageReadError("讀字模型不收這張圖（400）")})
+        store = FakeStore()
+        images, _, _ = make([url(1), url(2), url(3)], store=store, reader=reader)
+        result = await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual([item.text for item in result.images], ["字01", "字03"])
+        self.assertEqual((result.read_now, result.failed), (3, (url(2),)))
+        self.assertEqual(store.rows[url(2)].fail_kind, RETRY)
+        self.assertIn("400", store.rows[url(2)].fail_reason)
+
+    async def test_incomplete_reading_is_reread_once_with_the_ocr_model(self):
+        partial = ImageText(url(1), DOC, "前半段很長的字" * 5, "ocr", "讀字模型", "ok", {"not_all_read": True, "incomplete": True},
+                            "a" * 64, FRESH)
+        store = FakeStore({url(1): partial})
+        reader = FakeReader(outcomes={b"01": ImageReading("又只讀到一點", "ocr", "讀字模型", "ok",
+                                                          {"not_all_read": True, "incomplete": True})})
+        images, _, _ = make([url(1)], store=store, reader=reader)
+        result = await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(len(reader.calls), 1)                            # 整張重讀了一次
+        self.assertEqual(result.images[0].text, partial.text)             # 還是沒讀完：留字多的那份
+        self.assertFalse(store.rows[url(1)].detail["incomplete"])
+        await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(len(reader.calls), 1)                            # 不再重讀
+
+    async def test_incomplete_reading_is_used_as_is_without_the_ocr_model(self):
+        partial = ImageText(url(1), DOC, "前半段的字", "ocr", "讀字模型", "ok", {"not_all_read": True, "incomplete": True},
+                            "a" * 64, FRESH)
+        reader = FakeReader()
+        images, _, _ = make([url(1)], store=FakeStore({url(1): partial}), reader=reader)
+        result = await images.read(DOC, ocr_model=None, trace="t")
+        self.assertEqual((len(reader.calls), result.images[0].text), (0, "前半段的字"))
+
+    async def test_complete_rereading_replaces_the_partial_one(self):
+        partial = ImageText(url(1), DOC, "前半段", "ocr", "讀字模型", "ok", {"not_all_read": True, "incomplete": True},
+                            "a" * 64, FRESH)
+        store = FakeStore({url(1): partial})
+        images, _, _ = make([url(1)], store=store)
+        result = await images.read(DOC, ocr_model="讀字模型", trace="t")
+        self.assertEqual(result.images[0].text, "字01")
+        self.assertNotIn("incomplete", store.rows[url(1)].detail)
+
+    async def test_can_read_more_follows_the_question_budget(self):
+        images, _, _ = make([url(n) for n in range(1, 4)])
+        budget = ReadBudget.for_question(SETTINGS, ocr=False)
+        self.assertTrue(images.can_read_more(budget))
+        await images.read(DOC, ocr_model=None, trace="t", budget=budget)
+        self.assertFalse(images.can_read_more(budget))                   # 主模型一題兩張讀完了
 
 
 class ProblemsTest(unittest.IsolatedAsyncioTestCase):

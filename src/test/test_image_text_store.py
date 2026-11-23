@@ -8,6 +8,8 @@
   - 同一個檔案貼在別的網址：用內容雜湊查得到；沒有雜湊不查
   - 記一次抓不到：已經有那一列（含讀好的字）只改失敗紀錄，字、狀態、讀法都不動；沒有就新增一列狀態 failed
   - 之後讀到了、照常存一筆：失敗紀錄跟著清掉
+  - 連不上、SQL 出錯換成 ImageStoreError（只留第一行），上層不必認得資料庫套件的例外
+  - 試寫一列（群主重測存放）借的是不提交的連線：真的送一個寫入，表裡不留下那一列
 
 執行：
     cd src && python -m unittest test.test_image_text_store -v
@@ -24,7 +26,9 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from llm.storage.image_text_store import ImageText, ImageTextStore, image_key  # noqa: E402
+import psycopg2  # noqa: E402
+
+from llm.storage.image_text_store import ImageStoreError, ImageText, ImageTextStore, image_key  # noqa: E402
 
 
 class FakeDb:
@@ -167,6 +171,28 @@ class ImageTextStoreTest(unittest.TestCase):
         for column in ("fail_count", "fail_kind", "fail_reason", "retry_at"):
             self.assertIn(column, ddl)
         self.assertNotIn("doc_id_idx", ddl)
+
+    def test_write_check_really_writes_and_leaves_nothing(self):
+        self.store.check_writable()
+        self.assertEqual(self.db.opened[-1], False)                         # 不提交：連線一關，寫入跟著撤回
+        self.assertTrue(self.db.statements[-1].startswith("INSERT INTO image_texts"))
+        self.assertEqual(self.db.rows, {})
+
+    def test_database_errors_become_store_errors(self):
+        class Broken:
+            @contextmanager
+            def pgvector_cursor(self, *, commit: bool = False):
+                raise psycopg2.OperationalError('relation "image_texts" does not exist\nLINE 1: SELECT ...')
+                yield
+
+        store = ImageTextStore(Broken())
+        for call in (lambda: store.get_many(["u"]), lambda: store.get_by_hash("h"), store.check_writable,
+                     lambda: store.put(ImageText("u", "d", "", "none", "", "failed")),
+                     lambda: store.record_failure("u", "d", fail_count=1, fail_kind="retry", fail_reason="", retry_at=None)):
+            with self.assertRaises(ImageStoreError) as caught:
+                call()
+            self.assertNotIn("LINE 1", str(caught.exception))
+            self.assertIsInstance(caught.exception.__cause__, psycopg2.Error)
 
     def test_key_depends_only_on_the_url(self):
         self.assertEqual(image_key(URL), image_key(URL))

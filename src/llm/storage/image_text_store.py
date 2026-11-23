@@ -10,11 +10,14 @@
 - `ImageTextStore.put(item)`：存一筆；同一個網址已經有就換成新的（失敗紀錄也照 `item` 的值，讀到了就是清掉）。
 - `ImageTextStore.record_failure(url, doc_id, fail_count=, fail_kind=, fail_reason=, retry_at=)`：記一次抓不到；
   已經有那一列（含讀好的字）只改失敗紀錄，沒有就新增一列狀態 `failed`。
+- `ImageTextStore.check_writable()`：真的試寫一列再撤回（交易不提交）：群主重測「存放」用，能讀不能寫也測得出來。
 - `image_key(url)`：網址的鍵（雜湊）。
+- `ImageStoreError`：連不上資料庫、SQL 出錯（上層據此通知群主：讀到的字存不起來）。
 
 規則：
 - 都是同步函式（psycopg2）：async 呼叫端丟到執行緒。
-- 連不上、SQL 出錯照樣往外丟：這次不用存放還是回錯誤，由讀圖工具決定。
+- 連不上、SQL 出錯照樣往外丟（換成 `ImageStoreError`，上層不必認得資料庫套件的例外）：這次不用存放還是回錯誤，
+  由讀圖工具決定。
 - 只新增與更新這張表自己的列，不刪。表在第一次用到時才建（每個行程一次；在 bot 開著時刪表，要重啟才會重建）。
 - 之後加欄位：建表語句只在表不存在時有用，已經建好的表要另外寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
 - 失敗紀錄的種類與等多久再試由上層（`document_images`）決定，這裡只照值存。
@@ -33,14 +36,19 @@
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
+
+import psycopg2
 
 from sys_settings.llm_settings import LLMServiceSettings
+
+T = TypeVar("T")
 
 _TABLE = "image_texts"
 
@@ -70,6 +78,8 @@ _COLUMNS = ("image_url, doc_id, text, engine, model, status, detail, content_has
             " fail_count, fail_kind, fail_reason, retry_at")
 #: 狀態：只有抓不到的紀錄、還沒讀到過
 FAILED = "failed"
+#: 試寫用的網址（不是任何圖床，撤回後不留）
+_WRITE_CHECK_URL = "https://write-check.invalid/image-text-store"
 
 
 @dataclass(frozen=True)
@@ -96,6 +106,22 @@ class ImageText:
     retry_at: Optional[datetime] = None
 
 
+class ImageStoreError(RuntimeError):
+    """存放出錯：連不上資料庫、SQL 出錯（表被刪了也是）。"""
+
+
+def _store_errors(fn: Callable[..., T]) -> Callable[..., T]:
+    """資料庫套件的例外換成 `ImageStoreError`（原本的留在 `__cause__`）。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except psycopg2.Error as exc:
+            first_line = (str(exc).strip().splitlines() or [""])[0]
+            raise ImageStoreError(f"{type(exc).__name__}: {first_line}"[:200]) from exc
+    return wrapper
+
+
 def image_key(url: str) -> str:
     return hashlib.sha1(url.encode("utf-8")).hexdigest()
 
@@ -117,6 +143,7 @@ class ImageTextStore:
                 cur.execute(_DDL)
             self._ready = True
 
+    @_store_errors
     def get_many(self, urls: list[str]) -> dict[str, ImageText]:
         if not urls:
             return {}
@@ -127,6 +154,7 @@ class ImageTextStore:
             rows = cur.fetchall()
         return {item.image_url: item for item in map(_row_to_item, rows)}
 
+    @_store_errors
     def get_by_hash(self, content_hash: str) -> Optional[ImageText]:
         if not content_hash:
             return None
@@ -137,6 +165,19 @@ class ImageTextStore:
             rows = cur.fetchall()
         return _row_to_item(rows[0]) if rows else None
 
+    @_store_errors
+    def check_writable(self) -> None:
+        """試寫一列再撤回：借的是不提交的連線，關掉時整段撤回，表裡不會留下這一列。"""
+        self._ensure_table()
+        with self._cursor() as cur:
+            cur.execute(
+                f"INSERT INTO {_TABLE} (image_key, {_COLUMNS})"
+                f" VALUES (%s, %s, '', '', 'none', '', '{FAILED}', '{{}}'::jsonb, '', '', '', 0, '', '', NULL)"
+                " ON CONFLICT (image_key) DO NOTHING",
+                (image_key(_WRITE_CHECK_URL), _WRITE_CHECK_URL),
+            )
+
+    @_store_errors
     def put(self, item: ImageText) -> None:
         self._ensure_table()
         with self._cursor(commit=True) as cur:
@@ -153,6 +194,7 @@ class ImageTextStore:
                  item.organized, item.fail_count, item.fail_kind, item.fail_reason, item.retry_at),
             )
 
+    @_store_errors
     def record_failure(self, url: str, doc_id: str, *, fail_count: int, fail_kind: str, fail_reason: str,
                        retry_at: datetime) -> None:
         self._ensure_table()

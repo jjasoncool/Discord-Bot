@@ -830,6 +830,8 @@ class AskAIImageReadSettings(BaseSettings):
     vision_max_pieces: int = 6
     #: 讀字模型壞掉之後多久內不再試（秒）；這段時間讀圖都由主模型自己看
     ocr_retry_seconds: float = 3600.0
+    #: 群主按重測時讓讀字模型讀一張小圖：等顯示卡閘門與等回應各最多幾秒（等不到閘門算沒測到，不算壞）
+    probe_timeout_seconds: float = 30.0
 
     #: 照官網公告校正名稱：幾個字到幾個字的詞才校正、補回的字在公告裡每百萬字出現不超過幾次才算罕見、
     #: 官網公告多久看一次有沒有變（秒）
