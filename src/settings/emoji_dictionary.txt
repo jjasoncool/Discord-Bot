@@ -456,6 +456,12 @@ BanGDream_okoda = 認同、支持 | agree
 aworryFlashbang = 震驚、嚇到 | think
 FR24 = 拍照、記錄 | neutral
 a_pic_frog56 = 害羞、不好意思 | neutral
+aworryCheersWink = 得意、嘿嘿 | laugh
+BCA_Anime14 = 生氣、不爽 | negative
+aworryMiniChrist = 擔憂、不安 | negative
+UN_CatShock = 震驚、嚇到 | think
+W_RageKirby = 卡比生氣 | negative
+Frog_PeepoFAT = 開心、得意 | laugh
 
 # === 自動偵測 2026-11-20（待填寫） ===
 Brainwash =
