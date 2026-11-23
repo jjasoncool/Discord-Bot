@@ -32,7 +32,7 @@ from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
-from llm.preprocess.chat_line import name_with_anchor
+from llm.preprocess.chat_line import mentions_to_names, name_with_anchor
 from llm.preprocess.vision_image import (
     MAX_FETCH_BYTES,
     VISION_IMAGE_EXTS,
@@ -378,31 +378,28 @@ def _context_limits(*, has_image: bool) -> dict[str, int]:
 
 
 def _resolve_mentions(question: str, guild) -> tuple[str, list[str], dict[str, str]]:
-    """把問題裡的 <@id> 換成「顯示名稱#尾碼」，跟 chat_history / persona card 的錨點對齊。
+    """把問題裡的 <@id> 換成「@顯示名稱#尾碼」，跟聊天紀錄（`chat_line.mentions_to_names`，同一份換法）、persona card
+    的錨點對齊。
 
     否則 LLM 看到問題裡的「二口氣上吧」對不上卡標題「NNN#7489」（display_name vs alias 不同字串）。
     回傳 (換過的問題, 被提到的 user_id 字串清單, id → 錨點)；錨點送出回答時用來換回真的 @。
     """
     mentioned_user_ids = extract_mentioned_user_ids(question)
-    resolved_question = question
     anchors: dict[str, str] = {}
     if mentioned_user_ids and guild:
         for uid_str in mentioned_user_ids:
             member = guild.get_member(int(uid_str))
             if member:
-                name_with_id = person_anchor.label(member.display_name, uid_str)
-                anchors[uid_str] = name_with_id
-                resolved_question = resolved_question.replace(f"<@{uid_str}>", name_with_id).replace(
-                    f"<@!{uid_str}>", name_with_id
-                )
-    return resolved_question, mentioned_user_ids, anchors
+                anchors[uid_str] = name_with_anchor(member)
+    return mentions_to_names(question, guild), mentioned_user_ids, anchors
 
 
 def _anchors_to_mentions(reply: str, anchors: dict[str, str]) -> str:
-    """回答裡提到發問者點名的人（模型寫的是「名字#尾碼」）換回 <@id>，送出時真的 @ 到他；只認帶尾碼的錨點，光是名字不換。"""
+    """回答裡提到發問者點名的人（模型寫的是「名字#尾碼」，可能照問題的寫法帶 @）換回 <@id>，送出時真的 @ 到他；
+    只認帶尾碼的錨點，光是名字不換。"""
     for uid, label in sorted(anchors.items(), key=lambda item: -len(item[1])):
         if "#" in label:
-            reply = reply.replace(label, f"<@{uid}>")
+            reply = reply.replace("@" + label, f"<@{uid}>").replace(label, f"<@{uid}>")
     return reply
 
 

@@ -9,7 +9,8 @@
 介面：
 - `format_chat_line(msg, tz, …)`：一行聊天紀錄（參數見函式說明）；`fetch_recent_lines(channel, …)`：抓近期訊息組成行。
 - `semantic_message_text(msg)`：發話者自己的內容（文字、表情、@、貼圖），不含預覽與標記。
-- `name_with_anchor(author)`、`resolve_user_mentions(text, msg)`、`image_marker(msg)`。
+- `name_with_anchor(author)`、`resolve_user_mentions(text, msg)`（手上只有字串時用 `mentions_to_names(text, guild)`）、
+  `image_marker(msg)`。
 - `is_link_repost(msg)`、`repost_note(target)`：bot 的自動轉貼與它的標記。
 - `link_previews(msg, skip_tweets=)`、`preview_images(msg, …)`：Discord 抓到的連結預覽文字與預覽上的圖。
 
@@ -52,6 +53,30 @@ def name_with_anchor(author) -> str:
     return person_anchor.label(name, getattr(author, "id", "") or "")
 
 
+def mentions_to_names(text: str, guild=None, users=()) -> str:
+    """把字串裡的 `<@id>` 換成 `@顯示名#XXXX`（規則見 `resolve_user_mentions`）。
+
+    手上沒有訊息物件時用（/askai 的問題、回憶撈回來的舊話）：`users` 是已經解析好的使用者，其他的查 `guild` 的成員快取，
+    都查不到就寫 `@某人#XXXX`。"""
+    if "<@" not in text:
+        return text  # fast path：絕大多數訊息沒有 mention
+    by_id = {str(getattr(u, "id", "")): u for u in users or ()}
+
+    def _sub(m: re.Match) -> str:
+        uid = m.group(1)
+        user = by_id.get(uid)
+        if user is None and guild is not None:
+            try:
+                user = guild.get_member(int(uid))
+            except (ValueError, TypeError, AttributeError):
+                user = None
+        if user is not None:
+            return "@" + name_with_anchor(user)
+        return "@" + person_anchor.label("某人", uid)
+
+    return _MENTION_RE.sub(_sub, text)
+
+
 def resolve_user_mentions(text: str, msg) -> str:
     """把原始 `<@123456789>` 換成 `@顯示名#XXXX`。
 
@@ -68,24 +93,7 @@ def resolve_user_mentions(text: str, msg) -> str:
     修的是實測 **53% 的 chat_history 含有裸 `<@id>`** ——模型只看到一長串數字，
     完全不知道那是誰，也對不上任何人（emoji_text_utils 的註解早就寫明它不動 mention）。
     """
-    if "<@" not in text:
-        return text  # fast path：絕大多數訊息沒有 mention
-    by_id = {str(getattr(u, "id", "")): u for u in (getattr(msg, "mentions", None) or [])}
-    guild = getattr(msg, "guild", None)
-
-    def _sub(m: re.Match) -> str:
-        uid = m.group(1)
-        user = by_id.get(uid)
-        if user is None and guild is not None:
-            try:
-                user = guild.get_member(int(uid))
-            except (ValueError, TypeError, AttributeError):
-                user = None
-        if user is not None:
-            return "@" + name_with_anchor(user)
-        return "@" + person_anchor.label("某人", uid)
-
-    return _MENTION_RE.sub(_sub, text)
+    return mentions_to_names(text, getattr(msg, "guild", None), getattr(msg, "mentions", None) or ())
 
 
 def semantic_message_text(msg: discord.Message) -> str:

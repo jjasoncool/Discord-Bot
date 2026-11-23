@@ -249,7 +249,7 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_prompt_is_assembled_from_the_three_contexts(self):
         h = await self._harness().run(question="<@2222> 是誰", cancel_event=asyncio.Event())
         p = h.prompt
-        self.assertEqual(p["prompt"], "乙#2222 是誰", "問題裡的 <@id> 要換成名字#尾碼")
+        self.assertEqual(p["prompt"], "@乙#2222 是誰", "問題裡的 <@id> 要換成 @名字#尾碼（跟聊天紀錄同一個寫法）")
         self.assertEqual(p["system"], "SYSTEM")
         self.assertEqual(p["chat_context"], [item["content"] for item in DISCORD_CONTEXT])
         self.assertEqual(p["bot_history"], [BOT_HISTORY[0]["content"]])
@@ -261,7 +261,7 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(p["asker_display_name"].startswith("甲#"))
         self.assertTrue(p["bot_display_name"].startswith("柔喵#"))
         self.assertEqual((p["model"], p["think"], p["images"], p["web_context"]), ("主模型", True, None, None))
-        self.assertEqual(h.discord_kwargs["question"], "乙#2222 是誰", "檢索也用換過名字的問題")
+        self.assertEqual(h.discord_kwargs["question"], "@乙#2222 是誰", "檢索也用換過名字的問題")
         args, kwargs = h.rag_call
         self.assertEqual(args[3], [2222, 1111], "聊天裡的發言者（去重、照出現順序）交給人物卡檢索")
         self.assertEqual(kwargs["mentioned_user_ids"], ["2222"])
@@ -516,6 +516,10 @@ class AskaiMentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("甲#1111 沒說", content, "沒點名的人照原樣")
         self.assertEqual({1111, 2222}, {u.id for u in mentions.users}, "只 @ 發問者與他點名的人")
         self.assertFalse(mentions.everyone or mentions.roles)
+
+    def test_a_name_written_with_at_becomes_one_mention(self):
+        # 問題裡的點名寫成 @名字#尾碼，模型照抄時帶著 @：換回真的 @ 後不能多一個 @
+        self.assertEqual("<@2222> 說吃滷肉飯", lc._anchors_to_mentions("@乙#2222 說吃滷肉飯", {"2222": "乙#2222"}))
 
     async def test_without_named_people_only_the_asker_is_pinged(self):
         sent = []

@@ -43,6 +43,7 @@ from llm.preprocess.chat_line import (
     fetch_recent_lines,
     format_chat_line,
     image_marker,
+    mentions_to_names,
     resolve_user_mentions,
     semantic_message_text,
 )
@@ -190,6 +191,13 @@ class MentionResolutionTests(unittest.TestCase):
     @staticmethod
     def _user(uid, name):
         return SimpleNamespace(id=uid, display_name=name, name=name, bot=False)
+
+    def test_plain_text_mentions_use_the_guild_or_the_anchor(self):
+        """手上只有字串（回憶撈回的舊話、/askai 的問題）：查伺服器成員，查不到寫 @某人#尾碼。"""
+        guild = SimpleNamespace(get_member=lambda uid: self._user(uid, "克羅") if uid == 436506192047636490 else None)
+        out = mentions_to_names("<@436506192047636490> 跟 <@!111122223333444455>", guild)
+        self.assertEqual("@克羅#6490 跟 @某人#4455", out)
+        self.assertEqual("沒有提到人", mentions_to_names("沒有提到人", guild))
 
     def test_resolves_from_msg_mentions(self):
         u = self._user(436506192047636490, "克羅")
