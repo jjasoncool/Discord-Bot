@@ -1180,6 +1180,40 @@ class PassFlowTests(unittest.TestCase):
                   directed=True)
         self.assertTrue(self._generate_kwargs()["replied_to_from"].endswith("(你自己)"))
 
+    # ── 掛錯人被誤會：群友回她那句、他正是那句掛的人，那句叫的卻是別人 ──
+
+    def _misread(self, her_text, *, anchored_id=SPEAKER, aliases=None):
+        speaker = SimpleNamespace(id=SPEAKER, bot=False, display_name="小乙", name="小乙", global_name=None)
+        other = self._named(6000, "愛睡覺的甲甲", EARLIER_AUTHOR)
+        self.window = [other]
+        anchored = _message("你怎麼有這個", author_id=anchored_id, mid=5999)
+        anchored.author = speaker if anchored_id == SPEAKER else other.author
+        self.replied = _message(her_text, mid=6001, reference=SimpleNamespace(message_id=5999, resolved=anchored))
+        self.replied.author = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇紫")
+        msg = _message("我哪有認領", reference=SimpleNamespace(message_id=6001, resolved=self.replied))
+        msg.author = speaker
+        found = aliases if aliases is not None else {str(EARLIER_AUTHOR): ["小甲, 阿甲"]}
+        with mock.patch.object(ambient_reply, "_aliases_of", lambda guild_id, ids: {
+                uid: [n.strip() for raw in names for n in raw.split(",")] for uid, names in found.items()}):
+            self._run(msg, directed=True)
+        return self._generate_kwargs()["replied_to_text"]
+
+    def test_a_reply_to_her_misplaced_line_says_who_she_was_calling(self):
+        text = self._misread("你自己問、自己貼、自己認領，比抽卡還順喔阿甲")
+        self.assertIn("你這句叫的是 愛睡覺的甲甲#", text)
+        self.assertIn("掛在 小乙#", text)
+
+    def test_no_note_when_her_line_called_the_one_who_replies(self):
+        self.assertNotIn("你這句叫的是", self._misread("小乙你自己問、自己貼的"))
+
+    def test_no_note_when_her_line_was_not_on_the_replier(self):
+        self.assertNotIn("你這句叫的是", self._misread("比抽卡還順喔阿甲", anchored_id=EARLIER_AUTHOR))
+
+    def test_a_reply_to_her_link_repost_gets_no_note(self):
+        """自動轉貼不是她叫人的話：轉貼的回覆掛在原貼者那則上，不是掛錯人。"""
+        with mock.patch.object(ambient_reply, "is_link_repost", lambda msg: msg is self.replied):
+            self.assertNotIn("你這句叫的是", self._misread("比抽卡還順喔阿甲"))
+
     def test_memory_lines_are_asked_for_under_the_current_name(self):
         self._run(_message(), directed=True)
         self.assertEqual("某人#0212", self.recall.await_args.kwargs["name"])

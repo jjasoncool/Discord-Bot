@@ -1908,6 +1908,9 @@ async def _gather_inputs(
             if message.guild.me is not None and replied_msg.author.id == message.guild.me.id:
                 replied_to_from += "(你自己)"   # 跟聊天紀錄裡她自己那幾行同一個標記，不然要自己對尾碼才知道是在回她
             replied_to_text = rtext + reply_link_note
+            misread = await _misread_note(message, replied_msg, thread_map) if directed else ""
+            if misread:
+                replied_to_text += "\n" + misread
 
     # 模型原本看不懂的東西：X 貼文連結、別的伺服器的表情與貼圖（見 `_media_context`）
     reply_notes, reply_imgs = await _media_context(replied_msg) if replied_msg is not None else ([], [])
@@ -2202,6 +2205,39 @@ def _addressed_author(reply: str, thread_map: dict):
     authors = {msg.author.id: msg.author for msg in thread_map.values() if not getattr(msg.author, "bot", False)}
     named = _addressed(reply, {uid: _discord_names(author) for uid, author in authors.items()})
     return authors.get(named) if named is not None else None
+
+
+def _aliases_of(guild_id: int, user_ids: list) -> dict:
+    """這些人在自介、印象裡登記的名字（{user_id 字串: [欄位原樣…]}，一欄多個的由 `merge_names` 拆）。同步，呼叫端丟執行緒。"""
+    from llm.storage.member_profile_store import get_member_profile_store
+
+    return get_member_profile_store().aliases_for_users(guild_id=guild_id, user_ids=[str(u) for u in user_ids])
+
+
+async def _misread_note(message: discord.Message, replied_msg, thread_map: dict) -> str:
+    """群友回的是她自己那句、他正是那句當時掛著的人，而那句叫的是另一個人：寫明這件事，接在 <reply_to> 後面。
+
+    她掛錯人時（內容在對甲講、句尾也叫甲，卻用回覆掛在乙那則上），乙回「我哪有」，她會照掛著的那則推斷自己剛才在虧乙，
+    順著乙的否認繼續虧他。提示詞要她看叫的名字，實測一半的時候照樣看掛在哪；名字比對交給程式，她只要照著講清楚。
+    叫的人用 Discord 名字加上自介、印象的暱稱比（群友多半用暱稱叫人）。"""
+    me = message.guild.me if message.guild else None
+    if me is None or replied_msg.author.id != me.id or is_link_repost(replied_msg):
+        return ""
+    anchored = getattr(getattr(getattr(replied_msg, "reference", None), "resolved", None), "author", None)
+    if anchored is None or anchored.id != message.author.id:
+        return ""
+    authors = {msg.author.id: msg.author for msg in thread_map.values() if not getattr(msg.author, "bot", False)}
+    authors[message.author.id] = message.author
+    from llm.persona.member_names import merge_names
+
+    aliases = await asyncio.to_thread(_aliases_of, message.guild.id, list(authors))
+    people = {uid: merge_names([n for n in _discord_names(author) if n], aliases.get(str(uid), []))
+              for uid, author in authors.items()}
+    named = _addressed(semantic_message_text(replied_msg), people)
+    if named is None or named == message.author.id:
+        return ""
+    return (f"（你這句叫的是 {name_with_anchor(authors[named])}，當時卻用回覆掛在 {name_with_anchor(anchored)} 的訊息上，"
+            f"他可能以為你在說他）")
 
 
 def _check_target(anchor, line_choice: int, reply: str, inputs: _Inputs):
