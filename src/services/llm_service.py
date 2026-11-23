@@ -1259,6 +1259,7 @@ class LLMService:
         bot_display_name: Optional[str] = None,
         replied_to_from: Optional[str] = None,
         replied_to_text: Optional[str] = None,
+        reply_to_note: Optional[str] = None,
         keep_alive: Optional[str] = None,
         trace_id: Optional[str] = None,
         tool_runner: Optional[ToolRunner] = None,
@@ -1286,6 +1287,7 @@ class LLMService:
         `deleted_messages`：這個頻道最近群友自己刪掉的訊息與前後文（被點名的插話、/askai 傳），放 user 段的
         <deleted_messages>。
         `image_note`：有附圖時 <image_instruction> 裡寫的話（插話傳圖片清單：每張圖是誰、在哪一則貼的）；沒給用共用的那句。
+        `reply_to_note`：<reply_to> 下面那句說明（插話自發時傳中性的說法，見 `build_prompt_bundle`）。
 
         呼叫端給了 `max_tokens`、而模型開著思考卻想到上限還沒寫出答案（或答案才開了頭就被切，結尾有
         `TRUNCATED_NOTE`）：關掉思考、不帶工具，用已經查到的資料（工具輪的 messages）再答一次——同樣的設定
@@ -1319,6 +1321,7 @@ class LLMService:
             bot_display_name=bot_display_name,
             replied_to_from=replied_to_from,
             replied_to_text=replied_to_text,
+            reply_to_note=reply_to_note,
             today=today,
         )
 

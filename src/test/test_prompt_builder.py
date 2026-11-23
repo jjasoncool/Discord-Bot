@@ -90,6 +90,13 @@ class PromptBundleContractTests(unittest.TestCase):
         self.assertIn("（換一段說明）", replaced)
         self.assertNotIn("反應不錯", replaced)
 
+    def test_reply_to_note_replaces_the_shared_one_when_given(self):
+        # 插話自發時最新那則不是對它說的：不能叫它「以 <reply_to> 為對象回應」
+        self.assertIn("請以它為對象回應", build(**EVERYTHING).messages[1]["content"])
+        replaced = build(reply_to_note="（中性的說明）", **EVERYTHING).messages[1]["content"]
+        self.assertIn("</reply_to>\n（中性的說明）", replaced)
+        self.assertNotIn("請以它為對象回應", replaced)
+
     def test_deleted_messages_come_with_their_rules_only_when_given(self):
         user = build(deleted_messages=["[11/11 20:57] 甲#1111【已刪，發出後 2 秒刪掉】: 打錯了"]).messages[1]["content"]
         block = user.split("<deleted_messages>\n", 1)[1].split("</deleted_messages>", 1)[0]
@@ -186,6 +193,20 @@ class PromptBundleContractTests(unittest.TestCase):
         self.assertTrue(log.startswith("<system>\n【角色設定】\n\n【安全規則】"))
         self.assertIn("<user_message>\n" + bundle.messages[1]["content"], log)
 
+
+
+class GenerateReplyPassThroughTests(unittest.TestCase):
+    def test_the_reply_to_note_reaches_the_prompt(self):
+        import asyncio
+        from test.test_llm_snapshot import _make_service
+        svc = _make_service("lemonade")
+        svc.context_safety_rules = RULES
+        svc.settings.latest_open_tag, svc.settings.latest_close_tag = OPEN_TAG, CLOSE_TAG
+        svc._client.chat_completion.return_value = {"choices": [{"message": {"content": "好"}}], "usage": {}}
+        asyncio.run(svc.generate_reply("問", replied_to_from="甲", replied_to_text="那句", reply_to_note="（中性的說明）",
+                                       model="m"))
+        user = svc._client.chat_completion.await_args.kwargs["messages"][-1]["content"]
+        self.assertIn("（中性的說明）", user)
 
 
 class PersonaSystemTests(unittest.TestCase):

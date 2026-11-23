@@ -31,6 +31,7 @@
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
 - 回覆超過 Discord 上限只送第一段；用回覆送出時也不 @ 任何人。
 - 回 bot 的自動轉貼不算在叫它（那是群友對影片、對原貼者的反應）；內文真的打了 @ 它才算。
+- 自發插話時最新那則用回覆功能回了別人：觸發那行照樣標 `↩`，<reply_to> 的說明句改成中性的（那不是對她說的）。
 - 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
@@ -82,6 +83,7 @@ from llm.preprocess.chat_line import (
     link_previews,
     name_with_anchor,
     preview_images,
+    reply_suffix,
     repost_note,
     semantic_message_text,
 )
@@ -1839,6 +1841,8 @@ async def _gather_inputs(
             reply_link_note, reply_previews = await _link_preview_context(bot, replied_msg)
             replied_preview = _PicSource(replied_msg, _REPLIED, _PREVIEW, remote=reply_previews)
             replied_to_from = name_with_anchor(replied_msg.author)
+            if message.guild.me is not None and replied_msg.author.id == message.guild.me.id:
+                replied_to_from += "(你自己)"   # 跟聊天紀錄裡她自己那幾行同一個標記，不然要自己對尾碼才知道是在回她
             replied_to_text = rtext + reply_link_note
 
     # 模型原本看不懂的東西：X 貼文連結、別的伺服器的表情與貼圖（見 `_media_context`）
@@ -1952,11 +1956,14 @@ def _frame_latest(
     if stripped or posted_picture:
         # 觸發訊息本體不截斷（time_only 不帶日期，與近期視窗一致）；compact=False 保留原貌。
         # 只有圖的那一行跟聊天紀錄其他行同一個標記 `(圖)`：圖片清單與插話規則都是照這個標記講的
+        guild = getattr(message, "guild", None)
+        self_id = guild.me.id if guild is not None and getattr(guild, "me", None) is not None else None
         chat_context = (chat_context or []) + [
-            # 預覽由 link_note 給（原訊息的預覽被壓掉時，那份是從轉貼拿的），這裡不再自己讀
-            format_chat_line(message, APP_TZ, time_only=True, compact=False, prefix=f"#{next_no} ", previews=[])
-            + link_note
-            + "".join(f" {n}" for n in latest_notes)
+            # 預覽由 link_note 給（原訊息的預覽被壓掉時，那份是從轉貼拿的），這裡不再自己讀。
+            # 回覆標記跟聊天紀錄其他行一樣：沒有它，她看不出最新這則在回誰、句子裡的「你」指誰
+            format_chat_line(message, APP_TZ, time_only=True, compact=False, prefix=f"#{next_no} ", previews=[],
+                             note=link_note + "".join(f" {n}" for n in latest_notes),
+                             suffix=reply_suffix(message, thread_map, self_id))
         ]
         thread_map[next_no] = message
     prompt_text = (
@@ -2024,6 +2031,13 @@ async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tupl
     return outcome, line_choice, reply
 
 
+#: 自發插話時 <reply_to> 下面那句：最新那則是群友在回別人，不是對她說的（共用的那句會叫她「以它為對象回應」）
+_SPONTANEOUS_REPLY_NOTE = (
+    "（↑ 這是觸發這一輪的那則群友訊息用「回覆」指著的那一句（聊天紀錄裡那一行行尾的 ↩ 就是指它）。"
+    "那是群友之間的對話、不是對你說的；他句中的「他／這個／那個」多半指 <reply_to> 的內容或它的發話者。）"
+)
+
+
 async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
     """把材料交給 `generate_reply`。"""
     hook = inputs.hook
@@ -2047,6 +2061,7 @@ async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
         asker_display_name=inputs.asker_for_bundle,
         replied_to_from=inputs.replied_to_from,
         replied_to_text=inputs.replied_to_text,
+        reply_to_note=None if directed else _SPONTANEOUS_REPLY_NOTE,
         # 生成 timeout＝鎖內生成的上限（chat_raw 的 timeout 在 stream_exclusive 取得後才開始算，
         # 天生不含「等鎖排隊」時間）→ 取代外層 watchdog，避免排在 /askai 後面被誤砍。
         timeout=int(_SETTINGS.pass_timeout_seconds),

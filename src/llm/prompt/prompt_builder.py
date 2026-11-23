@@ -167,6 +167,7 @@ def build_prompt_bundle(
     bot_display_name: Optional[str] = None,
     replied_to_from: Optional[str] = None,
     replied_to_text: Optional[str] = None,
+    reply_to_note: Optional[str] = None,
     has_tools: bool = False,
     today: Optional[str] = None,
 ) -> PromptBundle:
@@ -198,6 +199,8 @@ def build_prompt_bundle(
     replied_to_from / replied_to_text: 本則訊息用 Discord「回覆」指向的那一則（發話者 / 內容）。
         放在 <latest_user_message> 正上方的 <reply_to> 區塊，讓「他／這個／這樣」對準被回覆的內容，
         不致因該訊息滾出 chat_history 視窗或失去連結而腦補亂答。
+    reply_to_note: <reply_to> 下面那句說明；沒給用「下面這則是在回覆它、請以它為對象回應」那句。插話自發時
+        <latest_user_message> 不是群友的話、回覆的那則也不是對它說的，要給中性的說法
     safety_rules / latest_open_tag / latest_close_tag: 由 LLMService 傳入的 context 安全規則與
         最新訊息的開合標籤（原本是 LLMService 的屬性）。
     has_tools: 這次模型可以用工具查資料（/askai 查遊戲情報）。網路搜尋的指示就不能寫成「只能用
@@ -351,13 +354,16 @@ def build_prompt_bundle(
             f' from="{_sanitize_text(replied_to_from)}"'
             if replied_to_from else ""
         )
+        note = reply_to_note or (
+            "（↑ 下面這則 <latest_user_message> 是在「回覆」上面 <reply_to> 那一句。"
+            "發問者句中的「他／她／這個／這樣／那個」等指代，多半就是指 <reply_to> 的內容或其發話者；"
+            "請以它為對象回應，別跟 <chat_history> 其他話題搞混、也別自行腦補。）"
+        )
         composed_user_prompt += (
             f"<reply_to{rt_from}>\n"
             f"{_sanitize_text(replied_to_text)}\n"
             "</reply_to>\n"
-            "（↑ 下面這則 <latest_user_message> 是在「回覆」上面 <reply_to> 那一句。"
-            "發問者句中的「他／她／這個／這樣／那個」等指代，多半就是指 <reply_to> 的內容或其發話者；"
-            "請以它為對象回應，別跟 <chat_history> 其他話題搞混、也別自行腦補。）\n\n"
+            f"{note}\n\n"
         )
 
     if asker_display_name:

@@ -1127,6 +1127,32 @@ class PassFlowTests(unittest.TestCase):
         self.assertEqual([str(EARLIER_AUTHOR)], self.persona_builder.await_args.args[3], "被 @ 的人（去掉 bot）要傳進人物卡檢索")
 
 
+    # ── 排隊時補抓觸發那則之後的訊息、觸發那行的回覆標記、回覆說明 ──
+
+    def test_the_trigger_line_says_which_line_it_replies_to(self):
+        self.earlier = _message("這是誰的圖", author_id=EARLIER_AUTHOR, mid=6000)
+        msg = _message("這是你的嗎", reference=SimpleNamespace(message_id=6000, resolved=self.earlier))
+        self._run(msg)
+        self.assertTrue(self._generate_kwargs()["chat_context"][-1].endswith(" ↩#1"))
+
+    def test_a_spontaneous_reply_to_gets_the_neutral_note(self):
+        self.replied = _message("我的圖", author_id=EARLIER_AUTHOR, mid=6000)
+        self._run(_message("這是你的嗎", reference=SimpleNamespace(message_id=6000, resolved=self.replied)))
+        self.assertIn("不是對你說的", self._generate_kwargs()["reply_to_note"])
+
+    def test_a_directed_reply_to_keeps_the_shared_note(self):
+        self.replied = _message("我的圖", author_id=EARLIER_AUTHOR, mid=6000)
+        self._run(_message("這是你的嗎", reference=SimpleNamespace(message_id=6000, resolved=self.replied)),
+                  directed=True)
+        self.assertIsNone(self._generate_kwargs()["reply_to_note"])
+
+    def test_a_reply_to_her_own_message_is_marked_as_hers(self):
+        self.replied = _message("我剛說的", mid=6000)
+        self.replied.author = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇紫")
+        self._run(_message("你說什麼", reference=SimpleNamespace(message_id=6000, resolved=self.replied)),
+                  directed=True)
+        self.assertTrue(self._generate_kwargs()["replied_to_from"].endswith("(你自己)"))
+
     def test_the_thinking_goes_into_the_debug_log(self):
         async def think_then_answer(**_kwargs):
             llm_service._REASONING_SINK.get().append("她在想甲還是乙")
