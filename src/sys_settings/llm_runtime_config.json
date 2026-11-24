@@ -38,7 +38,7 @@
         },
         "Qwen3-Embedding-0.6B-GGUF": {
           "ctx_size": 4096,
-          "llamacpp_args": "-sm none -mg 1"
+          "llamacpp_args": "-sm none -mg 0"
         },
         "Qwen3-Reranker-0.6B-GGUF-llama_cpp-Q8_0": {
           "ctx_size": 4096,
