@@ -18,7 +18,7 @@ from llm.logger_factory import build_askai_prompt_log, get_or_create_file_logger
 from llm.persona.persona_card_builder import extract_mentioned_user_ids
 from llm.retrievers.context_retriever import retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
-from llm.retrievers.intel import run_with_intel
+from llm.retrievers.intel import FETCH_TOOL, run_with_intel
 from llm.retrievers.images.document_images import DocumentImages
 from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
@@ -1013,6 +1013,9 @@ class LLMCommands(commands.Cog):
                 max_tool_rounds=INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if offered else 0),
                 separate_tools=frozenset(tool["function"]["name"] for tool in image_tools.tools) if offered else frozenset(),
                 separate_rounds=image_rounds,
+                # 兩輪都用在搜尋、第二次才搜到對題的那篇時，還能再讀它的全文（只放讀全文、不能再搜）
+                after_limit_tools=frozenset({FETCH_TOOL}),
+                after_limit_rounds=INTEL_SETTINGS.fetch_rounds_after_limit,
                 max_tokens=ASKAI_SETTINGS.answer_max_tokens,
             )
 
@@ -1036,6 +1039,7 @@ class LLMCommands(commands.Cog):
             settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
             with_intel=[image_tools] if image_tools is not None else [],
             after_fetch=image_session.attach if image_session is not None else None,
+            after_fetch_rules=image_session.fetch_rules if image_session is not None else "",
         ))
 
         # 同時等 LLM 回覆和取消事件

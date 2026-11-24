@@ -36,7 +36,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm import mcp_server  # noqa: E402
-from llm.retrievers.intel import prepare_intel_session, run_with_intel  # noqa: E402
+from llm.retrievers.intel import FETCH_TOOL, prepare_intel_session, run_with_intel  # noqa: E402
 from llm.retrievers.intel import client as intel_client  # noqa: E402
 from llm.retrievers.intel.client import _SEARCH_FIELDS  # noqa: E402
 from services.search.text import normalize  # noqa: E402
@@ -134,7 +134,7 @@ class IntelSessionTests(_IntelServerBase):
 
     async def test_connection_dropped_mid_search_is_an_error_not_a_cancellation(self):
         """服務在列完工具、查到一半時重啟：HTTP 連線錯誤發生在 MCP 套件的背景 task 裡。長連線的話它會變成
-        「取消」整個 /askai（2026-10-09 最後審查實測）；每次呼叫各開短連線，就只是一般的錯誤回給模型。"""
+        「取消」整個 /askai（實測過）；每次呼叫各開短連線，就只是一般的錯誤回給模型。"""
         import httpx2
         from mcp.client.streamable_http import streamable_http_client
 
@@ -203,6 +203,27 @@ class AfterFetchTests(_IntelServerBase):
 
         out = await run_with_intel(generate, question="q", enabled=True, meta={}, server=mcp_server.server, after_fetch=after)
         self.assertEqual(out["image_note"], "有圖")
+
+
+    async def test_rules_for_the_extra_full_text_content_follow_the_intel_rules(self):
+        """讀全文另外加工時（附上圖上的字），模型要先知道讀全文拿得到這些，才會去讀。"""
+        async def after(doc):
+            return doc
+
+        async def generate(session):
+            return session.instructions
+
+        text = await run_with_intel(generate, question="q", enabled=True, meta={}, server=mcp_server.server,
+                                    after_fetch=after, after_fetch_rules="【讀全文】\n會附上圖上的字")
+        self.assertIn("遊戲情報查詢規則", text)
+        self.assertGreater(text.index("【讀全文】"), text.index("遊戲情報查詢規則"))
+
+        alone = await prepare_intel_session(question="q", server=mcp_server.server, after_fetch_rules="【讀全文】")
+        self.assertNotIn("【讀全文】", alone.instructions)      # 沒有加工就不講
+
+    async def test_the_full_text_tool_name_matches_the_server(self):
+        session = await prepare_intel_session(question="q", server=mcp_server.server)
+        self.assertIn(FETCH_TOOL, {tool["function"]["name"] for tool in session.tools})
 
 
 class RunWithIntelTests(_IntelServerBase):

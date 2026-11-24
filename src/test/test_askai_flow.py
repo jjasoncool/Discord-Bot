@@ -163,9 +163,11 @@ class _Harness:
         self.web_calls.append((query, kwargs))
         return self.web_outcome
 
-    async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=(), with_intel=(), after_fetch=None):
+    async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=(), with_intel=(), after_fetch=None,
+                              after_fetch_rules=""):
         self.intel_calls.append({"question": question, "enabled": enabled, "also": list(also),
-                                 "with_intel": list(with_intel), "after_fetch": after_fetch})
+                                 "with_intel": list(with_intel), "after_fetch": after_fetch,
+                                 "after_fetch_rules": after_fetch_rules})
         meta["connected"] = self.intel_connected
         return await generate(combine_runners(*with_intel) if self.intel_connected else None)
 
@@ -384,6 +386,13 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         harness.cog._document_images = SimpleNamespace(reader=SimpleNamespace(available_ocr=available_ocr))
         return harness
 
+    async def test_after_the_search_rounds_one_more_round_may_read_full_text(self):
+        """兩輪都搜尋、第二次才搜到對題的那篇時，還讀得到它的全文；讀圖開不開都一樣。"""
+        h = await self._harness(intel_mode="on").run()
+        self.assertEqual(frozenset({"fetch"}), h.prompt["after_limit_tools"])
+        self.assertEqual(lc.INTEL_SETTINGS.fetch_rounds_after_limit, h.prompt["after_limit_rounds"])
+        self.assertGreaterEqual(lc.INTEL_SETTINGS.fetch_rounds_after_limit, 1)
+
     async def test_image_reading_needs_the_intel_tools(self):
         """圖來自情報工具讀的文章：情報關著，讀圖開著也不準備（不去問讀字模型在不在）。"""
         h = await self._with_ocr(self._harness(intel_mode="off", image_mode="on"), "讀字模型").run()
@@ -394,6 +403,7 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_image_reading_stays_out_when_its_switch_is_off(self):
         h = await self._harness(intel_mode="on").run()
         self.assertIsNone(h.intel_calls[0]["after_fetch"])
+        self.assertEqual("", h.intel_calls[0]["after_fetch_rules"])
         self.assertEqual(h.prompt["max_tool_rounds"], lc.INTEL_SETTINGS.max_tool_rounds)
         self.assertNotIn("images", h.history[0]["intel_meta"])
 
@@ -402,6 +412,8 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         h = await self._with_ocr(self._harness(intel_mode="on", image_mode="on"), "讀字模型").run()
         session = h.intel_calls[0]["after_fetch"].__self__
         self.assertEqual(session.ocr_model, "讀字模型")
+        self.assertEqual(session.fetch_rules, h.intel_calls[0]["after_fetch_rules"])   # 讀全文會附上圖上的字
+        self.assertIn("image_text", h.intel_calls[0]["after_fetch_rules"])
         self.assertEqual(h.intel_calls[0]["also"], [])
         self.assertEqual(h.prompt["max_tool_rounds"], lc.INTEL_SETTINGS.max_tool_rounds)
         self.assertEqual(h.history[0]["intel_meta"]["images"], {"ocr_model": "讀字模型", "calls": []})

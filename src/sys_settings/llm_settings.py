@@ -425,6 +425,9 @@ class AskAIIntelSettings(BaseSettings):
     call_timeout_seconds: float = 40.0
     #: 最多查幾輪（每輪可同時呼叫好幾個工具）。每多一輪就多一次模型呼叫與搜尋（線上一次搜尋中位數約 12 秒）
     max_tool_rounds: int = 2
+    #: 查滿 max_tool_rounds 之後，只讀全文（fetch）的輪還能再幾輪：模型常把兩輪都用在搜尋、第二次才搜到對題的
+    #: 攻略，答案在那篇的圖上卻沒輪數讀（實測 14 題有 4 題錯在這裡，樣本記在交接檔讀圖區塊）；只放讀全文，不讓它一直換關鍵字重搜
+    fetch_rounds_after_limit: int = 1
     #: 一次 search 最多給模型幾筆（工具結果也佔 context）
     search_limit: int = 6
     #: fetch 的全文最多給模型幾個字（PTT、巴哈的留言很長，而且是任何人都能寫的內容）。

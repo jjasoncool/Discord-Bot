@@ -2,8 +2,8 @@
 
 用途：上線前、改了 askai_intel_rules.txt／askai_web_rules.txt 或工具輪的參數後，抽查「該查的有沒有查、查對邊
 （遊戲問題查情報、時事查網路）、不該查的有沒有亂查、回答有沒有分開講官方與玩家說法、有沒有附對的網址」。
-走的是 /askai 工具模式同一條路（`run_with_intel(also=[WebSearchTools])` → `generate_reply` 的工具輪），
-沒有聊天紀錄與人物卡（那些和查不查無關）。
+走的是 /askai 工具模式同一條路（`run_with_intel(also=[WebSearchTools])` → `generate_reply` 的工具輪，含查滿後讀全文的那一輪），
+沒有聊天紀錄、人物卡與讀圖（那些和查不查無關；讀圖的實測另外跑）。
 會呼叫主模型（每題幾十秒，排同一把 GPU 鎖），不要在 04:00～07:30 維護時段跑。
 
 執行（容器內）：
@@ -15,7 +15,7 @@ import sys
 import time
 
 from commands.llm_commands import INTEL_SETTINGS, WEB_SETTINGS, load_system_prompt
-from llm.retrievers.intel import run_with_intel
+from llm.retrievers.intel import FETCH_TOOL, run_with_intel
 from llm.retrievers.web import WebSearchTools
 from services.llm_service import LLMService
 
@@ -56,6 +56,7 @@ async def answer(service: LLMService, question: str, *, trace_id: str, extra_rul
         return await service.generate_reply(
             prompt=question, system=load_system_prompt(service.resolve_request_model()), tool_runner=tool_runner,
             max_tool_rounds=INTEL_SETTINGS.max_tool_rounds,
+            after_limit_tools=frozenset({FETCH_TOOL}), after_limit_rounds=INTEL_SETTINGS.fetch_rounds_after_limit,
             trace_id=trace_id,
         )
 

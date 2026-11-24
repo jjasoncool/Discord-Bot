@@ -40,7 +40,7 @@ from llm.storage.image_text_store import ImageText  # noqa: E402
 from sys_settings.llm_settings import AskAIImageReadSettings  # noqa: E402
 
 DOC = "bahamut:149044"
-RULES = "【讀圖工具】\n讀圖工具的規則\n\n【看原圖分段】\n看原圖的規則\n"
+RULES = "【讀全文】\n讀全文的規則\n\n【讀圖工具】\n讀圖工具的規則\n\n【看原圖分段】\n看原圖的規則\n"
 
 
 def item(n, text, status="ok", **detail):
@@ -109,6 +109,17 @@ class SessionTestBase(unittest.IsolatedAsyncioTestCase):
     def session(self, images, *, ocr_model="讀字模型", **overrides):
         settings = AskAIImageReadSettings().model_copy(update={"rules_path": self.rules, **overrides})
         return ImageReadSession(images, ocr_model=ocr_model, settings=settings, trace="t")
+
+
+class FetchRulesTest(SessionTestBase):
+    def test_the_full_text_rules_come_with_or_without_a_tool(self):
+        """讀全文會附上圖上的字：有讀字模型（沒有工具）、沒有讀字模型（有讀圖工具）都要先講。"""
+        for ocr in ("讀字模型", None):
+            with self.subTest(ocr=ocr):
+                session = self.session(FakeImages(), ocr_model=ocr)
+                self.assertEqual("【讀全文】\n讀全文的規則", session.fetch_rules)
+                if session.tools is not None:
+                    self.assertNotIn("讀全文的規則", session.tools.instructions)   # 不重複接在工具的規則裡
 
 
 class AttachTest(SessionTestBase):
@@ -420,11 +431,12 @@ class RuleBlocksTest(unittest.TestCase):
         blocks = _rule_blocks("前言不算\n【甲】\n1. 一\n2. 二\n\n【乙】\n乙的規則\n")
         self.assertEqual(blocks, {"甲": "【甲】\n1. 一\n2. 二", "乙": "【乙】\n乙的規則"})
 
-    def test_the_shipped_rules_file_has_both_blocks(self):
+    def test_the_shipped_rules_file_has_every_block(self):
         with open(AskAIImageReadSettings().rules_path, encoding="utf-8") as handle:
             blocks = _rule_blocks(handle.read())
         self.assertIn(READ_TOOL, blocks["讀圖工具"])
         self.assertIn(VIEW_TOOL, blocks["看原圖分段"])
+        self.assertIn("image_text", blocks["讀全文"])
 
 
 if __name__ == "__main__":

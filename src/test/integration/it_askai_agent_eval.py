@@ -174,6 +174,7 @@ def main(argv: list[str] | None = None) -> Path:
         "settings": {
             "path": "/askai 工具模式（遊戲情報＋網路搜尋），沒有聊天紀錄與人物卡；每題跑一次",
             "search_limit": INTEL_SETTINGS.search_limit, "max_tool_rounds": INTEL_SETTINGS.max_tool_rounds,
+            "fetch_rounds_after_limit": INTEL_SETTINGS.fetch_rounds_after_limit,
             "note": f"名次看模型實際看到的前 {INTEL_SETTINGS.search_limit} 筆；要和搜尋評估（前 20 筆）用同一把尺比，"
                     "把這份報告當 --keywords 重放",
             # 只記這次跑的時候給的；--score-only 重算時沒給就是空的
