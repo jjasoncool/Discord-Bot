@@ -46,7 +46,7 @@
     "off：/askai 不讀文章裡的圖",
     "on：/askai 讀官網公告、巴哈文章的全文時，把那篇圖上的字一起交給模型（攻略圖、只有圖的公告）；讀字模型在時由它讀，不在時由主模型決定要不要自己看圖（比較慢、一題最多兩張）。讀過的圖記住、不再讀；第一次讀圖時會在資料庫建一張表 image_texts。要先開 askai_intel_search_mode"
   ],
-  "askai_image_read_mode": "off",
+  "askai_image_read_mode": "on",
   "_chat_index_backfill_mode 可以填": [
     "off：不查",
     "dry_run：查、記 log 說會補幾則，不寫（試跑用）",
