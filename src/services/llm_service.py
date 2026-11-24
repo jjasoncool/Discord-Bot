@@ -1188,12 +1188,17 @@ class LLMService:
         plain_fallback: bool = True,
         separate_tools: frozenset[str] = frozenset(),
         separate_rounds: int = 0,
+        after_limit_tools: frozenset[str] = frozenset(),
+        after_limit_rounds: int = 0,
     ) -> str:
         """讓模型自己決定要不要先用工具查，再回答。回傳回答；送出的 messages 與工具呼叫紀錄**邊做邊寫進**
         `progress`／`transcript`（呼叫端給的空 list）——中途失敗時，錯誤紀錄才看得到已經查了什麼。
 
         `separate_tools`／`separate_rounds`：只叫這幾個工具的那一輪另外算，最多 `separate_rounds` 輪、不佔
         `max_tool_rounds`（/askai 的讀圖：模型常把一般的輪數用在多搜一次、多讀一篇，讀圖那一步就沒輪到）。
+        `after_limit_tools`／`after_limit_rounds`：一般輪數用完之後，只叫這幾個工具的輪還可以再 `after_limit_rounds` 輪
+        （/askai 的讀全文：兩輪都用在搜尋、第二次才搜到那篇時，還讀得到它的全文；還想再搜就照樣提醒不能再查）。
+        和另算的輪不同：沒用完一般輪數之前，叫這幾個工具照常佔一般輪數。
 
         `nudge`：查滿輪數還想查時提醒模型的話，沒給就用 /askai 那句。`plain_fallback=False`：不走「改用不帶工具的
         呼叫」這條退路——第一次呼叫失敗照實往外丟、提醒後還要工具就回空字串（插話把空字串當沒話講；它每次
@@ -1218,6 +1223,7 @@ class LLMService:
         rounds = 0              # 一共查了幾輪（紀錄的輪次編號）
         general_rounds = 0      # 佔 max_tool_rounds 的那幾輪
         separate_left = separate_rounds
+        after_limit_left = after_limit_rounds
         answered_once = False
         nudged = False
         common = dict(model=model, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
@@ -1234,11 +1240,15 @@ class LLMService:
                                trace_id or "-", exc)
                 return await self.chat_raw(messages=messages, think=think, **common)
             answered_once = True
-            own_round = bool(result.tool_calls) and separate_left > 0 and all(
-                call_name_and_arguments(call)[0] in separate_tools for call in result.tool_calls)
-            if result.tool_calls and (own_round or general_rounds < max_tool_rounds):
+            names = [call_name_and_arguments(call)[0] for call in result.tool_calls]
+            own_round = bool(names) and separate_left > 0 and all(name in separate_tools for name in names)
+            after_limit = (bool(names) and not own_round and general_rounds >= max_tool_rounds and after_limit_left > 0
+                           and all(name in after_limit_tools for name in names))
+            if result.tool_calls and (own_round or after_limit or general_rounds < max_tool_rounds):
                 if own_round:
                     separate_left -= 1
+                elif after_limit:
+                    after_limit_left -= 1
                 else:
                     general_rounds += 1
                 rounds += 1
@@ -1302,6 +1312,8 @@ class LLMService:
         max_tool_rounds: int = 2,
         separate_tools: frozenset[str] = frozenset(),
         separate_rounds: int = 0,
+        after_limit_tools: frozenset[str] = frozenset(),
+        after_limit_rounds: int = 0,
         max_tokens: Optional[int] = None,
         tool_nudge: Optional[str] = None,
         tools_plain_fallback: bool = True,
@@ -1322,6 +1334,7 @@ class LLMService:
         `tool_nudge`、`tools_plain_fallback`：查滿輪數時提醒模型的話、要不要「改用不帶工具的呼叫」這條退路
         （/askai 用預設；插話換成自己的提醒、關掉退路）。
         `separate_tools`／`separate_rounds`：只叫這幾個工具的輪另外算、不佔 `max_tool_rounds`（/askai 的讀圖工具）。
+        `after_limit_tools`／`after_limit_rounds`：一般輪數用完後，只叫這幾個工具還能再幾輪（/askai 的讀全文）。
         `today`：放在 user 段最前面的日期（插話傳；它的聊天行只有時:分，模型判斷不了查到的東西新不新）。
         `deleted_messages`：這個頻道最近群友自己刪掉的訊息與前後文（被點名的插話、/askai 傳），放 user 段的
         <deleted_messages>。
@@ -1381,6 +1394,7 @@ class LLMService:
                     keep_alive=keep_alive, trace_id=trace_id, max_tool_rounds=max_tool_rounds,
                     max_tokens=max_tokens, nudge=tool_nudge, plain_fallback=tools_plain_fallback,
                     reasoning_effort=reasoning_effort, separate_tools=separate_tools, separate_rounds=separate_rounds,
+                    after_limit_tools=after_limit_tools, after_limit_rounds=after_limit_rounds,
                 )
                 return text, list(progress), list(transcript_so_far)
             text = await self.chat_raw(

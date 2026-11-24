@@ -188,6 +188,37 @@ class GenerateReplyToolTests(unittest.IsolatedAsyncioTestCase):
         await self.ask(runner, max_tool_rounds=1, separate_tools=frozenset({"read_images"}), separate_rounds=1)
         self.assertEqual([name for name, _ in runner.executed], ["search", "read_images"])   # 混在一起：佔掉唯一的一般輪
 
+    async def test_after_the_rounds_run_out_one_more_round_may_only_read_full_text(self):
+        """兩輪都搜尋、第二次才搜到那篇：還能再讀它的全文；之後想再搜就提醒不能再查。"""
+        fetch = lambda cid: call(cid, "fetch", '{"id": "bahamut:1"}')  # noqa: E731
+        self.replies = [wants(call("c1")), wants(call("c2")), wants(fetch("c3")), wants(call("c4")), says("答")]
+        runner = FakeRunner()
+        result = await self.ask(runner, max_tool_rounds=2, after_limit_tools=frozenset({"fetch"}), after_limit_rounds=1)
+        self.assertEqual([name for name, _ in runner.executed], ["search", "search", "fetch"])
+        self.assertIn("不能再查了", self.model_calls[-1]["messages"][-1]["content"])
+        self.assertEqual(result.reply, "答")
+
+    async def test_the_extra_round_does_not_take_a_search_or_a_second_read(self):
+        fetch = lambda cid: call(cid, "fetch", '{"id": "bahamut:1"}')  # noqa: E731
+        both = wants(call("c3"), fetch("c4"))                       # 搜尋夾讀全文：不算只讀全文
+        self.replies = [wants(call("c1")), wants(call("c2")), both, says("答")]
+        runner = FakeRunner()
+        await self.ask(runner, max_tool_rounds=2, after_limit_tools=frozenset({"fetch"}), after_limit_rounds=1)
+        self.assertEqual([name for name, _ in runner.executed], ["search", "search"])
+
+        self.replies = [wants(call("c1")), wants(call("c2")), wants(fetch("c3")), wants(fetch("c4")), says("答")]
+        runner = FakeRunner()
+        await self.ask(runner, max_tool_rounds=2, after_limit_tools=frozenset({"fetch"}), after_limit_rounds=1)
+        self.assertEqual([name for name, _ in runner.executed], ["search", "search", "fetch"])   # 只多一輪
+
+    async def test_reading_full_text_before_the_limit_still_uses_a_normal_round(self):
+        """先讀全文再搜兩次：讀全文佔掉一般輪，第二次搜尋就超過了（收尾輪不能拿來多搜一次）。"""
+        fetch = lambda cid: call(cid, "fetch", '{"id": "bahamut:1"}')  # noqa: E731
+        self.replies = [wants(fetch("c1")), wants(call("c2")), wants(call("c3")), says("答")]
+        runner = FakeRunner()
+        await self.ask(runner, max_tool_rounds=2, after_limit_tools=frozenset({"fetch"}), after_limit_rounds=1)
+        self.assertEqual([name for name, _ in runner.executed], ["fetch", "search"])
+
     async def test_a_preamble_with_more_tool_calls_is_not_sent_as_the_answer(self):
         self.replies = [wants(call("c1")), wants(call("c2")),
                         ChatMessageResult(content="讓我再查一下 3.2 的卡池。", tool_calls=[call("c3")],
