@@ -817,7 +817,7 @@ class AskAIImageReadSettings(BaseSettings):
     tile_pixels: int = 1_500_000
     #: 讀字模型的上下文長度與一個影像 token 涵蓋的像素數：一塊圖佔的長度＝像素數除以它，剩下的才是能輸出的長度。
     #: 要和後端載入這顆模型時的上下文一致，改了那邊這裡也要改
-    ocr_context_tokens: int = 4096
+    ocr_context_tokens: int = 8192
     ocr_pixels_per_token: int = 784
     #: 讀字模型一塊最少要留多少輸出長度；留不到就把這一塊再分成兩塊
     ocr_min_output_tokens: int = 700
