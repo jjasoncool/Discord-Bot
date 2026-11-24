@@ -115,7 +115,7 @@ from llm.preprocess.vision_image import (
     remote_image,
 )
 from llm.logger_factory import get_or_create_file_logger
-from llm.prompt.prompt_builder import persona_system
+from llm.prompt.prompt_builder import persona_system, today_label
 from llm.retrievers.chat_search import ChatSearchTools
 from services.llm_service import LLMService, TRUNCATED_NOTE, collect_reasoning
 from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettings
@@ -1796,13 +1796,8 @@ async def _pass_gates(bot, message, directed: bool, followup: bool, burst: Optio
     return _Gate(tracker=tracker, grudges=grudges, cold_ids=cold_ids)
 
 
-_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 #: 判斷「有沒有人在問被刪的訊息」時，往回看幾行聊天：問的人常常沒有 @ 她，是下一個人才叫她
 _DELETED_ASK_LINES = 5
-
-
-def _today_line(now: datetime) -> str:
-    return f"{now:%Y-%m-%d}（{_WEEKDAYS[now.weekday()]}）"
 
 
 def _chat_search_here(message: discord.Message) -> ChatSearchTools:
@@ -1994,7 +1989,7 @@ async def _gather_inputs(
         image_note=_picture_list(pics, message, thread_map, directed),
         replied_msg=replied_msg, replied_to_from=replied_to_from, replied_to_text=replied_to_text,
         asker_for_bundle=asker_for_bundle, bot_display_name=bot_display_name,
-        search_tools=search_tools, today=_today_line(datetime.now(APP_TZ)),
+        search_tools=search_tools, today=today_label(datetime.now(APP_TZ)),
         persona_context=persona_context, recalled_context=callback_lines, style_refs=style_ref_lines,
         style_note=ambient_style_lines.NOTE if use_style_lines else None, deleted_messages=deleted_messages,
         grudge=grudge, persona_count=len(persona_cards or []), memory_count=len(memory_lines or []),

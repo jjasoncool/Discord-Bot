@@ -43,7 +43,7 @@ from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from llm.prompt import prompt_builder  # noqa: E402
-from llm.prompt.prompt_builder import build_prompt_bundle, model_notes, persona_system  # noqa: E402
+from llm.prompt.prompt_builder import build_prompt_bundle, model_notes, persona_system, today_label  # noqa: E402
 from utils import hot_files  # noqa: E402
 
 RULES = SimpleNamespace(
@@ -193,6 +193,13 @@ class PromptBundleContractTests(unittest.TestCase):
         self.assertTrue(log.startswith("<system>\n【角色設定】\n\n【安全規則】"))
         self.assertIn("<user_message>\n" + bundle.messages[1]["content"], log)
 
+
+
+class TodayLabelTests(unittest.TestCase):
+    def test_date_with_weekday(self):
+        from datetime import datetime
+        self.assertEqual("2026-11-24（星期二）", today_label(datetime(2026, 11, 24, 23, 59)))
+        self.assertEqual("2026-11-29（星期日）", today_label(datetime(2026, 11, 29)))
 
 
 class GenerateReplyPassThroughTests(unittest.TestCase):

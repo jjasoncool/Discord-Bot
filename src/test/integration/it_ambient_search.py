@@ -17,6 +17,7 @@ from datetime import datetime
 
 from llm.ambient import ambient_reply, ambient_search
 from llm.ambient.ambient_reply import _load_ambient_prompt
+from llm.prompt.prompt_builder import today_label
 from sys_settings.llm_settings import AskAIIntelSettings, load_llm_runtime_config, LLMServiceSettings
 from sys_settings.time_settings import APP_TZ
 
@@ -88,7 +89,7 @@ async def run_one(name: str, spec: dict, model: str) -> dict:
         asker_display_name="小魚#7788" if spec["directed"] else None,
         timeout=int(ambient_reply._SETTINGS.pass_timeout_seconds),
         trace_id=f"it-{name}",
-        today=ambient_reply._today_line(datetime.now(APP_TZ)),
+        today=today_label(datetime.now(APP_TZ)),
         tool_runner=tools,
         max_tool_rounds=ambient_search.max_tool_rounds(),
         tool_nudge=ambient_search.NUDGE,

@@ -47,7 +47,7 @@ from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
 )
 from sys_settings.time_settings import APP_TZ
-from llm.prompt.prompt_builder import persona_system
+from llm.prompt.prompt_builder import persona_system, today_label
 from llm.storage.raw_message_store import pending_deleted_ids
 from utils import hot_files, owner_alerts
 from utils.discord_content import send_model_text
@@ -1016,6 +1016,8 @@ class LLMCommands(commands.Cog):
                 # 兩輪都用在搜尋、第二次才搜到對題的那篇時，還能再讀它的全文（只放讀全文、不能再搜）
                 after_limit_tools=frozenset({FETCH_TOOL}),
                 after_limit_rounds=INTEL_SETTINGS.fetch_rounds_after_limit,
+                # 不給日期的話，問「現在開著哪些卡池」她只能猜現在是哪一版（實測猜成三個版本前）；放 user 段不動快取
+                today=today_label(datetime.now(APP_TZ)),
                 max_tokens=ASKAI_SETTINGS.answer_max_tokens,
             )
 

@@ -11,6 +11,7 @@
     `model` 沒有預設值，一定要給。
   - `model_notes(model)`：這次用的模型的補丁；沒有就空字串。
   - `build_prompt_bundle(...)`：system、聊天紀錄、人物卡、搜尋結果等組成送給模型的 messages 與可讀紀錄。
+  - `today_label(now)`：交給 `today=` 的今天日期（「2026-11-24（星期二）」）；插話與 /askai 共用一種寫法。
 
 規則：
   - system 段的層次只有一份，由前到後：身分 → 守則 → 場合規則 → 範例卡 → 模型補丁（以上 `persona_system`）
@@ -35,6 +36,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Union
 
@@ -110,6 +112,15 @@ def model_notes(model: Optional[str]) -> str:
                 if (text := hot_files.read_text(path, label="模型補丁"))]
     _log_attached(given, tuple(file for file, _text in attached))
     return "\n\n".join(text for _file, text in attached)
+
+
+_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+def today_label(now: datetime) -> str:
+    """今天的日期加星期（「2026-11-24（星期二）」），給 `build_prompt_bundle(today=)`：模型不知道今天幾號，
+    問「現在、最近」的題目只能猜現在是哪一版，查到的東西也判斷不了新不新。`now` 由呼叫端用本機時區給。"""
+    return f"{now:%Y-%m-%d}（{_WEEKDAYS[now.weekday()]}）"
 
 
 def persona_system(

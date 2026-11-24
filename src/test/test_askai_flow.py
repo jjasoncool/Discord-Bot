@@ -386,6 +386,11 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         harness.cog._document_images = SimpleNamespace(reader=SimpleNamespace(available_ocr=available_ocr))
         return harness
 
+    async def test_the_model_is_told_todays_date(self):
+        """問「現在開著哪些卡池」：不給日期，她只能猜現在是哪一版。"""
+        h = await self._harness(intel_mode="on").run()
+        self.assertRegex(h.prompt["today"], r"^\d{4}-\d{2}-\d{2}（星期.）$")
+
     async def test_after_the_search_rounds_one_more_round_may_read_full_text(self):
         """兩輪都搜尋、第二次才搜到對題的那篇時，還讀得到它的全文；讀圖開不開都一樣。"""
         h = await self._harness(intel_mode="on").run()
