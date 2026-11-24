@@ -63,6 +63,8 @@ class SourceImagesTest(unittest.TestCase):
                 ("149045", json.dumps([BAHA + "deleted.JPG"]), 1),
                 ("149046", "{不是 JSON", 0),
                 ("149047", None, 0),
+                ("149048", json.dumps(["https://iili.io/a.png", "https://iili.io/a.png", "http://i.imgur.com/b.png",
+                                       "https://:x/", "  "]), 0),
             ]
             for sn, images, deleted in rows:
                 con.execute("INSERT INTO bahamut_posts (board_id, post_id, sn, position, title, content, content_images_json,"
@@ -75,10 +77,13 @@ class SourceImagesTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def images(self, doc_id: str) -> list[str]:
+    def listed(self, doc_id: str):
         source, native_key = split_doc_id(doc_id)
         with closing(open_scraper_db(self.path)) as con:
             return source.image_urls(con, native_key)
+
+    def images(self, doc_id: str) -> list[str]:
+        return self.listed(doc_id).urls
 
     def test_bahamut_floor_lists_its_own_images_in_order_without_duplicates(self):
         self.assertEqual(self.images("bahamut:149044"), [BAHA + "1.JPG", BAHA + "2.JPG", "https://i.imgur.com/x.png"])
@@ -123,12 +128,27 @@ class SourceImagesTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
         self.assertFalse(Path(str(self.path) + "-wal").exists())
 
+    def test_images_on_hosts_outside_the_list_are_counted_by_host(self):
+        # 名單外的圖不給下載，但要報出在哪台主機、幾張：上層記下來才看得出哪台值得加；同一張貼兩次只算一次、
+        # 不是 https 的寫出通訊協定（不然看起來像名單上的主機被擋）、不是字串的項目不算圖
+        self.assertEqual(self.listed("bahamut:149044").refused, {"http://pgvector": 1, "unknown-host.example": 1})
+        self.assertEqual(self.listed("bahamut:149048").refused, {"iili.io": 1, "http://i.imgur.com": 1, "（壞網址）": 1})
+        self.assertEqual(self.listed("bahamut:149048").urls, [])
+        self.assertEqual(self.listed("bahamut:149045").refused, {})       # 已刪除的樓層什麼都不報
+        self.assertEqual(self.listed("article:abc").refused, {})
+
     def test_missing_database_is_reported_as_missing_file(self):
         with self.assertRaises(FileNotFoundError):
             open_scraper_db(Path(self._tmp.name) / "nope.db")
 
 
 class AllowedImageUrlTest(unittest.TestCase):
+    def test_game_media_image_host_is_allowed_by_exact_host_only(self):
+        # 法米通、電擊的訪談與劇情介紹圖在這台；名單寫固定主機，同網域的其他主機不算
+        self.assertTrue(allowed_image_url("https://cimg.kgl-systems.io/camion/files/famitsu/51303/a5c2.jpg"))
+        self.assertFalse(allowed_image_url("https://camion.kgl-systems.io/camion/files/famitsu/51303/a5c2.jpg"))
+        self.assertFalse(allowed_image_url("https://kgl-systems.io/a.jpg"))
+
     def test_known_hosts_on_default_ports(self):
         self.assertTrue(OFFICIAL_MEDIA_HOSTS <= IMAGE_HOSTS)
         for host in sorted(IMAGE_HOSTS):

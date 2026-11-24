@@ -57,6 +57,8 @@
   記成 `REPLACED`、照已經不在的間隔再試。
 - 名稱每次拿出來才校正：官網公告的名單會隨新角色、新武器變，存校正後的字會一直用舊名單。
 - 看原圖分段只對內容和讀字時一樣的圖做（內容雜湊相同）：網址上的圖換了，對照的縮圖就不是讀字時那一張。
+- 名單外主機上的圖不下載、不算進這篇的張數，只在列網址時記一行「名單外的主機」（哪台、幾張）：免費匿名圖床經營者小、
+  網域容易易主，先看實際有多少題用到再一台一台決定加不加。
 """
 from __future__ import annotations
 
@@ -149,13 +151,19 @@ class ReadBudget:
 
 
 def image_urls_from_scraper(doc_id: str) -> list[str]:
-    """這份文件裡能下載的圖片網址（照出現順序）；不認得的文件編號、找不到的文件回空清單。"""
+    """這份文件裡能下載的圖片網址（照出現順序）；不認得的文件編號、找不到的文件回空清單。
+    有圖在名單外的主機時記一行（哪台、幾張）：不下載它們，模型也不知道那裡有圖，不記就看不出哪台值得加。"""
     parsed = split_doc_id(doc_id)
     if parsed is None:
         return []
     source, native_key = parsed
     with closing(open_scraper_db()) as con:
-        return source.image_urls(con, native_key)
+        listed = source.image_urls(con, native_key)
+    if listed.refused:
+        hosts = sorted(listed.refused.items(), key=lambda item: (-item[1], item[0]))
+        logger.info("讀圖：%s 有 %d 張圖在名單外的主機、沒有下載：%s", doc_id, sum(listed.refused.values()),
+                    "、".join(f"{host} {count} 張" for host, count in hosts))
+    return listed.urls
 
 
 def _utc_now() -> datetime:

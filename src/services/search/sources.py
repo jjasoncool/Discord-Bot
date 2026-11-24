@@ -7,7 +7,7 @@
 介面：
 - `SOURCES`：來源登記表（key → `Source`）；順序就是搜尋結果裡同分時的來源順序。
 - `Source.scan`／`load`／`doc_id`：掃變動、讀一份完整文件、算文件編號。
-- `Source.image_urls(con, native_key)`：這份文件裡能下載的圖片網址，照出現順序。
+- `Source.image_urls(con, native_key)` → `ImageUrls`：這份文件裡能下載的圖片網址（照出現順序），和名單外各主機有幾張。
 - `split_doc_id(doc_id)`：把「來源:編號」拆成（來源, 原生編號）；不認得回 None。
 - `allowed_image_url(url)`：讀圖能不能去下載這個網址（主機在 `IMAGE_HOSTS`）；下載時每一次轉址都要再問一次。
 - `open_scraper_db(path)`：唯讀開 scraper 的資料庫（欄位用名字取）。
@@ -23,7 +23,8 @@
 - FB 與 PTT 的 `image_urls` 回空清單：FB 的圖片網址幾天就過期，要新的得請爬蟲重開貼文（要等幾分鐘）；
   PTT 的圖只是內文裡的連結，有的要連過去才知道是不是圖。兩者都不是查資料庫就能給出一份可用的清單。
 - 巴哈的圖片清單不算進文件的內容 hash：圖換了文件不算變動，所以圖片文字的快取要用圖片網址當鍵。
-- `image_urls` 只回名單上的主機（`IMAGE_HOSTS`：巴哈、庫洛的官方與社群、常見的外部圖床、大公司的圖床）：網址出自
+- `image_urls` 只給名單上的主機能下載（`IMAGE_HOSTS`：巴哈、庫洛的官方與社群、常見的外部圖床、大公司的圖床）、
+  名單外的只報主機與張數（上層記下來，看哪台常被用到再決定加不加）：網址出自
   群友的貼文，不限主機就等於讓貼文指定 bot 去連哪一台主機。名單寫固定的主機名稱、只走預設連接埠，不用「某網域底下
   都算」：網域底下只要有一台主機會轉址或被別人接手，名單就形同虛設。下載時每一次轉址也要在名單上
   （`llm.preprocess.vision_image.download_image`），主機名稱解析到內部網路位址也不連。
@@ -33,8 +34,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -85,6 +87,9 @@ IMAGE_HOSTS = frozenset({
     "prod-alicdn-community.kurobbs.com",
     # 大公司的圖床：X、Google Blogger、Flickr、Plurk、阿里巴巴
     "pbs.twimg.com", "blogger.googleusercontent.com", "live.staticflickr.com", "images.plurk.com", "img.alicdn.com",
+    # 日本遊戲媒體法米通、電擊的圖床（路徑是 /camion/files/famitsu/、/camion/files/dengeki/）：巴哈轉貼的訪談與劇情介紹
+    # 用它；圖是編輯放的、不是匿名上傳
+    "cimg.kgl-systems.io",
 }) | OFFICIAL_MEDIA_HOSTS
 
 
@@ -107,13 +112,34 @@ def allowed_image_url(url) -> bool:
     return (parts.hostname or "") in IMAGE_HOSTS
 
 
-def _downloadable(urls) -> list[str]:
-    """留下可以去下載的圖片網址（`allowed_image_url`），去掉重複、順序不變。"""
-    seen: dict[str, None] = {}
+class ImageUrls(NamedTuple):
+    """一份文件的圖片網址。`urls`：能下載的，去掉重複、照出現順序。`refused`：名單外的圖在哪台主機、各幾張
+    （重複的只算一次；不是 https 的連通訊協定一起寫，例如 `http://主機`），給上層記下來、決定要不要加主機。"""
+    urls: list[str]
+    refused: dict[str, int]
+
+
+def _refused_label(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        host = None
+    if not host:
+        return "（壞網址）"
+    return host if parts.scheme == "https" else f"{parts.scheme}://{host}"
+
+
+def _downloadable(urls) -> ImageUrls:
+    """分成可以去下載的圖片網址（`allowed_image_url`）與名單外的；不是字串的項目不算圖。"""
+    kept: dict[str, None] = {}
+    refused: dict[str, None] = {}
     for url in urls:
         if allowed_image_url(url):
-            seen.setdefault(url, None)
-    return list(seen)
+            kept.setdefault(url, None)
+        elif isinstance(url, str) and url.strip():
+            refused.setdefault(url, None)
+    return ImageUrls(list(kept), dict(Counter(_refused_label(url) for url in refused)))
 
 
 class Source:
@@ -133,9 +159,9 @@ class Source:
         """讀一份完整文件與附加內容（推文、留言）；找不到回 None。"""
         raise NotImplementedError
 
-    def image_urls(self, con: sqlite3.Connection, native_key: str) -> list[str]:
-        """這份文件裡能下載的圖片網址，照出現順序；沒有圖、找不到文件、這種來源列不出來都回空清單。"""
-        return []
+    def image_urls(self, con: sqlite3.Connection, native_key: str) -> ImageUrls:
+        """這份文件裡能下載的圖片網址，照出現順序；沒有圖、找不到文件、這種來源列不出來都回空的。"""
+        return ImageUrls([], {})
 
     def _changed_rows(self, con, cursor, columns: str):
         updated, row_id = cursor
@@ -179,10 +205,10 @@ class ArticleSource(Source):
 
     def image_urls(self, con, native_key):
         if not native_key.isdigit():
-            return []
+            return ImageUrls([], {})
         row = con.execute("SELECT article_content FROM article_details WHERE article_id = ?",
                           (int(native_key),)).fetchone()
-        return _downloadable(official_image_urls(row["article_content"])) if row else []
+        return _downloadable(official_image_urls(row["article_content"])) if row else ImageUrls([], {})
 
     def official_version(self, con: sqlite3.Connection) -> tuple[int, str]:
         """公告有沒有新增或修改過的記號（篇數, 最後修改時間）：一樣就不必重讀全部內文。"""
@@ -321,11 +347,11 @@ class BahamutSource(Source):
         row = con.execute("SELECT content_images_json FROM bahamut_posts WHERE sn = ?"
                           " AND COALESCE(is_deleted, 0) = 0", (native_key,)).fetchone()
         if not row:
-            return []
+            return ImageUrls([], {})
         try:
             urls = json.loads(row["content_images_json"] or "[]")
         except (TypeError, ValueError):
-            return []
+            return ImageUrls([], {})
         return _downloadable(urls if isinstance(urls, list) else [])
 
 

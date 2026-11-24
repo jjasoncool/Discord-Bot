@@ -38,6 +38,7 @@ import os
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
@@ -51,7 +52,7 @@ from llm.retrievers.images.document_images import (  # noqa: E402
 )
 from llm.retrievers.images.reader import BROKEN, NOT_IMAGE, ImageReading, read_method  # noqa: E402
 from llm.storage.image_text_store import ImageText  # noqa: E402
-from services.search.sources import allowed_image_url  # noqa: E402
+from services.search.sources import ImageUrls, allowed_image_url  # noqa: E402
 from sys_settings.llm_settings import AskAIImageReadSettings  # noqa: E402
 
 DOC = "bahamut:149044"
@@ -824,6 +825,42 @@ class StoredOnlyTest(unittest.IsolatedAsyncioTestCase):
     def test_unknown_document_id_lists_no_images(self):
         self.assertEqual(image_urls_from_scraper("nosuch:1"), [])
         self.assertEqual(image_urls_from_scraper(""), [])
+
+    def test_images_on_hosts_outside_the_list_are_logged_with_host_and_count(self):
+        # 名單外的圖不下載、模型也看不到，只有這行紀錄能看出哪台主機常被用到、值不值得加進名單
+        class Source:
+            def image_urls(self, con, native_key):
+                return ImageUrls(["https://i.imgur.com/ok.png"], {"s2.loli.net": 1, "iili.io": 3})
+
+        class Con:
+            def close(self):
+                pass
+
+        name = "llm.retrievers.images.document_images"
+        with mock.patch(f"{name}.split_doc_id", return_value=(Source(), "149044")), \
+                mock.patch(f"{name}.open_scraper_db", return_value=Con()), \
+                self.assertLogs(name, "INFO") as logs:
+            self.assertEqual(image_urls_from_scraper(DOC), ["https://i.imgur.com/ok.png"])
+        self.assertEqual(len(logs.records), 1)
+        line = logs.records[0].getMessage()
+        for part in (DOC, "4 張", "名單外", "iili.io 3 張", "s2.loli.net 1 張"):
+            self.assertIn(part, line)
+        self.assertLess(line.index("iili.io"), line.index("s2.loli.net"))    # 多的排前面
+
+    def test_nothing_is_logged_when_every_image_is_on_the_list(self):
+        class Source:
+            def image_urls(self, con, native_key):
+                return ImageUrls(["https://i.imgur.com/ok.png"], {})
+
+        class Con:
+            def close(self):
+                pass
+
+        name = "llm.retrievers.images.document_images"
+        with mock.patch(f"{name}.split_doc_id", return_value=(Source(), "149044")), \
+                mock.patch(f"{name}.open_scraper_db", return_value=Con()), \
+                self.assertNoLogs(name, "INFO"):
+            self.assertEqual(image_urls_from_scraper(DOC), ["https://i.imgur.com/ok.png"])
 
 
 if __name__ == "__main__":
