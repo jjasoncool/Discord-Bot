@@ -36,6 +36,7 @@
 - 自發插話時最新那則用回覆功能回了別人：觸發那行照樣標 `↩`，<reply_to> 的說明句改成中性的（那不是對她說的）。
 - 回憶對象只認發話者自己打的 @（`_typed_mentions`）；人物卡另外連回覆時 Discord 自動 @ 的人一起算。
 - 自發插話掛回覆前，看她句首句尾叫的人是不是那則的發話者（`_check_target`，開關 `ambient_target_check_mode`）。
+  叫的人用 Discord 名字加上自介、印象的暱稱比（`_names_of`），她照聊天紀錄寫的「@名字」「名字#尾碼」也認。
 - 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
@@ -2165,6 +2166,8 @@ async def _react_to_insult(bot, message, directed: bool, followup: bool, inputs:
 
 #: 句首、句尾叫人時夾著的標點與空白
 _CLAUSE_SPLIT = re.compile(r"[，,。．.！!？?～~…、；;：:「」『』（）()\s]+")
+#: 她照聊天紀錄的寫法叫人時帶的錨點尾碼（「阿明#1234」）：比名字前拿掉，句尾的「…對吧阿明#1234」才對得上
+_ANCHOR_TAIL = re.compile(r"[#＃]\d+")
 
 
 def _ascii_edge(text: str, i: int) -> bool:
@@ -2176,11 +2179,12 @@ def _ascii_edge(text: str, i: int) -> bool:
 
 
 def _addressed(text: str, people: dict) -> Optional[int]:
-    """這句話句首或句尾叫的是誰（「阿明你這張…」「…對吧阿明」）：`people` 是 {user_id: 他的各種名字}，回叫到的那個人；
-    沒叫人、叫到兩個人都回 None。"""
+    """這句話句首或句尾叫的是誰（「阿明你這張…」「…對吧阿明」「@阿明#1234 你看」）：`people` 是 {user_id: 他的各種名字}，
+    回叫到的那個人；沒叫人、叫到兩個人都回 None。"""
     from llm.persona.member_names import name_parts
 
-    clauses = [c.lstrip("@") for c in _CLAUSE_SPLIT.split(text.strip()) if c.lstrip("@")]
+    clauses = [_ANCHOR_TAIL.sub("", c).lstrip("@＠") for c in _CLAUSE_SPLIT.split(text.strip())]
+    clauses = [c for c in clauses if c]
     if not clauses:
         return None
     first, last = clauses[0].lower(), clauses[-1].lower()
@@ -2198,20 +2202,31 @@ def _discord_names(author) -> list:
     return [getattr(author, key, None) for key in ("display_name", "global_name", "name")]
 
 
-def _addressed_author(reply: str, thread_map: dict):
-    """她句首或句尾叫的是聊天紀錄裡哪一位群友；沒叫人、叫了兩個人都回 None。
-
-    只認 Discord 上的名字（顯示名稱、全域名稱、帳號名），自介的暱稱不算：要拿來改掛回覆，寧可少認也不要認錯。"""
-    authors = {msg.author.id: msg.author for msg in thread_map.values() if not getattr(msg.author, "bot", False)}
-    named = _addressed(reply, {uid: _discord_names(author) for uid, author in authors.items()})
-    return authors.get(named) if named is not None else None
-
-
 def _aliases_of(guild_id: int, user_ids: list) -> dict:
     """這些人在自介、印象裡登記的名字（{user_id 字串: [欄位原樣…]}，一欄多個的由 `merge_names` 拆）。同步，呼叫端丟執行緒。"""
     from llm.storage.member_profile_store import get_member_profile_store
 
     return get_member_profile_store().aliases_for_users(guild_id=guild_id, user_ids=[str(u) for u in user_ids])
+
+
+async def _names_of(guild_id: Optional[int], authors: dict) -> dict:
+    """{user_id: 他的各種名字}：Discord 名字（顯示名稱、全域名稱、帳號名）加上自介、印象登記的暱稱。
+    群友多半用暱稱叫人，只比 Discord 名字的話，她用暱稱叫的那些全部認不出來。暱稱查不到（資料庫出錯）時只用 Discord 名字。"""
+    from llm.persona.member_names import merge_names
+
+    aliases = await asyncio.to_thread(_aliases_of, guild_id, list(authors)) if guild_id is not None and authors else {}
+    return {uid: merge_names([n for n in _discord_names(author) if n], aliases.get(str(uid), []))
+            for uid, author in authors.items()}
+
+
+async def _addressed_author(guild_id: Optional[int], reply: str, thread_map: dict):
+    """她句首或句尾叫的是聊天紀錄裡哪一位群友；沒叫人、叫了兩個人都回 None。
+
+    名字用 `_names_of`（含暱稱）。暱稱可能剛好是常用詞，或兩個人登記了同一個：撞到兩個人時算兩個都叫到、回 None，
+    不會因此改掛；常用詞造成的誤判看 dry_run 的紀錄再決定要不要開 on。"""
+    authors = {msg.author.id: msg.author for msg in thread_map.values() if not getattr(msg.author, "bot", False)}
+    named = _addressed(reply, await _names_of(guild_id, authors))
+    return authors.get(named) if named is not None else None
 
 
 async def _misread_note(message: discord.Message, replied_msg, thread_map: dict) -> str:
@@ -2228,19 +2243,14 @@ async def _misread_note(message: discord.Message, replied_msg, thread_map: dict)
         return ""
     authors = {msg.author.id: msg.author for msg in thread_map.values() if not getattr(msg.author, "bot", False)}
     authors[message.author.id] = message.author
-    from llm.persona.member_names import merge_names
-
-    aliases = await asyncio.to_thread(_aliases_of, message.guild.id, list(authors))
-    people = {uid: merge_names([n for n in _discord_names(author) if n], aliases.get(str(uid), []))
-              for uid, author in authors.items()}
-    named = _addressed(semantic_message_text(replied_msg), people)
+    named = _addressed(semantic_message_text(replied_msg), await _names_of(message.guild.id, authors))
     if named is None or named == message.author.id:
         return ""
     return (f"（你這句叫的是 {name_with_anchor(authors[named])}，當時卻用回覆掛在 {name_with_anchor(anchored)} 的訊息上，"
             f"他可能以為你在說他）")
 
 
-def _check_target(anchor, line_choice: int, reply: str, inputs: _Inputs):
+async def _check_target(guild_id: Optional[int], anchor, line_choice: int, reply: str, inputs: _Inputs):
     """自發插話要掛的那則，對不對得上她句首句尾叫的人（開關 `ambient_target_check_mode`）。回最後要掛的那則或 None。
 
     她常常內容是對甲講、句尾也叫甲，第一行卻選了乙那則：Discord 上看起來是在回乙，乙會以為在說他。
@@ -2249,7 +2259,7 @@ def _check_target(anchor, line_choice: int, reply: str, inputs: _Inputs):
     mode = switches.current().ambient_target_check_mode
     if mode == "off" or anchor is None:
         return anchor
-    named = _addressed_author(reply, inputs.thread_map)
+    named = await _addressed_author(guild_id, reply, inputs.thread_map)
     if named is None or named.id == anchor.author.id:
         return anchor
     better_no = max(no for no, msg in inputs.thread_map.items() if msg.author.id == named.id)
@@ -2272,7 +2282,8 @@ async def _deliver(
     trace_id = inputs.trace_id
     anchor = None   # 自發時模型選的那則（reply 錨點）；directed 時維持 None
     if not directed and line_choice is not None:
-        anchor = _check_target(inputs.thread_map.get(line_choice), line_choice, reply, inputs)
+        guild_id = message.guild.id if message.guild else None
+        anchor = await _check_target(guild_id, inputs.thread_map.get(line_choice), line_choice, reply, inputs)
         if anchor is not None and anchor.author.id in gate.cold_ids:
             _log_skip(message.channel.id, f"模型選了 #{line_choice}，是最近罵過它的人的話 → 不送")
             return None

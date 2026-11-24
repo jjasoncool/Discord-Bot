@@ -137,6 +137,12 @@ class PassFlowTests(unittest.TestCase):
         self.search_tools = None
         self.deleted = ["[11/11 20:57] 某人#0001【已刪，發出後 2 秒刪掉】: 打錯了"]
         self.deleted_calls = []
+        self.aliases = {}          # user_id 字串 → 自介、印象登記的暱稱
+        self.alias_lookups = []    # 查過哪些人的暱稱（伺服器, 哪些人）
+
+    def _lookup_aliases(self, guild_id, user_ids):
+        self.alias_lookups.append((guild_id, sorted(user_ids)))
+        return {str(u): list(self.aliases[str(u)]) for u in user_ids if str(u) in self.aliases}
 
     def _model_says(self, reply, error_kind=None):
         self.llm.generate_reply.return_value = SimpleNamespace(
@@ -201,6 +207,7 @@ class PassFlowTests(unittest.TestCase):
             _log_skip=lambda cid, reason: self.skips.append(reason),
             _record_ambient_interaction=self.record_interaction,
             _get_llm=lambda: self.llm,
+            _aliases_of=self._lookup_aliases,
         )
         self.evaluate_hook = stubs["evaluate_hook"]
         self.persona_builder = stubs["_build_persona_context"]
@@ -1192,10 +1199,8 @@ class PassFlowTests(unittest.TestCase):
         self.replied.author = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇紫")
         msg = _message("我哪有認領", reference=SimpleNamespace(message_id=6001, resolved=self.replied))
         msg.author = speaker
-        found = aliases if aliases is not None else {str(EARLIER_AUTHOR): ["小甲, 阿甲"]}
-        with mock.patch.object(ambient_reply, "_aliases_of", lambda guild_id, ids: {
-                uid: [n.strip() for raw in names for n in raw.split(",")] for uid, names in found.items()}):
-            self._run(msg, directed=True)
+        self.aliases = aliases if aliases is not None else {str(EARLIER_AUTHOR): ["小甲, 阿甲"]}
+        self._run(msg, directed=True)
         return self._generate_kwargs()["replied_to_text"]
 
     def test_a_reply_to_her_misplaced_line_says_who_she_was_calling(self):
@@ -1281,6 +1286,34 @@ class PassFlowTests(unittest.TestCase):
 
     def test_off_does_not_look(self):
         checked = self._check("off", "#2\n阿明你這張圖哪來的")
+        self.second.reply.assert_awaited_once()
+        self.assertEqual([], checked)
+        self.assertEqual([], self.alias_lookups)          # 關著連暱稱都不查
+
+    def test_a_nickname_from_the_intro_counts_as_naming_him(self):
+        """群友多半用暱稱叫人：自介、印象登記的暱稱也算她在叫那個人。"""
+        self.aliases = {str(EARLIER_AUTHOR): ["明哥"]}
+        checked = self._check("dry_run", "#2\n明哥你這張圖哪來的")
+        self.assertEqual(1, len(checked))
+        self.assertIn("改掛 #1", checked[0])
+        self.assertEqual(1, len(self.alias_lookups))
+        guild_id, looked_up = self.alias_lookups[0]
+        self.assertEqual(GUILD_ID, guild_id)
+        self.assertIn(EARLIER_AUTHOR, looked_up)
+
+    def test_a_name_written_the_way_the_chat_lines_show_it_still_counts(self):
+        """她照聊天紀錄的寫法叫人：「名字#尾碼」放句尾、全形的「＠名字#尾碼」放句首都算。"""
+        tail = str(EARLIER_AUTHOR)[-4:]
+        for reply in (f"#2\n這張圖是你的吧，阿明#{tail}", f"#2\n＠阿明#{tail} 這張圖哪來的"):
+            with self.subTest(reply):
+                checked = self._check("on", reply)
+                self.first.reply.assert_awaited_once()
+                self.second.reply.assert_not_awaited()
+                self.assertEqual(1, len(checked))
+
+    def test_a_nickname_two_people_share_changes_nothing(self):
+        self.aliases = {str(EARLIER_AUTHOR): ["老大"], str(BYSTANDER): ["老大"]}
+        checked = self._check("on", "#2\n老大你這張圖哪來的")
         self.second.reply.assert_awaited_once()
         self.assertEqual([], checked)
 
