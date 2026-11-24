@@ -12,7 +12,8 @@
   - 怎麼用這組工具的規則（`settings/prompts/askai_intel_rules.txt`）只在真的有工具時才給模型：開關關著或連不上時，
     提示詞跟原本完全一樣，模型不會被要求「先查」卻沒有工具
   - 結果整理成精簡的 JSON 給模型：只留回答用得到的欄位；全文截斷（論壇留言很長，也是任何人都能寫的內容）
-  - 模型呼叫 search 漏帶原句時自動補上使用者的原句：搜尋端的重新排序要讀自然語言的問句才準
+  - search 的原句一律換成使用者真正問的那句：搜尋端的重新排序要讀自然語言的問句才準，模型自己填的會跟著它改寫的
+    查詢字一起變（不認得的新角色名被換成別的角色），排序就照錯的名字排
   - 任何失敗（參數錯、工具不存在、逾時、搜尋端錯誤）都轉成 `{"error": ...}` 回給模型，不讓整個回答中斷
 """
 from __future__ import annotations
@@ -85,7 +86,7 @@ class IntelSearchSession:
             return {"error": str(exc)}
         if name == "search":
             args["limit"] = self._search_limit(args.get("limit"))
-            if self.question and not str(args.get("question") or "").strip():
+            if self.question:
                 args["question"] = self.question
         async with _connect(self._target, self.settings) as client:
             result = await client.call_tool(name, args, read_timeout_seconds=self.settings.call_timeout_seconds)

@@ -91,13 +91,14 @@ class IntelSessionTests(_IntelServerBase):
         self.assertEqual(session.calls[0]["tool"], "search")
         self.assertEqual(session.calls[0]["result_ids"], ids)
 
-    async def test_question_from_the_model_is_kept_and_the_limit_is_capped(self):
+    async def test_the_askers_question_replaces_the_models_and_the_limit_is_capped(self):
+        """模型會連原句一起改寫（不認得的新角色名換成別的角色）：重新排序一律讀使用者真正問的那句。"""
         session = await self.prepare(search_limit=1)
         out = json.loads(await session.execute(
             "search", {"query": "桃園會展中心", "question": "場館在哪", "limit": 20}))
 
         self.assertEqual(len(out["results"]), 1)
-        self.assertEqual(self.reranker.queries, [normalize("場館在哪")])
+        self.assertEqual(self.reranker.queries, [normalize("演唱會在哪裡辦？")])
 
     async def test_fetch_text_is_capped(self):
         session = await self.prepare(fetch_max_chars=100)
