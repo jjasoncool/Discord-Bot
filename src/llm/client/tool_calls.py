@@ -5,6 +5,7 @@ OpenAI 相容 API 的協議：模型回 `tool_calls` 後，下一輪的 messages
 tool_calls），再對**每個** tool_call_id 各回一則 `role: tool`——少一則或 id 對不上，後端會拒絕或模型會亂掉。
 這份格式只寫一次：人格萃取的 agent 與 /askai 的情報搜尋都用這裡；迴圈怎麼跑、預算怎麼算、工具怎麼執行，
 留給各自的呼叫端。幾組工具要一起交給同一個工具輪時用 `combine_runners`（/askai 的遊戲情報＋網路搜尋）。
+模型把工具呼叫寫成文字（不帶工具的呼叫、後端沒解析出來）時，用 `has_tool_call_text` 認，那種回答不能貼給人看。
 """
 from __future__ import annotations
 
@@ -102,3 +103,13 @@ def tool_message(call: dict[str, Any], content: str) -> dict[str, object]:
     """工具的執行結果（或錯誤、佔位字串），對應回模型發出的那一個 tool_call。"""
     name, _ = call_name_and_arguments(call)
     return {"role": "tool", "tool_call_id": call.get("id"), "name": name, "content": content}
+
+
+#: 工具呼叫被寫成文字時會出現的標記（模型的工具呼叫模板：`<tool_call>`、`<function=名稱>`）
+_TOOL_CALL_MARKERS = ("<tool_call>", "</tool_call>", "<function=")
+
+
+def has_tool_call_text(text: str) -> bool:
+    """回答裡有沒有工具呼叫漏成的文字：不帶工具的呼叫（想太久關掉思考重答、查滿輪數後的一般呼叫）裡，模型照著前面的
+    工具輪接著寫「再讀一篇」，就會把呼叫寫成文字；那不是回答，貼出去群友只會看到一段標記。"""
+    return any(marker in (text or "") for marker in _TOOL_CALL_MARKERS)

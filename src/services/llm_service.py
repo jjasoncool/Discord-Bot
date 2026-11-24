@@ -49,7 +49,7 @@ from pathlib import Path
 from llm.client.gpu_gate import GpuBusy, current_owner, gpu_exclusive, stream_exclusive, wait_at_most
 from llm.client.backend_admin import admin_for, chat_style_for, snapshot_probes
 from llm.client.embedding_client import make_safe_llm_embedding
-from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, tool_message
+from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, has_tool_call_text, tool_message
 from llm.preprocess.vision_image import is_universal_image, to_png_first_frame
 from llm.prompt.prompt_builder import build_prompt_bundle
 from llm.client.http_client import (
@@ -266,6 +266,8 @@ class ChatMessageResult:
 TRUNCATED_NOTE = "（回答到長度上限被截斷）"
 #: 關掉思考重答仍沒有答案時回給使用者的話：題目本身多半不長，是模型想不完，叫人「拆小」會誤導
 THOUGHT_TOO_LONG_REPLY = "⚠️ 這題想太久，沒整理出答案。換個問法再問一次看看。"
+#: 回答裡只有工具呼叫漏成的文字（`has_tool_call_text`）時回給使用者的話：查到一半、沒寫出答案
+TOOL_TEXT_REPLY = "⚠️ 這題查到一半沒整理出答案，換個問法再問一次看看。"
 #: 撞到長度上限時記進 anomaly log 的思考結尾長度：看得出卡在哪就夠，整段會撐爆 log
 REASONING_TAIL_CHARS = 1500
 #: 查滿輪數還想查時提醒模型的話（/askai 的語氣：要它回答）。插話另給自己那句（`generate_reply` 的 `tool_nudge`）：
@@ -283,7 +285,7 @@ class GenerateReplyResult:
     reply: str
     prompt_record_log: str
     messages_sent: list[dict[str, object]]
-    error_kind: Optional[str] = None  # None=success / 'no_choices' / 'empty_content' / 'http_error' / 'timeout' / 'connection' / 'model_swap'（換模型沒做成、沒送出）/ 'unknown'
+    error_kind: Optional[str] = None  # None=success / 'no_choices' / 'empty_content' / 'http_error' / 'timeout' / 'connection' / 'model_swap'（換模型沒做成、沒送出）/ 'length'（想太久沒答案）/ 'tool_text'（回答只是工具呼叫漏成的文字）/ 'unknown'
 
     def __iter__(self):
         yield self.reply
@@ -1420,12 +1422,24 @@ class LLMService:
             return bundle.prompt_record_log + "\n<tool_rounds>\n" + "\n".join(transcript) + "\n</tool_rounds>"
 
         async def without_thinking(retry_messages: list[dict[str, object]]) -> str:
-            # 想太久的補救：關掉思考、不帶工具，用已經查到的資料再答一次（同樣的設定重跑只會再想完一次）
+            # 想太久的補救：關掉思考、不帶工具，用已經查到的資料再答一次（同樣的設定重跑只會再想完一次）。
+            # 前面有工具輪時先講明不能再查：不講的話模型照著前面的工具輪接著寫「再讀一篇」，呼叫就漏成文字
+            if any(message.get("role") == "tool" for message in retry_messages):
+                retry_messages = [*retry_messages, {"role": "user", "content": tool_nudge or TOOL_ROUNDS_NUDGE}]
             return await self.chat_raw(
                 model=target_model, messages=retry_messages, think=False, temperature=temperature,
                 top_p=top_p, repeat_penalty=repeat_penalty, num_ctx=num_ctx, timeout=timeout,
                 keep_alive=keep_alive, max_tokens=max_tokens, trace_id=trace_id,
             )
+
+        def finished(reply: str, messages: list[dict[str, object]], transcript: list[str]) -> GenerateReplyResult:
+            # 工具輪之後的回答（含關掉思考重答、不帶工具的退路）偶爾只是一段工具呼叫的文字：不能當回答送出
+            if use_tools and has_tool_call_text(reply):
+                logger.warning("LLM 回答夾著工具呼叫的原文 trace=%s，不當回答", trace_label)
+                return GenerateReplyResult(reply=TOOL_TEXT_REPLY, prompt_record_log=record_log(transcript),
+                                           messages_sent=messages, error_kind="tool_text")
+            return GenerateReplyResult(reply=reply, prompt_record_log=record_log(transcript), messages_sent=messages,
+                                       error_kind=None)
 
         try:
             reply, final_messages, transcript = await answer(sent_messages)
@@ -1438,12 +1452,7 @@ class LLMService:
                     final_messages = retry_messages
                 except (LLMAPIError, LlmTimeoutError, LlmConnectionError) as retry_exc:
                     logger.warning("LLM 關掉思考重答仍失敗 trace=%s：%s，照截斷的回答", trace_label, retry_exc)
-            return GenerateReplyResult(
-                reply=reply,
-                prompt_record_log=record_log(transcript),
-                messages_sent=final_messages,
-                error_kind=None,
-            )
+            return finished(reply, final_messages, transcript)
         except LLMAPIError as exc:
             # 帶了非 jpeg/png 的圖而請求失敗 → 可能是後端解不了那個格式（gif/webp 支援度看模型）。
             # 退成 PNG 第一幀重試一次。刻意不預先轉檔：那會把「讀得懂 gif 的模型」一起打死。
@@ -1457,12 +1466,7 @@ class LLMService:
                 )
                 try:
                     reply, final_messages, transcript = await answer(downgraded)
-                    return GenerateReplyResult(
-                        reply=reply,
-                        prompt_record_log=record_log(transcript),
-                        messages_sent=final_messages,
-                        error_kind=None,
-                    )
+                    return finished(reply, final_messages, transcript)
                 except Exception as retry_exc:
                     logger.warning("退成 PNG 後仍失敗 trace=%s：%s", trace_label, retry_exc)
             if exc.kind == "model_swap":
@@ -1488,12 +1492,7 @@ class LLMService:
                     try:
                         reply = await without_thinking(retry_messages)
                         logger.info("LLM 關掉思考重答 trace=%s：有回答", trace_label)
-                        return GenerateReplyResult(
-                            reply=reply,
-                            prompt_record_log=record_log(transcript_so_far),
-                            messages_sent=retry_messages,
-                            error_kind=None,
-                        )
+                        return finished(reply, retry_messages, transcript_so_far)
                     except (LLMAPIError, LlmTimeoutError, LlmConnectionError) as retry_exc:
                         logger.warning("LLM 關掉思考重答仍失敗 trace=%s：%s", trace_label, retry_exc)
                 return GenerateReplyResult(

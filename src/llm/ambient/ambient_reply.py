@@ -104,6 +104,7 @@ from llm.preprocess.emoji_text_utils import (
     strip_preview_markers,
 )
 from llm.client.gpu_gate import foreground_recently_active, stream_busy
+from llm.client.tool_calls import has_tool_call_text
 from sys_settings import switches
 from sys_settings.time_settings import APP_TZ
 from llm.preprocess.vision_image import (
@@ -2079,8 +2080,8 @@ async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tupl
     line_choice, reply = _parse_line_choice(raw_reply)
     if result.error_kind:
         outcome = f"error:{result.error_kind}"
-    elif "<tool_call>" in raw_reply or "</tool_call>" in raw_reply:
-        outcome = "pass"   # 工具呼叫漏成文字：不能貼進群裡
+    elif has_tool_call_text(raw_reply):
+        outcome = "pass"   # 工具呼叫漏成文字：不能貼進群裡（`generate_reply` 在工具輪之後也會擋，這裡擋沒帶工具的那幾次）
         logger.info("ambient 回答夾著工具呼叫的原文，整則不送 trace=%s", inputs.trace_id)
     elif raw_reply.endswith(TRUNCATED_NOTE):
         outcome = "pass"   # 關掉思考重答後仍被上限切斷：半句話與那行註記都不能貼進群裡

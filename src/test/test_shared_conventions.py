@@ -380,6 +380,23 @@ def _find_unrestricted_image_decoding_in_tree(tree: ast.AST) -> list[int]:
     return sorted(hits)
 
 
+def _find_tool_call_text_checks(path: Path) -> list[int]:
+    """自己判斷「回答裡有沒有工具呼叫漏成的文字」（`"<tool_call>" in reply` 這種）。標記不只一種，各寫一份就會有地方
+    漏認，漏掉的那段標記會原樣貼給群友。字串常數在 regex 前會被遮掉，所以走 AST。"""
+    return _find_tool_call_text_checks_in_tree(_parse(path))
+
+
+def _find_tool_call_text_checks_in_tree(tree: ast.AST) -> list[int]:
+    markers = ("<tool_call>", "</tool_call>", "<function=")
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops) \
+                and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) \
+                and any(marker in node.left.value for marker in markers):
+            hits.append(node.lineno)
+    return hits
+
+
 def _find_hardcoded_bahamut_floor_urls(path: Path) -> list[int]:
     """找寫死的巴哈「單一樓層」網址（`Co.php`）。走 AST 的理由同 `_find_hardcoded_article_urls`。
 
@@ -965,6 +982,12 @@ def _find_guardrails_path_uses(path: Path) -> list[int]:
 
 
 RULES = [
+    Rule(
+        name="回答裡有沒有工具呼叫漏成的文字",
+        finder=_find_tool_call_text_checks,
+        canonical="llm.client.tool_calls.has_tool_call_text（generate_reply 在工具輪之後的每個出口都檢查）",
+        allowed={"llm/client/tool_calls.py"},
+    ),
     Rule(
         name="讀文章裡的圖：下載網址",
         finder=_find_unchecked_image_downloads,
@@ -1670,6 +1693,26 @@ class DirectModelLoadFinderTests(unittest.TestCase):
             "data = json.load(fp)\n"
             "model.load(path)\n"
             "svc.release_model('m')\n"
+        )
+        self.assertEqual(self._scan(src), [])
+
+
+class ToolCallTextFinderTests(unittest.TestCase):
+    """「回答裡有沒有工具呼叫原文只判斷一次」的偵測器：抓拿標記字串做 `in` 判斷的地方，不抓說明文字。"""
+
+    def _scan(self, src):
+        return _find_tool_call_text_checks_in_tree(ast.parse(src))
+
+    def test_catches_hand_written_marker_checks(self):
+        src = (
+            'if "<tool_call>" in raw_reply:\n    pass\n'
+            'ok = "<function=" not in text\n'
+        )
+        self.assertEqual(self._scan(src), [1, 3])
+
+    def test_docstrings_and_the_shared_helper_call_pass(self):
+        src = (
+            'def f(reply):\n    """回答裡夾著 <tool_call> 就不送。"""\n    return has_tool_call_text(reply)\n'
         )
         self.assertEqual(self._scan(src), [])
 

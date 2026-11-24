@@ -29,6 +29,7 @@ from llm.client.tool_calls import (  # noqa: E402
     assistant_message,
     call_name_and_arguments,
     combine_runners,
+    has_tool_call_text,
     parse_arguments,
     tool_message,
 )
@@ -116,6 +117,20 @@ class GuardTests(unittest.TestCase):
             path.write_text('a = {"role": "tool", "content": "x"}\nb = {"tool_call_id": "1"}\nc = {"role": "user"}\n',
                             encoding="utf-8")
             self.assertEqual(_find_tool_call_messages(path), [1, 2])
+
+
+
+class ToolCallTextTest(unittest.TestCase):
+    def test_tool_calls_written_as_text_are_recognised(self):
+        for text in ("<tool_call>\n<function=fetch>\n<parameter=id>\nptt:1\n</parameter>\n</function>\n</tool_call>",
+                     "我再查一下 <function=search>", "</tool_call>"):
+            with self.subTest(text=text[:20]):
+                self.assertTrue(has_tool_call_text(text))
+
+    def test_ordinary_answers_and_empty_text_are_not(self):
+        for text in ("莉莉的技能順序是共鳴回路 > 共鳴解放", "", None, "function 是什麼意思"):
+            with self.subTest(text=text):
+                self.assertFalse(has_tool_call_text(text))
 
 
 if __name__ == "__main__":

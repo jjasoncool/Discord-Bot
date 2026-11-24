@@ -219,6 +219,15 @@ class GenerateReplyToolTests(unittest.IsolatedAsyncioTestCase):
         await self.ask(runner, max_tool_rounds=2, after_limit_tools=frozenset({"fetch"}), after_limit_rounds=1)
         self.assertEqual([name for name, _ in runner.executed], ["fetch", "search"])
 
+    async def test_a_plain_fallback_that_only_writes_a_tool_call_is_not_the_answer(self):
+        """查滿、提醒後還要查，改用不帶工具的呼叫：那次也可能只寫出一段工具呼叫的文字。"""
+        self.replies = [wants(call("c1")), wants(call("c2")), wants(call("c3"))]
+        self.svc.chat_raw = mock.AsyncMock(return_value="<tool_call><function=search></function></tool_call>")
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.ask(FakeRunner(), max_tool_rounds=1)
+        self.assertEqual("tool_text", result.error_kind)
+        self.assertNotIn("<function=", result.reply)
+
     async def test_a_preamble_with_more_tool_calls_is_not_sent_as_the_answer(self):
         self.replies = [wants(call("c1")), wants(call("c2")),
                         ChatMessageResult(content="讓我再查一下 3.2 的卡池。", tool_calls=[call("c3")],
@@ -410,7 +419,8 @@ class CutOffAnswerTests(GenerateReplyToolTests):
         self.assertEqual(result.reply, "一般回答")                           # chat_raw 關掉思考的那次
         plain = self.svc.chat_raw.await_args.kwargs
         self.assertIs(plain["think"], False)
-        self.assertEqual(plain["messages"][-1]["role"], "tool", "重答帶著已經查到的資料")
+        self.assertEqual(plain["messages"][-2]["role"], "tool", "重答帶著已經查到的資料")
+        self.assertIn("不能再查了", plain["messages"][-1]["content"])
 
     async def test_still_cut_off_without_thinking_keeps_the_note(self):
         self.svc.chat_raw = mock.AsyncMock(return_value="又是半句\n" + TRUNCATED_NOTE)
@@ -466,8 +476,36 @@ class ThoughtTooLongTests(GenerateReplyToolTests):
 
         self.assertEqual(result.reply, "一般回答")
         retry_messages = self.svc.chat_raw.await_args.kwargs["messages"]
-        self.assertEqual(retry_messages[-1]["role"], "tool")          # 查到的資料跟著重答，不白查
+        self.assertEqual(retry_messages[-2]["role"], "tool")          # 查到的資料跟著重答，不白查
+        self.assertEqual(retry_messages[-1]["role"], "user")          # 先講明不能再查，不然會把呼叫寫成文字
+        self.assertIn("不能再查了", retry_messages[-1]["content"])
         self.assertIs(self.svc.chat_raw.await_args.kwargs["think"], False)
+
+    async def test_a_retry_that_only_writes_a_tool_call_is_not_the_answer(self):
+        """想太久關掉思考重答，模型照著前面的工具輪把「再讀一篇」寫成文字：那段標記不能當回答送出。"""
+        calls = {"n": 0}
+
+        async def chat_with_tools(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return wants(call("c1"))
+            raise thought_too_long()
+
+        self.svc.chat_with_tools = chat_with_tools
+        self.svc.chat_raw = mock.AsyncMock(return_value="<tool_call>\n<function=fetch>\n</function>\n</tool_call>")
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.ask(FakeRunner(), max_tokens=4096)
+
+        self.assertEqual("tool_text", result.error_kind)
+        self.assertNotIn("<tool_call>", result.reply)
+        self.assertIn("查到一半", result.reply)
+
+    async def test_without_tools_a_retry_needs_no_reminder(self):
+        self.svc.chat_raw = mock.AsyncMock(side_effect=[thought_too_long(), "不思考的回答"])
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            await self.svc.generate_reply(prompt="翻譯一下", max_tokens=4096)
+        retry_messages = self.svc.chat_raw.await_args.kwargs["messages"]
+        self.assertNotIn("不能再查了", str(retry_messages[-1].get("content")))
 
     async def test_plain_answer_running_out_is_answered_once_without_thinking(self):
         self.svc.chat_raw = mock.AsyncMock(side_effect=[thought_too_long(), "不思考的回答"])
