@@ -4,12 +4,18 @@
 架構定位：AI 功能（`llm.ambient`）。依賴 `llm.storage.knowledge_store`（發布的可信條目、人物、事件）、
   `llm.persona.member_names`（詞是不是撞到群友的名字）、`utils.chinese_text`（字界判斷，跟群友名字比對同一份）、
   `sys_settings.switches`。上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）把回傳的幾行交給
-  `generate_reply(knowledge_context=)`。
+  `generate_reply(knowledge_context=)`；主控台的退回（`commands.llm_commands.PersonalityCommands`）叫 `invalidate`、
+  清單用 `category_label`；狀態面板（`commands.admin_status`）讀 `snapshot`、兩邊都先問 `switched_off`。
 
 介面：
 - `KnowledgeIndex(published, entities=)`：記憶體裡的比對表；`match(text, on=, member_parts=, limit=)` → `Match` 清單
   （詞、碰到的字、照日期挑的詞義）；`entities_in(text, member_parts=)` → 問句裡提到的人物 id。
-- `KnowledgeCache(store=, ttl_seconds=, clock=)`：從資料庫讀發布清單與人物，過期才重讀（讀不到留著舊的）；`index()`。
+- `KnowledgeCache(store=, ttl_seconds=, clock=)`：從資料庫讀發布清單與人物，過期才重讀（讀不到留著舊的）；`index()`、
+  `drop(sense_ids)`（退回的詞義馬上從手上的清單拿掉，下一則重讀）、`state()` → `CacheState`。
+- `category_label(category)`：類別代號 → 中文（新聞、梗…；主控台的清單也用）。
+- `switched_off()`：夜間資料庫的開關都關著（主控台清單、狀態面板重測這時不讀資料庫、不建表）。
+- `invalidate(sense_ids=())`：群主退回條目後叫，等於共用那份的 `drop`；`snapshot()` → `CacheState`（幾個詞、上次讀成功的
+  時刻、上次讀失敗的原因與時刻），狀態面板讀、不碰資料庫。
 - `knowledge_lines(text, *, now, member_parts=, cache=)`：開關 `knowledge_inject_mode` 開著才比對，回要放進對話內容的
   幾行（最多 `MAX_LINES` 條）或 None。
 - `timeline_lines(question, *, now, member_parts=, cache=)`：/askai 的時間軸：問句裡的時間詞換成日期範圍的事件、提到的
@@ -23,6 +29,8 @@
 - 一個詞有好幾個詞義：日期落在活躍期的那個優先，都不在就用最近的那個；帶日期，她才知道是哪時候的事。只帶可信的
   （發布清單本來就只有可信的）。插話不附網址。
 - 每條一兩句（`LINE_CHARS` 字內）、最多 `MAX_LINES` 條；同一個詞只帶一次。
+- 退回要馬上生效：退回的詞義先從手上的清單拿掉，而且在「退回之後才開始讀」的那一次讀成功之前，讀回來的都再濾一次
+  （退回時剛好有一次在讀，讀到的是退回前的資料；重讀失敗則留著舊清單，舊清單裡也已經拿掉了）。
 """
 from __future__ import annotations
 
@@ -31,7 +39,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 from llm.persona.member_names import names_member
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError, Published
@@ -89,13 +97,18 @@ def _recency(entry: Published) -> date:
 
 class KnowledgeIndex:
     def __init__(self, published: Iterable[Published], entities: Iterable[tuple[int, str, tuple[str, ...]]] = ()):
+        self._published = list(published)
         self._by_term: dict[int, list[Published]] = {}
-        for entry in published:
+        for entry in self._published:
             self._by_term.setdefault(entry.term_id, []).append(entry)
         self._entities = list(entities)
 
     def __len__(self) -> int:
         return len(self._by_term)
+
+    def without(self, sense_ids: Iterable[int]) -> "KnowledgeIndex":
+        gone = set(sense_ids)
+        return KnowledgeIndex([e for e in self._published if e.sense_id not in gone], self._entities)
 
     def _pick(self, entries: list[Published], on: date) -> Published:
         covering = [e for e in entries if _covers(e, on)]
@@ -133,9 +146,13 @@ class KnowledgeIndex:
         return hits
 
 
+def category_label(category: str) -> str:
+    return _CATEGORY_LABELS.get(category, category)
+
+
 def line_for(match: Match) -> str:
     entry = match.entry
-    label = _CATEGORY_LABELS.get(entry.category, entry.category)
+    label = category_label(entry.category)
     when = (f"{entry.event_date:%Y-%m-%d}" if entry.event_date
             else f"群裡 {entry.first_seen:%Y-%m} 起" if entry.first_seen else "")
     text = (entry.group_usage or entry.meaning or "").strip().replace("\n", " ")
@@ -145,6 +162,14 @@ def line_for(match: Match) -> str:
     return f"{head}：{text}"
 
 
+class CacheState(NamedTuple):
+    """狀態面板看的：手上的清單幾個詞、上次讀成功的時刻、上次讀失敗的原因與時刻（之後讀成功就清掉）。時刻是 `clock()` 的值。"""
+    count: int
+    loaded_at: Optional[float]
+    error: Optional[str] = None
+    error_at: Optional[float] = None
+
+
 class KnowledgeCache:
     def __init__(self, store: Optional[KnowledgeStore] = None, *, ttl_seconds: float = 900,
                  clock: Callable[[], float] = time.monotonic):
@@ -152,25 +177,63 @@ class KnowledgeCache:
         self.ttl = ttl_seconds
         self.clock = clock
         self._index = KnowledgeIndex([])
+        self._next_read: Optional[float] = None       # None＝下一次比對前要讀
         self._loaded_at: Optional[float] = None
+        self._error: Optional[tuple[str, float]] = None
+        self._generation = 0                          # 每退回一次加一
+        self._dropped: dict[int, int] = {}            # 退回的詞義 → 退回時的世代
         self._lock = asyncio.Lock()
 
+    def _due(self) -> bool:
+        return self._next_read is None or self.clock() >= self._next_read
+
+    def drop(self, sense_ids: Iterable[int] = ()) -> None:
+        self._generation += 1
+        for sense_id in sense_ids:
+            self._dropped[int(sense_id)] = self._generation
+        if self._dropped:
+            self._index = self._index.without(self._dropped)
+        self._next_read = None
+
+    def state(self) -> CacheState:
+        error, error_at = self._error or (None, None)
+        return CacheState(len(self._index), self._loaded_at, error, error_at)
+
     async def index(self) -> KnowledgeIndex:
-        if self._loaded_at is not None and self.clock() - self._loaded_at < self.ttl:
+        if not self._due():
             return self._index
         async with self._lock:
-            if self._loaded_at is None or self.clock() - self._loaded_at >= self.ttl:
+            if self._due():
+                started = self._generation
                 try:
                     published = await asyncio.to_thread(self.store.trusted_published)
                     entities = await asyncio.to_thread(self.store.entities)
-                    self._index = KnowledgeIndex(published, entities)
-                except KnowledgeStoreError as exc:   # 讀不到就用舊的，下次再試
+                except KnowledgeStoreError as exc:   # 讀不到就用舊的（退回的已經拿掉），過一個週期再試
                     logger.warning("夜間資料庫：發布清單讀不到，沿用舊的：%s", exc)
-                self._loaded_at = self.clock()
+                    self._error = (str(exc), self.clock())
+                else:
+                    # 退回之後才開始讀的，讀到的就是退回後的資料，那幾條不用再濾
+                    self._dropped = {sid: gen for sid, gen in self._dropped.items() if gen > started}
+                    self._index = KnowledgeIndex(published, entities).without(self._dropped)
+                    self._loaded_at, self._error = self.clock(), None
+                self._next_read = self.clock() + self.ttl
         return self._index
 
 
 _CACHE: Optional[KnowledgeCache] = None
+
+
+def switched_off() -> bool:
+    return switches.current().knowledge_inject_mode != "on"
+
+
+def invalidate(sense_ids: Iterable[int] = ()) -> None:
+    if _CACHE is not None:
+        _CACHE.drop(sense_ids)
+
+
+def snapshot() -> CacheState:
+    return _CACHE.state() if _CACHE is not None else CacheState(0, None)
 
 
 def _cache(cache: Optional[KnowledgeCache]) -> KnowledgeCache:

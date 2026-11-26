@@ -1,8 +1,9 @@
 """夜間資料庫（新聞、名詞、梗）的七張表與存取：詞、別名、詞義、佐證、事件、人物、執行紀錄。
 
 架構定位：服務層（`llm.storage.knowledge_store`）。依賴 `sys_settings.llm_settings` 的連線（pgvector 那個 Postgres）；
-  不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、夜間組工作包與寫回、發布、比對）、主控台
-  （本週新升的、退回）。
+  不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、夜間組工作包與寫回、發布、比對）、
+  `commands.llm_commands.PersonalityCommands`（主控台的本週新升的、退回）、`commands.admin_status`（狀態面板重測：
+  最近一輪、各狀態數量）。
 
 介面：
 - 資料：`Term`（詞：種類、要不要完整比對、來源、狀態）、`Sense`（詞義：原意、群裡的用法、類別、狀態、日期、誰寫的、熱度）、
@@ -15,8 +16,10 @@
     `promoted_since(since)`（主控台：這段時間新升的）。
   - 事件與人物：`add_event(event)` → id、`events_between(start, end)`（/askai 的時間軸）、`upsert_entity(name, aliases)` → id、
     `entities()`（全部人物與別名，白天比對用）、`events_for_entities(ids, limit=)`（這些人最近的事件，新到舊）。
-  - 執行紀錄：`start_run(kind)` → id、`finish_run(run_id, **數字)`。
-- 常數：`SENSE_STATUSES`、`SOURCES`；`KnowledgeStoreError`：連不上資料庫、SQL 出錯。
+  - 執行紀錄：`start_run(kind)` → id、`finish_run(run_id, status=, **數字)`（狀態只收 `RUN_STATUSES`）、
+    `last_run()`（最近一輪，狀態面板）。
+  - `sense_counts()`：各狀態的詞義數（狀態面板）。
+- 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`；`KnowledgeStoreError`：連不上資料庫、SQL 出錯。
 
 規則：
 - 只增不刪：退役、退回、過期都只改狀態（群裡隔幾個月又講起來還撈得到、附日期）。之後加欄位要另寫
@@ -46,6 +49,8 @@ T = TypeVar("T")
 SENSE_STATUSES = ("pending", "trusted", "reverted", "retired")
 #: 誰寫的：夜間（Hermes 經 Claude）、本地補寫、群主手寫
 SOURCES = ("nightly", "local", "manual")
+#: 一輪的狀態：跑中、做完、失敗（狀態面板照這個標燈號，別的字面板認不得）
+RUN_STATUSES = ("running", "done", "failed")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS knowledge_terms (
@@ -182,6 +187,9 @@ _SQL_ENTITIES = "SELECT id, name, aliases FROM knowledge_entities ORDER BY id"
 _SQL_EVENTS_FOR = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge_events"
                    " WHERE entity_ids && %s::bigint[] ORDER BY event_date DESC, id DESC LIMIT %s")
 _SQL_START_RUN = "INSERT INTO knowledge_runs (kind) VALUES (%s) RETURNING id"
+_SQL_LAST_RUN = ("SELECT kind, status, started_at, finished_at, candidates, checked, written, usd, note"
+                 " FROM knowledge_runs ORDER BY id DESC LIMIT 1")
+_SQL_SENSE_COUNTS = "SELECT status, count(*) FROM knowledge_senses GROUP BY status"
 _RUN_FIELDS = frozenset({"status", "candidates", "checked", "written", "model", "input_tokens", "output_tokens", "usd", "note"})
 
 #: 沒注入資料庫時用哪個連線；測試模式換成直接丟錯（test/__init__.py），漏了替身的測試碰不到正式的表
@@ -437,9 +445,28 @@ class KnowledgeStore:
         unknown = set(fields) - _RUN_FIELDS
         if unknown:
             raise ValueError(f"knowledge_runs 沒有這些欄位：{sorted(unknown)}")
-        self._ensure_tables()
         fields.setdefault("status", "done")
+        if fields["status"] not in RUN_STATUSES:
+            raise ValueError(f"不認得的執行狀態：{fields['status']}")
+        self._ensure_tables()
         columns = sorted(fields)
         sql = (f"UPDATE knowledge_runs SET {', '.join(f'{c} = %s' for c in columns)}, finished_at = now() WHERE id = %s")
         with self._cursor(commit=True) as cur:
             cur.execute(sql, (*(fields[c] for c in columns), run_id))
+
+    @_db_errors
+    def last_run(self) -> Optional[dict[str, Any]]:
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_LAST_RUN)
+            row = cur.fetchone()
+        keys = ("kind", "status", "started_at", "finished_at", "candidates", "checked", "written", "usd", "note")
+        return dict(zip(keys, row)) if row else None
+
+    @_db_errors
+    def sense_counts(self) -> dict[str, int]:
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_SENSE_COUNTS)
+            return {str(status): int(count) for status, count in cur.fetchall()}
+

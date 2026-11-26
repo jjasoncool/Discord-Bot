@@ -4,7 +4,9 @@
   - 只比本文：長的中文詞出現就算；中文兩字以下的短詞、英數的詞、設了完整比對的詞要前後都是字界，短詞或同一個詞的別的
     寫法也出現在這句就算；撞到群友名字的寫法不算；同一個詞只帶一次、照出現的位置排、最多 5 條
   - 詞義照日期挑：落在活躍期的優先，都不在就用最近的；每行有詞、類別、日期，太長截斷
-  - 發布清單有快取：過期才重讀，讀不到留著舊的
+  - 發布清單有快取：過期才重讀，讀不到留著舊的、記下原因給狀態面板
+  - 退回馬上生效：退回的詞義先從手上的清單拿掉；退回時剛好在讀、或重讀失敗，都不會把它帶回來；退回之後才開始讀的那次
+    讀成功，就照資料庫（群主把它改回可信，會再出現）
   - 開關 knowledge_inject_mode 關著不比對
   - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
     去重、照日期排、最多 8 件；讀不到就不帶
@@ -148,6 +150,72 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(["何意味兒（梗）：吐槽"], await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache),
                              "讀不到留著舊的")
         self.assertIsNone(await ak.knowledge_lines("沒有的詞", now=NOW, cache=self.cache))
+
+    async def test_the_shared_cache_reloads_after_a_revert_and_reports_its_size(self):
+        """主控台退回後叫 `invalidate`：沒過期也要在下一則重讀；狀態面板讀 `snapshot`、不碰資料庫。"""
+        self.now[0] = 5.0
+        with mock.patch.object(ak, "_CACHE", None):
+            self.assertEqual(ak.CacheState(0, None), ak.snapshot())
+            ak.invalidate([10])                               # 還沒建也不出錯
+            with mock.patch.object(ak, "_CACHE", self.cache):
+                await ak.knowledge_lines("何意味兒", now=NOW)
+                self.assertEqual(ak.CacheState(1, 5.0), ak.snapshot())
+                self.store.published = []
+                await ak.knowledge_lines("何意味兒", now=NOW)
+                self.assertEqual(1, self.store.reads)
+                ak.invalidate()
+                self.assertEqual(ak.CacheState(1, 5.0), ak.snapshot(), "等重讀時照樣報上次讀到的")
+                self.now[0] = 6.0
+                self.assertIsNone(await ak.knowledge_lines("何意味兒", now=NOW), "下一則就重讀")
+                self.assertEqual(2, self.store.reads)
+                self.assertEqual(ak.CacheState(0, 6.0), ak.snapshot())
+
+    async def test_a_revert_takes_effect_at_once_even_while_a_read_is_in_flight(self):
+        """退回時剛好有一次在讀（讀到的是退回前的資料）：讀完也不能把它帶回來，之後 15 分鐘的快取裡也沒有。"""
+        import threading
+        await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache)
+        release, reading = threading.Event(), threading.Event()   # 讀在執行緒裡跑，要用執行緒的事件
+        before_revert = list(self.store.published)
+        self.store.published = []                           # 資料庫裡已經退回
+
+        def slow_read():
+            self.store.reads += 1
+            reading.set()
+            release.wait(5)
+            return before_revert                             # 這次讀在退回前就讀到了
+
+        self.store.trusted_published = slow_read
+        self.now[0] = 1000                                   # 過期，下一則要重讀
+        pending = asyncio.ensure_future(ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache))
+        for _ in range(500):
+            if reading.is_set():
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(reading.is_set(), "重讀有開始")
+        self.cache.drop([10])
+        release.set()
+        self.assertIsNone(await pending, "讀到一半退回的也不帶")
+        self.assertIsNone(await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache), "快取裡也沒有")
+
+    async def test_a_failed_reload_after_a_revert_keeps_it_out_and_a_later_read_follows_the_database(self):
+        await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache)
+        self.store.fail = True
+        self.cache.drop([10])
+        with self.assertLogs(ak.logger, "WARNING"):
+            self.assertIsNone(await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache), "重讀失敗也不帶")
+        state = self.cache.state()
+        self.assertEqual((0, 0.0, "down", 0.0), tuple(state), "讀不到記下原因，上次讀成功的時刻不變")
+        self.store.fail = False
+        self.now[0] = 1000
+        self.assertEqual(["何意味兒（梗）：吐槽"], await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache),
+                         "退回之後才開始讀、讀成功的，照資料庫（群主改回可信就再出現）")
+        self.assertIsNone(self.cache.state().error, "讀成功就清掉錯誤")
+
+    def test_switched_off_follows_the_inject_switch(self):
+        self.switch.knowledge_inject_mode = "off"
+        self.assertTrue(ak.switched_off())
+        self.switch.knowledge_inject_mode = "on"
+        self.assertFalse(ak.switched_off())
 
     async def test_concurrent_reads_load_the_list_once(self):
         await asyncio.gather(ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache),

@@ -118,6 +118,9 @@ def main() -> int:
                 cur.execute("SELECT status, candidates, written, usd, finished_at IS NOT NULL FROM pg_temp.knowledge_runs"
                             " WHERE id = %s", (run,))
                 check("執行紀錄", cur.fetchone() == ("done", 12, 3, 0.42, True))
+            last = store.last_run()
+            check("最近一輪", last["kind"] == "evening" and last["written"] == 3 and last["finished_at"] is not None)
+            check("各狀態的詞義數", store.sense_counts() == {"reverted": 1, "retired": 1})
     finally:
         real.rollback()
         real.close()

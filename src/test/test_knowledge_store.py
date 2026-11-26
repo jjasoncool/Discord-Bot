@@ -65,6 +65,8 @@ class KnowledgeStoreTests(unittest.TestCase):
             self.store.set_sense_status(1, "trusted", actor="someone")
         with self.assertRaises(ValueError):
             self.store.finish_run(1, bogus=1)
+        with self.assertRaises(ValueError):
+            self.store.finish_run(1, status="half")
         self.assertEqual([], self.db.statements, "擋下的都沒有碰資料庫")
 
     def test_tables_are_created_once_and_ids_come_back(self):
