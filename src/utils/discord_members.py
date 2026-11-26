@@ -10,9 +10,11 @@
 - `resolve_user(bot, user_id, guild=)`：先當成員找（上面那支），不是成員再查 bot 的使用者快取、最後 `fetch_user`；都沒有回 None。
 - `bot_owner_id()`：群主的使用者 id（環境變數 `OWNER_ID`；沒設是 0，誰都不是）。
 - `check_role(user, required_role)`：使用者有沒有 `config.json` `role_mapping` 裡那個身分組；群主自動通過。
-- `require_access(interaction, owner_only=, admin_only=, required_role=, permission=, allow_dm=)`：這個人能不能在這裡做這個操作；
+- `require_access(interaction, owner_only=, admin_only=, required_role=, permission=, allow_dm=, sponsor_only=)`：這個人能不能在這裡做這個操作；
   不行就自己回一則只有本人看得到的訊息、回 False，呼叫端直接 return。不帶參數＝最低要求：在伺服器裡、不是私訊。
   `allow_dm=True` 只放行私訊裡的群主（`owner_only`）：管理主控台的按鈕與指令在私訊裡用；其他條件要看身分組與頻道權限，私訊裡沒有這些。
+- `is_sponsor(member)`：是不是乾爹（加成伺服器乾爹專屬功能的資格）：正在加成伺服器，或是群主。
+  `require_access(sponsor_only=True)` 用它，不是乾爹就回「這是加成伺服器乾爹專屬功能」。
 - `visible_channel_ids(guild, member)`：這個人看得到的頻道與討論串 id（字串）。給「只能轉述對方看得到的內容」的地方用
   （/askai 的聊天紀錄搜尋）：bot 看得到全部頻道，但不能替看不到的人轉述。
 - `home_guild(interaction)`：這次操作指的是哪個伺服器：在伺服器裡就是那個；私訊裡用 bot 所在的唯一伺服器，bot 在好幾個伺服器就回 None。
@@ -28,6 +30,9 @@
   一定要再問一次 API。點名刻意只用 API（快取漏人會把還在的人誤判成離開而踢掉），是合理例外。
 
 例外與決策：
+- `is_sponsor` 看成員的 `premium_since` 與 Discord 管理的加成身分組（`guild.premium_subscriber_role`），不看身分組名字：
+  管理員改名、或手動發一個同名的身分組都會判錯。每次用到都現查，取消加成就自動失去資格。群主也算乾爹（測得到、
+  花費記在自己名下）。
 - `visible_channel_ids` 只看快取：封存的討論串不在快取裡、算不出誰看得到，一律不算；私人討論串只算開串的人與能管理
   討論串的人（被邀請進去的成員要另外抓名單，寧可少給）。不是成員物件（例如私訊裡的使用者）回空集合。
 - 快取優先而不是 API 優先：bot 開著 members intent，成員改暱稱、離開都會經 gateway 事件更新快取，資料不會舊；
@@ -130,6 +135,21 @@ async def check_role(user, required_role: str = None) -> bool:
 
 # require_access(permission=...) 不通過時給使用者看的權限名稱
 _PERMISSION_NAMES = {"manage_messages": "管理訊息"}
+#: require_access(sponsor_only=True) 不是乾爹時的回話
+NOT_SPONSOR = "這是加成伺服器乾爹專屬功能：加成這個伺服器之後就能用。"
+
+
+def is_sponsor(member) -> bool:
+    """這個人是不是乾爹：正在加成伺服器（`premium_since`，或身上有 Discord 管理的加成身分組），或是群主。"""
+    if not isinstance(member, discord.Member):
+        return False
+    owner_id = bot_owner_id()
+    if owner_id and member.id == owner_id:
+        return True
+    if member.premium_since is not None:
+        return True
+    booster_role = getattr(member.guild, "premium_subscriber_role", None)
+    return booster_role is not None and booster_role in member.roles
 
 
 #: home_guild 回 None（私訊裡 bot 不只在一個伺服器）時給使用者的回話；各指令模組共用同一句
@@ -167,7 +187,8 @@ def home_guild(interaction: discord.Interaction) -> discord.Guild | None:
 
 
 async def require_access(interaction: discord.Interaction, owner_only: bool = False, admin_only: bool = False,
-                         required_role: str = None, permission: str = None, allow_dm: bool = False) -> bool:
+                         required_role: str = None, permission: str = None, allow_dm: bool = False,
+                         sponsor_only: bool = False) -> bool:
     """
     這個人能不能在這裡做這個操作：不行就自己回一則只有本人看得到的訊息並回 False。依序看在不在伺服器、群主或管理員、
     這個頻道的 Discord 權限、config.json 對應的身分組。
@@ -181,6 +202,7 @@ async def require_access(interaction: discord.Interaction, owner_only: bool = Fa
             （`interaction.permissions`，thread 繼承母頻道）；`OWNER_ID` 自動通過，跟 check_role 一致
         allow_dm: 私訊裡也放行，但只放群主：私訊裡沒有身分組與頻道權限可看，所以不管原本要求的是群主、管理員還是
             哪個權限，私訊裡一律只有群主過得了（管理主控台的指令與按鈕用）
+        sponsor_only: 只給乾爹（`is_sponsor`：正在加成伺服器，或群主）
 
     Returns:
         bool: 是否通過權限檢查
@@ -227,6 +249,11 @@ async def require_access(interaction: discord.Interaction, owner_only: bool = Fa
         if not await check_role(interaction.user, required_role):
             await safe_send_interaction_message(interaction, f"❌ 此命令僅限具有 {required_role} 角色的使用者使用！", ephemeral=True)
             return False
+
+    if sponsor_only and not is_sponsor(interaction.user):
+        await safe_send_interaction_message(interaction, NOT_SPONSOR, ephemeral=True)
+        logger.info(f'使用者 {interaction.user} 不是乾爹，已被拒絕')
+        return False
 
     return True
 

@@ -10,6 +10,8 @@
   3. 巴哈、社群查詢用 raise_errors=True；PTT 改用 fetch_thread（封存串的新推文送得到）。
   4. reopen_thread：手上這份看起來沒封存就不送請求；force=True 一律送一次解封（剛在別處封存回去的 thread，
      手上那份看不出來）。
+  6. is_sponsor：正在加成（premium_since）或身上有 Discord 管理的加成身分組才算，群主一律算；同名的一般身分組不算、
+     不是成員物件不算。require_access(sponsor_only=True) 不是乾爹就回固定那句、回 False。
   5. visible_channel_ids：頻道照 view_channel 權限、分類不算；討論串要看得到上層頻道，私人討論串另外要是開串的人
      或能管理討論串；不是成員物件回空集合。
 """
@@ -166,6 +168,45 @@ class VisibleChannelIdsTests(unittest.TestCase):
         guild = SimpleNamespace(channels=[self._channel(1)], threads=[])
         self.assertEqual(discord_members.visible_channel_ids(guild, SimpleNamespace(id=5)), set())
         self.assertEqual(discord_members.visible_channel_ids(None, self._member()), set())
+
+
+class IsSponsorTests(unittest.IsolatedAsyncioTestCase):
+    def _member(self, uid=5, *, premium_since=None, roles=(), booster_role=None):
+        member = mock.Mock(spec=discord.Member)
+        member.id = uid
+        member.premium_since = premium_since
+        member.roles = list(roles)
+        member.guild = SimpleNamespace(premium_subscriber_role=booster_role)
+        return member
+
+    def test_boosting_or_the_managed_booster_role_or_the_owner(self):
+        booster = SimpleNamespace(id=1, name="惠澤四方")
+        lookalike = SimpleNamespace(id=2, name="惠澤四方")    # 手動發的同名身分組（Discord 的身分組照 id 比）
+        with mock.patch.dict(os.environ, {"OWNER_ID": "9"}):
+            self.assertTrue(discord_members.is_sponsor(self._member(premium_since=object())))
+            self.assertTrue(discord_members.is_sponsor(self._member(roles=[booster], booster_role=booster)))
+            self.assertTrue(discord_members.is_sponsor(self._member(9)), "群主也算")
+            self.assertFalse(discord_members.is_sponsor(self._member(roles=[lookalike], booster_role=booster)))
+            self.assertFalse(discord_members.is_sponsor(self._member()))
+            self.assertFalse(discord_members.is_sponsor(SimpleNamespace(id=5, premium_since=object())), "不是成員物件")
+        with mock.patch.dict(os.environ, {"OWNER_ID": "0"}):
+            self.assertFalse(discord_members.is_sponsor(self._member(0)), "沒設群主時 id 0 不算")
+
+    async def test_require_access_turns_away_non_sponsors_with_the_fixed_line(self):
+        sent = []
+
+        async def fake_send(interaction, text, **kwargs):
+            sent.append(text)
+
+        interaction = SimpleNamespace(guild=object(), user=self._member())
+        with mock.patch.object(discord_members, "safe_send_interaction_message", fake_send), \
+                mock.patch.dict(os.environ, {"OWNER_ID": "9"}):
+            self.assertFalse(await discord_members.require_access(interaction, sponsor_only=True))
+            self.assertEqual(sent, [discord_members.NOT_SPONSOR])
+            interaction.user = self._member(premium_since=object())
+            self.assertTrue(await discord_members.require_access(interaction, sponsor_only=True))
+            self.assertTrue(await discord_members.require_access(SimpleNamespace(guild=object(), user=self._member())),
+                            "沒要求就不擋")
 
 
 class CallersTests(unittest.TestCase):
