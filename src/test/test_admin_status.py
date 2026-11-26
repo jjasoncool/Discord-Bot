@@ -12,7 +12,9 @@
   Claude 預算：讀最近一次算到的已用（不查資料庫），用到 8 成黃、用完紅；重測查一次總覽
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
   顯示卡閘門等滿 15 分鐘硬闖中＝紅、別的行程拿著＝黃、bot 自己用＝綠；資料庫原始備份連續失敗 3 次＝紅；
-  Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃
+  Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃；
+  夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
+  （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
 - 只有群主能按；私訊裡也能用
 - 補跑 04:00 維護要先確認；確認後背景跑 `daily_maintenance.run_once`、面板最上面寫一行、做完一行通知；已經有一輪在跑就只講這件事
 
@@ -667,6 +669,93 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
             result = await admin_status.claude_budget_retest(None, "")
         self.assertTrue(result.ok)
         self.assertIn("11/15", result.text)
+
+
+
+class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
+    """夜間資料庫那一項：狀態只看開關與記憶體裡的發布清單；重測才讀上一輪與各狀態數量。"""
+
+    def setUp(self):
+        admin_status._LAST_PROBE.pop("knowledge", None)
+        self.addCleanup(admin_status._LAST_PROBE.pop, "knowledge", None)
+
+    def mode(self, value):
+        return mock.patch.object(admin_status.switches, "current",
+                                 return_value=SimpleNamespace(knowledge_inject_mode=value))
+
+    def test_status_reads_only_the_switch_and_the_cached_list(self):
+        with self.mode("off"), mock.patch.object(admin_status, "KnowledgeStore", side_effect=AssertionError("不該查資料庫")):
+            status = admin_status.knowledge_status(None)
+        self.assertEqual(status.level, "ok")
+        self.assertIn("白天比對關著（knowledge_inject_mode off）", status.text)
+        state = admin_status.ambient_knowledge.CacheState
+        with self.mode("on"), mock.patch.object(admin_status.ambient_knowledge, "snapshot", return_value=state(0, None)):
+            self.assertIn("還沒比對過", admin_status.knowledge_status(None).text)
+        with self.mode("on"), mock.patch.object(admin_status.ambient_knowledge, "snapshot",
+                                                return_value=state(3, time.monotonic() - 120)):
+            status = admin_status.knowledge_status(None)
+        self.assertIn("發布清單 3 個詞（2 分鐘前讀的）", status.text)
+        self.assertEqual(status.level, "ok")
+        with self.mode("on"), mock.patch.object(admin_status.ambient_knowledge, "snapshot",
+                                                return_value=state(3, time.monotonic() - 1200, "連不上", time.monotonic() - 60)):
+            status = admin_status.knowledge_status(None)
+        self.assertEqual(status.level, "watch", "讀不到：白天沿用舊的，黃")
+        self.assertIn("發布清單 60 秒前讀不到（連不上）；沿用 20 分鐘前讀到的 3 個詞", status.text)
+        with self.mode("on"), mock.patch.object(admin_status.ambient_knowledge, "snapshot",
+                                                return_value=state(0, None, "連不上", time.monotonic())):
+            self.assertIn("一次都沒讀到", admin_status.knowledge_status(None).text)
+
+    async def test_retest_does_not_touch_the_tables_while_switched_off(self):
+        with self.mode("off"), mock.patch.object(admin_status, "KnowledgeStore", side_effect=AssertionError("不該建表")):
+            result = await admin_status.knowledge_retest(None, "")
+        self.assertTrue(result.ok)
+        self.assertIn("不用測", result.text)
+
+    async def test_retest_reports_the_last_run_and_the_counts(self):
+        from datetime import datetime, timedelta
+        from sys_settings.time_settings import APP_TZ
+
+        now = datetime.now(APP_TZ)
+        store = SimpleNamespace(sense_counts=lambda: {"trusted": 4, "pending": 2})
+        cases = [
+            (None, "ok", "上一輪 還沒跑過"),
+            (dict(kind="evening", status="done", started_at=now - timedelta(hours=1), candidates=12, checked=8,
+                  written=3, usd=0.42, note=""), "ok", "晚上"),
+            (dict(kind="morning", status="failed", started_at=now - timedelta(hours=1), candidates=0, checked=0,
+                  written=0, usd=0.0, note="Hermes 不通"), "alert", "失敗"),
+            (dict(kind="evening", status="running", started_at=now - timedelta(minutes=30), candidates=0, checked=0,
+                  written=0, usd=0.0, note=""), "ok", "跑中"),
+            (dict(kind="evening", status="running", started_at=now - timedelta(hours=3), candidates=0, checked=0,
+                  written=0, usd=0.0, note=""), "watch", "可能中途停掉了"),
+        ]
+        for last, level, word in cases:
+            store.last_run = lambda last=last: last
+            with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
+                result = await admin_status.knowledge_retest(None, "")
+            self.assertEqual(admin_status._LAST_PROBE["knowledge"][1].level, level, word)
+            self.assertEqual(result.ok, level != "alert", word)
+            self.assertIn(word, result.text)
+            self.assertIn("詞義 可信 4、待確認 2、退回 0、退役 0", result.text)
+        self.assertIn("候選 0、查證 0、寫入 0、$0.00（Hermes 不通）", (await self._retest_with(store, cases[2][0])).text)
+        self.assertIn("候選 12、查證 8、寫入 3、$0.42", (await self._retest_with(store, cases[1][0])).text)
+
+    async def _retest_with(self, store, last):
+        store.last_run = lambda: last
+        with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
+            return await admin_status.knowledge_retest(None, "")
+
+    async def test_retest_turns_red_when_the_database_is_unreachable(self):
+        def broken():
+            raise admin_status.KnowledgeStoreError("連不上")
+
+        store = SimpleNamespace(last_run=broken, sense_counts=lambda: {})
+        with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
+            result = await admin_status.knowledge_retest(None, "")
+        self.assertFalse(result.ok)
+        self.assertIn("夜間資料庫讀不到：連不上", result.text)
+        with self.mode("on"), mock.patch.object(admin_status.ambient_knowledge, "snapshot",
+                                                return_value=admin_status.ambient_knowledge.CacheState(0, None)):
+            self.assertEqual(admin_status.knowledge_status(None).level, "alert", "剛重測失敗，狀態列也紅")
 
 
 if __name__ == "__main__":

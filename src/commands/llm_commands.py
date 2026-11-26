@@ -6,7 +6,7 @@ import functools
 import json
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 import io
 import aiohttp
@@ -24,6 +24,7 @@ from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
 from llm.retrievers.images.tools import ImageReadSession
 from llm.storage.image_text_store import ImageTextStore
+from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
 from llm.storage.sponsor_store import is_sponsor_thread
 from llm.sponsor.thread_chat import (
     REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason,
@@ -1341,10 +1342,24 @@ class LLMCommands(commands.Cog):
         return fetched.frames
 
 
+#: 主控台「本週新升的知識」往回看幾天、每條解釋截幾個字
+KNOWLEDGE_RECENT_DAYS = 7
+KNOWLEDGE_LINE_CHARS = 60
+KNOWLEDGE_OFF = "夜間資料庫的開關都關著，還沒有會升級的條目。"
+
+
+class PromotedSense(NamedTuple):
+    """主控台清單的一條：詞義 id（退回用）、詞、一行說明（類別、幾點升的、解釋）。"""
+    sense_id: int
+    term: str
+    line: str
+
+
 class PersonalityCommands(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._extract_tasks: set[asyncio.Task] = set()
+        self.knowledge_store: KnowledgeStore | None = None   # 第一次用到才建；測試換成替身
 
     def _track_task(self, task: asyncio.Task) -> None:
         self._extract_tasks.add(task)
@@ -1570,6 +1585,48 @@ class PersonalityCommands(commands.Cog):
             logger.error("手動 AI 日記失敗: %s", exc, exc_info=True)
             diary = None
         return "🖊️ 今天的日記寫好、發到日記頻道了。" if diary else "⚠️ 沒寫成——可能未設定 AI 日記頻道、或生成失敗（看 log）。"
+
+    def _knowledge(self) -> KnowledgeStore:
+        if self.knowledge_store is None:
+            self.knowledge_store = KnowledgeStore()
+        return self.knowledge_store
+
+    async def knowledge_promoted(self, *, now: datetime | None = None) -> list[PromotedSense] | str:
+        """近 `KNOWLEDGE_RECENT_DAYS` 天夜間查證後自動升成可信的詞義，新的在前；主控台列給群主退回。
+        開關都關著（不讀、不建表）或讀不到（原因在 log）時回要顯示的一句。"""
+        if ambient_knowledge.switched_off():
+            return KNOWLEDGE_OFF
+        since = (now or datetime.now(APP_TZ)) - timedelta(days=KNOWLEDGE_RECENT_DAYS)
+        try:
+            rows = await asyncio.to_thread(self._knowledge().promoted_since, since)
+        except KnowledgeStoreError as exc:
+            logger.warning("主控台：本週新升的知識讀不到：%s", exc)
+            return "⚠️ 夜間資料庫讀不到（看 log）。"
+        entries = []
+        for row in rows:
+            text = (row["group_usage"] or row["meaning"] or "").strip().replace("\n", " ")
+            if len(text) > KNOWLEDGE_LINE_CHARS:
+                text = text[:KNOWLEDGE_LINE_CHARS].rstrip() + "…"
+            when = row["promoted_at"].astimezone(APP_TZ)
+            label = ambient_knowledge.category_label(row["category"])
+            entries.append(PromotedSense(int(row["sense_id"]), str(row["term"]),
+                                         f"{row['term']}（{label}，{when:%m/%d %H:%M} 升）：{text}"))
+        return entries
+
+    async def revert_knowledge(self, sense_id: int) -> str:
+        """群主退回一條：只改狀態（列留著，之後也不再當候選重查），白天比對下一則起就不帶；回給人看的結果一句。"""
+        if ambient_knowledge.switched_off():
+            return KNOWLEDGE_OFF
+        try:
+            changed = await asyncio.to_thread(self._knowledge().set_sense_status, sense_id, "reverted", actor="manual")
+        except KnowledgeStoreError as exc:
+            logger.warning("主控台：退回知識 #%s 失敗：%s", sense_id, exc)
+            return "⚠️ 退回失敗：資料庫讀寫不到（看 log）。"
+        if not changed:
+            return "⚠️ 找不到這一條，可能已經不在了。"
+        ambient_knowledge.invalidate([sense_id])
+        logger.info("主控台：群主退回知識 #%s", sense_id)
+        return "↩️ 退回了，下一則訊息起不會再帶這條解釋。"
 
 
 async def setup(bot):

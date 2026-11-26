@@ -6,14 +6,15 @@
   下層：各畫面的本體——`commands.admin_status.render_status`、`commands.channel_panel.render`（這兩個模組上有「回主控台」的按鈕、
   是它們 import 這裡；這裡要畫它們時才載入，模組層不互相 import）、各功能的 cog（用 `interaction.client.get_cog` 取，不 import：
   `ManagementCommands.open_roles`、`ArticleCommands` 的 `monitor_status_text`／`api_test_report`／`resend_result`／`baha_sync_result`、
-  `RollCallCommands.deliver_admin_panel`、`PersonalityCommands.write_diary_now`／`start_persona_test`）、
+  `RollCallCommands.deliver_admin_panel`、`PersonalityCommands` 的 `write_diary_now`／`start_persona_test`／
+  `knowledge_promoted`／`revert_knowledge`）、
   `utils.discord_content`（換畫面、錯誤邊界、訊息上的 custom_id）、`utils.discord_members`（群主檢查、私訊裡找伺服器、取成員）。
 
 介面：
 - `send_console(interaction, screen="home")`：回一則主控台（伺服器裡只有本人看得到；私訊裡一般訊息，並刪掉私訊裡上一則主控台）。
 - `screen_box(title, notice=, colour=)`／`screen_view(box, *rows)`：畫面的外框與按鈕列，別的模組的畫面也用；`back_button()`：回主控台。
 - `render_console(notice=, busy=)`：主選單；`render_info`／`render_info_list`／`render_articles`／`render_api_test`／`render_api_result`／
-  `render_ai`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
+  `render_ai`／`render_knowledge`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
   `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, limits)`：
   Claude 用量畫面（這期起訖、兩個工作區已用、各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
   「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）。
@@ -35,6 +36,8 @@
 - 幽靈點名面板是另一則常駐訊息（群主私訊；`RollCallCommands.deliver_admin_panel` 刪舊發新、記位置），主控台只回連結：
   面板常用、要固定找得到；主控台每次 /server_manager 都是新的一則。
 - 測 API 的 JSON 檔只有 /article_manager 那條路會附；主控台畫面放文字摘要與截短的預覽（一則新版版面放不下三個檔）。
+- 「本週新升的知識」一顆按鈕退回一條、不再確認：退回只改狀態、列還在，按錯了把狀態改回可信就好；
+  退回後畫面重列、回第一頁（頁碼欄位放的是詞義 id）。
 - 人格 agent 測試與立即寫日記都在背景跑、結果私訊一行（等模型可能超過互動 token 的 15 分鐘，畫面不能停在「處理中」），主控台只講「開始跑了」。
 - 同一則訊息的 custom_id 不能重複（Discord 整則退件、錯誤看不出哪兩顆撞）：`screen_view` 組畫面時就擋，翻頁按鈕只在超過一頁時放。
 - 私訊裡清舊主控台認的是按鈕的 custom_id：主控台自己的、舊版選單的，和停在子畫面時的頻道綁定／角色管理／機器人狀態按鈕；
@@ -85,7 +88,7 @@ ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("info", "伺服器資訊", "列出頻道與身份組的 ID（一頁一頁翻）", "開啟"),
     ("articles", "文章轉發", "監控狀態、測 API、重送一篇、同步巴哈最近 3 天", "開啟"),
     ("rollcall", "幽靈點名", "管理面板私訊給你：開關、手動點名、身份組、點名範圍", "私訊面板"),
-    ("ai", "AI", "立即寫今天的日記、對一個人跑人格 agent", "開啟"),
+    ("ai", "AI", "立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識", "開啟"),
     ("claude", "Claude 用量", "這期花了多少、各功能與誰用得多、今天的 Claude 網搜、設定結算日", "開啟"),
     ("market", "交易看板", "還沒結束的交易、每位觀星者要處理幾筆、週報沒送到的", "開啟"),
 )
@@ -293,15 +296,49 @@ def model_text_lines(*, now: Optional[datetime] = None) -> str:
 
 
 def render_ai(*, notice: Optional[str] = None, busy: bool = False) -> discord.ui.LayoutView:
-    box = screen_box("## AI\n-# 立即寫今天的日記、對一個人跑人格 agent", notice=notice, colour=discord.Color.purple())
+    box = screen_box("## AI\n-# 立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識", notice=notice,
+                     colour=discord.Color.purple())
     box.add_item(discord.ui.TextDisplay("「立即寫日記」在背景產生並發到日記頻道（要等模型，幾十秒到幾分鐘），做完私訊你一行。\n"
-                                        "「人格 agent 測試」對一個成員跑一次，預設不寫入資料庫，結果私訊給你。"))
+                                        "「人格 agent 測試」對一個成員跑一次，預設不寫入資料庫，結果私訊給你。\n"
+                                        "「本週新升的知識」列出近 7 天夜間查證後自動升成可信的解釋，可以一條一條退回。"))
     box.add_item(discord.ui.TextDisplay(model_text_lines()))
     return screen_view(box, [
         ConsoleButton("ai", "diary", label="🖊️ 立即寫日記", style=discord.ButtonStyle.primary, disabled=busy),
         ConsoleButton("ai", "persona", label="🔬 人格 agent 測試", disabled=busy),
+        ConsoleButton("ai", "knowledge", label="📚 本週新升的知識", disabled=busy),
         back_button(disabled=busy),
     ])
+
+
+#: 本週新升的知識一頁幾條（兩排退回鈕；一則最多 5 排，另外留翻頁與回去）
+KNOWLEDGE_PAGE_SIZE = 10
+
+
+def render_knowledge(entries, *, notice: Optional[str] = None, page: int = 0) -> discord.ui.LayoutView:
+    """本週新升的知識：一條一行加一顆「退回」（custom_id 帶詞義 id）；超過一頁才放翻頁。`entries` 是
+    `PersonalityCommands.knowledge_promoted` 回的清單（每條 (詞義 id, 詞, 一行說明)），或要原樣顯示的一句（開關關著、讀不到）。"""
+    box = screen_box("## 本週新升的知識\n-# 近 7 天夜間查證後自動升成可信、會帶進她對話的解釋；按「退回」那條就不再帶",
+                     notice=notice, colour=discord.Color.purple())
+    message = entries if isinstance(entries, str) else None
+    shown, page, pages = paginate([] if message else list(entries), page, KNOWLEDGE_PAGE_SIZE)
+    first = page * KNOWLEDGE_PAGE_SIZE
+    if message:
+        text = message
+    elif not entries:
+        text = "這週沒有新升的。"
+    else:
+        text = "\n".join(f"{first + n}. {line}" for n, (_sid, _term, line) in enumerate(shown, start=1))
+    box.add_item(discord.ui.TextDisplay(_clip(text)))
+    buttons = [ConsoleButton("ai", "revert", sense_id, label=f"退回 {first + n}. {term}"[:80],
+                             style=discord.ButtonStyle.danger)
+               for n, (sense_id, term, _line) in enumerate(shown, start=1)]
+    rows = [buttons[i:i + 5] for i in range(0, len(buttons), 5)]
+    if pages > 1:
+        rows.append([ConsoleButton("ai", "knowledge", max(page - 1, 0), label="◀ 上一頁", disabled=page == 0),
+                     ConsoleButton("ai", "knowledge", min(page + 1, pages - 1), label=f"下一頁 ▶（{page + 1}/{pages}）",
+                                   disabled=page == pages - 1)])
+    rows.append([ConsoleButton("ai", label="↩️ 回 AI"), back_button()])
+    return screen_view(box, *rows)
 
 
 # ── Claude 用量 ──
@@ -562,6 +599,12 @@ async def _open_ai(interaction, guild, action, page) -> None:
         await edit_screen(interaction, view=render_ai(notice="🖊️ 開始寫今天的日記了（要等模型，幾十秒到幾分鐘），做完會私訊你一行。"))
     elif action == "persona":
         await interaction.response.send_modal(PersonaTestModal())
+    elif action in ("knowledge", "revert"):
+        # 退回的按鈕頁碼欄位放的是詞義 id；退回後重列、回第一頁
+        notice = await cog.revert_knowledge(page) if action == "revert" else None
+        entries = await cog.knowledge_promoted()
+        await edit_screen(interaction, view=render_knowledge(entries, notice=notice,
+                                                             page=page if action == "knowledge" else 0))
     else:
         await edit_screen(interaction, view=render_ai())
 

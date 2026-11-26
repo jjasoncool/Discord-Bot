@@ -11,7 +11,8 @@
 - 機器人狀態、頻道設定直接畫在主控台那一則上；角色管理交給 ManagementCommands 畫在同一則上；模組沒載入要講
 - 伺服器資訊：列出頻道、列出身份組是分頁畫面（一頁一頁翻、每頁都放得下、一個不漏不重、分組標題跟著頁走），不連發訊息
 - 文章轉發：監控狀態寫在畫面上；測 API 先選哪個、處理中、結果換成一頁文字；重送一篇用表單、結果寫回畫面；巴哈同步結果寫回畫面
-- AI：立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
+- AI：本週新升的知識一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁、退回後重列回第一頁，開關關著不讀資料庫；
+  立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
   （名稱或 ID，撞名要講）、主控台只講「開始跑了」；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
   照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
 - Claude 用量：這期起訖與結算日、兩個工作區已用與上限、各功能、花最多的乾爹、今天的網搜次數；帳讀不到照實說、
@@ -450,7 +451,8 @@ class ScreenTests(ConsoleTestBase):
                               start_persona_test=mock.AsyncMock(return_value="🔬 persona agent 開始跑 **阿狗**"))
         self.cogs[admin_console.AI_COG] = llm
         interaction = await self.press("console:ai")
-        self.assertEqual([i for i in ids_of(self.view(interaction)) if i], ["console:ai:diary", "console:ai:persona", "console:home"])
+        self.assertEqual([i for i in ids_of(self.view(interaction)) if i],
+                         ["console:ai:diary", "console:ai:persona", "console:ai:knowledge", "console:home"])
 
         informed = []
         started = asyncio.Event()
@@ -560,11 +562,104 @@ class ScreenTests(ConsoleTestBase):
             interaction = await self.press("console:claude")
         self.assertIn("用量帳讀不到：OperationalError", layout_text(self.view(interaction)))
 
+    async def test_knowledge_screen_lists_this_weeks_promotions_and_reverts_one(self):
+        """本週新升的：一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁；退回後重列、回第一頁、結果寫在標題下。"""
+        entries = [(100 + n, f"詞{n}", f"詞{n}（梗，11/2{n % 10} 23:10 升）：說明{n}") for n in range(1, 13)]
+        llm = SimpleNamespace(knowledge_promoted=mock.AsyncMock(return_value=entries),
+                              revert_knowledge=mock.AsyncMock(return_value="↩️ 退回了，下一則訊息起不會再帶這條解釋。"))
+        self.cogs[admin_console.AI_COG] = llm
+        interaction = await self.press("console:ai:knowledge")
+        view = self.view(interaction)
+        self.assertEqual([i for i in ids_of(view) if i],
+                         [f"console:ai:revert:{100 + n}" for n in range(1, 11)]
+                         + ["console:ai:knowledge:0", "console:ai:knowledge:1", "console:ai", "console:home"])
+        self.assertIn("1. 詞1（梗，11/21 23:10 升）：說明1", layout_text(view))
+        self.assertEqual(buttons_of(view)["console:ai:revert:101"].label, "退回 1. 詞1")
+        self.assertTrue(buttons_of(view)["console:ai:knowledge:0"].disabled, "第一頁不能再往前")
+
+        interaction = await self.press("console:ai:knowledge:1")
+        view = self.view(interaction)
+        self.assertIn("11. 詞11", layout_text(view))
+        self.assertNotIn("1. 詞1（", layout_text(view))
+        self.assertEqual(buttons_of(view)["console:ai:revert:112"].label, "退回 12. 詞12")
+
+        interaction = await self.press("console:ai:revert:105")
+        llm.revert_knowledge.assert_awaited_once_with(105)
+        view = self.view(interaction)
+        self.assertIn("↩️ 退回了", layout_text(view))
+        self.assertIn("console:ai:revert:101", ids_of(view), "退回後回第一頁")
+        self.assertNoNewMessages(interaction)
+
+        llm.knowledge_promoted.return_value = entries[:3]
+        view = self.view(await self.press("console:ai:knowledge"))
+        self.assertNotIn("console:ai:knowledge:0", ids_of(view), "只有一頁不放翻頁")
+        llm.knowledge_promoted.return_value = []
+        self.assertIn("這週沒有新升的", layout_text(self.view(await self.press("console:ai:knowledge"))))
+        llm.knowledge_promoted.return_value = "⚠️ 夜間資料庫讀不到（看 log）。"
+        view = self.view(await self.press("console:ai:knowledge"))
+        self.assertIn("夜間資料庫讀不到", layout_text(view), "cog 回的一句原樣顯示")
+        self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"])
+
+    async def test_the_ai_cog_lists_and_reverts_through_the_store(self):
+        """主控台叫的兩個方法：照近 7 天撈、整理成一行；退回只改狀態（群主手動）、改到才叫白天比對重讀。"""
+        from datetime import datetime, timedelta, timezone
+        from commands import llm_commands
+        from llm.storage.knowledge_store import KnowledgeStoreError
+        from sys_settings.time_settings import APP_TZ
+
+        now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
+        seen = {}
+
+        def promoted_since(since):
+            seen["since"] = since
+            return [dict(sense_id=7, term="何意味", meaning="原意", group_usage="群裡拿來" + "很" * 80, category="meme",
+                         author="claude", promoted_at=datetime(2026, 11, 25, 7, 10, tzinfo=timezone.utc))]
+
+        reverts = []
+        store = SimpleNamespace(promoted_since=promoted_since,
+                                set_sense_status=lambda sid, status, *, actor: reverts.append((sid, status, actor)) or True)
+        cog = llm_commands.PersonalityCommands(bot=None)
+        cog.knowledge_store = store
+        self.enterContext(mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=False))
+        entries = await cog.knowledge_promoted(now=now)
+        self.assertEqual(seen["since"], now - timedelta(days=7))
+        self.assertEqual([(e.sense_id, e.term) for e in entries], [(7, "何意味")])
+        self.assertTrue(entries[0].line.startswith("何意味（梗，11/25 15:10 升）：群裡拿來很"), "資料庫回的時刻換成台灣時間")
+        self.assertTrue(entries[0].line.endswith("…"), "長的截掉")
+
+        with mock.patch.object(llm_commands.ambient_knowledge, "invalidate") as invalidate:
+            self.assertIn("退回了", await cog.revert_knowledge(7))
+            self.assertEqual(reverts, [(7, "reverted", "manual")])
+            invalidate.assert_called_once_with([7])
+            store.set_sense_status = lambda *a, **k: False
+            self.assertIn("找不到", await cog.revert_knowledge(8))
+            self.assertEqual(invalidate.call_count, 1, "沒改到不用重讀")
+
+        def broken(*a, **k):
+            raise KnowledgeStoreError("連不上")
+
+        store.promoted_since = broken
+        store.set_sense_status = broken
+        with self.assertLogs(llm_commands.logger, "WARNING"):
+            self.assertEqual("⚠️ 夜間資料庫讀不到（看 log）。", await cog.knowledge_promoted(now=now))
+            self.assertIn("退回失敗", await cog.revert_knowledge(7))
+
+    async def test_the_ai_cog_does_not_touch_the_tables_while_switched_off(self):
+        """開關都關著：清單與退回都不碰資料庫（碰了就會在正式庫建表），回一句說明。"""
+        from commands import llm_commands
+        cog = llm_commands.PersonalityCommands(bot=None)
+        cog.knowledge_store = SimpleNamespace(promoted_since=mock.Mock(side_effect=AssertionError("不該讀")),
+                                              set_sense_status=mock.Mock(side_effect=AssertionError("不該寫")))
+        with mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=True):
+            self.assertEqual(llm_commands.KNOWLEDGE_OFF, await cog.knowledge_promoted())
+            self.assertEqual(llm_commands.KNOWLEDGE_OFF, await cog.revert_knowledge(7))
+
     def test_ai_cog_name_matches_the_real_cog(self):
         """日記與人格測試在 llm_commands 的第二個 cog：主控台查的名字要對得上真的類別，方法也要在那上面。"""
         from commands import llm_commands
         self.assertEqual(admin_console.AI_COG, llm_commands.PersonalityCommands.__cog_name__)
-        for name in ("write_diary_now", "start_persona_test", "run_diary", "run_persona_test"):
+        for name in ("write_diary_now", "start_persona_test", "run_diary", "run_persona_test", "knowledge_promoted",
+                     "revert_knowledge"):
             self.assertTrue(hasattr(llm_commands.PersonalityCommands, name), name)
         self.assertFalse(hasattr(llm_commands.LLMCommands, "write_diary_now"))
 

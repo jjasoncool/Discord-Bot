@@ -7,10 +7,11 @@
   `llm.retrievers.web.searxng.blocked_engines`、`llm.client.gpu_gate.cross_process_status`、
   `llm.storage.raw_message_store.flush_health`、`llm.storage.store_chat.buffer_status`、Telegram worker 的 `status()`
   與 repository 的 `latest_message_time()`、`llm.retrievers.intel.prepare_intel_session`、`settings.channel_registry`、
-  `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`。
+  `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
+  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）、`llm.storage.knowledge_store`（重測才讀上一輪與各狀態數量）。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的十一項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的十二項（模型後端由 owner_alert_commands 自己登記）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
 - `PanelRetestButton`／`StatusButton`：DynamicItem，custom_id `owner:panel:<expanded>:<kind>:<key>`、`owner:status:<action>[1][:<page>]`
@@ -44,12 +45,14 @@ from typing import Any, Awaitable, Callable, Optional
 import aiohttp
 import discord
 
+from llm.ambient import ambient_knowledge
 from llm.client import gpu_gate, lemonade_admin
 from llm.retrievers.images import reader as image_reader
 from llm.retrievers.intel import prepare_intel_session
 from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
+from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
 from services import claude_usage, llm_service, notify_server
 from services.events import event_scheduler
 from services.relay.base_monitor import SCRAPER_API_URL
@@ -77,7 +80,7 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
-              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "settings")
+              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "knowledge", "settings")
 _ICON = {"alert": "🔴", "watch": "🟡", "ok": "🟢"}
 _LEVEL_WORD = {"alert": "要處理", "watch": "觀察", "ok": "正常"}
 #: 爬蟲各來源多久沒推送算有事（秒）：公告每 15 分鐘推一次（0 筆也推），其他每小時
@@ -543,6 +546,65 @@ async def claude_budget_retest(bot, key: str) -> RetestResult:
     return RetestResult(level != "alert", status.text)
 
 
+# ---------- 夜間資料庫 ----------
+
+#: 執行紀錄的狀態 → 面板上的字
+_RUN_WORD = {"running": "跑中", "done": "完成", "failed": "失敗"}
+_RUN_KIND = {"morning": "早上", "evening": "晚上"}
+#: 一輪標著跑中超過這麼久就當中途停掉了（行程重啟不會回頭補記結束）
+_RUN_STUCK_S = 2 * 3600
+_SENSE_WORD = (("trusted", "可信"), ("pending", "待確認"), ("reverted", "退回"), ("retired", "退役"))
+
+
+def knowledge_status(bot) -> Status:
+    """白天比對開不開、手上的發布清單幾個詞、多久前讀的、上次讀失敗沒有；不查資料庫（上一輪與各狀態數量看重測）。
+    讀失敗時白天沿用舊清單、自己會再讀，所以是黃。"""
+    state = ambient_knowledge.snapshot()
+    level = "ok"
+    if ambient_knowledge.switched_off():
+        text = f"白天比對關著（knowledge_inject_mode {switches.current().knowledge_inject_mode}）"
+    elif state.error is not None:
+        level = "watch"
+        kept = (f"沿用 {_ago(time.monotonic() - state.loaded_at)}讀到的 {state.count} 個詞" if state.loaded_at is not None
+                else "啟動後一次都沒讀到，白天比對沒有東西可帶")
+        text = f"發布清單 {_ago(time.monotonic() - state.error_at)}讀不到（{state.error}）；{kept}"
+    elif state.loaded_at is None:
+        text = "白天比對開著，啟動後還沒比對過"
+    else:
+        text = f"白天比對開著；發布清單 {state.count} 個詞（{_ago(time.monotonic() - state.loaded_at)}讀的）"
+    probed = _probe_level("knowledge")
+    if probed == "alert" or (probed == "watch" and level == "ok"):
+        level = probed
+    return Status(level, f"{text}。{probe_note('knowledge')}"[:700])
+
+
+async def knowledge_retest(bot, key: str) -> RetestResult:
+    """讀最近一輪與各狀態的詞義數；上一輪失敗或讀不到就紅、跑中太久黃。開關都關著不讀（不為了關著的功能建表）。"""
+    if ambient_knowledge.switched_off():
+        status = _remember("knowledge", Status("ok", "開關都關著，不用測"))
+        return RetestResult(True, status.text)
+    store = KnowledgeStore()
+    try:
+        last = await asyncio.to_thread(store.last_run)
+        counts = await asyncio.to_thread(store.sense_counts)
+    except KnowledgeStoreError as exc:
+        status = _remember("knowledge", Status("alert", f"夜間資料庫讀不到：{exc}"[:300]))
+        return RetestResult(False, status.text)
+    tally = "、".join(f"{word} {counts.get(key_, 0)}" for key_, word in _SENSE_WORD)
+    if last is None:
+        level, run = "ok", "還沒跑過"
+    else:
+        started = last["started_at"].astimezone(APP_TZ)
+        stuck = last["status"] == "running" and (datetime.now(APP_TZ) - started).total_seconds() > _RUN_STUCK_S
+        level = "alert" if last["status"] == "failed" else "watch" if stuck else "ok"
+        word = "跑中太久，可能中途停掉了" if stuck else _RUN_WORD.get(last["status"], last["status"])
+        run = (f"{_RUN_KIND.get(last['kind'], last['kind'])} {started:%m/%d %H:%M} {word}："
+               f"候選 {last['candidates']}、查證 {last['checked']}、寫入 {last['written']}、${last['usd']:.2f}"
+               + (f"（{last['note']}）" if last["note"] else ""))
+    status = _remember("knowledge", Status(level, f"上一輪 {run}；詞義 {tally}"[:500]))
+    return RetestResult(level != "alert", status.text)
+
+
 # ---------- ⑩ 設定 ----------
 
 async def settings_status(bot) -> Status:
@@ -603,7 +665,7 @@ async def settings_retest(bot, key: str) -> RetestResult:
 # ---------- 登記 ----------
 
 def register_kinds(bot) -> None:
-    """登記模型後端以外的九項；狀態函式與重測都綁在這個 bot 上。"""
+    """登記模型後端以外的十二項；狀態函式與重測都綁在這個 bot 上。"""
     def bind(fn: Callable[..., Any]):
         def status_fn():
             return fn(bot)
@@ -626,6 +688,7 @@ def register_kinds(bot) -> None:
     owner_alerts.register("claude_api", title="Claude API", status=bind(claude_api_status), retest=bind_retest(claude_api_retest))
     owner_alerts.register("claude_budget", title="Claude 預算", status=bind(claude_budget_status),
                           retest=bind_retest(claude_budget_retest))
+    owner_alerts.register("knowledge", title="夜間資料庫", status=bind(knowledge_status), retest=bind_retest(knowledge_retest))
     owner_alerts.register("settings", title="設定", status=bind(settings_status), retest=bind_retest(settings_retest))
 
 
