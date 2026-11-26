@@ -4,6 +4,7 @@
   - 放得下就不切；切了每段不超過上限，內容一個字都不丟（只去掉切點兩側的空白）
   - 優先在換行切，其次空白，都太靠前才硬切（不切出過短的碎段）
   - 暴雷標記 `||` 不會被切壞：跨切點的暴雷段，前段補收尾、下段補開頭
+  - 程式碼區塊不會被切壞：跨切點的區塊，前段補 ``` 收尾、下段用原本那一行（含語言）重開；補上的字也放得下
   - 守衛：別處自己寫切段函式會被擋
 
 執行：
@@ -60,6 +61,23 @@ class SplitMessageTests(unittest.TestCase):
 
 
 class GuardTests(unittest.TestCase):
+    def test_code_blocks_are_closed_and_reopened_across_the_cut(self):
+        code = "\n".join(f"print({i})  # 第 {i} 行" for i in range(60))
+        text = "前言一句\n```python\n" + code + "\n```\n結尾一句"
+        chunks = split_message(text, 400)
+        self.assertGreater(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 400 + 4, "補上的 ``` 也要放得下（暴雷的 4 字餘裕照舊）")
+            fences = [line for line in chunk.split("\n") if line.startswith("```")]
+            self.assertEqual(0, len(fences) % 2, f"每段的區塊都要成對：{chunk[:40]!r}")
+        self.assertTrue(chunks[0].endswith("\n```"))
+        self.assertTrue(chunks[1].startswith("```python\n"), "下段照原本的語言重開")
+        restored = "\n".join(chunks).replace("\n```\n```python\n", "\n")
+        self.assertEqual(joined([text]), joined([restored]), "去掉補上的部分就是原文")
+
+    def test_text_without_code_blocks_is_cut_as_before(self):
+        self.assertEqual([300, 300, 100], [len(c) for c in split_message("字" * 700, 300)], "沒有區塊就不少切")
+
     def test_handwritten_splitters_are_caught(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sample.py"

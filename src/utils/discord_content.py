@@ -151,9 +151,15 @@ def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
     暴雷標記安全：切點不會落在一對 `||` 中間；切完再平衡每段的 `||`，
     若暴雷段跨越切點，前段補 `||` 收尾、下段補 `||` 開頭，避免標記破掉、暴雷外洩——這時一段最多會比
     limit 多 4 個字（前後各補一組），呼叫端要留餘裕。
+
+    程式碼區塊安全：區塊跨過切點時，前段補 ``` 收尾、下段用同一行開頭（含語言）重開，兩段都照程式碼顯示。
+    有區塊時先少切一些（`_FENCE_ROOM`），補上的字才放得下。
     """
     if len(text) <= limit:
         return [text]
+    fenced = "```" in text
+    if fenced:
+        limit = max(limit - _FENCE_ROOM, limit // 2)
 
     chunks: list[str] = []
     remaining = text
@@ -183,7 +189,29 @@ def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
         else:
             carry_open = False
         balanced.append(chunk)
-    return balanced
+    return _balance_code_fences(balanced) if fenced else balanced
+
+
+#: 有程式碼區塊時切段先少切幾個字：收尾的 ``` 與下段重開的那一行（含語言）
+_FENCE_ROOM = 24
+_FENCE_LINE = re.compile(r"^```[^`\n]*$", re.MULTILINE)
+
+
+def _balance_code_fences(chunks: list[str]) -> list[str]:
+    """程式碼區塊跨過切點：前段補 ``` 收尾，下段用原本那一行（例：```python）重開。"""
+    out: list[str] = []
+    reopen: Optional[str] = None
+    for chunk in chunks:
+        if reopen is not None:
+            chunk = f"{reopen}\n{chunk}"
+        open_line: Optional[str] = None
+        for match in _FENCE_LINE.finditer(chunk):
+            open_line = match.group(0) if open_line is None else None
+        if open_line is not None:
+            chunk = f"{chunk}\n```"
+        reopen = open_line[:_FENCE_ROOM - 5] if open_line is not None else None
+        out.append(chunk)
+    return out
 
 
 async def send_model_text(
