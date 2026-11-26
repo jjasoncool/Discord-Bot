@@ -215,6 +215,11 @@ class ChannelConfig:
 
         給「頻道可以不綁」的功能用：呼叫端拿到 None 就自己決定要不要記 log，
         不用各自再比一次 DEFAULT_ID（以前全專案有八份這種比對）。"""
+        return ChannelConfig.configured_id(config_key, config_file, caller)
+
+    @staticmethod
+    def configured_id(config_key, config_file=CONFIG_FILE, caller="unknown") -> Optional[int]:
+        """`get_configured_id` 的同步版：每則訊息都要問的判斷（例：是不是乾爹串）不能每次排一個協程。"""
         channel_id = ChannelConfig.load_config(config_file, caller).get(config_key)
         if not channel_id or channel_id == ChannelConfig.DEFAULT_ID:
             return None

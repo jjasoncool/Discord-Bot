@@ -68,6 +68,14 @@ if _TEST_RUN:
 
     _claude_usage._default_db = _no_real_ledger_db
     _claude_usage.BILLING_PATH = str(Path(_lock_dir) / "claude_billing.json")
+
+    # 乾爹串的登記表同理：沒注入假的資料庫就丟錯
+    from llm.storage import sponsor_store as _sponsor_store  # noqa: E402
+
+    def _no_real_sponsor_db():
+        raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的乾爹串登記表")
+
+    _sponsor_store._default_db = _no_real_sponsor_db
     # 測試不拿真的 Claude 金鑰：容器的環境變數有正式的金鑰，漏了替身的測試打不到 API、扣不到錢
     for _key in [key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_"))]:
         del os.environ[_key]

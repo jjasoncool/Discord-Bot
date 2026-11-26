@@ -1361,7 +1361,7 @@ RULES = [
     Rule(
         name="頻道沒綁定的判斷（比對 ChannelConfig.DEFAULT_ID）",
         pattern=r"[!=]=\s*ChannelConfig\.DEFAULT_ID",
-        canonical="ChannelConfig.get_configured_id()（沒綁定回 None）",
+        canonical="ChannelConfig.get_configured_id()／同步版 configured_id()（沒綁定回 None）",
         # 2026-10-03 收成 get_configured_id 時已有這六份，之後改到哪個檔就順手換掉、從這裡移除
         allowed={
             "utils/utils.py",
@@ -2047,6 +2047,116 @@ class DiscardedCreateTaskFinderTests(unittest.TestCase):
             path = Path(tmp) / "m.py"
             path.write_text(src, encoding="utf-8")
             self.assertEqual(_find_discarded_create_task(path), [4, 5, 6])
+
+
+
+# ── 乾爹串不進紀錄：收到訊息內容的入口一開頭就問「是不是乾爹串」 ──
+
+#: 收到訊息內容的事件（存訊息、外送訊息的入口都從這幾個進來）
+_MESSAGE_EVENTS = {"on_message", "on_message_edit", "on_raw_message_edit", "on_raw_message_delete",
+                   "on_raw_bulk_message_delete", "on_raw_reaction_add", "on_raw_reaction_remove",
+                   "on_reaction_add", "on_reaction_remove", "on_typing"}
+#: 不用問的訊息事件入口（檔案, 函式）→ 為什麼：不存內容、不外送
+_SPONSOR_GUARD_EXEMPT = {
+    ("discord_bot.py", "on_typing"): "只記這個頻道有人在打字（插話的靜默期），不碰內容",
+    ("commands/periodic_reminder_commands.py", "on_message"): "只在提醒頻道裡把面板置底，不碰內容",
+    ("commands/forum_monitor.py", "on_message"): "只記購物車交易對話的最後動靜時間，別的頻道直接略過",
+    ("commands/forum_monitor.py", "on_raw_reaction_add"): "只處理交易的接單表情",
+}
+
+
+def _is_event_handler(node: ast.AST) -> bool:
+    """`@bot.event` 或 `@commands.Cog.listener()` 裝飾的訊息事件函式。"""
+    if not isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) or node.name not in _MESSAGE_EVENTS:
+        return False
+    return any(ast.unparse(d).endswith(".event") or "listener" in ast.unparse(d) for d in node.decorator_list)
+
+
+def _asks_sponsor_first(node: ast.AST) -> bool:
+    """函式一開頭就問：前面只能有說明字串與「條件成立就 return」的 if；第一個不是這兩種的敘述之前，
+    要有一個條件裡叫了 `is_sponsor_thread`、成立就 return 的 if。"""
+    for stmt in node.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        if not (isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1
+                and isinstance(stmt.body[0], ast.Return)):
+            return False
+        if any(isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "is_sponsor_thread"
+               for n in ast.walk(stmt.test)):
+            return True
+    return False
+
+
+class SponsorThreadEntryGuardTests(unittest.TestCase):
+    """乾爹串的內容不存、不外送：新增的訊息事件入口沒問 `is_sponsor_thread`、也沒寫明為什麼不用問，就紅。"""
+
+    def test_every_message_event_entry_asks_about_sponsor_threads_first(self):
+        seen, missing = set(), []
+        for rel, path in _source_files():
+            for node in ast.walk(_parse(path)):
+                if not _is_event_handler(node):
+                    continue
+                seen.add((rel, node.name))
+                if (rel, node.name) not in _SPONSOR_GUARD_EXEMPT and not _asks_sponsor_first(node):
+                    missing.append(f"{rel}:{node.lineno} {node.name}")
+        self.assertEqual(missing, [], "訊息事件的入口要一開頭就問 is_sponsor_thread（或列進 _SPONSOR_GUARD_EXEMPT 寫理由）")
+        self.assertIn(("discord_bot.py", "on_message"), seen, "偵測器認得主要的入口")
+        zombies = sorted(set(_SPONSOR_GUARD_EXEMPT) - seen)
+        self.assertEqual(zombies, [], "例外清單裡的入口已經不在了，拿掉")
+
+    def test_the_detector_itself(self):
+        def first(src):
+            tree = ast.parse(textwrap.dedent(src))
+            return next(n for n in ast.walk(tree) if _is_event_handler(n))
+
+        ok = first("""
+            @bot.event
+            async def on_message(message):
+                \"\"\"說明\"\"\"
+                if message.author == bot.user:
+                    return
+                if is_sponsor_thread(message.channel.id, None):
+                    return
+                store(message)
+            """)
+        self.assertTrue(_asks_sponsor_first(ok))
+        late = first("""
+            class C:
+                @commands.Cog.listener()
+                async def on_message_edit(self, before, after):
+                    store(after)
+                    if is_sponsor_thread(after.channel.id):
+                        return
+            """)
+        self.assertFalse(_asks_sponsor_first(late), "先存了才問不算")
+        busy_if = first("""
+            @bot.event
+            async def on_message(message):
+                if message.content:
+                    store(message)
+                if is_sponsor_thread(message.channel.id):
+                    return
+            """)
+        self.assertFalse(_asks_sponsor_first(busy_if), "前面的 if 有做事（不是只有 return）也不算")
+        with_else = first("""
+            @bot.event
+            async def on_message(message):
+                if not message.content:
+                    return
+                else:
+                    store(message)
+                if is_sponsor_thread(message.channel.id):
+                    return
+            """)
+        self.assertFalse(_asks_sponsor_first(with_else), "else 裡做事也不算")
+        combined = first("""
+            @bot.event
+            async def on_raw_reaction_add(payload):
+                if payload.user_id == 1 or sponsor_store.is_sponsor_thread(payload.channel_id):
+                    return
+            """)
+        self.assertTrue(_asks_sponsor_first(combined))
+        self.assertFalse(_is_event_handler(ast.parse("async def on_message(m): pass").body[0]), "沒裝飾的不是入口")
 
 
 if __name__ == "__main__":

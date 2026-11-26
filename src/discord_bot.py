@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from utils.logger_config import configure_logging  # import 即套用 settings/logging.json
 from sys_settings.paths import LOGS_DIR
 from utils.utils import CONFIG_FILE, safe_send_interaction_message
+from llm.storage.sponsor_store import is_sponsor_thread
 from services.relay.telegram_relay_service import (
     DiscordMessagePublisher,
     MessageRelayWorker,
@@ -295,6 +296,9 @@ async def _ensure_tables() -> None:
         await asyncio.to_thread(ensure_persona_agent)
     except Exception as exc:
         logger.warning("persona agent 資料表初始化失敗（agent 將無法寫入）: %s", exc)
+    # 乾爹串的 id 載回記憶體：封存的串在訊息、刪除、表情事件裡拿不到上層頻道，只靠這份認（讀不到它自己記警告）
+    from llm.storage.sponsor_store import load_thread_ids
+    await asyncio.to_thread(load_thread_ids)
 
 
 def _start_embedding_backfill() -> None:
@@ -358,6 +362,10 @@ async def on_message(message):
     # 私訊不是聊天：不存記憶、不插話、不算 echo（私訊頻道也沒有名稱，下面記 log 那行會出錯）。
     # 私訊裡的文字現在不回：管理主控台只由 /server_manager 叫出來，私訊的對話留給之後的 AI 私聊規劃
     if message.guild is None:
+        return
+
+    # 乾爹串的內容不存、不外送、不轉貼、不插話
+    if is_sponsor_thread(message.channel.id, getattr(message.channel, "parent_id", None)):
         return
 
     # X 影片、bilibili 影片貼出能播的版本（背景跑：要查類型、預檢、等預覽，不能卡住這則後面的處理）。
@@ -460,7 +468,7 @@ async def on_typing(channel, user, when):
 
 @bot.event
 async def on_message_edit(before, after):
-    if after.author.bot:
+    if after.author.bot or is_sponsor_thread(after.channel.id, getattr(after.channel, "parent_id", None)):
         return
     from llm.storage.store_chat import enqueue_message_edit
     from llm.storage.raw_message_store import enqueue_raw_edit
@@ -483,6 +491,8 @@ async def on_message_edit(before, after):
 async def on_raw_message_delete(payload):
     """使用者刪除訊息 → raw 表軟刪標記，連同誰刪的（要等審核日誌，丟到背景）。
     用 raw 版本因為訊息可能不在 bot cache 裡（例如啟動前發的舊訊息）。"""
+    if is_sponsor_thread(payload.channel_id):
+        return   # 乾爹串的訊息本來就沒存
     from llm.storage.raw_message_store import record_deletion
     cached = payload.cached_message
     if cached is not None and cached.author.bot:
@@ -527,8 +537,8 @@ async def on_scheduled_event_update(before, after):
 async def on_raw_reaction_add(payload):
     """Reaction 增加 → 更新 raw 表結構化統計。
     用 raw 版本以涵蓋 bot 啟動前發的舊訊息（非 cache）。"""
-    # 跳過 bot 自己點的 reaction
-    if bot.user and payload.user_id == bot.user.id:
+    # 跳過 bot 自己點的 reaction；乾爹串的訊息本來就沒存
+    if (bot.user and payload.user_id == bot.user.id) or is_sponsor_thread(payload.channel_id):
         return
     from llm.storage.raw_message_store import enqueue_reaction_change
     enqueue_reaction_change(
@@ -554,7 +564,7 @@ async def on_raw_reaction_add(payload):
 @bot.event
 async def on_raw_reaction_remove(payload):
     """Reaction 移除 → 反向更新 raw 表。"""
-    if bot.user and payload.user_id == bot.user.id:
+    if (bot.user and payload.user_id == bot.user.id) or is_sponsor_thread(payload.channel_id):
         return
     from llm.storage.raw_message_store import enqueue_reaction_change
     enqueue_reaction_change(

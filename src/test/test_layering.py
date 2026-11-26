@@ -52,6 +52,7 @@ LAYERS = [
     ("llm.retrievers.chat_search", SERVICE),        # /askai 的聊天紀錄搜尋工具（字面計數＋search_chat）
     ("llm.retrievers.images", SERVICE),             # /askai 讀文章裡的圖（叫模型讀字、照官網公告校正名稱、工具本體）
     ("llm.storage.image_text_store", SERVICE),      # 圖上讀出來的文字的存取
+    ("llm.storage.sponsor_store", SERVICE),         # 乾爹串的登記與「是不是乾爹串」（存訊息的入口都問它）
     ("llm.persona.member_names", SERVICE),          # 群友名字查詢（讀成員檔案）
     ("llm.persona.preference_extractor", SERVICE),  # 記憶服務的零件：抽偏好事實
     ("llm.persona.signature_tag_extractor", SERVICE),  # 記憶服務的零件：抽招牌梗

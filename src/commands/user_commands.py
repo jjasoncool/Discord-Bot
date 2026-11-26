@@ -9,6 +9,7 @@ from constants import ITEMS
 from utils.utils import create_paginated_view, ITEMS_PER_PAGE, safe_send_interaction_message
 from utils.discord_members import require_access, resolve_member
 from utils.dm_notifier import notify_keyword_hit
+from llm.storage.sponsor_store import is_sponsor_thread
 from services.community import item_prices
 from sys_settings.paths import runtime_path
 from utils import runtime_file
@@ -442,6 +443,9 @@ class UserCommands(commands.Cog):
     # 處理所有訊息以實現監控功能
     @commands.Cog.listener()
     async def on_message(self, message):
+        # 乾爹串的內容不轉給訂閱關鍵字的人
+        if is_sponsor_thread(message.channel.id, getattr(message.channel, "parent_id", None)):
+            return
         # 避免處理機器人訊息（包括自己的訊息），除非是在交易論壇頻道中
         if message.author.bot:
             from utils.utils import get_trade_forum_channel_id
