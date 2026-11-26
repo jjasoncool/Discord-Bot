@@ -244,6 +244,16 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cache_control", self.system[-1], "不改呼叫端交進來的")
         self.assertNotIn("cache_control", self.turns[-1]["content"][-1])
 
+    async def test_the_cache_point_goes_before_the_personal_block(self):
+        system = [{"type": "text", "text": "人設"}, {"type": "text", "text": "<asker_profile>…", ac.PERSONAL_BLOCK_KEY: True}]
+        await self.client.create(workspace="sponsor", model="claude-x", system=system, messages=self.turns,
+                                 max_tokens=16000, effort="low")
+        _betas, params = self.made[0].calls[0]
+        self.assertEqual({"type": "ephemeral", "ttl": "1h"}, params["system"][0].get("cache_control"), "共用的那塊下快取")
+        self.assertEqual({"type": "text", "text": "<asker_profile>…"}, params["system"][1],
+                         "個人資料不下快取、標記拿掉（API 不收不認得的欄位）")
+        self.assertIn(ac.PERSONAL_BLOCK_KEY, system[1], "不改呼叫端交進來的")
+
     async def test_no_fallbacks_no_tail_cache_and_one_client_per_workspace(self):
         await self.client.create(workspace="sponsor", model="m", system=self.system, messages=self.turns,
                                  max_tokens=1000, effort="medium", fallbacks=False)
@@ -379,6 +389,27 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
         self.call = self.ls.ClaudeCall(charge=self.charge, effort=effort)
         with self.ls.claude_call(self.call):
             return await run()
+
+    async def test_the_askers_profile_is_sent_after_the_shared_system(self):
+        from types import SimpleNamespace
+
+        from llm.prompt.prompt_builder import build_prompt_bundle
+
+        rules = SimpleNamespace(system_safety_prompt="【安全規則】")
+        bundle = build_prompt_bundle(safety_rules=rules, latest_open_tag="<q>", latest_close_tag="</q>",
+                                     system="人設", user_query_text="嗨",
+                                     asker_profile="<asker_profile>\ndisplay_name: 甲#1111\n</asker_profile>")
+        self.messages = bundle.messages
+        await self.send()
+        system = self.created[0]["system"]
+        self.assertEqual(2, len(system))
+        self.assertEqual("人設\n\n【安全規則】", system[0]["text"], "人設與安全規則是共用的那塊")
+        self.assertTrue(system[1]["text"].startswith("<asker_profile>"))
+        self.assertTrue(system[1][ac.PERSONAL_BLOCK_KEY], "發問者資料標成個人的，快取點下在它前面")
+        self.assertNotIn(ac.PERSONAL_BLOCK_KEY, system[0])
+        self.messages = [{"role": "system", "content": "人設"}, {"role": "user", "content": "嗨"}]
+        await self.send()
+        self.assertEqual([{"type": "text", "text": "人設"}], self.created[1]["system"], "沒有發問者資料就一塊")
 
     async def kind_of(self, **kwargs):
         with self.assertRaises(self.ls.ClaudeUnavailable) as ctx:

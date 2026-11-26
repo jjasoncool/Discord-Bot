@@ -13,6 +13,7 @@
 - `from_claude_message(message)`：Claude 的回應（dict）→ `ClaudeReply`：文字、OpenAI 格式的工具呼叫、要原樣送回的區塊。
 - `CLAUDE_BLOCKS_KEY`：assistant 那則訊息上放「Claude 原本回的區塊」的欄位（`llm.client.tool_calls.assistant_message`
   帶著它，下一輪 `to_claude_messages` 原樣送回）。
+- `PERSONAL_BLOCK_KEY`：system 區塊上的標記，這塊是個人資料；`create` 把快取點下在它前一塊、送出前拿掉標記。
 - `classify_error(exc)` → `ClaudeCallError`（`kind`：見 `ERROR_KINDS`；`local_fallback`、`alert_owner`）。
 - `warm_import()`：先把 anthropic 套件載進來（啟動時丟到執行緒，第一個請求才不會卡住 event loop）。
 
@@ -52,6 +53,8 @@ logger = logging.getLogger(__name__)
 
 #: assistant 那則訊息上放 Claude 原本回的區塊的欄位
 CLAUDE_BLOCKS_KEY = "_claude_blocks"
+#: system 區塊上的標記：這塊是個人資料（發問者是誰、現在幾點），快取點下在它前一塊、送出前拿掉
+PERSONAL_BLOCK_KEY = "_personal"
 #: 官方 API 的網址（明確給，不讓套件讀環境變數）
 API_BASE_URL = "https://api.anthropic.com"
 #: 官方換手要的 beta
@@ -306,8 +309,10 @@ class ClaudeClient:
         """送一次請求（Claude 格式的 system 與 messages，`to_claude_messages` 轉好的）。"""
         client = self._client(workspace)
         system_blocks = copy.deepcopy(list(system))
-        if system_blocks:
-            system_blocks[-1]["cache_control"] = {"type": "ephemeral", "ttl": cache_ttl}
+        # 快取點下在最後一塊共用的：個人資料（`PERSONAL_BLOCK_KEY`）放在後面、不進快取，大家才共用同一份
+        shared = [index for index, block in enumerate(system_blocks) if not block.pop(PERSONAL_BLOCK_KEY, False)]
+        if shared:
+            system_blocks[shared[-1]]["cache_control"] = {"type": "ephemeral", "ttl": cache_ttl}
         turns = copy.deepcopy(list(messages))
         if cache_tail and turns and turns[-1]["content"]:
             turns[-1]["content"][-1]["cache_control"] = {"type": "ephemeral", "ttl": "5m"}

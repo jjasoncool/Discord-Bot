@@ -64,7 +64,7 @@ from llm.client.gpu_gate import GpuBusy, current_owner, gpu_exclusive, stream_ex
 from llm.client.backend_admin import admin_for, chat_style_for, snapshot_probes
 from llm.client.embedding_client import make_safe_llm_embedding
 from llm.client.anthropic_client import (
-    CLAUDE_BLOCKS_KEY, ClaudeCallError, ClaudeClient, ClaudeReply, to_claude_messages, to_claude_tools,
+    CLAUDE_BLOCKS_KEY, PERSONAL_BLOCK_KEY, ClaudeCallError, ClaudeClient, ClaudeReply, to_claude_messages, to_claude_tools,
 )
 from llm.retrievers.web.searxng import WebResult, WebRetrievalOutcome
 from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, has_tool_call_text, tool_message
@@ -173,6 +173,8 @@ _CLAUDE_REPLY_DEFAULT = "⚠️ Claude 暫時用不了，請稍後再試。"
 #: Claude 的停止原因 → bot 沿用的 OpenAI 寫法
 _CLAUDE_FINISH = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls", "max_tokens": "length",
                   "refusal": "refusal", "pause_turn": "stop"}
+#: 發問者資料在 system 裡的開頭（`build_prompt_bundle` 把它接在 system 最後）
+_PERSONAL_MARK = "\n\n<asker_profile>"
 #: 估輸入 token：文字一個字約一個 token（中文；英文會估多），一張圖照最大的算
 _CLAUDE_IMAGE_TOKENS = 4800
 
@@ -328,6 +330,19 @@ def claude_web_fallback(charge: Charge) -> Callable[[str, str], Awaitable[Option
     async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
         return await claude_web_search(query, charge=charge, kind=kind)
     return fallback
+
+
+def _split_personal(system: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """system 最後一塊裡的發問者資料（誰、現在幾點）切成另一塊、標成個人資料：快取點下在它前面，人設、工具規則、
+    安全規則那一大段才是大家共用的同一份快取（不切的話每個人每分鐘都寫一份新的 1 小時快取，比不快取還貴）。"""
+    if not system:
+        return system
+    text = str(system[-1].get("text") or "")
+    cut = text.find(_PERSONAL_MARK)
+    if cut <= 0:
+        return system
+    return [*system[:-1], {"type": "text", "text": text[:cut]},
+            {"type": "text", "text": text[cut + 2:], PERSONAL_BLOCK_KEY: True}]
 
 
 def _claude_input_tokens(system: list[dict[str, Any]], turns: list[dict[str, Any]]) -> int:
@@ -1284,6 +1299,7 @@ class LLMService:
             raise ClaudeUnavailable("Claude 的請求沒有說算誰的", kind="claude_unbilled")
         _claude_ready()
         system, turns = to_claude_messages(messages)
+        system = _split_personal(system)
         local = local_guardrails_text()
         if local and any(local in str(block.get("text") or "") for block in system):
             owner_alerts.emit("claude_guardrail", model, "送 Claude 的系統提示詞混進了只給本地模型的守則，已擋下沒送")
