@@ -276,6 +276,12 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([{"title": "t"}], payload["results"])
         self.assertEqual("ok", tools.records[0]["verdict"])
 
+    async def test_the_web_calls_are_handed_on_for_the_source_line(self):
+        self.web.calls = [{"query": "q", "fallback_source": "claude", "fallback_urls": ["https://a.example"]}]
+        self.assertEqual(self.web.calls, self.tools(mode="on").web_calls)
+        del self.web.calls
+        self.assertEqual([], self.tools(mode="on").web_calls, "網搜那組沒有呼叫紀錄就當沒查")
+
     async def test_quota_is_checked_at_execution_too(self):
         tools = self.tools(limit=1)
         ambient_search._QUOTA.take(NOON)

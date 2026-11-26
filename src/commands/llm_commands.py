@@ -27,7 +27,8 @@ from llm.storage.image_text_store import ImageTextStore
 from llm.storage.sponsor_store import is_sponsor_thread
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import (
-    WebRetrievalOutcome, WebSearchTools, format_web_context_lines, screen_query, search_web, should_search, with_fallback,
+    WebRetrievalOutcome, WebSearchTools, fallback_sources, format_web_context_lines, screen_query, search_web, should_search,
+    source_note, with_fallback,
 )
 from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
@@ -956,6 +957,11 @@ class LLMCommands(commands.Cog):
         notes = [note] if note else []
         if inputs.claude is not None:
             notes += [notice_line(n) for n in personal_notices(inputs.claude.notices, interaction.user.id)]
+        # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫）
+        sources = [] if result.error_kind else fallback_sources(
+            [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])])
+        if sources:
+            notes.append(source_note(sources))
         # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
         reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
         await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes)

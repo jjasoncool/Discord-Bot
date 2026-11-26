@@ -16,7 +16,9 @@
     （`screen_query`，/askai 關鍵字模式也用它）：有原因就記進這次的呼叫紀錄與 log，設定 `name_check` 是 block 才不查。
     名字怎麼比對由上層決定（這一層不認得群友名單）。插話自己在外層檢查，不給 `screen`
   - 給了 `fallback`（`WebFallback`：Claude 網搜備援，上層交進來）：SearXNG 這次壞了（`searxng.service_broken`，查不到不算）
-    就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型
+    就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型。
+    備援真的查了（`source` 是 claude）就把它給的網址記進這次的呼叫紀錄（`fallback_urls`）：用到 Claude 網搜的回答要附來源
+    （官方的使用條件），由送出回答的地方用 `fallback_sources`、`source_note` 加在最後
 """
 
 from __future__ import annotations
@@ -206,7 +208,32 @@ async def with_fallback(outcome: WebRetrievalOutcome, query: str, kind: str, fal
     if record is not None:
         record["fallback_reason"] = reason
         record["fallback_used"] = replaced is not None
+        if replaced is not None:
+            record["fallback_source"] = replaced.meta.get("source")
+            record["fallback_urls"] = [hit.url for hit in replaced.results if hit.url]
     return replaced if replaced is not None else outcome
+
+
+#: 回答最後附幾個 Claude 網搜的來源
+SOURCE_LIMIT = 5
+
+
+def fallback_sources(records: Any) -> list[str]:
+    """這次回答用到的 Claude 網搜來源：呼叫紀錄（網搜工具的 `calls`、關鍵字模式的 meta）裡備援真的查了的網址，
+    照出現順序去重、最多 `SOURCE_LIMIT` 個。沒用到回空清單。"""
+    urls: list[str] = []
+    for record in records or []:
+        if not isinstance(record, dict) or record.get("fallback_source") != "claude":
+            continue
+        for url in record.get("fallback_urls") or []:
+            if url not in urls:
+                urls.append(url)
+    return urls[:SOURCE_LIMIT]
+
+
+def source_note(urls: list[str]) -> str:
+    """附在回答最後的來源一行；網址用角括號包住，Discord 才不會每個都展開成預覽。"""
+    return "來源：" + " ".join(f"<{url}>" for url in urls)
 
 
 async def screen_query(query: str, screen: Optional[QueryScreen], settings: Any) -> tuple[Optional[str], bool]:

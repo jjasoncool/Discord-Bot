@@ -21,6 +21,8 @@
     （個人額度和總池分開講）；被 Claude 擋下就照它的拒絕，不改用本地。發問者自己新跨過的額度門檻加在最後
   - 選了高階：不是乾爹、高階或 Claude 開關關著、選項不在 Claude 清單上都排本地的隊、最後講一句；乾爹排高階自己的隊，
     兩條隊各一個工作者；乾爹串裡本地與高階都擋
+  - 用到 Claude 網搜備援的回答（工具模式看每次呼叫、關鍵字模式看 web_meta）最後附一行來源；SearXNG 查到的、
+    沒有回答（錯誤）的不附
   - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；
     准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知；
     送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
@@ -165,6 +167,7 @@ class _Harness:
                                       askai_image_read_mode=image_mode)
         self.chat_tool_kwargs = None
         self.web_tool_kwargs = None
+        self.web_tool_calls = [{"kind": "general", "query": "q"}]   # 網搜工具的呼叫紀錄
         self.name_part_ids = None
         self.intent = SimpleNamespace(triggered=web_triggered, reason="r", trigger_keyword="天氣" if web_triggered else None,
                                       cleaned_query="台北 天氣" if web_triggered else None,
@@ -187,7 +190,7 @@ class _Harness:
 
     def _web_tools(self, **kwargs):
         self.web_tool_kwargs = kwargs
-        return SimpleNamespace(calls=[{"kind": "general", "query": "q"}])
+        return SimpleNamespace(calls=self.web_tool_calls)
 
     async def _search_web(self, query, **kwargs):
         self.web_calls.append((query, kwargs))
@@ -699,6 +702,28 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         h = await harness.run(question="嗨", model=SONNET)
         self.assertTrue(h.sent[0].endswith("-# 你這期的乾爹額度已用到 80%（$8.02／$10）。"))
         self.assertEqual(1, h.sent[0].count("-# "), "總池的通知群主、別人的不關他的事")
+
+    async def test_an_answer_that_used_the_claude_web_search_lists_its_sources(self):
+        claude_call = {"kind": "news", "query": "輝達 財報", "fallback_source": "claude",
+                       "fallback_urls": ["https://a.example/1", "https://b.example/2"]}
+        tool = self._harness(web_mode="tool")
+        tool.web_tool_calls = [{"kind": "general", "query": "q", "result_urls": ["https://searxng.example"]}, claude_call]
+        h = await tool.run(question="輝達財報")
+        self.assertTrue(h.sent[0].endswith("\n-# 來源：<https://a.example/1> <https://b.example/2>"), "工具模式")
+        keyword = self._harness(web_mode="keyword", web_triggered=True)
+        keyword.web_outcome.meta.update(fallback_source="claude", fallback_urls=["https://c.example/3"])
+        h = await keyword.run(question="今天台北天氣")
+        self.assertTrue(h.sent[0].endswith("\n-# 來源：<https://c.example/3>"), "關鍵字模式")
+
+    async def test_searxng_results_and_failed_answers_carry_no_source_line(self):
+        h = await self._harness(web_mode="tool").run(question="輝達財報")
+        self.assertNotIn("來源：", h.sent[0])
+        failed = self._harness(web_mode="tool")
+        failed.web_tool_calls = [{"fallback_source": "claude", "fallback_urls": ["https://a.example/1"]}]
+        failed.llm.result = GenerateReplyResult(reply="⚠️ 這次沒接到", prompt_record_log="LOG", messages_sent=[],
+                                                error_kind="timeout")
+        h = await failed.run(question="輝達財報")
+        self.assertNotIn("來源：", h.sent[0], "沒有回答就不附來源")
 
     async def test_a_note_from_the_queue_is_added_to_a_local_answer(self):
         h = await self._harness().run(question="嗨", note=lc.PREMIUM_NOT_SPONSOR)

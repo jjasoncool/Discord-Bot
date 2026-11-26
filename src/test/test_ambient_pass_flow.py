@@ -5,6 +5,7 @@
 本身是真的。
 另守：查詢工具有就交給模型（一輪、插話的提醒、不退回不帶工具的呼叫），沒有就跟原本一樣；今天的日期一起送；
 被 @ 才有輸出上限；夾著工具呼叫原文的回答不送；回覆超過 Discord 上限只送第一段、回覆不 @ 任何人；
+用到 Claude 網搜備援的回覆最後附一行來源（太長先截話、留住來源），插話紀錄留原句；SearXNG 查到的不附；
 最新這則 @ 的人要傳進人物卡檢索與回憶對象（給模型看的文字已把 @ 換成名字，從那裡抓不到）。
 一輪最多給模型 3 張圖（動圖算一張、最多 1 張，那張照樣帶全部的幀），收滿就不再抓：最新那則 → 被回覆那則 →
 回覆鏈再往前（只追一小時內、最多 6 則，近的優先）→ 發話的人緊接在前面連著貼的圖（沒人回覆也收；中間換人講話、超過一小時就不算）
@@ -1115,6 +1116,35 @@ class PassFlowTests(unittest.TestCase):
                 (sent,), _kwargs = msg.reply.await_args
                 self.assertLessEqual(len(sent), 2000, "切段補的暴雷標記也不能超過上限")
                 self.assertTrue(sent.startswith(text[:5]))
+
+    def test_a_reply_that_used_the_claude_web_search_carries_its_sources(self):
+        claude = {"fallback_source": "claude", "fallback_urls": ["https://a.example/1", "https://b.example/2"]}
+        self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=[{"result_urls": ["https://s.example"]}, claude])
+        self._model_says("今天會下雨喔")
+        msg = _message()
+        self._run(msg, directed=True)
+        (sent,), _kwargs = msg.reply.await_args
+        self.assertEqual("今天會下雨喔\n-# 來源：<https://a.example/1> <https://b.example/2>", sent)
+        self.assertEqual("今天會下雨喔", self.record_interaction.await_args.kwargs["reply"], "插話紀錄留原句（參考句從那裡挑）")
+
+    def test_a_reply_from_searxng_results_has_no_source_line(self):
+        self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=[{"result_urls": ["https://s.example"]}])
+        self._model_says("今天會下雨喔")
+        msg = _message()
+        self._run(msg, directed=True)
+        (sent,), _kwargs = msg.reply.await_args
+        self.assertEqual("今天會下雨喔", sent)
+
+    def test_an_overlong_reply_keeps_its_sources(self):
+        self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=[
+            {"fallback_source": "claude", "fallback_urls": ["https://a.example/1"]}])
+        self._model_says("好長一句。" * 500)
+        msg = _message()
+        with self.assertLogs("llm.ambient.ambient_reply", level="WARNING"):
+            self._run(msg, directed=True)
+        (sent,), _kwargs = msg.reply.await_args
+        self.assertLessEqual(len(sent), 2000)
+        self.assertTrue(sent.endswith("\n-# 來源：<https://a.example/1>"), "先截話、留住來源")
 
     def test_a_reply_cut_by_the_length_cap_is_not_sent(self):
         self._model_says("半句話\n" + ambient_reply.TRUNCATED_NOTE)

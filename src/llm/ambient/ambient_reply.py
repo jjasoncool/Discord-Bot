@@ -117,6 +117,7 @@ from llm.preprocess.vision_image import (
 from llm.logger_factory import get_or_create_file_logger
 from llm.prompt.prompt_builder import persona_system, today_label
 from llm.retrievers.chat_search import ChatSearchTools
+from llm.retrievers.web import fallback_sources, source_note
 from services.llm_service import LLMService, TRUNCATED_NOTE, collect_reasoning
 from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettings
 from utils.utils import ChannelConfig
@@ -1734,7 +1735,10 @@ async def _run_one_ambient_pass(
         return
     # 送出與記進插話紀錄的都是換過字形的：參考句從紀錄裡挑，留簡體會被學回去
     reply = model_text(reply, feature="ambient")
-    sent = await _deliver(message, directed, inputs, gate, line_choice, reply)
+    # 用到 Claude 網搜的回答要附來源：只加在送出的那則，插話紀錄留原句（參考句從紀錄裡挑）
+    sources = fallback_sources(getattr(inputs.search_tools, "web_calls", None))
+    sent = await _deliver(message, directed, inputs, gate, line_choice, reply,
+                          footer=f"-# {source_note(sources)}" if sources else None)
     if sent is None:
         return
     sent_msg, anchor = sent
@@ -2271,8 +2275,10 @@ async def _check_target(guild_id: Optional[int], anchor, line_choice: int, reply
 
 async def _deliver(
     message, directed: bool, inputs: _Inputs, gate: _Gate, line_choice: Optional[int], reply: str,
+    footer: Optional[str] = None,
 ) -> Optional[tuple[discord.Message, Optional[discord.Message]]]:
-    """把話送進頻道。回 (送出的訊息, 錨定的那則或 None)；沒送出回 None。
+    """把話送進頻道。回 (送出的訊息, 錨定的那則或 None)；沒送出回 None。`footer` 接在最後一行（來源），
+    太長要截時先截話、留住它。
 
     被點名：reply 回觸發訊息；原訊息已刪就直接發頻道。
     自發：錨定到模型宣告要接的那一則（`#N`）。生成要 ~120 秒，活躍頻道早已翻頁，
@@ -2286,10 +2292,13 @@ async def _deliver(
         if anchor is not None and anchor.author.id in gate.cold_ids:
             _log_skip(message.channel.id, f"模型選了 #{line_choice}，是最近罵過它的人的話 → 不送")
             return None
-    if len(reply) > DISCORD_MESSAGE_LIMIT:
+    limit = DISCORD_MESSAGE_LIMIT - (len(footer) + 1 if footer else 0)
+    if len(reply) > limit:
         # 超過上限整則會被 Discord 拒絕，等於沒回；插話本來就該一兩句，只送第一段、記下來
-        logger.warning("ambient 回覆 %d 字超過 %d 字上限，只送第一段 trace=%s", len(reply), DISCORD_MESSAGE_LIMIT, trace_id)
-        reply = split_message(reply, DISCORD_MESSAGE_LIMIT - 10)[0]   # 留餘裕：暴雷標記跨切點時切段會補 ||
+        logger.warning("ambient 回覆 %d 字超過 %d 字上限，只送第一段 trace=%s", len(reply), limit, trace_id)
+        reply = split_message(reply, limit - 10)[0]   # 留餘裕：暴雷標記跨切點時切段會補 ||
+    if footer:
+        reply = f"{reply}\n{footer}"
     # 送出走 send_model_text（不 @ 任何人）；上面已截成一段，所以整則放得下、只會送一則
     async def _send(send) -> discord.Message:
         return (await send_model_text(send, reply, limit=DISCORD_MESSAGE_LIMIT))[0]

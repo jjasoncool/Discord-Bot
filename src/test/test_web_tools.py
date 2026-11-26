@@ -33,7 +33,9 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from llm.retrievers.web import WebResult, WebRetrievalOutcome, WebSearchTools, screen_query  # noqa: E402
+from llm.retrievers.web import (  # noqa: E402
+    WebResult, WebRetrievalOutcome, WebSearchTools, fallback_sources, screen_query, source_note,
+)
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
 
 SETTINGS = AskAIWebSettings()
@@ -77,13 +79,28 @@ class WebSearchToolsTests(unittest.TestCase):
 
     def test_a_broken_searxng_falls_back_with_the_same_query(self):
         self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
-        claude = WebRetrievalOutcome(results=hits("2026-11-01"), answers=["Claude 整理的重點"], meta={"error": None})
+        claude = WebRetrievalOutcome(results=hits("2026-11-01", None), answers=["Claude 整理的重點"],
+                                     meta={"error": None, "source": "claude"})
         runner, used = self.fallback_tools(claude)
         payload = self.run_tool(runner, {"query": "幫我查 輝達 財報", "kind": "news"})
         self.assertEqual(used, [("輝達 財報", "news")])
         self.assertEqual(payload["answers"], ["Claude 整理的重點"])
         self.assertEqual(runner.calls[0]["fallback_reason"], "timeout")
         self.assertTrue(runner.calls[0]["fallback_used"])
+        self.assertEqual(("claude", ["https://n.example/0", "https://n.example/1"]),
+                         (runner.calls[0]["fallback_source"], runner.calls[0]["fallback_urls"]),
+                         "Claude 給的來源記進呼叫紀錄（回答要附）")
+
+    def test_sources_come_only_from_searches_the_claude_fallback_served(self):
+        records = [{"fallback_source": "claude", "fallback_urls": ["u1", "u2"]},
+                   {"fallback_used": False, "result_urls": ["searxng"]},
+                   {"fallback_source": "other", "fallback_urls": ["別家的來源"]},
+                   {"fallback_source": "claude", "fallback_urls": ["u2", "u3", "u4", "u5", "u6"]},
+                   "不是紀錄"]
+        self.assertEqual(["u1", "u2", "u3", "u4", "u5"], fallback_sources(records), "照順序去重、最多 5 個")
+        self.assertEqual([], fallback_sources(None))
+        self.assertEqual("來源：<https://a.example> <https://b.example>",
+                         source_note(["https://a.example", "https://b.example"]), "角括號讓 Discord 不展開預覽")
 
     def test_no_fallback_when_searxng_just_found_nothing_or_the_fallback_declines(self):
         self.outcome = WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo"})
@@ -94,6 +111,13 @@ class WebSearchToolsTests(unittest.TestCase):
         payload = self.run_tool(runner, {"query": "冷門的東西"})
         self.assertIn("http_502", payload["error"], "備援回 None 就照原本的錯誤")
         self.assertFalse(runner.calls[1]["fallback_used"])
+
+    def test_only_a_search_claude_served_is_recorded_as_needing_sources(self):
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+        runner, _ = self.fallback_tools(WebRetrievalOutcome(results=hits("2026-11-01"), meta={"error": None, "source": "other"}))
+        self.run_tool(runner, {"query": "新聞"})
+        self.assertEqual("other", runner.calls[0]["fallback_source"])
+        self.assertEqual([], fallback_sources(runner.calls))
 
     def test_an_exhausted_fallback_is_passed_on_to_the_model(self):
         self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})

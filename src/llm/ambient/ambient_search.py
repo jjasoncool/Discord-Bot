@@ -11,7 +11,8 @@
 - `prepare(question, *, now, names, trace_id, chat=)`：開關開著、今天還有額度，就準備這次插話的那組工具（情報的 search＋
   web_search，`ambient_chat_search_mode` 開著再加 chat_search）；否則回 None（照原本的方式生成）。`names` 是取群友名字
   片段的 async 函式，第一次要檢查查詢字時才呼叫；`chat` 是建出「鎖在這個頻道的聊天紀錄搜尋」的函式，真的要查才呼叫。
-- `AmbientSearchTools`：交給 `LLMService.generate_reply(tool_runner=…)` 的那組工具；`records` 是這次查了什麼。
+- `AmbientSearchTools`：交給 `LLMService.generate_reply(tool_runner=…)` 的那組工具；`records` 是這次查了什麼，
+  `web_calls` 是網路搜尋那一組的呼叫紀錄（用到 Claude 網搜備援時送出的回覆要附來源）。
 - `name_parts_for(guild, participant_ids)`：全伺服器成員的 Discord 名字加在場的人自介、印象裡的暱稱，切成比對片段。
 - `NUDGE`、`RECORD_MODE_NOTE`：查滿時提醒模型的話、記錄模式回給模型的話。
 
@@ -115,6 +116,11 @@ class AmbientSearchTools:
         self._calls = 0
         #: 這次插話每個工具呼叫的紀錄（工具、查詢字、判定、耗時）
         self.records: list[dict[str, Any]] = []
+
+    @property
+    def web_calls(self) -> list[dict[str, Any]]:
+        """網路搜尋那一組的呼叫紀錄：有沒有用到 Claude 網搜備援、它給了哪些來源看這裡。"""
+        return list(getattr(self._web, "calls", None) or [])
 
     @property
     def instructions(self) -> str:

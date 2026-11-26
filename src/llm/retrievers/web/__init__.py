@@ -2,7 +2,7 @@
 
 from .intent import IntentResult, classify_route, clean_query, should_search
 from .search import search_web
-from .tools import WebSearchTools, screen_query, with_fallback
+from .tools import WebSearchTools, fallback_sources, screen_query, source_note, with_fallback
 from .searxng import (
     WebResult,
     WebRetrievalOutcome,
@@ -22,5 +22,7 @@ __all__ = [
     "search_web",
     "WebSearchTools",
     "screen_query",
+    "fallback_sources",
+    "source_note",
     "with_fallback",
 ]
