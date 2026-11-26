@@ -391,6 +391,7 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_mode_hands_the_name_screen_to_the_web_tool(self):
         h = await self._harness(web_mode="tool", intel_mode="on").run(question="<@2222> 這是什麼")
+        self.assertIs(h.web_tool_kwargs["fallback"], lc._LOCAL_WEB_FALLBACK, "SearXNG 壞掉時的 Claude 網搜備援，記在夜間工作區")
         screen = h.web_tool_kwargs["screen"]
         self.assertEqual(await screen("小乙 生日"), "群友名字")
         self.assertIsNone(await screen("鳴潮 版本"))

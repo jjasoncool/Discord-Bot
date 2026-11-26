@@ -26,7 +26,7 @@ from llm.retrievers.images.tools import ImageReadSession
 from llm.storage.image_text_store import ImageTextStore
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import (
-    WebRetrievalOutcome, WebSearchTools, format_web_context_lines, screen_query, search_web, should_search,
+    WebRetrievalOutcome, WebSearchTools, format_web_context_lines, screen_query, search_web, should_search, with_fallback,
 )
 from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
@@ -44,7 +44,8 @@ from llm.preprocess.vision_image import (
     is_vision_image,
     remote_image,
 )
-from services.llm_service import LLMService, model_swap_in_progress
+from services.claude_usage import NIGHTLY, Charge
+from services.llm_service import LLMService, claude_web_fallback, model_swap_in_progress
 from sys_settings import switches
 from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
@@ -439,14 +440,22 @@ def _member_name_screen(guild, user_ids):
     return screen
 
 
+#: 本地 /askai 的 Claude 網搜備援記在夜間工作區（乾爹的高階題記在那位乾爹）
+_LOCAL_WEB_FALLBACK = claude_web_fallback(Charge(NIGHTLY, "web_fallback", ref="askai"))
+
+
 async def _keyword_web_search(query: str, intent, screen) -> WebRetrievalOutcome:
-    """關鍵字模式的那一次查詢。送出前跟工具模式一樣檢查群友名字（設定 name_check 決定只記還是擋），結果記在 meta。"""
+    """關鍵字模式的那一次查詢。送出前跟工具模式一樣檢查群友名字（設定 name_check 決定只記還是擋），結果記在 meta；
+    SearXNG 壞了就改用 Claude 網搜備援（開關 claude_web_fallback_mode）。"""
     reason, block = await screen_query(query, screen, WEB_SETTINGS)
     if block:
         return WebRetrievalOutcome(results=[], meta={"name_check": reason, "error": "查詢字有群友的名字或帳號，不上網查"})
     # 窄路由結果太少時由 search_web 換通用引擎補查
     outcome = await search_web(query, settings=WEB_SETTINGS, categories=intent.categories, time_range=intent.time_range,
                                language=intent.language, logger_override=logger)
+    note: dict = {}
+    outcome = await with_fallback(outcome, query, "general", _LOCAL_WEB_FALLBACK, note)
+    outcome.meta.update(note)
     if reason:
         outcome.meta["name_check"] = reason
     return outcome
@@ -1056,6 +1065,7 @@ class LLMCommands(commands.Cog):
             settings=WEB_SETTINGS,
             # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
             screen=_member_name_screen(interaction.guild, [interaction.user.id, *inputs.mention_anchors]),
+            fallback=_LOCAL_WEB_FALLBACK,
         ) if web_mode == "tool" else None
         # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
         # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述

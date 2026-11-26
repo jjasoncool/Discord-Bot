@@ -95,6 +95,19 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
     async def prepare(self, **kw):
         return await ambient_search.prepare("這波是標準的何意味", now=lambda: NOON, names=NAMES, **kw)
 
+    async def test_the_web_tool_gets_the_claude_fallback_billed_to_nightly_work(self):
+        seen = {}
+
+        def capture(**kw):
+            seen.update(kw)
+            return FakeWeb()
+
+        with mock.patch.object(ambient_search, "WebSearchTools", capture), \
+                mock.patch.object(ambient_search, "claude_web_fallback", lambda charge: ("fallback", charge)):
+            await self.prepare()
+        kind, charge = seen["fallback"]
+        self.assertEqual((kind, charge.workspace, charge.feature), ("fallback", "nightly", "web_fallback"))
+
     async def test_off_means_no_tools(self):
         with mock.patch.object(ambient_search, "mode", return_value="off"):
             self.assertIsNone(await self.prepare())

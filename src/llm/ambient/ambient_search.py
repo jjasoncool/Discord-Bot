@@ -48,6 +48,8 @@ from llm.retrievers.intel import prepare_intel_session
 from llm.retrievers.web import WebSearchTools
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ONE_CHANNEL_TOOL
 from llm.retrievers.web.tools import WEB_SEARCH_TOOL
+from services.claude_usage import NIGHTLY, Charge
+from services.llm_service import claude_web_fallback
 from sys_settings import switches
 from sys_settings.llm_settings import AmbientSearchSettings, AskAIIntelSettings, AskAIWebSettings
 from utils import hot_files
@@ -200,7 +202,9 @@ async def prepare(question: str, *, now: Callable[[], datetime], names: NamesPro
     except asyncio.TimeoutError:
         logger.warning("ambient 查詢：準備情報工具超過 %.0f 秒，這次只給網路搜尋 trace=%s",
                        settings.intel_prepare_seconds, trace_id)
-    web = WebSearchTools(settings=_WEB_SETTINGS, instructions="")
+    # SearXNG 壞掉時改用 Claude 網搜（開關 claude_web_fallback_mode），花費記在夜間工作區
+    web = WebSearchTools(settings=_WEB_SETTINGS, instructions="",
+                         fallback=claude_web_fallback(Charge(NIGHTLY, "web_fallback", ref="ambient")))
     if switches.current().ambient_chat_search_mode != "on":
         chat = None
     return AmbientSearchTools(mode=current, intel=intel, web=web, names=names, now=now, settings=settings,

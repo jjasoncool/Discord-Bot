@@ -10,6 +10,9 @@
 直接答案：匯率、天氣這類專用引擎的答案放在回應的 `answers`，不在 `results`。以前只讀 `results`，這些都被丟掉
 （10-09 調查）；現在整理成一行行文字放在 `WebRetrievalOutcome.answers`。SearXNG 外掛產生的答案（例：查詢以 ip 開頭
 就回主機 IP 的 self_info）不收。`infoboxes`（維基摘要）只有 wikipedia 引擎會給，我們指定的引擎裡沒有它，所以不讀。
+
+服務壞掉（`service_broken`）：連不上、逾時、回錯，或這次要用的引擎全都沒回應（被擋的引擎全擋時照樣送，所以也落在
+這裡）；有結果或直接答案就不算，引擎都回了卻查不到也不算。Claude 網搜備援只在這種時候用，判斷只有這一份。
 """
 
 from __future__ import annotations
@@ -64,6 +67,20 @@ def _note_unresponsive(items: Any, settings: Any, log: logging.Logger) -> list[l
         else:
             log.info("SearXNG 引擎 %s 這次沒回應：%s", name, reason)
     return reported
+
+
+def service_broken(outcome: "WebRetrievalOutcome") -> str | None:
+    """SearXNG 這次是不是壞了（不是查不到）：回原因，沒壞回 None。"""
+    if outcome.results or outcome.answers:
+        return None
+    meta = outcome.meta or {}
+    if meta.get("error"):
+        return str(meta["error"])
+    engines = {name.strip() for name in str(meta.get("engines") or "").split(",") if name.strip()}
+    silent = {str(item[0]) for item in meta.get("unresponsive_engines") or [] if item}
+    if engines and engines <= silent:
+        return "引擎全沒回應"
+    return None
 
 
 def blocked_engines() -> dict[str, float]:

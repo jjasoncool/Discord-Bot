@@ -224,6 +224,26 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
 
 
+class ServiceBrokenTests(unittest.TestCase):
+    """SearXNG 這次是不是壞了：連不上、回錯、要用的引擎全沒回應才算；查不到、有結果或直接答案都不算。"""
+
+    def outcome(self, results=(), answers=(), **meta):
+        return WebRetrievalOutcome(results=list(results), meta=meta, answers=list(answers))
+
+    def test_kinds(self):
+        from llm.retrievers.web.searxng import service_broken
+        hit = WebResult(title="t", url="https://a.example", snippet="s", engine="yahoo", published_date=None)
+        self.assertEqual(service_broken(self.outcome(error="timeout")), "timeout")
+        self.assertEqual(service_broken(self.outcome(error=None, engines="yahoo,duckduckgo",
+                                                     unresponsive_engines=[["yahoo", "CAPTCHA"], ["duckduckgo", "timeout"]])),
+                         "引擎全沒回應")
+        self.assertIsNone(service_broken(self.outcome(error=None, engines="yahoo,duckduckgo",
+                                                      unresponsive_engines=[["yahoo", "CAPTCHA"]])), "還有引擎回了：只是查不到")
+        self.assertIsNone(service_broken(self.outcome(error=None, engines="yahoo")), "查不到不算壞")
+        self.assertIsNone(service_broken(self.outcome([hit], error="http_500")), "有結果就不算壞")
+        self.assertIsNone(service_broken(self.outcome(answers=["1 USD = 32 TWD"], error="timeout")))
+
+
 class DirectSearxngGuardTests(unittest.TestCase):
     def test_guard_flags_direct_calls(self):
         with tempfile.TemporaryDirectory() as tmp:

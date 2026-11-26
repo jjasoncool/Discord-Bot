@@ -12,6 +12,8 @@
   - 結果只給回答用得到的欄位（標題、網址、摘要、日期取到日）；經過記在 `calls`（查了什麼、走哪條路由、幾筆、補查）
   - 直接答案（匯率、天氣、維基摘要）排在網頁結果前面；只有直接答案時就算 SearXNG 回報錯誤也照給
   - 任何失敗（參數錯、空查詢、不認得的工具、SearXNG 出錯、意外例外）都回 `{"error": ...}`，不往外丟
+  - 給了備援（Claude 網搜）：SearXNG 壞了（查不到不算）才改用備援、用同一個查詢字，結果照網搜的格式給；備援回 None
+    照原本的錯誤；備援回錯誤（今天的次數用完）把那句交給模型；經過記在 calls
   - 給了查詢字檢查（/askai 的 screen）：送出去的查詢字（整理過的那個）檢查出原因時記進 calls 的 name_check；
     設定 record 照查，block 回錯誤、不查；沒給檢查（插話自己在外層檢查）就不檢查
 
@@ -63,6 +65,41 @@ class WebSearchToolsTests(unittest.TestCase):
 
     def run_tool(self, runner, arguments, name="web_search"):
         return json.loads(asyncio.run(runner.execute(name, arguments)))
+
+    def fallback_tools(self, replacement):
+        used = []
+
+        async def fallback(query, kind):
+            used.append((query, kind))
+            return replacement
+
+        return WebSearchTools(settings=SETTINGS, instructions="", fallback=fallback), used
+
+    def test_a_broken_searxng_falls_back_with_the_same_query(self):
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+        claude = WebRetrievalOutcome(results=hits("2026-11-01"), answers=["Claude 整理的重點"], meta={"error": None})
+        runner, used = self.fallback_tools(claude)
+        payload = self.run_tool(runner, {"query": "幫我查 輝達 財報", "kind": "news"})
+        self.assertEqual(used, [("輝達 財報", "news")])
+        self.assertEqual(payload["answers"], ["Claude 整理的重點"])
+        self.assertEqual(runner.calls[0]["fallback_reason"], "timeout")
+        self.assertTrue(runner.calls[0]["fallback_used"])
+
+    def test_no_fallback_when_searxng_just_found_nothing_or_the_fallback_declines(self):
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo"})
+        runner, used = self.fallback_tools(None)
+        self.run_tool(runner, {"query": "冷門的東西"})
+        self.assertEqual(used, [], "查不到不算壞")
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": "http_502"})
+        payload = self.run_tool(runner, {"query": "冷門的東西"})
+        self.assertIn("http_502", payload["error"], "備援回 None 就照原本的錯誤")
+        self.assertFalse(runner.calls[1]["fallback_used"])
+
+    def test_an_exhausted_fallback_is_passed_on_to_the_model(self):
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+        runner, _ = self.fallback_tools(WebRetrievalOutcome(results=[], meta={"error": "今天的次數用完了，已通知管理員"}))
+        payload = self.run_tool(runner, {"query": "新聞"})
+        self.assertIn("已通知管理員", payload["error"])
 
     def screened_tools(self, settings=SETTINGS):
         seen = []

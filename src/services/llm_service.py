@@ -19,6 +19,8 @@
   模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`，
   呼叫端照它決定要不要改用本地模型。
+- `claude_web_search(query, charge=, kind=)`／`claude_web_fallback(charge)`（包成網搜工具要的 `fallback`）：SearXNG 壞掉時用 Claude 搜一次（開關 `claude_web_fallback_mode`、每天上限、
+  次數從用量帳讀），回和 SearXNG 同樣形狀的結果；網搜工具與 /askai 關鍵字搜尋把它當 `fallback` 交進去。
 - `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
   （不花錢）看金鑰與網路通不通。
 
@@ -62,8 +64,9 @@ from llm.client.gpu_gate import GpuBusy, current_owner, gpu_exclusive, stream_ex
 from llm.client.backend_admin import admin_for, chat_style_for, snapshot_probes
 from llm.client.embedding_client import make_safe_llm_embedding
 from llm.client.anthropic_client import (
-    CLAUDE_BLOCKS_KEY, ClaudeCallError, ClaudeClient, to_claude_messages, to_claude_tools,
+    CLAUDE_BLOCKS_KEY, ClaudeCallError, ClaudeClient, ClaudeReply, to_claude_messages, to_claude_tools,
 )
+from llm.retrievers.web.searxng import WebResult, WebRetrievalOutcome
 from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, has_tool_call_text, tool_message
 from llm.preprocess.vision_image import is_universal_image, to_png_first_frame
 from llm.prompt.prompt_builder import build_prompt_bundle, local_guardrails_text
@@ -210,6 +213,121 @@ def _get_claude_client() -> ClaudeClient:
         settings = ClaudeSettings()
         _claude_client = ClaudeClient(keys={"sponsor": settings.sponsor_api_key, "nightly": settings.nightly_api_key})
     return _claude_client
+
+
+def _claude_ready() -> None:
+    """總開關開著、沒在停用中才送；不然丟 `ClaudeUnavailable`。"""
+    if switches.current().claude_mode != "on":
+        raise ClaudeUnavailable("Claude 總開關關著", kind="claude_off")
+    if _claude_disabled:
+        raise ClaudeUnavailable("Claude 用量帳寫不進去，停用到重啟", kind="claude_ledger")
+
+
+async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, Any]], turns: list[dict[str, Any]],
+                       max_tokens: int, tools: Optional[list[dict[str, Any]]], tool_choice: Optional[dict[str, Any]],
+                       trace_label: str) -> ClaudeReply:
+    """預扣 → 送 → 結算（記帳與錯誤處理只有這一份；`_claude_completion` 與 Claude 網搜備援共用）。"""
+    global _claude_disabled
+    prices = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
+    estimate = estimate_usd(model, prices, input_tokens=_claude_input_tokens(system, turns), max_tokens=max_tokens)
+    ledger = get_ledger()
+    try:
+        reservation = await ledger.areserve(call.charge, estimate)
+    except QuotaExceeded as exc:
+        raise ClaudeUnavailable(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）", kind="claude_quota",
+                                detail=exc.scope) from exc
+    except LedgerError as exc:
+        _claude_disabled = True
+        owner_alerts.emit("claude_ledger", "llm_service", f"Claude 用量帳寫不進去，先停用 Claude 到重啟：{exc}")
+        raise ClaudeUnavailable(f"用量帳寫不進去：{exc}", kind="claude_ledger") from exc
+    try:
+        reply = await _get_claude_client().create(
+            workspace=call.charge.workspace, model=model, system=system, messages=turns, max_tokens=max_tokens,
+            effort=call.effort, tools=tools, tool_choice=tool_choice, cache_ttl=call.cache_ttl, cache_tail=call.cache_tail)
+    except ClaudeCallError as exc:
+        try:
+            await ledger.arelease(reservation)
+        except LedgerError as release_exc:
+            logger.warning("Claude 撤銷預扣失敗 trace=%s：%s", trace_label, release_exc)
+        _claude_last.update(error_kind=exc.kind, error_at=time.time(), alert=exc.alert_owner)
+        if exc.alert_owner:
+            owner_alerts.emit("claude_api", exc.kind, f"Claude API 回錯（{exc.kind}，HTTP {exc.status}）：{exc}")
+        logger.warning("Claude 請求失敗 trace=%s kind=%s status=%s request_id=%s",
+                       trace_label, exc.kind, exc.status, exc.request_id)
+        raise ClaudeUnavailable(str(exc), kind="claude_unavailable", detail=exc.kind) from exc
+    try:
+        settled = await ledger.asettle(reservation, parts_from_usage(reply.model or model, reply.usage))
+    except LedgerError as exc:
+        _claude_disabled = True
+        owner_alerts.emit("claude_ledger", "llm_service", f"Claude 用量帳結算寫不進去，先停用 Claude 到重啟：{exc}")
+        settled = None
+    _claude_last["ok_at"] = time.time()
+    if settled is not None:
+        call.spent_usd += settled.cost_usd
+        call.notices.extend(settled.notices)
+    logger.info("llm_usage feature=%s trace=%s model=%s input=%s cache_read=%s output=%s usd=%s stop=%s",
+                trace_label.split("-", 1)[0] if trace_label != "-" else "-", trace_label, reply.model,
+                reply.usage.get("input_tokens"), reply.usage.get("cache_read_input_tokens"),
+                reply.usage.get("output_tokens"), f"{settled.cost_usd:.4f}" if settled else "-", reply.stop_reason)
+    return reply
+
+
+#: Claude 網搜備援：用哪顆模型、一次最多搜幾次、回答多長（只要它整理結果與來源）
+CLAUDE_WEB_MODEL = "claude-sonnet-5-5"
+_WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 1,
+                    "user_location": {"type": "approximate", "country": "TW", "timezone": "Asia/Taipei"}}
+_WEB_SEARCH_SYSTEM = ("你是搜尋助手：用 web_search 搜一次使用者給的查詢字，再用繁體中文條列重點（每點一兩句），"
+                      "只寫搜尋結果裡有的事，不要補充自己的知識。")
+#: 每天的備援次數用完時（第 N 次之後）給模型轉告的話
+WEB_FALLBACK_EXHAUSTED = "今天的 Claude 網搜備援次數用完了，已通知管理員；請就手上的資料回答，必要時請使用者通知管理員"
+
+
+async def claude_web_search(query: str, *, charge: Charge, kind: str = "general",
+                            daily_limit: int = 10) -> Optional[WebRetrievalOutcome]:
+    """SearXNG 壞掉時用 Claude 搜一次（`claude_web_fallback_mode`：off 不用、record 只記一行、on 真的搜），回和 SearXNG
+    同樣形狀的結果：網頁（標題、網址、日期）加一則 Claude 整理的直接答案。全功能共用每天 `daily_limit` 次，次數從用量帳
+    讀（重啟不歸零）；用到最後一次時通知群主，之後回一個請模型轉告的錯誤。不用或失敗回 None（照原本的錯誤處理）。"""
+    mode = switches.current().claude_web_fallback_mode
+    if mode == "off":
+        return None
+    try:
+        used = await get_ledger().aweb_searches_today()
+    except LedgerError as exc:
+        logger.warning("Claude 網搜備援：讀不到今天用了幾次，不用：%s", exc)
+        return None
+    if used >= daily_limit:
+        return WebRetrievalOutcome(results=[], meta={"error": WEB_FALLBACK_EXHAUSTED, "source": "claude_exhausted"})
+    if mode == "record":
+        logger.info("Claude 網搜備援（只記錄、沒有搜）kind=%s query=%r", kind, query[:80])
+        return None
+    call = ClaudeCall(charge=charge, effort="low", max_tokens=2000, cache_ttl="5m")
+    try:
+        _claude_ready()
+        reply = await _claude_send(call, model=CLAUDE_WEB_MODEL, system=[{"type": "text", "text": _WEB_SEARCH_SYSTEM}],
+                                   turns=[{"role": "user", "content": [{"type": "text", "text": query}]}], max_tokens=2000,
+                                   tools=[_WEB_SEARCH_TOOL], tool_choice=None, trace_label="webfallback")
+    except ClaudeUnavailable as exc:
+        logger.warning("Claude 網搜備援沒做成 kind=%s：%s", exc.kind, exc)
+        return None
+    results = [WebResult(title=str(item.get("title") or ""), url=str(item.get("url") or ""), snippet="",
+                         engine="claude", published_date=item.get("page_age"))
+               for block in reply.blocks if block.get("type") == "web_search_tool_result"
+               for item in (block.get("content") if isinstance(block.get("content"), list) else [])
+               if isinstance(item, dict) and item.get("type") == "web_search_result"]
+    searches = parts_from_usage(reply.model or CLAUDE_WEB_MODEL, reply.usage)[-1].web_searches
+    if used + searches >= daily_limit:
+        owner_alerts.emit("claude_web_fallback", "daily",
+                          f"今天第 {used + searches} 次 Claude 網搜備援（每天最多 {daily_limit} 次），之後今天都不再用；SearXNG 可能壞了")
+    logger.info("Claude 網搜備援 kind=%s 結果=%d 今天第 %d 次 usd=%.4f", kind, len(results), used + searches, call.spent_usd)
+    return WebRetrievalOutcome(results=results, answers=[reply.text] if reply.text.strip() else [],
+                               meta={"error": None, "source": "claude", "result_count": len(results)})
+
+
+def claude_web_fallback(charge: Charge) -> Callable[[str, str], Awaitable[Optional[WebRetrievalOutcome]]]:
+    """包成網搜工具與關鍵字搜尋要的 `fallback`（花費記在 `charge`）。"""
+    async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
+        return await claude_web_search(query, charge=charge, kind=kind)
+    return fallback
 
 
 def _claude_input_tokens(system: list[dict[str, Any]], turns: list[dict[str, Any]]) -> int:
@@ -1159,62 +1277,19 @@ class LLMService:
     async def _claude_completion(self, *, model: str, messages: list[dict[str, object]], extra_body: dict[str, Any],
                                  trace_label: str) -> tuple[dict[str, Any], dict[str, Any]]:
         """送 Claude（規則見模組說明），回和本地模型同樣形狀的 (choice, completion)；choice 的 message 帶原本的區塊。"""
-        global _claude_disabled
         call = _CLAUDE_CALL.get()
         if call is None:
             raise ClaudeUnavailable("Claude 的請求沒有說算誰的", kind="claude_unbilled")
-        if switches.current().claude_mode != "on":
-            raise ClaudeUnavailable("Claude 總開關關著", kind="claude_off")
-        if _claude_disabled:
-            raise ClaudeUnavailable("Claude 用量帳寫不進去，停用到重啟", kind="claude_ledger")
+        _claude_ready()
         system, turns = to_claude_messages(messages)
         local = local_guardrails_text()
         if local and any(local in str(block.get("text") or "") for block in system):
             owner_alerts.emit("claude_guardrail", model, "送 Claude 的系統提示詞混進了只給本地模型的守則，已擋下沒送")
             raise ClaudeUnavailable("系統提示詞混進只給本地模型的守則", kind="claude_guardrail")
-        prices = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
-        max_tokens = int(extra_body.get("max_tokens") or call.max_tokens)
-        estimate = estimate_usd(model, prices, input_tokens=_claude_input_tokens(system, turns), max_tokens=max_tokens)
-        ledger = get_ledger()
-        try:
-            reservation = await ledger.areserve(call.charge, estimate)
-        except QuotaExceeded as exc:
-            raise ClaudeUnavailable(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）", kind="claude_quota",
-                                    detail=exc.scope) from exc
-        except LedgerError as exc:
-            _claude_disabled = True
-            owner_alerts.emit("claude_ledger", "llm_service", f"Claude 用量帳寫不進去，先停用 Claude 到重啟：{exc}")
-            raise ClaudeUnavailable(f"用量帳寫不進去：{exc}", kind="claude_ledger") from exc
-        try:
-            reply = await _get_claude_client().create(
-                workspace=call.charge.workspace, model=model, system=system, messages=turns, max_tokens=max_tokens,
-                effort=call.effort, tools=to_claude_tools(extra_body.get("tools")) or None,
-                tool_choice=extra_body.get("tool_choice"), cache_ttl=call.cache_ttl, cache_tail=call.cache_tail)
-        except ClaudeCallError as exc:
-            try:
-                await ledger.arelease(reservation)
-            except LedgerError as release_exc:
-                logger.warning("Claude 撤銷預扣失敗 trace=%s：%s", trace_label, release_exc)
-            _claude_last.update(error_kind=exc.kind, error_at=time.time(), alert=exc.alert_owner)
-            if exc.alert_owner:
-                owner_alerts.emit("claude_api", exc.kind, f"Claude API 回錯（{exc.kind}，HTTP {exc.status}）：{exc}")
-            logger.warning("Claude 請求失敗 trace=%s kind=%s status=%s request_id=%s",
-                           trace_label, exc.kind, exc.status, exc.request_id)
-            raise ClaudeUnavailable(str(exc), kind="claude_unavailable", detail=exc.kind) from exc
-        try:
-            settled = await ledger.asettle(reservation, parts_from_usage(reply.model or model, reply.usage))
-        except LedgerError as exc:
-            _claude_disabled = True
-            owner_alerts.emit("claude_ledger", "llm_service", f"Claude 用量帳結算寫不進去，先停用 Claude 到重啟：{exc}")
-            settled = None
-        _claude_last["ok_at"] = time.time()
-        if settled is not None:
-            call.spent_usd += settled.cost_usd
-            call.notices.extend(settled.notices)
-        logger.info("llm_usage feature=%s trace=%s model=%s input=%s cache_read=%s output=%s usd=%s stop=%s",
-                    trace_label.split("-", 1)[0] if trace_label != "-" else "-", trace_label, reply.model,
-                    reply.usage.get("input_tokens"), reply.usage.get("cache_read_input_tokens"),
-                    reply.usage.get("output_tokens"), f"{settled.cost_usd:.4f}" if settled else "-", reply.stop_reason)
+        reply = await _claude_send(call, model=model, system=system, turns=turns,
+                                   max_tokens=int(extra_body.get("max_tokens") or call.max_tokens),
+                                   tools=to_claude_tools(extra_body.get("tools")) or None,
+                                   tool_choice=extra_body.get("tool_choice"), trace_label=trace_label)
         if reply.refused:
             raise ClaudeUnavailable("Claude 擋下這題", kind="claude_refusal", detail=str(reply.refusal_category or ""))
         message: dict[str, Any] = {"role": "assistant", "content": reply.text, CLAUDE_BLOCKS_KEY: reply.blocks}

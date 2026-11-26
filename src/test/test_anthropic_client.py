@@ -313,7 +313,7 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
         self.ls, self.cu = ls, cu
         self.svc = ls.LLMService.__new__(ls.LLMService)
         self.prices = {"claude-x": ClaudeModelPrice(input=2, output=10, cache_read=0.1, cache_write_5m=2.5, cache_write_1h=4)}
-        self.switch = SimpleNamespace(claude_mode="on")
+        self.switch = SimpleNamespace(claude_mode="on", claude_web_fallback_mode="off")
         self.alerts, self.created = [], []
         self.reply = ac.ClaudeReply(text="好", tool_calls=[], blocks=[{"type": "text", "text": "好"}],
                                     stop_reason="end_turn", model="claude-x",
@@ -461,6 +461,46 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
             ok, text = await self.ls.claude_probe()
             self.assertEqual((ok, text), (True, "sponsor 通（看得到 2 顆模型）"))
             self.assertEqual(self.ls.claude_status()["keys"], ["sponsor"])
+
+    async def test_the_web_fallback_follows_its_switch_and_the_daily_limit(self):
+        self.switch.claude_web_fallback_mode = "off"
+        self.ledger.aweb_searches_today = mock.AsyncMock(return_value=3)
+        charge = self.cu.Charge(self.cu.NIGHTLY, "web_fallback")
+        self.assertIsNone(await self.ls.claude_web_search("新聞", charge=charge))
+        self.switch.claude_web_fallback_mode = "record"
+        with self.assertLogs(self.ls.logger, "INFO"):
+            self.assertIsNone(await self.ls.claude_web_search("新聞", charge=charge))
+        self.assertEqual(self.created, [], "只記錄就不花錢")
+        self.switch.claude_web_fallback_mode = "on"
+        self.ledger.aweb_searches_today = mock.AsyncMock(return_value=10)
+        exhausted = await self.ls.claude_web_search("新聞", charge=charge)
+        self.assertIn("已通知管理員", exhausted.meta["error"])
+        self.assertEqual(self.created, [])
+
+    async def test_the_web_fallback_returns_results_and_reports_the_last_allowed_search(self):
+        self.switch.claude_web_fallback_mode = "on"
+        self.ledger.aweb_searches_today = mock.AsyncMock(return_value=9)
+        self.reply = ac.ClaudeReply(
+            text="- 重點一", tool_calls=[], stop_reason="end_turn", model="claude-x",
+            usage={"input_tokens": 100, "output_tokens": 50, "server_tool_use": {"web_search_requests": 1}},
+            blocks=[{"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+                        {"type": "web_search_result", "title": "標題", "url": "https://n.example/1", "page_age": "2026-11-25",
+                         "encrypted_content": "x"},
+                        {"type": "something_new", "title": "不是搜尋結果"}]},
+                    {"type": "text", "text": "- 重點一"}])
+        self.prices[self.ls.CLAUDE_WEB_MODEL] = self.prices["claude-x"]
+        outcome = await self.ls.claude_web_search("輝達 財報", charge=self.cu.Charge(self.cu.NIGHTLY, "web_fallback"))
+        self.assertEqual([(r.title, r.url, r.published_date) for r in outcome.results],
+                         [("標題", "https://n.example/1", "2026-11-25")])
+        self.assertEqual(outcome.answers, ["- 重點一"])
+        sent = self.created[0]
+        self.assertEqual((sent["model"], sent["workspace"], sent["tools"][0]["type"], sent["tools"][0]["max_uses"]),
+                         (self.ls.CLAUDE_WEB_MODEL, "nightly", "web_search_20250305", 1))
+        self.assertEqual([a[:2] for a in self.alerts], [("claude_web_fallback", "daily")], "第 10 次通知群主")
+        self.error = ac.ClaudeCallError("server", "boom", status=500)
+        with self.assertLogs(self.ls.logger, "WARNING"):
+            self.assertIsNone(await self.ls.claude_web_search("q", charge=self.cu.Charge(self.cu.NIGHTLY, "web_fallback")))
 
     async def test_a_ledger_that_cannot_be_written_disables_claude(self):
         self.ledger.settle_error = self.cu.LedgerError("down")

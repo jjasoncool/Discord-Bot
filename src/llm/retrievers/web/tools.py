@@ -15,6 +15,8 @@
   - 給了 `screen`（查詢字送出前的檢查，/askai 給：查詢字裡有群友名字或識別碼就回原因）就先檢查要送出去的查詢字
     （`screen_query`，/askai 關鍵字模式也用它）：有原因就記進這次的呼叫紀錄與 log，設定 `name_check` 是 block 才不查。
     名字怎麼比對由上層決定（這一層不認得群友名單）。插話自己在外層檢查，不給 `screen`
+  - 給了 `fallback`（`WebFallback`：Claude 網搜備援，上層交進來）：SearXNG 這次壞了（`searxng.service_broken`，查不到不算）
+    就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型
 """
 
 from __future__ import annotations
@@ -30,11 +32,14 @@ from utils import hot_files
 
 from .intent import clean_query
 from .search import search_web
+from .searxng import WebRetrievalOutcome, service_broken
 
 logger = logging.getLogger(__name__)
 
 #: 查詢字送出前的檢查：有不該出網的東西（群友名字、識別碼）回原因，沒有回 None
 QueryScreen = Callable[[str], Awaitable[Optional[str]]]
+#: SearXNG 壞掉時的備援：（查詢字, 題目類型）→ 和 SearXNG 同樣形狀的結果；不用或做不成回 None
+WebFallback = Callable[[str, str], Awaitable[Optional[WebRetrievalOutcome]]]
 
 #: 模型選的題目類型 → 怎麼查。新聞不限時間、結果照日期新到舊排（怎麼查、怎麼排在 `search._search_news`）；
 #: 一般搜尋不限時間；天氣、匯率指定 SearXNG 的專用引擎（引擎名稱在 AskAIWebSettings）
@@ -101,10 +106,11 @@ class WebSearchTools:
     """一次 /askai 請求的網路搜尋工具（`llm.client.tool_calls.ToolRunner`）。"""
 
     def __init__(self, *, settings: Any, instructions: Optional[str] = None,
-                 screen: Optional[QueryScreen] = None):
+                 screen: Optional[QueryScreen] = None, fallback: Optional[WebFallback] = None):
         # settings 是 AskAIWebSettings（以 Any 標記，和 searxng.py 一樣避免 circular import）
         self.settings = settings
         self._screen = screen
+        self._fallback = fallback
         #: 怎麼用這個工具（接在系統提示詞後面，見 `LLMService.generate_reply`）
         self.instructions = (
             instructions if instructions is not None
@@ -161,6 +167,7 @@ class WebSearchTools:
 
         outcome = await search_web(query, settings=self.settings, categories=categories, time_range=time_range,
                                    language=language, engines=engines, logger_override=logger)
+        outcome = await with_fallback(outcome, query, kind, self._fallback, record)
         results = [
             {key: value for key, value in (
                 ("title", hit.title), ("url", hit.url), ("snippet", hit.snippet),
@@ -186,6 +193,20 @@ class WebSearchTools:
         # 直接答案（匯率、天氣、維基摘要）排在前面：數字型問題先看它，比網頁摘要準
         return {"answers": list(outcome.answers), "results": results} if outcome.answers else {"results": results}
 
+
+
+async def with_fallback(outcome: WebRetrievalOutcome, query: str, kind: str, fallback: Optional[WebFallback],
+                        record: Optional[dict[str, Any]] = None) -> WebRetrievalOutcome:
+    """SearXNG 這次壞了、又有備援就改用備援；備援回 None 照原本的結果。經過記在 `record["fallback_reason"]`。"""
+    reason = service_broken(outcome)
+    if reason is None or fallback is None:
+        return outcome
+    logger.warning("SearXNG 壞了（%s），改用備援 kind=%s", reason, kind)
+    replaced = await fallback(query, kind)
+    if record is not None:
+        record["fallback_reason"] = reason
+        record["fallback_used"] = replaced is not None
+    return replaced if replaced is not None else outcome
 
 
 async def screen_query(query: str, screen: Optional[QueryScreen], settings: Any) -> tuple[Optional[str], bool]:
