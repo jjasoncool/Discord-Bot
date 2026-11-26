@@ -508,7 +508,8 @@ class ScreenTests(ConsoleTestBase):
         for expected in ("這期：11/15～12/14", "乾爹總池：已用 $3.50／上限 $100", "夜間工作：已用 $1.25／上限 $50",
                          "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25", "<@111> $2.50", "今天 Claude 網搜：3 次"):
             self.assertIn(expected, text)
-        self.assertEqual([i for i in ids_of(view) if i], ["console:claude:billing", "console:claude", "console:home"])
+        self.assertEqual([i for i in ids_of(view) if i],
+                         ["console:claude:billing", "console:claude:panel", "console:claude", "console:home"])
         self.assertNoNewMessages(interaction)
 
         interaction = await self.press("console:claude:billing")
@@ -524,6 +525,30 @@ class ScreenTests(ConsoleTestBase):
         await modal.on_submit(submit)
         self.assertEqual(admin_console.claude_usage.billing_day(), 15, "不對就不改")
         self.assertIn("不是 1 到 31", layout_text(self.view(submit)))
+
+    async def test_reposting_the_sponsor_panel(self):
+        ledger = SimpleNamespace(asummary=mock.AsyncMock(side_effect=admin_console.claude_usage.LedgerError("x")), settings=None)
+        self.enterContext(mock.patch.object(admin_console.claude_usage, "get_ledger", lambda: ledger))
+        config = {}
+        self.enterContext(mock.patch.object(admin_console.ChannelConfig, "load_config", lambda *a, **k: dict(config)))
+        with self.assertLogs(admin_console.logger, "WARNING"):
+            interaction = await self.press("console:claude:panel")
+        self.assertIn("乾爹功能模組沒有載入", layout_text(self.view(interaction)))
+        posted = []
+
+        async def post_panel(channel):
+            posted.append(channel.id)
+            return "已發面板與置頂的隱私說明。"
+
+        self.cogs["SponsorCommands"] = SimpleNamespace(post_panel=post_panel)
+        with self.assertLogs(admin_console.logger, "WARNING"):
+            interaction = await self.press("console:claude:panel")
+        self.assertIn("還沒綁乾爹頻道", layout_text(self.view(interaction)))
+        config["sponsor_channel_id"] = self.channels[0].id
+        with self.assertLogs(admin_console.logger, "WARNING"):
+            interaction = await self.press("console:claude:panel")
+        self.assertIn("📌 已發面板與置頂的隱私說明。", layout_text(self.view(interaction)))
+        self.assertEqual([self.channels[0].id], posted)
 
     async def test_claude_screen_still_opens_when_the_ledger_cannot_be_read(self):
         def broken():

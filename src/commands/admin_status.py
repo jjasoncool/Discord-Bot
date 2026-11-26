@@ -104,6 +104,9 @@ _PERMS_FORUM = {"must": (("view_channel", "看頻道"), ("send_messages", "發�
                          ("embed_links", "嵌入連結")), "nice": (("attach_files", "附加檔案"),)}
 _PERMS_VOICE = {"must": (("view_channel", "看頻道"), ("connect", "連接"), ("speak", "說話")), "nice": ()}
 _PERMS_BY_TYPE = {discord.ChannelType.forum: _PERMS_FORUM, discord.ChannelType.voice: _PERMS_VOICE}
+#: 個別功能另外要的權限（頻道登記的 key → 缺了就是紅）：乾爹頻道要開私人討論串、在串裡回話、封存多開的串、釘選隱私說明
+_PERMS_EXTRA = {"sponsor_channel_id": (("create_private_threads", "建立私人討論串"), ("send_messages_in_threads", "在討論串發送訊息"),
+                                       ("manage_threads", "管理討論串"), ("manage_messages", "管理訊息（釘選）"))}
 
 
 def _stamp(at: Optional[float] = None) -> str:
@@ -163,7 +166,7 @@ async def discord_perm_status(bot) -> Status:
         if not channel_id:
             continue
         checked += 1
-        _check_channel(guild, me, channel_id, setting.label, problems, watch)
+        _check_channel(guild, me, channel_id, setting.label, problems, watch, extra=_PERMS_EXTRA.get(setting.config_key, ()))
     for source, ids in channel_registry.telegram_routes().items():
         for channel_id in ids:
             if channel_id:
@@ -184,14 +187,15 @@ async def discord_perm_status(bot) -> Status:
     return Status("ok", f"已綁的 {checked} 個頻道都能發文；管理活動、踢出成員也都有")
 
 
-def _check_channel(guild, me, channel_id: int, label: str, problems: list[str], watch: list[str], *, thread_ok: bool = False) -> None:
+def _check_channel(guild, me, channel_id: int, label: str, problems: list[str], watch: list[str], *, thread_ok: bool = False,
+                   extra=()) -> None:
     channel = guild.get_channel(channel_id)
     if channel is None:
         problems.append(f"{label}：找不到頻道 <#{channel_id}>（被刪或 bot 看不到）")
         return
     perms = channel.permissions_for(me)
     need = _PERMS_BY_TYPE.get(getattr(channel, "type", None), _PERMS_TEXT)
-    missing = [name for attr, name in need["must"] if not getattr(perms, attr, False)]
+    missing = [name for attr, name in (*need["must"], *extra) if not getattr(perms, attr, False)]
     if missing:
         problems.append(f"{label}（<#{channel_id}>）缺「{'、'.join(missing)}」")
     soft = [name for attr, name in need["nice"] if not getattr(perms, attr, False)]

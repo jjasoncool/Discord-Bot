@@ -15,7 +15,8 @@
 - `render_console(notice=, busy=)`：主選單；`render_info`／`render_info_list`／`render_articles`／`render_api_test`／`render_api_result`／
   `render_ai`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
   `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, limits)`：
-  Claude 用量畫面（這期起訖、兩個工作區已用、各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日。
+  Claude 用量畫面（這期起訖、兩個工作區已用、各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
+  「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）。
 - `dispatch(interaction, screen, action=, page=)`：按鈕按下去的入口（檢查群主、找伺服器、換畫面、錯誤邊界）。
 - `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
   伺服器資訊兩顆、角色管理三顆）的 custom_id，按了把那則訊息換成主控台；`DYNAMIC_ITEMS` 給 cog_load 登記。
@@ -53,12 +54,13 @@ import discord
 from sys_settings.admin_console_settings import ADMIN_CONSOLE_SETTINGS
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
+from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY
 from services import claude_usage
 from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
 from utils.discord_content import edit_screen, guarded_screen, message_custom_ids, split_message
 from utils.discord_members import NO_HOME_GUILD, home_guild, require_access, resolve_member
-from utils.utils import paginate, safe_send_interaction_message
+from utils.utils import ChannelConfig, paginate, safe_send_interaction_message
 
 logger = logging.getLogger(__name__)
 
@@ -336,6 +338,7 @@ def render_claude(text: str, *, notice: Optional[str] = None) -> discord.ui.Layo
     box.add_item(discord.ui.TextDisplay(_clip(text)))
     return screen_view(box, [
         ConsoleButton("claude", "billing", label="📅 設定結算日"),
+        ConsoleButton("claude", "panel", label="📌 重發乾爹面板"),
         ConsoleButton("claude", label="🔁 重新整理"),
         back_button(),
     ])
@@ -351,11 +354,28 @@ async def _claude_text() -> str:
     return claude_usage_lines(summary, claude_usage.get_ledger().settings)
 
 
+async def _repost_sponsor_panel(bot, guild) -> str:
+    """在綁好的乾爹頻道重發面板與置頂說明；回畫面上那一行。"""
+    cog = bot.get_cog("SponsorCommands")
+    if cog is None:
+        return "⚠️ 乾爹功能模組沒有載入，面板沒有發"
+    channel_id = ChannelConfig.configured_id(SPONSOR_CHANNEL_KEY, caller="admin_console")
+    channel = guild.get_channel(channel_id) if guild is not None and channel_id else None
+    if channel is None:
+        return "⚠️ 還沒綁乾爹頻道（主控台的「頻道設定」），面板沒有發"
+    try:
+        return "📌 " + await cog.post_panel(channel)
+    except discord.HTTPException as exc:
+        logger.warning("主控台：重發乾爹面板失敗：%s", exc)
+        return f"⚠️ 面板發送失敗：{exc}"
+
+
 async def _open_claude(interaction, guild, action, page) -> None:
     if action == "billing":
         await interaction.response.send_modal(BillingDayModal())
         return
-    await edit_screen(interaction, view=render_claude(await _claude_text()))
+    notice = await _repost_sponsor_panel(interaction.client, guild) if action == "panel" else None
+    await edit_screen(interaction, view=render_claude(await _claude_text(), notice=notice))
 
 
 class BillingDayModal(discord.ui.Modal, title="設定結算日"):

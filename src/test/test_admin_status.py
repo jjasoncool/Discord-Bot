@@ -395,6 +395,17 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         self.guild.get_channel = lambda cid: None
         self.assertIn("找不到頻道", (await admin_status.discord_perm_status(self.bot)).text)
 
+    async def test_the_sponsor_channel_needs_the_thread_permissions(self):
+        self.registry.append(ChannelSetting("乾爹頻道", TEXT, "sponsor_channel_id", discord.Color.magenta(), "乾爹"))
+        self.config.data["sponsor_channel_id"] = 11
+        self.channel_perms[11] = perms(create_private_threads=True, manage_threads=True, manage_messages=True)
+        self.assertEqual("ok", (await admin_status.discord_perm_status(self.bot)).level)
+        self.channel_perms[11] = perms(create_private_threads=False, manage_threads=True, manage_messages=False)
+        status = await admin_status.discord_perm_status(self.bot)
+        self.assertEqual("alert", status.level)
+        self.assertIn("乾爹頻道（<#11>）缺「建立私人討論串、管理訊息（釘選）」", status.text)
+        self.assertNotIn("官方文章更新（<#11>）缺", status.text, "別的功能綁同一個頻道不另外要求")
+
     def test_scraper_quiet_thresholds(self):
         now = time.time()
         with mock.patch.object(admin_status.notify_server, "last_notify_at",
