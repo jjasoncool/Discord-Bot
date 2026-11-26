@@ -85,6 +85,14 @@ if _TEST_RUN:
 
     _hermes_jobs._default_db = _no_real_hermes_db
 
+    # 夜間資料庫的七張表同理
+    from llm.storage import knowledge_store as _knowledge_store  # noqa: E402
+
+    def _no_real_knowledge_db():
+        raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的夜間資料庫")
+
+    _knowledge_store._default_db = _no_real_knowledge_db
+
     # 給 search-mcp 的群友名字片段也寫到暫存檔
     from llm.persona import member_names as _member_names  # noqa: E402
 

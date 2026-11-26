@@ -1,0 +1,126 @@
+"""夜間資料庫（`llm/storage/knowledge_store.py`）的語句在真的 Postgres 上跑一次：只建在這條連線的暫存表（TEMP TABLE），
+不建、不碰正式表，跑完撤回。
+
+看：手寫的詞與詞義夜間改不動、群主自己改得動；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；發布清單只有可信的
+詞義、連同別名；候選只列還沒有可信（或被退回）詞義的詞；事件照日期撈；人物別名合併；執行紀錄。
+
+執行（容器內）：
+    docker exec -w /app discord-bot python -m test.integration.it_knowledge_sql
+"""
+import contextlib
+import re
+import sys
+from datetime import date, datetime, timedelta
+from unittest import mock
+
+from llm.storage import knowledge_store as ks
+from sys_settings.llm_settings import LLMServiceSettings
+from sys_settings.time_settings import APP_TZ
+
+
+def _temp_ddl(ddl: str) -> str:
+    """正式的建表語句改成暫存表；索引指名建在暫存表上。改完還有建正式表的字樣就停。"""
+    out = ddl.replace("CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE IF NOT EXISTS")
+    out = re.sub(r"\bON (knowledge_\w+) \(", r"ON pg_temp.\1 (", out)
+    assert "CREATE TABLE" not in out.replace("CREATE TEMP TABLE", ""), "會建正式表，停止"
+    return out
+
+
+def main() -> int:
+    real = LLMServiceSettings().pgvector_connect()
+
+    class SameConn:
+        @contextlib.contextmanager
+        def pgvector_cursor(self, *, commit=False):
+            if commit:
+                with real, real.cursor() as cur:
+                    yield cur
+            else:
+                with real.cursor() as cur:
+                    yield cur
+
+    results = []
+
+    def check(label, ok):
+        results.append(bool(ok))
+        print(("通過" if ok else "失敗"), label)
+
+    try:
+        with mock.patch.object(ks, "_DDL", _temp_ddl(ks._DDL)):
+            store = ks.KnowledgeStore(db=SameConn())
+            store.candidate_terms()          # 建表
+            with real.cursor() as cur:
+                cur.execute("SELECT to_regclass('pg_temp.knowledge_terms') IS NOT NULL,"
+                            " to_regclass('public.knowledge_terms'), to_regclass('public.knowledge_senses')")
+                temp_ok, pub_terms, pub_senses = cur.fetchone()
+            check("只建在暫存表", temp_ok and pub_terms is None and pub_senses is None)
+
+            meme = store.upsert_term("何意味", kind="group")
+            check("同一個詞再寫回同一個 id", store.upsert_term("何意味", kind="both") == meme)
+            store.add_alias(meme, "何意味？", kind="typo")
+            store.add_alias(meme, "何意味？", kind="typo")
+            check("照別名找得到詞", store.find_term("何意味？").id == meme)
+            manual = store.upsert_term("老黃", kind="public", source="manual")
+            check("手寫的詞夜間改不動、照樣回 id", store.upsert_term("老黃", kind="group") == manual
+                  and store.find_term("老黃").kind == "public" and store.find_term("老黃").source == "manual")
+            store.set_full_match(meme, True)
+            check("要完整比對", store.find_term("何意味").full_match)
+
+            today = date(2026, 11, 26)
+            sense = store.add_sense(ks.Sense(term_id=meme, category="meme", meaning="原意", group_usage="群裡的用法",
+                                             first_seen=today - timedelta(days=3), author="claude-sonnet-5-5"))
+            store.add_evidence(ks.Evidence(sense_id=sense, quote="引文", url="https://a.example", verified=True))
+            store.add_evidence(ks.Evidence(sense_id=sense, quote="訊息", message_id=123456789012345678, verified=True))
+            check("候選列出還沒有可信詞義的詞", {t.term for t in store.candidate_terms()} == {"何意味", "老黃"})
+            check("升成可信", store.set_sense_status(sense, "trusted"))
+            published = store.trusted_published()
+            check("發布清單：可信的詞義連同別名", len(published) == 1 and published[0].term == "何意味"
+                  and published[0].aliases == ("何意味？",) and published[0].full_match
+                  and published[0].first_seen == today - timedelta(days=3))
+            check("有可信詞義的不再是候選", {t.term for t in store.candidate_terms()} == {"老黃"})
+            check("本週新升的", [row["sense_id"] for row in store.promoted_since(datetime.now(APP_TZ) - timedelta(days=7))]
+                  == [sense])
+            check("退回只改狀態", store.set_sense_status(sense, "reverted", actor="manual") and store.trusted_published() == [])
+            check("被退回的也不再當候選（群主不要的不重查）", {t.term for t in store.candidate_terms()} == {"老黃"})
+            with real.cursor() as cur:
+                cur.execute("SELECT count(*) FROM pg_temp.knowledge_senses")
+                check("列還在", cur.fetchone()[0] == 1)
+
+            mine = store.add_sense(ks.Sense(term_id=manual, category="news", meaning="手寫的", source="manual",
+                                            status="trusted"))
+            check("手寫的詞義夜間改不動", store.set_sense_status(mine, "retired") is False)
+            check("群主自己改得動", store.set_sense_status(mine, "retired", actor="manual") is True)
+            try:
+                store.add_sense(ks.Sense(term_id=meme, category="meme", source="local", status="trusted"))
+                check("本地草稿不能直接可信", False)
+            except ValueError:
+                check("本地草稿不能直接可信", True)
+
+            jensen = store.upsert_entity("黃仁勳", ("老黃",))
+            check("人物別名合併", store.upsert_entity("黃仁勳", ("Jensen",)) == jensen)
+            with real.cursor() as cur:
+                cur.execute("SELECT aliases FROM pg_temp.knowledge_entities WHERE id = %s", (jensen,))
+                check("兩次的別名都在", sorted(cur.fetchone()[0]) == ["Jensen", "老黃"])
+            store.add_event(ks.Event(event_date=today - timedelta(days=1), title="輝達財報", summary="自己的話寫的摘要",
+                                     category="tech", entity_ids=(jensen,), sources=("https://n.example/1",)))
+            store.add_event(ks.Event(event_date=today - timedelta(days=30), title="舊事", summary="舊", category="tech"))
+            events = store.events_between(today - timedelta(days=7), today)
+            check("事件照日期撈", [e.title for e in events] == ["輝達財報"] and events[0].entity_ids == (jensen,)
+                  and events[0].sources == ("https://n.example/1",))
+
+            run = store.start_run("evening")
+            store.finish_run(run, candidates=12, checked=8, written=3, model="claude-sonnet-5-5", usd=0.42)
+            with real.cursor() as cur:
+                cur.execute("SELECT status, candidates, written, usd, finished_at IS NOT NULL FROM pg_temp.knowledge_runs"
+                            " WHERE id = %s", (run,))
+                check("執行紀錄", cur.fetchone() == ("done", 12, 3, 0.42, True))
+    finally:
+        real.rollback()
+        real.close()
+    ok = all(results)
+    print("全部通過" if ok else "有失敗")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
