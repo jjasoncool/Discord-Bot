@@ -10,6 +10,8 @@
 - `model_text(text, feature=)`：模型寫的回答送出前用。同 `traditional_glyphs`，另外把這則換了幾個字記進當天的統計
   （`settings/runtime/model_text_stats.json`，留 `MODEL_TEXT_STATS_DAYS` 天）。
 - `model_text_stats(days)`：最近幾天（含今天）每個功能的統計：幾則回答、幾則有換字、共換幾個字。
+- `script_of(ch)`、`is_boundary(text, i)`：字界判斷（漢字與假名、韓文一類，其他文字與數字一類，符號另一類；頭尾、旁邊是
+  符號、換了一類就是邊界）。群友名字比對（`llm.persona.member_names`）與夜間資料庫的詞比對共用這一份。
 
 規則：
 - 整段簡轉繁只拿來比對（搜尋的索引與查詢兩邊一起轉）；要給人或模型看的字用 `traditional_glyphs`。
@@ -125,3 +127,21 @@ def model_text_stats(days: int, *, now: Optional[datetime] = None) -> dict[str, 
     if not isinstance(stored, dict):
         return {}
     return {day: stored[day] for day in sorted(stored) if day in wanted and isinstance(stored[day], dict)}
+
+
+def script_of(ch: str) -> str:
+    """字元屬於哪一類：漢字／假名／韓文（`cjk`）、其他文字與數字（`word`）、符號（含空白、表情，`other`）。"""
+    code = ord(ch)
+    if (0x3040 <= code <= 0x30FF or 0x3400 <= code <= 0x9FFF or 0xAC00 <= code <= 0xD7AF
+            or 0xF900 <= code <= 0xFAFF):
+        return "cjk"
+    return "word" if ch.isalnum() else "other"
+
+
+def is_boundary(text: str, i: int) -> bool:
+    """`text[i-1]` 與 `text[i]` 之間是不是詞的邊界：頭尾、旁邊是符號，或換了一類文字。"""
+    if i <= 0 or i >= len(text):
+        return True
+    left, right = script_of(text[i - 1]), script_of(text[i])
+    return "other" in (left, right) or left != right
+

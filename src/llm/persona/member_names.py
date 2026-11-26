@@ -21,6 +21,7 @@ from typing import Any, Iterable, Mapping, Optional
 from llm.preprocess import person_anchor
 from sys_settings.paths import runtime_path
 from utils import runtime_file
+from utils.chinese_text import is_boundary, script_of
 
 #: 給 search-mcp 的群友名字片段：bot 寫、search-mcp 讀
 MEMBER_NAME_PARTS_PATH = runtime_path("member_name_parts.json")
@@ -76,23 +77,6 @@ def name_parts(names: Iterable[str]) -> frozenset[str]:
     return frozenset(parts)
 
 
-def _script(ch: str) -> str:
-    """字元屬於哪一類：漢字／假名／韓文、其他文字與數字、符號（含空白、表情）。"""
-    code = ord(ch)
-    if (0x3040 <= code <= 0x30FF or 0x3400 <= code <= 0x9FFF or 0xAC00 <= code <= 0xD7AF
-            or 0xF900 <= code <= 0xFAFF):
-        return "cjk"
-    return "word" if ch.isalnum() else "other"
-
-
-def _boundary(text: str, i: int) -> bool:
-    """`text[i-1]` 與 `text[i]` 之間是不是詞的邊界：頭尾、旁邊是符號，或換了一類文字。"""
-    if i <= 0 or i >= len(text):
-        return True
-    left, right = _script(text[i - 1]), _script(text[i])
-    return "other" in (left, right) or left != right
-
-
 def names_member(word: str, parts: Iterable[str], *, allow_longer: bool = False) -> bool:
     """這個詞是不是在叫某個群友。名字的一段等於這個詞，或以這個詞開頭、而且開頭到此是一個詞
     （「一野shout死你」的「一野」後面換成英文；「沒有傘的孩子」的「沒有」後面還是中文，不算）。
@@ -108,13 +92,13 @@ def names_member(word: str, parts: Iterable[str], *, allow_longer: bool = False)
     if len(word) < 2:
         return False
     for p in (p.lower() for p in parts):
-        if p == word or (p.startswith(word) and _boundary(p, len(word))):
+        if p == word or (p.startswith(word) and is_boundary(p, len(word))):
             return True
         if allow_longer and len(p) >= 2:
             start = word.find(p)
             while start >= 0:
-                if all(_script(c) == "cjk" for c in p) or (
-                        _boundary(word, start) and _boundary(word, start + len(p))):
+                if all(script_of(c) == "cjk" for c in p) or (
+                        is_boundary(word, start) and is_boundary(word, start + len(p))):
                     return True
                 start = word.find(p, start + 1)
     return False

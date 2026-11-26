@@ -106,5 +106,23 @@ class MissingOpenCCTest(unittest.TestCase):
         self.assertIs(opencc_converter("s2t.json"), opencc_converter("s2t.json"))
 
 
+
+class BoundaryTests(unittest.TestCase):
+    """字界判斷（群友名字比對與夜間資料庫的詞比對共用）。"""
+
+    def test_scripts(self):
+        self.assertEqual(["cjk", "cjk", "word", "word", "other", "other"],
+                         [chinese_text.script_of(c) for c in ("何", "ア", "a", "7", " ", "！")])
+
+    def test_boundaries(self):
+        text = "說何意味！abc何"
+        self.assertTrue(chinese_text.is_boundary(text, 0), "頭")
+        self.assertTrue(chinese_text.is_boundary(text, len(text)), "尾")
+        self.assertFalse(chinese_text.is_boundary(text, 2), "兩個漢字中間不是")
+        self.assertTrue(chinese_text.is_boundary(text, 4), "旁邊是符號")
+        self.assertTrue(chinese_text.is_boundary(text, 8), "換了一類文字（英文接漢字）")
+        self.assertFalse(chinese_text.is_boundary(text, 6), "兩個英文字中間不是")
+
+
 if __name__ == "__main__":
     unittest.main()
