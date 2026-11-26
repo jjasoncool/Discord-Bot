@@ -731,10 +731,13 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - 乾爹串不進紀錄的守門（階段 2 要求比開串早）：`llm/storage/sponsor_store.py`（`sponsor_threads` 表、記憶體 id 集合、啟動時載回、`is_sponsor_thread`：id 在集合裡或上層是乾爹頻道 `sponsor_channel_id`）；`discord_bot` 的訊息、編輯、刪除、兩個表情事件與關鍵字監控一開頭就問；守衛 `SponsorThreadEntryGuardTests` 要每個訊息事件入口問過或寫明不用問的理由。重啟後會在正式的 Postgres 建一張空的 `sponsor_threads`。
 - search-mcp 給 Hermes 的網路搜尋 `internet_search`（名稱在 `sys_settings.search_settings.INTERNET_SEARCH_TOOL`）：包 /askai 同一份 `WebSearchTools`、同一個 `name_check`；名字片段由 bot 匯出成 `settings/runtime/member_name_parts.json`（啟動 30 秒後、每小時、有人加入或離開；改暱稱、改自介最慢一小時跟上），還沒匯出時也當成有問題；/askai 與插話讀情報工具清單時濾掉它。SearXNG 壞掉時改請 bot 代查 Claude 網搜還沒接（等 Claude 客戶端）。要重啟 search-mcp 才生效。
 - Claude 轉送端點（`services.llm_proxy.ClaudeRelay`，通知伺服器的 `/{sponsor|nightly}/v1/messages`）：`HERMES_RELAY_KEY` 有設才掛；只放行 `RELAY_JOBS` 登記的工作與它的模型（工作編號在 `X-Bot-Job`，Hermes 的 `session_affinity_header` 要設成這個名字）；每件工作預算、照工作區預扣；拿掉取樣參數、快速模式、伺服器端工具，強制叫工具改 auto，adaptive 補 `drop_block` 與它的 beta；串流原樣轉、照 `message_start`／最後的 `message_delta` 結算（斷線照收到的記）。登記工作的 `hermes_jobs` 還沒做。
+- Claude 客戶端 `llm/client/anthropic_client.py`：全專案唯一叫 anthropic 套件的地方（守衛擋別處 import），套件只在建客戶端時 import，映像沒裝也載得起來；訊息轉換（原本的區塊原封送回、工具結果併一則、第一與最後一則要 user）、錯誤分類（工作區／組織上限與預付額度是 400 看訊息開頭、月上限 429 看 error_code）、官方換手 `fallbacks: "default"`（換手區塊前的思考與工具呼叫不送回）、一律串流、system 快取 1 小時。啟動時在執行緒先 `warm_import`。
+- `llm_service` 的 Claude 路徑：`is_claude_model` 的模型不拿閘門、不載入；要包在 `claude_call(ClaudeCall(charge, effort, ...))` 裡、`claude_mode` 開著才送；系統提示詞混進只給本地的守則就擋；預扣→送→結算（照 `usage.iterations` 每段的模型計價）；工具輪原封送回區塊、查滿輪數最後一次照帶工具改 `tool_choice: none`；Claude 不走任何重問的退路，失敗回 `claude_*` error_kind（拒答 `claude_refusal`、額度 `claude_quota`），結算寫不進去停用 Claude 到重啟。開關 `claude_mode` 預設 off。
+- 手動實打 `test/integration/it_claude_api.py`（會花幾美分，要先重建映像、填金鑰；不用先開 `claude_mode`）。
 
 **待做**（每段過關卡才開下一個開關；開關全部預設關）
 - [ ] 使用者：連附送額度、開兩個工作區與金鑰、填 `.env`、確認沒有自動加值與其他額度、查工作區上限的重置日；重建 discord-bot 與 search-mcp 映像（11-26 還沒建，Claude 客戶端等它）。
-- [ ] 階段 1 底座：Claude 客戶端（等映像）、狀態面板兩項（Claude API、Claude 預算）、logging.json 加 `anthropic`；上線重啟後再拆尺度檔、寫 `claude.txt`（拆之前離線跑紅線題）。關卡：完整測試、紅線題、手動打一次 Claude → 開 `claude_mode`。
+- [ ] 階段 1 底座：重建映像後跑 `it_claude_api`、logging.json 加 `anthropic`（啟動檢查會找這個名字，要等映像有套件）、狀態面板兩項（Claude API、Claude 預算）；上線重啟後再拆尺度檔、寫 `claude.txt`（拆之前離線跑紅線題）。關卡：完整測試、紅線題、手動打一次 Claude → 開 `claude_mode`。
 - [ ] 階段 2 乾爹介面：面板、開串、過往對話、額度、/askai 高階（取消加成的串怎麼辦等 L-Q2）；使用者建頻道、設權限、綁定、貼置頂。關卡：群主試一輪 → 開 `sponsor_chat_mode`、`askai_premium_mode`。
 - [ ] 階段 3 搜尋：Claude 網搜備援（共用的「服務壞掉」判斷、bot 代查端點、search-mcp 接上）只記錄一週 → 開 `claude_web_fallback_mode`；/askai 名字檢查上線一週後看記錄改 `block`。
 - [ ] 階段 4 Hermes：`hermes_jobs`（登記 `RELAY_JOBS`、Idempotency-Key、steer／stop、結束就 DELETE session、轉告提醒門檻）、SOUL 產生、`config.yaml`、compose（使用者重建、固定 IP 與 extra_hosts、`HERMES_RELAY_KEY`）。關卡：端到端打一次 Claude → 開 `sponsor_research_mode`。
