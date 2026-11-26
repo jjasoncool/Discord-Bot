@@ -9,6 +9,7 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-11-27 凌晨 主控台「本週新升的知識」（一鍵退回）與狀態面板「夜間資料庫」做完並 commit，審查成立的 6 條都修了；使用者問資料庫放哪、要整理：盤點全部資料庫與健康度（子 agent 盤點、判斷、逐條反駁），使用者定一個庫各領域一個分區、每天備份放一個目錄由 Windows 之後去取、「X 是什麼」全部頻道扣排除的、排除的頻道用主控台管。教訓：使用者在談設計時停手等他，目標檢查擋著也一樣，照實說在等哪一題。
 - 2026-11-25～26 使用者貼來 claude.ai 的討論（訂閱附送 API 額度、Hermes、夜間詞庫）要核對：分組核對、查 Anthropic 與 Discord 條款、盤點五個子系統的牽動點、複查方案文件；grill 五輪加 D1～D13 全部定案，寫成新區塊「線上模型與乾爹專屬功能」並改掉被推翻的舊共識。11-26 使用者定架構（bot 當唯一出口、Hermes 只做長工作）並要我「邊查限制邊實作已定的」：限制查了 83 條、寫進該區塊與方案文件；不用 Claude 套件的幾項已在 `feature/claude-premium` 做完並 commit（未推送、未重啟），Claude 客戶端等使用者重建映像；兩題（L-Q1、L-Q2）等使用者答。
 - 2026-11-24 16:3x～17:5x 使用者說「修改後重新實測」：IR-Q12～Q14 照建議做（讀全文收尾輪、【讀全文】規則、名字打錯與喚取），另加「問培養先搜一圖流」；14 題從 7 題半對到 12 題，再重跑錯的與抽查 7 題對 6 題半；完整測試 3,182 項過、改壞 10 處全紅（一處一開始沒擋住，改了測試順序）。
 - 2026-11-24 15:0x～16:xx 使用者重啟 discord-bot，要先做內部對答、模擬之前的情境：讀圖開關改 on；/askai 讀圖舊題 8 對 3、新題 6 對 4 半對 1；插話 A 3 次都 PASS、B 3 次都先講清楚、D 沒重複自己的話，C 6 次有 3 次編話（都是撞上限關思考重答的那幾次）；11-23 真的掛錯人那則：加上暱稱才認得出來，但「提到」也會被當成「叫」。只回報、修法等使用者選（IR-Q12～Q14、PS-Q9、AM-Q18）。
@@ -676,7 +677,7 @@ affects: docker-compose.yaml（hermes 服務）、services/llm_proxy、data/herm
 id: claude-premium
 type: TODO
 status: confirmed
-last_confirmed: 2026-11-26
+last_confirmed: 2026-11-27
 depends_on: [hermes-integration, ambient-chat, ai-chat-channel-memory, mcp-search-tools, rag-chat-retrieval, persona-extraction-agent]
 affects: llm/client、services/llm_service、services/llm_proxy、services/notify_server、llm/prompt/prompt_builder、settings/prompts、commands（llm_commands、admin_console、admin_status、新的乾爹 cog）、llm/mcp_server、llm/retrievers（web、intel、chat_search、context_retriever）、utils/discord_content、docker-compose.yaml、data/hermes/
 -->
@@ -700,6 +701,9 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - 資料範圍：送 Anthropic 的不換名字、不整份送提示詞紀錄。/askai（本地與高階）與乾爹串只用發問者看得到的頻道與討論串：存的時候不分，問問題時檢索（RAG）與提示詞裡的引用照發問者權限擋（RG-Q25）。夜間讀全部頻道，排除 2 個成人頻道（多半是圖）與管理群。人物卡照舊用全部語料在本地整理，送 Claude 時告知是本人的人物卡。
 - 隱私說明：貼在乾爹頻道置頂、面板提醒；Discord 開發者後台的隱私權政策網址填那則連結。草稿在方案文件。
 - 夜間資料庫（取代 KN-Q3 的 JSON 存法與 AS-Q6）：Postgres 七張表（詞、別名、詞義、佐證、事件、人物、執行紀錄），詞義各帶日期（群裡第一次出現、事件日期、活躍期），兩種過期都不刪；早上收新聞成事件（科技、遊戲、動漫流行文化、重大事件，不收政治），晚上比對群聊找新詞與熱度；Hermes 用 Claude 寫解釋，程式驗證佐證通過才自動升可信，主控台列本週新升的可一鍵退回；待確認的不給琇紫；綁人的梗留招牌梗；API 斷線時本地補寫草稿，等 Claude 重查才升；白天比對訊息本文命中才帶進那一則（最多 5 條，固定人設不動）；/askai 可查時間軸；手寫條目永不覆蓋。備份：程式做完後談細節，備份上線後才開寫入。
+- 資料庫分區（11-27 定案）：`discord_data` 一個庫、每個領域一個分區（Postgres 的 schema）：聊天、人格、爬蟲衍生、夜間資料庫、帳務與乾爹（名稱待定）。還沒建的新表（Claude 帳、乾爹串、Hermes 工作、夜間資料庫）直接建進分區；舊表等備份上線、跟一次重啟一起搬（`ALTER TABLE … SET SCHEMA`，只改名、不搬資料），同時補版本紀錄。理由：可以分領域備份與還原、分權限擋誤刪；不選每個領域一個庫，因為夜間資料庫的佐證要連回原始訊息。盤點時找到的其他問題：建表與改結構至少六種做法、Postgres 沒有版本紀錄；一般表的存取樣板抄了五份、測試守衛只蓋到四份；三個容器共用最高權限帳號；Discord 編號有的存文字有的存整數。
+- 備份（11-27 定案）：每天把 Postgres 兩個庫、SQLite（爬蟲原始資料、轉發紀錄、市集）與 Hermes 的資料備份到一個目錄（`data/backups/<日期>/`），虛擬機留幾天；Windows 之後自己去取（走現有的 SSH），虛擬機不推過去、碰不到 Windows 那份。Telegram 媒體（約 46 GB）不在每天的範圍，之後再談。現況：Postgres 只有 10-26 手動的一份、跟正式資料同一顆碟，只有市集每天備份。
+- 夜間讀的頻道（11-27 定案）：「X 是什麼」的候選從全部頻道收、扣掉排除的；排除的頻道（成人頻道、管理群）由群主在主控台管理，不靠隱私設定自動認。
 - 不做：夜間讓 Claude 巡檢提示詞（改成送出前用 `traditional_glyphs` 把簡體字換成繁體、每晚數毛病放主控台）；拿 Claude 輸出訓練模型（使用政策禁止）；用群友的訂閱或金鑰（消費者條款禁止）；插話整個搬到 Claude。
 
 **規則與坑**
@@ -742,6 +746,7 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - 送 Claude 的快取：發問者資料（誰、現在幾點）切成另一塊、放在快取點後面（之前整段 system 連同它下 1 小時快取，每人每分鐘都寫一份新的、從來讀不到）。
 - 長訊息切段會處理程式碼區塊：跨切點的區塊前段補 ``` 收尾、下段用原本那一行（含語言）重開。
 - 夜間資料庫的表 `llm/storage/knowledge_store.py`：七張表 `knowledge_terms／aliases／senses／evidence／events／entities／runs`（只改狀態不刪列；手寫的詞與詞義夜間改不動、群主改得動；本地草稿不能直接可信）；語句用 `test/integration/it_knowledge_sql.py` 在暫存表實跑過。字界判斷收成 `utils.chinese_text.is_boundary`（群友名字比對同一份）。
+- 主控台 AI 畫面「本週新升的知識」（`PersonalityCommands.knowledge_promoted`／`revert_knowledge`）：近 7 天自動升可信的一條一顆退回、超過 10 條翻頁；退回只改狀態，白天手上的清單馬上拿掉（剛好在重讀、或重讀失敗都不會帶回來）；開關都關著時不讀、不建表。狀態面板多一項「夜間資料庫」：狀態只看記憶體（讀不到黃），重測讀最近一輪與各狀態的數量（上一輪失敗紅、跑中超過 2 小時黃）。
 - 白天帶條目 `llm/ambient/ambient_knowledge.py`：只比訊息本文、不叫模型；長的中文詞出現就算，兩字以下的中文詞與英數詞要前後是字界（或同一個詞兩種寫法都在）、設了完整比對的一律要字界，撞到群友名字的寫法不算；詞義照日期挑（活躍期優先、否則最近的）、每行附類別與日期、最多 5 條；放 user 段的 `<knowledge>`（自帶「對不上就不用」），插話、/askai（另帶時間軸：時間詞換日期範圍的事件、提到的人物最近的事件）、乾爹串都帶。發布清單快取 15 分鐘。開關 `knowledge_inject_mode` 預設 off。
 - 交辦研究 `llm/sponsor/research.py`＋`/research`（`commands/sponsor_commands.py`）：在自己的乾爹串下單 → 報價（一般 0.3～0.6、最多 2 美元、15 分鐘、前面幾件；貼在串裡、確認與取消按鈕 30 分鐘有效）→ 確認後排隊，工作者一次一件交給 `HermesJobs`（研究排在夜間前面）→ 做完的報告照原樣加標題貼回、沒做完的說原因與已花多少，附本人門檻與來源。表 `hermes_jobs`（研究與夜間共用；狀態只往前、用比對後更新；題目跑完就清；過期報價自動取消）。額度：個人與總池都扣掉預留（還沒過期的報價與排著的算整個預算、跑著的算預算減用量帳上已花的），確認時再算一次、不夠就降預算或取消；剩不到 0.6 不收。`claude_mode` 關、停用中、十分鐘內打 Claude 失敗都不收單、排著的先不跑；轉送端點在 `claude_mode` 關時一律拒絕。刪串會取消那串沒開始的研究、叫停跑著的。重啟時跑著的標中斷、從用量帳讀花費告訴乾爹、收掉 Hermes；排著的照排。給 Hermes 的題目前面加今天日期、「最近」「上週」換成日期範圍。規則 `settings/prompts/hermes_rules.txt` 是初稿；開關 `sponsor_research_mode` 預設 off。兩輪各三個角度的審查（Hermes 原始碼、正確性、計畫）找到的 22 條都改了或記為不成立。
 - 乾爹面板與串的介面 `commands/sponsor_commands.py`：三顆按鈕（DynamicItem，重啟後照樣能按；面板上按的回一則新的、過往對話裡按的改那一則）；開串要開關開著、個人額度還有，私人討論串、關邀請、閒置 24 小時封存，第一則是責任聲明與模型選單（只有開串的人能改），登記不進去就把串刪掉，開完封存多開的；過往對話一頁 10 串（開串日期、串名、這串花費、連結、刪除要確認，Discord 沒刪成就不刪登記）；額度（已用、約還能聊幾則或問幾題、重置日、總池剩多少）。頻道登記多了「乾爹頻道」（`sponsor_channel_id`），綁定後發面板、置頂隱私說明（再綁會刪掉舊的那則；runtime 檔 `sponsor_panel.json`）。`discord_bot` 的 on_message 碰到乾爹串 `return hand_to_sponsor(bot, message)`，守衛只放行這個名字。
@@ -752,7 +757,7 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - [ ] 階段 2 乾爹介面：程式都做了（面板、開串、過往對話、額度、串裡回話、/askai 高階；主控台「Claude 用量」的花最多的乾爹與「重發乾爹面板」；狀態面板的 Discord 權限檢查乾爹頻道要建私人串、在串裡發言、管理串、釘選）；取消加成的串怎麼辦等 L-Q2；使用者建頻道、設權限、綁定、貼置頂。關卡：群主試一輪 → 開 `sponsor_chat_mode`、`askai_premium_mode`。
 - [ ] 階段 3 搜尋：代查端點已做；使用者在 docker-compose.yaml 的 search-mcp `environment` 加 `- NOTIFY_SHARED_SECRET=${NOTIFY_SHARED_SECRET:-}`、`- NOTIFY_BOT_URL=http://discord-bot:5000`，重建 search-mcp；`claude_web_fallback_mode` 先開 record 一週 → 開 `claude_web_fallback_mode`；/askai 名字檢查上線一週後看記錄改 `block`。
 - [ ] 階段 4 Hermes：`hermes_jobs`、交辦研究都做了；還沒做：夜間工作的呼叫端（階段 5）、SOUL 產生；使用者做：`config.yaml`（providers 兩個條目 `claude-sponsor`／`claude-nightly`，base_url 指 bot 的 `/sponsor`、`/nightly` 轉送、`session_affinity_header: X-Bot-Job`；api_server 的工具組不開 delegation；`max_concurrent_runs: 2`）、compose（重建、固定 IP 與 extra_hosts、`HERMES_RELAY_KEY`）、答 L-Q1（研究能不能讀外部網頁全文）。關卡：端到端跑一件研究、看轉送端點收到的標頭值對得上（`gwk_` 算法）→ 開 `sponsor_research_mode`。
-- [ ] 階段 5 夜間資料庫：建表、白天比對與時間軸已做；還沒做：白天收候選、早晚排程（照跑不寫 3 晚，一晚 ≤1.6 美元）、查證與升級、主控台本週新升與退回、狀態面板、本地補寫、`pgvector_settings` 的 knowledge_base 清掉；退回清單、狀態面板、備份上線 → 開 `knowledge_mode`；重播插話看誤中、群主看過 → 開 `knowledge_inject_mode`；本地補寫最後開。
+- [ ] 階段 5 夜間資料庫：建表、白天比對與時間軸、主控台本週新升與退回、狀態面板已做；還沒做：新表建進分區、每天備份、白天收候選（主控台管排除的頻道）、早晚排程（照跑不寫 3 晚，一晚 ≤1.6 美元）、查證與升級、本地補寫、`pgvector_settings` 的 knowledge_base 清掉；備份上線 → 開 `knowledge_mode`；待使用者：開寫入前（`knowledge_mode` 還是 dry_run）白天收的候選要不要先寫進資料庫，建議寫（只寫待確認、不發布，丟了會再收）；重播插話看誤中、群主看過 → 開 `knowledge_inject_mode`；本地補寫最後開。
 - [ ] 每段做完回寫 AGENTS.md 共用元件表與本區塊。
 
 ---
