@@ -19,12 +19,15 @@ asyncpg
 pgvector
 
 # === LLM client（OpenAI dialect；對 Ollama / LM Studio / Lemonade / vLLM 等相容後端通用）===
-# 自寫 wire 薄殼（src/llm/client/http_client.py），用 httpx 直接打 /v1/chat/completions、
-# /v1/embeddings 與 /v1/models。不依賴任何 LLM 廠商 SDK（openai 早期 v0→v1 大改、
+# 本地後端用自寫 wire 薄殼（src/llm/client/http_client.py），用 httpx 直接打 /v1/chat/completions、
+# /v1/embeddings 與 /v1/models。本地這條不依賴 LLM 廠商 SDK（openai 早期 v0→v1 大改、
 # Pydantic v1→v2 等都炸過 caller），也避開 LlamaIndex provider 子套件硬塞驗證
 # （如 llama-index-embeddings-openai 的 OpenAIEmbeddingModelType enum 白名單地雷）。
 # wire 規格 2023 年定下來後沒有破壞性更動，是事實標準；綁協定不綁 SDK。
 httpx
+# 線上模型（Claude）走官方 SDK：Messages API 不是 OpenAI 那套格式，思考區塊要原樣回傳、
+# 提示詞快取、串流與重試都由 SDK 處理，自己刻容易漏。只有 src/llm/client 裡的 Claude 客戶端 import 它。
+anthropic
 
 # === LlamaIndex ===
 # LlamaIndex 核心框架（BaseEmbedding 抽象介面、VectorStoreIndex、QueryEngine）。
