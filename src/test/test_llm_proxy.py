@@ -424,6 +424,8 @@ class FakeLedger:
     def __init__(self):
         self.reserved, self.settled, self.released = [], [], []
         self.error = None
+        self.settle_error = None
+        self.on_settle = None
         self.done = asyncio.Event()
 
     async def areserve(self, charge, estimate):
@@ -436,6 +438,10 @@ class FakeLedger:
     async def asettle(self, reservation, parts):
         self.settled.append((reservation, parts))
         self.done.set()
+        if self.on_settle:
+            self.on_settle()
+        if self.settle_error:
+            raise self.settle_error
         cost = claude_usage.cost_usd(parts, PRICES)
         return claude_usage.Settled(cost_usd=cost, notices=[claude_usage.Notice("user:7", 0.8, 8.0, 10.0)])
 
@@ -500,6 +506,15 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "unattributed")] * 2)
         self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []), "不扣任何人的額度、不送出")
 
+    async def test_a_just_finished_job_is_refused_without_a_settings_alert(self):
+        self.jobs.unregister(JOB)
+        with self.assertLogs(llm_proxy.logger, "INFO"):
+            response = await self.post()
+        self.assertEqual(403, response.status)
+        self.assertEqual("false", response.headers.get("x-should-retry"))
+        self.assertEqual([], self.alerts, "被叫停的工作收尾中打進來，不是設定錯誤")
+        self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []))
+
     async def test_only_the_jobs_model_is_allowed(self):
         response = await self.post(self.body(model="claude-other"))
         self.assertEqual(response.status, 400)
@@ -530,6 +545,8 @@ class RelayAccessTests(RelayTestBase):
 
 class RelayForwardingTests(RelayTestBase):
     async def test_a_reply_is_forwarded_with_the_real_key_and_settled_at_the_real_cost(self):
+        self.settling_seen = []
+        self.ledger.on_settle = lambda: self.settling_seen.append(self.job.settling)
         tools = [{"name": "search", "input_schema": {"type": "object"}},
                  {"type": "web_search_20260209", "name": "web_search"}]
         response = await self.post(self.body(temperature=0.7, top_p=0.9, speed="fast", tools=tools,
@@ -553,12 +570,47 @@ class RelayForwardingTests(RelayTestBase):
 
         await self.settled()
         reservation, parts = self.ledger.settled[0]
+        self.assertEqual([1], self.settling_seen, "結算寫的時候算一筆還沒寫完（交報告前要等它）")
+        self.assertEqual(0, self.job.settling, "寫完歸零")
         self.assertGreater(reservation.estimate_usd, 0)
         self.assertEqual(parts, [claude_usage.UsagePart(CLAUDE_MODEL, input_tokens=1000, cache_read_tokens=50000,
                                                         cache_write_5m_tokens=0, cache_write_1h_tokens=300, output_tokens=200)])
         await asyncio.sleep(0)
         self.assertAlmostEqual(self.job.spent_usd, claude_usage.cost_usd(parts, PRICES))
         self.assertEqual([n.scope for n in self.job.notices], ["user:7"], "提醒交給送工作的那邊轉告")
+
+    async def test_a_settlement_that_cannot_be_written_still_counts_as_done(self):
+        self.ledger.settle_error = claude_usage.LedgerError("OperationalError: down")
+        with self.assertLogs(llm_proxy.logger, "ERROR"):
+            response = await self.post(self.body())
+            await self.settled()
+            await asyncio.sleep(0)
+        self.assertEqual(200, response.status)
+        self.assertEqual((0, 0.0), (self.job.settling, self.job.spent_usd), "不會卡住等不到的結算")
+
+    async def test_a_reply_in_flight_counts_until_its_settlement_is_written(self):
+        self.upstream.hold_after = 0
+        task = asyncio.get_running_loop().create_task(self.post(self.body(stream=True)))
+        for _ in range(200):
+            await asyncio.sleep(0.005)
+            if self.job.settling:
+                break
+        self.assertEqual(1, self.job.settling, "轉送中也算：工作結束時要等它送完")
+        self.upstream.release.set()
+        response = await task
+        await response.read()
+        await self.settled()
+        await asyncio.sleep(0)
+        self.assertEqual(0, self.job.settling)
+
+    async def test_a_reply_without_usage_does_not_stay_counted(self):
+        self.upstream.events = [b'event: ping\ndata: {"type":"ping"}\n\n']
+        response = await self.post(self.body(stream=True))
+        await response.read()
+        for _ in range(50):
+            await asyncio.sleep(0.005)
+        self.assertEqual(0, self.job.settling, "不知道花了多少（保留預扣）也算送完")
+        self.assertEqual(([], []), (self.ledger.settled, self.ledger.released))
 
     async def test_a_stream_is_passed_through_event_by_event_and_metered(self):
         response = await self.post(self.body(stream=True))
@@ -577,6 +629,8 @@ class RelayForwardingTests(RelayTestBase):
         self.assertEqual((await response.json())["error"]["type"], "overloaded_error")
         await self.settled()
         self.assertEqual((len(self.ledger.released), self.ledger.settled), (1, []))
+        await asyncio.sleep(0)
+        self.assertEqual(0, self.job.settling, "撤銷預扣完也算送完")
 
     async def test_a_client_that_hangs_up_mid_stream_is_still_billed(self):
         self.upstream.hold_after = 1

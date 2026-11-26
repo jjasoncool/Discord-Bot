@@ -1,6 +1,7 @@
-"""Hermes（bot 的附屬 agent）相關設定：bot 對它開的模型端點，以及之後 bot 呼叫它用的金鑰。
+"""Hermes（bot 的附屬 agent）相關設定：bot 對它開的本地模型端點與 Claude 轉送端點，以及 bot 叫它開工作用的網址、
+provider 名稱、輪詢與收尾的時間。
 
-架構定位：基礎層（`sys_settings`），不依賴專案內其他模組。上層：`services.llm_proxy`、`services.notify_server`。下層：無。
+架構定位：基礎層（`sys_settings`），不依賴專案內其他模組。上層：`services.llm_proxy`、`services.notify_server`、`services.hermes_jobs`。下層：無。
 
 介面：`HermesSettings`。
 
@@ -38,5 +39,19 @@ class HermesSettings(BaseSettings):
     relay_read_timeout_seconds: float = 300.0
     #: Hermes 帶工作編號的標頭（config.yaml 的 `session_affinity_header` 要設成同一個名字）
     relay_job_header: str = "X-Bot-Job"
+    #: Hermes 的 API server（bot 開長工作的地方；compose 裡的服務名與 port）
+    api_url: str = "http://hermes:8642"
+    #: 等長工作做完時多久問一次狀態（秒）
+    job_poll_seconds: float = 5.0
+    #: 叫停之後最多再等幾秒讓它真的停下
+    job_stop_grace_seconds: float = 60.0
+    #: 做完後最多等幾秒讓轉送端點把最後幾筆結算寫完
+    job_settle_wait_seconds: float = 10.0
+    #: 問狀態連續失敗幾次就放棄這件（Hermes 掛了；Hermes 重開後回 unknown 也是放棄）
+    job_max_poll_errors: int = 12
+    #: 開長工作時指定的 Hermes provider（config.yaml 的 providers 條目名稱），照工作區分：兩個工作區的轉送網址不同，
+    #: 只送模型名稱 Hermes 會用全域預設的 provider
+    job_provider_sponsor: str = "claude-sponsor"
+    job_provider_nightly: str = "claude-nightly"
 
     model_config = SettingsConfigDict(env_prefix="HERMES_", extra="ignore", frozen=True)

@@ -148,8 +148,9 @@ class NotifyServer:
 
     async def _handle_claude_web_search(self, request: web.Request) -> web.Response:
         """search-mcp 請 bot 代查一次 Claude 網搜（`llm_service.claude_web_search`：開關、每天次數、記帳都在那裡）。
-        正好一件 Hermes 工作在跑就記在那件工作的帳上、來源記進那件工作（交報告時附上）；分不出是哪件就記夜間工作區。
-        回 {"outcome": null}（不用或沒查成，照原本的錯誤處理）或 {"results", "answers", "meta"}。"""
+        正好一件 Hermes 工作在跑就記在那件工作的帳上：那件的預算用完就不查，花費、新跨過的門檻算進那件、來源記進那件
+        （交報告時附上）；分不出是哪件就記夜間工作區。回 {"outcome": null}（不用或沒查成，照原本的錯誤處理）或
+        {"results", "answers", "meta"}。"""
         if not self._authorized(request):
             logger.warning("拒絕 Claude 網搜代查：密鑰不符 remote=%s", request.remote)
             return web.json_response({"error": "密鑰不符"}, status=401)
@@ -160,15 +161,23 @@ class NotifyServer:
         query = str((body or {}).get("query") or "").strip()
         if not query:
             return web.json_response({"error": "query 不能是空的"}, status=400)
-        from services.llm_service import claude_web_search   # 用到才載：llm_service 很大，通知伺服器啟動不必帶它
+        # 用到才載：llm_service 很大，通知伺服器啟動不必帶它
+        from services.llm_service import claude_web_search, web_search_call
 
         found = RELAY_JOBS.only()
         if found is not None:
             job_id, job = found
+            if job.spent_usd >= job.budget_usd:
+                logger.info("Claude 網搜代查：工作 %s 的預算用完了，不查", job_id)
+                return web.json_response({"outcome": None})
             charge = Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id, ref=job_id)
         else:
             job, charge = None, Charge(NIGHTLY, "web_fallback", ref="hermes")
-        outcome = await claude_web_search(query, charge=charge, kind=str((body or {}).get("kind") or "general"))
+        call = web_search_call(charge)
+        outcome = await claude_web_search(query, call=call, kind=str((body or {}).get("kind") or "general"))
+        if job is not None:
+            job.spent_usd += call.spent_usd
+            job.notices.extend(call.notices)
         if outcome is None:
             return web.json_response({"outcome": None})
         if job is not None and outcome.meta.get("source") == "claude":

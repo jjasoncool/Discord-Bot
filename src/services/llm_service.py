@@ -20,7 +20,8 @@
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`
   （細節在 `error_detail`：額度是哪個上限、API 錯誤的種類），呼叫端照它決定要不要改用本地模型。
 - `claude_web_search(query, charge=, kind=)`／`claude_web_fallback(charge)`（包成網搜工具要的 `fallback`）：SearXNG 壞掉時用 Claude 搜一次（開關 `claude_web_fallback_mode`、每天上限、
-  次數從用量帳讀），回和 SearXNG 同樣形狀的結果；網搜工具與 /askai 關鍵字搜尋把它當 `fallback` 交進去。
+  次數從用量帳讀），回和 SearXNG 同樣形狀的結果；網搜工具與 /askai 關鍵字搜尋把它當 `fallback` 交進去。要知道這次花了多少、
+  跨過哪些門檻（算進 Hermes 那件工作）就自己建 `web_search_call(charge)` 交進去（`call=`），用完讀它。
 - `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
   （不花錢）看金鑰與網路通不通。
 
@@ -284,11 +285,21 @@ _WEB_SEARCH_SYSTEM = ("你是搜尋助手：用 web_search 搜一次使用者給
 WEB_FALLBACK_EXHAUSTED = "今天的 Claude 網搜備援次數用完了，已通知管理員；請就手上的資料回答，必要時請使用者通知管理員"
 
 
-async def claude_web_search(query: str, *, charge: Charge, kind: str = "general",
-                            daily_limit: int = 10) -> Optional[WebRetrievalOutcome]:
+def web_search_call(charge: Charge) -> ClaudeCall:
+    """一次 Claude 網搜備援的帳與設定（思考 low、輸出上限 2000、system 快取 5 分鐘：只要它整理結果與來源）。"""
+    return ClaudeCall(charge=charge, effort="low", max_tokens=2000, cache_ttl="5m")
+
+
+async def claude_web_search(query: str, *, charge: Optional[Charge] = None, call: Optional[ClaudeCall] = None,
+                            kind: str = "general", daily_limit: int = 10) -> Optional[WebRetrievalOutcome]:
     """SearXNG 壞掉時用 Claude 搜一次（`claude_web_fallback_mode`：off 不用、record 只記一行、on 真的搜），回和 SearXNG
     同樣形狀的結果：網頁（標題、網址、日期）加一則 Claude 整理的直接答案。全功能共用每天 `daily_limit` 次，次數從用量帳
-    讀（重啟不歸零）；用到最後一次時通知群主，之後回一個請模型轉告的錯誤。不用或失敗回 None（照原本的錯誤處理）。"""
+    讀（重啟不歸零）；用到最後一次時通知群主，之後回一個請模型轉告的錯誤。不用或失敗回 None（照原本的錯誤處理）。
+    算誰的：給 `charge`，或給自己建的 `call`（`web_search_call`）用完讀它的花費與門檻。"""
+    if call is None:
+        if charge is None:
+            raise ValueError("claude_web_search 要給 charge 或 call")
+        call = web_search_call(charge)
     mode = switches.current().claude_web_fallback_mode
     if mode == "off":
         return None
@@ -302,7 +313,6 @@ async def claude_web_search(query: str, *, charge: Charge, kind: str = "general"
     if mode == "record":
         logger.info("Claude 網搜備援（只記錄、沒有搜）kind=%s query=%r", kind, query[:80])
         return None
-    call = ClaudeCall(charge=charge, effort="low", max_tokens=2000, cache_ttl="5m")
     try:
         _claude_ready()
         reply = await _claude_send(call, model=CLAUDE_WEB_MODEL, system=[{"type": "text", "text": _WEB_SEARCH_SYSTEM}],

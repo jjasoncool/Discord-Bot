@@ -259,7 +259,7 @@ _BYTES_PER_TOKEN = 3
 class RelayJob:
     """一件交給 Hermes 的工作：算誰的、只放行哪顆模型、最多花多少；`spent_usd` 是到目前為止結算過的，
     `notices` 是結算時新跨過的提醒門檻（交給送工作的那邊轉告乾爹），`sources` 是這件工作用到的 Claude 網搜來源
-    （交報告時要附上）。"""
+    （交報告時要附上），`settling` 是還在轉送中或結算還沒寫完的請求數（交報告前等它歸零，花費才準）。"""
 
     charge: Charge
     model: str
@@ -267,26 +267,52 @@ class RelayJob:
     spent_usd: float = 0.0
     notices: list[Notice] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
+    settling: int = 0
     warned_missing_thinking: bool = False
 
 
+#: 剛結束的工作記多久（秒）：這段期間 Hermes 還打進來（被叫停的工作收尾中）只記 log，不當成設定錯誤通知群主
+_RECENT_SECONDS = 3600
+
+
 class RelayJobs:
-    """進行中的 Hermes 工作：工作編號 → `RelayJob`。"""
+    """進行中的 Hermes 工作：工作編號 → `RelayJob`；另外記別名（Hermes 打轉送時標頭帶的其他值）→ 工作編號，
+    與剛結束的工作的編號與別名（`recently_finished`）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._jobs: dict[str, RelayJob] = {}
+        self._aliases: dict[str, str] = {}
+        self._recent: dict[str, float] = {}
+        self._clock = clock
 
-    def register(self, job_id: str, job: RelayJob) -> None:
+    def register(self, job_id: str, job: RelayJob, aliases=()) -> None:
         self._jobs[job_id] = job
+        for alias in aliases:
+            if alias != job_id:
+                self._aliases[alias] = job_id
 
     def unregister(self, job_id: str) -> Optional[RelayJob]:
-        return self._jobs.pop(job_id, None)
+        now = self._clock()
+        self._recent = {key: at for key, at in self._recent.items() if now - at < _RECENT_SECONDS}
+        for alias in [a for a, target in self._aliases.items() if target == job_id]:
+            del self._aliases[alias]
+            self._recent[alias] = now
+        job = self._jobs.pop(job_id, None)
+        if job is not None:
+            self._recent[job_id] = now
+        return job
 
-    def get(self, job_id: str) -> Optional[RelayJob]:
-        return self._jobs.get(job_id)
+    def recently_finished(self, key: str) -> bool:
+        """這個編號或別名的工作是不是一小時內才結束（不是設定錯誤）。"""
+        at = self._recent.get(key)
+        return at is not None and self._clock() - at < _RECENT_SECONDS
+
+    def get(self, key: str) -> Optional[RelayJob]:
+        """標頭帶的值 → 工作：工作編號或別名都認得。"""
+        return self._jobs.get(self._aliases.get(key, key))
 
     def only(self) -> Optional[tuple[str, RelayJob]]:
-        """正好一件工作在跑就回（編號, 工作）；沒有或不只一件回 None（分不出是哪件叫的）。"""
+        """正好一件工作在跑就回（工作編號, 工作）；沒有或不只一件回 None（分不出是哪件叫的）。"""
         return next(iter(self._jobs.items())) if len(self._jobs) == 1 else None
 
 
@@ -451,6 +477,9 @@ class ClaudeRelay:
             return _anthropic_error(403, "permission_error", f"{workspace} 工作區沒有設 Claude 金鑰", retry=False)
         job_id = request.headers.get(self.settings.relay_job_header, "")
         job = self.jobs.get(job_id)
+        if job is None and self.jobs.recently_finished(job_id):
+            logger.info("Claude 轉送：工作已經結束，拒絕收尾中的請求 job=%r", job_id[:60])
+            return _anthropic_error(403, "permission_error", "這件工作已經結束", retry=False)
         if job is None or job.charge.workspace != workspace:
             logger.warning("Claude 轉送：認不得的工作 workspace=%s job=%r", workspace, job_id[:60])
             owner_alerts.emit("claude_relay", "unattributed",
@@ -515,6 +544,7 @@ class ClaudeRelay:
 
     async def _forward(self, request: web.Request, body: dict[str, Any], headers: dict[str, str], job: RelayJob,
                        job_id: str, reservation: Reservation) -> web.StreamResponse:
+        job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
         meter = _Meter(job.model)
         outcome = "keep"   # keep＝保留預扣（不知道花了多少）、release＝撤銷（上游沒收）、settle＝照用量結算
         url = self.settings.relay_upstream.rstrip("/") + "/v1/messages"
@@ -555,16 +585,27 @@ class ClaudeRelay:
             if outcome == "settle":
                 spawn(self._settle(job, job_id, reservation, meter), name="Claude 轉送結算")
             elif outcome == "release":
-                spawn(self.ledger.arelease(reservation), name="Claude 轉送撤銷預扣")
+                spawn(self._release(job, reservation), name="Claude 轉送撤銷預扣")
+            else:
+                job.settling -= 1
+
+    async def _release(self, job: RelayJob, reservation: Reservation) -> None:
+        try:
+            await self.ledger.arelease(reservation)
+        finally:
+            job.settling -= 1
 
     async def _settle(self, job: RelayJob, job_id: str, reservation: Reservation, meter: _Meter) -> None:
         try:
-            settled = await self.ledger.asettle(reservation, meter.parts())
-        except LedgerError as exc:
-            logger.error("Claude 轉送：結算寫不進去 job=%s：%s", job_id, exc)
-            owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳結算寫不進去（Hermes 那件工作的花費沒記到）：{exc}")
-            return
-        job.spent_usd += settled.cost_usd
-        job.notices.extend(settled.notices)
-        logger.info("llm_usage feature=hermes-claude job=%s model=%s usd=%.4f transformations=%d",
-                    job_id, meter.model, settled.cost_usd, meter.transformations)
+            try:
+                settled = await self.ledger.asettle(reservation, meter.parts())
+            except LedgerError as exc:
+                logger.error("Claude 轉送：結算寫不進去 job=%s：%s", job_id, exc)
+                owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳結算寫不進去（Hermes 那件工作的花費沒記到）：{exc}")
+                return
+            job.spent_usd += settled.cost_usd
+            job.notices.extend(settled.notices)
+            logger.info("llm_usage feature=hermes-claude job=%s model=%s usd=%.4f transformations=%d",
+                        job_id, meter.model, settled.cost_usd, meter.transformations)
+        finally:
+            job.settling -= 1      # 花費與門檻記好了才算寫完

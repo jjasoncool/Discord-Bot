@@ -5,7 +5,7 @@
   - 沒設密鑰：照常受理（升級順序不受限），但啟動時警告一次
   - 健康檢查不需要密鑰
   - Claude 網搜代查（search-mcp 在 SearXNG 壞掉時打）：沒設密鑰就不掛；密鑰不符 401、沒有查詢字 400；正好一件
-    Hermes 工作在跑就記在那件工作的帳上、來源記進那件工作，分不出來就記夜間；沒查成回 {"outcome": null}
+    Hermes 工作在跑就記在那件工作的帳上（預算用完不查；花費、門檻、來源都算進那件），分不出來就記夜間；沒查成回 {"outcome": null}
 
 不開 port：直接呼叫處理函式，請求是假物件；背景處理用假的 spawn 接住。
 """
@@ -125,15 +125,20 @@ class EverySenderCarriesTheSecretTests(unittest.TestCase):
 class ClaudeWebSearchEndpointTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from services import llm_proxy
-        from services.claude_usage import Charge
+        from services.claude_usage import Charge, Notice
 
-        self.llm_proxy, self.Charge = llm_proxy, Charge
+        self.llm_proxy, self.Charge, self.Notice = llm_proxy, Charge, Notice
         self.enterContext(mock.patch.object(notify_server, "RELAY_JOBS", llm_proxy.RelayJobs()))
         self.calls = []
         self.outcome = None
 
-        async def fake_search(query, *, charge, kind="general", daily_limit=10):
-            self.calls.append((query, kind, charge))
+        self.cost = 0.0
+        self.notices = []
+
+        async def fake_search(query, *, charge=None, call=None, kind="general", daily_limit=10):
+            self.calls.append((query, kind, call.charge))
+            call.spent_usd += self.cost
+            call.notices.extend(self.notices)
             return self.outcome
 
         self.enterContext(mock.patch("services.llm_service.claude_web_search", fake_search))
@@ -170,10 +175,14 @@ class ClaudeWebSearchEndpointTests(unittest.IsolatedAsyncioTestCase):
                          (self.calls[-1][2].workspace, self.calls[-1][2].feature, self.calls[-1][2].user_id, self.calls[-1][2].ref))
         job = self.llm_proxy.RelayJob(charge=self.Charge("sponsor", "research", user_id="7", ref="r1"), model="m", budget_usd=2)
         notify_server.RELAY_JOBS.register("job-1", job)
+        self.cost, self.notices = 0.05, [self.Notice("user:7", 0.8, 8.0, 10.0)]
         await server._handle_claude_web_search(self.post({"query": "輝達"}))
         charge = self.calls[-1][2]
         self.assertEqual(("sponsor", "web_fallback", "7", "job-1"), (charge.workspace, charge.feature, charge.user_id, charge.ref))
         self.assertEqual(["https://a.example"], job.sources, "交報告時要附上")
+        self.assertAlmostEqual(0.05, job.spent_usd, msg="花費算進那件工作（預算、報告）")
+        self.assertEqual(["user:7"], [n.scope for n in job.notices], "新跨過的門檻交給那件工作轉告")
+        self.cost, self.notices = 0.0, []
         await server._handle_claude_web_search(self.post({"query": "輝達"}))
         self.assertEqual(["https://a.example"], job.sources, "同一個來源不重複記")
         notify_server.RELAY_JOBS.register("job-2", job)
@@ -182,6 +191,15 @@ class ClaudeWebSearchEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.outcome = None
         response = await server._handle_claude_web_search(self.post({"query": "輝達"}))
         self.assertEqual({"outcome": None}, __import__("json").loads(response.body))
+
+    async def test_a_job_out_of_budget_gets_no_search(self):
+        job = self.llm_proxy.RelayJob(charge=self.Charge("sponsor", "research", user_id="7", ref="r1"), model="m",
+                                      budget_usd=2, spent_usd=2.0)
+        notify_server.RELAY_JOBS.register("job-1", job)
+        with self.assertLogs(notify_server.logger, "INFO"):
+            response = await self.server()._handle_claude_web_search(self.post({"query": "輝達"}))
+        self.assertEqual({"outcome": None}, __import__("json").loads(response.body))
+        self.assertEqual([], self.calls)
 
 
 if __name__ == "__main__":

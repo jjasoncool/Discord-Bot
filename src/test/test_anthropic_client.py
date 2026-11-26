@@ -524,7 +524,11 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
                         {"type": "something_new", "title": "不是搜尋結果"}]},
                     {"type": "text", "text": "- 重點一"}])
         self.prices[self.ls.CLAUDE_WEB_MODEL] = self.prices["claude-x"]
-        outcome = await self.ls.claude_web_search("輝達 財報", charge=self.cu.Charge(self.cu.NIGHTLY, "web_fallback"))
+        call = self.ls.web_search_call(self.cu.Charge(self.cu.NIGHTLY, "web_fallback"))
+        outcome = await self.ls.claude_web_search("輝達 財報", call=call)
+        self.assertGreater(call.spent_usd, 0, "交進來的帳記得這次花了多少（Hermes 那件工作要算進去）")
+        self.assertEqual(["user:7"], [n.scope for n in call.notices])
+        self.assertEqual(("low", 2000, "5m"), (call.effort, call.max_tokens, call.cache_ttl))
         self.assertEqual([(r.title, r.url, r.published_date) for r in outcome.results],
                          [("標題", "https://n.example/1", "2026-11-25")])
         self.assertEqual(outcome.answers, ["- 重點一"])
@@ -532,9 +536,14 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((sent["model"], sent["workspace"], sent["tools"][0]["type"], sent["tools"][0]["max_uses"]),
                          (self.ls.CLAUDE_WEB_MODEL, "nightly", "web_search_20250305", 1))
         self.assertEqual([a[:2] for a in self.alerts], [("claude_web_fallback", "daily")], "第 10 次通知群主")
+        await self.ls.claude_web_search("輝達 財報", charge=self.cu.Charge(self.cu.NIGHTLY, "web_fallback"))
+        self.assertEqual(("low", 2000, "5m"), (self.created[-1]["effort"], self.created[-1]["max_tokens"],
+                                               self.created[-1]["cache_ttl"]), "只給 charge 時也照網搜的設定")
         self.error = ac.ClaudeCallError("server", "boom", status=500)
         with self.assertLogs(self.ls.logger, "WARNING"):
             self.assertIsNone(await self.ls.claude_web_search("q", charge=self.cu.Charge(self.cu.NIGHTLY, "web_fallback")))
+        with self.assertRaises(ValueError):
+            await self.ls.claude_web_search("q")
 
     async def test_a_ledger_that_cannot_be_written_disables_claude(self):
         self.ledger.settle_error = self.cu.LedgerError("down")
