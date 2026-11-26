@@ -33,7 +33,9 @@ services:
     # 啟動測試還在跑時 PID 1 是 bash，停止一樣要等 10 秒被強制結束。
     stop_signal: SIGINT
     expose:
-      - "5000"  # notify server：/notify/* 給 scraper（驗 X-Notify-Secret）、/v1/* 給 hermes 用模型（驗 HERMES_API_KEY）
+      # notify server：/notify/* 給 scraper、/claude/web_search 給 search-mcp 代查（都驗 X-Notify-Secret）；
+      # /v1/* 給 hermes 用本地模型（驗 HERMES_API_KEY）；/sponsor/*、/nightly/* 給 hermes 打 Claude（驗 HERMES_RELAY_KEY）
+      - "5000"
     volumes:
       - type: bind
         source: ./src

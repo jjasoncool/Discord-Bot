@@ -10,11 +10,14 @@ endpoint：
   有設共用密鑰（環境變數 NOTIFY_SHARED_SECRET）時，要帶 header X-Notify-Secret，不符回 401；沒設就不驗、啟動時警告一次。
 - GET  /v1/models、POST /v1/chat/completions — Hermes 的模型端點（`services.llm_proxy`），只認 Bearer HERMES_API_KEY；
   沒設金鑰就不掛。兩組端點各驗各的鑰匙，互不通用。
+- POST /claude/web_search — search-mcp 在 SearXNG 壞掉時請 bot 代查 Claude 網搜；驗跟通知同一把密鑰，而且沒設密鑰就不掛
+  （會花錢）。正好一件 Hermes 工作在跑就記在那件工作的帳上，否則記夜間工作區。
 """
 import asyncio
 import hmac
 import logging
 import time
+from dataclasses import asdict
 from functools import partial
 from aiohttp import web
 from typing import Callable, Coroutine, Dict, Optional
@@ -22,9 +25,10 @@ from typing import Callable, Coroutine, Dict, Optional
 from utils.logger_config import get_article_monitor_logger
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
-from services.llm_proxy import ClaudeRelay, LlmProxy
+from services.claude_usage import NIGHTLY, Charge
+from services.llm_proxy import RELAY_JOBS, ClaudeRelay, LlmProxy
 from sys_settings.hermes_settings import HermesSettings
-from sys_settings.notify_settings import NotifyServerSettings
+from sys_settings.notify_settings import SECRET_HEADER, NotifyServerSettings
 
 logger = get_article_monitor_logger()
 
@@ -49,10 +53,6 @@ _RELAY_SOURCES: Dict[str, dict] = {
         "method": "check_and_send_new", "seed": "ensure_seeded",
     },
 }
-
-
-#: 爬蟲打通知時帶密鑰的 header
-SECRET_HEADER = "X-Notify-Secret"
 
 
 #: 各來源最後一次收到推送的時刻（`time.time()`）與密鑰不符被拒的次數：給機器人狀態面板看爬蟲活不活、兩邊密鑰對不對
@@ -107,6 +107,10 @@ class NotifyServer:
         self.claude_relay_enabled = bool(self.hermes_settings.relay_key)
         if self.claude_relay_enabled:
             ClaudeRelay(self.hermes_settings).add_routes(self._app)
+        # search-mcp（給 Hermes 的網路搜尋）在 SearXNG 壞掉時請 bot 代查 Claude 網搜：會花錢，沒設密鑰就不開
+        self.claude_web_search_enabled = bool(self.settings.shared_secret)
+        if self.claude_web_search_enabled:
+            self._app.router.add_post("/claude/web_search", self._handle_claude_web_search)
 
     async def start(self, port: int = NOTIFY_SERVER_PORT) -> None:
         """啟動 HTTP 伺服器。"""
@@ -141,6 +145,36 @@ class NotifyServer:
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "sources": list(self._handlers.keys())})
+
+    async def _handle_claude_web_search(self, request: web.Request) -> web.Response:
+        """search-mcp 請 bot 代查一次 Claude 網搜（`llm_service.claude_web_search`：開關、每天次數、記帳都在那裡）。
+        正好一件 Hermes 工作在跑就記在那件工作的帳上、來源記進那件工作（交報告時附上）；分不出是哪件就記夜間工作區。
+        回 {"outcome": null}（不用或沒查成，照原本的錯誤處理）或 {"results", "answers", "meta"}。"""
+        if not self._authorized(request):
+            logger.warning("拒絕 Claude 網搜代查：密鑰不符 remote=%s", request.remote)
+            return web.json_response({"error": "密鑰不符"}, status=401)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        query = str((body or {}).get("query") or "").strip()
+        if not query:
+            return web.json_response({"error": "query 不能是空的"}, status=400)
+        from services.llm_service import claude_web_search   # 用到才載：llm_service 很大，通知伺服器啟動不必帶它
+
+        found = RELAY_JOBS.only()
+        if found is not None:
+            job_id, job = found
+            charge = Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id, ref=job_id)
+        else:
+            job, charge = None, Charge(NIGHTLY, "web_fallback", ref="hermes")
+        outcome = await claude_web_search(query, charge=charge, kind=str((body or {}).get("kind") or "general"))
+        if outcome is None:
+            return web.json_response({"outcome": None})
+        if job is not None and outcome.meta.get("source") == "claude":
+            job.sources.extend(hit.url for hit in outcome.results if hit.url and hit.url not in job.sources)
+        return web.json_response({"results": [asdict(hit) for hit in outcome.results], "answers": list(outcome.answers),
+                                  "meta": outcome.meta})
 
     async def _handle_notify(self, request: web.Request) -> web.Response:
         """通用通知入口：依 path parameter {source} 分派到對應處理函式。"""

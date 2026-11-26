@@ -16,7 +16,8 @@ search-mcp 容器、也只該有一個行程在寫，所以 bot 不直接 import
 網路搜尋（`internet_search`，名稱在 `sys_settings.search_settings.INTERNET_SEARCH_TOOL`）：給 Hermes 用（它連不到外網），
 包 /askai 同一份 `WebSearchTools`（SearXNG、題目類型的路由），/askai 讀工具清單時濾掉這個。查詢字送出前檢查群友名字，
 名字片段讀 bot 匯出的那份（`llm.persona.member_names.exported_name_parts`），還沒匯出時也當成有問題（記下或擋，
-照 `AskAIWebSettings.name_check`）。SearXNG 壞掉時改請 bot 代查 Claude 網搜，等 Claude 客戶端上線再接。
+照 `AskAIWebSettings.name_check`）。SearXNG 壞掉時改請 bot 代查 Claude 網搜（`bot_web_fallback`：POST bot 的
+`/claude/web_search`，帶通知伺服器的共用密鑰；`NOTIFY_BOT_URL` 或密鑰沒設就不代查）。開關、每天次數、記帳都在 bot 那邊。
 """
 from __future__ import annotations
 
@@ -31,9 +32,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from llm.persona.member_names import exported_name_parts, query_names_member
+import aiohttp
+
+from llm.retrievers.web.searxng import WebResult, WebRetrievalOutcome
 from llm.retrievers.web.tools import WebSearchTools
 from services.search import SOURCES, DocumentNotFound, IndexTooNew, SearchIndex, default_index
 from sys_settings.llm_settings import AskAIWebSettings
+from sys_settings.notify_settings import SECRET_HEADER, NotifyServerSettings
 from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS
 
 logger = logging.getLogger(__name__)
@@ -134,6 +139,38 @@ async def _member_name_screen(query: str) -> Optional[str]:
     return query_names_member(query, parts)
 
 
+#: 請 bot 代查最多等幾秒（Claude 網搜一次約十幾秒）
+_BOT_FALLBACK_SECONDS = 60
+
+
+def bot_web_fallback(settings: NotifyServerSettings):
+    """SearXNG 壞掉時請 bot 代查 Claude 網搜（給 `WebSearchTools(fallback=)`）；bot 網址或密鑰沒設回 None（不代查）。
+    bot 回錯、逾時、連不上都回 None，照原本的錯誤處理。"""
+    if not (settings.bot_url and settings.shared_secret):
+        return None
+    url = settings.bot_url.rstrip("/") + "/claude/web_search"
+
+    async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_BOT_FALLBACK_SECONDS)) as session:
+                async with session.post(url, json={"query": query, "kind": kind},
+                                        headers={SECRET_HEADER: settings.shared_secret}) as response:
+                    if response.status != 200:
+                        logger.warning("請 bot 代查 Claude 網搜失敗：HTTP %s", response.status)
+                        return None
+                    body = await response.json()
+        except Exception as exc:  # 邊界：代查失敗照 SearXNG 原本的錯誤回模型
+            logger.warning("請 bot 代查 Claude 網搜失敗：%s", exc)
+            return None
+        if not isinstance(body, dict) or body.get("outcome", "") is None:
+            return None
+        results = [WebResult(**{k: hit.get(k) for k in ("title", "url", "snippet", "engine", "published_date")})
+                   for hit in body.get("results") or [] if isinstance(hit, dict)]
+        return WebRetrievalOutcome(results=results, answers=list(body.get("answers") or []), meta=dict(body.get("meta") or {}))
+
+    return fallback
+
+
 @server.tool(name=INTERNET_SEARCH_TOOL, description=(
     "搜尋網路（SearXNG 轉 Yahoo、DuckDuckGo 等），查新聞、名詞、梗、遊戲以外的資料用；鳴潮的公告與攻略先用 search。"
     "query 寫關鍵字；kind 是題目類型：general（一般，預設）、news（新聞，照日期新到舊）、weather（天氣，只寫英文地名）、"
@@ -141,7 +178,8 @@ async def _member_name_screen(query: str) -> Optional[str]:
     "不要查群友的名字或帳號：含群友名字的查詢字會被記下或擋掉。"
 ))
 async def internet_search(query: str, kind: str = "general") -> dict[str, Any]:
-    tools = WebSearchTools(settings=AskAIWebSettings(), instructions="", screen=_member_name_screen)
+    tools = WebSearchTools(settings=AskAIWebSettings(), instructions="", screen=_member_name_screen,
+                           fallback=bot_web_fallback(NotifyServerSettings()))
     payload = json.loads(await tools.execute("web_search", {"query": query, "kind": kind}))
     call = tools.calls[-1] if tools.calls else {}
     logger.info("internet_search kind=%s 結果=%s 名字檢查=%s 錯誤=%s", kind, call.get("result_count"),

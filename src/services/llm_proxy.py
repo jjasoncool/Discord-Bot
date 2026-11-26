@@ -258,13 +258,15 @@ _BYTES_PER_TOKEN = 3
 @dataclass
 class RelayJob:
     """一件交給 Hermes 的工作：算誰的、只放行哪顆模型、最多花多少；`spent_usd` 是到目前為止結算過的，
-    `notices` 是結算時新跨過的提醒門檻（交給送工作的那邊轉告乾爹）。"""
+    `notices` 是結算時新跨過的提醒門檻（交給送工作的那邊轉告乾爹），`sources` 是這件工作用到的 Claude 網搜來源
+    （交報告時要附上）。"""
 
     charge: Charge
     model: str
     budget_usd: float
     spent_usd: float = 0.0
     notices: list[Notice] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)
     warned_missing_thinking: bool = False
 
 
@@ -282,6 +284,10 @@ class RelayJobs:
 
     def get(self, job_id: str) -> Optional[RelayJob]:
         return self._jobs.get(job_id)
+
+    def only(self) -> Optional[tuple[str, RelayJob]]:
+        """正好一件工作在跑就回（編號, 工作）；沒有或不只一件回 None（分不出是哪件叫的）。"""
+        return next(iter(self._jobs.items())) if len(self._jobs) == 1 else None
 
 
 #: bot 共用的那一份

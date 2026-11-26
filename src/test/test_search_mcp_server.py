@@ -104,6 +104,28 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(searched, [], "名字片段還沒匯出：當成有問題")
         self.assertIn("群友名單還沒準備好", payload["error"])
 
+    async def test_a_broken_searxng_asks_the_bot_to_search_with_claude(self):
+        seen = {}
+
+        def fallback_for(settings):
+            seen["settings"] = settings
+
+            async def fallback(query, kind):
+                seen["asked"] = (query, kind)
+                return WebRetrievalOutcome(results=[WebResult(title="c", url="https://claude.example/1", snippet="",
+                                                              engine="claude")], meta={"source": "claude"})
+            return fallback
+
+        async def broken(q, **kwargs):
+            return WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+
+        with mock.patch("llm.retrievers.web.tools.search_web", side_effect=broken), \
+                mock.patch.object(mcp_server, "exported_name_parts", lambda: ["小乙"]), \
+                mock.patch.object(mcp_server, "bot_web_fallback", fallback_for):
+            result = await mcp_server.server.call_tool(INTERNET_SEARCH_TOOL, {"query": "輝達 財報", "kind": "news"})
+        self.assertEqual(("輝達 財報", "news"), seen["asked"])
+        self.assertEqual("https://claude.example/1", result.structured_content["results"][0]["url"])
+
     async def test_source_choices_come_from_the_registry(self):
         tools = {t.name: t for t in await mcp_server.server.list_tools()}
         schema = tools["search"].input_schema
@@ -197,6 +219,54 @@ class HttpModeTests(unittest.TestCase):
 
         run.assert_called_once_with("stdio")
         background.assert_not_called()
+
+
+
+class BotWebFallbackTests(unittest.IsolatedAsyncioTestCase):
+    """search-mcp 請 bot 代查 Claude 網搜（`mcp_server.bot_web_fallback`），對著一個本機的假 bot。"""
+
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        self.replies = []
+        self.requests = []
+
+        async def handle(request):
+            self.requests.append((request.headers.get("X-Notify-Secret"), await request.json()))
+            status, body = self.replies.pop(0)
+            return web.json_response(body, status=status)
+
+        app = web.Application()
+        app.router.add_post("/claude/web_search", handle)
+        self.server = TestServer(app)
+        await self.server.start_server()
+        self.addAsyncCleanup(self.server.close)
+        from sys_settings.notify_settings import NotifyServerSettings
+        self.settings = NotifyServerSettings(shared_secret="s3cret", bot_url=str(self.server.make_url("/")))
+
+    async def test_without_the_bot_url_or_secret_there_is_no_fallback(self):
+        from sys_settings.notify_settings import NotifyServerSettings
+        self.assertIsNone(mcp_server.bot_web_fallback(NotifyServerSettings(shared_secret="s3cret", bot_url="")))
+        self.assertIsNone(mcp_server.bot_web_fallback(NotifyServerSettings(shared_secret="", bot_url="http://bot:5000")))
+
+    async def test_the_bot_answer_becomes_a_search_outcome(self):
+        self.replies.append((200, {"results": [{"title": "t", "url": "https://a.example", "snippet": "",
+                                                "engine": "claude", "published_date": "2026-11-26"}],
+                                   "answers": ["Claude 整理的重點"], "meta": {"source": "claude"}}))
+        outcome = await mcp_server.bot_web_fallback(self.settings)("輝達 財報", "news")
+        self.assertEqual([("s3cret", {"query": "輝達 財報", "kind": "news"})], self.requests)
+        self.assertEqual(["https://a.example"], [hit.url for hit in outcome.results])
+        self.assertEqual(["Claude 整理的重點"], outcome.answers)
+        self.assertEqual("claude", outcome.meta["source"])
+
+    async def test_no_outcome_or_an_error_falls_back_to_the_original_error(self):
+        fallback = mcp_server.bot_web_fallback(self.settings)
+        self.replies.append((200, {"outcome": None}))
+        self.assertIsNone(await fallback("q", "general"))
+        self.replies.append((401, {"error": "密鑰不符"}))
+        with self.assertLogs(mcp_server.logger, "WARNING"):
+            self.assertIsNone(await fallback("q", "general"))
 
 
 if __name__ == "__main__":

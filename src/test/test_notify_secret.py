@@ -4,6 +4,8 @@
   - 有設密鑰：沒帶或帶錯的通知回 401、不會排進處理；帶對的照常受理
   - 沒設密鑰：照常受理（升級順序不受限），但啟動時警告一次
   - 健康檢查不需要密鑰
+  - Claude 網搜代查（search-mcp 在 SearXNG 壞掉時打）：沒設密鑰就不掛；密鑰不符 401、沒有查詢字 400；正好一件
+    Hermes 工作在跑就記在那件工作的帳上、來源記進那件工作，分不出來就記夜間；沒查成回 {"outcome": null}
 
 不開 port：直接呼叫處理函式，請求是假物件；背景處理用假的 spawn 接住。
 """
@@ -117,6 +119,69 @@ class EverySenderCarriesTheSecretTests(unittest.TestCase):
                         missing.append(f"{rel}:{node.lineno}")
         self.assertGreaterEqual(len(notify_posts), 2, f"打 /notify 的地方應該不只這些：{notify_posts}（守衛掃錯位置了）")
         self.assertEqual([], missing, "這些 POST 沒帶 headers=notify_headers()，密鑰會做一半")
+
+
+
+class ClaudeWebSearchEndpointTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from services import llm_proxy
+        from services.claude_usage import Charge
+
+        self.llm_proxy, self.Charge = llm_proxy, Charge
+        self.enterContext(mock.patch.object(notify_server, "RELAY_JOBS", llm_proxy.RelayJobs()))
+        self.calls = []
+        self.outcome = None
+
+        async def fake_search(query, *, charge, kind="general", daily_limit=10):
+            self.calls.append((query, kind, charge))
+            return self.outcome
+
+        self.enterContext(mock.patch("services.llm_service.claude_web_search", fake_search))
+
+    def server(self, secret="s3cret"):
+        return notify_server.NotifyServer(SimpleNamespace(), settings=NotifyServerSettings(shared_secret=secret))
+
+    def post(self, body, secret="s3cret"):
+        async def read():
+            return body
+        return SimpleNamespace(headers={notify_server.SECRET_HEADER: secret}, remote="172.18.0.9", json=read)
+
+    async def test_the_paid_endpoint_needs_a_secret(self):
+        def mounted(server):
+            return any(getattr(r.resource, "canonical", "") == "/claude/web_search" for r in server._app.router.routes())
+
+        self.assertFalse(mounted(self.server("")), "沒設密鑰就不開（會花錢）")
+        self.assertTrue(mounted(self.server()))
+        with self.assertLogs(notify_server.logger, "WARNING"):
+            self.assertEqual(401, (await self.server()._handle_claude_web_search(self.post({"query": "q"}, secret="x"))).status)
+        self.assertEqual(400, (await self.server()._handle_claude_web_search(self.post({"query": " "}))).status)
+        self.assertEqual([], self.calls)
+
+    async def test_the_cost_goes_to_the_one_running_job_or_to_nightly(self):
+        from llm.retrievers.web import WebResult, WebRetrievalOutcome
+
+        self.outcome = WebRetrievalOutcome(results=[WebResult(title="t", url="https://a.example", snippet="", engine="claude")],
+                                           answers=["重點"], meta={"source": "claude"})
+        server = self.server()
+        response = await server._handle_claude_web_search(self.post({"query": "輝達", "kind": "news"}))
+        body = __import__("json").loads(response.body)
+        self.assertEqual(["https://a.example"], [hit["url"] for hit in body["results"]])
+        self.assertEqual(("nightly", "web_fallback", None, "hermes"),
+                         (self.calls[-1][2].workspace, self.calls[-1][2].feature, self.calls[-1][2].user_id, self.calls[-1][2].ref))
+        job = self.llm_proxy.RelayJob(charge=self.Charge("sponsor", "research", user_id="7", ref="r1"), model="m", budget_usd=2)
+        notify_server.RELAY_JOBS.register("job-1", job)
+        await server._handle_claude_web_search(self.post({"query": "輝達"}))
+        charge = self.calls[-1][2]
+        self.assertEqual(("sponsor", "web_fallback", "7", "job-1"), (charge.workspace, charge.feature, charge.user_id, charge.ref))
+        self.assertEqual(["https://a.example"], job.sources, "交報告時要附上")
+        await server._handle_claude_web_search(self.post({"query": "輝達"}))
+        self.assertEqual(["https://a.example"], job.sources, "同一個來源不重複記")
+        notify_server.RELAY_JOBS.register("job-2", job)
+        await server._handle_claude_web_search(self.post({"query": "輝達"}))
+        self.assertEqual("nightly", self.calls[-1][2].workspace, "分不出是哪件就記夜間")
+        self.outcome = None
+        response = await server._handle_claude_web_search(self.post({"query": "輝達"}))
+        self.assertEqual({"outcome": None}, __import__("json").loads(response.body))
 
 
 if __name__ == "__main__":
