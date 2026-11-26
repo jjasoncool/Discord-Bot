@@ -6,6 +6,8 @@
 
 介面：
 - `UsagePart`：一段用量（模型、各種 token、網搜次數）。官方換手（Claude 擋下、改由另一顆接手）時一次呼叫有好幾段。
+- `part_from_usage(model, usage)`：API 回應裡的 `usage`（dict）→ `UsagePart`：快取寫入有分 5 分鐘、1 小時就照分的，
+  沒分就全算 5 分鐘；網搜次數讀 `server_tool_use.web_search_requests`。轉送端點與 Claude 客戶端共用。
 - `cost_usd(parts, prices)`：照每段實際跑的模型計價；價目表沒有那顆模型丟 `UnknownModelPrice`。
 - `estimate_usd(model, prices, input_tokens=, max_tokens=)`：送出前預扣的估計：輸入全部照沒有快取算，輸出照上限算。
 - `Charge(workspace, feature, user_id=, ref=)`：這筆算誰的。`workspace` 是 `SPONSOR`（乾爹）或 `NIGHTLY`（夜間）。
@@ -221,6 +223,23 @@ class Summary:
     by_feature: list[tuple[str, str, float]]
     top_users: list[tuple[str, float]]
     web_searches_today: int
+
+
+def part_from_usage(model: str, usage: Mapping[str, Any]) -> UsagePart:
+    """API 回應的 `usage` → 一段用量。缺的欄位當 0（串流中斷時只拿得到一部分）。"""
+    def count(value: Any) -> int:
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+    split = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), Mapping) else {}
+    if "ephemeral_5m_input_tokens" in split or "ephemeral_1h_input_tokens" in split:
+        write_5m, write_1h = count(split.get("ephemeral_5m_input_tokens")), count(split.get("ephemeral_1h_input_tokens"))
+    else:
+        write_5m, write_1h = count(usage.get("cache_creation_input_tokens")), 0
+    server = usage.get("server_tool_use") if isinstance(usage.get("server_tool_use"), Mapping) else {}
+    return UsagePart(model=model, input_tokens=count(usage.get("input_tokens")),
+                     cache_read_tokens=count(usage.get("cache_read_input_tokens")),
+                     cache_write_5m_tokens=write_5m, cache_write_1h_tokens=write_1h,
+                     output_tokens=count(usage.get("output_tokens")), web_searches=count(server.get("web_search_requests")))
 
 
 def cost_usd(parts: Iterable[UsagePart], prices: Mapping[str, ClaudeModelPrice]) -> float:

@@ -9,6 +9,12 @@
   - 等閘門超過上限回 503＋Retry-After；正在產圖直接 503；後端非 2xx 的狀態碼與本文原樣交回；
     後端連不上或逾時回 503；串流途中出錯在串流裡回報、閘門照放
   - 通知伺服器掛路由時放大本文上限、開 handler_cancellation（對方斷線就取消、放鎖）
+  - Claude 轉送端點：只認 x-api-key 的轉送權杖；工作編號認不得或工作區不對就拒絕、通知群主、不扣額度；只放行那件工作
+    的模型；沒設金鑰的工作區拒絕；工作預算、額度用完或帳寫不進去回 402 billing_error、不重試、不送出。
+    送出時換成 bot 的金鑰、拿掉取樣參數與快速模式、拿掉伺服器端工具、強制叫工具改 auto、adaptive 補思考區塊綁定與它的
+    beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
+    輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
+    有叫工具卻沒有思考區塊只通知一次；沒設轉送權杖就不掛路由
 
 後端、閘門、LLMService 都換成假的；aiohttp 用測試用的本機伺服器（隨機 port、只在本機）。
 
@@ -34,7 +40,8 @@ if SRC_DIR not in sys.path:
 
 from llm.client import gpu_gate  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmTimeoutError  # noqa: E402
-from services import llm_proxy, notify_server  # noqa: E402
+from services import claude_usage, llm_proxy, notify_server  # noqa: E402
+from sys_settings.llm_settings import ClaudeModelPrice, ClaudeSettings  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
 
@@ -356,6 +363,271 @@ class RealGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"owner": "hermes", "busy": True}, seen)
         self.assertIsNone(gpu_gate.current_owner())
         self.assertFalse(gpu_gate.stream_busy())
+
+
+# ── Claude 轉送端點 ──
+
+RELAY_KEY = "relay-key-abcdef0123456789"
+CLAUDE_MODEL = "claude-x-1"
+JOB = "job_0001"
+RELAY_HEADERS = {"x-api-key": RELAY_KEY, "anthropic-version": "2023-06-01", "X-Bot-Job": JOB,
+                 "anthropic-beta": "fast-mode-2026-01-01,interleaved-thinking-2025-05-14"}
+PRICES = {CLAUDE_MODEL: ClaudeModelPrice(input=2, output=10, cache_read=0.1, cache_write_5m=2.5, cache_write_1h=4)}
+MESSAGE = {"id": "msg_1", "type": "message", "role": "assistant", "model": CLAUDE_MODEL,
+           "content": [{"type": "text", "text": "好"}], "stop_reason": "end_turn",
+           "usage": {"input_tokens": 1000, "cache_read_input_tokens": 50000, "output_tokens": 200,
+                     "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 300}}}
+SSE_EVENTS = [
+    b'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-x-1","usage":{"input_tokens":900,'
+    b'"cache_read_input_tokens":12000,"cache_creation_input_tokens":0,"output_tokens":1}}}\n\n',
+    b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\xe5\xa5\xbd"}}\n\n',
+    b'event: ping\ndata: {"type":"ping"}\n\n',
+    b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":150,'
+    b'"server_tool_use":{"web_search_requests":0}}}\n\n',
+    b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+]
+
+
+class FakeAnthropic:
+    """假的 Anthropic API：記下收到的標頭與本文；回 JSON、SSE（可以在某一塊之後停住）或錯誤。"""
+
+    def __init__(self):
+        self.requests = []
+        self.status = 200
+        self.error_body = None
+        self.events = list(SSE_EVENTS)
+        self.hold_after = None
+        self.release = asyncio.Event()
+
+    async def handle(self, request):
+        body = await request.json()
+        self.requests.append((dict(request.headers), body))
+        if self.status >= 400:
+            return web.json_response(self.error_body or {"type": "error", "error": {"type": "overloaded_error"}},
+                                     status=self.status, headers={"request-id": "req_err", "x-should-retry": "true"})
+        if not body.get("stream"):
+            return web.json_response(MESSAGE, headers={"request-id": "req_1", "anthropic-ratelimit-requests-remaining": "9",
+                                                       "x-internal": "drop me"})
+        response = web.StreamResponse(headers={"content-type": "text/event-stream", "request-id": "req_2"})
+        await response.prepare(request)
+        for index, event in enumerate(self.events):
+            await response.write(event)
+            if self.hold_after is not None and index == self.hold_after:
+                await self.release.wait()
+        await response.write_eof()
+        return response
+
+
+class FakeLedger:
+    """記憶體裡的帳：預扣、結算、撤銷都記下來；可以指定預扣時丟的錯。"""
+
+    def __init__(self):
+        self.reserved, self.settled, self.released = [], [], []
+        self.error = None
+        self.done = asyncio.Event()
+
+    async def areserve(self, charge, estimate):
+        if self.error:
+            raise self.error
+        reservation = SimpleNamespace(id=len(self.reserved) + 1, charge=charge, estimate_usd=estimate)
+        self.reserved.append(reservation)
+        return reservation
+
+    async def asettle(self, reservation, parts):
+        self.settled.append((reservation, parts))
+        self.done.set()
+        cost = claude_usage.cost_usd(parts, PRICES)
+        return claude_usage.Settled(cost_usd=cost, notices=[claude_usage.Notice("user:7", 0.8, 8.0, 10.0)])
+
+    async def arelease(self, reservation):
+        self.released.append(reservation)
+        self.done.set()
+
+
+class RelayTestBase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.upstream = FakeAnthropic()
+        app = web.Application()
+        app.router.add_post("/v1/messages", self.upstream.handle)
+        self.upstream_client = TestClient(TestServer(app))
+        await self.upstream_client.start_server()
+        self.addAsyncCleanup(self.upstream_client.close)
+        self.ledger = FakeLedger()
+        self.jobs = llm_proxy.RelayJobs()
+        self.job = llm_proxy.RelayJob(charge=claude_usage.Charge(claude_usage.SPONSOR, "research", user_id="7", ref=JOB),
+                                      model=CLAUDE_MODEL, budget_usd=2.0)
+        self.jobs.register(JOB, self.job)
+        self.alerts = []
+        patcher = mock.patch.object(llm_proxy.owner_alerts, "emit", lambda *args, **kwargs: self.alerts.append(args))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=str(self.upstream_client.make_url("")).rstrip("/"))
+        self.relay = llm_proxy.ClaudeRelay(settings, jobs=self.jobs, ledger=self.ledger, prices=lambda: PRICES,
+                                           claude_settings=ClaudeSettings(sponsor_api_key="real-sponsor-key",
+                                                                          nightly_api_key=""))
+        app = web.Application()
+        self.relay.add_routes(app)
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    def body(self, **extra):
+        return {"model": CLAUDE_MODEL, "max_tokens": 64000, "messages": [{"role": "user", "content": "查一下"}], **extra}
+
+    async def post(self, body=None, *, headers=None, workspace="sponsor"):
+        return await self.client.post(f"/{workspace}/v1/messages", json=body or self.body(),
+                                      headers=RELAY_HEADERS if headers is None else headers)
+
+    async def settled(self):
+        await asyncio.wait_for(self.ledger.done.wait(), timeout=2)
+
+
+class RelayAccessTests(RelayTestBase):
+    async def test_only_the_relay_key_in_x_api_key_gets_in(self):
+        for headers in ({**RELAY_HEADERS, "x-api-key": "wrong"}, {"Authorization": f"Bearer {RELAY_KEY}", "X-Bot-Job": JOB}):
+            response = await self.post(headers=headers)
+            self.assertEqual(response.status, 401)
+            self.assertEqual((await response.json())["error"]["type"], "authentication_error")
+            self.assertEqual(response.headers.get("x-should-retry"), "false")
+        self.assertEqual(self.upstream.requests, [])
+
+    async def test_an_unknown_job_or_the_wrong_workspace_is_refused_and_reported(self):
+        self.relay.claude_settings = ClaudeSettings(sponsor_api_key="real-sponsor-key", nightly_api_key="real-nightly-key")
+        response = await self.post(headers={**RELAY_HEADERS, "X-Bot-Job": "job_9999"})
+        self.assertEqual(response.status, 403)
+        response = await self.post(workspace="nightly")
+        self.assertEqual(response.status, 403)
+        self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "unattributed")] * 2)
+        self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []), "不扣任何人的額度、不送出")
+
+    async def test_only_the_jobs_model_is_allowed(self):
+        response = await self.post(self.body(model="claude-other"))
+        self.assertEqual(response.status, 400)
+        self.assertIn(CLAUDE_MODEL, (await response.json())["error"]["message"])
+        self.assertEqual(self.upstream.requests, [])
+
+    async def test_a_workspace_without_a_key_is_refused(self):
+        self.jobs.register("job_n", llm_proxy.RelayJob(charge=claude_usage.Charge(claude_usage.NIGHTLY, "nightly"),
+                                                        model=CLAUDE_MODEL, budget_usd=1.0))
+        response = await self.post(headers={**RELAY_HEADERS, "X-Bot-Job": "job_n"}, workspace="nightly")
+        self.assertEqual(response.status, 403)
+        self.assertIn("沒有設 Claude 金鑰", (await response.json())["error"]["message"])
+
+    async def test_an_exhausted_job_budget_or_quota_stops_without_retry(self):
+        self.job.spent_usd = 2.0
+        response = await self.post()
+        self.assertEqual((response.status, response.headers.get("x-should-retry")), (402, "false"))
+        error = (await response.json())["error"]
+        self.assertEqual((error["type"], error["code"]), ("billing_error", "terminal_quota_exhausted"))
+        self.job.spent_usd = 0.0
+        self.ledger.error = claude_usage.QuotaExceeded("pool", 100.0, 99.99, 0.05)
+        self.assertEqual((await self.post()).status, 402)
+        self.ledger.error = claude_usage.LedgerError("OperationalError: down")
+        self.assertEqual((await self.post()).status, 402)
+        self.assertIn(("claude_ledger", "relay"), [a[:2] for a in self.alerts])
+        self.assertEqual(self.upstream.requests, [], "額度不夠就不送")
+
+
+class RelayForwardingTests(RelayTestBase):
+    async def test_a_reply_is_forwarded_with_the_real_key_and_settled_at_the_real_cost(self):
+        tools = [{"name": "search", "input_schema": {"type": "object"}},
+                 {"type": "web_search_20260209", "name": "web_search"}]
+        response = await self.post(self.body(temperature=0.7, top_p=0.9, speed="fast", tools=tools,
+                                             tool_choice={"type": "any"}, thinking={"type": "adaptive", "display": "summarized"}))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), MESSAGE)
+        self.assertEqual(response.headers.get("request-id"), "req_1")
+        self.assertEqual(response.headers.get("anthropic-ratelimit-requests-remaining"), "9")
+        self.assertNotIn("x-internal", response.headers)
+
+        headers, sent = self.upstream.requests[0]
+        self.assertEqual(headers["x-api-key"], "real-sponsor-key", "上游拿的是 bot 的金鑰，不是轉送權杖")
+        self.assertNotIn("X-Bot-Job", headers)
+        self.assertEqual(headers["anthropic-beta"], "interleaved-thinking-2025-05-14," + llm_proxy.THINKING_BINDING_BETA)
+        for key in ("temperature", "top_p", "speed"):
+            self.assertNotIn(key, sent)
+        self.assertEqual([t["name"] for t in sent["tools"]], ["search"], "伺服器端工具拿掉")
+        self.assertEqual(sent["tool_choice"], {"type": "auto"})
+        self.assertEqual(sent["thinking"], {"type": "adaptive", "display": "summarized",
+                                            "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+
+        await self.settled()
+        reservation, parts = self.ledger.settled[0]
+        self.assertGreater(reservation.estimate_usd, 0)
+        self.assertEqual(parts, [claude_usage.UsagePart(CLAUDE_MODEL, input_tokens=1000, cache_read_tokens=50000,
+                                                        cache_write_5m_tokens=0, cache_write_1h_tokens=300, output_tokens=200)])
+        await asyncio.sleep(0)
+        self.assertAlmostEqual(self.job.spent_usd, claude_usage.cost_usd(parts, PRICES))
+        self.assertEqual([n.scope for n in self.job.notices], ["user:7"], "提醒交給送工作的那邊轉告")
+
+    async def test_a_stream_is_passed_through_event_by_event_and_metered(self):
+        response = await self.post(self.body(stream=True))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.read(), b"".join(SSE_EVENTS), "一個位元組都不改")
+        await self.settled()
+        _, parts = self.ledger.settled[0]
+        self.assertEqual((parts[0].input_tokens, parts[0].cache_read_tokens, parts[0].output_tokens), (900, 12000, 150),
+                         "輸入與快取讀 message_start，輸出讀最後一個 message_delta")
+
+    async def test_an_upstream_error_is_passed_back_and_the_reservation_released(self):
+        self.upstream.status = 529
+        response = await self.post()
+        self.assertEqual(response.status, 529)
+        self.assertEqual(response.headers.get("x-should-retry"), "true")
+        self.assertEqual((await response.json())["error"]["type"], "overloaded_error")
+        await self.settled()
+        self.assertEqual((len(self.ledger.released), self.ledger.settled), (1, []))
+
+    async def test_a_client_that_hangs_up_mid_stream_is_still_billed(self):
+        self.upstream.hold_after = 1
+        response = await self.post(self.body(stream=True))
+        await response.content.readany()
+        response.close()
+        self.upstream.release.set()
+        await self.settled()
+        _, parts = self.ledger.settled[0]
+        self.assertEqual(parts[0].input_tokens, 900, "斷線前收到的 message_start 照樣記")
+
+    async def test_missing_thinking_in_a_tool_turn_is_reported_once(self):
+        history = [{"role": "user", "content": "查"},
+                   {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "search", "input": {}}]},
+                   {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "結果"}]}]
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.post(self.body(messages=history))
+        await self.post(self.body(messages=history))
+        self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "thinking_stripped")])
+
+
+class RelayBodyTests(unittest.TestCase):
+    def test_between_tools_is_left_alone_and_only_server_tools_means_no_tools(self):
+        body, changed = llm_proxy.prepare_relay_body(
+            {"model": "m", "thinking": {"type": "between_tools"}, "tools": [{"type": "web_fetch_20260209", "name": "f"}],
+             "tool_choice": {"type": "tool", "name": "f"}, "fallbacks": "default"})
+        self.assertEqual(body["thinking"], {"type": "between_tools"}, "between_tools 不收 block_binding")
+        self.assertNotIn("tools", body)
+        self.assertNotIn("tool_choice", body)
+        self.assertNotIn("fallbacks", body)
+        self.assertIn("tool:web_fetch_20260209", changed)
+
+    def test_missing_thinking_becomes_adaptive_with_the_binding(self):
+        body, _ = llm_proxy.prepare_relay_body({"model": "m", "messages": []})
+        self.assertEqual(body["thinking"], {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+
+    def test_betas(self):
+        self.assertEqual(llm_proxy.relay_betas("", binding=False), "")
+        self.assertEqual(llm_proxy.relay_betas("server-side-fallback-2026-07-01, a", binding=True),
+                         "a," + llm_proxy.THINKING_BINDING_BETA)
+
+
+class RelayWiringTests(unittest.TestCase):
+    def test_relay_routes_exist_only_with_a_relay_key(self):
+        def routes(relay_key):
+            server = notify_server.NotifyServer(SimpleNamespace(), settings=NotifyServerSettings(shared_secret="n"),
+                                                hermes_settings=HermesSettings(api_key=KEY, relay_key=relay_key))
+            return {r.resource.canonical for r in server._app.router.routes()}
+
+        self.assertNotIn("/{workspace}/v1/messages", routes(""))
+        self.assertIn("/{workspace}/v1/messages", routes(RELAY_KEY))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """給 Hermes 用的模型端點：掛在通知伺服器上的 `/v1/models` 與 `/v1/chat/completions`，
-驗金鑰、擋模型名、排 GPU 閘門之後把請求原樣轉給 Lemonade。
+驗金鑰、擋模型名、排 GPU 閘門之後把請求原樣轉給 Lemonade；另有 Claude 轉送端點（`ClaudeRelay`）：Hermes 打 Claude
+一律經這裡，金鑰、記帳、預算都在 bot。
 
 架構定位：服務層（`services`），不 import discord。上層：`services.notify_server`（把路由掛到它的 aiohttp app）。
 下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、`llm.client.gpu_gate`（閘門）。
@@ -7,6 +8,11 @@
 介面：
 - `LlmProxy(settings, llm=, client=, gate=)`：`add_routes(app)` 掛兩條路由；`handle_models`、`handle_chat` 是 aiohttp 處理函式。
 - `allowed_models()`：目前放行的模型名稱（bot 正在用的那個）。
+- `ClaudeRelay(settings, jobs=, ledger=, ...)`：`add_routes(app)` 掛 `/{sponsor|nightly}/v1/messages` 與 `/{…}/v1/models`
+  （Anthropic 格式；Hermes 兩個 provider 各用一個網址，網址決定算哪個工作區）。
+- `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
+  bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
+- `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
 
 規則：
 - 只認 `Authorization: Bearer <HERMES_API_KEY>`；通知端點的 `X-Notify-Secret` 在這裡無效，反過來也一樣。
@@ -14,6 +20,16 @@
 - 整段回應（含串流）都拿著 GPU 閘門，和插話、/askai 排同一個隊；串流每寫出一塊就續租，租約到期代表卡住、放鎖。
 - 不重試、不改請求內容（溫度、思考開關都照對方給的）；只補 `max_tokens` 上限與串流的 `stream_options.include_usage`。
 - 每次請求記一行 `llm_usage`（功能名 hermes），和 bot 自己的請求同一個檔。
+- Claude 轉送端點：只認 `x-api-key: <HERMES_RELAY_KEY>`（Anthropic 套件送的是這個）；工作編號在 `relay_job_header`
+  （Hermes 的 `session_affinity_header`），沒有或不認得就拒絕並通知群主，不扣任何人的額度；模型只放行那件工作選的。
+  每次都做一樣的刪改：拿掉取樣參數（新模型收到就 400）、快速模式與指定地區（加價）、Anthropic 代連 MCP 與程式執行容器、
+  官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
+  叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
+  歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
+- 記帳：送出前用本文大小估輸入、照工作區預扣（`ClaudeLedger`），超過那件工作的預算或任何一個上限都回 402
+  `billing_error`、`x-should-retry: false`（回 429 Hermes 會一直重送）；回來後照 `message_start` 的輸入、快取與最後一個
+  `message_delta` 的輸出結算。結算丟到背景：對方中途斷線時處理函式會被取消，已經收到的用量照樣記。上游回錯（4xx、5xx）
+  撤銷預扣；串流開了卻一點用量都沒收到時保留預扣（錢可能已經花了）。用量帳寫不進去就拒絕、通知群主。
 
 例外與決策：
 - 等閘門最多 `proxy_max_wait_seconds`，超過回 503＋Retry-After：Hermes 自己會退避重試，在外面等比在 bot 裡排一長串好。
@@ -23,21 +39,29 @@
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import json
 import logging
 import time
-from typing import Any, Callable
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Optional
 
+import aiohttp
 from aiohttp import web
 
 from llm.client.http_client import LlmAPIError, LlmHttpClient, is_unreachable
 from llm.client.gpu_gate import GpuBusy, gpu_exclusive, imagegen_busy, wait_at_most
 from llm.client.backend_admin import admin_for
+from services.claude_usage import (
+    SPONSOR, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, get_ledger, part_from_usage,
+)
 from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage
 from sys_settings.hermes_settings import HermesSettings
-from sys_settings.llm_settings import load_llm_runtime_config
+from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
+from utils import owner_alerts
+from utils.background_tasks import spawn
 
 logger = logging.getLogger(__name__)
 
@@ -212,3 +236,329 @@ class LlmProxy:
                 await response.write_eof()
         log_llm_usage(trace, model, usage_chunk)
         return response
+
+
+# ── Claude 轉送端點：Hermes 經這裡打 Claude（Anthropic 格式），金鑰、記帳、預算都在 bot ──
+
+#: 一定拿掉的欄位（見模組說明的規則）
+_DROP_FIELDS = ("temperature", "top_p", "top_k", "speed", "inference_geo", "mcp_servers", "container", "fallbacks")
+#: 不轉的 beta：快速模式（兩倍價）、官方換手重試（Hermes 認不得回應裡的 fallback 區塊）
+_DROP_BETA_PREFIXES = ("fast-mode", "server-side-fallback")
+#: 「對不上的思考區塊丟掉、不要 400」要的 beta
+THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+#: 回給 Hermes 的上游回應標頭：Anthropic 套件照這些決定要不要重試、怎麼退避
+_PASS_HEADERS = ("request-id", "retry-after", "x-should-retry", "content-type")
+_PASS_HEADER_PREFIXES = ("anthropic-ratelimit-",)
+#: 沒帶 anthropic-version 時用的版本
+_DEFAULT_API_VERSION = "2023-06-01"
+#: 估輸入 token：本文幾個位元組算一個 token（中文一個字三個位元組、大約一個 token；英文會估多，預扣寧可多）
+_BYTES_PER_TOKEN = 3
+
+
+@dataclass
+class RelayJob:
+    """一件交給 Hermes 的工作：算誰的、只放行哪顆模型、最多花多少；`spent_usd` 是到目前為止結算過的，
+    `notices` 是結算時新跨過的提醒門檻（交給送工作的那邊轉告乾爹）。"""
+
+    charge: Charge
+    model: str
+    budget_usd: float
+    spent_usd: float = 0.0
+    notices: list[Notice] = field(default_factory=list)
+    warned_missing_thinking: bool = False
+
+
+class RelayJobs:
+    """進行中的 Hermes 工作：工作編號 → `RelayJob`。"""
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, RelayJob] = {}
+
+    def register(self, job_id: str, job: RelayJob) -> None:
+        self._jobs[job_id] = job
+
+    def unregister(self, job_id: str) -> Optional[RelayJob]:
+        return self._jobs.pop(job_id, None)
+
+    def get(self, job_id: str) -> Optional[RelayJob]:
+        return self._jobs.get(job_id)
+
+
+#: bot 共用的那一份
+RELAY_JOBS = RelayJobs()
+
+
+def _anthropic_error(status: int, kind: str, message: str, *, retry: Optional[bool] = None,
+                     extra: Optional[dict[str, Any]] = None) -> web.Response:
+    """Anthropic 格式的錯誤：Anthropic 套件照 `error.type` 與狀態碼分類，`x-should-retry` 決定要不要重試。"""
+    headers = {"x-should-retry": "true" if retry else "false"} if retry is not None else None
+    return web.json_response({"type": "error", "error": {"type": kind, "message": message, **(extra or {})}},
+                             status=status, headers=headers)
+
+
+def _quota_error(message: str) -> web.Response:
+    """額度不夠：402 `billing_error`，Hermes 歸成付款問題、不重試（回 429 它會一直退避重送）。"""
+    return _anthropic_error(402, "billing_error", message, retry=False, extra={"code": "terminal_quota_exhausted"})
+
+
+def _kept_tool(tool: Any) -> bool:
+    """自己的工具（沒寫 type 或 custom）照轉；伺服器端工具（網搜、抓網頁、跑程式…）拿掉。"""
+    return isinstance(tool, dict) and tool.get("type") in (None, "custom")
+
+
+def prepare_relay_body(body: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """轉送前一定做的刪改，回（改好的本文, 拿掉或改了什麼）。每次都做一樣的事：依情況切換會讓快取與思考區塊的綁定失效。"""
+    out = dict(body)
+    changed = [key for key in _DROP_FIELDS if key in out]
+    for key in changed:
+        out.pop(key)
+    tools = out.get("tools")
+    if isinstance(tools, list):
+        changed += [f"tool:{tool.get('type') if isinstance(tool, dict) else '?'}" for tool in tools if not _kept_tool(tool)]
+        kept = [tool for tool in tools if _kept_tool(tool)]
+        if kept:
+            out["tools"] = kept
+        else:
+            out.pop("tools")
+            out.pop("tool_choice", None)
+    choice = out.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("any", "tool"):
+        changed.append(f"tool_choice:{choice['type']}")
+        auto: dict[str, Any] = {"type": "auto"}
+        if "disable_parallel_tool_use" in choice:
+            auto["disable_parallel_tool_use"] = choice["disable_parallel_tool_use"]
+        out["tool_choice"] = auto
+    thinking = out.get("thinking", {"type": "adaptive"})
+    if isinstance(thinking, dict) and thinking.get("type") == "adaptive":
+        out["thinking"] = {**thinking, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+    return out, changed
+
+
+def relay_betas(raw: str, *, binding: bool) -> str:
+    """要轉給上游的 beta 清單：拿掉快速模式與官方換手重試；補了思考區塊綁定的就加它的 beta。"""
+    betas = [beta.strip() for beta in (raw or "").split(",")
+             if beta.strip() and not beta.strip().startswith(_DROP_BETA_PREFIXES)]
+    if binding and THINKING_BINDING_BETA not in betas:
+        betas.append(THINKING_BINDING_BETA)
+    return ",".join(betas)
+
+
+def _missing_thinking(messages: Any) -> bool:
+    """有叫工具的 assistant 那則卻沒有思考區塊：Hermes 把轉送端點當成第三方、把思考剝掉了（主機名稱那招失效）。"""
+    for message in messages if isinstance(messages, list) else []:
+        content = message.get("content") if isinstance(message, dict) and message.get("role") == "assistant" else None
+        if not isinstance(content, list):
+            continue
+        kinds = {block.get("type") for block in content if isinstance(block, dict)}
+        if "tool_use" in kinds and not kinds & {"thinking", "redacted_thinking"}:
+            return True
+    return False
+
+
+class _Meter:
+    """從上游回應讀用量：串流讀 `message_start` 的輸入與快取、`message_delta` 的累計輸出；非串流讀整份的 `usage`。"""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        self.usage: dict[str, Any] = {}
+        self.transformations = 0
+        self._buffer = b""
+
+    @property
+    def seen(self) -> bool:
+        return bool(self.usage)
+
+    def feed_message(self, message: Mapping[str, Any]) -> None:
+        if isinstance(message.get("model"), str):
+            self.model = message["model"]
+        if isinstance(message.get("usage"), Mapping):
+            self.usage.update(message["usage"])
+        if isinstance(message.get("input_transformations"), list):
+            self.transformations += len(message["input_transformations"])
+
+    def feed_sse(self, chunk: bytes) -> None:
+        self._buffer += chunk.replace(b"\r\n", b"\n")
+        while b"\n\n" in self._buffer:
+            event, self._buffer = self._buffer.split(b"\n\n", 1)
+            for line in event.split(b"\n"):
+                if not line.startswith(b"data:"):
+                    continue
+                try:
+                    data = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if data.get("type") == "message_start" and isinstance(data.get("message"), Mapping):
+                    self.feed_message(data["message"])
+                elif data.get("type") == "message_delta" and isinstance(data.get("usage"), Mapping):
+                    self.usage.update(data["usage"])
+
+    def parts(self):
+        return [part_from_usage(self.model, self.usage)]
+
+
+def _real_prices() -> Mapping[str, ClaudeModelPrice]:
+    return load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
+
+
+class ClaudeRelay:
+    def __init__(self, settings: HermesSettings, *, jobs: RelayJobs = RELAY_JOBS, ledger: Optional[ClaudeLedger] = None,
+                 claude_settings: Optional[ClaudeSettings] = None,
+                 prices: Callable[[], Mapping[str, ClaudeModelPrice]] = _real_prices) -> None:
+        self.settings = settings
+        self.jobs = jobs
+        self._ledger = ledger
+        self.claude_settings = claude_settings or ClaudeSettings()
+        self._prices = prices
+
+    @property
+    def ledger(self) -> ClaudeLedger:
+        return self._ledger or get_ledger()
+
+    def add_routes(self, app: web.Application) -> None:
+        app.router.add_post("/{workspace:sponsor|nightly}/v1/messages", self.handle_messages)
+        app.router.add_get("/{workspace:sponsor|nightly}/v1/models", self.handle_models)
+
+    def _authorized(self, request: web.Request) -> bool:
+        token = request.headers.get("x-api-key", "").encode("utf-8", "surrogateescape")
+        return bool(self.settings.relay_key) and hmac.compare_digest(token, self.settings.relay_key.encode("utf-8"))
+
+    def _workspace_key(self, workspace: str) -> str:
+        return self.claude_settings.sponsor_api_key if workspace == SPONSOR else self.claude_settings.nightly_api_key
+
+    async def handle_models(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return _anthropic_error(401, "authentication_error", "金鑰不符", retry=False)
+        names = sorted(self._prices())
+        data = [{"type": "model", "id": name, "display_name": name} for name in names]
+        return web.json_response({"data": data, "has_more": False, "first_id": names[0] if names else None,
+                                  "last_id": names[-1] if names else None})
+
+    async def handle_messages(self, request: web.Request) -> web.StreamResponse:
+        workspace = request.match_info["workspace"]
+        if not self._authorized(request):
+            logger.warning("Claude 轉送：金鑰不符 remote=%s", request.remote)
+            return _anthropic_error(401, "authentication_error", "金鑰不符", retry=False)
+        api_key = self._workspace_key(workspace)
+        if not api_key:
+            return _anthropic_error(403, "permission_error", f"{workspace} 工作區沒有設 Claude 金鑰", retry=False)
+        job_id = request.headers.get(self.settings.relay_job_header, "")
+        job = self.jobs.get(job_id)
+        if job is None or job.charge.workspace != workspace:
+            logger.warning("Claude 轉送：認不得的工作 workspace=%s job=%r", workspace, job_id[:60])
+            owner_alerts.emit("claude_relay", "unattributed",
+                              "Hermes 打 Claude 沒帶認得的工作編號，已拒絕、沒有扣額度；看 Hermes 的 session_affinity_header 設定",
+                              severity="warning")
+            return _anthropic_error(403, "permission_error", "沒有對應的工作", retry=False)
+        try:
+            raw = await request.clone(client_max_size=self.settings.proxy_max_body_bytes).read()
+            body = json.loads(raw)
+        except web.HTTPRequestEntityTooLarge:
+            return _anthropic_error(413, "request_too_large", "請求本文太大", retry=False)
+        except ValueError:
+            return _anthropic_error(400, "invalid_request_error", "請求本文不是 JSON", retry=False)
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+            return _anthropic_error(400, "invalid_request_error", "缺少 messages", retry=False)
+        if body.get("model") != job.model:
+            return _anthropic_error(400, "invalid_request_error",
+                                    f"這件工作只放行 {job.model}，收到 {body.get('model')!r}", retry=False)
+        price = self._prices().get(job.model)
+        if price is None:
+            return _anthropic_error(400, "invalid_request_error", f"價目表沒有 {job.model}", retry=False)
+
+        body, changed = prepare_relay_body(body)
+        if changed:
+            logger.info("Claude 轉送：拿掉或改了 %s job=%s", "、".join(changed), job_id)
+        if not job.warned_missing_thinking and _missing_thinking(body.get("messages")):
+            job.warned_missing_thinking = True
+            logger.warning("Claude 轉送：有叫工具的那則沒有思考區塊，Hermes 可能把轉送端點當成第三方了 job=%s", job_id)
+            owner_alerts.emit("claude_relay", "thinking_stripped",
+                              "Hermes 送來的歷史少了思考區塊（升級 Hermes 後主機名稱那招可能失效），研究會比較貴、比較慢",
+                              severity="warning")
+
+        estimate = round(len(raw) / _BYTES_PER_TOKEN * price.input / 1_000_000, 6)
+        if job.spent_usd + estimate > job.budget_usd:
+            return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")
+        try:
+            reservation = await self.ledger.areserve(job.charge, estimate)
+        except QuotaExceeded as exc:
+            return _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）")
+        except LedgerError as exc:
+            logger.error("Claude 轉送：用量帳寫不進去，拒絕 job=%s：%s", job_id, exc)
+            owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳寫不進去，Hermes 的請求先拒絕：{exc}")
+            return _quota_error("用量帳寫不進去，先不送")
+
+        thinking = body.get("thinking")
+        binding = isinstance(thinking, dict) and "block_binding" in thinking
+        headers = {"x-api-key": api_key, "content-type": "application/json",
+                   "anthropic-version": request.headers.get("anthropic-version") or _DEFAULT_API_VERSION}
+        betas = relay_betas(request.headers.get("anthropic-beta", ""), binding=binding)
+        if betas:
+            headers["anthropic-beta"] = betas
+        return await self._forward(request, body, headers, job, job_id, reservation)
+
+    def _session(self) -> aiohttp.ClientSession:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=self.settings.relay_read_timeout_seconds)
+        return aiohttp.ClientSession(timeout=timeout)
+
+    @staticmethod
+    def _passed_headers(upstream: aiohttp.ClientResponse) -> dict[str, str]:
+        return {name: value for name, value in upstream.headers.items()
+                if name.lower() in _PASS_HEADERS or name.lower().startswith(_PASS_HEADER_PREFIXES)}
+
+    async def _forward(self, request: web.Request, body: dict[str, Any], headers: dict[str, str], job: RelayJob,
+                       job_id: str, reservation: Reservation) -> web.StreamResponse:
+        meter = _Meter(job.model)
+        outcome = "keep"   # keep＝保留預扣（不知道花了多少）、release＝撤銷（上游沒收）、settle＝照用量結算
+        url = self.settings.relay_upstream.rstrip("/") + "/v1/messages"
+        try:
+            async with self._session() as session, session.post(url, json=body, headers=headers) as upstream:
+                passed = self._passed_headers(upstream)
+                if upstream.status >= 400:
+                    outcome = "release"
+                    data = await upstream.read()
+                    logger.warning("Claude 轉送：上游回 %s job=%s：%s", upstream.status, job_id, data[:300])
+                    return web.Response(status=upstream.status, body=data, headers=passed)
+                if not body.get("stream"):
+                    data = await upstream.read()
+                    try:
+                        meter.feed_message(json.loads(data))
+                    except ValueError:
+                        pass
+                    outcome = "settle" if meter.seen else "keep"
+                    return web.Response(status=upstream.status, body=data, headers=passed)
+                response = web.StreamResponse(status=upstream.status, headers=passed)
+                await response.prepare(request)
+                async for chunk in upstream.content.iter_any():
+                    meter.feed_sse(chunk)
+                    if meter.seen:
+                        outcome = "settle"
+                    await response.write(chunk)
+                await response.write_eof()
+                return response
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            if meter.seen:
+                logger.warning("Claude 轉送：串流中斷，照已經收到的用量記帳 job=%s：%s", job_id, exc)
+                return web.Response(status=502)
+            outcome = "release"
+            logger.warning("Claude 轉送：連不上上游 job=%s：%s", job_id, exc)
+            return _anthropic_error(502, "api_error", f"連不上 Claude：{type(exc).__name__}", retry=True)
+        finally:
+            # 處理函式被取消（對方斷線）時也要記帳：丟到背景做
+            if outcome == "settle":
+                spawn(self._settle(job, job_id, reservation, meter), name="Claude 轉送結算")
+            elif outcome == "release":
+                spawn(self.ledger.arelease(reservation), name="Claude 轉送撤銷預扣")
+
+    async def _settle(self, job: RelayJob, job_id: str, reservation: Reservation, meter: _Meter) -> None:
+        try:
+            settled = await self.ledger.asettle(reservation, meter.parts())
+        except LedgerError as exc:
+            logger.error("Claude 轉送：結算寫不進去 job=%s：%s", job_id, exc)
+            owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳結算寫不進去（Hermes 那件工作的花費沒記到）：{exc}")
+            return
+        job.spent_usd += settled.cost_usd
+        job.notices.extend(settled.notices)
+        logger.info("llm_usage feature=hermes-claude job=%s model=%s usd=%.4f transformations=%d",
+                    job_id, meter.model, settled.cost_usd, meter.transformations)

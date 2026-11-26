@@ -7,6 +7,9 @@
 規則：
 - 金鑰由環境變數 `HERMES_API_KEY` 給；compose 從 `.env` 帶進 bot，也以 `API_SERVER_KEY` 帶進 hermes 容器，兩個方向同一把。
 - 沒設金鑰就不開模型端點。和通知密鑰「沒設就放行」不同：模型端點會占用顯示卡，不能沒驗證就開。
+- Claude 轉送端點（Hermes 經它打 Claude）另用一把 `HERMES_RELAY_KEY`，沒設就不開。不和 `HERMES_API_KEY` 共用：那把已經同時
+  用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
+  當成 OAuth、改寫請求。
 
 例外與決策：等鎖上限、本文大小、輸出長度上限是參數不是開關，所以放這裡而不是 `settings/switches.json`。
 """
@@ -27,5 +30,13 @@ class HermesSettings(BaseSettings):
     #: 租約比 LLM 逾時再多幾秒：第一塊要等 prompt 讀完才來，64k 冷讀約 200 秒，所以 LLM_TIMEOUT 本身要比冷讀長
     #: （.env.template 用 300）；載入完成會續一次租，之後每一塊續一次
     proxy_lease_extra_seconds: float = 30.0
+    #: Claude 轉送端點的金鑰（Hermes 放在 x-api-key）；空字串＝不開轉送端點
+    relay_key: str = ""
+    #: 轉送給哪裡（Anthropic 官方 API）
+    relay_upstream: str = "https://api.anthropic.com"
+    #: 等上游下一塊資料最多幾秒：Opus 長時間思考時中間沒有輸出，不設總時長上限，只看多久沒動靜
+    relay_read_timeout_seconds: float = 300.0
+    #: Hermes 帶工作編號的標頭（config.yaml 的 `session_affinity_header` 要設成同一個名字）
+    relay_job_header: str = "X-Bot-Job"
 
     model_config = SettingsConfigDict(env_prefix="HERMES_", extra="ignore", frozen=True)

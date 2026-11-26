@@ -98,7 +98,8 @@ services:
         condition: service_healthy
 
   # Hermes agent（官方映像）：bot 的附屬服務，不登入 Discord，只由 bot 經 API server（:8642）呼叫。
-  # 用模型走 bot 的 http://discord-bot:5000/v1（排同一把 GPU 鎖、過模型白名單），查情報走 search-mcp 的 MCP。
+  # 用本地模型走 bot 的 http://discord-bot:5000/v1（排同一把 GPU 鎖、過模型白名單）；打 Claude 走 bot 的 /sponsor、/nightly
+  # 轉送（Claude 金鑰、額度、記帳都在 bot，Hermes 只拿 HERMES_RELAY_KEY）；查情報走 search-mcp 的 MCP。
   # 掛 profile：設定目錄還沒準備好之前，整批 up 不會帶起它。首次設定：docker compose run --rm --no-deps -it hermes setup
   hermes:
     image: nousresearch/hermes-agent:stable

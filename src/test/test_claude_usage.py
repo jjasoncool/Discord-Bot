@@ -1,6 +1,7 @@
 """Claude 的用量帳與額度（`services/claude_usage.py`）。
 
 守的底線：
+  - API 的 usage 轉成一段用量：快取寫入有分 5 分鐘、1 小時就照分，沒分全算 5 分鐘；網搜次數；缺的欄位當 0
   - 計價照每段實際跑的模型（官方換手時一次呼叫有好幾段）：輸入、快取讀、快取寫（5 分鐘、1 小時）、輸出各照各的價，
     網搜每次 0.01 美元；價目表沒有那顆模型就丟錯，不當成 0。預扣的估計輸入照沒有快取算、輸出照上限算
   - 一期從結算日 00:00 起算：結算日還沒到算上一期；小月沒有那一天用月底；跨年接得上；結算日沒設或寫錯當成 1 號；
@@ -142,6 +143,15 @@ class CostTests(unittest.TestCase):
                               cache_write_1h_tokens=1_000_000, output_tokens=1_000_000, web_searches=2),
                  cu.UsagePart("m-b", output_tokens=500_000)]
         self.assertAlmostEqual(cu.cost_usd(parts, PRICES), 2 + 0.1 + 2.5 + 4 + 10 + 0.02 + 10)
+
+    def test_usage_from_the_api_becomes_a_part(self):
+        split = cu.part_from_usage("m-a", {"input_tokens": 10, "cache_read_input_tokens": 20, "output_tokens": 5,
+                                           "cache_creation_input_tokens": 30,
+                                           "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20},
+                                           "server_tool_use": {"web_search_requests": 2}})
+        self.assertEqual(split, cu.UsagePart("m-a", 10, 20, 10, 20, 5, 2))
+        unsplit = cu.part_from_usage("m-a", {"cache_creation_input_tokens": 30, "output_tokens": None})
+        self.assertEqual(unsplit, cu.UsagePart("m-a", cache_write_5m_tokens=30), "沒分就全算 5 分鐘；缺的、不是數字的當 0")
 
     def test_a_model_missing_from_the_price_list_is_an_error_not_free(self):
         with self.assertRaises(cu.UnknownModelPrice):

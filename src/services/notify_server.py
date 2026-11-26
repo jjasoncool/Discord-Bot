@@ -22,7 +22,7 @@ from typing import Callable, Coroutine, Dict, Optional
 from utils.logger_config import get_article_monitor_logger
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
-from services.llm_proxy import LlmProxy
+from services.llm_proxy import ClaudeRelay, LlmProxy
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.notify_settings import NotifyServerSettings
 
@@ -103,6 +103,10 @@ class NotifyServer:
         self.model_endpoint_enabled = bool(self.hermes_settings.api_key)
         if self.model_endpoint_enabled:
             LlmProxy(self.hermes_settings).add_routes(self._app)
+        # Claude 轉送端點另一把金鑰，沒設就不掛：Hermes 打 Claude 只能經這裡
+        self.claude_relay_enabled = bool(self.hermes_settings.relay_key)
+        if self.claude_relay_enabled:
+            ClaudeRelay(self.hermes_settings).add_routes(self._app)
 
     async def start(self, port: int = NOTIFY_SERVER_PORT) -> None:
         """啟動 HTTP 伺服器。"""
