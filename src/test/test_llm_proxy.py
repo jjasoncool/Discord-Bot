@@ -467,6 +467,13 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.object(llm_proxy.owner_alerts, "emit", lambda *args, **kwargs: self.alerts.append(args))
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.switch = SimpleNamespace(claude_mode="on")
+        self.outcomes = []
+        for name, value in (("switches", SimpleNamespace(current=lambda: self.switch)),
+                            ("note_claude_outcome", lambda kind=None, **kw: self.outcomes.append(kind))):
+            patcher = mock.patch.object(llm_proxy, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=str(self.upstream_client.make_url("")).rstrip("/"))
         self.relay = llm_proxy.ClaudeRelay(settings, jobs=self.jobs, ledger=self.ledger, prices=lambda: PRICES,
                                            claude_settings=ClaudeSettings(sponsor_api_key="real-sponsor-key",
@@ -505,6 +512,13 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual(response.status, 403)
         self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "unattributed")] * 2)
         self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []), "不扣任何人的額度、不送出")
+
+    async def test_nothing_goes_out_while_the_master_switch_is_off(self):
+        self.switch.claude_mode = "off"
+        response = await self.post()
+        self.assertEqual(403, response.status)
+        self.assertEqual("false", response.headers.get("x-should-retry"), "排著、跑著的 Hermes 工作也停下")
+        self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []))
 
     async def test_a_just_finished_job_is_refused_without_a_settings_alert(self):
         self.jobs.unregister(JOB)
@@ -577,6 +591,8 @@ class RelayForwardingTests(RelayTestBase):
                                                         cache_write_5m_tokens=0, cache_write_1h_tokens=300, output_tokens=200)])
         await asyncio.sleep(0)
         self.assertAlmostEqual(self.job.spent_usd, claude_usage.cost_usd(parts, PRICES))
+        self.assertEqual(reservation.estimate_usd, self.job.last_estimate_usd, "記下這次的估計，收尾要提早一次的量")
+        self.assertEqual([None], self.outcomes, "成功也記進 Claude 的狀態")
         self.assertEqual([n.scope for n in self.job.notices], ["user:7"], "提醒交給送工作的那邊轉告")
 
     async def test_a_settlement_that_cannot_be_written_still_counts_as_done(self):
@@ -631,6 +647,7 @@ class RelayForwardingTests(RelayTestBase):
         self.assertEqual((len(self.ledger.released), self.ledger.settled), (1, []))
         await asyncio.sleep(0)
         self.assertEqual(0, self.job.settling, "撤銷預扣完也算送完")
+        self.assertEqual(["relay_529"], self.outcomes, "上游 5xx 記成 Claude 連不上（交辦研究看它決定收不收單）")
 
     async def test_a_client_that_hangs_up_mid_stream_is_still_billed(self):
         self.upstream.hold_after = 1

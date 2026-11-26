@@ -57,7 +57,8 @@ from llm.client.backend_admin import admin_for
 from services.claude_usage import (
     SPONSOR, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, get_ledger, part_from_usage,
 )
-from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage
+from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage, note_claude_outcome
+from sys_settings import switches
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
 from utils import owner_alerts
@@ -268,6 +269,8 @@ class RelayJob:
     notices: list[Notice] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
     settling: int = 0
+    #: 最近一次請求的預扣估計：收尾要提早一次請求的量（下一次多半差不多大），不然收尾那一輪會被預算擋下
+    last_estimate_usd: float = 0.0
     warned_missing_thinking: bool = False
 
 
@@ -475,6 +478,9 @@ class ClaudeRelay:
         api_key = self._workspace_key(workspace)
         if not api_key:
             return _anthropic_error(403, "permission_error", f"{workspace} 工作區沒有設 Claude 金鑰", retry=False)
+        if switches.current().claude_mode != "on":
+            # 總開關關著：所有送 Claude 的請求都擋（排著、跑著的 Hermes 工作也一樣停下）
+            return _anthropic_error(403, "permission_error", "線上模型暫停中", retry=False)
         job_id = request.headers.get(self.settings.relay_job_header, "")
         job = self.jobs.get(job_id)
         if job is None and self.jobs.recently_finished(job_id):
@@ -513,6 +519,7 @@ class ClaudeRelay:
                               severity="warning")
 
         estimate = round(len(raw) / _BYTES_PER_TOKEN * price.input / 1_000_000, 6)
+        job.last_estimate_usd = estimate
         if job.spent_usd + estimate > job.budget_usd:
             return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")
         try:
@@ -555,7 +562,10 @@ class ClaudeRelay:
                     outcome = "release"
                     data = await upstream.read()
                     logger.warning("Claude 轉送：上游回 %s job=%s：%s", upstream.status, job_id, data[:300])
+                    if upstream.status >= 500:
+                        note_claude_outcome(f"relay_{upstream.status}")
                     return web.Response(status=upstream.status, body=data, headers=passed)
+                note_claude_outcome()
                 if not body.get("stream"):
                     data = await upstream.read()
                     try:
@@ -578,6 +588,7 @@ class ClaudeRelay:
                 logger.warning("Claude 轉送：串流中斷，照已經收到的用量記帳 job=%s：%s", job_id, exc)
                 return web.Response(status=502)
             outcome = "release"
+            note_claude_outcome("relay_connection")
             logger.warning("Claude 轉送：連不上上游 job=%s：%s", job_id, exc)
             return _anthropic_error(502, "api_error", f"連不上 Claude：{type(exc).__name__}", retry=True)
         finally:

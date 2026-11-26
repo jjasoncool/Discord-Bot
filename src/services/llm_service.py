@@ -22,6 +22,8 @@
 - `claude_web_search(query, charge=, kind=)`／`claude_web_fallback(charge)`（包成網搜工具要的 `fallback`）：SearXNG 壞掉時用 Claude 搜一次（開關 `claude_web_fallback_mode`、每天上限、
   次數從用量帳讀），回和 SearXNG 同樣形狀的結果；網搜工具與 /askai 關鍵字搜尋把它當 `fallback` 交進去。要知道這次花了多少、
   跨過哪些門檻（算進 Hermes 那件工作）就自己建 `web_search_call(charge)` 交進去（`call=`），用完讀它。
+- `note_claude_outcome(error_kind=)`：別的出口（轉送端點）打 Claude 的結果記進同一份狀態；`claude_unreachable()`：最近一次是失敗、
+  而且就在十分鐘內（交辦研究看這個決定收不收單）。
 - `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
   （不花錢）看金鑰與網路通不通。
 
@@ -184,6 +186,21 @@ _claude_disabled = False
 _claude_client: Optional[ClaudeClient] = None
 #: 上次成功、上次 API 錯誤（種類、時間）：狀態面板讀
 _claude_last: dict[str, Any] = {}
+
+
+def note_claude_outcome(error_kind: Optional[str] = None, *, alert: bool = False) -> None:
+    """別的出口（轉送給 Hermes 的端點）打 Claude 的結果也記進狀態：成功記時間，失敗記種類與時間（狀態面板、交辦研究
+    「線上模型連不上就不收單」都讀這份）。"""
+    if error_kind is None:
+        _claude_last["ok_at"] = time.time()
+    else:
+        _claude_last.update(error_kind=error_kind, error_at=time.time(), alert=alert)
+
+
+def claude_unreachable(window_seconds: float = 600) -> bool:
+    """最近一次打 Claude 是失敗的，而且就在 `window_seconds` 內（之後有成功就不算）。"""
+    error_at = _claude_last.get("error_at", 0)
+    return error_at > _claude_last.get("ok_at", 0) and time.time() - error_at < window_seconds
 
 
 def claude_status() -> dict[str, Any]:
