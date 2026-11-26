@@ -6,7 +6,8 @@
 
 介面：
 - `ClaudeClient(keys=, factory=)`：`create(workspace=, model=, system=, messages=, tools=, max_tokens=, effort=, ...)`
-  → `ClaudeReply`；錯誤一律換成 `ClaudeCallError`。`keys` 是工作區（`sponsor`／`nightly`）→ 金鑰。
+  → `ClaudeReply`；`list_models(workspace)` 列得到的模型（不花錢，狀態面板重測用）。錯誤一律換成 `ClaudeCallError`。
+  `keys` 是工作區（`sponsor`／`nightly`）→ 金鑰。
 - `to_claude_messages(messages)`：bot 內部的 OpenAI 格式 messages → （system 區塊, Claude 的 messages）。
 - `to_claude_tools(tools)`：OpenAI 格式的工具宣告 → Claude 的。
 - `from_claude_message(message)`：Claude 的回應（dict）→ `ClaudeReply`：文字、OpenAI 格式的工具呼叫、要原樣送回的區塊。
@@ -288,6 +289,15 @@ class ClaudeClient:
         if workspace not in self._sdk:
             self._sdk[workspace] = self._factory(key, timeout=self._timeout, max_retries=self._max_retries)
         return self._sdk[workspace]
+
+    async def list_models(self, workspace: str) -> list[str]:
+        """這把金鑰看得到的模型 id（模型清單端點不收費）。"""
+        client = self._client(workspace)
+        try:
+            page = await client.models.list(limit=100)
+        except Exception as exc:   # 邊界：套件丟的錯一律換成 ClaudeCallError
+            raise classify_error(exc) from exc
+        return [str(model.id) for model in page.data]
 
     async def create(self, *, workspace: str, model: str, system: Sequence[Mapping[str, Any]],
                      messages: Sequence[Mapping[str, Any]], max_tokens: int, effort: str,

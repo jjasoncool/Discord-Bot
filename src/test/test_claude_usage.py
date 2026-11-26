@@ -281,6 +281,14 @@ class LedgerTests(unittest.TestCase):
         self.ledger.reserve(self.a, 0.05)
         self.assertEqual(self.ledger.web_searches_today(), 2)
 
+    def test_settling_and_the_summary_remember_the_latest_usage_per_scope(self):
+        self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=30_000)])
+        self.assertEqual(self.ledger.last_used["user:111"], (0.3, 1.0))
+        self.assertEqual(self.ledger.last_used["pool"], (0.3, 1.5))
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "nightly"), 0.2)
+        self.ledger.summary()
+        self.assertEqual(self.ledger.last_used["nightly"], (0.2, 0.5))
+
     def test_the_summary_totals_workspaces_features_and_top_sponsors(self):
         b = cu.Charge(cu.SPONSOR, "askai_premium", user_id="222")
         self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=30_000, web_searches=1)])

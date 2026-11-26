@@ -19,6 +19,8 @@
   模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`，
   呼叫端照它決定要不要改用本地模型。
+- `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
+  （不花錢）看金鑰與網路通不通。
 
 規則：
 - 對話請求一律拿 GPU 閘門（`stream_exclusive`）才送，確認載入（推載入選項）也在閘門裡；閘門不可重入，拿著閘門時不可再叫
@@ -174,6 +176,32 @@ _CLAUDE_IMAGE_TOKENS = 4800
 #: 結算寫不進去之後停用 Claude（到重啟為止）
 _claude_disabled = False
 _claude_client: Optional[ClaudeClient] = None
+#: 上次成功、上次 API 錯誤（種類、時間）：狀態面板讀
+_claude_last: dict[str, Any] = {}
+
+
+def claude_status() -> dict[str, Any]:
+    """狀態面板讀的現況：`keys`（哪幾個工作區有金鑰）、`disabled`、`ok_at`、`error_kind`、`error_at`、`alert`（那個錯要不要人處理）。"""
+    client = _get_claude_client()
+    return {"keys": [ws for ws in ("sponsor", "nightly") if client.has_key(ws)], "disabled": _claude_disabled,
+            **_claude_last}
+
+
+async def claude_probe() -> tuple[bool, str]:
+    """每個有金鑰的工作區列一次模型（不花錢）：回（都通, 一行說明）。"""
+    client = _get_claude_client()
+    notes, ok = [], True
+    for workspace in ("sponsor", "nightly"):
+        if not client.has_key(workspace):
+            continue
+        try:
+            names = await client.list_models(workspace)
+        except ClaudeCallError as exc:
+            ok = False
+            notes.append(f"{workspace} 不通（{exc.kind}，HTTP {exc.status}）")
+        else:
+            notes.append(f"{workspace} 通（看得到 {len(names)} 顆模型）")
+    return ok, "；".join(notes) or "沒有設金鑰"
 
 
 def _get_claude_client() -> ClaudeClient:
@@ -1167,6 +1195,7 @@ class LLMService:
                 await ledger.arelease(reservation)
             except LedgerError as release_exc:
                 logger.warning("Claude 撤銷預扣失敗 trace=%s：%s", trace_label, release_exc)
+            _claude_last.update(error_kind=exc.kind, error_at=time.time(), alert=exc.alert_owner)
             if exc.alert_owner:
                 owner_alerts.emit("claude_api", exc.kind, f"Claude API 回錯（{exc.kind}，HTTP {exc.status}）：{exc}")
             logger.warning("Claude 請求失敗 trace=%s kind=%s status=%s request_id=%s",
@@ -1178,6 +1207,7 @@ class LLMService:
             _claude_disabled = True
             owner_alerts.emit("claude_ledger", "llm_service", f"Claude 用量帳結算寫不進去，先停用 Claude 到重啟：{exc}")
             settled = None
+        _claude_last["ok_at"] = time.time()
         if settled is not None:
             call.spent_usd += settled.cost_usd
             call.notices.extend(settled.notices)

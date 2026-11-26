@@ -269,6 +269,29 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(ctx.exception.__cause__, FakeStatusError)
 
 
+class ListModelsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_models_are_listed_and_errors_classified(self):
+        class Page:
+            data = [mock.Mock(id="claude-a"), mock.Mock(id="claude-b")]
+
+        class Models:
+            def __init__(self, error=None):
+                self.error = error
+
+            async def list(self, *, limit):
+                if self.error:
+                    raise self.error
+                return Page()
+
+        client = ac.ClaudeClient(keys={"sponsor": "k"}, factory=lambda key, **kw: mock.Mock(models=Models()))
+        self.assertEqual(await client.list_models("sponsor"), ["claude-a", "claude-b"])
+        broken = ac.ClaudeClient(keys={"sponsor": "k"},
+                                 factory=lambda key, **kw: mock.Mock(models=Models(FakeStatusError(401, "bad"))))
+        with self.assertRaises(ac.ClaudeCallError) as ctx:
+            await broken.list_models("sponsor")
+        self.assertEqual(ctx.exception.kind, "auth")
+
+
 class WarmImportTests(unittest.TestCase):
     def test_reports_whether_the_package_is_there(self):
         with mock.patch.object(ac.importlib, "import_module", side_effect=ImportError):
@@ -416,6 +439,28 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
             await self.send()
         self.assertEqual((ctx.exception.kind, ctx.exception.detail), ("claude_refusal", "general_harms"))
         self.assertEqual(len(self.ledger.settled), 1)
+
+    async def test_the_status_remembers_the_last_success_and_api_error(self):
+        with mock.patch.object(self.ls, "_claude_last", {}):
+            await self.send()
+            self.assertIn("ok_at", self.ls._claude_last)
+            self.error = ac.ClaudeCallError("overloaded", "busy", status=529)
+            with self.assertLogs(self.ls.logger, "WARNING"), self.assertRaises(self.ls.ClaudeUnavailable):
+                await self.send()
+            self.assertEqual((self.ls._claude_last["error_kind"], self.ls._claude_last["alert"]), ("overloaded", False))
+
+    async def test_the_probe_lists_models_for_each_workspace_with_a_key(self):
+        class Probe:
+            def has_key(self, workspace):
+                return workspace == "sponsor"
+
+            async def list_models(self, workspace):
+                return ["claude-x", "claude-y"]
+
+        with mock.patch.object(self.ls, "_get_claude_client", lambda: Probe()):
+            ok, text = await self.ls.claude_probe()
+            self.assertEqual((ok, text), (True, "sponsor 通（看得到 2 顆模型）"))
+            self.assertEqual(self.ls.claude_status()["keys"], ["sponsor"])
 
     async def test_a_ledger_that_cannot_be_written_disables_claude(self):
         self.ledger.settle_error = self.cu.LedgerError("down")

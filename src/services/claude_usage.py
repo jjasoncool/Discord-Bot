@@ -21,6 +21,7 @@
   - `spent(workspace, user_id=)`：本期已用多少（含還沒結算的預扣）；`period()`：本期起訖。
   - `web_searches_today()`：今天（本機時區）Claude 網搜用了幾次；重啟後補回每天的計數用。
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數（主控台）。
+  - `last_used`：最近一次結算或總覽算到的各對象（`pool`、`nightly`、`user:<id>`）→（已用, 上限），狀態面板不必查資料庫。
   - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`、`asummary`：同上，丟到這裡自己的單一執行緒跑。
 - `get_ledger()`：bot 共用的那一本帳。
 - `billing_day()`／`set_billing_day(day)`：結算日（1～31）讀寫。
@@ -340,6 +341,7 @@ class ClaudeLedger:
         self._now = now or (lambda: datetime.now(APP_TZ))
         self._ready = False
         self._lock = threading.Lock()
+        self.last_used: dict[str, tuple[float, float]] = {}
 
     def _cursor(self, *, commit: bool = False):
         return (self._db or _default_db()).pgvector_cursor(commit=commit)
@@ -406,6 +408,7 @@ class ClaudeLedger:
             notices = []
             for scope, limit, user_id in self._limits(charge):
                 used = self._sum(cur, charge.workspace, reservation.period_start, reservation.period_end, user_id)
+                self.last_used[scope] = (used, limit)
                 for ratio in self.settings.notice_ratios:
                     if used < ratio * limit:
                         continue
@@ -449,6 +452,8 @@ class ClaudeLedger:
         totals = {SPONSOR: 0.0, NIGHTLY: 0.0}
         for workspace, _feature, usd in by_feature:
             totals[workspace] = totals.get(workspace, 0.0) + usd
+        self.last_used["pool"] = (totals[SPONSOR], self.settings.sponsor_pool_usd)
+        self.last_used["nightly"] = (totals[NIGHTLY], self.settings.nightly_usd)
         return Summary(period_start=start, period_end=end, workspace_usd=totals, by_feature=by_feature,
                        top_users=top_users, web_searches_today=searches)
 

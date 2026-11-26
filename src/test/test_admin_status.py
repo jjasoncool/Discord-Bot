@@ -8,6 +8,8 @@
   不另發訊息
 - 面板整體顏色跟最壞的那項走；標題下寫幾項要處理、幾項觀察、幾項正常
 - 全部重測：每一項各重測一次（模型後端排最後）、結果寫在面板最上面、整個面板重畫；一項出錯不中斷
+- Claude API：沒金鑰＝綠（不用 Claude）、停用中＝紅、上次失敗比上次成功晚＝要人處理的紅、其他黃；重測列模型不花錢。
+  Claude 預算：讀最近一次算到的已用（不查資料庫），用到 8 成黃、用完紅；重測查一次總覽
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
   顯示卡閘門等滿 15 分鐘硬闖中＝紅、別的行程拿著＝黃、bot 自己用＝綠；資料庫原始備份連續失敗 3 次＝紅；
   Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃
@@ -593,6 +595,68 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_image_read_mode="on")):
                 self.assertTrue((await admin_status.image_read_retest(self.bot, "store")).ok)
             self.assertEqual(checks, [1])
+
+class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.state = {"keys": ["sponsor"], "disabled": False}
+        for patcher in (mock.patch.object(admin_status.llm_service, "claude_status", lambda: dict(self.state)),
+                        mock.patch.object(admin_status.switches, "current", lambda: SimpleNamespace(claude_mode="on")),
+                        mock.patch.dict(admin_status._LAST_PROBE, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_api_levels(self):
+        now = time.time()
+        self.state["keys"] = []
+        self.assertEqual(admin_status.claude_api_status(None).level, "ok")
+        self.state.update(keys=["sponsor"], disabled=True)
+        self.assertEqual(admin_status.claude_api_status(None).level, "alert")
+        self.state.update(disabled=False, ok_at=now - 60, error_kind="credit", error_at=now - 10, alert=True)
+        status = admin_status.claude_api_status(None)
+        self.assertEqual(status.level, "alert")
+        self.assertIn("credit", status.text)
+        self.state.update(alert=False)
+        self.assertEqual(admin_status.claude_api_status(None).level, "watch")
+        self.state.update(ok_at=now)
+        self.assertEqual(admin_status.claude_api_status(None).level, "ok", "失敗之後又成功過就是綠")
+
+    async def test_api_retest_lists_models(self):
+        async def probe():
+            return False, "sponsor 不通（auth，HTTP 401）"
+
+        with mock.patch.object(admin_status.llm_service, "claude_probe", probe):
+            result = await admin_status.claude_api_retest(None, "")
+        self.assertFalse(result.ok)
+        self.assertIn("auth", result.text)
+
+    def test_budget_levels_read_the_cached_usage(self):
+        ledger = SimpleNamespace(last_used={})
+        with mock.patch.object(admin_status.claude_usage, "get_ledger", lambda: ledger):
+            self.assertIn("還沒算過", admin_status.claude_budget_status(None).text)
+            ledger.last_used = {"pool": (50.0, 100.0), "nightly": (10.0, 50.0), "user:7": (10.0, 10.0)}
+            self.assertEqual(admin_status.claude_budget_status(None).level, "ok", "個人用完不算整體預算")
+            ledger.last_used["pool"] = (85.0, 100.0)
+            self.assertEqual(admin_status.claude_budget_status(None).level, "watch")
+            ledger.last_used["nightly"] = (50.0, 50.0)
+            status = admin_status.claude_budget_status(None)
+            self.assertEqual(status.level, "alert")
+            self.assertIn("乾爹池 $85.00／$100", status.text)
+
+    async def test_budget_retest_reads_the_summary(self):
+        from datetime import datetime
+
+        ledger = SimpleNamespace(last_used={})
+
+        async def asummary():
+            ledger.last_used.update(pool=(20.0, 100.0), nightly=(1.0, 50.0))
+            return SimpleNamespace(period_start=datetime(2026, 11, 15))
+
+        ledger.asummary = asummary
+        with mock.patch.object(admin_status.claude_usage, "get_ledger", lambda: ledger):
+            result = await admin_status.claude_budget_retest(None, "")
+        self.assertTrue(result.ok)
+        self.assertIn("11/15", result.text)
+
 
 if __name__ == "__main__":
     unittest.main()

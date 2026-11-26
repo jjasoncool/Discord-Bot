@@ -10,7 +10,7 @@
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的九項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的十一項（模型後端由 owner_alert_commands 自己登記）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
 - `PanelRetestButton`／`StatusButton`：DynamicItem，custom_id `owner:panel:<expanded>:<kind>:<key>`、`owner:status:<action>[1][:<page>]`
@@ -50,7 +50,7 @@ from llm.retrievers.intel import prepare_intel_session
 from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
-from services import notify_server
+from services import claude_usage, llm_service, notify_server
 from services.events import event_scheduler
 from services.relay.base_monitor import SCRAPER_API_URL
 from services.relay.telegram_filter import other_games_problem
@@ -77,7 +77,7 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
-              "intel", image_reader.ALERT_KIND, "settings")
+              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "settings")
 _ICON = {"alert": "🔴", "watch": "🟡", "ok": "🟢"}
 _LEVEL_WORD = {"alert": "要處理", "watch": "觀察", "ok": "正常"}
 #: 爬蟲各來源多久沒推送算有事（秒）：公告每 15 分鐘推一次（0 筆也推），其他每小時
@@ -480,6 +480,65 @@ async def image_read_retest(bot, key: str) -> RetestResult:
         return RetestResult(False, f"{type(exc).__name__}: {exc}"[:160])
 
 
+# ---------- Claude API、Claude 預算 ----------
+
+def claude_api_status(bot) -> Status:
+    """金鑰、總開關、停用中、上次成功與上次錯誤；不打網路（重測才列一次模型，不花錢）。"""
+    state = llm_service.claude_status()
+    mode = switches.current().claude_mode
+    if not state["keys"]:
+        return Status("ok", f"沒設金鑰：不用 Claude（總開關 {mode}）")
+    if state["disabled"]:
+        return Status("alert", "用量帳寫不進去，Claude 停用到重啟（看資料庫那一項）")
+    keys = "、".join(state["keys"])
+    if state.get("error_kind") and state.get("error_at", 0) > state.get("ok_at", 0):
+        level = "alert" if state.get("alert") else "watch"
+        text = f"上次請求失敗（{state['error_kind']}，{_ago(time.time() - state['error_at'])}）"
+    elif state.get("ok_at"):
+        level, text = "ok", f"上次請求成功 {_ago(time.time() - state['ok_at'])}"
+    else:
+        level, text = "ok", "啟動後還沒有請求"
+    return Status(level, f"{text}；金鑰：{keys}；總開關 {mode}。{probe_note('claude_api')}"[:700])
+
+
+async def claude_api_retest(bot, key: str) -> RetestResult:
+    ok, text = await llm_service.claude_probe()
+    status = _remember("claude_api", Status("ok" if ok else "alert", text))
+    return RetestResult(ok, status.text)
+
+
+def _budget_line(used_limits: dict[str, tuple[float, float]]) -> tuple[str, str]:
+    level, parts = "ok", []
+    for scope, label in (("pool", "乾爹池"), ("nightly", "夜間")):
+        if scope not in used_limits:
+            continue
+        used, limit = used_limits[scope]
+        ratio = used / limit if limit else 0.0
+        if ratio >= 1.0:
+            level = "alert"
+        elif ratio >= 0.8 and level == "ok":
+            level = "watch"
+        parts.append(f"{label} ${used:.2f}／${limit:.0f}")
+    return level, "；".join(parts)
+
+
+def claude_budget_status(bot) -> Status:
+    """最近一次結算或重測算到的乾爹池與夜間已用（不查資料庫）：用到 8 成黃、用完紅。"""
+    level, line = _budget_line(claude_usage.get_ledger().last_used)
+    return Status(level, (line or "啟動後還沒算過（按重測查一次）") + "。" + probe_note("claude_budget"))
+
+
+async def claude_budget_retest(bot, key: str) -> RetestResult:
+    try:
+        summary = await claude_usage.get_ledger().asummary()
+    except claude_usage.LedgerError as exc:
+        status = _remember("claude_budget", Status("alert", f"用量帳讀不到：{exc}"))
+        return RetestResult(False, status.text)
+    level, line = _budget_line(claude_usage.get_ledger().last_used)
+    status = _remember("claude_budget", Status(level, f"這期從 {summary.period_start:%m/%d} 起：{line}"))
+    return RetestResult(level != "alert", status.text)
+
+
 # ---------- ⑩ 設定 ----------
 
 async def settings_status(bot) -> Status:
@@ -560,6 +619,9 @@ def register_kinds(bot) -> None:
     owner_alerts.register("intel", title="情報搜尋（search-mcp）", status=bind(intel_status), retest=bind_retest(intel_retest))
     owner_alerts.register(image_reader.ALERT_KIND, title="讀圖（讀字模型）", status=bind(image_read_status),
                           retest=bind_retest(image_read_retest))
+    owner_alerts.register("claude_api", title="Claude API", status=bind(claude_api_status), retest=bind_retest(claude_api_retest))
+    owner_alerts.register("claude_budget", title="Claude 預算", status=bind(claude_budget_status),
+                          retest=bind_retest(claude_budget_retest))
     owner_alerts.register("settings", title="設定", status=bind(settings_status), retest=bind_retest(settings_retest))
 
 
