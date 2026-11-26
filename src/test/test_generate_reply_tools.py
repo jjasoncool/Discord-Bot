@@ -613,15 +613,16 @@ class ClaudeToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.svc.chat_raw.assert_not_awaited()
 
     async def test_refusal_and_quota_have_their_own_lines(self):
-        for kind in ("claude_refusal", "claude_quota", "claude_off"):
+        for kind, detail in (("claude_refusal", "general_harms"), ("claude_quota", "user"), ("claude_off", None)):
             with self.subTest(kind=kind):
                 async def chat_with_tools(**kwargs):
-                    raise ClaudeUnavailable("x", kind=kind)
+                    raise ClaudeUnavailable("x", kind=kind, detail=detail)
 
                 self.svc.chat_with_tools = chat_with_tools
                 with self.assertLogs("services.llm_service", "WARNING"):
                     result = await self.ask(FakeRunner())
                 self.assertEqual(result.error_kind, kind)
+                self.assertEqual(result.error_detail, detail, "細節交給呼叫端（額度是個人還是總池）")
                 self.assertEqual(result.reply, CLAUDE_REPLIES.get(kind, "⚠️ Claude 暫時用不了，請稍後再試。"))
 
 

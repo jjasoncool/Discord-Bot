@@ -24,6 +24,7 @@ from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
 from llm.retrievers.images.tools import ImageReadSession
 from llm.storage.image_text_store import ImageTextStore
+from llm.storage.sponsor_store import is_sponsor_thread
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import (
     WebRetrievalOutcome, WebSearchTools, format_web_context_lines, screen_query, search_web, should_search, with_fallback,
@@ -44,11 +45,12 @@ from llm.preprocess.vision_image import (
     is_vision_image,
     remote_image,
 )
-from services.claude_usage import NIGHTLY, Charge
-from services.llm_service import LLMService, claude_web_fallback, model_swap_in_progress
+from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_line, personal_notices
+from services.llm_service import ClaudeCall, LLMService, claude_call, claude_web_fallback, model_swap_in_progress
 from sys_settings import switches
 from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
+    is_claude_model,
 )
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import persona_system, today_label
@@ -57,7 +59,7 @@ from utils import hot_files, owner_alerts
 from utils.chinese_text import model_text
 from utils.discord_content import send_model_text
 from utils.dm_notifier import send_dm
-from utils.discord_members import home_guild, require_access, visible_channel_ids
+from utils.discord_members import home_guild, is_sponsor, require_access, visible_channel_ids
 from utils.utils import safe_send_interaction_message
 from utils.background_tasks import supervise
 
@@ -76,12 +78,31 @@ PROMPT_LOG_PATH = Path(ASKAI_SETTINGS.prompt_log_path)
 RESPONSE_LOG_PATH = Path(ASKAI_SETTINGS.response_log_path)
 
 
+#: /askai「高階」可選的線上模型：API 的模型 id →（顯示名稱, 選項上的補充）。Discord 的選項在載入時就要定好
+PREMIUM_MODELS = {
+    "claude-sonnet-5-5": ("Sonnet 5.5", "乾爹專屬"),
+    "claude-opus-5-5": ("Opus 5.5", "乾爹專屬，花費兩倍"),
+}
+PREMIUM_CHOICES = [app_commands.Choice(name=f"{label}（{extra}）", value=model)
+                   for model, (label, extra) in PREMIUM_MODELS.items()]
+#: 選了高階卻改用本地模型回答時，加在回答最後的一句
+PREMIUM_NOT_SPONSOR = "高階是加成伺服器乾爹專屬功能，這次用本地模型回答。"
+PREMIUM_PAUSED = "高階模式暫停中，這次用本地模型回答。"
+PREMIUM_PERSON_QUOTA = "你這期的乾爹額度用完了，這次用本地模型回答。"
+PREMIUM_POOL_QUOTA = "這期乾爹的總額度用完了，這次用本地模型回答。"
+PREMIUM_UNAVAILABLE = "線上模型暫時用不了，這次用本地模型回答。"
+#: 在乾爹串裡用 /askai 的回話：串的內容不能進 /askai 的紀錄
+IN_SPONSOR_THREAD = "這裡是乾爹串，直接在串裡問就好，不用 /askai。"
+
+
 class _AskaiQueueItem(NamedTuple):
     interaction: discord.Interaction
     question: str
     image: discord.Attachment | None
     completion: asyncio.Future
     cancel_event: asyncio.Event
+    model: str | None = None      # 高階：這題用的 Claude 模型；None＝本地模型
+    note: str | None = None       # 加在回答最後的一句（選了高階卻改用本地時）
 
 
 class _AskaiQueue:
@@ -119,6 +140,43 @@ class _AskaiQueue:
 
 
 ASKAI_QUEUE = _AskaiQueue()
+#: 高階的題目另開一條隊：Claude 不用顯示卡，不排在本地題目（可能在等產圖）後面
+ASKAI_PREMIUM_QUEUE = _AskaiQueue()
+
+
+def _premium_model(user, choice: str | None) -> tuple[str | None, str | None]:
+    """/askai 選了高階：回（這題用的 Claude 模型, 改用本地時加在回答最後的一句）。不是乾爹、高階模式或 Claude 總開關關著、
+    選項的模型不在 Claude 清單上，都改用本地模型回答。"""
+    if not choice:
+        return None, None
+    if not is_sponsor(user):
+        return None, PREMIUM_NOT_SPONSOR
+    current = switches.current()
+    if current.askai_premium_mode != "on" or current.claude_mode != "on":
+        return None, PREMIUM_PAUSED
+    if not is_claude_model(choice):
+        logger.warning("/askai 高階的選項 %s 不在 Claude 模型清單上，改用本地模型", choice)
+        return None, PREMIUM_PAUSED
+    return choice, None
+
+
+def _premium_fallback_note(result) -> str | None:
+    """Claude 沒答：要改用本地模型時回加在回答最後的一句；Claude 擋下這題（照它的拒絕）或有答到回 None。"""
+    kind = result.error_kind or ""
+    if not kind.startswith("claude_") or kind == "claude_refusal":
+        return None
+    if kind == "claude_quota":
+        return PREMIUM_PERSON_QUOTA if result.error_detail == "user" else PREMIUM_POOL_QUOTA
+    if kind == "claude_off":
+        return PREMIUM_PAUSED
+    return PREMIUM_UNAVAILABLE
+
+
+def _web_fallback(model: str | None, user_id, trace_id: str):
+    """SearXNG 壞掉時的 Claude 網搜備援算誰的：高階題記在發問的乾爹，本地題記在夜間工作區。"""
+    if is_claude_model(model):
+        return claude_web_fallback(Charge(SPONSOR, "web_fallback", user_id=str(user_id), ref=trace_id))
+    return _LOCAL_WEB_FALLBACK
 
 
 def _format_log_block(*, title: str, body: str) -> str:
@@ -345,6 +403,7 @@ class _AskaiInputs:
     mention_anchors: dict[str, str] = field(default_factory=dict)   # 問題裡被 @ 的人：id → 「名字#尾碼」，送出時換回 @
     chat_search_meta: dict[str, object] | None = None   # 第 2 段填：聊天紀錄搜尋工具查了什麼
     deleted_messages: list[str] | None = None   # 這個頻道最近群友自己刪掉的訊息與前後文（有人問才講）
+    claude: Any = None            # 第 2 段填：送 Claude 時的 `ClaudeCall`（花了多少、新跨過的額度門檻）；本地模型是 None
 
 
 _ASKAI_RERANKER = None
@@ -444,9 +503,9 @@ def _member_name_screen(guild, user_ids):
 _LOCAL_WEB_FALLBACK = claude_web_fallback(Charge(NIGHTLY, "web_fallback", ref="askai"))
 
 
-async def _keyword_web_search(query: str, intent, screen) -> WebRetrievalOutcome:
+async def _keyword_web_search(query: str, intent, screen, fallback=_LOCAL_WEB_FALLBACK) -> WebRetrievalOutcome:
     """關鍵字模式的那一次查詢。送出前跟工具模式一樣檢查群友名字（設定 name_check 決定只記還是擋），結果記在 meta；
-    SearXNG 壞了就改用 Claude 網搜備援（開關 claude_web_fallback_mode）。"""
+    SearXNG 壞了就改用 Claude 網搜備援（開關 claude_web_fallback_mode；`fallback` 決定花費記在誰）。"""
     reason, block = await screen_query(query, screen, WEB_SETTINGS)
     if block:
         return WebRetrievalOutcome(results=[], meta={"name_check": reason, "error": "查詢字有群友的名字或帳號，不上網查"})
@@ -454,17 +513,17 @@ async def _keyword_web_search(query: str, intent, screen) -> WebRetrievalOutcome
     outcome = await search_web(query, settings=WEB_SETTINGS, categories=intent.categories, time_range=intent.time_range,
                                language=intent.language, logger_override=logger)
     note: dict = {}
-    outcome = await with_fallback(outcome, query, "general", _LOCAL_WEB_FALLBACK, note)
+    outcome = await with_fallback(outcome, query, "general", fallback, note)
     outcome.meta.update(note)
     if reason:
         outcome.meta["name_check"] = reason
     return outcome
 
 
-def _start_web_search(resolved_question: str, screen=None):
+def _start_web_search(resolved_question: str, screen=None, fallback=_LOCAL_WEB_FALLBACK):
     """網路搜尋（開關 askai_web_search_mode）：keyword＝關鍵字判斷要不要查、背景先查好塞進 prompt（與 discord / rag
     檢索並行）；tool＝做成工具，由模型和遊戲情報一起決定查哪邊（兩邊不會同時塞資料，見 run_with_intel）；off＝不查。
-    `screen` 是查詢字的名字檢查（`_member_name_screen`），keyword 送出前檢查。
+    `screen` 是查詢字的名字檢查（`_member_name_screen`），keyword 送出前檢查；`fallback` 是 SearXNG 壞掉時的備援。
 
     回傳 (web_mode, intent, run_web, 背景查詢的 task 或 None)。
     """
@@ -475,7 +534,8 @@ def _start_web_search(resolved_question: str, screen=None):
     web_task: asyncio.Task | None = None
     if run_web:
         # 送給 SearXNG 的 query 用 cleaned_query（已剝除贅字／改寫成關鍵字）；引擎、類別、時間範圍照 intent 的路由
-        web_task = asyncio.create_task(_keyword_web_search(intent.cleaned_query or resolved_question, intent, screen))
+        web_task = asyncio.create_task(_keyword_web_search(intent.cleaned_query or resolved_question, intent, screen,
+                                                           fallback))
     return web_mode, intent, run_web, web_task
 
 
@@ -551,14 +611,15 @@ def _split_persona(rag_context: list[dict], asker_uid: str, mentioned_user_ids: 
     return asker_persona_text, target_items, (other_items or None), matched
 
 
-def _mention_hints(unmatched_mention_ids: set[str], guild) -> list[str]:
-    """mention 了但 DB 沒卡：放退場提示，避免 LLM 反問或硬猜（新進群、未填自介、AI 觀察未跑、或已不在群內）。"""
+def _mention_hints(unmatched_mention_ids: set[str], guild, reason: str = "群內尚無此人的 persona 紀錄") -> list[str]:
+    """mention 了但沒有卡可給：放退場提示，避免 LLM 反問或硬猜（新進群、未填自介、AI 觀察未跑、或已不在群內；
+    高階題是不送別人的卡）。"""
     hints: list[str] = []
     for uid in unmatched_mention_ids:
         member = guild.get_member(int(uid)) if guild else None
         label = person_anchor.label(member.display_name if member else "某人", uid)
         hints.append(
-            f"「{label}」— 群內尚無此人的 persona 紀錄；"
+            f"「{label}」— {reason}；"
             f"可從 chat_history 推測，否則請老實說對此人不熟悉"
         )
     return hints
@@ -660,19 +721,23 @@ def _askai_record(inputs: "_AskaiInputs", result, *, intel_meta: dict[str, objec
 
 
 # ── 第 4 段：送出 ───────────────────────────────────────────────────────
-async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", reply: str, image, cancel_view, thinking_msg) -> None:
-    """用 followup 回覆（避免互動超時）：@ 發問者、問題、回答、附圖網址；完成後把取消按鈕改成「已完成」。
+async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", reply: str, image, cancel_view, thinking_msg,
+                     notes: list[str] | None = None) -> None:
+    """用 followup 回覆（避免互動超時）：@ 發問者、問題、回答（高階題標出模型）、附圖網址、`notes`（改用本地的原因、額度
+    門檻，小字）；完成後把取消按鈕改成「已完成」。
 
     准 @ 的人只有發問者和他在問題裡點名的人（原樣貼出的問題、回答裡換回的 <@id> 都會真的通知到）；
     這些人發問者本來就能自己 @，沒有新的被濫用面。模型寫的其他 @ 一律不通知。"""
     anchors = getattr(inputs, "mention_anchors", None) or {}
+    premium = PREMIUM_MODELS.get(inputs.model or "")
     response_lines = [
         f"{interaction.user.mention}",
         f"❓ **問題：** {inputs.question}",
-        f"💬 **回答：** {_anchors_to_mentions(reply, anchors)}",
+        f"💬 **回答{f'（高階 {premium[0]}）' if premium else ''}：** {_anchors_to_mentions(reply, anchors)}",
     ]
     if image and image.url:
         response_lines.append(f"🖼️ **圖片：** {image.url}")
+    response_lines.extend(f"-# {note}" for note in notes or [])
     response_text = "\n".join(response_lines)
 
     mention_users = [interaction.user, *(discord.Object(id=int(uid)) for uid in anchors)]
@@ -696,6 +761,7 @@ class LLMCommands(commands.Cog):
         self.bot = bot
         self.llm_service = LLMService()
         self._askai_worker_task: asyncio.Task | None = None
+        self._askai_premium_task: asyncio.Task | None = None
         #: 讀文章裡的圖要用的元件，開關第一次打開時才建
         self._document_images: DocumentImages | None = None
 
@@ -732,40 +798,56 @@ class LLMCommands(commands.Cog):
             return None
 
     def _ensure_askai_worker(self) -> None:
-        """確保處理 AI 請求的背景任務正在運行。"""
+        """確保兩條隊（本地、高階）的背景任務都在跑。"""
         if self._askai_worker_task is None or self._askai_worker_task.done():
-            self._askai_worker_task = supervise(self._askai_worker, name="askai_worker")
+            self._askai_worker_task = supervise(functools.partial(self._askai_worker, ASKAI_QUEUE), name="askai_worker")
+        if self._askai_premium_task is None or self._askai_premium_task.done():
+            self._askai_premium_task = supervise(functools.partial(self._askai_worker, ASKAI_PREMIUM_QUEUE),
+                                                 name="askai_premium_worker")
 
     @app_commands.command(name="askai", description="向 AI 詢問問題")
     @app_commands.describe(
         question="想問 AI 的問題",
         image="可選的圖片（jpg/png/webp/gif；動畫 gif 會挑幾格關鍵畫面）",
+        premium="加成伺服器乾爹專屬：改用線上的高階模型回答，花費記在你的乾爹額度",
     )
+    @app_commands.choices(premium=PREMIUM_CHOICES)
     @app_commands.checks.dynamic_cooldown(askai_cooldown)
     async def askai_cmd(
         self,
         interaction: discord.Interaction,
         question: str,
         image: discord.Attachment | None = None,
+        premium: app_commands.Choice[str] | None = None,
     ):
         """斜線命令：向 AI 詢問問題"""
-        logger.info(f"收到 /askai：user={interaction.user} question={question[:200]}")
+        logger.info(f"收到 /askai：user={interaction.user} premium={premium.value if premium else None} "
+                    f"question={question[:200]}")
 
         if not await require_access(interaction):
+            return
+        # 乾爹串的內容不能進 /askai 的紀錄（本地與高階都擋）
+        if is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)):
+            await safe_send_interaction_message(interaction, IN_SPONSOR_THREAD, ephemeral=True)
             return
 
         self._ensure_askai_worker()
 
+        model, note = _premium_model(interaction.user, premium.value if premium else None)
+        queue = ASKAI_PREMIUM_QUEUE if model else ASKAI_QUEUE
         loop = asyncio.get_running_loop()
         completion = loop.create_future()
         cancel_event = asyncio.Event()
-        queue_item = _AskaiQueueItem(interaction, question, image, completion, cancel_event)
+        queue_item = _AskaiQueueItem(interaction, question, image, completion, cancel_event, model, note)
 
         # 顯示排隊狀態（put 之前，pending 裡的都是排在前面的）
-        pending = ASKAI_QUEUE.pending_summaries()
-        await ASKAI_QUEUE.put(queue_item)
+        pending = queue.pending_summaries()
+        await queue.put(queue_item)
 
-        if imagegen_busy():
+        if model:
+            # 高階不用顯示卡：產圖、換模型都不影響它
+            queue_msg = f"🧾 已加入高階排隊（前面 {len(pending)} 則）" + ("" if pending else "，馬上處理...")
+        elif imagegen_busy():
             # 產圖會獨佔 GPU 數十分鐘，這期間 chat_raw 會卡在閘門上。仍然照常排隊
             # （不丟掉使用者的問題），但要講清楚為什麼慢——差別是使用者看到
             # 「機器人壞了」還是「機器人在忙」。
@@ -782,17 +864,18 @@ class LLMCommands(commands.Cog):
 
         await completion
 
-    async def _askai_worker(self) -> None:
-        """背景任務：依序從佇列中取出請求並處理"""
+    async def _askai_worker(self, queue: _AskaiQueue) -> None:
+        """背景任務：依序從這條隊取出請求並處理（本地、高階各一個）"""
         while True:
-            item = await ASKAI_QUEUE.get()
-            interaction, question, image, completion, cancel_event = item
+            item = await queue.get()
+            completion, cancel_event = item.completion, item.cancel_event
             try:
                 if cancel_event.is_set():
                     if not completion.done():
                         completion.set_result("cancelled")
                     continue
-                await self._handle_askai_request(interaction, question, image, cancel_event)
+                await self._handle_askai_request(item.interaction, item.question, item.image, cancel_event,
+                                                 model=item.model, note=item.note)
                 if not completion.done():
                     if cancel_event.is_set():
                         completion.set_result("cancelled")
@@ -803,9 +886,10 @@ class LLMCommands(commands.Cog):
                 if not completion.done():
                     completion.set_exception(exc)
             finally:
-                # 請求結束時再記一次：大模型 keep_alive 仍熱，背景插話續讓位至 grace 過後
-                note_foreground_activity()
-                ASKAI_QUEUE.task_done()
+                # 請求結束時再記一次：大模型 keep_alive 仍熱，背景插話續讓位至 grace 過後（高階不用顯示卡，不必讓）
+                if item.model is None:
+                    note_foreground_activity()
+                queue.task_done()
 
     async def _handle_askai_request(
         self,
@@ -813,19 +897,25 @@ class LLMCommands(commands.Cog):
         question: str,
         image: discord.Attachment | None,
         cancel_event: asyncio.Event | None = None,
+        *,
+        model: str | None = None,
+        note: str | None = None,
     ):
         """處理一次 /askai（在排隊工作者裡執行）：收集上下文 → 生成 → 記錄 → 送出。
 
         四段各自是一個函式，這裡只排順序；哪一段要改，改那一段就好。取消檢查放在
-        「上下文收集完、叫模型前」與「生成途中」兩處。
+        「上下文收集完、叫模型前」與「生成途中」兩處。`model` 是高階題的 Claude 模型（None＝本地），`note` 是加在回答
+        最後的一句。高階題 Claude 沒答（額度、斷線、總開關關了）就照收好的上下文改用本地模型再答一次；被 Claude 擋下的
+        照它的拒絕回，不改用本地。
         """
         # trace_id 串接所有 askai log（discord_bot.log / askai_prompt.txt /
         # askai_response_history.jsonl / llm_anomaly.log）— 出錯時複製此 ID 即可一次定位
         trace_id = f"ask-{str(interaction.user.id)[-4:]}-{int(time.time() * 1000)}"
         logger.info("askai 開始 trace=%s user_id=%s q=%r", trace_id, interaction.user.id, question[:30])
 
-        # 標記前景（大模型）活動：功能二的背景插話會在此窗口內讓位，避免換模型 ping-pong
-        note_foreground_activity()
+        # 標記前景（大模型）活動：功能二的背景插話會在此窗口內讓位，避免換模型 ping-pong（高階不用顯示卡）
+        if model is None:
+            note_foreground_activity()
 
         cancel_view = _AskaiCancelButton(interaction.user.id, cancel_event) if cancel_event else None
         thinking_msg = await interaction.followup.send(
@@ -835,7 +925,7 @@ class LLMCommands(commands.Cog):
             wait=True,
         )
 
-        inputs = await self._askai_gather(interaction, question, image, trace_id=trace_id)
+        inputs = await self._askai_gather(interaction, question, image, trace_id=trace_id, model=model)
         if inputs is None:
             return  # 圖不合格，已回覆使用者
 
@@ -849,9 +939,26 @@ class LLMCommands(commands.Cog):
         result, intel_meta, web_tools = generated
 
         _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
+        fallback = _premium_fallback_note(result) if inputs.claude is not None else None
+        if fallback:
+            logger.warning("askai 高階沒答 trace=%s kind=%s detail=%s，改用本地模型", trace_id, result.error_kind,
+                           result.error_detail)
+            note = fallback
+            inputs.model = self.llm_service.resolve_request_model()
+            inputs.system_prompt = load_system_prompt(inputs.model)
+            note_foreground_activity()
+            generated = await self._askai_generate(inputs, interaction, cancel_event, thinking_msg)
+            if generated is None:
+                return
+            result, intel_meta, web_tools = generated
+            _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
+
+        notes = [note] if note else []
+        if inputs.claude is not None:
+            notes += [notice_line(n) for n in personal_notices(inputs.claude.notices, interaction.user.id)]
         # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
         reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
-        await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg)
+        await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes)
 
     # ── 第 1 段：收集上下文 ────────────────────────────────────────────────
     async def _askai_gather(
@@ -861,20 +968,26 @@ class LLMCommands(commands.Cog):
         image: discord.Attachment | None,
         *,
         trace_id: str,
+        model: str | None = None,
     ) -> "_AskaiInputs | None":
         """把要給模型的東西收齊：聊天紀錄、人物卡、名字對照、發問者資料、網搜（keyword 模式）、圖。
 
         順序刻意保留：網搜先在背景起跑，和聊天／人物卡檢索並行；人物卡檢索要等聊天紀錄
         回來（參與者名單從那裡來）。圖不合格回 None（已回覆使用者）。
+
+        `model` 是高階題的 Claude 模型。送 Anthropic 的只帶發問者本人的人物卡：別人的卡、名字對照（別人的暱稱）、
+        最近被刪的訊息都不帶（被 @ 的人換成一句「不提供」的提示）。
         """
         # 這一題用哪顆模型只在這裡問一次：設定檔隨時會被改，後面再問一次可能拿到另一顆，
         # 補丁就會接到不是它的模型上
-        model = self.llm_service.resolve_request_model()
+        model = model or self.llm_service.resolve_request_model()
+        online = is_claude_model(model)
         system_prompt = load_system_prompt(model)
         guild = interaction.guild
         resolved_question, mentioned_user_ids, mention_anchors = _resolve_mentions(question, guild)
         web_mode, intent, run_web, web_task = _start_web_search(
-            resolved_question, _member_name_screen(guild, [interaction.user.id, *mentioned_user_ids]))
+            resolved_question, _member_name_screen(guild, [interaction.user.id, *mentioned_user_ids]),
+            _web_fallback(model, interaction.user.id, trace_id))
 
         limits = _context_limits(has_image=image is not None)
         discord_context, bot_history_context, discord_meta = await retrieve_discord_context(
@@ -926,7 +1039,11 @@ class LLMCommands(commands.Cog):
         asker_persona_text, target_items, persona_context, matched_mention_ids = _split_persona(
             rag_context, asker_uid_str, mentioned_user_ids,
         )
-        target_items += _mention_hints(set(mentioned_user_ids or []) - matched_mention_ids, guild)
+        if online:
+            target_items = _mention_hints(set(mentioned_user_ids or []), guild, reason="這裡不提供此人的 persona 紀錄")
+            persona_context = None
+        else:
+            target_items += _mention_hints(set(mentioned_user_ids or []) - matched_mention_ids, guild)
         target_profiles = target_items or None
 
         # 名字對照：發問者、聊天裡的人、被提到的人、有卡的人，誰還有別的叫法
@@ -941,7 +1058,7 @@ class LLMCommands(commands.Cog):
                 *(item.get("person_id") for item in rag_context or []),
             ],
             member_names,
-        ) if guild else []
+        ) if guild and not online else []
         if name_map:
             persona_context = [*(persona_context or []), *name_map]
 
@@ -965,7 +1082,7 @@ class LLMCommands(commands.Cog):
             image_payload = (image_payload or []) + tweet_images + emoji_images
 
         # 這個頻道最近被刪的訊息：問到才帶（看問題裡的字眼），講不講由模型看前後文判斷
-        deleted_messages = await deleted_and_edited.deleted_context(
+        deleted_messages = None if online else await deleted_and_edited.deleted_context(
             guild, interaction.channel, tz=APP_TZ, asked=[question])
 
         image_meta = None
@@ -1002,6 +1119,11 @@ class LLMCommands(commands.Cog):
         target_think = self.llm_service.resolve_request_think()
         inputs.think = target_think
         llm_question = inputs.llm_question
+        # 高階題：花費記在發問的乾爹；思考強度中等；同一題的工具輪重送一樣的前段，最後一則也下快取點
+        inputs.claude = ClaudeCall(
+            charge=Charge(SPONSOR, "askai_premium", user_id=str(interaction.user.id), ref=inputs.trace_id),
+            effort="medium", cache_tail=True,
+        ) if is_claude_model(target_model) else None
 
         # Bot 自身身份：伺服器暱稱優先 → 全域 username → None（僅極端情境）。
         # 帶 #XXXX 錨點，與 <bot_history> 區塊內各行的 name_with_anchor 格式一致，
@@ -1056,7 +1178,8 @@ class LLMCommands(commands.Cog):
                 after_limit_rounds=INTEL_SETTINGS.fetch_rounds_after_limit,
                 # 不給日期的話，問「現在開著哪些卡池」她只能猜現在是哪一版（實測猜成三個版本前）；放 user 段不動快取
                 today=today_label(datetime.now(APP_TZ)),
-                max_tokens=ASKAI_SETTINGS.answer_max_tokens,
+                # Claude 的上限連思考一起算，至少要留 16K（ClaudeCall 的預設）
+                max_tokens=inputs.claude.max_tokens if inputs.claude is not None else ASKAI_SETTINGS.answer_max_tokens,
             )
 
         # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
@@ -1065,7 +1188,7 @@ class LLMCommands(commands.Cog):
             settings=WEB_SETTINGS,
             # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
             screen=_member_name_screen(interaction.guild, [interaction.user.id, *inputs.mention_anchors]),
-            fallback=_LOCAL_WEB_FALLBACK,
+            fallback=_web_fallback(target_model, interaction.user.id, inputs.trace_id),
         ) if web_mode == "tool" else None
         # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
         # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述
@@ -1080,14 +1203,16 @@ class LLMCommands(commands.Cog):
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )
 
-        # 用 asyncio.Task 包裝，取消時可中斷 LLM 的 HTTP 請求；查情報、查網路都在同一個 task 裡，按取消時一起中斷
-        llm_task = asyncio.create_task(run_with_intel(
-            _generate, question=inputs.resolved_question, enabled=intel_mode == "on", meta=intel_meta,
-            settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
-            with_intel=[image_tools] if image_tools is not None else [],
-            after_fetch=image_session.attach if image_session is not None else None,
-            after_fetch_rules=image_session.fetch_rules if image_session is not None else "",
-        ))
+        # 用 asyncio.Task 包裝，取消時可中斷 LLM 的 HTTP 請求；查情報、查網路都在同一個 task 裡，按取消時一起中斷。
+        # 高階題的帳（claude_call）要在建 task 之前設好：task 建立時複製當下的 context
+        with claude_call(inputs.claude) if inputs.claude is not None else contextlib.nullcontext():
+            llm_task = asyncio.create_task(run_with_intel(
+                _generate, question=inputs.resolved_question, enabled=intel_mode == "on", meta=intel_meta,
+                settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
+                with_intel=[image_tools] if image_tools is not None else [],
+                after_fetch=image_session.attach if image_session is not None else None,
+                after_fetch_rules=image_session.fetch_rules if image_session is not None else "",
+            ))
 
         # 同時等 LLM 回覆和取消事件
         if cancel_event:

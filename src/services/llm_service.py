@@ -17,8 +17,8 @@
 - `collect_reasoning()`：一段期間裡模型回應的思考內容（插話的紀錄檔用）。
 - `ClaudeCall`／`claude_call(call)`：這段期間（同一個 task 裡）送 Claude 的請求算誰的、思考深淺、輸出上限、快取點；
   模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
-- `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`，
-  呼叫端照它決定要不要改用本地模型。
+- `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`
+  （細節在 `error_detail`：額度是哪個上限、API 錯誤的種類），呼叫端照它決定要不要改用本地模型。
 - `claude_web_search(query, charge=, kind=)`／`claude_web_fallback(charge)`（包成網搜工具要的 `fallback`）：SearXNG 壞掉時用 Claude 搜一次（開關 `claude_web_fallback_mode`、每天上限、
   次數從用量帳讀），回和 SearXNG 同樣形狀的結果；網搜工具與 /askai 關鍵字搜尋把它當 `fallback` 交進去。
 - `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
@@ -529,6 +529,8 @@ class GenerateReplyResult:
     prompt_record_log: str
     messages_sent: list[dict[str, object]]
     error_kind: Optional[str] = None  # None=success / 'no_choices' / 'empty_content' / 'http_error' / 'timeout' / 'connection' / 'model_swap'（換模型沒做成、沒送出）/ 'length'（想太久沒答案）/ 'tool_text'（回答只是工具呼叫漏成的文字）/ 'unknown'
+    #: 錯誤的細節：Claude 額度不夠時是哪個上限（`user`、`pool`、`nightly`），API 失敗時是錯誤種類、拒答時是類別
+    error_detail: Optional[str] = None
 
     def __iter__(self):
         yield self.reply
@@ -1748,6 +1750,7 @@ class LLMService:
                     prompt_record_log=record_log(transcript_so_far),
                     messages_sent=list(progress) or list(bundle.messages),
                     error_kind=kind,
+                    error_detail=str(exc.detail) if exc.detail else None,
                 )
             # 帶了非 jpeg/png 的圖而請求失敗 → 可能是後端解不了那個格式（gif/webp 支援度看模型）。
             # 退成 PNG 第一幀重試一次。刻意不預先轉檔：那會把「讀得懂 gif 的模型」一起打死。

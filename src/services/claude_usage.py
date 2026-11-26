@@ -23,6 +23,8 @@
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數（主控台）。
   - `last_used`：最近一次結算或總覽算到的各對象（`pool`、`nightly`、`user:<id>`）→（已用, 上限），狀態面板不必查資料庫。
   - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`、`asummary`：同上，丟到這裡自己的單一執行緒跑。
+    `asettle` 另外把乾爹池、夜間新跨過的門檻通知群主（狀態面板「Claude 預算」那一項）；個人的門檻交回呼叫端轉告那位乾爹。
+- `personal_notices(notices, user_id)`、`notice_line(notice)`：挑出某位乾爹自己的門檻、給他看的一句話。
 - `get_ledger()`：bot 共用的那一本帳。
 - `billing_day()`／`set_billing_day(day)`：結算日（1～31）讀寫。
 - `LedgerError`：帳寫不進去、讀不出來（`UnknownModelPrice` 也是一種）。
@@ -66,7 +68,7 @@ from sys_settings.llm_settings import (
 )
 from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ
-from utils import runtime_file
+from utils import owner_alerts, runtime_file
 
 T = TypeVar("T")
 
@@ -464,7 +466,9 @@ class ClaudeLedger:
         return await self._run(self.reserve, charge, estimate)
 
     async def asettle(self, reservation: Reservation, parts: list[UsagePart]) -> Settled:
-        return await self._run(self.settle, reservation, parts)
+        settled = await self._run(self.settle, reservation, parts)
+        _alert_owner(settled.notices)
+        return settled
 
     async def arelease(self, reservation: Reservation) -> None:
         await self._run(self.release, reservation)
@@ -480,6 +484,32 @@ class ClaudeLedger:
 
 
 _shared: Optional[ClaudeLedger] = None
+
+
+_SCOPE_LABELS = {"pool": "乾爹總池", "nightly": "夜間工作區"}
+
+
+def _alert_owner(notices: Iterable[Notice]) -> None:
+    """乾爹池、夜間的門檻通知群主（每期每個門檻只會進來一次）：8 成是提醒、用完是警報。個人的不在這裡發。"""
+    for notice in notices:
+        label = _SCOPE_LABELS.get(notice.scope)
+        if label is None:
+            continue
+        state = "用完了" if notice.ratio >= 1.0 else f"用到 {notice.ratio:.0%}"
+        owner_alerts.emit("claude_budget", notice.scope, f"Claude {label}這期{state}（${notice.used:.2f}／${notice.limit:g}）",
+                          severity="error" if notice.ratio >= 1.0 else "warning")
+
+
+def personal_notices(notices: Iterable[Notice], user_id: Any) -> list[Notice]:
+    """這位乾爹自己的門檻（`user:<id>`）。"""
+    return [notice for notice in notices if notice.scope == f"user:{user_id}"]
+
+
+def notice_line(notice: Notice) -> str:
+    """給乾爹看的一句：個人額度用到幾成、用完了要等到什麼時候。"""
+    if notice.ratio >= 1.0:
+        return f"你這期的乾爹額度用完了（${notice.used:.2f}／${notice.limit:g}），下次結算日之後才能再用高階模型。"
+    return f"你這期的乾爹額度已用到 {notice.ratio:.0%}（${notice.used:.2f}／${notice.limit:g}）。"
 
 
 def get_ledger() -> ClaudeLedger:

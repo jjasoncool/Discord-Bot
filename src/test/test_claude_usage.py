@@ -11,6 +11,8 @@
     帶哪一個、還剩多少，而且不留預扣；預扣在同一個工作區的鎖裡做
   - 預扣照估計算進已用；結算照實際；撤銷後不算、也不能再結算；結算不到那一筆丟 LedgerError
   - 用到 8 成、10 成各提醒一次：同一期同一個對象同一個門檻只回一次，一次跨過兩個門檻兩個都回
+  - 乾爹總池、夜間的門檻（async 結算時）通知群主：8 成是提醒、用完是警報；個人的不通知群主，交回呼叫端，
+    挑得出某位乾爹自己的、有一句給他看的話（幾成、用完了要等下一期）
   - 資料庫的例外換成 LedgerError；async 版本在帳自己的執行緒上跑
   - 今天的網搜次數只算結算過、今天 00:00（本機時區）以後的
   - 測試模式：沒注入資料庫的帳直接丟錯（寫不到正式的帳），環境裡沒有 Claude 與 Anthropic 的金鑰
@@ -272,6 +274,31 @@ class LedgerTests(unittest.TestCase):
         self.clock[0] = datetime(2026, 12, 2, tzinfo=APP_TZ)
         fresh = self.ledger.settle(self.ledger.reserve(self.a, 0.9), [cu.UsagePart("m-a", output_tokens=85_000)])
         self.assertEqual([(n.scope, n.ratio) for n in fresh.notices], [("user:111", 0.8)], "新的一期重新提醒")
+
+    def test_the_owner_hears_about_the_pool_and_nightly_but_not_about_one_sponsor(self):
+        emitted = []
+        self.enterContext(mock.patch.object(cu.owner_alerts, "emit", lambda kind, key, text, *, severity:
+                                            emitted.append((kind, key, severity, text))))
+        settled = asyncio.run(self.ledger.asettle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=85_000)]))
+        self.assertEqual(["user:111"], [n.scope for n in settled.notices], "個人的門檻照樣交回呼叫端")
+        self.assertEqual([], emitted, "個人的門檻不通知群主")
+        asyncio.run(self.ledger.asettle(self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 0.6),
+                                        [cu.UsagePart("m-a", output_tokens=65_000)]))
+        asyncio.run(self.ledger.asettle(self.ledger.reserve(cu.Charge(cu.NIGHTLY, "nightly"), 0.45),
+                                        [cu.UsagePart("m-a", output_tokens=42_000)]))
+        self.assertEqual([("claude_budget", "pool", "warning"), ("claude_budget", "pool", "error"),
+                          ("claude_budget", "nightly", "warning")], [e[:3] for e in emitted])
+        self.assertEqual(["Claude 乾爹總池這期用到 80%（$1.50／$1.5）", "Claude 乾爹總池這期用完了（$1.50／$1.5）",
+                          "Claude 夜間工作區這期用到 80%（$0.42／$0.5）"], [e[3] for e in emitted])
+
+    def test_a_sponsor_gets_their_own_notices_in_words(self):
+        notices = [cu.Notice("user:111", 0.8, 8.02, 10.0), cu.Notice("pool", 0.8, 80.0, 100.0),
+                   cu.Notice("user:222", 1.0, 10.3, 10.0), cu.Notice("user:111", 1.0, 10.04, 10.0)]
+        mine = cu.personal_notices(notices, 111)
+        self.assertEqual([("user:111", 0.8), ("user:111", 1.0)], [(n.scope, n.ratio) for n in mine])
+        self.assertEqual(["你這期的乾爹額度已用到 80%（$8.02／$10）。",
+                          "你這期的乾爹額度用完了（$10.04／$10），下次結算日之後才能再用高階模型。"],
+                         [cu.notice_line(n) for n in mine])
 
     def test_web_searches_today_count_only_settled_calls_since_midnight(self):
         self.clock[0] = NOW - timedelta(days=1)

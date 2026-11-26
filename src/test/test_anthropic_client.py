@@ -421,7 +421,10 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_quota_and_api_errors(self):
         self.ledger.reserve_error = self.cu.QuotaExceeded("user", 10.0, 9.99, 0.2)
-        self.assertEqual(await self.kind_of(), "claude_quota")
+        with self.assertRaises(self.ls.ClaudeUnavailable) as ctx:
+            await self.send()
+        self.assertEqual((ctx.exception.kind, ctx.exception.detail), ("claude_quota", "user"),
+                         "細節是哪個上限：/askai 高階照它說是個人還是總池用完")
         self.assertEqual(self.created, [])
         self.ledger.reserve_error = None
         self.error = ac.ClaudeCallError("credit", "Your credit balance is too low", status=400)

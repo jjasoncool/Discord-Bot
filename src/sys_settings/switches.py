@@ -66,6 +66,9 @@ class Switches(BaseModel):
     #: SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜：off＝不用；record＝只記一行、不花錢（先看一陣子
     #: 會用幾次）；on＝真的搜（全功能共用每天 10 次，要 claude_mode 也開著）
     claude_web_fallback_mode: Literal["off", "record", "on"] = "off"
+    #: /askai 的「高階」選項（線上模型，乾爹專屬）：off＝選了也用本地模型回答、最後說一句暫停中；on＝乾爹選了就用 Claude，
+    #: 花費記在那位乾爹（要 claude_mode 也開著）
+    askai_premium_mode: Literal["off", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖

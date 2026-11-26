@@ -14,6 +14,13 @@
   - 取消：模型呼叫前已取消就不叫模型、不送回覆；生成途中取消就中斷、不送；不是使用者按的取消（底層連帶取消）
     回「這次沒有順利回答」而且不往外丟
   - 記錄：回應歷史帶 trace_id、模型、think、三種 meta、錯誤類型；prompt 紀錄與 debug 紀錄各寫一筆
+  - 高階（Claude）：系統提示詞照 Claude 組；叫模型的 task 裡有這題的帳（乾爹工作區、askai_premium、發問者、trace_id、
+    思考中等、最後一則下快取點），上限至少 16K；網搜備援記在發問者；不標記前景活動。送出的只有發問者本人的卡：
+    別人的卡、名字對照、最近被刪的訊息都不帶，被 @ 的人換成「不提供」的提示。回答標出高階用的模型
+  - 高階沒答（額度、斷線、總開關、帳寫不進去）：照收好的上下文改用本地模型再答一次、兩次都記，最後一句小字講原因
+    （個人額度和總池分開講）；被 Claude 擋下就照它的拒絕，不改用本地。發問者自己新跨過的額度門檻加在最後
+  - 選了高階：不是乾爹、高階或 Claude 開關關著、選項不在 Claude 清單上都排本地的隊、最後講一句；乾爹排高階自己的隊，
+    兩條隊各一個工作者；乾爹串裡本地與高階都擋
   - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；
     准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知；
     送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
@@ -40,6 +47,8 @@ if SRC_DIR not in sys.path:
 from commands import llm_commands as lc  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from llm.client.tool_calls import combine_runners  # noqa: E402
+from services import llm_service  # noqa: E402
+from services.claude_usage import SPONSOR, Notice  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 
 
@@ -80,6 +89,9 @@ class _FakeLLM:
         self.raise_cancel = False
         self.models = ["主模型"]      # 每問一次拿下一個、問完停在最後一個：放兩個＝一題中途有人換了模型
         self.model_asked = 0
+        self.results: list[GenerateReplyResult] = []   # 有放就依序回（高階沒答、改用本地再答一次）
+        self.claude_calls = []        # 每次叫模型時生效的 Claude 帳（`claude_call`）
+        self.during_call = None       # 叫模型時順便做的事（例如結算時跨過額度門檻）
 
     def resolve_request_model(self):
         self.model_asked += 1
@@ -90,11 +102,14 @@ class _FakeLLM:
 
     async def generate_reply(self, **kwargs):
         self.calls.append(kwargs)
+        self.claude_calls.append(llm_service._CLAUDE_CALL.get())
+        if self.during_call is not None:
+            self.during_call(self.claude_calls[-1])
         if self.raise_cancel:
             raise asyncio.CancelledError()
         if self.block is not None:
             await self.block.wait()
-        return self.result
+        return self.results.pop(0) if self.results else self.result
 
 
 def _interaction():
@@ -143,6 +158,8 @@ class _Harness:
         self.image_payload = ["B64"]
         self.deleted = None          # 這個頻道最近被刪的訊息（deleted_context 的回傳）
         self.deleted_calls = []
+        self.fallback_charges = []   # Claude 網搜備援記在誰（高階題才會新建）
+        self.foreground = 0          # 標記前景（本地大模型）活動幾次
         self.switch = SimpleNamespace(askai_web_search_mode=web_mode, askai_intel_search_mode=intel_mode,
                                       askai_rerank_mode="off", askai_chat_search_mode=chat_mode,
                                       askai_image_read_mode=image_mode)
@@ -203,7 +220,15 @@ class _Harness:
 
     def _system_prompt(self, model):
         self.system_model = model
-        return "SYSTEM"
+        self.system_models = [*getattr(self, "system_models", []), model]
+        return f"SYSTEM:{model}" if lc.is_claude_model(model) else "SYSTEM"
+
+    def _claude_web_fallback(self, charge):
+        self.fallback_charges.append(charge)
+        return f"備援:{charge.workspace}"
+
+    def _note_foreground(self):
+        self.foreground += 1
 
     async def _deleted_context(self, guild, channel, *, tz, asked):
         self.deleted_calls.append((guild, channel))
@@ -213,7 +238,8 @@ class _Harness:
     def patches(self):
         return [
             mock.patch.object(lc, "load_system_prompt", self._system_prompt),
-            mock.patch.object(lc, "note_foreground_activity", lambda: None),
+            mock.patch.object(lc, "note_foreground_activity", self._note_foreground),
+            mock.patch.object(lc, "claude_web_fallback", self._claude_web_fallback),
             mock.patch.object(lc, "retrieve_discord_context", self._discord),
             mock.patch.object(lc, "retrieve_rag_context_sync", self._rag),
             mock.patch.object(lc, "member_names_from_guild", lambda guild: {"1111": ["甲"], "2222": ["乙", "小乙"]}),
@@ -245,10 +271,11 @@ class _Harness:
         self.debug_kwargs = kwargs
         return "DEBUG"
 
-    async def run(self, question="今汐怎麼配隊", image=None, cancel_event=None):
+    async def run(self, question="今汐怎麼配隊", image=None, cancel_event=None, model=None, note=None):
         # 排隊工作者一定會給 cancel_event（取消按鈕靠它），所以預設也給一個
         self.interaction = _interaction()
-        await self.cog._handle_askai_request(self.interaction, question, image, cancel_event or asyncio.Event())
+        await self.cog._handle_askai_request(self.interaction, question, image, cancel_event or asyncio.Event(),
+                                             model=model, note=note)
         return self
 
     @property
@@ -550,6 +577,250 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.history[0]["messages_sent"], [{"role": "user", "content": "x"}])
 
 
+SONNET = "claude-sonnet-5-5"
+
+
+def _claude_failed(kind, detail=None):
+    return GenerateReplyResult(reply=llm_service.CLAUDE_REPLIES.get(kind, "⚠️ Claude 暫時用不了"), prompt_record_log="LOG",
+                               messages_sent=[], error_kind=kind, error_detail=detail)
+
+
+class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
+    """/askai 高階（Claude）這一題怎麼收資料、怎麼送、沒答時怎麼改用本地。"""
+
+    def _harness(self, **kwargs):
+        h = _Harness(**kwargs)
+        stack = contextlib.ExitStack()
+        for patch in h.patches():
+            stack.enter_context(patch)
+        self.addCleanup(stack.close)
+        return h
+
+    async def test_the_question_goes_to_claude_billed_to_the_asker(self):
+        h = await self._harness(web_mode="tool").run(question="今汐怎麼配隊", model=SONNET)
+        self.assertEqual([SONNET], h.system_models, "系統提示詞照 Claude 組（不接只給本地的守則）")
+        self.assertEqual((SONNET, f"SYSTEM:{SONNET}"), (h.prompt["model"], h.prompt["system"]))
+        call = h.llm.claude_calls[0]
+        self.assertIsNotNone(call, "叫模型的那個 task 裡要有這題的帳，不然 Claude 不送")
+        self.assertEqual((SPONSOR, "askai_premium", "1111"), (call.charge.workspace, call.charge.feature, call.charge.user_id))
+        self.assertTrue(call.charge.ref.startswith("ask-"), "帳上記這題的 trace_id")
+        self.assertEqual(("medium", True), (call.effort, call.cache_tail))
+        self.assertGreaterEqual(h.prompt["max_tokens"], 16000, "Claude 的上限連思考一起算，不能用本地的回答上限")
+        self.assertIsNone(llm_service._CLAUDE_CALL.get(), "帳只在這題的 task 裡生效")
+        self.assertEqual({(SPONSOR, "1111")}, {(c.workspace, c.user_id) for c in h.fallback_charges},
+                         "網搜備援記在發問的乾爹")
+        self.assertEqual("備援:sponsor", h.web_tool_kwargs["fallback"])
+        self.assertEqual(0, h.foreground, "高階不用顯示卡，背景插話不必讓位")
+        self.assertIn("💬 **回答（高階 Sonnet 5.5）：** 回答在這", h.sent[0])
+        self.assertEqual(SONNET, h.history[0]["model"])
+
+    async def test_a_local_question_carries_no_claude_bill(self):
+        h = await self._harness(web_mode="tool").run(question="今汐怎麼配隊")
+        self.assertEqual([None], h.llm.claude_calls)
+        self.assertEqual([], h.fallback_charges, "本地題的網搜備援記在夜間工作區（模組載入時就建好）")
+        self.assertIs(lc._LOCAL_WEB_FALLBACK, h.web_tool_kwargs["fallback"])
+        self.assertEqual(1, h.foreground, "本地題開始時標記前景活動（結束那次在排隊工作者裡）")
+        self.assertIn("💬 **回答：** 回答在這", h.sent[0])
+
+    async def test_keyword_search_fallback_is_billed_to_the_asker_too(self):
+        given = []
+
+        async def with_fallback(outcome, query, kind, fallback, note):
+            given.append(fallback)
+            return outcome
+
+        with mock.patch.object(lc, "with_fallback", with_fallback):
+            h = await self._harness(web_mode="keyword", web_triggered=True).run(question="今天台北天氣", model=SONNET)
+        self.assertEqual(["備援:sponsor"], given)
+        self.assertEqual({(SPONSOR, "1111")}, {(c.workspace, c.user_id) for c in h.fallback_charges})
+
+    async def test_only_the_askers_own_card_goes_to_claude(self):
+        harness = self._harness()
+        harness.deleted = ["[11/11 20:57] 乙#2222【已刪】: 打錯了"]
+        h = await harness.run(question="<@2222> 跟 <@4444> 是誰", model=SONNET)
+        p = h.prompt
+        self.assertIn("persona_summary: 甲#1111：愛講冷笑話", p["asker_profile"], "發問者本人的卡照送")
+        self.assertIsNone(p["persona_context"], "別人的卡、名字對照（別人的暱稱）都不送")
+        self.assertEqual(2, len(p["target_profiles"]), "被 @ 的人換成提示，不給卡")
+        for hint in p["target_profiles"]:
+            self.assertIn("不提供此人的 persona 紀錄", hint)
+            self.assertNotIn("很會吐槽", hint)
+        self.assertIsNone(p["deleted_messages"], "最近被刪的訊息不送")
+        self.assertEqual([], h.deleted_calls, "連查都不查")
+        self.assertEqual(p["chat_context"], [item["content"] for item in DISCORD_CONTEXT], "這個頻道的聊天照帶（發問者看得到）")
+
+    async def test_when_claude_cannot_answer_the_local_model_answers_with_the_reason(self):
+        cases = [
+            (_claude_failed("claude_quota", "user"), lc.PREMIUM_PERSON_QUOTA),
+            (_claude_failed("claude_quota", "pool"), lc.PREMIUM_POOL_QUOTA),
+            (_claude_failed("claude_unavailable", "overloaded"), lc.PREMIUM_UNAVAILABLE),
+            (_claude_failed("claude_ledger"), lc.PREMIUM_UNAVAILABLE),
+            (_claude_failed("claude_off"), lc.PREMIUM_PAUSED),
+        ]
+        for failed, note in cases:
+            with self.subTest(kind=failed.error_kind, detail=failed.error_detail):
+                harness = self._harness()
+                harness.llm.results = [failed]
+                h = await harness.run(question="<@2222> 是誰", model=SONNET)
+                self.assertEqual([SONNET, "主模型"], [c["model"] for c in h.llm.calls], "Claude 沒答就改用本地再答一次")
+                self.assertEqual([SONNET, "主模型"], h.system_models, "系統提示詞照本地模型重組")
+                self.assertEqual("SYSTEM", h.llm.calls[1]["system"])
+                self.assertIsNone(h.llm.claude_calls[1], "本地那次不帶 Claude 的帳")
+                self.assertEqual(lc.ASKAI_SETTINGS.answer_max_tokens, h.llm.calls[1]["max_tokens"])
+                self.assertEqual(h.llm.calls[0]["target_profiles"], h.llm.calls[1]["target_profiles"],
+                                 "照收好的上下文答（不再去拿別人的卡）")
+                self.assertEqual(1, h.foreground, "改用本地時才標記前景活動")
+                self.assertEqual([failed.error_kind, None], [r["error_kind"] for r in h.history], "兩次都記")
+                self.assertEqual(1, len(h.sent))
+                self.assertIn("💬 **回答：** 回答在這", h.sent[0], "標的是本地，不是高階")
+                self.assertTrue(h.sent[0].endswith(f"-# {note}"))
+
+    async def test_a_claude_refusal_stands_and_the_local_model_does_not_answer(self):
+        harness = self._harness()
+        harness.llm.results = [_claude_failed("claude_refusal", "general_harms")]
+        h = await harness.run(question="越界的問題", model=SONNET)
+        self.assertEqual(1, len(h.llm.calls))
+        self.assertIn(llm_service.CLAUDE_REPLIES["claude_refusal"], h.sent[0])
+        self.assertNotIn("-# ", h.sent[0])
+
+    async def test_cancelling_during_the_local_retry_sends_nothing(self):
+        harness = self._harness()
+        cancel = asyncio.Event()
+        harness.llm.results = [_claude_failed("claude_unavailable")]
+        harness.llm.during_call = lambda call: cancel.set() if call is None else None
+        h = await harness.run(question="嗨", model=SONNET, cancel_event=cancel)
+        self.assertEqual(2, len(h.llm.calls))
+        self.assertEqual([], h.sent)
+
+    async def test_the_askers_own_quota_notices_are_added_to_the_answer(self):
+        harness = self._harness()
+        harness.llm.during_call = lambda call: call.notices.extend([
+            Notice("user:1111", 0.8, 8.02, 10.0), Notice("pool", 0.8, 80.5, 100.0), Notice("user:2222", 1.0, 10.1, 10.0)])
+        h = await harness.run(question="嗨", model=SONNET)
+        self.assertTrue(h.sent[0].endswith("-# 你這期的乾爹額度已用到 80%（$8.02／$10）。"))
+        self.assertEqual(1, h.sent[0].count("-# "), "總池的通知群主、別人的不關他的事")
+
+    async def test_a_note_from_the_queue_is_added_to_a_local_answer(self):
+        h = await self._harness().run(question="嗨", note=lc.PREMIUM_NOT_SPONSOR)
+        self.assertEqual("主模型", h.prompt["model"])
+        self.assertTrue(h.sent[0].endswith(f"-# {lc.PREMIUM_NOT_SPONSOR}"))
+
+
+class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
+    """選了高階之後：誰能用、排哪條隊；乾爹串裡不能用 /askai。"""
+
+    def setUp(self):
+        self.switch = SimpleNamespace(askai_premium_mode="on", claude_mode="on")
+        self.sponsor = True
+        self.enterContext(mock.patch.object(lc.switches, "current", lambda: self.switch))
+        self.enterContext(mock.patch.object(lc, "is_sponsor", lambda user: self.sponsor))
+
+    def test_who_gets_the_online_model(self):
+        self.assertEqual((None, None), lc._premium_model(object(), None), "沒選高階")
+        self.assertEqual((SONNET, None), lc._premium_model(object(), SONNET))
+        self.sponsor = False
+        self.assertEqual((None, lc.PREMIUM_NOT_SPONSOR), lc._premium_model(object(), SONNET), "不是乾爹照常本地回答")
+        self.sponsor = True
+        for switch in ("askai_premium_mode", "claude_mode"):
+            with self.subTest(off=switch):
+                setattr(self.switch, switch, "off")
+                self.assertEqual((None, lc.PREMIUM_PAUSED), lc._premium_model(object(), SONNET))
+                setattr(self.switch, switch, "on")
+        with self.assertLogs(lc.logger, "WARNING"):
+            self.assertEqual((None, lc.PREMIUM_PAUSED), lc._premium_model(object(), "主模型"),
+                             "選項的模型不在 Claude 清單上就不送（送了會打到本地後端）")
+
+    def test_every_choice_is_on_the_claude_list(self):
+        self.assertEqual(["claude-sonnet-5-5", "claude-opus-5-5"], [c.value for c in lc.PREMIUM_CHOICES])
+        for choice in lc.PREMIUM_CHOICES:
+            self.assertTrue(lc.is_claude_model(choice.value), choice.value)
+            self.assertLessEqual(len(choice.name), 100, "Discord 選項名稱上限 100 字")
+
+    async def _ask(self, *, premium=None, in_sponsor_thread=False):
+        cog = lc.LLMCommands.__new__(lc.LLMCommands)
+        cog._ensure_askai_worker = lambda: None
+        queues = {"local": lc._AskaiQueue(), "premium": lc._AskaiQueue()}
+        replies = []
+
+        async def require_access(interaction):
+            return True
+
+        async def reply(interaction, text, **kwargs):
+            replies.append(text)
+
+        interaction = SimpleNamespace(user=SimpleNamespace(id=1111), channel_id=88, channel=SimpleNamespace(parent_id=77))
+        with mock.patch.object(lc, "ASKAI_QUEUE", queues["local"]), \
+                mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", queues["premium"]), \
+                mock.patch.object(lc, "require_access", require_access), \
+                mock.patch.object(lc, "safe_send_interaction_message", reply), \
+                mock.patch.object(lc, "is_sponsor_thread", lambda cid, parent: in_sponsor_thread and (cid, parent) == (88, 77)), \
+                mock.patch.object(lc, "imagegen_busy", lambda: True), \
+                mock.patch.object(lc, "model_swap_in_progress", lambda: False):
+            task = asyncio.create_task(lc.LLMCommands.askai_cmd.callback(cog, interaction, "問題", None, premium))
+            await asyncio.sleep(0)
+            queued = {name: queue._pending[:] for name, queue in queues.items()}
+            for items in queued.values():
+                for item in items:
+                    item.completion.set_result(True)
+            await task
+        return queued, replies
+
+    async def test_a_premium_question_takes_its_own_queue(self):
+        queued, replies = await self._ask(premium=lc.PREMIUM_CHOICES[1])
+        self.assertEqual([], queued["local"])
+        self.assertEqual([("claude-opus-5-5", None)], [(i.model, i.note) for i in queued["premium"]])
+        self.assertIn("已加入高階排隊（前面 0 則）", replies[0], "產圖佔著顯示卡也不影響高階")
+
+    async def test_a_premium_question_from_a_non_sponsor_queues_locally_with_a_note(self):
+        self.sponsor = False
+        queued, replies = await self._ask(premium=lc.PREMIUM_CHOICES[0])
+        self.assertEqual([(None, lc.PREMIUM_NOT_SPONSOR)], [(i.model, i.note) for i in queued["local"]])
+        self.assertEqual([], queued["premium"])
+        self.assertIn("產圖", replies[0])
+
+    async def test_askai_is_refused_in_a_sponsor_thread(self):
+        for premium in (None, lc.PREMIUM_CHOICES[0]):
+            with self.subTest(premium=premium):
+                queued, replies = await self._ask(premium=premium, in_sponsor_thread=True)
+                self.assertEqual({"local": [], "premium": []}, queued, "本地與高階都不排")
+                self.assertEqual([lc.IN_SPONSOR_THREAD], replies)
+
+    async def test_each_queue_has_a_worker_that_hands_over_the_model(self):
+        cog = lc.LLMCommands.__new__(lc.LLMCommands)
+        handled, foreground = [], []
+
+        async def handle(interaction, question, image, cancel_event, *, model, note):
+            handled.append((question, model, note))
+
+        cog._handle_askai_request = handle
+        queue = lc._AskaiQueue()
+        loop = asyncio.get_running_loop()
+        items = [lc._AskaiQueueItem(None, "高階題", None, loop.create_future(), asyncio.Event(), SONNET, None),
+                 lc._AskaiQueueItem(None, "本地題", None, loop.create_future(), asyncio.Event(), None, "一句話")]
+        for item in items:
+            await queue.put(item)
+        with mock.patch.object(lc, "note_foreground_activity", lambda: foreground.append(1)):
+            worker = asyncio.create_task(cog._askai_worker(queue))
+            await asyncio.wait_for(asyncio.gather(*(item.completion for item in items)), 1)
+            worker.cancel()
+        self.assertEqual([("高階題", SONNET, None), ("本地題", None, "一句話")], handled)
+        self.assertEqual(1, len(foreground), "只有本地題結束時標記前景活動")
+
+    def test_two_workers_are_started_one_per_queue(self):
+        cog = lc.LLMCommands.__new__(lc.LLMCommands)
+        cog._askai_worker_task = cog._askai_premium_task = None
+        started = []
+
+        def supervise(factory, *, name):
+            started.append((factory.args, name))
+            return SimpleNamespace(done=lambda: False)
+
+        with mock.patch.object(lc, "supervise", supervise):
+            cog._ensure_askai_worker()
+            cog._ensure_askai_worker()
+        self.assertEqual([((lc.ASKAI_QUEUE,), "askai_worker"), ((lc.ASKAI_PREMIUM_QUEUE,), "askai_premium_worker")], started)
+
+
 class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
     """附件的圖走共用的抓圖：13 MB 的 GIF 不先擋，交給代理縮小；抓不到時照原因回一句。"""
 
@@ -602,7 +873,7 @@ class AskaiMentionTests(unittest.IsolatedAsyncioTestCase):
 
         asker = SimpleNamespace(id=1111, mention="<@1111>")
         interaction = SimpleNamespace(user=asker, followup=SimpleNamespace(send=send))
-        inputs = SimpleNamespace(question="問 <@2222> 晚餐吃什麼", mention_anchors={"2222": "乙#2222"})
+        inputs = SimpleNamespace(question="問 <@2222> 晚餐吃什麼", mention_anchors={"2222": "乙#2222"}, model="主模型")
         await lc._askai_send(interaction, inputs, "乙#2222 說吃滷肉飯；甲#1111 沒說。<@3333> 也沒說", None, None, None)
 
         content, mentions = sent[0]
@@ -623,6 +894,6 @@ class AskaiMentionTests(unittest.IsolatedAsyncioTestCase):
 
         asker = SimpleNamespace(id=1111, mention="<@1111>")
         interaction = SimpleNamespace(user=asker, followup=SimpleNamespace(send=send))
-        await lc._askai_send(interaction, SimpleNamespace(question="嗨", mention_anchors={}), "<@3333> 嗨", None, None, None)
+        await lc._askai_send(interaction, SimpleNamespace(question="嗨", mention_anchors={}, model="主模型"), "<@3333> 嗨", None, None, None)
         self.assertEqual([1111], [u.id for u in sent[0].users])
 
