@@ -67,6 +67,7 @@ if _TEST_RUN:
         raise RuntimeError("測試沒有注入假的資料庫：不能寫正式的 Claude 用量帳")
 
     _claude_usage._default_db = _no_real_ledger_db
+    _claude_usage.BILLING_PATH = str(Path(_lock_dir) / "claude_billing.json")
     # 測試不拿真的 Claude 金鑰：容器的環境變數有正式的金鑰，漏了替身的測試打不到 API、扣不到錢
     for _key in [key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_"))]:
         del os.environ[_key]

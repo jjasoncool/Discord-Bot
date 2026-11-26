@@ -1,4 +1,4 @@
-"""管理主控台：群主的管理操作都在一則訊息上輪流顯示幾個畫面（主選單、機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、AI），
+"""管理主控台：群主的管理操作都在一則訊息上輪流顯示幾個畫面（主選單、機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、AI、Claude 用量、交易看板），
 每個畫面都有「回主控台」，操作結果寫在畫面最上面一行；私訊與伺服器裡同一份，重啟後按鈕照樣能按。
 
 架構定位：介面層（commands）的 view 與流程，沒有自己的 cog。
@@ -14,7 +14,8 @@
 - `screen_box(title, notice=, colour=)`／`screen_view(box, *rows)`：畫面的外框與按鈕列，別的模組的畫面也用；`back_button()`：回主控台。
 - `render_console(notice=, busy=)`：主選單；`render_info`／`render_info_list`／`render_articles`／`render_api_test`／`render_api_result`／
   `render_ai`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
-  `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）。
+  `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, limits)`：
+  Claude 用量畫面（這期起訖、兩個工作區已用、各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日。
 - `dispatch(interaction, screen, action=, page=)`：按鈕按下去的入口（檢查群主、找伺服器、換畫面、錯誤邊界）。
 - `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
   伺服器資訊兩顆、角色管理三顆）的 custom_id，按了把那則訊息換成主控台；`DYNAMIC_ITEMS` 給 cog_load 登記。
@@ -52,6 +53,7 @@ import discord
 from sys_settings.admin_console_settings import ADMIN_CONSOLE_SETTINGS
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
+from services import claude_usage
 from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
 from utils.discord_content import edit_screen, guarded_screen, message_custom_ids, split_message
@@ -82,6 +84,7 @@ ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("articles", "文章轉發", "監控狀態、測 API、重送一篇、同步巴哈最近 3 天", "開啟"),
     ("rollcall", "幽靈點名", "管理面板私訊給你：開關、手動點名、身份組、點名範圍", "私訊面板"),
     ("ai", "AI", "立即寫今天的日記、對一個人跑人格 agent", "開啟"),
+    ("claude", "Claude 用量", "這期花了多少、各功能與誰用得多、今天的 Claude 網搜、設定結算日", "開啟"),
     ("market", "交易看板", "還沒結束的交易、每位觀星者要處理幾筆、週報沒送到的", "開啟"),
 )
 _RESEND_KINDS = (("article", "官網公告（文章 ID）"), ("fb", "FB 貼文（資料庫 ID）"),
@@ -299,6 +302,88 @@ def render_ai(*, notice: Optional[str] = None, busy: bool = False) -> discord.ui
     ])
 
 
+# ── Claude 用量 ──
+
+#: 用量帳裡的功能代號 → 主控台上的叫法（沒列到的照代號顯示）
+_CLAUDE_FEATURES = {"sponsor_chat": "乾爹串", "askai_premium": "/askai 高階", "research": "交辦研究",
+                    "nightly": "夜間工作", "web_fallback": "Claude 網搜備援"}
+#: 每天最多幾次 Claude 網搜備援（全功能共用）
+CLAUDE_WEB_SEARCH_DAILY_LIMIT = 10
+
+
+def claude_usage_lines(summary: claude_usage.Summary, limits) -> str:
+    """Claude 用量畫面的內容：這期起訖、兩個工作區已用與上限、各功能、花最多的乾爹、今天的網搜次數。"""
+    last_day = summary.period_end - timedelta(days=1)
+    lines = [f"這期：{summary.period_start:%m/%d}～{last_day:%m/%d}（結算日每月 {claude_usage.billing_day()} 號）",
+             f"乾爹總池：已用 ${summary.workspace_usd.get(claude_usage.SPONSOR, 0.0):.2f}／上限 ${limits.sponsor_pool_usd:.0f}"
+             f"（每人上限 ${limits.sponsor_person_usd:.0f}）",
+             f"夜間工作：已用 ${summary.workspace_usd.get(claude_usage.NIGHTLY, 0.0):.2f}／上限 ${limits.nightly_usd:.0f}"]
+    if summary.by_feature:
+        lines.append("各功能：" + "；".join(f"{_CLAUDE_FEATURES.get(feature, feature)} ${usd:.2f}"
+                                          for _ws, feature, usd in summary.by_feature))
+    else:
+        lines.append("各功能：這期還沒有用量")
+    if summary.top_users:
+        lines.append("花最多的乾爹：" + "；".join(f"<@{uid}> ${usd:.2f}" for uid, usd in summary.top_users))
+    lines.append(f"今天 Claude 網搜：{summary.web_searches_today} 次（每天最多 {CLAUDE_WEB_SEARCH_DAILY_LIMIT} 次）")
+    lines.append("-# 已用包含送出前先扣、還沒結算的那幾筆；金額照實際跑的模型計價")
+    return "\n".join(lines)
+
+
+def render_claude(text: str, *, notice: Optional[str] = None) -> discord.ui.LayoutView:
+    box = screen_box("## Claude 用量\n-# 訂閱附送的 API 額度：乾爹總池與夜間工作各一個上限", notice=notice,
+                     colour=discord.Color.orange())
+    box.add_item(discord.ui.TextDisplay(_clip(text)))
+    return screen_view(box, [
+        ConsoleButton("claude", "billing", label="📅 設定結算日"),
+        ConsoleButton("claude", label="🔁 重新整理"),
+        back_button(),
+    ])
+
+
+async def _claude_text() -> str:
+    """畫面內容；帳讀不到時照實說，不擋畫面。"""
+    try:
+        summary = await claude_usage.get_ledger().asummary()
+    except claude_usage.LedgerError as exc:
+        logger.warning("主控台：讀 Claude 用量帳失敗：%s", exc)
+        return f"⚠️ 用量帳讀不到：{exc}"
+    return claude_usage_lines(summary, claude_usage.get_ledger().settings)
+
+
+async def _open_claude(interaction, guild, action, page) -> None:
+    if action == "billing":
+        await interaction.response.send_modal(BillingDayModal())
+        return
+    await edit_screen(interaction, view=render_claude(await _claude_text()))
+
+
+class BillingDayModal(discord.ui.Modal, title="設定結算日"):
+    """結算日＝訂閱附送 API 額度的帳單日（claude.ai 網頁版 Settings → Billing 看得到）；每月這天 00:00 換新的一期。"""
+
+    def __init__(self):
+        super().__init__(timeout=600)
+        self.day = discord.ui.TextInput(label="每月幾號（1～31）", placeholder=f"現在是 {claude_usage.billing_day()} 號",
+                                        min_length=1, max_length=2)
+        self.add_item(self.day)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if await _ready(interaction) is None:
+            return
+
+        async def run() -> None:
+            raw = self.day.value.strip()
+            if not raw.isdigit() or not 1 <= int(raw) <= 31:
+                notice = f"⚠️ 「{raw}」不是 1 到 31 的數字，結算日沒改。"
+            else:
+                claude_usage.set_billing_day(int(raw))
+                notice = f"📅 結算日改成每月 {int(raw)} 號（那個月沒有這天就用月底）。"
+            await edit_screen(interaction, view=render_claude(await _claude_text(), notice=notice))
+
+        await guarded_screen(interaction, "主控台：設定結算日", run, log=logger,
+                             rescue=lambda notice: edit_screen(interaction, view=render_console(notice=notice)))
+
+
 # ────────────────────────────────────────────
 #  入口與互動：每個操作都改主控台這一則
 # ────────────────────────────────────────────
@@ -505,6 +590,7 @@ async def _open_market(interaction, guild, action, page) -> None:
 _SCREENS: dict[str, Callable[..., Awaitable[None]]] = {
     "home": _open_home, "status": _open_status, "channels": _open_channels, "roles": _open_roles, "info": _open_info,
     "articles": _open_articles, "rollcall": _open_rollcall, "ai": _open_ai, "market": _open_market,
+    "claude": _open_claude,
 }
 
 

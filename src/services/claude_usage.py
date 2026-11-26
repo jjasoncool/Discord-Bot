@@ -16,7 +16,10 @@
   - `release(reservation)`：沒送出去（送出前就失敗）撤銷預扣。
   - `spent(workspace, user_id=)`：本期已用多少（含還沒結算的預扣）；`period()`：本期起訖。
   - `web_searches_today()`：今天（本機時區）Claude 網搜用了幾次；重啟後補回每天的計數用。
-  - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`：同上，丟到這裡自己的單一執行緒跑。
+  - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數（主控台）。
+  - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`、`asummary`：同上，丟到這裡自己的單一執行緒跑。
+- `get_ledger()`：bot 共用的那一本帳。
+- `billing_day()`／`set_billing_day(day)`：結算日（1～31）讀寫。
 - `LedgerError`：帳寫不進去、讀不出來（`UnknownModelPrice` 也是一種）。
 
 規則：
@@ -122,6 +125,12 @@ _SQL_RELEASE = (f"UPDATE {_USAGE} SET status = '{RELEASED}', cost_usd = 0, settl
 _SQL_NOTICE = (f"INSERT INTO {_NOTICES} (period_start, scope, level) VALUES (%s, %s, %s)"
                " ON CONFLICT DO NOTHING RETURNING level")
 _SQL_WEB_TODAY = f"SELECT COALESCE(SUM(web_searches), 0) FROM {_USAGE} WHERE status = '{SETTLED}' AND created_at >= %s"
+_SQL_BY_FEATURE = (f"SELECT workspace, feature, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
+                   f" WHERE status <> '{RELEASED}' AND created_at >= %s AND created_at < %s"
+                   " GROUP BY workspace, feature ORDER BY 3 DESC")
+_SQL_TOP_USERS = (f"SELECT user_id, SUM(cost_usd) FROM {_USAGE}"
+                  f" WHERE workspace = '{SPONSOR}' AND user_id IS NOT NULL AND status <> '{RELEASED}'"
+                  " AND created_at >= %s AND created_at < %s GROUP BY user_id ORDER BY 2 DESC LIMIT %s")
 
 #: 帳的資料庫工作都在這條執行緒上跑（見規則）
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="claude-ledger")
@@ -202,6 +211,18 @@ class Settled:
     notices: list[Notice] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Summary:
+    """本期的總覽（含還沒結算的預扣）：各工作區已用、各功能（工作區, 功能, 美元，多的在前）、花最多的乾爹（id, 美元）。"""
+
+    period_start: datetime
+    period_end: datetime
+    workspace_usd: dict[str, float]
+    by_feature: list[tuple[str, str, float]]
+    top_users: list[tuple[str, float]]
+    web_searches_today: int
+
+
 def cost_usd(parts: Iterable[UsagePart], prices: Mapping[str, ClaudeModelPrice]) -> float:
     """照每段實際跑的模型計價（美元，取到小數第 6 位）。"""
     total = 0.0
@@ -250,9 +271,17 @@ def _db_errors(fn: Callable[..., T]) -> Callable[..., T]:
     return wrapper
 
 
-def _billing_day() -> int:
+def billing_day() -> int:
+    """結算日（每月幾號）；沒設或寫錯當成 1 號。"""
     day = runtime_file.load(BILLING_PATH).get("billing_day")
     return day if isinstance(day, int) and 1 <= day <= 31 else 1
+
+
+def set_billing_day(day: int) -> None:
+    """設結算日（1～31，對齊訂閱附送額度的帳單日）；超出範圍丟 ValueError。"""
+    if not isinstance(day, int) or isinstance(day, bool) or not 1 <= day <= 31:
+        raise ValueError("結算日要是 1 到 31")
+    runtime_file.update(BILLING_PATH, billing_day=day)
 
 
 def _real_prices() -> Mapping[str, ClaudeModelPrice]:
@@ -283,7 +312,7 @@ class ClaudeLedger:
             self._ready = True
 
     def period(self) -> tuple[datetime, datetime]:
-        return billing_period(self._now(), _billing_day())
+        return billing_period(self._now(), billing_day())
 
     def _limits(self, charge: Charge) -> list[tuple[str, float, Optional[str]]]:
         """這筆要查的上限：（對象, 上限, 查哪個人；None＝整個工作區）。"""
@@ -364,6 +393,24 @@ class ClaudeLedger:
             cur.execute(_SQL_WEB_TODAY, (midnight,))
             return int(cur.fetchone()[0])
 
+    @_db_errors
+    def summary(self, top: int = 5) -> Summary:
+        self._ensure_table()
+        start, end = self.period()
+        midnight = self._now().replace(hour=0, minute=0, second=0, microsecond=0)
+        with self._cursor() as cur:
+            cur.execute(_SQL_BY_FEATURE, (start, end))
+            by_feature = [(str(ws), str(feature), float(usd)) for ws, feature, usd in cur.fetchall()]
+            cur.execute(_SQL_TOP_USERS, (start, end, top))
+            top_users = [(str(uid), float(usd)) for uid, usd in cur.fetchall()]
+            cur.execute(_SQL_WEB_TODAY, (midnight,))
+            searches = int(cur.fetchone()[0])
+        totals = {SPONSOR: 0.0, NIGHTLY: 0.0}
+        for workspace, _feature, usd in by_feature:
+            totals[workspace] = totals.get(workspace, 0.0) + usd
+        return Summary(period_start=start, period_end=end, workspace_usd=totals, by_feature=by_feature,
+                       top_users=top_users, web_searches_today=searches)
+
     async def _run(self, fn: Callable[..., T], *args: Any) -> T:
         return await asyncio.get_running_loop().run_in_executor(_EXECUTOR, functools.partial(fn, *args))
 
@@ -381,4 +428,18 @@ class ClaudeLedger:
 
     async def aweb_searches_today(self) -> int:
         return await self._run(self.web_searches_today)
+
+    async def asummary(self, top: int = 5) -> Summary:
+        return await self._run(self.summary, top)
+
+
+_shared: Optional[ClaudeLedger] = None
+
+
+def get_ledger() -> ClaudeLedger:
+    """bot 共用的那一本帳（第一次用到才建）。"""
+    global _shared
+    if _shared is None:
+        _shared = ClaudeLedger()
+    return _shared
 

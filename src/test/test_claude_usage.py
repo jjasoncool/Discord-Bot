@@ -3,7 +3,9 @@
 守的底線：
   - 計價照每段實際跑的模型（官方換手時一次呼叫有好幾段）：輸入、快取讀、快取寫（5 分鐘、1 小時）、輸出各照各的價，
     網搜每次 0.01 美元；價目表沒有那顆模型就丟錯，不當成 0。預扣的估計輸入照沒有快取算、輸出照上限算
-  - 一期從結算日 00:00 起算：結算日還沒到算上一期；小月沒有那一天用月底；跨年接得上；結算日沒設或寫錯當成 1 號
+  - 一期從結算日 00:00 起算：結算日還沒到算上一期；小月沒有那一天用月底；跨年接得上；結算日沒設或寫錯當成 1 號；
+    設結算日只收 1～31 的整數
+  - 總覽：兩個工作區各自加總、各功能多的在前、花最多的乾爹只列乾爹的、今天的網搜次數
   - 預扣前查的上限：乾爹查個人再查總池（沒給人只查總池），夜間只查夜間；估計加已用超過就丟 QuotaExceeded，
     帶哪一個、還剩多少，而且不留預扣；預扣在同一個工作區的鎖裡做
   - 預扣照估計算進已用；結算照實際；撤銷後不算、也不能再結算；結算不到那一筆丟 LedgerError
@@ -72,9 +74,13 @@ class _Cursor:
     def __init__(self, db: FakeDb):
         self.db = db
         self.result = None
+        self.rows_out = []
 
     def fetchone(self):
         return self.result
+
+    def fetchall(self):
+        return list(self.rows_out)
 
     def _sum(self, workspace, start, end, user_id=None):
         return sum(r["cost"] for r in self.db.rows if r["workspace"] == workspace and r["status"] != cu.RELEASED
@@ -110,6 +116,20 @@ class _Cursor:
             key = tuple(params)
             self.result = None if key in db.notices else (params[2],)
             db.notices.add(key)
+        elif sql == cu._SQL_BY_FEATURE:
+            totals = {}
+            for r in db.rows:
+                if r["status"] != cu.RELEASED and params[0] <= r["created_at"] < params[1]:
+                    key = (r["workspace"], r["feature"])
+                    totals[key] = totals.get(key, 0) + r["cost"]
+            self.rows_out = sorted(((ws, f, usd) for (ws, f), usd in totals.items()), key=lambda t: -t[2])
+        elif sql == cu._SQL_TOP_USERS:
+            totals = {}
+            for r in db.rows:
+                if (r["workspace"] == cu.SPONSOR and r["user_id"] and r["status"] != cu.RELEASED
+                        and params[0] <= r["created_at"] < params[1]):
+                    totals[r["user_id"]] = totals.get(r["user_id"], 0) + r["cost"]
+            self.rows_out = sorted(totals.items(), key=lambda t: -t[1])[: params[2]]
         elif sql == cu._SQL_WEB_TODAY:
             self.result = (sum(r["web"] for r in db.rows if r["status"] == cu.SETTLED and r["created_at"] >= params[0]),)
         else:
@@ -154,10 +174,16 @@ class BillingPeriodTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         path = os.path.join(tmp, "billing.json")
         self.enterContext(mock.patch.object(cu, "BILLING_PATH", path))
-        self.assertEqual(cu._billing_day(), 1)
-        for value, expected in ((15, 15), (0, 1), (32, 1), ("15", 1)):
+        self.assertEqual(cu.billing_day(), 1)
+        for value, expected in ((15, 15), (0, 1), (32, 1), ("15", 1), (True, 1)):
             cu.runtime_file.save(path, {"billing_day": value}, backup_dir=os.path.join(tmp, "bak"))
-            self.assertEqual(cu._billing_day(), expected, value)
+            self.assertEqual(cu.billing_day(), expected, value)
+        cu.set_billing_day(31)
+        self.assertEqual(cu.billing_day(), 31)
+        for wrong in (0, 32, "5", True):
+            with self.assertRaises(ValueError):
+                cu.set_billing_day(wrong)
+        self.assertEqual(cu.billing_day(), 31)
 
 
 class LedgerTests(unittest.TestCase):
@@ -166,7 +192,7 @@ class LedgerTests(unittest.TestCase):
         self.db = FakeDb(lambda: self.clock[0])
         settings = ClaudeSettings(sponsor_person_usd=1.0, sponsor_pool_usd=1.5, nightly_usd=0.5)
         self.ledger = cu.ClaudeLedger(db=self.db, settings=settings, prices=lambda: PRICES, now=lambda: self.clock[0])
-        self.enterContext(mock.patch.object(cu, "_billing_day", lambda: 1))
+        self.enterContext(mock.patch.object(cu, "billing_day", lambda: 1))
         self.a = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t1")
 
     def test_a_reservation_counts_as_spent_until_settled_at_the_real_cost(self):
@@ -230,6 +256,22 @@ class LedgerTests(unittest.TestCase):
         self.ledger.settle(self.ledger.reserve(self.a, 0.05), [cu.UsagePart("m-a", web_searches=2)])
         self.ledger.reserve(self.a, 0.05)
         self.assertEqual(self.ledger.web_searches_today(), 2)
+
+    def test_the_summary_totals_workspaces_features_and_top_sponsors(self):
+        b = cu.Charge(cu.SPONSOR, "askai_premium", user_id="222")
+        self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=30_000, web_searches=1)])
+        self.ledger.settle(self.ledger.reserve(b, 0.5), [cu.UsagePart("m-a", output_tokens=40_000)])
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "nightly"), 0.2)
+        self.ledger.release(self.ledger.reserve(self.a, 0.1))
+        summary = self.ledger.summary(top=1)
+        self.assertAlmostEqual(summary.workspace_usd[cu.SPONSOR], 0.71)
+        self.assertAlmostEqual(summary.workspace_usd[cu.NIGHTLY], 0.2)
+        self.assertEqual([(ws, f) for ws, f, _ in summary.by_feature],
+                         [(cu.SPONSOR, "askai_premium"), (cu.SPONSOR, "sponsor_chat"), (cu.NIGHTLY, "nightly")])
+        self.assertEqual([uid for uid, _ in summary.top_users], ["222"])
+        self.assertEqual(summary.web_searches_today, 1)
+        self.assertEqual(summary.period_start, datetime(2026, 11, 1, tzinfo=APP_TZ))
+        self.assertAlmostEqual(asyncio.run(self.ledger.asummary()).workspace_usd[cu.SPONSOR], 0.71)
 
     def test_database_errors_become_ledger_errors(self):
         self.db.fail = True

@@ -1,7 +1,7 @@
 """管理主控台（commands/admin_console.py）、各 cog 配合主控台的畫面（角色管理、伺服器資訊、文章、AI）、共用的畫面工具。
 
 守的底線：
-- 主控台是一則訊息、幾個畫面：主選單列八組（機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、幽靈點名、AI、交易看板），每組一顆按鈕，
+- 主控台是一則訊息、幾個畫面：主選單列九組（機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、幽靈點名、AI、Claude 用量、交易看板），每組一顆按鈕，
   custom_id `console:<畫面>[:<動作>[:<頁碼>]]` 重啟後解析得回；是新版版面、元件不超過 40
 - 每個操作都改主控台這一則（沒有 send_message、沒有 followup）：子畫面有「回主控台」或「回上一層」、結果寫在標題下那一行、
   要等的先切「處理中」（按鈕全灰）；做壞了換回主選單並標錯誤
@@ -14,6 +14,8 @@
 - AI：立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
   （名稱或 ID，撞名要講）、主控台只講「開始跑了」；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
   照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
+- Claude 用量：這期起訖與結算日、兩個工作區已用與上限、各功能、花最多的乾爹、今天的網搜次數；帳讀不到照實說、
+  畫面照樣出來；設定結算日用表單，只收 1～31，不對就不改
 - 幽靈點名面板另發到群主私訊（刪舊發新），主控台只在自己畫面上回連結
 - 角色管理：主畫面列 Trader、Moderator 目前對應的身份組，新增／移除進勾選畫面（bot 自己列、分頁、多選），寫 config.json 的 role_mapping；
   舊設定的 [0] 當沒設
@@ -29,6 +31,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
@@ -486,6 +489,51 @@ class ScreenTests(ConsoleTestBase):
         await modal.on_submit(submit)
         self.assertIn("好幾個人叫這個名字", layout_text(self.view(submit)))
         self.assertEqual(llm.start_persona_test.await_count, 1)
+
+    async def test_claude_screen_shows_the_ledger_and_sets_the_billing_day(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(admin_console.claude_usage, "BILLING_PATH", os.path.join(tmp, "billing.json")))
+        summary = admin_console.claude_usage.Summary(
+            period_start=datetime(2026, 11, 15, tzinfo=admin_console.APP_TZ),
+            period_end=datetime(2026, 12, 15, tzinfo=admin_console.APP_TZ),
+            workspace_usd={"sponsor": 3.5, "nightly": 1.25},
+            by_feature=[("sponsor", "sponsor_chat", 2.0), ("sponsor", "askai_premium", 1.5), ("nightly", "nightly", 1.25)],
+            top_users=[("111", 2.5)], web_searches_today=3)
+        ledger = SimpleNamespace(asummary=mock.AsyncMock(return_value=summary),
+                                 settings=admin_console.claude_usage.ClaudeSettings())
+        self.enterContext(mock.patch.object(admin_console.claude_usage, "get_ledger", lambda: ledger))
+        interaction = await self.press("console:claude")
+        view = self.view(interaction)
+        text = layout_text(view)
+        for expected in ("這期：11/15～12/14", "乾爹總池：已用 $3.50／上限 $100", "夜間工作：已用 $1.25／上限 $50",
+                         "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25", "<@111> $2.50", "今天 Claude 網搜：3 次"):
+            self.assertIn(expected, text)
+        self.assertEqual([i for i in ids_of(view) if i], ["console:claude:billing", "console:claude", "console:home"])
+        self.assertNoNewMessages(interaction)
+
+        interaction = await self.press("console:claude:billing")
+        modal = interaction.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, admin_console.BillingDayModal)
+        modal.day._value = "15"
+        submit = self.interaction()
+        await modal.on_submit(submit)
+        self.assertEqual(admin_console.claude_usage.billing_day(), 15)
+        self.assertIn("結算日改成每月 15 號", layout_text(self.view(submit)))
+        modal.day._value = "40"
+        submit = self.interaction()
+        await modal.on_submit(submit)
+        self.assertEqual(admin_console.claude_usage.billing_day(), 15, "不對就不改")
+        self.assertIn("不是 1 到 31", layout_text(self.view(submit)))
+
+    async def test_claude_screen_still_opens_when_the_ledger_cannot_be_read(self):
+        def broken():
+            raise admin_console.claude_usage.LedgerError("OperationalError: could not connect")
+
+        ledger = SimpleNamespace(asummary=mock.AsyncMock(side_effect=broken), settings=None)
+        self.enterContext(mock.patch.object(admin_console.claude_usage, "get_ledger", lambda: ledger))
+        with self.assertLogs(admin_console.logger, "WARNING"):
+            interaction = await self.press("console:claude")
+        self.assertIn("用量帳讀不到：OperationalError", layout_text(self.view(interaction)))
 
     def test_ai_cog_name_matches_the_real_cog(self):
         """日記與人格測試在 llm_commands 的第二個 cog：主控台查的名字要對得上真的類別，方法也要在那上面。"""
