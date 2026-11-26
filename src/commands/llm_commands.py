@@ -405,6 +405,27 @@ class _AskaiInputs:
     claude: Any = None            # 第 2 段填：送 Claude 時的 `ClaudeCall`（花了多少、新跨過的額度門檻）；本地模型是 None
 
 
+@dataclass
+class AskaiToolSet:
+    """一題交給模型的工具（`LLMCommands.askai_tools` 建、`tool_reply` 用；/askai 與乾爹串共用）：情報開關與查了什麼
+    （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖；沒開的是 None。"""
+
+    intel_mode: str
+    intel_meta: dict[str, object]
+    web: Any = None
+    chat: Any = None
+    image_session: Any = None
+
+
+def bot_anchor(guild, client) -> str | None:
+    """bot 自己的「名字#尾碼」：伺服器暱稱優先 → 全域 username → None（僅極端情境）。跟聊天紀錄、<bot_history> 各行的
+    `name_with_anchor` 同一個寫法，模型才對得上哪幾行是它自己說的。"""
+    if guild is not None and getattr(guild, "me", None):
+        return name_with_anchor(guild.me)
+    client_user = getattr(client, "user", None)
+    return name_with_anchor(client_user) if client_user else None
+
+
 _ASKAI_RERANKER = None
 
 
@@ -1122,57 +1143,109 @@ class LLMCommands(commands.Cog):
         target_model = inputs.model
         target_think = self.llm_service.resolve_request_think()
         inputs.think = target_think
-        llm_question = inputs.llm_question
         # 高階題：花費記在發問的乾爹；思考強度中等；同一題的工具輪重送一樣的前段，最後一則也下快取點
         inputs.claude = ClaudeCall(
             charge=Charge(SPONSOR, "askai_premium", user_id=str(interaction.user.id), ref=inputs.trace_id),
             effort="medium", cache_tail=True,
         ) if is_claude_model(target_model) else None
+        tools = await self.askai_tools(guild=interaction.guild, user=interaction.user, model=target_model,
+                                       trace_id=inputs.trace_id, mention_ids=list(inputs.mention_anchors))
 
-        # Bot 自身身份：伺服器暱稱優先 → 全域 username → None（僅極端情境）。
-        # 帶 #XXXX 錨點，與 <bot_history> 區塊內各行的 name_with_anchor 格式一致，
-        # 讓 name 屬性精準對上塊內發言。
-        bot_display_name = None
-        if interaction.guild and interaction.guild.me:
-            bot_display_name = name_with_anchor(interaction.guild.me)
-        elif interaction.client.user:
-            bot_display_name = name_with_anchor(interaction.client.user)
+        async def lost() -> None:
+            if thinking_msg:
+                try:
+                    await thinking_msg.edit(content="⚠️ 這次沒有順利回答，請再試一次。", view=None)
+                except Exception:
+                    pass
 
+        llm_result = await self.tool_reply(
+            tools, question=inputs.resolved_question, claude=inputs.claude, cancel_event=cancel_event,
+            trace_id=inputs.trace_id, on_lost=lost,
+            prompt=inputs.llm_question,
+            system=inputs.system_prompt,
+            chat_context=inputs.chat_context,
+            bot_history=inputs.bot_history,
+            persona_context=inputs.persona_context,
+            target_profiles=inputs.target_profiles,
+            web_context=inputs.web_context,
+            deleted_messages=inputs.deleted_messages,
+            images=inputs.image_payload,
+            model=target_model,
+            think=target_think,
+            asker_profile=inputs.asker_profile,
+            asker_display_name=inputs.asker_display_name,
+            bot_display_name=bot_anchor(interaction.guild, interaction.client),
+            # 閒置 1h 後才釋放 VRAM，避開反覆 unload/reload 觸發的 Windows
+            # ephemeral port 與 runner crash（Ollama 時代的實戰教訓，值刻意保留）。
+            # ⚠️ 只有 Ollama 吃這個值：Lemonade 沒有 TTL 概念，會被
+            # `_build_chat_extra_body` 丟進 ignored。Lemonade 下要讓出 VRAM 只有
+            # 一條路——產圖排程在 `gpu_exclusive` 內呼叫 `LLMService.release_model()`。
+            keep_alive="1h",
+            # 不給日期的話，問「現在開著哪些卡池」她只能猜現在是哪一版（實測猜成三個版本前）；放 user 段不動快取
+            today=today_label(datetime.now(APP_TZ)),
+            # Claude 的上限連思考一起算，至少要留 16K（ClaudeCall 的預設）
+            max_tokens=inputs.claude.max_tokens if inputs.claude is not None else ASKAI_SETTINGS.answer_max_tokens,
+        )
+        if llm_result is None:
+            return None
+        if tools.web is not None:
+            inputs.web_meta["calls"] = tools.web.calls
+        if tools.chat is not None:
+            inputs.chat_search_meta = {"mode": "on", "calls": tools.chat.calls}
+        return llm_result, tools.intel_meta, tools.web
+
+    async def askai_tools(self, *, guild, user, model: str | None, trace_id: str, mention_ids=()) -> "AskaiToolSet":
+        """這一題交給模型的工具，照各自的開關（/askai 與乾爹串共用）：遊戲情報、網路搜尋（工具模式）、聊天紀錄搜尋、
+        讀文章裡的圖。`user` 是發問的人：名字檢查、聊天搜尋看得到的頻道、Claude 網搜備援算誰的都照他；`mention_ids`
+        是他點名的人（名字檢查一起算）。"""
         # 查遊戲情報（llm.retrievers.intel → search-mcp）：開關開著才連；連不上就照原本的方式回答。
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
-        intel_meta: dict[str, object] = {"mode": intel_mode}
         # 讀文章裡的圖：圖來自情報工具讀的文章，情報關著就不讀。有讀字模型時讀全文就附上圖上的字；
         # 沒有時給主模型讀圖工具：一般的輪數多給一輪，只叫讀圖工具的那幾輪另外算（不佔搜尋、讀全文的輪數）
-        image_session = await self._image_read_session(inputs.trace_id) if intel_mode == "on" else None
+        image_session = await self._image_read_session(trace_id) if intel_mode == "on" else None
+        # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
+        web_mode = switches.current().askai_web_search_mode
+        web_tools = WebSearchTools(
+            settings=WEB_SETTINGS,
+            # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
+            screen=_member_name_screen(guild, [user.id, *mention_ids]),
+            fallback=_web_fallback(model, user.id, trace_id),
+        ) if web_mode == "tool" else None
+        # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
+        # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述
+        chat_tools = None
+        if switches.current().askai_chat_search_mode == "on" and guild:
+            me = getattr(guild, "me", None)
+            chat_tools = ChatSearchTools(
+                settings=CHAT_SEARCH_SETTINGS,
+                member_names=member_names_from_guild(guild), channel_names=_channel_names(guild),
+                allowed_channel_ids=visible_channel_ids(guild, user),
+                self_id=str(me.id) if me is not None else None,
+                pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
+            )
+        return AskaiToolSet(intel_mode=intel_mode, intel_meta={"mode": intel_mode}, web=web_tools, chat=chat_tools,
+                            image_session=image_session)
+
+    async def tool_reply(self, tools: "AskaiToolSet", *, question: str, claude: ClaudeCall | None,
+                         cancel_event: asyncio.Event | None, trace_id: str, on_lost=None, log_queries: bool = True,
+                         **reply_kwargs):
+        """帶著 `tools` 叫 `generate_reply`（情報、網搜、聊天搜尋、讀圖同一個工具輪），回結果；使用者按取消、或不是
+        使用者按的取消（底層連線出錯時的連帶取消，先叫 `on_lost`）回 None。`claude` 給了就照它算帳（要在建 task
+        之前設好：task 建立時複製當下的 context）。`log_queries=False` 時 log 只記次數不記查詢字（乾爹串的內容不進紀錄）。
+        `reply_kwargs` 是交給 `generate_reply` 的其他參數（題目、系統提示詞、上下文、模型…）。"""
+        intel_mode, intel_meta = tools.intel_mode, tools.intel_meta
+        image_session = tools.image_session
         image_tools = image_session.tools if image_session is not None else None
+        web_tools, chat_tools = tools.web, tools.chat
 
         async def _generate(tool_runner=None):
             # 讀圖工具真的交給模型了（情報有連上）才多給：模型常把一般的輪數用在重搜、多讀一篇，讀圖那一步就沒輪到
             offered = _offers(tool_runner, image_tools)
             image_rounds = IMAGE_SETTINGS.image_tool_rounds if offered else 0
             return await self.llm_service.generate_reply(
-                prompt=llm_question,
-                system=inputs.system_prompt,
-                chat_context=inputs.chat_context,
-                bot_history=inputs.bot_history,
-                persona_context=inputs.persona_context,
-                target_profiles=inputs.target_profiles,
-                web_context=inputs.web_context,
-                deleted_messages=inputs.deleted_messages,
-                images=inputs.image_payload,
-                model=target_model,
-                think=target_think,
-                asker_profile=inputs.asker_profile,
-                asker_display_name=inputs.asker_display_name,
-                bot_display_name=bot_display_name,
-                # 閒置 1h 後才釋放 VRAM，避開反覆 unload/reload 觸發的 Windows
-                # ephemeral port 與 runner crash（Ollama 時代的實戰教訓，值刻意保留）。
-                # ⚠️ 只有 Ollama 吃這個值：Lemonade 沒有 TTL 概念，會被
-                # `_build_chat_extra_body` 丟進 ignored。Lemonade 下要讓出 VRAM 只有
-                # 一條路——產圖排程在 `gpu_exclusive` 內呼叫 `LLMService.release_model()`。
-                keep_alive="1h",
-                trace_id=inputs.trace_id,
+                **reply_kwargs,
+                trace_id=trace_id,
                 tool_runner=tool_runner,
                 max_tool_rounds=INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if offered else 0),
                 separate_tools=frozenset(tool["function"]["name"] for tool in image_tools.tools) if offered else frozenset(),
@@ -1180,38 +1253,12 @@ class LLMCommands(commands.Cog):
                 # 兩輪都用在搜尋、第二次才搜到對題的那篇時，還能再讀它的全文（只放讀全文、不能再搜）
                 after_limit_tools=frozenset({FETCH_TOOL}),
                 after_limit_rounds=INTEL_SETTINGS.fetch_rounds_after_limit,
-                # 不給日期的話，問「現在開著哪些卡池」她只能猜現在是哪一版（實測猜成三個版本前）；放 user 段不動快取
-                today=today_label(datetime.now(APP_TZ)),
-                # Claude 的上限連思考一起算，至少要留 16K（ClaudeCall 的預設）
-                max_tokens=inputs.claude.max_tokens if inputs.claude is not None else ASKAI_SETTINGS.answer_max_tokens,
             )
 
-        # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
-        web_mode = inputs.web_mode
-        web_tools = WebSearchTools(
-            settings=WEB_SETTINGS,
-            # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
-            screen=_member_name_screen(interaction.guild, [interaction.user.id, *inputs.mention_anchors]),
-            fallback=_web_fallback(target_model, interaction.user.id, inputs.trace_id),
-        ) if web_mode == "tool" else None
-        # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
-        # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述
-        chat_tools = None
-        if switches.current().askai_chat_search_mode == "on" and interaction.guild:
-            client_user = getattr(getattr(interaction, "client", None), "user", None)
-            chat_tools = ChatSearchTools(
-                settings=CHAT_SEARCH_SETTINGS,
-                member_names=member_names_from_guild(interaction.guild), channel_names=_channel_names(interaction.guild),
-                allowed_channel_ids=visible_channel_ids(interaction.guild, interaction.user),
-                self_id=str(client_user.id) if client_user else None,
-                pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
-            )
-
-        # 用 asyncio.Task 包裝，取消時可中斷 LLM 的 HTTP 請求；查情報、查網路都在同一個 task 裡，按取消時一起中斷。
-        # 高階題的帳（claude_call）要在建 task 之前設好：task 建立時複製當下的 context
-        with claude_call(inputs.claude) if inputs.claude is not None else contextlib.nullcontext():
+        # 用 asyncio.Task 包裝，取消時可中斷 LLM 的 HTTP 請求；查情報、查網路都在同一個 task 裡，按取消時一起中斷
+        with claude_call(claude) if claude is not None else contextlib.nullcontext():
             llm_task = asyncio.create_task(run_with_intel(
-                _generate, question=inputs.resolved_question, enabled=intel_mode == "on", meta=intel_meta,
+                _generate, question=question, enabled=intel_mode == "on", meta=intel_meta,
                 settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
                 with_intel=[image_tools] if image_tools is not None else [],
                 after_fetch=image_session.attach if image_session is not None else None,
@@ -1236,37 +1283,35 @@ class LLMCommands(commands.Cog):
         if llm_task.cancelled():
             # 不是使用者按的取消，回答卻被取消了（例如底層連線出錯時的連帶取消）：當成這次失敗、正常結束，
             # 別讓 CancelledError 一路穿出去——排隊的工作者接不到它會整個結束，後面排隊的人都卡住
-            logger.error("askai 回答意外被取消 trace=%s", inputs.trace_id)
-            if thinking_msg:
-                try:
-                    await thinking_msg.edit(content="⚠️ 這次沒有順利回答，請再試一次。", view=None)
-                except Exception:
-                    pass
+            logger.error("askai 回答意外被取消 trace=%s", trace_id)
+            if on_lost is not None:
+                await on_lost()
             return None
         llm_result = llm_task.result()
 
+        def shown(query) -> object:
+            return query if log_queries else "…"
+
         if intel_mode == "on":
             intel_calls = intel_meta.get("calls") or []
-            logger.info("askai 查情報 trace=%s 連上=%s 呼叫=%s", inputs.trace_id, intel_meta.get("connected"),
+            logger.info("askai 查情報 trace=%s 連上=%s 呼叫=%s", trace_id, intel_meta.get("connected"),
                         [(c.get("tool"), c.get("elapsed_ms"), c.get("error") or len(c.get("result_ids") or []))
                          for c in intel_calls])
         if image_session is not None:
             intel_meta["images"] = {"ocr_model": image_session.ocr_model, "calls": image_session.calls}
-            logger.info("askai 讀圖 trace=%s 讀字模型=%s 經過=%s", inputs.trace_id, image_session.ocr_model or "沒有（主模型代讀）",
+            logger.info("askai 讀圖 trace=%s 讀字模型=%s 經過=%s", trace_id, image_session.ocr_model or "沒有（主模型代讀）",
                         [(c.get("tool"), c.get("id"), c.get("elapsed_ms"), c.get("error") or c.get("read_now"))
                          for c in image_session.calls])
         if web_tools is not None:
-            inputs.web_meta["calls"] = web_tools.calls
-            logger.info("askai 網路搜尋 trace=%s 呼叫=%s", inputs.trace_id,
-                        [(c.get("kind"), c.get("query"), c.get("elapsed_ms"),
+            logger.info("askai 網路搜尋 trace=%s 呼叫=%s", trace_id,
+                        [(c.get("kind"), shown(c.get("query")), c.get("elapsed_ms"),
                           c.get("error") or f"{c.get('result_count')} 筆＋答案 {c.get('answer_count', 0)}")
                          for c in web_tools.calls])
         if chat_tools is not None:
-            inputs.chat_search_meta = {"mode": "on", "calls": chat_tools.calls}
-            logger.info("askai 聊天搜尋 trace=%s 呼叫=%s", inputs.trace_id,
-                        [(c.get("mode"), c.get("query"), c.get("elapsed_ms"), c.get("error") or c.get("result_count"))
+            logger.info("askai 聊天搜尋 trace=%s 呼叫=%s", trace_id,
+                        [(c.get("mode"), shown(c.get("query")), c.get("elapsed_ms"), c.get("error") or c.get("result_count"))
                          for c in chat_tools.calls])
-        return llm_result, intel_meta, web_tools
+        return llm_result
 
     async def _prepare_image_payload(
         self,

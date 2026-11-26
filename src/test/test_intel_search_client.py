@@ -367,14 +367,14 @@ class AskaiWiringTests(unittest.TestCase):
         self.assertRegex(self.askai, re.compile(r'WebSearchTools\(\s*settings=WEB_SETTINGS,.*?\) if web_mode == "tool" else None',
                                                 re.DOTALL))
         self.assertIn("also=[tools for tools in (web_tools, chat_tools) if tools is not None]", self.askai)
-        self.assertIn('web_meta["calls"] = web_tools.calls', self.askai)
+        self.assertIn('web_meta["calls"] = tools.web.calls', self.askai)
         # 關鍵字模式：只有直接答案（匯率、天氣）沒有網頁時，也要給模型
         self.assertIn("if outcome.results or outcome.answers:", self.askai)
         self.assertIn("format_web_context_lines(outcome.results, outcome.answers)", self.askai)
 
     def test_image_reading_is_wired_in_behind_its_switch(self):
         self.assertIn('if switches.current().askai_image_read_mode != "on":', self.askai)
-        self.assertIn('image_session = await self._image_read_session(inputs.trace_id) if intel_mode == "on" else None', self.askai)
+        self.assertIn('image_session = await self._image_read_session(trace_id) if intel_mode == "on" else None', self.askai)
         self.assertIn("after_fetch=image_session.attach if image_session is not None else None", self.askai)
         self.assertIn("max_tool_rounds=INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if offered else 0),",
                       self.askai)

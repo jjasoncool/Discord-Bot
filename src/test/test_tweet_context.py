@@ -161,7 +161,7 @@ class WiredInTests(unittest.TestCase):
         with open(os.path.join(SRC_DIR, "commands", "llm_commands.py"), encoding="utf-8") as f:
             askai = f.read()
         self.assertIn("await expand_tweets(question)", askai)
-        self.assertIn("prompt=llm_question,", askai)
+        self.assertIn("prompt=inputs.llm_question,", askai)
 
 
 if __name__ == "__main__":

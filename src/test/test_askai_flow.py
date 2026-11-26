@@ -731,6 +731,37 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(h.sent[0].endswith(f"-# {lc.PREMIUM_NOT_SPONSOR}"))
 
 
+class AskaiToolReplyTests(unittest.IsolatedAsyncioTestCase):
+    """工具輪抽成 `askai_tools`／`tool_reply` 給乾爹串共用：查詢字可以不進 log；bot 自己的錨點名字。"""
+
+    async def test_queries_can_be_kept_out_of_the_log(self):
+        h = _Harness(web_mode="tool", chat_mode="on")
+        stack = contextlib.ExitStack()
+        for patch in h.patches():
+            stack.enter_context(patch)
+        self.addCleanup(stack.close)
+        h.web_tool_calls = [{"kind": "general", "query": "秘密的查詢字", "result_count": 1}]
+        tools = await h.cog.askai_tools(guild=_interaction().guild, user=_interaction().user, model="主模型",
+                                        trace_id="t1")
+        tools.chat.calls[0]["query"] = "秘密的聊天搜尋"
+        for log_queries, shown in ((True, True), (False, False)):
+            with self.subTest(log_queries=log_queries):
+                with self.assertLogs(lc.logger, "INFO") as logs:
+                    result = await h.cog.tool_reply(tools, question="q", claude=None, cancel_event=None, trace_id="t1",
+                                                    log_queries=log_queries, prompt="q", model="主模型")
+                text = "\n".join(logs.output)
+                self.assertEqual(shown, "秘密的查詢字" in text)
+                self.assertEqual(shown, "秘密的聊天搜尋" in text)
+                self.assertIn("askai 網路搜尋 trace=t1", text, "次數照記")
+                self.assertEqual("回答在這", result.reply)
+
+    def test_the_bots_anchor_name(self):
+        me = SimpleNamespace(id=5555, display_name="柔喵", name="bot")
+        self.assertTrue(lc.bot_anchor(SimpleNamespace(me=me), None).startswith("柔喵#"), "伺服器暱稱優先")
+        self.assertTrue(lc.bot_anchor(None, SimpleNamespace(user=me)).startswith("柔喵#"))
+        self.assertIsNone(lc.bot_anchor(None, SimpleNamespace(user=None)))
+
+
 class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
     """選了高階之後：誰能用、排哪條隊；乾爹串裡不能用 /askai。"""
 
