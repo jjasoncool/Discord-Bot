@@ -8,6 +8,10 @@
 **主名字一律用 Discord 顯示名稱**，其他名字放「名字對照」（`name_map_lines`），用同一個
 `#尾碼`（`llm.preprocess.person_anchor`）掛在一起。Discord 名字每次從 bot 的成員快取讀——改名時
 Discord 會推送、快取自動更新，不另存資料庫。帳號名在聊天畫面上看不到，不收。
+
+**給 search-mcp 的名字片段**：search-mcp 沒有 Discord，查詢字送出網前的名字檢查讀 bot 匯出的那份
+（`export_name_parts`／`exported_name_parts`，`settings/runtime/member_name_parts.json`，不進版控）。
+bot 啟動後、每小時、有人加入或離開時重新匯出，改暱稱、改自介最慢一小時跟上。
 """
 from __future__ import annotations
 
@@ -15,6 +19,11 @@ import re
 from typing import Any, Iterable, Mapping, Optional
 
 from llm.preprocess import person_anchor
+from sys_settings.paths import runtime_path
+from utils import runtime_file
+
+#: 給 search-mcp 的群友名字片段：bot 寫、search-mcp 讀
+MEMBER_NAME_PARTS_PATH = runtime_path("member_name_parts.json")
 
 #: 自介暱稱欄、印象稱呼欄裡分隔多個暱稱的符號（「柔喵, 阿喵」）。不含空白——顯示名稱本身常有空白
 _NICKNAME_SEP = re.compile(r"[,，、/／;；|｜]+")
@@ -182,3 +191,14 @@ def name_map_lines(
 def display_names(member_names: Optional[Mapping[str, list[str]]]) -> dict[str, str]:
     """`member_names_from_guild` 的結果 → author_id → 顯示名稱。"""
     return {uid: names[0] for uid, names in (member_names or {}).items() if names}
+
+
+def export_name_parts(parts: Iterable[str], *, updated_at: str) -> None:
+    """把名字檢查用的片段（`name_parts` 的結果）寫給 search-mcp。"""
+    runtime_file.save(MEMBER_NAME_PARTS_PATH, {"parts": sorted({str(p) for p in parts if p}), "updated_at": updated_at})
+
+
+def exported_name_parts() -> Optional[list[str]]:
+    """bot 匯出的名字片段；bot 還沒匯出過（沒有檔或內容不對）回 None。"""
+    parts = runtime_file.load(MEMBER_NAME_PARTS_PATH).get("parts")
+    return [str(p) for p in parts] if isinstance(parts, list) else None

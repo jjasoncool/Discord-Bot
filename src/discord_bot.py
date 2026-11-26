@@ -4,6 +4,7 @@ import time
 import logging
 import asyncio
 import json
+from datetime import datetime
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -253,8 +254,8 @@ def _start_once(task_attr: str, name: str, factory, started_log: str) -> None:
 
 
 def _start_background_loops() -> None:
-    """六個該一直跑的迴圈：四個定期工作（三個定期寫入、從 raw 補寫聊天向量庫）用 `periodic`，
-    兩個要算時刻的排程（每日維護、日記）在各自的模組。"""
+    """七個該一直跑的迴圈：五個定期工作（三個定期寫入、從 raw 補寫聊天向量庫、給 search-mcp 匯出群友名字片段）用
+    `periodic`，兩個要算時刻的排程（每日維護、日記）在各自的模組。"""
     from llm.ambient import ambient_diary, ambient_memory
     from llm.persona import daily_maintenance
     from llm.storage import chat_index_backfill, raw_message_store, store_chat
@@ -281,6 +282,27 @@ def _start_background_loops() -> None:
                 "每日維護排程已啟動（每日 04:00 UTC+8，含啟動補跑檢查）")
     _start_once("_diary_task", "日記排程", lambda: ambient_diary.schedule_loop(bot),
                 "AI 日記定期排程已啟動（每日 00:00 UTC+8）")
+    _start_once("_name_parts_task", "群友名字片段匯出",
+                lambda: periodic(_NAME_PARTS_EVERY, _export_member_name_parts, name="群友名字片段匯出",
+                                 first_after=_NAME_PARTS_FIRST_AFTER),
+                "群友名字片段匯出已啟動（每 %d 秒）" % _NAME_PARTS_EVERY)
+
+
+#: 給 search-mcp 的群友名字片段多久重新匯出一次（改暱稱、改自介最慢這麼久跟上），與啟動後多久做第一次（等成員快取）
+_NAME_PARTS_EVERY = 3600
+_NAME_PARTS_FIRST_AFTER = 30
+
+
+async def _export_member_name_parts() -> None:
+    """search-mcp 檢查網搜查詢字裡的群友名字要用：每個伺服器全體成員的 Discord 名字加上自介、印象裡的暱稱
+    （跟插話同一份 `name_parts_for`），寫成 member_name_parts.json。"""
+    from llm.ambient.ambient_search import name_parts_for
+    from llm.persona.member_names import export_name_parts
+    from sys_settings.time_settings import APP_TZ
+    parts: set[str] = set()
+    for guild in bot.guilds:
+        parts |= await name_parts_for(guild, [member.id for member in guild.members])
+    await asyncio.to_thread(export_name_parts, parts, updated_at=datetime.now(APP_TZ).isoformat())
 
 
 async def _ensure_tables() -> None:
@@ -596,6 +618,7 @@ def _refresh_person_anchors() -> None:
 async def on_member_join(member):
     """新成員加入 → 在歡迎頻道發歡迎訊息（未綁歡迎頻道則靜默）。"""
     _refresh_person_anchors()
+    spawn(_export_member_name_parts(), name="群友名字片段匯出")
     from services.community.member_welcome import send_welcome
     await send_welcome(member)
 
@@ -603,6 +626,7 @@ async def on_member_join(member):
 @bot.event
 async def on_member_remove(member):
     _refresh_person_anchors()
+    spawn(_export_member_name_parts(), name="群友名字片段匯出")
 
 async def auto_start_article_monitor(bot):
     """自動啟動官方文章更新功能"""

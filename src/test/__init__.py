@@ -76,6 +76,11 @@ if _TEST_RUN:
         raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的乾爹串登記表")
 
     _sponsor_store._default_db = _no_real_sponsor_db
+
+    # 給 search-mcp 的群友名字片段也寫到暫存檔
+    from llm.persona import member_names as _member_names  # noqa: E402
+
+    _member_names.MEMBER_NAME_PARTS_PATH = str(Path(_lock_dir) / "member_name_parts.json")
     # 測試不拿真的 Claude 金鑰：容器的環境變數有正式的金鑰，漏了替身的測試打不到 API、扣不到錢
     for _key in [key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_"))]:
         del os.environ[_key]

@@ -42,6 +42,7 @@ from mcp.client.client import Client
 from llm.client.tool_calls import ToolArgumentError, ToolRunner, combine_runners, parse_arguments
 from utils import hot_files
 from sys_settings.llm_settings import AskAIIntelSettings
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +171,9 @@ async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelS
     instructions = hot_files.read_text(settings.rules_path, label="情報查詢規則")
     if after_fetch is not None and after_fetch_rules.strip():
         instructions = f"{instructions.rstrip()}\n\n{after_fetch_rules.strip()}" if instructions.strip() else after_fetch_rules.strip()
-    return IntelSearchSession(target, list(listed.tools), question=question, settings=settings,
+    # search-mcp 給 Hermes 的網路搜尋不給 /askai 與插話：它們有自己的 web_search，同名會撞、也會繞過自己的輪數與額度
+    offered = [tool for tool in listed.tools if tool.name != INTERNET_SEARCH_TOOL]
+    return IntelSearchSession(target, offered, question=question, settings=settings,
                               instructions=instructions, after_fetch=after_fetch)
 
 

@@ -13,6 +13,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sys_settings.paths import ARTICLES_DB
 
 
+#: search-mcp 給 Hermes 的網路搜尋工具名稱。不叫 web_search：/askai 自己有一個 web_search，讀 search-mcp 的工具清單時
+#: 照這個名字濾掉，兩個同名會撞
+INTERNET_SEARCH_TOOL = "internet_search"
+
+
 class SearchSettings(BaseSettings):
     #: scraper 的資料庫；只用唯讀方式開（`sys_settings.paths.sqlite_readonly_uri`）
     articles_db_path: Path = ARTICLES_DB

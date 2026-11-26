@@ -1,4 +1,4 @@
-"""MCP server：把情報搜尋（`services.search`）包成兩個工具，給 LLM 客戶端呼叫。
+"""MCP server：把情報搜尋（`services.search`）包成兩個工具，另加一個網路搜尋工具，給 LLM 客戶端呼叫。
 
 兩種跑法：
   - 常駐（正式）：docker-compose 的 `search-mcp` 服務執行 `python -m llm.mcp_server --http`，聽 8765 port
@@ -12,10 +12,16 @@ bot（/askai）也是這裡的 MCP 客戶端（`llm.retrievers.intel`，連 `htt
 search-mcp 容器、也只該有一個行程在寫，所以 bot 不直接 import `services.search`。
 
 **stdio 模式下 stdout 是協定通道**：不能 print，log 一律寫 `mcp_server.log`（見 `main`）。
+
+網路搜尋（`internet_search`，名稱在 `sys_settings.search_settings.INTERNET_SEARCH_TOOL`）：給 Hermes 用（它連不到外網），
+包 /askai 同一份 `WebSearchTools`（SearXNG、題目類型的路由），/askai 讀工具清單時濾掉這個。查詢字送出前檢查群友名字，
+名字片段讀 bot 匯出的那份（`llm.persona.member_names.exported_name_parts`），還沒匯出時也當成有問題（記下或擋，
+照 `AskAIWebSettings.name_check`）。SearXNG 壞掉時改請 bot 代查 Claude 網搜，等 Claude 客戶端上線再接。
 """
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import time
 from typing import Any, Literal, Optional
@@ -24,8 +30,11 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
+from llm.persona.member_names import exported_name_parts, query_names_member
+from llm.retrievers.web.tools import WebSearchTools
 from services.search import SOURCES, DocumentNotFound, IndexTooNew, SearchIndex, default_index
-from sys_settings.search_settings import SEARCH_SETTINGS
+from sys_settings.llm_settings import AskAIWebSettings
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +124,29 @@ def fetch(id: str, page: int = 1) -> dict[str, Any]:  # noqa: A002 — 參數名
             "published_at": doc.published_at,
         },
     }
+
+
+async def _member_name_screen(query: str) -> Optional[str]:
+    """查詢字裡有群友名字或識別碼就回原因；bot 還沒匯出名字片段時也回原因（沒檢查到不能當成沒問題）。"""
+    parts = exported_name_parts()
+    if parts is None:
+        return "群友名單還沒準備好"
+    return query_names_member(query, parts)
+
+
+@server.tool(name=INTERNET_SEARCH_TOOL, description=(
+    "搜尋網路（SearXNG 轉 Yahoo、DuckDuckGo 等），查新聞、名詞、梗、遊戲以外的資料用；鳴潮的公告與攻略先用 search。"
+    "query 寫關鍵字；kind 是題目類型：general（一般，預設）、news（新聞，照日期新到舊）、weather（天氣，只寫英文地名）、"
+    "currency（匯率，寫成「1 USD to TWD」）。結果是標題、網址、摘要與日期；直接答案（匯率、天氣）在 answers。"
+    "不要查群友的名字或帳號：含群友名字的查詢字會被記下或擋掉。"
+))
+async def internet_search(query: str, kind: str = "general") -> dict[str, Any]:
+    tools = WebSearchTools(settings=AskAIWebSettings(), instructions="", screen=_member_name_screen)
+    payload = json.loads(await tools.execute("web_search", {"query": query, "kind": kind}))
+    call = tools.calls[-1] if tools.calls else {}
+    logger.info("internet_search kind=%s 結果=%s 名字檢查=%s 錯誤=%s", kind, call.get("result_count"),
+                call.get("name_check", "-"), call.get("error", "-"))
+    return payload
 
 
 def http_options() -> dict[str, Any]:

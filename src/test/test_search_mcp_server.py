@@ -1,7 +1,10 @@
 """MCP server（`llm/mcp_server.py`）：情報搜尋包給 LLM 客戶端的那一層。
 
 守的底線：
-  - 只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）
+  - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有一個給 Hermes 的網路搜尋
+    （`internet_search`，/askai 讀清單時濾掉）
+  - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
+    bot 還沒匯出名字片段時也當成有問題
   - `sources` 能選的值由來源登記表產生，跟 `services.search.SOURCES` 永遠一致
   - 每筆結果都標明來源、是否官方、連結，模型才能分開講官方與玩家說法並附連結
   - 參數錯（不認得的來源、沒有的 id）要把**可讀的原因**送回模型，讓它改參數重試
@@ -29,7 +32,9 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError  # no
 from llm import mcp_server  # noqa: E402
 from services.search import SOURCES  # noqa: E402
 from services.search.text import normalize  # noqa: E402
-from sys_settings.search_settings import SEARCH_SETTINGS  # noqa: E402
+from llm.retrievers.web import WebResult, WebRetrievalOutcome  # noqa: E402
+from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
 from test.test_search_rerank import StubReranker  # noqa: E402
 
@@ -62,9 +67,42 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         mcp_server.index_provider = self._original_provider
         super().tearDown()
 
-    async def test_exposes_exactly_search_and_fetch(self):
+    async def test_exposes_search_fetch_and_the_internet_search(self):
         tools = await mcp_server.server.list_tools()
-        self.assertEqual({t.name for t in tools}, {"search", "fetch"})
+        self.assertEqual({t.name for t in tools}, {"search", "fetch", INTERNET_SEARCH_TOOL})
+
+    async def _internet(self, query, *, parts, name_check="record", kind="general"):
+        searched = []
+
+        async def fake_search(q, **kwargs):
+            searched.append(q)
+            return WebRetrievalOutcome(results=[WebResult(title="t", url="https://n.example/1", snippet="s",
+                                                          engine="yahoo", published_date=None)], meta={})
+
+        settings = AskAIWebSettings().model_copy(update={"name_check": name_check})
+        with mock.patch("llm.retrievers.web.tools.search_web", side_effect=fake_search), \
+                mock.patch.object(mcp_server, "exported_name_parts", lambda: parts), \
+                mock.patch.object(mcp_server, "AskAIWebSettings", lambda: settings):
+            result = await mcp_server.server.call_tool(INTERNET_SEARCH_TOOL, {"query": query, "kind": kind})
+        return result.structured_content, searched
+
+    async def test_internet_search_goes_through_the_shared_web_tool(self):
+        payload, searched = await self._internet("鳴潮 演唱會 新聞", parts=["小乙"], kind="news")
+        self.assertEqual(searched, ["鳴潮 演唱會 新聞"])
+        self.assertEqual(payload["results"][0]["url"], "https://n.example/1")
+
+    async def test_internet_search_records_or_blocks_member_names(self):
+        with self.assertLogs("llm.retrievers.web.tools", "INFO"):
+            payload, searched = await self._internet("小乙 生日", parts=["小乙"])
+        self.assertEqual(searched, ["小乙 生日"], "先只記錄：照查")
+        with self.assertLogs("llm.retrievers.web.tools", "INFO"):
+            payload, searched = await self._internet("小乙 生日", parts=["小乙"], name_check="block")
+        self.assertEqual(searched, [])
+        self.assertIn("群友的名字", payload["error"])
+        with self.assertLogs("llm.retrievers.web.tools", "INFO"):
+            payload, searched = await self._internet("今天新聞", parts=None, name_check="block")
+        self.assertEqual(searched, [], "名字片段還沒匯出：當成有問題")
+        self.assertIn("群友名單還沒準備好", payload["error"])
 
     async def test_source_choices_come_from_the_registry(self):
         tools = {t.name: t for t in await mcp_server.server.list_tools()}

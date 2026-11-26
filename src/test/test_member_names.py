@@ -213,5 +213,37 @@ class RetrievalLookupTests(unittest.TestCase):
         self.assertIn([NUONUO], alias_params[0], "Discord 名字對到的人要進找人查詢")
 
 
+class ExportedNamePartsTests(unittest.TestCase):
+    """給 search-mcp 的名字片段：bot 寫、search-mcp 讀；去重排序；沒匯出過回 None。"""
+
+    def setUp(self):
+        import tempfile
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(mn, "MEMBER_NAME_PARTS_PATH", os.path.join(tmp, "parts.json")))
+
+    def test_written_parts_come_back_deduplicated_and_sorted(self):
+        self.assertIsNone(mn.exported_name_parts())
+        mn.export_name_parts(["阿丙", "小乙", "阿丙", ""], updated_at="2026-11-26T16:00:00+08:00")
+        self.assertEqual(mn.exported_name_parts(), ["小乙", "阿丙"])
+
+    def test_the_bot_exports_every_member_of_every_server(self):
+        import asyncio
+
+        import discord_bot
+        seen = []
+
+        async def fake_parts(guild, ids):
+            seen.append((guild.id, list(ids)))
+            return frozenset({f"名{guild.id}"})
+
+        guilds = [SimpleNamespace(id=1, members=[SimpleNamespace(id=11), SimpleNamespace(id=12)]),
+                  SimpleNamespace(id=2, members=[SimpleNamespace(id=21)])]
+        with mock.patch.object(type(discord_bot.bot), "guilds", new_callable=mock.PropertyMock, return_value=guilds), \
+                mock.patch("llm.ambient.ambient_search.name_parts_for", fake_parts):
+            asyncio.run(discord_bot._export_member_name_parts())
+        self.assertEqual(seen, [(1, [11, 12]), (2, [21])])
+        self.assertEqual(mn.exported_name_parts(), ["名1", "名2"])
+
+
 if __name__ == "__main__":
     unittest.main()

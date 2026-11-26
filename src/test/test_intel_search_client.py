@@ -76,7 +76,7 @@ class IntelSessionTests(_IntelServerBase):
         session = await self.prepare()
         tools = {t["function"]["name"]: t["function"] for t in session.tools}
 
-        self.assertEqual(set(tools), {"search", "fetch"})
+        self.assertEqual(set(tools), {"search", "fetch"}, "search-mcp 給 Hermes 的網路搜尋不給 /askai 與插話")
         self.assertIn("query", tools["search"]["parameters"]["properties"])
         self.assertIn("question", tools["search"]["parameters"]["properties"])
         self.assertTrue(tools["fetch"]["description"])
