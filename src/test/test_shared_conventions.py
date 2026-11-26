@@ -983,6 +983,12 @@ def _find_guardrails_path_uses(path: Path) -> list[int]:
 
 RULES = [
     Rule(
+        name="anthropic 套件（Claude 的官方 SDK）",
+        pattern=r"^\s*(import\s+anthropic\b|from\s+anthropic\b)",
+        canonical="llm.client.anthropic_client（ClaudeClient；轉換、錯誤分類、金鑰都在那裡，別處不要自己叫套件）",
+        allowed={"llm/client/anthropic_client.py"},
+    ),
+    Rule(
         name="回答裡有沒有工具呼叫漏成的文字",
         finder=_find_tool_call_text_checks,
         canonical="llm.client.tool_calls.has_tool_call_text（generate_reply 在工具輪之後的每個出口都檢查）",

@@ -8,6 +8,8 @@
 - `UsagePart`：一段用量（模型、各種 token、網搜次數）。官方換手（Claude 擋下、改由另一顆接手）時一次呼叫有好幾段。
 - `part_from_usage(model, usage)`：API 回應裡的 `usage`（dict）→ `UsagePart`：快取寫入有分 5 分鐘、1 小時就照分的，
   沒分就全算 5 分鐘；網搜次數讀 `server_tool_use.web_search_requests`。轉送端點與 Claude 客戶端共用。
+- `parts_from_usage(model, usage)`：同上，但官方換手時照 `usage.iterations` 每一段實際跑的模型拆開（`message`、
+  `fallback_message`；其他種類的不算），網搜次數算在最後一段；沒有 `iterations` 就是一段。
 - `cost_usd(parts, prices)`：照每段實際跑的模型計價；價目表沒有那顆模型丟 `UnknownModelPrice`。
 - `estimate_usd(model, prices, input_tokens=, max_tokens=)`：送出前預扣的估計：輸入全部照沒有快取算，輸出照上限算。
 - `Charge(workspace, feature, user_id=, ref=)`：這筆算誰的。`workspace` 是 `SPONSOR`（乾爹）或 `NIGHTLY`（夜間）。
@@ -240,6 +242,26 @@ def part_from_usage(model: str, usage: Mapping[str, Any]) -> UsagePart:
                      cache_read_tokens=count(usage.get("cache_read_input_tokens")),
                      cache_write_5m_tokens=write_5m, cache_write_1h_tokens=write_1h,
                      output_tokens=count(usage.get("output_tokens")), web_searches=count(server.get("web_search_requests")))
+
+
+#: `usage.iterations` 裡算錢的那幾種：模型本身那一段、官方換手後接手的那一段
+_PRICED_ITERATIONS = ("message", "fallback_message")
+
+
+def parts_from_usage(model: str, usage: Mapping[str, Any]) -> list[UsagePart]:
+    """一次呼叫的用量 → 每段實際跑的模型各一段（官方換手時不只一段）。"""
+    iterations = usage.get("iterations")
+    entries = [entry for entry in iterations if isinstance(entry, Mapping) and entry.get("type") in _PRICED_ITERATIONS] \
+        if isinstance(iterations, list) else []
+    if not entries:
+        return [part_from_usage(model, usage)]
+    parts = [part_from_usage(str(entry.get("model") or model), entry) for entry in entries]
+    searches = part_from_usage(model, usage).web_searches
+    if searches:
+        last = parts[-1]
+        parts[-1] = UsagePart(last.model, last.input_tokens, last.cache_read_tokens, last.cache_write_5m_tokens,
+                              last.cache_write_1h_tokens, last.output_tokens, searches)
+    return parts
 
 
 def cost_usd(parts: Iterable[UsagePart], prices: Mapping[str, ClaudeModelPrice]) -> float:

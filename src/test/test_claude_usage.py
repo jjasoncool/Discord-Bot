@@ -153,6 +153,20 @@ class CostTests(unittest.TestCase):
         unsplit = cu.part_from_usage("m-a", {"cache_creation_input_tokens": 30, "output_tokens": None})
         self.assertEqual(unsplit, cu.UsagePart("m-a", cache_write_5m_tokens=30), "沒分就全算 5 分鐘；缺的、不是數字的當 0")
 
+    def test_a_fallback_call_is_split_by_the_model_that_ran(self):
+        usage = {"input_tokens": 300, "output_tokens": 70, "server_tool_use": {"web_search_requests": 1},
+                 "iterations": [{"type": "message", "model": "m-b", "input_tokens": 100, "output_tokens": 20,
+                                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                                {"type": "compaction", "input_tokens": 999, "output_tokens": 9},
+                                {"type": "fallback_message", "model": "m-a", "input_tokens": 200, "output_tokens": 50,
+                                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}]}
+        self.assertEqual(cu.parts_from_usage("m-b", usage),
+                         [cu.UsagePart("m-b", input_tokens=100, output_tokens=20),
+                          cu.UsagePart("m-a", input_tokens=200, output_tokens=50, web_searches=1)])
+        self.assertEqual(cu.parts_from_usage("m-a", {"input_tokens": 5}), [cu.UsagePart("m-a", input_tokens=5)])
+        no_model = {"iterations": [{"type": "message", "input_tokens": 1, "output_tokens": 1}]}
+        self.assertEqual(cu.parts_from_usage("m-a", no_model)[0].model, "m-a", "message 那段沒寫模型就是請求的那顆")
+
     def test_a_model_missing_from_the_price_list_is_an_error_not_free(self):
         with self.assertRaises(cu.UnknownModelPrice):
             cu.cost_usd([cu.UsagePart("m-x", output_tokens=1)], PRICES)
