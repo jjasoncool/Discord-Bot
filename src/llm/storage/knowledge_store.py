@@ -1,6 +1,7 @@
 """夜間資料庫（新聞、名詞、梗）的七張表與存取：詞、別名、詞義、佐證、事件、人物、執行紀錄。
 
-架構定位：服務層（`llm.storage.knowledge_store`）。依賴 `sys_settings.llm_settings` 的連線（pgvector 那個 Postgres）；
+架構定位：服務層（`llm.storage.knowledge_store`）。依賴 `utils.pg_store`（pgvector 那個 Postgres 的連線、建表、例外）；
+  七張表在分區 `knowledge`（`knowledge.terms`、`aliases`、`senses`、`evidence`、`events`、`entities`、`runs`）；
   不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、夜間組工作包與寫回、發布、比對）、
   `commands.llm_commands.PersonalityCommands`（主控台的本週新升的、退回）、`commands.admin_status`（狀態面板重測：
   最近一輪、各狀態數量）。
@@ -31,19 +32,15 @@
 """
 from __future__ import annotations
 
-import functools
 import logging
-import threading
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Optional
 
-import psycopg2
-
-from sys_settings.llm_settings import LLMServiceSettings
+from sys_settings.pgvector_settings import KNOWLEDGE
+from utils.pg_store import PgStore, db_errors
 
 logger = logging.getLogger(__name__)
-T = TypeVar("T")
 
 #: 詞義的狀態：待確認（候選或草稿）→ 可信（驗證通過）；退回（群主不要）、退役（不再用）都不刪
 SENSE_STATUSES = ("pending", "trusted", "reverted", "retired")
@@ -53,7 +50,7 @@ SOURCES = ("nightly", "local", "manual")
 RUN_STATUSES = ("running", "done", "failed")
 
 _DDL = """
-CREATE TABLE IF NOT EXISTS knowledge_terms (
+CREATE TABLE IF NOT EXISTS knowledge.terms (
   id          BIGSERIAL PRIMARY KEY,
   term        TEXT NOT NULL UNIQUE,
   kind        TEXT NOT NULL DEFAULT 'public',
@@ -62,15 +59,15 @@ CREATE TABLE IF NOT EXISTS knowledge_terms (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS knowledge_aliases (
+CREATE TABLE IF NOT EXISTS knowledge.aliases (
   id          BIGSERIAL PRIMARY KEY,
-  term_id     BIGINT NOT NULL REFERENCES knowledge_terms(id),
+  term_id     BIGINT NOT NULL REFERENCES knowledge.terms(id),
   alias       TEXT NOT NULL,
   kind        TEXT NOT NULL DEFAULT 'alias',
   UNIQUE (term_id, alias)
 );
-CREATE INDEX IF NOT EXISTS knowledge_aliases_alias_idx ON knowledge_aliases (alias);
-CREATE TABLE IF NOT EXISTS knowledge_events (
+CREATE INDEX IF NOT EXISTS knowledge_aliases_alias_idx ON knowledge.aliases (alias);
+CREATE TABLE IF NOT EXISTS knowledge.events (
   id          BIGSERIAL PRIMARY KEY,
   event_date  DATE NOT NULL,
   title       TEXT NOT NULL,
@@ -81,10 +78,10 @@ CREATE TABLE IF NOT EXISTS knowledge_events (
   heat        DOUBLE PRECISION NOT NULL DEFAULT 0,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS knowledge_events_date_idx ON knowledge_events (event_date);
-CREATE TABLE IF NOT EXISTS knowledge_senses (
+CREATE INDEX IF NOT EXISTS knowledge_events_date_idx ON knowledge.events (event_date);
+CREATE TABLE IF NOT EXISTS knowledge.senses (
   id           BIGSERIAL PRIMARY KEY,
-  term_id      BIGINT NOT NULL REFERENCES knowledge_terms(id),
+  term_id      BIGINT NOT NULL REFERENCES knowledge.terms(id),
   meaning      TEXT NOT NULL DEFAULT '',
   group_usage  TEXT NOT NULL DEFAULT '',
   category     TEXT NOT NULL,
@@ -95,17 +92,17 @@ CREATE TABLE IF NOT EXISTS knowledge_senses (
   event_date   DATE,
   active_from  DATE,
   active_to    DATE,
-  event_id     BIGINT REFERENCES knowledge_events(id),
+  event_id     BIGINT REFERENCES knowledge.events(id),
   heat         DOUBLE PRECISION NOT NULL DEFAULT 0,
   verified_at  TIMESTAMPTZ,
   promoted_at  TIMESTAMPTZ,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS knowledge_senses_term_idx ON knowledge_senses (term_id, status);
-CREATE TABLE IF NOT EXISTS knowledge_evidence (
+CREATE INDEX IF NOT EXISTS knowledge_senses_term_idx ON knowledge.senses (term_id, status);
+CREATE TABLE IF NOT EXISTS knowledge.evidence (
   id          BIGSERIAL PRIMARY KEY,
-  sense_id    BIGINT NOT NULL REFERENCES knowledge_senses(id),
+  sense_id    BIGINT NOT NULL REFERENCES knowledge.senses(id),
   url         TEXT,
   message_id  BIGINT,
   quote       TEXT NOT NULL DEFAULT '',
@@ -114,13 +111,13 @@ CREATE TABLE IF NOT EXISTS knowledge_evidence (
   verify_note TEXT NOT NULL DEFAULT '',
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS knowledge_entities (
+CREATE TABLE IF NOT EXISTS knowledge.entities (
   id          BIGSERIAL PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
   aliases     TEXT[] NOT NULL DEFAULT '{}',
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS knowledge_runs (
+CREATE TABLE IF NOT EXISTS knowledge.runs (
   id             BIGSERIAL PRIMARY KEY,
   kind           TEXT NOT NULL,
   status         TEXT NOT NULL DEFAULT 'running',
@@ -139,62 +136,60 @@ CREATE TABLE IF NOT EXISTS knowledge_runs (
 
 # 詞：新的就插入；已經有的、不是手寫的才更新種類（手寫的夜間不碰）。回詞的 id
 _SQL_UPSERT_TERM = """
-INSERT INTO knowledge_terms (term, kind, source) VALUES (%s, %s, %s)
+INSERT INTO knowledge.terms (term, kind, source) VALUES (%s, %s, %s)
 ON CONFLICT (term) DO UPDATE SET kind = EXCLUDED.kind, updated_at = now()
-  WHERE knowledge_terms.source <> 'manual' OR EXCLUDED.source = 'manual'
+  WHERE terms.source <> 'manual' OR EXCLUDED.source = 'manual'
 RETURNING id
 """
-_SQL_TERM_ID = "SELECT id FROM knowledge_terms WHERE term = %s"
-_SQL_ADD_ALIAS = ("INSERT INTO knowledge_aliases (term_id, alias, kind) VALUES (%s, %s, %s)"
+_SQL_TERM_ID = "SELECT id FROM knowledge.terms WHERE term = %s"
+_SQL_ADD_ALIAS = ("INSERT INTO knowledge.aliases (term_id, alias, kind) VALUES (%s, %s, %s)"
                   " ON CONFLICT (term_id, alias) DO NOTHING")
 _TERM_COLUMNS = "t.id, t.term, t.kind, t.full_match, t.source"
-_SQL_FIND_TERM = (f"SELECT DISTINCT {_TERM_COLUMNS} FROM knowledge_terms t LEFT JOIN knowledge_aliases a ON a.term_id = t.id"
+_SQL_FIND_TERM = (f"SELECT DISTINCT {_TERM_COLUMNS} FROM knowledge.terms t LEFT JOIN knowledge.aliases a ON a.term_id = t.id"
                   " WHERE t.term = %s OR a.alias = %s ORDER BY t.id LIMIT 1")
-_SQL_FULL_MATCH = "UPDATE knowledge_terms SET full_match = %s, updated_at = now() WHERE id = %s"
-_SQL_CANDIDATES = (f"SELECT {_TERM_COLUMNS} FROM knowledge_terms t WHERE NOT EXISTS ("
-                   " SELECT 1 FROM knowledge_senses s WHERE s.term_id = t.id AND s.status IN ('trusted', 'reverted'))"
+_SQL_FULL_MATCH = "UPDATE knowledge.terms SET full_match = %s, updated_at = now() WHERE id = %s"
+_SQL_CANDIDATES = (f"SELECT {_TERM_COLUMNS} FROM knowledge.terms t WHERE NOT EXISTS ("
+                   " SELECT 1 FROM knowledge.senses s WHERE s.term_id = t.id AND s.status IN ('trusted', 'reverted'))"
                    " ORDER BY t.created_at, t.id LIMIT %s")
 _SENSE_COLUMNS = ("term_id", "meaning", "group_usage", "category", "status", "source", "author", "first_seen",
                   "event_date", "active_from", "active_to", "event_id", "heat")
-_SQL_ADD_SENSE = (f"INSERT INTO knowledge_senses ({', '.join(_SENSE_COLUMNS)}) VALUES ({', '.join(['%s'] * len(_SENSE_COLUMNS))})"
+_SQL_ADD_SENSE = (f"INSERT INTO knowledge.senses ({', '.join(_SENSE_COLUMNS)}) VALUES ({', '.join(['%s'] * len(_SENSE_COLUMNS))})"
                   " RETURNING id")
-_SQL_ADD_EVIDENCE = ("INSERT INTO knowledge_evidence (sense_id, url, message_id, quote, page_date, verified, verify_note)"
+_SQL_ADD_EVIDENCE = ("INSERT INTO knowledge.evidence (sense_id, url, message_id, quote, page_date, verified, verify_note)"
                      " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id")
 # 改詞義的狀態：夜間不改手寫的；升成可信時記升級時間（主控台列本週新升的）
-_SQL_SENSE_STATUS = ("UPDATE knowledge_senses SET status = %s, updated_at = now(),"
+_SQL_SENSE_STATUS = ("UPDATE knowledge.senses SET status = %s, updated_at = now(),"
                      " promoted_at = CASE WHEN %s = 'trusted' AND status <> 'trusted' THEN now() ELSE promoted_at END,"
                      " verified_at = CASE WHEN %s = 'trusted' THEN now() ELSE verified_at END"
                      " WHERE id = %s AND (%s = 'manual' OR source <> 'manual')")
 _SQL_PUBLISHED = """
 SELECT t.id, t.term, t.full_match, COALESCE(array_agg(DISTINCT a.alias) FILTER (WHERE a.alias IS NOT NULL), '{}'),
        s.id, s.meaning, s.group_usage, s.category, s.first_seen, s.event_date, s.active_from, s.active_to
-FROM knowledge_senses s JOIN knowledge_terms t ON t.id = s.term_id
-LEFT JOIN knowledge_aliases a ON a.term_id = t.id
+FROM knowledge.senses s JOIN knowledge.terms t ON t.id = s.term_id
+LEFT JOIN knowledge.aliases a ON a.term_id = t.id
 WHERE s.status = 'trusted'
 GROUP BY t.id, s.id ORDER BY t.id, s.id
 """
 _SQL_PROMOTED = ("SELECT s.id, t.term, s.meaning, s.group_usage, s.category, s.author, s.promoted_at"
-                 " FROM knowledge_senses s JOIN knowledge_terms t ON t.id = s.term_id"
+                 " FROM knowledge.senses s JOIN knowledge.terms t ON t.id = s.term_id"
                  " WHERE s.status = 'trusted' AND s.promoted_at >= %s ORDER BY s.promoted_at DESC, s.id DESC")
-_SQL_ADD_EVENT = ("INSERT INTO knowledge_events (event_date, title, summary, category, entity_ids, sources, heat)"
+_SQL_ADD_EVENT = ("INSERT INTO knowledge.events (event_date, title, summary, category, entity_ids, sources, heat)"
                   " VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s) RETURNING id")
-_SQL_EVENTS_BETWEEN = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge_events"
+_SQL_EVENTS_BETWEEN = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge.events"
                        " WHERE event_date >= %s AND event_date <= %s ORDER BY event_date, id")
-_SQL_UPSERT_ENTITY = ("INSERT INTO knowledge_entities (name, aliases) VALUES (%s, %s)"
+_SQL_UPSERT_ENTITY = ("INSERT INTO knowledge.entities (name, aliases) VALUES (%s, %s)"
                       " ON CONFLICT (name) DO UPDATE SET aliases = ("
-                      "  SELECT ARRAY(SELECT DISTINCT unnest(knowledge_entities.aliases || EXCLUDED.aliases))) RETURNING id")
-_SQL_ENTITIES = "SELECT id, name, aliases FROM knowledge_entities ORDER BY id"
-_SQL_EVENTS_FOR = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge_events"
+                      "  SELECT ARRAY(SELECT DISTINCT unnest(entities.aliases || EXCLUDED.aliases))) RETURNING id")
+_SQL_ENTITIES = "SELECT id, name, aliases FROM knowledge.entities ORDER BY id"
+_SQL_EVENTS_FOR = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge.events"
                    " WHERE entity_ids && %s::bigint[] ORDER BY event_date DESC, id DESC LIMIT %s")
-_SQL_START_RUN = "INSERT INTO knowledge_runs (kind) VALUES (%s) RETURNING id"
+_SQL_START_RUN = "INSERT INTO knowledge.runs (kind) VALUES (%s) RETURNING id"
 _SQL_LAST_RUN = ("SELECT kind, status, started_at, finished_at, candidates, checked, written, usd, note"
-                 " FROM knowledge_runs ORDER BY id DESC LIMIT 1")
-_SQL_SENSE_COUNTS = "SELECT status, count(*) FROM knowledge_senses GROUP BY status"
+                 " FROM knowledge.runs ORDER BY id DESC LIMIT 1")
+_SQL_SENSE_COUNTS = "SELECT status, count(*) FROM knowledge.senses GROUP BY status"
+#: 欄位名只會是 `_RUN_FIELDS` 裡的（先檢查過才拼進來）
+_SQL_FINISH_RUN = "UPDATE knowledge.runs SET {assignments}, finished_at = now() WHERE id = %s"
 _RUN_FIELDS = frozenset({"status", "candidates", "checked", "written", "model", "input_tokens", "output_tokens", "usd", "note"})
-
-#: 沒注入資料庫時用哪個連線；測試模式換成直接丟錯（test/__init__.py），漏了替身的測試碰不到正式的表
-_default_db: Callable[[], Any] = LLMServiceSettings
-
 
 class KnowledgeStoreError(RuntimeError):
     """連不上資料庫、SQL 出錯。"""
@@ -267,34 +262,12 @@ class Published:
     active_to: Optional[date] = None
 
 
-def _db_errors(fn: Callable[..., T]) -> Callable[..., T]:
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except psycopg2.Error as exc:
-            first_line = (str(exc).strip().splitlines() or [""])[0]
-            raise KnowledgeStoreError(f"{type(exc).__name__}: {first_line}"[:200]) from exc
-    return wrapper
+_db_errors = db_errors(KnowledgeStoreError)
 
 
-class KnowledgeStore:
-    def __init__(self, db: Any = None) -> None:
-        #: 有 `pgvector_cursor(commit=)` 的物件（`LLMServiceSettings`）；測試換成假的
-        self._db = db
-        self._ready = False
-        self._lock = threading.Lock()
-
-    def _cursor(self, *, commit: bool = False):
-        return (self._db or _default_db()).pgvector_cursor(commit=commit)
-
-    def _ensure_tables(self) -> None:
-        with self._lock:
-            if self._ready:
-                return
-            with self._cursor(commit=True) as cur:
-                cur.execute(_DDL)
-            self._ready = True
+class KnowledgeStore(PgStore):
+    DDL = _DDL
+    SCHEMA = KNOWLEDGE
 
     # ── 詞 ──
     @_db_errors
@@ -444,13 +417,13 @@ class KnowledgeStore:
     def finish_run(self, run_id: int, **fields: Any) -> None:
         unknown = set(fields) - _RUN_FIELDS
         if unknown:
-            raise ValueError(f"knowledge_runs 沒有這些欄位：{sorted(unknown)}")
+            raise ValueError(f"knowledge.runs 沒有這些欄位：{sorted(unknown)}")
         fields.setdefault("status", "done")
         if fields["status"] not in RUN_STATUSES:
             raise ValueError(f"不認得的執行狀態：{fields['status']}")
         self._ensure_tables()
         columns = sorted(fields)
-        sql = (f"UPDATE knowledge_runs SET {', '.join(f'{c} = %s' for c in columns)}, finished_at = now() WHERE id = %s")
+        sql = _SQL_FINISH_RUN.format(assignments=", ".join(f"{c} = %s" for c in columns))
         with self._cursor(commit=True) as cur:
             cur.execute(sql, (*(fields[c] for c in columns), run_id))
 

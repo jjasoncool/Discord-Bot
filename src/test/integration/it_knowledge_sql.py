@@ -1,5 +1,6 @@
 """夜間資料庫（`llm/storage/knowledge_store.py`）的語句在真的 Postgres 上跑一次：只建在這條連線的暫存表（TEMP TABLE），
-不建、不碰正式表，跑完撤回。
+不建分區、不碰正式表，跑完撤回。做法：模組裡每一條 SQL 的 `knowledge.` 換成 `pg_temp.`、建表換成建暫存表、不建分區；
+換完還有一條寫著 `knowledge.` 就停。
 
 看：手寫的詞與詞義夜間改不動、群主自己改得動；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；發布清單只有可信的
 詞義、連同別名；候選只列還沒有可信（或被退回）詞義的詞；事件照日期撈；人物別名合併；執行紀錄。
@@ -18,12 +19,16 @@ from sys_settings.llm_settings import LLMServiceSettings
 from sys_settings.time_settings import APP_TZ
 
 
-def _temp_ddl(ddl: str) -> str:
-    """正式的建表語句改成暫存表；索引指名建在暫存表上。改完還有建正式表的字樣就停。"""
-    out = ddl.replace("CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE IF NOT EXISTS")
-    out = re.sub(r"\bON (knowledge_\w+) \(", r"ON pg_temp.\1 (", out)
-    assert "CREATE TABLE" not in out.replace("CREATE TEMP TABLE", ""), "會建正式表，停止"
-    return out
+def _temp_sql() -> dict[str, str]:
+    """模組裡寫著分區的 SQL（建表語句與 `_SQL_*`）→ 指向暫存表的版本。"""
+    patched = {}
+    for name, value in vars(ks).items():
+        if isinstance(value, str) and (name == "_DDL" or name.startswith("_SQL_")):
+            out = re.sub(r"CREATE TABLE IF NOT EXISTS knowledge\.(\w+)", r"CREATE TEMP TABLE IF NOT EXISTS \1", value)
+            patched[name] = out.replace("knowledge.", "pg_temp.")
+    assert patched and not any("knowledge." in sql for sql in patched.values()), "還有指向正式分區的語句，停止"
+    assert "CREATE TABLE IF NOT EXISTS" not in patched["_DDL"], "會建正式表，停止"
+    return patched
 
 
 def main() -> int:
@@ -46,14 +51,18 @@ def main() -> int:
         print(("通過" if ok else "失敗"), label)
 
     try:
-        with mock.patch.object(ks, "_DDL", _temp_ddl(ks._DDL)):
+        with contextlib.ExitStack() as stack:
+            for name, sql in _temp_sql().items():
+                stack.enter_context(mock.patch.object(ks, name, sql))
+            stack.enter_context(mock.patch.object(ks.KnowledgeStore, "DDL", ks._DDL))
+            stack.enter_context(mock.patch.object(ks.KnowledgeStore, "SCHEMA", None))   # 不建分區
             store = ks.KnowledgeStore(db=SameConn())
             store.candidate_terms()          # 建表
             with real.cursor() as cur:
-                cur.execute("SELECT to_regclass('pg_temp.knowledge_terms') IS NOT NULL,"
-                            " to_regclass('public.knowledge_terms'), to_regclass('public.knowledge_senses')")
-                temp_ok, pub_terms, pub_senses = cur.fetchone()
-            check("只建在暫存表", temp_ok and pub_terms is None and pub_senses is None)
+                cur.execute("SELECT to_regclass('pg_temp.terms') IS NOT NULL, to_regclass('pg_temp.runs') IS NOT NULL,"
+                            " (SELECT relpersistence FROM pg_class WHERE oid = to_regclass('pg_temp.senses'))")
+                temp_terms, temp_runs, persistence = cur.fetchone()
+            check("只建在暫存表", temp_terms and temp_runs and persistence == "t")
 
             meme = store.upsert_term("何意味", kind="group")
             check("同一個詞再寫回同一個 id", store.upsert_term("何意味", kind="both") == meme)
@@ -83,7 +92,7 @@ def main() -> int:
             check("退回只改狀態", store.set_sense_status(sense, "reverted", actor="manual") and store.trusted_published() == [])
             check("被退回的也不再當候選（群主不要的不重查）", {t.term for t in store.candidate_terms()} == {"老黃"})
             with real.cursor() as cur:
-                cur.execute("SELECT count(*) FROM pg_temp.knowledge_senses")
+                cur.execute("SELECT count(*) FROM pg_temp.senses")
                 check("列還在", cur.fetchone()[0] == 1)
 
             mine = store.add_sense(ks.Sense(term_id=manual, category="news", meaning="手寫的", source="manual",
@@ -99,7 +108,7 @@ def main() -> int:
             jensen = store.upsert_entity("黃仁勳", ("老黃",))
             check("人物別名合併", store.upsert_entity("黃仁勳", ("Jensen",)) == jensen)
             with real.cursor() as cur:
-                cur.execute("SELECT aliases FROM pg_temp.knowledge_entities WHERE id = %s", (jensen,))
+                cur.execute("SELECT aliases FROM pg_temp.entities WHERE id = %s", (jensen,))
                 check("兩次的別名都在", sorted(cur.fetchone()[0]) == ["Jensen", "老黃"])
             store.add_event(ks.Event(event_date=today - timedelta(days=1), title="輝達財報", summary="自己的話寫的摘要",
                                      category="tech", entity_ids=(jensen,), sources=("https://n.example/1",)))
@@ -115,7 +124,7 @@ def main() -> int:
             run = store.start_run("evening")
             store.finish_run(run, candidates=12, checked=8, written=3, model="claude-sonnet-5-5", usd=0.42)
             with real.cursor() as cur:
-                cur.execute("SELECT status, candidates, written, usd, finished_at IS NOT NULL FROM pg_temp.knowledge_runs"
+                cur.execute("SELECT status, candidates, written, usd, finished_at IS NOT NULL FROM pg_temp.runs"
                             " WHERE id = %s", (run,))
                 check("執行紀錄", cur.fetchone() == ("done", 12, 3, 0.42, True))
             last = store.last_run()

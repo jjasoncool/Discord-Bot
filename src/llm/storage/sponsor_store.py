@@ -1,7 +1,7 @@
 """乾爹串的登記（pgvector 那個 Postgres 的一張普通表），與「這個頻道是不是乾爹串」的判斷。
 
-架構定位：服務層（`llm.storage.sponsor_store`）。依賴 `sys_settings.llm_settings` 的連線、`utils.utils.ChannelConfig`
-  （乾爹頻道綁在哪）；不 import discord，呼叫端交頻道 id 與上層頻道 id。
+架構定位：服務層（`llm.storage.sponsor_store`）。依賴 `utils.pg_store`（連線、建表、例外，表在分區 `premium`）、
+  `utils.utils.ChannelConfig`（乾爹頻道綁在哪）；不 import discord，呼叫端交頻道 id 與上層頻道 id。
   上層：所有存訊息、外送訊息的入口（`discord_bot` 的訊息、編輯、刪除、表情事件，`commands.user_commands` 的關鍵字
   監控）、啟動時載入、之後的乾爹面板與串。
 
@@ -24,25 +24,22 @@
 """
 from __future__ import annotations
 
-import functools
 import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Optional, TypeVar
+from typing import Optional
 
-import psycopg2
-
-from sys_settings.llm_settings import LLMServiceSettings
+from sys_settings.pgvector_settings import PREMIUM, qualified
+from utils.pg_store import PgStore, db_errors
 from utils.utils import ChannelConfig
 
 logger = logging.getLogger(__name__)
-T = TypeVar("T")
 
 #: 乾爹頻道（放面板、開私人討論串的那個文字頻道）在 config.json 的 key
 SPONSOR_CHANNEL_KEY = "sponsor_channel_id"
 
-_TABLE = "sponsor_threads"
+_TABLE = qualified(PREMIUM, "sponsor_threads")
 _DDL = f"""
 CREATE TABLE IF NOT EXISTS {_TABLE} (
   thread_id      BIGINT PRIMARY KEY,
@@ -52,7 +49,7 @@ CREATE TABLE IF NOT EXISTS {_TABLE} (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   last_active_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS {_TABLE}_owner_idx ON {_TABLE} (owner_id, last_active_at);
+CREATE INDEX IF NOT EXISTS sponsor_threads_owner_idx ON {_TABLE} (owner_id, last_active_at);
 """
 _SQL_ADD = (f"INSERT INTO {_TABLE} (thread_id, guild_id, owner_id, model, created_at, last_active_at)"
             " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (thread_id) DO NOTHING")
@@ -66,8 +63,6 @@ _SQL_OWNER = (f"SELECT {_COLUMNS} FROM {_TABLE} WHERE owner_id = %s"
               " ORDER BY last_active_at DESC, thread_id DESC LIMIT %s OFFSET %s")
 _SQL_OWNER_COUNT = f"SELECT count(*) FROM {_TABLE} WHERE owner_id = %s"
 
-#: 沒注入資料庫時用哪個連線；測試模式換成直接丟錯（test/__init__.py），漏了替身的測試碰不到正式的表
-_default_db: Callable[[], Any] = LLMServiceSettings
 #: 記憶體裡的乾爹串 id（每則訊息都要問，不能每次查資料庫）
 _thread_ids: set[int] = set()
 _ids_lock = threading.Lock()
@@ -88,38 +83,16 @@ class SponsorThread:
     last_active_at: datetime
 
 
-def _db_errors(fn: Callable[..., T]) -> Callable[..., T]:
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except psycopg2.Error as exc:
-            first_line = (str(exc).strip().splitlines() or [""])[0]
-            raise SponsorStoreError(f"{type(exc).__name__}: {first_line}"[:200]) from exc
-    return wrapper
+_db_errors = db_errors(SponsorStoreError)
 
 
-class SponsorStore:
-    def __init__(self, db: Any = None) -> None:
-        #: 有 `pgvector_cursor(commit=)` 的物件（`LLMServiceSettings`）；測試換成假的
-        self._db = db
-        self._ready = False
-        self._lock = threading.Lock()
-
-    def _cursor(self, *, commit: bool = False):
-        return (self._db or _default_db()).pgvector_cursor(commit=commit)
-
-    def _ensure_table(self) -> None:
-        with self._lock:
-            if self._ready:
-                return
-            with self._cursor(commit=True) as cur:
-                cur.execute(_DDL)
-            self._ready = True
+class SponsorStore(PgStore):
+    DDL = _DDL
+    SCHEMA = PREMIUM
 
     @_db_errors
     def add(self, thread: SponsorThread) -> None:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_ADD, (thread.thread_id, thread.guild_id, thread.owner_id, thread.model,
                                    thread.created_at, thread.last_active_at))
@@ -127,21 +100,21 @@ class SponsorStore:
 
     @_db_errors
     def delete(self, thread_id: int) -> None:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_DELETE, (thread_id,))
         forget_thread(thread_id)
 
     @_db_errors
     def all_ids(self) -> set[int]:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_ALL_IDS)
             return {int(row[0]) for row in cur.fetchall()}
 
     @_db_errors
     def get(self, thread_id: int) -> Optional[SponsorThread]:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_GET, (int(thread_id),))
             row = cur.fetchone()
@@ -149,26 +122,26 @@ class SponsorStore:
 
     @_db_errors
     def touch(self, thread_id: int, at: datetime) -> None:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_TOUCH, (at, int(thread_id)))
 
     @_db_errors
     def set_model(self, thread_id: int, model: str) -> None:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_SET_MODEL, (model, int(thread_id)))
 
     @_db_errors
     def owner_threads(self, owner_id: int, *, limit: int, offset: int = 0) -> list[SponsorThread]:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_OWNER, (int(owner_id), limit, offset))
             return [_thread(row) for row in cur.fetchall()]
 
     @_db_errors
     def owner_count(self, owner_id: int) -> int:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_OWNER_COUNT, (int(owner_id),))
             return int(cur.fetchone()[0])

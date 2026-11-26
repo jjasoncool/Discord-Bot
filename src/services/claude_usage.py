@@ -1,7 +1,7 @@
 """Claude 的用量帳與額度：每次呼叫 Claude 記一列、照實際跑的模型計價；送出前先預扣，每人、乾爹池、夜間三個上限都在這裡查。
 
-架構定位：服務層（`services`）。依賴 `sys_settings.llm_settings`（價格、上限、連線）、`sys_settings.time_settings`、
-  `utils.runtime_file`（結算日）；不 import discord，也不 import anthropic：Claude 客戶端把回應的用量整理成 `UsagePart`
+架構定位：服務層（`services`）。依賴 `sys_settings.llm_settings`（價格、上限）、`sys_settings.time_settings`、
+  `utils.runtime_file`（結算日）、`utils.pg_store`（帳的連線、建表、例外；表在分區 `premium`）；不 import discord，也不 import anthropic：Claude 客戶端把回應的用量整理成 `UsagePart`
   交進來。上層：叫 Claude 的地方（乾爹串、/askai 高階、轉送給 Hermes 的端點）、乾爹面板與主控台（讀已用多少）。
 
 介面：
@@ -38,7 +38,7 @@
 - 群主也是乾爹：記在自己名下、計入總池、上限一樣。
 - 一期從結算日 00:00（本機時區）起算。結算日在 `settings/runtime/claude_billing.json` 的 `billing_day`（主控台設），
   沒設或寫錯當成每月 1 號；那個月沒有那一天（31 號遇到小月）就用那個月的最後一天。
-- 表在第一次用到時才建（每個行程一次）；只新增與更新，不刪。之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
+- 表在第一次用到時才建（每個行程一次）；只新增與更新，不刪。乾爹的 Discord id 在表裡存整數，程式這邊（`Charge.user_id`）是字串。之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
 - 資料庫的工作丟到這裡自己的單一執行緒：預設的執行緒池只有幾條，被向量查詢、載入模型佔著時，預扣會排在後面。
 
 例外與決策：
@@ -52,24 +52,22 @@ import asyncio
 import calendar
 import functools
 import json
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, Optional, TypeVar
 
-import psycopg2
-
 from sys_settings.llm_settings import (
     LLM_RUNTIME_CONFIG_PATH,
     ClaudeModelPrice,
     ClaudeSettings,
-    LLMServiceSettings,
     load_llm_runtime_config,
 )
 from sys_settings.paths import runtime_path
+from sys_settings.pgvector_settings import PREMIUM, qualified
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts, runtime_file
+from utils.pg_store import PgStore, db_errors
 
 T = TypeVar("T")
 
@@ -81,8 +79,10 @@ WEB_SEARCH_USD = 0.01
 #: 結算日（主控台設）：{"billing_day": 1～31}
 BILLING_PATH = runtime_path("claude_billing.json")
 
-_USAGE = "claude_usage"
-_NOTICES = "claude_quota_notices"
+_USAGE = qualified(PREMIUM, "claude_usage")
+_NOTICES = qualified(PREMIUM, "claude_quota_notices")
+#: 同一個工作區的預扣排隊用的 advisory lock 鍵（不帶分區：表搬家也不變）
+_LOCK_KEY = "claude_usage:{workspace}"
 
 _DDL = f"""
 CREATE TABLE IF NOT EXISTS {_USAGE} (
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS {_USAGE} (
   created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
   workspace             TEXT NOT NULL,
   feature               TEXT NOT NULL,
-  user_id               TEXT,
+  user_id               BIGINT,
   ref                   TEXT,
   status                TEXT NOT NULL,
   model                 TEXT NOT NULL DEFAULT '',
@@ -105,8 +105,8 @@ CREATE TABLE IF NOT EXISTS {_USAGE} (
   parts                 JSONB NOT NULL DEFAULT '[]'::jsonb,
   settled_at            TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS {_USAGE}_workspace_time_idx ON {_USAGE} (workspace, created_at);
-CREATE INDEX IF NOT EXISTS {_USAGE}_user_time_idx ON {_USAGE} (user_id, created_at) WHERE user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS claude_usage_workspace_time_idx ON {_USAGE} (workspace, created_at);
+CREATE INDEX IF NOT EXISTS claude_usage_user_time_idx ON {_USAGE} (user_id, created_at) WHERE user_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS {_NOTICES} (
   period_start DATE NOT NULL,
   scope        TEXT NOT NULL,
@@ -144,8 +144,6 @@ _SQL_TOP_USERS = (f"SELECT user_id, SUM(cost_usd) FROM {_USAGE}"
 
 #: 帳的資料庫工作都在這條執行緒上跑（見規則）
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="claude-ledger")
-#: 沒注入資料庫時用哪個連線（有 `pgvector_cursor` 的物件）；測試模式換成直接丟錯（test/__init__.py），漏了替身的測試寫不到正式的帳
-_default_db: Callable[[], Any] = LLMServiceSettings
 
 
 class LedgerError(RuntimeError):
@@ -194,6 +192,12 @@ class Charge:
     def __post_init__(self) -> None:
         if self.workspace not in (SPONSOR, NIGHTLY):
             raise ValueError(f"不認得的工作區 {self.workspace!r}")
+        if self.user_id not in (None, "") and not str(self.user_id).isdigit():
+            raise ValueError(f"乾爹的 Discord id 要是數字：{self.user_id!r}")
+
+
+def _db_user(user_id: Optional[str]) -> Optional[int]:
+    return int(user_id) if user_id not in (None, "") else None
 
 
 @dataclass(frozen=True)
@@ -306,16 +310,8 @@ def billing_period(now: datetime, billing_day: int) -> tuple[datetime, datetime]
     return start, start_of(*shift(start.year, start.month, 1))
 
 
-def _db_errors(fn: Callable[..., T]) -> Callable[..., T]:
-    """資料庫套件的例外換成 `LedgerError`（原本的留在 `__cause__`）。"""
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except psycopg2.Error as exc:
-            first_line = (str(exc).strip().splitlines() or [""])[0]
-            raise LedgerError(f"{type(exc).__name__}: {first_line}"[:200]) from exc
-    return wrapper
+#: 資料庫套件的例外換成 `LedgerError`（原本的留在 `__cause__`）
+_db_errors = db_errors(LedgerError)
 
 
 def billing_day() -> int:
@@ -335,29 +331,19 @@ def _real_prices() -> Mapping[str, ClaudeModelPrice]:
     return load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
 
 
-class ClaudeLedger:
+class ClaudeLedger(PgStore):
+    DDL = _DDL
+    SCHEMA = PREMIUM
+
     def __init__(self, *, db: Any = None, settings: Optional[ClaudeSettings] = None,
                  prices: Optional[Callable[[], Mapping[str, ClaudeModelPrice]]] = None,
                  now: Optional[Callable[[], datetime]] = None) -> None:
-        #: 有 `pgvector_cursor(commit=)` 的物件（`LLMServiceSettings`）；測試換成假的
-        self._db = db
+        #: db：有 `pgvector_cursor(commit=)` 的物件（`LLMServiceSettings`）；測試換成假的
+        super().__init__(db)
         self.settings = settings or ClaudeSettings()
         self._prices = prices or _real_prices
         self._now = now or (lambda: datetime.now(APP_TZ))
-        self._ready = False
-        self._lock = threading.Lock()
         self.last_used: dict[str, tuple[float, float]] = {}
-
-    def _cursor(self, *, commit: bool = False):
-        return (self._db or _default_db()).pgvector_cursor(commit=commit)
-
-    def _ensure_table(self) -> None:
-        with self._lock:
-            if self._ready:
-                return
-            with self._cursor(commit=True) as cur:
-                cur.execute(_DDL)
-            self._ready = True
 
     def period(self) -> tuple[datetime, datetime]:
         return billing_period(self._now(), billing_day())
@@ -376,20 +362,21 @@ class ClaudeLedger:
         if user_id is None:
             cur.execute(_SQL_SUM, (workspace, start, end))
         else:
-            cur.execute(_SQL_SUM_USER, (workspace, start, end, user_id))
+            cur.execute(_SQL_SUM_USER, (workspace, start, end, _db_user(user_id)))
         return float(cur.fetchone()[0])
 
     @_db_errors
     def reserve(self, charge: Charge, estimate: float) -> Reservation:
-        self._ensure_table()
+        self._ensure_tables()
         start, end = self.period()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_LOCK, (f"{_USAGE}:{charge.workspace}",))
+            cur.execute(_SQL_LOCK, (_LOCK_KEY.format(workspace=charge.workspace),))
             for scope, limit, user_id in self._limits(charge):
                 used = self._sum(cur, charge.workspace, start, end, user_id)
                 if used + estimate > limit:
                     raise QuotaExceeded(scope.split(":", 1)[0], limit, used, estimate)
-            cur.execute(_SQL_RESERVE, (charge.workspace, charge.feature, charge.user_id, charge.ref, estimate, estimate))
+            cur.execute(_SQL_RESERVE, (charge.workspace, charge.feature, _db_user(charge.user_id), charge.ref, estimate,
+                                       estimate))
             row_id = cur.fetchone()[0]
         return Reservation(id=int(row_id), charge=charge, estimate_usd=estimate, period_start=start, period_end=end)
 
@@ -403,7 +390,7 @@ class ClaudeLedger:
                                "output_tokens", "web_searches")}
         charge = reservation.charge
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_LOCK, (f"{_USAGE}:{charge.workspace}",))
+            cur.execute(_SQL_LOCK, (_LOCK_KEY.format(workspace=charge.workspace),))
             cur.execute(_SQL_SETTLE, (parts[-1].model, totals["input_tokens"], totals["cache_read_tokens"],
                                       totals["cache_write_5m_tokens"], totals["cache_write_1h_tokens"],
                                       totals["output_tokens"], totals["web_searches"], cost,
@@ -429,14 +416,14 @@ class ClaudeLedger:
 
     @_db_errors
     def spent(self, workspace: str, user_id: Optional[str] = None) -> float:
-        self._ensure_table()
+        self._ensure_tables()
         start, end = self.period()
         with self._cursor() as cur:
             return self._sum(cur, workspace, start, end, user_id)
 
     @_db_errors
     def web_searches_today(self) -> int:
-        self._ensure_table()
+        self._ensure_tables()
         midnight = self._now().replace(hour=0, minute=0, second=0, microsecond=0)
         with self._cursor() as cur:
             cur.execute(_SQL_WEB_TODAY, (midnight,))
@@ -444,7 +431,7 @@ class ClaudeLedger:
 
     @_db_errors
     def summary(self, top: int = 5) -> Summary:
-        self._ensure_table()
+        self._ensure_tables()
         start, end = self.period()
         midnight = self._now().replace(hour=0, minute=0, second=0, microsecond=0)
         with self._cursor() as cur:
@@ -467,7 +454,7 @@ class ClaudeLedger:
         refs = [str(ref) for ref in refs]
         if not refs:
             return {}
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_BY_REFS, (refs,))
             return {str(ref): float(usd) for ref, usd in cur.fetchall()}

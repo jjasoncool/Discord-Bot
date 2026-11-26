@@ -1,6 +1,7 @@
 """圖上讀出來的文字的存放：讀過的圖不必再讀一次（pgvector 那個 Postgres 裡的一張普通表）。
 
-架構定位：服務層（`llm.storage.image_text_store`），只依賴標準庫與 `sys_settings.llm_settings` 的連線；不 import discord。
+架構定位：服務層（`llm.storage.image_text_store`），只依賴標準庫與 `utils.pg_store`（連線、建表、例外；表還在 public，
+  搬進分區 `intel` 要等備份上線後跟一次重啟一起做）；不 import discord。
   上層：一篇文章的圖（`llm.retrievers.images.document_images`）。下層：`LLMServiceSettings.pgvector_cursor`。
 
 介面：
@@ -36,19 +37,14 @@
 """
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
-import threading
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Optional, TypeVar
-
-import psycopg2
+from typing import Any, Optional
 
 from sys_settings.llm_settings import LLMServiceSettings
-
-T = TypeVar("T")
+from utils.pg_store import PgStore, db_errors
 
 _TABLE = "image_texts"
 
@@ -110,44 +106,25 @@ class ImageStoreError(RuntimeError):
     """存放出錯：連不上資料庫、SQL 出錯（表被刪了也是）。"""
 
 
-def _store_errors(fn: Callable[..., T]) -> Callable[..., T]:
-    """資料庫套件的例外換成 `ImageStoreError`（原本的留在 `__cause__`）。"""
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except psycopg2.Error as exc:
-            first_line = (str(exc).strip().splitlines() or [""])[0]
-            raise ImageStoreError(f"{type(exc).__name__}: {first_line}"[:200]) from exc
-    return wrapper
+#: 資料庫套件的例外換成 `ImageStoreError`（原本的留在 `__cause__`）
+_store_errors = db_errors(ImageStoreError)
 
 
 def image_key(url: str) -> str:
     return hashlib.sha1(url.encode("utf-8")).hexdigest()
 
 
-class ImageTextStore:
+class ImageTextStore(PgStore):
+    DDL = _DDL
+
     def __init__(self, settings: Optional[LLMServiceSettings] = None) -> None:
-        self._settings = settings
-        self._ready = False
-        self._lock = threading.Lock()
-
-    def _cursor(self, *, commit: bool = False):
-        return (self._settings or LLMServiceSettings()).pgvector_cursor(commit=commit)
-
-    def _ensure_table(self) -> None:
-        with self._lock:
-            if self._ready:
-                return
-            with self._cursor(commit=True) as cur:
-                cur.execute(_DDL)
-            self._ready = True
+        super().__init__(settings)
 
     @_store_errors
     def get_many(self, urls: list[str]) -> dict[str, ImageText]:
         if not urls:
             return {}
-        self._ensure_table()
+        self._ensure_tables()
         keys = [image_key(url) for url in urls]
         with self._cursor() as cur:
             cur.execute(f"SELECT {_COLUMNS} FROM {_TABLE} WHERE image_key = ANY(%s)", (keys,))
@@ -158,7 +135,7 @@ class ImageTextStore:
     def get_by_hash(self, content_hash: str) -> Optional[ImageText]:
         if not content_hash:
             return None
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(f"SELECT {_COLUMNS} FROM {_TABLE} WHERE content_hash = %s ORDER BY created_at DESC LIMIT 1",
                         (content_hash,))
@@ -168,7 +145,7 @@ class ImageTextStore:
     @_store_errors
     def check_writable(self) -> None:
         """試寫一列再撤回：借的是不提交的連線，關掉時整段撤回，表裡不會留下這一列。"""
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(
                 f"INSERT INTO {_TABLE} (image_key, {_COLUMNS})"
@@ -179,7 +156,7 @@ class ImageTextStore:
 
     @_store_errors
     def put(self, item: ImageText) -> None:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(
                 f"INSERT INTO {_TABLE} (image_key, {_COLUMNS})"
@@ -197,7 +174,7 @@ class ImageTextStore:
     @_store_errors
     def record_failure(self, url: str, doc_id: str, *, fail_count: int, fail_kind: str, fail_reason: str,
                        retry_at: datetime) -> None:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(
                 f"INSERT INTO {_TABLE} (image_key, {_COLUMNS})"

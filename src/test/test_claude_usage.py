@@ -91,7 +91,7 @@ class _Cursor:
 
     def execute(self, sql, params=()):
         db = self.db
-        if sql == cu._DDL:
+        if sql == cu._DDL or sql == "CREATE SCHEMA IF NOT EXISTS premium":
             self.result = None
         elif sql == cu._SQL_LOCK:
             db.locks.append(params[0])
@@ -361,6 +361,18 @@ class LedgerTests(unittest.TestCase):
     def test_an_unknown_workspace_is_a_programming_error(self):
         with self.assertRaises(ValueError):
             cu.Charge("weekend", "x")
+
+    def test_sponsor_ids_are_stored_as_integers_and_must_be_numbers(self):
+        """表裡的 Discord id 存整數（跟乾爹串、夜間資料庫一致）；程式這邊照舊傳字串，不是數字的在建 Charge 時就擋。"""
+        self.ledger.reserve(self.a, 0.1)
+        self.ledger.reserve(cu.Charge(cu.SPONSOR, "web_fallback", user_id=""), 0.1)
+        self.assertEqual([row["user_id"] for row in self.db.rows], [111, None])
+        self.assertIn("BIGINT", self.db_column("user_id"))
+        with self.assertRaises(ValueError):
+            cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="someone")
+
+    def db_column(self, name):
+        return next(line for line in cu._DDL.splitlines() if line.strip().startswith(name + " "))
 
     def test_async_calls_run_on_the_ledger_thread(self):
         seen = []

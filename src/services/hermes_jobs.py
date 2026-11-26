@@ -2,7 +2,7 @@
 
 架構定位：服務層（`services`）。依賴 `services.llm_proxy`（`RELAY_JOBS`：登記工作，Hermes 經轉送打 Claude 時才認得
   是哪件、照它的預算擋）、`services.claude_usage`（`Charge`、`Notice`）、`sys_settings.hermes_settings`（Hermes 的網址、
-  金鑰、provider 名稱、等多久）、aiohttp。不 import discord：排隊、報價、報告怎麼貼、門檻怎麼轉告由呼叫端（交辦研究、
+  金鑰、provider 名稱、等多久）、`utils.pg_store`（工作表的連線、建表、例外；表在分區 `premium`）、aiohttp。不 import discord：排隊、報價、報告怎麼貼、門檻怎麼轉告由呼叫端（交辦研究、
   夜間工作）做。
 
 介面：
@@ -18,7 +18,7 @@
     （快到上限先請它收尾、到頂叫停）→ 等結算寫完 → 讀報告 → 刪 session → 取消登記，回 `JobResult`。
   - `steer(job_id, text)`：做到一半補一句話（Hermes 做完手上這批工具才看到）；`stop(job_id)`：叫停。回有沒有收下。
   - `cleanup(job_id, run_id=)`：盡力叫停並刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由呼叫端存的那份給）。
-- `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
+- `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `premium.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
   run id）：`add`、`get`、`update(job_id, expect=, **欄位)`（給了 `expect` 就只在狀態是其中之一時才改，回有沒有改到：
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
   `queued_before(job_id)`、`expire_quotes(before, now)`（過期沒確認的報價取消、清題目）、`cancel_for_thread(thread_id, now)`
@@ -48,7 +48,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import hashlib
 import inspect
 import logging
@@ -58,12 +57,12 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
-import psycopg2
 
 from services.claude_usage import SPONSOR, Charge, Notice
 from services.llm_proxy import RELAY_JOBS, RelayJob, RelayJobs
 from sys_settings.hermes_settings import HermesSettings
-from sys_settings.llm_settings import LLMServiceSettings
+from sys_settings.pgvector_settings import PREMIUM, qualified
+from utils.pg_store import PgStore, db_errors
 
 logger = logging.getLogger(__name__)
 
@@ -338,7 +337,7 @@ class HermesJobs:
 
 
 # ── 工作表 ────────────────────────────────────────────────────────────
-_TABLE = "hermes_jobs"
+_TABLE = qualified(PREMIUM, "hermes_jobs")
 _COLUMNS = ("job_id", "kind", "workspace", "user_id", "thread_id", "model", "status", "topic", "budget_usd", "max_seconds",
             "spent_usd", "run_id", "result", "created_at", "started_at", "finished_at")
 _UPDATABLE = frozenset({"status", "topic", "budget_usd", "spent_usd", "run_id", "result", "started_at", "finished_at"})
@@ -347,7 +346,7 @@ CREATE TABLE IF NOT EXISTS {_TABLE} (
   job_id      TEXT PRIMARY KEY,
   kind        TEXT NOT NULL,
   workspace   TEXT NOT NULL,
-  user_id     TEXT,
+  user_id     BIGINT,
   thread_id   BIGINT,
   model       TEXT NOT NULL,
   status      TEXT NOT NULL,
@@ -361,7 +360,7 @@ CREATE TABLE IF NOT EXISTS {_TABLE} (
   started_at  TIMESTAMPTZ,
   finished_at TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS {_TABLE}_status_idx ON {_TABLE} (status, created_at);
+CREATE INDEX IF NOT EXISTS hermes_jobs_status_idx ON {_TABLE} (status, created_at);
 """
 _SQL_ADD = (f"INSERT INTO {_TABLE} ({', '.join(_COLUMNS)}) VALUES ({', '.join(['%s'] * len(_COLUMNS))})")
 _SQL_GET = f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE} WHERE job_id = %s"
@@ -377,10 +376,6 @@ _SQL_RUNNING_THREAD = f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE} WHERE thread_
 _SQL_BEFORE = (f"SELECT count(*) FROM {_TABLE} t, {_TABLE} me WHERE me.job_id = %s AND t.status = 'queued'"
                " AND t.job_id <> me.job_id AND ((t.kind = 'research') > (me.kind = 'research')"
                " OR ((t.kind = 'research') = (me.kind = 'research') AND (t.created_at, t.job_id) < (me.created_at, me.job_id)))")
-
-#: 沒注入資料庫時用哪個連線；測試模式換成直接丟錯（test/__init__.py），漏了替身的測試碰不到正式的表
-_default_db: Callable[[], Any] = LLMServiceSettings
-
 
 class HermesStoreError(RuntimeError):
     """連不上資料庫、SQL 出錯。"""
@@ -406,32 +401,12 @@ class HermesJob:
     finished_at: Optional[Any] = None
 
 
-def _store_errors(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except psycopg2.Error as exc:
-            first_line = (str(exc).strip().splitlines() or [""])[0]
-            raise HermesStoreError(f"{type(exc).__name__}: {first_line}"[:200]) from exc
-    return wrapper
+_store_errors = db_errors(HermesStoreError)
 
 
-class HermesJobStore:
-    def __init__(self, db: Any = None) -> None:
-        #: 有 `pgvector_cursor(commit=)` 的物件（`LLMServiceSettings`）；測試換成假的
-        self._db = db
-        self._ready = False
-
-    def _cursor(self, *, commit: bool = False):
-        return (self._db or _default_db()).pgvector_cursor(commit=commit)
-
-    def _ensure_table(self) -> None:
-        if self._ready:
-            return
-        with self._cursor(commit=True) as cur:
-            cur.execute(_DDL)
-        self._ready = True
+class HermesJobStore(PgStore):
+    DDL = _DDL
+    SCHEMA = PREMIUM
 
     @staticmethod
     def _row(row) -> HermesJob:
@@ -440,17 +415,25 @@ class HermesJobStore:
             values[key] = float(values[key] or 0.0)
         values["max_seconds"] = int(values["max_seconds"])
         values["thread_id"] = int(values["thread_id"]) if values["thread_id"] is not None else None
+        # 表裡的 Discord id 一律存整數；程式這邊（Charge.user_id）照舊是字串
+        values["user_id"] = str(values["user_id"]) if values["user_id"] is not None else None
         return HermesJob(**values)
+
+    @staticmethod
+    def _params(job: HermesJob) -> tuple:
+        values = {column: getattr(job, column) for column in _COLUMNS}
+        values["user_id"] = int(values["user_id"]) if values["user_id"] not in (None, "") else None
+        return tuple(values[column] for column in _COLUMNS)
 
     @_store_errors
     def add(self, job: HermesJob) -> None:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_ADD, tuple(getattr(job, column) for column in _COLUMNS))
+            cur.execute(_SQL_ADD, self._params(job))
 
     @_store_errors
     def get(self, job_id: str) -> Optional[HermesJob]:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_GET, (job_id,))
             row = cur.fetchone()
@@ -463,7 +446,7 @@ class HermesJobStore:
             raise ValueError(f"hermes_jobs 不能改這些欄位：{sorted(unknown)}")
         if not fields:
             return False
-        self._ensure_table()
+        self._ensure_tables()
         columns = sorted(fields)
         sql = f"UPDATE {_TABLE} SET {', '.join(f'{c} = %s' for c in columns)} WHERE job_id = %s"
         params: tuple = (*(fields[c] for c in columns), job_id)
@@ -476,14 +459,14 @@ class HermesJobStore:
 
     @_store_errors
     def expire_quotes(self, before: Any, now: Any) -> int:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_EXPIRE, (now, before))
             return cur.rowcount
 
     @_store_errors
     def cancel_for_thread(self, thread_id: int, now: Any) -> list[HermesJob]:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_CANCEL_THREAD, (now, int(thread_id)))
             cur.execute(_SQL_RUNNING_THREAD, (int(thread_id),))
@@ -491,7 +474,7 @@ class HermesJobStore:
 
     @_store_errors
     def next_queued(self) -> Optional[HermesJob]:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_NEXT)
             row = cur.fetchone()
@@ -499,7 +482,7 @@ class HermesJobStore:
 
     @_store_errors
     def with_status(self, status: str) -> list[HermesJob]:
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_WITH_STATUS, (status,))
             return [self._row(row) for row in cur.fetchall()]
@@ -507,7 +490,7 @@ class HermesJobStore:
     @_store_errors
     def queued_before(self, job_id: str) -> int:
         """排在這件前面的還有幾件（交辦研究排在夜間前面）。"""
-        self._ensure_table()
+        self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_BEFORE, (job_id,))
             return int(cur.fetchone()[0])

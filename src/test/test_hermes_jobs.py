@@ -347,6 +347,24 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await self.runner.stop(JOB))
 
 
+class HermesJobStoreTests(unittest.TestCase):
+    """工作表在分區 premium；乾爹的 Discord id 存整數、讀回來照舊是字串（Charge.user_id 是字串）。"""
+
+    def test_the_table_lives_in_premium_and_ids_cross_the_boundary_as_integers(self):
+        self.assertEqual(hj._TABLE, "premium.hermes_jobs")
+        self.assertEqual(hj.HermesJobStore.SCHEMA, "premium")
+        job = hj.HermesJob(job_id="job-1", kind="research", workspace="sponsor", user_id="222", thread_id=9, model="m",
+                           status="quoted", topic="t", budget_usd=2.0, max_seconds=900)
+        params = dict(zip(hj._COLUMNS, hj.HermesJobStore._params(job)))
+        self.assertEqual(params["user_id"], 222)
+        nightly = hj.HermesJobStore._params(hj.HermesJob(job_id="job-2", kind="nightly", workspace="nightly", user_id=None,
+                                                         thread_id=None, model="m", status="queued", topic=None,
+                                                         budget_usd=1.0, max_seconds=900))
+        self.assertIsNone(dict(zip(hj._COLUMNS, nightly))["user_id"])
+        row = hj.HermesJobStore._row(tuple(params[column] for column in hj._COLUMNS))
+        self.assertEqual((row.user_id, row.thread_id), ("222", 9))
+
+
 class RelayJobsTests(unittest.TestCase):
     def test_aliases_point_to_the_job_and_only_counts_jobs(self):
         jobs = RelayJobs()

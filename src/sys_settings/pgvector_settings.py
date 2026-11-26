@@ -1,4 +1,11 @@
-"""pgvector / Hybrid Retrieval 固定設定。"""
+"""pgvector / Hybrid Retrieval 固定設定，與 Postgres 主庫的分區（schema）。
+
+分區：每個領域一個分區——聊天 `CHAT`、人格 `PERSONA`、爬蟲衍生的內容 `INTEL`、夜間資料庫 `KNOWLEDGE`、
+線上模型與乾爹專屬功能 `PREMIUM`（Claude 帳、Hermes 工作、乾爹串）。可以分領域備份與還原、分權限。新表直接建在分區裡，
+SQL 一律寫全名（`分區.表`；用常數拼接的經 `qualified(分區, 表)` 檢查）；舊表（聊天、人格、讀圖、文章向量）搬過去之前還在
+public，名字照舊。
+分區裡的表名不再帶領域前綴（`knowledge.terms`，不是 `knowledge.knowledge_terms`）。
+"""
 
 from __future__ import annotations
 
@@ -260,3 +267,17 @@ class HybridRetrievalSettings(BaseModel):
 
 
 HYBRID_RETRIEVAL_SETTINGS = HybridRetrievalSettings()
+
+
+# ── 分區 ──
+CHAT, PERSONA, INTEL, KNOWLEDGE, PREMIUM = "chat", "persona", "intel", "knowledge", "premium"
+SCHEMAS: tuple[str, ...] = (CHAT, PERSONA, INTEL, KNOWLEDGE, PREMIUM)
+_IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+def qualified(schema: str, table: str) -> str:
+    """`<分區>.<表>`。表名只能字串拼接進 SQL，所以兩段都只收小寫英數與底線；不認得的分區或不合格的表名丟 ValueError。"""
+    if schema not in SCHEMAS or not _IDENTIFIER.fullmatch(table):
+        raise ValueError(f"不合格的分區或表名：{schema!r}.{table!r}")
+    return f"{schema}.{table}"
+

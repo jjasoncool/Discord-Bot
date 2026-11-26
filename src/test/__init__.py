@@ -60,38 +60,18 @@ if _TEST_RUN:
 
     _chinese_text.MODEL_TEXT_STATS_PATH = str(Path(_lock_dir) / "model_text_stats.json")
 
-    # Claude 的用量帳沒注入假的資料庫就直接丟錯：漏了替身的測試不能寫進正式的帳
+    # Postgres 一般表的存放（Claude 用量帳、乾爹串、Hermes 工作、讀圖的字、夜間資料庫，之後新加的也一樣）沒注入假的
+    # 資料庫就直接丟錯：漏了替身的測試不能讀寫正式的表。擋在共用元件一處，新的存放不用再加一段
+    from utils import pg_store as _pg_store  # noqa: E402
+
+    def _no_real_pg_db():
+        raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的 Postgres 表")
+
+    _pg_store.default_db = _no_real_pg_db
+
     from services import claude_usage as _claude_usage  # noqa: E402
 
-    def _no_real_ledger_db():
-        raise RuntimeError("測試沒有注入假的資料庫：不能寫正式的 Claude 用量帳")
-
-    _claude_usage._default_db = _no_real_ledger_db
     _claude_usage.BILLING_PATH = str(Path(_lock_dir) / "claude_billing.json")
-
-    # 乾爹串的登記表同理：沒注入假的資料庫就丟錯
-    from llm.storage import sponsor_store as _sponsor_store  # noqa: E402
-
-    def _no_real_sponsor_db():
-        raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的乾爹串登記表")
-
-    _sponsor_store._default_db = _no_real_sponsor_db
-
-    # 交給 Hermes 的工作表同理
-    from services import hermes_jobs as _hermes_jobs  # noqa: E402
-
-    def _no_real_hermes_db():
-        raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的 hermes_jobs 表")
-
-    _hermes_jobs._default_db = _no_real_hermes_db
-
-    # 夜間資料庫的七張表同理
-    from llm.storage import knowledge_store as _knowledge_store  # noqa: E402
-
-    def _no_real_knowledge_db():
-        raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的夜間資料庫")
-
-    _knowledge_store._default_db = _no_real_knowledge_db
 
     # 給 search-mcp 的群友名字片段也寫到暫存檔
     from llm.persona import member_names as _member_names  # noqa: E402

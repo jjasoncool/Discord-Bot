@@ -12,6 +12,8 @@
   - 向量庫建立：三處各自 `PGVectorStore.from_params`，都沒有借出前檢查，資料庫關掉閒置連線後
     第一次寫入必失敗，成員偏好因此丟過
   - prompt 載入：三份一字不差的 mtime 快取實作
+  - Postgres 一般表的存放：五份各抄一套取連線、建表一次、例外轉換、測試擋正式庫，其中一份少了鎖、一份沒有測試的擋板；
+    新表要建在分區裡，不寫分區就會落到 public
 
 **新增共用元件時，順手在 `RULES` 加一條**，下一個人（或下一輪的 AI）就不會重造。
 
@@ -1065,6 +1067,12 @@ RULES = [
         allowed={"sys_settings/llm_settings.py"},
     ),
     Rule(
+        name="Postgres 存放的例外轉換：五份各抄一套，測試擋正式庫的擋板也跟著抄、漏了一份",
+        pattern=r"splitlines\(\) or \[\s*\]\)\[0\]",   # 字串遮成空白後的 `[""]`
+        canonical="utils.pg_store（PgStore、db_errors、describe）",
+        allowed={"utils/pg_store.py"},
+    ),
+    Rule(
         name="LlamaIndex 向量庫（PGVectorStore）的建立：三處各自建，就會有一處漏掉借出前檢查",
         pattern=r"PGVectorStore\.from_params\(",
         canonical="LLMServiceSettings.pgvector_vector_store(table_name=…, embed_dim=…)",
@@ -2032,6 +2040,135 @@ class CanonicalHelperTests(unittest.TestCase):
 
         self.assertEqual(hot_files.read_text("/nope/missing.txt"), "")
         self.assertIsNone(hot_files.read_json("/nope/missing.json"))
+
+
+class PgStoreTests(unittest.TestCase):
+    """Postgres 一般表的共用元件：建表每個行程一次、分區先建、例外換成各存放的、測試碰不到正式庫；新表都在分區裡。"""
+
+    class _Db:
+        def __init__(self, fail_first=False):
+            self.statements, self.fail_first = [], fail_first
+
+        def pgvector_cursor(self, *, commit=False):
+            import contextlib
+
+            @contextlib.contextmanager
+            def cursor():
+                yield self
+            return cursor()
+
+        def execute(self, sql, params=()):
+            if self.fail_first:
+                self.fail_first = False
+                import psycopg2
+                raise psycopg2.OperationalError("could not connect\nsecond line")
+            self.statements.append(sql)
+
+    def _store(self, **attrs):
+        from utils import pg_store
+
+        return type("Store", (pg_store.PgStore,), {"DDL": "CREATE TABLE IF NOT EXISTS knowledge.t (id int)",
+                                                    "SCHEMA": "knowledge", **attrs})
+
+    def test_the_schema_comes_first_and_an_injected_db_runs_the_ddl_once_per_instance(self):
+        store_cls, db = self._store(), self._Db()
+        store = store_cls(db)
+        store._ensure_tables()
+        store._ensure_tables()
+        self.assertEqual(db.statements, ["CREATE SCHEMA IF NOT EXISTS knowledge", "CREATE TABLE IF NOT EXISTS knowledge.t (id int)"])
+        store_cls(db)._ensure_tables()
+        self.assertEqual(len(db.statements), 4, "換一個實例（測試的新替身）就再跑一次")
+
+    def test_the_real_database_runs_each_ddl_once_per_process_and_retries_after_a_failure(self):
+        from utils import pg_store
+
+        db = self._Db(fail_first=True)
+        store_cls = self._store(DDL="CREATE TABLE IF NOT EXISTS knowledge.once_per_process (id int)")
+        with mock.patch.object(pg_store, "default_db", lambda: db), mock.patch.object(pg_store, "_created", set()):
+            import psycopg2
+            with self.assertRaises(psycopg2.OperationalError):
+                store_cls()._ensure_tables()
+            store_cls()._ensure_tables()
+            store_cls()._ensure_tables()
+        self.assertEqual(db.statements.count("CREATE TABLE IF NOT EXISTS knowledge.once_per_process (id int)"), 1,
+                         "失敗不記、下一次再試；成功後別的實例（狀態面板每次重測都 new 一個）不再建")
+
+    def test_a_test_double_and_the_real_database_do_not_share_the_once_per_process_mark(self):
+        """假資料庫建過表，不代表正式的庫建過；正式的庫建過，換一個假的也要再建（不然測試看不到建表語句）。"""
+        from utils import pg_store
+
+        real, fake = self._Db(), self._Db()
+        store_cls = self._store(DDL="CREATE TABLE IF NOT EXISTS knowledge.shared_mark (id int)")
+        with mock.patch.object(pg_store, "default_db", lambda: real), mock.patch.object(pg_store, "_created", set()):
+            store_cls(fake)._ensure_tables()
+            store_cls()._ensure_tables()
+            store_cls(self._Db())._ensure_tables()
+            another = self._Db()
+            store_cls(another)._ensure_tables()
+        self.assertEqual(len(real.statements), 2, "假的建過，正式的庫照樣要建")
+        self.assertEqual(len(another.statements), 2, "正式的庫建過，新的假資料庫照樣要建")
+
+    def test_old_public_tables_skip_the_schema_and_unknown_schemas_are_refused(self):
+        db = self._Db()
+        self._store(SCHEMA=None, DDL="CREATE TABLE IF NOT EXISTS t (id int)")(db)._ensure_tables()
+        self.assertEqual(db.statements, ["CREATE TABLE IF NOT EXISTS t (id int)"])
+        with self.assertRaises(ValueError):
+            self._store(SCHEMA="public")(db)
+
+    def test_database_errors_become_the_stores_own_error_with_the_first_line(self):
+        import psycopg2
+        from utils import pg_store
+
+        class StoreError(RuntimeError):
+            pass
+
+        @pg_store.db_errors(StoreError)
+        def broken():
+            raise psycopg2.OperationalError("could not connect\nsecond line")
+
+        with self.assertRaises(StoreError) as ctx:
+            broken()
+        self.assertEqual(str(ctx.exception), "OperationalError: could not connect")
+        self.assertIsInstance(ctx.exception.__cause__, psycopg2.OperationalError)
+
+    def test_tests_cannot_reach_the_real_database(self):
+        from utils import pg_store
+
+        with self.assertRaises(RuntimeError):
+            self._store()()._ensure_tables()
+        self.assertIsNot(pg_store.default_db, pg_store.LLMServiceSettings, "test/__init__.py 換掉了沒注入時的連線")
+
+    def test_qualified_names_only_take_known_schemas_and_plain_identifiers(self):
+        from sys_settings.pgvector_settings import qualified
+
+        self.assertEqual(qualified("premium", "claude_usage"), "premium.claude_usage")
+        for schema, table in (("public", "x"), ("premium", "x; DROP TABLE y"), ("premium", "X"), ("chat", "")):
+            with self.assertRaises(ValueError):
+                qualified(schema, table)
+
+    def test_every_store_builds_its_tables_inside_a_schema(self):
+        """新表不寫分區會落到 public：每個存放的建表語句、外鍵都要寫分區；還在 public 的舊表列在這裡、等搬家時拿掉。"""
+        import importlib
+        from sys_settings.pgvector_settings import SCHEMAS
+        from utils import pg_store
+
+        still_public = {"ImageTextStore"}
+        for module in ("services.claude_usage", "services.hermes_jobs", "llm.storage.sponsor_store",
+                       "llm.storage.image_text_store", "llm.storage.knowledge_store"):
+            importlib.import_module(module)
+        stores = {cls.__name__: cls for cls in pg_store.PgStore.__subclasses__()
+                  if cls.__module__.split(".")[0] in ("services", "llm")}
+        found = {path.relative_to(SRC_DIR).as_posix() for path in Path(SRC_DIR).rglob("*.py")
+                 if "/test/" not in path.as_posix() and "(PgStore)" in path.read_text(encoding="utf-8")}
+        self.assertEqual(len(found), len(stores), f"有存放沒列進上面的 import：{sorted(found)}")
+        for name, cls in stores.items():
+            targets = re.findall(r"(?:CREATE TABLE IF NOT EXISTS|REFERENCES)\s+([\w.]+)", cls.DDL)
+            self.assertTrue(targets, name)
+            if name in still_public:
+                self.assertIsNone(cls.SCHEMA, name)
+                continue
+            self.assertIn(cls.SCHEMA, SCHEMAS, name)
+            self.assertEqual([t for t in targets if not t.startswith(cls.SCHEMA + ".")], [], f"{name} 有表沒寫分區")
 
 
 class DiscardedCreateTaskFinderTests(unittest.TestCase):
