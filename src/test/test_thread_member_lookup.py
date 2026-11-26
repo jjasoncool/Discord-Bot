@@ -1,4 +1,5 @@
-"""取 thread 與取成員只有一份：utils.discord_threads.fetch_thread、utils.discord_members.resolve_member。
+"""取 thread 與取成員只有一份：utils.discord_threads.fetch_thread、utils.discord_members.resolve_member；
+某人看得到哪些頻道：utils.discord_members.visible_channel_ids。
 
 守的底線：
   1. fetch_thread：快取有就不打 API；封存的（不在快取）用 fetch 拿得到；不存在回 None；不是 thread 回 None。
@@ -9,6 +10,8 @@
   3. 巴哈、社群查詢用 raise_errors=True；PTT 改用 fetch_thread（封存串的新推文送得到）。
   4. reopen_thread：手上這份看起來沒封存就不送請求；force=True 一律送一次解封（剛在別處封存回去的 thread，
      手上那份看不出來）。
+  5. visible_channel_ids：頻道照 view_channel 權限、分類不算；討論串要看得到上層頻道，私人討論串另外要是開串的人
+     或能管理討論串；不是成員物件回空集合。
 """
 
 import asyncio
@@ -122,6 +125,47 @@ class ResolveMemberTests(unittest.TestCase):
         self.assertIs(member, asyncio.run(discord_members.resolve_user(bot, 5, guild=guild)))
         guild.fetch_member.assert_not_awaited()
         bot.fetch_user.assert_not_awaited()
+
+
+class VisibleChannelIdsTests(unittest.TestCase):
+    def _channel(self, cid, *, view=True, manage_threads=False, category=False):
+        spec = discord.CategoryChannel if category else discord.TextChannel
+        channel = mock.Mock(spec=spec)
+        channel.id = cid
+        channel.permissions_for.return_value = SimpleNamespace(view_channel=view, manage_threads=manage_threads)
+        return channel
+
+    def _thread(self, tid, parent, *, private=False, owner_id=0):
+        kind = discord.ChannelType.private_thread if private else discord.ChannelType.public_thread
+        return SimpleNamespace(id=tid, parent=parent, type=kind, owner_id=owner_id)
+
+    def _member(self, uid=5):
+        member = mock.Mock(spec=discord.Member)
+        member.id = uid
+        return member
+
+    def test_channels_follow_view_permission_and_categories_are_skipped(self):
+        guild = SimpleNamespace(channels=[self._channel(1), self._channel(2, view=False), self._channel(3, category=True)],
+                                threads=[])
+        self.assertEqual(discord_members.visible_channel_ids(guild, self._member()), {"1"})
+
+    def test_threads_need_a_visible_parent_and_private_ones_need_owner_or_manage(self):
+        open_parent = self._channel(1)
+        hidden_parent = self._channel(2, view=False)
+        manager_parent = self._channel(3, manage_threads=True)
+        guild = SimpleNamespace(
+            channels=[open_parent, hidden_parent, manager_parent],
+            threads=[self._thread(11, open_parent), self._thread(12, hidden_parent),
+                     self._thread(13, open_parent, private=True, owner_id=99),
+                     self._thread(14, open_parent, private=True, owner_id=5),
+                     self._thread(15, manager_parent, private=True, owner_id=99),
+                     self._thread(16, None)])
+        self.assertEqual(discord_members.visible_channel_ids(guild, self._member(5)), {"1", "3", "11", "14", "15"})
+
+    def test_no_member_object_sees_nothing(self):
+        guild = SimpleNamespace(channels=[self._channel(1)], threads=[])
+        self.assertEqual(discord_members.visible_channel_ids(guild, SimpleNamespace(id=5)), set())
+        self.assertEqual(discord_members.visible_channel_ids(None, self._member()), set())
 
 
 class CallersTests(unittest.TestCase):

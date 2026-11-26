@@ -13,6 +13,8 @@
 - `require_access(interaction, owner_only=, admin_only=, required_role=, permission=, allow_dm=)`：這個人能不能在這裡做這個操作；
   不行就自己回一則只有本人看得到的訊息、回 False，呼叫端直接 return。不帶參數＝最低要求：在伺服器裡、不是私訊。
   `allow_dm=True` 只放行私訊裡的群主（`owner_only`）：管理主控台的按鈕與指令在私訊裡用；其他條件要看身分組與頻道權限，私訊裡沒有這些。
+- `visible_channel_ids(guild, member)`：這個人看得到的頻道與討論串 id（字串）。給「只能轉述對方看得到的內容」的地方用
+  （/askai 的聊天紀錄搜尋）：bot 看得到全部頻道，但不能替看不到的人轉述。
 - `home_guild(interaction)`：這次操作指的是哪個伺服器：在伺服器裡就是那個；私訊裡用 bot 所在的唯一伺服器，bot 在好幾個伺服器就回 None。
 - 身分組清單（面板上「選幾個身分組加進或拿掉某個設定」共用）：`role_name(guild, id)`（不存在的印「未知（ID: …）」）、
   `roles_by_position(guild, ids)`（照高低排、不存在的最後）、`addable_role_ids(guild, current)`（還沒設定的、由高到低、@everyone 不算）、
@@ -26,6 +28,8 @@
   一定要再問一次 API。點名刻意只用 API（快取漏人會把還在的人誤判成離開而踢掉），是合理例外。
 
 例外與決策：
+- `visible_channel_ids` 只看快取：封存的討論串不在快取裡、算不出誰看得到，一律不算；私人討論串只算開串的人與能管理
+  討論串的人（被邀請進去的成員要另外抓名單，寧可少給）。不是成員物件（例如私訊裡的使用者）回空集合。
 - 快取優先而不是 API 優先：bot 開著 members intent，成員改暱稱、離開都會經 gateway 事件更新快取，資料不會舊；
   快取命中就省兩次 API，沒命中走的 API 和 API 優先一樣。
 """
@@ -130,6 +134,28 @@ _PERMISSION_NAMES = {"manage_messages": "管理訊息"}
 
 #: home_guild 回 None（私訊裡 bot 不只在一個伺服器）時給使用者的回話；各指令模組共用同一句
 NO_HOME_GUILD = "bot 不只在一個伺服器裡，請到伺服器裡用 /server_manager 操作。"
+
+
+def visible_channel_ids(guild, member) -> set[str]:
+    """這個人看得到的頻道與討論串 id（字串）：頻道看 `view_channel` 權限；討論串要看得到上層頻道，
+    私人討論串另外要是開串的人或能管理討論串。只看快取，封存的討論串不算。"""
+    if guild is None or not isinstance(member, discord.Member):
+        return set()
+    visible: set[str] = set()
+    for channel in getattr(guild, "channels", None) or []:
+        if isinstance(channel, discord.CategoryChannel):
+            continue
+        if channel.permissions_for(member).view_channel:
+            visible.add(str(channel.id))
+    for thread in getattr(guild, "threads", None) or []:
+        parent = thread.parent
+        if parent is None or str(parent.id) not in visible:
+            continue
+        if thread.type == discord.ChannelType.private_thread and thread.owner_id != member.id \
+                and not parent.permissions_for(member).manage_threads:
+            continue
+        visible.add(str(thread.id))
+    return visible
 
 
 def home_guild(interaction: discord.Interaction) -> discord.Guild | None:

@@ -10,12 +10,14 @@
   - contains 把兩種模式的範圍鎖在含某個詞的句子（phrase 多一個 ILIKE、topic 交給 search_chat 的 text_contains）
   - author／channel 用模型看到的名字對：對到一個就過濾；對不到或對到好幾個回錯誤（列出候選）
   - 任何失敗（參數錯、不認得的工具、DB 壞）都回 `{"error": ...}`，不往外丟；經過記在 `calls`
-  - 給了固定頻道（插話用）：宣告裡沒有 channel 參數、說明不講全部頻道，兩種模式都只查那個頻道，模型填別的頻道也不看；
+  - 給了固定頻道（插話用）：宣告裡沒有 channel 參數、說明不講其他頻道，兩種模式都只查那個頻道，模型填別的頻道也不看；
     原本那份全伺服器的宣告不受影響
   - 群友已經刪掉的訊息不給模型看原文（照原始訊息表的軟刪記號）：topic 對撈回來的查一次、濾掉；phrase 只查要附的例句
     （每人多留幾則備用，刪掉的由下一則補上），掃描的 SQL 不碰原始訊息表、計數不扣
   - topic 帶查詢的時間上限；查詢失敗回錯誤給模型，不回「0 句」
   - phrase 要找的話不到設定的字數（空白不算）就不掃描、改照意思找並註明；預設不擋
+  - 給了白名單（/askai 交發問者看得到的頻道）：兩種模式都只回名單裡的頻道（在 Python 端濾，SQL 不加頻道條件）、
+    名單外的頻道名稱對不到；語意模式沒指定頻道時多撈一倍再濾；沒給白名單照舊全部
 
 hermetic：假的連線、假的 search_chat，不碰模型與資料庫。
 
@@ -243,7 +245,7 @@ class ChatSearchToolsTests(unittest.TestCase):
         (tool,) = runner.tools
         self.assertNotIn("channel", tool["function"]["parameters"]["properties"])
         self.assertIn("這個頻道的聊天紀錄", tool["function"]["description"])
-        self.assertNotIn("全部頻道", tool["function"]["description"])
+        self.assertNotIn("看得到的頻道", tool["function"]["description"])
         for other in ("query", "mode", "author", "contains"):
             self.assertIn(other, tool["function"]["parameters"]["properties"])
 
@@ -256,11 +258,46 @@ class ChatSearchToolsTests(unittest.TestCase):
         self.assertEqual("77", self.search_calls[0]["channel_id"])
         self.assertEqual(["77", "77"], [call["channel_id"] for call in runner.calls])
 
+    # ── 只回發問者看得到的頻道（/askai） ──
+    def test_phrase_counts_and_examples_leave_out_channels_the_asker_cannot_see(self):
+        newest_hidden = (MING, "88", "2026-10-20T00:00:00+00:00", "好了啦 隱藏頻道那則", "905")
+        self.cursor.queue = [combined(GROUPS, [newest_hidden, *RECENT])]
+        payload = self.run_tool(self.tools(allowed_channel_ids={"77"}), {"query": "好了啦", "mode": "phrase"})
+        self.assertEqual(payload["total"], 83, "鳴潮（88）的 17 則不算")
+        first = payload["speakers"][0]
+        self.assertEqual(first["channels"], ["閒聊 80"])
+        self.assertTrue(first["examples"])
+        self.assertTrue(all("#閒聊" in example for example in first["examples"]), "最新那則在鳴潮（88），不能當例句")
+        sql, params = self.cursor.executed[1]
+        self.assertNotIn("ANY(", sql, "頻道白名單不進 SQL，免得規劃器改走全表掃描")
+        self.assertNotIn("77", [str(p) for p in params])
+
+    def test_topic_overfetches_then_leaves_out_channels_the_asker_cannot_see(self):
+        payload = self.run_tool(self.tools(allowed_channel_ids={"77"}), {"query": "不喝水"})
+        self.assertEqual(self.search_calls[0]["limit"], 2 * cs.AskAIChatSearchSettings().topic_tally_limit)
+        self.assertIsNone(self.search_calls[0]["channel_id"])
+        self.assertEqual([r["text"] for r in payload["results"]], ["水喝太少會頭痛"], "小華在鳴潮（88）那句不回")
+        self.assertEqual([s["name"][:2] for s in payload["speakers"]], ["小明"])
+
+    def test_a_channel_the_asker_cannot_see_cannot_be_named(self):
+        runner = self.tools(allowed_channel_ids={"77"})
+        payload = self.run_tool(runner, {"query": "不喝水", "channel": "鳴潮"})
+        self.assertIn("沒有叫", payload["error"])
+        self.assertEqual(self.search_calls, [])
+        self.run_tool(runner, {"query": "不喝水", "channel": "閒聊"})
+        self.assertEqual(self.search_calls[0]["limit"], cs.AskAIChatSearchSettings().topic_tally_limit,
+                         "指定了看得到的頻道就不用多撈")
+
+    def test_an_empty_whitelist_returns_nothing(self):
+        payload = self.run_tool(self.tools(allowed_channel_ids=set()), {"query": "好了啦", "mode": "phrase"})
+        self.assertEqual(payload["mode"], "topic", "字面一筆都沒有就改照意思找")
+        self.assertEqual(payload["results"], [])
+
     def test_the_whole_server_declaration_keeps_its_channel_parameter(self):
         self.tools(fixed_channel_id=77).tools
         (tool,) = self.tools().tools
         self.assertIn("channel", tool["function"]["parameters"]["properties"])
-        self.assertIn("全部頻道", tool["function"]["description"])
+        self.assertIn("發問者看得到的頻道", tool["function"]["description"])
         self.assertEqual(self.tools(fixed_channel_id=77).tools, self.tools(fixed_channel_id=88).tools, "宣告不隨頻道變，提示詞快取才穩")
 
     # ── 群友已經刪掉的訊息 ──

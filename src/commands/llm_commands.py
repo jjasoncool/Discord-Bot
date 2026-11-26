@@ -52,7 +52,7 @@ from llm.storage.raw_message_store import pending_deleted_ids
 from utils import hot_files, owner_alerts
 from utils.discord_content import send_model_text
 from utils.dm_notifier import send_dm
-from utils.discord_members import home_guild, require_access
+from utils.discord_members import home_guild, require_access, visible_channel_ids
 from utils.utils import safe_send_interaction_message
 from utils.background_tasks import supervise
 
@@ -1024,13 +1024,15 @@ class LLMCommands(commands.Cog):
         # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
         web_mode = inputs.web_mode
         web_tools = WebSearchTools(settings=WEB_SETTINGS) if web_mode == "tool" else None
-        # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）
+        # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
+        # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述
         chat_tools = None
         if switches.current().askai_chat_search_mode == "on" and interaction.guild:
             client_user = getattr(getattr(interaction, "client", None), "user", None)
             chat_tools = ChatSearchTools(
                 settings=CHAT_SEARCH_SETTINGS,
                 member_names=member_names_from_guild(interaction.guild), channel_names=_channel_names(interaction.guild),
+                allowed_channel_ids=visible_channel_ids(interaction.guild, interaction.user),
                 self_id=str(client_user.id) if client_user else None,
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )

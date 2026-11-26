@@ -7,7 +7,7 @@
 不 import discord：成員名字、頻道名稱、bot 自己的 id 由指令層查好交進來。
 
 介面：
-- `ChatSearchTools(settings=, member_names=, channel_names=, self_id=, instructions=, fixed_channel_id=, pending_deleted=)`：`ToolRunner`——
+- `ChatSearchTools(settings=, member_names=, channel_names=, self_id=, instructions=, fixed_channel_id=, allowed_channel_ids=, pending_deleted=)`：`ToolRunner`——
   `tools`（宣告一個 chat_search）、`instructions`（規則檔 `askai_chat_search_rules.txt`，改檔即生效）、`execute`；
   `calls` 記這次請求查了什麼（寫進 /askai 的回應紀錄）。`phrase_search`／`topic_search` 是兩種模式的後端（同步、碰 DB）。
 - `CHAT_SEARCH_TOOL`：宣告（名稱與說明是模型決定要不要查的依據）；`ONE_CHANNEL_TOOL` 是鎖在一個頻道時的宣告。
@@ -18,8 +18,11 @@
   的統計（距離在上限內才算、同一句重複講的算次數），給印象、話題與「誰最常欺負／嘲笑／稱讚…」這類沒有字面關鍵字的題目。
   phrase 一筆都沒有時自動改走 topic，回傳裡註明「不是一字不差」。`contains` 把兩種模式的範圍都鎖在含某個詞的句子。
 - 結果一律標「頻道、名字#尾碼、時間」：/askai 本來只看一個頻道的視窗，全庫搜回來的東西不標出處會混在一起。
-- 聊天表沒存 guild_id（只有 channel_id），bot 目前只在一個伺服器，所以不分伺服器；之後多伺服器要用指令層交進來的頻道
-  名單當白名單。bot 自己的訊息不算（`self_id`）。
+- 聊天表沒存 guild_id（只有 channel_id），bot 目前只在一個伺服器，所以不分伺服器。bot 自己的訊息不算（`self_id`）。
+- 給了 `allowed_channel_ids`（/askai 交發問者看得到的頻道與討論串）就只回這些頻道的訊息，頻道名稱也只認這些：
+  bot 看得到全部頻道，但不能替看不到的人轉述。封存的討論串不在快取裡、算不出誰看得到，一律當成看不到。
+  在 Python 端濾，不放進 SQL：metadata 沒有統計資料，`= ANY(幾十個頻道)` 會讓規劃器改走全表掃描；
+  語意模式多撈一倍，補被濾掉的那些。
 - 給了 `fixed_channel_id` 就只查那個頻道：宣告裡沒有 `channel` 參數，模型填了也不看。插話是在公開頻道回話，
   全庫搜回來的東西會帶著別的頻道（成人頻道、管理群、私人討論串）的名稱與原文，所以鎖在它所在的那一個。
 - 群友已經刪掉的訊息不給模型看原文：聊天向量庫沒有刪除的路徑，刪了的還在裡面，照原始訊息表的軟刪記號濾掉。
@@ -75,7 +78,7 @@ CHAT_SEARCH_TOOL: dict[str, Any] = {
     "function": {
         "name": "chat_search",
         "description": (
-            "搜尋這個伺服器的聊天紀錄（全部頻道、所有時間）。問「誰說過／誰常說某句話」「之前有人提過某件事嗎」"
+            "搜尋這個伺服器的聊天紀錄（發問者看得到的頻道、所有時間）。問「誰說過／誰常說某句話」「之前有人提過某件事嗎」"
             "「某人講過什麼」時用。phrase＝照字面找那句話、按人與頻道計數，附每人最近幾則原文（口頭禪、名言、要數次數的問題）；"
             "topic＝照意思找（印象、話題、誰最常欺負／嘲笑／稱讚某人這類沒有固定字眼的行為），回最像的幾則含誰、哪個頻道、何時，"
             "加上最像的句子裡誰說了幾句的統計。結果裡的 name 是「名字#尾碼」。"
@@ -99,11 +102,11 @@ CHAT_SEARCH_TOOL: dict[str, Any] = {
 
 
 def _one_channel_tool() -> dict[str, Any]:
-    """鎖在一個頻道時的宣告：沒有 channel 參數，說明不講「全部頻道」。內容固定，接上去不會讓提示詞快取每次失效。"""
+    """鎖在一個頻道時的宣告：沒有 channel 參數，說明只講這個頻道。內容固定，接上去不會讓提示詞快取每次失效。"""
     tool = copy.deepcopy(CHAT_SEARCH_TOOL)
     function = tool["function"]
     function["description"] = function["description"].replace(
-        "搜尋這個伺服器的聊天紀錄（全部頻道、所有時間）", "搜尋這個頻道的聊天紀錄（所有時間）")
+        "搜尋這個伺服器的聊天紀錄（發問者看得到的頻道、所有時間）", "搜尋這個頻道的聊天紀錄（所有時間）")
     del function["parameters"]["properties"]["channel"]
     return tool
 
@@ -137,12 +140,17 @@ class ChatSearchTools:
     def __init__(self, *, member_names: Mapping[Any, list[str]], channel_names: Mapping[Any, str],
                  self_id: Any = None, settings: Optional[AskAIChatSearchSettings] = None,
                  instructions: Optional[str] = None, fixed_channel_id: Any = None,
+                 allowed_channel_ids: Optional[Iterable[Any]] = None,
                  pending_deleted: Optional[Callable[[], Iterable[Any]]] = None):
         self.settings = settings or AskAIChatSearchSettings()
         #: author_id → [顯示名稱, …]（`member_names_from_guild`；第一個是顯示名稱，bot 不在裡面）
         self.member_names = {str(uid): list(names) for uid, names in member_names.items() if names}
-        #: channel_id → 頻道或 thread 名稱（只有指令層查得到的；封存的 thread 標成未知頻道）
-        self.channel_names = {str(cid): str(name) for cid, name in channel_names.items() if name}
+        #: 只回這些頻道與討論串的訊息（None＝不限；/askai 交發問者看得到的）
+        self.allowed_channel_ids = (frozenset(str(cid) for cid in allowed_channel_ids)
+                                    if allowed_channel_ids is not None else None)
+        #: channel_id → 頻道或 thread 名稱（只有指令層查得到的；封存的 thread 標成未知頻道；有白名單時只留名單裡的）
+        self.channel_names = {str(cid): str(name) for cid, name in channel_names.items()
+                              if name and self.allowed(cid)}
         self.self_id = str(self_id) if self_id else None
         #: 給了就只查這個頻道（宣告裡也沒有 channel 參數）
         self.fixed_channel_id = str(fixed_channel_id) if fixed_channel_id else None
@@ -167,6 +175,10 @@ class ChatSearchTools:
             return person_anchor.label(names[0], user_id)
         tail = person_anchor.suffix(user_id)
         return f"已離開的成員#{tail}" if tail else "已離開的成員"
+
+    def allowed(self, channel_id: Any) -> bool:
+        """這個頻道的訊息能不能給模型看：沒有白名單都可以，有白名單只看名單裡的。"""
+        return self.allowed_channel_ids is None or str(channel_id or "") in self.allowed_channel_ids
 
     def channel_label(self, channel_id: Any) -> str:
         return self.channel_names.get(str(channel_id or "")) or "未知頻道"
@@ -313,8 +325,10 @@ class ChatSearchTools:
                 cur.execute("SET LOCAL statement_timeout = %s", (int(s.statement_timeout_seconds * 1000),))
                 cur.execute(sql, tuple([*params, s.phrase_scan_rows]))
                 rows = cur.fetchall()
-        groups = [(author, channel, int(n), last) for kind, author, channel, n, last, _mid in rows if kind == "count"]
-        recent = [(author, channel, ts, text, mid) for kind, author, channel, ts, text, mid in rows if kind == "recent"]
+        groups = [(author, channel, int(n), last) for kind, author, channel, n, last, _mid in rows
+                  if kind == "count" and self.allowed(channel)]
+        recent = [(author, channel, ts, text, mid) for kind, author, channel, ts, text, mid in rows
+                  if kind == "recent" and self.allowed(channel)]
 
         counts: dict[str, int] = defaultdict(int)
         per_channel: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -372,12 +386,15 @@ class ChatSearchTools:
         """照意思找：全庫語意搜尋。回最像的幾則例句，加上「最像的 N 句裡誰說了幾句」的統計——距離在上限內才算像，
         同一人同一句重複講的算進次數。這樣「誰最常欺負某人」答的是「像欺負的句子裡誰最多」，不是誰最常提到名字。"""
         s = self.settings
+        # 有白名單、又沒指定頻道時多撈一倍：撈回來的會有一些落在發問者看不到的頻道、要濾掉
+        filtering = self.allowed_channel_ids is not None and channel_id is None
         rows = context_retriever.search_chat(
-            question=query, limit=s.topic_tally_limit, logger=logger, candidate_ids=None,
+            question=query, limit=s.topic_tally_limit * (2 if filtering else 1), logger=logger, candidate_ids=None,
             channel_id=channel_id, author_id=author_id, text_contains=contains,
             return_meta=True, min_chars=s.topic_min_chars, collapse=True,
             timeout_seconds=s.statement_timeout_seconds, raise_errors=True,
         )
+        rows = [row for row in rows if self.allowed(row.get("channel_id"))][: s.topic_tally_limit]
         deleted = self._deleted_ids([row.get("message_id") for row in rows])
         kept: list[tuple[dict[str, Any], str]] = []
         for row in rows:

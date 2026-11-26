@@ -171,6 +171,10 @@ class _Harness:
         meta["connected"] = self.intel_connected
         return await generate(combine_runners(*with_intel) if self.intel_connected else None)
 
+    def _visible(self, guild, member):
+        self.visible_asked = (guild, member)
+        return {"77", "88"}
+
     def _chat_tools(self, **kwargs):
         self.chat_tool_kwargs = kwargs
         return SimpleNamespace(calls=[{"mode": "phrase", "query": "好了啦", "result_count": 3}])
@@ -210,6 +214,7 @@ class _Harness:
             mock.patch.object(lc, "format_web_context_lines", lambda results, answers: [f"[網] {r.title} {r.url}" for r in results]),
             mock.patch.object(lc, "WebSearchTools", lambda settings: SimpleNamespace(calls=[{"kind": "general", "query": "q"}])),
             mock.patch.object(lc, "ChatSearchTools", self._chat_tools),
+            mock.patch.object(lc, "visible_channel_ids", self._visible),
             mock.patch.object(lc.deleted_and_edited, "deleted_context", self._deleted_context),
             mock.patch.object(lc, "get_or_create_file_logger", self._file_logger),
             mock.patch.object(lc, "build_askai_prompt_log", self._debug_log),
@@ -360,6 +365,8 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.chat_tool_kwargs["self_id"], "5555")
         self.assertIs(h.chat_tool_kwargs["pending_deleted"], lc.pending_deleted_ids, "剛刪、還沒寫進資料庫的也不給模型看")
         self.assertEqual(h.chat_tool_kwargs["member_names"], {"1111": ["甲"], "2222": ["乙", "小乙"]})
+        self.assertEqual(h.chat_tool_kwargs["allowed_channel_ids"], {"77", "88"}, "只搜發問者看得到的頻道")
+        self.assertIs(h.visible_asked[1], h.interaction.user)
         self.assertEqual(h.history[0]["chat_search_meta"]["calls"], [{"mode": "phrase", "query": "好了啦", "result_count": 3}])
 
     async def test_chat_search_tool_stays_out_when_its_switch_is_off(self):
