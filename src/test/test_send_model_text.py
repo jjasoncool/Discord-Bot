@@ -75,6 +75,12 @@ class ModelTextCallersTests(unittest.TestCase):
             self.assertIn("send_model_text(", src, rel)
             self.assertNotIn("AllowedMentions.none()", src, f"{rel} 不自己組提及設定")
 
+    def test_askai_ambient_and_diary_fix_glyphs_before_sending(self):
+        for rel, feature in (("commands/llm_commands.py", "askai"), ("llm/ambient/ambient_reply.py", "ambient"),
+                             ("llm/ambient/ambient_diary.py", "diary")):
+            self.assertIn(f'model_text(', _read(rel), rel)
+            self.assertIn(f'feature="{feature}"', _read(rel), rel)
+
     def test_bot_default_blocks_everyone_and_roles(self):
         src = _read("discord_bot.py")
         init = src[src.index("class MyBot"):src.index("async def setup_hook")]

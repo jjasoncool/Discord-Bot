@@ -55,6 +55,11 @@ if _TEST_RUN:
 
     _market_db.MARKET_DB = Path(_lock_dir) / "market.db"
 
+    # 模型回答換字的統計同理：/askai、插話、日記的流程測試都會經過 model_text，不能記進正式的統計檔
+    from utils import chinese_text as _chinese_text  # noqa: E402
+
+    _chinese_text.MODEL_TEXT_STATS_PATH = str(Path(_lock_dir) / "model_text_stats.json")
+
 #: 靠真實時間、又換不成假時鐘的測試（流程裡夾著真的執行緒 IO，假時鐘沒辦法知道該什麼時候撥時間）掛這個：
 #: 啟動 gate（compose 設 APP_STARTUP_GATE=1）跳過，手動跑與 CI 照跑。容器啟動時其他服務在搶 CPU，
 #: 這類測試會把幾十毫秒的誤差判成失敗，bot 就多等一輪 gate。能用 `test.fake_clock.FakeClock` 的就不要掛這個。

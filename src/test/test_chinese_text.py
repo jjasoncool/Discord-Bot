@@ -5,13 +5,17 @@
   - 繁體裡本來就有的字一個都不動，就算另一種寫法也是繁體（回路不變迴路、凶不變兇、里、么、着）
   - 有假名的行整行不動；不是漢字的字不動
   - 沒裝 opencc 時原文照回；同一個設定的轉換器只載入一次
+  - model_text：回換好的字，當天、這個功能記一則回答、有換字的記一則與換了幾個字；超過保留天數的日子刪掉；
+    統計寫不進去照樣回換好的字；model_text_stats 只回要的那幾天
 
 執行：
     cd src && python -m unittest test.test_chinese_text -v
 """
 import os
 import sys
+import tempfile
 import unittest
+from datetime import datetime
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,7 +24,8 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from utils import chinese_text  # noqa: E402
-from utils.chinese_text import opencc_converter, traditional_glyphs  # noqa: E402
+from utils.chinese_text import model_text, model_text_stats, opencc_converter, traditional_glyphs  # noqa: E402
+from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 HAS_OPENCC = opencc_converter("s2t.json") is not None
 
@@ -41,6 +46,50 @@ class GlyphTest(unittest.TestCase):
 
     def test_empty_text(self):
         self.assertEqual(traditional_glyphs(""), "")
+
+
+class ModelTextTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(chinese_text, "MODEL_TEXT_STATS_PATH", os.path.join(tmp.name, "stats.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def today(self):
+        return datetime.now(APP_TZ).date().isoformat()
+
+    @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
+    def test_fixes_the_text_and_counts_replies_and_replaced_characters(self):
+        self.assertEqual(model_text("装備反撃 OK", feature="askai"), "裝備反擊 OK")
+        self.assertEqual(model_text("沒問題", feature="askai"), "沒問題")
+        model_text("戦略", feature="ambient")
+        day = model_text_stats(1)[self.today()]
+        self.assertEqual(day["askai"], {"replies": 2, "fixed": 1, "chars": 2}, "装、撃兩個字；第二則沒換字只算回答數")
+        self.assertEqual(day["ambient"], {"replies": 1, "fixed": 1, "chars": 1})
+
+    def test_days_older_than_the_keep_window_are_dropped(self):
+        old = datetime(2026, 1, 1, 12, tzinfo=APP_TZ)
+        chinese_text._record_model_text("askai", 0, now=old)
+        later = datetime(2026, 1, 1 + chinese_text.MODEL_TEXT_STATS_DAYS, 12, tzinfo=APP_TZ)
+        chinese_text._record_model_text("askai", 0, now=later)
+        self.assertEqual(list(model_text_stats(400, now=later)), ["2026-01-31"])
+        just_inside = datetime(2026, 1, 30, 12, tzinfo=APP_TZ)
+        chinese_text._record_model_text("askai", 0, now=just_inside)
+        chinese_text._record_model_text("askai", 0, now=later)
+        self.assertEqual(list(model_text_stats(400, now=later)), ["2026-01-30", "2026-01-31"])
+
+    def test_stats_only_return_the_days_asked_for(self):
+        for day in (20, 22, 26):
+            chinese_text._record_model_text("diary", 1, now=datetime(2026, 11, day, 9, tzinfo=APP_TZ))
+        now = datetime(2026, 11, 26, 9, tzinfo=APP_TZ)
+        self.assertEqual(list(model_text_stats(5, now=now)), ["2026-11-22", "2026-11-26"])
+        self.assertEqual(model_text_stats(1, now=now)["2026-11-26"]["diary"], {"replies": 1, "fixed": 1, "chars": 1})
+
+    def test_a_stats_file_that_cannot_be_written_still_returns_the_fixed_text(self):
+        with mock.patch.object(chinese_text.runtime_file, "save", side_effect=OSError("disk full")), \
+                self.assertLogs(chinese_text.logger, "WARNING"):
+            self.assertEqual(model_text("abc", feature="askai"), "abc")
 
 
 class MissingOpenCCTest(unittest.TestCase):

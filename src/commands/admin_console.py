@@ -13,7 +13,8 @@
 - `send_console(interaction, screen="home")`：回一則主控台（伺服器裡只有本人看得到；私訊裡一般訊息，並刪掉私訊裡上一則主控台）。
 - `screen_box(title, notice=, colour=)`／`screen_view(box, *rows)`：畫面的外框與按鈕列，別的模組的畫面也用；`back_button()`：回主控台。
 - `render_console(notice=, busy=)`：主選單；`render_info`／`render_info_list`／`render_articles`／`render_api_test`／`render_api_result`／
-  `render_ai`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容。
+  `render_ai`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
+  `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）。
 - `dispatch(interaction, screen, action=, page=)`：按鈕按下去的入口（檢查群主、找伺服器、換畫面、錯誤邊界）。
 - `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
   伺服器資訊兩顆、角色管理三顆）的 custom_id，按了把那則訊息換成主控台；`DYNAMIC_ITEMS` 給 cog_load 登記。
@@ -43,12 +44,15 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime, timedelta
 from typing import Awaitable, Callable, Optional, Sequence
 
 import discord
 
 from sys_settings.admin_console_settings import ADMIN_CONSOLE_SETTINGS
+from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
+from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
 from utils.discord_content import edit_screen, guarded_screen, message_custom_ids, split_message
 from utils.discord_members import NO_HOME_GUILD, home_guild, require_access, resolve_member
@@ -243,10 +247,51 @@ def render_api_result(text: str) -> discord.ui.LayoutView:
 
 # ── AI ──
 
+#: 回答換字統計裡的功能代號 → 主控台上的叫法（沒列到的照代號顯示）
+_MODEL_TEXT_FEATURES = {"askai": "/askai", "ambient": "插話", "diary": "日記"}
+
+
+def _model_text_summary(stats: dict[str, dict[str, dict[str, int]]]) -> str:
+    """幾天的換字統計加總成一行：每個功能「N 則有 M 則換字、共 K 字」；沒資料回「沒有紀錄」。"""
+    totals: dict[str, dict[str, int]] = {}
+    for features in stats.values():
+        for feature, entry in features.items():
+            total = totals.setdefault(feature, {"replies": 0, "fixed": 0, "chars": 0})
+            for key in total:
+                total[key] += int((entry or {}).get(key, 0))
+    if not totals:
+        return "沒有紀錄"
+    order = list(_MODEL_TEXT_FEATURES)
+    parts = []
+    for feature in sorted(totals, key=lambda f: (order.index(f) if f in order else len(order), f)):
+        total, label = totals[feature], _MODEL_TEXT_FEATURES.get(feature, feature)
+        if total["fixed"]:
+            parts.append(f"{label} {total['replies']} 則有 {total['fixed']} 則換字、共 {total['chars']} 字")
+        else:
+            parts.append(f"{label} {total['replies']} 則都沒有")
+    return "；".join(parts)
+
+
+def model_text_lines(*, now: Optional[datetime] = None) -> str:
+    """AI 畫面的換字統計：昨天、近 7 天（到昨天為止的 7 個整天）。讀不到就說讀不到，不擋畫面。"""
+    today = (now or datetime.now(APP_TZ)).date()
+    try:
+        stats = model_text_stats(8, now=now)
+    except Exception as exc:
+        logger.warning("主控台：讀模型回答換字統計失敗：%s", exc)
+        return "**回答裡換掉的字**：統計讀不到"
+    yesterday = (today - timedelta(days=1)).isoformat()
+    week = {day: v for day, v in stats.items() if day < today.isoformat()}
+    return ("**回答裡換掉的字**（Big5 以外的簡體、日文字形，送出前已換成繁體；Big5 裡有的簡體字換不到也數不到）\n"
+            f"昨天：{_model_text_summary({k: v for k, v in stats.items() if k == yesterday})}\n"
+            f"近 7 天：{_model_text_summary(week)}")
+
+
 def render_ai(*, notice: Optional[str] = None, busy: bool = False) -> discord.ui.LayoutView:
     box = screen_box("## AI\n-# 立即寫今天的日記、對一個人跑人格 agent", notice=notice, colour=discord.Color.purple())
     box.add_item(discord.ui.TextDisplay("「立即寫日記」在背景產生並發到日記頻道（要等模型，幾十秒到幾分鐘），做完私訊你一行。\n"
                                         "「人格 agent 測試」對一個成員跑一次，預設不寫入資料庫，結果私訊給你。"))
+    box.add_item(discord.ui.TextDisplay(model_text_lines()))
     return screen_view(box, [
         ConsoleButton("ai", "diary", label="🖊️ 立即寫日記", style=discord.ButtonStyle.primary, disabled=busy),
         ConsoleButton("ai", "persona", label="🔬 人格 agent 測試", disabled=busy),

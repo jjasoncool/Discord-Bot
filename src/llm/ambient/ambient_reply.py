@@ -122,6 +122,7 @@ from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettin
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
 from utils.link_fix import TWEET_LINK_RE
+from utils.chinese_text import model_text
 from utils.discord_content import DISCORD_MESSAGE_LIMIT, send_model_text, split_message
 
 logger = logging.getLogger(__name__)
@@ -1731,6 +1732,8 @@ async def _run_one_ambient_pass(
         return
     if outcome != "reply":
         return
+    # 送出與記進插話紀錄的都是換過字形的：參考句從紀錄裡挑，留簡體會被學回去
+    reply = model_text(reply, feature="ambient")
     sent = await _deliver(message, directed, inputs, gate, line_choice, reply)
     if sent is None:
         return

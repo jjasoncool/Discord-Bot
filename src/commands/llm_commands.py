@@ -50,6 +50,7 @@ from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import persona_system, today_label
 from llm.storage.raw_message_store import pending_deleted_ids
 from utils import hot_files, owner_alerts
+from utils.chinese_text import model_text
 from utils.discord_content import send_model_text
 from utils.dm_notifier import send_dm
 from utils.discord_members import home_guild, require_access, visible_channel_ids
@@ -814,7 +815,9 @@ class LLMCommands(commands.Cog):
         result, intel_meta, web_tools = generated
 
         _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
-        await _askai_send(interaction, inputs, result.reply, image, cancel_view, thinking_msg)
+        # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
+        reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
+        await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg)
 
     # ── 第 1 段：收集上下文 ────────────────────────────────────────────────
     async def _askai_gather(

@@ -12,7 +12,8 @@
 - 伺服器資訊：列出頻道、列出身份組是分頁畫面（一頁一頁翻、每頁都放得下、一個不漏不重、分組標題跟著頁走），不連發訊息
 - 文章轉發：監控狀態寫在畫面上；測 API 先選哪個、處理中、結果換成一頁文字；重送一篇用表單、結果寫回畫面；巴哈同步結果寫回畫面
 - AI：立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
-  （名稱或 ID，撞名要講）、主控台只講「開始跑了」
+  （名稱或 ID，撞名要講）、主控台只講「開始跑了」；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
+  照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
 - 幽靈點名面板另發到群主私訊（刪舊發新），主控台只在自己畫面上回連結
 - 角色管理：主畫面列 Trader、Moderator 目前對應的身份組，新增／移除進勾選畫面（bot 自己列、分頁、多選），寫 config.json 的 role_mapping；
   舊設定的 [0] 當沒設
@@ -29,6 +30,7 @@ import os
 import re
 import sys
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest import mock
 
@@ -675,6 +677,37 @@ class RolesScreenTests(ConsoleTestBase):
         contexts = self.cog.server_manager_cmd.allowed_contexts
         self.assertTrue(contexts.guild and contexts.dm_channel and not contexts.private_channel)
         self.assertFalse(hasattr(self.cog, "set_channel_cmd"), "頻道設定只剩主控台這一條路")
+
+
+class ModelTextLinesTests(unittest.TestCase):
+    NOW = datetime(2026, 11, 26, 9, tzinfo=admin_console.APP_TZ)
+
+    def lines(self, stats):
+        with mock.patch.object(admin_console, "model_text_stats", return_value=stats) as fake:
+            text = admin_console.model_text_lines(now=self.NOW)
+        fake.assert_called_once_with(8, now=self.NOW)
+        return text
+
+    def test_yesterday_and_the_seven_whole_days_before_today(self):
+        text = self.lines({
+            "2026-11-19": {"askai": {"replies": 5, "fixed": 1, "chars": 3}},
+            "2026-11-25": {"askai": {"replies": 2, "fixed": 1, "chars": 1}, "ambient": {"replies": 4, "fixed": 0, "chars": 0}},
+            "2026-11-26": {"askai": {"replies": 9, "fixed": 9, "chars": 90}},
+        })
+        self.assertIn("Big5 以外", text)
+        self.assertIn("昨天：/askai 2 則有 1 則換字、共 1 字；插話 4 則都沒有", text)
+        self.assertIn("近 7 天：/askai 7 則有 2 則換字、共 4 字；插話 4 則都沒有", text, "今天還沒過完，不算進去")
+
+    def test_no_records_and_unreadable_stats(self):
+        self.assertIn("昨天：沒有紀錄", self.lines({}))
+        with mock.patch.object(admin_console, "model_text_stats", side_effect=ValueError("壞檔")), \
+                self.assertLogs(admin_console.logger, "WARNING"):
+            self.assertIn("統計讀不到", admin_console.model_text_lines(now=self.NOW))
+
+    def test_the_ai_screen_shows_the_stats(self):
+        with mock.patch.object(admin_console, "model_text_lines", return_value="**回答裡換掉的字**：測試"):
+            view = admin_console.render_ai()
+        self.assertIn("**回答裡換掉的字**：測試", layout_text(view))
 
 
 class SharedHelperTests(unittest.IsolatedAsyncioTestCase):

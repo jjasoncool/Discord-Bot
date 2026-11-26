@@ -36,6 +36,7 @@ from llm.logger_factory import get_or_create_file_logger
 from llm.prompt.prompt_builder import persona_system
 from sys_settings.llm_settings import DiaryReflectionSettings
 from sys_settings.time_settings import APP_TZ
+from utils.chinese_text import model_text
 from utils.discord_content import send_model_text
 from utils.due_loop import run_due_loop
 from utils.utils import ChannelConfig
@@ -219,7 +220,7 @@ async def run_daily_reflection(bot) -> Optional[str]:
         logger.info("日記生成為空 trace=%s，不發布", trace_id)
         return None
 
-    diary = diary[: _SETTINGS.max_diary_chars]
+    diary = model_text(diary[: _SETTINGS.max_diary_chars], feature="diary")
     try:
         await send_model_text(diary_channel.send, diary)
     except discord.HTTPException as exc:

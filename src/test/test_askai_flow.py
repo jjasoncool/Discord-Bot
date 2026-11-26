@@ -13,7 +13,8 @@
     回「這次沒有順利回答」而且不往外丟
   - 記錄：回應歷史帶 trace_id、模型、think、三種 meta、錯誤類型；prompt 紀錄與 debug 紀錄各寫一筆
   - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；
-    准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知
+    准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知；
+    送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
 
 hermetic：Discord 互動、檢索、網搜、情報、模型服務全換成假的；不碰網路與資料庫。
 
@@ -485,11 +486,27 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.sent, [])
         self.assertTrue(any("沒有順利回答" in (edit.get("content") or "") for edit in h.interaction.followup.last_msg.edits))
 
+    async def test_the_sent_answer_has_its_glyphs_fixed_but_the_record_keeps_the_original(self):
+        h = self._harness()
+        h.llm.result = GenerateReplyResult(reply="装備在这", prompt_record_log="LOG", messages_sent=[])
+        calls = []
+
+        def fake_model_text(text, *, feature):
+            calls.append((text, feature))
+            return text.replace("装", "裝").replace("这", "這")
+
+        with mock.patch.object(lc, "model_text", fake_model_text):
+            await h.run()
+        self.assertEqual(calls, [("装備在这", "askai")], "只換回答，不換問題")
+        self.assertIn("💬 **回答：** 裝備在這", h.sent[0])
+        self.assertEqual(h.history[0]["reply"], "装備在这", "回答紀錄留模型的原文")
+
     async def test_failed_generation_is_still_sent_and_recorded_with_its_kind(self):
         h = self._harness()
         h.llm.result = GenerateReplyResult(reply="抱歉，這次沒接到", prompt_record_log="LOG", messages_sent=[{"role": "user", "content": "x"}],
                                            error_kind="timeout")
-        await h.run()
+        with mock.patch.object(lc, "model_text", side_effect=AssertionError("錯誤訊息是 bot 自己的字，不經過換字")):
+            await h.run()
         self.assertIn("抱歉，這次沒接到", h.sent[0])
         self.assertEqual(h.history[0]["error_kind"], "timeout")
         self.assertEqual(h.history[0]["messages_sent"], [{"role": "user", "content": "x"}])

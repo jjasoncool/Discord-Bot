@@ -1,15 +1,20 @@
 """簡繁字形：載入 OpenCC 轉換器（沒裝就回 None），以及只把「不是繁體字」的字換成繁體。
 
-架構定位：基礎層（`utils`），只依賴標準庫與選裝的 opencc（用到才載入）；不認得遊戲名詞、不碰網路。
-  上層：搜尋的正規化（`services.search.text`，整段簡轉繁）、讀圖（`llm.retrievers.images.reader`，只換錯的字形）。
+架構定位：基礎層（`utils`），依賴標準庫、選裝的 opencc（用到才載入）與記統計用的 `utils.runtime_file`；不認得遊戲名詞、不碰網路。
+  上層：搜尋的正規化（`services.search.text`，整段簡轉繁）、讀圖（`llm.retrievers.images.reader`，只換錯的字形）、
+  模型回答送出前（/askai、插話、日記：`model_text`）、主控台 AI 畫面（`model_text_stats`）。
 
 介面：
 - `opencc_converter(config)`：照設定檔名（例：`"s2t.json"`）回 OpenCC 轉換器；沒裝 opencc 回 None。同一個設定只載入一次。
 - `traditional_glyphs(text)`：把編不進 Big5、而且一個字轉得出另一個 Big5 字的字換掉（簡體或日文字形 → 繁體），其餘不動。
+- `model_text(text, feature=)`：模型寫的回答送出前用。同 `traditional_glyphs`，另外把這則換了幾個字記進當天的統計
+  （`settings/runtime/model_text_stats.json`，留 `MODEL_TEXT_STATS_DAYS` 天）。
+- `model_text_stats(days)`：最近幾天（含今天）每個功能的統計：幾則回答、幾則有換字、共換幾個字。
 
 規則：
 - 整段簡轉繁只拿來比對（搜尋的索引與查詢兩邊一起轉）；要給人或模型看的字用 `traditional_glyphs`。
 - 轉換器是行程共用的物件，呼叫端不要改它。
+- `model_text` 只給模型寫的那段：/askai 不動群友打的問題，交易訊息不經過它。統計寫不進去只記一行 log，照樣回換好的字。
 
 例外與決策：
 - 不整段簡轉繁：OpenCC 會把本來就對的用語換成另一種寫法（「共鳴回路」變「共鳴迴路」、「凶」變「兇」），
@@ -17,12 +22,22 @@
   都是公告自己混進的簡體字。
 - 有假名的那一行整行不換：日文的漢字很多也編不進 Big5，換了會把日文改壞。
 - 一個字轉出不只一個字（詞組轉換）的不換。
+- 送出前換字而不是在提示詞裡要求寫繁體：提示詞補丁實測擋不住模型混進簡體字。統計只數得到 Big5 以外的字，
+  「什么」這類 Big5 裡就有的簡體字換不到也數不到，主控台照實標成「Big5 以外、已換掉的字」。
 """
 from __future__ import annotations
 
+import logging
 import re
+from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any, Optional
+
+from sys_settings.paths import runtime_path
+from sys_settings.time_settings import APP_TZ
+from utils import runtime_file
+
+logger = logging.getLogger(__name__)
 
 #: 平假名、片假名
 _KANA = re.compile(r"[\u3040-\u30ff]")
@@ -70,3 +85,43 @@ def traditional_glyphs(text: str) -> str:
         line if _KANA.search(line) else "".join(_traditional(char) for char in line)
         for line in text.split("\n")
     )
+
+
+#: 模型回答換字的統計：{"days": {"YYYY-MM-DD": {功能: {"replies", "fixed", "chars"}}}}
+MODEL_TEXT_STATS_PATH = runtime_path("model_text_stats.json")
+#: 統計留幾天（主控台看昨天與近 7 天，多留一些給事後對照）
+MODEL_TEXT_STATS_DAYS = 30
+
+
+def model_text(text: str, *, feature: str) -> str:
+    """模型寫的回答送出前換掉 Big5 以外的字形，並把這則換了幾個字記進當天、這個功能的統計。"""
+    fixed = traditional_glyphs(text)
+    # 一個字只換成一個字，長度不變，逐字比就是換了幾個
+    changed = sum(1 for before, after in zip(text or "", fixed or "") if before != after)
+    try:
+        _record_model_text(feature, changed)
+    except Exception as exc:
+        logger.warning("模型回答換字的統計寫不進去 feature=%s：%s", feature, exc)
+    return fixed
+
+
+def _record_model_text(feature: str, changed: int, *, now: Optional[datetime] = None) -> None:
+    today = (now or datetime.now(APP_TZ)).date()
+    data = runtime_file.load(MODEL_TEXT_STATS_PATH)
+    days = data.get("days") if isinstance(data.get("days"), dict) else {}
+    entry = days.setdefault(today.isoformat(), {}).setdefault(feature, {"replies": 0, "fixed": 0, "chars": 0})
+    entry["replies"] = int(entry.get("replies", 0)) + 1
+    entry["fixed"] = int(entry.get("fixed", 0)) + (1 if changed else 0)
+    entry["chars"] = int(entry.get("chars", 0)) + changed
+    oldest = (today - timedelta(days=MODEL_TEXT_STATS_DAYS - 1)).isoformat()
+    runtime_file.save(MODEL_TEXT_STATS_PATH, {"days": {day: v for day, v in days.items() if day >= oldest}})
+
+
+def model_text_stats(days: int, *, now: Optional[datetime] = None) -> dict[str, dict[str, dict[str, int]]]:
+    """最近 days 天（含今天）的統計，照日期排：{日期: {功能: {"replies", "fixed", "chars"}}}；沒資料的日子不列。"""
+    today = (now or datetime.now(APP_TZ)).date()
+    wanted = {(today - timedelta(days=offset)).isoformat() for offset in range(days)}
+    stored = runtime_file.load(MODEL_TEXT_STATS_PATH).get("days")
+    if not isinstance(stored, dict):
+        return {}
+    return {day: stored[day] for day in sorted(stored) if day in wanted and isinstance(stored[day], dict)}
