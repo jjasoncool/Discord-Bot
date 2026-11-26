@@ -6,7 +6,9 @@
     被 @ 但沒有卡的人給一句「沒有紀錄」提示
   - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；圖不合格就什麼都不送、不叫模型；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
-  - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做
+  - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
+    兩種模式都檢查查詢字裡的群友名字，名字來自全伺服器加上發問者與問題裡點名的人的暱稱：設定 record 照查、
+    記進回應紀錄；block 不查
   - 讀文章裡的圖：開關開著才準備；讀全文交給它加工；有讀圖工具時多給工具輪數、工具交給工具輪；經過進回應紀錄
   - 這個頻道最近被刪的訊息（`deleted_and_edited.deleted_context` 查問的那個頻道、把問題交去判斷有沒有問到）照原樣交給模型；沒有就不帶
   - 取消：模型呼叫前已取消就不叫模型、不送回覆；生成途中取消就中斷、不送；不是使用者按的取消（底層連帶取消）
@@ -145,6 +147,8 @@ class _Harness:
                                       askai_rerank_mode="off", askai_chat_search_mode=chat_mode,
                                       askai_image_read_mode=image_mode)
         self.chat_tool_kwargs = None
+        self.web_tool_kwargs = None
+        self.name_part_ids = None
         self.intent = SimpleNamespace(triggered=web_triggered, reason="r", trigger_keyword="天氣" if web_triggered else None,
                                       cleaned_query="台北 天氣" if web_triggered else None,
                                       categories=["general"], time_range="day", language="zh-TW")
@@ -159,6 +163,14 @@ class _Harness:
     def _rag(self, *args, **kwargs):
         self.rag_call = (args, kwargs)
         return list(RAG_CONTEXT), {"sent_count": 3}
+
+    async def _name_parts(self, guild, ids):
+        self.name_part_ids = list(ids)
+        return frozenset({"甲", "乙", "小乙"})
+
+    def _web_tools(self, **kwargs):
+        self.web_tool_kwargs = kwargs
+        return SimpleNamespace(calls=[{"kind": "general", "query": "q"}])
 
     async def _search_web(self, query, **kwargs):
         self.web_calls.append((query, kwargs))
@@ -213,7 +225,8 @@ class _Harness:
             mock.patch.object(lc, "should_search", lambda q: self.intent),
             mock.patch.object(lc, "search_web", self._search_web),
             mock.patch.object(lc, "format_web_context_lines", lambda results, answers: [f"[網] {r.title} {r.url}" for r in results]),
-            mock.patch.object(lc, "WebSearchTools", lambda settings: SimpleNamespace(calls=[{"kind": "general", "query": "q"}])),
+            mock.patch.object(lc, "WebSearchTools", self._web_tools),
+            mock.patch.object(lc, "name_parts_for", self._name_parts),
             mock.patch.object(lc, "ChatSearchTools", self._chat_tools),
             mock.patch.object(lc, "visible_channel_ids", self._visible),
             mock.patch.object(lc.deleted_and_edited, "deleted_context", self._deleted_context),
@@ -358,6 +371,30 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((web_meta["mode"], web_meta["triggered"], web_meta["engines"]), ("keyword", True, ["bing"]))
         self.assertEqual(web_meta["results_preview"][0]["url"], "https://w/1")
         self.assertEqual(h.intel_calls[0]["also"], [], "keyword 模式不把網搜當工具")
+
+    async def test_keyword_search_with_a_member_name_is_recorded_but_still_sent(self):
+        h = self._harness(web_mode="keyword", web_triggered=True)
+        h.intent.cleaned_query = "小乙 生日"
+        await h.run(question="小乙生日是哪天")
+        self.assertEqual([call[0] for call in h.web_calls], ["小乙 生日"], "先只記錄：照查")
+        self.assertEqual(h.history[0]["web_meta"]["name_check"], "群友名字")
+        self.assertEqual(h.name_part_ids, [1111], "發問者的暱稱也算")
+
+    async def test_keyword_search_with_a_member_name_is_not_sent_when_set_to_block(self):
+        h = self._harness(web_mode="keyword", web_triggered=True)
+        h.intent.cleaned_query = "小乙 生日"
+        with mock.patch.object(lc, "WEB_SETTINGS", lc.WEB_SETTINGS.model_copy(update={"name_check": "block"})):
+            await h.run(question="小乙生日是哪天")
+        self.assertEqual(h.web_calls, [])
+        self.assertEqual(h.history[0]["web_meta"]["name_check"], "群友名字")
+        self.assertIsNone(h.prompt["web_context"])
+
+    async def test_tool_mode_hands_the_name_screen_to_the_web_tool(self):
+        h = await self._harness(web_mode="tool", intel_mode="on").run(question="<@2222> 這是什麼")
+        screen = h.web_tool_kwargs["screen"]
+        self.assertEqual(await screen("小乙 生日"), "群友名字")
+        self.assertIsNone(await screen("鳴潮 版本"))
+        self.assertEqual(sorted(h.name_part_ids), [1111, 2222], "發問者與問題裡點名的人")
 
     async def test_chat_search_tool_joins_the_tool_round_when_its_switch_is_on(self):
         """聊天紀錄搜尋是第三個工具：和網搜一起交給工具輪；成員名字、頻道、bot 自己的 id 由指令層交進去；經過進回應紀錄。"""

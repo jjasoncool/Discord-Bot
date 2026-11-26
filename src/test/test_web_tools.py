@@ -12,6 +12,8 @@
   - 結果只給回答用得到的欄位（標題、網址、摘要、日期取到日）；經過記在 `calls`（查了什麼、走哪條路由、幾筆、補查）
   - 直接答案（匯率、天氣、維基摘要）排在網頁結果前面；只有直接答案時就算 SearXNG 回報錯誤也照給
   - 任何失敗（參數錯、空查詢、不認得的工具、SearXNG 出錯、意外例外）都回 `{"error": ...}`，不往外丟
+  - 給了查詢字檢查（/askai 的 screen）：送出去的查詢字（整理過的那個）檢查出原因時記進 calls 的 name_check；
+    設定 record 照查，block 回錯誤、不查；沒給檢查（插話自己在外層檢查）就不檢查
 
 執行：
     cd src && python -m unittest test.test_web_tools -v
@@ -29,7 +31,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from llm.retrievers.web import WebResult, WebRetrievalOutcome, WebSearchTools  # noqa: E402
+from llm.retrievers.web import WebResult, WebRetrievalOutcome, WebSearchTools, screen_query  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
 
 SETTINGS = AskAIWebSettings()
@@ -61,6 +63,52 @@ class WebSearchToolsTests(unittest.TestCase):
 
     def run_tool(self, runner, arguments, name="web_search"):
         return json.loads(asyncio.run(runner.execute(name, arguments)))
+
+    def screened_tools(self, settings=SETTINGS):
+        seen = []
+
+        async def screen(query):
+            seen.append(query)
+            return "群友名字" if "小乙" in query else "識別碼" if "123456789" in query else None
+
+        return WebSearchTools(settings=settings, instructions="", screen=screen), seen
+
+    def test_a_query_with_a_member_name_is_recorded_and_still_sent_by_default(self):
+        runner, seen = self.screened_tools()
+        payload = self.run_tool(runner, {"query": "幫我查 小乙生日"})
+        self.assertIn("results", payload)
+        self.assertEqual(seen, ["小乙生日"], "檢查的是真的要送出去的查詢字")
+        self.assertEqual([s["query"] for s in self.searches], ["小乙生日"])
+        self.assertEqual(runner.calls[0]["name_check"], "群友名字")
+        self.run_tool(runner, {"query": "鳴潮 2.8 版本"})
+        self.assertNotIn("name_check", runner.calls[1])
+
+    def test_a_query_with_a_member_name_or_an_id_is_not_sent_when_set_to_block(self):
+        runner, _ = self.screened_tools(SETTINGS.model_copy(update={"name_check": "block"}))
+        payload = self.run_tool(runner, {"query": "小乙 生日"})
+        self.assertIn("群友的名字", payload["error"])
+        payload = self.run_tool(runner, {"query": "UID 123456789 是誰"})
+        self.assertIn("識別碼", payload["error"])
+        self.assertEqual(self.searches, [])
+        self.assertEqual(runner.calls[1]["name_check"], "識別碼")
+
+    def test_without_a_screen_nothing_is_checked(self):
+        runner = WebSearchTools(settings=SETTINGS.model_copy(update={"name_check": "block"}), instructions="")
+        self.run_tool(runner, {"query": "小乙 生日"})
+        self.assertEqual(len(self.searches), 1)
+        self.assertNotIn("name_check", runner.calls[0])
+
+    def test_screen_query_returns_the_reason_and_whether_to_block(self):
+        async def screen(query):
+            return "群友名字" if "小乙" in query else None
+
+        self.assertEqual(asyncio.run(screen_query("今天天氣", screen, SETTINGS)), (None, False))
+        self.assertEqual(asyncio.run(screen_query("小乙 生日", None, SETTINGS)), (None, False))
+        with self.assertLogs("llm.retrievers.web.tools", "INFO"):
+            self.assertEqual(asyncio.run(screen_query("小乙 生日", screen, SETTINGS)), ("群友名字", False))
+        block = SETTINGS.model_copy(update={"name_check": "block"})
+        with self.assertLogs("llm.retrievers.web.tools", "INFO"):
+            self.assertEqual(asyncio.run(screen_query("小乙 生日", screen, block)), ("群友名字", True))
 
     def test_declares_one_tool_with_a_required_query_and_a_kind(self):
         (tool,) = self.tools().tools

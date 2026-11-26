@@ -2,7 +2,7 @@
 
 from .intent import IntentResult, classify_route, clean_query, should_search
 from .search import search_web
-from .tools import WebSearchTools
+from .tools import WebSearchTools, screen_query
 from .searxng import (
     WebResult,
     WebRetrievalOutcome,
@@ -21,4 +21,5 @@ __all__ = [
     "format_web_context_lines",
     "search_web",
     "WebSearchTools",
+    "screen_query",
 ]

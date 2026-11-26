@@ -390,6 +390,9 @@ class AskAIWebSettings(BaseSettings):
     language: str = "zh-TW"
     #: 工具模式（模型自己決定要不要查）時，怎麼用 web_search 的規則；只在有這個工具時接在系統提示詞後面
     rules_path: str = prompt_file("askai_web_rules.txt")
+    #: /askai 送出網的查詢字裡有群友名字或識別碼時：record＝照查、記一行 log 與回應紀錄（先看一陣子會擋掉哪些題）；
+    #: block＝不上網查。問到跟群友暱稱同名的角色時，block 會讓那題查不到網路
+    name_check: Literal["record", "block"] = "record"
 
     model_config = SettingsConfigDict(
         extra="ignore",

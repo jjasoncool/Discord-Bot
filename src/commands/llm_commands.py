@@ -25,9 +25,12 @@ from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageRe
 from llm.retrievers.images.tools import ImageReadSession
 from llm.storage.image_text_store import ImageTextStore
 from llm.retrievers.chat_search import ChatSearchTools
-from llm.retrievers.web import WebSearchTools, format_web_context_lines, search_web, should_search
+from llm.retrievers.web import (
+    WebRetrievalOutcome, WebSearchTools, format_web_context_lines, screen_query, search_web, should_search,
+)
+from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
-from llm.persona.member_names import member_names_from_guild, name_map_lines
+from llm.persona.member_names import member_names_from_guild, name_map_lines, query_names_member
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
 from llm.preprocess.external_emoji import external_emoji_context
@@ -418,9 +421,41 @@ def _offers(tool_runner, tools) -> bool:
     return any(tool["function"]["name"] in offered for tool in tools.tools)
 
 
-def _start_web_search(resolved_question: str):
+def _member_name_screen(guild, user_ids):
+    """網搜查詢字的名字檢查（給 `WebSearchTools` 與關鍵字模式）：查詢字有群友名字或識別碼回原因。名字是全伺服器成員的
+    Discord 名字，加上這幾個人（發問者與問題裡點名的人）自介、印象裡的暱稱，跟插話同一份；第一次檢查時才取、取一次。
+    不在伺服器裡（沒有成員名單）回 None、不檢查。"""
+    if guild is None:
+        return None
+    ids = [int(uid) for uid in user_ids if str(uid).isdigit()]
+    parts: list[str] | None = None
+
+    async def screen(query: str) -> str | None:
+        nonlocal parts
+        if parts is None:
+            parts = list(await name_parts_for(guild, ids))
+        return query_names_member(query, parts)
+
+    return screen
+
+
+async def _keyword_web_search(query: str, intent, screen) -> WebRetrievalOutcome:
+    """關鍵字模式的那一次查詢。送出前跟工具模式一樣檢查群友名字（設定 name_check 決定只記還是擋），結果記在 meta。"""
+    reason, block = await screen_query(query, screen, WEB_SETTINGS)
+    if block:
+        return WebRetrievalOutcome(results=[], meta={"name_check": reason, "error": "查詢字有群友的名字或帳號，不上網查"})
+    # 窄路由結果太少時由 search_web 換通用引擎補查
+    outcome = await search_web(query, settings=WEB_SETTINGS, categories=intent.categories, time_range=intent.time_range,
+                               language=intent.language, logger_override=logger)
+    if reason:
+        outcome.meta["name_check"] = reason
+    return outcome
+
+
+def _start_web_search(resolved_question: str, screen=None):
     """網路搜尋（開關 askai_web_search_mode）：keyword＝關鍵字判斷要不要查、背景先查好塞進 prompt（與 discord / rag
     檢索並行）；tool＝做成工具，由模型和遊戲情報一起決定查哪邊（兩邊不會同時塞資料，見 run_with_intel）；off＝不查。
+    `screen` 是查詢字的名字檢查（`_member_name_screen`），keyword 送出前檢查。
 
     回傳 (web_mode, intent, run_web, 背景查詢的 task 或 None)。
     """
@@ -430,18 +465,8 @@ def _start_web_search(resolved_question: str):
 
     web_task: asyncio.Task | None = None
     if run_web:
-        # 送給 SearXNG 的 query 用 cleaned_query（已剝除贅字／改寫成關鍵字）；引擎、類別、時間範圍照 intent 的路由，
-        # 窄路由結果太少時由 search_web 換通用引擎補查
-        web_task = asyncio.create_task(
-            search_web(
-                intent.cleaned_query or resolved_question,
-                settings=WEB_SETTINGS,
-                categories=intent.categories,
-                time_range=intent.time_range,
-                language=intent.language,
-                logger_override=logger,
-            )
-        )
+        # 送給 SearXNG 的 query 用 cleaned_query（已剝除贅字／改寫成關鍵字）；引擎、類別、時間範圍照 intent 的路由
+        web_task = asyncio.create_task(_keyword_web_search(intent.cleaned_query or resolved_question, intent, screen))
     return web_mode, intent, run_web, web_task
 
 
@@ -839,7 +864,8 @@ class LLMCommands(commands.Cog):
         system_prompt = load_system_prompt(model)
         guild = interaction.guild
         resolved_question, mentioned_user_ids, mention_anchors = _resolve_mentions(question, guild)
-        web_mode, intent, run_web, web_task = _start_web_search(resolved_question)
+        web_mode, intent, run_web, web_task = _start_web_search(
+            resolved_question, _member_name_screen(guild, [interaction.user.id, *mentioned_user_ids]))
 
         limits = _context_limits(has_image=image is not None)
         discord_context, bot_history_context, discord_meta = await retrieve_discord_context(
@@ -1026,7 +1052,11 @@ class LLMCommands(commands.Cog):
 
         # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
         web_mode = inputs.web_mode
-        web_tools = WebSearchTools(settings=WEB_SETTINGS) if web_mode == "tool" else None
+        web_tools = WebSearchTools(
+            settings=WEB_SETTINGS,
+            # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
+            screen=_member_name_screen(interaction.guild, [interaction.user.id, *inputs.mention_anchors]),
+        ) if web_mode == "tool" else None
         # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
         # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述
         chat_tools = None

@@ -12,6 +12,9 @@
   - 查詢字只去掉「幫我查」這類贅字：模型寫的已經是關鍵字，不套用關鍵字模式給使用者原句用的新聞剝字（會切壞專有名詞）
   - 查詢與「窄路由結果太少換通用引擎補查」走 `search_web`，和關鍵字模式同一份
   - 任何失敗（參數錯、SearXNG 掛了、逾時）都轉成 `{"error": ...}` 回給模型，不讓整個回答中斷
+  - 給了 `screen`（查詢字送出前的檢查，/askai 給：查詢字裡有群友名字或識別碼就回原因）就先檢查要送出去的查詢字
+    （`screen_query`，/askai 關鍵字模式也用它）：有原因就記進這次的呼叫紀錄與 log，設定 `name_check` 是 block 才不查。
+    名字怎麼比對由上層決定（這一層不認得群友名單）。插話自己在外層檢查，不給 `screen`
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from llm.client.tool_calls import ToolArgumentError, parse_arguments
 from utils import hot_files
@@ -29,6 +32,9 @@ from .intent import clean_query
 from .search import search_web
 
 logger = logging.getLogger(__name__)
+
+#: 查詢字送出前的檢查：有不該出網的東西（群友名字、識別碼）回原因，沒有回 None
+QueryScreen = Callable[[str], Awaitable[Optional[str]]]
 
 #: 模型選的題目類型 → 怎麼查。新聞不限時間、結果照日期新到舊排（怎麼查、怎麼排在 `search._search_news`）；
 #: 一般搜尋不限時間；天氣、匯率指定 SearXNG 的專用引擎（引擎名稱在 AskAIWebSettings）
@@ -94,9 +100,11 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 class WebSearchTools:
     """一次 /askai 請求的網路搜尋工具（`llm.client.tool_calls.ToolRunner`）。"""
 
-    def __init__(self, *, settings: Any, instructions: Optional[str] = None):
+    def __init__(self, *, settings: Any, instructions: Optional[str] = None,
+                 screen: Optional[QueryScreen] = None):
         # settings 是 AskAIWebSettings（以 Any 標記，和 searxng.py 一樣避免 circular import）
         self.settings = settings
+        self._screen = screen
         #: 怎麼用這個工具（接在系統提示詞後面，見 `LLMService.generate_reply`）
         self.instructions = (
             instructions if instructions is not None
@@ -145,6 +153,11 @@ class WebSearchTools:
         language = route.get("language") or (None if _CJK.search(query) else "en")
         record.update(query=query, kind=kind,
                       route={"categories": categories, "time_range": time_range, "language": language, "engines": engines})
+        reason, block = await screen_query(query, self._screen, self.settings)
+        if reason:
+            record["name_check"] = reason
+        if block:
+            return {"error": f"查詢字裡有群友的名字或帳號（{reason}），這類不上網查；請就手上的資料回答"}
 
         outcome = await search_web(query, settings=self.settings, categories=categories, time_range=time_range,
                                    language=language, engines=engines, logger_override=logger)
@@ -172,3 +185,14 @@ class WebSearchTools:
             return {"answers": [], "results": results, "note": route["hint"]}
         # 直接答案（匯率、天氣、維基摘要）排在前面：數字型問題先看它，比網頁摘要準
         return {"answers": list(outcome.answers), "results": results} if outcome.answers else {"results": results}
+
+
+
+async def screen_query(query: str, screen: Optional[QueryScreen], settings: Any) -> tuple[Optional[str], bool]:
+    """查詢字送出前的檢查：回（原因或 None, 要不要擋）。`screen` 沒給就不檢查；有原因就記一行 log，
+    設定 `name_check` 是 block 才擋，record 只記。"""
+    reason = await screen(query) if screen is not None else None
+    if not reason:
+        return None, False
+    logger.info("網路搜尋的查詢字有%s name_check=%s query=%r", reason, settings.name_check, query[:80])
+    return reason, settings.name_check == "block"
