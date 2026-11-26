@@ -55,6 +55,15 @@ def name_with_anchor(author) -> str:
     return person_anchor.label(name, getattr(author, "id", "") or "")
 
 
+def bot_anchor(guild, client) -> Optional[str]:
+    """bot 自己的「名字#尾碼」：伺服器暱稱優先 → 全域 username → None（僅極端情境）。跟聊天紀錄各行同一個寫法，
+    模型才對得上哪幾行是它自己說的。"""
+    if guild is not None and getattr(guild, "me", None):
+        return name_with_anchor(guild.me)
+    client_user = getattr(client, "user", None)
+    return name_with_anchor(client_user) if client_user else None
+
+
 def mentions_to_names(text: str, guild=None, users=()) -> str:
     """把字串裡的 `<@id>` 換成 `@顯示名#XXXX`（規則見 `resolve_user_mentions`）。
 

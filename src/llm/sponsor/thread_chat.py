@@ -1,0 +1,319 @@
+"""乾爹串（AI 私聊第一階段）裡的一則訊息怎麼處理：只回開串的人、每則現查加成、讀這串最近幾則、組 Claude 版人設、
+帶 /askai 高階同一套工具叫模型、Claude 沒答就改由本地接手、送出、記最後活動、開著的串超過上限就封存最久沒動的。
+
+架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存）、`llm.storage.sponsor_store`（這串是誰的）、
+  `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`llm.prompt.prompt_builder`（人設、
+  發問者資料）、`llm.retrievers`（本人的人物卡、網搜來源）、`llm.preprocess`（名字錨點、圖）、`utils.discord_members`
+  （是不是乾爹）、`utils.discord_content`（切段送出）、`utils.chinese_text`（換字形）、`sys_settings`。
+  工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
+  上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`）。
+
+介面：
+- `ThreadChat(engine, client, store=, settings=, now=)`：`handle(message)` 處理乾爹串裡的一則訊息。
+- `split_history(messages, *, owner_id, bot_id, tz)`：讀到的訊息（舊到新）→（給模型的聊天行, 還沒回的那幾則）。
+- `archive_extra_threads(client, store, owner_id, settings, *, now)`：擁有者開著的串超過上限，封存最久沒動的那幾串。
+- `local_reason(result)`：Claude 沒答、要改用本地時的原因（/askai 高階共用）；被擋下或有答回 None。
+- `NOT_BOOSTING`、`PAUSED`：沒在加成、功能暫停時的回話。
+
+規則：
+- 只回開串的人；bot 自己與別人的話不處理。每則現查是不是乾爹，不是就回一句「加成後才能繼續」（串留著可回看）。
+- 同一串一次只跑一個請求：跑的時候進來的不另外跑，跑完再看一次有沒有新的，有就再跑一輪（讀串時會一起帶到）。
+- 帶最近幾則（從 Discord 讀，`SponsorSettings.history_messages`）：擁有者的一般訊息與回覆、bot 的回答；bot 的提示
+  （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
+  之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
+- 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
+  人物卡放發問者資料（system 最後，送 Claude 時在快取點後面）；不帶群裡的回憶、別人的卡。
+- Claude 沒答（額度、斷線、總開關、帳寫不進去）改由本地琇紫接手、最後說明一句，而且不帶只給本地的那段尺度
+  （那是群聊用的，串是一對一、不限年齡）；被 Claude 擋下就照它的拒絕，不叫本地代答。
+- 串的內容不進任何紀錄：不寫 /askai 的提示詞紀錄與回應歷史，log 只記中繼資料（查詢字不記）。
+- 送出：換字形、切段（程式碼區塊不切壞）、不 @ 任何人；最後附小字：改用本地的原因、本人新跨過的額度門檻、網搜來源。
+- 回完更新最後活動時間；擁有者開著的串超過上限（照資料庫的最後活動時間算，不看 Discord 的 archived）就封存最久沒動的。
+
+例外與決策：
+- 串裡的對話當成聊天紀錄（每行「名字#尾碼: 內容」）交給 `generate_reply`，不另做多輪的 messages：工具輪、錯誤處理、
+  圖都跟 /askai 同一條路；最近幾則的視窗每則都在滑動，本來就不下快取。
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Callable, Optional, Protocol
+
+import aiohttp
+import discord
+
+from llm.persona.member_names import member_names_from_guild
+from llm.preprocess.chat_line import bot_anchor, mentions_to_names, name_with_anchor
+from llm.preprocess.vision_image import fetch_for_vision, is_vision_image, remote_image
+from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
+from llm.retrievers.context_retriever import retrieve_rag_context_sync
+from llm.retrievers.web import fallback_sources, source_note
+from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
+from services.claude_usage import SPONSOR, Charge, notice_line, personal_notices
+from services.llm_service import ClaudeCall
+from sys_settings import switches
+from sys_settings.llm_settings import AskAICommandSettings
+from sys_settings.sponsor_settings import SponsorSettings
+from sys_settings.time_settings import APP_TZ
+from utils.chinese_text import model_text
+from utils.discord_content import send_model_text
+from utils.discord_members import is_sponsor
+from utils.discord_threads import fetch_thread
+
+logger = logging.getLogger(__name__)
+
+#: 沒在加成時的回話（串留著，加成後接著聊）
+NOT_BOOSTING = "加成後才能繼續。"
+#: 開關 sponsor_chat_mode 關著時的回話
+PAUSED = "AI 對話暫停中，晚點再來。"
+#: 乾爹串的場合規則
+SPONSOR_RULES_PATH = PROMPTS_DIR / "sponsor_chat_rules.txt"
+_ASKAI = AskAICommandSettings()
+
+#: Claude 沒答、改用本地時說明的原因（/askai 高階與乾爹串共用；個人與總池分開講）
+REASON_PERSON_QUOTA = "你這期的乾爹額度用完了"
+REASON_POOL_QUOTA = "這期乾爹的總額度用完了"
+REASON_PAUSED = "高階模式暫停中"
+REASON_UNAVAILABLE = "線上模型暫時用不了"
+
+
+def local_reason(result) -> Optional[str]:
+    """Claude 沒答（`generate_reply` 回 `claude_` 開頭的 error_kind）時要改用本地的原因；被 Claude 擋下照它的拒絕、
+    有答到都回 None。額度不夠時 `error_detail` 是哪個上限（`user` 是個人）。"""
+    kind = result.error_kind or ""
+    if not kind.startswith("claude_") or kind == "claude_refusal":
+        return None
+    if kind == "claude_quota":
+        return REASON_PERSON_QUOTA if result.error_detail == "user" else REASON_POOL_QUOTA
+    if kind == "claude_off":
+        return REASON_PAUSED
+    return REASON_UNAVAILABLE
+
+
+class ReplyEngine(Protocol):
+    """上層交進來的工具輪（`commands.llm_commands.LLMCommands` 就是）。"""
+
+    llm_service: Any
+
+    async def askai_tools(self, *, guild, user, model: Optional[str], trace_id: str, mention_ids=(),
+                          ref: Optional[str] = None) -> Any: ...
+
+    async def tool_reply(self, tools, *, question: str, claude: Optional[ClaudeCall], cancel_event, trace_id: str,
+                         on_lost=None, log_queries: bool = True, **reply_kwargs) -> Any: ...
+
+
+def _is_notice(message) -> bool:
+    """bot 的提示（責任聲明、模型選單、額度提醒）：有按鈕、嵌入，或整則都是小字。"""
+    if getattr(message, "components", None) or getattr(message, "embeds", None):
+        return True
+    return all(line.startswith("-# ") or not line.strip() for line in (message.content or "").splitlines())
+
+
+def _answer_text(content: str) -> str:
+    """bot 的回答去掉最後的小字（改用本地的原因、額度提醒、來源）。"""
+    return "\n".join(line for line in (content or "").splitlines() if not line.startswith("-# ")).strip()
+
+
+def _owner_text(message) -> str:
+    text = mentions_to_names(message.content or "", getattr(message, "guild", None))
+    pictures = sum(1 for att in getattr(message, "attachments", None) or [] if is_vision_image((att.filename or "").lower()))
+    return (text + (f"（附圖 {pictures} 張）" if pictures else "")).strip()
+
+
+def _line(message, text: str, tz) -> str:
+    return f"[{message.created_at.astimezone(tz):%m/%d %H:%M}] {name_with_anchor(message.author)}: {text}"
+
+
+def split_history(messages, *, owner_id: int, bot_id: int, tz=APP_TZ) -> tuple[list[str], list[Any]]:
+    """讀到的訊息（舊到新）→（給模型的聊天行, 最後一則 bot 回答之後擁有者講的那幾則）。只留擁有者的一般訊息與回覆、
+    bot 的回答（提示不留、最後的小字去掉）；別人的話不留。"""
+    lines: list[str] = []
+    pending: list[Any] = []
+    for message in messages:
+        author_id = getattr(message.author, "id", None)
+        if author_id == bot_id:
+            if _is_notice(message):
+                continue
+            text = _answer_text(message.content)
+            if not text:
+                continue
+            lines.extend(_line(m, _owner_text(m), tz) for m in pending)
+            pending = []
+            lines.append(_line(message, text, tz))
+        elif author_id == owner_id and getattr(message, "type", None) in (discord.MessageType.default,
+                                                                           discord.MessageType.reply):
+            if _owner_text(message):
+                pending.append(message)
+    return lines, pending
+
+
+async def archive_extra_threads(client, store: SponsorStore, owner_id: int, settings: SponsorSettings, *,
+                                now: datetime) -> list[int]:
+    """擁有者開著的串超過上限：照資料庫的最後活動時間，最近的幾串留著，其餘還沒閒置到自動封存的就封存（封存了照樣能
+    回去講話，講話就解封）。回封存了哪幾串；Discord 回錯記一筆警告、略過那串。"""
+    try:
+        threads = await asyncio.to_thread(store.owner_threads, owner_id, limit=settings.max_open_threads + 10)
+    except SponsorStoreError as exc:
+        logger.warning("乾爹串：讀不到 %s 的串，這次不封存：%s", owner_id, exc)
+        return []
+    idle = timedelta(minutes=settings.idle_archive_minutes)
+    archived: list[int] = []
+    for thread in threads[settings.max_open_threads:]:
+        if now - thread.last_active_at >= idle:
+            continue   # 閒置夠久，Discord 自己封存了
+        try:
+            channel = await fetch_thread(client, thread.thread_id)
+            if channel is None or channel.archived:
+                continue
+            await channel.edit(archived=True)
+            archived.append(thread.thread_id)
+        except discord.HTTPException as exc:   # 邊界：封存失敗不影響這一輪的回答
+            logger.warning("乾爹串：封存 %s 失敗：%s", thread.thread_id, exc)
+    return archived
+
+
+@dataclass
+class _Turn:
+    """一串正在跑的那一輪：跑的時候又有新訊息就記一筆，跑完再跑一輪。"""
+
+    again: bool = False
+
+
+class ThreadChat:
+    def __init__(self, engine: ReplyEngine, client, *, store: Optional[SponsorStore] = None,
+                 settings: Optional[SponsorSettings] = None, now: Callable[[], datetime] = lambda: datetime.now(APP_TZ)):
+        self.engine = engine
+        self.client = client
+        self.store = store or SponsorStore()
+        self.settings = settings or SponsorSettings()
+        self.now = now
+        self._turns: dict[int, _Turn] = {}
+
+    async def handle(self, message) -> None:
+        """乾爹串裡的一則訊息（呼叫端已確認是乾爹串）。只理開串的人（bot 自己、別人的話都不是）。"""
+        try:
+            thread = await asyncio.to_thread(self.store.get, message.channel.id)
+        except SponsorStoreError as exc:
+            logger.warning("乾爹串：查不到 %s 是誰的串，這則不回：%s", message.channel.id, exc)
+            return
+        if thread is None or message.author.id != thread.owner_id:
+            return
+        if switches.current().sponsor_chat_mode != "on":
+            await message.channel.send(PAUSED)
+            return
+        if not is_sponsor(message.author):
+            await message.channel.send(NOT_BOOSTING)
+            return
+        turn = self._turns.get(thread.thread_id)
+        if turn is not None:
+            turn.again = True     # 正在跑：跑完那一輪會再看一次
+            return
+        turn = self._turns[thread.thread_id] = _Turn()
+        try:
+            while True:
+                turn.again = False
+                await self._answer(message.channel, thread, message.author)
+                if not turn.again:
+                    break
+        finally:
+            self._turns.pop(thread.thread_id, None)
+
+    async def _answer(self, channel, thread: SponsorThread, owner) -> None:
+        guild = channel.guild
+        history = [m async for m in channel.history(limit=self.settings.history_messages)]
+        history.reverse()
+        context, pending = split_history(history, owner_id=thread.owner_id, bot_id=guild.me.id)
+        if not pending:
+            return
+        now = self.now()
+        trace = f"sp-{str(owner.id)[-4:]}-{int(time.time() * 1000)}"
+        question = "\n".join(_owner_text(m) for m in pending)
+        profile = asker_profile_block(
+            display_name=name_with_anchor(owner), user_id=owner.id, persona_text=await self._owner_card(guild, owner, question),
+            now=now, guild_name=guild.name, channel_name=getattr(channel, "name", "") or "(unknown)")
+        images = await self._images(pending)
+        async with channel.typing():
+            claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
+                                effort=self.settings.effort, max_tokens=self.settings.max_tokens)
+            result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude, question=question,
+                                              context=context, profile=profile, images=images, trace=trace, now=now)
+            notes: list[str] = []
+            reason = local_reason(result) if result is not None else None
+            if reason:
+                logger.warning("乾爹串 Claude 沒答 trace=%s kind=%s detail=%s，改由本地接手", trace, result.error_kind,
+                               result.error_detail)
+                notes.append(f"{reason}，這次由本地的琇紫接手。")
+                claude = None
+                result, tools = await self._reply(channel, owner, thread, model=self.engine.llm_service.resolve_request_model(),
+                                                  claude=None, question=question, context=context, profile=profile,
+                                                  images=images, trace=trace, now=now)
+        if result is None:
+            await channel.send("⚠️ 這次沒有順利回答，請再說一次。")
+            return
+        if claude is not None:
+            notes += [notice_line(n) for n in personal_notices(claude.notices, owner.id)]
+        sources = [] if result.error_kind else fallback_sources(tools.web.calls if tools.web is not None else [])
+        if sources:
+            notes.append(source_note(sources))
+        reply = result.reply if result.error_kind else model_text(result.reply, feature="sponsor_chat")
+        await send_model_text(channel.send, reply + "".join(f"\n-# {note}" for note in notes))
+        logger.info("乾爹串回答 trace=%s thread=%s model=%s error=%s usd=%s", trace, thread.thread_id,
+                    thread.model if claude is not None else "local", result.error_kind,
+                    f"{claude.spent_usd:.4f}" if claude is not None else "-")
+        try:
+            await asyncio.to_thread(self.store.touch, thread.thread_id, now)
+        except SponsorStoreError as exc:
+            logger.warning("乾爹串：最後活動時間寫不進去 thread=%s：%s", thread.thread_id, exc)
+            return
+        await archive_extra_threads(self.client, self.store, owner.id, self.settings, now=now)
+
+    async def _reply(self, channel, owner, thread: SponsorThread, *, model: str, claude: Optional[ClaudeCall],
+                     question: str, context: list[str], profile: str, images: list[str], trace: str, now: datetime):
+        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。"""
+        guild = channel.guild
+        system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
+                                rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
+        tools = await self.engine.askai_tools(guild=guild, user=owner, model=model, trace_id=trace,
+                                              ref=str(thread.thread_id))
+        result = await self.engine.tool_reply(
+            tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
+            prompt=question, system=system, chat_context=context or None, images=images or None, model=model,
+            think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,
+            asker_display_name=name_with_anchor(owner), bot_display_name=bot_anchor(guild, None),
+            today=today_label(now),
+            max_tokens=claude.max_tokens if claude is not None else _ASKAI.answer_max_tokens,
+        )
+        return result, tools
+
+    async def _owner_card(self, guild, owner, question: str) -> Optional[str]:
+        """擁有者本人的人物卡（不帶別人的）；讀不到就沒有。"""
+        try:
+            rag_context, _meta = await asyncio.get_running_loop().run_in_executor(None, functools.partial(
+                retrieve_rag_context_sync, question, guild.id, owner.id, [owner.id], logger, 3,
+                mentioned_user_ids=[], member_names=member_names_from_guild(guild)))
+        except Exception as exc:  # 邊界：人物卡讀不到照樣回答
+            logger.warning("乾爹串：讀不到 %s 的人物卡：%s", owner.id, exc)
+            return None
+        return next((item["content"] for item in rag_context or []
+                     if item.get("person_id") == str(owner.id) and item.get("metadata") != "persona_card_header"
+                     and item.get("content")), None)
+
+    async def _images(self, pending) -> list[str]:
+        """這一輪擁有者貼的圖（近的優先、最多 `history_images` 張；動圖帶它的幾幀）。抓不到的略過。"""
+        attachments = [att for message in reversed(pending) for att in getattr(message, "attachments", None) or []
+                       if is_vision_image((att.filename or "").lower())][: self.settings.history_images]
+        frames: list[str] = []
+        if not attachments:
+            return frames
+        async with aiohttp.ClientSession() as session:
+            for att in reversed(attachments):
+                source = remote_image(att)
+                if source is None:
+                    continue
+                fetched = await fetch_for_vision(session, source)
+                frames.extend(fetched.frames)
+        return frames

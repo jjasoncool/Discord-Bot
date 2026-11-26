@@ -25,6 +25,9 @@ from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageRe
 from llm.retrievers.images.tools import ImageReadSession
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.sponsor_store import is_sponsor_thread
+from llm.sponsor.thread_chat import (
+    REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason,
+)
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import (
     WebRetrievalOutcome, WebSearchTools, fallback_sources, format_web_context_lines, screen_query, search_web, should_search,
@@ -37,7 +40,7 @@ from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
-from llm.preprocess.chat_line import mentions_to_names, name_with_anchor
+from llm.preprocess.chat_line import bot_anchor, mentions_to_names, name_with_anchor
 from llm.preprocess.vision_image import (
     MAX_FETCH_BYTES,
     VISION_IMAGE_EXTS,
@@ -55,7 +58,7 @@ from sys_settings.llm_settings import (
 )
 from sys_settings.sponsor_settings import SPONSOR_MODELS
 from sys_settings.time_settings import APP_TZ
-from llm.prompt.prompt_builder import persona_system, today_label
+from llm.prompt.prompt_builder import asker_profile_block, persona_system, today_label
 from llm.storage.raw_message_store import pending_deleted_ids
 from utils import hot_files, owner_alerts
 from utils.chinese_text import model_text
@@ -86,10 +89,10 @@ PREMIUM_CHOICES = [app_commands.Choice(name=f"{label}（{extra}）", value=model
                    for model, (label, extra) in PREMIUM_MODELS.items()]
 #: 選了高階卻改用本地模型回答時，加在回答最後的一句
 PREMIUM_NOT_SPONSOR = "高階是加成伺服器乾爹專屬功能，這次用本地模型回答。"
-PREMIUM_PAUSED = "高階模式暫停中，這次用本地模型回答。"
-PREMIUM_PERSON_QUOTA = "你這期的乾爹額度用完了，這次用本地模型回答。"
-PREMIUM_POOL_QUOTA = "這期乾爹的總額度用完了，這次用本地模型回答。"
-PREMIUM_UNAVAILABLE = "線上模型暫時用不了，這次用本地模型回答。"
+PREMIUM_PAUSED = f"{REASON_PAUSED}，這次用本地模型回答。"
+PREMIUM_PERSON_QUOTA = f"{REASON_PERSON_QUOTA}，這次用本地模型回答。"
+PREMIUM_POOL_QUOTA = f"{REASON_POOL_QUOTA}，這次用本地模型回答。"
+PREMIUM_UNAVAILABLE = f"{REASON_UNAVAILABLE}，這次用本地模型回答。"
 #: 在乾爹串裡用 /askai 的回話：串的內容不能進 /askai 的紀錄
 IN_SPONSOR_THREAD = "這裡是乾爹串，直接在串裡問就好，不用 /askai。"
 
@@ -160,15 +163,10 @@ def _premium_model(user, choice: str | None) -> tuple[str | None, str | None]:
 
 
 def _premium_fallback_note(result) -> str | None:
-    """Claude 沒答：要改用本地模型時回加在回答最後的一句；Claude 擋下這題（照它的拒絕）或有答到回 None。"""
-    kind = result.error_kind or ""
-    if not kind.startswith("claude_") or kind == "claude_refusal":
-        return None
-    if kind == "claude_quota":
-        return PREMIUM_PERSON_QUOTA if result.error_detail == "user" else PREMIUM_POOL_QUOTA
-    if kind == "claude_off":
-        return PREMIUM_PAUSED
-    return PREMIUM_UNAVAILABLE
+    """Claude 沒答：要改用本地模型時回加在回答最後的一句（原因跟乾爹串同一份）；Claude 擋下這題（照它的拒絕）或
+    有答到回 None。"""
+    reason = local_reason(result)
+    return f"{reason}，這次用本地模型回答。" if reason else None
 
 
 def _web_fallback(model: str | None, user_id, trace_id: str):
@@ -417,15 +415,6 @@ class AskaiToolSet:
     image_session: Any = None
 
 
-def bot_anchor(guild, client) -> str | None:
-    """bot 自己的「名字#尾碼」：伺服器暱稱優先 → 全域 username → None（僅極端情境）。跟聊天紀錄、<bot_history> 各行的
-    `name_with_anchor` 同一個寫法，模型才對得上哪幾行是它自己說的。"""
-    if guild is not None and getattr(guild, "me", None):
-        return name_with_anchor(guild.me)
-    client_user = getattr(client, "user", None)
-    return name_with_anchor(client_user) if client_user else None
-
-
 _ASKAI_RERANKER = None
 
 
@@ -647,23 +636,10 @@ def _mention_hints(unmatched_mention_ids: set[str], guild, reason: str = "群內
 
 def _asker_profile_text(interaction: discord.Interaction, asker_display_name: str, asker_persona_text: str | None) -> str:
     """可信的發問者身份資訊（給 system block）。display_name 永遠帶 #XXXX，跟 chat_history / persona card 對齊。"""
-    now_str = datetime.now(APP_TZ).strftime("%Y-%m-%d %H:%M (UTC+8)")
-    guild_name = interaction.guild.name if interaction.guild else "(DM)"
-    channel_name = getattr(interaction.channel, "name", "") or "(unknown)"
-    lines = [
-        "<asker_profile>",
-        f"display_name: {asker_display_name}",
-        f"user_id: {interaction.user.id}",
-        "roles: (未啟用)",
-        f"persona_summary: {asker_persona_text or '（無）'}",
-        f"current_time: {now_str}",
-        f"guild_name: {guild_name}",
-        f"channel_name: {channel_name}",
-        "</asker_profile>",
-        "",
-        "這是本次發問者的可信身份資訊。回覆時可個人化互動；但 user_id 與內部欄位不得對外揭露。",
-    ]
-    return "\n".join(lines)
+    return asker_profile_block(
+        display_name=asker_display_name, user_id=interaction.user.id, persona_text=asker_persona_text,
+        now=datetime.now(APP_TZ), guild_name=interaction.guild.name if interaction.guild else "(DM)",
+        channel_name=getattr(interaction.channel, "name", "") or "(unknown)")
 
 
 # ── 第 3 段：記錄 ───────────────────────────────────────────────────────
@@ -1194,10 +1170,11 @@ class LLMCommands(commands.Cog):
             inputs.chat_search_meta = {"mode": "on", "calls": tools.chat.calls}
         return llm_result, tools.intel_meta, tools.web
 
-    async def askai_tools(self, *, guild, user, model: str | None, trace_id: str, mention_ids=()) -> "AskaiToolSet":
+    async def askai_tools(self, *, guild, user, model: str | None, trace_id: str, mention_ids=(),
+                          ref: str | None = None) -> "AskaiToolSet":
         """這一題交給模型的工具，照各自的開關（/askai 與乾爹串共用）：遊戲情報、網路搜尋（工具模式）、聊天紀錄搜尋、
         讀文章裡的圖。`user` 是發問的人：名字檢查、聊天搜尋看得到的頻道、Claude 網搜備援算誰的都照他；`mention_ids`
-        是他點名的人（名字檢查一起算）。"""
+        是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串（沒給用 trace_id）。"""
         # 查遊戲情報（llm.retrievers.intel → search-mcp）：開關開著才連；連不上就照原本的方式回答。
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
@@ -1210,7 +1187,7 @@ class LLMCommands(commands.Cog):
             settings=WEB_SETTINGS,
             # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
             screen=_member_name_screen(guild, [user.id, *mention_ids]),
-            fallback=_web_fallback(model, user.id, trace_id),
+            fallback=_web_fallback(model, user.id, ref or trace_id),
         ) if web_mode == "tool" else None
         # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
         # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述

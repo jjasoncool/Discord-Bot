@@ -251,7 +251,7 @@ def render_api_result(text: str) -> discord.ui.LayoutView:
 # ── AI ──
 
 #: 回答換字統計裡的功能代號 → 主控台上的叫法（沒列到的照代號顯示）
-_MODEL_TEXT_FEATURES = {"askai": "/askai", "ambient": "插話", "diary": "日記"}
+_MODEL_TEXT_FEATURES = {"askai": "/askai", "ambient": "插話", "diary": "日記", "sponsor_chat": "乾爹串"}
 
 
 def _model_text_summary(stats: dict[str, dict[str, dict[str, int]]]) -> str:

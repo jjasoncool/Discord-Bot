@@ -8,8 +8,10 @@
   - 下層（呼叫誰）：`utils.hot_files`（prompt 檔改了下一次就生效）。
 
 介面：
-  - `persona_system(identity=, guardrails=, rules=, examples=, model=)`：system 段裡跟著人設走的那幾層，疊成一段文字；
-    `model` 沒有預設值，一定要給。
+  - `persona_system(identity=, guardrails=, rules=, examples=, model=, local_layer=)`：system 段裡跟著人設走的那幾層，
+    疊成一段文字；`model` 沒有預設值，一定要給。`local_layer=False` 連本地模型也不接只給本地的守則（乾爹串由本地接手時：
+    那段尺度是群聊用的，一對一、不限年齡的串不帶）。
+  - `asker_profile_block(...)`：可信的發問者資料（<asker_profile>），/askai 與乾爹串同一個寫法。
   - `model_notes(model)`：這次用的模型的補丁；沒有就空字串。
   - `LOCAL_GUARDRAILS_PATH`：只給本地模型的守則檔；`local_guardrails_text()` 讀它（送 Claude 前比對用）。
   - `build_prompt_bundle(...)`：system、聊天紀錄、人物卡、搜尋結果等組成送給模型的 messages 與可讀紀錄。
@@ -45,7 +47,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from sys_settings.llm_settings import is_claude_model
 from sys_settings.paths import PROMPTS_DIR
@@ -145,7 +147,7 @@ def today_label(now: datetime) -> str:
 
 def persona_system(
     *, identity: PromptPath = None, guardrails: PromptPath = None, rules: PromptPath = None,
-    examples: PromptPath = None, model: Optional[str],
+    examples: PromptPath = None, model: Optional[str], local_layer: bool = True,
 ) -> str:
     """system 段裡跟著人設走的那幾層 → 一段文字。每一層是一個檔，沒給、讀不到或是空的就略過。
 
@@ -161,13 +163,32 @@ def persona_system(
     # 跟著守則走：守則讀得到才接，免得守則檔壞掉時 system 只剩這一層。檔案不存在就沒有這一層（不交給 read_text：
     # 缺檔每次都記一筆警告）
     local = (read("只給本地模型的守則", LOCAL_GUARDRAILS_PATH)
-             if rules_of_conduct and LOCAL_GUARDRAILS_PATH.is_file() and not is_claude_model(model) else "")
+             if local_layer and rules_of_conduct and LOCAL_GUARDRAILS_PATH.is_file() and not is_claude_model(model) else "")
     parts = [text for text in (read("身分", identity), rules_of_conduct, local, read("場合規則", rules), read("範例卡", examples))
              if text]
     if not parts:
         return ""
     notes = model_notes(model)
     return "\n\n".join(parts + [notes] if notes else parts)
+
+
+def asker_profile_block(*, display_name: str, user_id: Any, persona_text: Optional[str], now: datetime,
+                        guild_name: str, channel_name: str) -> str:
+    """可信的發問者資料（`build_prompt_bundle(asker_profile=)`，放 system 最後；送 Claude 時切成另一塊、放在快取點後面）。
+    `display_name` 帶「名字#尾碼」，跟聊天紀錄與人物卡對齊。"""
+    return "\n".join([
+        "<asker_profile>",
+        f"display_name: {display_name}",
+        f"user_id: {user_id}",
+        "roles: (未啟用)",
+        f"persona_summary: {persona_text or '（無）'}",
+        f"current_time: {now.strftime('%Y-%m-%d %H:%M (UTC+8)')}",
+        f"guild_name: {guild_name}",
+        f"channel_name: {channel_name}",
+        "</asker_profile>",
+        "",
+        "這是本次發問者的可信身份資訊。回覆時可個人化互動；但 user_id 與內部欄位不得對外揭露。",
+    ])
 
 
 @dataclass(frozen=True)

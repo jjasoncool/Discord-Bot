@@ -35,6 +35,7 @@ NAMES = {BASE: "基礎", TECH: "技術", SERVICE: "服務", FEATURE: "功能", I
 LAYERS = [
     # ── llm/ 裡的 AI 功能：使用者看得到的行為本身 ──
     ("llm.ambient", FEATURE),                       # 插話、日記、罵人應對
+    ("llm.sponsor", FEATURE),                       # 乾爹串（AI 私聊）裡一則訊息怎麼處理
     ("llm.persona.agent", FEATURE),                 # 每晚的人格萃取 agent
     ("llm.persona.personality_extractor", FEATURE),  # 每晚的人格萃取（舊流程）
     ("llm.persona.daily_maintenance", FEATURE),     # 每日 04:00 維護的編排（五步順序、補跑）

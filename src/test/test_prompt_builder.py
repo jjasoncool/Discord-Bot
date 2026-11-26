@@ -47,7 +47,9 @@ from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from llm.prompt import prompt_builder  # noqa: E402
-from llm.prompt.prompt_builder import build_prompt_bundle, model_notes, persona_system, today_label  # noqa: E402
+from llm.prompt.prompt_builder import (  # noqa: E402
+    asker_profile_block, build_prompt_bundle, model_notes, persona_system, today_label,
+)
 from utils import hot_files  # noqa: E402
 
 RULES = SimpleNamespace(
@@ -275,6 +277,12 @@ class PersonaSystemTests(unittest.TestCase):
                 text = persona_system(**self._layers(), model=model)
                 self.assertNotIn("只給本地", text)
                 self.assertEqual("【身分】\n\n【守則】\n\n【場合規則】\n\n【範例卡】\n\n【Claude 的差異】", text)
+
+    def test_the_local_only_guardrails_can_be_left_out_for_a_local_model(self):
+        self._file("local_guardrails.txt", "【只給本地】")
+        self.assertEqual("【身分】\n\n【守則】\n\n【場合規則】\n\n【範例卡】",
+                         persona_system(**self._layers(), model=MODEL, local_layer=False),
+                         "乾爹串由本地接手時不帶那段尺度")
 
     def test_the_local_only_guardrails_need_the_guardrails_to_be_read(self):
         self._file("local_guardrails.txt", "【只給本地】")
@@ -534,6 +542,19 @@ class SurfacesUseTheSharedLayersTests(unittest.TestCase):
                 self.assertTrue(path.is_file() and path.suffix == ".txt", "補丁資料夾只放 .txt")
                 self.assertEqual(path.name.lower(), path.name, "檔名一律小寫")
                 self.assertTrue(path.read_text(encoding="utf-8").strip(), "內容不能是空的")
+
+
+class AskerProfileTests(unittest.TestCase):
+    def test_the_block_names_the_asker_and_the_time(self):
+        from datetime import datetime
+
+        from sys_settings.time_settings import APP_TZ
+        text = asker_profile_block(display_name="甲#1111", user_id=1111, persona_text=None,
+                                   now=datetime(2026, 11, 26, 18, 40, tzinfo=APP_TZ), guild_name="觀星台", channel_name="乾爹串")
+        self.assertTrue(text.startswith("<asker_profile>\n"), "送 Claude 時照這個開頭切成個人那一塊")
+        for line in ("display_name: 甲#1111", "user_id: 1111", "persona_summary: （無）", "current_time: 2026-11-26 18:40 (UTC+8)",
+                     "guild_name: 觀星台", "channel_name: 乾爹串", "</asker_profile>"):
+            self.assertIn(line, text)
 
 
 if __name__ == "__main__":
