@@ -728,11 +728,12 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - 用量帳 `services/claude_usage.py`：先預扣（同工作區 advisory lock）再結算、三個上限、8 成 10 成各提醒一次、照實際跑的模型計價、結算日讀 `settings/runtime/claude_billing.json`（還沒有設定畫面）；語句在 Postgres 暫存表實跑過。測試模式下沒注入假資料庫的帳直接丟錯、環境裡的 Claude 金鑰清掉。
 - 認乾爹：`utils.discord_members.is_sponsor`（`premium_since` 或 Discord 管理的加成身分組，群主也算）、`require_access(sponsor_only=True)`。
 - 主控台「Claude 用量」：這期起訖、乾爹池與夜間已用、各功能、花最多的乾爹、今天的網搜次數；「設定結算日」寫 `claude_billing.json`。
+- 乾爹串不進紀錄的守門（階段 2 要求比開串早）：`llm/storage/sponsor_store.py`（`sponsor_threads` 表、記憶體 id 集合、啟動時載回、`is_sponsor_thread`：id 在集合裡或上層是乾爹頻道 `sponsor_channel_id`）；`discord_bot` 的訊息、編輯、刪除、兩個表情事件與關鍵字監控一開頭就問；守衛 `SponsorThreadEntryGuardTests` 要每個訊息事件入口問過或寫明不用問的理由。重啟後會在正式的 Postgres 建一張空的 `sponsor_threads`。
 
 **待做**（每段過關卡才開下一個開關；開關全部預設關）
 - [ ] 使用者：連附送額度、開兩個工作區與金鑰、填 `.env`、確認沒有自動加值與其他額度、查工作區上限的重置日；重建 discord-bot 與 search-mcp 映像（11-26 還沒建，Claude 客戶端等它）。
 - [ ] 階段 1 底座：Claude 客戶端（等映像）、狀態面板兩項（Claude API、Claude 預算）、logging.json 加 `anthropic`；上線重啟後再拆尺度檔、寫 `claude.txt`（拆之前離線跑紅線題）。關卡：完整測試、紅線題、手動打一次 Claude → 開 `claude_mode`。
-- [ ] 階段 2 乾爹介面：防儲存守門；面板、開串、過往對話、額度、/askai 高階；使用者建頻道、設權限、綁定、貼置頂。關卡：群主試一輪 → 開 `sponsor_chat_mode`、`askai_premium_mode`。
+- [ ] 階段 2 乾爹介面：面板、開串、過往對話、額度、/askai 高階（取消加成的串怎麼辦等 L-Q2）；使用者建頻道、設權限、綁定、貼置頂。關卡：群主試一輪 → 開 `sponsor_chat_mode`、`askai_premium_mode`。
 - [ ] 階段 3 搜尋：search-mcp 新工具與 /askai 過濾；Claude 網搜備援只記錄一週 → 開 `claude_web_fallback_mode`；/askai 名字檢查上線一週後看記錄改 `block`。
 - [ ] 階段 4 Hermes：轉送端點、`hermes_jobs`、SOUL 產生、`config.yaml`、compose（使用者重建）。關卡：端到端打一次 Claude → 開 `sponsor_research_mode`。
 - [ ] 階段 5 夜間資料庫：建表、白天收候選、早晚排程照跑不寫 3 晚（一晚 ≤1.6 美元）；退回清單、狀態面板、備份上線 → 開 `knowledge_mode`；重播插話看誤中、群主看過 → 開 `knowledge_inject_mode`；本地補寫最後開。
