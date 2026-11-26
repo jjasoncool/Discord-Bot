@@ -1,6 +1,7 @@
 """prompt 組裝：system 段的人設各層怎麼疊、整份 messages 怎麼組，並產生同源的可讀紀錄。
 
-架構定位：技術層（`llm/prompt`），只依賴基礎層（`utils.hot_files`、`sys_settings.paths`）。
+架構定位：技術層（`llm/prompt`），只依賴基礎層（`utils.hot_files`、`sys_settings.paths`、`sys_settings.llm_settings` 的
+  `is_claude_model`）。
   - 上層（誰呼叫）：`persona_system` 由各場合組自己的 system 時呼叫（/askai `commands.llm_commands`、插話
     `llm.ambient.ambient_reply`、日記 `llm.ambient.ambient_diary`）；`build_prompt_bundle` 由
     `services.llm_service.LLMService.generate_reply` 呼叫（/askai、插話、日記、印象審核都走那裡）。
@@ -10,11 +11,12 @@
   - `persona_system(identity=, guardrails=, rules=, examples=, model=)`：system 段裡跟著人設走的那幾層，疊成一段文字；
     `model` 沒有預設值，一定要給。
   - `model_notes(model)`：這次用的模型的補丁；沒有就空字串。
+  - `LOCAL_GUARDRAILS_PATH`：只給本地模型的守則檔；`local_guardrails_text()` 讀它（送 Claude 前比對用）。
   - `build_prompt_bundle(...)`：system、聊天紀錄、人物卡、搜尋結果等組成送給模型的 messages 與可讀紀錄。
   - `today_label(now)`：交給 `today=` 的今天日期（「2026-11-24（星期二）」）；插話與 /askai 共用一種寫法。
 
 規則：
-  - system 段的層次只有一份，由前到後：身分 → 守則 → 場合規則 → 範例卡 → 模型補丁（以上 `persona_system`）
+  - system 段的層次只有一份，由前到後：身分 → 守則 → 只給本地模型的守則 → 場合規則 → 範例卡 → 模型補丁（以上 `persona_system`）
     → 工具的使用規則（`generate_reply`，有工具才有）→ 安全規則 → 發問者資料（以上 `build_prompt_bundle`）。
     每件事只寫在一層：她是誰寫在身分、不能做的寫在守則、這個場合才有的事寫在場合規則、某顆模型的壞習慣寫在模型補丁。
     插話在點名的人還在記仇名單時，會在 `persona_system` 回傳的文字後面再接一段【你的心情】：那是插話自己的事，不算這裡的層次。
@@ -25,6 +27,11 @@
     `abc3.8:27b`）；要從名稱裡任何一段的開頭對起，不能停在一個字或一串數字的中間，數字後面也不能緊接字母
     （`abc-4` 不算 `abc-4o`）。有沒有分隔符號算不同寫法（`abc4` 對不上 `abc-4`），檔名照實際的模型名稱取。
   - `model` 給的是送請求的那一顆：補丁對錯模型比沒有補丁更難發現。真的不要補丁才明確給 None。
+  - 只給本地模型的守則（`LOCAL_GUARDRAILS_PATH`）跟著守則走：守則讀得到，而且 `model` 不在 Claude 清單裡
+    （`is_claude_model`，完全比對）才接；檔案不存在就沒有這一層。路徑是這裡的常數，各場合不用改、也不會漏給或多給。
+    Anthropic 的使用政策不允許的內容，不能由送給 Claude 的系統提示詞要求。
+  - 檔名以 `claude` 開頭的補丁（`models/claude.txt` 這類）只在 `model` 完全對得上 Claude 清單時接：照名稱片段比對的話，
+    名稱帶 claude 的本地模型也會接上。
   - 補丁只接在有人設的時候：身分、守則、場合規則、範例卡一個字都沒讀到就回空字串，呼叫端才退得回自己的預設 prompt。
   - 接了哪些補丁檔記一行 INFO；同一個模型名稱只在清單變了才再記。
 
@@ -40,6 +47,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Union
 
+from sys_settings.llm_settings import is_claude_model
 from sys_settings.paths import PROMPTS_DIR
 from utils import hot_files
 
@@ -50,6 +58,10 @@ logger = logging.getLogger(__name__)
 
 #: 模型補丁放這裡：檔名（不含副檔名）寫模型名稱裡任何一段開頭起的一截，寫得越長管得越細（abc／abc3／abc3.8／abc3.8-27b）
 MODEL_NOTES_DIR = PROMPTS_DIR / "models"
+#: 只給本地模型的守則：接在守則後面，送 Claude 的不接（見規則）。檔案不存在就沒有這一層
+LOCAL_GUARDRAILS_PATH = PROMPTS_DIR / "persona_guardrails_local.txt"
+#: 檔名以這個開頭的補丁只接給 Claude 清單裡的模型
+_CLAUDE_NOTES_PREFIX = "claude"
 
 PromptPath = Union[str, Path, None]
 
@@ -94,20 +106,28 @@ def _log_attached(model: str, files: tuple[str, ...]) -> None:
         logger.info("模型補丁 model=%s 沒有接上任何檔", model)
 
 
+def local_guardrails_text() -> str:
+    """只給本地模型的守則的全文（沒有這個檔回空字串）。送 Claude 前用它比對系統提示詞，確定沒有混進去。"""
+    return hot_files.read_text(LOCAL_GUARDRAILS_PATH, label="只給本地模型的守則") if LOCAL_GUARDRAILS_PATH.is_file() else ""
+
+
 def model_notes(model: Optional[str]) -> str:
     """這次用的模型的補丁：`settings/prompts/models/` 裡檔名對得上模型名稱的每個 .txt 都接上；沒有就空字串。
 
     檔名可以粗也可以細，對得上的全部都用，由粗到細接（越細的越後面）：`abc.txt`（整個家族）→ `abc3.txt`（這一代）
     → `abc3.8.txt`（這一版）→ `abc3.8-27b.txt`（這個大小），再來才是 `27b.txt`、`q4.txt` 這種只講大小或量化的。
     怎樣算對得上見 `_found_in_model_name`。補丁只寫那顆模型的壞習慣（例：會寫出簡體字），不寫人設。
+    檔名以 `claude` 開頭的只在模型完全對得上 Claude 清單時接（`is_claude_model`）。
     """
     given = (model or "").strip()
     if not given:
         return ""
     name = _normalized(given)
+    claude = is_claude_model(given)
     candidates = MODEL_NOTES_DIR.glob("*.txt") if MODEL_NOTES_DIR.is_dir() else ()
     found = [(at, len(path.stem), path) for path in candidates
-             if path.stem and (at := _found_in_model_name(_normalized(path.stem), name)) is not None]
+             if path.stem and (claude or not _normalized(path.stem).startswith(_CLAUDE_NOTES_PREFIX))
+             and (at := _found_in_model_name(_normalized(path.stem), name)) is not None]
     attached = [(path.name, text) for _at, _length, path in sorted(found)
                 if (text := hot_files.read_text(path, label="模型補丁"))]
     _log_attached(given, tuple(file for file, _text in attached))
@@ -129,12 +149,21 @@ def persona_system(
 ) -> str:
     """system 段裡跟著人設走的那幾層 → 一段文字。每一層是一個檔，沒給、讀不到或是空的就略過。
 
-    層次固定：身分（她是誰）→ 守則（紅線與底線）→ 場合規則（這個場合怎麼做）→ 範例卡 → 模型補丁（`model_notes`）。
+    層次固定：身分（她是誰）→ 守則（紅線與底線）→ 只給本地模型的守則（守則讀得到、`model` 不是 Claude 才接）
+    → 場合規則（這個場合怎麼做）→ 範例卡 → 模型補丁（`model_notes`）。
     `model` 給送請求的那一顆，沒有預設值：漏給只會少一層，沒有人會發現。
-    前四層一個字都沒讀到就回空字串、不單獨回補丁：只有補丁的 system 沒有人設，呼叫端也退不回自己的預設 prompt。
+    前面幾層一個字都沒讀到就回空字串、不單獨回補丁：只有補丁的 system 沒有人設，呼叫端也退不回自己的預設 prompt。
     """
-    layers = (("身分", identity), ("守則", guardrails), ("場合規則", rules), ("範例卡", examples))
-    parts = [text for label, path in layers if path and (text := hot_files.read_text(path, label=f"{label} prompt"))]
+    def read(label: str, path: PromptPath) -> str:
+        return hot_files.read_text(path, label=f"{label} prompt") if path else ""
+
+    rules_of_conduct = read("守則", guardrails)
+    # 跟著守則走：守則讀得到才接，免得守則檔壞掉時 system 只剩這一層。檔案不存在就沒有這一層（不交給 read_text：
+    # 缺檔每次都記一筆警告）
+    local = (read("只給本地模型的守則", LOCAL_GUARDRAILS_PATH)
+             if rules_of_conduct and LOCAL_GUARDRAILS_PATH.is_file() and not is_claude_model(model) else "")
+    parts = [text for text in (read("身分", identity), rules_of_conduct, local, read("場合規則", rules), read("範例卡", examples))
+             if text]
     if not parts:
         return ""
     notes = model_notes(model)

@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 #: 設定檔頂層與插話開關共用這一份
 ReasoningEffort = Literal["medium", "low"]
 
+#: 可熱更新的模型設定檔（哪個後端、哪些模型、Claude 的清單與價格）
+LLM_RUNTIME_CONFIG_PATH = str(SYS_SETTINGS_DIR / "llm_runtime_config.json")
+
 
 class LLMServiceSettings(BaseSettings):
     """LLM 服務層設定（可由 env/dotenv 覆寫；後端不限）。"""
@@ -68,7 +71,7 @@ class LLMServiceSettings(BaseSettings):
     )
     # 可熱更新模型設定：直接修改此 JSON 檔即可生效（無須重啟容器）
     llm_runtime_model_path: str = Field(
-        default=str(SYS_SETTINGS_DIR / "llm_runtime_config.json"),
+        default=LLM_RUNTIME_CONFIG_PATH,
     )
 
     default_temperature: float = 0.85
@@ -233,6 +236,28 @@ class BackendProfile(BaseModel):
     swap_in_models: list[str] = Field(default_factory=list)
 
 
+class ClaudeModelPrice(BaseModel):
+    """一顆 Claude 模型每百萬 token 的美元價格（照 Anthropic 官方模型表抄）。快取寫入分 5 分鐘與 1 小時兩種。"""
+
+    input: float
+    output: float
+    cache_read: float
+    cache_write_5m: float
+    cache_write_1h: float
+
+
+class ClaudeConfig(BaseModel):
+    """線上模型（Claude API）的模型清單與價格。
+
+    `models`：API 的模型 id → 價格。「是不是 Claude」只照這裡完全比對（`is_claude_model`）：本地模型的名稱也可能
+      帶 claude（蒸餾模型），照名稱片段認會把給 Claude 的補丁接到本地模型上，給本地的守則也會漏給 Claude。
+      Claude 擋下時官方換手的模型（Sonnet 5.5 → Sonnet 5、Opus 5.5 → Opus 5）也要列，計價照實際跑的那一顆。
+      Anthropic 改價時改這裡就生效。
+    """
+
+    models: dict[str, ClaudeModelPrice] = Field(default_factory=dict)
+
+
 class LLMRuntimeConfig(BaseModel):
     """LLM 執行時可熱更新設定（後端不限）。
 
@@ -256,6 +281,23 @@ class LLMRuntimeConfig(BaseModel):
     think: bool = True
     #: 思考強度；None＝不送，用模型模板的預設。插話另有開關 ambient_reasoning_effort 可以只改插話
     reasoning_effort: ReasoningEffort | None = None
+    #: 線上模型（Claude API）的模型清單與價格；跟本地後端無關，不是 `backend` 的一種
+    claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
+
+    @model_validator(mode="after")
+    def _claude_models_stay_out_of_local_fields(self) -> "LLMRuntimeConfig":
+        """Claude 的模型填進本地模型的欄位（主模型、插話、讀字…、載入選項、換入清單）就是寫錯：bot 會拿它去叫本地後端，
+        Lemonade 載入失敗還會卸掉全部模型。整份不採用、沿用上次讀到的。"""
+        claude = set(self.claude.models)
+        local = {name for name in (self.model, self.embed_model, self.rerank_model, self.moderation_model, self.ocr_model,
+                                   self.personality_model, self.ambient_model) if name}
+        for profile in self.backends.values():
+            local.update(profile.model_load_options)
+            local.update(profile.swap_in_models)
+        wrong = sorted(claude.intersection(name.strip() for name in local))
+        if wrong:
+            raise ValueError(f"Claude 的模型不可填進本地模型的欄位：{wrong}")
+        return self
 
     @model_validator(mode="after")
     def _swap_in_models_are_extra(self) -> "LLMRuntimeConfig":
@@ -1108,6 +1150,18 @@ def _parse_llm_runtime_config(raw: str) -> LLMRuntimeConfig:
     if not isinstance(raw_data, dict):
         raise ValueError("LLM runtime config 內容必須為 JSON object")
     return LLMRuntimeConfig.model_validate(raw_data)
+
+
+def is_claude_model(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> bool:
+    """這顆是不是線上的 Claude：完全比對 llm_runtime_config.json 的 `claude.models`，不看名稱裡有沒有 claude。
+    設定讀不到時當成不是：Claude 的請求要查得到價格才送得出去，讀不到就不會有 Claude 的請求。"""
+    name = (model or "").strip()
+    if not name:
+        return False
+    try:
+        return name in load_llm_runtime_config(path).claude.models
+    except RuntimeError:
+        return False
 
 
 def load_llm_runtime_config(path: str | Path) -> LLMRuntimeConfig:

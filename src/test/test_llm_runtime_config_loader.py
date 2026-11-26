@@ -5,6 +5,9 @@
   - 改檔即生效：改了模型名稱，下一次呼叫就是新的
   - 改壞了沿用上次的好內容，不讓 bot 失去模型名稱
   - 缺檔、或一開始就是壞的（從沒成功讀過）：拋錯，這些設定沒有合理的預設值
+  - Claude 的清單：「是不是 Claude」完全比對清單裡的名字（名稱帶 claude 的本地模型不算、大小寫不同不算），設定讀不到
+    當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
+  - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
 """
 import json
 import os
@@ -19,7 +22,9 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from sys_settings.llm_settings import load_llm_runtime_config  # noqa: E402
+from sys_settings.llm_settings import (  # noqa: E402
+    LLM_RUNTIME_CONFIG_PATH, LLMRuntimeConfig, is_claude_model, load_llm_runtime_config,
+)
 from utils import hot_files  # noqa: E402
 
 GOOD = {"backend": "lemonade", "model": "main-model", "embed_model": "embed-model"}
@@ -66,6 +71,51 @@ class RuntimeConfigLoaderTests(unittest.TestCase):
         self.write(None, raw="{not json")
         with self.assertLogs(hot_files.logger, "WARNING"), self.assertRaises(RuntimeError):
             load_llm_runtime_config(self.path)
+
+
+PRICE = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4.0}
+
+
+class ClaudeListTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "llm_runtime_config.json"
+        self.path.write_text(json.dumps({**GOOD, "claude": {"models": {"claude-x-1": PRICE}}}), encoding="utf-8")
+        hot_files.forget(self.path)
+        self.addCleanup(hot_files.forget, self.path)
+
+    def test_only_an_exact_name_on_the_list_is_claude(self):
+        self.assertTrue(is_claude_model("claude-x-1", path=self.path))
+        self.assertTrue(is_claude_model(" claude-x-1 ", path=self.path))
+        for name in ("Claude-x-1", "claude-x", "qwen-claude-x-1-distill", "main-model", "", None):
+            self.assertFalse(is_claude_model(name, path=self.path), name)
+
+    def test_an_unreadable_config_means_not_claude(self):
+        self.assertFalse(is_claude_model("claude-x-1", path=Path(self.dir.name) / "沒有這個檔.json"))
+
+    def test_a_claude_model_in_any_local_field_rejects_the_whole_config(self):
+        claude = {"models": {"claude-x-1": PRICE}}
+        for field in ("model", "embed_model", "rerank_model", "moderation_model", "ocr_model", "personality_model",
+                      "ambient_model"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                LLMRuntimeConfig.model_validate({**GOOD, field: "claude-x-1", "claude": claude})
+        with self.assertRaises(ValueError):
+            LLMRuntimeConfig.model_validate({**GOOD, "claude": claude,
+                                             "backends": {"lemonade": {"model_load_options": {"claude-x-1": {}}}}})
+        with self.assertRaises(ValueError):
+            LLMRuntimeConfig.model_validate({**GOOD, "claude": claude,
+                                             "backends": {"lemonade": {"swap_in_models": ["claude-x-1"]}}})
+
+    def test_the_real_config_prices_the_sponsor_models_and_their_fallbacks(self):
+        models = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
+        for name in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5", "claude-opus-5"):
+            with self.subTest(model=name):
+                price = models[name]
+                self.assertGreater(price.input, 0)
+                self.assertGreater(price.output, price.input)
+                self.assertLess(price.cache_read, price.input)
+                self.assertGreater(price.cache_write_1h, price.cache_write_5m)
 
 
 if __name__ == "__main__":

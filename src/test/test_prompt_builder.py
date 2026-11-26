@@ -23,6 +23,10 @@
   12. 接了哪些補丁檔記一行 INFO：同一個模型、同樣的清單只記一次，檔案增減後再記一次，一個都沒接上也記。
   13. 正式的補丁資料夾裡只放檔名小寫、有內容的 .txt。
   14. 三個場合設定裡的身分檔、守則檔（插話與 /askai 再加範例卡）指向同一份。
+  15. 只給本地模型的守則（紅線）：守則讀得到、模型不在 Claude 清單裡才接，位置緊接在守則後面；Claude 的模型一個字都
+      拿不到（不管有沒有補丁、哪個場合）；守則讀不到時不單獨接它；檔案不存在就沒有這一層、也不記警告。
+      `local_guardrails_text` 讀得到全文（送 Claude 前比對用），沒有檔回空字串。
+  16. 檔名以 claude 開頭的補丁只接給 Claude 清單裡的模型：名稱帶 claude 的本地模型照樣接它自己的補丁、不接 claude.txt。
 
 安全規則用假的標記字串，只驗證「放在哪裡」，不綁定規則檔的實際文案。模型名稱與補丁檔名都是虛構的。
 """
@@ -54,6 +58,8 @@ RULES = SimpleNamespace(
 OPEN_TAG, CLOSE_TAG = "<latest_user_message>", "</latest_user_message>"
 #: 虛構的模型名稱：家族接版本、大小、量化各一段
 MODEL = "Abc3.8-27B-Q4"
+#: 測試用的 Claude 清單（正式的在 llm_runtime_config.json 的 claude.models）
+CLAUDE = ("claude-x-1",)
 
 
 EVERYTHING = dict(
@@ -222,7 +228,10 @@ class PersonaSystemTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.notes = self.dir / "models"
+        self.local = self.dir / "local_guardrails.txt"
         self.enterContext(mock.patch.object(prompt_builder, "MODEL_NOTES_DIR", self.notes))
+        self.enterContext(mock.patch.object(prompt_builder, "LOCAL_GUARDRAILS_PATH", self.local))
+        self.enterContext(mock.patch.object(prompt_builder, "is_claude_model", lambda model: (model or "").strip() in CLAUDE))
         self.enterContext(mock.patch.dict(prompt_builder._logged_notes, clear=True))
         self.addCleanup(hot_files._cache.clear)
 
@@ -251,6 +260,45 @@ class PersonaSystemTests(unittest.TestCase):
         # 漏給只會少接一層、沒有人會發現，所以不給預設值；真的不要補丁要明確給 None
         with self.assertRaises(TypeError):
             persona_system(**self._layers())
+
+    # ── 只給本地模型的守則 ──
+    def test_the_local_only_guardrails_follow_the_guardrails_for_a_local_model(self):
+        self._file("local_guardrails.txt", "【只給本地】")
+        self.assertEqual("【身分】\n\n【守則】\n\n【只給本地】\n\n【場合規則】\n\n【範例卡】",
+                         persona_system(**self._layers(), model=MODEL))
+
+    def test_a_claude_model_never_gets_the_local_only_guardrails(self):
+        self._file("local_guardrails.txt", "【只給本地】")
+        self._file("models/claude.txt", "【Claude 的差異】")
+        for model in CLAUDE:
+            with self.subTest(model=model):
+                text = persona_system(**self._layers(), model=model)
+                self.assertNotIn("只給本地", text)
+                self.assertEqual("【身分】\n\n【守則】\n\n【場合規則】\n\n【範例卡】\n\n【Claude 的差異】", text)
+
+    def test_the_local_only_guardrails_need_the_guardrails_to_be_read(self):
+        self._file("local_guardrails.txt", "【只給本地】")
+        layers = self._layers()
+        layers["guardrails"] = self.dir / "沒有守則.txt"
+        self.assertNotIn("只給本地", persona_system(**layers, model=MODEL))
+        layers["guardrails"] = None
+        self.assertNotIn("只給本地", persona_system(**layers, model=MODEL))
+        self.assertEqual("", persona_system(guardrails=self.dir / "沒有守則.txt", model=MODEL), "不單獨送這一層")
+
+    def test_without_the_local_only_file_nothing_changes_and_nothing_is_logged(self):
+        with self.assertNoLogs("utils.hot_files", "WARNING"):
+            self.assertEqual("【身分】\n\n【守則】\n\n【場合規則】\n\n【範例卡】", persona_system(**self._layers(), model=MODEL))
+        self.assertEqual("", prompt_builder.local_guardrails_text())
+        self._file("local_guardrails.txt", "【只給本地】\n")
+        self.assertEqual("【只給本地】", prompt_builder.local_guardrails_text())
+
+    def test_claude_notes_go_only_to_models_on_the_claude_list(self):
+        self._file("models/claude.txt", "【Claude 的差異】")
+        self._file("models/claude-x.txt", "【Claude x 系列】")
+        self._file("models/qwen.txt", "【qwen 的毛病】")
+        self.assertEqual("【Claude 的差異】\n\n【Claude x 系列】", model_notes("claude-x-1"))
+        self.assertEqual("【qwen 的毛病】", model_notes("qwen-claude-x-1-distill"), "名稱帶 claude 的本地模型不接 claude 的補丁")
+        self.assertEqual("", model_notes("claude-x-2"), "不在清單裡就不是 Claude")
 
     def test_the_notes_for_the_model_in_use_come_last(self):
         self._file("models/abc.txt", "【abc 的毛病】\n")
