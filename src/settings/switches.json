@@ -47,6 +47,12 @@
     "on：照各功能自己的開關用 Claude，花的是訂閱附送的 API 額度"
   ],
   "claude_mode": "off",
+  "_claude_web_fallback_mode 可以填": [
+    "off：SearXNG 壞掉時就查不到，跟原本一樣",
+    "record：SearXNG 壞掉時只記一行「本來會用 Claude 網搜」，不花錢（先看一陣子會用幾次）",
+    "on：SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜，全功能共用每天 10 次，第 10 次私訊群主；要 claude_mode 也開著"
+  ],
+  "claude_web_fallback_mode": "off",
   "_askai_image_read_mode 可以填": [
     "off：/askai 不讀文章裡的圖",
     "on：/askai 讀官網公告、巴哈文章的全文時，把那篇圖上的字一起交給模型（攻略圖、只有圖的公告）；讀字模型在時由它讀，不在時由主模型決定要不要自己看圖（比較慢、一題最多兩張）。讀過的圖記住、不再讀；第一次讀圖時會在資料庫建一張表 image_texts。要先開 askai_intel_search_mode"
