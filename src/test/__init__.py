@@ -60,6 +60,17 @@ if _TEST_RUN:
 
     _chinese_text.MODEL_TEXT_STATS_PATH = str(Path(_lock_dir) / "model_text_stats.json")
 
+    # Claude 的用量帳沒注入假的資料庫就直接丟錯：漏了替身的測試不能寫進正式的帳
+    from services import claude_usage as _claude_usage  # noqa: E402
+
+    def _no_real_ledger_db():
+        raise RuntimeError("測試沒有注入假的資料庫：不能寫正式的 Claude 用量帳")
+
+    _claude_usage._default_db = _no_real_ledger_db
+    # 測試不拿真的 Claude 金鑰：容器的環境變數有正式的金鑰，漏了替身的測試打不到 API、扣不到錢
+    for _key in [key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_"))]:
+        del os.environ[_key]
+
 #: 靠真實時間、又換不成假時鐘的測試（流程裡夾著真的執行緒 IO，假時鐘沒辦法知道該什麼時候撥時間）掛這個：
 #: 啟動 gate（compose 設 APP_STARTUP_GATE=1）跳過，手動跑與 CI 照跑。容器啟動時其他服務在搶 CPU，
 #: 這類測試會把幾十毫秒的誤差判成失敗，bot 就多等一輪 gate。能用 `test.fake_clock.FakeClock` 的就不要掛這個。

@@ -393,6 +393,28 @@ class AskAICommandSettings(BaseSettings):
         return (init_settings,)
 
 
+class ClaudeSettings(BaseSettings):
+    """線上模型（Claude API）的金鑰與花費上限；模型清單與價格在 llm_runtime_config.json 的 `claude`。
+
+    兩把金鑰各屬 Anthropic 後台的一個工作區（後台的工作區上限是第二道防線），環境變數 `CLAUDE_SPONSOR_API_KEY`、
+    `CLAUDE_NIGHTLY_API_KEY`；留空＝那條線不用 Claude。上限是 bot 自己的帳（第一道）：每位乾爹每期、乾爹總池、夜間。
+    一期從結算日（主控台設，對齊附送額度的帳單日）起算。欄位都可用 `CLAUDE_` 開頭的環境變數覆寫。
+    """
+
+    sponsor_api_key: str = ""
+    nightly_api_key: str = ""
+    #: 每位乾爹每期的上限（美元）；群主也算乾爹，一樣這個數
+    sponsor_person_usd: float = 10.0
+    #: 乾爹總池每期的上限（美元）
+    sponsor_pool_usd: float = 100.0
+    #: 夜間工作每期的上限（美元）
+    nightly_usd: float = 50.0
+    #: 用到上限的幾成時提醒一次（每期、每個對象各一次）
+    notice_ratios: tuple[float, ...] = (0.8, 1.0)
+
+    model_config = SettingsConfigDict(env_prefix="CLAUDE_", extra="ignore", frozen=True)
+
+
 class AskAIWebSettings(BaseSettings):
     """/askai 網路搜尋整合設定（關鍵項可由 env/dotenv 覆寫）。開關在 settings/switches.json 的 `askai_web_search_mode`
     （10-09 由這裡的 `enabled`／`ASKAI_WEB_ENABLED` 搬過去；當時 .env 與 compose 都沒設）。"""
