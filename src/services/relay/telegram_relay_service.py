@@ -209,11 +209,20 @@ class TelegramMessageRepository:
                 );
                 """
             )
-            # 要補判：開著過濾、模型沒判到就送進主頻道的（欄名要讓人看得懂）。預設 FALSE，加欄不改既有資料
-            await conn.execute(
-                "ALTER TABLE telegram_relay_delivery_state "
-                "ADD COLUMN IF NOT EXISTS needs_recheck BOOLEAN NOT NULL DEFAULT FALSE;"
+            # 要補判：開著過濾、模型沒判到就送進主頻道的（欄名要讓人看得懂）。預設 FALSE，加欄不改既有資料。
+            # 欄位在就不送 ALTER：`ADD COLUMN IF NOT EXISTS` 照樣要整張表的排他鎖，每日備份匯出時會排在它後面、
+            # 後面的讀寫也一起卡住；真的要補時最多等 5 秒的鎖
+            has_column = await conn.fetchval(
+                "SELECT 1 FROM information_schema.columns"
+                " WHERE table_name = 'telegram_relay_delivery_state' AND column_name = 'needs_recheck'"
             )
+            if not has_column:
+                async with conn.transaction():
+                    await conn.execute("SET LOCAL lock_timeout = '5s'")
+                    await conn.execute(
+                        "ALTER TABLE telegram_relay_delivery_state "
+                        "ADD COLUMN IF NOT EXISTS needs_recheck BOOLEAN NOT NULL DEFAULT FALSE;"
+                    )
             await conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS telegram_relay_runtime_state (

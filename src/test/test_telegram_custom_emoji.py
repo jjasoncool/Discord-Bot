@@ -84,5 +84,68 @@ class ApplyMessageEntitiesCustomEmojiTests(unittest.TestCase):
         out = apply_message_entities(text, entities, resolve_emoji=_fixed_resolver({1: "<:tg_1:100>"}))
         self.assertEqual(out, "AB😀CD")
 
+
+class RelayTablesTests(unittest.IsolatedAsyncioTestCase):
+    """轉發的建表：補判欄位已經在就不送 ALTER（它要整張表的排他鎖，每日備份匯出時會卡住後面的讀寫）；
+    真的要補時等鎖最多 5 秒。"""
+
+    class _Conn:
+        def __init__(self, has_column):
+            self.sql, self.has_column = [], has_column
+
+        async def execute(self, sql):
+            self.sql.append(" ".join(sql.split()))
+
+        async def fetchval(self, sql):
+            self.sql.append(" ".join(sql.split()))
+            return 1 if self.has_column else None
+
+        def transaction(self):
+            conn = self
+
+            class _Tx:
+                async def __aenter__(self):
+                    conn.sql.append("BEGIN")
+
+                async def __aexit__(self, *exc):
+                    conn.sql.append("COMMIT")
+                    return False
+            return _Tx()
+
+    class _Pool:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def acquire(self):
+            pool = self
+
+            class _Acquire:
+                async def __aenter__(self):
+                    return pool.conn
+
+                async def __aexit__(self, *exc):
+                    return False
+            return _Acquire()
+
+    async def _tables(self, has_column):
+        from services.relay.telegram_relay_service import TelegramMessageRepository
+
+        repo = TelegramMessageRepository("postgresql://unused")
+        repo.pool = self._Pool(self._Conn(has_column))
+        await repo.ensure_relay_tables()
+        return repo.pool.conn.sql
+
+    async def test_an_existing_column_is_not_altered(self):
+        sql = await self._tables(True)
+        self.assertFalse([s for s in sql if s.startswith("ALTER TABLE")])
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS telegram_relay_runtime_state" in s for s in sql))
+
+    async def test_a_missing_column_is_added_with_a_lock_limit(self):
+        sql = await self._tables(False)
+        alter = next(i for i, s in enumerate(sql) if s.startswith("ALTER TABLE telegram_relay_delivery_state"))
+        self.assertEqual(sql[alter - 2:alter + 2][:2], ["BEGIN", "SET LOCAL lock_timeout = '5s'"])
+        self.assertEqual(sql[alter + 1], "COMMIT")
+
+
 if __name__ == "__main__":
     unittest.main()

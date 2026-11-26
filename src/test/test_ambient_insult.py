@@ -525,5 +525,62 @@ class InsultedInteractionSqlTests(unittest.TestCase):
         self.assertIn("CREATE TABLE IF NOT EXISTS ai_insults", ai_interactions_store._DDL)
 
 
+
+class StartupDdlTests(unittest.TestCase):
+    """啟動的建表：欄位都在就不送補欄位的 ALTER（它要整張表的排他鎖，每日備份匯出時會卡住後面的讀寫）；
+    等鎖有上限，等不到就這次略過、記一行警告。"""
+
+    class _Cur:
+        def __init__(self, columns, fail=None):
+            self.sql, self.columns, self.fail = [], columns, fail
+
+        def execute(self, sql, params=None):
+            if self.fail is not None and sql.lstrip().startswith("CREATE TABLE"):
+                raise self.fail
+            self.sql.append(sql)
+
+        def fetchall(self):
+            return [(c,) for c in self.columns]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Conn(_FakeConn):
+        def __init__(self, cur):
+            self._cur = cur
+
+    def _run(self, columns, fail=None):
+        cur = self._Cur(columns, fail)
+        with mock.patch.object(ai_interactions_store, "_get_conn", lambda: self._Conn(cur)):
+            ai_interactions_store.ensure_table()
+        return cur
+
+    def test_present_columns_are_not_altered_and_the_lock_wait_is_capped(self):
+        everything = ["reaction_count", "positive_reactions", "negative_reactions", "got_reply", "explore_sample",
+                      "followup", "insulted", "embedding"]
+        with self.assertLogs(ai_interactions_store.logger, "INFO"):
+            cur = self._run(everything)
+        ddl = "\n".join(cur.sql)
+        self.assertNotIn("ADD COLUMN", ddl)
+        self.assertIn("CREATE TABLE IF NOT EXISTS ai_interactions", ddl)
+        self.assertIn("CREATE INDEX IF NOT EXISTS idx_ai_interactions_embedding", ddl)
+        self.assertEqual(cur.sql.count(f"SET LOCAL lock_timeout = '{ai_interactions_store._DDL_LOCK_TIMEOUT}'"), 2)
+        with self.assertLogs(ai_interactions_store.logger, "INFO"):
+            cur = self._run([c for c in everything if c not in ("insulted", "embedding")])
+        added = re.findall(r"ADD COLUMN IF NOT EXISTS (\w+)", "\n".join(cur.sql))
+        self.assertEqual(added, ["insulted", "embedding"], "缺的照樣補")
+
+    def test_a_lock_timeout_skips_this_round_with_a_warning(self):
+        import psycopg2
+
+        with self.assertLogs(ai_interactions_store.logger, "WARNING") as logs:
+            self._run([], fail=psycopg2.errors.LockNotAvailable("canceling statement due to lock timeout"))
+        self.assertTrue(any("略過" in line for line in logs.output))
+        self.assertFalse(any("已就緒" in line for line in logs.output))
+
+
 if __name__ == "__main__":
     unittest.main()

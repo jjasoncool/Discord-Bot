@@ -10,6 +10,7 @@ event loop。所有函式 best-effort：失敗只記 log、不拋（互動紀錄
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -167,22 +168,44 @@ def _situation_text(trigger_text: Optional[str], context_snippet: Optional[str])
     return "\n".join(parts).strip()
 
 
+#: 啟動時的建表語句最多等多久的鎖：長的讀取（每日備份的匯出）握著表時，補欄位的 ALTER 要整張表的排他鎖，
+#: 排在後面的讀寫會一起卡住
+_DDL_LOCK_TIMEOUT = "5s"
+_ADD_COLUMN = re.compile(r"^ALTER TABLE \S+ ADD COLUMN IF NOT EXISTS (\w+)\b.*$", re.MULTILINE)
+_SQL_COLUMNS = "SELECT column_name FROM information_schema.columns WHERE table_name = %s"
+
+
+def _without_present_columns(ddl: str, present: set[str]) -> str:
+    """拿掉補已經有的欄位的 ALTER：`ADD COLUMN IF NOT EXISTS` 就算欄位在也要先拿整張表的排他鎖。"""
+    return _ADD_COLUMN.sub(lambda m: "" if m.group(1) in present else m.group(0), ddl)
+
+
+def _run_startup_ddl(conn, ddl: str) -> None:
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(_SQL_COLUMNS, (_TABLE,))
+            present = {str(row[0]) for row in cur.fetchall()}
+            cur.execute(f"SET LOCAL lock_timeout = '{_DDL_LOCK_TIMEOUT}'")
+            cur.execute(_without_present_columns(ddl, present))
+
+
 def ensure_table() -> None:
-    """建表 + 索引（idempotent）。啟動時呼叫一次。"""
+    """建表 + 索引（idempotent）。啟動時呼叫一次。欄位都在就不送補欄位的 ALTER；表被長的讀取握著、等鎖超過
+    `_DDL_LOCK_TIMEOUT` 就這次略過（欄位都在的話沒有影響，下次啟動再補）。"""
     try:
         conn = _get_conn()
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(_DDL)
+            try:
+                _run_startup_ddl(conn, _DDL)
+            except psycopg2.errors.LockNotAvailable as exc:
+                logger.warning("ai_interactions 建表這次略過：表被別的工作鎖著（例如每日備份的匯出）：%s", exc)
+                return
             # embedding 欄/索引獨立一段：缺 vector extension 時只記 warning，不拖垮基礎建表
             try:
-                with conn:
-                    with conn.cursor() as cur:
-                        cur.execute(_EMBED_DDL)
+                _run_startup_ddl(conn, _EMBED_DDL)
             except Exception as exc:
                 logger.warning(
-                    "ai_interactions embedding 欄/索引建立略過（缺 vector extension？）：%s", exc
+                    "ai_interactions embedding 欄/索引建立略過（缺 vector extension、或表被別的工作鎖著）：%s", exc
                 )
         finally:
             conn.close()
