@@ -8,10 +8,12 @@
   `llm.storage.raw_message_store.flush_health`、`llm.storage.store_chat.buffer_status`、Telegram worker 的 `status()`
   與 repository 的 `latest_message_time()`、`llm.retrievers.intel.prepare_intel_session`、`settings.channel_registry`、
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
-  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）、`llm.storage.knowledge_store`（重測才讀上一輪與各狀態數量）。
+  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）、`llm.storage.knowledge_store`（重測才讀上一輪與各狀態數量）、
+  主機上的每日備份（`scripts/backup_daily.py`，主機的 cron 跑）寫的狀態檔 `LOGS_DIR/backup_status.json`。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的十二項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的十三項（模型後端由 owner_alert_commands 自己登記）。
+- `check_backup()`：看一次備份狀態檔，紅了私訊群主一次、回到綠解除（`discord_bot` 用 `periodic` 每 `BACKUP_CHECK_SECONDS` 秒叫一次）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
 - `PanelRetestButton`／`StatusButton`：DynamicItem，custom_id `owner:panel:<expanded>:<kind>:<key>`、`owner:status:<action>[1][:<page>]`
@@ -37,6 +39,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime
@@ -60,6 +63,7 @@ from services.relay.telegram_filter import other_games_problem
 from settings import channel_registry
 from sys_settings import switches
 from sys_settings.llm_settings import AskAIWebSettings, LLMServiceSettings
+from sys_settings.paths import LOGS_DIR
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
 from utils.background_tasks import spawn
@@ -80,7 +84,7 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
-              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "knowledge", "settings")
+              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "knowledge", "backup", "settings")
 _ICON = {"alert": "🔴", "watch": "🟡", "ok": "🟢"}
 _LEVEL_WORD = {"alert": "要處理", "watch": "觀察", "ok": "正常"}
 #: 爬蟲各來源多久沒推送算有事（秒）：公告每 15 分鐘推一次（0 筆也推），其他每小時
@@ -100,6 +104,19 @@ _ROW_MIN_CHARS = 80
 _STARTED = time.time()
 #: 重測時才打網路的項目，最近一次探測：kind → (time.time(), Status)
 _LAST_PROBE: dict[str, tuple[float, Status]] = {}
+#: 主機上的每日備份（cron 07:40、12:30）寫的狀態檔；compose 把 ./logs 掛到 LOGS_DIR
+BACKUP_STATUS_FILE = LOGS_DIR / "backup_status.json"
+BACKUP_ALERT_KIND = "backup"
+BACKUP_ALERT_KEY = "daily"
+#: 多久沒有成功的備份算紅：一天兩次機會，30 小時＝昨天成功之後今天兩次都沒成
+_BACKUP_STALE_S = 30 * 3600
+#: 多久看一次備份狀態檔（只讀一個小 JSON）、啟動後多久看第一次
+BACKUP_CHECK_SECONDS = 600
+BACKUP_CHECK_FIRST_AFTER = 60
+#: 在主機上重跑一次備份的指令（私訊與重測的說明裡給群主照貼）
+BACKUP_RERUN = "python3 /home/jason/discord/src/scripts/backup_daily.py"
+#: 發警報時狀態檔是哪一輪（`finished_at`）：重測時還是同一輪，代表主機還沒重跑，不能說成「還是壞」
+_backup_alerted_round: Optional[str] = None
 #: 每個頻道型別要有的權限：must 缺了就紅，nice 缺了黃
 _PERMS_TEXT = {"must": (("view_channel", "看頻道"), ("send_messages", "發送訊息"), ("embed_links", "嵌入連結")),
                "nice": (("attach_files", "附加檔案"),)}
@@ -605,6 +622,83 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
     return RetestResult(level != "alert", status.text)
 
 
+# ---------- 備份 ----------
+
+def _backup_time(value: Any) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(value).astimezone(APP_TZ) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _backup_size(size: Any) -> str:
+    if not isinstance(size, (int, float)) or size <= 0:
+        return "大小不明"
+    return f"{size / 1024 ** 3:.1f} GB" if size >= 1024 ** 3 else f"{size / 1024 ** 2:.0f} MB"
+
+
+def _backup_state() -> tuple[Optional[dict], Optional[Status]]:
+    """讀狀態檔：(內容, None)，或讀不到時 (None, 要顯示的狀態)。"""
+    try:
+        with open(BACKUP_STATUS_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return None, Status("watch", "還沒有備份紀錄：主機上的排程可能還沒裝")
+    except (OSError, ValueError) as exc:
+        return None, Status("alert", f"備份狀態檔讀不到（{type(exc).__name__}），看不出備份有沒有成功")
+    if not isinstance(state, dict):
+        return None, Status("alert", "備份狀態檔的內容不對，看不出備份有沒有成功")
+    return state, None
+
+
+def backup_status(bot) -> Status:
+    """讀主機上的備份腳本寫的狀態檔（不跑備份、不連資料庫）：30 小時內成功過＝綠；最後一次失敗之後還沒成功、
+    或超過 30 小時沒有成功的＝紅；沒有檔（還沒跑過、排程沒裝）＝黃。"""
+    state, problem = _backup_state()
+    if problem is not None:
+        return problem
+    success = _backup_time(state.get("last_success_at"))
+    finished = _backup_time(state.get("finished_at"))
+    last_ok = (f"上次成功 {state.get('last_success_date')}（{success:%m-%d %H:%M} 做完，"
+               f"{_backup_size(state.get('last_success_size_bytes'))}）" if success else "還沒有成功過")
+    if state.get("ok") is not True and (success is None or finished is None or finished > success):
+        when = f"{finished:%m-%d %H:%M} " if finished else ""
+        return Status("alert", f"{when}那輪失敗：{state.get('error') or '沒寫原因'}；{last_ok}。主機上看 logs/backup.log"[:700])
+    if success is None:
+        return Status("alert", "狀態檔沒有上次成功的時間，看不出備份有沒有成功")
+    age = time.time() - success.timestamp()
+    if age > _BACKUP_STALE_S:
+        return Status("alert", f"超過 {int(age // 3600)} 小時沒有成功的備份；{last_ok}。主機的排程沒在跑？（VM 沒開、crontab 被改）")
+    return Status("ok", last_ok)
+
+
+async def backup_retest(bot, key: str) -> RetestResult:
+    """重讀一次狀態檔（不在這裡跑備份：備份在主機上跑，容器裡碰不到）。狀態檔還是發警報時那一輪，就是主機還沒重跑：
+    回「沒測到」並附重跑的指令，不說成「還是壞」。"""
+    status = backup_status(bot)
+    if status.level == "alert" and _backup_alerted_round is not None:
+        state, _ = _backup_state()
+        if state is not None and state.get("finished_at") == _backup_alerted_round:
+            return RetestResult(False, f"還沒有新的一輪備份，狀態檔還是發警報時那輪：在主機上跑一次 {BACKUP_RERUN}，"
+                                       "跑完再按", untested=True)
+    return RetestResult(status.level != "alert", status.text)
+
+
+async def check_backup() -> None:
+    """看一次備份狀態檔：紅了私訊群主一次（警報還在就不再送，不跟一小時重送）、回到綠就解除並補一行恢復；
+    黃（還沒有檔）不發也不解除。警報只記在記憶體，bot 重啟後還是紅會再私訊一次。"""
+    global _backup_alerted_round
+    status = backup_status(None)
+    raised = any(a.kind == BACKUP_ALERT_KIND and a.key == BACKUP_ALERT_KEY for a in owner_alerts.active())
+    if status.level == "alert" and not raised:
+        state, _ = _backup_state()
+        _backup_alerted_round = state.get("finished_at") if state else None
+        owner_alerts.emit(BACKUP_ALERT_KIND, BACKUP_ALERT_KEY,
+                          f"💾 每日備份有狀況：{status.text}。修好之後在主機上重跑一次 {BACKUP_RERUN}，再按「重新偵測」。")
+    elif status.level == "ok" and raised:
+        owner_alerts.inform(BACKUP_ALERT_KIND, BACKUP_ALERT_KEY, f"💾 每日備份恢復正常：{status.text}")
+
+
 # ---------- ⑩ 設定 ----------
 
 async def settings_status(bot) -> Status:
@@ -665,7 +759,7 @@ async def settings_retest(bot, key: str) -> RetestResult:
 # ---------- 登記 ----------
 
 def register_kinds(bot) -> None:
-    """登記模型後端以外的十二項；狀態函式與重測都綁在這個 bot 上。"""
+    """登記模型後端以外的十三項；狀態函式與重測都綁在這個 bot 上。"""
     def bind(fn: Callable[..., Any]):
         def status_fn():
             return fn(bot)
@@ -689,6 +783,7 @@ def register_kinds(bot) -> None:
     owner_alerts.register("claude_budget", title="Claude 預算", status=bind(claude_budget_status),
                           retest=bind_retest(claude_budget_retest))
     owner_alerts.register("knowledge", title="夜間資料庫", status=bind(knowledge_status), retest=bind_retest(knowledge_retest))
+    owner_alerts.register(BACKUP_ALERT_KIND, title="備份", status=bind(backup_status), retest=bind_retest(backup_retest))
     owner_alerts.register("settings", title="設定", status=bind(settings_status), retest=bind_retest(settings_retest))
 
 

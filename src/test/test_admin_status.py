@@ -15,17 +15,24 @@
   Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃；
   夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
   （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
+- 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
+  沒有檔＝黃（主機上的排程可能還沒裝）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
 - 只有群主能按；私訊裡也能用
 - 補跑 04:00 維護要先確認；確認後背景跑 `daily_maintenance.run_once`、面板最上面寫一行、做完一行通知；已經有一輪在跑就只講這件事
 
 執行：
     cd src && python -m unittest test.test_admin_status -v
 """
+import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -41,6 +48,7 @@ from settings import channel_registry
 from settings.channel_registry import ChannelSetting
 from utils import owner_alerts
 from utils.discord_content import layout_text
+from sys_settings.time_settings import APP_TZ
 from utils.owner_alerts import RetestResult, Status
 
 OWNER = 42
@@ -212,12 +220,12 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_more_kinds_than_fit_are_folded_into_one_line(self):
         """登記表是開放的：要處理的多到連按鈕都放不下時，面板不能炸（40 個元件上限），放不下的收成一行請按看詳細。"""
-        for extra in ("ytdlp", "loop_crash", "backup", "a1", "a2", "a3", "a4", "a5", "a6", "a7"):
+        for extra in ("ytdlp", "loop_crash", "disk", "a1", "a2", "a3", "a4", "a5", "a6", "a7"):
             owner_alerts.register(extra, title=extra.upper(), status=lambda: Status("alert", "x"), retest=mock.AsyncMock())
         view = await admin_status.render_status(expanded=True, headline="🔁 全部重測")
         self.assertLessEqual(view._total_children, 40)
         text = layout_text(view)
-        for kind in list(admin_status.KIND_ORDER) + ["ytdlp", "loop_crash", "backup", "a1", "a7"]:
+        for kind in list(admin_status.KIND_ORDER) + ["ytdlp", "loop_crash", "disk", "a1", "a7"]:
             self.assertIn(kind.upper(), text, f"{kind} 要出現在面板上（列或收成的那行）")
         self.assertIn("放不下，按「看詳細」", text)
         view = await admin_status.render_status(expanded=False)
@@ -756,6 +764,130 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
         with self.mode("on"), mock.patch.object(admin_status.ambient_knowledge, "snapshot",
                                                 return_value=admin_status.ambient_knowledge.CacheState(0, None)):
             self.assertEqual(admin_status.knowledge_status(None).level, "alert", "剛重測失敗，狀態列也紅")
+
+
+class BackupStatusTests(unittest.IsolatedAsyncioTestCase):
+    """備份那一項：只讀主機的備份腳本寫的狀態檔；定期檢查紅了私訊一次、回到綠解除。"""
+
+    def setUp(self):
+        folder = tempfile.mkdtemp(prefix="backup_status_")
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.path = Path(folder) / "backup_status.json"
+        patcher = mock.patch.object(admin_status, "BACKUP_STATUS_FILE", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        owner_alerts.reset()
+        self.addCleanup(owner_alerts.reset)
+        self.sent = []
+        owner_alerts.set_listener(self.sent.append)
+        round_patch = mock.patch.object(admin_status, "_backup_alerted_round", None)
+        round_patch.start()
+        self.addCleanup(round_patch.stop)
+
+    def write(self, *, ok, finished_hours_ago, success_hours_ago=None, error=None, size=3 * 1024 ** 3):
+        """照備份腳本的欄位寫一份狀態檔；回上次成功的時刻。"""
+        now = datetime.now(APP_TZ).replace(microsecond=0)
+        finished = now - timedelta(hours=finished_hours_ago)
+        success = now - timedelta(hours=success_hours_ago) if success_hours_ago is not None else None
+        self.path.write_text(json.dumps({
+            "date": finished.date().isoformat(), "ok": ok, "started_at": (finished - timedelta(minutes=9)).isoformat(),
+            "finished_at": finished.isoformat(), "size_bytes": size if ok else None, "error": error,
+            "last_success_date": success.date().isoformat() if success else None,
+            "last_success_at": success.isoformat() if success else None,
+            "last_success_size_bytes": size if success else None,
+        }), encoding="utf-8")
+        return success
+
+    def test_a_missing_file_is_yellow_and_says_the_schedule_may_not_be_installed(self):
+        self.assertEqual(admin_status.backup_status(None), Status("watch", "還沒有備份紀錄：主機上的排程可能還沒裝"))
+
+    def test_a_recent_success_is_green_with_its_date_size_and_time(self):
+        success = self.write(ok=True, finished_hours_ago=2, success_hours_ago=2)
+        status = admin_status.backup_status(None)
+        self.assertEqual(status.level, "ok")
+        self.assertEqual(status.text, f"上次成功 {success.date().isoformat()}（{success:%m-%d %H:%M} 做完，3.0 GB）")
+        self.write(ok=True, finished_hours_ago=29, success_hours_ago=29, size=400 * 1024 ** 2)
+        self.assertEqual(admin_status.backup_status(None).level, "ok", "30 小時內都算綠")
+        self.assertIn("400 MB", admin_status.backup_status(None).text)
+
+    def test_an_old_success_is_red(self):
+        self.write(ok=True, finished_hours_ago=31, success_hours_ago=31)
+        status = admin_status.backup_status(None)
+        self.assertEqual(status.level, "alert")
+        self.assertIn("超過 31 小時沒有成功的備份", status.text)
+        self.assertIn("上次成功", status.text)
+
+    def test_a_failure_after_the_last_success_is_red_with_the_error(self):
+        success = self.write(ok=False, finished_hours_ago=1, success_hours_ago=25, error="剩餘空間不夠：只剩 3.0 GB")
+        status = admin_status.backup_status(None)
+        self.assertEqual(status.level, "alert", "就算上次成功還在 30 小時內，最後一次失敗了也要紅")
+        self.assertIn("那輪失敗：剩餘空間不夠：只剩 3.0 GB", status.text)
+        self.assertIn(f"上次成功 {success.date().isoformat()}（{success:%m-%d %H:%M} 做完，3.0 GB）", status.text)
+        self.write(ok=False, finished_hours_ago=1, error="pg_dump 失敗")
+        status = admin_status.backup_status(None)
+        self.assertEqual(status.level, "alert")
+        self.assertIn("還沒有成功過", status.text)
+
+    def test_a_broken_file_is_red(self):
+        self.path.write_text("{", encoding="utf-8")
+        status = admin_status.backup_status(None)
+        self.assertEqual(status.level, "alert")
+        self.assertIn("看不出備份有沒有成功", status.text)
+
+    async def test_the_retest_just_rereads_the_file(self):
+        result = await admin_status.backup_retest(None, "*")
+        self.assertTrue(result.ok, "還沒有檔是黃，不算壞")
+        self.write(ok=False, finished_hours_ago=1, success_hours_ago=25, error="pg_dump 失敗")
+        result = await admin_status.backup_retest(None, "daily")
+        self.assertFalse(result.ok)
+        self.assertIn("pg_dump 失敗", result.text)
+        self.write(ok=True, finished_hours_ago=0, success_hours_ago=0)
+        self.assertTrue((await admin_status.backup_retest(None, "daily")).ok)
+
+    async def test_a_red_backup_messages_the_owner_once_and_resolves_when_green(self):
+        admin_status.register_kinds(SimpleNamespace())
+        self.write(ok=False, finished_hours_ago=1, success_hours_ago=25, error="pg_dump 失敗")
+        await admin_status.check_backup()
+        await admin_status.check_backup()
+        with mock.patch.object(owner_alerts, "_clock", return_value=owner_alerts._clock() + 7200):
+            await admin_status.check_backup()
+        self.assertEqual(len(self.sent), 1, "還紅著不再送，也不跟一小時重送")
+        alert = self.sent[0]
+        self.assertEqual((alert.kind, alert.key, alert.severity), ("backup", "daily", "error"))
+        self.assertIn("pg_dump 失敗", alert.text)
+        self.assertEqual((await owner_alerts.status_of("backup")).level, "alert")
+        self.path.unlink()
+        await admin_status.check_backup()
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(owner_alerts.active(), "黃（沒有檔）不解除")
+        self.write(ok=True, finished_hours_ago=0, success_hours_ago=0)
+        await admin_status.check_backup()
+        self.assertEqual([a.severity for a in self.sent], ["error", "info"])
+        self.assertIn("每日備份恢復正常", self.sent[1].text)
+        self.assertEqual(owner_alerts.active(), [])
+        self.assertEqual((await owner_alerts.status_of("backup")).level, "ok")
+        await admin_status.check_backup()
+        self.assertEqual(len(self.sent), 2, "綠了就不再講")
+
+    async def test_the_dm_says_to_rerun_on_the_host_and_an_unchanged_file_is_not_called_still_broken(self):
+        """重測只重讀狀態檔：主機還沒重跑（還是發警報時那輪）回「沒測到」並附指令；重跑了又失敗才說還是壞。"""
+        self.write(ok=False, finished_hours_ago=1, success_hours_ago=25, error="剩餘空間不夠")
+        await admin_status.check_backup()
+        self.assertIn(admin_status.BACKUP_RERUN, self.sent[0].text)
+        result = await admin_status.backup_retest(None, "daily")
+        self.assertTrue(result.untested and not result.ok)
+        self.assertIn("還沒有新的一輪", result.text)
+        self.assertIn(admin_status.BACKUP_RERUN, result.text)
+        self.write(ok=False, finished_hours_ago=0, success_hours_ago=25, error="pg_dump 失敗")
+        result = await admin_status.backup_retest(None, "daily")
+        self.assertFalse(result.untested or result.ok, "重跑了又失敗：照實說還是壞")
+        self.assertIn("pg_dump 失敗", result.text)
+
+    def test_registered_as_its_own_row_before_settings(self):
+        order = admin_status.KIND_ORDER
+        self.assertLess(order.index("backup"), order.index("settings"))
+        admin_status.register_kinds(SimpleNamespace())
+        self.assertEqual(owner_alerts.title("backup"), "備份")
 
 
 if __name__ == "__main__":

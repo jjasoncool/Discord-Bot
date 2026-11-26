@@ -1266,13 +1266,16 @@ RULES = [
         name="跑子行程（ffmpeg 這類）：每一處都要有逾時、逾時要收掉行程（轉發一次只處理一則，卡住整條就停）",
         pattern=r"create_subprocess_exec\(|create_subprocess_shell\(|subprocess\.(?:run|Popen|check_output)\(",
         canonical="utils.media_probe.run_media_tool(cmd, timeout=…)",
-        allowed={"utils/media_probe.py", "scraper/", "telegram_scraper/"},
+        # 每日備份在主機的系統 python 上跑、只用標準庫，import 不到 utils。每個子行程都有逾時；容器裡的 pg_dump、psql、
+        # pg_restore 另外用容器的 timeout 自己停（主機這邊逾時只砍得掉 docker CLI）
+        allowed={"utils/media_probe.py", "scraper/", "telegram_scraper/", "scripts/backup_daily.py"},
     ),
     Rule(
         name="開 articles.db：路徑與唯讀連線字串只有一份（mode=ro、不用 immutable）",
         finder=_find_sqlite_openers,
         canonical="sys_settings.paths.sqlite_readonly_uri(path)（articles.db 的路徑用 ARTICLES_DB）",
-        allowed={"sys_settings/paths.py", "scraper/", "telegram_scraper/"},
+        # 每日備份 import 不到 sys_settings（主機的 python 沒有專案的套件）；照樣 mode=ro、不用 immutable
+        allowed={"sys_settings/paths.py", "scraper/", "telegram_scraper/", "scripts/backup_daily.py"},
     ),
     Rule(
         name="交易裡的保存點：撤回失敗的那段、失敗後也收掉保存點，機制只有一份",
@@ -1290,7 +1293,8 @@ RULES = [
         name="市集資料庫（商品與交易的正本）只經一個模組讀寫",
         finder=_find_market_db_opens,
         canonical="services.market_db（MarketDB、get_shared_market_db）",
-        allowed={"services/market_db.py", "sys_settings/paths.py"},
+        # 每日備份只讀：先拿 bot 自己當天的備份，沒有才用唯讀連線的 backup API 複製
+        allowed={"services/market_db.py", "sys_settings/paths.py", "scripts/backup_daily.py"},
     ),
     Rule(
         name="指令的管理員限制：has_permissions 擋下時回英文錯誤還記一筆 ERROR",
@@ -1369,8 +1373,8 @@ RULES = [
         name="解析使用者在視窗打的日期／時間",
         finder=_find_user_date_parsing,
         canonical="utils.user_dates.parse_user_date / parse_user_datetime",
-        # 點名讀的是自己存在 runtime 檔的 ISO 截止時間，不是人打的字
-        allowed={"commands/rollcall_commands.py"},
+        # 點名讀的是自己存在 runtime 檔的 ISO 截止時間、狀態面板讀的是備份腳本寫的 ISO 時刻，都不是人打的字
+        allowed={"commands/rollcall_commands.py", "commands/admin_status.py"},
     ),
     Rule(
         name="頻道沒綁定的判斷（比對 ChannelConfig.DEFAULT_ID）",
