@@ -72,6 +72,9 @@ class Switches(BaseModel):
     #: 乾爹串（AI 私聊第一階段，`llm.sponsor.thread_chat`）：off＝串裡講話只回一句暫停中、面板不開新串；on＝照常
     #: （要 claude_mode 也開著才用 Claude，不然由本地接手）
     sponsor_chat_mode: Literal["off", "on"] = "off"
+    #: 交辦研究（`llm.sponsor.research`，乾爹在串裡用 /research 下單、Hermes 跑）：off＝不收單（排著的照跑）；on＝收單
+    #: （要 claude_mode 也開著）
+    sponsor_research_mode: Literal["off", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖

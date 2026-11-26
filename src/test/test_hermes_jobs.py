@@ -223,6 +223,18 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("completed", result.status)
         self.assertEqual([("steer", {"input": hj.WRAP_UP_TEXT})], self.hermes.controls)
 
+    async def test_the_next_requests_estimate_counts_toward_the_wrap_up(self):
+        self.hermes.statuses = ["running", "running", "completed"]
+
+        def spend():
+            job = self.jobs.get(JOB)
+            if job is not None:
+                job.spent_usd, job.last_estimate_usd = 1.2, 0.5     # 1.2 還不到八成，加上下一次就到了
+
+        self.hermes.on_poll = spend
+        await self.runner.run(self.spec())
+        self.assertEqual([("steer", {"input": hj.WRAP_UP_TEXT})], self.hermes.controls)
+
     async def test_a_restarted_hermes_reports_unknown_and_the_job_is_given_up(self):
         self.hermes.statuses = ["unknown"]
         with self.assertLogs(hj.logger, "WARNING"):

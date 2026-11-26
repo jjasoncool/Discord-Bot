@@ -20,6 +20,11 @@
     過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
     額度算還能聊幾則、問幾題與重置日；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
     頻道登記的 key 跟 sponsor_store 同一個
+  - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；個人額度扣掉這期已用與自己排著、
+    跑著的研究的預算，不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
+    只有下單的人、只一次、過期取消；取消只能還沒開始的；跑完照結果寫表、清掉題目、報告貼回那一串（做完的照原樣加標題，
+    沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
+    排著的照排；工作者交辦研究先跑；`/research` 的報價貼在串裡、按鈕換成結果
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -47,6 +52,8 @@ from types import SimpleNamespace  # noqa: E402
 import discord  # noqa: E402
 
 from commands import sponsor_commands as sc  # noqa: E402
+from llm.sponsor import research as rs  # noqa: E402
+from services.hermes_jobs import HermesJob, JobResult  # noqa: E402
 from llm.sponsor import thread_chat as tc  # noqa: E402
 from llm.storage import sponsor_store as ss  # noqa: E402
 from services.claude_usage import Notice  # noqa: E402
@@ -522,6 +529,7 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
                             ("fetch_thread", self._fetch), ("archive_extra_threads", self._archive)):
             self.enterContext(mock.patch.object(sc, name, value))
         self.cog = sc.SponsorCommands(bot, store=self.store)
+        self.cog.research.stop_for_thread = mock.AsyncMock()
 
     async def _fetch(self, client, tid, **kwargs):
         return self.threads.get(tid)
@@ -638,6 +646,7 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.delete(OWNER, 601)
         self.assertTrue(thread.deleted)
         self.assertIsNone(self.store.get(601))
+        self.cog.research.stop_for_thread.assert_awaited_with(601)
         self.assertFalse(ss.is_sponsor_thread(601))
 
     async def test_only_the_owner_picks_the_model(self):
@@ -708,6 +717,418 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         for cid in ("sponsor:open", "sponsor:history:3", "sponsor:quota", "sponsor:delete:601", "sponsor:confirm:601"):
             self.assertIsNotNone(re.fullmatch(sc.BUTTON_TEMPLATE, cid), cid)
         self.assertIsNotNone(re.fullmatch(sc.MODEL_TEMPLATE, "sponsor:model:601"))
+
+
+async def eventually(condition, timeout=3.0):
+    """等到 condition() 成立（工作者在執行緒裡讀表，輪幾次事件迴圈不一定夠）；逾時就照當下的結果。"""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+
+
+class FakeJobs:
+    """記憶體裡的 hermes_jobs 表：照 services.hermes_jobs 那幾條語句的意思做（語句本身在 Postgres 暫存表上另外實跑過）。"""
+
+    def __init__(self):
+        self.rows: dict[str, HermesJob] = {}
+        self.fail_update = False
+
+    def add(self, job):
+        self.rows[job.job_id] = job
+
+    def get(self, job_id):
+        return self.rows.get(job_id)
+
+    def update(self, job_id, expect=None, **fields):
+        import dataclasses
+        if self.fail_update:
+            raise rs.HermesStoreError("down")
+        row = self.rows.get(job_id)
+        if row is None or (expect is not None and row.status not in ((expect,) if isinstance(expect, str) else expect)):
+            return False
+        self.rows[job_id] = dataclasses.replace(row, **fields)
+        return True
+
+    def _order(self, job):
+        return (job.kind != "research", job.created_at, job.job_id)
+
+    def next_queued(self):
+        queued = sorted((j for j in self.rows.values() if j.status == "queued"), key=self._order)
+        return queued[0] if queued else None
+
+    def with_status(self, status):
+        return sorted((j for j in self.rows.values() if j.status == status), key=lambda j: (j.created_at, j.job_id))
+
+    def queued_before(self, job_id):
+        me = self.rows[job_id]
+        return sum(1 for j in self.rows.values() if j.status == "queued" and j.job_id != job_id
+                   and self._order(j) < self._order(me))
+
+    def expire_quotes(self, before, now):
+        stale = [j.job_id for j in self.rows.values() if j.status == "quoted" and j.created_at < before]
+        for job_id in stale:
+            self.update(job_id, status="cancelled", topic=None, finished_at=now)
+        return len(stale)
+
+    def cancel_for_thread(self, thread_id, now):
+        for job in list(self.rows.values()):
+            if job.thread_id == thread_id and job.status in ("quoted", "queued"):
+                self.update(job.job_id, status="cancelled", topic=None, finished_at=now)
+        return [j for j in self.rows.values() if j.thread_id == thread_id and j.status == "running"]
+
+
+class _Runner:
+    def __init__(self):
+        self.result = JobResult(job_id="", status="completed", output="報告內容", spent_usd=0.42,
+                                notices=[Notice(f"user:{OWNER}", 0.8, 8.0, 10.0), Notice("pool", 0.8, 80.0, 100.0)],
+                                sources=["https://a.example"], run_id="run_1")
+        self.specs, self.cleaned, self.stopped = [], [], []
+        self.error = None
+
+    async def run(self, spec, on_started=None):
+        self.specs.append(spec)
+        await on_started("run_1")
+        if self.error:
+            raise self.error
+        return self.result
+
+    async def cleanup(self, job_id, run_id=None):
+        self.cleaned.append((job_id, run_id))
+
+    async def stop(self, job_id):
+        self.stopped.append(job_id)
+        return True
+
+
+class _ResearchLedger:
+    def __init__(self):
+        self.used, self.pool, self.refs = 2.0, 30.0, {}
+
+    async def aspent(self, workspace, user_id=None):
+        return self.used if user_id else self.pool
+
+    async def aspent_by_refs(self, refs):
+        return {r: self.refs[r] for r in refs if r in self.refs}
+
+
+def _research_job(job_id, *, user=str(OTHER), status="queued", budget=2.0, created=NOW, thread=777):
+    return HermesJob(job_id=job_id, kind="research", workspace="sponsor", user_id=user, thread_id=thread, model="m",
+                     status=status, topic="別人的", budget_usd=budget, max_seconds=900, created_at=created)
+
+
+class ResearchTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
+        self.threads = ss.SponsorStore(db=FakeDb())
+        self.threads.add(ss.SponsorThread(THREAD, 9, OWNER, "claude-opus-5-5", NOW, NOW))
+        self.jobs, self.runner, self.ledger = FakeJobs(), _Runner(), _ResearchLedger()
+        self.posted = []
+        self.clock = [NOW]
+        self.switch = SimpleNamespace(sponsor_research_mode="on", claude_mode="on")
+        self.disabled, self.unreachable = False, False
+        self.enterContext(mock.patch.object(rs, "switches", SimpleNamespace(current=lambda: self.switch)))
+        from services import llm_service
+        self.enterContext(mock.patch.object(llm_service, "claude_status", lambda: {"disabled": self.disabled}))
+        self.enterContext(mock.patch.object(llm_service, "claude_unreachable", lambda: self.unreachable))
+        self.enterContext(mock.patch.object(rs.hot_files, "read_text", lambda path, label=None: "研究規則"))
+
+        async def post(thread_id, text):
+            self.posted.append((thread_id, text))
+
+        self.research = rs.Research(runner=self.runner, jobs=self.jobs, threads=self.threads, ledger=self.ledger, post=post,
+                                    now=lambda: self.clock[0])
+
+    async def queued(self, topic="題目"):
+        quote = await self.research.order(OWNER, THREAD, topic)
+        reply = await self.research.confirm(quote.job_id, OWNER)
+        self.assertTrue(reply.final, reply.text)
+        return quote.job_id
+
+    async def test_an_order_is_quoted_with_the_threads_model_and_a_budget(self):
+        quote = await self.research.order(OWNER, THREAD, "  這期的深塔怎麼打  ")
+        job = self.jobs.get(quote.job_id)
+        self.assertTrue(quote.job_id.startswith("job-"))
+        self.assertEqual(("quoted", "research", "sponsor", str(OWNER), THREAD, "claude-opus-5-5", "這期的深塔怎麼打", 2.0, 900),
+                         (job.status, job.kind, job.workspace, job.user_id, job.thread_id, job.model, job.topic,
+                          job.budget_usd, job.max_seconds))
+        for words in ("0.3～0.6 美元", "最多 $2.00", "15 分鐘", "前面還有 0 件", "30 分鐘內有效"):
+            self.assertIn(words, quote.text)
+
+    async def test_orders_are_refused_when_paused_elsewhere_or_unreachable(self):
+        self.switch.sponsor_research_mode = "off"
+        self.assertIn("暫停收單", await self.research.order(OWNER, THREAD, "題目"))
+        self.switch.sponsor_research_mode, self.switch.claude_mode = "on", "off"
+        self.assertIn("線上模型暫停中", await self.research.order(OWNER, THREAD, "題目"))
+        self.switch.claude_mode, self.disabled = "on", True
+        self.assertIn("暫時用不了", await self.research.order(OWNER, THREAD, "題目"))
+        self.disabled, self.unreachable = False, True
+        self.assertIn("連不上", await self.research.order(OWNER, THREAD, "題目"))
+        self.unreachable = False
+        self.assertIn("自己的乾爹串", await self.research.order(OTHER, THREAD, "題目"))
+        self.assertIn("自己的乾爹串", await self.research.order(OWNER, 999, "題目"))
+        self.assertEqual("題目是空的。", await self.research.order(OWNER, THREAD, "  "))
+        self.assertEqual({}, self.jobs.rows)
+
+    async def test_open_quotes_and_queued_research_are_reserved(self):
+        self.ledger.used = 6.5                                   # 剩 3.5
+        first = await self.research.order(OWNER, THREAD, "一")
+        self.assertEqual(2.0, self.jobs.get(first.job_id).budget_usd)
+        second = await self.research.order(OWNER, THREAD, "二")
+        self.assertAlmostEqual(1.5, self.jobs.get(second.job_id).budget_usd, msg="還沒確認的報價也先預留")
+        self.assertIn("不夠交辦研究", await self.research.order(OWNER, THREAD, "三"))
+        self.clock[0] = NOW + timedelta(minutes=31)
+        third = await self.research.order(OWNER, THREAD, "三")
+        self.assertEqual(2.0, self.jobs.get(third.job_id).budget_usd, "過期的報價不再預留（也清掉了）")
+        self.assertEqual(("cancelled", None), (self.jobs.get(first.job_id).status, self.jobs.get(first.job_id).topic))
+
+    async def test_a_running_jobs_spend_is_not_counted_twice(self):
+        self.jobs.add(_research_job("job-run", user=str(OWNER), status="running"))
+        self.ledger.used, self.ledger.refs["job-run"] = 8.0, 1.5    # 這期已用 8 裡有 1.5 是跑著那件花的
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        self.assertAlmostEqual(1.5, self.jobs.get(quote.job_id).budget_usd, msg="10 − 8 − (2 − 1.5)")
+
+    async def test_other_sponsors_reservations_count_only_against_the_pool(self):
+        self.jobs.add(_research_job("job-other"))
+        self.ledger.used = 7.5                                   # 自己剩 2.5
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        self.assertEqual(2.0, self.jobs.get(quote.job_id).budget_usd)
+        self.assertIn("前面還有 1 件", quote.text)
+        self.ledger.used, self.ledger.pool = 5.0, 97.0           # 自己還剩 3（扣掉自己的報價 2），總池剩 3、兩件預留共 4
+        self.assertIn("不夠交辦研究", await self.research.order(OWNER, THREAD, "題目二"), "總池也要扣掉所有人的預留")
+
+    async def test_confirming_is_for_the_orderer_once_and_before_it_expires(self):
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        self.assertEqual(rs.Reply("只有下單的人能確認。", final=False), await self.research.confirm(quote.job_id, OTHER))
+        reply = await self.research.confirm(quote.job_id, OWNER)
+        self.assertTrue(reply.final and "前面還有 0 件" in reply.text)
+        self.assertEqual("queued", self.jobs.get(quote.job_id).status)
+        self.assertTrue(self.research._wake.is_set(), "叫醒工作者")
+        self.assertIn("確認或取消過了", (await self.research.confirm(quote.job_id, OWNER)).text)
+        late = await self.research.order(OWNER, THREAD, "晚了")
+        self.clock[0] = NOW + timedelta(minutes=31)
+        self.assertIn("過期", (await self.research.confirm(late.job_id, OWNER)).text)
+        self.assertEqual(("cancelled", None), (self.jobs.get(late.job_id).status, self.jobs.get(late.job_id).topic))
+
+    async def test_confirming_rechecks_the_quota_and_keeps_the_buttons_when_paused_or_failing(self):
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        self.switch.sponsor_research_mode = "off"
+        reply = await self.research.confirm(quote.job_id, OWNER)
+        self.assertEqual(("交辦研究暫停收單中。", False), (reply.text, reply.final), "暫停時按鈕留著")
+        self.switch.sponsor_research_mode = "on"
+        self.jobs.fail_update = True
+        with self.assertLogs(rs.logger, "WARNING"):
+            self.assertFalse((await self.research.confirm(quote.job_id, OWNER)).final, "出錯時按鈕留著再按一次")
+        self.jobs.fail_update = False
+        self.ledger.used = 9.0                                   # 別的地方花掉了，剩 1
+        reply = await self.research.confirm(quote.job_id, OWNER)
+        self.assertTrue(reply.final and "最多 $1.00" in reply.text)
+        self.assertAlmostEqual(1.0, self.jobs.get(quote.job_id).budget_usd, msg="額度變少就把預算降下來")
+        self.ledger.used = 9.9
+        tight = _research_job("job-tight", user=str(OWNER), status="quoted", budget=0.6, created=NOW, thread=THREAD)
+        self.jobs.add(tight)
+        reply = await self.research.confirm("job-tight", OWNER)
+        self.assertTrue(reply.final and "額度不夠了" in reply.text)
+        self.assertEqual("cancelled", self.jobs.get("job-tight").status)
+
+    async def test_a_quote_cancelled_while_confirming_stays_cancelled(self):
+        import dataclasses
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        stale = self.jobs.get(quote.job_id)
+        await self.research.cancel(quote.job_id, OWNER)
+        real_get = self.jobs.get
+        self.jobs.get = lambda job_id: stale if job_id == quote.job_id else real_get(job_id)   # 確認讀到的是取消前的樣子
+        reply = await self.research.confirm(quote.job_id, OWNER)
+        self.assertEqual(rs.Reply("這張單已經確認或取消過了。", final=True), reply)
+        self.assertEqual("cancelled", real_get(quote.job_id).status, "比對後才改：取消過的不會又被排進去")
+
+    async def test_only_unstarted_research_can_be_cancelled(self):
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        self.assertEqual(rs.Reply("已取消，沒有扣額度。", final=True), await self.research.cancel(quote.job_id, OWNER))
+        self.assertEqual(("cancelled", None), (self.jobs.get(quote.job_id).status, self.jobs.get(quote.job_id).topic))
+        running = await self.research.order(OWNER, THREAD, "跑著的")
+        self.jobs.update(running.job_id, status="running")
+        self.assertIn("取消不了", (await self.research.cancel(running.job_id, OWNER)).text)
+        self.assertEqual("running", self.jobs.get(running.job_id).status)
+
+    async def test_a_finished_report_is_posted_as_is_with_a_title(self):
+        job_id = await self.queued("這期的深塔怎麼打\n補充說明")
+        await self.research.run_one(self.jobs.next_queued())
+        spec = self.runner.specs[0]
+        self.assertEqual((job_id, "claude-opus-5-5", "研究規則", 900), (spec.job_id, spec.model, spec.instructions, spec.max_seconds))
+        self.assertTrue(spec.input.startswith("今天是 2026-11-26") and spec.input.endswith("這期的深塔怎麼打\n補充說明"))
+        self.assertEqual(("sponsor", "research", str(OWNER), job_id),
+                         (spec.charge.workspace, spec.charge.feature, spec.charge.user_id, spec.charge.ref))
+        job = self.jobs.get(job_id)
+        self.assertEqual(("done", None, 0.42, "completed", "run_1"),
+                         (job.status, job.topic, job.spent_usd, job.result, job.run_id), "跑完清掉題目")
+        self.assertEqual([(THREAD, "**交辦研究：這期的深塔怎麼打**\n報告內容\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。"
+                                   "\n-# 來源：<https://a.example>")], self.posted)
+
+    async def test_an_unfinished_job_says_why_and_reads_the_ledger_when_cost_is_incomplete(self):
+        job_id = await self.queued()
+        self.runner.result = JobResult(job_id=job_id, status="timeout", output="Operation interrupted", spent_usd=1.1,
+                                       cost_complete=False)
+        self.ledger.refs[job_id] = 1.95
+        await self.research.run_one(self.jobs.next_queued())
+        self.assertEqual("failed", self.jobs.get(job_id).status)
+        self.assertEqual([(THREAD, "**交辦研究：題目**\n這次研究沒做完：超過時間上限，被叫停了。已花 $1.95。")], self.posted,
+                         "沒做完的 output 不當報告；花費以用量帳為準")
+
+    async def test_an_error_after_starting_is_cleaned_up_not_left_running(self):
+        job_id = await self.queued()
+        self.runner.error = RuntimeError("boom")
+        self.ledger.refs[job_id] = 0.2
+        with self.assertLogs(rs.logger, "ERROR"):
+            await self.research.run_one(self.jobs.next_queued())
+        job = self.jobs.get(job_id)
+        self.assertEqual(("failed", None, 0.2, "error"), (job.status, job.topic, job.spent_usd, job.result))
+        self.assertEqual([(job_id, "run_1")], self.runner.cleaned, "Hermes 那邊收掉")
+        self.assertIn("bot 這邊出了錯", self.posted[0][1])
+
+    async def test_a_cancelled_or_threadless_job_is_not_run(self):
+        job_id = await self.queued()
+        snapshot = self.jobs.next_queued()
+        await self.research.cancel(job_id, OWNER)
+        await self.research.run_one(snapshot)
+        self.assertEqual([], self.runner.specs, "工作者拿到的是舊的快照：比對後才改，取消的不跑")
+        orphan = await self.queued()
+        self.threads.delete(THREAD)
+        with self.assertLogs(rs.logger, "INFO"):
+            await self.research.run_one(self.jobs.next_queued())
+        self.assertEqual(("cancelled", None), (self.jobs.get(orphan).status, self.jobs.get(orphan).topic), "串刪了就不跑、不扣錢")
+        self.assertEqual([], self.runner.specs)
+
+    async def test_deleting_a_thread_cancels_its_pending_research_and_stops_the_running_one(self):
+        waiting = await self.queued()
+        self.jobs.add(_research_job("job-run", user=str(OWNER), status="running", thread=THREAD))
+        self.jobs.add(_research_job("job-elsewhere"))
+        await self.research.stop_for_thread(THREAD)
+        self.assertEqual(("cancelled", None), (self.jobs.get(waiting).status, self.jobs.get(waiting).topic))
+        self.assertEqual(["job-run"], self.runner.stopped)
+        self.assertEqual("queued", self.jobs.get("job-elsewhere").status)
+
+    async def test_a_restart_interrupts_running_research_and_keeps_the_queue(self):
+        running = await self.research.order(OWNER, THREAD, "跑著的")
+        self.jobs.update(running.job_id, status="running", run_id="run_9")
+        waiting = await self.queued("排著的")
+        self.ledger.refs[running.job_id] = 0.73
+        self.research._wake.clear()
+        await self.research.recover()
+        job = self.jobs.get(running.job_id)
+        self.assertEqual(("interrupted", None, 0.73), (job.status, job.topic, job.spent_usd))
+        self.assertEqual([(running.job_id, "run_9")], self.runner.cleaned, "Hermes 那邊收掉")
+        self.assertEqual([(THREAD, "研究中斷（bot 重新啟動），已花 $0.73。")], self.posted)
+        self.assertEqual("queued", self.jobs.get(waiting).status, "排著的照排")
+        self.assertTrue(self.research._wake.is_set())
+
+    async def test_the_worker_runs_research_first_and_waits_while_claude_is_blocked(self):
+        self.jobs.add(HermesJob(job_id="nightly-1", kind="nightly", workspace="nightly", user_id=None, thread_id=None,
+                                model="m", status="queued", topic="夜間", budget_usd=1, max_seconds=60, created_at=NOW))
+        self.clock[0] = NOW + timedelta(minutes=1)
+        job_id = await self.queued()
+        self.assertEqual(job_id, self.jobs.next_queued().job_id)
+        self.switch.claude_mode = "off"
+        worker = asyncio.get_running_loop().create_task(self.research.run_forever())
+        await asyncio.sleep(0.3)
+        self.assertEqual([], self.runner.specs, "總開關關著：排著的先不跑")
+        self.switch.claude_mode = "on"
+        self.research.kick()
+        await eventually(lambda: self.runner.specs)
+        worker.cancel()
+        self.assertEqual([job_id], [spec.job_id for spec in self.runner.specs], "夜間的不是這個工作者跑")
+
+    async def test_a_confirm_during_the_queue_read_is_not_lost(self):
+        job_id = await self.queued()
+        self.jobs.update(job_id, status="quoted")
+        real_next = self.jobs.next_queued
+        calls = []
+
+        def next_queued():
+            calls.append(1)
+            if len(calls) == 1:
+                found = real_next()                       # 讀的當下還沒有
+                self.jobs.update(job_id, status="queued")  # 讀完、回到工作者之前有人確認了
+                self.research.kick()
+                return found
+            return real_next()
+
+        self.jobs.next_queued = next_queued
+        worker = asyncio.get_running_loop().create_task(self.research.run_forever())
+        await eventually(lambda: self.runner.specs)
+        worker.cancel()
+        self.assertEqual([job_id], [spec.job_id for spec in self.runner.specs])
+
+    def test_relative_dates_are_spelled_out_for_hermes(self):
+        text = rs.dated_topic("最近和上週的卡池", NOW)
+        self.assertIn("今天是 2026-11-26", text)
+        self.assertIn("「最近」指 2026-11-12～2026-11-26。", text)
+        self.assertIn("「上週」指 2026-11-16～2026-11-22。", text)
+        self.assertTrue(text.endswith("最近和上週的卡池"))
+        self.assertNotIn("上週", rs.dated_topic("卡池", NOW))
+
+
+class ResearchCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
+        bot = SimpleNamespace(add_dynamic_items=lambda *items: None, get_cog=lambda name: None)
+        self.cog = sc.SponsorCommands(bot, store=ss.SponsorStore(db=FakeDb()))
+        self.replies = []
+
+        async def access(interaction, **kwargs):
+            return True
+
+        self.enterContext(mock.patch.object(sc, "require_access", access))
+
+    def interaction(self):
+        async def record(kind, *args, **kwargs):
+            self.replies.append((kind, args, kwargs))
+
+        return SimpleNamespace(
+            user=SimpleNamespace(id=OWNER), channel_id=THREAD,
+            channel=SimpleNamespace(send=lambda **kw: record("channel", **kw)),
+            response=SimpleNamespace(send_message=lambda *a, **kw: record("send", *a, **kw),
+                                     edit_message=lambda **kw: record("edit", **kw),
+                                     defer=lambda **kw: record("defer", **kw)),
+            followup=SimpleNamespace(send=lambda *a, **kw: record("followup", *a, **kw)))
+
+    async def test_a_quote_is_posted_in_the_thread_with_its_buttons(self):
+        job_id = "job-" + "0" * 8 + "-0000-0000-0000-" + "0" * 12
+        self.cog.research.order = mock.AsyncMock(return_value=rs.Quote(job_id=job_id, text="報價"))
+        await sc.SponsorCommands.research_cmd.callback(self.cog, self.interaction(), "題目")
+        self.assertEqual(["defer", "channel", "followup"], [r[0] for r in self.replies], "先回應再查額度；報價貼在串裡")
+        self.assertEqual([f"research:confirm:{job_id}", f"research:cancel:{job_id}"], _ids(self.replies[1][2]["view"]))
+        import re
+        self.assertIsNotNone(re.fullmatch(sc.RESEARCH_TEMPLATE, f"research:confirm:{job_id}"))
+        self.replies.clear()
+        self.cog.research.order = mock.AsyncMock(return_value="交辦研究暫停收單中。")
+        await sc.SponsorCommands.research_cmd.callback(self.cog, self.interaction(), "題目")
+        self.assertEqual(("followup", ("交辦研究暫停收單中。",), {"ephemeral": True}), self.replies[-1])
+
+    async def test_a_quote_that_cannot_be_posted_is_dropped(self):
+        job_id = "job-" + "0" * 8 + "-0000-0000-0000-" + "0" * 12
+        self.cog.research.order = mock.AsyncMock(return_value=rs.Quote(job_id=job_id, text="報價"))
+        self.cog.research.drop = mock.AsyncMock()
+        interaction = self.interaction()
+
+        async def broken(**kwargs):
+            raise discord.HTTPException(SimpleNamespace(status=403, reason="x"), "no")
+
+        interaction.channel = SimpleNamespace(send=broken)
+        with self.assertLogs(sc.logger, "WARNING"):
+            await sc.SponsorCommands.research_cmd.callback(self.cog, interaction, "題目")
+        self.cog.research.drop.assert_awaited_once_with(job_id)
+        self.assertIn("報價貼不出去", self.replies[-1][1][0])
+
+    async def test_pressing_the_quote_buttons(self):
+        self.cog.research.confirm = mock.AsyncMock(return_value=rs.Reply("已排進去，前面還有 0 件。", final=True))
+        await self.cog.press_research(self.interaction(), "confirm", "job-x")
+        kind, _args, kwargs = self.replies[0]
+        self.assertEqual("edit", kind, "有結果的那一則換成結果")
+        self.assertEqual([], _ids(kwargs["view"]), "按鈕拿掉")
+        self.cog.research.cancel = mock.AsyncMock(return_value=rs.Reply("⚠️ 這次沒取消成，請稍後再按一次。", final=False))
+        await self.cog.press_research(self.interaction(), "cancel", "job-x")
+        self.assertEqual(("send", ("⚠️ 這次沒取消成，請稍後再按一次。",), {"ephemeral": True}), self.replies[1],
+                         "沒有結果的只回按的人、按鈕留著")
 
 
 if __name__ == "__main__":

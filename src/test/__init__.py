@@ -77,6 +77,14 @@ if _TEST_RUN:
 
     _sponsor_store._default_db = _no_real_sponsor_db
 
+    # 交給 Hermes 的工作表同理
+    from services import hermes_jobs as _hermes_jobs  # noqa: E402
+
+    def _no_real_hermes_db():
+        raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的 hermes_jobs 表")
+
+    _hermes_jobs._default_db = _no_real_hermes_db
+
     # 給 search-mcp 的群友名字片段也寫到暫存檔
     from llm.persona import member_names as _member_names  # noqa: E402
 

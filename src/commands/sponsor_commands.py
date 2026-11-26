@@ -8,8 +8,10 @@
   上層：`discord_bot`（載入；乾爹串的訊息交給 `chat.handle`）、`settings.channel_registry`（綁乾爹頻道時叫 `post_panel`）。
 
 介面：
-- `SponsorCommands` cog：`chat`（`ThreadChat`）、`post_panel(channel)`（發面板、置頂隱私說明）。
-- `SponsorButton`（面板與過往對話的按鈕）、`ModelSelect`（串裡的模型選單）：DynamicItem，重啟後照樣能按。
+- `SponsorCommands` cog：`chat`（`ThreadChat`）、`research`（`Research`）、`post_panel(channel)`（發面板、置頂隱私說明）；
+  `/research 題目`：在自己的乾爹串交辦研究（回報價與確認、取消按鈕）。載入時收掉上次跑到一半的研究、開研究的工作者。
+- `SponsorButton`（面板與過往對話的按鈕）、`ModelSelect`（串裡的模型選單）、`ResearchButton`（報價上的確認、取消）：
+  DynamicItem，重啟後照樣能按。
 - `render_panel()`、`render_history(...)`、`render_confirm(...)`、`first_message(thread_id)`、`quota_text(...)`：畫面。
 - `PRIVACY_NOTE`：置頂的隱私說明。
 
@@ -19,9 +21,13 @@
 - 開串：開關 `sponsor_chat_mode` 開著、個人額度還有才開；私人討論串、關邀請、閒置後 Discord 自動封存；第一則是
   責任聲明加模型選單（預設 `SPONSOR_MODELS` 的第一個）；登記不進去就把串刪掉；開完封存多開的串。
 - 過往對話：只列自己的、最近動過的在前、一頁 `page_size` 串；每串一行（開串日期、串名、這串花了多少、連結）加「刪除」；
-  刪除要再按一次確認，刪 Discord 的串和登記那一列，花費紀錄留在用量帳。只有開串的人刪得掉。
+  刪除要再按一次確認，刪 Discord 的串和登記那一列（那串還沒開始的研究取消、跑著的叫停），花費紀錄留在用量帳。
+  只有開串的人刪得掉。
 - 額度：這期已用、上限、大約還能聊幾則或問幾題（`SponsorSettings` 的平均花費估）、哪天重置、總池還剩多少。
 - 模型選單只有開串的人能改；之後的回答照新的模型。
+- 交辦研究：`/research` 先回應（只有本人看得到）再查額度；報價貼在串裡（有按鈕，串裡的 AI 不會把它當成對話），貼不出去
+  就取消那張單。按確認或取消後，有結果的那一則換成結果、按鈕拿掉；暫停、出錯、不是下單的人只回按的人、按鈕留著。
+  報告由工作者貼回同一串（`utils.discord_content.send_model_text`，不 @ 任何人）。
 """
 from __future__ import annotations
 
@@ -31,18 +37,23 @@ from datetime import datetime
 from typing import Optional
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from commands.admin_console import screen_box, screen_view
+from llm.sponsor.research import Quote, Research
 from llm.sponsor.thread_chat import NEW_THREAD_NAME, PAUSED, ThreadChat, archive_extra_threads
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
 from services.claude_usage import SPONSOR, LedgerError, get_ledger
+from services.hermes_jobs import HermesJobs
 from sys_settings import switches
 from sys_settings.llm_settings import ClaudeSettings
 from sys_settings.paths import runtime_path
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils import panel_bump
+from utils.background_tasks import spawn, supervise
+from utils.discord_content import send_model_text
 from utils.discord_members import require_access
 from utils.discord_threads import fetch_thread
 
@@ -66,6 +77,7 @@ FIRST_MESSAGE = ("這是你的私人 AI 對話，直接在這裡講話就好。\
 
 BUTTON_TEMPLATE = r"sponsor:(?P<action>open|history|quota|delete|confirm)(?::(?P<arg>\d+))?"
 MODEL_TEMPLATE = r"sponsor:model:(?P<thread>\d+)"
+RESEARCH_TEMPLATE = r"research:(?P<action>confirm|cancel):(?P<job>job-[0-9a-f-]{36})"
 
 
 def _model_label(model: str) -> str:
@@ -180,7 +192,38 @@ class ModelSelect(discord.ui.DynamicItem[discord.ui.Select], template=MODEL_TEMP
         await cog.choose_model(interaction, self.thread_id, self.item.values[0])
 
 
-DYNAMIC_ITEMS = (SponsorButton, ModelSelect)
+class ResearchButton(discord.ui.DynamicItem[discord.ui.Button], template=RESEARCH_TEMPLATE):
+    """報價上的確認、取消：custom_id 帶工作編號；只有下單的人按得動。"""
+
+    def __init__(self, action: str, job_id: str, *, label: str,
+                 style: discord.ButtonStyle = discord.ButtonStyle.secondary):
+        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"research:{action}:{job_id}"))
+        self.action, self.job_id = action, job_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["action"], match["job"], label=item.label or "…", style=item.style)
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("SponsorCommands")
+        if cog is None or not await require_access(interaction, sponsor_only=True):
+            return
+        await cog.press_research(interaction, self.action, self.job_id)
+
+
+def render_quote(quote: Quote) -> discord.ui.LayoutView:
+    box = discord.ui.Container(accent_colour=discord.Color.magenta())
+    box.add_item(discord.ui.TextDisplay(quote.text))
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(box)
+    row = discord.ui.ActionRow()
+    row.add_item(ResearchButton("confirm", quote.job_id, label="確認交辦", style=discord.ButtonStyle.primary))
+    row.add_item(ResearchButton("cancel", quote.job_id, label="取消"))
+    view.add_item(row)
+    return view
+
+
+DYNAMIC_ITEMS = (SponsorButton, ModelSelect, ResearchButton)
 
 
 # ── cog ──────────────────────────────────────────────────────────────
@@ -213,6 +256,8 @@ class SponsorCommands(commands.Cog):
         self.store = store or SponsorStore()
         self.settings = settings
         self.chat = ThreadChat(_Engine(bot), bot, store=self.store, settings=settings)
+        self.research = Research(runner=HermesJobs(), threads=self.store, post=self._post_to_thread, settings=settings)
+        self._research_task = None
         self._bumper = panel_bump.PanelBumper(PANEL_PATH, lambda channel: channel.send(view=render_panel()),
                                               custom_ids={"sponsor:open", "sponsor:history:0", "sponsor:quota"})
         bot.add_dynamic_items(*DYNAMIC_ITEMS)
@@ -220,6 +265,58 @@ class SponsorCommands(commands.Cog):
     @staticmethod
     def _now() -> datetime:
         return datetime.now(APP_TZ)
+
+    async def cog_load(self) -> None:
+        # 上次跑到一半的研究先收掉，再開工作者（收的時候要查資料庫、叫 Hermes，丟背景做，不擋載入）
+        spawn(self._start_research(), name="交辦研究啟動")
+
+    async def _start_research(self) -> None:
+        try:
+            await self.research.recover()
+        finally:
+            # 收不掉上次的也要開工作者：不然之後確認的研究都不會跑
+            self._research_task = supervise(self.research.run_forever, name="交辦研究")
+
+    async def cog_unload(self) -> None:
+        if self._research_task is not None:
+            self._research_task.cancel()
+
+    async def _post_to_thread(self, thread_id: int, text: str) -> None:
+        thread = await fetch_thread(self.bot, thread_id)
+        if thread is None:
+            raise LookupError(f"找不到串 {thread_id}")
+        await send_model_text(thread.send, text)
+
+    @app_commands.command(name="research", description="加成伺服器乾爹專屬：交辦研究（在自己的乾爹串裡用）")
+    @app_commands.describe(topic="想查的題目，寫清楚想知道什麼")
+    async def research_cmd(self, interaction: discord.Interaction, topic: str):
+        if not await require_access(interaction, sponsor_only=True):
+            return
+        # 查額度、佇列要幾次資料庫往返：先回應，免得超過三秒互動失效
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await self.research.order(interaction.user.id, interaction.channel_id, topic)
+        if isinstance(result, str):
+            await interaction.followup.send(result, ephemeral=True)
+            return
+        try:
+            await interaction.channel.send(view=render_quote(result))     # 報價貼在串裡（有按鈕，串裡的 AI 不當成對話）
+        except discord.HTTPException as exc:
+            logger.warning("交辦研究：報價貼不出去：%s", exc)
+            await self.research.drop(result.job_id)
+            await interaction.followup.send("⚠️ 報價貼不出去，這張單取消了，請稍後再試。", ephemeral=True)
+            return
+        await interaction.followup.send("報價貼在串裡了，按「確認交辦」才開始。", ephemeral=True)
+
+    async def press_research(self, interaction: discord.Interaction, action: str, job_id: str) -> None:
+        if action == "confirm":
+            reply = await self.research.confirm(job_id, interaction.user.id)
+        else:
+            reply = await self.research.cancel(job_id, interaction.user.id)
+        if not reply.final:
+            # 暫停、出錯、不是下單的人：只回按的人，報價與按鈕留著可以再按
+            await interaction.response.send_message(reply.text, ephemeral=True)
+            return
+        await interaction.response.edit_message(view=_text_view(reply.text))
 
     async def post_panel(self, channel) -> str:
         """綁乾爹頻道時：發面板（刪掉舊的）、發置頂的隱私說明（刪掉舊的那則）。回給綁定畫面的一行。"""
@@ -339,6 +436,7 @@ class SponsorCommands(commands.Cog):
         thread = await self._own_thread(user_id, thread_id)
         if thread is None:
             return await self.history(user_id, 0, notice="找不到這串，或這串不是你開的。")
+        await self.research.stop_for_thread(thread.thread_id)      # 這串的研究：沒開始的取消、跑著的叫停
         try:
             found = await fetch_thread(self.bot, thread.thread_id, raise_errors=True)
             if found is not None:
