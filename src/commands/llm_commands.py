@@ -53,6 +53,7 @@ from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
     is_claude_model,
 )
+from sys_settings.sponsor_settings import SPONSOR_MODELS
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import persona_system, today_label
 from llm.storage.raw_message_store import pending_deleted_ids
@@ -79,11 +80,8 @@ PROMPT_LOG_PATH = Path(ASKAI_SETTINGS.prompt_log_path)
 RESPONSE_LOG_PATH = Path(ASKAI_SETTINGS.response_log_path)
 
 
-#: /askai「高階」可選的線上模型：API 的模型 id →（顯示名稱, 選項上的補充）。Discord 的選項在載入時就要定好
-PREMIUM_MODELS = {
-    "claude-sonnet-5-5": ("Sonnet 5.5", "乾爹專屬"),
-    "claude-opus-5-5": ("Opus 5.5", "乾爹專屬，花費兩倍"),
-}
+#: /askai「高階」可選的線上模型（跟乾爹串同一份）；Discord 的選項在載入時就要定好
+PREMIUM_MODELS = SPONSOR_MODELS
 PREMIUM_CHOICES = [app_commands.Choice(name=f"{label}（{extra}）", value=model)
                    for model, (label, extra) in PREMIUM_MODELS.items()]
 #: 選了高階卻改用本地模型回答時，加在回答最後的一句

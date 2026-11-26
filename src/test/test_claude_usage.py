@@ -133,6 +133,12 @@ class _Cursor:
                         and params[0] <= r["created_at"] < params[1]):
                     totals[r["user_id"]] = totals.get(r["user_id"], 0) + r["cost"]
             self.rows_out = sorted(totals.items(), key=lambda t: -t[1])[: params[2]]
+        elif sql == cu._SQL_BY_REFS:
+            totals = {}
+            for r in db.rows:
+                if r["workspace"] == cu.SPONSOR and r["status"] != cu.RELEASED and r["ref"] in params[0]:
+                    totals[r["ref"]] = totals.get(r["ref"], 0) + r["cost"]
+            self.rows_out = list(totals.items())
         elif sql == cu._SQL_WEB_TODAY:
             self.result = (sum(r["web"] for r in db.rows if r["status"] == cu.SETTLED and r["created_at"] >= params[0]),)
         else:
@@ -299,6 +305,19 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(["你這期的乾爹額度已用到 80%（$8.02／$10）。",
                           "你這期的乾爹額度用完了（$10.04／$10），下次結算日之後才能再用高階模型。"],
                          [cu.notice_line(n) for n in mine])
+
+    def test_each_threads_cost_is_summed_across_periods(self):
+        thread = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="501")
+        self.ledger.settle(self.ledger.reserve(thread, 0.05), [cu.UsagePart("m-a", output_tokens=1_000)])
+        self.clock[0] = datetime(2026, 12, 2, tzinfo=APP_TZ)
+        self.ledger.settle(self.ledger.reserve(thread, 0.05), [cu.UsagePart("m-a", output_tokens=2_000)])
+        self.ledger.reserve(cu.Charge(cu.SPONSOR, "web_fallback", user_id="111", ref="501"), 0.03)
+        self.ledger.release(self.ledger.reserve(thread, 0.5))
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "nightly", ref="501"), 0.2)
+        spent = asyncio.run(self.ledger.aspent_by_refs([501, "502"]))
+        self.assertEqual(["501"], list(spent), "沒花過的串不列；夜間同名的 ref 不算")
+        self.assertAlmostEqual(0.06, spent["501"], msg="跨期加總、預扣算進去、撤銷的不算")
+        self.assertEqual({}, self.ledger.spent_by_refs([]), "沒有串就不查")
 
     def test_web_searches_today_count_only_settled_calls_since_midnight(self):
         self.clock[0] = NOW - timedelta(days=1)

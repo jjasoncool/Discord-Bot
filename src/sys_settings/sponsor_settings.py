@@ -1,0 +1,42 @@
+"""乾爹專屬功能怎麼運作的參數：串用哪幾顆模型、一人同時開幾串、串裡帶幾則、過往對話一頁幾筆、思考強度與輸出上限。
+
+架構定位：基礎層（`sys_settings`），不依賴專案內其他模組。上層：`commands.sponsor_commands`、`commands.llm_commands`
+  （/askai 高階的選項）、`llm.sponsor.thread_chat`。下層：無。
+
+介面：
+- `SPONSOR_MODELS`：乾爹可選的 Claude 模型（API 的模型 id →（顯示名稱, 選項上的補充）），第一個是預設。
+- `SponsorSettings`：其餘參數，可用 `SPONSOR_` 開頭的環境變數覆寫。
+
+規則：
+- 額度（每人、總池）在 `ClaudeSettings`（用量帳讀），開不開在 settings/switches.json；這裡只放功能怎麼運作。
+- `SPONSOR_MODELS` 的每一顆都要在 llm_runtime_config.json 的 Claude 清單上（不在清單上的名字會被送到本地後端；測試守著）。
+- Discord 的選項在載入時就定好，改模型清單要重啟。
+"""
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: 乾爹可選的 Claude 模型：API 的模型 id →（顯示名稱, 選項上的補充）；第一個是預設
+SPONSOR_MODELS: dict[str, tuple[str, str]] = {
+    "claude-sonnet-5-5": ("Sonnet 5.5", "乾爹專屬"),
+    "claude-opus-5-5": ("Opus 5.5", "乾爹專屬，花費兩倍"),
+}
+
+
+class SponsorSettings(BaseSettings):
+    #: 一個人同時開著幾串：開新串或舊串解封後超過，就封存最久沒動的那串（照資料庫的最後活動時間算）
+    max_open_threads: int = 2
+    #: 閒置多久 Discord 自動封存（分鐘；Discord 只收 60、1440、4320、10080）
+    idle_archive_minutes: int = 1440
+    #: 串裡帶最近幾則給模型（從 Discord 讀，只留擁有者的話與 bot 的回答）
+    history_messages: int = 40
+    #: 視窗裡最多帶幾張圖（近的優先）
+    history_images: int = 3
+    #: 「我的過往對話」一頁幾串
+    page_size: int = 10
+    #: 串名＝擁有者第一句的前幾個字
+    title_chars: int = 20
+    #: 串裡的思考強度（快、便宜；/askai 高階用 medium）
+    effort: str = "low"
+    #: 輸出上限（思考也算在裡面，至少留 16K）
+    max_tokens: int = 16000
+
+    model_config = SettingsConfigDict(env_prefix="SPONSOR_", extra="ignore", frozen=True)

@@ -21,8 +21,9 @@
   - `spent(workspace, user_id=)`：本期已用多少（含還沒結算的預扣）；`period()`：本期起訖。
   - `web_searches_today()`：今天（本機時區）Claude 網搜用了幾次；重啟後補回每天的計數用。
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數（主控台）。
+  - `spent_by_refs(refs)`：乾爹工作區裡這幾個 `ref`（乾爹串的 id）各花了多少（不分期，過往對話列每串花費用）。
   - `last_used`：最近一次結算或總覽算到的各對象（`pool`、`nightly`、`user:<id>`）→（已用, 上限），狀態面板不必查資料庫。
-  - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`、`asummary`：同上，丟到這裡自己的單一執行緒跑。
+  - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`、`asummary`、`aspent_by_refs`：同上，丟到這裡自己的單一執行緒跑。
     `asettle` 另外把乾爹池、夜間新跨過的門檻通知群主（狀態面板「Claude 預算」那一項）；個人的門檻交回呼叫端轉告那位乾爹。
 - `personal_notices(notices, user_id)`、`notice_line(notice)`：挑出某位乾爹自己的門檻、給他看的一句話。
 - `get_ledger()`：bot 共用的那一本帳。
@@ -135,6 +136,8 @@ _SQL_WEB_TODAY = f"SELECT COALESCE(SUM(web_searches), 0) FROM {_USAGE} WHERE sta
 _SQL_BY_FEATURE = (f"SELECT workspace, feature, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
                    f" WHERE status <> '{RELEASED}' AND created_at >= %s AND created_at < %s"
                    " GROUP BY workspace, feature ORDER BY 3 DESC")
+_SQL_BY_REFS = (f"SELECT ref, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
+                f" WHERE workspace = '{SPONSOR}' AND status <> '{RELEASED}' AND ref = ANY(%s) GROUP BY ref")
 _SQL_TOP_USERS = (f"SELECT user_id, SUM(cost_usd) FROM {_USAGE}"
                   f" WHERE workspace = '{SPONSOR}' AND user_id IS NOT NULL AND status <> '{RELEASED}'"
                   " AND created_at >= %s AND created_at < %s GROUP BY user_id ORDER BY 2 DESC LIMIT %s")
@@ -459,6 +462,16 @@ class ClaudeLedger:
         return Summary(period_start=start, period_end=end, workspace_usd=totals, by_feature=by_feature,
                        top_users=top_users, web_searches_today=searches)
 
+    @_db_errors
+    def spent_by_refs(self, refs: Iterable[str]) -> dict[str, float]:
+        refs = [str(ref) for ref in refs]
+        if not refs:
+            return {}
+        self._ensure_table()
+        with self._cursor() as cur:
+            cur.execute(_SQL_BY_REFS, (refs,))
+            return {str(ref): float(usd) for ref, usd in cur.fetchall()}
+
     async def _run(self, fn: Callable[..., T], *args: Any) -> T:
         return await asyncio.get_running_loop().run_in_executor(_EXECUTOR, functools.partial(fn, *args))
 
@@ -472,6 +485,9 @@ class ClaudeLedger:
 
     async def arelease(self, reservation: Reservation) -> None:
         await self._run(self.release, reservation)
+
+    async def aspent_by_refs(self, refs: Iterable[str]) -> dict[str, float]:
+        return await self._run(self.spent_by_refs, list(refs))
 
     async def aspent(self, workspace: str, user_id: Optional[str] = None) -> float:
         return await self._run(self.spent, workspace, user_id)

@@ -7,7 +7,9 @@
 
 介面：
 - `SponsorThread`：一串（討論串 id、伺服器、開串的人、模型、開串時間、最後活動時間）。
-- `SponsorStore`：`add(thread)`、`delete(thread_id)`、`all_ids()`；表在第一次用到時才建。
+- `SponsorStore`：`add(thread)`、`delete(thread_id)`、`all_ids()`、`get(thread_id)`、`touch(thread_id, at)`（最後活動時間）、
+  `set_model(thread_id, model)`、`owner_threads(owner_id, limit=, offset=)`（最近動過的在前）、`owner_count(owner_id)`；
+  表在第一次用到時才建。都是同步的，呼叫端丟執行緒。
 - `load_thread_ids(store=)`：從資料庫載入乾爹串的 id 到記憶體（啟動時，丟到執行緒）；讀不到記一筆警告、回 False。
 - `remember_thread(thread_id)`／`forget_thread(thread_id)`：開串、刪串時更新記憶體裡的集合。
 - `is_sponsor_thread(channel_id, parent_id=None)`：這個頻道是不是乾爹串。
@@ -56,6 +58,13 @@ _SQL_ADD = (f"INSERT INTO {_TABLE} (thread_id, guild_id, owner_id, model, create
             " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (thread_id) DO NOTHING")
 _SQL_DELETE = f"DELETE FROM {_TABLE} WHERE thread_id = %s"
 _SQL_ALL_IDS = f"SELECT thread_id FROM {_TABLE}"
+_COLUMNS = "thread_id, guild_id, owner_id, model, created_at, last_active_at"
+_SQL_GET = f"SELECT {_COLUMNS} FROM {_TABLE} WHERE thread_id = %s"
+_SQL_TOUCH = f"UPDATE {_TABLE} SET last_active_at = %s WHERE thread_id = %s"
+_SQL_SET_MODEL = f"UPDATE {_TABLE} SET model = %s WHERE thread_id = %s"
+_SQL_OWNER = (f"SELECT {_COLUMNS} FROM {_TABLE} WHERE owner_id = %s"
+              " ORDER BY last_active_at DESC, thread_id DESC LIMIT %s OFFSET %s")
+_SQL_OWNER_COUNT = f"SELECT count(*) FROM {_TABLE} WHERE owner_id = %s"
 
 #: 沒注入資料庫時用哪個連線；測試模式換成直接丟錯（test/__init__.py），漏了替身的測試碰不到正式的表
 _default_db: Callable[[], Any] = LLMServiceSettings
@@ -129,6 +138,46 @@ class SponsorStore:
         with self._cursor() as cur:
             cur.execute(_SQL_ALL_IDS)
             return {int(row[0]) for row in cur.fetchall()}
+
+    @_db_errors
+    def get(self, thread_id: int) -> Optional[SponsorThread]:
+        self._ensure_table()
+        with self._cursor() as cur:
+            cur.execute(_SQL_GET, (int(thread_id),))
+            row = cur.fetchone()
+        return _thread(row) if row else None
+
+    @_db_errors
+    def touch(self, thread_id: int, at: datetime) -> None:
+        self._ensure_table()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_TOUCH, (at, int(thread_id)))
+
+    @_db_errors
+    def set_model(self, thread_id: int, model: str) -> None:
+        self._ensure_table()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_SET_MODEL, (model, int(thread_id)))
+
+    @_db_errors
+    def owner_threads(self, owner_id: int, *, limit: int, offset: int = 0) -> list[SponsorThread]:
+        self._ensure_table()
+        with self._cursor() as cur:
+            cur.execute(_SQL_OWNER, (int(owner_id), limit, offset))
+            return [_thread(row) for row in cur.fetchall()]
+
+    @_db_errors
+    def owner_count(self, owner_id: int) -> int:
+        self._ensure_table()
+        with self._cursor() as cur:
+            cur.execute(_SQL_OWNER_COUNT, (int(owner_id),))
+            return int(cur.fetchone()[0])
+
+
+def _thread(row) -> SponsorThread:
+    thread_id, guild_id, owner_id, model, created_at, last_active_at = row
+    return SponsorThread(thread_id=int(thread_id), guild_id=int(guild_id), owner_id=int(owner_id), model=str(model),
+                         created_at=created_at, last_active_at=last_active_at)
 
 
 def load_thread_ids(store: Optional[SponsorStore] = None) -> bool:
