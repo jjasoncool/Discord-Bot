@@ -737,11 +737,15 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - Claude 網搜備援：`searxng.service_broken`（回錯、要用的引擎全沒回應才算，查不到不算）；`llm_service.claude_web_search`（開關 `claude_web_fallback_mode` off／record／on，預設 off；每天 10 次從用量帳讀、最後一次通知群主、之後回「已通知管理員」；Sonnet 5.5 加 `web_search_20250305`、一次只搜一次）；網搜工具與 /askai 關鍵字模式收 `fallback`，本地 /askai 與插話記夜間工作區。用到備援的回答附來源（官方要求）：呼叫紀錄記 `fallback_source`、`fallback_urls`，/askai 與插話送出時在最後加一行小字「來源：<網址>」（`web.fallback_sources`、`source_note`，最多 5 個）；插話紀錄留原句。search-mcp（Hermes）那邊請 bot 代查的端點還沒做（要 compose 給 search-mcp 加 bot 網址與密鑰），做的時候 Hermes 的報告也要附來源。
 - 狀態面板兩項：「Claude API」（金鑰、停用中、上次成功與上次錯誤；重測列模型不花錢）、「Claude 預算」（讀結算時記下的乾爹池與夜間已用，不查資料庫；重測查一次總覽）。
 - /askai「高階」：選項 Sonnet 5.5／Opus 5.5。乾爹、`askai_premium_mode` 與 `claude_mode` 都開著才用 Claude（記在那位乾爹、思考中等、上限 16K），否則本地回答、最後小字一句原因；高階另一條隊與工作者，不標記前景活動（不讓插話讓位）。送 Claude 的只有發問者本人的卡：別人的卡、名字對照（別人的暱稱）、最近被刪的訊息都不帶，被 @ 的人換成「不提供」的提示。Claude 沒答（額度、斷線、開關、帳寫不進去）照收好的上下文改用本地重答、兩次都記，個人額度與總池分開講；被 Claude 擋下照它的拒絕。網搜備援記在那位乾爹。乾爹串裡 /askai（本地與高階）一律擋。用量帳結算時乾爹池、夜間跨過 8 成與用完通知群主（狀態面板「Claude 預算」），個人門檻加在回答最後。新選項要重啟後才出現（啟動時同步斜線指令）。
+- 乾爹串的底座：`sys_settings/sponsor_settings.py`（可選模型 `SPONSOR_MODELS` 與 /askai 高階共用、一人同時 2 串、閒置 24 小時、帶最近 40 則、過往對話一頁 10 串、思考 low、上限 16K）；`sponsor_store` 多了查一串、最後活動、模型、擁有者的串（新到舊、分頁）；用量帳 `spent_by_refs`（每串花費，跨期加總）。語句在 Postgres 暫存表實跑過。
+- 乾爹串一則訊息怎麼處理 `llm/sponsor/thread_chat.py`（`ThreadChat.handle`）：只回擁有者、每則現查加成（不是回「加成後才能繼續」）、跑的時候進來的併到下一輪；帶最近 40 則（bot 的提示與小字排除）、本人的人物卡、/askai 高階同一套工具（從 /askai 抽出的 `LLMCommands.askai_tools`／`tool_reply`，查詢字不進 log）；Claude 沒答由本地接手、不帶只給本地的守則（`persona_system(local_layer=False)`）；送出附本人額度門檻與網搜來源；回完記最後活動、封存多開的串（`archive_extra_threads`）。場合規則 `settings/prompts/sponsor_chat_rules.txt` 是初稿，等使用者看。開關 `sponsor_chat_mode` 預設 off。還沒接上：discord_bot 的 on_message 把乾爹串的訊息交給它、面板與開串（`commands/sponsor_commands.py`）。
+- 送 Claude 的快取：發問者資料（誰、現在幾點）切成另一塊、放在快取點後面（之前整段 system 連同它下 1 小時快取，每人每分鐘都寫一份新的、從來讀不到）。
+- 長訊息切段會處理程式碼區塊：跨切點的區塊前段補 ``` 收尾、下段用原本那一行（含語言）重開。
 
 **待做**（每段過關卡才開下一個開關；開關全部預設關）
 - [ ] 使用者：連附送額度、開兩個工作區與金鑰、填 `.env`、確認沒有自動加值與其他額度、查工作區上限的重置日；重建 discord-bot 與 search-mcp 映像（11-26 還沒建，Claude 客戶端等它）。
 - [ ] 階段 1 底座：重建映像後跑 `it_claude_api`、logging.json 加 `anthropic`（啟動檢查會找這個名字，要等映像有套件）；上線重啟後再拆尺度檔、寫 `claude.txt`（拆之前離線跑紅線題）。關卡：完整測試、紅線題、手動打一次 Claude → 開 `claude_mode`。
-- [ ] 階段 2 乾爹介面：面板、開串、過往對話、額度（取消加成的串怎麼辦等 L-Q2；/askai 高階已做）；使用者建頻道、設權限、綁定、貼置頂。關卡：群主試一輪 → 開 `sponsor_chat_mode`、`askai_premium_mode`。
+- [ ] 階段 2 乾爹介面：面板、開串、過往對話、額度、on_message 交給 `ThreadChat`（串裡回話與 /askai 高階已做；取消加成的串怎麼辦等 L-Q2）；使用者建頻道、設權限、綁定、貼置頂。關卡：群主試一輪 → 開 `sponsor_chat_mode`、`askai_premium_mode`。
 - [ ] 階段 3 搜尋：search-mcp 請 bot 代查 Claude 網搜的端點；`claude_web_fallback_mode` 先開 record 一週 → 開 `claude_web_fallback_mode`；/askai 名字檢查上線一週後看記錄改 `block`。
 - [ ] 階段 4 Hermes：`hermes_jobs`（登記 `RELAY_JOBS`、Idempotency-Key、steer／stop、結束就 DELETE session、轉告提醒門檻）、SOUL 產生、`config.yaml`、compose（使用者重建、固定 IP 與 extra_hosts、`HERMES_RELAY_KEY`）。關卡：端到端打一次 Claude → 開 `sponsor_research_mode`。
 - [ ] 階段 5 夜間資料庫：建表、白天收候選、早晚排程照跑不寫 3 晚（一晚 ≤1.6 美元）；退回清單、狀態面板、備份上線 → 開 `knowledge_mode`；重播插話看誤中、群主看過 → 開 `knowledge_inject_mode`；本地補寫最後開。
