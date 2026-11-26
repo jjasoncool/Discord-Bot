@@ -273,6 +273,26 @@ async def _on_set_shop(ctx: ChannelSetContext) -> Optional[str]:
         logger.error(f"設定商品上架論壇後發置頂上架說明失敗: {e}", exc_info=True)
         return "\n⚠️ 置頂的上架說明發送失敗，請確認 bot 在這個論壇有發文、管理貼文的權限後再綁定一次。"
 
+# ── 乾爹頻道：綁定後自動發面板與置頂的隱私說明（行為依賴 SponsorCommands cog；key 跟 sponsor_store 的 SPONSOR_CHANNEL_KEY
+#    同一個，測試對過）──
+@register_channel(
+    "乾爹頻道",
+    discord.ChannelType.text,
+    "sponsor_channel_id",
+    color=discord.Color.magenta(),
+    desc="加成伺服器乾爹專屬功能：放面板、開私人討論串的頻道（綁定後自動發面板與置頂的隱私說明）",
+)
+async def _on_set_sponsor(ctx: ChannelSetContext) -> Optional[str]:
+    cog = ctx.bot.get_cog("SponsorCommands")
+    if cog is None:
+        return "\n⚠️ 乾爹功能模組尚未載入，面板沒有發"
+    try:
+        return "\n" + await cog.post_panel(ctx.channel)
+    except Exception as e:
+        logger.error(f"設定乾爹頻道後發面板失敗: {e}", exc_info=True)
+        return "\n⚠️ 面板發送失敗，請確認 bot 在這個頻道有發訊息、釘選、建立私人討論串的權限後再綁定一次。"
+
+
 register_channel(
     "官方文章更新",
     discord.ChannelType.text,

@@ -14,6 +14,12 @@
     （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
   - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
+  - 新串叫「新的對話」，擁有者講第一句後改成那句的前 20 字；乾爹串的訊息由 `hand_to_sponsor` 交給乾爹功能（沒載入就不理）
+  - 面板（`commands/sponsor_commands.py`）：三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
+    個人額度還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
+    過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
+    額度算還能聊幾則、問幾題與重置日；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
+    頻道登記的 key 跟 sponsor_store 同一個
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -40,6 +46,7 @@ from types import SimpleNamespace  # noqa: E402
 
 import discord  # noqa: E402
 
+from commands import sponsor_commands as sc  # noqa: E402
 from llm.sponsor import thread_chat as tc  # noqa: E402
 from llm.storage import sponsor_store as ss  # noqa: E402
 from services.claude_usage import Notice  # noqa: E402
@@ -431,6 +438,276 @@ class ArchiveExtraThreadsTests(unittest.IsolatedAsyncioTestCase):
         self.fail = True
         with self.assertLogs(tc.logger, "WARNING"):
             self.assertEqual([], await tc.archive_extra_threads(None, store, OWNER, tc.SponsorSettings(), now=NOW))
+
+
+class ThreadRenameAndHandOffTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = ThreadChatTests.asyncSetUp
+    _send, _archive, channel, say = ThreadChatTests._send, ThreadChatTests._archive, ThreadChatTests.channel, ThreadChatTests.say
+
+    async def test_a_new_thread_is_named_after_the_first_words(self):
+        channel = self.channel(_msg(OWNER_M, "幫我看看這期的深塔要怎麼配隊比較好打", 5))
+        channel.name = tc.NEW_THREAD_NAME
+        renamed = []
+
+        async def edit(**kwargs):
+            renamed.append(kwargs)
+
+        channel.edit = edit
+        await self.say("幫我看看這期的深塔要怎麼配隊比較好打", channel=channel)
+        self.assertEqual([{"name": "幫我看看這期的深塔要怎麼配隊比較好打"[:20]}], renamed)
+
+    def test_the_hand_off_spawns_the_reply_only_when_the_feature_is_loaded(self):
+        spawned = []
+        chat = SimpleNamespace(handle=lambda message: ("handle", message))
+        with mock.patch.object(tc, "spawn", lambda coro, name: spawned.append((coro, name))):
+            self.assertIsNone(tc.hand_to_sponsor(SimpleNamespace(get_cog=lambda name: SimpleNamespace(chat=chat)), "訊息"))
+            tc.hand_to_sponsor(SimpleNamespace(get_cog=lambda name: None), "訊息")
+        self.assertEqual([(("handle", "訊息"), "乾爹串回話")], spawned)
+
+
+def _ids(view):
+    return [getattr(getattr(c, "item", c), "custom_id", None) for c in view.walk_children()
+            if getattr(getattr(c, "item", c), "custom_id", None)]
+
+
+class _Ledger:
+    def __init__(self):
+        self.used = {None: 30.0, str(OWNER): 2.5}
+        self.costs = {}
+        self.fail = False
+
+    async def aspent(self, workspace, user_id=None):
+        if self.fail:
+            raise sc.LedgerError("down")
+        return self.used.get(user_id, 0.0)
+
+    async def aspent_by_refs(self, refs):
+        return {ref: self.costs[ref] for ref in refs if ref in self.costs}
+
+    def period(self):
+        return datetime(2026, 11, 1, tzinfo=APP_TZ), datetime(2026, 12, 1, tzinfo=APP_TZ)
+
+
+class _Thread:
+    def __init__(self, tid, name="一串"):
+        self.id = tid
+        self.name = name
+        self.mention = f"<#{tid}>"
+        self.archived = False
+        self.sent, self.added, self.deleted = [], [], False
+        self.fail_delete = False
+
+    async def send(self, **kwargs):
+        self.sent.append(kwargs)
+
+    async def add_user(self, user):
+        self.added.append(user.id)
+
+    async def delete(self):
+        if self.fail_delete:
+            raise discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+        self.deleted = True
+
+
+class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
+        self.store = ss.SponsorStore(db=FakeDb())
+        self.ledger = _Ledger()
+        self.switch = SimpleNamespace(sponsor_chat_mode="on")
+        self.threads = {}
+        self.archived = []
+        bot = SimpleNamespace(add_dynamic_items=lambda *items: None, get_cog=lambda name: None)
+        for name, value in (("get_ledger", lambda: self.ledger), ("switches", SimpleNamespace(current=lambda: self.switch)),
+                            ("fetch_thread", self._fetch), ("archive_extra_threads", self._archive)):
+            self.enterContext(mock.patch.object(sc, name, value))
+        self.cog = sc.SponsorCommands(bot, store=self.store)
+
+    async def _fetch(self, client, tid, **kwargs):
+        return self.threads.get(tid)
+
+    async def _archive(self, client, store, owner_id, settings, *, now):
+        self.archived.append(owner_id)
+
+    def _interaction(self, *, user_id=OWNER, ephemeral=False):
+        made = []
+
+        async def create_thread(**kwargs):
+            thread = _Thread(9000 + len(made))
+            made.append((kwargs, thread))
+            self.threads[thread.id] = thread
+            return thread
+
+        calls = []
+
+        async def record(name, *args, **kwargs):
+            calls.append((name, args, kwargs))
+
+        response = SimpleNamespace(defer=lambda **kw: record("defer", **kw),
+                                   send_message=lambda *a, **kw: record("send_message", *a, **kw))
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=user_id), guild=SimpleNamespace(id=9), channel=SimpleNamespace(create_thread=create_thread),
+            message=SimpleNamespace(flags=SimpleNamespace(ephemeral=ephemeral)), response=response,
+            followup=SimpleNamespace(send=lambda **kw: record("followup", **kw)),
+            edit_original_response=lambda **kw: record("edit", **kw))
+        return interaction, made, calls
+
+    def test_the_panel_has_three_buttons_and_the_disclaimer(self):
+        view = sc.render_panel()
+        self.assertEqual(["sponsor:open", "sponsor:history:0", "sponsor:quota"], _ids(view))
+        self.assertIn("管理員看得到私人討論串",
+                      "\n".join(i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)))
+
+    def test_the_first_message_offers_the_models_with_the_default_first(self):
+        view = sc.first_message(777)
+        select = next(c.item for c in view.walk_children() if getattr(getattr(c, "item", None), "custom_id", "") == "sponsor:model:777")
+        self.assertEqual(list(sc.SPONSOR_MODELS), [o.value for o in select.options])
+        self.assertTrue(select.options[0].default)
+
+    async def test_opening_a_thread(self):
+        interaction, made, _calls = self._interaction()
+        text = await self.cog.open_thread(interaction)
+        (kwargs, thread), = made
+        self.assertEqual((discord.ChannelType.private_thread, False, 1440, tc.NEW_THREAD_NAME),
+                         (kwargs["type"], kwargs["invitable"], kwargs["auto_archive_duration"], kwargs["name"]))
+        self.assertEqual([OWNER], thread.added)
+        self.assertEqual((OWNER, sc.DEFAULT_MODEL), (self.store.get(thread.id).owner_id, self.store.get(thread.id).model))
+        self.assertTrue(ss.is_sponsor_thread(thread.id))
+        self.assertIn("sponsor:model:", "".join(_ids(thread.sent[0]["view"])), "第一則是責任聲明與模型選單")
+        self.assertEqual([OWNER], self.archived)
+        self.assertEqual(f"開好了：<#{thread.id}>", text)
+
+    async def test_no_thread_while_paused_or_out_of_quota_and_none_left_behind_when_not_recorded(self):
+        interaction, made, _ = self._interaction()
+        self.switch.sponsor_chat_mode = "off"
+        self.assertEqual(tc.PAUSED, await self.cog.open_thread(interaction))
+        self.switch.sponsor_chat_mode = "on"
+        self.ledger.used[str(OWNER)] = 10.0
+        self.assertIn("12/01 重置", await self.cog.open_thread(interaction))
+        self.assertEqual([], made)
+        self.ledger.used[str(OWNER)] = 0.0
+        self.store._db.fail = True
+        with self.assertLogs(sc.logger, "ERROR"):
+            self.assertIn("沒開成", await self.cog.open_thread(interaction))
+        self.assertTrue(made[0][1].deleted, "登記不進去就把串刪掉")
+
+    async def test_quota_counts_what_is_left(self):
+        text = await self.cog.quota(OWNER)
+        self.assertIn("你用了 $2.50／$10", text)
+        self.assertIn("大約還能聊 375 則，或問 75 題 /askai 高階", text)
+        self.assertIn("12/01 重置。乾爹總池還剩 $70.00", text)
+        self.ledger.fail = True
+        with self.assertLogs(sc.logger, "WARNING"):
+            self.assertIn("查不到", await self.cog.quota(OWNER))
+
+    async def test_history_pages_through_ones_own_threads(self):
+        for i in range(12):
+            self.store.add(ss.SponsorThread(600 + i, 9, OWNER, "claude-sonnet-5-5", NOW, NOW))
+            self.store.touch(600 + i, NOW + timedelta(minutes=i))
+            self.threads[600 + i] = _Thread(600 + i, name=f"第{i}串")
+        self.store.add(ss.SponsorThread(700, 9, OTHER, "claude-sonnet-5-5", NOW, NOW))
+        self.ledger.costs = {"611": 0.42}
+        first = await self.cog.history(OWNER, 0)
+        text = "\n".join(i.content for i in first.walk_children() if isinstance(i, discord.ui.TextDisplay))
+        self.assertIn("第11串 · $0.42 · <#611>", text, "最近動過的在前、每串花費與連結")
+        self.assertNotIn("<#700>", text, "只列自己的")
+        self.assertEqual(10, sum(1 for cid in _ids(first) if cid.startswith("sponsor:delete:")))
+        self.assertIn("第 1／2 頁，共 12 串", text)
+        second = await self.cog.history(OWNER, 1)
+        self.assertEqual(2, sum(1 for cid in _ids(second) if cid.startswith("sponsor:delete:")))
+        buttons = {c.item.label: c.item.disabled for c in second.walk_children() if hasattr(c, "item")
+                   and getattr(c.item, "label", None) in ("上一頁", "下一頁")}
+        self.assertEqual({"上一頁": False, "下一頁": True}, buttons)
+        beyond = await self.cog.history(OWNER, 5)
+        self.assertIn("第 2／2 頁", "\n".join(i.content for i in beyond.walk_children() if isinstance(i, discord.ui.TextDisplay)),
+                      "頁碼超過（刪了幾串後按下一頁）就停在最後一頁")
+
+    async def test_deleting_needs_a_confirm_and_only_the_owner_can(self):
+        self.store.add(ss.SponsorThread(601, 9, OWNER, "claude-sonnet-5-5", NOW, NOW))
+        thread = self.threads[601] = _Thread(601, name="舊對話")
+        confirm = await self.cog.ask_delete(OWNER, 601)
+        self.assertIn("sponsor:confirm:601", _ids(confirm))
+        refused = await self.cog.delete(OTHER, 601)
+        self.assertIn("不是你開的", "\n".join(i.content for i in refused.walk_children() if isinstance(i, discord.ui.TextDisplay)))
+        self.assertIsNotNone(self.store.get(601))
+        thread.fail_delete = True
+        with self.assertLogs(sc.logger, "WARNING"):
+            await self.cog.delete(OWNER, 601)
+        self.assertIsNotNone(self.store.get(601), "Discord 沒刪成就不刪登記")
+        thread.fail_delete = False
+        await self.cog.delete(OWNER, 601)
+        self.assertTrue(thread.deleted)
+        self.assertIsNone(self.store.get(601))
+        self.assertFalse(ss.is_sponsor_thread(601))
+
+    async def test_only_the_owner_picks_the_model(self):
+        self.store.add(ss.SponsorThread(601, 9, OWNER, "claude-sonnet-5-5", NOW, NOW))
+        interaction, _made, calls = self._interaction(user_id=OTHER)
+        await self.cog.choose_model(interaction, 601, "claude-opus-5-5")
+        self.assertEqual("claude-sonnet-5-5", self.store.get(601).model)
+        interaction, _made, calls = self._interaction()
+        await self.cog.choose_model(interaction, 601, "claude-opus-5-5")
+        self.assertEqual("claude-opus-5-5", self.store.get(601).model)
+        self.assertEqual(("之後用 Opus 5.5 回答。",), calls[0][1])
+
+    async def test_panel_buttons_reply_anew_and_history_buttons_edit_in_place(self):
+        interaction, _made, calls = self._interaction(ephemeral=False)
+        await self.cog.press(interaction, "quota", None)
+        self.assertEqual(["defer", "followup"], [c[0] for c in calls])
+        self.assertEqual({"ephemeral": True, "thinking": True}, calls[0][2])
+        interaction, _made, calls = self._interaction(ephemeral=True)
+        await self.cog.press(interaction, "history", 0)
+        self.assertEqual(["defer", "edit"], [c[0] for c in calls])
+        self.assertEqual({}, calls[0][2], "改原本那一則：不另開「思考中」")
+
+    async def test_binding_the_channel_posts_the_panel_and_pins_the_privacy_note(self):
+        posted, notes = [], []
+
+        class Note:
+            def __init__(self, nid, fail_pin=False):
+                self.id, self.fail_pin, self.pinned, self.deleted = nid, fail_pin, False, False
+
+            async def pin(self):
+                if self.fail_pin:
+                    raise discord.HTTPException(SimpleNamespace(status=403, reason="x"), "no")
+                self.pinned = True
+
+            async def delete(self):
+                self.deleted = True
+
+        async def bump(channel):
+            posted.append(channel)
+
+        async def send(content):
+            notes.append(Note(800 + len(notes), fail_pin=len(notes) == 1))
+            return notes[-1]
+
+        async def fetch_message(mid):
+            return next(n for n in notes if n.id == mid)
+
+        runtime = {}
+        channel = SimpleNamespace(send=send, fetch_message=fetch_message)
+        self.cog._bumper = SimpleNamespace(bump=bump)
+        with mock.patch.object(sc.panel_bump, "load_runtime", lambda path: dict(runtime)), \
+                mock.patch.object(sc.panel_bump, "update_runtime", lambda path, **kw: runtime.update(kw)):
+            self.assertEqual("已發面板與置頂的隱私說明。", await self.cog.post_panel(channel))
+            with self.assertLogs(sc.logger, "WARNING"):
+                self.assertIn("置頂失敗", await self.cog.post_panel(channel))
+        self.assertEqual([channel, channel], posted)
+        self.assertTrue(notes[0].pinned and notes[0].deleted, "再綁一次就刪掉舊的那則")
+        self.assertEqual(801, runtime["privacy_message_id"])
+
+    def test_the_channel_registry_uses_the_stores_key(self):
+        from settings import channel_registry
+        found = [s for s in channel_registry._REGISTRY if s.config_key == ss.SPONSOR_CHANNEL_KEY]
+        self.assertEqual(1, len(found))
+        self.assertIsNotNone(found[0].on_set, "綁定後要發面板")
+
+    def test_custom_ids_round_trip_through_the_templates(self):
+        import re
+        for cid in ("sponsor:open", "sponsor:history:3", "sponsor:quota", "sponsor:delete:601", "sponsor:confirm:601"):
+            self.assertIsNotNone(re.fullmatch(sc.BUTTON_TEMPLATE, cid), cid)
+        self.assertIsNotNone(re.fullmatch(sc.MODEL_TEMPLATE, "sponsor:model:601"))
 
 
 if __name__ == "__main__":

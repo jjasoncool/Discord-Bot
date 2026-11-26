@@ -10,10 +10,13 @@
 
 介面：
 - `ThreadChat(engine, client, store=, settings=, now=)`：`handle(message)` 處理乾爹串裡的一則訊息。
+- `hand_to_sponsor(bot, message)`：訊息事件的入口碰到乾爹串時用（`return hand_to_sponsor(...)`）：交給乾爹功能在背景回話，
+  入口本身不存、不外送（守衛只放行這個名字）。
 - `split_history(messages, *, owner_id, bot_id, tz)`：讀到的訊息（舊到新）→（給模型的聊天行, 還沒回的那幾則）。
 - `archive_extra_threads(client, store, owner_id, settings, *, now)`：擁有者開著的串超過上限，封存最久沒動的那幾串。
 - `local_reason(result)`：Claude 沒答、要改用本地時的原因（/askai 高階共用）；被擋下或有答回 None。
-- `NOT_BOOSTING`、`PAUSED`：沒在加成、功能暫停時的回話。
+- `NOT_BOOSTING`、`PAUSED`：沒在加成、功能暫停時的回話；`NEW_THREAD_NAME`：新串的名字（擁有者講第一句後改成那句的
+  前 `title_chars` 個字）。
 
 規則：
 - 只回開串的人；bot 自己與別人的話不處理。每則現查是不是乾爹，不是就回一句「加成後才能繼續」（串留著可回看）。
@@ -62,6 +65,7 @@ from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
 from utils.discord_content import send_model_text
 from utils.discord_members import is_sponsor
+from utils.background_tasks import spawn
 from utils.discord_threads import fetch_thread
 
 logger = logging.getLogger(__name__)
@@ -70,6 +74,8 @@ logger = logging.getLogger(__name__)
 NOT_BOOSTING = "加成後才能繼續。"
 #: 開關 sponsor_chat_mode 關著時的回話
 PAUSED = "AI 對話暫停中，晚點再來。"
+#: 新串的名字：擁有者講第一句後改成那句的前幾個字（串名就是第一句，不另存）
+NEW_THREAD_NAME = "新的對話"
 #: 乾爹串的場合規則
 SPONSOR_RULES_PATH = PROMPTS_DIR / "sponsor_chat_rules.txt"
 _ASKAI = AskAICommandSettings()
@@ -176,6 +182,13 @@ async def archive_extra_threads(client, store: SponsorStore, owner_id: int, sett
     return archived
 
 
+def hand_to_sponsor(bot, message) -> None:
+    """乾爹串的訊息交給乾爹功能（`SponsorCommands.chat`）在背景回話；功能沒載入就不處理。"""
+    sponsor = bot.get_cog("SponsorCommands")
+    if sponsor is not None:
+        spawn(sponsor.chat.handle(message), name="乾爹串回話")
+
+
 @dataclass
 class _Turn:
     """一串正在跑的那一輪：跑的時候又有新訊息就記一筆，跑完再跑一輪。"""
@@ -264,6 +277,12 @@ class ThreadChat:
         logger.info("乾爹串回答 trace=%s thread=%s model=%s error=%s usd=%s", trace, thread.thread_id,
                     thread.model if claude is not None else "local", result.error_kind,
                     f"{claude.spent_usd:.4f}" if claude is not None else "-")
+        if getattr(channel, "name", None) == NEW_THREAD_NAME:
+            title = _owner_text(pending[0]).splitlines()[0][: self.settings.title_chars] or NEW_THREAD_NAME
+            try:
+                await channel.edit(name=title)
+            except discord.HTTPException as exc:   # 邊界：改名失敗不影響回答
+                logger.warning("乾爹串：改名失敗 thread=%s：%s", thread.thread_id, exc)
         try:
             await asyncio.to_thread(self.store.touch, thread.thread_id, now)
         except SponsorStoreError as exc:

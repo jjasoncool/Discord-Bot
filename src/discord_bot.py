@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from utils.logger_config import configure_logging  # import 即套用 settings/logging.json
 from sys_settings.paths import LOGS_DIR
 from utils.utils import CONFIG_FILE, safe_send_interaction_message
+from llm.sponsor.thread_chat import hand_to_sponsor
 from llm.storage.sponsor_store import is_sponsor_thread
 from services.relay.telegram_relay_service import (
     DiscordMessagePublisher,
@@ -61,6 +62,7 @@ COMMAND_MODULES = [
     'commands.periodic_reminder_commands',
     'commands.rollcall_commands',
     'commands.shop_commands',
+    'commands.sponsor_commands',
     'commands.telegram_quarantine_commands',
     'commands.trade_commands',
     'commands.test_commands',
@@ -385,13 +387,13 @@ async def on_message(message):
         return
 
     # 私訊不是聊天：不存記憶、不插話、不算 echo（私訊頻道也沒有名稱，下面記 log 那行會出錯）。
-    # 私訊裡的文字現在不回：管理主控台只由 /server_manager 叫出來，私訊的對話留給之後的 AI 私聊規劃
+    # 私訊裡的文字不回：管理主控台只由 /server_manager 叫出來；AI 私聊第一期在乾爹串（llm.sponsor），不在私訊
     if message.guild is None:
         return
 
-    # 乾爹串的內容不存、不外送、不轉貼、不插話
+    # 乾爹串的內容不存、不外送、不轉貼、不插話：只交給乾爹功能回話
     if is_sponsor_thread(message.channel.id, getattr(message.channel, "parent_id", None)):
-        return
+        return hand_to_sponsor(bot, message)
 
     # X 影片、bilibili 影片貼出能播的版本（背景跑：要查類型、預檢、等預覽，不能卡住這則後面的處理）。
     # 沒有可轉的連結時只付一次 regex 成本、不連網。

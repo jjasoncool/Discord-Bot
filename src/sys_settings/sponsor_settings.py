@@ -38,5 +38,8 @@ class SponsorSettings(BaseSettings):
     effort: str = "low"
     #: 輸出上限（思考也算在裡面，至少留 16K）
     max_tokens: int = 16000
+    #: 「還能聊幾則、問幾題」用的平均花費（美元）：10 美元約 300～1,000 則聊天、90～100 題 /askai 高階
+    chat_usd_estimate: float = 0.02
+    askai_usd_estimate: float = 0.1
 
     model_config = SettingsConfigDict(env_prefix="SPONSOR_", extra="ignore", frozen=True)

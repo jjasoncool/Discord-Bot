@@ -2080,7 +2080,8 @@ def _is_event_handler(node: ast.AST) -> bool:
 
 def _asks_sponsor_first(node: ast.AST) -> bool:
     """函式一開頭就問：前面只能有說明字串與「條件成立就 return」的 if；第一個不是這兩種的敘述之前，
-    要有一個條件裡叫了 `is_sponsor_thread`、成立就 return 的 if。"""
+    要有一個條件裡叫了 `is_sponsor_thread`、成立就 return 的 if。那個 return 只能是空的，或交給乾爹功能
+    （`return hand_to_sponsor(...)`），不能順手做別的事。"""
     for stmt in node.body:
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
             continue
@@ -2089,7 +2090,9 @@ def _asks_sponsor_first(node: ast.AST) -> bool:
             return False
         if any(isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None)) == "is_sponsor_thread"
                for n in ast.walk(stmt.test)):
-            return True
+            value = stmt.body[0].value
+            return value is None or (isinstance(value, ast.Call)
+                                     and getattr(value.func, "id", getattr(value.func, "attr", None)) == "hand_to_sponsor")
     return False
 
 
@@ -2162,6 +2165,20 @@ class SponsorThreadEntryGuardTests(unittest.TestCase):
                     return
             """)
         self.assertTrue(_asks_sponsor_first(combined))
+        handed = first("""
+            @bot.event
+            async def on_message(message):
+                if is_sponsor_thread(message.channel.id):
+                    return hand_to_sponsor(bot, message)
+            """)
+        self.assertTrue(_asks_sponsor_first(handed), "交給乾爹功能回話可以")
+        sneaky = first("""
+            @bot.event
+            async def on_message(message):
+                if is_sponsor_thread(message.channel.id):
+                    return store(message)
+            """)
+        self.assertFalse(_asks_sponsor_first(sneaky), "return 裡順手存訊息不算")
         self.assertFalse(_is_event_handler(ast.parse("async def on_message(m): pass").body[0]), "沒裝飾的不是入口")
 
 
