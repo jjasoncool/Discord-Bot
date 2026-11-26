@@ -13,6 +13,11 @@
     最後一塊下 5 分鐘的；官方換手預設開（beta 與 fallbacks）；不改呼叫端交進來的東西；金鑰明確給、同一個工作區只建
     一次客戶端；沒金鑰丟 no_key；套件丟的錯換成 ClaudeCallError
   - 套件沒裝時 warm_import 回 False，模組本身照樣 import 得起來
+  - `llm_service` 的 Claude 路徑：不拿 GPU 閘門；沒包在 claude_call 裡、總開關關著、帳停用中都不送；系統提示詞混進
+    只給本地模型的守則就擋下、通知群主、不預扣；先預扣（估計大於 0）再送、照實際跑的模型結算，提醒門檻與花費收進
+    ClaudeCall；思考深淺、輸出上限、工具與 tool_choice 照交進來的送；回應帶原本的區塊、停止原因換成 OpenAI 的寫法；
+    額度不夠回 claude_quota、不送；API 失敗撤銷預扣、該通知的通知、回 claude_unavailable；拒答照樣結算再回 claude_refusal；
+    帳寫不進去停用 Claude 到重啟、通知群主
 
 anthropic 套件換成假的（形狀照套件：`beta.messages.stream(...)` 的 async context manager、`get_final_message()`、
 `to_dict()`），不碰網路。
@@ -270,6 +275,155 @@ class WarmImportTests(unittest.TestCase):
             self.assertFalse(ac.warm_import())
         with mock.patch.object(ac.importlib, "import_module", return_value=object()):
             self.assertTrue(ac.warm_import())
+
+
+class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
+    """`LLMService._chat_completion_checked` 碰到 Claude 的模型時走的那條路（客戶端、帳、設定都換成假的）。"""
+
+    async def asyncSetUp(self):
+        from types import SimpleNamespace
+
+        from services import claude_usage as cu
+        from services import llm_service as ls
+        from sys_settings.llm_settings import ClaudeModelPrice
+
+        self.ls, self.cu = ls, cu
+        self.svc = ls.LLMService.__new__(ls.LLMService)
+        self.prices = {"claude-x": ClaudeModelPrice(input=2, output=10, cache_read=0.1, cache_write_5m=2.5, cache_write_1h=4)}
+        self.switch = SimpleNamespace(claude_mode="on")
+        self.alerts, self.created = [], []
+        self.reply = ac.ClaudeReply(text="好", tool_calls=[], blocks=[{"type": "text", "text": "好"}],
+                                    stop_reason="end_turn", model="claude-x",
+                                    usage={"input_tokens": 1000, "output_tokens": 200})
+        self.error = None
+        self.local_text = ""
+        test = self
+
+        class FakeClient:
+            async def create(self, **kwargs):
+                test.created.append(kwargs)
+                if test.error:
+                    raise test.error
+                return test.reply
+
+        class FakeLedger:
+            def __init__(self):
+                self.reserved, self.settled, self.released = [], [], []
+                self.reserve_error = self.settle_error = None
+
+            async def areserve(self, charge, estimate):
+                if self.reserve_error:
+                    raise self.reserve_error
+                self.reserved.append((charge, estimate))
+                return "R1"
+
+            async def asettle(self, reservation, parts):
+                if self.settle_error:
+                    raise self.settle_error
+                self.settled.append(parts)
+                return cu.Settled(cost_usd=cu.cost_usd(parts, test.prices), notices=[cu.Notice("user:7", 0.8, 8.0, 10.0)])
+
+            async def arelease(self, reservation):
+                self.released.append(reservation)
+
+        self.ledger = FakeLedger()
+        for name, value in (("is_claude_model", lambda model: model == "claude-x"),
+                            ("_get_claude_client", lambda: FakeClient()),
+                            ("get_ledger", lambda: self.ledger),
+                            ("local_guardrails_text", lambda: self.local_text),
+                            ("load_llm_runtime_config", lambda path: SimpleNamespace(claude=SimpleNamespace(models=self.prices))),
+                            ("_claude_disabled", False),
+                            ("stream_exclusive", mock.Mock(side_effect=AssertionError("Claude 不拿 GPU 閘門")))):
+            patcher = mock.patch.object(ls, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for patcher in (mock.patch.object(ls.switches, "current", lambda: self.switch),
+                        mock.patch.object(ls.owner_alerts, "emit", lambda *args, **kwargs: self.alerts.append(args))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.charge = cu.Charge(cu.SPONSOR, "askai_premium", user_id="7")
+        self.messages = [{"role": "system", "content": "人設"}, {"role": "user", "content": "最新版本？"}]
+
+    async def send(self, *, call=True, extra=None, effort="low"):
+        extra_body = {"max_tokens": 20000, **(extra or {})}
+
+        async def run():
+            return await self.svc._chat_completion_checked(model="claude-x", messages=self.messages, temperature=0.8,
+                                                           top_p=0.9, timeout=60, extra_body=extra_body, trace_label="ask-1")
+
+        if not call:
+            return await run()
+        self.call = self.ls.ClaudeCall(charge=self.charge, effort=effort)
+        with self.ls.claude_call(self.call):
+            return await run()
+
+    async def kind_of(self, **kwargs):
+        with self.assertRaises(self.ls.ClaudeUnavailable) as ctx:
+            await self.send(**kwargs)
+        return ctx.exception.kind
+
+    async def test_a_reply_is_reserved_sent_settled_and_shaped_like_a_local_one(self):
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}]
+        choice, completion = await self.send(extra={"tools": tools, "tool_choice": {"type": "none"}})
+        self.assertEqual(choice["message"]["content"], "好")
+        self.assertEqual(choice["message"][ac.CLAUDE_BLOCKS_KEY], [{"type": "text", "text": "好"}])
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(completion["usage"], {"prompt_tokens": 1000, "completion_tokens": 200})
+        charge, estimate = self.ledger.reserved[0]
+        self.assertIs(charge, self.charge)
+        self.assertGreater(estimate, 0.2, "輸出上限 20000 照輸出單價算進估計")
+        sent = self.created[0]
+        self.assertEqual((sent["workspace"], sent["effort"], sent["max_tokens"]), ("sponsor", "low", 20000))
+        self.assertEqual(sent["tools"], [{"name": "search", "description": "", "input_schema": {"type": "object"}}])
+        self.assertEqual(sent["tool_choice"], {"type": "none"})
+        self.assertEqual(sent["system"], [{"type": "text", "text": "人設"}])
+        self.assertAlmostEqual(self.call.spent_usd, 0.002 + 0.002)
+        self.assertEqual([n.scope for n in self.call.notices], ["user:7"])
+
+    async def test_nothing_is_sent_without_a_charge_with_the_switch_off_or_while_disabled(self):
+        self.assertEqual(await self.kind_of(call=False), "claude_unbilled")
+        self.switch.claude_mode = "off"
+        self.assertEqual(await self.kind_of(), "claude_off")
+        self.switch.claude_mode = "on"
+        with mock.patch.object(self.ls, "_claude_disabled", True):
+            self.assertEqual(await self.kind_of(), "claude_ledger")
+        self.assertEqual((self.created, self.ledger.reserved), ([], []))
+
+    async def test_local_only_guardrails_in_the_system_prompt_stop_the_request(self):
+        self.local_text = "只給本地的那段"
+        self.messages[0]["content"] = "人設\n\n只給本地的那段"
+        self.assertEqual(await self.kind_of(), "claude_guardrail")
+        self.assertEqual([a[0] for a in self.alerts], ["claude_guardrail"])
+        self.assertEqual((self.created, self.ledger.reserved), ([], []), "不預扣、不送")
+
+    async def test_quota_and_api_errors(self):
+        self.ledger.reserve_error = self.cu.QuotaExceeded("user", 10.0, 9.99, 0.2)
+        self.assertEqual(await self.kind_of(), "claude_quota")
+        self.assertEqual(self.created, [])
+        self.ledger.reserve_error = None
+        self.error = ac.ClaudeCallError("credit", "Your credit balance is too low", status=400)
+        with self.assertLogs(self.ls.logger, "WARNING"):
+            with self.assertRaises(self.ls.ClaudeUnavailable) as ctx:
+                await self.send()
+        self.assertEqual((ctx.exception.kind, ctx.exception.detail), ("claude_unavailable", "credit"))
+        self.assertEqual(self.ledger.released, ["R1"])
+        self.assertEqual([a[:2] for a in self.alerts], [("claude_api", "credit")])
+
+    async def test_a_refusal_is_still_billed_then_reported(self):
+        self.reply = ac.ClaudeReply(text="", tool_calls=[], blocks=[], stop_reason="refusal", model="claude-x",
+                                    usage={"input_tokens": 500, "output_tokens": 0}, refusal_category="general_harms")
+        with self.assertRaises(self.ls.ClaudeUnavailable) as ctx:
+            await self.send()
+        self.assertEqual((ctx.exception.kind, ctx.exception.detail), ("claude_refusal", "general_harms"))
+        self.assertEqual(len(self.ledger.settled), 1)
+
+    async def test_a_ledger_that_cannot_be_written_disables_claude(self):
+        self.ledger.settle_error = self.cu.LedgerError("down")
+        choice, _ = await self.send()
+        self.assertEqual(choice["message"]["content"], "好", "錢已經花了，這次的回答照給")
+        self.assertTrue(self.ls._claude_disabled)
+        self.assertEqual([a[0] for a in self.alerts], ["claude_ledger"])
+        self.assertEqual(await self.kind_of(), "claude_ledger")
 
 
 if __name__ == "__main__":

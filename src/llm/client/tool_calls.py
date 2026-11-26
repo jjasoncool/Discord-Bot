@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional, Protocol
 
+from llm.client.anthropic_client import CLAUDE_BLOCKS_KEY
+
 
 class ToolRunner(Protocol):
     """給模型用的一組工具：宣告（OpenAI 格式）、怎麼用的規則（接在系統提示詞後面，可以是空字串）、執行。
@@ -74,9 +76,14 @@ class ToolArgumentError(ValueError):
     """模型給的參數不是 JSON object。訊息是寫給模型看的，呼叫端照原文放進 `{"error": ...}` 回給它修正。"""
 
 
-def assistant_message(content: str, tool_calls: list[dict[str, Any]]) -> dict[str, object]:
-    """模型這一步要呼叫工具：原樣放回 messages，下一輪它才看得到自己要了什麼。"""
-    return {"role": "assistant", "content": content, "tool_calls": tool_calls}
+def assistant_message(content: str, tool_calls: list[dict[str, Any]],
+                      replay: Optional[list[dict[str, Any]]] = None) -> dict[str, object]:
+    """模型這一步要呼叫工具：原樣放回 messages，下一輪它才看得到自己要了什麼。`replay` 是 Claude 原本回的區塊
+    （思考含簽章）：帶著它，下一輪原封送回（少了或改了會被拒，模型也要每輪重想）。"""
+    message: dict[str, object] = {"role": "assistant", "content": content, "tool_calls": tool_calls}
+    if replay is not None:
+        message[CLAUDE_BLOCKS_KEY] = replay
+    return message
 
 
 def call_name_and_arguments(call: dict[str, Any]) -> tuple[str, Any]:

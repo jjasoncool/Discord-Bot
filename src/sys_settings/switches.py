@@ -61,6 +61,8 @@ class Switches(BaseModel):
     #: /askai 的聊天紀錄搜尋工具（llm.retrievers.chat_search）：on＝模型問到「誰說過／誰常說／之前有人提過」時自己決定查
     #: 發問者看得到的頻道、所有時間的聊天紀錄（字面計數或語意），結果標頻道、名字、時間；off＝不給這個工具（只看頻道最近 100 則）
     askai_chat_search_mode: Literal["off", "on"] = "off"
+    #: Claude（線上模型）總開關：off＝所有送 Claude 的請求在送出前擋下（`claude_off`），各功能退回本地模型；on＝照各功能的開關
+    claude_mode: Literal["off", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖

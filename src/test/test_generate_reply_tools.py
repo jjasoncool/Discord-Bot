@@ -19,6 +19,9 @@
   - 沒給工具、或工具清單是空的：跟原本一樣一問一答
   - 模型呼叫失敗：一樣回友善錯誤訊息（和沒有工具的路徑共用）
   - askai_prompt.txt 記到的內容包含工具呼叫與結果
+  - Claude 的模型：工具輪把 Claude 原本的區塊（思考含簽章）原封放回下一輪；查滿輪數還想查時，最後那次照帶同一份
+    工具、改 tool_choice none，不改用不帶工具的呼叫；第一次呼叫失敗、想太久、答案被切都不重答（一題只付一次錢）；
+    Claude 沒答時回 `claude_` 開頭的 error_kind 與給人看的一句（拒答與額度用完各有一句）
 
 執行：
     cd src && python -m unittest test.test_generate_reply_tools -v
@@ -38,7 +41,8 @@ if SRC_DIR not in sys.path:
 from llm.client.http_client import LlmTimeoutError  # noqa: E402
 from services.llm_service import LLMAPIError, TOOL_ROUNDS_NUDGE, TRUNCATED_NOTE  # noqa: E402
 from llm.prompt.prompt_builder import PromptBundle  # noqa: E402
-from services.llm_service import ChatMessageResult, LLMService  # noqa: E402
+from services.llm_service import CLAUDE_REPLIES, ChatMessageResult, ClaudeUnavailable, LLMService  # noqa: E402
+from llm.client.anthropic_client import CLAUDE_BLOCKS_KEY  # noqa: E402
 
 BUNDLE = PromptBundle(messages=[{"role": "system", "content": "你是 bot"}, {"role": "user", "content": "深塔多久重置？"}],
                       prompt_record_log="PROMPT")
@@ -556,6 +560,69 @@ class ThoughtTooLongTests(GenerateReplyToolTests):
 
         self.assertEqual("length", result.error_kind)
         self.svc.chat_raw.assert_awaited_once()
+
+
+class ClaudeToolLoopTests(unittest.IsolatedAsyncioTestCase):
+    """只借用 GenerateReplyToolTests 的假服務與 `ask`，不繼承它的測試（那些是本地模型的退路）。"""
+
+    ask = GenerateReplyToolTests.ask
+
+    def setUp(self):
+        GenerateReplyToolTests.setUp(self)
+        self.svc._resolve_runtime_model = lambda model: "claude-x"
+        patcher = mock.patch("services.llm_service.is_claude_model", lambda model: model == "claude-x")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_claude_blocks_go_back_untouched_in_the_next_round(self):
+        blocks = [{"type": "thinking", "thinking": "", "signature": "s1"},
+                  {"type": "tool_use", "id": "c1", "name": "search", "input": {}}]
+        self.replies = [ChatMessageResult(content="", tool_calls=[call("c1")], finish_reason="tool_calls", usage={},
+                                          replay=blocks), says("兩週重置")]
+        result = await self.ask(FakeRunner())
+        self.assertEqual(result.reply, "兩週重置")
+        assistant = [m for m in self.model_calls[1]["messages"] if m.get("role") == "assistant"][0]
+        self.assertIs(assistant[CLAUDE_BLOCKS_KEY], blocks)
+
+    async def test_the_last_answer_keeps_the_tools_and_forbids_calling_them(self):
+        self.replies = [wants(call("c1")), wants(call("c2")), wants(call("c3")), says("就查到的回答")]
+        result = await self.ask(FakeRunner(), max_tool_rounds=1)
+        self.assertEqual(result.reply, "就查到的回答")
+        self.svc.chat_raw.assert_not_awaited()
+        last = self.model_calls[-1]
+        self.assertEqual((last["tools"], last["tool_choice"]), (TOOLS, {"type": "none"}))
+
+    async def test_no_fallbacks_for_claude(self):
+        for error in (ClaudeUnavailable("壞了", kind="claude_unavailable", detail="server"),
+                      LLMAPIError("沒產出", kind="length"), LLMAPIError("400", status=400)):
+            with self.subTest(kind=error.kind):
+                async def chat_with_tools(**kwargs):
+                    raise error
+
+                self.svc.chat_with_tools = chat_with_tools
+                with self.assertLogs("services.llm_service", "WARNING"):
+                    result = await self.ask(FakeRunner(), max_tokens=4096, images=["aGVsbG8="])
+                self.assertTrue(result.error_kind.startswith("claude_"), result.error_kind)
+                self.svc.chat_raw.assert_not_awaited()
+
+    async def test_a_cut_off_answer_is_not_answered_again(self):
+        self.replies = [says("答到一半", finish="length")]
+        result = await self.ask(FakeRunner(), max_tokens=4096)
+        self.assertTrue(result.reply.startswith("答到一半"))
+        self.assertTrue(result.reply.endswith(TRUNCATED_NOTE))
+        self.svc.chat_raw.assert_not_awaited()
+
+    async def test_refusal_and_quota_have_their_own_lines(self):
+        for kind in ("claude_refusal", "claude_quota", "claude_off"):
+            with self.subTest(kind=kind):
+                async def chat_with_tools(**kwargs):
+                    raise ClaudeUnavailable("x", kind=kind)
+
+                self.svc.chat_with_tools = chat_with_tools
+                with self.assertLogs("services.llm_service", "WARNING"):
+                    result = await self.ask(FakeRunner())
+                self.assertEqual(result.error_kind, kind)
+                self.assertEqual(result.reply, CLAUDE_REPLIES.get(kind, "⚠️ Claude 暫時用不了，請稍後再試。"))
 
 
 if __name__ == "__main__":

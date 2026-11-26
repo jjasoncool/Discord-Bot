@@ -321,6 +321,9 @@ async def _ensure_tables() -> None:
     # 乾爹串的 id 載回記憶體：封存的串在訊息、刪除、表情事件裡拿不到上層頻道，只靠這份認（讀不到它自己記警告）
     from llm.storage.sponsor_store import load_thread_ids
     await asyncio.to_thread(load_thread_ids)
+    # 先在執行緒裡把 anthropic 套件載進來：第一個 Claude 請求才不會卡住 event loop（沒裝就回 False、什麼都不做）
+    from llm.client.anthropic_client import warm_import
+    spawn(asyncio.to_thread(warm_import), name="預先載入 anthropic 套件")
 
 
 def _start_embedding_backfill() -> None:
