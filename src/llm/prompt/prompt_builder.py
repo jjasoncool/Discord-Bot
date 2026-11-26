@@ -221,6 +221,7 @@ def build_prompt_bundle(
     target_profiles: Optional[List[str]] = None,
     web_context: Optional[List[str]] = None,
     deleted_messages: Optional[List[str]] = None,
+    knowledge_context: Optional[List[str]] = None,
     images: Optional[List[str]] = None,
     image_note: Optional[str] = None,
     asker_profile: Optional[str] = None,
@@ -249,6 +250,7 @@ def build_prompt_bundle(
     target_profiles: 發問者明確 mention（<@id>）的人物 persona card，獨立於 persona_context
         放在 <latest_user_message> 旁邊的 <target_profile> 區塊，提高 attention 優先序
     web_context: 網路搜尋結果（每筆一個字串，例如 "[1] 標題 — snippet (url)"）
+    knowledge_context: 夜間資料庫的可信條目（`llm.ambient.ambient_knowledge`），放 user 段的 <knowledge>，規則跟著這段走。
     deleted_messages: 這個頻道最近群友自己刪掉的訊息連同前後文（`llm.storage.deleted_and_edited.deleted_context`，
         已經篩過：作者自己刪的、同頻道、個資已遮）。怎麼用寫在 <deleted_messages> 開頭，只在有這段時出現
     image_note: 有附圖時 <image_instruction> 裡寫的話；沒給就用共用的那句（/askai：圖是發問者自己上傳的）。
@@ -274,7 +276,7 @@ def build_prompt_bundle(
     has_context = bool(
         chat_context or bot_history or persona_context or recalled_context
         or style_refs or situation_signals or target_profiles or web_context
-        or deleted_messages or replied_to_text
+        or deleted_messages or replied_to_text or knowledge_context
     )
     if has_context:
         composed_user_prompt += (
@@ -354,6 +356,17 @@ def build_prompt_bundle(
         for line in web_context:
             composed_user_prompt += f"{_sanitize_text(line)}\n"
         composed_user_prompt += "</web_context>\n\n"
+
+    if knowledge_context:
+        # 規則跟著這段走、放 user 段：固定的人設部分不動，快取才繼續有效
+        composed_user_prompt += "<knowledge>\n"
+        composed_user_prompt += (
+            "（以下是這段對話裡出現的詞的解釋，查證過、附日期。跟這則對話對不上（同名不同義、時間對不上）就不用；"
+            "用的時候用自己的話講，不要提資料庫。）\n"
+        )
+        for line in knowledge_context:
+            composed_user_prompt += f"{_sanitize_text(line)}\n"
+        composed_user_prompt += "</knowledge>\n\n"
 
     if deleted_messages:
         # 規則跟著這段走、放 user 段：沒有刪除時 prompt 跟原本一模一樣，system 段也不必為它變

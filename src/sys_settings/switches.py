@@ -75,6 +75,9 @@ class Switches(BaseModel):
     #: 交辦研究（`llm.sponsor.research`，乾爹在串裡用 /research 下單、Hermes 跑）：off＝不收單（排著的照跑）；on＝收單
     #: （要 claude_mode 也開著）
     sponsor_research_mode: Literal["off", "on"] = "off"
+    #: 白天把夜間資料庫的可信條目帶進插話、/askai、乾爹串（`llm.ambient.ambient_knowledge`）：off＝不帶；on＝訊息本文
+    #: 出現資料庫的詞就帶它的解釋，/askai 另外帶時間軸
+    knowledge_inject_mode: Literal["off", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖

@@ -13,7 +13,8 @@
   - 詞義：`add_sense(sense)` → id、`add_evidence(evidence)`、`set_sense_status(sense_id, status, actor=)`（退回、退役、
     升級都只改狀態、不刪列；手寫的詞義夜間不改）、`trusted_published()`（白天比對用：可信詞義連同詞與別名）、
     `promoted_since(since)`（主控台：這段時間新升的）。
-  - 事件與人物：`add_event(event)` → id、`events_between(start, end)`（/askai 的時間軸）、`upsert_entity(name, aliases)` → id。
+  - 事件與人物：`add_event(event)` → id、`events_between(start, end)`（/askai 的時間軸）、`upsert_entity(name, aliases)` → id、
+    `entities()`（全部人物與別名，白天比對用）、`events_for_entities(ids, limit=)`（這些人最近的事件，新到舊）。
   - 執行紀錄：`start_run(kind)` → id、`finish_run(run_id, **數字)`。
 - 常數：`SENSE_STATUSES`、`SOURCES`；`KnowledgeStoreError`：連不上資料庫、SQL 出錯。
 
@@ -177,6 +178,9 @@ _SQL_EVENTS_BETWEEN = ("SELECT id, event_date, title, summary, category, entity_
 _SQL_UPSERT_ENTITY = ("INSERT INTO knowledge_entities (name, aliases) VALUES (%s, %s)"
                       " ON CONFLICT (name) DO UPDATE SET aliases = ("
                       "  SELECT ARRAY(SELECT DISTINCT unnest(knowledge_entities.aliases || EXCLUDED.aliases))) RETURNING id")
+_SQL_ENTITIES = "SELECT id, name, aliases FROM knowledge_entities ORDER BY id"
+_SQL_EVENTS_FOR = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge_events"
+                   " WHERE entity_ids && %s::bigint[] ORDER BY event_date DESC, id DESC LIMIT %s")
 _SQL_START_RUN = "INSERT INTO knowledge_runs (kind) VALUES (%s) RETURNING id"
 _RUN_FIELDS = frozenset({"status", "candidates", "checked", "written", "model", "input_tokens", "output_tokens", "usd", "note"})
 
@@ -390,10 +394,28 @@ class KnowledgeStore:
         self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_EVENTS_BETWEEN, (start, end))
-            rows = cur.fetchall()
-        return [Event(id=int(r[0]), event_date=r[1], title=str(r[2]), summary=str(r[3]), category=str(r[4]),
-                      entity_ids=tuple(int(x) for x in (r[5] or [])), sources=tuple(r[6] or []), heat=float(r[7]))
-                for r in rows]
+            return [self._event(r) for r in cur.fetchall()]
+
+    @_db_errors
+    def entities(self) -> list[tuple[int, str, tuple[str, ...]]]:
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_ENTITIES)
+            return [(int(r[0]), str(r[1]), tuple(str(a) for a in (r[2] or []))) for r in cur.fetchall()]
+
+    @_db_errors
+    def events_for_entities(self, ids: list[int], *, limit: int = 5) -> list[Event]:
+        if not ids:
+            return []
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_EVENTS_FOR, (list(ids), limit))
+            return [self._event(r) for r in cur.fetchall()]
+
+    @staticmethod
+    def _event(r) -> Event:
+        return Event(id=int(r[0]), event_date=r[1], title=str(r[2]), summary=str(r[3]), category=str(r[4]),
+                     entity_ids=tuple(int(x) for x in (r[5] or [])), sources=tuple(r[6] or []), heat=float(r[7]))
 
     @_db_errors
     def upsert_entity(self, name: str, aliases: tuple[str, ...] = ()) -> int:

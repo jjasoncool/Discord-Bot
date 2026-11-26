@@ -107,6 +107,10 @@ def main() -> int:
             events = store.events_between(today - timedelta(days=7), today)
             check("事件照日期撈", [e.title for e in events] == ["輝達財報"] and events[0].entity_ids == (jensen,)
                   and events[0].sources == ("https://n.example/1",))
+            check("人物與別名", store.entities() == [(jensen, "黃仁勳", tuple(sorted(store.entities()[0][2])))]
+                  and set(store.entities()[0][2]) == {"老黃", "Jensen"})
+            check("這個人最近的事件", [e.title for e in store.events_for_entities([jensen])] == ["輝達財報"]
+                  and store.events_for_entities([]) == [] and store.events_for_entities([999]) == [])
 
             run = store.start_run("evening")
             store.finish_run(run, candidates=12, checked=8, written=3, model="claude-sonnet-5-5", usd=0.42)

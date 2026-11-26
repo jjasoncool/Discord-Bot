@@ -35,7 +35,8 @@ from llm.retrievers.web import (
 )
 from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
-from llm.persona.member_names import member_names_from_guild, name_map_lines, query_names_member
+from llm.ambient import ambient_knowledge
+from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, query_names_member
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
 from llm.preprocess.external_emoji import external_emoji_context
@@ -401,6 +402,7 @@ class _AskaiInputs:
     chat_search_meta: dict[str, object] | None = None   # 第 2 段填：聊天紀錄搜尋工具查了什麼
     deleted_messages: list[str] | None = None   # 這個頻道最近群友自己刪掉的訊息與前後文（有人問才講）
     claude: Any = None            # 第 2 段填：送 Claude 時的 `ClaudeCall`（花了多少、新跨過的額度門檻）；本地模型是 None
+    knowledge: list[str] | None = None   # 夜間資料庫：問句碰到的詞的可信解釋，加時間軸（開關 knowledge_inject_mode）
 
 
 @dataclass
@@ -488,6 +490,20 @@ def _offers(tool_runner, tools) -> bool:
         return False
     offered = {tool["function"]["name"] for tool in tool_runner.tools}
     return any(tool["function"]["name"] in offered for tool in tools.tools)
+
+
+async def _askai_knowledge(question: str, guild, member_names) -> list[str] | None:
+    """夜間資料庫：問句碰到的詞的可信解釋，加上時間軸（時間詞換成日期範圍的事件、提到的人物最近的事件）。開關關著、
+    沒碰到回 None；資料庫的事不擋回答。群友的名字不算詞。"""
+    parts = name_parts(name for names in (member_names or {}).values() for name in names)
+    now = datetime.now(APP_TZ)
+    try:
+        lines = await ambient_knowledge.knowledge_lines(question, now=now, member_parts=parts) or []
+        timeline = await ambient_knowledge.timeline_lines(question, now=now, member_parts=parts) or []
+    except Exception as exc:  # 邊界：資料庫的事不擋回答
+        logger.warning("askai 夜間資料庫比對失敗：%s", exc)
+        return None
+    return [*lines, *(["時間軸："] + timeline if timeline else [])] or None
 
 
 def _member_name_screen(guild, user_ids):
@@ -1085,6 +1101,7 @@ class LLMCommands(commands.Cog):
         # 這個頻道最近被刪的訊息：問到才帶（看問題裡的字眼），講不講由模型看前後文判斷
         deleted_messages = None if online else await deleted_and_edited.deleted_context(
             guild, interaction.channel, tz=APP_TZ, asked=[question])
+        knowledge = await _askai_knowledge(resolved_question, guild, member_names)
 
         image_meta = None
         if image and image_payload:
@@ -1104,7 +1121,7 @@ class LLMCommands(commands.Cog):
             image_payload=image_payload, image_meta=image_meta,
             discord_context=discord_context, discord_meta=discord_meta, rag_context=rag_context, rag_meta=rag_meta,
             interaction=interaction, model=model, mention_anchors=mention_anchors,
-            deleted_messages=deleted_messages,
+            deleted_messages=deleted_messages, knowledge=knowledge,
         )
 
     # ── 第 2 段：生成 ───────────────────────────────────────────────────────
@@ -1145,6 +1162,7 @@ class LLMCommands(commands.Cog):
             target_profiles=inputs.target_profiles,
             web_context=inputs.web_context,
             deleted_messages=inputs.deleted_messages,
+            knowledge_context=inputs.knowledge,
             images=inputs.image_payload,
             model=target_model,
             think=target_think,

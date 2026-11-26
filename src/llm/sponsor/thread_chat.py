@@ -25,7 +25,8 @@
   （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
   之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
-  人物卡放發問者資料（system 最後，送 Claude 時在快取點後面）；不帶群裡的回憶、別人的卡。
+  人物卡放發問者資料（system 最後，送 Claude 時在快取點後面）；夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）
+  放對話內容；不帶群裡的回憶、別人的卡。
 - Claude 沒答（額度、斷線、總開關、帳寫不進去）改由本地琇紫接手、最後說明一句，而且不帶只給本地的那段尺度
   （那是群聊用的，串是一對一、不限年齡）；被 Claude 擋下就照它的拒絕，不叫本地代答。
 - 串的內容不進任何紀錄：不寫 /askai 的提示詞紀錄與回應歷史，log 只記中繼資料（查詢字不記）。
@@ -49,7 +50,8 @@ from typing import Any, Callable, Optional, Protocol
 import aiohttp
 import discord
 
-from llm.persona.member_names import member_names_from_guild
+from llm.ambient.ambient_knowledge import knowledge_lines
+from llm.persona.member_names import member_names_from_guild, name_parts
 from llm.preprocess.chat_line import bot_anchor, mentions_to_names, name_with_anchor
 from llm.preprocess.vision_image import fetch_for_vision, is_vision_image, remote_image
 from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
@@ -301,12 +303,22 @@ class ThreadChat:
         result = await self.engine.tool_reply(
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
             prompt=question, system=system, chat_context=context or None, images=images or None, model=model,
+            knowledge_context=await self._knowledge(guild, question, now),
             think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,
             asker_display_name=name_with_anchor(owner), bot_display_name=bot_anchor(guild, None),
             today=today_label(now),
             max_tokens=claude.max_tokens if claude is not None else _ASKAI.answer_max_tokens,
         )
         return result, tools
+
+    async def _knowledge(self, guild, question: str, now: datetime) -> Optional[list[str]]:
+        """命中的可信條目（夜間資料庫；開關關著、沒碰到回 None）。群友的名字不算詞。"""
+        try:
+            parts = name_parts(name for names in member_names_from_guild(guild).values() for name in names)
+            return await knowledge_lines(question, now=now, member_parts=parts)
+        except Exception as exc:  # 邊界：資料庫的事不擋回答
+            logger.warning("乾爹串：夜間資料庫比對失敗：%s", exc)
+            return None
 
     async def _owner_card(self, guild, owner, question: str) -> Optional[str]:
         """擁有者本人的人物卡（不帶別人的）；讀不到就沒有。"""

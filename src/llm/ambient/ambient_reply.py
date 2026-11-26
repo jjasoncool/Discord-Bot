@@ -76,7 +76,7 @@ from llm.storage.ai_interactions_store import (
     record_interaction,
     trigger_message_id,
 )
-from llm.ambient import ambient_insult, ambient_search, ambient_style_lines
+from llm.ambient import ambient_insult, ambient_knowledge, ambient_search, ambient_style_lines
 from llm.storage import deleted_and_edited
 from llm.ambient.ambient_hooks import HookDecision, evaluate as evaluate_hook
 from llm.ambient.ambient_memory import enqueue_for_memory, recall_lines, recall_signature_tags
@@ -1693,11 +1693,25 @@ class _Inputs:
     today: str = ""
     # 被點名時：這個頻道最近群友自己刪掉的訊息與前後文（有人問才講）
     deleted_messages: Optional[list] = None
+    knowledge: Optional[list] = None          # 夜間資料庫：訊息本文碰到的詞的可信解釋
     # 觸發那則之後補抓的訊息（含前面那行說明）；送給模型時接在 chat_context 後面
     later_lines: Optional[list] = None
     # 只給 debug 摘要用的計數
     persona_count: int = 0
     memory_count: int = 0
+
+
+async def _knowledge_for(message: discord.Message, text: str) -> Optional[list[str]]:
+    """觸發那則的本文碰到夜間資料庫的詞：回可信解釋的幾行（開關關著、沒碰到回 None）。群友的名字不算詞。"""
+    if not text:
+        return None
+    from llm.persona.member_names import member_names_from_guild, name_parts
+    try:
+        parts = name_parts(name for names in member_names_from_guild(message.guild).values() for name in names)
+        return await ambient_knowledge.knowledge_lines(text, now=datetime.now(APP_TZ), member_parts=parts)
+    except Exception as exc:  # 邊界：資料庫的事不擋插話
+        logger.warning("ambient 夜間資料庫比對失敗：%s", exc)
+        return None
 
 
 async def _run_one_ambient_pass(
@@ -1989,6 +2003,8 @@ async def _gather_inputs(
         message.guild, message.channel, tz=APP_TZ,
         asked=[stripped, replied_to_text, *(chat_context or [])[-_DELETED_ASK_LINES:]],
     ) if directed else None)
+    # 夜間資料庫：只比觸發那則的本文（不比名字）；碰到群友名字的詞不算
+    knowledge = await _knowledge_for(message, stripped)
 
     return _Inputs(
         trace_id=trace_id, system_prompt=system_prompt, prompt_text=prompt_text,
@@ -1999,6 +2015,7 @@ async def _gather_inputs(
         search_tools=search_tools, today=today_label(datetime.now(APP_TZ)),
         persona_context=persona_context, recalled_context=callback_lines, style_refs=style_ref_lines,
         style_note=ambient_style_lines.NOTE if use_style_lines else None, deleted_messages=deleted_messages,
+        knowledge=knowledge,
         grudge=grudge, persona_count=len(persona_cards or []), memory_count=len(memory_lines or []),
         later_lines=later_lines or None,
     )
@@ -2146,6 +2163,7 @@ async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
         trace_id=inputs.trace_id,
         today=inputs.today,
         deleted_messages=inputs.deleted_messages,
+        knowledge_context=inputs.knowledge,
         # 查詢工具：三種來源同一份宣告（快取才穩）；一輪只查一次、查滿的提醒用插話的口吻、不退回不帶工具的呼叫
         tool_runner=tools,
         max_tool_rounds=ambient_search.max_tool_rounds(),

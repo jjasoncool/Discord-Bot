@@ -1,0 +1,242 @@
+"""夜間資料庫的白天這一半（`llm/ambient/ambient_knowledge.py`）：比對、挑詞義、組那幾行、時間軸。
+
+守的底線：
+  - 只比本文：長的中文詞出現就算；中文兩字以下的短詞、英數的詞、設了完整比對的詞要前後都是字界，短詞或同一個詞的別的
+    寫法也出現在這句就算；撞到群友名字的寫法不算；同一個詞只帶一次、照出現的位置排、最多 5 條
+  - 詞義照日期挑：落在活躍期的優先，都不在就用最近的；每行有詞、類別、日期，太長截斷
+  - 發布清單有快取：過期才重讀，讀不到留著舊的
+  - 開關 knowledge_inject_mode 關著不比對
+  - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
+    去重、照日期排、最多 8 件；讀不到就不帶
+  - 接線：<knowledge> 區塊放 user 段、自帶「對不上就不用」；插話、/askai（連時間軸）、乾爹串都把那幾行交給 generate_reply
+
+執行：
+    cd src && python -m unittest test.test_ambient_knowledge -v
+"""
+import asyncio
+import os
+import sys
+import unittest
+from datetime import date, datetime
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(HERE)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from llm.ambient import ambient_knowledge as ak  # noqa: E402
+from llm.storage.knowledge_store import Event, KnowledgeStoreError, Published  # noqa: E402
+from sys_settings.time_settings import APP_TZ  # noqa: E402
+
+NOW = datetime(2026, 11, 26, 15, 0, tzinfo=APP_TZ)
+TODAY = NOW.date()
+
+
+def entry(term_id, term, *, aliases=(), full_match=False, sense_id=None, meaning="原意", usage="", category="meme",
+          first_seen=None, event_date=None, active_from=None, active_to=None):
+    return Published(term_id=term_id, term=term, full_match=full_match, aliases=tuple(aliases),
+                     sense_id=sense_id or term_id * 10, meaning=meaning, group_usage=usage, category=category,
+                     first_seen=first_seen, event_date=event_date, active_from=active_from, active_to=active_to)
+
+
+class MatchTests(unittest.TestCase):
+    def test_long_chinese_terms_match_anywhere(self):
+        index = ak.KnowledgeIndex([entry(1, "何意味兒")])
+        self.assertEqual(["何意味兒"], [m.term for m in index.match("這波是標準的何意味兒吧", on=TODAY)])
+
+    def test_short_chinese_terms_need_boundaries_or_another_spelling(self):
+        index = ak.KnowledgeIndex([entry(1, "老黃", aliases=("黃仁勳",))])
+        self.assertEqual([], index.match("我老黃牛一頭", on=TODAY), "兩個字夾在中文裡不算")
+        self.assertEqual(["老黃"], [m.term for m in index.match("你看，老黃！又漲了", on=TODAY)])
+        self.assertEqual([], index.match("老黃又來了", on=TODAY), "前後都要是字界：句首是、後面接中文不是")
+        self.assertEqual(["老黃"], [m.term for m in index.match("老黃！又來了", on=TODAY)], "句首加標點")
+        self.assertEqual(["老黃"], [m.term for m in index.match("黃仁勳說的老黃牛", on=TODAY)], "長的寫法自己就算")
+        short_pair = ak.KnowledgeIndex([entry(2, "老黃", aliases=("黃董",))])
+        self.assertEqual([], short_pair.match("老黃牛跑了", on=TODAY))
+        self.assertEqual(["老黃"], [m.term for m in short_pair.match("老黃跟黃董都說", on=TODAY)],
+                         "兩個短的寫法都在這句：算")
+
+    def test_ascii_terms_need_whole_words_and_full_match_is_strict(self):
+        index = ak.KnowledgeIndex([entry(1, "AI"), entry(2, "大模型時代", full_match=True)])
+        self.assertEqual([], index.match("pain killer", on=TODAY))
+        long_ascii = ak.KnowledgeIndex([entry(3, "Jensen")])
+        self.assertEqual([], long_ascii.match("Jensenism 是什麼", on=TODAY), "英數的詞不管多長都要整個字")
+        self.assertEqual(["Jensen"], [m.term for m in long_ascii.match("Jensen 又上台", on=TODAY)])
+        self.assertEqual(["AI"], [m.term for m in index.match("這個 ai 好強", on=TODAY)], "不分大小寫")
+        self.assertEqual([], index.match("新的大模型時代來了", on=TODAY), "設了完整比對：前後要是字界")
+        self.assertEqual(["大模型時代"], [m.term for m in index.match("「大模型時代」來了", on=TODAY)])
+
+    def test_member_names_are_not_terms(self):
+        index = ak.KnowledgeIndex([entry(1, "老黃", aliases=("黃仁勳",))])
+        self.assertEqual([], index.match("老黃，你今天上線嗎", on=TODAY, member_parts=["老黃"]),
+                         "群友叫老黃：那個寫法不算")
+        self.assertEqual(["老黃"], [m.term for m in index.match("黃仁勳又漲", on=TODAY, member_parts=["老黃"])])
+
+    def test_one_line_per_term_in_order_and_at_most_five(self):
+        index = ak.KnowledgeIndex([entry(i, f"梗詞{i}號") for i in range(1, 8)])
+        text = "".join(f"梗詞{i}號 " for i in (7, 3, 1, 5, 2, 6, 4)) + "梗詞3號"
+        self.assertEqual(["梗詞7號", "梗詞3號", "梗詞1號", "梗詞5號", "梗詞2號"], [m.term for m in index.match(text, on=TODAY)])
+
+    def test_the_sense_is_picked_by_date(self):
+        old = entry(1, "深塔", sense_id=11, meaning="舊版", active_from=date(2026, 1, 1), active_to=date(2026, 6, 30))
+        new = entry(1, "深塔", sense_id=12, meaning="新版", active_from=date(2026, 7, 1))
+        index = ak.KnowledgeIndex([old, new])
+        self.assertEqual("新版", index.match("「深塔」怎麼打", on=TODAY)[0].entry.meaning)
+        self.assertEqual("舊版", index.match("「深塔」怎麼打", on=date(2026, 3, 1))[0].entry.meaning)
+        gone = ak.KnowledgeIndex([entry(1, "深塔", sense_id=11, meaning="去年", event_date=date(2025, 5, 1),
+                                        active_to=date(2025, 6, 1)),
+                                  entry(1, "深塔", sense_id=12, meaning="今年", event_date=date(2026, 5, 1),
+                                        active_to=date(2026, 6, 1))])
+        self.assertEqual("今年", gone.match("深塔", on=TODAY)[0].entry.meaning, "都不在活躍期：用最近的")
+
+    def test_lines_have_the_category_date_and_are_cut(self):
+        news = ak.Match("輝達財報", "輝達財報", entry(1, "輝達財報", category="news", event_date=date(2026, 11, 25),
+                                                     meaning="說" * 120))
+        self.assertEqual("輝達財報（新聞，2026-11-25）：" + "說" * ak.LINE_CHARS + "…", ak.line_for(news))
+        meme = ak.Match("何意味", "何意味", entry(1, "何意味", category="meme", first_seen=date(2026, 11, 20),
+                                               usage="群裡拿來吐槽看不懂的操作", meaning="原意"))
+        self.assertEqual("何意味（梗，群裡 2026-11 起）：群裡拿來吐槽看不懂的操作", ak.line_for(meme), "群裡的用法優先")
+
+
+class _Store:
+    def __init__(self):
+        self.published = [entry(1, "何意味兒", usage="吐槽")]
+        self.entity_list = [(5, "黃仁勳", ("Jensen",))]
+        self.reads = 0
+        self.fail = False
+        self.span_events = []
+        self.person_events = []
+        self.asked = []
+
+    def trusted_published(self):
+        self.reads += 1
+        if self.fail:
+            raise KnowledgeStoreError("down")
+        return list(self.published)
+
+    def entities(self):
+        return list(self.entity_list)
+
+    def events_between(self, start, end):
+        self.asked.append(("between", start, end))
+        if self.fail:
+            raise KnowledgeStoreError("down")
+        return list(self.span_events)
+
+    def events_for_entities(self, ids, limit=5):
+        self.asked.append(("people", tuple(ids)))
+        return list(self.person_events)
+
+
+class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = [0.0]
+        self.store = _Store()
+        self.cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: self.now[0])
+        self.switch = SimpleNamespace(knowledge_inject_mode="on")
+        self.enterContext(mock.patch.object(ak, "switches", SimpleNamespace(current=lambda: self.switch)))
+
+    async def test_lines_come_from_the_cached_index(self):
+        self.assertEqual(["何意味兒（梗）：吐槽"], await ak.knowledge_lines("真的何意味兒", now=NOW, cache=self.cache))
+        await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache)
+        self.assertEqual(1, self.store.reads, "沒過期不重讀")
+        self.now[0] = 1000
+        self.store.fail = True
+        with self.assertLogs(ak.logger, "WARNING"):
+            self.assertEqual(["何意味兒（梗）：吐槽"], await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache),
+                             "讀不到留著舊的")
+        self.assertIsNone(await ak.knowledge_lines("沒有的詞", now=NOW, cache=self.cache))
+
+    async def test_concurrent_reads_load_the_list_once(self):
+        await asyncio.gather(ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache),
+                             ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache))
+        self.assertEqual(1, self.store.reads, "等鎖的那個看到已經讀好就不再讀")
+
+    async def test_a_person_named_like_a_member_is_not_looked_up(self):
+        await ak.timeline_lines("Jensen 呢", now=NOW, cache=self.cache, member_parts=["Jensen"])
+        self.assertEqual([], self.store.asked, "撞到群友名字的人物不查")
+
+    async def test_nothing_is_matched_while_the_switch_is_off(self):
+        self.switch.knowledge_inject_mode = "off"
+        self.assertIsNone(await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache))
+        self.assertIsNone(await ak.timeline_lines("上週發生什麼事", now=NOW, cache=self.cache))
+        self.assertEqual(0, self.store.reads)
+
+    async def test_the_timeline_brings_the_span_and_the_people_mentioned(self):
+        e1 = Event(id=1, event_date=date(2026, 11, 18), title="輝達財報", summary="摘要一", category="tech")
+        e2 = Event(id=2, event_date=date(2026, 11, 10), title="新卡發表", summary="摘要二" * 40, category="tech")
+        self.store.span_events, self.store.person_events = [e1], [e1, e2]
+        lines = await ak.timeline_lines("上週 Jensen 說了什麼", now=NOW, cache=self.cache)
+        self.assertEqual(("between", date(2026, 11, 16), date(2026, 11, 22)), self.store.asked[0])
+        self.assertEqual(("people", (5,)), self.store.asked[1])
+        self.assertEqual("[2026-11-10] 新卡發表：" + ("摘要二" * 40)[:ak.LINE_CHARS] + "…", lines[0])
+        self.assertEqual(["[2026-11-18] 輝達財報：摘要一"], lines[1:], "去重、照日期排")
+        self.store.fail = True
+        with self.assertLogs(ak.logger, "WARNING"):
+            self.assertIsNone(await ak.timeline_lines("上週呢", now=NOW, cache=self.cache))
+        self.assertIsNone(await ak.timeline_lines("沒有時間詞也沒有人", now=NOW, cache=ak.KnowledgeCache(_Store())))
+
+    def test_time_words_become_date_ranges(self):
+        self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), ak.date_range("上週的卡池", NOW))
+        self.assertEqual((date(2026, 11, 23), TODAY), ak.date_range("這週", NOW))
+        self.assertEqual((date(2026, 11, 19), TODAY), ak.date_range("前幾天", NOW))
+        self.assertEqual((date(2026, 11, 12), TODAY), ak.date_range("最近", NOW))
+        self.assertEqual((date(2026, 11, 25), date(2026, 11, 25)), ak.date_range("昨天", NOW))
+        self.assertEqual((TODAY, TODAY), ak.date_range("今天", NOW))
+        self.assertIsNone(ak.date_range("卡池", NOW))
+
+
+class WiringTests(unittest.TestCase):
+    def test_the_knowledge_block_sits_in_the_user_part_with_its_rule(self):
+        from llm.prompt.prompt_builder import build_prompt_bundle
+        bundle = build_prompt_bundle(safety_rules=SimpleNamespace(system_safety_prompt="安全", untrusted_context_intro="引言"),
+                                     latest_open_tag="<q>", latest_close_tag="</q>", system="人設", user_query_text="嗨",
+                                     knowledge_context=["何意味（梗）：吐槽"])
+        system, user = bundle.messages[0]["content"], bundle.messages[1]["content"]
+        self.assertNotIn("何意味", system, "固定的人設部分不動")
+        self.assertIn("<knowledge>", user)
+        self.assertIn("對不上", user)
+        self.assertIn("何意味（梗）：吐槽", user)
+        plain = build_prompt_bundle(safety_rules=SimpleNamespace(system_safety_prompt="安全", untrusted_context_intro="引言"),
+                                    latest_open_tag="<q>", latest_close_tag="</q>", system="人設", user_query_text="嗨")
+        self.assertNotIn("<knowledge>", plain.messages[1]["content"])
+
+    def test_callers_pass_the_lines_on(self):
+        import inspect
+        from commands import llm_commands
+        from llm.ambient import ambient_reply
+        from llm.sponsor import thread_chat
+        self.assertIn("knowledge_context=inputs.knowledge,", inspect.getsource(ambient_reply._call_model))
+        self.assertIn("knowledge = await _knowledge_for(message, stripped)", inspect.getsource(ambient_reply._gather_inputs))
+        self.assertIn("knowledge_context=inputs.knowledge,", inspect.getsource(llm_commands.LLMCommands._askai_generate))
+        self.assertIn("knowledge_context=await self._knowledge(guild, question, now),",
+                      inspect.getsource(thread_chat.ThreadChat._reply))
+
+
+class AskaiKnowledgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_terms_then_the_timeline(self):
+        from commands import llm_commands as lc
+
+        async def lines(text, **kwargs):
+            return ["何意味（梗）：吐槽"]
+
+        async def timeline(text, **kwargs):
+            return ["[2026-11-18] 輝達財報：摘要"]
+
+        with mock.patch.object(lc.ambient_knowledge, "knowledge_lines", lines), \
+                mock.patch.object(lc.ambient_knowledge, "timeline_lines", timeline):
+            got = await lc._askai_knowledge("何意味 上週", None, {"1": ["甲"]})
+        self.assertEqual(["何意味（梗）：吐槽", "時間軸：", "[2026-11-18] 輝達財報：摘要"], got)
+
+        async def broken(text, **kwargs):
+            raise KnowledgeStoreError("down")
+
+        with mock.patch.object(lc.ambient_knowledge, "knowledge_lines", broken), \
+                self.assertLogs(lc.logger, "WARNING"):
+            self.assertIsNone(await lc._askai_knowledge("何意味", None, {}), "資料庫的事不擋回答")
+
+
+if __name__ == "__main__":
+    unittest.main()

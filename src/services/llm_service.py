@@ -1622,6 +1622,7 @@ class LLMService:
         target_profiles: Optional[List[str]] = None,
         web_context: Optional[List[str]] = None,
         deleted_messages: Optional[List[str]] = None,
+        knowledge_context: Optional[List[str]] = None,
         images: Optional[List[str]] = None,
         image_note: Optional[str] = None,
         model: Optional[str] = None,
@@ -1669,6 +1670,7 @@ class LLMService:
         `today`：放在 user 段最前面的日期（插話傳；它的聊天行只有時:分，模型判斷不了查到的東西新不新）。
         `deleted_messages`：這個頻道最近群友自己刪掉的訊息與前後文（被點名的插話、/askai 傳），放 user 段的
         <deleted_messages>。
+        `knowledge_context`：夜間資料庫的可信條目（訊息本文碰到的詞、/askai 的時間軸），放 user 段的 <knowledge>。
         `image_note`：有附圖時 <image_instruction> 裡寫的話（插話傳圖片清單：每張圖是誰、在哪一則貼的）；沒給用共用的那句。
         `reply_to_note`：<reply_to> 下面那句說明（插話自發時傳中性的說法，見 `build_prompt_bundle`）。
 
@@ -1697,6 +1699,7 @@ class LLMService:
             target_profiles=target_profiles,
             web_context=web_context,
             deleted_messages=deleted_messages,
+            knowledge_context=knowledge_context,
             images=images,
             image_note=image_note,
             asker_profile=asker_profile,
