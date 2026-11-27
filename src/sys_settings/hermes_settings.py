@@ -13,7 +13,7 @@ provider 名稱、輪詢與收尾的時間。
   用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
   當成 OAuth、改寫請求。
 
-- `soul_path` 只能是 SOUL.md（載入時檢查）：Hermes 的設定目錄整個掛進 bot，寫錯檔會蓋掉它的設定。
+- `soul_path` 只能是指到 SOUL.md 的絕對路徑（載入時檢查）：Hermes 的設定目錄整個掛進 bot，寫錯檔會蓋掉它的設定。
 
 例外與決策：等鎖上限、本文大小、輸出長度上限是參數不是開關，所以放這裡而不是 `settings/switches.json`。
 """
@@ -93,7 +93,7 @@ class HermesSettings(BaseSettings):
     @field_validator("soul_path")
     @classmethod
     def _only_soul(cls, value: str) -> str:
-        # 設錯路徑時寧可起不來：寫到別的檔會蓋掉 Hermes 的設定
-        if value and PurePosixPath(value).name != "SOUL.md":
-            raise ValueError("HERMES_SOUL_PATH 只能指到 SOUL.md")
+        # 設錯路徑時寧可起不來：寫到別的檔會蓋掉 Hermes 的設定；相對路徑會寫進程式目錄（跟著版控出去）
+        if value and (PurePosixPath(value).name != "SOUL.md" or not PurePosixPath(value).is_absolute()):
+            raise ValueError("HERMES_SOUL_PATH 只能是絕對路徑、指到 SOUL.md")
         return value

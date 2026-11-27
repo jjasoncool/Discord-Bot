@@ -782,6 +782,13 @@ class SoulTests(HermesTestBase):
         self.assertEqual("completed", result.status)
         self.assertTrue(any("身分檔沒寫成" in line for line in logs.output), logs.output)
 
+    async def test_the_same_job_id_still_cannot_run_twice(self):
+        # 寫身分檔會讓出執行權：要寫在「查有沒有在跑」之前，第二件才擋得住
+        self.hermes.statuses = ["running", "completed"]
+        results = await asyncio.gather(self.runner.run(self.spec()), self.runner.run(self.spec()), return_exceptions=True)
+        self.assertEqual(1, sum(isinstance(r, ValueError) for r in results), results)
+        self.assertEqual(1, len(self.hermes.runs_posted))
+
     async def test_no_path_means_no_write(self):
         self.runner.settings = self.runner.settings.model_copy(update={"soul_path": ""})
         with mock.patch.object(hj, "write_soul") as write:
@@ -825,8 +832,9 @@ class SoulTextTests(unittest.TestCase):
 
     def test_the_path_can_only_point_at_soul_md(self):
         # Hermes 的設定目錄整個掛進 bot：寫錯檔會蓋掉它的設定與金鑰
-        with self.assertRaises(ValidationError):
-            HermesSettings(soul_path="/hermes/config.yaml")
+        for wrong in ("/hermes/config.yaml", "SOUL.md", "../SOUL.md"):
+            with self.subTest(wrong), self.assertRaises(ValidationError):
+                HermesSettings(soul_path=wrong)
         self.assertEqual("", HermesSettings(soul_path="").soul_path)
         self.assertTrue(HermesSettings.model_fields["soul_path"].default.endswith("/SOUL.md"))
 

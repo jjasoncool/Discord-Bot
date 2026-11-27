@@ -52,6 +52,8 @@ services:
       - type: bind
         source: ./data/hermes
         target: /hermes
+        bind:
+          create_host_path: false
       - *gpu-lock-mount
     env_file:
       - .env

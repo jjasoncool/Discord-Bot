@@ -325,6 +325,9 @@ class HermesJobs:
             raise
 
     async def _run(self, spec: JobSpec, on_started: Optional[OnStarted]) -> JobResult:
+        # 身分檔先寫：寫的時候會讓出執行權，夾在「查有沒有在跑」與登記中間的話，同一個編號就擋不住第二件
+        if spec.profile is None and self.settings.soul_path and self.settings.api_key:
+            await self._update_soul()
         if self.jobs.get(spec.job_id) is not None:
             raise ValueError(f"工作 {spec.job_id} 已經在跑")
         relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd,
@@ -336,8 +339,6 @@ class HermesJobs:
         if not key:
             result.error = f"沒設 {key_name}，叫不到 Hermes"
             return result
-        if spec.profile is None and self.settings.soul_path:
-            await self._update_soul()
         self.jobs.register(spec.job_id, relay_job, aliases=affinity_keys(spec.job_id, spec.profile))
         try:
             try:
