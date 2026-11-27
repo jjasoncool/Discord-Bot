@@ -604,6 +604,22 @@ class SharedPiecesTests(unittest.TestCase):
                 ls.check_claude_request(["人設"], "claude-x")
             self.assertEqual("claude_off", ctx.exception.kind)
 
+    def test_claude_ready_kind(self):
+        from services import llm_service as ls
+
+        for mode, disabled, kind in (("on", False, None), ("off", False, "claude_off"), ("off", True, "claude_off"),
+                                     ("on", True, "claude_ledger")):
+            with self.subTest(mode=mode, disabled=disabled), \
+                    mock.patch.object(ls, "switches", SimpleNamespace(current=lambda: SimpleNamespace(claude_mode=mode))), \
+                    mock.patch.object(ls, "_claude_disabled", disabled):
+                self.assertEqual(kind, ls.claude_ready_kind())
+                if kind is None:
+                    ls._claude_ready()
+                else:
+                    with self.assertRaises(ClaudeUnavailable) as ctx:
+                        ls._claude_ready()
+                    self.assertEqual(kind, ctx.exception.kind)
+
 
 class HermesMappingTests(unittest.TestCase):
     """一題交給 Hermes：送的跟直接打 Claude 是同一份；做完的樣子換成 `generate_reply` 一樣的結果、`local_reason` 照用。"""

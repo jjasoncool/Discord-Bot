@@ -19,6 +19,8 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -39,6 +41,11 @@ from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
 from services.llm_proxy import RelayJob, RelayJobs  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 from utils import hot_files  # noqa: E402
+
+@contextmanager
+def _context(value):
+    yield value
+
 
 JOB = "research-test-1"
 #: 照 Hermes 0.22.5 的算法算好的值（agent/prompt_cache_scope.py：sha256("api_server|<route>|<generation>")）
@@ -696,6 +703,44 @@ class HermesJobStoreTests(unittest.TestCase):
         self.assertIsNone(dict(zip(hj._COLUMNS, nightly))["user_id"])
         row = hj.HermesJobStore._row(tuple(params[column] for column in hj._COLUMNS))
         self.assertEqual((row.user_id, row.thread_id), ("222", 9))
+
+
+    def test_ids_since_reads_one_kind_from_a_time(self):
+        class Cursor:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, sql, params=()):
+                self.calls.append((sql, params))
+
+            def fetchall(self):
+                return [("nightly-r1-b1",), ("nightly-r1-b2",)]
+
+        cursor = Cursor()
+        store = hj.HermesJobStore(db=SimpleNamespace())
+        store._ensure_tables = lambda: None
+        store._cursor = lambda **kw: _context(cursor)
+        since = datetime(2026, 11, 27, tzinfo=timezone.utc)
+        self.assertEqual(["nightly-r1-b1", "nightly-r1-b2"], store.ids_since("nightly", since))
+        self.assertEqual([(hj._SQL_IDS_SINCE, ("nightly", since))], cursor.calls)
+        self.assertIn("kind = %s AND created_at >= %s", hj._SQL_IDS_SINCE)
+
+
+class AnsweredTests(unittest.TestCase):
+    def test_only_a_clean_finished_output_counts(self):
+        cases = {
+            ("completed", "報告", None, None): True,
+            ("completed", "  ", None, None): False,
+            ("completed", "Hermes 收尾的錯誤說明", ("claude_quota", "user"), None): False,
+            ("completed", "我不能回答", None, "cyber"): False,
+            ("timeout", "半句", None, None): False,
+            ("failed", "", None, None): False,
+        }
+        for (status, output, failure, refusal), expected in cases.items():
+            with self.subTest(status=status, output=output):
+                self.assertEqual(expected, hj.answered(status, output, failure, refusal))
+                result = hj.JobResult(job_id="j", status=status, output=output, failure=failure, refusal=refusal)
+                self.assertEqual(expected, result.answered)
 
 
 class RelayJobsTests(unittest.TestCase):

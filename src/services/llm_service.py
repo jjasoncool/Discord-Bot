@@ -21,11 +21,13 @@
   用它，交給 Hermes 的對話也用同一份）。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、停用中、
   只給本地的守則）；`claude_failure_result(kind, detail, log, messages)`：Claude 沒答的結果。
 - `hermes_job_input(bundle)` → （instructions, input）：一題交給 Hermes 時送什麼；`hermes_reply_result(status, output, failure,
-  refusal, bundle)`：Hermes 做完的樣子換成 `GenerateReplyResult`（種類跟直接打 Claude 的一樣，`local_reason` 照用）。
+  refusal, bundle)`：Hermes 做完的樣子換成 `GenerateReplyResult`（種類跟直接打 Claude 的一樣，`local_reason` 照用；算不算
+  回答照 `services.hermes_jobs.answered`）。
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`
   （細節在 `error_detail`：額度是哪個上限、API 錯誤的種類），呼叫端照它決定要不要改用本地模型。
 - `note_claude_outcome(error_kind=)`：別的出口（轉送端點）打 Claude 的結果記進同一份狀態；`claude_unreachable()`：最近一次是失敗、
-  而且就在十分鐘內（交辦研究看這個決定收不收單）。
+  而且就在十分鐘內（交辦研究看這個決定收不收單）；`claude_ready_kind()`：現在不能送的種類（總開關關著、停用中），能送回 None
+  （送出前的檢查與交辦研究、夜間共用）。
 - `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
   （不花錢）看金鑰與網路通不通。
 
@@ -270,7 +272,8 @@ def hermes_reply_result(status: str, output: str, failure: Optional[tuple[str, O
     if refusal:
         return claude_failure_result("claude_refusal", "" if refusal == "refusal" else refusal, bundle.prompt_record_log,
                                      messages)
-    if status == "completed" and output.strip() and failure is None:
+    from services.hermes_jobs import answered     # 用到才載：hermes_jobs 經轉送端點會載入這個模組
+    if answered(status, output, failure, refusal):
         return GenerateReplyResult(reply=output, prompt_record_log=bundle.prompt_record_log, messages_sent=messages,
                                    error_kind=None)
     if failure is not None:
@@ -289,12 +292,25 @@ def check_claude_request(system_texts: Iterable[str], model: str) -> None:
         raise ClaudeUnavailable("系統提示詞混進只給本地模型的守則", kind="claude_guardrail")
 
 
+#: `claude_ready_kind` 的種類 → 丟 `ClaudeUnavailable` 時的說明
+_NOT_READY = {"claude_off": "Claude 總開關關著", "claude_ledger": "Claude 用量帳寫不進去，停用到重啟"}
+
+
+def claude_ready_kind() -> Optional[str]:
+    """現在不能送 Claude 的原因種類：總開關關著 `claude_off`、用量帳寫不進去而停用中 `claude_ledger`；能送回 None。
+    不看最近連不連得上（`claude_unreachable`）：那份只有乾爹工作區會記，要不要看由呼叫端決定。"""
+    if switches.current().claude_mode != "on":
+        return "claude_off"
+    if _claude_disabled:
+        return "claude_ledger"
+    return None
+
+
 def _claude_ready() -> None:
     """總開關開著、沒在停用中才送；不然丟 `ClaudeUnavailable`。"""
-    if switches.current().claude_mode != "on":
-        raise ClaudeUnavailable("Claude 總開關關著", kind="claude_off")
-    if _claude_disabled:
-        raise ClaudeUnavailable("Claude 用量帳寫不進去，停用到重啟", kind="claude_ledger")
+    kind = claude_ready_kind()
+    if kind is not None:
+        raise ClaudeUnavailable(_NOT_READY[kind], kind=kind)
 
 
 async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, Any]], turns: list[dict[str, Any]],

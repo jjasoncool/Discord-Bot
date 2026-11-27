@@ -129,10 +129,11 @@ class Research:
     @staticmethod
     def _claude_blocked() -> Optional[str]:
         """線上模型用不了的原因（收單與開跑都看）；用得了回 None。"""
-        if switches.current().claude_mode != "on":
+        from services import llm_service       # 用到才載：只要看 Claude 能不能送、最近連不連得上
+        kind = llm_service.claude_ready_kind()
+        if kind == "claude_off":
             return "線上模型暫停中，交辦研究先不收單。"
-        from services import llm_service       # 用到才載：只要看 Claude 是不是停用中、最近連不連得上
-        if llm_service.claude_status().get("disabled"):
+        if kind is not None:
             return "線上模型暫時用不了，交辦研究先不收單。"
         if llm_service.claude_unreachable():
             return "線上模型暫時連不上，交辦研究先不收單。"

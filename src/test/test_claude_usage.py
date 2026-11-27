@@ -102,13 +102,13 @@ class _Cursor:
         elif sql == cu._SQL_RESERVE:
             workspace, feature, user_id, ref, estimate, cost = params
             row = dict(id=len(db.rows) + 1, workspace=workspace, feature=feature, user_id=user_id, ref=ref,
-                       status=cu.RESERVED, cost=cost, web=0, created_at=db.now(), model="")
+                       status=cu.RESERVED, cost=cost, web=0, created_at=db.now(), model="", tokens=(0, 0, 0, 0, 0))
             db.rows.append(row)
             self.result = (row["id"],)
         elif sql == cu._SQL_SETTLE:
             row = next((r for r in db.rows if r["id"] == params[-1] and r["status"] == cu.RESERVED), None)
             if row:
-                row.update(status=cu.SETTLED, model=params[0], web=params[6], cost=params[7])
+                row.update(status=cu.SETTLED, model=params[0], web=params[6], cost=params[7], tokens=tuple(params[1:6]))
             self.result = (row["id"],) if row else None
         elif sql == cu._SQL_RELEASE:
             row = next((r for r in db.rows if r["id"] == params[0] and r["status"] == cu.RESERVED), None)
@@ -136,9 +136,12 @@ class _Cursor:
         elif sql == cu._SQL_BY_REFS:
             totals = {}
             for r in db.rows:
-                if r["workspace"] == cu.SPONSOR and r["status"] != cu.RELEASED and r["ref"] in params[0]:
-                    totals[r["ref"]] = totals.get(r["ref"], 0) + r["cost"]
-            self.rows_out = list(totals.items())
+                if r["workspace"] == params[0] and r["status"] != cu.RELEASED and r["ref"] in params[1]:
+                    fresh, cached, write_5m, write_1h, out = r["tokens"]
+                    usd, tokens_in, cache, tokens_out = totals.get(r["ref"], (0, 0, 0, 0))
+                    totals[r["ref"]] = (usd + r["cost"], tokens_in + fresh + cached + write_5m + write_1h, cache + cached,
+                                        tokens_out + out)
+            self.rows_out = [(ref, *values) for ref, values in totals.items()]
         elif sql == cu._SQL_WEB_TODAY:
             self.result = (sum(r["web"] if r["status"] == cu.SETTLED
                                else 1 if r["status"] == cu.RESERVED and r["feature"] == "web_fallback" else 0
@@ -320,6 +323,24 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(["501"], list(spent), "沒花過的串不列；夜間同名的 ref 不算")
         self.assertAlmostEqual(0.06, spent["501"], msg="跨期加總、預扣算進去、撤銷的不算")
         self.assertEqual({}, self.ledger.spent_by_refs([]), "沒有串就不查")
+
+    def test_usage_by_refs_reads_one_workspace_with_tokens(self):
+        job = cu.Charge(cu.NIGHTLY, "nightly", ref="nightly-r1-b1")
+        self.ledger.settle(self.ledger.reserve(job, 0.2), [cu.UsagePart("m-a", input_tokens=100, cache_read_tokens=900,
+                                                                       cache_write_5m_tokens=50, output_tokens=300)])
+        self.ledger.reserve(job, 0.1)
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="nightly-r1-b1"), 0.03)
+        self.ledger.reserve(cu.Charge(cu.SPONSOR, "research", user_id="111", ref="nightly-r1-b1"), 0.5)
+        used = asyncio.run(self.ledger.ausage_by_refs(["nightly-r1-b1", "nightly-r1-b2"], workspace=cu.NIGHTLY))
+        self.assertEqual(["nightly-r1-b1"], list(used))
+        usage = used["nightly-r1-b1"]
+        self.assertEqual((1050, 900, 300), (usage.input_tokens, usage.cache_read_tokens, usage.output_tokens),
+                         "輸入含讀快取與寫快取，讀快取另列")
+        settled = cu.cost_usd([cu.UsagePart("m-a", input_tokens=100, cache_read_tokens=900, cache_write_5m_tokens=50,
+                                            output_tokens=300)], PRICES)
+        self.assertAlmostEqual(settled + 0.1 + 0.03, usage.usd, msg="預扣中的照估計、網搜備援記在那件的也算；乾爹工作區同名的不算")
+        with self.assertRaises(ValueError):
+            self.ledger.usage_by_refs(["x"], workspace="其他")
 
     def test_web_searches_today_count_settled_calls_and_web_fallbacks_in_flight_since_midnight(self):
         self.clock[0] = NOW - timedelta(days=1)

@@ -21,9 +21,10 @@
   - `spent(workspace, user_id=)`：本期已用多少（含還沒結算的預扣）；`period()`：本期起訖。
   - `web_searches_today()`：今天（本機時區）Claude 網搜用了幾次（網搜備援還沒結算的每筆先算一次）；重啟後補回每天的計數用。
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數（主控台）。
-  - `spent_by_refs(refs)`：乾爹工作區裡這幾個 `ref`（乾爹串的 id）各花了多少（不分期，過往對話列每串花費用）。
+  - `usage_by_refs(refs, *, workspace=SPONSOR)` → `RefUsage`：那個工作區裡這幾個 `ref`（乾爹串的 id、Hermes 的工作編號）
+    各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串花費、研究結算用）。
   - `last_used`：最近一次結算或總覽算到的各對象（`pool`、`nightly`、`user:<id>`）→（已用, 上限），狀態面板不必查資料庫。
-  - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`、`asummary`、`aspent_by_refs`：同上，丟到這裡自己的單一執行緒跑。
+  - `areserve`、`asettle`、`arelease`、`aspent`、`aweb_searches_today`、`asummary`、`aspent_by_refs`、`ausage_by_refs`：同上，丟到這裡自己的單一執行緒跑。
     `asettle` 另外把乾爹池、夜間新跨過的門檻通知群主（狀態面板「Claude 預算」那一項）；個人的門檻交回呼叫端轉告那位乾爹。
 - `personal_notices(notices, user_id)`、`notice_line(notice)`：挑出某位乾爹自己的門檻、給他看的一句話。
 - `get_ledger()`：bot 共用的那一本帳。
@@ -140,14 +141,28 @@ _SQL_WEB_TODAY = (f"SELECT COALESCE(SUM(CASE WHEN status = '{SETTLED}' THEN web_
 _SQL_BY_FEATURE = (f"SELECT workspace, feature, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
                    f" WHERE status <> '{RELEASED}' AND created_at >= %s AND created_at < %s"
                    " GROUP BY workspace, feature ORDER BY 3 DESC")
-_SQL_BY_REFS = (f"SELECT ref, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
-                f" WHERE workspace = '{SPONSOR}' AND status <> '{RELEASED}' AND ref = ANY(%s) GROUP BY ref")
+#: 這幾個 ref 各花了多少與 token：輸入含讀快取與寫快取（讀快取另列，看有沒有吃到快取）；預扣中的照估計算進美元
+_SQL_BY_REFS = (f"SELECT ref, COALESCE(SUM(cost_usd), 0),"
+                " COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens), 0),"
+                f" COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM {_USAGE}"
+                f" WHERE workspace = %s AND status <> '{RELEASED}' AND ref = ANY(%s) GROUP BY ref")
 _SQL_TOP_USERS = (f"SELECT user_id, SUM(cost_usd) FROM {_USAGE}"
                   f" WHERE workspace = '{SPONSOR}' AND user_id IS NOT NULL AND status <> '{RELEASED}'"
                   " AND created_at >= %s AND created_at < %s GROUP BY user_id ORDER BY 2 DESC LIMIT %s")
 
 #: 帳的資料庫工作都在這條執行緒上跑（見規則）
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="claude-ledger")
+
+
+@dataclass(frozen=True)
+class RefUsage:
+    """一個 ref（乾爹串、一件 Hermes 工作）花了多少：美元（預扣中的照估計）、輸入 token（含讀快取與寫快取）、其中讀快取的、
+    輸出 token。"""
+
+    usd: float
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
+    output_tokens: int = 0
 
 
 class LedgerError(RuntimeError):
@@ -454,14 +469,21 @@ class ClaudeLedger(PgStore):
                        top_users=top_users, web_searches_today=searches)
 
     @_db_errors
-    def spent_by_refs(self, refs: Iterable[str]) -> dict[str, float]:
+    def usage_by_refs(self, refs: Iterable[str], *, workspace: str = SPONSOR) -> dict[str, RefUsage]:
+        if workspace not in (SPONSOR, NIGHTLY):
+            raise ValueError(f"不認得的工作區：{workspace}")
         refs = [str(ref) for ref in refs]
         if not refs:
             return {}
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_BY_REFS, (refs,))
-            return {str(ref): float(usd) for ref, usd in cur.fetchall()}
+            cur.execute(_SQL_BY_REFS, (workspace, refs))
+            return {str(ref): RefUsage(usd=float(usd), input_tokens=int(tokens_in), cache_read_tokens=int(cached),
+                                       output_tokens=int(tokens_out))
+                    for ref, usd, tokens_in, cached, tokens_out in cur.fetchall()}
+
+    def spent_by_refs(self, refs: Iterable[str]) -> dict[str, float]:
+        return {ref: usage.usd for ref, usage in self.usage_by_refs(refs).items()}
 
     async def _run(self, fn: Callable[..., T], *args: Any) -> T:
         return await asyncio.get_running_loop().run_in_executor(_EXECUTOR, functools.partial(fn, *args))
@@ -479,6 +501,9 @@ class ClaudeLedger(PgStore):
 
     async def aspent_by_refs(self, refs: Iterable[str]) -> dict[str, float]:
         return await self._run(self.spent_by_refs, list(refs))
+
+    async def ausage_by_refs(self, refs: Iterable[str], *, workspace: str = SPONSOR) -> dict[str, RefUsage]:
+        return await self._run(functools.partial(self.usage_by_refs, workspace=workspace), list(refs))
 
     async def aspent(self, workspace: str, user_id: Optional[str] = None) -> float:
         return await self._run(self.spent, workspace, user_id)

@@ -12,7 +12,8 @@
   （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user，不是就丟 ValueError、什麼都不送）；
   `wrap_up_at=None` 不請它收尾；`model_options` 原樣交給這次 run；`tools`、`tool_names`、`allowed_tools`、`log_queries`
   （對話工作的 bot 工具與放行的工具）原樣登記到轉送端點。
-- `JobResult`：做完的樣子。`status` 是 Hermes 的 `completed`／`failed`／`cancelled`，或 bot 自己判的 `timeout`
+- `JobResult`：做完的樣子（`answered`：`output` 能不能當回答，規則在 `answered(status, output, failure, refusal)`，
+  交給 Hermes 的對話換回答也用它）。`status` 是 Hermes 的 `completed`／`failed`／`cancelled`，或 bot 自己判的 `timeout`
   （超過時間叫停）、`lost`（問不到狀態、Hermes 重開後回 unknown）、`start_failed`（沒開成）。只有 `completed` 的
   `output` 是報告；其他狀態的 `output` 可能是空字串、半句話或 Hermes 的英文中斷訊息，不能當報告。另有 `spent_usd`、
   `notices`（新跨過的額度門檻）、`sources`（用到的 Claude 網搜來源，交報告時要附上）、`cost_complete`（結算有沒有
@@ -29,7 +30,7 @@
 - `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `cloud_llm.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
   run id）：`add`、`get`、`update(job_id, expect=, **欄位)`（給了 `expect` 就只在狀態是其中之一時才改，回有沒有改到：
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
-  `queued_before(job_id)`、`expire_quotes(before, now)`（過期沒確認的報價取消、清題目）、`cancel_for_thread(thread_id, now)`
+  `queued_before(job_id)`、`ids_since(kind, since)`（這段時間開過的工作編號，照它讀用量帳）、`expire_quotes(before, now)`（過期沒確認的報價取消、清題目）、`cancel_for_thread(thread_id, now)`
   （串刪掉時：還沒開始的取消、清題目，回還在跑的）；同步的，呼叫端丟執行緒。`HermesJob`：一列。`HermesStoreError`：資料庫錯誤。
 - `soul_text()`：Hermes 預設 profile 的身分檔內容；`write_soul(path)`：內容有變才寫，回有沒有寫。
 - `affinity_keys(job_id, profile=)`：Hermes 打轉送時 `session_affinity_header` 會帶的兩種值。
@@ -75,6 +76,7 @@ import re
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional, Union
 
 import aiohttp
@@ -162,6 +164,17 @@ class JobResult:
     refusal: Optional[str] = None
     #: bot 工具端點替這件執行過的工具呼叫（回應紀錄用）
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def answered(self) -> bool:
+        """`output` 能不能當回答（規則見 `answered`）。"""
+        return answered(self.status, self.output, self.failure, self.refusal)
+
+
+def answered(status: str, output: str, failure: Optional[tuple[str, Optional[str]]], refusal: Optional[str]) -> bool:
+    """Hermes 做完的一件能不能當回答：做完、有字、轉送端點沒記沒送成的原因、也沒被 Claude 擋下。Hermes 遇到錯誤會自己
+    收尾成一般的回答（英文的中斷訊息、半句話），只看狀態與有沒有字會把那段當成回答。"""
+    return status == "completed" and bool((output or "").strip()) and failure is None and refusal is None
 
 
 def check_job_id(job_id: str) -> str:
@@ -580,6 +593,7 @@ _SQL_EXPIRE = (f"UPDATE {_TABLE} SET status = 'cancelled', topic = NULL, finishe
 _SQL_CANCEL_THREAD = (f"UPDATE {_TABLE} SET status = 'cancelled', topic = NULL, finished_at = %s"
                       " WHERE thread_id = %s AND status IN ('quoted', 'queued')")
 _SQL_RUNNING_THREAD = f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE} WHERE thread_id = %s AND status = 'running'"
+_SQL_IDS_SINCE = f"SELECT job_id FROM {_TABLE} WHERE kind = %s AND created_at >= %s ORDER BY created_at, job_id"
 _SQL_BEFORE = (f"SELECT count(*) FROM {_TABLE} t, {_TABLE} me WHERE me.job_id = %s AND t.status = 'queued'"
                " AND t.job_id <> me.job_id AND ((t.kind = 'research') > (me.kind = 'research')"
                " OR ((t.kind = 'research') = (me.kind = 'research') AND (t.created_at, t.job_id) < (me.created_at, me.job_id)))")
@@ -693,6 +707,14 @@ class HermesJobStore(PgStore):
         with self._cursor() as cur:
             cur.execute(_SQL_WITH_STATUS, (status,))
             return [self._row(row) for row in cur.fetchall()]
+
+    @_store_errors
+    def ids_since(self, kind: str, since: datetime) -> list[str]:
+        """這段時間開過的這一種工作的編號（不管狀態）：照工作編號讀用量帳就是這段時間花了多少（預扣中、重啟中斷的也算）。"""
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_IDS_SINCE, (kind, since))
+            return [str(row[0]) for row in cur.fetchall()]
 
     @_store_errors
     def queued_before(self, job_id: str) -> int:
