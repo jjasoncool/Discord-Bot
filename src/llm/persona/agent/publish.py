@@ -147,18 +147,33 @@ def withhold_reason(
     return None
 
 
-def find_group_slang(changes_by_author: Mapping[str, Any], nicknames: Iterable[str]) -> frozenset[str]:
-    """被 ≥`GROUP_SLANG_MIN_PEOPLE` 個人的描述寫成口頭禪的詞。看每人最新版本的全部條目
-    （不只過門檻的）——流行語判斷要看「多少人被這樣寫」，跟這條會不會被挑中無關。
+def group_slang_evidence(changes_by_author: Mapping[str, Any], nicknames: Iterable[str]) -> dict[str, dict[str, list[str]]]:
+    """被 ≥`GROUP_SLANG_MIN_PEOPLE` 個人的描述寫成口頭禪的詞 → {那個人: 寫這條時附的佐證訊息 id}。看每人最新版本的
+    全部條目（不只過門檻的）——流行語判斷要看「多少人被這樣寫」，跟這條會不會被挑中無關。
     群友的名字不算流行語（那是在叫人，另一條規則處理）。"""
     parts = name_parts(nicknames)
-    people: dict[str, set[str]] = {}
+    found: dict[str, dict[str, list[str]]] = {}
     for author_id, changes in changes_by_author.items():
         for item in agent_tools._persona_items(changes):
-            for term in _catchphrase_terms(item["text"]):
-                if not names_member(term, parts, allow_longer=True):
-                    people.setdefault(term, set()).add(str(author_id))
-    return frozenset(t for t, who in people.items() if len(who) >= GROUP_SLANG_MIN_PEOPLE)
+            terms = [t for t in _catchphrase_terms(item["text"]) if not names_member(t, parts, allow_longer=True)]
+            ids = changes[item["n"] - 1].get("evidence_msg_ids") if terms else None
+            for term in terms:
+                found.setdefault(term, {}).setdefault(str(author_id), []).extend(
+                    str(i) for i in (ids if isinstance(ids, list) else []))
+    return {term: who for term, who in found.items() if len(who) >= GROUP_SLANG_MIN_PEOPLE}
+
+
+def find_group_slang(changes_by_author: Mapping[str, Any], nicknames: Iterable[str]) -> frozenset[str]:
+    """群內流行語（見 `group_slang_evidence`）。"""
+    return frozenset(group_slang_evidence(changes_by_author, nicknames))
+
+
+def guild_group_slang_evidence(guild_id: Any, member_names: Mapping[str, list[str]]) -> dict[str, dict[str, list[str]]]:
+    """整個伺服器現在的群內流行語與佐證（夜間資料庫收候選用）。同步（讀 DB），呼叫端丟 executor。名字表見 `build_plans`。"""
+    versions, persons = load_guild_state(guild_id)
+    nicknames = member_nicknames(persons, member_names, people=versions)
+    parts = frozenset().union(*(name_parts((label, *nicks)) for label, nicks in nicknames.values()))
+    return group_slang_evidence({a: row["changes"] for a, row in versions.items()}, parts)
 
 
 def select_lite(

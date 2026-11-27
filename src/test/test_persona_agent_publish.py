@@ -431,6 +431,14 @@ class GroupSlangTests(unittest.TestCase):
         }, nicknames=[])
         self.assertEqual(slang, {"484"}, "只有一個人被這樣寫的是他自己的口頭禪")
 
+    def test_slang_comes_with_each_persons_evidence_ids(self):
+        """夜間資料庫收候選要從佐證訊息核對：每個人寫這條時附的訊息 id 跟著詞交出去。"""
+        one, two = item("口頭禪「484」", ago(1), ago(3)), item("句尾愛掛「484」當語氣詞", ago(2))
+        evidence = publish.group_slang_evidence({"1": [item("跟大家很熟", ago(5)), one], "2": [two]}, nicknames=[])
+        self.assertEqual(evidence, {"484": {"1": [str(i) for i in one["evidence_msg_ids"]],
+                                            "2": [str(i) for i in two["evidence_msg_ids"]]}})
+        self.assertEqual(publish.find_group_slang({"1": [one], "2": [two]}, nicknames=[]), {"484"})
+
     def test_member_nicknames_are_not_slang(self):
         """「阿喵」被兩個人寫成口頭禪，其實是在叫群友——那是歸因錯誤（另一條規則擋），不是流行語。"""
         slang = publish.find_group_slang({

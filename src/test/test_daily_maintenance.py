@@ -42,7 +42,7 @@ GUILD = SimpleNamespace(id=9, emojis=[])
 
 
 class _Steps:
-    """把四個步驟換成假函式，記下呼叫順序與參數；`fail` 指定哪幾步要炸；`gate` 讓 ③ 卡住等放行。"""
+    """把五個步驟換成假函式，記下呼叫順序與參數；`fail` 指定哪幾步要炸；`gate` 讓 ③ 卡住等放行。"""
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
@@ -72,11 +72,16 @@ class _Steps:
         async def publish(**kwargs):
             steps._record("④", kwargs)
 
+        def slang(guild, names):
+            steps._record("⑤", {"guild": guild, "member_names": names})
+            return 0
+
         return [
             mock.patch.object(extractor, "refresh_emoji_dictionary", emoji),
             mock.patch.object(signature, "run_signature_tag_sweep", sweep),
             mock.patch.object(agent_batch, "run_batch", batch),
             mock.patch.object(agent_publish, "run_publish", publish),
+            mock.patch("llm.ambient.ambient_knowledge.collect_slang", slang),
             mock.patch.object(agent_publish, "effective_publish_mode", lambda: "on"),
             mock.patch.object(member_names, "member_names_from_guild", lambda guild: {"1": ["甲"]}),
             mock.patch.object(llm_settings, "PersonaAgentSettings", lambda: SimpleNamespace(enabled=steps.agent_enabled)),
@@ -98,31 +103,32 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(patch)
         self.addCleanup(stack.close)
 
-    async def test_runs_four_steps_in_order(self):
+    async def test_runs_five_steps_in_order(self):
         await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④"])
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"])
+        self.assertEqual(self.steps.kwargs_of("⑤"), {"guild": GUILD, "member_names": {"1": ["甲"]}})
         batch = self.steps.kwargs_of("③")
         self.assertEqual((batch["guild_id"], batch["model"], batch["member_names"]), (9, "主模型", {"1": ["甲"]}))
         publish = self.steps.kwargs_of("④")
         self.assertEqual((publish["guild_id"], publish["mode"], publish["member_names"]), (9, "on", {"1": ["甲"]}))
 
     async def test_each_failure_is_logged_and_the_rest_still_runs(self):
-        self.steps.fail = {"①", "②", "③"}
+        self.steps.fail = {"①", "②", "③", "④"}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
             await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④"])
-        self.assertEqual(len([line for line in logs.output if "失敗" in line]), 3)
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"], "④ 發布失敗、或發布關掉，候選照樣收")
+        self.assertEqual(len([line for line in logs.output if "失敗" in line]), 4)
 
     async def test_agent_disabled_skips_the_batch_only(self):
         self.steps.agent_enabled = False
         await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "④"])
+        self.assertEqual(self.steps.names(), ["①", "②", "④", "⑤"])
 
-    async def test_publish_failure_is_logged_not_raised(self):
-        self.steps.fail = {"④"}
+    async def test_last_step_failure_is_logged_not_raised(self):
+        self.steps.fail = {"⑤"}
         with self.assertLogs(LOGGER, level="ERROR"):
             await dm.run_once(GUILD)                  # 最後一步失敗也不能往外丟：排程那層會當成整輪失敗
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④"])
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"])
 
     async def test_a_second_round_does_not_overlap_a_running_one(self):
         self.steps.gate = asyncio.Event()
@@ -143,9 +149,9 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
             if second is not None and not second.done():
                 second.cancel()
         await first
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④"])
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"])
         await dm.run_once(GUILD)                      # 跑完之後要能再跑
-        self.assertEqual(self.steps.names()[-4:], ["①", "②", "③", "④"])
+        self.assertEqual(self.steps.names()[-5:], ["①", "②", "③", "④", "⑤"])
 
     async def test_no_guild_does_nothing(self):
         with self.assertLogs(LOGGER, level="WARNING"):

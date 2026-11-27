@@ -16,6 +16,11 @@
   - 白天收候選：開關 knowledge_mode 是 dry_run 或 on、夜間不讀的頻道清單設過、不是清單裡的頻道或私人討論串、不是 bot 或
     webhook、詞不是群友的名字，才收；一般訊息記發問的人與訊息，/askai 記指令的 id；討論串存上層頻道與串本身；收候選出錯
     不往外丟；on_message 與 /askai 都有接上
+  - 插話查過的詞：只收問意思、問梗的查詢（查事實的不收），去掉記號與版本號後最長一段在她看到的群友訊息裡原樣出現才收
+    （大小寫不分、英數要字界），出處是那一則、連查詢字與前幾筆結果；詞裡有群友名字（含暱稱、名字加別的字）、bot 的訊息、
+    不能讀的頻道不收；生成完就收
+  - 群內流行語：佐證要是那個人講的、沒被刪、原樣有這個詞、在能讀的頻道（私人討論串、排除的頻道不算），核對完還有 ≥2 人
+    才收，每則佐證一列；開關關著、清單沒設不收
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -460,6 +465,128 @@ class CollectSightingsTests(unittest.TestCase):
         self.assertIn("ambient_knowledge.collect_askai(question, interaction)",
                       inspect.getsource(lc.LLMCommands._handle_askai_request))
 
+
+
+class LookupSightingsTests(CollectSightingsTests):
+    """插話時琇紫查過的詞（沿用上面那組頻道、開關、清單）。"""
+
+    def test_the_term_is_the_part_of_the_query_that_was_said(self):
+        cases = {
+            ("何意味 梗 意思", ("何意味是什麼梗啊",)): ("何意味", 0),
+            ("MyGO 是什麼", ("今天好累", "樓上 mygo 好看")): ("MyGO", 1),
+            ("何意味是什麼梗", ("何意味 好好笑",)): ("何意味", 0),
+            ("484 意思", ("這也 484",)): ("484", 0),
+            ("鎖暝 意思", ("3.7 的鎖暝好強",)): ("鎖暝", 0),
+            ("the rizz meaning", ("the rizz is real",)): ("rizz", 0),
+            ("Blue Archive 是什麼", ("blue archive 好玩嗎",)): ("Blue Archive", 0),
+            # 對話裡沒有原樣出現
+            ("割韭菜 意思", ("又在割 韭菜",)): None,
+            # 不是在問意思：查事實，字雖然是群友剛講的也不收
+            ("鎖暝 強不強", ("鎖暝強不強啊",)): None,
+            ("RTX 5090 規格", ("5090 規格多少",)): None,
+            ("台北 天氣", ("台北今天好熱",)): None,
+            ("USD TWD 匯率", ("美金 匯率 多少",)): None,
+            # 版本號不是詞
+            ("3.7 意思", ("3.7 更新了",)): None,
+        }
+        for (query, texts), expected in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(ak.lookup_term(query, list(texts)), expected)
+
+    def test_a_lookup_found_in_the_chat_is_collected_with_its_results(self):
+        top = ({"title": "何意味", "url": "https://a.example", "snippet": "網路用語"},)
+        said = self.message("何意味是什麼梗啊")
+        bot_line = SimpleNamespace(**{**vars(self.message("何意味")), "author": SimpleNamespace(id=99, bot=True)})
+        (row,) = ak.lookup_sightings([("何意味 梗 意思", top)], [bot_line, said], guild=self.guild)
+        self.assertEqual((row.term, row.origin, row.query, row.results, row.message_id, row.author_id),
+                         ("何意味", "lookup", "何意味 梗 意思", top, 9001, 7))
+
+    def test_lookups_that_should_not_be_collected(self):
+        said = self.message("小明 又來了 何意味")
+        self.assertEqual(ak.lookup_sightings([("小明 是誰", ())], [said], guild=self.guild), [], "群友的名字")
+        self.assertEqual(ak.lookup_sightings([("小明哥 意思", ())], [self.message("小明哥好帥")], guild=self.guild), [],
+                         "群友的名字加別的字")
+        self.assertEqual(ak.lookup_sightings([("何意味 意思", ())], [self.message("何意味", channel=500)], guild=self.guild),
+                         [], "清單裡的頻道")
+        self.assertEqual(ak.lookup_sightings([("何意味 意思", ())], [self.message("何意味", bot=True)], guild=self.guild), [],
+                         "bot 的訊息不算出處")
+        self.assertEqual(len(ak.lookup_sightings([("何意味 意思", ())], [said], guild=self.guild)), 1)
+        self.switch.knowledge_mode = "off"
+        self.assertEqual(ak.lookup_sightings([("何意味 意思", ())], [said], guild=self.guild), [], "開關關著")
+
+    def test_only_real_web_and_intel_lookups_count(self):
+        from llm.ambient import ambient_search
+
+        records = [
+            {"tool": "web_search", "query": "何意味 意思", "verdict": "ok", "kind": "general", "top": [{"url": "u"}]},
+            {"tool": "search", "query": "鎖暝 一圖流", "verdict": "recorded"},
+            {"tool": "web_search", "query": "Taipei", "verdict": "ok", "kind": "weather"},
+            {"tool": "chat_search", "query": "誰說過", "verdict": "ok"},
+            {"tool": "web_search", "query": "小明", "verdict": "blocked:名字"},
+            {"tool": "web_search", "query": "第二次", "verdict": "second_call"},
+        ]
+        self.assertEqual(ambient_search.looked_up(records), [("何意味 意思", ({"url": "u"},)), ("鎖暝 一圖流", ())])
+        self.assertEqual(ambient_search.looked_up(None), [])
+
+    def test_wired_after_ambient_generation(self):
+        import inspect
+        from llm.ambient import ambient_reply
+
+        source = inspect.getsource(ambient_reply)
+        self.assertIn("ambient_knowledge.collect_lookups(ambient_search.looked_up(", source)
+        self.assertLess(source.index("await _generate(inputs"), source.index("collect_lookups("))
+        self.assertLess(source.index("collect_lookups("), source.index('if outcome == "insult"'), "不管有沒有開口都收")
+
+
+
+class SlangSightingsTests(CollectSightingsTests):
+    """群內流行語：人格 agent 寫的佐證要一則一則核對。"""
+
+    def row(self, mid, author, content, channel=100, *, thread=None, deleted=False):
+        return {"message_id": str(mid), "guild_id": "1", "channel_id": str(channel), "thread_id": str(thread) if thread else None,
+                "author_id": str(author), "content": content, "created_at": datetime(2026, 11, 20, 23, 0, tzinfo=APP_TZ),
+                "is_deleted": deleted}
+
+    def test_checked_evidence_from_two_people_becomes_sightings(self):
+        evidence = {"484": {"7": ["1", "2"], "8": ["3"]}}
+        rows = {"1": self.row(1, 7, "這也 484"), "2": self.row(2, 7, "沒講到"), "3": self.row(3, 8, "484 喔", thread=201)}
+        found = ak.slang_sightings(evidence, rows, guild=self.guild)
+        self.assertEqual([(s.term, s.origin, s.message_id, s.author_id, s.channel_id, s.thread_id) for s in found],
+                         [("484", "slang", 1, 7, 100, None), ("484", "slang", 3, 8, 100, 201)])
+        self.assertEqual(found[0].seen_on, date(2026, 11, 20), "日期是那則訊息的，不是這一輪的")
+
+    def test_evidence_that_does_not_check_out_is_dropped(self):
+        rows = {"1": self.row(1, 7, "這也 484"),
+                "2": self.row(2, 9, "484", ),                      # 不是那個人講的
+                "3": self.row(3, 8, "484", deleted=True),           # 被刪了
+                "4": self.row(4, 8, "484", channel=500),            # 排除的頻道
+                "5": self.row(5, 8, "484", thread=202),             # 私人討論串
+                "6": self.row(6, 8, "完全沒提")}                      # 原文沒有這個詞
+        evidence = {"484": {"7": ["1"], "8": ["2", "3", "4", "5", "6", "missing"]}}
+        self.assertEqual(ak.slang_sightings(evidence, rows, guild=self.guild), [], "核對完只剩一個人：不收")
+
+    def test_nothing_is_collected_when_switched_off_or_unset(self):
+        evidence = {"484": {"7": ["1"], "8": ["3"]}}
+        rows = {"1": self.row(1, 7, "484"), "3": self.row(3, 8, "484")}
+        self.switch.knowledge_mode = "off"
+        self.assertEqual(ak.slang_sightings(evidence, rows, guild=self.guild), [])
+        self.assertEqual(ak.collect_slang(self.guild, {}), 0)
+        self.switch.knowledge_mode = "dry_run"
+        self.excluded = None
+        self.assertEqual(ak.slang_sightings(evidence, rows, guild=self.guild), [])
+
+    def test_collect_reads_the_evidence_and_writes(self):
+        from llm.persona.agent import publish
+        from llm.storage import raw_message_store
+
+        store = SimpleNamespace(add_sightings=mock.Mock(return_value=2))
+        rows = {"1": self.row(1, 7, "484"), "3": self.row(3, 8, "484")}
+        with mock.patch.object(publish, "guild_group_slang_evidence", lambda gid, names: {"484": {"7": ["1"], "8": ["3"]}}), \
+                mock.patch.object(raw_message_store, "messages_by_id", lambda ids: {k: v for k, v in rows.items() if k in ids}), \
+                mock.patch.object(ak, "KnowledgeStore", lambda: store):
+            self.assertEqual(ak.collect_slang(self.guild, {"7": ["甲"]}), 2)
+        (written,) = store.add_sightings.call_args.args
+        self.assertEqual([s.message_id for s in written], [1, 3])
 
 
 if __name__ == "__main__":

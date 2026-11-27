@@ -11,7 +11,10 @@
 - `prepare(question, *, now, names, trace_id, chat=)`：開關開著、今天還有額度，就準備這次插話的那組工具（情報的 search＋
   web_search，`ambient_chat_search_mode` 開著再加 chat_search）；否則回 None（照原本的方式生成）。`names` 是取群友名字
   片段的 async 函式，第一次要檢查查詢字時才呼叫；`chat` 是建出「鎖在這個頻道的聊天紀錄搜尋」的函式，真的要查才呼叫。
-- `AmbientSearchTools`：交給 `LLMService.generate_reply(tool_runner=…)` 的那組工具；`records` 是這次查了什麼，
+- `looked_up(records)`：這次真的去查的網路、情報搜尋（查詢字, 前幾筆），夜間資料庫收候選用。
+- `AmbientSearchTools`：交給 `LLMService.generate_reply(tool_runner=…)` 的那組工具；`records` 是這次查了什麼
+  （工具、查詢字、判定，網路搜尋另有題目類型 `kind`，網路與情報搜尋查到的話另有前幾筆 `top`：夜間資料庫的候選從這幾個網址
+  開始查證），
   `web_calls` 是網路搜尋那一組的呼叫紀錄（用到 Claude 網搜備援時送出的回覆要附來源）。
 - `name_parts_for(guild, participant_ids)`：全伺服器成員的 Discord 名字加在場的人自介、印象裡的暱稱，切成比對片段。
 - `NUDGE`、`RECORD_MODE_NOTE`：查滿時提醒模型的話、記錄模式回給模型的話。
@@ -174,18 +177,54 @@ class AmbientSearchTools:
             if reason:
                 record["verdict"] = f"blocked:{reason}"
                 return {"error": f"查詢字裡有群友的名字或帳號（{reason}），這類不上網查；請就手上的資料直接決定"}
+        if name == _WEB_TOOL:
+            record["kind"] = str(args.get("kind") or "general")
         if self.mode == "dry_run":
             record["verdict"] = "recorded"
             return {"results": [], "note": RECORD_MODE_NOTE}
         runner = self._web if name == _WEB_TOOL else self._chat() if name == _CHAT_TOOL else self._intel
         payload = json.loads(await runner.execute(name, arguments))
         record["verdict"] = "error" if "error" in payload else "ok"
+        if name != _CHAT_TOOL:
+            record["top"] = _top_results(payload)
         return payload
 
     async def _names_in(self, query: str) -> Optional[str]:
         if self._parts is None:
             self._parts = list(await self._names())
         return query_names_member(query, self._parts)
+
+
+#: 查到的留前幾筆（標題、網址、摘要）在紀錄裡
+TOP_RESULTS = 3
+#: 網路搜尋的這幾種題目查的是答案（天氣、匯率），不是在查一個詞
+_ANSWER_KINDS = frozenset({"weather", "currency"})
+#: 真的送出去查了（或記錄模式照記）的判定；被擋、超額、格式不對、第二次的都不算
+_LOOKED_UP = frozenset({"ok", "recorded", "error", "failed"})
+
+
+def looked_up(records: Optional[Iterable[dict[str, Any]]]) -> list[tuple[str, tuple[dict[str, str], ...]]]:
+    """這次插話真的去查的網路、情報搜尋：（查詢字, 前幾筆）。聊天紀錄搜尋、天氣與匯率、被名字檢查擋下的不算。"""
+    out = []
+    for record in records or ():
+        if record.get("tool") not in (_WEB_TOOL, _INTEL_SEARCH) or record.get("verdict", "ok") not in _LOOKED_UP:
+            continue
+        if record.get("kind") in _ANSWER_KINDS or not record.get("query"):
+            continue
+        out.append((str(record["query"]), tuple(record.get("top") or ())))
+    return out
+
+
+def _top_results(payload: Any) -> list[dict[str, str]]:
+    hits = payload.get("results") if isinstance(payload, dict) else None
+    top = []
+    for hit in hits if isinstance(hits, list) else []:
+        if isinstance(hit, dict) and hit.get("url"):
+            top.append({"title": str(hit.get("title") or "")[:150], "url": str(hit["url"])[:300],
+                        "snippet": str(hit.get("snippet") or "")[:200]})
+        if len(top) >= TOP_RESULTS:
+            break
+    return top
 
 
 async def prepare(question: str, *, now: Callable[[], datetime], names: NamesProvider, trace_id: str = "-",

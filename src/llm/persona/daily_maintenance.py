@@ -1,20 +1,22 @@
-"""每日 04:00 維護的編排：四個步驟照順序跑一次，加上「什麼時候跑、錯過要補跑」的排程。
+"""每日 04:00 維護的編排：五個步驟照順序跑一次，加上「什麼時候跑、錯過要補跑」的排程。
 
 架構定位：功能層（`llm/persona`）。只決定步驟順序與失敗怎麼隔離，每一步的實作在各自的模組。
   - 上層（誰呼叫）：`discord_bot` 在 on_ready 用 `supervise` 掛 `schedule_loop`；手動測試可直接呼叫 `run_once`。
   - 下層（呼叫誰）：`llm.persona.personality_extractor`（① 補表情字典、上次萃取時間）、`llm.persona.signature_tag_extractor`（②）、
-    `llm.persona.agent.batch`（③ persona agent）、`llm.persona.agent.publish`（④ 發布精簡版）、`llm.persona.member_names`（名字表）、
+    `llm.persona.agent.batch`（③ persona agent）、`llm.persona.agent.publish`（④ 發布精簡版）、
+    `llm.ambient.ambient_knowledge`（⑤ 群內流行語記成夜間資料庫的候選）、`llm.persona.member_names`（名字表）、
     `sys_settings`（模型名稱、agent 開關）。
 
 介面：
-  - `run_once(guild)`：跑一次四步；已經有一輪在跑就記 INFO 跳過。
+  - `run_once(guild)`：跑一次五步；已經有一輪在跑就記 INFO 跳過。
   - `schedule_loop(bot)`：先等 60 秒 → 啟動補跑檢查 → 每天 04:00 跑一次；給 `supervise`。
   - `catch_up_if_missed(bot, *, now=None)`：上次寫入早於上一個該跑的 04:00 就補跑一次，回傳有沒有補。
   - `last_scheduled_run(now)`／`next_run(now)`：上一個該跑、下一個要跑的 04:00。
 
 規則：
   - 每一步各自接例外、失敗不拖累後面；同一時間只跑一輪（`_running`）。
-  - ③ 排在 ① ② 之後：它吃 GPU、跑最久；④ 排最後，把每個人最新的精簡版寫進 auto_personality。
+  - ③ 排在 ① ② 之後：它吃 GPU、跑最久；④ 把每個人最新的精簡版寫進 auto_personality；⑤ 在 ④ 之後，用的是同一份最新版本。
+    ⑤ 不掛在 ④ 裡：④ 的發布關掉時候選照樣要收。
   - 各步驟的模組在第一次跑時才 import：啟動不載入 agent 那一大串，改了程式也會在下一個 04:00 用到新版。
   - 名字表（顯示名稱＋伺服器暱稱＋全域名稱）③④ 用同一份，agent 的歸因與發布的擋名字規則才會一致。
 
@@ -52,7 +54,7 @@ def _scheduled_model() -> Optional[str]:
 
 
 async def run_once(guild) -> bool:
-    """跑一次四步：① emoji 字典 → ② 招牌梗衰減 → ③ persona agent → ④ 發布精簡版。回 True＝這次有跑，False＝沒 guild 或已有一輪在跑。"""
+    """跑一次五步：① emoji 字典 → ② 招牌梗衰減 → ③ persona agent → ④ 發布精簡版 → ⑤ 群內流行語記成夜間資料庫的候選。回 True＝這次有跑，False＝沒 guild 或已有一輪在跑。"""
     global _running
     if guild is None:
         logger.warning("每日維護：無可用 guild")
@@ -108,6 +110,13 @@ async def _run_steps(guild) -> None:
         await run_publish(guild_id=guild.id, mode=effective_publish_mode(), member_names=_member_names())
     except Exception as exc:
         logger.error("persona 精簡版發布失敗: %s", exc, exc_info=True)
+
+    # ⑤ 夜間資料庫的候選：群內流行語（④ 算出來就丟掉；開關關著或排除清單沒設就不收）
+    try:
+        from llm.ambient.ambient_knowledge import collect_slang
+        await asyncio.get_running_loop().run_in_executor(None, collect_slang, guild, _member_names())
+    except Exception as exc:
+        logger.error("夜間候選（群內流行語）收集失敗: %s", exc, exc_info=True)
 
 
 def last_scheduled_run(now: datetime) -> datetime:

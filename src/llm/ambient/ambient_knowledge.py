@@ -27,7 +27,11 @@
 - 白天收候選（寫進 `knowledge.sightings`，晚上照它挑要查的詞）：`collecting()` → 現在收不收（收的話回夜間不讀的頻道清單）；
   `asked_sightings_in_message(message)`／`collect_asked(message)`：一般訊息裡的「X 是什麼」（`on_message` 叫，有才丟背景寫）；
   `asked_sightings_in_askai(question, *, guild, channel, interaction_id, user_id, at)`／`collect_askai(question, interaction)`：
-  /askai 的問題。
+  /askai 的問題；
+  `lookup_sightings(looked, messages, *, guild)`／`collect_lookups(...)`：插話時琇紫查過的詞（`looked` 是
+  `ambient_search.looked_up` 的結果，`messages` 是她這次看到的訊息、新的在前）；`lookup_term(query, texts)`：查詢字裡哪一段
+  是對話裡原樣出現的詞；`slang_sightings(evidence, rows, *, guild)`／`collect_slang(guild, member_names)`：人格 agent 算出的
+  群內流行語（每天 04:00 維護、人格發布之後叫）。
 
 規則：
 - 只比訊息本文，不比顯示名稱（很多暱稱就是角色名）。英數的詞要前後都是字界；中文兩個字以下的詞要前後都是字界
@@ -42,6 +46,14 @@
 - 收候選的前提：開關 `knowledge_mode` 是 dry_run 或 on、群主設過夜間不讀的頻道清單（還沒設就一個都不收）、不是清單裡的頻道、
   不是私人討論串（`channel_registry.knowledge_channel_excluded`；乾爹串在 `on_message` 開頭就交出去了）。詞裡有群友名字的不收
   （跟查詢字出網前同一套檢查：名字在詞裡任何位置都算，名字含自介、印象裡的暱稱）：「某某是誰」問的常是群友，候選晚上會送去查。寫不進資料庫只記一行警告，不重試：同一個詞還會再被問到。
+- 插話查過的詞只收「問意思、問梗」的查詢（查詢字有「意思」「梗」「是什麼」「meaning」這類記號）：沒有記號的是查事實
+  （規格、天氣、新聞、遊戲資料），查詢字裡的字多半也是群友剛講的，收了會把「規格」「匯率」當成詞。去掉記號後，挑最長的一段
+  在她看到的某一則群友訊息裡原樣出現，那則就是出處；對不上（她改寫了、翻成英文）就不收。英數的詞要前後是字界
+  （「su」不算出現在 super 裡）；中文的詞照原樣出現就算，不像比對條目那樣要求兩字以下的有字界：這個詞是她看了對話才寫進
+  查詢的，「3.7 的鎖暝好強」裡的「鎖暝」就是她查的那個。版本號、數字不算詞。不管最後有沒有開口都收：查了就代表群裡在講。
+- 群內流行語的佐證要一則一則核對：是那個人自己講的、沒被刪、原樣有這個詞（描述是模型寫的，佐證不一定真的有這個詞）、
+  在能讀的頻道（人格 agent 讀全部頻道，包括排除的與私人討論串）；核對完還有 ≥2 個人講過才收，每則佐證一列。同一個詞
+  每晚都會再算出來，靠「同一則、同一個詞、同一個來源只記一次」不重複多記。
 - 退回要馬上生效：退回的詞義先從手上的清單拿掉，而且在「退回之後才開始讀」的那一次讀成功之前，讀回來的都再濾一次
   （退回時剛好有一次在讀，讀到的是退回前的資料；重讀失敗則留著舊清單，舊清單裡也已經拿掉了）。
 """
@@ -515,3 +527,135 @@ def collect_askai(question: str, interaction) -> None:
             user_id=interaction.user.id, at=interaction.created_at))
     except Exception as exc:  # 邊界：收候選出錯不能擋這題回答
         logger.warning("收 /askai 的夜間候選失敗：%s", exc, exc_info=True)
+
+
+#: 查詢字在問「這是什麼意思、什麼梗」的記號（模型照查詢規則查不懂的詞時會加）；沒有這類記號的是查事實（規格、天氣、
+#: 新聞、遊戲資料），不收
+_MEANING_MARKERS = ("是什麼意思", "是什麼梗", "是啥意思", "是啥梗", "什麼意思", "啥意思", "什麼梗", "是什麼", "是啥", "是誰",
+                    "意思", "梗", "由來", "出處")
+_MEANING_WORDS = frozenset({"meaning", "meme", "mean", "means", "slang"})
+#: 去掉記號後，查詢字裡還會有的不是詞本身的字
+_LOOKUP_NOISE = frozenset({"什麼", "啥", "誰", "來源", "中文", "翻譯", "網路用語", "用語", "what", "is", "does", "the", "a", "an",
+                           "of", "origin"})
+#: 版本號、日期不算詞（「3.7」「11/27」）；純數字的諧音（「484」）照收
+_NUMBERISH = re.compile(r"^\d+(?:[.\-/:]\d+)+$")
+
+
+def _strip_marker(token: str) -> str:
+    """詞後面黏著的記號拿掉（「何意味是什麼梗」→「何意味」）。"""
+    changed = True
+    while changed:
+        changed = False
+        for marker in _MEANING_MARKERS:
+            if token.endswith(marker) and len(token) > len(marker):
+                token, changed = token[:-len(marker)], True
+    return token
+
+
+def lookup_term(query: str, texts: list[str]) -> Optional[tuple[str, int]]:
+    """查詢字是在問某個詞的意思、而且那個詞在對話裡原樣出現 →（詞, 第幾則）；不是問意思、或都對不上回 None。
+    去掉記號與雜字後從最長的一段往短的找；中文那段在對話裡常是連著寫的，空白隔開的幾個詞也試連起來的寫法。"""
+    words = query.split()
+    if not any(m in query for m in _MEANING_MARKERS) and not any(w.lower() in _MEANING_WORDS for w in words):
+        return None
+    tokens = []
+    for word in words:
+        if word.lower() in _MEANING_WORDS or word in _MEANING_MARKERS:
+            continue
+        word = _strip_marker(word)
+        if word and word.lower() not in _LOOKUP_NOISE and not _NUMBERISH.match(word):
+            tokens.append(word)
+    lowered = [text.lower() for text in texts]
+    for size in range(len(tokens), 0, -1):
+        for start in range(len(tokens) - size + 1):
+            run = tokens[start:start + size]
+            for term in dict.fromkeys((" ".join(run), "".join(run))):
+                if _NUMBERISH.match(term) or not _plausible(term, quoted=False):
+                    continue
+                needle = term.lower()
+                for index, text in enumerate(lowered):
+                    if _found(text, needle, strict=term.isascii()):
+                        return term, index
+    return None
+
+
+def lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], messages: list, *, guild) -> list[Sighting]:
+    """插話時琇紫查過的詞：查詢字裡有一段在她看到的群友訊息裡原樣出現，才收，出處是那一則。"""
+    if guild is None or not looked:
+        return []
+    humans = [m for m in messages if m is not None and not getattr(m.author, "bot", False) and getattr(m, "content", "")]
+    if not humans or collecting() is None:
+        return []
+    parts = _member_parts(guild)
+    rows: list[Sighting] = []
+    for query, top in looked:
+        found = lookup_term(query, [m.content for m in humans])
+        if found is None or _names_member(found[0], parts):
+            continue
+        term, index = found
+        source = humans[index]
+        if not _readable(guild, source.channel.id):
+            continue
+        channel_id, thread_id = _channel_ids(source.channel)
+        rows.append(Sighting(term=term, origin="lookup", seen_on=source.created_at.astimezone(APP_TZ).date(),
+                             guild_id=guild.id, channel_id=channel_id, thread_id=thread_id, message_id=source.id,
+                             author_id=source.author.id, quote=source.content, query=query, results=top))
+    return rows
+
+
+def collect_lookups(looked, messages, *, guild) -> None:
+    """插話生成完叫（不管有沒有開口）：有候選才丟背景寫。"""
+    try:
+        _spawn_write(lookup_sightings(looked, messages, guild=guild))
+    except Exception as exc:  # 邊界：收候選出錯不能擋這次插話
+        logger.warning("收插話查詢的夜間候選失敗：%s", exc, exc_info=True)
+
+
+def slang_sightings(evidence: dict[str, dict[str, list[str]]], rows: dict[str, dict], *, guild) -> list[Sighting]:
+    """群內流行語 → 候選：`evidence` 是 `publish.guild_group_slang_evidence` 的結果，`rows` 是佐證訊息在原始訊息表的那一列
+    （`raw_message_store.messages_by_id`）。"""
+    from llm.persona.agent.publish import GROUP_SLANG_MIN_PEOPLE
+    from settings.channel_registry import knowledge_channel_excluded
+
+    excluded = collecting() if guild is not None else None
+    if excluded is None:
+        return []
+    out: list[Sighting] = []
+    for term, who in evidence.items():
+        kept = []
+        for author_id, ids in who.items():
+            for mid in dict.fromkeys(str(i) for i in ids):
+                row = rows.get(mid)
+                if not row or row.get("is_deleted") or str(row.get("author_id")) != str(author_id):
+                    continue
+                if term.lower() not in str(row.get("content") or "").lower():
+                    continue
+                where = row.get("thread_id") or row.get("channel_id")
+                if not where or knowledge_channel_excluded(guild, int(where), excluded):
+                    continue
+                kept.append((author_id, row))
+        if len({author_id for author_id, _ in kept}) < GROUP_SLANG_MIN_PEOPLE:
+            continue
+        for author_id, row in kept:
+            out.append(Sighting(term=term, origin="slang", seen_on=row["created_at"].astimezone(APP_TZ).date(),
+                                guild_id=guild.id, channel_id=int(row["channel_id"]),
+                                thread_id=int(row["thread_id"]) if row.get("thread_id") else None,
+                                message_id=int(row["message_id"]), author_id=int(author_id), quote=str(row["content"])))
+    return out
+
+
+def collect_slang(guild, member_names) -> int:
+    """群內流行語寫成候選，回新寫進幾筆；不收（開關關著、清單沒設）回 0。同步、讀寫資料庫，呼叫端丟執行緒。"""
+    if guild is None or collecting() is None:
+        return 0
+    from llm.persona.agent.publish import guild_group_slang_evidence
+    from llm.storage.raw_message_store import messages_by_id
+
+    evidence = guild_group_slang_evidence(guild.id, member_names)
+    if not evidence:
+        return 0
+    rows = messages_by_id({mid for who in evidence.values() for ids in who.values() for mid in ids})
+    sightings = slang_sightings(evidence, rows, guild=guild)
+    written = KnowledgeStore().add_sightings(sightings) if sightings else 0
+    logger.info("夜間候選（群內流行語）：%d 個詞、%d 則佐證，新寫 %d 筆", len({s.term for s in sightings}), len(sightings), written)
+    return written

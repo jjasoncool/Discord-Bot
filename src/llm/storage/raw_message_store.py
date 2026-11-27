@@ -13,6 +13,7 @@ raw 表是備份層，也是互動（反應）的真相來源。
   `prime_delete_audit`（上線時記審核日誌的基準）、`enqueue_reaction_change`、`should_trigger_flush`、
   `flush_raw_buffer`、`get_reaction_salience`、`buffer_sizes`／`total_buffer_size`；
   讀：`channel_keys`（頻道 → 表裡的 channel_id／thread_id）、`recent_deletions`、`rows_around`、`original_texts`、
+  `messages_by_id`（這幾則的頻道、作者、內容、時間、有沒有被刪；同步，夜間資料庫收群內流行語用）、
   `pending_deleted_ids`（收到刪除事件、還沒寫進資料庫的訊息 id）
   （給 `llm.storage.deleted_and_edited`，篩選與組字在那邊）。
 
@@ -603,6 +604,20 @@ async def original_texts(message_ids: list[int | str]) -> dict[str, str]:
             elif mid in pending and pending[mid] != row["content"]:
                 found[mid] = row["content"]
     return found
+
+
+def messages_by_id(message_ids) -> dict[str, dict]:
+    """這幾則在表裡的那一列：message_id → {guild_id, channel_id, thread_id, author_id, content, created_at, is_deleted}；
+    表裡沒有的不在結果裡。同步、讀資料庫，呼叫端丟執行緒。"""
+    ids = sorted({str(m) for m in message_ids})
+    if not ids:
+        return {}
+    rows = _select(
+        "SELECT message_id, guild_id, channel_id, thread_id, author_id, content, created_at, is_deleted"
+        " FROM discord_messages_raw WHERE message_id = ANY(%s)",
+        (ids,),
+    )
+    return {row["message_id"]: row for row in rows}
 
 
 def _select(sql: str, params: tuple) -> list[dict]:

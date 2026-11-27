@@ -1129,6 +1129,12 @@ def _reference_id(message: discord.Message) -> Optional[int]:
     return getattr(getattr(message, "reference", None), "message_id", None)
 
 
+def _newest_first(trigger: discord.Message, thread_map: dict) -> list[discord.Message]:
+    """這次她看到的訊息，新的在前（編號照時序舊到新）；觸發那則不在編號裡就放最前面。"""
+    messages = [m for _no, m in sorted(thread_map.items(), reverse=True)]
+    return messages if any(m.id == trigger.id for m in messages) else [trigger, *messages]
+
+
 def _own_run(trigger: discord.Message, thread_map: dict) -> list[discord.Message]:
     """發話的人緊接在這則之前連著發的訊息，近的在前；中間換人講話就停，太久以前的也不算。
 
@@ -1741,6 +1747,9 @@ async def _run_one_ambient_pass(
     if inputs is None:
         return
     outcome, line_choice, reply = await _generate(inputs, ambient_model, directed)
+    # 夜間資料庫的候選：這次查過、而且在她看到的訊息裡原樣出現的詞（不管最後有沒有開口：查了就代表群裡在講）
+    ambient_knowledge.collect_lookups(ambient_search.looked_up(getattr(inputs.search_tools, "records", None)),
+                                      _newest_first(message, inputs.thread_map), guild=message.guild)
     if outcome == "insult":
         await _react_to_insult(bot, message, directed, followup, inputs)
         return
