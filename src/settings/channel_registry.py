@@ -16,7 +16,7 @@
   （沒綁回 None／空 dict／空 list）。
 - `KNOWLEDGE_EXCLUDE_KEY`／`knowledge_excluded_ids(config=None) -> Optional[set[int]]`：夜間資料庫不讀的頻道與分類
   （缺 key 回 None＝還沒設；空清單回空 set＝設了、全部都讀）；`knowledge_channel_excluded(guild, channel_id, ids)`：
-  這個頻道算不算在清單裡（頻道本身、它的分類、討論串的上層頻道與其分類，或頻道已經不在）。
+  這個頻道算不算不讀（私人討論串、頻道本身、它的分類、討論串的上層頻道與其分類在清單裡，或頻道已經不在）。
 - `apply(setting, *, bot, guild, channel) -> str`：寫進 config.json、跑綁定後動作，回要附在成功訊息後的附註；寫不進去丟 `ConfigWriteError`。
 - `unbind(setting) -> Optional[int]`：刪掉那個 key，回原本的頻道 id（本來就沒綁回 None）。
 - `type_icon(channel_type)`／`type_name(channel_type)`：面板與選單用的圖示與名稱（認文字、公告、論壇、語音、舞台、分類，
@@ -38,7 +38,8 @@
 - 解除綁定只刪 key、不刪已發出去的面板訊息：那些訊息要不要留由人決定。
 - 清單拿到最後一個也留下空清單、不刪 key：「設了、全部都讀」和「還沒設」要分得出來，讀的一方才知道群主看過這一項。
 - 夜間不讀的判斷把找不到的頻道當成不讀：頻道被刪了就查不到它在哪個分類，寧可少讀也不要讀到原本排除的分類。
-  討論串最好傳上層頻道的 id（封存的討論串不在快取裡，傳討論串本身的 id 會因為找不到而被當成不讀）。
+  私人討論串一律不讀（只有被邀的人看得到，內容不該進全群的資料庫）。討論串傳討論串本身的 id，才看得到它是不是私人的；
+  封存的討論串不在快取裡，會因為找不到而被當成不讀（寧可少讀）。
 """
 
 from __future__ import annotations
@@ -274,11 +275,12 @@ def knowledge_excluded_ids(config: Optional[dict] = None) -> Optional[set[int]]:
 
 
 def knowledge_channel_excluded(guild: discord.Guild, channel_id: int, ids: Collection[int]) -> bool:
-    """這個頻道夜間不讀嗎：頻道本身、它所在的分類、討論串的上層頻道或上層頻道的分類在清單裡，或頻道已經找不到。
-    `ids` 是 `knowledge_excluded_ids` 的結果；還沒設（None）要怎麼辦由呼叫端決定，這裡不收 None。"""
+    """這個頻道夜間不讀嗎：私人討論串、頻道本身、它所在的分類、討論串的上層頻道或上層頻道的分類在清單裡，或頻道已經找不到。
+    `ids` 是 `knowledge_excluded_ids` 的結果；還沒設（None）要怎麼辦由呼叫端決定，這裡不收 None。
+    討論串傳討論串本身的 id：這裡自己往上找上層頻道與分類，也要看得到它是不是私人的。"""
     lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
     channel = lookup(int(channel_id))
-    if channel is None:
+    if channel is None or getattr(channel, "type", None) == discord.ChannelType.private_thread:
         return True
     chain = [int(channel_id)]
     parent_id = getattr(channel, "parent_id", None)
@@ -442,7 +444,8 @@ register_custom(
     ),
 )(_add_telegram_route)
 
-# 夜間資料庫收集問答時跳過的頻道（成人、管理頻道）；私人討論串與乾爹串本來就不讀，不用列在這裡。
+# 夜間資料庫收集問答時跳過的頻道（成人、管理頻道）；私人討論串由 knowledge_channel_excluded 一律擋、乾爹串在收的那一頭擋，
+# 不用列在這裡。
 register_list(
     "夜間不讀的頻道",
     KNOWLEDGE_EXCLUDE_KEY,

@@ -767,7 +767,8 @@ class RegistryWriteTests(PanelTestBase):
         threads = {t.id: t for t in (ch(801, discord.ChannelType.public_thread, parent_id=402),
                                      ch(802, discord.ChannelType.public_thread, parent_id=401),
                                      ch(803, discord.ChannelType.public_thread, parent_id=404),
-                                     ch(804, discord.ChannelType.public_thread, parent_id=403))}
+                                     ch(804, discord.ChannelType.public_thread, parent_id=403),
+                                     ch(805, discord.ChannelType.private_thread, parent_id=403))}
         guild = SimpleNamespace(get_channel=channels.get, get_channel_or_thread=lambda cid: channels.get(cid) or threads.get(cid))
         excluded = channel_registry.knowledge_channel_excluded
         ids = {402, 900}
@@ -777,6 +778,8 @@ class RegistryWriteTests(PanelTestBase):
             self.assertEqual(excluded(guild, cid, ids), expected, cid)
         self.assertFalse(excluded(guild, 403, set()), "空清單：找得到的都讀")
         self.assertTrue(excluded(guild, 999, set()), "找不到的頻道當成不讀")
+        self.assertTrue(excluded(guild, 805, set()), "私人討論串一律不讀：只有被邀的人看得到")
+        self.assertFalse(excluded(guild, 804, set()), "同一個上層頻道的公開討論串照讀")
         plain = SimpleNamespace(get_channel=channels.get)
         self.assertTrue(excluded(plain, 401, ids), "沒有 get_channel_or_thread 也能用")
 
