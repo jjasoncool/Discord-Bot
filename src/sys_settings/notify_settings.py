@@ -3,7 +3,8 @@
 架構定位：基礎層（`sys_settings`），不依賴專案內其他模組。上層：`services.notify_server`。下層：無。
 
 介面：`NotifyServerSettings`（`shared_secret`、`bot_url`）；`SECRET_HEADER`：帶密鑰的標頭名（打進 bot 的一方與 bot 共用）；
-`WEB_TICKET_HEADER`：Claude 網搜備援的號碼牌標頭（search-mcp 打 bot 網搜轉送端點時帶，bot 照牌記帳）。
+`WEB_TICKET_HEADER`：Claude 網搜備援的號碼牌標頭（search-mcp 打 bot 網搜轉送端點時帶，bot 照牌記帳）；
+`WEB_SEARCH_ARGS_HEADER`：沒有號碼牌（Hermes 叫的）時帶網路搜尋的原始參數，bot 照它認是哪件工作。
 
 規則：
 - 密鑰由環境變數 `NOTIFY_SHARED_SECRET` 給；compose 從 `.env` 帶進 bot、scraper、search-mcp，三邊是同一個值。
@@ -22,6 +23,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 SECRET_HEADER = "X-Notify-Secret"
 #: Claude 網搜備援的號碼牌標頭（bot 自己的網搜登記、經 search-mcp 帶回 bot 的轉送端點）
 WEB_TICKET_HEADER = "X-Web-Ticket"
+#: Hermes 叫 search-mcp 網路搜尋時的原始參數（JSON，只用 ASCII）：沒有號碼牌時，bot 的轉送端點照它認是哪件工作
+WEB_SEARCH_ARGS_HEADER = "X-Web-Search-Args"
 
 
 class NotifyServerSettings(BaseSettings):

@@ -9,13 +9,14 @@
 - `JobSpec(job_id, charge, model, budget_usd, max_seconds, input, instructions=, max_output_tokens=, wrap_up_at=, wrap_up_text=,
   profile=, model_options=, poll_seconds=)`：一件工作；`charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一
   （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user，不是就丟 ValueError、什麼都不送）；
-  `wrap_up_at=None` 不請它收尾；`model_options` 原樣交給這次 run。
+  `wrap_up_at=None` 不請它收尾；`model_options` 原樣交給這次 run；`tools`、`tool_names`、`allowed_tools`、`log_queries`
+  （對話工作的 bot 工具與放行的工具）原樣登記到轉送端點。
 - `JobResult`：做完的樣子。`status` 是 Hermes 的 `completed`／`failed`／`cancelled`，或 bot 自己判的 `timeout`
   （超過時間叫停）、`lost`（問不到狀態、Hermes 重開後回 unknown）、`start_failed`（沒開成）。只有 `completed` 的
   `output` 是報告；其他狀態的 `output` 可能是空字串、半句話或 Hermes 的英文中斷訊息，不能當報告。另有 `spent_usd`、
   `notices`（新跨過的額度門檻）、`sources`（用到的 Claude 網搜來源，交報告時要附上）、`cost_complete`（結算有沒有
   全部寫完；False 時花費可能少算，以用量帳為準）、`failure`／`refusal`（轉送端點記的最近一次沒送成的原因、被擋下的
-  類別：Hermes 遇到錯誤會自己收尾成一般的回答，要看這兩個才知道該怎麼講）。
+  類別：Hermes 遇到錯誤會自己收尾成一般的回答，要看這兩個才知道該怎麼講）、`tool_calls`（bot 工具端點替它執行過的）。
 - `HermesJobs(settings=, jobs=, session_factory=, sleep=, clock=, slots=)`：`slots` 給了就限同時幾件（對話用
   `HermesSettings.chat_slots`；交辦研究與夜間只有一個工作者，不給）。
   - `run(spec, on_started=, on_queued=)`：（有限件數時先等位子，沒位子先叫一次 `on_queued()`）→ 登記 → 開 run（開成時叫
@@ -124,6 +125,12 @@ class JobSpec:
     model_options: Optional[dict[str, Any]] = None
     #: 多久問一次狀態（秒）；None＝`HermesSettings.job_poll_seconds`（對話要回得快，問得勤一點）
     poll_seconds: Optional[float] = None
+    #: 對話工作：bot 工具端點替這件執行的工具（聊天搜尋、讀圖）與它們的名字、放行哪些工具（Hermes 叫 Claude 時帶的
+    #: 工具名）、工具的參數要不要記進 log；原樣登記到轉送端點（`RelayJob` 的同名欄位）。交辦研究都不給
+    tools: Optional[Any] = None
+    tool_names: frozenset = frozenset()
+    allowed_tools: Optional[frozenset] = None
+    log_queries: bool = True
 
 
 @dataclass
@@ -140,6 +147,8 @@ class JobResult:
     #: 轉送端點記的最近一次沒送成的原因（`claude_` 開頭的種類, 細節）與被 Claude 擋下的類別（`RelayJob` 的同名欄位）
     failure: Optional[tuple[str, Optional[str]]] = None
     refusal: Optional[str] = None
+    #: bot 工具端點替這件執行過的工具呼叫（回應紀錄用）
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 def check_job_id(job_id: str) -> str:
@@ -267,7 +276,9 @@ class HermesJobs:
         if self.jobs.get(spec.job_id) is not None:
             raise ValueError(f"工作 {spec.job_id} 已經在跑")
         relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd,
-                             max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens)
+                             max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens,
+                             tools=spec.tools, tool_names=frozenset(spec.tool_names), allowed_tools=spec.allowed_tools,
+                             log_queries=spec.log_queries)
         result = JobResult(job_id=spec.job_id, status="start_failed")
         key, key_name = self._key(spec.profile)
         if not key:
@@ -316,6 +327,7 @@ class HermesJobs:
             result.notices = list(relay_job.notices)
             result.sources = list(relay_job.sources)
             result.failure, result.refusal = relay_job.failure, relay_job.refusal
+            result.tool_calls = list(relay_job.tool_calls)
             logger.info("Hermes 工作 %s 結束 status=%s usd=%.4f", spec.job_id, result.status, result.spent_usd)
 
     async def _start(self, spec: JobSpec) -> str:

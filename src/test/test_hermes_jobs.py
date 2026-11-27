@@ -464,6 +464,25 @@ class HermesProfileTests(HermesTestBase):
                 await self.runner.run(self.spec(input=bad))
         self.assertEqual([], self.hermes.runs_posted, "不先送出去")
 
+    async def test_the_chat_tools_are_registered_on_the_relay_job(self):
+        runner = self.chat_runner()
+        tools = object()
+        seen = {}
+
+        def during():
+            job = self.jobs.get("chat-1")
+            if job is not None and not seen:
+                seen.update(tools=job.tools, names=job.tool_names, allowed=job.allowed_tools, log=job.log_queries)
+                job.tool_calls.append({"tool": "chat_search"})
+
+        self.hermes.statuses = ["running", "completed"]
+        self.hermes.on_poll = during
+        result = await runner.run(self.spec(job_id="chat-1", profile="chat", tools=tools, tool_names={"chat_search"},
+                                            allowed_tools=frozenset({"mcp__bot_chat__chat_search"}), log_queries=False))
+        self.assertEqual(dict(tools=tools, names=frozenset({"chat_search"}),
+                              allowed=frozenset({"mcp__bot_chat__chat_search"}), log=False), seen)
+        self.assertEqual([{"tool": "chat_search"}], result.tool_calls)
+
     async def test_the_relay_failure_and_refusal_reach_the_result(self):
         def during():
             job = self.jobs.get(JOB)

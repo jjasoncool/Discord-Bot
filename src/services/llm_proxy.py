@@ -14,6 +14,8 @@
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
+- `RELAY_JOBS.claim_tool_call(tool, key, max_age=)` → `Claimed`／`Ambiguous`／`NO_MATCH`：bot 的工具端點收到 Hermes 叫的工具時，
+  照轉送端點從 Claude 回應記下的呼叫（`RelayJob.tickets`，鍵是 `tool_args_key`）認是哪件工作。
 - `WebSearchRelay(settings, secret, tickets=, ...)`：`add_routes(app)` 掛 `/websearch/v1/messages`，search-mcp 打 Claude
   網搜的轉送（開關、每天次數、算誰的見類別說明）；`web_query(body)`、`web_search_body(query, stream=)`：收什麼、送什麼。
 - `claude_web_fallback(charge)`：bot 自己的網搜在 SearXNG 壞掉時的備援，請 search-mcp 打 Claude 網搜、花費記在 `charge`；
@@ -32,6 +34,13 @@
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
+- 對話工作（`RelayJob.allowed_tools` 有給）只放行 `HermesSettings.chat_tools` 名單上的工具：多了別的就拒絕、通知群主、
+  記成 `chat_tools` 沒送成；名單上但這則訊息關掉的功能（開關）轉送前拿掉（Hermes 開 run 時不能逐件選工具）。
+- 有 bot 工具的工作（`RelayJob.tools`，對話）：讀 Claude 的回應時把叫 bot 工具的區塊（`mcp__<tools_mcp_servers 的條目>__<這件
+  的工具>`）記成一筆，先記再轉給 Hermes；工具端點收到呼叫時照工具名與參數認領（正好一件才算，不只一件就拒絕，免得用錯人的
+  頻道權限）；那個呼叫的結果回到下一個請求時丟掉（`tools_ticket_seconds` 只是保險）。只讀回應、不讀請求裡的歷史。
+  每件工作（交辦研究也是）另外記 search-mcp 的網路搜尋，給網搜轉送認是哪件；Hermes 開著工具搜尋時 MCP 工具包在
+  `tool_call` 裡，照它的寫法拆開。
 - 每件工作記最近一次沒送成的原因（`RelayJob.failure`：沒金鑰、總開關關著、額度、帳寫不進去、上游的錯、連不上，種類跟
   `generate_reply` 回的 `claude_` 開頭那套一樣）與被 Claude 擋下的類別（`RelayJob.refusal`）；之後收到一次完整的回應就照
   那次的更新。Hermes 遇到錯誤會自己收尾成一般的回答，送工作的那邊要看這兩個才知道該怎麼告訴發問者。
@@ -71,6 +80,7 @@ from aiohttp import web
 
 from llm.client.anthropic_client import classify_status
 from llm.client.http_client import LlmAPIError, LlmHttpClient, is_unreachable
+from llm.client.tool_calls import ToolRunner
 from llm.client.gpu_gate import GpuBusy, gpu_exclusive, imagegen_busy, wait_at_most
 from llm.client.backend_admin import admin_for
 from llm.retrievers.intel.client import ask_web_fallback
@@ -86,7 +96,8 @@ from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage
 from sys_settings import switches
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
-from sys_settings.notify_settings import WEB_TICKET_HEADER
+from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL
 from utils import owner_alerts
 from utils.background_tasks import spawn
 
@@ -307,10 +318,80 @@ class RelayJob:
     failure: Optional[tuple[str, Optional[str]]] = None
     #: 最近一次回應被 Claude 擋下時的類別（沒有類別記 `refusal`）；之後的回應沒被擋就清掉
     refusal: Optional[str] = None
+    #: 對話工作交給 bot 工具端點執行的工具（聊天搜尋、讀圖）：`tools` 是這件工作自己的那組（只搜發問者看得到的頻道），
+    #: `tool_names` 是它的工具名；None＝這件工作沒有 bot 的工具（交辦研究），轉送時不讀回應裡的工具呼叫
+    tools: Optional[ToolRunner] = None
+    tool_names: frozenset[str] = frozenset()
+    #: 工具呼叫的參數要不要記進 log（對話的查詢字可能有群友的名字，呼叫端決定）
+    log_queries: bool = True
+    #: Claude 回應裡叫了要認是哪件的工具（bot 工具、search-mcp 的網路搜尋）、還沒被認領也還沒帶回結果的：
+    #: （工具名, 參數的鍵, 記下的時刻, 那個叫工具區塊的 id）
+    tickets: list[tuple[str, str, float, str]] = field(default_factory=list)
+    #: 工具端點替這件工作執行過的工具呼叫（回應紀錄用）
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    #: 對話工作放行哪些工具（Hermes 叫 Claude 時帶的工具名）；None＝不檢查（交辦研究）。在 `HermesSettings.chat_tools`
+    #: 裡、但不在這裡的（這則訊息關掉的功能）轉送前拿掉
+    allowed_tools: Optional[frozenset[str]] = None
 
 
 #: 剛結束的工作記多久（秒）：這段期間 Hermes 還打進來（被叫停的工作收尾中）只記 log，不當成設定錯誤通知群主
 _RECENT_SECONDS = 3600
+
+
+#: Hermes 開著工具搜尋（tool_search）時，MCP 工具不直接出現在工具清單，Claude 叫的是這個包裝，真正的工具在參數裡
+_TOOL_CALL_WRAPPER = "tool_call"
+
+
+def _wrapped_calls(arguments: Any) -> list[tuple[str, Any]]:
+    """`tool_call` 包裝裡的工具呼叫：（工具名, 參數）。參數照 Hermes 收的兩種寫法：`{"calls": [{name, arguments}, …]}` 或
+    單一個 `{name, arguments}`；arguments 可能是 JSON 字串。讀不懂的那件略過。"""
+    if not isinstance(arguments, Mapping):
+        return []
+    calls = arguments.get("calls") if isinstance(arguments.get("calls"), list) else [arguments]
+    found = []
+    for call in calls:
+        if not isinstance(call, Mapping):
+            continue
+        inner_args = call.get("arguments")
+        if isinstance(inner_args, str):
+            try:
+                inner_args = json.loads(inner_args) if inner_args.strip() else {}
+            except ValueError:
+                continue
+        found.append((str(call.get("name") or "").strip(), inner_args if inner_args is not None else {}))
+    return found
+
+
+def internet_search_key(args: Any) -> str:
+    """search-mcp 網路搜尋的比對鍵：查詢字與題目類型（沒給就是 general，跟工具的預設一樣）。"""
+    args = args if isinstance(args, dict) else {}
+    return tool_args_key({"query": str(args.get("query") or ""), "kind": str(args.get("kind") or "general")})
+
+
+def tool_args_key(args: Any) -> str:
+    """工具參數的比對鍵：鍵排序、值是 None 的拿掉、緊湊、不轉義中文。Claude 回應裡的參數與 Hermes 轉給工具端點的
+    參數用同一個寫法比對（兩個 bot 工具的參數都是字串，Hermes 不會改寫字串）。"""
+    if not isinstance(args, dict):
+        return json.dumps(args, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return json.dumps({key: value for key, value in args.items() if value is not None}, ensure_ascii=False,
+                      separators=(",", ":"), sort_keys=True)
+
+
+@dataclass(frozen=True)
+class Claimed:
+    """正好一件工作記著這個工具呼叫：已經從那件的記錄拿掉一筆。"""
+    job_id: str
+    job: "RelayJob"
+
+
+@dataclass(frozen=True)
+class Ambiguous:
+    """不只一件工作記著一樣的呼叫：分不出是哪件，什麼都沒拿掉。"""
+    job_ids: tuple[str, ...]
+
+
+#: 沒有任何一件工作記著這個呼叫
+NO_MATCH = None
 
 
 class RelayJobs:
@@ -340,6 +421,9 @@ class RelayJobs:
             self._recent[job_id] = now
         return job
 
+    def now(self) -> float:
+        return self._clock()
+
     def recently_finished(self, key: str) -> bool:
         """這個編號或別名的工作是不是一小時內才結束（不是設定錯誤）。"""
         at = self._recent.get(key)
@@ -349,9 +433,29 @@ class RelayJobs:
         """標頭帶的值 → 工作：工作編號或別名都認得。"""
         return self._jobs.get(self._aliases.get(key, key))
 
+    def count(self) -> int:
+        return len(self._jobs)
+
     def only(self) -> Optional[tuple[str, RelayJob]]:
         """正好一件工作在跑就回（工作編號, 工作）；沒有或不只一件回 None（分不出是哪件叫的）。"""
         return next(iter(self._jobs.items())) if len(self._jobs) == 1 else None
+
+    def claim_tool_call(self, tool: str, key: str, *, max_age: float, now: Optional[float] = None):
+        """工具端點收到一個呼叫（工具名、`tool_args_key` 算的鍵）：找是哪件工作的。先丟掉超過 `max_age` 秒的記錄；
+        正好一件工作記著就拿掉它最舊的那筆、回 `Claimed`；不只一件回 `Ambiguous`（什麼都不拿）；沒有回 `NO_MATCH`。"""
+        now = self._clock() if now is None else now
+        holders = []
+        for job_id, job in self._jobs.items():
+            job.tickets[:] = [ticket for ticket in job.tickets if now - ticket[2] <= max_age]
+            if any(ticket[0] == tool and ticket[1] == key for ticket in job.tickets):
+                holders.append((job_id, job))
+        if len(holders) > 1:
+            return Ambiguous(tuple(job_id for job_id, _ in holders))
+        if not holders:
+            return NO_MATCH
+        job_id, job = holders[0]
+        job.tickets.remove(next(ticket for ticket in job.tickets if ticket[0] == tool and ticket[1] == key))
+        return Claimed(job_id, job)
 
 
 #: bot 共用的那一份
@@ -428,8 +532,11 @@ def _missing_thinking(messages: Any) -> bool:
 class _Meter:
     """從上游回應讀用量：串流讀 `message_start` 的輸入與快取、`message_delta` 的累計輸出；非串流讀整份的 `usage`。"""
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, on_tool_use: Optional[Callable[[str, Any, str], None]] = None) -> None:
         self.model = model
+        #: 回應裡每個叫工具的區塊讀完時叫一次（工具名, 參數, 那個區塊的 id）；給了才讀
+        self._on_tool_use = on_tool_use
+        self._tool_blocks: dict[int, tuple[str, list[str], str]] = {}
         self.usage: dict[str, Any] = {}
         self.transformations = 0
         #: 回應裡網搜結果的網址（只有 Claude 網搜備援那條會有：Hermes 那條轉送前就拿掉了伺服器端工具）
@@ -454,6 +561,9 @@ class _Meter:
             self.transformations += len(message["input_transformations"])
         for block in message.get("content") if isinstance(message.get("content"), list) else []:
             self._feed_block(block)
+            if (self._on_tool_use is not None and isinstance(block, Mapping) and block.get("type") == "tool_use"
+                    and "id" in block):       # 串流開頭那則的區塊是空的；整份回應的才有完整的參數
+                self._on_tool_use(str(block.get("name") or ""), block.get("input") or {}, str(block.get("id") or ""))
         self._feed_stop(message)
 
     def _feed_stop(self, data: Mapping[str, Any]) -> None:
@@ -493,6 +603,32 @@ class _Meter:
                         self._feed_stop(data["delta"])
                 elif data.get("type") == "content_block_start":
                     self._feed_block(data.get("content_block"))   # 網搜結果整塊在開頭這一則裡
+                    self._start_tool(data)
+                elif data.get("type") == "content_block_delta" and self._on_tool_use is not None:
+                    delta = data.get("delta") if isinstance(data.get("delta"), Mapping) else {}
+                    block = self._tool_blocks.get(data.get("index"))
+                    if block is not None and delta.get("type") == "input_json_delta":
+                        block[1].append(str(delta.get("partial_json") or ""))
+                elif data.get("type") == "content_block_stop" and self._on_tool_use is not None:
+                    self._finish_tool(data.get("index"))
+
+    def _start_tool(self, data: Mapping[str, Any]) -> None:
+        block = data.get("content_block")
+        if self._on_tool_use is not None and isinstance(block, Mapping) and block.get("type") == "tool_use":
+            self._tool_blocks[data.get("index")] = (str(block.get("name") or ""), [], str(block.get("id") or ""))
+
+    def _finish_tool(self, index: Any) -> None:
+        """一個叫工具的區塊收完：參數是分好幾段來的 JSON，接起來讀（空的＝沒有參數）；讀不懂就記一行、不算。"""
+        name, parts, use_id = self._tool_blocks.pop(index) if index in self._tool_blocks else ("", None, "")
+        if parts is None:
+            return
+        text = "".join(parts)
+        try:
+            arguments = json.loads(text) if text else {}
+        except ValueError:
+            logger.warning("Claude 轉送：工具 %s 的參數讀不懂，不記：%r", name, text[:120])
+            return
+        self._on_tool_use(name, arguments, use_id)
 
     def parts(self):
         return [part_from_usage(self.model, self.usage)]
@@ -618,6 +754,11 @@ class ClaudeRelay:
         body, changed = prepare_relay_body(body)
         if changed:
             logger.info("Claude 轉送：拿掉或改了 %s job=%s", "、".join(changed), job_id)
+        self._drop_answered(job, body)
+        if job.allowed_tools is not None:
+            refused = self._limit_chat_tools(body, job, job_id)
+            if refused is not None:
+                return refused
         if not job.warned_missing_thinking and _missing_thinking(body.get("messages")):
             job.warned_missing_thinking = True
             logger.warning("Claude 轉送：有叫工具的那則沒有思考區塊，Hermes 可能把轉送端點當成第三方了 job=%s", job_id)
@@ -656,6 +797,64 @@ class ClaudeRelay:
             headers["anthropic-beta"] = betas
         return await self._forward(request, body, headers, job, job_id, reservation, input_tokens)
 
+    def _limit_chat_tools(self, body: dict[str, Any], job: RelayJob, job_id: str) -> Optional[web.Response]:
+        """對話工作的工具：有名單（`chat_tools`）外的就整個拒絕、通知群主（profile 設錯時，記憶、技能這類工具會把一位
+        發問者的資料帶進另一位的工作）；名單內但這則訊息關掉的（`job.allowed_tools` 沒有的）轉送前拿掉。"""
+        tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+        names = [str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)]
+        extra = [name for name in names if name not in self.settings.chat_tools]
+        if extra:
+            logger.warning("Claude 轉送：對話工作帶了名單外的工具 %s，拒絕 job=%s", extra, job_id)
+            owner_alerts.emit("claude_relay", "chat_tools",
+                              f"對話工作帶了名單外的工具（{'、'.join(extra[:5])}），已拒絕；看 Hermes 對話 profile 的工具設定")
+            return _failed(job, "claude_unavailable", "chat_tools",
+                           _anthropic_error(403, "permission_error", "對話工作只放行指定的工具", retry=False))
+        off = [name for name in names if name not in job.allowed_tools]
+        if off:
+            kept = [tool for tool in tools if not (isinstance(tool, dict) and tool.get("name") in off)]
+            if kept:
+                body["tools"] = kept
+            else:
+                body.pop("tools", None)
+                body.pop("tool_choice", None)
+            logger.info("Claude 轉送：這則訊息關掉的工具拿掉 %s job=%s", "、".join(off), job_id)
+        return None
+
+    def _ticket_recorder(self, job: RelayJob) -> Optional[Callable[[str, Any], None]]:
+        """回應裡叫工具的區塊記成一筆，之後照它認是哪件工作叫的：每件工作都記 search-mcp 的網路搜尋（SearXNG 壞掉時
+        它打網搜轉送，要記在那件的帳上）；有 bot 工具的（對話）再記叫 bot 工具的（`mcp__<bot 的條目>__<這件的工具>`，
+        工具端點收到呼叫時認領）。讀回應時先記、再把那一塊轉給 Hermes，所以 Hermes 叫工具的時候這筆一定已經在了。"""
+        def record(name: str, arguments: Any, use_id: str) -> None:
+            if name == _TOOL_CALL_WRAPPER:
+                for inner, inner_args in _wrapped_calls(arguments):
+                    record(inner, inner_args, use_id)
+                return
+            parts = name.split("__")
+            if len(parts) != 3 or parts[0] != "mcp":
+                return
+            if parts[1] == self.settings.search_mcp_server and parts[2] == INTERNET_SEARCH_TOOL:
+                key = internet_search_key(arguments)
+            elif job.tools is not None and parts[1] in self.settings.tools_mcp_servers and parts[2] in job.tool_names:
+                key = tool_args_key(arguments)
+            else:
+                return
+            now = self.jobs.now()
+            job.tickets[:] = [t for t in job.tickets if now - t[2] <= self.settings.tools_ticket_seconds]
+            job.tickets.append((parts[2], key, now, use_id))
+        return record
+
+    @staticmethod
+    def _drop_answered(job: RelayJob, body: Mapping[str, Any]) -> None:
+        """這次請求最後一則帶回的工具結果：對應的那幾筆記錄丟掉（呼叫已經做完；SearXNG 正常時網路搜尋的那筆不會被
+        認領，不丟的話之後一樣的查詢會分不出是哪件）。"""
+        messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+        last = messages[-1] if messages and isinstance(messages[-1], Mapping) else {}
+        content = last.get("content") if isinstance(last.get("content"), list) else []
+        answered = {str(block.get("tool_use_id") or "") for block in content
+                    if isinstance(block, Mapping) and block.get("type") == "tool_result"}
+        if answered and job.tickets:
+            job.tickets[:] = [t for t in job.tickets if t[3] not in answered]
+
     def _session(self) -> aiohttp.ClientSession:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=self.settings.relay_read_timeout_seconds)
         return aiohttp.ClientSession(timeout=timeout)
@@ -675,7 +874,7 @@ class ClaudeRelay:
         `job_outcome`：這次的結果（沒送成的原因、被擋下）記不記在那件工作上；Claude 網搜備援不記，它失敗不代表那件工作
         打不到 Claude。"""
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
-        meter = meter or _Meter(job.model)
+        meter = meter or _Meter(job.model, self._ticket_recorder(job))
         outcome = "keep"   # keep＝沒收到用量（照輸入估計結算）、release＝撤銷（上游沒收）、settle＝照用量結算
         url = self.settings.relay_upstream.rstrip("/") + "/v1/messages"
         try:
@@ -821,8 +1020,10 @@ class WebSearchRelay(ClaudeRelay):
       用完回 402，訊息是給模型轉告的 `WEB_FALLBACK_EXHAUSTED`；用到最後一次時通知群主。串流中途斷掉、沒收到最後的
       用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
     - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`claude_web_fallback`）就記那張牌；沒帶時
-      正好一件 Hermes 工作在跑就記那件（那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件，交報告時附上
-      來源），分不出是哪件就記夜間工作區。號碼牌不對（偽造、已經收回）回 403，不扣任何人的額度。"""
+      （Hermes 叫的）照 search-mcp 帶的原始參數（`WEB_SEARCH_ARGS_HEADER`）認領轉送端點從那件的 Claude 回應記下的那筆
+      （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源）。
+      不只一件記著一樣的就拒絕；帶了參數卻認不到（本機直接用 search-mcp 的）記夜間工作區。號碼牌不對（偽造、已經收回）
+      回 403，不扣任何人的額度。"""
 
     def __init__(self, settings: HermesSettings, secret: str, *, tickets: RelayJobs = WEB_TICKETS,
                  jobs: RelayJobs = RELAY_JOBS, ledger: Optional[ClaudeLedger] = None,
@@ -831,6 +1032,9 @@ class WebSearchRelay(ClaudeRelay):
         super().__init__(settings, jobs=jobs, ledger=ledger, claude_settings=claude_settings, prices=prices)
         self.secret = secret
         self.tickets = tickets
+        #: 最近認領過的搜尋（參數的鍵 → （工作編號, 時刻））：search-mcp 的套件遇到上游忙或逾時會帶同一組參數重送，
+        #: 那時記錄已經被第一次認領拿掉了
+        self._claimed: dict[str, tuple[str, float]] = {}
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_post("/websearch/v1/messages", self.handle_messages)
@@ -851,7 +1055,9 @@ class WebSearchRelay(ClaudeRelay):
                 logger.warning("Claude 網搜轉送：號碼牌不對或已經收回 remote=%s", request.remote)
                 return _anthropic_error(403, "permission_error", "號碼牌不對或已經收回", retry=False)
             return f"web-{job.charge.ref or job.charge.feature}", job, job.charge
-        found = self.jobs.only()
+        found = self._search_caller(request)
+        if isinstance(found, web.Response):
+            return found
         if found is not None:
             job_id, job = found
             if job.spent_usd >= job.budget_usd:
@@ -860,6 +1066,42 @@ class WebSearchRelay(ClaudeRelay):
             return job_id, job, Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id, ref=job_id)
         charge = Charge(NIGHTLY, "web_fallback", ref="hermes")
         return "web-hermes", RelayJob(charge, CLAUDE_WEB_MODEL, math.inf, CLAUDE_WEB_MAX_TOKENS), charge
+
+    def _search_caller(self, request: web.Request):
+        """沒有號碼牌時是哪件 Hermes 工作叫的：照 search-mcp 帶的原始參數認領轉送端點從 Claude 回應記下的那筆（同一次
+        搜尋重送時認最近認領過的那件）；不只一件記著就拒絕；帶了參數卻認不到就不是哪件工作叫的，回 None 記夜間。
+        沒帶參數（舊版的 search-mcp）時：正好一件在跑就是那件，不只一件就拒絕，一件都沒有回 None。"""
+        raw = request.headers.get(WEB_SEARCH_ARGS_HEADER, "")
+        if raw:
+            try:
+                args = json.loads(raw)
+            except ValueError:
+                args = None
+            key = internet_search_key(args)
+            now = self.jobs.now()
+            claimed = self.jobs.claim_tool_call(INTERNET_SEARCH_TOOL, key, max_age=self.settings.tools_ticket_seconds,
+                                                now=now)
+            self._claimed = {k: v for k, v in self._claimed.items() if now - v[1] <= self.settings.tools_ticket_seconds}
+            if isinstance(claimed, Claimed):
+                self._claimed[key] = (claimed.job_id, now)
+                return claimed.job_id, claimed.job
+            if isinstance(claimed, Ambiguous):
+                logger.warning("Claude 網搜轉送：幾件工作都叫了一樣的搜尋，分不出是哪件 jobs=%s", claimed.job_ids)
+                return _anthropic_error(403, "permission_error", "分不出是哪件工作叫的搜尋", retry=False)
+            earlier = self._claimed.get(key)
+            job = self.jobs.get(earlier[0]) if earlier else None
+            if job is not None:
+                return earlier[0], job          # 同一次搜尋的重送
+            # 帶了參數卻認不到：不是哪件 Hermes 工作的 Claude 回應叫的（本機 Claude Code 這類直接用 search-mcp 的），
+            # 記夜間；不能因為正好一件在跑就記到那位乾爹頭上
+            return None
+        found = self.jobs.only()
+        if found is not None:
+            return found
+        if self.jobs.count():
+            logger.warning("Claude 網搜轉送：有幾件工作在跑、認不出是哪件叫的，不查")
+            return _anthropic_error(403, "permission_error", "分不出是哪件工作叫的搜尋", retry=False)
+        return None
 
     async def handle_messages(self, request: web.Request) -> web.StreamResponse:
         if not self._authorized(request):

@@ -65,5 +65,18 @@ class HermesSettings(BaseSettings):
     #: 同時交給 Hermes 的對話最多幾件，多的在 bot 排隊（Hermes 的 max_concurrent_runs 是 6：對話 4、交辦研究與夜間各 1；
     #: Hermes 滿了直接回 429、不排隊）
     chat_slots: int = 4
+    #: Hermes 設定裡 bot 自己的工具端點（MCP server 條目名稱）：聊天搜尋、讀圖。Hermes 叫它們時工具名是
+    #: `mcp__<條目>__<工具>`，轉送端點從 Claude 的回應先記下「哪件工作要叫什麼」，工具端點收到呼叫時照這個認是哪件
+    tools_mcp_servers: tuple[str, ...] = ("bot_chat", "bot_images")
+    #: 記下的工具呼叫最多留多久（秒）。平常在結果帶回下一個請求時就丟掉，這個只是保險（例：那件工作中途被叫停）；
+    #: 不設短：Hermes 一輪的 MCP 呼叫依序跑、同一個 server 共用一把鎖，排在後面的要等好幾分鐘才真的送出
+    tools_ticket_seconds: float = 1800.0
+    #: Hermes 設定裡 search-mcp 的條目名稱：它的網路搜尋 SearXNG 壞掉時會打 bot 的網搜轉送，轉送端點照 Claude 回應裡
+    #: 記下的 `mcp__<這個>__internet_search` 認是哪件工作叫的、記在那件的帳上
+    search_mcp_server: str = "intel"
+    #: 對話工作只放行這幾個工具（Hermes 叫 Claude 時帶的工具名）。多了別的（記憶、技能、工具搜尋…）就整個拒絕：
+    #: profile 設錯時，那些工具可能把一位發問者的資料帶進另一位的工作
+    chat_tools: tuple[str, ...] = ("mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
+                                   "mcp__bot_chat__chat_search", "mcp__bot_images__read_images")
 
     model_config = SettingsConfigDict(env_prefix="HERMES_", extra="ignore", frozen=True)

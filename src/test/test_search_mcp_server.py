@@ -122,8 +122,8 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         async def broken(q, **kwargs):
             return WebRetrievalOutcome(results=[], meta={"error": "timeout"})
 
-        def fallback_for_hermes(settings, ticket=""):
-            seen["ticket"] = ticket
+        def fallback_for_hermes(settings, ticket="", search_args=None):
+            seen["ticket"], seen["search_args"] = ticket, search_args
             return fallback_for(settings)
 
         with mock.patch("llm.retrievers.web.tools.search_web", side_effect=broken), \
@@ -132,6 +132,7 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
             result = await mcp_server.server.call_tool(INTERNET_SEARCH_TOOL, {"query": "輝達 財報", "kind": "news"})
         self.assertEqual(("輝達 財報", "news"), seen["asked"])
         self.assertEqual("", seen["ticket"], "Hermes 叫的沒有號碼牌：算誰的由 bot 決定")
+        self.assertEqual({"query": "輝達 財報", "kind": "news"}, seen["search_args"], "帶原始參數，bot 照它認是哪件工作")
         self.assertEqual("https://claude.example/1", result.structured_content["results"][0]["url"])
 
     async def test_the_bots_ticket_goes_straight_to_claude_and_back(self):
@@ -318,8 +319,10 @@ class RelayWebFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([("https://a.example", "2026-11-26")], [(h.url, h.published_date) for h in outcome.results])
         self.assertEqual((["- 重點"], "claude"), (outcome.answers, outcome.meta["source"]))
         with self.assertLogs(mcp_server.logger, "INFO"):
-            await mcp_server.relay_web_fallback(self.settings, client=self.claude)("Taipei", "weather")
-        self.assertIsNone(self.claude.calls[-1]["extra_headers"], "Hermes 叫的不帶號碼牌")
+            await mcp_server.relay_web_fallback(self.settings, search_args={"query": "台北", "kind": "weather"},
+                                                client=self.claude)("Taipei", "weather")
+        self.assertEqual({"X-Web-Search-Args": '{"query": "\\u53f0\\u5317", "kind": "weather"}'},
+                         self.claude.calls[-1]["extra_headers"], "Hermes 叫的不帶號碼牌、帶原始參數（標頭只放 ASCII）")
         self.assertEqual("Taipei 天氣預報", self.claude.calls[-1]["messages"][0]["content"][0]["text"],
                          "送 SearXNG 時只剩英文地名，交給 Claude 要說是查天氣")
 

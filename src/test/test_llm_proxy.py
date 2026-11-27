@@ -622,6 +622,154 @@ class RelayJobOutcomeTests(RelayTestBase):
         self.assertEqual("refusal", self.job.refusal, "沒有類別時記 refusal")
 
 
+def _sse(obj) -> bytes:
+    return f"event: {obj['type']}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode()
+
+
+def _tool_use_events(name, pieces, index=1):
+    return [_sse({"type": "content_block_start", "index": index,
+                  "content_block": {"type": "tool_use", "id": f"toolu_{index}", "name": name, "input": {}}}),
+            *[_sse({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": p}})
+              for p in pieces],
+            _sse({"type": "content_block_stop", "index": index})]
+
+
+class RelayToolTicketTests(RelayTestBase):
+    """對話工作的 bot 工具：從 Claude 的回應記下叫了什麼（先記再轉給 Hermes），工具端點照工具名與參數認領。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.job.tools = SimpleNamespace(instructions="", tools=[], execute=None)
+        self.job.tool_names = frozenset({"chat_search", "read_images"})
+
+    def stream(self, *blocks):
+        return [SSE_EVENTS[0], *[event for block in blocks for event in block], SSE_EVENTS[3], SSE_EVENTS[4]]
+
+    async def run_stream(self, events):
+        self.upstream.events = events
+        await (await self.post(self.body(stream=True))).read()
+        await self.settled()
+        self.ledger.done.clear()
+
+    async def test_a_streamed_bot_tool_call_becomes_one_ticket_before_hermes_reads_it(self):
+        events = self.stream(_tool_use_events("mcp__bot_chat__chat_search", ['{"que', 'ry": "卡池', '", "channel": null}']))
+        self.upstream.events = events
+        self.upstream.hold_after = len(events) - 3            # 停在 content_block_stop 之後
+        response = await self.post(self.body(stream=True))
+        seen = b""
+        while b"content_block_stop" not in seen:
+            seen += await response.content.readany()
+        self.assertEqual([("chat_search", '{"query":"卡池"}')], [t[:2] for t in self.job.tickets],
+                         "Hermes 收到這一塊時就已經記好")
+        self.upstream.release.set()
+        await response.read()
+
+    async def test_only_this_jobs_bot_tools_from_the_response_count(self):
+        await self.run_stream(self.stream(_tool_use_events("mcp__intel__search", ['{"query":"x"}']),
+                                          _tool_use_events("mcp__bot_chat__other", ['{}'], 2),
+                                          _tool_use_events("mcp__evil__chat_search", ['{}'], 3),
+                                          _tool_use_events("mcp__bot_images__read_images", ['{"id": "ptt:1"}'], 4)))
+        self.assertEqual([("read_images", '{"id":"ptt:1"}')], [t[:2] for t in self.job.tickets])
+        self.job.tickets.clear()
+        history = [{"role": "user", "content": "查"},
+                   {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "mcp__bot_chat__chat_search",
+                                                      "input": {"query": "舊的"}}]},
+                   {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "結果"}]}]
+        with self.assertLogs(llm_proxy.logger, "WARNING"):        # 沒有思考區塊的提醒
+            await self.post(self.body(messages=history))
+        self.assertEqual([], self.job.tickets, "請求裡的歷史不算")
+
+    async def test_bad_json_and_upstream_errors_give_no_ticket(self):
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.run_stream(self.stream(_tool_use_events("mcp__bot_chat__chat_search", ['{"query": "x'])))
+        self.assertEqual([], self.job.tickets)
+        self.upstream.status = 529
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.post(self.body(stream=True))
+        self.assertEqual([], self.job.tickets)
+
+    async def test_a_whole_response_and_a_job_without_tools(self):
+        self.upstream.message = {**MESSAGE, "content": [{"type": "tool_use", "id": "t1", "name": "mcp__bot_chat__chat_search",
+                                                          "input": {"query": "卡池"}}]}
+        await self.post()
+        await self.settled()
+        self.ledger.done.clear()
+        self.assertEqual([("chat_search", '{"query":"卡池"}')], [t[:2] for t in self.job.tickets])
+        self.job.tools, self.job.tickets = None, []
+        await self.post()
+        await self.settled()
+        self.assertEqual([], self.job.tickets, "交辦研究沒有 bot 的工具：不讀")
+
+
+class RelayChatToolTests(RelayTestBase):
+    """對話工作只放行名單上的工具；名單上但這則關掉的拿掉；交辦研究不檢查。"""
+
+    def tools(self, *names):
+        return [{"name": name, "input_schema": {"type": "object"}} for name in names]
+
+    async def test_an_extra_tool_refuses_the_whole_request(self):
+        self.job.allowed_tools = frozenset({"mcp__intel__search"})
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.post(self.body(tools=self.tools("mcp__intel__search", "memory")))
+        self.assertEqual(403, response.status)
+        self.assertEqual(("claude_unavailable", "chat_tools"), self.job.failure)
+        self.assertEqual([("claude_relay", "chat_tools")], [a[:2] for a in self.alerts])
+        self.assertEqual(([], []), (self.upstream.requests, self.ledger.reserved))
+
+    async def test_switched_off_tools_are_removed_and_research_is_untouched(self):
+        self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__bot_chat__chat_search"})
+        names = ("mcp__intel__search", "mcp__intel__internet_search", "mcp__bot_chat__chat_search")
+        self.assertEqual(200, (await self.post(self.body(tools=self.tools(*names)))).status)
+        sent = [tool["name"] for tool in self.upstream.requests[-1][1]["tools"]]
+        self.assertEqual(["mcp__intel__search", "mcp__bot_chat__chat_search"], sent)
+        self.job.allowed_tools = frozenset()
+        await self.post(self.body(tools=self.tools("mcp__intel__search"), tool_choice={"type": "auto"}))
+        self.assertNotIn("tools", self.upstream.requests[-1][1], "全關了就不帶工具")
+        self.assertNotIn("tool_choice", self.upstream.requests[-1][1])
+        self.job.allowed_tools = None
+        await self.post(self.body(tools=self.tools("memory", "anything")))
+        self.assertEqual(["memory", "anything"], [t["name"] for t in self.upstream.requests[-1][1]["tools"]],
+                         "交辦研究不檢查")
+
+
+class RelayToolClaimTests(unittest.TestCase):
+    def setUp(self):
+        self.now = [100.0]
+        self.jobs = llm_proxy.RelayJobs(clock=lambda: self.now[0])
+        charge = claude_usage.Charge(claude_usage.SPONSOR, "sponsor_chat", user_id="7", ref="c")
+        self.a = llm_proxy.RelayJob(charge, CLAUDE_MODEL, 1.0, 16000)
+        self.b = llm_proxy.RelayJob(charge, CLAUDE_MODEL, 1.0, 16000)
+        self.jobs.register("chat-a", self.a)
+        self.jobs.register("chat-b", self.b)
+
+    def claim(self, tool="chat_search", key='{"query":"卡池"}'):
+        return self.jobs.claim_tool_call(tool, key, max_age=330)
+
+    def test_claims(self):
+        self.a.tickets = [("chat_search", '{"query":"卡池"}', 90.0), ("chat_search", '{"query":"卡池"}', 95.0)]
+        self.assertEqual("chat-a", self.claim().job_id)
+        self.assertEqual([95.0], [t[2] for t in self.a.tickets], "拿掉最舊的那筆")
+        self.assertEqual("chat-a", self.claim().job_id, "同一件記了兩次就能認領兩次")
+        self.assertIs(llm_proxy.NO_MATCH, self.claim(), "用完了")
+        self.a.tickets = [("chat_search", '{"query":"卡池"}', 90.0)]
+        self.b.tickets = [("chat_search", '{"query":"卡池"}', 91.0)]
+        result = self.claim()
+        self.assertEqual(("chat-a", "chat-b"), result.job_ids, "兩件都記著：分不出是誰的")
+        self.assertEqual((1, 1), (len(self.a.tickets), len(self.b.tickets)), "什麼都沒拿掉")
+        self.assertIs(llm_proxy.NO_MATCH, self.claim("read_images"))
+
+    def test_old_tickets_and_finished_jobs_do_not_match(self):
+        self.a.tickets = [("chat_search", '{"query":"卡池"}', 100.0 - 331)]
+        self.assertIs(llm_proxy.NO_MATCH, self.claim())
+        self.assertEqual([], self.a.tickets, "過期的丟掉")
+        self.b.tickets = [("chat_search", '{"query":"卡池"}', 99.0)]
+        self.jobs.unregister("chat-b")
+        self.assertIs(llm_proxy.NO_MATCH, self.claim())
+
+    def test_the_key_ignores_order_and_nulls(self):
+        self.assertEqual(llm_proxy.tool_args_key({"b": "乙", "a": "x", "c": None}), '{"a":"x","b":"乙"}')
+
+
 class RelayOutputCapTests(RelayTestBase):
     """Hermes 每次都要 128K：轉送前夾到這件工作的上限，預扣照上限算輸出，一次呼叫就不會超出預算。"""
 
@@ -961,10 +1109,93 @@ class WebSearchRelayTests(RelayTestBase):
             self.assertEqual(402, (await self.search()).status, "那件的預算用完就不查")
         self.job.spent_usd = 0
         self.jobs.register("job_0002", llm_proxy.RelayJob(self.job.charge, CLAUDE_MODEL, 2.0, 16000))
-        self.ledger.done.clear()
-        self.assertEqual(200, (await self.search()).status)
+        before = len(self.ledger.reserved)
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            self.assertEqual(403, (await self.search()).status,
+                             "認不出是哪件又不只一件在跑：不查（不能把乾爹的花費記到夜間、繞過那件的預算）")
+        self.assertEqual(before, len(self.ledger.reserved))
+
+    async def test_a_hermes_search_is_matched_to_the_job_whose_claude_reply_asked_for_it(self):
+        """Hermes 叫 search-mcp 的網路搜尋：轉送端點先從那件的 Claude 回應記下，search-mcp 帶原始參數來，照它認領。"""
+        other = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "sponsor_chat", user_id="8", ref="chat-x"),
+                                   CLAUDE_MODEL, 1.0, 16000)
+        self.jobs.register(JOB, self.job)
+        self.jobs.register("chat-x", other)
+        now = self.jobs.now()
+        other.tickets.append(("internet_search", llm_proxy.internet_search_key({"query": "輝達 財報"}), now, "t1"))
+        args = {**WEB_HEADERS, "X-Web-Search-Args": json.dumps({"query": "輝達 財報", "kind": "general"})}
+        self.assertEqual(200, (await self.search(headers=args)).status)
         await self.settled()
-        self.assertEqual("nightly", self.ledger.reserved[-1].charge.workspace, "分不出是哪件就記夜間")
+        charge = self.ledger.reserved[0].charge
+        self.assertEqual(("sponsor", "8", "chat-x"), (charge.workspace, charge.user_id, charge.ref), "kind 沒寫就是 general")
+        self.assertEqual([], other.tickets, "認領過的拿掉")
+        self.assertGreater(other.spent_usd, 0)
+        self.assertEqual(0, self.job.spent_usd)
+        for job in (self.job, other):
+            job.tickets.append(("internet_search", llm_proxy.internet_search_key({"query": "輝達 財報"}), now, "t2"))
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            self.assertEqual(403, (await self.search(headers=args)).status, "兩件都叫了一樣的：分不出來就不查")
+
+    async def test_a_retried_search_goes_to_the_same_job_and_an_unknown_one_to_nightly(self):
+        other = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "sponsor_chat", user_id="8", ref="chat-x"),
+                                   CLAUDE_MODEL, 1.0, 16000)
+        self.jobs.register(JOB, self.job)
+        self.jobs.register("chat-x", other)
+        other.tickets.append(("internet_search", llm_proxy.internet_search_key({"query": "卡池"}), self.jobs.now(), "t1"))
+        args = {**WEB_HEADERS, "X-Web-Search-Args": json.dumps({"query": "卡池"})}
+        self.upstream.status = 529
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            self.assertEqual(529, (await self.search(headers=args)).status)
+        self.upstream.status = 200
+        self.assertEqual(200, (await self.search(headers=args)).status, "套件重送同一次搜尋：記錄已被第一次認領，照樣認得")
+        await self.settled()
+        self.assertEqual("chat-x", self.ledger.reserved[-1].charge.ref)
+        self.jobs.unregister("chat-x")
+        self.ledger.done.clear()
+        unknown = {**WEB_HEADERS, "X-Web-Search-Args": json.dumps({"query": "本機查的"})}
+        self.assertEqual(200, (await self.search(headers=unknown)).status)
+        await self.settled()
+        self.assertEqual(("nightly", "hermes"), (self.ledger.reserved[-1].charge.workspace, self.ledger.reserved[-1].charge.ref),
+                         "帶了參數卻認不到：不是哪件工作叫的，記夜間，不記到正好在跑的那件")
+        self.assertEqual([], self.job.sources)
+
+    async def test_internet_search_calls_are_recorded_for_every_job(self):
+        self.jobs.register(JOB, self.job)
+        self.assertIsNone(self.job.tools, "交辦研究沒有 bot 的工具，照樣記網路搜尋")
+        self.upstream.message = {**MESSAGE, "content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp__intel__internet_search", "input": {"query": "卡池", "kind": "news"}},
+            {"type": "tool_use", "id": "t2", "name": "mcp__bot_chat__chat_search", "input": {"query": "卡池"}}]}
+        await self.post()
+        await self.settled()
+        self.assertEqual([("internet_search", llm_proxy.internet_search_key({"query": "卡池", "kind": "news"}))],
+                         [t[:2] for t in self.job.tickets])
+
+    async def test_calls_wrapped_by_hermes_tool_search_are_recorded_and_answered_ones_dropped(self):
+        """預設 profile 開著工具搜尋：Claude 叫的是 tool_call，真正的工具在參數裡（陣列、單件、參數是字串都有）。"""
+        self.jobs.register(JOB, self.job)
+        self.upstream.message = {**MESSAGE, "content": [
+            {"type": "tool_use", "id": "w1", "name": "tool_call", "input": {"calls": [
+                {"name": "mcp__intel__internet_search", "arguments": {"query": "卡池"}},
+                {"name": " mcp__intel__internet_search ", "arguments": '{"query": "兌換碼", "kind": "news"}'},
+                {"name": "mcp__intel__search", "arguments": {"query": "x"}}]}},
+            {"type": "tool_use", "id": "w2", "name": "tool_call",
+             "input": {"name": "mcp__intel__internet_search", "arguments": "{bad"}}]}
+        await self.post()
+        await self.settled()
+        self.ledger.done.clear()
+        self.assertEqual([("internet_search", llm_proxy.internet_search_key({"query": "卡池"}), "w1"),
+                          ("internet_search", llm_proxy.internet_search_key({"query": "兌換碼", "kind": "news"}), "w1")],
+                         [(t[0], t[1], t[3]) for t in self.job.tickets])
+        answered = self.body(messages=[{"role": "user", "content": "查"},
+                                       {"role": "assistant", "content": [{"type": "thinking", "thinking": "", "signature": "s"},
+                                                                         {"type": "tool_use", "id": "w1", "name": "tool_call",
+                                                                          "input": {}}]},
+                                       {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "w1",
+                                                                     "content": "結果"}]}])
+        self.upstream.message = MESSAGE
+        await self.post(answered)
+        await self.settled()
+        self.assertEqual([], self.job.tickets, "結果帶回來了：呼叫做完，那幾筆丟掉（SearXNG 正常時不會被認領）")
 
     async def test_the_daily_limit(self):
         self.used_today = CLAUDE_WEB_DAILY_LIMIT
