@@ -13,7 +13,8 @@
 - `KnowledgeCache(store=, ttl_seconds=, clock=)`：從資料庫讀發布清單與人物，過期才重讀（讀不到留著舊的）；`index()`、
   `drop(sense_ids)`（退回的詞義馬上從手上的清單拿掉，下一則重讀）、`state()` → `CacheState`。
 - `category_label(category)`：類別代號 → 中文（新聞、梗…；主控台的清單也用）。
-- `switched_off()`：夜間資料庫的開關都關著（主控台清單、狀態面板重測這時不讀資料庫、不建表）。
+- `switched_off()`：夜間資料庫的兩個開關都關著（`knowledge_inject_mode` 不是 on、`knowledge_mode` 是 off；主控台清單、
+  狀態面板重測這時不讀資料庫、不建表）。
 - `invalidate(sense_ids=())`：群主退回條目後叫，等於共用那份的 `drop`；`snapshot()` → `CacheState`（幾個詞、上次讀成功的
   時刻、上次讀失敗的原因與時刻），狀態面板讀、不碰資料庫。
 - `knowledge_lines(text, *, now, member_parts=, cache=)`：開關 `knowledge_inject_mode` 開著才比對，回要放進對話內容的
@@ -21,6 +22,8 @@
 - `timeline_lines(question, *, now, member_parts=, cache=)`：/askai 的時間軸：問句裡的時間詞換成日期範圍的事件、提到的
   人物最近的事件；開關關著或沒有就回 None。
 - `date_range(text, now)`：「今天」「昨天」「前幾天」「上週」「這週」「最近」→（起, 訖）；沒有時間詞回 None。
+- `asked_terms(text)`：群友問「X 是什麼」「X 是什麼意思」「X 這個梗是什麼」「什麼是 X」「X 是誰」時的那個詞 → `AskedTerm`
+  清單（詞、句型、有沒有加引號）；純文字比對，不叫模型。夜間資料庫的候選之一。
 
 規則：
 - 只比訊息本文，不比顯示名稱（很多暱稱就是角色名）。英數的詞要前後都是字界；中文兩個字以下的詞要前後都是字界
@@ -29,6 +32,9 @@
 - 一個詞有好幾個詞義：日期落在活躍期的那個優先，都不在就用最近的那個；帶日期，她才知道是哪時候的事。只帶可信的
   （發布清單本來就只有可信的）。插話不附網址。
 - 每條一兩句（`LINE_CHARS` 字內）、最多 `MAX_LINES` 條；同一個詞只帶一次。
+- 「X 是什麼」只收得很保守：句型要在子句結尾（後面只接語助詞）；X 是指示詞、代名詞、時間詞開頭，或含「的」、
+  疑問詞、指示詞加量詞，或是泛用名詞、笑聲、bot 的名字，都不收（「這是什麼」「你是什麼意思」「兌換碼是什麼」
+  「鳴潮的抽卡機制是什麼」）。加了引號的只看引號裡的字，其他檢查跳過。寧可漏：同一個詞還會從別的地方再收到。
 - 退回要馬上生效：退回的詞義先從手上的清單拿掉，而且在「退回之後才開始讀」的那一次讀成功之前，讀回來的都再濾一次
   （退回時剛好有一次在讀，讀到的是退回前的資料；重讀失敗則留著舊清單，舊清單裡也已經拿掉了）。
 """
@@ -36,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -44,7 +51,7 @@ from typing import Callable, Iterable, NamedTuple, Optional
 from llm.persona.member_names import names_member
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError, Published
 from sys_settings import switches
-from utils.chinese_text import is_boundary
+from utils.chinese_text import is_boundary, script_of
 
 logger = logging.getLogger(__name__)
 
@@ -224,7 +231,8 @@ _CACHE: Optional[KnowledgeCache] = None
 
 
 def switched_off() -> bool:
-    return switches.current().knowledge_inject_mode != "on"
+    current = switches.current()
+    return current.knowledge_inject_mode != "on" and current.knowledge_mode == "off"
 
 
 def invalidate(sense_ids: Iterable[int] = ()) -> None:
@@ -299,3 +307,99 @@ async def timeline_lines(question: str, *, now: datetime, member_parts: Iterable
             summary = summary[:LINE_CHARS].rstrip() + "…"
         lines.append(f"[{event.event_date:%Y-%m-%d}] {event.title}：{summary}")
     return lines[-MAX_EVENTS:] or None
+
+
+# ── 群友問「X 是什麼」：抽出那個詞 ──
+
+class AskedTerm(NamedTuple):
+    term: str
+    #: what（X 是什麼）／meaning（X 是什麼意思）／meme（X 這個梗是什麼）／define（什麼是 X）／who（X 是誰）
+    form: str
+    quoted: bool
+
+
+#: 先用這個擋掉絕大多數訊息（沒有這幾個字就不可能是這種問句）
+_ASK_HINT = re.compile(r"是(?:什麼|甚麼|什么|啥|三小|殺小|蝦米|誰|谁)|(?:什麼|甚麼|啥)(?:是|意思)|指(?:的是)?(?:什麼|甚麼|啥)|何謂|梗")
+_WHAT = r"(?:什麼|甚麼|什么|啥|三小|殺小|蝦米)"
+_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("meme", re.compile(r"^(?P<x>.+?)(?:這個|的)?梗是(?:什麼|甚麼|啥|哪來的)$")),
+    ("meme", re.compile(r"^(?P<x>.+?)(?:到底|又)?是(?:什麼|甚麼|啥)梗$")),
+    ("meaning", re.compile(r"^(?P<x>.+?)是?(?:什麼|甚麼|啥)意思$")),
+    ("meaning", re.compile(r"^(?P<x>.+?)的?意思是(?:什麼|甚麼|啥)$")),
+    ("meaning", re.compile(r"^(?P<x>.+?)(?:是指|指的是)(?:什麼|甚麼|啥)$")),
+    ("what", re.compile(rf"^(?P<x>.+?)(?:到底|究竟|又)?是{_WHAT}"
+                        r"(?:東西|玩意兒?|鬼|來的|來著|遊戲|動畫|番|漫畫|作品|角色|人物|歌|團體|品牌|網站|軟體|app)?$",
+                        re.IGNORECASE)),
+    ("define", re.compile(r"^(?:什麼是|甚麼是|何謂)(?P<x>.+)$")),
+    ("who", re.compile(r"^(?P<x>.+?)(?:到底|又)?是(?:誰|谁)$")),
+)
+_SPLIT = re.compile(r"[。！？!?\n；;…～~，,、]+")
+_TRAILING = re.compile(r"[\s啊阿呀啦哩咧呢嗎喔哦欸耶勒哇]+$")
+_FILLERS = ("有沒有人知道", "請問一下", "我想知道", "有人知道", "誰知道", "大家知道", "不知道", "請問", "想問", "問一下", "所以",
+            "話說", "好奇", "求解", "不懂", "是說", "到底", "琇紫", "小紫", "欸", "誒")
+_QUOTED = re.compile(r"[「『“\"《〈【](?P<q>[^」』”\"》〉】]+)[」』”\"》〉】]")
+_NOISE = re.compile(r"\|\|.*?\|\||<a?:\w+:\d+>|<[@#][!&]?\d+>")
+_BAD_START = re.compile(r"^(?:這|哪|此|那(?:個|些|種|邊|裡|是|人|遊戲|角色|東西|款|張|隻|位)|他|她|它|牠|祂|樓上|樓下|上面|下面|剛剛|剛才"
+                        r"|今天|明天|昨天|現在|下一|上一|下個|上個|第[0-9一二三四五六七八九十]"
+                        r"|在|要|會|想|把|被|讓|給|對|跟|就|也|都|還|又|再|才)")
+_BAD_END = re.compile(r"(?:的|了|嗎|呢|吧|啊|說|要|會|想|在|是|得|著|過)$")
+_BAD_ANYWHERE = re.compile(r"你|妳|您|我|咱|俺|[這那](?:個|張|些|種|款|隻|位|篇|則|部)|什麼|甚麼|啥|誰|哪|怎麼|為何|多少|幾|的")
+_GENERIC = frozenset({"意思", "東西", "問題", "答案", "密碼", "兌換碼", "序號", "名字", "原因", "差別", "重點", "內容", "時間",
+                      "價格", "規則", "機制", "身分", "身份", "設定", "劇情", "活動", "獎勵"})
+_LAUGH = re.compile(r"^[哈呵嘿嘻笑草wW]+$")
+_BOT_NAMES = frozenset({"琇紫", "小紫"})
+#: 一則最長多少字還看（複製文、歌詞、公告不看）
+ASK_MAX_CHARS = 200
+
+
+def _strip_fillers(clause: str) -> str:
+    changed = True
+    while changed:
+        changed = False
+        for filler in _FILLERS:
+            if clause.startswith(filler):
+                clause, changed = clause[len(filler):].lstrip(), True
+        if clause.startswith("那 "):
+            clause, changed = clause[2:].lstrip(), True
+    return clause
+
+
+def _plausible(term: str, quoted: bool) -> bool:
+    cjk = sum(script_of(ch) == "cjk" for ch in term)
+    word = sum(script_of(ch) == "word" for ch in term)
+    if cjk + word < 2 or len(term) > 30 or cjk > (12 if quoted else 8):
+        return False
+    if term in _BOT_NAMES or term in _GENERIC or _LAUGH.match(term) or re.search(r"(.)\1\1", term):
+        return False
+    if quoted:
+        return True
+    if _BAD_START.match(term) or _BAD_END.search(term) or _BAD_ANYWHERE.search(term):
+        return False
+    # 中文被空白切成兩段以上的像一句話；英文的多字專名（Blue Archive）照收
+    parts = term.split()
+    return not (len(parts) > 1 and any(script_of(p[0]) == "cjk" for p in parts))
+
+
+def asked_terms(text: str) -> list[AskedTerm]:
+    text = (text or "").strip()
+    if not text or len(text) > ASK_MAX_CHARS or not _ASK_HINT.search(text):
+        return []
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith(">")]
+    text = _NOISE.sub(" ", "\n".join(lines))
+    found: list[AskedTerm] = []
+    for clause in _SPLIT.split(text):
+        clause = _TRAILING.sub("", _strip_fillers(clause.strip())).strip()
+        if not clause:
+            continue
+        for form, pattern in _PATTERNS:
+            match = pattern.match(clause)
+            if not match:
+                continue
+            raw = match.group("x").strip()
+            quote = _QUOTED.search(raw)
+            term = (quote.group("q") if quote else raw).strip()
+            if _plausible(term, quoted=bool(quote)) and all(t.term.lower() != term.lower() for t in found):
+                found.append(AskedTerm(term, form, bool(quote)))
+            break
+    return found
+

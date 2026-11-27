@@ -579,7 +579,9 @@ def knowledge_status(bot) -> Status:
     state = ambient_knowledge.snapshot()
     level = "ok"
     if ambient_knowledge.switched_off():
-        text = f"白天比對關著（knowledge_inject_mode {switches.current().knowledge_inject_mode}）"
+        text = "開關都關著（knowledge_inject_mode、knowledge_mode）"
+    elif switches.current().knowledge_inject_mode != "on":
+        text = f"白天比對關著；收集與查證 {switches.current().knowledge_mode}"
     elif state.error is not None:
         level = "watch"
         kept = (f"沿用 {_ago(time.monotonic() - state.loaded_at)}讀到的 {state.count} 個詞" if state.loaded_at is not None
@@ -589,6 +591,8 @@ def knowledge_status(bot) -> Status:
         text = "白天比對開著，啟動後還沒比對過"
     else:
         text = f"白天比對開著；發布清單 {state.count} 個詞（{_ago(time.monotonic() - state.loaded_at)}讀的）"
+    if switches.current().knowledge_inject_mode == "on":
+        text += f"；收集與查證 {switches.current().knowledge_mode}"
     probed = _probe_level("knowledge")
     if probed == "alert" or (probed == "watch" and level == "ok"):
         level = probed

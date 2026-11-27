@@ -687,15 +687,17 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
         admin_status._LAST_PROBE.pop("knowledge", None)
         self.addCleanup(admin_status._LAST_PROBE.pop, "knowledge", None)
 
-    def mode(self, value):
+    def mode(self, value, collect="off"):
         return mock.patch.object(admin_status.switches, "current",
-                                 return_value=SimpleNamespace(knowledge_inject_mode=value))
+                                 return_value=SimpleNamespace(knowledge_inject_mode=value, knowledge_mode=collect))
 
     def test_status_reads_only_the_switch_and_the_cached_list(self):
         with self.mode("off"), mock.patch.object(admin_status, "KnowledgeStore", side_effect=AssertionError("不該查資料庫")):
             status = admin_status.knowledge_status(None)
         self.assertEqual(status.level, "ok")
-        self.assertIn("白天比對關著（knowledge_inject_mode off）", status.text)
+        self.assertIn("開關都關著（knowledge_inject_mode、knowledge_mode）", status.text)
+        with self.mode("off", collect="dry_run"):
+            self.assertIn("白天比對關著；收集與查證 dry_run", admin_status.knowledge_status(None).text)
         state = admin_status.ambient_knowledge.CacheState
         with self.mode("on"), mock.patch.object(admin_status.ambient_knowledge, "snapshot", return_value=state(0, None)):
             self.assertIn("還沒比對過", admin_status.knowledge_status(None).text)

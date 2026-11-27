@@ -10,6 +10,8 @@
   - 開關 knowledge_inject_mode 關著不比對
   - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
     去重、照日期排、最多 8 件；讀不到就不帶
+  - 群友問「X 是什麼」抽出那個詞：句型在子句結尾才算、指示詞代名詞時間詞開頭或含「的」疑問詞的不收、引號裡的照收、
+    泛用名詞笑聲 bot 名字不收、引用行與暴雷與提及拿掉、一則裡同一個詞只收一次
   - 接線：<knowledge> 區塊放 user 段、自帶「對不上就不用」；插話、/askai（連時間軸）、乾爹串都把那幾行交給 generate_reply
 
 執行：
@@ -137,7 +139,7 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.now = [0.0]
         self.store = _Store()
         self.cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: self.now[0])
-        self.switch = SimpleNamespace(knowledge_inject_mode="on")
+        self.switch = SimpleNamespace(knowledge_inject_mode="on", knowledge_mode="off")
         self.enterContext(mock.patch.object(ak, "switches", SimpleNamespace(current=lambda: self.switch)))
 
     async def test_lines_come_from_the_cached_index(self):
@@ -211,10 +213,12 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
                          "退回之後才開始讀、讀成功的，照資料庫（群主改回可信就再出現）")
         self.assertIsNone(self.cache.state().error, "讀成功就清掉錯誤")
 
-    def test_switched_off_follows_the_inject_switch(self):
+    def test_switched_off_means_both_switches_are_off(self):
         self.switch.knowledge_inject_mode = "off"
         self.assertTrue(ak.switched_off())
-        self.switch.knowledge_inject_mode = "on"
+        self.switch.knowledge_mode = "dry_run"
+        self.assertFalse(ak.switched_off(), "收集在跑（照跑不寫也會寫候選）就不算關著")
+        self.switch.knowledge_mode, self.switch.knowledge_inject_mode = "off", "on"
         self.assertFalse(ak.switched_off())
 
     async def test_concurrent_reads_load_the_list_once(self):
@@ -304,6 +308,47 @@ class AskaiKnowledgeTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(lc.ambient_knowledge, "knowledge_lines", broken), \
                 self.assertLogs(lc.logger, "WARNING"):
             self.assertIsNone(await lc._askai_knowledge("何意味", None, {}), "資料庫的事不擋回答")
+
+
+
+class AskedTermTests(unittest.TestCase):
+    """群友問「X 是什麼」：抽得保守，寧可漏（同一個詞還會從插話查詢、群內流行語再收到）。"""
+
+    KEEP = {
+        "MBTI 是什麼": [("MBTI", "what", False)],
+        "mygo是啥": [("mygo", "what", False)],
+        "躺平是什麼意思": [("躺平", "meaning", False)],
+        "請問 鳴潮 是什麼遊戲": [("鳴潮", "what", False)],
+        "有人知道寶可夢是什麼嗎": [("寶可夢", "what", False)],
+        "什麼是 MBTI 啊": [("MBTI", "define", False)],
+        "那維萊特是誰": [("那維萊特", "who", False)],
+        "雪豹閉嘴這個梗是什麼": [("雪豹閉嘴", "meme", False)],
+        "何意味是什麼梗": [("何意味", "meme", False)],
+        "你說的「躺平」是什麼意思": [("躺平", "meaning", True)],
+        "「進擊的巨人」是什麼": [("進擊的巨人", "what", True)],
+        "欸，割韭菜是三小": [("割韭菜", "what", False)],
+        "yyds 是指什麼": [("yyds", "meaning", False)],
+        "MBTI 是什麼？INFP 又是什麼": [("MBTI", "what", False), ("INFP", "what", False)],
+        "Blue Archive 是什麼遊戲": [("Blue Archive", "what", False)],
+        "那 MBTI 是什麼": [("MBTI", "what", False)],
+        "||雷|| MBTI 是什麼": [("MBTI", "what", False)],
+        "MBTI是什麼？mbti 是什麼意思": [("MBTI", "what", False)],
+    }
+    DROP = ("你是什麼意思", "這是什麼", "那是什麼東西", "這張圖是什麼", "這遊戲是什麼", "你說的是什麼", "剛剛那個是什麼",
+            "那個人是誰", "地圖上那個點是什麼", "下一個活動是什麼", "兌換碼是什麼", "鳴潮的抽卡機制是什麼", "今天是什麼日子",
+            "抽卡是什麼時候", "為什麼是我", "什麼是你最喜歡的", "你以為你是什麼", "琇紫是誰", "<@123456789012345678> 是誰",
+            "樓上是什麼意思", "這什麼意思", "哈哈是什麼意思", "請問一下 這個 是什麼", "他是誰", "> MBTI 是什麼\n好喔",
+            "今天好累", "", "MBTI 是什麼" + "啊" * 200)
+
+    def test_terms_are_taken_from_the_question(self):
+        for text, expected in self.KEEP.items():
+            with self.subTest(text=text):
+                self.assertEqual([tuple(t) for t in ak.asked_terms(text)], expected)
+
+    def test_questions_about_this_that_you_or_attributes_are_not_terms(self):
+        for text in self.DROP:
+            with self.subTest(text=text):
+                self.assertEqual(ak.asked_terms(text), [])
 
 
 if __name__ == "__main__":

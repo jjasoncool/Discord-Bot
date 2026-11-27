@@ -78,6 +78,10 @@ class Switches(BaseModel):
     #: 白天把夜間資料庫的可信條目帶進插話、/askai、乾爹串（`llm.ambient.ambient_knowledge`）：off＝不帶；on＝訊息本文
     #: 出現資料庫的詞就帶它的解釋，/askai 另外帶時間軸
     knowledge_inject_mode: Literal["off", "on"] = "off"
+    #: 夜間資料庫的收集與查證（`llm.ambient.ambient_knowledge`、早晚兩輪的 Hermes 工作）：off＝不收候選、不跑；
+    #: dry_run＝白天收候選寫進資料庫（待確認、不發布），早晚照跑、查證，但解釋與升級只記在執行紀錄、不寫進詞義；
+    #: on＝查證通過的自動升可信（備份要先上線）
+    knowledge_mode: Literal["off", "dry_run", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖
