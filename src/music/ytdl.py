@@ -1,3 +1,18 @@
+"""點歌用的 yt-dlp：關鍵字搜尋、取單首的串流資訊、展開歌單、背景下載到本機快取。
+
+架構定位：功能層（`music`），依賴 yt-dlp。上層：`music.player`（點歌、播放、歌單）、`music.cog`（歌單標題預熱）。
+
+介面：
+- `YTDLSource.create_song(query)`：點歌的統一入口；網址走 `extract_single`（只取一首），其他當關鍵字搜尋（`search`）。
+- `extract_single(url)`／`search(query)`／`extract_playlist_title(url)` 與展開歌單、`download_to_cache(url)`、`get_cache_path(video_id)`。
+- `YTDLSource.ONLY_YOUTUBE`：網址不是 YouTube 時回給點歌的人的話。
+
+規則：
+- 只載入 YouTube 的解析器（`ALLOWED_EXTRACTORS`）：點歌的網址是群友打的，通用解析器什麼網頁都去抓，內部網路的位址也會連；
+  不是 YouTube 的網址一個位元組都不連，回 `ONLY_YOUTUBE`，不把連不上、404 這類原文回給點歌的人（拿來試得出內網開了什麼）。
+- 關鍵字搜尋自己加 `ytsearch:` 前綴：yt-dlp 的 `default_search` 寫在通用解析器裡，那個解析器沒載入。
+- 同時只跑一個下載（`_download_semaphore`），下載限速，留頻寬給串流播放。
+"""
 import os
 import re
 import glob
@@ -8,6 +23,12 @@ from sys_settings.paths import APP_ROOT
 from .exceptions import YTDLError
 from .models import Song
 
+
+def _unsupported_url(exc: BaseException) -> bool:
+    """yt-dlp 的錯誤是不是「沒有允許的解析器對得上這個網址」（`end` 那個丟的）。"""
+    inner = getattr(exc, "exc_info", None) or (None, None, None)
+    return isinstance(exc, yt_dlp.utils.DownloadError) and isinstance(inner[1], yt_dlp.utils.UnsupportedError)
+
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = str(APP_ROOT / "music" / "cache")
@@ -17,6 +38,14 @@ class YTDLSource:
     # 同時只允許 1 個下載任務，避免多個 yt-dlp 同時搶頻寬/CPU
     _download_semaphore = asyncio.Semaphore(1)
 
+    # 點歌的網址是群友打的：只載入 YouTube 那組解析器（快取與歌單也只有 YouTube）。不載入通用解析器（什麼網頁都去抓），
+    # 內部網路的網址就連不過去；`end` 是 yt-dlp 的「都對不上」解析器，對不上時丟 UnsupportedError、不連網。
+    # yt-dlp 拿這些字整個比對小寫的解析器名稱：YouTube 那組有的帶冒號（youtube:tab）、有的不帶（youtubeytbe 處理帶歌單的
+    # youtu.be 短網址），所以寫成 youtube 開頭的都算
+    ALLOWED_EXTRACTORS = ['youtube.*', 'end']
+    #: 給點歌的人看的：網址不是 YouTube
+    ONLY_YOUTUBE = "只能點 YouTube 的連結，或直接打歌名搜尋。"
+
     YTDL_OPTIONS = {
         'format': '251/bestaudio/best',
         'noplaylist': False,
@@ -24,6 +53,7 @@ class YTDLSource:
         'no_warnings': True,
         'ignoreerrors': True,
         'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+        'allowed_extractors': ALLOWED_EXTRACTORS,
         'sleep_interval': 2,
         'max_sleep_interval': 5,
     }
@@ -35,6 +65,7 @@ class YTDLSource:
         'quiet': True,
         'no_warnings': True,
         'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+        'allowed_extractors': ALLOWED_EXTRACTORS,
     }
 
     # 下載到本地快取用（統一轉為 opus，限速避免搶頻寬）
@@ -44,6 +75,7 @@ class YTDLSource:
         'quiet': True,
         'no_warnings': True,
         'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+        'allowed_extractors': ALLOWED_EXTRACTORS,
         'outtmpl': os.path.join(CACHE_DIR, '%(id)s.%(ext)s'),
         'ratelimit': 3145728,  # 限速 3MB/s，保留頻寬給串流播放
         'postprocessors': [{
@@ -58,8 +90,8 @@ class YTDLSource:
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'default_search': 'ytsearch',
         'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+        'allowed_extractors': ALLOWED_EXTRACTORS,
     }
 
     @staticmethod
@@ -175,6 +207,8 @@ class YTDLSource:
                     return entries[0]
             return info
         except Exception as e:
+            if _unsupported_url(e):
+                raise YTDLError(YTDLSource.ONLY_YOUTUBE) from e
             raise YTDLError(f"yt-dlp 單曲提取失敗: {e}") from e
 
     @staticmethod
@@ -183,8 +217,9 @@ class YTDLSource:
         loop = asyncio.get_event_loop()
         try:
             def _search():
+                # 前綴自己加：yt-dlp 的 default_search 寫在通用解析器裡，那個解析器沒載入
                 with yt_dlp.YoutubeDL(YTDLSource.SEARCH_OPTIONS) as ydl:
-                    return ydl.extract_info(query, download=False)
+                    return ydl.extract_info(f"ytsearch:{query}", download=False)
             info = await loop.run_in_executor(None, _search)
             if 'entries' in info:
                 entries = [e for e in info['entries'] if e]
