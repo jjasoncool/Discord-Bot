@@ -1,5 +1,6 @@
-# 主程式（整包 src/）的映像檔：discord-bot 與 search-mcp 共用（各層共用、不多佔硬碟）；兩個爬蟲各有自己的映像檔。
-# 跑整包 src/ 的服務都引用這一份：改 Dockerfile 路徑時不會只改到一邊，讓套件版本悄悄分岔
+# 主程式（整包 src/）的映像檔：discord-bot 與 search-mcp 共用同一個 Dockerfile（各層共用、不多佔硬碟）；兩個爬蟲各有自己的映像檔。
+# 跑整包 src/ 的服務都引用這一份：改 Dockerfile 路徑時不會只改到一邊，讓套件版本悄悄分岔。
+# 各服務用 target 選要建到哪一層：bot 用 base；search-mcp 多一層 anthropic 套件（Claude 網搜備援由它發）
 x-main-build: &main-build
   context: .
   dockerfile: docker/discord_bot/dockerfile
@@ -15,7 +16,9 @@ x-gpu-lock-mount: &gpu-lock-mount
 
 services:
   discord-bot:
-    build: *main-build
+    build:
+      <<: *main-build
+      target: base
     container_name: discord-bot
     restart: always
     # 啟動前只跑守衛（分層、共用元件、錯誤邊界）、import 解析與設定載入（src/test/gate.py，約 20 秒）；紅就 exit 1，
@@ -33,8 +36,9 @@ services:
     # 啟動測試還在跑時 PID 1 是 bash，停止一樣要等 10 秒被強制結束。
     stop_signal: SIGINT
     expose:
-      # notify server：/notify/* 給 scraper、/claude/web_search 給 search-mcp 代查（都驗 X-Notify-Secret）；
-      # /v1/* 給 hermes 用本地模型（驗 HERMES_API_KEY）；/sponsor/*、/nightly/* 給 hermes 打 Claude（驗 HERMES_RELAY_KEY）
+      # notify server：/notify/* 給 scraper（驗 X-Notify-Secret）、/websearch/* 給 search-mcp 打 Claude 網搜（驗同一把
+      # NOTIFY_SHARED_SECRET，放在 anthropic 套件送的金鑰標頭）；/v1/* 給 hermes 用本地模型（驗 HERMES_API_KEY）；
+      # /sponsor/*、/nightly/* 給 hermes 打 Claude（驗 HERMES_RELAY_KEY）
       - "5000"
     volumes:
       - type: bind
@@ -61,7 +65,9 @@ services:
   # 背景每 50 秒同步搜尋索引、每天 03:00 補算新文章的向量（llm/mcp_server.py、services/search/background.py）。
   # 沿用 bot 的映像與程式碼，但只帶用得到的環境變數：不帶 Discord token、Telegram 憑證
   search-mcp:
-    build: *main-build
+    build:
+      <<: *main-build
+      target: search-mcp
     container_name: search-mcp
     restart: always
     command: ["python", "-m", "llm.mcp_server", "--http"]
@@ -92,6 +98,9 @@ services:
       - PGVECTOR_DB=${PGVECTOR_DB:-discord_data}
       - PGVECTOR_USER=${PGVECTOR_USER:?PGVECTOR_USER_required}
       - PGVECTOR_PASSWORD=${PGVECTOR_PASSWORD:?PGVECTOR_PASSWORD_required}
+      # SearXNG 壞掉時經 bot 的 /websearch 打 Claude 網搜：bot 的網址與共用密鑰（和 bot 同一個值）；密鑰沒設就不用這個備援
+      - NOTIFY_BOT_URL=http://discord-bot:5000
+      - NOTIFY_SHARED_SECRET=${NOTIFY_SHARED_SECRET:-}
     networks:
       - discord-net
       - hermes-net

@@ -25,9 +25,7 @@ pgvector
 # （如 llama-index-embeddings-openai 的 OpenAIEmbeddingModelType enum 白名單地雷）。
 # wire 規格 2023 年定下來後沒有破壞性更動，是事實標準；綁協定不綁 SDK。
 httpx
-# 線上模型（Claude）走官方 SDK：Messages API 不是 OpenAI 那套格式，思考區塊要原樣回傳、
-# 提示詞快取、串流與重試都由 SDK 處理，自己刻容易漏。只有 src/llm/client 裡的 Claude 客戶端 import 它。
-anthropic
+# 線上模型（Claude）的官方 SDK（anthropic）不在這裡：只有 search-mcp 用，裝在 Dockerfile 的 search-mcp 那一層
 
 # === LlamaIndex ===
 # LlamaIndex 核心框架（BaseEmbedding 抽象介面、VectorStoreIndex、QueryEngine）。

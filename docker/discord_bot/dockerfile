@@ -1,4 +1,6 @@
-FROM python:3.12-slim
+# 兩個目標：base 給 discord-bot，search-mcp 在 base 上多裝 anthropic 套件（docker-compose 用 target 選）。
+# 共用的那幾層兩邊一樣，硬碟只多 search-mcp 那一層
+FROM python:3.12-slim AS base
 WORKDIR /app
 # Update and install security packages
 RUN apt-get update && \
@@ -27,3 +29,9 @@ RUN pip install --no-cache-dir --user -r requirements.txt
 # 不需要複製源代碼，因為 docker-compose 會將 src 目錄掛載到 /app
 # 只有直接 docker run 這個映像檔才會用到：compose 的 command 會蓋掉它（discord-bot 先跑啟動測試再開 bot，search-mcp 改跑 MCP server）
 CMD ["python", "discord_bot.py"]
+
+# search-mcp：Claude 網搜備援由它發（SearXNG 壞掉時經 bot 的轉送端點打 Claude），用官方 anthropic 套件（重試、錯誤分類、
+# 串流與回應的型別都現成）。只有 src/llm/client/anthropic_client.py import 它；bot 打 Claude 經 Hermes 與轉送端點、
+# 不用套件，所以 base 不裝
+FROM base AS search-mcp
+RUN pip install --no-cache-dir --user anthropic
