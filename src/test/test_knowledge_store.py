@@ -127,7 +127,7 @@ class KnowledgeStoreTests(unittest.TestCase):
                             results=({"title": "標題", "url": "https://a.example", "snippet": "摘要"},)),
                 ks.Sighting(term="   ", origin="asked", seen_on=ks.date(2026, 11, 27))]
         self.assertEqual(1, self.store.add_sightings(rows), "空的詞略過")
-        insert = [p for sql, p in zip(self.db.statements, self.db.params) if "knowledge.sightings (" in sql and "INSERT" in sql]
+        insert = [p for sql, p in zip(self.db.statements, self.db.params) if "INSERT INTO knowledge.sightings" in sql]
         (params,) = insert
         self.assertEqual(("MyGO", "mygo", "asked"), params[:3])
         self.assertEqual((ks.SIGHTING_TEXT_CHARS, ks.SIGHTING_TEXT_CHARS), (len(params[3]), len(params[5])))

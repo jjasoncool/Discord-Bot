@@ -159,6 +159,16 @@ def main() -> int:
             check("同一則、同一個詞（不分大小寫）、同一個來源只記一次",
                   store.add_sightings([ks.Sighting(term="mygo", origin="asked", seen_on=day, message_id=3)]) == 0)
             check("別的來源照記", store.add_sightings([ks.Sighting(term="MyGO", origin="lookup", seen_on=day, message_id=3)]) == 1)
+            plain = ks.Sighting(term="何意味", origin="askai", seen_on=day, message_id=77, author_id=4, quote="何意味是什麼意思")
+            looked = ks.Sighting(term="何意味", origin="askai", seen_on=day, message_id=77, author_id=4,
+                                 quote="何意味是什麼意思", query="何意味 意思", results=({"url": "https://b.example"},))
+            check("/askai 問句先記、查過的後到：不另記一列", store.add_sightings([plain]) == 1 and store.add_sightings([looked]) == 0)
+            again = ks.Sighting(term="何意味", origin="askai", seen_on=day, message_id=77, query="何意味 梗")
+            store.add_sightings([again, plain])
+            with real.cursor() as cur:
+                cur.execute("SELECT count(*), max(query), max(results->0->>'url') FROM pg_temp.sightings"
+                            " WHERE origin = 'askai' AND message_id = 77")
+                check("查詢字與前幾筆補進那列，已有查詢字的不再被蓋", cur.fetchone() == (1, "何意味 意思", "https://b.example"))
             nameless = ks.Sighting(term="群內梗", origin="slang", seen_on=day)
             check("沒有訊息的也只記一次（NULL 也算重複）",
                   store.add_sightings([nameless]) == 1 and store.add_sightings([nameless]) == 0)

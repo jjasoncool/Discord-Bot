@@ -20,8 +20,9 @@
   - 事件與人物：`add_event(event)` → id、`events_between(start, end)`（/askai 的時間軸）、`upsert_entity(name, aliases)` → id、
     `entities()`（全部人物與別名，白天比對用）、`events_for_entities(ids, limit=)`（這些人最近的事件，新到舊）。
   - 候選：`add_sightings(sightings)` → 新寫進幾筆（`Sighting`：白天看到一次候選詞一列；同一個來源、同一則訊息、同一個詞
-    只記一次，重複的略過）；`candidate_keys(since=, mode=, limit=, samples=)` → `Candidate`（晚上要查的：照幾個人、幾次、
-    最近哪天排，排除已有結論的與同一種模式查過的，各帶最近幾筆紀錄 `CandidateSample`）；`mark_checked(keys, run_id, up_to_id=)`。
+    只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, samples=)` → `Candidate`
+    （晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的，以及同一種模式或寫入模式查過、之後沒有新紀錄的，各帶最近
+    幾筆紀錄 `CandidateSample`）；`mark_checked(keys, run_id, up_to_id=)`。
   - 執行紀錄：`start_run(kind, mode=)` → id（種類 `RUN_KINDS`、模式 `RUN_MODES`）、`progress_run(run_id, **欄位)`（做完一批
     記進度）、`finish_run(run_id, status=, **欄位)`（狀態只收 `RUN_STATUSES`；`detail` 存成 JSON）、`last_runs()`（早上、晚上
     各最近一輪，狀態面板）、`runs_since(since, kinds=)`、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
@@ -261,9 +262,13 @@ _SQL_EVENTS_FOR = ("SELECT id, event_date, title, summary, category, entity_ids,
                    " WHERE entity_ids && %s::bigint[] ORDER BY event_date DESC, id DESC LIMIT %s")
 _SIGHTING_COLUMNS = ("term", "term_key", "origin", "query", "results", "quote", "guild_id", "channel_id", "thread_id",
                      "message_id", "author_id", "seen_on")
-_SQL_ADD_SIGHTING = (f"INSERT INTO knowledge.sightings ({', '.join(_SIGHTING_COLUMNS)})"
+# 同一個來源、同一則、同一個詞已經有一列時不另記；那列沒有查詢字、這次有，就把查詢字與前幾筆補進去（/askai 的問句
+# 「X 是什麼」先記一列，同一題查過 X 的那筆生成完才到）。回這列是不是新寫的（補進去的不算新寫）
+_SQL_ADD_SIGHTING = (f"INSERT INTO knowledge.sightings AS s ({', '.join(_SIGHTING_COLUMNS)})"
                      f" VALUES ({', '.join('%s::jsonb' if c == 'results' else '%s' for c in _SIGHTING_COLUMNS)})"
-                     " ON CONFLICT DO NOTHING")
+                     " ON CONFLICT (origin, message_id, term_key) DO UPDATE SET query = EXCLUDED.query, results = EXCLUDED.results"
+                     " WHERE s.query = '' AND EXCLUDED.query <> ''"
+                     " RETURNING (xmax = 0)")
 _SQL_START_RUN = "INSERT INTO knowledge.runs (kind, mode) VALUES (%s, %s) RETURNING id"
 _RUN_COLUMNS = ("id", "kind", "mode", "status", "started_at", "finished_at", "candidates", "checked", "written", "usd", "note")
 _SQL_LAST_RUNS = (f"SELECT DISTINCT ON (kind) {', '.join(_RUN_COLUMNS)} FROM knowledge.runs ORDER BY kind, id DESC")
@@ -658,7 +663,8 @@ class KnowledgeStore(PgStore):
 
     @_db_errors
     def add_sightings(self, sightings: list[Sighting]) -> int:
-        """寫進候選；同一個來源、同一則訊息、同一個詞（不分大小寫）已經記過的略過。回新寫進幾筆。"""
+        """寫進候選；同一個來源、同一則訊息、同一個詞（不分大小寫）已經記過的不另記，只在那列沒有查詢字、這次有時補上查詢字
+        與前幾筆。回新寫進幾筆（補的不算）。"""
         import json
 
         rows = []
@@ -678,7 +684,8 @@ class KnowledgeStore(PgStore):
         with self._cursor(commit=True) as cur:
             for row in rows:
                 cur.execute(_SQL_ADD_SIGHTING, row)
-                written += max(cur.rowcount, 0)
+                inserted = cur.fetchone()
+                written += 1 if inserted and inserted[0] else 0
         return written
 
     @_db_errors

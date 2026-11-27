@@ -644,7 +644,8 @@ def askai_lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]],
 
 
 def collect_askai_lookups(question: str, interaction, *, web_calls, intel_calls) -> None:
-    """/askai 生成完叫（高階沒答改用本地時兩次都叫，同一個詞只記一次）：有候選才丟背景寫。"""
+    """/askai 生成完叫（高階沒答改用本地時兩次都叫，同一個詞只記一次）：有候選才丟背景寫。問句本身是「X 是什麼」時
+    開頭已經記了一列，這筆把查詢字與前幾筆補進那列（`KnowledgeStore.add_sightings`）。"""
     try:
         _spawn_write(askai_lookup_sightings(
             askai_looked_up(web_calls, intel_calls), question, guild=interaction.guild, channel=interaction.channel,
