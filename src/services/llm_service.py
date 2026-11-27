@@ -20,6 +20,8 @@
 - `LLMService.prompt_bundle(prompt, system, tool_instructions=, has_tools=, **context)`：組一題的 prompt bundle（`generate_reply`
   用它，交給 Hermes 的對話也用同一份）。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、停用中、
   只給本地的守則）；`claude_failure_result(kind, detail, log, messages)`：Claude 沒答的結果。
+- `hermes_job_input(bundle)` → （instructions, input）：一題交給 Hermes 時送什麼；`hermes_reply_result(status, output, failure,
+  refusal, bundle)`：Hermes 做完的樣子換成 `GenerateReplyResult`（種類跟直接打 Claude 的一樣，`local_reason` 照用）。
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`
   （細節在 `error_detail`：額度是哪個上限、API 錯誤的種類），呼叫端照它決定要不要改用本地模型。
 - `note_claude_outcome(error_kind=)`：別的出口（轉送端點）打 Claude 的結果記進同一份狀態；`claude_unreachable()`：最近一次是失敗、
@@ -67,7 +69,8 @@ from llm.client.gpu_gate import GpuBusy, current_owner, gpu_exclusive, stream_ex
 from llm.client.backend_admin import admin_for, chat_style_for, snapshot_probes
 from llm.client.embedding_client import make_safe_llm_embedding
 from llm.client.anthropic_client import (
-    CLAUDE_BLOCKS_KEY, PERSONAL_BLOCK_KEY, ClaudeCallError, ClaudeClient, ClaudeReply, to_claude_messages, to_claude_tools,
+    CLAUDE_BLOCKS_KEY, PERSONAL_BLOCK_KEY, ClaudeCallError, ClaudeClient, ClaudeReply, image_data_url, to_claude_messages,
+    to_claude_tools,
 )
 from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, has_tool_call_text, tool_message
 from llm.preprocess.vision_image import is_universal_image, to_png_first_frame
@@ -240,6 +243,40 @@ def claude_failure_result(kind: str, detail: Any, prompt_record_log: str,
     呼叫端照它決定要不要改用本地模型。"""
     return GenerateReplyResult(reply=CLAUDE_REPLIES.get(kind, _CLAUDE_REPLY_DEFAULT), prompt_record_log=prompt_record_log,
                                messages_sent=messages, error_kind=kind, error_detail=str(detail) if detail else None)
+
+
+def hermes_job_input(bundle: Any) -> tuple[str, Any]:
+    """一題的 prompt bundle → 交給 Hermes 的（instructions, input）：系統提示詞整段當 instructions，user 那則當 input
+    （跟直接打 Claude 送的是同一份文字）。有圖時 input 是一則 user 訊息、圖在文字前面（跟直接打 Claude 的順序一樣），
+    圖一律轉成 JPEG 或 PNG 的 data URL。"""
+    system = next((str(m.get("content") or "") for m in bundle.messages if m.get("role") == "system"), "")
+    user = next((m for m in reversed(bundle.messages) if m.get("role") == "user"), {})
+    text = str(user.get("content") or "")
+    images = [image for image in user.get("images") or [] if image]
+    if not images:
+        return system, text
+    parts: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": image_data_url(image)}} for image in images]
+    parts.append({"type": "text", "text": text})
+    return system, [{"role": "user", "content": parts}]
+
+
+def hermes_reply_result(status: str, output: str, failure: Optional[tuple[str, Optional[str]]], refusal: Optional[str],
+                        bundle: Any) -> "GenerateReplyResult":
+    """交給 Hermes 的一題做完 → 和 `generate_reply` 一樣的結果，呼叫端照原本的方式送出或改用本地。
+    Claude 擋下（轉送端點記的 `refusal`）→ `claude_refusal`；做完、有回答、轉送也沒記錯 → 回答；轉送記了沒送成的原因
+    → 那個原因（額度、暫停中、連不上…，`local_reason` 照它講）；其他（沒開成、逾時、問不到、Hermes 自己失敗、空的）
+    → `claude_unavailable`，細節是 `hermes_<狀態>`。Hermes 遇到錯誤會自己收尾成一般的回答，所以先看轉送記的。"""
+    messages = list(bundle.messages)
+    if refusal:
+        return claude_failure_result("claude_refusal", "" if refusal == "refusal" else refusal, bundle.prompt_record_log,
+                                     messages)
+    if status == "completed" and output.strip() and failure is None:
+        return GenerateReplyResult(reply=output, prompt_record_log=bundle.prompt_record_log, messages_sent=messages,
+                                   error_kind=None)
+    if failure is not None:
+        return claude_failure_result(failure[0], failure[1], bundle.prompt_record_log, messages)
+    detail = f"hermes_{status}" if status != "completed" else "hermes_empty"
+    return claude_failure_result("claude_unavailable", detail, bundle.prompt_record_log, messages)
 
 
 def check_claude_request(system_texts: Iterable[str], model: str) -> None:

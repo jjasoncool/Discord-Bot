@@ -27,6 +27,7 @@
     cd src && python -m unittest test.test_generate_reply_tools -v
 """
 
+import base64
 import os
 import sys
 import unittest
@@ -602,6 +603,52 @@ class SharedPiecesTests(unittest.TestCase):
             with self.assertRaises(ClaudeUnavailable) as ctx:
                 ls.check_claude_request(["人設"], "claude-x")
             self.assertEqual("claude_off", ctx.exception.kind)
+
+
+class HermesMappingTests(unittest.TestCase):
+    """一題交給 Hermes：送的跟直接打 Claude 是同一份；做完的樣子換成 `generate_reply` 一樣的結果、`local_reason` 照用。"""
+
+    def bundle(self, images=None):
+        user = {"role": "user", "content": "<latest>問題</latest>"}
+        if images:
+            user["images"] = images
+        return PromptBundle(messages=[{"role": "system", "content": "人設與規則"}, user], prompt_record_log="log")
+
+    def test_the_input(self):
+        from services.llm_service import hermes_job_input
+
+        self.assertEqual(("人設與規則", "<latest>問題</latest>"), hermes_job_input(self.bundle()))
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8).decode()
+        with mock.patch("llm.client.anthropic_client.to_png_first_frame", return_value=b"\x89PNG\r\n\x1a\n"):
+            instructions, message = hermes_job_input(self.bundle([png, base64.b64encode(b"GIF89a").decode()]))
+        self.assertEqual("人設與規則", instructions)
+        parts = message[0]["content"]
+        self.assertEqual("user", message[0]["role"])
+        self.assertEqual(["image_url", "image_url", "text"], [p["type"] for p in parts], "圖在文字前面，跟直接打 Claude 一樣")
+        self.assertTrue(all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[:2]), "GIF 轉成 PNG")
+        self.assertEqual("<latest>問題</latest>", parts[2]["text"])
+
+    def test_the_result(self):
+        from llm.sponsor.thread_chat import REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason
+        from services.llm_service import _CLAUDE_REPLY_DEFAULT, hermes_reply_result
+
+        ok = hermes_reply_result("completed", "答案", None, None, self.bundle())
+        self.assertEqual(("答案", None, "log"), (ok.reply, ok.error_kind, ok.prompt_record_log))
+        cases = [
+            (("completed", "我沒辦法回答", None, "cyber"), "claude_refusal", "cyber", None),
+            (("completed", "", None, "refusal"), "claude_refusal", None, None),
+            (("completed", "Hermes 的錯誤說明", ("claude_quota", "user"), None), "claude_quota", "user", REASON_PERSON_QUOTA),
+            (("failed", "", ("claude_quota", "pool"), None), "claude_quota", "pool", REASON_POOL_QUOTA),
+            (("completed", "", ("claude_off", None), None), "claude_off", None, REASON_PAUSED),
+            (("start_failed", "", None, None), "claude_unavailable", "hermes_start_failed", REASON_UNAVAILABLE),
+            (("timeout", "半句", None, None), "claude_unavailable", "hermes_timeout", REASON_UNAVAILABLE),
+            (("completed", "  ", None, None), "claude_unavailable", "hermes_empty", REASON_UNAVAILABLE),
+        ]
+        for args, kind, detail, reason in cases:
+            with self.subTest(args=args):
+                result = hermes_reply_result(*args, self.bundle())
+                self.assertEqual((kind, detail, reason), (result.error_kind, result.error_detail, local_reason(result)))
+                self.assertEqual(CLAUDE_REPLIES.get(kind, _CLAUDE_REPLY_DEFAULT), result.reply, "跟直接打 Claude 同一句")
 
 
 class ClaudeToolLoopTests(unittest.IsolatedAsyncioTestCase):
