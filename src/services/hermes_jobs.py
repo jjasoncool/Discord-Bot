@@ -6,30 +6,39 @@
   夜間工作）做。
 
 介面：
-- `JobSpec(job_id, charge, model, budget_usd, max_seconds, input, instructions=, max_output_tokens=, wrap_up_at=, wrap_up_text=)`：一件工作；
-  `charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一（建議 `job-<uuid4>`）。
+- `JobSpec(job_id, charge, model, budget_usd, max_seconds, input, instructions=, max_output_tokens=, wrap_up_at=, wrap_up_text=,
+  profile=, model_options=, poll_seconds=)`：一件工作；`charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一
+  （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user，不是就丟 ValueError、什麼都不送）；
+  `wrap_up_at=None` 不請它收尾；`model_options` 原樣交給這次 run。
 - `JobResult`：做完的樣子。`status` 是 Hermes 的 `completed`／`failed`／`cancelled`，或 bot 自己判的 `timeout`
   （超過時間叫停）、`lost`（問不到狀態、Hermes 重開後回 unknown）、`start_failed`（沒開成）。只有 `completed` 的
   `output` 是報告；其他狀態的 `output` 可能是空字串、半句話或 Hermes 的英文中斷訊息，不能當報告。另有 `spent_usd`、
   `notices`（新跨過的額度門檻）、`sources`（用到的 Claude 網搜來源，交報告時要附上）、`cost_complete`（結算有沒有
-  全部寫完；False 時花費可能少算，以用量帳為準）。
-- `HermesJobs(settings=, jobs=, session_factory=, sleep=, clock=)`：
-  - `run(spec, on_started=)`：登記 → 開 run（開成時叫 `on_started(run_id)`，給呼叫端存進工作表）→ 等到結束
+  全部寫完；False 時花費可能少算，以用量帳為準）、`failure`／`refusal`（轉送端點記的最近一次沒送成的原因、被擋下的
+  類別：Hermes 遇到錯誤會自己收尾成一般的回答，要看這兩個才知道該怎麼講）。
+- `HermesJobs(settings=, jobs=, session_factory=, sleep=, clock=, slots=)`：`slots` 給了就限同時幾件（對話用
+  `HermesSettings.chat_slots`；交辦研究與夜間只有一個工作者，不給）。
+  - `run(spec, on_started=, on_queued=)`：（有限件數時先等位子，沒位子先叫一次 `on_queued()`）→ 登記 → 開 run（開成時叫
+    `on_started(run_id)`，給呼叫端存進工作表）→ 等到結束
     （快到上限先請它收尾、到頂叫停）→ 等結算寫完 → 讀報告 → 刪 session → 取消登記，回 `JobResult`。
   - `steer(job_id, text)`：做到一半補一句話（Hermes 做完手上這批工具才看到）；`stop(job_id)`：叫停。回有沒有收下。
-  - `cleanup(job_id, run_id=)`：盡力叫停並刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由呼叫端存的那份給）。
+  - `cleanup(job_id, run_id=, profile=)`：盡力叫停、等它停下再刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由
+    呼叫端存的那份給）。
 - `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `cloud_llm.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
   run id）：`add`、`get`、`update(job_id, expect=, **欄位)`（給了 `expect` 就只在狀態是其中之一時才改，回有沒有改到：
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
   `queued_before(job_id)`、`expire_quotes(before, now)`（過期沒確認的報價取消、清題目）、`cancel_for_thread(thread_id, now)`
   （串刪掉時：還沒開始的取消、清題目，回還在跑的）；同步的，呼叫端丟執行緒。`HermesJob`：一列。`HermesStoreError`：資料庫錯誤。
-- `affinity_keys(job_id)`：Hermes 打轉送時 `session_affinity_header` 會帶的兩種值。
+- `affinity_keys(job_id, profile=)`：Hermes 打轉送時 `session_affinity_header` 會帶的兩種值。
 - `check_job_id(job_id)`：工作編號能不能當 Hermes 的 session id（不行丟 ValueError）。
 
 規則：
-- session id 用工作編號：Hermes 主回合打轉送時那個標頭帶的是 `"gwk_" + sha256("api_server|agent:main:api_server:dm:<session id>|")`
-  的前 24 碼，子代理帶 session id 本身；兩個都登記成同一件工作。這是 Hermes 0.23.4 的內部算法（`agent/prompt_cache_scope.py`），
-  換版本要重新核對；對不上時轉送端點拒絕、通知群主、log 記下實際的值（不會記錯帳，工作會失敗）。
+- session id 用工作編號：Hermes 主回合打轉送時那個標頭帶的是 `"gwk_" + sha256("api_server|agent:<profile>:api_server:dm:<session id>|")`
+  的前 24 碼（預設那份的 profile 段是 `main`），子代理帶 session id 本身；兩個都登記成同一件工作。這是 Hermes 0.22.5
+  （目前裝的）的內部算法（`agent/prompt_cache_scope.py`、`gateway/session.py`），換版本要重新核對；對不上時轉送端點拒絕、
+  通知群主、log 記下實際的值（不會記錯帳，工作會失敗）。
+- profile：`JobSpec.profile` 給了就走那個 profile（`/p/<名稱>` 底下、用它自己的金鑰，目前只認 `chat_profile`）；同一件工作
+  的開 run、問狀態、steer、叫停、刪 session 都走同一個 profile，走錯會 404，刪 session 會以為刪掉了。
 - 開 run 帶 provider（照工作區：`job_provider_sponsor`／`job_provider_nightly`，兩個工作區的轉送網址不同；只送模型名稱
   Hermes 會用全域預設的 provider）。滿了（429）、正在收尾（503 帶 Retry-After）照 Retry-After 再試幾次：這兩種是 Hermes
   還沒收下就回的，重送不會開出第二件；其他錯誤就是沒開成。
@@ -58,7 +67,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Union
 
 import aiohttp
 
@@ -76,8 +85,10 @@ TERMINAL = frozenset({"completed", "failed", "cancelled", "interrupted"})
 _JOB_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 #: 開 run 遇到 429／503 最多再試幾次
 _START_ATTEMPTS = 4
-#: 刪 session 遇到「還有回合在跑」最多再試幾次
+#: 刪 session 遇到「還有回合在跑」或 5xx 最多再試幾次
 _DELETE_ATTEMPTS = 3
+#: 叫停之後多久問一次停了沒（秒）
+_CLEANUP_POLL_SECONDS = 0.5
 #: 請它收尾的預設的話
 WRAP_UP_TEXT = "快到時間或預算上限了：不要再查新的資料，用目前查到的整理成報告交出來。"
 
@@ -99,13 +110,20 @@ class JobSpec:
     model: str
     budget_usd: float
     max_seconds: float
-    input: str
+    #: 題目：一段文字，或 Hermes 收的訊息清單（帶圖時用；最後一則要是 user）
+    input: Union[str, list[dict[str, Any]]]
     instructions: Optional[str] = None
     #: 每次叫 Claude 的輸出上限（token）；None＝`HermesSettings.job_max_output_tokens`
     max_output_tokens: Optional[int] = None
-    #: 時間或花費到上限的幾成時請它收尾（一次）
-    wrap_up_at: float = 0.8
+    #: 時間或花費到上限的幾成時請它收尾（一次）；None＝不請它收尾（對話一則一件，收尾的那句是寫給研究的）
+    wrap_up_at: Optional[float] = 0.8
     wrap_up_text: str = WRAP_UP_TEXT
+    #: 走哪個 Hermes profile；None＝預設那份（交辦研究、夜間）
+    profile: Optional[str] = None
+    #: 這次 run 的模型選項（例：思考深淺 `{"reasoning_effort": "low"}`），原樣交給 Hermes
+    model_options: Optional[dict[str, Any]] = None
+    #: 多久問一次狀態（秒）；None＝`HermesSettings.job_poll_seconds`（對話要回得快，問得勤一點）
+    poll_seconds: Optional[float] = None
 
 
 @dataclass
@@ -119,6 +137,9 @@ class JobResult:
     run_id: Optional[str] = None
     error: Optional[str] = None
     cost_complete: bool = True
+    #: 轉送端點記的最近一次沒送成的原因（`claude_` 開頭的種類, 細節）與被 Claude 擋下的類別（`RelayJob` 的同名欄位）
+    failure: Optional[tuple[str, Optional[str]]] = None
+    refusal: Optional[str] = None
 
 
 def check_job_id(job_id: str) -> str:
@@ -127,9 +148,27 @@ def check_job_id(job_id: str) -> str:
     return job_id
 
 
-def affinity_keys(job_id: str) -> tuple[str, str]:
-    """（子代理帶的值, 主回合帶的值）。"""
-    route = f"agent:main:api_server:dm:{check_job_id(job_id)}"
+async def _notify_queued(on_queued: Callable[[], Any]) -> None:
+    """叫一次排隊中的通知；失敗只記一行（通知沒送成不影響這件工作）。"""
+    try:
+        notice = on_queued()
+        if inspect.isawaitable(notice):
+            await notice
+    except Exception as exc:  # 邊界：排隊中的通知沒送成不影響這件
+        logger.warning("Hermes 工作排隊中的通知沒送成：%s: %s", type(exc).__name__, exc)
+
+
+def _check_input(value: Any) -> None:
+    """題目是文字，或最後一則是 user 的訊息清單（不是的話 Hermes 會把它當成接著寫，不先送出去）。"""
+    if isinstance(value, str):
+        return
+    if not (isinstance(value, list) and value and isinstance(value[-1], dict) and value[-1].get("role") == "user"):
+        raise ValueError("工作的題目要是文字，或最後一則是 user 的訊息清單")
+
+
+def affinity_keys(job_id: str, profile: Optional[str] = None) -> tuple[str, str]:
+    """（子代理帶的值, 主回合帶的值）。具名的 profile 用 `agent:<profile>` 這一段，預設那份是 `agent:main`。"""
+    route = f"agent:{profile or 'main'}:api_server:dm:{check_job_id(job_id)}"
     digest = hashlib.sha256(f"api_server|{route}|".encode("utf-8")).hexdigest()[:24]
     return job_id, f"gwk_{digest}"
 
@@ -144,19 +183,34 @@ def _retry_after(headers: Any, default: float = 1.0) -> float:
 class HermesJobs:
     def __init__(self, settings: Optional[HermesSettings] = None, *, jobs: RelayJobs = RELAY_JOBS,
                  session_factory: Optional[Callable[[], aiohttp.ClientSession]] = None,
-                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep, clock: Callable[[], float] = time.monotonic):
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep, clock: Callable[[], float] = time.monotonic,
+                 slots: Optional[int] = None):
         self.settings = settings or HermesSettings()
+        #: 同時最多幾件在 Hermes（給了才限；先來先排）
+        self._slots = asyncio.Semaphore(slots) if slots else None
+        #: 還在背景送的排隊中通知（留著參照，送完自己拿掉）
+        self._notices: set[asyncio.Future] = set()
         self.jobs = jobs
         self._session_factory = session_factory or (
             lambda: aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)))
         self._sleep, self._clock = sleep, clock
-        #: 進行中的工作：工作編號 → run id（steer、stop 用）
-        self._runs: dict[str, str] = {}
+        #: 進行中的工作：工作編號 → （run id, profile）（steer、stop 用；同一件的每個請求都要走同一個 profile）
+        self._runs: dict[str, tuple[str, Optional[str]]] = {}
 
-    async def _request(self, method: str, path: str, *, json: Any = None,
+    def _key(self, profile: Optional[str]) -> tuple[str, str]:
+        """（這個 profile 的 API 金鑰, 沒設時要講的環境變數名）。只認預設那份與對話的 profile。"""
+        if profile is None:
+            return self.settings.api_key, "HERMES_API_KEY"
+        if profile == self.settings.chat_profile:
+            return self.settings.chat_api_key, "HERMES_CHAT_API_KEY"
+        raise ValueError(f"不認得的 Hermes profile：{profile!r}")
+
+    async def _request(self, method: str, path: str, *, profile: Optional[str] = None, json: Any = None,
                        headers: Optional[dict[str, str]] = None) -> tuple[int, dict[str, Any], Any]:
-        url = self.settings.api_url.rstrip("/") + path
-        sent = {"Authorization": f"Bearer {self.settings.api_key}", **(headers or {})}
+        """叫 Hermes 的 API；具名的 profile 走 `/p/<名稱>` 底下、用那個 profile 的金鑰（走錯會 404，而刪 session 把
+        404 當成已經刪掉，題目就會留在 Hermes，所以同一件工作的每個請求都要帶同一個 profile）。"""
+        url = self.settings.api_url.rstrip("/") + (f"/p/{profile}" if profile else "") + path
+        sent = {"Authorization": f"Bearer {self._key(profile)[0]}", **(headers or {})}
         async with self._session_factory() as session:
             async with session.request(method, url, json=json, headers=sent) as response:
                 try:
@@ -173,17 +227,53 @@ class HermesJobs:
     def _provider(self, spec: JobSpec) -> str:
         return self.settings.job_provider_sponsor if spec.charge.workspace == SPONSOR else self.settings.job_provider_nightly
 
-    async def run(self, spec: JobSpec, on_started: Optional[OnStarted] = None) -> JobResult:
+    async def run(self, spec: JobSpec, on_started: Optional[OnStarted] = None,
+                  on_queued: Optional[Callable[[], Any]] = None) -> JobResult:
+        """跑一件工作。有限件數（`slots`）時先拿一個位子：沒位子就先叫一次 `on_queued()`（呼叫端顯示排隊中）再等；
+        位子拿到開 run 之前、放掉在刪完 session 之後（被取消時是收尾做完之後）：Hermes 要等 run 真的結束才空出位子。"""
         check_job_id(spec.job_id)
+        _check_input(spec.input)
+        if self._slots is None:
+            return await self._run(spec, on_started)
+        await self._take_slot(on_queued)
+        try:
+            return await self._run(spec, on_started)
+        finally:
+            self._slots.release()
+
+    async def _take_slot(self, on_queued: Optional[Callable[[], Any]]) -> None:
+        """排進位子的隊伍再通知排隊中：先排再通知，通知送得慢（Discord 限流）時才不會被後來的插隊，位子也不會等通知
+        送完才用；通知失敗只記一行，這件照排。被取消時，已經拿到的位子放回去。"""
+        assert self._slots is not None
+        if not self._slots.locked() or on_queued is None:
+            await self._slots.acquire()
+            return
+        waiter = asyncio.ensure_future(self._slots.acquire())
+        notice = asyncio.ensure_future(_notify_queued(on_queued))
+        self._notices.add(notice)
+        notice.add_done_callback(self._notices.discard)
+        try:
+            # 通知送得慢（Discord 限流）時不等它：位子拿到就開跑，通知在背景送完
+            await asyncio.wait({waiter, notice}, return_when=asyncio.FIRST_COMPLETED)
+            await waiter
+        except BaseException:  # 邊界：被取消時，已經拿到的位子放回去再往外丟
+            if waiter.done() and not waiter.cancelled() and waiter.exception() is None:
+                self._slots.release()
+            else:
+                waiter.cancel()
+            raise
+
+    async def _run(self, spec: JobSpec, on_started: Optional[OnStarted]) -> JobResult:
         if self.jobs.get(spec.job_id) is not None:
             raise ValueError(f"工作 {spec.job_id} 已經在跑")
         relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd,
                              max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens)
         result = JobResult(job_id=spec.job_id, status="start_failed")
-        if not self.settings.api_key:
-            result.error = "沒設 HERMES_API_KEY，叫不到 Hermes"
+        key, key_name = self._key(spec.profile)
+        if not key:
+            result.error = f"沒設 {key_name}，叫不到 Hermes"
             return result
-        self.jobs.register(spec.job_id, relay_job, aliases=affinity_keys(spec.job_id))
+        self.jobs.register(spec.job_id, relay_job, aliases=affinity_keys(spec.job_id, spec.profile))
         try:
             try:
                 run_id = await self._start(spec)
@@ -193,10 +283,10 @@ class HermesJobs:
                 if not isinstance(exc, (HermesError, aiohttp.ClientConnectorError)):
                     # 送出後才斷：Hermes 可能已經開了（session 就是工作編號），盡力刪掉，題目不留在那邊。開著的那件
                     # 打轉送會被拒、很快就失敗；刪的時候它還沒停會被擋，刪 session 自己會等一下再試
-                    await self._delete_session(spec.job_id)
+                    await self._delete_session(spec.job_id, spec.profile)
                 return result
             result.run_id = run_id
-            self._runs[spec.job_id] = run_id
+            self._runs[spec.job_id] = (run_id, spec.profile)
             logger.info("Hermes 工作 %s 開始 run=%s", spec.job_id, run_id)
             if on_started is not None:
                 started = on_started(run_id)
@@ -205,11 +295,19 @@ class HermesJobs:
             result.status, body = await self._wait(spec, run_id, relay_job)
             result.output = str(body.get("output") or "")
             result.cost_complete = await self._settled(relay_job)
-            await self._delete_session(spec.job_id)
+            await self._delete_session(spec.job_id, spec.profile)
             return result
-        except asyncio.CancelledError:
-            # bot 關機或呼叫端放棄：Hermes 那邊盡力收掉，不讓它在沒人登記的情況下繼續打轉送
-            await asyncio.shield(self.cleanup(spec.job_id, run_id=result.run_id))
+        except BaseException:  # 邊界：開跑後不管怎麼中斷都先收尾（叫停、刪 session）再往外丟
+            # bot 關機、呼叫端放棄、呼叫端的回呼出錯：Hermes 那邊盡力收掉，不讓它在沒人登記的情況下繼續打轉送、題目
+            # 留在 Hermes。再被取消也等收尾做完（位子要等 Hermes 那件真的停了才放出來）；連收尾本身都被取消（關機時
+            # 全部取消）才不等
+            cleanup = asyncio.ensure_future(self.cleanup(spec.job_id, run_id=result.run_id, profile=spec.profile))
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    if cleanup.done():
+                        break
             raise
         finally:
             self._runs.pop(spec.job_id, None)
@@ -217,6 +315,7 @@ class HermesJobs:
             result.spent_usd = relay_job.spent_usd
             result.notices = list(relay_job.notices)
             result.sources = list(relay_job.sources)
+            result.failure, result.refusal = relay_job.failure, relay_job.refusal
             logger.info("Hermes 工作 %s 結束 status=%s usd=%.4f", spec.job_id, result.status, result.spent_usd)
 
     async def _start(self, spec: JobSpec) -> str:
@@ -224,10 +323,12 @@ class HermesJobs:
                                 "provider": self._provider(spec)}
         if spec.instructions:
             body["instructions"] = spec.instructions
+        if spec.model_options:
+            body["model_options"] = dict(spec.model_options)
         last: Optional[Exception] = None
         for _attempt in range(_START_ATTEMPTS):
             try:
-                status, data, headers = await self._request("POST", "/v1/runs", json=body)
+                status, data, headers = await self._request("POST", "/v1/runs", profile=spec.profile, json=body)
             except aiohttp.ClientConnectorError as exc:
                 last = exc          # 連都沒連上：請求沒送出去，重送不會開出第二件
                 await self._sleep(2.0)
@@ -253,7 +354,7 @@ class HermesJobs:
         body: dict[str, Any] = {}
         while True:
             try:
-                status_code, data, _ = await self._request("GET", f"/v1/runs/{run_id}")
+                status_code, data, _ = await self._request("GET", f"/v1/runs/{run_id}", profile=spec.profile)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 status_code, data = 0, {}
                 logger.debug("Hermes 工作 %s 問狀態失敗：%s", spec.job_id, exc)
@@ -264,7 +365,7 @@ class HermesJobs:
                 if status in TERMINAL:
                     return ("timeout" if stopped_at is not None else status), body
                 if status == "unknown":
-                    await self._resolve_unknown(spec.job_id, run_id, data)
+                    await self._resolve_unknown(spec.job_id, run_id, data, spec.profile)
                     return "lost", body
             else:
                 errors += 1
@@ -274,8 +375,9 @@ class HermesJobs:
                     return "lost", body
             now = self._clock()
             # 花費要算上下一次請求的量（約等於上一次的預扣估計）：寫報告那一輪也要過轉送端點的預算檢查
-            near = (now - started >= spec.wrap_up_at * spec.max_seconds
-                    or relay_job.spent_usd + relay_job.last_estimate_usd >= spec.wrap_up_at * spec.budget_usd)
+            near = spec.wrap_up_at is not None and (
+                now - started >= spec.wrap_up_at * spec.max_seconds
+                or relay_job.spent_usd + relay_job.last_estimate_usd >= spec.wrap_up_at * spec.budget_usd)
             if not wrapped and stopped_at is None and near and status == "running":
                 wrapped = await self.steer(spec.job_id, spec.wrap_up_text)   # Hermes 只在 running 時收；沒收下下一輪再送
             if stopped_at is None and now >= deadline:
@@ -284,14 +386,15 @@ class HermesJobs:
                 stopped_at = now
             elif stopped_at is not None and now - stopped_at >= self.settings.job_stop_grace_seconds:
                 return "timeout", body
-            await self._sleep(self.settings.job_poll_seconds)
+            await self._sleep(spec.poll_seconds or self.settings.job_poll_seconds)
 
-    async def _resolve_unknown(self, job_id: str, run_id: str, data: dict[str, Any]) -> None:
+    async def _resolve_unknown(self, job_id: str, run_id: str, data: dict[str, Any], profile: Optional[str] = None) -> None:
         """Hermes 重開後 run 變成 unknown（不會自己結束）：照它要的兩個欄位回一次，那個 session 才能再用。"""
         logger.warning("Hermes 工作 %s 的 run 變成 unknown（Hermes 重開過），放棄這件", job_id)
         payload = {key: data.get(key) for key in ("admission_id", "execution_generation")}
         try:
-            status, reply, _ = await self._request("POST", f"/v1/runs/{run_id}/resolve-unknown", json=payload)
+            status, reply, _ = await self._request("POST", f"/v1/runs/{run_id}/resolve-unknown", profile=profile,
+                                                   json=payload)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             logger.warning("Hermes 工作 %s 的 resolve-unknown 沒送到：%s", job_id, exc)
             return
@@ -308,26 +411,27 @@ class HermesJobs:
             return False
         return True
 
-    async def _delete_session(self, session_id: str) -> None:
+    async def _delete_session(self, session_id: str, profile: Optional[str] = None) -> None:
         for _attempt in range(_DELETE_ATTEMPTS):
             try:
-                status, data, _ = await self._request("DELETE", f"/api/sessions/{session_id}")
+                status, data, _ = await self._request("DELETE", f"/api/sessions/{session_id}", profile=profile)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 logger.warning("Hermes 工作 %s 的 session 刪不掉：%s", session_id, exc)
                 return
-            if status == 409 and self._code(data) == "session_active_turn":
-                await self._sleep(2.0)    # 回合還在收尾
+            if (status == 409 and self._code(data) == "session_active_turn") or status >= 500:
+                await self._sleep(2.0)    # 回合還在收尾（刪得太早也可能回 5xx）
                 continue
             if status not in (200, 404):
                 logger.warning("Hermes 工作 %s 的 session 刪不掉：HTTP %s（%s）", session_id, status, self._code(data))
             return
-        logger.warning("Hermes 工作 %s 的 session 一直有回合在跑，沒刪", session_id)
+        logger.warning("Hermes 工作 %s 的 session 試了 %d 次都沒刪成（回合還在跑或 Hermes 回錯），沒刪", session_id, _DELETE_ATTEMPTS)
 
-    async def _control(self, run_id: Optional[str], job_id: str, action: str, body: Optional[dict[str, Any]] = None) -> bool:
+    async def _control(self, run_id: Optional[str], job_id: str, action: str, body: Optional[dict[str, Any]] = None,
+                       profile: Optional[str] = None) -> bool:
         if run_id is None:
             return False
         try:
-            status, data, _ = await self._request("POST", f"/v1/runs/{run_id}/{action}", json=body)
+            status, data, _ = await self._request("POST", f"/v1/runs/{run_id}/{action}", profile=profile, json=body)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             logger.warning("Hermes 工作 %s 的 %s 沒送到：%s", job_id, action, exc)
             return False
@@ -337,15 +441,31 @@ class HermesJobs:
         return True
 
     async def steer(self, job_id: str, text: str) -> bool:
-        return await self._control(self._runs.get(job_id), job_id, "steer", {"input": text})
+        run_id, profile = self._runs.get(job_id, (None, None))
+        return await self._control(run_id, job_id, "steer", {"input": text}, profile)
 
     async def stop(self, job_id: str) -> bool:
-        return await self._control(self._runs.get(job_id), job_id, "stop")
+        run_id, profile = self._runs.get(job_id, (None, None))
+        return await self._control(run_id, job_id, "stop", profile=profile)
 
-    async def cleanup(self, job_id: str, run_id: Optional[str] = None) -> None:
-        """盡力叫停、刪 session（叫不到、刪不掉都只記警告）。"""
-        await self._control(run_id or self._runs.get(job_id), job_id, "stop")
-        await self._delete_session(check_job_id(job_id))
+    async def cleanup(self, job_id: str, run_id: Optional[str] = None, profile: Optional[str] = None) -> None:
+        """盡力叫停、等它真的停下（最多 `job_stop_grace_seconds`）、再刪 session（回合還在跑時刪會被拒）；叫不到、
+        刪不掉都只記警告。"""
+        known_run, known_profile = self._runs.get(job_id, (None, None))
+        run_id, profile = run_id or known_run, profile if profile is not None else known_profile
+        check_job_id(job_id)
+        if await self._control(run_id, job_id, "stop", profile=profile):
+            started = self._clock()
+            while self._clock() - started < self.settings.job_stop_grace_seconds:
+                try:
+                    status_code, data, _ = await self._request("GET", f"/v1/runs/{run_id}", profile=profile)
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    status_code, data = 0, {}
+                if status_code != 200 or str(data.get("status") or "") in TERMINAL:
+                    break
+                # 問得勤一點：關機時收尾只有幾秒，照平常的間隔等，常常還沒刪 session 就被取消
+                await self._sleep(_CLEANUP_POLL_SECONDS)
+        await self._delete_session(job_id, profile)
 
 
 # ── 工作表 ────────────────────────────────────────────────────────────

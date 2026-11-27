@@ -7,6 +7,7 @@ provider 名稱、輪詢與收尾的時間。
 
 規則：
 - 金鑰由環境變數 `HERMES_API_KEY` 給；compose 從 `.env` 帶進 bot，也以 `API_SERVER_KEY` 帶進 hermes 容器，兩個方向同一把。
+  對話的 profile 另一把 `HERMES_CHAT_API_KEY`（寫在那個 profile 自己的設定裡）。
 - 沒設金鑰就不開模型端點。和通知密鑰「沒設就放行」不同：模型端點會占用顯示卡，不能沒驗證就開。
 - Claude 轉送端點（Hermes 經它打 Claude）另用一把 `HERMES_RELAY_KEY`，沒設就不開。不和 `HERMES_API_KEY` 共用：那把已經同時
   用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
@@ -57,5 +58,12 @@ class HermesSettings(BaseSettings):
     #: 預扣時把上限的輸出費用也算進去；工作自己有給就用工作的（對話用乾爹的 `max_tokens`）。不設更大：每次呼叫都先扣
     #: 「上限 × 這顆模型的輸出單價」，上限越大，研究越早被請去收尾
     job_max_output_tokens: int = 16000
+    #: 對話用的 Hermes profile（自己一份設定、記憶與工具；API 路徑前面加 `/p/<名稱>`）
+    chat_profile: str = "chat"
+    #: 對話 profile 的 API server 金鑰（`HERMES_CHAT_API_KEY`）：具名的 profile 不沿用預設那份的金鑰；空字串＝叫不到
+    chat_api_key: str = ""
+    #: 同時交給 Hermes 的對話最多幾件，多的在 bot 排隊（Hermes 的 max_concurrent_runs 是 6：對話 4、交辦研究與夜間各 1；
+    #: Hermes 滿了直接回 429、不排隊）
+    chat_slots: int = 4
 
     model_config = SettingsConfigDict(env_prefix="HERMES_", extra="ignore", frozen=True)

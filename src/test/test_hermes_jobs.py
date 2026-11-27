@@ -33,8 +33,10 @@ from services.llm_proxy import RelayJob, RelayJobs  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 
 JOB = "research-test-1"
-#: 照 Hermes 0.23.4 的算法算好的值（agent/prompt_cache_scope.py：sha256("api_server|<route>|<generation>")）
+#: 照 Hermes 0.22.5 的算法算好的值（agent/prompt_cache_scope.py：sha256("api_server|<route>|<generation>")）
 JOB_GWK = "gwk_8c0bfd381d9db31672faf59c"
+CHAT_KEY = "c" * 20
+_CLEANUP_STEP = hj._CLEANUP_POLL_SECONDS
 
 
 class FakeHermes:
@@ -51,12 +53,26 @@ class FakeHermes:
         self.get_fail = 0
 
     def app(self):
-        app = web.Application()
-        app.router.add_post("/v1/runs", self.post_run)
-        app.router.add_get("/v1/runs/{run_id}", self.get_run)
-        app.router.add_post("/v1/runs/{run_id}/{action}", self.control)
-        app.router.add_delete("/api/sessions/{sid}", self.delete)
+        """預設那份的路徑，加上 `/p/chat` 底下一模一樣的一份（照 Hermes：具名 profile 各用自己的金鑰，不認得的 404）。"""
+        self.seen = []        # （profile, 方法, 路徑）
+        app = web.Application(middlewares=[self.profile_gate])
+        for prefix in ("", "/p/{profile}"):
+            app.router.add_post(prefix + "/v1/runs", self.post_run)
+            app.router.add_get(prefix + "/v1/runs/{run_id}", self.get_run)
+            app.router.add_post(prefix + "/v1/runs/{run_id}/{action}", self.control)
+            app.router.add_delete(prefix + "/api/sessions/{sid}", self.delete)
         return app
+
+    @web.middleware
+    async def profile_gate(self, request, handler):
+        profile = request.match_info.get("profile")
+        keys = {None: "k" * 20, "chat": CHAT_KEY}
+        if profile not in keys:
+            return web.json_response({"error": {"code": "profile_not_found"}}, status=404)
+        if request.headers.get("Authorization") != f"Bearer {keys[profile]}":
+            return web.json_response({"error": {"code": "invalid_api_key"}}, status=401)
+        self.seen.append((profile, request.method, request.path))
+        return await handler(request)
 
     async def post_run(self, request):
         self.runs_posted.append((dict(request.headers), await request.json()))
@@ -89,7 +105,7 @@ class FakeHermes:
         return web.json_response({"deleted": True})
 
 
-class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
+class HermesTestBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.hermes = FakeHermes()
         self.server = TestServer(self.hermes.app())
@@ -114,6 +130,8 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
         base.update(kw)
         return hj.JobSpec(**base)
 
+
+class HermesJobsTests(HermesTestBase):
     def test_job_ids_and_the_keys_hermes_sends(self):
         self.assertEqual((JOB, JOB_GWK), hj.affinity_keys(JOB))
         for bad in ("", "Research-1", "a/b", "a..b", "cron_20261126_010101", "x" * 65, "a:b"):
@@ -365,6 +383,10 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
         await self.runner.run(self.spec())
         self.assertEqual([JOB, JOB], self.hermes.deleted)
         self.hermes.delete_replies = [(500, {"error": {"code": "session_db_unavailable"}})]
+        self.hermes.deleted.clear()
+        await self.runner.run(self.spec())
+        self.assertEqual([JOB, JOB], self.hermes.deleted, "5xx 也等一下再刪（回合還沒停下時刪會回錯）")
+        self.hermes.delete_replies = [(500, {"error": {"code": "session_db_unavailable"}})] * hj._DELETE_ATTEMPTS
         with self.assertLogs(hj.logger, "WARNING"):
             await self.runner.run(self.spec())
 
@@ -382,9 +404,252 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await results["steer"])
         self.assertIn(("steer", {"input": "多查一點"}), self.hermes.controls)
         self.hermes.control_status = 409
-        self.runner._runs[JOB] = "run_abc"
+        self.runner._runs[JOB] = ("run_abc", None)
         with self.assertLogs(hj.logger, "WARNING"):
             self.assertFalse(await self.runner.stop(JOB))
+
+
+class HermesProfileTests(HermesTestBase):
+    """具名的 profile（對話用）：每個請求都走 `/p/chat`、用它自己的金鑰；沒設金鑰就不開；轉送認得它的標頭值。"""
+
+    def chat_runner(self, chat_key=CHAT_KEY):
+        settings = self.runner.settings.model_copy(update={"chat_api_key": chat_key})
+        return hj.HermesJobs(settings, jobs=self.jobs, sleep=self.runner._sleep, clock=self.runner._clock)
+
+    async def test_every_request_of_a_chat_job_goes_to_the_chat_profile(self):
+        runner = self.chat_runner()
+        self.hermes.statuses = ["running", "completed"]
+        steered = {}
+
+        def during():
+            if "task" not in steered:
+                steered["task"] = asyncio.get_running_loop().create_task(runner.steer("chat-1", "補一句"))
+
+        self.hermes.on_poll = during
+        result = await runner.run(self.spec(job_id="chat-1", profile="chat"))
+        self.assertEqual("completed", result.status)
+        self.assertTrue(await steered["task"])
+        self.assertEqual({"chat"}, {profile for profile, _m, _p in self.hermes.seen})
+        self.assertEqual({("POST", "/p/chat/v1/runs"), ("GET", "/p/chat/v1/runs/run_abc"),
+                          ("POST", "/p/chat/v1/runs/run_abc/steer"), ("DELETE", "/p/chat/api/sessions/chat-1")},
+                         {(m, p) for _profile, m, p in self.hermes.seen})
+
+    async def test_a_chat_job_without_its_key_does_not_start(self):
+        result = await self.chat_runner("").run(self.spec(job_id="chat-1", profile="chat"))
+        self.assertEqual("start_failed", result.status)
+        self.assertIn("HERMES_CHAT_API_KEY", result.error)
+        self.assertEqual(([], None), (self.hermes.seen, self.jobs.get("chat-1")), "沒送出、沒登記")
+        with self.assertRaises(ValueError):
+            await self.runner.run(self.spec(job_id="other-1", profile="other"))
+
+    async def test_a_chat_job_sends_its_options_and_list_input_and_is_not_asked_to_wrap_up(self):
+        runner = self.chat_runner()
+        self.hermes.statuses = ["running"] * 3 + ["completed"]
+        message = [{"role": "user", "content": [{"type": "text", "text": "看這張圖"},
+                                                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+        spec = self.spec(job_id="chat-1", profile="chat", input=message, instructions="人設", wrap_up_at=None,
+                         model_options={"reasoning_effort": "low"}, poll_seconds=1, max_seconds=2)
+        result = await runner.run(spec)
+        self.assertEqual("timeout", result.status, "到頂照樣叫停")
+        _headers, body = self.hermes.runs_posted[0]
+        self.assertEqual({"input": message, "session_id": "chat-1", "model": "claude-sonnet-5-5",
+                          "provider": "claude-sponsor", "instructions": "人設",
+                          "model_options": {"reasoning_effort": "low"}}, body)
+        self.assertNotIn("steer", [action for action, _ in self.hermes.controls], "對話不請它收尾")
+        self.assertEqual(1, self.slept[0], "照這件的間隔問狀態")
+
+    async def test_a_list_input_must_end_with_the_user(self):
+        for bad in ([], [{"role": "assistant", "content": "x"}], [{"role": "user", "content": "x"}, "y"], 3):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await self.runner.run(self.spec(input=bad))
+        self.assertEqual([], self.hermes.runs_posted, "不先送出去")
+
+    async def test_the_relay_failure_and_refusal_reach_the_result(self):
+        def during():
+            job = self.jobs.get(JOB)
+            if job is not None:
+                job.failure, job.refusal = ("claude_quota", "user"), "cyber"
+
+        self.hermes.statuses = ["running", "completed"]
+        self.hermes.on_poll = during
+        result = await self.runner.run(self.spec())
+        self.assertEqual((("claude_quota", "user"), "cyber"), (result.failure, result.refusal))
+        result = await self.chat_runner("").run(self.spec(job_id="chat-1", profile="chat"))
+        self.assertEqual(("start_failed", None, None), (result.status, result.failure, result.refusal))
+
+    async def test_chat_slots_queue_the_rest_and_free_on_any_ending(self):
+        runner = hj.HermesJobs(self.runner.settings, jobs=self.jobs, slots=2)
+        gate, running, queued = asyncio.Event(), [], []
+
+        async def fake_run(spec, on_started):
+            running.append(spec.job_id)
+            try:
+                if spec.job_id == "chat-boom":
+                    raise RuntimeError("boom")
+                await gate.wait()
+                return hj.JobResult(spec.job_id, "completed")
+            finally:
+                running.remove(spec.job_id)
+
+        runner._run = fake_run
+
+        def start(job_id):
+            return asyncio.get_running_loop().create_task(
+                runner.run(self.spec(job_id=job_id), on_queued=lambda: queued.append(job_id)))
+
+        first, second, third = start("chat-1"), start("chat-2"), start("chat-3")
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual((["chat-1", "chat-2"], ["chat-3"]), (running, queued), "第三件排隊，只通知它一次")
+        first.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(["chat-2", "chat-3"], running, "被取消的放出位子")
+        boom = start("chat-boom")
+        gate.set()
+        self.assertEqual(["completed", "completed"], [r.status for r in await asyncio.gather(second, third)])
+        with self.assertRaises(RuntimeError):
+            await boom
+        self.assertEqual(2, runner._slots._value, "出錯的也放出位子")
+        self.assertEqual(["chat-3", "chat-boom"], queued)
+
+    async def test_a_slow_queued_notice_does_not_let_later_jobs_jump_the_queue(self):
+        runner = hj.HermesJobs(self.runner.settings, jobs=self.jobs, slots=1)
+        gate, order = asyncio.Event(), []
+
+        async def fake_run(spec, on_started):
+            order.append(spec.job_id)
+            await gate.wait()
+            return hj.JobResult(spec.job_id, "completed")
+
+        runner._run = fake_run
+
+        async def slow_notice():
+            await asyncio.sleep(0.05)
+
+        def boom():
+            raise RuntimeError("沒權限發訊息")
+
+        loop = asyncio.get_running_loop()
+        with self.assertLogs(hj.logger, "WARNING"):
+            first = loop.create_task(runner.run(self.spec(job_id="chat-1")))
+            await asyncio.sleep(0)
+            early = loop.create_task(runner.run(self.spec(job_id="chat-2"), on_queued=slow_notice))
+            await asyncio.sleep(0.01)
+            late = loop.create_task(runner.run(self.spec(job_id="chat-3")))
+            broken = loop.create_task(runner.run(self.spec(job_id="chat-4"), on_queued=boom))
+            await asyncio.sleep(0.1)
+            gate.set()
+            results = await asyncio.gather(first, early, late, broken)
+        self.assertEqual(["chat-1", "chat-2", "chat-3", "chat-4"], order, "先排的先跑；通知送得慢不會被插隊")
+        self.assertEqual(["completed"] * 4, [r.status for r in results], "通知沒送成照樣跑")
+
+    async def test_a_slow_notice_does_not_keep_a_free_slot_idle(self):
+        runner = hj.HermesJobs(self.runner.settings, jobs=self.jobs, slots=1)
+        gate, started = asyncio.Event(), []
+
+        async def fake_run(spec, on_started):
+            started.append(spec.job_id)
+            await gate.wait()
+            return hj.JobResult(spec.job_id, "completed")
+
+        runner._run = fake_run
+        notice_gate = asyncio.Event()
+
+        async def stuck_notice():
+            await notice_gate.wait()
+
+        loop = asyncio.get_running_loop()
+        first = loop.create_task(runner.run(self.spec(job_id="chat-1")))
+        await asyncio.sleep(0)
+        second = loop.create_task(runner.run(self.spec(job_id="chat-2"), on_queued=stuck_notice))
+        await asyncio.sleep(0.01)
+        gate.set()
+        await first
+        await asyncio.sleep(0.01)
+        self.assertEqual(["chat-1", "chat-2"], started, "位子空出來就開跑，不等通知送完")
+        notice_gate.set()
+        await second
+
+    async def test_an_error_after_the_start_still_stops_and_deletes_before_freeing_the_slot(self):
+        runner = hj.HermesJobs(self.chat_runner().settings, jobs=self.jobs, sleep=self.runner._sleep,
+                               clock=self.runner._clock, slots=1)
+        self.hermes.statuses = ["cancelled"]
+
+        def broken_callback(run_id):
+            raise RuntimeError("發不出開始的訊息")
+
+        with self.assertRaises(RuntimeError):
+            await runner.run(self.spec(job_id="chat-1", profile="chat"), on_started=broken_callback)
+        calls = [(m, p) for _pr, m, p in self.hermes.seen]
+        self.assertIn(("POST", "/p/chat/v1/runs/run_abc/stop"), calls)
+        self.assertEqual(("DELETE", "/p/chat/api/sessions/chat-1"), calls[-1], "叫停、刪掉 session 才放位子")
+        self.assertEqual(1, runner._slots._value)
+        self.assertIsNone(self.jobs.get("chat-1"))
+
+    async def test_the_cleanup_wait_is_bounded_by_the_clock(self):
+        self.hermes.statuses = ["running"]
+        await self.runner.cleanup(JOB, run_id="run_abc")
+        self.assertGreaterEqual(self.now[0], self.runner.settings.job_stop_grace_seconds)
+        self.assertLess(self.now[0], self.runner.settings.job_stop_grace_seconds + 1)
+        self.assertEqual(JOB, self.hermes.deleted[-1], "停不下來也照樣試刪")
+
+    async def test_a_second_cancel_still_waits_for_the_cleanup(self):
+        runner = hj.HermesJobs(self.chat_runner().settings, jobs=self.jobs, sleep=self.runner._sleep,
+                               clock=self.runner._clock, slots=1)
+        self.hermes.statuses = ["running"]
+        first = asyncio.get_running_loop().create_task(runner.run(self.spec(job_id="chat-1", profile="chat")))
+        while not any(m == "GET" for _p, m, _path in self.hermes.seen):
+            await asyncio.sleep(0.01)
+        second = asyncio.get_running_loop().create_task(runner.run(self.spec(job_id="chat-2", profile="chat")))
+        first.cancel()
+        await asyncio.sleep(0.02)
+        first.cancel()                       # 呼叫端放棄後又關機這類：再取消一次
+        await asyncio.sleep(0.05)
+        self.assertNotIn(("POST", "/p/chat/v1/runs"), [(m, p) for _pr, m, p in self.hermes.seen][1:],
+                         "前一件還在收尾：下一件還沒開")
+        self.hermes.statuses = ["cancelled", "completed"]
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.hermes.statuses = ["completed"]
+        self.assertEqual("completed", (await second).status)
+        self.assertIn(_CLEANUP_STEP, self.slept, "收尾時問停了沒問得勤一點")
+
+    async def test_a_cancelled_chat_job_frees_its_slot_only_after_the_cleanup(self):
+        runner = hj.HermesJobs(self.chat_runner().settings, jobs=self.jobs, sleep=self.runner._sleep,
+                               clock=self.runner._clock, slots=1)
+        self.hermes.statuses = ["running"]
+        first = asyncio.get_running_loop().create_task(runner.run(self.spec(job_id="chat-1", profile="chat")))
+        while not any(m == "GET" for _p, m, _path in self.hermes.seen):
+            await asyncio.sleep(0.01)
+        second = asyncio.get_running_loop().create_task(runner.run(self.spec(job_id="chat-2", profile="chat")))
+        await asyncio.sleep(0.05)
+        self.hermes.statuses = ["cancelled", "completed"]
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.hermes.statuses = ["completed"]
+        self.assertEqual("completed", (await second).status)
+        calls = [(m, path) for _p, m, path in self.hermes.seen]
+        self.assertLess(calls.index(("DELETE", "/p/chat/api/sessions/chat-1")),
+                        [i for i, c in enumerate(calls) if c == ("POST", "/p/chat/v1/runs")][1],
+                        "前一件收乾淨（刪掉 session）才開下一件：Hermes 要等 run 真的結束才空出位子")
+
+    def test_the_relay_key_of_a_chat_job(self):
+        import hashlib
+        route = "agent:chat:api_server:dm:chat-1"
+        expected = "gwk_" + hashlib.sha256(f"api_server|{route}|".encode()).hexdigest()[:24]
+        self.assertEqual(("chat-1", expected), hj.affinity_keys("chat-1", "chat"))
+        self.assertEqual((JOB, JOB_GWK), hj.affinity_keys(JOB), "預設那份照舊")
+
+    async def test_cleanup_stops_waits_for_the_end_then_deletes(self):
+        runner = self.chat_runner()
+        self.hermes.statuses = ["running", "running", "cancelled"]
+        await runner.cleanup("chat-1", run_id="run_abc", profile="chat")
+        calls = [(m, p) for _profile, m, p in self.hermes.seen]
+        self.assertEqual(("POST", "/p/chat/v1/runs/run_abc/stop"), calls[0])
+        self.assertEqual(("DELETE", "/p/chat/api/sessions/chat-1"), calls[-1])
+        self.assertEqual(3, calls.count(("GET", "/p/chat/v1/runs/run_abc")), "停下（終止狀態）之後才刪")
 
 
 class HermesJobStoreTests(unittest.TestCase):
