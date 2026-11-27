@@ -173,7 +173,7 @@ class ClaudeWebSearchEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["https://a.example"], [hit["url"] for hit in body["results"]])
         self.assertEqual(("nightly", "web_fallback", None, "hermes"),
                          (self.calls[-1][2].workspace, self.calls[-1][2].feature, self.calls[-1][2].user_id, self.calls[-1][2].ref))
-        job = self.llm_proxy.RelayJob(charge=self.Charge("sponsor", "research", user_id="7", ref="r1"), model="m", budget_usd=2)
+        job = self.llm_proxy.RelayJob(charge=self.Charge("sponsor", "research", user_id="7", ref="r1"), model="m", budget_usd=2, max_output_tokens=16000)
         notify_server.RELAY_JOBS.register("job-1", job)
         self.cost, self.notices = 0.05, [self.Notice("user:7", 0.8, 8.0, 10.0)]
         await server._handle_claude_web_search(self.post({"query": "輝達"}))
@@ -194,7 +194,7 @@ class ClaudeWebSearchEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_job_out_of_budget_gets_no_search(self):
         job = self.llm_proxy.RelayJob(charge=self.Charge("sponsor", "research", user_id="7", ref="r1"), model="m",
-                                      budget_usd=2, spent_usd=2.0)
+                                      budget_usd=2, max_output_tokens=16000, spent_usd=2.0)
         notify_server.RELAY_JOBS.register("job-1", job)
         with self.assertLogs(notify_server.logger, "INFO"):
             response = await self.server()._handle_claude_web_search(self.post({"query": "輝達"}))

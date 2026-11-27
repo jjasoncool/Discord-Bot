@@ -26,10 +26,15 @@
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
-- 記帳：送出前用本文大小估輸入、照工作區預扣（`ClaudeLedger`），超過那件工作的預算或任何一個上限都回 402
+- 輸出上限：Hermes 每次都要 128K（沒有設定能改），轉送前夾到那件工作的 `max_output_tokens`；那件工作剩下的預算付不起
+  這個上限時，再夾到付得起的量（至少 `_MIN_OUTPUT_TOKENS`，連這都付不起才 402），收尾那一輪才寫得出報告。夾小的代價是
+  回答被截斷時 Hermes 會自己續寫。
+- 記帳：送出前用本文大小估輸入、加上這次輸出上限的輸出費用（`claude_usage.estimate_usd`），照工作區預扣
+  （`ClaudeLedger`），一次呼叫就不會超出預算與額度；超過任何一個上限都回 402
   `billing_error`、`x-should-retry: false`（回 429 Hermes 會一直重送）；回來後照 `message_start` 的輸入、快取與最後一個
   `message_delta` 的輸出結算。結算丟到背景：對方中途斷線時處理函式會被取消，已經收到的用量照樣記。上游回錯（4xx、5xx）
-  撤銷預扣；串流開了卻一點用量都沒收到時保留預扣（錢可能已經花了）。用量帳寫不進去就拒絕、通知群主。
+  撤銷預扣；送出了卻一點用量都沒收到（對方中途斷線、被叫停）時照輸入的估計結算：輸入可能已經算錢了，輸出還沒開始，
+  不保留輸出那一半。用量帳寫不進去就拒絕、通知群主。
 
 例外與決策：
 - 等閘門最多 `proxy_max_wait_seconds`，超過回 503＋Retry-After：Hermes 自己會退避重試，在外面等比在 bot 裡排一長串好。
@@ -55,7 +60,8 @@ from llm.client.http_client import LlmAPIError, LlmHttpClient, is_unreachable
 from llm.client.gpu_gate import GpuBusy, gpu_exclusive, imagegen_busy, wait_at_most
 from llm.client.backend_admin import admin_for
 from services.claude_usage import (
-    SPONSOR, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, get_ledger, part_from_usage,
+    SPONSOR, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart, estimate_usd, get_ledger,
+    part_from_usage,
 )
 from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage, note_claude_outcome
 from sys_settings import switches
@@ -252,6 +258,8 @@ _PASS_HEADERS = ("request-id", "retry-after", "x-should-retry", "content-type")
 _PASS_HEADER_PREFIXES = ("anthropic-ratelimit-",)
 #: 沒帶 anthropic-version 時用的版本
 _DEFAULT_API_VERSION = "2023-06-01"
+#: 預算快用完時，這次呼叫的輸出上限最少夾到多少（再少寫不出一段像樣的回答，不如直接 402 讓那件收尾）
+_MIN_OUTPUT_TOKENS = 1024
 #: 估輸入 token：本文幾個位元組算一個 token（中文一個字三個位元組、大約一個 token；英文會估多，預扣寧可多）
 _BYTES_PER_TOKEN = 3
 
@@ -265,6 +273,8 @@ class RelayJob:
     charge: Charge
     model: str
     budget_usd: float
+    #: 這件工作每次叫 Claude 的輸出上限（token）：轉送時夾到這個數、預扣時照這個數算輸出費用
+    max_output_tokens: int
     spent_usd: float = 0.0
     notices: list[Notice] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
@@ -518,10 +528,17 @@ class ClaudeRelay:
                               "Hermes 送來的歷史少了思考區塊（升級 Hermes 後主機名稱那招可能失效），研究會比較貴、比較慢",
                               severity="warning")
 
-        estimate = round(len(raw) / _BYTES_PER_TOKEN * price.input / 1_000_000, 6)
-        job.last_estimate_usd = estimate
-        if job.spent_usd + estimate > job.budget_usd:
+        input_tokens = len(raw) // _BYTES_PER_TOKEN
+        asked = body.get("max_tokens")
+        if isinstance(asked, bool) or not isinstance(asked, int) or not 0 < asked <= job.max_output_tokens:
+            asked = job.max_output_tokens
+        left = job.budget_usd - job.spent_usd - estimate_usd(job.model, {job.model: price}, input_tokens=input_tokens, max_tokens=0)
+        affordable = int(left * 1_000_000 / price.output) if price.output > 0 else asked
+        if affordable < min(asked, _MIN_OUTPUT_TOKENS):
             return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")
+        body["max_tokens"] = min(asked, affordable)
+        estimate = estimate_usd(job.model, {job.model: price}, input_tokens=input_tokens, max_tokens=body["max_tokens"])
+        job.last_estimate_usd = estimate
         try:
             reservation = await self.ledger.areserve(job.charge, estimate)
         except QuotaExceeded as exc:
@@ -538,7 +555,7 @@ class ClaudeRelay:
         betas = relay_betas(request.headers.get("anthropic-beta", ""), binding=binding)
         if betas:
             headers["anthropic-beta"] = betas
-        return await self._forward(request, body, headers, job, job_id, reservation)
+        return await self._forward(request, body, headers, job, job_id, reservation, input_tokens)
 
     def _session(self) -> aiohttp.ClientSession:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=self.settings.relay_read_timeout_seconds)
@@ -550,10 +567,10 @@ class ClaudeRelay:
                 if name.lower() in _PASS_HEADERS or name.lower().startswith(_PASS_HEADER_PREFIXES)}
 
     async def _forward(self, request: web.Request, body: dict[str, Any], headers: dict[str, str], job: RelayJob,
-                       job_id: str, reservation: Reservation) -> web.StreamResponse:
+                       job_id: str, reservation: Reservation, input_tokens: int) -> web.StreamResponse:
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
         meter = _Meter(job.model)
-        outcome = "keep"   # keep＝保留預扣（不知道花了多少）、release＝撤銷（上游沒收）、settle＝照用量結算
+        outcome = "keep"   # keep＝沒收到用量（照輸入估計結算）、release＝撤銷（上游沒收）、settle＝照用量結算
         url = self.settings.relay_upstream.rstrip("/") + "/v1/messages"
         try:
             async with self._session() as session, session.post(url, json=body, headers=headers) as upstream:
@@ -594,11 +611,13 @@ class ClaudeRelay:
         finally:
             # 處理函式被取消（對方斷線）時也要記帳：丟到背景做
             if outcome == "settle":
-                spawn(self._settle(job, job_id, reservation, meter), name="Claude 轉送結算")
+                spawn(self._settle(job, job_id, reservation, meter.parts(), meter.transformations), name="Claude 轉送結算")
             elif outcome == "release":
                 spawn(self._release(job, reservation), name="Claude 轉送撤銷預扣")
             else:
-                job.settling -= 1
+                logger.warning("Claude 轉送：沒收到用量，照輸入的估計結算 job=%s", job_id)
+                spawn(self._settle(job, job_id, reservation, [UsagePart(job.model, input_tokens=input_tokens)]),
+                      name="Claude 轉送結算（只算輸入）")
 
     async def _release(self, job: RelayJob, reservation: Reservation) -> None:
         try:
@@ -606,10 +625,11 @@ class ClaudeRelay:
         finally:
             job.settling -= 1
 
-    async def _settle(self, job: RelayJob, job_id: str, reservation: Reservation, meter: _Meter) -> None:
+    async def _settle(self, job: RelayJob, job_id: str, reservation: Reservation, parts: list[UsagePart],
+                      transformations: int = 0) -> None:
         try:
             try:
-                settled = await self.ledger.asettle(reservation, meter.parts())
+                settled = await self.ledger.asettle(reservation, parts)
             except LedgerError as exc:
                 logger.error("Claude 轉送：結算寫不進去 job=%s：%s", job_id, exc)
                 owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳結算寫不進去（Hermes 那件工作的花費沒記到）：{exc}")
@@ -617,6 +637,6 @@ class ClaudeRelay:
             job.spent_usd += settled.cost_usd
             job.notices.extend(settled.notices)
             logger.info("llm_usage feature=hermes-claude job=%s model=%s usd=%.4f transformations=%d",
-                        job_id, meter.model, settled.cost_usd, meter.transformations)
+                        job_id, job.model, settled.cost_usd, transformations)
         finally:
             job.settling -= 1      # 花費與門檻記好了才算寫完

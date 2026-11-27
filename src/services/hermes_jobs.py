@@ -6,7 +6,7 @@
   夜間工作）做。
 
 介面：
-- `JobSpec(job_id, charge, model, budget_usd, max_seconds, input, instructions=, wrap_up_at=, wrap_up_text=)`：一件工作；
+- `JobSpec(job_id, charge, model, budget_usd, max_seconds, input, instructions=, max_output_tokens=, wrap_up_at=, wrap_up_text=)`：一件工作；
   `charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一（建議 `job-<uuid4>`）。
 - `JobResult`：做完的樣子。`status` 是 Hermes 的 `completed`／`failed`／`cancelled`，或 bot 自己判的 `timeout`
   （超過時間叫停）、`lost`（問不到狀態、Hermes 重開後回 unknown）、`start_failed`（沒開成）。只有 `completed` 的
@@ -101,6 +101,8 @@ class JobSpec:
     max_seconds: float
     input: str
     instructions: Optional[str] = None
+    #: 每次叫 Claude 的輸出上限（token）；None＝`HermesSettings.job_max_output_tokens`
+    max_output_tokens: Optional[int] = None
     #: 時間或花費到上限的幾成時請它收尾（一次）
     wrap_up_at: float = 0.8
     wrap_up_text: str = WRAP_UP_TEXT
@@ -175,7 +177,8 @@ class HermesJobs:
         check_job_id(spec.job_id)
         if self.jobs.get(spec.job_id) is not None:
             raise ValueError(f"工作 {spec.job_id} 已經在跑")
-        relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd)
+        relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd,
+                             max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens)
         result = JobResult(job_id=spec.job_id, status="start_failed")
         if not self.settings.api_key:
             result.error = "沒設 HERMES_API_KEY，叫不到 Hermes"

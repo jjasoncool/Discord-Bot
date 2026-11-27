@@ -53,5 +53,9 @@ class HermesSettings(BaseSettings):
     #: 只送模型名稱 Hermes 會用全域預設的 provider
     job_provider_sponsor: str = "claude-sponsor"
     job_provider_nightly: str = "claude-nightly"
+    #: 長工作（交辦研究、夜間）每次叫 Claude 的輸出上限（token）。Hermes 一律要 128K，轉送端點夾到這件工作的上限，
+    #: 預扣時把上限的輸出費用也算進去；工作自己有給就用工作的（對話用乾爹的 `max_tokens`）。不設更大：每次呼叫都先扣
+    #: 「上限 × 這顆模型的輸出單價」，上限越大，研究越早被請去收尾
+    job_max_output_tokens: int = 16000
 
     model_config = SettingsConfigDict(env_prefix="HERMES_", extra="ignore", frozen=True)

@@ -408,11 +408,11 @@ class HermesJobStoreTests(unittest.TestCase):
 class RelayJobsTests(unittest.TestCase):
     def test_aliases_point_to_the_job_and_only_counts_jobs(self):
         jobs = RelayJobs()
-        job = RelayJob(charge=Charge(SPONSOR, "research", ref="j1"), model="m", budget_usd=1)
+        job = RelayJob(charge=Charge(SPONSOR, "research", ref="j1"), model="m", budget_usd=1, max_output_tokens=16000)
         jobs.register("j1", job, aliases=("j1", "gwk_x"))
         self.assertIs(job, jobs.get("gwk_x"))
         self.assertEqual(("j1", job), jobs.only(), "一件工作兩個別名還是一件")
-        other = RelayJob(charge=Charge(SPONSOR, "research", ref="j2"), model="m", budget_usd=1)
+        other = RelayJob(charge=Charge(SPONSOR, "research", ref="j2"), model="m", budget_usd=1, max_output_tokens=16000)
         jobs.register("j2", other)
         self.assertIsNone(jobs.only())
         self.assertFalse(jobs.recently_finished("j1"))
@@ -425,7 +425,7 @@ class RelayJobsTests(unittest.TestCase):
     def test_finished_jobs_are_forgotten_after_an_hour(self):
         now = [0.0]
         jobs = RelayJobs(clock=lambda: now[0])
-        jobs.register("j1", RelayJob(charge=Charge(SPONSOR, "research", ref="j1"), model="m", budget_usd=1))
+        jobs.register("j1", RelayJob(charge=Charge(SPONSOR, "research", ref="j1"), model="m", budget_usd=1, max_output_tokens=16000))
         jobs.unregister("j1")
         now[0] = 3599
         self.assertTrue(jobs.recently_finished("j1"))

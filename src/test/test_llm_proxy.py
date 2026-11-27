@@ -461,7 +461,7 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
         self.ledger = FakeLedger()
         self.jobs = llm_proxy.RelayJobs()
         self.job = llm_proxy.RelayJob(charge=claude_usage.Charge(claude_usage.SPONSOR, "research", user_id="7", ref=JOB),
-                                      model=CLAUDE_MODEL, budget_usd=2.0)
+                                      model=CLAUDE_MODEL, budget_usd=2.0, max_output_tokens=16000)
         self.jobs.register(JOB, self.job)
         self.alerts = []
         patcher = mock.patch.object(llm_proxy.owner_alerts, "emit", lambda *args, **kwargs: self.alerts.append(args))
@@ -537,7 +537,7 @@ class RelayAccessTests(RelayTestBase):
 
     async def test_a_workspace_without_a_key_is_refused(self):
         self.jobs.register("job_n", llm_proxy.RelayJob(charge=claude_usage.Charge(claude_usage.NIGHTLY, "nightly"),
-                                                        model=CLAUDE_MODEL, budget_usd=1.0))
+                                                        model=CLAUDE_MODEL, budget_usd=1.0, max_output_tokens=16000))
         response = await self.post(headers={**RELAY_HEADERS, "X-Bot-Job": "job_n"}, workspace="nightly")
         self.assertEqual(response.status, 403)
         self.assertIn("沒有設 Claude 金鑰", (await response.json())["error"]["message"])
@@ -555,6 +555,40 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual((await self.post()).status, 402)
         self.assertIn(("claude_ledger", "relay"), [a[:2] for a in self.alerts])
         self.assertEqual(self.upstream.requests, [], "額度不夠就不送")
+
+
+class RelayOutputCapTests(RelayTestBase):
+    """Hermes 每次都要 128K：轉送前夾到這件工作的上限，預扣照上限算輸出，一次呼叫就不會超出預算。"""
+
+    async def test_the_output_cap_is_the_jobs_and_smaller_asks_are_kept(self):
+        self.job.max_output_tokens = 16000
+        for asked, sent_tokens in ((128000, 16000), (4000, 4000), (None, 16000), (0, 16000), (True, 16000)):
+            with self.subTest(asked=asked):
+                body = self.body()
+                if asked is None:
+                    body.pop("max_tokens")
+                else:
+                    body["max_tokens"] = asked
+                self.assertEqual((await self.post(body)).status, 200)
+                self.assertEqual(self.upstream.requests[-1][1]["max_tokens"], sent_tokens)
+                await self.settled()
+                self.ledger.done.clear()
+
+    async def test_near_the_end_of_the_budget_the_cap_shrinks_to_what_is_left(self):
+        """剩的錢付不起整個上限：夾到付得起的量照樣送（收尾那一輪才寫得出報告），連最低的量都付不起才 402。"""
+        self.job.max_output_tokens = 16000
+        self.job.spent_usd = 2.0 - 0.05                                   # 剩 0.05 美元：輸出單價 10／百萬，付得起約 5000
+        self.assertEqual((await self.post()).status, 200)
+        sent = self.upstream.requests[-1][1]["max_tokens"]
+        self.assertTrue(llm_proxy._MIN_OUTPUT_TOKENS <= sent < 5000, sent)
+        await self.settled()
+        reservation, _ = self.ledger.settled[-1]
+        self.assertLessEqual(self.job.spent_usd - 0, 2.0)
+        self.assertLessEqual(reservation.estimate_usd, 0.05 + 1e-9, "預扣不超過剩下的預算")
+        self.job.spent_usd = 2.0 - 0.005                                  # 只付得起約 500：不到最低量
+        before = len(self.upstream.requests)
+        self.assertEqual((await self.post()).status, 402)
+        self.assertEqual(len(self.upstream.requests), before, "不送出")
 
 
 class RelayForwardingTests(RelayTestBase):
@@ -586,7 +620,12 @@ class RelayForwardingTests(RelayTestBase):
         reservation, parts = self.ledger.settled[0]
         self.assertEqual([1], self.settling_seen, "結算寫的時候算一筆還沒寫完（交報告前要等它）")
         self.assertEqual(0, self.job.settling, "寫完歸零")
-        self.assertGreater(reservation.estimate_usd, 0)
+        self.assertEqual(sent["max_tokens"], self.job.max_output_tokens, "Hermes 要的 64000 夾到這件工作的上限")
+        expected = (len(json.dumps(self.body(**{})).encode()) / llm_proxy._BYTES_PER_TOKEN * 2
+                    + self.job.max_output_tokens * 10) / 1_000_000
+        self.assertGreater(reservation.estimate_usd, self.job.max_output_tokens * 10 / 1_000_000,
+                           "預扣把輸出上限的費用也算進去")
+        self.assertLess(reservation.estimate_usd, expected * 2)
         self.assertEqual(parts, [claude_usage.UsagePart(CLAUDE_MODEL, input_tokens=1000, cache_read_tokens=50000,
                                                         cache_write_5m_tokens=0, cache_write_1h_tokens=300, output_tokens=200)])
         await asyncio.sleep(0)
@@ -619,14 +658,20 @@ class RelayForwardingTests(RelayTestBase):
         await asyncio.sleep(0)
         self.assertEqual(0, self.job.settling)
 
-    async def test_a_reply_without_usage_does_not_stay_counted(self):
+    async def test_a_reply_without_usage_is_settled_on_the_input_estimate(self):
+        """送出了卻沒收到用量：輸入可能已經算錢、輸出還沒開始，只算輸入那一半，不保留整個輸出上限。"""
         self.upstream.events = [b'event: ping\ndata: {"type":"ping"}\n\n']
-        response = await self.post(self.body(stream=True))
-        await response.read()
-        for _ in range(50):
-            await asyncio.sleep(0.005)
-        self.assertEqual(0, self.job.settling, "不知道花了多少（保留預扣）也算送完")
-        self.assertEqual(([], []), (self.ledger.settled, self.ledger.released))
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.post(self.body(stream=True))
+            await response.read()
+            await self.settled()
+        await asyncio.sleep(0)
+        self.assertEqual(0, self.job.settling, "結算寫完才算送完")
+        (reservation, parts), = self.ledger.settled
+        self.assertEqual([p.output_tokens for p in parts], [0])
+        self.assertGreater(parts[0].input_tokens, 0)
+        self.assertLess(claude_usage.cost_usd(parts, PRICES), reservation.estimate_usd, "比預扣少：輸出那一半退回")
+        self.assertEqual([], self.ledger.released)
 
     async def test_a_stream_is_passed_through_event_by_event_and_metered(self):
         response = await self.post(self.body(stream=True))
