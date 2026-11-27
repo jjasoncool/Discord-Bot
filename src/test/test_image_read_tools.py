@@ -40,7 +40,8 @@ from llm.storage.image_text_store import ImageText  # noqa: E402
 from sys_settings.llm_settings import AskAIImageReadSettings  # noqa: E402
 
 DOC = "bahamut:149044"
-RULES = "【讀全文】\n讀全文的規則\n\n【讀圖工具】\n讀圖工具的規則\n\n【看原圖分段】\n看原圖的規則\n"
+RULES = ("【讀全文】\n讀全文的規則\n\n【讀圖工具】\n讀圖工具的規則\n\n【看原圖分段】\n看原圖的規則\n\n"
+         "【讀圖工具（交給 Hermes 的對話）】\nHermes 讀圖的規則\n")
 
 
 def item(n, text, status="ok", **detail):
@@ -390,6 +391,37 @@ class ToolTest(SessionTestBase):
             with self.subTest(arguments=arguments):
                 self.assertIn("error", json.loads(await tool.execute(READ_TOOL, arguments)))
         self.assertEqual(images.calls, [])
+
+
+class HermesModeTest(SessionTestBase):
+    """交給 Hermes 的對話：讀全文不經 bot、不附圖上的字，所以一律給讀圖工具（有讀字模型就用它讀）、不給讀全文那段。"""
+
+    def hermes_session(self, images, *, ocr_model="讀字模型", **overrides):
+        settings = AskAIImageReadSettings().model_copy(update={"rules_path": self.rules, "view_original": True, **overrides})
+        return ImageReadSession(images, ocr_model=ocr_model, settings=settings, trace="t", hermes=True)
+
+    async def test_the_read_tool_uses_the_ocr_model_when_there_is_one(self):
+        from llm.retrievers.images.tools import HERMES_READ_TOOL
+
+        for ocr in ("讀字模型", None):
+            with self.subTest(ocr=ocr):
+                images = FakeImages()
+                session = self.hermes_session(images, ocr_model=ocr)
+                self.assertEqual([HERMES_READ_TOOL], session.tools.tools, "看原圖分段不給；宣告跟工具端點同一份")
+                self.assertEqual("", session.fetch_rules, "讀全文不附圖上的字：那段規則不給")
+                self.assertEqual("【讀圖工具（交給 Hermes 的對話）】\nHermes 讀圖的規則", session.tools.instructions)
+                out = json.loads(await session.tools.execute(READ_TOOL, {"id": DOC}))
+                self.assertEqual("【第 1 張圖】\n武器：安魂", out["image_text"])
+                self.assertEqual([("read", DOC, ocr)], images.calls)
+
+    def test_the_rules_file_has_the_hermes_block(self):
+        from llm.retrievers.images.tools import RULES_HERMES, _rule_blocks
+        from utils import hot_files
+
+        blocks = _rule_blocks(hot_files.read_text(AskAIImageReadSettings().rules_path, label="t"))
+        self.assertIn(RULES_HERMES, blocks)
+        self.assertIn("read_images", blocks[RULES_HERMES])
+        self.assertNotIn("image_note 說這篇「還有", blocks[RULES_HERMES], "不提讀全文附上的說明：Hermes 那條讀全文沒有它")
 
 
 class RealDocumentImagesTest(SessionTestBase):
