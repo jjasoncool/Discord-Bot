@@ -10,6 +10,8 @@
   - 同一個查詢（同字串、同路由）短時間內直接用上次的結果，少打引擎；出錯、0 筆、有引擎沒回應（結果不完整）的不記
   - 補查合併後，主搜的引擎狀況另外留在 meta，答案數照合併後的算
   - 直接答案（匯率、天氣、維基摘要）在快取與補查之後都留著；只有直接答案、沒有網頁也算有結果
+  - SearXNG 這次壞了而且可能是一時的（逾時、連不上、5xx、有引擎只是慢）就等一下、同一條路由重查一次，第一次的原因記在
+    meta.retried_after；回 4xx、引擎全被擋、查不到、有結果都不重查
   - 守衛：別處直接呼叫 `fetch_web_results` 會被擋
 
 執行：
@@ -33,7 +35,8 @@ from llm.retrievers.web import search as web_search_module  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
 from test.test_shared_conventions import _find_direct_searxng_queries  # noqa: E402
 
-SETTINGS = AskAIWebSettings(top_k=5, fallback_min_results=3)   # 容器的通用環境變數（TOP_K）會蓋預設值
+# 容器的通用環境變數（TOP_K）會蓋預設值；重查不等
+SETTINGS = AskAIWebSettings(top_k=5, fallback_min_results=3, retry_delay_seconds=0)
 
 
 def hit(n, prefix="a", date=None):
@@ -98,6 +101,31 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("bing", engines)
         self.assertIn("yahoo", engines)
 
+    async def test_news_where_neither_side_answered_counts_as_broken(self):
+        """有日期那一路逾時、沒日期那一路的引擎沒回應：兩路都沒查成，要看得出壞了（重查、Claude 備援才會接手）；
+        只有一路沒查成、另一路的引擎有回應（只是查不到）不算壞。"""
+        from llm.retrievers.web.searxng import service_broken
+
+        def side(engines, error=None, silent=()):
+            return WebRetrievalOutcome(results=[], meta={"error": error, "engines": engines,
+                                                         "unresponsive_engines": [list(item) for item in silent]})
+
+        dated_timeout = side("duckduckgo news", error="timeout")
+        undated_silent = side("bing news", silent=[("bing news", "Suspended: timeout")])
+        self.replies = [dated_timeout, undated_silent, outcome([], error="timeout"),
+                        side("duckduckgo news"), outcome([hit(1, "b")]), outcome([])]   # 重查：結果少，照樣補查
+        with mock.patch("llm.retrievers.web.search.asyncio.sleep", new=mock.AsyncMock()):
+            result = await search_web("颱風", settings=SETTINGS, categories="news")
+        self.assertEqual(result.meta["retried_after"], "引擎全沒回應", "兩路都沒查成：重查一次")
+        self.assertEqual([r.title for r in result.results], ["b1"])
+
+        self.calls.clear()
+        web_search_module._cache.clear()
+        self.replies = [dated_timeout, side("bing news"), outcome([], error="timeout")]
+        result = await search_web("颱風 2", settings=SETTINGS, categories="news")
+        self.assertIsNone(service_broken(result), "沒日期那一路的引擎有回應、只是查不到：不算壞")
+        self.assertNotIn("retried_after", result.meta)
+
     async def test_news_with_one_side_failing_is_not_a_failed_search(self):
         self.replies = [outcome([], error="timeout"), outcome([hit(i, "b") for i in range(3)])]
 
@@ -141,17 +169,38 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_fallback_when_it_would_not_help(self):
         cases = {
-            "主搜出錯": (outcome([], error="timeout"), {"time_range": "day"}),
-            "結果夠多": (outcome([hit(i) for i in range(3)]), {"time_range": "day"}),
-            "本來就是通用不限時": (outcome([hit(1)]), {}),
+            "主搜出錯（重查一次也出錯）": ([outcome([], error="timeout")] * 2, {"time_range": "day"}),
+            "結果夠多": ([outcome([hit(i) for i in range(3)])], {"time_range": "day"}),
+            "本來就是通用不限時": ([outcome([hit(1)])], {}),
         }
-        for label, (first, route) in cases.items():
+        for label, (replies, route) in cases.items():
             with self.subTest(label):
                 self.calls.clear()
-                self.replies = [first]
+                self.replies = list(replies)
                 result = await search_web("q", settings=SETTINGS, **route)
-                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(len(self.calls), len(replies))
                 self.assertNotIn("fallback", result.meta)
+
+    async def test_a_passing_failure_is_retried_once(self):
+        self.replies = [outcome([], error="timeout"), outcome([hit(1)])]
+        with mock.patch("llm.retrievers.web.search.asyncio.sleep", new=mock.AsyncMock()) as sleep:
+            result = await search_web("颱風", settings=AskAIWebSettings(top_k=5, retry_delay_seconds=1.5))
+        sleep.assert_awaited_once_with(1.5)
+        self.assertEqual([r.title for r in result.results], ["a1"])
+        self.assertEqual(result.meta["retried_after"], "timeout")
+        self.assertEqual([c["query"] for c in self.calls], ["颱風", "颱風"], "同一個查詢、同一條路由")
+
+    async def test_no_retry_when_asking_again_would_not_help(self):
+        blocked = WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo,duckduckgo", "unresponsive_engines": [
+            ["yahoo", "Suspended: access denied"], ["duckduckgo", "CAPTCHA"]]})
+        for label, first in (("SearXNG 回 4xx", outcome([], error="http_403")), ("引擎全被擋", blocked),
+                             ("查不到", outcome([])), ("有結果", outcome([hit(1)], error="timeout"))):
+            with self.subTest(label):
+                self.calls.clear()
+                web_search_module._cache.clear()
+                self.replies = [first]
+                await search_web("q", settings=SETTINGS)
+                self.assertEqual(len(self.calls), 1)
 
     async def test_the_same_query_soon_after_reuses_the_last_answer(self):
         self.replies = [outcome([hit(i) for i in range(5)])]
@@ -167,13 +216,13 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
 
     async def test_errors_and_empty_answers_are_not_remembered(self):
-        for label, first in (("出錯", outcome([], error="timeout")), ("0 筆", outcome([]))):
+        for label, first in (("出錯", [outcome([], error="timeout")] * 2), ("0 筆", [outcome([])])):
             with self.subTest(label):
                 self.calls.clear()
-                self.replies = [first, outcome([hit(1)])]
+                self.replies = [*first, outcome([hit(1)])]
                 await search_web(f"颱風 {label}", settings=SETTINGS)
                 await search_web(f"颱風 {label}", settings=SETTINGS)
-                self.assertEqual(len(self.calls), 2)
+                self.assertEqual(len(self.calls), len(first) + 1)
 
     async def test_direct_answers_survive_the_cache_and_the_top_up(self):
         self.replies = [outcome([], answers=["1.0 USD = 31.96 TWD"])]
@@ -242,6 +291,19 @@ class ServiceBrokenTests(unittest.TestCase):
         self.assertIsNone(service_broken(self.outcome(error=None, engines="yahoo")), "查不到不算壞")
         self.assertIsNone(service_broken(self.outcome([hit], error="http_500")), "有結果就不算壞")
         self.assertIsNone(service_broken(self.outcome(answers=["1 USD = 32 TWD"], error="timeout")))
+
+    def test_worth_retry_only_when_it_may_pass(self):
+        from llm.retrievers.web.searxng import worth_retry
+        both = "yahoo,duckduckgo"
+        self.assertTrue(worth_retry(self.outcome(error="timeout")))
+        self.assertTrue(worth_retry(self.outcome(error="http_502")))
+        self.assertTrue(worth_retry(self.outcome(error="client_error:ClientConnectorError")))
+        self.assertTrue(worth_retry(self.outcome(engines=both, unresponsive_engines=[["yahoo", "CAPTCHA"], ["duckduckgo", "timeout"]])),
+                        "有一個只是慢")
+        self.assertFalse(worth_retry(self.outcome(error="http_400")))
+        self.assertFalse(worth_retry(self.outcome(engines=both, unresponsive_engines=[
+            ["yahoo", "too many requests"], ["duckduckgo", "Suspended: access denied"]])), "全被擋：再問一次也一樣")
+        self.assertFalse(worth_retry(self.outcome(engines="yahoo")), "查不到不算壞")
 
 
 class DirectSearxngGuardTests(unittest.TestCase):

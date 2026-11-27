@@ -8,11 +8,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
 
-from .searxng import WebResult, WebRetrievalOutcome, fetch_web_results
+from .searxng import WebResult, WebRetrievalOutcome, fetch_web_results, service_broken, worth_retry
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,8 @@ async def search_web(
     窄路由（限類別、限時間）結果少於 `settings.fallback_min_results` 時，改用通用引擎、不限類別與時間再查一次，
     合併去重（窄路由的結果通常比較貼題，排前面）；補查的經過記在 meta.fallback。
     同一個查詢（同字串、同路由）`settings.cache_seconds` 內直接回上次的結果（meta.cached）；出錯或 0 筆不記。
+    SearXNG 這次壞了、看起來是一時的（`searxng.worth_retry`）就等 `settings.retry_delay_seconds` 秒重查一次，
+    第一次的原因記在 meta.retried_after。
     `engines`：明確指定引擎（天氣、匯率這類專用引擎），不照類別挑。
     """
     log = logger_override or logger
@@ -67,8 +70,15 @@ async def search_web(
     hit = _cached(key)
     if hit is not None:
         return hit
-    outcome = await _search(query, settings=settings, categories=categories, time_range=time_range,
-                            language=language, engines=engines, log=log)
+    route = dict(categories=categories, time_range=time_range, language=language, engines=engines)
+    outcome = await _search(query, settings=settings, log=log, **route)
+    if worth_retry(outcome):
+        # 單題逾時、引擎一時沒回應多半重查就好，不必動到 Claude 網搜備援
+        reason = service_broken(outcome)
+        log.info("SearXNG 這次沒查成（%s），%.1f 秒後重查一次 query=%r", reason, settings.retry_delay_seconds, query[:80])
+        await asyncio.sleep(settings.retry_delay_seconds)
+        outcome = await _search(query, settings=settings, log=log, **route)
+        outcome.meta["retried_after"] = reason
     _remember(key, outcome, settings)
     return outcome
 
@@ -103,14 +113,28 @@ async def _search_news(query: str, *, settings: Any, time_range: str | None, lan
         "result_count": len(results),
         # 一邊出錯、另一邊有回應就不算整次失敗（補查看 error 決定要不要再查）
         "error": dated.meta.get("error") if both_failed else None,
-        "unresponsive_engines": [*(dated.meta.get("unresponsive_engines") or []),
-                                 *(undated.meta.get("unresponsive_engines") or [])],
+        # 兩路的引擎都算這次要用的；出錯那一路的引擎當成沒回應（原因是那個錯）：兩路都沒查成時 `service_broken`
+        # 才看得出這次壞了，重查與 Claude 備援才會接手
+        "engines": ",".join(name for side in (dated, undated) for name in _engine_names(side)),
+        "unresponsive_engines": [*_silent_engines(dated), *_silent_engines(undated)],
         "dated": {"engines": dated.meta.get("engines"), "result_count": len(dated.results),
                   "error": dated.meta.get("error")},
         "undated": {"engines": undated.meta.get("engines"), "time_range": settings.news_undated_time_range,
                     "result_count": len(undated.results), "error": undated.meta.get("error")},
     }
     return WebRetrievalOutcome(results=results, meta=meta, answers=dated.answers or undated.answers)
+
+
+def _engine_names(outcome: WebRetrievalOutcome) -> list[str]:
+    return [name.strip() for name in str(outcome.meta.get("engines") or "").split(",") if name.strip()]
+
+
+def _silent_engines(outcome: WebRetrievalOutcome) -> list[list[str]]:
+    """這一路沒回應的引擎；整路出錯（逾時、連不上）時它的每個引擎都算，原因是那個錯。"""
+    error = outcome.meta.get("error")
+    if error:
+        return [[name, str(error)] for name in _engine_names(outcome)]
+    return [list(item) for item in outcome.meta.get("unresponsive_engines") or []]
 
 
 async def _search(query: str, *, settings: Any, categories: str | None, time_range: str | None,
@@ -129,7 +153,8 @@ async def _search(query: str, *, settings: Any, categories: str | None, time_ran
         )
 
     # 門檻不是 0：news engines 常「只吐 1 筆」，那種半死不活的結果會擋掉補查 → 安靜降級。
-    # 只在「沒出錯」時補查：timeout / http error 代表 SearXNG 本身異常，重試無益；本來就是通用、不限時的也不重查。
+    # 只在「沒出錯」時補查：出錯是 SearXNG 本身的問題，馬上換引擎補查也一樣（要不要過幾秒重查由 search_web 照
+    # worth_retry 決定）；本來就是通用、不限時的也不補查。
     narrow = categories is not None or time_range is not None
     if not narrow or outcome.meta.get("error") is not None or len(outcome.results) >= settings.fallback_min_results:
         return outcome

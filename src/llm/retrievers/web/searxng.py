@@ -13,6 +13,8 @@
 
 服務壞掉（`service_broken`）：連不上、逾時、回錯，或這次要用的引擎全都沒回應（被擋的引擎全擋時照樣送，所以也落在
 這裡）；有結果或直接答案就不算，引擎都回了卻查不到也不算。Claude 網搜備援只在這種時候用，判斷只有這一份。
+壞掉的原因看起來是一時的（`worth_retry`：逾時、連不上、5xx、有引擎只是慢）時，`search.search_web` 隔幾秒重查一次
+（逾時的引擎會被 SearXNG 暫停幾秒，所以不能馬上重查，秒數見 `AskAIWebSettings.retry_delay_seconds`）。
 """
 
 from __future__ import annotations
@@ -81,6 +83,19 @@ def service_broken(outcome: "WebRetrievalOutcome") -> str | None:
     if engines and engines <= silent:
         return "引擎全沒回應"
     return None
+
+
+def worth_retry(outcome: "WebRetrievalOutcome") -> bool:
+    """壞了（`service_broken`）而且可能是一時的：逾時、連不上、SearXNG 回 5xx，或沒回應的引擎裡有不是被擋的。
+    SearXNG 回 4xx、要用的引擎全被擋（真人驗證、限流、拒絕存取）時再問一次也一樣，不重試。"""
+    if service_broken(outcome) is None:
+        return False
+    meta = outcome.meta or {}
+    error = str(meta.get("error") or "")
+    if error:
+        return not error.startswith("http_4")
+    reasons = [str(item[1]).lower() if len(item) > 1 else "" for item in meta.get("unresponsive_engines") or [] if item]
+    return any(not any(marker in reason for marker in _BLOCK_MARKERS) for reason in reasons)
 
 
 def blocked_engines() -> dict[str, float]:

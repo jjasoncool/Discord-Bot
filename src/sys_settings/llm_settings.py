@@ -446,6 +446,9 @@ class AskAIWebSettings(BaseSettings):
     blocked_engine_cooldown_seconds: float = 1800.0
     # 同一個查詢（同字串、同路由）這段時間內直接用上次的結果：少打引擎，降低被擋的機會
     cache_seconds: float = 300.0
+    # SearXNG 這次壞了而且看起來是一時的（逾時、連不上、引擎只是慢）時，等幾秒再重查一次。要比 SearXNG 暫停逾時引擎的
+    # 秒數（config/searxng/settings.yml 的 ban_time_on_fail，5 秒）長：太早重查，那個引擎還在暫停，一定又是沒回應
+    retry_delay_seconds: float = 6.0
     # 成人內容過濾：0 不過濾、1 一般、2 嚴格（SearXNG 的 safesearch 參數；settings.yml 預設 0）
     safesearch: int = 1
     # 主搜結果太少就走 general fallback。門檻不設 0：news 引擎常「只吐 1 筆」，
