@@ -4,6 +4,8 @@
 FB / IT 推送，並確認巴哈維持自有 handler（不被併進泛用表）。
 另守：推送和 30 分鐘一次的保險輪詢同時找到同一篇公告時只送一份（兩條路各建各的監看物件、
 已送紀錄要送完才寫，靠的是跨物件的送出鎖；曾經同一篇連圖貼了兩次）。
+另守：轉發抓外人寫的網址（文章裡的圖、PTT 內文的連結、巴哈的附圖、FB 影片）都走
+`utils.safe_fetch`：每一跳都檢查、內部網路位址不連、邊讀邊算大小；暫時的失敗才重試。假的連線借讀圖測試那一套。
 
 執行：
     cd src && python -m unittest test.test_notify_relay -v
@@ -15,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,6 +29,8 @@ import services.relay.base_monitor as base_monitor  # noqa: E402
 from services.notify_server import NotifyServer, _RELAY_SOURCES  # noqa: E402
 from services.relay.article_monitor import ArticleMonitor  # noqa: E402
 from services.state_db import StateDB  # noqa: E402
+from services.relay import bahamut_monitor, ptt_monitor  # noqa: E402
+from test import test_vision_image as http_fakes  # noqa: E402
 
 
 class _DummyBot:
@@ -108,6 +113,114 @@ class PushAndPollTests(unittest.IsolatedAsyncioTestCase):
         push, poll = self._monitor(sent), self._monitor(sent)
         await asyncio.gather(push.check_and_send_new_articles([1]), poll.check_and_send_new_articles([1]))
         self.assertEqual([5631], sent)
+
+
+class _OpenedSite(http_fakes._Site):
+    """`async with public_only_session() as session` 拿到的假連線。"""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _page(status=200, body=b"", **kwargs):
+    return http_fakes._Page(status, body, **kwargs)
+
+
+class RelayDownloadTests(unittest.IsolatedAsyncioTestCase):
+    """轉發抓外人寫的網址。"""
+
+    IMG = "https://img.example/a"
+
+    def _site(self, pages):
+        site = _OpenedSite(pages)
+        site.sent_headers = []
+        original_get = site.get
+
+        def get(url, **kwargs):
+            site.sent_headers.append(kwargs.get("headers"))
+            return original_get(url, **kwargs)
+
+        site.get = get
+        return site
+
+    async def test_image_download_retries_only_temporary_failures(self):
+        monitor = ArticleMonitor(_DummyBot())
+        busy = self._site({self.IMG: _page(503)})
+        self.assertIsNone(await monitor._download_image_as_file(self.IMG, busy, max_retries=2, retry_delay=0))
+        self.assertEqual(len(busy.asked), 3, "5xx 等一下再試，最多重試 max_retries 次")
+        gone = self._site({self.IMG: _page(404)})
+        self.assertIsNone(await monitor._download_image_as_file(self.IMG, gone, max_retries=2, retry_delay=0))
+        self.assertEqual(len(gone.asked), 1, "對方說沒有的不再試")
+
+    async def test_image_download_keeps_headers_type_and_refuses_inside(self):
+        monitor = ArticleMonitor(_DummyBot())
+        site = self._site({self.IMG: _page(body=b"png", content_type="image/png")})
+        data, ext = await monitor._download_image_as_file(self.IMG, site, retry_delay=0)
+        self.assertEqual((data.read(), ext), (b"png", ".png"))
+        self.assertIn("User-Agent", site.sent_headers[0])
+        inside = self._site({})
+        self.assertIsNone(await monitor._download_image_as_file("http://172.18.0.6/a.png", inside, retry_delay=0))
+        self.assertEqual(inside.asked, [], "內部網路位址一次都不連")
+
+    async def test_image_download_counts_size_while_reading(self):
+        monitor = ArticleMonitor(_DummyBot())
+        page = _page(body=b"x" * 5000)
+        with mock.patch.object(base_monitor, "DISCORD_IMAGE_MAX_BYTES", 1000):
+            got = await monitor._download_image_as_file(self.IMG, self._site({self.IMG: page}), retry_delay=0)
+        self.assertIsNone(got)
+        self.assertLess(page.content.read_bytes, 5000, "超過上限就停，不讀完")
+
+    def test_image_ext_follows_content_type(self):
+        for content_type, ext in (("image/PNG", ".png"), ("image/gif", ".gif"), ("image/webp", ".webp"),
+                                  ("image/bmp", ".bmp"), ("image/jpeg", ".jpg"), ("", ".jpg")):
+            with self.subTest(content_type=content_type):
+                self.assertEqual(base_monitor.image_ext(content_type), ext)
+
+    async def test_ptt_links_are_resolved_through_checked_hops(self):
+        page = b'<html><head><meta property="og:image" content="https://i.imgur.com/og.jpg"></head>' + b"x" * 900_000
+        pages = {
+            "https://imgur.com/abc": _page(body=page, content_type="text/html; charset=utf-8"),
+            "https://short.example/p": _page(302, location="https://img.example/real"),
+            "https://img.example/real": _page(body=b"img", content_type="image/jpeg"),
+        }
+        site = self._site(pages)
+        with mock.patch.object(ptt_monitor.PTTMonitor, "_load_article_runtime_config", return_value={}), \
+                mock.patch.object(ptt_monitor, "public_only_session", lambda: site):
+            monitor = ptt_monitor.PTTMonitor(_DummyBot())
+            got = await monitor._resolve_ptt_image_targets(
+                "圖 https://imgur.com/abc 短網址 https://short.example/p 內網 http://10.0.0.5/x 直連 https://i.imgur.com/d.png")
+        self.assertEqual(got, ["https://i.imgur.com/og.jpg", "https://img.example/real", "https://i.imgur.com/d.png"])
+        self.assertNotIn("http://10.0.0.5/x", site.asked)
+        self.assertLess(pages["https://imgur.com/abc"].content.read_bytes, len(page), "網頁只讀開頭一段")
+
+    async def test_ptt_bad_links_skip_only_themselves(self):
+        """內文或對方網頁裡的網址壞掉（`[` 沒關）：只略過那一個，其他照常，不讓整篇轉不出去。"""
+        pages = {"https://bad.example/p": _page(body=b'<meta property="og:image" content="http://[broken/x.png">',
+                                                content_type="text/html")}
+        site = self._site(pages)
+        with mock.patch.object(ptt_monitor.PTTMonitor, "_load_article_runtime_config", return_value={}), \
+                mock.patch.object(ptt_monitor, "public_only_session", lambda: site):
+            monitor = ptt_monitor.PTTMonitor(_DummyBot())
+            got = await monitor._resolve_ptt_image_targets(
+                "壞的 http://[2001:db8::1/a 網頁 https://bad.example/p 圖 https://i.imgur.com/d.png")
+        self.assertEqual(got, ["https://i.imgur.com/d.png"])
+
+    async def test_bahamut_images_without_declared_size_are_sent_and_failures_skipped(self):
+        sent = []
+        thread = SimpleNamespace(send=mock.AsyncMock(side_effect=lambda **kw: sent.append(kw)))
+        site = self._site({"https://b.example/2.gif": _page(body=b"gif", content_type="image/gif"),
+                           "https://b.example/3.png": _page(404)})
+        monitor = bahamut_monitor.BahamutMonitor(_DummyBot())
+        with mock.patch.object(bahamut_monitor, "public_only_session", lambda: site), \
+                mock.patch.object(bahamut_monitor, "SEND_DELAY", 0):
+            await monitor._send_post_images(thread, {"content_images": [
+                "https://b.example/1.jpg", "https://b.example/2.gif", "https://b.example/3.png", "http://127.0.0.1/4.png"]})
+        (call,) = sent
+        self.assertEqual([f.filename for f in call["files"]], ["image_2.gif"])
+        self.assertNotIn("http://127.0.0.1/4.png", site.asked)
 
 
 if __name__ == "__main__":

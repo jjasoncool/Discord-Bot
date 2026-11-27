@@ -13,6 +13,7 @@ from utils.logger_config import get_article_monitor_logger
 from utils.discord_content import post_to_channel
 
 from .base_monitor import BaseContentMonitor, content_send_lock
+from utils.safe_fetch import public_only_session
 # 官方原文網址的唯一來源在 services.source_urls；這裡轉出去，舊的 import 路徑照樣能用
 from services.source_urls import OFFICIAL_ARTICLE_URL, official_article_url, official_image_urls  # noqa: F401
 
@@ -319,7 +320,7 @@ class ArticleMonitor(BaseContentMonitor):
             sent_message = None
             if attachment_images:
                 first_image_url = attachment_images[0]
-                async with aiohttp.ClientSession() as session:
+                async with public_only_session() as session:
                     logger.info(f"開始下載第 1 張圖片（主圖）: {first_image_url}")
                     first_result = await self._download_image_as_file(first_image_url, session, max_retries=2)
                     if first_result:
@@ -353,7 +354,7 @@ class ArticleMonitor(BaseContentMonitor):
                 for i, chunk in enumerate(image_chunks):
                     logger.info(f"準備發送第 {i+1} 批附件，共 {len(chunk)} 張圖片。")
                     files = []
-                    async with aiohttp.ClientSession() as session:
+                    async with public_only_session() as session:
                         for j, image_url in enumerate(chunk):
                             # 原始索引：第 2 張起
                             original_index = sum(len(c) for c in image_chunks[:i]) + j + 2

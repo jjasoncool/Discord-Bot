@@ -27,7 +27,10 @@ from utils.discord_content import (
     get_forum_tags,
     channel_url,
 )
-from services.relay.base_monitor import BaseContentMonitor, content_send_lock, get_article_runtime_config
+from services.relay.base_monitor import (
+    DISCORD_IMAGE_MAX_BYTES, BaseContentMonitor, content_send_lock, get_article_runtime_config, image_ext,
+)
+from utils.safe_fetch import fetch, public_only_session
 
 logger = get_article_monitor_logger()
 
@@ -1023,27 +1026,17 @@ class BahamutMonitor(BaseContentMonitor):
             return  # 第一張已在 embed set_image，不需要額外發
 
         remaining = images[1:]  # 跳過第一張
-        async with aiohttp.ClientSession() as session:
+        # 圖片網址出自文章內文（發文者寫的）：走 safe_fetch，每一跳都檢查、只連公開網路、邊讀邊算大小
+        async with public_only_session() as session:
             for batch_start in range(0, len(remaining), 10):
                 batch_urls = remaining[batch_start:batch_start + 10]
                 files = []
                 for idx, img_url in enumerate(batch_urls, start=batch_start + 2):
-                    try:
-                        async with session.get(img_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                            if resp.status == 200 and resp.content_length and resp.content_length < 25 * 1024 * 1024:
-                                data = await resp.read()
-                                # 從 URL 或 content-type 推斷副檔名
-                                ct = resp.headers.get("content-type", "")
-                                ext = ".jpg"
-                                if "png" in ct:
-                                    ext = ".png"
-                                elif "gif" in ct:
-                                    ext = ".gif"
-                                elif "webp" in ct:
-                                    ext = ".webp"
-                                files.append(discord.File(io.BytesIO(data), filename=f"image_{idx}{ext}"))
-                    except Exception as e:
-                        logger.warning("巴哈圖片下載失敗，跳過: url=%s err=%s", img_url, e)
+                    got = await fetch(session, img_url, max_bytes=DISCORD_IMAGE_MAX_BYTES, timeout=15)
+                    if got.data is None:
+                        logger.warning("巴哈圖片下載失敗，跳過: url=%s err=%s", img_url, got.reason)
+                        continue
+                    files.append(discord.File(io.BytesIO(got.data), filename=f"image_{idx}{image_ext(got.content_type)}"))
 
                 if files:
                     label = "**本文附圖**" if batch_start == 0 else ""

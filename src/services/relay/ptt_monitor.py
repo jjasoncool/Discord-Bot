@@ -4,7 +4,6 @@ PTT 貼文 → Discord 論壇頻道 relay 服務
 從 Scraper API 取得 PTT 貼文，格式化並發布到 Forum Channel。
 """
 import asyncio
-import aiohttp
 import logging
 import discord
 from pathlib import Path
@@ -22,9 +21,14 @@ from utils.discord_content import (
     post_to_channel,
 )
 from .base_monitor import BaseContentMonitor
+from utils.safe_fetch import fetch, public_only_session
 
 logger = logging.getLogger(__name__)
 article_logger = get_article_monitor_logger()
+
+
+#: 沒有副檔名的連結先讀網頁開頭找 og:image，最多讀這麼多（標籤在 <head>）
+_PAGE_PEEK_BYTES = 512 * 1024
 
 
 class PTTMonitor(BaseContentMonitor):
@@ -119,13 +123,17 @@ class PTTMonitor(BaseContentMonitor):
         resolved: List[str] = []
         seen: set[str] = set()
 
-        async with aiohttp.ClientSession() as session:
+        async with public_only_session() as session:
             for raw_url in candidates:
                 cleaned = raw_url.rstrip('.,);]\">')
                 if cleaned in seen:
                     continue
 
-                parsed = urlparse(cleaned)
+                try:
+                    parsed = urlparse(cleaned)
+                except ValueError:      # `[` 沒關這類壞網址：一個連結壞掉只略過它，不拖垮整篇
+                    logger.debug("略過格式不對的 PTT 圖片候選 URL: %s", cleaned)
+                    continue
                 path = (parsed.path or '').lower()
 
                 # 只接受 http/https 連結
@@ -144,32 +152,32 @@ class PTTMonitor(BaseContentMonitor):
                     resolved.append(cleaned)
                     continue
 
-                try:
-                    async with session.get(cleaned, timeout=10, allow_redirects=True, headers=self._build_request_headers()) as response:
-                        if response.status != 200:
-                            continue
-
-                        content_type = (response.headers.get('content-type') or '').lower()
-                        final_url = str(response.url)
-
-                        if content_type.startswith('image/'):
-                            resolved.append(final_url)
-                            continue
-
-                        if 'text/html' in content_type:
-                            html = await response.text()
-                            soup = BeautifulSoup(html, 'html.parser')
-                            og_image = soup.find('meta', attrs={'property': 'og:image'})
-                            if og_image and og_image.get('content'):
-                                og_image_url = og_image['content'].strip()
-                                og_parsed = urlparse(og_image_url)
-                                og_path = (og_parsed.path or '').lower()
-                                if og_parsed.scheme in ("http", "https") and not og_path.endswith(self.DISALLOWED_IMAGE_EXTENSIONS):
-                                    resolved.append(og_image_url)
-                                else:
-                                    logger.debug("略過 og:image 候選 URL: %s", og_image_url)
-                except Exception:
+                # 網址是發文者寫的：走 safe_fetch，每一跳都檢查、只連公開網路；og:image 在網頁開頭，只讀前一段
+                got = await fetch(session, cleaned, max_bytes=_PAGE_PEEK_BYTES, timeout=10,
+                                  headers=self._build_request_headers(), truncate=True)
+                if got.data is None:
+                    logger.debug("PTT 圖片候選 URL 抓不到（%s）: %s", got.reason, cleaned)
                     continue
+
+                if got.content_type.startswith('image/'):
+                    resolved.append(got.final_url)
+                    continue
+
+                if 'text/html' in got.content_type:
+                    soup = BeautifulSoup(got.data.decode('utf-8', errors='replace'), 'html.parser')
+                    og_image = soup.find('meta', attrs={'property': 'og:image'})
+                    if og_image and og_image.get('content'):
+                        og_image_url = og_image['content'].strip()
+                        try:
+                            og_parsed = urlparse(og_image_url)
+                        except ValueError:      # 對方網頁寫的網址壞掉：略過這張
+                            logger.debug("略過格式不對的 og:image: %s", og_image_url)
+                            continue
+                        og_path = (og_parsed.path or '').lower()
+                        if og_parsed.scheme in ("http", "https") and not og_path.endswith(self.DISALLOWED_IMAGE_EXTENSIONS):
+                            resolved.append(og_image_url)
+                        else:
+                            logger.debug("略過 og:image 候選 URL: %s", og_image_url)
 
         deduped: List[str] = []
         dedupe_seen: set[str] = set()
@@ -237,7 +245,7 @@ class PTTMonitor(BaseContentMonitor):
                     post.get('board'),
                     post.get('article_id'),
                 )
-                async with aiohttp.ClientSession() as session:
+                async with public_only_session() as session:
                     for index, image_url in enumerate(image_urls, start=1):
                         download_result = await self._download_image_as_file(image_url, session, max_retries=2)
                         if not download_result:

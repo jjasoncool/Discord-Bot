@@ -20,6 +20,7 @@ import aiohttp
 import discord
 
 from services.relay.base_monitor import BaseContentMonitor, content_send_lock
+from utils.safe_fetch import public_only_session
 from utils.discord_content import post_to_channel
 
 logger = logging.getLogger(__name__)
@@ -129,7 +130,7 @@ class ItArticleMonitor(BaseContentMonitor):
         image_blobs: List[Tuple[bytes, str]] = []
         images = item.get("images") or []
         if images:
-            async with aiohttp.ClientSession() as session:
+            async with public_only_session() as session:
                 for idx, img_url in enumerate(images, start=1):
                     result = await self._download_image_as_file(img_url, session, max_retries=2)
                     if not result:
@@ -301,7 +302,7 @@ class ItArticleMonitor(BaseContentMonitor):
 
     async def _first_image_file(self, item: Dict) -> Optional[discord.File]:
         img_url = item["images"][0]
-        async with aiohttp.ClientSession() as session:
+        async with public_only_session() as session:
             result = await self._download_image_as_file(img_url, session, max_retries=2)
         if not result:
             logger.warning("IT 文章補內文時圖片下載失敗，只更新文字: %s", img_url)

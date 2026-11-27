@@ -32,14 +32,15 @@ from urllib.parse import urlparse, urlunparse
 
 from utils.discord_content import post_to_channel, upload_limit
 from .base_monitor import BaseContentMonitor, content_send_lock
+from utils.safe_fetch import fetch, public_only_session
 
 logger = logging.getLogger(__name__)
 
 #: 請爬蟲重開一篇的總時限（秒）：可能要先排隊等每小時那一輪（最多 4 分鐘），再開頁、翻照片
 _REFRESH_TIMEOUT_SECONDS = 480
-#: 影片下載的時限：總時限，以及多久沒收到資料就放棄
-_VIDEO_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=180, sock_read=30)
-_VIDEO_CHUNK_BYTES = 1024 * 1024
+#: 影片下載的時限（秒）：總時限，以及多久沒收到資料就放棄
+_VIDEO_TIMEOUT_SECONDS = 180
+_VIDEO_READ_TIMEOUT_SECONDS = 30
 #: 一篇最多傳幾支影片，其餘給連結
 _MAX_VIDEOS = 3
 #: 送到 Discord 可能碰到的錯誤：Discord 回錯誤，或連線中斷、逾時（這些 discord.py 不會包成 HTTPException）
@@ -234,32 +235,20 @@ class FBMonitor(BaseContentMonitor):
     # ── 發送 ──
 
     @staticmethod
-    async def _download_video(url: str, session: aiohttp.ClientSession, limit: int) -> Optional[io.BytesIO]:
-        """下載影片到記憶體；失敗或超過 limit 回 None。邊收邊算，超過就中止，不必整支讀完才知道。"""
-        try:
-            async with session.get(url, timeout=_VIDEO_DOWNLOAD_TIMEOUT) as response:
-                if response.status != 200:
-                    logger.warning("影片下載失敗，狀態碼 %s", response.status)
-                    return None
-                if (response.content_length or 0) > limit:
-                    logger.info("影片 %s bytes，超過上傳上限 %s", response.content_length, limit)
-                    return None
-                data = io.BytesIO()
-                async for chunk in response.content.iter_chunked(_VIDEO_CHUNK_BYTES):
-                    data.write(chunk)
-                    if data.tell() > limit:
-                        logger.info("影片超過上傳上限 %s，中止下載", limit)
-                        return None
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            logger.warning("影片下載失敗：%s", exc)
+    async def _download_video(url: str, session, limit: int) -> Optional[io.BytesIO]:
+        """下載影片到記憶體；失敗或超過 limit 回 None。網址出自爬到的貼文，走 `utils.safe_fetch.fetch`
+        （`session` 用 `public_only_session()` 開的）：每一跳都檢查、只連公開網路；邊收邊算，超過就中止，不必整支讀完才知道。"""
+        got = await fetch(session, url, max_bytes=limit, timeout=_VIDEO_TIMEOUT_SECONDS,
+                          read_timeout=_VIDEO_READ_TIMEOUT_SECONDS)
+        if got.data is None:
+            (logger.info if got.kind == "too_big" else logger.warning)("影片下載失敗（%s），上傳上限 %s", got.reason, limit)
             return None
-        data.seek(0)
-        return data
+        return io.BytesIO(got.data)
 
     async def _upload_video(self, target, reply: Dict, video: Dict) -> bool:
         """傳一支影片：高畫質超過上限或被 Discord 退回就改標準畫質。回傳有沒有傳上去。"""
         limit = upload_limit(target)
-        async with aiohttp.ClientSession() as session:
+        async with public_only_session() as session:
             for url in (video.get("hd_url"), video.get("sd_url")):
                 if not url:
                     continue
@@ -305,7 +294,7 @@ class FBMonitor(BaseContentMonitor):
         for i, chunk in enumerate(image_chunks):
             logger.info(f"[FB_FLOW] 準備發送第 {i+1} 批其餘圖片，共 {len(chunk)} 張")
             files = []
-            async with aiohttp.ClientSession() as session:
+            async with public_only_session() as session:
                 for j, image_url in enumerate(chunk):
                     original_index = sum(len(c) for c in image_chunks[:i]) + j + 2
                     logger.info(f"[FB_FLOW] 開始下載第 {original_index} 張圖片: {image_url}")
@@ -360,7 +349,7 @@ class FBMonitor(BaseContentMonitor):
             missing_images = 0
             if images:
                 first_image_url = images[0]
-                async with aiohttp.ClientSession() as session:
+                async with public_only_session() as session:
                     logger.info(f"[FB_FLOW] 開始下載第 1 張圖片（主圖）: {first_image_url}")
                     main_result = await self._download_image_as_file(first_image_url, session, max_retries=2)
                     if main_result:

@@ -19,6 +19,7 @@ from utils.logger_config import get_article_monitor_logger
 from services.state_db import StateDB, get_shared_state_db
 from sys_settings.paths import SETTINGS_DIR
 from utils import hot_files
+from utils.safe_fetch import fetch
 
 logger = get_article_monitor_logger()
 
@@ -47,6 +48,17 @@ def content_send_lock(content_type: str, content_id) -> asyncio.Lock:
 
 #: 爬蟲容器的 API；各 monitor 與機器人狀態面板都從這裡拿
 SCRAPER_API_URL = "http://scraper:8000"
+
+#: 轉發的圖最大多少（Discord 一般伺服器的上傳上限）
+DISCORD_IMAGE_MAX_BYTES = 25 * 1024 * 1024
+#: Content-Type 裡認得的圖片格式 → 副檔名；都不是就當 .jpg
+_IMAGE_EXTS = (("png", ".png"), ("gif", ".gif"), ("webp", ".webp"), ("bmp", ".bmp"))
+
+
+def image_ext(content_type: str) -> str:
+    """從 Content-Type 推副檔名（Discord 照副檔名決定怎麼顯示附件）。"""
+    content_type = (content_type or "").lower()
+    return next((ext for key, ext in _IMAGE_EXTS if key in content_type), ".jpg")
 
 
 class BaseContentMonitor:
@@ -175,81 +187,30 @@ class BaseContentMonitor:
         retry_delay: float = 1.0,
     ) -> Optional[tuple]:
         """
-        下載圖片並返回 BytesIO 物件和檔案副檔名。
+        下載圖片並返回 (BytesIO 物件, 副檔名)；抓不到回 None。
 
-        Returns:
-            (BytesIO 物件, 副檔名) 或 None（如果下載失敗）
+        網址出自文章內文（外人寫的），走 `utils.safe_fetch.fetch`：每一跳都檢查、只連公開網路、邊讀邊算大小，
+        超過 Discord 的上傳上限就不抓。`session` 要用 `public_only_session()` 開的。
+        暫時的失敗（429、5xx、逾時、連線斷掉）等一下再試，最多 `max_retries` 次；對方說沒有或不給的不再試。
         """
         request_headers = self._build_request_headers()
 
         for attempt in range(max_retries + 1):
-            try:
-                logger.info("🔄 開始下載圖片 (attempt=%s/%s): %s", attempt + 1, max_retries + 1, image_url)
-                async with session.get(image_url, timeout=10, headers=request_headers) as response:
-                    logger.info("📡 HTTP 回應狀態: %s for %s", response.status, image_url)
-
-                    # 可重試的狀態碼
-                    if response.status in {429, 500, 502, 503, 504}:
-                        if attempt < max_retries:
-                            wait_seconds = retry_delay * (attempt + 1)
-                            logger.warning(
-                                "⚠️ 圖片下載暫時失敗 (status=%s)，%.1fs 後重試: %s",
-                                response.status, wait_seconds, image_url,
-                            )
-                            await asyncio.sleep(wait_seconds)
-                            continue
-                        logger.warning("❌ 圖片下載重試耗盡 (status=%s): %s", response.status, image_url)
-                        return None
-
-                    if response.status != 200:
-                        logger.warning("❌ 下載圖片失敗，狀態碼 %s: %s", response.status, image_url)
-                        return None
-
-                    content = await response.read()
-
-                    # 檢查內容大小（Discord 限制 25MB）
-                    if len(content) > 25 * 1024 * 1024:
-                        logger.warning("⚠️ 圖片過大，超過 Discord 上限，跳過: %s (%s bytes)", image_url, len(content))
-                        return None
-
-                    # 從 Content-Type 推斷副檔名
-                    content_type = response.headers.get('content-type', '').lower()
-                    ext = '.jpg'  # 預設
-                    if 'png' in content_type:
-                        ext = '.png'
-                    elif 'gif' in content_type:
-                        ext = '.gif'
-                    elif 'webp' in content_type:
-                        ext = '.webp'
-                    elif 'bmp' in content_type:
-                        ext = '.bmp'
-                    elif 'jpeg' in content_type or 'jpg' in content_type:
-                        ext = '.jpg'
-
-                    image_data = io.BytesIO(content)
-                    image_data.seek(0)
-                    logger.info(
-                        "✅ 成功下載圖片: %s (%s bytes), Content-Type: %s, 推斷副檔名: %s",
-                        image_url, len(content), content_type, ext,
-                    )
-                    return (image_data, ext)
-
-            except asyncio.TimeoutError:
-                if attempt < max_retries:
-                    wait_seconds = retry_delay * (attempt + 1)
-                    logger.warning("下載圖片逾時，%.1fs 後重試: %s", wait_seconds, image_url)
-                    await asyncio.sleep(wait_seconds)
-                    continue
-                logger.warning("下載圖片逾時（重試耗盡）: %s", image_url)
+            logger.info("🔄 開始下載圖片 (attempt=%s/%s): %s", attempt + 1, max_retries + 1, image_url)
+            got = await fetch(session, image_url, max_bytes=DISCORD_IMAGE_MAX_BYTES, timeout=10, headers=request_headers)
+            if got.data is not None:
+                ext = image_ext(got.content_type)
+                logger.info(
+                    "✅ 成功下載圖片: %s (%s bytes), Content-Type: %s, 推斷副檔名: %s",
+                    image_url, len(got.data), got.content_type, ext,
+                )
+                return (io.BytesIO(got.data), ext)
+            if got.kind != "retry" or attempt >= max_retries:
+                logger.warning("❌ 下載圖片失敗（%s）: %s", got.reason, image_url)
                 return None
-            except Exception as e:
-                if attempt < max_retries:
-                    wait_seconds = retry_delay * (attempt + 1)
-                    logger.warning("下載圖片發生錯誤，%.1fs 後重試: %s, err=%s", wait_seconds, image_url, e)
-                    await asyncio.sleep(wait_seconds)
-                    continue
-                logger.error("下載圖片時發生錯誤（重試耗盡） %s: %s", image_url, e)
-                return None
+            wait_seconds = retry_delay * (attempt + 1)
+            logger.warning("⚠️ 圖片下載暫時失敗（%s），%.1fs 後重試: %s", got.reason, wait_seconds, image_url)
+            await asyncio.sleep(wait_seconds)
 
         return None
 

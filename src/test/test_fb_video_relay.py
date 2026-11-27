@@ -431,6 +431,7 @@ class FakeResponse:
         self.status = status
         self.content_length = content_length
         self.content = FakeContent(list(chunks), seen if seen is not None else [])
+        self.headers = {}
 
     async def __aenter__(self):
         return self
@@ -485,10 +486,18 @@ class DownloadVideoTest(unittest.IsolatedAsyncioTestCase):
     async def test_timeout(self):
         self.assertIsNone(await self.download(FakeSession(error=TimeoutError())))
 
-    async def test_uses_video_timeout(self):
+    async def test_uses_video_timeout_and_checks_every_hop(self):
         session = FakeSession(FakeResponse(chunks=[b"x"]))
         await self.download(session)
-        self.assertEqual(session.kwargs["timeout"], module._VIDEO_DOWNLOAD_TIMEOUT)
+        timeout = session.kwargs["timeout"]
+        self.assertLessEqual(timeout.total, module._VIDEO_TIMEOUT_SECONDS)
+        self.assertEqual(timeout.sock_read, module._VIDEO_READ_TIMEOUT_SECONDS)   # 卡住的連線不用等到總時限
+        self.assertFalse(session.kwargs["allow_redirects"])                     # 轉址由 safe_fetch 每一跳檢查
+
+    async def test_internal_address_is_never_connected(self):
+        session = FakeSession(FakeResponse(chunks=[b"x"]))
+        self.assertIsNone(await FBMonitor._download_video("http://10.0.0.5/v.mp4", session, 10))
+        self.assertIsNone(session.kwargs)
 
 
 class RefreshMediaTest(unittest.IsolatedAsyncioTestCase):
