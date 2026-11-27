@@ -1,7 +1,8 @@
 """夜間資料庫的存取（`llm/storage/knowledge_store.py`）：程式這一層的檢查。
 
 守的底線：
-  - 不認得的來源、狀態不寫；本地補寫的草稿不能直接可信；執行紀錄只收認得的欄位
+  - 不認得的來源、狀態、種類、模式不寫；本地補寫的草稿不能直接可信，也不能升；夜間的詞義不能直接寫成可信
+    （先寫待確認、寫佐證，再照升級那條改，升級時間才記得上）；執行紀錄只收認得的欄位，做完一批只記進度
   - 候選：不認得的來源不寫；空的詞略過；詞的小寫存進 term_key（同一個詞不同大小寫歸在一起）、引文與查詢字截短、
     查到的結果存成 JSON；回新寫進幾筆（重複的由資料庫略過）
   - 資料庫的例外換成 KnowledgeStoreError；表在第一次用到時才建（一次）
@@ -71,7 +72,45 @@ class KnowledgeStoreTests(unittest.TestCase):
             self.store.finish_run(1, bogus=1)
         with self.assertRaises(ValueError):
             self.store.finish_run(1, status="half")
+        with self.assertRaises(ValueError):
+            self.store.progress_run(1, finished_at="now")
+        with self.assertRaises(ValueError):
+            self.store.upsert_term("詞", kind="secret")
+        with self.assertRaises(ValueError):
+            self.store.add_sense(ks.Sense(term_id=1, category="meme", status="trusted"))
+        with self.assertRaises(ValueError):
+            self.store.set_sense_status(1, "trusted", actor="local")
+        with self.assertRaises(ValueError):
+            self.store.write_sense(ks.Sense(term_id=1, category="meme", source="local"), [], promote=True)
+        with self.assertRaises(ValueError):
+            self.store.write_sense(ks.Sense(term_id=1, category="meme", status="trusted"), [], promote=False)
+        for kind, mode in (("noon", "on"), ("evening", "off"), ("evening", "maybe")):
+            with self.assertRaises(ValueError):
+                self.store.start_run(kind, mode=mode)
+        with self.assertRaises(ValueError):
+            self.store.candidate_keys(since=ks.date(2026, 11, 1), mode="off", limit=5)
         self.assertEqual([], self.db.statements, "擋下的都沒有碰資料庫")
+
+    def test_only_the_owner_writes_trusted_directly_and_the_night_promotes_through_the_status_update(self):
+        self.assertEqual(7, self.store.add_sense(ks.Sense(term_id=1, category="meme", status="trusted", source="manual")))
+        self.db.statements.clear()
+        self.db.params = []
+        self.store.write_sense(ks.Sense(term_id=1, category="meme"), [ks.Evidence(sense_id=0, quote="引文", url="https://a.example")],
+                               promote=True)
+        self.assertEqual([ks._SQL_ADD_SENSE, ks._SQL_ADD_EVIDENCE, ks._SQL_SENSE_STATUS], self.db.statements,
+                         "先寫待確認、寫佐證，再照升級那條改（升級時間才記得上）")
+        self.assertEqual(("trusted", "trusted", "trusted", 7, "nightly"), self.db.params[-1])
+        self.assertEqual(7, self.db.params[1][0], "佐證接在剛寫的詞義上")
+
+    def test_run_progress_and_finish(self):
+        self.store.progress_run(3, checked=4, detail={"terms": ["何意味"]})
+        self.store.finish_run(3, usd=0.2)
+        progress, finish = self.db.statements[-2:]
+        self.assertNotIn("finished_at", progress, "做完一批只記進度")
+        self.assertIn("detail = %s::jsonb", progress)
+        self.assertIn('"何意味"', self.db.params[-2][1], "detail 存成 JSON，中文不跳脫")
+        self.assertIn("finished_at = now()", finish)
+        self.assertEqual(("done", 0.2, 3), self.db.params[-1], "沒給狀態就是做完")
 
     def test_tables_are_created_once_and_ids_come_back(self):
         self.assertEqual(7, self.store.upsert_term("詞"))
@@ -99,12 +138,12 @@ class KnowledgeStoreTests(unittest.TestCase):
     def test_database_errors_become_store_errors(self):
         self.db.fail = True
         with self.assertRaises(ks.KnowledgeStoreError) as ctx:
-            self.store.candidate_terms()
+            self.store.last_runs()
         self.assertEqual("OperationalError: could not connect", str(ctx.exception))
 
     def test_without_a_fake_db_the_real_tables_are_never_touched(self):
         with self.assertRaises(RuntimeError):
-            ks.KnowledgeStore().candidate_terms()
+            ks.KnowledgeStore().last_runs()
 
 
 if __name__ == "__main__":

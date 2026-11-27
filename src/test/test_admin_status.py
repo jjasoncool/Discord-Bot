@@ -753,7 +753,7 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
                   written=0, usd=0.0, note=""), "watch", "可能中途停掉了"),
         ]
         for last, level, word in cases:
-            store.last_run = lambda last=last: last
+            store.last_runs = lambda last=last: {last["kind"]: last} if last else {}
             with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
                 result = await admin_status.knowledge_retest(None, "")
             self.assertEqual(admin_status._LAST_PROBE["knowledge"][1].level, level, word)
@@ -763,8 +763,26 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("候選 0、查證 0、寫入 0、$0.00（Hermes 不通）", (await self._retest_with(store, cases[2][0])).text)
         self.assertIn("候選 12、查證 8、寫入 3、$0.42", (await self._retest_with(store, cases[1][0])).text)
 
+    async def test_retest_lists_both_rounds_so_a_morning_run_does_not_hide_an_evening_failure(self):
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        from sys_settings.time_settings import APP_TZ
+
+        now = datetime.now(APP_TZ)
+        runs = {"evening": dict(kind="evening", mode="dry_run", status="failed", started_at=now - timedelta(hours=8),
+                                candidates=5, checked=0, written=0, usd=0.1, note="Hermes 不通"),
+                "morning": dict(kind="morning", mode="dry_run", status="done", started_at=now - timedelta(hours=1),
+                                candidates=20, checked=12, written=0, usd=0.3, note="")}
+        store = SimpleNamespace(sense_counts=lambda: {}, last_runs=lambda: runs)
+        with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
+            result = await admin_status.knowledge_retest(None, "")
+        self.assertFalse(result.ok, "晚上那輪失敗：早上做完也照樣紅")
+        self.assertIn("晚上", result.text)
+        self.assertIn("早上", result.text)
+        self.assertIn("照跑不寫、失敗", result.text)
+
     async def _retest_with(self, store, last):
-        store.last_run = lambda: last
+        store.last_runs = lambda: {last["kind"]: last} if last else {}
         with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
             return await admin_status.knowledge_retest(None, "")
 
@@ -772,7 +790,7 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
         def broken():
             raise admin_status.KnowledgeStoreError("連不上")
 
-        store = SimpleNamespace(last_run=broken, sense_counts=lambda: {})
+        store = SimpleNamespace(last_runs=broken, sense_counts=lambda: {})
         with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
             result = await admin_status.knowledge_retest(None, "")
         self.assertFalse(result.ok)

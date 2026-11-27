@@ -606,22 +606,27 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
         return RetestResult(True, status.text)
     store = KnowledgeStore()
     try:
-        last = await asyncio.to_thread(store.last_run)
+        latest = await asyncio.to_thread(store.last_runs)
         counts = await asyncio.to_thread(store.sense_counts)
     except KnowledgeStoreError as exc:
         status = _remember("knowledge", Status("alert", f"夜間資料庫讀不到：{exc}"[:300]))
         return RetestResult(False, status.text)
     tally = "、".join(f"{word} {counts.get(key_, 0)}" for key_, word in _SENSE_WORD)
-    if last is None:
-        level, run = "ok", "還沒跑過"
-    else:
+    levels, runs = [], []
+    for kind in ("evening", "morning"):          # 早上、晚上各看最近一輪：早上那輪不蓋掉晚上的失敗
+        last = latest.get(kind)
+        if last is None:
+            continue
         started = last["started_at"].astimezone(APP_TZ)
         stuck = last["status"] == "running" and (datetime.now(APP_TZ) - started).total_seconds() > _RUN_STUCK_S
-        level = "alert" if last["status"] == "failed" else "watch" if stuck else "ok"
+        levels.append("alert" if last["status"] == "failed" else "watch" if stuck else "ok")
         word = "跑中太久，可能中途停掉了" if stuck else _RUN_WORD.get(last["status"], last["status"])
-        run = (f"{_RUN_KIND.get(last['kind'], last['kind'])} {started:%m/%d %H:%M} {word}："
-               f"候選 {last['candidates']}、查證 {last['checked']}、寫入 {last['written']}、${last['usd']:.2f}"
-               + (f"（{last['note']}）" if last["note"] else ""))
+        mode = "照跑不寫、" if last.get("mode") == "dry_run" else ""
+        runs.append(f"{_RUN_KIND.get(kind, kind)} {started:%m/%d %H:%M} {mode}{word}："
+                    f"候選 {last['candidates']}、查證 {last['checked']}、寫入 {last['written']}、${last['usd']:.2f}"
+                    + (f"（{last['note']}）" if last["note"] else ""))
+    level = "alert" if "alert" in levels else "watch" if "watch" in levels else "ok"
+    run = "；".join(runs) if runs else "還沒跑過"
     status = _remember("knowledge", Status(level, f"上一輪 {run}；詞義 {tally}"[:500]))
     return RetestResult(level != "alert", status.text)
 

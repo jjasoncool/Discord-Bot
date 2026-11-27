@@ -2,9 +2,10 @@
 不建分區、不碰正式表，跑完撤回。做法：模組裡每一條 SQL 的 `knowledge.` 換成 `pg_temp.`、建表換成建暫存表、不建分區；
 換完還有一條寫著 `knowledge.` 就停。
 
-看：手寫的詞與詞義夜間改不動、群主自己改得動；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；發布清單只有可信的
-詞義、連同別名；候選只列還沒有可信（或被退回）詞義的詞；事件照日期撈；人物別名合併；執行紀錄；白天收的候選
-（同一個來源、同一則訊息、同一個詞只記一次，沒有訊息的也一樣）。
+看：手寫的詞與詞義夜間改不動、群主自己改得動；詞不分大小寫；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；
+發布清單只有可信的詞義、連同別名；夜間寫詞義（佐證接上、升級記時間）；事件照日期撈；人物別名合併；執行紀錄（模式、進度、
+早晚各自最近一輪、重啟時跑中的改失敗）；白天收的候選（同一個來源、同一則訊息、同一個詞只記一次，沒有訊息的也一樣）；
+晚上的候選（照人數排、排除有結論的與手寫的、同一種模式查過的不再出現、有新紀錄再上來）。
 
 執行（容器內）：
     docker exec -w /app discord-bot python -m test.integration.it_knowledge_sql
@@ -58,7 +59,7 @@ def main() -> int:
             stack.enter_context(mock.patch.object(ks.KnowledgeStore, "DDL", ks._DDL))
             stack.enter_context(mock.patch.object(ks.KnowledgeStore, "SCHEMA", None))   # 不建分區
             store = ks.KnowledgeStore(db=SameConn())
-            store.candidate_terms()          # 建表
+            store.last_runs()          # 建表
             with real.cursor() as cur:
                 cur.execute("SELECT to_regclass('pg_temp.terms') IS NOT NULL, to_regclass('pg_temp.runs') IS NOT NULL,"
                             " (SELECT relpersistence FROM pg_class WHERE oid = to_regclass('pg_temp.senses'))")
@@ -70,6 +71,14 @@ def main() -> int:
             store.add_alias(meme, "何意味？", kind="typo")
             store.add_alias(meme, "何意味？", kind="typo")
             check("照別名找得到詞", store.find_term("何意味？").id == meme)
+            mygo = store.upsert_term("MyGO")
+            check("大小寫不同算同一個詞", store.upsert_term("mygo") == mygo and store.find_term("MYGO").id == mygo)
+            try:
+                with real, real.cursor() as cur:
+                    cur.execute("INSERT INTO pg_temp.terms (term) VALUES ('MYGO')")
+                check("小寫的唯一索引擋得住", False)
+            except Exception:
+                check("小寫的唯一索引擋得住", True)
             manual = store.upsert_term("老黃", kind="public", source="manual")
             check("手寫的詞夜間改不動、照樣回 id", store.upsert_term("老黃", kind="group") == manual
                   and store.find_term("老黃").kind == "public" and store.find_term("老黃").source == "manual")
@@ -81,17 +90,14 @@ def main() -> int:
                                              first_seen=today - timedelta(days=3), author="claude-sonnet-5-5"))
             store.add_evidence(ks.Evidence(sense_id=sense, quote="引文", url="https://a.example", verified=True))
             store.add_evidence(ks.Evidence(sense_id=sense, quote="訊息", message_id=123456789012345678, verified=True))
-            check("候選列出還沒有可信詞義的詞", {t.term for t in store.candidate_terms()} == {"何意味", "老黃"})
             check("升成可信", store.set_sense_status(sense, "trusted"))
             published = store.trusted_published()
             check("發布清單：可信的詞義連同別名", len(published) == 1 and published[0].term == "何意味"
                   and published[0].aliases == ("何意味？",) and published[0].full_match
                   and published[0].first_seen == today - timedelta(days=3))
-            check("有可信詞義的不再是候選", {t.term for t in store.candidate_terms()} == {"老黃"})
             check("本週新升的", [row["sense_id"] for row in store.promoted_since(datetime.now(APP_TZ) - timedelta(days=7))]
                   == [sense])
             check("退回只改狀態", store.set_sense_status(sense, "reverted", actor="manual") and store.trusted_published() == [])
-            check("被退回的也不再當候選（群主不要的不重查）", {t.term for t in store.candidate_terms()} == {"老黃"})
             with real.cursor() as cur:
                 cur.execute("SELECT count(*) FROM pg_temp.senses")
                 check("列還在", cur.fetchone()[0] == 1)
@@ -105,6 +111,13 @@ def main() -> int:
                 check("本地草稿不能直接可信", False)
             except ValueError:
                 check("本地草稿不能直接可信", True)
+            written = store.write_sense(ks.Sense(term_id=mygo, category="anime", meaning="樂團"),
+                                        [ks.Evidence(sense_id=0, quote="引文", url="https://m.example", verified=True)],
+                                        promote=True)
+            with real.cursor() as cur:
+                cur.execute("SELECT s.status, s.promoted_at IS NOT NULL, count(e.id) FROM pg_temp.senses s"
+                            " LEFT JOIN pg_temp.evidence e ON e.sense_id = s.id WHERE s.id = %s GROUP BY s.id", (written,))
+                check("夜間寫詞義：佐證接上、升可信、升級時間記上", cur.fetchone() == ("trusted", True, 1))
 
             jensen = store.upsert_entity("黃仁勳", ("老黃",))
             check("人物別名合併", store.upsert_entity("黃仁勳", ("Jensen",)) == jensen)
@@ -122,15 +135,22 @@ def main() -> int:
             check("這個人最近的事件", [e.title for e in store.events_for_entities([jensen])] == ["輝達財報"]
                   and store.events_for_entities([]) == [] and store.events_for_entities([999]) == [])
 
-            run = store.start_run("evening")
-            store.finish_run(run, candidates=12, checked=8, written=3, model="claude-sonnet-5-5", usd=0.42)
+            dry = store.start_run("evening", mode="dry_run")
+            store.progress_run(dry, checked=2, detail={"terms": ["何意味"]})
+            store.finish_run(dry, candidates=12, checked=8, written=0, model="claude-sonnet-5-5", usd=0.42)
             with real.cursor() as cur:
-                cur.execute("SELECT status, candidates, written, usd, finished_at IS NOT NULL FROM pg_temp.runs"
-                            " WHERE id = %s", (run,))
-                check("執行紀錄", cur.fetchone() == ("done", 12, 3, 0.42, True))
-            last = store.last_run()
-            check("最近一輪", last["kind"] == "evening" and last["written"] == 3 and last["finished_at"] is not None)
-            check("各狀態的詞義數", store.sense_counts() == {"reverted": 1, "retired": 1})
+                cur.execute("SELECT status, mode, candidates, usd, finished_at IS NOT NULL, detail->'terms'->>0"
+                            " FROM pg_temp.runs WHERE id = %s", (dry,))
+                check("執行紀錄（模式、進度的細節）", cur.fetchone() == ("done", "dry_run", 12, 0.42, True, "何意味"))
+            morning = store.start_run("morning", mode="on")
+            latest = store.last_runs()
+            check("早上、晚上各自最近一輪", latest["evening"]["id"] == dry and latest["morning"]["id"] == morning
+                  and latest["morning"]["status"] == "running")
+            check("這段時間的幾輪", [r["id"] for r in store.runs_since(datetime.now(APP_TZ) - timedelta(hours=1))] == [dry, morning]
+                  and [r["id"] for r in store.runs_since(datetime.now(APP_TZ) - timedelta(hours=1), kinds=("morning",))] == [morning])
+            check("重啟時跑中的改成失敗", store.fail_stale_runs("bot 重啟") == [morning]
+                  and store.last_runs()["morning"]["status"] == "failed" and store.last_runs()["morning"]["note"] == "bot 重啟")
+            check("各狀態的詞義數", store.sense_counts() == {"reverted": 1, "retired": 1, "trusted": 1})
 
             day = date(2026, 11, 27)
             asked = ks.Sighting(term="MyGO", origin="asked", seen_on=day, guild_id=1, channel_id=2, message_id=3, author_id=4,
@@ -145,6 +165,30 @@ def main() -> int:
             with real.cursor() as cur:
                 cur.execute("SELECT term_key, results->0->>'title', author_id FROM pg_temp.sightings WHERE origin = 'asked'")
                 check("小寫的鍵、結果存成 JSON、id 存整數", cur.fetchone() == ("mygo", "標題", 4))
+
+            store.add_sightings([ks.Sighting(term="新詞", origin="asked", seen_on=day, message_id=20, author_id=5),
+                                 ks.Sighting(term="新詞", origin="lookup", seen_on=day, message_id=21, author_id=6, query="新詞 意思"),
+                                 ks.Sighting(term="新詞", origin="asked", seen_on=day, message_id=22, author_id=7),
+                                 ks.Sighting(term="何意味", origin="asked", seen_on=day, message_id=30, author_id=5),
+                                 ks.Sighting(term="老黃", origin="asked", seen_on=day, message_id=31, author_id=5),
+                                 ks.Sighting(term="舊梗", origin="asked", seen_on=day - timedelta(days=40), message_id=32, author_id=5)])
+            since = day - timedelta(days=14)
+            found = store.candidate_keys(since=since, mode="dry_run", limit=10, samples=2)
+            check("候選照人數排、排除有可信或被退回詞義的（不分大小寫）與手寫的、太舊的不算",
+                  [c.term_key for c in found] == ["新詞", "群內梗"])
+            new_word = found[0]
+            check("人數、次數、寫法、來源、樣本", (new_word.people, new_word.times, new_word.spellings, new_word.origins)
+                  == (3, 3, ("新詞",), ("asked", "lookup")) and len(new_word.samples) == 2
+                  and new_word.samples[0].message_id == 22 and new_word.samples[1].query == "新詞 意思")
+            check2 = store.start_run("evening", mode="dry_run")
+            store.mark_checked(["新詞"], check2, up_to_id=new_word.last_id)
+            check("照跑不寫查過的，同一種模式不再出現",
+                  "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)])
+            check("開寫入之後還會再查一次",
+                  "新詞" in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
+            store.add_sightings([ks.Sighting(term="新詞", origin="asked", seen_on=day, message_id=23, author_id=8)])
+            check("有新的出現紀錄就再上來",
+                  "新詞" in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)])
     finally:
         real.rollback()
         real.close()
