@@ -47,6 +47,11 @@ services:
       - type: bind
         source: ./logs
         target: /logs
+      # Hermes 的設定目錄：bot 只寫 SOUL.md（Hermes 預設 profile 的身分，跟乾爹串同一份人設；路徑在 HERMES_SOUL_PATH，
+      # 只能指到 SOUL.md）。整個目錄掛進來是因為寫法是暫存檔換名，單掛一個檔換不了名
+      - type: bind
+        source: ./data/hermes
+        target: /hermes
       - *gpu-lock-mount
     env_file:
       - .env

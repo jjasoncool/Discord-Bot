@@ -1066,6 +1066,16 @@ def _find_guardrails_path_uses(path: Path) -> list[int]:
     return _find_guardrails_path_uses_in_tree(_parse(path))
 
 
+def _find_hermes_home_paths_in_tree(tree: ast.Module) -> list[int]:
+    """自己指到 Hermes 設定目錄（compose 掛在 bot 的 /hermes）的字串。那裡有 Hermes 的設定、金鑰與記憶，bot 只寫
+    SOUL.md，路徑只從 `HermesSettings.soul_path` 拿（那個欄位載入時檢查檔名）。"""
+    return sorted({lineno for lineno, text in _code_strings_in_tree(tree) if text == "/hermes" or text.startswith("/hermes/")})
+
+
+def _find_hermes_home_paths(path: Path) -> list[int]:
+    return _find_hermes_home_paths_in_tree(_parse(path))
+
+
 RULES = [
     Rule(
         name="anthropic 套件（Claude 的官方 SDK）",
@@ -1219,6 +1229,12 @@ RULES = [
         canonical="llm.prompt.prompt_builder.persona_system(identity=…, guardrails=…, rules=…, examples=…, model=…)",
         # 守則檔的檔名只寫在設定欄位的預設值
         allowed={"sys_settings/llm_settings.py"},
+    ),
+    Rule(
+        name="Hermes 的設定目錄（掛在 bot 的 /hermes）：bot 只能寫 SOUL.md，那裡另有 Hermes 的設定、金鑰與記憶",
+        finder=_find_hermes_home_paths,
+        canonical="sys_settings.hermes_settings.HermesSettings.soul_path ＋ services.hermes_jobs.write_soul",
+        allowed={"sys_settings/hermes_settings.py"},
     ),
     Rule(
         name="模組 logger 一律用 __name__（分類與去向寫在 settings/logging.json）",
@@ -1981,6 +1997,13 @@ class PromptCacheRuleTests(unittest.TestCase):
                'if _PROMPT_CACHE["key"] == key:\n    pass\n'
                '# _PROMPT_CACHE = {"text": None}\n')
         self.assertEqual([], self._hits(src))
+
+
+class HermesHomePathFinderTests(unittest.TestCase):
+    def test_paths_under_the_mount_are_caught_but_the_service_url_is_not(self):
+        src = ('a = "/hermes/config.yaml"\nb = "http://hermes:8642"\nc = f"/hermes/{name}"\nd = Path("/hermes")\n'
+               'e = "hermes-net"\n')
+        self.assertEqual([1, 3, 4], _find_hermes_home_paths_in_tree(ast.parse(src)))
 
 
 class JsonSlicingFinderTests(unittest.TestCase):

@@ -3,7 +3,8 @@
 架構定位：技術層（`llm/prompt`），只依賴基礎層（`utils.hot_files`、`sys_settings.paths`、`sys_settings.llm_settings` 的
   `is_claude_model`）。
   - 上層（誰呼叫）：`persona_system` 由各場合組自己的 system 時呼叫（/askai `commands.llm_commands`、插話
-    `llm.ambient.ambient_reply`、日記 `llm.ambient.ambient_diary`）；`build_prompt_bundle` 由
+    `llm.ambient.ambient_reply`、日記 `llm.ambient.ambient_diary`、乾爹串 `llm.sponsor.thread_chat`；Hermes 的身分檔
+    `services.hermes_jobs` 另用 `shared_model_notes`）；`build_prompt_bundle` 由
     `services.llm_service.LLMService.generate_reply` 呼叫（/askai、插話、日記、印象審核都走那裡）。
   - 下層（呼叫誰）：`utils.hot_files`（prompt 檔改了下一次就生效）。
 
@@ -12,7 +13,8 @@
     疊成一段文字；`model` 沒有預設值，一定要給。`local_layer=False` 連本地模型也不接只給本地的守則（乾爹串由本地接手時：
     那段尺度是群聊用的，一對一、不限年齡的串不帶）。
   - `asker_profile_block(...)`：可信的發問者資料（<asker_profile>），/askai 與乾爹串同一個寫法。
-  - `model_notes(model)`：這次用的模型的補丁；沒有就空字串。
+  - `model_notes(model)`：這次用的模型的補丁；沒有就空字串。`shared_model_notes(models)`：每一顆都接得上的補丁
+    （同一份文字給好幾顆模型用時）。
   - `LOCAL_GUARDRAILS_PATH`：只給本地模型的守則檔；`local_guardrails_text()` 讀它（送 Claude 前比對用）。
   - `build_prompt_bundle(...)`：system、聊天紀錄、人物卡、搜尋結果等組成送給模型的 messages 與可讀紀錄。
   - `today_label(now)`：交給 `today=` 的今天日期（「2026-11-24（星期二）」）；插話與 /askai 共用一種寫法。
@@ -47,7 +49,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Union
 
 from sys_settings.llm_settings import is_claude_model
 from sys_settings.paths import PROMPTS_DIR
@@ -121,9 +123,24 @@ def model_notes(model: Optional[str]) -> str:
     怎樣算對得上見 `_found_in_model_name`。補丁只寫那顆模型的壞習慣（例：會寫出簡體字），不寫人設。
     檔名以 `claude` 開頭的只在模型完全對得上 Claude 清單時接（`is_claude_model`）。
     """
+    return "\n\n".join(text for _file, text in _attached_notes(model))
+
+
+def shared_model_notes(models: Iterable[str]) -> str:
+    """同一份文字要給好幾顆模型用時（Hermes 的身分檔，每件工作的模型不同）的補丁：只接每一顆都接得上的檔，
+    順序同 `model_notes`。只對得上其中幾顆的細補丁不放：接到別顆身上比沒有補丁更難發現。沒給模型回空字串。"""
+    per_model = [_attached_notes(model) for model in models]
+    if not per_model:
+        return ""
+    common = set.intersection(*({file for file, _text in notes} for notes in per_model))
+    return "\n\n".join(text for file, text in per_model[0] if file in common)
+
+
+def _attached_notes(model: Optional[str]) -> list[tuple[str, str]]:
+    """這顆模型接上的補丁：（檔名, 內容），由粗到細。規則見 `model_notes`。"""
     given = (model or "").strip()
     if not given:
-        return ""
+        return []
     name = _normalized(given)
     claude = is_claude_model(given)
     candidates = MODEL_NOTES_DIR.glob("*.txt") if MODEL_NOTES_DIR.is_dir() else ()
@@ -133,7 +150,7 @@ def model_notes(model: Optional[str]) -> str:
     attached = [(path.name, text) for _at, _length, path in sorted(found)
                 if (text := hot_files.read_text(path, label="模型補丁"))]
     _log_attached(given, tuple(file for file, _text in attached))
-    return "\n\n".join(text for _file, text in attached)
+    return attached
 
 
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")

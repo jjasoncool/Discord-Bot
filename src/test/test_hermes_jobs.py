@@ -17,7 +17,11 @@
 import asyncio
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -27,10 +31,14 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from pydantic import ValidationError  # noqa: E402
+
+from llm.prompt import prompt_builder  # noqa: E402
 from services import hermes_jobs as hj  # noqa: E402
 from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
 from services.llm_proxy import RelayJob, RelayJobs  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
+from utils import hot_files  # noqa: E402
 
 JOB = "research-test-1"
 #: 照 Hermes 0.22.5 的算法算好的值（agent/prompt_cache_scope.py：sha256("api_server|<route>|<generation>")）
@@ -121,7 +129,8 @@ class HermesTestBase(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
 
         settings = HermesSettings(api_key="k" * 20, api_url=str(self.server.make_url("/")), job_poll_seconds=5,
-                                  job_stop_grace_seconds=30, job_settle_wait_seconds=2, job_max_poll_errors=3)
+                                  job_stop_grace_seconds=30, job_settle_wait_seconds=2, job_max_poll_errors=3,
+                                  soul_path="")
         self.runner = hj.HermesJobs(settings, jobs=self.jobs, sleep=sleep, clock=lambda: self.now[0])
 
     def spec(self, **kw):
@@ -717,6 +726,109 @@ class RelayJobsTests(unittest.TestCase):
         self.assertFalse(jobs.recently_finished("j1"))
         jobs.unregister("j2")
         self.assertEqual({}, jobs._recent, "舊的順手清掉")
+
+
+class SoulTests(HermesTestBase):
+    """Hermes 預設 profile 的身分檔：開預設 profile 的工作前對齊人設，內容有變才寫，寫不成工作照開。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.dir / "hermes").mkdir()
+        self.soul = self.dir / "hermes" / "SOUL.md"
+        self.backup = self.dir / "backup"
+        self.enterContext(mock.patch.dict(os.environ, {"RUNTIME_BACKUP_DIR": str(self.backup)}))
+        self.text = "【身分】\n\n【守則】"
+        self.enterContext(mock.patch.object(hj, "soul_text", lambda: self.text))
+        self.runner.settings = self.runner.settings.model_copy(update={"soul_path": str(self.soul)})
+        self.hermes.statuses = ["completed"]
+
+    async def test_a_default_profile_job_writes_the_soul_before_it_starts(self):
+        def during():
+            self.assertEqual(self.text, self.soul.read_text(encoding="utf-8"), "Hermes 開 session 時才讀，要在開 run 前寫好")
+
+        self.hermes.on_poll = during
+        result = await self.runner.run(self.spec())
+        self.assertEqual("completed", result.status)
+        self.assertEqual(self.text, self.soul.read_text(encoding="utf-8"))
+        self.assertFalse(hj.write_soul(str(self.soul)), "內容沒變不再寫")
+
+    async def test_the_old_soul_is_backed_up_before_it_is_replaced(self):
+        self.soul.write_text("圖書館員", encoding="utf-8")
+        self.assertTrue(hj.write_soul(str(self.soul)))
+        backups = list(self.backup.glob("SOUL_*.md"))
+        self.assertEqual(1, len(backups))
+        self.assertEqual("圖書館員", backups[0].read_text(encoding="utf-8"))
+        self.assertEqual(self.text, self.soul.read_text(encoding="utf-8"))
+
+    async def test_a_chat_job_leaves_the_soul_alone(self):
+        runner = hj.HermesJobs(self.runner.settings.model_copy(update={"chat_api_key": CHAT_KEY}), jobs=self.jobs,
+                               sleep=self.runner._sleep, clock=self.runner._clock)
+        result = await runner.run(self.spec(job_id="chat-1", profile="chat"))
+        self.assertEqual("completed", result.status)
+        self.assertFalse(self.soul.exists(), "對話的 profile 有自己的身分")
+
+    async def test_unreadable_persona_keeps_the_old_soul(self):
+        self.soul.write_text("圖書館員", encoding="utf-8")
+        self.text = ""
+        with self.assertLogs("services.hermes_jobs", "WARNING"):
+            self.assertFalse(hj.write_soul(str(self.soul)))
+        self.assertEqual("圖書館員", self.soul.read_text(encoding="utf-8"))
+
+    async def test_a_job_still_runs_when_the_soul_cannot_be_written(self):
+        self.runner.settings = self.runner.settings.model_copy(update={"soul_path": str(self.dir / "沒掛" / "SOUL.md")})
+        with self.assertLogs("services.hermes_jobs", "WARNING") as logs:
+            result = await self.runner.run(self.spec())
+        self.assertEqual("completed", result.status)
+        self.assertTrue(any("身分檔沒寫成" in line for line in logs.output), logs.output)
+
+    async def test_no_path_means_no_write(self):
+        self.runner.settings = self.runner.settings.model_copy(update={"soul_path": ""})
+        with mock.patch.object(hj, "write_soul") as write:
+            await self.runner.run(self.spec())
+        write.assert_not_called()
+
+
+class SoulTextTests(unittest.TestCase):
+    """身分檔的內容：乾爹串同一份身分與守則、不帶只給本地的守則、只接每顆 Claude 都接得上的補丁。"""
+
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(hot_files._cache.clear)
+
+    def _file(self, name, text):
+        path = self.dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_the_soul_is_the_sponsor_persona_without_local_guardrails_and_with_shared_notes(self):
+        askai = SimpleNamespace(identity_file_path=self._file("identity.txt", "【身分】"),
+                                guardrails_file_path=self._file("guardrails.txt", "【守則】"))
+        self._file("local.txt", "【只給本地的尺度】")
+        self._file("models/claude.txt", "【Claude 的差異】")
+        self._file("models/claude-opus.txt", "【只有 Opus】")
+        config = SimpleNamespace(claude=SimpleNamespace(models={"claude-sonnet-5-5": None, "claude-opus-5-5": None}))
+        claude = {"claude-sonnet-5-5", "claude-opus-5-5"}
+        with mock.patch.object(hj, "AskAICommandSettings", lambda: askai), \
+                mock.patch.object(hj, "load_llm_runtime_config", lambda path: config), \
+                mock.patch.object(prompt_builder, "LOCAL_GUARDRAILS_PATH", self.dir / "local.txt"), \
+                mock.patch.object(prompt_builder, "MODEL_NOTES_DIR", self.dir / "models"), \
+                mock.patch.object(prompt_builder, "is_claude_model", lambda model: model in claude):
+            self.assertEqual("【身分】\n\n【守則】\n\n【Claude 的差異】", hj.soul_text())
+
+    def test_the_real_persona_fits_in_what_hermes_reads(self):
+        # 超過 Hermes 會把中間砍掉（守則多半在中間）；人設長到這裡要先刪減或另議
+        text = hj.soul_text()
+        self.assertTrue(text, "讀得到正式的人設檔")
+        self.assertLessEqual(len(text), hj.SOUL_MAX_CHARS)
+
+    def test_the_path_can_only_point_at_soul_md(self):
+        # Hermes 的設定目錄整個掛進 bot：寫錯檔會蓋掉它的設定與金鑰
+        with self.assertRaises(ValidationError):
+            HermesSettings(soul_path="/hermes/config.yaml")
+        self.assertEqual("", HermesSettings(soul_path="").soul_path)
+        self.assertTrue(HermesSettings.model_fields["soul_path"].default.endswith("/SOUL.md"))
 
 
 if __name__ == "__main__":

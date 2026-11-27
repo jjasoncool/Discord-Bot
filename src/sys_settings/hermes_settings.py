@@ -13,8 +13,13 @@ provider 名稱、輪詢與收尾的時間。
   用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
   當成 OAuth、改寫請求。
 
+- `soul_path` 只能是 SOUL.md（載入時檢查）：Hermes 的設定目錄整個掛進 bot，寫錯檔會蓋掉它的設定。
+
 例外與決策：等鎖上限、本文大小、輸出長度上限是參數不是開關，所以放這裡而不是 `settings/switches.json`。
 """
+from pathlib import PurePosixPath
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -79,4 +84,16 @@ class HermesSettings(BaseSettings):
     chat_tools: tuple[str, ...] = ("mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
                                    "mcp__bot_chat__chat_search", "mcp__bot_images__read_images")
 
+    #: Hermes 預設 profile 的身分檔（compose 把 Hermes 的設定目錄掛在 bot 的 /hermes）。bot 在那個目錄只寫這一個檔：
+    #: 那裡也有 Hermes 的設定、金鑰與記憶。空字串＝不寫
+    soul_path: str = "/hermes/SOUL.md"
+
     model_config = SettingsConfigDict(env_prefix="HERMES_", extra="ignore", frozen=True)
+
+    @field_validator("soul_path")
+    @classmethod
+    def _only_soul(cls, value: str) -> str:
+        # 設錯路徑時寧可起不來：寫到別的檔會蓋掉 Hermes 的設定
+        if value and PurePosixPath(value).name != "SOUL.md":
+            raise ValueError("HERMES_SOUL_PATH 只能指到 SOUL.md")
+        return value

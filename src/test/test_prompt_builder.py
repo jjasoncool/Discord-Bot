@@ -48,7 +48,7 @@ from unittest import mock  # noqa: E402
 
 from llm.prompt import prompt_builder  # noqa: E402
 from llm.prompt.prompt_builder import (  # noqa: E402
-    asker_profile_block, build_prompt_bundle, model_notes, persona_system, today_label,
+    asker_profile_block, build_prompt_bundle, model_notes, persona_system, shared_model_notes, today_label,
 )
 from utils import hot_files  # noqa: E402
 
@@ -307,6 +307,17 @@ class PersonaSystemTests(unittest.TestCase):
         self.assertEqual("【Claude 的差異】\n\n【Claude x 系列】", model_notes("claude-x-1"))
         self.assertEqual("【qwen 的毛病】", model_notes("qwen-claude-x-1-distill"), "名稱帶 claude 的本地模型不接 claude 的補丁")
         self.assertEqual("", model_notes("claude-x-2"), "不在清單裡就不是 Claude")
+
+    def test_shared_notes_keep_only_the_files_every_model_gets(self):
+        # 同一份文字給好幾顆模型用（Hermes 的身分檔）：只對得上其中一顆的細補丁接到別顆身上比沒有更難發現
+        self._file("models/claude.txt", "【Claude 的差異】")
+        self._file("models/claude-x.txt", "【Claude x 系列】")
+        self._file("models/qwen.txt", "【qwen 的毛病】")
+        with mock.patch.object(prompt_builder, "is_claude_model", lambda model: model in ("claude-x-1", "claude-y-2")):
+            self.assertEqual("【Claude 的差異】", shared_model_notes(["claude-x-1", "claude-y-2"]))
+            self.assertEqual("【Claude 的差異】\n\n【Claude x 系列】", shared_model_notes(["claude-x-1"]))
+            self.assertEqual("", shared_model_notes(["claude-x-1", "qwen3"]), "沒有共同的就不接")
+        self.assertEqual("", shared_model_notes([]))
 
     def test_the_notes_for_the_model_in_use_come_last(self):
         self._file("models/abc.txt", "【abc 的毛病】\n")

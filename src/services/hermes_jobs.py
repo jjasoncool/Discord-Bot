@@ -2,7 +2,8 @@
 
 架構定位：服務層（`services`）。依賴 `services.llm_proxy`（`RELAY_JOBS`：登記工作，Hermes 經轉送打 Claude 時才認得
   是哪件、照它的預算擋）、`services.claude_usage`（`Charge`、`Notice`）、`sys_settings.hermes_settings`（Hermes 的網址、
-  金鑰、provider 名稱、等多久）、`utils.pg_store`（工作表的連線、建表、例外；表在分區 `cloud_llm`）、aiohttp。不 import discord：排隊、報價、報告怎麼貼、門檻怎麼轉告由呼叫端（交辦研究、
+  金鑰、provider 名稱、等多久）、`utils.pg_store`（工作表的連線、建表、例外；表在分區 `cloud_llm`）、
+  `llm.prompt.prompt_builder` 與 `utils.safe_write`（Hermes 的身分檔）、aiohttp。不 import discord：排隊、報價、報告怎麼貼、門檻怎麼轉告由呼叫端（交辦研究、
   夜間工作）做。
 
 介面：
@@ -30,6 +31,7 @@
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
   `queued_before(job_id)`、`expire_quotes(before, now)`（過期沒確認的報價取消、清題目）、`cancel_for_thread(thread_id, now)`
   （串刪掉時：還沒開始的取消、清題目，回還在跑的）；同步的，呼叫端丟執行緒。`HermesJob`：一列。`HermesStoreError`：資料庫錯誤。
+- `soul_text()`：Hermes 預設 profile 的身分檔內容；`write_soul(path)`：內容有變才寫，回有沒有寫。
 - `affinity_keys(job_id, profile=)`：Hermes 打轉送時 `session_affinity_header` 會帶的兩種值。
 - `check_job_id(job_id)`：工作編號能不能當 Hermes 的 session id（不行丟 ValueError）。
 
@@ -56,6 +58,10 @@
   session（刪了就讀不到）；刪 session 失敗只記警告。
 - 不管怎麼結束都取消登記：之後 Hermes 再打轉送會被拒、不扣錢。被取消（bot 關機）時盡力叫停、刪 session 再往外丟。
 - 同一個工作編號同時只能跑一件（還登記著就丟 ValueError）。
+- 身分檔：預設 profile 的工作（交辦研究、夜間）開 run 前先把 `HermesSettings.soul_path` 對齊人設，Hermes 每件工作開新
+  session 時才讀，所以改了人設檔下一件就生效。內容是乾爹串同一份身分與守則，不接只給本地模型的守則，模型補丁只放每顆
+  Claude 都接得上的（每件的模型不同）；場合規則各件自己在 instructions 帶。只在開工作時寫：功能沒開之前不動 Hermes 原本的
+  身分檔。寫不成（沒掛目錄、權限）只記一行，工作照開。對話的 profile 不寫（它的身分另外定）。
 - 表只存中繼資料與題目；題目只在跑完前留著（做完、失敗、中斷都清掉），報告不存。表在第一次用到時才建；之後加欄位要另寫
   `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
 """
@@ -67,16 +73,21 @@ import inspect
 import logging
 import re
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional, Union
 
 import aiohttp
 
+from llm.prompt.prompt_builder import persona_system, shared_model_notes
 from services.claude_usage import SPONSOR, Charge, Notice
 from services.llm_proxy import RELAY_JOBS, RelayJob, RelayJobs
 from sys_settings.hermes_settings import HermesSettings
+from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, AskAICommandSettings, load_llm_runtime_config
 from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from utils.pg_store import PgStore, db_errors
+from utils.runtime_file import default_backup_dir
+from utils.safe_write import replace_text
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +97,8 @@ TERMINAL = frozenset({"completed", "failed", "cancelled", "interrupted"})
 _JOB_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 #: 開 run 遇到 429／503 最多再試幾次
 _START_ATTEMPTS = 4
+#: Hermes 讀身分檔的字數上限：超過會把中間砍掉（換成一行說明）。模型的 context 長度它知道時會放寬，不知道就是這個數
+SOUL_MAX_CHARS = 20_000
 #: 刪 session 遇到「還有回合在跑」或 5xx 最多再試幾次
 _DELETE_ATTEMPTS = 3
 #: 叫停之後多久問一次停了沒（秒）
@@ -189,6 +202,45 @@ def _retry_after(headers: Any, default: float = 1.0) -> float:
         return default
 
 
+def soul_text() -> str:
+    """Hermes 預設 profile 的身分檔內容：跟乾爹串同一份身分與守則（不接只給本地模型的守則），加上每顆 Claude 都接得上
+    的模型補丁（同一份檔給每件工作用，各件的模型不同）。場合規則不放：交辦研究與夜間各在每件工作的 instructions 帶自己的。
+    人設檔都讀不到時回空字串。"""
+    askai = AskAICommandSettings()
+    persona = persona_system(identity=askai.identity_file_path, guardrails=askai.guardrails_file_path,
+                             model=None, local_layer=False)
+    if not persona:
+        return ""
+    try:
+        models = list(load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models)
+    except RuntimeError:
+        models = []
+    notes = shared_model_notes(models)
+    return f"{persona}\n\n{notes}" if notes else persona
+
+
+def write_soul(path: str) -> bool:
+    """內容有變才把身分檔換成 `soul_text()`（暫存檔換名；每天第一次改寫前備份到 `logs/runtime_backup`），回有沒有寫。
+    人設讀不到就不動原檔。失敗往外丟。"""
+    text = soul_text()
+    if not text:
+        logger.warning("人設檔讀不到，Hermes 的身分檔不更新")
+        return False
+    target = Path(path)
+    if not target.parent.is_dir():
+        raise FileNotFoundError(f"沒有 {target.parent}（compose 要把 Hermes 的設定目錄掛進 bot）")
+    try:
+        if target.read_text(encoding="utf-8", errors="replace").strip() == text.strip():
+            return False
+    except FileNotFoundError:
+        pass
+    if len(text) > SOUL_MAX_CHARS:
+        logger.warning("Hermes 的身分檔 %d 字，超過 %d 字 Hermes 會把中間砍掉", len(text), SOUL_MAX_CHARS)
+    replace_text(target, text, backup_dir=default_backup_dir())
+    logger.info("Hermes 的身分檔已更新（%d 字）", len(text))
+    return True
+
+
 class HermesJobs:
     def __init__(self, settings: Optional[HermesSettings] = None, *, jobs: RelayJobs = RELAY_JOBS,
                  session_factory: Optional[Callable[[], aiohttp.ClientSession]] = None,
@@ -284,6 +336,8 @@ class HermesJobs:
         if not key:
             result.error = f"沒設 {key_name}，叫不到 Hermes"
             return result
+        if spec.profile is None and self.settings.soul_path:
+            await self._update_soul()
         self.jobs.register(spec.job_id, relay_job, aliases=affinity_keys(spec.job_id, spec.profile))
         try:
             try:
@@ -329,6 +383,14 @@ class HermesJobs:
             result.failure, result.refusal = relay_job.failure, relay_job.refusal
             result.tool_calls = list(relay_job.tool_calls)
             logger.info("Hermes 工作 %s 結束 status=%s usd=%.4f", spec.job_id, result.status, result.spent_usd)
+
+    async def _update_soul(self) -> None:
+        """開預設 profile 的工作前把身分檔對齊人設（Hermes 每件工作開新 session 時才讀）。寫不成只記一行、工作照開：
+        研究規則在每件的 instructions，身分檔舊了只是語氣不同。"""
+        try:
+            await asyncio.to_thread(write_soul, self.settings.soul_path)
+        except OSError as exc:
+            logger.warning("Hermes 的身分檔沒寫成，這件照舊的開：%s", exc)
 
     async def _start(self, spec: JobSpec) -> str:
         body: dict[str, Any] = {"input": spec.input, "session_id": spec.job_id, "model": spec.model,
