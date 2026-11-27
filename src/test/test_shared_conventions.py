@@ -79,14 +79,15 @@ class Rule:
 
 
 def _channel_binding_keys() -> set[str]:
-    """config.json 裡頻道綁定的 key：登記表上的每一個，加 Telegram 路由那張表。"""
+    """config.json 裡頻道綁定的 key：登記表上的每一個（選頻道類的 config_key、清單類的 list_key），加 Telegram 路由那張表。"""
     keys = {s.config_key for s in _channel_registry.all_settings() if s.config_key}
+    keys |= {s.list_key for s in _channel_registry.all_settings() if s.list_key}
     return keys | {"telegram_channel_routes"}
 
 
 def _find_channel_binding_writes(path: Path) -> list[int]:
     """直接改 config.json 裡頻道綁定的地方：`cfg["x_channel_id"] = …`、`cfg.pop("x_channel_id")`、
-    `cfg.__setitem__("x_channel_id", …)`。寫入點只有 `channel_registry.apply`／`unbind`（面板與 /server_manager 都走它），
+    `cfg.__setitem__("x_channel_id", …)`。寫入點只有 `channel_registry.apply`／`unbind`／登記的 `apply_input`（面板與 /server_manager 都走它），
     別處自己寫會繞過綁定後動作（自動發面板、建身分組）。"""
     keys = _channel_binding_keys()
 
@@ -1506,7 +1507,7 @@ RULES = [
     Rule(
         name="把頻道綁定寫進 config.json（會繞過綁定後動作）",
         finder=_find_channel_binding_writes,
-        canonical="settings.channel_registry.apply(setting, bot=, guild=, channel=)／unbind(setting)",
+        canonical="settings.channel_registry.apply(setting, bot=, guild=, channel=)／unbind(setting)／登記的 setting.apply_input（表單類、清單類）",
         allowed={"settings/channel_registry.py"},
     ),
     Rule(

@@ -9,30 +9,43 @@
 - `register_channel(label, channel_type, config_key, *, color, desc)`：登記一個「選頻道」功能；當裝飾器用就把下方函式設成綁定後動作。
 - `register_custom(label, *, color, desc, describe=, input=)`：登記一個「先輸入一段文字、再選一個頻道」的功能（例：Telegram 路由先輸入來源）；
   `input` 是表單欄位怎麼長（`InputSpec`），裝飾的函式吃 (輸入的文字, 頻道 id) 做寫入、回結果一句；`describe(config)` 回面板上「現在設了什麼」的一行。
-- `all_settings()`／`get_setting(label)`／`display_order()`（面板的順序：論壇、文字、語音分組，表單類最後）。
-- `bound_channel_id(setting)`／`telegram_routes(config=None)`：現在綁哪裡（沒綁回 None／空 dict）。
+- `register_list(label, config_key, *, pick_types, color, desc) -> ChannelSetting`：登記一個「頻道清單」（例：夜間不讀的頻道）：
+  存成 config.json 裡一串 id（`list_key`），選一個就加進、選清單裡已有的就拿掉；`pick_types` 是能選的種類（可以含分類）。
+- `all_settings()`／`get_setting(label)`／`display_order()`（面板的順序：論壇、文字、語音分組，表單類與清單類最後）。
+- `bound_channel_id(setting)`／`telegram_routes(config=None)`／`listed_channel_ids(setting, config=None)`：現在綁哪裡
+  （沒綁回 None／空 dict／空 list）。
+- `KNOWLEDGE_EXCLUDE_KEY`／`knowledge_excluded_ids(config=None) -> Optional[set[int]]`：夜間資料庫不讀的頻道與分類
+  （缺 key 回 None＝還沒設；空清單回空 set＝設了、全部都讀）；`knowledge_channel_excluded(guild, channel_id, ids)`：
+  這個頻道算不算在清單裡（頻道本身、它的分類、討論串的上層頻道與其分類，或頻道已經不在）。
 - `apply(setting, *, bot, guild, channel) -> str`：寫進 config.json、跑綁定後動作，回要附在成功訊息後的附註；寫不進去丟 `ConfigWriteError`。
 - `unbind(setting) -> Optional[int]`：刪掉那個 key，回原本的頻道 id（本來就沒綁回 None）。
-- `type_icon(channel_type)`／`type_name(channel_type)`：面板與選單用的圖示與名稱（只認文字、論壇、語音）。
+- `type_icon(channel_type)`／`type_name(channel_type)`：面板與選單用的圖示與名稱（認文字、公告、論壇、語音、舞台、分類，
+  其他都是「其他設定」）。
 
 規則：
-- 綁頻道寫 config.json 只走 `apply`／`unbind`（守衛擋別處直接寫 `*_channel_id`）；UI 只管畫面。
+- 綁頻道寫 config.json 只走 `apply`／`unbind`／登記的 `apply_input`（守衛擋別處直接寫登記過的 key）；UI 只管畫面。
 - 這裡只有登記表與寫入，不碰互動：表單、頻道清單、畫面都在 `commands.channel_panel`（頻道清單由 bot 自己列——Discord 原生的頻道選單
   在私訊裡列不出伺服器的頻道，而主控台在私訊裡）。
-- 三種登記方式：純綁頻道直接呼叫 `register_channel(...)`；綁頻道＋後續動作用 `@register_channel(...)` 裝飾 on_set；
-  不是「選一個頻道存 id」的（Telegram 路由要先輸入來源）用 `@register_custom(..., input=InputSpec(...))` 裝飾寫入函式。
+- 四種登記方式：純綁頻道直接呼叫 `register_channel(...)`；綁頻道＋後續動作用 `@register_channel(...)` 裝飾 on_set；
+  不是「選一個頻道存 id」的（Telegram 路由要先輸入來源）用 `@register_custom(..., input=InputSpec(...))` 裝飾寫入函式；
+  存一串頻道的用 `register_list(...)`（寫入函式由它自己做：切換有沒有在清單裡）。
+- 清單類的 `config_key` 是 None、key 放在 `list_key`：讀單一頻道的地方（`bound_channel_id`、解除綁定、狀態面板的權限檢查）
+  靠 `config_key` 篩，清單放在 `config_key` 會被當成一個頻道 id 讀而出錯。
 - 登記順序＝組內顯示順序。
 
 例外與決策：
 - 綁定後動作可能失敗（cog 沒載入、沒權限發面板）：寫入已經完成，動作失敗只回附註、不回滾——頻道綁好是主要目的。
 - 解除綁定只刪 key、不刪已發出去的面板訊息：那些訊息要不要留由人決定。
+- 清單拿到最後一個也留下空清單、不刪 key：「設了、全部都讀」和「還沒設」要分得出來，讀的一方才知道群主看過這一項。
+- 夜間不讀的判斷把找不到的頻道當成不讀：頻道被刪了就查不到它在哪個分類，寧可少讀也不要讀到原本排除的分類。
+  討論串最好傳上層頻道的 id（封存的討論串不在快取裡，傳討論串本身的 id 會因為找不到而被當成不讀）。
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Collection, Iterable, Optional
 
 import discord
 
@@ -54,7 +67,8 @@ class ChannelSetContext:
 
 # on_set 簽名：吃 ctx，回傳要附加到成功訊息後面的 note（沒有就回 None）
 OnSet = Callable[[ChannelSetContext], Awaitable[Optional[str]]]
-# 表單類的寫入：吃 (表單輸入、正規化過的文字, 選的頻道 id)，回要顯示在面板上的結果一句；寫不進去丟 ConfigWriteError
+# 表單類與清單類的寫入：吃 (表單輸入、正規化過的文字, 選的頻道 id)，回要顯示在面板上的結果一句；寫不進去丟 ConfigWriteError。
+# 清單類沒有表單，文字那一格是面板要顯示的名稱
 ApplyInput = Callable[[str, int], Awaitable[str]]
 
 
@@ -82,19 +96,28 @@ class ChannelSetting:
     desc: str                                   # 選單說明
     on_set: Optional[OnSet] = None              # 設定完成後要做的事，沒有就 None
     input: Optional[InputSpec] = None           # 表單類：先輸入文字、再選頻道
-    apply_input: Optional[ApplyInput] = None    # 表單類的寫入
+    apply_input: Optional[ApplyInput] = None    # 表單類的寫入；清單類是切換有沒有在清單裡
     describe: Optional[Describe] = None         # 表單類在面板上顯示現況的一行
+    list_key: Optional[str] = None              # 清單類存到 config.json 的 key（一串 id）；其他類為 None
+    pick_types: tuple[discord.ChannelType, ...] = ()  # 清單類能選的種類（可以含分類）；其他類看 channel_type／input
 
 
 _REGISTRY: list[ChannelSetting] = []
 
-#: 面板的分組順序與圖示（圖示沿用選頻道清單的那三個）；不在表裡的（表單類）排最後
+#: 面板的分組順序與圖示（圖示沿用選頻道清單的那三個）；不在表裡的（表單類、清單類）排最後
 TYPE_ORDER: tuple[discord.ChannelType, ...] = (discord.ChannelType.forum, discord.ChannelType.text, discord.ChannelType.voice)
+#: 公告、舞台、分類只出現在清單類的選頻道畫面
 _TYPE_LABELS: dict[Optional[discord.ChannelType], tuple[str, str]] = {
     discord.ChannelType.forum: ("📌", "論壇頻道"),
     discord.ChannelType.text: ("📝", "文字頻道"),
     discord.ChannelType.voice: ("🔊", "語音頻道"),
+    discord.ChannelType.news: ("📢", "公告頻道"),
+    discord.ChannelType.stage_voice: ("🎙️", "舞台頻道"),
+    discord.ChannelType.category: ("📁", "分類"),
 }
+
+#: 夜間資料庫不讀的頻道與分類（一串 id）；面板上的「夜間不讀的頻道」寫它
+KNOWLEDGE_EXCLUDE_KEY = "knowledge_exclude_channel_ids"
 
 
 def type_icon(channel_type: Optional[discord.ChannelType]) -> str:
@@ -146,6 +169,42 @@ def register_custom(
     return deco
 
 
+def register_list(
+    label: str,
+    config_key: str,
+    *,
+    pick_types: Iterable[discord.ChannelType],
+    color: discord.Color,
+    desc: str,
+) -> ChannelSetting:
+    """登記一個「頻道清單」：選一個就加進、選清單裡已有的就拿掉。
+
+    寫入函式吃 (顯示用的名稱, 頻道 id)：清單類沒有表單，文字那一格放面板要顯示的名稱（頻道的提及、分類名）；空的就用提及。
+    回結果一句（已加進／已拿掉、目前幾個）；寫不進去丟 `ConfigWriteError`。"""
+    setting = ChannelSetting(label, None, None, color, desc, list_key=config_key, pick_types=tuple(pick_types))
+
+    async def toggle(name: str, channel_id: int) -> str:
+        channel_id = int(channel_id)
+        state = {}
+
+        def flip(config: dict) -> None:
+            # 在寫檔的那一份上重讀：面板畫出來之後清單可能被別處改過
+            ids = _clean_ids(config.get(config_key))
+            state["added"] = channel_id not in ids
+            ids = ids + [channel_id] if state["added"] else [cid for cid in ids if cid != channel_id]
+            state["count"] = len(ids)
+            config[config_key] = ids
+
+        await ChannelConfig.update_config(flip, caller="channel_registry")
+        shown = name or f"<#{channel_id}>"
+        logger.info("%s %s %s（目前 %s 個）", label, "加入" if state["added"] else "移除", channel_id, state["count"])
+        return f"✅ {'已加進' if state['added'] else '已拿掉'} {shown}（目前 {state['count']} 個）"
+
+    setting.apply_input = toggle
+    _REGISTRY.append(setting)
+    return setting
+
+
 def all_settings() -> list[ChannelSetting]:
     return list(_REGISTRY)
 
@@ -155,7 +214,7 @@ def get_setting(label: str) -> Optional[ChannelSetting]:
 
 
 def display_order() -> list[ChannelSetting]:
-    """面板的順序：依 `TYPE_ORDER` 分組、組內照登記順序；表單類（沒有頻道型別）排最後。"""
+    """面板的順序：依 `TYPE_ORDER` 分組、組內照登記順序；表單類與清單類（沒有頻道型別）排最後。"""
     grouped = [s for channel_type in TYPE_ORDER for s in _REGISTRY if s.channel_type == channel_type]
     return grouped + [s for s in _REGISTRY if s.channel_type not in TYPE_ORDER]
 
@@ -167,31 +226,72 @@ async def bound_channel_id(setting: ChannelSetting) -> Optional[int]:
     return await ChannelConfig.get_configured_id(setting.config_key, caller="channel_registry")
 
 
+def _clean_ids(raw: Any) -> list[int]:
+    """config.json 裡一串頻道 id 的清理：轉成整數、略過壞掉的與 0 以下的、去重、照原本順序；單一個值當一個、空值當沒有。"""
+    if isinstance(raw, list):
+        candidates = raw
+    elif raw in (None, ""):
+        candidates = []
+    else:
+        candidates = [raw]
+    ids: list[int] = []
+    for rid in candidates:
+        try:
+            rid_int = int(rid)
+        except (TypeError, ValueError):
+            continue
+        if rid_int > 0 and rid_int not in ids:
+            ids.append(rid_int)
+    return ids
+
+
 def telegram_routes(config: Optional[dict] = None) -> dict[str, list[int]]:
     """config.json 的 Telegram 路由：來源 → Discord 頻道 id 清單（壞掉的值略過、去重）。"""
     if config is None:
         config = ChannelConfig.load_config(caller="channel_registry")
     routes = config.get("telegram_channel_routes")
-    cleaned: dict[str, list[int]] = {}
     if not isinstance(routes, dict):
-        return cleaned
-    for source, raw in routes.items():
-        if isinstance(raw, list):
-            candidates = raw
-        elif raw in (None, ""):
-            candidates = []
-        else:
-            candidates = [raw]
-        ids: list[int] = []
-        for rid in candidates:
-            try:
-                rid_int = int(rid)
-            except (TypeError, ValueError):
-                continue
-            if rid_int > 0 and rid_int not in ids:
-                ids.append(rid_int)
-        cleaned[str(source)] = ids
-    return cleaned
+        return {}
+    return {str(source): _clean_ids(raw) for source, raw in routes.items()}
+
+
+def listed_channel_ids(setting: ChannelSetting, config: Optional[dict] = None) -> list[int]:
+    """清單類現在清單裡的 id（清理過）；不是清單類或還沒設回空 list。"""
+    if not setting.list_key:
+        return []
+    if config is None:
+        config = ChannelConfig.load_config(caller="channel_registry")
+    return _clean_ids(config.get(setting.list_key))
+
+
+def knowledge_excluded_ids(config: Optional[dict] = None) -> Optional[set[int]]:
+    """夜間資料庫不讀的頻道與分類 id；缺 key 回 None（群主還沒設），空清單回空 set（設了、全部都讀）。"""
+    if config is None:
+        config = ChannelConfig.load_config(caller="channel_registry")
+    if KNOWLEDGE_EXCLUDE_KEY not in config:
+        return None
+    return set(_clean_ids(config[KNOWLEDGE_EXCLUDE_KEY]))
+
+
+def knowledge_channel_excluded(guild: discord.Guild, channel_id: int, ids: Collection[int]) -> bool:
+    """這個頻道夜間不讀嗎：頻道本身、它所在的分類、討論串的上層頻道或上層頻道的分類在清單裡，或頻道已經找不到。
+    `ids` 是 `knowledge_excluded_ids` 的結果；還沒設（None）要怎麼辦由呼叫端決定，這裡不收 None。"""
+    lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
+    channel = lookup(int(channel_id))
+    if channel is None:
+        return True
+    chain = [int(channel_id)]
+    parent_id = getattr(channel, "parent_id", None)
+    if parent_id is not None:
+        # 討論串：分類跟著上層頻道走（discord.py 的 Thread.category_id 在上層沒快取時會丟例外，自己查）
+        channel = guild.get_channel(int(parent_id))
+        if channel is None:
+            return True
+        chain.append(int(parent_id))
+    category_id = getattr(channel, "category_id", None)
+    if category_id:
+        chain.append(int(category_id))
+    return any(cid in ids for cid in chain)
 
 
 async def apply(setting: ChannelSetting, *, bot: Any, guild: discord.Guild, channel: discord.abc.GuildChannel) -> str:
@@ -341,6 +441,16 @@ register_custom(
         normalize=lambda text: normalize_channel_identifier(text.strip()).lower(),
     ),
 )(_add_telegram_route)
+
+# 夜間資料庫收集問答時跳過的頻道（成人、管理頻道）；私人討論串與乾爹串本來就不讀，不用列在這裡。
+register_list(
+    "夜間不讀的頻道",
+    KNOWLEDGE_EXCLUDE_KEY,
+    pick_types=(discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.forum,
+                discord.ChannelType.voice, discord.ChannelType.stage_voice, discord.ChannelType.category),
+    color=discord.Color.dark_grey(),
+    desc="夜間資料庫收集問題時不讀這些頻道；選分類＝整個分類都不讀，再選一次就拿掉",
+)
 
 
 # ── 自我介紹頻道：設定完自動發填寫面板（行為依賴 ManagementCommands cog）──

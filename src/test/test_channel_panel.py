@@ -1,4 +1,4 @@
-"""頻道綁定面板（commands/channel_panel.py）與登記表的寫入點（settings/channel_registry.py 的 apply／unbind）。
+"""頻道綁定面板（commands/channel_panel.py）與登記表的寫入點（settings/channel_registry.py 的 apply／unbind／清單類的切換）。
 
 守的底線：
 - 面板是新版版面（LayoutView）：標題下一行頁碼與統計，列出登記表的每一項：依頻道型別分組（論壇、文字、語音，表單類最後）、
@@ -11,6 +11,12 @@
   選了交給登記的寫入函式、結果寫在面板上；同一個來源再設一次就多一個頻道、不重複；表單取消時私訊裡的面板用 bot 的身分重畫
 - 每頁最多 25 項（一個選單的上限），設定超過也夾回來
 - 解除綁定：換成只列本頁已綁項目的畫面，選了就刪 key、面板重畫
+- 清單類（夜間不讀的頻道）：面板那一行列出清單（頻道用提及、分類用名稱、已刪的標「已不在」；空清單「沒有，夜間會讀全部」、
+  缺 key「還沒設」）；選了不開表單、直接換成選頻道的畫面，列文字、公告、論壇、語音、舞台頻道與分類，已在清單的標出來；
+  選一個加進、再選一次拿掉（在寫檔的那一份上重讀清單），拿到空也留下空清單；做完停在選頻道的畫面同一頁、結果寫在標題下；
+  不能選的種類擋掉、已不在的 id 只能拿掉；解除某一項不列它
+- 夜間不讀的判斷：頻道本身、它的分類、討論串的上層頻道或上層的分類在清單裡就不讀；找不到的頻道當成不讀；
+  缺 key 回 None、空清單回空 set
 - 只有群主能操作；私訊裡也能用（bot 只在一個伺服器時）；只有本人看得到的面板 bot 不主動重畫
 - 按鈕與選單的 custom_id 重啟後解析得回動作、頁碼、哪一項與表單輸入；做壞了換回面板並標錯誤
 
@@ -38,6 +44,10 @@ from utils.discord_content import layout_text
 
 OWNER = 42
 TEXT, FORUM, VOICE = discord.ChannelType.text, discord.ChannelType.forum, discord.ChannelType.voice
+NEWS, STAGE, CATEGORY, MEDIA = (discord.ChannelType.news, discord.ChannelType.stage_voice, discord.ChannelType.category,
+                                discord.ChannelType.media)
+LIST_LABEL = "夜間不讀的頻道"
+LIST_KEY = channel_registry.KNOWLEDGE_EXCLUDE_KEY
 
 
 class FakeConfig:
@@ -489,6 +499,194 @@ class FlowTests(PanelTestBase):
         self.assertTrue(all(i.disabled for i in self.items_of(view) if isinstance(i, (discord.ui.Button, discord.ui.Select))))
 
 
+class ListItemTests(PanelTestBase):
+    """清單類（夜間不讀的頻道）：登記進已經換成替身的登記表，其他項目與 setUp 的斷言不動。"""
+
+    def setUp(self):
+        super().setUp()
+        self.channels.extend([channel(900, "成人區", CATEGORY), channel(501, "公告", NEWS), channel(601, "舞台", STAGE),
+                              channel(701, "相簿", MEDIA)])
+        self.listed = channel_registry.register_list(
+            LIST_LABEL, LIST_KEY, pick_types=(TEXT, NEWS, FORUM, VOICE, STAGE, CATEGORY),
+            color=discord.Color.dark_grey(), desc="夜間不讀")
+
+    async def panel_text(self):
+        with mock.patch.object(channel_panel, "ADMIN_CONSOLE_SETTINGS", SimpleNamespace(bindings_page_size=25)):
+            view, _ = await channel_panel.render(self.guild, 0)
+        return layout_text(view)
+
+    def chooser(self, page=0, sub=0, value="900"):
+        chooser = channel_panel.ChannelSelect(page, LIST_LABEL, sub, options=[discord.SelectOption(label="x", value=value)])
+        chooser.item._values = [value]
+        return chooser
+
+    async def pick(self, value, page=0, sub=0):
+        interaction = self.interaction()
+        await self.chooser(page, sub, value).callback(interaction)
+        return interaction
+
+    async def test_panel_row_shows_missing_empty_and_listed(self):
+        text = await self.panel_text()
+        self.assertIn(f"**{LIST_LABEL}**　還沒設　· 夜間不讀", text, "缺 key")
+        self.assertIn("**⚙️ 其他設定（2）**", text, "跟表單類同一組、排在最後一組")
+        self.assertLess(text.index("Telegram 路由設定"), text.index(LIST_LABEL))
+        self.assertIn("共 8 項、已綁 3 項", text, "清單類不算進已綁")
+        self.config.data[LIST_KEY] = []
+        self.assertIn(f"**{LIST_LABEL}**　沒有，夜間會讀全部", await self.panel_text())
+        self.config.data[LIST_KEY] = [201, 900, 999]
+        self.assertIn(f"**{LIST_LABEL}**　<#201>、📁 成人區、已不在（999）　·", await self.panel_text())
+        self.config.data[LIST_KEY] = list(range(1, 21))
+        self.assertIn("已不在（15） 等 20 個", await self.panel_text(), "太多只列前幾個")
+        self.assertNotIn("已不在（16）", await self.panel_text())
+
+    async def test_picking_the_item_goes_straight_to_the_pick_screen(self):
+        self.config.data[LIST_KEY] = [201]
+        interaction = self.interaction()
+        select = channel_panel.PanelPickSelect(0, options=[channel_panel._option(self.listed)])
+        select.item._values = [LIST_LABEL]
+        await select.callback(interaction)
+        interaction.response.send_modal.assert_not_awaited()
+        kwargs = interaction.response.edit_message.await_args.kwargs
+        self.assert_layout_edit(kwargs)
+        text = layout_text(kwargs["view"])
+        self.assertTrue(text.startswith(f"## {LIST_LABEL}\n"), text)
+        self.assertIn("已在清單」的就拿掉", text, "講怎麼拿掉")
+        self.assertIn("選分類＝", text, "講分類涵蓋裡面的頻道")
+        self.assertIn("目前 1 個", text)
+        picker = self.select_of(kwargs["view"])
+        self.assertEqual(picker.custom_id, f"chpanel:chansel:0:{LIST_LABEL}:0")
+        options = {o.value: o for o in picker.options}
+        self.assertEqual(sorted(options), sorted(["101", "102", "201", "202", "301", "900", "501", "601"]),
+                         "列能選的種類（含分類），不列別的種類")
+        self.assertEqual(options["201"].description, "已在清單（再選一次拿掉）")
+        self.assertEqual(options["202"].description, "ID: 202")
+        self.assertEqual(str(options["900"].emoji), "📁", "分類用分類的圖示")
+        self.assertEqual(str(options["201"].emoji), "📝")
+        self.assertEqual(str(options["501"].emoji), "📢")
+        self.assertIn("頻道或分類", picker.placeholder)
+        self.assert_unique_ids(kwargs["view"])
+        self.assertLessEqual(len(list(kwargs["view"].walk_children())), 40)
+        self.assertNoNewMessages(interaction)
+
+    def assertNoNewMessages(self, interaction):
+        interaction.response.send_message.assert_not_awaited()
+        interaction.followup.send.assert_not_awaited()
+
+    async def test_first_pick_adds_second_removes_and_the_screen_stays(self):
+        pick = await self.pick("900", page=1)
+        self.assertEqual(self.config.data[LIST_KEY], [900])
+        busy = pick.response.edit_message.await_args.kwargs["view"]
+        self.assertIn(f"正在寫入「{LIST_LABEL}」", layout_text(busy), "先切處理中再寫檔")
+        self.assertTrue(all(getattr(i, "disabled", True) for i in self.items_of(busy)
+                            if isinstance(i, (discord.ui.Button, discord.ui.Select))), "處理中全灰")
+        self.assertEqual(self.select_of(busy).custom_id, f"chpanel:chansel:1:{LIST_LABEL}:0", "處理中也是選頻道的畫面")
+        final = pick.edit_original_response.await_args.kwargs
+        self.assert_layout_edit(final)
+        text = layout_text(final["view"])
+        self.assertIn("✅ 已加進 📁 成人區（目前 1 個）", text.split("\n")[2], "結果寫在標題下")
+        self.assertEqual(self.select_of(final["view"]).custom_id, f"chpanel:chansel:1:{LIST_LABEL}:0", "停在選頻道的畫面、同一頁")
+        self.assertFalse(self.select_of(final["view"]).disabled)
+        self.assertEqual(self.button(final["view"], "chpanel:refresh:1").label, "↩️ 回上一層", "回到面板原本那一頁")
+        options = {o.value: o for o in self.select_of(final["view"]).options}
+        self.assertEqual(options["900"].description, "已在清單（再選一次拿掉）", "畫面照新的清單重畫")
+        self.assertNoNewMessages(pick)
+
+        pick = await self.pick("201", page=1)
+        self.assertEqual(self.config.data[LIST_KEY], [900, 201])
+        self.assertIn("✅ 已加進 <#201>（目前 2 個）", layout_text(pick.edit_original_response.await_args.kwargs["view"]))
+
+        pick = await self.pick("900", page=1)
+        self.assertEqual(self.config.data[LIST_KEY], [201], "再選一次拿掉")
+        self.assertIn("✅ 已拿掉 📁 成人區（目前 1 個）", layout_text(pick.edit_original_response.await_args.kwargs["view"]))
+        await self.pick("201", page=1)
+        self.assertEqual(self.config.data[LIST_KEY], [], "拿到空也留下空清單（設了、全部都讀）")
+        self.assertEqual(self.config.writes, 4)
+
+    async def test_toggle_rereads_the_list_inside_the_write(self):
+        """畫面畫出來之後清單被別處改過：切換在寫檔的那一份上重讀，別人加的不會被蓋掉。"""
+        self.config.data[LIST_KEY] = [201]
+        real_update = self.config.update_config
+
+        async def concurrent_update(apply, caller="unknown"):
+            self.config.data[LIST_KEY] = [201, 202]
+            return await real_update(apply, caller)
+        self.config.update_config = concurrent_update
+        pick = await self.pick("900")
+        self.assertEqual(self.config.data[LIST_KEY], [201, 202, 900])
+        self.assertIn("目前 3 個", layout_text(pick.edit_original_response.await_args.kwargs["view"]))
+
+    async def test_the_screen_stays_on_the_same_channel_page(self):
+        self.channels.extend(channel(1000 + n, f"聊天-{n:02d}", TEXT) for n in range(30))
+        pick = await self.pick("1029", sub=1)
+        self.assertEqual(self.config.data[LIST_KEY], [1029])
+        view = pick.edit_original_response.await_args.kwargs["view"]
+        self.assertEqual(self.select_of(view).custom_id, f"chpanel:chansel:0:{LIST_LABEL}:1")
+        self.assertIn("第 2／2 頁", layout_text(view))
+        self.assertTrue(self.button(view, f"chpanel:chan:0:{LIST_LABEL}:1").disabled, "最後一頁沒有下一頁")
+        self.assertFalse(self.button(view, f"chpanel:chan:0:{LIST_LABEL}:0").disabled)
+        self.assert_unique_ids(view)
+
+    async def test_disallowed_or_unknown_ids_are_refused_on_the_pick_screen(self):
+        for value in ("701", "999", "-"):
+            pick = await self.pick(value)
+            view = pick.response.edit_message.await_args.kwargs["view"]
+            self.assertIn("不是能加進清單的頻道或分類", layout_text(view), value)
+            self.assertEqual(self.select_of(view).custom_id, f"chpanel:chansel:0:{LIST_LABEL}:0", "留在選頻道的畫面")
+            pick.edit_original_response.assert_not_awaited()
+        self.assertEqual(self.config.writes, 0)
+        self.assertNotIn(LIST_KEY, self.config.data)
+
+    async def test_a_deleted_channel_still_in_the_list_can_be_removed(self):
+        self.config.data[LIST_KEY] = [999, 201]
+        view = await channel_panel.render_channel_pick(self.guild, self.listed, 0, 0)
+        options = {o.value: o for o in self.select_of(view).options}
+        self.assertEqual(options["999"].label, "已不在（999）")
+        self.assertEqual(options["999"].description, "已在清單（再選一次拿掉）")
+        self.assertEqual(list(options)[-1], "999", "列在最後")
+        pick = await self.pick("999")
+        self.assertEqual(self.config.data[LIST_KEY], [201])
+        self.assertIn("✅ 已拿掉 已不在（999）（目前 1 個）", layout_text(pick.edit_original_response.await_args.kwargs["view"]))
+
+    async def test_a_listed_channel_of_a_kind_that_cannot_be_picked_can_still_be_removed(self):
+        """設定檔手改過、清單裡有媒體頻道：列在最後、照實際名稱顯示，選了就拿掉；不在清單的媒體頻道還是加不進去。"""
+        self.config.data[LIST_KEY] = [701, 201]
+        view = await channel_panel.render_channel_pick(self.guild, self.listed, 0, 0)
+        options = {o.value: o for o in self.select_of(view).options}
+        self.assertEqual((options["701"].label, options["701"].description), ("相簿", "已在清單（再選一次拿掉）"))
+        self.assertEqual(list(options)[-1], "701", "列在最後")
+        await self.pick("701")
+        self.assertEqual(self.config.data[LIST_KEY], [201])
+        refused = await self.pick("701")
+        self.assertEqual(self.config.data[LIST_KEY], [201], "不在清單的媒體頻道加不進去")
+        self.assertIn("不是能加進清單的頻道或分類", layout_text(refused.response.edit_message.await_args.kwargs["view"]))
+
+    async def test_write_failure_is_reported_on_the_pick_screen(self):
+        self.config.update_config = mock.AsyncMock(side_effect=channel_registry.ConfigWriteError("壞了"))
+        with self.assertLogs("commands.channel_panel", "ERROR"):
+            pick = await self.pick("900")
+        view = pick.edit_original_response.await_args.kwargs["view"]
+        self.assertIn("設定檔讀取失敗", layout_text(view))
+        self.assertEqual(self.select_of(view).custom_id, f"chpanel:chansel:0:{LIST_LABEL}:0")
+        self.assertFalse(self.select_of(view).disabled, "不能停在處理中")
+
+    async def test_unbind_screen_does_not_list_it(self):
+        self.config.data[LIST_KEY] = [201]
+        with mock.patch.object(channel_panel, "ADMIN_CONSOLE_SETTINGS", SimpleNamespace(bindings_page_size=25)):
+            view = await channel_panel.render_unbind(self.guild, 0)
+        self.assertEqual([o.value for o in self.select_of(view).options], ["交易頻道", "AI 插話頻道", "音樂語音頻道"])
+        self.assertEqual(await channel_registry.unbind(self.listed), None, "清單類沒有單一頻道可以解除")
+        self.assertEqual(self.config.data[LIST_KEY], [201])
+
+    def test_custom_ids_with_this_label_round_trip(self):
+        chooser = channel_panel.ChannelSelect(3, LIST_LABEL, 2)
+        m = channel_panel.ChannelSelect.__discord_ui_compiled_template__.fullmatch(chooser.item.custom_id)
+        self.assertEqual((m["page"], m["label"], m["sub"], m["text"]), ("3", LIST_LABEL, "2", None))
+        button = channel_panel.PanelButton("chan", 3, LIST_LABEL, 2, label="下一頁 ▶")
+        m = channel_panel.PanelButton.__discord_ui_compiled_template__.fullmatch(button.item.custom_id)
+        self.assertEqual((m["action"], m["page"], m["label"], m["sub"], m["text"]), ("chan", "3", LIST_LABEL, "2", None))
+        self.assertLessEqual(max(len(chooser.item.custom_id), len(button.item.custom_id)), 100)
+
+
 class RegistryWriteTests(PanelTestBase):
     async def test_apply_refuses_custom_items(self):
         with self.assertRaises(ValueError):
@@ -520,6 +718,67 @@ class RegistryWriteTests(PanelTestBase):
             "a": [1, "2", 2, "x", 0], "b": "7", "c": None, "d": 3}})
         self.assertEqual(routes, {"a": [1, 2], "b": [7], "c": [], "d": [3]})
         self.assertEqual(channel_registry.telegram_routes({"telegram_channel_routes": "bad"}), {})
+
+    def test_clean_ids(self):
+        clean = channel_registry._clean_ids
+        self.assertEqual(clean([3, "1", 3, "x", 0, -2, None, 2.0]), [3, 1, 2], "整數、大於 0、去重、照原順序")
+        self.assertEqual((clean("7"), clean(5), clean(None), clean(""), clean({"a": 1})), ([7], [5], [], [], []))
+
+    async def test_knowledge_exclude_is_a_list_item_in_the_real_registry(self):
+        """真的登記表裡「夜間不讀的頻道」是清單類：key 放在 list_key、能選分類；切換寫的是 id 清單。"""
+        listed = next(s for s in self.real_registry if s.label == LIST_LABEL)
+        self.assertEqual(LIST_KEY, "knowledge_exclude_channel_ids")
+        self.assertEqual((listed.list_key, listed.config_key, listed.channel_type, listed.input, listed.describe),
+                         (LIST_KEY, None, None, None, None))
+        self.assertTrue({TEXT, NEWS, FORUM, VOICE, STAGE, CATEGORY} <= set(listed.pick_types))
+        self.assertLessEqual(len(listed.desc), 100, "選單說明上限 100 字")
+        labels = [s.label for s in self.real_registry]
+        self.assertGreater(labels.index(LIST_LABEL), labels.index("Telegram 路由設定"))
+        with mock.patch.object(channel_registry, "_REGISTRY", self.real_registry):
+            self.assertEqual(channel_registry.display_order()[-1].label, LIST_LABEL, "面板最後一組的最後一項")
+        reply = await listed.apply_input("", 201)
+        self.assertEqual(self.config.data[LIST_KEY], [201])
+        self.assertEqual(reply, "✅ 已加進 <#201>（目前 1 個）", "沒給名稱就用提及")
+        reply = await listed.apply_input("#閒聊", 201)
+        self.assertEqual(self.config.data[LIST_KEY], [])
+        self.assertEqual(reply, "✅ 已拿掉 #閒聊（目前 0 個）")
+
+    def test_listed_ids_and_knowledge_excluded_ids(self):
+        listed = ChannelSetting(LIST_LABEL, None, None, discord.Color.dark_grey(), "", list_key=LIST_KEY)
+        self.assertEqual(channel_registry.listed_channel_ids(listed), [], "還沒設")
+        self.assertEqual(channel_registry.listed_channel_ids(self.registry[0], {"trade_forum_channel_id": 101}), [],
+                         "不是清單類")
+        self.assertEqual(channel_registry.listed_channel_ids(listed, {LIST_KEY: ["5", 5, 6]}), [5, 6])
+        self.assertIsNone(channel_registry.knowledge_excluded_ids({}), "缺 key＝還沒設")
+        self.assertIsNone(channel_registry.knowledge_excluded_ids(), "沒給 config 就讀設定檔")
+        self.assertEqual(channel_registry.knowledge_excluded_ids({LIST_KEY: []}), set(), "空清單＝設了、全部都讀")
+        self.assertEqual(channel_registry.knowledge_excluded_ids({LIST_KEY: [1, "2", "x"]}), {1, 2})
+        self.config.data[LIST_KEY] = [9]
+        self.assertEqual(channel_registry.knowledge_excluded_ids(), {9})
+
+    def test_knowledge_channel_excluded(self):
+        def ch(cid, kind=TEXT, category_id=None, parent_id=None):
+            node = SimpleNamespace(id=cid, type=kind, category_id=category_id)
+            if parent_id is not None:
+                node.parent_id = parent_id
+            return node
+        channels = {c.id: c for c in (ch(900, CATEGORY), ch(950, CATEGORY), ch(401, category_id=900), ch(402),
+                                      ch(403, category_id=950))}
+        threads = {t.id: t for t in (ch(801, discord.ChannelType.public_thread, parent_id=402),
+                                     ch(802, discord.ChannelType.public_thread, parent_id=401),
+                                     ch(803, discord.ChannelType.public_thread, parent_id=404),
+                                     ch(804, discord.ChannelType.public_thread, parent_id=403))}
+        guild = SimpleNamespace(get_channel=channels.get, get_channel_or_thread=lambda cid: channels.get(cid) or threads.get(cid))
+        excluded = channel_registry.knowledge_channel_excluded
+        ids = {402, 900}
+        cases = {402: True, 401: True, 403: False, 900: True, 950: False, 801: True, 802: True, 803: True, 804: False,
+                 999: True, "403": False, "401": True}
+        for cid, expected in cases.items():
+            self.assertEqual(excluded(guild, cid, ids), expected, cid)
+        self.assertFalse(excluded(guild, 403, set()), "空清單：找得到的都讀")
+        self.assertTrue(excluded(guild, 999, set()), "找不到的頻道當成不讀")
+        plain = SimpleNamespace(get_channel=channels.get)
+        self.assertTrue(excluded(plain, 401, ids), "沒有 get_channel_or_thread 也能用")
 
 
 if __name__ == "__main__":

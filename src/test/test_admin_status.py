@@ -416,6 +416,20 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("乾爹頻道（<#11>）缺「建立私人討論串、管理訊息（釘選）」", status.text)
         self.assertNotIn("官方文章更新（<#11>）缺", status.text, "別的功能綁同一個頻道不另外要求")
 
+    async def test_list_items_are_skipped_by_the_channel_checks(self):
+        """清單類（夜間不讀的頻道）的值是一串 id：權限與設定檢查只看單一頻道的項目，不會把清單當成頻道 id 讀。"""
+        channel_registry.register_list("夜間不讀的頻道", channel_registry.KNOWLEDGE_EXCLUDE_KEY, pick_types=(TEXT,),
+                                       color=discord.Color.dark_grey(), desc="夜間")
+        self.config.data[channel_registry.KNOWLEDGE_EXCLUDE_KEY] = [11, 22]
+        status = await admin_status.discord_perm_status(self.bot)
+        self.assertEqual(status.level, "ok")
+        self.assertNotIn("夜間不讀", status.text)
+        with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(
+                telegram_filter_mode="on", ambient_search_mode="dry_run", askai_intel_search_mode="on", askai_web_search_mode="tool")):
+            status = await admin_status.settings_status(self.bot)
+        self.assertIn("沒綁的頻道：AI 插話頻道", status.text)
+        self.assertNotIn("夜間不讀", status.text, "清單類不算沒綁")
+
     def test_scraper_quiet_thresholds(self):
         now = time.time()
         with mock.patch.object(admin_status.notify_server, "last_notify_at",
