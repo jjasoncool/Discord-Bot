@@ -2,8 +2,9 @@
 驗金鑰、擋模型名、排 GPU 閘門之後把請求原樣轉給 Lemonade；另有 Claude 轉送端點（`ClaudeRelay`）：Hermes 打 Claude
 一律經這裡，金鑰、記帳、預算都在 bot。
 
-架構定位：服務層（`services`），不 import discord。上層：`services.notify_server`（把路由掛到它的 aiohttp app）。
-下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、`llm.client.gpu_gate`（閘門）。
+架構定位：服務層（`services`），不 import discord。上層：`services.notify_server`（把路由掛到它的 aiohttp app）；
+插話、/askai（`claude_web_fallback`）。下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、
+`llm.client.gpu_gate`（閘門）、`llm.retrievers.intel`（請 search-mcp 打 Claude 網搜）、`llm.retrievers.web.tools`（網搜請求的樣子）。
 
 介面：
 - `LlmProxy(settings, llm=, client=, gate=)`：`add_routes(app)` 掛兩條路由；`handle_models`、`handle_chat` 是 aiohttp 處理函式。
@@ -13,6 +14,10 @@
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
+- `WebSearchRelay(settings, secret, tickets=, ...)`：`add_routes(app)` 掛 `/websearch/v1/messages`，search-mcp 打 Claude
+  網搜的轉送（開關、每天次數、算誰的見類別說明）；`web_query(body)`、`web_search_body(query, stream=)`：收什麼、送什麼。
+- `claude_web_fallback(charge)`：bot 自己的網搜在 SearXNG 壞掉時的備援，請 search-mcp 打 Claude 網搜、花費記在 `charge`；
+  `WEB_TICKETS`：這種請求登記的號碼牌 → 算誰的。
 
 規則：
 - 只認 `Authorization: Bearer <HERMES_API_KEY>`；通知端點的 `X-Notify-Secret` 在這裡無效，反過來也一樣。
@@ -20,7 +25,8 @@
 - 整段回應（含串流）都拿著 GPU 閘門，和插話、/askai 排同一個隊；串流每寫出一塊就續租，租約到期代表卡住、放鎖。
 - 不重試、不改請求內容（溫度、思考開關都照對方給的）；只補 `max_tokens` 上限與串流的 `stream_options.include_usage`。
 - 每次請求記一行 `llm_usage`（功能名 hermes），和 bot 自己的請求同一個檔。
-- Claude 轉送端點：只認 `x-api-key: <HERMES_RELAY_KEY>`（Anthropic 套件送的是這個）；工作編號在 `relay_job_header`
+- Claude 轉送端點：只認 `x-api-key: <HERMES_RELAY_KEY>`（Hermes 映像裡的 anthropic 套件 0.x 送的是這個；2.x 改送
+  `Authorization: Bearer`，Hermes 升級後要重新核對）；工作編號在 `relay_job_header`
   （Hermes 的 `session_affinity_header`），沒有或不認得就拒絕並通知群主，不扣任何人的額度；模型只放行那件工作選的。
   每次都做一樣的刪改：拿掉取樣參數（新模型收到就 400）、快速模式與指定地區（加價）、Anthropic 代連 MCP 與程式執行容器、
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
@@ -34,7 +40,9 @@
   `billing_error`、`x-should-retry: false`（回 429 Hermes 會一直重送）；回來後照 `message_start` 的輸入、快取與最後一個
   `message_delta` 的輸出結算。結算丟到背景：對方中途斷線時處理函式會被取消，已經收到的用量照樣記。上游回錯（4xx、5xx）
   撤銷預扣；送出了卻一點用量都沒收到（對方中途斷線、被叫停）時照輸入的估計結算：輸入可能已經算錢了，輸出還沒開始，
-  不保留輸出那一半。用量帳寫不進去就拒絕、通知群主。
+  不保留輸出那一半。用量帳寫不進去就拒絕、通知群主。上游回的錯照 `anthropic_client.classify_status` 分類：工作區或組織
+  的上限、預付額度、月上限、金鑰這類帳號那邊的錯通知群主（`_ACCOUNT_ERRORS`）；整個組織用不了的、或乾爹工作區自己的，
+  再記進 Claude 狀態（交辦研究照它停收單）。
 
 例外與決策：
 - 等閘門最多 `proxy_max_wait_seconds`，超過回 503＋Retry-After：Hermes 自己會退避重試，在外面等比在 bot 裡排一長串好。
@@ -49,24 +57,33 @@ import contextlib
 import hmac
 import json
 import logging
+import math
+import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 import aiohttp
 from aiohttp import web
 
+from llm.client.anthropic_client import classify_status
 from llm.client.http_client import LlmAPIError, LlmHttpClient, is_unreachable
 from llm.client.gpu_gate import GpuBusy, gpu_exclusive, imagegen_busy, wait_at_most
 from llm.client.backend_admin import admin_for
+from llm.retrievers.intel.client import ask_web_fallback
+from llm.retrievers.web.searxng import WebRetrievalOutcome
+from llm.retrievers.web.tools import (
+    CLAUDE_WEB_DAILY_LIMIT, CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
+)
 from services.claude_usage import (
-    SPONSOR, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart, estimate_usd, get_ledger,
-    part_from_usage,
+    NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart,
+    estimate_usd, get_ledger, part_from_usage,
 )
 from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage, note_claude_outcome
 from sys_settings import switches
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
+from sys_settings.notify_settings import WEB_TICKET_HEADER
 from utils import owner_alerts
 from utils.background_tasks import spawn
 
@@ -407,6 +424,10 @@ class _Meter:
         self.model = model
         self.usage: dict[str, Any] = {}
         self.transformations = 0
+        #: 回應裡網搜結果的網址（只有 Claude 網搜備援那條會有：Hermes 那條轉送前就拿掉了伺服器端工具）
+        self.urls: list[str] = []
+        #: 收到最後的用量了沒（串流的 `message_delta`、非串流的整份）；沒收到時 `usage` 只有開頭的輸入
+        self.finished = False
         self._buffer = b""
 
     @property
@@ -420,6 +441,16 @@ class _Meter:
             self.usage.update(message["usage"])
         if isinstance(message.get("input_transformations"), list):
             self.transformations += len(message["input_transformations"])
+        for block in message.get("content") if isinstance(message.get("content"), list) else []:
+            self._feed_block(block)
+
+    def _feed_block(self, block: Any) -> None:
+        if not isinstance(block, Mapping) or block.get("type") != "web_search_tool_result":
+            return
+        for item in block.get("content") if isinstance(block.get("content"), list) else []:
+            url = item.get("url") if isinstance(item, Mapping) and item.get("type") == "web_search_result" else None
+            if isinstance(url, str) and url and url not in self.urls:
+                self.urls.append(url)
 
     def feed_sse(self, chunk: bytes) -> None:
         self._buffer += chunk.replace(b"\r\n", b"\n")
@@ -438,9 +469,40 @@ class _Meter:
                     self.feed_message(data["message"])
                 elif data.get("type") == "message_delta" and isinstance(data.get("usage"), Mapping):
                     self.usage.update(data["usage"])
+                    self.finished = True
+                elif data.get("type") == "content_block_start":
+                    self._feed_block(data.get("content_block"))   # 網搜結果整塊在開頭這一則裡
 
     def parts(self):
         return [part_from_usage(self.model, self.usage)]
+
+
+#: 上游回這幾種錯代表帳號那邊要人處理（工作區或組織的花費上限、預付額度、月上限、金鑰或權限）：通知群主
+_ACCOUNT_ERRORS = frozenset({"workspace_limit", "org_limit", "credit", "spend_limit", "auth"})
+#: 其中整個組織都用不了的（不分工作區）
+_ORG_ERRORS = frozenset({"org_limit", "credit", "spend_limit"})
+
+
+def _note_upstream_error(status: int, data: bytes, workspace: str) -> None:
+    """上游回錯時：帳號那邊的錯（`_ACCOUNT_ERRORS`）通知群主，整個組織用不了的、或乾爹工作區自己的上限與金鑰，再記進
+    Claude 狀態（交辦研究照它停收單：研究記在乾爹工作區，夜間工作區的金鑰壞了不該擋研究）；其他 5xx 照舊只記狀態碼；
+    其他 4xx 多半是這一個請求的問題，只留 log。"""
+    error: Any = {}
+    try:
+        parsed = json.loads(data)
+        error = parsed.get("error") if isinstance(parsed, dict) else {}
+    except ValueError:
+        pass
+    error = error if isinstance(error, dict) else {}
+    details = error.get("details") if isinstance(error.get("details"), dict) else {}
+    kind = classify_status(status, str(error.get("message") or ""), details.get("error_code")).kind
+    if kind in _ACCOUNT_ERRORS:
+        if kind in _ORG_ERRORS or workspace == SPONSOR:
+            note_claude_outcome(kind, alert=True)
+        owner_alerts.emit("claude_api", kind, f"Claude API 回錯（{kind}，HTTP {status}），經轉送的請求沒送成："
+                                              f"{str(error.get('message') or '')[:200]}")
+    elif status >= 500:
+        note_claude_outcome(f"relay_{status}")
 
 
 def _real_prices() -> Mapping[str, ClaudeModelPrice]:
@@ -567,9 +629,14 @@ class ClaudeRelay:
                 if name.lower() in _PASS_HEADERS or name.lower().startswith(_PASS_HEADER_PREFIXES)}
 
     async def _forward(self, request: web.Request, body: dict[str, Any], headers: dict[str, str], job: RelayJob,
-                       job_id: str, reservation: Reservation, input_tokens: int) -> web.StreamResponse:
+                       job_id: str, reservation: Reservation, input_tokens: int, *, meter: Optional[_Meter] = None,
+                       feature: str = "hermes-claude", unfinished: Optional[list[UsagePart]] = None
+                       ) -> web.StreamResponse:
+        """送到上游、回應原樣交回，用量記在 `job`。`meter` 給了就用它讀用量（呼叫端之後要看回應內容時），
+        沒給照 `job.model` 新建；`feature` 是 `llm_usage` 那行的功能名；`unfinished`：串流中途斷掉、沒收到最後的用量時
+        改照這份結算（不給就照已經收到的那部分）。上游回錯時照錯誤種類判斷要不要通知群主（`_note_upstream_error`）。"""
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
-        meter = _Meter(job.model)
+        meter = meter or _Meter(job.model)
         outcome = "keep"   # keep＝沒收到用量（照輸入估計結算）、release＝撤銷（上游沒收）、settle＝照用量結算
         url = self.settings.relay_upstream.rstrip("/") + "/v1/messages"
         try:
@@ -579,14 +646,14 @@ class ClaudeRelay:
                     outcome = "release"
                     data = await upstream.read()
                     logger.warning("Claude 轉送：上游回 %s job=%s：%s", upstream.status, job_id, data[:300])
-                    if upstream.status >= 500:
-                        note_claude_outcome(f"relay_{upstream.status}")
+                    _note_upstream_error(upstream.status, data, job.charge.workspace)
                     return web.Response(status=upstream.status, body=data, headers=passed)
                 note_claude_outcome()
                 if not body.get("stream"):
                     data = await upstream.read()
                     try:
                         meter.feed_message(json.loads(data))
+                        meter.finished = True
                     except ValueError:
                         pass
                     outcome = "settle" if meter.seen else "keep"
@@ -610,14 +677,18 @@ class ClaudeRelay:
             return _anthropic_error(502, "api_error", f"連不上 Claude：{type(exc).__name__}", retry=True)
         finally:
             # 處理函式被取消（對方斷線）時也要記帳：丟到背景做
-            if outcome == "settle":
-                spawn(self._settle(job, job_id, reservation, meter.parts(), meter.transformations), name="Claude 轉送結算")
+            if outcome == "settle" and unfinished is not None and not meter.finished:
+                logger.warning("Claude 轉送：串流中途斷掉、沒收到最後的用量，照保守的估計結算 job=%s", job_id)
+                spawn(self._settle(job, job_id, reservation, unfinished, feature=feature), name="Claude 轉送結算（中途斷掉）")
+            elif outcome == "settle":
+                spawn(self._settle(job, job_id, reservation, meter.parts(), meter.transformations, feature=feature),
+                      name="Claude 轉送結算")
             elif outcome == "release":
                 spawn(self._release(job, reservation), name="Claude 轉送撤銷預扣")
             else:
                 logger.warning("Claude 轉送：沒收到用量，照輸入的估計結算 job=%s", job_id)
-                spawn(self._settle(job, job_id, reservation, [UsagePart(job.model, input_tokens=input_tokens)]),
-                      name="Claude 轉送結算（只算輸入）")
+                spawn(self._settle(job, job_id, reservation, [UsagePart(meter.model, input_tokens=input_tokens)],
+                                   feature=feature), name="Claude 轉送結算（只算輸入）")
 
     async def _release(self, job: RelayJob, reservation: Reservation) -> None:
         try:
@@ -626,7 +697,7 @@ class ClaudeRelay:
             job.settling -= 1
 
     async def _settle(self, job: RelayJob, job_id: str, reservation: Reservation, parts: list[UsagePart],
-                      transformations: int = 0) -> None:
+                      transformations: int = 0, *, feature: str = "hermes-claude") -> None:
         try:
             try:
                 settled = await self.ledger.asettle(reservation, parts)
@@ -636,7 +707,197 @@ class ClaudeRelay:
                 return
             job.spent_usd += settled.cost_usd
             job.notices.extend(settled.notices)
-            logger.info("llm_usage feature=hermes-claude job=%s model=%s usd=%.4f transformations=%d",
-                        job_id, job.model, settled.cost_usd, transformations)
+            logger.info("llm_usage feature=%s job=%s model=%s usd=%.4f transformations=%d",
+                        feature, job_id, parts[-1].model if parts else job.model, settled.cost_usd, transformations)
         finally:
             job.settling -= 1      # 花費與門檻記好了才算寫完
+
+
+# ── Claude 網搜備援的轉送端點 ──
+
+#: bot 自己的網搜請 search-mcp 代打 Claude 網搜時登記的號碼牌 → 算誰的（`claude_web_fallback`）
+WEB_TICKETS = RelayJobs()
+#: 預扣時另外加上的輸入估計（token）：搜到的網頁會整段算成輸入，只看請求本文會估太少
+_WEB_RESULT_TOKENS = 20_000
+#: 網搜轉送收的請求本文上限（位元組）：裡面只有一句查詢字
+_WEB_MAX_BODY_BYTES = 64 * 1024
+#: 查詢字最多幾個字
+_WEB_QUERY_CHARS = 500
+
+
+def web_query(body: Any) -> Optional[str]:
+    """網搜轉送收到的請求裡的查詢字。只收 Claude 網搜備援的樣子：指定的模型、只帶一個網搜工具、只有一則 user 文字；
+    其他都回 None。"""
+    if not isinstance(body, dict) or body.get("model") != CLAUDE_WEB_MODEL:
+        return None
+    tools = body.get("tools")
+    if not (isinstance(tools, list) and len(tools) == 1 and isinstance(tools[0], dict)
+            and str(tools[0].get("type") or "").startswith("web_search_")):
+        return None
+    messages = body.get("messages")
+    if not (isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict)
+            and messages[0].get("role") == "user"):
+        return None
+    content = messages[0].get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list) and content and all(isinstance(b, dict) and b.get("type") == "text" for b in content):
+        text = "".join(str(b.get("text") or "") for b in content)
+    else:
+        return None
+    text = text.strip()
+    return text if 0 < len(text) <= _WEB_QUERY_CHARS else None
+
+
+def web_search_body(query: str, *, stream: bool) -> dict[str, Any]:
+    """網搜轉送實際送出的請求：模型、工具、system、輸出上限、思考都照這裡的，對方給的只取查詢字與要不要串流。"""
+    body: dict[str, Any] = {
+        "model": CLAUDE_WEB_MODEL, "max_tokens": CLAUDE_WEB_MAX_TOKENS,
+        "system": [{"type": "text", "text": CLAUDE_WEB_SYSTEM}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": query}]}],
+        "tools": [dict(CLAUDE_WEB_TOOL)], "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+    }
+    if stream:
+        body["stream"] = True
+    return body
+
+
+class WebSearchRelay(ClaudeRelay):
+    """Claude 網搜備援的轉送端點 `/websearch/v1/messages`（Anthropic 格式）：search-mcp 用 anthropic 套件打這裡，
+    bot 檢查開關與每天次數、換上工作區的金鑰、重新組請求、預扣與結算（送出與結算沿用 `ClaudeRelay`）。
+
+    - 只認通知伺服器的共用密鑰（compose 給 search-mcp 的也是這把；新版 anthropic 套件放在 `Authorization: Bearer`、
+      舊版放 `x-api-key`，兩種都收）；Hermes 的轉送金鑰、`X-Notify-Secret` 標頭在這裡無效。
+    - 開關：`claude_web_fallback_mode` 是 off 回 403；record 只記一行查詢字、回 403（總開關關著也照記，接線對不對
+      看得到）；on 時總開關 `claude_mode` 不是 on 也回 403。
+    - 每天 `CLAUDE_WEB_DAILY_LIMIT` 次（全功能共用，從用量帳讀；還在預扣中的每筆先算一次，同時打進來的不會一起超過）：
+      用完回 402，訊息是給模型轉告的 `WEB_FALLBACK_EXHAUSTED`；用到最後一次時通知群主。串流中途斷掉、沒收到最後的
+      用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
+    - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`claude_web_fallback`）就記那張牌；沒帶時
+      正好一件 Hermes 工作在跑就記那件（那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件，交報告時附上
+      來源），分不出是哪件就記夜間工作區。號碼牌不對（偽造、已經收回）回 403，不扣任何人的額度。"""
+
+    def __init__(self, settings: HermesSettings, secret: str, *, tickets: RelayJobs = WEB_TICKETS,
+                 jobs: RelayJobs = RELAY_JOBS, ledger: Optional[ClaudeLedger] = None,
+                 claude_settings: Optional[ClaudeSettings] = None,
+                 prices: Callable[[], Mapping[str, ClaudeModelPrice]] = _real_prices) -> None:
+        super().__init__(settings, jobs=jobs, ledger=ledger, claude_settings=claude_settings, prices=prices)
+        self.secret = secret
+        self.tickets = tickets
+
+    def add_routes(self, app: web.Application) -> None:
+        app.router.add_post("/websearch/v1/messages", self.handle_messages)
+
+    def _authorized(self, request: web.Request) -> bool:
+        """新版 anthropic 套件把金鑰放在 `Authorization: Bearer`，舊版放 `x-api-key`：兩種都收，比的都是共用密鑰。"""
+        bearer = request.headers.get("Authorization", "")
+        presented = request.headers.get("x-api-key") or (bearer[len(_BEARER):] if bearer.startswith(_BEARER) else "")
+        token = presented.encode("utf-8", "surrogateescape")
+        return bool(self.secret) and hmac.compare_digest(token, self.secret.encode("utf-8"))
+
+    def _payer(self, request: web.Request):
+        """這次算誰的：回（記帳用的名字, 花費算進哪件, 預扣的 Charge），不能記帳時回錯誤回應。"""
+        ticket = request.headers.get(WEB_TICKET_HEADER, "")
+        if ticket:
+            job = self.tickets.get(ticket)
+            if job is None:
+                logger.warning("Claude 網搜轉送：號碼牌不對或已經收回 remote=%s", request.remote)
+                return _anthropic_error(403, "permission_error", "號碼牌不對或已經收回", retry=False)
+            return f"web-{job.charge.ref or job.charge.feature}", job, job.charge
+        found = self.jobs.only()
+        if found is not None:
+            job_id, job = found
+            if job.spent_usd >= job.budget_usd:
+                logger.info("Claude 網搜轉送：工作 %s 的預算用完了，不查", job_id)
+                return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")
+            return job_id, job, Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id, ref=job_id)
+        charge = Charge(NIGHTLY, "web_fallback", ref="hermes")
+        return "web-hermes", RelayJob(charge, CLAUDE_WEB_MODEL, math.inf, CLAUDE_WEB_MAX_TOKENS), charge
+
+    async def handle_messages(self, request: web.Request) -> web.StreamResponse:
+        if not self._authorized(request):
+            logger.warning("Claude 網搜轉送：金鑰不符 remote=%s", request.remote)
+            return _anthropic_error(401, "authentication_error", "金鑰不符", retry=False)
+        current = switches.current()
+        if current.claude_web_fallback_mode == "off":
+            return _anthropic_error(403, "permission_error", "Claude 網搜備援沒開", retry=False)
+        try:
+            body = json.loads(await request.clone(client_max_size=_WEB_MAX_BODY_BYTES).read())
+        except web.HTTPRequestEntityTooLarge:
+            return _anthropic_error(413, "request_too_large", "請求本文太大", retry=False)
+        except ValueError:
+            return _anthropic_error(400, "invalid_request_error", "請求本文不是 JSON", retry=False)
+        query = web_query(body)
+        if query is None:
+            return _anthropic_error(400, "invalid_request_error",
+                                    "這裡只收 Claude 網搜備援：指定的模型、一個網搜工具、一句查詢字", retry=False)
+        if current.claude_web_fallback_mode == "record":
+            logger.info("Claude 網搜備援（只記錄、沒有搜）query=%r", query[:80])
+            return _anthropic_error(403, "permission_error", "Claude 網搜備援只記錄、沒有搜", retry=False)
+        if current.claude_mode != "on":
+            return _anthropic_error(403, "permission_error", "線上模型暫停中", retry=False)
+        payer = self._payer(request)
+        if isinstance(payer, web.Response):
+            return payer
+        job_id, job, charge = payer
+        api_key = self._workspace_key(charge.workspace)
+        if not api_key:
+            return _anthropic_error(403, "permission_error", f"{charge.workspace} 工作區沒有設 Claude 金鑰", retry=False)
+        price = self._prices().get(CLAUDE_WEB_MODEL)
+        if price is None:
+            return _anthropic_error(400, "invalid_request_error", f"價目表沒有 {CLAUDE_WEB_MODEL}", retry=False)
+        try:
+            used = await self.ledger.aweb_searches_today()
+        except LedgerError as exc:
+            logger.warning("Claude 網搜轉送：讀不到今天用了幾次，不查：%s", exc)
+            return _anthropic_error(503, "api_error", "讀不到今天的網搜次數", retry=False)
+        if used >= CLAUDE_WEB_DAILY_LIMIT:
+            return _anthropic_error(402, "billing_error", WEB_FALLBACK_EXHAUSTED, retry=False)
+
+        out = web_search_body(query, stream=body.get("stream") is True)
+        input_tokens = len(json.dumps(out, ensure_ascii=False).encode("utf-8")) // _BYTES_PER_TOKEN + _WEB_RESULT_TOKENS
+        estimate = estimate_usd(CLAUDE_WEB_MODEL, {CLAUDE_WEB_MODEL: price}, input_tokens=input_tokens,
+                                max_tokens=CLAUDE_WEB_MAX_TOKENS) + WEB_SEARCH_USD
+        try:
+            reservation = await self.ledger.areserve(charge, estimate)
+        except QuotaExceeded as exc:
+            return _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）")
+        except LedgerError as exc:
+            logger.error("Claude 網搜轉送：用量帳寫不進去，拒絕：%s", exc)
+            owner_alerts.emit("claude_ledger", "web_search", f"Claude 用量帳寫不進去，網搜備援先拒絕：{exc}")
+            return _quota_error("用量帳寫不進去，先不送")
+        headers = {"x-api-key": api_key, "content-type": "application/json",
+                   "anthropic-version": request.headers.get("anthropic-version") or _DEFAULT_API_VERSION}
+        meter = _Meter(CLAUDE_WEB_MODEL)
+        # 串流中途斷掉時搜尋多半已經做了、也算錢了：照估計的輸入加一次搜尋結算，每天的次數才不會少算
+        unfinished = [UsagePart(CLAUDE_WEB_MODEL, input_tokens=input_tokens, web_searches=1)]
+        response = await self._forward(request, out, headers, job, job_id, reservation, input_tokens, meter=meter,
+                                       feature="web_fallback", unfinished=unfinished)
+        if meter.seen:
+            searches = part_from_usage(meter.model, meter.usage).web_searches
+            job.sources.extend(url for url in meter.urls if url not in job.sources)
+            if searches and used + searches >= CLAUDE_WEB_DAILY_LIMIT:
+                owner_alerts.emit("claude_web_fallback", "daily",
+                                  f"今天第 {used + searches} 次 Claude 網搜備援（每天最多 {CLAUDE_WEB_DAILY_LIMIT} 次），"
+                                  "之後今天都不再用；SearXNG 可能壞了")
+            logger.info("Claude 網搜備援 job=%s 網頁=%d 今天第 %d 次", job_id, len(meter.urls), used + searches)
+        return response
+
+
+def claude_web_fallback(charge: Charge, *, ask: Optional[Callable[..., Awaitable[Optional[WebRetrievalOutcome]]]] = None
+                        ) -> Callable[[str, str], Awaitable[Optional[WebRetrievalOutcome]]]:
+    """bot 自己的網搜（插話、/askai、乾爹串）在 SearXNG 壞掉時的備援（給 `WebSearchTools(fallback=)`、
+    `with_fallback`）：請 search-mcp 打 Claude 網搜，花費記在 `charge`。每次登記一張號碼牌（`WEB_TICKETS`），經 MCP
+    交給 search-mcp，它放進轉送請求的標頭、轉送端點照牌記帳；回來就收回。開關 `claude_web_fallback_mode` 是 off 時
+    直接回 None（不繞一圈）；record 照樣請 search-mcp，轉送端點記一行，接線對不對在開之前就看得到。
+    不用、沒查成回 None（照原本的錯誤處理）。`ask` 給測試換掉 MCP 那一段。"""
+    async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
+        if switches.current().claude_web_fallback_mode == "off":
+            return None
+        ticket = secrets.token_urlsafe(24)
+        WEB_TICKETS.register(ticket, RelayJob(charge, CLAUDE_WEB_MODEL, math.inf, CLAUDE_WEB_MAX_TOKENS))
+        try:
+            return await (ask or ask_web_fallback)(query, kind, ticket)
+        finally:
+            WEB_TICKETS.unregister(ticket)
+    return fallback

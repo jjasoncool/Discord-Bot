@@ -51,7 +51,8 @@ from llm.preprocess.vision_image import (
     remote_image,
 )
 from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_line, personal_notices
-from services.llm_service import ClaudeCall, LLMService, claude_call, claude_web_fallback, model_swap_in_progress
+from services.llm_proxy import claude_web_fallback
+from services.llm_service import ClaudeCall, LLMService, claude_call, model_swap_in_progress
 from sys_settings import switches
 from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
@@ -539,7 +540,9 @@ async def _keyword_web_search(query: str, intent, screen, fallback=_LOCAL_WEB_FA
     outcome = await search_web(query, settings=WEB_SETTINGS, categories=intent.categories, time_range=intent.time_range,
                                language=intent.language, logger_override=logger)
     note: dict = {}
-    outcome = await with_fallback(outcome, query, "general", fallback, note)
+    # 新聞題的查詢字剝掉了「最近、新聞」這類字：照路由告訴備援是新聞，Claude 才知道要查最新的
+    kind = "news" if intent.categories == "news" else "general"
+    outcome = await with_fallback(outcome, query, kind, fallback, note)
     outcome.meta.update(note)
     if reason:
         outcome.meta["name_check"] = reason

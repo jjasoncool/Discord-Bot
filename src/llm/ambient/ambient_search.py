@@ -53,7 +53,7 @@ from llm.retrievers.web import WebSearchTools
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ONE_CHANNEL_TOOL
 from llm.retrievers.web.tools import WEB_SEARCH_TOOL
 from services.claude_usage import NIGHTLY, Charge
-from services.llm_service import claude_web_fallback
+from services.llm_proxy import claude_web_fallback
 from sys_settings import switches
 from sys_settings.llm_settings import AmbientSearchSettings, AskAIIntelSettings, AskAIWebSettings
 from utils import hot_files

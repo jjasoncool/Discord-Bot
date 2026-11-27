@@ -19,7 +19,7 @@
   - `settle(reservation, parts)` → `Settled`：照實際用量結算；回這筆花了多少、這次新跨過的提醒門檻（每期每個對象只回一次）。
   - `release(reservation)`：沒送出去（送出前就失敗）撤銷預扣。
   - `spent(workspace, user_id=)`：本期已用多少（含還沒結算的預扣）；`period()`：本期起訖。
-  - `web_searches_today()`：今天（本機時區）Claude 網搜用了幾次；重啟後補回每天的計數用。
+  - `web_searches_today()`：今天（本機時區）Claude 網搜用了幾次（網搜備援還沒結算的每筆先算一次）；重啟後補回每天的計數用。
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數（主控台）。
   - `spent_by_refs(refs)`：乾爹工作區裡這幾個 `ref`（乾爹串的 id）各花了多少（不分期，過往對話列每串花費用）。
   - `last_used`：最近一次結算或總覽算到的各對象（`pool`、`nightly`、`user:<id>`）→（已用, 上限），狀態面板不必查資料庫。
@@ -132,7 +132,11 @@ _SQL_RELEASE = (f"UPDATE {_USAGE} SET status = '{RELEASED}', cost_usd = 0, settl
                 f" WHERE id = %s AND status = '{RESERVED}' RETURNING id")
 _SQL_NOTICE = (f"INSERT INTO {_NOTICES} (period_start, scope, level) VALUES (%s, %s, %s)"
                " ON CONFLICT DO NOTHING RETURNING level")
-_SQL_WEB_TODAY = f"SELECT COALESCE(SUM(web_searches), 0) FROM {_USAGE} WHERE status = '{SETTLED}' AND created_at >= %s"
+#: 今天的 Claude 網搜次數：結算過的照實際；網搜備援還在預扣中（送出了、還沒結算）的每筆先算一次，同時打進來的幾個
+#: 請求才不會都讀到同一個數字、一起超過每天的上限
+_SQL_WEB_TODAY = (f"SELECT COALESCE(SUM(CASE WHEN status = '{SETTLED}' THEN web_searches"
+                  f" WHEN status = '{RESERVED}' AND feature = 'web_fallback' THEN 1 ELSE 0 END), 0)"
+                  f" FROM {_USAGE} WHERE created_at >= %s")
 _SQL_BY_FEATURE = (f"SELECT workspace, feature, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
                    f" WHERE status <> '{RELEASED}' AND created_at >= %s AND created_at < %s"
                    " GROUP BY workspace, feature ORDER BY 3 DESC")

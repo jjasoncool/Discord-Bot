@@ -10,14 +10,16 @@ endpoint：
   有設共用密鑰（環境變數 NOTIFY_SHARED_SECRET）時，要帶 header X-Notify-Secret，不符回 401；沒設就不驗、啟動時警告一次。
 - GET  /v1/models、POST /v1/chat/completions — Hermes 的模型端點（`services.llm_proxy`），只認 Bearer HERMES_API_KEY；
   沒設金鑰就不掛。兩組端點各驗各的鑰匙，互不通用。
-- POST /claude/web_search — search-mcp 在 SearXNG 壞掉時請 bot 代查 Claude 網搜；驗跟通知同一把密鑰，而且沒設密鑰就不掛
-  （會花錢）。正好一件 Hermes 工作在跑就記在那件工作的帳上，否則記夜間工作區。
+- POST /{sponsor|nightly}/v1/messages — Hermes 打 Claude 的轉送（`services.llm_proxy.ClaudeRelay`），只認 HERMES_RELAY_KEY；
+  沒設就不掛。
+- POST /websearch/v1/messages — search-mcp 在 SearXNG 壞掉時打 Claude 網搜的轉送（`services.llm_proxy.WebSearchRelay`）；
+  只認通知的共用密鑰（放在 anthropic 套件帶金鑰的標頭：`Authorization: Bearer` 或 `x-api-key`），沒設密鑰就不掛
+  （會花錢）。開關、每天次數、算誰的都在那裡。
 """
 import asyncio
 import hmac
 import logging
 import time
-from dataclasses import asdict
 from functools import partial
 from aiohttp import web
 from typing import Callable, Coroutine, Dict, Optional
@@ -25,8 +27,7 @@ from typing import Callable, Coroutine, Dict, Optional
 from utils.logger_config import get_article_monitor_logger
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
-from services.claude_usage import NIGHTLY, Charge
-from services.llm_proxy import RELAY_JOBS, ClaudeRelay, LlmProxy
+from services.llm_proxy import ClaudeRelay, LlmProxy, WebSearchRelay
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.notify_settings import SECRET_HEADER, NotifyServerSettings
 
@@ -107,10 +108,10 @@ class NotifyServer:
         self.claude_relay_enabled = bool(self.hermes_settings.relay_key)
         if self.claude_relay_enabled:
             ClaudeRelay(self.hermes_settings).add_routes(self._app)
-        # search-mcp（給 Hermes 的網路搜尋）在 SearXNG 壞掉時請 bot 代查 Claude 網搜：會花錢，沒設密鑰就不開
-        self.claude_web_search_enabled = bool(self.settings.shared_secret)
-        if self.claude_web_search_enabled:
-            self._app.router.add_post("/claude/web_search", self._handle_claude_web_search)
+        # search-mcp 在 SearXNG 壞掉時經這裡打 Claude 網搜：會花錢，沒設密鑰就不開
+        self.web_search_relay_enabled = bool(self.settings.shared_secret)
+        if self.web_search_relay_enabled:
+            WebSearchRelay(self.hermes_settings, self.settings.shared_secret).add_routes(self._app)
 
     async def start(self, port: int = NOTIFY_SERVER_PORT) -> None:
         """啟動 HTTP 伺服器。"""
@@ -145,45 +146,6 @@ class NotifyServer:
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "sources": list(self._handlers.keys())})
-
-    async def _handle_claude_web_search(self, request: web.Request) -> web.Response:
-        """search-mcp 請 bot 代查一次 Claude 網搜（`llm_service.claude_web_search`：開關、每天次數、記帳都在那裡）。
-        正好一件 Hermes 工作在跑就記在那件工作的帳上：那件的預算用完就不查，花費、新跨過的門檻算進那件、來源記進那件
-        （交報告時附上）；分不出是哪件就記夜間工作區。回 {"outcome": null}（不用或沒查成，照原本的錯誤處理）或
-        {"results", "answers", "meta"}。"""
-        if not self._authorized(request):
-            logger.warning("拒絕 Claude 網搜代查：密鑰不符 remote=%s", request.remote)
-            return web.json_response({"error": "密鑰不符"}, status=401)
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        query = str((body or {}).get("query") or "").strip()
-        if not query:
-            return web.json_response({"error": "query 不能是空的"}, status=400)
-        # 用到才載：llm_service 很大，通知伺服器啟動不必帶它
-        from services.llm_service import claude_web_search, web_search_call
-
-        found = RELAY_JOBS.only()
-        if found is not None:
-            job_id, job = found
-            if job.spent_usd >= job.budget_usd:
-                logger.info("Claude 網搜代查：工作 %s 的預算用完了，不查", job_id)
-                return web.json_response({"outcome": None})
-            charge = Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id, ref=job_id)
-        else:
-            job, charge = None, Charge(NIGHTLY, "web_fallback", ref="hermes")
-        call = web_search_call(charge)
-        outcome = await claude_web_search(query, call=call, kind=str((body or {}).get("kind") or "general"))
-        if job is not None:
-            job.spent_usd += call.spent_usd
-            job.notices.extend(call.notices)
-        if outcome is None:
-            return web.json_response({"outcome": None})
-        if job is not None and outcome.meta.get("source") == "claude":
-            job.sources.extend(hit.url for hit in outcome.results if hit.url and hit.url not in job.sources)
-        return web.json_response({"results": [asdict(hit) for hit in outcome.results], "answers": list(outcome.answers),
-                                  "meta": outcome.meta})
 
     async def _handle_notify(self, request: web.Request) -> web.Response:
         """通用通知入口：依 path parameter {source} 分派到對應處理函式。"""

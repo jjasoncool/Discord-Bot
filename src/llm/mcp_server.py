@@ -16,30 +16,40 @@ search-mcp 容器、也只該有一個行程在寫，所以 bot 不直接 import
 網路搜尋（`internet_search`，名稱在 `sys_settings.search_settings.INTERNET_SEARCH_TOOL`）：給 Hermes 用（它連不到外網），
 包 /askai 同一份 `WebSearchTools`（SearXNG、題目類型的路由），/askai 讀工具清單時濾掉這個。查詢字送出前檢查群友名字，
 名字片段讀 bot 匯出的那份（`llm.persona.member_names.exported_name_parts`），還沒匯出時也當成有問題（記下或擋，
-照 `AskAIWebSettings.name_check`）。SearXNG 壞掉時改請 bot 代查 Claude 網搜（`bot_web_fallback`：POST bot 的
-`/claude/web_search`，帶通知伺服器的共用密鑰；`NOTIFY_BOT_URL` 或密鑰沒設就不代查）。開關、每天次數、記帳都在 bot 那邊。
+照 `AskAIWebSettings.name_check`）。
+
+Claude 網搜備援（`relay_web_fallback`）：SearXNG 壞掉（重查一次也一樣）時，這裡用 Claude 客戶端（anthropic 套件，
+多階段建置只裝在 search-mcp 的映像）打 bot 的網搜轉送端點 `NOTIFY_BOT_URL` + `/websearch`，金鑰是通知伺服器的共用密鑰；
+bot 換上工作區的金鑰、檢查開關與每天次數、記帳。兩種來源：
+  - Hermes 叫 `internet_search`：SearXNG 壞了才用，算誰的由 bot 決定（正好一件工作在跑就記那件，否則記夜間）
+  - bot 自己的網搜壞掉時也叫 `internet_search`，號碼牌放在 MCP 的 `_meta`（`WEB_TICKET_META`，模型看不到、Hermes 帶不了）：
+    這時不再查 SearXNG，直接打 Claude，號碼牌放進轉送請求的標頭讓 bot 照牌記帳，結果原樣交回（`outcome_payload`）
+`NOTIFY_BOT_URL` 或密鑰沒設就不用備援。
 """
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import logging
 import time
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Mapping, Optional
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
+from llm.client.anthropic_client import ClaudeCallError, ClaudeClient
 from llm.persona.member_names import exported_name_parts, query_names_member
-import aiohttp
-
-from llm.retrievers.web.searxng import WebResult, WebRetrievalOutcome
-from llm.retrievers.web.tools import WebSearchTools
+from llm.retrievers.web.searxng import WebRetrievalOutcome
+from llm.retrievers.web.tools import (
+    CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WebFallback, WebSearchTools,
+    claude_web_outcome, claude_web_query, outcome_payload,
+)
 from services.search import SOURCES, DocumentNotFound, IndexTooNew, SearchIndex, default_index
 from sys_settings.llm_settings import AskAIWebSettings
-from sys_settings.notify_settings import SECRET_HEADER, NotifyServerSettings
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS
+from sys_settings.notify_settings import WEB_TICKET_HEADER, NotifyServerSettings
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS, WEB_TICKET_META
 
 logger = logging.getLogger(__name__)
 
@@ -139,36 +149,59 @@ async def _member_name_screen(query: str) -> Optional[str]:
     return query_names_member(query, parts)
 
 
-#: 請 bot 代查最多等幾秒（Claude 網搜一次約十幾秒）
-_BOT_FALLBACK_SECONDS = 60
+#: Claude 網搜備援一次最多等幾秒（搜一次加整理約十幾秒到半分鐘）、連不上或上游忙時重試幾次
+_WEB_FALLBACK_SECONDS = 60.0
+_WEB_FALLBACK_RETRIES = 1
+#: 打轉送端點時給 Claude 客戶端的工作區名：真正算哪個工作區由 bot 決定，這裡只是客戶端認金鑰用的名字
+_WEB_WORKSPACE = "websearch"
 
 
-def bot_web_fallback(settings: NotifyServerSettings):
-    """SearXNG 壞掉時請 bot 代查 Claude 網搜（給 `WebSearchTools(fallback=)`）；bot 網址或密鑰沒設回 None（不代查）。
-    bot 回錯、逾時、連不上都回 None，照原本的錯誤處理。"""
+@functools.lru_cache(maxsize=4)
+def _relay_client(base_url: str, secret: str) -> ClaudeClient:
+    """打 bot 網搜轉送端點的 Claude 客戶端，同一組網址與密鑰共用一個（連線池跟著重用，不每次新開）。"""
+    return ClaudeClient(keys={_WEB_WORKSPACE: secret}, base_url=base_url, timeout=_WEB_FALLBACK_SECONDS,
+                        max_retries=_WEB_FALLBACK_RETRIES)
+
+
+def relay_web_fallback(settings: NotifyServerSettings, *, ticket: str = "",
+                       client: Optional[ClaudeClient] = None) -> Optional[WebFallback]:
+    """SearXNG 壞掉時打 Claude 網搜（給 `WebSearchTools(fallback=)`）：用 Claude 客戶端（anthropic 套件，只裝在 search-mcp
+    的映像）打 bot 的網搜轉送端點（`/websearch`），金鑰、開關、每天次數、記帳都在 bot。`ticket` 是 bot 自己的網搜交來的
+    號碼牌，放進標頭讓 bot 照牌記帳。bot 網址或密鑰沒設回 None（不用）。
+    bot 回 402（今天的次數用完、額度不夠）時那句話是給模型轉告的，放進結果的 error；其他錯誤、映像還沒裝套件
+    （`no_sdk`）都回 None，照原本的錯誤處理。`client` 給測試換掉。"""
     if not (settings.bot_url and settings.shared_secret):
         return None
-    url = settings.bot_url.rstrip("/") + "/claude/web_search"
+    claude = client or _relay_client(settings.bot_url.rstrip("/") + "/websearch", settings.shared_secret)
 
     async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_BOT_FALLBACK_SECONDS)) as session:
-                async with session.post(url, json={"query": query, "kind": kind},
-                                        headers={SECRET_HEADER: settings.shared_secret}) as response:
-                    if response.status != 200:
-                        logger.warning("請 bot 代查 Claude 網搜失敗：HTTP %s", response.status)
-                        return None
-                    body = await response.json()
-        except Exception as exc:  # 邊界：代查失敗照 SearXNG 原本的錯誤回模型
-            logger.warning("請 bot 代查 Claude 網搜失敗：%s", exc)
+            reply = await claude.create(
+                workspace=_WEB_WORKSPACE, model=CLAUDE_WEB_MODEL, system=[{"type": "text", "text": CLAUDE_WEB_SYSTEM}],
+                messages=[{"role": "user", "content": [{"type": "text", "text": claude_web_query(query, kind)}]}],
+                max_tokens=CLAUDE_WEB_MAX_TOKENS, effort="low", tools=[CLAUDE_WEB_TOOL], cache_ttl="5m", fallbacks=False,
+                extra_headers={WEB_TICKET_HEADER: ticket} if ticket else None)
+        except ClaudeCallError as exc:
+            if exc.status == 402:
+                logger.info("Claude 網搜備援沒查：%s", exc)
+                return WebRetrievalOutcome(results=[], meta={"error": str(exc), "source": "claude_exhausted"})
+            logger.warning("Claude 網搜備援沒查成 kind=%s status=%s：%s", exc.kind, exc.status, exc)
             return None
-        if not isinstance(body, dict) or body.get("outcome", "") is None:
-            return None
-        results = [WebResult(**{k: hit.get(k) for k in ("title", "url", "snippet", "engine", "published_date")})
-                   for hit in body.get("results") or [] if isinstance(hit, dict)]
-        return WebRetrievalOutcome(results=results, answers=list(body.get("answers") or []), meta=dict(body.get("meta") or {}))
+        outcome = claude_web_outcome(reply.blocks, reply.text)
+        logger.info("Claude 網搜備援 kind=%s 號碼牌=%s 網頁=%d", kind, "有" if ticket else "沒有", len(outcome.results))
+        return outcome
 
     return fallback
+
+
+def _web_ticket(ctx: Optional[Context]) -> str:
+    """bot 放在 MCP `_meta` 的號碼牌（`WEB_TICKET_META`）；沒有就是空字串（不是經 MCP 請求叫的也算沒有）。"""
+    try:
+        meta = ctx.request_context.meta if ctx is not None else None
+    except ValueError:      # 不在請求裡（同一個行程直接叫工具）
+        meta = None
+    ticket = meta.get(WEB_TICKET_META) if isinstance(meta, Mapping) else None
+    return ticket if isinstance(ticket, str) else ""
 
 
 @server.tool(name=INTERNET_SEARCH_TOOL, description=(
@@ -177,9 +210,17 @@ def bot_web_fallback(settings: NotifyServerSettings):
     "currency（匯率，寫成「1 USD to TWD」）。結果是標題、網址、摘要與日期；直接答案（匯率、天氣）在 answers。"
     "不要查群友的名字或帳號：含群友名字的查詢字會被記下或擋掉。"
 ))
-async def internet_search(query: str, kind: str = "general") -> dict[str, Any]:
+async def internet_search(query: str, kind: str = "general", ctx: Optional[Context] = None) -> dict[str, Any]:
+    ticket = _web_ticket(ctx)
+    if ticket:
+        # bot 自己的 SearXNG 已經壞了（它查過、也重查過），這裡不再查一次，直接打 Claude 網搜；結果照原樣交回給 bot
+        fallback = relay_web_fallback(NotifyServerSettings(), ticket=ticket)
+        outcome = await fallback(query, kind) if fallback is not None else None
+        logger.info("internet_search（bot 的備援）kind=%s 結果=%s", kind,
+                    "沒查" if outcome is None else len(outcome.results))
+        return outcome_payload(outcome)
     tools = WebSearchTools(settings=AskAIWebSettings(), instructions="", screen=_member_name_screen,
-                           fallback=bot_web_fallback(NotifyServerSettings()))
+                           fallback=relay_web_fallback(NotifyServerSettings()))
     payload = json.loads(await tools.execute("web_search", {"query": query, "kind": kind}))
     call = tools.calls[-1] if tools.calls else {}
     logger.info("internet_search kind=%s 結果=%s 名字檢查=%s 錯誤=%s", kind, call.get("result_count"),

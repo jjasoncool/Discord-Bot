@@ -321,5 +321,40 @@ class WebSearchToolsTests(unittest.TestCase):
             self.assertIn("RuntimeError", self.run_tool(self.tools(), '{"query": "颱風"}')["error"])
 
 
+class ClaudeWebOutcomeTests(unittest.TestCase):
+    """Claude 網搜的回應換成搜尋結果、在 search-mcp 與 bot 之間來回傳。"""
+
+    def test_results_come_from_the_search_result_blocks(self):
+        from llm.retrievers.web.tools import claude_web_outcome
+
+        blocks = [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s1", "caller": {"type": "code_execution_20260120"},
+             "content": [{"type": "web_search_result", "title": "標題", "url": "https://n.example/1", "page_age": "2026-11-25",
+                          "encrypted_content": "x"},
+                         {"type": "web_search_result", "title": "重複", "url": "https://n.example/1"},
+                         {"type": "something_new", "url": "https://not.example"}]},
+            {"type": "web_search_tool_result", "tool_use_id": "s2",
+             "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
+            {"type": "text", "text": "- 重點一"},
+        ]
+        outcome = claude_web_outcome(blocks, " - 重點一 ")
+        self.assertEqual([(r.title, r.url, r.published_date, r.engine) for r in outcome.results],
+                         [("標題", "https://n.example/1", "2026-11-25", "claude")])
+        self.assertEqual(outcome.answers, ["- 重點一"])
+        self.assertEqual(outcome.meta["source"], "claude", "回答要附來源：with_fallback 照這個記")
+        self.assertEqual(claude_web_outcome(None, "").answers, [])
+
+    def test_the_payload_round_trip(self):
+        from llm.retrievers.web.tools import outcome_from_payload, outcome_payload
+
+        original = WebRetrievalOutcome(results=hits("2026-11-01"), answers=["答"], meta={"source": "claude", "error": None})
+        back = outcome_from_payload(json.loads(json.dumps(outcome_payload(original), ensure_ascii=False)))
+        self.assertEqual((back.results, back.answers, back.meta), (original.results, original.answers, original.meta))
+        self.assertEqual({"outcome": None}, outcome_payload(None))
+        for broken in (None, {"outcome": None}, {"results": []}, "x", {"meta": "x"}):
+            self.assertIsNone(outcome_from_payload(broken))
+
+
 if __name__ == "__main__":
     unittest.main()

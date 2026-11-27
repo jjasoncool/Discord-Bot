@@ -19,9 +19,6 @@
   模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`
   （細節在 `error_detail`：額度是哪個上限、API 錯誤的種類），呼叫端照它決定要不要改用本地模型。
-- `claude_web_search(query, charge=, kind=)`／`claude_web_fallback(charge)`（包成網搜工具要的 `fallback`）：SearXNG 壞掉時用 Claude 搜一次（開關 `claude_web_fallback_mode`、每天上限、
-  次數從用量帳讀），回和 SearXNG 同樣形狀的結果；網搜工具與 /askai 關鍵字搜尋把它當 `fallback` 交進去。要知道這次花了多少、
-  跨過哪些門檻（算進 Hermes 那件工作）就自己建 `web_search_call(charge)` 交進去（`call=`），用完讀它。
 - `note_claude_outcome(error_kind=)`：別的出口（轉送端點）打 Claude 的結果記進同一份狀態；`claude_unreachable()`：最近一次是失敗、
   而且就在十分鐘內（交辦研究看這個決定收不收單）。
 - `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
@@ -69,7 +66,6 @@ from llm.client.embedding_client import make_safe_llm_embedding
 from llm.client.anthropic_client import (
     CLAUDE_BLOCKS_KEY, PERSONAL_BLOCK_KEY, ClaudeCallError, ClaudeClient, ClaudeReply, to_claude_messages, to_claude_tools,
 )
-from llm.retrievers.web.searxng import WebResult, WebRetrievalOutcome
 from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, has_tool_call_text, tool_message
 from llm.preprocess.vision_image import is_universal_image, to_png_first_frame
 from llm.prompt.prompt_builder import build_prompt_bundle, local_guardrails_text
@@ -246,7 +242,7 @@ def _claude_ready() -> None:
 async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, Any]], turns: list[dict[str, Any]],
                        max_tokens: int, tools: Optional[list[dict[str, Any]]], tool_choice: Optional[dict[str, Any]],
                        trace_label: str) -> ClaudeReply:
-    """預扣 → 送 → 結算（記帳與錯誤處理只有這一份；`_claude_completion` 與 Claude 網搜備援共用）。"""
+    """預扣 → 送 → 結算（記帳與錯誤處理只有這一份，`_claude_completion` 用）。"""
     global _claude_disabled
     prices = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
     estimate = estimate_usd(model, prices, input_tokens=_claude_input_tokens(system, turns), max_tokens=max_tokens)
@@ -269,7 +265,9 @@ async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, A
             await ledger.arelease(reservation)
         except LedgerError as release_exc:
             logger.warning("Claude 撤銷預扣失敗 trace=%s：%s", trace_label, release_exc)
-        _claude_last.update(error_kind=exc.kind, error_at=time.time(), alert=exc.alert_owner)
+        if exc.kind != "no_sdk":
+            # 沒有套件只影響 bot 直接打的這條，轉送（交辦研究）照樣能用：不記成連不上，不然研究會跟著停收單
+            _claude_last.update(error_kind=exc.kind, error_at=time.time(), alert=exc.alert_owner)
         if exc.alert_owner:
             owner_alerts.emit("claude_api", exc.kind, f"Claude API 回錯（{exc.kind}，HTTP {exc.status}）：{exc}")
         logger.warning("Claude 請求失敗 trace=%s kind=%s status=%s request_id=%s",
@@ -290,73 +288,6 @@ async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, A
                 reply.usage.get("input_tokens"), reply.usage.get("cache_read_input_tokens"),
                 reply.usage.get("output_tokens"), f"{settled.cost_usd:.4f}" if settled else "-", reply.stop_reason)
     return reply
-
-
-#: Claude 網搜備援：用哪顆模型、一次最多搜幾次、回答多長（只要它整理結果與來源）
-CLAUDE_WEB_MODEL = "claude-sonnet-5-5"
-_WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 1,
-                    "user_location": {"type": "approximate", "country": "TW", "timezone": "Asia/Taipei"}}
-_WEB_SEARCH_SYSTEM = ("你是搜尋助手：用 web_search 搜一次使用者給的查詢字，再用繁體中文條列重點（每點一兩句），"
-                      "只寫搜尋結果裡有的事，不要補充自己的知識。")
-#: 每天的備援次數用完時（第 N 次之後）給模型轉告的話
-WEB_FALLBACK_EXHAUSTED = "今天的 Claude 網搜備援次數用完了，已通知管理員；請就手上的資料回答，必要時請使用者通知管理員"
-
-
-def web_search_call(charge: Charge) -> ClaudeCall:
-    """一次 Claude 網搜備援的帳與設定（思考 low、輸出上限 2000、system 快取 5 分鐘：只要它整理結果與來源）。"""
-    return ClaudeCall(charge=charge, effort="low", max_tokens=2000, cache_ttl="5m")
-
-
-async def claude_web_search(query: str, *, charge: Optional[Charge] = None, call: Optional[ClaudeCall] = None,
-                            kind: str = "general", daily_limit: int = 10) -> Optional[WebRetrievalOutcome]:
-    """SearXNG 壞掉時用 Claude 搜一次（`claude_web_fallback_mode`：off 不用、record 只記一行、on 真的搜），回和 SearXNG
-    同樣形狀的結果：網頁（標題、網址、日期）加一則 Claude 整理的直接答案。全功能共用每天 `daily_limit` 次，次數從用量帳
-    讀（重啟不歸零）；用到最後一次時通知群主，之後回一個請模型轉告的錯誤。不用或失敗回 None（照原本的錯誤處理）。
-    算誰的：給 `charge`，或給自己建的 `call`（`web_search_call`）用完讀它的花費與門檻。"""
-    if call is None:
-        if charge is None:
-            raise ValueError("claude_web_search 要給 charge 或 call")
-        call = web_search_call(charge)
-    mode = switches.current().claude_web_fallback_mode
-    if mode == "off":
-        return None
-    try:
-        used = await get_ledger().aweb_searches_today()
-    except LedgerError as exc:
-        logger.warning("Claude 網搜備援：讀不到今天用了幾次，不用：%s", exc)
-        return None
-    if used >= daily_limit:
-        return WebRetrievalOutcome(results=[], meta={"error": WEB_FALLBACK_EXHAUSTED, "source": "claude_exhausted"})
-    if mode == "record":
-        logger.info("Claude 網搜備援（只記錄、沒有搜）kind=%s query=%r", kind, query[:80])
-        return None
-    try:
-        _claude_ready()
-        reply = await _claude_send(call, model=CLAUDE_WEB_MODEL, system=[{"type": "text", "text": _WEB_SEARCH_SYSTEM}],
-                                   turns=[{"role": "user", "content": [{"type": "text", "text": query}]}], max_tokens=2000,
-                                   tools=[_WEB_SEARCH_TOOL], tool_choice=None, trace_label="webfallback")
-    except ClaudeUnavailable as exc:
-        logger.warning("Claude 網搜備援沒做成 kind=%s：%s", exc.kind, exc)
-        return None
-    results = [WebResult(title=str(item.get("title") or ""), url=str(item.get("url") or ""), snippet="",
-                         engine="claude", published_date=item.get("page_age"))
-               for block in reply.blocks if block.get("type") == "web_search_tool_result"
-               for item in (block.get("content") if isinstance(block.get("content"), list) else [])
-               if isinstance(item, dict) and item.get("type") == "web_search_result"]
-    searches = parts_from_usage(reply.model or CLAUDE_WEB_MODEL, reply.usage)[-1].web_searches
-    if used + searches >= daily_limit:
-        owner_alerts.emit("claude_web_fallback", "daily",
-                          f"今天第 {used + searches} 次 Claude 網搜備援（每天最多 {daily_limit} 次），之後今天都不再用；SearXNG 可能壞了")
-    logger.info("Claude 網搜備援 kind=%s 結果=%d 今天第 %d 次 usd=%.4f", kind, len(results), used + searches, call.spent_usd)
-    return WebRetrievalOutcome(results=results, answers=[reply.text] if reply.text.strip() else [],
-                               meta={"error": None, "source": "claude", "result_count": len(results)})
-
-
-def claude_web_fallback(charge: Charge) -> Callable[[str, str], Awaitable[Optional[WebRetrievalOutcome]]]:
-    """包成網搜工具與關鍵字搜尋要的 `fallback`（花費記在 `charge`）。"""
-    async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
-        return await claude_web_search(query, charge=charge, kind=kind)
-    return fallback
 
 
 def _split_personal(system: list[dict[str, Any]]) -> list[dict[str, Any]]:

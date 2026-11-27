@@ -5,6 +5,9 @@
     （`internet_search`，/askai 讀清單時濾掉）
   - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
     bot 還沒匯出名字片段時也當成有問題
+  - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（密鑰是通知的共用密鑰、網址沒設就不用）；bot 回 402 的那句
+    交給模型、其他錯誤照 SearXNG 原本的錯誤；bot 帶號碼牌來（MCP `_meta`）時不查 SearXNG、號碼牌放進轉送的標頭、
+    結果原樣交回 bot
   - `sources` 能選的值由來源登記表產生，跟 `services.search.SOURCES` 永遠一致
   - 每筆結果都標明來源、是否官方、連結，模型才能分開講官方與玩家說法並附連結
   - 參數錯（不認得的來源、沒有的 id）要把**可讀的原因**送回模型，讓它改參數重試
@@ -119,12 +122,45 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         async def broken(q, **kwargs):
             return WebRetrievalOutcome(results=[], meta={"error": "timeout"})
 
+        def fallback_for_hermes(settings, ticket=""):
+            seen["ticket"] = ticket
+            return fallback_for(settings)
+
         with mock.patch("llm.retrievers.web.tools.search_web", side_effect=broken), \
                 mock.patch.object(mcp_server, "exported_name_parts", lambda: ["小乙"]), \
-                mock.patch.object(mcp_server, "bot_web_fallback", fallback_for):
+                mock.patch.object(mcp_server, "relay_web_fallback", fallback_for_hermes):
             result = await mcp_server.server.call_tool(INTERNET_SEARCH_TOOL, {"query": "輝達 財報", "kind": "news"})
         self.assertEqual(("輝達 財報", "news"), seen["asked"])
+        self.assertEqual("", seen["ticket"], "Hermes 叫的沒有號碼牌：算誰的由 bot 決定")
         self.assertEqual("https://claude.example/1", result.structured_content["results"][0]["url"])
+
+    async def test_the_bots_ticket_goes_straight_to_claude_and_back(self):
+        """bot 自己的網搜壞了才帶號碼牌來：不再查 SearXNG，號碼牌交給轉送，結果原樣交回 bot。"""
+        from llm.retrievers.intel.client import ask_web_fallback
+
+        seen = []
+
+        def fallback_for(settings, ticket=""):
+            async def fallback(query, kind):
+                seen.append((query, kind, ticket))
+                return WebRetrievalOutcome(results=[WebResult(title="c", url="https://claude.example/1", snippet="",
+                                                              engine="claude", published_date="2026-11-26")],
+                                           answers=["重點"], meta={"source": "claude", "error": None})
+            return fallback
+
+        searxng = mock.AsyncMock()
+        with mock.patch("llm.retrievers.web.tools.search_web", searxng), \
+                mock.patch.object(mcp_server, "relay_web_fallback", fallback_for):
+            outcome = await ask_web_fallback("輝達 財報", "news", "t-123", server=mcp_server.server)
+        searxng.assert_not_called()
+        self.assertEqual([("輝達 財報", "news", "t-123")], seen)
+        self.assertEqual((["https://claude.example/1"], ["重點"], "claude"),
+                         ([hit.url for hit in outcome.results], outcome.answers, outcome.meta["source"]))
+        with mock.patch.object(mcp_server, "relay_web_fallback", lambda settings, ticket="": None):
+            self.assertIsNone(await ask_web_fallback("q", "general", "t-1", server=mcp_server.server), "沒設網址或密鑰")
+        with self.assertLogs("llm.retrievers.intel.client", "WARNING"):
+            self.assertIsNone(await ask_web_fallback("q", "general", "t-1", server="http://127.0.0.1:9/mcp"),
+                              "search-mcp 連不上：照 SearXNG 原本的錯誤，不讓插話或 /askai 出錯")
 
     async def test_source_choices_come_from_the_registry(self):
         tools = {t.name: t for t in await mcp_server.server.list_tools()}
@@ -222,51 +258,85 @@ class HttpModeTests(unittest.TestCase):
 
 
 
-class BotWebFallbackTests(unittest.IsolatedAsyncioTestCase):
-    """search-mcp 請 bot 代查 Claude 網搜（`mcp_server.bot_web_fallback`），對著一個本機的假 bot。"""
+class FakeClaude:
+    """假的 Claude 客戶端：記下收到的參數，回一個網搜的回應或丟錯。"""
 
-    async def asyncSetUp(self):
-        from aiohttp import web
-        from aiohttp.test_utils import TestServer
+    def __init__(self):
+        from llm.client.anthropic_client import ClaudeReply
 
-        self.replies = []
-        self.requests = []
+        self.calls = []
+        self.error = None
+        self.reply = ClaudeReply(
+            text="- 重點", tool_calls=[], stop_reason="end_turn", model="m", usage={},
+            blocks=[{"type": "web_search_tool_result", "tool_use_id": "s1",
+                     "content": [{"type": "web_search_result", "title": "t", "url": "https://a.example", "page_age": "2026-11-26"}]},
+                    {"type": "text", "text": "- 重點"}])
 
-        async def handle(request):
-            self.requests.append((request.headers.get("X-Notify-Secret"), await request.json()))
-            status, body = self.replies.pop(0)
-            return web.json_response(body, status=status)
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        return self.reply
 
-        app = web.Application()
-        app.router.add_post("/claude/web_search", handle)
-        self.server = TestServer(app)
-        await self.server.start_server()
-        self.addAsyncCleanup(self.server.close)
+
+class RelayWebFallbackTests(unittest.IsolatedAsyncioTestCase):
+    """search-mcp 經 bot 的網搜轉送打 Claude（`mcp_server.relay_web_fallback`）。"""
+
+    def setUp(self):
         from sys_settings.notify_settings import NotifyServerSettings
-        self.settings = NotifyServerSettings(shared_secret="s3cret", bot_url=str(self.server.make_url("/")))
+
+        self.settings = NotifyServerSettings(shared_secret="s3cret", bot_url="http://bot:5000/")
+        self.claude = FakeClaude()
 
     async def test_without_the_bot_url_or_secret_there_is_no_fallback(self):
         from sys_settings.notify_settings import NotifyServerSettings
-        self.assertIsNone(mcp_server.bot_web_fallback(NotifyServerSettings(shared_secret="s3cret", bot_url="")))
-        self.assertIsNone(mcp_server.bot_web_fallback(NotifyServerSettings(shared_secret="", bot_url="http://bot:5000")))
+        self.assertIsNone(mcp_server.relay_web_fallback(NotifyServerSettings(shared_secret="s3cret", bot_url="")))
+        self.assertIsNone(mcp_server.relay_web_fallback(NotifyServerSettings(shared_secret="", bot_url="http://bot:5000")))
 
-    async def test_the_bot_answer_becomes_a_search_outcome(self):
-        self.replies.append((200, {"results": [{"title": "t", "url": "https://a.example", "snippet": "",
-                                                "engine": "claude", "published_date": "2026-11-26"}],
-                                   "answers": ["Claude 整理的重點"], "meta": {"source": "claude"}}))
-        outcome = await mcp_server.bot_web_fallback(self.settings)("輝達 財報", "news")
-        self.assertEqual([("s3cret", {"query": "輝達 財報", "kind": "news"})], self.requests)
-        self.assertEqual(["https://a.example"], [hit.url for hit in outcome.results])
-        self.assertEqual(["Claude 整理的重點"], outcome.answers)
-        self.assertEqual("claude", outcome.meta["source"])
+    async def test_the_client_points_at_the_bot_relay_with_the_shared_secret(self):
+        mcp_server._relay_client.cache_clear()
+        self.addCleanup(mcp_server._relay_client.cache_clear)
+        with mock.patch.object(mcp_server, "_relay_client", wraps=mcp_server._relay_client) as made:
+            mcp_server.relay_web_fallback(self.settings)
+            mcp_server.relay_web_fallback(self.settings)
+        self.assertEqual([mock.call("http://bot:5000/websearch", "s3cret")] * 2, made.call_args_list)
+        self.assertEqual(1, mcp_server._relay_client.cache_info().currsize, "連線池重用，不每次新開")
+        client = mcp_server._relay_client("http://bot:5000/websearch", "s3cret")
+        self.assertEqual((client._base_url, client._keys), ("http://bot:5000/websearch", {"websearch": "s3cret"}))
 
-    async def test_no_outcome_or_an_error_falls_back_to_the_original_error(self):
-        fallback = mcp_server.bot_web_fallback(self.settings)
-        self.replies.append((200, {"outcome": None}))
-        self.assertIsNone(await fallback("q", "general"))
-        self.replies.append((401, {"error": "密鑰不符"}))
-        with self.assertLogs(mcp_server.logger, "WARNING"):
-            self.assertIsNone(await fallback("q", "general"))
+    async def test_the_request_and_the_outcome(self):
+        from llm.retrievers.web.tools import CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_TOOL
+        from sys_settings.notify_settings import WEB_TICKET_HEADER
+
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            outcome = await mcp_server.relay_web_fallback(self.settings, ticket="t-1", client=self.claude)("輝達 財報", "news")
+        sent = self.claude.calls[0]
+        self.assertEqual((sent["model"], sent["tools"], sent["max_tokens"], sent["fallbacks"], sent["extra_headers"]),
+                         (CLAUDE_WEB_MODEL, [CLAUDE_WEB_TOOL], CLAUDE_WEB_MAX_TOKENS, False, {WEB_TICKET_HEADER: "t-1"}))
+        self.assertEqual(sent["messages"], [{"role": "user", "content": [{"type": "text", "text": "輝達 財報 最新新聞"}]}],
+                         "照題目類型補上要查什麼")
+        self.assertEqual([("https://a.example", "2026-11-26")], [(h.url, h.published_date) for h in outcome.results])
+        self.assertEqual((["- 重點"], "claude"), (outcome.answers, outcome.meta["source"]))
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            await mcp_server.relay_web_fallback(self.settings, client=self.claude)("Taipei", "weather")
+        self.assertIsNone(self.claude.calls[-1]["extra_headers"], "Hermes 叫的不帶號碼牌")
+        self.assertEqual("Taipei 天氣預報", self.claude.calls[-1]["messages"][0]["content"][0]["text"],
+                         "送 SearXNG 時只剩英文地名，交給 Claude 要說是查天氣")
+
+    async def test_a_402_is_told_to_the_model_and_other_errors_fall_back_to_the_original_error(self):
+        from llm.client.anthropic_client import ClaudeCallError
+
+        fallback = mcp_server.relay_web_fallback(self.settings, client=self.claude)
+        self.claude.error = ClaudeCallError("bad_request", "今天的 Claude 網搜備援次數用完了", status=402)
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            exhausted = await fallback("q", "general")
+        self.assertEqual(([], "今天的 Claude 網搜備援次數用完了"), (exhausted.results, exhausted.meta["error"]))
+        self.assertNotEqual("claude", exhausted.meta["source"], "沒搜就沒有來源要附")
+        for error in (ClaudeCallError("auth", "Claude 網搜備援沒開", status=403), ClaudeCallError("connection", "refused"),
+                      ClaudeCallError("no_sdk", "這個映像沒有 anthropic 套件")):
+            self.claude.error = error
+            with self.subTest(error=str(error)), self.assertLogs(mcp_server.logger, "WARNING"):
+                self.assertIsNone(await fallback("q", "general"))
 
 
 if __name__ == "__main__":

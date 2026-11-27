@@ -19,6 +19,9 @@
     就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型。
     備援真的查了（`source` 是 claude）就把它給的網址記進這次的呼叫紀錄（`fallback_urls`）：用到 Claude 網搜的回答要附來源
     （官方的使用條件），由送出回答的地方用 `fallback_sources`、`source_note` 加在最後
+  - Claude 網搜備援的請求長什麼樣（`CLAUDE_WEB_*`：模型、工具、system、輸出上限、每天次數；`claude_web_query` 照題目
+    類型補上要查什麼）、回應怎麼換成搜尋結果（`claude_web_outcome`）、結果怎麼在 search-mcp 與 bot 之間傳（`outcome_payload`／`outcome_from_payload`）也在這裡：
+    search-mcp 發請求、bot 的轉送端點檢查與記帳，兩邊照同一份
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import asdict
 from typing import Any, Awaitable, Callable, Optional
 
 from llm.client.tool_calls import ToolArgumentError, parse_arguments
@@ -34,7 +38,7 @@ from utils import hot_files
 
 from .intent import clean_query
 from .search import search_web
-from .searxng import WebRetrievalOutcome, service_broken
+from .searxng import WebResult, WebRetrievalOutcome, service_broken
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +238,74 @@ def fallback_sources(records: Any) -> list[str]:
 def source_note(urls: list[str]) -> str:
     """附在回答最後的來源一行；網址用角括號包住，Discord 才不會每個都展開成預覽。"""
     return "來源：" + " ".join(f"<{url}>" for url in urls)
+
+
+# ── Claude 網搜備援 ──
+# search-mcp 發請求（`llm.mcp_server.relay_web_fallback`），bot 的轉送端點（`services.llm_proxy.WebSearchRelay`）
+# 補金鑰、記帳、數每天的次數；兩邊都照這一份。請求內容以轉送端點組的為準：模型、工具、system、輸出上限都由它重新填。
+
+#: 用哪顆模型（只要它搜一次、整理結果與來源）
+CLAUDE_WEB_MODEL = "claude-sonnet-5-5"
+#: 網搜工具：一次最多搜 1 次、照台灣的位置排結果。這一版會讓模型先寫程式篩過搜尋結果再讀（不另外收程式執行的錢），
+#: 搜到的網頁照樣以搜尋結果區塊回來
+CLAUDE_WEB_TOOL: dict[str, Any] = {
+    "type": "web_search_20260209", "name": "web_search", "max_uses": 1,
+    "user_location": {"type": "approximate", "country": "TW", "timezone": "Asia/Taipei"},
+}
+CLAUDE_WEB_SYSTEM = ("你是搜尋助手：用 web_search 搜一次使用者給的查詢字，再用繁體中文條列重點（每點一兩句），"
+                     "只寫搜尋結果裡有的事，不要補充自己的知識。")
+#: 一次的輸出上限（token）
+CLAUDE_WEB_MAX_TOKENS = 2000
+#: 全功能共用、每天最多幾次（從用量帳讀，重啟不歸零）
+CLAUDE_WEB_DAILY_LIMIT = 10
+#: 每天的次數用完時（第 N 次之後）給模型轉告的話
+WEB_FALLBACK_EXHAUSTED = "今天的 Claude 網搜備援次數用完了，已通知管理員；請就手上的資料回答，必要時請使用者通知管理員"
+
+
+#: 題目類型 → 交給 Claude 的查詢怎麼寫：送 SearXNG 的查詢字為了專用引擎整理過（天氣只剩英文地名、匯率只剩
+#: 「1 USD to TWD」），原樣交給 Claude 它分不出要查什麼
+_CLAUDE_QUERY = {"weather": "{query} 天氣預報", "currency": "{query} 匯率", "news": "{query} 最新新聞"}
+
+
+def claude_web_query(query: str, kind: str) -> str:
+    """送給 Claude 網搜的那句：照題目類型補上要查的是什麼。"""
+    return _CLAUDE_QUERY.get(kind, "{query}").format(query=query)
+
+
+def claude_web_outcome(blocks: Any, text: str) -> WebRetrievalOutcome:
+    """Claude 網搜的回應（內容區塊、文字）→ 和 SearXNG 同樣形狀的結果：搜到的網頁（標題、網址、日期）加一則
+    Claude 整理的直接答案。`meta.source` 是 claude：`with_fallback` 照它記下來源網址、回答最後要附上。"""
+    results: list[WebResult] = []
+    seen: set[str] = set()
+    for block in blocks if isinstance(blocks, list) else []:
+        content = block.get("content") if isinstance(block, dict) and block.get("type") == "web_search_tool_result" else None
+        for item in content if isinstance(content, list) else []:   # 搜尋失敗時 content 是一個錯誤物件，不是清單
+            url = str(item.get("url") or "") if isinstance(item, dict) and item.get("type") == "web_search_result" else ""
+            if url and url not in seen:
+                seen.add(url)
+                results.append(WebResult(title=str(item.get("title") or ""), url=url, snippet="", engine="claude",
+                                         published_date=item.get("page_age")))
+    return WebRetrievalOutcome(results=results, answers=[text.strip()] if text.strip() else [],
+                               meta={"error": None, "source": "claude", "result_count": len(results)})
+
+
+def outcome_payload(outcome: Optional[WebRetrievalOutcome]) -> dict[str, Any]:
+    """搜尋結果 → 能放進 JSON 的樣子（search-mcp 回給 bot 用）；沒有結果（不用或沒查成）是 `{"outcome": None}`。"""
+    if outcome is None:
+        return {"outcome": None}
+    return {"results": [asdict(hit) for hit in outcome.results], "answers": list(outcome.answers),
+            "meta": dict(outcome.meta)}
+
+
+def outcome_from_payload(payload: Any) -> Optional[WebRetrievalOutcome]:
+    """`outcome_payload` 的反向；格式不對或沒有結果回 None。"""
+    if not isinstance(payload, dict) or payload.get("outcome", "") is None or not isinstance(payload.get("meta"), dict):
+        return None
+    fields = ("title", "url", "snippet", "engine", "published_date")
+    results = [WebResult(**{key: hit.get(key) for key in fields}) for hit in payload.get("results") or []
+               if isinstance(hit, dict) and isinstance(hit.get("url"), str)]
+    return WebRetrievalOutcome(results=results, answers=[str(a) for a in payload.get("answers") or []],
+                               meta=dict(payload["meta"]))
 
 
 async def screen_query(query: str, screen: Optional[QueryScreen], settings: Any) -> tuple[Optional[str], bool]:

@@ -10,6 +10,8 @@
 - `await prepare_intel_session(question=, settings=, after_fetch=, after_fetch_rules=)` → `IntelSearchSession` 或 None（連不上）。
 - `IntelSearchSession.tools`／`execute(name, arguments)`／`instructions`／`calls`：宣告、執行、使用規則、這次的呼叫紀錄。
 - `FETCH_TOOL`：讀全文那個工具的名稱（呼叫端要對它另算輪數時用）。
+- `await ask_web_fallback(query, kind, ticket, settings=, server=)` → `WebRetrievalOutcome` 或 None：bot 自己的網搜在
+  SearXNG 壞掉時請 search-mcp 打 Claude 網搜（號碼牌放在 MCP `_meta`；誰登記、怎麼記帳見 `services.llm_proxy.claude_web_fallback`）。
 
 規則：
 - **每次工具呼叫各開一條短連線**（列工具清單也是）：search-mcp 是 stateless HTTP，多一次握手只要幾毫秒。
@@ -40,9 +42,11 @@ from typing import Any, Awaitable, Callable, Optional, Sequence, TypeVar
 from mcp.client.client import Client
 
 from llm.client.tool_calls import ToolArgumentError, ToolRunner, combine_runners, parse_arguments
+from llm.retrievers.web.searxng import WebRetrievalOutcome
+from llm.retrievers.web.tools import outcome_from_payload
 from utils import hot_files
 from sys_settings.llm_settings import AskAIIntelSettings
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, WEB_TICKET_META
 
 logger = logging.getLogger(__name__)
 
@@ -146,9 +150,34 @@ class IntelSearchSession:
         return {key: value for key, value in doc.items() if value not in (None, "")}
 
 
-def _connect(target: Any, settings: AskAIIntelSettings) -> Client:
+def _connect(target: Any, settings: AskAIIntelSettings, *, timeout: Optional[float] = None) -> Client:
     """一條短連線（`async with` 用）。`target` 是網址，單元測試換成同一個行程裡的 `MCPServer`。"""
-    return Client(target, read_timeout_seconds=settings.call_timeout_seconds)
+    return Client(target, read_timeout_seconds=timeout or settings.call_timeout_seconds)
+
+
+#: 請 search-mcp 打 Claude 網搜最多等幾秒：它那邊一次最多等 60 秒、重試一次
+_WEB_FALLBACK_SECONDS = 150.0
+
+
+async def ask_web_fallback(query: str, kind: str, ticket: str, *, settings: Optional[AskAIIntelSettings] = None,
+                           server: Any = None) -> Optional[WebRetrievalOutcome]:
+    """bot 自己的網搜在 SearXNG 壞掉時，請 search-mcp 打 Claude 網搜：叫它的 `internet_search`，號碼牌放在 MCP 的
+    `_meta`（`WEB_TICKET_META`；模型看不到、Hermes 也帶不了），search-mcp 看到號碼牌就不再查 SearXNG、直接走 Claude，
+    結果照 `outcome_payload` 的樣子交回。連不上、出錯、沒查成都回 None（照原本的錯誤處理）。
+    `server` 給單元測試用（同一個行程裡的 `MCPServer`）。"""
+    settings = settings or AskAIIntelSettings()
+    target = server if server is not None else settings.mcp_url
+    try:
+        async with _connect(target, settings, timeout=_WEB_FALLBACK_SECONDS) as client:
+            result = await client.call_tool(INTERNET_SEARCH_TOOL, {"query": query, "kind": kind},
+                                            read_timeout_seconds=_WEB_FALLBACK_SECONDS, meta={WEB_TICKET_META: ticket})
+    except Exception as exc:   # 邊界：備援做不成就照 SearXNG 原本的錯誤回模型
+        logger.warning("請 search-mcp 打 Claude 網搜失敗：%s: %s", type(exc).__name__, exc)
+        return None
+    if result.is_error:
+        logger.warning("請 search-mcp 打 Claude 網搜失敗：%s", "".join(getattr(p, "text", "") for p in result.content or [])[:200])
+        return None
+    return outcome_from_payload(result.structured_content)
 
 
 async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelSettings] = None,

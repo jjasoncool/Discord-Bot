@@ -191,8 +191,8 @@ class FakeStream:
 class FakeSdk:
     """形狀照 anthropic 套件：`beta.messages.stream(betas=..., **params)` 是 async context manager。"""
 
-    def __init__(self, key, *, timeout, max_retries, message=None, error=None):
-        self.key, self.timeout, self.max_retries = key, timeout, max_retries
+    def __init__(self, key, *, timeout, max_retries, message=None, error=None, base_url=None):
+        self.key, self.timeout, self.max_retries, self.base_url = key, timeout, max_retries, base_url
         self.calls = []
         self.message = message
         self.error = error
@@ -210,9 +210,11 @@ class FakeSdk:
 class ClientTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.made = []
+        self.base_urls = []
         self.error = None
 
-        def factory(key, *, timeout, max_retries):
+        def factory(key, *, timeout, max_retries, base_url):
+            self.base_urls.append(base_url)
             sdk = FakeSdk(key, timeout=timeout, max_retries=max_retries, error=self.error,
                           message=mock.Mock(to_dict=lambda: {"model": "claude-x", "stop_reason": "end_turn",
                                                              "content": [{"type": "text", "text": "嗨"}]}))
@@ -243,6 +245,21 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["tool_choice"], {"type": "none"})
         self.assertNotIn("cache_control", self.system[-1], "不改呼叫端交進來的")
         self.assertNotIn("cache_control", self.turns[-1]["content"][-1])
+        self.assertEqual(self.base_urls, [ac.API_BASE_URL], "網址明確給，不讓套件讀環境變數")
+        self.assertNotIn("extra_headers", params)
+
+    async def test_another_base_url_and_extra_headers_for_the_bot_relay(self):
+        def factory(key, **kw):
+            self.base_urls.append(kw.pop("base_url"))
+            sdk = FakeSdk(key, message=mock.Mock(to_dict=lambda: {"content": []}), **kw)
+            self.made.append(sdk)
+            return sdk
+
+        client = ac.ClaudeClient(keys={"websearch": "secret"}, factory=factory, base_url="http://bot:5000/websearch")
+        await client.create(workspace="websearch", model="m", system=[], messages=self.turns, max_tokens=10,
+                            effort="low", fallbacks=False, extra_headers={"X-Web-Ticket": "t1"})
+        self.assertEqual(self.base_urls, ["http://bot:5000/websearch"])
+        self.assertEqual(self.made[0].calls[0][1]["extra_headers"], {"X-Web-Ticket": "t1"})
 
     async def test_the_cache_point_goes_before_the_personal_block(self):
         system = [{"type": "text", "text": "人設"}, {"type": "text", "text": "<asker_profile>…", ac.PERSONAL_BLOCK_KEY: True}]
@@ -264,6 +281,27 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(betas, [])
         self.assertNotIn("fallbacks", params)
         self.assertNotIn("cache_control", params["messages"][-1]["content"][-1])
+
+    async def test_a_missing_package_is_a_claude_error_so_reservations_are_released(self):
+        def factory(key, **kw):
+            raise ModuleNotFoundError("No module named 'anthropic'")
+
+        client = ac.ClaudeClient(keys={"sponsor": "k"}, factory=factory)
+        for call in (lambda: client.create(workspace="sponsor", model="m", system=[], messages=self.turns, max_tokens=1,
+                                           effort="low"),
+                     lambda: client.list_models("sponsor")):
+            with self.assertRaises(ac.ClaudeCallError) as ctx:
+                await call()
+            self.assertEqual(ctx.exception.kind, "no_sdk")
+            self.assertEqual((ctx.exception.local_fallback, ctx.exception.alert_owner), (True, True))
+
+    def test_status_classification_is_shared_with_the_relay(self):
+        for args, kind in (((400, "Your credit balance is too low"), "credit"),
+                           ((429, "limit", "enforced_spend_limit_reached"), "spend_limit"),
+                           ((429, "slow down"), "rate_limit"), ((401, "bad key"), "auth"),
+                           ((529, "busy"), "overloaded"), ((502, "x"), "server"), ((404, "x"), "bad_request")):
+            with self.subTest(kind=kind):
+                self.assertEqual(ac.classify_status(*args).kind, kind)
 
     async def test_a_missing_key_and_sdk_errors_become_claude_errors(self):
         with self.assertRaises(ac.ClaudeCallError) as ctx:
@@ -483,6 +521,17 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
                 await self.send()
             self.assertEqual((self.ls._claude_last["error_kind"], self.ls._claude_last["alert"]), ("overloaded", False))
 
+    async def test_a_missing_package_releases_alerts_and_does_not_block_research(self):
+        self.error = ac.ClaudeCallError("no_sdk", "這個映像沒有 anthropic 套件")
+        with mock.patch.object(self.ls, "_claude_last", {}):
+            with self.assertLogs(self.ls.logger, "WARNING"), self.assertRaises(self.ls.ClaudeUnavailable) as ctx:
+                await self.send()
+            self.assertEqual({}, self.ls._claude_last, "轉送（交辦研究）不用套件：不記成連不上")
+            self.assertFalse(self.ls.claude_unreachable())
+        self.assertEqual((ctx.exception.kind, ctx.exception.detail), ("claude_unavailable", "no_sdk"), "改用本地")
+        self.assertEqual(self.ledger.released, ["R1"], "預扣撤銷")
+        self.assertEqual([a[:2] for a in self.alerts], [("claude_api", "no_sdk")])
+
     async def test_the_probe_lists_models_for_each_workspace_with_a_key(self):
         class Probe:
             def has_key(self, workspace):
@@ -495,55 +544,6 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
             ok, text = await self.ls.claude_probe()
             self.assertEqual((ok, text), (True, "sponsor 通（看得到 2 顆模型）"))
             self.assertEqual(self.ls.claude_status()["keys"], ["sponsor"])
-
-    async def test_the_web_fallback_follows_its_switch_and_the_daily_limit(self):
-        self.switch.claude_web_fallback_mode = "off"
-        self.ledger.aweb_searches_today = mock.AsyncMock(return_value=3)
-        charge = self.cu.Charge(self.cu.NIGHTLY, "web_fallback")
-        self.assertIsNone(await self.ls.claude_web_search("新聞", charge=charge))
-        self.switch.claude_web_fallback_mode = "record"
-        with self.assertLogs(self.ls.logger, "INFO"):
-            self.assertIsNone(await self.ls.claude_web_search("新聞", charge=charge))
-        self.assertEqual(self.created, [], "只記錄就不花錢")
-        self.switch.claude_web_fallback_mode = "on"
-        self.ledger.aweb_searches_today = mock.AsyncMock(return_value=10)
-        exhausted = await self.ls.claude_web_search("新聞", charge=charge)
-        self.assertIn("已通知管理員", exhausted.meta["error"])
-        self.assertEqual(self.created, [])
-
-    async def test_the_web_fallback_returns_results_and_reports_the_last_allowed_search(self):
-        self.switch.claude_web_fallback_mode = "on"
-        self.ledger.aweb_searches_today = mock.AsyncMock(return_value=9)
-        self.reply = ac.ClaudeReply(
-            text="- 重點一", tool_calls=[], stop_reason="end_turn", model="claude-x",
-            usage={"input_tokens": 100, "output_tokens": 50, "server_tool_use": {"web_search_requests": 1}},
-            blocks=[{"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
-                    {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
-                        {"type": "web_search_result", "title": "標題", "url": "https://n.example/1", "page_age": "2026-11-25",
-                         "encrypted_content": "x"},
-                        {"type": "something_new", "title": "不是搜尋結果"}]},
-                    {"type": "text", "text": "- 重點一"}])
-        self.prices[self.ls.CLAUDE_WEB_MODEL] = self.prices["claude-x"]
-        call = self.ls.web_search_call(self.cu.Charge(self.cu.NIGHTLY, "web_fallback"))
-        outcome = await self.ls.claude_web_search("輝達 財報", call=call)
-        self.assertGreater(call.spent_usd, 0, "交進來的帳記得這次花了多少（Hermes 那件工作要算進去）")
-        self.assertEqual(["user:7"], [n.scope for n in call.notices])
-        self.assertEqual(("low", 2000, "5m"), (call.effort, call.max_tokens, call.cache_ttl))
-        self.assertEqual([(r.title, r.url, r.published_date) for r in outcome.results],
-                         [("標題", "https://n.example/1", "2026-11-25")])
-        self.assertEqual(outcome.answers, ["- 重點一"])
-        sent = self.created[0]
-        self.assertEqual((sent["model"], sent["workspace"], sent["tools"][0]["type"], sent["tools"][0]["max_uses"]),
-                         (self.ls.CLAUDE_WEB_MODEL, "nightly", "web_search_20250305", 1))
-        self.assertEqual([a[:2] for a in self.alerts], [("claude_web_fallback", "daily")], "第 10 次通知群主")
-        await self.ls.claude_web_search("輝達 財報", charge=self.cu.Charge(self.cu.NIGHTLY, "web_fallback"))
-        self.assertEqual(("low", 2000, "5m"), (self.created[-1]["effort"], self.created[-1]["max_tokens"],
-                                               self.created[-1]["cache_ttl"]), "只給 charge 時也照網搜的設定")
-        self.error = ac.ClaudeCallError("server", "boom", status=500)
-        with self.assertLogs(self.ls.logger, "WARNING"):
-            self.assertIsNone(await self.ls.claude_web_search("q", charge=self.cu.Charge(self.cu.NIGHTLY, "web_fallback")))
-        with self.assertRaises(ValueError):
-            await self.ls.claude_web_search("q")
 
     async def test_a_ledger_that_cannot_be_written_disables_claude(self):
         self.ledger.settle_error = self.cu.LedgerError("down")

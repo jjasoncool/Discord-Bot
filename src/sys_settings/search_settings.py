@@ -16,6 +16,9 @@ from sys_settings.paths import ARTICLES_DB
 #: search-mcp 給 Hermes 的網路搜尋工具名稱。不叫 web_search：/askai 自己有一個 web_search，讀 search-mcp 的工具清單時
 #: 照這個名字濾掉，兩個同名會撞
 INTERNET_SEARCH_TOOL = "internet_search"
+#: bot 呼叫 `internet_search` 時放在 MCP `_meta` 裡的號碼牌欄位：有它代表 bot 自己的 SearXNG 已經壞了，search-mcp
+#: 不再查 SearXNG、直接打 Claude 網搜，號碼牌原樣交給 bot 的轉送端點記帳。放 `_meta` 是因為模型看不到、Hermes 也帶不了
+WEB_TICKET_META = "discord-bot/web-ticket"
 
 
 class SearchSettings(BaseSettings):

@@ -2,19 +2,21 @@
 
 架構定位：技術層（`llm/client`），依賴標準庫、`llm.preprocess.vision_image`（圖片格式）與官方 anthropic 套件
   （只在 `_sdk_factory` 裡 import）。不認得 Discord、不讀設定檔、不記帳：金鑰由呼叫端交進來，用量原樣交回去，
-  記帳在 `services.claude_usage`。上層：`services.llm_service` 的 Claude 路徑。
+  記帳在 `services.claude_usage`。上層：search-mcp 的 Claude 網搜備援（`llm.mcp_server.relay_web_fallback`，經 bot 的
+  轉送端點，`base_url` 指過去）；`services.llm_service` 的 Claude 路徑（bot 直接打，對話改走 Hermes 後拿掉）。
 
 介面：
-- `ClaudeClient(keys=, factory=)`：`create(workspace=, model=, system=, messages=, tools=, max_tokens=, effort=, ...)`
-  → `ClaudeReply`；`list_models(workspace)` 列得到的模型（不花錢，狀態面板重測用）。錯誤一律換成 `ClaudeCallError`。
-  `keys` 是工作區（`sponsor`／`nightly`）→ 金鑰。
+- `ClaudeClient(keys=, factory=, base_url=)`：`create(workspace=, model=, system=, messages=, tools=, max_tokens=, effort=,
+  extra_headers=, ...)` → `ClaudeReply`；`list_models(workspace)` 列得到的模型（不花錢，狀態面板重測用）。錯誤一律換成
+  `ClaudeCallError`。`keys` 是工作區名稱 → 金鑰；`base_url` 預設官方 API，經 bot 轉送時指到轉送端點。
 - `to_claude_messages(messages)`：bot 內部的 OpenAI 格式 messages → （system 區塊, Claude 的 messages）。
 - `to_claude_tools(tools)`：OpenAI 格式的工具宣告 → Claude 的。
 - `from_claude_message(message)`：Claude 的回應（dict）→ `ClaudeReply`：文字、OpenAI 格式的工具呼叫、要原樣送回的區塊。
 - `CLAUDE_BLOCKS_KEY`：assistant 那則訊息上放「Claude 原本回的區塊」的欄位（`llm.client.tool_calls.assistant_message`
   帶著它，下一輪 `to_claude_messages` 原樣送回）。
 - `PERSONAL_BLOCK_KEY`：system 區塊上的標記，這塊是個人資料；`create` 把快取點下在它前一塊、送出前拿掉標記。
-- `classify_error(exc)` → `ClaudeCallError`（`kind`：見 `ERROR_KINDS`；`local_fallback`、`alert_owner`）。
+- `classify_error(exc)` → `ClaudeCallError`（`kind`：見 `ERROR_KINDS`；`local_fallback`、`alert_owner`）；
+  `classify_status(status, message, error_code)`：只有狀態碼與錯誤訊息時（轉送端點讀到的上游錯誤）用同一份分類。
 - `warm_import()`：先把 anthropic 套件載進來（啟動時丟到執行緒，第一個請求才不會卡住 event loop）。
 
 規則：
@@ -32,8 +34,10 @@
   `ClaudeCallError(kind="no_key")`，等於這條線不用 Claude。
 
 例外與決策：
-- anthropic 套件只在 `_sdk_factory` 裡 import：映像還沒裝套件時，整個 bot 照樣載得起來（啟動檢查會 import 每個指令
-  模組）；轉換、拒答與錯誤的判斷都只看 dict 與錯誤物件的屬性，測試不必有套件。
+- anthropic 套件只在 `_sdk_factory` 裡 import：套件只裝在 search-mcp 的映像（多階段建置），bot 的映像沒有它也照樣載得起來
+  （啟動檢查會 import 每個指令模組）；轉換、拒答與錯誤的判斷都只看 dict 與錯誤物件的屬性，測試不必有套件。沒有套件時
+  建客戶端丟 `ClaudeCallError("no_sdk")`（要通知群主、改用本地）：bot 直接打 Claude 的那條還在，丟原本的 ImportError
+  會讓預扣撤不掉。
 - 錯誤分類只看狀態碼、錯誤種類、訊息開頭與 `error_code`：工作區或組織的花費上限、預付額度用完都是 400（訊息開頭分得出來），
   月上限是 429 加 `enforced_spend_limit_reached`；這幾種與 401、403 要通知群主。
 """
@@ -64,6 +68,7 @@ _JPEG_MAGIC = b"\xff\xd8\xff"
 #: 錯誤種類 → （要不要改用本地模型, 要不要通知群主）
 ERROR_KINDS: dict[str, tuple[bool, bool]] = {
     "no_key": (True, False),          # 這條線沒設金鑰
+    "no_sdk": (True, True),           # 這個映像沒有 anthropic 套件（只裝在 search-mcp 的映像）
     "workspace_limit": (True, True),  # 後台工作區的花費上限到了（400）
     "org_limit": (True, True),        # 組織的花費上限到了（400）
     "credit": (True, True),           # 預付額度用完（400）
@@ -110,11 +115,18 @@ def classify_error(exc: BaseException) -> ClaudeCallError:
     if status is None:
         kind = "connection" if name == "APIConnectionError" else "server"
         return ClaudeCallError(kind, message, request_id=request_id)
+    return classify_status(status, message, getattr(exc, "error_code", None), request_id=request_id)
+
+
+def classify_status(status: int, message: str, error_code: Optional[str] = None, *,
+                    request_id: Optional[str] = None) -> ClaudeCallError:
+    """Anthropic 回的 HTTP 錯誤（狀態碼、`error.message`、`error.details.error_code`）→ `ClaudeCallError`。套件丟的錯與
+    轉送端點從上游讀到的錯都照這一份分類。"""
     lowered = message.strip().lower()
     if status == 400:
         kind = next((kind for kind, prefix in _LIMIT_MESSAGES if lowered.startswith(prefix)), "bad_request")
     elif status == 429:
-        kind = "spend_limit" if getattr(exc, "error_code", None) == "enforced_spend_limit_reached" else "rate_limit"
+        kind = "spend_limit" if error_code == "enforced_spend_limit_reached" else "rate_limit"
     elif status in (401, 403):
         kind = "auth"
     elif status == 529:
@@ -267,19 +279,20 @@ def warm_import() -> bool:
     return True
 
 
-def _sdk_factory(api_key: str, *, timeout: float, max_retries: int) -> Any:
+def _sdk_factory(api_key: str, *, timeout: float, max_retries: int, base_url: str = API_BASE_URL) -> Any:
     import anthropic   # 只在這裡 import（見模組說明的例外與決策）
 
-    return anthropic.AsyncAnthropic(api_key=api_key, base_url=API_BASE_URL, timeout=timeout, max_retries=max_retries)
+    return anthropic.AsyncAnthropic(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=max_retries)
 
 
 class ClaudeClient:
     def __init__(self, *, keys: Mapping[str, str], factory: Optional[Callable[..., Any]] = None,
-                 timeout: float = 600.0, max_retries: int = 1) -> None:
+                 timeout: float = 600.0, max_retries: int = 1, base_url: str = API_BASE_URL) -> None:
         self._keys = dict(keys)
         self._factory = factory or _sdk_factory
         self._timeout = timeout
         self._max_retries = max_retries
+        self._base_url = base_url
         self._sdk: dict[str, Any] = {}
 
     def has_key(self, workspace: str) -> bool:
@@ -290,7 +303,11 @@ class ClaudeClient:
         if not key:
             raise ClaudeCallError("no_key", f"{workspace} 工作區沒有設 Claude 金鑰")
         if workspace not in self._sdk:
-            self._sdk[workspace] = self._factory(key, timeout=self._timeout, max_retries=self._max_retries)
+            try:
+                self._sdk[workspace] = self._factory(key, timeout=self._timeout, max_retries=self._max_retries,
+                                                     base_url=self._base_url)
+            except ImportError as exc:     # 這個映像沒裝套件：當成這條線不能用，呼叫端照常撤銷預扣、改用本地
+                raise ClaudeCallError("no_sdk", f"這個映像沒有 anthropic 套件：{exc}") from exc
         return self._sdk[workspace]
 
     async def list_models(self, workspace: str) -> list[str]:
@@ -305,8 +322,10 @@ class ClaudeClient:
     async def create(self, *, workspace: str, model: str, system: Sequence[Mapping[str, Any]],
                      messages: Sequence[Mapping[str, Any]], max_tokens: int, effort: str,
                      tools: Optional[Sequence[Mapping[str, Any]]] = None, tool_choice: Optional[Mapping[str, Any]] = None,
-                     cache_ttl: str = "1h", cache_tail: bool = False, fallbacks: bool = True) -> ClaudeReply:
-        """送一次請求（Claude 格式的 system 與 messages，`to_claude_messages` 轉好的）。"""
+                     cache_ttl: str = "1h", cache_tail: bool = False, fallbacks: bool = True,
+                     extra_headers: Optional[Mapping[str, str]] = None) -> ClaudeReply:
+        """送一次請求（Claude 格式的 system 與 messages，`to_claude_messages` 轉好的）。`extra_headers`：另外帶的
+        請求標頭（經 bot 轉送端點時給它看的，例：Claude 網搜備援的號碼牌）。"""
         client = self._client(workspace)
         system_blocks = copy.deepcopy(list(system))
         # 快取點下在最後一塊共用的：個人資料（`PERSONAL_BLOCK_KEY`）放在後面、不進快取，大家才共用同一份
@@ -328,6 +347,8 @@ class ClaudeClient:
         if fallbacks:
             betas.append(FALLBACK_BETA)
             params["fallbacks"] = "default"
+        if extra_headers:
+            params["extra_headers"] = dict(extra_headers)
         try:
             async with client.beta.messages.stream(betas=betas, **params) as stream:
                 message = await stream.get_final_message()

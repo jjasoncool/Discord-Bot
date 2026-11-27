@@ -140,7 +140,9 @@ class _Cursor:
                     totals[r["ref"]] = totals.get(r["ref"], 0) + r["cost"]
             self.rows_out = list(totals.items())
         elif sql == cu._SQL_WEB_TODAY:
-            self.result = (sum(r["web"] for r in db.rows if r["status"] == cu.SETTLED and r["created_at"] >= params[0]),)
+            self.result = (sum(r["web"] if r["status"] == cu.SETTLED
+                               else 1 if r["status"] == cu.RESERVED and r["feature"] == "web_fallback" else 0
+                               for r in db.rows if r["created_at"] >= params[0]),)
         else:
             raise AssertionError(f"假表不認得這條語句：{sql[:60]}")
 
@@ -319,13 +321,18 @@ class LedgerTests(unittest.TestCase):
         self.assertAlmostEqual(0.06, spent["501"], msg="跨期加總、預扣算進去、撤銷的不算")
         self.assertEqual({}, self.ledger.spent_by_refs([]), "沒有串就不查")
 
-    def test_web_searches_today_count_only_settled_calls_since_midnight(self):
+    def test_web_searches_today_count_settled_calls_and_web_fallbacks_in_flight_since_midnight(self):
         self.clock[0] = NOW - timedelta(days=1)
         self.ledger.settle(self.ledger.reserve(self.a, 0.05), [cu.UsagePart("m-a", web_searches=3)])
         self.clock[0] = NOW
         self.ledger.settle(self.ledger.reserve(self.a, 0.05), [cu.UsagePart("m-a", web_searches=2)])
         self.ledger.reserve(self.a, 0.05)
-        self.assertEqual(self.ledger.web_searches_today(), 2)
+        self.assertEqual(self.ledger.web_searches_today(), 2, "別的功能還在預扣：不算")
+        web = cu.Charge(cu.NIGHTLY, "web_fallback", ref="hermes")
+        self.ledger.reserve(web, 0.08)
+        self.ledger.release(self.ledger.reserve(web, 0.08))
+        self.assertEqual(self.ledger.web_searches_today(), 3,
+                         "網搜備援送出了、還沒結算的先算一次（同時打進來的才不會一起超過上限）；撤銷的不算")
 
     def test_settling_and_the_summary_remember_the_latest_usage_per_scope(self):
         self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=30_000)])
