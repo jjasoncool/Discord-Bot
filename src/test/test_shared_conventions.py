@@ -353,6 +353,48 @@ def _find_unchecked_image_downloads(path: Path) -> list[int]:
     return hits
 
 
+#: 函式裡用到這些名字，就是在連爬蟲容器的 API（主機是程式自己組的）
+_SCRAPER_API_NAMES = {"scraper_api_url", "SCRAPER_API_URL"}
+
+
+def _find_unchecked_outbound_fetches(path: Path) -> list[int]:
+    """自己開 aiohttp 連線（`ClientSession(…)`）、讓 aiohttp 自己跟轉址（`allow_redirects=` 不是 False）、用 `urlopen`。
+    外人寫的網址（文章裡的圖、群友貼的連結、預覽圖、活動封面、連結轉貼的預檢）要走 `safe_fetch.fetch`＋
+    `public_only_session`：aiohttp 預設自己跟轉址、轉到哪都不再檢查，bot 在內網，一轉址就能被帶到內部服務。
+    同一個函式裡用到爬蟲 API 網址的不算（連自己的爬蟲容器）。"""
+    return _find_unchecked_outbound_fetches_in_tree(_parse(path))
+
+
+def _find_unchecked_outbound_fetches_in_tree(tree: ast.AST) -> list[int]:
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def enclosing_function(node: ast.AST) -> ast.AST:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return node
+        return tree
+
+    def names_in(node: ast.AST) -> set[str]:
+        return {n.attr if isinstance(n, ast.Attribute) else n.id
+                for n in ast.walk(node) if isinstance(n, (ast.Attribute, ast.Name))}
+
+    hits = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+        if name == "urlopen":
+            hits.add(node.lineno)
+        elif name == "ClientSession" and not names_in(enclosing_function(node)) & _SCRAPER_API_NAMES:
+            hits.add(node.lineno)
+        if any(k.arg == "allow_redirects" and not (isinstance(k.value, ast.Constant) and k.value.value is False)
+               for k in node.keywords):
+            hits.add(node.lineno)
+    return sorted(hits)
+
+
 def _find_unrestricted_image_decoding(path: Path) -> list[int]:
     """讀文章裡的圖（`llm/retrievers/images/`）自己用 Pillow 開下載來的檔案，或縮圖時沒限定格式。檔案是任何人都能
     指定的：只有 `image_slices.decode` 只用 `DOWNLOAD_FORMATS` 的解析器開、先看像素數、解完再比一次、壞檔不往外丟；
@@ -1002,6 +1044,15 @@ RULES = [
         finder=_find_unchecked_image_downloads,
         canonical="utils.safe_fetch.fetch(allowed=sources.allowed_image_url)＋ public_only_session",
         allowed=set(),
+    ),
+    Rule(
+        name="抓外人寫的網址：每一跳都檢查、只連公開網路、邊讀邊算大小（aiohttp 自己跟轉址就能被帶進內網）",
+        finder=_find_unchecked_outbound_fetches,
+        canonical="utils.safe_fetch.fetch(session, url, …)，連線用 utils.safe_fetch.public_only_session()",
+        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉）、bot 自己的備援端點、SearXNG。
+        # 爬蟲是另一個容器，本來就是去抓外面的網頁
+        allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py", "llm/mcp_server.py",
+                 "llm/retrievers/web/searxng.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(
         name="讀文章裡的圖：解開下載來的檔案",
@@ -1757,6 +1808,50 @@ class ImageDecodingFinderTests(unittest.TestCase):
             "decoded = decode(data, max_pixels=10)\n"
             "small = fit_for_vision(data, formats=DOWNLOAD_FORMATS)\n"
             "small = await asyncio.to_thread(partial(fit_for_vision, formats=DOWNLOAD_FORMATS), data)\n"
+        )
+        self.assertEqual(self._scan(src), [])
+
+
+class OutboundFetchFinderTests(unittest.TestCase):
+    """「抓外人寫的網址走 safe_fetch」規則的偵測器：抓自己開的連線（連爬蟲 API 的不算、巢狀函式另外看）、
+    `allow_redirects=` 不是 False、`urlopen`。"""
+
+    def _scan(self, src):
+        return _find_unchecked_outbound_fetches_in_tree(ast.parse(src))
+
+    def test_catches_plain_sessions_redirects_and_urlopen(self):
+        src = (
+            "async def a(url):\n"
+            "    async with aiohttp.ClientSession() as s:\n"
+            "        return await s.get(url)\n"
+            "async def b(session, url, follow):\n"
+            "    await session.get(url, allow_redirects=True)\n"
+            "    await session.get(url, allow_redirects=follow)\n"
+            "def c(url):\n"
+            "    return urlopen(url)\n"
+            "async def d(self):\n"
+            "    base = self.scraper_api_url\n"
+            "    async def inner(u):\n"
+            "        async with ClientSession() as s:\n"
+            "            return await s.get(u)\n"
+        )
+        self.assertEqual(self._scan(src), [2, 5, 6, 8, 12])
+
+    def test_scraper_api_sessions_and_checked_fetches_pass(self):
+        src = (
+            "async def a(self):\n"
+            "    async with aiohttp.ClientSession() as s:\n"
+            "        return await s.get(f'{self.scraper_api_url}/api')\n"
+            "async def b():\n"
+            "    async with aiohttp.ClientSession() as s:\n"
+            "        return await s.get(SCRAPER_API_URL + '/health')\n"
+            "async def c(url):\n"
+            "    async with public_only_session() as s:\n"
+            "        return await fetch(s, url, max_bytes=1, timeout=1)\n"
+            "async def d(session, url):\n"
+            "    return await session.get(url, allow_redirects=False)\n"
+            "def e(session: aiohttp.ClientSession):\n"
+            "    return session\n"
         )
         self.assertEqual(self._scan(src), [])
 
