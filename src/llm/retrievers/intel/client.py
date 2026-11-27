@@ -10,6 +10,7 @@
 - `await prepare_intel_session(question=, settings=, after_fetch=, after_fetch_rules=)` → `IntelSearchSession` 或 None（連不上）。
 - `IntelSearchSession.tools`／`execute(name, arguments)`／`instructions`／`calls`：宣告、執行、使用規則、這次的呼叫紀錄。
 - `FETCH_TOOL`：讀全文那個工具的名稱（呼叫端要對它另算輪數時用）。
+- `intel_rules(settings, after_fetch_rules=)`：怎麼用情報工具的規則（交給 Hermes 的對話也用這一份）。
 - `await ask_web_fallback(query, kind, ticket, settings=, server=)` → `WebRetrievalOutcome` 或 None：bot 自己的網搜在
   SearXNG 壞掉時請 search-mcp 打 Claude 網搜（號碼牌放在 MCP `_meta`；誰登記、怎麼記帳見 `services.llm_proxy.claude_web_fallback`）。
 
@@ -180,6 +181,14 @@ async def ask_web_fallback(query: str, kind: str, ticket: str, *, settings: Opti
     return outcome_from_payload(result.structured_content)
 
 
+def intel_rules(settings: AskAIIntelSettings, after_fetch_rules: str = "") -> str:
+    """怎麼用情報工具的規則（熱讀規則檔），讀全文另外加工時把它的說明接在後面（/askai 與交給 Hermes 的對話共用）。"""
+    instructions = hot_files.read_text(settings.rules_path, label="情報查詢規則")
+    if not after_fetch_rules.strip():
+        return instructions
+    return f"{instructions.rstrip()}\n\n{after_fetch_rules.strip()}" if instructions.strip() else after_fetch_rules.strip()
+
+
 async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelSettings] = None,
                                 server: Any = None,
                                 after_fetch: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None,
@@ -197,9 +206,7 @@ async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelS
     except Exception as exc:
         logger.warning("連不上情報搜尋服務（%s），這次不查：%s: %s", settings.mcp_url, type(exc).__name__, exc)
         return None
-    instructions = hot_files.read_text(settings.rules_path, label="情報查詢規則")
-    if after_fetch is not None and after_fetch_rules.strip():
-        instructions = f"{instructions.rstrip()}\n\n{after_fetch_rules.strip()}" if instructions.strip() else after_fetch_rules.strip()
+    instructions = intel_rules(settings, after_fetch_rules if after_fetch is not None else "")
     # search-mcp 給 Hermes 的網路搜尋不給 /askai 與插話：它們有自己的 web_search，同名會撞、也會繞過自己的輪數與額度
     offered = [tool for tool in listed.tools if tool.name != INTERNET_SEARCH_TOOL]
     return IntelSearchSession(target, offered, question=question, settings=settings,

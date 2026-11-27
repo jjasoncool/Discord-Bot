@@ -179,6 +179,17 @@ class IntelSessionTests(_IntelServerBase):
         self.assertLessEqual(SEARCH_SETTINGS.fetch_page_chars, AskAIIntelSettings().fetch_max_chars)
 
 
+class IntelRulesTests(unittest.TestCase):
+    def test_the_rules_with_and_without_the_full_text_extra(self):
+        from llm.retrievers.intel.client import intel_rules
+
+        with mock.patch("llm.retrievers.intel.client.hot_files.read_text", return_value="規則\n"):
+            self.assertEqual("規則\n", intel_rules(AskAIIntelSettings()))
+            self.assertEqual("規則\n\n讀全文附上圖上的字", intel_rules(AskAIIntelSettings(), " 讀全文附上圖上的字 "))
+        with mock.patch("llm.retrievers.intel.client.hot_files.read_text", return_value=""):
+            self.assertEqual("讀全文附上圖上的字", intel_rules(AskAIIntelSettings(), "讀全文附上圖上的字"))
+
+
 class AfterFetchTests(_IntelServerBase):
     async def test_fetched_article_goes_through_after_fetch_and_search_does_not(self):
         seen = []

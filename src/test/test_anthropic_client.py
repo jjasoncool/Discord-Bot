@@ -66,6 +66,13 @@ class ConvertMessagesTests(unittest.TestCase):
         self.assertEqual(kinds, [("image", "image/jpeg"), ("text", None), ("text", None), ("image", "image/png")],
                          "Ollama 的圖排在那則文字前面；空字串略過")
 
+    def test_an_image_data_url_is_always_jpeg_or_png(self):
+        self.assertEqual("data:image/jpeg;base64," + b64(JPEG), ac.image_data_url(b64(JPEG)))
+        self.assertEqual("data:image/png;base64," + b64(PNG), ac.image_data_url("data:image/png;base64," + b64(PNG)))
+        with mock.patch.object(ac, "to_png_first_frame", return_value=PNG) as convert:
+            self.assertEqual("data:image/png;base64," + b64(PNG), ac.image_data_url(b64(GIF)))
+        convert.assert_called_once_with(GIF)
+
     def test_other_image_formats_become_png(self):
         with mock.patch.object(ac, "to_png_first_frame", return_value=PNG) as convert:
             _, turns = ac.to_claude_messages([{"role": "user", "content": "", "images": [b64(GIF)]}])

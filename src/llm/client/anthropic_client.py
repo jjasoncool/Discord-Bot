@@ -11,6 +11,7 @@
   `ClaudeCallError`。`keys` 是工作區名稱 → 金鑰；`base_url` 預設官方 API，經 bot 轉送時指到轉送端點。
 - `to_claude_messages(messages)`：bot 內部的 OpenAI 格式 messages → （system 區塊, Claude 的 messages）。
 - `to_claude_tools(tools)`：OpenAI 格式的工具宣告 → Claude 的。
+- `image_data_url(value)`：圖 → JPEG 或 PNG 的 data URL（別的格式轉 PNG 第一幀，跟送 Claude 的一樣）。
 - `from_claude_message(message)`：Claude 的回應（dict）→ `ClaudeReply`：文字、OpenAI 格式的工具呼叫、要原樣送回的區塊。
 - `CLAUDE_BLOCKS_KEY`：assistant 那則訊息上放「Claude 原本回的區塊」的欄位（`llm.client.tool_calls.assistant_message`
   帶著它，下一輪 `to_claude_messages` 原樣送回）。
@@ -162,6 +163,13 @@ def _image_block(data: bytes) -> dict[str, Any]:
     media = "image/jpeg" if data.startswith(_JPEG_MAGIC) else "image/png"
     return {"type": "image", "source": {"type": "base64", "media_type": media,
                                         "data": base64.b64encode(data).decode("ascii")}}
+
+
+def image_data_url(value: str) -> str:
+    """圖（data URL 或純 base64）→ 一律是 JPEG 或 PNG 的 data URL：跟直接打 Claude 時一樣，別的格式先轉成 PNG 第一幀
+    （交給 Hermes 的對話帶圖時用）。"""
+    source = _image_block(_decode_image(value))["source"]
+    return f"data:{source['media_type']};base64,{source['data']}"
 
 
 def _decode_image(value: str) -> bytes:

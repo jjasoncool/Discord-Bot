@@ -17,6 +17,9 @@
 - `collect_reasoning()`：一段期間裡模型回應的思考內容（插話的紀錄檔用）。
 - `ClaudeCall`／`claude_call(call)`：這段期間（同一個 task 裡）送 Claude 的請求算誰的、思考深淺、輸出上限、快取點；
   模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
+- `LLMService.prompt_bundle(prompt, system, tool_instructions=, has_tools=, **context)`：組一題的 prompt bundle（`generate_reply`
+  用它，交給 Hermes 的對話也用同一份）。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、停用中、
+  只給本地的守則）；`claude_failure_result(kind, detail, log, messages)`：Claude 沒答的結果。
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`
   （細節在 `error_detail`：額度是哪個上限、API 錯誤的種類），呼叫端照它決定要不要改用本地模型。
 - `note_claude_outcome(error_kind=)`：別的出口（轉送端點）打 Claude 的結果記進同一份狀態；`claude_unreachable()`：最近一次是失敗、
@@ -55,7 +58,7 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Awaitable, Callable, Iterator, List, Optional
+from typing import Any, Awaitable, Callable, Iterable, Iterator, List, Optional
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -229,6 +232,24 @@ def _get_claude_client() -> ClaudeClient:
         settings = ClaudeSettings()
         _claude_client = ClaudeClient(keys={"sponsor": settings.sponsor_api_key, "nightly": settings.nightly_api_key})
     return _claude_client
+
+
+def claude_failure_result(kind: str, detail: Any, prompt_record_log: str,
+                          messages: list[dict[str, object]]) -> "GenerateReplyResult":
+    """Claude 沒答的結果（`generate_reply` 與交給 Hermes 的對話共用）：回給使用者的話照種類，細節放 `error_detail`，
+    呼叫端照它決定要不要改用本地模型。"""
+    return GenerateReplyResult(reply=CLAUDE_REPLIES.get(kind, _CLAUDE_REPLY_DEFAULT), prompt_record_log=prompt_record_log,
+                               messages_sent=messages, error_kind=kind, error_detail=str(detail) if detail else None)
+
+
+def check_claude_request(system_texts: Iterable[str], model: str) -> None:
+    """送 Claude 之前一定要過的檢查（bot 直接打與交給 Hermes 共用）：總開關開著、沒在停用中，系統提示詞沒混進只給本地
+    模型的守則（混進了通知群主）。不過丟 `ClaudeUnavailable`。"""
+    _claude_ready()
+    local = local_guardrails_text()
+    if local and any(local in str(text or "") for text in system_texts):
+        owner_alerts.emit("claude_guardrail", model, "送 Claude 的系統提示詞混進了只給本地模型的守則，已擋下沒送")
+        raise ClaudeUnavailable("系統提示詞混進只給本地模型的守則", kind="claude_guardrail")
 
 
 def _claude_ready() -> None:
@@ -1255,13 +1276,9 @@ class LLMService:
         call = _CLAUDE_CALL.get()
         if call is None:
             raise ClaudeUnavailable("Claude 的請求沒有說算誰的", kind="claude_unbilled")
-        _claude_ready()
         system, turns = to_claude_messages(messages)
         system = _split_personal(system)
-        local = local_guardrails_text()
-        if local and any(local in str(block.get("text") or "") for block in system):
-            owner_alerts.emit("claude_guardrail", model, "送 Claude 的系統提示詞混進了只給本地模型的守則，已擋下沒送")
-            raise ClaudeUnavailable("系統提示詞混進只給本地模型的守則", kind="claude_guardrail")
+        check_claude_request((block.get("text") for block in system), model)
         reply = await _claude_send(call, model=model, system=system, turns=turns,
                                    max_tokens=int(extra_body.get("max_tokens") or call.max_tokens),
                                    tools=to_claude_tools(extra_body.get("tools")) or None,
@@ -1539,6 +1556,22 @@ class LLMService:
                 return last.content
             return await self.chat_raw(messages=messages, think=think, **common)
 
+    def prompt_bundle(self, prompt: str, system: Optional[str] = None, *, tool_instructions: str = "",
+                      has_tools: bool = False, **context: Any):
+        """組這一題要送的 prompt bundle（`generate_reply` 與交給 Hermes 的對話共用）：有工具時把工具的使用規則
+        （`tool_instructions`）接在系統提示詞後面，其餘（`context`：聊天紀錄、人物卡、圖…）原樣交給 `build_prompt_bundle`。"""
+        if tool_instructions:
+            system = f"{system}\n\n{tool_instructions}" if system else tool_instructions
+        return build_prompt_bundle(
+            safety_rules=self.context_safety_rules,
+            latest_open_tag=self.settings.latest_open_tag,
+            latest_close_tag=self.settings.latest_close_tag,
+            has_tools=has_tools,
+            system=system,
+            user_query_text=prompt,
+            **context,
+        )
+
     async def generate_reply(
         self,
         prompt: str,
@@ -1610,16 +1643,11 @@ class LLMService:
         重跑只會再想完一次。仍沒有答案才回「想太久」；重答仍被切就照截斷的回答。沒給上限的呼叫端不會走到這裡。
         """
         use_tools = tool_runner is not None and bool(tool_runner.tools)
-        instructions = getattr(tool_runner, "instructions", "") if use_tools else ""
-        if instructions:
-            system = f"{system}\n\n{instructions}" if system else instructions
-        bundle = build_prompt_bundle(
-            safety_rules=self.context_safety_rules,
-            latest_open_tag=self.settings.latest_open_tag,
-            latest_close_tag=self.settings.latest_close_tag,
+        bundle = self.prompt_bundle(
+            prompt,
+            system,
+            tool_instructions=getattr(tool_runner, "instructions", "") if use_tools else "",
             has_tools=use_tools,
-            system=system,
-            user_query_text=prompt,
             chat_context=chat_context,
             bot_history=bot_history,
             persona_context=persona_context,
@@ -1722,13 +1750,8 @@ class LLMService:
                 # Claude 不走任何退路（一題只付一次錢）；要不要改用本地模型由呼叫端照 error_kind 決定
                 kind = exc.kind if (exc.kind or "").startswith("claude_") else f"claude_{exc.kind or 'error'}"
                 logger.warning("Claude 沒答 trace=%s kind=%s detail=%s", trace_label, kind, exc.detail)
-                return GenerateReplyResult(
-                    reply=CLAUDE_REPLIES.get(kind, _CLAUDE_REPLY_DEFAULT),
-                    prompt_record_log=record_log(transcript_so_far),
-                    messages_sent=list(progress) or list(bundle.messages),
-                    error_kind=kind,
-                    error_detail=str(exc.detail) if exc.detail else None,
-                )
+                return claude_failure_result(kind, exc.detail, record_log(transcript_so_far),
+                                             list(progress) or list(bundle.messages))
             # 帶了非 jpeg/png 的圖而請求失敗 → 可能是後端解不了那個格式（gif/webp 支援度看模型）。
             # 退成 PNG 第一幀重試一次。刻意不預先轉檔：那會把「讀得懂 gif 的模型」一起打死。
             # 想太久（length）跟圖的格式無關，退成 PNG 只會再想完一次

@@ -562,6 +562,48 @@ class ThoughtTooLongTests(GenerateReplyToolTests):
         self.svc.chat_raw.assert_awaited_once()
 
 
+class SharedPiecesTests(unittest.TestCase):
+    """`generate_reply` 與交給 Hermes 的對話共用的幾件：prompt bundle、Claude 沒答的結果、送 Claude 前的檢查。"""
+
+    def test_the_tool_rules_follow_the_system_prompt_only_with_tools(self):
+        svc = SimpleNamespace(context_safety_rules="安全", settings=SimpleNamespace(latest_open_tag="<l>", latest_close_tag="</l>"))
+        with mock.patch("services.llm_service.build_prompt_bundle", side_effect=lambda **kw: kw) as build:
+            bundle = LLMService.prompt_bundle(svc, "問題", "人設", tool_instructions="工具規則", has_tools=True,
+                                              chat_context=["a"])
+            self.assertEqual(("人設\n\n工具規則", "問題", True, ["a"], "安全"),
+                             (bundle["system"], bundle["user_query_text"], bundle["has_tools"], bundle["chat_context"],
+                              bundle["safety_rules"]))
+            self.assertEqual("人設", LLMService.prompt_bundle(svc, "問題", "人設")["system"])
+            self.assertEqual("工具規則", LLMService.prompt_bundle(svc, "問題", None, tool_instructions="工具規則")["system"])
+        self.assertEqual(3, build.call_count)
+
+    def test_the_claude_failure_result(self):
+        from services.llm_service import claude_failure_result
+
+        result = claude_failure_result("claude_quota", "user", "log", [{"role": "user"}])
+        self.assertEqual((CLAUDE_REPLIES["claude_quota"], "log", [{"role": "user"}], "claude_quota", "user"),
+                         (result.reply, result.prompt_record_log, result.messages_sent, result.error_kind, result.error_detail))
+        self.assertIsNone(claude_failure_result("claude_off", None, "", []).error_detail)
+
+    def test_the_checks_before_sending_to_claude(self):
+        from services import llm_service as ls
+
+        alerts = []
+        with mock.patch.object(ls, "switches", SimpleNamespace(current=lambda: SimpleNamespace(claude_mode="on"))), \
+                mock.patch.object(ls, "local_guardrails_text", lambda: "只給本地"), \
+                mock.patch.object(ls, "_claude_disabled", False), \
+                mock.patch.object(ls.owner_alerts, "emit", lambda *a, **k: alerts.append(a[:2])):
+            ls.check_claude_request(["人設"], "claude-x")
+            with self.assertRaises(ClaudeUnavailable) as ctx:
+                ls.check_claude_request(["人設", "…只給本地…"], "claude-x")
+            self.assertEqual("claude_guardrail", ctx.exception.kind)
+            self.assertEqual([("claude_guardrail", "claude-x")], alerts)
+        with mock.patch.object(ls, "switches", SimpleNamespace(current=lambda: SimpleNamespace(claude_mode="off"))):
+            with self.assertRaises(ClaudeUnavailable) as ctx:
+                ls.check_claude_request(["人設"], "claude-x")
+            self.assertEqual("claude_off", ctx.exception.kind)
+
+
 class ClaudeToolLoopTests(unittest.IsolatedAsyncioTestCase):
     """只借用 GenerateReplyToolTests 的假服務與 `ask`，不繼承它的測試（那些是本地模型的退路）。"""
 
