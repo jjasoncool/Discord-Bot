@@ -24,6 +24,7 @@ import math
 import re
 from typing import Any
 
+from llm.prompt.answer_line import json_value
 from services.llm_service import LLMService
 from sys_settings.llm_settings import (
     ImpressionModerationSettings,
@@ -51,31 +52,6 @@ def _clamp_score(value: Any, default: float = 1.0) -> float:
     if numeric > 1.0:
         return 1.0
     return numeric
-
-
-def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
-    text = (raw_text or "").strip()
-    if not text:
-        return None
-
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except Exception:
-        pass
-
-    match = re.search(r"\{[\s\S]*\}", text)
-    if not match:
-        return None
-
-    try:
-        parsed = json.loads(match.group(0))
-        if isinstance(parsed, dict):
-            return parsed
-    except Exception:
-        return None
-    return None
 
 
 def _rule_prefilter(text: str) -> tuple[bool, str]:
@@ -191,7 +167,7 @@ class ImpressionModerationService:
             )
         reply_text = result.reply
 
-        parsed = _extract_json_object(reply_text)
+        parsed = json_value(reply_text, dict)
         if not parsed:
             logger.warning("Impression moderation 無法解析 JSON，reply=%s", reply_text)
             return ImpressionModerationResult(

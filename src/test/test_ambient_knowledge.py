@@ -589,5 +589,24 @@ class SlangSightingsTests(CollectSightingsTests):
         self.assertEqual([s.message_id for s in written], [1, 3])
 
 
+class JsonValueTests(unittest.TestCase):
+    """`llm.prompt.answer_line.json_value`：晚上、早上收 Hermes 的結果與幾個抽取器共用的取法。"""
+
+    def test_shapes_models_write(self):
+        from llm.prompt.answer_line import json_value
+
+        self.assertEqual({"a": 1}, json_value('{"a": 1}'))
+        self.assertEqual({"a": {"b": [1]}}, json_value('```json\n{"a": {"b": [1]}}\n```'))
+        self.assertEqual({"a": 1}, json_value('好的，結果如下：\n{"a": 1}\n以上。'))
+        self.assertEqual([{"x": 1}], json_value('<think>想一下 [1, 2]</think>\n[{"x": 1}]', list))
+        self.assertEqual([1], json_value("說明 [1] 結尾", list))
+        self.assertIsNone(json_value("<think>{\"a\": 1}", dict), "沒收尾的思考區塊整段都是思考")
+        self.assertIsNone(json_value('{"a": 1', dict))
+        self.assertIsNone(json_value("[1, 2]", dict), "要 dict 給 list 回 None")
+        self.assertIsNone(json_value("", list))
+        with self.assertRaises(ValueError):
+            json_value("{}", str)
+
+
 if __name__ == "__main__":
     unittest.main()

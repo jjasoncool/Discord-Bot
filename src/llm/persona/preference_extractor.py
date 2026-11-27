@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import json
 import logging
 from datetime import datetime, timezone
 from typing import Optional
 
 from utils import hot_files
 from llm.storage.member_profile_store import get_member_profile_store
+from llm.prompt.answer_line import json_value
 from services.llm_service import LLMService
 from sys_settings.llm_settings import AmbientChatSettings
 
@@ -45,18 +45,8 @@ def _load_extractor_prompt() -> str:
 
 def _parse_facts(raw: str) -> list[dict]:
     """從模型輸出穩健地解析 JSON facts 陣列（容忍 markdown 圍欄與前後雜訊）。"""
-    if not raw:
-        return []
-    s = raw.strip()
-    start = s.find("[")
-    end = s.rfind("]")
-    if start == -1 or end == -1 or end < start:
-        return []
-    try:
-        data = json.loads(s[start : end + 1])
-    except Exception:
-        return []
-    if not isinstance(data, list):
+    data = json_value(raw, list)
+    if data is None:
         return []
 
     out: list[dict] = []

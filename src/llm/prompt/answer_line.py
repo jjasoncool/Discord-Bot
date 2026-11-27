@@ -1,14 +1,21 @@
-"""模型回答的「最後一行結論」：prompt 要模型先寫一行看到什麼、最後一行才寫結論時，程式只取最後一行。
+"""模型回答的取法：「最後一行結論」（`final_line`、`answer_lines`），與回答裡的 JSON（`json_value`）。
+
+最後一行結論：prompt 要模型先寫一行看到什麼、最後一行才寫結論時，程式只取最後一行。
 
 **為什麼先寫理由再寫結論**：直接要結論時，看圖補字典十張有五張回「不知道」，其實圖都看得清楚；
 先寫一行看到什麼，就一題都沒有。
 
 **為什麼要去前綴**：模型常照 prompt 的格式說明，在結論前面多寫「第二行：」「看到什麼：」。
 不去掉的話，看圖補字典會把「第二行：」當描述寫進字典，過濾也會因為開頭不是「放行」「隔離」而判讀失敗。
+
+JSON：模型常在 JSON 前後夾說明、包在 ``` 圍欄裡，或先寫一段思考。`json_value` 先去思考區塊與圍欄、整段讀；讀不懂再取
+第一個開括號到最後一個閉括號。欄位怎麼檢查留給呼叫端（壞的那一項丟掉、其他照收）。
 """
 from __future__ import annotations
 
+import json
 import re
+from typing import Any, Optional
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
 # 沒收尾的思考區塊（回答被截斷、或模型沒寫完）：從 <think> 到結尾都是思考，不是結論
@@ -32,3 +39,27 @@ def final_line(text: str) -> str:
     """去掉思考區塊後的最後一個非空行（去掉反引號與照抄格式的前綴）；沒有內容回空字串。"""
     lines = answer_lines(text)
     return lines[-1] if lines else ""
+
+
+_FENCE = re.compile(r"\A```[A-Za-z0-9_-]*\s*|\s*```\Z")
+
+
+def json_value(text: str, kind: type = dict) -> Optional[Any]:
+    """回答裡的 JSON（`kind` 是 dict 或 list）：去掉思考區塊（含沒收尾的）與 ``` 圍欄後整段讀；不行就取第一個開括號到
+    最後一個閉括號再讀；都不是那一種就回 None。"""
+    if kind not in (dict, list):
+        raise ValueError("kind 只能是 dict 或 list")
+    body = _FENCE.sub("", _OPEN_THINK.sub("", _THINK_BLOCK.sub("", text or "")).strip()).strip()
+    candidates = [body]
+    opener, closer = ("{", "}") if kind is dict else ("[", "]")
+    start, end = body.find(opener), body.rfind(closer)
+    if start != -1 and end > start:
+        candidates.append(body[start:end + 1])
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, kind):
+            return value
+    return None

@@ -581,6 +581,35 @@ def _find_think_block_parsing(path: Path) -> list[int]:
     })
 
 
+#: 找「一對括號之間全部」的 regex：`\{[\s\S]*\}`、`\[.*\]` 這類
+_BRACKET_SPAN = re.compile(r"\\[\[{](?:\[\\s\\S\]|\.)[*+]")
+
+
+def _find_json_slicing(path: Path) -> list[int]:
+    """自己從模型回答裡切出 JSON 再讀：找第一個開括號、最後一個閉括號切出來讀（`json.loads(文字[find(...):rfind(...)])`），
+    或用「括號之間全部」的 regex 比對再讀（`json.loads(比對.group(...))`）。一律走 `llm.prompt.answer_line.json_value`：
+    思考區塊、圍欄、前後的說明各寫一份就會有一份沒處理。照固定前綴切的（SSE 的 `data:`）、照 HTML 標籤抓的不算。"""
+    tree = _parse(path)
+    bracket_regex = any(isinstance(node, ast.Constant) and isinstance(node.value, str) and _BRACKET_SPAN.search(node.value)
+                        for node in ast.walk(tree))
+    hits = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "loads"
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "json" and node.args):
+            continue
+        arg = node.args[0]
+        sliced = (isinstance(arg, ast.Subscript) and isinstance(arg.slice, ast.Slice)
+                  and any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
+                          and inner.func.attr in ("find", "rfind", "index", "rindex")
+                          for bound in (arg.slice.lower, arg.slice.upper) if bound is not None
+                          for inner in ast.walk(bound)))
+        grouped = (bracket_regex and isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute)
+                   and arg.func.attr == "group")
+        if sliced or grouped:
+            hits.add(node.lineno)
+    return sorted(hits)
+
+
 def _find_thread_unarchive(path: Path) -> list[int]:
     """自己呼叫 `edit(archived=False)` 解封 thread。一律走 `utils.discord_threads.reopen_thread`：封存的 thread
     改不了也刪不了訊息，失敗怎麼處理只留一份。"""
@@ -1267,6 +1296,12 @@ RULES = [
         allowed={"llm/prompt/answer_line.py"},
     ),
     Rule(
+        name="從模型回答裡切出 JSON（去思考區塊、圍欄、前後的說明）",
+        finder=_find_json_slicing,
+        canonical="llm.prompt.answer_line.json_value",
+        allowed={"llm/prompt/answer_line.py"},
+    ),
+    Rule(
         name="功能開關（開／關、off／dry_run／on）",
         finder=_find_switch_fields,
         canonical="settings/switches.json（名稱、預設、允許的值：sys_settings.switches.Switches）",
@@ -1936,6 +1971,26 @@ class PromptCacheRuleTests(unittest.TestCase):
                'if _PROMPT_CACHE["key"] == key:\n    pass\n'
                '# _PROMPT_CACHE = {"text": None}\n')
         self.assertEqual([], self._hits(src))
+
+
+class JsonSlicingFinderTests(unittest.TestCase):
+    """「從模型回答裡切出 JSON」規則的偵測器本身：切片後讀、regex 比對後讀都抓得到，整段讀不算。"""
+
+    def _hits(self, src):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sample.py"
+            path.write_text(src, encoding="utf-8")
+            return _find_json_slicing(path)
+
+    def test_slices_and_regex_groups_are_caught(self):
+        self.assertEqual([3], self._hits('import json\ns = raw.strip()\ndata = json.loads(s[s.find("[") : s.rfind("]") + 1])\n'))
+        self.assertEqual([3], self._hits('import json, re\nm = re.search(r"\\{.*\\}", raw)\nobj = json.loads(m.group(0))\n'))
+
+    def test_reading_a_whole_string_or_a_fixed_prefix_is_fine(self):
+        self.assertEqual([], self._hits('import json\ndata = json.loads(raw)\nmore = json.loads(path.read_text())\n'))
+        self.assertEqual([], self._hits('import json\nchunk = json.loads(line[len("data: "):])\n'), "SSE 的固定前綴")
+        self.assertEqual([], self._hits('import json, re\nR = re.compile(r"<script>(.*?)</script>")\n'
+                                        'm = R.search(html)\ndata = json.loads(m.group(1))\n'), "照 HTML 標籤抓的")
 
 
 class GuardrailsPathFinderTests(unittest.TestCase):

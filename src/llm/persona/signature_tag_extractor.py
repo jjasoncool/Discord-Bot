@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import json
 import logging
 from datetime import datetime, timezone
 from typing import Optional
 
 from utils import hot_files
 from llm.storage.member_profile_store import get_member_profile_store
+from llm.prompt.answer_line import json_value
 from services.llm_service import LLMService
 from sys_settings.llm_settings import AmbientChatSettings
 
@@ -64,17 +64,8 @@ def _load_tag_extractor_prompt() -> str:
 
 def _parse_tags(raw: str) -> list[dict]:
     """穩健解析模型輸出的 tag JSON 陣列。"""
-    if not raw:
-        return []
-    s = raw.strip()
-    start, end = s.find("["), s.rfind("]")
-    if start == -1 or end == -1 or end < start:
-        return []
-    try:
-        data = json.loads(s[start : end + 1])
-    except Exception:
-        return []
-    if not isinstance(data, list):
+    data = json_value(raw, list)
+    if data is None:
         return []
     out: list[dict] = []
     for item in data:
