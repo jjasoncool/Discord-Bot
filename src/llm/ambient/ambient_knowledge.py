@@ -3,7 +3,7 @@
 
 架構定位：AI 功能（`llm.ambient`）。依賴 `llm.storage.knowledge_store`（發布的可信條目、人物、事件）、
   `llm.persona.member_names`（詞是不是撞到群友的名字）、`utils.chinese_text`（字界判斷，跟群友名字比對同一份）、
-  `sys_settings.switches`。上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）把回傳的幾行交給
+  `sys_settings.switches`、`llm.retrievers.web.tools`（/askai 網搜紀錄的工具名與題目類型）。上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）把回傳的幾行交給
   `generate_reply(knowledge_context=)`；主控台的退回（`commands.llm_commands.PersonalityCommands`）叫 `invalidate`、
   清單用 `category_label`；狀態面板（`commands.admin_status`）讀 `snapshot`、兩邊都先問 `switched_off`。
 
@@ -27,7 +27,8 @@
 - 白天收候選（寫進 `knowledge.sightings`，晚上照它挑要查的詞）：`collecting()` → 現在收不收（收的話回夜間不讀的頻道清單）；
   `asked_sightings_in_message(message)`／`collect_asked(message)`：一般訊息裡的「X 是什麼」（`on_message` 叫，有才丟背景寫）；
   `asked_sightings_in_askai(question, *, guild, channel, interaction_id, user_id, at)`／`collect_askai(question, interaction)`：
-  /askai 的問題；
+  /askai 的問題；`askai_looked_up(web_calls, intel_calls)`／`askai_lookup_sightings(...)`／
+  `collect_askai_lookups(question, interaction, *, web_calls, intel_calls)`：/askai 這題查過、而且在問句裡原樣出現的詞；
   `lookup_sightings(looked, messages, *, guild)`／`collect_lookups(...)`：插話時琇紫查過的詞（`looked` 是
   `ambient_search.looked_up` 的結果，`messages` 是她這次看到的訊息、新的在前）；`lookup_term(query, texts)`：查詢字裡哪一段
   是對話裡原樣出現的詞；`slang_sightings(evidence, rows, *, guild)`／`collect_slang(guild, member_names)`：人格 agent 算出的
@@ -70,6 +71,7 @@ from typing import Callable, Iterable, NamedTuple, Optional
 from llm.persona.member_names import (
     exported_name_parts, member_names_from_guild, name_parts, names_member, query_names_member,
 )
+from llm.retrievers.web.tools import ANSWER_KINDS, WEB_SEARCH_TOOL
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError, Published, Sighting
 from sys_settings import switches
 from sys_settings.time_settings import APP_TZ
@@ -77,6 +79,9 @@ from utils.background_tasks import spawn
 from utils.chinese_text import is_boundary, script_of
 
 logger = logging.getLogger(__name__)
+
+#: /askai 網路搜尋的工具名（紀錄的 `tool` 欄）
+WEB_TOOL_NAME = WEB_SEARCH_TOOL["function"]["name"]
 
 #: 一則最多帶幾條、每條最多幾個字（上線前用插話紀錄重播再調）
 MAX_LINES = 5
@@ -601,6 +606,51 @@ def lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], messa
                              guild_id=guild.id, channel_id=channel_id, thread_id=thread_id, message_id=source.id,
                              author_id=source.author.id, quote=source.content, query=query, results=top))
     return rows
+
+
+def askai_looked_up(web_calls: Iterable[dict], intel_calls: Iterable[dict]) -> list[tuple[str, tuple[dict[str, str], ...]]]:
+    """/askai 這題真的去查的網路搜尋與情報搜尋：（查詢字, 前幾筆）。跟插話的 `ambient_search.looked_up` 同一套條件：
+    天氣、匯率、名字檢查碰到的、沒寫查詢字的不算。紀錄的樣子不同（`WebSearchTools.calls`、`IntelSearchSession.calls`）：
+    網搜只留得到前 3 筆的網址，情報搜尋只有文章編號、不附。"""
+    out = []
+    for record in web_calls or ():
+        query = str(record.get("query") or "")
+        if (record.get("tool") != WEB_TOOL_NAME or not query or record.get("kind") in ANSWER_KINDS
+                or record.get("name_check")):
+            continue
+        out.append((query, tuple({"url": str(url)[:300]} for url in record.get("result_urls") or ())))
+    for record in intel_calls or ():
+        query = str(record.get("query") or "")
+        if record.get("tool") == "search" and query:
+            out.append((query, ()))
+    return out
+
+
+def askai_lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], question: str, *, guild, channel,
+                           interaction_id: int, user_id: int, at: datetime) -> list[Sighting]:
+    """/askai 這題查過的詞：查詢字在問某個詞的意思、那個詞在問句裡原樣出現才收（`lookup_term`）。前提、頻道與名字的
+    檢查跟問句那份一樣；`message_id` 存指令的 id。"""
+    if guild is None or channel is None or not looked or not question:
+        return []
+    found = [(query, top, hit[0]) for query, top in looked if (hit := lookup_term(query, [question])) is not None]
+    if not found or not _readable(guild, channel.id):
+        return []
+    parts = _member_parts(guild)
+    channel_id, thread_id = _channel_ids(channel)
+    return [Sighting(term=term, origin="askai", seen_on=at.astimezone(APP_TZ).date(), guild_id=guild.id,
+                     channel_id=channel_id, thread_id=thread_id, message_id=interaction_id, author_id=user_id,
+                     quote=question, query=query, results=top)
+            for query, top, term in found if not _names_member(term, parts)]
+
+
+def collect_askai_lookups(question: str, interaction, *, web_calls, intel_calls) -> None:
+    """/askai 生成完叫（高階沒答改用本地時兩次都叫，同一個詞只記一次）：有候選才丟背景寫。"""
+    try:
+        _spawn_write(askai_lookup_sightings(
+            askai_looked_up(web_calls, intel_calls), question, guild=interaction.guild, channel=interaction.channel,
+            interaction_id=interaction.id, user_id=interaction.user.id, at=interaction.created_at))
+    except Exception as exc:  # 邊界：收候選出錯不能擋這題回答
+        logger.warning("收 /askai 查詢的夜間候選失敗：%s", exc, exc_info=True)
 
 
 def collect_lookups(looked, messages, *, guild) -> None:

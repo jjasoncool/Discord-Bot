@@ -663,6 +663,13 @@ def _asker_profile_text(interaction: discord.Interaction, asker_display_name: st
 
 
 # ── 第 3 段：記錄 ───────────────────────────────────────────────────────
+def _collect_lookups(question: str, interaction, intel_meta: dict[str, object], web_tools) -> None:
+    """夜間資料庫的候選：這題查過、而且在問句裡原樣出現的詞。只在 /askai 這裡收：搜尋工具與工具輪也給乾爹串、
+    Hermes 用，收在那裡會把私人串查的東西帶進來。"""
+    ambient_knowledge.collect_askai_lookups(question, interaction, web_calls=web_tools.calls if web_tools is not None else (),
+                                            intel_calls=intel_meta.get("calls") or ())
+
+
 def _askai_record(inputs: "_AskaiInputs", result, *, intel_meta: dict[str, object], web_tools) -> None:
     """三份紀錄：askai_prompt.txt（真正送出的 prompt）、askai_prompt_debug.txt（檢索／融合細節）、回應歷史 jsonl。
     任何一份寫失敗只記 WARNING，不影響回覆。"""
@@ -957,6 +964,7 @@ class LLMCommands(commands.Cog):
         result, intel_meta, web_tools = generated
 
         _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
+        _collect_lookups(question, interaction, intel_meta, web_tools)
         fallback = _premium_fallback_note(result) if inputs.claude is not None else None
         if fallback:
             logger.warning("askai 高階沒答 trace=%s kind=%s detail=%s，改用本地模型", trace_id, result.error_kind,
@@ -970,6 +978,7 @@ class LLMCommands(commands.Cog):
                 return
             result, intel_meta, web_tools = generated
             _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
+            _collect_lookups(question, interaction, intel_meta, web_tools)
 
         notes = [note] if note else []
         if inputs.claude is not None:

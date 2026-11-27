@@ -539,6 +539,68 @@ class LookupSightingsTests(CollectSightingsTests):
 
 
 
+class AskaiLookupSightingsTests(CollectSightingsTests):
+    """/askai 這題查過的詞（沿用上面那組頻道、開關、清單）：問意思、而且詞在問句裡原樣出現才收。"""
+
+    def sightings(self, looked, question, channel=100):
+        return ak.askai_lookup_sightings(looked, question, guild=self.guild,
+                                         channel=self.channels.get(channel) or self.threads.get(channel),
+                                         interaction_id=4242, user_id=7, at=NOW)
+
+    def test_a_meaning_lookup_said_in_the_question_is_collected(self):
+        top = ({"url": "https://a.example"},)
+        (row,) = self.sightings([("何意味 梗 意思", top)], "群組裡一直有人講何意味，那是什麼")
+        self.assertEqual((row.term, row.origin, row.query, row.results, row.message_id, row.author_id, row.seen_on),
+                         ("何意味", "askai", "何意味 梗 意思", top, 4242, 7, TODAY))
+        self.assertEqual(row.quote, "群組裡一直有人講何意味，那是什麼")
+
+    def test_askai_lookups_that_should_not_be_collected(self):
+        cases = {
+            "查事實不是問意思": ([("鎖暝 強不強", ())], "鎖暝強不強"),
+            "問句裡沒有這個詞": ([("割韭菜 意思", ())], "最近大家在講什麼梗"),
+            "群友的名字": ([("小明 是誰", ())], "小明是誰啊"),
+            "群友的名字加別的字": ([("小明哥 意思", ())], "小明哥是什麼意思"),
+        }
+        for label, (looked, question) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.sightings(looked, question), [])
+        self.assertEqual(self.sightings([("何意味 意思", ())], "何意味是啥", channel=500), [], "清單裡的頻道")
+        self.assertEqual(self.sightings([("何意味 意思", ())], "何意味是啥", channel=202), [], "私人討論串")
+        self.assertEqual(ak.askai_lookup_sightings([("何意味 意思", ())], "何意味是啥", guild=None, channel=None,
+                                                   interaction_id=1, user_id=7, at=NOW), [], "私訊裡的 /askai")
+        self.switch.knowledge_mode = "off"
+        self.assertEqual(self.sightings([("何意味 意思", ())], "何意味是啥"), [], "開關關著")
+
+    def test_only_real_web_and_intel_searches_count(self):
+        web = [
+            {"tool": "web_search", "query": "何意味 意思", "kind": "general", "result_urls": ["https://a", "https://b"]},
+            {"tool": "web_search", "query": "Taipei", "kind": "weather"},
+            {"tool": "web_search", "query": "1 USD to TWD", "kind": "currency"},
+            {"tool": "web_search", "query": "小明 意思", "kind": "general", "name_check": "名字"},
+            {"tool": "web_search", "arguments": "{}", "error": "query 不能是空的"},
+        ]
+        intel = [{"tool": "search", "query": "鎖暝 意思", "result_ids": ["ptt:1"]}, {"tool": "fetch", "result_ids": ["ptt:1"]},
+                 {"tool": "search", "query": ""}]
+        self.assertEqual(ak.askai_looked_up(web, intel),
+                         [("何意味 意思", ({"url": "https://a"}, {"url": "https://b"})), ("鎖暝 意思", ())])
+        self.assertEqual(ak.askai_looked_up((), ()), [])
+
+    def test_an_odd_interaction_never_stops_askai(self):
+        with self.assertLogs(ak.logger, "WARNING"):
+            ak.collect_askai_lookups("何意味是啥", SimpleNamespace(guild=self.guild, channel=self.channels[100]),
+                                     web_calls=[{"tool": "web_search", "query": "何意味 意思", "kind": "general"}],
+                                     intel_calls=())
+
+    def test_wired_after_each_askai_generation(self):
+        import inspect
+        from commands import llm_commands as lc
+
+        source = inspect.getsource(lc.LLMCommands._handle_askai_request)
+        self.assertEqual(2, source.count("_collect_lookups(question, interaction, intel_meta, web_tools)"),
+                         "高階沒答改用本地時，兩次查過的都收")
+        self.assertIn("ambient_knowledge.collect_askai_lookups(", inspect.getsource(lc._collect_lookups))
+
+
 class SlangSightingsTests(CollectSightingsTests):
     """群內流行語：人格 agent 寫的佐證要一則一則核對。"""
 

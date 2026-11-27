@@ -51,7 +51,7 @@ from llm.persona.member_names import member_names_from_guild, merge_names, name_
 from llm.retrievers.intel import prepare_intel_session
 from llm.retrievers.web import WebSearchTools
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ONE_CHANNEL_TOOL
-from llm.retrievers.web.tools import WEB_SEARCH_TOOL
+from llm.retrievers.web.tools import ANSWER_KINDS, WEB_SEARCH_TOOL
 from services.claude_usage import NIGHTLY, Charge
 from services.llm_proxy import claude_web_fallback
 from sys_settings import switches
@@ -197,8 +197,6 @@ class AmbientSearchTools:
 
 #: 查到的留前幾筆（標題、網址、摘要）在紀錄裡
 TOP_RESULTS = 3
-#: 網路搜尋的這幾種題目查的是答案（天氣、匯率），不是在查一個詞
-_ANSWER_KINDS = frozenset({"weather", "currency"})
 #: 真的送出去查了（或記錄模式照記）的判定；被擋、超額、格式不對、第二次的都不算
 _LOOKED_UP = frozenset({"ok", "recorded", "error", "failed"})
 
@@ -209,7 +207,7 @@ def looked_up(records: Optional[Iterable[dict[str, Any]]]) -> list[tuple[str, tu
     for record in records or ():
         if record.get("tool") not in (_WEB_TOOL, _INTEL_SEARCH) or record.get("verdict", "ok") not in _LOOKED_UP:
             continue
-        if record.get("kind") in _ANSWER_KINDS or not record.get("query"):
+        if record.get("kind") in ANSWER_KINDS or not record.get("query"):
             continue
         out.append((str(record["query"]), tuple(record.get("top") or ())))
     return out

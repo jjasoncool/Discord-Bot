@@ -91,6 +91,7 @@ class IntelSessionTests(_IntelServerBase):
         self.assertEqual(self.reranker.queries, [normalize("演唱會在哪裡辦？")])   # 模型沒帶原句，補上
         self.assertEqual(session.calls[0]["tool"], "search")
         self.assertEqual(session.calls[0]["result_ids"], ids)
+        self.assertEqual(session.calls[0]["query"], "桃園會展中心", "紀錄留模型寫的查詢字（夜間候選看它查了什麼）")
 
     async def test_the_askers_question_replaces_the_models_and_the_limit_is_capped(self):
         """模型會連原句一起改寫（不認得的新角色名換成別的角色）：重新排序一律讀使用者真正問的那句。"""

@@ -57,6 +57,8 @@ _KINDS: dict[str, dict[str, Any]] = {
     "currency": {"engines": "currency_engines", "label": "匯率",
                  "hint": "匯率引擎沒看懂：query 寫成「1 USD to TWD」這種格式（金額不加逗號＋國際幣別代碼）"},
 }
+#: 查的是答案（天氣、匯率：專用引擎回一個數字）、不是在查一個詞的題目類型
+ANSWER_KINDS = frozenset(kind for kind, route in _KINDS.items() if "engines" in route)
 _CJK = re.compile(r"[\u3400-\u9fff]")
 #: 天氣查詢裡不是地名的英文字（模型常順手寫 Taipei tomorrow weather）；地名查座標只認純地名
 _NOT_PLACE = {"today", "tomorrow", "tonight", "now", "weather", "forecast", "this", "next", "week", "weekend",

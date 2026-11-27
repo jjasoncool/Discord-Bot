@@ -107,6 +107,8 @@ class IntelSearchSession:
         except ToolArgumentError as exc:
             return {"error": str(exc)}
         if name == "search":
+            # 模型寫的查詢字（下面會換成發問者的原句）：回應紀錄與夜間候選看它查了什麼
+            record["query"] = str(args.get("query") or "")[:200]
             args["limit"] = self._search_limit(args.get("limit"))
             if self.question:
                 args["question"] = self.question
