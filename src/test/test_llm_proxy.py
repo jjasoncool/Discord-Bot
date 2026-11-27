@@ -563,6 +563,65 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual(self.upstream.requests, [], "額度不夠就不送")
 
 
+class RelayJobOutcomeTests(RelayTestBase):
+    """每件工作記最近一次沒送成的原因與被擋下的類別：Hermes 自己收尾成一般的回答，送工作的那邊照這個告訴發問者。"""
+
+    async def test_refusals_before_sending_are_recorded_with_the_generate_reply_kinds(self):
+        self.relay.claude_settings = ClaudeSettings(sponsor_api_key="", nightly_api_key="")
+        await self.post()
+        self.assertEqual(("claude_unavailable", "no_key"), self.job.failure)
+        self.relay.claude_settings = ClaudeSettings(sponsor_api_key="real-sponsor-key", nightly_api_key="")
+        self.switch.claude_mode = "off"
+        await self.post()
+        self.assertEqual(("claude_off", None), self.job.failure)
+        self.switch.claude_mode = "on"
+        await self.post(self.body(model="claude-other"))
+        self.assertEqual(("claude_unavailable", "bad_request"), self.job.failure)
+        self.ledger.error = claude_usage.QuotaExceeded("user", 10.0, 9.99, 0.2)
+        await self.post()
+        self.assertEqual(("claude_quota", "user"), self.job.failure, "個人還是總池：照 local_reason 講")
+        self.ledger.error = claude_usage.LedgerError("down")
+        await self.post()
+        self.assertEqual(("claude_ledger", None), self.job.failure)
+        self.ledger.error = None
+        self.job.spent_usd = self.job.budget_usd
+        await self.post()
+        self.assertEqual(("claude_unavailable", "job_budget"), self.job.failure)
+        self.assertEqual([], self.upstream.requests)
+
+    async def test_upstream_errors_and_a_later_success(self):
+        for status, body, kind in ((429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}}, "rate_limit"),
+                                   (529, None, "overloaded")):
+            self.upstream.status, self.upstream.error_body = status, body
+            with self.subTest(status=status), self.assertLogs(llm_proxy.logger, "WARNING"):
+                await self.post()
+            self.assertEqual(("claude_unavailable", kind), self.job.failure)
+        self.upstream.status = 200
+        self.assertEqual(200, (await self.post()).status)
+        await self.settled()
+        self.assertIsNone(self.job.failure, "之後成功一次就清掉")
+        self.assertIsNone(self.job.refusal)
+
+    async def test_a_refusal_is_recorded_with_its_category_and_cleared_by_a_normal_reply(self):
+        self.upstream.events = [SSE_EVENTS[0],
+                                b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal",'
+                                b'"stop_details":{"type":"refusal","category":"cyber"}},"usage":{"output_tokens":3}}\n\n',
+                                SSE_EVENTS[4]]
+        async def post(body):
+            await (await self.post(body)).read()
+            await self.settled()          # 處理函式的收尾跑完（結算在那之後才開始）
+            self.ledger.done.clear()
+
+        await post(self.body(stream=True))
+        self.assertEqual("cyber", self.job.refusal)
+        self.upstream.events = list(SSE_EVENTS)
+        await post(self.body(stream=True))
+        self.assertIsNone(self.job.refusal)
+        self.upstream.message = {**MESSAGE, "stop_reason": "refusal"}
+        await post(self.body())
+        self.assertEqual("refusal", self.job.refusal, "沒有類別時記 refusal")
+
+
 class RelayOutputCapTests(RelayTestBase):
     """Hermes 每次都要 128K：轉送前夾到這件工作的上限，預扣照上限算輸出，一次呼叫就不會超出預算。"""
 
@@ -950,6 +1009,13 @@ class WebSearchRelayTests(RelayTestBase):
         reservation, parts = self.ledger.settled[0]
         self.assertEqual(1, parts[0].web_searches)
         self.assertGreater(parts[0].input_tokens, llm_proxy._WEB_RESULT_TOKENS, "照預扣時估的輸入（含搜尋結果）")
+
+    async def test_a_failed_web_search_does_not_mark_the_job_as_failing(self):
+        self.jobs.register(JOB, self.job)
+        self.upstream.status = 529
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.search()
+        self.assertIsNone(self.job.failure, "網搜備援沒查成不代表那件工作打不到 Claude")
 
     async def test_an_account_error_upstream_alerts_the_owner(self):
         self.upstream.status = 400

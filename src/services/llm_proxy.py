@@ -32,6 +32,9 @@
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
+- 每件工作記最近一次沒送成的原因（`RelayJob.failure`：沒金鑰、總開關關著、額度、帳寫不進去、上游的錯、連不上，種類跟
+  `generate_reply` 回的 `claude_` 開頭那套一樣）與被 Claude 擋下的類別（`RelayJob.refusal`）；之後收到一次完整的回應就照
+  那次的更新。Hermes 遇到錯誤會自己收尾成一般的回答，送工作的那邊要看這兩個才知道該怎麼告訴發問者。
 - 輸出上限：Hermes 每次都要 128K（沒有設定能改），轉送前夾到那件工作的 `max_output_tokens`；那件工作剩下的預算付不起
   這個上限時，再夾到付得起的量（至少 `_MIN_OUTPUT_TOKENS`，連這都付不起才 402），收尾那一輪才寫得出報告。夾小的代價是
   回答被截斷時 Hermes 會自己續寫。
@@ -299,6 +302,11 @@ class RelayJob:
     #: 最近一次請求的預扣估計：收尾要提早一次請求的量（下一次多半差不多大），不然收尾那一輪會被預算擋下
     last_estimate_usd: float = 0.0
     warned_missing_thinking: bool = False
+    #: 最近一次請求沒送成的原因（`generate_reply` 同一套 `claude_` 開頭的種類, 細節）；之後有一次成功就清掉。
+    #: Hermes 遇到錯誤會自己收尾成一般的回答，送工作的那邊要看這個才知道是額度用完、暫停中還是連不上
+    failure: Optional[tuple[str, Optional[str]]] = None
+    #: 最近一次回應被 Claude 擋下時的類別（沒有類別記 `refusal`）；之後的回應沒被擋就清掉
+    refusal: Optional[str] = None
 
 
 #: 剛結束的工作記多久（秒）：這段期間 Hermes 還打進來（被叫停的工作收尾中）只記 log，不當成設定錯誤通知群主
@@ -428,6 +436,9 @@ class _Meter:
         self.urls: list[str] = []
         #: 收到最後的用量了沒（串流的 `message_delta`、非串流的整份）；沒收到時 `usage` 只有開頭的輸入
         self.finished = False
+        #: 這次回應怎麼結束的、被擋下時的類別
+        self.stop_reason: Optional[str] = None
+        self.refusal_category: Optional[str] = None
         self._buffer = b""
 
     @property
@@ -443,6 +454,14 @@ class _Meter:
             self.transformations += len(message["input_transformations"])
         for block in message.get("content") if isinstance(message.get("content"), list) else []:
             self._feed_block(block)
+        self._feed_stop(message)
+
+    def _feed_stop(self, data: Mapping[str, Any]) -> None:
+        if isinstance(data.get("stop_reason"), str):
+            self.stop_reason = data["stop_reason"]
+            details = data.get("stop_details")
+            category = details.get("category") if isinstance(details, Mapping) else None
+            self.refusal_category = category if isinstance(category, str) else None
 
     def _feed_block(self, block: Any) -> None:
         if not isinstance(block, Mapping) or block.get("type") != "web_search_tool_result":
@@ -470,6 +489,8 @@ class _Meter:
                 elif data.get("type") == "message_delta" and isinstance(data.get("usage"), Mapping):
                     self.usage.update(data["usage"])
                     self.finished = True
+                    if isinstance(data.get("delta"), Mapping):
+                        self._feed_stop(data["delta"])
                 elif data.get("type") == "content_block_start":
                     self._feed_block(data.get("content_block"))   # 網搜結果整塊在開頭這一則裡
 
@@ -483,7 +504,7 @@ _ACCOUNT_ERRORS = frozenset({"workspace_limit", "org_limit", "credit", "spend_li
 _ORG_ERRORS = frozenset({"org_limit", "credit", "spend_limit"})
 
 
-def _note_upstream_error(status: int, data: bytes, workspace: str) -> None:
+def _note_upstream_error(status: int, data: bytes, workspace: str) -> str:
     """上游回錯時：帳號那邊的錯（`_ACCOUNT_ERRORS`）通知群主，整個組織用不了的、或乾爹工作區自己的上限與金鑰，再記進
     Claude 狀態（交辦研究照它停收單：研究記在乾爹工作區，夜間工作區的金鑰壞了不該擋研究）；其他 5xx 照舊只記狀態碼；
     其他 4xx 多半是這一個請求的問題，只留 log。"""
@@ -503,6 +524,14 @@ def _note_upstream_error(status: int, data: bytes, workspace: str) -> None:
                                               f"{str(error.get('message') or '')[:200]}")
     elif status >= 500:
         note_claude_outcome(f"relay_{status}")
+    return kind
+
+
+def _failed(job: Optional[RelayJob], kind: str, detail: Optional[str], response: web.Response) -> web.Response:
+    """回錯之前把原因記在那件工作上（認得是哪件時）。"""
+    if job is not None:
+        job.failure = (kind, detail)
+    return response
 
 
 def _real_prices() -> Mapping[str, ClaudeModelPrice]:
@@ -547,14 +576,16 @@ class ClaudeRelay:
         if not self._authorized(request):
             logger.warning("Claude 轉送：金鑰不符 remote=%s", request.remote)
             return _anthropic_error(401, "authentication_error", "金鑰不符", retry=False)
-        api_key = self._workspace_key(workspace)
-        if not api_key:
-            return _anthropic_error(403, "permission_error", f"{workspace} 工作區沒有設 Claude 金鑰", retry=False)
-        if switches.current().claude_mode != "on":
-            # 總開關關著：所有送 Claude 的請求都擋（排著、跑著的 Hermes 工作也一樣停下）
-            return _anthropic_error(403, "permission_error", "線上模型暫停中", retry=False)
         job_id = request.headers.get(self.settings.relay_job_header, "")
         job = self.jobs.get(job_id)
+        known = job if job is not None and job.charge.workspace == workspace else None
+        api_key = self._workspace_key(workspace)
+        if not api_key:
+            return _failed(known, "claude_unavailable", "no_key",
+                           _anthropic_error(403, "permission_error", f"{workspace} 工作區沒有設 Claude 金鑰", retry=False))
+        if switches.current().claude_mode != "on":
+            # 總開關關著：所有送 Claude 的請求都擋（排著、跑著的 Hermes 工作也一樣停下）
+            return _failed(known, "claude_off", None, _anthropic_error(403, "permission_error", "線上模型暫停中", retry=False))
         if job is None and self.jobs.recently_finished(job_id):
             logger.info("Claude 轉送：工作已經結束，拒絕收尾中的請求 job=%r", job_id[:60])
             return _anthropic_error(403, "permission_error", "這件工作已經結束", retry=False)
@@ -568,17 +599,21 @@ class ClaudeRelay:
             raw = await request.clone(client_max_size=self.settings.proxy_max_body_bytes).read()
             body = json.loads(raw)
         except web.HTTPRequestEntityTooLarge:
-            return _anthropic_error(413, "request_too_large", "請求本文太大", retry=False)
+            return _failed(job, "claude_unavailable", "bad_request",
+                           _anthropic_error(413, "request_too_large", "請求本文太大", retry=False))
         except ValueError:
-            return _anthropic_error(400, "invalid_request_error", "請求本文不是 JSON", retry=False)
+            return _failed(job, "claude_unavailable", "bad_request",
+                           _anthropic_error(400, "invalid_request_error", "請求本文不是 JSON", retry=False))
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
-            return _anthropic_error(400, "invalid_request_error", "缺少 messages", retry=False)
+            return _failed(job, "claude_unavailable", "bad_request",
+                           _anthropic_error(400, "invalid_request_error", "缺少 messages", retry=False))
         if body.get("model") != job.model:
-            return _anthropic_error(400, "invalid_request_error",
-                                    f"這件工作只放行 {job.model}，收到 {body.get('model')!r}", retry=False)
+            return _failed(job, "claude_unavailable", "bad_request", _anthropic_error(
+                400, "invalid_request_error", f"這件工作只放行 {job.model}，收到 {body.get('model')!r}", retry=False))
         price = self._prices().get(job.model)
         if price is None:
-            return _anthropic_error(400, "invalid_request_error", f"價目表沒有 {job.model}", retry=False)
+            return _failed(job, "claude_unavailable", "bad_request",
+                           _anthropic_error(400, "invalid_request_error", f"價目表沒有 {job.model}", retry=False))
 
         body, changed = prepare_relay_body(body)
         if changed:
@@ -597,18 +632,20 @@ class ClaudeRelay:
         left = job.budget_usd - job.spent_usd - estimate_usd(job.model, {job.model: price}, input_tokens=input_tokens, max_tokens=0)
         affordable = int(left * 1_000_000 / price.output) if price.output > 0 else asked
         if affordable < min(asked, _MIN_OUTPUT_TOKENS):
-            return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")
+            return _failed(job, "claude_unavailable", "job_budget",
+                           _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了"))
         body["max_tokens"] = min(asked, affordable)
         estimate = estimate_usd(job.model, {job.model: price}, input_tokens=input_tokens, max_tokens=body["max_tokens"])
         job.last_estimate_usd = estimate
         try:
             reservation = await self.ledger.areserve(job.charge, estimate)
         except QuotaExceeded as exc:
-            return _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）")
+            return _failed(job, "claude_quota", exc.scope,
+                           _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）"))
         except LedgerError as exc:
             logger.error("Claude 轉送：用量帳寫不進去，拒絕 job=%s：%s", job_id, exc)
             owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳寫不進去，Hermes 的請求先拒絕：{exc}")
-            return _quota_error("用量帳寫不進去，先不送")
+            return _failed(job, "claude_ledger", None, _quota_error("用量帳寫不進去，先不送"))
 
         thinking = body.get("thinking")
         binding = isinstance(thinking, dict) and "block_binding" in thinking
@@ -630,11 +667,13 @@ class ClaudeRelay:
 
     async def _forward(self, request: web.Request, body: dict[str, Any], headers: dict[str, str], job: RelayJob,
                        job_id: str, reservation: Reservation, input_tokens: int, *, meter: Optional[_Meter] = None,
-                       feature: str = "hermes-claude", unfinished: Optional[list[UsagePart]] = None
-                       ) -> web.StreamResponse:
+                       feature: str = "hermes-claude", unfinished: Optional[list[UsagePart]] = None,
+                       job_outcome: bool = True) -> web.StreamResponse:
         """送到上游、回應原樣交回，用量記在 `job`。`meter` 給了就用它讀用量（呼叫端之後要看回應內容時），
         沒給照 `job.model` 新建；`feature` 是 `llm_usage` 那行的功能名；`unfinished`：串流中途斷掉、沒收到最後的用量時
-        改照這份結算（不給就照已經收到的那部分）。上游回錯時照錯誤種類判斷要不要通知群主（`_note_upstream_error`）。"""
+        改照這份結算（不給就照已經收到的那部分）。上游回錯時照錯誤種類判斷要不要通知群主（`_note_upstream_error`）。
+        `job_outcome`：這次的結果（沒送成的原因、被擋下）記不記在那件工作上；Claude 網搜備援不記，它失敗不代表那件工作
+        打不到 Claude。"""
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
         meter = meter or _Meter(job.model)
         outcome = "keep"   # keep＝沒收到用量（照輸入估計結算）、release＝撤銷（上游沒收）、settle＝照用量結算
@@ -646,7 +685,9 @@ class ClaudeRelay:
                     outcome = "release"
                     data = await upstream.read()
                     logger.warning("Claude 轉送：上游回 %s job=%s：%s", upstream.status, job_id, data[:300])
-                    _note_upstream_error(upstream.status, data, job.charge.workspace)
+                    kind = _note_upstream_error(upstream.status, data, job.charge.workspace)
+                    if job_outcome:
+                        job.failure = ("claude_unavailable", kind)
                     return web.Response(status=upstream.status, body=data, headers=passed)
                 note_claude_outcome()
                 if not body.get("stream"):
@@ -673,9 +714,15 @@ class ClaudeRelay:
                 return web.Response(status=502)
             outcome = "release"
             note_claude_outcome("relay_connection")
+            if job_outcome:
+                job.failure = ("claude_unavailable", "connection")
             logger.warning("Claude 轉送：連不上上游 job=%s：%s", job_id, exc)
             return _anthropic_error(502, "api_error", f"連不上 Claude：{type(exc).__name__}", retry=True)
         finally:
+            if job_outcome and meter.finished:
+                # 收到完整的回應：先前沒送成的原因清掉，被擋下照這次的
+                job.failure = None
+                job.refusal = (meter.refusal_category or "refusal") if meter.stop_reason == "refusal" else None
             # 處理函式被取消（對方斷線）時也要記帳：丟到背景做
             if outcome == "settle" and unfinished is not None and not meter.finished:
                 logger.warning("Claude 轉送：串流中途斷掉、沒收到最後的用量，照保守的估計結算 job=%s", job_id)
@@ -872,7 +919,7 @@ class WebSearchRelay(ClaudeRelay):
         # 串流中途斷掉時搜尋多半已經做了、也算錢了：照估計的輸入加一次搜尋結算，每天的次數才不會少算
         unfinished = [UsagePart(CLAUDE_WEB_MODEL, input_tokens=input_tokens, web_searches=1)]
         response = await self._forward(request, out, headers, job, job_id, reservation, input_tokens, meter=meter,
-                                       feature="web_fallback", unfinished=unfinished)
+                                       feature="web_fallback", unfinished=unfinished, job_outcome=False)
         if meter.seen:
             searches = part_from_usage(meter.model, meter.usage).web_searches
             job.sources.extend(url for url in meter.urls if url not in job.sources)
