@@ -99,7 +99,6 @@ def vector_literal(embedding: list[float]) -> str:
 ALLOWED_TABLES = {
     "data_discord_messages_index",
     "data_discord_member_profiles_index",
-    "data_discord_knowledge_base_index",
 }
 
 

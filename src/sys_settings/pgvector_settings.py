@@ -75,7 +75,7 @@ class RetrievalSourceConfig(BaseModel):
     source_key: str = Field(
         description=(
             "資料來源唯一鍵值。"
-            "例如：discord_chat / member_profile / knowledge_base。"
+            "例如：discord_chat / member_profile。"
         ),
     )
     table_name: str = Field(
@@ -186,13 +186,6 @@ class HybridRetrievalSettings(BaseModel):
                 source_key="member_profile",
                 table_name="discord_member_profiles_index",
                 doc_type="member_profile",
-                enabled=True,
-                persist_mode="manual",
-            ),
-            "knowledge_base": RetrievalSourceConfig(
-                source_key="knowledge_base",
-                table_name="discord_knowledge_base_index",
-                doc_type="knowledge_base",
                 enabled=True,
                 persist_mode="manual",
             ),
