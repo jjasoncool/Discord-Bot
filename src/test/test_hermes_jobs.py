@@ -3,8 +3,8 @@
 守的底線：
   - 工作編號就是 Hermes 的 session id：只收英數小寫與連字號；轉送標頭可能帶的兩種值（子代理的 session id、主回合的
     `gwk_` 雜湊，照 Hermes 0.23.4 的算法，釘一組已知的值）都登記成同一件工作，結束後全部取消登記
-  - 開 run：帶 Bearer 金鑰、`Idempotency-Key`＝工作編號、session_id、model、照工作區的 provider、input、instructions；
-    429／503 照 Retry-After 再試，`admission_queued` 與其他錯誤＝沒開成；沒設金鑰不開、不登記；開成時叫 on_started(run id)；
+  - 開 run：帶 Bearer 金鑰、session_id、model、照工作區的 provider、input、instructions，不帶 `Idempotency-Key`（帶了
+    Hermes 會把報告留 24 小時）；429／503 照 Retry-After 再試，送出後斷線不重送，`admission_queued` 與其他錯誤＝沒開成；沒設金鑰不開、不登記；開成時叫 on_started(run id)；
     同一個工作編號還在跑就不開
   - 等結束：輪詢到 completed／failed／cancelled；時間或花費到八成先 steer 一次請它收尾（running 才送）；超過時間叫停、
     等它停下回 timeout（被叫停的 run 沒有報告）；問不到狀態太多次回 lost 並叫停；Hermes 重開後回 unknown 就送
@@ -137,7 +137,7 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
         result = await self.runner.run(self.spec())
         headers, body = self.hermes.runs_posted[0]
         self.assertEqual(f"Bearer {'k' * 20}", headers["Authorization"])
-        self.assertEqual(JOB, headers["Idempotency-Key"])
+        self.assertNotIn("Idempotency-Key", headers, "帶了 Hermes 會把報告全文留 24 小時")
         self.assertEqual({"input": "查一下這個", "session_id": JOB, "model": "claude-sonnet-5-5", "provider": "claude-sponsor",
                           "instructions": "用繁體中文寫報告"}, body)
         self.assertTrue(seen["both"], "子代理與主回合帶的值都認得到這件工作")
@@ -187,6 +187,46 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(code, result.error)
                 self.assertIsNone(self.jobs.get(JOB), "沒開成也取消登記")
         self.assertEqual([JOB], self.hermes.deleted, "沒開成就不刪 session")
+
+    async def test_a_dropped_connection_is_not_resent_and_the_session_is_cleaned(self):
+        """送出後斷線分不出 Hermes 收下了沒：重送可能開出第二件，所以只送一次、算沒開成，並盡力刪掉那個 session。"""
+        import aiohttp
+
+        calls = []
+
+        async def broken(method, path, **kwargs):
+            calls.append((method, path))
+            if method == "POST":
+                raise aiohttp.ServerDisconnectedError("斷了")
+            return 200, {}, {}
+
+        self.runner._request = broken
+        with self.assertLogs(hj.logger, "WARNING"):
+            result = await self.runner.run(self.spec())
+        self.assertEqual("start_failed", result.status)
+        self.assertEqual([("POST", "/v1/runs"), ("DELETE", f"/api/sessions/{JOB}")], calls, "題目不留在 Hermes")
+        self.assertIsNone(self.jobs.get(JOB), "沒開成也取消登記：Hermes 那邊就算開起來了，打轉送也會被拒")
+
+    async def test_a_refused_connection_is_retried(self):
+        """連都沒連上（Hermes 正在重啟）：請求沒送出去，重送不會開出第二件。"""
+        import aiohttp
+        from unittest import mock as umock
+
+        attempts = []
+        real = self.runner._request
+
+        async def flaky(method, path, **kwargs):
+            if method == "POST" and not attempts:
+                attempts.append(1)
+                raise aiohttp.ClientConnectorError(umock.Mock(host="hermes", port=8642, ssl=None),
+                                                   OSError(111, "Connection refused"))
+            return await real(method, path, **kwargs)
+
+        self.runner._request = flaky
+        self.hermes.statuses = ["completed"]
+        result = await self.runner.run(self.spec())
+        self.assertEqual("completed", result.status)
+        self.assertEqual(1, len(self.hermes.runs_posted), "第二次才真的送到")
 
     async def test_without_the_api_key_nothing_is_started_or_registered(self):
         self.runner.settings = HermesSettings(api_key="", api_url="http://x")

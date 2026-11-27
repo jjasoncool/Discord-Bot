@@ -31,8 +31,12 @@
   的前 24 碼，子代理帶 session id 本身；兩個都登記成同一件工作。這是 Hermes 0.23.4 的內部算法（`agent/prompt_cache_scope.py`），
   換版本要重新核對；對不上時轉送端點拒絕、通知群主、log 記下實際的值（不會記錯帳，工作會失敗）。
 - 開 run 帶 provider（照工作區：`job_provider_sponsor`／`job_provider_nightly`，兩個工作區的轉送網址不同；只送模型名稱
-  Hermes 會用全域預設的 provider）與 `Idempotency-Key`＝工作編號：逾時、斷線重送拿回同一件，不會跑兩次（Hermes 記
-  24 小時）。滿了（429）、正在收尾（503 帶 Retry-After）照 Retry-After 再試幾次；其他錯誤就是沒開成。
+  Hermes 會用全域預設的 provider）。滿了（429）、正在收尾（503 帶 Retry-After）照 Retry-After 再試幾次：這兩種是 Hermes
+  還沒收下就回的，重送不會開出第二件；其他錯誤就是沒開成。
+- 不帶 `Idempotency-Key`：帶了 Hermes 會把報告全文留在 runs_idempotency.db 24 小時（每日備份也會收進去），和「報告不存」
+  矛盾。所以送出後斷線、逾時不重送（分不出 Hermes 收下了沒，重送可能開出第二件），直接算沒開成、盡力刪掉那個 session
+  （題目不留在 Hermes）；Hermes 那邊如果其實開起來了，bot 已經取消登記，它打轉送會被拒、不扣錢，那件很快就失敗。
+  連都沒連上（請求沒送出去）照樣隔 2 秒再試幾次。
 - 前提：Hermes 給 api_server 的工具組不含 delegation。開了的話子代理在背景跑，run 先回 completed、報告只有一行狀態。
 - 等結束用輪詢（`GET /v1/runs/{id}`），不用事件流：沒人接的事件流 5 分鐘就被收掉，長工作輪詢最穩。
 - 時間或花費（加上一次請求的估計）到 `wrap_up_at`（幾成）先 steer 一次請它收尾（被叫停的 run 不回報告，要它自己寫完才有）；時間到頂叫停、
@@ -183,6 +187,10 @@ class HermesJobs:
             except (HermesError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 logger.warning("Hermes 工作 %s 沒開成：%s", spec.job_id, exc)
                 result.error = str(exc) or type(exc).__name__
+                if not isinstance(exc, (HermesError, aiohttp.ClientConnectorError)):
+                    # 送出後才斷：Hermes 可能已經開了（session 就是工作編號），盡力刪掉，題目不留在那邊。開著的那件
+                    # 打轉送會被拒、很快就失敗；刪的時候它還沒停會被擋，刪 session 自己會等一下再試
+                    await self._delete_session(spec.job_id)
                 return result
             result.run_id = run_id
             self._runs[spec.job_id] = run_id
@@ -216,12 +224,13 @@ class HermesJobs:
         last: Optional[Exception] = None
         for _attempt in range(_START_ATTEMPTS):
             try:
-                status, data, headers = await self._request("POST", "/v1/runs", json=body,
-                                                             headers={"Idempotency-Key": spec.job_id})
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                last = exc          # 同一把 Idempotency-Key 重送：開過了就拿回同一件
+                status, data, headers = await self._request("POST", "/v1/runs", json=body)
+            except aiohttp.ClientConnectorError as exc:
+                last = exc          # 連都沒連上：請求沒送出去，重送不會開出第二件
                 await self._sleep(2.0)
                 continue
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                raise               # 送出後才斷：分不出 Hermes 收下了沒，不重送，免得開出第二件
             if status == 202 and data.get("run_id"):
                 return str(data["run_id"])
             code = self._code(data)
