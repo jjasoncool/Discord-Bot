@@ -189,6 +189,12 @@ def main() -> int:
             store.add_sightings([ks.Sighting(term="新詞", origin="asked", seen_on=day, message_id=23, author_id=8)])
             check("有新的出現紀錄就再上來",
                   "新詞" in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)])
+            written_run = store.start_run("evening", mode="on")
+            latest = store.candidate_keys(since=since, mode="on", limit=10)
+            store.mark_checked(["新詞"], written_run, up_to_id=next(c.last_id for c in latest if c.term_key == "新詞"))
+            check("寫入模式查過的，照跑不寫也不再查（開關切來切去不重查）",
+                  "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)]
+                  and "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
     finally:
         real.rollback()
         real.close()

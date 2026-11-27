@@ -37,7 +37,8 @@
 - 可不可信看佐證有沒有通過程式驗證、不看是哪顆模型寫的；這一層只存結果（`Evidence.verified`），驗證在
   `ambient_knowledge`。本地補寫的草稿（`source='local'`）一律待確認，等 Claude 重查才升。夜間要升可信一律先寫待確認再改
   狀態：直接寫成可信不會記升級時間，主控台「本週新升的」就看不到。
-- 詞不分大小寫（`lower(term)` 唯一）：候選照寫法的小寫歸在一起，同一個英數詞照原字建會變成兩個。
+- 詞不分大小寫（只有 `lower(term)` 唯一，`term` 欄本身不另設唯一：兩個唯一同時在，兩個請求同時寫同一個詞時第二個會直接
+  撞錯、不會走更新那條）：候選照寫法的小寫歸在一起，同一個英數詞照原字建會變成兩個。
 - 表在第一次用到時才建（每個行程一次）。
 - 候選另放一張表、不先建成詞：大部分候選夜間查過就丟，建成詞會讓「還沒有可信詞義的詞」混進一堆雜訊。候選用寫法的
   小寫（`term_key`）歸在一起；夜間挑中要查的才建詞。晚上照「幾個人、幾次、最近哪天」排先後，所以每列記發問者；
@@ -73,7 +74,7 @@ SIGHTING_ORIGINS = ("asked", "askai", "lookup", "slang")
 _DDL = """
 CREATE TABLE IF NOT EXISTS knowledge.terms (
   id          BIGSERIAL PRIMARY KEY,
-  term        TEXT NOT NULL UNIQUE,
+  term        TEXT NOT NULL,
   kind        TEXT NOT NULL DEFAULT 'public',
   full_match  BOOLEAN NOT NULL DEFAULT FALSE,
   source      TEXT NOT NULL DEFAULT 'nightly',
@@ -195,7 +196,9 @@ _SQL_FIND_TERM = (f"SELECT DISTINCT {_TERM_COLUMNS} FROM knowledge.terms t LEFT 
                   " WHERE lower(t.term) = lower(%s) OR lower(a.alias) = lower(%s) ORDER BY t.id LIMIT 1")
 _SQL_FULL_MATCH = "UPDATE knowledge.terms SET full_match = %s, updated_at = now() WHERE id = %s"
 # 晚上要查的候選：這段時間的出現紀錄照小寫的寫法歸在一起，排除已經有結論的（有可信或被退回的詞義、群主手寫的詞，
-# 詞與別名都比小寫），也排除同一種模式查過、之後沒有新紀錄的（最新那筆被那一輪標過）。照幾個人、幾次、最近哪天排
+# 詞與別名都比小寫），也排除查過、之後沒有新紀錄的（最新那筆被那一輪標過）：同一種模式查過的、或寫入模式查過的
+# （照跑不寫查過的開寫入後再查一次；寫入模式查過的不用照跑不寫再查，不然開關切來切去會一直重查、重複花錢）。
+# 照幾個人、幾次、最近哪天排
 _SQL_CANDIDATE_KEYS = """
 WITH recent AS (
   SELECT term_key, count(*) AS times, count(DISTINCT author_id) AS people, min(seen_on) AS first_seen,
@@ -212,7 +215,7 @@ WHERE NOT EXISTS (
       SELECT 1 FROM knowledge.senses se WHERE se.term_id = t.id AND se.status IN ('trusted', 'reverted'))))
 AND NOT EXISTS (
   SELECT 1 FROM knowledge.sightings c JOIN knowledge.runs ru ON ru.id = c.checked_run
-  WHERE c.id = r.last_id AND ru.mode = %(mode)s)
+  WHERE c.id = r.last_id AND (ru.mode = %(mode)s OR ru.mode = 'on'))
 ORDER BY r.people DESC, r.times DESC, r.last_seen DESC, r.term_key
 LIMIT %(limit)s
 """
