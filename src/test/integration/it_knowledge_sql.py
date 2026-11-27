@@ -3,7 +3,8 @@
 換完還有一條寫著 `knowledge.` 就停。
 
 看：手寫的詞與詞義夜間改不動、群主自己改得動；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；發布清單只有可信的
-詞義、連同別名；候選只列還沒有可信（或被退回）詞義的詞；事件照日期撈；人物別名合併；執行紀錄。
+詞義、連同別名；候選只列還沒有可信（或被退回）詞義的詞；事件照日期撈；人物別名合併；執行紀錄；白天收的候選
+（同一個來源、同一則訊息、同一個詞只記一次，沒有訊息的也一樣）。
 
 執行（容器內）：
     docker exec -w /app discord-bot python -m test.integration.it_knowledge_sql
@@ -130,6 +131,20 @@ def main() -> int:
             last = store.last_run()
             check("最近一輪", last["kind"] == "evening" and last["written"] == 3 and last["finished_at"] is not None)
             check("各狀態的詞義數", store.sense_counts() == {"reverted": 1, "retired": 1})
+
+            day = date(2026, 11, 27)
+            asked = ks.Sighting(term="MyGO", origin="asked", seen_on=day, guild_id=1, channel_id=2, message_id=3, author_id=4,
+                                quote="MyGO 是什麼", results=({"title": "標題", "url": "https://a.example", "snippet": "摘要"},))
+            check("候選寫進去", store.add_sightings([asked]) == 1)
+            check("同一則、同一個詞（不分大小寫）、同一個來源只記一次",
+                  store.add_sightings([ks.Sighting(term="mygo", origin="asked", seen_on=day, message_id=3)]) == 0)
+            check("別的來源照記", store.add_sightings([ks.Sighting(term="MyGO", origin="lookup", seen_on=day, message_id=3)]) == 1)
+            nameless = ks.Sighting(term="群內梗", origin="slang", seen_on=day)
+            check("沒有訊息的也只記一次（NULL 也算重複）",
+                  store.add_sightings([nameless]) == 1 and store.add_sightings([nameless]) == 0)
+            with real.cursor() as cur:
+                cur.execute("SELECT term_key, results->0->>'title', author_id FROM pg_temp.sightings WHERE origin = 'asked'")
+                check("小寫的鍵、結果存成 JSON、id 存整數", cur.fetchone() == ("mygo", "標題", 4))
     finally:
         real.rollback()
         real.close()

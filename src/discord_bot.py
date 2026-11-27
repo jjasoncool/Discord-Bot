@@ -467,6 +467,11 @@ async def on_message(message):
         if should_trigger_flush():
             spawn(flush_raw_buffer(), name="原始訊息備份寫入")
 
+    # 夜間資料庫的候選：群友問「X 是什麼」。不是問句、開關關著、清單還沒設、不能讀的頻道都在裡面先回，多數訊息不開背景工作
+    if not message.author.bot and message.guild is not None and message.content:
+        from llm.ambient.ambient_knowledge import collect_asked
+        collect_asked(message)
+
     # 功能二：AI 偶爾插話 / 閒聊（背景判斷，不阻塞訊息處理；自身過濾白名單頻道與 bot 訊息）
     if not message.author.bot and message.guild is not None:
         from llm.ambient.ambient_reply import maybe_ambient_reply

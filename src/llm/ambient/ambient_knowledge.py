@@ -24,6 +24,10 @@
 - `date_range(text, now)`：「今天」「昨天」「前幾天」「上週」「這週」「最近」→（起, 訖）；沒有時間詞回 None。
 - `asked_terms(text)`：群友問「X 是什麼」「X 是什麼意思」「X 這個梗是什麼」「什麼是 X」「X 是誰」時的那個詞 → `AskedTerm`
   清單（詞、句型、有沒有加引號）；純文字比對，不叫模型。夜間資料庫的候選之一。
+- 白天收候選（寫進 `knowledge.sightings`，晚上照它挑要查的詞）：`collecting()` → 現在收不收（收的話回夜間不讀的頻道清單）；
+  `asked_sightings_in_message(message)`／`collect_asked(message)`：一般訊息裡的「X 是什麼」（`on_message` 叫，有才丟背景寫）；
+  `asked_sightings_in_askai(question, *, guild, channel, interaction_id, user_id, at)`／`collect_askai(question, interaction)`：
+  /askai 的問題。
 
 規則：
 - 只比訊息本文，不比顯示名稱（很多暱稱就是角色名）。英數的詞要前後都是字界；中文兩個字以下的詞要前後都是字界
@@ -35,6 +39,9 @@
 - 「X 是什麼」只收得很保守：句型要在子句結尾（後面只接語助詞）；X 是指示詞、代名詞、時間詞開頭，或含「的」、
   疑問詞、指示詞加量詞，或是泛用名詞、笑聲、bot 的名字，都不收（「這是什麼」「你是什麼意思」「兌換碼是什麼」
   「鳴潮的抽卡機制是什麼」）。加了引號的只看引號裡的字，其他檢查跳過。寧可漏：同一個詞還會從別的地方再收到。
+- 收候選的前提：開關 `knowledge_mode` 是 dry_run 或 on、群主設過夜間不讀的頻道清單（還沒設就一個都不收）、不是清單裡的頻道、
+  不是私人討論串（`channel_registry.knowledge_channel_excluded`；乾爹串在 `on_message` 開頭就交出去了）。詞裡有群友名字的不收
+  （跟查詢字出網前同一套檢查：名字在詞裡任何位置都算，名字含自介、印象裡的暱稱）：「某某是誰」問的常是群友，候選晚上會送去查。寫不進資料庫只記一行警告，不重試：同一個詞還會再被問到。
 - 退回要馬上生效：退回的詞義先從手上的清單拿掉，而且在「退回之後才開始讀」的那一次讀成功之前，讀回來的都再濾一次
   （退回時剛好有一次在讀，讀到的是退回前的資料；重讀失敗則留著舊清單，舊清單裡也已經拿掉了）。
 """
@@ -48,9 +55,13 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Callable, Iterable, NamedTuple, Optional
 
-from llm.persona.member_names import names_member
-from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError, Published
+from llm.persona.member_names import (
+    exported_name_parts, member_names_from_guild, name_parts, names_member, query_names_member,
+)
+from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError, Published, Sighting
 from sys_settings import switches
+from sys_settings.time_settings import APP_TZ
+from utils.background_tasks import spawn
 from utils.chinese_text import is_boundary, script_of
 
 logger = logging.getLogger(__name__)
@@ -403,3 +414,104 @@ def asked_terms(text: str) -> list[AskedTerm]:
             break
     return found
 
+
+# ── 白天收候選（寫進 knowledge.sightings） ──
+
+def collecting() -> Optional[set[int]]:
+    """現在收不收候選：開關 `knowledge_mode` 是 dry_run 或 on、群主設過夜間不讀的頻道清單。收就回那份清單（可能是空的），
+    不收回 None。清單要讀整份設定檔，所以呼叫端先確定真的有候選再問。"""
+    if switches.current().knowledge_mode not in ("dry_run", "on"):
+        return None
+    from settings.channel_registry import knowledge_excluded_ids
+    return knowledge_excluded_ids()
+
+
+def _readable(guild, channel_id: int) -> bool:
+    ids = collecting()
+    if ids is None:
+        return False
+    from settings.channel_registry import knowledge_channel_excluded
+    return not knowledge_channel_excluded(guild, channel_id, ids)
+
+
+def _member_parts(guild) -> list[str]:
+    """名字檢查用的片段：Discord 上的名字，加 bot 匯出給 search-mcp 的那份（含自介、印象裡的暱稱）。"""
+    parts = set(name_parts(n for names in member_names_from_guild(guild).values() for n in names))
+    return sorted(parts | set(exported_name_parts() or ()))
+
+
+def _names_member(term: str, parts: list[str]) -> bool:
+    """跟查詢字出網前同一套檢查：名字在詞裡任何位置都算（「糯糯生日」「糯糯哥」）、含識別碼也算。"""
+    return query_names_member(term, parts) is not None
+
+
+def _not_members(terms: list[AskedTerm], guild) -> list[AskedTerm]:
+    parts = _member_parts(guild)
+    return [t for t in terms if not _names_member(t.term, parts)]
+
+
+def _channel_ids(channel) -> tuple[Optional[int], Optional[int]]:
+    from llm.storage.raw_message_store import channel_keys
+    channel_id, thread_id = channel_keys(channel)
+    return int(channel_id), (int(thread_id) if thread_id else None)
+
+
+def asked_sightings_in_message(message) -> list[Sighting]:
+    """一則群友訊息裡「X 是什麼」的候選；不收的情況回空（沒有問句、不收、不能讀的頻道、詞是群友名字、bot 或 webhook）。"""
+    guild = getattr(message, "guild", None)
+    if guild is None or getattr(message.author, "bot", False) or getattr(message, "webhook_id", None):
+        return []
+    asked = asked_terms(message.content)
+    if not asked or not _readable(guild, message.channel.id):
+        return []
+    channel_id, thread_id = _channel_ids(message.channel)
+    seen_on = message.created_at.astimezone(APP_TZ).date()
+    return [Sighting(term=t.term, origin="asked", seen_on=seen_on, guild_id=guild.id, channel_id=channel_id, thread_id=thread_id,
+                     message_id=message.id, author_id=message.author.id, quote=message.content)
+            for t in _not_members(asked, guild)]
+
+
+def asked_sightings_in_askai(question: str, *, guild, channel, interaction_id: int, user_id: int,
+                             at: datetime) -> list[Sighting]:
+    """/askai 問題裡的「X 是什麼」：跟一般訊息一樣的條件；`message_id` 存那次指令的 id（/askai 沒有群友的訊息）。"""
+    if guild is None or channel is None:
+        return []
+    asked = asked_terms(question)
+    if not asked or not _readable(guild, channel.id):
+        return []
+    channel_id, thread_id = _channel_ids(channel)
+    return [Sighting(term=t.term, origin="askai", seen_on=at.astimezone(APP_TZ).date(), guild_id=guild.id,
+                     channel_id=channel_id, thread_id=thread_id, message_id=interaction_id, author_id=user_id, quote=question)
+            for t in _not_members(asked, guild)]
+
+
+def _write_sightings(sightings: list[Sighting]) -> None:
+    try:
+        written = KnowledgeStore().add_sightings(sightings)
+    except KnowledgeStoreError as exc:
+        logger.warning("夜間候選寫不進資料庫（%d 筆略過）：%s", len(sightings), exc)
+        return
+    logger.info("夜間候選：%s（新寫 %d 筆）", "、".join(dict.fromkeys(s.term for s in sightings)), written)
+
+
+def _spawn_write(sightings: list[Sighting]) -> None:
+    if sightings:
+        spawn(asyncio.to_thread(_write_sightings, sightings), name="收夜間候選")
+
+
+def collect_asked(message) -> None:
+    """`on_message` 叫：有候選才丟背景寫（絕大多數訊息在問句判斷就回，不開背景工作）。"""
+    try:
+        _spawn_write(asked_sightings_in_message(message))
+    except Exception as exc:  # 邊界：收候選出錯不能擋這則訊息後面的處理（插話、表情補字典）
+        logger.warning("收夜間候選失敗：%s", exc, exc_info=True)
+
+
+def collect_askai(question: str, interaction) -> None:
+    """/askai 收到問題時叫：從 interaction 拿伺服器、頻道、指令 id、發問者、時間。"""
+    try:
+        _spawn_write(asked_sightings_in_askai(
+            question, guild=interaction.guild, channel=interaction.channel, interaction_id=interaction.id,
+            user_id=interaction.user.id, at=interaction.created_at))
+    except Exception as exc:  # 邊界：收候選出錯不能擋這題回答
+        logger.warning("收 /askai 的夜間候選失敗：%s", exc, exc_info=True)

@@ -925,6 +925,8 @@ class LLMCommands(commands.Cog):
         # askai_response_history.jsonl / llm_anomaly.log）— 出錯時複製此 ID 即可一次定位
         trace_id = f"ask-{str(interaction.user.id)[-4:]}-{int(time.time() * 1000)}"
         logger.info("askai 開始 trace=%s user_id=%s q=%r", trace_id, interaction.user.id, question[:30])
+        # 夜間資料庫的候選：/askai 問「X 是什麼」（指令不是頻道訊息，on_message 看不到）
+        ambient_knowledge.collect_askai(question, interaction)
 
         # 標記前景（大模型）活動：功能二的背景插話會在此窗口內讓位，避免換模型 ping-pong（高階不用顯示卡）
         if model is None:

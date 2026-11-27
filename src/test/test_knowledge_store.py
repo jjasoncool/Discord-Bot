@@ -2,6 +2,8 @@
 
 守的底線：
   - 不認得的來源、狀態不寫；本地補寫的草稿不能直接可信；執行紀錄只收認得的欄位
+  - 候選：不認得的來源不寫；空的詞略過；詞的小寫存進 term_key（同一個詞不同大小寫歸在一起）、引文與查詢字截短、
+    查到的結果存成 JSON；回新寫進幾筆（重複的由資料庫略過）
   - 資料庫的例外換成 KnowledgeStoreError；表在第一次用到時才建（一次）
   - 測試模式：沒注入資料庫的直接丟錯，碰不到正式的表
 
@@ -39,6 +41,8 @@ class FakeDb:
 
     def execute(self, sql, params=()):
         self.statements.append(sql)
+        self.params = getattr(self, "params", [])
+        self.params.append(params)
 
     def fetchone(self):
         return (7,)
@@ -74,6 +78,23 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertEqual(7, self.store.add_sense(ks.Sense(term_id=7, category="meme", source="local")),
                          "本地草稿可以寫，只是待確認")
         self.assertEqual(1, self.db.statements.count(ks._DDL))
+
+    def test_sightings_are_normalised_and_unknown_origins_refused(self):
+        with self.assertRaises(ValueError):
+            self.store.add_sightings([ks.Sighting(term="X", origin="guess", seen_on=ks.date(2026, 11, 27))])
+        self.assertEqual([], self.db.statements, "擋下的都沒有碰資料庫")
+        rows = [ks.Sighting(term=" MyGO ", origin="asked", seen_on=ks.date(2026, 11, 27), guild_id=1, channel_id=2,
+                            message_id=3, author_id=4, quote="q" * 500, query="查" * 500,
+                            results=({"title": "標題", "url": "https://a.example", "snippet": "摘要"},)),
+                ks.Sighting(term="   ", origin="asked", seen_on=ks.date(2026, 11, 27))]
+        self.assertEqual(1, self.store.add_sightings(rows), "空的詞略過")
+        insert = [p for sql, p in zip(self.db.statements, self.db.params) if "knowledge.sightings (" in sql and "INSERT" in sql]
+        (params,) = insert
+        self.assertEqual(("MyGO", "mygo", "asked"), params[:3])
+        self.assertEqual((ks.SIGHTING_TEXT_CHARS, ks.SIGHTING_TEXT_CHARS), (len(params[3]), len(params[5])))
+        self.assertIn('"url": "https://a.example"', params[4])
+        self.assertIn("標題", params[4], "JSON 不轉成 \\u 跳脫，人讀得懂")
+        self.assertEqual(0, self.store.add_sightings([]))
 
     def test_database_errors_become_store_errors(self):
         self.db.fail = True

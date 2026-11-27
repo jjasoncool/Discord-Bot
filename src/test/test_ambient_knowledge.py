@@ -13,6 +13,9 @@
   - 群友問「X 是什麼」抽出那個詞：句型在子句結尾才算、指示詞代名詞時間詞開頭或含「的」疑問詞的不收、引號裡的照收、
     泛用名詞笑聲 bot 名字不收、引用行與暴雷與提及拿掉、一則裡同一個詞只收一次
   - 接線：<knowledge> 區塊放 user 段、自帶「對不上就不用」；插話、/askai（連時間軸）、乾爹串都把那幾行交給 generate_reply
+  - 白天收候選：開關 knowledge_mode 是 dry_run 或 on、夜間不讀的頻道清單設過、不是清單裡的頻道或私人討論串、不是 bot 或
+    webhook、詞不是群友的名字，才收；一般訊息記發問的人與訊息，/askai 記指令的 id；討論串存上層頻道與串本身；收候選出錯
+    不往外丟；on_message 與 /askai 都有接上
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -349,6 +352,114 @@ class AskedTermTests(unittest.TestCase):
         for text in self.DROP:
             with self.subTest(text=text):
                 self.assertEqual(ak.asked_terms(text), [])
+
+
+
+class CollectSightingsTests(unittest.TestCase):
+    """白天收候選的條件；寫資料庫丟到背景，這裡只看收到什麼。"""
+
+    def setUp(self):
+        import discord
+
+        self.discord = discord
+        self.switch = SimpleNamespace(knowledge_mode="dry_run", knowledge_inject_mode="off")
+        self.enterContext(mock.patch.object(ak, "switches", SimpleNamespace(current=lambda: self.switch)))
+        self.excluded = {500}
+        self.enterContext(mock.patch("settings.channel_registry.knowledge_excluded_ids", lambda: self.excluded))
+        self.aliases = []
+        self.enterContext(mock.patch.object(ak, "exported_name_parts", lambda: self.aliases))
+        members = [SimpleNamespace(id=7, bot=False, display_name="小明 Ming", nick=None, global_name=None)]
+        self.channels = {
+            100: SimpleNamespace(id=100, type=discord.ChannelType.text, category_id=None),
+            500: SimpleNamespace(id=500, type=discord.ChannelType.text, category_id=None),
+        }
+        self.threads = {
+            201: self._thread(201, discord.ChannelType.public_thread, 100),
+            202: self._thread(202, discord.ChannelType.private_thread, 100),
+        }
+        self.guild = SimpleNamespace(id=1, members=members, get_channel=self.channels.get,
+                                     get_channel_or_thread=lambda cid: self.channels.get(cid) or self.threads.get(cid))
+
+    def _thread(self, cid, kind, parent):
+        thread = mock.MagicMock(spec=self.discord.Thread)
+        thread.id, thread.type, thread.parent_id, thread.category_id = cid, kind, parent, None
+        return thread
+
+    def message(self, text, channel=100, *, bot=False, webhook=None):
+        target = self.channels.get(channel) or self.threads.get(channel)
+        return SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=7, bot=bot), webhook_id=webhook, content=text,
+                               channel=target, id=9001, created_at=datetime(2026, 11, 26, 16, 30, tzinfo=APP_TZ))
+
+    def test_a_question_in_a_readable_channel_is_collected(self):
+        (row,) = ak.asked_sightings_in_message(self.message("MBTI 是什麼"))
+        self.assertEqual((row.term, row.origin, row.guild_id, row.channel_id, row.thread_id, row.message_id, row.author_id),
+                         ("MBTI", "asked", 1, 100, None, 9001, 7))
+        self.assertEqual(row.seen_on, date(2026, 11, 26))
+        self.assertEqual(row.quote, "MBTI 是什麼")
+        (in_thread,) = ak.asked_sightings_in_message(self.message("MBTI 是什麼", channel=201))
+        self.assertEqual((in_thread.channel_id, in_thread.thread_id), (100, 201), "討論串存上層頻道與串本身")
+
+    def test_nothing_is_collected_when_it_should_not_be(self):
+        cases = {
+            "清單裡的頻道": self.message("MBTI 是什麼", channel=500),
+            "私人討論串": self.message("MBTI 是什麼", channel=202),
+            "bot": self.message("MBTI 是什麼", bot=True),
+            "webhook": self.message("MBTI 是什麼", webhook=55),
+            "不是問句": self.message("今天好累"),
+            "群友的名字": self.message("小明是誰"),
+            "群友的名字加別的字": self.message("小明哥是誰"),
+        }
+        for label, message in cases.items():
+            with self.subTest(label):
+                self.assertEqual(ak.asked_sightings_in_message(message), [])
+        self.switch.knowledge_mode = "off"
+        self.assertEqual(ak.asked_sightings_in_message(self.message("MBTI 是什麼")), [], "開關關著")
+        self.switch.knowledge_mode = "on"
+        self.excluded = None
+        self.assertEqual(ak.asked_sightings_in_message(self.message("MBTI 是什麼")), [], "清單還沒設就一個都不收")
+        self.excluded = set()
+        self.assertEqual(len(ak.asked_sightings_in_message(self.message("MBTI 是什麼"))), 1, "設了空清單：全部都讀")
+        self.aliases = ["阿喵"]
+        self.assertEqual(ak.asked_sightings_in_message(self.message("阿喵是誰")), [], "自介、印象裡的暱稱也算群友名字")
+
+    def test_askai_questions_keep_the_interaction_id(self):
+        (row,) = ak.asked_sightings_in_askai("yyds 是指什麼", guild=self.guild, channel=self.channels[100],
+                                             interaction_id=4242, user_id=7, at=NOW)
+        self.assertEqual((row.term, row.origin, row.message_id, row.author_id, row.seen_on), ("yyds", "askai", 4242, 7, TODAY))
+        self.assertEqual(ak.asked_sightings_in_askai("yyds 是指什麼", guild=None, channel=None, interaction_id=1, user_id=7,
+                                                     at=NOW), [], "私訊裡的 /askai 不收")
+
+    def test_collect_writes_in_the_background_and_never_raises(self):
+        spawned = []
+        with mock.patch.object(ak, "spawn", lambda coro, name: (spawned.append(name), coro.close())):
+            ak.collect_asked(self.message("MBTI 是什麼"))
+            ak.collect_asked(self.message("今天好累"))
+        self.assertEqual(spawned, ["收夜間候選"], "沒有候選就不開背景工作")
+        with mock.patch.object(ak, "asked_sightings_in_message", side_effect=RuntimeError("壞了")), \
+                self.assertLogs(ak.logger, "WARNING"):
+            ak.collect_asked(self.message("MBTI 是什麼"))
+
+    def test_an_odd_interaction_never_stops_askai(self):
+        with self.assertLogs(ak.logger, "WARNING"):
+            ak.collect_askai("MBTI 是什麼", SimpleNamespace(guild=self.guild, channel=self.channels[100]))
+
+    def test_a_failed_write_is_only_a_warning(self):
+        store = SimpleNamespace(add_sightings=mock.Mock(side_effect=KnowledgeStoreError("down")))
+        with mock.patch.object(ak, "KnowledgeStore", lambda: store), self.assertLogs(ak.logger, "WARNING"):
+            ak._write_sightings(ak.asked_sightings_in_message(self.message("MBTI 是什麼")))
+
+    def test_wired_into_on_message_and_askai(self):
+        import inspect
+
+        with open(os.path.join(SRC_DIR, "discord_bot.py"), encoding="utf-8") as f:
+            bot_source = f.read()
+        self.assertIn("collect_asked(message)", bot_source)
+        self.assertLess(bot_source.index("hand_to_sponsor"), bot_source.index("collect_asked(message)"),
+                        "乾爹串在前面就交出去了")
+        from commands import llm_commands as lc
+        self.assertIn("ambient_knowledge.collect_askai(question, interaction)",
+                      inspect.getsource(lc.LLMCommands._handle_askai_request))
+
 
 
 if __name__ == "__main__":
