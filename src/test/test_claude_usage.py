@@ -91,7 +91,7 @@ class _Cursor:
 
     def execute(self, sql, params=()):
         db = self.db
-        if sql == cu._DDL or sql == "CREATE SCHEMA IF NOT EXISTS premium":
+        if sql == cu._DDL or sql == "CREATE SCHEMA IF NOT EXISTS cloud_llm":
             self.result = None
         elif sql == cu._SQL_LOCK:
             db.locks.append(params[0])

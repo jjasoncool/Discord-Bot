@@ -1,7 +1,7 @@
 """pgvector / Hybrid Retrieval 固定設定，與 Postgres 主庫的分區（schema）。
 
 分區：每個領域一個分區——聊天 `CHAT`、人格 `PERSONA`、爬蟲衍生的內容 `INTEL`、夜間資料庫 `KNOWLEDGE`、
-線上模型與乾爹專屬功能 `PREMIUM`（Claude 帳、Hermes 工作、乾爹串）。可以分領域備份與還原、分權限。新表直接建在分區裡，
+雲端模型 `CLOUD_LLM`（外部付費模型的用量帳、交給 Hermes 的工作、跟雲端模型聊天的乾爹串）。可以分領域備份與還原、分權限。新表直接建在分區裡，
 SQL 一律寫全名（`分區.表`；用常數拼接的經 `qualified(分區, 表)` 檢查）；舊表（聊天、人格、讀圖、文章向量）搬過去之前還在
 public，名字照舊。
 分區裡的表名不再帶領域前綴（`knowledge.terms`，不是 `knowledge.knowledge_terms`）。
@@ -270,8 +270,8 @@ HYBRID_RETRIEVAL_SETTINGS = HybridRetrievalSettings()
 
 
 # ── 分區 ──
-CHAT, PERSONA, INTEL, KNOWLEDGE, PREMIUM = "chat", "persona", "intel", "knowledge", "premium"
-SCHEMAS: tuple[str, ...] = (CHAT, PERSONA, INTEL, KNOWLEDGE, PREMIUM)
+CHAT, PERSONA, INTEL, KNOWLEDGE, CLOUD_LLM = "chat", "persona", "intel", "knowledge", "cloud_llm"
+SCHEMAS: tuple[str, ...] = (CHAT, PERSONA, INTEL, KNOWLEDGE, CLOUD_LLM)
 _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
 
 

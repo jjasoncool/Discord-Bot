@@ -2,7 +2,7 @@
 
 架構定位：服務層（`services`）。依賴 `services.llm_proxy`（`RELAY_JOBS`：登記工作，Hermes 經轉送打 Claude 時才認得
   是哪件、照它的預算擋）、`services.claude_usage`（`Charge`、`Notice`）、`sys_settings.hermes_settings`（Hermes 的網址、
-  金鑰、provider 名稱、等多久）、`utils.pg_store`（工作表的連線、建表、例外；表在分區 `premium`）、aiohttp。不 import discord：排隊、報價、報告怎麼貼、門檻怎麼轉告由呼叫端（交辦研究、
+  金鑰、provider 名稱、等多久）、`utils.pg_store`（工作表的連線、建表、例外；表在分區 `cloud_llm`）、aiohttp。不 import discord：排隊、報價、報告怎麼貼、門檻怎麼轉告由呼叫端（交辦研究、
   夜間工作）做。
 
 介面：
@@ -18,7 +18,7 @@
     （快到上限先請它收尾、到頂叫停）→ 等結算寫完 → 讀報告 → 刪 session → 取消登記，回 `JobResult`。
   - `steer(job_id, text)`：做到一半補一句話（Hermes 做完手上這批工具才看到）；`stop(job_id)`：叫停。回有沒有收下。
   - `cleanup(job_id, run_id=)`：盡力叫停並刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由呼叫端存的那份給）。
-- `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `premium.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
+- `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `cloud_llm.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
   run id）：`add`、`get`、`update(job_id, expect=, **欄位)`（給了 `expect` 就只在狀態是其中之一時才改，回有沒有改到：
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
   `queued_before(job_id)`、`expire_quotes(before, now)`（過期沒確認的報價取消、清題目）、`cancel_for_thread(thread_id, now)`
@@ -61,7 +61,7 @@ import aiohttp
 from services.claude_usage import SPONSOR, Charge, Notice
 from services.llm_proxy import RELAY_JOBS, RelayJob, RelayJobs
 from sys_settings.hermes_settings import HermesSettings
-from sys_settings.pgvector_settings import PREMIUM, qualified
+from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from utils.pg_store import PgStore, db_errors
 
 logger = logging.getLogger(__name__)
@@ -337,7 +337,7 @@ class HermesJobs:
 
 
 # ── 工作表 ────────────────────────────────────────────────────────────
-_TABLE = qualified(PREMIUM, "hermes_jobs")
+_TABLE = qualified(CLOUD_LLM, "hermes_jobs")
 _COLUMNS = ("job_id", "kind", "workspace", "user_id", "thread_id", "model", "status", "topic", "budget_usd", "max_seconds",
             "spent_usd", "run_id", "result", "created_at", "started_at", "finished_at")
 _UPDATABLE = frozenset({"status", "topic", "budget_usd", "spent_usd", "run_id", "result", "started_at", "finished_at"})
@@ -406,7 +406,7 @@ _store_errors = db_errors(HermesStoreError)
 
 class HermesJobStore(PgStore):
     DDL = _DDL
-    SCHEMA = PREMIUM
+    SCHEMA = CLOUD_LLM
 
     @staticmethod
     def _row(row) -> HermesJob:

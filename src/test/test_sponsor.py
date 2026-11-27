@@ -86,7 +86,7 @@ class _Cursor:
 
     def execute(self, sql, params=()):
         self.db.statements.append(sql)
-        if sql == ss._DDL or sql == "CREATE SCHEMA IF NOT EXISTS premium":
+        if sql == ss._DDL or sql == "CREATE SCHEMA IF NOT EXISTS cloud_llm":
             return
         if sql == ss._SQL_ADD:
             self.db.rows.setdefault(params[0], params)

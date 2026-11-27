@@ -2242,8 +2242,8 @@ class PgStoreTests(unittest.TestCase):
     def test_qualified_names_only_take_known_schemas_and_plain_identifiers(self):
         from sys_settings.pgvector_settings import qualified
 
-        self.assertEqual(qualified("premium", "claude_usage"), "premium.claude_usage")
-        for schema, table in (("public", "x"), ("premium", "x; DROP TABLE y"), ("premium", "X"), ("chat", "")):
+        self.assertEqual(qualified("cloud_llm", "claude_usage"), "cloud_llm.claude_usage")
+        for schema, table in (("public", "x"), ("cloud_llm", "x; DROP TABLE y"), ("cloud_llm", "X"), ("chat", "")):
             with self.assertRaises(ValueError):
                 qualified(schema, table)
 

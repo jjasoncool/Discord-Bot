@@ -1,6 +1,6 @@
 """乾爹串的登記（pgvector 那個 Postgres 的一張普通表），與「這個頻道是不是乾爹串」的判斷。
 
-架構定位：服務層（`llm.storage.sponsor_store`）。依賴 `utils.pg_store`（連線、建表、例外，表在分區 `premium`）、
+架構定位：服務層（`llm.storage.sponsor_store`）。依賴 `utils.pg_store`（連線、建表、例外，表在分區 `cloud_llm`）、
   `utils.utils.ChannelConfig`（乾爹頻道綁在哪）；不 import discord，呼叫端交頻道 id 與上層頻道 id。
   上層：所有存訊息、外送訊息的入口（`discord_bot` 的訊息、編輯、刪除、表情事件，`commands.user_commands` 的關鍵字
   監控）、啟動時載入、之後的乾爹面板與串。
@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from sys_settings.pgvector_settings import PREMIUM, qualified
+from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from utils.pg_store import PgStore, db_errors
 from utils.utils import ChannelConfig
 
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 #: 乾爹頻道（放面板、開私人討論串的那個文字頻道）在 config.json 的 key
 SPONSOR_CHANNEL_KEY = "sponsor_channel_id"
 
-_TABLE = qualified(PREMIUM, "sponsor_threads")
+_TABLE = qualified(CLOUD_LLM, "sponsor_threads")
 _DDL = f"""
 CREATE TABLE IF NOT EXISTS {_TABLE} (
   thread_id      BIGINT PRIMARY KEY,
@@ -88,7 +88,7 @@ _db_errors = db_errors(SponsorStoreError)
 
 class SponsorStore(PgStore):
     DDL = _DDL
-    SCHEMA = PREMIUM
+    SCHEMA = CLOUD_LLM
 
     @_db_errors
     def add(self, thread: SponsorThread) -> None:

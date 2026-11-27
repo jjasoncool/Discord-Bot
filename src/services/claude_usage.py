@@ -1,7 +1,7 @@
 """Claude 的用量帳與額度：每次呼叫 Claude 記一列、照實際跑的模型計價；送出前先預扣，每人、乾爹池、夜間三個上限都在這裡查。
 
 架構定位：服務層（`services`）。依賴 `sys_settings.llm_settings`（價格、上限）、`sys_settings.time_settings`、
-  `utils.runtime_file`（結算日）、`utils.pg_store`（帳的連線、建表、例外；表在分區 `premium`）；不 import discord，也不 import anthropic：Claude 客戶端把回應的用量整理成 `UsagePart`
+  `utils.runtime_file`（結算日）、`utils.pg_store`（帳的連線、建表、例外；表在分區 `cloud_llm`）；不 import discord，也不 import anthropic：Claude 客戶端把回應的用量整理成 `UsagePart`
   交進來。上層：叫 Claude 的地方（乾爹串、/askai 高階、轉送給 Hermes 的端點）、乾爹面板與主控台（讀已用多少）。
 
 介面：
@@ -64,7 +64,7 @@ from sys_settings.llm_settings import (
     load_llm_runtime_config,
 )
 from sys_settings.paths import runtime_path
-from sys_settings.pgvector_settings import PREMIUM, qualified
+from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts, runtime_file
 from utils.pg_store import PgStore, db_errors
@@ -79,8 +79,8 @@ WEB_SEARCH_USD = 0.01
 #: 結算日（主控台設）：{"billing_day": 1～31}
 BILLING_PATH = runtime_path("claude_billing.json")
 
-_USAGE = qualified(PREMIUM, "claude_usage")
-_NOTICES = qualified(PREMIUM, "claude_quota_notices")
+_USAGE = qualified(CLOUD_LLM, "claude_usage")
+_NOTICES = qualified(CLOUD_LLM, "claude_quota_notices")
 #: 同一個工作區的預扣排隊用的 advisory lock 鍵（不帶分區：表搬家也不變）
 _LOCK_KEY = "claude_usage:{workspace}"
 
@@ -333,7 +333,7 @@ def _real_prices() -> Mapping[str, ClaudeModelPrice]:
 
 class ClaudeLedger(PgStore):
     DDL = _DDL
-    SCHEMA = PREMIUM
+    SCHEMA = CLOUD_LLM
 
     def __init__(self, *, db: Any = None, settings: Optional[ClaudeSettings] = None,
                  prices: Optional[Callable[[], Mapping[str, ClaudeModelPrice]]] = None,

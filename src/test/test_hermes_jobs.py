@@ -348,11 +348,11 @@ class HermesJobsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HermesJobStoreTests(unittest.TestCase):
-    """工作表在分區 premium；乾爹的 Discord id 存整數、讀回來照舊是字串（Charge.user_id 是字串）。"""
+    """工作表在分區 cloud_llm；乾爹的 Discord id 存整數、讀回來照舊是字串（Charge.user_id 是字串）。"""
 
-    def test_the_table_lives_in_premium_and_ids_cross_the_boundary_as_integers(self):
-        self.assertEqual(hj._TABLE, "premium.hermes_jobs")
-        self.assertEqual(hj.HermesJobStore.SCHEMA, "premium")
+    def test_the_table_lives_in_cloud_llm_and_ids_cross_the_boundary_as_integers(self):
+        self.assertEqual(hj._TABLE, "cloud_llm.hermes_jobs")
+        self.assertEqual(hj.HermesJobStore.SCHEMA, "cloud_llm")
         job = hj.HermesJob(job_id="job-1", kind="research", workspace="sponsor", user_id="222", thread_id=9, model="m",
                            status="quoted", topic="t", budget_usd=2.0, max_seconds=900)
         params = dict(zip(hj._COLUMNS, hj.HermesJobStore._params(job)))
