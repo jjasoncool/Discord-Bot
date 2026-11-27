@@ -1,6 +1,6 @@
 """把貼到 Discord 播不了的影片連結換成能播的網址（X、bilibili），並先確認替代網址真的做得出預覽。
 
-架構定位：基礎層（`utils`），只用標準庫與 aiohttp，不碰 Discord。
+架構定位：基礎層（`utils`），只用標準庫、aiohttp 與 `utils.safe_fetch`，不碰 Discord。
   - 上層（誰呼叫）：轉貼流程 `services.relay.link_repost`（挑網址、組轉貼內文）；給模型看 X 貼文的
     `llm.preprocess.tweet_context`（`fetch_tweet`、`tweet_ids`）；組聊天行的 `llm.preprocess.chat_line`
     （`is_repost_text` 認出自動轉貼、`TWEET_LINK_RE` 認出 X 的預覽）。
@@ -33,6 +33,8 @@
 - bilibili 自家 API 對伺服器回 412（風控），不能先查；`/video/BV…` 一定是影片，只靠預檢。
 - 預檢帶 Discordbot 的 UA：這些服務看 UA 決定回預覽頁還是轉址到原站。逾時、非 200 當成做不出預覽——
   轉了卻沒預覽、原預覽又被壓掉，群友就什麼都看不到。
+- 預檢走 `utils.safe_fetch.fetch`：替代網址的主機是程式組的，但轉址的目標、頁面上指的 API 網址是對方給的，
+  每一跳都要重新檢查、只連公開網路。不給 session 時自開的也是 `public_only_session`。
 - 查 X 貼文要自己帶 UA：`public_only_session` 不帶，syndication CDN 對不帶 UA 的請求回 400。帶 aiohttp 預設的那串
   （syndication CDN 收這串）。
 - token 演算法移植自 vercel/react-tweet；實測只要非空就放行，照算是防之後收緊。
@@ -40,12 +42,15 @@
 
 import asyncio
 import functools
+import json
 import logging
 import math
 import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit
+
+from utils.safe_fetch import fetch, public_only_session
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +88,7 @@ _SYNDICATION_TIMEOUT = 8  # 秒；查不到就走 fail-open，不要卡太久
 
 #: 預檢用的 UA：跟 Discord 抓預覽時一樣，替代服務才會回預覽頁
 DISCORDBOT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+_PROBE_HEADERS = {"User-Agent": DISCORDBOT_UA}
 _PROBE_TIMEOUT = 8  # 秒；Discord 自己抓預覽也不會等太久，太慢的服務當成做不出來
 #: 預覽標籤都在 <head>，只讀開頭這麼多
 _PROBE_MAX_BYTES = 256 * 1024
@@ -260,23 +266,29 @@ def status_api_url(html: str) -> str | None:
         if (attrs.get("rel") or "").lower() != "alternate" or (attrs.get("type") or "").lower() != "application/activity+json":
             continue
         href = attrs.get("href") or ""
-        parts = urlsplit(href)
+        try:
+            parts = urlsplit(href)
+        except ValueError:      # 頁面是對方寫的：壞網址當成沒有這個連結
+            continue
         found = _STATUS_ID_RE.search(parts.path)
         if parts.scheme in ("http", "https") and parts.netloc and found:
             return f"{parts.scheme}://{parts.netloc}/api/v1/statuses/{found.group(1)}"
     return None
 
 
-async def _status_has_media(session, api_url: str, timeout) -> bool:
-    async with session.get(api_url, headers={"User-Agent": DISCORDBOT_UA}, timeout=timeout) as resp:
-        if resp.status != 200:
-            return False
-        try:
-            data = await resp.json(content_type=None)
-        except ValueError:
-            return False
+async def _status_has_media(session, api_url: str) -> bool:
+    got = await fetch(session, api_url, max_bytes=_PROBE_MAX_BYTES, timeout=_PROBE_TIMEOUT, headers=_PROBE_HEADERS)
+    if got.data is None:
+        logger.info("預檢讀 %s 失敗：%s", api_url, got.reason)
+        return False
+    try:
+        data = json.loads(got.data)
+    except ValueError:
+        return False
     attachments = data.get("media_attachments") if isinstance(data, dict) else None
-    return any(isinstance(a, dict) and a.get("url") for a in attachments or ())
+    if not isinstance(attachments, list):   # 回應是對方給的：格式不對就當沒有
+        return False
+    return any(isinstance(a, dict) and a.get("url") for a in attachments)
 
 
 async def probe_preview(session, url: str) -> bool:
@@ -284,24 +296,17 @@ async def probe_preview(session, url: str) -> bool:
 
     先看頁面標籤（vxtwitter、vxbilibili）；沒有就照頁面上的 activity+json 連結讀 Mastodon 相容 API（fixupx）。
     """
-    import aiohttp
-
-    timeout = aiohttp.ClientTimeout(total=_PROBE_TIMEOUT)
-    try:
-        async with session.get(url, headers={"User-Agent": DISCORDBOT_UA}, timeout=timeout) as resp:
-            if resp.status != 200:
-                logger.info("預檢 %s 回 %s，當成做不出預覽", url, resp.status)
-                return False
-            body = await resp.content.read(_PROBE_MAX_BYTES)
-        html = body.decode("utf-8", errors="replace")
-        if has_media_meta(html):
-            return True
-        api_url = status_api_url(html)
-        if api_url and await _status_has_media(session, api_url, timeout):
-            return True
-    except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
-        logger.info("預檢 %s 失敗，當成做不出預覽：%s", url, exc)
+    got = await fetch(session, url, max_bytes=_PROBE_MAX_BYTES, timeout=_PROBE_TIMEOUT, headers=_PROBE_HEADERS,
+                      truncate=True)
+    if got.data is None:
+        logger.info("預檢 %s 失敗，當成做不出預覽：%s", url, got.reason)
         return False
+    html = got.data.decode("utf-8", errors="replace")
+    if has_media_meta(html):
+        return True
+    api_url = status_api_url(html)
+    if api_url and await _status_has_media(session, api_url):
+        return True
     logger.info("預檢 %s 沒有影片或圖片，當成做不出預覽", url)
     return False
 
@@ -385,7 +390,7 @@ async def select_fixed_links(content: str, session=None) -> list[FixedLink]:
     先用 regex 擋格式（本地、免網路），沒有可轉的連結就直接回空、不開 session（多數訊息走這條）；
     規則有 `should_fix` 的再判斷一次（X 只留影片或問不到的）；最後每個連結的替代網址依序預檢，第一個做得出預覽的才用。
 
-    session 可由呼叫端注入（方便測試、共用連線池）；不給就自開自關。
+    session 可由呼叫端注入（方便測試、共用連線池）；不給就自開自關（`public_only_session`）。
     """
     links = find_fixable_links(content)
     if not links:
@@ -393,9 +398,7 @@ async def select_fixed_links(content: str, session=None) -> list[FixedLink]:
 
     own_session = session is None
     if own_session:
-        import aiohttp
-
-        session = aiohttp.ClientSession()
+        session = public_only_session()
     try:
         fixed: list[FixedLink] = []
         for link in links:

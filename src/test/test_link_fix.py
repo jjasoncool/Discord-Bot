@@ -68,14 +68,18 @@ PHOTO_TWEET = {"__typename": "Tweet", "id_str": "1", "mediaDetails": [{"type": "
 # ── 假的 HTTP ──
 
 class _Resp:
+    """預檢讀的是 `safe_fetch.fetch` 分段讀的內容；有 `data` 又沒給內文的（API）內文就是那份 JSON。"""
+
     def __init__(self, status=200, body="", data=None):
         self.status = status
-        self._body = body.encode("utf-8")
+        self._body = (body or (json.dumps(data) if data is not None else "")).encode("utf-8")
         self._data = data
-        self.content = SimpleNamespace(read=self._read)
+        self.headers, self.content_length = {"Content-Type": "text/html; charset=utf-8"}, None
+        self.content = SimpleNamespace(iter_chunked=self._chunks)
 
-    async def _read(self, n=-1):
-        return self._body if n < 0 else self._body[:n]
+    async def _chunks(self, n):
+        for start in range(0, len(self._body), n):
+            yield self._body[start:start + n]
 
     async def json(self, content_type=None):
         return self._data
@@ -94,9 +98,11 @@ class _Session:
         self.pages = pages or {}
         self.tweet = tweet
         self.urls: list[str] = []
+        self.agents: dict[str, str] = {}
 
-    def get(self, url, headers=None, timeout=None):
+    def get(self, url, headers=None, timeout=None, allow_redirects=True):
         self.urls.append(url)
+        self.agents[url] = (headers or {}).get("User-Agent", "")
         if "syndication" in url:
             return _Resp(200, data=self.tweet)
         status, body, *data = self.pages.get(url, (404, ""))
@@ -192,19 +198,40 @@ class ProbeTests(unittest.TestCase):
     def test_status_api_is_found_from_the_activity_link(self):
         self.assertEqual(link_fix.status_api_url(FX_PAGE), FX_API)
         self.assertIsNone(link_fix.status_api_url(TITLE_ONLY_PAGE))
+        broken = FX_PAGE.replace("https://fixupx.com/users", "https://[bad/users")
+        self.assertIsNone(link_fix.status_api_url(broken), "頁面是對方寫的：壞網址當成沒有")
+
+    def test_odd_api_answers_mean_no_preview(self):
+        for data in ({"media_attachments": 5}, {"media_attachments": "x"}, [1, 2], {"media_attachments": None}):
+            with self.subTest(data=data):
+                session = _Session({"https://ok": (200, FX_PAGE), FX_API: (200, json.dumps(data))})
+                self.assertFalse(asyncio.run(link_fix.probe_preview(session, "https://ok")))
 
     def test_probe_sends_discordbot_ua_and_fails_on_non_200(self):
         seen = {}
 
         class S(_Session):
-            def get(self, url, headers=None, timeout=None):
+            def get(self, url, headers=None, timeout=None, allow_redirects=True):
                 seen["ua"] = (headers or {}).get("User-Agent", "")
+                seen["allow_redirects"] = allow_redirects
                 return super().get(url, headers, timeout)
 
         session = S({"https://ok": (200, VIDEO_PAGE), "https://gone": (404, VIDEO_PAGE)})
         self.assertTrue(asyncio.run(link_fix.probe_preview(session, "https://ok")))
         self.assertIn("Discordbot", seen["ua"])
+        self.assertFalse(seen["allow_redirects"])          # 轉址由 safe_fetch 每一跳檢查
         self.assertFalse(asyncio.run(link_fix.probe_preview(session, "https://gone")))
+
+    def test_api_link_pointing_inside_is_never_connected(self):
+        """頁面上的 activity+json 連結是對方給的：指到內部網路的不連。"""
+        page = FX_PAGE.replace("https://fixupx.com/users", "http://127.0.0.1/users")
+        session = _Session({"https://ok": (200, page)})
+        self.assertFalse(asyncio.run(link_fix.probe_preview(session, "https://ok")))
+        self.assertEqual(session.urls, ["https://ok"])
+
+    def test_long_page_is_read_only_up_to_the_limit(self):
+        page = VIDEO_PAGE + "x" * (link_fix._PROBE_MAX_BYTES * 2)
+        self.assertTrue(asyncio.run(link_fix.probe_preview(_Session({"https://ok": (200, page)}), "https://ok")))
 
 
 class SelectTests(unittest.TestCase):
@@ -217,6 +244,7 @@ class SelectTests(unittest.TestCase):
                             FX_API: (200, "", {"media_attachments": [{"type": "video", "url": "https://v.mp4"}]})},
                            tweet=VIDEO_TWEET)
         self.assertEqual(_select(self.URL, session), [FixedLink(self.FIXUPX, False)])
+        self.assertIn("Discordbot", session.agents[FX_API])      # 讀 API 也照 Discord 的身分，服務才回同一份
 
     def test_fixupx_api_without_attachments_falls_back(self):
         session = _Session({self.FIXUPX: (200, FX_PAGE), FX_API: (200, "", {"media_attachments": []}),
