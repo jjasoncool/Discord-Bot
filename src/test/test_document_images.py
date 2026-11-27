@@ -46,7 +46,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError  # noqa: E402
-from llm.preprocess.vision_image import Downloaded, public_only_session  # noqa: E402
+from utils.safe_fetch import Fetched, fetch, public_only_session  # noqa: E402
 from llm.retrievers.images.document_images import (  # noqa: E402
     GONE, REPLACED, RETRY, STUCK, SUSPECT, DocumentImages, ReadBudget, _next_failure, image_urls_from_scraper,
 )
@@ -165,7 +165,7 @@ class Names:
 
 
 def make(urls, *, store=None, reader=None, contents=None, settings=None, clock=None, names=None, wall=None):
-    """`contents`：網址 → 內容（bytes）、None（回 404），或直接給一個 `Downloaded`。沒列的網址回檔名那兩碼。"""
+    """`contents`：網址 → 內容（bytes）、None（回 404），或直接給一個 `Fetched`。沒列的網址回檔名那兩碼。"""
     downloads: list[str] = []
     foreground: list[int] = []
     options: list[dict] = []
@@ -174,9 +174,9 @@ def make(urls, *, store=None, reader=None, contents=None, settings=None, clock=N
         downloads.append(address)
         options.append(kwargs)
         body = (contents or {}).get(address, address[-6:-4].encode())
-        if isinstance(body, Downloaded):
+        if isinstance(body, Fetched):
             return body
-        return Downloaded(None, "HTTP 404", "gone") if body is None else Downloaded(body)
+        return Fetched(None, "HTTP 404", "gone") if body is None else Fetched(body)
 
     images = DocumentImages(reader or FakeReader(), store if store is not None else FakeStore(),
                             settings or SETTINGS, names=names, list_urls=lambda doc_id: list(urls),
@@ -217,6 +217,7 @@ class ReadingTest(unittest.IsolatedAsyncioTestCase):
                           SETTINGS.download_connect_timeout_seconds, SETTINGS.max_redirects))
         defaults = inspect.signature(DocumentImages).parameters
         self.assertIs(defaults["open_http"].default, public_only_session)   # 正式的連線不連內部網路位址
+        self.assertIs(defaults["download"].default, fetch)                  # 正式的下載每一跳都檢查
 
     async def test_per_call_limit_then_the_next_call_reads_the_rest(self):
         urls = [url(n) for n in range(1, 16)]
@@ -475,7 +476,7 @@ class ProblemsTest(unittest.IsolatedAsyncioTestCase):
     async def test_temporary_failures_back_off_doubling_up_to_a_day(self):
         """暫時的失敗間隔加倍、最多一天；連續好幾次之後跟模型說不用等，但照樣照間隔再試。"""
         store, wall = FakeStore(), WallClock()
-        busy = Downloaded(None, "HTTP 429", "retry")
+        busy = Fetched(None, "HTTP 429", "retry")
         images, downloads, _ = make([url(1)], store=store, contents={url(1): busy}, wall=wall)
         waits, kinds, reported = [], [], []
         for _ in range(10):
@@ -494,7 +495,7 @@ class ProblemsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_success_ends_the_stuck_streak(self):
         store, wall = FakeStore(), WallClock()
-        contents = {url(1): Downloaded(None, "HTTP 429", "retry")}
+        contents = {url(1): Fetched(None, "HTTP 429", "retry")}
         images, _, _ = make([url(1)], store=store, contents=contents, wall=wall)
         for _ in range(SETTINGS.retry_stuck_after):
             await images.read(DOC, ocr_model="讀字模型", trace="t")
@@ -533,7 +534,7 @@ class ProblemsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_too_big_file_is_stored_as_skipped(self):
         store = FakeStore()
-        images, downloads, _ = make([url(1)], store=store, contents={url(1): Downloaded(None, "太大", "too_big")})
+        images, downloads, _ = make([url(1)], store=store, contents={url(1): Fetched(None, "太大", "too_big")})
         await images.read(DOC, ocr_model="讀字模型", trace="t")
         await images.read(DOC, ocr_model="讀字模型", trace="t")
         self.assertEqual((store.rows[url(1)].status, store.rows[url(1)].detail["reason"]), ("skipped", "檔案太大"))

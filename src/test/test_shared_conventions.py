@@ -341,7 +341,8 @@ _UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", 
 
 def _find_unchecked_image_downloads(path: Path) -> list[int]:
     """讀文章裡的圖（`llm/retrievers/images/`）自己開連線、或用不比對圖床的下載函式。圖片網址出自群友貼文：
-    只有 `download_image`＋`public_only_session` 每一跳都比對名單、不連內部網路位址；aiohttp 預設會自己跟著轉址。"""
+    只有 `safe_fetch.fetch` 給 `allowed=allowed_image_url`、連線用 `public_only_session`，才每一跳都比對名單、
+    不連內部網路位址；aiohttp 預設會自己跟著轉址。"""
     if "/llm/retrievers/images/" not in path.as_posix():
         return []
     hits = []
@@ -999,7 +1000,7 @@ RULES = [
     Rule(
         name="讀文章裡的圖：下載網址",
         finder=_find_unchecked_image_downloads,
-        canonical="llm.preprocess.vision_image.download_image（每一跳比對 sources.allowed_image_url）＋ public_only_session",
+        canonical="utils.safe_fetch.fetch(allowed=sources.allowed_image_url)＋ public_only_session",
         allowed=set(),
     ),
     Rule(

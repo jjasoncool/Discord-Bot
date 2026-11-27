@@ -89,9 +89,12 @@ class ContextTests(unittest.TestCase):
 class _Resp:
     def __init__(self, status, body):
         self.status, self.body = status, body
+        self.headers, self.content_length = {}, None
+        self.content = self
 
-    async def read(self):
-        return self.body
+    async def iter_chunked(self, n):
+        for start in range(0, len(self.body), n):
+            yield self.body[start:start + n]
 
     async def __aenter__(self):
         return self
@@ -104,8 +107,8 @@ class DownloadTests(unittest.TestCase):
     def test_skips_failures_and_respects_limit(self):
         pages = {"ok1": _Resp(200, b"a"), "bad": _Resp(404, b""), "big": _Resp(200, b"x" * 20), "ok2": _Resp(200, b"b"),
                  "ok3": _Resp(200, b"c")}
-        session = SimpleNamespace(get=lambda url, timeout=None: pages[url])
-        got = asyncio.run(vision_image.download_images(session, ["ok1", "bad", "big", "ok2", "ok3"],
+        session = SimpleNamespace(get=lambda url, **kwargs: pages[url.rsplit("/", 1)[-1]])
+        got = asyncio.run(vision_image.download_images(session, [f"https://cdn.example/{name}" for name in pages],
                                                        limit=2, max_bytes=10))
         self.assertEqual(got, [base64.b64encode(b"a").decode(), base64.b64encode(b"b").decode()],
                          "失敗、太大的跳過，最多 limit 張")

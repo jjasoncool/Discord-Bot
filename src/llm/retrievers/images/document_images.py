@@ -20,7 +20,7 @@
 
 規則：
 - 呼叫端不要拿著顯示卡閘門叫這裡：每張圖讀的時候由 `LLMService` 自己排隊。
-- 下載只走 `download_image`：每一跳都比對 `allowed_image_url`，連線用 `public_only_session`（主機解析到內部網路位址
+- 下載只走 `utils.safe_fetch.fetch`：每一跳都比對 `allowed_image_url`，連線用 `public_only_session`（主機解析到內部網路位址
   就不連）。圖片網址出自群友的貼文，等於讓任何人指定 bot 去連哪裡。
 - 一張圖的問題只影響那一張：抓不到、不是圖、讀的時候模型回錯、這張讓模型讀不了（`ImageReadError`：讀字模型回 4xx、
   寫到長度上限卻沒字）、讀的時候出了意料外的例外，都記進那張的失敗紀錄，其他張照讀。後端本身出問題（連不上、逾時、5xx）才停手，剩下的算這次沒輪到；出事的是這筆請求（等回應等到逾時、
@@ -75,7 +75,7 @@ from llm.client.gpu_gate import note_foreground_activity
 from llm.client.http_client import (
     LlmAPIError, LlmConnectionError, LlmTimeoutError, backend_looks_broken, is_backend_fault,
 )
-from llm.preprocess.vision_image import Downloaded, download_image, public_only_session
+from utils.safe_fetch import Fetched, fetch, public_only_session
 from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import NONE, NOT_IMAGE, OCR, VISION, ImageReader, ImageReadError, read_method
 from llm.storage.image_text_store import FAILED, ImageText, ImageTextStore
@@ -174,7 +174,7 @@ class DocumentImages:
     def __init__(self, reader: ImageReader, store: ImageTextStore, settings: Optional[AskAIImageReadSettings] = None, *,
                  names: Optional[OfficialNames] = None,
                  list_urls: Callable[[str], list[str]] = image_urls_from_scraper,
-                 download: Callable[..., Awaitable[Downloaded]] = download_image,
+                 download: Callable[..., Awaitable[Fetched]] = fetch,
                  open_http: Callable[[], Any] = public_only_session,
                  note_foreground: Callable[[], None] = note_foreground_activity,
                  clock: Callable[[], float] = time.monotonic,
@@ -387,7 +387,7 @@ class DocumentImages:
             rest = todo[index + 1:]
         gathered.not_this_time_all(rest, stored)
 
-    async def _fetch(self, session, url: str) -> Downloaded:
+    async def _fetch(self, session, url: str) -> Fetched:
         s = self.settings
         return await self._download(session, url, allowed=allowed_image_url, max_bytes=s.download_max_bytes,
                                     timeout=s.download_timeout_seconds,
