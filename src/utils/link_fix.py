@@ -33,6 +33,8 @@
 - bilibili 自家 API 對伺服器回 412（風控），不能先查；`/video/BV…` 一定是影片，只靠預檢。
 - 預檢帶 Discordbot 的 UA：這些服務看 UA 決定回預覽頁還是轉址到原站。逾時、非 200 當成做不出預覽——
   轉了卻沒預覽、原預覽又被壓掉，群友就什麼都看不到。
+- 查 X 貼文要自己帶 UA：`public_only_session` 不帶，syndication CDN 對不帶 UA 的請求回 400。帶 aiohttp 預設的那串
+  （syndication CDN 收這串）。
 - token 演算法移植自 vercel/react-tweet；實測只要非空就放行，照算是防之後收緊。
 """
 
@@ -325,7 +327,7 @@ async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
     )
     try:
         timeout = aiohttp.ClientTimeout(total=_SYNDICATION_TIMEOUT)
-        async with session.get(url, timeout=timeout) as resp:
+        async with session.get(url, timeout=timeout, headers={"User-Agent": aiohttp.http.SERVER_SOFTWARE}) as resp:
             if resp.status == 404:
                 return "not_found", None
             if resp.status >= 500:

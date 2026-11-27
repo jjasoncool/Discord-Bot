@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 import io
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -68,6 +67,7 @@ from utils.discord_content import send_model_text
 from utils.dm_notifier import send_dm
 from utils.discord_members import home_guild, is_sponsor, require_access, visible_channel_ids
 from utils.utils import safe_send_interaction_message
+from utils.safe_fetch import public_only_session
 from utils.background_tasks import supervise
 
 logger = logging.getLogger(__name__)
@@ -1330,7 +1330,7 @@ class LLMCommands(commands.Cog):
         fetched = VisionFetch([])
         source = remote_image(image)
         if source is not None:
-            async with aiohttp.ClientSession() as session:
+            async with public_only_session() as session:
                 fetched = await fetch_for_vision(session, source)
         if not fetched.frames:
             if fetched.too_big:

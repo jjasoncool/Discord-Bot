@@ -25,6 +25,7 @@ from llm.preprocess.external_emoji import custom_emojis, sticker_image_url
 from llm.preprocess.vision_image import download_images
 from utils import hot_files
 from utils.daily_quota import DailyQuota
+from utils.safe_fetch import public_only_session
 from llm.prompt.answer_line import final_line
 from sys_settings.llm_settings import EmojiAutofillSettings
 from sys_settings.time_settings import APP_TZ
@@ -136,8 +137,7 @@ def _now() -> datetime:
 
 
 def _session():
-    import aiohttp
-    return aiohttp.ClientSession()
+    return public_only_session()
 
 
 def _get_llm():

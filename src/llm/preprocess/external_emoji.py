@@ -17,6 +17,7 @@ from typing import Any, Iterable, Optional
 
 from llm.preprocess import emoji_dictionary, sticker_cache, sticker_dictionary
 from llm.preprocess.vision_image import download_images
+from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +63,7 @@ async def external_emoji_context(text: str, stickers: Iterable[Any] = (), *, ses
         return [], []
     own_session = session is None
     if own_session:
-        import aiohttp
-        session = aiohttp.ClientSession()
+        session = public_only_session()
     labels: list[str] = []
     images: list[str] = []
     try:

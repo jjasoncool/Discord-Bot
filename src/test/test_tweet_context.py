@@ -62,7 +62,8 @@ class _Session:
     def __init__(self, status, data):
         self.status, self.data = status, data
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, headers=None):
+        self.headers = headers
         return _Resp(self.status, self.data)
 
 
@@ -87,6 +88,12 @@ class ClassifyStillWorksTests(unittest.TestCase):
         self.assertEqual(self.classify(404, None), "not_found")
         self.assertEqual(self.classify(200, {}), "unknown")
         self.assertEqual(self.classify(503, None), "unknown")
+
+    def test_lookup_sends_a_user_agent(self):
+        """查貼文共用的連線（`public_only_session`）不帶識別字串，syndication CDN 對不帶的回 400，所以這一支自己帶。"""
+        session = _Session(200, VIDEO)
+        asyncio.run(link_fix.fetch_tweet(session, "1"))
+        self.assertTrue((session.headers or {}).get("User-Agent"))
 
 
 class DescribeTests(unittest.TestCase):

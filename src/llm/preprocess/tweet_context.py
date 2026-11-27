@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 from llm.preprocess.vision_image import download_images
 from utils.link_fix import fetch_tweet, tweet_ids
+from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
 
@@ -130,8 +131,7 @@ async def expand_tweets(text: str, *, session=None) -> tuple[list[str], list[str
         return [], []
     own_session = session is None
     if own_session:
-        import aiohttp
-        session = aiohttp.ClientSession()
+        session = public_only_session()
     notes: list[str] = []
     images: list[str] = []
     try:

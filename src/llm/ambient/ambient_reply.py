@@ -123,6 +123,7 @@ from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettin
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
 from utils.link_fix import TWEET_LINK_RE
+from utils.safe_fetch import public_only_session
 from utils.chinese_text import model_text
 from utils.discord_content import DISCORD_MESSAGE_LIMIT, send_model_text, split_message
 
@@ -845,9 +846,7 @@ async def _collect_pictures(budget: _PicBudget, sources: list[_PicSource]) -> li
                 if not max_frames:
                     continue
                 if session is None:
-                    import aiohttp
-
-                    session = aiohttp.ClientSession()
+                    session = public_only_session()
                 got = await fetch_for_vision(session, image, max_frames=max_frames)
                 if not got.frames:
                     source.missed += 1

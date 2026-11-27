@@ -47,7 +47,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional, Protocol
 
-import aiohttp
 import discord
 
 from llm.ambient.ambient_knowledge import knowledge_lines
@@ -69,6 +68,7 @@ from utils.discord_content import send_model_text
 from utils.discord_members import is_sponsor
 from utils.background_tasks import spawn
 from utils.discord_threads import fetch_thread
+from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
 
@@ -340,7 +340,7 @@ class ThreadChat:
         frames: list[str] = []
         if not attachments:
             return frames
-        async with aiohttp.ClientSession() as session:
+        async with public_only_session() as session:
             for att in reversed(attachments):
                 source = remote_image(att)
                 if source is None:
