@@ -602,6 +602,9 @@ class JsonValueTests(unittest.TestCase):
         self.assertEqual([1], json_value("說明 [1] 結尾", list))
         self.assertIsNone(json_value("<think>{\"a\": 1}", dict), "沒收尾的思考區塊整段都是思考")
         self.assertIsNone(json_value('{"a": 1', dict))
+        quoted = '[{"quote": "一直吐 <think> 停不下來"}, {"quote": "後面才寫 </think>"}, {"quote": "第三項"}]'
+        self.assertEqual(3, len(json_value(quoted, list)), "字串值裡照抄的 <think> 不能當成思考拿掉")
+        self.assertEqual([{"q": "<think>"}], json_value('<think>先想</think>\n[{"q": "<think>"}]', list))
         self.assertIsNone(json_value("[1, 2]", dict), "要 dict 給 list 回 None")
         self.assertIsNone(json_value("", list))
         with self.assertRaises(ValueError):

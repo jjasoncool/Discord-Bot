@@ -592,6 +592,17 @@ def _find_json_slicing(path: Path) -> list[int]:
     tree = _parse(path)
     bracket_regex = any(isinstance(node, ast.Constant) and isinstance(node.value, str) and _BRACKET_SPAN.search(node.value)
                         for node in ast.walk(tree))
+
+    def finds(expr) -> bool:
+        return any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
+                   and inner.func.attr in ("find", "rfind", "index", "rindex") for inner in ast.walk(expr))
+
+    # 先存進變數再切的（`start = s.find("[")`、`start, end = s.find("["), s.rfind("]")`）也算：記下這些變數名
+    found_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and finds(node.value):
+            for target in node.targets:
+                found_names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
     hits = set()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "loads"
@@ -599,12 +610,11 @@ def _find_json_slicing(path: Path) -> list[int]:
             continue
         arg = node.args[0]
         sliced = (isinstance(arg, ast.Subscript) and isinstance(arg.slice, ast.Slice)
-                  and any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
-                          and inner.func.attr in ("find", "rfind", "index", "rindex")
-                          for bound in (arg.slice.lower, arg.slice.upper) if bound is not None
-                          for inner in ast.walk(bound)))
-        grouped = (bracket_regex and isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute)
-                   and arg.func.attr == "group")
+                  and any(finds(bound) or any(isinstance(n, ast.Name) and n.id in found_names for n in ast.walk(bound))
+                          for bound in (arg.slice.lower, arg.slice.upper) if bound is not None))
+        grouped = bracket_regex and (
+            (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute) and arg.func.attr == "group")
+            or (isinstance(arg, ast.Subscript) and not isinstance(arg.slice, ast.Slice)))
         if sliced or grouped:
             hits.add(node.lineno)
     return sorted(hits)
@@ -1981,6 +1991,14 @@ class JsonSlicingFinderTests(unittest.TestCase):
             path = Path(folder) / "sample.py"
             path.write_text(src, encoding="utf-8")
             return _find_json_slicing(path)
+
+    def test_bounds_kept_in_variables_are_caught(self):
+        two_lines = ('import json\ns = raw.strip()\nstart = s.find("[")\nend = s.rfind("]")\n'
+                     'data = json.loads(s[start : end + 1])\n')
+        self.assertEqual([5], self._hits(two_lines), "原本兩個抽取器的寫法")
+        self.assertEqual([3], self._hits('import json\nstart, end = s.find("["), s.rfind("]")\n'
+                                         'data = json.loads(s[start : end + 1])\n'))
+        self.assertEqual([3], self._hits('import json, re\nm = re.search(r"\\[.*\\]", raw)\nobj = json.loads(m[0])\n'))
 
     def test_slices_and_regex_groups_are_caught(self):
         self.assertEqual([3], self._hits('import json\ns = raw.strip()\ndata = json.loads(s[s.find("[") : s.rfind("]") + 1])\n'))

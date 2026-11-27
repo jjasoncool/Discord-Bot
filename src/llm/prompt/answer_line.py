@@ -42,14 +42,16 @@ def final_line(text: str) -> str:
 
 
 _FENCE = re.compile(r"\A```[A-Za-z0-9_-]*\s*|\s*```\Z")
+# 開頭的思考區塊（沒收尾的就到結尾）：只拿掉開頭那段。JSON 的字串值裡可能照抄群友寫的 <think>，整段亂拿會把幾項接成一項
+_LEADING_THINK = re.compile(r"\A\s*<think>.*?(?:</think>|\Z)", re.S)
 
 
 def json_value(text: str, kind: type = dict) -> Optional[Any]:
-    """回答裡的 JSON（`kind` 是 dict 或 list）：去掉思考區塊（含沒收尾的）與 ``` 圍欄後整段讀；不行就取第一個開括號到
-    最後一個閉括號再讀；都不是那一種就回 None。"""
+    """回答裡的 JSON（`kind` 是 dict 或 list）：去掉開頭的思考區塊（沒收尾的就到結尾）與 ``` 圍欄後整段讀；不行就取第一個
+    開括號到最後一個閉括號再讀；都不是那一種就回 None。只拿掉開頭的思考：字串值裡照抄的 <think> 要原樣留著。"""
     if kind not in (dict, list):
         raise ValueError("kind 只能是 dict 或 list")
-    body = _FENCE.sub("", _OPEN_THINK.sub("", _THINK_BLOCK.sub("", text or "")).strip()).strip()
+    body = _FENCE.sub("", _LEADING_THINK.sub("", text or "").strip()).strip()
     candidates = [body]
     opener, closer = ("{", "}") if kind is dict else ("[", "]")
     start, end = body.find(opener), body.rfind(closer)
