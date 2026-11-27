@@ -696,6 +696,8 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - 人設：串裡是琇紫的 Claude 版。守則裡那段尺度拆成只給本地模型的檔，送 Claude 的一律不帶（細節在 `doc/persona_scale_notes.md`）；Claude 的差異寫 `models/claude.txt`，只在完全比對 Claude 模型清單時才接。群友越界由 Claude 自己拒絕；面板與每串第一則放責任聲明。不限年齡。
 - 額度用完或 API 斷線：個人或總池用完、API 斷線，串裡都改由本地琇紫接手並說明一句，且不帶那段尺度（一對一、不限年齡）；/askai 高階改本地回答。取消加成就回固定一句「加成後才能繼續」，串保留可回看。
 - 架構（11-26 定案）：bot 是 Claude 唯一的出口，金鑰、計量、額度、權限、資料都在 bot。乾爹串與 /askai 高階由 bot 自己的工具輪直接打 Claude（官方 anthropic 套件，不拿 GPU 閘門）；Hermes 只做長工作（交辦研究、夜間資料庫），是可以換掉的被呼叫方，它打 Claude 一律經 bot 轉送（見 Hermes 區塊）。
+- 對話改走 Hermes（11-27 定案，推翻上一條的「乾爹串與 /askai 高階由 bot 自己的工具輪直接打 Claude」）：乾爹串與 /askai 高階也開成 Hermes 工作，每則訊息一件，bot 帶最近 40 則、本人的人物卡、命中的條目，做完刪 session（不用一串一個 session：對話會存在 Hermes、Discord 改刪不同步）。Hermes 用自己的 Anthropic 程式、經 bot 轉送打 Claude；金鑰、額度、記帳、權限仍只在 bot。工具給齊：bot 開一個給 Hermes 叫的工具端點（聊天搜尋只搜發問者看得到的頻道、讀圖等），認人靠 bot 從轉送看到的 tool_use 記下「哪件工作要了什麼工具、帶什麼參數」再對回，兩件撞到同樣參數就拒絕；不裝 Hermes 外掛（外掛拿到的 session id 壓縮時會換、某些模式下外掛不跑也不報錯）。Hermes 那條做好後，bot 直接打 Claude 的程式（anthropic_client、llm_service 的 Claude 路徑、requirements 的 anthropic）整個拿掉。11-27 實測：開工作到 bot 收到第一個模型請求約 3 秒；預設設定下一句話的請求有 6,919 token，要關記憶、技能、通用說明、換掉 api_server 的「不要 markdown」提示。查到的限制：Hermes 每件工作不能各自設工具組與輪數（要另開 profile 或共用）、輸出上限一律送 128K（轉送端點要改小）、拿掉 fallbacks 所以沒有官方換模型重試、同時件數滿了直接 429 不排隊、失敗原因要由轉送端點逐件記。業界對照：金鑰與用量集中的閘道是標準做法；即時對話多半直接打 API、長工作才交給 agent，使用者知情後仍選這條。Claude 網搜備援還沒定（拿掉，或做成 search-mcp 的工具、經轉送打）。
+- 對外網址的把關（11-27 定案）：bot 抓外人寫的網址沒有把關的那幾條（PTT 內文連結與那頁的封面圖、插話看連結預覽的圖、巴哈／FB／官網轉發的圖與活動封面、連結轉貼的第二跳）補上讀文章圖片那套防護，抽成一個共用的安全模組（只連公開位址、每一跳重新檢查、邊讀邊算大小、不自動解壓），不搬去 search-mcp（bot 一定要直連 Discord，繞過去不會更安全）；守衛測試擴大到轉發與活動的程式。
 - 認乾爹看 Discord 管理的加成身分組（`premium_subscriber` 標記；11-26 查「惠澤四方」就是）或成員的 `premium_since`，不看身分組名字。
 - 搜尋：內部優先。search-mcp 多一個給 Hermes 的網搜工具。內部服務壞掉才用 Claude 網搜：全功能共用每天 10 次、記紀錄、第 10 次私訊群主並告訴使用者已通知；乾爹功能記在那位乾爹，插話、本地 /askai、夜間記在夜間工作區。送任何搜尋引擎的查詢字都要過名字檢查，/askai 本地版也補（先只記錄一週再真的擋）。
 - 資料範圍：送 Anthropic 的不換名字、不整份送提示詞紀錄。/askai（本地與高階）與乾爹串只用發問者看得到的頻道與討論串：存的時候不分，問問題時檢索（RAG）與提示詞裡的引用照發問者權限擋（RG-Q25）。夜間讀全部頻道，排除 2 個成人頻道（多半是圖）與管理群。人物卡照舊用全部語料在本地整理，送 Claude 時告知是本人的人物卡。
@@ -704,7 +706,7 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - 資料庫分區（11-27 定案）：`discord_data` 一個庫、每個領域一個分區（Postgres 的 schema）：聊天、人格、爬蟲衍生、夜間資料庫、帳務與乾爹（名稱待定）。還沒建的新表（Claude 帳、乾爹串、Hermes 工作、夜間資料庫）直接建進分區；舊表等備份上線、跟一次重啟一起搬（`ALTER TABLE … SET SCHEMA`，只改名、不搬資料），同時補版本紀錄。理由：可以分領域備份與還原、分權限擋誤刪；不選每個領域一個庫，因為夜間資料庫的佐證要連回原始訊息。盤點時找到的其他問題：建表與改結構至少六種做法、Postgres 沒有版本紀錄；一般表的存取樣板抄了五份、測試守衛只蓋到四份；三個容器共用最高權限帳號；Discord 編號有的存文字有的存整數。
 - 備份（11-27 定案）：每天把 Postgres 兩個庫、SQLite（爬蟲原始資料、轉發紀錄、市集）與 Hermes 的資料備份到一個目錄（`data/backups/<日期>/`），虛擬機留幾天；Windows 之後自己去取（走現有的 SSH），虛擬機不推過去、碰不到 Windows 那份。Telegram 媒體（約 46 GB）不在每天的範圍，之後再談。11-27 使用者另定：cron 每天 07:40、12:30 兩次（做過就跳過）、虛擬機留 3 天、10-26 那份等每天的備份成功一次後再問他刪、另加不含密鑰的（git 打包、`settings/runtime`、`doc/`），.env 與 Telegram 登入狀態不備份。
 - 每日備份（已做、已 commit，等使用者裝排程）：`src/scripts/backup_daily.py`（主機的系統 python、只用標準庫）。Postgres 兩個庫 `pg_dump -Fc` 後整份串給 `pg_restore` 讀一遍；容器裡的 psql、pg_dump、pg_restore 都用容器的 `timeout` 自己帶時限（主機這邊逾時只砍得掉 docker CLI）。SQLite 用線上備份 API、副本改回單檔再檢查；市集先拿 bot 03:30 的那份。開始前要有「上一份大小＋10 GB」的空間；先寫 `.tmp-<日期>/`、fsync 後換名；只刪名字是日期的資料夾。狀態檔 `logs/backup_status.json`，bot 每 10 分鐘讀一次：狀態面板「備份」（30 小時內成功＝綠、失敗或超過 30 小時沒成功＝紅並私訊群主一次、沒有檔＝黃），私訊與重測都附在主機重跑的指令，狀態檔沒變就回「還沒有新的一輪」。啟動時補欄位的 ALTER（插話紀錄、Telegram 轉發）欄位在就不送、要送時等鎖最多 5 秒，匯出時重啟不會卡住讀寫。
-- 夜間讀的頻道（11-27 定案）：「X 是什麼」的候選從全部頻道收、扣掉排除的；排除的頻道（成人頻道、管理群）由群主在主控台管理，不靠隱私設定自動認。
+- 夜間讀的頻道（11-27 定案）：「X 是什麼」的候選從全部頻道收、扣掉排除的；排除的頻道（成人頻道、管理群）由群主在主控台管理，不靠隱私設定自動認。主控台的做法（11-27 定案）：放在頻道設定最後一組，可以選頻道或整個類別、再選一次就拿掉，選完停在選頻道的畫面；清單設好之前不收「X 是什麼」。
 - 不做：夜間讓 Claude 巡檢提示詞（改成送出前用 `traditional_glyphs` 把簡體字換成繁體、每晚數毛病放主控台）；拿 Claude 輸出訓練模型（使用政策禁止）；用群友的訂閱或金鑰（消費者條款禁止）；插話整個搬到 Claude。
 
 **規則與坑**
@@ -759,6 +761,9 @@ affects: llm/client、services/llm_service、services/llm_proxy、services/notif
 - [ ] 階段 2 乾爹介面：程式都做了（面板、開串、過往對話、額度、串裡回話、/askai 高階；主控台「Claude 用量」的花最多的乾爹與「重發乾爹面板」；狀態面板的 Discord 權限檢查乾爹頻道要建私人串、在串裡發言、管理串、釘選）；取消加成的串怎麼辦等 L-Q2；使用者建頻道、設權限、綁定、貼置頂。關卡：群主試一輪 → 開 `sponsor_chat_mode`、`askai_premium_mode`。
 - [ ] 階段 3 搜尋：代查端點已做；使用者在 docker-compose.yaml 的 search-mcp `environment` 加 `- NOTIFY_SHARED_SECRET=${NOTIFY_SHARED_SECRET:-}`、`- NOTIFY_BOT_URL=http://discord-bot:5000`，重建 search-mcp；`claude_web_fallback_mode` 先開 record 一週 → 開 `claude_web_fallback_mode`；/askai 名字檢查上線一週後看記錄改 `block`。
 - [ ] 階段 4 Hermes：`hermes_jobs`、交辦研究都做了；還沒做：夜間工作的呼叫端（階段 5）、SOUL 產生；使用者做：`config.yaml`（providers 兩個條目 `claude-sponsor`／`claude-nightly`，base_url 指 bot 的 `/sponsor`、`/nightly` 轉送、`session_affinity_header: X-Bot-Job`；api_server 的工具組不開 delegation；`max_concurrent_runs: 2`）、compose（重建、固定 IP 與 extra_hosts、`HERMES_RELAY_KEY`）、答 L-Q1（研究能不能讀外部網頁全文）。關卡：端到端跑一件研究、看轉送端點收到的標頭值對得上（`gwk_` 算法）→ 開 `sponsor_research_mode`。
+- [ ] 對話改走 Hermes（上面的定案）：每則一件工作的呼叫端與逐字顯示（runs 的事件串流）、給 Hermes 叫的工具端點與認人、Hermes 聊天用的設定（關記憶與技能、換提示、輸出上限）、轉送端點逐件記失敗原因與改用本地的判斷、併發與排隊；做好後拿掉 bot 直接打 Claude 的程式。細節還要和使用者定（工具清單、profile、網搜備援）。
+- [ ] 交辦研究開工作時帶了 Idempotency-Key，Hermes 會把報告全文留在 runs_idempotency.db 24 小時，和「跑完就清」不一致：拿掉這個鍵或另外清掉。
+- [ ] 對外網址的共用安全模組（上面的定案）。
 - [ ] 階段 5 夜間資料庫：建表、白天比對與時間軸、主控台本週新升與退回、狀態面板已做；還沒做：白天收候選（主控台管排除的頻道）、早晚排程（照跑不寫 3 晚，一晚 ≤1.6 美元）、查證與升級、本地補寫、`pgvector_settings` 的 knowledge_base 清掉；備份上線（使用者裝好 cron、第一次成功）→ 開 `knowledge_mode`；待使用者：開寫入前（`knowledge_mode` 還是 dry_run）白天收的候選要不要先寫進資料庫，建議寫（只寫待確認、不發布，丟了會再收）；重播插話看誤中、群主看過 → 開 `knowledge_inject_mode`；本地補寫最後開。
 - [ ] 每段做完回寫 AGENTS.md 共用元件表與本區塊。
 
