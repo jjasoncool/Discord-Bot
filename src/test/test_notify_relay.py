@@ -4,7 +4,7 @@
 FB / IT 推送，並確認巴哈維持自有 handler（不被併進泛用表）。
 另守：推送和 30 分鐘一次的保險輪詢同時找到同一篇公告時只送一份（兩條路各建各的監看物件、
 已送紀錄要送完才寫，靠的是跨物件的送出鎖；曾經同一篇連圖貼了兩次）。
-另守：轉發抓外人寫的網址（文章裡的圖、PTT 內文的連結、巴哈的附圖、FB 影片）都走
+另守：轉發與活動排程抓外人寫的網址（文章裡的圖、PTT 內文的連結、巴哈的附圖、FB 影片、活動封面）都走
 `utils.safe_fetch`：每一跳都檢查、內部網路位址不連、邊讀邊算大小；暫時的失敗才重試。假的連線借讀圖測試那一套。
 
 執行：
@@ -29,6 +29,7 @@ import services.relay.base_monitor as base_monitor  # noqa: E402
 from services.notify_server import NotifyServer, _RELAY_SOURCES  # noqa: E402
 from services.relay.article_monitor import ArticleMonitor  # noqa: E402
 from services.state_db import StateDB  # noqa: E402
+from services.events import event_scheduler  # noqa: E402
 from services.relay import bahamut_monitor, ptt_monitor  # noqa: E402
 from test import test_vision_image as http_fakes  # noqa: E402
 
@@ -130,7 +131,7 @@ def _page(status=200, body=b"", **kwargs):
 
 
 class RelayDownloadTests(unittest.IsolatedAsyncioTestCase):
-    """轉發抓外人寫的網址。"""
+    """轉發與活動排程抓外人寫的網址。"""
 
     IMG = "https://img.example/a"
 
@@ -221,6 +222,19 @@ class RelayDownloadTests(unittest.IsolatedAsyncioTestCase):
         (call,) = sent
         self.assertEqual([f.filename for f in call["files"]], ["image_2.gif"])
         self.assertNotIn("http://127.0.0.1/4.png", site.asked)
+
+    async def test_event_cover_goes_through_the_checked_fetch(self):
+        site = self._site({self.IMG: _page(body=b"cover", content_type="image/png"),
+                           "https://img.example/gone": _page(body=b"<html>removed</html>", content_type="text/html")})
+        with mock.patch.object(event_scheduler, "public_only_session", lambda: site):
+            self.assertEqual(await event_scheduler._download_image_bytes(self.IMG), b"cover")
+            self.assertIsNone(await event_scheduler._download_image_bytes("http://192.168.3.2/c.png"))
+            self.assertIsNone(await event_scheduler._download_image_bytes(None))
+            with self.assertLogs(event_scheduler.logger, "WARNING"):
+                self.assertIsNone(await event_scheduler._download_image_bytes("https://img.example/gone"),
+                                  "回的不是圖：沒封面照樣建活動，交給 Discord 會整個建不起來")
+        self.assertEqual(site.asked, [self.IMG, "https://img.example/gone"])
+        self.assertIn("User-Agent", site.sent_headers[0])
 
 
 if __name__ == "__main__":
