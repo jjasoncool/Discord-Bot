@@ -23,6 +23,15 @@ outgoing:
   # （AskAIWebSettings.timeout_seconds）要比它長一點
   max_request_timeout: 4.0
 
+# 這幾個網站的結果往前排（hostnames 外掛，官方預設就開著；排序時算成每個引擎都排第一）：群友問的多半是鳴潮，
+# 巴哈（含 GNN 新聞）、PTT 與官網的內容最貼題。只影響一般搜尋的順序；新聞 bot 自己照日期重排。
+# 外掛是在網域裡「找得到」就算，開頭要加 ^：不加的話 notgamer.com.tw 這種也會對上
+hostnames:
+  high_priority:
+    - '^(.+\.)?gamer\.com\.tw$'
+    - '^(.+\.)?ptt\.cc$'
+    - '^(.+\.)?kurogames\.com$'
+
 engines:
   # 這幾個官方預設開著、這裡關掉：brave 常回限流、google 系列常回拒絕存取，開著只會在瀏覽器介面的查詢裡一直被擋、
   # 拖累同一個出口的名聲。bot 本來就不指定它們
