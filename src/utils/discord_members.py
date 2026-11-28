@@ -9,15 +9,16 @@
 - `resolve_member(guild, user_id)`：先查成員快取、沒有再 `fetch_member`；不在伺服器（已離開）、沒權限、其他 HTTP 錯誤都回 None。
 - `resolve_user(bot, user_id, guild=)`：先當成員找（上面那支），不是成員再查 bot 的使用者快取、最後 `fetch_user`；都沒有回 None。
 - `bot_owner_id()`：群主的使用者 id（環境變數 `OWNER_ID`；沒設是 0，誰都不是）。
-- `guild_allowed(guild)`：bot 能不能在這個伺服器做事（擁有者是群主才算；沒設群主一律算可以）；不行時回的那句 `FOREIGN_GUILD`。
-- `interaction_allowed(interaction)`：這次互動（斜線指令、按鈕、表單）能不能處理：私訊放行；在伺服器裡要 bot 真的在
-  那個伺服器（快取查得到）、而且擁有者是群主。`discord_bot.GuardedTree` 與 `require_access` 都用它。
+- `guild_allowed(guild)`：bot 能不能在這個伺服器做事（擁有者是群主才算；沒設群主一律算可以；剛連上、資料還沒到的空殼算不行）。
+- `interaction_refusal(interaction)`：這次互動（斜線指令、按鈕、表單）不能處理時回給對方的那句，能處理回 None：私訊放行；
+  在伺服器裡要 bot 真的在那個伺服器（快取查得到）、而且擁有者是群主，不行回 `FOREIGN_GUILD`；快取裡那個伺服器還是空殼
+  時回 `GUILD_LOADING`。`discord_bot.GuardedTree` 與 `require_access` 都用它。
 - `served_guilds(client)`：bot 服務的伺服器；跑遍伺服器、拿主伺服器的地方用它，不直接用 `client.guilds`。
 - `main_guild(client)`：主伺服器（`served_guilds` 的第一個，沒有回 None）：每天的維護、夜間資料庫用它。
 - `check_role(user, required_role)`：使用者有沒有 `config.json` `role_mapping` 裡那個身分組；群主自動通過。
 - `require_access(interaction, owner_only=, admin_only=, required_role=, permission=, allow_dm=, sponsor_only=)`：這個人能不能在這裡做這個操作；
   不行就自己回一則只有本人看得到的訊息、回 False，呼叫端直接 return。不帶參數＝最低要求：在伺服器裡、不是私訊、
-  不是別人的伺服器（`interaction_allowed`）。
+  不是別人的伺服器（`interaction_refusal`）。
   `allow_dm=True` 只放行私訊裡的群主（`owner_only`）：管理主控台的按鈕與指令在私訊裡用；其他條件要看身分組與頻道權限，私訊裡沒有這些。
 - `is_sponsor(member)`：是不是乾爹（加成伺服器乾爹專屬功能的資格）：正在加成伺服器，或是群主。
   `require_access(sponsor_only=True)` 用它，不是乾爹就回「這是加成伺服器乾爹專屬功能」。
@@ -41,8 +42,11 @@
   「留著」或「退出」（`commands.owner_alert_commands`）；留著也一樣不服務。事件在 `discord_bot.MyBot.dispatch` 就丟掉、
   斜線指令在 `discord_bot.GuardedTree` 擋，這裡再擋一次按鈕與指令（各功能的權限檢查都走這支）。不另外設白名單：
   群主擁有的伺服器就是自己的。
-- 互動的伺服器照 bot 的快取認（`interaction_allowed`），不看互動帶的 `interaction.guild`：只裝了指令、bot 本人不在的
+- 互動的伺服器照 bot 的快取認（`interaction_refusal`），不看互動帶的 `interaction.guild`：只裝了指令、bot 本人不在的
   伺服器，互動照樣進得來，那時的 `interaction.guild` 是 Discord 給的部分資料、沒有擁有者，`guild_allowed` 會當成可以。
+- 剛連上 Discord（READY 到各伺服器的資料送到之間的幾秒）快取裡的伺服器是空殼：`unavailable` 是 True、擁有者是 None。
+  這時分不出是誰的伺服器，`guild_allowed` 先算不行（事件、跑遍伺服器、主伺服器都不碰它）；互動回「請過幾秒再試」，
+  不說成別人的伺服器：自己的伺服器這幾秒也是空殼。
 - `is_sponsor` 看成員的 `premium_since` 與 Discord 管理的加成身分組（`guild.premium_subscriber_role`），不看身分組名字：
   管理員改名、或手動發一個同名的身分組都會判錯。每次用到都現查，取消加成就自動失去資格。群主也算乾爹（測得到、
   花費記在自己名下）。
@@ -56,6 +60,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from typing import Optional
 
 import discord
 
@@ -112,6 +117,14 @@ def bot_owner_id() -> int:
 
 #: 別人的伺服器裡用指令、按按鈕時回的那句
 FOREIGN_GUILD = "這個機器人只在群主的伺服器提供服務。"
+#: 剛連上、伺服器的資料還沒到時（快取裡是空殼）回的那句：自己的伺服器這幾秒也是空殼，不能說成別人的
+GUILD_LOADING = "機器人剛連上伺服器，請過幾秒再試。"
+
+
+def _loading(guild) -> bool:
+    """快取裡的伺服器還是空殼：剛連上時 Discord 先只給 id，`unavailable` 是 True、擁有者是 None，資料晚幾秒才到。
+    只認真的 True：測試的假物件沒有這個欄位（或是 Mock），照舊不算空殼。"""
+    return getattr(guild, "unavailable", False) is True and getattr(guild, "owner_id", None) is None
 
 
 def guild_allowed(guild) -> bool:
@@ -119,20 +132,25 @@ def guild_allowed(guild) -> bool:
 
     權限檢查看的是「在這個伺服器」的身分，別人把 bot 拉進自己的伺服器，在那裡就是管理員，限管理員的指令、
     人格整理的結果都會被他拿到，所以別人的伺服器一律不服務。沒設群主（`OWNER_ID` 是 0）時分不出誰的伺服器，
-    一律算可以：不然每個伺服器都會被當成別人的。私訊（None）不在這裡管。認不出擁有者（`owner_id` 是 None）也算可以：
-    bot 快取裡的伺服器都帶擁有者，沒有的是互動帶的伺服器（Discord 給的部分資料；只裝了指令、bot 不在的伺服器也是
-    這種）與測試的假物件。所以互動不拿 `interaction.guild` 來問這裡，一律走 `interaction_allowed`。
+    一律算可以：不然每個伺服器都會被當成別人的。私訊（None）不在這裡管。
+
+    擁有者是 None 的有三種：剛連上、資料還沒到的空殼（`unavailable` 是 True）算不行，分不出是誰的；互動帶的伺服器
+    （Discord 給的部分資料，只裝了指令、bot 不在的伺服器也是這種）與測試的假物件算可以。所以互動不拿
+    `interaction.guild` 來問這裡，一律走 `interaction_refusal`。
     """
     owner_id = bot_owner_id()
-    guild_owner = getattr(guild, "owner_id", None)
-    if guild is None or not owner_id or guild_owner is None:
+    if guild is None or not owner_id:
         return True
+    guild_owner = getattr(guild, "owner_id", None)
+    if guild_owner is None:
+        return not _loading(guild)
     return guild_owner == owner_id
 
 
-def interaction_allowed(interaction) -> bool:
-    """這次互動（斜線指令、按鈕、表單）能不能處理：私訊放行；在伺服器裡要 bot 真的在那個伺服器（`client.get_guild`
-    查得到），而且那個伺服器的擁有者是群主（`guild_allowed`）。
+def interaction_refusal(interaction) -> Optional[str]:
+    """這次互動（斜線指令、按鈕、表單）不能處理時回給對方的那句，能處理回 None。私訊放行；在伺服器裡要 bot 真的在
+    那個伺服器（`client.get_guild` 查得到），而且那個伺服器的擁有者是群主（`guild_allowed`），不然回 `FOREIGN_GUILD`；
+    快取裡那個伺服器還是空殼（剛連上）時回 `GUILD_LOADING`。
 
     不拿互動帶的 `interaction.guild` 判斷：只裝了指令、bot 本人不在的伺服器，那是 Discord 給的部分資料建出來的，沒有
     擁有者，`guild_allowed` 會當成可以，那邊的人就能用 /askai、帶出這裡的人設與知識。
@@ -140,9 +158,11 @@ def interaction_allowed(interaction) -> bool:
     guild_id = getattr(interaction, "guild_id", None)
     if not isinstance(guild_id, int):
         # 私訊：沒有伺服器 id，互動上也沒有伺服器（`guild_allowed(None)` 放行）
-        return guild_allowed(getattr(interaction, "guild", None))
+        return None if guild_allowed(getattr(interaction, "guild", None)) else FOREIGN_GUILD
     guild = interaction.client.get_guild(guild_id)
-    return guild is not None and guild_allowed(guild)
+    if guild is not None and guild_allowed(guild):
+        return None
+    return GUILD_LOADING if guild is not None and _loading(guild) else FOREIGN_GUILD
 
 
 def served_guilds(client) -> list:
@@ -282,11 +302,12 @@ async def require_access(interaction: discord.Interaction, owner_only: bool = Fa
         logger.info(f'使用者 {interaction.user} 嘗試在私人訊息中使用命令，已被拒絕')
         return False
 
-    # 別人的伺服器：那裡的管理員不是我們的管理員，按鈕、指令一律不處理
-    if not interaction_allowed(interaction):
-        await safe_send_interaction_message(interaction, FOREIGN_GUILD, ephemeral=True)
-        logger.warning("使用者 %s 在別人的伺服器 %s 操作，已被拒絕", interaction.user,
-                       getattr(interaction, "guild_id", None) or getattr(interaction.guild, "id", None))
+    # 別人的伺服器：那裡的管理員不是我們的管理員，按鈕、指令一律不處理（剛連上、伺服器資料還沒到時請對方稍等）
+    refusal = interaction_refusal(interaction)
+    if refusal is not None:
+        await safe_send_interaction_message(interaction, refusal, ephemeral=True)
+        logger.warning("使用者 %s 在伺服器 %s 的操作已擋下：%s", interaction.user,
+                       getattr(interaction, "guild_id", None) or getattr(interaction.guild, "id", None), refusal)
         return False
 
     # 檢查擁有者權限（最高優先級）

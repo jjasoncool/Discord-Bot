@@ -676,6 +676,31 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
             home.guild = SimpleNamespace(id=1, owner_id=OWNER)
             self.assertTrue(await discord_members.require_access(home))
 
+    def test_a_server_still_loading_is_not_served(self):
+        # 剛連上、資料還沒到的空殼分不出是誰的：先算不行；假物件沒有 unavailable，照舊算可以
+        shell = SimpleNamespace(id=900, owner_id=None, unavailable=True)
+        mine = SimpleNamespace(id=1, owner_id=OWNER, unavailable=False)
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            self.assertFalse(discord_members.guild_allowed(shell))
+            self.assertTrue(discord_members.guild_allowed(SimpleNamespace(id=3, owner_id=None)))
+            mocked = mock.MagicMock(spec=discord.Guild)
+            mocked.owner_id = None
+            self.assertTrue(discord_members.guild_allowed(mocked), "Mock 的 unavailable 不是真的 True：照舊算可以")
+            self.assertEqual([mine], discord_members.served_guilds(SimpleNamespace(guilds=[shell, mine])))
+            self.assertIs(mine, discord_members.main_guild(SimpleNamespace(guilds=[shell, mine])))
+        with mock.patch.dict(os.environ, {"OWNER_ID": "0"}):
+            self.assertTrue(discord_members.guild_allowed(shell), "沒設群主時一律算可以")
+
+    async def test_a_server_still_loading_asks_to_wait(self):
+        # 自己的伺服器剛連上時也是空殼：請對方稍等，不說成別人的伺服器
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            waiting = make_interaction(user_id=7, dm=False)
+            waiting.guild, waiting.guild_id = SimpleNamespace(id=1, owner_id=None), 1
+            waiting.client.get_guild = {1: SimpleNamespace(id=1, owner_id=None, unavailable=True)}.get
+            self.assertFalse(await discord_members.require_access(waiting))
+            kwargs = waiting.response.send_message.await_args.kwargs
+            self.assertEqual((discord_members.GUILD_LOADING, True), (kwargs["content"], kwargs["ephemeral"]))
+
     async def test_a_server_the_bot_is_not_in_is_refused(self):
         # 只裝了指令、bot 本人不在的伺服器：互動帶的伺服器是 Discord 給的部分資料，沒有擁有者；要照 bot 的快取認
         cached = {1: SimpleNamespace(id=1, owner_id=OWNER)}
@@ -869,6 +894,30 @@ class ForeignGuildEntryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await check(None, SimpleNamespace(guild=self._guild(900, 7), command=None,
                                                                type=discord.InteractionType.autocomplete)))
         self.assertEqual(len(sent), 1, "自動完成不能回訊息：安靜擋掉")
+
+    async def test_slash_commands_while_the_server_is_still_loading_ask_to_wait(self):
+        sent = []
+
+        async def fake_send(interaction, text, **kwargs):
+            sent.append((text, kwargs.get("ephemeral")))
+        shell = self._guild(1, None)
+        shell.unavailable = True
+        check = self.discord_bot.GuardedTree.interaction_check
+        with mock.patch.object(self.discord_bot, "safe_send_interaction_message", fake_send):
+            self.assertFalse(await check(None, SimpleNamespace(guild=self._guild(1, None), guild_id=1,
+                                                               client=SimpleNamespace(get_guild={1: shell}.get),
+                                                               command=None)))
+        self.assertEqual([(discord_members.GUILD_LOADING, True)], sent, "請對方稍等，不說成別人的伺服器")
+
+    def test_events_from_a_server_still_loading_are_held_back(self):
+        from discord.ext import commands as ext_commands
+        shell = self._guild(900, None)
+        shell.unavailable = True
+        seen = []
+        bot = self.discord_bot.bot
+        with mock.patch.object(ext_commands.Bot, "dispatch", lambda self, name, *a, **k: seen.append(name)):
+            bot.dispatch("message", SimpleNamespace(guild=shell))
+        self.assertEqual([], seen, "分不出是誰的伺服器：資料到之前不往下傳")
 
     async def test_slash_commands_from_a_server_the_bot_is_not_in_are_refused(self):
         # 只裝了指令、bot 本人不在的伺服器：互動帶的伺服器沒有擁有者，照 bot 的快取認，快取裡沒有就擋

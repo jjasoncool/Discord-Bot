@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from utils.logger_config import configure_logging  # import 即套用 settings/logging.json
 from sys_settings.paths import LOGS_DIR
 from utils.utils import CONFIG_FILE, safe_send_interaction_message
-from utils.discord_members import FOREIGN_GUILD, guild_allowed, interaction_allowed, served_guilds
+from utils.discord_members import guild_allowed, interaction_refusal, served_guilds
 from llm.sponsor.thread_chat import hand_to_sponsor
 from llm.storage.sponsor_store import is_sponsor_thread
 from services.relay.telegram_relay_service import (
@@ -92,17 +92,18 @@ def _event_guild(bot, args) -> "discord.Guild | None":
 
 class GuardedTree(app_commands.CommandTree):
     """斜線指令與右鍵選單的總入口：別人的伺服器一律不處理（那裡的管理員不是我們的管理員）。伺服器照 bot 的快取認
-    （`interaction_allowed`）：只裝了指令、bot 不在的伺服器，互動帶的伺服器沒有擁有者。"""
+    （`interaction_refusal`）：只裝了指令、bot 不在的伺服器，互動帶的伺服器沒有擁有者。"""
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction_allowed(interaction):
+        refusal = interaction_refusal(interaction)
+        if refusal is None:
             return True
         if getattr(interaction, "type", None) == discord.InteractionType.autocomplete:
             return False      # 打字時的自動完成不能回訊息，安靜擋掉就好
-        logger.warning("別人的伺服器 %s 有人用指令 %s，已擋下",
+        logger.warning("伺服器 %s 有人用指令 %s，已擋下：%s",
                        getattr(interaction, "guild_id", None) or getattr(interaction.guild, "id", None),
-                       getattr(interaction.command, "qualified_name", None))
-        await safe_send_interaction_message(interaction, FOREIGN_GUILD, ephemeral=True)
+                       getattr(interaction.command, "qualified_name", None), refusal)
+        await safe_send_interaction_message(interaction, refusal, ephemeral=True)
         return False
 
 
