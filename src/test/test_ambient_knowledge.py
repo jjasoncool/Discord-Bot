@@ -34,6 +34,9 @@
     手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分、不到門檻就停並私訊；一批沒答好不標
     查過、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚、備份
     最近成功過；品質階梯照每個詞分到的錢依序打開
+  - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
+    不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
+    沒有任何來源時不叫 Hermes
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -1275,6 +1278,138 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(calls))
         self.assertIsNotNone(calls[1]["recheck_before"])
         self.assertIn("senses_due", store.names())
+
+
+
+class _Outcome:
+    def __init__(self, results):
+        self.results = results
+
+
+def _web(title, url, snippet="摘要", published=None):
+    return SimpleNamespace(title=title, url=url, snippet=snippet, published_date=published)
+
+
+class MorningTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        self.settings = KnowledgeJobSettings()
+        self.mode = "dry_run"
+        self.alerts = []
+        self.slept = []
+        guild = SimpleNamespace(id=GUILD_ID, owner_id=OWNER, get_channel_or_thread=lambda i: None, get_channel=lambda i: None)
+        self.bot = SimpleNamespace(guilds=[guild])
+        patches = [
+            mock.patch.object(ak, "_not_ready", return_value=None),
+            mock.patch.object(ak, "_budget_today", mock.AsyncMock(return_value=SimpleNamespace(nightly_usd=1.6))),
+            mock.patch.object(ak, "_job_usage", mock.AsyncMock(return_value=None)),
+            mock.patch.object(ak, "_member_parts", return_value=["糯糯"]),
+            mock.patch.object(ak, "_sleep", side_effect=self._sleep),
+            mock.patch("utils.discord_members.bot_owner_id", return_value=OWNER),
+            mock.patch.object(ak.owner_alerts, "emit", side_effect=lambda *a, **k: self.alerts.append(a) or True),
+            mock.patch.object(ak.owner_alerts, "inform"),
+            mock.patch.object(ak.owner_alerts, "active", return_value=[]),
+            mock.patch.object(ak.switches, "current", side_effect=lambda: SimpleNamespace(knowledge_mode=self.mode)),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.searched = []
+
+    async def _sleep(self, seconds):
+        self.slept.append(seconds)
+
+    async def search(self, query, **kwargs):
+        self.searched.append((query, kwargs))
+        if query == self.settings.news_queries[0]:
+            return _Outcome([_web("新顯卡發表", "https://n.example/gpu", "某公司發表新顯卡", "2026-11-26T08:00:00+08:00"),
+                             _web("新顯卡發表（轉載）", "https://www.n.example/gpu/")])
+        return _Outcome([])
+
+    def crawlers(self):
+        async def it():
+            return [{"title": "IT 新聞", "url": "https://hk.example/1", "introduction": "摘要", "published_at": "2026-11-26T00:00:00"}]
+
+        async def official():
+            return [{"article_id": "5827", "article_title": "桌布分享", "article_desc": "", "article_content": "<p>公告</p>",
+                     "create_time": "2026-11-26T10:00:00"}]
+
+        async def broken():
+            return [{"url": "None", "text": ""}]
+
+        return [("IT 快訊", it), ("鳴潮官網", official), ("鳴潮 FB", broken)]
+
+    def deps(self, store, runner):
+        return ak.NightDeps(store=store, jobs=_Jobs(), runner=runner, settings=self.settings, now=lambda: NOW,
+                            backup_ok=lambda: True, session_factory=_Session)
+
+    async def run_morning(self, store, runner, crawlers=None):
+        return await ak.run_morning(self.bot, deps=self.deps(store, runner), deadline=NOW + timedelta(hours=1),
+                                    search=self.search, crawlers=self.crawlers() if crawlers is None else crawlers)
+
+    def answer(self, *events):
+        return _result(json.dumps({"events": list(events)}, ensure_ascii=False))
+
+    async def test_news_queries_are_spaced_and_duplicates_dropped(self):
+        store = _NightStore()
+        runner = _Runner(self.answer())
+        await self.run_morning(store, runner)
+        self.assertEqual([self.settings.news_query_gap_seconds] * (len(self.settings.news_queries) - 1), self.slept)
+        self.assertEqual({"categories": "news", "time_range": "day"},
+                         {k: v for k, v in self.searched[0][1].items() if k != "settings"})
+        (spec,) = runner.specs
+        self.assertEqual(1, spec.input.count("新顯卡發表"), "同一個網址只留一則")
+        self.assertIn('<news ref="s1"', spec.input)
+        self.assertIn("桌布分享", spec.input, "官網公告的網址照文章編號組")
+        self.assertEqual(("nightly", "knowledge_morning"), (spec.charge.workspace, spec.charge.feature))
+        self.assertEqual(spec.instructions, ak.MORNING_JOB_PATH.read_text(encoding="utf-8").strip())
+
+    async def test_bad_events_are_dropped_and_member_names_leave_the_entities(self):
+        good = {"date": "2026-11-26", "title": "新顯卡發表", "summary": "某公司發表了新的顯示卡。", "category": "tech",
+                "sources": ["s1"], "entities": [{"name": "某公司", "aliases": ["糯糯"]}, {"name": "另一家", "aliases": []}]}
+        cases = [good, dict(good, sources=["s9"]), dict(good, category="politics"), dict(good, summary="看 https://x.example"),
+                 dict(good, date="2026-10-01"), dict(good, title="糯糯的新聞")]
+        store = _NightStore()
+        await self.run_morning(store, _Runner(self.answer(*cases)))
+        detail = store.finished["detail"]
+        self.assertEqual(["新顯卡發表"], [e["title"] for e in detail["events"]])
+        self.assertEqual(["另一家"], detail["events"][0]["entities"], "別名撞到群友名字的人物拿掉")
+        self.assertEqual(3, len(detail["rejected"]), "內容與日期不過的記下來")
+        self.assertEqual(2, detail["batch"]["dropped"], "代號與類別不對的整項丟掉")
+        self.assertEqual([], [n for n in store.names() if n in _NightStore.WRITES], "照跑不寫：事件與人物一列都不寫")
+
+    async def test_write_mode_merges_the_same_story_by_link(self):
+        from llm.storage.knowledge_store import Event
+        self.mode = "on"
+        good = {"date": "2026-11-26", "title": "新顯卡發表", "summary": "某公司發表了新的顯示卡。", "category": "tech",
+                "sources": ["s1"], "entities": [{"name": "某公司", "aliases": []}]}
+        store = _NightStore()
+        old = Event(event_date=TODAY, title="舊的", summary="舊", category="tech", id=42)
+        store.find_events_by_sources = lambda urls, since: [old] if "https://n.example/gpu" in urls else []
+        await self.run_morning(store, _Runner(self.answer(good)))
+        self.assertIn(("add_event_sources", (42, ["https://n.example/gpu"]), {"entity_ids": (80,)}), store.calls)
+        self.assertNotIn("add_event", store.names())
+        fresh = _NightStore()
+        fresh.find_events_by_sources = lambda urls, since: []
+        await self.run_morning(fresh, _Runner(self.answer(good)))
+        self.assertIn("add_event", fresh.names())
+
+    async def test_dry_run_brings_earlier_morning_events_into_the_pack(self):
+        store = _NightStore()
+        store.runs_since = lambda since, **kw: [{"detail": {"events": [{"date": "2026-11-25", "title": "昨天記下的事",
+                                                                        "summary": "摘要"}]}}]
+        runner = _Runner(self.answer())
+        await self.run_morning(store, runner)
+        self.assertIn('<event ref="e1" date="2026-11-25">昨天記下的事', runner.specs[0].input)
+
+    async def test_no_sources_means_no_hermes_job(self):
+        store = _NightStore()
+        runner = _Runner()
+        self.search = lambda query, **kw: asyncio.sleep(0, _Outcome([]))
+        outcome = await self.run_morning(store, runner, crawlers=[])
+        self.assertEqual([], runner.specs)
+        self.assertEqual(("done", 0), (outcome.status, store.finished["candidates"]))
 
 
 if __name__ == "__main__":
