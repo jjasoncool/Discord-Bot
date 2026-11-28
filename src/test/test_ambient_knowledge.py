@@ -1546,7 +1546,9 @@ class RoundLockTests(unittest.IsolatedAsyncioTestCase):
             order.append("morning")
 
         deps = ak.NightDeps(store=object(), jobs=object(), runner=object(), settings=object(), session_factory=object)
-        with mock.patch.object(ak, "_evening", evening), mock.patch.object(ak, "_morning", morning):
+        # 這把鎖在等的時候會綁在當下的事件迴圈上：換一把新的，別的測試的迴圈才不會撞到
+        with mock.patch.object(ak, "_evening", evening), mock.patch.object(ak, "_morning", morning), \
+                mock.patch.object(ak, "_ROUND_LOCK", asyncio.Lock()):
             first = asyncio.create_task(ak.run_evening(None, deps=deps, deadline=NOW))
             await asyncio.sleep(0)
             second = asyncio.create_task(ak.run_morning(None, deps=deps, deadline=NOW))
