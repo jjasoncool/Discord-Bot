@@ -49,6 +49,8 @@ if SRC_DIR not in sys.path:
 from commands import llm_commands as lc  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from llm.client.tool_calls import combine_runners  # noqa: E402
+from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
+from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
 from services import llm_service  # noqa: E402
 from services.claude_usage import SPONSOR, Notice  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
@@ -760,6 +762,88 @@ class AskaiToolReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lc.bot_anchor(SimpleNamespace(me=me), None).startswith("柔喵#"), "伺服器暱稱優先")
         self.assertTrue(lc.bot_anchor(None, SimpleNamespace(user=me)).startswith("柔喵#"))
         self.assertIsNone(lc.bot_anchor(None, SimpleNamespace(user=None)))
+
+
+class _PlanRunner:
+    """bot 工具端點會執行的一組工具（聊天搜尋、讀圖）的替身。"""
+
+    def __init__(self, declaration, instructions):
+        self.tools = [declaration]
+        self.instructions = instructions
+        self.ran = []
+
+    async def execute(self, name, arguments):
+        self.ran.append((name, arguments))
+        return f"{name} 跑了"
+
+
+class HermesToolPlanTests(unittest.IsolatedAsyncioTestCase):
+    """交給 Hermes 的一題：讀圖改成一律給讀圖工具、聊天搜尋照舊只搜發問者看得到的頻道；轉送端點放行的工具照開關、
+    bot 工具端點只執行聊天搜尋與讀圖、規則照直接打 Claude 的順序接，最後一行對照 Hermes 那邊的工具名。"""
+
+    def tool_set(self, *, intel="on", web=True, chat=True, image=True):
+        return lc.AskaiToolSet(
+            intel_mode=intel, intel_meta={"mode": intel},
+            web=SimpleNamespace(instructions="【網搜規則】") if web else None,
+            chat=_PlanRunner(CHAT_SEARCH_TOOL, "【聊天規則】") if chat else None,
+            image_session=SimpleNamespace(tools=_PlanRunner(HERMES_READ_TOOL, "【讀圖規則】")) if image else None,
+            hermes=True)
+
+    def plan(self, **kwargs):
+        with mock.patch.object(lc, "intel_rules", lambda settings: "【情報規則】"):
+            return lc.hermes_tool_plan(self.tool_set(**kwargs))
+
+    async def test_asking_for_hermes_gives_the_read_tool_and_the_askers_channels(self):
+        h = _Harness(web_mode="tool", intel_mode="on", chat_mode="on", image_mode="on")
+        stack = contextlib.ExitStack()
+        for patch in h.patches():
+            stack.enter_context(patch)
+        self.addCleanup(stack.close)
+
+        async def available_ocr():
+            return "讀字模型"
+        h.cog._document_images = SimpleNamespace(reader=SimpleNamespace(available_ocr=available_ocr))
+        interaction = _interaction()
+        tools = await h.cog.askai_tools(guild=interaction.guild, user=interaction.user, model="claude-opus-5-5",
+                                        trace_id="t1", hermes=True)
+        self.assertTrue(tools.hermes)
+        self.assertTrue(tools.image_session.hermes)
+        self.assertEqual([HERMES_READ_TOOL], tools.image_session.tools.tools, "有讀字模型也給讀圖工具")
+        self.assertEqual({"77", "88"}, h.chat_tool_kwargs["allowed_channel_ids"], "只搜發問者看得到的頻道")
+        plain = await h.cog.askai_tools(guild=interaction.guild, user=interaction.user, model="主模型", trace_id="t2")
+        self.assertFalse(plain.hermes)
+        self.assertIsNone(plain.image_session.tools, "直接回答、有讀字模型時讀全文就附上字，不給讀圖工具")
+
+    async def test_everything_on(self):
+        plan = self.plan()
+        self.assertEqual({"mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
+                          "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"}, set(plan.allowed))
+        self.assertEqual({"chat_search", "read_images"}, set(plan.tool_names))
+        self.assertEqual("chat_search 跑了", await plan.runner.execute("chat_search", {"query": "好了啦"}))
+        self.assertEqual("read_images 跑了", await plan.runner.execute("read_images", {"id": "ptt:1"}))
+        order = [plan.rules.index(text) for text in ("【情報規則】", "【網搜規則】", "【聊天規則】", "【讀圖規則】")]
+        self.assertEqual(sorted(order), order, "規則照直接打 Claude 的順序接")
+        last = plan.rules.splitlines()[-1]
+        for pair in ("search＝mcp__intel__search", "fetch＝mcp__intel__fetch", "web_search＝mcp__intel__internet_search",
+                     "chat_search＝mcp__bot_chat__chat_search", "read_images＝mcp__bot_images__read_images"):
+            self.assertIn(pair, last)
+
+    async def test_switched_off_tools_are_not_allowed(self):
+        plan = self.plan(image=False)
+        self.assertNotIn("mcp__bot_images__read_images", plan.allowed)
+        self.assertEqual({"chat_search"}, set(plan.tool_names))
+        self.assertNotIn("【讀圖規則】", plan.rules)
+        plan = self.plan(web=False)     # 網搜是關鍵字模式（已經先查好放進提示詞）或關著
+        self.assertNotIn("mcp__intel__internet_search", plan.allowed)
+        self.assertNotIn("web_search＝", plan.rules)
+        plan = self.plan(intel="off", web=False, image=False)
+        self.assertEqual({"mcp__bot_chat__chat_search"}, set(plan.allowed))
+        self.assertNotIn("【情報規則】", plan.rules)
+
+    async def test_nothing_on_means_no_tools_and_no_rules(self):
+        plan = self.plan(intel="off", web=False, chat=False, image=False)
+        self.assertIsNone(plan.runner)
+        self.assertEqual((frozenset(), frozenset(), ""), (plan.tool_names, plan.allowed, plan.rules))
 
 
 class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):

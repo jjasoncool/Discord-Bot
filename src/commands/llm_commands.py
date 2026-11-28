@@ -18,6 +18,7 @@ from llm.persona.persona_card_builder import extract_mentioned_user_ids
 from llm.retrievers.context_retriever import retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
 from llm.retrievers.intel import FETCH_TOOL, run_with_intel
+from llm.retrievers.intel.client import intel_rules
 from llm.retrievers.images.document_images import DocumentImages
 from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
@@ -33,8 +34,10 @@ from llm.retrievers.web import (
     WebRetrievalOutcome, WebSearchTools, fallback_sources, format_web_context_lines, screen_query, search_web, should_search,
     source_note, with_fallback,
 )
+from llm.retrievers.web.tools import WEB_SEARCH_TOOL
 from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
+from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, query_names_member
 from llm.preprocess import person_anchor
@@ -58,6 +61,8 @@ from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
     is_claude_model,
 )
+from sys_settings.hermes_settings import HermesSettings
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL
 from sys_settings.sponsor_settings import SPONSOR_MODELS
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import asker_profile_block, persona_system, today_label
@@ -78,6 +83,7 @@ WEB_SETTINGS = AskAIWebSettings()
 INTEL_SETTINGS = AskAIIntelSettings()
 CHAT_SEARCH_SETTINGS = AskAIChatSearchSettings()
 IMAGE_SETTINGS = AskAIImageReadSettings()
+HERMES_SETTINGS = HermesSettings()
 PROMPT_FILE_PATH = Path(ASKAI_SETTINGS.prompt_file_path)
 IDENTITY_FILE_PATH = Path(ASKAI_SETTINGS.identity_file_path)
 GUARDRAILS_FILE_PATH = Path(ASKAI_SETTINGS.guardrails_file_path)
@@ -410,13 +416,69 @@ class _AskaiInputs:
 @dataclass
 class AskaiToolSet:
     """一題交給模型的工具（`LLMCommands.askai_tools` 建、`tool_reply` 用；/askai 與乾爹串共用）：情報開關與查了什麼
-    （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖；沒開的是 None。"""
+    （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖；沒開的是 None。`hermes`：這題交給 Hermes（建工具時就決定，
+    `tool_reply` 照它走，兩邊不會因為中途改了開關而不一致）。"""
 
     intel_mode: str
     intel_meta: dict[str, object]
     web: Any = None
     chat: Any = None
     image_session: Any = None
+    hermes: bool = False
+
+
+@dataclass(frozen=True)
+class HermesToolPlan:
+    """一題交給 Hermes 時的工具（`hermes_tool_plan` 建）：`runner` 是 bot 工具端點替這件執行的那組（聊天搜尋、讀圖；
+    沒有就 None），`tool_names` 是它的工具名；`allowed` 是轉送端點放行的工具（Hermes 叫 Claude 時帶的名字），名單上
+    其他的轉送前拿掉；`rules` 是接在系統提示詞後面的使用規則。"""
+
+    runner: Any
+    tool_names: frozenset[str]
+    allowed: frozenset[str]
+    rules: str
+
+
+#: 規則檔裡寫的工具名：情報的兩個（search-mcp 的名字）、網搜（/askai 的 web_search，Hermes 那邊是 search-mcp 的
+#: internet_search，參數一樣）
+_INTEL_SEARCH = "search"
+_WEB_TOOL = WEB_SEARCH_TOOL["function"]["name"]
+
+
+def hermes_tool_plan(tools: AskaiToolSet, settings: HermesSettings | None = None) -> HermesToolPlan:
+    """`askai_tools(hermes=True)` 建的那組 → 交給 Hermes 時的工具。開關跟直接打 Claude 一樣：情報開著放行搜尋與讀全文，
+    網搜只在工具模式放行（關鍵字模式已經先查好放進提示詞），聊天搜尋、讀圖有建才放行。Hermes 直接叫 search-mcp，
+    情報與網搜不經 bot；bot 自己的只有聊天搜尋與讀圖。規則照直接打 Claude 的順序接（情報、網搜、聊天搜尋、讀圖），
+    最後一行對照規則裡的工具名與 Hermes 那邊的名字（`mcp__<條目>__<工具>`）。"""
+    settings = settings or HERMES_SETTINGS
+    wire = {name.split("__")[-1]: name for name in settings.chat_tools}
+    image_tools = tools.image_session.tools if tools.image_session is not None else None
+    offered: list[tuple[str, str]] = []      # （規則裡的名字, Hermes 那邊的工具名）
+    rules: list[str] = []
+    if tools.intel_mode == "on":
+        offered += [(_INTEL_SEARCH, wire.get(_INTEL_SEARCH)), (FETCH_TOOL, wire.get(FETCH_TOOL))]
+        rules.append(intel_rules(INTEL_SETTINGS))
+    if tools.web is not None:
+        offered.append((_WEB_TOOL, wire.get(INTERNET_SEARCH_TOOL)))
+        rules.append(tools.web.instructions)
+    bot_tools = [runner for runner in (tools.chat, image_tools) if runner is not None]
+    for runner in bot_tools:
+        offered += [(name, wire.get(name)) for name in _tool_names(runner)]
+        rules.append(runner.instructions)
+    offered = [(name, wired) for name, wired in offered if wired]
+    if offered:
+        rules.append("這次的工具在你那邊的名字：" + "、".join(f"{name}＝{wired}" for name, wired in offered)
+                     + "。上面的規則用的是等號前面的名字。")
+    return HermesToolPlan(
+        runner=combine_runners(*bot_tools),
+        tool_names=frozenset(name for runner in bot_tools for name in _tool_names(runner)),
+        allowed=frozenset(wired for _name, wired in offered),
+        rules="\n\n".join(text.strip() for text in rules if (text or "").strip()),
+    )
+
+
+def _tool_names(runner) -> list[str]:
+    return [str(tool["function"]["name"]) for tool in runner.tools]
 
 
 _ASKAI_RERANKER = None
@@ -805,9 +867,10 @@ class LLMCommands(commands.Cog):
         """讀圖核心，還沒用過就 None（狀態那一列只讀現況，不為了看狀態去建元件）。"""
         return self._document_images.reader if self._document_images is not None else None
 
-    async def _image_read_session(self, trace_id: str) -> ImageReadSession | None:
+    async def _image_read_session(self, trace_id: str, *, hermes: bool = False) -> ImageReadSession | None:
         """開關 `askai_image_read_mode` 開著才讀文章裡的圖；讀字模型在不在每題問一次（只查狀態、不叫後端去載入）。
-        準備失敗就這題不讀圖、照原本的方式回答。開關關著時順手解除讀圖留著的警報（關了就不會再讀圖）。"""
+        準備失敗就這題不讀圖、照原本的方式回答。開關關著時順手解除讀圖留著的警報（關了就不會再讀圖）。
+        `hermes`：這題交給 Hermes（它自己叫 search-mcp 讀全文，圖上的字只能經讀圖工具給）。"""
         if switches.current().askai_image_read_mode != "on":
             for key in ("ocr", "store"):
                 owner_alerts.resolve(IMAGE_ALERT_KIND, key)
@@ -815,7 +878,7 @@ class LLMCommands(commands.Cog):
         try:
             images = self._image_reading()
             ocr_model = await images.reader.available_ocr()
-            return ImageReadSession(images, ocr_model=ocr_model, settings=IMAGE_SETTINGS, trace=trace_id)
+            return ImageReadSession(images, ocr_model=ocr_model, settings=IMAGE_SETTINGS, trace=trace_id, hermes=hermes)
         except Exception:  # 邊界：讀圖準備失敗不影響回答
             logger.exception("askai 讀圖準備失敗 trace=%s，這題不讀圖", trace_id)
             return None
@@ -1204,16 +1267,17 @@ class LLMCommands(commands.Cog):
         return llm_result, tools.intel_meta, tools.web
 
     async def askai_tools(self, *, guild, user, model: str | None, trace_id: str, mention_ids=(),
-                          ref: str | None = None) -> "AskaiToolSet":
+                          ref: str | None = None, hermes: bool = False) -> "AskaiToolSet":
         """這一題交給模型的工具，照各自的開關（/askai 與乾爹串共用）：遊戲情報、網路搜尋（工具模式）、聊天紀錄搜尋、
         讀文章裡的圖。`user` 是發問的人：名字檢查、聊天搜尋看得到的頻道、Claude 網搜備援算誰的都照他；`mention_ids`
-        是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串（沒給用 trace_id）。"""
+        是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串（沒給用 trace_id）。`hermes`：這題交給
+        Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）。"""
         # 查遊戲情報（llm.retrievers.intel → search-mcp）：開關開著才連；連不上就照原本的方式回答。
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
         # 讀文章裡的圖：圖來自情報工具讀的文章，情報關著就不讀。有讀字模型時讀全文就附上圖上的字；
         # 沒有時給主模型讀圖工具：一般的輪數多給一輪，只叫讀圖工具的那幾輪另外算（不佔搜尋、讀全文的輪數）
-        image_session = await self._image_read_session(trace_id) if intel_mode == "on" else None
+        image_session = await self._image_read_session(trace_id, hermes=hermes) if intel_mode == "on" else None
         # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
         web_mode = switches.current().askai_web_search_mode
         web_tools = WebSearchTools(
@@ -1235,7 +1299,7 @@ class LLMCommands(commands.Cog):
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )
         return AskaiToolSet(intel_mode=intel_mode, intel_meta={"mode": intel_mode}, web=web_tools, chat=chat_tools,
-                            image_session=image_session)
+                            image_session=image_session, hermes=hermes)
 
     async def tool_reply(self, tools: "AskaiToolSet", *, question: str, claude: ClaudeCall | None,
                          cancel_event: asyncio.Event | None, trace_id: str, on_lost=None, log_queries: bool = True,
