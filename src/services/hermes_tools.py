@@ -2,8 +2,8 @@
 （只搜發問者看得到的頻道）執行。
 
 架構定位：服務層（`services`），不 import discord。依賴 `services.llm_proxy`（`RELAY_JOBS`：轉送端點從 Claude 回應記下
-  的工具呼叫、`tool_args_key`）、`sys_settings.hermes_settings`（金鑰、port、逾時）、`utils.owner_alerts`、
-  `utils.background_tasks`、MCP 套件的低階 server、uvicorn。工具的宣告由呼叫端交進來（`discord_bot` 給聊天搜尋與讀圖
+  的工具呼叫、`tool_args_key`）、`llm.retrievers.images.tools`（讀圖工具的名字）、`sys_settings.hermes_settings`（金鑰、
+  port、逾時）、`utils.owner_alerts`、`utils.background_tasks`、MCP 套件的低階 server、uvicorn。工具的宣告由呼叫端交進來（`discord_bot` 給聊天搜尋與讀圖
   的宣告）；工具本體是每件工作登記時帶的那組（`RelayJob.tools`，介面層照發問者建，見 `commands.llm_commands`）。
   上層：`discord_bot`（連上 Discord 後 `start`、停機時 `stop`）。下層：MCP 套件、uvicorn。
 
@@ -17,8 +17,8 @@
 - 只認 `Authorization: Bearer <HERMES_TOOLS_KEY>`（hmac 比對）；Host 標頭只收 `tools_allowed_hosts`（防 DNS rebinding）；
   本文有上限。
 - 認人：照工具名與參數（`tool_args_key`）向 `RELAY_JOBS.claim_tool_call` 認是哪件，正好一件才執行那件的工具。認不到
-  （沒有任何一件記著）回一句、通知群主，log 只記參數的鍵、不記值；不只一件回一句請它換個寫法再查（每件都記一筆、
-  什麼都不拿掉）：認錯一件就是拿別人的頻道權限查。
+  （沒有任何一件記著）回一句、通知群主，log 只記參數的鍵、不記值；不只一件回一句請它換個寫法再查（讀圖只有文章 id，
+  請它再叫一次同一篇；每件都記一筆、什麼都不拿掉）：認錯一件就是拿別人的頻道權限查。
 - 時間：每次最多跑 `tools_call_caps`，而且要在 Hermes 那邊的逾時（`tools_hermes_timeouts`，從轉送端點記下那筆算起：
   Hermes 排隊等鎖也算在裡面）之前回去，也不跑過那件工作被叫停的時刻（`RelayJob.ends_at`：叫停後的結果沒人收）；
   已經沒時間就不跑。
@@ -52,6 +52,7 @@ import uvicorn
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 
+from llm.retrievers.images.tools import READ_TOOL
 from services.llm_proxy import RELAY_JOBS, Ambiguous, Claimed, RelayJob, RelayJobs, tool_args_key
 from sys_settings.hermes_settings import HermesSettings
 from utils import owner_alerts
@@ -68,6 +69,9 @@ _GRACEFUL_SECONDS = 0.3
 #: 回給 Hermes 的話（模型看得到；不講內部的事）
 UNMATCHED = "這次的查詢對不上是哪一則對話送出的，沒有查。請就手上的資料回答。"
 AMBIGUOUS = "同一時間有別的對話送出一模一樣的查詢，這次分不出是誰的，沒有查。換個寫法（多一個詞或換個說法）再查一次。"
+#: 讀圖只有文章 id 一個參數，換不了寫法：再叫一次同一篇就認得出來（對方那件帶回結果後，它記的那筆就丟掉了）
+AMBIGUOUS_SAME_DOC = "同一時間有別的對話也在讀這篇的圖，這次分不出是誰的，沒有讀。再叫一次同一篇就好。"
+_AMBIGUOUS_BY_TOOL = {READ_TOOL: AMBIGUOUS_SAME_DOC}
 NOT_ENABLED = "這個工具這次沒有開，請就手上的資料回答。"
 NO_TIME = "這次的查詢排太久，來不及查了。請就手上的資料回答。"
 TIMED_OUT = "這次查太久沒查完。請就手上的資料回答。"
@@ -157,7 +161,7 @@ class HermesTools:
                 job = self.jobs.get(job_id)
                 if job is not None:
                     job.tool_calls.append({"tool": name, "outcome": "ambiguous", "elapsed_ms": 0})
-            return AMBIGUOUS
+            return _AMBIGUOUS_BY_TOOL.get(name, AMBIGUOUS)
         if not isinstance(found, Claimed):
             # 對不上：參數的值可能有群友的話，log 只記鍵
             logger.warning("bot 工具 %s：對不上是哪件工作叫的（參數 %s），沒有查", name, sorted(args))

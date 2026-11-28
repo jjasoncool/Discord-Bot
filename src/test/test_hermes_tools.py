@@ -3,7 +3,7 @@
 守的底線：
   - 沒帶或帶錯 Bearer 金鑰回 401；Host 不在名單上的擋掉；工具清單照交進來的宣告
   - 認人：照工具名與參數認是哪件工作，只執行那件自己的那組工具；對不上回一句、通知群主；兩件送一樣的呼叫回一句請它
-    換寫法，兩件都記一筆、什麼都不拿掉；這件沒開的工具、已經沒時間的不跑
+    換寫法（讀圖換不了寫法，請它再叫一次同一篇），兩件都記一筆、什麼都不拿掉；這件沒開的工具、已經沒時間的不跑
   - 時間：每次最多跑 bot 的上限，而且要在 Hermes 那邊的逾時（從轉送端點記下那筆算起）扣掉回程之前回去，也不跑過
     那件工作被叫停的時刻
   - 回給 Hermes 的都是一般文字（不標錯誤）：認不到、分不出、沒開、沒時間、逾時、工具出錯都一樣
@@ -119,6 +119,20 @@ class CallTests(HermesToolsBase):
         self.assertEqual((["ambiguous"], ["ambiguous"]), ([c["outcome"] for c in a.tool_calls],
                                                           [c["outcome"] for c in b.tool_calls]))
         self.assertEqual([], a.tools.ran + b.tools.ran)
+
+    async def test_two_jobs_reading_the_same_post_are_asked_to_call_again_not_to_reword(self):
+        """讀圖只有文章 id 一個參數，換不了寫法：請它再叫一次同一篇（對方那件帶回結果後，它的那筆就丟掉了）。"""
+        a, b = self.job("chat-a"), self.job("chat-b")
+        self.ticket(a, "read_images", {"id": "ptt:1"})
+        self.ticket(b, "read_images", {"id": "ptt:1"})
+        with self.assertLogs(ht.logger, "WARNING"):
+            text = await self.tools.call("read_images", {"id": "ptt:1"})
+        self.assertEqual(ht.AMBIGUOUS_SAME_DOC, text)
+        self.assertNotIn("換個寫法", text)
+        self.assertEqual([], a.tools.ran + b.tools.ran)
+        b.tickets.clear()                         # 乙那件帶回結果：轉送端點丟掉它的那筆
+        self.assertEqual("查到了", await self.tools.call("read_images", {"id": "ptt:1"}), "再叫一次同一篇就認得出來")
+        self.assertEqual([("read_images", {"id": "ptt:1"})], a.tools.ran)
 
     async def test_a_tool_this_job_did_not_turn_on_is_not_run(self):
         job = self.job(names=("chat_search",))
