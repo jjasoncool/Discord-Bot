@@ -90,7 +90,8 @@
   人物卡。外人寫的字一律包在標籤裡、尖括號換成全形，工作說明寫明標籤裡是資料；工作包只放工作的 input。
 - 群內用語的佐證只算主伺服器（群主擁有的那個）的訊息。可不可信只看程式驗證（佐證要真的在原文裡、時間對得上、寫進去的字
   沒有網址提及群友名字也沒照抄），不看是哪顆模型寫的。手寫的詞永遠不動；本地草稿一律待確認，等線上模型重查才升。
-- 一批沒答好（Hermes 自己收尾的錯誤也算）交回來的照樣核對，沒交回來的詞不標查過；額度滿、Hermes 沒回應整輪停。
+- 一批沒答好（Hermes 自己收尾的錯誤也算）交回來的照樣核對；沒交回來的詞、收尾時還沒查完的（unchecked）不標查過、
+  本地草稿不退役，下一晚再送；額度滿、Hermes 沒回應整輪停。
 - 早晚與本地補寫同一時間只跑一輪；叫 Hermes 時不拿顯示卡的閘門（Hermes 會回頭打 bot 的端點）。log 只記數量與編號，
   不記引文與題目。
 - 新聞搜尋與本地補寫的搜尋一次一個、中間隔開：連打會讓搜尋引擎把這台擋掉，白天插話與 /askai 也跟著查不到。
@@ -774,8 +775,10 @@ LOCAL_DRAFT_PATH = PROMPTS_DIR / "knowledge_local_draft.txt"
 #: 用量帳上夜間工作的功能名（跟用量帳那邊、主控台的叫法同一組字）
 FEATURE_EVENING = "knowledge_evening"
 FEATURE_MORNING = "knowledge_morning"
-#: 晚上那件快到時間或預算時請它收尾的話（研究的那句是寫報告，這裡是照格式交出已查好的）
-NIGHT_WRAP_UP = "快到時間或預算上限了：不要再查新的詞，把已經查好的照格式交出來，還沒查完的那幾個寫 skip。"
+#: 晚上那件快到時間或預算時請它收尾的話（研究的那句是寫報告，這裡是照格式交出已查好的）。還沒查完的要寫 unchecked、
+#: 不能寫 skip：skip 是查過、決定不寫，會標成查過（沒有新的出現紀錄就不再上來）、本地草稿會退役
+NIGHT_WRAP_UP = ("快到時間或預算上限了：不要再查新的詞，把已經查好的照格式交出來；還沒查完的那幾個 decision 寫 unchecked"
+                 "（只要 ref 與 decision），不要寫 skip。")
 MORNING_WRAP_UP = "快到時間或預算上限了：用已經整理好的照格式交出來。"
 
 #: 模型寫回來的欄位最多幾個字（擋寫不停的；真正的字數上限照設定在內容檢查擋）
@@ -800,10 +803,11 @@ class MessageEvidenceItem(BaseModel):
 
 
 class NightItem(BaseModel):
-    """晚上（與本地補寫）交回來的一項：一個詞（c）、一條本地草稿（d）或一條到期重查（v）的結論與佐證。"""
+    """晚上（與本地補寫）交回來的一項：一個詞（c）、一條本地草稿（d）或一條到期重查（v）的結論與佐證。`decision` 是
+    write（照格式寫）、skip（查過、決定不寫）或 unchecked（收尾時還沒查完：跟沒交回來一樣，不核對、不標查過）。"""
     model_config = ConfigDict(extra="ignore")
     ref: str = Field(pattern=r"^[cdv]\d{1,3}$")
-    decision: Literal["write", "skip"]
+    decision: Literal["write", "skip", "unchecked"]
     skip_reason: str = Field(default="", max_length=_HARD_TEXT)
     kind: Literal["public", "group", "both"] = "public"
     category: Category = "meme"
@@ -1749,8 +1753,9 @@ def _colliding(store, term: PackTerm, aliases: list[str]) -> list[str]:
 async def verify_items(deps: NightDeps, terms: dict[str, PackTerm], items: list[NightItem], *, guild, excluded: set[int],
                        member_parts: list[str], today: date, pages: dict[str, Page]) -> list[Verdict]:
     """這一批交回來的每一項都在程式裡核對一次（不看是哪顆模型寫的）：訊息佐證對送完之後重讀的原始訊息表、網頁佐證照網址
-    抓回來比、時間錨點、內容檢查、升級規則。"""
+    抓回來比、時間錨點、內容檢查、升級規則。還沒查完（unchecked）的不算一項：沒有結論，跟沒交回來一樣。"""
     s = deps.settings
+    items = [item for item in items if item.decision != "unchecked"]
     writes = [item for item in items if item.decision == "write"]
     ids = {str(m.message_id) for item in writes for m in terms[item.ref].messages}
     rows = await asyncio.to_thread(_messages_by_id, ids) if ids else {}
@@ -1982,6 +1987,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         totals["written"] += written
         detail["batches"].append({"job": job_id, "status": result.status, "answered": result.answered, "failure": kind,
                                   "usd": round(spent, 4), "items": len(parsed.items), "dropped": parsed.dropped,
+                                  "unchecked": sum(item.decision == "unchecked" for item in parsed.items),
                                   "readable": parsed.readable})
         await asyncio.to_thread(store.progress_run, outcome.run_id, usd=round(outcome.usd, 6), model=quality.model,
                                 candidates=len(entries), **totals)

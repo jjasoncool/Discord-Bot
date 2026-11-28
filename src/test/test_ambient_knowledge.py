@@ -32,7 +32,7 @@
     （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
     手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分、不到門檻就停並私訊；一批沒答好不標
-    查過、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚、備份
+    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚、備份
     最近成功過；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
     不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
@@ -1208,6 +1208,25 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         store = _NightStore(drafts=[draft])
         await self.run_evening(store, _Runner(_result(_answer({"ref": "d1", "decision": "skip", "skip_reason": "錯的"}))))
         self.assertIn(("set_sense_status", (33, "retired"), {"actor": "nightly"}), store.calls)
+
+    async def test_words_left_unchecked_at_the_wrap_up_come_back_the_next_night(self):
+        """收尾時還沒查完的寫 unchecked：跟沒交回來一樣，不標查過、草稿不退役；skip 才是查過、決定不寫。"""
+        from llm.storage.knowledge_store import Draft
+        self.mode = "on"
+        draft = Draft(sense_id=33, term_id=3, term="何意味", kind="public", meaning="本地寫的", group_usage="",
+                      category="meme", last_id=40)
+        store = _NightStore(drafts=[draft], candidates=[_candidate(key="笑死", samples=[_sample(2, 102)], last_id=21)])
+        store.samples_for = lambda keys, limit: {"何意味": self.samples[:1]}
+        self.rows["102"]["content"] += " 笑死"
+        runner = _Runner(_result(_answer({"ref": "d1", "decision": "unchecked"}, {"ref": "c1", "decision": "unchecked"})))
+        await self.run_evening(store, runner)
+        self.assertEqual([], store.marked)
+        self.assertNotIn("set_sense_status", store.names(), "草稿留著等下一晚")
+        self.assertEqual([], store.finished["detail"]["items"])
+        self.assertEqual(2, store.finished["detail"]["batches"][0]["unchecked"])
+        self.assertIn("unchecked", ak.NIGHT_WRAP_UP)
+        self.assertNotIn("寫 skip", ak.NIGHT_WRAP_UP.replace("不要寫 skip", ""), "收尾的話不能叫它把沒查完的寫成 skip")
+        self.assertIn('"decision": "unchecked"', ak.NIGHT_JOB_PATH.read_text(encoding="utf-8"))
 
     async def test_money_comes_from_the_ledger_and_each_batch_gets_its_share(self):
         many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(10)]

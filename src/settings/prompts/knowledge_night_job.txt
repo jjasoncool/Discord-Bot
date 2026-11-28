@@ -30,12 +30,13 @@
 - event_date：這個詞指的是某天發生的事時填那天；active_from、active_to：有明確的期間（活動期間、版本期間）才填。日期寫成 YYYY-MM-DD，不知道就填 null。
 
 【交出來的格式】
-只能交出一段 JSON，前後不要有別的字。工作包裡每個 ref 交一項；skip 的那項只要 ref、decision、skip_reason：
+只能交出一段 JSON，前後不要有別的字。工作包裡每個 ref 交一項；skip 的那項只要 ref、decision、skip_reason。skip 只用在查過、決定不寫的；被請收尾時還沒查完的，decision 填 unchecked，只要 ref 與 decision（下一晚會再交給你）：
 {"items": [
   {"ref": "c1", "decision": "write", "skip_reason": "", "kind": "public", "category": "meme",
    "aliases": [], "meaning": "…", "group_usage": "", "event_date": null, "active_from": null, "active_to": null,
    "event_ref": null,
    "web_evidence": [{"url": "https://…", "quote": "照抄的原文", "page_date": "2026-11-20"}],
    "message_evidence": [{"ref": "m1", "quote": "照抄的訊息原文"}]},
-  {"ref": "c2", "decision": "skip", "skip_reason": "查不到"}
+  {"ref": "c2", "decision": "skip", "skip_reason": "查不到"},
+  {"ref": "c3", "decision": "unchecked"}
 ]}
