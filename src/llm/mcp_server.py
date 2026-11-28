@@ -64,7 +64,7 @@ from sys_settings.llm_settings import AskAIWebSettings
 from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER, NotifyServerSettings
 from sys_settings.search_settings import INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, WEB_TICKET_META
 from utils.safe_fetch import fetch as fetch_url
-from utils.safe_fetch import public_only_session, public_url
+from utils.safe_fetch import PAGE_ACCEPT, browser_headers, public_only_session, public_url
 
 logger = logging.getLogger(__name__)
 
@@ -284,9 +284,8 @@ async def read_webpage(url: str) -> dict[str, Any]:
         logger.info("read_webpage 的網址有%s webpage_name_check=%s url=%r", reason, settings.webpage_name_check, url[:200])
         if settings.webpage_name_check == "block":
             raise ToolError(f"網址裡有群友的名字或帳號（{reason}），這類不讀")
-    headers = {"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9"}
-    if settings.webpage_user_agent:
-        headers["User-Agent"] = settings.webpage_user_agent
+    # 跟轉發抓圖、夜間核對網頁佐證同一份瀏覽器標頭：不少網站對不像瀏覽器的請求回 403，標頭不同時拿到的頁面也會不同
+    headers = browser_headers(accept=PAGE_ACCEPT)
     started = time.monotonic()
     async with public_only_session() as session:
         got = await fetch_url(session, url, max_bytes=settings.webpage_max_bytes,

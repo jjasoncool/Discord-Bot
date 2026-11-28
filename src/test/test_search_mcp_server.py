@@ -4,7 +4,7 @@
   - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有給 Hermes 的網路搜尋
     （`internet_search`）與讀網頁（`read_webpage`），/askai 與插話讀清單時濾掉（`HERMES_ONLY_TOOLS`）
   - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
-    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串；只讀網頁與純文字；回標題、
+    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶跟夜間查證網頁佐證同一份的瀏覽器標頭（`browser_headers`）；只讀網頁與純文字；回標題、
     轉址後的網址、內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的群友名字
     照讀網頁自己的 `webpage_name_check` 記下或擋（/askai 的 `name_check` 管不到），文章編號、日期這類長數字不算；
     解析在別的執行緒（大網頁要算一兩秒，不能卡住 search-mcp 的其他查詢）
@@ -330,8 +330,9 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(url, "https://gamer.com.tw/r")
         self.assertNotIn("allowed", kwargs, "每一跳照預設的 public_url 檢查")
         self.assertEqual((kwargs["max_bytes"], kwargs["truncate"]), (SEARCH_SETTINGS.webpage_max_bytes, True))
-        self.assertEqual(kwargs["headers"]["User-Agent"], SEARCH_SETTINGS.webpage_user_agent)
-        self.assertNotIn("Chrome", SEARCH_SETTINGS.webpage_user_agent, "不假裝是瀏覽器")
+        from utils.safe_fetch import PAGE_ACCEPT
+        self.assertEqual(kwargs["headers"]["Accept"], PAGE_ACCEPT, "跟夜間查證網頁佐證同一份瀏覽器標頭")
+        self.assertIn("Mozilla/5.0", kwargs["headers"]["User-Agent"])
 
     async def test_the_page_is_parsed_off_the_event_loop(self):
         # 大網頁要算一兩秒；在 event loop 上算，search-mcp 同時進來的查詢（bot 的 /askai、其他工作）都得等

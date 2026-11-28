@@ -56,8 +56,6 @@ class SearchSettings(BaseSettings):
     #: 整次（含轉址）最多等幾秒、兩段資料之間最多等幾秒
     webpage_timeout_seconds: float = 20.0
     webpage_read_timeout_seconds: float = 10.0
-    #: 讀網頁時帶的識別字串：不帶的話不少網站直接拒絕；用一般的程式名稱，不假裝是瀏覽器。空字串＝不帶
-    webpage_user_agent: str = "Mozilla/5.0 (compatible; page-reader/1.0)"
     #: 網址裡有群友名字或識別碼時（`member_names.url_names_member`）：record＝照讀、記一行 log（先看一陣子會擋掉哪些網址）；
     #: block＝不讀。和 /askai 查詢字的 `AskAIWebSettings.name_check` 分開：網址和查詢字誤中的樣子不同，各自決定
     webpage_name_check: Literal["record", "block"] = "record"
