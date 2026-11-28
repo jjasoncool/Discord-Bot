@@ -28,6 +28,12 @@
     連結照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
     名字、照抄群友訊息、別名撞到別的詞
   - 升級規則：公開名詞要兩個不同網站的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
+  - 晚上那輪：開關關著、清單沒設完全不碰資料庫；總開關是群主關的不寫紀錄；金鑰不齊記一輪失敗並私訊；送出前每則重讀原文
+    （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
+    樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
+    手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分、不到門檻就停並私訊；一批沒答好不標
+    查過、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚、備份
+    最近成功過；品質階梯照每個詞分到的錢依序打開
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -877,6 +883,398 @@ class VerifyTests(unittest.TestCase):
         self.assertTrue(judge("both", [web("a.example"), web("b.example")], [msg(1), msg(2)]))
         self.assertFalse(judge("public", [web("a.example"), web("b.example")], mismatch=True))
         self.assertFalse(judge("public", [web("a.example"), web("b.example")], problems=["解釋有群友的名字"]))
+
+
+
+class _NightStore:
+    """記下呼叫的夜間資料庫：候選、草稿、到期重查照設定回，寫的方法只記下來。"""
+
+    WRITES = ("upsert_term", "add_alias", "write_sense", "confirm_draft", "set_sense_status", "add_evidence", "add_event",
+              "upsert_entity", "add_event_sources", "refresh_heat")
+
+    def __init__(self, *, candidates=(), drafts=(), due=(), dry_runs=5, manual=()):
+        self.calls = []
+        self.candidates, self.drafts, self.due, self.dry_runs = list(candidates), list(drafts), list(due), dry_runs
+        self.manual = set(manual)
+        self.finished = {}
+        self.progress = []
+        self.marked = []
+
+    def __getattr__(self, name):
+        def record(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+            return {"upsert_term": 50, "write_sense": 60, "confirm_draft": True, "set_sense_status": True,
+                    "refresh_heat": (1, 0), "add_event": 70, "upsert_entity": 80}.get(name)
+        return record
+
+    def names(self):
+        return [name for name, _a, _k in self.calls]
+
+    def count_runs(self, kind, *, mode, status="done"):
+        return self.dry_runs
+
+    def start_run(self, kind, *, mode):
+        self.calls.append(("start_run", (kind,), {"mode": mode}))
+        return 9
+
+    def candidate_keys(self, **kwargs):
+        self.calls.append(("candidate_keys", (), kwargs))
+        return list(self.candidates)
+
+    def pending_drafts(self, *, limit):
+        return list(self.drafts)
+
+    def senses_due(self, *args, **kwargs):
+        self.calls.append(("senses_due", args, kwargs))
+        return list(self.due)
+
+    def samples_for(self, keys, *, limit):
+        return {}
+
+    def mark_checked(self, keys, run_id, *, up_to_id):
+        self.marked.append((tuple(keys), up_to_id))
+
+    def progress_run(self, run_id, **fields):
+        self.progress.append(fields)
+
+    def finish_run(self, run_id, **fields):
+        self.finished = fields
+
+    def events_between(self, start, end):
+        return []
+
+    def runs_since(self, since, **kwargs):
+        return []
+
+    def find_term(self, text):
+        if text in self.manual:
+            from llm.storage.knowledge_store import Term
+            return Term(5, text, "public", False, "manual")
+        return None
+
+
+class _Jobs:
+    def __init__(self):
+        self.rows = {}
+        self.updates = []
+
+    def add(self, job):
+        self.rows[job.job_id] = job
+
+    def update(self, job_id, expect=None, **fields):
+        self.updates.append((job_id, expect, fields))
+        return True
+
+
+class _Runner:
+    def __init__(self, *results):
+        self.results = list(results)
+        self.specs = []
+        self.cleaned = []
+
+    async def run(self, spec, on_started=None):
+        self.specs.append(spec)
+        if on_started:
+            await on_started("run-1")
+        result = self.results.pop(0) if self.results else None
+        if isinstance(result, Exception):
+            raise result
+        result.job_id = spec.job_id
+        return result
+
+    async def cleanup(self, job_id, run_id=None, profile=None):
+        self.cleaned.append((job_id, run_id))
+
+
+class _Session:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+GUILD_ID, OWNER = 1, 999
+PAGE = ("何意味是網路用語，意思是「這是什麼意思」，常見於社群平台的留言區，用來表示看不懂對方在說什麼。" * 2)
+
+
+def _sample(sid, mid, *, origin="asked", channel=10, thread=None, guild=GUILD_ID, author=7, quote="", query="", results=()):
+    from llm.storage.knowledge_store import CandidateSample
+    return CandidateSample(id=sid, term="何意味", origin=origin, seen_on=TODAY, guild_id=guild, channel_id=channel,
+                           thread_id=thread, message_id=mid, author_id=author, quote=quote, query=query, results=results)
+
+
+def _candidate(key="何意味", samples=(), last_id=20):
+    from llm.storage.knowledge_store import Candidate
+    return Candidate(term_key=key, spellings=(key,), origins=("asked",), people=3, times=5, first_seen=TODAY,
+                     last_seen=TODAY, last_id=last_id, samples=tuple(samples))
+
+
+def _result(output="", *, status="completed", failure=None, error=None, spent=0.3):
+    from services.hermes_jobs import JobResult
+    return JobResult(job_id="", status=status, output=output, spent_usd=spent, failure=failure, error=error)
+
+
+def _answer(*items):
+    return json.dumps({"items": list(items)}, ensure_ascii=False)
+
+
+GOOD_ITEM = {"ref": "c1", "decision": "write", "kind": "public", "category": "meme", "meaning": "網路用語，表示看不懂。",
+             "web_evidence": [{"url": "https://a.example/1", "quote": "何意味是網路用語，意思是"},
+                              {"url": "https://b.example/2", "quote": "常見於社群平台的留言區"}]}
+
+
+class EveningTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from llm.storage.knowledge_store import KnowledgeStore  # noqa: F401
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        self.settings = KnowledgeJobSettings()
+        channels = {10: SimpleNamespace(type="text", parent_id=None, category_id=None),
+                    11: SimpleNamespace(type="text", parent_id=None, category_id=None)}
+        guild = SimpleNamespace(id=GUILD_ID, owner_id=OWNER, get_channel_or_thread=channels.get, get_channel=channels.get)
+        other = SimpleNamespace(id=2, owner_id=5, get_channel_or_thread=channels.get, get_channel=channels.get)
+        self.bot = SimpleNamespace(guilds=[other, guild])
+        self.rows = {"101": {"guild_id": "1", "content": "何意味 <@555> 這是改過的內容", "author_id": "7", "is_deleted": False},
+                     "102": {"guild_id": "1", "content": "笑死何意味啦這梗也太好笑", "author_id": "8", "is_deleted": False},
+                     "103": {"guild_id": "1", "content": "何意味被刪掉的", "author_id": "9", "is_deleted": True},
+                     "104": {"guild_id": "1", "content": "何意味在排除的頻道", "author_id": "9", "is_deleted": False}}
+        self.samples = [_sample(1, 101), _sample(2, 102, origin="lookup", author=8, query="何意味 是什麼意思",
+                                                   results=({"title": "何意味", "url": "https://x.example", "snippet": "摘要"},)),
+                        _sample(3, 103), _sample(4, 104, channel=11), _sample(5, 105, channel=10, thread=12),
+                        _sample(6, 106, guild=2)]
+        self.alerts = []
+        self.spendable = [1.6]
+        patches = [
+            mock.patch.object(ak, "collecting", return_value={11}),
+            mock.patch.object(ak, "_not_ready", return_value=None),
+            mock.patch.object(ak, "_budget_today", side_effect=self._budget),
+            mock.patch.object(ak, "_job_usage", mock.AsyncMock(return_value=None)),
+            mock.patch.object(ak, "_messages_by_id", side_effect=lambda ids: {i: r for i, r in self.rows.items() if i in ids}),
+            mock.patch.object(ak, "_earliest_mention", return_value={}),
+            mock.patch.object(ak, "_member_parts", return_value=["糯糯"]),
+            mock.patch.object(ak, "fetch_page", side_effect=self._page),
+            mock.patch("utils.discord_members.bot_owner_id", return_value=OWNER),
+            mock.patch.object(ak.owner_alerts, "emit", side_effect=lambda *a, **k: self.alerts.append(a) or True),
+            mock.patch.object(ak.owner_alerts, "inform"),
+            mock.patch.object(ak.owner_alerts, "resolve"),
+            mock.patch.object(ak.owner_alerts, "active", return_value=[]),
+            mock.patch.object(ak, "invalidate"),
+            mock.patch.object(ak.switches, "current", side_effect=lambda: SimpleNamespace(knowledge_mode=self.mode)),
+        ]
+        self.mode = "dry_run"
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        ak._OUTCOMES.clear()
+
+    async def _budget(self):
+        value = self.spendable.pop(0) if len(self.spendable) > 1 else self.spendable[0]
+        return SimpleNamespace(nightly_usd=value)
+
+    async def _page(self, session, url, **kwargs):
+        if "a.example" in url or "b.example" in url:
+            return ak.Page(ak._squash(PAGE), "", url)
+        return ak.Page("", "抓不到（gone：HTTP 404）", url)
+
+    def deps(self, store, runner, *, backup=True):
+        return ak.NightDeps(store=store, jobs=_Jobs(), runner=runner, settings=self.settings, now=lambda: NOW,
+                            backup_ok=lambda: backup, session_factory=_Session)
+
+    async def run_evening(self, store, runner, **kw):
+        deps = self.deps(store, runner, **kw)
+        outcome = await ak.run_evening(self.bot, deps=deps, deadline=NOW + timedelta(hours=1))
+        return outcome, deps
+
+    async def test_switched_off_or_no_exclusion_list_never_touches_the_store(self):
+        store = mock.MagicMock()
+        with mock.patch.object(ak, "collecting", return_value=None):
+            outcome = await ak.run_evening(self.bot, deps=self.deps(store, _Runner()), deadline=NOW)
+        self.assertEqual("skipped", outcome.status)
+        self.assertEqual([], store.mock_calls)
+
+    async def test_claude_switched_off_by_the_owner_writes_no_run(self):
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        with mock.patch.object(ak, "_not_ready", return_value="claude_off"):
+            outcome, _ = await self.run_evening(store, _Runner())
+        self.assertEqual("skipped", outcome.status)
+        self.assertNotIn("start_run", store.names())
+
+    async def test_missing_keys_fail_the_run_and_tell_the_owner(self):
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        with mock.patch.object(ak, "_not_ready", return_value="no_nightly_key"):
+            outcome, _ = await self.run_evening(store, _Runner())
+        self.assertEqual(("failed", "no_nightly_key"), (outcome.status, outcome.failure))
+        self.assertEqual("failed", store.finished["status"])
+        self.assertEqual("no_nightly_key", store.finished["detail"]["failure"])
+        self.assertEqual([("knowledge", "evening")], [a[:2] for a in self.alerts])
+        self.assertEqual("failed", ak.last_outcomes()["evening"].status, "面板不用按重測就看得到")
+
+    async def test_only_readable_live_messages_go_out_and_without_discord_ids(self):
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        runner = _Runner(_result(_answer({"ref": "c1", "decision": "skip", "skip_reason": "查不到"})))
+        await self.run_evening(store, runner)
+        (spec,) = runner.specs
+        text = spec.input
+        self.assertIn("這是改過的內容", text, "改過的用現在的內容")
+        self.assertNotIn("被刪掉的", text)
+        self.assertNotIn("排除的頻道", text)
+        self.assertNotIn("555", text, "提及的 id 拿掉")
+        for raw_id in ("101", "102", "999", str(GUILD_ID * 1000)):
+            self.assertNotIn(f"={raw_id}", text)
+        self.assertNotIn("author", text)
+        self.assertIn('<lookup query="何意味 是什麼意思">', text)
+        self.assertIn("標籤裡的群友訊息", text)
+        drops = store.finished["detail"]["drops"]
+        self.assertEqual({"deleted": 1, "excluded": 1, "missing_channel": 1, "other_guild": 1}, drops)
+        self.assertEqual(spec.instructions, ak.NIGHT_JOB_PATH.read_text(encoding="utf-8").strip(),
+                         "工作說明是說明檔；工作包只在 input")
+        self.assertEqual(("nightly", "knowledge_evening", spec.job_id), (spec.charge.workspace, spec.charge.feature,
+                                                                         spec.charge.ref))
+        self.assertEqual([(("何意味",), 20)], store.marked, "skip 的也算查過")
+
+    async def test_candidates_whose_samples_all_drop_are_not_sent_or_marked(self):
+        gone = _candidate(key="消失詞", samples=[_sample(7, 103)], last_id=30)
+        store = _NightStore(candidates=[gone])
+        runner = _Runner()
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual([], runner.specs)
+        self.assertEqual([], store.marked)
+        self.assertEqual("done", outcome.status)
+        self.assertEqual(1, store.finished["detail"]["emptied"])
+
+    async def test_dry_run_writes_nothing_but_records_what_would_be_promoted(self):
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        runner = _Runner(_result(_answer(GOOD_ITEM)))
+        outcome, deps = await self.run_evening(store, runner)
+        self.assertEqual("done", outcome.status)
+        self.assertEqual([], [n for n in store.names() if n in _NightStore.WRITES])
+        (item,) = store.finished["detail"]["items"]
+        self.assertTrue(item["promote"], item["reasons"])
+        self.assertEqual("網路用語，表示看不懂。", item["meaning"])
+        ak.invalidate.assert_not_called()
+        (job_id, expect, fields) = deps.jobs.updates[-1]
+        self.assertEqual(("running", "done", None), (expect, fields["status"], fields["topic"]),
+                         "工作表那一列從跑中到做完、題目清掉")
+
+    async def test_write_mode_promotes_through_the_store_and_skips_hand_written_terms(self):
+        self.mode = "on"
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))))
+        (write,) = [c for c in store.calls if c[0] == "write_sense"]
+        sense, evidence = write[1]
+        self.assertTrue(write[2]["promote"])
+        self.assertEqual((50, "nightly"), (sense.term_id, sense.source))
+        self.assertEqual(2, sum(e.verified for e in evidence))
+        ak.invalidate.assert_called()
+        self.assertIn("refresh_heat", store.names())
+        manual = _NightStore(candidates=[_candidate(samples=self.samples)], manual={"何意味"})
+        await self.run_evening(manual, _Runner(_result(_answer(GOOD_ITEM))))
+        self.assertNotIn("write_sense", manual.names())
+        self.assertEqual("manual", manual.finished["detail"]["items"][0]["written"])
+
+    async def test_on_waits_for_three_dry_run_nights_and_a_live_backup(self):
+        self.mode = "on"
+        store = _NightStore(candidates=[_candidate(samples=self.samples)], dry_runs=2)
+        outcome, _ = await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))))
+        self.assertEqual("dry_run", outcome.mode)
+        self.assertNotIn("write_sense", store.names())
+        self.assertIn("2 晚", store.finished["detail"]["mode_note"])
+        store = _NightStore(candidates=[_candidate(samples=self.samples)], dry_runs=3)
+        outcome, _ = await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))), backup=False)
+        self.assertEqual("dry_run", outcome.mode)
+        self.assertIn(("knowledge", "backup"), [a[:2] for a in self.alerts])
+
+    async def test_drafts_are_confirmed_when_they_pass_and_retired_when_not(self):
+        from llm.storage.knowledge_store import Draft
+        self.mode = "on"
+        draft = Draft(sense_id=33, term_id=3, term="何意味", kind="public", meaning="本地寫的", group_usage="",
+                      category="meme", last_id=40)
+        store = _NightStore(drafts=[draft])
+        store.samples_for = lambda keys, limit: {"何意味": self.samples[:2]}
+        await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, ref="d1")))))
+        (confirm,) = [c for c in store.calls if c[0] == "confirm_draft"]
+        self.assertEqual((33, 3), (confirm[1][0], confirm[1][1].term_id))
+        self.assertEqual([(("何意味",), 40)], store.marked)
+        store = _NightStore(drafts=[draft])
+        await self.run_evening(store, _Runner(_result(_answer({"ref": "d1", "decision": "skip", "skip_reason": "錯的"}))))
+        self.assertIn(("set_sense_status", (33, "retired"), {"actor": "nightly"}), store.calls)
+
+    async def test_money_comes_from_the_ledger_and_each_batch_gets_its_share(self):
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(10)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        store = _NightStore(candidates=many)
+        self.spendable = [2.0, 1.4, 0.5]          # 開頭、第一批前、第二批前（第一批之後用量帳上剩的）
+        runner = _Runner(_result(_answer()), _result(_answer()))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual(1, len(runner.specs), "第二批的錢不到門檻就停")
+        first = runner.specs[0]
+        self.assertAlmostEqual((1.4 - self.settings.morning_usd) * 8 / 10, first.budget_usd, places=3,
+                               msg="照用量帳現在剩的（先替早上留一份）照詞數分")
+        self.assertEqual("money", outcome.failure)
+        self.assertEqual(2, outcome.left_over)
+        self.assertIn(("knowledge", "budget"), [a[:2] for a in self.alerts])
+
+    async def test_a_failed_batch_is_not_marked_and_quota_stops_the_run(self):
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(10)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        store = _NightStore(candidates=many)
+        self.spendable = [5.0]
+        runner = _Runner(_result("", status="failed", failure=("claude_quota", "nightly")), _result(_answer()))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual(1, len(runner.specs), "額度滿了整輪停")
+        self.assertEqual([], store.marked)
+        self.assertEqual(("failed", "quota"), (outcome.status, outcome.failure))
+        self.assertIn(("knowledge", "evening"), [a[:2] for a in self.alerts])
+
+    async def test_a_completed_job_with_a_relay_failure_is_still_checked_but_counts_as_failed(self):
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        runner = _Runner(_result(_answer(GOOD_ITEM), failure=("claude_unavailable", "job_budget")))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual(1, len(store.finished["detail"]["items"]), "交回來的照樣核對")
+        self.assertEqual("job_budget", store.finished["detail"]["batches"][0]["failure"])
+        self.assertEqual("failed", outcome.status, "唯一的一批失敗：這一輪記失敗")
+        self.assertEqual([(("何意味",), 20)], store.marked, "核對過的照樣標查過")
+
+    async def test_the_quality_ladder_opens_in_order(self):
+        s = self.settings
+        low = ak.quality_for(0.01, s)
+        self.assertEqual((0, False, s.searches_per_term, s.model), (low.level, low.read_pages, low.searches, low.model))
+        mid = ak.quality_for(s.ladder_effort_usd, s)
+        self.assertEqual((4, True, s.rich_samples_per_term, s.rich_reasoning_effort, s.max_terms_per_night),
+                         (mid.level, mid.read_pages, mid.samples, mid.effort, mid.max_terms))
+        top = ak.quality_for(10, s)
+        self.assertEqual((7, s.larger_model, s.rich_candidate_days, True), (top.level, top.model, top.candidate_days,
+                                                                             top.recheck_due))
+        thresholds = [s.ladder_read_page_usd, s.ladder_more_searches_usd, s.ladder_more_messages_usd, s.ladder_effort_usd,
+                      s.ladder_more_terms_usd, s.ladder_more_candidates_usd, s.ladder_larger_model_usd]
+        self.assertEqual(sorted(thresholds), thresholds, "門檻由便宜到貴")
+        from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, load_llm_runtime_config
+        priced = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
+        self.assertTrue({s.model, s.larger_model} <= set(priced), "夜間用的模型要在價目表上")
+
+    def test_failure_kinds(self):
+        self.assertEqual("hermes_busy", ak.failure_kind(_result(status="start_failed", error="Hermes 回 429（busy）")))
+        self.assertEqual("hermes_down", ak.failure_kind(_result(status="start_failed", error="ClientConnectorError")))
+        self.assertEqual("hermes_down", ak.failure_kind(_result(status="lost")))
+        self.assertEqual("claude_down", ak.failure_kind(_result("x", failure=("claude_unavailable", "connection"))))
+        self.assertEqual("quota", ak.failure_kind(_result("x", failure=("claude_unavailable", "org_limit"))))
+        self.assertEqual("quota", ak.failure_kind(_result("x", failure=("claude_quota", "nightly"))))
+        self.assertEqual("empty", ak.failure_kind(_result("  ")))
+        self.assertIsNone(ak.failure_kind(_result("{}")))
+        self.assertTrue({"claude_down", "hermes_down", "quota", "money"} == ak.LOCAL_TRIGGERS)
+
+    async def test_rich_nights_recheck_old_skips_and_due_senses(self):
+        self.mode = "on"
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        self.spendable = [10.0]
+        await self.run_evening(store, _Runner(_result(_answer())))
+        calls = [k for n, _a, k in store.calls if n == "candidate_keys"]
+        self.assertEqual(2, len(calls))
+        self.assertIsNotNone(calls[1]["recheck_before"])
+        self.assertIn("senses_due", store.names())
 
 
 if __name__ == "__main__":
