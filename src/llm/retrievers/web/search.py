@@ -15,9 +15,10 @@
 - 同一個查詢（同字串、同路由）`settings.cache_seconds` 內直接回上次的結果；出錯、0 筆、有引擎沒回應的不記。
 
 例外與決策：
-- 新聞（`_search_news`）兩路同時送：新聞引擎有日期、不限時間（限一週會把最準的新聞引擎整個擋掉）；一般引擎限最近
-  `news_recent_time_range`，補新聞引擎漏掉的題目或逾時的那幾次，日期從摘要開頭讀（`searxng.snippet_date`）。兩路合起來
-  照日期新到舊排、沒日期的接在後面。送 engines 不送 categories：同送時 SearXNG 取聯集，會把停用的引擎一起叫來陪跑。
+- 新聞（`_search_news`）兩路同時送：新聞引擎有日期、一律不帶時間範圍（它不支援，帶了 SearXNG 直接跳過它、也不算
+  沒回應，最準的新聞整個不見）；呼叫端指定了時間範圍時，抓回來再照日期濾掉早於那段時間的（沒日期的留著、排在後面）。
+  一般引擎限最近 `news_recent_time_range`（呼叫端指定了就用它），補新聞引擎漏掉的題目或逾時的那幾次，日期從摘要開頭讀
+  （`searxng.snippet_date`）。兩路合起來照日期新到舊排、沒日期的接在後面。送 engines 不送 categories：同送時 SearXNG 取聯集，會把停用的引擎一起叫來陪跑。
 """
 
 from __future__ import annotations
@@ -25,7 +26,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime, timedelta
 from typing import Any
+
+from sys_settings.time_settings import APP_TZ
 
 from .searxng import WebResult, WebRetrievalOutcome, fetch_web_results, merge_results, service_broken, worth_retry
 
@@ -104,24 +108,38 @@ def _newest_first(results: list[WebResult]) -> list[WebResult]:
     return sorted(dated, key=lambda r: r.published_date or "", reverse=True) + undated
 
 
+#: 時間範圍 → 往回幾天（新聞引擎不支援時間範圍，抓回來照這個濾）
+_RANGE_DAYS = {"day": 1, "week": 7, "month": 31, "year": 366}
+
+
+def _within(results: list[WebResult], time_range: str | None, now: datetime) -> list[WebResult]:
+    """濾掉日期早於這段時間的；沒日期的、不認得的時間範圍照留。"""
+    days = _RANGE_DAYS.get(time_range or "")
+    if days is None:
+        return results
+    cutoff = (now - timedelta(days=days)).date().isoformat()
+    return [r for r in results if not r.published_date or r.published_date[:10] >= cutoff]
+
+
 async def _search_news(query: str, *, settings: Any, time_range: str | None, language: str | None,
                        log: logging.Logger) -> WebRetrievalOutcome:
     """新聞：新聞引擎與限最近一段時間的一般引擎同時查，合起來照日期新到舊排、沒日期的接在後面（理由見模組說明）。
-    呼叫端指定了時間範圍時兩路都用它。"""
+    呼叫端指定了時間範圍時：一般引擎照它查；新聞引擎不帶（它不支援，帶了會被跳過），抓回來再濾掉早於那段時間的。"""
     # 兩路都多抓幾倍再排：SearXNG 回的是相關度順序，只抓 top_k 再排，排在後面的新聞永遠進不來
     news = fetch_web_results(query, settings=settings, engines=settings.news_engines, categories=None,
-                             limit=settings.top_k * 4, time_range=time_range, language=language, logger_override=log)
+                             limit=settings.top_k * 4, time_range=None, language=language, logger_override=log)
+    now = datetime.now(APP_TZ)
     if not settings.news_recent_engines:
         dated = await news
-        return WebRetrievalOutcome(results=_newest_first(dated.results)[: settings.top_k], meta=dated.meta,
-                                   answers=dated.answers)
+        return WebRetrievalOutcome(results=_newest_first(_within(dated.results, time_range, now))[: settings.top_k],
+                                   meta=dated.meta, answers=dated.answers)
     recent_range = time_range or settings.news_recent_time_range
     dated, recent = await asyncio.gather(
         news,
         fetch_web_results(query, settings=settings, engines=settings.news_recent_engines, categories=None,
                           limit=settings.top_k * 4, time_range=recent_range, language=language, logger_override=log),
     )
-    results = _newest_first(merge_results(dated.results, recent.results))[: settings.top_k]
+    results = _newest_first(merge_results(_within(dated.results, time_range, now), recent.results))[: settings.top_k]
     both_failed = bool(dated.meta.get("error") and recent.meta.get("error"))
     meta = {
         **dated.meta,

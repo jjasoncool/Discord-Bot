@@ -3,7 +3,8 @@
 守的底線：
   - 新聞路由改送引擎、不送 categories（同送時 SearXNG 取聯集，會把停用的引擎叫來陪跑）；新聞引擎不限時間、一般引擎
     （Yahoo）限最近一個月，兩路同時送；合起來照日期新到舊排（一般引擎讀得出日期的一起排），沒日期的排在後面；
-    只有一邊出錯不算整次失敗；不再問 bing news
+    只有一邊出錯不算整次失敗；不再問 bing news；呼叫端指定時間範圍時新聞引擎照樣不帶（它不支援、帶了會被跳過），
+    抓回來濾掉早於那段時間的，一般引擎照指定的查
   - 窄路由（限類別或限時間，任一個就算）結果太少：換通用引擎、不限類別與時間再查一次，合併去重、窄路由的排前面、不超過 top_k；
     經過記在 meta.fallback
   - 去重看的是同一頁（`url_key`）：http／https、www.、結尾斜線、追蹤參數不同的只留一筆，新聞兩路與補查都是
@@ -80,6 +81,20 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((SETTINGS.news_recent_engines, SETTINGS.news_recent_time_range), ("yahoo", "month"))
         self.assertNotIn("bing news", SETTINGS.news_engines + "," + SETTINGS.news_recent_engines,
                          "bing news 不給日期、常解析失敗")
+
+    async def test_a_time_range_never_reaches_the_news_engine_but_still_filters_its_results(self):
+        from datetime import datetime, timedelta
+        from sys_settings.time_settings import APP_TZ
+        today = datetime.now(APP_TZ).date()
+        fresh, old = today.isoformat(), (today - timedelta(days=3)).isoformat()
+        self.replies = [outcome([hit(1, date=fresh), hit(2, date=old), hit(3)]), outcome([hit(4, "y")]), outcome([])]
+
+        result = await search_web("新顯卡", settings=SETTINGS, categories="news", time_range="day")
+
+        news, recent = self.calls[:2]
+        self.assertIsNone(news["time_range"], "新聞引擎不支援時間範圍：帶了 SearXNG 會整個跳過它")
+        self.assertEqual("day", recent["time_range"], "一般引擎照指定的查")
+        self.assertEqual(["a1", "a3", "y4"], [r.title for r in result.results], "三天前的濾掉，沒日期的留著排後面")
 
     async def test_news_asks_both_sides_at_once(self):
         started = []
