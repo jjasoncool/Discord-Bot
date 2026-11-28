@@ -691,6 +691,20 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict(os.environ, {"OWNER_ID": "0"}):
             self.assertTrue(discord_members.guild_allowed(shell), "沒設群主時一律算可以")
 
+    def test_a_real_loading_shell_and_a_disconnected_main_server(self):
+        # 真的 discord.Guild：剛連上只有 id 的空殼算不行；主伺服器斷線（GUILD_DELETE 之後 unavailable、擁有者還在）照樣算可以
+        state = mock.MagicMock()
+        shell = discord.Guild(data={"id": "900", "unavailable": True}, state=state)
+        offline = discord.Guild(data={"id": "1", "unavailable": True, "owner_id": str(OWNER)}, state=state)
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            self.assertFalse(discord_members.guild_allowed(shell))
+            self.assertTrue(discord_members.guild_allowed(offline))
+            self.assertTrue(discord_members.guild_loading(shell))
+            self.assertFalse(discord_members.guild_loading(offline), "斷線的主伺服器帶著擁有者：不是空殼")
+            self.assertEqual([offline], discord_members.served_guilds(SimpleNamespace(guilds=[shell, offline])))
+            asking = SimpleNamespace(guild_id=1, guild=None, client=SimpleNamespace(get_guild={1: offline}.get))
+            self.assertIsNone(discord_members.interaction_refusal(asking), "斷線的主伺服器互動不擋")
+
     def test_the_dm_reason_says_wait_while_the_only_server_is_loading(self):
         shell = SimpleNamespace(id=1, owner_id=None, unavailable=True)
         with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
