@@ -543,11 +543,38 @@ class LedgerTests(unittest.TestCase):
         late = self.ledger.reserve(self.a, 8.5)
         self.clock[0] = datetime(2026, 12, 1, 0, 5, tzinfo=APP_TZ)
         settled = self.ledger.settle(late, [cu.UsagePart("m-a", output_tokens=850_000)])
-        self.assertEqual([(0.8, True)], [(n.ratio, n.relaxed) for n in settled.notices if n.scope == "user:111"])
+        self.assertEqual([], [n for n in settled.notices if n.scope == "user:111"],
+                         "那一期已經結束：放寬的提醒講的是過去的「今天」，不發")
         self.clock[0] = datetime(2026, 12, 5, 12, tzinfo=APP_TZ)
         fresh = self.ledger.settle(self.ledger.reserve(self.a, 0.85), [cu.UsagePart("m-a", output_tokens=85_000)])
         self.assertEqual([(0.8, False)], [(n.ratio, n.relaxed) for n in fresh.notices if n.scope == "user:111"],
                          "新一期照樣發 80%")
+
+    def test_moving_the_billing_day_keeps_the_new_periods_notices(self):
+        # 放寬中每天記的提醒跟每期一次的鍵分開：把結算日改到記過的那天，新一期照樣發 80%
+        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=0, person_usd=1.0, relax_last_days=7)
+        self.clock[0] = datetime(2026, 11, 25, 23, 50, tzinfo=APP_TZ)
+        late = self.ledger.reserve(self.a, 8.5)
+        self.clock[0] = datetime(2026, 11, 26, 0, 5, tzinfo=APP_TZ)
+        daily = self.ledger.settle(late, [cu.UsagePart("m-a", output_tokens=850_000)])
+        self.assertEqual([(0.8, True)], [(n.ratio, n.relaxed) for n in daily.notices if n.scope == "user:111"],
+                         "放寬中，記在 11/26 那天")
+        self.clock[0] = datetime(2026, 11, 26, 12, tzinfo=APP_TZ)
+        with mock.patch.object(cu, "billing_day", lambda: 26):           # 結算日改成 26 號：新一期從 11/26 起
+            fresh = self.ledger.settle(self.ledger.reserve(self.a, 0.85), [cu.UsagePart("m-a", output_tokens=85_000)])
+        self.assertEqual([(0.8, False)], [(n.ratio, n.relaxed) for n in fresh.notices if n.scope == "user:111"],
+                         "新一期照樣發 80%")
+
+    def test_on_the_last_day_a_used_up_cap_says_a_new_period_starts_tomorrow(self):
+        # 這期最後一天放寬的上限用完：明天已經是新的一期、上限回到原本的，不是照這期剩下的錢重算
+        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=0, person_usd=1.0, relax_last_days=7)
+        self.clock[0] = datetime(2026, 11, 30, 12, tzinfo=APP_TZ)
+        self.assertTrue(self.ledger.budget_today().last_day)
+        settled = self.ledger.settle(self.ledger.reserve(self.a, 9.5), [cu.UsagePart("m-a", output_tokens=1_000_000)])
+        [full] = [n for n in settled.notices if n.scope == "user:111" and n.ratio == 1.0]
+        self.assertEqual("你今天的乾爹額度用完了（$10.00／$10），明天開始新的一期，上限回到 $1。", cu.notice_line(full))
+        self.clock[0] = datetime(2026, 11, 29, 12, tzinfo=APP_TZ)
+        self.assertFalse(self.ledger.budget_today().last_day)
 
     def test_a_cap_the_last_days_do_not_raise_is_still_this_periods(self):
         # 最後幾天算出來的不比原本的多（乾爹多、錢少）：上限沒放寬，擋下講「這期的」，明天也還是用不了

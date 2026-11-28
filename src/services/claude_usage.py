@@ -20,7 +20,9 @@
   （那兩種功能，或夜間工作區裡 ref 是 Hermes 工作編號的，例如夜間工作叫的網搜備援）。
 - `billing_period(now, billing_day)`：這一期的起點（結算日 00:00，本機時區）與下一期的起點。
 - `BudgetToday`：今天的額度：這期總額與已用、還能用幾天、替乾爹留的錢、夜間工作今天還能花多少、每位乾爹的上限、
-  網搜備援白天與夜間今天各幾次。
+  網搜備援白天與夜間今天各幾次、是不是放寬中、是不是這期最後一天。
+- `relaxed_next(last_day, base_usd)`：放寬期間給乾爹看的「之後怎樣」那半句（明天照這期剩下的錢重算；這期最後一天是
+  明天開始新的一期、上限回到原本的）：提醒、開串、額度、交辦研究都用這一句。
 - `WebSearches(day, night)`：今天的 Claude 網搜次數，白天（夜間工作以外全部）與夜間工作分開數。
 - `ClaudeLedger`：
   - `reserve(charge, estimate)` → `Reservation`：預扣；哪個上限不夠就丟 `QuotaExceeded`（哪一個、上限、已用多少）。
@@ -66,7 +68,9 @@
   認不出是哪件的 Hermes 呼叫）只查總額。
 - 提醒門檻（`notice_ratios`）看這期總額與每位乾爹的上限；夜間今天能花多少每天都變，不提醒。每期每個門檻一次；放寬的
   那幾天每人的上限每天重算，個人的門檻改成每天各一次、用完講「今天的」（預扣擋下時範圍是 `user_today`），放寬前就用到
-  原本上限的人，放寬後第一次用到時多一則 `raised`（這期一次）。給乾爹看的提醒只給本人：/askai 高階的回答是公開的，
+  原本上限的人，放寬後第一次用到時多一則 `raised`（這期一次）。每天記的鍵在範圍後面加 `_DAILY_SUFFIX`，跟每期一次的
+  鍵分開：改了結算日、或放寬的天數不比一期短時，「那天」可能正好是某一期的起點，同一欄的鍵會撞掉那一期的門檻。
+  這期結束後才結算的那一筆（上一期最後一天預扣、過了 00:00 才結算）不發個人的放寬提醒：講的是已經過去的「今天」。給乾爹看的提醒只給本人：/askai 高階的回答是公開的，
   呼叫端要另外用只有本人看得到的訊息送。
 - 網搜備援每天的次數：白天與夜間工作各一份，基本次數 `web_day_limit`、`web_night_limit`；今天這份錢（這期還沒用的扣掉
   替乾爹留的、平分到還能用的天數）夠付幾輪「基本次數 × 一次大約的花費」就放寬幾倍，最多三倍、不會比基本次數少。
@@ -146,6 +150,8 @@ _USAGE = qualified(CLOUD_LLM, "claude_usage")
 _NOTICES = qualified(CLOUD_LLM, "claude_quota_notices")
 #: 提醒表裡「放寬後說過一次現在的上限」記的層級（門檻是 0～1 之間的幾成，0 不會撞到）
 _RAISED_LEVEL = 0.0
+#: 放寬期間每天各記一次的提醒，範圍加這個後綴（`user:<id>@day`）：跟每期一次的鍵（期初那天＋範圍）分開
+_DAILY_SUFFIX = "@day"
 #: 預扣與結算排隊用的 advisory lock 鍵（不帶分區：表搬家也不變）。兩個工作區共用一把：總額是同一個池，各拿各的鎖時
 #: 乾爹與夜間同時預扣會兩邊都看到「還夠」
 _LOCK_KEY = "claude_usage"
@@ -332,7 +338,7 @@ class Reservation:
 @dataclass(frozen=True)
 class Notice:
     """新跨過的提醒門檻：哪個對象（`user:<id>`、`pool`＝這期總額）、幾成、已用多少、上限多少。`relaxed`：這期最後幾天
-    放寬後的每人上限（每天重算，門檻每天各算一次）。`kind`：`level`＝跨過門檻；`raised`＝放寬前就用到原本上限的乾爹，
+    放寬後的每人上限（每天重算，門檻每天各算一次）；`last_day`：這期最後一天（明天開始新的一期，上限回到 `base_usd`）。`kind`：`level`＝跨過門檻；`raised`＝放寬前就用到原本上限的乾爹，
     放寬後第一次用到（告訴他現在的上限，`ratio` 是 0）。"""
 
     scope: str
@@ -341,6 +347,8 @@ class Notice:
     limit: float
     relaxed: bool = False
     kind: str = "level"
+    last_day: bool = False
+    base_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -364,7 +372,8 @@ class BudgetToday:
     `total_usd`：這期總額；`spent_usd`：這期到現在全部已用；`days_left`：這期還能用幾天（含今天，最後一天不算）；
     `sponsor_reserve_usd`：替乾爹留的錢；`nightly_usd`：夜間工作今天還能花多少（已經扣掉今天花的，也不超過這期還沒用的）；
     `person_usd`：每位乾爹這期的上限（最後幾天放寬後的）；`web_day_limit`、`web_night_limit`：今天 Claude 網搜備援
-    白天、夜間工作各最多幾次；`relaxed`：每人上限放寬中（在最後幾天、而且算出來比原本的多）。"""
+    白天、夜間工作各最多幾次；`relaxed`：每人上限放寬中（在最後幾天、而且算出來比原本的多）；`last_day`：這期最後一天；
+    `base_person_usd`：設定的每人上限（放寬前、下一期回到的那個數）。"""
 
     total_usd: float
     spent_usd: float
@@ -376,6 +385,9 @@ class BudgetToday:
     web_night_limit: int
     #: 這期最後幾天、每人上限真的放寬了（上限每天照帳重算；算出來不比原本的多時不算）
     relaxed: bool = False
+    #: 今天是這期最後一天：放寬中的上限用完時，明天是新的一期、上限回到 `base_person_usd`，不是照這期剩下的錢重算
+    last_day: bool = False
+    base_person_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -566,7 +578,8 @@ def _plan(books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetTod
                         sponsor_reserve_usd=round(reserve, 6),
                         nightly_usd=round(max(0.0, nightly_left), 6), person_usd=round(person, 6),
                         web_day_limit=_web_limit(budget.web_day_limit, daily),
-                        web_night_limit=_web_limit(budget.web_night_limit, daily), relaxed=relaxed)
+                        web_night_limit=_web_limit(budget.web_night_limit, daily), relaxed=relaxed,
+                        last_day=to_end <= 1, base_person_usd=budget.person_usd)
     return today, daily
 
 
@@ -682,21 +695,25 @@ class ClaudeLedger(PgStore):
             for scope, used, limit in scopes:
                 self.last_used[scope] = (used, limit)
                 relaxed = today.relaxed and scope != "pool"
-                # 放寬期間每人的上限每天重算：門檻每天各算一次（記的日期換成今天），不然放寬前發過的那次會把之後的都擋掉。
-                # 日期夾在這一期裡：上一期最後一天預扣、過了 00:00 才結算時，今天正好是下一期的起點，會撞掉下一期整期的門檻
-                day = min(now.date(), end.date() - timedelta(days=1)) if relaxed else start.date()
+                if relaxed and now >= end:
+                    # 上一期最後一天預扣、過了 00:00 才結算：放寬的提醒講的是那一期的「今天」，已經過去了，不發
+                    continue
+                # 放寬期間每人的上限每天重算：門檻每天各算一次（鍵是今天、範圍加後綴），不然放寬前發過的那次會把之後的都擋掉；
+                # 後綴讓它跟每期一次的鍵分開，結算日怎麼改都不會撞
+                key = (now.date(), scope + _DAILY_SUFFIX) if relaxed else (start.date(), scope)
+                words = dict(relaxed=relaxed, last_day=today.last_day, base_usd=budget.person_usd) if relaxed else {}
                 for ratio in budget.notice_ratios:
                     if used < ratio * limit:
                         continue
-                    cur.execute(_SQL_NOTICE, (day, scope, ratio))
+                    cur.execute(_SQL_NOTICE, (*key, ratio))
                     if cur.fetchone() is not None:
-                        notices.append(Notice(scope=scope, ratio=ratio, used=used, limit=limit, relaxed=relaxed))
+                        notices.append(Notice(scope=scope, ratio=ratio, used=used, limit=limit, **words))
                 if relaxed and used - cost >= budget.person_usd and limit > budget.person_usd:
                     # 放寬前就用到原本上限的人收過「要等下次結算日」：放寬後第一次用到時說一次現在的上限（這期一次）
                     cur.execute(_SQL_NOTICE, (start.date(), scope, _RAISED_LEVEL))
                     if cur.fetchone() is not None:
-                        notices.append(Notice(scope=scope, ratio=_RAISED_LEVEL, used=used, limit=limit, relaxed=True,
-                                              kind="raised"))
+                        notices.append(Notice(scope=scope, ratio=_RAISED_LEVEL, used=used, limit=limit, kind="raised",
+                                              **words))
         return Settled(cost_usd=cost, notices=notices)
 
     @_db_errors
@@ -833,14 +850,26 @@ def personal_notices(notices: Iterable[Notice], user_id: Any) -> list[Notice]:
     return [notice for notice in notices if notice.scope == f"user:{user_id}"]
 
 
+def _usd(value: float) -> str:
+    return f"${value:.2f}".removesuffix(".00")
+
+
+def relaxed_next(last_day: bool, base_usd: float) -> str:
+    """放寬期間給乾爹看的「之後怎樣」那半句：平常是明天照這期剩下的錢重算上限；這期最後一天，明天已經是新的一期，
+    上限回到設定的 `base_usd`。提醒、開串、額度、交辦研究都用這一句，說法才一致。"""
+    if last_day:
+        return f"明天開始新的一期，上限回到 {_usd(base_usd)}。"
+    return "明天會照這期剩下的錢重算上限。"
+
+
 def notice_line(notice: Notice) -> str:
-    """給乾爹看的一句：個人額度用到幾成、用完了要等到什麼時候；這期最後幾天放寬時講「今天的」、明天重算。"""
-    used, limit = f"${notice.used:.2f}", f"${notice.limit:.2f}".removesuffix(".00")
+    """給乾爹看的一句：個人額度用到幾成、用完了要等到什麼時候；這期最後幾天放寬時講「今天的」（`relaxed_next`）。"""
+    used, limit = f"${notice.used:.2f}", _usd(notice.limit)
     if notice.kind == "raised":
         return f"這期最後幾天乾爹額度放寬了：現在上限 {limit}（已用 {used}），每天照這期剩下的錢重算。"
     if notice.ratio >= 1.0:
         if notice.relaxed:
-            return f"你今天的乾爹額度用完了（{used}／{limit}），明天會照這期剩下的錢重算上限。"
+            return f"你今天的乾爹額度用完了（{used}／{limit}），{relaxed_next(notice.last_day, notice.base_usd)}"
         return f"你這期的乾爹額度用完了（{used}／{limit}），下次結算日之後才能再用高階模型。"
     when = "今天" if notice.relaxed else "這期"
     return f"你{when}的乾爹額度已用到 {notice.ratio:.0%}（{used}／{limit}）。"
