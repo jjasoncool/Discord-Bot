@@ -67,7 +67,7 @@ from sys_settings.paths import LOGS_DIR
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
 from utils.background_tasks import spawn
-from utils.discord_members import bot_owner_id, home_guild, require_access
+from utils.discord_members import bot_owner_id, home_guild, require_access, served_guilds
 from utils.owner_alerts import RetestResult, Status
 from utils.discord_content import edit_screen, guarded_screen
 from utils.utils import ChannelConfig, safe_send_interaction_message
@@ -143,7 +143,8 @@ def _ago(seconds: float) -> str:
 
 
 def _only_guild(bot) -> Optional[discord.Guild]:
-    guilds = list(getattr(bot, "guilds", None) or [])
+    """bot 服務的唯一伺服器（`served_guilds`）：群主按「留著」的別人的伺服器不算，不然只要留著一個，主伺服器的權限就不檢查了。"""
+    guilds = served_guilds(bot)
     return guilds[0] if len(guilds) == 1 else None
 
 
