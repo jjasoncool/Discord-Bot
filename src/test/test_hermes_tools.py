@@ -260,12 +260,13 @@ class StartStopTests(unittest.IsolatedAsyncioTestCase):
         root = list(logging.getLogger().handlers)
         self.assertTrue(await tools.start())
         try:
+            # 端點跟測試在同一個 event loop 上起來：負載高時第一次連線可能逾時，跟連不上一樣再試，連線等久一點
             for _ in range(100):
                 try:
-                    async with httpx2.AsyncClient() as http:
+                    async with httpx2.AsyncClient(timeout=httpx2.Timeout(5.0, connect=15.0)) as http:
                         response = await http.post(f"http://127.0.0.1:{port}/mcp", json={})
                     break
-                except httpx2.ConnectError:
+                except (httpx2.ConnectError, httpx2.ConnectTimeout):
                     await asyncio.sleep(0.05)
             self.assertEqual(401, response.status_code, "沒帶金鑰")
             self.assertIs(sigint, signal.getsignal(signal.SIGINT), "SIGINT 留給 bot 的收尾")
