@@ -33,7 +33,7 @@
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
     手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分、不到門檻就停並私訊；一批沒答好不標
     查過、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚、備份
-    最近成功過；品質階梯照每個詞分到的錢依序打開
+    最近成功過；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
     不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
     沒有任何來源時不叫 Hermes
@@ -1271,6 +1271,27 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("empty", ak.failure_kind(_result("  ")))
         self.assertIsNone(ak.failure_kind(_result("{}")))
         self.assertTrue({"claude_down", "hermes_down", "quota", "money"} == ak.LOCAL_TRIGGERS)
+
+    async def test_due_senses_are_refreshed_only_when_they_pass_and_only_on_rich_nights(self):
+        from llm.storage.knowledge_store import DueSense
+        self.mode = "on"
+        due = DueSense(sense_id=44, term_id=4, term="何意味", kind="public", meaning="舊的解釋", group_usage="",
+                       category="meme")
+        store = _NightStore(due=[due])
+        self.spendable = [0.5]
+        await self.run_evening(store, _Runner())
+        self.assertNotIn("senses_due", store.names(), "錢不夠：不排到期重查")
+        store = _NightStore(due=[due])
+        self.spendable = [10.0]
+        runner = _Runner(_result(_answer(dict(GOOD_ITEM, ref="v1"))))
+        await self.run_evening(store, runner)
+        self.assertIn("<current>原意：舊的解釋", runner.specs[0].input)
+        self.assertIn(("set_sense_status", (44, "trusted"), {"actor": "nightly"}), store.calls)
+        self.assertEqual(2, len([c for c in store.calls if c[0] == "add_evidence"]), "通過的佐證接在原本那條")
+        store = _NightStore(due=[due])
+        await self.run_evening(store, _Runner(_result(_answer({"ref": "v1", "decision": "skip", "skip_reason": "不對了"}))))
+        self.assertNotIn("set_sense_status", store.names(), "沒過：狀態先不動")
+        self.assertEqual([], store.marked, "到期重查不是候選，不標")
 
     async def test_rich_nights_recheck_old_skips_and_due_senses(self):
         self.mode = "on"
