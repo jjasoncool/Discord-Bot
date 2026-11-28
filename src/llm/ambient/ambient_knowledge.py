@@ -54,7 +54,7 @@
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；`failure_kind(result)`；
   `last_outcomes()`（這個行程裡各種最近一輪）；`job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
-  常數 `FEATURE_EVENING`、`FEATURE_MORNING`、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
+  常數 `FEATURE_EVENING`、`FEATURE_MORNING`（用量帳定義的夜間功能代號，這裡沿用）、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
 - 排程：`schedule_loop(bot, backup_ok=)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
   `next_window_start`。
 
@@ -130,6 +130,7 @@ from llm.storage.knowledge_store import (
     Candidate, CandidateSample, Draft, DueSense, Event, Evidence, KnowledgeStore, KnowledgeStoreError, Published, Sense,
     Sighting,
 )
+from services.claude_usage import FEATURE_EVENING, FEATURE_MORNING
 from sys_settings import switches
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.time_settings import APP_TZ
@@ -777,9 +778,6 @@ def collect_slang(guild, member_names) -> int:
 NIGHT_JOB_PATH = PROMPTS_DIR / "knowledge_night_job.txt"
 MORNING_JOB_PATH = PROMPTS_DIR / "knowledge_morning_job.txt"
 LOCAL_DRAFT_PATH = PROMPTS_DIR / "knowledge_local_draft.txt"
-#: 用量帳上夜間工作的功能名（跟用量帳那邊、主控台的叫法同一組字）
-FEATURE_EVENING = "knowledge_evening"
-FEATURE_MORNING = "knowledge_morning"
 #: 晚上那件快到時間或預算時請它收尾的話（研究的那句是寫報告，這裡是照格式交出已查好的）。還沒查完的要寫 unchecked、
 #: 不能寫 skip：skip 是查過、決定不寫，會標成查過（沒有新的出現紀錄就不再上來）、本地草稿會退役
 NIGHT_WRAP_UP = ("快到時間或預算上限了：不要再查新的詞，把已經查好的照格式交出來；還沒查完的那幾個 decision 寫 unchecked"

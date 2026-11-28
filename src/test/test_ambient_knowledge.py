@@ -31,7 +31,7 @@
   - 晚上那輪：開關關著、清單沒設完全不碰資料庫；總開關是群主關的不寫紀錄；金鑰不齊記一輪失敗並私訊；送出前每則重讀原文
     （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
-    手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分（扣掉交辦研究答應出去還沒花的）、不到門檻就停並私訊；一批沒答好不標
+    手寫的詞不動；用量帳認得這件和它叫的網搜備援是夜間工作（早上那件也是）；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分（扣掉交辦研究答應出去還沒花的）、不到門檻就停並私訊；一批沒答好不標
     查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算）、備份
     最近成功過（備份好了、開關不是 on 就解除備份那則警告）；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
@@ -1174,6 +1174,9 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("job-nightly-r9-b1", spec.job_id)
         from services.hermes_jobs import check_job_id
         check_job_id(spec.job_id)
+        from services.claude_usage import NIGHTLY, Charge, is_nightly_job
+        self.assertTrue(is_nightly_job(spec.charge), "用量帳要認得晚上這件，才照夜間今天的額度擋")
+        self.assertTrue(is_nightly_job(Charge(NIGHTLY, "web_fallback", ref=spec.job_id)), "它叫的網搜備援也算夜間")
         self.assertEqual([(("何意味",), 20)], store.marked, "skip 的也算查過")
 
     async def test_candidates_whose_samples_all_drop_are_not_sent_or_marked(self):
@@ -1482,6 +1485,9 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec.instructions, ak.MORNING_JOB_PATH.read_text(encoding="utf-8").strip())
         self.assertEqual(("job-morning-r9", "job-morning-r9"), (spec.job_id, spec.charge.ref),
                          "job- 開頭：用量帳照這個認出夜間工作的網搜備援")
+        from services.claude_usage import NIGHTLY, Charge, is_nightly_job
+        self.assertTrue(is_nightly_job(spec.charge))
+        self.assertTrue(is_nightly_job(Charge(NIGHTLY, "web_fallback", ref=spec.job_id)))
 
     async def test_bad_events_are_dropped_and_member_names_leave_the_entities(self):
         good = {"date": "2026-11-26", "title": "新顯卡發表", "summary": "某公司發表了新的顯示卡。", "category": "tech",

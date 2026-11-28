@@ -16,7 +16,7 @@
 - `cost_usd(parts, prices)`：照每段實際跑的模型計價；價目表沒有那顆模型丟 `UnknownModelPrice`。
 - `estimate_usd(model, prices, input_tokens=, max_tokens=)`：送出前預扣的估計：輸入全部照沒有快取算，輸出照上限算。
 - `Charge(workspace, feature, user_id=, ref=)`：這筆算誰的。`workspace` 是 `SPONSOR`（乾爹）或 `NIGHTLY`（夜間）。
-- `NIGHTLY_JOB_FEATURES`：夜間工作（晚上、早上兩輪）記帳用的功能代號；`is_nightly_job(charge)`：這筆算不算夜間工作
+- `NIGHTLY_JOB_FEATURES`（`FEATURE_EVENING`、`FEATURE_MORNING`）：夜間工作（晚上、早上兩輪）記帳用的功能代號；`is_nightly_job(charge)`：這筆算不算夜間工作
   （那兩種功能，或夜間工作區裡 ref 是 Hermes 工作編號的，例如夜間工作叫的網搜備援）。
 - `billing_period(now, billing_day)`：這一期的起點（結算日 00:00，本機時區）與下一期的起點。
 - `BudgetToday`：今天的額度：這期總額與已用、還能用幾天、替乾爹留的錢、夜間工作今天還能花多少、每位乾爹的上限、
@@ -131,8 +131,11 @@ CREDIT_ALERT = "credit_early"
 #: Anthropic 說額度不足時，帳上用到總額的這麼多成以上就當成正常用完（帳跟 Anthropic 本來就差一點：四捨五入、快取的計價、
 #: 入帳的時間差），不私訊「提早用完」；期末用完由這期總額 100% 那則門檻通知
 _CREDIT_MATCH_RATIO = 0.97
-#: 夜間工作（夜間資料庫的晚上、早上兩輪）記帳用的功能代號：這兩種另外照「今天夜間能花多少」擋
-NIGHTLY_JOB_FEATURES = ("knowledge_evening", "knowledge_morning")
+#: 夜間工作（夜間資料庫的晚上、早上兩輪）記帳用的功能代號：這兩種另外照「今天夜間能花多少」擋。夜間資料庫交工作時
+#: 用的就是這兩個常數，兩邊不各寫一份字串：寫歪了夜間的花費會被當成白天的、不受今天的額度擋
+FEATURE_EVENING = "knowledge_evening"
+FEATURE_MORNING = "knowledge_morning"
+NIGHTLY_JOB_FEATURES = (FEATURE_EVENING, FEATURE_MORNING)
 #: Hermes 工作編號的開頭：夜間工作區裡 ref 是工作編號的那幾筆是夜間工作叫的（例如它的 Claude 網搜備援，功能是 web_fallback）
 _JOB_REF_PREFIX = "job-"
 #: 網搜備援的次數跟著錢放寬：一次大約花多少美元（一般情況實算約 0.056）、最多放寬到基本次數的幾倍
