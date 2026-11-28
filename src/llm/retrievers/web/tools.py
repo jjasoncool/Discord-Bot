@@ -38,7 +38,7 @@ from utils import hot_files
 
 from .intent import clean_query
 from .search import search_web
-from .searxng import WebResult, WebRetrievalOutcome, service_broken
+from .searxng import WebResult, WebRetrievalOutcome, merge_results, service_broken, url_key
 
 logger = logging.getLogger(__name__)
 
@@ -226,17 +226,18 @@ SOURCE_LIMIT = 5
 
 def fallback_sources(records: Any, also: Any = ()) -> list[str]:
     """這次回答用到的 Claude 網搜來源：呼叫紀錄（網搜工具的 `calls`、關鍵字模式的 meta）裡備援真的查了的網址，
-    加上 `also`（別處記下的來源網址：交給 Hermes 的對話由轉送端點記），照出現順序去重、最多 `SOURCE_LIMIT` 個。
-    沒用到回空清單。"""
-    urls: list[str] = []
+    加上 `also`（別處記下的來源網址：交給 Hermes 的對話由轉送端點記），照出現順序去重（同一頁換個寫法也算重複）、
+    最多 `SOURCE_LIMIT` 個。沒用到回空清單。"""
+    urls: dict[str, str] = {}           # 同一頁（`url_key`）→ 第一次出現的寫法
     for record in records or []:
         if not isinstance(record, dict) or record.get("fallback_source") != "claude":
             continue
         for url in record.get("fallback_urls") or []:
-            if url not in urls:
-                urls.append(url)
-    urls += [url for url in dict.fromkeys(also or ()) if url and url not in urls]
-    return urls[:SOURCE_LIMIT]
+            urls.setdefault(url_key(url), url)
+    for url in also or ():
+        if url:
+            urls.setdefault(url_key(url), url)
+    return list(urls.values())[:SOURCE_LIMIT]
 
 
 def source_note(urls: list[str]) -> str:
@@ -278,16 +279,15 @@ def claude_web_query(query: str, kind: str) -> str:
 def claude_web_outcome(blocks: Any, text: str) -> WebRetrievalOutcome:
     """Claude 網搜的回應（內容區塊、文字）→ 和 SearXNG 同樣形狀的結果：搜到的網頁（標題、網址、日期）加一則
     Claude 整理的直接答案。`meta.source` 是 claude：`with_fallback` 照它記下來源網址、回答最後要附上。"""
-    results: list[WebResult] = []
-    seen: set[str] = set()
+    found: list[WebResult] = []
     for block in blocks if isinstance(blocks, list) else []:
         content = block.get("content") if isinstance(block, dict) and block.get("type") == "web_search_tool_result" else None
         for item in content if isinstance(content, list) else []:   # 搜尋失敗時 content 是一個錯誤物件，不是清單
             url = str(item.get("url") or "") if isinstance(item, dict) and item.get("type") == "web_search_result" else ""
-            if url and url not in seen:
-                seen.add(url)
-                results.append(WebResult(title=str(item.get("title") or ""), url=url, snippet="", engine="claude",
-                                         published_date=item.get("page_age")))
+            if url:
+                found.append(WebResult(title=str(item.get("title") or ""), url=url, snippet="", engine="claude",
+                                       published_date=item.get("page_age")))
+    results = merge_results(found)      # 同一頁換個寫法（www.、結尾斜線、追蹤參數）只留一筆，和 SearXNG 那路一樣
     return WebRetrievalOutcome(results=results, answers=[text.strip()] if text.strip() else [],
                                meta={"error": None, "source": "claude", "result_count": len(results)})
 

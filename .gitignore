@@ -35,3 +35,6 @@ src/services/search/eval/private/
 # 聊天檢索評估：考卷是群友的聊天內容與習慣（口頭禪、作者 id），報告含同樣內容，兩個資料夾都不進版控
 src/llm/retrievers/eval/private/
 src/llm/retrievers/eval/reports/
+# 網路搜尋評估：考卷取自群友實際問過的查詢，報告含搜到的網址與摘要，兩個資料夾都不進版控
+src/llm/retrievers/web/eval/private/
+src/llm/retrievers/web/eval/reports/

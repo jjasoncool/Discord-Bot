@@ -1,4 +1,4 @@
-"""情報搜尋（官網公告、官方 FB、PTT、巴哈）的設定。
+"""情報搜尋（官網公告、官方 FB、PTT、巴哈）與 search-mcp 給 Hermes 的工具（網路搜尋、讀網頁）的設定。
 
 搜尋本體在 `services/search/`，MCP 殼在 `llm/mcp_server.py`；兩邊都讀這一份。
 """
@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from datetime import time
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,6 +16,11 @@ from sys_settings.paths import ARTICLES_DB
 #: search-mcp 給 Hermes 的網路搜尋工具名稱。不叫 web_search：/askai 自己有一個 web_search，讀 search-mcp 的工具清單時
 #: 照這個名字濾掉，兩個同名會撞
 INTERNET_SEARCH_TOOL = "internet_search"
+#: search-mcp 給 Hermes 的讀網頁工具名稱（交辦研究、夜間工作讀搜到的網頁全文）
+READ_WEBPAGE_TOOL = "read_webpage"
+#: 只給 Hermes 的工具：/askai 與插話讀 search-mcp 的工具清單時濾掉（它們有自己的網路搜尋與輪數、額度，也不讀外部網頁）；
+#: Hermes 的對話工作也只放行 `HermesSettings.chat_tools` 列的那幾個
+HERMES_ONLY_TOOLS = (INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL)
 #: bot 呼叫 `internet_search` 時放在 MCP `_meta` 裡的號碼牌欄位：有它代表 bot 自己的 SearXNG 已經壞了，search-mcp
 #: 不再查 SearXNG、直接打 Claude 網搜，號碼牌原樣交給 bot 的轉送端點記帳。放 `_meta` 是因為模型看不到、Hermes 也帶不了
 WEB_TICKET_META = "discord-bot/web-ticket"
@@ -42,6 +47,20 @@ class SearchSettings(BaseSettings):
     fetch_page_chars: int = 2500
     #: 兩次增量同步的最短間隔（秒）；連續搜尋時不必每次都掃一遍 scraper 的資料庫
     sync_min_interval_seconds: float = 60.0
+
+    # ---------- 讀網頁（Hermes 的 read_webpage）----------
+    #: 內文最多給幾個字，多的截掉並標 truncated。每多讀一頁，之後每一輪對話都要帶著它，研究與夜間工作的預算照它算
+    webpage_max_chars: int = 6000
+    #: 最多讀幾個位元組（超過就只讀前面這段再抽文字：網頁的內文多半在前面，整頁幾 MB 的多是腳本與樣式）
+    webpage_max_bytes: int = 3_000_000
+    #: 整次（含轉址）最多等幾秒、兩段資料之間最多等幾秒
+    webpage_timeout_seconds: float = 20.0
+    webpage_read_timeout_seconds: float = 10.0
+    #: 讀網頁時帶的識別字串：不帶的話不少網站直接拒絕；用一般的程式名稱，不假裝是瀏覽器。空字串＝不帶
+    webpage_user_agent: str = "Mozilla/5.0 (compatible; page-reader/1.0)"
+    #: 網址裡有群友名字或識別碼時（`member_names.url_names_member`）：record＝照讀、記一行 log（先看一陣子會擋掉哪些網址）；
+    #: block＝不讀。和 /askai 查詢字的 `AskAIWebSettings.name_check` 分開：網址和查詢字誤中的樣子不同，各自決定
+    webpage_name_check: Literal["record", "block"] = "record"
 
     # ---------- 向量（語意）搜尋：P3 ----------
     # 開關在 settings/switches.json 的 search_vector_mode（改了就生效）；這裡只放細項參數

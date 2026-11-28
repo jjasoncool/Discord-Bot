@@ -4,6 +4,7 @@
   - 宣告一個 web_search 工具，query 必填、kind（題目類型）選填；使用規則讀 `askai_web_rules.txt`（正式環境的預設路徑讀得到，
     只在有這個工具時才給模型）
   - 說明與規則不把《鳴潮》寫死排除：情報工具不在時（開關關著、search-mcp 連不上）只剩這個工具，遊戲問題也要能查
+  - 規則要模型的 query 只放最關鍵的 2～3 個詞、不寫整句（詞越多引擎越常查不到）
   - 題目類型由模型選，不用關鍵字分類（關鍵字過濾分不準）：一般搜尋不限時間；新聞也不限時間（結果照日期新到舊排，排法在 search）；
     天氣、匯率指定專用引擎（天氣用英文語系）；查詢字沒有中文時用英文語系；沒給 kind 就是一般；不認得的 kind 回錯誤
   - 天氣、匯率的查詢字先整理成引擎認得的樣子（天氣只留英文地名、匯率整理成「1000 USD to TWD」）
@@ -13,7 +14,8 @@
   - 直接答案（匯率、天氣、維基摘要）排在網頁結果前面；只有直接答案時就算 SearXNG 回報錯誤也照給
   - 任何失敗（參數錯、空查詢、不認得的工具、SearXNG 出錯、意外例外）都回 `{"error": ...}`，不往外丟
   - 給了備援（Claude 網搜）：SearXNG 壞了（查不到不算）才改用備援、用同一個查詢字，結果照網搜的格式給；備援回 None
-    照原本的錯誤；備援回錯誤（今天的次數用完）把那句交給模型；經過記在 calls
+    照原本的錯誤；備援回錯誤（今天的次數用完）把那句交給模型；經過記在 calls。Claude 給的網頁與回答附的來源
+    同一頁只留一筆（換個寫法的網址也算，和 SearXNG 那路一樣用 `url_key`）
   - 給了查詢字檢查（/askai 的 screen）：送出去的查詢字（整理過的那個）檢查出原因時記進 calls 的 name_check；
     設定 record 照查，block 回錯誤、不查；沒給檢查（插話自己在外層檢查）就不檢查
 
@@ -98,6 +100,10 @@ class WebSearchToolsTests(unittest.TestCase):
                    {"fallback_source": "claude", "fallback_urls": ["u2", "u3", "u4", "u5", "u6"]},
                    "不是紀錄"]
         self.assertEqual(["u1", "u2", "u3", "u4", "u5"], fallback_sources(records), "照順序去重、最多 5 個")
+        spelled = [{"fallback_source": "claude", "fallback_urls": ["https://www.a.example/x/", "https://b.example/y"]},
+                   {"fallback_source": "claude", "fallback_urls": ["https://a.example/x?utm_source=z"]}]
+        self.assertEqual(["https://www.a.example/x/", "https://b.example/y"], fallback_sources(spelled),
+                         "同一頁換個寫法也算重複，留第一次的寫法")
         self.assertEqual([], fallback_sources(None))
         self.assertEqual(["u1", "u2", "h1"], fallback_sources(records[:2], also=["u2", "h1", "h1", ""]),
                          "交給 Hermes 時轉送端點記的來源一起算：去重、照順序接在後面")
@@ -197,6 +203,13 @@ class WebSearchToolsTests(unittest.TestCase):
             rules = f.read()
         self.assertNotIn("《鳴潮》以外", rules)
         self.assertIn("沒有 search 可以用時", rules)
+
+    def test_rules_ask_for_two_or_three_keywords(self):
+        # 模型常把整句問句或「最新 介紹」這類字塞進 query，引擎只對到一部分、或整個查不到
+        with open(RULES_FILE, encoding="utf-8") as f:
+            rules = f.read()
+        self.assertIn("2～3 個詞", rules)
+        self.assertIn("不寫整句問句", rules)
 
     def route(self, search):
         return tuple(search[key] for key in ("categories", "time_range", "language", "engines"))
@@ -336,6 +349,7 @@ class ClaudeWebOutcomeTests(unittest.TestCase):
              "content": [{"type": "web_search_result", "title": "標題", "url": "https://n.example/1", "page_age": "2026-11-25",
                           "encrypted_content": "x"},
                          {"type": "web_search_result", "title": "重複", "url": "https://n.example/1"},
+                         {"type": "web_search_result", "title": "換個寫法", "url": "https://www.n.example/1/?utm_source=x"},
                          {"type": "something_new", "url": "https://not.example"}]},
             {"type": "web_search_tool_result", "tool_use_id": "s2",
              "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},

@@ -1,7 +1,7 @@
 """bot 端的情報搜尋客戶端（`llm/retrievers/intel/client.py`）：/askai 透過 MCP 用 search-mcp 的 search／fetch。
 
 守的底線：
-  - 工具清單照 search-mcp 給的（名稱、說明、參數），轉成模型看得懂的 OpenAI 格式
+  - 工具清單照 search-mcp 給的（名稱、說明、參數），轉成模型看得懂的 OpenAI 格式；只給 Hermes 的網路搜尋與讀網頁濾掉
   - search 結果只給模型回答用得到的欄位；模型漏帶原句時補上使用者的原句（重新排序才準）；筆數有上限
   - fetch 的全文有長度上限；search-mcp 每頁字數不超過這個上限（被截掉的一定能翻頁讀到）
   - 參數錯、工具不存在、搜尋端錯誤都回 `{"error": ...}` 給模型，不往外丟；每次呼叫都記下來
@@ -76,7 +76,7 @@ class IntelSessionTests(_IntelServerBase):
         session = await self.prepare()
         tools = {t["function"]["name"]: t["function"] for t in session.tools}
 
-        self.assertEqual(set(tools), {"search", "fetch"}, "search-mcp 給 Hermes 的網路搜尋不給 /askai 與插話")
+        self.assertEqual(set(tools), {"search", "fetch"}, "search-mcp 給 Hermes 的網路搜尋與讀網頁不給 /askai 與插話")
         self.assertIn("query", tools["search"]["parameters"]["properties"])
         self.assertIn("question", tools["search"]["parameters"]["properties"])
         self.assertTrue(tools["fetch"]["description"])

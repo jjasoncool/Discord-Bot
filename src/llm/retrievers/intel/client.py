@@ -47,7 +47,7 @@ from llm.retrievers.web.searxng import WebRetrievalOutcome
 from llm.retrievers.web.tools import outcome_from_payload
 from utils import hot_files
 from sys_settings.llm_settings import AskAIIntelSettings
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL, WEB_TICKET_META
+from sys_settings.search_settings import HERMES_ONLY_TOOLS, INTERNET_SEARCH_TOOL, WEB_TICKET_META
 
 logger = logging.getLogger(__name__)
 
@@ -209,8 +209,9 @@ async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelS
         logger.warning("連不上情報搜尋服務（%s），這次不查：%s: %s", settings.mcp_url, type(exc).__name__, exc)
         return None
     instructions = intel_rules(settings, after_fetch_rules if after_fetch is not None else "")
-    # search-mcp 給 Hermes 的網路搜尋不給 /askai 與插話：它們有自己的 web_search，同名會撞、也會繞過自己的輪數與額度
-    offered = [tool for tool in listed.tools if tool.name != INTERNET_SEARCH_TOOL]
+    # search-mcp 給 Hermes 的網路搜尋與讀網頁不給 /askai 與插話：它們有自己的 web_search，同名會撞、也會繞過自己的
+    # 輪數與額度；讀外部網頁也不開給它們
+    offered = [tool for tool in listed.tools if tool.name not in HERMES_ONLY_TOOLS]
     return IntelSearchSession(target, offered, question=question, settings=settings,
                               instructions=instructions, after_fetch=after_fetch)
 

@@ -476,18 +476,19 @@ class AskAIWebSettings(BaseSettings):
     # 名單依 24 小時穩定度測試收斂：yahoo 72 次全查得到、全對題；duckduckgo 97%（偶爾真人驗證）。
     # bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；yandex 查得到但也回過成人網站
     default_engines: str = "yahoo,duckduckgo"
-    # 新聞：有日期的引擎不限時間、結果照日期新到舊排（duckduckgo news 全附日期、七成是一週內的）；
-    # 不給日期的引擎排不了，保留它自己支援的一週條件、排在有日期的後面（怎麼合併見 search._search_news）。
-    # reuters 升級後回 401，拿掉
+    # 新聞兩路同時查（怎麼合併見 search._search_news）：新聞引擎不限時間（duckduckgo news 全附日期、七成是一週內的）；
+    # 一般引擎限最近一個月，補新聞引擎查不到或逾時的題目，Yahoo 的日期從摘要開頭讀，合起來照日期新到舊排。
+    # bing news 不給日期、常解析失敗（一個月內 4 次），reuters 升級後回 401，都拿掉；空字串＝只查新聞引擎
     news_engines: str = "duckduckgo news"
-    news_undated_engines: str = "bing news"
-    news_undated_time_range: str = "week"
+    news_recent_engines: str = "yahoo"
+    news_recent_time_range: str = "month"
     # 工具模式的天氣、匯率類型用 SearXNG 內建的專用引擎，答案在回應的 answers（不用註冊、不用授權碼）。
-    # openmeteo 在 settings.yml 是 disabled，但明確指定 engines 一樣會跑（10-09 實測）；它只認英文地名
+    # openmeteo 在 SearXNG 官方預設是 disabled，但明確指定 engines 一樣會跑（10-09 實測）；它只認英文地名
     weather_engines: str = "openmeteo"
     currency_engines: str = "currency"
-    # 比 SearXNG 自己的最長等待（settings.yml max_request_timeout 4.0）多一點：剛好相等時，同一次查詢混進慢引擎，
-    # 連已經回來的結果都一起丟掉
+    # bot 這邊一次請求最多等幾秒。SearXNG 一次查詢等 min(這次各引擎 timeout 的最大值, max_request_timeout)：
+    # 一般引擎 3 秒（官方預設的 request_timeout）、天氣 4 秒（config/searxng/settings.yml 給 openmeteo 的），上限 4 秒。
+    # 這裡要比上限多一點：剛好相等時，同一次查詢混進慢引擎，連已經回來的結果都一起丟掉
     timeout_seconds: float = 5.0
     top_k: int = 5
     # 引擎回報被擋（真人驗證、限流、拒絕存取）後，這段時間先不問它。SearXNG 對 duckduckgo 的真人驗證不會自己停用
@@ -496,9 +497,10 @@ class AskAIWebSettings(BaseSettings):
     # 同一個查詢（同字串、同路由）這段時間內直接用上次的結果：少打引擎，降低被擋的機會
     cache_seconds: float = 300.0
     # SearXNG 這次壞了而且看起來是一時的（逾時、連不上、引擎只是慢）時，等幾秒再重查一次。要比 SearXNG 暫停逾時引擎的
-    # 秒數（config/searxng/settings.yml 的 ban_time_on_fail，5 秒）長：太早重查，那個引擎還在暫停，一定又是沒回應
+    # 秒數（search.ban_time_on_fail，官方預設 5 秒，config/searxng/settings.yml 沒改它）長：太早重查，那個引擎還在暫停，
+    # 一定又是沒回應
     retry_delay_seconds: float = 6.0
-    # 成人內容過濾：0 不過濾、1 一般、2 嚴格（SearXNG 的 safesearch 參數；settings.yml 預設 0）
+    # 成人內容過濾：0 不過濾、1 一般、2 嚴格（SearXNG 的 safesearch 參數；官方預設 0）
     safesearch: int = 1
     # 主搜結果太少就走 general fallback。門檻不設 0：news 引擎常「只吐 1 筆」，
     # 那種結果答不了問題卻又擋掉救援，會安靜降級。

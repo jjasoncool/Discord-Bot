@@ -247,7 +247,7 @@ services:
     ports:
       - "127.0.0.1:8888:8080"  # 僅本機 browser 測試用，不對外
     volumes:
-      # 手改的設定，進版控；secret_key 只留佔位字，實際值由 SEARXNG_SECRET 給（簽 cookie 用，不是存取金鑰，內網實例用預設即可）
+      # 手改的設定，進版控；只寫跟官方預設不同的值。secret_key 不寫，由 SEARXNG_SECRET 給（簽 cookie 用，不是存取金鑰，內網實例用預設即可）
       - type: bind
         source: ./config/searxng
         target: /etc/searxng

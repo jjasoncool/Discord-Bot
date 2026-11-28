@@ -9,7 +9,8 @@
 `#尾碼`（`llm.preprocess.person_anchor`）掛在一起。Discord 名字每次從 bot 的成員快取讀——改名時
 Discord 會推送、快取自動更新，不另存資料庫。帳號名在聊天畫面上看不到，不收。
 
-**給 search-mcp 的名字片段**：search-mcp 沒有 Discord，查詢字送出網前的名字檢查讀 bot 匯出的那份
+**給 search-mcp 的名字片段**：search-mcp 沒有 Discord，查詢字送出網前（`query_names_member`）、讀網頁的網址連線前
+（`url_names_member`）的名字檢查讀 bot 匯出的那份
 （`export_name_parts`／`exported_name_parts`，`settings/runtime/member_name_parts.json`，不進版控）。
 bot 啟動後、每小時、有人加入或離開時重新匯出，改暱稱、改自介最慢一小時跟上。
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Iterable, Mapping, Optional
+from urllib.parse import unquote_plus
 
 from llm.preprocess import person_anchor
 from sys_settings.paths import runtime_path
@@ -117,10 +119,37 @@ def query_names_member(query: str, parts: Iterable[str]) -> Optional[str]:
     """
     if _IDENTIFIER.search(query):
         return "識別碼"
+    return _names_in(query, parts)
+
+
+#: 網址裡不該出網的識別碼：`<@…>`／`<#…>` 與 email（網域結尾要是字母，`react@18.3.1` 這種版本號不算）。
+#: 長數字與 `#數字` 不看：網址裡的長數字是文章編號、時間戳、日期（PTT 的 M.1732000000、新聞的 20261128），別的網站的
+#: 編號（知乎、今日頭條、X）和 Discord ID 一樣是 19 位，`#` 後面是頁內錨點，照查詢字的規則看，搜到的網址四分之一會中。
+#: 群友在 prompt 裡寫成「名字#尾碼」、不是完整的 ID，夾帶出去時名字那段由名字規則認
+_URL_IDENTIFIER = re.compile(r"<[@#]!?\d+>|[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}(?![\w-])")
+
+
+def url_names_member(url: str, parts: Iterable[str]) -> Optional[str]:
+    """要讀的網址是不是夾帶了群友：含識別碼（`_URL_IDENTIFIER`）回「識別碼」、含群友的名字回「群友名字」，都沒有回 None。
+    百分比編碼與查詢字串的 + 先解開，解到不再變為止（最多三次：編兩次的也看得到）；名字規則同 `query_names_member`，
+    網址裡的 / ? & = . - 都算詞的邊界。"""
+    text = url
+    for _ in range(3):
+        decoded = unquote_plus(text)
+        if decoded == text:
+            break
+        text = decoded
+    if _URL_IDENTIFIER.search(text):
+        return "識別碼"
+    return _names_in(text, parts)
+
+
+def _names_in(text: str, parts: Iterable[str]) -> Optional[str]:
+    """`text` 裡有沒有群友的名字（規則見 `query_names_member`）：有回「群友名字」。"""
     usable = [p for p in parts if not (p.isascii() and p.isalnum() and len(p) < 3)]
     if not usable:
         return None
-    for word in [query, *query.split()]:
+    for word in [text, *text.split()]:
         if names_member(word, usable, allow_longer=True):
             return "群友名字"
     return None

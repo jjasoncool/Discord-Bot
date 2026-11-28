@@ -1046,6 +1046,37 @@ def _find_direct_searxng_queries(path: Path) -> list[int]:
     return sorted(found)
 
 
+def _url_name(node: ast.AST) -> bool:
+    """`url`、`result.url`、`hit_url` 這類名字裡有 url 的變數或屬性。"""
+    name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+    return "url" in name.lower()
+
+
+def _find_raw_url_dedup_in_tree(tree: ast.AST) -> list[int]:
+    hits = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
+                and _url_name(node.left)):
+            hits.append(node.lineno)                                    # url not in seen
+        elif isinstance(node, ast.DictComp) and _url_name(node.key):
+            hits.append(node.lineno)                                    # {r.url: r for r in results}
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "fromkeys"
+                and node.args and isinstance(node.args[0], (ast.GeneratorExp, ast.ListComp))
+                and _url_name(node.args[0].elt)):
+            hits.append(node.lineno)                                    # dict.fromkeys(r.url for r in results)
+    return sorted(set(hits))
+
+
+def _find_raw_url_dedup(path: Path) -> list[int]:
+    """網路搜尋的結果自己拿網址字串判斷「是不是同一頁」（`url not in seen`、以網址為鍵的 dict）。同一頁常換個寫法出現
+    （http／https、www.、結尾斜線、追蹤參數），字串比對留下兩筆、佔掉名額；一律用 `searxng.merge_results`（結果）或
+    `url_key`（只有網址時）。只看網路搜尋的資料夾：別處比網址是在認「這則送過沒」，不是同一頁的判斷。"""
+    rel = Path(path).relative_to(SRC_DIR).as_posix()
+    if not rel.startswith("llm/retrievers/web/"):
+        return []
+    return _find_raw_url_dedup_in_tree(_parse(path))
+
+
 def _find_sleep_until(path: Path) -> list[int]:
     return _find_sleep_until_in_tree(_parse(path))
 
@@ -1133,9 +1164,9 @@ RULES = [
         name="抓外人寫的網址：每一跳都檢查、只連公開網路、邊讀邊算大小（aiohttp 自己跟轉址就能被帶進內網）",
         finder=_find_unchecked_outbound_fetches,
         canonical="utils.safe_fetch.fetch(session, url, …)，連線用 utils.safe_fetch.public_only_session()",
-        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉）、bot 自己的備援端點、SearXNG。
-        # 爬蟲是另一個容器，本來就是去抓外面的網頁
-        allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py", "llm/mcp_server.py",
+        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉）、SearXNG。
+        # 爬蟲是另一個容器，本來就是去抓外面的網頁。search-mcp（llm/mcp_server.py）不在這裡：它的讀網頁工具抓的是模型寫的網址
+        allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py",
                  "llm/retrievers/web/searxng.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(
@@ -1585,6 +1616,12 @@ RULES = [
         allowed={"llm/retrievers/web/"},
     ),
     Rule(
+        name="網路搜尋的結果：同一頁只留一筆（換個寫法的網址也是同一頁）",
+        finder=_find_raw_url_dedup,
+        canonical="llm.retrievers.web.searxng.merge_results（結果）／url_key（只有網址時）",
+        allowed={"llm/retrievers/web/searxng.py"},
+    ),
+    Rule(
         name="定時排程（算出離下一次還有幾秒、睡到那時）",
         finder=_find_sleep_until,
         canonical="utils.due_loop.run_due_loop（tick 回傳下一次的時刻）",
@@ -1949,6 +1986,30 @@ class ToolCallTextFinderTests(unittest.TestCase):
     def test_docstrings_and_the_shared_helper_call_pass(self):
         src = (
             'def f(reply):\n    """回答裡夾著 <tool_call> 就不送。"""\n    return has_tool_call_text(reply)\n'
+        )
+        self.assertEqual(self._scan(src), [])
+
+
+class RawUrlDedupFinderTests(unittest.TestCase):
+    """「網路搜尋的同一頁只留一筆」的偵測器：抓拿網址字串去重的幾種寫法，不抓用 `url_key` 算出的鍵。"""
+
+    def _scan(self, src):
+        return _find_raw_url_dedup_in_tree(ast.parse(src))
+
+    def test_catches_string_comparisons_of_urls(self):
+        src = (
+            'if url not in seen:\n    pass\n'
+            'dup = hit.url in urls\n'
+            'by_url = {r.url: r for r in results}\n'
+            'unique = list(dict.fromkeys(r.url for r in results))\n'
+        )
+        self.assertEqual(self._scan(src), [1, 3, 4, 5])
+
+    def test_keys_from_url_key_and_field_lookups_pass(self):
+        src = (
+            'key = url_key(url)\nif key not in seen:\n    pass\n'
+            'if "url" in item:\n    pass\n'
+            'urls.setdefault(url_key(url), url)\n'
         )
         self.assertEqual(self._scan(src), [])
 

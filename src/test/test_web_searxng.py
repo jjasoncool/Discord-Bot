@@ -12,6 +12,9 @@
     關鍵字模式的 <web_context> 排在最前面標「[答]」；SearXNG 外掛的答案（self_info 會回主機 IP）不收
   - 天氣整理成地點（國別）、現在、往後最多 3 天的高低溫與天氣狀況：日期換成當地時間再分天；
     第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
+  - Yahoo 的結果（含別的引擎併進來的同一頁）沒有日期時，摘要開頭的「Nov 20, 2026 · 」「5 days ago · 」讀成結果的日期、
+    摘要拿掉那一段；相對時間照現在往回算。SearXNG 給了日期、不是 Yahoo 的摘要、讀不懂的開頭都照原樣；
+    大到算不出日期的數字（「200000 weeks ago」）也只是那筆照原樣，不丟例外、不影響其他結果
 
 執行：
     cd src && python -m unittest test.test_web_searxng -v
@@ -21,6 +24,8 @@ import asyncio
 import os
 import sys
 import unittest
+from datetime import datetime
+from unittest import mock
 
 from aiohttp import web
 
@@ -33,6 +38,7 @@ from test import timing_sensitive  # noqa: E402
 from llm.retrievers.web import WebResult, fetch_web_results, format_web_context_lines  # noqa: E402
 from llm.retrievers.web import searxng  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
+from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 
 class FakeSearxng:
@@ -160,6 +166,94 @@ class FetchWebResultsTests(_FakeSearxngTestCase):
 
         self.assertEqual(self.fake.requests[1]["engines"], "bing,duckduckgo")
 
+
+class YahooDateTests(_FakeSearxngTestCase):
+    """Yahoo 不給日期欄、日期寫在摘要開頭：讀出來當結果的日期，摘要拿掉那一段。"""
+
+    NOW = datetime(2026, 11, 28, 22, 30, tzinfo=APP_TZ)
+
+    def result(self, content, *, engines=("yahoo",), published=None):
+        item = {"url": f"https://y.example/{abs(hash(content))}", "title": "t", "content": content,
+                "engine": engines[0], "engines": list(engines)}
+        if len(engines) == 1:
+            item.pop("engines")             # 只有一個引擎時只看 engine 也要認得
+        if published:
+            item["publishedDate"] = published
+        return item
+
+    async def fetch_results(self, *items):
+        self.fake.extra = {"results": list(items)}
+        with mock.patch.object(searxng, "_now", lambda: self.NOW):
+            return (await self.fetch()).results
+
+    async def test_absolute_and_relative_dates_at_the_start_of_the_snippet(self):
+        results = await self.fetch_results(
+            self.result("Nov 20, 2026 · Version 3.8 of Wuthering Waves"),
+            self.result("5 days ago · See the list of all banners"),
+            self.result("1 day ago · 台積電月營收"),
+            self.result("14 hours ago · 黃仁勳回任"),
+            self.result("Sept 3, 2026 · 舊文"))
+        self.assertEqual([(r.published_date, r.snippet) for r in results], [
+            ("2026-11-20", "Version 3.8 of Wuthering Waves"),
+            ("2026-11-23T22:30:00+08:00", "See the list of all banners"),
+            ("2026-11-27T22:30:00+08:00", "台積電月營收"),
+            ("2026-11-28T08:30:00+08:00", "黃仁勳回任"),
+            ("2026-09-03", "舊文")])
+
+    async def test_a_date_merged_from_another_engine_still_counts(self):
+        (merged,) = await self.fetch_results(self.result("Oct 3, 2026 · 內文", engines=("duckduckgo", "yahoo")))
+        self.assertEqual((merged.published_date, merged.snippet), ("2026-10-03", "內文"))
+
+    async def test_left_alone_when_it_is_not_a_yahoo_date(self):
+        results = await self.fetch_results(
+            self.result("Nov 20, 2026 · 別的引擎", engines=("duckduckgo",)),              # 不是 Yahoo 的摘要
+            self.result("Nov 20, 2026 · 已有日期", published="2026-11-21T08:00:00"),     # SearXNG 給了就用它的
+            self.result("Version 3, 2026 · 不是月份"),
+            self.result("Feb 30, 2026 · 沒有這天"),
+            self.result("沒有日期的摘要 · 中間有點"))
+        self.assertEqual([(r.published_date, r.snippet) for r in results], [
+            (None, "Nov 20, 2026 · 別的引擎"),
+            ("2026-11-21T08:00:00", "Nov 20, 2026 · 已有日期"),
+            (None, "Version 3, 2026 · 不是月份"),
+            (None, "Feb 30, 2026 · 沒有這天"),
+            (None, "沒有日期的摘要 · 中間有點")])
+
+    async def test_a_count_too_large_for_a_date_leaves_that_snippet_alone(self):
+        # 摘要是網頁寫的：照算會早於西元 1 年或超過時間長度的上限，丟出例外會讓整次搜尋的結果都沒了
+        results = await self.fetch_results(
+            self.result("200000 weeks ago · 早於西元 1 年"),
+            self.result("1000000000 days ago · 超過時間長度的上限"),
+            self.result("3 days ago · 正常的那筆"))
+        self.assertEqual([(r.published_date, r.snippet) for r in results], [
+            (None, "200000 weeks ago · 早於西元 1 年"),
+            (None, "1000000000 days ago · 超過時間長度的上限"),
+            ("2026-11-25T22:30:00+08:00", "正常的那筆")])
+
+
+class DuplicateUrlTests(_FakeSearxngTestCase):
+    """同一頁換個寫法（http／https、www.、結尾斜線、追蹤參數）只留第一筆、不佔名額；缺的日期與摘要從後來那筆補。"""
+
+    async def test_the_same_page_written_twice_takes_one_place(self):
+        self.fake.extra = {"results": [
+            {"url": "https://n.example/1", "title": "A", "content": "", "engine": "duckduckgo"},
+            {"url": "http://www.n.example/1/?utm_source=x", "title": "A2", "content": "摘要", "engine": "duckduckgo",
+             "publishedDate": "2026-11-20T00:00:00"},
+            {"url": "https://n.example/2", "title": "B", "content": "b", "engine": "duckduckgo"}]}
+
+        result = await self.fetch(limit=2)
+
+        self.assertEqual([(r.title, r.url, r.snippet, r.published_date) for r in result.results],
+                         [("A", "https://n.example/1", "摘要", "2026-11-20T00:00:00"), ("B", "https://n.example/2", "b", None)])
+
+    def test_merge_keeps_the_first_in_place_and_fills_only_what_it_lacked(self):
+        first = WebResult(title="a", url="https://a.example/x", snippet="", engine="yahoo")
+        other = WebResult(title="o", url="https://o.example/", snippet="o", engine="yahoo")
+        dup = WebResult(title="b", url="http://www.a.example/x/#top", snippet="s", engine="duckduckgo news",
+                        published_date="2026-11-01")
+        merged = searxng.merge_results([first, other], [dup])
+        self.assertEqual([(r.title, r.snippet, r.published_date) for r in merged], [("a", "s", "2026-11-01"), ("o", "o", None)])
+        full = WebResult(title="f", url="https://a.example/x", snippet="f", engine="yahoo", published_date="2026-10-01")
+        self.assertEqual(searxng.merge_results([full], [dup]), [full], "先到的都有就不動")
 
 
 class DirectAnswerTests(_FakeSearxngTestCase):

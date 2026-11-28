@@ -1,10 +1,18 @@
 """MCP server（`llm/mcp_server.py`）：情報搜尋包給 LLM 客戶端的那一層。
 
 守的底線：
-  - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有一個給 Hermes 的網路搜尋
-    （`internet_search`，/askai 讀清單時濾掉）
+  - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有給 Hermes 的網路搜尋
+    （`internet_search`）與讀網頁（`read_webpage`），/askai 與插話讀清單時濾掉（`HERMES_ONLY_TOOLS`）
+  - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
+    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串；只讀網頁與純文字；回標題、
+    轉址後的網址、內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的群友名字
+    照讀網頁自己的 `webpage_name_check` 記下或擋（/askai 的 `name_check` 管不到），文章編號、日期這類長數字不算；
+    解析在別的執行緒（大網頁要算一兩秒，不能卡住 search-mcp 的其他查詢）
+  - 網頁轉文字：拿掉腳本、表單的按鈕與選項、導覽列、頁首頁尾；包在 <form> 裡的內容照留（ASP.NET 的網頁整頁包在
+    裡面）；編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼；同一層有上萬個區塊（PTT 熱門文的
+    推文）也只花線性的時間（公告轉文字走同一套）
   - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
-    bot 還沒匯出名字片段時也當成有問題
+    bot 還沒匯出名字片段時也當成有問題；說明裡要求 query 只放 2～3 個詞（Hermes 讀不到 /askai 的規則檔）
   - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（密鑰是通知的共用密鑰、網址沒設就不用）；bot 回 402 的那句
     交給模型、其他錯誤照 SearXNG 原本的錯誤；bot 帶號碼牌來（MCP `_meta`）時不查 SearXNG、號碼牌放進轉送的標頭、
     結果原樣交回 bot
@@ -20,8 +28,11 @@
     cd src && python -m unittest test.test_search_mcp_server -v
 """
 
+import contextlib
 import os
 import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -34,10 +45,14 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError  # no
 
 from llm import mcp_server  # noqa: E402
 from services.search import SOURCES  # noqa: E402
-from services.search.text import normalize  # noqa: E402
+from services.search.text import html_to_text, normalize, page_text  # noqa: E402
 from llm.retrievers.web import WebResult, WebRetrievalOutcome  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS  # noqa: E402
+from sys_settings.search_settings import (  # noqa: E402
+    HERMES_ONLY_TOOLS, INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, SearchSettings,
+)
+from utils.safe_fetch import Fetched  # noqa: E402
+from test import timing_sensitive  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
 from test.test_search_rerank import StubReranker  # noqa: E402
 
@@ -70,9 +85,10 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         mcp_server.index_provider = self._original_provider
         super().tearDown()
 
-    async def test_exposes_search_fetch_and_the_internet_search(self):
+    async def test_exposes_search_fetch_and_the_hermes_tools(self):
         tools = await mcp_server.server.list_tools()
-        self.assertEqual({t.name for t in tools}, {"search", "fetch", INTERNET_SEARCH_TOOL})
+        self.assertEqual({t.name for t in tools}, {"search", "fetch", INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL})
+        self.assertEqual(set(HERMES_ONLY_TOOLS), {INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL})
 
     async def _internet(self, query, *, parts, name_check="record", kind="general"):
         searched = []
@@ -88,6 +104,11 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(mcp_server, "AskAIWebSettings", lambda: settings):
             result = await mcp_server.server.call_tool(INTERNET_SEARCH_TOOL, {"query": query, "kind": kind})
         return result.structured_content, searched
+
+    async def test_internet_search_asks_for_two_or_three_keywords(self):
+        # Hermes 讀不到 /askai 的網路搜尋規則，寫查詢字的規則只能放在工具說明裡
+        tools = {t.name: t for t in await mcp_server.server.list_tools()}
+        self.assertIn("2～3 個詞", tools[INTERNET_SEARCH_TOOL].description)
 
     async def test_internet_search_goes_through_the_shared_web_tool(self):
         payload, searched = await self._internet("鳴潮 演唱會 新聞", parts=["小乙"], kind="news")
@@ -257,6 +278,177 @@ class HttpModeTests(unittest.TestCase):
         run.assert_called_once_with("stdio")
         background.assert_not_called()
 
+
+
+PAGE = """<html><head><meta charset="utf-8"><title>鳴潮 3.8 版本  前瞻</title><style>.a{color:red}</style>
+<script>alert("x")</script></head><body>
+<header>網站選單 首頁 論壇</header><nav>導覽 上一頁</nav><div class="ad">熱門推薦 廣告</div>
+<main><article><header><h1>3.8 版本前瞻</h1><p>2026-11-20</p></header>
+<p>新角色　莉莉   登場</p><table><tr><td>卡池</td><td>11/20</td></tr></table>
+<form><button>按讚</button></form><aside>相關文章</aside></article></main>
+<footer>版權所有</footer></body></html>"""
+
+
+class FakeSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
+    """讀網頁（`read_webpage`）：只走 safe_fetch 與 public_only_session、只讀網頁與純文字、內文截到設定的上限。"""
+
+    def setUp(self):
+        self.fetched = []
+        self.reply = Fetched(PAGE.encode("utf-8"), status=200, content_type="text/html; charset=utf-8",
+                             final_url="https://forum.gamer.com.tw/C.php?bsn=74934&snA=1")
+        self.session = FakeSession()
+
+        async def fake_fetch(session, url, **kwargs):
+            self.fetched.append((session, url, kwargs))
+            return self.reply
+
+        for patcher in (mock.patch.object(mcp_server, "fetch_url", side_effect=fake_fetch),
+                        mock.patch.object(mcp_server, "public_only_session", lambda: self.session),
+                        mock.patch.object(mcp_server, "exported_name_parts", lambda: ["小乙"])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def read(self, url="https://forum.gamer.com.tw/C.php?bsn=74934&snA=1"):
+        return (await mcp_server.server.call_tool(READ_WEBPAGE_TOOL, {"url": url})).structured_content
+
+    async def test_reads_the_main_text_through_the_safe_fetch(self):
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            page = await self.read("https://gamer.com.tw/r")
+        self.assertEqual((page["url"], page["title"], page["truncated"]),
+                         ("https://forum.gamer.com.tw/C.php?bsn=74934&snA=1", "鳴潮 3.8 版本 前瞻", False))
+        self.assertEqual(page["text"], "3.8 版本前瞻\n2026-11-20\n新角色 莉莉 登場\n卡池\n11/20")
+        ((session, url, kwargs),) = self.fetched
+        self.assertIs(session, self.session, "連線用 public_only_session 開的")
+        self.assertEqual(url, "https://gamer.com.tw/r")
+        self.assertNotIn("allowed", kwargs, "每一跳照預設的 public_url 檢查")
+        self.assertEqual((kwargs["max_bytes"], kwargs["truncate"]), (SEARCH_SETTINGS.webpage_max_bytes, True))
+        self.assertEqual(kwargs["headers"]["User-Agent"], SEARCH_SETTINGS.webpage_user_agent)
+        self.assertNotIn("Chrome", SEARCH_SETTINGS.webpage_user_agent, "不假裝是瀏覽器")
+
+    async def test_the_page_is_parsed_off_the_event_loop(self):
+        # 大網頁要算一兩秒；在 event loop 上算，search-mcp 同時進來的查詢（bot 的 /askai、其他工作）都得等
+        threads = []
+
+        def parse(*args, **kwargs):
+            threads.append(threading.get_ident())
+            return page_text(*args, **kwargs)
+
+        with mock.patch.object(mcp_server, "page_text", parse), self.assertLogs(mcp_server.logger, "INFO"):
+            await self.read()
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads[0], threading.get_ident())
+
+    async def test_only_public_http_urls_are_fetched(self):
+        for url in ("http://127.0.0.1/admin", "http://[::1]/", "http://10.0.0.5/", "file:///etc/passwd",
+                    "ftp://example.com/x", "https://user:pw@example.com/", "http://example.com:8080/", "", "example.com"):
+            with self.subTest(url=url), self.assertRaises(ToolError) as ctx:
+                await self.read(url)
+            self.assertIn("http、https", str(ctx.exception))
+        self.assertEqual(self.fetched, [], "不合格的網址連問都不問")
+
+    async def test_failures_and_other_kinds_of_content_come_back_as_reasons(self):
+        cases = ((Fetched(None, "主機解析到內部網路位址", "refused"), "不讀"),
+                 (Fetched(None, "HTTP 404", "gone", 404), "沒有這一頁"),
+                 (Fetched(None, "TimeoutError", "retry"), "晚點再試"),
+                 (Fetched(b"%PDF-1.7", status=200, content_type="application/pdf"), "不是網頁（application/pdf）"),
+                 (Fetched(b"\x89PNG", status=200, content_type="image/png"), "不是網頁"))
+        for reply, reason in cases:
+            self.reply = reply
+            with self.subTest(reason=reason), self.assertRaises(ToolError) as ctx, \
+                    self.assertLogs(mcp_server.logger, "INFO") if reply.data is None else contextlib.nullcontext():
+                await self.read()
+            self.assertIn(reason, str(ctx.exception))
+
+    async def test_plain_text_and_unlabelled_pages_are_read(self):
+        self.reply = Fetched("第一行\n\n第二行  結尾".encode("big5"), status=200, content_type="text/plain; charset=big5")
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            page = await self.read()
+        self.assertEqual((page["title"], page["text"]), ("", "第一行\n第二行 結尾"))
+        self.reply = Fetched(b"<p>no type</p>", status=200, content_type="")
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            self.assertEqual((await self.read())["text"], "no type")
+
+    async def test_long_text_is_cut_at_the_setting_and_marked(self):
+        self.reply = Fetched(("<p>" + "字" * 50 + "</p>").encode("utf-8"), status=200, content_type="text/html")
+        with mock.patch.object(mcp_server, "SEARCH_SETTINGS", SearchSettings(webpage_max_chars=10)), \
+                self.assertLogs(mcp_server.logger, "INFO"):
+            page = await self.read()
+        self.assertEqual((page["text"], page["truncated"]), ("字" * 10, True))
+
+    async def test_member_names_in_the_url_are_recorded_or_blocked(self):
+        with self.assertLogs(mcp_server.logger, "INFO") as logs:
+            await self.read("https://example.com/search?q=%E5%B0%8F%E4%B9%99")     # 小乙，百分比編碼
+        self.assertEqual(len(self.fetched), 1, "預設只記下、照讀")
+        self.assertIn("群友名字", logs.output[0])
+        block = SearchSettings(webpage_name_check="block")
+        askai_block = AskAIWebSettings().model_copy(update={"name_check": "block"})
+        with mock.patch.object(mcp_server, "SEARCH_SETTINGS", block), self.assertLogs(mcp_server.logger, "INFO"), \
+                self.assertRaises(ToolError) as ctx:
+            await self.read("https://example.com/小乙")
+        self.assertIn("群友的名字", str(ctx.exception))
+        self.assertEqual(len(self.fetched), 1)
+        # 文章編號、日期這類長數字不是識別碼：擋的模式下照樣讀；/askai 的設定也管不到讀網頁
+        with mock.patch.object(mcp_server, "SEARCH_SETTINGS", block), \
+                mock.patch.object(mcp_server, "AskAIWebSettings", lambda: askai_block), \
+                self.assertLogs(mcp_server.logger, "INFO") as logs:
+            await self.read("https://www.ptt.cc/bbs/C_Chat/M.1732000000.A.1F2.html")
+            await self.read("https://www.ettoday.net/news/20261128/3279896.htm")
+        self.assertEqual(len(self.fetched), 3)
+        self.assertFalse([line for line in logs.output if "的網址有" in line], logs.output)
+
+
+class PageTextTests(unittest.TestCase):
+    """網頁轉文字（`services.search.text.page_text`）：編碼、拿掉不是內文的部分、截斷時的半個字。"""
+
+    def test_the_declared_or_meta_charset_is_used(self):
+        big5 = "<html><head><title>巴哈姆特</title></head><body><p>鳴潮 攻略</p></body></html>".encode("big5")
+        self.assertEqual(page_text(big5, "text/html; charset=big5"), ("巴哈姆特", "鳴潮 攻略"))
+        meta = ('<html><head><meta charset="big5"><title>標題</title></head><body><p>內文</p></body></html>').encode("big5")
+        self.assertEqual(page_text(meta, "text/html"), ("標題", "內文"))
+
+    def test_og_title_when_there_is_no_title_and_body_without_main(self):
+        html = ('<html><head><meta property="og:title" content="OG 標題"></head><body><header>站名</header>'
+                '<div>內文一</div><div>內文二</div><footer>頁尾</footer></body></html>').encode("utf-8")
+        self.assertEqual(page_text(html, "text/html"), ("OG 標題", "內文一\n內文二"))
+
+    def test_a_page_wrapped_in_a_form_keeps_its_content(self):
+        # ASP.NET 的網頁整頁包在一個 <form> 裡：拿掉 <form> 就什麼都不剩，只拿掉表單的按鈕與選項
+        html = ('<html><head><title>中央社新聞</title></head><body><form method="post" action="./a.aspx" id="form1">'
+                '<input type="hidden" name="__VIEWSTATE" value="abc"><main><article><h1>標題</h1><p>新聞內文第一段</p>'
+                '<select><option>台北</option></select><textarea>留言</textarea><button>送出</button></article></main>'
+                '</form></body></html>').encode("utf-8")
+        self.assertEqual(page_text(html, "text/html; charset=utf-8"), ("中央社新聞", "標題\n新聞內文第一段"))
+
+    def test_a_character_cut_in_half_is_dropped_instead_of_garbling_the_page(self):
+        html = ("<html><body><p>" + "鳴潮" * 200).encode("utf-8")
+        cut = html[:-1]                                             # 最後一個字只剩兩個位元組
+        title, text = page_text(cut, "text/html", cut=True)
+        self.assertTrue(text.startswith("鳴潮鳴潮"), text[:20])
+        self.assertTrue(text.endswith("鳴"))
+        self.assertEqual(page_text(html, "text/html", cut=True)[1], "鳴潮" * 200, "完整的結尾不動")
+
+    @timing_sensitive
+    def test_many_blocks_side_by_side_take_linear_time(self):
+        # PTT 熱門文的推文是同一層的上萬個區塊；逐個在上層找自己的位置（加換行、拿掉標籤）要算十幾秒，期間 search-mcp
+        # 的其他查詢都在等
+        count = 20_000
+        html = ("<html><body><div>" + "<p>推</p><button>讚</button>" * count + "</div></body></html>").encode("utf-8")
+        started = time.monotonic()
+        _, text = page_text(html, "text/html")
+        elapsed = time.monotonic() - started
+        self.assertEqual(text, "\n".join(["推"] * count))
+        self.assertLess(elapsed, 5.0)
+        started = time.monotonic()
+        self.assertEqual(html_to_text(html.decode("utf-8")).count("推"), count)
+        self.assertLess(time.monotonic() - started, 5.0, "公告轉文字走同一套")
 
 
 class FakeClaude:

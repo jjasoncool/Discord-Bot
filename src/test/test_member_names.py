@@ -13,6 +13,8 @@
 - /askai 與插話的找人查詢會帶上 Discord 名字對到的人
 - 要送出網的查詢字：有識別碼（#尾碼、<@…>、長數字、email）或含群友的名字就擋下來（中文名字在任何位置都算、
   英文名字要整個字；純英數短於 3 字的片段不算）；正常的查詢不擋
+- 要讀的網址：百分比編碼（編兩次的也算）與 + 解開後，有群友的名字、<@…>、email 就擋；文章編號、日期、時間戳、
+  頁內錨點、套件版本號這類長數字與 `#數字` 不算
 
 執行：
     cd src && python -m unittest test.test_member_names -v
@@ -128,6 +130,37 @@ class QueryGuardTests(unittest.TestCase):
 
     def test_short_english_fragments_do_not_count(self):
         self.assertIsNone(self.guard("either or 用法"), "「or」這種兩個字母的名字片段不算")
+
+
+class UrlGuardTests(unittest.TestCase):
+    """讀網頁前的網址檢查（`url_names_member`）：網址裡的長數字是文章編號與日期，只認名字、<@…>、email。"""
+
+    PARTS = QueryGuardTests.PARTS
+
+    def guard(self, url):
+        return mn.url_names_member(url, self.PARTS)
+
+    def test_article_numbers_dates_and_anchors_pass(self):
+        # 這些照查詢字的規則都會被當成識別碼（8 位以上的數字、#數字），搜到的網址四分之一會中
+        for url in ("https://www.ptt.cc/bbs/C_Chat/M.1732000000.A.1F2.html",
+                    "https://www.ettoday.net/news/20261128/3279896.htm",
+                    "https://www.chinatimes.com/realtimenews/20261118001271-260405",
+                    "https://www.zhihu.com/question/1932958329321292838",
+                    "https://forum.gamer.com.tw/C.php?bsn=74934&snA=11843#12345",
+                    "https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js",
+                    "https://medium.com/@writer/some-story-1a2b3c"):
+            with self.subTest(url=url):
+                self.assertIsNone(self.guard(url))
+
+    def test_names_mentions_and_emails_are_caught_even_when_encoded(self):
+        cases = (("https://www.google.com/search?q=%E7%B3%AF%E7%B3%AF+%E7%94%9F%E6%97%A5", "群友名字"),   # 糯糯 生日
+                 ("https://example.com/a?q=%25E7%25B3%25AF%25E7%25B3%25AF", "群友名字"),               # 編兩次
+                 ("https://example.com/users/rie/posts", "群友名字"),
+                 ("https://example.com/?who=%3C%40430244604688990212%3E", "識別碼"),
+                 ("https://example.com/?mail=someone%40example.com", "識別碼"))
+        for url, reason in cases:
+            with self.subTest(url=url):
+                self.assertEqual(self.guard(url), reason)
 
 
 class NameMapTests(unittest.TestCase):
