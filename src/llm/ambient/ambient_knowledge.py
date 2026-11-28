@@ -1342,9 +1342,9 @@ _sleep = asyncio.sleep
 
 def main_guild(bot):
     """主伺服器：群主（`OWNER_ID`）擁有的那一個。群內用語的佐證只算這裡的訊息：別的伺服器的梗不該帶進這裡的對話。"""
-    from utils.discord_members import bot_owner_id
+    from utils.discord_members import bot_owner_id, served_guilds
     owner = bot_owner_id()
-    return next((g for g in getattr(bot, "guilds", ()) or () if owner and getattr(g, "owner_id", None) == owner), None)
+    return next((g for g in served_guilds(bot) if owner and getattr(g, "owner_id", None) == owner), None)
 
 
 @dataclass

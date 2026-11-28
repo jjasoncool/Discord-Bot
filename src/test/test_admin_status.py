@@ -406,6 +406,15 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         self.guild.get_channel = lambda cid: None
         self.assertIn("找不到頻道", (await admin_status.discord_perm_status(self.bot)).text)
 
+    async def test_a_kept_foreign_server_does_not_skip_the_permission_check(self):
+        # 群主按了「留著」的別人的伺服器也在 bot.guilds 裡：服務的只有一個，照樣檢查它的權限
+        self.guild.owner_id = OWNER
+        self.bot.guilds = [SimpleNamespace(id=900, owner_id=7), self.guild]
+        self.channel_perms[11] = perms(send_messages=False)
+        status = await admin_status.discord_perm_status(self.bot)
+        self.assertEqual("alert", status.level, status.text)
+        self.assertIn("官方文章更新（<#11>）缺「發送訊息」", status.text)
+
     async def test_the_sponsor_channel_needs_the_thread_permissions(self):
         self.registry.append(ChannelSetting("乾爹頻道", TEXT, "sponsor_channel_id", discord.Color.magenta(), "乾爹"))
         self.config.data["sponsor_channel_id"] = 11

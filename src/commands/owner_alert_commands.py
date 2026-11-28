@@ -14,6 +14,10 @@
 - `OwnerAlertCommands.probe_lemonade()`：只探測不清紀錄（面板「全部重測」用；那一列自己的「重測」才清自癒紀錄）。
 - `OwnerAlertCommands.check_backend_restarts()`：每分鐘一次：自癒放棄中的模型行程換了（群主重啟了 Lemonade）就自動重新偵測、私訊結果。
 - `RetestButton`：DynamicItem，custom_id `owner:retest:<kind>:<key>`，警報私訊上那顆，重啟後照樣能按。
+- `OwnerAlertCommands.notify_foreign_guild(guild)`／`foreign_guild_text(guild)`：bot 被拉進別人的伺服器（擁有者不是群主）時
+  私訊群主那個伺服器的樣子；`on_guild_join` 與 `on_ready`（還沒按「留著」的，每個行程一次）叫它。
+- `GuildAccessButton`：DynamicItem，custom_id `guild_access:<keep|leave>:<伺服器 id>`，那則私訊上的「留著」「退出」；
+  `handle_guild_access` 處理。處置紀錄在 `settings/runtime/guild_access.json`（`GUILD_ACCESS_FILE`），bot 離開時拿掉。
 
 規則：
 - 按鈕只有群主能用（`_ACCESS`）；要放寬到管理員只改那一行。
@@ -24,6 +28,8 @@
   有重新偵測、有重開偵測的地方才自癒。
 
 例外與決策：
+- 別人的伺服器不自動退出：群主不反對別人邀請，但要知道、由他決定。不管留不留，bot 在那邊都不服務（點歌綁在主伺服器的
+  固定語音頻道，別的功能會碰本地模型或我們的資料），「留著」只是不再提醒。邀請的人要對方給了「檢視稽核紀錄」才查得到。
 - 私訊裡的文字不回：管理主控台只由 /server_manager 叫出來（私訊的對話留給之後的 AI 私聊）。
 - 解除時回寫原本那則私訊（補一行「已恢復」、按鈕停用）；訊息與最後寫上去的文字記在記憶體，重啟就忘——重啟後舊訊息上的按鈕還是能按。
 - 通知一則一則依序送（同一把先「壞了」後「好了」時，回寫才找得到前一則）。
@@ -47,10 +53,11 @@ from discord.ext import commands
 from commands import admin_status
 from llm.client import lemonade_admin
 from services.llm_service import LLMService, ProbeResult
+from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ
-from utils import owner_alerts
+from utils import owner_alerts, runtime_file
 from utils.background_tasks import periodic, spawn, supervise
-from utils.discord_members import bot_owner_id, require_access, resolve_user
+from utils.discord_members import bot_owner_id, guild_allowed, require_access, resolve_user, served_guilds
 from utils.discord_content import edit_screen
 from utils.dm_notifier import send_dm
 from utils.owner_alerts import Alert, RetestResult, Status
@@ -66,6 +73,22 @@ _NOT_LOADED = "狀態功能目前沒有在運作，請看 log。"
 _RESTART_CHECK_SECONDS = 60
 #: Discord 一則訊息的長度上限（留一點餘裕）
 _MESSAGE_MAX = 1900
+
+GUILD_TEMPLATE = r"guild_access:(?P<action>keep|leave):(?P<guild_id>[0-9]{1,25})"
+#: 別人的伺服器群主怎麼處置（bot 寫）：{"guilds": {"<id>": {"state", "name", "owner_id", "seen_at", "decided_at"}}}
+GUILD_ACCESS_FILE = runtime_path("guild_access.json")
+#: 群主按了「留著」：bot 待在那邊但不服務，之後不再提醒；沒有紀錄或還沒決定的每次開機提醒一次
+GUILD_KEPT = "kept"
+GUILD_PENDING = "pending"
+#: 私訊裡列出的權限：給了這些，那個伺服器的人能透過 bot 做的事比較多
+_NOTABLE_PERMISSIONS = (
+    ("administrator", "系統管理員"), ("manage_guild", "管理伺服器"), ("manage_roles", "管理身分組"),
+    ("manage_channels", "管理頻道"), ("manage_webhooks", "管理 Webhook"), ("kick_members", "踢出成員"),
+    ("ban_members", "封鎖成員"), ("moderate_members", "禁言成員"), ("manage_messages", "管理訊息"),
+    ("mention_everyone", "提及 @everyone"), ("view_audit_log", "檢視稽核紀錄"),
+)
+#: 私訊裡最多列幾位我們的群友
+_MEMBERS_LISTED = 10
 
 
 def _stamp() -> str:
@@ -122,6 +145,48 @@ class RetestButton(discord.ui.DynamicItem[discord.ui.Button], template=RETEST_TE
         await cog.handle_retest(interaction, self.kind, self.key)
 
 
+class GuildAccessButton(discord.ui.DynamicItem[discord.ui.Button], template=GUILD_TEMPLATE):
+    """別人的伺服器那則私訊上的「留著」「退出」：custom_id 帶動作與伺服器 id，重啟後照樣能按。"""
+
+    def __init__(self, action: str, guild_id: int, *, disabled: bool = False):
+        label, emoji, style = (("留著", "📌", discord.ButtonStyle.secondary) if action == "keep"
+                               else ("退出", "🚪", discord.ButtonStyle.danger))
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style, disabled=disabled,
+                                           custom_id=f"guild_access:{action}:{int(guild_id)}"))
+        self.action = action
+        self.guild_id = int(guild_id)
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["action"], int(match["guild_id"]), disabled=item.disabled)
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = _cog(interaction)
+        if cog is None:
+            await safe_send_interaction_message(interaction, _NOT_LOADED, ephemeral=True)
+            return
+        await cog.handle_guild_access(interaction, self.action, self.guild_id)
+
+
+def _guild_records() -> dict:
+    return dict(runtime_file.load(GUILD_ACCESS_FILE).get("guilds") or {})
+
+
+def _save_guild_record(guild_id: int, record: Optional[dict]) -> None:
+    """寫一個伺服器的處置紀錄；`record` 是 None 就拿掉（bot 已經不在那裡）。"""
+    records = _guild_records()
+    if record is None:
+        if records.pop(str(guild_id), None) is None:
+            return
+    else:
+        records[str(guild_id)] = record
+    runtime_file.update(GUILD_ACCESS_FILE, guilds=records)
+
+
+def _local(when: Optional[datetime]) -> str:
+    return when.astimezone(APP_TZ).strftime("%m-%d %H:%M") if when else "不明"
+
+
 class OwnerAlertCommands(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -133,9 +198,11 @@ class OwnerAlertCommands(commands.Cog):
         self._restart_watch: Optional[asyncio.Task] = None
         #: 自動重測時顯示卡被佔著、沒測到的模型：下一分鐘再測
         self._recheck: set[str] = set()
+        #: 這個行程已經私訊過的別人的伺服器（on_ready 在重連時會再觸發，不重複私訊）
+        self._guild_notified: set[int] = set()
 
     async def cog_load(self):
-        self.bot.add_dynamic_items(RetestButton, *admin_status.DYNAMIC_ITEMS)
+        self.bot.add_dynamic_items(RetestButton, GuildAccessButton, *admin_status.DYNAMIC_ITEMS)
         owner_alerts.register(lemonade_admin.ALERT_KIND, title="模型後端（Lemonade）",
                               retest=self.retest_lemonade, status=self.lemonade_status)
         admin_status.register_kinds(self.bot)
@@ -154,7 +221,7 @@ class OwnerAlertCommands(commands.Cog):
             self._restart_watch = None
         lemonade_admin.allow_heal(False)
         owner_alerts.set_listener(None)
-        self.bot.remove_dynamic_items(RetestButton, *admin_status.DYNAMIC_ITEMS)
+        self.bot.remove_dynamic_items(RetestButton, GuildAccessButton, *admin_status.DYNAMIC_ITEMS)
 
     # ---------- 通知 ----------
 
@@ -249,6 +316,126 @@ class OwnerAlertCommands(commands.Cog):
         # 這次重測解除的警報（含從面板按的那一把、順便解除的另一顆模型），它們的私訊都標成已恢復
         for pair in before - after:
             await self._mark_resolved(*pair)
+
+    # ---------- 別人的伺服器 ----------
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        """開機（與重連）時：bot 在別人的伺服器、群主還沒按「留著」的，每個行程私訊一次。"""
+        records = await asyncio.to_thread(_guild_records)
+        for guild in list(self.bot.guilds):
+            if guild_allowed(guild) or guild.id in self._guild_notified:
+                continue
+            if (records.get(str(guild.id)) or {}).get("state") == GUILD_KEPT:
+                continue
+            await self.notify_foreign_guild(guild)
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild: discord.Guild):
+        if not guild_allowed(guild):
+            await self.notify_foreign_guild(guild)
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild):
+        """bot 離開（群主按了退出、或被對方踢掉）：紀錄拿掉，下次再被拉進去會重新私訊。"""
+        self._guild_notified.discard(guild.id)
+        if not guild_allowed(guild):
+            await asyncio.to_thread(_save_guild_record, guild.id, None)
+            logger.warning("bot 已離開別人的伺服器 %s（%s）", guild.name, guild.id)
+
+    async def notify_foreign_guild(self, guild: discord.Guild) -> Optional[discord.Message]:
+        """被拉進別人的伺服器：記成「等群主決定」、私訊群主那個伺服器的樣子，附「留著」「退出」。
+
+        bot 在那裡什麼都不做（`discord_bot` 的事件與指令總入口擋掉），所以這則私訊只是請群主決定要不要留。"""
+        self._guild_notified.add(guild.id)
+        records = await asyncio.to_thread(_guild_records)
+        record = dict(records.get(str(guild.id)) or {})
+        if record.get("state") != GUILD_KEPT:
+            record.update(state=GUILD_PENDING, name=guild.name, owner_id=guild.owner_id,
+                          seen_at=record.get("seen_at") or datetime.now(APP_TZ).isoformat())
+            await asyncio.to_thread(_save_guild_record, guild.id, record)
+        text = await self.foreign_guild_text(guild)
+        logger.warning("bot 在別人的伺服器 %s（%s，擁有者 %s），已私訊群主", guild.name, guild.id, guild.owner_id)
+        owner_id = bot_owner_id()
+        if not owner_id:
+            logger.warning("OWNER_ID 沒設定，別人的伺服器 %s 的通知沒送", guild.id)
+            return None
+        user = await resolve_user(self.bot, owner_id)
+        return await send_dm(user, content=text[:_MESSAGE_MAX],
+                             view=_view(GuildAccessButton("keep", guild.id), GuildAccessButton("leave", guild.id)))
+
+    async def foreign_guild_text(self, guild: discord.Guild) -> str:
+        """給群主看的那個伺服器：名稱、人數、擁有者、誰什麼時候拉的、給了哪些權限、裡面有哪些我們的群友。"""
+        ours = {member.id: member for home in served_guilds(self.bot) for member in home.members}
+        humans = [member for member in guild.members if not member.bot]
+        owner = guild.get_member(guild.owner_id) if guild.owner_id else None
+        owner_home = ours.get(guild.owner_id)
+        owner_line = f"{getattr(owner, 'name', None) or '不明'}（{guild.owner_id}）"
+        owner_line += f"，在主伺服器的暱稱是「{owner_home.display_name}」" if owner_home else "，不在主伺服器"
+        me = guild.me
+        permissions = getattr(me, "guild_permissions", None)
+        notable = [label for attr, label in _NOTABLE_PERMISSIONS if permissions and getattr(permissions, attr, False)]
+        members = [ours[member.id].display_name for member in humans if member.id in ours]
+        listed = "、".join(members[:_MEMBERS_LISTED]) + (f" 等 {len(members)} 人" if len(members) > _MEMBERS_LISTED else "")
+        lines = [
+            "🔔 機器人被拉進別人的伺服器。在你決定之前，它在那邊什麼都不做：指令一律回「只在群主的伺服器提供服務」，訊息不讀、不存。",
+            f"伺服器：{guild.name}（{guild.id}），{guild.member_count or len(guild.members)} 人"
+            f"（真人 {len(humans)}、機器人 {len(guild.members) - len(humans)}）",
+            f"擁有者：{owner_line}",
+            f"誰拉的：{await self._inviter_line(guild)}",
+            f"機器人加入的時間：{_local(getattr(me, 'joined_at', None))}",
+            f"給了機器人的權限：{'、'.join(notable) if notable else '只有一般權限'}",
+            f"裡面的主伺服器群友：{listed if members else '沒有'}",
+            "「留著」：機器人待在那邊，但一樣不提供任何服務，之後不再提醒。「退出」：機器人離開那個伺服器。",
+        ]
+        return "\n".join(lines)
+
+    async def _inviter_line(self, guild: discord.Guild) -> str:
+        """稽核紀錄裡把這個 bot 加進去的那一筆；對方沒給「檢視稽核紀錄」就查不到（只知道擁有者）。"""
+        permissions = getattr(guild.me, "guild_permissions", None)
+        if not permissions or not permissions.view_audit_log:
+            return "查不到（對方沒給機器人看稽核紀錄的權限）"
+        try:
+            async for entry in guild.audit_logs(limit=20, action=discord.AuditLogAction.bot_add):
+                if getattr(entry.target, "id", None) == self.bot.user.id:
+                    who = entry.user
+                    return f"{getattr(who, 'name', None) or '不明'}（{getattr(who, 'id', '?')}），{_local(entry.created_at)}"
+        except discord.HTTPException as exc:
+            return f"查不到（讀稽核紀錄失敗：{exc}）"
+        return "查不到（稽核紀錄裡沒有這筆）"
+
+    async def handle_guild_access(self, interaction: discord.Interaction, action: str, guild_id: int) -> None:
+        """群主按「留著」或「退出」：結果補在那則私訊底下；留著之後「退出」照樣能按。"""
+        if not await require_access(interaction, **_ACCESS):
+            return
+        guild = self.bot.get_guild(guild_id)
+        if action == "leave":
+            if guild is None:
+                line, buttons = "機器人已經不在那個伺服器了", (False, False)
+            else:
+                try:
+                    await guild.leave()
+                    line, buttons = f"🚪 {_stamp()} 已退出「{guild.name}」", (False, False)
+                except discord.HTTPException as exc:
+                    logger.warning("退出伺服器 %s 失敗：%s", guild_id, exc)
+                    line, buttons = f"❌ {_stamp()} 退出失敗：{exc}", (True, True)
+        else:
+            if guild is None:
+                line, buttons = "機器人已經不在那個伺服器了", (False, False)
+            else:
+                record = dict((await asyncio.to_thread(_guild_records)).get(str(guild_id)) or {})
+                record.update(state=GUILD_KEPT, name=guild.name, owner_id=guild.owner_id,
+                              decided_at=datetime.now(APP_TZ).isoformat())
+                await asyncio.to_thread(_save_guild_record, guild_id, record)
+                line, buttons = f"📌 {_stamp()} 已留著：機器人待在那邊，但不提供任何服務", (False, True)
+        keep_on, leave_on = buttons
+        content = _append_line(getattr(interaction.message, "content", "") or "", line)
+        try:
+            await interaction.response.edit_message(content=content, view=_view(
+                GuildAccessButton("keep", guild_id, disabled=not keep_on),
+                GuildAccessButton("leave", guild_id, disabled=not leave_on)))
+        except discord.HTTPException as exc:
+            logger.warning("回寫伺服器處置結果失敗（%s）：%s", guild_id, exc)
 
     # ---------- 狀態 ----------
 
