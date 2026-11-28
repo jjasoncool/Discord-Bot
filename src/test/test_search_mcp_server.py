@@ -4,10 +4,12 @@
   - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有給 Hermes 的網路搜尋
     （`internet_search`）與讀網頁（`read_webpage`），/askai 與插話讀清單時濾掉（`HERMES_ONLY_TOOLS`）
   - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
-    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串、解析在別的執行緒（不卡住其他查詢）；只讀網頁與純文字；回標題、轉址後的網址、
-    拿掉腳本與導覽列頁首頁尾的內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的
-    群友名字照 `name_check` 記下或擋。網頁的編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼；
-    同一層有上萬個區塊（PTT 熱門文的推文）也只花線性的時間（公告轉文字走同一套）
+    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串；只讀網頁與純文字；回標題、
+    轉址後的網址、內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的群友名字
+    照 `name_check` 記下或擋；解析在別的執行緒（大網頁要算一兩秒，不能卡住 search-mcp 的其他查詢）
+  - 網頁轉文字：拿掉腳本、表單的按鈕與選項、導覽列、頁首頁尾；包在 <form> 裡的內容照留（ASP.NET 的網頁整頁包在
+    裡面）；編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼；同一層有上萬個區塊（PTT 熱門文的
+    推文）也只花線性的時間（公告轉文字走同一套）
   - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
     bot 還沒匯出名字片段時也當成有問題；說明裡要求 query 只放 2～3 個詞（Hermes 讀不到 /askai 的規則檔）
   - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（密鑰是通知的共用密鑰、網址沒設就不用）；bot 回 402 的那句
@@ -405,6 +407,14 @@ class PageTextTests(unittest.TestCase):
         html = ('<html><head><meta property="og:title" content="OG 標題"></head><body><header>站名</header>'
                 '<div>內文一</div><div>內文二</div><footer>頁尾</footer></body></html>').encode("utf-8")
         self.assertEqual(page_text(html, "text/html"), ("OG 標題", "內文一\n內文二"))
+
+    def test_a_page_wrapped_in_a_form_keeps_its_content(self):
+        # ASP.NET 的網頁整頁包在一個 <form> 裡：拿掉 <form> 就什麼都不剩，只拿掉表單的按鈕與選項
+        html = ('<html><head><title>中央社新聞</title></head><body><form method="post" action="./a.aspx" id="form1">'
+                '<input type="hidden" name="__VIEWSTATE" value="abc"><main><article><h1>標題</h1><p>新聞內文第一段</p>'
+                '<select><option>台北</option></select><textarea>留言</textarea><button>送出</button></article></main>'
+                '</form></body></html>').encode("utf-8")
+        self.assertEqual(page_text(html, "text/html; charset=utf-8"), ("中央社新聞", "標題\n新聞內文第一段"))
 
     def test_a_character_cut_in_half_is_dropped_instead_of_garbling_the_page(self):
         html = ("<html><body><p>" + "鳴潮" * 200).encode("utf-8")

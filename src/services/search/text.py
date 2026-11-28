@@ -34,8 +34,10 @@ _BLOCK_TAGS = ["p", "div", "li", "br", "tr", "table", "ul", "ol", "section",
 #: 外部網頁多斷行的區塊（表格的格子、引文、程式碼、圖說）：公告不需要，網頁不斷的話相鄰兩格的字會黏在一起
 _PAGE_BLOCK_TAGS = _BLOCK_TAGS + ["article", "main", "header", "footer", "blockquote", "pre", "td", "th", "dd", "dt",
                                   "figcaption"]
-#: 外部網頁裡一定不是內文的：腳本、樣式、圖示、內嵌框、表單、按鈕、導覽列、側欄
-_PAGE_DROP_TAGS = ["script", "style", "noscript", "template", "svg", "iframe", "form", "button", "nav", "aside"]
+#: 外部網頁裡一定不是內文的：腳本、樣式、圖示、內嵌框、表單的按鈕與選項、導覽列、側欄。
+#: <form> 本身不拿掉：ASP.NET 的網頁（政府、新聞網站常見）整頁的內容都包在一個 <form> 裡
+_PAGE_DROP_TAGS = ["script", "style", "noscript", "template", "svg", "iframe", "button", "select", "textarea",
+                   "datalist", "nav", "aside"]
 #: 頁首頁尾：不在內文（<article>、<main>）裡的是網站的選單與版權宣告
 _PAGE_FRAME_TAGS = ("header", "footer")
 _CONTENT_TAGS = ("article", "main")
