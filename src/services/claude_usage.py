@@ -76,7 +76,7 @@
 - 一期從結算日 00:00（本機時區）起算。結算日在 `settings/runtime/claude_billing.json` 的 `billing_day`（主控台設），
   沒設或寫錯當成每月 1 號；那個月沒有那一天（31 號遇到小月）就用那個月的最後一天。沒設時這個行程第一次預扣就私訊
   群主一次（設了就解除）：期間算錯，每天能花多少、哪天重置都跟著錯。
-- 兩個自我檢查都只通知、不擋：結算日沒設；Anthropic 說額度不足（`anote_credit_out`）但帳上這期還沒用到總額（別處也在用
+- 兩個自我檢查都只通知、不擋：結算日沒設；Anthropic 說額度不足（`anote_credit_out`）但帳上這期還沒用到總額的 97%（別處也在用
   這份額度，或結算日設錯、帳的期間跟附送額度對不上）。
 - 表在第一次用到時才建（每個行程一次）；只新增與更新，不刪。乾爹的 Discord id 在表裡存整數，程式這邊（`Charge.user_id`）是字串。之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
 - 資料庫的工作丟到這裡自己的單一執行緒：預設的執行緒池只有幾條，被向量查詢、載入模型佔著時，預扣會排在後面。
@@ -127,6 +127,9 @@ BILLING_PATH = runtime_path("claude_billing.json")
 ALERT_KIND = "claude_budget"
 BILLING_DAY_ALERT = "billing_day"
 CREDIT_ALERT = "credit_early"
+#: Anthropic 說額度不足時，帳上用到總額的這麼多成以上就當成正常用完（帳跟 Anthropic 本來就差一點：四捨五入、快取的計價、
+#: 入帳的時間差），不私訊「提早用完」；期末用完由這期總額 100% 那則門檻通知
+_CREDIT_MATCH_RATIO = 0.97
 #: 夜間工作（夜間資料庫的晚上、早上兩輪）記帳用的功能代號：這兩種另外照「今天夜間能花多少」擋
 NIGHTLY_JOB_FEATURES = ("knowledge_evening", "knowledge_morning")
 #: Hermes 工作編號的開頭：夜間工作區裡 ref 是工作編號的那幾筆是夜間工作叫的（例如它的 Claude 網搜備援，功能是 web_fallback）
@@ -767,14 +770,14 @@ class ClaudeLedger(PgStore):
         return reservation
 
     async def anote_credit_out(self) -> None:
-        """Anthropic 回「額度不足」：帳上這期還沒用到總額就通知群主（別處也在用這份額度，或結算日設錯）。帳讀不到只記一行，
-        不影響呼叫端原本的錯誤處理。"""
+        """Anthropic 回「額度不足」：帳上這期還沒用到總額的 97%（`_CREDIT_MATCH_RATIO`）就通知群主（別處也在用這份額度，或
+        結算日設錯）；用到 97% 以上當成正常用完，差的那一點是帳本來就有的誤差。帳讀不到只記一行，不影響呼叫端原本的錯誤處理。"""
         try:
             today = await self._run(self.budget_today)
         except LedgerError as exc:
             logger.warning("Anthropic 說額度不足，但讀不到帳、沒辦法核對：%s", exc)
             return
-        if today.spent_usd >= today.total_usd:
+        if today.spent_usd >= today.total_usd * _CREDIT_MATCH_RATIO:
             return
         owner_alerts.emit(ALERT_KIND, CREDIT_ALERT,
                           f"Anthropic 說 API 額度不足，但帳上這期才用了 ${today.spent_usd:.2f}（總額 ${today.total_usd:g}）："

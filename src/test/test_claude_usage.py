@@ -690,9 +690,13 @@ class LedgerTests(unittest.TestCase):
         self.assertIn("帳上這期才用了 $0.50（總額 $1.5）", emitted[0][3])
         self.assertIn("結算日設錯", emitted[0][3])
         emitted.clear()
-        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 1.0)
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 0.9)
         asyncio.run(self.ledger.anote_credit_out())
-        self.assertEqual([], emitted, "帳上也用完了：照帳本來就該停，不用另外講")
+        self.assertEqual([("claude_budget", "credit_early")], [e[:2] for e in emitted], "1.40／1.5 不到 97%：照樣講")
+        emitted.clear()
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 0.06)
+        asyncio.run(self.ledger.anote_credit_out())
+        self.assertEqual([], emitted, "帳上用到 97% 以上（1.46／1.5）：帳本來就差一點，當成正常用完，不用另外講")
         self.db.fail = True
         with self.assertLogs(cu.logger, "WARNING"):
             asyncio.run(self.ledger.anote_credit_out())
