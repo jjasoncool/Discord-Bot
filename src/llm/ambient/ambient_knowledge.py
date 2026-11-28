@@ -66,14 +66,18 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Callable, Iterable, NamedTuple, Optional
+from typing import Any, Callable, Iterable, Literal, NamedTuple, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from llm.persona.member_names import (
     exported_name_parts, member_names_from_guild, name_parts, names_member, query_names_member,
 )
+from llm.prompt.answer_line import json_value
 from llm.retrievers.web.tools import ANSWER_KINDS, WEB_SEARCH_TOOL
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError, Published, Sighting
 from sys_settings import switches
+from sys_settings.paths import PROMPTS_DIR
 from sys_settings.time_settings import APP_TZ
 from utils.background_tasks import spawn
 from utils.chinese_text import is_boundary, script_of
@@ -710,3 +714,124 @@ def collect_slang(guild, member_names) -> int:
     written = KnowledgeStore().add_sightings(sightings) if sightings else 0
     logger.info("夜間候選（群內流行語）：%d 個詞、%d 則佐證，新寫 %d 筆", len({s.term for s in sightings}), len(sightings), written)
     return written
+
+
+# ══════════════ 夜間這一半：交給 Hermes 的工作說明與它交回來的 JSON ══════════════
+
+#: 三份工作說明（熱讀，改檔下一輪就生效）：晚上查詞、早上整理新聞、本地補寫草稿。工作包一律放工作的 input，不拼進說明
+NIGHT_JOB_PATH = PROMPTS_DIR / "knowledge_night_job.txt"
+MORNING_JOB_PATH = PROMPTS_DIR / "knowledge_morning_job.txt"
+LOCAL_DRAFT_PATH = PROMPTS_DIR / "knowledge_local_draft.txt"
+#: 用量帳上夜間工作的功能名（跟用量帳那邊、主控台的叫法同一組字）
+FEATURE_EVENING = "knowledge_evening"
+FEATURE_MORNING = "knowledge_morning"
+#: 晚上那件快到時間或預算時請它收尾的話（研究的那句是寫報告，這裡是照格式交出已查好的）
+NIGHT_WRAP_UP = "快到時間或預算上限了：不要再查新的詞，把已經查好的照格式交出來，還沒查完的那幾個寫 skip。"
+MORNING_WRAP_UP = "快到時間或預算上限了：用已經整理好的照格式交出來。"
+
+#: 模型寫回來的欄位最多幾個字（擋寫不停的；真正的字數上限照設定在內容檢查擋）
+_HARD_TEXT = 600
+_HARD_QUOTE = 600
+_HARD_URL = 1000
+Category = Literal["news", "version", "meme", "group", "tech", "game", "acg", "event"]
+EventCategory = Literal["tech", "game", "acg", "event"]
+
+
+class WebEvidenceItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    url: str = Field(min_length=1, max_length=_HARD_URL)
+    quote: str = Field(default="", max_length=_HARD_QUOTE)
+    page_date: Optional[date] = None
+
+
+class MessageEvidenceItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    ref: str = Field(pattern=r"^m\d{1,3}$")
+    quote: str = Field(default="", max_length=_HARD_QUOTE)
+
+
+class NightItem(BaseModel):
+    """晚上（與本地補寫）交回來的一項：一個詞（c）、一條本地草稿（d）或一條到期重查（v）的結論與佐證。"""
+    model_config = ConfigDict(extra="ignore")
+    ref: str = Field(pattern=r"^[cdv]\d{1,3}$")
+    decision: Literal["write", "skip"]
+    skip_reason: str = Field(default="", max_length=_HARD_TEXT)
+    kind: Literal["public", "group", "both"] = "public"
+    category: Category = "meme"
+    aliases: list[str] = Field(default_factory=list, max_length=12)
+    meaning: str = Field(default="", max_length=_HARD_TEXT)
+    group_usage: str = Field(default="", max_length=_HARD_TEXT)
+    event_date: Optional[date] = None
+    active_from: Optional[date] = None
+    active_to: Optional[date] = None
+    event_ref: Optional[str] = Field(default=None, pattern=r"^e\d{1,3}$")
+    web_evidence: list[WebEvidenceItem] = Field(default_factory=list, max_length=8)
+    message_evidence: list[MessageEvidenceItem] = Field(default_factory=list, max_length=8)
+
+
+class MorningEntity(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str = Field(min_length=1, max_length=60)
+    aliases: list[str] = Field(default_factory=list, max_length=8)
+
+
+class MorningEvent(BaseModel):
+    """早上交回來的一件事（JSON 裡的日期欄叫 `date`）。"""
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    event_date: date = Field(alias="date")
+    title: str = Field(min_length=1, max_length=_HARD_TEXT)
+    summary: str = Field(min_length=1, max_length=_HARD_TEXT)
+    category: EventCategory
+    entities: list[MorningEntity] = Field(default_factory=list, max_length=8)
+    sources: list[str] = Field(min_length=1, max_length=12)
+    same_as: Optional[str] = Field(default=None, pattern=r"^e\d{1,3}$")
+
+
+class Parsed(NamedTuple):
+    """讀出來的幾項、丟掉幾項（格式不對、代號不在這一批、重複）、整段讀不出 JSON（`readable=False`）。"""
+    items: list
+    dropped: int
+    readable: bool
+
+
+def _parse_list(text: str, key: str, model: type[BaseModel], keep: Callable[[Any], bool]) -> Parsed:
+    """整段 JSON 拿出來（`json_value`），再一項一項驗：壞的那一項丟掉，其他照收。"""
+    data = json_value(text or "", dict)
+    raw = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return Parsed([], 0, False)
+    items, dropped = [], 0
+    for value in raw:
+        try:
+            item = model.model_validate(value)
+        except ValidationError:
+            dropped += 1
+            continue
+        if keep(item):
+            items.append(item)
+        else:
+            dropped += 1
+    return Parsed(items, dropped, True)
+
+
+def parse_night_items(text: str, refs: Iterable[str]) -> Parsed:
+    """晚上（與本地補寫）的 `{"items": [...]}`：代號要是這一批給過的、同一個代號只收第一項。"""
+    allowed, seen = set(refs), set()
+
+    def keep(item: NightItem) -> bool:
+        if item.ref not in allowed or item.ref in seen:
+            return False
+        seen.add(item.ref)
+        return True
+
+    return _parse_list(text, "items", NightItem, keep)
+
+
+def parse_morning_events(text: str, sources: Iterable[str], events: Iterable[str] = ()) -> Parsed:
+    """早上的 `{"events": [...]}`：來源代號都要是這一包的、`same_as` 要是給過的事件代號。"""
+    source_refs, event_refs = set(sources), set(events)
+
+    def keep(item: MorningEvent) -> bool:
+        return set(item.sources) <= source_refs and (item.same_as is None or item.same_as in event_refs)
+
+    return _parse_list(text, "events", MorningEvent, keep)

@@ -21,6 +21,8 @@
     不能讀的頻道不收；生成完就收
   - 群內流行語：佐證要是那個人講的、沒被刪、原樣有這個詞、在能讀的頻道（私人討論串、排除的頻道不算），核對完還有 ≥2 人
     才收，每則佐證一列；開關關著、清單沒設不收
+  - 夜間交回來的 JSON：整段拿出來（圍欄、前後夾說明都照收）再一項一項驗，壞的那一項丟掉、其他照收；代號不在這一批、
+    類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -671,6 +673,69 @@ class JsonValueTests(unittest.TestCase):
         self.assertIsNone(json_value("", list))
         with self.assertRaises(ValueError):
             json_value("{}", str)
+
+
+
+class NightJsonTests(unittest.TestCase):
+    ITEM = {"ref": "c1", "decision": "write", "kind": "public", "category": "meme", "meaning": "原意",
+            "web_evidence": [{"url": "https://a.example/1", "quote": "照抄的原文", "page_date": "2026-11-20"}],
+            "message_evidence": [{"ref": "m1", "quote": "群友說的"}]}
+
+    def test_a_broken_item_drops_only_that_item(self):
+        import json
+
+        broken = dict(self.ITEM, ref="c2", category="sports")              # 類別不認得
+        unknown = dict(self.ITEM, ref="c9")                                # 不在這一批
+        bad_date = dict(self.ITEM, ref="c3", event_date="昨天")
+        runaway = dict(self.ITEM, ref="c4", meaning="字" * 5000)           # 寫不停
+        twice = dict(self.ITEM, meaning="重複的第二項")
+        text = "好的，結果如下：\n```json\n" + json.dumps({"items": [self.ITEM, broken, unknown, bad_date, runaway, twice,
+                                                                     "not a dict"]}, ensure_ascii=False) + "\n```\n以上。"
+        parsed = ak.parse_night_items(text, {"c1", "c2", "c3", "c4"})
+        self.assertTrue(parsed.readable)
+        self.assertEqual(["c1"], [item.ref for item in parsed.items])
+        self.assertEqual("原意", parsed.items[0].meaning, "同一個代號只收第一項")
+        self.assertEqual(6, parsed.dropped)
+        self.assertEqual(date(2026, 11, 20), parsed.items[0].web_evidence[0].page_date)
+        self.assertFalse(ak.parse_night_items("查不到，抱歉", {"c1"}).readable)
+        self.assertFalse(ak.parse_night_items('{"result": []}', {"c1"}).readable)
+
+    def test_skip_items_need_only_the_reason_and_refs_have_a_shape(self):
+        parsed = ak.parse_night_items('{"items": [{"ref": "d1", "decision": "skip", "skip_reason": "查不到"},'
+                                      ' {"ref": "x1", "decision": "skip"}, {"ref": "v1", "decision": "maybe"}]}',
+                                      {"d1", "x1", "v1"})
+        self.assertEqual(["d1"], [item.ref for item in parsed.items])
+        bad_ref = dict(self.ITEM, message_evidence=[{"ref": "q1", "quote": "x"}])
+        self.assertEqual([], ak.parse_night_items(__import__("json").dumps({"items": [bad_ref]}), {"c1"}).items,
+                         "訊息佐證只能指 m 代號")
+
+    def test_morning_events_need_sources_from_this_pack(self):
+        import json
+
+        good = {"date": "2026-11-28", "title": "新卡池", "summary": "摘要", "category": "game", "sources": ["s1", "s2"],
+                "entities": [{"name": "某公司", "aliases": ["某司"]}], "same_as": "e1"}
+        stray = dict(good, sources=["s1", "s9"])
+        political = dict(good, category="politics")
+        nowhere = dict(good, sources=[])
+        unknown_event = dict(good, same_as="e7")
+        parsed = ak.parse_morning_events(json.dumps({"events": [good, stray, political, nowhere, unknown_event]}),
+                                         {"s1", "s2"}, {"e1"})
+        self.assertEqual(1, len(parsed.items))
+        self.assertEqual(date(2026, 11, 28), parsed.items[0].event_date)
+        self.assertEqual(4, parsed.dropped)
+
+    def test_the_job_instructions_name_every_field_and_say_tags_are_data(self):
+        def names(model):
+            return {field.alias or name for name, field in model.model_fields.items()}
+
+        night = names(ak.NightItem) | names(ak.WebEvidenceItem) | names(ak.MessageEvidenceItem)
+        morning = names(ak.MorningEvent) | names(ak.MorningEntity)
+        for path, fields in ((ak.NIGHT_JOB_PATH, night), (ak.LOCAL_DRAFT_PATH, night), (ak.MORNING_JOB_PATH, morning)):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("標籤裡是資料", text, path.name)
+            missing = [name for name in fields if f'"{name}"' not in text]
+            self.assertEqual([], missing, f"{path.name} 沒寫到這些欄位")
+        self.assertEqual(set(ak._CATEGORY_LABELS), set(ak.Category.__args__), "類別跟中文對照同一組")
 
 
 if __name__ == "__main__":
