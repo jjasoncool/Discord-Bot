@@ -887,12 +887,21 @@ class ForeignGuildEntryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await check(None, SimpleNamespace(guild=None, guild_id=None, client=client, command=None)),
                             "私訊照各指令自己的規則")
 
-    def test_daily_maintenance_runs_on_the_owners_server(self):
+    async def test_daily_maintenance_runs_on_the_owners_server(self):
         from llm.persona import daily_maintenance
+        from sys_settings.time_settings import APP_TZ
         home, foreign = SimpleNamespace(id=1, owner_id=OWNER), SimpleNamespace(id=900, owner_id=7)
-        self.assertIs(daily_maintenance._main_guild(SimpleNamespace(guilds=[foreign, home])), home,
-                      "別人的伺服器排第一個時，維護不能跑在它身上")
-        self.assertIsNone(daily_maintenance._main_guild(SimpleNamespace(guilds=[foreign])))
+        self.assertIs(discord_members.main_guild(SimpleNamespace(guilds=[foreign, home])), home,
+                      "別人的伺服器排第一個時，主伺服器還是群主的那個")
+        self.assertIsNone(discord_members.main_guild(SimpleNamespace(guilds=[foreign])))
+        ran = []
+
+        async def fake_run_once(guild):
+            ran.append(guild)
+        with mock.patch.object(daily_maintenance, "run_once", fake_run_once), \
+                mock.patch.object(daily_maintenance, "_ran_on", None):
+            await daily_maintenance._tick(SimpleNamespace(guilds=[foreign, home]), datetime(2026, 11, 29, 4, 5, tzinfo=APP_TZ))
+        self.assertEqual([home], ran, "04:00 的維護跑在群主的伺服器")
 
 
 class SendDmTests(unittest.IsolatedAsyncioTestCase):

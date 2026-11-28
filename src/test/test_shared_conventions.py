@@ -1169,7 +1169,8 @@ RULES = [
     Rule(
         name="跑遍 bot 所在的伺服器、拿「主伺服器」（別人把 bot 拉進去的伺服器也在 guilds 裡，排第一個時維護會跑在別人那邊）",
         finder=_find_guild_lists,
-        canonical="utils.discord_members.served_guilds(client)（只有群主擁有的伺服器）；私訊裡指哪個伺服器用 home_guild",
+        canonical="utils.discord_members.served_guilds(client)（只有群主擁有的伺服器）、main_guild(client)（主伺服器）；"
+                  "私訊裡指哪個伺服器用 home_guild",
         # 找出別人的伺服器、私訊群主的那個 cog 本來就要看全部
         allowed={"utils/discord_members.py", "commands/owner_alert_commands.py"},
     ),
@@ -1929,7 +1930,7 @@ class DiscordUrlFinderTests(unittest.TestCase):
 
 
 class GuildListFinderTests(unittest.TestCase):
-    """「跑遍伺服器、拿主伺服器只走 served_guilds」規則的偵測器：屬性與 getattr 兩種寫法都抓。"""
+    """「跑遍伺服器、拿主伺服器只走 served_guilds／main_guild」規則的偵測器：屬性與 getattr 兩種寫法都抓。"""
 
     def _scan(self, src):
         return _find_guild_lists_in_tree(ast.parse(src))

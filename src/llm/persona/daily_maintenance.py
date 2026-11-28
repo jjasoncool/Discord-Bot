@@ -21,8 +21,8 @@
     啟動補跑時已經過了截止就不做。
   - 各步驟的模組在第一次跑時才 import：啟動不載入 agent 那一大串，改了程式也會在下一個 04:00 用到新版。
   - 名字表（顯示名稱＋伺服器暱稱＋全域名稱）③④ 用同一份，agent 的歸因與發布的擋名字規則才會一致。
-  - 跑在 bot 服務的伺服器（`utils.discord_members.served_guilds` 的第一個），不是 bot 所在伺服器清單的第一個：別人把 bot 拉進他的
-    伺服器時那個可能排前面。
+  - 跑在主伺服器（`utils.discord_members.main_guild`：bot 服務的第一個），不是 bot 所在伺服器清單的第一個：別人把 bot 拉進他的
+    伺服器時那個可能排前面，表情字典、招牌梗整理就會跑在別人的伺服器上。
 
 例外與決策：
   - 2026-10-13 拆掉原本的第 ③ 步「production 人格萃取」（整批送 LLM 直接寫 auto_personality）：精簡版連續 12 晚 failed=0，
@@ -39,7 +39,7 @@ from typing import Optional
 
 from sys_settings.llm_settings import LLMServiceSettings, load_llm_runtime_config
 from sys_settings.time_settings import APP_TZ
-from utils.discord_members import served_guilds
+from utils.discord_members import main_guild
 from utils.due_loop import run_due_loop
 
 logger = logging.getLogger(__name__)
@@ -147,19 +147,12 @@ def next_run(now: datetime) -> datetime:
     return target + timedelta(days=1) if now >= target else target
 
 
-def _main_guild(bot):
-    """維護跑在哪個伺服器：bot 服務的第一個（`served_guilds`）。不拿 bot 所在伺服器清單的第一個：別人把 bot 拉進他的伺服器時，
-    那個伺服器可能排在前面，表情字典、招牌梗整理就會跑在別人的伺服器上。"""
-    guilds = served_guilds(bot)
-    return guilds[0] if guilds else None
-
-
 async def catch_up_if_missed(bot, *, now: Optional[datetime] = None) -> bool:
     """啟動補跑檢查：上次寫入早於上一個該跑的 04:00（容器重啟、中斷錯過了）就立刻補跑一次。回傳有沒有補跑。
 
     看的是 auto_personality 的 `last_extracted_at` 最大值——④ 每晚寫入時記的就是當下時間。
     """
-    guild = _main_guild(bot)
+    guild = main_guild(bot)
     if guild is None:
         return False
     from llm.persona.personality_extractor import get_last_extraction_time
@@ -198,7 +191,7 @@ async def _tick(bot, now: datetime) -> datetime:
     global _ran_on
     if now >= now.replace(hour=MAINTENANCE_HOUR, minute=0, second=0, microsecond=0) and _ran_on != now.date():
         _ran_on = now.date()
-        await run_once(_main_guild(bot))
+        await run_once(main_guild(bot))
     target = next_run(now)
     logger.info("每日維護排程：下次執行 %s", target.isoformat())
     return target

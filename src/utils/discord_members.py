@@ -13,6 +13,7 @@
 - `interaction_allowed(interaction)`：這次互動（斜線指令、按鈕、表單）能不能處理：私訊放行；在伺服器裡要 bot 真的在
   那個伺服器（快取查得到）、而且擁有者是群主。`discord_bot.GuardedTree` 與 `require_access` 都用它。
 - `served_guilds(client)`：bot 服務的伺服器；跑遍伺服器、拿主伺服器的地方用它，不直接用 `client.guilds`。
+- `main_guild(client)`：主伺服器（`served_guilds` 的第一個，沒有回 None）：每天的維護、夜間資料庫用它。
 - `check_role(user, required_role)`：使用者有沒有 `config.json` `role_mapping` 裡那個身分組；群主自動通過。
 - `require_access(interaction, owner_only=, admin_only=, required_role=, permission=, allow_dm=, sponsor_only=)`：這個人能不能在這裡做這個操作；
   不行就自己回一則只有本人看得到的訊息、回 False，呼叫端直接 return。不帶參數＝最低要求：在伺服器裡、不是私訊、
@@ -148,6 +149,13 @@ def served_guilds(client) -> list:
     """bot 服務的伺服器（`guild_allowed` 的那些）：要「跑遍每個伺服器」或「拿主伺服器」的地方一律用它，不直接用
     `client.guilds`（別人把 bot 拉進去的伺服器也在裡面，排第一個時每天的維護會跑在它身上）。"""
     return [guild for guild in (getattr(client, "guilds", None) or []) if guild_allowed(guild)]
+
+
+def main_guild(client):
+    """主伺服器：bot 服務的伺服器（`served_guilds`）的第一個，一個都沒有回 None。每天的維護、夜間資料庫（群內用語的佐證
+    只算這裡的訊息）都跑在它身上。私訊裡「這次指的是哪個伺服器」用 `home_guild`：服務的不只一個時那邊不猜。"""
+    guilds = served_guilds(client)
+    return guilds[0] if guilds else None
 
 
 async def check_role(user, required_role: str = None) -> bool:

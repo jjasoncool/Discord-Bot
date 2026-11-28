@@ -52,7 +52,7 @@
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；`failure_kind(result)`；
-  `last_outcomes()`（這個行程裡各種最近一輪）；`main_guild(bot)`；`job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
+  `last_outcomes()`（這個行程裡各種最近一輪）；`job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
   常數 `FEATURE_EVENING`、`FEATURE_MORNING`、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
 - 排程：`schedule_loop(bot, backup_ok=)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
@@ -1340,13 +1340,6 @@ def _earliest_mention(term: str) -> dict[str, str]:
 _sleep = asyncio.sleep
 
 
-def main_guild(bot):
-    """主伺服器：群主（`OWNER_ID`）擁有的那一個。群內用語的佐證只算這裡的訊息：別的伺服器的梗不該帶進這裡的對話。"""
-    from utils.discord_members import bot_owner_id, served_guilds
-    owner = bot_owner_id()
-    return next((g for g in served_guilds(bot) if owner and getattr(g, "owner_id", None) == owner), None)
-
-
 @dataclass
 class NightDeps:
     """一輪用到的東西（測試換成替身）：夜間資料庫、Hermes 工作表、跑工作的、設定、現在幾點、備份有沒有在跑、開網頁連線的。"""
@@ -1929,6 +1922,9 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         outcome.status, outcome.failure = "failed", blocked
         outcome.note = f"線上模型或 Hermes 用不了（{blocked}）"
         return await _finish(deps, outcome, detail)
+    from utils.discord_members import main_guild
+
+    # 群內用語的佐證只算主伺服器的訊息：別的伺服器的梗不該帶進這裡的對話
     guild = main_guild(bot)
     if guild is None:
         outcome.status, outcome.failure, outcome.note = "failed", "no_main_guild", "找不到群主的伺服器（OWNER_ID）"
@@ -2298,6 +2294,8 @@ async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers
         by_ref = {item.ref: item for item in items}
         parsed = (parse_morning_events(result.output, by_ref, event_ids) if result.status == "completed"
                   else Parsed([], 0, False))
+        from utils.discord_members import main_guild
+
         guild = main_guild(bot)
         parts = await asyncio.to_thread(_member_parts, guild) if guild is not None else list(exported_name_parts() or ())
         written = 0
@@ -2525,7 +2523,7 @@ async def local_drafts(guild, *, deadline: datetime, model: str, deps: Optional[
 
 
 async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm, search) -> int:
-    from utils.discord_members import bot_owner_id
+    from utils.discord_members import guild_allowed
 
     s, store = deps.settings, deps.store
     now = deps.now()
@@ -2537,8 +2535,8 @@ async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm,
     excluded = collecting()
     if excluded is None:
         return 0
-    if guild is None or not bot_owner_id() or getattr(guild, "owner_id", None) != bot_owner_id():
-        # 維護交進來的不是主伺服器（bot 在別人的伺服器、或沒設 OWNER_ID）：記一行，不然本地補寫停了也沒人知道
+    if guild is None or not guild_allowed(guild):
+        # 維護交進來的不是 bot 服務的伺服器：記一行，不然本地補寫停了也沒人知道
         logger.info("夜間資料庫：本地補寫跳過：交進來的不是主伺服器（%s）", getattr(guild, "id", None))
         return 0
     reason = await local_draft_reason(store, now)
