@@ -100,8 +100,9 @@ _ASKAI = AskAICommandSettings()
 #: Claude 沒答、改用本地時說明的原因（/askai 高階與乾爹串共用；個人上限、這期總額、今天夜間工作的分開講：
 #: 總額是乾爹與夜間共用的一個池，不是乾爹自己的總池）
 REASON_PERSON_QUOTA = "你這期的乾爹額度用完了"
-#: 這期最後幾天放寬時，每人上限每天照帳重算：講「今天的」，明天就能再用
-REASON_PERSON_DAY_QUOTA = f"你今天的乾爹額度用完了（{RELAXED_RULE}，明天可以再用）"
+#: 這期最後幾天放寬時，每人上限每天照帳重算：講「今天的」；隔天重算的上限可能更小、最後一天之後是新的一期，
+#: 所以只說明天會重新算，不承諾能再用
+REASON_PERSON_DAY_QUOTA = f"你今天的乾爹額度用完了（{RELAXED_RULE}，明天會重新算上限）"
 REASON_POOL_QUOTA = "這期的 Claude 總額度用完了"
 REASON_NIGHTLY_QUOTA = "今天夜間工作的額度用完了"
 REASON_PAUSED = "高階模式暫停中"

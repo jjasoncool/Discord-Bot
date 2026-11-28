@@ -1188,6 +1188,9 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.ledger.used, self.ledger.pool = 0.0, 99.9
         self.assertTrue((await self.research.order(OWNER, THREAD, "題目")).startswith("這期的額度不夠交辦研究了"),
                         "總額不夠不是個人上限的事")
+        self.ledger.used, self.ledger.pool = 9.9, 99.8                    # 個人剩 0.1、總額剩 0.2，都不夠一件
+        self.assertTrue((await self.research.order(OWNER, THREAD, "題目")).startswith("這期的額度不夠交辦研究了"),
+                        "兩邊都不夠：這期的錢不夠，不說明天")
 
     async def test_promised_money_is_read_in_one_query(self):
         # 分三次讀（報價、排著、跑著）時，中間有一件往前換了狀態會兩份清單各出現一次、預算算兩次

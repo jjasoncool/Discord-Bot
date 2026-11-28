@@ -224,8 +224,9 @@ class Research:
         if available < self.settings.research_min_usd:
             left = (f"剩 ${max(available, 0.0):.2f}，排著、還沒確認的研究已經先預留；"
                     f"一件至少要 ${self.settings.research_min_usd:.2f}")
-            if today.relaxed and mine <= pool:
-                # 放寬的最後幾天上限每天重算：卡在個人上限時跟提醒、開串同一個說法，不講這期
+            if today.relaxed and mine < self.settings.research_min_usd <= pool:
+                # 放寬的最後幾天上限每天重算：只有個人上限擋住、這期總額還夠一件時，跟提醒、開串同一個說法；
+                # 兩邊都不夠時是這期的錢不夠，講這期
                 return f"你今天的乾爹額度不夠交辦研究了（{left}）。{relaxed_next(today.last_day, today.base_person_usd)}"
             return f"這期的額度不夠交辦研究了（{left}）。"
         budget = min(self.settings.research_budget_usd, available)
