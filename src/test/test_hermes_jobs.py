@@ -66,6 +66,8 @@ class FakeHermes:
         self.output = "研究報告"
         self.on_poll = None
         self.get_fail = 0
+        self.sessions = []          # GET /api/sessions 列的 id（照 limit／offset 分頁）
+        self.list_status = 200
 
     def app(self):
         """預設那份的路徑，加上 `/p/chat` 底下一模一樣的一份（照 Hermes：具名 profile 各用自己的金鑰，不認得的 404）。"""
@@ -76,7 +78,16 @@ class FakeHermes:
             app.router.add_get(prefix + "/v1/runs/{run_id}", self.get_run)
             app.router.add_post(prefix + "/v1/runs/{run_id}/{action}", self.control)
             app.router.add_delete(prefix + "/api/sessions/{sid}", self.delete)
+            app.router.add_get(prefix + "/api/sessions", self.list_sessions)
         return app
+
+    async def list_sessions(self, request):
+        if self.list_status != 200:
+            return web.json_response({"error": {"code": "session_db_unavailable"}}, status=self.list_status)
+        limit, offset = int(request.query["limit"]), int(request.query["offset"])
+        page = self.sessions[offset:offset + limit]
+        return web.json_response({"object": "list", "data": [{"id": sid, "title": None} for sid in page],
+                                  "has_more": offset + limit < len(self.sessions)})
 
     @web.middleware
     async def profile_gate(self, request, handler):
@@ -717,6 +728,41 @@ class HermesProfileTests(HermesTestBase):
         self.assertLess(calls.index(("DELETE", "/p/chat/api/sessions/chat-1")),
                         [i for i, c in enumerate(calls) if c == ("POST", "/p/chat/v1/runs")][1],
                         "前一件收乾淨（刪掉 session）才開下一件：Hermes 要等 run 真的結束才空出位子")
+
+    async def test_leftover_chat_sessions_are_cleared_after_a_restart(self):
+        """重啟後清對話 profile：只刪對話工作開的 chat-<uuid>（這個行程正在跑的不動），還在跑的（409）等一下再刪一次，
+        每個請求都走 /p/chat、用對話的金鑰。"""
+        leftover = ["chat-0b6f1c9e-8a51-4c7e-9f0e-2d1c3b4a5e6f", "chat-11111111-2222-4333-8444-555555555555"]
+        running = "chat-99999999-8888-4777-8666-555555555555"
+        self.hermes.sessions = [*leftover, running, "api_1764000000_abcd1234", "chat-not-a-uuid", "research-1"]
+        self.jobs.register(running, RelayJob(Charge(SPONSOR, "sponsor_chat", user_id="7", ref="1"), "m", 1.0, 16000))
+        self.hermes.delete_replies = [(409, {"error": {"code": "session_active_turn"}})]
+        runner = self.chat_runner()
+        with self.assertLogs(hj.logger, "INFO") as logs:
+            removed = await runner.purge_chat_sessions()
+        self.assertEqual(2, removed)
+        self.assertEqual([leftover[0], leftover[1], leftover[0]], self.hermes.deleted, "409 的那個等一下再刪一次")
+        self.assertIn(self.runner.settings.job_stop_grace_seconds, self.slept)
+        self.assertTrue(all(profile == "chat" for profile, _m, _p in self.hermes.seen), "每個請求都走對話的 profile")
+        self.assertNotIn(leftover[0], "\n".join(logs.output), "log 只記數量")
+
+    async def test_clearing_leftovers_pages_through_the_list_and_never_raises(self):
+        uuids = [f"chat-00000000-0000-4000-8000-{n:012d}" for n in range(250)]
+        self.hermes.sessions = uuids
+        self.assertEqual(250, await self.chat_runner().purge_chat_sessions(), "超過一頁也翻得到")
+        self.hermes.deleted.clear()
+        self.hermes.list_status = 503
+        with self.assertLogs(hj.logger, "WARNING"):
+            self.assertEqual(0, await self.chat_runner().purge_chat_sessions())
+        self.hermes.list_status = 200
+        self.hermes.sessions = uuids[:1]
+        self.hermes.delete_replies = [(500, {"error": {"code": "boom"}}), (500, {"error": {"code": "boom"}})]
+        self.assertEqual(0, await self.chat_runner().purge_chat_sessions(), "刪不掉只記一行，不往外丟")
+        self.assertEqual(uuids[:1] * 2, self.hermes.deleted, "5xx 也只再試一次")
+        self.hermes.deleted.clear()
+        self.hermes.seen.clear()
+        self.assertEqual(0, await self.chat_runner("").purge_chat_sessions(), "沒設對話的金鑰不做")
+        self.assertEqual([], self.hermes.seen)
 
     def test_the_relay_key_of_a_chat_job(self):
         import hashlib

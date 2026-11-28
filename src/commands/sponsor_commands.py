@@ -9,7 +9,8 @@
 
 介面：
 - `SponsorCommands` cog：`chat`（`ThreadChat`）、`research`（`Research`）、`post_panel(channel)`（發面板、置頂隱私說明）；
-  `/research 題目`：在自己的乾爹串交辦研究（回報價與確認、取消按鈕）。載入時收掉上次跑到一半的研究、開研究的工作者。
+  `/research 題目`：在自己的乾爹串交辦研究（回報價與確認、取消按鈕）。載入時收掉上次跑到一半的研究、開研究的工作者，
+  清掉 Hermes 對話 profile 上次留下的 session。
 - `SponsorButton`（面板與過往對話的按鈕）、`ModelSelect`（串裡的模型選單）、`ResearchButton`（報價上的確認、取消）：
   DynamicItem，重啟後照樣能按。
 - `render_panel()`、`render_history(...)`、`render_confirm(...)`、`first_message(thread_id)`、`quota_text(...)`：畫面。
@@ -269,6 +270,8 @@ class SponsorCommands(commands.Cog):
     async def cog_load(self) -> None:
         # 上次跑到一半的研究先收掉，再開工作者（收的時候要查資料庫、叫 Hermes，丟背景做，不擋載入）
         spawn(self._start_research(), name="交辦研究啟動")
+        # 對話（乾爹串、/askai 高階）的 Hermes session 不記在工作表：上次當掉或重啟時跑到一半的，題目與對話還留在 Hermes
+        spawn(HermesJobs().purge_chat_sessions(), name="清掉 Hermes 對話上次留下的 session")
 
     async def _start_research(self) -> None:
         try:

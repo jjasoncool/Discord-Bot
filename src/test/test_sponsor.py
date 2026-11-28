@@ -15,7 +15,7 @@
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
   - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
   - 新串叫「新的對話」，擁有者講第一句後改成那句的前 20 字；乾爹串的訊息由 `hand_to_sponsor` 交給乾爹功能（沒載入就不理）
-  - 面板（`commands/sponsor_commands.py`）：三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
+  - 面板（`commands/sponsor_commands.py`）：載入時清掉 Hermes 對話上次留下的 session；三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
     個人額度還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
     過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
     額度算還能聊幾則、問幾題與重置日；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
@@ -736,6 +736,20 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([channel, channel], posted)
         self.assertTrue(notes[0].pinned and notes[0].deleted, "再綁一次就刪掉舊的那則")
         self.assertEqual(801, runtime["privacy_message_id"])
+
+    async def test_loading_clears_the_chat_sessions_left_in_hermes(self):
+        purged = []
+
+        class Jobs:
+            async def purge_chat_sessions(self):
+                purged.append(True)
+                return 0
+
+        with mock.patch.object(sc, "HermesJobs", Jobs), \
+                mock.patch.object(sc.SponsorCommands, "_start_research", mock.AsyncMock()):
+            await self.cog.cog_load()
+            await eventually(lambda: purged)
+        self.assertEqual([True], purged, "對話的 session 不記在工作表：啟動時照 id 的樣子清")
 
     def test_the_channel_registry_uses_the_stores_key(self):
         from settings import channel_registry

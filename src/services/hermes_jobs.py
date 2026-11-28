@@ -27,6 +27,8 @@
   - `steer(job_id, text)`：做到一半補一句話（Hermes 做完手上這批工具才看到）；`stop(job_id)`：叫停。回有沒有收下。
   - `cleanup(job_id, run_id=, profile=)`：盡力叫停、等它停下再刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由
     呼叫端存的那份給）。
+  - `purge_chat_sessions()`：bot 重啟後清掉對話 profile 裡上次留下的 `chat-<uuid>` session（還在跑的等一下再刪一次），
+    回刪了幾個。
 - `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `cloud_llm.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
   run id）：`add`、`get`、`update(job_id, expect=, **欄位)`（給了 `expect` 就只在狀態是其中之一時才改，回有沒有改到：
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
@@ -63,6 +65,9 @@
   session 時才讀，所以改了人設檔下一件就生效。內容是乾爹串同一份身分與守則，不接只給本地模型的守則，模型補丁只放每顆
   Claude 都接得上的（每件的模型不同）；場合規則各件自己在 instructions 帶。只在開工作時寫：功能沒開之前不動 Hermes 原本的
   身分檔。寫不成（沒掛目錄、權限）只記一行，工作照開。對話的 profile 不寫（它的身分另外定）。
+- 對話工作（乾爹串、/askai 高階）不記在工作表：每則一件、做完就刪 session，存了只是多一次資料庫寫入。代價是 bot
+  當掉或重啟時跑到一半的那幾件（題目、串裡的對話與圖）留在 Hermes，所以啟動時用 `purge_chat_sessions` 照 session id
+  的樣子清掉。
 - 表只存中繼資料與題目；題目只在跑完前留著（做完、失敗、中斷都清掉），報告不存。表在第一次用到時才建；之後加欄位要另寫
   `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
 """
@@ -103,6 +108,11 @@ _START_ATTEMPTS = 4
 SOUL_MAX_CHARS = 20_000
 #: 刪 session 遇到「還有回合在跑」或 5xx 最多再試幾次
 _DELETE_ATTEMPTS = 3
+#: 對話工作的 session id（`chat-<uuid4>`）：重啟後只清這種，對話 profile 裡別的 session 不動
+_CHAT_SESSION = re.compile(r"^chat-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+#: 列 session 一頁幾個、最多翻幾頁（平常做完就刪，留下的只有當掉那幾件）
+_PURGE_PAGE_SIZE = 200
+_PURGE_PAGES = 5
 #: 叫停之後多久問一次停了沒（秒）
 _CLEANUP_POLL_SECONDS = 0.5
 #: 開始的通知最多等排隊中的通知幾秒（Discord 限流時送得慢；等不到就照樣通知開始）
@@ -518,20 +528,69 @@ class HermesJobs:
             return False
         return True
 
+    async def _delete_once(self, session_id: str, profile: Optional[str] = None) -> str:
+        """刪一次 session：回 `deleted`（刪了，或本來就沒有）、`busy`（回合還在跑，或 Hermes 回 5xx：刪得太早也會，
+        晚點可以再試）、`failed`（連不上或其他錯誤，記警告）。"""
+        try:
+            status, data, _ = await self._request("DELETE", f"/api/sessions/{session_id}", profile=profile)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logger.warning("Hermes 工作 %s 的 session 刪不掉：%s", session_id, exc)
+            return "failed"
+        if (status == 409 and self._code(data) == "session_active_turn") or status >= 500:
+            return "busy"
+        if status not in (200, 404):
+            logger.warning("Hermes 工作 %s 的 session 刪不掉：HTTP %s（%s）", session_id, status, self._code(data))
+            return "failed"
+        return "deleted"
+
     async def _delete_session(self, session_id: str, profile: Optional[str] = None) -> None:
         for _attempt in range(_DELETE_ATTEMPTS):
-            try:
-                status, data, _ = await self._request("DELETE", f"/api/sessions/{session_id}", profile=profile)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                logger.warning("Hermes 工作 %s 的 session 刪不掉：%s", session_id, exc)
+            if await self._delete_once(session_id, profile) != "busy":
                 return
-            if (status == 409 and self._code(data) == "session_active_turn") or status >= 500:
-                await self._sleep(2.0)    # 回合還在收尾（刪得太早也可能回 5xx）
-                continue
-            if status not in (200, 404):
-                logger.warning("Hermes 工作 %s 的 session 刪不掉：HTTP %s（%s）", session_id, status, self._code(data))
-            return
+            await self._sleep(2.0)    # 回合還在收尾（刪得太早也可能回 5xx）
         logger.warning("Hermes 工作 %s 的 session 試了 %d 次都沒刪成（回合還在跑或 Hermes 回錯），沒刪", session_id, _DELETE_ATTEMPTS)
+
+    async def purge_chat_sessions(self) -> int:
+        """bot 重啟後清掉對話 profile 裡上次留下的 session（工作編號 `chat-<uuid>` 的；這個行程正在跑的不動），回刪了幾個。
+        沒設對話的金鑰不做；列不出來、刪不掉只記警告。"""
+        profile = self.settings.chat_profile
+        if not self.settings.chat_api_key:
+            return 0
+        try:
+            leftover = await self._chat_session_ids(profile)
+        except (HermesError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logger.warning("Hermes 對話 profile 的 session 列不出來，這次不清：%s", exc)
+            return 0
+        removed, busy = 0, []
+        for session_id in leftover:
+            outcome = await self._delete_once(session_id, profile)
+            removed += outcome == "deleted"
+            if outcome == "busy":
+                busy.append(session_id)
+        if busy:
+            # 還在跑的刪不掉。Hermes 沒有照 session 叫停的 API，但轉送端點重啟後不認得那幾件、拒絕它們打 Claude，
+            # 很快就會停：等一下再刪一次
+            await self._sleep(self.settings.job_stop_grace_seconds)
+            for session_id in busy:
+                if self.jobs.get(session_id) is None and await self._delete_once(session_id, profile) == "deleted":
+                    removed += 1
+        if leftover:
+            logger.info("清掉 Hermes 對話 profile 上次留下的 session：%d 個（找到 %d 個）", removed, len(leftover))
+        return removed
+
+    async def _chat_session_ids(self, profile: str) -> list[str]:
+        """對話 profile 裡的 session，只留對話工作開的（`chat-<uuid>`）、而且不是這個行程正在跑的。"""
+        found: list[str] = []
+        for page in range(_PURGE_PAGES):
+            status, data, _ = await self._request(
+                "GET", f"/api/sessions?limit={_PURGE_PAGE_SIZE}&offset={page * _PURGE_PAGE_SIZE}", profile=profile)
+            if status != 200:
+                raise HermesError(status, self._code(data))
+            rows = data.get("data") if isinstance(data.get("data"), list) else []
+            found += [str(row.get("id") or "") for row in rows if isinstance(row, dict)]
+            if not data.get("has_more") or not rows:
+                break
+        return [sid for sid in dict.fromkeys(found) if _CHAT_SESSION.fullmatch(sid) and self.jobs.get(sid) is None]
 
     async def _control(self, run_id: Optional[str], job_id: str, action: str, body: Optional[dict[str, Any]] = None,
                        profile: Optional[str] = None) -> bool:
