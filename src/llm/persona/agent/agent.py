@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
 
-from llm.client.gpu_gate import foreground_recently_active, stream_busy
+from llm.client.gpu_gate import yield_to_foreground
 from llm.client.tool_calls import assistant_message, call_name_and_arguments, tool_message
 from services.llm_service import LLMAPIError
 from llm.persona.agent import tools as agent_tools
@@ -221,24 +221,10 @@ class AgentRun:
 
 
 async def _yield_to_foreground(trace_id: str) -> float:
-    """前景（/askai、插話）在用模型就等，回傳實際等待秒數。
-
-    agent 是半夜批次，慢幾分鐘無所謂；使用者在等人回話。刻意**不**呼叫
-    `note_foreground_activity()`——那會把插話壓制 90 秒。
-    """
-    grace = AmbientChatSettings().askai_grace_seconds
-    waited = 0.0
-    while stream_busy() or foreground_recently_active(grace):
-        if waited >= YIELD_MAX_WAIT_SECONDS:
-            logger.warning(
-                "persona agent trace=%s 禮讓超過 %.0f 秒，仍照常進行", trace_id, waited
-            )
-            break
-        await asyncio.sleep(YIELD_POLL_SECONDS)
-        waited += YIELD_POLL_SECONDS
-    if waited:
-        logger.info("persona agent trace=%s 禮讓前景 %.0f 秒", trace_id, waited)
-    return waited
+    """每一步開始前讓路給前景（/askai、插話），回等了幾秒；等法只有 `gpu_gate.yield_to_foreground` 一份。"""
+    return await yield_to_foreground(f"persona agent trace={trace_id}",
+                                     grace_seconds=AmbientChatSettings().askai_grace_seconds,
+                                     max_wait=YIELD_MAX_WAIT_SECONDS, poll=YIELD_POLL_SECONDS)
 
 
 async def run_for_user(
