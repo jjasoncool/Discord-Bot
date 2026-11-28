@@ -31,8 +31,9 @@
   照今天換成日期範圍（表上的題目與報告標題照原樣）。
 - 一次一件（Hermes 那邊夜間工作另外一件）；交辦研究排在夜間前面、先來先跑。開跑後出了任何錯（不是取消）都盡力收掉
   Hermes 那邊、標成失敗、在串裡說一句，不讓那件卡在「跑著」。
-- 報告：只有 Hermes 說做完（completed）的才是報告，照原樣貼、加一行標題；沒做完的說一句為什麼、已花多少（Hermes 被叫停
-  的 run 沒有報告）。最後附本人新跨過的額度門檻、用到的 Claude 網搜來源。花費照 Hermes 那件記到的；結算沒寫完時
+- 報告：只有 `JobResult.answered` 的才是報告（Hermes 說做完、有字、轉送端點沒記沒送成的原因、也沒被 Claude 擋下），
+  照原樣貼、加一行標題；其他的說一句為什麼、已花多少。Hermes 遇到錯誤（額度用完、暫停、連不上）會自己收尾成一般的
+  回答，只看狀態會把那段英文的錯誤說明當成報告貼出去；被叫停的 run 沒有報告。最後附本人新跨過的額度門檻、用到的 Claude 網搜來源。花費照 Hermes 那件記到的；結算沒寫完時
   改讀用量帳（以用量帳為準）。
 - 題目只在跑完前留在表上（做完、失敗、中斷、取消、過期都清掉）；題目與報告都不進 log。
 - 重啟：跑到一半的標成中斷（錢可能已經花了，所以不重跑），花多少從用量帳讀；排著的照排（還沒花錢）。
@@ -77,6 +78,27 @@ _UNFINISHED = {
     "start_failed": "Hermes 沒能開始",
     "error": "bot 這邊出了錯",
 }
+#: Hermes 收尾了、但轉送端點記了沒送成的原因時跟乾爹說的（種類, 細節）；細節是 None 的那條是那個種類的預設
+_FAILURE_REASONS = {
+    ("claude_quota", "user"): "你這期的乾爹額度用完了",
+    ("claude_quota", None): "這期的 Claude 額度用完了",
+    ("claude_unavailable", "job_budget"): "這件研究的預算用完了",
+    ("claude_off", None): "線上模型暫停了",
+}
+_FAILURE_DEFAULT = "線上模型那邊出了錯"
+
+
+def _unfinished_reason(status: str, failure: Optional[tuple[str, Optional[str]]], refusal: Optional[str]) -> str:
+    """沒交出報告的原因：逾時、被叫停、斷線這類照狀態講；Hermes 自己收尾（做完或失敗）時看轉送端點記的被擋下與
+    沒送成的原因，最能說明為什麼。"""
+    if status not in ("completed", "failed"):
+        return _UNFINISHED.get(status, "沒做完")
+    if refusal is not None:
+        return "被 Claude 的安全規則擋下了"
+    if failure is not None:
+        kind, detail = failure
+        return _FAILURE_REASONS.get((kind, detail)) or _FAILURE_REASONS.get((kind, None)) or _FAILURE_DEFAULT
+    return _UNFINISHED["failed"] if status == "failed" else "Hermes 沒交出報告"
 
 Post = Callable[[int, str], Awaitable[Any]]
 
@@ -342,8 +364,10 @@ class Research:
                            instructions=hot_files.read_text(RULES_PATH, label="交辦研究規則") or None)
             result = await self.runner.run(spec, on_started=save_run_id)
             spent = result.spent_usd if result.cost_complete else await self._ledger_spent(job.job_id, result.spent_usd)
-            done = result.status == "completed" and bool(result.output.strip())
-            report = self._report(job, result.status, result.output, spent, result.notices, result.sources)
+            done = result.answered
+            report = self._report(job, result.output if done else None,
+                                  _unfinished_reason(result.status, result.failure, result.refusal), spent,
+                                  result.notices, result.sources)
             status, outcome = ("done" if done else "failed"), result.status
         except asyncio.CancelledError:
             raise
@@ -351,7 +375,7 @@ class Research:
             logger.exception("交辦研究 %s 跑的時候出錯", job.job_id)
             await self.runner.cleanup(job.job_id, run_id=run_id[0] if run_id else None)
             spent = await self._ledger_spent(job.job_id, 0.0)
-            report = self._report(job, "error", "", spent, [], [])
+            report = self._report(job, None, _UNFINISHED["error"], spent, [], [])
             status, outcome = "failed", "error"
         try:
             await asyncio.to_thread(self.jobs.update, job.job_id, expect="running", status=status, topic=None,
@@ -361,12 +385,12 @@ class Research:
         logger.info("交辦研究 %s 結束 status=%s usd=%.4f", job.job_id, outcome, spent)
         await self._post(job, report)
 
-    def _report(self, job: HermesJob, status: str, output: str, spent: float, notices, sources) -> str:
+    def _report(self, job: HermesJob, output: Optional[str], reason: str, spent: float, notices, sources) -> str:
+        """貼回串裡的那則：`output` 是報告（能當報告的才給），None 就說 `reason` 與已花多少。"""
         title = (job.topic or "").strip().splitlines()[0][:_TITLE_CHARS] if job.topic else ""
-        if status == "completed" and output.strip():
+        if output is not None:
             body = f"**交辦研究：{title}**\n{output.strip()}"
         else:
-            reason = _UNFINISHED.get(status, "沒做完")
             body = f"**交辦研究：{title}**\n這次研究沒做完：{reason}。已花 ${spent:.2f}。"
         notes = [notice_line(n) for n in personal_notices(notices, job.user_id)]
         if sources:

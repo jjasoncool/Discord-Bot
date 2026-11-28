@@ -23,7 +23,8 @@
   - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；個人額度扣掉這期已用與自己排著、
     跑著的研究的預算，不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
     只有下單的人、只一次、過期取消；取消只能還沒開始的；跑完照結果寫表、清掉題目、報告貼回那一串（做完的照原樣加標題，
-    沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
+    沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳；Hermes 遇錯自己收尾的回答不算報告，照轉送端點
+    記的原因講）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
     排著的照排；工作者交辦研究先跑；`/research` 的報價貼在串裡、按鈕換成結果
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
@@ -976,6 +977,25 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("failed", self.jobs.get(job_id).status)
         self.assertEqual([(THREAD, "**交辦研究：題目**\n這次研究沒做完：超過時間上限，被叫停了。已花 $1.95。")], self.posted,
                          "沒做完的 output 不當報告；花費以用量帳為準")
+
+    async def test_hermes_wrapping_up_after_an_error_is_not_a_report(self):
+        cases = (
+            (("claude_quota", "user"), None, "你這期的乾爹額度用完了"),
+            (("claude_quota", "pool"), None, "這期的 Claude 額度用完了"),
+            (("claude_unavailable", "job_budget"), None, "這件研究的預算用完了"),
+            (("claude_unavailable", "connection"), None, "線上模型那邊出了錯"),
+            (None, "cyber", "被 Claude 的安全規則擋下了"),
+        )
+        for failure, refusal, reason in cases:
+            with self.subTest(failure=failure, refusal=refusal):
+                self.posted.clear()
+                job_id = await self.queued()
+                self.runner.result = JobResult(job_id=job_id, status="completed", output="I ran into an API error.",
+                                               spent_usd=0.3, failure=failure, refusal=refusal)
+                await self.research.run_one(self.jobs.next_queued())
+                self.assertEqual("failed", self.jobs.get(job_id).status)
+                self.assertEqual([(THREAD, f"**交辦研究：題目**\n這次研究沒做完：{reason}。已花 $0.30。")], self.posted,
+                                 "Hermes 遇錯自己收尾的那段英文不當報告貼出去")
 
     async def test_an_error_after_starting_is_cleaned_up_not_left_running(self):
         job_id = await self.queued()
