@@ -22,7 +22,8 @@
 - 網路搜尋與讀網頁只給 Hermes（`HERMES_ONLY_TOOLS`）：/askai 與插話讀工具清單時濾掉（它們有自己的網路搜尋與輪數、額度）；
   Hermes 的對話工作只放行 `HermesSettings.chat_tools`，讀網頁不在裡面，交辦研究與夜間工作才有。
 - 網路搜尋的查詢字、讀網頁的網址送出前檢查群友名字：名字片段讀 bot 匯出的那份（`exported_name_parts`），還沒匯出時也當成
-  有問題（記下或擋，照 `AskAIWebSettings.name_check`）。
+  有問題。查詢字照 `query_names_member`、記下或擋照 `AskAIWebSettings.name_check`（和 /askai 同一套）；網址照
+  `url_names_member`（網址裡的長數字是文章編號與日期，不當識別碼）、記下或擋照 `SearchSettings.webpage_name_check`。
 - 讀網頁只走 `safe_fetch.fetch`＋`public_only_session`：只收 http、https 的公開網址，每一跳轉址都重新檢查、主機解析到內部
   網路就不連、邊讀邊算大小；只讀網頁與純文字。網址是模型寫的（可能來自搜到的網頁內容），所以和群友貼的網址一樣看待。
 
@@ -45,18 +46,17 @@ import json
 import logging
 import time
 from typing import Any, Literal, Mapping, Optional
-from urllib.parse import unquote
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from llm.client.anthropic_client import ClaudeCallError, ClaudeClient
-from llm.persona.member_names import exported_name_parts, query_names_member
+from llm.persona.member_names import exported_name_parts, query_names_member, url_names_member
 from llm.retrievers.web.searxng import WebRetrievalOutcome
 from llm.retrievers.web.tools import (
     CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WebFallback, WebSearchTools,
-    claude_web_outcome, claude_web_query, outcome_payload, screen_query,
+    claude_web_outcome, claude_web_query, outcome_payload,
 )
 from services.search import SOURCES, DocumentNotFound, IndexTooNew, SearchIndex, default_index
 from services.search.text import page_text
@@ -162,6 +162,14 @@ async def _member_name_screen(query: str) -> Optional[str]:
     if parts is None:
         return "群友名單還沒準備好"
     return query_names_member(query, parts)
+
+
+def _url_name_screen(url: str) -> Optional[str]:
+    """讀網頁的網址裡有群友名字或識別碼就回原因（網址的規則，見 `url_names_member`）；名字片段還沒匯出時也回原因。"""
+    parts = exported_name_parts()
+    if parts is None:
+        return "群友名單還沒準備好"
+    return url_names_member(url, parts)
 
 
 #: Claude 網搜備援一次最多等幾秒（搜一次加整理約十幾秒到半分鐘）、連不上或上游忙時重試幾次
@@ -270,10 +278,12 @@ async def read_webpage(url: str) -> dict[str, Any]:
     url = (url or "").strip()
     if not public_url(url):
         raise ToolError("只收公開網路上的 http、https 網址（不帶帳號密碼、只走預設埠、主機不是內部網路位址）")
-    reason, block = await screen_query(unquote(url), _member_name_screen, AskAIWebSettings())
-    if block:
-        raise ToolError(f"網址裡有群友的名字或帳號（{reason}），這類不讀")
     settings = SEARCH_SETTINGS
+    reason = await asyncio.to_thread(_url_name_screen, url)
+    if reason:
+        logger.info("read_webpage 的網址有%s webpage_name_check=%s url=%r", reason, settings.webpage_name_check, url[:200])
+        if settings.webpage_name_check == "block":
+            raise ToolError(f"網址裡有群友的名字或帳號（{reason}），這類不讀")
     headers = {"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9"}
     if settings.webpage_user_agent:
         headers["User-Agent"] = settings.webpage_user_agent

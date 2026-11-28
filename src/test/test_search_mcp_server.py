@@ -6,7 +6,8 @@
   - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
     （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串；只讀網頁與純文字；回標題、
     轉址後的網址、內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的群友名字
-    照 `name_check` 記下或擋；解析在別的執行緒（大網頁要算一兩秒，不能卡住 search-mcp 的其他查詢）
+    照讀網頁自己的 `webpage_name_check` 記下或擋（/askai 的 `name_check` 管不到），文章編號、日期這類長數字不算；
+    解析在別的執行緒（大網頁要算一兩秒，不能卡住 search-mcp 的其他查詢）
   - 網頁轉文字：拿掉腳本、表單的按鈕與選項、導覽列、頁首頁尾；包在 <form> 裡的內容照留（ASP.NET 的網頁整頁包在
     裡面）；編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼；同一層有上萬個區塊（PTT 熱門文的
     推文）也只花線性的時間（公告轉文字走同一套）
@@ -383,15 +384,25 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((page["text"], page["truncated"]), ("字" * 10, True))
 
     async def test_member_names_in_the_url_are_recorded_or_blocked(self):
-        with self.assertLogs("llm.retrievers.web.tools", "INFO"), self.assertLogs(mcp_server.logger, "INFO"):
+        with self.assertLogs(mcp_server.logger, "INFO") as logs:
             await self.read("https://example.com/search?q=%E5%B0%8F%E4%B9%99")     # 小乙，百分比編碼
         self.assertEqual(len(self.fetched), 1, "預設只記下、照讀")
-        block = AskAIWebSettings().model_copy(update={"name_check": "block"})
-        with mock.patch.object(mcp_server, "AskAIWebSettings", lambda: block), \
-                self.assertLogs("llm.retrievers.web.tools", "INFO"), self.assertRaises(ToolError) as ctx:
+        self.assertIn("群友名字", logs.output[0])
+        block = SearchSettings(webpage_name_check="block")
+        askai_block = AskAIWebSettings().model_copy(update={"name_check": "block"})
+        with mock.patch.object(mcp_server, "SEARCH_SETTINGS", block), self.assertLogs(mcp_server.logger, "INFO"), \
+                self.assertRaises(ToolError) as ctx:
             await self.read("https://example.com/小乙")
         self.assertIn("群友的名字", str(ctx.exception))
         self.assertEqual(len(self.fetched), 1)
+        # 文章編號、日期這類長數字不是識別碼：擋的模式下照樣讀；/askai 的設定也管不到讀網頁
+        with mock.patch.object(mcp_server, "SEARCH_SETTINGS", block), \
+                mock.patch.object(mcp_server, "AskAIWebSettings", lambda: askai_block), \
+                self.assertLogs(mcp_server.logger, "INFO") as logs:
+            await self.read("https://www.ptt.cc/bbs/C_Chat/M.1732000000.A.1F2.html")
+            await self.read("https://www.ettoday.net/news/20261128/3279896.htm")
+        self.assertEqual(len(self.fetched), 3)
+        self.assertFalse([line for line in logs.output if "的網址有" in line], logs.output)
 
 
 class PageTextTests(unittest.TestCase):
