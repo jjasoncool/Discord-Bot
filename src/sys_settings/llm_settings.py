@@ -437,8 +437,9 @@ class AskAIWebSettings(BaseSettings):
     # openmeteo 在 SearXNG 官方預設是 disabled，但明確指定 engines 一樣會跑（10-09 實測）；它只認英文地名
     weather_engines: str = "openmeteo"
     currency_engines: str = "currency"
-    # 比 SearXNG 自己的最長等待（settings.yml max_request_timeout 4.0）多一點：剛好相等時，同一次查詢混進慢引擎，
-    # 連已經回來的結果都一起丟掉
+    # bot 這邊一次請求最多等幾秒。SearXNG 一次查詢等 min(這次各引擎 timeout 的最大值, max_request_timeout)：
+    # 一般引擎 3 秒（官方預設的 request_timeout）、天氣 4 秒（config/searxng/settings.yml 給 openmeteo 的），上限 4 秒。
+    # 這裡要比上限多一點：剛好相等時，同一次查詢混進慢引擎，連已經回來的結果都一起丟掉
     timeout_seconds: float = 5.0
     top_k: int = 5
     # 引擎回報被擋（真人驗證、限流、拒絕存取）後，這段時間先不問它。SearXNG 對 duckduckgo 的真人驗證不會自己停用

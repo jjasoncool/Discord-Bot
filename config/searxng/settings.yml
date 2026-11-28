@@ -17,8 +17,8 @@ search:
     - json
 
 outgoing:
-  # 每個引擎最多等幾秒（引擎自己有 timeout 的照它的）
-  request_timeout: 2.0
+  # 每個引擎等幾秒用官方預設（request_timeout 3 秒；引擎自己有 timeout 的照它的）。2 秒時 yahoo、duckduckgo news、
+  # openmeteo 常逾時（網路搜尋考卷的數字記在交接檔的情報搜尋區塊）。
   # 一次查詢最多等幾秒：SearXNG 等 min(這次各引擎 timeout 的最大值, 這個值)。bot 的時限
   # （AskAIWebSettings.timeout_seconds）要比它長一點
   max_request_timeout: 4.0
@@ -33,6 +33,10 @@ hostnames:
     - '^(.+\.)?kurogames\.com$'
 
 engines:
+  # 天氣要先查地名座標、再查預報，兩次請求，3 秒常不夠；放寬到 max_request_timeout
+  - name: openmeteo
+    timeout: 4.0
+
   # 這幾個官方預設開著、這裡關掉：brave 常回限流、google 系列常回拒絕存取，開著只會在瀏覽器介面的查詢裡一直被擋、
   # 拖累同一個出口的名聲。bot 本來就不指定它們
   - name: brave
