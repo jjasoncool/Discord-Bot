@@ -51,7 +51,9 @@ from typing import Any, Awaitable, Callable, Optional
 from llm.prompt.prompt_builder import today_label
 from llm.retrievers.web import source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError
-from services.claude_usage import SPONSOR, Charge, LedgerError, get_ledger, notice_line, personal_notices
+from llm.sponsor.thread_chat import REASON_PERSON_DAY_QUOTA, REASON_PERSON_QUOTA
+from services.claude_usage import (SPONSOR, BudgetToday, Charge, LedgerError, get_ledger, notice_line, personal_notices,
+                                   relaxed_next)
 from services.hermes_jobs import (HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec, interrupt_running,
                                   unspent_promises)
 from sys_settings import switches
@@ -81,8 +83,8 @@ _UNFINISHED = {
 }
 #: Hermes 收尾了、但轉送端點記了沒送成的原因時跟乾爹說的（種類, 細節）；細節是 None 的那條是那個種類的預設
 _FAILURE_REASONS = {
-    ("claude_quota", "user"): "你這期的乾爹額度用完了",
-    ("claude_quota", "user_today"): "你今天的乾爹額度用完了（這期最後幾天上限每天重算，明天可以再用）",
+    ("claude_quota", "user"): REASON_PERSON_QUOTA,
+    ("claude_quota", "user_today"): REASON_PERSON_DAY_QUOTA,
     ("claude_quota", None): "這期的 Claude 額度用完了",
     ("claude_unavailable", "job_budget"): "這件研究的預算用完了",
     ("claude_off", None): "線上模型暫停了",
@@ -176,11 +178,16 @@ class Research:
         return await unspent_promises(self.jobs, self.ledger, kinds=("research", "nightly"), quoted_after=fresh,
                                       exclude=exclude)
 
-    async def _available(self, user_id: str, *, exclude: Optional[str] = None) -> float:
+    async def _room(self, user_id: str, *, exclude: Optional[str] = None) -> tuple[float, float, BudgetToday]:
+        """（這位乾爹還能用的, 這期總額還能用的, 今天的額度）：都扣掉排著、跑著的研究與夜間那批還沒花完的預留。"""
         today = await self.ledger.abudget_today()
         reserved = await self._reservations(exclude=exclude)
         mine = today.person_usd - await self.ledger.aspent(SPONSOR, user_id) - reserved.get(user_id, 0.0)
         pool = today.total_usd - today.spent_usd - sum(reserved.values())
+        return mine, pool, today
+
+    async def _available(self, user_id: str, *, exclude: Optional[str] = None) -> float:
+        mine, pool, _today = await self._room(user_id, exclude=exclude)
         return min(mine, pool)
 
     async def _expire_quotes(self) -> None:
@@ -208,14 +215,19 @@ class Research:
         uid = str(user_id)
         await self._expire_quotes()
         try:
-            available = await self._available(uid)
+            mine, pool, today = await self._room(uid)
+            available = min(mine, pool)
             ahead = len(await asyncio.to_thread(self.jobs.with_status, "queued"))
         except (LedgerError, HermesStoreError) as exc:
             logger.warning("交辦研究：讀不到額度或佇列：%s", exc)
             return "⚠️ 額度暫時查不到，請稍後再試。"
         if available < self.settings.research_min_usd:
-            return (f"這期的額度不夠交辦研究了（剩 ${max(available, 0.0):.2f}，排著、還沒確認的研究已經先預留；"
-                    f"一件至少要 ${self.settings.research_min_usd:.2f}）。")
+            left = (f"剩 ${max(available, 0.0):.2f}，排著、還沒確認的研究已經先預留；"
+                    f"一件至少要 ${self.settings.research_min_usd:.2f}")
+            if today.relaxed and mine <= pool:
+                # 放寬的最後幾天上限每天重算：卡在個人上限時跟提醒、開串同一個說法，不講這期
+                return f"你今天的乾爹額度不夠交辦研究了（{left}）。{relaxed_next(today.last_day, today.base_person_usd)}"
+            return f"這期的額度不夠交辦研究了（{left}）。"
         budget = min(self.settings.research_budget_usd, available)
         job_id = f"job-{uuid.uuid4()}"
         job = HermesJob(job_id=job_id, kind="research", workspace=SPONSOR, user_id=uid, thread_id=thread_id,

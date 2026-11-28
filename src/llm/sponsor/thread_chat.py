@@ -68,7 +68,7 @@ from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
 from llm.retrievers.web import fallback_sources, source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
-from services.claude_usage import SPONSOR, Charge, notice_line, personal_notices
+from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_line, personal_notices
 from services.llm_service import ClaudeCall
 from sys_settings import switches
 from sys_settings.llm_settings import AskAICommandSettings
@@ -101,7 +101,7 @@ _ASKAI = AskAICommandSettings()
 #: 總額是乾爹與夜間共用的一個池，不是乾爹自己的總池）
 REASON_PERSON_QUOTA = "你這期的乾爹額度用完了"
 #: 這期最後幾天放寬時，每人上限每天照帳重算：講「今天的」，明天就能再用
-REASON_PERSON_DAY_QUOTA = "你今天的乾爹額度用完了（這期最後幾天上限每天重算，明天可以再用）"
+REASON_PERSON_DAY_QUOTA = f"你今天的乾爹額度用完了（{RELAXED_RULE}，明天可以再用）"
 REASON_POOL_QUOTA = "這期的 Claude 總額度用完了"
 REASON_NIGHTLY_QUOTA = "今天夜間工作的額度用完了"
 REASON_PAUSED = "高階模式暫停中"

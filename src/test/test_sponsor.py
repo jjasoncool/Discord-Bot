@@ -661,9 +661,10 @@ def _ids(view):
             if getattr(getattr(c, "item", c), "custom_id", None)]
 
 
-def _today(*, total=200.0, spent=130.0, person=10.0, relaxed=False):
+def _today(*, total=200.0, spent=130.0, person=10.0, relaxed=False, last_day=False):
     return BudgetToday(total_usd=total, spent_usd=spent, days_left=4, sponsor_reserve_usd=20.0, nightly_usd=5.0,
-                       person_usd=person, web_day_limit=10, web_night_limit=40, relaxed=relaxed)
+                       person_usd=person, web_day_limit=10, web_night_limit=40, relaxed=relaxed, last_day=last_day,
+                       base_person_usd=10.0)
 
 
 class _Ledger:
@@ -810,6 +811,8 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.startswith("你今天的乾爹額度用完了（$12.50／$12），明天會照這期剩下的錢重算上限。"), text)
         self.assertNotIn("重置", text)
         self.assertEqual([], made)
+        self.ledger.today = _today(person=12.0, relaxed=True, last_day=True)
+        self.assertIn("明天開始新的一期，上限回到 $10。", await self.cog.open_thread(interaction), "這期最後一天")
 
     async def test_quota_counts_what_is_left(self):
         text = await self.cog.quota(OWNER)
@@ -823,6 +826,16 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.ledger.fail = True
         with self.assertLogs(sc.logger, "WARNING"):
             self.assertIn("查不到", await self.cog.quota(OWNER))
+
+    async def test_quota_in_the_relaxed_days_is_todays(self):
+        # 放寬的最後幾天上限每天重算：跟提醒、開串同一個說法，不講重置日；最後一天講明天開始新的一期
+        self.ledger.today = _today(person=48.5, relaxed=True)
+        text = await self.cog.quota(OWNER)
+        self.assertIn("你今天的乾爹額度已用 $2.50／$48.50（這期最後幾天上限每天重算）", text)
+        self.assertIn("明天會照這期剩下的錢重算上限。這期的 Claude 總額度還剩 $70.00", text)
+        self.assertNotIn("重置", text)
+        self.ledger.today = _today(person=48.5, relaxed=True, last_day=True)
+        self.assertIn("明天開始新的一期，上限回到 $10。", await self.cog.quota(OWNER))
 
     async def test_history_pages_through_ones_own_threads(self):
         for i in range(12):
@@ -1053,9 +1066,11 @@ class _ResearchLedger:
     def __init__(self):
         self.used, self.pool, self.refs = 2.0, 30.0, {}
         self.total, self.person = 100.0, 10.0
+        self.relaxed, self.last_day = False, False
 
     async def abudget_today(self, now=None):
-        return _today(total=self.total, spent=self.pool, person=self.person)
+        return _today(total=self.total, spent=self.pool, person=self.person, relaxed=self.relaxed,
+                      last_day=self.last_day)
 
     async def aspent(self, workspace, user_id=None):
         return self.used if user_id else self.pool
@@ -1163,6 +1178,16 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("前面還有 1 件", quote.text)
         self.ledger.used, self.ledger.pool = 5.0, 97.0           # 自己還剩 3（扣掉自己的報價 2），總池剩 3、兩件預留共 4
         self.assertIn("不夠交辦研究", await self.research.order(OWNER, THREAD, "題目二"), "總池也要扣掉所有人的預留")
+
+    async def test_in_the_relaxed_days_a_short_cap_is_todays(self):
+        # 放寬的最後幾天卡在個人上限：講今天的、明天重算，跟提醒同一個說法；卡在這期總額時照舊講這期
+        self.ledger.relaxed, self.ledger.used, self.ledger.person = True, 9.8, 10.0
+        text = await self.research.order(OWNER, THREAD, "題目")
+        self.assertTrue(text.startswith("你今天的乾爹額度不夠交辦研究了（剩 $0.20"), text)
+        self.assertTrue(text.endswith("明天會照這期剩下的錢重算上限。"), text)
+        self.ledger.used, self.ledger.pool = 0.0, 99.9
+        self.assertTrue((await self.research.order(OWNER, THREAD, "題目")).startswith("這期的額度不夠交辦研究了"),
+                        "總額不夠不是個人上限的事")
 
     async def test_promised_money_is_read_in_one_query(self):
         # 分三次讀（報價、排著、跑著）時，中間有一件往前換了狀態會兩份清單各出現一次、預算算兩次

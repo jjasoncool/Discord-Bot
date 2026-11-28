@@ -22,7 +22,7 @@
 - `BudgetToday`：今天的額度：這期總額與已用、還能用幾天、替乾爹留的錢、夜間工作今天還能花多少、每位乾爹的上限、
   網搜備援白天與夜間今天各幾次、是不是放寬中、是不是這期最後一天。
 - `relaxed_next(last_day, base_usd)`：放寬期間給乾爹看的「之後怎樣」那半句（明天照這期剩下的錢重算；這期最後一天是
-  明天開始新的一期、上限回到原本的）：提醒、開串、額度、交辦研究都用這一句。
+  明天開始新的一期、上限回到原本的）：提醒、開串、額度、交辦研究都用這一句；`RELAXED_RULE`：放寬的上限怎麼算那半句。
 - `WebSearches(day, night)`：今天的 Claude 網搜次數，白天（夜間工作以外全部）與夜間工作分開數。
 - `ClaudeLedger`：
   - `reserve(charge, estimate)` → `Reservation`：預扣；哪個上限不夠就丟 `QuotaExceeded`（哪一個、上限、已用多少）。
@@ -151,6 +151,8 @@ _USAGE = qualified(CLOUD_LLM, "claude_usage")
 _NOTICES = qualified(CLOUD_LLM, "claude_quota_notices")
 #: 提醒表裡「放寬後說過一次現在的上限」記的層級（門檻是 0～1 之間的幾成，0 不會撞到）
 _RAISED_LEVEL = 0.0
+#: 放寬的最後幾天上限怎麼算，給乾爹看的那半句（額度、用完的原因都用它）
+RELAXED_RULE = "這期最後幾天上限每天重算"
 #: 放寬期間每天各記一次的提醒，範圍加這個後綴（`user:<id>@day`）：跟每期一次的鍵（期初那天＋範圍）分開
 _DAILY_SUFFIX = "@day"
 #: 預扣與結算排隊用的 advisory lock 鍵（不帶分區：表搬家也不變）。兩個工作區共用一把：總額是同一個池，各拿各的鎖時

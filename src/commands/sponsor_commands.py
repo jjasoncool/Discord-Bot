@@ -51,7 +51,7 @@ from llm.sponsor.thread_chat import (
     NEW_THREAD_NAME, PAUSED, ThreadChat, archive_extra_threads, reconcile_locks, sync_owner_locks,
 )
 from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY, SponsorStore, SponsorStoreError, SponsorThread
-from services.claude_usage import SPONSOR, LedgerError, Notice, get_ledger, notice_line
+from services.claude_usage import RELAXED_RULE, SPONSOR, LedgerError, Notice, get_ledger, notice_line, relaxed_next
 from services.hermes_jobs import HermesJobs
 from sys_settings import switches
 from sys_settings.paths import runtime_path
@@ -149,12 +149,18 @@ def render_confirm(thread_id: int, name: str) -> discord.ui.LayoutView:
 
 
 def quota_text(*, used: float, limit: float, pool_used: float, pool_limit: float, period_start: datetime,
-               period_end: datetime, settings: SponsorSettings = SETTINGS) -> str:
-    """額度那則：`limit` 是這位乾爹今天的上限，`pool_used`／`pool_limit` 是這期總額（乾爹與夜間共用）。"""
+               period_end: datetime, settings: SponsorSettings = SETTINGS, relaxed: bool = False, last_day: bool = False,
+               base_usd: float = 0.0) -> str:
+    """額度那則：`limit` 是這位乾爹今天的上限，`pool_used`／`pool_limit` 是這期總額（乾爹與夜間共用）。放寬的最後幾天
+    （`relaxed`）上限每天重算：講「今天的」與 `relaxed_next`（跟提醒、開串同一個說法），不講重置日。"""
     pool_left = max(0.0, pool_limit - pool_used)
     left = min(max(0.0, limit - used), pool_left)
-    return (f"這期（{period_start:%m/%d} 起）你用了 ${used:.2f}／${limit:.2f}，大約還能聊 {int(left / settings.chat_usd_estimate)} 則，"
-            f"或問 {int(left / settings.askai_usd_estimate)} 題 /askai 高階。\n"
+    room = (f"大約還能聊 {int(left / settings.chat_usd_estimate)} 則，"
+            f"或問 {int(left / settings.askai_usd_estimate)} 題 /askai 高階。\n")
+    if relaxed:
+        return (f"你今天的乾爹額度已用 ${used:.2f}／${limit:.2f}（{RELAXED_RULE}），{room}"
+                f"{relaxed_next(last_day, base_usd)}這期的 Claude 總額度還剩 ${pool_left:.2f}。")
+    return (f"這期（{period_start:%m/%d} 起）你用了 ${used:.2f}／${limit:.2f}，{room}"
             f"{period_end:%m/%d} 重置。這期的 Claude 總額度還剩 ${pool_left:.2f}。")
 
 
@@ -407,7 +413,8 @@ class SponsorCommands(commands.Cog):
         if used >= today.person_usd:
             if today.relaxed:
                 # 放寬的最後幾天上限每天照帳重算：跟結算時給本人的提醒同一句（明天重算），不講重置日
-                return notice_line(Notice(f"user:{user.id}", 1.0, used, today.person_usd, relaxed=True)) + \
+                return notice_line(Notice(f"user:{user.id}", 1.0, used, today.person_usd, relaxed=True,
+                                          last_day=today.last_day, base_usd=today.base_person_usd)) + \
                     "今天可以先用本地的 /askai。"
             return (f"你這期的乾爹額度用完了（${used:.2f}／${today.person_usd:.2f}），{ledger.period()[1]:%m/%d} 重置；"
                     "期間可以用本地的 /askai。")
@@ -439,7 +446,8 @@ class SponsorCommands(commands.Cog):
             return "⚠️ 額度暫時查不到，請稍後再試。"
         start, end = ledger.period()
         return quota_text(used=used, limit=today.person_usd, pool_used=today.spent_usd, pool_limit=today.total_usd,
-                          period_start=start, period_end=end, settings=self.settings)
+                          period_start=start, period_end=end, settings=self.settings, relaxed=today.relaxed,
+                          last_day=today.last_day, base_usd=today.base_person_usd)
 
     async def history(self, user_id: int, page: int, notice: Optional[str] = None) -> discord.ui.LayoutView:
         size = self.settings.page_size
