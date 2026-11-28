@@ -685,7 +685,7 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ForeignGuildEntryTests(unittest.IsolatedAsyncioTestCase):
-    """總入口：別人伺服器來的事件整個丟掉（伺服器本身的進出照收）、斜線指令擋下。"""
+    """總入口：別人伺服器來的事件整個丟掉（伺服器本身的進出照收）、斜線指令擋下；每天的維護跑在群主的伺服器。"""
 
     def setUp(self):
         import discord_bot
@@ -757,6 +757,13 @@ class ForeignGuildEntryTests(unittest.IsolatedAsyncioTestCase):
                                                               command=None)), "快取裡有、擁有者是群主")
             self.assertTrue(await check(None, SimpleNamespace(guild=None, guild_id=None, client=client, command=None)),
                             "私訊照各指令自己的規則")
+
+    def test_daily_maintenance_runs_on_the_owners_server(self):
+        from llm.persona import daily_maintenance
+        home, foreign = SimpleNamespace(id=1, owner_id=OWNER), SimpleNamespace(id=900, owner_id=7)
+        self.assertIs(daily_maintenance._main_guild(SimpleNamespace(guilds=[foreign, home])), home,
+                      "別人的伺服器排第一個時，維護不能跑在它身上")
+        self.assertIsNone(daily_maintenance._main_guild(SimpleNamespace(guilds=[foreign])))
 
 
 class SendDmTests(unittest.IsolatedAsyncioTestCase):
