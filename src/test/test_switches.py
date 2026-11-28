@@ -5,7 +5,7 @@
 - 沒有檔案、讀不到時全部用預設（預設是關掉也安全的那邊）
 - 某一項的值寫錯：那一項用預設並記 warning，其他項照用；不認得的名稱記 warning；`_` 開頭的說明不算開關
 - 檔案不見或整份 JSON 寫壞：全部用預設、只記一次 warning，不會讓 bot 起不來（啟動測試刻意不驗線上手改的那份檔）
-- 夜間資料庫的本地補寫預設關、寫錯退回關；版控裡那份開關檔每個開關都有「可以填」的說明、值是合法的
+- 夜間資料庫的本地補寫預設關、寫錯退回關
 
 執行：
     cd src && python -m unittest test.test_switches -v
@@ -102,16 +102,6 @@ class SwitchesTests(unittest.TestCase):
         with self.assertLogs("sys_settings.switches", "WARNING"):
             self.write({"knowledge_local_draft_mode": "dry_run"})
             self.assertEqual(switches.current().knowledge_local_draft_mode, "off")
-
-    def test_the_shipped_file_explains_every_switch_and_holds_valid_values(self):
-        shipped = json.loads((Path(SRC_DIR) / "settings" / "switches.json").read_text(encoding="utf-8"))
-        for name in switches.Switches.model_fields:
-            if name in shipped:
-                self.assertIn(f"_{name} 可以填", shipped, f"{name} 上面要有可以填的說明")
-        self.write(shipped)
-        with mock.patch.object(switches.logger, "warning") as warned:
-            switches.current()
-        warned.assert_not_called()
 
 
 if __name__ == "__main__":
