@@ -26,6 +26,7 @@
 - `visible_channel_ids(guild, member)`：這個人看得到的頻道與討論串 id（字串）。給「只能轉述對方看得到的內容」的地方用
   （/askai 的聊天紀錄搜尋）：bot 看得到全部頻道，但不能替看不到的人轉述。
 - `home_guild(interaction)`：這次操作指的是哪個伺服器：在伺服器裡就是那個；私訊裡用 bot 服務的唯一伺服器，不只一個就回 None。
+  回 None 時給使用者的那句用 `no_home_guild_reason(client)`（剛連上、資料還沒到時是請稍等，不是 `NO_HOME_GUILD`）。
 - 身分組清單（面板上「選幾個身分組加進或拿掉某個設定」共用）：`role_name(guild, id)`（不存在的印「未知（ID: …）」）、
   `roles_by_position(guild, ids)`（照高低排、不存在的最後）、`addable_role_ids(guild, current)`（還沒設定的、由高到低、@everyone 不算）、
   `role_select_options(guild, ids)`（選單選項）、`role_ids_changed(current, picked, mode)`（送出時真的會變的那些）、
@@ -234,8 +235,17 @@ def is_sponsor(member) -> bool:
     return booster_role is not None and booster_role in member.roles
 
 
-#: home_guild 回 None（私訊裡 bot 不只在一個伺服器）時給使用者的回話；各指令模組共用同一句
+#: home_guild 回 None（私訊裡 bot 不只在一個伺服器）時給使用者的回話；各指令模組經 `no_home_guild_reason` 拿
 NO_HOME_GUILD = "bot 不只在一個伺服器裡，請到伺服器裡用 /server_manager 操作。"
+
+
+def no_home_guild_reason(client) -> str:
+    """`home_guild` 回 None 時給使用者的那句：剛連上、伺服器的資料還沒到（有空殼、還沒有服務的伺服器）時請對方稍等
+    （`GUILD_LOADING`），其他情況是 `NO_HOME_GUILD`。各指令模組都用這一支，不自己挑。"""
+    guilds = list(getattr(client, "guilds", None) or [])
+    if not served_guilds(client) and any(guild_loading(guild) for guild in guilds):
+        return GUILD_LOADING
+    return NO_HOME_GUILD
 
 
 def visible_channel_ids(guild, member) -> set[str]:

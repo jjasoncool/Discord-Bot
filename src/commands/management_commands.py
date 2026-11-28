@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 from typing import Optional
 
-from utils.discord_members import NO_HOME_GUILD, home_guild, require_access
+from utils.discord_members import home_guild, no_home_guild_reason, require_access
 from utils.discord_content import edit_screen, guarded_screen
 from utils.discord_members import (
     addable_role_ids, role_ids_after, role_ids_changed, role_name, role_select_options, roles_by_position,
@@ -623,7 +623,7 @@ async def _guarded_roles(interaction: discord.Interaction, label: str, run) -> N
         return
     guild = home_guild(interaction)
     if guild is None:
-        await safe_send_interaction_message(interaction, NO_HOME_GUILD, ephemeral=True)
+        await safe_send_interaction_message(interaction, no_home_guild_reason(interaction.client), ephemeral=True)
         return
     await guarded_screen(interaction, f"角色管理：{label}", lambda: run(guild), log=logger,
                          rescue=lambda notice: edit_screen(interaction, view=render_roles_home(guild, notice=notice)))

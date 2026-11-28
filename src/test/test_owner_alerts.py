@@ -691,6 +691,13 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict(os.environ, {"OWNER_ID": "0"}):
             self.assertTrue(discord_members.guild_allowed(shell), "沒設群主時一律算可以")
 
+    def test_the_dm_reason_says_wait_while_the_only_server_is_loading(self):
+        shell = SimpleNamespace(id=1, owner_id=None, unavailable=True)
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            self.assertEqual(discord_members.GUILD_LOADING, discord_members.no_home_guild_reason(SimpleNamespace(guilds=[shell])))
+            both = SimpleNamespace(guilds=[SimpleNamespace(id=1, owner_id=OWNER), SimpleNamespace(id=2, owner_id=OWNER)])
+            self.assertEqual(discord_members.NO_HOME_GUILD, discord_members.no_home_guild_reason(both))
+
     async def test_a_server_still_loading_asks_to_wait(self):
         # 自己的伺服器剛連上時也是空殼：請對方稍等，不說成別人的伺服器
         with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):

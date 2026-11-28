@@ -63,7 +63,7 @@ from services import claude_usage
 from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
 from utils.discord_content import edit_screen, guarded_screen, message_custom_ids, split_message
-from utils.discord_members import NO_HOME_GUILD, home_guild, require_access, resolve_member
+from utils.discord_members import home_guild, no_home_guild_reason, require_access, resolve_member
 from utils.utils import ChannelConfig, paginate, safe_send_interaction_message
 
 logger = logging.getLogger(__name__)
@@ -465,7 +465,7 @@ async def _ready(interaction: discord.Interaction) -> Optional[discord.Guild]:
         return None
     guild = home_guild(interaction)
     if guild is None:
-        await safe_send_interaction_message(interaction, NO_HOME_GUILD, ephemeral=True)
+        await safe_send_interaction_message(interaction, no_home_guild_reason(interaction.client), ephemeral=True)
     return guild
 
 

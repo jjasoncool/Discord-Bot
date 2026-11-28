@@ -494,6 +494,17 @@ class ScreenTests(ConsoleTestBase):
         self.assertIn("好幾個人叫這個名字", layout_text(self.view(submit)))
         self.assertEqual(llm.start_persona_test.await_count, 1)
 
+    async def test_the_console_in_dms_while_the_server_is_still_loading_asks_to_wait(self):
+        # 剛連上、伺服器資料還沒到：私訊裡找不到服務的伺服器，不是「bot 不只在一個伺服器」
+        self.bot.guilds = [SimpleNamespace(id=1, owner_id=None, unavailable=True)]
+        interaction = self.interaction()
+        await admin_console.send_console(interaction)
+        self.assertEqual(discord_members.GUILD_LOADING, interaction.response.send_message.await_args.kwargs["content"])
+        self.bot.guilds = [SimpleNamespace(id=1, owner_id=OWNER), SimpleNamespace(id=2, owner_id=OWNER)]
+        again = self.interaction()
+        await admin_console.send_console(again)
+        self.assertEqual(discord_members.NO_HOME_GUILD, again.response.send_message.await_args.kwargs["content"])
+
     def test_the_claude_lines_mark_a_relaxed_cap_from_the_ledger(self):
         # 放寬與否照用量帳算好的 today.relaxed（跟擋下時講「今天的」同一個判斷），主控台不自己比上限
         def lines(person, relaxed):

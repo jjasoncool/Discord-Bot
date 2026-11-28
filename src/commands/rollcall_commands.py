@@ -38,7 +38,7 @@ from discord.ext import commands
 
 from utils.discord_content import edit_screen, guarded_screen
 from utils.discord_members import (
-    NO_HOME_GUILD, addable_role_ids, home_guild, require_access, resolve_member, role_ids_after, role_ids_changed, role_name,
+    addable_role_ids, home_guild, no_home_guild_reason, require_access, resolve_member, role_ids_after, role_ids_changed, role_name,
     role_select_options, roles_by_position,
 )
 from utils.utils import CONFIG_FILE, ChannelConfig, ConfigWriteError, ITEMS_PER_PAGE, paginate, safe_send_interaction_message
@@ -291,7 +291,7 @@ async def _ready(interaction: discord.Interaction) -> Optional[tuple[RollCallSer
         return None
     guild = home_guild(interaction)
     if guild is None:
-        await safe_send_interaction_message(interaction, NO_HOME_GUILD, ephemeral=True)
+        await safe_send_interaction_message(interaction, no_home_guild_reason(interaction.client), ephemeral=True)
         return None
     return service, guild
 
@@ -509,7 +509,7 @@ class RollCallCommands(commands.Cog):
         """/rollcall_panel 與舊面板按鈕那條路：把面板私訊給按的人，再用只有本人看得到的訊息回連結。權限由呼叫端先驗（只有群主）。"""
         guild = home_guild(interaction)
         if guild is None:
-            await safe_send_interaction_message(interaction, NO_HOME_GUILD, ephemeral=True)
+            await safe_send_interaction_message(interaction, no_home_guild_reason(interaction.client), ephemeral=True)
             return
         # 從舊面板按進來是按鈕互動，defer 要 thinking=True 才有「思考中」；斜線指令那條本來就有，thinking 不影響
         await interaction.response.defer(thinking=True, ephemeral=True)
