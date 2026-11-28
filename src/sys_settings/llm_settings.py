@@ -257,7 +257,7 @@ class ClaudeBudget(BaseModel):
     - `person_usd`：每位乾爹每期的上限（群主也算乾爹）；這期最後 `relax_last_days` 天放寬成「乾爹這期能用的（總額扣掉
       乾爹以外已用的、再扣替夜間留的後面幾天）÷ 這期用過的乾爹人數」（不會比 `person_usd` 少）：錢快到期了，留著也是浪費。
     - `reserve_floor_usd`、`reserve_factor`、`reserve_window_days`：保留額＝最近 `reserve_window_days` 天乾爹每天平均
-      花的 × 這期剩幾天 × `reserve_factor`，最少 `reserve_floor_usd`（乾爹一陣子沒用也留一點）。
+      花的 × 這期剩幾天 × `reserve_factor`，最少 `reserve_floor_usd`（乾爹一陣子沒用也留一點；還能用的只剩今天時不套）。
     - `web_day_limit`、`web_night_limit`：Claude 網搜備援每天的基本次數：白天（夜間工作以外全部共用）與夜間工作各一份，
       錢多時往上加、不會比這個少。
     - `notice_ratios`：這期總額、每位乾爹的上限用到幾成提醒一次（由小到大，最大不超過 1）。

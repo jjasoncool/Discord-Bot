@@ -50,7 +50,8 @@
 - 一期的總額（`claude.budget.total_usd`）是乾爹與夜間共用的一個池；設定檔裡兩邊的份額只是起點，每天照帳重算：
   - 還能用幾天＝到這期結束還有幾天（含今天）減一、至少 1：附送額度到期的時刻官方沒寫，最後一天當成不能用。
   - 替乾爹留的錢＝最近 `reserve_window_days` 天（到今天 00:00 為止）乾爹每天平均花的 × 還能用幾天 × `reserve_factor`，
-    最少 `reserve_floor_usd`，最多「乾爹那份 − 這期到今天 00:00 乾爹已用」（不會小於 0）。
+    最少 `reserve_floor_usd`（還能用的只剩今天時不套：留著只會跟著額度一起過期），最多「乾爹那份 − 這期到今天 00:00
+    乾爹已用」（不會小於 0）。
   - 夜間工作今天能花＝（總額 − 這期到今天 00:00 的全部已用 − 替乾爹留的錢）÷ 還能用幾天，再扣掉夜間工作今天已經花的。
     昨天沒花完的錢留在「總額 − 已用」裡，今天重算時自動分到後面幾天。照今天 00:00 那一刻的帳算，一整天都一樣（夜間
     工作一晚分好幾批，中途不會因為白天有人用了就變）；白天乾爹用多了靠「這期總額」那條擋。`BudgetToday.nightly_usd`
@@ -528,7 +529,9 @@ def _plan(books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetTod
     period_days = max(1, (books.period_end.date() - books.period_start.date()).days)
     room = max(0.0, budget.sponsor_share_usd - books.sponsor_before_today)
     demand = books.sponsor_window / budget.reserve_window_days * days_left * budget.reserve_factor
-    reserve = min(room, max(budget.reserve_floor_usd, demand))
+    # 保底是怕乾爹一陣子沒用時夜間先把錢花光；還能用的只剩今天時再留著，只會跟著額度一起過期
+    floor = 0.0 if days_left == 1 else budget.reserve_floor_usd
+    reserve = min(room, max(floor, demand))
     daily = max(0.0, budget.total_usd - books.before_today - reserve) / days_left
     person = budget.person_usd
     if to_end <= budget.relax_last_days:

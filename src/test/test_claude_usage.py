@@ -11,7 +11,7 @@
     （晚上、早上兩輪，與夜間工作區裡工作編號開頭的網搜備援）再查今天夜間能花的，夜間工作區的其他請求只查總額；
     估計加已用超過就丟 QuotaExceeded，帶哪一個、還剩多少、一句話，而且不留預扣；兩個工作區的預扣與結算都在同一把鎖裡
   - 今天的額度：還能用幾天是到期前幾天減一（最後一天不算）、至少 1；替乾爹留的照最近幾天乾爹每天平均×天數×倍數，
-    最少保底、最多乾爹那份減乾爹已用、不小於 0；夜間今天能花＝（總額−到今天 00:00 的已用−替乾爹留的）÷天數，
+    最少保底（只剩今天能用時不套）、最多乾爹那份減乾爹已用、不小於 0；夜間今天能花＝（總額−到今天 00:00 的已用−替乾爹留的）÷天數，
     扣掉夜間工作今天花的、不超過這期還沒用的、不小於 0，昨天沒花完的分到後面幾天；每人上限在最後幾天放寬成乾爹這期能用的（先替夜間留後面幾天的基本份，總額扣掉
     乾爹以外到今天 00:00 已用的）÷用過的乾爹人數（不少於原本的），乾爹自己花了不會讓上限縮，一位乾爹用得到這期
     總額擋下為止、兩位各用到一半；網搜次數錢多時放寬、最多三倍、不比基本次數少；額度分配每次都重讀
@@ -316,11 +316,18 @@ class PlanTests(unittest.TestCase):
         last_day = datetime(2026, 11, 29, 1, 0, tzinfo=APP_TZ)                # 還能用 1 天
         busy_day = books(total=175.0, before_today=150.0, sponsor_before_today=100.0)
         today, allowance = self.plan(busy_day, cfg, last_day)
-        self.assertEqual(30.0, allowance, "今天整天能花的照 00:00 算：（200 − 150 − 20）÷ 1")
+        self.assertEqual(50.0, allowance, "今天整天能花的照 00:00 算：（200 − 150）÷ 1，最後一天不替乾爹留保底")
         self.assertEqual(25.0, today.nightly_usd, "白天乾爹多用了 25，這期只剩 25，報的不比剩下的多")
         tonight, _ = self.plan(books(total=180.0, before_today=150.0, sponsor_before_today=100.0, nightly_jobs_today=5.0),
                                cfg, last_day)
         self.assertEqual(20.0, tonight.nightly_usd, "夜間自己花的 5 也算在已用裡，只扣一次")
+
+    def test_the_last_usable_day_keeps_no_floor_for_sponsors(self):
+        cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, reserve_floor_usd=20)
+        self.assertEqual(20, self.plan(books(), cfg, datetime(2026, 11, 28, 1, 0, tzinfo=APP_TZ))[0].sponsor_reserve_usd,
+                         "還能用 2 天：照樣留保底")
+        last = self.plan(books(sponsor_window=7.0), cfg, datetime(2026, 11, 29, 1, 0, tzinfo=APP_TZ))[0]
+        self.assertEqual(2, last.sponsor_reserve_usd, "只剩今天：只留乾爹最近每天平均的 2 倍，保底 20 不套，不然跟著額度過期")
 
     def test_the_per_sponsor_cap_relaxes_in_the_last_days(self):
         # 這期 30 天、夜間那份 60＝每天 2；今天還能用 4 天，放寬前先替夜間留 8
