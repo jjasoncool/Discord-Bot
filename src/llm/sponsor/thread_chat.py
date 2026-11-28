@@ -107,6 +107,8 @@ REASON_NIGHTLY_QUOTA = "今天夜間工作的額度用完了"
 REASON_PAUSED = "高階模式暫停中"
 REASON_UNAVAILABLE = "線上模型暫時用不了"
 _QUOTA_REASONS = {"user": REASON_PERSON_QUOTA, "user_today": REASON_PERSON_DAY_QUOTA, "nightly": REASON_NIGHTLY_QUOTA}
+#: 個人額度的原因（/askai 高階的回答是公開的，這幾種只給本人看）
+PERSONAL_QUOTA_SCOPES = frozenset({"user", "user_today"})
 
 
 def local_reason(result) -> Optional[str]:

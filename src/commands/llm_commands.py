@@ -28,7 +28,7 @@ from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
 from llm.storage.sponsor_store import is_sponsor_thread
 from llm.sponsor.thread_chat import (
-    REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason,
+    PERSONAL_QUOTA_SCOPES, REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason,
 )
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import (
@@ -107,6 +107,8 @@ PREMIUM_PAUSED = f"{REASON_PAUSED}，這次用本地模型回答。"
 PREMIUM_PERSON_QUOTA = f"{REASON_PERSON_QUOTA}，這次用本地模型回答。"
 PREMIUM_POOL_QUOTA = f"{REASON_POOL_QUOTA}，這次用本地模型回答。"
 PREMIUM_UNAVAILABLE = f"{REASON_UNAVAILABLE}，這次用本地模型回答。"
+#: 個人額度用完、改用本地時公開回答上的那句（為什麼用完只給本人看）
+PREMIUM_LOCAL = "這次用本地模型回答。"
 #: /askai 開始處理時那則只有本人看得到的訊息；高階題交給 Hermes、對話的位子都滿了時先改成排隊中
 ASKAI_THINKING = "🔄 AI 思考中，請耐心等候..."
 ASKAI_QUEUED = "⏳ 線上模型這時候比較忙，排隊中…輪到你會自動開始。"
@@ -816,8 +818,9 @@ def _askai_record(inputs: "_AskaiInputs", result, *, intel_meta: dict[str, objec
 # ── 第 4 段：送出 ───────────────────────────────────────────────────────
 async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", reply: str, image, cancel_view, thinking_msg,
                      notes: list[str] | None = None) -> None:
-    """用 followup 回覆（避免互動超時）：@ 發問者、問題、回答（高階題標出模型）、附圖網址、`notes`（改用本地的原因、額度
-    門檻，小字）；完成後把取消按鈕改成「已完成」。
+    """用 followup 回覆（避免互動超時）：@ 發問者、問題、回答（高階題標出模型）、附圖網址、`notes`（改用本地的原因、
+    網搜來源，小字；這位乾爹自己額度的門檻與用完的原因不放這裡，呼叫端另送只有本人看得到的一則）；完成後把取消按鈕改成
+    「已完成」。
 
     准 @ 的人只有發問者和他在問題裡點名的人（原樣貼出的問題、回答裡換回的 <@id> 都會真的通知到）；
     這些人發問者本來就能自己 @，沒有新的被濫用面。模型寫的其他 @ 一律不通知。"""
@@ -1037,10 +1040,14 @@ class LLMCommands(commands.Cog):
         _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
         _collect_lookups(question, interaction, intel_meta, web_tools)
         fallback = _premium_fallback_note(result) if inputs.claude is not None else None
+        # 跟這位乾爹自己額度有關的（門檻、個人額度用完）另外送只有他看得到的一則：/askai 的回答是公開的
+        private: list[str] = []
         if fallback:
             logger.warning("askai 高階沒答 trace=%s kind=%s detail=%s，改用本地模型", trace_id, result.error_kind,
                            result.error_detail)
             note = fallback
+            if result.error_kind == "claude_quota" and result.error_detail in PERSONAL_QUOTA_SCOPES:
+                note, private = PREMIUM_LOCAL, [fallback]
             inputs.model = self.llm_service.resolve_request_model()
             inputs.system_prompt = load_system_prompt(inputs.model)
             note_foreground_activity()
@@ -1053,7 +1060,7 @@ class LLMCommands(commands.Cog):
 
         notes = [note] if note else []
         if inputs.claude is not None:
-            notes += [notice_line(n) for n in personal_notices(inputs.claude.notices, interaction.user.id)]
+            private += [notice_line(n) for n in personal_notices(inputs.claude.notices, interaction.user.id)]
         # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫，交給 Hermes 的記在 claude）
         sources = [] if result.error_kind else fallback_sources(
             [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])],
@@ -1063,6 +1070,8 @@ class LLMCommands(commands.Cog):
         # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
         reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
         await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes)
+        if private:
+            await interaction.followup.send("\n".join(f"-# {line}" for line in private), ephemeral=True)
 
     # ── 第 1 段：收集上下文 ────────────────────────────────────────────────
     async def _askai_gather(

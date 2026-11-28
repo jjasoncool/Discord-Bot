@@ -23,7 +23,8 @@
     兩條隊各一個工作者；乾爹串裡本地與高階都擋
   - 用到 Claude 網搜備援的回答（工具模式看每次呼叫、關鍵字模式看 web_meta）最後附一行來源；SearXNG 查到的、
     沒有回答（錯誤）的不附
-  - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；
+  - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；高階題這位乾爹自己額度的
+    門檻與用完的原因另送一則只有本人看得到的，公開的回答不帶；
     准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知；
     送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
 
@@ -669,7 +670,8 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_when_claude_cannot_answer_the_local_model_answers_with_the_reason(self):
         cases = [
-            (_claude_failed("claude_quota", "user"), lc.PREMIUM_PERSON_QUOTA),
+            (_claude_failed("claude_quota", "user"), lc.PREMIUM_LOCAL),
+            (_claude_failed("claude_quota", "user_today"), lc.PREMIUM_LOCAL),
             (_claude_failed("claude_quota", "pool"), lc.PREMIUM_POOL_QUOTA),
             (_claude_failed("claude_unavailable", "overloaded"), lc.PREMIUM_UNAVAILABLE),
             (_claude_failed("claude_ledger"), lc.PREMIUM_UNAVAILABLE),
@@ -692,6 +694,13 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(1, len(h.sent))
                 self.assertIn("💬 **回答：** 回答在這", h.sent[0], "標的是本地，不是高階")
                 self.assertTrue(h.sent[0].endswith(f"-# {note}"))
+                private = [content for content, kwargs in h.interaction.followup.sent
+                           if kwargs.get("ephemeral") and str(content).startswith("-# ")]
+                if failed.error_detail in ("user", "user_today"):
+                    self.assertNotIn("乾爹額度", h.sent[0], "/askai 的回答是公開的：個人額度用完只跟本人說")
+                    self.assertEqual([f"-# {lc._premium_fallback_note(failed)}"], private)
+                else:
+                    self.assertEqual([], private)
 
     async def test_a_claude_refusal_stands_and_the_local_model_does_not_answer(self):
         harness = self._harness()
@@ -710,13 +719,16 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(h.llm.calls))
         self.assertEqual([], h.sent)
 
-    async def test_the_askers_own_quota_notices_are_added_to_the_answer(self):
+    async def test_the_askers_own_quota_notices_go_only_to_the_asker(self):
         harness = self._harness()
         harness.llm.during_call = lambda call: call.notices.extend([
             Notice("user:1111", 0.8, 8.02, 10.0), Notice("pool", 0.8, 80.5, 100.0), Notice("user:2222", 1.0, 10.1, 10.0)])
         h = await harness.run(question="嗨", model=SONNET)
-        self.assertTrue(h.sent[0].endswith("-# 你這期的乾爹額度已用到 80%（$8.02／$10）。"))
-        self.assertEqual(1, h.sent[0].count("-# "), "總池的通知群主、別人的不關他的事")
+        self.assertNotIn("乾爹額度", h.sent[0], "/askai 的回答是公開的：額度不放在回答裡")
+        private = [(content, kwargs["ephemeral"]) for content, kwargs in h.interaction.followup.sent
+                           if kwargs.get("ephemeral") and str(content).startswith("-# ")]
+        self.assertEqual([("-# 你這期的乾爹額度已用到 80%（$8.02／$10）。", True)], private,
+                         "另送一則只有本人看得到的；總池的通知群主、別人的不關他的事")
 
     async def test_an_answer_that_used_the_claude_web_search_lists_its_sources(self):
         claude_call = {"kind": "news", "query": "輝達 財報", "fallback_source": "claude",
@@ -833,7 +845,7 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_when_hermes_could_not_answer_the_local_model_answers_with_the_reason(self):
         cases = [
             (JobResult("j", "completed", output="I hit a quota error", failure=("claude_quota", "user")),
-             lc.PREMIUM_PERSON_QUOTA),
+             lc.PREMIUM_LOCAL),
             (JobResult("j", "completed", output="", failure=("claude_unavailable", "job_budget")), lc.PREMIUM_UNAVAILABLE),
             (JobResult("j", "start_failed"), lc.PREMIUM_UNAVAILABLE),
         ]
@@ -845,6 +857,10 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(["主模型"], [c["model"] for c in h.llm.calls], "改用本地再答一次")
                 self.assertTrue(h.sent[0].endswith(f"-# {note}"))
                 self.assertNotIn("quota error", h.sent[0], "Hermes 自己收尾的英文不當回答")
+                private = [content for content, kwargs in h.interaction.followup.sent
+                           if kwargs.get("ephemeral") and str(content).startswith("-# ")]
+                self.assertEqual([f"-# {lc.PREMIUM_PERSON_QUOTA}"] if note == lc.PREMIUM_LOCAL else [], private,
+                                 "個人額度用完的原因只給本人看")
 
     async def test_a_refusal_stands(self):
         h = self._harness()
@@ -880,8 +896,11 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
         h.jobs.result = JobResult("j", "completed", output="答案", notices=[Notice("user:1111", 0.8, 8.0, 10.0)],
                                   sources=["https://a.example/1"], spent_usd=0.12)
         await h.run(question="輝達財報", model=SONNET)
-        self.assertTrue(h.sent[0].endswith("-# 你這期的乾爹額度已用到 80%（$8.00／$10）。\n-# 來源：<https://a.example/1>"),
-                        h.sent[0])
+        self.assertTrue(h.sent[0].endswith("\n-# 來源：<https://a.example/1>"), h.sent[0])
+        self.assertNotIn("乾爹額度", h.sent[0], "額度只給本人看")
+        private = [content for content, kwargs in h.interaction.followup.sent
+                   if kwargs.get("ephemeral") and str(content).startswith("-# ")]
+        self.assertEqual(["-# 你這期的乾爹額度已用到 80%（$8.00／$10）。"], private)
 
     async def test_a_sponsor_thread_job_thinks_low_and_keeps_queries_out_of_the_log(self):
         h = self._harness(chat_mode="on")
