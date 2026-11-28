@@ -35,7 +35,8 @@
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
 - 對話工作（`RelayJob.allowed_tools` 有給）只放行 `HermesSettings.chat_tools` 名單上的工具：多了別的就拒絕、通知群主、
-  記成 `chat_tools` 沒送成；名單上但這則訊息關掉的功能（開關）轉送前拿掉（Hermes 開 run 時不能逐件選工具）。
+  記成 `chat_tools` 沒送成；名單上但這則訊息關掉的功能（開關）轉送前拿掉（Hermes 開 run 時不能逐件選工具）。Hermes
+  替 search-mcp 與 bot 的條目自動加的 resources、prompts 通用工具（`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算名單外。
 - 有 bot 工具的工作（`RelayJob.tools`，對話）：讀 Claude 的回應時把叫 bot 工具的區塊（`mcp__<tools_mcp_servers 的條目>__<這件
   的工具>`）記成一筆，先記再轉給 Hermes；工具端點收到呼叫時照工具名與參數認領（正好一件才算，不只一件就拒絕，免得用錯人的
   頻道權限）；那個呼叫的結果回到下一個請求時丟掉（`tools_ticket_seconds` 只是保險）。只讀回應、不讀請求裡的歷史。
@@ -340,6 +341,10 @@ _RECENT_SECONDS = 3600
 
 #: Hermes 開著工具搜尋（tool_search）時，MCP 工具不直接出現在工具清單，Claude 叫的是這個包裝，真正的工具在參數裡
 _TOOL_CALL_WRAPPER = "tool_call"
+#: Hermes 替每個有 resources 或 prompts 的 MCP 條目自動加的通用工具（`mcp__<條目>__<這幾個>`）。`tools.include` 管不到它們，
+#: 條目要另外設 `resources: false`、`prompts: false` 才不加；search-mcp 有這兩類的 handler，沒設時每件對話都會帶。
+#: search-mcp 與 bot 的條目都沒有要給模型讀的 resources、prompts，轉送前拿掉就好，整件拒絕會讓每一則都改由本地接手
+_MCP_UTILITY_TOOLS = frozenset({"list_resources", "read_resource", "list_prompts", "get_prompt"})
 
 
 def _wrapped_calls(arguments: Any) -> list[tuple[str, Any]]:
@@ -800,12 +805,19 @@ class ClaudeRelay:
             headers["anthropic-beta"] = betas
         return await self._forward(request, body, headers, job, job_id, reservation, input_tokens)
 
+    def _mcp_utility(self, name: str) -> bool:
+        """Hermes 替 search-mcp 或 bot 的條目自動加的 resources、prompts 通用工具（別的條目的不算：那個條目本來就不該在）。"""
+        parts = name.split("__")
+        return (len(parts) == 3 and parts[0] == "mcp" and parts[2] in _MCP_UTILITY_TOOLS
+                and (parts[1] == self.settings.search_mcp_server or parts[1] in self.settings.tools_mcp_servers))
+
     def _limit_chat_tools(self, body: dict[str, Any], job: RelayJob, job_id: str) -> Optional[web.Response]:
         """對話工作的工具：有名單（`chat_tools`）外的就整個拒絕、通知群主（profile 設錯時，記憶、技能這類工具會把一位
-        發問者的資料帶進另一位的工作）；名單內但這則訊息關掉的（`job.allowed_tools` 沒有的）轉送前拿掉。"""
+        發問者的資料帶進另一位的工作）；名單內但這則訊息關掉的（`job.allowed_tools` 沒有的）、Hermes 自動加的通用工具
+        （`_mcp_utility`）轉送前拿掉。"""
         tools = body.get("tools") if isinstance(body.get("tools"), list) else []
         names = [str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)]
-        extra = [name for name in names if name not in self.settings.chat_tools]
+        extra = [name for name in names if name not in self.settings.chat_tools and not self._mcp_utility(name)]
         if extra:
             logger.warning("Claude 轉送：對話工作帶了名單外的工具 %s，拒絕 job=%s", extra, job_id)
             owner_alerts.emit("claude_relay", "chat_tools",
@@ -820,7 +832,7 @@ class ClaudeRelay:
             else:
                 body.pop("tools", None)
                 body.pop("tool_choice", None)
-            logger.info("Claude 轉送：這則訊息關掉的工具拿掉 %s job=%s", "、".join(off), job_id)
+            logger.info("Claude 轉送：拿掉這則不給的工具（關掉的功能、Hermes 自動加的通用工具）%s job=%s", "、".join(off), job_id)
         return None
 
     def _ticket_recorder(self, job: RelayJob) -> Optional[Callable[[str, Any], None]]:

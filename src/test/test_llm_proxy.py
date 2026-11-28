@@ -716,6 +716,21 @@ class RelayChatToolTests(RelayTestBase):
         self.assertEqual([("claude_relay", "chat_tools")], [a[:2] for a in self.alerts])
         self.assertEqual(([], []), (self.upstream.requests, self.ledger.reserved))
 
+    async def test_hermes_generated_resource_and_prompt_tools_are_removed_not_refused(self):
+        """Hermes 替有 resources、prompts 的 MCP 條目自動加四個通用工具（`tools.include` 管不到）：search-mcp 與 bot 的
+        條目的轉送前拿掉、照常送；別的條目的照樣算名單外。"""
+        self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__bot_chat__chat_search"})
+        utilities = [f"mcp__{server}__{tool}" for server in ("intel", "bot_chat", "bot_images")
+                     for tool in ("list_resources", "read_resource", "list_prompts", "get_prompt")]
+        response = await self.post(self.body(tools=self.tools("mcp__intel__search", *utilities, "mcp__bot_chat__chat_search")))
+        self.assertEqual(200, response.status)
+        self.assertEqual(["mcp__intel__search", "mcp__bot_chat__chat_search"],
+                         [tool["name"] for tool in self.upstream.requests[-1][1]["tools"]])
+        self.assertEqual([], self.alerts)
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__other__list_resources")))
+        self.assertEqual(403, response.status, "別的條目本來就不該在對話工作裡")
+
     async def test_switched_off_tools_are_removed_and_research_is_untouched(self):
         self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__bot_chat__chat_search"})
         names = ("mcp__intel__search", "mcp__intel__internet_search", "mcp__bot_chat__chat_search")
