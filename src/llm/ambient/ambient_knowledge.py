@@ -82,7 +82,8 @@
   （退回時剛好有一次在讀，讀到的是退回前的資料；重讀失敗則留著舊清單，舊清單裡也已經拿掉了）。
 - 晚上、早上：開關 `knowledge_mode` 是 off 時不讀、不建夜間資料庫的表；總開關 `claude_mode` 是群主關的就不跑、不寫紀錄；
   線上模型或 Hermes 的金鑰不齊記一輪失敗並私訊群主。錢每輪問用量帳今天夜間還能花多少（`_budget_today` 是唯一叫它的地方），
-  晚上先替還沒跑的早上留一份，剩的照詞數分給每一批，不到 `min_batch_usd` 就不開新的一批並私訊一次。
+  晚上先替還沒跑的早上留一份，剩的照詞數分給每一批（分到的不到 `min_batch_usd` 時給 `min_batch_usd`），剩的不到
+  `min_batch_usd` 就不開新的一批並私訊一次。
 - 開寫入（on）也先照跑不寫，直到照跑不寫的晚上那輪做完 `dry_run_nights_before_on` 晚、而且每日備份最近成功過。照跑不寫時
   詞、別名、詞義、佐證、事件、人物、熱度一列都不寫，結果只記在執行紀錄的 detail（主控台列「會升」的那幾條）。
 - 送出前每則訊息重讀原始訊息表：被刪的、別的伺服器的、內文已經沒有這個詞的不送，改過的用現在的內容；頻道要讀得到
@@ -1949,8 +1950,9 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
             outcome.note = f"時段快結束了，{len(remaining)} 個詞留到下一晚"
             break
         left = max(0.0, await _spendable() - s.morning_usd)
-        budget = min(left, left * len(batch) / len(remaining))
-        if budget < s.min_batch_usd:
+        # 照詞數分到的不到一批的下限、但剩的還夠一批時給下限：不然詞一多，錢明明夠查一兩批，一批都不送
+        budget = min(left, max(s.min_batch_usd, left * len(batch) / len(remaining)))
+        if left < s.min_batch_usd:
             outcome.left_over, outcome.failure = len(remaining), "money"
             outcome.note = f"錢不夠下一批（剩 ${left:.2f}），{len(remaining)} 個詞留到下一晚"
             _budget_alert(outcome)

@@ -1244,6 +1244,21 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, outcome.left_over)
         self.assertIn(("knowledge", "budget"), [a[:2] for a in self.alerts])
 
+    async def test_many_words_and_modest_money_still_send_the_batches_the_money_covers(self):
+        """照詞數分到的不到一批的下限、但剩的還夠一批：給下限照送，剩的不夠一批才停。"""
+        s = self.settings
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(20)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        store = _NightStore(candidates=many)
+        # 開頭、第一批前、第二批前、第三批前：(1.2 − 早上那份) × 8 ÷ 20 不到一批的下限
+        self.spendable = [1.2, 1.2, 0.85, 0.5]
+        self.assertLess((1.2 - s.morning_usd) * s.terms_per_batch / 20, s.min_batch_usd)
+        runner = _Runner(_result(_answer()), _result(_answer()), _result(_answer()))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual([s.min_batch_usd, s.min_batch_usd], [spec.budget_usd for spec in runner.specs])
+        self.assertEqual(("money", 4), (outcome.failure, outcome.left_over), "剩的不到一批才停")
+
     async def test_a_failed_batch_is_not_marked_and_quota_stops_the_run(self):
         many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(10)]
         for c in many:
