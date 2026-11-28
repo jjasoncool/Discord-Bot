@@ -46,7 +46,7 @@
 - 夜間交回來的 JSON：`NightItem`（晚上與本地補寫的一項）、`MorningEvent`（早上的一件事）、`parse_night_items(text, refs)`／
   `parse_morning_events(text, sources, events)` → `Parsed`（壞的那一項丟掉、其他照收）；`LOCAL_DRAFT_FORMAT`（本地模型的輸出
   格式）；三份工作說明 `NIGHT_JOB_PATH`、`MORNING_JOB_PATH`、`LOCAL_DRAFT_PATH`。
-- 程式驗證：`check_messages`、`check_web`（佐證一則一則的 `Check`）、`fetch_page`／`page_from_bytes` → `Page`、`quote_found`、
+- 程式驗證：`check_messages`、`check_web`（佐證一則一則的 `Check`）、`fetch_page` → `Page`（跟讀網頁工具同一份 `read_page`；`page_from_web` 是丟執行緒的那段）、`quote_found`、
   `time_mismatch`、`text_problems`、`content_problems`、`promotable`；`normalize_url`、`site_of`、`message_urls`。
 - 早晚兩輪與本地補寫：`run_evening(bot, deps=, deadline=)`、`run_morning(bot, deps=, deadline=, search=, crawlers=)`、
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
@@ -905,7 +905,6 @@ _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'）)\]】]+", re.IGNORECASE)
 _ELLIPSIS = re.compile(r"…+|\.{3,}|⋯+")
 _QUOTE_MARKS = "「」『』“”\"'《》〈〉"
 _WHITESPACE = re.compile(r"\s+")
-_META_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?([\w-]+)""", re.IGNORECASE)
 
 
 def _squash(text: str) -> str:
@@ -1051,53 +1050,33 @@ class Page(NamedTuple):
     readable: str = ""
 
 
-def _decode(data: bytes, content_type: str) -> str:
-    """照標頭或網頁開頭寫的編碼解碼（Big5 的論壇、GBK 的網頁）；寫錯或沒寫就當 UTF-8，壞字換掉。"""
-    found = re.search(r"charset=([\w-]+)", content_type or "", re.IGNORECASE)
-    charset = found.group(1) if found else None
-    if charset is None:
-        meta = _META_CHARSET.search(data[:4096])
-        charset = meta.group(1).decode("ascii", "ignore") if meta else None
-    for encoding in (charset, "utf-8"):
-        if not encoding:
-            continue
-        try:
-            return data.decode(encoding)
-        except (LookupError, UnicodeDecodeError):
-            continue
-    return data.decode("utf-8", errors="replace")
-
-
 #: 網頁轉成文字後少於這麼多字就當成沒有內文（多半要跑程式才看得到）
 _MIN_PAGE_CHARS = 40
 #: 留給本地模型讀的那份最多幾個字
 _READABLE_CHARS = 20_000
 
 
-def page_from_bytes(data: bytes, content_type: str, final_url: str) -> Page:
-    """抓回來的位元組 → 比對用的全文。不是網頁或純文字的（圖、PDF）、轉完沒有內文的都不能用。同步、吃 CPU，呼叫端丟執行緒。"""
-    from services.search.text import html_to_text
+async def fetch_page(session, url: str) -> Page:
+    """抓一頁網頁佐證、或給本地模型讀的網頁：跟 Hermes 的讀網頁工具同一份（`services.search.text.read_page`：同樣的標頭、
+    大小上限、時限、解碼與抽內文），Hermes 讀得到的引文這裡才對得上。比對用的全文含標題；轉完沒有內文的不能用。
+    整頁正規化吃 CPU，丟執行緒（bot 的 event loop 上還有插話、音樂、Discord 心跳）。"""
+    from services.search.text import read_page
 
-    kind = (content_type or "").split(";")[0].strip().lower()
-    if kind and not (kind.startswith("text/") or "html" in kind or "xml" in kind):
-        return Page("", f"不是網頁（{kind}）", final_url)
-    raw = _decode(data, content_type)
-    plain = html_to_text(raw) if "<" in raw else raw
-    text = _squash(plain)
-    if len(text) < _MIN_PAGE_CHARS:
-        return Page("", "頁面沒有內文（可能要跑程式才看得到）", final_url)
-    return Page(text, "", final_url, _WHITESPACE.sub(" ", plain).strip()[:_READABLE_CHARS])
+    return await asyncio.to_thread(page_from_web, await read_page(session, url))
 
 
-async def fetch_page(session, url: str, *, max_bytes: int, timeout: float) -> Page:
-    """抓一頁網頁佐證：外人寫的網址，走 `safe_fetch`（只連公開網路、每一跳都檢查、邊讀邊算大小），只讀前 `max_bytes`。"""
-    from utils.safe_fetch import PAGE_ACCEPT, browser_headers, fetch
-
-    got = await fetch(session, url, max_bytes=max_bytes, timeout=timeout, truncate=True,
-                      headers=browser_headers(accept=PAGE_ACCEPT))
-    if got.data is None:
-        return Page("", f"抓不到（{got.kind}：{got.reason}）", got.final_url or url)
-    return await asyncio.to_thread(page_from_bytes, got.data, got.content_type, got.final_url or url)
+def page_from_web(page) -> Page:
+    """讀回來的一頁（`WebPage`）→ 比對用的全文與給本地模型讀的那份。同步、吃 CPU，呼叫端丟執行緒。"""
+    if page.kind == "not_page":
+        return Page("", f"不是網頁（{page.reason}）", page.url)
+    if page.kind:
+        return Page("", f"抓不到（{page.kind}：{page.reason}）", page.url)
+    body = _squash(page.text)
+    if len(body) < _MIN_PAGE_CHARS:
+        return Page("", "頁面沒有內文（可能要跑程式才看得到）", page.url)
+    plain = "\n".join(part for part in (page.title, page.text) if part)
+    # 標題與內文分開正規化再接起來（去空白之後跟整段一起算一樣），整頁只算一次
+    return Page(_squash(page.title) + body, "", page.url, _WHITESPACE.sub(" ", plain).strip()[:_READABLE_CHARS])
 
 
 def check_web(item: NightItem, *, needles: Iterable[str], pages: dict[str, Page], member_urls: set[str],
@@ -1784,11 +1763,10 @@ async def _fetch_pages(deps: NightDeps, urls: list[str], cache: dict[str, Page])
     if not todo:
         return
     gate = asyncio.Semaphore(_PAGE_FETCHES)
-    s = deps.settings
 
     async def one(session, url: str) -> None:
         async with gate:
-            cache[url] = await fetch_page(session, url, max_bytes=s.fetch_max_bytes, timeout=s.fetch_timeout)
+            cache[url] = await fetch_page(session, url)
 
     async with deps.session_factory() as session:
         await asyncio.gather(*(one(session, url) for url in todo))

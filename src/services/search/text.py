@@ -1,30 +1,39 @@
 """搜尋用的文字處理：公告 HTML 與外部網頁轉純文字，以及建索引與查詢**共用**的正規化。
 
-架構定位：服務層（`services/search`），只依賴 BeautifulSoup 與基礎層。上層：搜尋索引（`sources` 公告轉文字、
-`index`／`rerank` 正規化與切詞、評估）、search-mcp 的讀網頁工具（`llm.mcp_server.read_webpage` 用 `page_text`）。
+架構定位：服務層（`services/search`），只依賴 BeautifulSoup 與基礎層（讀網頁走 `utils.safe_fetch`）。上層：搜尋索引
+（`sources` 公告轉文字、`index`／`rerank` 正規化與切詞、評估）、search-mcp 的讀網頁工具（`llm.mcp_server.read_webpage`）、
+夜間資料庫核對網頁佐證與本地補寫讀網頁（`llm.ambient.ambient_knowledge.fetch_page`）。
 
 介面：
 - `html_to_text(html)`：公告的 HTML → 純文字，每個區塊一行。
 - `page_text(data, content_type, cut=)`：抓回來的網頁（位元組）→（標題, 內文）；去掉腳本、導覽列、側欄、頁首頁尾這類
   不是內文的部分。
+- `read_page(session, url, settings=)` → `WebPage`：讀一頁外人寫的網址（標頭、大小上限、時限、解碼都是這一份）；
+  `READABLE_TYPES` 收的內容類型。
 - `normalize(text)`／`bigram_tokens(text)`／`normalizer_id()`／`has_chinese_converter()`：索引與查詢共用的正規化與切詞。
 
 規則：
 - 正規化一定要兩邊用同一套：文件存進索引前做、查詢字也做，比對才會一致。
 - `html_to_text` 的輸出會進索引（內容雜湊跟著它算），改它等於整份公告重建；外部網頁要多拿掉的部分加在 `page_text`。
+- 讀網頁只有 `read_page` 一份：Hermes 用讀網頁工具讀到的頁面，夜間程式核對引文時要拿到同一份內文（同樣的標頭、上限、
+  解碼與抽內文），兩邊各寫一份的話，一邊讀得到的引文另一邊會對不上。網址的群友名字檢查留給呼叫端（兩邊拿到的名字不同）。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import unicodedata
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Collection
+from typing import Any, Collection, Optional
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
 from bs4.dammit import EncodingDetector
 
+from sys_settings.search_settings import SEARCH_SETTINGS
 from utils.chinese_text import opencc_converter
+from utils.safe_fetch import PAGE_ACCEPT, browser_headers, fetch
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +134,40 @@ def _kept(tag: Tag) -> bool:
         if parent.name in _PAGE_FRAME_TAGS and parent.find_parent(_CONTENT_TAGS) is None:
             return False
     return True
+
+
+#: 讀網頁收的內容類型：網頁與純文字（PDF、圖片、影片不讀）。沒標類型的照網頁讀（不少網站不標）
+READABLE_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+
+
+@dataclass(frozen=True)
+class WebPage:
+    """讀回來的一頁：轉址後的網址、標題、全文（沒截字）。讀不到或不是網頁時 `kind` 寫種類（`safe_fetch` 的
+    gone／retry／refused／too_big，或 not_page）、`reason` 寫原因，`title` 與 `text` 是空的。"""
+    url: str
+    title: str = ""
+    text: str = ""
+    kind: str = ""
+    reason: str = ""
+
+
+async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -> WebPage:
+    """讀一頁外人寫的網址：瀏覽器標頭、只讀前 `webpage_max_bytes`（網頁的內文多半在前面）、整次與兩段資料之間的時限
+    （`SearchSettings`），再照 `page_text` 抽內文（解析丟執行緒：大網頁要算一兩秒）。`session` 用
+    `safe_fetch.public_only_session()` 開：只連公開網路、每一跳都檢查。"""
+    settings = settings or SEARCH_SETTINGS
+    got = await fetch(session, url, max_bytes=settings.webpage_max_bytes, timeout=settings.webpage_timeout_seconds,
+                      read_timeout=settings.webpage_read_timeout_seconds, headers=browser_headers(accept=PAGE_ACCEPT),
+                      truncate=True)
+    final = got.final_url or url
+    if got.data is None:
+        return WebPage(final, kind=got.kind or "retry", reason=got.reason)
+    media_type = (got.content_type or "").split(";", 1)[0].strip().lower()
+    if media_type and media_type not in READABLE_TYPES:
+        return WebPage(final, kind="not_page", reason=media_type)
+    title, text = await asyncio.to_thread(page_text, got.data, got.content_type,
+                                          cut=len(got.data) >= settings.webpage_max_bytes)
+    return WebPage(final, title, text)
 
 
 def _drop_partial_tail(data: bytes) -> bytes:

@@ -310,7 +310,8 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
             self.fetched.append((session, url, kwargs))
             return self.reply
 
-        for patcher in (mock.patch.object(mcp_server, "fetch_url", side_effect=fake_fetch),
+        from services.search import text as text_module
+        for patcher in (mock.patch.object(text_module, "fetch", side_effect=fake_fetch),
                         mock.patch.object(mcp_server, "public_only_session", lambda: self.session),
                         mock.patch.object(mcp_server, "exported_name_parts", lambda: ["小乙"])):
             patcher.start()
@@ -342,7 +343,8 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
             threads.append(threading.get_ident())
             return page_text(*args, **kwargs)
 
-        with mock.patch.object(mcp_server, "page_text", parse), self.assertLogs(mcp_server.logger, "INFO"):
+        from services.search import text as text_module
+        with mock.patch.object(text_module, "page_text", parse), self.assertLogs(mcp_server.logger, "INFO"):
             await self.read()
         self.assertEqual(len(threads), 1)
         self.assertNotEqual(threads[0], threading.get_ident())

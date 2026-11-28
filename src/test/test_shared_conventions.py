@@ -1407,6 +1407,12 @@ RULES = [
         allowed={"telegram_scraper/media_download.py"},
     ),
     Rule(
+        name="讀外人寫的網頁：標頭、大小上限、時限、解碼與抽內文（讀網頁工具與夜間核對網頁佐證各寫一份時，Hermes 讀得到的引文程式對不上）",
+        pattern=r"\bpage_text\b|\bPAGE_ACCEPT\b|\bwebpage_(?:max_bytes|timeout_seconds|read_timeout_seconds)\b",
+        canonical="services.search.text.read_page(session, url) → WebPage（session 用 utils.safe_fetch.public_only_session()）",
+        allowed={"services/search/text.py", "utils/safe_fetch.py", "sys_settings/search_settings.py"},
+    ),
+    Rule(
         name="像瀏覽器的請求標頭（識別字串過時被擋時，各寫一份的只會改到其中一處）",
         finder=_find_browser_user_agents,
         canonical="utils.safe_fetch.browser_headers(accept=)",

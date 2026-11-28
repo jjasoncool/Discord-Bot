@@ -1272,9 +1272,6 @@ class KnowledgeJobSettings(BaseSettings):
     #: 早上每則的摘要截到幾個字
     news_summary_chars: int = 200
 
-    #: 抓網頁佐證：一頁最多讀多少、最多等幾秒
-    fetch_max_bytes: int = 2 * 1024 * 1024
-    fetch_timeout: float = 15.0
     #: 引文照「…」切段，每段至少這麼多字才拿來比對（太短的片段到處都找得到，不算證據）
     quote_min_chars: int = 8
     #: 升級門檻。公開名詞：通過引文核對的網頁要來自幾個不同的網站（群友自己貼的連結不算）

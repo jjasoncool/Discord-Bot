@@ -59,12 +59,11 @@ from llm.retrievers.web.tools import (
     claude_web_outcome, claude_web_query, outcome_payload,
 )
 from services.search import SOURCES, DocumentNotFound, IndexTooNew, SearchIndex, default_index
-from services.search.text import page_text
+from services.search.text import read_page
 from sys_settings.llm_settings import AskAIWebSettings
 from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER, NotifyServerSettings
 from sys_settings.search_settings import INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, WEB_TICKET_META
-from utils.safe_fetch import fetch as fetch_url
-from utils.safe_fetch import PAGE_ACCEPT, browser_headers, public_only_session, public_url
+from utils.safe_fetch import public_only_session, public_url
 
 logger = logging.getLogger(__name__)
 
@@ -258,8 +257,6 @@ async def internet_search(query: str, kind: str = "general", ctx: Optional[Conte
     return payload
 
 
-#: 讀網頁只收這幾種內容：網頁與純文字。沒標類型的照網頁讀（不少網站不標）
-_READABLE_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
 #: 抓不到時給模型的話（`safe_fetch.Fetched.kind` → 原因）
 _UNREADABLE = {
     "refused": "這個網址不讀（不是公開網路上的 http、https 網址，或轉址到不能連的地方、轉址太多次）",
@@ -284,26 +281,19 @@ async def read_webpage(url: str) -> dict[str, Any]:
         logger.info("read_webpage 的網址有%s webpage_name_check=%s url=%r", reason, settings.webpage_name_check, url[:200])
         if settings.webpage_name_check == "block":
             raise ToolError(f"網址裡有群友的名字或帳號（{reason}），這類不讀")
-    # 跟轉發抓圖、夜間核對網頁佐證同一份瀏覽器標頭：不少網站對不像瀏覽器的請求回 403，標頭不同時拿到的頁面也會不同
-    headers = browser_headers(accept=PAGE_ACCEPT)
+    # 抓與抽內文跟夜間核對網頁佐證同一份（`read_page`）：Hermes 讀得到的引文，程式核對時才拿得到同一份內文
     started = time.monotonic()
     async with public_only_session() as session:
-        got = await fetch_url(session, url, max_bytes=settings.webpage_max_bytes,
-                              timeout=settings.webpage_timeout_seconds,
-                              read_timeout=settings.webpage_read_timeout_seconds, headers=headers, truncate=True)
-    if got.data is None:
-        logger.info("read_webpage 讀不到 url=%s kind=%s：%s", url[:200], got.kind, got.reason)
-        raise ToolError(f"{_UNREADABLE.get(got.kind, '讀不到')}（{got.reason}）")
-    media_type = got.content_type.split(";", 1)[0].strip()
-    if media_type and media_type not in _READABLE_TYPES:
-        raise ToolError(f"這不是網頁（{media_type}），不讀")
-    # 解析丟執行緒：大網頁要算一兩秒，在 event loop 上算的話 bot 的 /askai、插話與其他 Hermes 工作的查詢都得等
-    title, text = await asyncio.to_thread(page_text, got.data, got.content_type,
-                                          cut=len(got.data) >= settings.webpage_max_bytes)
-    limit = settings.webpage_max_chars
+        page = await read_page(session, url, settings=settings)
+    if page.kind == "not_page":
+        raise ToolError(f"這不是網頁（{page.reason}），不讀")
+    if page.kind:
+        logger.info("read_webpage 讀不到 url=%s kind=%s：%s", url[:200], page.kind, page.reason)
+        raise ToolError(f"{_UNREADABLE.get(page.kind, '讀不到')}（{page.reason}）")
+    text, limit = page.text, settings.webpage_max_chars
     logger.info("read_webpage url=%s → %s 字%s（%.1f 秒）名字檢查=%s", url[:200], len(text),
                 "，截斷" if len(text) > limit else "", time.monotonic() - started, reason or "-")
-    return {"url": got.final_url or url, "title": title, "text": text[:limit], "truncated": len(text) > limit}
+    return {"url": page.url, "title": page.title, "text": text[:limit], "truncated": len(text) > limit}
 
 
 def http_options() -> dict[str, Any]:

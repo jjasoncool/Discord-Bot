@@ -24,7 +24,7 @@
   - 夜間交回來的 JSON：整段拿出來（圍欄、前後夾說明都照收）再一項一項驗，壞的那一項丟掉、其他照收；代號不在這一批、
     類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
   - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上；
-    網頁佐證要抓得到（照標頭或網頁寫的編碼解碼）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
+    網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
     連結照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
     名字、照抄群友訊息、別名撞到別的詞
   - 升級規則：公開名詞要兩個不同網站（照網域數，子網域、手機版算同一個）的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
@@ -812,30 +812,61 @@ class VerifyTests(unittest.TestCase):
             self.assertFalse(result.ok, note)
             self.assertEqual(note, result.note)
 
-    def test_pages_are_decoded_by_their_charset_and_must_have_text(self):
-        html = '<html><head><meta charset="big5"></head><body><p>何意味是網路用語，</p><p>意思是「什麼意思」。</p>' \
-               + "<p>補充說明。" * 10 + "</p></body></html>"
-        page = ak.page_from_bytes(html.encode("big5"), "text/html", "https://a.example/x")
-        self.assertIn("何意味是網路用語", page.text)
-        self.assertEqual("", page.note)
-        self.assertIn("沒有內文", ak.page_from_bytes(b"<html><script>x()</script></html>", "text/html", "u").note)
-        self.assertIn("不是網頁", ak.page_from_bytes(b"%PDF", "application/pdf", "u").note)
+    @staticmethod
+    def fetch_page(got):
+        from services.search import text as text_module
 
-    def test_fetch_failures_become_notes(self):
+        async def run():
+            with mock.patch.object(text_module, "fetch", mock.AsyncMock(return_value=got)) as fetch:
+                page = await ak.fetch_page(object(), "https://a.example/x")
+            return page, fetch.await_args.kwargs
+        return asyncio.run(run())
+
+    def test_pages_are_read_the_same_way_as_the_read_webpage_tool(self):
+        from sys_settings.search_settings import SEARCH_SETTINGS
         from utils import safe_fetch
 
-        async def run(got):
-            with mock.patch.object(safe_fetch, "fetch", mock.AsyncMock(return_value=got)) as fetch:
-                page = await ak.fetch_page(object(), "https://a.example", max_bytes=10, timeout=1)
-            return page, fetch.await_args.kwargs
+        html = '<html><head><meta charset="big5"><title>網路用語</title></head><body><nav>首頁 選單</nav>' \
+               '<p>何意味是網路用語，</p><p>意思是「什麼意思」。</p>' + "<p>補充說明。" * 10 + "</p></body></html>"
+        page, kwargs = self.fetch_page(safe_fetch.Fetched(html.encode("big5"), status=200, content_type="text/html",
+                                                          final_url="https://a.example/y"))
+        self.assertIn("何意味是網路用語", page.text, "照網頁寫的編碼解碼")
+        self.assertIn("網路用語", page.text.split("何意味")[0], "標題也算在比對的全文裡")
+        self.assertNotIn("選單", page.text, "導覽列跟讀網頁工具一樣拿掉")
+        self.assertEqual(("", "https://a.example/y"), (page.note, page.final_url))
+        self.assertEqual((SEARCH_SETTINGS.webpage_max_bytes, SEARCH_SETTINGS.webpage_timeout_seconds,
+                          SEARCH_SETTINGS.webpage_read_timeout_seconds, True),
+                         (kwargs["max_bytes"], kwargs["timeout"], kwargs["read_timeout"], kwargs["truncate"]),
+                         "上限與時限跟讀網頁工具同一份")
+        self.assertEqual(safe_fetch.PAGE_ACCEPT, kwargs["headers"]["Accept"])
 
-        page, kwargs = asyncio.run(run(safe_fetch.Fetched(None, "內部位址", "refused")))
-        self.assertEqual("", page.text)
-        self.assertIn("refused", page.note)
-        self.assertTrue(kwargs["truncate"], "只讀開頭那一段")
-        self.assertTrue(kwargs["headers"]["Accept"].startswith("text/html"))
-        page, _ = asyncio.run(run(safe_fetch.Fetched(None, "太大", "too_big")))
-        self.assertIn("too_big", page.note)
+    def test_the_page_is_normalized_off_the_event_loop(self):
+        import threading
+        from utils import safe_fetch
+
+        threads, real = [], ak.page_from_web
+
+        def record(page):
+            threads.append(threading.get_ident())
+            return real(page)
+        with mock.patch.object(ak, "page_from_web", record):
+            page, _ = self.fetch_page(safe_fetch.Fetched(("<p>" + "何意味是網路用語" * 10 + "</p>").encode(), status=200,
+                                                         content_type="text/html; charset=utf-8"))
+        self.assertIn("何意味是網路用語", page.text)
+        self.assertNotEqual(threading.main_thread().ident, threads[0], "整頁正規化吃 CPU，不在 event loop 上算")
+
+    def test_pages_that_cannot_be_used_become_notes(self):
+        from utils import safe_fetch
+
+        cases = {"refused": safe_fetch.Fetched(None, "內部位址", "refused"),
+                 "too_big": safe_fetch.Fetched(None, "太大", "too_big"),
+                 "不是網頁": safe_fetch.Fetched(b"%PDF", status=200, content_type="application/pdf"),
+                 "沒有內文": safe_fetch.Fetched(b"<html><script>x()</script></html>", status=200, content_type="text/html")}
+        for note, got in cases.items():
+            with self.subTest(note):
+                page, _ = self.fetch_page(got)
+                self.assertEqual("", page.text)
+                self.assertIn(note, page.note)
 
     def test_web_evidence(self):
         text = ak._squash("何意味是網路用語，意思是「什麼意思」，最早出自某部動畫的台詞，後來變成迷因。")
