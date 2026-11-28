@@ -29,7 +29,8 @@
   （`reconcile_locks`）。封存而沒鎖的串不先鎖：封存的串改不了，等他講話解封再鎖。解開封存的串要先解封才改得動，
   改完照原樣封存回去（解開不代表要佔一個開著的位子）。鎖不起來（權限不夠）就回一句「加成後才能繼續」。
 - 同一串一次只跑一個請求：跑的時候進來的不另外跑，跑完再看一次有沒有新的，有就再跑一輪（讀串時會一起帶到）。
-- 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉。
+- 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉；
+  沒開成這一輪結束也刪，比這一輪結束還晚送到的那則一送到就刪。
 - 帶最近幾則（從 Discord 讀，`SponsorSettings.history_messages`）：擁有者的一般訊息與回覆、bot 的回答；bot 的提示
   （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
   之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
@@ -129,19 +130,30 @@ class ReplyEngine(Protocol):
 
 
 class _QueueNotice:
-    """交給 Hermes 的對話位子都滿了：在串裡貼一行「排隊中」，開始回答（或這一輪結束）就刪掉。"""
+    """交給 Hermes 的對話位子都滿了：在串裡貼一行「排隊中」，開始回答（或這一輪結束）就刪掉。排隊中是在背景送的，
+    Discord 慢的時候收回比送到還早（沒開成、等太久）：收回過就記著，晚到的那則一送到就刪。"""
 
     def __init__(self, channel) -> None:
         self.channel = channel
         self.message = None
+        self.hidden = False
 
     async def show(self) -> None:
-        self.message = await self.channel.send(QUEUED)
+        if self.hidden:
+            return
+        message = await self.channel.send(QUEUED)
+        if self.hidden:
+            await self._delete(message)
+        else:
+            self.message = message
 
     async def hide(self) -> None:
+        self.hidden = True
         message, self.message = self.message, None
-        if message is None:
-            return
+        if message is not None:
+            await self._delete(message)
+
+    async def _delete(self, message) -> None:
         try:
             await message.delete()
         except discord.HTTPException as exc:   # 邊界：刪不掉只是多一行小字，讀串時本來就不帶

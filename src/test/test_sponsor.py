@@ -14,7 +14,7 @@
     （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
   - 取消加成：串鎖起來、重新加成解開（成員更新只看這個伺服器的加成；封存沒鎖的不動；解開封存的串要先解封、再封存回去）；
-    啟動時補做錯過的（鎖著的看 Discord 列的封存串、開著的看快取；查不到擁有者的那串不動，查到不在伺服器才鎖）；交給 Hermes 時位子都滿了串裡貼排隊中、開始就刪
+    啟動時補做錯過的（鎖著的看 Discord 列的封存串、開著的看快取；查不到擁有者的那串不動，查到不在伺服器才鎖）；交給 Hermes 時位子都滿了串裡貼排隊中、開始就刪（比這一輪結束還晚送到的也刪）
   - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
   - 新串叫「新的對話」，擁有者講第一句後改成那句的前 20 字；乾爹串的訊息由 `hand_to_sponsor` 交給乾爹功能（沒載入就不理）
   - 面板（`commands/sponsor_commands.py`）：載入時清掉 Hermes 對話上次留下的 session；三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
@@ -299,7 +299,8 @@ class _Engine:
         self.web_calls = []
         self.llm_service = SimpleNamespace(resolve_request_model=lambda: "本地模型", resolve_request_think=lambda: True)
         self.block = None
-        self.queue = None        # "start"＝排隊後開始；"no_start"＝排隊後沒開成
+        self.queue = None        # "start"＝排隊後開始；"no_start"＝排隊後沒開成；"late"＝排隊中在背景送、沒開成
+        self.late = None
 
     async def askai_tools(self, **kwargs):
         self.tools_asked.append(kwargs)
@@ -307,7 +308,10 @@ class _Engine:
 
     async def tool_reply(self, tools, **kwargs):
         self.calls.append(kwargs)
-        if self.queue and kwargs.get("on_queued") is not None:
+        if self.queue == "late" and kwargs.get("on_queued") is not None:
+            self.late = asyncio.ensure_future(kwargs["on_queued"]())
+            await asyncio.sleep(0)       # 已經在送（卡在 Discord 那邊）
+        elif self.queue and kwargs.get("on_queued") is not None:
             await kwargs["on_queued"]()
             if self.queue == "start":
                 await kwargs["on_started"]()
@@ -456,6 +460,25 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         lines, _pending = tc.split_history([_msg(OWNER_M, "問", 0), _msg(BOT_M, tc.QUEUED, 1), _msg(BOT_M, "答", 2)],
                                            owner_id=OWNER, bot_id=BOT)
         self.assertEqual(2, len(lines), "排隊中那行不帶給模型")
+
+    async def test_a_queued_line_that_lands_after_the_round_ended_is_removed(self):
+        """排隊中是在背景送的：沒開成、這一輪先結束了，晚到的那則一送到就刪，不留在串裡。"""
+        self.engine.queue = "late"
+        channel = self.channel(_msg(OWNER_M, "今天抽哪個池好", 5))
+        gate = asyncio.Event()
+        send = channel.send
+
+        async def slow_send(content=None, **kwargs):
+            if content == tc.QUEUED:
+                await gate.wait()      # Discord 限流：這一輪結束了才送到
+            return await send(content, **kwargs)
+
+        channel.send = slow_send
+        await self.say(channel=channel)
+        self.assertEqual(["好喔"], self.sent_text)
+        gate.set()
+        await self.engine.late
+        self.assertEqual(([tc.QUEUED], [tc.QUEUED]), (channel.sent, channel.deleted))
 
     async def test_messages_during_a_reply_are_answered_in_the_next_round(self):
         self.engine.block = asyncio.Event()
