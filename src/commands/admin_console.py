@@ -54,7 +54,6 @@ from typing import Awaitable, Callable, Optional, Sequence
 
 import discord
 
-from sys_settings import switches
 from sys_settings.admin_console_settings import ADMIN_CONSOLE_SETTINGS
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
@@ -606,9 +605,10 @@ async def _open_ai(interaction, guild, action, page) -> None:
         # 退回的按鈕頁碼欄位放的是詞義 id；退回後重列、回第一頁
         notice = await cog.revert_knowledge(page) if action == "revert" else None
         entries = await cog.knowledge_promoted()
+        # 照跑不寫看清單本身：開關是 on、開寫入的守門還在照跑不寫時，回的也是照跑不寫的結果
         await edit_screen(interaction, view=render_knowledge(entries, notice=notice,
                                                              page=page if action == "knowledge" else 0,
-                                                             dry_run=switches.current().knowledge_mode == "dry_run"))
+                                                             dry_run=getattr(entries, "dry_run", False)))
     else:
         await edit_screen(interaction, view=render_ai())
 
