@@ -269,8 +269,8 @@ async def sync_owner_locks(client, store: SponsorStore, member) -> int:
 
 async def reconcile_locks(store: SponsorStore, channel) -> int:
     """啟動時補做 bot 沒在線時錯過的加成變化：乾爹頻道裡鎖著的串（封存的照 Discord 列的看，不一串一串問），擁有者又
-    加成了就解開；開著的串，擁有者沒在加成了就鎖起來。封存而沒鎖的不看（講話解封時會鎖）。回改了幾串；列不出來、
-    改不了的記警告。"""
+    加成了就解開；開著的串，擁有者沒在加成了（或已經不在伺服器）就鎖起來。封存而沒鎖的不看（講話解封時會鎖）。
+    回改了幾串；列不出來、查不到擁有者、改不了的記警告、那串不動。"""
     candidates = [thread for thread in getattr(channel, "threads", None) or [] if not thread.archived]
     try:
         async for thread in channel.archived_threads(private=True, limit=None):
@@ -287,7 +287,12 @@ async def reconcile_locks(store: SponsorStore, channel) -> int:
             return changed
         if record is None:
             continue
-        member = await resolve_member(channel.guild, record.owner_id)
+        try:
+            # 查不到（5xx、沒權限）跟不在伺服器要分開：當成沒在加成就把乾爹的串鎖起來，鎖了他也講不了話、等不到下一次
+            member = await resolve_member(channel.guild, record.owner_id, raise_errors=True)
+        except discord.HTTPException as exc:   # 邊界：一串查不到不擋其他串，下次啟動再補
+            logger.warning("乾爹串：查不到擁有者 %s，這串的鎖先不動 thread=%s：%s", record.owner_id, thread.id, exc)
+            continue
         try:
             changed += await set_thread_lock(thread, not is_sponsor(member))
         except discord.HTTPException as exc:   # 邊界：一串改不了不擋其他串

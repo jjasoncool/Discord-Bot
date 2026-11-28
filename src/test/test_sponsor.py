@@ -14,7 +14,7 @@
     （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
   - 取消加成：串鎖起來、重新加成解開（成員更新只看這個伺服器的加成；封存沒鎖的不動；解開封存的串要先解封、再封存回去）；
-    啟動時補做錯過的（鎖著的看 Discord 列的封存串、開著的看快取）；交給 Hermes 時位子都滿了串裡貼排隊中、開始就刪
+    啟動時補做錯過的（鎖著的看 Discord 列的封存串、開著的看快取；查不到擁有者的那串不動，查到不在伺服器才鎖）；交給 Hermes 時位子都滿了串裡貼排隊中、開始就刪
   - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
   - 新串叫「新的對話」，擁有者講第一句後改成那句的前 20 字；乾爹串的訊息由 `hand_to_sponsor` 交給乾爹功能（沒載入就不理）
   - 面板（`commands/sponsor_commands.py`）：載入時清掉 Hermes 對話上次留下的 session；三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
@@ -547,6 +547,28 @@ class ThreadLockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, await tc.reconcile_locks(self.store, channel))
         self.assertEqual((False, True, False, True), (relocked.locked, to_lock.locked, left_alone.locked, stranger.locked))
         self.assertEqual([], left_alone.edits + stranger.edits)
+
+    async def test_an_owner_who_cannot_be_looked_up_keeps_the_thread_as_it_is(self):
+        """啟動時成員不在快取、向 API 查又出錯：分不出他還在不在加成，那串先不動（鎖了他就講不了話、等不到下一次）；
+        查到他已經不在伺服器才鎖。"""
+        self.sponsors.add(OWNER)
+        unknown, gone = self.add(801), self.add(802, owner=OTHER)
+
+        async def fetch_member(uid):
+            if uid == OWNER:
+                raise discord.HTTPException(SimpleNamespace(status=503, reason="x"), "Service Unavailable")
+            raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "Unknown Member")
+
+        async def no_archived(*, private, limit):
+            return
+            yield
+
+        guild = SimpleNamespace(get_member=lambda uid: None, fetch_member=fetch_member)
+        channel = SimpleNamespace(threads=[unknown, gone], archived_threads=no_archived, guild=guild)
+        with self.assertLogs(tc.logger, "WARNING"):
+            self.assertEqual(1, await tc.reconcile_locks(self.store, channel))
+        self.assertEqual((False, True), (unknown.locked, gone.locked))
+        self.assertEqual([], unknown.edits)
 
 
 class ArchiveExtraThreadsTests(unittest.IsolatedAsyncioTestCase):
