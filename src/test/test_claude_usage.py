@@ -12,8 +12,9 @@
     估計加已用超過就丟 QuotaExceeded，帶哪一個、還剩多少、一句話，而且不留預扣；兩個工作區的預扣與結算都在同一把鎖裡
   - 今天的額度：還能用幾天是到期前幾天減一（最後一天不算）、至少 1；替乾爹留的照最近幾天乾爹每天平均×天數×倍數，
     最少保底、最多乾爹那份減乾爹已用、不小於 0；夜間今天能花＝（總額−到今天 00:00 的已用−替乾爹留的）÷天數，
-    扣掉夜間工作今天花的、不小於 0，昨天沒花完的分到後面幾天；每人上限在最後幾天放寬成剩下的錢÷用過的乾爹人數
-    （不少於原本的）；網搜次數錢多時放寬、最多三倍、不比基本次數少；額度分配每次都重讀
+    扣掉夜間工作今天花的、不小於 0，昨天沒花完的分到後面幾天；每人上限在最後幾天放寬成乾爹這期能用的（總額扣掉
+    乾爹以外到今天 00:00 已用的）÷用過的乾爹人數（不少於原本的），乾爹自己花了不會讓上限縮，一位乾爹用得到這期
+    總額擋下為止、兩位各用到一半；網搜次數錢多時放寬、最多三倍、不比基本次數少；額度分配每次都重讀
   - 預扣照估計算進已用；結算照實際；撤銷後不算、也不能再結算；結算不到那一筆丟 LedgerError
   - 用到 8 成、10 成各提醒一次（門檻照設定檔）：看這期總額與每位乾爹的上限；同一期同一個對象同一個門檻只回一次，
     一次跨過兩個門檻兩個都回
@@ -314,9 +315,13 @@ class PlanTests(unittest.TestCase):
         cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, relax_last_days=5)
         self.assertEqual(10, self.plan(books(total=50.0), budget(**{**cfg.model_dump(), "relax_last_days": 4}))[0].person_usd,
                          "還沒到最後幾天：照原本的")
-        self.assertEqual(75, self.plan(books(total=50.0, sponsors=2), cfg)[0].person_usd, "剩 150 ÷ 用過的 2 人")
-        self.assertEqual(150, self.plan(books(total=50.0), cfg)[0].person_usd, "還沒有人用過時當 1 人")
-        self.assertEqual(10, self.plan(books(total=195.0, sponsors=3), cfg)[0].person_usd, "放寬不會比原本的少")
+        spent = dict(before_today=50.0, sponsor_before_today=20.0, sponsors=2)
+        self.assertEqual(85, self.plan(books(total=50.0, **spent), cfg)[0].person_usd,
+                         "乾爹以外花了 30，乾爹這期能用的 170 ÷ 用過的 2 人（乾爹已用的 20 也在裡面）")
+        self.assertEqual(85, self.plan(books(total=120.0, **spent), cfg)[0].person_usd, "今天白天花的不會讓上限縮")
+        self.assertEqual(150, self.plan(books(total=50.0, before_today=50.0), cfg)[0].person_usd, "還沒有人用過時當 1 人")
+        self.assertEqual(10, self.plan(books(total=195.0, before_today=195.0, sponsors=3), cfg)[0].person_usd,
+                         "放寬不會比原本的少")
 
     def test_web_limits_grow_with_money_up_to_three_times(self):
         cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, reserve_floor_usd=20)
@@ -414,15 +419,33 @@ class LedgerTests(unittest.TestCase):
 
     def test_the_cap_relaxes_for_sponsors_who_spent_this_period(self):
         self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=2, relax_last_days=7)
+        b = cu.Charge(cu.SPONSOR, "askai_premium", user_id="222")
         self.ledger.reserve(self.a, 1.0)
-        self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 1.0)
-        self.assertEqual(4.0, self.ledger.budget_today().person_usd, "最後幾天：剩 8 ÷ 2 人")
-        settled = self.ledger.settle(self.ledger.reserve(self.a, 2.5), [cu.UsagePart("m-a", output_tokens=180_000)])
-        self.assertEqual([("user:111", 0.8, 3.1)], [(n.scope, n.ratio, round(n.limit, 6)) for n in settled.notices],
-                         "門檻照放寬後的上限：已用 2.8、上限（10 − 3.8）÷ 2")
+        self.ledger.reserve(b, 1.0)
+        self.assertEqual(5.0, self.ledger.budget_today().person_usd, "最後幾天：乾爹這期能用的 10 ÷ 2 人")
+        settled = self.ledger.settle(self.ledger.reserve(self.a, 3.5), [cu.UsagePart("m-a", output_tokens=300_000)])
+        self.assertEqual([("user:111", 0.8, 5.0)], [(n.scope, n.ratio, round(n.limit, 6)) for n in settled.notices],
+                         "門檻照放寬後的上限：已用 4、上限照樣 5，不因為自己花了就縮")
         with self.assertRaises(cu.QuotaExceeded) as ctx:
-            self.ledger.reserve(self.a, 0.6)
+            self.ledger.reserve(self.a, 1.1)
         self.assertEqual("user", ctx.exception.scope, "放寬後的上限照樣擋")
+        self.ledger.reserve(self.a, 1.0)
+        self.ledger.reserve(b, 4.0)
+        self.assertAlmostEqual(10.0, self.ledger.budget_today().spent_usd, msg="兩人各用到一半，這期的錢全用得完")
+
+    def test_one_sponsor_in_the_last_days_can_spend_until_the_period_total_stops_them(self):
+        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=2, relax_last_days=7)
+        self.clock[0] = datetime(2026, 11, 20, 12, tzinfo=APP_TZ)
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 2.0)
+        self.ledger.reserve(self.a, 1.0)
+        self.clock[0] = NOW
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 1.0)
+        for _ in range(12):
+            self.ledger.reserve(self.a, 0.5)
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve(self.a, 0.5)
+        self.assertEqual("pool", ctx.exception.scope, "上限是 10 − 2 = 8、已用 7：擋人的是這期總額，不是縮掉的上限")
+        self.assertAlmostEqual(10.0, self.ledger.budget_today().spent_usd)
 
     def test_budget_today_accepts_a_naive_time_as_local(self):
         today = self.ledger.budget_today(datetime(2026, 11, 29, 9))
