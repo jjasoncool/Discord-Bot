@@ -27,7 +27,7 @@
     網頁佐證要抓得到（照標頭或網頁寫的編碼解碼）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
     連結照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
     名字、照抄群友訊息、別名撞到別的詞
-  - 升級規則：公開名詞要兩個不同網站的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
+  - 升級規則：公開名詞要兩個不同網站（照網域數，子網域、手機版算同一個）的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
   - 晚上那輪：開關關著、清單沒設完全不碰資料庫；總開關是群主關的不寫紀錄；金鑰不齊記一輪失敗並私訊；送出前每則重讀原文
     （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
@@ -892,6 +892,29 @@ class VerifyTests(unittest.TestCase):
         self.assertTrue(judge("both", [web("a.example"), web("b.example")], [msg(1), msg(2)]))
         self.assertFalse(judge("public", [web("a.example"), web("b.example")], mismatch=True))
         self.assertFalse(judge("public", [web("a.example"), web("b.example")], problems=["解釋有群友的名字"]))
+
+    def test_subdomains_and_mobile_sites_are_one_site(self):
+        """「兩個不同網站」照網域數：同一個網站的子網域、手機版只算一個，一個來源湊不出兩個網站。"""
+        same = [("https://zh.wikipedia.org/wiki/X", "https://zh.m.wikipedia.org/wiki/X"),
+                ("https://zh.moegirl.org.cn/X", "https://mzh.moegirl.org.cn/X"),
+                ("https://forum.gamer.com.tw/C.php?bsn=1", "https://home.gamer.com.tw/artwork.php?sn=2"),
+                ("https://www.example.co.jp/a", "https://news.example.co.jp/b"),
+                ("https://WWW.Example.com./a", "https://example.com/b")]
+        for first, second in same:
+            self.assertEqual(ak.site_of(first), ak.site_of(second), (first, second))
+        self.assertEqual("gamer.com.tw", ak.site_of("https://forum.gamer.com.tw/x"))
+        self.assertEqual("wikipedia.org", ak.site_of("https://zh.m.wikipedia.org/wiki/X"))
+        self.assertNotEqual(ak.site_of("https://a.example/1"), ak.site_of("https://b.example/2"))
+        self.assertNotEqual(ak.site_of("https://a.com.tw/1"), ak.site_of("https://b.com.tw/2"))
+        self.assertEqual("203.0.113.5", ak.site_of("http://203.0.113.5/x"), "IP 照原樣")
+        self.assertEqual("", ak.site_of("not a url"))
+        pages = {url: ak.Page(ak._squash(PAGE), "", url) for url in ("https://zh.wikipedia.org/wiki/X",
+                                                                      "https://zh.m.wikipedia.org/wiki/X")}
+        item = _night_item(web_evidence=[{"url": url, "quote": "何意味是網路用語，意思是"} for url in pages])
+        web = ak.check_web(item, needles=["何意味"], pages=pages, member_urls=set(), min_chars=8)
+        self.assertTrue(all(c.ok for c in web))
+        self.assertFalse(ak.promotable("public", web, [], problems=[], mismatch=False, settings=self.settings)[0],
+                         "同一個網站的電腦版與手機版不算兩個網站")
 
 
 

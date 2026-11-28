@@ -107,6 +107,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import re
 import time
@@ -935,15 +936,36 @@ def normalize_url(url: str) -> str:
     return f"{parts.scheme.lower()}://{host}{path}" + (f"?{parts.query}" if parts.query else "")
 
 
+#: 地區的兩段式網域字尾：網站要從字尾再往前多算一段（gamer.com.tw，不是 com.tw）。只列查得到中文、日文、韓文資料的地區
+#: 與常見的幾個；沒列到的照最後兩段算（寧可把兩個網站算成一個，也不讓同一個網站算成兩個）
+_TWO_PART_SUFFIXES = frozenset({
+    "com.tw", "net.tw", "org.tw", "edu.tw", "gov.tw", "idv.tw", "game.tw", "ebiz.tw", "club.tw",
+    "com.hk", "net.hk", "org.hk", "edu.hk", "gov.hk", "idv.hk", "com.mo",
+    "com.cn", "net.cn", "org.cn", "edu.cn", "gov.cn", "ac.cn",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "gr.jp", "ed.jp",
+    "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr", "re.kr",
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "com.sg", "edu.sg", "gov.sg", "com.my", "com.ph", "com.vn", "co.th", "in.th", "co.id", "co.in", "co.nz", "com.br",
+})
+
+
 def site_of(url: str) -> str:
-    """哪個網站（主機名稱去掉 www.、m.）：「要兩個不同網站」照這個數。"""
+    """哪個網站：主機名稱的最後兩段（地區的兩段式字尾是最後三段），「要兩個不同網站」照這個數。同一個網站的子網域、手機版
+    （zh.wikipedia.org 與 zh.m.wikipedia.org、mzh.moegirl.org.cn、home.gamer.com.tw 與 forum.gamer.com.tw）都算同一個，
+    不然一個來源就能湊成兩個網站；部落格平台上不同作者的頁面也因此算同一個（寧可少升）。主機寫成 IP 的照原樣。"""
     try:
-        host = (urlsplit(url or "").hostname or "").lower()
+        host = (urlsplit(url or "").hostname or "").lower().rstrip(".")
     except ValueError:
         return ""
-    for prefix in ("www.", "m."):
-        host = host.removeprefix(prefix)
-    return host
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    labels = host.split(".")
+    keep = 3 if ".".join(labels[-2:]) in _TWO_PART_SUFFIXES else 2
+    return ".".join(labels[-keep:])
 
 
 def message_urls(text: str) -> set[str]:
