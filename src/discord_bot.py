@@ -70,7 +70,7 @@ COMMAND_MODULES = [
     'commands.user_commands'
 ]
 
-#: 伺服器本身的進出事件照常分派：bot 被拉進、離開了哪個伺服器，別人的伺服器的也要收得到
+#: 伺服器本身的進出事件：別人的伺服器也要照常收到，群主才收得到「被拉進去了」的私訊、退出後才清得掉紀錄
 _GUILD_LIFECYCLE_EVENTS = frozenset({"guild_join", "guild_remove", "guild_available", "guild_unavailable", "guild_update"})
 
 

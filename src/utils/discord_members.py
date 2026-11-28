@@ -36,7 +36,8 @@
 
 例外與決策：
 - 只服務群主擁有的伺服器（`guild_allowed`）：權限都看「在這個伺服器」的身分，別人把 bot 拉進他的伺服器，在那裡就是
-  管理員，限管理員的指令、從我們聊天整理出來的東西都會被他拿到。事件在 `discord_bot.MyBot.dispatch` 就丟掉、
+  管理員，限管理員的指令、從我們聊天整理出來的東西都會被他拿到。被拉進別人的伺服器不自動退出：私訊群主、由群主按
+  「留著」或「退出」（`commands.owner_alert_commands`）；留著也一樣不服務。事件在 `discord_bot.MyBot.dispatch` 就丟掉、
   斜線指令在 `discord_bot.GuardedTree` 擋，這裡再擋一次按鈕與指令（各功能的權限檢查都走這支）。不另外設白名單：
   群主擁有的伺服器就是自己的。
 - 互動的伺服器照 bot 的快取認（`interaction_allowed`），不看互動帶的 `interaction.guild`：只裝了指令、bot 本人不在的

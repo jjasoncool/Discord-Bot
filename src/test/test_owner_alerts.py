@@ -19,6 +19,10 @@
 - `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
   不往外丟；等不到閘門也回報；用完就丟的連線池會關掉
 - `OWNER_ID` 沒設：不送、不炸
+- 別人把 bot 拉進他的伺服器（擁有者不是群主）：私訊群主那個伺服器的樣子（人數、擁有者、誰什麼時候拉的、給了哪些權限、
+  裡面的主伺服器群友）與「留著」「退出」，只有群主按得了；開機時還沒決定的每個行程提醒一次，按過留著就不再提醒；
+  退出後紀錄拿掉，再被拉進去會重新私訊。那邊來的事件在總入口就丟掉、斜線指令與 require_access 都擋（在自己伺服器是
+  管理員不等於是我們的管理員）；私訊裡認主伺服器、每天的維護都只看群主擁有的伺服器
 
 執行：
     cd src && python -m unittest test.test_owner_alerts -v
@@ -27,9 +31,11 @@ import asyncio
 import contextlib
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -225,7 +231,8 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.bot.loop = asyncio.get_running_loop()
         await self.cog.cog_load()
         self.addAsyncCleanup(self.cog.cog_unload)
-        self.bot.add_dynamic_items.assert_called_once_with(oac.RetestButton, *admin_status.DYNAMIC_ITEMS)
+        self.bot.add_dynamic_items.assert_called_once_with(oac.RetestButton, oac.GuildAccessButton,
+                                                           *admin_status.DYNAMIC_ITEMS)
 
     async def test_alert_becomes_a_dm_with_a_retest_button(self):
         await self.cog.deliver(owner_alerts.Alert("lemonade", "emb", "🛑 放棄", "error", 0.0, 0.0))
@@ -682,6 +689,128 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
             home = make_interaction(user_id=7, dm=False)
             home.guild, home.guild_id, home.client.get_guild = SimpleNamespace(id=1, owner_id=None), 1, cached.get
             self.assertTrue(await discord_members.require_access(home), "快取裡有、擁有者是群主：照舊放行")
+
+
+class ForeignGuildTests(unittest.IsolatedAsyncioTestCase):
+    """別人把 bot 拉進他的伺服器：私訊群主那個伺服器的樣子、「留著」「退出」只有群主按得了、紀錄跟著 bot 的進出。"""
+
+    BOT_ID = 555
+
+    def setUp(self):
+        owner_alerts.reset()
+        self.addCleanup(owner_alerts.reset)
+        self.sent = []
+
+        async def fake_send_dm(user, *, content=None, embed=None, file=None, view=None):
+            message = SimpleNamespace(content=content, view=view, edit=mock.AsyncMock())
+            self.sent.append(message)
+            return message
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.access_file = os.path.join(tmp.name, "guild_access.json")
+        friend = SimpleNamespace(id=31, bot=False, display_name="主伺服器的阿明")
+        owner_home = SimpleNamespace(id=7, bot=False, display_name="對方在主伺服器的暱稱")
+        self.home = SimpleNamespace(id=1, name="主伺服器", owner_id=OWNER, members=[friend, owner_home])
+        self.foreign = self._guild(900, admin=True)
+        self.bot = SimpleNamespace(add_dynamic_items=mock.Mock(), remove_dynamic_items=mock.Mock(),
+                                   get_cog=lambda name: None, telegram_relay_worker=None,
+                                   user=SimpleNamespace(id=self.BOT_ID), guilds=[self.home, self.foreign],
+                                   get_guild=lambda gid: {1: self.home, 900: self.foreign}.get(gid))
+        self.cog = oac.OwnerAlertCommands(self.bot)
+        for p in (mock.patch.object(oac, "send_dm", fake_send_dm),
+                  mock.patch.object(oac, "resolve_user", mock.AsyncMock(return_value=SimpleNamespace(id=OWNER))),
+                  mock.patch.object(oac, "GUILD_ACCESS_FILE", self.access_file),
+                  mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _guild(self, gid, *, admin=False, audit=True):
+        bot_member = SimpleNamespace(id=self.BOT_ID, bot=True, display_name="bot")
+        members = [SimpleNamespace(id=7, bot=False, name="the_owner", display_name="擁有者"),
+                   SimpleNamespace(id=31, bot=False, display_name="阿明"),
+                   SimpleNamespace(id=99, bot=False, display_name="路人"), bot_member]
+        entry = SimpleNamespace(target=SimpleNamespace(id=self.BOT_ID), user=SimpleNamespace(id=7, name="the_owner"),
+                                created_at=datetime(2026, 11, 20, 3, 12, 50, tzinfo=timezone.utc))
+
+        async def audit_logs(**kwargs):
+            yield SimpleNamespace(target=SimpleNamespace(id=1234), user=None, created_at=None)
+            yield entry
+        guild = SimpleNamespace(
+            id=gid, name="別人的伺服器", owner_id=7, member_count=len(members), members=members,
+            me=SimpleNamespace(guild_permissions=discord.Permissions(administrator=admin, view_audit_log=audit),
+                               joined_at=datetime(2026, 11, 20, 3, 12, 50, tzinfo=timezone.utc)),
+            get_member=lambda uid: next((m for m in members if m.id == uid), None),
+            audit_logs=audit_logs, leave=mock.AsyncMock())
+        return guild
+
+    def _records(self):
+        with mock.patch.object(oac, "GUILD_ACCESS_FILE", self.access_file):
+            return oac._guild_records()
+
+    async def test_join_sends_the_owner_a_dm_with_keep_and_leave(self):
+        await self.cog.on_guild_join(self.foreign)
+        [message] = self.sent
+        for part in ("別人的伺服器（900）", "真人 3、機器人 1", "the_owner（7）", "對方在主伺服器的暱稱",
+                     "11-20 11:12", "系統管理員", "檢視稽核紀錄", "主伺服器的阿明"):
+            self.assertIn(part, message.content)
+        self.assertNotIn("路人", message.content, "不在主伺服器的人不列名字")
+        self.assertEqual([c.item.custom_id for c in message.view.children],
+                         ["guild_access:keep:900", "guild_access:leave:900"])
+        self.assertEqual(self._records()["900"]["state"], oac.GUILD_PENDING)
+        m = oac.GuildAccessButton.__discord_ui_compiled_template__.fullmatch("guild_access:leave:900")
+        self.assertEqual((m["action"], m["guild_id"]), ("leave", "900"), "重啟後從 custom_id 解析得回")
+
+    async def test_the_owners_own_servers_send_nothing(self):
+        await self.cog.on_guild_join(self.home)
+        await self.cog.on_ready()
+        self.assertEqual(len(self.sent), 1, "只有別人的那個")
+        self.assertIn("900", self.sent[0].content)
+
+    async def test_startup_reminds_once_per_process_and_not_after_keep(self):
+        await self.cog.on_ready()
+        await self.cog.on_ready()     # 重連會再觸發
+        self.assertEqual(len(self.sent), 1)
+        await self.cog.handle_guild_access(make_interaction(), "keep", 900)
+        again = oac.OwnerAlertCommands(self.bot)
+        await again.on_ready()
+        self.assertEqual(len(self.sent), 1, "按過「留著」的，重開機也不再提醒")
+
+    async def test_without_audit_permission_the_inviter_is_unknown(self):
+        self.bot.guilds = [self.home, self._guild(901, audit=False)]
+        await self.cog.on_ready()
+        self.assertIn("誰拉的：查不到（對方沒給機器人看稽核紀錄的權限）", self.sent[0].content)
+        self.assertIn("只有一般權限", self.sent[0].content)
+
+    async def test_keep_records_the_decision_and_leave_stays_available(self):
+        await self.cog.on_guild_join(self.foreign)
+        interaction = make_interaction(content=self.sent[0].content)
+        await self.cog.handle_guild_access(interaction, "keep", 900)
+        self.assertEqual(self._records()["900"]["state"], oac.GUILD_KEPT)
+        kwargs = interaction.response.edit_message.await_args.kwargs
+        self.assertIn("已留著", kwargs["content"])
+        self.assertEqual([c.item.disabled for c in kwargs["view"].children], [True, False])
+        self.foreign.leave.assert_not_awaited()
+
+    async def test_leave_leaves_and_the_record_goes_away(self):
+        await self.cog.on_guild_join(self.foreign)
+        interaction = make_interaction(content=self.sent[0].content)
+        await self.cog.handle_guild_access(interaction, "leave", 900)
+        self.foreign.leave.assert_awaited_once()
+        self.assertIn("已退出", interaction.response.edit_message.await_args.kwargs["content"])
+        await self.cog.on_guild_remove(self.foreign)
+        self.assertNotIn("900", self._records())
+        await self.cog.on_guild_join(self.foreign)
+        self.assertEqual(len(self.sent), 2, "再被拉進去會重新私訊")
+
+    async def test_only_the_owner_can_decide(self):
+        await self.cog.on_guild_join(self.foreign)
+        stranger = make_interaction(user_id=7)
+        await self.cog.handle_guild_access(stranger, "leave", 900)
+        await self.cog.handle_guild_access(stranger, "keep", 900)
+        self.foreign.leave.assert_not_awaited()
+        self.assertEqual(self._records()["900"]["state"], oac.GUILD_PENDING)
+        stranger.response.edit_message.assert_not_awaited()
 
 
 class ForeignGuildEntryTests(unittest.IsolatedAsyncioTestCase):
