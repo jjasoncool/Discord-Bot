@@ -1099,9 +1099,9 @@ RULES = [
         name="抓外人寫的網址：每一跳都檢查、只連公開網路、邊讀邊算大小（aiohttp 自己跟轉址就能被帶進內網）",
         finder=_find_unchecked_outbound_fetches,
         canonical="utils.safe_fetch.fetch(session, url, …)，連線用 utils.safe_fetch.public_only_session()",
-        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉）、bot 自己的備援端點、SearXNG。
-        # 爬蟲是另一個容器，本來就是去抓外面的網頁
-        allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py", "llm/mcp_server.py",
+        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉）、SearXNG。
+        # 爬蟲是另一個容器，本來就是去抓外面的網頁。search-mcp（llm/mcp_server.py）不在這裡：它的讀網頁工具抓的是模型寫的網址
+        allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py",
                  "llm/retrievers/web/searxng.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(

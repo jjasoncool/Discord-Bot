@@ -938,6 +938,19 @@ class RelayBodyTests(unittest.TestCase):
         self.assertNotIn("fallbacks", body)
         self.assertIn("tool:web_fetch_20260209", changed)
 
+    def test_the_read_webpage_tool_reaches_research_but_not_chat_jobs(self):
+        """search-mcp 的讀網頁是 Hermes 自己的工具（沒寫 type）：轉送不拿掉；對話工作的名單裡沒有它。"""
+        from sys_settings.hermes_settings import HermesSettings
+        from sys_settings.search_settings import READ_WEBPAGE_TOOL
+
+        settings = HermesSettings()
+        name = f"mcp__{settings.search_mcp_server}__{READ_WEBPAGE_TOOL}"
+        tool = {"name": name, "description": "讀網頁", "input_schema": {"type": "object"}}
+        body, changed = llm_proxy.prepare_relay_body({"model": "m", "tools": [tool, {"type": "custom", **tool}]})
+        self.assertEqual([t["name"] for t in body["tools"]], [name, name])
+        self.assertEqual([c for c in changed if c.startswith("tool:")], [])
+        self.assertNotIn(name, settings.chat_tools, "對話工作不給讀網頁")
+
     def test_missing_thinking_becomes_adaptive_with_the_binding(self):
         body, _ = llm_proxy.prepare_relay_body({"model": "m", "messages": []})
         self.assertEqual(body["thinking"], {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})

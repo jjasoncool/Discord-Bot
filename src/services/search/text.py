@@ -1,6 +1,17 @@
-"""搜尋用的文字處理：公告 HTML 轉純文字，以及建索引與查詢**共用**的正規化。
+"""搜尋用的文字處理：公告 HTML 與外部網頁轉純文字，以及建索引與查詢**共用**的正規化。
 
-正規化一定要兩邊用同一套：文件存進索引前做、查詢字也做，比對才會一致。
+架構定位：服務層（`services/search`），只依賴 BeautifulSoup 與基礎層。上層：搜尋索引（`sources` 公告轉文字、
+`index`／`rerank` 正規化與切詞、評估）、search-mcp 的讀網頁工具（`llm.mcp_server.read_webpage` 用 `page_text`）。
+
+介面：
+- `html_to_text(html)`：公告的 HTML → 純文字，每個區塊一行。
+- `page_text(data, content_type, cut=)`：抓回來的網頁（位元組）→（標題, 內文）；去掉腳本、導覽列、側欄、頁首頁尾這類
+  不是內文的部分。
+- `normalize(text)`／`bigram_tokens(text)`／`normalizer_id()`／`has_chinese_converter()`：索引與查詢共用的正規化與切詞。
+
+規則：
+- 正規化一定要兩邊用同一套：文件存進索引前做、查詢字也做，比對才會一致。
+- `html_to_text` 的輸出會進索引（內容雜湊跟著它算），改它等於整份公告重建；外部網頁要多拿掉的部分加在 `page_text`。
 """
 from __future__ import annotations
 
@@ -10,6 +21,7 @@ import unicodedata
 from functools import lru_cache
 
 from bs4 import BeautifulSoup
+from bs4.dammit import EncodingDetector
 
 from utils.chinese_text import opencc_converter
 
@@ -18,6 +30,21 @@ logger = logging.getLogger(__name__)
 
 _BLOCK_TAGS = ["p", "div", "li", "br", "tr", "table", "ul", "ol", "section",
                "h1", "h2", "h3", "h4", "h5", "h6"]
+#: 外部網頁多斷行的區塊（表格的格子、引文、程式碼、圖說）：公告不需要，網頁不斷的話相鄰兩格的字會黏在一起
+_PAGE_BLOCK_TAGS = _BLOCK_TAGS + ["article", "main", "header", "footer", "blockquote", "pre", "td", "th", "dd", "dt",
+                                  "figcaption"]
+#: 外部網頁裡一定不是內文的：腳本、樣式、圖示、內嵌框、表單、按鈕、導覽列、側欄
+_PAGE_DROP_TAGS = ["script", "style", "noscript", "template", "svg", "iframe", "form", "button", "nav", "aside"]
+_CHARSET = re.compile(r"charset=[\"']?([\w.:-]+)", re.IGNORECASE)
+
+
+def _text_lines(root, block_tags: list[str]) -> list[str]:
+    """每個區塊一行、去掉頭尾空白與空行。只在區塊標籤後面換行：行內標籤（<b>、<span>）若也斷行，「深塔<b>海墟</b>」
+    會被拆開而搜不到。"""
+    for block in root.find_all(block_tags):
+        block.insert_after("\n")
+    lines = (line.strip() for line in root.get_text("").splitlines())
+    return [line for line in lines if line]
 
 
 def html_to_text(html: str | None) -> str:
@@ -27,11 +54,71 @@ def html_to_text(html: str | None) -> str:
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style"]):
         tag.decompose()
-    # 只在區塊標籤後面換行；行內標籤（<b>、<span>）若也斷行，「深塔<b>海墟</b>」會被拆開而搜不到
-    for block in soup.find_all(_BLOCK_TAGS):
-        block.insert_after("\n")
-    lines = (line.strip() for line in soup.get_text("").splitlines())
-    return "\n".join(line for line in lines if line)
+    return "\n".join(_text_lines(soup, _BLOCK_TAGS))
+
+
+def page_text(data: bytes, content_type: str = "", *, cut: bool = False) -> tuple[str, str]:
+    """抓回來的網頁 →（標題, 內文）。編碼先看 Content-Type 的 charset、再看網頁自己的 meta，都沒寫時解得開 UTF-8 就當
+    UTF-8，再不行才猜；純文字直接解碼。
+    有 <main> 只取它（內文都在裡面）；沒有就取整個 <body>，頁首頁尾不在 <article>／<main> 裡的拿掉。每行連續的空白併成一個。
+    `cut`：網頁讀到大小上限被截斷了，最後一個字可能只讀到一半，先拿掉那半個字。"""
+    if cut:
+        data = _drop_partial_tail(data)
+    declared = _CHARSET.search(content_type or "")
+    encodings = [declared.group(1)] if declared else []
+    if (content_type or "").lower().startswith("text/plain"):
+        text = _decode(data, encodings)
+        return "", "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+    encoding = encodings[0] if encodings else EncodingDetector.find_declared_encoding(data, is_html=True)
+    if not encoding and _is_utf8(data):
+        # 都沒寫編碼時先認 UTF-8：交給猜的話，重複的中文字常被猜成西歐編碼，整頁變亂碼
+        encoding = "utf-8"
+    soup = BeautifulSoup(data, "html.parser", from_encoding=encoding)
+    title_tag = soup.find("title")
+    title = title_tag.get_text(" ", strip=True) if title_tag else ""
+    if not title:
+        og = soup.find("meta", attrs={"property": "og:title"})
+        title = str(og.get("content") or "").strip() if og else ""
+    for tag in soup(_PAGE_DROP_TAGS):
+        if not tag.decomposed:          # 外層先拿掉時裡面的已經跟著拆了
+            tag.decompose()
+    for tag in soup(["header", "footer"]):
+        if not tag.decomposed and tag.find_parent(["article", "main"]) is None:
+            tag.decompose()
+    root = soup.find("main") or soup.find("body") or soup
+    lines = (" ".join(line.split()) for line in _text_lines(root, _PAGE_BLOCK_TAGS))
+    return " ".join(title.split()), "\n".join(line for line in lines if line)
+
+
+def _drop_partial_tail(data: bytes) -> bytes:
+    """拿掉結尾不完整的 UTF-8 字：半個字會讓編碼判斷認不出 UTF-8、整份改猜別的編碼，中文全變亂碼。
+    結尾是完整的字或 ASCII 就原樣。"""
+    for back in range(1, min(4, len(data)) + 1):
+        byte = data[-back]
+        if byte & 0xC0 == 0x80:         # 接續的位元組：再往前找這個字的開頭
+            continue
+        if byte < 0x80:
+            return data
+        need = 2 if byte & 0xE0 == 0xC0 else 3 if byte & 0xF0 == 0xE0 else 4 if byte & 0xF8 == 0xF0 else 1
+        return data[:-back] if back < need else data
+    return data
+
+
+def _is_utf8(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _decode(data: bytes, encodings: list[str]) -> str:
+    for encoding in encodings:
+        try:
+            return data.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
 
 
 @lru_cache(maxsize=1)
