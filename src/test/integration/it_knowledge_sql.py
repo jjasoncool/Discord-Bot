@@ -5,7 +5,8 @@
 看：手寫的詞與詞義夜間改不動、群主自己改得動；詞不分大小寫；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；
 發布清單只有可信的詞義、連同別名；夜間寫詞義（佐證接上、升級記時間）；事件照日期撈；人物別名合併；執行紀錄（模式、進度、
 早晚各自最近一輪、重啟時跑中的改失敗）；白天收的候選（同一個來源、同一則訊息、同一個詞只記一次，沒有訊息的也一樣）；
-晚上的候選（照人數排、排除有結論的與手寫的、同一種模式查過的不再出現、有新紀錄再上來）。
+晚上的候選（照人數排、排除有結論的與手寫的、同一種模式查過的不再出現、有新紀錄再上來、到期再查、本地草稿等重查的不出現）；
+本地草稿（列出來、重查改寫並升級、已不是草稿的不動）；事件照來源網址併；到期重查；熱度；照跑不寫做完幾晚。
 
 執行（容器內）：
     docker exec -w /app discord-bot python -m test.integration.it_knowledge_sql
@@ -205,6 +206,69 @@ def main() -> int:
             check("寫入模式查過的，照跑不寫也不再查（開關切來切去不重查）",
                   "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)]
                   and "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
+            check("到期再查：那之前查過的不算查過",
+                  "新詞" in [c.term_key for c in store.candidate_keys(
+                      since=since, mode="on", limit=10, recheck_before=datetime.now(APP_TZ) + timedelta(minutes=1))])
+            store.add_sightings([ks.Sighting(term="本地詞", origin="asked", seen_on=day, message_id=45, author_id=5)])
+            local_run = store.start_run("local", mode="on")
+            local_key = next(c for c in store.candidate_keys(since=since, mode="on", limit=10) if c.term_key == "本地詞")
+            store.mark_checked(["本地詞"], local_run, up_to_id=local_key.last_id)
+            check("本地補寫的那一輪標過的不算晚上查過",
+                  "本地詞" in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
+
+            draft_term = store.upsert_term("草稿詞", kind="public")
+            draft = store.add_sense(ks.Sense(term_id=draft_term, category="tech", meaning="本地寫的", source="local"))
+            store.add_sightings([ks.Sighting(term="草稿詞", origin="asked", seen_on=day, message_id=40, author_id=5)])
+            check("有本地草稿等重查的詞不當一般候選",
+                  "草稿詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
+            drafts = store.pending_drafts(limit=5)
+            check("列出本地草稿（連最新一筆候選紀錄）", [(d.sense_id, d.term) for d in drafts] == [(draft, "草稿詞")]
+                  and drafts[0].last_id is not None)
+            check("那個詞的樣本", [s.message_id for s in store.samples_for(["草稿詞"], limit=3)["草稿詞"]] == [40])
+            check("重查改寫並升級", store.confirm_draft(draft, ks.Sense(term_id=draft_term, category="tech", meaning="線上重寫的"),
+                                                 [ks.Evidence(sense_id=0, quote="引文", url="https://d.example",
+                                                              verified=True)], promote=True))
+            with real.cursor() as cur:
+                cur.execute("SELECT status, source, meaning, promoted_at IS NOT NULL,"
+                            " (SELECT count(*) FROM pg_temp.evidence WHERE sense_id = %s) FROM pg_temp.senses WHERE id = %s",
+                            (draft, draft))
+                check("草稿成了夜間寫的可信條目", cur.fetchone() == ("trusted", "nightly", "線上重寫的", True, 1))
+            check("已經不是草稿的不動", store.confirm_draft(draft, ks.Sense(term_id=draft_term, category="tech"), [],
+                                                    promote=False) is False and store.pending_drafts(limit=5) == [])
+
+            first = store.add_event(ks.Event(event_date=today, title="新卡池", summary="摘要", category="game",
+                                             sources=("https://n.example/a",)))
+            found_events = store.find_events_by_sources(["https://n.example/a", "https://n.example/z"],
+                                                        since=today - timedelta(days=7))
+            check("照來源網址找到同一件事", [e.id for e in found_events] == [first]
+                  and store.find_events_by_sources(["https://n.example/a"], since=today + timedelta(days=1)) == [])
+            store.add_event_sources(first, ["https://n.example/a", "https://n.example/b"], entity_ids=(jensen, jensen))
+            merged = next(e for e in store.events_between(today, today) if e.id == first)
+            check("來源與人物併進去、不重複", sorted(merged.sources) == ["https://n.example/a", "https://n.example/b"]
+                  and merged.entity_ids == (jensen,))
+
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET verified_at = now() - interval '200 days' WHERE id = %s", (written,))
+            due = store.senses_due({"anime": 180}, default_days=90, now=datetime.now(APP_TZ), limit=5)
+            check("到期要重查的：照類別天數、手寫的不算", [d.sense_id for d in due] == [written]
+                  and store.senses_due({"anime": 365}, default_days=90, now=datetime.now(APP_TZ), limit=5) == [])
+
+            store.add_sightings([ks.Sighting(term="mygo", origin="asked", seen_on=today, message_id=50, author_id=11),
+                                 ks.Sighting(term="MyGO", origin="asked", seen_on=today, message_id=51, author_id=12),
+                                 ks.Sighting(term="老黃", origin="asked", seen_on=today, message_id=52, author_id=13)])
+            senses_changed, events_changed = store.refresh_heat(since=today - timedelta(days=14),
+                                                                events_since=today - timedelta(days=60))
+            with real.cursor() as cur:
+                cur.execute("SELECT heat FROM pg_temp.senses WHERE id = %s", (written,))
+                sense_heat = cur.fetchone()[0]
+                cur.execute("SELECT heat FROM pg_temp.events WHERE title = '輝達財報'")
+                event_heat = cur.fetchone()[0]
+            check("熱度：講到的人數（詞義看詞與別名、事件看人物的名字與別名）", senses_changed >= 1 and sense_heat >= 2
+                  and event_heat >= 1 and events_changed >= 1)
+            check("照跑不寫做完幾晚", store.count_runs("evening", mode="dry_run") == 1
+                  and store.count_runs("evening", mode="on", status="running") >= 1)
+            with_detail = store.runs_since(datetime.now(APP_TZ) - timedelta(hours=1), kinds=("evening",), detail=True)
+            check("連 detail 一起讀", with_detail and with_detail[0]["detail"] == {"terms": ["何意味"]})
     finally:
         real.rollback()
         real.close()
