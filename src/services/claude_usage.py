@@ -53,7 +53,8 @@
     最少 `reserve_floor_usd`，最多「乾爹那份 − 這期到今天 00:00 乾爹已用」（不會小於 0）。
   - 夜間工作今天能花＝（總額 − 這期到今天 00:00 的全部已用 − 替乾爹留的錢）÷ 還能用幾天，再扣掉夜間工作今天已經花的。
     昨天沒花完的錢留在「總額 − 已用」裡，今天重算時自動分到後面幾天。照今天 00:00 那一刻的帳算，一整天都一樣（夜間
-    工作一晚分好幾批，中途不會因為白天有人用了就變）；白天乾爹用多了靠「這期總額」那條擋。
+    工作一晚分好幾批，中途不會因為白天有人用了就變）；白天乾爹用多了靠「這期總額」那條擋。`BudgetToday.nightly_usd`
+    另外不超過這期還沒用的（含預扣）：夜間照它排工作，報得比剩下的多就會做到一半被總額擋下。
   - 每位乾爹的上限是 `person_usd`；這期最後 `relax_last_days` 天（到這期結束還有幾天，含今天）放寬成
     max(`person_usd`, 乾爹這期能用的 ÷ 這期用過的乾爹人數（至少 1）)，乾爹這期能用的＝總額 − 乾爹以外到今天 00:00
     已用的。上限比的是這位乾爹這期全部已用，所以分的是連乾爹已用在內的全部、不是剩下的錢：剩下的錢會隨每一筆變少，
@@ -344,7 +345,7 @@ class BudgetToday:
     """今天的額度（美元；已用都含還沒結算的預扣）。
 
     `total_usd`：這期總額；`spent_usd`：這期到現在全部已用；`days_left`：這期還能用幾天（含今天，最後一天不算）；
-    `sponsor_reserve_usd`：替乾爹留的錢；`nightly_usd`：夜間工作今天還能花多少（已經扣掉今天花的）；
+    `sponsor_reserve_usd`：替乾爹留的錢；`nightly_usd`：夜間工作今天還能花多少（已經扣掉今天花的，也不超過這期還沒用的）；
     `person_usd`：每位乾爹這期的上限（最後幾天放寬後的）；`web_day_limit`、`web_night_limit`：今天 Claude 網搜備援
     白天、夜間工作各最多幾次。"""
 
@@ -533,9 +534,11 @@ def _plan(books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetTod
         # 拿剩下的錢分，乾爹每花一筆上限就跟著縮，錢還剩一半就擋人；前幾天放寬時多用的人隔天也會整個被擋
         others_before = books.before_today - books.sponsor_before_today
         person = max(person, max(0.0, budget.total_usd - others_before) / max(1, books.sponsors))
+    # 白天乾爹用得比替他留的多時，剩下的錢會比今天整天能花的少；預扣那條不必跟著改，這期總額已經擋著
+    nightly_left = min(daily - books.nightly_jobs_today, budget.total_usd - books.total)
     today = BudgetToday(total_usd=budget.total_usd, spent_usd=round(books.total, 6), days_left=days_left,
                         sponsor_reserve_usd=round(reserve, 6),
-                        nightly_usd=round(max(0.0, daily - books.nightly_jobs_today), 6), person_usd=round(person, 6),
+                        nightly_usd=round(max(0.0, nightly_left), 6), person_usd=round(person, 6),
                         web_day_limit=_web_limit(budget.web_day_limit, daily),
                         web_night_limit=_web_limit(budget.web_night_limit, daily))
     return today, daily
