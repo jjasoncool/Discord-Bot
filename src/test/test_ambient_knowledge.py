@@ -37,6 +37,9 @@
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
     不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
     沒有任何來源時不叫 Hermes
+  - 排程：啟動時夜間跑到一半的工作標中斷、收掉 Hermes 那邊（開關關著也收，交辦研究的不碰）；開關 off 時一次 tick 不碰夜間
+    資料庫；時段裡今天還沒跑就跑、跑過不再跑、被重啟打斷的接一次、第二次不接；時段外、時段剩不到一批時不跑；第一次 tick
+    把上次跑中的標失敗；早上、晚上不會同時跑；bot 啟動時有掛上、備份狀態從介面層交下去
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -1410,6 +1413,124 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
         outcome = await self.run_morning(store, runner, crawlers=[])
         self.assertEqual([], runner.specs)
         self.assertEqual(("done", 0), (outcome.status, store.finished["candidates"]))
+
+
+
+class ScheduleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        self.settings = KnowledgeJobSettings()
+        self.mode = "dry_run"
+        self.ran = []
+        for patcher in (mock.patch.object(ak.switches, "current", side_effect=lambda: SimpleNamespace(knowledge_mode=self.mode)),
+                        mock.patch.object(ak, "run_evening", side_effect=self._run("evening")),
+                        mock.patch.object(ak, "run_morning", side_effect=self._run("morning")),
+                        mock.patch.object(ak, "_job_usage", mock.AsyncMock(return_value=SimpleNamespace(usd=0.42))),
+                        mock.patch.object(ak, "_STALE_CLEARED", False)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _run(self, kind):
+        async def run(bot, *, deps, deadline):
+            self.ran.append((kind, deadline))
+        return run
+
+    def deps(self, store, now):
+        return ak.NightDeps(store=store, jobs=_Jobs(), runner=_Runner(), settings=self.settings, now=lambda: now)
+
+    async def test_restart_recovery_interrupts_nightly_jobs_even_when_switched_off(self):
+        self.mode = "off"
+        jobs = _Jobs()
+        jobs.with_status = lambda status: [SimpleNamespace(job_id="nightly-r1-b1", kind="nightly", run_id="run-9", spent_usd=0),
+                                           SimpleNamespace(job_id="job-x", kind="research", run_id="run-8", spent_usd=0)]
+        runner = _Runner()
+        deps = ak.NightDeps(store=mock.MagicMock(), jobs=jobs, runner=runner, settings=self.settings, now=lambda: NOW)
+        self.assertEqual(1, await ak.recover_jobs(deps))
+        self.assertEqual([("nightly-r1-b1", "run-9")], runner.cleaned, "交辦研究的不碰")
+        (job_id, expect, fields) = jobs.updates[0]
+        self.assertEqual(("nightly-r1-b1", "running", "interrupted", 0.42, None),
+                         (job_id, expect, fields["status"], fields["spent_usd"], fields["topic"]))
+
+    async def test_switched_off_ticks_do_not_touch_the_store(self):
+        self.mode = "off"
+        store = mock.MagicMock()
+        at = NOW.replace(hour=1, minute=10)
+        wake = await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        self.assertEqual([], store.mock_calls)
+        self.assertEqual([], self.ran)
+        self.assertEqual(at.replace(hour=8, minute=0), wake, "下一個時段的開始")
+
+    async def test_runs_once_per_window_and_resumes_once_after_a_restart(self):
+        at = NOW.replace(hour=1, minute=10)
+        store = _NightStore()
+        store.fail_stale_runs = mock.Mock(return_value=[3])
+        store.runs_since = lambda since, kinds: []
+        await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        self.assertEqual([("evening", at.replace(hour=2, minute=20))], self.ran)
+        store.fail_stale_runs.assert_called_once_with(ak.RESTART_NOTE)
+        await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        store.fail_stale_runs.assert_called_once()
+        self.ran.clear()
+        store.runs_since = lambda since, kinds: [{"status": "done", "note": ""}]
+        await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        self.assertEqual([], self.ran, "跑過的不再跑")
+        store.runs_since = lambda since, kinds: [{"status": "failed", "note": ak.RESTART_NOTE}]
+        await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        self.assertEqual(["evening"], [k for k, _ in self.ran], "被重啟打斷的接一次")
+        self.ran.clear()
+        store.runs_since = lambda since, kinds: [{"status": "failed", "note": ak.RESTART_NOTE}] * 2
+        await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        self.assertEqual([], self.ran, "第二次不接")
+        store.runs_since = lambda since, kinds: [{"status": "failed", "note": "線上模型或 Hermes 用不了"}]
+        await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        self.assertEqual([], self.ran, "別的原因失敗的不重跑")
+
+    async def test_outside_or_near_the_end_of_a_window_nothing_runs(self):
+        store = _NightStore()
+        store.runs_since = lambda since, kinds: []
+        for at in (NOW.replace(hour=3, minute=0), NOW.replace(hour=2, minute=18), NOW.replace(hour=7, minute=59)):
+            await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
+        self.assertEqual([], self.ran)
+        morning = NOW.replace(hour=8, minute=30)
+        await ak.tick(SimpleNamespace(), morning, deps=self.deps(store, morning))
+        self.assertEqual(["morning"], [k for k, _ in self.ran])
+
+    def test_windows_avoid_the_diary_reembed_maintenance_backup_and_sunday_reboot(self):
+        (es, ee), (ms, me) = self.settings.evening_window, self.settings.morning_window
+        self.assertTrue((0, 0) < es and ee < (2, 30), "日記 00:00 之後、週日 02:30 重開機之前（也在 03:00 補算向量之前）")
+        self.assertTrue((7, 40) < ms and ms < me, "04:00～07:30 維護與 07:40 備份之後")
+
+    def test_wired_into_the_bot_with_the_backup_state(self):
+        with open(os.path.join(SRC_DIR, "discord_bot.py"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("ambient_knowledge.schedule_loop(", source)
+        self.assertIn("backup_ok=lambda: admin_status.backup_status(None).level == \"ok\"", source)
+
+
+class RoundLockTests(unittest.IsolatedAsyncioTestCase):
+    async def test_morning_and_evening_never_run_together(self):
+        release = asyncio.Event()
+        order = []
+
+        async def evening(bot, deps, deadline):
+            order.append("evening start")
+            await release.wait()
+            order.append("evening end")
+
+        async def morning(bot, deps, deadline, **kw):
+            order.append("morning")
+
+        deps = ak.NightDeps(store=object(), jobs=object(), runner=object(), settings=object(), session_factory=object)
+        with mock.patch.object(ak, "_evening", evening), mock.patch.object(ak, "_morning", morning):
+            first = asyncio.create_task(ak.run_evening(None, deps=deps, deadline=NOW))
+            await asyncio.sleep(0)
+            second = asyncio.create_task(ak.run_morning(None, deps=deps, deadline=NOW))
+            await asyncio.sleep(0)
+            self.assertEqual(["evening start"], order)
+            release.set()
+            await asyncio.gather(first, second)
+        self.assertEqual(["evening start", "evening end", "morning"], order)
 
 
 if __name__ == "__main__":

@@ -1594,8 +1594,9 @@ def _report(outcome: RoundOutcome) -> None:
 
 
 async def write_mode(deps: NightDeps, mode: str) -> tuple[str, Optional[str]]:
-    """開關是 on 也先照跑不寫，直到兩件事都成立：照跑不寫的晚上那輪已經做完 `dry_run_nights_before_on` 晚、每日備份
-    `backup_fresh_hours` 小時內成功過（看不出備份狀態也算沒有）。回（這一輪的模式, 為什麼沒寫入）。"""
+    """開關是 on 也先照跑不寫，直到兩件事都成立：照跑不寫的晚上那輪已經做完 `dry_run_nights_before_on` 晚、每日備份最近
+    成功過（`backup_ok`，由介面層交進來：備份狀態檔只有狀態面板在讀；沒交、看不出來都算沒有）。回（這一輪的模式, 為什麼
+    沒寫入）。"""
     if mode != "on":
         return mode, None
     s = deps.settings
@@ -1603,9 +1604,9 @@ async def write_mode(deps: NightDeps, mode: str) -> tuple[str, Optional[str]]:
     if done < s.dry_run_nights_before_on:
         return "dry_run", f"照跑不寫才做完 {done} 晚（要 {s.dry_run_nights_before_on} 晚才寫入）"
     if deps.backup_ok is None or not deps.backup_ok():
-        owner_alerts.emit(ALERT_KIND, "backup", f"📚 夜間資料庫的開關是 on，但最近 {s.backup_fresh_hours} 小時沒有成功的每日備份："
+        owner_alerts.emit(ALERT_KIND, "backup", "📚 夜間資料庫的開關是 on，但每日備份最近沒有成功："
                                                 "先照跑不寫，備份好了下一輪就會寫入", severity="warning")
-        return "dry_run", f"最近 {s.backup_fresh_hours} 小時沒有成功的備份，先只記不寫"
+        return "dry_run", "每日備份最近沒有成功，先只記不寫"
     return "on", None
 
 
@@ -2231,3 +2232,92 @@ async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers
         logger.exception("夜間資料庫：早上那輪出錯 run=%s", run_id)
         outcome.status, outcome.failure, outcome.note = "failed", "error", f"出錯：{type(exc).__name__}: {exc}"[:300]
         return await _finish(deps, outcome, detail)
+
+
+# ══════════════ 排程：早晚兩個時段、重啟後收尾 ══════════════
+
+#: 這個行程有沒有把上次還標著跑中的那幾輪改成失敗（第一次碰到開著的開關時做一次）
+_STALE_CLEARED = False
+
+
+def window_of(now: datetime, window: tuple[tuple[int, int], tuple[int, int]]) -> tuple[datetime, datetime]:
+    """今天的那個時段（本機時區的起訖）。"""
+    (start_h, start_m), (end_h, end_m) = window
+    return (now.replace(hour=start_h, minute=start_m, second=0, microsecond=0),
+            now.replace(hour=end_h, minute=end_m, second=0, microsecond=0))
+
+
+def next_window_start(now: datetime, settings) -> datetime:
+    """下一個時段的開始（還沒到的今天的，或明天的）。"""
+    starts = []
+    for window in (settings.evening_window, settings.morning_window):
+        start, _end = window_of(now, window)
+        starts.append(start if start > now else start + timedelta(days=1))
+    return min(starts)
+
+
+async def recover_jobs(deps: NightDeps) -> int:
+    """bot 啟動時：上次跑到一半的夜間工作（Hermes 工作表裡還標著跑中的）改成中斷、花費照用量帳記上，收掉 Hermes 那邊
+    （叫停、刪 session，題目不留在那邊）。不看開關：交辦研究啟動時本來就每次讀這張表，這裡只收夜間的。回收了幾件。"""
+    from services.hermes_jobs import HermesStoreError
+
+    try:
+        running = await asyncio.to_thread(deps.jobs.with_status, "running")
+    except HermesStoreError as exc:
+        logger.warning("夜間資料庫：啟動時讀不到 Hermes 工作表：%s", exc)
+        return 0
+    done = 0
+    for job in running:
+        if job.kind != "nightly":
+            continue
+        try:
+            usage = await _job_usage(job.job_id)
+            await asyncio.to_thread(deps.jobs.update, job.job_id, expect="running", status="interrupted", topic=None,
+                                    spent_usd=usage.usd if usage else job.spent_usd, result="interrupted",
+                                    finished_at=deps.now())
+            await deps.runner.cleanup(job.job_id, run_id=job.run_id)
+        except Exception:  # 邊界：一件收不掉不影響其他件與排程啟動
+            logger.exception("夜間資料庫：重啟時 %s 收不掉", job.job_id)
+            continue
+        done += 1
+        logger.info("夜間資料庫：工作 %s 因為重啟中斷", job.job_id)
+    return done
+
+
+async def _due(deps: NightDeps, kind: str, window_start: datetime) -> bool:
+    """這個時段要不要跑：還沒有一輪就跑；只有一輪、而且是被重啟打斷的（失敗、記著重啟那句），同一個時段再接一次
+    （前面的批次已經寫了、查過的已經標了，錢從用量帳算進今天，不會多花、也不會漏詞）。"""
+    runs = await asyncio.to_thread(deps.store.runs_since, window_start, kinds=(kind,))
+    if not runs:
+        return True
+    return len(runs) == 1 and runs[0]["status"] == "failed" and str(runs[0].get("note") or "").startswith(RESTART_NOTE)
+
+
+async def tick(bot, now: datetime, *, deps: NightDeps) -> datetime:
+    """排程的一次：開關是 off 不讀、不建夜間資料庫的表；開著時，在時段裡（時段剩不到一批的時間就不開）而且該跑就跑那一輪。
+    回下一個時段的開始。"""
+    global _STALE_CLEARED
+    s = deps.settings
+    if switches.current().knowledge_mode in ("dry_run", "on"):
+        if not _STALE_CLEARED:
+            stale = await asyncio.to_thread(deps.store.fail_stale_runs, RESTART_NOTE)
+            _STALE_CLEARED = True
+            if stale:
+                logger.info("夜間資料庫：上次跑到一半的 %s 標成中斷", stale)
+        for kind, window, run in (("evening", s.evening_window, run_evening), ("morning", s.morning_window, run_morning)):
+            start, end = window_of(now, window)
+            if start <= now < end - timedelta(seconds=s.window_tail_seconds) and await _due(deps, kind, start):
+                await run(bot, deps=deps, deadline=end)
+                now = deps.now()
+    return next_window_start(deps.now(), s)
+
+
+async def schedule_loop(bot, *, backup_ok: Optional[Callable[[], bool]] = None) -> None:
+    """先收掉上次跑到一半的夜間工作，再照早晚兩個時段跑（`run_due_loop`，給 `supervise`）。`backup_ok` 由介面層交進來：
+    每日備份最近有沒有成功（開寫入的守門要看）。"""
+    from utils.due_loop import run_due_loop
+
+    deps = _deps(NightDeps(backup_ok=backup_ok))
+    await recover_jobs(deps)
+    await run_due_loop("夜間資料庫", lambda at: tick(bot, at, deps=deps), max_sleep=3600, retry_after=600,
+                       now=lambda: datetime.now(APP_TZ))

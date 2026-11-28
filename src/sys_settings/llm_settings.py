@@ -1252,9 +1252,9 @@ class KnowledgeJobSettings(BaseSettings):
     #: 熱度看近幾天的候選紀錄
     heat_days: int = 14
 
-    #: 開寫入（knowledge_mode=on）前至少要照跑不寫做完幾晚；備份最近這麼多小時內要成功過，不然照樣只記不寫
+    #: 開寫入（knowledge_mode=on）前至少要照跑不寫做完幾晚；每日備份也要在「備份」那一項是綠的（多久算新照那一項），
+    #: 不然照樣只記不寫
     dry_run_nights_before_on: int = 3
-    backup_fresh_hours: int = 30
 
     #: 本地補寫：當天幾點前做完（04:00 維護的最後一步，之後 07:40 開始備份）、一晚最多幾個詞、每個詞讀幾頁搜尋結果
     local_draft_deadline: tuple[int, int] = (7, 20)

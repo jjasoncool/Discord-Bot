@@ -256,10 +256,10 @@ def _start_once(task_attr: str, name: str, factory, started_log: str) -> None:
 
 
 def _start_background_loops() -> None:
-    """八個該一直跑的迴圈：六個定期工作（三個定期寫入、從 raw 補寫聊天向量庫、給 search-mcp 匯出群友名字片段、
-    看主機每日備份的狀態檔）用 `periodic`，兩個要算時刻的排程（每日維護、日記）在各自的模組。"""
+    """九個該一直跑的迴圈：六個定期工作（三個定期寫入、從 raw 補寫聊天向量庫、給 search-mcp 匯出群友名字片段、
+    看主機每日備份的狀態檔）用 `periodic`，三個要算時刻的排程（每日維護、日記、夜間資料庫的早晚兩輪）在各自的模組。"""
     from commands import admin_status
-    from llm.ambient import ambient_diary, ambient_memory
+    from llm.ambient import ambient_diary, ambient_knowledge, ambient_memory
     from llm.persona import daily_maintenance
     from llm.storage import chat_index_backfill, raw_message_store, store_chat
     from sys_settings.llm_settings import AmbientChatSettings
@@ -285,6 +285,11 @@ def _start_background_loops() -> None:
                 "每日維護排程已啟動（每日 04:00 UTC+8，含啟動補跑檢查）")
     _start_once("_diary_task", "日記排程", lambda: ambient_diary.schedule_loop(bot),
                 "AI 日記定期排程已啟動（每日 00:00 UTC+8）")
+    # 夜間資料庫：開寫入前要看每日備份最近有沒有成功，備份的狀態只有狀態面板在讀，從這裡交下去
+    _start_once("_knowledge_task", "夜間資料庫排程",
+                lambda: ambient_knowledge.schedule_loop(
+                    bot, backup_ok=lambda: admin_status.backup_status(None).level == "ok"),
+                "夜間資料庫排程已啟動（晚上與早上各一個時段，開關 knowledge_mode）")
     _start_once("_name_parts_task", "群友名字片段匯出",
                 lambda: periodic(_NAME_PARTS_EVERY, _export_member_name_parts, name="群友名字片段匯出",
                                  first_after=_NAME_PARTS_FIRST_AFTER),
