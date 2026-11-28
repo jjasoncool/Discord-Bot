@@ -21,6 +21,7 @@
 - `billing_period(now, billing_day)`：這一期的起點（結算日 00:00，本機時區）與下一期的起點。
 - `BudgetToday`：今天的額度：這期總額與已用、還能用幾天、替乾爹留的錢、夜間工作今天還能花多少、每位乾爹的上限、
   網搜備援白天與夜間今天各幾次。
+- `WebSearches(day, night)`：今天的 Claude 網搜次數，白天（夜間工作以外全部）與夜間工作分開數。
 - `ClaudeLedger`：
   - `reserve(charge, estimate)` → `Reservation`：預扣；哪個上限不夠就丟 `QuotaExceeded`（哪一個、上限、已用多少）。
   - `settle(reservation, parts)` → `Settled`：照實際用量結算；回這筆花了多少、這次新跨過的提醒門檻（每期每個對象只回一次）。
@@ -28,7 +29,8 @@
   - `spent(workspace, user_id=)`：本期那個工作區（或那位乾爹）已用多少（含還沒結算的預扣）；`period()`：本期起訖。
   - `budget_today(now=None)` → `BudgetToday`：照帳算今天的額度（規則見下）；`budget_config()`：照的是哪一份額度分配
     （設定檔現在的值）。
-  - `web_searches_today()`：今天（本機時區）Claude 網搜用了幾次（網搜備援還沒結算的每筆先算一次）；重啟後補回每天的計數用。
+  - `web_searches_today()` → `WebSearches`：今天（本機時區）Claude 網搜白天與夜間工作各用了幾次（網搜備援還沒結算的
+    每筆先算一次）。
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數、今天的額度（主控台）。
   - `usage_by_refs(refs, *, workspace=SPONSOR)` → `RefUsage`：那個工作區裡這幾個 `ref`（乾爹串的 id、Hermes 的工作編號）
     各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串花費、研究結算用）。
@@ -188,10 +190,12 @@ _SQL_RELEASE = (f"UPDATE {_USAGE} SET status = '{RELEASED}', cost_usd = 0, settl
                 f" WHERE id = %s AND status = '{RESERVED}' RETURNING id")
 _SQL_NOTICE = (f"INSERT INTO {_NOTICES} (period_start, scope, level) VALUES (%s, %s, %s)"
                " ON CONFLICT DO NOTHING RETURNING level")
-#: 今天的 Claude 網搜次數：結算過的照實際；網搜備援還在預扣中（送出了、還沒結算）的每筆先算一次，同時打進來的幾個
-#: 請求才不會都讀到同一個數字、一起超過每天的上限
-_SQL_WEB_TODAY = (f"SELECT COALESCE(SUM(CASE WHEN status = '{SETTLED}' THEN web_searches"
-                  f" WHEN status = '{RESERVED}' AND feature = 'web_fallback' THEN 1 ELSE 0 END), 0)"
+#: 今天的 Claude 網搜次數，白天（夜間工作以外）與夜間工作分開：結算過的照實際；網搜備援還在預扣中（送出了、還沒
+#: 結算）的每筆先算一次，同時打進來的幾個請求才不會都讀到同一個數字、一起超過每天的上限
+_WEB_COUNT = (f"CASE WHEN status = '{SETTLED}' THEN web_searches"
+              f" WHEN status = '{RESERVED}' AND feature = 'web_fallback' THEN 1 ELSE 0 END")
+_SQL_WEB_TODAY = (f"SELECT COALESCE(SUM({_WEB_COUNT}) FILTER (WHERE NOT {_NIGHTLY_JOB_SQL}), 0),"
+                  f" COALESCE(SUM({_WEB_COUNT}) FILTER (WHERE {_NIGHTLY_JOB_SQL}), 0)"
                   f" FROM {_USAGE} WHERE created_at >= %s")
 _SQL_BY_FEATURE = (f"SELECT workspace, feature, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
                    f" WHERE status <> '{RELEASED}' AND created_at >= %s AND created_at < %s"
@@ -315,6 +319,14 @@ class Settled:
 
 
 @dataclass(frozen=True)
+class WebSearches:
+    """今天（本機時區 00:00 起）的 Claude 網搜次數：白天（夜間工作以外全部）、夜間工作。"""
+
+    day: int = 0
+    night: int = 0
+
+
+@dataclass(frozen=True)
 class BudgetToday:
     """今天的額度（美元；已用都含還沒結算的預扣）。
 
@@ -358,7 +370,7 @@ class Summary:
     workspace_usd: dict[str, float]
     by_feature: list[tuple[str, str, float]]
     top_users: list[tuple[str, float]]
-    web_searches_today: int
+    web_searches_today: WebSearches
     budget: BudgetToday
 
 
@@ -540,9 +552,10 @@ class ClaudeLedger(PgStore):
                       nightly_jobs_today=float(nightly_today), sponsors=int(sponsors))
 
     @staticmethod
-    def _web_today(cur, now: datetime) -> int:
+    def _web_today(cur, now: datetime) -> WebSearches:
         cur.execute(_SQL_WEB_TODAY, (now.replace(hour=0, minute=0, second=0, microsecond=0),))
-        return int(cur.fetchone()[0])
+        day, night = cur.fetchone()
+        return WebSearches(day=int(day), night=int(night))
 
     def _remember(self, books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetToday, float]:
         today, nightly_allowance = _plan(books, budget, now)
@@ -634,7 +647,7 @@ class ClaudeLedger(PgStore):
         return self._remember(books, budget, now)[0]
 
     @_db_errors
-    def web_searches_today(self) -> int:
+    def web_searches_today(self) -> WebSearches:
         self._ensure_tables()
         with self._cursor() as cur:
             return self._web_today(cur, self._now())
@@ -702,7 +715,7 @@ class ClaudeLedger(PgStore):
     async def abudget_today(self, now: Optional[datetime] = None) -> BudgetToday:
         return await self._run(self.budget_today, now)
 
-    async def aweb_searches_today(self) -> int:
+    async def aweb_searches_today(self) -> WebSearches:
         return await self._run(self.web_searches_today)
 
     async def asummary(self, top: int = 5) -> Summary:

@@ -64,7 +64,7 @@ class Switches(BaseModel):
     #: Claude（線上模型）總開關：off＝所有送 Claude 的請求在送出前擋下（`claude_off`），各功能退回本地模型；on＝照各功能的開關
     claude_mode: Literal["off", "on"] = "off"
     #: SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜：off＝不用；record＝只記一行、不花錢（先看一陣子
-    #: 會用幾次）；on＝真的搜（全功能共用每天 10 次，要 claude_mode 也開著）
+    #: 會用幾次）；on＝真的搜（每天的次數白天與夜間工作各一份，照 llm_runtime_config.json 的 claude.budget，要 claude_mode 也開著）
     claude_web_fallback_mode: Literal["off", "record", "on"] = "off"
     #: /askai 的「高階」選項（線上模型，乾爹專屬）：off＝選了也用本地模型回答、最後說一句暫停中；on＝乾爹選了就用 Claude，
     #: 花費記在那位乾爹（要 claude_mode 也開著）

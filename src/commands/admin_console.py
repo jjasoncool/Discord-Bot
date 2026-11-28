@@ -58,7 +58,6 @@ import discord
 from sys_settings.admin_console_settings import ADMIN_CONSOLE_SETTINGS
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
-from llm.retrievers.web.tools import CLAUDE_WEB_DAILY_LIMIT
 from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY
 from services import claude_usage
 from utils.chinese_text import model_text_stats
@@ -371,7 +370,9 @@ def claude_usage_lines(summary: claude_usage.Summary, budget) -> str:
         lines.append("各功能：這期還沒有用量")
     if summary.top_users:
         lines.append("花最多的乾爹：" + "；".join(f"<@{uid}> ${usd:.2f}" for uid, usd in summary.top_users))
-    lines.append(f"今天 Claude 網搜：{summary.web_searches_today} 次（每天最多 {CLAUDE_WEB_DAILY_LIMIT} 次）")
+    web = summary.web_searches_today
+    lines.append(f"今天 Claude 網搜：白天 {web.day}／{today.web_day_limit} 次、夜間工作 {web.night}／{today.web_night_limit} 次"
+                 f"（基本 {budget.web_day_limit}、{budget.web_night_limit} 次，錢多時放寬）")
     lines.append("-# 已用包含送出前先扣、還沒結算的那幾筆；金額照實際跑的模型計價")
     return "\n".join(lines)
 

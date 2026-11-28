@@ -31,7 +31,7 @@
   anthropic 套件 0.x 送前者、2.x 改送後者，升級後不必改這裡；比對寫法跟網搜轉送同一份）；工作編號在 `relay_job_header`
   （Hermes 的 `session_affinity_header`），沒有或不認得就拒絕並通知群主，不扣任何人的額度；模型只放行那件工作選的。
   每次都做一樣的刪改：拿掉取樣參數（新模型收到就 400）、快速模式與指定地區（加價）、Anthropic 代連 MCP 與程式執行容器、
-  官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
+  官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過網搜備援每天的次數與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
 - 對話工作（`RelayJob.allowed_tools` 有給）只放行 `HermesSettings.chat_tools` 名單上的工具：多了別的就拒絕、通知群主、
@@ -86,11 +86,11 @@ from llm.client.backend_admin import admin_for
 from llm.retrievers.intel.client import ask_web_fallback
 from llm.retrievers.web.searxng import WebRetrievalOutcome
 from llm.retrievers.web.tools import (
-    CLAUDE_WEB_DAILY_LIMIT, CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
+    CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
 )
 from services.claude_usage import (
     NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart,
-    estimate_usd, get_ledger, part_from_usage,
+    estimate_usd, get_ledger, is_nightly_job, part_from_usage,
 )
 from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage, note_claude_outcome
 from sys_settings import switches
@@ -1024,9 +1024,11 @@ class WebSearchRelay(ClaudeRelay):
       舊版放 `x-api-key`，兩種都收）；Hermes 的轉送金鑰、`X-Notify-Secret` 標頭在這裡無效。
     - 開關：`claude_web_fallback_mode` 是 off 回 403；record 只記一行查詢字、回 403（總開關關著也照記，接線對不對
       看得到）；on 時總開關 `claude_mode` 不是 on 也回 403。
-    - 每天 `CLAUDE_WEB_DAILY_LIMIT` 次（全功能共用，從用量帳讀；還在預扣中的每筆先算一次，同時打進來的不會一起超過）：
-      用完回 402，訊息是給模型轉告的 `WEB_FALLBACK_EXHAUSTED`；用到最後一次時通知群主。串流中途斷掉、沒收到最後的
-      用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
+    - 每天的次數分兩份、都從用量帳讀（還在預扣中的每筆先算一次，同時打進來的不會一起超過）：夜間工作
+      （`claude_usage.is_nightly_job`：夜間工作區裡那件 Hermes 工作叫的）一份，其他全部（插話、/askai、乾爹串、
+      交辦研究、認不出是哪件的）共用另一份；上限照今天的額度（`BudgetToday.web_night_limit`、`web_day_limit`，錢多時
+      放寬）。用完回 402，訊息是給模型轉告的 `WEB_FALLBACK_EXHAUSTED`；用到最後一次時通知群主。串流中途斷掉、沒收到
+      最後的用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
     - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`claude_web_fallback`）就記那張牌；沒帶時
       （Hermes 叫的）照 search-mcp 帶的原始參數（`WEB_SEARCH_ARGS_HEADER`）認領轉送端點從那件的 Claude 回應記下的那筆
       （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源）。
@@ -1140,12 +1142,15 @@ class WebSearchRelay(ClaudeRelay):
         price = self._prices().get(CLAUDE_WEB_MODEL)
         if price is None:
             return _anthropic_error(400, "invalid_request_error", f"價目表沒有 {CLAUDE_WEB_MODEL}", retry=False)
+        night = is_nightly_job(charge)
         try:
-            used = await self.ledger.aweb_searches_today()
+            today = await self.ledger.abudget_today()
+            counts = await self.ledger.aweb_searches_today()
         except LedgerError as exc:
             logger.warning("Claude 網搜轉送：讀不到今天用了幾次，不查：%s", exc)
             return _anthropic_error(503, "api_error", "讀不到今天的網搜次數", retry=False)
-        if used >= CLAUDE_WEB_DAILY_LIMIT:
+        used, limit = (counts.night, today.web_night_limit) if night else (counts.day, today.web_day_limit)
+        if used >= limit:
             return _anthropic_error(402, "billing_error", WEB_FALLBACK_EXHAUSTED, retry=False)
 
         out = web_search_body(query, stream=body.get("stream") is True)
@@ -1170,11 +1175,13 @@ class WebSearchRelay(ClaudeRelay):
         if meter.seen:
             searches = part_from_usage(meter.model, meter.usage).web_searches
             job.sources.extend(url for url in meter.urls if url not in job.sources)
-            if searches and used + searches >= CLAUDE_WEB_DAILY_LIMIT:
-                owner_alerts.emit("claude_web_fallback", "daily",
-                                  f"今天第 {used + searches} 次 Claude 網搜備援（每天最多 {CLAUDE_WEB_DAILY_LIMIT} 次），"
-                                  "之後今天都不再用；SearXNG 可能壞了")
-            logger.info("Claude 網搜備援 job=%s 網頁=%d 今天第 %d 次", job_id, len(meter.urls), used + searches)
+            share = "夜間工作" if night else "白天"
+            if searches and used + searches >= limit:
+                owner_alerts.emit("claude_web_fallback", "nightly" if night else "daily",
+                                  f"今天{share}第 {used + searches} 次 Claude 網搜備援（今天{share}最多 {limit} 次），"
+                                  f"之後今天{share}都不再用；SearXNG 可能壞了")
+            logger.info("Claude 網搜備援 job=%s 網頁=%d 今天%s第 %d 次（上限 %d）", job_id, len(meter.urls), share,
+                        used + searches, limit)
         return response
 
 

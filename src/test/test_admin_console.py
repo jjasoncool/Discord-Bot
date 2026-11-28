@@ -501,7 +501,7 @@ class ScreenTests(ConsoleTestBase):
             period_end=datetime(2026, 12, 15, tzinfo=admin_console.APP_TZ),
             workspace_usd={"sponsor": 3.5, "nightly": 1.25},
             by_feature=[("sponsor", "sponsor_chat", 2.0), ("sponsor", "askai_premium", 1.5), ("nightly", "nightly", 1.25)],
-            top_users=[("111", 2.5)], web_searches_today=3,
+            top_users=[("111", 2.5)], web_searches_today=admin_console.claude_usage.WebSearches(day=3, night=1),
             budget=admin_console.claude_usage.BudgetToday(
                 total_usd=200, spent_usd=4.75, days_left=13, sponsor_reserve_usd=20, nightly_usd=13.4, person_usd=10,
                 web_day_limit=30, web_night_limit=120))
@@ -513,9 +513,10 @@ class ScreenTests(ConsoleTestBase):
         for expected in ("這期：11/15～12/14", "還能用 13 天", "總額度：已用 $4.75／$200（乾爹 $3.50、夜間 $1.25）",
                          "起點：乾爹 $150、夜間 $50（不是上限", "每人上限 $10.00；替乾爹留著 $20.00",
                          "夜間工作今天還能花 $13.40",
-                         "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25", "<@111> $2.50", "今天 Claude 網搜：3 次"):
+                         "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25", "<@111> $2.50",
+                         "今天 Claude 網搜：白天 3／30 次、夜間工作 1／120 次（基本 10、40 次"):
             self.assertIn(expected, text)
-        self.assertNotIn("放寬", text)
+        self.assertNotIn("放寬了", text, "還沒到最後幾天，每人上限沒放寬")
         self.assertEqual([i for i in ids_of(view) if i],
                          ["console:claude:billing", "console:claude:panel", "console:claude", "console:home"])
         self.assertNoNewMessages(interaction)

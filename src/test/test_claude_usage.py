@@ -20,7 +20,7 @@
   - 這期總額的門檻（async 結算時）通知群主：8 成是提醒、用完是警報；個人的不通知群主，交回呼叫端，
     挑得出某位乾爹自己的、有一句給他看的話（幾成、用完了要等下一期）
   - 資料庫的例外換成 LedgerError；async 版本在帳自己的執行緒上跑
-  - 今天的網搜次數只算結算過、今天 00:00（本機時區）以後的
+  - 今天的網搜次數只算結算過（網搜備援還在預扣中的每筆先算一次）、今天 00:00（本機時區）以後的，白天與夜間工作分開數
   - 測試模式：沒注入資料庫的帳直接丟錯（寫不到正式的帳），環境裡沒有 Claude 與 Anthropic 的金鑰
 
 資料庫用記憶體裡的假表（照這個模組的幾條語句的意思做）；語句本身在 Postgres 的暫存表上另外實跑過。
@@ -171,9 +171,13 @@ class _Cursor:
                                         tokens_out + out)
             self.rows_out = [(ref, *values) for ref, values in totals.items()]
         elif sql == cu._SQL_WEB_TODAY:
-            self.result = (sum(r["web"] if r["status"] == cu.SETTLED
-                               else 1 if r["status"] == cu.RESERVED and r["feature"] == "web_fallback" else 0
-                               for r in db.rows if r["created_at"] >= params[0]),)
+            def count(r):
+                return (r["web"] if r["status"] == cu.SETTLED
+                        else 1 if r["status"] == cu.RESERVED and r["feature"] == "web_fallback" else 0)
+
+            today = [r for r in db.rows if r["created_at"] >= params[0]]
+            self.result = (sum(count(r) for r in today if not self._nightly_job(r)),
+                           sum(count(r) for r in today if self._nightly_job(r)))
         else:
             raise AssertionError(f"假表不認得這條語句：{sql[:60]}")
 
@@ -508,12 +512,19 @@ class LedgerTests(unittest.TestCase):
         self.clock[0] = NOW
         self.ledger.settle(self.ledger.reserve(self.a, 0.05), [cu.UsagePart("m-a", web_searches=2)])
         self.ledger.reserve(self.a, 0.05)
-        self.assertEqual(self.ledger.web_searches_today(), 2, "別的功能還在預扣：不算")
+        self.assertEqual(self.ledger.web_searches_today(), cu.WebSearches(day=2), "別的功能還在預扣：不算")
         web = cu.Charge(cu.NIGHTLY, "web_fallback", ref="hermes")
         self.ledger.reserve(web, 0.08)
         self.ledger.release(self.ledger.reserve(web, 0.08))
-        self.assertEqual(self.ledger.web_searches_today(), 3,
-                         "網搜備援送出了、還沒結算的先算一次（同時打進來的才不會一起超過上限）；撤銷的不算")
+        self.assertEqual(self.ledger.web_searches_today(), cu.WebSearches(day=3),
+                         "網搜備援送出了、還沒結算的先算一次（同時打進來的才不會一起超過上限）；撤銷的不算；"
+                         "認不出是哪件的算白天")
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="job-1"), 0.08)
+        self.ledger.settle(self.ledger.reserve(cu.Charge(cu.NIGHTLY, "knowledge_morning", ref="job-2"), 0.08),
+                           [cu.UsagePart("m-a", web_searches=2)])
+        self.ledger.reserve(cu.Charge(cu.SPONSOR, "web_fallback", user_id="111", ref="job-3"), 0.08)
+        self.assertEqual(self.ledger.web_searches_today(), cu.WebSearches(day=4, night=3),
+                         "夜間工作（夜間工作區裡工作編號開頭的、夜間工作的功能）另外數；交辦研究的算白天")
 
     def test_settling_and_the_summary_remember_the_latest_usage(self):
         self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=30_000)])
@@ -536,7 +547,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual([(ws, f) for ws, f, _ in summary.by_feature],
                          [(cu.SPONSOR, "askai_premium"), (cu.SPONSOR, "sponsor_chat"), (cu.NIGHTLY, "nightly")])
         self.assertEqual([uid for uid, _ in summary.top_users], ["222"])
-        self.assertEqual(summary.web_searches_today, 1)
+        self.assertEqual(summary.web_searches_today, cu.WebSearches(day=1))
         self.assertEqual(summary.period_start, datetime(2026, 11, 1, tzinfo=APP_TZ))
         self.assertAlmostEqual(summary.budget.spent_usd, 0.91)
         self.assertAlmostEqual(asyncio.run(self.ledger.asummary()).workspace_usd[cu.SPONSOR], 0.71)
@@ -591,7 +602,7 @@ class LedgerTests(unittest.TestCase):
         asyncio.run(self.ledger.asettle(reservation, [cu.UsagePart("m-a", output_tokens=1_000)]))
         self.assertTrue(seen[0].startswith("claude-ledger"))
         self.assertAlmostEqual(asyncio.run(self.ledger.aspent(cu.SPONSOR, "111")), 0.01)
-        self.assertEqual(asyncio.run(self.ledger.aweb_searches_today()), 0)
+        self.assertEqual(asyncio.run(self.ledger.aweb_searches_today()), cu.WebSearches())
         self.assertAlmostEqual(asyncio.run(self.ledger.abudget_today()).spent_usd, 0.01)
         asyncio.run(self.ledger.arelease(self.ledger.reserve(self.a, 0.1)))
         self.assertAlmostEqual(self.ledger.spent(cu.SPONSOR, "111"), 0.01)
