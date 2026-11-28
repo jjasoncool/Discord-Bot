@@ -1,0 +1,249 @@
+"""bot 給 Hermes 叫的工具端點（`services/hermes_tools.py`）：聊天搜尋、讀圖經 MCP 交給 Hermes 的對話工作。
+
+守的底線：
+  - 沒帶或帶錯 Bearer 金鑰回 401；Host 不在名單上的擋掉；工具清單照交進來的宣告
+  - 認人：照工具名與參數認是哪件工作，只執行那件自己的那組工具；對不上回一句、通知群主；兩件送一樣的呼叫回一句請它
+    換寫法，兩件都記一筆、什麼都不拿掉；這件沒開的工具、已經沒時間的不跑
+  - 時間：每次最多跑 bot 的上限，而且要在 Hermes 那邊的逾時（從轉送端點記下那筆算起）扣掉回程之前回去
+  - 回給 Hermes 的都是一般文字（不標錯誤）：認不到、分不出、沒開、沒時間、逾時、工具出錯都一樣
+  - 乾爹串的工作（`log_queries=False`）log 不記參數的值；對不上時也只記參數的鍵
+  - 每次呼叫記進那件工作的 `tool_calls`
+  - 開關：沒設金鑰不開；開了聽設定的 port，停掉後 port 放出來；不接停止訊號（SIGINT 留給 bot 收尾）、不改 log 設定
+
+執行：
+    cd src && python -m unittest test.test_hermes_tools -v
+"""
+import asyncio
+import json
+import logging
+import os
+import signal
+import socket
+import sys
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(HERE)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import httpx2  # noqa: E402
+from mcp.client.client import Client  # noqa: E402
+from mcp.client.streamable_http import streamable_http_client  # noqa: E402
+
+from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
+from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
+from services import hermes_tools as ht  # noqa: E402
+from services.claude_usage import SPONSOR, Charge  # noqa: E402
+from services.llm_proxy import RelayJob, RelayJobs, tool_args_key  # noqa: E402
+from sys_settings.hermes_settings import HermesSettings  # noqa: E402
+
+KEY = "t" * 32
+MODEL = "claude-opus-5-5"
+
+
+class _Runner:
+    """一件工作自己的那組工具（聊天搜尋、讀圖）的替身。"""
+
+    def __init__(self, reply="查到了", *, delay=0.0, error=None):
+        self.reply, self.delay, self.error = reply, delay, error
+        self.ran = []
+        self.tools = [CHAT_SEARCH_TOOL, HERMES_READ_TOOL]
+        self.instructions = ""
+
+    async def execute(self, name, arguments):
+        self.ran.append((name, arguments))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error is not None:
+            raise self.error
+        return self.reply
+
+
+class HermesToolsBase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = [1000.0]
+        self.jobs = RelayJobs(clock=lambda: self.now[0])
+        self.settings = HermesSettings(tools_key=KEY, tools_call_caps={"chat_search": 1.0, "read_images": 1.0},
+                                       tools_hermes_timeouts={"chat_search": 30.0, "read_images": 30.0},
+                                       tools_reply_margin_seconds=2.0)
+        self.tools = ht.HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL], settings=self.settings, jobs=self.jobs)
+        self.alerts = []
+        patcher = mock.patch.object(ht.owner_alerts, "emit", lambda *a, **k: self.alerts.append(a))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def job(self, job_id="chat-a", *, runner=None, names=("chat_search", "read_images"), log_queries=True):
+        job = RelayJob(Charge(SPONSOR, "sponsor_chat", user_id="7", ref="1"), MODEL, 1.0, 16000,
+                       tools=runner if runner is not None else _Runner(), tool_names=frozenset(names),
+                       log_queries=log_queries)
+        self.jobs.register(job_id, job)
+        return job
+
+    def ticket(self, job, tool="chat_search", args=None, *, age=0.0):
+        job.tickets.append((tool, tool_args_key(args if args is not None else {"query": "卡池"}), self.now[0] - age, "toolu_1"))
+
+
+class CallTests(HermesToolsBase):
+    async def test_a_ticketed_call_runs_only_that_jobs_tools(self):
+        mine, other = _Runner("甲的結果"), _Runner("乙的結果")
+        a, b = self.job("chat-a", runner=mine), self.job("chat-b", runner=other)
+        self.ticket(a, args={"query": "卡池", "mode": "topic"})
+        text = await self.tools.call("chat_search", {"mode": "topic", "query": "卡池"})
+        self.assertEqual("甲的結果", text)
+        self.assertEqual([("chat_search", {"mode": "topic", "query": "卡池"})], mine.ran)
+        self.assertEqual([], other.ran)
+        self.assertEqual(["ok"], [c["outcome"] for c in a.tool_calls])
+        self.assertEqual([], b.tool_calls)
+        self.assertEqual([], a.tickets, "用掉那筆")
+
+    async def test_an_unmatched_call_is_refused_softly_and_the_owner_is_told(self):
+        self.job()
+        with self.assertLogs(ht.logger, "WARNING") as logs:
+            text = await self.tools.call("chat_search", {"query": "某個群友的祕密"})
+        self.assertEqual(ht.UNMATCHED, text)
+        self.assertEqual([("hermes_tools", "unmatched")], [a[:2] for a in self.alerts])
+        self.assertNotIn("祕密", "\n".join(logs.output), "對不上時只記參數的鍵")
+        self.assertIn("query", "\n".join(logs.output))
+
+    async def test_two_jobs_with_the_same_call_get_asked_to_reword_and_nothing_is_used(self):
+        a, b = self.job("chat-a"), self.job("chat-b")
+        self.ticket(a)
+        self.ticket(b)
+        with self.assertLogs(ht.logger, "WARNING"):
+            text = await self.tools.call("chat_search", {"query": "卡池"})
+        self.assertEqual(ht.AMBIGUOUS, text)
+        self.assertEqual((1, 1), (len(a.tickets), len(b.tickets)))
+        self.assertEqual((["ambiguous"], ["ambiguous"]), ([c["outcome"] for c in a.tool_calls],
+                                                          [c["outcome"] for c in b.tool_calls]))
+        self.assertEqual([], a.tools.ran + b.tools.ran)
+
+    async def test_a_tool_this_job_did_not_turn_on_is_not_run(self):
+        job = self.job(names=("chat_search",))
+        self.ticket(job, "read_images", {"id": "ptt:1"})
+        # 轉送端點只記這件有開的工具；這裡直接放一筆，看端點自己也擋
+        self.assertEqual(ht.NOT_ENABLED, await self.tools.call("read_images", {"id": "ptt:1"}))
+        self.assertEqual([], job.tools.ran)
+
+    async def test_the_time_left_shrinks_with_how_long_the_call_waited(self):
+        job = self.job()
+        self.assertEqual(1.0, self.tools._deadline("chat_search", 0.0), "沒等多久：照 bot 的上限")
+        self.tools.settings = HermesSettings(tools_key=KEY, tools_call_caps={"chat_search": 60.0},
+                                             tools_hermes_timeouts={"chat_search": 30.0}, tools_reply_margin_seconds=2.0)
+        self.assertAlmostEqual(3.0, self.tools._deadline("chat_search", 25.0), msg="Hermes 的逾時扣掉等的、再扣回程")
+        self.ticket(job, age=29.0)
+        self.assertEqual(ht.NO_TIME, await self.tools.call("chat_search", {"query": "卡池"}), "沒時間就不跑")
+        self.assertEqual([], job.tools.ran)
+        self.assertEqual(["no_time"], [c["outcome"] for c in job.tool_calls])
+
+    async def test_slow_and_failing_tools_answer_softly(self):
+        slow = self.job("chat-a", runner=_Runner(delay=5.0))
+        self.ticket(slow)
+        self.assertEqual(ht.TIMED_OUT, await self.tools.call("chat_search", {"query": "卡池"}))
+        broken = self.job("chat-b", runner=_Runner(error=RuntimeError("資料庫斷了")))
+        self.ticket(broken, args={"query": "抽卡"})
+        with self.assertLogs(ht.logger, "WARNING"):
+            self.assertEqual(ht.FAILED, await self.tools.call("chat_search", {"query": "抽卡"}))
+        self.assertEqual((["timeout"], ["error"]), ([c["outcome"] for c in slow.tool_calls],
+                                                    [c["outcome"] for c in broken.tool_calls]))
+
+    async def test_sponsor_jobs_never_log_the_query(self):
+        for log_queries, shown in ((True, True), (False, False)):
+            with self.subTest(log_queries=log_queries):
+                job = self.job(f"chat-{int(log_queries)}", log_queries=log_queries)
+                self.ticket(job, args={"query": "祕密的查詢字"})
+                with self.assertLogs(ht.logger, "INFO") as logs:
+                    await self.tools.call("chat_search", {"query": "祕密的查詢字"})
+                self.assertEqual(shown, "祕密的查詢字" in "\n".join(logs.output))
+
+
+class HttpTests(HermesToolsBase):
+    """經 HTTP 的 MCP：金鑰、Host、工具清單；所有結果都不標錯誤（Hermes 會記成那個條目的錯）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.gate = self.tools.app()
+
+    def serving(self):
+        """MCP 的 session 管理器要跑著（uvicorn 的 lifespan 會開）；進出要在同一個 task 裡。"""
+        return self.gate.app.router.lifespan_context(self.gate.app)
+
+    def http(self, *, key=KEY, host="discord-bot:5100"):
+        headers = {"Authorization": f"Bearer {key}"} if key is not None else {}
+        return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=self.gate), base_url=f"http://{host}",
+                                  headers=headers)
+
+    def client(self, *, host="discord-bot:5100", **kwargs):
+        return Client(streamable_http_client(f"http://{host}/mcp", http_client=self.http(host=host, **kwargs)))
+
+    async def post_initialize(self, **kwargs):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+        async with self.http(**kwargs) as http:
+            return await http.post("/mcp", json=body,
+                                   headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"})
+
+    async def test_the_key_and_the_host_are_checked(self):
+        async with self.serving():
+            self.assertEqual(200, (await self.post_initialize()).status_code)
+            self.assertEqual(401, (await self.post_initialize(key=None)).status_code)
+            self.assertEqual(401, (await self.post_initialize(key="x" * 32)).status_code)
+            self.assertNotEqual(200, (await self.post_initialize(host="evil.example:5100")).status_code)
+
+    async def test_the_tool_list_is_what_was_handed_in(self):
+        async with self.serving(), self.client() as client:
+            listed = await client.list_tools()
+        self.assertEqual(["chat_search", "read_images"], [tool.name for tool in listed.tools])
+        self.assertEqual(CHAT_SEARCH_TOOL["function"]["parameters"], listed.tools[0].input_schema)
+
+    async def test_every_result_is_plain_text(self):
+        job = self.job(runner=_Runner('{"error": "工具自己回的錯"}'))
+        self.ticket(job)
+        async with self.serving(), self.client() as client:
+            with self.assertLogs(ht.logger, "INFO"):
+                hit = await client.call_tool("chat_search", {"query": "卡池"})
+                missed = await client.call_tool("chat_search", {"query": "對不上的"})
+        for result, text in ((hit, '{"error": "工具自己回的錯"}'), (missed, ht.UNMATCHED)):
+            self.assertFalse(result.is_error)
+            self.assertIsNone(result.structured_content)
+            self.assertEqual(text, result.content[0].text)
+
+
+class StartStopTests(unittest.IsolatedAsyncioTestCase):
+    def free_port(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    async def test_no_key_means_no_endpoint(self):
+        tools = ht.HermesTools([CHAT_SEARCH_TOOL], settings=HermesSettings(tools_key=""))
+        self.assertFalse(await tools.start())
+        await tools.stop()
+
+    async def test_it_listens_and_lets_go_of_the_port_without_touching_signals_or_logging(self):
+        port = self.free_port()
+        tools = ht.HermesTools([CHAT_SEARCH_TOOL], settings=HermesSettings(tools_key=KEY, tools_host="127.0.0.1",
+                                                                            tools_port=port))
+        sigint = signal.getsignal(signal.SIGINT)
+        root = list(logging.getLogger().handlers)
+        self.assertTrue(await tools.start())
+        try:
+            for _ in range(100):
+                try:
+                    async with httpx2.AsyncClient() as http:
+                        response = await http.post(f"http://127.0.0.1:{port}/mcp", json={})
+                    break
+                except httpx2.ConnectError:
+                    await asyncio.sleep(0.05)
+            self.assertEqual(401, response.status_code, "沒帶金鑰")
+            self.assertIs(sigint, signal.getsignal(signal.SIGINT), "SIGINT 留給 bot 的收尾")
+            self.assertEqual(root, logging.getLogger().handlers)
+        finally:
+            await tools.stop()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", port))      # port 放出來了
+
+
+if __name__ == "__main__":
+    unittest.main()

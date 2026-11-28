@@ -1231,6 +1231,13 @@ RULES = [
         allowed={"sys_settings/llm_settings.py"},
     ),
     Rule(
+        name="bot 行程裡開 HTTP server（uvicorn）：預設會接走 SIGINT、改掉 log 設定，bot 就停不乾淨",
+        pattern=r"\buvicorn\.(Server|run)\(",
+        canonical="services.hermes_tools.HermesTools（不接停止訊號、不改 log 設定、綁不到 port 不結束 bot）",
+        # search-mcp 與爬蟲是自己一個容器、自己一個行程，uvicorn 就是它們的主程式
+        allowed={"services/hermes_tools.py", "llm/mcp_server.py", "scraper/"},
+    ),
+    Rule(
         name="Hermes 的設定目錄（掛在 bot 的 /hermes）：bot 只能寫 SOUL.md，那裡另有 Hermes 的設定、金鑰與記憶",
         finder=_find_hermes_home_paths,
         canonical="sys_settings.hermes_settings.HermesSettings.soul_path ＋ services.hermes_jobs.write_soul",

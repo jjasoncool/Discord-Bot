@@ -1,7 +1,8 @@
 """Hermes（bot 的附屬 agent）相關設定：bot 對它開的本地模型端點與 Claude 轉送端點，以及 bot 叫它開工作用的網址、
 provider 名稱、輪詢與收尾的時間。
 
-架構定位：基礎層（`sys_settings`），不依賴專案內其他模組。上層：`services.llm_proxy`、`services.notify_server`、`services.hermes_jobs`。下層：無。
+架構定位：基礎層（`sys_settings`），不依賴專案內其他模組。上層：`services.llm_proxy`、`services.notify_server`、`services.hermes_jobs`、
+`services.hermes_tools`。下層：無。
 
 介面：`HermesSettings`。
 
@@ -12,6 +13,9 @@ provider 名稱、輪詢與收尾的時間。
 - Claude 轉送端點（Hermes 經它打 Claude）另用一把 `HERMES_RELAY_KEY`，沒設就不開。不和 `HERMES_API_KEY` 共用：那把已經同時
   用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
   當成 OAuth、改寫請求。
+
+- bot 給 Hermes 叫的工具端點（聊天搜尋、讀圖）另用一把 `HERMES_TOOLS_KEY`，沒設就不開；Hermes 對話 profile 的設定在
+  那兩個 MCP 條目的 headers 帶同一個值。不和上面幾把共用：各自擋的是不同方向的請求。
 
 - `soul_path` 只能是指到 SOUL.md 的絕對路徑（載入時檢查）：Hermes 的設定目錄整個掛進 bot，寫錯檔會蓋掉它的設定。
 
@@ -83,6 +87,24 @@ class HermesSettings(BaseSettings):
     #: profile 設錯時，那些工具可能把一位發問者的資料帶進另一位的工作
     chat_tools: tuple[str, ...] = ("mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
                                    "mcp__bot_chat__chat_search", "mcp__bot_images__read_images")
+
+    #: bot 給 Hermes 叫的工具端點（MCP：聊天搜尋、讀圖，`services.hermes_tools`）的金鑰（`HERMES_TOOLS_KEY`）：Hermes
+    #: 對話 profile 的設定在這兩個條目的 headers 帶 `Authorization: Bearer <同一個值>`。空字串＝不開端點
+    tools_key: str = ""
+    #: 工具端點聽的位址與 port：容器裡聽所有介面；compose 沒對主機開，只有同一個 docker 網路連得到
+    tools_host: str = "0.0.0.0"
+    tools_port: int = 5100
+    #: 允許的 Host 標頭（MCP 套件防 DNS rebinding）：Hermes 用服務名稱連，本機測試用 127.0.0.1
+    tools_allowed_hosts: tuple[str, ...] = ("discord-bot:*", "127.0.0.1:*", "localhost:*")
+    #: 請求本文上限：工具的參數只有幾個短字串
+    tools_max_body_bytes: int = 256 * 1024
+    #: Hermes 設定裡各個 bot 工具的逾時（秒；config.yaml 的 mcp_servers 那兩個條目的 timeout 要設成一樣）。Hermes
+    #: 排隊等同一個條目的鎖也算在裡面；到了就當這次失敗、記成那個條目的一次錯
+    tools_hermes_timeouts: dict[str, float] = {"chat_search": 90.0, "read_images": 300.0}
+    #: bot 這邊每次最多跑幾秒：比 Hermes 的逾時短，跑不完回一句請模型就手上的資料回答，Hermes 不會記成錯
+    tools_call_caps: dict[str, float] = {"chat_search": 60.0, "read_images": 240.0}
+    #: 算還剩多少時間時多留的秒數（結果送回 Hermes 的路上）
+    tools_reply_margin_seconds: float = 10.0
 
     #: Hermes 預設 profile 的身分檔（compose 把 Hermes 的設定目錄掛在 bot 的 /hermes）。bot 在那個目錄只寫這一個檔：
     #: 那裡也有 Hermes 的設定、金鑰與記憶。空字串＝不寫

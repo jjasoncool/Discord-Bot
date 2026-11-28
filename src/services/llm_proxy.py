@@ -379,9 +379,11 @@ def tool_args_key(args: Any) -> str:
 
 @dataclass(frozen=True)
 class Claimed:
-    """正好一件工作記著這個工具呼叫：已經從那件的記錄拿掉一筆。"""
+    """正好一件工作記著這個工具呼叫：已經從那件的記錄拿掉一筆。`at` 是那筆記下的時刻（`RelayJobs.now()` 的鐘）：
+    Hermes 等工具的時間從它叫工具前就開始算，工具端點照它算還剩多少時間。"""
     job_id: str
     job: "RelayJob"
+    at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -454,8 +456,9 @@ class RelayJobs:
         if not holders:
             return NO_MATCH
         job_id, job = holders[0]
-        job.tickets.remove(next(ticket for ticket in job.tickets if ticket[0] == tool and ticket[1] == key))
-        return Claimed(job_id, job)
+        ticket = next(ticket for ticket in job.tickets if ticket[0] == tool and ticket[1] == key)
+        job.tickets.remove(ticket)
+        return Claimed(job_id, job, ticket[2])
 
 
 #: bot 共用的那一份

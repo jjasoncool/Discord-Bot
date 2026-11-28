@@ -747,7 +747,8 @@ class RelayToolClaimTests(unittest.TestCase):
 
     def test_claims(self):
         self.a.tickets = [("chat_search", '{"query":"卡池"}', 90.0), ("chat_search", '{"query":"卡池"}', 95.0)]
-        self.assertEqual("chat-a", self.claim().job_id)
+        claimed = self.claim()
+        self.assertEqual(("chat-a", 90.0), (claimed.job_id, claimed.at), "記下的時刻跟著交出去（工具端點照它算還剩多久）")
         self.assertEqual([95.0], [t[2] for t in self.a.tickets], "拿掉最舊的那筆")
         self.assertEqual("chat-a", self.claim().job_id, "同一件記了兩次就能認領兩次")
         self.assertIs(llm_proxy.NO_MATCH, self.claim(), "用完了")
