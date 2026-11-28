@@ -52,8 +52,8 @@
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；`failure_kind(result)`；
-  `last_outcomes()`（這個行程裡各種最近一輪）；`main_guild(bot)`；常數 `FEATURE_EVENING`、`FEATURE_MORNING`、`ALERT_KIND`、
-  `LOCAL_TRIGGERS`、`RESTART_NOTE`。
+  `last_outcomes()`（這個行程裡各種最近一輪）；`main_guild(bot)`；`job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
+  常數 `FEATURE_EVENING`、`FEATURE_MORNING`、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
 - 排程：`schedule_loop(bot, backup_ok=)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
   `next_window_start`。
 
@@ -1192,6 +1192,12 @@ _EARLIEST_SECONDS = 5.0
 _ROUND_LOCK = asyncio.Lock()
 
 
+def job_id_for(kind: str, run_id: Optional[int], batch: Optional[int] = None) -> str:
+    """夜間工作的編號（也是 Hermes 的 session id）：`job-` 開頭。用量帳靠這個開頭認出夜間工作叫的網搜備援（記在夜間工作區、
+    ref 是工作編號的那幾筆）：認不出來就算成白天的次數、也不從夜間今天能花的錢裡扣。"""
+    return f"job-{kind}-r{run_id}" + (f"-b{batch}" if batch is not None else "")
+
+
 @dataclass
 class RoundOutcome:
     """一輪的結果，記在記憶體給狀態面板讀（不用按重測就看得到上一輪失敗）：做完、失敗、沒跑（`skipped`，開關或總開關
@@ -1958,7 +1964,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
             _budget_alert(outcome)
             break
         batch_no += 1
-        job_id = f"nightly-r{outcome.run_id}-b{batch_no}"
+        job_id = job_id_for("nightly", outcome.run_id, batch_no)
         text = night_package(batch, now=deps.now(), quality=quality, settings=s, events=events)
         result, spent, usage = await run_job(deps, job_id=job_id, feature=FEATURE_EVENING, model=quality.model,
                                              budget=round(budget, 4), max_seconds=min(s.job_max_seconds, left_seconds - 30),
@@ -2248,7 +2254,7 @@ async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers
             return await _finish(deps, outcome, detail, candidates=len(items))
         events, event_ids = await _morning_events(deps, mode, now.date())
         text = morning_package(items, now=now, settings=s, events=events)
-        job_id = f"morning-r{run_id}"
+        job_id = job_id_for("morning", run_id)
         result, spent, usage = await run_job(
             deps, job_id=job_id, feature=FEATURE_MORNING, model=s.model, budget=round(budget, 4),
             max_seconds=max(60.0, min(s.job_max_seconds, (deadline - deps.now()).total_seconds() - 30)), text=text,

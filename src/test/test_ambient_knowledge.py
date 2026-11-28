@@ -1140,6 +1140,10 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
                          "工作說明是說明檔；工作包只在 input")
         self.assertEqual(("nightly", "knowledge_evening", spec.job_id), (spec.charge.workspace, spec.charge.feature,
                                                                          spec.charge.ref))
+        # 用量帳靠 job- 開頭認出夜間工作叫的網搜備援，才算進夜間的次數與錢；也要能當 Hermes 的 session id
+        self.assertEqual("job-nightly-r9-b1", spec.job_id)
+        from services.hermes_jobs import check_job_id
+        check_job_id(spec.job_id)
         self.assertEqual([(("何意味",), 20)], store.marked, "skip 的也算查過")
 
     async def test_candidates_whose_samples_all_drop_are_not_sent_or_marked(self):
@@ -1425,6 +1429,8 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("桌布分享", spec.input, "官網公告的網址照文章編號組")
         self.assertEqual(("nightly", "knowledge_morning"), (spec.charge.workspace, spec.charge.feature))
         self.assertEqual(spec.instructions, ak.MORNING_JOB_PATH.read_text(encoding="utf-8").strip())
+        self.assertEqual(("job-morning-r9", "job-morning-r9"), (spec.job_id, spec.charge.ref),
+                         "job- 開頭：用量帳照這個認出夜間工作的網搜備援")
 
     async def test_bad_events_are_dropped_and_member_names_leave_the_entities(self):
         good = {"date": "2026-11-26", "title": "新顯卡發表", "summary": "某公司發表了新的顯示卡。", "category": "tech",
@@ -1500,14 +1506,15 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def test_restart_recovery_interrupts_nightly_jobs_even_when_switched_off(self):
         self.mode = "off"
         jobs = _Jobs()
-        jobs.with_status = lambda status: [SimpleNamespace(job_id="nightly-r1-b1", kind="nightly", run_id="run-9", spent_usd=0),
+        jobs.with_status = lambda status: [SimpleNamespace(job_id="job-nightly-r1-b1", kind="nightly", run_id="run-9",
+                                                           spent_usd=0),
                                            SimpleNamespace(job_id="job-x", kind="research", run_id="run-8", spent_usd=0)]
         runner = _Runner()
         deps = ak.NightDeps(store=mock.MagicMock(), jobs=jobs, runner=runner, settings=self.settings, now=lambda: NOW)
         self.assertEqual(1, await ak.recover_jobs(deps))
-        self.assertEqual([("nightly-r1-b1", "run-9")], runner.cleaned, "交辦研究的不碰")
+        self.assertEqual([("job-nightly-r1-b1", "run-9")], runner.cleaned, "交辦研究的不碰")
         (job_id, expect, fields) = jobs.updates[0]
-        self.assertEqual(("nightly-r1-b1", "running", "interrupted", 0.42, None),
+        self.assertEqual(("job-nightly-r1-b1", "running", "interrupted", 0.42, None),
                          (job_id, expect, fields["status"], fields["spent_usd"], fields["topic"]))
 
     async def test_switched_off_ticks_do_not_touch_the_store(self):
