@@ -19,7 +19,7 @@
 - `set_thread_lock(thread, locked)`：一串鎖起來或解開（已經是那樣就不動），回有沒有改。
   `sync_owner_locks(client, store, member)`：一位擁有者加成的狀態變了（成員更新），這個伺服器裡他的串照現在的狀態鎖或解。
   `reconcile_locks(store, channel)`：啟動時補做 bot 沒在線時錯過的加成變化（乾爹頻道裡鎖著與開著的串）。
-- `LOCKED`、`NOT_BOOSTING`、`PAUSED`：鎖起來時貼的一行、鎖不起來時的回話、功能暫停時的回話；`NEW_THREAD_NAME`：新串的
+- `LOCKED`、`NOT_BOOSTING`、`PAUSED`：鎖起來時貼的一行、沒鎖成時的回話、功能暫停時的回話；`NEW_THREAD_NAME`：新串的
   名字（擁有者講第一句後改成那句的前 `title_chars` 個字）。
 
 規則：
@@ -27,7 +27,8 @@
 - 擁有者沒在加成了：他的串鎖起來（還看得到、不能講話，先鎖再貼一行小字 `LOCKED`），重新加成就解開。看到的時機：
   成員更新（`sync_owner_locks`，只看這個伺服器的加成）、他在串裡講話（封存的串講話會解封，那一則進來時鎖）、啟動時
   （`reconcile_locks`）。封存而沒鎖的串不先鎖：封存的串改不了，等他講話解封再鎖。解開封存的串要先解封才改得動，
-  改完照原樣封存回去（解開不代表要佔一個開著的位子）。鎖不起來（權限不夠）就回一句「加成後才能繼續」。
+  改完照原樣封存回去（解開不代表要佔一個開著的位子）。鎖不起來（權限不夠）、或已經鎖著他還講得了話（有管理討論串
+  的權限）就回一句「加成後才能繼續」。
 - 同一串一次只跑一個請求：跑的時候進來的不另外跑，跑完再看一次有沒有新的，有就再跑一輪（讀串時會一起帶到）。
 - 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉；
   沒開成這一輪結束也刪，比這一輪結束還晚送到的那則一送到就刪。
@@ -82,7 +83,7 @@ from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
 
-#: 鎖不起來時（權限不夠）的回話（串留著，加成後接著聊）
+#: 沒在加成、串卻沒鎖成時的回話：鎖不起來（權限不夠），或已經鎖著他還講得了話（有管理討論串的權限）
 NOT_BOOSTING = "加成後才能繼續。"
 #: 擁有者沒在加成了、串鎖起來時貼的一行（整則小字：讀串時當成 bot 的提示、不帶給模型）
 LOCKED = "-# 你現在沒有加成，這串先鎖起來（還看得到，不能講話）；重新加成後會自動解開。"
@@ -368,13 +369,15 @@ class ThreadChat:
             self._turns.pop(thread.thread_id, None)
 
     async def _lock(self, channel) -> None:
-        """擁有者在串裡講話，但已經沒在加成：鎖起來；鎖不起來就回一句。"""
+        """擁有者在串裡講話，但已經沒在加成：鎖起來（貼的那行就是說明）。鎖不起來、或已經鎖著他還講得了話（有管理討論串
+        的權限）就回一句，不然他講什麼都沒有回應。"""
         try:
             if await set_thread_lock(channel, True):
                 logger.info("乾爹串：擁有者沒在加成了，鎖起來 thread=%s", channel.id)
+                return
         except discord.HTTPException as exc:
             logger.warning("乾爹串：鎖不起來 thread=%s：%s", channel.id, exc)
-            await channel.send(NOT_BOOSTING)
+        await channel.send(NOT_BOOSTING)
 
     async def _answer(self, channel, thread: SponsorThread, owner) -> None:
         guild = channel.guild

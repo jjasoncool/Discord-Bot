@@ -9,7 +9,7 @@
   - 乾爹可選的模型都在 Claude 清單上、第一個是 Sonnet；閒置封存時間是 Discord 收的值
   - 讀串：只留擁有者的一般訊息與 bot 的回答（提示、別人的話、系統訊息不留；回答最後的小字去掉）；最後一則回答之後
     擁有者講的那幾則是這一輪的問題
-  - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成就鎖起來（貼一行小字，鎖不起來才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
+  - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
     叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；送出換字形、附小字
     （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
@@ -404,13 +404,15 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.engine.calls)
 
     async def test_an_owner_who_stopped_boosting_gets_the_thread_locked_once(self):
-        """沒在加成了：鎖起來（還看得到、不能講話）並貼一行小字，不叫模型；已經鎖著就什麼都不做。"""
+        """沒在加成了：鎖起來（還看得到、不能講話）並貼一行小字，不叫模型；已經鎖著他還講得了話（有管理討論串的權限）
+        就回一句，不重鎖、不重貼。"""
         self.sponsor = False
         channel = self.channel(_msg(OWNER_M, "還能聊嗎", 5))
         await self.say("還能聊嗎", channel=channel)
         self.assertEqual(([{"locked": True}], [tc.LOCKED]), (channel.edits, channel.sent), "先鎖再貼")
         await self.say("還能聊嗎", channel=channel)
-        self.assertEqual(1, len(channel.edits), "已經鎖著：不重鎖、不重貼")
+        self.assertEqual(1, len(channel.edits), "已經鎖著：不重鎖")
+        self.assertEqual([tc.LOCKED, tc.NOT_BOOSTING], channel.sent, "不重貼那行，但回一句：不然他講什麼都沒有回應")
         self.assertEqual([], self.engine.calls)
         self.assertTrue(tc.LOCKED.startswith("-# "), "整則小字：讀串時不帶給模型")
         stuck = self.channel(_msg(OWNER_M, "嗨", 5))
