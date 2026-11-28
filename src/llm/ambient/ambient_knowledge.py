@@ -2357,29 +2357,20 @@ def next_window_start(now: datetime, settings) -> datetime:
 async def recover_jobs(deps: NightDeps) -> int:
     """bot 啟動時：上次跑到一半的夜間工作（Hermes 工作表裡還標著跑中的）改成中斷、花費照用量帳記上，收掉 Hermes 那邊
     （叫停、刪 session，題目不留在那邊）。不看開關：交辦研究啟動時本來就每次讀這張表，這裡只收夜間的。回收了幾件。"""
-    from services.hermes_jobs import HermesStoreError
+    from services.hermes_jobs import HermesStoreError, interrupt_running
+
+    async def spent(job) -> float:
+        usage = await _job_usage(job.job_id)
+        return usage.usd if usage else job.spent_usd
 
     try:
-        running = await asyncio.to_thread(deps.jobs.with_status, "running")
+        interrupted = await interrupt_running(deps.jobs, deps.runner, kind="nightly", spent=spent, now=deps.now())
     except HermesStoreError as exc:
         logger.warning("夜間資料庫：啟動時讀不到 Hermes 工作表：%s", exc)
         return 0
-    done = 0
-    for job in running:
-        if job.kind != "nightly":
-            continue
-        try:
-            usage = await _job_usage(job.job_id)
-            await asyncio.to_thread(deps.jobs.update, job.job_id, expect="running", status="interrupted", topic=None,
-                                    spent_usd=usage.usd if usage else job.spent_usd, result="interrupted",
-                                    finished_at=deps.now())
-            await deps.runner.cleanup(job.job_id, run_id=job.run_id)
-        except Exception:  # 邊界：一件收不掉不影響其他件與排程啟動
-            logger.exception("夜間資料庫：重啟時 %s 收不掉", job.job_id)
-            continue
-        done += 1
-        logger.info("夜間資料庫：工作 %s 因為重啟中斷", job.job_id)
-    return done
+    for job, usd in interrupted:
+        logger.info("夜間資料庫：工作 %s 因為重啟中斷 usd=%.4f", job.job_id, usd)
+    return len(interrupted)
 
 
 async def _due(deps: NightDeps, kind: str, window_start: datetime) -> bool:

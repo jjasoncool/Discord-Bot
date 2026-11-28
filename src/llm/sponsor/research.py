@@ -52,7 +52,8 @@ from llm.prompt.prompt_builder import today_label
 from llm.retrievers.web import source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError
 from services.claude_usage import SPONSOR, Charge, LedgerError, get_ledger, notice_line, personal_notices
-from services.hermes_jobs import HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec
+from services.hermes_jobs import (HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec, interrupt_running,
+                                  unspent_promises)
 from sys_settings import switches
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.sponsor_settings import SponsorSettings
@@ -171,18 +172,8 @@ class Research:
     async def _reservations(self, *, exclude: Optional[str] = None) -> dict[Optional[str], float]:
         """每位乾爹的預留（還沒過期的報價、排著的算整個預算；跑著的算預算減掉用量帳上已花的）。"""
         fresh = self.now() - timedelta(minutes=self.settings.research_quote_minutes)
-        pending: list[HermesJob] = []
-        for status in ("quoted", "queued", "running"):
-            pending += await asyncio.to_thread(self.jobs.with_status, status)
-        pending = [job for job in pending if job.kind == "research" and job.job_id != exclude
-                   and not (job.status == "quoted" and job.created_at < fresh)]
-        running = [job.job_id for job in pending if job.status == "running"]
-        spent = await self.ledger.aspent_by_refs(running) if running else {}
-        reserved: dict[Optional[str], float] = {}
-        for job in pending:
-            left = job.budget_usd - spent.get(job.job_id, 0.0) if job.status == "running" else job.budget_usd
-            reserved[job.user_id] = reserved.get(job.user_id, 0.0) + max(0.0, left)
-        return reserved
+        return await unspent_promises(self.jobs, self.ledger, kinds=("research",), quoted_after=fresh,
+                                      exclude=exclude)
 
     async def _available(self, user_id: str, *, exclude: Optional[str] = None) -> float:
         today = await self.ledger.abudget_today()
@@ -416,21 +407,12 @@ class Research:
     # ── 重啟 ──
     async def recover(self) -> None:
         try:
-            running = await asyncio.to_thread(self.jobs.with_status, "running")
+            interrupted = await interrupt_running(self.jobs, self.runner, kind="research", now=self.now(),
+                                                  spent=lambda job: self._ledger_spent(job.job_id, job.spent_usd))
         except HermesStoreError as exc:
             logger.warning("交辦研究：啟動時讀不到工作表：%s", exc)
-            running = []
-        for job in running:
-            if job.kind != "research":
-                continue
-            try:
-                spent = await self._ledger_spent(job.job_id, job.spent_usd)
-                await asyncio.to_thread(self.jobs.update, job.job_id, expect="running", status="interrupted", topic=None,
-                                        spent_usd=spent, result="interrupted", finished_at=self.now())
-                await self.runner.cleanup(job.job_id, run_id=job.run_id)
-            except Exception:  # 邊界：一件收不掉不影響其他件與工作者啟動
-                logger.exception("交辦研究：重啟時 %s 收不掉", job.job_id)
-                continue
+            interrupted = []
+        for job, spent in interrupted:
             logger.info("交辦研究 %s 因為重啟中斷 usd=%.4f", job.job_id, spent)
             await self._post(job, f"研究中斷（bot 重新啟動），已花 ${spent:.2f}。")
         await self._expire_quotes()

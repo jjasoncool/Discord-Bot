@@ -32,11 +32,16 @@
 - `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `cloud_llm.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
   run id）：`add`、`get`、`update(job_id, expect=, **欄位)`（給了 `expect` 就只在狀態是其中之一時才改，回有沒有改到：
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
+  `with_statuses(statuses)`（幾種狀態一句查完）、
   `queued_before(job_id)`、`ids_since(kind, since)`（這段時間開過的工作編號，照它讀用量帳）、`expire_quotes(before, now)`（過期沒確認的報價取消、清題目）、`cancel_for_thread(thread_id, now)`
   （串刪掉時：還沒開始的取消、清題目，回還在跑的）；同步的，呼叫端丟執行緒。`HermesJob`：一列。`HermesStoreError`：資料庫錯誤。
 - `soul_text()`：Hermes 預設 profile 的身分檔內容；`write_soul(path)`：內容有變才寫，回有沒有寫。
 - `affinity_keys(job_id, profile=)`：Hermes 打轉送時 `session_affinity_header` 會帶的兩種值。
 - `check_job_id(job_id)`：工作編號能不能當 Hermes 的 session id（不行丟 ValueError）。
+- `unspent_promises(store, ledger, kinds=, quoted_after=, exclude=)`：答應給這幾種工作、還沒花掉的錢（照乾爹分）；交辦研究算
+  能接多少、夜間算今晚能花多少都扣它，兩邊從同一個這期總額拿錢。
+- `interrupt_running(store, runner, kind=, spent=, now=)`：bot 啟動時把上次跑到一半的這一種工作標中斷、記花費、收掉 Hermes
+  那邊；交辦研究與夜間的重啟收尾都用它。
 
 規則：
 - session id 用工作編號：Hermes 主回合打轉送時那個標頭帶的是 `"gwk_" + sha256("api_server|agent:<profile>:api_server:dm:<session id>|")`
@@ -82,7 +87,7 @@ import time
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Optional, Union
+from typing import Any, Awaitable, Callable, Iterable, Optional, Union
 
 import aiohttp
 
@@ -664,6 +669,7 @@ CREATE INDEX IF NOT EXISTS hermes_jobs_status_idx ON {_TABLE} (status, created_a
 _SQL_ADD = (f"INSERT INTO {_TABLE} ({', '.join(_COLUMNS)}) VALUES ({', '.join(['%s'] * len(_COLUMNS))})")
 _SQL_GET = f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE} WHERE job_id = %s"
 _SQL_WITH_STATUS = f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE} WHERE status = %s ORDER BY created_at, job_id"
+_SQL_WITH_STATUSES = f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE} WHERE status = ANY(%s) ORDER BY created_at, job_id"
 #: 下一件要跑的：交辦研究排在夜間前面，同種的先來先跑
 _SQL_NEXT = (f"SELECT {', '.join(_COLUMNS)} FROM {_TABLE} WHERE status = 'queued'"
              " ORDER BY (kind <> 'research'), created_at, job_id LIMIT 1")
@@ -788,6 +794,14 @@ class HermesJobStore(PgStore):
             return [self._row(row) for row in cur.fetchall()]
 
     @_store_errors
+    def with_statuses(self, statuses: Iterable[str]) -> list[HermesJob]:
+        """這幾種狀態的工作，一句查完（同一份快照）：分幾次查的話，中間有一件往前換了狀態，會兩份清單各出現一次。"""
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_WITH_STATUSES, (list(statuses),))
+            return [self._row(row) for row in cur.fetchall()]
+
+    @_store_errors
     def ids_since(self, kind: str, since: datetime) -> list[str]:
         """這段時間開過的這一種工作的編號（不管狀態）：照工作編號讀用量帳就是這段時間花了多少（預扣中、重啟中斷的也算）。"""
         self._ensure_tables()
@@ -803,3 +817,46 @@ class HermesJobStore(PgStore):
             cur.execute(_SQL_BEFORE, (job_id,))
             return int(cur.fetchone()[0])
 
+
+async def unspent_promises(store: HermesJobStore, ledger: Any, *, kinds: Iterable[str],
+                           quoted_after: Optional[datetime] = None, exclude: Optional[str] = None
+                           ) -> dict[Optional[str], float]:
+    """答應給 Hermes 工作、還沒花掉的錢，照乾爹分（夜間工作的鍵是 None）：報價（`quoted_after` 之後開的才算，沒給就不算）與
+    排著的算整個預算，跑著的算預算減掉用量帳上那件已花的（照那件的工作區讀，預扣中的也算在已花裡）。交辦研究與夜間從同一個
+    這期總額拿錢，算還剩多少時兩邊都要扣掉對方答應出去的。讀不到工作表丟 `HermesStoreError`、讀不到帳丟用量帳的 `LedgerError`。"""
+    kinds = frozenset(kinds)
+    jobs = await asyncio.to_thread(store.with_statuses, ("quoted", "queued", "running"))
+    jobs = [job for job in jobs if job.kind in kinds and job.job_id != exclude
+            and not (job.status == "quoted" and (quoted_after is None or job.created_at < quoted_after))]
+    running = [job for job in jobs if job.status == "running"]
+    spent: dict[str, float] = {}
+    for workspace in sorted({job.workspace for job in running}):
+        refs = [job.job_id for job in running if job.workspace == workspace]
+        spent.update({ref: usage.usd for ref, usage in (await ledger.ausage_by_refs(refs, workspace=workspace)).items()})
+    promised: dict[Optional[str], float] = {}
+    for job in jobs:
+        left = job.budget_usd - spent.get(job.job_id, 0.0) if job.status == "running" else job.budget_usd
+        promised[job.user_id] = promised.get(job.user_id, 0.0) + max(0.0, left)
+    return promised
+
+
+async def interrupt_running(store: HermesJobStore, runner: Any, *, kind: str,
+                            spent: Callable[[HermesJob], Awaitable[float]], now: datetime) -> list[tuple[HermesJob, float]]:
+    """bot 啟動時收掉上次跑到一半的這一種工作：工作表還標著跑中的改成中斷（比對還是跑中才改）、花費記成 `spent(job)`
+    （呼叫端照用量帳讀，讀不到用工作表上記的）、題目清掉，再請 Hermes 那邊叫停、刪 session（`runner.cleanup`）。
+    一件收不掉只記一筆，不影響其他件。回收掉的那幾件與各自的花費（貼回串、記 log 由呼叫端做）；讀不到工作表丟
+    `HermesStoreError`。"""
+    done: list[tuple[HermesJob, float]] = []
+    for job in await asyncio.to_thread(store.with_status, "running"):
+        if job.kind != kind:
+            continue
+        try:
+            usd = await spent(job)
+            await asyncio.to_thread(store.update, job.job_id, expect="running", status="interrupted", topic=None,
+                                    spent_usd=usd, result="interrupted", finished_at=now)
+            await runner.cleanup(job.job_id, run_id=job.run_id)
+        except Exception:  # 邊界：一件收不掉不影響其他件，也不擋工作者與排程啟動
+            logger.exception("Hermes 工作：重啟時 %s 收不掉", job.job_id)
+            continue
+        done.append((job, usd))
+    return done

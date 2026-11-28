@@ -1005,6 +1005,9 @@ class FakeJobs:
     def with_status(self, status):
         return sorted((j for j in self.rows.values() if j.status == status), key=lambda j: (j.created_at, j.job_id))
 
+    def with_statuses(self, statuses):
+        return sorted((j for j in self.rows.values() if j.status in statuses), key=lambda j: (j.created_at, j.job_id))
+
     def queued_before(self, job_id):
         me = self.rows[job_id]
         return sum(1 for j in self.rows.values() if j.status == "queued" and j.job_id != job_id
@@ -1059,6 +1062,10 @@ class _ResearchLedger:
 
     async def aspent_by_refs(self, refs):
         return {r: self.refs[r] for r in refs if r in self.refs}
+
+    async def ausage_by_refs(self, refs, *, workspace="sponsor"):
+        self.workspaces = getattr(self, "workspaces", []) + [workspace]
+        return {r: SimpleNamespace(usd=self.refs[r]) for r in refs if r in self.refs}
 
 
 def _research_job(job_id, *, user=str(OTHER), status="queued", budget=2.0, created=NOW, thread=777):
@@ -1156,6 +1163,19 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("前面還有 1 件", quote.text)
         self.ledger.used, self.ledger.pool = 5.0, 97.0           # 自己還剩 3（扣掉自己的報價 2），總池剩 3、兩件預留共 4
         self.assertIn("不夠交辦研究", await self.research.order(OWNER, THREAD, "題目二"), "總池也要扣掉所有人的預留")
+
+    async def test_promised_money_is_read_in_one_query(self):
+        # 分三次讀（報價、排著、跑著）時，中間有一件往前換了狀態會兩份清單各出現一次、預算算兩次
+        self.jobs.add(_research_job("job-other"))
+        one_status = self.jobs.with_status
+
+        def with_status(status):
+            if status != "queued":           # 「前面還有幾件」只讀排著的；讀報價、跑著的是分次讀預留
+                raise AssertionError("預留分幾次讀會重複算")
+            return one_status(status)
+        self.jobs.with_status = with_status
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        self.assertIn("前面還有 1 件", quote.text)
 
     async def test_confirming_is_for_the_orderer_once_and_before_it_expires(self):
         quote = await self.research.order(OWNER, THREAD, "題目")
