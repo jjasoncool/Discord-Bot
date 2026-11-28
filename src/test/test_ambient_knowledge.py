@@ -25,7 +25,7 @@
     類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
   - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上；
     網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
-    連結照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
+    連結（換個寫法的同一頁也算）照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
     名字、照抄群友訊息、別名撞到別的詞
   - 升級規則：公開名詞要兩個不同網站（照網域數，子網域、手機版算同一個）的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
   - 晚上那輪：開關關著、清單沒設完全不碰資料庫；總開關是群主關的不寫紀錄；金鑰不齊記一輪失敗並私訊；送出前每則重讀原文
@@ -885,8 +885,11 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual("抓不到（gone：HTTP 404）", check("https://b.example/2", "何意味是網路用語").note)
         self.assertEqual("頁面裡沒有這個詞", check("https://www.c.example/3", "跟這個詞無關的頁面").note)
         self.assertEqual("c.example", check("https://www.c.example/3", "x").site)
-        mine = check("https://a.example/1", "何意味是網路用語，意思是", members=[ak.normalize_url("https://A.example/1/")])
+        mine = check("https://a.example/1", "何意味是網路用語，意思是", members=[ak.url_key("https://A.example/1/")])
         self.assertTrue(mine.ok and mine.member_link, "群友自己貼的照樣核對、標出來")
+        shared = check("https://a.example/1", "何意味是網路用語，意思是",
+                       members=ak.message_urls("看這個 http://www.a.example/1?utm_source=line 。"))
+        self.assertTrue(shared.member_link, "群友貼的是 http、帶追蹤參數的寫法也算同一頁")
 
     def test_time_mismatch_edges(self):
         old, recent = TODAY.replace(year=TODAY.year - 3), TODAY.replace(month=1)

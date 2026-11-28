@@ -47,7 +47,7 @@
   `parse_morning_events(text, sources, events)` → `Parsed`（壞的那一項丟掉、其他照收）；`LOCAL_DRAFT_FORMAT`（本地模型的輸出
   格式）；三份工作說明 `NIGHT_JOB_PATH`、`MORNING_JOB_PATH`、`LOCAL_DRAFT_PATH`。
 - 程式驗證：`check_messages`、`check_web`（佐證一則一則的 `Check`）、`fetch_page` → `Page`（跟讀網頁工具同一份 `read_page`；`page_from_web` 是丟執行緒的那段）、`quote_found`、
-  `time_mismatch`、`text_problems`、`content_problems`、`promotable`；`normalize_url`、`site_of`、`message_urls`。
+  `time_mismatch`、`text_problems`、`content_problems`、`promotable`；`site_of`、`message_urls`（同一頁照 `url_key` 認）。
 - 早晚兩輪與本地補寫：`run_evening(bot, deps=, deadline=)`、`run_morning(bot, deps=, deadline=, search=, crawlers=)`、
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
@@ -125,6 +125,7 @@ from llm.persona.member_names import (
     exported_name_parts, member_names_from_guild, name_parts, names_member, query_names_member,
 )
 from llm.prompt.answer_line import json_value
+from llm.retrievers.web.searxng import url_key
 from llm.retrievers.web.tools import ANSWER_KINDS, WEB_SEARCH_TOOL
 from llm.storage.knowledge_store import (
     Candidate, CandidateSample, Draft, DueSense, Event, Evidence, KnowledgeStore, KnowledgeStoreError, Published, Sense,
@@ -927,17 +928,6 @@ def _has_needle(text: str, needles: Iterable[str]) -> bool:
     return any(n and _found(lowered, n.lower(), strict=n.isascii()) for n in needles)
 
 
-def normalize_url(url: str) -> str:
-    """比對網址用：小寫的主機、去掉 www.、去掉 #後面與結尾的斜線（群友貼的、Hermes 查到的才對得上）。"""
-    try:
-        parts = urlsplit((url or "").strip())
-    except ValueError:
-        return (url or "").strip()
-    host = (parts.hostname or "").lower().removeprefix("www.")
-    path = parts.path.rstrip("/")
-    return f"{parts.scheme.lower()}://{host}{path}" + (f"?{parts.query}" if parts.query else "")
-
-
 #: 地區的兩段式網域字尾：網站要從字尾再往前多算一段（gamer.com.tw，不是 com.tw）。只列查得到中文、日文、韓文資料的地區
 #: 與常見的幾個；沒列到的照最後兩段算（寧可把兩個網站算成一個，也不讓同一個網站算成兩個）
 _TWO_PART_SUFFIXES = frozenset({
@@ -971,7 +961,9 @@ def site_of(url: str) -> str:
 
 
 def message_urls(text: str) -> set[str]:
-    return {normalize_url(m.group(0).rstrip(".,;:!?")) for m in _URL_IN_TEXT.finditer(text or "")}
+    """訊息裡貼的網址，照「是不是同一頁」的鍵（`url_key`：http／https、www.、結尾斜線、追蹤參數、百分比編碼不同的算同一頁），
+    群友貼的跟 Hermes 引的、轉址後的才對得上。"""
+    return {url_key(m.group(0).rstrip(".,;:!?")) for m in _URL_IN_TEXT.finditer(text or "")}
 
 
 @dataclass
@@ -1088,8 +1080,8 @@ def check_web(item: NightItem, *, needles: Iterable[str], pages: dict[str, Page]
     for ev in item.web_evidence:
         page = pages.get(ev.url) or Page("", "沒抓")
         base = dict(quote=ev.quote, url=ev.url, site=site_of(page.final_url or ev.url), page_date=ev.page_date,
-                    member_link=normalize_url(ev.url) in member_urls
-                    or (bool(page.final_url) and normalize_url(page.final_url) in member_urls))
+                    member_link=url_key(ev.url) in member_urls
+                    or (bool(page.final_url) and url_key(page.final_url) in member_urls))
         if not page.text:
             checks.append(Check(False, page.note or "抓不到", **base))
         elif not any(_squash(n) in page.text for n in needles):     # 頁面已經去掉空白，不看字界
@@ -2175,7 +2167,7 @@ async def collect_news(bot, *, settings, search=None, crawlers=None) -> tuple[li
         counts[name] = kept
     unique: dict[str, NewsItem] = {}
     for item in found:
-        unique.setdefault(normalize_url(item.url), item)
+        unique.setdefault(url_key(item.url), item)
     items = list(unique.values())
     for n, item in enumerate(items, start=1):
         item.ref = f"s{n}"
