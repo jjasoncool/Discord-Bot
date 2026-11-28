@@ -76,7 +76,7 @@ from utils import hot_files, owner_alerts
 from utils.chinese_text import model_text
 from utils.discord_content import send_model_text
 from utils.dm_notifier import send_dm
-from utils.discord_members import home_guild, is_sponsor, require_access, visible_channel_ids
+from utils.discord_members import home_guild, is_sponsor, no_home_guild_reason, require_access, visible_channel_ids
 from utils.utils import safe_send_interaction_message
 from utils.safe_fetch import public_only_session
 from utils.background_tasks import supervise
@@ -1608,7 +1608,7 @@ class PersonalityCommands(commands.Cog):
         （主控台寫在畫面上、指令回訊息）。權限由呼叫端檢查；私訊裡用 bot 唯一的伺服器（主控台從私訊叫）。"""
         guild = home_guild(interaction)
         if guild is None:
-            return "bot 不只在一個伺服器裡，請到伺服器裡用指令。"
+            return no_home_guild_reason(interaction.client)
 
         from llm.persona.agent import agent as persona_agent
         from llm.persona.agent import tools as persona_tools

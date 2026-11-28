@@ -340,6 +340,33 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run_once.await_count, 1, "有一輪在跑就不再跑")
 
 
+class NoHomeGuildTests(unittest.IsolatedAsyncioTestCase):
+    """私訊裡找不到服務的伺服器時那句照 no_home_guild_reason：剛連上、資料還沒到是請稍等，不是「不只一個伺服器」。"""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.shell = SimpleNamespace(id=1, owner_id=None, unavailable=True)
+        self.two = [SimpleNamespace(id=1, owner_id=OWNER), SimpleNamespace(id=2, owner_id=OWNER)]
+
+    async def test_running_the_maintenance_from_dms(self):
+        from utils.discord_members import GUILD_LOADING, NO_HOME_GUILD
+        for guilds, expected in (([self.shell], GUILD_LOADING), (self.two, NO_HOME_GUILD)):
+            confirm = make_interaction(guilds=guilds)
+            with mock.patch("llm.persona.daily_maintenance.run_once", mock.AsyncMock()) as run_once:
+                await admin_status.StatusButton("go", True, label="確定跑").callback(confirm)
+            self.assertEqual(expected, confirm.response.send_message.await_args.kwargs["content"])
+            run_once.assert_not_awaited()
+
+    async def test_starting_a_persona_test_from_dms(self):
+        from commands.llm_commands import PersonalityCommands
+        from utils.discord_members import GUILD_LOADING, NO_HOME_GUILD
+        for guilds, expected in (([self.shell], GUILD_LOADING), (self.two, NO_HOME_GUILD)):
+            reply = await PersonalityCommands.start_persona_test(None, make_interaction(guilds=guilds), SimpleNamespace(id=7))
+            self.assertEqual(expected, reply)
+
+
 class FakeConfig:
     def __init__(self, data):
         self.data = data

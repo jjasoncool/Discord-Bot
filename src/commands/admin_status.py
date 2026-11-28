@@ -67,7 +67,7 @@ from sys_settings.paths import LOGS_DIR
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
 from utils.background_tasks import spawn
-from utils.discord_members import bot_owner_id, home_guild, require_access, served_guilds
+from utils.discord_members import bot_owner_id, home_guild, no_home_guild_reason, require_access, served_guilds
 from utils.owner_alerts import RetestResult, Status
 from utils.discord_content import edit_screen, guarded_screen
 from utils.utils import ChannelConfig, safe_send_interaction_message
@@ -1091,7 +1091,7 @@ class StatusButton(discord.ui.DynamicItem[discord.ui.Button], template=STATUS_TE
             elif action == "go":
                 guild = home_guild(interaction)
                 if guild is None:
-                    await safe_send_interaction_message(interaction, "bot 不只在一個伺服器裡，請到伺服器裡操作。", ephemeral=True)
+                    await safe_send_interaction_message(interaction, no_home_guild_reason(interaction.client), ephemeral=True)
                     return
                 await run_maintenance(interaction, guild, expanded=expanded)
 
