@@ -1118,7 +1118,8 @@ class WebSearchRelayTests(RelayTestBase):
 
     async def test_a_hermes_search_is_matched_to_the_job_whose_claude_reply_asked_for_it(self):
         """Hermes 叫 search-mcp 的網路搜尋：轉送端點先從那件的 Claude 回應記下，search-mcp 帶原始參數來，照它認領。"""
-        other = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "sponsor_chat", user_id="8", ref="chat-x"),
+        # 對話工作的 ref 是那一串，跟工作編號不同
+        other = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "sponsor_chat", user_id="8", ref="4242"),
                                    CLAUDE_MODEL, 1.0, 16000)
         self.jobs.register(JOB, self.job)
         self.jobs.register("chat-x", other)
@@ -1128,7 +1129,8 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual(200, (await self.search(headers=args)).status)
         await self.settled()
         charge = self.ledger.reserved[0].charge
-        self.assertEqual(("sponsor", "8", "chat-x"), (charge.workspace, charge.user_id, charge.ref), "kind 沒寫就是 general")
+        self.assertEqual(("sponsor", "8", "4242"), (charge.workspace, charge.user_id, charge.ref),
+                         "kind 沒寫就是 general；記在那件的 ref（那一串）底下，過往對話照串讀花費才算得到")
         self.assertEqual([], other.tickets, "認領過的拿掉")
         self.assertGreater(other.spent_usd, 0)
         self.assertEqual(0, self.job.spent_usd)

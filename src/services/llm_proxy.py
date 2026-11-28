@@ -1024,7 +1024,8 @@ class WebSearchRelay(ClaudeRelay):
       用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
     - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`claude_web_fallback`）就記那張牌；沒帶時
       （Hermes 叫的）照 search-mcp 帶的原始參數（`WEB_SEARCH_ARGS_HEADER`）認領轉送端點從那件的 Claude 回應記下的那筆
-      （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源）。
+      （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源），
+      帳記在那件的 ref 底下（對話是那一串或那一題）。
       不只一件記著一樣的就拒絕；帶了參數卻認不到（本機直接用 search-mcp 的）記夜間工作區。號碼牌不對（偽造、已經收回）
       回 403，不扣任何人的額度。"""
 
@@ -1066,7 +1067,10 @@ class WebSearchRelay(ClaudeRelay):
             if job.spent_usd >= job.budget_usd:
                 logger.info("Claude 網搜轉送：工作 %s 的預算用完了，不查", job_id)
                 return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")
-            return job_id, job, Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id, ref=job_id)
+            # 記在那件工作自己的 ref 底下：對話工作的 ref 是那一串（或那一題），編號是 chat-<uuid>，記成編號的話
+            # 過往對話照串讀花費時會漏掉這筆；交辦研究的 ref 就是工作編號
+            return job_id, job, Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id,
+                                       ref=job.charge.ref or job_id)
         charge = Charge(NIGHTLY, "web_fallback", ref="hermes")
         return "web-hermes", RelayJob(charge, CLAUDE_WEB_MODEL, math.inf, CLAUDE_WEB_MAX_TOKENS), charge
 
