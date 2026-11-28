@@ -4,7 +4,7 @@
   - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有一個給 Hermes 的網路搜尋
     （`internet_search`，/askai 讀清單時濾掉）
   - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
-    bot 還沒匯出名字片段時也當成有問題
+    bot 還沒匯出名字片段時也當成有問題；說明裡要求 query 只放 2～3 個詞（Hermes 讀不到 /askai 的規則檔）
   - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（密鑰是通知的共用密鑰、網址沒設就不用）；bot 回 402 的那句
     交給模型、其他錯誤照 SearXNG 原本的錯誤；bot 帶號碼牌來（MCP `_meta`）時不查 SearXNG、號碼牌放進轉送的標頭、
     結果原樣交回 bot
@@ -88,6 +88,11 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(mcp_server, "AskAIWebSettings", lambda: settings):
             result = await mcp_server.server.call_tool(INTERNET_SEARCH_TOOL, {"query": query, "kind": kind})
         return result.structured_content, searched
+
+    async def test_internet_search_asks_for_two_or_three_keywords(self):
+        # Hermes 讀不到 /askai 的網路搜尋規則，寫查詢字的規則只能放在工具說明裡
+        tools = {t.name: t for t in await mcp_server.server.list_tools()}
+        self.assertIn("2～3 個詞", tools[INTERNET_SEARCH_TOOL].description)
 
     async def test_internet_search_goes_through_the_shared_web_tool(self):
         payload, searched = await self._internet("鳴潮 演唱會 新聞", parts=["小乙"], kind="news")

@@ -213,7 +213,7 @@ def _web_ticket(ctx: Optional[Context]) -> str:
 
 @server.tool(name=INTERNET_SEARCH_TOOL, description=(
     "搜尋網路（SearXNG 轉 Yahoo、DuckDuckGo 等），查新聞、名詞、梗、遊戲以外的資料用；鳴潮的公告與攻略先用 search。"
-    "query 寫關鍵字；kind 是題目類型：general（一般，預設）、news（新聞，照日期新到舊）、weather（天氣，只寫英文地名）、"
+    "query 只放最關鍵的 2～3 個詞、用空白分隔，不寫整句、不加「最新」「介紹」這類字（詞越多越常查不到）；kind 是題目類型：general（一般，預設）、news（新聞，照日期新到舊）、weather（天氣，只寫英文地名）、"
     "currency（匯率，寫成「1 USD to TWD」）。結果是標題、網址、摘要與日期；直接答案（匯率、天氣）在 answers。"
     "不要查群友的名字或帳號：含群友名字的查詢字會被記下或擋掉。"
 ))

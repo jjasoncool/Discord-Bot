@@ -4,6 +4,7 @@
   - 宣告一個 web_search 工具，query 必填、kind（題目類型）選填；使用規則讀 `askai_web_rules.txt`（正式環境的預設路徑讀得到，
     只在有這個工具時才給模型）
   - 說明與規則不把《鳴潮》寫死排除：情報工具不在時（開關關著、search-mcp 連不上）只剩這個工具，遊戲問題也要能查
+  - 規則要模型的 query 只放最關鍵的 2～3 個詞、不寫整句（詞越多引擎越常查不到）
   - 題目類型由模型選，不用關鍵字分類（關鍵字過濾分不準）：一般搜尋不限時間；新聞也不限時間（結果照日期新到舊排，排法在 search）；
     天氣、匯率指定專用引擎（天氣用英文語系）；查詢字沒有中文時用英文語系；沒給 kind 就是一般；不認得的 kind 回錯誤
   - 天氣、匯率的查詢字先整理成引擎認得的樣子（天氣只留英文地名、匯率整理成「1000 USD to TWD」）
@@ -194,6 +195,13 @@ class WebSearchToolsTests(unittest.TestCase):
             rules = f.read()
         self.assertNotIn("《鳴潮》以外", rules)
         self.assertIn("沒有 search 可以用時", rules)
+
+    def test_rules_ask_for_two_or_three_keywords(self):
+        # 模型常把整句問句或「最新 介紹」這類字塞進 query，引擎只對到一部分、或整個查不到
+        with open(RULES_FILE, encoding="utf-8") as f:
+            rules = f.read()
+        self.assertIn("2～3 個詞", rules)
+        self.assertIn("不寫整句問句", rules)
 
     def route(self, search):
         return tuple(search[key] for key in ("categories", "time_range", "language", "engines"))
