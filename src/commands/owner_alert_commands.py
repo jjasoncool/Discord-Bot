@@ -57,7 +57,9 @@ from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts, runtime_file
 from utils.background_tasks import periodic, spawn, supervise
-from utils.discord_members import bot_owner_id, guild_allowed, require_access, resolve_user, served_guilds
+from utils.discord_members import (
+    GUILD_LOADING, bot_owner_id, guild_allowed, guild_loading, require_access, resolve_user, served_guilds,
+)
 from utils.discord_content import edit_screen
 from utils.dm_notifier import send_dm
 from utils.owner_alerts import Alert, RetestResult, Status
@@ -319,16 +321,28 @@ class OwnerAlertCommands(commands.Cog):
 
     # ---------- 別人的伺服器 ----------
 
+    async def _remind_foreign(self, guild: discord.Guild, records: Optional[dict] = None) -> None:
+        """別人的伺服器、群主還沒按「留著」的，每個行程私訊一次；資料還沒到的空殼先跳過。"""
+        if guild_allowed(guild) or guild_loading(guild) or guild.id in self._guild_notified:
+            return
+        if records is None:
+            records = await asyncio.to_thread(_guild_records)
+        if (records.get(str(guild.id)) or {}).get("state") == GUILD_KEPT:
+            return
+        await self.notify_foreign_guild(guild)
+
     @commands.Cog.listener()
     async def on_ready(self):
-        """開機（與重連）時：bot 在別人的伺服器、群主還沒按「留著」的，每個行程私訊一次。"""
+        """開機（與重連）時：bot 在別人的伺服器、群主還沒按「留著」的，每個行程私訊一次。剛連上、資料還沒到的伺服器是空殼
+        （主伺服器在 READY 時暫時不可用也是），先跳過，資料到了 `on_guild_available` 再判斷。"""
         records = await asyncio.to_thread(_guild_records)
         for guild in list(self.bot.guilds):
-            if guild_allowed(guild) or guild.id in self._guild_notified:
-                continue
-            if (records.get(str(guild.id)) or {}).get("state") == GUILD_KEPT:
-                continue
-            await self.notify_foreign_guild(guild)
+            await self._remind_foreign(guild, records)
+
+    @commands.Cog.listener()
+    async def on_guild_available(self, guild: discord.Guild):
+        """伺服器的資料到了（開機時晚到的、斷線後回來的）：是別人的伺服器、還沒提醒過就私訊。"""
+        await self._remind_foreign(guild)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild):
@@ -339,14 +353,17 @@ class OwnerAlertCommands(commands.Cog):
     async def on_guild_remove(self, guild: discord.Guild):
         """bot 離開（群主按了退出、或被對方踢掉）：紀錄拿掉，下次再被拉進去會重新私訊。"""
         self._guild_notified.discard(guild.id)
-        if not guild_allowed(guild):
+        if not guild_allowed(guild) and not guild_loading(guild):
             await asyncio.to_thread(_save_guild_record, guild.id, None)
             logger.warning("bot 已離開別人的伺服器 %s（%s）", guild.name, guild.id)
 
     async def notify_foreign_guild(self, guild: discord.Guild) -> Optional[discord.Message]:
         """被拉進別人的伺服器：記成「等群主決定」、私訊群主那個伺服器的樣子，附「留著」「退出」。
 
-        bot 在那裡什麼都不做（`discord_bot` 的事件與指令總入口擋掉），所以這則私訊只是請群主決定要不要留。"""
+        bot 在那裡什麼都不做（`discord_bot` 的事件與指令總入口擋掉），所以這則私訊只是請群主決定要不要留。群主自己的伺服器、
+        資料還沒到分不出是誰的伺服器不送：附的「退出」會真的離開。"""
+        if guild_allowed(guild) or guild_loading(guild):
+            return None
         self._guild_notified.add(guild.id)
         records = await asyncio.to_thread(_guild_records)
         record = dict(records.get(str(guild.id)) or {})
@@ -409,7 +426,13 @@ class OwnerAlertCommands(commands.Cog):
         if not await require_access(interaction, **_ACCESS):
             return
         guild = self.bot.get_guild(guild_id)
-        if action == "leave":
+        if guild is not None and guild_loading(guild):
+            # 資料還沒到、分不出是誰的伺服器：不退出也不記，資料到了再按
+            line, buttons = f"⏳ {_stamp()} {GUILD_LOADING}", (True, True)
+        elif guild is not None and guild_allowed(guild):
+            # 群主自己的伺服器（舊私訊、或資料晚到時的誤報）：不退出、不改紀錄
+            line, buttons = "這是群主自己的伺服器，不會退出", (False, False)
+        elif action == "leave":
             if guild is None:
                 line, buttons = "機器人已經不在那個伺服器了", (False, False)
             else:

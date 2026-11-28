@@ -10,6 +10,7 @@
 - `resolve_user(bot, user_id, guild=)`：先當成員找（上面那支），不是成員再查 bot 的使用者快取、最後 `fetch_user`；都沒有回 None。
 - `bot_owner_id()`：群主的使用者 id（環境變數 `OWNER_ID`；沒設是 0，誰都不是）。
 - `guild_allowed(guild)`：bot 能不能在這個伺服器做事（擁有者是群主才算；沒設群主一律算可以；剛連上、資料還沒到的空殼算不行）。
+- `guild_loading(guild)`：快取裡的伺服器還是空殼（剛連上、資料還沒到）：分不出是誰的，「別人的伺服器」那套流程也要跳過它。
 - `interaction_refusal(interaction)`：這次互動（斜線指令、按鈕、表單）不能處理時回給對方的那句，能處理回 None：私訊放行；
   在伺服器裡要 bot 真的在那個伺服器（快取查得到）、而且擁有者是群主，不行回 `FOREIGN_GUILD`；快取裡那個伺服器還是空殼
   時回 `GUILD_LOADING`。`discord_bot.GuardedTree` 與 `require_access` 都用它。
@@ -121,7 +122,7 @@ FOREIGN_GUILD = "這個機器人只在群主的伺服器提供服務。"
 GUILD_LOADING = "機器人剛連上伺服器，請過幾秒再試。"
 
 
-def _loading(guild) -> bool:
+def guild_loading(guild) -> bool:
     """快取裡的伺服器還是空殼：剛連上時 Discord 先只給 id，`unavailable` 是 True、擁有者是 None，資料晚幾秒才到。
     只認真的 True：測試的假物件沒有這個欄位（或是 Mock），照舊不算空殼。"""
     return getattr(guild, "unavailable", False) is True and getattr(guild, "owner_id", None) is None
@@ -143,7 +144,7 @@ def guild_allowed(guild) -> bool:
         return True
     guild_owner = getattr(guild, "owner_id", None)
     if guild_owner is None:
-        return not _loading(guild)
+        return not guild_loading(guild)
     return guild_owner == owner_id
 
 
@@ -162,7 +163,7 @@ def interaction_refusal(interaction) -> Optional[str]:
     guild = interaction.client.get_guild(guild_id)
     if guild is not None and guild_allowed(guild):
         return None
-    return GUILD_LOADING if guild is not None and _loading(guild) else FOREIGN_GUILD
+    return GUILD_LOADING if guild is not None and guild_loading(guild) else FOREIGN_GUILD
 
 
 def served_guilds(client) -> list:

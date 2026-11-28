@@ -828,6 +828,45 @@ class ForeignGuildTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_guild_join(self.foreign)
         self.assertEqual(len(self.sent), 2, "再被拉進去會重新私訊")
 
+    async def test_a_server_still_loading_at_startup_is_left_alone(self):
+        # READY 時主伺服器暫時不可用（空殼）：不能當成別人的伺服器私訊群主，附的「退出」會真的離開主伺服器
+        shell = SimpleNamespace(id=1, name="", owner_id=None, unavailable=True, members=[])
+        self.bot.guilds = [shell]
+        with mock.patch.object(self.cog, "notify_foreign_guild", mock.AsyncMock()) as notify:
+            await self.cog.on_ready()
+        notify.assert_not_awaited()
+        await self.cog.on_ready()
+        self.assertEqual([], self.sent)
+        self.assertFalse(os.path.exists(self.access_file), "guild_access.json 不寫")
+        self.assertIsNone(await self.cog.notify_foreign_guild(shell), "直接叫也擋")
+        await self.cog.on_guild_remove(shell)
+        self.assertEqual([], self.sent)
+        self.assertFalse(os.path.exists(self.access_file))
+
+    async def test_a_foreign_server_is_checked_again_when_its_data_arrives(self):
+        await self.cog.on_guild_available(self.home)
+        self.assertEqual([], self.sent, "群主自己的伺服器")
+        await self.cog.on_guild_available(self.foreign)
+        self.assertEqual(1, len(self.sent))
+        self.assertIn("別人的伺服器（900）", self.sent[0].content)
+        await self.cog.on_guild_available(self.foreign)
+        self.assertEqual(1, len(self.sent), "這個行程已經私訊過")
+
+    async def test_the_owners_own_server_is_never_left_from_the_dm(self):
+        self.home.leave = mock.AsyncMock()
+        leave = make_interaction(content="舊的私訊")
+        await self.cog.handle_guild_access(leave, "leave", 1)
+        self.home.leave.assert_not_awaited()
+        self.assertIn("這是群主自己的伺服器，不會退出", leave.response.edit_message.await_args.kwargs["content"])
+        await self.cog.handle_guild_access(make_interaction(content="舊的私訊"), "keep", 1)
+        self.assertFalse(os.path.exists(self.access_file), "不改紀錄")
+        shell = SimpleNamespace(id=1, name="", owner_id=None, unavailable=True, leave=mock.AsyncMock())
+        self.bot.get_guild = lambda gid: shell
+        waiting = make_interaction(content="舊的私訊")
+        await self.cog.handle_guild_access(waiting, "leave", 1)
+        shell.leave.assert_not_awaited()
+        self.assertIn(discord_members.GUILD_LOADING, waiting.response.edit_message.await_args.kwargs["content"])
+
     async def test_only_the_owner_can_decide(self):
         await self.cog.on_guild_join(self.foreign)
         stranger = make_interaction(user_id=7)
