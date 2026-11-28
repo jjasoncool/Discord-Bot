@@ -40,6 +40,9 @@
   - 排程：啟動時夜間跑到一半的工作標中斷、收掉 Hermes 那邊（開關關著也收，交辦研究的不碰）；開關 off 時一次 tick 不碰夜間
     資料庫；時段裡今天還沒跑就跑、跑過不再跑、被重啟打斷的接一次、第二次不接；時段外、時段剩不到一批時不跑；第一次 tick
     把上次跑中的標失敗；早上、晚上不會同時跑；bot 啟動時有掛上、備份狀態從介面層交下去
+  - 本地補寫：開關關、knowledge_mode 關、線上模型的總開關關、晚上那輪做完或是別的原因失敗（Hermes 回 429）、過了截止、
+    不是主伺服器都不做；寫成待確認的本地草稿（不升），照跑不寫一列都不寫；被刪的樣本不交給本地模型；每個詞之間讓路給
+    前景、到截止就停；本地模型的輸出格式跟晚上那份同一組欄位
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -1552,6 +1555,137 @@ class RoundLockTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await asyncio.gather(first, second)
         self.assertEqual(["evening start", "evening end", "morning"], order)
+
+
+
+class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        self.settings = KnowledgeJobSettings()
+        self.switch = SimpleNamespace(knowledge_local_draft_mode="on", knowledge_mode="on", claude_mode="on")
+        channels = {10: SimpleNamespace(type="text", parent_id=None, category_id=None)}
+        self.guild = SimpleNamespace(id=GUILD_ID, owner_id=OWNER, get_channel_or_thread=channels.get,
+                                     get_channel=channels.get)
+        self.rows = {"101": {"guild_id": "1", "content": "何意味這個詞是什麼", "author_id": "7", "is_deleted": False},
+                     "103": {"guild_id": "1", "content": "何意味被刪掉的", "author_id": "9", "is_deleted": True}}
+        self.yielded = []
+        self.clock = [NOW.replace(hour=6, minute=0)]
+        patches = [
+            mock.patch.object(ak, "collecting", return_value=set()),
+            mock.patch.object(ak, "_messages_by_id", side_effect=lambda ids: {i: r for i, r in self.rows.items() if i in ids}),
+            mock.patch.object(ak, "_earliest_mention", return_value={}),
+            mock.patch.object(ak, "_member_parts", return_value=["糯糯"]),
+            mock.patch.object(ak, "_sleep", mock.AsyncMock()),
+            mock.patch.object(ak, "fetch_page", side_effect=self._page),
+            mock.patch("utils.discord_members.bot_owner_id", return_value=OWNER),
+            mock.patch("llm.client.gpu_gate.yield_to_foreground", side_effect=self._yield),
+            mock.patch.object(ak.owner_alerts, "emit"),
+            mock.patch.object(ak.owner_alerts, "active", return_value=[]),
+            mock.patch.object(ak.switches, "current", side_effect=lambda: self.switch),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def _yield(self, label, **kwargs):
+        self.yielded.append(label)
+        return 0.0
+
+    async def _page(self, session, url, **kwargs):
+        plain = PAGE
+        return ak.Page(ak._squash(plain), "", url, plain)
+
+    async def search(self, query, **kwargs):
+        return SimpleNamespace(results=[_web("何意味", "https://a.example/1", "何意味是網路用語"),
+                                        _web("何意味２", "https://b.example/2", "常見於社群")])
+
+    def store(self, *, evening_failure="claude_down", candidates=None):
+        store = _NightStore(candidates=candidates if candidates is not None else [
+            _candidate(samples=[_sample(1, 101), _sample(3, 103)])])
+        store.runs_since = lambda since, **kw: ([{"detail": {"failure": evening_failure}}] if evening_failure != "none" else [])
+        return store
+
+    def llm(self, *items):
+        return SimpleNamespace(chat_with_tools=mock.AsyncMock(
+            return_value=SimpleNamespace(content=_answer(*items), tool_calls=[], finish_reason="stop")))
+
+    async def draft(self, store, llm, deadline=None):
+        deps = ak.NightDeps(store=store, jobs=_Jobs(), runner=_Runner(), settings=self.settings,
+                            now=lambda: self.clock[0], backup_ok=lambda: True, session_factory=_Session)
+        return await ak.local_drafts(self.guild, deadline=deadline or NOW.replace(hour=7, minute=20), model="本地模型",
+                                     deps=deps, llm=llm, search=self.search)
+
+    async def test_drafts_are_written_as_pending_local_senses(self):
+        store, llm = self.store(), self.llm(GOOD_ITEM)
+        self.assertEqual(1, await self.draft(store, llm))
+        (write,) = [c for c in store.calls if c[0] == "write_sense"]
+        sense, evidence = write[1]
+        self.assertEqual(("local", "pending", False), (sense.source, sense.status, write[2]["promote"]))
+        self.assertIn(("upsert_term", ("何意味",), {"kind": "public", "source": "local"}), store.calls)
+        self.assertEqual(2, sum(e.verified for e in evidence), "佐證照晚上那套核對、連結果一起寫")
+        (call,) = llm.chat_with_tools.await_args_list
+        sent = call.kwargs["messages"][1]["content"]
+        self.assertNotIn("被刪掉的", sent, "被刪的樣本不交給本地模型")
+        self.assertIn('<page url="https://a.example/1">', sent)
+        self.assertIs(ak.LOCAL_DRAFT_FORMAT, call.kwargs["response_format"])
+        self.assertEqual("本地模型", call.kwargs["model"])
+        self.assertEqual("local", store.calls[[n for n, *_ in store.calls].index("start_run")][1][0])
+        self.assertEqual([], store.marked, "本地補寫不標查過：晚上照樣要交給線上模型")
+
+    async def test_dry_run_writes_no_draft(self):
+        self.switch.knowledge_mode = "dry_run"
+        store = self.store()
+        self.assertEqual(1, await self.draft(store, self.llm(GOOD_ITEM)))
+        self.assertEqual([], [n for n in store.names() if n in _NightStore.WRITES])
+        self.assertTrue(store.finished["detail"]["items"][0]["drafted"])
+
+    async def test_when_it_does_not_run(self):
+        cases = {
+            "開關關著": dict(knowledge_local_draft_mode="off"),
+            "夜間資料庫關著": dict(knowledge_mode="off"),
+            "線上模型是群主關的": dict(claude_mode="off"),
+        }
+        for label, change in cases.items():
+            self.switch = SimpleNamespace(**{**dict(knowledge_local_draft_mode="on", knowledge_mode="on", claude_mode="on"),
+                                             **change})
+            store = mock.MagicMock()
+            self.assertEqual(0, await self.draft(store, self.llm(GOOD_ITEM)), label)
+            self.assertEqual([], store.mock_calls, label)
+        self.switch = SimpleNamespace(knowledge_local_draft_mode="on", knowledge_mode="on", claude_mode="on")
+        for failure in ("none", None, "hermes_busy", "no_nightly_key"):
+            store, llm = self.store(evening_failure=failure), self.llm(GOOD_ITEM)
+            self.assertEqual(0, await self.draft(store, llm), failure)
+            llm.chat_with_tools.assert_not_awaited()
+        for failure in ("claude_down", "hermes_down", "quota", "money"):
+            self.assertEqual(1, await self.draft(self.store(evening_failure=failure), self.llm(GOOD_ITEM)), failure)
+        late = self.store()
+        self.assertEqual(0, await self.draft(late, self.llm(GOOD_ITEM), deadline=self.clock[0]), "過了截止：啟動補跑時直接跳過")
+        self.assertNotIn("start_run", late.names())
+        self.guild.owner_id = 5
+        self.assertEqual(0, await self.draft(self.store(), self.llm(GOOD_ITEM)), "不是主伺服器")
+
+    async def test_yields_between_words_and_stops_at_the_deadline(self):
+        many = [_candidate(key=f"詞{i}", samples=[_sample(10 + i, 101)], last_id=i) for i in range(3)]
+        self.rows["101"]["content"] += " 詞0 詞1 詞2"
+        store = self.store(candidates=many)
+        llm = self.llm()
+        deadline = NOW.replace(hour=7, minute=20)
+
+        async def slow(*args, **kwargs):
+            self.clock[0] = deadline           # 第一個詞寫完就到截止
+            return SimpleNamespace(content=_answer(), tool_calls=[], finish_reason="stop")
+
+        llm.chat_with_tools.side_effect = slow
+        await self.draft(store, llm, deadline=deadline)
+        self.assertEqual(1, llm.chat_with_tools.await_count)
+        self.assertEqual(1, len(self.yielded), "每個詞開始前讓路給前景")
+        self.assertIn("2 個詞沒寫", store.finished["note"])
+
+    def test_the_local_format_has_the_same_fields_as_the_night_items(self):
+        schema = ak.LOCAL_DRAFT_FORMAT["json_schema"]["schema"]["properties"]["items"]["items"]
+        self.assertEqual(set(ak.NightItem.model_fields), set(schema["properties"]))
+        self.assertEqual(set(ak.WebEvidenceItem.model_fields), set(schema["properties"]["web_evidence"]["items"]["properties"]))
 
 
 if __name__ == "__main__":

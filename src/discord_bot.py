@@ -189,7 +189,7 @@ bot = MyBot()
 async def on_ready():
     """連上 Discord 後把該啟動的東西依序掛上。
 
-    這裡只決定「什麼時候跑什麼、順序、接線」；每一步的實作在各自的模組（維護五步在
+    這裡只決定「什麼時候跑什麼、順序、接線」；每一步的實作在各自的模組（維護六步在
     `llm.persona.daily_maintenance`、日記在 `llm.ambient.ambient_diary`、三個定期寫入在各自的 store）。
     on_ready 在 reconnect 時會再觸發，長跑迴圈與背景工作都只掛一次。
     """

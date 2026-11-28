@@ -3,9 +3,9 @@
 架構定位：服務層（`llm.storage.knowledge_store`）。依賴 `utils.pg_store`（pgvector 那個 Postgres 的連線、建表、例外）；
   八張表在分區 `knowledge`（`knowledge.terms`、`aliases`、`senses`、`evidence`、`events`、`entities`、`runs`、
   `sightings`）；
-  不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、夜間組工作包與寫回、發布、比對）、
-  `commands.llm_commands.PersonalityCommands`（主控台的本週新升的、退回）、`commands.admin_status`（狀態面板重測：
-  最近一輪、各狀態數量）。
+  不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、早晚兩輪組工作包與寫回、本地補寫、到期重查與熱度、
+  排程、發布、比對）、`commands.llm_commands.PersonalityCommands`（主控台的本週新升的、照跑不寫會升的、退回）、
+  `commands.admin_status`（狀態面板重測：各種最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）。
 
 介面：
 - 資料：`Term`（詞：種類、要不要完整比對、來源、狀態）、`Sense`（詞義：原意、群裡的用法、類別、狀態、日期、誰寫的、熱度）、
