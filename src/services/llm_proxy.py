@@ -54,7 +54,8 @@
   撤銷預扣；送出了卻一點用量都沒收到（對方中途斷線、被叫停）時照輸入的估計結算：輸入可能已經算錢了，輸出還沒開始，
   不保留輸出那一半。用量帳寫不進去就拒絕、通知群主。上游回的錯照 `anthropic_client.classify_status` 分類：工作區或組織
   的上限、預付額度、月上限、金鑰這類帳號那邊的錯通知群主（`_ACCOUNT_ERRORS`）；整個組織用不了的、或乾爹工作區自己的，
-  再記進 Claude 狀態（交辦研究照它停收單）。
+  再記進 Claude 狀態（交辦研究照它停收單）。預付額度用完時另外請用量帳核對（`ClaudeLedger.anote_credit_out`）：
+  帳上還沒用到這期總額就通知群主。
 
 例外與決策：
 - 等閘門最多 `proxy_max_wait_seconds`，超過回 503＋Retry-After：Hermes 自己會退避重試，在外面等比在 bot 裡排一長串好。
@@ -893,6 +894,8 @@ class ClaudeRelay:
                     data = await upstream.read()
                     logger.warning("Claude 轉送：上游回 %s job=%s：%s", upstream.status, job_id, data[:300])
                     kind = _note_upstream_error(upstream.status, data, job.charge.workspace)
+                    if kind == "credit":
+                        await self.ledger.anote_credit_out()
                     if job_outcome:
                         job.failure = ("claude_unavailable", kind)
                     return web.Response(status=upstream.status, body=data, headers=passed)

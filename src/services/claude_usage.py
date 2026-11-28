@@ -42,7 +42,8 @@
 - `QuotaExceeded.describe()`：哪個額度不夠、還剩多少的一句話（轉告 Hermes、寫 log 用）。
 - `personal_notices(notices, user_id)`、`notice_line(notice)`：挑出某位乾爹自己的門檻、給他看的一句話。
 - `get_ledger()`：bot 共用的那一本帳。
-- `billing_day()`／`set_billing_day(day)`：結算日（1～31）讀寫。
+- `billing_day()`／`set_billing_day(day)`：結算日（1～31）讀寫；`billing_day_set()`：群主設過沒有（狀態面板沒設就標黃）。
+- `ClaudeLedger.anote_credit_out()`：Anthropic 回「額度不足」時叫：帳上這期還沒用到總額就通知群主。
 - `LedgerError`：帳寫不進去、讀不出來（`UnknownModelPrice` 也是一種）。
 
 規則：
@@ -67,7 +68,10 @@
 - 帳寫不進去（預扣或結算）丟 `LedgerError`，呼叫端不送或停用 Claude、通知群主：花了錢沒記到，額度就不準。
 - 群主也是乾爹：記在自己名下、計入總額、上限一樣。
 - 一期從結算日 00:00（本機時區）起算。結算日在 `settings/runtime/claude_billing.json` 的 `billing_day`（主控台設），
-  沒設或寫錯當成每月 1 號；那個月沒有那一天（31 號遇到小月）就用那個月的最後一天。
+  沒設或寫錯當成每月 1 號；那個月沒有那一天（31 號遇到小月）就用那個月的最後一天。沒設時這個行程第一次預扣就私訊
+  群主一次（設了就解除）：期間算錯，每天能花多少、哪天重置都跟著錯。
+- 兩個自我檢查都只通知、不擋：結算日沒設；Anthropic 說額度不足（`anote_credit_out`）但帳上這期還沒用到總額（別處也在用
+  這份額度，或結算日設錯、帳的期間跟附送額度對不上）。
 - 表在第一次用到時才建（每個行程一次）；只新增與更新，不刪。乾爹的 Discord id 在表裡存整數，程式這邊（`Charge.user_id`）是字串。之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
 - 資料庫的工作丟到這裡自己的單一執行緒：預設的執行緒池只有幾條，被向量查詢、載入模型佔著時，預扣會排在後面。
 
@@ -84,6 +88,7 @@ import asyncio
 import calendar
 import functools
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
@@ -103,6 +108,8 @@ from utils.pg_store import PgStore, db_errors
 
 T = TypeVar("T")
 
+logger = logging.getLogger(__name__)
+
 #: 工作區：乾爹專屬功能、夜間工作（各對應 Anthropic 後台的一個工作區與一把金鑰）
 SPONSOR = "sponsor"
 NIGHTLY = "nightly"
@@ -110,6 +117,10 @@ NIGHTLY = "nightly"
 WEB_SEARCH_USD = 0.01
 #: 結算日（主控台設）：{"billing_day": 1～31}
 BILLING_PATH = runtime_path("claude_billing.json")
+#: 狀態面板「Claude 預算」那一項（門檻、結算日沒設、額度提早用完都發在這裡）
+ALERT_KIND = "claude_budget"
+BILLING_DAY_ALERT = "billing_day"
+CREDIT_ALERT = "credit_early"
 #: 夜間工作（夜間資料庫的晚上、早上兩輪）記帳用的功能代號：這兩種另外照「今天夜間能花多少」擋
 NIGHTLY_JOB_FEATURES = ("knowledge_evening", "knowledge_morning")
 #: Hermes 工作編號的開頭：夜間工作區裡 ref 是工作編號的那幾筆是夜間工作叫的（例如它的 Claude 網搜備援，功能是 web_fallback）
@@ -462,11 +473,32 @@ def billing_day() -> int:
     return _stored_billing_day() or 1
 
 
+def billing_day_set() -> bool:
+    """群主設過結算日沒有（沒設時帳照每月 1 號算，期間多半跟附送額度對不上）。"""
+    return _stored_billing_day() is not None
+
+
 def set_billing_day(day: int) -> None:
-    """設結算日（1～31，對齊訂閱附送額度的帳單日）；超出範圍丟 ValueError。"""
+    """設結算日（1～31，對齊訂閱附送額度的帳單日）；超出範圍丟 ValueError。設好就解除「結算日沒設」的通知。"""
     if not isinstance(day, int) or isinstance(day, bool) or not 1 <= day <= 31:
         raise ValueError("結算日要是 1 到 31")
     runtime_file.update(BILLING_PATH, billing_day=day)
+    owner_alerts.resolve(ALERT_KIND, BILLING_DAY_ALERT)
+
+
+#: 這個行程提醒過結算日沒設了沒（一個行程只私訊一次）
+_billing_day_warned = False
+
+
+def _warn_if_billing_day_unset() -> None:
+    global _billing_day_warned
+    if _billing_day_warned or billing_day_set():
+        return
+    _billing_day_warned = True
+    owner_alerts.emit(ALERT_KIND, BILLING_DAY_ALERT,
+                      "Claude 的結算日還沒設，帳先照每月 1 號算：這期起訖、每天能花多少、乾爹的重置日都會不準。"
+                      "到主控台「Claude 用量」按「設定結算日」，設成附送額度的帳單日（claude.ai 的 Billing 頁看得到）。",
+                      severity="warning")
 
 
 def _real_prices() -> Mapping[str, ClaudeModelPrice]:
@@ -693,7 +725,24 @@ class ClaudeLedger(PgStore):
         return await asyncio.get_running_loop().run_in_executor(_EXECUTOR, functools.partial(fn, *args))
 
     async def areserve(self, charge: Charge, estimate: float) -> Reservation:
-        return await self._run(self.reserve, charge, estimate)
+        reservation = await self._run(self.reserve, charge, estimate)
+        _warn_if_billing_day_unset()
+        return reservation
+
+    async def anote_credit_out(self) -> None:
+        """Anthropic 回「額度不足」：帳上這期還沒用到總額就通知群主（別處也在用這份額度，或結算日設錯）。帳讀不到只記一行，
+        不影響呼叫端原本的錯誤處理。"""
+        try:
+            today = await self._run(self.budget_today)
+        except LedgerError as exc:
+            logger.warning("Anthropic 說額度不足，但讀不到帳、沒辦法核對：%s", exc)
+            return
+        if today.spent_usd >= today.total_usd:
+            return
+        owner_alerts.emit(ALERT_KIND, CREDIT_ALERT,
+                          f"Anthropic 說 API 額度不足，但帳上這期才用了 ${today.spent_usd:.2f}（總額 ${today.total_usd:g}）："
+                          f"可能有別的地方在用這份額度，或結算日設錯了（現在是每月 {billing_day()} 號）。",
+                          severity="warning")
 
     async def asettle(self, reservation: Reservation, parts: list[UsagePart]) -> Settled:
         settled = await self._run(self.settle, reservation, parts)
@@ -731,7 +780,7 @@ def _alert_owner(notices: Iterable[Notice]) -> None:
         if notice.scope != "pool":
             continue
         state = "用完了" if notice.ratio >= 1.0 else f"用到 {notice.ratio:.0%}"
-        owner_alerts.emit("claude_budget", notice.scope, f"Claude 這期的總額度{state}（${notice.used:.2f}／${notice.limit:g}）",
+        owner_alerts.emit(ALERT_KIND, notice.scope, f"Claude 這期的總額度{state}（${notice.used:.2f}／${notice.limit:g}）",
                           severity="error" if notice.ratio >= 1.0 else "warning")
 
 

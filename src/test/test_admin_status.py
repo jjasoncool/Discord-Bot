@@ -10,7 +10,7 @@
 - 全部重測：每一項各重測一次（模型後端排最後）、結果寫在面板最上面、整個面板重畫；一項出錯不中斷
 - Claude API：沒金鑰＝綠（不用 Claude）、停用中＝紅、上次失敗比上次成功晚＝要人處理的紅、其他黃；重測列模型不花錢。
   Claude 預算：讀最近一次算到的這期總額已用與今天的額度（不查資料庫），用到第一個提醒門檻（照設定檔）黃、用完紅，
-  個人用完不算；重測查一次總覽
+  個人用完不算；結算日沒設時至少黃、第一句請群主去主控台設，重測也不算好；重測查一次總覽
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
   顯示卡閘門等滿 15 分鐘硬闖中＝紅、別的行程拿著＝黃、bot 自己用＝綠；資料庫原始備份連續失敗 3 次＝紅；
   Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃；
@@ -671,6 +671,7 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
 
     def test_budget_levels_read_the_cached_usage(self):
         ledger = self._ledger()
+        self.enterContext(mock.patch.object(admin_status.claude_usage, "billing_day_set", lambda: True))
         with mock.patch.object(admin_status.claude_usage, "get_ledger", lambda: ledger):
             self.assertIn("還沒算過", admin_status.claude_budget_status(None).text)
             ledger.last_used = {"pool": (100.0, 200.0), "user:7": (10.0, 10.0)}
@@ -698,10 +699,28 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(period_start=datetime(2026, 11, 15))
 
         ledger.asummary = asummary
+        billing_set = [True]
+        self.enterContext(mock.patch.object(admin_status.claude_usage, "billing_day_set", lambda: billing_set[0]))
         with mock.patch.object(admin_status.claude_usage, "get_ledger", lambda: ledger):
             result = await admin_status.claude_budget_retest(None, "")
-        self.assertTrue(result.ok)
-        self.assertIn("11/15", result.text)
+            self.assertTrue(result.ok)
+            self.assertIn("11/15", result.text)
+            billing_set[0] = False
+            result = await admin_status.claude_budget_retest(None, "billing_day")
+        self.assertFalse(result.ok, "結算日還沒設：那則通知不解除")
+        self.assertTrue(result.text.startswith(admin_status.NO_BILLING_DAY))
+
+    def test_an_unset_billing_day_is_yellow_with_where_to_set_it(self):
+        ledger = self._ledger()
+        ledger.last_used = {"pool": (10.0, 200.0)}
+        self.enterContext(mock.patch.object(admin_status.claude_usage, "get_ledger", lambda: ledger))
+        self.enterContext(mock.patch.object(admin_status.claude_usage, "billing_day_set", lambda: False))
+        status = admin_status.claude_budget_status(None)
+        self.assertEqual("watch", status.level)
+        self.assertTrue(status.text.startswith("結算日還沒設"))
+        self.assertIn("主控台「Claude 用量」按「設定結算日」", status.text)
+        ledger.last_used = {"pool": (200.0, 200.0)}
+        self.assertEqual("alert", admin_status.claude_budget_status(None).level, "用完了照樣紅")
 
 
 

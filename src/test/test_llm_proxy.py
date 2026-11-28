@@ -433,6 +433,10 @@ class FakeLedger:
         self.on_settle = None
         self.prices = PRICES
         self.done = asyncio.Event()
+        self.credit_checks = 0
+
+    async def anote_credit_out(self):
+        self.credit_checks += 1
 
     async def areserve(self, charge, estimate):
         if self.error:
@@ -1294,10 +1298,12 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual(1, len(self.ledger.released))
         self.assertEqual([("claude_api", "credit")], [a[:2] for a in self.alerts])
         self.assertEqual(["credit"], self.outcomes, "狀態面板與交辦研究收單看得到")
+        self.assertEqual(1, self.ledger.credit_checks, "額度不足：請用量帳核對帳上用到總額了沒")
         self.upstream.error_body = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad field"}}
         with self.assertLogs(llm_proxy.logger, "WARNING"):
             await self.search()
         self.assertEqual(1, len(self.alerts), "這一個請求的問題不通知群主")
+        self.assertEqual(1, self.ledger.credit_checks)
         self.upstream.status = 401
         self.upstream.error_body = {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}
         with self.assertLogs(llm_proxy.logger, "WARNING"):

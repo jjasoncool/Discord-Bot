@@ -404,7 +404,11 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
             async def arelease(self, reservation):
                 self.released.append(reservation)
 
+            async def anote_credit_out(self):
+                self.credit_checks += 1
+
         self.ledger = FakeLedger()
+        self.ledger.credit_checks = 0
         for name, value in (("is_claude_model", lambda model: model == "claude-x"),
                             ("_get_claude_client", lambda: FakeClient()),
                             ("get_ledger", lambda: self.ledger),
@@ -510,6 +514,7 @@ class ClaudeRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((ctx.exception.kind, ctx.exception.detail), ("claude_unavailable", "credit"))
         self.assertEqual(self.ledger.released, ["R1"])
         self.assertEqual([a[:2] for a in self.alerts], [("claude_api", "credit")])
+        self.assertEqual(1, self.ledger.credit_checks, "額度不足：請用量帳核對帳上用到總額了沒")
 
     async def test_a_refusal_is_still_billed_then_reported(self):
         self.reply = ac.ClaudeReply(text="", tool_calls=[], blocks=[], stop_reason="refusal", model="claude-x",

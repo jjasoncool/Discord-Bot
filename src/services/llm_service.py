@@ -339,6 +339,8 @@ async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, A
             await ledger.arelease(reservation)
         except LedgerError as release_exc:
             logger.warning("Claude 撤銷預扣失敗 trace=%s：%s", trace_label, release_exc)
+        if exc.kind == "credit":
+            await ledger.anote_credit_out()
         if exc.kind != "no_sdk":
             # 沒有套件只影響 bot 直接打的這條，轉送（交辦研究）照樣能用：不記成連不上，不然研究會跟著停收單
             _claude_last.update(error_kind=exc.kind, error_at=time.time(), alert=exc.alert_owner)

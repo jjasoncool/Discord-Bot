@@ -21,6 +21,8 @@
     挑得出某位乾爹自己的、有一句給他看的話（幾成、用完了要等下一期）
   - 資料庫的例外換成 LedgerError；async 版本在帳自己的執行緒上跑
   - 今天的網搜次數只算結算過（網搜備援還在預扣中的每筆先算一次）、今天 00:00（本機時區）以後的，白天與夜間工作分開數
+  - 自我檢查：結算日沒設時這個行程第一次預扣私訊群主一次（警告），設了就解除；Anthropic 說額度不足時帳上還沒用到
+    這期總額就私訊群主（警告），用到了不發，帳讀不到只記一行
   - 測試模式：沒注入資料庫的帳直接丟錯（寫不到正式的帳），環境裡沒有 Claude 與 Anthropic 的金鑰
 
 資料庫用記憶體裡的假表（照這個模組的幾條語句的意思做）；語句本身在 Postgres 的暫存表上另外實跑過。
@@ -335,6 +337,7 @@ class LedgerTests(unittest.TestCase):
         self.ledger = cu.ClaudeLedger(db=self.db, budget=lambda: self.budget, prices=lambda: PRICES,
                                       now=lambda: self.clock[0])
         self.enterContext(mock.patch.object(cu, "billing_day", lambda: 1))
+        self.enterContext(mock.patch.object(cu, "_billing_day_warned", True))
         self.a = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t1")
 
     def test_a_reservation_counts_as_spent_until_settled_at_the_real_cost(self):
@@ -560,6 +563,41 @@ class LedgerTests(unittest.TestCase):
         self.assertIsInstance(ctx.exception.__cause__, psycopg2.Error)
         with self.assertRaises(cu.LedgerError):
             self.ledger.budget_today()
+
+    def test_an_unset_billing_day_is_told_to_the_owner_once_until_it_is_set(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(cu, "BILLING_PATH", os.path.join(tmp, "billing.json")))
+        self.enterContext(mock.patch.object(cu, "_billing_day_warned", False))
+        emitted, resolved = [], []
+        self.enterContext(mock.patch.object(cu.owner_alerts, "emit", lambda kind, key, text, *, severity:
+                                            emitted.append((kind, key, severity, text))))
+        self.enterContext(mock.patch.object(cu.owner_alerts, "resolve", lambda kind, key: resolved.append((kind, key))))
+        self.assertFalse(cu.billing_day_set())
+        asyncio.run(self.ledger.areserve(self.a, 0.1))
+        asyncio.run(self.ledger.areserve(self.a, 0.1))
+        self.assertEqual([("claude_budget", "billing_day", "warning")], [e[:3] for e in emitted], "一個行程只私訊一次")
+        self.assertIn("設定結算日", emitted[0][3])
+        cu.set_billing_day(6)
+        self.assertTrue(cu.billing_day_set())
+        self.assertEqual([("claude_budget", "billing_day")], resolved, "設了就解除")
+
+    def test_credit_running_out_early_is_told_to_the_owner(self):
+        emitted = []
+        self.enterContext(mock.patch.object(cu.owner_alerts, "emit", lambda kind, key, text, *, severity:
+                                            emitted.append((kind, key, severity, text))))
+        self.ledger.reserve(self.a, 0.5)
+        asyncio.run(self.ledger.anote_credit_out())
+        self.assertEqual([("claude_budget", "credit_early", "warning")], [e[:3] for e in emitted])
+        self.assertIn("帳上這期才用了 $0.50（總額 $1.5）", emitted[0][3])
+        self.assertIn("結算日設錯", emitted[0][3])
+        emitted.clear()
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 1.0)
+        asyncio.run(self.ledger.anote_credit_out())
+        self.assertEqual([], emitted, "帳上也用完了：照帳本來就該停，不用另外講")
+        self.db.fail = True
+        with self.assertLogs(cu.logger, "WARNING"):
+            asyncio.run(self.ledger.anote_credit_out())
+        self.assertEqual([], emitted)
 
     def test_an_unknown_workspace_is_a_programming_error(self):
         with self.assertRaises(ValueError):

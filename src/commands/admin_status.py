@@ -551,10 +551,21 @@ def _budget_line(ledger) -> tuple[str, str]:
     return level, "；".join(parts)
 
 
+#: 結算日沒設時那一項的第一句（請群主去主控台設）
+NO_BILLING_DAY = "結算日還沒設（帳先照每月 1 號算）：到主控台「Claude 用量」按「設定結算日」，設成附送額度的帳單日"
+
+
+def _with_billing_day(level: str, text: str) -> tuple[str, str]:
+    """結算日沒設：至少黃、第一句請群主去設。"""
+    if claude_usage.billing_day_set():
+        return level, text
+    return ("alert" if level == "alert" else "watch"), f"{NO_BILLING_DAY}。{text}"
+
+
 def claude_budget_status(bot) -> Status:
-    """最近一次結算或重測算到的這期總額與今天的額度（不查資料庫）。"""
+    """最近一次結算或重測算到的這期總額與今天的額度（不查資料庫）；結算日沒設時至少黃。"""
     level, line = _budget_line(claude_usage.get_ledger())
-    return Status(level, (line or "啟動後還沒算過（按重測查一次）") + "。" + probe_note("claude_budget"))
+    return Status(*_with_billing_day(level, (line or "啟動後還沒算過（按重測查一次）") + "。" + probe_note("claude_budget")))
 
 
 async def claude_budget_retest(bot, key: str) -> RetestResult:
@@ -564,8 +575,9 @@ async def claude_budget_retest(bot, key: str) -> RetestResult:
         status = _remember("claude_budget", Status("alert", f"用量帳讀不到：{exc}"))
         return RetestResult(False, status.text)
     level, line = _budget_line(claude_usage.get_ledger())
-    status = _remember("claude_budget", Status(level, f"這期從 {summary.period_start:%m/%d} 起：{line}"))
-    return RetestResult(level != "alert", status.text)
+    status = _remember("claude_budget", Status(*_with_billing_day(level, f"這期從 {summary.period_start:%m/%d} 起：{line}")))
+    # 結算日還沒設就不算好：「結算日沒設」那則通知要設了才解除
+    return RetestResult(level != "alert" and claude_usage.billing_day_set(), status.text)
 
 
 # ---------- 夜間資料庫 ----------
