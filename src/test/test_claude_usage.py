@@ -557,8 +557,8 @@ class LedgerTests(unittest.TestCase):
         late = self.ledger.reserve(self.a, 8.5)
         self.clock[0] = datetime(2026, 11, 26, 0, 5, tzinfo=APP_TZ)
         daily = self.ledger.settle(late, [cu.UsagePart("m-a", output_tokens=850_000)])
-        self.assertEqual([(0.8, True)], [(n.ratio, n.relaxed) for n in daily.notices if n.scope == "user:111"],
-                         "放寬中，記在 11/26 那天")
+        self.assertEqual([(0.8, True)], [(n.ratio, n.relaxed) for n in daily.notices
+                                         if n.scope == "user:111" and n.kind == "level"], "放寬中，記在 11/26 那天")
         self.clock[0] = datetime(2026, 11, 26, 12, tzinfo=APP_TZ)
         with mock.patch.object(cu, "billing_day", lambda: 26):           # 結算日改成 26 號：新一期從 11/26 起
             fresh = self.ledger.settle(self.ledger.reserve(self.a, 0.85), [cu.UsagePart("m-a", output_tokens=85_000)])
@@ -588,6 +588,19 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaises(cu.QuotaExceeded) as ctx:
             self.ledger.reserve(self.a, 5.5)
         self.assertEqual("user", ctx.exception.scope)
+
+    def test_a_sponsor_held_back_before_the_relaxed_days_hears_the_new_cap(self):
+        # 放寬前被預扣擋下（已用 9.8／10）、沒真的到過原本的上限；放寬後這一筆讓他超過 10：告訴他現在的上限
+        self.budget = budget(total_usd=100, sponsor_share_usd=90, nightly_share_usd=0, person_usd=10.0, relax_last_days=7)
+        self.clock[0] = datetime(2026, 11, 20, 12, tzinfo=APP_TZ)
+        self.ledger.settle(self.ledger.reserve(self.a, 9.8), [cu.UsagePart("m-a", output_tokens=980_000)])
+        with self.assertRaises(cu.QuotaExceeded):
+            self.ledger.reserve(self.a, 0.5)
+        self.clock[0] = NOW
+        later = self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=50_000)])
+        self.assertEqual([("raised", 100.0)], [(n.kind, n.limit) for n in later.notices if n.scope == "user:111"])
+        again = self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=50_000)])
+        self.assertEqual([], [n for n in again.notices if n.kind == "raised"], "這期一次")
 
     def test_a_sponsor_gets_their_own_notices_in_words(self):
         notices = [cu.Notice("user:111", 0.8, 8.02, 10.0), cu.Notice("pool", 0.8, 80.0, 100.0),

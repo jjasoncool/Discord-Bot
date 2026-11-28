@@ -68,7 +68,8 @@
   認不出是哪件的 Hermes 呼叫）只查總額。
 - 提醒門檻（`notice_ratios`）看這期總額與每位乾爹的上限；夜間今天能花多少每天都變，不提醒。每期每個門檻一次；放寬的
   那幾天每人的上限每天重算，個人的門檻改成每天各一次、用完講「今天的」（預扣擋下時範圍是 `user_today`），放寬前就用到
-  原本上限的人，放寬後第一次用到時多一則 `raised`（這期一次）。每天記的鍵在範圍後面加 `_DAILY_SUFFIX`，跟每期一次的
+  原本上限的人：這一筆讓他這期到達或超過原本的上限、而現在的上限比原本高時，多一則 `raised`（這期一次；放寬前就被
+  擋下的人，放寬後再用時也會收到）。每天記的鍵在範圍後面加 `_DAILY_SUFFIX`，跟每期一次的
   鍵分開：改了結算日、或放寬的天數不比一期短時，「那天」可能正好是某一期的起點，同一欄的鍵會撞掉那一期的門檻。
   這期結束後才結算的那一筆（上一期最後一天預扣、過了 00:00 才結算）不發個人的放寬提醒：講的是已經過去的「今天」。給乾爹看的提醒只給本人：/askai 高階的回答是公開的，
   呼叫端要另外用只有本人看得到的訊息送。
@@ -338,8 +339,8 @@ class Reservation:
 @dataclass(frozen=True)
 class Notice:
     """新跨過的提醒門檻：哪個對象（`user:<id>`、`pool`＝這期總額）、幾成、已用多少、上限多少。`relaxed`：這期最後幾天
-    放寬後的每人上限（每天重算，門檻每天各算一次）；`last_day`：這期最後一天（明天開始新的一期，上限回到 `base_usd`）。`kind`：`level`＝跨過門檻；`raised`＝放寬前就用到原本上限的乾爹，
-    放寬後第一次用到（告訴他現在的上限，`ratio` 是 0）。"""
+    放寬後的每人上限（每天重算，門檻每天各算一次）；`last_day`：這期最後一天（明天開始新的一期，上限回到 `base_usd`）。`kind`：`level`＝跨過門檻；`raised`＝這一筆讓他這期到達或超過原本的上限、
+    而現在的上限已經放寬（告訴他現在的上限，`ratio` 是 0；這期一次）。"""
 
     scope: str
     ratio: float
@@ -708,8 +709,9 @@ class ClaudeLedger(PgStore):
                     cur.execute(_SQL_NOTICE, (*key, ratio))
                     if cur.fetchone() is not None:
                         notices.append(Notice(scope=scope, ratio=ratio, used=used, limit=limit, **words))
-                if relaxed and used - cost >= budget.person_usd and limit > budget.person_usd:
-                    # 放寬前就用到原本上限的人收過「要等下次結算日」：放寬後第一次用到時說一次現在的上限（這期一次）
+                if relaxed and used >= budget.person_usd and limit > budget.person_usd:
+                    # 到了原本的上限、但上限已經放寬：說一次現在的上限（這期一次）。放寬前就用到或被擋下的人收過「這期的」，
+                    # 放寬後再用時才知道還能用
                     cur.execute(_SQL_NOTICE, (start.date(), scope, _RAISED_LEVEL))
                     if cur.fetchone() is not None:
                         notices.append(Notice(scope=scope, ratio=_RAISED_LEVEL, used=used, limit=limit, kind="raised",
