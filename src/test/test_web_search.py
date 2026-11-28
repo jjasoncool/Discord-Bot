@@ -1,8 +1,9 @@
 """一次網路搜尋（`llm/retrievers/web/search.py` 的 `search_web`）：/askai 的關鍵字模式與工具模式共用。
 
 守的底線：
-  - 新聞路由改送新聞引擎、不送 categories（同送時 SearXNG 取聯集，會把停用的引擎叫來陪跑）；有日期的引擎不限時間、
-    結果照日期新到舊排，沒日期的引擎另外一次請求、用自己的時間條件、排在有日期的後面；只有一邊出錯不算整次失敗
+  - 新聞路由改送引擎、不送 categories（同送時 SearXNG 取聯集，會把停用的引擎叫來陪跑）；新聞引擎不限時間、一般引擎
+    （Yahoo）限最近一個月，兩路同時送；合起來照日期新到舊排（一般引擎讀得出日期的一起排），沒日期的排在後面；
+    只有一邊出錯不算整次失敗；不再問 bing news
   - 窄路由（限類別或限時間，任一個就算）結果太少：換通用引擎、不限類別與時間再查一次，合併去重、窄路由的排前面、不超過 top_k；
     經過記在 meta.fallback
   - 補查也沒結果：留著主搜的結果，meta 記下補查過
@@ -18,6 +19,7 @@
     cd src && python -m unittest test.test_web_search -v
 """
 
+import asyncio
 import os
 import sys
 import tempfile
@@ -69,11 +71,30 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         await search_web("台股 收盤", settings=SETTINGS, categories="news")
 
-        dated, undated = self.calls
-        self.assertEqual((dated["engines"], dated["categories"], dated["time_range"]),
-                         (SETTINGS.news_engines, None, None))                          # 有日期的引擎不限時間
-        self.assertEqual((undated["engines"], undated["categories"], undated["time_range"]),
-                         (SETTINGS.news_undated_engines, None, SETTINGS.news_undated_time_range))   # 沒日期的用自己的一週
+        news, recent = self.calls
+        self.assertEqual((news["engines"], news["categories"], news["time_range"]),
+                         (SETTINGS.news_engines, None, None))                          # 新聞引擎不限時間
+        self.assertEqual((recent["engines"], recent["categories"], recent["time_range"]),
+                         (SETTINGS.news_recent_engines, None, SETTINGS.news_recent_time_range))   # 一般引擎限最近一段
+        self.assertEqual((SETTINGS.news_recent_engines, SETTINGS.news_recent_time_range), ("yahoo", "month"))
+        self.assertNotIn("bing news", SETTINGS.news_engines + "," + SETTINGS.news_recent_engines,
+                         "bing news 不給日期、常解析失敗")
+
+    async def test_news_asks_both_sides_at_once(self):
+        started = []
+        both = asyncio.Event()
+
+        async def slow_fetch(query, **kwargs):
+            started.append(kwargs["engines"])
+            if len(started) == 2:
+                both.set()
+            await asyncio.wait_for(both.wait(), 1)       # 一路查完才送另一路的話，這裡等不到
+            return outcome([hit(len(started), kwargs["engines"][0]), hit(9, kwargs["engines"][0])])
+
+        with mock.patch("llm.retrievers.web.search.fetch_web_results", side_effect=slow_fetch):
+            result = await search_web("颱風", settings=SETTINGS, categories="news")
+        self.assertEqual(started, [SETTINGS.news_engines, SETTINGS.news_recent_engines])
+        self.assertEqual(len(result.results), 4)
 
     async def test_news_is_newest_first_with_undated_results_last(self):
         self.replies = [outcome([hit(1, date="2026-10-10"), hit(2, date="2026-10-16"), hit(3), hit(4, date="2026-10-14")]),
@@ -83,6 +104,14 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([r.title for r in result.results], ["a2", "a4", "a1", "a3", "b9"])
         self.assertNotIn("fallback", result.meta, "合起來夠多就不補查")
+
+    async def test_dated_results_from_the_general_engine_are_sorted_with_the_news(self):
+        self.replies = [outcome([hit(1, date="2026-11-01"), hit(2, date="2026-11-20")]),
+                        outcome([hit(7, "y"), hit(8, "y", date="2026-11-25T08:00:00+08:00"), hit(9, "y", date="2026-11-10")])]
+
+        result = await search_web("台積電 營收", settings=SETTINGS, categories="news")
+
+        self.assertEqual([r.title for r in result.results], ["y8", "a2", "y9", "a1", "y7"])
 
     async def test_news_is_sorted_over_more_than_the_top_k_before_cutting(self):
         # SearXNG 回的是相關度順序；只抓前 5 筆再排，相關度第 6 名以後的新聞永遠進不來
@@ -111,8 +140,8 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
                                                          "unresponsive_engines": [list(item) for item in silent]})
 
         dated_timeout = side("duckduckgo news", error="timeout")
-        undated_silent = side("bing news", silent=[("bing news", "Suspended: timeout")])
-        self.replies = [dated_timeout, undated_silent, outcome([], error="timeout"),
+        recent_silent = side("yahoo", silent=[("yahoo", "Suspended: timeout")])
+        self.replies = [dated_timeout, recent_silent, outcome([], error="timeout"),
                         side("duckduckgo news"), outcome([hit(1, "b")]), outcome([])]   # 重查：結果少，照樣補查
         with mock.patch("llm.retrievers.web.search.asyncio.sleep", new=mock.AsyncMock()):
             result = await search_web("颱風", settings=SETTINGS, categories="news")
@@ -121,9 +150,9 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         self.calls.clear()
         web_search_module._cache.clear()
-        self.replies = [dated_timeout, side("bing news"), outcome([], error="timeout")]
+        self.replies = [dated_timeout, side("yahoo"), outcome([], error="timeout")]
         result = await search_web("颱風 2", settings=SETTINGS, categories="news")
-        self.assertIsNone(service_broken(result), "沒日期那一路的引擎有回應、只是查不到：不算壞")
+        self.assertIsNone(service_broken(result), "一般引擎那一路有回應、只是查不到：不算壞")
         self.assertNotIn("retried_after", result.meta)
 
     async def test_news_with_one_side_failing_is_not_a_failed_search(self):
@@ -133,7 +162,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(result.meta["error"])
         self.assertEqual(len(result.results), 3)
-        self.assertEqual(result.meta["undated"]["result_count"], 3)
+        self.assertEqual(result.meta["recent"]["result_count"], 3)
 
     async def test_too_few_narrow_results_are_topped_up_from_general_engines(self):
         self.replies = [outcome([hit(1), hit(2)]),

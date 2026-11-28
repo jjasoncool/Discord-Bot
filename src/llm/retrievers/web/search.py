@@ -1,9 +1,23 @@
-"""一次網路搜尋：依路由挑引擎 → 查 SearXNG → 窄路由結果太少就換通用引擎補。
+"""一次網路搜尋：依路由挑引擎 → 查 SearXNG → 窄路由結果太少就換通用引擎補；這次壞了而且可能是一時的就重查一次。
 
-/askai 的兩種用法共用這一份（開關 `askai_web_search_mode`）：關鍵字模式由 `intent.should_search` 決定要不要查、
-用 `intent._ROUTE_RULES` 路由，查完塞進 prompt；工具模式由模型決定要不要查、選題目類型，路由寫在 `tools._KINDS`
-（兩張表刻意分開：關鍵字模式是保留下來退回用的舊做法）。兩種用法共用的是「怎麼查、結果太少怎麼補查、快取」這一份。
-新聞的查法另在 `_search_news`：有日期的引擎不限時間、照日期新到舊排，沒日期的引擎用自己的時間條件、排在後面。
+架構定位：LLM 技術層（`llm/retrievers/web`）。上層：`tools.WebSearchTools`（工具模式：/askai、插話、search-mcp 的
+`internet_search`）、/askai 的關鍵字模式（`commands.llm_commands`）、狀態面板的網路搜尋重測（`commands.admin_status`）。
+下層：`searxng.fetch_web_results`（只有這裡叫它）。
+
+介面：
+- `await search_web(query, *, settings, categories=, time_range=, language=, engines=, logger_override=)` →
+  `WebRetrievalOutcome`：失敗不丟例外，原因在 `meta["error"]`。
+
+規則：
+- 兩種用法共用「怎麼查、結果太少怎麼補查、重查、快取」這一份；路由各自一張表：關鍵字模式由 `intent.should_search`
+  決定要不要查、用 `intent._ROUTE_RULES` 路由，工具模式由模型選題目類型、路由寫在 `tools._KINDS`（關鍵字模式是保留下來
+  退回用的舊做法，兩張表刻意分開）。
+- 同一個查詢（同字串、同路由）`settings.cache_seconds` 內直接回上次的結果；出錯、0 筆、有引擎沒回應的不記。
+
+例外與決策：
+- 新聞（`_search_news`）兩路同時送：新聞引擎有日期、不限時間（限一週會把最準的新聞引擎整個擋掉）；一般引擎限最近
+  `news_recent_time_range`，補新聞引擎漏掉的題目或逾時的那幾次，日期從摘要開頭讀（`searxng.snippet_date`）。兩路合起來
+  照日期新到舊排、沒日期的接在後面。送 engines 不送 categories：同送時 SearXNG 取聯集，會把停用的引擎一起叫來陪跑。
 """
 
 from __future__ import annotations
@@ -92,22 +106,24 @@ def _newest_first(results: list[WebResult]) -> list[WebResult]:
 
 async def _search_news(query: str, *, settings: Any, time_range: str | None, language: str | None,
                        log: logging.Logger) -> WebRetrievalOutcome:
-    """新聞：有日期的引擎不限時間（呼叫端沒指定的話）、結果照日期新到舊排——限一週會把最準的新聞引擎整個擋掉，
-    不限又會混進舊文，照日期排兩邊都顧到。不給日期的引擎排不了，另外一次請求、用它自己支援的時間條件，結果接在
-    有日期的後面。送 engines 不送 categories：同送時 SearXNG 取聯集，會把停用的引擎一起叫來陪跑。"""
-    # 有日期的多抓幾倍再排：SearXNG 回的是相關度順序，只抓 top_k 再排，排在後面的新聞永遠進不來
-    dated = await fetch_web_results(query, settings=settings, engines=settings.news_engines, categories=None,
-                                    limit=settings.top_k * 4, time_range=time_range, language=language,
-                                    logger_override=log)
-    if not settings.news_undated_engines:
+    """新聞：新聞引擎與限最近一段時間的一般引擎同時查，合起來照日期新到舊排、沒日期的接在後面（理由見模組說明）。
+    呼叫端指定了時間範圍時兩路都用它。"""
+    # 兩路都多抓幾倍再排：SearXNG 回的是相關度順序，只抓 top_k 再排，排在後面的新聞永遠進不來
+    news = fetch_web_results(query, settings=settings, engines=settings.news_engines, categories=None,
+                             limit=settings.top_k * 4, time_range=time_range, language=language, logger_override=log)
+    if not settings.news_recent_engines:
+        dated = await news
         return WebRetrievalOutcome(results=_newest_first(dated.results)[: settings.top_k], meta=dated.meta,
                                    answers=dated.answers)
-    undated = await fetch_web_results(query, settings=settings, engines=settings.news_undated_engines,
-                                      categories=None, time_range=settings.news_undated_time_range,
-                                      language=language, logger_override=log)
+    recent_range = time_range or settings.news_recent_time_range
+    dated, recent = await asyncio.gather(
+        news,
+        fetch_web_results(query, settings=settings, engines=settings.news_recent_engines, categories=None,
+                          limit=settings.top_k * 4, time_range=recent_range, language=language, logger_override=log),
+    )
     seen = {r.url for r in dated.results}
-    results = (_newest_first(dated.results) + [r for r in undated.results if r.url not in seen])[: settings.top_k]
-    both_failed = bool(dated.meta.get("error") and undated.meta.get("error"))
+    results = _newest_first(dated.results + [r for r in recent.results if r.url not in seen])[: settings.top_k]
+    both_failed = bool(dated.meta.get("error") and recent.meta.get("error"))
     meta = {
         **dated.meta,
         "result_count": len(results),
@@ -115,14 +131,14 @@ async def _search_news(query: str, *, settings: Any, time_range: str | None, lan
         "error": dated.meta.get("error") if both_failed else None,
         # 兩路的引擎都算這次要用的；出錯那一路的引擎當成沒回應（原因是那個錯）：兩路都沒查成時 `service_broken`
         # 才看得出這次壞了，重查與 Claude 備援才會接手
-        "engines": ",".join(name for side in (dated, undated) for name in _engine_names(side)),
-        "unresponsive_engines": [*_silent_engines(dated), *_silent_engines(undated)],
+        "engines": ",".join(name for side in (dated, recent) for name in _engine_names(side)),
+        "unresponsive_engines": [*_silent_engines(dated), *_silent_engines(recent)],
         "dated": {"engines": dated.meta.get("engines"), "result_count": len(dated.results),
                   "error": dated.meta.get("error")},
-        "undated": {"engines": undated.meta.get("engines"), "time_range": settings.news_undated_time_range,
-                    "result_count": len(undated.results), "error": undated.meta.get("error")},
+        "recent": {"engines": recent.meta.get("engines"), "time_range": recent_range,
+                   "result_count": len(recent.results), "error": recent.meta.get("error")},
     }
-    return WebRetrievalOutcome(results=results, meta=meta, answers=dated.answers or undated.answers)
+    return WebRetrievalOutcome(results=results, meta=meta, answers=dated.answers or recent.answers)
 
 
 def _engine_names(outcome: WebRetrievalOutcome) -> list[str]:

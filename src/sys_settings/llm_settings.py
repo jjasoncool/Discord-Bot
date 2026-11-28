@@ -427,12 +427,12 @@ class AskAIWebSettings(BaseSettings):
     # 名單依 24 小時穩定度測試收斂：yahoo 72 次全查得到、全對題；duckduckgo 97%（偶爾真人驗證）。
     # bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；yandex 查得到但也回過成人網站
     default_engines: str = "yahoo,duckduckgo"
-    # 新聞：有日期的引擎不限時間、結果照日期新到舊排（duckduckgo news 全附日期、七成是一週內的）；
-    # 不給日期的引擎排不了，保留它自己支援的一週條件、排在有日期的後面（怎麼合併見 search._search_news）。
-    # reuters 升級後回 401，拿掉
+    # 新聞兩路同時查（怎麼合併見 search._search_news）：新聞引擎不限時間（duckduckgo news 全附日期、七成是一週內的）；
+    # 一般引擎限最近一個月，補新聞引擎查不到或逾時的題目，Yahoo 的日期從摘要開頭讀，合起來照日期新到舊排。
+    # bing news 不給日期、常解析失敗（一個月內 4 次），reuters 升級後回 401，都拿掉；空字串＝只查新聞引擎
     news_engines: str = "duckduckgo news"
-    news_undated_engines: str = "bing news"
-    news_undated_time_range: str = "week"
+    news_recent_engines: str = "yahoo"
+    news_recent_time_range: str = "month"
     # 工具模式的天氣、匯率類型用 SearXNG 內建的專用引擎，答案在回應的 answers（不用註冊、不用授權碼）。
     # openmeteo 在 settings.yml 是 disabled，但明確指定 engines 一樣會跑（10-09 實測）；它只認英文地名
     weather_engines: str = "openmeteo"
