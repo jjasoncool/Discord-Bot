@@ -342,7 +342,7 @@ class Reservation:
 class Notice:
     """新跨過的提醒門檻：哪個對象（`user:<id>`、`pool`＝這期總額）、幾成、已用多少、上限多少。`relaxed`：這期最後幾天
     放寬後的每人上限（每天重算，門檻每天各算一次）；`last_day`：這期最後一天（明天開始新的一期，上限回到 `base_usd`）。`kind`：`level`＝跨過門檻；`raised`＝這一筆讓他這期到達或超過原本的上限、
-    而現在的上限已經放寬（告訴他現在的上限，`ratio` 是 0；這期一次）。"""
+    而現在的上限已經放寬（告訴他現在的上限，`ratio` 是 0；這期一次；同一筆已經送了放寬的門檻提醒時不另送）。"""
 
     scope: str
     ratio: float
@@ -715,7 +715,8 @@ class ClaudeLedger(PgStore):
                     # 到了原本的上限、但上限已經放寬：說一次現在的上限（這期一次）。放寬前就用到或被擋下的人收過「這期的」，
                     # 放寬後再用時才知道還能用
                     cur.execute(_SQL_NOTICE, (start.date(), scope, _RAISED_LEVEL))
-                    if cur.fetchone() is not None:
+                    # 同一筆已經送了放寬的門檻提醒（裡面就有現在的上限）：記下這期說過了，不另送一則
+                    if cur.fetchone() is not None and not any(n.scope == scope for n in notices):
                         notices.append(Notice(scope=scope, ratio=_RAISED_LEVEL, used=used, limit=limit, kind="raised",
                                               **words))
         return Settled(cost_usd=cost, notices=notices)
@@ -870,7 +871,7 @@ def notice_line(notice: Notice) -> str:
     """給乾爹看的一句：個人額度用到幾成、用完了要等到什麼時候；這期最後幾天放寬時講「今天的」（`relaxed_next`）。"""
     used, limit = f"${notice.used:.2f}", _usd(notice.limit)
     if notice.kind == "raised":
-        return f"這期最後幾天乾爹額度放寬了：現在上限 {limit}（已用 {used}），每天照這期剩下的錢重算。"
+        return f"乾爹額度放寬了：現在上限 {limit}（已用 {used}；{RELAXED_RULE}），{relaxed_next(notice.last_day, notice.base_usd)}"
     if notice.ratio >= 1.0:
         if notice.relaxed:
             return f"你今天的乾爹額度用完了（{used}／{limit}），{relaxed_next(notice.last_day, notice.base_usd)}"

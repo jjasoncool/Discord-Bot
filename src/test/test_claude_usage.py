@@ -444,9 +444,9 @@ class LedgerTests(unittest.TestCase):
         self.ledger.reserve(b, 1.0)
         self.assertEqual(5.0, self.ledger.budget_today().person_usd, "最後幾天：乾爹這期能用的 10 ÷ 2 人")
         settled = self.ledger.settle(self.ledger.reserve(self.a, 3.5), [cu.UsagePart("m-a", output_tokens=300_000)])
-        self.assertEqual([("user:111", 0.8, 5.0, "level"), ("user:111", 0.0, 5.0, "raised")],
+        self.assertEqual([("user:111", 0.8, 5.0, "level")],
                          [(n.scope, n.ratio, round(n.limit, 6), n.kind) for n in settled.notices],
-                         "門檻照放寬後的上限：已用 4、上限照樣 5，不因為自己花了就縮；這筆之前已用 1＝原本的上限，告訴他放寬了")
+                         "門檻照放寬後的上限：已用 4、上限照樣 5，不因為自己花了就縮；那則已經帶了現在的上限，不另送放寬那則")
         with self.assertRaises(cu.QuotaExceeded) as ctx:
             self.ledger.reserve(self.a, 1.1)
         self.assertEqual("user_today", ctx.exception.scope, "放寬後的上限照樣擋，講的是今天的")
@@ -573,6 +573,10 @@ class LedgerTests(unittest.TestCase):
         settled = self.ledger.settle(self.ledger.reserve(self.a, 9.5), [cu.UsagePart("m-a", output_tokens=1_000_000)])
         [full] = [n for n in settled.notices if n.scope == "user:111" and n.ratio == 1.0]
         self.assertEqual("你今天的乾爹額度用完了（$10.00／$10），明天開始新的一期，上限回到 $1。", cu.notice_line(full))
+        self.assertEqual([], [n for n in settled.notices if n.kind == "raised"], "同一筆不再另送放寬那則，免得兩句矛盾")
+        raised = cu.Notice("user:111", 0.0, 1.2, 10.0, relaxed=True, kind="raised", last_day=True, base_usd=1.0)
+        self.assertEqual("乾爹額度放寬了：現在上限 $10（已用 $1.20；這期最後幾天上限每天重算），明天開始新的一期，上限回到 $1。",
+                         cu.notice_line(raised))
         self.clock[0] = datetime(2026, 11, 29, 12, tzinfo=APP_TZ)
         self.assertFalse(self.ledger.budget_today().last_day)
 
@@ -614,7 +618,7 @@ class LedgerTests(unittest.TestCase):
                    cu.Notice("user:111", 0.0, 10.2, 48.5, relaxed=True, kind="raised")]
         self.assertEqual(["你今天的乾爹額度已用到 80%（$40.00／$48.50）。",
                           "你今天的乾爹額度用完了（$48.60／$48.50），明天會照這期剩下的錢重算上限。",
-                          "這期最後幾天乾爹額度放寬了：現在上限 $48.50（已用 $10.20），每天照這期剩下的錢重算。"],
+                          "乾爹額度放寬了：現在上限 $48.50（已用 $10.20；這期最後幾天上限每天重算），明天會照這期剩下的錢重算上限。"],
                          [cu.notice_line(n) for n in relaxed], "放寬期間：講今天的、明天重算，不叫人等到下次結算日")
 
     def test_each_threads_cost_is_summed_across_periods(self):
