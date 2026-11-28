@@ -99,6 +99,9 @@ class WebSearchToolsTests(unittest.TestCase):
                    "不是紀錄"]
         self.assertEqual(["u1", "u2", "u3", "u4", "u5"], fallback_sources(records), "照順序去重、最多 5 個")
         self.assertEqual([], fallback_sources(None))
+        self.assertEqual(["u1", "u2", "h1"], fallback_sources(records[:2], also=["u2", "h1", "h1", ""]),
+                         "交給 Hermes 時轉送端點記的來源一起算：去重、照順序接在後面")
+        self.assertEqual(["u1", "u2", "u3", "u4", "u5"], fallback_sources(records, also=["h1"]), "一起算上限")
         self.assertEqual("來源：<https://a.example> <https://b.example>",
                          source_note(["https://a.example", "https://b.example"]), "角括號讓 Discord 不展開預覽")
 

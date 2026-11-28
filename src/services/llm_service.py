@@ -18,7 +18,7 @@
 - `ClaudeCall`／`claude_call(call)`：這段期間（同一個 task 裡）送 Claude 的請求算誰的、思考深淺、輸出上限、快取點；
   模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
 - `LLMService.prompt_bundle(prompt, system, tool_instructions=, has_tools=, **context)`：組一題的 prompt bundle（`generate_reply`
-  用它，交給 Hermes 的對話也用同一份）。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、停用中、
+  用它，交給 Hermes 的對話也用同一份）；`PROMPT_FIELDS`：`generate_reply` 的參數裡屬於 prompt 的那幾個。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、停用中、
   只給本地的守則）；`claude_failure_result(kind, detail, log, messages)`：Claude 沒答的結果。
 - `hermes_job_input(bundle)` → （instructions, input）：一題交給 Hermes 時送什麼；`hermes_reply_result(status, output, failure,
   refusal, bundle)`：Hermes 做完的樣子換成 `GenerateReplyResult`（種類跟直接打 Claude 的一樣，`local_reason` 照用；算不算
@@ -56,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import inspect
 import json
 import logging
 import time
@@ -141,7 +142,8 @@ def collect_reasoning() -> Iterator[list[str]]:
 class ClaudeCall:
     """送 Claude 的請求算誰的、怎麼送：`effort` 思考深淺（乾爹串 low、/askai 高階 medium）、`max_tokens` 沒給時的輸出上限
     （思考也算在裡面，至少留 16K）、`cache_ttl` system 的快取時間、`cache_tail` 最後一則 user 要不要也下快取點（同一題的
-    工具輪適合，聊天的滑動視窗不要）。`notices` 收結算時新跨過的提醒門檻、`spent_usd` 收這段期間花了多少。"""
+    工具輪適合，聊天的滑動視窗不要）。`notices` 收結算時新跨過的提醒門檻、`spent_usd` 收這段期間花了多少、`sources`
+    收交給 Hermes 時用到的 Claude 網搜來源（直接打的網搜來源記在網搜工具的呼叫紀錄）。"""
 
     charge: Charge
     effort: str = "medium"
@@ -150,6 +152,7 @@ class ClaudeCall:
     cache_tail: bool = False
     notices: list[Notice] = field(default_factory=list)
     spent_usd: float = 0.0
+    sources: list[str] = field(default_factory=list)
 
 
 _CLAUDE_CALL: ContextVar[Optional[ClaudeCall]] = ContextVar("claude_call", default=None)
@@ -237,6 +240,13 @@ def _get_claude_client() -> ClaudeClient:
         settings = ClaudeSettings()
         _claude_client = ClaudeClient(keys={"sponsor": settings.sponsor_api_key, "nightly": settings.nightly_api_key})
     return _claude_client
+
+
+#: `generate_reply` 的參數裡組 prompt 用的那幾個（其餘是送請求用的：模型、思考、上限…）。交給 Hermes 的對話照它把
+#: 同一組參數分成 prompt 與請求兩半；照 `build_prompt_bundle` 的參數算，那邊加了欄位這裡跟著有
+PROMPT_FIELDS = frozenset({"prompt", "system"}) | frozenset(
+    name for name in inspect.signature(build_prompt_bundle).parameters
+    if name not in {"safety_rules", "latest_open_tag", "latest_close_tag", "user_query_text", "has_tools"})
 
 
 def claude_failure_result(kind: str, detail: Any, prompt_record_log: str,

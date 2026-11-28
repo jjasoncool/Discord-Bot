@@ -578,6 +578,20 @@ class SharedPiecesTests(unittest.TestCase):
             self.assertEqual("工具規則", LLMService.prompt_bundle(svc, "問題", None, tool_instructions="工具規則")["system"])
         self.assertEqual(3, build.call_count)
 
+    def test_the_prompt_fields_are_what_generate_reply_hands_to_the_bundle(self):
+        """交給 Hermes 的對話照 `PROMPT_FIELDS` 把同一組參數分成 prompt 與請求兩半：prompt 的每一個都要進得去
+        `prompt_bundle`、送請求的（模型、思考、上限…）一個都不能混進去。"""
+        import inspect
+
+        from services.llm_service import PROMPT_FIELDS
+
+        reply_params = set(inspect.signature(LLMService.generate_reply).parameters) - {"self"}
+        self.assertLessEqual(PROMPT_FIELDS, reply_params, "prompt 的欄位都是 generate_reply 收的")
+        for name in ("prompt", "system", "chat_context", "images", "asker_profile", "knowledge_context", "today"):
+            self.assertIn(name, PROMPT_FIELDS)
+        for name in ("model", "think", "max_tokens", "keep_alive", "trace_id", "tool_runner", "reasoning_effort"):
+            self.assertNotIn(name, PROMPT_FIELDS)
+
     def test_the_claude_failure_result(self):
         from services.llm_service import claude_failure_result
 

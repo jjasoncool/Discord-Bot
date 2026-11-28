@@ -52,7 +52,8 @@ from llm.client.tool_calls import combine_runners  # noqa: E402
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
 from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
 from services import llm_service  # noqa: E402
-from services.claude_usage import SPONSOR, Notice  # noqa: E402
+from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
+from services.hermes_jobs import JobResult  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 
 
@@ -96,6 +97,17 @@ class _FakeLLM:
         self.results: list[GenerateReplyResult] = []   # 有放就依序回（高階沒答、改用本地再答一次）
         self.claude_calls = []        # 每次叫模型時生效的 Claude 帳（`claude_call`）
         self.during_call = None       # 叫模型時順便做的事（例如結算時跨過額度門檻）
+        self.bundles = []             # 交給 Hermes 那條組過的 prompt
+
+    def prompt_bundle(self, prompt, system=None, *, tool_instructions="", has_tools=False, **context):
+        """交給 Hermes 那條組的 prompt：system 接工具規則，user 帶聊天紀錄與題目（跟真的一樣的形狀，內容簡化）。"""
+        self.bundles.append({"prompt": prompt, "system": system, "tool_instructions": tool_instructions,
+                             "has_tools": has_tools, **context})
+        full = f"{system}\n\n{tool_instructions}" if tool_instructions else system
+        user = "\n".join([*(context.get("chat_context") or []), prompt])
+        return SimpleNamespace(messages=[{"role": "system", "content": full},
+                                         {"role": "user", "content": user, "images": context.get("images")}],
+                               prompt_record_log="HERMES PROMPT LOG")
 
     def resolve_request_model(self):
         self.model_asked += 1
@@ -166,7 +178,7 @@ class _Harness:
         self.foreground = 0          # 標記前景（本地大模型）活動幾次
         self.switch = SimpleNamespace(askai_web_search_mode=web_mode, askai_intel_search_mode=intel_mode,
                                       askai_rerank_mode="off", askai_chat_search_mode=chat_mode,
-                                      askai_image_read_mode=image_mode)
+                                      askai_image_read_mode=image_mode, claude_route="direct")
         self.chat_tool_kwargs = None
         self.web_tool_kwargs = None
         self.web_tool_calls = [{"kind": "general", "query": "q"}]   # 網搜工具的呼叫紀錄
@@ -192,7 +204,7 @@ class _Harness:
 
     def _web_tools(self, **kwargs):
         self.web_tool_kwargs = kwargs
-        return SimpleNamespace(calls=self.web_tool_calls)
+        return SimpleNamespace(calls=self.web_tool_calls, instructions="【網搜規則】")
 
     async def _search_web(self, query, **kwargs):
         self.web_calls.append((query, kwargs))
@@ -212,7 +224,8 @@ class _Harness:
 
     def _chat_tools(self, **kwargs):
         self.chat_tool_kwargs = kwargs
-        return SimpleNamespace(calls=[{"mode": "phrase", "query": "好了啦", "result_count": 3}])
+        return SimpleNamespace(calls=[{"mode": "phrase", "query": "好了啦", "result_count": 3}], tools=[CHAT_SEARCH_TOOL],
+                               instructions="【聊天規則】")
 
     def _file_logger(self, *, name, **kwargs):
         return self.file_logs.setdefault(name, mock.Mock())
@@ -731,6 +744,153 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         h = await self._harness().run(question="嗨", note=lc.PREMIUM_NOT_SPONSOR)
         self.assertEqual("主模型", h.prompt["model"])
         self.assertTrue(h.sent[0].endswith(f"-# {lc.PREMIUM_NOT_SPONSOR}"))
+
+
+class _FakeChatJobs:
+    """交給 Hermes 的對話工作（`HermesJobs`）的替身：記下每件、照設定先叫排隊中與開始，回設定好的結果。"""
+
+    def __init__(self):
+        self.specs = []
+        self.result = None
+        self.block = None
+        self.queued = False
+        self.cancelled = False
+        self.events = []
+
+    async def run(self, spec, on_started=None, on_queued=None):
+        self.specs.append(spec)
+        if self.queued and on_queued is not None:
+            self.events.append("queued")
+            await on_queued()
+        if on_started is not None:
+            self.events.append("started")
+            await on_started("run_1")
+        if self.block is not None:
+            try:
+                await self.block.wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+        return self.result or JobResult(job_id=spec.job_id, status="completed", output="Hermes 的回答")
+
+
+class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
+    """開關 claude_route 是 hermes：高階題開成一件 Hermes 的對話工作，不叫 bot 自己的工具輪；結果照直接打 Claude 的
+    方式送出或改用本地（原因、額度門檻、網搜來源一樣）；按取消就叫停那件。"""
+
+    def _harness(self, **kwargs):
+        h = _Harness(**kwargs)
+        h.switch.claude_route, h.switch.claude_mode = "hermes", "on"
+        stack = contextlib.ExitStack()
+        for patch in h.patches():
+            stack.enter_context(patch)
+        self.addCleanup(stack.close)
+        h.jobs = h.cog._hermes_chat = _FakeChatJobs()
+        return h
+
+    async def test_the_question_becomes_one_chat_job(self):
+        h = await self._harness(web_mode="tool", intel_mode="on", chat_mode="on").run(question="今汐怎麼配隊", model=SONNET)
+        self.assertEqual([], h.llm.calls, "不叫 bot 自己的工具輪")
+        spec = h.jobs.specs[0]
+        self.assertTrue(spec.job_id.startswith("chat-"))
+        self.assertEqual(("chat", SONNET, {"reasoning_effort": "medium"}, 16000),
+                         (spec.profile, spec.model, spec.model_options, spec.max_output_tokens))
+        self.assertEqual((lc.HERMES_SETTINGS.chat_budget_usd, lc.HERMES_SETTINGS.chat_max_seconds, None,
+                          lc.HERMES_SETTINGS.chat_poll_seconds),
+                         (spec.budget_usd, spec.max_seconds, spec.wrap_up_at, spec.poll_seconds))
+        self.assertEqual((SPONSOR, "askai_premium", "1111"), (spec.charge.workspace, spec.charge.feature,
+                                                              spec.charge.user_id))
+        self.assertTrue(spec.charge.ref.startswith("ask-"), "帳上記這題的 trace_id")
+        self.assertTrue(spec.instructions.startswith(f"SYSTEM:{SONNET}"), "系統提示詞照 Claude 組、整段當 instructions")
+        for rules in ("【網搜規則】", "【聊天規則】", "mcp__bot_chat__chat_search"):
+            self.assertIn(rules, spec.instructions)
+        self.assertIn("今汐怎麼配隊", spec.input)
+        self.assertIn(DISCORD_CONTEXT[0]["content"], spec.input, "聊天紀錄照帶")
+        self.assertIn("mcp__bot_chat__chat_search", spec.allowed_tools)
+        self.assertIn("mcp__intel__internet_search", spec.allowed_tools)
+        self.assertEqual(frozenset({"chat_search"}), spec.tool_names)
+        self.assertTrue(spec.log_queries, "/askai 本來就記查詢字")
+        self.assertIn("💬 **回答（高階 Sonnet 5.5）：** Hermes 的回答", h.sent[0])
+        self.assertEqual({"job_id": spec.job_id, "status": "completed", "failure": None, "refusal": None,
+                          "tool_calls": []}, h.history[0]["intel_meta"]["hermes"])
+
+    async def test_a_local_question_does_not_go_to_hermes(self):
+        h = await self._harness().run(question="嗨")
+        self.assertEqual([], h.jobs.specs)
+        self.assertEqual(1, len(h.llm.calls))
+
+    async def test_when_hermes_could_not_answer_the_local_model_answers_with_the_reason(self):
+        cases = [
+            (JobResult("j", "completed", output="I hit a quota error", failure=("claude_quota", "user")),
+             lc.PREMIUM_PERSON_QUOTA),
+            (JobResult("j", "completed", output="", failure=("claude_unavailable", "job_budget")), lc.PREMIUM_UNAVAILABLE),
+            (JobResult("j", "start_failed"), lc.PREMIUM_UNAVAILABLE),
+        ]
+        for result, note in cases:
+            with self.subTest(failure=result.failure, status=result.status):
+                h = self._harness()
+                h.jobs.result = result
+                await h.run(question="嗨", model=SONNET)
+                self.assertEqual(["主模型"], [c["model"] for c in h.llm.calls], "改用本地再答一次")
+                self.assertTrue(h.sent[0].endswith(f"-# {note}"))
+                self.assertNotIn("quota error", h.sent[0], "Hermes 自己收尾的英文不當回答")
+
+    async def test_a_refusal_stands(self):
+        h = self._harness()
+        h.jobs.result = JobResult("j", "completed", output="", refusal="cyber")
+        await h.run(question="越界的問題", model=SONNET)
+        self.assertEqual([], h.llm.calls)
+        self.assertIn(llm_service.CLAUDE_REPLIES["claude_refusal"], h.sent[0])
+
+    async def test_a_failed_check_before_sending_starts_no_job(self):
+        h = self._harness()
+        h.switch.claude_mode = "off"
+        await h.run(question="嗨", model=SONNET)
+        self.assertEqual([], h.jobs.specs, "總開關關著：不開工作")
+        self.assertTrue(h.sent[0].endswith(f"-# {lc.PREMIUM_PAUSED}"))
+
+    async def test_cancelling_stops_the_job_and_sends_nothing(self):
+        h = self._harness()
+        h.jobs.block = asyncio.Event()
+        cancel = asyncio.Event()
+        run = asyncio.create_task(h.run(question="嗨", model=SONNET, cancel_event=cancel))
+        for _ in range(200):
+            if h.jobs.specs or run.done():
+                break
+            await asyncio.sleep(0)
+        cancel.set()
+        await asyncio.wait_for(run, timeout=5)
+        self.assertEqual(1, len(h.jobs.specs))
+        self.assertTrue(h.jobs.cancelled, "那件被取消（HermesJobs 會叫停、刪 session）")
+        self.assertEqual([], h.sent)
+
+    async def test_the_askers_notices_and_the_jobs_sources_are_added(self):
+        h = self._harness()
+        h.jobs.result = JobResult("j", "completed", output="答案", notices=[Notice("user:1111", 0.8, 8.0, 10.0)],
+                                  sources=["https://a.example/1"], spent_usd=0.12)
+        await h.run(question="輝達財報", model=SONNET)
+        self.assertTrue(h.sent[0].endswith("-# 你這期的乾爹額度已用到 80%（$8.00／$10）。\n-# 來源：<https://a.example/1>"),
+                        h.sent[0])
+
+    async def test_a_sponsor_thread_job_thinks_low_and_keeps_queries_out_of_the_log(self):
+        h = self._harness(chat_mode="on")
+        interaction = _interaction()
+        tools = await h.cog.askai_tools(guild=interaction.guild, user=interaction.user, model=SONNET, trace_id="sp-1",
+                                        ref="777")
+        self.assertTrue(tools.hermes)
+        claude = llm_service.ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id="1111", ref="777"), effort="low")
+        h.jobs.result = JobResult("j", "completed", output="好喔",
+                                  tool_calls=[{"tool": "chat_search", "outcome": "ok", "elapsed_ms": 5}])
+        with self.assertLogs(lc.logger, "INFO") as logs:
+            result = await h.cog.tool_reply(tools, question="祕密的問題", claude=claude, cancel_event=None, trace_id="sp-1",
+                                            log_queries=False, prompt="祕密的問題", system="SYSTEM", model=SONNET, think=True,
+                                            keep_alive="1h", max_tokens=16000, chat_context=["[11/26] 甲#1111: 上次的問題"])
+        spec = h.jobs.specs[0]
+        self.assertEqual(({"reasoning_effort": "low"}, "777", False), (spec.model_options, spec.charge.ref, spec.log_queries))
+        self.assertNotIn("think", h.llm.bundles[0], "送請求的參數不進 prompt")
+        self.assertEqual("好喔", result.reply)
+        self.assertNotIn("祕密", "\n".join(logs.output))
+        self.assertIn("askai Hermes 對話 trace=sp-1", "\n".join(logs.output))
 
 
 class AskaiToolReplyTests(unittest.IsolatedAsyncioTestCase):

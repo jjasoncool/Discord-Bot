@@ -401,6 +401,12 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         await self.say()
         self.assertEqual(["好喔\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。\n-# 來源：<https://a.example>"], self.sent_text)
 
+    async def test_sources_a_hermes_job_recorded_are_added(self):
+        """交給 Hermes 時網搜來源記在 claude（轉送端點記的），不在 bot 自己網搜工具的呼叫紀錄裡。"""
+        self.during_call = lambda kwargs: kwargs["claude"].sources.append("https://h.example")
+        await self.say()
+        self.assertEqual(["好喔\n-# 來源：<https://h.example>"], self.sent_text)
+
     async def test_messages_during_a_reply_are_answered_in_the_next_round(self):
         self.engine.block = asyncio.Event()
         channel = self.channel(_msg(OWNER_M, "第一句", 5))

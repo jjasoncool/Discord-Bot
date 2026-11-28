@@ -271,7 +271,9 @@ class ThreadChat:
             return
         if claude is not None:
             notes += [notice_line(n) for n in personal_notices(claude.notices, owner.id)]
-        sources = [] if result.error_kind else fallback_sources(tools.web.calls if tools.web is not None else [])
+        # 網搜來源：bot 自己的網搜記在呼叫紀錄，交給 Hermes 的記在 claude（本地接手時 claude 已經換成 None）
+        sources = [] if result.error_kind else fallback_sources(
+            tools.web.calls if tools.web is not None else [], also=claude.sources if claude is not None else ())
         if sources:
             notes.append(source_note(sources))
         reply = result.reply if result.error_kind else model_text(result.reply, feature="sponsor_chat")

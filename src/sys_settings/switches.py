@@ -63,6 +63,10 @@ class Switches(BaseModel):
     askai_chat_search_mode: Literal["off", "on"] = "off"
     #: Claude（線上模型）總開關：off＝所有送 Claude 的請求在送出前擋下（`claude_off`），各功能退回本地模型；on＝照各功能的開關
     claude_mode: Literal["off", "on"] = "off"
+    #: 乾爹串與 /askai 高階怎麼打 Claude：direct＝bot 自己的工具輪直接打（Claude 客戶端要裝 anthropic 套件）；hermes＝每則
+    #: 開一件 Hermes 的對話工作（對話 profile、經 bot 的轉送打 Claude，聊天搜尋與讀圖經 bot 的工具端點）。沒答時兩條都由
+    #: 本地接手；切回 direct 就退回原本的做法
+    claude_route: Literal["direct", "hermes"] = "direct"
     #: SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜：off＝不用；record＝只記一行、不花錢（先看一陣子
     #: 會用幾次）；on＝真的搜（全功能共用每天 10 次，要 claude_mode 也開著）
     claude_web_fallback_mode: Literal["off", "record", "on"] = "off"

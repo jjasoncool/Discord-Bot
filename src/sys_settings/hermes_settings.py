@@ -71,6 +71,13 @@ class HermesSettings(BaseSettings):
     chat_profile: str = "chat"
     #: 對話 profile 的 API server 金鑰（`HERMES_CHAT_API_KEY`）：具名的 profile 不沿用預設那份的金鑰；空字串＝叫不到
     chat_api_key: str = ""
+    #: 交給 Hermes 的對話（乾爹串、/askai 高階）每則最多花多少（美元）。轉送端點每次呼叫照這件剩下的預算夾輸出上限、
+    #: 到頂回 402，發問者看到「線上模型暫時用不了」、改由本地接手
+    chat_budget_usd: float = 1.0
+    #: 每則最多跑幾秒，到了叫停（Hermes 停下、刪掉 session 才算結束）
+    chat_max_seconds: float = 180.0
+    #: 多久問一次做完了沒（秒）：對話要回得快
+    chat_poll_seconds: float = 1.0
     #: 同時交給 Hermes 的對話最多幾件，多的在 bot 排隊（Hermes 的 max_concurrent_runs 是 6：對話 4、交辦研究與夜間各 1；
     #: Hermes 滿了直接回 429、不排隊）
     chat_slots: int = 4
