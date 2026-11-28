@@ -1,7 +1,7 @@
 """停機收尾（discord_bot.MyBot.close：docker stop 送 SIGINT 後由 discord.py 呼叫）。
 
 守的底線：
-  1. 順序：先把 raw 備份寫進資料庫 → 停掉爬蟲通知、Telegram 轉發 → discord.py 的關閉（卸載 cog、斷語音、關 Discord 連線）
+  1. 順序：先把 raw 備份寫進資料庫 → 停掉爬蟲通知、Hermes 的工具端點、Telegram 轉發 → discord.py 的關閉（卸載 cog、斷語音、關 Discord 連線）
      → 停掉還在跑的工作 → 同時關共用的 StateDB 與市集資料庫（要在用它們的工作都停了之後；不關的話行程退不出去）
      → 再補寫一次 raw。
   2. Docker 只給 10 秒：每一步（包括 discord.py 的關閉）卡住、失敗都不擋後面，兩個資料庫一定會關；
@@ -28,7 +28,7 @@ from discord.ext import commands  # noqa: E402
 import discord_bot  # noqa: E402
 from music import player as music_player  # noqa: E402
 
-FULL_ORDER = ["raw", "notify", "relay", "discord", "tasks", "statedb", "marketdb", "raw"]
+FULL_ORDER = ["raw", "notify", "hermes_tools", "relay", "discord", "tasks", "statedb", "marketdb", "raw"]
 
 
 async def hang():
@@ -93,12 +93,13 @@ class BotCloseTests(unittest.IsolatedAsyncioTestCase):
     async def test_steps_run_in_order(self):
         bot = discord_bot.MyBot()
         bot._notify_server = self._stopper("notify")
+        bot._hermes_tools = self._stopper("hermes_tools")
         bot.telegram_relay_worker = self._stopper("relay")
 
         with self._patched(self._flush):
             await asyncio.wait_for(bot.close(), timeout=5)
 
-        self.assertEqual(self.order, FULL_ORDER)
+        self.assertEqual(self.order, FULL_ORDER, "Hermes 的工具端點在 discord.py 關之前停")
 
     async def test_stuck_or_failing_steps_do_not_block_closing_the_state_db(self):
         async def flush_stuck():
@@ -162,16 +163,41 @@ class LateStartTests(unittest.IsolatedAsyncioTestCase):
         bot._shutdown_started = True
 
         with mock.patch("services.notify_server.NotifyServer") as notify_server, \
+             mock.patch("services.hermes_tools.HermesTools") as hermes_tools, \
              mock.patch.object(discord_bot, "TelegramMessageRepository") as repository, \
              mock.patch.object(discord_bot, "MessageRelayWorker") as relay_worker:
             await discord_bot.auto_start_notify_server(bot)
+            await discord_bot.auto_start_hermes_tools(bot)
             await discord_bot.auto_start_telegram_relay(bot)
 
         notify_server.assert_not_called()
+        hermes_tools.assert_not_called()
         repository.assert_not_called()
         relay_worker.assert_not_called()
         self.assertIsNone(getattr(bot, "_notify_server", None))
+        self.assertIsNone(getattr(bot, "_hermes_tools", None))
         self.assertIsNone(bot.telegram_relay_worker)
+
+
+class HermesToolsStartTests(unittest.IsolatedAsyncioTestCase):
+    """Hermes 的 bot 工具端點：給聊天搜尋與讀圖的宣告；沒設金鑰不開、不記在 bot 上；重新連線不再開一份。"""
+
+    async def test_started_with_the_two_tools_and_skipped_without_a_key(self):
+        from llm.retrievers.chat_search import CHAT_SEARCH_TOOL
+        from llm.retrievers.images.tools import HERMES_READ_TOOL
+
+        for has_key in (True, False):
+            with self.subTest(has_key=has_key):
+                bot = discord_bot.MyBot()
+                endpoint = mock.Mock()
+                endpoint.start = mock.AsyncMock(return_value=has_key)
+                endpoint.settings.tools_port = 5100
+                with mock.patch("services.hermes_tools.HermesTools", return_value=endpoint) as made:
+                    await discord_bot.auto_start_hermes_tools(bot)
+                    await discord_bot.auto_start_hermes_tools(bot)
+                self.assertEqual([CHAT_SEARCH_TOOL, HERMES_READ_TOOL], made.call_args.args[0])
+                self.assertEqual(has_key, getattr(bot, "_hermes_tools", None) is endpoint)
+                self.assertEqual(1 if has_key else 2, made.call_count, "開了就不再開第二份")
 
 
 if __name__ == "__main__":
