@@ -12,6 +12,7 @@
 - 伺服器資訊：列出頻道、列出身份組是分頁畫面（一頁一頁翻、每頁都放得下、一個不漏不重、分組標題跟著頁走），不連發訊息
 - 文章轉發：監控狀態寫在畫面上；測 API 先選哪個、處理中、結果換成一頁文字；重送一篇用表單、結果寫回畫面；巴哈同步結果寫回畫面
 - AI：本週新升的知識一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁、退回後重列回第一頁，開關關著不讀資料庫；
+  照跑不寫時（開關是 dry_run，或開關是 on 但守門還在照跑不寫）列會升的、沒有退回鈕、說明寫照跑不寫；
   立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
   （名稱或 ID，撞名要講）、主控台只講「開始跑了」；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
   照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
@@ -650,6 +651,61 @@ class ScreenTests(ConsoleTestBase):
         with self.assertLogs(llm_commands.logger, "WARNING"):
             self.assertEqual("⚠️ 夜間資料庫讀不到（看 log）。", await cog.knowledge_promoted(now=now))
             self.assertIn("退回失敗", await cog.revert_knowledge(7))
+
+    async def test_dry_run_lists_what_would_be_promoted_without_revert_buttons(self):
+        from datetime import datetime, timedelta
+        from commands import llm_commands
+        from sys_settings.time_settings import APP_TZ
+
+        now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
+        items = [{"term": "何意味", "category": "meme", "meaning": "原意", "usage": "", "promote": True},
+                 {"term": "沒過的", "category": "meme", "meaning": "x", "usage": "", "promote": False}]
+        runs = [{"mode": "dry_run", "started_at": now - timedelta(days=1), "detail": {"items": items}},
+                {"mode": "on", "started_at": now, "detail": {"items": [dict(items[0], term="寫入模式的")]}}]
+        store = SimpleNamespace(runs_since=lambda since, **kw: runs,
+                                promoted_since=mock.Mock(side_effect=AssertionError("照跑不寫沒有新升的")))
+        cog = llm_commands.PersonalityCommands(bot=None)
+        cog.knowledge_store = store
+        self.enterContext(mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=False))
+        self.enterContext(mock.patch.object(llm_commands.switches, "current",
+                                            return_value=SimpleNamespace(knowledge_mode="dry_run")))
+        text = await cog.knowledge_promoted(now=now)
+        self.assertIsInstance(text, str)
+        self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意", text)
+        self.assertNotIn("沒過的", text)
+        self.assertNotIn("寫入模式的", text)
+        from commands.admin_console import render_knowledge
+        view = render_knowledge(text, dry_run=True)
+        self.assertIn("照跑不寫中", layout_text(view))
+        self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"], "沒有退回鈕")
+
+    async def test_switch_on_but_still_guarded_shows_the_dry_run_results(self):
+        """開關是 on、開寫入的守門還在照跑不寫（晚數不夠、備份沒成功）：這週沒有新升的，改列最近照跑不寫記下會升的，
+        畫面說明也是照跑不寫。最近一輪已經寫入了，就照資料庫列（這週沒升就說沒有）。"""
+        from datetime import datetime, timedelta
+        from commands import llm_commands
+        from sys_settings.time_settings import APP_TZ
+
+        now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
+        item = {"term": "何意味", "category": "meme", "meaning": "原意", "usage": "", "promote": True}
+        runs = [{"mode": "dry_run", "started_at": now - timedelta(days=1), "detail": {"items": [item]}}]
+        store = SimpleNamespace(runs_since=lambda since, **kw: runs, promoted_since=lambda since: [])
+        cog = llm_commands.PersonalityCommands(bot=None)
+        cog.knowledge_store = store
+        self.enterContext(mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=False))
+        self.enterContext(mock.patch.object(llm_commands.switches, "current",
+                                            return_value=SimpleNamespace(knowledge_mode="on")))
+        text = await cog.knowledge_promoted(now=now)
+        self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意", text)
+        self.assertTrue(getattr(text, "dry_run", False))
+        runs.append({"mode": "on", "started_at": now, "detail": {"items": []}})
+        self.assertEqual([], await cog.knowledge_promoted(now=now), "最近一輪寫入了：照資料庫列")
+
+        self.cogs[admin_console.AI_COG] = SimpleNamespace(knowledge_promoted=mock.AsyncMock(
+            return_value=llm_commands.WouldPromote("照跑不寫的結果（還沒寫進資料庫，所以沒有退回鈕）：\n1. 何意味")))
+        view = self.view(await self.press("console:ai:knowledge"))
+        self.assertIn("照跑不寫中", layout_text(view), "說明照清單本身換，不看開關")
+        self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"])
 
     async def test_the_ai_cog_does_not_touch_the_tables_while_switched_off(self):
         """開關都關著：清單與退回都不碰資料庫（碰了就會在正式庫建表），回一句說明。"""

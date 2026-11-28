@@ -1194,6 +1194,140 @@ class EmojiAutofillSettings(BaseSettings):
         """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
         return (init_settings,)
 
+class KnowledgeJobSettings(BaseSettings):
+    """夜間資料庫早晚兩輪與本地補寫（`llm.ambient.ambient_knowledge`）的細項；開關在 settings/switches.json 的
+    `knowledge_mode`（收集與查證）、`knowledge_local_draft_mode`（連不上線上模型時本地補寫草稿）。
+
+    每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（插話與本地 /askai 的網搜備援也記在夜間，月底才不會把
+    夜間工作區用光）。這裡的錢都是「從那個數裡怎麼分」。只吃 class 預設值，理由同 `PersonaAgentSettings`。
+    """
+
+    #: 夜間工作用的線上模型（要在 llm_runtime_config.json 的 claude.models 上）；錢多到品質階梯最上一級才換 `larger_model`
+    model: str = "claude-sonnet-5-5"
+    larger_model: str = "claude-opus-5-5"
+
+    #: 晚上一批交給 Hermes 幾個詞：一批一件工作，批越大每個詞分到的工具輪越少，越小則每批重送一次工作說明
+    terms_per_batch: int = 8
+    #: 剩的錢不到這個數就不開新的一批：一次呼叫的預扣（輸出上限的費用）約 0.16，再少連一輪查詢都做不完；照詞數分到的
+    #: 比這少時也給這麼多（先查前面幾批，查不完的留到下一晚）
+    min_batch_usd: float = 0.35
+    #: 早上整理新聞那一件的預算（照今天能花的再夾一次）；晚上那輪會先替還沒跑的早上留這麼多
+    morning_usd: float = 0.4
+    #: 一晚最多查幾個詞；錢多時（品質階梯第 5 級）放寬到 `rich_terms_per_night`
+    max_terms_per_night: int = 20
+    rich_terms_per_night: int = 40
+    #: 一批最多跑多久（秒），也不會超過時段的結束
+    job_max_seconds: int = 900
+    #: 思考強度：平常低，錢多時（第 4 級）調中
+    reasoning_effort: ReasoningEffort = "low"
+    rich_reasoning_effort: ReasoningEffort = "medium"
+
+    #: 兩個時段（本機時區的 時, 分）。晚上避開 00:00 日記、02:30 週日自動重開機、03:00 補算向量；早上在 04:00～07:30
+    #: 維護與 07:40 備份之後。被重啟打斷的那一輪，同一個時段裡再接一次
+    evening_window: tuple[tuple[int, int], tuple[int, int]] = ((1, 0), (2, 20))
+    morning_window: tuple[tuple[int, int], tuple[int, int]] = ((8, 0), (9, 30))
+    #: 時段剩不到這麼多秒就不開新的一批（一批做不完會被叫停，錢白花）
+    window_tail_seconds: int = 300
+
+    #: 候選回看幾天；錢多時（第 6 級）回看 `rich_candidate_days`，查過沒結論的詞過 `recheck_skipped_days` 天再查一次
+    candidate_days: int = 14
+    rich_candidate_days: int = 30
+    recheck_skipped_days: int = 7
+    #: 每個詞送幾則群友訊息當上下文（第 3 級放寬）；每則截到幾個字
+    samples_per_term: int = 3
+    rich_samples_per_term: int = 6
+    excerpt_chars: int = 200
+    #: 每個詞叫它最多查幾次（第 2 級放寬）：寫在工作說明裡，Hermes 那邊數不到
+    searches_per_term: int = 2
+    rich_searches_per_term: int = 4
+    #: 工作包附近幾天的事件（晚上對時間、早上併同一件事）
+    evening_event_days: int = 7
+    morning_event_days: int = 3
+
+    #: 品質階梯：今天能花的 ÷ 候選數＝每個詞分到的錢（美元），到了門檻依序打開（一級比一級貴）。
+    #: ① 讀網頁全文（search-mcp 的讀全文工具；只有搜尋摘要時引文常被截斷，佐證核對不過）
+    ladder_read_page_usd: float = 0.05
+    #: ② 每個詞多查幾次
+    ladder_more_searches_usd: float = 0.07
+    #: ③ 每個詞多送幾則群友訊息
+    ladder_more_messages_usd: float = 0.09
+    #: ④ 思考強度調中
+    ladder_effort_usd: float = 0.12
+    #: ⑤ 一晚多查幾個詞
+    ladder_more_terms_usd: float = 0.15
+    #: ⑥ 候選回看更久、沒結論的詞到期再查、到期的可信詞義重查
+    ladder_more_candidates_usd: float = 0.2
+    #: ⑦ 換大一級的模型（最貴，最後才開）
+    ladder_larger_model_usd: float = 0.4
+
+    #: 早上的新聞搜尋（SearXNG 的新聞類，只收科技、遊戲、動漫流行文化、重大事件；不放政治字眼）
+    news_queries: tuple[str, ...] = ("科技新聞", "AI 人工智慧", "顯示卡", "手機遊戲", "遊戲 新作", "動漫 新番", "地震", "颱風")
+    #: 每條新聞搜尋之間隔幾秒：連打會讓搜尋引擎把這台擋掉（擋了要冷卻半小時，白天插話與 /askai 也查不到新聞）
+    news_query_gap_seconds: float = 30.0
+    #: 每個來源（一條新聞搜尋、一個爬蟲）最多取幾則
+    per_source_items: int = 15
+    #: 早上每則的摘要截到幾個字
+    news_summary_chars: int = 200
+
+    #: 抓網頁佐證：一頁最多讀多少、最多等幾秒
+    fetch_max_bytes: int = 2 * 1024 * 1024
+    fetch_timeout: float = 15.0
+    #: 引文照「…」切段，每段至少這麼多字才拿來比對（太短的片段到處都找得到，不算證據）
+    quote_min_chars: int = 8
+    #: 升級門檻。公開名詞：通過引文核對的網頁要來自幾個不同的網站（群友自己貼的連結不算）
+    web_min_sites: int = 2
+    #: 群內用語：通過核對的群友訊息至少幾則、來自幾個人（只算主伺服器的訊息）
+    group_min_messages: int = 2
+    group_min_people: int = 2
+    #: 時間對不上：群裡第一次出現在這幾天內，而有日期的網頁佐證全都早於這麼多天，就不升（多半是撞名的舊東西）
+    fresh_first_seen_days: int = 7
+    stale_page_days: int = 730
+
+    #: 寫進資料庫的字：解釋、群裡的用法、別名各自的字數上限；群裡的用法跟工作包的訊息有連續這麼多字一樣就算照抄
+    meaning_max_chars: int = 120
+    usage_max_chars: int = 120
+    alias_max_chars: int = 30
+    max_aliases: int = 5
+    copy_run_chars: int = 20
+    #: 早上的事件：標題、摘要的字數上限
+    title_max_chars: int = 40
+    summary_max_chars: int = 160
+
+    #: 可信詞義過幾天要重查（照類別；沒列到的用 `default_ttl_days`）
+    ttl_days_by_category: dict[str, int] = {"news": 14, "event": 30, "version": 42, "tech": 90, "game": 90, "acg": 90,
+                                            "meme": 180, "group": 180}
+    default_ttl_days: int = 90
+    #: 一晚最多重查幾條到期的
+    recheck_per_night: int = 5
+    #: 熱度看近幾天的候選紀錄
+    heat_days: int = 14
+
+    #: 開寫入（knowledge_mode=on）前至少要照跑不寫做完幾晚；每日備份也要在「備份」那一項是綠的（多久算新照那一項），
+    #: 不然照樣只記不寫
+    dry_run_nights_before_on: int = 3
+
+    #: 本地補寫：當天幾點前做完（04:00 維護的最後一步，之後 07:40 開始備份）、一晚最多幾個詞、每個詞讀幾頁搜尋結果
+    local_draft_deadline: tuple[int, int] = (7, 20)
+    local_draft_max: int = 5
+    local_draft_pages: int = 3
+    #: 本地補寫每次叫模型最多等幾秒
+    local_draft_timeout: int = 300
+
+    model_config = SettingsConfigDict(extra="forbid", frozen=True)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: Any,
+        env_settings: Any,
+        dotenv_settings: Any,
+        file_secret_settings: Any,
+    ) -> Tuple[Any, ...]:
+        """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
+        return (init_settings,)
+
+
 def load_context_safety_rules(path: str | Path) -> LLMContextSafetyRules:
     """讀取並驗證 safety rules JSON（嚴格模式：缺檔或缺值直接拋錯）。"""
     safety_path = Path(path)

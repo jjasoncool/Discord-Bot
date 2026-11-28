@@ -5,6 +5,7 @@
 - 沒有檔案、讀不到時全部用預設（預設是關掉也安全的那邊）
 - 某一項的值寫錯：那一項用預設並記 warning，其他項照用；不認得的名稱記 warning；`_` 開頭的說明不算開關
 - 檔案不見或整份 JSON 寫壞：全部用預設、只記一次 warning，不會讓 bot 起不來（啟動測試刻意不驗線上手改的那份檔）
+- 夜間資料庫的本地補寫預設關、寫錯退回關
 
 執行：
     cd src && python -m unittest test.test_switches -v
@@ -93,6 +94,14 @@ class SwitchesTests(unittest.TestCase):
     def test_defaults_are_safe(self):
         self.assertEqual(switches.Switches().telegram_filter_mode, "off")
         self.assertEqual(switches.Switches().ambient_search_mode, "off")
+        self.assertEqual(switches.Switches().knowledge_local_draft_mode, "off")
+
+    def test_local_drafts_switch_on_and_a_bad_value_falls_back_to_off(self):
+        self.write({"knowledge_local_draft_mode": "on"})
+        self.assertEqual(switches.current().knowledge_local_draft_mode, "on")
+        with self.assertLogs("sys_settings.switches", "WARNING"):
+            self.write({"knowledge_local_draft_mode": "dry_run"})
+            self.assertEqual(switches.current().knowledge_local_draft_mode, "off")
 
 
 if __name__ == "__main__":

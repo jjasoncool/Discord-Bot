@@ -5,6 +5,8 @@
     （先寫待確認、寫佐證，再照升級那條改，升級時間才記得上）；執行紀錄只收認得的欄位，做完一批只記進度
   - 候選：不認得的來源不寫；空的詞略過；詞的小寫存進 term_key（同一個詞不同大小寫歸在一起）、引文與查詢字截短、
     查到的結果存成 JSON；回新寫進幾筆（重複的由資料庫略過）
+  - 本地草稿重查：還是草稿才改寫、寫佐證，通過才照升級那條升（記成夜間寫的）；已經不是草稿就什麼都不寫
+  - 晚上的候選照模式與「多久以前查過的不算」查；本地補寫也是一種執行紀錄；照跑不寫做完幾晚只收認得的種類與模式
   - 資料庫的例外換成 KnowledgeStoreError；表在第一次用到時才建（一次）
   - 測試模式：沒注入資料庫的直接丟錯，碰不到正式的表
 
@@ -134,6 +136,38 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertIn('"url": "https://a.example"', params[4])
         self.assertIn("標題", params[4], "JSON 不轉成 \\u 跳脫，人讀得懂")
         self.assertEqual(0, self.store.add_sightings([]))
+
+    def test_a_draft_is_rewritten_and_promoted_only_while_it_is_still_a_draft(self):
+        sense = ks.Sense(term_id=1, category="tech", meaning="線上重寫的")
+        evidence = [ks.Evidence(sense_id=0, quote="引文", url="https://a.example", verified=True)]
+        self.assertTrue(self.store.confirm_draft(9, sense, evidence, promote=True))
+        self.assertEqual([ks._SQL_CONFIRM_DRAFT, ks._SQL_ADD_EVIDENCE, ks._SQL_SENSE_STATUS], self.db.statements[-3:])
+        self.assertEqual(("trusted", "trusted", "trusted", 9, "nightly"), self.db.params[-1])
+        self.db.statements.clear()
+        self.db.rowcount = 0
+        self.assertFalse(self.store.confirm_draft(9, sense, evidence, promote=True))
+        self.assertEqual([ks._SQL_CONFIRM_DRAFT], self.db.statements, "已經不是草稿：佐證與升級都不寫")
+
+    def test_candidates_runs_and_counts(self):
+        when = ks.datetime(2026, 11, 20, 1, 0)
+        self.store.candidate_keys(since=ks.date(2026, 11, 1), mode="on", limit=5, recheck_before=when)
+        self.assertEqual(when, self.db.params[-1]["recheck_before"])
+        self.assertEqual(7, self.store.start_run("local", mode="dry_run"), "本地補寫也記一輪")
+        self.store.runs_since(when, kinds=("evening",), detail=True)
+        self.assertIn(", detail FROM knowledge.runs", self.db.statements[-1])
+        self.store.runs_since(when)
+        self.assertNotIn("detail", self.db.statements[-1])
+        self.assertEqual(7, self.store.count_runs("evening", mode="dry_run"))
+        self.assertEqual(("evening", "dry_run", "done", 0), self.db.params[-1])
+        self.store.count_runs("evening", mode="dry_run", min_checked=1)
+        self.assertIn("checked >= %s", self.db.statements[-1])
+        self.assertEqual(("evening", "dry_run", "done", 1), self.db.params[-1], "沒核對過任何一項的不算")
+        for kind, mode, status in (("noon", "dry_run", "done"), ("evening", "off", "done"), ("evening", "on", "half")):
+            with self.assertRaises(ValueError):
+                self.store.count_runs(kind, mode=mode, status=status)
+        self.assertEqual({}, self.store.samples_for([]))
+        self.store.senses_due({"news": 14}, default_days=90, now=when, limit=3)
+        self.assertEqual('{"news": 14}', self.db.params[-1]["ttl"])
 
     def test_database_errors_become_store_errors(self):
         self.db.fail = True

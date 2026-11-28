@@ -1369,6 +1369,12 @@ class PromotedSense(NamedTuple):
     line: str
 
 
+class WouldPromote(str):
+    """照跑不寫時晚上那輪記下「會升」的那段文字（沒寫進資料庫，沒有退回鈕）。主控台看 `dry_run` 換說明那一行：開關是 on、
+    但開寫入的守門還在照跑不寫時，畫面也要說是照跑不寫（主控台不 import 這裡，照屬性認）。"""
+    dry_run = True
+
+
 class PersonalityCommands(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -1607,15 +1613,24 @@ class PersonalityCommands(commands.Cog):
 
     async def knowledge_promoted(self, *, now: datetime | None = None) -> list[PromotedSense] | str:
         """近 `KNOWLEDGE_RECENT_DAYS` 天夜間查證後自動升成可信的詞義，新的在前；主控台列給群主退回。
-        開關都關著（不讀、不建表）或讀不到（原因在 log）時回要顯示的一句。"""
+        開關都關著（不讀、不建表）或讀不到（原因在 log）時回要顯示的一句。照跑不寫時資料庫裡沒有新升的，改回 `WouldPromote`：
+        近幾天晚上那輪記下「會升」的條目（沒寫進去，沒有退回鈕）。照跑不寫的時候有兩種：開關是 dry_run，或開關是 on、但開寫入
+        的守門（照跑不寫的晚數不夠、備份最近沒成功）讓最近一輪還在照跑不寫，這時這週也還沒有新升的。"""
         if ambient_knowledge.switched_off():
             return KNOWLEDGE_OFF
         since = (now or datetime.now(APP_TZ)) - timedelta(days=KNOWLEDGE_RECENT_DAYS)
+        mode = switches.current().knowledge_mode
+        if mode == "dry_run":
+            return await self._would_promote(since)
         try:
             rows = await asyncio.to_thread(self._knowledge().promoted_since, since)
+            runs = (await asyncio.to_thread(self._knowledge().runs_since, since, kinds=("evening",), detail=True)
+                    if not rows and mode == "on" else [])
         except KnowledgeStoreError as exc:
             logger.warning("主控台：本週新升的知識讀不到：%s", exc)
             return "⚠️ 夜間資料庫讀不到（看 log）。"
+        if runs and runs[-1].get("mode") == "dry_run":
+            return self._would_promote_text(runs)
         entries = []
         for row in rows:
             text = (row["group_usage"] or row["meaning"] or "").strip().replace("\n", " ")
@@ -1626,6 +1641,34 @@ class PersonalityCommands(commands.Cog):
             entries.append(PromotedSense(int(row["sense_id"]), str(row["term"]),
                                          f"{row['term']}（{label}，{when:%m/%d %H:%M} 升）：{text}"))
         return entries
+
+    async def _would_promote(self, since: datetime) -> str:
+        """照跑不寫的晚上那輪記在執行紀錄裡「會升」的條目，一條一行。"""
+        try:
+            runs = await asyncio.to_thread(self._knowledge().runs_since, since, kinds=("evening",), detail=True)
+        except KnowledgeStoreError as exc:
+            logger.warning("主控台：照跑不寫的結果讀不到：%s", exc)
+            return "⚠️ 夜間資料庫讀不到（看 log）。"
+        return self._would_promote_text(runs)
+
+    @staticmethod
+    def _would_promote_text(runs: list[dict]) -> WouldPromote:
+        lines = []
+        for run in reversed(runs):
+            if run.get("mode") != "dry_run":
+                continue
+            when = run["started_at"].astimezone(APP_TZ)
+            for item in (run.get("detail") or {}).get("items") or []:
+                if not isinstance(item, dict) or not item.get("promote"):
+                    continue
+                text = str(item.get("usage") or item.get("meaning") or "").strip().replace("\n", " ")
+                if len(text) > KNOWLEDGE_LINE_CHARS:
+                    text = text[:KNOWLEDGE_LINE_CHARS].rstrip() + "…"
+                label = ambient_knowledge.category_label(str(item.get("category") or ""))
+                lines.append(f"{len(lines) + 1}. {item.get('term')}（{label}，{when:%m/%d} 照跑不寫）：{text}")
+        if not lines:
+            return WouldPromote(f"照跑不寫：近 {KNOWLEDGE_RECENT_DAYS} 天沒有會升的條目。")
+        return WouldPromote("照跑不寫的結果（還沒寫進資料庫，所以沒有退回鈕）：\n" + "\n".join(lines))
 
     async def revert_knowledge(self, sense_id: int) -> str:
         """群主退回一條：只改狀態（列留著，之後也不再當候選重查），白天比對下一則起就不帶；回給人看的結果一句。"""

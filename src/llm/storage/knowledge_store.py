@@ -3,9 +3,9 @@
 架構定位：服務層（`llm.storage.knowledge_store`）。依賴 `utils.pg_store`（pgvector 那個 Postgres 的連線、建表、例外）；
   八張表在分區 `knowledge`（`knowledge.terms`、`aliases`、`senses`、`evidence`、`events`、`entities`、`runs`、
   `sightings`）；
-  不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、夜間組工作包與寫回、發布、比對）、
-  `commands.llm_commands.PersonalityCommands`（主控台的本週新升的、退回）、`commands.admin_status`（狀態面板重測：
-  最近一輪、各狀態數量）。
+  不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、早晚兩輪組工作包與寫回、本地補寫、到期重查與熱度、
+  排程、發布、比對）、`commands.llm_commands.PersonalityCommands`（主控台的本週新升的、照跑不寫會升的、退回）、
+  `commands.admin_status`（狀態面板重測：各種最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）。
 
 介面：
 - 資料：`Term`（詞：種類、要不要完整比對、來源、狀態）、`Sense`（詞義：原意、群裡的用法、類別、狀態、日期、誰寫的、熱度）、
@@ -18,14 +18,22 @@
     `set_sense_status(sense_id, status, actor=)`（退回、退役、升級都只改狀態、不刪列；手寫的詞義夜間不改；本地補寫不能升）、
     `trusted_published()`（白天比對用：可信詞義連同詞與別名）、`promoted_since(since)`（主控台：這段時間新升的）。
   - 事件與人物：`add_event(event)` → id、`events_between(start, end)`（/askai 的時間軸）、`upsert_entity(name, aliases)` → id、
-    `entities()`（全部人物與別名，白天比對用）、`events_for_entities(ids, limit=)`（這些人最近的事件，新到舊）。
+    `entities()`（全部人物與別名，白天比對用）、`events_for_entities(ids, limit=)`（這些人最近的事件，新到舊）、
+    `find_events_by_sources(urls, since=)`（早上併同一件事：這段時間內來源網址有重疊的事件）、
+    `add_event_sources(event_id, urls, entity_ids=)`（併進去的來源與人物）。
+  - 本地補寫的草稿：`pending_drafts(limit=)` → `Draft`（還待確認的本地草稿，晚上交給線上模型重查）、
+    `confirm_draft(sense_id, sense, evidence, promote=)`（重查後改寫那一條、寫佐證，通過就升可信；不是待確認的本地草稿就不動）。
+  - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=)` → `DueSense`（夜間寫的可信詞義、照類別的天數到期要重查）、
+    `refresh_heat(since=, events_since=)`（詞義與事件的熱度＝這段時間候選紀錄裡講到的人數）。
   - 候選：`add_sightings(sightings)` → 新寫進幾筆（`Sighting`：白天看到一次候選詞一列；同一個來源、同一則訊息、同一個詞
     只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, samples=)` → `Candidate`
-    （晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的，以及同一種模式或寫入模式查過、之後沒有新紀錄的，各帶最近
-    幾筆紀錄 `CandidateSample`）；`mark_checked(keys, run_id, up_to_id=)`。
+    （晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的、還有本地草稿等重查的，以及同一種模式或寫入模式查過、之後
+    沒有新紀錄的（給了 `recheck_before` 時，那之前查過的不算），各帶最近幾筆紀錄 `CandidateSample`）；
+    `samples_for(keys, limit=)`（這幾個詞最近幾筆紀錄）；`mark_checked(keys, run_id, up_to_id=)`。
   - 執行紀錄：`start_run(kind, mode=)` → id（種類 `RUN_KINDS`、模式 `RUN_MODES`）、`progress_run(run_id, **欄位)`（做完一批
-    記進度）、`finish_run(run_id, status=, **欄位)`（狀態只收 `RUN_STATUSES`；`detail` 存成 JSON）、`last_runs()`（早上、晚上
-    各最近一輪，狀態面板）、`runs_since(since, kinds=)`、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
+    記進度）、`finish_run(run_id, status=, **欄位)`（狀態只收 `RUN_STATUSES`；`detail` 存成 JSON）、`last_runs()`（早上、晚上、
+    本地補寫各最近一輪，狀態面板）、`runs_since(since, kinds=, detail=)`（`detail=True` 連 JSON 一起回）、
+    `count_runs(kind, mode=, status=, min_checked=)`（照跑不寫做完幾晚）、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
   - `sense_counts()`：各狀態的詞義數（狀態面板）。
 - 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`；
   `KnowledgeStoreError`：連不上資料庫、SQL 出錯。
@@ -63,8 +71,8 @@ SENSE_STATUSES = ("pending", "trusted", "reverted", "retired")
 SOURCES = ("nightly", "local", "manual")
 #: 一輪的狀態：跑中、做完、失敗（狀態面板照這個標燈號，別的字面板認不得）
 RUN_STATUSES = ("running", "done", "failed")
-#: 一輪是哪一種：早上收新聞、晚上比對群聊（狀態面板照這兩種各列一行）
-RUN_KINDS = ("morning", "evening")
+#: 一輪是哪一種：早上收新聞、晚上比對群聊、連不上線上模型時本地補寫（狀態面板照這三種各列一行）
+RUN_KINDS = ("morning", "evening", "local")
 #: 一輪照什麼模式跑：照跑不寫（只記執行紀錄）、寫入（查證通過的升可信）；跟開關 `knowledge_mode` 的值一樣
 RUN_MODES = ("dry_run", "on")
 #: 詞的種類：公開名詞、群內用語、兩者都有
@@ -199,7 +207,8 @@ _SQL_FULL_MATCH = "UPDATE knowledge.terms SET full_match = %s, updated_at = now(
 # 晚上要查的候選：這段時間的出現紀錄照小寫的寫法歸在一起，排除已經有結論的（有可信或被退回的詞義、群主手寫的詞，
 # 詞與別名都比小寫），也排除查過、之後沒有新紀錄的（最新那筆被那一輪標過）：同一種模式查過的、或寫入模式查過的
 # （照跑不寫查過的開寫入後再查一次；寫入模式查過的不用照跑不寫再查，不然開關切來切去會一直重查、重複花錢）。
-# 照幾個人、幾次、最近哪天排
+# 照幾個人、幾次、最近哪天排。有本地草稿等重查的詞不在這裡（晚上照 `pending_drafts` 另外交出去）；
+# `recheck_before` 給了，那之前查過的就不算查過（沒結論的詞隔一段時間再查一次）
 _SQL_CANDIDATE_KEYS = """
 WITH recent AS (
   SELECT term_key, count(*) AS times, count(DISTINCT author_id) AS people, min(seen_on) AS first_seen,
@@ -216,13 +225,18 @@ WHERE NOT EXISTS (
       SELECT 1 FROM knowledge.senses se WHERE se.term_id = t.id AND se.status IN ('trusted', 'reverted'))))
 AND NOT EXISTS (
   SELECT 1 FROM knowledge.sightings c JOIN knowledge.runs ru ON ru.id = c.checked_run
-  WHERE c.id = r.last_id AND (ru.mode = %(mode)s OR ru.mode = 'on'))
+  WHERE c.id = r.last_id AND ru.kind = 'evening' AND (ru.mode = %(mode)s OR ru.mode = 'on')
+    AND (%(recheck_before)s::timestamptz IS NULL OR ru.started_at >= %(recheck_before)s::timestamptz))
+AND NOT EXISTS (
+  SELECT 1 FROM knowledge.terms t LEFT JOIN knowledge.aliases a ON a.term_id = t.id
+  JOIN knowledge.senses se ON se.term_id = t.id AND se.status = 'pending' AND se.source = 'local'
+  WHERE lower(t.term) = r.term_key OR lower(a.alias) = r.term_key)
 ORDER BY r.people DESC, r.times DESC, r.last_seen DESC, r.term_key
 LIMIT %(limit)s
 """
 # 每個候選最近的幾筆出現紀錄（樣本）：引文不在這裡用，送出前另外重讀原始訊息
 _SQL_CANDIDATE_SAMPLES = """
-SELECT term_key, id, term, origin, query, results, guild_id, channel_id, thread_id, message_id, author_id, seen_on
+SELECT term_key, id, term, origin, query, results, guild_id, channel_id, thread_id, message_id, author_id, seen_on, quote
 FROM (SELECT *, row_number() OVER (PARTITION BY term_key ORDER BY id DESC) AS rank
       FROM knowledge.sightings WHERE term_key = ANY(%s)) ranked
 WHERE rank <= %s ORDER BY term_key, id DESC
@@ -260,6 +274,72 @@ _SQL_UPSERT_ENTITY = ("INSERT INTO knowledge.entities (name, aliases) VALUES (%s
 _SQL_ENTITIES = "SELECT id, name, aliases FROM knowledge.entities ORDER BY id"
 _SQL_EVENTS_FOR = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge.events"
                    " WHERE entity_ids && %s::bigint[] ORDER BY event_date DESC, id DESC LIMIT %s")
+# 早上併同一件事：這段時間內來源網址有一個重疊的事件（`sources` 是網址字串的 JSON 陣列）
+_SQL_EVENTS_BY_SOURCES = ("SELECT id, event_date, title, summary, category, entity_ids, sources, heat FROM knowledge.events"
+                          " WHERE event_date >= %s AND sources ?| %s::text[] ORDER BY event_date DESC, id DESC")
+_SQL_ADD_EVENT_SOURCES = ("UPDATE knowledge.events SET"
+                          " sources = (SELECT COALESCE(jsonb_agg(DISTINCT x), '[]'::jsonb)"
+                          "            FROM jsonb_array_elements(sources || %s::jsonb) AS x),"
+                          " entity_ids = ARRAY(SELECT DISTINCT unnest(entity_ids || %s::bigint[]))"
+                          " WHERE id = %s")
+# 還待確認的本地草稿（晚上交給線上模型重查），連同詞、別名、那個詞最新一筆候選紀錄的 id（查完照它標記）
+_SQL_PENDING_DRAFTS = """
+SELECT s.id, t.id, t.term, t.kind, s.meaning, s.group_usage, s.category, s.first_seen,
+       COALESCE(array_agg(DISTINCT a.alias) FILTER (WHERE a.alias IS NOT NULL), '{}'),
+       (SELECT max(si.id) FROM knowledge.sightings si WHERE si.term_key = lower(t.term))
+FROM knowledge.senses s JOIN knowledge.terms t ON t.id = s.term_id
+LEFT JOIN knowledge.aliases a ON a.term_id = t.id
+WHERE s.status = 'pending' AND s.source = 'local'
+GROUP BY s.id, t.id ORDER BY s.id LIMIT %s
+"""
+# 線上模型重查過的本地草稿：改寫成它的版本、算夜間寫的；只動還待確認的本地草稿（重查途中被群主處理掉的不動）
+_SQL_CONFIRM_DRAFT = ("UPDATE knowledge.senses SET meaning = %s, group_usage = %s, category = %s, author = %s,"
+                      " first_seen = %s, event_date = %s, active_from = %s, active_to = %s, event_id = %s,"
+                      " source = 'nightly', updated_at = now()"
+                      " WHERE id = %s AND status = 'pending' AND source = 'local'")
+# 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數；從最久沒驗證的開始
+_SQL_SENSES_DUE = """
+SELECT s.id, t.id, t.term, t.kind, s.meaning, s.group_usage, s.category, s.verified_at,
+       COALESCE(array_agg(DISTINCT a.alias) FILTER (WHERE a.alias IS NOT NULL), '{}')
+FROM knowledge.senses s JOIN knowledge.terms t ON t.id = s.term_id
+LEFT JOIN knowledge.aliases a ON a.term_id = t.id
+WHERE s.status = 'trusted' AND s.source <> 'manual'
+  AND COALESCE(s.verified_at, s.created_at)
+      < %(now)s - make_interval(days => COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s))
+GROUP BY s.id, t.id ORDER BY COALESCE(s.verified_at, s.created_at), s.id LIMIT %(limit)s
+"""
+# 熱度＝這段時間候選紀錄裡講到的人數。詞義：詞或別名；事件：它的人物（名字、別名）或連到它的可信詞
+_SQL_SENSE_HEAT = """
+UPDATE knowledge.senses s SET heat = h.people
+FROM (
+  SELECT se.id, count(DISTINCT si.author_id) AS people
+  FROM knowledge.senses se JOIN knowledge.terms t ON t.id = se.term_id
+  LEFT JOIN knowledge.aliases a ON a.term_id = t.id
+  LEFT JOIN knowledge.sightings si ON si.seen_on >= %(since)s
+    AND (si.term_key = lower(t.term) OR si.term_key = lower(a.alias))
+  WHERE se.status = 'trusted'
+  GROUP BY se.id
+) h
+WHERE s.id = h.id AND s.heat IS DISTINCT FROM h.people::double precision
+"""
+_SQL_EVENT_HEAT = """
+UPDATE knowledge.events e SET heat = h.people
+FROM (
+  SELECT ev.id, count(DISTINCT si.author_id) AS people
+  FROM knowledge.events ev
+  LEFT JOIN LATERAL (
+    SELECT lower(en.name) AS k FROM knowledge.entities en WHERE en.id = ANY(ev.entity_ids)
+    UNION SELECT lower(x) FROM knowledge.entities en, unnest(en.aliases) AS x WHERE en.id = ANY(ev.entity_ids)
+    UNION SELECT lower(t.term) FROM knowledge.senses se JOIN knowledge.terms t ON t.id = se.term_id
+          WHERE se.event_id = ev.id AND se.status = 'trusted'
+  ) keys ON TRUE
+  LEFT JOIN knowledge.sightings si ON si.seen_on >= %(since)s AND si.term_key = keys.k
+  WHERE ev.event_date >= %(events_since)s
+  GROUP BY ev.id
+) h
+WHERE e.id = h.id AND e.heat IS DISTINCT FROM h.people::double precision
+"""
+_SQL_COUNT_RUNS = "SELECT count(*) FROM knowledge.runs WHERE kind = %s AND mode = %s AND status = %s AND checked >= %s"
 _SIGHTING_COLUMNS = ("term", "term_key", "origin", "query", "results", "quote", "guild_id", "channel_id", "thread_id",
                      "message_id", "author_id", "seen_on")
 # 同一個來源、同一則、同一個詞已經有一列時不另記；那列沒有查詢字、這次有，就把查詢字與前幾筆補進去（/askai 的問句
@@ -272,8 +352,7 @@ _SQL_ADD_SIGHTING = (f"INSERT INTO knowledge.sightings AS s ({', '.join(_SIGHTIN
 _SQL_START_RUN = "INSERT INTO knowledge.runs (kind, mode) VALUES (%s, %s) RETURNING id"
 _RUN_COLUMNS = ("id", "kind", "mode", "status", "started_at", "finished_at", "candidates", "checked", "written", "usd", "note")
 _SQL_LAST_RUNS = (f"SELECT DISTINCT ON (kind) {', '.join(_RUN_COLUMNS)} FROM knowledge.runs ORDER BY kind, id DESC")
-_SQL_RUNS_SINCE = (f"SELECT {', '.join(_RUN_COLUMNS)} FROM knowledge.runs WHERE started_at >= %s AND kind = ANY(%s)"
-                   " ORDER BY id")
+_SQL_RUNS_SINCE = "SELECT {columns} FROM knowledge.runs WHERE started_at >= %s AND kind = ANY(%s) ORDER BY id"
 _SQL_FAIL_STALE = ("UPDATE knowledge.runs SET status = 'failed', finished_at = now(), note = %s"
                    " WHERE status = 'running' RETURNING id")
 _SQL_SENSE_COUNTS = "SELECT status, count(*) FROM knowledge.senses GROUP BY status"
@@ -320,8 +399,8 @@ class Candidate:
 
 @dataclass(frozen=True)
 class CandidateSample:
-    """一筆出現紀錄：哪一則訊息、在哪、誰、哪天，琇紫查過的話她的查詢字與前幾筆結果。引文不放這裡：送出前重讀原文
-    （被刪的、私人討論串、排除的頻道要先濾掉）。"""
+    """一筆出現紀錄：哪一則訊息、在哪、誰、哪天，琇紫查過的話她的查詢字與前幾筆結果。`quote` 是收的當下的原文：一般訊息
+    送出前一律重讀原始訊息表（被刪的、改過的、私人討論串、排除的頻道要先濾掉），只有 /askai 的問句（原始表沒有）用它。"""
     id: int
     term: str
     origin: str
@@ -333,6 +412,36 @@ class CandidateSample:
     author_id: Optional[int] = None
     query: str = ""
     results: tuple[dict[str, str], ...] = ()
+    quote: str = ""
+
+
+@dataclass(frozen=True)
+class Draft:
+    """一條還待確認的本地草稿：詞義與它的詞、別名，加上那個詞最新一筆候選紀錄的 id（重查完照它標記；沒有紀錄是 None）。"""
+    sense_id: int
+    term_id: int
+    term: str
+    kind: str
+    meaning: str
+    group_usage: str
+    category: str
+    first_seen: Optional[date] = None
+    aliases: tuple[str, ...] = ()
+    last_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class DueSense:
+    """一條到期要重查的可信詞義（夜間寫的）。"""
+    sense_id: int
+    term_id: int
+    term: str
+    kind: str
+    meaning: str
+    group_usage: str
+    category: str
+    verified_at: Optional[datetime] = None
+    aliases: tuple[str, ...] = ()
 
 
 class KnowledgeStoreError(RuntimeError):
@@ -449,28 +558,47 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_FULL_MATCH, (bool(on), term_id))
 
     @_db_errors
-    def candidate_keys(self, *, since: date, mode: str, limit: int, samples: int = 3) -> list[Candidate]:
+    def candidate_keys(self, *, since: date, mode: str, limit: int, samples: int = 3,
+                       recheck_before: Optional[datetime] = None) -> list[Candidate]:
         """晚上要查的候選（`since` 之後白天收到的出現紀錄，見 `_SQL_CANDIDATE_KEYS` 的排除與先後），每個帶最近
-        `samples` 筆紀錄。`mode` 是這一輪的模式：照跑不寫查過的，開寫入之後還會再出現一次。"""
+        `samples` 筆紀錄。`mode` 是這一輪的模式：照跑不寫查過的，開寫入之後還會再出現一次。`recheck_before` 給了，
+        那之前查過、之後沒有新紀錄的也再出現一次。"""
         if mode not in RUN_MODES:
             raise ValueError(f"不認得的模式：{mode}")
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_CANDIDATE_KEYS, {"since": since, "mode": mode, "limit": limit})
+            cur.execute(_SQL_CANDIDATE_KEYS, {"since": since, "mode": mode, "limit": limit,
+                                              "recheck_before": recheck_before})
             rows = cur.fetchall()
             keys = [str(r[0]) for r in rows]
-            found: dict[str, list[CandidateSample]] = {key: [] for key in keys}
-            if keys and samples > 0:
-                cur.execute(_SQL_CANDIDATE_SAMPLES, (keys, samples))
-                for r in cur.fetchall():
-                    found[str(r[0])].append(CandidateSample(
-                        id=int(r[1]), term=str(r[2]), origin=str(r[3]), query=str(r[4] or ""),
-                        results=tuple(dict(item) for item in (r[5] or []) if isinstance(item, dict)),
-                        guild_id=r[6], channel_id=r[7], thread_id=r[8], message_id=r[9], author_id=r[10], seen_on=r[11]))
+            found = self._samples(cur, keys, samples)
         return [Candidate(term_key=str(r[0]), spellings=tuple(sorted(str(x) for x in (r[1] or []))),
                           origins=tuple(sorted(str(x) for x in (r[2] or []))), people=int(r[3]), times=int(r[4]),
                           first_seen=r[5], last_seen=r[6], last_id=int(r[7]), samples=tuple(found[str(r[0])]))
                 for r in rows]
+
+    @staticmethod
+    def _samples(cur, keys: list[str], limit: int) -> dict[str, list[CandidateSample]]:
+        found: dict[str, list[CandidateSample]] = {key: [] for key in keys}
+        if keys and limit > 0:
+            cur.execute(_SQL_CANDIDATE_SAMPLES, (keys, limit))
+            for r in cur.fetchall():
+                found.setdefault(str(r[0]), []).append(CandidateSample(
+                    id=int(r[1]), term=str(r[2]), origin=str(r[3]), query=str(r[4] or ""),
+                    results=tuple(dict(item) for item in (r[5] or []) if isinstance(item, dict)),
+                    guild_id=r[6], channel_id=r[7], thread_id=r[8], message_id=r[9], author_id=r[10], seen_on=r[11],
+                    quote=str(r[12] or "")))
+        return found
+
+    @_db_errors
+    def samples_for(self, term_keys: list[str], *, limit: int = 3) -> dict[str, list[CandidateSample]]:
+        """這幾個詞（小寫的鍵）最近 `limit` 筆候選紀錄（本地草稿、到期重查的詞送出前要附上下文）。"""
+        keys = [str(key) for key in dict.fromkeys(term_keys) if key]
+        if not keys:
+            return {}
+        self._ensure_tables()
+        with self._cursor() as cur:
+            return self._samples(cur, keys, limit)
 
     @_db_errors
     def mark_checked(self, term_keys: list[str], run_id: int, *, up_to_id: int) -> None:
@@ -535,6 +663,58 @@ class KnowledgeStore(PgStore):
             return cur.rowcount > 0
 
     @_db_errors
+    def pending_drafts(self, *, limit: int) -> list[Draft]:
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_PENDING_DRAFTS, (limit,))
+            rows = cur.fetchall()
+        return [Draft(sense_id=int(r[0]), term_id=int(r[1]), term=str(r[2]), kind=str(r[3]), meaning=str(r[4]),
+                      group_usage=str(r[5]), category=str(r[6]), first_seen=r[7],
+                      aliases=tuple(sorted(str(a) for a in (r[8] or []))), last_id=int(r[9]) if r[9] is not None else None)
+                for r in rows]
+
+    @_db_errors
+    def confirm_draft(self, sense_id: int, sense: Sense, evidence: list[Evidence], *, promote: bool) -> bool:
+        """線上模型重查過一條本地草稿：同一個交易裡改寫成它的版本（算夜間寫的）、寫佐證、`promote` 時照升級那條改可信。
+        那一條已經不是待確認的本地草稿（群主退回了、別的一輪處理過）就什麼都不寫，回 False。"""
+        self._ensure_tables()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_CONFIRM_DRAFT, (sense.meaning, sense.group_usage, sense.category, sense.author, sense.first_seen,
+                                             sense.event_date, sense.active_from, sense.active_to, sense.event_id, sense_id))
+            if cur.rowcount <= 0:
+                return False
+            for item in evidence:
+                cur.execute(_SQL_ADD_EVIDENCE, (sense_id, item.url, item.message_id, item.quote, item.page_date,
+                                                item.verified, item.verify_note))
+            if promote:
+                cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, "nightly"))
+        return True
+
+    @_db_errors
+    def senses_due(self, ttl_days: dict[str, int], *, default_days: int, now: datetime, limit: int) -> list[DueSense]:
+        """到期要重查的可信詞義（夜間寫的；`ttl_days` 是類別 → 天數，沒列到的用 `default_days`），最久沒驗證的在前。"""
+        import json
+
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_SENSES_DUE, {"now": now, "ttl": json.dumps(dict(ttl_days)), "default_days": int(default_days),
+                                          "limit": limit})
+            rows = cur.fetchall()
+        return [DueSense(sense_id=int(r[0]), term_id=int(r[1]), term=str(r[2]), kind=str(r[3]), meaning=str(r[4]),
+                         group_usage=str(r[5]), category=str(r[6]), verified_at=r[7],
+                         aliases=tuple(sorted(str(a) for a in (r[8] or [])))) for r in rows]
+
+    @_db_errors
+    def refresh_heat(self, *, since: date, events_since: date) -> tuple[int, int]:
+        """重算熱度（只改有變的列），回（改了幾條詞義, 幾件事件）。`events_since` 之前的事件不算（舊事件本來就沒人講）。"""
+        self._ensure_tables()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_SENSE_HEAT, {"since": since})
+            senses = max(cur.rowcount, 0)
+            cur.execute(_SQL_EVENT_HEAT, {"since": since, "events_since": events_since})
+            return senses, max(cur.rowcount, 0)
+
+    @_db_errors
     def trusted_published(self) -> list[Published]:
         self._ensure_tables()
         with self._cursor() as cur:
@@ -585,6 +765,26 @@ class KnowledgeStore(PgStore):
         with self._cursor() as cur:
             cur.execute(_SQL_EVENTS_FOR, (list(ids), limit))
             return [self._event(r) for r in cur.fetchall()]
+
+    @_db_errors
+    def find_events_by_sources(self, urls: list[str], *, since: date) -> list[Event]:
+        urls = [str(u) for u in dict.fromkeys(urls) if u]
+        if not urls:
+            return []
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_EVENTS_BY_SOURCES, (since, urls))
+            return [self._event(r) for r in cur.fetchall()]
+
+    @_db_errors
+    def add_event_sources(self, event_id: int, urls: list[str], *, entity_ids: tuple[int, ...] = ()) -> None:
+        """同一件事又在別處看到：來源網址與人物併進那件（不重複）。"""
+        import json
+
+        self._ensure_tables()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_ADD_EVENT_SOURCES, (json.dumps([str(u) for u in urls], ensure_ascii=False),
+                                                 [int(i) for i in entity_ids], int(event_id)))
 
     @staticmethod
     def _event(r) -> Event:
@@ -639,19 +839,32 @@ class KnowledgeStore(PgStore):
 
     @_db_errors
     def last_runs(self) -> dict[str, dict[str, Any]]:
-        """每種（早上、晚上）各最近一輪：種類 → 那一輪（狀態面板；不分種類的話早上那輪會蓋掉晚上的失敗）。"""
+        """每種（早上、晚上、本地補寫）各最近一輪：種類 → 那一輪（狀態面板；不分種類的話早上那輪會蓋掉晚上的失敗）。"""
         self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_LAST_RUNS)
             return {str(row[1]): dict(zip(_RUN_COLUMNS, row)) for row in cur.fetchall()}
 
     @_db_errors
-    def runs_since(self, since: datetime, *, kinds: tuple[str, ...] = RUN_KINDS) -> list[dict[str, Any]]:
-        """這個時間以後開始的幾輪（舊到新）：面板與「照跑不寫跑了幾晚」用。花了多少錢以用量帳為準，不拿這裡的加總擋。"""
+    def runs_since(self, since: datetime, *, kinds: tuple[str, ...] = RUN_KINDS, detail: bool = False) -> list[dict[str, Any]]:
+        """這個時間以後開始的幾輪（舊到新）：面板、主控台、本地補寫看晚上那輪為什麼失敗。`detail=True` 連那一輪的 JSON
+        一起回（照跑不寫的結果、早上整理出來的事件）。花了多少錢以用量帳為準，不拿這裡的加總擋。"""
+        columns = (*_RUN_COLUMNS, "detail") if detail else _RUN_COLUMNS
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_RUNS_SINCE, (since, list(kinds)))
-            return [dict(zip(_RUN_COLUMNS, row)) for row in cur.fetchall()]
+            cur.execute(_SQL_RUNS_SINCE.format(columns=", ".join(columns)), (since, list(kinds)))
+            return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+    @_db_errors
+    def count_runs(self, kind: str, *, mode: str, status: str = "done", min_checked: int = 0) -> int:
+        """這一種、這個模式、這個狀態、核對過至少 `min_checked` 項的有幾輪（開寫入前要照跑不寫做完幾晚：沒送出任何詞的
+        晚上不算）。"""
+        if kind not in RUN_KINDS or mode not in RUN_MODES or status not in RUN_STATUSES:
+            raise ValueError(f"不認得的種類、模式或狀態：{kind}／{mode}／{status}")
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_COUNT_RUNS, (kind, mode, status, int(min_checked)))
+            return int(cur.fetchone()[0])
 
     @_db_errors
     def fail_stale_runs(self, note: str) -> list[int]:

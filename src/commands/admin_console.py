@@ -315,11 +315,13 @@ def render_ai(*, notice: Optional[str] = None, busy: bool = False) -> discord.ui
 KNOWLEDGE_PAGE_SIZE = 10
 
 
-def render_knowledge(entries, *, notice: Optional[str] = None, page: int = 0) -> discord.ui.LayoutView:
+def render_knowledge(entries, *, notice: Optional[str] = None, page: int = 0, dry_run: bool = False) -> discord.ui.LayoutView:
     """本週新升的知識：一條一行加一顆「退回」（custom_id 帶詞義 id）；超過一頁才放翻頁。`entries` 是
-    `PersonalityCommands.knowledge_promoted` 回的清單（每條 (詞義 id, 詞, 一行說明)），或要原樣顯示的一句（開關關著、讀不到）。"""
-    box = screen_box("## 本週新升的知識\n-# 近 7 天夜間查證後自動升成可信、會帶進她對話的解釋；按「退回」那條就不再帶",
-                     notice=notice, colour=discord.Color.purple())
+    `PersonalityCommands.knowledge_promoted` 回的清單（每條 (詞義 id, 詞, 一行說明)），或要原樣顯示的一句（開關關著、讀不到、
+    照跑不寫時記下的會升條目）。`dry_run` 只改說明那一行。"""
+    caption = ("照跑不寫中：近 7 天晚上那輪查證後「會升」的解釋，還沒寫進資料庫、不會帶進她的對話" if dry_run
+               else "近 7 天夜間查證後自動升成可信、會帶進她對話的解釋；按「退回」那條就不再帶")
+    box = screen_box(f"## 本週新升的知識\n-# {caption}", notice=notice, colour=discord.Color.purple())
     message = entries if isinstance(entries, str) else None
     shown, page, pages = paginate([] if message else list(entries), page, KNOWLEDGE_PAGE_SIZE)
     first = page * KNOWLEDGE_PAGE_SIZE
@@ -611,8 +613,10 @@ async def _open_ai(interaction, guild, action, page) -> None:
         # 退回的按鈕頁碼欄位放的是詞義 id；退回後重列、回第一頁
         notice = await cog.revert_knowledge(page) if action == "revert" else None
         entries = await cog.knowledge_promoted()
+        # 照跑不寫看清單本身：開關是 on、開寫入的守門還在照跑不寫時，回的也是照跑不寫的結果
         await edit_screen(interaction, view=render_knowledge(entries, notice=notice,
-                                                             page=page if action == "knowledge" else 0))
+                                                             page=page if action == "knowledge" else 0,
+                                                             dry_run=getattr(entries, "dry_run", False)))
     else:
         await edit_screen(interaction, view=render_ai())
 

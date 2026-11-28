@@ -1,7 +1,8 @@
-"""每日 04:00 維護的編排（`llm/persona/daily_maintenance.py`）：四步順序、失敗隔離、不重疊、補跑判斷。
+"""每日 04:00 維護的編排（`llm/persona/daily_maintenance.py`）：六步順序、失敗隔離、不重疊、補跑判斷。
 
 守的底線：
-  - ① emoji 字典 → ② 招牌梗衰減 → ③ persona agent → ④ 發布精簡版，照這個順序跑
+  - ① emoji 字典 → ② 招牌梗衰減 → ③ persona agent → ④ 發布精簡版 → ⑤ 群內流行語 → ⑥ 夜間資料庫的本地補寫，照這個順序跑；
+    ⑥ 拿得到 guild、當天的截止時刻與排程用的模型
   - 每一步失敗都不拖累後面；agent 關掉時 ③ 不跑、④ 照跑
   - 同一時間只跑一輪：已經在跑時再呼叫只記 INFO、不重跑
   - 補跑判斷：沒有寫入紀錄、或上次寫入早於上一個該跑的 04:00 → 補跑；否則跳過
@@ -76,12 +77,17 @@ class _Steps:
             steps._record("⑤", {"guild": guild, "member_names": names})
             return 0
 
+        async def drafts(guild, **kwargs):
+            steps._record("⑥", {"guild": guild, **kwargs})
+            return 0
+
         return [
             mock.patch.object(extractor, "refresh_emoji_dictionary", emoji),
             mock.patch.object(signature, "run_signature_tag_sweep", sweep),
             mock.patch.object(agent_batch, "run_batch", batch),
             mock.patch.object(agent_publish, "run_publish", publish),
             mock.patch("llm.ambient.ambient_knowledge.collect_slang", slang),
+            mock.patch("llm.ambient.ambient_knowledge.local_drafts", drafts),
             mock.patch.object(agent_publish, "effective_publish_mode", lambda: "on"),
             mock.patch.object(member_names, "member_names_from_guild", lambda guild: {"1": ["甲"]}),
             mock.patch.object(llm_settings, "PersonaAgentSettings", lambda: SimpleNamespace(enabled=steps.agent_enabled)),
@@ -103,9 +109,13 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(patch)
         self.addCleanup(stack.close)
 
-    async def test_runs_five_steps_in_order(self):
+    async def test_runs_six_steps_in_order(self):
         await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"])
+        drafts = self.steps.kwargs_of("⑥")
+        self.assertEqual((GUILD, "主模型"), (drafts["guild"], drafts["model"]))
+        self.assertEqual((7, 20), (drafts["deadline"].hour, drafts["deadline"].minute))
+        self.assertEqual(APP_TZ, drafts["deadline"].tzinfo)
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"])
         self.assertEqual(self.steps.kwargs_of("⑤"), {"guild": GUILD, "member_names": {"1": ["甲"]}})
         batch = self.steps.kwargs_of("③")
         self.assertEqual((batch["guild_id"], batch["model"], batch["member_names"]), (9, "主模型", {"1": ["甲"]}))
@@ -113,22 +123,22 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((publish["guild_id"], publish["mode"], publish["member_names"]), (9, "on", {"1": ["甲"]}))
 
     async def test_each_failure_is_logged_and_the_rest_still_runs(self):
-        self.steps.fail = {"①", "②", "③", "④"}
+        self.steps.fail = {"①", "②", "③", "④", "⑤"}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
             await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"], "④ 發布失敗、或發布關掉，候選照樣收")
-        self.assertEqual(len([line for line in logs.output if "失敗" in line]), 4)
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"], "④ 發布失敗、或發布關掉，候選照樣收")
+        self.assertEqual(len([line for line in logs.output if "失敗" in line]), 5, "⑤ 失敗也不影響 ⑥")
 
     async def test_agent_disabled_skips_the_batch_only(self):
         self.steps.agent_enabled = False
         await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "④", "⑤"])
+        self.assertEqual(self.steps.names(), ["①", "②", "④", "⑤", "⑥"])
 
     async def test_last_step_failure_is_logged_not_raised(self):
-        self.steps.fail = {"⑤"}
+        self.steps.fail = {"⑤", "⑥"}
         with self.assertLogs(LOGGER, level="ERROR"):
             await dm.run_once(GUILD)                  # 最後一步失敗也不能往外丟：排程那層會當成整輪失敗
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"])
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"])
 
     async def test_a_second_round_does_not_overlap_a_running_one(self):
         self.steps.gate = asyncio.Event()
@@ -149,9 +159,9 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
             if second is not None and not second.done():
                 second.cancel()
         await first
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤"])
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"])
         await dm.run_once(GUILD)                      # 跑完之後要能再跑
-        self.assertEqual(self.steps.names()[-5:], ["①", "②", "③", "④", "⑤"])
+        self.assertEqual(self.steps.names()[-6:], ["①", "②", "③", "④", "⑤", "⑥"])
 
     async def test_no_guild_does_nothing(self):
         with self.assertLogs(LOGGER, level="WARNING"):

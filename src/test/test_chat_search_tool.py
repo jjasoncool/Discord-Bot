@@ -19,6 +19,9 @@
   - 給了白名單（/askai 交發問者看得到的頻道）：兩種模式都只回名單裡的頻道（在 Python 端濾，SQL 不加頻道條件）、
     名單外的頻道名稱對不到；語意模式沒指定頻道時多撈一倍再濾；沒給白名單照舊全部
 
+  - 夜間資料庫查「群裡第一次出現」（`earliest_mention`）：跟字面模式同一種比對（% 與 _ 跳脫）、有時間上限、每個頻道回最早
+    那則，頻道不放進 SQL
+
 hermetic：假的連線、假的 search_chat，不碰模型與資料庫。
 
 執行：
@@ -376,6 +379,22 @@ class ChatSearchToolsTests(unittest.TestCase):
         self.assertIn("查不到", broken["error"])
         self.assertEqual(len(runner.calls), 4)
         self.assertIn("db down", "") if False else self.assertTrue(all("error" in c for c in runner.calls))
+
+
+
+class EarliestMentionTests(unittest.TestCase):
+    def test_one_scan_with_a_time_limit_gives_the_first_time_per_channel(self):
+        cursor = _Cursor([("77", "2026-11-20T03:00:00+00:00"), ("88", "2026-10-01T01:00:00+00:00"), (None, "x")])
+        with mock.patch.object(cs, "_connect", lambda: _Conn(cursor)):
+            first = cs.earliest_mention("100%_梗", timeout_seconds=4)
+        self.assertEqual({"77": "2026-11-20T03:00:00+00:00", "88": "2026-10-01T01:00:00+00:00"}, first)
+        (limit, (sql, params)) = cursor.executed
+        self.assertEqual((4000,), limit[1], "先設時間上限（毫秒）")
+        self.assertIn("ILIKE %s ESCAPE", sql)
+        self.assertIn("GROUP BY 1", sql)
+        self.assertNotIn("channel_id' =", sql, "頻道不放進 SQL")
+        self.assertEqual(("%100\\%\\_梗%",), params, "% 與 _ 照字面比")
+        self.assertEqual({}, cs.earliest_mention("  ", timeout_seconds=4), "空的不查")
 
 
 if __name__ == "__main__":

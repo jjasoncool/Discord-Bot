@@ -12,6 +12,8 @@
 - `wait_at_most(gate, seconds)`：限時進入 async 閘門區段：等超過 `seconds` 丟 `GpuBusy`，進去之後跑多久不限。
 - `stream_busy()`／`current_owner()`／`imagegen_busy()`：有沒有人拿著、誰拿著。
 - `note_foreground_activity()`／`foreground_recently_active(grace_seconds)`：前景（/askai）最近有沒有在用，背景工作據此讓路。
+- `yield_to_foreground(label, grace_seconds=, max_wait=, poll=)`：半夜的批次（人格 agent、夜間資料庫的本地補寫）每一步
+  開始前等前景用完，回實際等了幾秒；等到 `max_wait` 還沒空就照常進行。
 - `GpuBusy`：等不到的例外；`GpuLease.renew()`：長工作的心跳。
 
 規則：
@@ -346,3 +348,20 @@ def foreground_recently_active(grace_seconds: float) -> bool:
     if _LAST_FOREGROUND_ACTIVITY_MONO <= 0.0:
         return False
     return (_clock() - _LAST_FOREGROUND_ACTIVITY_MONO) < grace_seconds
+
+
+async def yield_to_foreground(label: str, *, grace_seconds: float, max_wait: float = 600.0, poll: float = 2.0) -> float:
+    """前景（/askai、插話）在用模型就等，回實際等了幾秒；等超過 `max_wait` 記一行、照常進行。
+
+    給半夜的批次用：慢幾分鐘無所謂，群友在等人回話。刻意不叫 `note_foreground_activity()`：那會把插話壓住一段時間。
+    """
+    waited = 0.0
+    while stream_busy() or foreground_recently_active(grace_seconds):
+        if waited >= max_wait:
+            logger.warning("%s 禮讓超過 %.0f 秒，仍照常進行", label, waited)
+            break
+        await _async_sleep(poll)
+        waited += poll
+    if waited:
+        logger.info("%s 禮讓前景 %.0f 秒", label, waited)
+    return waited

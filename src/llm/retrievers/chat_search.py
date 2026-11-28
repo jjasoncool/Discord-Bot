@@ -11,6 +11,8 @@
   `tools`（宣告一個 chat_search）、`instructions`（規則檔 `askai_chat_search_rules.txt`，改檔即生效）、`execute`；
   `calls` 記這次請求查了什麼（寫進 /askai 的回應紀錄）。`phrase_search`／`topic_search` 是兩種模式的後端（同步、碰 DB）。
 - `CHAT_SEARCH_TOOL`：宣告（名稱與說明是模型決定要不要查的依據）；`ONE_CHANNEL_TOOL` 是鎖在一個頻道時的宣告。
+- `earliest_mention(term, timeout_seconds=)`：聊天表裡含這個詞的訊息，每個頻道最早那則的時間（夜間資料庫查「群裡第一次
+  出現」用；能不能讀那個頻道由呼叫端照自己的規則濾）。同步、碰 DB，逾時與資料庫錯誤往外丟。
 
 規則：
 - 兩種模式由模型選：phrase＝照字面找（ILIKE 子字串）、按人與頻道計數＋每人最近幾則原文，給「誰常說、誰說過」這類要數
@@ -431,3 +433,21 @@ class ChatSearchTools:
         if contains:
             payload["contains"] = contains
         return payload
+
+
+def earliest_mention(term: str, *, timeout_seconds: float) -> dict[str, str]:
+    """含這個詞（不分大小寫的子字串，跟字面模式同一種比對）的訊息，每個頻道最早那則的時間：頻道 id → 向量庫存的
+    timestamp 字串（isoformat，帶時區，同一種格式所以字串比大小就是比先後）。頻道在 Python 端濾、不放進 SQL，理由同
+    白名單；只回每個頻道一列，掃描量跟字面模式一樣、回傳很小。"""
+    term = (term or "").strip()
+    if not term:
+        return {}
+    table = HYBRID_RETRIEVAL_SETTINGS.physical_table(HYBRID_RETRIEVAL_SETTINGS.get_chat_table_name())
+    sql = (f"SELECT metadata_->>'channel_id', min(metadata_->>'timestamp') FROM {table}"
+           " WHERE text ILIKE %s ESCAPE '\\' GROUP BY 1")
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout_seconds * 1000),))
+            cur.execute(sql, (context_retriever.ilike_pattern(term),))
+            rows = cur.fetchall()
+    return {str(channel): str(first) for channel, first in rows if channel and first}

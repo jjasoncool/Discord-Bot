@@ -9,7 +9,10 @@
    不放，/askai、插話、日記、人格萃取會全部靜默死掉。所以「到期會取消持有者並
    釋放閘門」必須有測試釘住，不能只靠註解。
 
-3. **換模型（審核小模型）全程拿著閘門、做完一定換回主模型。** 確認載入在閘門裡（閘門外推載入會在換模型時
+3. **半夜的批次讓路給前景**（`yield_to_foreground`，人格 agent 與夜間資料庫的本地補寫共用）：閘門被拿著、或前景剛用過
+   就等，空出來就走；等到上限照常進行；不標記前景活動。
+
+4. **換模型（審核小模型）全程拿著閘門、做完一定換回主模型。** 確認載入在閘門裡（閘門外推載入會在換模型時
    把主模型載回來擠格子）；換入的順序、同時段的請求共用一次、換不進來時請求不送且主模型照樣載回、
    暫停期內不再換、排在後面的主模型請求等主模型載回才送。
 
@@ -384,6 +387,40 @@ class LeaseTests(_GateTestCase):
 
         async with gate.stream_exclusive():
             self.assertEqual(gate.current_owner(), "llm")
+
+
+class YieldToForegroundTest(unittest.IsolatedAsyncioTestCase):
+    async def test_waits_while_the_gate_or_foreground_is_busy_and_gives_up_at_the_limit(self):
+        clock = FakeClock(start=1000.0)
+        with mock.patch.object(gate, "_clock", clock.now), mock.patch.object(gate, "_async_sleep", clock.sleep), \
+                mock.patch.object(gate, "_LAST_FOREGROUND_ACTIVITY_MONO", 0.0):
+            self.assertEqual(await gate.yield_to_foreground("t", grace_seconds=30), 0.0, "沒人在用就不等")
+
+            with mock.patch.object(gate, "stream_busy", lambda: clock.now() < 1009.0):   # 有人拿著閘門到 1009
+                waited = await gate.yield_to_foreground("t", grace_seconds=30, poll=2.0)
+            self.assertGreaterEqual(waited, 9.0, "閘門被拿著：等到放掉")
+            self.assertLess(waited, 12.0)
+
+            gate.note_foreground_activity()
+            waited = await gate.yield_to_foreground("t", grace_seconds=30, poll=2.0)
+            self.assertGreaterEqual(waited, 30.0, "前景剛用過：等到寬限期過")
+            before = gate._LAST_FOREGROUND_ACTIVITY_MONO
+            gate.note_foreground_activity()
+            self.assertEqual(await gate.yield_to_foreground("t", grace_seconds=999, max_wait=10, poll=2.0), 10.0,
+                             "等到上限就照常進行")
+            self.assertGreater(gate._LAST_FOREGROUND_ACTIVITY_MONO, before)
+            stamp = gate._LAST_FOREGROUND_ACTIVITY_MONO
+            await gate.yield_to_foreground("t", grace_seconds=999, max_wait=4, poll=2.0)
+            self.assertEqual(gate._LAST_FOREGROUND_ACTIVITY_MONO, stamp, "讓路本身不算前景活動")
+
+    async def test_the_persona_agent_uses_the_shared_yield(self):
+        from llm.persona.agent import agent
+
+        shared = mock.AsyncMock(return_value=0.0)
+        with mock.patch.object(agent, "yield_to_foreground", shared):
+            await agent._yield_to_foreground("abc")
+        self.assertIn("abc", shared.await_args.args[0])
+        self.assertEqual(shared.await_args.kwargs["max_wait"], agent.YIELD_MAX_WAIT_SECONDS)
 
 
 class _FakeClient:

@@ -80,8 +80,13 @@ class Switches(BaseModel):
     knowledge_inject_mode: Literal["off", "on"] = "off"
     #: 夜間資料庫的收集與查證（`llm.ambient.ambient_knowledge`、早晚兩輪的 Hermes 工作）：off＝不收候選、不跑；
     #: dry_run＝白天收候選寫進資料庫（待確認、不發布），早晚照跑、查證，但解釋與升級只記在執行紀錄、不寫進詞義；
-    #: on＝查證通過的自動升可信（備份要先上線）
+    #: on＝查證通過的自動升可信（備份要先上線；照跑不寫要先做完 `KnowledgeJobSettings.dry_run_nights_before_on` 晚，
+    #: 不到之前開成 on 也照樣只記不寫）
     knowledge_mode: Literal["off", "dry_run", "on"] = "off"
+    #: 夜間資料庫的本地補寫（04:00 維護的最後一步）：晚上那輪連不上線上模型或 Hermes、或今天的錢不夠一批時，由本地模型
+    #: 替幾個候選寫草稿；off＝不補；on＝補（一律待確認，等線上模型重查、佐證通過才升；knowledge_mode 是 dry_run 時只記在
+    #: 執行紀錄）。要 claude_mode 也開著：線上模型是群主關的就不補
+    knowledge_local_draft_mode: Literal["off", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖

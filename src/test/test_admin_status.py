@@ -770,7 +770,8 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
         from sys_settings.time_settings import APP_TZ
 
         now = datetime.now(APP_TZ)
-        store = SimpleNamespace(sense_counts=lambda: {"trusted": 4, "pending": 2})
+        store = SimpleNamespace(sense_counts=lambda: {"trusted": 4, "pending": 2}, count_runs=lambda *a, **k: 0,
+                                runs_since=lambda *a, **k: [])
         cases = [
             (None, "ok", "上一輪 還沒跑過"),
             (dict(kind="evening", status="done", started_at=now - timedelta(hours=1), candidates=12, checked=8,
@@ -803,13 +804,56 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
                                 candidates=5, checked=0, written=0, usd=0.1, note="Hermes 不通"),
                 "morning": dict(kind="morning", mode="dry_run", status="done", started_at=now - timedelta(hours=1),
                                 candidates=20, checked=12, written=0, usd=0.3, note="")}
-        store = SimpleNamespace(sense_counts=lambda: {}, last_runs=lambda: runs)
+        store = SimpleNamespace(sense_counts=lambda: {}, last_runs=lambda: runs, count_runs=lambda *a, **k: 2,
+                                runs_since=lambda *a, **k: [])
         with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
             result = await admin_status.knowledge_retest(None, "")
         self.assertFalse(result.ok, "晚上那輪失敗：早上做完也照樣紅")
         self.assertIn("晚上", result.text)
         self.assertIn("早上", result.text)
-        self.assertIn("照跑不寫、失敗", result.text)
+        self.assertIn("照跑不寫（做完 2 晚）、失敗", result.text)
+
+    async def test_retest_has_a_line_for_local_drafts_and_the_week_of_spending(self):
+        from datetime import datetime, timedelta
+        from sys_settings.time_settings import APP_TZ
+
+        now = datetime.now(APP_TZ)
+        local = dict(kind="local", mode="on", status="done", started_at=now - timedelta(hours=2), candidates=3, checked=3,
+                     written=2, usd=0.0, note="")
+        week = [dict(kind="evening", started_at=now - timedelta(days=2), usd=1.0, detail={"failure": "money", "left_over": 4}),
+                dict(kind="morning", started_at=now - timedelta(days=2) + timedelta(hours=7), usd=0.4, detail={}),
+                dict(kind="evening", started_at=now - timedelta(days=1), usd=0.6, detail={})]
+        store = SimpleNamespace(sense_counts=lambda: {}, last_runs=lambda: {"local": local}, count_runs=lambda *a, **k: 0,
+                                runs_since=lambda *a, **k: week)
+        with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
+            result = await admin_status.knowledge_retest(None, "")
+        self.assertIn("本地補寫", result.text)
+        self.assertIn("1 晚錢用到上限還留下詞", result.text)
+        self.assertRegex(result.text, r"近 [23] 晚平均 \$")
+
+    def test_status_shows_the_last_rounds_without_a_retest(self):
+        from datetime import datetime
+        from sys_settings.time_settings import APP_TZ
+
+        outcome = admin_status.ambient_knowledge.RoundOutcome
+        now = datetime.now(APP_TZ)
+        state = admin_status.ambient_knowledge.CacheState(0, None)
+        with self.mode("off", collect="dry_run"), \
+                mock.patch.object(admin_status.ambient_knowledge, "snapshot", return_value=state), \
+                mock.patch.object(admin_status.ambient_knowledge, "last_outcomes",
+                                  return_value={"evening": outcome("evening", "failed", now, failure="hermes_down",
+                                                                   note="Hermes 沒回應"),
+                                                "morning": outcome("morning", "done", now, usd=0.3)}):
+            status = admin_status.knowledge_status(None)
+        self.assertEqual("alert", status.level, "晚上那輪失敗：不用重測就紅")
+        self.assertIn("晚上那輪", status.text)
+        with self.mode("off", collect="dry_run"), \
+                mock.patch.object(admin_status.ambient_knowledge, "snapshot", return_value=state), \
+                mock.patch.object(admin_status.ambient_knowledge, "last_outcomes",
+                                  return_value={"evening": outcome("evening", "done", now, failure="money", left_over=5)}):
+            status = admin_status.knowledge_status(None)
+        self.assertEqual("watch", status.level, "錢用到上限還留下詞：黃")
+        self.assertIn("留下 5 個詞", status.text)
 
     async def _retest_with(self, store, last):
         store.last_runs = lambda: {last["kind"]: last} if last else {}

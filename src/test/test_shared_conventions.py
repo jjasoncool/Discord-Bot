@@ -771,6 +771,40 @@ def _code_strings_in_tree(tree: ast.Module):
             yield node.lineno, node.value
 
 
+def _find_browser_user_agents(path: Path) -> list[int]:
+    """自己寫的瀏覽器識別字串（字串裡有 `Mozilla/5.0`）或自己 import fake_useragent。
+    抓圖、抓網頁要像瀏覽器的標頭只有 `utils.safe_fetch.browser_headers` 一份：轉發的圖、活動封面原本各寫一份，
+    識別字串過時被擋時只改到其中一處。"""
+    return _find_browser_user_agents_in_tree(_parse(path))
+
+
+def _find_browser_user_agents_in_tree(tree: ast.Module) -> list[int]:
+    hits = {line for line, text in _code_strings_in_tree(tree) if "Mozilla/5.0" in text}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name.split(".")[0] == "fake_useragent" for alias in node.names):
+            hits.add(node.lineno)
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "fake_useragent":
+            hits.add(node.lineno)
+    return sorted(hits)
+
+
+def _find_hand_rolled_foreground_waits(path: Path) -> list[int]:
+    """自己寫「前景在用模型就等」的迴圈（`while` 的條件裡叫 `foreground_recently_active`）。半夜的批次讓路給前景只有
+    `gpu_gate.yield_to_foreground` 一份：等多久就照常進行、等了幾秒記一行、不叫 `note_foreground_activity`
+    （那會把插話壓住），各寫一份就會有一份忘了上限、一直等下去。只看一次的 `if`（插話讓位、這一批延後）不算。"""
+    return _find_hand_rolled_foreground_waits_in_tree(_parse(path))
+
+
+def _find_hand_rolled_foreground_waits_in_tree(tree: ast.Module) -> list[int]:
+    def calls_it(node: ast.AST) -> bool:
+        return any(isinstance(n, ast.Call) and ((isinstance(n.func, ast.Name) and n.func.id == "foreground_recently_active")
+                                               or (isinstance(n.func, ast.Attribute)
+                                                   and n.func.attr == "foreground_recently_active"))
+                   for n in ast.walk(node))
+
+    return sorted(node.lineno for node in ast.walk(tree) if isinstance(node, ast.While) and calls_it(node.test))
+
+
 def _find_sqlite_openers(path: Path) -> list[int]:
     """自己拼 articles.db 的路徑，或自己寫 SQLite 的唯讀／immutable 連線參數的字串。
 
@@ -1303,6 +1337,20 @@ RULES = [
         allowed={"telegram_scraper/media_download.py"},
     ),
     Rule(
+        name="像瀏覽器的請求標頭（識別字串過時被擋時，各寫一份的只會改到其中一處）",
+        finder=_find_browser_user_agents,
+        canonical="utils.safe_fetch.browser_headers(accept=)",
+        # link_fix 帶的是 Discord 自己抓預覽的識別字串（照 Discord 看到的預覽判斷），不是假裝瀏覽器。
+        # 爬蟲是另一個容器，讀不到 utils
+        allowed={"utils/safe_fetch.py", "utils/link_fix.py", "scraper/", "telegram_scraper/"},
+    ),
+    Rule(
+        name="半夜的批次讓路給前景（等到前景沒在用模型；等太久照常進行）",
+        finder=_find_hand_rolled_foreground_waits,
+        canonical="llm.client.gpu_gate.yield_to_foreground(label, grace_seconds=)",
+        allowed={"llm/client/gpu_gate.py"},
+    ),
+    Rule(
         name="Discord 上傳單檔上限（離上限留一點餘裕）",
         pattern=r"filesize_limit\s*-\s*512",
         canonical="utils.discord_content.upload_limit",
@@ -1802,6 +1850,55 @@ class DiscordUrlFinderTests(unittest.TestCase):
 
     def test_ignores_docstrings_and_comments(self):
         src = '"""網址長得像 https://discord.com/channels/g/t。"""\n# https://discord.com/channels/x/y\nx = 1\n'
+        self.assertEqual(self._scan(src), [])
+
+
+class BrowserHeaderFinderTests(unittest.TestCase):
+    """「像瀏覽器的標頭只有一份」規則的偵測器：字串裡的識別字串與 fake_useragent 的 import 都抓，說明文字不算。"""
+
+    def _scan(self, src):
+        return _find_browser_user_agents_in_tree(ast.parse(src))
+
+    def test_catches_hand_written_agents_and_the_library(self):
+        src = (
+            "HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/127.0'}\n"
+            "ua = f'Mozilla/5.0 (X11; Linux x86_64; rv:{major}.0)'\n"
+            "from fake_useragent import UserAgent\n"
+            "import fake_useragent\n"
+            "headers = browser_headers()\n"
+        )
+        self.assertEqual(self._scan(src), [1, 2, 3, 4])
+
+    def test_ignores_docstrings_and_comments(self):
+        src = '"""以前寫死 Mozilla/5.0 的識別字串。"""\n# Mozilla/5.0\nx = browser_headers(accept=PAGE_ACCEPT)\n'
+        self.assertEqual(self._scan(src), [])
+
+
+class ForegroundWaitFinderTests(unittest.TestCase):
+    """「讓路給前景只有一份」規則的偵測器：自己寫的等待迴圈抓、只看一次的 if 不抓。"""
+
+    def _scan(self, src):
+        return _find_hand_rolled_foreground_waits_in_tree(ast.parse(src))
+
+    def test_catches_wait_loops(self):
+        src = (
+            "async def f():\n"
+            "    while stream_busy() or foreground_recently_active(30):\n"
+            "        await asyncio.sleep(2)\n"
+            "    while gpu_gate.foreground_recently_active(grace):\n"
+            "        await asyncio.sleep(2)\n"
+        )
+        self.assertEqual(self._scan(src), [2, 4])
+
+    def test_one_off_checks_and_the_shared_helper_pass(self):
+        src = (
+            "async def f():\n"
+            "    if stream_busy() or foreground_recently_active(30):\n"
+            "        return None\n"
+            "    await yield_to_foreground('label', grace_seconds=30)\n"
+            "    while queue:\n"
+            "        queue.pop()\n"
+        )
         self.assertEqual(self._scan(src), [])
 
 
