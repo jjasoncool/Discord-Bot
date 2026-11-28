@@ -606,6 +606,54 @@ class HermesProfileTests(HermesTestBase):
         notice_gate.set()
         await second
 
+    async def test_the_start_notice_comes_after_a_slow_queued_notice(self):
+        """排隊中的提示送得慢、位子先空出來：開始的通知等它送完才叫，呼叫端收回提示時才收得到；一直送不完也不一直等。"""
+        runner = hj.HermesJobs(self.runner.settings, jobs=self.jobs, slots=1)
+        gate, events = asyncio.Event(), []
+
+        async def fake_run(spec, on_started):
+            if on_started is not None:
+                await on_started("run_1")
+            await gate.wait()
+            return hj.JobResult(spec.job_id, "completed")
+
+        runner._run = fake_run
+        notice_gate = asyncio.Event()
+
+        async def slow_notice():
+            await notice_gate.wait()
+            events.append("queued")
+
+        async def started(run_id):
+            events.append("started")
+
+        loop = asyncio.get_running_loop()
+        first = loop.create_task(runner.run(self.spec(job_id="chat-1")))
+        await asyncio.sleep(0)
+        second = loop.create_task(runner.run(self.spec(job_id="chat-2"), on_started=started, on_queued=slow_notice))
+        await asyncio.sleep(0.01)
+        gate.set()
+        await first
+        await asyncio.sleep(0.01)
+        self.assertEqual([], events, "位子空了，開始的通知等排隊中的送完")
+        notice_gate.set()
+        await second
+        self.assertEqual(["queued", "started"], events)
+
+        events.clear()
+        gate.clear()
+        stuck = asyncio.Event()
+        third = loop.create_task(runner.run(self.spec(job_id="chat-3")))
+        await asyncio.sleep(0)
+        with mock.patch.object(hj, "_NOTICE_WAIT_SECONDS", 0.02):
+            fourth = loop.create_task(runner.run(self.spec(job_id="chat-4"), on_started=started,
+                                                 on_queued=stuck.wait))
+            await asyncio.sleep(0.01)
+            gate.set()
+            await asyncio.gather(third, fourth)
+        self.assertEqual(["started"], events, "排隊中的一直送不完：等一下就照樣通知開始")
+        stuck.set()
+
     async def test_an_error_after_the_start_still_stops_and_deletes_before_freeing_the_slot(self):
         runner = hj.HermesJobs(self.chat_runner().settings, jobs=self.jobs, sleep=self.runner._sleep,
                                clock=self.runner._clock, slots=1)

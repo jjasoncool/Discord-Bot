@@ -21,6 +21,7 @@
 規則：
 - 只回開串的人；bot 自己與別人的話不處理。每則現查是不是乾爹，不是就回一句「加成後才能繼續」（串留著可回看）。
 - 同一串一次只跑一個請求：跑的時候進來的不另外跑，跑完再看一次有沒有新的，有就再跑一輪（讀串時會一起帶到）。
+- 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉。
 - 帶最近幾則（從 Discord 讀，`SponsorSettings.history_messages`）：擁有者的一般訊息與回覆、bot 的回答；bot 的提示
   （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
   之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
@@ -76,6 +77,8 @@ logger = logging.getLogger(__name__)
 NOT_BOOSTING = "加成後才能繼續。"
 #: 開關 sponsor_chat_mode 關著時的回話
 PAUSED = "AI 對話暫停中，晚點再來。"
+#: 交給 Hermes 的對話位子都滿了時貼的一行（整則小字：讀串時當成 bot 的提示、不帶給模型），開始回答就刪掉
+QUEUED = "-# 排隊中…線上模型這時候比較忙，輪到你就回。"
 #: 新串的名字：擁有者講第一句後改成那句的前幾個字（串名就是第一句，不另存）
 NEW_THREAD_NAME = "新的對話"
 #: 乾爹串的場合規則
@@ -111,7 +114,28 @@ class ReplyEngine(Protocol):
                           ref: Optional[str] = None) -> Any: ...
 
     async def tool_reply(self, tools, *, question: str, claude: Optional[ClaudeCall], cancel_event, trace_id: str,
-                         on_lost=None, log_queries: bool = True, **reply_kwargs) -> Any: ...
+                         on_lost=None, log_queries: bool = True, on_queued=None, on_started=None,
+                         **reply_kwargs) -> Any: ...
+
+
+class _QueueNotice:
+    """交給 Hermes 的對話位子都滿了：在串裡貼一行「排隊中」，開始回答（或這一輪結束）就刪掉。"""
+
+    def __init__(self, channel) -> None:
+        self.channel = channel
+        self.message = None
+
+    async def show(self) -> None:
+        self.message = await self.channel.send(QUEUED)
+
+    async def hide(self) -> None:
+        message, self.message = self.message, None
+        if message is None:
+            return
+        try:
+            await message.delete()
+        except discord.HTTPException as exc:   # 邊界：刪不掉只是多一行小字，讀串時本來就不帶
+            logger.warning("乾爹串：排隊中的提示刪不掉 thread=%s：%s", getattr(self.channel, "id", None), exc)
 
 
 def _is_notice(message) -> bool:
@@ -251,11 +275,16 @@ class ThreadChat:
             display_name=name_with_anchor(owner), user_id=owner.id, persona_text=await self._owner_card(guild, owner, question),
             now=now, guild_name=guild.name, channel_name=getattr(channel, "name", "") or "(unknown)")
         images = await self._images(pending)
+        queue = _QueueNotice(channel)
         async with channel.typing():
             claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
                                 effort=self.settings.effort, max_tokens=self.settings.max_tokens)
-            result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude, question=question,
-                                              context=context, profile=profile, images=images, trace=trace, now=now)
+            try:
+                result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude,
+                                                  question=question, context=context, profile=profile, images=images,
+                                                  trace=trace, now=now, queue=queue)
+            finally:
+                await queue.hide()      # 沒開成、被取消時「開始」不會來
             notes: list[str] = []
             reason = local_reason(result) if result is not None else None
             if reason:
@@ -295,8 +324,10 @@ class ThreadChat:
         await archive_extra_threads(self.client, self.store, owner.id, self.settings, now=now)
 
     async def _reply(self, channel, owner, thread: SponsorThread, *, model: str, claude: Optional[ClaudeCall],
-                     question: str, context: list[str], profile: str, images: list[str], trace: str, now: datetime):
-        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。"""
+                     question: str, context: list[str], profile: str, images: list[str], trace: str, now: datetime,
+                     queue: Optional[_QueueNotice] = None):
+        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`queue`：交給 Hermes
+        時位子都滿了就貼排隊中、開始就刪。"""
         guild = channel.guild
         system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
                                 rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
@@ -304,6 +335,7 @@ class ThreadChat:
                                               ref=str(thread.thread_id))
         result = await self.engine.tool_reply(
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
+            on_queued=queue.show if queue is not None else None, on_started=queue.hide if queue is not None else None,
             prompt=question, system=system, chat_context=context or None, images=images or None, model=model,
             knowledge_context=await self._knowledge(guild, question, now),
             think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,

@@ -252,6 +252,7 @@ class _Channel:
         self.name = "乾爹串"
         self.history_msgs = history
         self.sent = []
+        self.deleted = []
         self.guild = SimpleNamespace(id=9, name="觀星台", me=BOT_M)
 
     def history(self, *, limit):
@@ -262,6 +263,12 @@ class _Channel:
 
     async def send(self, content=None, **kwargs):
         self.sent.append(content)
+        channel = self
+
+        class Sent:
+            async def delete(self):
+                channel.deleted.append(content)
+        return Sent()
 
     def typing(self):
         @contextlib.asynccontextmanager
@@ -279,6 +286,7 @@ class _Engine:
         self.web_calls = []
         self.llm_service = SimpleNamespace(resolve_request_model=lambda: "本地模型", resolve_request_think=lambda: True)
         self.block = None
+        self.queue = None        # "start"＝排隊後開始；"no_start"＝排隊後沒開成
 
     async def askai_tools(self, **kwargs):
         self.tools_asked.append(kwargs)
@@ -286,6 +294,10 @@ class _Engine:
 
     async def tool_reply(self, tools, **kwargs):
         self.calls.append(kwargs)
+        if self.queue and kwargs.get("on_queued") is not None:
+            await kwargs["on_queued"]()
+            if self.queue == "start":
+                await kwargs["on_started"]()
         if self.block is not None:
             await self.block.wait()
         if self.test.during_call:
@@ -406,6 +418,19 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.during_call = lambda kwargs: kwargs["claude"].sources.append("https://h.example")
         await self.say()
         self.assertEqual(["好喔\n-# 來源：<https://h.example>"], self.sent_text)
+
+    async def test_a_queued_line_shows_while_the_chat_slots_are_full(self):
+        """交給 Hermes 的對話位子都滿了：串裡貼一行小字排隊中，開始就刪；沒開成（開始不會來）這一輪結束也刪。"""
+        for queue in ("start", "no_start"):
+            with self.subTest(queue=queue):
+                self.engine.queue = queue
+                self.sent_text.clear()
+                channel = await self.say()
+                self.assertEqual(([tc.QUEUED], [tc.QUEUED]), (channel.sent, channel.deleted))
+                self.assertEqual(["好喔"], self.sent_text, "回答照送一次")
+        lines, _pending = tc.split_history([_msg(OWNER_M, "問", 0), _msg(BOT_M, tc.QUEUED, 1), _msg(BOT_M, "答", 2)],
+                                           owner_id=OWNER, bot_id=BOT)
+        self.assertEqual(2, len(lines), "排隊中那行不帶給模型")
 
     async def test_messages_during_a_reply_are_answered_in_the_next_round(self):
         self.engine.block = asyncio.Event()

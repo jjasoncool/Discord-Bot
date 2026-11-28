@@ -107,6 +107,9 @@ PREMIUM_PAUSED = f"{REASON_PAUSED}，這次用本地模型回答。"
 PREMIUM_PERSON_QUOTA = f"{REASON_PERSON_QUOTA}，這次用本地模型回答。"
 PREMIUM_POOL_QUOTA = f"{REASON_POOL_QUOTA}，這次用本地模型回答。"
 PREMIUM_UNAVAILABLE = f"{REASON_UNAVAILABLE}，這次用本地模型回答。"
+#: /askai 開始處理時那則只有本人看得到的訊息；高階題交給 Hermes、對話的位子都滿了時先改成排隊中
+ASKAI_THINKING = "🔄 AI 思考中，請耐心等候..."
+ASKAI_QUEUED = "⏳ 線上模型這時候比較忙，排隊中…輪到你會自動開始。"
 #: 在乾爹串裡用 /askai 的回話：串的內容不能進 /askai 的紀錄
 IN_SPONSOR_THREAD = "這裡是乾爹串，直接在串裡問就好，不用 /askai。"
 
@@ -1012,7 +1015,7 @@ class LLMCommands(commands.Cog):
 
         cancel_view = _AskaiCancelButton(interaction.user.id, cancel_event) if cancel_event else None
         thinking_msg = await interaction.followup.send(
-            "🔄 AI 思考中，請耐心等候...",
+            ASKAI_THINKING,
             ephemeral=True,
             view=cancel_view,
             wait=True,
@@ -1235,9 +1238,18 @@ class LLMCommands(commands.Cog):
                 except Exception:
                     pass
 
+        # 交給 Hermes 的對話位子都滿了：「思考中」那則先改成排隊中，開始了再改回來（取消按鈕留著）
+        async def queued() -> None:
+            if thinking_msg:
+                await thinking_msg.edit(content=ASKAI_QUEUED)
+
+        async def started() -> None:
+            if thinking_msg:
+                await thinking_msg.edit(content=ASKAI_THINKING)
+
         llm_result = await self.tool_reply(
             tools, question=inputs.resolved_question, claude=inputs.claude, cancel_event=cancel_event,
-            trace_id=inputs.trace_id, on_lost=lost,
+            trace_id=inputs.trace_id, on_lost=lost, on_queued=queued, on_started=started,
             prompt=inputs.llm_question,
             system=inputs.system_prompt,
             chat_context=inputs.chat_context,

@@ -22,7 +22,7 @@
 - `HermesJobs(settings=, jobs=, session_factory=, sleep=, clock=, slots=)`：`slots` 給了就限同時幾件（對話用
   `HermesSettings.chat_slots`；交辦研究與夜間只有一個工作者，不給）。
   - `run(spec, on_started=, on_queued=)`：（有限件數時先等位子，沒位子先叫一次 `on_queued()`）→ 登記 → 開 run（開成時叫
-    `on_started(run_id)`，給呼叫端存進工作表）→ 等到結束
+    `on_started(run_id)`，給呼叫端存進工作表、收回排隊中的提示；排過隊的等 `on_queued` 送完才叫）→ 等到結束
     （快到上限先請它收尾、到頂叫停）→ 等結算寫完 → 讀報告 → 刪 session → 取消登記，回 `JobResult`。
   - `steer(job_id, text)`：做到一半補一句話（Hermes 做完手上這批工具才看到）；`stop(job_id)`：叫停。回有沒有收下。
   - `cleanup(job_id, run_id=, profile=)`：盡力叫停、等它停下再刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由
@@ -105,6 +105,8 @@ SOUL_MAX_CHARS = 20_000
 _DELETE_ATTEMPTS = 3
 #: 叫停之後多久問一次停了沒（秒）
 _CLEANUP_POLL_SECONDS = 0.5
+#: 開始的通知最多等排隊中的通知幾秒（Discord 限流時送得慢；等不到就照樣通知開始）
+_NOTICE_WAIT_SECONDS = 10.0
 #: 請它收尾的預設的話
 WRAP_UP_TEXT = "快到時間或預算上限了：不要再查新的資料，用目前查到的整理成報告交出來。"
 
@@ -191,6 +193,22 @@ async def _notify_queued(on_queued: Callable[[], Any]) -> None:
             await notice
     except Exception as exc:  # 邊界：排隊中的通知沒送成不影響這件
         logger.warning("Hermes 工作排隊中的通知沒送成：%s: %s", type(exc).__name__, exc)
+
+
+def _after_notice(on_started: Optional[OnStarted], notice: Optional[asyncio.Future]) -> Optional[OnStarted]:
+    """開始的通知等排隊中的通知送完才叫（最多 `_NOTICE_WAIT_SECONDS`）：排隊中的是背景送的，Discord 慢的時候可能比
+    開始還晚送到，呼叫端收回「排隊中」時就收不到那則。沒排隊、沒有開始的通知就照原樣。"""
+    if on_started is None or notice is None:
+        return on_started
+
+    async def started(run_id: str) -> None:
+        if not notice.done():
+            await asyncio.wait({notice}, timeout=_NOTICE_WAIT_SECONDS)
+        result = on_started(run_id)
+        if inspect.isawaitable(result):
+            await result
+
+    return started
 
 
 def _check_input(value: Any) -> None:
@@ -309,19 +327,19 @@ class HermesJobs:
         _check_input(spec.input)
         if self._slots is None:
             return await self._run(spec, on_started)
-        await self._take_slot(on_queued)
+        notice = await self._take_slot(on_queued)
         try:
-            return await self._run(spec, on_started)
+            return await self._run(spec, _after_notice(on_started, notice))
         finally:
             self._slots.release()
 
-    async def _take_slot(self, on_queued: Optional[Callable[[], Any]]) -> None:
+    async def _take_slot(self, on_queued: Optional[Callable[[], Any]]) -> Optional[asyncio.Future]:
         """排進位子的隊伍再通知排隊中：先排再通知，通知送得慢（Discord 限流）時才不會被後來的插隊，位子也不會等通知
-        送完才用；通知失敗只記一行，這件照排。被取消時，已經拿到的位子放回去。"""
+        送完才用；通知失敗只記一行，這件照排。被取消時，已經拿到的位子放回去。回排隊中的通知（沒排隊回 None）。"""
         assert self._slots is not None
         if not self._slots.locked() or on_queued is None:
             await self._slots.acquire()
-            return
+            return None
         waiter = asyncio.ensure_future(self._slots.acquire())
         notice = asyncio.ensure_future(_notify_queued(on_queued))
         self._notices.add(notice)
@@ -336,6 +354,7 @@ class HermesJobs:
             else:
                 waiter.cancel()
             raise
+        return notice
 
     async def _run(self, spec: JobSpec, on_started: Optional[OnStarted]) -> JobResult:
         # 身分檔先寫：寫的時候會讓出執行權，夾在「查有沒有在跑」與登記中間的話，同一個編號就擋不住第二件

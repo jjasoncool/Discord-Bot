@@ -814,6 +814,17 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"job_id": spec.job_id, "status": "completed", "failure": None, "refusal": None,
                           "tool_calls": []}, h.history[0]["intel_meta"]["hermes"])
 
+    async def test_the_thinking_message_says_queued_while_the_chat_slots_are_full(self):
+        h = self._harness()
+        h.jobs.queued = True
+        await h.run(question="嗨", model=SONNET)
+        thinking = h.interaction.followup.sent[0]
+        self.assertEqual(lc.ASKAI_THINKING, thinking[0])
+        edits = h.interaction.followup.last_msg.edits      # 只有「思考中」那則經 followup 送（回答另外送）
+        self.assertEqual([{"content": lc.ASKAI_QUEUED}, {"content": lc.ASKAI_THINKING}], edits[:2],
+                         "排隊中，開始了再改回思考中（取消按鈕留著）")
+        self.assertIn("Hermes 的回答", h.sent[0])
+
     async def test_a_local_question_does_not_go_to_hermes(self):
         h = await self._harness().run(question="嗨")
         self.assertEqual([], h.jobs.specs)
