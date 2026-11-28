@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -120,6 +122,28 @@ class WebResult:
     snippet: str
     engine: str
     published_date: str | None = None
+
+
+#: 只用來追蹤點擊的查詢參數：同一篇文章帶不帶它都是同一頁
+_TRACKING_PARAM = re.compile(r"^(utm_\w+|fbclid|gclid|yclid|igshid|mc_cid|mc_eid)$", re.IGNORECASE)
+
+
+def url_key(url: str) -> str:
+    """比對「是不是同一頁」用的鍵：不分 http／https、主機不分大小寫也不看開頭的 www.、不看結尾的斜線、`#` 後面的錨點
+    與追蹤參數（utm_*、fbclid…）、百分比編碼與原字。其餘查詢參數照原順序留著：論壇的文章編號就在查詢參數裡
+    （巴哈的 bsn、snA）。拆不開的網址原樣當鍵。"""
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return url
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    if port is not None and port not in (80, 443):
+        host = f"{host}:{port}"
+    query = "&".join(item for item in parts.query.split("&")
+                     if item and not _TRACKING_PARAM.match(item.split("=", 1)[0]))
+    key = host + unquote(parts.path).rstrip("/")
+    return f"{key}?{unquote(query)}" if query else key
 
 
 @dataclass(frozen=True)

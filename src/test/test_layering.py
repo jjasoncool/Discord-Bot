@@ -60,6 +60,7 @@ LAYERS = [
     ("llm.persona.signature_tag_extractor", SERVICE),  # 記憶服務的零件：抽招牌梗
     ("llm.mcp_server", SERVICE),                    # 把搜尋服務接上 MCP 協定（橋接）
     # ── llm/ 裡的技術 ──
+    ("llm.retrievers.web.eval", TECH),              # 網路搜尋的評估（手動工具，考 WebSearchTools，只用技術層）
     ("llm.client", TECH), ("llm.prompt", TECH), ("llm.preprocess", TECH), ("llm.retrievers", TECH),
     ("llm.persona", TECH),                          # 剩下的：persona_card_builder、reaction_classifier
     ("llm.storage", TECH),
