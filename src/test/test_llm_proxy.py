@@ -13,7 +13,7 @@
     只收網搜的樣子（指定模型、一個網搜工具、一句查詢字），送出時照 bot 這份重新組；每天次數用完回 402（訊息給模型轉告）、
     讀不到次數不查、用到最後一次通知群主；算誰的：號碼牌優先、其次正好一件在跑的工作（預算用完 402；花費、門檻、
     來源算進那件）、否則夜間；號碼牌不對 403 不扣額度；串流也照樣記帳、讀來源。bot 自己的備援用完號碼牌就收回
-  - Claude 轉送端點：只認 x-api-key 的轉送權杖；工作編號認不得或工作區不對就拒絕、通知群主、不扣額度；只放行那件工作
+  - Claude 轉送端點：只認轉送權杖（x-api-key 或 Authorization: Bearer，Hermes 的套件升級後送後者）；工作編號認不得或工作區不對就拒絕、通知群主、不扣額度；只放行那件工作
     的模型；沒設金鑰的工作區拒絕；工作預算、額度用完或帳寫不進去回 402 billing_error、不重試、不送出。
     送出時換成 bot 的金鑰、拿掉取樣參數與快速模式、拿掉伺服器端工具、強制叫工具改 auto、adaptive 補思考區塊綁定與它的
     beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
@@ -502,13 +502,20 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
 
 
 class RelayAccessTests(RelayTestBase):
-    async def test_only_the_relay_key_in_x_api_key_gets_in(self):
-        for headers in ({**RELAY_HEADERS, "x-api-key": "wrong"}, {"Authorization": f"Bearer {RELAY_KEY}", "X-Bot-Job": JOB}):
-            response = await self.post(headers=headers)
+    async def test_only_the_relay_key_gets_in(self):
+        bearer = {key: value for key, value in RELAY_HEADERS.items() if key != "x-api-key"}
+        for headers in ({**RELAY_HEADERS, "x-api-key": "wrong"}, {**bearer, "Authorization": "Bearer wrong"},
+                        {**bearer, "Authorization": RELAY_KEY}, {**bearer, "Authorization": f"Bearer {WEB_SECRET}"},
+                        {**bearer, "X-Notify-Secret": RELAY_KEY}):
+            with self.assertLogs(llm_proxy.logger, "WARNING"):
+                response = await self.post(headers=headers)
             self.assertEqual(response.status, 401)
             self.assertEqual((await response.json())["error"]["type"], "authentication_error")
             self.assertEqual(response.headers.get("x-should-retry"), "false")
         self.assertEqual(self.upstream.requests, [])
+        response = await self.post(headers={**bearer, "Authorization": f"Bearer {RELAY_KEY}"})
+        self.assertEqual(200, response.status, "Hermes 的 anthropic 套件升到 2.x 改把金鑰放在 Authorization: Bearer")
+        self.assertEqual(1, len(self.upstream.requests))
 
     async def test_an_unknown_job_or_the_wrong_workspace_is_refused_and_reported(self):
         self.relay.claude_settings = ClaudeSettings(sponsor_api_key="real-sponsor-key", nightly_api_key="real-nightly-key")

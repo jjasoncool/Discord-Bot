@@ -27,8 +27,8 @@
 - 整段回應（含串流）都拿著 GPU 閘門，和插話、/askai 排同一個隊；串流每寫出一塊就續租，租約到期代表卡住、放鎖。
 - 不重試、不改請求內容（溫度、思考開關都照對方給的）；只補 `max_tokens` 上限與串流的 `stream_options.include_usage`。
 - 每次請求記一行 `llm_usage`（功能名 hermes），和 bot 自己的請求同一個檔。
-- Claude 轉送端點：只認 `x-api-key: <HERMES_RELAY_KEY>`（Hermes 映像裡的 anthropic 套件 0.x 送的是這個；2.x 改送
-  `Authorization: Bearer`，Hermes 升級後要重新核對）；工作編號在 `relay_job_header`
+- Claude 轉送端點：只認 `HERMES_RELAY_KEY`，放在 `x-api-key` 或 `Authorization: Bearer` 都收（Hermes 映像裡的
+  anthropic 套件 0.x 送前者、2.x 改送後者，升級後不必改這裡；比對寫法跟網搜轉送同一份）；工作編號在 `relay_job_header`
   （Hermes 的 `session_affinity_header`），沒有或不認得就拒絕並通知群主，不扣任何人的額度；模型只放行那件工作選的。
   每次都做一樣的刪改：拿掉取樣參數（新模型收到就 400）、快速模式與指定地區（加價）、Anthropic 代連 MCP 與程式執行容器、
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
@@ -105,6 +105,15 @@ logger = logging.getLogger(__name__)
 
 _BEARER = "Bearer "
 _SSE_DATA = "data: "
+
+
+def _anthropic_key_matches(request: web.Request, secret: str) -> bool:
+    """Anthropic 格式的請求帶的金鑰對不對：anthropic 套件舊版放 `x-api-key`、新版（2.x）放 `Authorization: Bearer`，
+    兩種都收（兩個都帶時看 `x-api-key`）。`secret` 是空的一律不對：沒設金鑰就不放行任何人。"""
+    bearer = request.headers.get("Authorization", "")
+    presented = request.headers.get("x-api-key") or (bearer[len(_BEARER):] if bearer.startswith(_BEARER) else "")
+    # 用 bytes 比：str 版的 compare_digest 只收 ASCII，標頭帶非 ASCII 會變 TypeError、沒驗證的請求就打出 500
+    return bool(secret) and hmac.compare_digest(presented.encode("utf-8", "surrogateescape"), secret.encode("utf-8"))
 
 
 def _error(status: int, message: str, *, code: str, retry_after: int | None = None) -> web.Response:
@@ -693,8 +702,7 @@ class ClaudeRelay:
         app.router.add_get("/{workspace:sponsor|nightly}/v1/models", self.handle_models)
 
     def _authorized(self, request: web.Request) -> bool:
-        token = request.headers.get("x-api-key", "").encode("utf-8", "surrogateescape")
-        return bool(self.settings.relay_key) and hmac.compare_digest(token, self.settings.relay_key.encode("utf-8"))
+        return _anthropic_key_matches(request, self.settings.relay_key)
 
     def _workspace_key(self, workspace: str) -> str:
         return self.claude_settings.sponsor_api_key if workspace == SPONSOR else self.claude_settings.nightly_api_key
@@ -1040,11 +1048,8 @@ class WebSearchRelay(ClaudeRelay):
         app.router.add_post("/websearch/v1/messages", self.handle_messages)
 
     def _authorized(self, request: web.Request) -> bool:
-        """新版 anthropic 套件把金鑰放在 `Authorization: Bearer`，舊版放 `x-api-key`：兩種都收，比的都是共用密鑰。"""
-        bearer = request.headers.get("Authorization", "")
-        presented = request.headers.get("x-api-key") or (bearer[len(_BEARER):] if bearer.startswith(_BEARER) else "")
-        token = presented.encode("utf-8", "surrogateescape")
-        return bool(self.secret) and hmac.compare_digest(token, self.secret.encode("utf-8"))
+        """比的是通知伺服器的共用密鑰，不是 Hermes 的轉送金鑰。"""
+        return _anthropic_key_matches(request, self.secret)
 
     def _payer(self, request: web.Request):
         """這次算誰的：回（記帳用的名字, 花費算進哪件, 預扣的 Charge），不能記帳時回錯誤回應。"""
