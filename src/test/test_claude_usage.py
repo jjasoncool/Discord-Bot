@@ -550,6 +550,15 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual([(0.8, False)], [(n.ratio, n.relaxed) for n in fresh.notices if n.scope == "user:111"],
                          "新一期照樣發 80%")
 
+    def test_a_settle_after_the_period_sends_no_personal_notice(self):
+        # 沒放寬也一樣：上一期最後一天預扣、過了 00:00 才結算，個人的提醒不發；這期總額照舊通知群主
+        self.budget = budget(total_usd=1.0, sponsor_share_usd=1.0, nightly_share_usd=0, person_usd=1.0)
+        self.clock[0] = datetime(2026, 11, 30, 23, 50, tzinfo=APP_TZ)
+        late = self.ledger.reserve(self.a, 0.9)
+        self.clock[0] = datetime(2026, 12, 1, 0, 5, tzinfo=APP_TZ)
+        settled = self.ledger.settle(late, [cu.UsagePart("m-a", output_tokens=90_000)])
+        self.assertEqual(["pool"], [n.scope for n in settled.notices])
+
     def test_moving_the_billing_day_keeps_the_new_periods_notices(self):
         # 放寬中每天記的提醒跟每期一次的鍵分開：把結算日改到記過的那天，新一期照樣發 80%
         self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=0, person_usd=1.0, relax_last_days=7)
