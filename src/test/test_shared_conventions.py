@@ -1076,7 +1076,38 @@ def _find_hermes_home_paths(path: Path) -> list[int]:
     return _find_hermes_home_paths_in_tree(_parse(path))
 
 
+def _holds_guilds(node: ast.AST) -> bool:
+    """取 guilds 的那個物件：`bot`、`client`，或任何 `….bot`、`….client`（`self.bot`、`interaction.client`、`ctx.bot`）。"""
+    if isinstance(node, ast.Name):
+        return node.id in ("bot", "client")
+    return isinstance(node, ast.Attribute) and node.attr in ("bot", "client")
+
+
+def _find_guild_lists_in_tree(tree: ast.Module) -> list[int]:
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "guilds" and _holds_guilds(node.value):
+            found.add(node.lineno)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+              and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "guilds"):
+            found.add(node.lineno)
+    return sorted(found)
+
+
+def _find_guild_lists(path: Path) -> list[int]:
+    """直接讀 bot 所在的伺服器清單：`bot.guilds` 這類寫法與 `getattr(…, "guilds")`。走 AST：逐行比對會先遮掉字串，
+    `getattr(bot, "guilds", None)` 裡的 "guilds" 看不到。"""
+    return _find_guild_lists_in_tree(_parse(path))
+
+
 RULES = [
+    Rule(
+        name="跑遍 bot 所在的伺服器、拿「主伺服器」（別人把 bot 拉進去的伺服器也在 guilds 裡，排第一個時維護會跑在別人那邊）",
+        finder=_find_guild_lists,
+        canonical="utils.discord_members.served_guilds(client)（只有群主擁有的伺服器）；私訊裡指哪個伺服器用 home_guild",
+        # 找出別人的伺服器、私訊群主的那個 cog 本來就要看全部
+        allowed={"utils/discord_members.py", "commands/owner_alert_commands.py"},
+    ),
     Rule(
         name="anthropic 套件（Claude 的官方 SDK）",
         pattern=r"^\s*(import\s+anthropic\b|from\s+anthropic\b)",
@@ -1802,6 +1833,28 @@ class DiscordUrlFinderTests(unittest.TestCase):
 
     def test_ignores_docstrings_and_comments(self):
         src = '"""網址長得像 https://discord.com/channels/g/t。"""\n# https://discord.com/channels/x/y\nx = 1\n'
+        self.assertEqual(self._scan(src), [])
+
+
+class GuildListFinderTests(unittest.TestCase):
+    """「跑遍伺服器、拿主伺服器只走 served_guilds」規則的偵測器：屬性與 getattr 兩種寫法都抓。"""
+
+    def _scan(self, src):
+        return _find_guild_lists_in_tree(ast.parse(src))
+
+    def test_catches_attribute_and_getattr_forms(self):
+        src = (
+            "for g in bot.guilds: pass\n"
+            "x = self.bot.guilds[0]\n"
+            "y = interaction.client.guilds\n"
+            "z = list(getattr(bot, 'guilds', None) or [])\n"
+            "w = served_guilds(bot)\n"
+            "v = guild.members\n"
+        )
+        self.assertEqual(self._scan(src), [1, 2, 3, 4])
+
+    def test_ignores_docstrings_and_comments(self):
+        src = '"""不直接用 `bot.guilds`、`getattr(bot, "guilds")`。"""\n# bot.guilds\nx = 1\n'
         self.assertEqual(self._scan(src), [])
 
 
