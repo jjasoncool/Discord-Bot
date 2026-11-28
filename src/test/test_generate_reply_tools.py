@@ -645,7 +645,9 @@ class HermesMappingTests(unittest.TestCase):
         self.assertEqual("<latest>問題</latest>", parts[2]["text"])
 
     def test_the_result(self):
-        from llm.sponsor.thread_chat import REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason
+        from llm.sponsor.thread_chat import (
+            REASON_NIGHTLY_QUOTA, REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason,
+        )
         from services.llm_service import _CLAUDE_REPLY_DEFAULT, hermes_reply_result
 
         ok = hermes_reply_result("completed", "答案", None, None, self.bundle())
@@ -655,6 +657,7 @@ class HermesMappingTests(unittest.TestCase):
             (("completed", "", None, "refusal"), "claude_refusal", None, None),
             (("completed", "Hermes 的錯誤說明", ("claude_quota", "user"), None), "claude_quota", "user", REASON_PERSON_QUOTA),
             (("failed", "", ("claude_quota", "pool"), None), "claude_quota", "pool", REASON_POOL_QUOTA),
+            (("failed", "", ("claude_quota", "nightly"), None), "claude_quota", "nightly", REASON_NIGHTLY_QUOTA),
             (("completed", "", ("claude_off", None), None), "claude_off", None, REASON_PAUSED),
             (("start_failed", "", None, None), "claude_unavailable", "hermes_start_failed", REASON_UNAVAILABLE),
             (("timeout", "半句", None, None), "claude_unavailable", "hermes_timeout", REASON_UNAVAILABLE),

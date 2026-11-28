@@ -82,21 +82,24 @@ NEW_THREAD_NAME = "新的對話"
 SPONSOR_RULES_PATH = PROMPTS_DIR / "sponsor_chat_rules.txt"
 _ASKAI = AskAICommandSettings()
 
-#: Claude 沒答、改用本地時說明的原因（/askai 高階與乾爹串共用；個人與總池分開講）
+#: Claude 沒答、改用本地時說明的原因（/askai 高階與乾爹串共用；個人上限、這期總額、今天夜間工作的分開講：
+#: 總額是乾爹與夜間共用的一個池，不是乾爹自己的總池）
 REASON_PERSON_QUOTA = "你這期的乾爹額度用完了"
-REASON_POOL_QUOTA = "這期乾爹的總額度用完了"
+REASON_POOL_QUOTA = "這期的 Claude 總額度用完了"
+REASON_NIGHTLY_QUOTA = "今天夜間工作的額度用完了"
 REASON_PAUSED = "高階模式暫停中"
 REASON_UNAVAILABLE = "線上模型暫時用不了"
+_QUOTA_REASONS = {"user": REASON_PERSON_QUOTA, "nightly": REASON_NIGHTLY_QUOTA}
 
 
 def local_reason(result) -> Optional[str]:
     """Claude 沒答（`generate_reply` 回 `claude_` 開頭的 error_kind）時要改用本地的原因；被 Claude 擋下照它的拒絕、
-    有答到都回 None。額度不夠時 `error_detail` 是哪個上限（`user` 是個人）。"""
+    有答到都回 None。額度不夠時 `error_detail` 是哪個上限（`user` 個人、`pool` 這期總額、`nightly` 今天夜間工作的）。"""
     kind = result.error_kind or ""
     if not kind.startswith("claude_") or kind == "claude_refusal":
         return None
     if kind == "claude_quota":
-        return REASON_PERSON_QUOTA if result.error_detail == "user" else REASON_POOL_QUOTA
+        return _QUOTA_REASONS.get(result.error_detail or "", REASON_POOL_QUOTA)
     if kind == "claude_off":
         return REASON_PAUSED
     return REASON_UNAVAILABLE

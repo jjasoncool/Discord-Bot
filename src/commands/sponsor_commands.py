@@ -18,12 +18,14 @@
 規則：
 - 按鈕的回覆只有按的人看得到；不是乾爹按任何按鈕都只回「這是加成伺服器乾爹專屬功能」（`require_access(sponsor_only=True)`）。
   面板上的按鈕回一則新的（只有本人看得到）；過往對話裡的按鈕改那一則。
-- 開串：開關 `sponsor_chat_mode` 開著、個人額度還有才開；私人討論串、關邀請、閒置後 Discord 自動封存；第一則是
+- 開串：開關 `sponsor_chat_mode` 開著、個人額度與這期總額都還有才開（每人上限照今天的額度，這期最後幾天會放寬）；
+  私人討論串、關邀請、閒置後 Discord 自動封存；第一則是
   責任聲明加模型選單（預設 `SPONSOR_MODELS` 的第一個）；登記不進去就把串刪掉；開完封存多開的串。
 - 過往對話：只列自己的、最近動過的在前、一頁 `page_size` 串；每串一行（開串日期、串名、這串花了多少、連結）加「刪除」；
   刪除要再按一次確認，刪 Discord 的串和登記那一列（那串還沒開始的研究取消、跑著的叫停），花費紀錄留在用量帳。
   只有開串的人刪得掉。
-- 額度：這期已用、上限、大約還能聊幾則或問幾題（`SponsorSettings` 的平均花費估）、哪天重置、總池還剩多少。
+- 額度：這期已用、上限、大約還能聊幾則或問幾題（`SponsorSettings` 的平均花費估，總額剩得比個人少時照總額算）、
+  哪天重置、這期總額（乾爹與夜間共用）還剩多少。
 - 模型選單只有開串的人能改；之後的回答照新的模型。
 - 交辦研究：`/research` 先回應（只有本人看得到）再查額度；報價貼在串裡（有按鈕，串裡的 AI 不會把它當成對話），貼不出去
   就取消那張單。按確認或取消後，有結果的那一則換成結果、按鈕拿掉；暫停、出錯、不是下單的人只回按的人、按鈕留著。
@@ -47,7 +49,6 @@ from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorTh
 from services.claude_usage import SPONSOR, LedgerError, get_ledger
 from services.hermes_jobs import HermesJobs
 from sys_settings import switches
-from sys_settings.llm_settings import ClaudeSettings
 from sys_settings.paths import runtime_path
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings
 from sys_settings.time_settings import APP_TZ
@@ -143,10 +144,12 @@ def render_confirm(thread_id: int, name: str) -> discord.ui.LayoutView:
 
 def quota_text(*, used: float, limit: float, pool_used: float, pool_limit: float, period_start: datetime,
                period_end: datetime, settings: SponsorSettings = SETTINGS) -> str:
-    left = max(0.0, limit - used)
-    return (f"這期（{period_start:%m/%d} 起）你用了 ${used:.2f}／${limit:g}，大約還能聊 {int(left / settings.chat_usd_estimate)} 則，"
+    """額度那則：`limit` 是這位乾爹今天的上限，`pool_used`／`pool_limit` 是這期總額（乾爹與夜間共用）。"""
+    pool_left = max(0.0, pool_limit - pool_used)
+    left = min(max(0.0, limit - used), pool_left)
+    return (f"這期（{period_start:%m/%d} 起）你用了 ${used:.2f}／${limit:.2f}，大約還能聊 {int(left / settings.chat_usd_estimate)} 則，"
             f"或問 {int(left / settings.askai_usd_estimate)} 題 /askai 高階。\n"
-            f"{period_end:%m/%d} 重置。乾爹總池還剩 ${max(0.0, pool_limit - pool_used):.2f}。")
+            f"{period_end:%m/%d} 重置。這期的 Claude 總額度還剩 ${pool_left:.2f}。")
 
 
 # ── 按鈕與選單 ────────────────────────────────────────────────────────
@@ -366,14 +369,17 @@ class SponsorCommands(commands.Cog):
         if switches.current().sponsor_chat_mode != "on":
             return PAUSED
         ledger = get_ledger()
-        limit = ClaudeSettings().sponsor_person_usd
         try:
+            today = await ledger.abudget_today()
             used = await ledger.aspent(SPONSOR, str(user.id))
         except LedgerError as exc:
             logger.warning("乾爹串：讀不到 %s 用了多少，這次不開串：%s", user.id, exc)
             return "⚠️ 額度暫時查不到，請稍後再試。"
-        if used >= limit:
-            return f"你這期的乾爹額度用完了（${used:.2f}／${limit:g}），{ledger.period()[1]:%m/%d} 重置；期間可以用本地的 /askai。"
+        if used >= today.person_usd:
+            return (f"你這期的乾爹額度用完了（${used:.2f}／${today.person_usd:.2f}），{ledger.period()[1]:%m/%d} 重置；"
+                    "期間可以用本地的 /askai。")
+        if today.spent_usd >= today.total_usd:
+            return f"這期的 Claude 總額度用完了，{ledger.period()[1]:%m/%d} 重置；期間可以用本地的 /askai。"
         thread = await channel.create_thread(name=NEW_THREAD_NAME, type=discord.ChannelType.private_thread,
                                              invitable=False, auto_archive_duration=self.settings.idle_archive_minutes)
         now = self._now()
@@ -391,16 +397,16 @@ class SponsorCommands(commands.Cog):
         return f"開好了：{thread.mention}"
 
     async def quota(self, user_id: int) -> str:
-        ledger, claude = get_ledger(), ClaudeSettings()
+        ledger = get_ledger()
         try:
+            today = await ledger.abudget_today()
             used = await ledger.aspent(SPONSOR, str(user_id))
-            pool_used = await ledger.aspent(SPONSOR)
         except LedgerError as exc:
             logger.warning("乾爹額度：讀不到用量帳：%s", exc)
             return "⚠️ 額度暫時查不到，請稍後再試。"
         start, end = ledger.period()
-        return quota_text(used=used, limit=claude.sponsor_person_usd, pool_used=pool_used,
-                          pool_limit=claude.sponsor_pool_usd, period_start=start, period_end=end, settings=self.settings)
+        return quota_text(used=used, limit=today.person_usd, pool_used=today.spent_usd, pool_limit=today.total_usd,
+                          period_start=start, period_end=end, settings=self.settings)
 
     async def history(self, user_id: int, page: int, notice: Optional[str] = None) -> discord.ui.LayoutView:
         size = self.settings.page_size

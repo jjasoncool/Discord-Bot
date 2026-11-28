@@ -790,7 +790,7 @@ class ClaudeRelay:
             reservation = await self.ledger.areserve(job.charge, estimate)
         except QuotaExceeded as exc:
             return _failed(job, "claude_quota", exc.scope,
-                           _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）"))
+                           _quota_error(exc.describe()))
         except LedgerError as exc:
             logger.error("Claude 轉送：用量帳寫不進去，拒絕 job=%s：%s", job_id, exc)
             owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳寫不進去，Hermes 的請求先拒絕：{exc}")
@@ -1155,7 +1155,7 @@ class WebSearchRelay(ClaudeRelay):
         try:
             reservation = await self.ledger.areserve(charge, estimate)
         except QuotaExceeded as exc:
-            return _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）")
+            return _quota_error(exc.describe())
         except LedgerError as exc:
             logger.error("Claude 網搜轉送：用量帳寫不進去，拒絕：%s", exc)
             owner_alerts.emit("claude_ledger", "web_search", f"Claude 用量帳寫不進去，網搜備援先拒絕：{exc}")

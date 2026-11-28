@@ -21,7 +21,8 @@
 規則：
 - 收單與開跑都要：`claude_mode` 開著、Claude 沒停用、最近十分鐘打 Claude 沒有失敗（連不上就不收單、排著的先不跑）；
   收單另外要 `sponsor_research_mode` 開著（關了不收新單，排著的照跑）。只在自己的乾爹串下單。
-- 額度：剩的＝min(個人上限−這期已用−自己的預留, 總池上限−總池已用−所有人的預留)；預留＝還沒過期的報價與排著的研究
+- 額度：剩的＝min(這位乾爹今天的上限−這期已用−自己的預留, 這期總額−這期全部已用−所有研究的預留)（上限與總額照
+  `ClaudeLedger.budget_today`：總額是乾爹與夜間共用的，每人上限這期最後幾天會放寬）；預留＝還沒過期的報價與排著的研究
   算整個預算，跑著的算「預算−用量帳上這件已花的」（已花的已經在「已用」裡）。剩的不到 `research_min_usd` 就不收；
   預算＝min(`research_budget_usd`, 剩的)。確認時扣掉別人的預留再算一次，不夠就取消、夠但變少就把預算降下來。
 - 狀態只往前走、用比對後更新（`HermesJobStore.update(expect=)`）：報價→排著（確認）、報價或排著→取消、排著→跑著
@@ -53,7 +54,6 @@ from llm.storage.sponsor_store import SponsorStore, SponsorStoreError
 from services.claude_usage import SPONSOR, Charge, LedgerError, get_ledger, notice_line, personal_notices
 from services.hermes_jobs import HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec
 from sys_settings import switches
-from sys_settings.llm_settings import ClaudeSettings
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
@@ -184,10 +184,10 @@ class Research:
         return reserved
 
     async def _available(self, user_id: str, *, exclude: Optional[str] = None) -> float:
-        claude = ClaudeSettings()
+        today = await self.ledger.abudget_today()
         reserved = await self._reservations(exclude=exclude)
-        mine = claude.sponsor_person_usd - await self.ledger.aspent(SPONSOR, user_id) - reserved.get(user_id, 0.0)
-        pool = claude.sponsor_pool_usd - await self.ledger.aspent(SPONSOR) - sum(reserved.values())
+        mine = today.person_usd - await self.ledger.aspent(SPONSOR, user_id) - reserved.get(user_id, 0.0)
+        pool = today.total_usd - today.spent_usd - sum(reserved.values())
         return min(mine, pool)
 
     async def _expire_quotes(self) -> None:

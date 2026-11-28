@@ -324,7 +324,7 @@ async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, A
     try:
         reservation = await ledger.areserve(call.charge, estimate)
     except QuotaExceeded as exc:
-        raise ClaudeUnavailable(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）", kind="claude_quota",
+        raise ClaudeUnavailable(exc.describe(), kind="claude_quota",
                                 detail=exc.scope) from exc
     except LedgerError as exc:
         _claude_disabled = True
@@ -576,7 +576,7 @@ class GenerateReplyResult:
     prompt_record_log: str
     messages_sent: list[dict[str, object]]
     error_kind: Optional[str] = None  # None=success / 'no_choices' / 'empty_content' / 'http_error' / 'timeout' / 'connection' / 'model_swap'（換模型沒做成、沒送出）/ 'length'（想太久沒答案）/ 'tool_text'（回答只是工具呼叫漏成的文字）/ 'unknown'
-    #: 錯誤的細節：Claude 額度不夠時是哪個上限（`user`、`pool`、`nightly`），API 失敗時是錯誤種類、拒答時是類別
+    #: 錯誤的細節：Claude 額度不夠時是哪個上限（`user` 那位乾爹、`pool` 這期總額、`nightly` 今天夜間工作的），API 失敗時是錯誤種類、拒答時是類別
     error_detail: Optional[str] = None
 
     def __iter__(self):

@@ -531,24 +531,29 @@ async def claude_api_retest(bot, key: str) -> RetestResult:
     return RetestResult(ok, status.text)
 
 
-def _budget_line(used_limits: dict[str, tuple[float, float]]) -> tuple[str, str]:
+def _budget_line(ledger) -> tuple[str, str]:
+    """最近一次結算或重測算到的這期總額已用與今天的額度（不查資料庫）：用到第一個提醒門檻黃、用完紅（門檻照設定檔）。
+    夜間今天能花多少每天都變，只列出來、不算燈號。"""
+    ratios = ledger.budget_config().notice_ratios
     level, parts = "ok", []
-    for scope, label in (("pool", "乾爹池"), ("nightly", "夜間")):
-        if scope not in used_limits:
-            continue
-        used, limit = used_limits[scope]
+    if "pool" in ledger.last_used:
+        used, limit = ledger.last_used["pool"]
         ratio = used / limit if limit else 0.0
         if ratio >= 1.0:
             level = "alert"
-        elif ratio >= 0.8 and level == "ok":
+        elif ratio >= (ratios[0] if ratios else 1.0):
             level = "watch"
-        parts.append(f"{label} ${used:.2f}／${limit:.0f}")
+        parts.append(f"這期總額 ${used:.2f}／${limit:g}")
+    today = ledger.last_budget
+    if today is not None:
+        parts.append(f"今天夜間還能花 ${today.nightly_usd:.2f}、替乾爹留 ${today.sponsor_reserve_usd:.2f}、"
+                     f"還能用 {today.days_left} 天")
     return level, "；".join(parts)
 
 
 def claude_budget_status(bot) -> Status:
-    """最近一次結算或重測算到的乾爹池與夜間已用（不查資料庫）：用到 8 成黃、用完紅。"""
-    level, line = _budget_line(claude_usage.get_ledger().last_used)
+    """最近一次結算或重測算到的這期總額與今天的額度（不查資料庫）。"""
+    level, line = _budget_line(claude_usage.get_ledger())
     return Status(level, (line or "啟動後還沒算過（按重測查一次）") + "。" + probe_note("claude_budget"))
 
 
@@ -558,7 +563,7 @@ async def claude_budget_retest(bot, key: str) -> RetestResult:
     except claude_usage.LedgerError as exc:
         status = _remember("claude_budget", Status("alert", f"用量帳讀不到：{exc}"))
         return RetestResult(False, status.text)
-    level, line = _budget_line(claude_usage.get_ledger().last_used)
+    level, line = _budget_line(claude_usage.get_ledger())
     status = _remember("claude_budget", Status(level, f"這期從 {summary.period_start:%m/%d} 起：{line}"))
     return RetestResult(level != "alert", status.text)
 

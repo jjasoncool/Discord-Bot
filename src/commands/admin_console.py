@@ -15,8 +15,9 @@
 - `screen_box(title, notice=, colour=)`／`screen_view(box, *rows)`：畫面的外框與按鈕列，別的模組的畫面也用；`back_button()`：回主控台。
 - `render_console(notice=, busy=)`：主選單；`render_info`／`render_info_list`／`render_articles`／`render_api_test`／`render_api_result`／
   `render_ai`／`render_knowledge`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
-  `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, limits)`：
-  Claude 用量畫面（這期起訖、兩個工作區已用、各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
+  `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, budget)`：
+  Claude 用量畫面（這期起訖與還能用幾天、總額已用與兩個工作區各用多少、起點、每人上限、替乾爹留的、夜間今天還能花的、
+  各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
   「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）。
 - `dispatch(interaction, screen, action=, page=)`：按鈕按下去的入口（檢查群主、找伺服器、換畫面、錯誤邊界）。
 - `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
@@ -346,16 +347,23 @@ def render_knowledge(entries, *, notice: Optional[str] = None, page: int = 0) ->
 
 #: 用量帳裡的功能代號 → 主控台上的叫法（沒列到的照代號顯示）
 _CLAUDE_FEATURES = {"sponsor_chat": "乾爹串", "askai_premium": "/askai 高階", "research": "交辦研究",
-                    "nightly": "夜間工作", "web_fallback": "Claude 網搜備援"}
+                    "nightly": "夜間工作", "knowledge_evening": "夜間資料庫（晚上）", "knowledge_morning": "夜間資料庫（早上）",
+                    "web_fallback": "Claude 網搜備援"}
 
 
-def claude_usage_lines(summary: claude_usage.Summary, limits) -> str:
-    """Claude 用量畫面的內容：這期起訖、兩個工作區已用與上限、各功能、花最多的乾爹、今天的網搜次數。"""
+def claude_usage_lines(summary: claude_usage.Summary, budget) -> str:
+    """Claude 用量畫面的內容：這期起訖、總額已用（兩個工作區各多少）、起點、每人上限、替乾爹留的、夜間今天還能花的、
+    各功能、花最多的乾爹、今天的網搜次數。`budget` 是設定檔的額度分配（`ClaudeBudget`：起點、基本的每人上限）。"""
     last_day = summary.period_end - timedelta(days=1)
-    lines = [f"這期：{summary.period_start:%m/%d}～{last_day:%m/%d}（結算日每月 {claude_usage.billing_day()} 號）",
-             f"乾爹總池：已用 ${summary.workspace_usd.get(claude_usage.SPONSOR, 0.0):.2f}／上限 ${limits.sponsor_pool_usd:.0f}"
-             f"（每人上限 ${limits.sponsor_person_usd:.0f}）",
-             f"夜間工作：已用 ${summary.workspace_usd.get(claude_usage.NIGHTLY, 0.0):.2f}／上限 ${limits.nightly_usd:.0f}"]
+    today = summary.budget
+    relaxed = "（這期最後幾天，放寬了）" if today.person_usd > budget.person_usd else ""
+    lines = [f"這期：{summary.period_start:%m/%d}～{last_day:%m/%d}（結算日每月 {claude_usage.billing_day()} 號；"
+             f"最後一天不算，還能用 {today.days_left} 天）",
+             f"總額度：已用 ${today.spent_usd:.2f}／${today.total_usd:g}（乾爹 ${summary.workspace_usd.get(claude_usage.SPONSOR, 0.0):.2f}、"
+             f"夜間 ${summary.workspace_usd.get(claude_usage.NIGHTLY, 0.0):.2f}）",
+             f"起點：乾爹 ${budget.sponsor_share_usd:g}、夜間 ${budget.nightly_share_usd:g}（不是上限，每天照帳重算）",
+             f"乾爹：每人上限 ${today.person_usd:.2f}{relaxed}；替乾爹留著 ${today.sponsor_reserve_usd:.2f}",
+             f"夜間工作今天還能花 ${today.nightly_usd:.2f}"]
     if summary.by_feature:
         lines.append("各功能：" + "；".join(f"{_CLAUDE_FEATURES.get(feature, feature)} ${usd:.2f}"
                                           for _ws, feature, usd in summary.by_feature))
@@ -369,7 +377,7 @@ def claude_usage_lines(summary: claude_usage.Summary, limits) -> str:
 
 
 def render_claude(text: str, *, notice: Optional[str] = None) -> discord.ui.LayoutView:
-    box = screen_box("## Claude 用量\n-# 訂閱附送的 API 額度：乾爹總池與夜間工作各一個上限", notice=notice,
+    box = screen_box("## Claude 用量\n-# 訂閱附送的 API 額度：乾爹與夜間共用這期的總額，每天照帳重算", notice=notice,
                      colour=discord.Color.orange())
     box.add_item(discord.ui.TextDisplay(_clip(text)))
     return screen_view(box, [
@@ -387,7 +395,7 @@ async def _claude_text() -> str:
     except claude_usage.LedgerError as exc:
         logger.warning("主控台：讀 Claude 用量帳失敗：%s", exc)
         return f"⚠️ 用量帳讀不到：{exc}"
-    return claude_usage_lines(summary, claude_usage.get_ledger().settings)
+    return claude_usage_lines(summary, claude_usage.get_ledger().budget_config())
 
 
 async def _repost_sponsor_panel(bot, guild) -> str:

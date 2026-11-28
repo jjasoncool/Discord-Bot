@@ -46,6 +46,7 @@ if SRC_DIR not in sys.path:
 import discord
 
 from commands import admin_console, channel_panel, management_commands
+from sys_settings.llm_settings import ClaudeBudget
 from utils import discord_content, discord_members
 from utils.discord_content import layout_text
 from utils.utils import paginate
@@ -500,16 +501,21 @@ class ScreenTests(ConsoleTestBase):
             period_end=datetime(2026, 12, 15, tzinfo=admin_console.APP_TZ),
             workspace_usd={"sponsor": 3.5, "nightly": 1.25},
             by_feature=[("sponsor", "sponsor_chat", 2.0), ("sponsor", "askai_premium", 1.5), ("nightly", "nightly", 1.25)],
-            top_users=[("111", 2.5)], web_searches_today=3)
-        ledger = SimpleNamespace(asummary=mock.AsyncMock(return_value=summary),
-                                 settings=admin_console.claude_usage.ClaudeSettings())
+            top_users=[("111", 2.5)], web_searches_today=3,
+            budget=admin_console.claude_usage.BudgetToday(
+                total_usd=200, spent_usd=4.75, days_left=13, sponsor_reserve_usd=20, nightly_usd=13.4, person_usd=10,
+                web_day_limit=30, web_night_limit=120))
+        ledger = SimpleNamespace(asummary=mock.AsyncMock(return_value=summary), budget_config=ClaudeBudget)
         self.enterContext(mock.patch.object(admin_console.claude_usage, "get_ledger", lambda: ledger))
         interaction = await self.press("console:claude")
         view = self.view(interaction)
         text = layout_text(view)
-        for expected in ("這期：11/15～12/14", "乾爹總池：已用 $3.50／上限 $100", "夜間工作：已用 $1.25／上限 $50",
+        for expected in ("這期：11/15～12/14", "還能用 13 天", "總額度：已用 $4.75／$200（乾爹 $3.50、夜間 $1.25）",
+                         "起點：乾爹 $150、夜間 $50（不是上限", "每人上限 $10.00；替乾爹留著 $20.00",
+                         "夜間工作今天還能花 $13.40",
                          "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25", "<@111> $2.50", "今天 Claude 網搜：3 次"):
             self.assertIn(expected, text)
+        self.assertNotIn("放寬", text)
         self.assertEqual([i for i in ids_of(view) if i],
                          ["console:claude:billing", "console:claude:panel", "console:claude", "console:home"])
         self.assertNoNewMessages(interaction)

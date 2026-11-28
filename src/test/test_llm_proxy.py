@@ -563,7 +563,10 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual((error["type"], error["code"]), ("billing_error", "terminal_quota_exhausted"))
         self.job.spent_usd = 0.0
         self.ledger.error = claude_usage.QuotaExceeded("pool", 100.0, 99.99, 0.05)
-        self.assertEqual((await self.post()).status, 402)
+        response = await self.post()
+        self.assertEqual(402, response.status)
+        self.assertEqual("這期的 Claude 總額度不夠（剩 0.01 美元）", (await response.json())["error"]["message"],
+                         "轉告 Hermes 的話說得出是哪個額度")
         self.ledger.error = claude_usage.LedgerError("OperationalError: down")
         self.assertEqual((await self.post()).status, 402)
         self.assertIn(("claude_ledger", "relay"), [a[:2] for a in self.alerts])

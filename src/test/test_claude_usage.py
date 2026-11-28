@@ -6,12 +6,18 @@
     網搜每次 0.01 美元；價目表沒有那顆模型就丟錯，不當成 0。預扣的估計輸入照沒有快取算、輸出照上限算
   - 一期從結算日 00:00 起算：結算日還沒到算上一期；小月沒有那一天用月底；跨年接得上；結算日沒設或寫錯當成 1 號；
     設結算日只收 1～31 的整數
-  - 總覽：兩個工作區各自加總、各功能多的在前、花最多的乾爹只列乾爹的、今天的網搜次數
-  - 預扣前查的上限：乾爹查個人再查總池（沒給人只查總池），夜間只查夜間；估計加已用超過就丟 QuotaExceeded，
-    帶哪一個、還剩多少，而且不留預扣；預扣在同一個工作區的鎖裡做
+  - 總覽：兩個工作區各自加總、各功能多的在前、花最多的乾爹只列乾爹的、今天的網搜次數、今天的額度
+  - 預扣前查的上限：乾爹（有給人）先查個人；每一筆都查這期總額（乾爹與夜間共用：一邊用掉的另一邊就沒有）；夜間工作
+    （晚上、早上兩輪，與夜間工作區裡工作編號開頭的網搜備援）再查今天夜間能花的，夜間工作區的其他請求只查總額；
+    估計加已用超過就丟 QuotaExceeded，帶哪一個、還剩多少、一句話，而且不留預扣；兩個工作區的預扣與結算都在同一把鎖裡
+  - 今天的額度：還能用幾天是到期前幾天減一（最後一天不算）、至少 1；替乾爹留的照最近幾天乾爹每天平均×天數×倍數，
+    最少保底、最多乾爹那份減乾爹已用、不小於 0；夜間今天能花＝（總額−到今天 00:00 的已用−替乾爹留的）÷天數，
+    扣掉夜間工作今天花的、不小於 0，昨天沒花完的分到後面幾天；每人上限在最後幾天放寬成剩下的錢÷用過的乾爹人數
+    （不少於原本的）；網搜次數錢多時放寬、最多三倍、不比基本次數少；額度分配每次都重讀
   - 預扣照估計算進已用；結算照實際；撤銷後不算、也不能再結算；結算不到那一筆丟 LedgerError
-  - 用到 8 成、10 成各提醒一次：同一期同一個對象同一個門檻只回一次，一次跨過兩個門檻兩個都回
-  - 乾爹總池、夜間的門檻（async 結算時）通知群主：8 成是提醒、用完是警報；個人的不通知群主，交回呼叫端，
+  - 用到 8 成、10 成各提醒一次（門檻照設定檔）：看這期總額與每位乾爹的上限；同一期同一個對象同一個門檻只回一次，
+    一次跨過兩個門檻兩個都回
+  - 這期總額的門檻（async 結算時）通知群主：8 成是提醒、用完是警報；個人的不通知群主，交回呼叫端，
     挑得出某位乾爹自己的、有一句給他看的話（幾成、用完了要等下一期）
   - 資料庫的例外換成 LedgerError；async 版本在帳自己的執行緒上跑
   - 今天的網搜次數只算結算過、今天 00:00（本機時區）以後的
@@ -40,7 +46,7 @@ if SRC_DIR not in sys.path:
 import psycopg2  # noqa: E402
 
 from services import claude_usage as cu  # noqa: E402
-from sys_settings.llm_settings import ClaudeModelPrice, ClaudeSettings  # noqa: E402
+from sys_settings.llm_settings import ClaudeBudget, ClaudeModelPrice  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 PRICES = {
@@ -89,6 +95,26 @@ class _Cursor:
         return sum(r["cost"] for r in self.db.rows if r["workspace"] == workspace and r["status"] != cu.RELEASED
                    and start <= r["created_at"] < end and (user_id is None or r["user_id"] == user_id))
 
+    @staticmethod
+    def _nightly_job(row):
+        return row["feature"] in ("knowledge_evening", "knowledge_morning") or (
+            row["workspace"] == cu.NIGHTLY and (row["ref"] or "").startswith("job-"))
+
+    def _books(self, p):
+        live = [r for r in self.db.rows
+                if r["status"] != cu.RELEASED and min(p["start"], p["window"]) <= r["created_at"] < p["end"]]
+
+        def total(keep):
+            return sum(r["cost"] for r in live if keep(r))
+
+        return (total(lambda r: r["created_at"] >= p["start"]),
+                total(lambda r: p["start"] <= r["created_at"] < p["midnight"]),
+                total(lambda r: r["workspace"] == cu.SPONSOR and p["start"] <= r["created_at"] < p["midnight"]),
+                total(lambda r: r["workspace"] == cu.SPONSOR and p["window"] <= r["created_at"] < p["midnight"]),
+                total(lambda r: self._nightly_job(r) and r["created_at"] >= p["midnight"]),
+                len({r["user_id"] for r in live
+                     if r["workspace"] == cu.SPONSOR and r["user_id"] is not None and r["created_at"] >= p["start"]}))
+
     def execute(self, sql, params=()):
         db = self.db
         if sql == cu._DDL or sql == "CREATE SCHEMA IF NOT EXISTS cloud_llm":
@@ -99,6 +125,8 @@ class _Cursor:
             self.result = (self._sum(*params),)
         elif sql == cu._SQL_SUM_USER:
             self.result = (self._sum(*params),)
+        elif sql == cu._SQL_BOOKS:
+            self.result = self._books(params)
         elif sql == cu._SQL_RESERVE:
             workspace, feature, user_id, ref, estimate, cost = params
             row = dict(id=len(db.rows) + 1, workspace=workspace, feature=feature, user_id=user_id, ref=ref,
@@ -223,12 +251,85 @@ class BillingPeriodTests(unittest.TestCase):
         self.assertEqual(cu.billing_day(), 31)
 
 
+def budget(**overrides):
+    """測試用的額度分配：預設不放寬、不留保底，數字小好算。"""
+    values = dict(total_usd=1.5, person_usd=1.0, sponsor_share_usd=1.5, nightly_share_usd=0.5, reserve_floor_usd=0.0,
+                  reserve_factor=2.0, reserve_window_days=7, relax_last_days=0, web_day_limit=10, web_night_limit=40)
+    values.update(overrides)
+    return ClaudeBudget(**values)
+
+
+def books(**overrides):
+    values = dict(period_start=datetime(2026, 11, 1, tzinfo=APP_TZ), period_end=datetime(2026, 12, 1, tzinfo=APP_TZ),
+                  total=0.0, before_today=0.0, sponsor_before_today=0.0, sponsor_window=0.0, nightly_jobs_today=0.0,
+                  sponsors=0)
+    values.update(overrides)
+    return cu._Books(**values)
+
+
+class PlanTests(unittest.TestCase):
+    """今天的額度怎麼算（純計算，帳的數字直接給）。NOW 是 11/26，這期到 12/01：到期前 5 天、能用 4 天。"""
+
+    def plan(self, books_=None, budget_=None, now=NOW):
+        return cu._plan(books_ or books(), budget_ or budget(), now)
+
+    def test_the_last_day_of_the_period_does_not_count(self):
+        self.assertEqual(4, self.plan()[0].days_left, "11/26～11/30 五天，最後一天不算")
+        self.assertEqual(1, self.plan(now=datetime(2026, 11, 30, 23, 0, tzinfo=APP_TZ))[0].days_left, "最後一天也至少 1")
+        self.assertEqual(1, self.plan(now=datetime(2026, 11, 29, 1, 0, tzinfo=APP_TZ))[0].days_left)
+
+    def test_the_sponsor_reserve_follows_recent_spend_within_floor_and_share(self):
+        cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, reserve_floor_usd=20)
+        self.assertEqual(20, self.plan(books(), cfg)[0].sponsor_reserve_usd, "乾爹最近沒用也留保底")
+        busy = books(sponsor_window=14.0, sponsor_before_today=14.0)
+        self.assertEqual(20, self.plan(busy, cfg)[0].sponsor_reserve_usd, "每天 2 × 4 天 × 2 倍＝16，不到保底")
+        busier = books(sponsor_window=70.0, sponsor_before_today=70.0)     # 每天 10 × 4 × 2 = 80
+        self.assertEqual(80, self.plan(busier, cfg)[0].sponsor_reserve_usd)
+        capped = books(sponsor_window=70.0, sponsor_before_today=140.0)    # 乾爹那份只剩 10
+        self.assertEqual(10, self.plan(capped, cfg)[0].sponsor_reserve_usd, "最多留到乾爹那份用完為止")
+        over = books(sponsor_window=70.0, sponsor_before_today=160.0)
+        self.assertEqual(0, self.plan(over, cfg)[0].sponsor_reserve_usd, "乾爹那份用超過了也不會變負的")
+
+    def test_the_nightly_allowance_splits_whats_left_and_rolls_forward(self):
+        cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, reserve_floor_usd=20)
+        today, allowance = self.plan(books(total=40.0, before_today=40.0, sponsor_before_today=30.0), cfg)
+        self.assertEqual(35.0, allowance, "（200 − 40 − 20）÷ 4")
+        self.assertEqual(35.0, today.nightly_usd)
+        tomorrow, _ = self.plan(books(total=41.0, before_today=41.0, sponsor_before_today=30.0), cfg,
+                                datetime(2026, 11, 27, 1, 0, tzinfo=APP_TZ))
+        self.assertAlmostEqual(139 / 3, tomorrow.nightly_usd, places=5, msg="昨天只花了 1，沒花完的分到後面三天")
+        spent_tonight, allowance = self.plan(books(total=50.0, before_today=40.0, sponsor_before_today=30.0,
+                                                   nightly_jobs_today=10.0), cfg)
+        self.assertEqual((35.0, 25.0), (allowance, spent_tonight.nightly_usd), "今天的帳照 00:00 算，只扣夜間工作今天花的")
+        broke, _ = self.plan(books(total=199.0, before_today=199.0, nightly_jobs_today=3.0), cfg)
+        self.assertEqual(0.0, broke.nightly_usd, "錢不夠時是 0，不是負的")
+
+    def test_the_per_sponsor_cap_relaxes_in_the_last_days(self):
+        cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, relax_last_days=5)
+        self.assertEqual(10, self.plan(books(total=50.0), budget(**{**cfg.model_dump(), "relax_last_days": 4}))[0].person_usd,
+                         "還沒到最後幾天：照原本的")
+        self.assertEqual(75, self.plan(books(total=50.0, sponsors=2), cfg)[0].person_usd, "剩 150 ÷ 用過的 2 人")
+        self.assertEqual(150, self.plan(books(total=50.0), cfg)[0].person_usd, "還沒有人用過時當 1 人")
+        self.assertEqual(10, self.plan(books(total=195.0, sponsors=3), cfg)[0].person_usd, "放寬不會比原本的少")
+
+    def test_web_limits_grow_with_money_up_to_three_times(self):
+        cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, reserve_floor_usd=20)
+        rich = self.plan(books(), cfg)[0]                                   # 今天這份 45：夠付很多輪
+        self.assertEqual((30, 120), (rich.web_day_limit, rich.web_night_limit))
+        some = self.plan(books(total=185.0, before_today=185.0, sponsor_before_today=140.0), cfg)[0]   # （15 − 留 10）÷ 4
+        self.assertEqual((20, 40), (some.web_day_limit, some.web_night_limit), "白天夠兩輪；夜間連一輪都不到也照基本次數")
+        broke = self.plan(books(total=200.0, before_today=200.0), cfg)[0]
+        self.assertEqual((10, 40), (broke.web_day_limit, broke.web_night_limit), "沒錢也不比基本次數少")
+        self.assertEqual(0, self.plan(books(), budget(web_day_limit=0))[0].web_day_limit)
+
+
 class LedgerTests(unittest.TestCase):
     def setUp(self):
         self.clock = [NOW]
         self.db = FakeDb(lambda: self.clock[0])
-        settings = ClaudeSettings(sponsor_person_usd=1.0, sponsor_pool_usd=1.5, nightly_usd=0.5)
-        self.ledger = cu.ClaudeLedger(db=self.db, settings=settings, prices=lambda: PRICES, now=lambda: self.clock[0])
+        self.budget = budget()
+        self.ledger = cu.ClaudeLedger(db=self.db, budget=lambda: self.budget, prices=lambda: PRICES,
+                                      now=lambda: self.clock[0])
         self.enterContext(mock.patch.object(cu, "billing_day", lambda: 1))
         self.a = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t1")
 
@@ -240,29 +341,85 @@ class LedgerTests(unittest.TestCase):
         settled = self.ledger.settle(reservation, [cu.UsagePart("m-a", output_tokens=20_000)])
         self.assertAlmostEqual(settled.cost_usd, 0.2)
         self.assertAlmostEqual(self.ledger.spent(cu.SPONSOR, "111"), 0.2)
-        self.assertEqual(self.db.locks, [f"claude_usage:{cu.SPONSOR}"] * 2, "預扣與結算都在工作區的鎖裡")
+        self.ledger.settle(self.ledger.reserve(cu.Charge(cu.NIGHTLY, "knowledge_evening", ref="job-1"), 0.1),
+                           [cu.UsagePart("m-a", output_tokens=1_000)])
+        self.assertEqual(self.db.locks, ["claude_usage"] * 4, "兩個工作區的預扣與結算都在同一把鎖裡")
 
-    def test_a_sponsor_is_checked_against_their_own_limit_then_the_pool(self):
+    def test_a_sponsor_is_checked_against_their_own_limit_then_the_period_total(self):
         self.ledger.reserve(self.a, 0.9)
         with self.assertRaises(cu.QuotaExceeded) as ctx:
             self.ledger.reserve(self.a, 0.2)
         self.assertEqual((ctx.exception.scope, round(ctx.exception.remaining, 6)), ("user", 0.1))
+        self.assertEqual("這位乾爹這期的額度不夠（剩 0.10 美元）", ctx.exception.describe())
         other = cu.Charge(cu.SPONSOR, "askai_premium", user_id="222")
         with self.assertRaises(cu.QuotaExceeded) as ctx:
             self.ledger.reserve(other, 0.7)
         self.assertEqual(ctx.exception.scope, "pool")
+        self.assertEqual("這期的 Claude 總額度不夠（剩 0.60 美元）", ctx.exception.describe())
         self.assertEqual(len(self.db.rows), 1, "擋下的不留預扣")
         unnamed = cu.Charge(cu.SPONSOR, "research")
         self.ledger.reserve(unnamed, 0.6)
         self.assertAlmostEqual(self.ledger.spent(cu.SPONSOR), 1.5)
 
-    def test_nightly_work_has_its_own_limit(self):
+    def test_sponsors_and_nightly_work_share_one_total(self):
         self.ledger.reserve(self.a, 0.9)
-        nightly = cu.Charge(cu.NIGHTLY, "nightly", ref="job-1")
-        self.ledger.reserve(nightly, 0.5)
+        ambient = cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient")
+        self.ledger.reserve(ambient, 0.5)
         with self.assertRaises(cu.QuotaExceeded) as ctx:
-            self.ledger.reserve(nightly, 0.01)
-        self.assertEqual(ctx.exception.scope, "nightly")
+            self.ledger.reserve(ambient, 0.2)
+        self.assertEqual("pool", ctx.exception.scope, "夜間工作區用掉的也算進這期總額")
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 0.2)
+        self.assertEqual("pool", ctx.exception.scope, "夜間用掉的，乾爹那邊也沒有了")
+
+    def test_nightly_jobs_are_held_to_todays_allowance(self):
+        self.budget = budget(total_usd=100, sponsor_share_usd=60, nightly_share_usd=40, person_usd=20, reserve_floor_usd=10)
+        self.clock[0] = datetime(2026, 11, 20, 12, tzinfo=APP_TZ)
+        self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=1_400_000)])   # 乾爹 14
+        self.clock[0] = datetime(2026, 11, 10, 2, tzinfo=APP_TZ)
+        self.ledger.settle(self.ledger.reserve(cu.Charge(cu.NIGHTLY, "knowledge_evening", ref="job-0"), 0.5),
+                           [cu.UsagePart("m-a", output_tokens=2_000_000)])                                    # 夜間 20
+        self.clock[0] = NOW
+        today = self.ledger.budget_today()
+        self.assertEqual((4, 16.0, 12.5), (today.days_left, today.sponsor_reserve_usd, today.nightly_usd),
+                         "留 min(60 − 14, max(10, 14 ÷ 7 × 4 × 2))；（100 − 34 − 16）÷ 4")
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "knowledge_evening", ref="job-1"), 12.0)
+        for charge in (cu.Charge(cu.NIGHTLY, "knowledge_morning", ref="job-2"),
+                       cu.Charge(cu.NIGHTLY, "web_fallback", ref="job-1")):
+            with self.subTest(charge=charge), self.assertRaises(cu.QuotaExceeded) as ctx:
+                self.ledger.reserve(charge, 0.6)
+            self.assertEqual(("nightly", 12.5, 0.5), (ctx.exception.scope, ctx.exception.limit,
+                                                       round(ctx.exception.remaining, 6)))
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 0.6)
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="hermes"), 0.6)
+        self.ledger.reserve(self.a, 0.6)
+        today = self.ledger.budget_today()
+        self.assertEqual((0.5, 47.8), (today.nightly_usd, today.spent_usd),
+                         "插話、認不出是哪件的網搜與乾爹只查總額，不扣夜間今天的")
+        self.assertIs(today, self.ledger.last_budget)
+
+    def test_the_budget_numbers_are_read_each_time(self):
+        self.ledger.reserve(self.a, 0.9)
+        self.budget = budget(person_usd=1.2)
+        self.ledger.reserve(self.a, 0.25)
+        self.assertEqual(1.2, self.ledger.budget_today().person_usd)
+        self.assertEqual(1.2, self.ledger.budget_config().person_usd)
+
+    def test_the_cap_relaxes_for_sponsors_who_spent_this_period(self):
+        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=2, relax_last_days=7)
+        self.ledger.reserve(self.a, 1.0)
+        self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 1.0)
+        self.assertEqual(4.0, self.ledger.budget_today().person_usd, "最後幾天：剩 8 ÷ 2 人")
+        settled = self.ledger.settle(self.ledger.reserve(self.a, 2.5), [cu.UsagePart("m-a", output_tokens=180_000)])
+        self.assertEqual([("user:111", 0.8, 3.1)], [(n.scope, n.ratio, round(n.limit, 6)) for n in settled.notices],
+                         "門檻照放寬後的上限：已用 2.8、上限（10 − 3.8）÷ 2")
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve(self.a, 0.6)
+        self.assertEqual("user", ctx.exception.scope, "放寬後的上限照樣擋")
+
+    def test_budget_today_accepts_a_naive_time_as_local(self):
+        today = self.ledger.budget_today(datetime(2026, 11, 29, 9))
+        self.assertEqual(1, today.days_left)
 
     def test_a_released_reservation_is_not_spent_and_cannot_be_settled(self):
         reservation = self.ledger.reserve(self.a, 0.5)
@@ -278,29 +435,32 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual([(n.scope, n.ratio) for n in first.notices], [("user:111", 0.8)])
         again = self.ledger.settle(self.ledger.reserve(self.a, 0.05), [cu.UsagePart("m-a", output_tokens=1_000)])
         self.assertEqual(again.notices, [])
-        both = self.ledger.settle(self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 0.6),
-                                  [cu.UsagePart("m-a", output_tokens=65_000)])   # 總池 0.86＋0.65＝1.51
+        both = self.ledger.settle(self.ledger.reserve(cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), 0.6),
+                                  [cu.UsagePart("m-a", output_tokens=65_000)])   # 總額 0.86＋0.65＝1.51
         self.assertEqual([(n.scope, n.ratio) for n in both.notices], [("pool", 0.8), ("pool", 1.0)],
-                         "一次跨過兩個門檻兩個都回；這個人自己還沒到")
+                         "一次跨過兩個門檻兩個都回；夜間用的也算進總額")
         self.clock[0] = datetime(2026, 12, 2, tzinfo=APP_TZ)
         fresh = self.ledger.settle(self.ledger.reserve(self.a, 0.9), [cu.UsagePart("m-a", output_tokens=85_000)])
         self.assertEqual([(n.scope, n.ratio) for n in fresh.notices], [("user:111", 0.8)], "新的一期重新提醒")
+        self.budget = budget(notice_ratios=(0.5,))
+        self.clock[0] = datetime(2027, 1, 2, tzinfo=APP_TZ)
+        half = self.ledger.settle(self.ledger.reserve(self.a, 0.6), [cu.UsagePart("m-a", output_tokens=55_000)])
+        self.assertEqual([("user:111", 0.5)], [(n.scope, n.ratio) for n in half.notices], "門檻照設定檔")
 
-    def test_the_owner_hears_about_the_pool_and_nightly_but_not_about_one_sponsor(self):
+    def test_the_owner_hears_about_the_total_but_not_about_one_sponsor(self):
         emitted = []
         self.enterContext(mock.patch.object(cu.owner_alerts, "emit", lambda kind, key, text, *, severity:
                                             emitted.append((kind, key, severity, text))))
         settled = asyncio.run(self.ledger.asettle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=85_000)]))
         self.assertEqual(["user:111"], [n.scope for n in settled.notices], "個人的門檻照樣交回呼叫端")
         self.assertEqual([], emitted, "個人的門檻不通知群主")
-        asyncio.run(self.ledger.asettle(self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 0.6),
-                                        [cu.UsagePart("m-a", output_tokens=65_000)]))
-        asyncio.run(self.ledger.asettle(self.ledger.reserve(cu.Charge(cu.NIGHTLY, "nightly"), 0.45),
-                                        [cu.UsagePart("m-a", output_tokens=42_000)]))
-        self.assertEqual([("claude_budget", "pool", "warning"), ("claude_budget", "pool", "error"),
-                          ("claude_budget", "nightly", "warning")], [e[:3] for e in emitted])
-        self.assertEqual(["Claude 乾爹總池這期用到 80%（$1.50／$1.5）", "Claude 乾爹總池這期用完了（$1.50／$1.5）",
-                          "Claude 夜間工作區這期用到 80%（$0.42／$0.5）"], [e[3] for e in emitted])
+        asyncio.run(self.ledger.asettle(self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 0.4),
+                                        [cu.UsagePart("m-a", output_tokens=36_000)]))
+        asyncio.run(self.ledger.asettle(self.ledger.reserve(cu.Charge(cu.NIGHTLY, "knowledge_evening", ref="job-1"), 0.29),
+                                        [cu.UsagePart("m-a", output_tokens=29_000)]))
+        self.assertEqual([("claude_budget", "pool", "warning"), ("claude_budget", "pool", "error")], [e[:3] for e in emitted])
+        self.assertEqual(["Claude 這期的總額度用到 80%（$1.21／$1.5）", "Claude 這期的總額度用完了（$1.50／$1.5）"],
+                         [e[3] for e in emitted])
 
     def test_a_sponsor_gets_their_own_notices_in_words(self):
         notices = [cu.Notice("user:111", 0.8, 8.02, 10.0), cu.Notice("pool", 0.8, 80.0, 100.0),
@@ -355,13 +515,14 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.web_searches_today(), 3,
                          "網搜備援送出了、還沒結算的先算一次（同時打進來的才不會一起超過上限）；撤銷的不算")
 
-    def test_settling_and_the_summary_remember_the_latest_usage_per_scope(self):
+    def test_settling_and_the_summary_remember_the_latest_usage(self):
         self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=30_000)])
         self.assertEqual(self.ledger.last_used["user:111"], (0.3, 1.0))
         self.assertEqual(self.ledger.last_used["pool"], (0.3, 1.5))
-        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "nightly"), 0.2)
-        self.ledger.summary()
-        self.assertEqual(self.ledger.last_used["nightly"], (0.2, 0.5))
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "knowledge_evening", ref="job-1"), 0.2)
+        summary = self.ledger.summary()
+        self.assertEqual(self.ledger.last_used["pool"], (0.5, 1.5), "總額含夜間")
+        self.assertIs(summary.budget, self.ledger.last_budget)
 
     def test_the_summary_totals_workspaces_features_and_top_sponsors(self):
         b = cu.Charge(cu.SPONSOR, "askai_premium", user_id="222")
@@ -377,6 +538,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual([uid for uid, _ in summary.top_users], ["222"])
         self.assertEqual(summary.web_searches_today, 1)
         self.assertEqual(summary.period_start, datetime(2026, 11, 1, tzinfo=APP_TZ))
+        self.assertAlmostEqual(summary.budget.spent_usd, 0.91)
         self.assertAlmostEqual(asyncio.run(self.ledger.asummary()).workspace_usd[cu.SPONSOR], 0.71)
 
     def test_database_errors_become_ledger_errors(self):
@@ -385,10 +547,24 @@ class LedgerTests(unittest.TestCase):
             self.ledger.reserve(self.a, 0.1)
         self.assertEqual(str(ctx.exception), "OperationalError: could not connect")
         self.assertIsInstance(ctx.exception.__cause__, psycopg2.Error)
+        with self.assertRaises(cu.LedgerError):
+            self.ledger.budget_today()
 
     def test_an_unknown_workspace_is_a_programming_error(self):
         with self.assertRaises(ValueError):
             cu.Charge("weekend", "x")
+
+    def test_which_charges_are_nightly_jobs(self):
+        self.assertEqual(("knowledge_evening", "knowledge_morning"), cu.NIGHTLY_JOB_FEATURES)
+        for charge, expected in ((cu.Charge(cu.NIGHTLY, "knowledge_evening", ref="job-1"), True),
+                                 (cu.Charge(cu.NIGHTLY, "knowledge_morning"), True),
+                                 (cu.Charge(cu.NIGHTLY, "web_fallback", ref="job-9"), True),
+                                 (cu.Charge(cu.NIGHTLY, "web_fallback", ref="ambient"), False),
+                                 (cu.Charge(cu.NIGHTLY, "web_fallback", ref="hermes"), False),
+                                 (cu.Charge(cu.NIGHTLY, "web_fallback"), False),
+                                 (cu.Charge(cu.SPONSOR, "research", user_id="1", ref="job-2"), False)):
+            with self.subTest(charge=charge):
+                self.assertEqual(expected, cu.is_nightly_job(charge))
 
     def test_sponsor_ids_are_stored_as_integers_and_must_be_numbers(self):
         """表裡的 Discord id 存整數（跟乾爹串、夜間資料庫一致）；程式這邊照舊傳字串，不是數字的在建 Charge 時就擋。"""
@@ -416,6 +592,7 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(seen[0].startswith("claude-ledger"))
         self.assertAlmostEqual(asyncio.run(self.ledger.aspent(cu.SPONSOR, "111")), 0.01)
         self.assertEqual(asyncio.run(self.ledger.aweb_searches_today()), 0)
+        self.assertAlmostEqual(asyncio.run(self.ledger.abudget_today()).spent_usd, 0.01)
         asyncio.run(self.ledger.arelease(self.ledger.reserve(self.a, 0.1)))
         self.assertAlmostEqual(self.ledger.spent(cu.SPONSOR, "111"), 0.01)
 
