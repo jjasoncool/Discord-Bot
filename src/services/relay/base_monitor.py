@@ -8,7 +8,6 @@ import aiohttp
 import io
 import logging
 import os
-import random
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,7 +18,7 @@ from utils.logger_config import get_article_monitor_logger
 from services.state_db import StateDB, get_shared_state_db
 from sys_settings.paths import SETTINGS_DIR
 from utils import hot_files
-from utils.safe_fetch import fetch
+from utils.safe_fetch import browser_headers, fetch
 
 logger = get_article_monitor_logger()
 
@@ -154,30 +153,8 @@ class BaseContentMonitor:
     DISALLOWED_IMAGE_EXTENSIONS = (".ico",)
 
     def _build_request_headers(self) -> Dict[str, str]:
-        """建立下載圖片用的請求標頭（優先使用 fake-useragent，否則使用內建隨機 UA 池）"""
-        user_agent = None
-        try:
-            from fake_useragent import UserAgent  # type: ignore
-            user_agent = UserAgent().random
-        except Exception:
-            fallback_user_agents = [
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
-            ]
-            user_agent = random.choice(fallback_user_agents)
-
-        return {
-            "User-Agent": user_agent,
-            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
-            "Cache-Control": "no-cache",
-            "Pragma": "no-cache",
-        }
+        """下載圖片、讀網頁開頭用的請求標頭（像瀏覽器的那一份在 `safe_fetch.browser_headers`）。"""
+        return browser_headers()
 
     async def _download_image_as_file(
         self,

@@ -7,7 +7,8 @@
 簽章參數原樣留著；動圖給最多 4 張 PNG 關鍵幀（長邊 512），靜態圖給一張 JPEG（長邊 1280）；
 兩邊都抓不到時什麼都不給、記一行 log、說得出是不是太大；解碼不在主流程上跑。
 抓外人寫的網址（`utils.safe_fetch`，讀圖、轉發、活動封面、連結預檢共用）：每一跳都比對名單、轉址全部共用一個時限、
-主機寫成內部 IP 的不連；只看開頭的可以只讀前一段；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）。
+主機寫成內部 IP 的不連；只看開頭的可以只讀前一段；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）；
+要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，沒裝 fake_useragent 也給得出識別字串。
 下載來的檔案縮圖時只用限定的格式開。
 
 執行：
@@ -416,6 +417,35 @@ class DownloadImageTest(unittest.TestCase):
                 await session.close()
 
         asyncio.run(check())
+
+    def test_browser_headers_look_like_a_browser_even_without_the_optional_package(self):
+        headers = safe_fetch.browser_headers()
+        self.assertTrue(headers["User-Agent"].startswith("Mozilla/5.0"))
+        self.assertEqual(headers["Accept"], safe_fetch.IMAGE_ACCEPT)
+        self.assertEqual(safe_fetch.browser_headers(accept=safe_fetch.PAGE_ACCEPT)["Accept"], safe_fetch.PAGE_ACCEPT)
+        with mock.patch.dict(sys.modules, {"fake_useragent": None}):     # 沒裝：import 會丟 ImportError
+            self.assertIn(safe_fetch.browser_headers()["User-Agent"], safe_fetch._BROWSER_AGENTS)
+
+    def test_relays_and_event_covers_use_the_one_set_of_browser_headers(self):
+        from services.events import event_scheduler
+        from services.relay.base_monitor import BaseContentMonitor
+
+        with mock.patch("services.relay.base_monitor.browser_headers", return_value={"User-Agent": "same"}):
+            self.assertEqual(BaseContentMonitor._build_request_headers(None), {"User-Agent": "same"})
+        self.assertFalse(hasattr(event_scheduler, "_COVER_HEADERS"), "活動封面不另抄一份標頭")
+
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        fetch = mock.AsyncMock(return_value=safe_fetch.Fetched(b"png", content_type="image/png"))
+        with mock.patch.object(event_scheduler, "public_only_session", _Session), \
+                mock.patch.object(event_scheduler, "fetch", fetch):
+            self.assertEqual(asyncio.run(event_scheduler._download_image_bytes("https://e.example/c.png")), b"png")
+        self.assertTrue(fetch.await_args.kwargs["headers"]["User-Agent"].startswith("Mozilla/5.0"))
 
     def test_name_resolving_inside_is_refused(self):
         """真的解析 localhost（不連外網）：解析到內部網路的主機要被擋下、算成不去，不是晚點再試。"""

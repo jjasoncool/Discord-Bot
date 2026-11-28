@@ -21,7 +21,7 @@ from pathlib import Path
 from sys_settings.paths import ARTICLES_DB, sqlite_readonly_uri
 from services.source_urls import official_image_urls
 from typing import List, Optional
-from utils.safe_fetch import fetch, public_only_session
+from utils.safe_fetch import browser_headers, fetch, public_only_session
 
 # 注意：discord / ChannelConfig / StateDB 等相依只在 maybe_schedule_events 內 lazy import，
 # 讓本模組的純邏輯（VersionDateResolver / plan_events）可在無 discord 環境被單測。
@@ -253,13 +253,6 @@ def parse_source_time(s) -> Optional[datetime]:
     return None
 
 
-_COVER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
-    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-}
-
-
 async def _download_image_bytes(url: Optional[str], *, max_bytes: int = 8 * 1024 * 1024) -> Optional[bytes]:
     """下載封面圖 bytes（best-effort）。失敗 / 非 200 / 過大 / 不是圖 → None；只在記憶體用完即丟，不落地不進 DB。
     網址出自公告內容（外站給的）：走 `utils.safe_fetch.fetch`，每一跳都檢查、只連公開網路、邊讀邊算大小。
@@ -267,7 +260,7 @@ async def _download_image_bytes(url: Optional[str], *, max_bytes: int = 8 * 1024
     if not url:
         return None
     async with public_only_session() as session:
-        got = await fetch(session, url, max_bytes=max_bytes, timeout=10, headers=_COVER_HEADERS)
+        got = await fetch(session, url, max_bytes=max_bytes, timeout=10, headers=browser_headers())
     if got.data is None:
         logger.warning("[event] 封面圖下載失敗（略過圖）: %s", got.reason)
         return None

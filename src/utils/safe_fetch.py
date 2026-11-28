@@ -1,9 +1,10 @@
 """抓外人寫的網址：群友貼的圖與連結預覽、PTT 內文的連結、巴哈與 FB 與官網文章裡的圖、活動封面、連結轉貼的預檢。
 網址出自別人寫的內容，所以不讓 aiohttp 自己跟轉址、每一跳都重新檢查、只連公開網路上的位址、邊讀邊算大小。
 
-架構定位：基礎層（`utils`），只依賴 aiohttp（含它帶的 yarl）與標準庫；不 import discord。上層：讀圖（`llm.preprocess.vision_image`、
-  `llm.retrievers.images.document_images`）、轉發（`services.relay` 的各監看）、活動排程（`services.events.event_scheduler`）、
-  連結轉貼（`utils.link_fix`）。
+架構定位：基礎層（`utils`），只依賴 aiohttp（含它帶的 yarl）與標準庫，選用 fake_useragent（瀏覽器的識別字串，沒裝就用
+  內建的幾個）；不 import discord。上層：讀圖（`llm.preprocess.vision_image`、`llm.retrievers.images.document_images`）、
+  轉發（`services.relay` 的各監看）、活動排程（`services.events.event_scheduler`）、連結轉貼（`utils.link_fix`）、
+  夜間資料庫查證網頁佐證（`llm.ambient.ambient_knowledge`）。
 
 介面：
 - `public_only_session()`：給這裡用的連線。主機名稱解析到內部網路的位址就不連；不自動解壓；不記 cookie；不看代理伺服器的
@@ -12,6 +13,8 @@
   truncate=False)` → `Fetched`：抓一次。每一跳先問 `allowed(網址)`；轉址自己跟、最多 `max_redirects` 次；邊讀邊算，超過
   `max_bytes` 就停（`truncate=True` 時改成留前 `max_bytes` 個位元組、其餘不讀，給只看網頁開頭標籤的）；所有轉址加起來
   不超過 `timeout` 秒，`read_timeout` 是兩段資料之間最多等幾秒（大檔給長的總時限時，卡住的連線不用等到總時限）。
+- `browser_headers(accept=IMAGE_ACCEPT)`：像瀏覽器的請求標頭（識別字串每次隨機挑一個）；抓網頁給 `accept=PAGE_ACCEPT`。
+  轉發抓圖、PTT 讀網頁開頭、活動封面、查證網頁都用這一份。
 - `public_url(url)`：一般外人網址的檢查：只收 http、https，不帶帳號密碼，只走預設埠，主機寫成 IP 時要是公開位址
   （IPv6 裡包著 IPv4 的，裡面那個也要是公開的）。
 - `Fetched`：`data` 有值就是抓到了；抓不到時 `reason` 給 log，`kind` 是 `gone`（對方說沒有或不給）、`retry`（暫時的）、
@@ -29,6 +32,7 @@
 from __future__ import annotations
 
 import ipaddress
+import random
 import socket
 import time
 from dataclasses import dataclass
@@ -43,6 +47,16 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 #: 下載時限看的時鐘（測試換成假的）
 _monotonic = time.monotonic
+#: 抓圖、抓網頁時給的 Accept
+IMAGE_ACCEPT = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+PAGE_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+#: fake_useragent 沒裝或讀不到它的資料時挑的識別字串：有的站對不帶、或帶程式庫名字的請求回 403
+_BROWSER_AGENTS = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +95,21 @@ def public_addresses(found: list, host: str) -> list:
     if not public:
         raise InternalAddressError(f"{host} 解析出來的位址都不在公開網路上")
     return public
+
+
+def _browser_agent() -> str:
+    try:
+        from fake_useragent import UserAgent  # type: ignore
+        return str(UserAgent().random)
+    except Exception:  # 邊界：選用套件，沒裝、資料檔讀不到、版本不合都改用內建的幾個
+        return random.choice(_BROWSER_AGENTS)
+
+
+def browser_headers(*, accept: str = IMAGE_ACCEPT) -> dict[str, str]:
+    """像瀏覽器的請求標頭：轉發抓圖、讀網頁、查證網頁佐證用（`public_only_session` 本身不帶識別字串）。每次叫都重挑一個
+    識別字串：同一個站連著抓時不會每次都同一個。"""
+    return {"User-Agent": _browser_agent(), "Accept": accept, "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+            "Cache-Control": "no-cache", "Pragma": "no-cache"}
 
 
 def public_url(url: str) -> bool:
