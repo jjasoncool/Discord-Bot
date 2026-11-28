@@ -8,6 +8,8 @@
   - Claude 的清單：「是不是 Claude」完全比對清單裡的名字（名稱帶 claude 的本地模型不算、大小寫不同不算），設定讀不到
     當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
   - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
+  - 額度分配（`claude.budget`）：沒寫照預設；負的、無限大、每人上限或兩份起點比總額大、門檻不在 0～1 或沒排好整份不採用；
+    不認得的欄位不採用、記警告，其他欄位照常生效；`claude` 段多了舊版不認得的欄位照樣讀得進來
 """
 import json
 import os
@@ -22,8 +24,9 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from sys_settings import llm_settings  # noqa: E402
 from sys_settings.llm_settings import (  # noqa: E402
-    LLM_RUNTIME_CONFIG_PATH, LLMRuntimeConfig, is_claude_model, load_llm_runtime_config,
+    LLM_RUNTIME_CONFIG_PATH, ClaudeBudget, LLMRuntimeConfig, is_claude_model, load_llm_runtime_config,
 )
 from utils import hot_files  # noqa: E402
 
@@ -116,6 +119,31 @@ class ClaudeListTests(unittest.TestCase):
                 self.assertGreater(price.output, price.input)
                 self.assertLess(price.cache_read, price.input)
                 self.assertGreater(price.cache_write_1h, price.cache_write_5m)
+
+
+class ClaudeBudgetTests(unittest.TestCase):
+    def test_defaults_when_not_written(self):
+        budget = LLMRuntimeConfig.model_validate(GOOD).claude.budget
+        self.assertEqual((200.0, 50.0, 150.0, 10.0, 20.0, 2.0, 7, 7, 10, 40, (0.8, 1.0)),
+                         (budget.total_usd, budget.nightly_share_usd, budget.sponsor_share_usd, budget.person_usd,
+                          budget.reserve_floor_usd, budget.reserve_factor, budget.reserve_window_days,
+                          budget.relax_last_days, budget.web_day_limit, budget.web_night_limit, budget.notice_ratios))
+
+    def test_numbers_that_make_no_sense_reject_the_whole_config(self):
+        for wrong in ({"total_usd": -1}, {"person_usd": -0.5}, {"reserve_factor": -1}, {"reserve_window_days": 0},
+                      {"web_day_limit": -1}, {"total_usd": 5, "person_usd": 10}, {"total_usd": 100},
+                      {"nightly_share_usd": 201}, {"total_usd": float("inf")}, {"notice_ratios": [0.8, 1.2]},
+                      {"notice_ratios": [1.0, 0.8]}, {"notice_ratios": [0, 1.0]}, {"notice_ratios": [0.8, 0.8]}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                LLMRuntimeConfig.model_validate({**GOOD, "claude": {"budget": wrong}})
+
+    def test_an_unknown_field_is_ignored_with_a_warning(self):
+        with self.assertLogs(llm_settings.logger, "WARNING") as logs:
+            budget = ClaudeBudget.model_validate({"total_usd": 150, "person_us": 99})
+        self.assertEqual((150.0, 10.0), (budget.total_usd, budget.person_usd), "拼錯的不採用，其他照常")
+        self.assertIn("person_us", logs.output[0])
+        config = LLMRuntimeConfig.model_validate({**GOOD, "claude": {"models": {}, "later_section": {"x": 1}}})
+        self.assertEqual(200.0, config.claude.budget.total_usd, "舊版不認得的段落照樣讀得進來")
 
 
 if __name__ == "__main__":
