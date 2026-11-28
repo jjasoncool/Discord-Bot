@@ -837,6 +837,16 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
                          "排隊中，開始了再改回思考中（取消按鈕留著）")
         self.assertIn("Hermes 的回答", h.sent[0])
 
+    async def test_what_hermes_looked_up_reaches_the_nightly_candidates(self):
+        h = self._harness()
+        looked = {"tool": "search", "query": "何意味"}
+        h.jobs.result = JobResult("j", "completed", output="答案", lookups=[looked])
+        with mock.patch.object(lc.ambient_knowledge, "collect_askai_lookups") as collect:
+            await h.run(question="何意味是啥", model=SONNET)
+        kwargs = collect.call_args.kwargs
+        self.assertIn(looked, kwargs["intel_calls"], "交給 Hermes 的那題在 search-mcp 查過的字也收成夜間候選")
+        self.assertIn(looked, kwargs["web_calls"])
+
     async def test_a_local_question_does_not_go_to_hermes(self):
         h = await self._harness().run(question="嗨")
         self.assertEqual([], h.jobs.specs)

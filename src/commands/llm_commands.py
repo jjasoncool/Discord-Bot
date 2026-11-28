@@ -735,11 +735,14 @@ def _asker_profile_text(interaction: discord.Interaction, asker_display_name: st
 
 
 # ── 第 3 段：記錄 ───────────────────────────────────────────────────────
-def _collect_lookups(question: str, interaction, intel_meta: dict[str, object], web_tools) -> None:
+def _collect_lookups(question: str, interaction, intel_meta: dict[str, object], web_tools, claude=None) -> None:
     """夜間資料庫的候選：這題查過、而且在問句裡原樣出現的詞。只在 /askai 這裡收：搜尋工具與工具輪也給乾爹串、
-    Hermes 用，收在那裡會把私人串查的東西帶進來。"""
-    ambient_knowledge.collect_askai_lookups(question, interaction, web_calls=web_tools.calls if web_tools is not None else (),
-                                            intel_calls=intel_meta.get("calls") or ())
+    Hermes 用，收在那裡會把私人串查的東西帶進來。交給 Hermes 的那題，搜尋在 search-mcp 那邊跑，查過什麼由轉送端點
+    記在 `claude.lookups`（網路與情報搜尋的紀錄混在一起，`askai_looked_up` 照工具名分）。"""
+    hermes = list(claude.lookups) if claude is not None else []
+    ambient_knowledge.collect_askai_lookups(
+        question, interaction, web_calls=[*(web_tools.calls if web_tools is not None else ()), *hermes],
+        intel_calls=[*(intel_meta.get("calls") or ()), *hermes])
 
 
 def _askai_record(inputs: "_AskaiInputs", result, *, intel_meta: dict[str, object], web_tools) -> None:
@@ -1038,7 +1041,7 @@ class LLMCommands(commands.Cog):
         result, intel_meta, web_tools = generated
 
         _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
-        _collect_lookups(question, interaction, intel_meta, web_tools)
+        _collect_lookups(question, interaction, intel_meta, web_tools, inputs.claude)
         fallback = _premium_fallback_note(result) if inputs.claude is not None else None
         # 跟這位乾爹自己額度有關的（門檻、個人額度用完）另外送只有他看得到的一則：/askai 的回答是公開的
         private: list[str] = []
@@ -1477,6 +1480,7 @@ class LLMCommands(commands.Cog):
         claude.spent_usd += job.spent_usd
         claude.notices.extend(job.notices)
         claude.sources.extend(job.sources)
+        claude.lookups.extend(job.lookups)
         calls = [(c.get("tool"), c.get("outcome"), c.get("elapsed_ms")) for c in job.tool_calls]
         intel_meta["hermes"] = {"job_id": job.job_id, "status": job.status, "failure": job.failure,
                                 "refusal": job.refusal, "tool_calls": calls}

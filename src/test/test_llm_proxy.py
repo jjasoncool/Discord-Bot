@@ -702,6 +702,7 @@ class RelayToolTicketTests(RelayTestBase):
                                           _tool_use_events("mcp__evil__chat_search", ['{}'], 3),
                                           _tool_use_events("mcp__bot_images__read_images", ['{"id": "ptt:1"}'], 4)))
         self.assertEqual([("read_images", '{"id":"ptt:1"}')], [t[:2] for t in self.job.tickets])
+        self.assertEqual([], self.job.lookups, "不是對話工作（交辦研究）不記查詢字")
         self.job.tickets.clear()
         history = [{"role": "user", "content": "查"},
                    {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "mcp__bot_chat__chat_search",
@@ -731,6 +732,24 @@ class RelayToolTicketTests(RelayTestBase):
         await self.post()
         await self.settled()
         self.assertEqual([], self.job.tickets, "交辦研究沒有 bot 的工具：不讀")
+
+
+class RelayLookupTests(RelayToolTicketTests):
+    """對話工作在 search-mcp 查了什麼：從 Claude 的回應記下查詢字，/askai 照它收夜間資料庫的候選。"""
+
+    async def test_a_chat_jobs_searches_are_noted_like_the_bots_own_tool_records(self):
+        self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__intel__internet_search"})
+        await self.run_stream(self.stream(_tool_use_events("mcp__intel__search", ['{"query": "何意味"}']),
+                                          _tool_use_events("mcp__intel__internet_search",
+                                                           ['{"query": "何意味 是什麼意思", "kind": "general"}'], 2),
+                                          _tool_use_events("mcp__intel__fetch", ['{"id": "ptt:1"}'], 3),
+                                          _tool_use_events("mcp__other__search", ['{"query": "別的條目"}'], 4)))
+        self.assertEqual([{"tool": "search", "query": "何意味"},
+                          {"tool": "web_search", "query": "何意味 是什麼意思", "kind": "general"}], self.job.lookups)
+        from llm.ambient import ambient_knowledge
+        self.assertEqual([("何意味 是什麼意思", ()), ("何意味", ())],
+                         ambient_knowledge.askai_looked_up(self.job.lookups, self.job.lookups),
+                         "收候選那邊照工具名分得出網路與情報搜尋")
 
 
 class RelayChatToolTests(RelayTestBase):

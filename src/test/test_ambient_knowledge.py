@@ -583,6 +583,7 @@ class AskaiLookupSightingsTests(CollectSightingsTests):
             "問句裡沒有這個詞": ([("割韭菜 意思", ())], "最近大家在講什麼梗"),
             "群友的名字": ([("小明 是誰", ())], "小明是誰啊"),
             "群友的名字加別的字": ([("小明哥 意思", ())], "小明哥是什麼意思"),
+            "查詢字裡有群友的名字（走 Hermes 的紀錄沒有名字檢查的結果）": ([("何意味 小明 意思", ())], "何意味是啥"),
         }
         for label, (looked, question) in cases.items():
             with self.subTest(label):
@@ -614,13 +615,26 @@ class AskaiLookupSightingsTests(CollectSightingsTests):
                                      web_calls=[{"tool": "web_search", "query": "何意味 意思", "kind": "general"}],
                                      intel_calls=())
 
+    def test_what_a_hermes_chat_looked_up_is_collected_too(self):
+        from commands import llm_commands as lc
+        hermes = [{"tool": "web_search", "query": "何意味 是什麼意思", "kind": "general"}, {"tool": "search", "query": "何意味"}]
+        mine = {"tool": "web_search", "query": "本地查的", "kind": "general"}
+        with mock.patch.object(lc.ambient_knowledge, "collect_askai_lookups") as collect:
+            lc._collect_lookups("何意味是啥", object(), {"calls": [{"tool": "search", "query": "情報"}]},
+                                SimpleNamespace(calls=[mine]), SimpleNamespace(lookups=hermes))
+        kwargs = collect.call_args.kwargs
+        self.assertEqual([mine, *hermes], kwargs["web_calls"])
+        self.assertEqual([{"tool": "search", "query": "情報"}, *hermes], kwargs["intel_calls"])
+
     def test_wired_after_each_askai_generation(self):
         import inspect
         from commands import llm_commands as lc
 
         source = inspect.getsource(lc.LLMCommands._handle_askai_request)
-        self.assertEqual(2, source.count("_collect_lookups(question, interaction, intel_meta, web_tools)"),
+        self.assertEqual(2, source.count("_collect_lookups(question, interaction, intel_meta, web_tools"),
                          "高階沒答改用本地時，兩次查過的都收")
+        self.assertIn("_collect_lookups(question, interaction, intel_meta, web_tools, inputs.claude)", source,
+                      "交給 Hermes 的那題查過什麼由轉送端點記在 claude.lookups")
         self.assertIn("ambient_knowledge.collect_askai_lookups(", inspect.getsource(lc._collect_lookups))
 
 

@@ -181,6 +181,8 @@ class JobResult:
     refusal: Optional[str] = None
     #: bot 工具端點替這件執行過的工具呼叫（回應紀錄用）
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    #: 對話工作在 search-mcp 查了什麼（轉送端點從 Claude 的回應記的 `RelayJob.lookups`）
+    lookups: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def answered(self) -> bool:
@@ -430,6 +432,7 @@ class HermesJobs:
             result.sources = list(relay_job.sources)
             result.failure, result.refusal = relay_job.failure, relay_job.refusal
             result.tool_calls = list(relay_job.tool_calls)
+            result.lookups = list(relay_job.lookups)
             logger.info("Hermes 工作 %s 結束 status=%s usd=%.4f", spec.job_id, result.status, result.spent_usd)
 
     async def _update_soul(self) -> None:

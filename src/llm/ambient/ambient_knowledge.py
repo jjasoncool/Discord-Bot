@@ -671,7 +671,8 @@ def lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], messa
 def askai_looked_up(web_calls: Iterable[dict], intel_calls: Iterable[dict]) -> list[tuple[str, tuple[dict[str, str], ...]]]:
     """/askai 這題真的去查的網路搜尋與情報搜尋：（查詢字, 前幾筆）。跟插話的 `ambient_search.looked_up` 同一套條件：
     天氣、匯率、名字檢查碰到的、沒寫查詢字的不算。紀錄的樣子不同（`WebSearchTools.calls`、`IntelSearchSession.calls`）：
-    網搜只留得到前 3 筆的網址，情報搜尋只有文章編號、不附。"""
+    網搜只留得到前 3 筆的網址，情報搜尋只有文章編號、不附。交給 Hermes 的那題（轉送端點記的 `RelayJob.lookups`）跟這兩種
+    同一個樣子，但沒有名字檢查的結果：查詢字的名字在 `askai_lookup_sightings` 再查一次。"""
     out = []
     for record in web_calls or ():
         query = str(record.get("query") or "")
@@ -689,7 +690,8 @@ def askai_looked_up(web_calls: Iterable[dict], intel_calls: Iterable[dict]) -> l
 def askai_lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], question: str, *, guild, channel,
                            interaction_id: int, user_id: int, at: datetime) -> list[Sighting]:
     """/askai 這題查過的詞：查詢字在問某個詞的意思、那個詞在問句裡原樣出現才收（`lookup_term`）。前提、頻道與名字的
-    檢查跟問句那份一樣；`message_id` 存指令的 id。"""
+    檢查跟問句那份一樣；查詢字裡有群友名字的也不收（交給 Hermes 的那題，搜尋在 search-mcp 那邊跑，紀錄裡沒有它名字
+    檢查的結果，這裡用同一份名字片段再查一次）；`message_id` 存指令的 id。"""
     if guild is None or channel is None or not looked or not question:
         return []
     found = [(query, top, hit[0]) for query, top in looked if (hit := lookup_term(query, [question])) is not None]
@@ -700,7 +702,7 @@ def askai_lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]],
     return [Sighting(term=term, origin="askai", seen_on=at.astimezone(APP_TZ).date(), guild_id=guild.id,
                      channel_id=channel_id, thread_id=thread_id, message_id=interaction_id, author_id=user_id,
                      quote=question, query=query, results=top)
-            for query, top, term in found if not _names_member(term, parts)]
+            for query, top, term in found if not _names_member(term, parts) and not _names_member(query, parts)]
 
 
 def collect_askai_lookups(question: str, interaction, *, web_calls, intel_calls) -> None:

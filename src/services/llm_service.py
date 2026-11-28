@@ -145,7 +145,8 @@ class ClaudeCall:
     """送 Claude 的請求算誰的、怎麼送：`effort` 思考深淺（乾爹串 low、/askai 高階 medium）、`max_tokens` 沒給時的輸出上限
     （思考也算在裡面，至少留 16K）、`cache_ttl` system 的快取時間、`cache_tail` 最後一則 user 要不要也下快取點（同一題的
     工具輪適合，聊天的滑動視窗不要）。`notices` 收結算時新跨過的提醒門檻、`spent_usd` 收這段期間花了多少、`sources`
-    收交給 Hermes 時用到的 Claude 網搜來源（直接打的網搜來源記在網搜工具的呼叫紀錄）。"""
+    收交給 Hermes 時用到的 Claude 網搜來源（直接打的網搜來源記在網搜工具的呼叫紀錄）、`lookups` 收交給 Hermes 時在
+    search-mcp 查了什麼（/askai 收夜間資料庫的候選用；不進回應紀錄）。"""
 
     charge: Charge
     effort: str = "medium"
@@ -155,6 +156,7 @@ class ClaudeCall:
     notices: list[Notice] = field(default_factory=list)
     spent_usd: float = 0.0
     sources: list[str] = field(default_factory=list)
+    lookups: list[dict[str, str]] = field(default_factory=list)
 
 
 _CLAUDE_CALL: ContextVar[Optional[ClaudeCall]] = ContextVar("claude_call", default=None)

@@ -176,6 +176,7 @@ class HermesJobsTests(HermesTestBase):
                 job.spent_usd += 0.42
                 job.notices.append(Notice("user:7", 0.8, 8.0, 10.0))
                 job.sources.append("https://a.example")
+                job.lookups.append({"tool": "search", "query": "何意味"})
                 seen["spent"] = True
 
         self.hermes.on_poll = during
@@ -190,6 +191,7 @@ class HermesJobsTests(HermesTestBase):
         self.assertAlmostEqual(0.42, result.spent_usd)
         self.assertEqual(["user:7"], [n.scope for n in result.notices])
         self.assertEqual(["https://a.example"], result.sources)
+        self.assertEqual([{"tool": "search", "query": "何意味"}], result.lookups, "在 search-mcp 查了什麼也帶回來")
         self.assertEqual([JOB], self.hermes.deleted, "讀完報告才刪 session")
         self.assertIsNone(self.jobs.get(JOB))
         self.assertIsNone(self.jobs.get(JOB_GWK), "結束後別名也取消登記")

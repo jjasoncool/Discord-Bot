@@ -88,7 +88,7 @@ from llm.client.backend_admin import admin_for
 from llm.retrievers.intel.client import ask_web_fallback
 from llm.retrievers.web.searxng import WebRetrievalOutcome
 from llm.retrievers.web.tools import (
-    CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
+    CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED, WEB_SEARCH_TOOL,
 )
 from services.claude_usage import (
     NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart,
@@ -340,6 +340,9 @@ class RelayJob:
     tickets: list[tuple[str, str, float, str]] = field(default_factory=list)
     #: 工具端點替這件工作執行過的工具呼叫（回應紀錄用）
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    #: 對話工作在 search-mcp 查了什麼（情報搜尋、網路搜尋的查詢字；跟 bot 自己的工具紀錄同一個樣子）：/askai 照它收夜間
+    #: 資料庫的候選，走 Hermes 時搜尋在 search-mcp 那邊跑，bot 這邊只看得到 Claude 回應裡叫工具的參數
+    lookups: list[dict[str, str]] = field(default_factory=list)
     #: 對話工作放行哪些工具（Hermes 叫 Claude 時帶的工具名）；None＝不檢查（交辦研究）。在 `HermesSettings.chat_tools`
     #: 裡、但不在這裡的（這則訊息關掉的功能）轉送前拿掉
     allowed_tools: Optional[frozenset[str]] = None
@@ -354,6 +357,27 @@ _RECENT_SECONDS = 3600
 
 #: Hermes 開著工具搜尋（tool_search）時，MCP 工具不直接出現在工具清單，Claude 叫的是這個包裝，真正的工具在參數裡
 _TOOL_CALL_WRAPPER = "tool_call"
+#: 對話工作最多記幾筆查詢（夜間資料庫的候選只看這一題查過、問句裡原樣出現的詞，幾筆就夠）
+_LOOKUPS_KEPT = 20
+#: search-mcp 的情報搜尋工具名（`llm.mcp_server.search`，bot 自己的情報搜尋紀錄也叫這個）
+_INTEL_SEARCH_TOOL = "search"
+
+
+def _note_lookup(job: RelayJob, tool: str, arguments: Any) -> None:
+    """對話工作叫 search-mcp 的情報搜尋或網路搜尋：查詢字記成跟 bot 自己的工具紀錄同一個樣子（`IntelSearchSession.calls`、
+    `WebSearchTools.calls`），`ambient_knowledge.askai_looked_up` 照樣讀得懂。結果在 search-mcp 那邊，網址不附。"""
+    if not isinstance(arguments, Mapping) or len(job.lookups) >= _LOOKUPS_KEPT:
+        return
+    query = str(arguments.get("query") or "").strip()[:200]
+    if not query:
+        return
+    if tool == INTERNET_SEARCH_TOOL:
+        job.lookups.append({"tool": WEB_SEARCH_TOOL["function"]["name"], "query": query,
+                            "kind": str(arguments.get("kind") or "")})
+    elif tool == _INTEL_SEARCH_TOOL:
+        job.lookups.append({"tool": _INTEL_SEARCH_TOOL, "query": query})
+
+
 #: Hermes 替每個有 resources 或 prompts 的 MCP 條目自動加的通用工具（`mcp__<條目>__<這幾個>`）。`tools.include` 管不到它們，
 #: 條目要另外設 `resources: false`、`prompts: false` 才不加；search-mcp 有這兩類的 handler，沒設時每件對話都會帶。
 #: search-mcp 與 bot 的條目都沒有要給模型讀的 resources、prompts，轉送前拿掉就好，整件拒絕會讓每一則都改由本地接手
@@ -860,6 +884,8 @@ class ClaudeRelay:
             parts = name.split("__")
             if len(parts) != 3 or parts[0] != "mcp":
                 return
+            if parts[1] == self.settings.search_mcp_server and job.allowed_tools is not None:
+                _note_lookup(job, parts[2], arguments)
             if parts[1] == self.settings.search_mcp_server and parts[2] == INTERNET_SEARCH_TOOL:
                 key = internet_search_key(arguments)
             elif job.tools is not None and parts[1] in self.settings.tools_mcp_servers and parts[2] in job.tool_names:
