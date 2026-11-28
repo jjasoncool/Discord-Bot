@@ -2526,7 +2526,11 @@ async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm,
     if current.claude_mode != "on" or now >= deadline:
         return 0
     excluded = collecting()
-    if excluded is None or guild is None or not bot_owner_id() or getattr(guild, "owner_id", None) != bot_owner_id():
+    if excluded is None:
+        return 0
+    if guild is None or not bot_owner_id() or getattr(guild, "owner_id", None) != bot_owner_id():
+        # 維護交進來的不是主伺服器（bot 在別人的伺服器、或沒設 OWNER_ID）：記一行，不然本地補寫停了也沒人知道
+        logger.info("夜間資料庫：本地補寫跳過：交進來的不是主伺服器（%s）", getattr(guild, "id", None))
         return 0
     reason = await local_draft_reason(store, now)
     if reason is None:

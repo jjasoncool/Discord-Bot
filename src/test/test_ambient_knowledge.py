@@ -1760,7 +1760,9 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0, await self.draft(late, self.llm(GOOD_ITEM), deadline=self.clock[0]), "過了截止：啟動補跑時直接跳過")
         self.assertNotIn("start_run", late.names())
         self.guild.owner_id = 5
-        self.assertEqual(0, await self.draft(self.store(), self.llm(GOOD_ITEM)), "不是主伺服器")
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            self.assertEqual(0, await self.draft(self.store(), self.llm(GOOD_ITEM)), "不是主伺服器")
+        self.assertIn("不是主伺服器", "\n".join(logs.output), "跳過要留一行，不然停了也沒人知道")
 
     async def test_one_round_a_day_even_when_maintenance_is_run_again(self):
         """群主按「補跑 04:00 維護」時第 ⑥ 步會再跑：今天已經補寫完一輪就不再寫，一晚最多 local_draft_max 個。"""
