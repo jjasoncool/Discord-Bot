@@ -8,7 +8,8 @@
 - `await fetch_web_results(question, *, settings, engines=, categories=, limit=, time_range=, language=, logger_override=)`
   → `WebRetrievalOutcome`：查一次。失敗（逾時、HTTP 錯誤、連不上）不丟例外，回空結果、原因在 `meta["error"]`。
 - `WebResult`（一筆結果）、`WebRetrievalOutcome`（結果、直接答案、觀測用的 meta）。
-- `url_key(url)`：比對「是不是同一頁」用的鍵。
+- `url_key(url)`：比對「是不是同一頁」用的鍵；`merge_results(*groups)`：幾份結果合成一份，同一頁只留一筆
+  （一次查詢裡、新聞的兩路、補查合併都用它）。
 - `snippet_date(snippet, now)`：Yahoo 摘要開頭的日期 →（ISO 日期, 拿掉日期的摘要）。
 - `service_broken(outcome)`／`worth_retry(outcome)`：這次是不是壞了、值不值得過幾秒重查。
 - `blocked_engines()`／`reset_blocked()`：暫避中的引擎（狀態面板）、清掉暫避表。
@@ -38,9 +39,9 @@ import asyncio
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -143,6 +144,22 @@ class WebResult:
     snippet: str
     engine: str
     published_date: str | None = None
+
+
+def merge_results(*groups: Iterable[WebResult]) -> list[WebResult]:
+    """幾份結果照順序合成一份，同一頁（`url_key` 相同）只留第一次出現的那筆、位置不變；後來那筆有日期或摘要、
+    先到的沒有時補上（新聞引擎的那份有日期，一般引擎的那份可能沒有）。"""
+    merged: dict[str, WebResult] = {}
+    for group in groups:
+        for result in group:
+            key = url_key(result.url)
+            kept = merged.get(key)
+            if kept is None:
+                merged[key] = result
+            elif (result.published_date and not kept.published_date) or (result.snippet and not kept.snippet):
+                merged[key] = replace(kept, published_date=kept.published_date or result.published_date,
+                                      snippet=kept.snippet or result.snippet)
+    return list(merged.values())
 
 
 #: 只用來追蹤點擊的查詢參數：同一篇文章帶不帶它都是同一頁
@@ -398,15 +415,14 @@ async def fetch_web_results(
     answers = _render_answers(data) if isinstance(data, dict) else []
     meta["answer_count"] = len(answers)
     raw_results = data.get("results", []) if isinstance(data, dict) else []
-    normalized: list[WebResult] = []
-    seen_urls: set[str] = set()
+    candidates: list[WebResult] = []
 
     now = _now()
     for item in raw_results:
         if not isinstance(item, dict):
             continue
         url = (item.get("url") or "").strip()
-        if not url or url in seen_urls:
+        if not url:
             continue
         title = (item.get("title") or "").strip()
         snippet = (item.get("content") or "").strip()
@@ -416,8 +432,7 @@ async def fetch_web_results(
             published, snippet = snippet_date(snippet, now)
         if not title and not snippet:
             continue
-        seen_urls.add(url)
-        normalized.append(
+        candidates.append(
             WebResult(
                 title=title[:160],
                 url=url,
@@ -426,8 +441,9 @@ async def fetch_web_results(
                 published_date=published,
             )
         )
-        if len(normalized) >= top_k:
-            break
+    # SearXNG 自己只併除了 http／https 以外一模一樣的網址；www.、結尾斜線、錨點、追蹤參數不同的同一頁在這裡併，
+    # 不佔 top_k 的名額
+    normalized = merge_results(candidates)[:top_k]
 
     meta["result_count"] = len(normalized)
     log.info(

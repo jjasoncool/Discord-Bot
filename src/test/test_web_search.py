@@ -6,6 +6,7 @@
     只有一邊出錯不算整次失敗；不再問 bing news
   - 窄路由（限類別或限時間，任一個就算）結果太少：換通用引擎、不限類別與時間再查一次，合併去重、窄路由的排前面、不超過 top_k；
     經過記在 meta.fallback
+  - 去重看的是同一頁（`url_key`）：http／https、www.、結尾斜線、追蹤參數不同的只留一筆，新聞兩路與補查都是
   - 補查也沒結果：留著主搜的結果，meta 記下補查過
   - 不補查：主搜出錯（SearXNG 本身異常，重試無益）、結果夠多、本來就是通用不限時的
   - 同一個查詢（同字串、同路由）短時間內直接用上次的結果，少打引擎；出錯、0 筆、有引擎沒回應（結果不完整）的不記
@@ -104,6 +105,21 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([r.title for r in result.results], ["a2", "a4", "a1", "a3", "b9"])
         self.assertNotIn("fallback", result.meta, "合起來夠多就不補查")
+
+    async def test_the_same_page_written_differently_is_kept_once(self):
+        def written_differently(n, prefix="a", **kwargs):
+            return WebResult(title=f"dup{n}", url=f"http://www.{prefix}.example/{n}/?utm_source=x", snippet="s",
+                             engine="yahoo", **kwargs)
+
+        self.replies = [outcome([hit(1, date="2026-11-01"), hit(2, date="2026-11-02")]),
+                        outcome([written_differently(1), hit(3, "y", date="2026-11-03")])]
+        news = await search_web("颱風", settings=SETTINGS, categories="news")
+        self.assertEqual([r.title for r in news.results], ["y3", "a2", "a1"], "新聞兩路的同一頁只留一筆")
+
+        self.calls.clear()
+        self.replies = [outcome([hit(1), hit(2)]), outcome([written_differently(2), hit(3, "b"), hit(4, "b")])]
+        topped_up = await search_web("颱風 動態", settings=SETTINGS, time_range="day")
+        self.assertEqual([r.title for r in topped_up.results], ["a1", "a2", "b3", "b4"], "補查的同一頁只留一筆")
 
     async def test_dated_results_from_the_general_engine_are_sorted_with_the_news(self):
         self.replies = [outcome([hit(1, date="2026-11-01"), hit(2, date="2026-11-20")]),

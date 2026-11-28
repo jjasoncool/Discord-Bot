@@ -27,7 +27,7 @@ import logging
 import time
 from typing import Any
 
-from .searxng import WebResult, WebRetrievalOutcome, fetch_web_results, service_broken, worth_retry
+from .searxng import WebResult, WebRetrievalOutcome, fetch_web_results, merge_results, service_broken, worth_retry
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ async def search_web(
     """照路由（categories／time_range／language，或明確指定的 engines）查一次；失敗不 raise，原因在 meta.error。
 
     窄路由（限類別、限時間）結果少於 `settings.fallback_min_results` 時，改用通用引擎、不限類別與時間再查一次，
-    合併去重（窄路由的結果通常比較貼題，排前面）；補查的經過記在 meta.fallback。
+    合併、同一頁只留一筆（`searxng.merge_results`；窄路由的結果通常比較貼題，排前面）；補查的經過記在 meta.fallback。
     同一個查詢（同字串、同路由）`settings.cache_seconds` 內直接回上次的結果（meta.cached）；出錯或 0 筆不記。
     SearXNG 這次壞了、看起來是一時的（`searxng.worth_retry`）就等 `settings.retry_delay_seconds` 秒重查一次，
     第一次的原因記在 meta.retried_after。
@@ -121,8 +121,7 @@ async def _search_news(query: str, *, settings: Any, time_range: str | None, lan
         fetch_web_results(query, settings=settings, engines=settings.news_recent_engines, categories=None,
                           limit=settings.top_k * 4, time_range=recent_range, language=language, logger_override=log),
     )
-    seen = {r.url for r in dated.results}
-    results = _newest_first(dated.results + [r for r in recent.results if r.url not in seen])[: settings.top_k]
+    results = _newest_first(merge_results(dated.results, recent.results))[: settings.top_k]
     both_failed = bool(dated.meta.get("error") and recent.meta.get("error"))
     meta = {
         **dated.meta,
@@ -198,15 +197,13 @@ async def _search(query: str, *, settings: Any, categories: str | None, time_ran
     if not fallback.results:
         return WebRetrievalOutcome(results=outcome.results, meta={**outcome.meta, "fallback": fallback_meta},
                                    answers=outcome.answers)
-    seen_urls = {r.url for r in outcome.results}
-    merged = list(outcome.results) + [r for r in fallback.results if r.url not in seen_urls]
-    merged = merged[: settings.top_k]
+    merged = merge_results(outcome.results, fallback.results)[: settings.top_k]
     return WebRetrievalOutcome(
         results=merged,
         meta={
             **fallback.meta,
             "result_count": len(merged),
-            "merged_from_primary": len(seen_urls),
+            "merged_from_primary": len(outcome.results),
             "fallback": fallback_meta,
             # meta 其他欄位是補查那次的；主搜的引擎狀況另外留著，答案數照實際合併後的算
             "primary_unresponsive_engines": outcome.meta.get("unresponsive_engines") or [],

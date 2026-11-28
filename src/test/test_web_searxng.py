@@ -218,6 +218,32 @@ class YahooDateTests(_FakeSearxngTestCase):
             (None, "沒有日期的摘要 · 中間有點")])
 
 
+class DuplicateUrlTests(_FakeSearxngTestCase):
+    """同一頁換個寫法（http／https、www.、結尾斜線、追蹤參數）只留第一筆、不佔名額；缺的日期與摘要從後來那筆補。"""
+
+    async def test_the_same_page_written_twice_takes_one_place(self):
+        self.fake.extra = {"results": [
+            {"url": "https://n.example/1", "title": "A", "content": "", "engine": "duckduckgo"},
+            {"url": "http://www.n.example/1/?utm_source=x", "title": "A2", "content": "摘要", "engine": "duckduckgo",
+             "publishedDate": "2026-11-20T00:00:00"},
+            {"url": "https://n.example/2", "title": "B", "content": "b", "engine": "duckduckgo"}]}
+
+        result = await self.fetch(limit=2)
+
+        self.assertEqual([(r.title, r.url, r.snippet, r.published_date) for r in result.results],
+                         [("A", "https://n.example/1", "摘要", "2026-11-20T00:00:00"), ("B", "https://n.example/2", "b", None)])
+
+    def test_merge_keeps_the_first_in_place_and_fills_only_what_it_lacked(self):
+        first = WebResult(title="a", url="https://a.example/x", snippet="", engine="yahoo")
+        other = WebResult(title="o", url="https://o.example/", snippet="o", engine="yahoo")
+        dup = WebResult(title="b", url="http://www.a.example/x/#top", snippet="s", engine="duckduckgo news",
+                        published_date="2026-11-01")
+        merged = searxng.merge_results([first, other], [dup])
+        self.assertEqual([(r.title, r.snippet, r.published_date) for r in merged], [("a", "s", "2026-11-01"), ("o", "o", None)])
+        full = WebResult(title="f", url="https://a.example/x", snippet="f", engine="yahoo", published_date="2026-10-01")
+        self.assertEqual(searxng.merge_results([full], [dup]), [full], "先到的都有就不動")
+
+
 class DirectAnswerTests(_FakeSearxngTestCase):
 
     async def test_currency_answer_is_kept(self):
