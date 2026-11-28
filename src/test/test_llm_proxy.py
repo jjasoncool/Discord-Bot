@@ -44,7 +44,7 @@ if SRC_DIR not in sys.path:
 
 from llm.client import gpu_gate  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmTimeoutError  # noqa: E402
-from services import claude_usage, llm_proxy, notify_server  # noqa: E402
+from services import claude_usage, llm_proxy, llm_service, notify_server  # noqa: E402
 from sys_settings.llm_settings import ClaudeModelPrice, ClaudeSettings  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
@@ -577,6 +577,24 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual(self.upstream.requests, [], "額度不夠就不送")
 
 
+class RelayEstimateTests(RelayTestBase):
+    """輸入的估法跟直接打 Claude 同一份：圖照上限算，不把 base64 當成文字（同一題換條路，額度的結果才一樣）。"""
+
+    async def test_a_large_image_is_estimated_like_the_direct_path(self):
+        import base64
+        self.job.budget_usd = 0.3
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": base64.b64encode(b"\x89PNG" + bytes(600_000)).decode()}}
+        messages = [{"role": "user", "content": [{"type": "text", "text": "這張圖是什麼"}, image]}]
+        response = await self.post(self.body(messages=messages))
+        self.assertEqual(200, response.status, "照位元組算會估成 26 萬個 token，0.3 美元的預算直接被擋")
+        (reservation,) = self.ledger.reserved
+        expected = claude_usage.estimate_usd(CLAUDE_MODEL, PRICES, input_tokens=llm_service.claude_input_tokens(
+            None, messages), max_tokens=self.job.max_output_tokens)
+        self.assertAlmostEqual(expected, reservation.estimate_usd)
+        self.assertLess(llm_service.claude_input_tokens(None, messages), 6000, "一張圖照上限算")
+
+
 class RelayJobOutcomeTests(RelayTestBase):
     """每件工作記最近一次沒送成的原因與被擋下的類別：Hermes 自己收尾成一般的回答，送工作的那邊照這個告訴發問者。"""
 
@@ -864,7 +882,7 @@ class RelayForwardingTests(RelayTestBase):
         self.assertEqual([1], self.settling_seen, "結算寫的時候算一筆還沒寫完（交報告前要等它）")
         self.assertEqual(0, self.job.settling, "寫完歸零")
         self.assertEqual(sent["max_tokens"], self.job.max_output_tokens, "Hermes 要的 64000 夾到這件工作的上限")
-        expected = (len(json.dumps(self.body(**{})).encode()) / llm_proxy._BYTES_PER_TOKEN * 2
+        expected = (len(json.dumps(self.body(**{})).encode()) / llm_service.CLAUDE_BYTES_PER_TOKEN * 2
                     + self.job.max_output_tokens * 10) / 1_000_000
         self.assertGreater(reservation.estimate_usd, self.job.max_output_tokens * 10 / 1_000_000,
                            "預扣把輸出上限的費用也算進去")

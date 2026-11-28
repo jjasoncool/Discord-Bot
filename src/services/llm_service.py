@@ -17,6 +17,8 @@
 - `collect_reasoning()`：一段期間裡模型回應的思考內容（插話的紀錄檔用）。
 - `ClaudeCall`／`claude_call(call)`：這段期間（同一個 task 裡）送 Claude 的請求算誰的、思考深淺、輸出上限、快取點；
   模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
+- `claude_input_tokens(system, messages, tools=)`：預扣用的輸入估計（直接打 Claude 與轉送端點共用；圖一張照上限算，其餘照
+  UTF-8 位元組 ÷ `CLAUDE_BYTES_PER_TOKEN`）。
 - `LLMService.prompt_bundle(prompt, system, tool_instructions=, has_tools=, **context)`：組一題的 prompt bundle（`generate_reply`
   用它，交給 Hermes 的對話也用同一份）；`PROMPT_FIELDS`：`generate_reply` 的參數裡屬於 prompt 的那幾個。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、停用中、
   只給本地的守則）；`claude_failure_result(kind, detail, log, messages)`：Claude 沒答的結果。
@@ -185,7 +187,9 @@ _CLAUDE_FINISH = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool
                   "refusal": "refusal", "pause_turn": "stop"}
 #: 發問者資料在 system 裡的開頭（`build_prompt_bundle` 把它接在 system 最後）
 _PERSONAL_MARK = "\n\n<asker_profile>"
-#: 估輸入 token：文字一個字約一個 token（中文；英文會估多），一張圖照最大的算
+#: 估輸入 token：UTF-8 幾個位元組算一個 token（中文一個字三個位元組、大約一個 token；英文會估多，預扣寧可多）；
+#: 一張圖照最大的算
+CLAUDE_BYTES_PER_TOKEN = 3
 _CLAUDE_IMAGE_TOKENS = 4800
 
 #: 結算寫不進去之後停用 Claude（到重啟為止）
@@ -329,7 +333,7 @@ async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, A
     """預扣 → 送 → 結算（記帳與錯誤處理只有這一份，`_claude_completion` 用）。"""
     global _claude_disabled
     prices = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
-    estimate = estimate_usd(model, prices, input_tokens=_claude_input_tokens(system, turns), max_tokens=max_tokens)
+    estimate = estimate_usd(model, prices, input_tokens=claude_input_tokens(system, turns, tools), max_tokens=max_tokens)
     ledger = get_ledger()
     try:
         reservation = await ledger.areserve(call.charge, estimate)
@@ -389,20 +393,25 @@ def _split_personal(system: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {"type": "text", "text": text[cut + 2:], PERSONAL_BLOCK_KEY: True}]
 
 
-def _claude_input_tokens(system: list[dict[str, Any]], turns: list[dict[str, Any]]) -> int:
-    """預扣用的輸入估計：文字照字數、圖照上限、工具結果與工具參數照字數。"""
-    total = 0
-    for block in [*system, *(block for turn in turns for block in turn["content"])]:
-        kind = block.get("type")
-        if kind == "image":
-            total += _CLAUDE_IMAGE_TOKENS
-        elif kind == "tool_use":
-            total += len(json.dumps(block.get("input") or {}, ensure_ascii=False))
-        elif kind in ("text", "tool_result"):
-            total += len(str(block.get("text") or block.get("content") or ""))
-        else:
-            total += len(json.dumps(block, ensure_ascii=False))
-    return total
+def claude_input_tokens(system: Any, messages: Any, tools: Any = None) -> int:
+    """預扣用的輸入估計（直接打 Claude 與 Hermes 的轉送端點共用）：圖一張照上限算、不看圖的資料多長（走 Hermes 時本文裡是
+    整段 base64，照位元組算會多估幾十倍，同一題換條路就被當成預算不夠）；其餘（文字、工具參數與結果、工具宣告）照 UTF-8
+    位元組數 ÷ `CLAUDE_BYTES_PER_TOKEN`。`system` 與每則的 `content` 是字串或區塊清單都收，工具結果裡的圖也算。"""
+    images = 0
+
+    def without_images(value: Any) -> Any:
+        nonlocal images
+        if isinstance(value, dict):
+            if value.get("type") == "image":
+                images += 1
+                return None
+            return {key: without_images(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [without_images(item) for item in value]
+        return value
+
+    rest = without_images({"system": system, "messages": messages, "tools": tools or []})
+    return len(json.dumps(rest, ensure_ascii=False).encode("utf-8")) // CLAUDE_BYTES_PER_TOKEN + images * _CLAUDE_IMAGE_TOKENS
 
 
 class ModelSwapError(LlmAPIError):

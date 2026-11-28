@@ -48,7 +48,7 @@
 - 輸出上限：Hermes 每次都要 128K（沒有設定能改），轉送前夾到那件工作的 `max_output_tokens`；那件工作剩下的預算付不起
   這個上限時，再夾到付得起的量（至少 `_MIN_OUTPUT_TOKENS`，連這都付不起才 402），收尾那一輪才寫得出報告。夾小的代價是
   回答被截斷時 Hermes 會自己續寫。
-- 記帳：送出前用本文大小估輸入、加上這次輸出上限的輸出費用（`claude_usage.estimate_usd`），照工作區預扣
+- 記帳：送出前照 `llm_service.claude_input_tokens` 估輸入（跟直接打 Claude 同一份：圖一張照上限算，不把 base64 當文字）、加上這次輸出上限的輸出費用（`claude_usage.estimate_usd`），照工作區預扣
   （`ClaudeLedger`），一次呼叫就不會超出預算與額度；超過任何一個上限都回 402
   `billing_error`、`x-should-retry: false`（回 429 Hermes 會一直重送）；回來後照 `message_start` 的輸入、快取與最後一個
   `message_delta` 的輸出結算。結算丟到背景：對方中途斷線時處理函式會被取消，已經收到的用量照樣記。上游回錯（4xx、5xx）
@@ -94,7 +94,9 @@ from services.claude_usage import (
     NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart,
     estimate_usd, get_ledger, is_nightly_job, part_from_usage,
 )
-from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage, note_claude_outcome
+from services.llm_service import (
+    LLM_SERVICE_SETTINGS, LLMService, claude_input_tokens, log_llm_usage, note_claude_outcome,
+)
 from sys_settings import switches
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
@@ -302,8 +304,6 @@ _PASS_HEADER_PREFIXES = ("anthropic-ratelimit-",)
 _DEFAULT_API_VERSION = "2023-06-01"
 #: 預算快用完時，這次呼叫的輸出上限最少夾到多少（再少寫不出一段像樣的回答，不如直接 402 讓那件收尾）
 _MIN_OUTPUT_TOKENS = 1024
-#: 估輸入 token：本文幾個位元組算一個 token（中文一個字三個位元組、大約一個 token；英文會估多，預扣寧可多）
-_BYTES_PER_TOKEN = 3
 
 
 @dataclass
@@ -786,7 +786,8 @@ class ClaudeRelay:
                               "Hermes 送來的歷史少了思考區塊（升級 Hermes 後主機名稱那招可能失效），研究會比較貴、比較慢",
                               severity="warning")
 
-        input_tokens = len(raw) // _BYTES_PER_TOKEN
+        # 跟直接打 Claude 同一份估法：圖照上限算，不把 base64 當成文字（同一題換條路，額度的結果才一樣）
+        input_tokens = claude_input_tokens(body.get("system"), body.get("messages"), body.get("tools"))
         asked = body.get("max_tokens")
         if isinstance(asked, bool) or not isinstance(asked, int) or not 0 < asked <= job.max_output_tokens:
             asked = job.max_output_tokens
@@ -1179,7 +1180,7 @@ class WebSearchRelay(ClaudeRelay):
             return _anthropic_error(402, "billing_error", WEB_FALLBACK_EXHAUSTED, retry=False)
 
         out = web_search_body(query, stream=body.get("stream") is True)
-        input_tokens = len(json.dumps(out, ensure_ascii=False).encode("utf-8")) // _BYTES_PER_TOKEN + _WEB_RESULT_TOKENS
+        input_tokens = claude_input_tokens(out["system"], out["messages"], out["tools"]) + _WEB_RESULT_TOKENS
         estimate = estimate_usd(CLAUDE_WEB_MODEL, {CLAUDE_WEB_MODEL: price}, input_tokens=input_tokens,
                                 max_tokens=CLAUDE_WEB_MAX_TOKENS) + WEB_SEARCH_USD
         try:
