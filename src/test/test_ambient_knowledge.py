@@ -42,7 +42,7 @@
     把上次跑中的標失敗；早上、晚上不會同時跑；bot 啟動時有掛上、備份狀態從介面層交下去
   - 本地補寫：開關關、knowledge_mode 關、線上模型的總開關關、晚上那輪做完或是別的原因失敗（Hermes 回 429）、過了截止、
     不是主伺服器、今天已經補寫完一輪（補跑維護時）都不做；寫成待確認的本地草稿（不升），照跑不寫一列都不寫；被刪的樣本不交給本地模型；每個詞之間讓路給
-    前景、到截止就停；本地模型的輸出格式跟晚上那份同一組欄位
+    前景、到截止就停；一個詞出錯只記那個詞、下一個照做，本地模型整個連不上才停；本地模型的輸出格式跟晚上那份同一組欄位
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
@@ -1763,6 +1763,29 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(ak.logger, "INFO") as logs:
             self.assertEqual(0, await self.draft(self.store(), self.llm(GOOD_ITEM)), "不是主伺服器")
         self.assertIn("不是主伺服器", "\n".join(logs.output), "跳過要留一行，不然停了也沒人知道")
+
+    async def test_one_word_failing_does_not_stop_the_rest(self):
+        """本地模型對一個詞逾時、回錯，或一個詞的網頁轉不成文字：只記那個詞，下一個照做；整個連不上才停。"""
+        from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError
+
+        many = [_candidate(key=f"詞{i}", samples=[_sample(10 + i, 101)], last_id=i) for i in range(4)]
+        self.rows["101"]["content"] += " 詞0 詞1 詞2 詞3"
+        good = SimpleNamespace(content=_answer(dict(GOOD_ITEM, ref="c4")), tool_calls=[], finish_reason="stop")
+        llm = SimpleNamespace(chat_with_tools=mock.AsyncMock(side_effect=[
+            LlmTimeoutError("等太久", waited_for_reply=True), LlmAPIError("壞了", status=500), RuntimeError("意外"), good]))
+        store = self.store(candidates=many)
+        with self.assertLogs(ak.logger, "WARNING"):
+            await self.draft(store, llm)
+        self.assertEqual(4, llm.chat_with_tools.await_count, "前面三個壞了，第四個照做")
+        items = store.finished["detail"]["items"]
+        self.assertEqual(["LlmTimeoutError", "LlmAPIError", "RuntimeError"], [i.get("error") for i in items[:3]])
+        self.assertEqual("done", store.finished["status"])
+        llm = SimpleNamespace(chat_with_tools=mock.AsyncMock(side_effect=LlmConnectionError("連不上")))
+        store = self.store(candidates=many)
+        with self.assertLogs(ak.logger, "WARNING"):
+            await self.draft(store, llm)
+        self.assertEqual(1, llm.chat_with_tools.await_count, "整個連不上：剩下的也一樣，停")
+        self.assertIn("3 個詞沒寫", store.finished["note"])
 
     async def test_one_round_a_day_even_when_maintenance_is_run_again(self):
         """群主按「補跑 04:00 維護」時第 ⑥ 步會再跑：今天已經補寫完一輪就不再寫，一晚最多 local_draft_max 個。"""

@@ -2551,10 +2551,31 @@ async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm,
         return 0
 
 
+async def _local_term(deps: NightDeps, term: PackTerm, *, guild, excluded: set[int], parts: list[str], today: date,
+                      pages: dict[str, Page], instructions: str, model: str, run_id: Optional[int], llm, search) -> list[Verdict]:
+    """本地補寫一個詞：查網路、讀前幾頁、交給本地模型寫、照晚上那套核對。"""
+    from sys_settings.llm_settings import AskAIWebSettings
+
+    s = deps.settings
+    found = await search(f"{term.term} 是什麼意思", settings=AskAIWebSettings())
+    results = [r for r in list(found.results) if r.url][:s.local_draft_pages]
+    await _fetch_pages(deps, [r.url for r in results], pages)
+    text = local_package(term, now=deps.now(), settings=s, results=results, pages=pages)
+    reply = await llm.chat_with_tools(model=model, messages=[{"role": "system", "content": instructions},
+                                                             {"role": "user", "content": text}],
+                                      response_format=LOCAL_DRAFT_FORMAT, timeout=s.local_draft_timeout,
+                                      trace_id=f"knowledge-local-{run_id}-{term.ref}")
+    parsed = parse_night_items(reply.content, {term.ref})
+    return await verify_items(deps, {term.ref: term}, parsed.items, guild=guild, excluded=excluded, member_parts=parts,
+                              today=today, pages=pages)
+
+
 async def _local_body(guild, deps: NightDeps, outcome: RoundOutcome, detail: dict, *, excluded: set[int],
                       deadline: datetime, model: str, llm, search) -> int:
+    """一個詞出錯只記那個詞、接著做下一個；本地模型整個連不上才停（剩下的也一樣送不出去）。"""
     from llm.client.gpu_gate import yield_to_foreground
-    from sys_settings.llm_settings import AmbientChatSettings, AskAIWebSettings
+    from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError, is_disconnected
+    from sys_settings.llm_settings import AmbientChatSettings
 
     if search is None:
         from llm.retrievers.web import search_web as search
@@ -2580,28 +2601,31 @@ async def _local_body(guild, deps: NightDeps, outcome: RoundOutcome, detail: dic
         if n:
             await _sleep(s.news_query_gap_seconds)      # 搜尋之間隔開：連打會讓搜尋引擎把這台擋掉
         await yield_to_foreground(f"夜間資料庫本地補寫 {term.ref}", grace_seconds=AmbientChatSettings().askai_grace_seconds)
-        outcome_web = await search(f"{term.term} 是什麼意思", settings=AskAIWebSettings())
-        results = [r for r in list(outcome_web.results) if r.url][:s.local_draft_pages]
-        await _fetch_pages(deps, [r.url for r in results], pages)
-        text = local_package(term, now=deps.now(), settings=s, results=results, pages=pages)
-        reply = await llm.chat_with_tools(model=model, messages=[{"role": "system", "content": instructions},
-                                                                 {"role": "user", "content": text}],
-                                          response_format=LOCAL_DRAFT_FORMAT, timeout=s.local_draft_timeout,
-                                          trace_id=f"knowledge-local-{outcome.run_id}-{term.ref}")
-        parsed = parse_night_items(reply.content, {term.ref})
-        verdicts = await verify_items(deps, {term.ref: term}, parsed.items, guild=guild, excluded=excluded,
-                                      member_parts=parts, today=today, pages=pages)
-        for verdict in verdicts:
-            checked += 1
-            summary = verdict.summary()
-            usable = verdict.item.decision == "write" and not verdict.problems
-            summary["drafted"] = usable
-            if usable and outcome.mode == "on":
-                summary["written"] = await asyncio.to_thread(write_draft, store, verdict, model=model)
-                written += summary["written"] == "drafted"
-            elif usable:
-                written += 1
-            detail["items"].append(summary)
+        try:
+            verdicts = await _local_term(deps, term, guild=guild, excluded=excluded, parts=parts, today=today, pages=pages,
+                                         instructions=instructions, model=model, run_id=outcome.run_id, llm=llm,
+                                         search=search)
+            for verdict in verdicts:
+                checked += 1
+                summary = verdict.summary()
+                usable = verdict.item.decision == "write" and not verdict.problems
+                summary["drafted"] = usable
+                if usable and outcome.mode == "on":
+                    summary["written"] = await asyncio.to_thread(write_draft, store, verdict, model=model)
+                    written += summary["written"] == "drafted"
+                elif usable:
+                    written += 1
+                detail["items"].append(summary)
+        except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+            logger.warning("夜間資料庫：本地補寫 %s 沒寫成：%s", term.ref, type(exc).__name__)
+            detail["items"].append({"ref": term.ref, "term": term.term, "error": type(exc).__name__})
+            if is_disconnected(exc):
+                outcome.left_over = len(pack.terms) - n - 1
+                outcome.note = f"本地模型連不上，{outcome.left_over} 個詞沒寫"
+                break
+        except Exception as exc:  # 邊界：一個詞做壞了（網頁轉文字、寫資料庫）只記那個詞，下一個照做
+            logger.warning("夜間資料庫：本地補寫 %s 出錯：%s", term.ref, type(exc).__name__, exc_info=True)
+            detail["items"].append({"ref": term.ref, "term": term.term, "error": type(exc).__name__})
     outcome.status = "done"
     outcome.note = (outcome.note + "；" if outcome.note else "") + f"{checked} 個詞查過、{written} 個寫成草稿"
     logger.info("夜間資料庫：本地補寫 run=%s 模式=%s 詞 %d、草稿 %d", outcome.run_id, outcome.mode, checked, written)
