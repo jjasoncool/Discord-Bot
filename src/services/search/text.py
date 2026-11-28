@@ -19,8 +19,9 @@ import logging
 import re
 import unicodedata
 from functools import lru_cache
+from typing import Collection
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, CData, NavigableString, Tag
 from bs4.dammit import EncodingDetector
 
 from utils.chinese_text import opencc_converter
@@ -35,15 +36,47 @@ _PAGE_BLOCK_TAGS = _BLOCK_TAGS + ["article", "main", "header", "footer", "blockq
                                   "figcaption"]
 #: 外部網頁裡一定不是內文的：腳本、樣式、圖示、內嵌框、表單、按鈕、導覽列、側欄
 _PAGE_DROP_TAGS = ["script", "style", "noscript", "template", "svg", "iframe", "form", "button", "nav", "aside"]
+#: 頁首頁尾：不在內文（<article>、<main>）裡的是網站的選單與版權宣告
+_PAGE_FRAME_TAGS = ("header", "footer")
+_CONTENT_TAGS = ("article", "main")
 _CHARSET = re.compile(r"charset=[\"']?([\w.:-]+)", re.IGNORECASE)
 
 
-def _text_lines(root, block_tags: list[str]) -> list[str]:
+#: 算內文的字串種類（同 `get_text` 的預設）：註解、腳本、樣式、ruby 的注音這類都不算
+_TEXT_STRING_TYPES = (NavigableString, CData)
+
+
+def _text_lines(root: Tag, block_tags: Collection[str], *, drop: Collection[str] = (),
+                drop_outside: Collection[str] = (), unless_inside: Collection[str] = ()) -> list[str]:
     """每個區塊一行、去掉頭尾空白與空行。只在區塊標籤後面換行：行內標籤（<b>、<span>）若也斷行，「深塔<b>海墟</b>」
-    會被拆開而搜不到。"""
-    for block in root.find_all(block_tags):
-        block.insert_after("\n")
-    lines = (line.strip() for line in root.get_text("").splitlines())
+    會被拆開而搜不到。`drop` 的標籤連內容一起略過；`drop_outside` 的標籤不在 `unless_inside` 裡面（含 `root` 本身）
+    才略過。
+    照文件順序走一次、不改動樹：`insert_after` 加換行、`decompose` 拿掉標籤都要先在上層的子節點裡找自己的位置，
+    同一層有上萬個節點（PTT 熱門文的推文、刻意做的網頁）時整頁要算十幾秒到幾小時。"""
+    blocks, dropped = frozenset(block_tags), frozenset(drop)
+    outside, inside = frozenset(drop_outside), frozenset(unless_inside)
+    pieces: list[str] = []
+    depth_inside = 1 if root.name in inside else 0
+    stack = [(root, iter(root.contents))]
+    while stack:
+        tag, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            stack.pop()
+            if stack:                   # root 自己不加換行
+                if tag.name in blocks:
+                    pieces.append("\n")
+                if tag.name in inside:
+                    depth_inside -= 1
+        elif isinstance(child, Tag):
+            if child.name in dropped or (child.name in outside and not depth_inside):
+                continue
+            if child.name in inside:
+                depth_inside += 1
+            stack.append((child, iter(child.contents)))
+        elif type(child) in _TEXT_STRING_TYPES:
+            pieces.append(child)
+    lines = (line.strip() for line in "".join(pieces).splitlines())
     return [line for line in lines if line]
 
 
@@ -51,10 +84,7 @@ def html_to_text(html: str | None) -> str:
     """官網公告存的是 HTML：去掉標籤，每個區塊一行，去空行。"""
     if not html:
         return ""
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style"]):
-        tag.decompose()
-    return "\n".join(_text_lines(soup, _BLOCK_TAGS))
+    return "\n".join(_text_lines(BeautifulSoup(html, "html.parser"), _BLOCK_TAGS, drop=("script", "style")))
 
 
 def page_text(data: bytes, content_type: str = "", *, cut: bool = False) -> tuple[str, str]:
@@ -79,15 +109,20 @@ def page_text(data: bytes, content_type: str = "", *, cut: bool = False) -> tupl
     if not title:
         og = soup.find("meta", attrs={"property": "og:title"})
         title = str(og.get("content") or "").strip() if og else ""
-    for tag in soup(_PAGE_DROP_TAGS):
-        if not tag.decomposed:          # 外層先拿掉時裡面的已經跟著拆了
-            tag.decompose()
-    for tag in soup(["header", "footer"]):
-        if not tag.decomposed and tag.find_parent(["article", "main"]) is None:
-            tag.decompose()
-    root = soup.find("main") or soup.find("body") or soup
-    lines = (" ".join(line.split()) for line in _text_lines(root, _PAGE_BLOCK_TAGS))
+    root = next((tag for tag in soup.find_all("main") if _kept(tag)), None) or soup.find("body") or soup
+    lines = (" ".join(line.split()) for line in _text_lines(
+        root, _PAGE_BLOCK_TAGS, drop=_PAGE_DROP_TAGS, drop_outside=_PAGE_FRAME_TAGS, unless_inside=_CONTENT_TAGS))
     return " ".join(title.split()), "\n".join(line for line in lines if line)
+
+
+def _kept(tag: Tag) -> bool:
+    """這個標籤會不會留在內文裡：上層沒有一定不是內文的標籤，也沒有不在內文裡的頁首頁尾。"""
+    for parent in tag.parents:
+        if parent.name in _PAGE_DROP_TAGS:
+            return False
+        if parent.name in _PAGE_FRAME_TAGS and parent.find_parent(_CONTENT_TAGS) is None:
+            return False
+    return True
 
 
 def _drop_partial_tail(data: bytes) -> bytes:

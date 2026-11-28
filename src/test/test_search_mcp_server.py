@@ -6,7 +6,8 @@
   - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
     （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串；只讀網頁與純文字；回標題、轉址後的網址、
     拿掉腳本與導覽列頁首頁尾的內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的
-    群友名字照 `name_check` 記下或擋。網頁的編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼
+    群友名字照 `name_check` 記下或擋。網頁的編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼；
+    同一層有上萬個區塊（PTT 熱門文的推文）也只花線性的時間（公告轉文字走同一套）
   - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
     bot 還沒匯出名字片段時也當成有問題；說明裡要求 query 只放 2～3 個詞（Hermes 讀不到 /askai 的規則檔）
   - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（密鑰是通知的共用密鑰、網址沒設就不用）；bot 回 402 的那句
@@ -27,6 +28,7 @@
 import contextlib
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -39,13 +41,14 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError  # no
 
 from llm import mcp_server  # noqa: E402
 from services.search import SOURCES  # noqa: E402
-from services.search.text import normalize, page_text  # noqa: E402
+from services.search.text import html_to_text, normalize, page_text  # noqa: E402
 from llm.retrievers.web import WebResult, WebRetrievalOutcome  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
 from sys_settings.search_settings import (  # noqa: E402
     HERMES_ONLY_TOOLS, INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, SearchSettings,
 )
 from utils.safe_fetch import Fetched  # noqa: E402
+from test import timing_sensitive  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
 from test.test_search_rerank import StubReranker  # noqa: E402
 
@@ -396,6 +399,21 @@ class PageTextTests(unittest.TestCase):
         self.assertTrue(text.startswith("鳴潮鳴潮"), text[:20])
         self.assertTrue(text.endswith("鳴"))
         self.assertEqual(page_text(html, "text/html", cut=True)[1], "鳴潮" * 200, "完整的結尾不動")
+
+    @timing_sensitive
+    def test_many_blocks_side_by_side_take_linear_time(self):
+        # PTT 熱門文的推文是同一層的上萬個區塊；逐個在上層找自己的位置（加換行、拿掉標籤）要算十幾秒，期間 search-mcp
+        # 的其他查詢都在等
+        count = 20_000
+        html = ("<html><body><div>" + "<p>推</p><button>讚</button>" * count + "</div></body></html>").encode("utf-8")
+        started = time.monotonic()
+        _, text = page_text(html, "text/html")
+        elapsed = time.monotonic() - started
+        self.assertEqual(text, "\n".join(["推"] * count))
+        self.assertLess(elapsed, 5.0)
+        started = time.monotonic()
+        self.assertEqual(html_to_text(html.decode("utf-8")).count("推"), count)
+        self.assertLess(time.monotonic() - started, 5.0, "公告轉文字走同一套")
 
 
 class FakeClaude:
