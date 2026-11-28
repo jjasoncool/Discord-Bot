@@ -23,7 +23,7 @@
   `HermesSettings.chat_slots`；交辦研究與夜間只有一個工作者，不給）。
   - `run(spec, on_started=, on_queued=)`：（有限件數時先等位子，沒位子先叫一次 `on_queued()`）→ 登記 → 開 run（開成時叫
     `on_started(run_id)`，給呼叫端存進工作表、收回排隊中的提示；排過隊的等 `on_queued` 送完才叫）→ 等到結束
-    （快到上限先請它收尾、到頂叫停）→ 等結算寫完 → 讀報告 → 刪 session → 取消登記，回 `JobResult`。
+    （會被叫停的時刻記在轉送端點那件的 `ends_at`；快到上限先請它收尾、到頂叫停）→ 等結算寫完 → 讀報告 → 刪 session → 取消登記，回 `JobResult`。
   - `steer(job_id, text)`：做到一半補一句話（Hermes 做完手上這批工具才看到）；`stop(job_id)`：叫停。回有沒有收下。
   - `cleanup(job_id, run_id=, profile=)`：盡力叫停、等它停下再刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由
     呼叫端存的那份給）。
@@ -465,6 +465,7 @@ class HermesJobs:
     async def _wait(self, spec: JobSpec, run_id: str, relay_job: RelayJob) -> tuple[str, dict[str, Any]]:
         started = self._clock()
         deadline = started + spec.max_seconds
+        relay_job.ends_at = self.jobs.now() + spec.max_seconds     # 工具端點照轉送端點的鐘算
         stopped_at: Optional[float] = None
         wrapped = False
         errors = 0

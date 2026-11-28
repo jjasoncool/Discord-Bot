@@ -8,7 +8,7 @@
     同一個工作編號還在跑就不開
   - 等結束：輪詢到 completed／failed／cancelled；時間或花費到八成先 steer 一次請它收尾（running 才送）；超過時間叫停、
     等它停下回 timeout（被叫停的 run 沒有報告）；問不到狀態太多次回 lost 並叫停；Hermes 重開後回 unknown 就送
-    resolve-unknown、回 lost、不叫停
+    resolve-unknown、回 lost、不叫停；開 run 後把會被叫停的時刻記在轉送端點的那件（工具端點不跑過它）
   - 收尾：等轉送都送完、結算寫完才讀花費與門檻（等不到標成花費可能少算）；讀完報告才刪 session（還有回合在跑就等一下
     再刪）；來源、門檻、花費交回；被取消時盡力叫停、刪 session、取消登記再往外丟；cleanup 叫停加刪 session
   - steer／stop 只對進行中的工作送，Hermes 拒絕回 False
@@ -509,6 +509,24 @@ class HermesProfileTests(HermesTestBase):
         self.assertEqual(dict(tools=tools, names=frozenset({"chat_search"}),
                               allowed=frozenset({"mcp__bot_chat__chat_search"}), log=False), seen)
         self.assertEqual([{"tool": "chat_search"}], result.tool_calls)
+
+    async def test_the_relay_job_knows_when_the_job_will_be_stopped(self):
+        """工具端點不跑過叫停的時刻：開 run 後在轉送端點的那件記下（照轉送端點的鐘）。"""
+        relay_now = [500.0]
+        self.jobs = RelayJobs(clock=lambda: relay_now[0])
+        runner = hj.HermesJobs(self.runner.settings.model_copy(update={"chat_api_key": CHAT_KEY}), jobs=self.jobs,
+                               sleep=self.runner._sleep, clock=self.runner._clock)
+        seen = {}
+
+        def during():
+            job = self.jobs.get("chat-1")
+            if job is not None and not seen:
+                seen["ends_at"] = job.ends_at
+
+        self.hermes.statuses = ["running", "completed"]
+        self.hermes.on_poll = during
+        await runner.run(self.spec(job_id="chat-1", profile="chat", max_seconds=180))
+        self.assertEqual({"ends_at": 680.0}, seen)
 
     async def test_the_relay_failure_and_refusal_reach_the_result(self):
         def during():

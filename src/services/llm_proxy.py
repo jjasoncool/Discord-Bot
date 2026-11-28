@@ -333,6 +333,9 @@ class RelayJob:
     #: 對話工作放行哪些工具（Hermes 叫 Claude 時帶的工具名）；None＝不檢查（交辦研究）。在 `HermesSettings.chat_tools`
     #: 裡、但不在這裡的（這則訊息關掉的功能）轉送前拿掉
     allowed_tools: Optional[frozenset[str]] = None
+    #: 這件工作什麼時候會被叫停（`RelayJobs.now()` 的鐘；開 run 後才有）：工具端點跑 bot 的工具不跑過這個時刻，叫停後的
+    #: 結果沒人收，讀圖還會一直佔著顯示卡
+    ends_at: Optional[float] = None
 
 
 #: 剛結束的工作記多久（秒）：這段期間 Hermes 還打進來（被叫停的工作收尾中）只記 log，不當成設定錯誤通知群主

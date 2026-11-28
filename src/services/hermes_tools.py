@@ -20,7 +20,8 @@
   （沒有任何一件記著）回一句、通知群主，log 只記參數的鍵、不記值；不只一件回一句請它換個寫法再查（每件都記一筆、
   什麼都不拿掉）：認錯一件就是拿別人的頻道權限查。
 - 時間：每次最多跑 `tools_call_caps`，而且要在 Hermes 那邊的逾時（`tools_hermes_timeouts`，從轉送端點記下那筆算起：
-  Hermes 排隊等鎖也算在裡面）之前回去；已經沒時間就不跑。
+  Hermes 排隊等鎖也算在裡面）之前回去，也不跑過那件工作被叫停的時刻（`RelayJob.ends_at`：叫停後的結果沒人收）；
+  已經沒時間就不跑。
 - 回給 Hermes 的一律是一般的文字結果（不標錯誤、不帶結構化內容）：Hermes 把標成錯誤的結果記成那個條目的一次錯，
   連幾次就把整個條目停用一陣子，所有對話都叫不到。工具自己回的 `{"error": …}` 照原樣當文字交回（Hermes 包成
   `{"result": …}`，不算錯）。
@@ -42,6 +43,7 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import time
 from typing import Any, Iterator, Optional, Sequence
 
@@ -166,17 +168,17 @@ class HermesTools:
             return UNMATCHED
         return await self._run(found, name, args, now)
 
-    def _deadline(self, name: str, waited: float) -> float:
-        """這次最多跑幾秒：bot 自己的上限，與 Hermes 那邊的逾時扣掉已經等的、再留一點回程。"""
+    def _deadline(self, name: str, waited: float, left: float = math.inf) -> float:
+        """這次最多跑幾秒：bot 自己的上限、Hermes 那邊的逾時扣掉已經等的再留一點回程、那件工作還剩幾秒（`left`）取最小。"""
         cap = float(self.settings.tools_call_caps.get(name, 60.0))
         hermes = float(self.settings.tools_hermes_timeouts.get(name, cap + self.settings.tools_reply_margin_seconds))
-        return min(cap, hermes - waited - self.settings.tools_reply_margin_seconds)
+        return min(cap, hermes - waited - self.settings.tools_reply_margin_seconds, left)
 
     async def _run(self, found: Claimed, name: str, args: dict[str, Any], now: float) -> str:
         job: RelayJob = found.job
         record: dict[str, Any] = {"tool": name}
         started = time.perf_counter()
-        deadline = self._deadline(name, now - found.at)
+        deadline = self._deadline(name, now - found.at, job.ends_at - now if job.ends_at is not None else math.inf)
         if job.tools is None or name not in job.tool_names:
             record["outcome"], text = "not_enabled", NOT_ENABLED
         elif deadline <= 0:

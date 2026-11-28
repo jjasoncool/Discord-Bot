@@ -4,7 +4,8 @@
   - 沒帶或帶錯 Bearer 金鑰回 401；Host 不在名單上的擋掉；工具清單照交進來的宣告
   - 認人：照工具名與參數認是哪件工作，只執行那件自己的那組工具；對不上回一句、通知群主；兩件送一樣的呼叫回一句請它
     換寫法，兩件都記一筆、什麼都不拿掉；這件沒開的工具、已經沒時間的不跑
-  - 時間：每次最多跑 bot 的上限，而且要在 Hermes 那邊的逾時（從轉送端點記下那筆算起）扣掉回程之前回去
+  - 時間：每次最多跑 bot 的上限，而且要在 Hermes 那邊的逾時（從轉送端點記下那筆算起）扣掉回程之前回去，也不跑過
+    那件工作被叫停的時刻
   - 回給 Hermes 的都是一般文字（不標錯誤）：認不到、分不出、沒開、沒時間、逾時、工具出錯都一樣
   - 乾爹串的工作（`log_queries=False`）log 不記參數的值；對不上時也只記參數的鍵
   - 每次呼叫記進那件工作的 `tool_calls`
@@ -136,6 +137,22 @@ class CallTests(HermesToolsBase):
         self.assertEqual(ht.NO_TIME, await self.tools.call("chat_search", {"query": "卡池"}), "沒時間就不跑")
         self.assertEqual([], job.tools.ran)
         self.assertEqual(["no_time"], [c["outcome"] for c in job.tool_calls])
+
+    async def test_a_tool_never_runs_past_the_time_its_job_is_stopped(self):
+        """那件工作被叫停之後結果沒人收（讀圖還佔著顯示卡）：跑的時間不超過那件還剩的。"""
+        self.assertAlmostEqual(0.3, self.tools._deadline("read_images", 0.0, 0.3))
+        ended = self.job("chat-a")
+        ended.ends_at = self.now[0]
+        self.ticket(ended, "read_images", {"id": "ptt:1"})
+        self.assertEqual(ht.NO_TIME, await self.tools.call("read_images", {"id": "ptt:1"}))
+        self.assertEqual([], ended.tools.ran)
+        slow = self.job("chat-b", runner=_Runner(delay=5.0))
+        slow.ends_at = self.now[0] + 0.2
+        self.ticket(slow, "read_images", {"id": "ptt:2"})
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        self.assertEqual(ht.TIMED_OUT, await self.tools.call("read_images", {"id": "ptt:2"}))
+        self.assertLess(loop.time() - began, 0.8, "照那件還剩的 0.2 秒停，不等 bot 的上限 1 秒")
 
     async def test_slow_and_failing_tools_answer_softly(self):
         slow = self.job("chat-a", runner=_Runner(delay=5.0))

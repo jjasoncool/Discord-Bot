@@ -108,7 +108,8 @@ class HermesSettings(BaseSettings):
     #: Hermes 設定裡各個 bot 工具的逾時（秒；config.yaml 的 mcp_servers 那兩個條目的 timeout 要設成一樣）。Hermes
     #: 排隊等同一個條目的鎖也算在裡面；到了就當這次失敗、記成那個條目的一次錯
     tools_hermes_timeouts: dict[str, float] = {"chat_search": 90.0, "read_images": 300.0}
-    #: bot 這邊每次最多跑幾秒：比 Hermes 的逾時短，跑不完回一句請模型就手上的資料回答，Hermes 不會記成錯
+    #: bot 這邊每次最多跑幾秒：比 Hermes 的逾時短，跑不完回一句請模型就手上的資料回答，Hermes 不會記成錯。另外也不跑過
+    #: 那件工作被叫停的時刻（`RelayJob.ends_at`，對話是 `chat_max_seconds`）
     tools_call_caps: dict[str, float] = {"chat_search": 60.0, "read_images": 240.0}
     #: 算還剩多少時間時多留的秒數（結果送回 Hermes 的路上）
     tools_reply_margin_seconds: float = 10.0
