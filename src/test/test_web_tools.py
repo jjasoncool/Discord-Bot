@@ -14,7 +14,8 @@
   - 直接答案（匯率、天氣、維基摘要）排在網頁結果前面；只有直接答案時就算 SearXNG 回報錯誤也照給
   - 任何失敗（參數錯、空查詢、不認得的工具、SearXNG 出錯、意外例外）都回 `{"error": ...}`，不往外丟
   - 給了備援（Claude 網搜）：SearXNG 壞了（查不到不算）才改用備援、用同一個查詢字，結果照網搜的格式給；備援回 None
-    照原本的錯誤；備援回錯誤（今天的次數用完）把那句交給模型；經過記在 calls
+    照原本的錯誤；備援回錯誤（今天的次數用完）把那句交給模型；經過記在 calls。Claude 給的網頁與回答附的來源
+    同一頁只留一筆（換個寫法的網址也算，和 SearXNG 那路一樣用 `url_key`）
   - 給了查詢字檢查（/askai 的 screen）：送出去的查詢字（整理過的那個）檢查出原因時記進 calls 的 name_check；
     設定 record 照查，block 回錯誤、不查；沒給檢查（插話自己在外層檢查）就不檢查
 
@@ -99,6 +100,10 @@ class WebSearchToolsTests(unittest.TestCase):
                    {"fallback_source": "claude", "fallback_urls": ["u2", "u3", "u4", "u5", "u6"]},
                    "不是紀錄"]
         self.assertEqual(["u1", "u2", "u3", "u4", "u5"], fallback_sources(records), "照順序去重、最多 5 個")
+        spelled = [{"fallback_source": "claude", "fallback_urls": ["https://www.a.example/x/", "https://b.example/y"]},
+                   {"fallback_source": "claude", "fallback_urls": ["https://a.example/x?utm_source=z"]}]
+        self.assertEqual(["https://www.a.example/x/", "https://b.example/y"], fallback_sources(spelled),
+                         "同一頁換個寫法也算重複，留第一次的寫法")
         self.assertEqual([], fallback_sources(None))
         self.assertEqual("來源：<https://a.example> <https://b.example>",
                          source_note(["https://a.example", "https://b.example"]), "角括號讓 Discord 不展開預覽")
@@ -341,6 +346,7 @@ class ClaudeWebOutcomeTests(unittest.TestCase):
              "content": [{"type": "web_search_result", "title": "標題", "url": "https://n.example/1", "page_age": "2026-11-25",
                           "encrypted_content": "x"},
                          {"type": "web_search_result", "title": "重複", "url": "https://n.example/1"},
+                         {"type": "web_search_result", "title": "換個寫法", "url": "https://www.n.example/1/?utm_source=x"},
                          {"type": "something_new", "url": "https://not.example"}]},
             {"type": "web_search_tool_result", "tool_use_id": "s2",
              "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}},
