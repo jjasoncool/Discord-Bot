@@ -32,7 +32,7 @@
     （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
     手寫的詞不動；用量帳認得這件和它叫的網搜備援是夜間工作（早上那件也是）；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分（扣掉交辦研究答應出去還沒花的）、不到門檻就停並私訊；一批沒答好不標
-    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算）、備份
+    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、這期總額滿或 Hermes 沒回應整輪停、今天夜間的錢在途中用完跟開頭就不夠一樣（做完、留到下一晚、不算失敗）；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算）、備份
     最近成功過（備份好了、開關不是 on 就解除備份那則警告）；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
     不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
@@ -1311,9 +1311,9 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             self.rows["101"]["content"] += f" {c.term_key}"
         store = _NightStore(candidates=many)
         self.spendable = [5.0]
-        runner = _Runner(_result("", status="failed", failure=("claude_quota", "nightly")), _result(_answer()))
+        runner = _Runner(_result("", status="failed", failure=("claude_quota", "pool")), _result(_answer()))
         outcome, _ = await self.run_evening(store, runner)
-        self.assertEqual(1, len(runner.specs), "額度滿了整輪停")
+        self.assertEqual(1, len(runner.specs), "這期總額滿了整輪停")
         self.assertEqual([], store.marked)
         self.assertEqual(("failed", "quota"), (outcome.status, outcome.failure))
         self.assertIn(("knowledge", "evening"), [a[:2] for a in self.alerts])
@@ -1328,6 +1328,21 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("money", outcome.failure)
         self.promised = 0.0
         self.assertEqual(1.6, await ak._spendable(), "沒有研究在排時照用量帳的今天夜間能花的")
+
+    async def test_todays_nightly_money_running_out_mid_batch_leaves_the_rest_for_the_next_night(self):
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(10)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        store = _NightStore(candidates=many)
+        self.spendable = [5.0]
+        runner = _Runner(_result("", status="failed", failure=("claude_quota", "nightly")), _result(_answer()))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual(1, len(runner.specs), "今天的錢用完就不送下一批")
+        self.assertEqual([], store.marked, "沒核對到的不標查過")
+        self.assertEqual(("done", "money", 10), (outcome.status, outcome.failure, outcome.left_over),
+                         "跟開頭就不夠一樣：做完、錢不夠、詞全部留到下一晚")
+        self.assertIn(("knowledge", "budget"), [a[:2] for a in self.alerts])
+        self.assertNotIn(("knowledge", "evening"), [a[:2] for a in self.alerts], "不當成這一輪失敗")
 
     async def test_a_completed_job_with_a_relay_failure_is_still_checked_but_counts_as_failed(self):
         store = _NightStore(candidates=[_candidate(samples=self.samples)])
@@ -1361,7 +1376,9 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("hermes_down", ak.failure_kind(_result(status="lost")))
         self.assertEqual("claude_down", ak.failure_kind(_result("x", failure=("claude_unavailable", "connection"))))
         self.assertEqual("quota", ak.failure_kind(_result("x", failure=("claude_unavailable", "org_limit"))))
-        self.assertEqual("quota", ak.failure_kind(_result("x", failure=("claude_quota", "nightly"))))
+        self.assertEqual("quota", ak.failure_kind(_result("x", failure=("claude_quota", "pool"))))
+        self.assertEqual("money", ak.failure_kind(_result("x", failure=("claude_quota", "nightly"))),
+                         "用量帳的 nightly 是今天夜間能花的：跟自己算到錢不夠同一件事")
         self.assertEqual("empty", ak.failure_kind(_result("  ")))
         self.assertIsNone(ak.failure_kind(_result("{}")))
         self.assertTrue({"claude_down", "hermes_down", "quota", "money"} == ak.LOCAL_TRIGGERS)
@@ -1526,6 +1543,14 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
         runner = _Runner(self.answer())
         await self.run_morning(store, runner)
         self.assertIn('<event ref="e1" date="2026-11-25">昨天記下的事', runner.specs[0].input)
+
+    async def test_money_running_out_mid_morning_is_done_and_tells_the_owner(self):
+        store = _NightStore()
+        runner = _Runner(_result("", status="failed", failure=("claude_quota", "nightly")))
+        outcome = await self.run_morning(store, runner)
+        self.assertEqual(("done", "money"), (outcome.status, outcome.failure), "跟開頭就不夠一樣：做完、錢不夠")
+        self.assertIn(("knowledge", "budget"), [a[:2] for a in self.alerts], "私訊一次，面板標黃")
+        self.assertNotIn(("knowledge", "morning"), [a[:2] for a in self.alerts], "不當成這一輪失敗")
 
     async def test_no_sources_means_no_hermes_job(self):
         store = _NightStore()

@@ -1600,7 +1600,9 @@ def failure_kind(result) -> Optional[str]:
     if result.failure:
         kind, detail = result.failure
         if kind == "claude_quota":
-            return "quota"
+            # 用量帳的 nightly＝今天夜間工作能花的（每天照帳重算），跟這裡自己算到「錢不夠」是同一件事：留到下一晚、
+            # 不算失敗。user、pool（這期總額）才是額度滿
+            return "money" if detail == "nightly" else "quota"
         if kind == "claude_ledger":
             return "ledger"
         if detail in ("connection", "server", "overloaded", "rate_limit"):
@@ -2047,6 +2049,12 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                                   "readable": parsed.readable})
         await asyncio.to_thread(store.progress_run, outcome.run_id, usd=round(outcome.usd, 6), model=quality.model,
                                 candidates=len(entries), **totals)
+        if kind == "money":
+            # 轉送端點照今天夜間能花的擋下：跟上面自己算到錢不夠同一件事，這批沒核對到的跟後面的一起留到下一晚
+            outcome.left_over, outcome.failure = len(remaining) - len(verdicts), "money"
+            outcome.note = f"今天夜間的錢在第 {batch_no} 批用完了，{outcome.left_over} 個詞留到下一晚"
+            _budget_alert(outcome)
+            break
         if kind is not None:
             failures.append(kind)
             if kind in _FATAL:
@@ -2335,8 +2343,14 @@ async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers
         detail["batch"] = {"job": job_id, "status": result.status, "answered": result.answered, "failure": kind,
                            "usd": round(spent, 4), "events": len(parsed.items), "dropped": parsed.dropped,
                            "readable": parsed.readable}
-        outcome.status, outcome.failure = ("failed", kind) if kind else ("done", None)
-        outcome.note = f"{len(items)} 則新聞整理成 {len(detail['events'])} 件事" + (f"（{kind}）" if kind else "")
+        if kind == "money":
+            # 錢在途中用完（用量帳照今天夜間能花的擋下）跟開頭就不夠一樣：記做完、整理到的照收、私訊一次（面板標黃）
+            outcome.status, outcome.failure = "done", "money"
+            outcome.note = f"今天夜間的錢在整理途中用完了：{len(items)} 則新聞只整理成 {len(detail['events'])} 件事"
+            _budget_alert(outcome)
+        else:
+            outcome.status, outcome.failure = ("failed", kind) if kind else ("done", None)
+            outcome.note = f"{len(items)} 則新聞整理成 {len(detail['events'])} 件事" + (f"（{kind}）" if kind else "")
         tokens = {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens} if usage else {}
         logger.info("夜間資料庫：早上那輪 run=%s 模式=%s 新聞 %d、事件 %d、寫入 %d、$%.4f", run_id, mode, len(items),
                     len(detail["events"]), written, spent)
