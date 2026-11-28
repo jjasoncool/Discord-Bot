@@ -23,15 +23,21 @@
     才收，每則佐證一列；開關關著、清單沒設不收
   - 夜間交回來的 JSON：整段拿出來（圍欄、前後夾說明都照收）再一項一項驗，壞的那一項丟掉、其他照收；代號不在這一批、
     類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
+  - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上；
+    網頁佐證要抓得到（照標頭或網頁寫的編碼解碼）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
+    連結照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
+    名字、照抄群友訊息、別名撞到別的詞
+  - 升級規則：公開名詞要兩個不同網站的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
 
 執行：
     cd src && python -m unittest test.test_ambient_knowledge -v
 """
 import asyncio
+import json
 import os
 import sys
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -706,7 +712,7 @@ class NightJsonTests(unittest.TestCase):
                                       {"d1", "x1", "v1"})
         self.assertEqual(["d1"], [item.ref for item in parsed.items])
         bad_ref = dict(self.ITEM, message_evidence=[{"ref": "q1", "quote": "x"}])
-        self.assertEqual([], ak.parse_night_items(__import__("json").dumps({"items": [bad_ref]}), {"c1"}).items,
+        self.assertEqual([], ak.parse_night_items(json.dumps({"items": [bad_ref]}), {"c1"}).items,
                          "訊息佐證只能指 m 代號")
 
     def test_morning_events_need_sources_from_this_pack(self):
@@ -736,6 +742,141 @@ class NightJsonTests(unittest.TestCase):
             missing = [name for name in fields if f'"{name}"' not in text]
             self.assertEqual([], missing, f"{path.name} 沒寫到這些欄位")
         self.assertEqual(set(ak._CATEGORY_LABELS), set(ak.Category.__args__), "類別跟中文對照同一組")
+
+
+
+def _night_item(**fields):
+    base = {"ref": "c1", "decision": "write", "kind": "public", "category": "meme", "meaning": "原意"}
+    return ak.NightItem.model_validate({**base, **fields})
+
+
+class VerifyTests(unittest.TestCase):
+    def setUp(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+        self.settings = KnowledgeJobSettings()
+        self.own = {"m1": ak.PackMessage("m1", 101, 7, 1, TODAY, "何意味啦這個太好笑", frozenset()),
+                    "m2": ak.PackMessage("m2", 102, 8, 1, TODAY, "x", frozenset())}
+        self.rows = {"101": {"guild_id": "1", "content": "何意味啦 <@123> 這個太好笑", "is_deleted": False},
+                     "102": {"guild_id": "1", "content": "何意味", "is_deleted": False}}
+
+    def check(self, evidence, rows=None, guild=1):
+        item = _night_item(kind="group", message_evidence=evidence)
+        return ak.check_messages(item, needles=["何意味"], own=self.own, rows=self.rows if rows is None else rows,
+                                 main_guild_id=guild, min_chars=8)
+
+    def test_message_evidence(self):
+        (ok,) = self.check([{"ref": "m1", "quote": "何意味啦這個太好笑"}])
+        self.assertTrue(ok.ok, ok.note)
+        self.assertEqual((101, 7), (ok.message_id, ok.author_id))
+        (short,) = self.check([{"ref": "m2", "quote": "何意味"}])
+        self.assertTrue(short.ok, "訊息本來就比下限短：整則照抄也算")
+        cases = {
+            "代號不是這個詞的訊息": self.check([{"ref": "m9", "quote": "何意味啦這個太好笑"}]),
+            "訊息不在了或被刪了": self.check([{"ref": "m1", "quote": "何意味啦這個太好笑"}],
+                                    rows={"101": dict(self.rows["101"], is_deleted=True)}),
+            "不是主伺服器的訊息": self.check([{"ref": "m1", "quote": "何意味啦這個太好笑"}], guild=2),
+            "訊息裡沒有這個詞": self.check([{"ref": "m1", "quote": "這個太好笑了啦啦啦"}],
+                                   rows={"101": {"guild_id": "1", "content": "這個太好笑了啦啦啦"}}),
+            "引文對不上訊息原文": self.check([{"ref": "m1", "quote": "何意味是新的梗喔喔喔"}]),
+        }
+        for note, (result,) in cases.items():
+            self.assertFalse(result.ok, note)
+            self.assertEqual(note, result.note)
+
+    def test_pages_are_decoded_by_their_charset_and_must_have_text(self):
+        html = '<html><head><meta charset="big5"></head><body><p>何意味是網路用語，</p><p>意思是「什麼意思」。</p>' \
+               + "<p>補充說明。" * 10 + "</p></body></html>"
+        page = ak.page_from_bytes(html.encode("big5"), "text/html", "https://a.example/x")
+        self.assertIn("何意味是網路用語", page.text)
+        self.assertEqual("", page.note)
+        self.assertIn("沒有內文", ak.page_from_bytes(b"<html><script>x()</script></html>", "text/html", "u").note)
+        self.assertIn("不是網頁", ak.page_from_bytes(b"%PDF", "application/pdf", "u").note)
+
+    def test_fetch_failures_become_notes(self):
+        from utils import safe_fetch
+
+        async def run(got):
+            with mock.patch.object(safe_fetch, "fetch", mock.AsyncMock(return_value=got)) as fetch:
+                page = await ak.fetch_page(object(), "https://a.example", max_bytes=10, timeout=1)
+            return page, fetch.await_args.kwargs
+
+        page, kwargs = asyncio.run(run(safe_fetch.Fetched(None, "內部位址", "refused")))
+        self.assertEqual("", page.text)
+        self.assertIn("refused", page.note)
+        self.assertTrue(kwargs["truncate"], "只讀開頭那一段")
+        self.assertTrue(kwargs["headers"]["Accept"].startswith("text/html"))
+        page, _ = asyncio.run(run(safe_fetch.Fetched(None, "太大", "too_big")))
+        self.assertIn("too_big", page.note)
+
+    def test_web_evidence(self):
+        text = ak._squash("何意味是網路用語，意思是「什麼意思」，最早出自某部動畫的台詞，後來變成迷因。")
+        pages = {"https://a.example/1": ak.Page(text, "", "https://a.example/1"),
+                 "https://b.example/2": ak.Page("", "抓不到（gone：HTTP 404）", "https://b.example/2"),
+                 "https://www.c.example/3": ak.Page(ak._squash("跟這個詞無關的頁面內容"), "", "https://www.c.example/3")}
+
+        def check(url, quote, members=()):
+            item = _night_item(web_evidence=[{"url": url, "quote": quote}])
+            (result,) = ak.check_web(item, needles=["何意味"], pages=pages, member_urls=set(members), min_chars=8)
+            return result
+
+        self.assertTrue(check("https://a.example/1", "何意味是網路用語…最早出自某部動畫的台詞").ok, "被截斷的引文分段比對")
+        self.assertFalse(check("https://a.example/1", "何意味是網路用語…這段頁面裡根本沒有").ok)
+        self.assertFalse(check("https://a.example/1", "網路用語").ok, "太短的引文不算證據")
+        self.assertEqual("抓不到（gone：HTTP 404）", check("https://b.example/2", "何意味是網路用語").note)
+        self.assertEqual("頁面裡沒有這個詞", check("https://www.c.example/3", "跟這個詞無關的頁面").note)
+        self.assertEqual("c.example", check("https://www.c.example/3", "x").site)
+        mine = check("https://a.example/1", "何意味是網路用語，意思是", members=[ak.normalize_url("https://A.example/1/")])
+        self.assertTrue(mine.ok and mine.member_link, "群友自己貼的照樣核對、標出來")
+
+    def test_time_mismatch_edges(self):
+        old, recent = TODAY.replace(year=TODAY.year - 3), TODAY.replace(month=1)
+        kw = dict(fresh_days=7, stale_days=730)
+        self.assertTrue(ak.time_mismatch(TODAY, TODAY, [old], **kw))
+        self.assertFalse(ak.time_mismatch(TODAY, TODAY, [old, recent], **kw), "有一個近的就不擋")
+        self.assertFalse(ak.time_mismatch(date(2026, 10, 1), TODAY, [old], **kw), "群裡講很久了：不擋")
+        self.assertFalse(ak.time_mismatch(TODAY, TODAY, [None], **kw), "沒有日期的不算")
+        self.assertTrue(ak.time_mismatch(TODAY - timedelta(days=7), TODAY, [TODAY - timedelta(days=731)], **kw),
+                        "剛好 7 天、剛好過 730 天")
+        self.assertFalse(ak.time_mismatch(TODAY, TODAY, [TODAY - timedelta(days=730)], **kw))
+
+    def test_content_checks(self):
+        parts = ["糯糯"]
+
+        def problems(**fields):
+            return ak.content_problems(_night_item(**fields), settings=self.settings, member_parts=parts,
+                                       package_texts=["今天又是何意味的一天大家都在說這個梗真的很好笑耶"])
+
+        self.assertEqual([], problems(meaning="網路用語，意思是什麼意思。"))
+        self.assertTrue(any("網址" in p for p in problems(meaning="看 https://a.example")))
+        self.assertTrue(any("網址" in p for p in problems(meaning="問 <@123> 就知道")))
+        self.assertTrue(any("網址" in p for p in problems(meaning="寫成 `code`")))
+        self.assertTrue(any("名字" in p for p in problems(meaning="糯糯常說的話")))
+        self.assertTrue(any("照抄" in p for p in problems(group_usage="群裡常說今天又是何意味的一天大家都在說這個梗真的很好笑")))
+        self.assertTrue(any("超過" in p for p in problems(meaning="字" * (self.settings.meaning_max_chars + 1))))
+        self.assertTrue(any("沒有解釋" in p for p in problems(meaning="")))
+        clash = ak.content_problems(_night_item(aliases=["老黃"]), settings=self.settings, member_parts=parts,
+                                    package_texts=[], colliding=["老黃"])
+        self.assertTrue(any("撞到別的詞" in p for p in clash))
+
+    def test_promotion_rules(self):
+        web = lambda site, ok=True, member=False: ak.Check(ok, url=f"https://{site}/x", site=site, member_link=member)
+        msg = lambda author, ok=True: ak.Check(ok, message_id=1, author_id=author)
+
+        def judge(kind, webs=(), msgs=(), problems=(), mismatch=False):
+            return ak.promotable(kind, list(webs), list(msgs), problems=problems, mismatch=mismatch,
+                                 settings=self.settings)[0]
+
+        self.assertTrue(judge("public", [web("a.example"), web("b.example")]))
+        self.assertFalse(judge("public", [web("a.example"), web("a.example")]), "同一個網站兩頁只算一個")
+        self.assertFalse(judge("public", [web("a.example"), web("b.example", member=True)]), "群友自己貼的不算")
+        self.assertFalse(judge("public", [web("a.example"), web("b.example", ok=False)]))
+        self.assertTrue(judge("group", msgs=[msg(1), msg(2)]))
+        self.assertFalse(judge("group", msgs=[msg(1), msg(1)]), "同一個人講兩次不夠")
+        self.assertFalse(judge("group", msgs=[msg(1), msg(2, ok=False)]))
+        self.assertFalse(judge("both", [web("a.example"), web("b.example")], [msg(1)]), "兩者都有的兩樣都要")
+        self.assertTrue(judge("both", [web("a.example"), web("b.example")], [msg(1), msg(2)]))
+        self.assertFalse(judge("public", [web("a.example"), web("b.example")], mismatch=True))
+        self.assertFalse(judge("public", [web("a.example"), web("b.example")], problems=["解釋有群友的名字"]))
 
 
 if __name__ == "__main__":

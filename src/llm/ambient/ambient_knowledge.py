@@ -64,9 +64,10 @@ import asyncio
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Iterable, Literal, NamedTuple, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -75,7 +76,7 @@ from llm.persona.member_names import (
 )
 from llm.prompt.answer_line import json_value
 from llm.retrievers.web.tools import ANSWER_KINDS, WEB_SEARCH_TOOL
-from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError, Published, Sighting
+from llm.storage.knowledge_store import Evidence, KnowledgeStore, KnowledgeStoreError, Published, Sighting
 from sys_settings import switches
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.time_settings import APP_TZ
@@ -835,3 +836,278 @@ def parse_morning_events(text: str, sources: Iterable[str], events: Iterable[str
         return set(item.sources) <= source_refs and (item.same_as is None or item.same_as in event_refs)
 
     return _parse_list(text, "events", MorningEvent, keep)
+
+
+# ══════════════ 程式驗證：訊息佐證、網頁佐證、時間錨點、寫進去的字、升級規則 ══════════════
+
+#: 寫進資料庫的字不能有：網址、markdown 連結、程式碼格式、Discord 的提及（白天會原樣帶進琇紫的提示詞）
+_UNSAFE_TEXT = re.compile(r"https?://|www\.|\]\(|`|<[@#][!&]?\d*>|@everyone|@here", re.IGNORECASE)
+#: 群友訊息裡的網址（自己貼的連結不算佐證）
+_URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'）)\]】]+", re.IGNORECASE)
+#: 引文裡的省略號：照它切段，每段各自要在原文裡
+_ELLIPSIS = re.compile(r"…+|\.{3,}|⋯+")
+_QUOTE_MARKS = "「」『』“”\"'《》〈〉"
+_WHITESPACE = re.compile(r"\s+")
+_META_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?([\w-]+)""", re.IGNORECASE)
+
+
+def _squash(text: str) -> str:
+    """比對用的樣子：全形轉半形、簡轉繁（跟搜尋索引同一份正規化，兩邊都轉才公平）、去掉所有空白、小寫。網頁轉成文字時
+    一段會斷成好幾行，引文照抄時多半沒有那些換行。"""
+    from services.search.text import normalize
+    return _WHITESPACE.sub("", normalize(text or "")).lower()
+
+
+def quote_found(quote: str, page: str, min_chars: int) -> bool:
+    """引文照「…」切段，夠長（`min_chars` 字以上）的每一段都要在 `page`（已經 `_squash` 過）裡，而且至少要有一段夠長。"""
+    segments = [seg.strip(_QUOTE_MARKS) for seg in _ELLIPSIS.split(_squash(quote))]
+    long = [seg for seg in segments if len(seg) >= max(1, min_chars)]
+    return bool(long) and all(seg in page for seg in long)
+
+
+def _has_needle(text: str, needles: Iterable[str]) -> bool:
+    """這段字裡有這個詞（或它的別的寫法）：不分大小寫；英數的要前後是字界（跟收候選、白天比對同一個判斷）。"""
+    lowered = (text or "").lower()
+    return any(n and _found(lowered, n.lower(), strict=n.isascii()) for n in needles)
+
+
+def normalize_url(url: str) -> str:
+    """比對網址用：小寫的主機、去掉 www.、去掉 #後面與結尾的斜線（群友貼的、Hermes 查到的才對得上）。"""
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return (url or "").strip()
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme.lower()}://{host}{path}" + (f"?{parts.query}" if parts.query else "")
+
+
+def site_of(url: str) -> str:
+    """哪個網站（主機名稱去掉 www.、m.）：「要兩個不同網站」照這個數。"""
+    try:
+        host = (urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+    for prefix in ("www.", "m."):
+        host = host.removeprefix(prefix)
+    return host
+
+
+def message_urls(text: str) -> set[str]:
+    return {normalize_url(m.group(0).rstrip(".,;:!?")) for m in _URL_IN_TEXT.finditer(text or "")}
+
+
+@dataclass
+class Check:
+    """一則佐證的核對結果：網頁（`url`）或群友訊息（`message_id`）；`ok` 是有沒有通過，`note` 是沒過的原因。
+    群友自己貼的連結（`member_link`）照樣核對，但升級時不算。"""
+    ok: bool
+    note: str = ""
+    quote: str = ""
+    url: Optional[str] = None
+    site: str = ""
+    page_date: Optional[date] = None
+    member_link: bool = False
+    message_id: Optional[int] = None
+    author_id: Optional[int] = None
+
+    def evidence(self, sense_id: int = 0) -> Evidence:
+        return Evidence(sense_id=sense_id, quote=self.quote[:500], url=self.url, message_id=self.message_id,
+                        page_date=self.page_date, verified=self.ok, verify_note=self.note)
+
+    def summary(self) -> dict[str, Any]:
+        """執行紀錄裡記的（不記引文）。"""
+        where = {"url": self.url, "site": self.site} if self.url else {"message": True}
+        return {**where, "ok": self.ok, "note": self.note, **({"member_link": True} if self.member_link else {})}
+
+
+@dataclass
+class PackMessage:
+    """工作包裡的一則群友訊息：代號、原始訊息表的編號、誰、哪天、拿掉雜訊後的全文（送出去的是截短的）、裡面的網址。"""
+    ref: str
+    message_id: int
+    author_id: Optional[int]
+    guild_id: Optional[int]
+    seen_on: date
+    text: str
+    urls: frozenset = frozenset()
+
+
+def check_messages(item: NightItem, *, needles: Iterable[str], own: dict[str, PackMessage], rows: dict[str, dict],
+                   main_guild_id: Optional[int], min_chars: int) -> list[Check]:
+    """訊息佐證：代號要是這個詞在這一批給過的；那一則現在還在原始訊息表（`rows` 是送完之後重讀的）、沒被刪、在主伺服器、
+    內文有這個詞；引文要在內文裡（訊息本來就比引文的下限短時，整則照抄也算）。"""
+    needles = [n for n in needles if n]
+    checks = []
+    for ev in item.message_evidence:
+        msg = own.get(ev.ref)
+        if msg is None:
+            checks.append(Check(False, "代號不是這個詞的訊息", quote=ev.quote))
+            continue
+        row = rows.get(str(msg.message_id))
+        base = dict(quote=ev.quote, message_id=msg.message_id, author_id=msg.author_id)
+        if not row or row.get("is_deleted"):
+            checks.append(Check(False, "訊息不在了或被刪了", **base))
+            continue
+        if main_guild_id is None or str(row.get("guild_id")) != str(main_guild_id):
+            checks.append(Check(False, "不是主伺服器的訊息", **base))
+            continue
+        text = _NOISE.sub(" ", str(row.get("content") or ""))
+        if not _has_needle(text, needles):
+            checks.append(Check(False, "訊息裡沒有這個詞", **base))
+            continue
+        squashed = _squash(text)
+        if not quote_found(ev.quote, squashed, min(min_chars, len(squashed))):
+            checks.append(Check(False, "引文對不上訊息原文", **base))
+            continue
+        checks.append(Check(True, **base))
+    return checks
+
+
+class Page(NamedTuple):
+    """抓回來的一頁：比對用的全文（`_squash` 過）；抓不到或不能用時 `text` 是空的、`note` 寫原因。"""
+    text: str
+    note: str = ""
+    final_url: str = ""
+
+
+def _decode(data: bytes, content_type: str) -> str:
+    """照標頭或網頁開頭寫的編碼解碼（Big5 的論壇、GBK 的網頁）；寫錯或沒寫就當 UTF-8，壞字換掉。"""
+    found = re.search(r"charset=([\w-]+)", content_type or "", re.IGNORECASE)
+    charset = found.group(1) if found else None
+    if charset is None:
+        meta = _META_CHARSET.search(data[:4096])
+        charset = meta.group(1).decode("ascii", "ignore") if meta else None
+    for encoding in (charset, "utf-8"):
+        if not encoding:
+            continue
+        try:
+            return data.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+#: 網頁轉成文字後少於這麼多字就當成沒有內文（多半要跑程式才看得到）
+_MIN_PAGE_CHARS = 40
+
+
+def page_from_bytes(data: bytes, content_type: str, final_url: str) -> Page:
+    """抓回來的位元組 → 比對用的全文。不是網頁或純文字的（圖、PDF）、轉完沒有內文的都不能用。同步、吃 CPU，呼叫端丟執行緒。"""
+    from services.search.text import html_to_text
+
+    kind = (content_type or "").split(";")[0].strip().lower()
+    if kind and not (kind.startswith("text/") or "html" in kind or "xml" in kind):
+        return Page("", f"不是網頁（{kind}）", final_url)
+    raw = _decode(data, content_type)
+    text = _squash(html_to_text(raw) if "<" in raw else raw)
+    if len(text) < _MIN_PAGE_CHARS:
+        return Page("", "頁面沒有內文（可能要跑程式才看得到）", final_url)
+    return Page(text, "", final_url)
+
+
+async def fetch_page(session, url: str, *, max_bytes: int, timeout: float) -> Page:
+    """抓一頁網頁佐證：外人寫的網址，走 `safe_fetch`（只連公開網路、每一跳都檢查、邊讀邊算大小），只讀前 `max_bytes`。"""
+    from utils.safe_fetch import PAGE_ACCEPT, browser_headers, fetch
+
+    got = await fetch(session, url, max_bytes=max_bytes, timeout=timeout, truncate=True,
+                      headers=browser_headers(accept=PAGE_ACCEPT))
+    if got.data is None:
+        return Page("", f"抓不到（{got.kind}：{got.reason}）", got.final_url or url)
+    return await asyncio.to_thread(page_from_bytes, got.data, got.content_type, got.final_url or url)
+
+
+def check_web(item: NightItem, *, needles: Iterable[str], pages: dict[str, Page], member_urls: set[str],
+              min_chars: int) -> list[Check]:
+    """網頁佐證：那一頁（`pages`，照網址先抓好）抓得到、有內文、有這個詞，引文夠長的每一段都在頁面裡。群友自己在工作包的
+    訊息裡貼過的連結照樣核對，但標成 `member_link`：升級時不算（不然先貼一個連結再問「X 是什麼」就能自己造佐證）。"""
+    needles = [n for n in needles if n]
+    checks = []
+    for ev in item.web_evidence:
+        page = pages.get(ev.url) or Page("", "沒抓")
+        base = dict(quote=ev.quote, url=ev.url, site=site_of(page.final_url or ev.url), page_date=ev.page_date,
+                    member_link=normalize_url(ev.url) in member_urls
+                    or (bool(page.final_url) and normalize_url(page.final_url) in member_urls))
+        if not page.text:
+            checks.append(Check(False, page.note or "抓不到", **base))
+        elif not any(_squash(n) in page.text for n in needles):     # 頁面已經去掉空白，不看字界
+            checks.append(Check(False, "頁面裡沒有這個詞", **base))
+        elif not quote_found(ev.quote, page.text, min_chars):
+            checks.append(Check(False, "引文對不上頁面", **base))
+        else:
+            checks.append(Check(True, **base))
+    return checks
+
+
+def time_mismatch(first_seen: Optional[date], today: date, page_dates: Iterable[Optional[date]], *, fresh_days: int,
+                  stale_days: int) -> bool:
+    """時間對不上：群裡這幾天才開始講，而有日期的網頁佐證全都是很久以前的（多半是撞名的舊東西，不是群裡講的那個）。
+    沒有日期的佐證不算；一個有日期的都沒有就不擋。"""
+    dated = [d for d in page_dates if d is not None]
+    if first_seen is None or not dated or (today - first_seen).days > fresh_days:
+        return False
+    return all((today - d).days > stale_days for d in dated)
+
+
+def text_problems(label: str, text: str, *, limit: int, member_parts: list[str]) -> list[str]:
+    """一段要寫進資料庫、白天會帶給琇紫的字：字數、網址與提及與格式符號、群友的名字。"""
+    problems = []
+    if len(text or "") > limit:
+        problems.append(f"{label}超過 {limit} 字")
+    if _UNSAFE_TEXT.search(text or ""):
+        problems.append(f"{label}有網址、提及或格式符號")
+    if text and _names_member(text, member_parts):
+        problems.append(f"{label}有群友的名字")
+    return problems
+
+
+def copies_messages(text: str, sources: Iterable[str], run: int) -> bool:
+    """這段字跟工作包裡哪一則群友訊息有連續 `run` 個字一樣（照抄原文）。"""
+    squashed = _squash(text)
+    if len(squashed) < run:
+        return False
+    pool = [_squash(src) for src in sources if src]
+    return any(squashed[i:i + run] in src for i in range(len(squashed) - run + 1) for src in pool)
+
+
+def content_problems(item: NightItem, *, settings, member_parts: list[str], package_texts: Iterable[str],
+                     colliding: Iterable[str] = ()) -> list[str]:
+    """一項要寫的內容能不能寫進去：解釋、群裡的用法、別名各自過 `text_problems`；群裡的用法不能照抄群友的訊息；別名不能
+    撞到資料庫裡別的詞（`colliding` 是查過撞到的那幾個）；寫了要寫卻沒有解釋也不行。"""
+    s = settings
+    problems = []
+    if not (item.meaning or item.group_usage).strip():
+        problems.append("沒有解釋")
+    problems += text_problems("解釋", item.meaning, limit=s.meaning_max_chars, member_parts=member_parts)
+    problems += text_problems("群裡的用法", item.group_usage, limit=s.usage_max_chars, member_parts=member_parts)
+    if item.group_usage and copies_messages(item.group_usage, package_texts, s.copy_run_chars):
+        problems.append("群裡的用法照抄了群友的訊息")
+    if len(item.aliases) > s.max_aliases:
+        problems.append(f"別名超過 {s.max_aliases} 個")
+    for alias in item.aliases:
+        problems += text_problems(f"別名「{alias[:20]}」", alias, limit=s.alias_max_chars, member_parts=member_parts)
+    clash = sorted(set(colliding))
+    if clash:
+        problems.append("別名撞到別的詞：" + "、".join(a[:20] for a in clash[:3]))
+    return problems
+
+
+def promotable(kind: str, web: list[Check], messages: list[Check], *, problems: Iterable[str], mismatch: bool,
+               settings) -> tuple[bool, list[str]]:
+    """能不能升可信：公開名詞要有 `web_min_sites` 個不同網站的網頁通過（群友自己貼的不算），群內用語要有 `group_min_messages`
+    則通過的訊息、來自 `group_min_people` 個人，兩者都有的兩樣都要；時間對不上、內容不過都不升。回（升不升, 理由）。"""
+    s = settings
+    reasons = list(problems)
+    if mismatch:
+        reasons.append("時間對不上（群裡最近才講，佐證都是很久以前的）")
+    if kind in ("public", "both"):
+        sites = {c.site for c in web if c.ok and not c.member_link and c.site}
+        if len(sites) < s.web_min_sites:
+            reasons.append(f"通過核對的網頁只有 {len(sites)} 個網站（要 {s.web_min_sites} 個，群友自己貼的不算）")
+    if kind in ("group", "both"):
+        passed = [c for c in messages if c.ok]
+        people = {c.author_id for c in passed if c.author_id is not None}
+        if len(passed) < s.group_min_messages or len(people) < s.group_min_people:
+            reasons.append(f"通過核對的群友訊息 {len(passed)} 則、{len(people)} 個人"
+                           f"（要 {s.group_min_messages} 則、{s.group_min_people} 個人）")
+    return not reasons, reasons
