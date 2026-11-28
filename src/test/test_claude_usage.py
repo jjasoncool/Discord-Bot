@@ -12,7 +12,7 @@
     估計加已用超過就丟 QuotaExceeded，帶哪一個、還剩多少、一句話，而且不留預扣；兩個工作區的預扣與結算都在同一把鎖裡
   - 今天的額度：還能用幾天是到期前幾天減一（最後一天不算）、至少 1；替乾爹留的照最近幾天乾爹每天平均×天數×倍數，
     最少保底、最多乾爹那份減乾爹已用、不小於 0；夜間今天能花＝（總額−到今天 00:00 的已用−替乾爹留的）÷天數，
-    扣掉夜間工作今天花的、不超過這期還沒用的、不小於 0，昨天沒花完的分到後面幾天；每人上限在最後幾天放寬成乾爹這期能用的（總額扣掉
+    扣掉夜間工作今天花的、不超過這期還沒用的、不小於 0，昨天沒花完的分到後面幾天；每人上限在最後幾天放寬成乾爹這期能用的（先替夜間留後面幾天的基本份，總額扣掉
     乾爹以外到今天 00:00 已用的）÷用過的乾爹人數（不少於原本的），乾爹自己花了不會讓上限縮，一位乾爹用得到這期
     總額擋下為止、兩位各用到一半；網搜次數錢多時放寬、最多三倍、不比基本次數少；額度分配每次都重讀
   - 預扣照估計算進已用；結算照實際；撤銷後不算、也不能再結算；結算不到那一筆丟 LedgerError
@@ -323,14 +323,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(20.0, tonight.nightly_usd, "夜間自己花的 5 也算在已用裡，只扣一次")
 
     def test_the_per_sponsor_cap_relaxes_in_the_last_days(self):
-        cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=50, person_usd=10, relax_last_days=5)
+        # 這期 30 天、夜間那份 60＝每天 2；今天還能用 4 天，放寬前先替夜間留 8
+        cfg = budget(total_usd=200, sponsor_share_usd=150, nightly_share_usd=60, person_usd=10, relax_last_days=5)
         self.assertEqual(10, self.plan(books(total=50.0), budget(**{**cfg.model_dump(), "relax_last_days": 4}))[0].person_usd,
                          "還沒到最後幾天：照原本的")
         spent = dict(before_today=50.0, sponsor_before_today=20.0, sponsors=2)
-        self.assertEqual(85, self.plan(books(total=50.0, **spent), cfg)[0].person_usd,
-                         "乾爹以外花了 30，乾爹這期能用的 170 ÷ 用過的 2 人（乾爹已用的 20 也在裡面）")
-        self.assertEqual(85, self.plan(books(total=120.0, **spent), cfg)[0].person_usd, "今天白天花的不會讓上限縮")
-        self.assertEqual(150, self.plan(books(total=50.0, before_today=50.0), cfg)[0].person_usd, "還沒有人用過時當 1 人")
+        self.assertEqual(81, self.plan(books(total=50.0, **spent), cfg)[0].person_usd,
+                         "（200 − 乾爹以外的 30 − 夜間後面 4 天的 8）÷ 用過的 2 人（乾爹已用的 20 也在裡面）")
+        self.assertEqual(81, self.plan(books(total=120.0, **spent), cfg)[0].person_usd, "今天白天花的不會讓上限縮")
+        self.assertEqual(142, self.plan(books(total=50.0, before_today=50.0), cfg)[0].person_usd, "還沒有人用過時當 1 人")
         self.assertEqual(10, self.plan(books(total=195.0, before_today=195.0, sponsors=3), cfg)[0].person_usd,
                          "放寬不會比原本的少")
 
@@ -429,7 +430,8 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(1.2, self.ledger.budget_config().person_usd)
 
     def test_the_cap_relaxes_for_sponsors_who_spent_this_period(self):
-        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=2, relax_last_days=7)
+        # 夜間那份設 0：不替夜間留錢，數字好算（替夜間留的那段在 PlanTests）
+        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=0, relax_last_days=7)
         b = cu.Charge(cu.SPONSOR, "askai_premium", user_id="222")
         self.ledger.reserve(self.a, 1.0)
         self.ledger.reserve(b, 1.0)

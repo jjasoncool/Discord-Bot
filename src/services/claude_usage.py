@@ -57,7 +57,7 @@
     另外不超過這期還沒用的（含預扣）：夜間照它排工作，報得比剩下的多就會做到一半被總額擋下。
   - 每位乾爹的上限是 `person_usd`；這期最後 `relax_last_days` 天（到這期結束還有幾天，含今天）放寬成
     max(`person_usd`, 乾爹這期能用的 ÷ 這期用過的乾爹人數（至少 1）)，乾爹這期能用的＝總額 − 乾爹以外到今天 00:00
-    已用的。上限比的是這位乾爹這期全部已用，所以分的是連乾爹已用在內的全部、不是剩下的錢：剩下的錢會隨每一筆變少，
+    已用的 − 替夜間留的後面幾天（`nightly_share_usd` 平分到這期每一天 × 還能用幾天）。上限比的是這位乾爹這期全部已用，所以分的是連乾爹已用在內的全部、不是剩下的錢：剩下的錢會隨每一筆變少，
     上限就跟著縮。照今天 00:00 的帳算，一整天不變（只有當天新來的乾爹會讓人數變多）；乾爹一起用到這期總額為止。
 - 預扣時查（兩個工作區共用一把 advisory lock，乾爹與夜間同時預扣也不會兩邊都看到「還夠」）：乾爹（有給人）先查個人
   上限（`user`）；每一筆都查這期已用（含還沒結算的預扣）加這次的估計不超過總額（`pool`）；夜間工作（`is_nightly_job`）
@@ -525,6 +525,7 @@ def _plan(books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetTod
     """照帳算今天的額度（規則見模組說明）：回（今天的額度, 夜間工作今天整天能花的，還沒扣掉今天已花的）。"""
     to_end = (books.period_end.date() - now.date()).days
     days_left = max(1, to_end - 1)
+    period_days = max(1, (books.period_end.date() - books.period_start.date()).days)
     room = max(0.0, budget.sponsor_share_usd - books.sponsor_before_today)
     demand = books.sponsor_window / budget.reserve_window_days * days_left * budget.reserve_factor
     reserve = min(room, max(budget.reserve_floor_usd, demand))
@@ -533,7 +534,9 @@ def _plan(books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetTod
     if to_end <= budget.relax_last_days:
         # 拿剩下的錢分，乾爹每花一筆上限就跟著縮，錢還剩一半就擋人；前幾天放寬時多用的人隔天也會整個被擋
         others_before = books.before_today - books.sponsor_before_today
-        person = max(person, max(0.0, budget.total_usd - others_before) / max(1, books.sponsors))
+        # 先替夜間留後面幾天的基本份（夜間那份平分到這期每一天 × 還能用幾天）：乾爹放寬的第一天就用光的話，夜間後面幾天就停了
+        nightly_hold = budget.nightly_share_usd / period_days * days_left
+        person = max(person, max(0.0, budget.total_usd - others_before - nightly_hold) / max(1, books.sponsors))
     # 白天乾爹用得比替他留的多時，剩下的錢會比今天整天能花的少；預扣那條不必跟著改，這期總額已經擋著
     nightly_left = min(daily - books.nightly_jobs_today, budget.total_usd - books.total)
     today = BudgetToday(total_usd=budget.total_usd, spent_usd=round(books.total, 6), days_left=days_left,
