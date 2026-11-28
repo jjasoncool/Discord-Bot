@@ -9,7 +9,7 @@
     當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
   - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
   - 額度分配（`claude.budget`）：沒寫照預設；負的、無限大、每人上限或兩份起點比總額大、門檻不在 0～1 或沒排好整份不採用；
-    不認得的欄位不採用、記警告，其他欄位照常生效；`claude` 段多了舊版不認得的欄位照樣讀得進來
+    不認得的欄位不採用、記警告，其他欄位照常生效；`claude` 段多了舊版不認得的欄位照樣讀得進來；環境變數只放兩把金鑰
 """
 import json
 import os
@@ -26,7 +26,7 @@ if SRC_DIR not in sys.path:
 
 from sys_settings import llm_settings  # noqa: E402
 from sys_settings.llm_settings import (  # noqa: E402
-    LLM_RUNTIME_CONFIG_PATH, ClaudeBudget, LLMRuntimeConfig, is_claude_model, load_llm_runtime_config,
+    LLM_RUNTIME_CONFIG_PATH, ClaudeBudget, ClaudeSettings, LLMRuntimeConfig, is_claude_model, load_llm_runtime_config,
 )
 from utils import hot_files  # noqa: E402
 
@@ -136,6 +136,10 @@ class ClaudeBudgetTests(unittest.TestCase):
                       {"notice_ratios": [1.0, 0.8]}, {"notice_ratios": [0, 1.0]}, {"notice_ratios": [0.8, 0.8]}):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 LLMRuntimeConfig.model_validate({**GOOD, "claude": {"budget": wrong}})
+
+    def test_the_environment_only_holds_the_keys(self):
+        self.assertEqual({"sponsor_api_key", "nightly_api_key"}, set(ClaudeSettings.model_fields),
+                         "額度的數字只在熱讀的設定檔：改了不必重啟，也不會有兩份")
 
     def test_an_unknown_field_is_ignored_with_a_warning(self):
         with self.assertLogs(llm_settings.logger, "WARNING") as logs:
