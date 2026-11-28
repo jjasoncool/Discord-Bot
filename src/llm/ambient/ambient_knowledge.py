@@ -122,7 +122,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from llm.persona.member_names import (
-    exported_name_parts, member_names_from_guild, name_parts, names_member, query_names_member,
+    exported_name_parts, member_names_from_guild, name_parts, names_member, query_names_member, url_names_member,
 )
 from llm.prompt.answer_line import json_value
 from llm.retrievers.web.searxng import url_key
@@ -1749,19 +1749,37 @@ async def _first_seen(term: PackTerm, *, guild, excluded: set[int]) -> Optional[
     return min([d for d in (known, *dates) if d is not None], default=None)
 
 
-async def _fetch_pages(deps: NightDeps, urls: list[str], cache: dict[str, Page]) -> None:
-    """這一批要看的網頁，同一個網址一輪只抓一次；同時抓幾頁、一批最多幾頁有上限。"""
+async def _fetch_pages(deps: NightDeps, urls: list[str], cache: dict[str, Page], *, member_parts: list[str]) -> None:
+    """這一批要看的網頁，同一個網址一輪只抓一次；同時抓幾頁、一批最多幾頁有上限。網址是模型寫的（它看過群友的訊息）：
+    連線前跟讀網頁工具一樣查網址裡有沒有群友的名字或帳號（`url_names_member`），照 `SearchSettings.webpage_name_check`
+    記一行或不抓（不抓的那頁當成抓不到，佐證不過）。"""
+    from sys_settings.search_settings import SEARCH_SETTINGS
+
     todo = [u for u in dict.fromkeys(urls) if u not in cache][:_PAGES_PER_BATCH]
     if not todo:
         return
     gate = asyncio.Semaphore(_PAGE_FETCHES)
+    fetch_now = []
+    for url in todo:
+        reason = url_names_member(url, member_parts)
+        if not reason:
+            fetch_now.append(url)
+            continue
+        logger.info("夜間資料庫：網頁佐證的網址有%s webpage_name_check=%s url=%r", reason,
+                    SEARCH_SETTINGS.webpage_name_check, url[:200])
+        if SEARCH_SETTINGS.webpage_name_check == "block":
+            cache[url] = Page("", f"網址裡有群友的名字或帳號（{reason}），不抓", url)
+        else:
+            fetch_now.append(url)
+    if not fetch_now:
+        return
 
     async def one(session, url: str) -> None:
         async with gate:
             cache[url] = await fetch_page(session, url)
 
     async with deps.session_factory() as session:
-        await asyncio.gather(*(one(session, url) for url in todo))
+        await asyncio.gather(*(one(session, url) for url in fetch_now))
 
 
 def _colliding(store, term: PackTerm, aliases: list[str]) -> list[str]:
@@ -1785,7 +1803,8 @@ async def verify_items(deps: NightDeps, terms: dict[str, PackTerm], items: list[
     writes = [item for item in items if item.decision == "write"]
     ids = {str(m.message_id) for item in writes for m in terms[item.ref].messages}
     rows = await asyncio.to_thread(_messages_by_id, ids) if ids else {}
-    await _fetch_pages(deps, [ev.url for item in writes for ev in item.web_evidence[:_WEB_PER_ITEM]], pages)
+    await _fetch_pages(deps, [ev.url for item in writes for ev in item.web_evidence[:_WEB_PER_ITEM]], pages,
+                       member_parts=member_parts)
     member_urls = {u for t in terms.values() for m in t.messages for u in m.urls}
     package_texts = [m.text for t in terms.values() for m in t.messages]
     verdicts = []
@@ -2561,7 +2580,7 @@ async def _local_term(deps: NightDeps, term: PackTerm, *, guild, excluded: set[i
     s = deps.settings
     found = await search(f"{term.term} 是什麼意思", settings=AskAIWebSettings())
     results = [r for r in list(found.results) if r.url][:s.local_draft_pages]
-    await _fetch_pages(deps, [r.url for r in results], pages)
+    await _fetch_pages(deps, [r.url for r in results], pages, member_parts=parts)
     text = local_package(term, now=deps.now(), settings=s, results=results, pages=pages)
     reply = await llm.chat_with_tools(model=model, messages=[{"role": "system", "content": instructions},
                                                              {"role": "user", "content": text}],
