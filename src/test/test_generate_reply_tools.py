@@ -660,7 +660,8 @@ class HermesMappingTests(unittest.TestCase):
 
     def test_the_result(self):
         from llm.sponsor.thread_chat import (
-            REASON_NIGHTLY_QUOTA, REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason,
+            REASON_NIGHTLY_QUOTA, REASON_PAUSED, REASON_PERSON_DAY_QUOTA, REASON_PERSON_QUOTA, REASON_POOL_QUOTA,
+            REASON_UNAVAILABLE, local_reason,
         )
         from services.llm_service import _CLAUDE_REPLY_DEFAULT, hermes_reply_result
 
@@ -670,6 +671,7 @@ class HermesMappingTests(unittest.TestCase):
             (("completed", "我沒辦法回答", None, "cyber"), "claude_refusal", "cyber", None),
             (("completed", "", None, "refusal"), "claude_refusal", None, None),
             (("completed", "Hermes 的錯誤說明", ("claude_quota", "user"), None), "claude_quota", "user", REASON_PERSON_QUOTA),
+            (("completed", "", ("claude_quota", "user_today"), None), "claude_quota", "user_today", REASON_PERSON_DAY_QUOTA),
             (("failed", "", ("claude_quota", "pool"), None), "claude_quota", "pool", REASON_POOL_QUOTA),
             (("failed", "", ("claude_quota", "nightly"), None), "claude_quota", "nightly", REASON_NIGHTLY_QUOTA),
             (("completed", "", ("claude_off", None), None), "claude_off", None, REASON_PAUSED),

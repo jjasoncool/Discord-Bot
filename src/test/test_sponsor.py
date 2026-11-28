@@ -661,9 +661,9 @@ def _ids(view):
             if getattr(getattr(c, "item", c), "custom_id", None)]
 
 
-def _today(*, total=200.0, spent=130.0, person=10.0):
+def _today(*, total=200.0, spent=130.0, person=10.0, relaxed=False):
     return BudgetToday(total_usd=total, spent_usd=spent, days_left=4, sponsor_reserve_usd=20.0, nightly_usd=5.0,
-                       person_usd=person, web_day_limit=10, web_night_limit=40)
+                       person_usd=person, web_day_limit=10, web_night_limit=40, relaxed=relaxed)
 
 
 class _Ledger:
@@ -800,6 +800,16 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(sc.logger, "ERROR"):
             self.assertIn("沒開成", await self.cog.open_thread(interaction))
         self.assertTrue(made[0][1].deleted, "登記不進去就把串刪掉")
+
+    async def test_out_of_quota_in_the_relaxed_days_says_today_not_the_reset_day(self):
+        # 放寬的最後幾天上限每天重算：說法跟結算時給本人的提醒同一句，明天就能再用
+        interaction, made, _ = self._interaction()
+        self.ledger.used[str(OWNER)] = 12.5
+        self.ledger.today = _today(person=12.0, relaxed=True)
+        text = await self.cog.open_thread(interaction)
+        self.assertTrue(text.startswith("你今天的乾爹額度用完了（$12.50／$12），明天會照這期剩下的錢重算上限。"), text)
+        self.assertNotIn("重置", text)
+        self.assertEqual([], made)
 
     async def test_quota_counts_what_is_left(self):
         text = await self.cog.quota(OWNER)

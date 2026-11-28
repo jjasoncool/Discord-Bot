@@ -494,6 +494,20 @@ class ScreenTests(ConsoleTestBase):
         self.assertIn("好幾個人叫這個名字", layout_text(self.view(submit)))
         self.assertEqual(llm.start_persona_test.await_count, 1)
 
+    def test_the_claude_lines_mark_a_relaxed_cap_from_the_ledger(self):
+        # 放寬與否照用量帳算好的 today.relaxed（跟擋下時講「今天的」同一個判斷），主控台不自己比上限
+        def lines(person, relaxed):
+            summary = admin_console.claude_usage.Summary(
+                period_start=datetime(2026, 11, 1, tzinfo=admin_console.APP_TZ),
+                period_end=datetime(2026, 12, 1, tzinfo=admin_console.APP_TZ), workspace_usd={}, by_feature=[],
+                top_users=[], web_searches_today=admin_console.claude_usage.WebSearches(day=0, night=0),
+                budget=admin_console.claude_usage.BudgetToday(
+                    total_usd=200, spent_usd=0, days_left=3, sponsor_reserve_usd=0, nightly_usd=0, person_usd=person,
+                    web_day_limit=10, web_night_limit=40, relaxed=relaxed))
+            return admin_console.claude_usage_lines(summary, ClaudeBudget(person_usd=10))
+        self.assertIn("每人上限 $48.50（這期最後幾天，放寬了）", lines(48.5, True))
+        self.assertNotIn("放寬了", lines(12.0, False), "比設定的高、但用量帳沒算成放寬：不標")
+
     async def test_claude_screen_shows_the_ledger_and_sets_the_billing_day(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.object(admin_console.claude_usage, "BILLING_PATH", os.path.join(tmp, "billing.json")))

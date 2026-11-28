@@ -100,16 +100,19 @@ _ASKAI = AskAICommandSettings()
 #: Claude 沒答、改用本地時說明的原因（/askai 高階與乾爹串共用；個人上限、這期總額、今天夜間工作的分開講：
 #: 總額是乾爹與夜間共用的一個池，不是乾爹自己的總池）
 REASON_PERSON_QUOTA = "你這期的乾爹額度用完了"
+#: 這期最後幾天放寬時，每人上限每天照帳重算：講「今天的」，明天就能再用
+REASON_PERSON_DAY_QUOTA = "你今天的乾爹額度用完了（這期最後幾天上限每天重算，明天可以再用）"
 REASON_POOL_QUOTA = "這期的 Claude 總額度用完了"
 REASON_NIGHTLY_QUOTA = "今天夜間工作的額度用完了"
 REASON_PAUSED = "高階模式暫停中"
 REASON_UNAVAILABLE = "線上模型暫時用不了"
-_QUOTA_REASONS = {"user": REASON_PERSON_QUOTA, "nightly": REASON_NIGHTLY_QUOTA}
+_QUOTA_REASONS = {"user": REASON_PERSON_QUOTA, "user_today": REASON_PERSON_DAY_QUOTA, "nightly": REASON_NIGHTLY_QUOTA}
 
 
 def local_reason(result) -> Optional[str]:
     """Claude 沒答（`generate_reply` 回 `claude_` 開頭的 error_kind）時要改用本地的原因；被 Claude 擋下照它的拒絕、
-    有答到都回 None。額度不夠時 `error_detail` 是哪個上限（`user` 個人、`pool` 這期總額、`nightly` 今天夜間工作的）。"""
+    有答到都回 None。額度不夠時 `error_detail` 是哪個上限（`user` 個人、`user_today` 放寬期間個人今天的、`pool` 這期
+    總額、`nightly` 今天夜間工作的）。"""
     kind = result.error_kind or ""
     if not kind.startswith("claude_") or kind == "claude_refusal":
         return None

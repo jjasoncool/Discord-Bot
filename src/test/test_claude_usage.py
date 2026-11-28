@@ -444,11 +444,12 @@ class LedgerTests(unittest.TestCase):
         self.ledger.reserve(b, 1.0)
         self.assertEqual(5.0, self.ledger.budget_today().person_usd, "最後幾天：乾爹這期能用的 10 ÷ 2 人")
         settled = self.ledger.settle(self.ledger.reserve(self.a, 3.5), [cu.UsagePart("m-a", output_tokens=300_000)])
-        self.assertEqual([("user:111", 0.8, 5.0)], [(n.scope, n.ratio, round(n.limit, 6)) for n in settled.notices],
-                         "門檻照放寬後的上限：已用 4、上限照樣 5，不因為自己花了就縮")
+        self.assertEqual([("user:111", 0.8, 5.0, "level"), ("user:111", 0.0, 5.0, "raised")],
+                         [(n.scope, n.ratio, round(n.limit, 6), n.kind) for n in settled.notices],
+                         "門檻照放寬後的上限：已用 4、上限照樣 5，不因為自己花了就縮；這筆之前已用 1＝原本的上限，告訴他放寬了")
         with self.assertRaises(cu.QuotaExceeded) as ctx:
             self.ledger.reserve(self.a, 1.1)
-        self.assertEqual("user", ctx.exception.scope, "放寬後的上限照樣擋")
+        self.assertEqual("user_today", ctx.exception.scope, "放寬後的上限照樣擋，講的是今天的")
         self.ledger.reserve(self.a, 1.0)
         self.ledger.reserve(b, 4.0)
         self.assertAlmostEqual(10.0, self.ledger.budget_today().spent_usd, msg="兩人各用到一半，這期的錢全用得完")
@@ -512,6 +513,55 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(["Claude 這期的總額度用到 80%（$1.21／$1.5）", "Claude 這期的總額度用完了（$1.50／$1.5）"],
                          [e[3] for e in emitted])
 
+    def test_in_the_relaxed_days_a_sponsors_notices_are_daily_and_say_today(self):
+        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=0, person_usd=1.0, relax_last_days=7)
+        self.clock[0] = datetime(2026, 11, 20, 12, tzinfo=APP_TZ)               # 還沒到最後 7 天
+        before = self.ledger.settle(self.ledger.reserve(self.a, 1.0), [cu.UsagePart("m-a", output_tokens=100_000)])
+        self.assertEqual([(0.8, False), (1.0, False)], [(n.ratio, n.relaxed) for n in before.notices])
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve(self.a, 0.1)
+        self.assertEqual("user", ctx.exception.scope)
+        self.clock[0] = NOW                                                      # 最後 5 天：上限放寬成 10
+        first = self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=50_000)])
+        self.assertEqual([("raised", 10.0)], [(n.kind, n.limit) for n in first.notices], "放寬前用完的人，放寬後第一次用到時說一次")
+        again = self.ledger.settle(self.ledger.reserve(self.a, 0.1), [cu.UsagePart("m-a", output_tokens=10_000)])
+        self.assertEqual([], again.notices, "放寬那句這期只說一次")
+        busy = self.ledger.settle(self.ledger.reserve(self.a, 7.0), [cu.UsagePart("m-a", output_tokens=700_000)])
+        self.assertEqual([(0.8, True)], [(n.ratio, n.relaxed) for n in busy.notices if n.scope == "user:111"],
+                         "放寬前發過的 80% 不擋今天的")
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve(self.a, 2.0)
+        self.assertEqual("user_today", ctx.exception.scope, "放寬期間擋下時講今天的")
+        self.clock[0] = NOW + timedelta(days=1)
+        tomorrow = self.ledger.settle(self.ledger.reserve(self.a, 0.1), [cu.UsagePart("m-a", output_tokens=10_000)])
+        self.assertEqual([0.8], [n.ratio for n in tomorrow.notices if n.scope == "user:111"], "上限每天重算：門檻每天各算一次")
+
+    def test_a_settle_after_midnight_keeps_the_next_periods_notices(self):
+        # 上一期最後一天（放寬中）預扣、過了 00:00 才結算：記提醒的日子留在上一期，不然撞掉新一期整期的個人門檻
+        self.budget = budget(total_usd=10, sponsor_share_usd=8, nightly_share_usd=0, person_usd=1.0, relax_last_days=7)
+        self.clock[0] = datetime(2026, 11, 30, 23, 50, tzinfo=APP_TZ)
+        late = self.ledger.reserve(self.a, 8.5)
+        self.clock[0] = datetime(2026, 12, 1, 0, 5, tzinfo=APP_TZ)
+        settled = self.ledger.settle(late, [cu.UsagePart("m-a", output_tokens=850_000)])
+        self.assertEqual([(0.8, True)], [(n.ratio, n.relaxed) for n in settled.notices if n.scope == "user:111"])
+        self.clock[0] = datetime(2026, 12, 5, 12, tzinfo=APP_TZ)
+        fresh = self.ledger.settle(self.ledger.reserve(self.a, 0.85), [cu.UsagePart("m-a", output_tokens=85_000)])
+        self.assertEqual([(0.8, False)], [(n.ratio, n.relaxed) for n in fresh.notices if n.scope == "user:111"],
+                         "新一期照樣發 80%")
+
+    def test_a_cap_the_last_days_do_not_raise_is_still_this_periods(self):
+        # 最後幾天算出來的不比原本的多（乾爹多、錢少）：上限沒放寬，擋下講「這期的」，明天也還是用不了
+        self.budget = budget(total_usd=10, sponsor_share_usd=10, nightly_share_usd=0, person_usd=6.0, relax_last_days=7)
+        self.clock[0] = NOW - timedelta(days=1)
+        self.ledger.reserve(self.a, 1.0)
+        self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 1.0)
+        self.clock[0] = NOW
+        today = self.ledger.budget_today()
+        self.assertEqual((6.0, False), (today.person_usd, today.relaxed), "10 ÷ 2 人＝5，不比原本的 6 多")
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve(self.a, 5.5)
+        self.assertEqual("user", ctx.exception.scope)
+
     def test_a_sponsor_gets_their_own_notices_in_words(self):
         notices = [cu.Notice("user:111", 0.8, 8.02, 10.0), cu.Notice("pool", 0.8, 80.0, 100.0),
                    cu.Notice("user:222", 1.0, 10.3, 10.0), cu.Notice("user:111", 1.0, 10.04, 10.0)]
@@ -520,6 +570,12 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(["你這期的乾爹額度已用到 80%（$8.02／$10）。",
                           "你這期的乾爹額度用完了（$10.04／$10），下次結算日之後才能再用高階模型。"],
                          [cu.notice_line(n) for n in mine])
+        relaxed = [cu.Notice("user:111", 0.8, 40.0, 48.5, relaxed=True), cu.Notice("user:111", 1.0, 48.6, 48.5, relaxed=True),
+                   cu.Notice("user:111", 0.0, 10.2, 48.5, relaxed=True, kind="raised")]
+        self.assertEqual(["你今天的乾爹額度已用到 80%（$40.00／$48.50）。",
+                          "你今天的乾爹額度用完了（$48.60／$48.50），明天會照這期剩下的錢重算上限。",
+                          "這期最後幾天乾爹額度放寬了：現在上限 $48.50（已用 $10.20），每天照這期剩下的錢重算。"],
+                         [cu.notice_line(n) for n in relaxed], "放寬期間：講今天的、明天重算，不叫人等到下次結算日")
 
     def test_each_threads_cost_is_summed_across_periods(self):
         thread = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="501")

@@ -81,6 +81,7 @@ _UNFINISHED = {
 #: Hermes 收尾了、但轉送端點記了沒送成的原因時跟乾爹說的（種類, 細節）；細節是 None 的那條是那個種類的預設
 _FAILURE_REASONS = {
     ("claude_quota", "user"): "你這期的乾爹額度用完了",
+    ("claude_quota", "user_today"): "你今天的乾爹額度用完了（這期最後幾天上限每天重算，明天可以再用）",
     ("claude_quota", None): "這期的 Claude 額度用完了",
     ("claude_unavailable", "job_budget"): "這件研究的預算用完了",
     ("claude_off", None): "線上模型暫停了",

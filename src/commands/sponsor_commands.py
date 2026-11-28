@@ -51,7 +51,7 @@ from llm.sponsor.thread_chat import (
     NEW_THREAD_NAME, PAUSED, ThreadChat, archive_extra_threads, reconcile_locks, sync_owner_locks,
 )
 from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY, SponsorStore, SponsorStoreError, SponsorThread
-from services.claude_usage import SPONSOR, LedgerError, get_ledger
+from services.claude_usage import SPONSOR, LedgerError, Notice, get_ledger, notice_line
 from services.hermes_jobs import HermesJobs
 from sys_settings import switches
 from sys_settings.paths import runtime_path
@@ -405,6 +405,10 @@ class SponsorCommands(commands.Cog):
             logger.warning("乾爹串：讀不到 %s 用了多少，這次不開串：%s", user.id, exc)
             return "⚠️ 額度暫時查不到，請稍後再試。"
         if used >= today.person_usd:
+            if today.relaxed:
+                # 放寬的最後幾天上限每天照帳重算：跟結算時給本人的提醒同一句（明天重算），不講重置日
+                return notice_line(Notice(f"user:{user.id}", 1.0, used, today.person_usd, relaxed=True)) + \
+                    "今天可以先用本地的 /askai。"
             return (f"你這期的乾爹額度用完了（${used:.2f}／${today.person_usd:.2f}），{ledger.period()[1]:%m/%d} 重置；"
                     "期間可以用本地的 /askai。")
         if today.spent_usd >= today.total_usd:

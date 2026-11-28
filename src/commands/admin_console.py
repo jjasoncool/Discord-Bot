@@ -357,7 +357,7 @@ def claude_usage_lines(summary: claude_usage.Summary, budget) -> str:
     各功能、花最多的乾爹、今天的網搜次數。`budget` 是設定檔的額度分配（`ClaudeBudget`：起點、基本的每人上限）。"""
     last_day = summary.period_end - timedelta(days=1)
     today = summary.budget
-    relaxed = "（這期最後幾天，放寬了）" if today.person_usd > budget.person_usd else ""
+    relaxed = "（這期最後幾天，放寬了）" if today.relaxed else ""
     lines = [f"這期：{summary.period_start:%m/%d}～{last_day:%m/%d}（結算日每月 {claude_usage.billing_day()} 號；"
              f"最後一天不算，還能用 {today.days_left} 天）",
              f"總額度：已用 ${today.spent_usd:.2f}／${today.total_usd:g}（乾爹 ${summary.workspace_usd.get(claude_usage.SPONSOR, 0.0):.2f}、"
