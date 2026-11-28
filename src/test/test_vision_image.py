@@ -8,7 +8,7 @@
 兩邊都抓不到時什麼都不給、記一行 log、說得出是不是太大；解碼不在主流程上跑。
 抓外人寫的網址（`utils.safe_fetch`，讀圖、轉發、活動封面、連結預檢共用）：每一跳都比對名單、轉址全部共用一個時限、
 主機寫成內部 IP 的不連；只看開頭的可以只讀前一段；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）；
-要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，沒裝 fake_useragent 也給得出識別字串。
+要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，只挑桌機的識別字串、產生器只建一次，沒裝 fake_useragent 也給得出識別字串。
 下載來的檔案縮圖時只用限定的格式開。
 
 執行：
@@ -423,8 +423,25 @@ class DownloadImageTest(unittest.TestCase):
         self.assertTrue(headers["User-Agent"].startswith("Mozilla/5.0"))
         self.assertEqual(headers["Accept"], safe_fetch.IMAGE_ACCEPT)
         self.assertEqual(safe_fetch.browser_headers(accept=safe_fetch.PAGE_ACCEPT)["Accept"], safe_fetch.PAGE_ACCEPT)
+        safe_fetch._user_agents.cache_clear()
+        self.addCleanup(safe_fetch._user_agents.cache_clear)
         with mock.patch.dict(sys.modules, {"fake_useragent": None}):     # 沒裝：import 會丟 ImportError
             self.assertIn(safe_fetch.browser_headers()["User-Agent"], safe_fetch._BROWSER_AGENTS)
+
+    def test_browser_agents_are_desktop_ones_from_a_generator_built_once(self):
+        # 手機版的網頁內容不同：讀網頁工具與夜間核對各挑各的，平台不同就對不上同一頁；產生器每次建會重讀資料檔
+        safe_fetch._user_agents.cache_clear()
+        self.addCleanup(safe_fetch._user_agents.cache_clear)
+        built = []
+
+        class FakeUserAgent:
+            def __init__(self, **kwargs):
+                built.append(kwargs)
+                self.random = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Desktop"
+        with mock.patch.dict(sys.modules, {"fake_useragent": SimpleNamespace(UserAgent=FakeUserAgent)}):
+            agents = {safe_fetch.browser_headers()["User-Agent"] for _ in range(3)}
+        self.assertEqual({"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Desktop"}, agents)
+        self.assertEqual([{"platforms": ["desktop"]}], built, "只建一次、只挑桌機的")
 
     def test_relays_and_event_covers_use_the_one_set_of_browser_headers(self):
         from services.events import event_scheduler

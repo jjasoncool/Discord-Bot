@@ -13,7 +13,7 @@
   truncate=False)` → `Fetched`：抓一次。每一跳先問 `allowed(網址)`；轉址自己跟、最多 `max_redirects` 次；邊讀邊算，超過
   `max_bytes` 就停（`truncate=True` 時改成留前 `max_bytes` 個位元組、其餘不讀，給只看網頁開頭標籤的）；所有轉址加起來
   不超過 `timeout` 秒，`read_timeout` 是兩段資料之間最多等幾秒（大檔給長的總時限時，卡住的連線不用等到總時限）。
-- `browser_headers(accept=IMAGE_ACCEPT)`：像瀏覽器的請求標頭（識別字串每次隨機挑一個）；抓網頁給 `accept=PAGE_ACCEPT`。
+- `browser_headers(accept=IMAGE_ACCEPT)`：像瀏覽器的請求標頭（識別字串每次從桌機瀏覽器裡隨機挑一個）；抓網頁給 `accept=PAGE_ACCEPT`。
   轉發抓圖、PTT 讀網頁開頭、活動封面、查證網頁都用這一份。
 - `public_url(url)`：一般外人網址的檢查：只收 http、https，不帶帳號密碼，只走預設埠，主機寫成 IP 時要是公開位址
   （IPv6 裡包著 IPv4 的，裡面那個也要是公開的）。
@@ -31,6 +31,7 @@
 """
 from __future__ import annotations
 
+import functools
 import ipaddress
 import random
 import socket
@@ -50,7 +51,7 @@ _monotonic = time.monotonic
 #: 抓圖、抓網頁時給的 Accept
 IMAGE_ACCEPT = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 PAGE_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-#: fake_useragent 沒裝或讀不到它的資料時挑的識別字串：有的站對不帶、或帶程式庫名字的請求回 403
+#: fake_useragent 沒裝或讀不到它的資料時挑的識別字串（都是桌機的）：有的站對不帶、或帶程式庫名字的請求回 403
 _BROWSER_AGENTS = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -97,12 +98,25 @@ def public_addresses(found: list, host: str) -> list:
     return public
 
 
-def _browser_agent() -> str:
+@functools.lru_cache(maxsize=1)
+def _user_agents():
+    """fake_useragent 的產生器，只建一次（每次建都會重讀它的資料檔，在 event loop 上同步跑）。只挑桌機的：手機版的網頁常轉到
+    另一個網址、內容也不同，讀網頁工具與夜間核對網頁佐證各在自己的行程挑，平台不同就拿到不同的頁面。沒裝、讀不到資料回 None。"""
     try:
         from fake_useragent import UserAgent  # type: ignore
-        return str(UserAgent().random)
+        return UserAgent(platforms=["desktop"])
     except Exception:  # 邊界：選用套件，沒裝、資料檔讀不到、版本不合都改用內建的幾個
-        return random.choice(_BROWSER_AGENTS)
+        return None
+
+
+def _browser_agent() -> str:
+    agents = _user_agents()
+    if agents is not None:
+        try:
+            return str(agents.random)
+        except Exception:  # 邊界：選用套件挑不出來時改用內建的幾個
+            pass
+    return random.choice(_BROWSER_AGENTS)
 
 
 def browser_headers(*, accept: str = IMAGE_ACCEPT) -> dict[str, str]:
