@@ -50,7 +50,7 @@
   "_claude_web_fallback_mode 可以填": [
     "off：SearXNG 壞掉時就查不到，跟原本一樣",
     "record：SearXNG 壞掉時只記一行「本來會用 Claude 網搜」，不花錢（先看一陣子會用幾次）",
-    "on：SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜，全功能共用每天 10 次，第 10 次私訊群主；要 claude_mode 也開著"
+    "on：SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜，每天的次數白天與夜間工作各一份（llm_runtime_config.json 的 claude.budget，錢多時放寬），用到最後一次私訊群主；要 claude_mode 也開著"
   ],
   "claude_web_fallback_mode": "off",
   "_askai_premium_mode 可以填": [

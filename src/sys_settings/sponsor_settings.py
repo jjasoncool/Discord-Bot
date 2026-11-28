@@ -8,7 +8,8 @@
 - `SponsorSettings`：其餘參數，可用 `SPONSOR_` 開頭的環境變數覆寫。
 
 規則：
-- 額度（每人、總池）在 `ClaudeSettings`（用量帳讀），開不開在 settings/switches.json；這裡只放功能怎麼運作。
+- 額度（這期總額、每人上限）在 llm_runtime_config.json 的 `claude.budget`（用量帳讀），開不開在 settings/switches.json；
+  這裡只放功能怎麼運作。
 - `SPONSOR_MODELS` 的每一顆都要在 llm_runtime_config.json 的 Claude 清單上（不在清單上的名字會被送到本地後端；測試守著）。
 - Discord 的選項在載入時就定好，改模型清單要重啟。
 """

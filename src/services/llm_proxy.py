@@ -27,11 +27,11 @@
 - 整段回應（含串流）都拿著 GPU 閘門，和插話、/askai 排同一個隊；串流每寫出一塊就續租，租約到期代表卡住、放鎖。
 - 不重試、不改請求內容（溫度、思考開關都照對方給的）；只補 `max_tokens` 上限與串流的 `stream_options.include_usage`。
 - 每次請求記一行 `llm_usage`（功能名 hermes），和 bot 自己的請求同一個檔。
-- Claude 轉送端點：只認 `x-api-key: <HERMES_RELAY_KEY>`（Hermes 映像裡的 anthropic 套件 0.x 送的是這個；2.x 改送
-  `Authorization: Bearer`，Hermes 升級後要重新核對）；工作編號在 `relay_job_header`
+- Claude 轉送端點：只認 `HERMES_RELAY_KEY`，放在 `x-api-key` 或 `Authorization: Bearer` 都收（Hermes 映像裡的
+  anthropic 套件 0.x 送前者、2.x 改送後者，升級後不必改這裡；比對寫法跟網搜轉送同一份）；工作編號在 `relay_job_header`
   （Hermes 的 `session_affinity_header`），沒有或不認得就拒絕並通知群主，不扣任何人的額度；模型只放行那件工作選的。
   每次都做一樣的刪改：拿掉取樣參數（新模型收到就 400）、快速模式與指定地區（加價）、Anthropic 代連 MCP 與程式執行容器、
-  官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過每天 10 次與名字檢查；Hermes 也認不得那些回應區塊）；強制
+  官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過網搜備援每天的次數與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
 - 對話工作（`RelayJob.allowed_tools` 有給）只放行 `HermesSettings.chat_tools` 名單上的工具：多了別的就拒絕、通知群主、
@@ -54,7 +54,8 @@
   撤銷預扣；送出了卻一點用量都沒收到（對方中途斷線、被叫停）時照輸入的估計結算：輸入可能已經算錢了，輸出還沒開始，
   不保留輸出那一半。用量帳寫不進去就拒絕、通知群主。上游回的錯照 `anthropic_client.classify_status` 分類：工作區或組織
   的上限、預付額度、月上限、金鑰這類帳號那邊的錯通知群主（`_ACCOUNT_ERRORS`）；整個組織用不了的、或乾爹工作區自己的，
-  再記進 Claude 狀態（交辦研究照它停收單）。
+  再記進 Claude 狀態（交辦研究照它停收單）。預付額度用完時另外請用量帳核對（`ClaudeLedger.anote_credit_out`）：
+  帳上還沒用到這期總額就通知群主。
 
 例外與決策：
 - 等閘門最多 `proxy_max_wait_seconds`，超過回 503＋Retry-After：Hermes 自己會退避重試，在外面等比在 bot 裡排一長串好。
@@ -86,11 +87,11 @@ from llm.client.backend_admin import admin_for
 from llm.retrievers.intel.client import ask_web_fallback
 from llm.retrievers.web.searxng import WebRetrievalOutcome
 from llm.retrievers.web.tools import (
-    CLAUDE_WEB_DAILY_LIMIT, CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
+    CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
 )
 from services.claude_usage import (
     NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart,
-    estimate_usd, get_ledger, part_from_usage,
+    estimate_usd, get_ledger, is_nightly_job, part_from_usage,
 )
 from services.llm_service import LLM_SERVICE_SETTINGS, LLMService, log_llm_usage, note_claude_outcome
 from sys_settings import switches
@@ -105,6 +106,15 @@ logger = logging.getLogger(__name__)
 
 _BEARER = "Bearer "
 _SSE_DATA = "data: "
+
+
+def _anthropic_key_matches(request: web.Request, secret: str) -> bool:
+    """Anthropic 格式的請求帶的金鑰對不對：anthropic 套件舊版放 `x-api-key`、新版（2.x）放 `Authorization: Bearer`，
+    兩種都收（兩個都帶時看 `x-api-key`）。`secret` 是空的一律不對：沒設金鑰就不放行任何人。"""
+    bearer = request.headers.get("Authorization", "")
+    presented = request.headers.get("x-api-key") or (bearer[len(_BEARER):] if bearer.startswith(_BEARER) else "")
+    # 用 bytes 比：str 版的 compare_digest 只收 ASCII，標頭帶非 ASCII 會變 TypeError、沒驗證的請求就打出 500
+    return bool(secret) and hmac.compare_digest(presented.encode("utf-8", "surrogateescape"), secret.encode("utf-8"))
 
 
 def _error(status: int, message: str, *, code: str, retry_after: int | None = None) -> web.Response:
@@ -693,8 +703,7 @@ class ClaudeRelay:
         app.router.add_get("/{workspace:sponsor|nightly}/v1/models", self.handle_models)
 
     def _authorized(self, request: web.Request) -> bool:
-        token = request.headers.get("x-api-key", "").encode("utf-8", "surrogateescape")
-        return bool(self.settings.relay_key) and hmac.compare_digest(token, self.settings.relay_key.encode("utf-8"))
+        return _anthropic_key_matches(request, self.settings.relay_key)
 
     def _workspace_key(self, workspace: str) -> str:
         return self.claude_settings.sponsor_api_key if workspace == SPONSOR else self.claude_settings.nightly_api_key
@@ -782,7 +791,7 @@ class ClaudeRelay:
             reservation = await self.ledger.areserve(job.charge, estimate)
         except QuotaExceeded as exc:
             return _failed(job, "claude_quota", exc.scope,
-                           _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）"))
+                           _quota_error(exc.describe()))
         except LedgerError as exc:
             logger.error("Claude 轉送：用量帳寫不進去，拒絕 job=%s：%s", job_id, exc)
             owner_alerts.emit("claude_ledger", "relay", f"Claude 用量帳寫不進去，Hermes 的請求先拒絕：{exc}")
@@ -885,6 +894,8 @@ class ClaudeRelay:
                     data = await upstream.read()
                     logger.warning("Claude 轉送：上游回 %s job=%s：%s", upstream.status, job_id, data[:300])
                     kind = _note_upstream_error(upstream.status, data, job.charge.workspace)
+                    if kind == "credit":
+                        await self.ledger.anote_credit_out()
                     if job_outcome:
                         job.failure = ("claude_unavailable", kind)
                     return web.Response(status=upstream.status, body=data, headers=passed)
@@ -1016,9 +1027,11 @@ class WebSearchRelay(ClaudeRelay):
       舊版放 `x-api-key`，兩種都收）；Hermes 的轉送金鑰、`X-Notify-Secret` 標頭在這裡無效。
     - 開關：`claude_web_fallback_mode` 是 off 回 403；record 只記一行查詢字、回 403（總開關關著也照記，接線對不對
       看得到）；on 時總開關 `claude_mode` 不是 on 也回 403。
-    - 每天 `CLAUDE_WEB_DAILY_LIMIT` 次（全功能共用，從用量帳讀；還在預扣中的每筆先算一次，同時打進來的不會一起超過）：
-      用完回 402，訊息是給模型轉告的 `WEB_FALLBACK_EXHAUSTED`；用到最後一次時通知群主。串流中途斷掉、沒收到最後的
-      用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
+    - 每天的次數分兩份、都從用量帳讀（還在預扣中的每筆先算一次，同時打進來的不會一起超過）：夜間工作
+      （`claude_usage.is_nightly_job`：夜間工作區裡那件 Hermes 工作叫的）一份，其他全部（插話、/askai、乾爹串、
+      交辦研究、認不出是哪件的）共用另一份；上限照今天的額度（`BudgetToday.web_night_limit`、`web_day_limit`，錢多時
+      放寬）。用完回 402，訊息是給模型轉告的 `WEB_FALLBACK_EXHAUSTED`；用到最後一次時通知群主。串流中途斷掉、沒收到
+      最後的用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
     - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`claude_web_fallback`）就記那張牌；沒帶時
       （Hermes 叫的）照 search-mcp 帶的原始參數（`WEB_SEARCH_ARGS_HEADER`）認領轉送端點從那件的 Claude 回應記下的那筆
       （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源）。
@@ -1040,11 +1053,8 @@ class WebSearchRelay(ClaudeRelay):
         app.router.add_post("/websearch/v1/messages", self.handle_messages)
 
     def _authorized(self, request: web.Request) -> bool:
-        """新版 anthropic 套件把金鑰放在 `Authorization: Bearer`，舊版放 `x-api-key`：兩種都收，比的都是共用密鑰。"""
-        bearer = request.headers.get("Authorization", "")
-        presented = request.headers.get("x-api-key") or (bearer[len(_BEARER):] if bearer.startswith(_BEARER) else "")
-        token = presented.encode("utf-8", "surrogateescape")
-        return bool(self.secret) and hmac.compare_digest(token, self.secret.encode("utf-8"))
+        """比的是通知伺服器的共用密鑰，不是 Hermes 的轉送金鑰。"""
+        return _anthropic_key_matches(request, self.secret)
 
     def _payer(self, request: web.Request):
         """這次算誰的：回（記帳用的名字, 花費算進哪件, 預扣的 Charge），不能記帳時回錯誤回應。"""
@@ -1135,12 +1145,15 @@ class WebSearchRelay(ClaudeRelay):
         price = self._prices().get(CLAUDE_WEB_MODEL)
         if price is None:
             return _anthropic_error(400, "invalid_request_error", f"價目表沒有 {CLAUDE_WEB_MODEL}", retry=False)
+        night = is_nightly_job(charge)
         try:
-            used = await self.ledger.aweb_searches_today()
+            today = await self.ledger.abudget_today()
+            counts = await self.ledger.aweb_searches_today()
         except LedgerError as exc:
             logger.warning("Claude 網搜轉送：讀不到今天用了幾次，不查：%s", exc)
             return _anthropic_error(503, "api_error", "讀不到今天的網搜次數", retry=False)
-        if used >= CLAUDE_WEB_DAILY_LIMIT:
+        used, limit = (counts.night, today.web_night_limit) if night else (counts.day, today.web_day_limit)
+        if used >= limit:
             return _anthropic_error(402, "billing_error", WEB_FALLBACK_EXHAUSTED, retry=False)
 
         out = web_search_body(query, stream=body.get("stream") is True)
@@ -1150,7 +1163,7 @@ class WebSearchRelay(ClaudeRelay):
         try:
             reservation = await self.ledger.areserve(charge, estimate)
         except QuotaExceeded as exc:
-            return _quota_error(f"{exc.scope} 的額度不夠（剩 {exc.remaining:.2f} 美元）")
+            return _quota_error(exc.describe())
         except LedgerError as exc:
             logger.error("Claude 網搜轉送：用量帳寫不進去，拒絕：%s", exc)
             owner_alerts.emit("claude_ledger", "web_search", f"Claude 用量帳寫不進去，網搜備援先拒絕：{exc}")
@@ -1165,11 +1178,13 @@ class WebSearchRelay(ClaudeRelay):
         if meter.seen:
             searches = part_from_usage(meter.model, meter.usage).web_searches
             job.sources.extend(url for url in meter.urls if url not in job.sources)
-            if searches and used + searches >= CLAUDE_WEB_DAILY_LIMIT:
-                owner_alerts.emit("claude_web_fallback", "daily",
-                                  f"今天第 {used + searches} 次 Claude 網搜備援（每天最多 {CLAUDE_WEB_DAILY_LIMIT} 次），"
-                                  "之後今天都不再用；SearXNG 可能壞了")
-            logger.info("Claude 網搜備援 job=%s 網頁=%d 今天第 %d 次", job_id, len(meter.urls), used + searches)
+            share = "夜間工作" if night else "白天"
+            if searches and used + searches >= limit:
+                owner_alerts.emit("claude_web_fallback", "nightly" if night else "daily",
+                                  f"今天{share}第 {used + searches} 次 Claude 網搜備援（今天{share}最多 {limit} 次），"
+                                  f"之後今天{share}都不再用；SearXNG 可能壞了")
+            logger.info("Claude 網搜備援 job=%s 網頁=%d 今天%s第 %d 次（上限 %d）", job_id, len(meter.urls), share,
+                        used + searches, limit)
         return response
 
 

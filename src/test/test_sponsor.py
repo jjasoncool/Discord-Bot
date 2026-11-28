@@ -16,14 +16,15 @@
   - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
   - 新串叫「新的對話」，擁有者講第一句後改成那句的前 20 字；乾爹串的訊息由 `hand_to_sponsor` 交給乾爹功能（沒載入就不理）
   - 面板（`commands/sponsor_commands.py`）：三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
-    個人額度還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
+    個人額度（照今天的上限，最後幾天放寬）與這期總額都還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
     過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
-    額度算還能聊幾則、問幾題與重置日；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
+    額度算還能聊幾則、問幾題（總額剩得比個人少照總額）、重置日與這期總額還剩多少；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
     頻道登記的 key 跟 sponsor_store 同一個
-  - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；個人額度扣掉這期已用與自己排著、
-    跑著的研究的預算，不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
+  - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；今天的個人上限扣掉這期已用與自己
+    排著、跑著的研究的預算，這期總額扣掉全部已用與所有研究的預留，不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
     只有下單的人、只一次、過期取消；取消只能還沒開始的；跑完照結果寫表、清掉題目、報告貼回那一串（做完的照原樣加標題，
-    沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
+    沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳；Hermes 遇錯自己收尾的回答不算報告，照轉送端點
+    記的原因講）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
     排著的照排；工作者交辦研究先跑；`/research` 的報價貼在串裡、按鈕換成結果
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
@@ -56,7 +57,7 @@ from llm.sponsor import research as rs  # noqa: E402
 from services.hermes_jobs import HermesJob, JobResult  # noqa: E402
 from llm.sponsor import thread_chat as tc  # noqa: E402
 from llm.storage import sponsor_store as ss  # noqa: E402
-from services.claude_usage import Notice  # noqa: E402
+from services.claude_usage import BudgetToday, Notice  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 from sys_settings.llm_settings import is_claude_model  # noqa: E402
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings  # noqa: E402
@@ -477,9 +478,15 @@ def _ids(view):
             if getattr(getattr(c, "item", c), "custom_id", None)]
 
 
+def _today(*, total=200.0, spent=130.0, person=10.0):
+    return BudgetToday(total_usd=total, spent_usd=spent, days_left=4, sponsor_reserve_usd=20.0, nightly_usd=5.0,
+                       person_usd=person, web_day_limit=10, web_night_limit=40)
+
+
 class _Ledger:
     def __init__(self):
         self.used = {None: 30.0, str(OWNER): 2.5}
+        self.today = _today()
         self.costs = {}
         self.fail = False
 
@@ -487,6 +494,11 @@ class _Ledger:
         if self.fail:
             raise sc.LedgerError("down")
         return self.used.get(user_id, 0.0)
+
+    async def abudget_today(self, now=None):
+        if self.fail:
+            raise sc.LedgerError("down")
+        return self.today
 
     async def aspent_by_refs(self, refs):
         return {ref: self.costs[ref] for ref in refs if ref in self.costs}
@@ -593,7 +605,14 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.ledger.used[str(OWNER)] = 10.0
         self.assertIn("12/01 重置", await self.cog.open_thread(interaction))
         self.assertEqual([], made)
+        self.ledger.today = _today(person=12.0)
+        self.assertIn("開好了", await self.cog.open_thread(interaction), "這期最後幾天放寬了上限")
+        made.clear()
         self.ledger.used[str(OWNER)] = 0.0
+        self.ledger.today = _today(spent=200.0)
+        self.assertIn("這期的 Claude 總額度用完了", await self.cog.open_thread(interaction))
+        self.assertEqual([], made)
+        self.ledger.today = _today()
         self.store._db.fail = True
         with self.assertLogs(sc.logger, "ERROR"):
             self.assertIn("沒開成", await self.cog.open_thread(interaction))
@@ -601,9 +620,13 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_quota_counts_what_is_left(self):
         text = await self.cog.quota(OWNER)
-        self.assertIn("你用了 $2.50／$10", text)
+        self.assertIn("你用了 $2.50／$10.00", text)
         self.assertIn("大約還能聊 375 則，或問 75 題 /askai 高階", text)
-        self.assertIn("12/01 重置。乾爹總池還剩 $70.00", text)
+        self.assertIn("12/01 重置。這期的 Claude 總額度還剩 $70.00", text)
+        self.ledger.today = _today(spent=198.5, person=15.0)
+        text = await self.cog.quota(OWNER)
+        self.assertIn("你用了 $2.50／$15.00", text, "上限照今天的（最後幾天放寬）")
+        self.assertIn("大約還能聊 75 則", text, "總額剩得比個人少時照總額算")
         self.ledger.fail = True
         with self.assertLogs(sc.logger, "WARNING"):
             self.assertIn("查不到", await self.cog.quota(OWNER))
@@ -803,6 +826,10 @@ class _Runner:
 class _ResearchLedger:
     def __init__(self):
         self.used, self.pool, self.refs = 2.0, 30.0, {}
+        self.total, self.person = 100.0, 10.0
+
+    async def abudget_today(self, now=None):
+        return _today(total=self.total, spent=self.pool, person=self.person)
 
     async def aspent(self, workspace, user_id=None):
         return self.used if user_id else self.pool
@@ -890,6 +917,14 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         quote = await self.research.order(OWNER, THREAD, "題目")
         self.assertAlmostEqual(1.5, self.jobs.get(quote.job_id).budget_usd, msg="10 − 8 − (2 − 1.5)")
 
+    async def test_the_cap_and_total_come_from_todays_budget(self):
+        self.ledger.used, self.ledger.person = 9.0, 12.0          # 最後幾天放寬到 12：自己還剩 3
+        quote = await self.research.order(OWNER, THREAD, "題目")
+        self.assertEqual(2.0, self.jobs.get(quote.job_id).budget_usd, "照今天的上限，不是原本的 10")
+        self.ledger.used, self.ledger.person, self.ledger.pool = 0.0, 10.0, 99.0   # 這期總額只剩 1（夜間也在用）
+        quote = await self.research.order(OWNER, THREAD, "題目二")
+        self.assertIn("不夠交辦研究", quote, "總額扣掉自己那張報價的預留只剩負的")
+
     async def test_other_sponsors_reservations_count_only_against_the_pool(self):
         self.jobs.add(_research_job("job-other"))
         self.ledger.used = 7.5                                   # 自己剩 2.5
@@ -976,6 +1011,25 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("failed", self.jobs.get(job_id).status)
         self.assertEqual([(THREAD, "**交辦研究：題目**\n這次研究沒做完：超過時間上限，被叫停了。已花 $1.95。")], self.posted,
                          "沒做完的 output 不當報告；花費以用量帳為準")
+
+    async def test_hermes_wrapping_up_after_an_error_is_not_a_report(self):
+        cases = (
+            (("claude_quota", "user"), None, "你這期的乾爹額度用完了"),
+            (("claude_quota", "pool"), None, "這期的 Claude 額度用完了"),
+            (("claude_unavailable", "job_budget"), None, "這件研究的預算用完了"),
+            (("claude_unavailable", "connection"), None, "線上模型那邊出了錯"),
+            (None, "cyber", "被 Claude 的安全規則擋下了"),
+        )
+        for failure, refusal, reason in cases:
+            with self.subTest(failure=failure, refusal=refusal):
+                self.posted.clear()
+                job_id = await self.queued()
+                self.runner.result = JobResult(job_id=job_id, status="completed", output="I ran into an API error.",
+                                               spent_usd=0.3, failure=failure, refusal=refusal)
+                await self.research.run_one(self.jobs.next_queued())
+                self.assertEqual("failed", self.jobs.get(job_id).status)
+                self.assertEqual([(THREAD, f"**交辦研究：題目**\n這次研究沒做完：{reason}。已花 $0.30。")], self.posted,
+                                 "Hermes 遇錯自己收尾的那段英文不當報告貼出去")
 
     async def test_an_error_after_starting_is_cleaned_up_not_left_running(self):
         job_id = await self.queued()

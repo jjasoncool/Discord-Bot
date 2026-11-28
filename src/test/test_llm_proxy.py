@@ -11,9 +11,9 @@
   - 通知伺服器掛路由時放大本文上限、開 handler_cancellation（對方斷線就取消、放鎖）
   - Claude 網搜轉送（`/websearch`）：只認通知共用密鑰（x-api-key 或 Authorization: Bearer，新版套件送後者）；總開關或網搜備援關著 403、只記錄時記查詢字回 403；
     只收網搜的樣子（指定模型、一個網搜工具、一句查詢字），送出時照 bot 這份重新組；每天次數用完回 402（訊息給模型轉告）、
-    讀不到次數不查、用到最後一次通知群主；算誰的：號碼牌優先、其次正好一件在跑的工作（預算用完 402；花費、門檻、
+    次數白天與夜間工作（夜間工作區裡 Hermes 工作叫的）分開數、上限照今天的額度；讀不到次數不查、用到最後一次通知群主；算誰的：號碼牌優先、其次正好一件在跑的工作（預算用完 402；花費、門檻、
     來源算進那件）、否則夜間；號碼牌不對 403 不扣額度；串流也照樣記帳、讀來源。bot 自己的備援用完號碼牌就收回
-  - Claude 轉送端點：只認 x-api-key 的轉送權杖；工作編號認不得或工作區不對就拒絕、通知群主、不扣額度；只放行那件工作
+  - Claude 轉送端點：只認轉送權杖（x-api-key 或 Authorization: Bearer，Hermes 的套件升級後送後者）；工作編號認不得或工作區不對就拒絕、通知群主、不扣額度；只放行那件工作
     的模型；沒設金鑰的工作區拒絕；工作預算、額度用完或帳寫不進去回 402 billing_error、不重試、不送出。
     送出時換成 bot 的金鑰、拿掉取樣參數與快速模式、拿掉伺服器端工具、強制叫工具改 auto、adaptive 補思考區塊綁定與它的
     beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
@@ -433,6 +433,10 @@ class FakeLedger:
         self.on_settle = None
         self.prices = PRICES
         self.done = asyncio.Event()
+        self.credit_checks = 0
+
+    async def anote_credit_out(self):
+        self.credit_checks += 1
 
     async def areserve(self, charge, estimate):
         if self.error:
@@ -502,13 +506,20 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
 
 
 class RelayAccessTests(RelayTestBase):
-    async def test_only_the_relay_key_in_x_api_key_gets_in(self):
-        for headers in ({**RELAY_HEADERS, "x-api-key": "wrong"}, {"Authorization": f"Bearer {RELAY_KEY}", "X-Bot-Job": JOB}):
-            response = await self.post(headers=headers)
+    async def test_only_the_relay_key_gets_in(self):
+        bearer = {key: value for key, value in RELAY_HEADERS.items() if key != "x-api-key"}
+        for headers in ({**RELAY_HEADERS, "x-api-key": "wrong"}, {**bearer, "Authorization": "Bearer wrong"},
+                        {**bearer, "Authorization": RELAY_KEY}, {**bearer, "Authorization": f"Bearer {WEB_SECRET}"},
+                        {**bearer, "X-Notify-Secret": RELAY_KEY}):
+            with self.assertLogs(llm_proxy.logger, "WARNING"):
+                response = await self.post(headers=headers)
             self.assertEqual(response.status, 401)
             self.assertEqual((await response.json())["error"]["type"], "authentication_error")
             self.assertEqual(response.headers.get("x-should-retry"), "false")
         self.assertEqual(self.upstream.requests, [])
+        response = await self.post(headers={**bearer, "Authorization": f"Bearer {RELAY_KEY}"})
+        self.assertEqual(200, response.status, "Hermes 的 anthropic 套件升到 2.x 改把金鑰放在 Authorization: Bearer")
+        self.assertEqual(1, len(self.upstream.requests))
 
     async def test_an_unknown_job_or_the_wrong_workspace_is_refused_and_reported(self):
         self.relay.claude_settings = ClaudeSettings(sponsor_api_key="real-sponsor-key", nightly_api_key="real-nightly-key")
@@ -556,7 +567,10 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual((error["type"], error["code"]), ("billing_error", "terminal_quota_exhausted"))
         self.job.spent_usd = 0.0
         self.ledger.error = claude_usage.QuotaExceeded("pool", 100.0, 99.99, 0.05)
-        self.assertEqual((await self.post()).status, 402)
+        response = await self.post()
+        self.assertEqual(402, response.status)
+        self.assertEqual("這期的 Claude 總額度不夠（剩 0.01 美元）", (await response.json())["error"]["message"],
+                         "轉告 Hermes 的話說得出是哪個額度")
         self.ledger.error = claude_usage.LedgerError("OperationalError: down")
         self.assertEqual((await self.post()).status, 402)
         self.assertIn(("claude_ledger", "relay"), [a[:2] for a in self.alerts])
@@ -951,7 +965,7 @@ class RelayBodyTests(unittest.TestCase):
 # ── Claude 網搜備援的轉送端點 ──
 
 from llm.retrievers.web.tools import (  # noqa: E402
-    CLAUDE_WEB_DAILY_LIMIT, CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
+    CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
 )
 
 WEB_SECRET = "notify-secret-0123456789"
@@ -978,14 +992,21 @@ class WebSearchRelayTests(RelayTestBase):
         await super().asyncSetUp()
         self.switch.claude_web_fallback_mode = "on"
         self.upstream.message = WEB_MESSAGE
-        self.used_today = 0
+        self.used_today = claude_usage.WebSearches()
+        self.web_limits = (10, 40)
 
         async def searches_today():
             if isinstance(self.used_today, Exception):
                 raise self.used_today
             return self.used_today
 
+        async def budget_today(now=None):
+            return claude_usage.BudgetToday(total_usd=200, spent_usd=0, days_left=10, sponsor_reserve_usd=20,
+                                            nightly_usd=18, person_usd=10, web_day_limit=self.web_limits[0],
+                                            web_night_limit=self.web_limits[1])
+
         self.ledger.aweb_searches_today = searches_today
+        self.ledger.abudget_today = budget_today
         self.ledger.prices = WEB_PRICES
         self.tickets = llm_proxy.RelayJobs()
         self.jobs.unregister(JOB)
@@ -1198,7 +1219,7 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual([], self.job.tickets, "結果帶回來了：呼叫做完，那幾筆丟掉（SearXNG 正常時不會被認領）")
 
     async def test_the_daily_limit(self):
-        self.used_today = CLAUDE_WEB_DAILY_LIMIT
+        self.used_today = claude_usage.WebSearches(day=10, night=0)
         response = await self.search()
         self.assertEqual((response.status, response.headers.get("x-should-retry")), (402, "false"))
         self.assertEqual(WEB_FALLBACK_EXHAUSTED, (await response.json())["error"]["message"], "這句給模型轉告")
@@ -1206,9 +1227,27 @@ class WebSearchRelayTests(RelayTestBase):
         with self.assertLogs(llm_proxy.logger, "WARNING"):
             self.assertEqual(503, (await self.search()).status, "讀不到今天用了幾次就不查")
         self.assertEqual((self.ledger.reserved, self.upstream.requests, self.alerts), ([], [], []))
-        self.used_today = CLAUDE_WEB_DAILY_LIMIT - 1
-        self.assertEqual(200, (await self.search()).status)
+        self.used_today = claude_usage.WebSearches(day=9, night=40)
+        self.assertEqual(200, (await self.search()).status, "夜間工作用完了不影響白天")
         self.assertEqual([a[:2] for a in self.alerts], [("claude_web_fallback", "daily")], "用到最後一次通知群主")
+        self.assertIn("今天白天第 10 次", self.alerts[0][2])
+        self.web_limits = (30, 40)
+        self.used_today = claude_usage.WebSearches(day=12, night=0)
+        self.assertEqual(200, (await self.search()).status, "錢多時白天的上限照今天的額度放寬")
+
+    async def test_a_nightly_jobs_searches_have_their_own_daily_limit(self):
+        nightly = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.NIGHTLY, "knowledge_evening", ref="job-night"),
+                                     CLAUDE_MODEL, 1.0, 16000)
+        self.jobs.register("job-night", nightly)
+        self.used_today = claude_usage.WebSearches(day=10, night=39)
+        self.assertEqual(200, (await self.search()).status, "白天的用完了，夜間工作照它自己的份")
+        await self.settled()
+        charge = self.ledger.reserved[0].charge
+        self.assertEqual((claude_usage.NIGHTLY, "web_fallback", "job-night"), (charge.workspace, charge.feature, charge.ref))
+        self.assertEqual([("claude_web_fallback", "nightly")], [a[:2] for a in self.alerts])
+        self.assertIn("今天夜間工作第 40 次", self.alerts[0][2])
+        self.used_today = claude_usage.WebSearches(day=0, night=40)
+        self.assertEqual(402, (await self.search()).status)
 
     async def test_streaming_is_metered_and_its_sources_are_read(self):
         result = json.dumps({"type": "content_block_start", "index": 1, "content_block": {
@@ -1259,10 +1298,12 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual(1, len(self.ledger.released))
         self.assertEqual([("claude_api", "credit")], [a[:2] for a in self.alerts])
         self.assertEqual(["credit"], self.outcomes, "狀態面板與交辦研究收單看得到")
+        self.assertEqual(1, self.ledger.credit_checks, "額度不足：請用量帳核對帳上用到總額了沒")
         self.upstream.error_body = {"type": "error", "error": {"type": "invalid_request_error", "message": "bad field"}}
         with self.assertLogs(llm_proxy.logger, "WARNING"):
             await self.search()
         self.assertEqual(1, len(self.alerts), "這一個請求的問題不通知群主")
+        self.assertEqual(1, self.ledger.credit_checks)
         self.upstream.status = 401
         self.upstream.error_body = {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}
         with self.assertLogs(llm_proxy.logger, "WARNING"):

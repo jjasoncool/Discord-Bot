@@ -245,6 +245,7 @@ def source_note(urls: list[str]) -> str:
 # ── Claude 網搜備援 ──
 # search-mcp 發請求（`llm.mcp_server.relay_web_fallback`），bot 的轉送端點（`services.llm_proxy.WebSearchRelay`）
 # 補金鑰、記帳、數每天的次數；兩邊都照這一份。請求內容以轉送端點組的為準：模型、工具、system、輸出上限都由它重新填。
+# 每天幾次照用量帳的今天額度（`services.claude_usage.BudgetToday` 的 `web_day_limit`、`web_night_limit`），不在這裡。
 
 #: 用哪顆模型（只要它搜一次、整理結果與來源）
 CLAUDE_WEB_MODEL = "claude-sonnet-5-5"
@@ -258,8 +259,6 @@ CLAUDE_WEB_SYSTEM = ("你是搜尋助手：用 web_search 搜一次使用者給�
                      "只寫搜尋結果裡有的事，不要補充自己的知識。")
 #: 一次的輸出上限（token）
 CLAUDE_WEB_MAX_TOKENS = 2000
-#: 全功能共用、每天最多幾次（從用量帳讀，重啟不歸零）
-CLAUDE_WEB_DAILY_LIMIT = 10
 #: 每天的次數用完時（第 N 次之後）給模型轉告的話
 WEB_FALLBACK_EXHAUSTED = "今天的 Claude 網搜備援次數用完了，已通知管理員；請就手上的資料回答，必要時請使用者通知管理員"
 

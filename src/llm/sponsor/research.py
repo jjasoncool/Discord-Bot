@@ -21,7 +21,8 @@
 規則：
 - 收單與開跑都要：`claude_mode` 開著、Claude 沒停用、最近十分鐘打 Claude 沒有失敗（連不上就不收單、排著的先不跑）；
   收單另外要 `sponsor_research_mode` 開著（關了不收新單，排著的照跑）。只在自己的乾爹串下單。
-- 額度：剩的＝min(個人上限−這期已用−自己的預留, 總池上限−總池已用−所有人的預留)；預留＝還沒過期的報價與排著的研究
+- 額度：剩的＝min(這位乾爹今天的上限−這期已用−自己的預留, 這期總額−這期全部已用−所有研究的預留)（上限與總額照
+  `ClaudeLedger.budget_today`：總額是乾爹與夜間共用的，每人上限這期最後幾天會放寬）；預留＝還沒過期的報價與排著的研究
   算整個預算，跑著的算「預算−用量帳上這件已花的」（已花的已經在「已用」裡）。剩的不到 `research_min_usd` 就不收；
   預算＝min(`research_budget_usd`, 剩的)。確認時扣掉別人的預留再算一次，不夠就取消、夠但變少就把預算降下來。
 - 狀態只往前走、用比對後更新（`HermesJobStore.update(expect=)`）：報價→排著（確認）、報價或排著→取消、排著→跑著
@@ -31,8 +32,9 @@
   照今天換成日期範圍（表上的題目與報告標題照原樣）。
 - 一次一件（Hermes 那邊夜間工作另外一件）；交辦研究排在夜間前面、先來先跑。開跑後出了任何錯（不是取消）都盡力收掉
   Hermes 那邊、標成失敗、在串裡說一句，不讓那件卡在「跑著」。
-- 報告：只有 Hermes 說做完（completed）的才是報告，照原樣貼、加一行標題；沒做完的說一句為什麼、已花多少（Hermes 被叫停
-  的 run 沒有報告）。最後附本人新跨過的額度門檻、用到的 Claude 網搜來源。花費照 Hermes 那件記到的；結算沒寫完時
+- 報告：只有 `JobResult.answered` 的才是報告（Hermes 說做完、有字、轉送端點沒記沒送成的原因、也沒被 Claude 擋下），
+  照原樣貼、加一行標題；其他的說一句為什麼、已花多少。Hermes 遇到錯誤（額度用完、暫停、連不上）會自己收尾成一般的
+  回答，只看狀態會把那段英文的錯誤說明當成報告貼出去；被叫停的 run 沒有報告。最後附本人新跨過的額度門檻、用到的 Claude 網搜來源。花費照 Hermes 那件記到的；結算沒寫完時
   改讀用量帳（以用量帳為準）。
 - 題目只在跑完前留在表上（做完、失敗、中斷、取消、過期都清掉）；題目與報告都不進 log。
 - 重啟：跑到一半的標成中斷（錢可能已經花了，所以不重跑），花多少從用量帳讀；排著的照排（還沒花錢）。
@@ -52,7 +54,6 @@ from llm.storage.sponsor_store import SponsorStore, SponsorStoreError
 from services.claude_usage import SPONSOR, Charge, LedgerError, get_ledger, notice_line, personal_notices
 from services.hermes_jobs import HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec
 from sys_settings import switches
-from sys_settings.llm_settings import ClaudeSettings
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
@@ -77,6 +78,27 @@ _UNFINISHED = {
     "start_failed": "Hermes 沒能開始",
     "error": "bot 這邊出了錯",
 }
+#: Hermes 收尾了、但轉送端點記了沒送成的原因時跟乾爹說的（種類, 細節）；細節是 None 的那條是那個種類的預設
+_FAILURE_REASONS = {
+    ("claude_quota", "user"): "你這期的乾爹額度用完了",
+    ("claude_quota", None): "這期的 Claude 額度用完了",
+    ("claude_unavailable", "job_budget"): "這件研究的預算用完了",
+    ("claude_off", None): "線上模型暫停了",
+}
+_FAILURE_DEFAULT = "線上模型那邊出了錯"
+
+
+def _unfinished_reason(status: str, failure: Optional[tuple[str, Optional[str]]], refusal: Optional[str]) -> str:
+    """沒交出報告的原因：逾時、被叫停、斷線這類照狀態講；Hermes 自己收尾（做完或失敗）時看轉送端點記的被擋下與
+    沒送成的原因，最能說明為什麼。"""
+    if status not in ("completed", "failed"):
+        return _UNFINISHED.get(status, "沒做完")
+    if refusal is not None:
+        return "被 Claude 的安全規則擋下了"
+    if failure is not None:
+        kind, detail = failure
+        return _FAILURE_REASONS.get((kind, detail)) or _FAILURE_REASONS.get((kind, None)) or _FAILURE_DEFAULT
+    return _UNFINISHED["failed"] if status == "failed" else "Hermes 沒交出報告"
 
 Post = Callable[[int, str], Awaitable[Any]]
 
@@ -162,10 +184,10 @@ class Research:
         return reserved
 
     async def _available(self, user_id: str, *, exclude: Optional[str] = None) -> float:
-        claude = ClaudeSettings()
+        today = await self.ledger.abudget_today()
         reserved = await self._reservations(exclude=exclude)
-        mine = claude.sponsor_person_usd - await self.ledger.aspent(SPONSOR, user_id) - reserved.get(user_id, 0.0)
-        pool = claude.sponsor_pool_usd - await self.ledger.aspent(SPONSOR) - sum(reserved.values())
+        mine = today.person_usd - await self.ledger.aspent(SPONSOR, user_id) - reserved.get(user_id, 0.0)
+        pool = today.total_usd - today.spent_usd - sum(reserved.values())
         return min(mine, pool)
 
     async def _expire_quotes(self) -> None:
@@ -342,8 +364,10 @@ class Research:
                            instructions=hot_files.read_text(RULES_PATH, label="交辦研究規則") or None)
             result = await self.runner.run(spec, on_started=save_run_id)
             spent = result.spent_usd if result.cost_complete else await self._ledger_spent(job.job_id, result.spent_usd)
-            done = result.status == "completed" and bool(result.output.strip())
-            report = self._report(job, result.status, result.output, spent, result.notices, result.sources)
+            done = result.answered
+            report = self._report(job, result.output if done else None,
+                                  _unfinished_reason(result.status, result.failure, result.refusal), spent,
+                                  result.notices, result.sources)
             status, outcome = ("done" if done else "failed"), result.status
         except asyncio.CancelledError:
             raise
@@ -351,7 +375,7 @@ class Research:
             logger.exception("交辦研究 %s 跑的時候出錯", job.job_id)
             await self.runner.cleanup(job.job_id, run_id=run_id[0] if run_id else None)
             spent = await self._ledger_spent(job.job_id, 0.0)
-            report = self._report(job, "error", "", spent, [], [])
+            report = self._report(job, None, _UNFINISHED["error"], spent, [], [])
             status, outcome = "failed", "error"
         try:
             await asyncio.to_thread(self.jobs.update, job.job_id, expect="running", status=status, topic=None,
@@ -361,12 +385,12 @@ class Research:
         logger.info("交辦研究 %s 結束 status=%s usd=%.4f", job.job_id, outcome, spent)
         await self._post(job, report)
 
-    def _report(self, job: HermesJob, status: str, output: str, spent: float, notices, sources) -> str:
+    def _report(self, job: HermesJob, output: Optional[str], reason: str, spent: float, notices, sources) -> str:
+        """貼回串裡的那則：`output` 是報告（能當報告的才給），None 就說 `reason` 與已花多少。"""
         title = (job.topic or "").strip().splitlines()[0][:_TITLE_CHARS] if job.topic else ""
-        if status == "completed" and output.strip():
+        if output is not None:
             body = f"**交辦研究：{title}**\n{output.strip()}"
         else:
-            reason = _UNFINISHED.get(status, "沒做完")
             body = f"**交辦研究：{title}**\n這次研究沒做完：{reason}。已花 ${spent:.2f}。"
         notes = [notice_line(n) for n in personal_notices(notices, job.user_id)]
         if sources:

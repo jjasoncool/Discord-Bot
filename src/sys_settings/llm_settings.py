@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal, Tuple
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sys_settings.paths import LOGS_DIR, SYS_SETTINGS_DIR, prompt_file
@@ -246,16 +246,73 @@ class ClaudeModelPrice(BaseModel):
     cache_write_1h: float
 
 
+class ClaudeBudget(BaseModel):
+    """Claude 額度怎麼分（美元；一期＝結算日起的一個月）。每次用到都重讀（熱讀），改檔下一次用到就生效。
+
+    一期的總額是一個池：`nightly_share_usd`、`sponsor_share_usd` 是起點、不是上限，`services.claude_usage` 每天照帳重算
+    今天夜間能花多少、替乾爹留多少，這期沒花完的錢會自動往後挪，不會到期浪費。
+    - `total_usd`：這期總額（訂閱附送的 API 額度）；任何一筆加上這期已用超過它就不送。
+    - `sponsor_share_usd`：乾爹那份的起點，也是替乾爹留的錢（保留額）的上限；`nightly_share_usd`：夜間那份的起點
+      （主控台顯示用，夜間實際能花多少照帳算）。
+    - `person_usd`：每位乾爹每期的上限（群主也算乾爹）；這期最後 `relax_last_days` 天放寬成「乾爹這期能用的（總額扣掉
+      乾爹以外已用的）÷ 這期用過的乾爹人數」（不會比 `person_usd` 少）：錢快到期了，留著也是浪費。
+    - `reserve_floor_usd`、`reserve_factor`、`reserve_window_days`：保留額＝最近 `reserve_window_days` 天乾爹每天平均
+      花的 × 這期剩幾天 × `reserve_factor`，最少 `reserve_floor_usd`（乾爹一陣子沒用也留一點）。
+    - `web_day_limit`、`web_night_limit`：Claude 網搜備援每天的基本次數：白天（夜間工作以外全部共用）與夜間工作各一份，
+      錢多時往上加、不會比這個少。
+    - `notice_ratios`：這期總額、每位乾爹的上限用到幾成提醒一次（由小到大，最大不超過 1）。
+
+    多寫或拼錯的欄位不採用、記一行警告，其他欄位照常生效（新版加的欄位舊版讀到也不會整份不採用）；數字不合理（負的、
+    每人上限或兩份起點比總額大、門檻不在 0～1）整份設定檔不採用、沿用上次讀到的。
+    """
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    total_usd: float = Field(200.0, ge=0)
+    nightly_share_usd: float = Field(50.0, ge=0)
+    sponsor_share_usd: float = Field(150.0, ge=0)
+    person_usd: float = Field(10.0, ge=0)
+    reserve_floor_usd: float = Field(20.0, ge=0)
+    reserve_factor: float = Field(2.0, ge=0)
+    reserve_window_days: int = Field(7, ge=1)
+    relax_last_days: int = Field(7, ge=0)
+    web_day_limit: int = Field(10, ge=0)
+    web_night_limit: int = Field(40, ge=0)
+    notice_ratios: tuple[float, ...] = (0.8, 1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _note_unknown_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            unknown = sorted(str(key) for key in data if key not in cls.model_fields)
+            if unknown:
+                logger.warning("llm_runtime_config.json 的 claude.budget 有不認得的欄位，沒有採用（是不是拼錯）：%s", unknown)
+        return data
+
+    @model_validator(mode="after")
+    def _within_total(self) -> "ClaudeBudget":
+        for name in ("person_usd", "sponsor_share_usd", "nightly_share_usd"):
+            if getattr(self, name) > self.total_usd:
+                raise ValueError(f"claude.budget.{name} 不可比 total_usd（{self.total_usd:g}）大")
+        ratios = self.notice_ratios
+        if any(not 0 < ratio <= 1 for ratio in ratios) or list(ratios) != sorted(set(ratios)):
+            raise ValueError("claude.budget.notice_ratios 要是 0～1 之間、由小到大、不重複的數字")
+        return self
+
+
 class ClaudeConfig(BaseModel):
-    """線上模型（Claude API）的模型清單與價格。
+    """線上模型（Claude API）的模型清單、價格與額度分配。
 
     `models`：API 的模型 id → 價格。「是不是 Claude」只照這裡完全比對（`is_claude_model`）：本地模型的名稱也可能
       帶 claude（蒸餾模型），照名稱片段認會把給 Claude 的補丁接到本地模型上，給本地的守則也會漏給 Claude。
       Claude 擋下時官方換手的模型（Sonnet 5.5 → Sonnet 5、Opus 5.5 → Opus 5）也要列，計價照實際跑的那一顆。
       Anthropic 改價時改這裡就生效。
+    `budget`：額度怎麼分（`ClaudeBudget`）；沒寫照預設值。
+    不認得的欄位照 pydantic 預設略過：還在跑的舊版 bot 讀到新版加的段落不會整份不採用。
     """
 
     models: dict[str, ClaudeModelPrice] = Field(default_factory=dict)
+    budget: ClaudeBudget = Field(default_factory=ClaudeBudget)
 
 
 class LLMRuntimeConfig(BaseModel):
@@ -394,23 +451,15 @@ class AskAICommandSettings(BaseSettings):
 
 
 class ClaudeSettings(BaseSettings):
-    """線上模型（Claude API）的金鑰與花費上限；模型清單與價格在 llm_runtime_config.json 的 `claude`。
+    """線上模型（Claude API）的兩把金鑰；模型清單、價格與額度分配在 llm_runtime_config.json 的 `claude`（熱讀）。
 
-    兩把金鑰各屬 Anthropic 後台的一個工作區（後台的工作區上限是第二道防線），環境變數 `CLAUDE_SPONSOR_API_KEY`、
-    `CLAUDE_NIGHTLY_API_KEY`；留空＝那條線不用 Claude。上限是 bot 自己的帳（第一道）：每位乾爹每期、乾爹總池、夜間。
-    一期從結算日（主控台設，對齊附送額度的帳單日）起算。欄位都可用 `CLAUDE_` 開頭的環境變數覆寫。
+    兩把金鑰各屬 Anthropic 後台的一個工作區（後台的工作區上限只當防失控），環境變數 `CLAUDE_SPONSOR_API_KEY`、
+    `CLAUDE_NIGHTLY_API_KEY`；留空＝那條線不用 Claude。額度（這期總額、每人上限、夜間每天能花多少）是 bot 自己的帳，
+    數字在 `claude.budget`：改了不必重啟。其他 `CLAUDE_` 開頭的環境變數不再有作用。
     """
 
     sponsor_api_key: str = ""
     nightly_api_key: str = ""
-    #: 每位乾爹每期的上限（美元）；群主也算乾爹，一樣這個數
-    sponsor_person_usd: float = 10.0
-    #: 乾爹總池每期的上限（美元）
-    sponsor_pool_usd: float = 100.0
-    #: 夜間工作每期的上限（美元）
-    nightly_usd: float = 50.0
-    #: 用到上限的幾成時提醒一次（每期、每個對象各一次）
-    notice_ratios: tuple[float, ...] = (0.8, 1.0)
 
     model_config = SettingsConfigDict(env_prefix="CLAUDE_", extra="ignore", frozen=True)
 
