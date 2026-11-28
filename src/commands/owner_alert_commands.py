@@ -321,32 +321,38 @@ class OwnerAlertCommands(commands.Cog):
 
     # ---------- 別人的伺服器 ----------
 
-    async def _remind_foreign(self, guild: discord.Guild, records: Optional[dict] = None) -> None:
-        """別人的伺服器、群主還沒按「留著」的，每個行程私訊一次；資料還沒到的空殼先跳過。"""
-        if guild_allowed(guild) or guild_loading(guild) or guild.id in self._guild_notified:
+    def _still_loading(self) -> bool:
+        """快取裡還有伺服器的資料沒到（空殼）：私訊要列擁有者與我們的群友在不在主伺服器，主伺服器還沒到時會寫錯。"""
+        return any(guild_loading(guild) for guild in list(self.bot.guilds))
+
+    async def _remind_all_foreign(self) -> None:
+        """別人的伺服器、群主還沒按「留著」的，每個行程私訊一次。快取裡還有空殼就整批先不送：開機時伺服器一個一個到，
+        別人的伺服器比主伺服器先到時私訊會寫成擁有者不在主伺服器、群友沒有，送過的又不再送；等最後一個到了
+        （`on_guild_available`）再一起判斷。"""
+        if self._still_loading():
             return
-        if records is None:
-            records = await asyncio.to_thread(_guild_records)
-        if (records.get(str(guild.id)) or {}).get("state") == GUILD_KEPT:
-            return
-        await self.notify_foreign_guild(guild)
+        records = await asyncio.to_thread(_guild_records)
+        for guild in list(self.bot.guilds):
+            if guild_allowed(guild) or guild.id in self._guild_notified:
+                continue
+            if (records.get(str(guild.id)) or {}).get("state") == GUILD_KEPT:
+                continue
+            await self.notify_foreign_guild(guild)
 
     @commands.Cog.listener()
     async def on_ready(self):
-        """開機（與重連）時：bot 在別人的伺服器、群主還沒按「留著」的，每個行程私訊一次。剛連上、資料還沒到的伺服器是空殼
-        （主伺服器在 READY 時暫時不可用也是），先跳過，資料到了 `on_guild_available` 再判斷。"""
-        records = await asyncio.to_thread(_guild_records)
-        for guild in list(self.bot.guilds):
-            await self._remind_foreign(guild, records)
+        """開機（與重連）時：bot 在別人的伺服器、群主還沒按「留著」的，每個行程私訊一次（`_remind_all_foreign`）。"""
+        await self._remind_all_foreign()
 
     @commands.Cog.listener()
     async def on_guild_available(self, guild: discord.Guild):
-        """伺服器的資料到了（開機時晚到的、斷線後回來的）：是別人的伺服器、還沒提醒過就私訊。"""
-        await self._remind_foreign(guild)
+        """一個伺服器的資料到了（開機時一個一個到、斷線後回來）：不論是哪個，全部重新判斷一次。"""
+        await self._remind_all_foreign()
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild):
-        if not guild_allowed(guild):
+        """執行中被拉進別人的伺服器：直接私訊那一個；還有伺服器的資料沒到就交給之後的 `_remind_all_foreign`。"""
+        if not guild_allowed(guild) and not self._still_loading():
             await self.notify_foreign_guild(guild)
 
     @commands.Cog.listener()

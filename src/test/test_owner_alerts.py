@@ -864,14 +864,23 @@ class ForeignGuildTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.sent)
         self.assertFalse(os.path.exists(self.access_file))
 
-    async def test_a_foreign_server_is_checked_again_when_its_data_arrives(self):
+    async def test_a_foreign_server_waits_until_the_main_server_has_arrived(self):
+        # 開機時伺服器一個一個到：別人的伺服器比主伺服器先到時，私訊會寫成擁有者不在主伺服器、群友沒有；全部到了才送
+        shell = SimpleNamespace(id=1, name="", owner_id=None, unavailable=True, members=[])
+        self.bot.guilds = [shell, self.foreign]
+        await self.cog.on_guild_available(self.foreign)
+        await self.cog.on_ready()
+        await self.cog.on_guild_join(self.foreign)
+        self.assertEqual([], self.sent, "主伺服器還沒到")
+        self.bot.guilds = [self.home, self.foreign]
         await self.cog.on_guild_available(self.home)
-        self.assertEqual([], self.sent, "群主自己的伺服器")
+        [message] = self.sent
+        self.assertIn("別人的伺服器（900）", message.content)
+        self.assertIn("在主伺服器的暱稱是「對方在主伺服器的暱稱」", message.content)
+        self.assertIn("主伺服器的阿明", message.content)
         await self.cog.on_guild_available(self.foreign)
-        self.assertEqual(1, len(self.sent))
-        self.assertIn("別人的伺服器（900）", self.sent[0].content)
-        await self.cog.on_guild_available(self.foreign)
-        self.assertEqual(1, len(self.sent), "這個行程已經私訊過")
+        await self.cog.on_ready()
+        self.assertEqual(1, len(self.sent), "同一個伺服器不送兩次")
 
     async def test_the_owners_own_server_is_never_left_from_the_dm(self):
         self.home.leave = mock.AsyncMock()
