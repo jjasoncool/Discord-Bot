@@ -13,7 +13,8 @@
   - 天氣整理成地點（國別）、現在、往後最多 3 天的高低溫與天氣狀況：日期換成當地時間再分天；
     第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
   - Yahoo 的結果（含別的引擎併進來的同一頁）沒有日期時，摘要開頭的「Nov 20, 2026 · 」「5 days ago · 」讀成結果的日期、
-    摘要拿掉那一段；相對時間照現在往回算。SearXNG 給了日期、不是 Yahoo 的摘要、讀不懂的開頭都照原樣
+    摘要拿掉那一段；相對時間照現在往回算。SearXNG 給了日期、不是 Yahoo 的摘要、讀不懂的開頭都照原樣；
+    大到算不出日期的數字（「200000 weeks ago」）也只是那筆照原樣，不丟例外、不影響其他結果
 
 執行：
     cd src && python -m unittest test.test_web_searxng -v
@@ -216,6 +217,17 @@ class YahooDateTests(_FakeSearxngTestCase):
             (None, "Version 3, 2026 · 不是月份"),
             (None, "Feb 30, 2026 · 沒有這天"),
             (None, "沒有日期的摘要 · 中間有點")])
+
+    async def test_a_count_too_large_for_a_date_leaves_that_snippet_alone(self):
+        # 摘要是網頁寫的：照算會早於西元 1 年或超過時間長度的上限，丟出例外會讓整次搜尋的結果都沒了
+        results = await self.fetch_results(
+            self.result("200000 weeks ago · 早於西元 1 年"),
+            self.result("1000000000 days ago · 超過時間長度的上限"),
+            self.result("3 days ago · 正常的那筆"))
+        self.assertEqual([(r.published_date, r.snippet) for r in results], [
+            (None, "200000 weeks ago · 早於西元 1 年"),
+            (None, "1000000000 days ago · 超過時間長度的上限"),
+            ("2026-11-25T22:30:00+08:00", "正常的那筆")])
 
 
 class DuplicateUrlTests(_FakeSearxngTestCase):

@@ -186,10 +186,11 @@ def url_key(url: str) -> str:
 
 _MONTHS = {name: number for number, name in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
-#: Yahoo 摘要開頭的日期：「Nov 20, 2026 · 」或「5 days ago · 」，後面接「·」（U+00B7）再接內文
+#: Yahoo 摘要開頭的日期：「Nov 20, 2026 · 」或「5 days ago · 」，後面接「·」（U+00B7）再接內文。
+#: 相對時間最多 4 位數：摘要是網頁寫的，「200000 weeks ago」照算會早於西元 1 年、丟出 OverflowError
 _YAHOO_DATE = re.compile(
     r"^\s*(?:(?P<month>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2}),\s*(?P<year>\d{4})"
-    r"|(?P<count>\d+)\s+(?P<unit>minute|hour|day|week)s?\s+ago)\s*·\s*")
+    r"|(?P<count>\d{1,4})\s+(?P<unit>minute|hour|day|week)s?\s+ago)\s*·\s*")
 _AGO = {"minute": timedelta(minutes=1), "hour": timedelta(hours=1), "day": timedelta(days=1), "week": timedelta(weeks=1)}
 
 
