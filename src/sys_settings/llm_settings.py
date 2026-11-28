@@ -1200,8 +1200,9 @@ class KnowledgeJobSettings(BaseSettings):
     """夜間資料庫早晚兩輪與本地補寫（`llm.ambient.ambient_knowledge`）的細項；開關在 settings/switches.json 的
     `knowledge_mode`（收集與查證）、`knowledge_local_draft_mode`（連不上線上模型時本地補寫草稿）。
 
-    每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（插話與本地 /askai 的網搜備援也記在夜間，月底才不會把
-    夜間工作區用光）。這裡的錢都是「從那個數裡怎麼分」。只吃 class 預設值，理由同 `PersonaAgentSettings`。
+    每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（`BudgetToday.nightly_usd`：乾爹與夜間共用這期的總額，
+    替乾爹留了、照剩幾天平均；插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用）。這裡的錢都是「從那個數裡怎麼分」。
+    只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
     #: 夜間工作用的線上模型（要在 llm_runtime_config.json 的 claude.models 上）；錢多到品質階梯最上一級才換 `larger_model`

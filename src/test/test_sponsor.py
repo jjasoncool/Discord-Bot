@@ -23,7 +23,7 @@
     額度算還能聊幾則、問幾題（總額剩得比個人少照總額）、重置日與這期總額還剩多少；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
     頻道登記的 key 跟 sponsor_store 同一個
   - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；今天的個人上限扣掉這期已用與自己
-    排著、跑著的研究的預算，這期總額扣掉全部已用與所有研究的預留，不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
+    排著、跑著的研究的預算，這期總額扣掉全部已用、所有研究的預留與夜間正在跑那批還沒花完的預算（照夜間工作區讀），不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
     只有下單的人、只一次、過期取消；取消只能還沒開始的；跑完照結果寫表、清掉題目、報告貼回那一串（做完的照原樣加標題，
     沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳；Hermes 遇錯自己收尾的回答不算報告，照轉送端點
     記的原因講）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
@@ -1176,6 +1176,19 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.jobs.with_status = with_status
         quote = await self.research.order(OWNER, THREAD, "題目")
         self.assertIn("前面還有 1 件", quote.text)
+
+    async def test_a_running_nightly_batch_counts_against_the_pool(self):
+        # 夜間正在跑的那批也從這期總額拿錢：它還沒花完的預算要扣掉，不然確認時看起來夠、跑到一半被總額擋下
+        self.jobs.add(HermesJob(job_id="job-nightly-r1-b1", kind="nightly", workspace="nightly", user_id=None,
+                                thread_id=None, model="m", status="running", topic="夜間", budget_usd=1.5, max_seconds=60,
+                                created_at=NOW))
+        self.ledger.refs["job-nightly-r1-b1"] = 0.5
+        self.ledger.used, self.ledger.pool = 0.0, 99.0            # 總額剩 1.0，夜間那批還要 1.0：不扣的話照樣收單
+        self.assertIn("不夠交辦研究", await self.research.order(OWNER, THREAD, "題目"))
+        self.assertIn("nightly", self.ledger.workspaces, "夜間那件的花費照夜間工作區讀")
+        self.ledger.pool = 96.0                                   # 總額剩 4：扣掉夜間的 1.0 還夠一件
+        quote = await self.research.order(OWNER, THREAD, "題目二")
+        self.assertEqual(2.0, self.jobs.get(quote.job_id).budget_usd)
 
     async def test_confirming_is_for_the_orderer_once_and_before_it_expires(self):
         quote = await self.research.order(OWNER, THREAD, "題目")

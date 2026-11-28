@@ -170,9 +170,10 @@ class Research:
 
     # ── 額度 ──
     async def _reservations(self, *, exclude: Optional[str] = None) -> dict[Optional[str], float]:
-        """每位乾爹的預留（還沒過期的報價、排著的算整個預算；跑著的算預算減掉用量帳上已花的）。"""
+        """每位乾爹的預留（還沒過期的報價、排著的算整個預算；跑著的算預算減掉用量帳上已花的）。夜間正在跑的那批也算進
+        總額的預留（鍵是 None）：兩邊從同一個這期總額拿錢，不扣的話確認時看起來夠、跑到一半被總額擋下。"""
         fresh = self.now() - timedelta(minutes=self.settings.research_quote_minutes)
-        return await unspent_promises(self.jobs, self.ledger, kinds=("research",), quoted_after=fresh,
+        return await unspent_promises(self.jobs, self.ledger, kinds=("research", "nightly"), quoted_after=fresh,
                                       exclude=exclude)
 
     async def _available(self, user_id: str, *, exclude: Optional[str] = None) -> float:

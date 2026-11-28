@@ -1287,14 +1287,34 @@ def quality_for(per_term_usd: float, settings) -> Quality:
 # ── 外面的東西：每一個都只在這裡叫，測試換掉這幾個名字 ──
 
 async def _budget_today():
-    """用量帳算的「今天」：夜間工作區今天還能花多少（`nightly_usd`，插話與本地 /askai 記在夜間的網搜備援也扣掉了、
-    顧到這期剩幾天）。"""
+    """用量帳算的「今天」：夜間工作今天還能花多少（`nightly_usd`：替乾爹留了、顧到這期剩幾天、不超過這期還沒用的）。
+    插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用，不扣夜間今天的。"""
     from services.claude_usage import get_ledger
     return await get_ledger().abudget_today()
 
 
 async def _spendable() -> float:
-    return max(0.0, float((await _budget_today()).nightly_usd))
+    """今天夜間還能花多少：用量帳的 `nightly_usd`，再扣掉交辦研究已經答應、還沒花掉的（兩邊從同一個這期總額拿錢：不扣的話
+    夜間可能把乾爹確認過的那件研究要用的錢花掉，研究跑到一半被這期總額擋下）。"""
+    today = await _budget_today()
+    left = float(today.nightly_usd)
+    promised = await _research_promised()
+    if promised:
+        left = min(left, float(today.total_usd) - float(today.spent_usd) - promised)
+    return max(0.0, left)
+
+
+async def _research_promised() -> float:
+    """交辦研究排著、跑著還沒花掉的預算（報價還沒確認的不算）；讀不到工作表或帳回 0、記一行（錢照用量帳擋，最多是研究
+    跑到一半被這期總額擋下）。"""
+    from services.claude_usage import LedgerError, get_ledger
+    from services.hermes_jobs import HermesJobStore, HermesStoreError, unspent_promises
+
+    try:
+        return sum((await unspent_promises(HermesJobStore(), get_ledger(), kinds=("research",))).values())
+    except (HermesStoreError, LedgerError) as exc:
+        logger.warning("夜間資料庫：讀不到交辦研究的預留：%s", exc)
+        return 0.0
 
 
 async def _job_usage(job_id: str):

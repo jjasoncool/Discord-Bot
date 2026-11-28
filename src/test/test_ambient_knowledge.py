@@ -31,7 +31,7 @@
   - 晚上那輪：開關關著、清單沒設完全不碰資料庫；總開關是群主關的不寫紀錄；金鑰不齊記一輪失敗並私訊；送出前每則重讀原文
     （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
-    手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分、不到門檻就停並私訊；一批沒答好不標
+    手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分（扣掉交辦研究答應出去還沒花的）、不到門檻就停並私訊；一批沒答好不標
     查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算）、備份
     最近成功過（備份好了、開關不是 on 就解除備份那則警告）；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
@@ -1079,10 +1079,12 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
                         _sample(6, 106, guild=2)]
         self.alerts = []
         self.spendable = [1.6]
+        self.pool_spent, self.promised = 0.0, 0.0
         patches = [
             mock.patch.object(ak, "collecting", return_value={11}),
             mock.patch.object(ak, "_not_ready", return_value=None),
             mock.patch.object(ak, "_budget_today", side_effect=self._budget),
+            mock.patch.object(ak, "_research_promised", side_effect=self._promised),
             mock.patch.object(ak, "_job_usage", mock.AsyncMock(return_value=None)),
             mock.patch.object(ak, "_messages_by_id", side_effect=lambda ids: {i: r for i, r in self.rows.items() if i in ids}),
             mock.patch.object(ak, "_earliest_mention", return_value={}),
@@ -1104,7 +1106,10 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
 
     async def _budget(self):
         value = self.spendable.pop(0) if len(self.spendable) > 1 else self.spendable[0]
-        return SimpleNamespace(nightly_usd=value)
+        return SimpleNamespace(nightly_usd=value, total_usd=200.0, spent_usd=self.pool_spent)
+
+    async def _promised(self):
+        return self.promised
 
     async def _page(self, session, url, **kwargs):
         if "a.example" in url or "b.example" in url:
@@ -1310,6 +1315,17 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("failed", "quota"), (outcome.status, outcome.failure))
         self.assertIn(("knowledge", "evening"), [a[:2] for a in self.alerts])
 
+    async def test_money_promised_to_research_is_not_spent_by_the_night(self):
+        # 這期總額剩 1.5，乾爹確認過的研究還要 1.2：夜間只剩 0.3，不到一批
+        self.spendable, self.pool_spent, self.promised = [1.6], 198.5, 1.2
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        runner = _Runner(_result(_answer(GOOD_ITEM)))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual([], runner.specs, "研究答應出去的錢夜間不能用")
+        self.assertEqual("money", outcome.failure)
+        self.promised = 0.0
+        self.assertEqual(1.6, await ak._spendable(), "沒有研究在排時照用量帳的今天夜間能花的")
+
     async def test_a_completed_job_with_a_relay_failure_is_still_checked_but_counts_as_failed(self):
         store = _NightStore(candidates=[_candidate(samples=self.samples)])
         runner = _Runner(_result(_answer(GOOD_ITEM), failure=("claude_unavailable", "job_budget")))
@@ -1402,6 +1418,7 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
         patches = [
             mock.patch.object(ak, "_not_ready", return_value=None),
             mock.patch.object(ak, "_budget_today", mock.AsyncMock(return_value=SimpleNamespace(nightly_usd=1.6))),
+            mock.patch.object(ak, "_research_promised", mock.AsyncMock(return_value=0.0)),
             mock.patch.object(ak, "_job_usage", mock.AsyncMock(return_value=None)),
             mock.patch.object(ak, "_member_parts", return_value=["糯糯"]),
             mock.patch.object(ak, "_sleep", side_effect=self._sleep),
