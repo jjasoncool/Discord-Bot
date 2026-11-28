@@ -53,6 +53,7 @@
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；`failure_kind(result)`；
   `last_outcomes()`（這個行程裡各種最近一輪）；`main_guild(bot)`；`job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
+  `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
   常數 `FEATURE_EVENING`、`FEATURE_MORNING`、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
 - 排程：`schedule_loop(bot, backup_ok=)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
   `next_window_start`。
@@ -84,7 +85,8 @@
   線上模型或 Hermes 的金鑰不齊記一輪失敗並私訊群主。錢每輪問用量帳今天夜間還能花多少（`_budget_today` 是唯一叫它的地方），
   晚上先替還沒跑的早上留一份，剩的照詞數分給每一批（分到的不到 `min_batch_usd` 時給 `min_batch_usd`），剩的不到
   `min_batch_usd` 就不開新的一批並私訊一次。
-- 開寫入（on）也先照跑不寫，直到照跑不寫的晚上那輪做完 `dry_run_nights_before_on` 晚、而且每日備份最近成功過。照跑不寫時
+- 開寫入（on）也先照跑不寫，直到照跑不寫的晚上那輪做完 `dry_run_nights_before_on` 晚（真的核對過詞的晚上才算）、
+  而且每日備份最近成功過。照跑不寫時
   詞、別名、詞義、佐證、事件、人物、熱度一列都不寫，結果只記在執行紀錄的 detail（主控台列「會升」的那幾條）。
 - 送出前每則訊息重讀原始訊息表：被刪的、別的伺服器的、內文已經沒有這個詞的不送，改過的用現在的內容；頻道要讀得到
   （排除的、私人討論串、快取裡找不到的討論串都不讀，找不到的另外數）；提及、自訂表情、防雷拿掉，不送 Discord id、作者、
@@ -1676,15 +1678,22 @@ def _report(outcome: RoundOutcome) -> None:
         owner_alerts.inform(ALERT_KIND, outcome.kind, f"📚 夜間資料庫{word}那輪恢復正常")
 
 
+def dry_run_nights(store) -> int:
+    """照跑不寫的晚上那輪做完、而且真的核對過至少一項的有幾晚：開寫入的守門與狀態面板都數這個。沒有要查的詞、樣本都濾掉、
+    錢不夠一批的晚上什麼都沒看到，不算（不然三晚空跑完就開始寫）。同步，呼叫端丟執行緒。"""
+    return store.count_runs("evening", mode="dry_run", min_checked=1)
+
+
 async def write_mode(deps: NightDeps, mode: str) -> tuple[str, Optional[str]]:
-    """開關是 on 也先照跑不寫，直到兩件事都成立：照跑不寫的晚上那輪已經做完 `dry_run_nights_before_on` 晚、每日備份最近
+    """開關是 on 也先照跑不寫，直到兩件事都成立：照跑不寫的晚上那輪已經做完 `dry_run_nights_before_on` 晚（`dry_run_nights`：
+    真的核對過詞的才算）、每日備份最近
     成功過（`backup_ok`，由介面層交進來：備份狀態檔只有狀態面板在讀；沒交、看不出來都算沒有）。回（這一輪的模式, 為什麼
     沒寫入）。備份那則警告在不用看備份（開關不是 on）、或備份好了的時候解除：不然面板那一項一直黃著。"""
     if mode != "on":
         owner_alerts.resolve(ALERT_KIND, "backup")
         return mode, None
     s = deps.settings
-    done = await asyncio.to_thread(deps.store.count_runs, "evening", mode="dry_run")
+    done = await asyncio.to_thread(dry_run_nights, deps.store)
     if done < s.dry_run_nights_before_on:
         return "dry_run", f"照跑不寫才做完 {done} 晚（要 {s.dry_run_nights_before_on} 晚才寫入）"
     if deps.backup_ok is None or not deps.backup_ok():

@@ -648,7 +648,7 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
     try:
         latest = await asyncio.to_thread(store.last_runs)
         counts = await asyncio.to_thread(store.sense_counts)
-        dry_nights = await asyncio.to_thread(store.count_runs, "evening", mode="dry_run")
+        dry_nights = await asyncio.to_thread(ambient_knowledge.dry_run_nights, store)
         week = await asyncio.to_thread(store.runs_since, datetime.now(APP_TZ) - timedelta(days=7),
                                        kinds=("evening", "morning"), detail=True)
     except KnowledgeStoreError as exc:

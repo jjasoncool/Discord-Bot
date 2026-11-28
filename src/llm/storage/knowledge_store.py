@@ -33,7 +33,7 @@
   - 執行紀錄：`start_run(kind, mode=)` → id（種類 `RUN_KINDS`、模式 `RUN_MODES`）、`progress_run(run_id, **欄位)`（做完一批
     記進度）、`finish_run(run_id, status=, **欄位)`（狀態只收 `RUN_STATUSES`；`detail` 存成 JSON）、`last_runs()`（早上、晚上、
     本地補寫各最近一輪，狀態面板）、`runs_since(since, kinds=, detail=)`（`detail=True` 連 JSON 一起回）、
-    `count_runs(kind, mode=, status=)`（照跑不寫做完幾晚）、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
+    `count_runs(kind, mode=, status=, min_checked=)`（照跑不寫做完幾晚）、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
   - `sense_counts()`：各狀態的詞義數（狀態面板）。
 - 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`；
   `KnowledgeStoreError`：連不上資料庫、SQL 出錯。
@@ -339,7 +339,7 @@ FROM (
 ) h
 WHERE e.id = h.id AND e.heat IS DISTINCT FROM h.people::double precision
 """
-_SQL_COUNT_RUNS = "SELECT count(*) FROM knowledge.runs WHERE kind = %s AND mode = %s AND status = %s"
+_SQL_COUNT_RUNS = "SELECT count(*) FROM knowledge.runs WHERE kind = %s AND mode = %s AND status = %s AND checked >= %s"
 _SIGHTING_COLUMNS = ("term", "term_key", "origin", "query", "results", "quote", "guild_id", "channel_id", "thread_id",
                      "message_id", "author_id", "seen_on")
 # 同一個來源、同一則、同一個詞已經有一列時不另記；那列沒有查詢字、這次有，就把查詢字與前幾筆補進去（/askai 的問句
@@ -856,13 +856,14 @@ class KnowledgeStore(PgStore):
             return [dict(zip(columns, row)) for row in cur.fetchall()]
 
     @_db_errors
-    def count_runs(self, kind: str, *, mode: str, status: str = "done") -> int:
-        """這一種、這個模式、這個狀態的有幾輪（開寫入前要照跑不寫做完幾晚）。"""
+    def count_runs(self, kind: str, *, mode: str, status: str = "done", min_checked: int = 0) -> int:
+        """這一種、這個模式、這個狀態、核對過至少 `min_checked` 項的有幾輪（開寫入前要照跑不寫做完幾晚：沒送出任何詞的
+        晚上不算）。"""
         if kind not in RUN_KINDS or mode not in RUN_MODES or status not in RUN_STATUSES:
             raise ValueError(f"不認得的種類、模式或狀態：{kind}／{mode}／{status}")
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_COUNT_RUNS, (kind, mode, status))
+            cur.execute(_SQL_COUNT_RUNS, (kind, mode, status, int(min_checked)))
             return int(cur.fetchone()[0])
 
     @_db_errors

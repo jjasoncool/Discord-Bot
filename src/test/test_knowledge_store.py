@@ -158,6 +158,10 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.store.runs_since(when)
         self.assertNotIn("detail", self.db.statements[-1])
         self.assertEqual(7, self.store.count_runs("evening", mode="dry_run"))
+        self.assertEqual(("evening", "dry_run", "done", 0), self.db.params[-1])
+        self.store.count_runs("evening", mode="dry_run", min_checked=1)
+        self.assertIn("checked >= %s", self.db.statements[-1])
+        self.assertEqual(("evening", "dry_run", "done", 1), self.db.params[-1], "沒核對過任何一項的不算")
         for kind, mode, status in (("noon", "dry_run", "done"), ("evening", "off", "done"), ("evening", "on", "half")):
             with self.assertRaises(ValueError):
                 self.store.count_runs(kind, mode=mode, status=status)

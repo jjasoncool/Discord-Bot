@@ -32,7 +32,7 @@
     （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
     手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分、不到門檻就停並私訊；一批沒答好不標
-    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚、備份
+    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算）、備份
     最近成功過（備份好了、開關不是 on 就解除備份那則警告）；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
     不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
@@ -924,9 +924,11 @@ class _NightStore:
     WRITES = ("upsert_term", "add_alias", "write_sense", "confirm_draft", "set_sense_status", "add_evidence", "add_event",
               "upsert_entity", "add_event_sources", "refresh_heat")
 
-    def __init__(self, *, candidates=(), drafts=(), due=(), dry_runs=5, manual=()):
+    def __init__(self, *, candidates=(), drafts=(), due=(), dry_runs=5, empty_dry_runs=0, manual=()):
         self.calls = []
-        self.candidates, self.drafts, self.due, self.dry_runs = list(candidates), list(drafts), list(due), dry_runs
+        self.candidates, self.drafts, self.due = list(candidates), list(drafts), list(due)
+        # 照跑不寫做完的晚上那輪各核對了幾項：dry_runs 晚各一項、empty_dry_runs 晚什麼都沒送
+        self.dry_nights = [1] * dry_runs + [0] * empty_dry_runs
         self.manual = set(manual)
         self.finished = {}
         self.progress = []
@@ -942,8 +944,8 @@ class _NightStore:
     def names(self):
         return [name for name, _a, _k in self.calls]
 
-    def count_runs(self, kind, *, mode, status="done"):
-        return self.dry_runs
+    def count_runs(self, kind, *, mode, status="done", min_checked=0):
+        return sum(checked >= min_checked for checked in self.dry_nights)
 
     def start_run(self, kind, *, mode):
         self.calls.append(("start_run", (kind,), {"mode": mode}))
@@ -1220,6 +1222,15 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         outcome, _ = await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))), backup=False)
         self.assertEqual("dry_run", outcome.mode)
         self.assertIn(("knowledge", "backup"), [a[:2] for a in self.alerts])
+
+    async def test_dry_run_nights_that_sent_nothing_do_not_count(self):
+        """沒有要查的詞、樣本都濾掉、錢不夠一批的晚上什麼結果都沒看到：不算在「照跑不寫做完幾晚」裡。"""
+        self.mode = "on"
+        store = _NightStore(candidates=[_candidate(samples=self.samples)], dry_runs=2, empty_dry_runs=5)
+        outcome, _ = await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))))
+        self.assertEqual("dry_run", outcome.mode)
+        self.assertNotIn("write_sense", store.names())
+        self.assertIn("2 晚", store.finished["detail"]["mode_note"])
 
     async def test_drafts_are_confirmed_when_they_pass_and_retired_when_not(self):
         from llm.storage.knowledge_store import Draft

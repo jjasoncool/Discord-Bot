@@ -265,7 +265,9 @@ def main() -> int:
                 event_heat = cur.fetchone()[0]
             check("熱度：講到的人數（詞義看詞與別名、事件看人物的名字與別名）", senses_changed >= 1 and sense_heat >= 2
                   and event_heat >= 1 and events_changed >= 1)
-            check("照跑不寫做完幾晚", store.count_runs("evening", mode="dry_run") == 1
+            check("照跑不寫做完幾晚（核對過幾項以上的才算）", store.count_runs("evening", mode="dry_run") == 1
+                  and store.count_runs("evening", mode="dry_run", min_checked=8) == 1
+                  and store.count_runs("evening", mode="dry_run", min_checked=9) == 0
                   and store.count_runs("evening", mode="on", status="running") >= 1)
             with_detail = store.runs_since(datetime.now(APP_TZ) - timedelta(hours=1), kinds=("evening",), detail=True)
             check("連 detail 一起讀", with_detail and with_detail[0]["detail"] == {"terms": ["何意味"]})
