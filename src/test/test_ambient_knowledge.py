@@ -33,7 +33,7 @@
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
     手寫的詞不動；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分、不到門檻就停並私訊；一批沒答好不標
     查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、額度滿或 Hermes 沒回應整輪停；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚、備份
-    最近成功過；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
+    最近成功過（備份好了、開關不是 on 就解除備份那則警告）；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
     不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
     沒有任何來源時不叫 Hermes
@@ -1594,6 +1594,35 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
             source = f.read()
         self.assertIn("ambient_knowledge.schedule_loop(", source)
         self.assertIn("backup_ok=lambda: admin_status.backup_status(None).level == \"ok\"", source)
+
+
+class BackupWarningTests(unittest.IsolatedAsyncioTestCase):
+    """開寫入時備份最近沒成功：發一則警告、先照跑不寫；備份好了（或開關不是 on）就解除，面板那一項不會一直黃著。"""
+
+    def setUp(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        ak.owner_alerts.reset()
+        self.addCleanup(ak.owner_alerts.reset)
+        self.backup = False
+        self.deps = ak.NightDeps(store=_NightStore(dry_runs=5), jobs=_Jobs(), runner=_Runner(),
+                                 settings=KnowledgeJobSettings(), now=lambda: NOW, backup_ok=lambda: self.backup)
+
+    def warned(self) -> bool:
+        return any((a.kind, a.key) == (ak.ALERT_KIND, "backup") for a in ak.owner_alerts.active())
+
+    async def test_the_warning_clears_once_backups_are_fine(self):
+        self.assertEqual("dry_run", (await ak.write_mode(self.deps, "on"))[0])
+        self.assertTrue(self.warned())
+        self.backup = True
+        self.assertEqual(("on", None), await ak.write_mode(self.deps, "on"))
+        self.assertFalse(self.warned())
+
+    async def test_the_warning_clears_when_the_switch_is_not_on(self):
+        await ak.write_mode(self.deps, "on")
+        self.assertTrue(self.warned())
+        self.assertEqual(("dry_run", None), await ak.write_mode(self.deps, "dry_run"))
+        self.assertFalse(self.warned())
 
 
 class RoundLockTests(unittest.IsolatedAsyncioTestCase):

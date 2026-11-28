@@ -1678,8 +1678,9 @@ def _report(outcome: RoundOutcome) -> None:
 async def write_mode(deps: NightDeps, mode: str) -> tuple[str, Optional[str]]:
     """開關是 on 也先照跑不寫，直到兩件事都成立：照跑不寫的晚上那輪已經做完 `dry_run_nights_before_on` 晚、每日備份最近
     成功過（`backup_ok`，由介面層交進來：備份狀態檔只有狀態面板在讀；沒交、看不出來都算沒有）。回（這一輪的模式, 為什麼
-    沒寫入）。"""
+    沒寫入）。備份那則警告在不用看備份（開關不是 on）、或備份好了的時候解除：不然面板那一項一直黃著。"""
     if mode != "on":
+        owner_alerts.resolve(ALERT_KIND, "backup")
         return mode, None
     s = deps.settings
     done = await asyncio.to_thread(deps.store.count_runs, "evening", mode="dry_run")
@@ -1689,6 +1690,7 @@ async def write_mode(deps: NightDeps, mode: str) -> tuple[str, Optional[str]]:
         owner_alerts.emit(ALERT_KIND, "backup", "📚 夜間資料庫的開關是 on，但每日備份最近沒有成功："
                                                 "先照跑不寫，備份好了下一輪就會寫入", severity="warning")
         return "dry_run", "每日備份最近沒有成功，先只記不寫"
+    owner_alerts.resolve(ALERT_KIND, "backup")
     return "on", None
 
 
