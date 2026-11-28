@@ -634,11 +634,129 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await discord_members.require_access(make_interaction(user_id=0), owner_only=True, allow_dm=True))
 
     def test_home_guild(self):
-        guild = SimpleNamespace(id=1)
-        self.assertIs(discord_members.home_guild(SimpleNamespace(guild=guild, client=SimpleNamespace(guilds=[]))), guild)
-        self.assertIs(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[guild]))), guild)
-        self.assertIsNone(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[guild, guild]))))
-        self.assertIsNone(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[]))))
+        guild = SimpleNamespace(id=1, owner_id=OWNER)
+        foreign = SimpleNamespace(id=2, owner_id=7)
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            self.assertIs(discord_members.home_guild(SimpleNamespace(guild=guild, client=SimpleNamespace(guilds=[]))), guild)
+            self.assertIs(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[guild]))), guild)
+            self.assertIs(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[foreign, guild]))),
+                          guild, "別人把 bot 拉進去的伺服器不算：私訊裡照樣認得出主伺服器")
+            self.assertIsNone(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[guild, guild]))))
+            self.assertIsNone(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[]))))
+
+    def test_only_servers_the_owner_owns_are_served(self):
+        mine, theirs, unknown = (SimpleNamespace(id=1, owner_id=OWNER), SimpleNamespace(id=2, owner_id=7),
+                                 SimpleNamespace(id=3))
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            self.assertTrue(discord_members.guild_allowed(mine))
+            self.assertFalse(discord_members.guild_allowed(theirs))
+            self.assertTrue(discord_members.guild_allowed(unknown), "認不出擁有者的假物件不擋")
+            self.assertTrue(discord_members.guild_allowed(None))
+            self.assertEqual(discord_members.served_guilds(SimpleNamespace(guilds=[theirs, mine])), [mine])
+        with mock.patch.dict(os.environ, {"OWNER_ID": "0"}):
+            self.assertTrue(discord_members.guild_allowed(theirs), "沒設群主分不出誰的伺服器：一律算可以")
+
+    async def test_require_access_refuses_other_peoples_servers(self):
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            inside = make_interaction(user_id=7, dm=False)
+            inside.guild = SimpleNamespace(id=2, owner_id=7)
+            inside.user = SimpleNamespace(id=7, guild_permissions=SimpleNamespace(administrator=True))
+            self.assertFalse(await discord_members.require_access(inside, admin_only=True),
+                             "在自己的伺服器是管理員，不等於是我們的管理員")
+            self.assertEqual(inside.response.send_message.await_args.kwargs["content"], discord_members.FOREIGN_GUILD)
+            self.assertFalse(await discord_members.require_access(inside), "沒要求的操作也不做")
+            home = make_interaction(user_id=7, dm=False)
+            home.guild = SimpleNamespace(id=1, owner_id=OWNER)
+            self.assertTrue(await discord_members.require_access(home))
+
+    async def test_a_server_the_bot_is_not_in_is_refused(self):
+        # 只裝了指令、bot 本人不在的伺服器：互動帶的伺服器是 Discord 給的部分資料，沒有擁有者；要照 bot 的快取認
+        cached = {1: SimpleNamespace(id=1, owner_id=OWNER)}
+        with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
+            outside = make_interaction(user_id=7, dm=False)
+            outside.guild, outside.guild_id, outside.client.get_guild = SimpleNamespace(id=900, owner_id=None), 900, cached.get
+            outside.user = SimpleNamespace(id=7, guild_permissions=SimpleNamespace(administrator=True))
+            self.assertFalse(await discord_members.require_access(outside, admin_only=True), "快取裡沒有：bot 不在那裡")
+            kwargs = outside.response.send_message.await_args.kwargs
+            self.assertEqual((discord_members.FOREIGN_GUILD, True), (kwargs["content"], kwargs["ephemeral"]))
+            home = make_interaction(user_id=7, dm=False)
+            home.guild, home.guild_id, home.client.get_guild = SimpleNamespace(id=1, owner_id=None), 1, cached.get
+            self.assertTrue(await discord_members.require_access(home), "快取裡有、擁有者是群主：照舊放行")
+
+
+class ForeignGuildEntryTests(unittest.IsolatedAsyncioTestCase):
+    """總入口：別人伺服器來的事件整個丟掉（伺服器本身的進出照收）、斜線指令擋下。"""
+
+    def setUp(self):
+        import discord_bot
+        self.discord_bot = discord_bot
+        patcher = mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _guild(gid, owner_id):
+        guild = mock.MagicMock(spec=discord.Guild)
+        guild.id, guild.owner_id = gid, owner_id
+        return guild
+
+    def test_events_from_other_peoples_servers_never_reach_the_handlers(self):
+        from discord.ext import commands as ext_commands
+        home, foreign = self._guild(1, OWNER), self._guild(900, 7)
+        bot = self.discord_bot.bot
+        seen = []
+        with mock.patch.object(ext_commands.Bot, "dispatch", lambda self, name, *a, **k: seen.append(name)), \
+                mock.patch.object(bot, "get_guild", lambda gid: {1: home, 900: foreign}.get(gid)):
+            bot.dispatch("message", SimpleNamespace(guild=foreign))
+            bot.dispatch("raw_reaction_add", SimpleNamespace(guild_id=900))
+            bot.dispatch("voice_state_update", SimpleNamespace(guild=foreign), None, None)
+            self.assertEqual(seen, [], "訊息、raw 事件、成員事件都不往下傳")
+            bot.dispatch("message", SimpleNamespace(guild=home))
+            bot.dispatch("raw_message_delete", SimpleNamespace(guild_id=1))
+            bot.dispatch("message", SimpleNamespace(guild=None))
+            bot.dispatch("guild_join", foreign)
+            bot.dispatch("guild_remove", foreign)
+            bot.dispatch("ready")
+
+            class Odd:
+                @property
+                def guild(self):
+                    raise RuntimeError("壞掉的物件")
+            bot.dispatch("message", Odd())
+        self.assertEqual(seen, ["message", "raw_message_delete", "message", "guild_join", "guild_remove", "ready",
+                                "message"], "主伺服器、私訊、伺服器進出照常；認不出伺服器的照常分派")
+
+    async def test_slash_commands_in_other_peoples_servers_are_refused(self):
+        sent = []
+
+        async def fake_send(interaction, text, **kwargs):
+            sent.append(text)
+        check = self.discord_bot.GuardedTree.interaction_check
+        with mock.patch.object(self.discord_bot, "safe_send_interaction_message", fake_send):
+            self.assertFalse(await check(None, SimpleNamespace(guild=self._guild(900, 7), command=None)))
+            self.assertEqual(sent, [discord_members.FOREIGN_GUILD])
+            self.assertTrue(await check(None, SimpleNamespace(guild=self._guild(1, OWNER), command=None)))
+            self.assertTrue(await check(None, SimpleNamespace(guild=None, command=None)), "私訊照各指令自己的規則")
+            self.assertFalse(await check(None, SimpleNamespace(guild=self._guild(900, 7), command=None,
+                                                               type=discord.InteractionType.autocomplete)))
+        self.assertEqual(len(sent), 1, "自動完成不能回訊息：安靜擋掉")
+
+    async def test_slash_commands_from_a_server_the_bot_is_not_in_are_refused(self):
+        # 只裝了指令、bot 本人不在的伺服器：互動帶的伺服器沒有擁有者，照 bot 的快取認，快取裡沒有就擋
+        sent = []
+
+        async def fake_send(interaction, text, **kwargs):
+            sent.append((text, kwargs.get("ephemeral")))
+        client = SimpleNamespace(get_guild={1: self._guild(1, OWNER)}.get)
+        check = self.discord_bot.GuardedTree.interaction_check
+        with mock.patch.object(self.discord_bot, "safe_send_interaction_message", fake_send):
+            self.assertFalse(await check(None, SimpleNamespace(guild=self._guild(900, None), guild_id=900, client=client,
+                                                               command=None)))
+            self.assertEqual([(discord_members.FOREIGN_GUILD, True)], sent, "只有本人看得到的那句")
+            self.assertTrue(await check(None, SimpleNamespace(guild=self._guild(1, None), guild_id=1, client=client,
+                                                              command=None)), "快取裡有、擁有者是群主")
+            self.assertTrue(await check(None, SimpleNamespace(guild=None, guild_id=None, client=client, command=None)),
+                            "私訊照各指令自己的規則")
 
 
 class SendDmTests(unittest.IsolatedAsyncioTestCase):

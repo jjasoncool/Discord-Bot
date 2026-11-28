@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from utils.logger_config import configure_logging  # import 即套用 settings/logging.json
 from sys_settings.paths import LOGS_DIR
 from utils.utils import CONFIG_FILE, safe_send_interaction_message
+from utils.discord_members import FOREIGN_GUILD, guild_allowed, interaction_allowed, served_guilds
 from llm.sponsor.thread_chat import hand_to_sponsor
 from llm.storage.sponsor_store import is_sponsor_thread
 from services.relay.telegram_relay_service import (
@@ -69,6 +70,42 @@ COMMAND_MODULES = [
     'commands.user_commands'
 ]
 
+#: 伺服器本身的進出事件照常分派：bot 被拉進、離開了哪個伺服器，別人的伺服器的也要收得到
+_GUILD_LIFECYCLE_EVENTS = frozenset({"guild_join", "guild_remove", "guild_available", "guild_unavailable", "guild_update"})
+
+
+def _event_guild(bot, args) -> "discord.Guild | None":
+    """事件來自哪個伺服器：訊息、成員、頻道帶 `.guild`，raw 事件帶 `guild_id`；都沒有（私訊、全域事件）回 None。"""
+    for arg in args:
+        if isinstance(arg, discord.Guild):
+            return arg
+        guild = getattr(arg, "guild", None)
+        if isinstance(guild, discord.Guild):
+            return guild
+        guild_id = getattr(arg, "guild_id", None)
+        if isinstance(guild_id, int):
+            found = bot.get_guild(guild_id)
+            if found is not None:
+                return found
+    return None
+
+
+class GuardedTree(app_commands.CommandTree):
+    """斜線指令與右鍵選單的總入口：別人的伺服器一律不處理（那裡的管理員不是我們的管理員）。伺服器照 bot 的快取認
+    （`interaction_allowed`）：只裝了指令、bot 不在的伺服器，互動帶的伺服器沒有擁有者。"""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction_allowed(interaction):
+            return True
+        if getattr(interaction, "type", None) == discord.InteractionType.autocomplete:
+            return False      # 打字時的自動完成不能回訊息，安靜擋掉就好
+        logger.warning("別人的伺服器 %s 有人用指令 %s，已擋下",
+                       getattr(interaction, "guild_id", None) or getattr(interaction.guild, "id", None),
+                       getattr(interaction.command, "qualified_name", None))
+        await safe_send_interaction_message(interaction, FOREIGN_GUILD, ephemeral=True)
+        return False
+
+
 # 建立機器人實例
 class MyBot(commands.Bot):
     def __init__(self):
@@ -79,6 +116,7 @@ class MyBot(commands.Bot):
         super().__init__(
             command_prefix=commands.when_mentioned, help_command=None, intents=intents,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+            tree_cls=GuardedTree,
         )
         self.echo_tracker = {}
         self.ambient_tracker = {}  # 功能二：per-channel 插話冷卻/計數狀態
@@ -87,6 +125,19 @@ class MyBot(commands.Bot):
         self.start_telegram_relay = lambda: auto_start_telegram_relay(self)
         self.telegram_relay_worker = None
         self._shutdown_started = False
+
+    def dispatch(self, event_name: str, /, *args, **kwargs) -> None:
+        """事件的總入口：別人把 bot 拉進去的伺服器來的事件（訊息、反應、成員進出、語音…）整個丟掉，
+        `on_message` 與各 cog 的監聽都收不到：那邊的訊息不讀、不存、不叫模型。只放行伺服器本身的進出事件。"""
+        if event_name not in _GUILD_LIFECYCLE_EVENTS:
+            try:
+                guild = _event_guild(self, args)
+            except Exception:  # 邊界：認不出伺服器就照常分派；總入口出錯整個 bot 會收不到任何事件
+                logger.exception("事件 %s 認不出是哪個伺服器，照常分派", event_name)
+                guild = None
+            if guild is not None and not guild_allowed(guild):
+                return
+        super().dispatch(event_name, *args, **kwargs)
 
     async def setup_hook(self):
         logger.info("正在載入指令模組...")
@@ -230,7 +281,7 @@ async def _preload_stickers() -> None:
     """預載貼圖描述快取：向 Discord 要清單是介面層的事，快取本身（技術層）不認 Discord。"""
     from llm.preprocess.sticker_cache import remember as remember_stickers
     loaded = 0
-    for guild in bot.guilds:
+    for guild in served_guilds(bot):
         try:
             loaded += remember_stickers(await guild.fetch_stickers())
         except Exception as exc:
@@ -241,7 +292,7 @@ async def _preload_stickers() -> None:
 def _prime_delete_audit() -> None:
     """記下審核日誌的基準，之後才分得出刪除是作者自己刪的、還是管理員刪的（記好了就不再記）。"""
     from llm.storage.raw_message_store import prime_delete_audit
-    for guild in bot.guilds:
+    for guild in served_guilds(bot):
         spawn(prime_delete_audit(guild), name="審核日誌基準")
 
 
@@ -308,7 +359,7 @@ async def _export_member_name_parts() -> None:
     from llm.persona.member_names import export_name_parts
     from sys_settings.time_settings import APP_TZ
     parts: set[str] = set()
-    for guild in bot.guilds:
+    for guild in served_guilds(bot):
         parts |= await name_parts_for(guild, [member.id for member in guild.members])
     await asyncio.to_thread(export_name_parts, parts, updated_at=datetime.now(APP_TZ).isoformat())
 
@@ -627,7 +678,7 @@ async def on_raw_reaction_remove(payload):
 def _refresh_person_anchors() -> None:
     """prompt 裡「名字#尾碼」的撞號名單跟著成員名單走（見 `llm.preprocess.person_anchor`）。"""
     from llm.preprocess import person_anchor
-    person_anchor.refresh(m.id for g in bot.guilds for m in g.members)
+    person_anchor.refresh(m.id for g in served_guilds(bot) for m in g.members)
 
 
 @bot.event
