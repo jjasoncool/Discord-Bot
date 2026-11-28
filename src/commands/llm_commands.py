@@ -5,6 +5,7 @@ import contextlib
 import functools
 import json
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
@@ -18,6 +19,7 @@ from llm.persona.persona_card_builder import extract_mentioned_user_ids
 from llm.retrievers.context_retriever import retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
 from llm.retrievers.intel import FETCH_TOOL, run_with_intel
+from llm.retrievers.intel.client import intel_rules
 from llm.retrievers.images.document_images import DocumentImages
 from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
@@ -33,8 +35,10 @@ from llm.retrievers.web import (
     WebRetrievalOutcome, WebSearchTools, fallback_sources, format_web_context_lines, screen_query, search_web, should_search,
     source_note, with_fallback,
 )
+from llm.retrievers.web.tools import WEB_SEARCH_TOOL
 from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
+from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, query_names_member
 from llm.preprocess import person_anchor
@@ -52,12 +56,18 @@ from llm.preprocess.vision_image import (
 )
 from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_line, personal_notices
 from services.llm_proxy import claude_web_fallback
-from services.llm_service import ClaudeCall, LLMService, claude_call, model_swap_in_progress
+from services.hermes_jobs import HermesJobs, JobResult, JobSpec
+from services.llm_service import (
+    PROMPT_FIELDS, ClaudeCall, ClaudeUnavailable, GenerateReplyResult, LLMService, check_claude_request, claude_call,
+    claude_failure_result, hermes_job_input, hermes_reply_result, model_swap_in_progress,
+)
 from sys_settings import switches
 from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
     is_claude_model,
 )
+from sys_settings.hermes_settings import HermesSettings
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL
 from sys_settings.sponsor_settings import SPONSOR_MODELS
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import asker_profile_block, persona_system, today_label
@@ -78,6 +88,7 @@ WEB_SETTINGS = AskAIWebSettings()
 INTEL_SETTINGS = AskAIIntelSettings()
 CHAT_SEARCH_SETTINGS = AskAIChatSearchSettings()
 IMAGE_SETTINGS = AskAIImageReadSettings()
+HERMES_SETTINGS = HermesSettings()
 PROMPT_FILE_PATH = Path(ASKAI_SETTINGS.prompt_file_path)
 IDENTITY_FILE_PATH = Path(ASKAI_SETTINGS.identity_file_path)
 GUARDRAILS_FILE_PATH = Path(ASKAI_SETTINGS.guardrails_file_path)
@@ -96,6 +107,9 @@ PREMIUM_PAUSED = f"{REASON_PAUSED}，這次用本地模型回答。"
 PREMIUM_PERSON_QUOTA = f"{REASON_PERSON_QUOTA}，這次用本地模型回答。"
 PREMIUM_POOL_QUOTA = f"{REASON_POOL_QUOTA}，這次用本地模型回答。"
 PREMIUM_UNAVAILABLE = f"{REASON_UNAVAILABLE}，這次用本地模型回答。"
+#: /askai 開始處理時那則只有本人看得到的訊息；高階題交給 Hermes、對話的位子都滿了時先改成排隊中
+ASKAI_THINKING = "🔄 AI 思考中，請耐心等候..."
+ASKAI_QUEUED = "⏳ 線上模型這時候比較忙，排隊中…輪到你會自動開始。"
 #: 在乾爹串裡用 /askai 的回話：串的內容不能進 /askai 的紀錄
 IN_SPONSOR_THREAD = "這裡是乾爹串，直接在串裡問就好，不用 /askai。"
 
@@ -410,13 +424,69 @@ class _AskaiInputs:
 @dataclass
 class AskaiToolSet:
     """一題交給模型的工具（`LLMCommands.askai_tools` 建、`tool_reply` 用；/askai 與乾爹串共用）：情報開關與查了什麼
-    （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖；沒開的是 None。"""
+    （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖；沒開的是 None。`hermes`：這題交給 Hermes（建工具時就決定，
+    `tool_reply` 照它走，兩邊不會因為中途改了開關而不一致）。"""
 
     intel_mode: str
     intel_meta: dict[str, object]
     web: Any = None
     chat: Any = None
     image_session: Any = None
+    hermes: bool = False
+
+
+@dataclass(frozen=True)
+class HermesToolPlan:
+    """一題交給 Hermes 時的工具（`hermes_tool_plan` 建）：`runner` 是 bot 工具端點替這件執行的那組（聊天搜尋、讀圖；
+    沒有就 None），`tool_names` 是它的工具名；`allowed` 是轉送端點放行的工具（Hermes 叫 Claude 時帶的名字），名單上
+    其他的轉送前拿掉；`rules` 是接在系統提示詞後面的使用規則。"""
+
+    runner: Any
+    tool_names: frozenset[str]
+    allowed: frozenset[str]
+    rules: str
+
+
+#: 規則檔裡寫的工具名：情報的兩個（search-mcp 的名字）、網搜（/askai 的 web_search，Hermes 那邊是 search-mcp 的
+#: internet_search，參數一樣）
+_INTEL_SEARCH = "search"
+_WEB_TOOL = WEB_SEARCH_TOOL["function"]["name"]
+
+
+def hermes_tool_plan(tools: AskaiToolSet, settings: HermesSettings | None = None) -> HermesToolPlan:
+    """`askai_tools(hermes=True)` 建的那組 → 交給 Hermes 時的工具。開關跟直接打 Claude 一樣：情報開著放行搜尋與讀全文，
+    網搜只在工具模式放行（關鍵字模式已經先查好放進提示詞），聊天搜尋、讀圖有建才放行。Hermes 直接叫 search-mcp，
+    情報與網搜不經 bot；bot 自己的只有聊天搜尋與讀圖。規則照直接打 Claude 的順序接（情報、網搜、聊天搜尋、讀圖），
+    最後一行對照規則裡的工具名與 Hermes 那邊的名字（`mcp__<條目>__<工具>`）。"""
+    settings = settings or HERMES_SETTINGS
+    wire = {name.split("__")[-1]: name for name in settings.chat_tools}
+    image_tools = tools.image_session.tools if tools.image_session is not None else None
+    offered: list[tuple[str, str]] = []      # （規則裡的名字, Hermes 那邊的工具名）
+    rules: list[str] = []
+    if tools.intel_mode == "on":
+        offered += [(_INTEL_SEARCH, wire.get(_INTEL_SEARCH)), (FETCH_TOOL, wire.get(FETCH_TOOL))]
+        rules.append(intel_rules(INTEL_SETTINGS))
+    if tools.web is not None:
+        offered.append((_WEB_TOOL, wire.get(INTERNET_SEARCH_TOOL)))
+        rules.append(tools.web.instructions)
+    bot_tools = [runner for runner in (tools.chat, image_tools) if runner is not None]
+    for runner in bot_tools:
+        offered += [(name, wire.get(name)) for name in _tool_names(runner)]
+        rules.append(runner.instructions)
+    offered = [(name, wired) for name, wired in offered if wired]
+    if offered:
+        rules.append("這次的工具在你那邊的名字：" + "、".join(f"{name}＝{wired}" for name, wired in offered)
+                     + "。上面的規則用的是等號前面的名字。")
+    return HermesToolPlan(
+        runner=combine_runners(*bot_tools),
+        tool_names=frozenset(name for runner in bot_tools for name in _tool_names(runner)),
+        allowed=frozenset(wired for _name, wired in offered),
+        rules="\n\n".join(text.strip() for text in rules if (text or "").strip()),
+    )
+
+
+def _tool_names(runner) -> list[str]:
+    return [str(tool["function"]["name"]) for tool in runner.tools]
 
 
 _ASKAI_RERANKER = None
@@ -805,9 +875,10 @@ class LLMCommands(commands.Cog):
         """讀圖核心，還沒用過就 None（狀態那一列只讀現況，不為了看狀態去建元件）。"""
         return self._document_images.reader if self._document_images is not None else None
 
-    async def _image_read_session(self, trace_id: str) -> ImageReadSession | None:
+    async def _image_read_session(self, trace_id: str, *, hermes: bool = False) -> ImageReadSession | None:
         """開關 `askai_image_read_mode` 開著才讀文章裡的圖；讀字模型在不在每題問一次（只查狀態、不叫後端去載入）。
-        準備失敗就這題不讀圖、照原本的方式回答。開關關著時順手解除讀圖留著的警報（關了就不會再讀圖）。"""
+        準備失敗就這題不讀圖、照原本的方式回答。開關關著時順手解除讀圖留著的警報（關了就不會再讀圖）。
+        `hermes`：這題交給 Hermes（它自己叫 search-mcp 讀全文，圖上的字只能經讀圖工具給）。"""
         if switches.current().askai_image_read_mode != "on":
             for key in ("ocr", "store"):
                 owner_alerts.resolve(IMAGE_ALERT_KIND, key)
@@ -815,7 +886,7 @@ class LLMCommands(commands.Cog):
         try:
             images = self._image_reading()
             ocr_model = await images.reader.available_ocr()
-            return ImageReadSession(images, ocr_model=ocr_model, settings=IMAGE_SETTINGS, trace=trace_id)
+            return ImageReadSession(images, ocr_model=ocr_model, settings=IMAGE_SETTINGS, trace=trace_id, hermes=hermes)
         except Exception:  # 邊界：讀圖準備失敗不影響回答
             logger.exception("askai 讀圖準備失敗 trace=%s，這題不讀圖", trace_id)
             return None
@@ -944,7 +1015,7 @@ class LLMCommands(commands.Cog):
 
         cancel_view = _AskaiCancelButton(interaction.user.id, cancel_event) if cancel_event else None
         thinking_msg = await interaction.followup.send(
-            "🔄 AI 思考中，請耐心等候...",
+            ASKAI_THINKING,
             ephemeral=True,
             view=cancel_view,
             wait=True,
@@ -983,9 +1054,10 @@ class LLMCommands(commands.Cog):
         notes = [note] if note else []
         if inputs.claude is not None:
             notes += [notice_line(n) for n in personal_notices(inputs.claude.notices, interaction.user.id)]
-        # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫）
+        # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫，交給 Hermes 的記在 claude）
         sources = [] if result.error_kind else fallback_sources(
-            [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])])
+            [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])],
+            also=inputs.claude.sources if inputs.claude is not None else ())
         if sources:
             notes.append(source_note(sources))
         # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
@@ -1166,9 +1238,18 @@ class LLMCommands(commands.Cog):
                 except Exception:
                     pass
 
+        # 交給 Hermes 的對話位子都滿了：「思考中」那則先改成排隊中，開始了再改回來（取消按鈕留著）
+        async def queued() -> None:
+            if thinking_msg:
+                await thinking_msg.edit(content=ASKAI_QUEUED)
+
+        async def started() -> None:
+            if thinking_msg:
+                await thinking_msg.edit(content=ASKAI_THINKING)
+
         llm_result = await self.tool_reply(
             tools, question=inputs.resolved_question, claude=inputs.claude, cancel_event=cancel_event,
-            trace_id=inputs.trace_id, on_lost=lost,
+            trace_id=inputs.trace_id, on_lost=lost, on_queued=queued, on_started=started,
             prompt=inputs.llm_question,
             system=inputs.system_prompt,
             chat_context=inputs.chat_context,
@@ -1204,16 +1285,20 @@ class LLMCommands(commands.Cog):
         return llm_result, tools.intel_meta, tools.web
 
     async def askai_tools(self, *, guild, user, model: str | None, trace_id: str, mention_ids=(),
-                          ref: str | None = None) -> "AskaiToolSet":
+                          ref: str | None = None, hermes: bool | None = None) -> "AskaiToolSet":
         """這一題交給模型的工具，照各自的開關（/askai 與乾爹串共用）：遊戲情報、網路搜尋（工具模式）、聊天紀錄搜尋、
         讀文章裡的圖。`user` 是發問的人：名字檢查、聊天搜尋看得到的頻道、Claude 網搜備援算誰的都照他；`mention_ids`
-        是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串（沒給用 trace_id）。"""
+        是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串（沒給用 trace_id）。`hermes`：這題交給
+        Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）；沒給就照模型與開關 `claude_route` 決定
+        （Claude 清單上的模型、開關是 hermes）。"""
+        if hermes is None:
+            hermes = is_claude_model(model) and switches.current().claude_route == "hermes"
         # 查遊戲情報（llm.retrievers.intel → search-mcp）：開關開著才連；連不上就照原本的方式回答。
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
         # 讀文章裡的圖：圖來自情報工具讀的文章，情報關著就不讀。有讀字模型時讀全文就附上圖上的字；
         # 沒有時給主模型讀圖工具：一般的輪數多給一輪，只叫讀圖工具的那幾輪另外算（不佔搜尋、讀全文的輪數）
-        image_session = await self._image_read_session(trace_id) if intel_mode == "on" else None
+        image_session = await self._image_read_session(trace_id, hermes=hermes) if intel_mode == "on" else None
         # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
         web_mode = switches.current().askai_web_search_mode
         web_tools = WebSearchTools(
@@ -1235,19 +1320,23 @@ class LLMCommands(commands.Cog):
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )
         return AskaiToolSet(intel_mode=intel_mode, intel_meta={"mode": intel_mode}, web=web_tools, chat=chat_tools,
-                            image_session=image_session)
+                            image_session=image_session, hermes=hermes)
 
     async def tool_reply(self, tools: "AskaiToolSet", *, question: str, claude: ClaudeCall | None,
                          cancel_event: asyncio.Event | None, trace_id: str, on_lost=None, log_queries: bool = True,
-                         **reply_kwargs):
+                         on_queued=None, on_started=None, **reply_kwargs):
         """帶著 `tools` 叫 `generate_reply`（情報、網搜、聊天搜尋、讀圖同一個工具輪），回結果；使用者按取消、或不是
         使用者按的取消（底層連線出錯時的連帶取消，先叫 `on_lost`）回 None。`claude` 給了就照它算帳（要在建 task
         之前設好：task 建立時複製當下的 context）。`log_queries=False` 時 log 只記次數不記查詢字（乾爹串的內容不進紀錄）。
-        `reply_kwargs` 是交給 `generate_reply` 的其他參數（題目、系統提示詞、上下文、模型…）。"""
+        `reply_kwargs` 是交給 `generate_reply` 的其他參數（題目、系統提示詞、上下文、模型…）。
+        工具是照 Hermes 建的（`tools.hermes`）而且有 `claude`：這題開成一件 Hermes 的對話工作（`_hermes_job`），結果
+        換成跟 `generate_reply` 一樣的樣子；花費、新跨過的門檻、網搜來源記進 `claude`。對話的位子滿了先叫 `on_queued()`、
+        開成時叫 `on_started()`（呼叫端顯示、收回排隊中；直接打 Claude 時不叫）。"""
         intel_mode, intel_meta = tools.intel_mode, tools.intel_meta
         image_session = tools.image_session
         image_tools = image_session.tools if image_session is not None else None
         web_tools, chat_tools = tools.web, tools.chat
+        hermes = claude is not None and tools.hermes
 
         async def _generate(tool_runner=None):
             # 讀圖工具真的交給模型了（情報有連上）才多給：模型常把一般的輪數用在重搜、多讀一篇，讀圖那一步就沒輪到
@@ -1265,15 +1354,31 @@ class LLMCommands(commands.Cog):
                 after_limit_rounds=INTEL_SETTINGS.fetch_rounds_after_limit,
             )
 
+        async def _started(_run_id: str) -> None:
+            if on_started is None:
+                return
+            try:
+                await on_started()
+            except Exception as exc:  # 邊界：收回排隊中的提示失敗不影響回答
+                logger.warning("askai 收回排隊中的提示失敗 trace=%s：%s: %s", trace_id, type(exc).__name__, exc)
+
         # 用 asyncio.Task 包裝，取消時可中斷 LLM 的 HTTP 請求；查情報、查網路都在同一個 task 裡，按取消時一起中斷
-        with claude_call(claude) if claude is not None else contextlib.nullcontext():
-            llm_task = asyncio.create_task(run_with_intel(
-                _generate, question=question, enabled=intel_mode == "on", meta=intel_meta,
-                settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
-                with_intel=[image_tools] if image_tools is not None else [],
-                after_fetch=image_session.attach if image_session is not None else None,
-                after_fetch_rules=image_session.fetch_rules if image_session is not None else "",
-            ))
+        # （交給 Hermes 的那件被取消時會叫停、等它停下、刪掉 session 才結束）
+        if hermes:
+            prepared = self._hermes_job(tools, claude=claude, log_queries=log_queries, reply_kwargs=reply_kwargs)
+            if isinstance(prepared, GenerateReplyResult):
+                return prepared       # 送出前的檢查沒過（總開關、停用中、守則）：不開工作，呼叫端照種類改用本地
+            spec, bundle = prepared
+            llm_task = asyncio.create_task(self._chat_jobs().run(spec, on_started=_started, on_queued=on_queued))
+        else:
+            with claude_call(claude) if claude is not None else contextlib.nullcontext():
+                llm_task = asyncio.create_task(run_with_intel(
+                    _generate, question=question, enabled=intel_mode == "on", meta=intel_meta,
+                    settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
+                    with_intel=[image_tools] if image_tools is not None else [],
+                    after_fetch=image_session.attach if image_session is not None else None,
+                    after_fetch_rules=image_session.fetch_rules if image_session is not None else "",
+                ))
 
         # 同時等 LLM 回覆和取消事件
         if cancel_event:
@@ -1298,6 +1403,8 @@ class LLMCommands(commands.Cog):
                 await on_lost()
             return None
         llm_result = llm_task.result()
+        if hermes:
+            llm_result = self._hermes_result(llm_result, bundle, claude, intel_meta, trace_id)
 
         def shown(query) -> object:
             return query if log_queries else "…"
@@ -1322,6 +1429,51 @@ class LLMCommands(commands.Cog):
                         [(c.get("mode"), shown(c.get("query")), c.get("elapsed_ms"), c.get("error") or c.get("result_count"))
                          for c in chat_tools.calls])
         return llm_result
+
+    def _chat_jobs(self) -> HermesJobs:
+        """交給 Hermes 的對話（乾爹串、/askai 高階共用一份）：同時最多 `chat_slots` 件在 Hermes，多的在 bot 排隊。"""
+        jobs = getattr(self, "_hermes_chat", None)
+        if jobs is None:
+            jobs = self._hermes_chat = HermesJobs(HERMES_SETTINGS, slots=HERMES_SETTINGS.chat_slots)
+        return jobs
+
+    def _hermes_job(self, tools: "AskaiToolSet", *, claude: ClaudeCall, log_queries: bool, reply_kwargs: dict[str, Any]):
+        """這題交給 Hermes 的那件工作：prompt 跟直接打 Claude 同一份（工具規則換成 `hermes_tool_plan` 的），系統提示詞
+        當 instructions、題目與圖當 input；算誰的、輸出上限、思考深淺照 `claude`，每則的預算與時間照 `HermesSettings`。
+        送出前的檢查（總開關、停用中、只給本地模型的守則）沒過就回 Claude 沒答的結果、不開工作。回（工作, prompt）。"""
+        plan = hermes_tool_plan(tools)
+        bundle = self.llm_service.prompt_bundle(
+            tool_instructions=plan.rules, has_tools=bool(plan.allowed),
+            **{key: value for key, value in reply_kwargs.items() if key in PROMPT_FIELDS})
+        model = str(reply_kwargs.get("model") or "")
+        try:
+            check_claude_request([str(m.get("content") or "") for m in bundle.messages if m.get("role") == "system"],
+                                 model)
+        except ClaudeUnavailable as exc:
+            return claude_failure_result(exc.kind or "claude_unavailable", exc.detail, bundle.prompt_record_log,
+                                         list(bundle.messages))
+        instructions, job_input = hermes_job_input(bundle)
+        spec = JobSpec(
+            job_id=f"chat-{uuid.uuid4()}", charge=claude.charge, model=model, budget_usd=HERMES_SETTINGS.chat_budget_usd,
+            max_seconds=HERMES_SETTINGS.chat_max_seconds, input=job_input, instructions=instructions,
+            max_output_tokens=claude.max_tokens, wrap_up_at=None, profile=HERMES_SETTINGS.chat_profile,
+            model_options={"reasoning_effort": claude.effort}, poll_seconds=HERMES_SETTINGS.chat_poll_seconds,
+            tools=plan.runner, tool_names=plan.tool_names, allowed_tools=plan.allowed, log_queries=log_queries)
+        return spec, bundle
+
+    @staticmethod
+    def _hermes_result(job: JobResult, bundle, claude: ClaudeCall, intel_meta: dict[str, object], trace_id: str):
+        """Hermes 做完的那件 → 跟 `generate_reply` 一樣的結果；花費、門檻、網搜來源記進 `claude`，經過記進 `intel_meta`
+        （/askai 的回應紀錄）。工具紀錄只有工具名、結果與時間，沒有查詢字。"""
+        claude.spent_usd += job.spent_usd
+        claude.notices.extend(job.notices)
+        claude.sources.extend(job.sources)
+        calls = [(c.get("tool"), c.get("outcome"), c.get("elapsed_ms")) for c in job.tool_calls]
+        intel_meta["hermes"] = {"job_id": job.job_id, "status": job.status, "failure": job.failure,
+                                "refusal": job.refusal, "tool_calls": calls}
+        logger.info("askai Hermes 對話 trace=%s job=%s 狀態=%s 花費=%.4f 沒送成=%s 擋下=%s 工具=%s%s", trace_id, job.job_id,
+                    job.status, job.spent_usd, job.failure, job.refusal, calls, f" 錯誤={job.error}" if job.error else "")
+        return hermes_reply_result(job.status, job.output, job.failure, job.refusal, bundle)
 
     async def _prepare_image_payload(
         self,

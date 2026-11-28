@@ -386,7 +386,7 @@ class AskaiWiringTests(unittest.TestCase):
 
     def test_image_reading_is_wired_in_behind_its_switch(self):
         self.assertIn('if switches.current().askai_image_read_mode != "on":', self.askai)
-        self.assertIn('image_session = await self._image_read_session(trace_id) if intel_mode == "on" else None', self.askai)
+        self.assertIn('image_session = await self._image_read_session(trace_id, hermes=hermes) if intel_mode == "on" else None', self.askai)
         self.assertIn("after_fetch=image_session.attach if image_session is not None else None", self.askai)
         self.assertIn("max_tool_rounds=INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if offered else 0),",
                       self.askai)

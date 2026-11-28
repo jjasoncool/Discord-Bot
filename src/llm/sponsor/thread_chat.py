@@ -1,12 +1,13 @@
 """乾爹串（AI 私聊第一階段）裡的一則訊息怎麼處理：只回開串的人、每則現查加成、讀這串最近幾則、組 Claude 版人設、
 帶 /askai 高階同一套工具叫模型、Claude 沒答就改由本地接手、送出、記最後活動、開著的串超過上限就封存最久沒動的。
 
-架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存）、`llm.storage.sponsor_store`（這串是誰的）、
+架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存、鎖）、`llm.storage.sponsor_store`（這串是誰的）、
   `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`llm.prompt.prompt_builder`（人設、
   發問者資料）、`llm.retrievers`（本人的人物卡、網搜來源）、`llm.preprocess`（名字錨點、圖）、`utils.discord_members`
   （是不是乾爹）、`utils.discord_content`（切段送出）、`utils.chinese_text`（換字形）、`sys_settings`。
   工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
-  上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`）。
+  上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`；成員更新與
+  啟動時叫 `sync_owner_locks`、`reconcile_locks`）。
 
 介面：
 - `ThreadChat(engine, client, store=, settings=, now=)`：`handle(message)` 處理乾爹串裡的一則訊息。
@@ -15,12 +16,22 @@
 - `split_history(messages, *, owner_id, bot_id, tz)`：讀到的訊息（舊到新）→（給模型的聊天行, 還沒回的那幾則）。
 - `archive_extra_threads(client, store, owner_id, settings, *, now)`：擁有者開著的串超過上限，封存最久沒動的那幾串。
 - `local_reason(result)`：Claude 沒答、要改用本地時的原因（/askai 高階共用）；被擋下或有答回 None。
-- `NOT_BOOSTING`、`PAUSED`：沒在加成、功能暫停時的回話；`NEW_THREAD_NAME`：新串的名字（擁有者講第一句後改成那句的
-  前 `title_chars` 個字）。
+- `set_thread_lock(thread, locked)`：一串鎖起來或解開（已經是那樣就不動），回有沒有改。
+  `sync_owner_locks(client, store, member)`：一位擁有者加成的狀態變了（成員更新），這個伺服器裡他的串照現在的狀態鎖或解。
+  `reconcile_locks(store, channel)`：啟動時補做 bot 沒在線時錯過的加成變化（乾爹頻道裡鎖著與開著的串）。
+- `LOCKED`、`NOT_BOOSTING`、`PAUSED`：鎖起來時貼的一行、沒鎖成時的回話、功能暫停時的回話；`NEW_THREAD_NAME`：新串的
+  名字（擁有者講第一句後改成那句的前 `title_chars` 個字）。
 
 規則：
-- 只回開串的人；bot 自己與別人的話不處理。每則現查是不是乾爹，不是就回一句「加成後才能繼續」（串留著可回看）。
+- 只回開串的人；bot 自己與別人的話不處理。每則現查是不是乾爹。
+- 擁有者沒在加成了：他的串鎖起來（還看得到、不能講話，先鎖再貼一行小字 `LOCKED`），重新加成就解開。看到的時機：
+  成員更新（`sync_owner_locks`，只看這個伺服器的加成）、他在串裡講話（封存的串講話會解封，那一則進來時鎖）、啟動時
+  （`reconcile_locks`）。封存而沒鎖的串不先鎖：封存的串改不了，等他講話解封再鎖。解開封存的串要先解封才改得動，
+  改完照原樣封存回去（解開不代表要佔一個開著的位子）。鎖不起來（權限不夠）、或已經鎖著他還講得了話（有管理討論串
+  的權限）就回一句「加成後才能繼續」。
 - 同一串一次只跑一個請求：跑的時候進來的不另外跑，跑完再看一次有沒有新的，有就再跑一輪（讀串時會一起帶到）。
+- 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉；
+  沒開成這一輪結束也刪，比這一輪結束還晚送到的那則一送到就刪。
 - 帶最近幾則（從 Discord 讀，`SponsorSettings.history_messages`）：擁有者的一般訊息與回覆、bot 的回答；bot 的提示
   （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
   之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
@@ -65,17 +76,21 @@ from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
 from utils.discord_content import send_model_text
-from utils.discord_members import is_sponsor
+from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
-from utils.discord_threads import fetch_thread
+from utils.discord_threads import fetch_thread, reopen_thread
 from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
 
-#: 沒在加成時的回話（串留著，加成後接著聊）
+#: 沒在加成、串卻沒鎖成時的回話：鎖不起來（權限不夠），或已經鎖著他還講得了話（有管理討論串的權限）
 NOT_BOOSTING = "加成後才能繼續。"
+#: 擁有者沒在加成了、串鎖起來時貼的一行（整則小字：讀串時當成 bot 的提示、不帶給模型）
+LOCKED = "-# 你現在沒有加成，這串先鎖起來（還看得到，不能講話）；重新加成後會自動解開。"
 #: 開關 sponsor_chat_mode 關著時的回話
 PAUSED = "AI 對話暫停中，晚點再來。"
+#: 交給 Hermes 的對話位子都滿了時貼的一行（整則小字：讀串時當成 bot 的提示、不帶給模型），開始回答就刪掉
+QUEUED = "-# 排隊中…線上模型這時候比較忙，輪到你就回。"
 #: 新串的名字：擁有者講第一句後改成那句的前幾個字（串名就是第一句，不另存）
 NEW_THREAD_NAME = "新的對話"
 #: 乾爹串的場合規則
@@ -114,7 +129,39 @@ class ReplyEngine(Protocol):
                           ref: Optional[str] = None) -> Any: ...
 
     async def tool_reply(self, tools, *, question: str, claude: Optional[ClaudeCall], cancel_event, trace_id: str,
-                         on_lost=None, log_queries: bool = True, **reply_kwargs) -> Any: ...
+                         on_lost=None, log_queries: bool = True, on_queued=None, on_started=None,
+                         **reply_kwargs) -> Any: ...
+
+
+class _QueueNotice:
+    """交給 Hermes 的對話位子都滿了：在串裡貼一行「排隊中」，開始回答（或這一輪結束）就刪掉。排隊中是在背景送的，
+    Discord 慢的時候收回比送到還早（沒開成、等太久）：收回過就記著，晚到的那則一送到就刪。"""
+
+    def __init__(self, channel) -> None:
+        self.channel = channel
+        self.message = None
+        self.hidden = False
+
+    async def show(self) -> None:
+        if self.hidden:
+            return
+        message = await self.channel.send(QUEUED)
+        if self.hidden:
+            await self._delete(message)
+        else:
+            self.message = message
+
+    async def hide(self) -> None:
+        self.hidden = True
+        message, self.message = self.message, None
+        if message is not None:
+            await self._delete(message)
+
+    async def _delete(self, message) -> None:
+        try:
+            await message.delete()
+        except discord.HTTPException as exc:   # 邊界：刪不掉只是多一行小字，讀串時本來就不帶
+            logger.warning("乾爹串：排隊中的提示刪不掉 thread=%s：%s", getattr(self.channel, "id", None), exc)
 
 
 def _is_notice(message) -> bool:
@@ -187,6 +234,90 @@ async def archive_extra_threads(client, store: SponsorStore, owner_id: int, sett
     return archived
 
 
+async def set_thread_lock(thread, locked: bool) -> bool:
+    """一串鎖起來（擁有者沒在加成了）或解開（又加成了）；已經是那樣就不動，回有沒有改。鎖只鎖開著的（先鎖再貼
+    `LOCKED`，鎖不成就不貼）；封存的不動，擁有者講話解封時再鎖。解開封存的串：解封＋解鎖一起送，再封存回去（解封
+    失敗記警告、回 False）。其他 Discord 錯誤往外丟。"""
+    if bool(getattr(thread, "locked", False)) == locked:
+        return False
+    if locked:
+        if thread.archived:
+            return False
+        await thread.edit(locked=True)
+        await thread.send(LOCKED)
+        return True
+    if thread.archived:
+        if not await reopen_thread(thread, unlock=True):
+            return False
+        await thread.edit(archived=True)
+    else:
+        await thread.edit(locked=False)
+    return True
+
+
+async def sync_owner_locks(client, store: SponsorStore, member) -> int:
+    """一位擁有者加成的狀態變了：這個伺服器裡他的串照現在的狀態（`is_sponsor`）鎖起來或解開，回改了幾串。別的伺服器的
+    加成不算（成員更新是一個伺服器一個事件）；讀不到、改不了的記警告、略過。"""
+    locked = not is_sponsor(member)
+    guild_id = getattr(getattr(member, "guild", None), "id", None)
+    try:
+        count = await asyncio.to_thread(store.owner_count, member.id)
+        records = await asyncio.to_thread(store.owner_threads, member.id, limit=max(count, 1))
+    except SponsorStoreError as exc:
+        logger.warning("乾爹串：讀不到 %s 的串，這次不改鎖：%s", member.id, exc)
+        return 0
+    changed = 0
+    for record in records:
+        if record.guild_id != guild_id:
+            continue
+        thread = await fetch_thread(client, record.thread_id)
+        if thread is None:
+            continue
+        try:
+            changed += await set_thread_lock(thread, locked)
+        except discord.HTTPException as exc:   # 邊界：一串改不了不擋其他串
+            logger.warning("乾爹串：%s 改不了鎖 thread=%s：%s", "鎖" if locked else "解", record.thread_id, exc)
+    if changed:
+        logger.info("乾爹串：%s %s 了，%s %d 串", member.id, "沒在加成" if locked else "又加成", "鎖起" if locked else "解開",
+                    changed)
+    return changed
+
+
+async def reconcile_locks(store: SponsorStore, channel) -> int:
+    """啟動時補做 bot 沒在線時錯過的加成變化：乾爹頻道裡鎖著的串（封存的照 Discord 列的看，不一串一串問），擁有者又
+    加成了就解開；開著的串，擁有者沒在加成了（或已經不在伺服器）就鎖起來。封存而沒鎖的不看（講話解封時會鎖）。
+    回改了幾串；列不出來、查不到擁有者、改不了的記警告、那串不動。"""
+    candidates = [thread for thread in getattr(channel, "threads", None) or [] if not thread.archived]
+    try:
+        async for thread in channel.archived_threads(private=True, limit=None):
+            if thread.locked:
+                candidates.append(thread)
+    except discord.HTTPException as exc:   # 邊界：列不出封存的串，開著的照樣看
+        logger.warning("乾爹串：列不出封存的串，這次只看開著的：%s", exc)
+    changed = 0
+    for thread in candidates:
+        try:
+            record = await asyncio.to_thread(store.get, thread.id)
+        except SponsorStoreError as exc:
+            logger.warning("乾爹串：讀不到串的登記，這次不改鎖：%s", exc)
+            return changed
+        if record is None:
+            continue
+        try:
+            # 查不到（5xx、沒權限）跟不在伺服器要分開：當成沒在加成就把乾爹的串鎖起來，鎖了他也講不了話、等不到下一次
+            member = await resolve_member(channel.guild, record.owner_id, raise_errors=True)
+        except discord.HTTPException as exc:   # 邊界：一串查不到不擋其他串，下次啟動再補
+            logger.warning("乾爹串：查不到擁有者 %s，這串的鎖先不動 thread=%s：%s", record.owner_id, thread.id, exc)
+            continue
+        try:
+            changed += await set_thread_lock(thread, not is_sponsor(member))
+        except discord.HTTPException as exc:   # 邊界：一串改不了不擋其他串
+            logger.warning("乾爹串：改不了鎖 thread=%s：%s", thread.id, exc)
+    if changed:
+        logger.info("乾爹串：啟動時照加成的狀態改了 %d 串的鎖", changed)
+    return changed
+
+
 def hand_to_sponsor(bot, message) -> None:
     """乾爹串的訊息交給乾爹功能（`SponsorCommands.chat`）在背景回話；功能沒載入就不處理。"""
     sponsor = bot.get_cog("SponsorCommands")
@@ -224,7 +355,7 @@ class ThreadChat:
             await message.channel.send(PAUSED)
             return
         if not is_sponsor(message.author):
-            await message.channel.send(NOT_BOOSTING)
+            await self._lock(message.channel)
             return
         turn = self._turns.get(thread.thread_id)
         if turn is not None:
@@ -240,6 +371,17 @@ class ThreadChat:
         finally:
             self._turns.pop(thread.thread_id, None)
 
+    async def _lock(self, channel) -> None:
+        """擁有者在串裡講話，但已經沒在加成：鎖起來（貼的那行就是說明）。鎖不起來、或已經鎖著他還講得了話（有管理討論串
+        的權限）就回一句，不然他講什麼都沒有回應。"""
+        try:
+            if await set_thread_lock(channel, True):
+                logger.info("乾爹串：擁有者沒在加成了，鎖起來 thread=%s", channel.id)
+                return
+        except discord.HTTPException as exc:
+            logger.warning("乾爹串：鎖不起來 thread=%s：%s", channel.id, exc)
+        await channel.send(NOT_BOOSTING)
+
     async def _answer(self, channel, thread: SponsorThread, owner) -> None:
         guild = channel.guild
         history = [m async for m in channel.history(limit=self.settings.history_messages)]
@@ -254,11 +396,16 @@ class ThreadChat:
             display_name=name_with_anchor(owner), user_id=owner.id, persona_text=await self._owner_card(guild, owner, question),
             now=now, guild_name=guild.name, channel_name=getattr(channel, "name", "") or "(unknown)")
         images = await self._images(pending)
+        queue = _QueueNotice(channel)
         async with channel.typing():
             claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
                                 effort=self.settings.effort, max_tokens=self.settings.max_tokens)
-            result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude, question=question,
-                                              context=context, profile=profile, images=images, trace=trace, now=now)
+            try:
+                result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude,
+                                                  question=question, context=context, profile=profile, images=images,
+                                                  trace=trace, now=now, queue=queue)
+            finally:
+                await queue.hide()      # 沒開成、被取消時「開始」不會來
             notes: list[str] = []
             reason = local_reason(result) if result is not None else None
             if reason:
@@ -274,7 +421,9 @@ class ThreadChat:
             return
         if claude is not None:
             notes += [notice_line(n) for n in personal_notices(claude.notices, owner.id)]
-        sources = [] if result.error_kind else fallback_sources(tools.web.calls if tools.web is not None else [])
+        # 網搜來源：bot 自己的網搜記在呼叫紀錄，交給 Hermes 的記在 claude（本地接手時 claude 已經換成 None）
+        sources = [] if result.error_kind else fallback_sources(
+            tools.web.calls if tools.web is not None else [], also=claude.sources if claude is not None else ())
         if sources:
             notes.append(source_note(sources))
         reply = result.reply if result.error_kind else model_text(result.reply, feature="sponsor_chat")
@@ -296,8 +445,10 @@ class ThreadChat:
         await archive_extra_threads(self.client, self.store, owner.id, self.settings, now=now)
 
     async def _reply(self, channel, owner, thread: SponsorThread, *, model: str, claude: Optional[ClaudeCall],
-                     question: str, context: list[str], profile: str, images: list[str], trace: str, now: datetime):
-        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。"""
+                     question: str, context: list[str], profile: str, images: list[str], trace: str, now: datetime,
+                     queue: Optional[_QueueNotice] = None):
+        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`queue`：交給 Hermes
+        時位子都滿了就貼排隊中、開始就刪。"""
         guild = channel.guild
         system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
                                 rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
@@ -305,6 +456,7 @@ class ThreadChat:
                                               ref=str(thread.thread_id))
         result = await self.engine.tool_reply(
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
+            on_queued=queue.show if queue is not None else None, on_started=queue.hide if queue is not None else None,
             prompt=question, system=system, chat_context=context or None, images=images or None, model=model,
             knowledge_context=await self._knowledge(guild, question, now),
             think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,

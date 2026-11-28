@@ -9,13 +9,16 @@
 
 介面：
 - `SponsorCommands` cog：`chat`（`ThreadChat`）、`research`（`Research`）、`post_panel(channel)`（發面板、置頂隱私說明）；
-  `/research 題目`：在自己的乾爹串交辦研究（回報價與確認、取消按鈕）。載入時收掉上次跑到一半的研究、開研究的工作者。
+  `/research 題目`：在自己的乾爹串交辦研究（回報價與確認、取消按鈕）。載入時收掉上次跑到一半的研究、開研究的工作者，
+  清掉 Hermes 對話 profile 上次留下的 session。
 - `SponsorButton`（面板與過往對話的按鈕）、`ModelSelect`（串裡的模型選單）、`ResearchButton`（報價上的確認、取消）：
   DynamicItem，重啟後照樣能按。
 - `render_panel()`、`render_history(...)`、`render_confirm(...)`、`first_message(thread_id)`、`quota_text(...)`：畫面。
 - `PRIVACY_NOTE`：置頂的隱私說明。
 
 規則：
+- 擁有者取消加成：他的乾爹串鎖起來（還看得到、不能講話），重新加成就解開（`thread_chat.sync_owner_locks`；
+  bot 沒在線時錯過的，連上 Discord 後 `reconcile_locks` 補）。
 - 按鈕的回覆只有按的人看得到；不是乾爹按任何按鈕都只回「這是加成伺服器乾爹專屬功能」（`require_access(sponsor_only=True)`）。
   面板上的按鈕回一則新的（只有本人看得到）；過往對話裡的按鈕改那一則。
 - 開串：開關 `sponsor_chat_mode` 開著、個人額度與這期總額都還有才開（每人上限照今天的額度，這期最後幾天會放寬）；
@@ -44,8 +47,10 @@ from discord.ext import commands
 
 from commands.admin_console import screen_box, screen_view
 from llm.sponsor.research import Quote, Research
-from llm.sponsor.thread_chat import NEW_THREAD_NAME, PAUSED, ThreadChat, archive_extra_threads
-from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
+from llm.sponsor.thread_chat import (
+    NEW_THREAD_NAME, PAUSED, ThreadChat, archive_extra_threads, reconcile_locks, sync_owner_locks,
+)
+from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY, SponsorStore, SponsorStoreError, SponsorThread
 from services.claude_usage import SPONSOR, LedgerError, get_ledger
 from services.hermes_jobs import HermesJobs
 from sys_settings import switches
@@ -55,8 +60,9 @@ from sys_settings.time_settings import APP_TZ
 from utils import panel_bump
 from utils.background_tasks import spawn, supervise
 from utils.discord_content import send_model_text
-from utils.discord_members import require_access
+from utils.discord_members import is_sponsor, require_access
 from utils.discord_threads import fetch_thread
+from utils.utils import ChannelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +267,8 @@ class SponsorCommands(commands.Cog):
         self.chat = ThreadChat(_Engine(bot), bot, store=self.store, settings=settings)
         self.research = Research(runner=HermesJobs(), threads=self.store, post=self._post_to_thread, settings=settings)
         self._research_task = None
+        #: 啟動時補做錯過的加成變化只做一次（on_ready 在重新連線時會再觸發）
+        self._locks_checked = False
         self._bumper = panel_bump.PanelBumper(PANEL_PATH, lambda channel: channel.send(view=render_panel()),
                                               custom_ids={"sponsor:open", "sponsor:history:0", "sponsor:quota"})
         bot.add_dynamic_items(*DYNAMIC_ITEMS)
@@ -272,6 +280,8 @@ class SponsorCommands(commands.Cog):
     async def cog_load(self) -> None:
         # 上次跑到一半的研究先收掉，再開工作者（收的時候要查資料庫、叫 Hermes，丟背景做，不擋載入）
         spawn(self._start_research(), name="交辦研究啟動")
+        # 對話（乾爹串、/askai 高階）的 Hermes session 不記在工作表：上次當掉或重啟時跑到一半的，題目與對話還留在 Hermes
+        spawn(HermesJobs().purge_chat_sessions(), name="清掉 Hermes 對話上次留下的 session")
 
     async def _start_research(self) -> None:
         try:
@@ -279,6 +289,25 @@ class SponsorCommands(commands.Cog):
         finally:
             # 收不掉上次的也要開工作者：不然之後確認的研究都不會跑
             self._research_task = supervise(self.research.run_forever, name="交辦研究")
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after) -> None:
+        """加成的狀態變了：這個伺服器裡他的乾爹串鎖起來或解開。"""
+        if is_sponsor(before) != is_sponsor(after):
+            spawn(sync_owner_locks(self.bot, self.store, after), name="乾爹串的鎖")
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if not self._locks_checked:
+            self._locks_checked = True
+            spawn(self._reconcile_locks(), name="乾爹串的鎖（啟動時）")
+
+    async def _reconcile_locks(self) -> None:
+        """bot 沒在線時有人取消或重新加成：照現在的狀態補鎖、補解（乾爹頻道沒綁就不做）。"""
+        channel_id = await ChannelConfig.get_configured_id(SPONSOR_CHANNEL_KEY, caller="sponsor_commands")
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        if channel is not None:
+            await reconcile_locks(self.store, channel)
 
     async def cog_unload(self) -> None:
         if self._research_task is not None:

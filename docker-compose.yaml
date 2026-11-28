@@ -40,6 +40,9 @@ services:
       # NOTIFY_SHARED_SECRET，放在 anthropic 套件送的金鑰標頭）；/v1/* 給 hermes 用本地模型（驗 HERMES_API_KEY）；
       # /sponsor/*、/nightly/* 給 hermes 打 Claude（驗 HERMES_RELAY_KEY）
       - "5000"
+      # Hermes 的對話工作叫 bot 的工具（MCP：聊天搜尋、讀圖；驗 HERMES_TOOLS_KEY，沒設就不開）。只是標示：同一個 docker
+      # 網路本來就連得到，沒有對主機開
+      - "5100"
     volumes:
       - type: bind
         source: ./src

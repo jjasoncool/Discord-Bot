@@ -71,6 +71,7 @@ LAYERS = [
     # ── services/ 裡的服務 ──
     ("services.llm_service", SERVICE),              # 叫模型的門面
     ("services.llm_proxy", SERVICE),                # Hermes 的模型端點：驗金鑰、擋模型名、排閘門、原樣轉給 Lemonade
+    ("services.hermes_tools", SERVICE),             # 給 Hermes 叫的 bot 工具端點（MCP）：認是哪件工作、跑那件的工具
     ("services.memory_service", SERVICE),
     ("services.state_db", SERVICE),
     ("services.source_urls", SERVICE),

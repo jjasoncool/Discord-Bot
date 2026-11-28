@@ -730,6 +730,21 @@ class RelayChatToolTests(RelayTestBase):
         self.assertEqual([("claude_relay", "chat_tools")], [a[:2] for a in self.alerts])
         self.assertEqual(([], []), (self.upstream.requests, self.ledger.reserved))
 
+    async def test_hermes_generated_resource_and_prompt_tools_are_removed_not_refused(self):
+        """Hermes 替有 resources、prompts 的 MCP 條目自動加四個通用工具（`tools.include` 管不到）：search-mcp 與 bot 的
+        條目的轉送前拿掉、照常送；別的條目的照樣算名單外。"""
+        self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__bot_chat__chat_search"})
+        utilities = [f"mcp__{server}__{tool}" for server in ("intel", "bot_chat", "bot_images")
+                     for tool in ("list_resources", "read_resource", "list_prompts", "get_prompt")]
+        response = await self.post(self.body(tools=self.tools("mcp__intel__search", *utilities, "mcp__bot_chat__chat_search")))
+        self.assertEqual(200, response.status)
+        self.assertEqual(["mcp__intel__search", "mcp__bot_chat__chat_search"],
+                         [tool["name"] for tool in self.upstream.requests[-1][1]["tools"]])
+        self.assertEqual([], self.alerts)
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__other__list_resources")))
+        self.assertEqual(403, response.status, "別的條目本來就不該在對話工作裡")
+
     async def test_switched_off_tools_are_removed_and_research_is_untouched(self):
         self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__bot_chat__chat_search"})
         names = ("mcp__intel__search", "mcp__intel__internet_search", "mcp__bot_chat__chat_search")
@@ -761,7 +776,8 @@ class RelayToolClaimTests(unittest.TestCase):
 
     def test_claims(self):
         self.a.tickets = [("chat_search", '{"query":"卡池"}', 90.0), ("chat_search", '{"query":"卡池"}', 95.0)]
-        self.assertEqual("chat-a", self.claim().job_id)
+        claimed = self.claim()
+        self.assertEqual(("chat-a", 90.0), (claimed.job_id, claimed.at), "記下的時刻跟著交出去（工具端點照它算還剩多久）")
         self.assertEqual([95.0], [t[2] for t in self.a.tickets], "拿掉最舊的那筆")
         self.assertEqual("chat-a", self.claim().job_id, "同一件記了兩次就能認領兩次")
         self.assertIs(llm_proxy.NO_MATCH, self.claim(), "用完了")
@@ -1138,7 +1154,8 @@ class WebSearchRelayTests(RelayTestBase):
 
     async def test_a_hermes_search_is_matched_to_the_job_whose_claude_reply_asked_for_it(self):
         """Hermes 叫 search-mcp 的網路搜尋：轉送端點先從那件的 Claude 回應記下，search-mcp 帶原始參數來，照它認領。"""
-        other = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "sponsor_chat", user_id="8", ref="chat-x"),
+        # 對話工作的 ref 是那一串，跟工作編號不同
+        other = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "sponsor_chat", user_id="8", ref="4242"),
                                    CLAUDE_MODEL, 1.0, 16000)
         self.jobs.register(JOB, self.job)
         self.jobs.register("chat-x", other)
@@ -1148,7 +1165,8 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual(200, (await self.search(headers=args)).status)
         await self.settled()
         charge = self.ledger.reserved[0].charge
-        self.assertEqual(("sponsor", "8", "chat-x"), (charge.workspace, charge.user_id, charge.ref), "kind 沒寫就是 general")
+        self.assertEqual(("sponsor", "8", "4242"), (charge.workspace, charge.user_id, charge.ref),
+                         "kind 沒寫就是 general；記在那件的 ref（那一串）底下，過往對話照串讀花費才算得到")
         self.assertEqual([], other.tickets, "認領過的拿掉")
         self.assertGreater(other.spent_usd, 0)
         self.assertEqual(0, self.job.spent_usd)

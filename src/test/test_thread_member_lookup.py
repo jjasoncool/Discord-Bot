@@ -9,7 +9,7 @@
      resolve_user 也先走它（快取優先），不再先問 API。
   3. 巴哈、社群查詢用 raise_errors=True；PTT 改用 fetch_thread（封存串的新推文送得到）。
   4. reopen_thread：手上這份看起來沒封存就不送請求；force=True 一律送一次解封（剛在別處封存回去的 thread，
-     手上那份看不出來）。
+     手上那份看不出來）；unlock=True 解鎖跟解封一起送（封存的 thread 改不了）。
   6. is_sponsor：正在加成（premium_since）或身上有 Discord 管理的加成身分組才算，群主一律算；同名的一般身分組不算、
      不是成員物件不算。require_access(sponsor_only=True) 不是乾爹就回固定那句、回 False。
   5. visible_channel_ids：頻道照 view_channel 權限、分類不算；討論串要看得到上層頻道，私人討論串另外要是開串的人
@@ -95,6 +95,12 @@ class ReopenThreadTests(unittest.TestCase):
         thread.edit.assert_not_awaited()
         self.assertTrue(asyncio.run(reopen_thread(thread, force=True)))
         thread.edit.assert_awaited_once_with(archived=False)
+
+    def test_unlock_goes_with_the_unarchive(self):
+        """封存的 thread 改不了：鎖要跟解封一起送。"""
+        thread = SimpleNamespace(id=1, archived=True, edit=mock.AsyncMock())
+        self.assertTrue(asyncio.run(reopen_thread(thread, unlock=True)))
+        thread.edit.assert_awaited_once_with(archived=False, locked=False)
 
 
 class ResolveMemberTests(unittest.TestCase):

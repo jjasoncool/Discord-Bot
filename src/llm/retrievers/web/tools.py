@@ -224,9 +224,10 @@ async def with_fallback(outcome: WebRetrievalOutcome, query: str, kind: str, fal
 SOURCE_LIMIT = 5
 
 
-def fallback_sources(records: Any) -> list[str]:
+def fallback_sources(records: Any, also: Any = ()) -> list[str]:
     """這次回答用到的 Claude 網搜來源：呼叫紀錄（網搜工具的 `calls`、關鍵字模式的 meta）裡備援真的查了的網址，
-    照出現順序去重、最多 `SOURCE_LIMIT` 個。沒用到回空清單。"""
+    加上 `also`（別處記下的來源網址：交給 Hermes 的對話由轉送端點記），照出現順序去重、最多 `SOURCE_LIMIT` 個。
+    沒用到回空清單。"""
     urls: list[str] = []
     for record in records or []:
         if not isinstance(record, dict) or record.get("fallback_source") != "claude":
@@ -234,6 +235,7 @@ def fallback_sources(records: Any) -> list[str]:
         for url in record.get("fallback_urls") or []:
             if url not in urls:
                 urls.append(url)
+    urls += [url for url in dict.fromkeys(also or ()) if url and url not in urls]
     return urls[:SOURCE_LIMIT]
 
 

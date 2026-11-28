@@ -41,15 +41,16 @@ async def fetch_thread(
     return channel if hasattr(channel, "archived") else None
 
 
-async def reopen_thread(thread: discord.Thread, *, force: bool = False) -> bool:
+async def reopen_thread(thread: discord.Thread, *, force: bool = False, unlock: bool = False) -> bool:
     """封存的 thread 先解封；回傳現在是不是可以編輯的狀態。
 
     force=True：不看手上這份 thread 的 archived，一律送一次解封。`Thread.edit` 回傳新的物件、不改原本那份，
-    剛在別處封存回去的 thread（例：重畫完封存回去的商品貼文）手上那份可能還寫著沒封存。"""
+    剛在別處封存回去的 thread（例：重畫完封存回去的商品貼文）手上那份可能還寫著沒封存。
+    unlock=True：解封時連鎖一起解開（封存的 thread 改不了，鎖要跟解封一起送）。"""
     if not force and not getattr(thread, "archived", False):
         return True
     try:
-        await thread.edit(archived=False)
+        await thread.edit(archived=False, **({"locked": False} if unlock else {}))
         return True
     except discord.HTTPException as exc:
         logger.warning("解除 thread 封存失敗 thread_id=%s：%s", getattr(thread, "id", None), exc)

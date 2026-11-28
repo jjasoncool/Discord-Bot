@@ -9,13 +9,15 @@
   - 乾爹可選的模型都在 Claude 清單上、第一個是 Sonnet；閒置封存時間是 Discord 收的值
   - 讀串：只留擁有者的一般訊息與 bot 的回答（提示、別人的話、系統訊息不留；回答最後的小字去掉）；最後一則回答之後
     擁有者講的那幾則是這一輪的問題
-  - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成回「加成後才能繼續」；照這串的模型、帶 /askai 同一套工具
+  - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
     叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；送出換字形、附小字
     （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
+  - 取消加成：串鎖起來、重新加成解開（成員更新只看這個伺服器的加成；封存沒鎖的不動；解開封存的串要先解封、再封存回去）；
+    啟動時補做錯過的（鎖著的看 Discord 列的封存串、開著的看快取；查不到擁有者的那串不動，查到不在伺服器才鎖）；交給 Hermes 時位子都滿了串裡貼排隊中、開始就刪（比這一輪結束還晚送到的也刪）
   - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
   - 新串叫「新的對話」，擁有者講第一句後改成那句的前 20 字；乾爹串的訊息由 `hand_to_sponsor` 交給乾爹功能（沒載入就不理）
-  - 面板（`commands/sponsor_commands.py`）：三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
+  - 面板（`commands/sponsor_commands.py`）：載入時清掉 Hermes 對話上次留下的 session；三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
     個人額度（照今天的上限，最後幾天放寬）與這期總額都還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
     過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
     額度算還能聊幾則、問幾題（總額剩得比個人少照總額）、重置日與這期總額還剩多少；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
@@ -253,6 +255,10 @@ class _Channel:
         self.name = "乾爹串"
         self.history_msgs = history
         self.sent = []
+        self.deleted = []
+        self.locked = self.archived = False
+        self.edits = []
+        self.fail_edit = False
         self.guild = SimpleNamespace(id=9, name="觀星台", me=BOT_M)
 
     def history(self, *, limit):
@@ -263,6 +269,20 @@ class _Channel:
 
     async def send(self, content=None, **kwargs):
         self.sent.append(content)
+        channel = self
+
+        class Sent:
+            async def delete(self):
+                channel.deleted.append(content)
+        return Sent()
+
+    async def edit(self, **kwargs):
+        if self.fail_edit:
+            raise discord.HTTPException(SimpleNamespace(status=403, reason="x"), "Missing Permissions")
+        self.edits.append(kwargs)
+        self.locked = kwargs.get("locked", self.locked)
+        self.archived = kwargs.get("archived", self.archived)
+        return self
 
     def typing(self):
         @contextlib.asynccontextmanager
@@ -280,6 +300,8 @@ class _Engine:
         self.web_calls = []
         self.llm_service = SimpleNamespace(resolve_request_model=lambda: "本地模型", resolve_request_think=lambda: True)
         self.block = None
+        self.queue = None        # "start"＝排隊後開始；"no_start"＝排隊後沒開成；"late"＝排隊中在背景送、沒開成
+        self.late = None
 
     async def askai_tools(self, **kwargs):
         self.tools_asked.append(kwargs)
@@ -287,6 +309,13 @@ class _Engine:
 
     async def tool_reply(self, tools, **kwargs):
         self.calls.append(kwargs)
+        if self.queue == "late" and kwargs.get("on_queued") is not None:
+            self.late = asyncio.ensure_future(kwargs["on_queued"]())
+            await asyncio.sleep(0)       # 已經在送（卡在 Discord 那邊）
+        elif self.queue and kwargs.get("on_queued") is not None:
+            await kwargs["on_queued"]()
+            if self.queue == "start":
+                await kwargs["on_started"]()
         if self.block is not None:
             await self.block.wait()
         if self.test.during_call:
@@ -369,15 +398,29 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         await self.say("嗨", channel=stranger)
         self.assertEqual([], self.engine.calls)
 
-    async def test_paused_or_not_boosting_gets_one_line_and_no_model(self):
+    async def test_paused_gets_one_line_and_no_model(self):
         self.switch.sponsor_chat_mode = "off"
         channel = await self.say()
         self.assertEqual([tc.PAUSED], channel.sent)
-        self.switch.sponsor_chat_mode = "on"
-        self.sponsor = False
-        channel = await self.say()
-        self.assertEqual([tc.NOT_BOOSTING], channel.sent)
         self.assertEqual([], self.engine.calls)
+
+    async def test_an_owner_who_stopped_boosting_gets_the_thread_locked_once(self):
+        """沒在加成了：鎖起來（還看得到、不能講話）並貼一行小字，不叫模型；已經鎖著他還講得了話（有管理討論串的權限）
+        就回一句，不重鎖、不重貼。"""
+        self.sponsor = False
+        channel = self.channel(_msg(OWNER_M, "還能聊嗎", 5))
+        await self.say("還能聊嗎", channel=channel)
+        self.assertEqual(([{"locked": True}], [tc.LOCKED]), (channel.edits, channel.sent), "先鎖再貼")
+        await self.say("還能聊嗎", channel=channel)
+        self.assertEqual(1, len(channel.edits), "已經鎖著：不重鎖")
+        self.assertEqual([tc.LOCKED, tc.NOT_BOOSTING], channel.sent, "不重貼那行，但回一句：不然他講什麼都沒有回應")
+        self.assertEqual([], self.engine.calls)
+        self.assertTrue(tc.LOCKED.startswith("-# "), "整則小字：讀串時不帶給模型")
+        stuck = self.channel(_msg(OWNER_M, "嗨", 5))
+        stuck.fail_edit = True
+        with self.assertLogs(tc.logger, "WARNING"):
+            await self.say("嗨", channel=stuck)
+        self.assertEqual([tc.NOT_BOOSTING], stuck.sent, "鎖不起來（權限不夠）就照舊回一句")
 
     async def test_when_claude_cannot_answer_the_local_model_takes_over_without_the_local_only_layer(self):
         self.engine.results = [GenerateReplyResult(reply="", prompt_record_log="", messages_sent=[], error_kind="claude_quota",
@@ -402,6 +445,44 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         await self.say()
         self.assertEqual(["好喔\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。\n-# 來源：<https://a.example>"], self.sent_text)
 
+    async def test_sources_a_hermes_job_recorded_are_added(self):
+        """交給 Hermes 時網搜來源記在 claude（轉送端點記的），不在 bot 自己網搜工具的呼叫紀錄裡。"""
+        self.during_call = lambda kwargs: kwargs["claude"].sources.append("https://h.example")
+        await self.say()
+        self.assertEqual(["好喔\n-# 來源：<https://h.example>"], self.sent_text)
+
+    async def test_a_queued_line_shows_while_the_chat_slots_are_full(self):
+        """交給 Hermes 的對話位子都滿了：串裡貼一行小字排隊中，開始就刪；沒開成（開始不會來）這一輪結束也刪。"""
+        for queue in ("start", "no_start"):
+            with self.subTest(queue=queue):
+                self.engine.queue = queue
+                self.sent_text.clear()
+                channel = await self.say()
+                self.assertEqual(([tc.QUEUED], [tc.QUEUED]), (channel.sent, channel.deleted))
+                self.assertEqual(["好喔"], self.sent_text, "回答照送一次")
+        lines, _pending = tc.split_history([_msg(OWNER_M, "問", 0), _msg(BOT_M, tc.QUEUED, 1), _msg(BOT_M, "答", 2)],
+                                           owner_id=OWNER, bot_id=BOT)
+        self.assertEqual(2, len(lines), "排隊中那行不帶給模型")
+
+    async def test_a_queued_line_that_lands_after_the_round_ended_is_removed(self):
+        """排隊中是在背景送的：沒開成、這一輪先結束了，晚到的那則一送到就刪，不留在串裡。"""
+        self.engine.queue = "late"
+        channel = self.channel(_msg(OWNER_M, "今天抽哪個池好", 5))
+        gate = asyncio.Event()
+        send = channel.send
+
+        async def slow_send(content=None, **kwargs):
+            if content == tc.QUEUED:
+                await gate.wait()      # Discord 限流：這一輪結束了才送到
+            return await send(content, **kwargs)
+
+        channel.send = slow_send
+        await self.say(channel=channel)
+        self.assertEqual(["好喔"], self.sent_text)
+        gate.set()
+        await self.engine.late
+        self.assertEqual(([tc.QUEUED], [tc.QUEUED]), (channel.sent, channel.deleted))
+
     async def test_messages_during_a_reply_are_answered_in_the_next_round(self):
         self.engine.block = asyncio.Event()
         channel = self.channel(_msg(OWNER_M, "第一句", 5))
@@ -412,6 +493,108 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.engine.block.set()
         await first
         self.assertEqual(2, len(self.engine.calls), "跑完再看一次，有新的就再跑一輪")
+
+
+class _LockThread:
+    def __init__(self, tid, *, archived=False, locked=False):
+        self.id, self.archived, self.locked = tid, archived, locked
+        self.edits, self.sent = [], []
+
+    async def edit(self, **kwargs):
+        self.edits.append(kwargs)
+        self.archived = kwargs.get("archived", self.archived)
+        self.locked = kwargs.get("locked", self.locked)
+        return self
+
+    async def send(self, content=None, **kwargs):
+        self.sent.append(content)
+
+
+class ThreadLockTests(unittest.IsolatedAsyncioTestCase):
+    """取消加成：串鎖起來（還看得到、不能講話），重新加成就解開；只看這個伺服器的加成；啟動時補做錯過的。"""
+
+    async def asyncSetUp(self):
+        self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
+        self.store = ss.SponsorStore(db=FakeDb())
+        self.sponsors = set()
+        self.enterContext(mock.patch.object(tc, "is_sponsor", lambda member: getattr(member, "id", None) in self.sponsors))
+        self.threads = {}
+        self.enterContext(mock.patch.object(tc, "fetch_thread", self._fetch))
+
+    async def _fetch(self, client, tid, **kwargs):
+        return self.threads.get(tid)
+
+    def add(self, tid, owner=OWNER, guild=9, **state):
+        self.store.add(ss.SponsorThread(tid, guild, owner, "claude-opus-5-5", NOW, NOW))
+        self.threads[tid] = _LockThread(tid, **state)
+        return self.threads[tid]
+
+    async def test_locking_and_unlocking_one_thread(self):
+        open_ = _LockThread(1)
+        self.assertTrue(await tc.set_thread_lock(open_, True))
+        self.assertEqual(([{"locked": True}], [tc.LOCKED]), (open_.edits, open_.sent))
+        self.assertFalse(await tc.set_thread_lock(open_, True), "已經鎖著")
+        self.assertTrue(await tc.set_thread_lock(open_, False))
+        self.assertEqual({"locked": False}, open_.edits[-1])
+        archived = _LockThread(2, archived=True)
+        self.assertFalse(await tc.set_thread_lock(archived, True), "封存的改不了：擁有者講話解封時再鎖")
+        locked_archived = _LockThread(3, archived=True, locked=True)
+        self.assertTrue(await tc.set_thread_lock(locked_archived, False))
+        self.assertEqual([{"archived": False, "locked": False}, {"archived": True}], locked_archived.edits,
+                         "先解封才改得動，改完照原樣封存回去")
+        self.assertEqual([], locked_archived.sent)
+
+    async def test_an_owner_who_stops_or_starts_boosting_gets_this_guilds_threads_changed(self):
+        mine, other_guild, someone_else = self.add(601), self.add(602, guild=8), self.add(603, owner=OTHER)
+        member = SimpleNamespace(id=OWNER, guild=SimpleNamespace(id=9))
+        self.assertEqual(1, await tc.sync_owner_locks(None, self.store, member))
+        self.assertEqual((True, False, False), (mine.locked, other_guild.locked, someone_else.locked),
+                         "只改這個伺服器、這個人的串")
+        self.sponsors.add(OWNER)
+        self.assertEqual(1, await tc.sync_owner_locks(None, self.store, member))
+        self.assertFalse(mine.locked)
+
+    async def test_after_a_restart_missed_changes_are_made_up(self):
+        self.sponsors.add(OWNER)
+        relocked = self.add(701, archived=True, locked=True)                     # 他又加成了：解開
+        to_lock = self.add(702, owner=OTHER)                                      # 乙沒在加成、串開著：鎖
+        left_alone = self.add(703, owner=OTHER, archived=True)                    # 封存沒鎖：講話時才鎖
+        stranger = _LockThread(704, locked=True)                                  # 沒登記的串不動
+        archived = [relocked, left_alone]
+
+        async def archived_threads(*, private, limit):
+            self.assertTrue(private)
+            for thread in archived:
+                yield thread
+
+        members = {OWNER: SimpleNamespace(id=OWNER), OTHER: SimpleNamespace(id=OTHER)}
+        guild = SimpleNamespace(get_member=lambda uid: members.get(uid))
+        channel = SimpleNamespace(threads=[to_lock, stranger], archived_threads=archived_threads, guild=guild)
+        self.assertEqual(2, await tc.reconcile_locks(self.store, channel))
+        self.assertEqual((False, True, False, True), (relocked.locked, to_lock.locked, left_alone.locked, stranger.locked))
+        self.assertEqual([], left_alone.edits + stranger.edits)
+
+    async def test_an_owner_who_cannot_be_looked_up_keeps_the_thread_as_it_is(self):
+        """啟動時成員不在快取、向 API 查又出錯：分不出他還在不在加成，那串先不動（鎖了他就講不了話、等不到下一次）；
+        查到他已經不在伺服器才鎖。"""
+        self.sponsors.add(OWNER)
+        unknown, gone = self.add(801), self.add(802, owner=OTHER)
+
+        async def fetch_member(uid):
+            if uid == OWNER:
+                raise discord.HTTPException(SimpleNamespace(status=503, reason="x"), "Service Unavailable")
+            raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "Unknown Member")
+
+        async def no_archived(*, private, limit):
+            return
+            yield
+
+        guild = SimpleNamespace(get_member=lambda uid: None, fetch_member=fetch_member)
+        channel = SimpleNamespace(threads=[unknown, gone], archived_threads=no_archived, guild=guild)
+        with self.assertLogs(tc.logger, "WARNING"):
+            self.assertEqual(1, await tc.reconcile_locks(self.store, channel))
+        self.assertEqual((False, True), (unknown.locked, gone.locked))
+        self.assertEqual([], unknown.edits)
 
 
 class ArchiveExtraThreadsTests(unittest.IsolatedAsyncioTestCase):
@@ -728,6 +911,36 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([channel, channel], posted)
         self.assertTrue(notes[0].pinned and notes[0].deleted, "再綁一次就刪掉舊的那則")
         self.assertEqual(801, runtime["privacy_message_id"])
+
+    async def test_a_boost_change_relocks_that_owners_threads(self):
+        synced = []
+
+        async def sync(client, store, member):
+            synced.append(member.id)
+            return 0
+
+        boosting = {OWNER}
+        with mock.patch.object(sc, "sync_owner_locks", sync), \
+                mock.patch.object(sc, "is_sponsor", lambda member: member.id in boosting):
+            await self.cog.on_member_update(SimpleNamespace(id=OTHER), SimpleNamespace(id=OTHER))   # 沒變
+            boosting.add(OTHER)
+            await self.cog.on_member_update(SimpleNamespace(id=9999), SimpleNamespace(id=OTHER))
+            await eventually(lambda: synced)
+        self.assertEqual([OTHER], synced)
+
+    async def test_loading_clears_the_chat_sessions_left_in_hermes(self):
+        purged = []
+
+        class Jobs:
+            async def purge_chat_sessions(self):
+                purged.append(True)
+                return 0
+
+        with mock.patch.object(sc, "HermesJobs", Jobs), \
+                mock.patch.object(sc.SponsorCommands, "_start_research", mock.AsyncMock()):
+            await self.cog.cog_load()
+            await eventually(lambda: purged)
+        self.assertEqual([True], purged, "對話的 session 不記在工作表：啟動時照 id 的樣子清")
 
     def test_the_channel_registry_uses_the_stores_key(self):
         from settings import channel_registry

@@ -35,7 +35,8 @@
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
 - 對話工作（`RelayJob.allowed_tools` 有給）只放行 `HermesSettings.chat_tools` 名單上的工具：多了別的就拒絕、通知群主、
-  記成 `chat_tools` 沒送成；名單上但這則訊息關掉的功能（開關）轉送前拿掉（Hermes 開 run 時不能逐件選工具）。
+  記成 `chat_tools` 沒送成；名單上但這則訊息關掉的功能（開關）轉送前拿掉（Hermes 開 run 時不能逐件選工具）。Hermes
+  替 search-mcp 與 bot 的條目自動加的 resources、prompts 通用工具（`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算名單外。
 - 有 bot 工具的工作（`RelayJob.tools`，對話）：讀 Claude 的回應時把叫 bot 工具的區塊（`mcp__<tools_mcp_servers 的條目>__<這件
   的工具>`）記成一筆，先記再轉給 Hermes；工具端點收到呼叫時照工具名與參數認領（正好一件才算，不只一件就拒絕，免得用錯人的
   頻道權限）；那個呼叫的結果回到下一個請求時丟掉（`tools_ticket_seconds` 只是保險）。只讀回應、不讀請求裡的歷史。
@@ -342,6 +343,9 @@ class RelayJob:
     #: 對話工作放行哪些工具（Hermes 叫 Claude 時帶的工具名）；None＝不檢查（交辦研究）。在 `HermesSettings.chat_tools`
     #: 裡、但不在這裡的（這則訊息關掉的功能）轉送前拿掉
     allowed_tools: Optional[frozenset[str]] = None
+    #: 這件工作什麼時候會被叫停（`RelayJobs.now()` 的鐘；開 run 後才有）：工具端點跑 bot 的工具不跑過這個時刻，叫停後的
+    #: 結果沒人收，讀圖還會一直佔著顯示卡
+    ends_at: Optional[float] = None
 
 
 #: 剛結束的工作記多久（秒）：這段期間 Hermes 還打進來（被叫停的工作收尾中）只記 log，不當成設定錯誤通知群主
@@ -350,6 +354,10 @@ _RECENT_SECONDS = 3600
 
 #: Hermes 開著工具搜尋（tool_search）時，MCP 工具不直接出現在工具清單，Claude 叫的是這個包裝，真正的工具在參數裡
 _TOOL_CALL_WRAPPER = "tool_call"
+#: Hermes 替每個有 resources 或 prompts 的 MCP 條目自動加的通用工具（`mcp__<條目>__<這幾個>`）。`tools.include` 管不到它們，
+#: 條目要另外設 `resources: false`、`prompts: false` 才不加；search-mcp 有這兩類的 handler，沒設時每件對話都會帶。
+#: search-mcp 與 bot 的條目都沒有要給模型讀的 resources、prompts，轉送前拿掉就好，整件拒絕會讓每一則都改由本地接手
+_MCP_UTILITY_TOOLS = frozenset({"list_resources", "read_resource", "list_prompts", "get_prompt"})
 
 
 def _wrapped_calls(arguments: Any) -> list[tuple[str, Any]]:
@@ -389,9 +397,11 @@ def tool_args_key(args: Any) -> str:
 
 @dataclass(frozen=True)
 class Claimed:
-    """正好一件工作記著這個工具呼叫：已經從那件的記錄拿掉一筆。"""
+    """正好一件工作記著這個工具呼叫：已經從那件的記錄拿掉一筆。`at` 是那筆記下的時刻（`RelayJobs.now()` 的鐘）：
+    Hermes 等工具的時間從它叫工具前就開始算，工具端點照它算還剩多少時間。"""
     job_id: str
     job: "RelayJob"
+    at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -464,8 +474,9 @@ class RelayJobs:
         if not holders:
             return NO_MATCH
         job_id, job = holders[0]
-        job.tickets.remove(next(ticket for ticket in job.tickets if ticket[0] == tool and ticket[1] == key))
-        return Claimed(job_id, job)
+        ticket = next(ticket for ticket in job.tickets if ticket[0] == tool and ticket[1] == key)
+        job.tickets.remove(ticket)
+        return Claimed(job_id, job, ticket[2])
 
 
 #: bot 共用的那一份
@@ -806,12 +817,19 @@ class ClaudeRelay:
             headers["anthropic-beta"] = betas
         return await self._forward(request, body, headers, job, job_id, reservation, input_tokens)
 
+    def _mcp_utility(self, name: str) -> bool:
+        """Hermes 替 search-mcp 或 bot 的條目自動加的 resources、prompts 通用工具（別的條目的不算：那個條目本來就不該在）。"""
+        parts = name.split("__")
+        return (len(parts) == 3 and parts[0] == "mcp" and parts[2] in _MCP_UTILITY_TOOLS
+                and (parts[1] == self.settings.search_mcp_server or parts[1] in self.settings.tools_mcp_servers))
+
     def _limit_chat_tools(self, body: dict[str, Any], job: RelayJob, job_id: str) -> Optional[web.Response]:
         """對話工作的工具：有名單（`chat_tools`）外的就整個拒絕、通知群主（profile 設錯時，記憶、技能這類工具會把一位
-        發問者的資料帶進另一位的工作）；名單內但這則訊息關掉的（`job.allowed_tools` 沒有的）轉送前拿掉。"""
+        發問者的資料帶進另一位的工作）；名單內但這則訊息關掉的（`job.allowed_tools` 沒有的）、Hermes 自動加的通用工具
+        （`_mcp_utility`）轉送前拿掉。"""
         tools = body.get("tools") if isinstance(body.get("tools"), list) else []
         names = [str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)]
-        extra = [name for name in names if name not in self.settings.chat_tools]
+        extra = [name for name in names if name not in self.settings.chat_tools and not self._mcp_utility(name)]
         if extra:
             logger.warning("Claude 轉送：對話工作帶了名單外的工具 %s，拒絕 job=%s", extra, job_id)
             owner_alerts.emit("claude_relay", "chat_tools",
@@ -826,7 +844,7 @@ class ClaudeRelay:
             else:
                 body.pop("tools", None)
                 body.pop("tool_choice", None)
-            logger.info("Claude 轉送：這則訊息關掉的工具拿掉 %s job=%s", "、".join(off), job_id)
+            logger.info("Claude 轉送：拿掉這則不給的工具（關掉的功能、Hermes 自動加的通用工具）%s job=%s", "、".join(off), job_id)
         return None
 
     def _ticket_recorder(self, job: RelayJob) -> Optional[Callable[[str, Any], None]]:
@@ -1034,7 +1052,8 @@ class WebSearchRelay(ClaudeRelay):
       最後的用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
     - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`claude_web_fallback`）就記那張牌；沒帶時
       （Hermes 叫的）照 search-mcp 帶的原始參數（`WEB_SEARCH_ARGS_HEADER`）認領轉送端點從那件的 Claude 回應記下的那筆
-      （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源）。
+      （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源），
+      帳記在那件的 ref 底下（對話是那一串或那一題）。
       不只一件記著一樣的就拒絕；帶了參數卻認不到（本機直接用 search-mcp 的）記夜間工作區。號碼牌不對（偽造、已經收回）
       回 403，不扣任何人的額度。"""
 
@@ -1073,7 +1092,10 @@ class WebSearchRelay(ClaudeRelay):
             if job.spent_usd >= job.budget_usd:
                 logger.info("Claude 網搜轉送：工作 %s 的預算用完了，不查", job_id)
                 return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")
-            return job_id, job, Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id, ref=job_id)
+            # 記在那件工作自己的 ref 底下：對話工作的 ref 是那一串（或那一題），編號是 chat-<uuid>，記成編號的話
+            # 過往對話照串讀花費時會漏掉這筆；交辦研究的 ref 就是工作編號
+            return job_id, job, Charge(job.charge.workspace, "web_fallback", user_id=job.charge.user_id,
+                                       ref=job.charge.ref or job_id)
         charge = Charge(NIGHTLY, "web_fallback", ref="hermes")
         return "web-hermes", RelayJob(charge, CLAUDE_WEB_MODEL, math.inf, CLAUDE_WEB_MAX_TOKENS), charge
 

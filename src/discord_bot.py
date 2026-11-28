@@ -111,7 +111,7 @@ class MyBot(commands.Bot):
     async def close(self):
         """停機收尾：docker stop 送 SIGINT 後由 discord.py 呼叫。
 
-        順序：先把 raw 備份寫進資料庫（資料最要緊）→ 停掉接新工作的入口（爬蟲通知、Telegram 轉發）→ discord.py 的關閉
+        順序：先把 raw 備份寫進資料庫（資料最要緊）→ 停掉接新工作的入口（爬蟲通知、Hermes 的工具端點、Telegram 轉發）→ discord.py 的關閉
         （卸載 cog、斷語音、關 Discord 連線）→ 停掉還在跑的工作 → 同時關共用的 StateDB 與市集資料庫（aiosqlite 的執行緒
         不關，行程退不出去）→ 補寫這段期間進來的 raw。前面幾步共用一個總期限、每步各有上限，卡住或失敗的那步不擋後面；
         關資料庫另外保留時間。
@@ -135,6 +135,10 @@ class MyBot(commands.Bot):
         notify_server = getattr(self, "_notify_server", None)
         if notify_server is not None:
             await _shutdown_step("停止 Notify Server", notify_server.stop(), limit("intake"))
+        # Hermes 叫的工具要用 Discord 的資料：在 discord.py 關之前停，關到一半時不會有工具還在跑
+        hermes_tools = getattr(self, "_hermes_tools", None)
+        if hermes_tools is not None:
+            await _shutdown_step("停止 Hermes 的 bot 工具端點", hermes_tools.stop(), limit("intake"))
         if self.telegram_relay_worker is not None:
             await _shutdown_step("停止 Telegram Relay Worker", self.telegram_relay_worker.stop(), limit("intake"))
         await _shutdown_step("discord.py 的關閉（卸載 cog、斷語音、關 Discord 連線）", super().close(), limit("discord"))
@@ -205,6 +209,7 @@ async def on_ready():
     await auto_start_article_monitor(bot)
     await auto_start_telegram_relay(bot)
     await auto_start_notify_server(bot)   # 接收 Scraper webhook 通知
+    await auto_start_hermes_tools(bot)    # Hermes 的對話工作叫的聊天搜尋、讀圖
 
 
 def _log_invite_url() -> None:
@@ -835,6 +840,27 @@ async def auto_start_notify_server(bot):
 
     except Exception as e:
         logger.error(f"自動啟動 Notify Server 時發生錯誤: {e}", exc_info=True)
+
+
+async def auto_start_hermes_tools(bot):
+    """啟動給 Hermes 叫的工具端點（聊天搜尋、讀圖）；沒設 `HERMES_TOOLS_KEY` 就不開。"""
+    try:
+        if bot._shutdown_started:
+            return  # 啟動沒幾秒就停機：收尾已經跳過這裡了，現在才開就沒人停
+        if getattr(bot, "_hermes_tools", None):
+            return  # on_ready 在重新連線時會再觸發
+        from llm.retrievers.chat_search import CHAT_SEARCH_TOOL
+        from llm.retrievers.images.tools import HERMES_READ_TOOL
+        from services.hermes_tools import HermesTools
+
+        tools = HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL])
+        if not await tools.start():
+            logger.info("沒設 HERMES_TOOLS_KEY，不開 Hermes 的 bot 工具端點")
+            return
+        bot._hermes_tools = tools
+        logger.info("✅ 已啟動 Hermes 的 bot 工具端點 (port %d)", tools.settings.tools_port)
+    except Exception as e:
+        logger.error(f"啟動 Hermes 的 bot 工具端點時發生錯誤: {e}", exc_info=True)
 
 
 # 主函數
