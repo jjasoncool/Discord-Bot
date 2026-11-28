@@ -102,6 +102,7 @@
 - 封存的討論串在快取裡找不到時照現有規則當成不讀（不改看上層頻道：那會放寬私人串的保護），丟掉幾則記在 detail。
 - 訊息佐證的引文下限：訊息本來就比下限短時整則照抄也算（短的梗常常整則就那幾個字；訊息本身已經用編號查過原文）。
 - 本地補寫的觸發：連不上線上模型或 Hermes、額度滿、今天的錢不夠一批；Hermes 回 429（件數設太小）與群主關掉線上模型都不補。
+  一天只補寫一輪（做完的那輪才算）：群主補跑 04:00 維護時不多寫，一晚最多 `local_draft_max` 個。
 - 重啟打斷的那一輪，同一個時段裡接一次：查過的已經標了、錢從用量帳算進今天，不會多花也不會漏詞。
 """
 from __future__ import annotations
@@ -2444,13 +2445,18 @@ _PAGE_EXCERPT_CHARS = 1500
 
 
 async def local_draft_reason(store, now: datetime) -> Optional[str]:
-    """今天晚上那輪為什麼要本地補寫：最近那一輪記的失敗種類在 `LOCAL_TRIGGERS`（連不上線上模型或 Hermes、額度滿、今天的錢
-    不夠一批）。晚上做完了、還沒跑、或是別的原因（Hermes 回 429、金鑰沒設）回 None。"""
+    """今天為什麼要本地補寫：晚上最近那一輪記的失敗種類在 `LOCAL_TRIGGERS`（連不上線上模型或 Hermes、額度滿、今天的錢
+    不夠一批）。晚上做完了、還沒跑、別的原因（Hermes 回 429、金鑰沒設），或今天已經補寫完一輪（群主按「補跑 04:00 維護」
+    時不再多寫一輪：一晚最多 `local_draft_max` 個）都回 None。"""
     start = datetime.combine(now.date(), datetime.min.time(), tzinfo=APP_TZ)
-    runs = await asyncio.to_thread(store.runs_since, start, kinds=("evening",), detail=True)
-    if not runs:
+    runs = await asyncio.to_thread(store.runs_since, start, kinds=("evening", "local"), detail=True)
+    if any(run.get("kind") == "local" and run.get("status") == "done" for run in runs):
+        logger.info("夜間資料庫：今天已經本地補寫過一輪，不再補")
         return None
-    failure = (runs[-1].get("detail") or {}).get("failure")
+    evenings = [run for run in runs if run.get("kind") == "evening"]
+    if not evenings:
+        return None
+    failure = (evenings[-1].get("detail") or {}).get("failure")
     return failure if failure in LOCAL_TRIGGERS else None
 
 

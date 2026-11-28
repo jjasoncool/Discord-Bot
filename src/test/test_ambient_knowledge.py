@@ -41,7 +41,7 @@
     資料庫；時段裡今天還沒跑就跑、跑過不再跑、被重啟打斷的接一次、第二次不接；時段外、時段剩不到一批時不跑；第一次 tick
     把上次跑中的標失敗；早上、晚上不會同時跑；bot 啟動時有掛上、備份狀態從介面層交下去
   - 本地補寫：開關關、knowledge_mode 關、線上模型的總開關關、晚上那輪做完或是別的原因失敗（Hermes 回 429）、過了截止、
-    不是主伺服器都不做；寫成待確認的本地草稿（不升），照跑不寫一列都不寫；被刪的樣本不交給本地模型；每個詞之間讓路給
+    不是主伺服器、今天已經補寫完一輪（補跑維護時）都不做；寫成待確認的本地草稿（不升），照跑不寫一列都不寫；被刪的樣本不交給本地模型；每個詞之間讓路給
     前景、到截止就停；本地模型的輸出格式跟晚上那份同一組欄位
 
 執行：
@@ -1698,7 +1698,9 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
     def store(self, *, evening_failure="claude_down", candidates=None):
         store = _NightStore(candidates=candidates if candidates is not None else [
             _candidate(samples=[_sample(1, 101), _sample(3, 103)])])
-        store.runs_since = lambda since, **kw: ([{"detail": {"failure": evening_failure}}] if evening_failure != "none" else [])
+        self.runs = [] if evening_failure == "none" else [
+            {"kind": "evening", "status": "failed", "detail": {"failure": evening_failure}}]
+        store.runs_since = lambda since, **kw: [r for r in self.runs if r["kind"] in kw.get("kinds", (r["kind"],))]
         return store
 
     def llm(self, *items):
@@ -1759,6 +1761,19 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("start_run", late.names())
         self.guild.owner_id = 5
         self.assertEqual(0, await self.draft(self.store(), self.llm(GOOD_ITEM)), "不是主伺服器")
+
+    async def test_one_round_a_day_even_when_maintenance_is_run_again(self):
+        """群主按「補跑 04:00 維護」時第 ⑥ 步會再跑：今天已經補寫完一輪就不再寫，一晚最多 local_draft_max 個。"""
+        store = self.store()
+        self.assertEqual(1, await self.draft(store, self.llm(GOOD_ITEM)))
+        again, llm = self.store(), self.llm(GOOD_ITEM)
+        self.runs.append({"kind": "local", "status": "done", "detail": {}})
+        self.assertEqual(0, await self.draft(again, llm))
+        llm.chat_with_tools.assert_not_awaited()
+        self.assertNotIn("start_run", again.names())
+        failed, llm = self.store(), self.llm(GOOD_ITEM)
+        self.runs.append({"kind": "local", "status": "failed", "detail": {}})
+        self.assertEqual(1, await self.draft(failed, llm), "做壞的那輪不算補寫過")
 
     async def test_yields_between_words_and_stops_at_the_deadline(self):
         many = [_candidate(key=f"詞{i}", samples=[_sample(10 + i, 101)], last_id=i) for i in range(3)]
