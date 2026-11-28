@@ -8,7 +8,7 @@
   `llm.storage.raw_message_store.flush_health`、`llm.storage.store_chat.buffer_status`、Telegram worker 的 `status()`
   與 repository 的 `latest_message_time()`、`llm.retrievers.intel.prepare_intel_session`、`settings.channel_registry`、
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
-  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）、`llm.storage.knowledge_store`（重測才讀上一輪與各狀態數量）、
+  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
   主機上的每日備份（`scripts/backup_daily.py`，主機的 cron 跑）寫的狀態檔 `LOGS_DIR/backup_status.json`。
 
 介面：
@@ -42,7 +42,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
@@ -567,15 +567,34 @@ async def claude_budget_retest(bot, key: str) -> RetestResult:
 
 #: 執行紀錄的狀態 → 面板上的字
 _RUN_WORD = {"running": "跑中", "done": "完成", "failed": "失敗"}
-_RUN_KIND = {"morning": "早上", "evening": "晚上"}
+_RUN_KIND = {"morning": "早上", "evening": "晚上", "local": "本地補寫"}
 #: 一輪標著跑中超過這麼久就當中途停掉了（行程重啟不會回頭補記結束）
 _RUN_STUCK_S = 2 * 3600
 _SENSE_WORD = (("trusted", "可信"), ("pending", "待確認"), ("reverted", "退回"), ("retired", "退役"))
 
 
+def _outcome_note(level: str) -> tuple[str, list[str]]:
+    """這個行程裡早晚與本地補寫各自最近一輪（記憶體，不查資料庫）：失敗的紅、錢用到上限還留下詞的黃。"""
+    notes = []
+    for kind in ("evening", "morning", "local"):
+        outcome = ambient_knowledge.last_outcomes().get(kind)
+        if outcome is None or outcome.status == "skipped":
+            continue
+        when = outcome.at.astimezone(APP_TZ)
+        if outcome.status == "failed":
+            level = "alert"
+            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 失敗（{outcome.failure}）：{outcome.note}")
+        elif outcome.failure == "money" and outcome.left_over:
+            level = "watch" if level == "ok" else level
+            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 錢用到上限，留下 {outcome.left_over} 個詞")
+        else:
+            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 做完 ${outcome.usd:.2f}")
+    return level, notes
+
+
 def knowledge_status(bot) -> Status:
-    """白天比對開不開、手上的發布清單幾個詞、多久前讀的、上次讀失敗沒有；不查資料庫（上一輪與各狀態數量看重測）。
-    讀失敗時白天沿用舊清單、自己會再讀，所以是黃。"""
+    """白天比對開不開、手上的發布清單幾個詞、多久前讀的、上次讀失敗沒有，加上這個行程裡早晚兩輪的結果；不查資料庫
+    （重啟後的上一輪與各狀態數量看重測）。讀失敗時白天沿用舊清單、自己會再讀，所以是黃；上一輪失敗不用按重測就是紅。"""
     state = ambient_knowledge.snapshot()
     level = "ok"
     if ambient_knowledge.switched_off():
@@ -593,14 +612,35 @@ def knowledge_status(bot) -> Status:
         text = f"白天比對開著；發布清單 {state.count} 個詞（{_ago(time.monotonic() - state.loaded_at)}讀的）"
     if switches.current().knowledge_inject_mode == "on":
         text += f"；收集與查證 {switches.current().knowledge_mode}"
+    if not ambient_knowledge.switched_off():
+        level, notes = _outcome_note(level)
+        if notes:
+            text += "；" + "；".join(notes)
     probed = _probe_level("knowledge")
     if probed == "alert" or (probed == "watch" and level == "ok"):
         level = probed
     return Status(level, f"{text}。{probe_note('knowledge')}"[:700])
 
 
+def _week_line(runs: list[dict[str, Any]]) -> str:
+    """近 7 晚：每晚（早上加晚上）平均花多少、晚上那輪碰到上限還留下詞的有幾晚。花費只給人看，擋錢照用量帳。"""
+    nights: dict[Any, float] = {}
+    capped = 0
+    for run in runs:
+        day = run["started_at"].astimezone(APP_TZ).date()
+        nights[day] = nights.get(day, 0.0) + float(run.get("usd") or 0.0)
+        detail = run.get("detail") or {}
+        if run.get("kind") == "evening" and detail.get("failure") == "money" and detail.get("left_over"):
+            capped += 1
+    if not nights:
+        return ""
+    average = sum(nights.values()) / len(nights)
+    return f"近 {len(nights)} 晚平均 ${average:.2f}" + (f"、{capped} 晚錢用到上限還留下詞" if capped else "")
+
+
 async def knowledge_retest(bot, key: str) -> RetestResult:
-    """讀最近一輪與各狀態的詞義數；上一輪失敗或讀不到就紅、跑中太久黃。開關都關著不讀（不為了關著的功能建表）。"""
+    """讀早上、晚上、本地補寫各自最近一輪與各狀態的詞義數；上一輪失敗或讀不到就紅、跑中太久黃；照跑不寫的標出第幾晚，
+    另一行近 7 晚的平均花費。開關都關著不讀（不為了關著的功能建表）。"""
     if ambient_knowledge.switched_off():
         status = _remember("knowledge", Status("ok", "開關都關著，不用測"))
         return RetestResult(True, status.text)
@@ -608,12 +648,15 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
     try:
         latest = await asyncio.to_thread(store.last_runs)
         counts = await asyncio.to_thread(store.sense_counts)
+        dry_nights = await asyncio.to_thread(store.count_runs, "evening", mode="dry_run")
+        week = await asyncio.to_thread(store.runs_since, datetime.now(APP_TZ) - timedelta(days=7),
+                                       kinds=("evening", "morning"), detail=True)
     except KnowledgeStoreError as exc:
         status = _remember("knowledge", Status("alert", f"夜間資料庫讀不到：{exc}"[:300]))
         return RetestResult(False, status.text)
     tally = "、".join(f"{word} {counts.get(key_, 0)}" for key_, word in _SENSE_WORD)
     levels, runs = [], []
-    for kind in ("evening", "morning"):          # 早上、晚上各看最近一輪：早上那輪不蓋掉晚上的失敗
+    for kind in ("evening", "morning", "local"):   # 各看最近一輪：早上那輪不蓋掉晚上的失敗
         last = latest.get(kind)
         if last is None:
             continue
@@ -621,13 +664,14 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
         stuck = last["status"] == "running" and (datetime.now(APP_TZ) - started).total_seconds() > _RUN_STUCK_S
         levels.append("alert" if last["status"] == "failed" else "watch" if stuck else "ok")
         word = "跑中太久，可能中途停掉了" if stuck else _RUN_WORD.get(last["status"], last["status"])
-        mode = "照跑不寫、" if last.get("mode") == "dry_run" else ""
+        mode = ("照跑不寫、" if kind != "evening" else f"照跑不寫（做完 {dry_nights} 晚）、") if last.get("mode") == "dry_run" else ""
         runs.append(f"{_RUN_KIND.get(kind, kind)} {started:%m/%d %H:%M} {mode}{word}："
                     f"候選 {last['candidates']}、查證 {last['checked']}、寫入 {last['written']}、${last['usd']:.2f}"
                     + (f"（{last['note']}）" if last["note"] else ""))
     level = "alert" if "alert" in levels else "watch" if "watch" in levels else "ok"
     run = "；".join(runs) if runs else "還沒跑過"
-    status = _remember("knowledge", Status(level, f"上一輪 {run}；詞義 {tally}"[:500]))
+    spend = _week_line(week)
+    status = _remember("knowledge", Status(level, (f"上一輪 {run}；詞義 {tally}" + (f"；{spend}" if spend else ""))[:700]))
     return RetestResult(level != "alert", status.text)
 
 

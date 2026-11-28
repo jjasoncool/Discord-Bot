@@ -644,6 +644,33 @@ class ScreenTests(ConsoleTestBase):
             self.assertEqual("⚠️ 夜間資料庫讀不到（看 log）。", await cog.knowledge_promoted(now=now))
             self.assertIn("退回失敗", await cog.revert_knowledge(7))
 
+    async def test_dry_run_lists_what_would_be_promoted_without_revert_buttons(self):
+        from datetime import datetime, timedelta
+        from commands import llm_commands
+        from sys_settings.time_settings import APP_TZ
+
+        now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
+        items = [{"term": "何意味", "category": "meme", "meaning": "原意", "usage": "", "promote": True},
+                 {"term": "沒過的", "category": "meme", "meaning": "x", "usage": "", "promote": False}]
+        runs = [{"mode": "dry_run", "started_at": now - timedelta(days=1), "detail": {"items": items}},
+                {"mode": "on", "started_at": now, "detail": {"items": [dict(items[0], term="寫入模式的")]}}]
+        store = SimpleNamespace(runs_since=lambda since, **kw: runs,
+                                promoted_since=mock.Mock(side_effect=AssertionError("照跑不寫沒有新升的")))
+        cog = llm_commands.PersonalityCommands(bot=None)
+        cog.knowledge_store = store
+        self.enterContext(mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=False))
+        self.enterContext(mock.patch.object(llm_commands.switches, "current",
+                                            return_value=SimpleNamespace(knowledge_mode="dry_run")))
+        text = await cog.knowledge_promoted(now=now)
+        self.assertIsInstance(text, str)
+        self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意", text)
+        self.assertNotIn("沒過的", text)
+        self.assertNotIn("寫入模式的", text)
+        from commands.admin_console import render_knowledge
+        view = render_knowledge(text, dry_run=True)
+        self.assertIn("照跑不寫中", layout_text(view))
+        self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"], "沒有退回鈕")
+
     async def test_the_ai_cog_does_not_touch_the_tables_while_switched_off(self):
         """開關都關著：清單與退回都不碰資料庫（碰了就會在正式庫建表），回一句說明。"""
         from commands import llm_commands
