@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import functools
 import json
 import logging
@@ -287,7 +288,9 @@ async def read_webpage(url: str) -> dict[str, Any]:
     media_type = got.content_type.split(";", 1)[0].strip()
     if media_type and media_type not in _READABLE_TYPES:
         raise ToolError(f"這不是網頁（{media_type}），不讀")
-    title, text = page_text(got.data, got.content_type, cut=len(got.data) >= settings.webpage_max_bytes)
+    # 解析丟執行緒：大網頁要算一兩秒，在 event loop 上算的話 bot 的 /askai、插話與其他 Hermes 工作的查詢都得等
+    title, text = await asyncio.to_thread(page_text, got.data, got.content_type,
+                                          cut=len(got.data) >= settings.webpage_max_bytes)
     limit = settings.webpage_max_chars
     logger.info("read_webpage url=%s → %s 字%s（%.1f 秒）名字檢查=%s", url[:200], len(text),
                 "，截斷" if len(text) > limit else "", time.monotonic() - started, reason or "-")

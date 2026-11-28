@@ -4,7 +4,7 @@
   - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有給 Hermes 的網路搜尋
     （`internet_search`）與讀網頁（`read_webpage`），/askai 與插話讀清單時濾掉（`HERMES_ONLY_TOOLS`）
   - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
-    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串；只讀網頁與純文字；回標題、轉址後的網址、
+    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶不假裝瀏覽器的識別字串、解析在別的執行緒（不卡住其他查詢）；只讀網頁與純文字；回標題、轉址後的網址、
     拿掉腳本與導覽列頁首頁尾的內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的
     群友名字照 `name_check` 記下或擋。網頁的編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼；
     同一層有上萬個區塊（PTT 熱門文的推文）也只花線性的時間（公告轉文字走同一套）
@@ -28,6 +28,7 @@
 import contextlib
 import os
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -328,6 +329,19 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((kwargs["max_bytes"], kwargs["truncate"]), (SEARCH_SETTINGS.webpage_max_bytes, True))
         self.assertEqual(kwargs["headers"]["User-Agent"], SEARCH_SETTINGS.webpage_user_agent)
         self.assertNotIn("Chrome", SEARCH_SETTINGS.webpage_user_agent, "不假裝是瀏覽器")
+
+    async def test_the_page_is_parsed_off_the_event_loop(self):
+        # 大網頁要算一兩秒；在 event loop 上算，search-mcp 同時進來的查詢（bot 的 /askai、其他工作）都得等
+        threads = []
+
+        def parse(*args, **kwargs):
+            threads.append(threading.get_ident())
+            return page_text(*args, **kwargs)
+
+        with mock.patch.object(mcp_server, "page_text", parse), self.assertLogs(mcp_server.logger, "INFO"):
+            await self.read()
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads[0], threading.get_ident())
 
     async def test_only_public_http_urls_are_fetched(self):
         for url in ("http://127.0.0.1/admin", "http://[::1]/", "http://10.0.0.5/", "file:///etc/passwd",
