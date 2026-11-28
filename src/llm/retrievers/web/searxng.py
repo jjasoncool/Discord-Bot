@@ -1,20 +1,35 @@
-"""SearXNG async HTTP client：查詢、正規化、失敗安靜降級。
+"""SearXNG 的 HTTP 客戶端：查一次、把結果整理成 `WebResult`、記下沒回應與被擋的引擎；失敗不丟例外。
 
-與 llm_service 保持一致使用 aiohttp。失敗（timeout / HTTP error / 網路異常）不 raise，
-回傳空結果並在 meta 裡記錄 error，讓 /askai 主流程不受影響。
+架構定位：LLM 技術層（`llm/retrievers/web`），只依賴 aiohttp 與基礎層，不 import discord。上層：`search.search_web`
+（守衛擋別處直接呼叫 `fetch_web_results`）、`tools`（工具與 Claude 網搜備援的結果格式）、網路搜尋的評估（`url_key`）。
+下層：SearXNG（`AskAIWebSettings.searxng_url`）。
 
-被擋的引擎：SearXNG 在回應的 `unresponsive_engines` 寫出哪個引擎沒回應、為什麼。真人驗證、限流、拒絕存取
-這類「對方擋了我們」的，記一行 WARNING，接下來一段時間（`blocked_engine_cooldown_seconds`）先不問它。
-以前 bot 只記「ok: 0 results」，duckduckgo 被真人驗證擋了幾個小時都看不出來（10-09）。
+介面：
+- `await fetch_web_results(question, *, settings, engines=, categories=, limit=, time_range=, language=, logger_override=)`
+  → `WebRetrievalOutcome`：查一次。失敗（逾時、HTTP 錯誤、連不上）不丟例外，回空結果、原因在 `meta["error"]`。
+- `WebResult`（一筆結果）、`WebRetrievalOutcome`（結果、直接答案、觀測用的 meta）。
+- `url_key(url)`：比對「是不是同一頁」用的鍵。
+- `snippet_date(snippet, now)`：Yahoo 摘要開頭的日期 →（ISO 日期, 拿掉日期的摘要）。
+- `service_broken(outcome)`／`worth_retry(outcome)`：這次是不是壞了、值不值得過幾秒重查。
+- `blocked_engines()`／`reset_blocked()`：暫避中的引擎（狀態面板）、清掉暫避表。
+- `format_web_context_lines(results, answers)`：關鍵字模式塞進 prompt 的那幾行。
 
-直接答案：匯率、天氣這類專用引擎的答案放在回應的 `answers`，不在 `results`。以前只讀 `results`，這些都被丟掉
-（10-09 調查）；現在整理成一行行文字放在 `WebRetrievalOutcome.answers`。SearXNG 外掛產生的答案（例：查詢以 ip 開頭
-就回主機 IP 的 self_info）不收。`infoboxes`（維基摘要）只有 wikipedia 引擎會給，我們指定的引擎裡沒有它，所以不讀。
+規則：
+- 服務壞掉（`service_broken`）只有這一份判斷：連不上、逾時、回錯，或這次要用的引擎全都沒回應（被擋的引擎全擋時照樣送，
+  所以也落在這裡）；有結果或直接答案就不算，引擎都回了卻查不到也不算。Claude 網搜備援只在這種時候用。
+- 壞的原因看起來是一時的（`worth_retry`：逾時、連不上、5xx、有引擎只是慢）時由 `search.search_web` 隔幾秒重查一次：
+  逾時的引擎會被 SearXNG 暫停幾秒，馬上重查一定又沒回應（秒數見 `AskAIWebSettings.retry_delay_seconds`）。
 
-服務壞掉（`service_broken`）：連不上、逾時、回錯，或這次要用的引擎全都沒回應（被擋的引擎全擋時照樣送，所以也落在
-這裡）；有結果或直接答案就不算，引擎都回了卻查不到也不算。Claude 網搜備援只在這種時候用，判斷只有這一份。
-壞掉的原因看起來是一時的（`worth_retry`：逾時、連不上、5xx、有引擎只是慢）時，`search.search_web` 隔幾秒重查一次
-（逾時的引擎會被 SearXNG 暫停幾秒，所以不能馬上重查，秒數見 `AskAIWebSettings.retry_delay_seconds`）。
+例外與決策：
+- 被擋的引擎：SearXNG 在回應的 `unresponsive_engines` 寫出哪個引擎沒回應、為什麼。真人驗證、限流、拒絕存取這類
+  「對方擋了我們」的記一行 WARNING，接下來 `blocked_engine_cooldown_seconds` 先不問它：只記 0 筆的話，引擎被擋幾個小時
+  都看不出來；逾時這類一時的不暫避。
+- 直接答案：匯率、天氣引擎的答案在回應的 `answers`、不在 `results`，整理成一行行文字放 `WebRetrievalOutcome.answers`。
+  SearXNG 外掛產生的答案不收（查詢以 ip 開頭時 self_info 會回主機 IP）。`infoboxes`（維基摘要）只有 wikipedia 引擎給，
+  我們指定的引擎裡沒有它，不讀。
+- Yahoo 的日期：Yahoo 不給日期欄，日期寫在摘要開頭（「Nov 20, 2026 · …」「5 days ago · …」）。有 Yahoo 參與、
+  SearXNG 又沒給日期的結果，從摘要開頭讀出日期當結果的日期、摘要拿掉那一段；相對時間照現在的時刻往回算。
+  讀不懂的照原樣、當成沒有日期。
 """
 
 from __future__ import annotations
@@ -24,7 +39,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
@@ -34,6 +49,12 @@ import aiohttp
 from sys_settings.time_settings import APP_TZ
 
 logger = logging.getLogger(__name__)
+
+
+def _now() -> datetime:
+    """讀相對日期（「5 days ago」）時的現在時刻；測試換成固定的。"""
+    return datetime.now(APP_TZ)
+
 
 #: 被擋的引擎 → 暫避到的時刻（`time.monotonic()`），整個行程共用
 _blocked_until: dict[str, float] = {}
@@ -144,6 +165,44 @@ def url_key(url: str) -> str:
                      if item and not _TRACKING_PARAM.match(item.split("=", 1)[0]))
     key = host + unquote(parts.path).rstrip("/")
     return f"{key}?{unquote(query)}" if query else key
+
+
+_MONTHS = {name: number for number, name in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+#: Yahoo 摘要開頭的日期：「Nov 20, 2026 · 」或「5 days ago · 」，後面接「·」（U+00B7）再接內文
+_YAHOO_DATE = re.compile(
+    r"^\s*(?:(?P<month>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2}),\s*(?P<year>\d{4})"
+    r"|(?P<count>\d+)\s+(?P<unit>minute|hour|day|week)s?\s+ago)\s*·\s*")
+_AGO = {"minute": timedelta(minutes=1), "hour": timedelta(hours=1), "day": timedelta(days=1), "week": timedelta(weeks=1)}
+
+
+def snippet_date(snippet: str, now: datetime) -> tuple[str | None, str]:
+    """Yahoo 摘要開頭的日期 → （ISO 格式的日期，拿掉日期那段的摘要）；開頭不是日期回 (None, 原摘要)。
+    絕對日期回 YYYY-MM-DD；相對時間照 `now` 往回算，回到秒。"""
+    match = _YAHOO_DATE.match(snippet or "")
+    if not match:
+        return None, snippet
+    if match["count"]:
+        moment = now - int(match["count"]) * _AGO[match["unit"]]
+        stamp = moment.replace(microsecond=0).isoformat()
+    else:
+        month = _MONTHS.get(match["month"].lower())
+        try:
+            stamp = date(int(match["year"]), month, int(match["day"])).isoformat() if month else None
+        except ValueError:
+            stamp = None
+    if stamp is None:
+        return None, snippet
+    return stamp, snippet[match.end():]
+
+
+def _engines_of(item: dict[str, Any]) -> set[str]:
+    """這筆結果是哪些引擎給的：SearXNG 把幾個引擎的同一頁併成一筆，`engines` 列全部、`engine` 只有第一個。"""
+    names = item.get("engines")
+    found = {str(name) for name in names} if isinstance(names, list) else set()
+    if item.get("engine"):
+        found.add(str(item["engine"]))
+    return found
 
 
 @dataclass(frozen=True)
@@ -342,6 +401,7 @@ async def fetch_web_results(
     normalized: list[WebResult] = []
     seen_urls: set[str] = set()
 
+    now = _now()
     for item in raw_results:
         if not isinstance(item, dict):
             continue
@@ -351,7 +411,9 @@ async def fetch_web_results(
         title = (item.get("title") or "").strip()
         snippet = (item.get("content") or "").strip()
         engine = (item.get("engine") or "").strip()
-        published = item.get("publishedDate")
+        published = item.get("publishedDate") if isinstance(item.get("publishedDate"), str) else None
+        if not published and "yahoo" in _engines_of(item):
+            published, snippet = snippet_date(snippet, now)
         if not title and not snippet:
             continue
         seen_urls.add(url)
@@ -361,7 +423,7 @@ async def fetch_web_results(
                 url=url,
                 snippet=snippet[:400],
                 engine=engine,
-                published_date=published if isinstance(published, str) else None,
+                published_date=published,
             )
         )
         if len(normalized) >= top_k:

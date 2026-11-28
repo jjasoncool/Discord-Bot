@@ -12,6 +12,8 @@
     關鍵字模式的 <web_context> 排在最前面標「[答]」；SearXNG 外掛的答案（self_info 會回主機 IP）不收
   - 天氣整理成地點（國別）、現在、往後最多 3 天的高低溫與天氣狀況：日期換成當地時間再分天；
     第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
+  - Yahoo 的結果（含別的引擎併進來的同一頁）沒有日期時，摘要開頭的「Nov 20, 2026 · 」「5 days ago · 」讀成結果的日期、
+    摘要拿掉那一段；相對時間照現在往回算。SearXNG 給了日期、不是 Yahoo 的摘要、讀不懂的開頭都照原樣
 
 執行：
     cd src && python -m unittest test.test_web_searxng -v
@@ -21,6 +23,8 @@ import asyncio
 import os
 import sys
 import unittest
+from datetime import datetime
+from unittest import mock
 
 from aiohttp import web
 
@@ -33,6 +37,7 @@ from test import timing_sensitive  # noqa: E402
 from llm.retrievers.web import WebResult, fetch_web_results, format_web_context_lines  # noqa: E402
 from llm.retrievers.web import searxng  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
+from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 
 class FakeSearxng:
@@ -160,6 +165,57 @@ class FetchWebResultsTests(_FakeSearxngTestCase):
 
         self.assertEqual(self.fake.requests[1]["engines"], "bing,duckduckgo")
 
+
+class YahooDateTests(_FakeSearxngTestCase):
+    """Yahoo 不給日期欄、日期寫在摘要開頭：讀出來當結果的日期，摘要拿掉那一段。"""
+
+    NOW = datetime(2026, 11, 28, 22, 30, tzinfo=APP_TZ)
+
+    def result(self, content, *, engines=("yahoo",), published=None):
+        item = {"url": f"https://y.example/{abs(hash(content))}", "title": "t", "content": content,
+                "engine": engines[0], "engines": list(engines)}
+        if len(engines) == 1:
+            item.pop("engines")             # 只有一個引擎時只看 engine 也要認得
+        if published:
+            item["publishedDate"] = published
+        return item
+
+    async def fetch_results(self, *items):
+        self.fake.extra = {"results": list(items)}
+        with mock.patch.object(searxng, "_now", lambda: self.NOW):
+            return (await self.fetch()).results
+
+    async def test_absolute_and_relative_dates_at_the_start_of_the_snippet(self):
+        results = await self.fetch_results(
+            self.result("Nov 20, 2026 · Version 3.8 of Wuthering Waves"),
+            self.result("5 days ago · See the list of all banners"),
+            self.result("1 day ago · 台積電月營收"),
+            self.result("14 hours ago · 黃仁勳回任"),
+            self.result("Sept 3, 2026 · 舊文"))
+        self.assertEqual([(r.published_date, r.snippet) for r in results], [
+            ("2026-11-20", "Version 3.8 of Wuthering Waves"),
+            ("2026-11-23T22:30:00+08:00", "See the list of all banners"),
+            ("2026-11-27T22:30:00+08:00", "台積電月營收"),
+            ("2026-11-28T08:30:00+08:00", "黃仁勳回任"),
+            ("2026-09-03", "舊文")])
+
+    async def test_a_date_merged_from_another_engine_still_counts(self):
+        (merged,) = await self.fetch_results(self.result("Oct 3, 2026 · 內文", engines=("duckduckgo", "yahoo")))
+        self.assertEqual((merged.published_date, merged.snippet), ("2026-10-03", "內文"))
+
+    async def test_left_alone_when_it_is_not_a_yahoo_date(self):
+        results = await self.fetch_results(
+            self.result("Nov 20, 2026 · 別的引擎", engines=("duckduckgo",)),              # 不是 Yahoo 的摘要
+            self.result("Nov 20, 2026 · 已有日期", published="2026-11-21T08:00:00"),     # SearXNG 給了就用它的
+            self.result("Version 3, 2026 · 不是月份"),
+            self.result("Feb 30, 2026 · 沒有這天"),
+            self.result("沒有日期的摘要 · 中間有點"))
+        self.assertEqual([(r.published_date, r.snippet) for r in results], [
+            (None, "Nov 20, 2026 · 別的引擎"),
+            ("2026-11-21T08:00:00", "Nov 20, 2026 · 已有日期"),
+            (None, "Version 3, 2026 · 不是月份"),
+            (None, "Feb 30, 2026 · 沒有這天"),
+            (None, "沒有日期的摘要 · 中間有點")])
 
 
 class DirectAnswerTests(_FakeSearxngTestCase):
