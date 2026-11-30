@@ -9,6 +9,7 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-11-30 19:5x 使用者要確認播放器現況：只查 log、沒改程式。續播卡死從 11-23 03:42 重啟後沒再出現；11-26 斷線後同一條連線 0.5 秒接回，以前必卡的情況這次清掉殘留、從斷點播完，修正算線上驗過。另三次 discord.py 接不回，換新連線約 1 分 45 秒後續播。接著使用者回報現在完全聽不到：bot 在頻道、沒被靜音、照常換歌、log 沒有錯誤；原因是今天 01:53 重建映像時 davey 升到 0.2.0，discord.py 2.7.1 不支援（金鑰沒跟著換，聽眾解不開），10-16 的紀錄是 0.1.6。使用者定先鎖 `davey<0.2.0`（requirements 已改、未 commit、待重建）；自己補換金鑰留在 0.2 的 MB-Q2 建議不做、等他回。
 - 2026-11-30 16:xx 第二批定案並做完：/askai 高階與乾爹串送 Claude 時人物卡、名字對照跟本地一樣帶；發問者資料不放會變的時間、乾爹串的 channel_name 固定，提示詞快取才對得上；乾爹串讀串略過改串名的系統訊息；人物卡來源維持全部頻道在本地整理。子 agent 做、主 agent 補固定的 channel_name；完整測試、啟動 gate 全過。連同讀字模型那批照功能拆成小 commit（未推送、待重啟）。下午的實測紀錄與 HC-Q13、SP-Q4、SP-Q5 在乾爹區塊，RG-Q26 加了逾時的樣本。
 - 2026-11-30 15:xx～17:xx 讀字模型 11-24 起不見 6 天沒人發現（DeviceLost 時行程結束、health 不列、面板那一列固定綠燈）：照使用者決定做「看得到＋bot 自己載回」：每分鐘看一次、不見私訊、面板照實際標燈；開關 `ocr_autoload_mode`（預設 off）開著時守門都過才照 `ocr_load_options` 載回、讀小圖確認、釘選，失敗一次停到重測；維護時段收成共用的 `in_maintenance`。子 agent 做；完整測試、啟動 gate 全過，新測試改壞 47 處全紅（兩處一開始沒紅：一處是測試看錯地方、一處是重複的檢查，都已處理）。已 commit（未推送）、待重啟；上線實測步驟在讀圖區塊，由主 agent 帶，IR-Q16 待決。
 - 2026-11-30 14:0x～15:xx 第一次經 Hermes 打 Claude 成功（乾爹串 $0.087、/askai 高階兩則各約 $0.05），三則都沒查好；照使用者同意的幾項改：轉送端點思考區塊的誤報、群主自己的工作把送 Claude 的請求寫進 `logs/claude_prompt.txt`、聊天搜尋與網路搜尋規則各加一句、乾爹串思考 low → medium、情報搜尋版本號「4.0」⇄「4.X」與巴哈同一串前段只留兩樓（實測與評估在情報搜尋區塊，SR-Q1、RG-Q26、SP-Q3 待決）。子 agent 做；完整測試、啟動 gate 全過，新測試改壞 17 處全紅。未 commit；discord-bot、search-mcp 待重啟。
@@ -117,7 +118,7 @@ history: dev/architecture/docs.md
 | 使用者指令記憶（/remember） | 未開工；共享記憶層 `MemoryService` 已在（插話用），缺指令、直接 trusted 的寫法、/askai 召回；5 題待定 | [詳見](#使用者指令記憶remember) |
 | AI 私聊（功能一）＋三層記憶 | 規劃、未開工，06-20 起暫放；偏好層、看圖、開口判斷已由插話做出可共用的零件；場所（頻道或私訊）與敏感內容政策待定；11-26 定案第一階段＝乾爹串 | [詳見](#ai-私聊功能一三層記憶) |
 | AI 偶爾插話（琇紫） | 已上線；11-07 第九版人格（放寬調情）已上線並推送，等 08:00 對照測試給使用者判去留；插話查詢 11-09 切成 on；抓圖先代理再原檔（AM-Q10）11-11 重啟後已上線；圖片清單與新的收圖規則（AM-Q11，取代 AM-Q9 的收法）11-17 已 commit、待重啟；插話查詢自己寫問句（AS-Q4）已上線、11-17 已 commit；偷刪與編輯紀錄（DE）的資料層（秒刪漏記、編輯前原文、誰刪的）11-11 上線並實測過；接插話與 /askai 已 commit、待重啟；待決 AS-Q2／Q3／Q5／Q6、PS-Q2／Q3／Q8／Q9、簡體轉繁、AM-Q2／Q6h、RB-Q9、AL-Q1～Q5；待做 KN-Q8、查詢第二版、C-4、觀測面板 | [詳見](#ai-偶爾插話閒聊琇紫) |
-| 點歌機器人 | 上線運作；斷點續播卡死 11-22 修好（待重啟，重啟後等下一次斷線驗證）；體驗待做 5 項 | [詳見](#點歌機器人) |
+| 點歌機器人 | 上線運作；**11-30 起聽眾聽不到聲音**（davey 0.2.0 與 discord.py 2.7.1 不相容；已鎖版本、待重建）；斷點續播卡死 11-22 修好、11-26 線上驗過；體驗待做 5 項 | [詳見](#點歌機器人) |
 | 跨來源整合 | 發文已共用；Telegram 設定改成以服務為單位（TG-Q1～Q5 已答、沒動工），TG-Q6／Q7 待使用者；3 月規劃其餘未做 | [詳見](#跨來源整合) |
 | 產品能力 TODO | 2026-03 規劃大多未做；/askai 回應紀錄與 RAG 評估集已有，缺回饋按鈕、KPI、玩法、A/B、模型路由、SFT | [詳見](#產品能力-todo) |
 
@@ -289,7 +290,7 @@ history: dev/architecture/code-structure.md
 - 子資料夾判準：滿 6 檔、有封裝邊界、可預期會長，三者滿足其一。ComfyUI 產圖另開 `src/imagegen/`，不塞進 `llm/`。
 - `services/sent_articles.db` 和程式放在同一個資料夾，`.gitignore` 依路徑排除；搬 `services/` 要一起改 `.gitignore` 與 `paths`，不然會把使用者資料 commit 進去。
 - import 守衛抓不到：importlib 動態 import、間接 import 指令層、頂層 `alias.attr = …` 之後對那個別名的讀取（刻意保守，誤判會讓 bot 起不來）。
-- 不鎖套件版本（S6-2；10-16 使用者再確認整個專案都不綁）：建置只 `pip install -r requirements.txt`；`docker/discord_bot/constraints.txt` 是某次 `pip freeze` 的紀錄、建置不讀，出問題時對照或用 `-c` 暫時裝回。discord-bot 與 search-mcp 是同一份 dockerfile 的兩個映像，改 requirements 要兩個一起 build。
+- 不鎖套件版本（S6-2；10-16 使用者再確認整個專案都不綁）：建置只 `pip install -r requirements.txt`；`docker/discord_bot/constraints.txt` 是某次 `pip freeze` 的紀錄、建置不讀，出問題時對照或用 `-c` 暫時裝回。discord-bot 與 search-mcp 是同一份 dockerfile 的兩個映像，改 requirements 要兩個一起 build。例外：`davey<0.2.0`（11-30 起，discord.py 支援 0.2 後拿掉）。
 - 還沒有測試保護的：自介投稿與印象審核、關鍵字監看、PTT 轉發、社群查詢（只測了日期解析）。搬這些先補測試。
 
 **未定案**
@@ -1689,7 +1690,7 @@ type: STATE
 status: draft
 depends_on: []
 affects: []
-last_confirmed: 2026-11-22
+last_confirmed: 2026-11-30
 history: dev/community/music.md
 -->
 
@@ -1697,7 +1698,13 @@ history: dev/community/music.md
 - `src/music/` 上線運作；歌單 `settings/music_playlists.json`（手改），面板 id 等狀態 `settings/runtime/music.json`。架構已歸檔（經過見 [dev/community/music.md](dev/community/music.md)）。
 - 斷線處理（`player.py` 的 `ensure_voice`，10-16 上線）：先等 discord.py 自己重連最多 35 秒，等不到在同一條連線 `connect()`，連線已不在登記表才建新的；被打斷的歌用 ffmpeg `-ss` 從斷點續播，同一首連續 3 次就換下一首。多數斷線 1～2 秒內由 discord.py 自己接回。
 
-**續播卡死：11-22 修好，待重啟**
+**聽眾聽不到聲音：11-30 鎖版本，待重建**
+- 症狀：bot 在頻道、沒被靜音、照常換歌、log 沒有警告，頻道裡的人聽不到。
+- 成因：11-30 01:53 重建映像時 davey 裝到 0.2.0（11-02 發布）。0.2.0 換金鑰要呼叫端叫 `prepare_transition`／`execute_transition`，discord.py 2.7.1 不叫，聽眾解不開。10-16 能出聲時是 0.1.6。DAVE 的訊息在 discord.py 都是 DEBUG，log 看不到。
+- MB-Q1（11-30 定案）：先鎖 `davey>=0.1.0,<0.2.0`（S6-2 的例外），discord.py 支援 0.2 後拿掉上限。discord.py 2.7.1 已是最新，支援 0.2 的 PR（Rapptz/discord.py#10548）還沒合併。
+- **MB-Q2 要不要自己補換金鑰、留在 0.2**（等使用者）：要蓋掉 discord.py 內部四處（收到 commit／welcome 後準備轉換、收到 PREPARE_TRANSITION 時準備、執行轉換時叫 davey、還不能加密時先不送），等於自己維護一份 #10548 的縮小版；只能靠真人進出頻道驗。建議不做，等 discord.py 發布。
+
+**續播卡死：11-22 修好，11-26 線上驗過**
 - 症狀：`voice_client 仍在播放，將歌曲排回稍後重試` 每約 3 秒一次、不播任何歌，到重啟才停；每輪還會跑一次峰值掃描（ffmpeg 讀完整個檔）。
 - 成因（用真的 discord.py 2.7.1 播放執行緒重現過）：重連時 discord.py 先把狀態設成斷線、隔一下才叫醒等連線的播放執行緒，執行緒看到還沒連上就走「Aborting playback」直接結束；`after` 照樣呼叫，但 `VoiceClient._player` 沒清，`is_playing()` 從此一直 True、`stop()` 才清得掉。斷線後沿用同一條連線（discord.py 自己接回，或播放器在同一條連線重連成功）就必卡；換新連線不會，因為 disconnect 會 stop。
 - 修法（`player.py` 的 `_play_next`）：開播前 `is_playing()` 為 True 時，看最近一次 `play()` 的 `after` 回來了沒（`_playback_done`）。回來了＝殘留，`stop()` 清掉再播；還沒回來＝上一輪出錯提早跳出、那首真的還在播，照舊排回重試。沒有加重試次數上限：次數分不出長歌和殘留，而 `after` 沒回來的重試最多到那首播完。
@@ -1714,8 +1721,10 @@ history: dev/community/music.md
 - 卡住時不重啟的解法：面板按「跳過」（它會 `stop()`，清掉殘留）。修好後不該再需要。
 
 **待做**
-- [x] 修續播卡死（11-22 修好，待重啟）。
-- [ ] 重啟後驗證：下一次 log 出現「播放被語音斷線打斷」之後，接著要是「上一首的播放已經結束，清掉 discord.py 留下的播放狀態」和續播，不再有連續的「仍在播放」。
+- [x] 修續播卡死（11-22 修好，11-23 03:42 重啟上線）。
+- [x] 重啟後驗證（11-26 驗過：同一條連線接回後清掉殘留、從斷點播完，之後照常換歌；重啟後沒再出現「仍在播放」）。
+- [ ] 重建 discord-bot 與 search-mcp（davey 回到 0.1.x），請頻道裡的人確認聽得到，並重新記一份 `constraints.txt`。
+- [ ] discord.py 發布支援 davey 0.2 的版本後，拿掉 requirements 的上限。
 - [ ] `/pause`、`/resume` 按鈕。
 - [ ] 快取空間管理（LRU、磁碟用量監控）。
 - [ ] 歷史播放紀錄、點歌統計。
