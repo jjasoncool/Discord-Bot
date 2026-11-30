@@ -468,6 +468,7 @@ _2 = 震驚、嚇到 | think
 frog_knife = 威脅、要捅你 | negative
 Frog_PepeFatMax = 大笑、覺得好笑 | laugh
 BotanPray2 = 拜託、祈禱 | neutral
+emoji_302 = 震驚、呆滯 | think
 
 # === 自動偵測 2026-11-20（待填寫） ===
 Brainwash =
