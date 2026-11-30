@@ -101,6 +101,9 @@ class SearchSettings(BaseSettings):
     rerank_candidates: int = 30
     #: 每篇送給 reranker 的長度（字）：標題＋文件裡和問題最相關的那一段
     rerank_passage_chars: int = 500
+    #: 巴哈同一個討論串在前段最多留幾樓（重排之後算），其餘移到最後。每一樓都帶著討論串標題，標題對得上時一串的樓層會把
+    #: 前段佔滿；只留一樓時，reranker 把回覆排在主文前面的題目會丟掉主文（考卷 q28）；0＝不收斂
+    thread_floors_kept: int = 2
 
     # ---------- 新舊 ----------
     #: 「近期」名單看最近幾天：同一組關鍵字只在這段時間裡再排一次。問「這次的前瞻兌換碼」時，歷年的兌換碼文章

@@ -11,6 +11,7 @@
   - `SearchIndex.fetch(doc_id, page=)`：直接從 articles.db 讀一份文件的最新全文（附推文、留言），分頁
   - `SearchIndex.sync(force=)`：增量同步；`resolve_sources(sources)`：檢查來源名稱
   - `default_index()`：照設定建的共用索引
+  - `term_variants(term)`：一個關鍵字算數的寫法（版本號「4.0」⇄「4.X」）
 
 規則：
   - articles.db 是 scraper 的資料（使用者資料），**只准唯讀開**；索引是可以刪掉重建的衍生資料，放在容器的
@@ -23,6 +24,12 @@
        一個字的關鍵字（走 LIKE）三路各撈一批，再照「含了幾個關鍵字」、兩字組那一路的 BM25 名次、新的在前排好
     2. 合併：關鍵字的名次和向量（語意）的名次用 RRF 合併
     3. 重排：合併後的前幾十篇讓 reranker 逐篇讀過、重新排序；呼叫端給了使用者的原句（`question`）就用原句判斷
+    4. 同一串只留幾樓：巴哈同一個討論串的樓層只留排最前面的 `thread_floors_kept` 樓在原位，其餘移到最後。每一樓都帶著
+       討論串標題，標題對得上時一串的樓層會把前段佔滿（連只有兩則留言的樓層也排在前面），別篇擠不進模型看得到的那幾筆。
+       留兩樓不留一樓：reranker 有時把回覆排在主文前面，只留一樓會丟掉真正的答案（考卷量過，記在交接檔 `mcp-search-tools`）。
+       PTT 的 Re: 不比照：每篇回文是另一個人寫的整篇文章，一組最多十幾篇，PTT 也沒存哪篇回哪篇，只能照標題猜
+  - 版本號：查詢字裡的「4.0」也找含「4.X」的文件，反過來也是（`term_variants`）。公告寫「4.0」，玩家整理整個大版本時
+    常寫「4.X」；只動查詢這邊（全詞與「含了幾個關鍵字」），索引不變
   - 新舊：關鍵字和 reranker 只看「像不像」，每次前瞻都有兌換碼文章，問「這次的」時舊版本的會把最新那篇擠出前幾十名。
     所以同一組關鍵字在最近 `recent_days` 天內再找一次，前 `recent_slots` 篇接在重排範圍後面、一起重排
     （不加分、不占原本候選的位置）；
@@ -106,6 +113,8 @@ _TERM_SPLIT = re.compile(r"[\s,，。、！？!?;；:：「」『』（）()\[\]
 _MAX_GRAMS = 64
 #: 搜尋時從 docs 讀的欄位（關鍵字、向量兩路共用）
 _COLUMNS = "id, doc_id, source, title, url, published_at, search_text"
+#: 版本號「N.0」「N.X」（前後不接數字、小數點或英文字）
+_VERSION = re.compile(r"(?<![\d.])(\d+)\.([0x])(?![\d.a-z])", re.IGNORECASE)
 
 
 class DocumentNotFound(LookupError):
@@ -164,8 +173,20 @@ def parse_terms(query: str) -> list[str]:
     return list(seen)
 
 
+def term_variants(term: str) -> list[str]:
+    """一個關鍵字算數的寫法：原本的，加上版本號換成另一種寫法的（「4.0」⇄「4.X」）。"""
+    other = _VERSION.sub(lambda m: f"{m[1]}.{'x' if m[2] == '0' else '0'}", term)
+    return [term] if other.lower() == term.lower() else [term, other]
+
+
 def _phrase(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
+
+
+def _any_phrase(term: str) -> str:
+    """全詞比對：這個關鍵字的任一種寫法整段出現。"""
+    variants = term_variants(term)
+    return _phrase(term) if len(variants) == 1 else "(" + " OR ".join(_phrase(v) for v in variants) + ")"
 
 
 def _like_pattern(term: str) -> str:
@@ -207,6 +228,7 @@ class SearchIndex:
         recent_days: Optional[int] = None,
         rerank_recency_per_year: Optional[float] = None,
         today: Optional[Callable[[], date]] = None,
+        thread_floors_kept: Optional[int] = None,
     ):
         s = SEARCH_SETTINGS
         self.index_path = Path(index_path or s.index_path)
@@ -244,6 +266,8 @@ class SearchIndex:
         self.rerank_enabled = rerank_enabled
         self.rerank_candidates = s.rerank_candidates
         self.rerank_passage_chars = s.rerank_passage_chars
+        #: 同一個討論串在前段最多留幾樓（0＝不收斂）
+        self.thread_floors_kept = s.thread_floors_kept if thread_floors_kept is None else thread_floors_kept
         #: 一次搜尋（問句向量＋重排）共用的等 GPU 額度（秒）
         self.gpu_wait_seconds = s.query_gpu_wait_seconds if gpu_wait_seconds is None else gpu_wait_seconds
         #: 一次搜尋超過這麼多秒就把每一步的時間寫進 log
@@ -476,6 +500,8 @@ class SearchIndex:
         # 重排在來源上限之前：先決定誰最相關，再每種來源取前幾筆
         with _timed(timings, "重排"):
             ordered = self._rerank(query, ordered, question=question, max_wait_seconds=gpu_left, head_size=head_size)
+        with _timed(timings, "同串"):
+            ordered = self._cap_threads(ordered)
 
         hits: list[SearchHit] = []
         per_source: dict[str, int] = {}
@@ -492,6 +518,32 @@ class SearchIndex:
             if len(hits) >= limit:
                 break
         return hits
+
+    def _cap_threads(self, rows: list) -> list:
+        """同一個討論串只留排最前面的 `thread_floors_kept` 篇在原位，其餘照原本的順序移到最後（不刪：別篇不夠時照樣補上）。
+        哪些是同一串問來源（`Source.thread_keys`，巴哈要讀 scraper 的資料庫）；讀不到就照原本的名次。"""
+        if self.thread_floors_kept <= 0:
+            return rows
+        wanted: dict[str, dict[str, Optional[str]]] = {}
+        for row in rows:
+            found = split_doc_id(row["doc_id"], self.sources)
+            if found:
+                wanted.setdefault(found[0].key, {})[found[1]] = row["url"]
+        try:
+            with closing(self._open_source()) as src:
+                threads = {f"{key}:{native}": f"{key}:{thread}" for key, docs in wanted.items()
+                           for native, thread in self.sources[key].thread_keys(src, docs).items()}
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("讀不到哪些文件是同一串，這次照原本的名次：%s", exc)
+            return rows
+        seen: dict[str, int] = {}
+        kept, later = [], []
+        for row in rows:
+            thread = threads.get(row["doc_id"])
+            if thread is not None:
+                seen[thread] = seen.get(thread, 0) + 1
+            (later if thread is not None and seen[thread] > self.thread_floors_kept else kept).append(row)
+        return kept + later
 
     def _recent_start(self, start: str, end: str) -> str:
         """「近期」那份名單從哪天起算；呼叫端的範圍本來就只在最近幾天內、或整個在那之前，回空字串（不加這份名單）。"""
@@ -548,7 +600,7 @@ class SearchIndex:
 
         if long_terms:
             # 全詞：每個長關鍵字都要整段出現（三字組索引）
-            candidate_ids.update(dict.fromkeys(fts("docs_fts", " AND ".join(_phrase(t) for t in long_terms))))
+            candidate_ids.update(dict.fromkeys(fts("docs_fts", " AND ".join(_any_phrase(t) for t in long_terms))))
         if grams:
             # 兩字組：任一組命中就進來，BM25 依命中多寡與稀有程度排名（常見詞權重自動變低）
             for rank, doc_pk in enumerate(fts("docs_bigram", " OR ".join(_phrase(g) for g in grams))):
@@ -570,11 +622,11 @@ class SearchIndex:
                 f"SELECT {_COLUMNS} FROM docs WHERE id IN ({','.join('?' * len(chunk))}) AND source IN ({marks})",
                 (*chunk, *keys)).fetchall()
 
-        lowered = [t.lower() for t in terms]
+        lowered = [[v.lower() for v in term_variants(t)] for t in terms]
         scored = []
         for row in rows:
             text = row["search_text"].lower()
-            scored.append((row, sum(t in text for t in lowered)))
+            scored.append((row, sum(any(v in text for v in variants) for variants in lowered)))
         # 新的在前當最後的決勝，所以先依日期排，再用穩定排序依主要條件排
         scored.sort(key=lambda item: item[0]["published_at"], reverse=True)
         scored.sort(key=lambda item: (-item[1], fuzzy_rank.get(item[0]["id"], pool)))
@@ -639,7 +691,8 @@ class SearchIndex:
     def _snippet(self, text: str, terms: list[str]) -> str:
         """命中的關鍵字前後各取一段；沒有整段命中（模糊那一路）就取開頭。"""
         lowered = text.lower()
-        positions = [lowered.find(t.lower()) for t in sorted(terms, key=len, reverse=True)]
+        variants = [v for t in terms for v in term_variants(t)]
+        positions = [lowered.find(v.lower()) for v in sorted(variants, key=len, reverse=True)]
         positions = [p for p in positions if p >= 0]
         pos = min(positions) if positions else 0
         half = self.snippet_chars // 2

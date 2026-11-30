@@ -4,6 +4,9 @@
   - 四種來源都搜得到，每筆結果的 id 與連結固定（巴哈以「樓層」為單位，用 sn；串號＋樓層會重複）
   - 公告存的是 HTML，要當純文字搜；兩個字的角色名也要搜得到；回覆樓層靠討論串標題也找得到
   - 每種來源有筆數上限，論壇的量不能把官方公告擠掉；含全部關鍵字的排前面
+  - 版本號「4.0」與「4.X」互通（查哪一種都找得到另一種）；「4.05」「1.4.0」這類不算
+  - 巴哈同一個討論串只留排最前面的幾樓（預設兩樓）在前段，其餘移到最後（別篇不夠時照樣補上）；標題一樣但不同串的
+    不合併，PTT 的 Re: 也不合併
   - 歷年的舊文把候選名額佔滿時，最近幾天的文章照樣進得了重排：放進重排範圍的最後幾格，其他文章的名次不動
     （不替新文章加分）；這份「近期」名單也守呼叫端給的日期範圍
   - 新文章、改過的、刪掉的，下一次搜尋前都會跟上；只被「看過」（時間戳變了、內容沒變）的不重建
@@ -37,6 +40,7 @@ if SRC_DIR not in sys.path:
 
 from services.search import SOURCES, DocumentNotFound, SearchIndex  # noqa: E402
 from services.search import text as search_text  # noqa: E402
+from services.search.index import term_variants  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE article_details (id INTEGER PRIMARY KEY, article_id INTEGER, article_title TEXT,
@@ -228,6 +232,83 @@ class RankingTests(SearchIndexTestBase):
         index = self.make_index(per_source_limit=10)
 
         self.assertEqual(len(index.search("鳴潮演唱會", limit=4)), 4)
+
+
+class VersionNumberTests(SearchIndexTestBase):
+    """公告寫「4.0」，玩家整理整個大版本時常寫「4.X」。"""
+
+    def setUp(self):
+        super().setUp()
+        self.db.article(1, "4.0 版本更新公告", "<p>新角色登場</p>")
+        self.db.ptt("M.1.A.001", "[鳴潮] 4.X 新角色預告", "安娜 愛普利 格爾黛")
+        # 含「新角色」、又有 4 和 0 兩個數字的舊文：只照兩字組排的話會排在「4.X」那篇前面
+        for i in range(3):
+            self.db.ptt(f"M.2.A.00{i}", f"[鳴潮] 4 星新角色 0 命{i}", "新角色新角色 4 星 0 命")
+
+    def test_terms_swap_between_dot_zero_and_dot_x(self):
+        self.assertEqual(term_variants("4.0"), ["4.0", "4.x"])
+        self.assertEqual(term_variants("4.X"), ["4.X", "4.0"])
+        self.assertEqual(term_variants("4.0版本"), ["4.0版本", "4.x版本"])
+        for term in ("4.05", "1.4.0", "4.01", "4.xyz", "40", "新角色"):
+            self.assertEqual(term_variants(term), [term])
+
+    def test_either_spelling_finds_both(self):
+        index = self.make_index()
+        for query in ("4.0 新角色", "4.X 新角色", "4.x 新角色"):
+            self.assertEqual({"article:1", "ptt:M.1.A.001"}, set(self.ids(index.search(query))[:2]), query)
+
+    def test_the_whole_term_match_takes_either_spelling(self):
+        # 候選名額只有兩個：兩字組那一路被只含「4」「0」「新角色」的舊文佔滿，「4.X」那篇只能靠全詞比對進來
+        self.assertIn("ptt:M.1.A.001", self.ids(self.make_index(candidate_pool=2).search("4.0 新角色")))
+
+    def test_the_snippet_centres_on_the_other_spelling(self):
+        self.db.ptt("M.3.A.001", "[鳴潮] 整理", "很長的開場白。" * 40 + "4.X 新角色有安娜")
+        hit = next(h for h in self.make_index().search("4.0") if h.doc_id == "ptt:M.3.A.001")
+        self.assertIn("4.X", hit.snippet)
+
+
+class ThreadCapTests(SearchIndexTestBase):
+    """巴哈每一樓都帶著討論串標題：標題對得上時，同一串的樓層（連只有一個字的回覆）會把前段整個佔滿。"""
+
+    THREAD = ["bahamut:149468", "bahamut:149486", "bahamut:149503", "bahamut:149517"]
+
+    def setUp(self):
+        super().setUp()
+        self.db.floor("19676", 1, "149468", "PV 影片連結", title="【情報】4.0 新PV 新角色")
+        for position, sn in ((5, "149486"), (9, "149503"), (12, "149517")):
+            self.db.floor("19676", position, sn, "推")
+        self.db.floor("20001", 1, "150000", "這次 4.0 的新角色我整理在下面，安娜和愛普利是限定。" * 3,
+                      title="【心得】版本整理")
+
+    def in_front(self, ids):
+        """排在最後一篇別的文件前面的同串樓層（被移到最後的不算）。"""
+        last_other = max(i for i, doc_id in enumerate(ids) if doc_id not in self.THREAD)
+        return [doc_id for doc_id in ids[:last_other] if doc_id in self.THREAD]
+
+    def test_only_the_first_floors_of_a_thread_stay_in_front(self):
+        # 只含「新角色」的兩篇排在同串樓層後面：被移走的樓層要排到它們後面
+        for i in range(2):
+            self.db.ptt(f"M.5.A.00{i}", f"[鳴潮] 新角色好可愛{i}", "新角色")
+        for kept in (1, 2):
+            ids = self.ids(self.make_index(thread_floors_kept=kept).search("4.0 新角色"))
+
+            self.assertEqual(7, len(ids), "其他樓層沒刪，移到最後")
+            self.assertEqual(kept, len(self.in_front(ids)), f"同一串只有 {kept} 樓在前段")
+            self.assertEqual(set(self.THREAD) - set(self.in_front(ids)), set(ids[-(4 - kept):]))
+
+    def test_two_floors_are_kept_by_default(self):
+        # reranker 有時把回覆排在主文前面：只留一樓會丟掉主文
+        self.db.ptt("M.5.A.001", "[鳴潮] 新角色好可愛", "新角色")
+        self.assertEqual(2, len(self.in_front(self.ids(self.make_index().search("4.0 新角色")))))
+
+    def test_threads_with_the_same_title_are_not_merged(self):
+        for post_id, sn in (("30001", "160000"), ("30002", "160001")):
+            self.db.floor(post_id, 1, sn, "尤諾的圖", title="【繪圖】尤諾")
+        self.db.ptt("M.4.A.001", "[鳴潮] 尤諾好強", "尤諾心得")
+        self.db.ptt("M.4.A.002", "Re: [鳴潮] 尤諾好強", "尤諾回文")
+        ids = self.ids(self.make_index().search("尤諾"))
+
+        self.assertEqual({"bahamut:160000", "bahamut:160001", "ptt:M.4.A.001", "ptt:M.4.A.002"}, set(ids))
 
 
 class RecentTests(SearchIndexTestBase):

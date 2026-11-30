@@ -7,6 +7,7 @@
 介面：
 - `SOURCES`：來源登記表（key → `Source`）；順序就是搜尋結果裡同分時的來源順序。
 - `Source.scan`／`load`／`doc_id`：掃變動、讀一份完整文件、算文件編號。
+- `Source.thread_keys(con, docs)`：同一個討論串的文件給同一個鍵（搜尋結果同一串只留一篇在前段；只有巴哈有）。
 - `Source.image_urls(con, native_key)` → `ImageUrls`：這份文件裡能下載的圖片網址（照出現順序），和名單外各主機有幾張。
 - `split_doc_id(doc_id)`：把「來源:編號」拆成（來源, 原生編號）；不認得回 None。
 - `allowed_image_url(url)`：讀圖能不能去下載這個網址（主機在 `IMAGE_HOSTS`）；下載時每一次轉址都要再問一次。
@@ -36,10 +37,10 @@ import json
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Callable, Iterator, NamedTuple, Optional
+from typing import Callable, Iterator, Mapping, NamedTuple, Optional
 
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from services.search.text import html_to_text
 from services.source_urls import OFFICIAL_MEDIA_HOSTS, bahamut_floor_url, official_article_url, official_image_urls
@@ -162,6 +163,11 @@ class Source:
     def image_urls(self, con: sqlite3.Connection, native_key: str) -> ImageUrls:
         """這份文件裡能下載的圖片網址，照出現順序；沒有圖、找不到文件、這種來源列不出來都回空的。"""
         return ImageUrls([], {})
+
+    def thread_keys(self, con: sqlite3.Connection, docs: Mapping[str, Optional[str]]) -> dict[str, str]:
+        """`docs`（原生編號 → 索引裡的網址）裡同一個討論串的給同一個鍵；沒有討論串的來源、查不到的文件不在回傳裡
+        （各自算一串）。"""
+        return {}
 
     def _changed_rows(self, con, cursor, columns: str):
         updated, row_id = cursor
@@ -342,6 +348,23 @@ class BahamutSource(Source):
         lines = [f"{c['user_name'] or ''}: {c['content'] or ''}" for c in comments]
         extras = ("【留言】\n" + "\n".join(lines)) if lines else ""
         return self._doc(row, thread_title), extras
+
+    def thread_keys(self, con, docs):
+        # 唯一索引是 (board_id, sn)，只用 sn 查要掃整張表：看板從樓層網址（`bahamut_floor_url`）讀
+        by_board: dict[str, list[str]] = {}
+        for sn, url in docs.items():
+            board = parse_qs(urlsplit(url or "").query).get("bsn", [""])[0]
+            if board:
+                by_board.setdefault(board, []).append(sn)
+        keys: dict[str, str] = {}
+        for board, sns in by_board.items():
+            for start in range(0, len(sns), 500):
+                chunk = sns[start:start + 500]
+                for sn, post_id in con.execute(
+                        f"SELECT sn, post_id FROM bahamut_posts WHERE board_id = ? AND sn IN ({','.join('?' * len(chunk))})",
+                        (board, *chunk)):
+                    keys[str(sn)] = f"{board}:{post_id}"
+        return keys
 
     def image_urls(self, con, native_key):
         row = con.execute("SELECT content_images_json FROM bahamut_posts WHERE sn = ?"
