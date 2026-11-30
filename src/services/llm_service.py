@@ -480,6 +480,19 @@ class GenerateReplyResult:
 LLMAPIError = LlmAPIError
 
 
+async def _run_to_end(func: Callable[..., Any], /, **kwargs: Any) -> Any:
+    """在執行緒裡跑一個管理 API 的呼叫；呼叫端被取消時等它做完才讓取消往外走：呼叫端拿著閘門，一往外走閘門就放掉，
+    執行緒裡的載入卻還在跑，下一個拿閘門的（換模型）就會在模型載到一半時動模型。"""
+    task = asyncio.ensure_future(asyncio.to_thread(func, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait([task])
+        if not task.cancelled():
+            task.exception()   # 做完的結果不管成敗，標成已讀，免得事後記「沒人取用的例外」
+        raise
+
+
 @dataclass(frozen=True)
 class ProbeResult:
     """`LLMService.probe` 的結果：真的算了一次之後後端活不活、花了幾秒、失敗原因。
@@ -589,17 +602,9 @@ class LLMService:
         options = profile.model_load_options.get(model)
         if not options:
             return
-        # 管理 API 是 sync HTTP，包 to_thread 避免阻塞 event loop（載入要十幾到二十幾秒；快取命中時也包著保險）
-        loading = asyncio.ensure_future(asyncio.to_thread(admin.ensure_loaded, model=model, options=options))
+        # 管理 API 是 sync HTTP，丟執行緒（載入要十幾到二十幾秒；快取命中時也包著保險）；呼叫端拿著閘門，被取消時等它做完
         try:
-            await asyncio.shield(loading)
-        except asyncio.CancelledError:
-            # 呼叫端被取消時，等這次載入做完才讓取消往外走：呼叫端拿著閘門，一往外走閘門就放掉，
-            # 執行緒裡的載入卻還在跑，下一個拿閘門的（換模型）就會在模型載到一半時動模型
-            await asyncio.wait([loading])
-            if not loading.cancelled():
-                loading.exception()   # 做完的結果不管成敗，標成已讀，免得事後記「沒人取用的例外」
-            raise
+            await _run_to_end(admin.ensure_loaded, model=model, options=options)
         except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
             # 載入失敗不直接 raise：讓後續 chat_completion 嘗試打舊 ctx；如果真的撞 ctx
             # 由 chat_completion 那層 raise 才有完整 detail。這裡只 log。
