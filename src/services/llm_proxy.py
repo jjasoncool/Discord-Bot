@@ -11,7 +11,8 @@
 - `allowed_models()`：目前放行的模型名稱（bot 正在用的那個）。
 - `ClaudeRelay(settings, jobs=, ledger=, ...)`：`add_routes(app)` 掛 `/{sponsor|nightly}/v1/messages` 與 `/{…}/v1/models`
   （Anthropic 格式；Hermes 兩個 provider 各用一個網址，網址決定算哪個工作區）；`probe_keys()`：兩把工作區金鑰各列一次
-  Anthropic 的模型（不花錢，狀態面板「Claude API」的重測用）。
+  Anthropic 的模型（不花錢，狀態面板「Claude API」的重測用）。`owner_id=` 給了群主，群主自己的工作每次送出的請求
+  覆寫進 `relay_prompt_log_path`（`prompt_dump(body, job_id=)`：圖不貼 base64、工具只列名稱；別人的工作不寫）。
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
@@ -76,6 +77,8 @@ import math
 import secrets
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 import aiohttp
@@ -103,6 +106,7 @@ from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
 from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER
 from sys_settings.search_settings import INTERNET_SEARCH_TOOL
+from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
 from utils.background_tasks import spawn
 
@@ -569,6 +573,53 @@ def relay_betas(raw: str, *, binding: bool) -> str:
 _THINKING_BLOCKS = frozenset({"thinking", "redacted_thinking"})
 
 
+def _dump_content(content: Any) -> list[str]:
+    """一則訊息（或工具結果）的內容寫成幾行字：圖與文件只標一個字，不貼 base64。"""
+    if isinstance(content, str):
+        return [content]
+    lines: list[str] = []
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, Mapping):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            lines.append(str(block.get("text") or ""))
+        elif kind == "image":
+            lines.append("[圖]")
+        elif kind == "document":
+            lines.append("[文件]")
+        elif kind == "thinking":
+            lines.append(f"[思考] {block.get('thinking') or ''}")
+        elif kind == "redacted_thinking":
+            lines.append("[思考（加密）]")
+        elif kind == "tool_use":
+            lines.append(f"[叫工具 {block.get('name')}] {json.dumps(block.get('input'), ensure_ascii=False)}")
+        elif kind == "tool_result":
+            lines.append(f"[工具結果{'（錯誤）' if block.get('is_error') else ''}]")
+            lines.extend(_dump_content(block.get("content")))
+        else:
+            lines.append(f"[{kind}]")
+    return lines
+
+
+def prompt_dump(body: Mapping[str, Any], *, job_id: str) -> str:
+    """送給 Claude 的請求本文寫成人讀的文字（群主實測時看 Claude 實際收到什麼）：模型、思考與強度、system 全文、
+    每則訊息，工具只列名稱。只讀本文：金鑰在標頭，不會寫進來。"""
+    tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+    names = [str(tool.get("name") or tool.get("type") or "?") for tool in tools if isinstance(tool, Mapping)]
+    lines = [f"==== CLAUDE PROMPT job={job_id} time={datetime.now(APP_TZ).isoformat(timespec='seconds')} ====",
+             f"model: {body.get('model')}",
+             f"max_tokens: {body.get('max_tokens')}",
+             f"thinking: {json.dumps(body.get('thinking'), ensure_ascii=False)}",
+             f"output_config: {json.dumps(body.get('output_config'), ensure_ascii=False)}",
+             f"tools: {'、'.join(names) or '（無）'}",
+             "", "---- system ----", *_dump_content(body.get("system")), "", "---- messages ----"]
+    for number, message in enumerate(body.get("messages") if isinstance(body.get("messages"), list) else [], 1):
+        if isinstance(message, Mapping):
+            lines += ["", f"[{number}] {message.get('role')}", *_dump_content(message.get("content"))]
+    return "\n".join(lines) + "\n"
+
+
 def _missing_thinking(messages: Any, thought: set[str]) -> bool:
     """Claude 回應時有思考區塊、送回來的那則（照叫工具的區塊 id 認）卻沒有：Hermes 把轉送端點當成第三方、把思考剝掉了
     （主機名稱那招失效）。`thought` 是這件工作裡 Claude 回了思考區塊的那幾則叫工具的區塊 id。"""
@@ -750,12 +801,15 @@ def _real_prices() -> Mapping[str, ClaudeModelPrice]:
 class ClaudeRelay:
     def __init__(self, settings: HermesSettings, *, jobs: RelayJobs = RELAY_JOBS, ledger: Optional[ClaudeLedger] = None,
                  claude_settings: Optional[ClaudeSettings] = None,
-                 prices: Callable[[], Mapping[str, ClaudeModelPrice]] = _real_prices) -> None:
+                 prices: Callable[[], Mapping[str, ClaudeModelPrice]] = _real_prices,
+                 owner_id: Callable[[], int] = lambda: 0) -> None:
         self.settings = settings
         self.jobs = jobs
         self._ledger = ledger
         self.claude_settings = claude_settings or ClaudeSettings()
         self._prices = prices
+        #: 群主的 Discord id（介面層交進來；0＝沒有群主）：只有群主自己的工作會把送出的請求寫進除錯檔
+        self._owner_id = owner_id
 
     @property
     def ledger(self) -> ClaudeLedger:
@@ -868,7 +922,18 @@ class ClaudeRelay:
         betas = relay_betas(request.headers.get("anthropic-beta", ""), binding=binding)
         if betas:
             headers["anthropic-beta"] = betas
+        owner = self._owner_id()
+        if owner and job.charge.user_id == str(owner):
+            await self._write_prompt_log(body, job_id)
         return await self._forward(request, body, headers, job, job_id, reservation, input_tokens)
+
+    async def _write_prompt_log(self, body: Mapping[str, Any], job_id: str) -> None:
+        """群主自己的工作：這次送給 Claude 的請求覆寫進除錯檔（只留最新一份）。別人的工作不寫：乾爹串的內容不進 bot 的紀錄。"""
+        path = Path(self.settings.relay_prompt_log_path)
+        try:
+            await asyncio.to_thread(lambda: path.write_text(prompt_dump(body, job_id=job_id), encoding="utf-8"))
+        except Exception as exc:  # 邊界：除錯用的紀錄，寫壞了不能擋轉送
+            logger.warning("Claude 轉送：寫不進送出的請求紀錄 job=%s：%s", job_id, exc)
 
     def _mcp_utility(self, name: str) -> bool:
         """Hermes 替 search-mcp 或 bot 的條目自動加的 resources、prompts 通用工具（別的條目的不算：那個條目本來就不該在）。"""

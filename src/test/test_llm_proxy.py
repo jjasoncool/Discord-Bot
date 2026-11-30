@@ -32,7 +32,9 @@ import contextlib
 import json
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -1082,6 +1084,62 @@ class RelayForwardingTests(RelayTestBase):
         with self.assertLogs(llm_proxy.logger, "WARNING"):
             await self.post(self.body(messages=self.tool_turn(call)))
         self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "thinking_stripped")])
+
+
+class RelayPromptLogTests(RelayTestBase):
+    """群主自己的工作：送給 Claude 的請求寫進除錯檔，只留最新一份；別人的工作一律不寫（乾爹串的內容不進 bot 的紀錄）。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.log = Path(folder.name) / "claude_prompt.txt"
+        self.relay.settings = self.relay.settings.model_copy(update={"relay_prompt_log_path": str(self.log)})
+        self.relay._owner_id = lambda: 7
+
+    def asked(self, *, system="你是琇紫", image=False):
+        content = [{"type": "text", "text": "這張圖是什麼"}]
+        if image:
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJDREVGRw=="}})
+        return self.body(system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+                         messages=[{"role": "user", "content": content}],
+                         tools=[{"name": "mcp__intel__search", "description": "長長的說明", "input_schema": {"type": "object"}}],
+                         thinking={"type": "adaptive"}, output_config={"effort": "medium"})
+
+    async def test_the_owners_request_is_written_without_images_or_keys(self):
+        await (await self.post(self.asked(image=True))).read()
+        text = self.log.read_text(encoding="utf-8")
+        for expected in ("你是琇紫", "這張圖是什麼", "[圖]", "mcp__intel__search", '"effort": "medium"', '"type": "adaptive"',
+                         CLAUDE_MODEL):
+            self.assertIn(expected, text)
+        for secret in ("QUJDREVGRw==", "長長的說明", RELAY_KEY, "real-sponsor-key"):
+            self.assertNotIn(secret, text, "圖不貼 base64、工具只列名稱、金鑰不寫")
+
+    async def test_only_the_latest_request_is_kept(self):
+        await (await self.post(self.asked(system="第一份"))).read()
+        await (await self.post(self.asked(system="第二份"))).read()
+        text = self.log.read_text(encoding="utf-8")
+        self.assertIn("第二份", text)
+        self.assertNotIn("第一份", text)
+
+    async def test_someone_elses_job_is_never_written(self):
+        self.relay._owner_id = lambda: 8
+        await (await self.post(self.asked())).read()
+        self.relay._owner_id = lambda: 0
+        await (await self.post(self.asked())).read()
+        self.relay._owner_id = lambda: 7
+        self.job.charge = claude_usage.Charge(claude_usage.SPONSOR, "research", ref=JOB)
+        await (await self.post(self.asked())).read()
+        self.assertEqual(3, len(self.upstream.requests), "三次都有送出")
+        self.assertFalse(self.log.exists(), "別人的、沒設群主、沒有發問者的工作都不寫")
+
+    async def test_a_log_that_cannot_be_written_does_not_stop_the_request(self):
+        self.relay.settings = self.relay.settings.model_copy(
+            update={"relay_prompt_log_path": str(self.log.parent / "沒有這個資料夾" / "claude_prompt.txt")})
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.post(self.asked())
+        self.assertEqual(200, response.status)
+        self.assertEqual(1, len(self.upstream.requests))
 
 
 class RelayBodyTests(unittest.TestCase):

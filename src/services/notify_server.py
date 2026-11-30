@@ -27,6 +27,7 @@ from typing import Callable, Coroutine, Dict, Optional
 from utils.logger_config import get_article_monitor_logger
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
+from utils.discord_members import bot_owner_id
 from services.llm_proxy import ClaudeRelay, LlmProxy, WebSearchRelay
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.notify_settings import SECRET_HEADER, NotifyServerSettings
@@ -107,7 +108,7 @@ class NotifyServer:
         # Claude 轉送端點另一把金鑰，沒設就不掛：Hermes 打 Claude 只能經這裡
         self.claude_relay_enabled = bool(self.hermes_settings.relay_key)
         if self.claude_relay_enabled:
-            ClaudeRelay(self.hermes_settings).add_routes(self._app)
+            ClaudeRelay(self.hermes_settings, owner_id=bot_owner_id).add_routes(self._app)
         # search-mcp 在 SearXNG 壞掉時經這裡打 Claude 網搜：會花錢，沒設密鑰就不開
         self.web_search_relay_enabled = bool(self.settings.shared_secret)
         if self.web_search_relay_enabled:

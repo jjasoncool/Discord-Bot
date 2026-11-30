@@ -1,7 +1,7 @@
 """Hermes（bot 的附屬 agent）相關設定：bot 對它開的本地模型端點與 Claude 轉送端點，以及 bot 叫它開工作用的網址、
 provider 名稱、輪詢與收尾的時間。
 
-架構定位：基礎層（`sys_settings`），不依賴專案內其他模組。上層：`services.llm_proxy`、`services.notify_server`、`services.hermes_jobs`、
+架構定位：基礎層（`sys_settings`），只依賴 `sys_settings.paths`（log 資料夾）。上層：`services.llm_proxy`、`services.notify_server`、`services.hermes_jobs`、
 `services.hermes_tools`。下層：無。
 
 介面：`HermesSettings`。
@@ -26,6 +26,8 @@ from pathlib import PurePosixPath
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from sys_settings.paths import LOGS_DIR
+
 
 class HermesSettings(BaseSettings):
     #: bot 與 Hermes 雙向共用的金鑰；空字串＝不開 /v1 端點
@@ -49,6 +51,8 @@ class HermesSettings(BaseSettings):
     relay_read_timeout_seconds: float = 300.0
     #: Hermes 帶工作編號的標頭（config.yaml 的 `session_affinity_header` 要設成同一個名字）
     relay_job_header: str = "X-Bot-Job"
+    #: 群主自己的工作送給 Claude 的請求寫在這裡（只留最新一份）：實測時看 Claude 實際收到的提示
+    relay_prompt_log_path: str = str(LOGS_DIR / "claude_prompt.txt")
     #: Hermes 的 API server（bot 開長工作的地方；compose 裡的服務名與 port）
     api_url: str = "http://hermes:8642"
     #: 等長工作做完時多久問一次狀態（秒）
