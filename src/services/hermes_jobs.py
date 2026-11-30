@@ -29,6 +29,8 @@
     呼叫端存的那份給）。
   - `purge_chat_sessions()`：bot 重啟後清掉對話 profile 裡上次留下的 `chat-<uuid>` session（還在跑的等一下再刪一次），
     回刪了幾個。
+  - `probe_chat(required=)`：用對話 profile 的金鑰列一次 Hermes 的模型（不花錢，狀態面板「Claude API」的重測用）；
+    `required` 時金鑰沒設算不通。
 - `HermesJobStore(db=)`：交辦研究與夜間工作共用的 `cloud_llm.hermes_jobs` 表（種類、算誰的、哪一串、狀態、題目、上限、花費、
   run id）：`add`、`get`、`update(job_id, expect=, **欄位)`（給了 `expect` 就只在狀態是其中之一時才改，回有沒有改到：
   確認、取消、工作者搶同一件時只有一個成功）、`next_queued()`（交辦研究排在夜間前面、先來先跑）、`with_status(status)`、
@@ -327,6 +329,17 @@ class HermesJobs:
                 except (ValueError, aiohttp.ContentTypeError):
                     body = {}
                 return response.status, body if isinstance(body, dict) else {}, response.headers
+
+    async def probe_chat(self, *, required: bool = False) -> tuple[bool, str]:
+        """bot 用對話 profile 的金鑰列一次 Hermes 的模型（`GET /p/<對話 profile>/v1/models`，不花錢；狀態面板的重測用）。
+        金鑰沒設標「沒設」；`required`（呼叫端說這條路一定要有）時沒設算不通。回（通不通, 一行說明）。"""
+        if not self.settings.chat_api_key:
+            return not required, "沒設 HERMES_CHAT_API_KEY"
+        try:
+            status, _, _ = await self._request("GET", "/v1/models", profile=self.settings.chat_profile)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            return False, f"連不上（{type(exc).__name__}）"
+        return (True, "通") if status == 200 else (False, f"回 HTTP {status}")
 
     @staticmethod
     def _code(body: dict[str, Any]) -> str:

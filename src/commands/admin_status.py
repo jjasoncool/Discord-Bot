@@ -9,6 +9,8 @@
   與 repository 的 `latest_message_time()`、`llm.retrievers.intel.prepare_intel_session`、`settings.channel_registry`、
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
   `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
+  `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
+  與 `services.hermes_jobs.HermesJobs.probe_chat`、
   主機上的每日備份（`scripts/backup_daily.py`，主機的 cron 跑）寫的狀態檔 `LOGS_DIR/backup_status.json`。
 
 介面：
@@ -57,11 +59,14 @@ from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
 from services import claude_usage, llm_service, notify_server
+from services.hermes_jobs import HermesJobs
+from services.llm_proxy import ClaudeRelay
 from services.events import event_scheduler
 from services.relay.base_monitor import SCRAPER_API_URL
 from services.relay.telegram_filter import other_games_problem
 from settings import channel_registry
 from sys_settings import switches
+from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import AskAIWebSettings, LLMServiceSettings
 from sys_settings.paths import LOGS_DIR
 from sys_settings.time_settings import APP_TZ
@@ -508,7 +513,7 @@ async def image_read_retest(bot, key: str) -> RetestResult:
 # ---------- Claude API、Claude 預算 ----------
 
 def claude_api_status(bot) -> Status:
-    """金鑰、總開關、上次成功與上次錯誤；不打網路（重測才列一次模型，不花錢）。"""
+    """金鑰、總開關、上次成功與上次錯誤（轉送端點記的）、最近一次重測；不打網路（重測才連，不花錢）。"""
     state = llm_service.claude_status()
     mode = switches.current().claude_mode
     if not state["keys"]:
@@ -521,12 +526,20 @@ def claude_api_status(bot) -> Status:
         level, text = "ok", f"上次請求成功 {_ago(time.time() - state['ok_at'])}"
     else:
         level, text = "ok", "啟動後還沒有請求"
+    if _probe_level("claude_api") == "alert":
+        level = "alert"
     return Status(level, f"{text}；金鑰：{keys}；總開關 {mode}。{probe_note('claude_api')}"[:700])
 
 
 async def claude_api_retest(bot, key: str) -> RetestResult:
-    ok, text = await llm_service.claude_probe()
-    status = _remember("claude_api", Status("ok" if ok else "alert", text))
+    """真的會用到的那條路各連一次、都不花錢：兩把工作區金鑰列 Anthropic 的模型（轉送端點那份連線與金鑰）、
+    bot 用對話金鑰列 Hermes 對話 profile 的模型。"""
+    settings = HermesSettings()
+    api_ok, api_text = await ClaudeRelay(settings).probe_keys()
+    # 有 Claude 金鑰就一定要有對話金鑰：Claude 只經 Hermes 打，沒有它乾爹串與 /askai 高階都用不了 Claude
+    chat_ok, chat_text = await HermesJobs(settings).probe_chat(required=bool(llm_service.claude_status()["keys"]))
+    ok = api_ok and chat_ok
+    status = _remember("claude_api", Status("ok" if ok else "alert", f"Anthropic：{api_text}；Hermes 對話：{chat_text}"))
     return RetestResult(ok, status.text)
 
 

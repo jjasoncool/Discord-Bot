@@ -226,36 +226,12 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await self.client.create(workspace="nightly", model="m", system=[], messages=self.turns, max_tokens=1,
                                      effort="low")
         self.assertEqual(ctx.exception.kind, "no_key")
-        self.assertFalse(self.client.has_key("nightly"))
         self.error = FakeStatusError(400, "Your credit balance is too low")
         client = ac.ClaudeClient(keys={"sponsor": "k"}, factory=lambda key, **kw: FakeSdk(key, error=self.error, **kw))
         with self.assertRaises(ac.ClaudeCallError) as ctx:
             await client.create(workspace="sponsor", model="m", system=[], messages=self.turns, max_tokens=1, effort="low")
         self.assertEqual(ctx.exception.kind, "credit")
         self.assertIsInstance(ctx.exception.__cause__, FakeStatusError)
-
-
-class ListModelsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_models_are_listed_and_errors_classified(self):
-        class Page:
-            data = [mock.Mock(id="claude-a"), mock.Mock(id="claude-b")]
-
-        class Models:
-            def __init__(self, error=None):
-                self.error = error
-
-            async def list(self, *, limit):
-                if self.error:
-                    raise self.error
-                return Page()
-
-        client = ac.ClaudeClient(keys={"sponsor": "k"}, factory=lambda key, **kw: mock.Mock(models=Models()))
-        self.assertEqual(await client.list_models("sponsor"), ["claude-a", "claude-b"])
-        broken = ac.ClaudeClient(keys={"sponsor": "k"},
-                                 factory=lambda key, **kw: mock.Mock(models=Models(FakeStatusError(401, "bad"))))
-        with self.assertRaises(ac.ClaudeCallError) as ctx:
-            await broken.list_models("sponsor")
-        self.assertEqual(ctx.exception.kind, "auth")
 
 
 if __name__ == "__main__":

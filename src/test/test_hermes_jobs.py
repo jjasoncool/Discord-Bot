@@ -12,6 +12,8 @@
   - 收尾：等轉送都送完、結算寫完才讀花費與門檻（等不到標成花費可能少算）；讀完報告才刪 session（還有回合在跑就等一下
     再刪）；來源、門檻、花費交回；被取消時盡力叫停、刪 session、取消登記再往外丟；cleanup 叫停加刪 session
   - steer／stop 只對進行中的工作送，Hermes 拒絕回 False
+  - 狀態面板的重測（`probe_chat`）：用對話 profile 的金鑰列一次 `/p/chat/v1/models`；200 才算通，被拒、連不上算失敗，
+    沒設金鑰標「沒設」、呼叫端說一定要有時（有 Claude 金鑰）才算失敗
   - 轉送端點的工作表：別名認得到同一件；`only()` 照工作算（不照別名算）；結束的工作一小時內認得是「剛結束」
 """
 import asyncio
@@ -79,7 +81,11 @@ class FakeHermes:
             app.router.add_post(prefix + "/v1/runs/{run_id}/{action}", self.control)
             app.router.add_delete(prefix + "/api/sessions/{sid}", self.delete)
             app.router.add_get(prefix + "/api/sessions", self.list_sessions)
+            app.router.add_get(prefix + "/v1/models", self.models)
         return app
+
+    async def models(self, request):
+        return web.json_response({"object": "list", "data": [{"id": "hermes-agent", "object": "model"}]})
 
     async def list_sessions(self, request):
         if self.list_status != 200:
@@ -444,6 +450,19 @@ class HermesProfileTests(HermesTestBase):
     def chat_runner(self, chat_key=CHAT_KEY):
         settings = self.runner.settings.model_copy(update={"chat_api_key": chat_key})
         return hj.HermesJobs(settings, jobs=self.jobs, sleep=self.runner._sleep, clock=self.runner._clock)
+
+    async def test_the_probe_lists_the_chat_profiles_models_with_its_key(self):
+        self.assertEqual((True, "通"), await self.chat_runner().probe_chat())
+        self.assertEqual([("chat", "GET", "/p/chat/v1/models")], self.hermes.seen)
+        self.assertEqual((False, "回 HTTP 401"), await self.chat_runner("x" * 20).probe_chat())
+        self.assertEqual((True, "沒設 HERMES_CHAT_API_KEY"), await self.chat_runner("").probe_chat())
+        self.assertEqual((False, "沒設 HERMES_CHAT_API_KEY"), await self.chat_runner("").probe_chat(required=True),
+                         "呼叫端說一定要有（有 Claude 金鑰）時，沒設就是不通")
+        self.assertEqual(1, len(self.hermes.seen), "沒設金鑰就不連")
+        settings = self.runner.settings.model_copy(update={"chat_api_key": CHAT_KEY, "api_url": "http://127.0.0.1:9/"})
+        ok, text = await hj.HermesJobs(settings, jobs=self.jobs).probe_chat()
+        self.assertFalse(ok)
+        self.assertTrue(text.startswith("連不上"), text)
 
     async def test_every_request_of_a_chat_job_goes_to_the_chat_profile(self):
         runner = self.chat_runner()

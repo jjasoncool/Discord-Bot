@@ -3,14 +3,15 @@
 一律經這裡，金鑰、記帳、預算都在 bot。
 
 架構定位：服務層（`services`），不 import discord。上層：`services.notify_server`（把路由掛到它的 aiohttp app）；
-插話、/askai（`claude_web_fallback`）。下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、
+插話、/askai（`claude_web_fallback`）；狀態面板（`probe_keys`）。下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、
 `llm.client.gpu_gate`（閘門）、`llm.retrievers.intel`（請 search-mcp 打 Claude 網搜）、`llm.retrievers.web.tools`（網搜請求的樣子）。
 
 介面：
 - `LlmProxy(settings, llm=, client=, gate=)`：`add_routes(app)` 掛兩條路由；`handle_models`、`handle_chat` 是 aiohttp 處理函式。
 - `allowed_models()`：目前放行的模型名稱（bot 正在用的那個）。
 - `ClaudeRelay(settings, jobs=, ledger=, ...)`：`add_routes(app)` 掛 `/{sponsor|nightly}/v1/messages` 與 `/{…}/v1/models`
-  （Anthropic 格式；Hermes 兩個 provider 各用一個網址，網址決定算哪個工作區）。
+  （Anthropic 格式；Hermes 兩個 provider 各用一個網址，網址決定算哪個工作區）；`probe_keys()`：兩把工作區金鑰各列一次
+  Anthropic 的模型（不花錢，狀態面板「Claude API」的重測用）。
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
@@ -80,7 +81,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 import aiohttp
 from aiohttp import web
 
-from llm.client.anthropic_client import classify_status
+from llm.client.anthropic_client import ClaudeCallError, classify_status
 from llm.client.http_client import LlmAPIError, LlmHttpClient, is_unreachable
 from llm.client.tool_calls import ToolRunner
 from llm.client.gpu_gate import GpuBusy, gpu_exclusive, imagegen_busy, wait_at_most
@@ -685,10 +686,8 @@ _ACCOUNT_ERRORS = frozenset({"workspace_limit", "org_limit", "credit", "spend_li
 _ORG_ERRORS = frozenset({"org_limit", "credit", "spend_limit"})
 
 
-def _note_upstream_error(status: int, data: bytes, workspace: str) -> str:
-    """上游回錯時：帳號那邊的錯（`_ACCOUNT_ERRORS`）通知群主，整個組織用不了的、或乾爹工作區自己的上限與金鑰，再記進
-    Claude 狀態（交辦研究照它停收單：研究記在乾爹工作區，夜間工作區的金鑰壞了不該擋研究）；其他 5xx 照舊只記狀態碼；
-    其他 4xx 多半是這一個請求的問題，只留 log。"""
+def _classify_upstream(status: int, data: bytes) -> ClaudeCallError:
+    """上游回的錯誤本文（`error.message`、`error.details.error_code`）→ 分類；本文讀不懂時只照狀態碼。"""
     error: Any = {}
     try:
         parsed = json.loads(data)
@@ -697,12 +696,20 @@ def _note_upstream_error(status: int, data: bytes, workspace: str) -> str:
         pass
     error = error if isinstance(error, dict) else {}
     details = error.get("details") if isinstance(error.get("details"), dict) else {}
-    kind = classify_status(status, str(error.get("message") or ""), details.get("error_code")).kind
+    return classify_status(status, str(error.get("message") or ""), details.get("error_code"))
+
+
+def _note_upstream_error(status: int, data: bytes, workspace: str) -> str:
+    """上游回錯時：帳號那邊的錯（`_ACCOUNT_ERRORS`）通知群主，整個組織用不了的、或乾爹工作區自己的上限與金鑰，再記進
+    Claude 狀態（交辦研究照它停收單：研究記在乾爹工作區，夜間工作區的金鑰壞了不該擋研究）；其他 5xx 照舊只記狀態碼；
+    其他 4xx 多半是這一個請求的問題，只留 log。"""
+    error = _classify_upstream(status, data)
+    kind = error.kind
     if kind in _ACCOUNT_ERRORS:
         if kind in _ORG_ERRORS or workspace == SPONSOR:
             note_claude_outcome(kind, alert=True)
         owner_alerts.emit("claude_api", kind, f"Claude API 回錯（{kind}，HTTP {status}），經轉送的請求沒送成："
-                                              f"{str(error.get('message') or '')[:200]}")
+                                              f"{str(error)[:200]}")
     elif status >= 500:
         note_claude_outcome(f"relay_{status}")
     return kind
@@ -713,6 +720,10 @@ def _failed(job: Optional[RelayJob], kind: str, detail: Optional[str], response:
     if job is not None:
         job.failure = (kind, detail)
     return response
+
+
+#: 狀態面板列一次模型最多等幾秒
+_PROBE_SECONDS = 15
 
 
 def _real_prices() -> Mapping[str, ClaudeModelPrice]:
@@ -912,6 +923,32 @@ class ClaudeRelay:
     def _session(self) -> aiohttp.ClientSession:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=self.settings.relay_read_timeout_seconds)
         return aiohttp.ClientSession(timeout=timeout)
+
+    async def probe_keys(self) -> tuple[bool, str]:
+        """兩個工作區的金鑰各列一次 Anthropic 的模型（`GET /v1/models`，不花錢；狀態面板的重測用）：上游網址、連線與金鑰
+        跟轉送同一份。沒設的那把標「沒設」、不算失敗；不通知群主、不記進 Claude 狀態。回（設了的都通, 一行說明）。"""
+        url = self.settings.relay_upstream.rstrip("/") + "/v1/models"
+        notes, ok = [], True
+        async with self._session() as session:
+            for workspace in (SPONSOR, NIGHTLY):
+                key = self._workspace_key(workspace)
+                if not key:
+                    notes.append(f"{workspace} 沒設")
+                    continue
+                headers = {"x-api-key": key, "anthropic-version": _DEFAULT_API_VERSION}
+                try:
+                    async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=_PROBE_SECONDS)) as upstream:
+                        status, data = upstream.status, await upstream.read()
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    ok = False
+                    notes.append(f"{workspace} 連不上（{type(exc).__name__}）")
+                    continue
+                if status == 200:
+                    notes.append(f"{workspace} 通")
+                else:
+                    ok = False
+                    notes.append(f"{workspace} 不通（{_classify_upstream(status, data).kind}，HTTP {status}）")
+        return ok, "；".join(notes)
 
     @staticmethod
     def _passed_headers(upstream: aiohttp.ClientResponse) -> dict[str, str]:

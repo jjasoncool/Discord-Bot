@@ -29,8 +29,7 @@
 - `note_claude_outcome(error_kind=)`：轉送端點打 Claude 的結果記進狀態；`claude_unreachable()`：最近一次是失敗、
   而且就在十分鐘內（交辦研究看這個決定收不收單）；`claude_ready_kind()`：現在不能送的種類（總開關關著），能送回 None
   （送出前的檢查與交辦研究、夜間共用）。
-- `claude_status()`：狀態面板讀的現況（哪幾個工作區有金鑰、上次成功與上次 API 錯誤；不打網路）；`claude_probe()`：列一次模型
-  （不花錢）看金鑰與網路通不通。
+- `claude_status()`：狀態面板讀的現況（哪幾個工作區有金鑰、上次成功與上次 API 錯誤；不打網路）。
 
 規則：
 - 對話請求一律拿 GPU 閘門（`stream_exclusive`）才送，確認載入（推載入選項）也在閘門裡；閘門不可重入，拿著閘門時不可再叫
@@ -70,7 +69,7 @@ from pathlib import Path
 from llm.client.gpu_gate import GpuBusy, current_owner, gpu_exclusive, stream_exclusive, wait_at_most
 from llm.client.backend_admin import admin_for, chat_style_for, snapshot_probes
 from llm.client.embedding_client import make_safe_llm_embedding
-from llm.client.anthropic_client import ClaudeCallError, ClaudeClient, image_data_url
+from llm.client.anthropic_client import image_data_url
 from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, has_tool_call_text, tool_message
 from llm.preprocess.vision_image import is_universal_image, to_png_first_frame
 from llm.prompt.prompt_builder import build_prompt_bundle, local_guardrails_text
@@ -164,7 +163,6 @@ _CLAUDE_REPLY_DEFAULT = "⚠️ Claude 暫時用不了，請稍後再試。"
 CLAUDE_BYTES_PER_TOKEN = 3
 _CLAUDE_IMAGE_TOKENS = 4800
 
-_claude_client: Optional[ClaudeClient] = None
 #: 上次成功、上次 API 錯誤（種類、時間）：狀態面板讀
 _claude_last: dict[str, Any] = {}
 
@@ -189,31 +187,6 @@ def claude_status() -> dict[str, Any]:
     settings = ClaudeSettings()
     keys = [ws for ws, key in (("sponsor", settings.sponsor_api_key), ("nightly", settings.nightly_api_key)) if key]
     return {"keys": keys, **_claude_last}
-
-
-async def claude_probe() -> tuple[bool, str]:
-    """每個有金鑰的工作區列一次模型（不花錢）：回（都通, 一行說明）。"""
-    client = _get_claude_client()
-    notes, ok = [], True
-    for workspace in ("sponsor", "nightly"):
-        if not client.has_key(workspace):
-            continue
-        try:
-            names = await client.list_models(workspace)
-        except ClaudeCallError as exc:
-            ok = False
-            notes.append(f"{workspace} 不通（{exc.kind}，HTTP {exc.status}）")
-        else:
-            notes.append(f"{workspace} 通（看得到 {len(names)} 顆模型）")
-    return ok, "；".join(notes) or "沒有設金鑰"
-
-
-def _get_claude_client() -> ClaudeClient:
-    global _claude_client
-    if _claude_client is None:
-        settings = ClaudeSettings()
-        _claude_client = ClaudeClient(keys={"sponsor": settings.sponsor_api_key, "nightly": settings.nightly_api_key})
-    return _claude_client
 
 
 #: `generate_reply` 的參數裡組 prompt 用的那幾個（其餘是送請求用的：模型、思考、上限…）。交給 Hermes 的對話照它把

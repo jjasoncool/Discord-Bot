@@ -19,6 +19,8 @@
     beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
     輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
     有叫工具卻沒有思考區塊只通知一次；沒設轉送權杖就不掛路由
+  - 狀態面板的重測（`ClaudeRelay.probe_keys`）：兩把工作區金鑰各列一次 Anthropic 的模型（跟轉送同一個上游、同樣挑金鑰），
+    沒設的標「沒設」不算失敗；被拒、連不上算失敗；不通知群主、不記進 Claude 狀態
 
 後端、閘門、LLMService 都換成假的；aiohttp 用測試用的本機伺服器（隨機 port、只在本機）。
 
@@ -503,6 +505,57 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
 
     async def settled(self):
         await asyncio.wait_for(self.ledger.done.wait(), timeout=2)
+
+
+class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.seen = []
+        self.status = {"real-sponsor-key": 200, "real-nightly-key": 200}
+
+        async def models(request):
+            key = request.headers.get("x-api-key")
+            self.seen.append((key, request.headers.get("anthropic-version")))
+            status = self.status.get(key, 401)
+            if status == 200:
+                return web.json_response({"data": [{"type": "model", "id": CLAUDE_MODEL}], "has_more": False})
+            return web.json_response({"type": "error", "error": {"type": "authentication_error",
+                                                                 "message": "invalid x-api-key"}}, status=status)
+
+        app = web.Application()
+        app.router.add_get("/v1/models", models)
+        self.upstream = TestClient(TestServer(app))
+        await self.upstream.start_server()
+        self.addAsyncCleanup(self.upstream.close)
+        self.side_effects = []
+        for name, value in (("note_claude_outcome", lambda *a, **k: self.side_effects.append(("outcome", a))),):
+            patcher = mock.patch.object(llm_proxy, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(llm_proxy.owner_alerts, "emit", lambda *a, **k: self.side_effects.append(("alert", a)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def relay(self, *, sponsor="real-sponsor-key", nightly="real-nightly-key", upstream=None):
+        settings = HermesSettings(relay_key=RELAY_KEY,
+                                  relay_upstream=upstream or str(self.upstream.make_url("")).rstrip("/"))
+        return llm_proxy.ClaudeRelay(settings, ledger=FakeLedger(), prices=lambda: PRICES,
+                                     claude_settings=ClaudeSettings(sponsor_api_key=sponsor, nightly_api_key=nightly))
+
+    async def test_each_workspace_key_lists_the_models_once(self):
+        self.assertEqual((True, "sponsor 通；nightly 通"), await self.relay().probe_keys())
+        self.assertEqual([("real-sponsor-key", "2023-06-01"), ("real-nightly-key", "2023-06-01")], self.seen)
+
+    async def test_an_unset_key_is_noted_but_not_a_failure(self):
+        self.assertEqual((True, "sponsor 沒設；nightly 通"), await self.relay(sponsor="").probe_keys())
+        self.assertEqual(["real-nightly-key"], [key for key, _ in self.seen])
+
+    async def test_a_rejected_key_or_no_connection_fails_without_side_effects(self):
+        self.status["real-nightly-key"] = 401
+        self.assertEqual((False, "sponsor 通；nightly 不通（auth，HTTP 401）"), await self.relay().probe_keys())
+        ok, text = await self.relay(upstream="http://127.0.0.1:9").probe_keys()
+        self.assertFalse(ok)
+        self.assertTrue(text.startswith("sponsor 連不上"), text)
+        self.assertEqual([], self.side_effects, "重測只回報，不通知群主、不改 Claude 狀態")
 
 
 class RelayAccessTests(RelayTestBase):

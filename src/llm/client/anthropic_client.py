@@ -4,14 +4,12 @@
   （只在 `_sdk_factory` 裡 import）。不認得 Discord、不讀設定檔、不記帳：金鑰由呼叫端交進來，用量原樣交回去，
   記帳在 `services.claude_usage`。上層：search-mcp 的 Claude 網搜備援（`llm.mcp_server.relay_web_fallback`，經 bot 的
   轉送端點，`base_url` 指過去）；bot 的轉送端點（`services.llm_proxy`，只借錯誤分類）；交給 Hermes 的圖
-  （`services.llm_service.hermes_job_input`，只借圖片格式）；狀態面板的重測（`services.llm_service.claude_probe`，
-  只列模型）。bot 自己不打 Claude：對話一律經 Hermes。
+  （`services.llm_service.hermes_job_input`，只借圖片格式）。bot 自己不打 Claude：對話一律經 Hermes。
 
 介面：
 - `ClaudeClient(keys=, factory=, base_url=)`：`create(workspace=, model=, system=, messages=, tools=, max_tokens=, effort=,
-  extra_headers=, ...)` → `ClaudeReply`；`list_models(workspace)` 列得到的模型（不花錢，狀態面板重測用）。錯誤一律換成
-  `ClaudeCallError`。`keys` 是工作區名稱 → 金鑰；`base_url` 預設官方 API，經 bot 轉送時指到轉送端點。
-  `system`、`messages` 是 Claude 的格式。
+  extra_headers=, ...)` → `ClaudeReply`。錯誤一律換成 `ClaudeCallError`。`keys` 是工作區名稱 → 金鑰；`base_url` 預設
+  官方 API，經 bot 轉送時指到轉送端點。`system`、`messages` 是 Claude 的格式。
 - `image_data_url(value)`：圖 → JPEG 或 PNG 的 data URL（別的格式轉 PNG 第一幀）。
 - `from_claude_message(message)`：Claude 的回應（dict）→ `ClaudeReply`：文字、OpenAI 格式的工具呼叫、回應的區塊。
 - `classify_error(exc)` → `ClaudeCallError`（`kind`：見 `ERROR_KINDS`；`local_fallback`、`alert_owner`）；
@@ -203,9 +201,6 @@ class ClaudeClient:
         self._base_url = base_url
         self._sdk: dict[str, Any] = {}
 
-    def has_key(self, workspace: str) -> bool:
-        return bool(self._keys.get(workspace))
-
     def _client(self, workspace: str) -> Any:
         key = self._keys.get(workspace)
         if not key:
@@ -217,15 +212,6 @@ class ClaudeClient:
             except ImportError as exc:     # 這個映像沒裝套件：當成這條線不能用，呼叫端照一般的失敗處理
                 raise ClaudeCallError("no_sdk", f"這個映像沒有 anthropic 套件：{exc}") from exc
         return self._sdk[workspace]
-
-    async def list_models(self, workspace: str) -> list[str]:
-        """這把金鑰看得到的模型 id（模型清單端點不收費）。"""
-        client = self._client(workspace)
-        try:
-            page = await client.models.list(limit=100)
-        except Exception as exc:   # 邊界：套件丟的錯一律換成 ClaudeCallError
-            raise classify_error(exc) from exc
-        return [str(model.id) for model in page.data]
 
     async def create(self, *, workspace: str, model: str, system: Sequence[Mapping[str, Any]],
                      messages: Sequence[Mapping[str, Any]], max_tokens: int, effort: str,

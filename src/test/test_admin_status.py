@@ -8,7 +8,9 @@
   不另發訊息
 - 面板整體顏色跟最壞的那項走；標題下寫幾項要處理、幾項觀察、幾項正常
 - 全部重測：每一項各重測一次（模型後端排最後）、結果寫在面板最上面、整個面板重畫；一項出錯不中斷
-- Claude API：沒金鑰＝綠（不用 Claude）、上次失敗比上次成功晚＝要人處理的紅、其他黃；重測列模型不花錢。
+- Claude API：沒金鑰＝綠（不用 Claude）、上次失敗比上次成功晚＝要人處理的紅、其他黃、剛重測失敗＝紅；重測不花錢，打真的
+  會用到的兩段（兩把工作區金鑰到 Anthropic、bot 的對話金鑰到 Hermes），兩段都通才算好；有 Claude 金鑰而對話金鑰
+  沒設也算不通
   Claude 預算：讀最近一次算到的這期總額已用與今天的額度（不查資料庫），用到第一個提醒門檻（照設定檔）黃、用完紅，
   個人用完不算；結算日沒設時至少黃、第一句請群主去主控台設，重測也不算好；重測查一次總覽
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
@@ -689,15 +691,47 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(admin_status.claude_api_status(None).level, "watch")
         self.state.update(ok_at=now)
         self.assertEqual(admin_status.claude_api_status(None).level, "ok", "失敗之後又成功過就是綠")
+        admin_status._remember("claude_api", admin_status.Status("alert", "sponsor 不通"))
+        self.assertEqual(admin_status.claude_api_status(None).level, "alert", "剛重測失敗就是紅")
 
-    async def test_api_retest_lists_models(self):
-        async def probe():
-            return False, "sponsor 不通（auth，HTTP 401）"
+    async def test_api_retest_checks_both_legs_of_the_hermes_route(self):
+        """重測打的是真的會用到的兩段：兩把金鑰到 Anthropic、bot 的對話金鑰到 Hermes；兩段都通才綠。"""
+        legs = {"api": (True, "sponsor 通；nightly 沒設"), "chat": (True, "通")}
+        asked = []          # 每次重測交給對話那段的 required
 
-        with mock.patch.object(admin_status.llm_service, "claude_probe", probe):
+        class Relay:
+            def __init__(self, settings):
+                pass
+
+            async def probe_keys(self):
+                return legs["api"]
+
+        class Jobs:
+            def __init__(self, settings):
+                pass
+
+            async def probe_chat(self, *, required=False):
+                asked.append(required)
+                return legs["chat"]
+
+        with mock.patch.object(admin_status, "ClaudeRelay", Relay), mock.patch.object(admin_status, "HermesJobs", Jobs):
             result = await admin_status.claude_api_retest(None, "")
-        self.assertFalse(result.ok)
-        self.assertIn("auth", result.text)
+            self.assertTrue(result.ok)
+            self.assertEqual("Anthropic：sponsor 通；nightly 沒設；Hermes 對話：通", result.text)
+            for leg, failed in (("api", (False, "sponsor 不通（auth，HTTP 401）")), ("chat", (False, "回 HTTP 401"))):
+                with self.subTest(leg=leg):
+                    kept = legs[leg]
+                    legs[leg] = failed
+                    result = await admin_status.claude_api_retest(None, "")
+                    legs[leg] = kept
+                    self.assertFalse(result.ok, "一段不通就不算好")
+                    self.assertIn(failed[1], result.text)
+                    self.assertEqual("alert", admin_status.claude_api_status(None).level, "狀態列跟著紅")
+            self.assertTrue(asked and all(asked), "有 Claude 金鑰：對話金鑰一定要有（Claude 只經 Hermes）")
+            asked.clear()
+            self.state["keys"] = []
+            await admin_status.claude_api_retest(None, "")
+            self.assertEqual([False], asked, "兩把 Claude 金鑰都沒設：對話金鑰沒設不算失敗")
 
     def _ledger(self, ratios=(0.8, 1.0)):
         return SimpleNamespace(last_used={}, last_budget=None,
