@@ -35,6 +35,31 @@ services:
     # python 預設只接 SIGINT；送 SIGTERM 會被丟掉、等 10 秒後被強制砍掉，bot.close() 沒機會跑。
     # 啟動測試還在跑時 PID 1 是 bash，停止一樣要等 10 秒被強制結束。
     stop_signal: SIGINT
+    # 給 hermes 的 depends_on 用：5000 的 /health 回 200，有設 HERMES_TOOLS_KEY 時 5100 也要有回應（401 也算）。
+    # 兩個端點連上 Discord 後才開，起動期留長
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, sys, urllib.error, urllib.request
+          def answers(url):
+              try:
+                  return urllib.request.urlopen(url, timeout=3).status
+              except urllib.error.HTTPError as exc:
+                  return exc.code
+              except OSError:
+                  return None
+          ok = answers("http://127.0.0.1:5000/health") == 200
+          if ok and os.environ.get("HERMES_TOOLS_KEY"):
+              ok = answers("http://127.0.0.1:" + os.environ.get("HERMES_TOOLS_PORT", "5100") + "/mcp") is not None
+          sys.exit(0 if ok else 1)
+      interval: 5m
+      timeout: 10s
+      retries: 3
+      start_period: 5m
+      start_interval: 10s
     expose:
       # notify server：/notify/* 給 scraper（驗 X-Notify-Secret）、/websearch/* 給 search-mcp 打 Claude 網搜（驗同一把
       # NOTIFY_SHARED_SECRET，放在 anthropic 套件送的金鑰標頭）；/v1/* 給 hermes 用本地模型（驗 HERMES_API_KEY）；
@@ -65,8 +90,10 @@ services:
       - TZ=Asia/Taipei
       - LEMONADE_GPU_LOCK_PATH=/gpu_lock/lemonade_gpu.lock
     networks:
-      - discord-net
-      - hermes-net
+      discord-net: {}
+      hermes-net:
+        # hermes 的 extra_hosts 指到這個位址（Claude 轉送）
+        ipv4_address: 172.19.0.250
     depends_on:
       pgvector:
         condition: service_healthy
@@ -121,11 +148,10 @@ services:
   # Hermes agent（官方映像）：bot 的附屬服務，不登入 Discord，只由 bot 經 API server（:8642）呼叫。
   # 用本地模型走 bot 的 http://discord-bot:5000/v1（排同一把 GPU 鎖、過模型白名單）；打 Claude 走 bot 的 /sponsor、/nightly
   # 轉送（Claude 金鑰、額度、記帳都在 bot，Hermes 只拿 HERMES_RELAY_KEY）；查情報走 search-mcp 的 MCP。
-  # 掛 profile：設定目錄還沒準備好之前，整批 up 不會帶起它。首次設定：docker compose run --rm --no-deps -it hermes setup
+  # 跟其他服務一起啟動；data/hermes 從零開始時先跑一次：docker compose run --rm --no-deps -it hermes setup
   hermes:
     image: nousresearch/hermes-agent:stable
     container_name: hermes
-    profiles: ["hermes"]
     restart: always
     command: ["gateway", "run"]
     expose:
@@ -136,6 +162,26 @@ services:
         target: /opt/data
         bind:
           create_host_path: false
+      # 兩個 profile 共用的 Hermes 設定（只掛這個檔：/etc/hermes 裡還有映像的檔）
+      - type: bind
+        source: ./config/hermes/managed.yaml
+        target: /etc/hermes/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      # chat profile 的設定與身分檔；主機上的掛載點是 1000 擁有的空檔（不然 Docker 用 root 建）
+      - type: bind
+        source: ./config/hermes/chat/config.yaml
+        target: /opt/data/profiles/chat/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./config/hermes/chat/SOUL.md
+        target: /opt/data/profiles/chat/SOUL.md
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       - TZ=Asia/Taipei
       # 映像預設用 uid 10000 跑並把 /opt/data 改成它的；對齊主機帳號，設定檔才不用 sudo 改
@@ -143,14 +189,28 @@ services:
       - HERMES_GID=1000
       - API_SERVER_ENABLED=true
       - API_SERVER_HOST=0.0.0.0
-      # 不能寫 `:?` 必填：compose 連沒啟用的 profile 也插值，.env 缺值會讓所有服務起不來；空值時 Hermes 自己不開 API server
+      # 不能寫 `:?` 必填：.env 缺值會讓所有服務起不來；空值時 Hermes 自己不開 API server
       - API_SERVER_KEY=${HERMES_API_KEY:-}
-    mem_limit: 2g
+    # 兩個 profile 都讀不到環境變數，金鑰改讀 /run/secrets 的這幾個檔；Claude 金鑰不給 hermes
+    secrets:
+      - hermes_api_key
+      - hermes_chat_api_key
+      - hermes_relay_key
+      - hermes_tools_key
+    # Hermes 要網址含 anthropic.com 才送回思考區塊：只在 hermes 裡把這個名字指到 bot 的轉送（不用網路別名，bot 也會解析到）
+    extra_hosts:
+      - "api.anthropic.com:172.19.0.250"
+    # 2 顆 CPU 的機器，Hermes 最多用一顆
+    cpus: "1.0"
+    mem_limit: 1g
     networks:
       - hermes-net
-    # 不依賴 discord-bot：點名 up hermes 時 compose 會順便重建設定有變的依賴，不該因此重啟 bot
+    # 等 bot 的工具端點好了才起（只在 compose 起它時有效；--no-deps 不等）
     depends_on:
-      - search-mcp
+      search-mcp:
+        condition: service_started
+      discord-bot:
+        condition: service_healthy
 
   scraper:
     build:
@@ -287,6 +347,10 @@ networks:
     internal: true
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
+    # discord-bot 要固定位址，子網寫死（沿用原本分到的；改了要停三個成員、刪網路再起）
+    ipam:
+      config:
+        - subnet: 172.19.0.0/16
 
 volumes:
   # pgvector 的資料：綁到 repo 的 data/pgvector（相對路徑以 compose 檔所在目錄解析，不用 ${PWD}）。
@@ -298,3 +362,14 @@ volumes:
       o: bind
       device: ./data/pgvector
   searxng_cache:  # 映像宣告的快取，可重建、主機不需要讀
+
+# hermes 的金鑰：從 .env 產生到 hermes 容器的 /run/secrets；改值要 --force-recreate hermes
+secrets:
+  hermes_api_key:
+    environment: HERMES_API_KEY
+  hermes_chat_api_key:
+    environment: HERMES_CHAT_API_KEY
+  hermes_relay_key:
+    environment: HERMES_RELAY_KEY
+  hermes_tools_key:
+    environment: HERMES_TOOLS_KEY

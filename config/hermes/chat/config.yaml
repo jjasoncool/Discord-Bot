@@ -1,0 +1,107 @@
+# chat profile（/p/chat：乾爹串、/askai 高階）的 Hermes 設定，唯讀掛到 profiles/chat/config.yaml。
+# 沒寫的鍵用 Hermes 內建預設；兩個 profile 共用的在 managed.yaml。改了重啟 hermes。
+
+_config_version: 51              # 寫成目前版本，Hermes 才不會想遷移這個唯讀檔
+
+# bot 每件工作都會指定模型與 provider，這裡是沒指定時的預設
+model:
+  default: "claude-sonnet-5-5"
+  provider: "claude-sponsor"
+
+fallback_providers: []           # 不換本地模型接手（會超出 context、佔顯示卡）
+
+# 只留下面的 MCP 工具：轉送端點只放行 bot 的 chat_tools 名單
+platform_toolsets:
+  api_server: []
+
+agent:
+  max_turns: 7
+  # 其他工具組全關：記憶、技能、搜 session 會把一位發問者的內容帶給別人
+  disabled_toolsets: [terminal, file, browser, code_execution, delegation, web, search, session_search, image_gen,
+                      vision, tts, cronjob, memory, skills, todo, clarify, kanban, connections, x_search]
+  # 寫程式代理用的說明（交付成果、平行叫工具、環境探測）不給：聊天用不到，會讓口氣變成工程師
+  task_completion_guidance: false
+  parallel_tool_call_guidance: false
+  environment_probe: false
+
+tools:
+  tool_search:
+    enabled: "off"               # MCP 工具直接給，不藏在工具搜尋後面
+
+# 記憶會放進每件工作的系統提示，別人的工作也看得到
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+auxiliary:
+  title_generation:              # 不為每件工作多打一次模型取標題
+    enabled: false
+    model_upgrade_enabled: false
+  background_review:             # 不另開分身重跑對話、寫記憶或技能
+    enabled: false
+
+curator:
+  enabled: false
+
+kanban:
+  dispatch_in_gateway: false
+  notify_in_gateway: false
+  review_dispatch: false
+  auto_decompose: false
+
+# 檔案唯讀：先把「看過提示」的旗標寫好，Hermes 就不會嘗試寫回
+onboarding:
+  profile_build: "off"
+  seen:
+    busy_input_prompt: true
+    tool_progress_prompt: true
+    openclaw_residue_cleanup: true
+    profile_build_offered: true
+
+# 換掉 api_server 預設的「純文字、簡短」提示（只能換，不能清空）
+platform_hints:
+  api_server:
+    replace: "回覆會原樣貼到 Discord：可以用 Discord 的 markdown（粗體、清單、程式碼區塊），不要用表格，不要提到工具。"
+
+# chat 讀不到容器的環境變數，改從 compose 產生的 /run/secrets 讀三把金鑰（讀不到是空值，/p/chat 一律 401）
+secrets:
+  command:
+    enabled: true
+    command: >-
+      printf 'API_SERVER_KEY=%s\nHERMES_RELAY_KEY=%s\nHERMES_TOOLS_KEY=%s\n'
+      "$(/bin/cat /run/secrets/hermes_chat_api_key)"
+      "$(/bin/cat /run/secrets/hermes_relay_key)"
+      "$(/bin/cat /run/secrets/hermes_tools_key)"
+    helper_timeout_seconds: 3
+    override_existing: false
+
+# 每個條目都關 resources、prompts：不然 Hermes 會多加四個通用工具
+mcp_servers:
+  # 情報搜尋三個工具；X-Hermes-Profile 讓這條連線不和預設 profile 共用
+  intel:
+    url: "http://search-mcp:8765/mcp"
+    headers:
+      X-Hermes-Profile: chat
+    tools:
+      include: [search, fetch, internet_search]
+      resources: false
+      prompts: false
+  # bot 的工具端點（聊天搜尋、讀圖）；timeout 要和 bot 的 tools_hermes_timeouts 一樣
+  bot_chat:
+    url: "http://discord-bot:5100/mcp"
+    headers:
+      Authorization: "Bearer ${HERMES_TOOLS_KEY}"
+    timeout: 90
+    tools:
+      include: [chat_search]
+      resources: false
+      prompts: false
+  bot_images:
+    url: "http://discord-bot:5100/mcp"
+    headers:
+      Authorization: "Bearer ${HERMES_TOOLS_KEY}"
+    timeout: 300
+    tools:
+      include: [read_images]
+      resources: false
+      prompts: false

@@ -1,0 +1,49 @@
+# 兩個 profile（預設、chat）共用的 Hermes 設定：掛成 /etc/hermes/config.yaml，疊在各 profile 之上、同一個鍵這裡優先。
+# 只屬於一個 profile 的不要放這裡。改了重啟 hermes。
+
+providers:
+  # bot 的 Claude 轉送（兩個工作區各一條，名稱對應 bot 的 HERMES_JOB_PROVIDER_*）。主機寫 api.anthropic.com
+  # （hermes 的 extra_hosts 指到 bot）：Hermes 要網址含 anthropic.com 才送回思考區塊
+  claude-sponsor:
+    base_url: "http://api.anthropic.com:5000/sponsor"
+    api_mode: anthropic_messages
+    key_env: HERMES_RELAY_KEY             # 權杖用 hex：sk-ant- 開頭會被當成 OAuth
+    session_affinity_header: X-Bot-Job    # 帶工作編號，轉送端點照它記帳
+    context_length: 200000                # 保守值；不寫的話 Hermes 當成 100 萬
+  claude-nightly:
+    base_url: "http://api.anthropic.com:5000/nightly"
+    api_mode: anthropic_messages
+    key_env: HERMES_RELAY_KEY
+    session_affinity_header: X-Bot-Job
+    context_length: 200000
+
+gateway:
+  api_server:
+    max_concurrent_runs: 6                # 全部 profile 共用；對話 4、研究 1、夜間 1 由 bot 分配
+
+compression:
+  threshold_tokens: 150000                # 對話到 15 萬 token 就壓縮
+
+sessions:
+  # 自動清 session（bot 做完會自己刪，這是保險）：只刪已結束、7 天沒動靜的；每個 profile 各清各的，一天一次
+  auto_prune: true
+  retention_days: 7
+
+# 兩個 profile 都關：共用記憶（會放進每件工作的系統提示）、背景整理技能（審查時看到的才是工作當下寫的）、取標題、kanban
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+curator:
+  enabled: false
+
+auxiliary:
+  title_generation:
+    enabled: false
+    model_upgrade_enabled: false
+
+kanban:
+  dispatch_in_gateway: false
+  notify_in_gateway: false
+  review_dispatch: false
+  auto_decompose: false
