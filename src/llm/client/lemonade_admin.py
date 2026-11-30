@@ -4,7 +4,7 @@
   上層：`backend_admin.admin_for`（建 `LlmHttpClient` 的地方依後端決定要不要掛）；`LLMService.replaced_backends`／
   `probe_backend`（介面層每分鐘問放棄中的模型行程換了沒、重新偵測時單獨驗一顆）；介面層 `commands.owner_alert_commands`
   用 `allow_heal` 打開自癒、`reset_cache`／`release` 清紀錄。
-  下層：Lemonade 的 /api/v1/load、/api/v1/unload、/api/v1/health，重開後驗證打的 OpenAI 相容端點；自癒放棄、重開失敗、
+  下層：Lemonade 的 /api/v1/load、/api/v1/unload、/api/v1/health、/internal/pin，重開後驗證打的 OpenAI 相容端點；自癒放棄、重開失敗、
   重開了還是壞經 `utils.owner_alerts.emit` 交給介面層（私訊群主＋「重新偵測」按鈕），救回來 `inform` 一行。
 
 介面：
@@ -16,6 +16,10 @@
 - `LemonadeAdmin.restart(model=, recipe=)`／`verify(model=, kind=)`／`backend(model)`：重開、最小請求驗證、health 裡那顆模型的那一筆。
 - `LemonadeAdmin.check(model)`：單獨驗一顆模型（照 health 或上次自癒記下的類型送最小請求），重新偵測測主模型以外的用。
 - `LemonadeAdmin.is_loaded(model)`：這顆模型是不是已經載入（只讀 health，不觸發載入）；查不到回 None。
+  `loaded_models()`：一次拿全部載著的模型（名稱 → health 那一筆：pid、type、pinned…）；查不到回 None。
+- `LemonadeAdmin.pin(model=)`：釘住一顆載著的模型（格子滿了不被擠掉；只設旗標、不載入）。
+- `LemonadeAdmin.recent_trouble(window_seconds)`：這台後端最近有沒有壞過（正在重開、放棄中、這段時間有請求回報壞了），
+  有就回一句原因；只看行程內的紀錄。
 - `LemonadeAdmin.busy()`：這個行程正在載入或重開模型（換模型等它做完再動）。
 - `LemonadeAdmin.replaced_since_give_up()`：放棄中的模型裡，行程換掉的（群主重啟了 Lemonade 或手動重載）；回報一次就以新行程為準。
 - `LemonadeAdmin.unwrap(data)`：拆「200 OK 但內容是錯誤」的信封；downstream 卡死丟 `UpstreamWedge`，其他當 `LlmAPIError`。
@@ -98,6 +102,9 @@ _MODEL_GENERATION: dict[tuple[str, str], int] = {}
 _HEAL_ENABLED = False
 #: 每個 (host, model, options) 自己的載入鎖：同一組合同時只載一次，但不擋別人查快取
 _LOAD_LOCKS: dict[tuple[str, str, str], threading.Lock] = {}
+#: 後端最近一次回報壞了（有請求叫自癒）的時刻：host → 時刻。不跟著 reset_cache／release 清：群主按重新偵測不代表
+#: 顯示卡已經穩了，讀字模型的自動載入要等這段時間過去
+_TROUBLE_AT: dict[str, float] = {}
 #: 群主通知的狀況種類（`utils.owner_alerts`）；key 是模型名稱
 ALERT_KIND = "lemonade"
 #: 查 /api/v1/health 最多等幾秒（只用來比對行程與類型，查不到就當不知道）
@@ -244,6 +251,7 @@ class LemonadeAdmin:
         recipe: dict[str, Any] = {}
         attempt = 0
         with _LOCK:
+            _TROUBLE_AT[self._host] = now
             if key in _GAVE_UP or key in _HEALING:
                 return False
             last = _LAST_HEAL.get(key)
@@ -371,12 +379,35 @@ class LemonadeAdmin:
     def is_loaded(self, model: str) -> Optional[bool]:
         """這顆模型是不是已經載入、行程還活著；health 查不到回 None。只讀狀態，不會讓 Lemonade 去載入它。
         名稱前面的 `user.`（自己登記的模型）有沒有寫都認：health 回的名稱不帶它。"""
+        loaded = self.loaded_models()
+        if loaded is None:
+            return None
+        return model.removeprefix("user.") in loaded
+
+    def loaded_models(self) -> Optional[dict[str, dict[str, Any]]]:
+        """health 裡載入著、行程還活著的模型：名稱（去掉 `user.`）→ 那一筆（pid、type、pinned…）；查不到回 None。
+        一次看好幾顆用（每分鐘看讀字模型、主模型、向量模型在不在）；只讀狀態，不觸發載入。"""
         loaded = self._loaded_backends()
         if loaded is None:
             return None
-        wanted = model.removeprefix("user.")
-        entry = next((e for name, e in loaded.items() if name.removeprefix("user.") == wanted), None)
-        return entry is not None and entry.get("backend_alive") is not False
+        return {name.removeprefix("user."): entry for name, entry in loaded.items()
+                if entry.get("backend_alive") is not False}
+
+    def recent_trouble(self, window_seconds: float) -> Optional[str]:
+        """這台後端最近有沒有壞過：有模型正在重開、有模型自癒放棄中、或 `window_seconds` 內有請求回報後端壞了（叫了自癒，
+        冷卻中、放棄中沒真的重開的也算）。有就回一句原因，沒有回 None。只看行程內的紀錄、不打網路。"""
+        now = _clock()
+        with _LOCK:
+            healing = sorted(model for host, model in _HEALING if host == self._host)
+            gave_up = sorted(model for host, model in _GAVE_UP if host == self._host)
+            at = _TROUBLE_AT.get(self._host)
+        if healing:
+            return f"正在重開 {'、'.join(healing)}"
+        if gave_up:
+            return f"{'、'.join(gave_up)} 的自癒放棄中"
+        if at is not None and now - at < window_seconds:
+            return f"{int((now - at) // 60)} 分鐘前有請求回報後端壞了"
+        return None
 
     def busy(self) -> bool:
         """這個行程正在對這台後端載入（`ensure_loaded`）或重開（自癒）模型。只看行程內的狀態、不打網路：
@@ -456,6 +487,12 @@ class LemonadeAdmin:
         模型已載入、選項相同時 Lemonade 什麼都不做（不會重開行程）。"""
         body: dict[str, Any] = {"model_name": model_name, **dict(recipe_options), "save_options": save_options}
         self._post("/api/v1/load", body, timeout=timeout, label=f"load {model_name}")
+
+    def pin(self, *, model: str, timeout: float = 30.0) -> None:
+        """POST /internal/pin：釘住這顆模型，同類格子滿了時後端照最久沒用的規則擠模型會跳過它。只設旗標、不載入
+        （模型沒載入時後端回 400）。釘選跟著行程：行程換掉（自癒重開、被清空後重載）就沒了，要再釘。"""
+        self._post("/internal/pin", {"model_name": model, "pinned": True}, timeout=timeout, label=f"pin {model}")
+        logger.info("Lemonade model pinned: model=%s", model)
 
     def unload(self, *, model: str, timeout: float = 60.0) -> None:
         """POST /api/v1/unload：把 model 從 VRAM 卸下。卸載後不必載回去：下一個請求 Lemonade 會自動重新載入，持久化的選項不會丟。

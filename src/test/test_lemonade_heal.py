@@ -24,6 +24,8 @@
   - 失敗分類分得出整個後端連不上（連線錯誤、連線階段逾時）和那顆模型的問題（等回應逾時、上游卡死）
   - 給人看的原因是後端自己講的那句話（`backend_message` 取最裡層的 message），不是只有「HTTP 500」
   - 四種結果各一行、帶模型與原因
+  - 讀字模型自動載入要看的：`recent_trouble` 說得出後端最近壞過（有請求回報壞了、正在重開、放棄中），群主按重新偵測
+    也不清（顯示卡不會因為按了就穩）；`loaded_models` 一次給全部活著的模型（名稱去掉 user.）；`pin` 只送釘選旗標
 
 hermetic：假的 HTTP 回應、假的重開與 health；不碰網路。
 
@@ -573,6 +575,25 @@ class RestartAndVerifyTests(unittest.TestCase):
         self.admin.check("rr")
         self.assertEqual(self.posts[-1][0], "/v1/rerank")
 
+    def test_pin_only_sends_the_flag(self):
+        self.admin.pin(model="ocr")
+        self.assertEqual(self.posts, [("/internal/pin", {"model_name": "ocr", "pinned": True}, 30.0)])
+        self.replies = [resp(400, "model not loaded")]
+        with self.assertRaises(LlmAPIError):
+            self.admin.pin(model="ocr")
+
+    def test_loaded_models_lists_live_processes_without_the_user_prefix(self):
+        health = {"all_models_loaded": [{"model_name": "user.small", "pid": 1, "backend_alive": True},
+                                         {"model_name": "ocr", "pid": 2, "pinned": False},
+                                         {"model_name": "dead", "pid": 3, "backend_alive": False}]}
+        self.admin._http.get = mock.Mock(return_value=resp(200, payload=health))
+        loaded = self.admin.loaded_models()
+        self.assertEqual(sorted(loaded), ["ocr", "small"], "行程死了不算載著")
+        self.assertEqual(loaded["ocr"]["pinned"], False)
+        self.assertTrue(self.admin.is_loaded("user.small"))
+        self.admin._http.get = mock.Mock(side_effect=lemonade_admin.httpx.ConnectError("down"))
+        self.assertIsNone(self.admin.loaded_models(), "查不到就說不知道")
+
     def test_backend_reads_the_health_entry(self):
         health = {"all_models_loaded": [{"model_name": "emb", "pid": 22672, "type": "embedding"}, {"pid": 1}]}
         self.admin._http.get = mock.Mock(return_value=resp(200, payload=health))
@@ -638,6 +659,47 @@ class ReplacedSinceGiveUpTests(HealTestBase):
         self.assertNotIn((admin._host, "emb"), lemonade_admin._GAVE_UP)
         self.assertNotIn((admin._host, "emb"), lemonade_admin._HEAL_HISTORY)
         self.assertIn(other, lemonade_admin._GAVE_UP, "別顆的放棄照舊")
+
+
+class RecentTroubleTests(HealTestBase):
+    def setUp(self):
+        super().setUp()
+        lemonade_admin._TROUBLE_AT.clear()
+        self.addCleanup(lemonade_admin._TROUBLE_AT.clear)
+
+    def test_a_broken_backend_counts_for_the_window_even_after_a_retest(self):
+        admin = fake_admin()
+        self.assertIsNone(admin.recent_trouble(1800))
+        with self.assertLogs("llm.client.lemonade_admin", "WARNING"):
+            self.assertTrue(admin.heal("emb", reason="ErrorDeviceLost"))
+        self.now += 600
+        self.assertIn("10 分鐘前", admin.recent_trouble(1800))
+        lemonade_admin.reset_cache()                               # 群主按重新偵測
+        self.assertIsNotNone(admin.recent_trouble(1800), "按了重新偵測不代表顯示卡已經穩了")
+        self.now += 1201
+        self.assertIsNone(admin.recent_trouble(1800))
+        other = LemonadeAdmin("http://other.test")
+        self.addCleanup(other.close)
+        self.now += 1
+        with self.assertLogs("llm.client.lemonade_admin", "WARNING"):
+            admin.heal("emb", reason="again")
+        self.assertIsNone(other.recent_trouble(1800), "別台後端壞了不算")
+
+    def test_a_request_turned_away_by_the_cooldown_still_counts(self):
+        admin = fake_admin()
+        with self.assertLogs("llm.client.lemonade_admin", "WARNING"):
+            admin.heal("emb", reason="r")
+        lemonade_admin._TROUBLE_AT.clear()
+        self.now += 10
+        self.assertFalse(admin.heal("emb", reason="r"), "冷卻中")
+        self.assertIsNotNone(admin.recent_trouble(1800))
+
+    def test_healing_now_or_given_up_counts_regardless_of_time(self):
+        admin = fake_admin()
+        with mock.patch.object(lemonade_admin, "_HEALING", {("http://backend.test", "emb")}):
+            self.assertIn("正在重開 emb", admin.recent_trouble(0))
+        with mock.patch.dict(lemonade_admin._GAVE_UP, {("http://backend.test", "chat"): (0.0, None)}):
+            self.assertIn("chat 的自癒放棄中", admin.recent_trouble(0))
 
 
 class OwnerNoticeTests(unittest.TestCase):
