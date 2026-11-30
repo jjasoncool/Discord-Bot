@@ -3,8 +3,8 @@
 
 架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存、鎖）、`llm.storage.sponsor_store`（這串是誰的）、
   `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`llm.prompt.prompt_builder`（人設、
-  發問者資料）、`llm.retrievers`（本人的人物卡、網搜來源）、`llm.preprocess`（名字錨點、圖）、`utils.discord_members`
-  （是不是乾爹）、`utils.discord_content`（切段送出）、`utils.chinese_text`（換字形）、`sys_settings`。
+  發問者資料）、`llm.retrievers`（人物卡、網搜來源）、`llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、
+  圖）、`utils.discord_members`（是不是乾爹）、`utils.discord_content`（切段送出）、`utils.chinese_text`（換字形）、`sys_settings`。
   工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
   上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`；成員更新與
   啟動時叫 `sync_owner_locks`、`reconcile_locks`）。
@@ -36,8 +36,8 @@
   （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
   之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
-  人物卡放發問者資料（system 最後，送 Claude 時在快取點後面）；夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）
-  放對話內容；不帶群裡的回憶、別人的卡。
+  人物卡放發問者資料（system 最後，送 Claude 時在快取點後面）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容
+  （`split_persona_cards`）；夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）放對話內容；不帶群裡的回憶。
 - Claude 沒答（額度、斷線、總開關、帳寫不進去）改由本地琇紫接手、最後說明一句，而且不帶只給本地的那段尺度
   （那是群聊用的，串是一對一、不限年齡）；被 Claude 擋下就照它的拒絕，不叫本地代答。
 - 串的內容不進任何紀錄：不寫 /askai 的提示詞紀錄與回應歷史，log 只記中繼資料（查詢字不記）。
@@ -61,7 +61,8 @@ from typing import Any, Callable, Optional, Protocol
 import discord
 
 from llm.ambient.ambient_knowledge import knowledge_lines
-from llm.persona.member_names import member_names_from_guild, name_parts
+from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts
+from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import bot_anchor, mentions_to_names, name_with_anchor
 from llm.preprocess.vision_image import fetch_for_vision, is_vision_image, remote_image
 from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
@@ -338,6 +339,14 @@ class _Turn:
     again: bool = False
 
 
+@dataclass(frozen=True)
+class _Cards:
+    """放對話內容的人物卡：他 @ 的人（沒卡的換成一句提示）、其他問到的人加名字對照；沒有是 None。"""
+
+    targets: Optional[list[str]] = None
+    others: Optional[list[str]] = None
+
+
 class ThreadChat:
     def __init__(self, engine: ReplyEngine, client, *, store: Optional[SponsorStore] = None,
                  settings: Optional[SponsorSettings] = None, now: Callable[[], datetime] = lambda: datetime.now(APP_TZ)):
@@ -398,8 +407,9 @@ class ThreadChat:
         now = self.now()
         trace = f"sp-{str(owner.id)[-4:]}-{int(time.time() * 1000)}"
         question = "\n".join(_owner_text(m) for m in pending)
+        own_card, cards = await self._cards(guild, owner, question, pending)
         profile = asker_profile_block(
-            display_name=name_with_anchor(owner), user_id=owner.id, persona_text=await self._owner_card(guild, owner, question),
+            display_name=name_with_anchor(owner), user_id=owner.id, persona_text=own_card,
             now=now, guild_name=guild.name, channel_name=getattr(channel, "name", "") or "(unknown)")
         images = await self._images(pending)
         queue = _QueueNotice(channel)
@@ -408,8 +418,8 @@ class ThreadChat:
                                 effort=self.settings.effort, max_tokens=self.settings.max_tokens)
             try:
                 result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude,
-                                                  question=question, context=context, profile=profile, images=images,
-                                                  trace=trace, now=now, queue=queue)
+                                                  question=question, context=context, profile=profile, cards=cards,
+                                                  images=images, trace=trace, now=now, queue=queue)
             finally:
                 await queue.hide()      # 沒開成、被取消時「開始」不會來
             notes: list[str] = []
@@ -421,7 +431,7 @@ class ThreadChat:
                 claude = None
                 result, tools = await self._reply(channel, owner, thread, model=self.engine.llm_service.resolve_request_model(),
                                                   claude=None, question=question, context=context, profile=profile,
-                                                  images=images, trace=trace, now=now)
+                                                  cards=cards, images=images, trace=trace, now=now)
         if result is None:
             await channel.send("⚠️ 這次沒有順利回答，請再說一次。")
             return
@@ -451,8 +461,8 @@ class ThreadChat:
         await archive_extra_threads(self.client, self.store, owner.id, self.settings, now=now)
 
     async def _reply(self, channel, owner, thread: SponsorThread, *, model: str, claude: Optional[ClaudeCall],
-                     question: str, context: list[str], profile: str, images: list[str], trace: str, now: datetime,
-                     queue: Optional[_QueueNotice] = None):
+                     question: str, context: list[str], profile: str, cards: _Cards, images: list[str], trace: str,
+                     now: datetime, queue: Optional[_QueueNotice] = None):
         """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`queue`：交給 Hermes
         時位子都滿了就貼排隊中、開始就刪。"""
         guild = channel.guild
@@ -464,6 +474,7 @@ class ThreadChat:
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
             on_queued=queue.show if queue is not None else None, on_started=queue.hide if queue is not None else None,
             prompt=question, system=system, chat_context=context or None, images=images or None, model=model,
+            target_profiles=cards.targets, persona_context=cards.others,
             knowledge_context=await self._knowledge(guild, question, now),
             think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,
             asker_display_name=name_with_anchor(owner), bot_display_name=bot_anchor(guild, None),
@@ -481,18 +492,26 @@ class ThreadChat:
             logger.warning("乾爹串：夜間資料庫比對失敗：%s", exc)
             return None
 
-    async def _owner_card(self, guild, owner, question: str) -> Optional[str]:
-        """擁有者本人的人物卡（不帶別人的）；讀不到就沒有。"""
+    async def _cards(self, guild, owner, question: str, pending) -> tuple[Optional[str], _Cards]:
+        """人物卡，分法跟 /askai 一樣：回（擁有者本人的卡, 他這一輪 @ 的人與問到的人的卡＋名字對照）。讀不到卡照樣回答。"""
+        mentioned = list(dict.fromkeys(
+            uid for message in pending for uid in extract_mentioned_user_ids(message.content or "")
+            if uid not in (str(owner.id), str(guild.me.id))))
+        names = member_names_from_guild(guild)
+        loop = asyncio.get_running_loop()
         try:
-            rag_context, _meta = await asyncio.get_running_loop().run_in_executor(None, functools.partial(
-                retrieve_rag_context_sync, question, guild.id, owner.id, [owner.id], logger, 3,
-                mentioned_user_ids=[], member_names=member_names_from_guild(guild)))
+            rag_context, _meta = await loop.run_in_executor(None, functools.partial(
+                retrieve_rag_context_sync, question, guild.id, owner.id, [owner.id], logger, 5,
+                mentioned_user_ids=mentioned, member_names=names))
         except Exception as exc:  # 邊界：人物卡讀不到照樣回答
             logger.warning("乾爹串：讀不到 %s 的人物卡：%s", owner.id, exc)
-            return None
-        return next((item["content"] for item in rag_context or []
-                     if item.get("person_id") == str(owner.id) and item.get("metadata") != "persona_card_header"
-                     and item.get("content")), None)
+            rag_context = []
+        own, targets, others, matched = split_persona_cards(rag_context, str(owner.id), mentioned)
+        targets += mention_hints([uid for uid in mentioned if uid not in matched], guild)
+        name_map = await loop.run_in_executor(None, name_map_lines, guild.id, [
+            owner.id, *mentioned, *(item.get("person_id") for item in rag_context or [])], names)
+        others = [*(others or []), *name_map] or None
+        return own, _Cards(targets=targets or None, others=others)
 
     async def _images(self, pending) -> list[str]:
         """這一輪擁有者貼的圖（近的優先、最多 `history_images` 張；動圖帶它的幾幀）。抓不到的略過。"""

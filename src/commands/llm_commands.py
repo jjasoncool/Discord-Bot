@@ -1051,8 +1051,7 @@ class LLMCommands(commands.Cog):
         順序刻意保留：網搜先在背景起跑，和聊天／人物卡檢索並行；人物卡檢索要等聊天紀錄
         回來（參與者名單從那裡來）。圖不合格回 None（已回覆使用者）。
 
-        `model` 是高階題的 Claude 模型。送 Anthropic 的只帶發問者本人的人物卡：別人的卡、名字對照（別人的暱稱）、
-        最近被刪的訊息都不帶（被 @ 的人換成一句「不提供」的提示）。
+        `model` 是高階題的 Claude 模型：人物卡、名字對照跟本地一樣帶，最近被刪的訊息不帶（群友自己刪掉的話不送出去）。
         """
         # 這一題用哪顆模型只在這裡問一次：設定檔隨時會被改，後面再問一次可能拿到另一顆，
         # 補丁就會接到不是它的模型上
@@ -1115,11 +1114,7 @@ class LLMCommands(commands.Cog):
         asker_persona_text, target_items, persona_context, matched_mention_ids = split_persona_cards(
             rag_context, asker_uid_str, mentioned_user_ids,
         )
-        if online:
-            target_items = mention_hints(set(mentioned_user_ids or []), guild, reason="這裡不提供此人的 persona 紀錄")
-            persona_context = None
-        else:
-            target_items += mention_hints(set(mentioned_user_ids or []) - matched_mention_ids, guild)
+        target_items += mention_hints(set(mentioned_user_ids or []) - matched_mention_ids, guild)
         target_profiles = target_items or None
 
         # 名字對照：發問者、聊天裡的人、被提到的人、有卡的人，誰還有別的叫法
@@ -1134,7 +1129,7 @@ class LLMCommands(commands.Cog):
                 *(item.get("person_id") for item in rag_context or []),
             ],
             member_names,
-        ) if guild and not online else []
+        ) if guild else []
         if name_map:
             persona_context = [*(persona_context or []), *name_map]
 
@@ -1157,7 +1152,7 @@ class LLMCommands(commands.Cog):
         if tweet_images or emoji_images:
             image_payload = (image_payload or []) + tweet_images + emoji_images
 
-        # 這個頻道最近被刪的訊息：問到才帶（看問題裡的字眼），講不講由模型看前後文判斷
+        # 這個頻道最近被刪的訊息：問到才帶（看問題裡的字眼），講不講由模型看前後文判斷；送 Claude 的不帶
         deleted_messages = None if online else await deleted_and_edited.deleted_context(
             guild, interaction.channel, tz=APP_TZ, asked=[question])
         knowledge = await _askai_knowledge(resolved_question, guild, member_names)

@@ -972,6 +972,9 @@ def _string_mentions(filename: str):
 #: 偵測到新表情才會全部生效；AI 補描述也只能經過「不覆寫人寫的描述」那一關。
 _find_emoji_dictionary_paths = _string_mentions("emoji_dictionary.txt")
 _find_sticker_dictionary_paths = _string_mentions("sticker_dictionary.txt")
+#: 人物卡的表頭標記：讀到它的就是在自己拆檢索回來的人物卡。/askai 與乾爹串曾經各拆一份，
+#: 乾爹串那份只認本人，同一題在兩個場合拿到的卡就不一樣。
+_find_persona_card_header_reads = _string_mentions("persona_card_header")
 
 
 def _find_sleep_until_in_tree(tree: ast.Module) -> list[int]:
@@ -1326,6 +1329,19 @@ RULES = [
         canonical="llm.prompt.prompt_builder.persona_system(identity=…, guardrails=…, rules=…, examples=…, model=…)",
         # 守則檔的檔名只寫在設定欄位的預設值
         allowed={"sys_settings/llm_settings.py"},
+    ),
+    Rule(
+        name="人物卡分到 prompt 的哪一段（發問者、被 @ 的人、其他在場的人）：各拆各的，同一題在不同場合拿到的卡就不一樣",
+        finder=_find_persona_card_header_reads,
+        canonical="llm.persona.persona_card_builder.split_persona_cards(rag_context, asker_id, mentioned_ids)＋mention_hints",
+        allowed={
+            # 產生表頭、分段的那一份
+            "llm/persona/persona_card_builder.py",
+            # 插話：卡攤平成一串、截短，不分發問者與被 @ 的人
+            "llm/ambient/ambient_reply.py",
+            # 精簡版的字數預算：只量第一張卡有多長
+            "llm/persona/agent/publish.py",
+        },
     ),
     Rule(
         name="bot 行程裡開 HTTP server（uvicorn）：預設會接走 SIGINT、改掉 log 設定，bot 就停不乾淨",

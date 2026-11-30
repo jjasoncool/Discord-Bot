@@ -15,8 +15,8 @@
     回「這次沒有順利回答」而且不往外丟
   - 記錄：回應歷史帶 trace_id、模型、think、三種 meta、錯誤類型；prompt 紀錄與 debug 紀錄各寫一筆
   - 高階（Claude）：一律開成一件 Hermes 的對話工作、不叫 bot 自己的模型；系統提示詞照 Claude 組；那件記這題的帳（乾爹
-    工作區、askai_premium、發問者、trace_id）、思考中等、上限至少 16K；網搜備援記在發問者；不標記前景活動。送出的只有發問者本人的卡：
-    別人的卡、名字對照、最近被刪的訊息都不帶，被 @ 的人換成「不提供」的提示。回答標出高階用的模型
+    工作區、askai_premium、發問者、trace_id）、思考中等、上限至少 16K；網搜備援記在發問者；不標記前景活動。人物卡、名字對照
+    跟本地一樣帶，最近被刪的訊息不帶（連查都不查）。回答標出高階用的模型
   - 高階沒答（額度、斷線、總開關、帳寫不進去）：照收好的上下文改用本地模型再答一次、兩次都記，最後一句小字講原因
     （個人額度和總池分開講）；被 Claude 擋下就照它的拒絕，不改用本地。發問者自己新跨過的額度門檻加在最後
   - 選了高階：不是乾爹、高階或 Claude 開關關著、選項不在 Claude 清單上都排本地的隊、最後講一句；乾爹排高階自己的隊，
@@ -646,17 +646,16 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["備援:sponsor"], given)
         self.assertEqual({(SPONSOR, "1111")}, {(c.workspace, c.user_id) for c in h.fallback_charges})
 
-    async def test_only_the_askers_own_card_goes_to_claude(self):
+    async def test_claude_gets_the_cards_but_not_the_deleted_messages(self):
         harness = self._harness()
         harness.deleted = ["[11/11 20:57] 乙#2222【已刪】: 打錯了"]
         h = await harness.run(question="<@2222> 跟 <@4444> 是誰", model=SONNET)
         p = h.llm.bundles[0]
-        self.assertIn("persona_summary: 甲#1111：愛講冷笑話", p["asker_profile"], "發問者本人的卡照送")
-        self.assertIsNone(p["persona_context"], "別人的卡、名字對照（別人的暱稱）都不送")
-        self.assertEqual(2, len(p["target_profiles"]), "被 @ 的人換成提示，不給卡")
-        for hint in p["target_profiles"]:
-            self.assertIn("不提供此人的 persona 紀錄", hint)
-            self.assertNotIn("很會吐槽", hint)
+        self.assertIn("persona_summary: 甲#1111：愛講冷笑話", p["asker_profile"], "發問者本人的卡")
+        self.assertEqual("乙#2222：很會吐槽", p["target_profiles"][0], "被 @ 的人的卡跟本地一樣放 target_profiles")
+        self.assertEqual(2, len(p["target_profiles"]))
+        self.assertIn("尚無此人的 persona 紀錄", p["target_profiles"][1], "被 @ 卻沒有卡的人給一句提示")
+        self.assertEqual(["丙#3333：常常潛水", *NAME_MAP], p["persona_context"], "其他人的卡＋名字對照")
         self.assertIsNone(p["deleted_messages"], "最近被刪的訊息不送")
         self.assertEqual([], h.deleted_calls, "連查都不查")
         self.assertEqual(p["chat_context"], [item["content"] for item in DISCORD_CONTEXT], "這個頻道的聊天照帶（發問者看得到）")

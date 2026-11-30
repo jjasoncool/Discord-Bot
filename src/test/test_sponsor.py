@@ -10,7 +10,8 @@
   - 讀串：只留擁有者的一般訊息與 bot 的回答（提示、別人的話、系統訊息不留；回答最後的小字去掉）；最後一則回答之後
     擁有者講的那幾則是這一輪的問題
   - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
-    叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；送出換字形、附小字
+    叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；人物卡跟 /askai 一樣分：
+    本人的進發問者資料，他 @ 的人進 target_profile（沒卡的給提示、@ 琇紫不算），其他人的卡加名字對照；送出換字形、附小字
     （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
   - 取消加成：串鎖起來、重新加成解開（成員更新只看這個伺服器的加成；封存沒鎖的不動；解開封存的串要先解封、再封存回去）；
@@ -334,13 +335,17 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.systems = []
         self.archived = []
         self.during_call = None
+        self.rag_calls = []
+        self.name_map_ids = []
+        self.name_map = []
         self.engine = _Engine(self)
         for name, value in (
             ("switches", SimpleNamespace(current=lambda: self.switch)),
             ("is_sponsor", lambda member: self.sponsor),
             ("persona_system", lambda **kw: self.systems.append(kw) or f"SYSTEM:{kw['model']}"),
-            ("retrieve_rag_context_sync", lambda *a, **k: ([{"person_id": str(OTHER), "content": "乙的人物卡"},
-                                                             {"person_id": str(OWNER), "content": "甲的人物卡"}], {})),
+            ("retrieve_rag_context_sync", lambda *a, **k: self.rag_calls.append(k) or (
+                [{"person_id": str(OTHER), "content": "乙的人物卡"}, {"person_id": str(OWNER), "content": "甲的人物卡"}], {})),
+            ("name_map_lines", lambda guild_id, ids, names: self.name_map_ids.append(list(ids)) or list(self.name_map)),
             ("member_names_from_guild", lambda guild: {}),
             ("model_text", lambda text, *, feature: text.replace("这", "這")),
             ("send_model_text", self._send),
@@ -379,8 +384,10 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tc.SPONSOR_RULES_PATH, self.systems[0]["rules"])
         self.assertEqual("这期抽哪個池好", call["prompt"])
         self.assertEqual(2, len(call["chat_context"]), "之前的一問一答當聊天紀錄")
-        self.assertIn("persona_summary: 甲的人物卡", call["asker_profile"], "只帶本人的卡")
+        self.assertIn("persona_summary: 甲的人物卡", call["asker_profile"], "發問者資料只放本人的卡")
         self.assertNotIn("乙的人物卡", call["asker_profile"])
+        self.assertEqual(["乙的人物卡"], call["persona_context"], "問到的其他人的卡放其他人的卡")
+        self.assertIsNone(call["target_profiles"], "沒 @ 人")
         self.assertEqual(["好喔"], self.sent_text)
         self.assertEqual([OWNER], self.archived, "回完看要不要封存多開的串")
         self.engine.results = [GenerateReplyResult(reply="这樣", prompt_record_log="", messages_sent=[])]
@@ -388,6 +395,22 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("這樣", self.sent_text[-1], "送出前換字形")
         self.assertEqual(NOW + timedelta(hours=1), self.store.get(THREAD).last_active_at)
         self.assertEqual([], channel.sent)
+
+    async def test_people_the_owner_mentions_come_with_their_cards(self):
+        """跟 /askai 一樣：他 @ 的人的卡放 target_profile，沒卡的給一句提示；其他人的卡後面接名字對照；@ 琇紫不算。"""
+        self.name_map = ["【名字對照】", "- 乙#2222 也叫：小乙"]
+        text = f"<@{OTHER}> 跟 <@4444> 是怎樣的人 <@{BOT}>"
+        channel = self.channel(_msg(OWNER_M, text, 5))
+        channel.guild.get_member = lambda uid: {OTHER: OTHER_M}.get(uid)
+        await self.say(text, channel=channel)
+        call = self.engine.calls[0]
+        self.assertEqual([str(OTHER), "4444"], self.rag_calls[0]["mentioned_user_ids"], "檢索要知道他 @ 了誰")
+        self.assertEqual("乙的人物卡", call["target_profiles"][0])
+        self.assertEqual(2, len(call["target_profiles"]))
+        self.assertIn("尚無此人的 persona 紀錄", call["target_profiles"][1])
+        self.assertEqual(["【名字對照】", "- 乙#2222 也叫：小乙"], call["persona_context"])
+        self.assertEqual([OWNER, str(OTHER), "4444", str(OTHER), str(OWNER)], self.name_map_ids[0],
+                         "名字對照：本人、他 @ 的人、有卡的人")
 
     async def test_others_bots_and_unknown_threads_are_ignored(self):
         waiting = self.channel(_msg(OWNER_M, "還沒回的", 4), _msg(OTHER_M, "我也要", 5))
