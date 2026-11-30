@@ -1230,6 +1230,12 @@ RULES = [
         },
     ),
     Rule(
+        name="每天的維護時段（各寫一份，改時段時會有地方沒跟著改）",
+        pattern=r"\w*time\(\s*7\s*,\s*30\s*\)",
+        canonical="sys_settings.time_settings.in_maintenance(now)（MAINTENANCE_START／MAINTENANCE_END）",
+        allowed={"sys_settings/time_settings.py"},
+    ),
+    Rule(
         name="時區別名（一個東西多個名字＝收斂了等於沒收斂）",
         pattern=r"^\s*_?[A-Z_]*TZ\w* = APP_TZ",
         canonical="直接用 APP_TZ",

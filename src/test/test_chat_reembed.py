@@ -7,7 +7,7 @@
   - 一批裡某一則算不出來就逐筆，仍失敗的列沿用舊向量（不留 NULL）；向量維度不對或有 nan 也算失敗
   - 整批逐筆都失敗、或最近幾批沿用舊向量太多就停、不寫；整批連不上先探一則，探得出來就逐筆
   - 影子欄已存在就不下 ALTER；讀完就結束交易，等鎖、睡覺時不持著表
-  - 維護時段（04:00～07:30）不跑，等到結束
+  - 維護時段（04:00～07:30）不跑，等到結束；時段只有 `time_settings.in_maintenance` 一份（含頭不含尾、任何時區先換成本機時間）
   - dry-run 不算也不寫；欄位名不合法就拒絕；--column embedding 沒配 --redo-copied 就拒絕
   - 給了 min_id 就只看 id 大於它的列（count 與每批查詢都帶 `id > %s`）；沒給就不加條件
   - `search_chat` 的評估用 embedding_column 進得了 SQL、不合法會被擋
@@ -239,6 +239,15 @@ class ReembedRunTests(unittest.TestCase):
                          now=lambda: next(times), batch=4, pause=0.0)
         self.assertEqual(self.sleeps[:2], [60, 60])
         self.assertEqual(report.scanned, 4)
+
+    def test_maintenance_window_bounds(self):
+        from datetime import timezone
+        from sys_settings.time_settings import in_maintenance
+        day = (2026, 10, 27)
+        for hour, minute, inside in ((3, 59, False), (4, 0, True), (7, 29, True), (7, 30, False), (12, 0, False)):
+            with self.subTest(at=f"{hour:02d}:{minute:02d}"):
+                self.assertIs(in_maintenance(datetime(*day, hour, minute, tzinfo=APP_TZ)), inside)
+        self.assertTrue(in_maintenance(datetime(2026, 10, 26, 21, 0, tzinfo=timezone.utc)), "UTC 21:00 是本機 05:00")
 
     def test_dry_run_counts_but_never_writes(self):
         report = self._run(dry_run=True)

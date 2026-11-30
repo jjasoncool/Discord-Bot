@@ -37,13 +37,13 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, time as dtime
+from datetime import datetime
 from typing import Any, Callable, Optional
 
 from llm.client.http_client import is_unreachable
 from llm.client.gpu_gate import GpuBusy, gpu_exclusive_sync
 from sys_settings.pgvector_settings import HYBRID_RETRIEVAL_SETTINGS
-from sys_settings.time_settings import APP_TZ
+from sys_settings.time_settings import APP_TZ, MAINTENANCE_END, MAINTENANCE_START, in_maintenance
 
 try:
     from psycopg2.extras import execute_values
@@ -53,8 +53,6 @@ except Exception:  # pragma: no cover - 單元測試環境可能沒裝驅動
 logger = logging.getLogger(__name__)
 
 _COLUMN = re.compile(r"^[a-z_][a-z0-9_]*$")
-#: 維護時段（人格萃取、persona agent 在用顯示卡）：這段不跑
-MAINTENANCE_START, MAINTENANCE_END = dtime(4, 0), dtime(7, 30)
 #: 等閘門的上限；等不到睡一陣再試（永遠不硬闖）
 GATE_WAIT_SECONDS = 1800.0
 BUSY_SLEEP_SECONDS = 30.0
@@ -90,11 +88,6 @@ def _table() -> str:
 
 def _vector_literal(vec) -> str:
     return "[" + ",".join(repr(float(x)) for x in vec) + "]"
-
-
-def _in_maintenance(now: datetime) -> bool:
-    local = now.astimezone(APP_TZ).time()
-    return MAINTENANCE_START <= local < MAINTENANCE_END
 
 
 def _connect():
@@ -292,7 +285,7 @@ def run(
         before = _ID_START
         started = time.monotonic()
         while limit is None or report.scanned < limit:
-            while _in_maintenance(now()):
+            while in_maintenance(now()):
                 logger.info("維護時段（%s～%s）不跑，等一分鐘再看", MAINTENANCE_START, MAINTENANCE_END)
                 sleep(60)
             size = batch if limit is None else min(batch, limit - report.scanned)
