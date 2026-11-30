@@ -871,7 +871,9 @@ class LLMService:
                 self._fail_swap_jobs(jobs, ModelSwapError(f"換入 {model} 沒做成：{what}", detail=reason))
                 note = ""
                 if ocr_before and await self.model_loaded(ocr) is False:
-                    note = f"讀字模型 {ocr} 也不在了（後端可能清空了全部模型），要你自己載回；"
+                    how = ("自動載入開著，守門過了會自己載回" if switches.current().ocr_autoload_mode == "on"
+                           else "要你自己載回")
+                    note = f"讀字模型 {ocr} 也不在了（後端可能清空了全部模型），{how}；"
                 self._pause_swap(model, f"換審核用的模型時{what}（{reason}）；{note}")
             else:
                 _SWAP_FAILED_AT.pop(model, None)

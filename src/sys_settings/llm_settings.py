@@ -1009,8 +1009,16 @@ class AskAIImageReadSettings(BaseSettings):
     vision_max_pieces: int = 6
     #: 讀字模型壞掉之後多久內不再試（秒）；這段時間讀圖都由主模型自己看
     ocr_retry_seconds: float = 3600.0
-    #: 群主按重測時讓讀字模型讀一張小圖：等顯示卡閘門與等回應各最多幾秒（等不到閘門算沒測到，不算壞）
+    #: 群主按重測時讓讀字模型讀一張小圖：等顯示卡閘門與等回應各最多幾秒（等不到閘門算沒測到，不算壞）；
+    #: 自己載回之後確認能讀也是這個時限
     probe_timeout_seconds: float = 30.0
+    #: 讀字模型自己載回（開關 `ocr_autoload_mode`）：不在滿這麼久才載（剛好在重開、群主正在手動換的時候不插手）；
+    #: 後端這段時間內壞過（自癒、放棄）就先不載（顯示卡裝置剛掉時載入失敗會清空全部模型）
+    ocr_autoload_after_seconds: float = 300.0
+    ocr_autoload_quiet_seconds: float = 1800.0
+    #: 自己載回時等顯示卡閘門最多幾秒（等不到下一分鐘再試）、載入最多等幾秒（實測 2～8 秒）
+    ocr_autoload_gate_seconds: float = 120.0
+    ocr_autoload_load_timeout_seconds: float = 120.0
 
     #: 照官網公告校正名稱：幾個字到幾個字的詞才校正、補回的字在公告裡每百萬字出現不超過幾次才算罕見、
     #: 官網公告多久看一次有沒有變（秒）

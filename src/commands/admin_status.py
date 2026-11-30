@@ -470,8 +470,8 @@ def _askai_cog(bot):
 
 
 def image_read_status(bot) -> Status:
-    """只讀現況（開關、設定、讀圖核心手上的停用時間），不打網路、不動警報；讀字模型不在、出過錯、存放出錯的警報由讀圖那邊發，
-    面板會自動標色。開關關掉之後留著的警報，在重測或下一次 /askai 時解除。"""
+    """只讀現況（開關、設定、讀圖核心手上的停用時間與每分鐘檢查記下的讀字模型），不打網路、不動警報；讀字模型不在、出過錯、
+    自己載回失敗、存放出錯的警報由讀圖那邊發，面板會自動標色。開關關掉之後留著的警報，在重測或下一次 /askai 時解除。"""
     if switches.current().askai_image_read_mode == "off":
         return Status("ok", "開關 off：/askai 不讀文章裡的圖")
     if switches.current().askai_intel_search_mode != "on":
@@ -487,7 +487,26 @@ def image_read_status(bot) -> Status:
     if paused > 0:
         return Status("watch", f"讀字模型 {model} 出錯停用中，還有約 {max(1, round(paused / 60))} 分鐘；"
                                "這段時間由主模型讀（按重測可以提早恢復）")
-    return Status("ok", f"讀字模型 {model}；載入與否看重測")
+    watch = reader.ocr_watch() if reader is not None else None
+    if watch is None or watch.checked_at is None:
+        return Status("ok", f"讀字模型 {model}；每分鐘查一次在不在，這個行程還沒查過")
+    autoload = switches.current().ocr_autoload_mode == "on"
+    stopped = f"自己載回失敗（{watch.stopped}），自動載入停用中，修好後按重測" if autoload and watch.stopped else ""
+    if watch.state == "unknown":
+        return Status("watch", f"{_stamp(watch.checked_at)} 查不到後端載著哪些模型，不知道讀字模型 {model} 在不在"
+                               + (f"；{stopped}" if stopped else ""))
+    if watch.state == "absent":
+        since = watch.missing_since or watch.checked_at
+        head = (f"讀字模型 {model} 不在（{_stamp(since)} 起、約 {int(max(0, watch.checked_at - since) // 60)} 分鐘），"
+                "讀圖由主模型代讀；")
+        if stopped:
+            return Status("alert", head + stopped)
+        if not autoload:
+            return Status("watch", head + "自動載入關著（ocr_autoload_mode），要用請在後端載入")
+        return Status("watch", head + (f"自動載入：{watch.waiting}" if watch.waiting else "自動載入：守門過了就載"))
+    pin = {True: "、已釘選", False: "、沒釘選"}.get(watch.pinned, "")
+    text = f"讀字模型 {model} 在（行程 {watch.pid if watch.pid is not None else '?'}{pin}，{_stamp(watch.checked_at)} 查）"
+    return Status("watch", f"{text}；{stopped}") if stopped else Status("ok", text)
 
 
 async def image_read_retest(bot, key: str) -> RetestResult:

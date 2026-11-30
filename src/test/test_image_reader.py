@@ -25,6 +25,12 @@
   - 開了分段：主模型拿到讀字結果與縮圖；主模型失敗就回讀字模型的原文
   - 一個畫面大小的圖給讀字模型時放大、分格，每格的輸出長度照放大後的大小算；主模型自己看時不放大、整張給
   - 只有一塊的圖（放大後）寫不完時，分兩塊重讀也照原本的倍率
+  - 每分鐘的檢查（`watch_ocr`）：讀字模型不見了記下時刻、私訊群主一次，回來說一聲；查不到後端狀態不私訊不載；
+    開關 `ocr_autoload_mode` 關著時只看不載、不釘
+  - 自己載回的守門：不在滿幾分鐘、不在維護時段、後端最近沒壞過、主模型與向量模型都在，哪一條沒過都不載
+  - 載回成功：取消停用、一行通知（說有沒有釘住）；失敗只試一次、停到群主按重測，私訊帶原因，別顆跟著不見時寫明
+    可能清空了全部模型；等不到閘門、進閘門後守門沒過不算失敗，下一分鐘再試
+  - 開關開著時看到它在但沒釘就釘；同一個行程釘失敗不每分鐘再試，換了行程或按了重測才再試
   - 設定檔：讀字模型的載入參數只能放 ocr_model 那一顆、要明寫 merge_args false 與放哪張卡、不帶後端自己管的旗標、
     不寫模型名稱與存不存、不能同時換入；讀字模型放進 model_load_options 的錯誤指向新欄位
 
@@ -36,6 +42,7 @@ import math
 import os
 import sys
 import unittest
+from datetime import datetime
 from io import BytesIO
 from types import SimpleNamespace
 from unittest import mock
@@ -51,12 +58,16 @@ import llm.retrievers.images.reader as reader_module  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError  # noqa: E402
 from llm.preprocess.image_slices import SliceRules, decode, plan_slices  # noqa: E402
 from llm.retrievers.images.reader import ALERT_KIND, BROKEN, NO_TEXT, NOT_IMAGE, ImageReader  # noqa: E402
-from services.llm_service import TRUNCATED_NOTE  # noqa: E402
+from services.llm_service import TRUNCATED_NOTE, OcrLoadResult  # noqa: E402
 from sys_settings.llm_settings import AskAIImageReadSettings  # noqa: E402
+from sys_settings.time_settings import APP_TZ  # noqa: E402
 from utils.chinese_text import opencc_converter  # noqa: E402
 
 OCR_MODEL = "讀字模型"
 MAIN_MODEL = "主模型"
+EMBED_MODEL = "向量模型"
+#: 每分鐘的檢查給的「現在」：不在維護時段（測試不能跟著跑測試的時刻變）
+NOON = datetime(2026, 11, 30, 12, 0, tzinfo=APP_TZ)
 
 
 def picture(width: int, height: int, *, text_blocks: int = 0) -> bytes:
@@ -107,6 +118,31 @@ class FakeLLM:
         self.loaded_checks.append(model)
         return self.loaded
 
+    def resolve_embed_model(self):
+        return EMBED_MODEL
+
+    #: 每分鐘的檢查看到的後端：`snapshot` 是載著的模型（None＝查不到），`trouble` 是後端最近壞過的原因
+    snapshot = None
+    trouble = None
+    load_result = None
+    pin_error = None
+
+    async def loaded_models(self):
+        return self.snapshot
+
+    async def backend_trouble(self, window_seconds):
+        self.trouble_windows = getattr(self, "trouble_windows", []) + [window_seconds]
+        return self.trouble
+
+    async def pin_model(self, model):
+        self.pins = getattr(self, "pins", []) + [model]
+        if self.pin_error is not None:
+            raise self.pin_error
+
+    async def load_ocr_model(self, **kwargs):
+        self.loads = getattr(self, "loads", []) + [kwargs]
+        return self.load_result
+
     async def chat_raw(self, *, model, messages, **kwargs):
         nth = sum(1 for call in self.calls if call["model"] == model)
         self.calls.append(dict(kwargs, model=model, messages=messages))
@@ -126,10 +162,12 @@ class Alerts:
         self.emitted: list[tuple] = []
         self.resolved: list[tuple] = []
         self.informed: list[tuple] = []
+        self.texts: list[str] = []
         self.live: set[tuple] = set()
 
     def emit(self, kind, key, text, *, severity="error"):
         self.emitted.append((kind, key, severity))
+        self.texts.append(text)
         self.live.add((kind, key))
         return True
 
@@ -139,6 +177,7 @@ class Alerts:
 
     def inform(self, kind, key, text):
         self.informed.append((kind, key))
+        self.texts.append(text)
         self.live.discard((kind, key))
 
     def active(self):
@@ -162,9 +201,11 @@ class ReaderTestBase(unittest.IsolatedAsyncioTestCase):
         self.settings = AskAIImageReadSettings().model_copy(update={"screen_scale": 1.0})
         prompts[self.settings.organize_prompt_path] = "照版面分段：\n{ocr}"
         prompts[self.settings.self_read_prompt_path] = "把圖上的字寫出來"
+        self.modes = SimpleNamespace(ocr_autoload_mode="off")
         for patcher in (
             mock.patch.object(reader_module, "owner_alerts", self.alerts),
             mock.patch.object(reader_module.hot_files, "read_text", lambda path, label=None: prompts[path]),
+            mock.patch.object(reader_module.switches, "current", lambda: self.modes),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -620,6 +661,225 @@ class ProbeOcrTest(ReaderTestBase):
                 self.assertFalse(outcome.ok)
                 self.assertIs(outcome.untested, result.busy)            # 等不到閘門是沒測到；真的讀不了才是壞
                 self.assertTrue(reader.ocr_paused())
+
+
+def models(*names, pid=1, pinned=True):
+    """後端載著這幾顆（health 的樣子：名稱 → pid、pinned）。"""
+    return {name: {"pid": pid, "pinned": pinned, "type": "llm"} for name in names}
+
+
+class WatchOcrTest(ReaderTestBase):
+    """每分鐘的檢查：看得到讀字模型不見、開關開著時守門都過才自己載回。"""
+
+    def llm(self, snapshot=None, **kwargs) -> FakeLLM:
+        llm = FakeLLM(**kwargs)
+        llm.snapshot = snapshot
+        return llm
+
+    async def minutes(self, reader, n=1, *, now=NOON):
+        for _ in range(n):
+            await reader.watch_ocr(now=now)
+            self.clock.now += 60
+
+    async def test_missing_model_is_noticed_once_and_its_return_announced(self):
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=5))
+        reader = self.reader(llm)
+        await self.minutes(reader)
+        self.assertEqual((reader.ocr_watch().state, reader.ocr_watch().pid), ("present", 5))
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL)
+        with self.assertLogs(reader_module.logger, "WARNING") as logs:
+            await self.minutes(reader, 10)
+        self.assertEqual(self.alerts.emitted, [(ALERT_KIND, "ocr", "warning")], "不見的期間只私訊第一次")
+        self.assertIn("ocr_autoload_mode", self.alerts.texts[0], "開關關著：告訴群主可以打開讓 bot 自己載回")
+        watch = reader.ocr_watch()
+        self.assertEqual(watch.state, "absent")
+        self.assertIsNotNone(watch.missing_since)
+        self.assertTrue(any("不在了" in line and "5" in line for line in logs.output), "記下不見的時刻與上次的行程")
+        self.assertFalse(hasattr(llm, "loads"), "開關關著不載")
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=9)
+        with self.assertLogs(reader_module.logger, "WARNING") as logs:
+            await self.minutes(reader)
+        self.assertEqual(self.alerts.informed, [(ALERT_KIND, "ocr")], "回來了說一聲")
+        self.assertTrue(any("回來了" in line and "9" in line for line in logs.output))
+        self.assertEqual((reader.ocr_watch().state, reader.ocr_watch().pid, reader.ocr_watch().missing_since),
+                         ("present", 9, None))
+
+    async def test_a_replaced_process_is_logged(self):
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=5))
+        reader = self.reader(llm)
+        await self.minutes(reader)
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=6)
+        with self.assertLogs(reader_module.logger, "WARNING") as logs:
+            await self.minutes(reader)
+        self.assertTrue(any("行程換了" in line and "5" in line and "6" in line for line in logs.output))
+
+    async def test_unknown_backend_state_neither_alerts_nor_loads(self):
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(None)
+        reader = self.reader(llm)
+        await self.minutes(reader, 10)
+        self.assertEqual((self.alerts.emitted, reader.ocr_watch().state), ([], "unknown"))
+        self.assertFalse(hasattr(llm, "loads"))
+
+    async def test_not_configured_does_nothing(self):
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL), ocr_model=None)
+        reader = self.reader(llm)
+        await self.minutes(reader, 10)
+        self.assertEqual((self.alerts.emitted, reader.ocr_watch().checked_at), ([], None))
+        self.assertFalse(hasattr(llm, "loads"))
+
+    async def test_switched_off_it_never_loads_or_pins(self):
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pinned=False))
+        reader = self.reader(llm)
+        await self.minutes(reader)
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL)
+        await self.minutes(reader, 60)
+        self.assertFalse(hasattr(llm, "pins") or hasattr(llm, "loads"))
+
+    async def test_waits_until_it_has_been_missing_long_enough(self):
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL))
+        llm.load_result = OcrLoadResult("loaded", OCR_MODEL, seconds=2.0, pid=7, pinned=True)
+        reader = self.reader(llm)
+        await self.minutes(reader, 5)                               # 第 0～4 分鐘：還不滿 5 分鐘
+        self.assertFalse(hasattr(llm, "loads"))
+        self.assertIn("滿 5 分鐘", reader.ocr_watch().waiting)
+        self.assertIn("bot 會自己載回", self.alerts.texts[0], "開關開著：私訊說 bot 會自己載回")
+        await self.minutes(reader)                                  # 第 5 分鐘
+        [load] = llm.loads
+        self.assertEqual(load["require"], [MAIN_MODEL, EMBED_MODEL])
+        s = self.settings
+        self.assertEqual((load["gate_seconds"], load["load_timeout"], load["verify_timeout"]),
+                         (s.ocr_autoload_gate_seconds, s.ocr_autoload_load_timeout_seconds, s.probe_timeout_seconds))
+        image_part, text_part = load["verify_messages"][0]["content"]
+        self.assertTrue(image_part["image_url"]["url"].startswith("data:image/jpeg;base64,"), "載回後讀一張小圖確認")
+        self.assertEqual(text_part["text"], s.ocr_prompt)
+
+    async def test_loaded_back_lifts_the_pause_and_tells_the_owner(self):
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL), reply=lambda model, nth: LlmAPIError("HTTP 500", status=500)
+                       if model == OCR_MODEL else "字")
+        llm.load_result = OcrLoadResult("loaded", OCR_MODEL, seconds=2.0, pid=7, pinned=True)
+        reader = self.reader(llm)
+        await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertTrue(reader.ocr_paused())
+        await self.minutes(reader, 6)
+        self.assertEqual(len(llm.loads), 1)
+        self.assertFalse(reader.ocr_paused(), "載回來的是新行程：取消出錯後的停用")
+        self.assertIn((ALERT_KIND, "ocr"), self.alerts.informed)
+        self.assertIn("已釘選", self.alerts.texts[-1])
+        watch = reader.ocr_watch()
+        self.assertEqual((watch.state, watch.pid, watch.pinned, watch.stopped), ("present", 7, True, ""))
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=7)
+        informed = len(self.alerts.informed)
+        await self.minutes(reader, 3)
+        self.assertEqual(len(self.alerts.informed), informed, "載回之後不再說一次載回來了")
+        self.assertEqual(len(llm.loads), 1)
+
+    async def test_pin_failure_after_loading_is_told(self):
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL))
+        llm.load_result = OcrLoadResult("loaded", OCR_MODEL, "釘選失敗：HTTP 400", seconds=2.0, pid=7, pinned=False)
+        reader = self.reader(llm)
+        await self.minutes(reader, 6)
+        self.assertIn("沒釘住", self.alerts.texts[-1])
+        self.assertEqual(reader.ocr_watch().stopped, "", "釘不住不算載入失敗")
+
+    async def test_failure_stops_until_the_owner_retests_and_says_the_backend_may_be_wiped(self):
+        from services.llm_service import ProbeResult
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL), loaded=False, probe=ProbeResult(True, OCR_MODEL, 1.0))
+        llm.load_result = OcrLoadResult("failed", OCR_MODEL, "載入失敗：llama-server failed to start", seconds=3.0,
+                                        vanished=(EMBED_MODEL, MAIN_MODEL))
+        reader = self.reader(llm)
+        with self.assertLogs(reader_module.logger, "ERROR"):
+            await self.minutes(reader, 6)
+        self.assertEqual(len(llm.loads), 1)
+        self.assertEqual(self.alerts.emitted[-1], (ALERT_KIND, "ocr", "error"), "失敗要人處理：紅燈、私訊")
+        self.assertIn("llama-server failed to start", self.alerts.texts[-1])
+        self.assertIn("可能清空了全部模型", self.alerts.texts[-1])
+        self.assertIn("llama-server", reader.ocr_watch().stopped)
+        await self.minutes(reader, 120)
+        self.assertEqual(len(llm.loads), 1, "失敗一次就停：不重試")
+        result = await reader.probe_ocr()                           # 群主按重測
+        self.assertFalse(result.ok)
+        self.assertIn("已解除自動載入的停用", result.text)
+        self.assertEqual(reader.ocr_watch().stopped, "")
+        await self.minutes(reader)
+        self.assertEqual(len(llm.loads), 2, "按了重測，下一分鐘照常再試")
+
+    async def test_failure_without_other_models_gone_does_not_claim_a_wipe(self):
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL))
+        llm.load_result = OcrLoadResult("failed", OCR_MODEL, "載入了，但讀不了一張小圖：HTTP 500", seconds=3.0)
+        reader = self.reader(llm)
+        with self.assertLogs(reader_module.logger, "ERROR"):
+            await self.minutes(reader, 6)
+        self.assertNotIn("清空", self.alerts.texts[-1])
+        self.assertIn("讀不了一張小圖", self.alerts.texts[-1])
+
+    async def test_busy_or_blocked_is_tried_again_next_minute(self):
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL))
+        reader = self.reader(llm)
+        for outcome in ("busy", "blocked"):
+            llm.load_result = OcrLoadResult(outcome, OCR_MODEL, "顯示卡被別的工作佔著")
+            await self.minutes(reader, 6 if outcome == "busy" else 1)
+            self.assertEqual(reader.ocr_watch().stopped, "", f"{outcome} 不算失敗")
+            self.assertEqual(reader.ocr_watch().waiting, "顯示卡被別的工作佔著")
+        self.assertEqual(len(llm.loads), 2)
+        self.assertEqual([e[2] for e in self.alerts.emitted], ["warning"], "沒載成也沒失敗：不另外私訊")
+
+    async def test_each_gate_holds_it_back(self):
+        self.modes.ocr_autoload_mode = "on"
+        cases = (
+            ("維護時段", {"now": datetime(2026, 11, 30, 5, 0, tzinfo=APP_TZ)}),
+            ("後端最近壞過", {"trouble": "3 分鐘前有請求回報後端壞了"}),
+            (MAIN_MODEL, {"snapshot": models(EMBED_MODEL)}),
+            (EMBED_MODEL, {"snapshot": models(MAIN_MODEL)}),
+        )
+        for word, case in cases:
+            with self.subTest(word=word):
+                llm = self.llm(case.get("snapshot", models(MAIN_MODEL, EMBED_MODEL)))
+                llm.trouble = case.get("trouble")
+                llm.load_result = OcrLoadResult("loaded", OCR_MODEL, pid=1, pinned=True)
+                reader = self.reader(llm)
+                await self.minutes(reader, 60, now=case.get("now", NOON))
+                self.assertFalse(hasattr(llm, "loads"), word)
+                self.assertIn(word, reader.ocr_watch().waiting)
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL))
+        llm.load_result = OcrLoadResult("loaded", OCR_MODEL, pid=1, pinned=True)
+        reader = self.reader(llm)
+        await self.minutes(reader, 6)
+        self.assertEqual(llm.trouble_windows[-1], self.settings.ocr_autoload_quiet_seconds)
+        self.assertEqual(len(llm.loads), 1, "守門都過才載")
+
+    async def test_present_but_unpinned_is_pinned_once_per_process(self):
+        from services.llm_service import ProbeResult
+        self.modes.ocr_autoload_mode = "on"
+        llm = self.llm(models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=7, pinned=False), probe=ProbeResult(True, OCR_MODEL, 1.0))
+        reader = self.reader(llm)
+        await self.minutes(reader)
+        self.assertEqual(llm.pins, [OCR_MODEL])
+        self.assertTrue(reader.ocr_watch().pinned)
+        llm.pin_error = LlmAPIError("HTTP 400", status=400)
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=8, pinned=False)
+        with self.assertLogs(reader_module.logger, "WARNING"):
+            await self.minutes(reader, 3)
+        self.assertEqual(llm.pins, [OCR_MODEL] * 2, "同一個行程釘失敗不每分鐘再試")
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=9, pinned=False)
+        with self.assertLogs(reader_module.logger, "WARNING"):
+            await self.minutes(reader)
+        self.assertEqual(len(llm.pins), 3, "換了行程再試")
+        await reader.probe_ocr()
+        with self.assertLogs(reader_module.logger, "WARNING"):
+            await self.minutes(reader)
+        self.assertEqual(len(llm.pins), 4, "按了重測再試")
+        llm.pin_error = None
+        llm.snapshot = models(MAIN_MODEL, EMBED_MODEL, OCR_MODEL, pid=9, pinned=True)
+        await self.minutes(reader, 3)
+        self.assertEqual(len(llm.pins), 4, "釘著的不再釘")
 
 
 class OrganizeTest(ReaderTestBase):

@@ -15,6 +15,7 @@
 - Lemonade 的重測：清自癒紀錄、向量與聊天模型各真的算一次，各自照結果解除自己的警報；按的那一把照它那顆的結果回報；
   向量模型好了才回填向量、聊天模型好了才叫醒 Telegram 補判
 - 自癒放棄中的模型行程換了（群主重啟 Lemonade）：自動重新偵測；好了一行通知、舊警報標已恢復；還是壞就重發一則警報
+- 讀字模型每分鐘看一次（交給 /askai 的讀圖核心）：只在讀圖開關開著、/askai 的元件在時；cog 卸下時那個迴圈也停
 - `LLMService.probe` 真的算一次：拿著閘門、不重試；碰到後端壞掉的 5xx（叫過重開）再探一次；失敗回報原因（帶後端講的那句話）
 - `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
   不往外丟；等不到閘門也回報；用完就丟的連線池會關掉
@@ -605,6 +606,33 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.ok)
         self.assertIn("rr失敗", result.text)
         self.assertEqual([a.key for a in owner_alerts.active()], ["rr"])
+
+    async def test_ocr_is_checked_every_minute_only_while_image_reading_is_on(self):
+        watched = []
+        reader = SimpleNamespace(watch_ocr=mock.AsyncMock(side_effect=lambda: watched.append(1)))
+        cog = SimpleNamespace(image_reader=lambda: reader)
+        for mode, has_cog, expected in (("on", True, 1), ("off", True, 0), ("on", False, 0)):
+            with self.subTest(mode=mode, has_cog=has_cog):
+                watched.clear()
+                self.bot.get_cog = lambda name, has_cog=has_cog: cog if has_cog and name == "LLMCommands" else None
+                with mock.patch.object(oac.switches, "current", return_value=SimpleNamespace(askai_image_read_mode=mode)):
+                    await self.cog.check_ocr()
+                self.assertEqual(len(watched), expected)
+
+    async def test_the_ocr_check_loop_runs_while_the_cog_is_loaded(self):
+        task = self.cog._ocr_watch
+        self.assertIsNotNone(task)
+        self.assertFalse(task.done())
+        with mock.patch.object(oac, "periodic") as periodic:
+            await self.cog.cog_unload()
+            await asyncio.sleep(0)
+            self.assertTrue(task.cancelled() or task.done(), "卸下時迴圈要停")
+            await self.cog.cog_load()
+            await asyncio.sleep(0)
+        names = [call.kwargs.get("name") for call in periodic.call_args_list]
+        self.assertIn("讀字模型檢查", names)
+        self.assertEqual(next(call.args[0] for call in periodic.call_args_list if call.kwargs.get("name") == "讀字模型檢查"),
+                         oac._OCR_CHECK_SECONDS)
 
     async def test_this_process_heals_only_while_the_cog_is_loaded(self):
         self.assertTrue(oac.lemonade_admin._HEAL_ENABLED)

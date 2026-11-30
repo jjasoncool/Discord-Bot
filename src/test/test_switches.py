@@ -95,6 +95,7 @@ class SwitchesTests(unittest.TestCase):
         self.assertEqual(switches.Switches().telegram_filter_mode, "off")
         self.assertEqual(switches.Switches().ambient_search_mode, "off")
         self.assertEqual(switches.Switches().knowledge_local_draft_mode, "off")
+        self.assertEqual(switches.Switches().ocr_autoload_mode, "off", "讀字模型自己載回：開之前要先在線上試過")
 
     def test_local_drafts_switch_on_and_a_bad_value_falls_back_to_off(self):
         self.write({"knowledge_local_draft_mode": "on"})

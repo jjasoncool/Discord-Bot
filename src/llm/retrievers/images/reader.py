@@ -1,8 +1,10 @@
 """把一張圖變成文字：有讀字模型就讓它讀原尺寸的圖塊；沒有就由主模型自己看圖。
 
 架構定位：服務層（`llm.retrievers.images`），依賴 `LLMService`、`llm.preprocess.image_slices`／`vision_image`、
-  `utils.owner_alerts`／`hot_files`／`chinese_text`；不 import discord、不碰資料庫。
-  上層：一篇文章的圖（`document_images`）。下層：`LLMService.chat_raw`（它自己排顯示卡閘門）。
+  `utils.owner_alerts`／`hot_files`／`chinese_text`、`sys_settings`（開關 `ocr_autoload_mode`、維護時段）；不 import discord、
+  不碰資料庫。
+  上層：一篇文章的圖（`document_images`）；介面層每分鐘的檢查（`commands.owner_alert_commands` 叫 `watch_ocr`）與狀態面板
+  （`ocr_watch`）。下層：`LLMService.chat_raw`（它自己排顯示卡閘門）、`loaded_models`／`load_ocr_model`／`pin_model`。
 
 介面：
 - `ImageReader(llm, settings)`。
@@ -11,7 +13,9 @@
   `resume_ocr()`：取消出錯後的停用。`ocr_paused()`／`ocr_paused_seconds()`：讀字模型是不是剛出錯、停用中、還剩幾秒
   （同一題讀到一半停用時，上層照沒有讀字模型處理）。
 - `await reader.probe_ocr()` → `RetestResult`：群主按重測時真的讓讀字模型讀一張很小的圖（查不到狀態、等不到閘門是
-  `untested`）。
+  `untested`）；順便清掉自動載入的停用。
+- `await reader.watch_ocr(now=)`：每分鐘一次：記下讀字模型在不在、行程、不見與回來的時刻，不見了私訊群主；開關
+  `ocr_autoload_mode` 開著時守門都過就把它載回、在但沒釘選就釘選。`ocr_watch()` → `OcrWatch`：最近一次看到的樣子（面板用）。
 - `await reader.read(data, ocr_model=, trace=)` → `ImageReading`（文字、用什麼讀的、狀態、細節）。狀態 `unreadable`
   （`NOT_IMAGE` 不是圖、`BROKEN` 圖檔不完整）是下載到的東西有問題，呼叫端當成這次沒抓到，不要存成讀過。
   這張圖本身讓模型讀不了（讀字模型回 4xx、寫到長度上限卻一個字都沒有、讀字模型出錯而這張的時間也到了）丟
@@ -22,8 +26,9 @@
 
 規則：
 - 呼叫端不要拿著顯示卡閘門叫這裡：每次叫模型由 `chat_raw` 自己排隊，拿著再叫會卡死。
-- 讀字模型只查「是不是已經載入」，不叫後端去載入它；請求出錯也不讓後端重開它（`self_heal=False`）。後端說不出
-  它有沒有載入（查不到狀態）也當成不在：讀字請求送到沒載入的模型，Lemonade 會自己去載入它。
+- 讀圖時讀字模型只查「是不是已經載入」，不叫後端去載入它（載入要等好幾秒、拿著閘門，不放在回答的路上）；請求出錯
+  也不讓後端重開它（`self_heal=False`）。後端說不出它有沒有載入（查不到狀態）也當成不在：讀字請求送到沒載入的模型，
+  Lemonade 會自己去載入它。不在的時候由每分鐘的檢查（`watch_ocr`）處理。
 - 讀字模型不在時只在第一次發現時私訊群主（之後只是面板上的黃燈），載回來時再說一聲。「通知過了」看警報還在不在：
   警報被解除（開關關掉、重測）之後再發現不在，重新登記、私訊一次。
 - 讀字模型出錯（5xx、等回應逾時、行程卡死）就停用一段時間（`ocr_retry_seconds`），這段時間都由主模型讀，不重試；
@@ -41,8 +46,14 @@
 - 讀字模型讀完就回，預設不再請主模型對照縮圖分段（設定 `organize`）：讀字模型只照位置吐字、不分區塊，分段能補上
   「這一塊是誰的」；但那一步要再佔一次主模型，整張圖花的時間就和主模型自己讀差不多，同一批問題答對的題數幾乎沒有多。
   拿這段字去回答的模型本來就會讀它，圖上有寫出各區塊的順序時它自己對得起來。
-- 不讓 bot 自己載入讀字模型：這版後端載入失敗會把所有模型都卸掉，由群主在後端的介面載入比較安全。自癒的重開
-  （先卸載再載入）也是載入，所以讀字模型的請求不自癒：壞了就停用、改由主模型讀、通知群主。
+- bot 自己載回讀字模型只在每分鐘的檢查裡、開關 `ocr_autoload_mode` 開著、守門都過時做：這版後端載入失敗會把所有模型
+  都卸掉，所以要不在滿 `ocr_autoload_after_seconds`（剛好在重開、群主在換時不插手；從這個行程第一次看到不在算起）、
+  後端 `ocr_autoload_quiet_seconds` 內沒壞過（顯示卡裝置剛掉時載入最容易失敗）、主模型與向量模型都在（剛被清空過先別動）、
+  不在維護時段。失敗一次就停到群主按重測並私訊群主（health 顯示別顆也跟著不見就寫明可能清空了全部模型），不重試。
+  自癒的重開（先卸載再載入）也是載入，所以讀字模型的請求照舊不自癒：壞了就停用、改由主模型讀、通知群主。
+- 釘選只擋「格子滿了被擠掉」，擋不住行程死掉（行程死掉後 health 不列它、沒人叫就一直不在），所以還是每分鐘看。釘選跟著行程，
+  開關開著時看到它在但沒釘（行程換過）也釘；同一個行程釘失敗不每分鐘再試。
+- 每分鐘的檢查查不到後端狀態時只記下來、不私訊、不載：整台連不上由狀態面板「模型後端」那一項管。
 - 讀字模型一塊寫到長度上限、而這張圖只有一塊：改分成上下兩塊（倍率不變）重讀一次。它的上下文不長，影像本身就佔掉大半。
 - 重測用一張很小的白圖真的請讀字模型讀一次（拿閘門、等有上限、不重試、不自癒，`LLMService.probe_as_is`）：只看
   health 列著它不夠，後端裝置掉了時 health 照樣列著；不能用 `LLMService.probe`，它會照一般路徑叫後端重開那顆模型。
@@ -69,6 +80,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import partial
 from io import BytesIO
 from typing import Any, Callable, Optional
@@ -80,8 +92,10 @@ from llm.preprocess.image_slices import (
     Slice, SlicePlan, SliceRules, decode, plan_halves, plan_slices, render,
 )
 from llm.preprocess.vision_image import DOWNLOAD_FORMATS, fit_for_vision
-from services.llm_service import TRUNCATED_NOTE, LLMService
+from services.llm_service import TRUNCATED_NOTE, LLMService, find_loaded
+from sys_settings import switches
 from sys_settings.llm_settings import AskAIImageReadSettings
+from sys_settings.time_settings import APP_TZ, MAINTENANCE_END, MAINTENANCE_START, in_maintenance
 from utils import hot_files, owner_alerts
 from utils.owner_alerts import RetestResult
 from utils.chinese_text import traditional_glyphs
@@ -129,6 +143,27 @@ def read_method(engine: str, model: str) -> str:
     return f"{engine}:{model}:v{READ_VERSION}"
 
 
+@dataclass(frozen=True)
+class OcrWatch:
+    """每分鐘的檢查最近一次看到的讀字模型（狀態面板只讀這份、不打網路）。時刻都是 `time.time()`。"""
+    #: 上次查的時刻；None＝還沒查過
+    checked_at: Optional[float] = None
+    #: `present` 在、`absent` 不在、`unknown` 查不到後端狀態
+    state: str = ""
+    pid: Optional[int] = None
+    pinned: Optional[bool] = None
+    #: 不在的話從什麼時候起（這個行程第一次看到不在）
+    missing_since: Optional[float] = None
+    #: 自動載入在等什麼（守門沒過的那一條、上次等不到閘門）
+    waiting: str = ""
+    #: 自動載入失敗、停到群主按重測：失敗的原因
+    stopped: str = ""
+
+
+#: 還沒有哪個行程釘失敗過
+_NO_PID = object()
+
+
 class ImageReadError(Exception):
     """這張圖本身讓模型讀不了（不是模型壞了）：呼叫端記成這張的暫時失敗、其他張照讀。"""
 
@@ -151,6 +186,11 @@ class ImageReader:
         self._ocr_down_until = 0.0
         #: 上次問的時候讀字模型不在（沒載入、查不到）：只在變成不在的那一次私訊群主，載回來時再說一聲
         self._ocr_absent = False
+        #: 每分鐘的檢查看到的樣子（`ocr_watch` 給面板）；不在的起點另記一份 `self._clock()` 的，算不在多久用
+        self._watch = OcrWatch()
+        self._missing_since: Optional[float] = None
+        #: 釘選失敗過的那個行程：同一個行程不每分鐘再試
+        self._pin_failed_pid: object = _NO_PID
 
     # ---------- 讀字模型能不能用 ----------
 
@@ -167,16 +207,29 @@ class ImageReader:
         if loaded is True:
             self._note_present(model)
             return True
+        self._note_absent(model, "沒有載入" if loaded is False else "查不到有沒有載入（後端的狀態查詢沒有回應）")
+        return False
+
+    def _note_absent(self, model: str, why: str) -> None:
+        """讀字模型不在：第一次發現時私訊群主（之後只留著警報、面板黃燈）。"""
         # 「已經通知過」跟著警報本身走：警報被解除了（開關關掉、重測），再發現不在就重新登記、私訊一次，
         # 不然面板一直是綠燈，讀圖卻都由主模型代讀
         noticed = self._ocr_absent and _alert_active("ocr")
         self._ocr_absent = True
         if not noticed:
-            why = "沒有載入" if loaded is False else "查不到有沒有載入（後端的狀態查詢沒有回應）"
             owner_alerts.emit(ALERT_KIND, "ocr", f"讀字模型 {model} {why}，讀圖改由主模型自己看（比較慢、小字比較容易錯）。"
-                              "要用它的話請在後端的介面把它載入，載回來會再通知。", severity="warning")
+                              + self._absent_next_step(), severity="warning")
             logger.warning("讀字模型 %s %s，讀圖改由主模型自己看", model, why)
-        return False
+
+    def _absent_next_step(self) -> str:
+        """讀字模型不在時，私訊裡接下來會怎樣的那一句（看自動載入開不開、停了沒）。"""
+        s = self.settings
+        if switches.current().ocr_autoload_mode != "on":
+            return "要用它的話請在後端的介面把它載入（或打開開關 ocr_autoload_mode 讓 bot 自己載回），載回來會再通知。"
+        if self._watch.stopped:
+            return f"上次自己載回失敗（{self._watch.stopped}），自動載入停用中：請在後端載入，或修好後按「重新偵測」。"
+        return (f"不在滿 {int(s.ocr_autoload_after_seconds // 60)} 分鐘、後端 {int(s.ocr_autoload_quiet_seconds // 60)} 分鐘內"
+                "沒壞過、主模型與向量模型都在、不在維護時段時，bot 會自己載回；載回來會再通知。")
 
     def _note_present(self, model: str) -> None:
         """讀字模型載入著：之前發現它不在、警報還在，就說一聲載回來了（順便解除）；沒在停用就解除警報。"""
@@ -206,15 +259,20 @@ class ImageReader:
         model = self._llm.resolve_ocr_model()
         if not model:
             return RetestResult(False, "沒有設定讀字模型（llm_runtime_config.json 的 ocr_model）")
+        # 群主按了重測（多半修好了）：自動載入的停用與釘選失敗的紀錄都清掉，下一分鐘的檢查照常再試
+        stopped = self._watch.stopped
+        self._watch = replace(self._watch, stopped="")
+        self._pin_failed_pid = _NO_PID
         loaded = await self._llm.model_loaded(model)
         if loaded is None:
             return RetestResult(False, f"查不到 {model} 有沒有載入（後端的狀態查詢沒有回應），這次沒測成", untested=True)
         if loaded is False:
-            return RetestResult(False, f"讀字模型 {model} 沒有載入：請在後端的介面載入（bot 不會自己載入它）")
-        tiny = await asyncio.to_thread(_tiny_jpeg)
-        content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(tiny).decode("ascii")}},
-                   {"type": "text", "text": self.settings.ocr_prompt}]
-        result = await self._llm.probe_as_is(model, messages=[{"role": "user", "content": content}],
+            if switches.current().ocr_autoload_mode == "on":
+                return RetestResult(False, f"讀字模型 {model} 沒有載入；" + ("已解除自動載入的停用，" if stopped else "")
+                                    + "每分鐘的檢查守門過了就會自己載回")
+            return RetestResult(False, f"讀字模型 {model} 沒有載入：請在後端的介面載入，或打開開關 ocr_autoload_mode "
+                                       "讓 bot 自己載回")
+        result = await self._llm.probe_as_is(model, messages=await self._tiny_probe_messages(),
                                              timeout=self.settings.probe_timeout_seconds)
         if result.busy:
             return RetestResult(False, result.detail, untested=True)
@@ -223,6 +281,142 @@ class ImageReader:
         self.resume_ocr()
         self._note_present(model)
         return RetestResult(True, f"讀字模型 {model} 讀了一張小圖（{result.seconds:.1f} 秒）")
+
+    async def _tiny_probe_messages(self) -> list[dict[str, Any]]:
+        """讓讀字模型讀一張很小的白圖的請求（重測、自己載回後確認都用）。"""
+        tiny = await asyncio.to_thread(_tiny_jpeg)
+        content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(tiny).decode("ascii")}},
+                   {"type": "text", "text": self.settings.ocr_prompt}]
+        return [{"role": "user", "content": content}]
+
+    # ---------- 每分鐘的檢查 ----------
+
+    def ocr_watch(self) -> OcrWatch:
+        """每分鐘的檢查最近一次看到的讀字模型（狀態面板讀；不打網路）。"""
+        return self._watch
+
+    async def watch_ocr(self, *, now: Optional[datetime] = None) -> None:
+        """每分鐘一次（介面層的定期工作，/askai 的讀圖開關開著才叫）：查一次後端載著哪些模型，記下讀字模型在不在、行程、
+        不見與回來的時刻；不見了私訊群主（只在第一次）。開關 `ocr_autoload_mode` 開著時：不在而守門都過就載回，
+        在但沒釘選就釘選。查不到後端狀態只記下、不私訊不載。"""
+        model = self._llm.resolve_ocr_model()
+        if not model:
+            self._watch, self._missing_since = OcrWatch(stopped=self._watch.stopped), None
+            return
+        snapshot = await self._llm.loaded_models()
+        checked = time.time()
+        if snapshot is None:
+            self._watch = replace(self._watch, checked_at=checked, state="unknown")
+            return
+        autoload = switches.current().ocr_autoload_mode == "on"
+        entry = find_loaded(snapshot, model)
+        if entry is not None:
+            await self._seen_present(model, entry, checked, autoload=autoload)
+            return
+        self._seen_absent(model, checked)
+        if not autoload or self._watch.stopped:
+            self._watch = replace(self._watch, waiting="")
+            return
+        blocked = await self._autoload_blocked(snapshot, now or datetime.now(APP_TZ))
+        if blocked:
+            if blocked != self._watch.waiting:
+                logger.info("讀字模型 %s 不在，先不自己載回：%s", model, blocked)
+            self._watch = replace(self._watch, waiting=blocked)
+            return
+        await self._autoload(model)
+
+    async def _seen_present(self, model: str, entry: dict[str, Any], checked: float, *, autoload: bool) -> None:
+        pid = entry.get("pid") if isinstance(entry.get("pid"), int) else None
+        pinned = entry.get("pinned") if isinstance(entry.get("pinned"), bool) else None
+        before = self._watch
+        if self._missing_since is not None:
+            logger.warning("讀字模型 %s 回來了：不在了約 %d 分鐘（行程 %s→%s）", model,
+                           int((self._clock() - self._missing_since) // 60), before.pid, pid)
+        elif before.pid is not None and pid is not None and pid != before.pid:
+            logger.warning("讀字模型 %s 的行程換了（%s→%s）", model, before.pid, pid)
+        self._missing_since = None
+        self._watch = replace(before, checked_at=checked, state="present", pid=pid, pinned=pinned, missing_since=None,
+                              waiting="")
+        self._note_present(model)
+        if autoload and pinned is False and pid != self._pin_failed_pid:
+            await self._pin(model, pid)
+
+    async def _pin(self, model: str, pid: Optional[int]) -> None:
+        """釘住讀字模型（行程換過、或別人載回來的沒有釘）；同一個行程失敗過就不再試。"""
+        try:
+            await self._llm.pin_model(model)
+        except _MODEL_ERRORS as exc:
+            self._pin_failed_pid = pid
+            logger.warning("讀字模型 %s 釘選失敗（行程 %s）：%s；同一個行程不再試", model, pid, backend_message(exc) or exc)
+            return
+        self._watch = replace(self._watch, pinned=True)
+        logger.info("讀字模型 %s 已釘選（行程 %s）：格子滿了也不會被擠掉", model, pid)
+
+    def _seen_absent(self, model: str, checked: float) -> None:
+        before = self._watch
+        missing_since = before.missing_since
+        if self._missing_since is None:
+            self._missing_since, missing_since = self._clock(), checked
+            logger.warning("讀字模型 %s 不在了（上次看到的行程 %s）", model, before.pid)
+        self._watch = replace(before, checked_at=checked, state="absent", pinned=None, missing_since=missing_since)
+        self._note_absent(model, "沒有載入")
+
+    def _required_models(self) -> list[str]:
+        """讀字模型自己載回前要在的模型：主模型、向量模型（它們不在代表後端剛被清空過，或正在換模型）。"""
+        return [name for name in (self._llm.resolve_request_model(), self._llm.resolve_embed_model()) if name]
+
+    async def _autoload_blocked(self, snapshot: dict[str, dict[str, Any]], now: datetime) -> Optional[str]:
+        """守門：哪一條沒過就回那一條的說明，都過了回 None。"""
+        s = self.settings
+        if in_maintenance(now):
+            return f"維護時段（{MAINTENANCE_START:%H:%M}～{MAINTENANCE_END:%H:%M}）不載"
+        missing = self._clock() - (self._missing_since if self._missing_since is not None else self._clock())
+        if missing < s.ocr_autoload_after_seconds:
+            return (f"不在才 {int(missing // 60)} 分鐘，滿 {int(s.ocr_autoload_after_seconds // 60)} 分鐘才載"
+                    "（可能剛好在重開或有人在換）")
+        trouble = await self._llm.backend_trouble(s.ocr_autoload_quiet_seconds)
+        if trouble:
+            return f"後端最近壞過（{trouble}），{int(s.ocr_autoload_quiet_seconds // 60)} 分鐘內沒再壞才載"
+        missing_models = [name for name in self._required_models() if find_loaded(snapshot, name) is None]
+        if missing_models:
+            return f"{'、'.join(missing_models)} 不在（後端可能剛被清空過），等它們回來再載"
+        return None
+
+    async def _autoload(self, model: str) -> None:
+        """請 `LLMService.load_ocr_model` 載回來。成功：取消停用、一行通知（順便解除警報）；失敗：停到群主按重測、私訊群主；
+        等不到閘門、進閘門後守門沒過：記下來，下一分鐘再看。"""
+        s = self.settings
+        logger.warning("讀字模型 %s 不在約 %d 分鐘，自己載回", model,
+                       int((self._clock() - (self._missing_since or self._clock())) // 60))
+        result = await self._llm.load_ocr_model(
+            verify_messages=await self._tiny_probe_messages(), require=self._required_models(),
+            gate_seconds=s.ocr_autoload_gate_seconds, load_timeout=s.ocr_autoload_load_timeout_seconds,
+            verify_timeout=s.probe_timeout_seconds)
+        if result.outcome == "loaded":
+            gone = int((self._clock() - (self._missing_since or self._clock())) // 60)
+            self._missing_since = None
+            self._watch = replace(self._watch, state="present", pid=result.pid, pinned=result.pinned,
+                                  missing_since=None, waiting="")
+            self._ocr_absent = False
+            self.resume_ocr()
+            pin_note = "已釘選" if result.pinned else f"沒釘住（{result.detail}）"
+            logger.warning("讀字模型 %s 自己載回了：%.1f 秒、讀了一張小圖、%s（行程 %s）", model, result.seconds, pin_note,
+                           result.pid)
+            owner_alerts.inform(ALERT_KIND, "ocr", f"讀字模型 {model} 不見了約 {gone} 分鐘，bot 已自己載回"
+                                                   f"（{result.seconds:.1f} 秒、讀了一張小圖、{pin_note}），讀圖改回由它讀。")
+            return
+        if result.outcome == "failed":
+            self._watch = replace(self._watch, stopped=result.detail, waiting="")
+            wiped = (f"載入失敗後 {'、'.join(result.vanished)} 也不見了：Lemonade 可能清空了全部模型。"
+                     "主模型與向量模型會被下一個請求叫回來，其他的請你看一下。") if result.vanished else ""
+            logger.error("讀字模型 %s 自己載回失敗（%s）%s；自動載入停到群主按重測", model, result.detail,
+                         f"，跟著不見的：{list(result.vanished)}" if result.vanished else "")
+            owner_alerts.emit(ALERT_KIND, "ocr", f"讀字模型 {model} 不見了，bot 試著自己載回但失敗（{result.detail}）。"
+                                                 f"{wiped}自動載入先停用、不再試；請看 Lemonade 的 log，修好後按「重新偵測」。")
+            return
+        # present：別人剛載回來（下一分鐘會看到）；busy、blocked：下一分鐘再看
+        logger.info("讀字模型 %s 這次沒載（%s：%s）", model, result.outcome, result.detail)
+        self._watch = replace(self._watch, waiting="" if result.outcome == "present" else result.detail)
 
     def _ocr_failed(self, model: str, exc: BaseException) -> None:
         wait = self.settings.ocr_retry_seconds

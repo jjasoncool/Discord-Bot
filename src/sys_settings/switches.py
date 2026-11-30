@@ -91,6 +91,10 @@ class Switches(BaseModel):
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖
     askai_image_read_mode: Literal["off", "on"] = "off"
+    #: 讀字模型不見了 bot 自己載回（`llm.retrievers.images.reader.ImageReader.watch_ocr` 每分鐘看一次）：off＝只私訊群主、
+    #: 面板亮黃燈；on＝不在滿幾分鐘、後端最近沒壞過、主模型與向量模型都在、不在維護時段時照 llm_runtime_config.json 的
+    #: `ocr_load_options` 載回、讀一張小圖確認、釘選（在但沒釘選的也釘），失敗一次就停到群主按重測。要 askai_image_read_mode 也開著
+    ocr_autoload_mode: Literal["off", "on"] = "off"
     #: 聊天向量庫補寫（llm.storage.chat_index_backfill）：raw 備份有、聊天向量庫沒有的訊息（多半是停機前還在記憶體裡、
     #: 沒來得及寫的）定期補寫。off＝不查；dry_run＝查、記 log（幾則、會排幾則），不寫；on＝排進聊天記憶的寫入佇列。
     #: 預設 dry_run：只讀不寫，跟 off 一樣安全，又能先從 log 看到要補多少再決定切到 on

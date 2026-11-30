@@ -20,6 +20,7 @@
   （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
   沒有檔＝黃（主機上的排程可能還沒裝）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
+- 讀圖（讀字模型）那一列照每分鐘的檢查記下的樣子標燈（不打網路）：在＝綠（帶行程、有沒有釘選）、不在＝黃（從幾點起、自動載入關著或在等什麼）、查不到後端狀態＝黃、自己載回失敗停用中＝紅（人工載回來了但還停著＝黃）
 - 只有群主能按；私訊裡也能用
 - 補跑 04:00 維護要先確認；確認後背景跑 `daily_maintenance.run_once`、面板最上面寫一行、做完一行通知；已經有一輪在跑就只講這件事
 
@@ -47,6 +48,7 @@ if SRC_DIR not in sys.path:
 import discord
 
 from commands import admin_status
+from llm.retrievers.images.reader import OcrWatch
 from settings import channel_registry
 from settings.channel_registry import ChannelSetting
 from utils import owner_alerts
@@ -607,14 +609,15 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
             probes.append(1)
             return verdict["value"]
 
-        reader = SimpleNamespace(ocr_paused_seconds=lambda: paused["seconds"], probe_ocr=probe_ocr)
+        reader = SimpleNamespace(ocr_paused_seconds=lambda: paused["seconds"], probe_ocr=probe_ocr,
+                                 ocr_watch=lambda: OcrWatch())
         cog = SimpleNamespace(llm_service=SimpleNamespace(resolve_ocr_model=lambda: configured["model"]),
                               image_reader=lambda: reader, image_reader_if_built=lambda: reader)
         self.bot.get_cog = lambda name: cog if name == "LLMCommands" else None
 
         def modes(image, intel="on"):
             return mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(
-                askai_image_read_mode=image, askai_intel_search_mode=intel))
+                askai_image_read_mode=image, askai_intel_search_mode=intel, ocr_autoload_mode="off"))
 
         resolved = []
         with mock.patch.object(admin_status.owner_alerts, "resolve", lambda kind, key: resolved.append((kind, key))):
@@ -649,6 +652,47 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status.level, "watch")
                 self.assertIn("LLMCommands 沒有載入", status.text)
                 self.assertFalse((await admin_status.image_read_retest(self.bot, "ocr")).ok)
+
+    def test_image_reading_status_follows_the_minute_check(self):
+        """讀字模型那一列照每分鐘檢查記下的樣子標燈（不打網路）：在＝綠、不在＝黃、自己載回失敗停用中＝紅。"""
+        watch = {"value": OcrWatch()}
+        reader = SimpleNamespace(ocr_paused_seconds=lambda: 0.0, ocr_watch=lambda: watch["value"])
+        cog = SimpleNamespace(llm_service=SimpleNamespace(resolve_ocr_model=lambda: "讀字模型"),
+                              image_reader_if_built=lambda: reader)
+        self.bot.get_cog = lambda name: cog if name == "LLMCommands" else None
+        autoload = {"mode": "off"}
+        now = time.time()
+
+        def status(**fields):
+            watch["value"] = OcrWatch(**fields)
+            with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(
+                    askai_image_read_mode="on", askai_intel_search_mode="on", ocr_autoload_mode=autoload["mode"])):
+                return admin_status.image_read_status(self.bot)
+
+        self.assertEqual(status().level, "ok")
+        self.assertIn("還沒查過", status().text)
+        present = status(checked_at=now, state="present", pid=26232, pinned=True)
+        self.assertEqual(present.level, "ok")
+        self.assertIn("26232", present.text)
+        self.assertIn("已釘選", present.text)
+        absent = status(checked_at=now, state="absent", missing_since=now - 600)
+        self.assertEqual(absent.level, "watch", "不見了不再是固定的綠燈")
+        self.assertIn("10 分鐘", absent.text)
+        self.assertIn("自動載入關著", absent.text)
+        self.assertEqual(status(checked_at=now, state="unknown").level, "watch")
+        autoload["mode"] = "on"
+        waiting = status(checked_at=now, state="absent", missing_since=now - 60, waiting="不在才 1 分鐘，滿 5 分鐘才載")
+        self.assertEqual(waiting.level, "watch")
+        self.assertIn("滿 5 分鐘才載", waiting.text)
+        stopped = status(checked_at=now, state="absent", missing_since=now - 600, stopped="載入失敗：llama-server failed to start")
+        self.assertEqual(stopped.level, "alert", "自己載回失敗、停用中：要人處理")
+        self.assertIn("llama-server failed to start", stopped.text)
+        back = status(checked_at=now, state="present", pid=1, pinned=False, stopped="載入失敗：x")
+        self.assertEqual(back.level, "watch", "人工載回來了，但自動載入還停著，按重測才解除")
+        self.assertIn("沒釘選", back.text)
+        autoload["mode"] = "off"
+        self.assertEqual(status(checked_at=now, state="absent", missing_since=now, stopped="x").level, "watch",
+                         "開關關了就不提自動載入的停用")
 
     async def test_image_store_retest_really_tries_to_write(self):
         self.bot.get_cog = lambda name: SimpleNamespace() if name == "LLMCommands" else None

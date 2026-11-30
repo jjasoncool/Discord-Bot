@@ -89,6 +89,11 @@
     "on：/askai 讀官網公告、巴哈文章的全文時，把那篇圖上的字一起交給模型（攻略圖、只有圖的公告）；讀字模型在時由它讀，不在時由主模型決定要不要自己看圖（比較慢、一題最多兩張）。讀過的圖記住、不再讀；第一次讀圖時會在資料庫建一張表 image_texts。要先開 askai_intel_search_mode"
   ],
   "askai_image_read_mode": "on",
+  "_ocr_autoload_mode 可以填": [
+    "off：讀字模型不見了只私訊群主、狀態面板亮黃燈，要你自己在 Lemonade 載回",
+    "on：bot 每分鐘看一次讀字模型在不在；不在滿 5 分鐘、後端 30 分鐘內沒壞過、主模型與向量模型都在、不在 04:00～07:30 維護時段時，自己照 llm_runtime_config.json 的 ocr_load_options 載回、讀一張小圖確認、釘選（在但沒釘選的也幫它釘）；載入失敗一次就停用並私訊你，按「重新偵測」才會再試。要 askai_image_read_mode 也開著"
+  ],
+  "ocr_autoload_mode": "off",
   "_chat_index_backfill_mode 可以填": [
     "off：不查",
     "dry_run：查、記 log 說會補幾則，不寫（試跑用）",
