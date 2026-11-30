@@ -33,7 +33,7 @@
 - 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉；
   沒開成這一輪結束也刪，比這一輪結束還晚送到的那則一送到就刪。
 - 帶最近幾則（從 Discord 讀，`SponsorSettings.history_messages`）：擁有者的一般訊息與回覆、bot 的回答；bot 的提示
-  （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
+  （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）與系統訊息（改串名）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
   之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
   人物卡放發問者資料（system 最後）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容（`split_persona_cards`）；
@@ -195,13 +195,19 @@ def _line(message, text: str, tz) -> str:
     return f"[{message.created_at.astimezone(tz):%m/%d %H:%M}] {name_with_anchor(message.author)}: {text}"
 
 
+#: 算成一則話的訊息種類；系統訊息（改串名、開串）的作者也可能是 bot 或擁有者，內容卻不是誰講的話
+_SPOKEN = (discord.MessageType.default, discord.MessageType.reply)
+
+
 def split_history(messages, *, owner_id: int, bot_id: int, tz=APP_TZ) -> tuple[list[str], list[Any]]:
     """讀到的訊息（舊到新）→（給模型的聊天行, 最後一則 bot 回答之後擁有者講的那幾則）。只留擁有者的一般訊息與回覆、
-    bot 的回答（提示不留、最後的小字去掉）；別人的話不留。"""
+    bot 的回答（提示與系統訊息不留、最後的小字去掉）；別人的話不留。"""
     lines: list[str] = []
     pending: list[Any] = []
     for message in messages:
         author_id = getattr(message.author, "id", None)
+        if getattr(message, "type", None) not in _SPOKEN:
+            continue
         if author_id == bot_id:
             if _is_notice(message):
                 continue
@@ -211,8 +217,7 @@ def split_history(messages, *, owner_id: int, bot_id: int, tz=APP_TZ) -> tuple[l
             lines.extend(_line(m, _owner_text(m), tz) for m in pending)
             pending = []
             lines.append(_line(message, text, tz))
-        elif author_id == owner_id and getattr(message, "type", None) in (discord.MessageType.default,
-                                                                           discord.MessageType.reply):
+        elif author_id == owner_id:
             if _owner_text(message):
                 pending.append(message)
     return lines, pending

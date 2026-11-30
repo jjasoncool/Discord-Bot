@@ -7,8 +7,8 @@
   - 登記一串（`add`）、刪一串（`delete`）同時更新集合；資料庫的例外換成 SponsorStoreError，表在第一次用到時才建
   - 查一串、更新最後活動時間與模型；擁有者的串照最後活動時間新到舊、可分頁，另有總數（別人的不算）
   - 乾爹可選的模型都在 Claude 清單上、第一個是 Sonnet；閒置封存時間是 Discord 收的值
-  - 讀串：只留擁有者的一般訊息與 bot 的回答（提示、別人的話、系統訊息不留；回答最後的小字去掉）；最後一則回答之後
-    擁有者講的那幾則是這一輪的問題
+  - 讀串：只留擁有者的一般訊息與 bot 的回答（提示、別人的話、系統訊息不留——bot 改串名的那則也不算回答；回答最後的
+    小字去掉）；最後一則回答之後擁有者講的那幾則是這一輪的問題
   - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
     叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；人物卡跟 /askai 一樣分：
     本人的進發問者資料（不放會變的時間，隔幾分鐘再問也一字不差；日期與時間在 user 段），他 @ 的人進 target_profile
@@ -245,6 +245,19 @@ class SplitHistoryTests(unittest.TestCase):
         self.assertTrue(lines[0].endswith("甲#1111: 第一句"))
         self.assertTrue(lines[1].endswith("琇紫#5555: 回答一"), "回答最後的小字去掉")
         self.assertEqual(["第二句", "第三句"], [m.content for m in pending], "最後一則回答之後擁有者講的")
+
+    def test_a_rename_by_the_bot_is_not_an_answer(self):
+        """bot 改串名時 Discord 貼一則系統訊息（內容是新串名、作者是 bot）：不是琇紫講的話，也不算回答過後來的問題。"""
+        history = [
+            _msg(OWNER_M, "4.0有什麼新角色", 0),
+            _msg(BOT_M, "有這幾位", 1),
+            _msg(OWNER_M, "那配隊呢", 2),
+            _msg(BOT_M, "4.0有什麼新角色", 3, kind=discord.MessageType.channel_name_change),
+        ]
+        lines, pending = tc.split_history(history, owner_id=OWNER, bot_id=BOT)
+        self.assertEqual(2, len(lines))
+        self.assertTrue(lines[1].endswith("琇紫#5555: 有這幾位"))
+        self.assertEqual(["那配隊呢"], [m.content for m in pending])
 
     def test_everything_answered_means_nothing_pending(self):
         lines, pending = tc.split_history([_msg(OWNER_M, "嗨", 0), _msg(BOT_M, "嗨嗨", 1)], owner_id=OWNER, bot_id=BOT)
