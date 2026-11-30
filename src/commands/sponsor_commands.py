@@ -71,16 +71,9 @@ SETTINGS = SponsorSettings()
 PANEL_PATH = runtime_path("sponsor_panel.json")
 DEFAULT_MODEL = next(iter(SPONSOR_MODELS))
 
-PRIVACY_NOTE = """**加成伺服器乾爹專屬功能：隱私說明**
-- 你在乾爹串、/askai 高階模式、交辦研究裡打的字，加上 bot 替你查到、你本來就看得到的頻道對話和你本人的人物卡，會送到 Anthropic（Claude 的公司）處理；最多保存 30 天，被安全系統標記的最長 2 年，預設不拿來訓練模型。
-- 晚上 bot 會讀伺服器裡的對話，整理新聞、名詞和梗，相關的幾行會送到 Anthropic；私人討論串、成人頻道、管理群不讀。
-- 乾爹串的內容不進 bot 的聊天紀錄和記憶；bot 只記你用了多少額度。
-- 回答由 AI 產生，事實請自行查證。管理員看得到私人討論串。查資料時，查詢字會送到搜尋引擎。乾爹串會留在 Discord，按刪除才會消失。
-- 想刪對話：面板「我的過往對話」→「刪除」，刪了只留花費紀錄。其他資料想刪，私訊群主。"""
+PRIVACY_NOTE = "**隱私說明**：你在這裡打的字會交給 AI 服務處理；想刪對話，用面板的「我的過往對話」→「刪除」。"
 
-FIRST_MESSAGE = ("這是你的私人 AI 對話，直接在這裡講話就好。\n"
-                 "-# 回答由 AI 產生，事實請自行查證；管理員看得到私人討論串；你在這裡打的字會送到 Anthropic（Claude 的公司）處理，"
-                 "最多保存 30 天（被安全系統標記的最長 2 年）。")
+FIRST_MESSAGE = "這是你的私人 AI 對話，直接在這裡講話就好。"
 
 BUTTON_TEMPLATE = r"sponsor:(?P<action>open|history|quota|delete|confirm)(?::(?P<arg>\d+))?"
 MODEL_TEMPLATE = r"sponsor:model:(?P<thread>\d+)"
@@ -101,7 +94,6 @@ def _text_view(text: str) -> discord.ui.LayoutView:
 def render_panel() -> discord.ui.LayoutView:
     box = screen_box("## 加成伺服器乾爹專屬功能\n感謝加成！這裡可以跟高階模型版的琇紫私下聊天。",
                      colour=discord.Color.magenta())
-    box.add_item(discord.ui.TextDisplay("-# 回答由 AI 產生，內容請自行查證；管理員看得到私人討論串。"))
     return screen_view(box, [
         SponsorButton("open", label="我要開啟 AI 對話", style=discord.ButtonStyle.primary),
         SponsorButton("history", 0, label="我的過往對話"),
@@ -159,9 +151,9 @@ def quota_text(*, used: float, limit: float, pool_used: float, pool_limit: float
             f"或問 {int(left / settings.askai_usd_estimate)} 題 /askai 高階。\n")
     if relaxed:
         return (f"你今天的乾爹額度已用 ${used:.2f}／${limit:.2f}（{RELAXED_RULE}），{room}"
-                f"{relaxed_next(last_day, base_usd)}這期的 Claude 總額度還剩 ${pool_left:.2f}。")
+                f"{relaxed_next(last_day, base_usd)}")
     return (f"這期（{period_start:%m/%d} 起）你用了 ${used:.2f}／${limit:.2f}，{room}"
-            f"{period_end:%m/%d} 重置。這期的 Claude 總額度還剩 ${pool_left:.2f}。")
+            f"{period_end:%m/%d} 重置。")
 
 
 # ── 按鈕與選單 ────────────────────────────────────────────────────────

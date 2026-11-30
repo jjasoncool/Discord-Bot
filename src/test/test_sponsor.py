@@ -20,7 +20,7 @@
   - 面板（`commands/sponsor_commands.py`）：載入時清掉 Hermes 對話上次留下的 session；三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
     個人額度（照今天的上限，最後幾天放寬）與這期總額都還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
     過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
-    額度算還能聊幾則、問幾題（總額剩得比個人少照總額）、重置日與這期總額還剩多少；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
+    額度算還能聊幾則、問幾題（總額剩得比個人少照總額）與重置日，不給乾爹看共用的總額度；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
     頻道登記的 key 跟 sponsor_store 同一個
   - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；今天的個人上限扣掉這期已用與自己
     排著、跑著的研究的預算，這期總額扣掉全部已用、所有研究的預留與夜間正在跑那批還沒花完的預算（照夜間工作區讀），不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
@@ -756,11 +756,9 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
             edit_original_response=lambda **kw: record("edit", **kw))
         return interaction, made, calls
 
-    def test_the_panel_has_three_buttons_and_the_disclaimer(self):
+    def test_the_panel_has_three_buttons(self):
         view = sc.render_panel()
         self.assertEqual(["sponsor:open", "sponsor:history:0", "sponsor:quota"], _ids(view))
-        self.assertIn("管理員看得到私人討論串",
-                      "\n".join(i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay)))
 
     def test_the_first_message_offers_the_models_with_the_default_first(self):
         view = sc.first_message(777)
@@ -818,7 +816,8 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         text = await self.cog.quota(OWNER)
         self.assertIn("你用了 $2.50／$10.00", text)
         self.assertIn("大約還能聊 375 則，或問 75 題 /askai 高階", text)
-        self.assertIn("12/01 重置。這期的 Claude 總額度還剩 $70.00", text)
+        self.assertIn("12/01 重置。", text)
+        self.assertNotIn("總額度", text, "不給乾爹看共用的總額度")
         self.ledger.today = _today(spent=198.5, person=15.0)
         text = await self.cog.quota(OWNER)
         self.assertIn("你用了 $2.50／$15.00", text, "上限照今天的（最後幾天放寬）")
@@ -832,7 +831,8 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.ledger.today = _today(person=48.5, relaxed=True)
         text = await self.cog.quota(OWNER)
         self.assertIn("你今天的乾爹額度已用 $2.50／$48.50（這期最後幾天上限每天重算）", text)
-        self.assertIn("明天會照這期剩下的錢重算上限。這期的 Claude 總額度還剩 $70.00", text)
+        self.assertIn("明天會照這期剩下的錢重算上限。", text)
+        self.assertNotIn("總額度", text)
         self.assertNotIn("重置", text)
         self.ledger.today = _today(person=48.5, relaxed=True, last_day=True)
         self.assertIn("明天開始新的一期，上限回到 $10。", await self.cog.quota(OWNER))
