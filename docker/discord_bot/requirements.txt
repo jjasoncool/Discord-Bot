@@ -42,8 +42,8 @@ rank-bm25
 yt-dlp[default]
 # discord.py voice 必要
 PyNaCl>=1.5.0
-# DAVE 加密協定（2026-03 Discord 強制要求，解決 4017）
-davey>=0.1.0
+# DAVE 加密協定（2026-03 Discord 強制要求，解決 4017）；上限等 discord.py 支援 davey 0.2 再拿掉
+davey>=0.1.0,<0.2.0
 
 # === MCP（Model Context Protocol）===
 # llm/mcp_server.py：讓 Claude Code 查本地資料（官網公告、論壇）。2.x 起主類別改名為 MCPServer。
