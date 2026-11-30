@@ -325,6 +325,9 @@ class RelayJob:
     #: 最近一次請求的預扣估計：收尾要提早一次請求的量（下一次多半差不多大），不然收尾那一輪會被預算擋下
     last_estimate_usd: float = 0.0
     warned_missing_thinking: bool = False
+    #: Claude 回了思考區塊的那幾則回應裡叫工具的區塊 id：送回來時只有這幾則少了思考區塊才算被拿掉
+    #: （自適應思考在簡單的步驟會不思考、直接叫工具，那幾則本來就沒有）
+    thought_tool_uses: set[str] = field(default_factory=set)
     #: 最近一次請求沒送成的原因（`generate_reply` 同一套 `claude_` 開頭的種類, 細節）；之後有一次成功就清掉。
     #: Hermes 遇到錯誤會自己收尾成一般的回答，送工作的那邊要看這個才知道是額度用完、暫停中還是連不上
     failure: Optional[tuple[str, Optional[str]]] = None
@@ -563,14 +566,19 @@ def relay_betas(raw: str, *, binding: bool) -> str:
     return ",".join(betas)
 
 
-def _missing_thinking(messages: Any) -> bool:
-    """有叫工具的 assistant 那則卻沒有思考區塊：Hermes 把轉送端點當成第三方、把思考剝掉了（主機名稱那招失效）。"""
+_THINKING_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+
+
+def _missing_thinking(messages: Any, thought: set[str]) -> bool:
+    """Claude 回應時有思考區塊、送回來的那則（照叫工具的區塊 id 認）卻沒有：Hermes 把轉送端點當成第三方、把思考剝掉了
+    （主機名稱那招失效）。`thought` 是這件工作裡 Claude 回了思考區塊的那幾則叫工具的區塊 id。"""
     for message in messages if isinstance(messages, list) else []:
         content = message.get("content") if isinstance(message, dict) and message.get("role") == "assistant" else None
         if not isinstance(content, list):
             continue
-        kinds = {block.get("type") for block in content if isinstance(block, dict)}
-        if "tool_use" in kinds and not kinds & {"thinking", "redacted_thinking"}:
+        blocks = [block for block in content if isinstance(block, dict)]
+        if (any(block.get("type") == "tool_use" and block.get("id") in thought for block in blocks)
+                and not any(block.get("type") in _THINKING_BLOCKS for block in blocks)):
             return True
     return False
 
@@ -592,6 +600,9 @@ class _Meter:
         #: 這次回應怎麼結束的、被擋下時的類別
         self.stop_reason: Optional[str] = None
         self.refusal_category: Optional[str] = None
+        #: 回應裡有沒有思考區塊、叫工具的區塊 id（認下一輪送回來的歷史有沒有被拿掉思考區塊）
+        self.thought = False
+        self.tool_use_ids: list[str] = []
         self._buffer = b""
 
     @property
@@ -620,7 +631,13 @@ class _Meter:
             self.refusal_category = category if isinstance(category, str) else None
 
     def _feed_block(self, block: Any) -> None:
-        if not isinstance(block, Mapping) or block.get("type") != "web_search_tool_result":
+        if not isinstance(block, Mapping):
+            return
+        if block.get("type") in _THINKING_BLOCKS:
+            self.thought = True
+        elif block.get("type") == "tool_use" and block.get("id"):
+            self.tool_use_ids.append(str(block["id"]))
+        if block.get("type") != "web_search_tool_result":
             return
         for item in block.get("content") if isinstance(block.get("content"), list) else []:
             url = item.get("url") if isinstance(item, Mapping) and item.get("type") == "web_search_result" else None
@@ -814,7 +831,7 @@ class ClaudeRelay:
             refused = self._limit_chat_tools(body, job, job_id)
             if refused is not None:
                 return refused
-        if not job.warned_missing_thinking and _missing_thinking(body.get("messages")):
+        if not job.warned_missing_thinking and _missing_thinking(body.get("messages"), job.thought_tool_uses):
             job.warned_missing_thinking = True
             logger.warning("Claude 轉送：有叫工具的那則沒有思考區塊，Hermes 可能把轉送端點當成第三方了 job=%s", job_id)
             owner_alerts.emit("claude_relay", "thinking_stripped",
@@ -1011,6 +1028,8 @@ class ClaudeRelay:
             logger.warning("Claude 轉送：連不上上游 job=%s：%s", job_id, exc)
             return _anthropic_error(502, "api_error", f"連不上 Claude：{type(exc).__name__}", retry=True)
         finally:
+            if meter.thought:
+                job.thought_tool_uses.update(meter.tool_use_ids)
             if job_outcome and meter.finished:
                 # 收到完整的回應：先前沒送成的原因清掉，被擋下照這次的
                 job.failure = None

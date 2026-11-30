@@ -18,7 +18,7 @@
     送出時換成 bot 的金鑰、拿掉取樣參數與快速模式、拿掉伺服器端工具、強制叫工具改 auto、adaptive 補思考區塊綁定與它的
     beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
     輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
-    有叫工具卻沒有思考區塊只通知一次；沒設轉送權杖就不掛路由
+    Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算；沒設轉送權杖就不掛路由
   - 狀態面板的重測（`ClaudeRelay.probe_keys`）：兩把工作區金鑰各列一次 Anthropic 的模型（跟轉送同一個上游、同樣挑金鑰），
     沒設的標「沒設」不算失敗；被拒、連不上算失敗；不通知群主、不記進 Claude 狀態
 
@@ -761,8 +761,7 @@ class RelayToolTicketTests(RelayTestBase):
                    {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "mcp__bot_chat__chat_search",
                                                       "input": {"query": "舊的"}}]},
                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "結果"}]}]
-        with self.assertLogs(llm_proxy.logger, "WARNING"):        # 沒有思考區塊的提醒
-            await self.post(self.body(messages=history))
+        await self.post(self.body(messages=history))
         self.assertEqual([], self.job.tickets, "請求裡的歷史不算")
 
     async def test_bad_json_and_upstream_errors_give_no_ticket(self):
@@ -1037,13 +1036,51 @@ class RelayForwardingTests(RelayTestBase):
         _, parts = self.ledger.settled[0]
         self.assertEqual(parts[0].input_tokens, 900, "斷線前收到的 message_start 照樣記")
 
-    async def test_missing_thinking_in_a_tool_turn_is_reported_once(self):
-        history = [{"role": "user", "content": "查"},
-                   {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "search", "input": {}}]},
-                   {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "結果"}]}]
+    @staticmethod
+    def tool_turn(*blocks):
+        return [{"role": "user", "content": "查"}, {"role": "assistant", "content": list(blocks)},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "結果"}]}]
+
+    async def answer(self, *blocks):
+        """上游回一則叫工具的回應（內容照給的區塊），轉送一次、等結算寫完。"""
+        self.upstream.message = {**MESSAGE, "content": list(blocks), "stop_reason": "tool_use"}
+        await (await self.post(self.body())).read()
+        await self.settled()
+        self.ledger.done.clear()
+
+    async def test_thinking_that_claude_wrote_and_hermes_dropped_is_reported_once(self):
+        call = {"type": "tool_use", "id": "t1", "name": "search", "input": {}}
+        await self.answer({"type": "thinking", "thinking": "先查", "signature": "sig"}, call)
         with self.assertLogs(llm_proxy.logger, "WARNING"):
-            await self.post(self.body(messages=history))
-        await self.post(self.body(messages=history))
+            await self.post(self.body(messages=self.tool_turn(call)))
+        await self.post(self.body(messages=self.tool_turn(call)))
+        self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "thinking_stripped")], "同一件工作只通知一次")
+
+    async def test_a_tool_call_that_claude_made_without_thinking_is_not_reported(self):
+        """自適應思考在簡單的步驟會直接叫工具：那則本來就沒有思考區塊，送回來也沒有，不是 Hermes 拿掉的。"""
+        call = {"type": "tool_use", "id": "t1", "name": "search", "input": {}}
+        await self.answer({"type": "text", "text": "我查一下"}, call)
+        await self.post(self.body(messages=self.tool_turn(call)))
+        self.assertEqual([], self.alerts)
+
+    async def test_thinking_kept_in_the_history_is_not_reported(self):
+        thinking = {"type": "redacted_thinking", "data": "xyz"}
+        call = {"type": "tool_use", "id": "t1", "name": "search", "input": {}}
+        await self.answer(thinking, call)
+        await self.post(self.body(messages=self.tool_turn(thinking, call)))
+        self.assertEqual([], self.alerts)
+
+    async def test_a_streamed_reply_with_thinking_is_remembered_too(self):
+        self.upstream.events = [SSE_EVENTS[0],
+                                _sse({"type": "content_block_start", "index": 0,
+                                      "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                                _sse({"type": "content_block_stop", "index": 0}),
+                                *_tool_use_events("search", ['{}']), SSE_EVENTS[3], SSE_EVENTS[4]]
+        await (await self.post(self.body(stream=True))).read()
+        await self.settled()
+        call = {"type": "tool_use", "id": "toolu_1", "name": "search", "input": {}}
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.post(self.body(messages=self.tool_turn(call)))
         self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "thinking_stripped")])
 
 
