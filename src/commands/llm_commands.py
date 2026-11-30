@@ -15,7 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from llm.logger_factory import build_askai_prompt_log, get_or_create_file_logger
-from llm.persona.persona_card_builder import extract_mentioned_user_ids
+from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.retrievers.context_retriever import retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
 from llm.retrievers.intel import FETCH_TOOL, run_with_intel
@@ -686,46 +686,6 @@ def _participant_ids(discord_context: list[dict]) -> list[int]:
     return list(dict.fromkeys(ids))
 
 
-def _split_persona(rag_context: list[dict], asker_uid: str, mentioned_user_ids: list[str] | None):
-    """人物卡三路分流（依優先序）：發問者本人的卡 → asker_profile；發問者明確 mention 的對象 → target_profiles，
-    緊鄰問題；其餘參與者 → persona_context，背景資訊。
-
-    回傳 (發問者的卡文字或 None, 被 @ 的人的卡清單, 其餘的卡清單或 None, 有卡的被 @ 的 id 集合)。
-    """
-    mentioned = set(mentioned_user_ids or [])
-    asker_persona_text: str | None = None
-    target_items: list[str] = []
-    other_items: list[str] = []
-    matched: set[str] = set()
-    for item in rag_context or []:
-        content = item.get("content")
-        if not content or item.get("metadata") == "persona_card_header":
-            continue
-        person_id = item.get("person_id")
-        if person_id == asker_uid and asker_persona_text is None:
-            asker_persona_text = content
-        elif person_id in mentioned:
-            target_items.append(content)
-            matched.add(person_id)
-        else:
-            other_items.append(content)
-    return asker_persona_text, target_items, (other_items or None), matched
-
-
-def _mention_hints(unmatched_mention_ids: set[str], guild, reason: str = "群內尚無此人的 persona 紀錄") -> list[str]:
-    """mention 了但沒有卡可給：放退場提示，避免 LLM 反問或硬猜（新進群、未填自介、AI 觀察未跑、或已不在群內；
-    高階題是不送別人的卡）。"""
-    hints: list[str] = []
-    for uid in unmatched_mention_ids:
-        member = guild.get_member(int(uid)) if guild else None
-        label = person_anchor.label(member.display_name if member else "某人", uid)
-        hints.append(
-            f"「{label}」— {reason}；"
-            f"可從 chat_history 推測，否則請老實說對此人不熟悉"
-        )
-    return hints
-
-
 def _asker_profile_text(interaction: discord.Interaction, asker_display_name: str, asker_persona_text: str | None) -> str:
     """可信的發問者身份資訊（給 system block）。display_name 永遠帶 #XXXX，跟 chat_history / persona card 對齊。"""
     return asker_profile_block(
@@ -1152,14 +1112,14 @@ class LLMCommands(commands.Cog):
         bot_history = [item["content"] for item in bot_history_context if item.get("content")] or None
 
         asker_uid_str = str(interaction.user.id)
-        asker_persona_text, target_items, persona_context, matched_mention_ids = _split_persona(
+        asker_persona_text, target_items, persona_context, matched_mention_ids = split_persona_cards(
             rag_context, asker_uid_str, mentioned_user_ids,
         )
         if online:
-            target_items = _mention_hints(set(mentioned_user_ids or []), guild, reason="這裡不提供此人的 persona 紀錄")
+            target_items = mention_hints(set(mentioned_user_ids or []), guild, reason="這裡不提供此人的 persona 紀錄")
             persona_context = None
         else:
-            target_items += _mention_hints(set(mentioned_user_ids or []) - matched_mention_ids, guild)
+            target_items += mention_hints(set(mentioned_user_ids or []) - matched_mention_ids, guild)
         target_profiles = target_items or None
 
         # 名字對照：發問者、聊天裡的人、被提到的人、有卡的人，誰還有別的叫法

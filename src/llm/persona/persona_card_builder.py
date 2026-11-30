@@ -1,9 +1,24 @@
-"""Persona card 聚合與格式化工具。"""
+"""人物卡：成員檔案（自介、印象、AI 觀察）聚合成每人一張卡、格式化成給模型的文字、分到 prompt 的哪一段。
+
+架構定位：LLM 技術層（`llm.persona`）。只依賴 `llm.preprocess`（名字錨點、斷詞），不碰資料庫、不 import discord。
+  上層：`llm.retrievers.context_retriever`（檢索後組卡）、/askai（卡分到發問者資料、target_profile、其他人的卡）、
+  插話（抽 @）、`llm.persona.agent.publish`（精簡版預算）。
+
+介面：
+- `build_persona_cards(...)`／`format_persona_cards_for_context(cards)`：候選文件 → 每人一張卡 → 給模型的文字行（第一行是表頭）。
+- `split_persona_cards(rag_context, asker_id, mentioned_ids)`：檢索結果分成發問者本人的卡、被 @ 的人的卡、其餘的卡。
+- `mention_hints(user_ids, guild, reason=)`：被 @ 了卻沒有卡可給的人，各給一句提示。
+- `extract_mentioned_user_ids`、`expand_alias_candidates`、`classify_persona_intent`、`persona_card_label`：問句與卡的小工具。
+
+規則：
+- 分段只有 `split_persona_cards` 一份：/askai（本地與 Claude）用它，呼叫端決定要哪幾種 id。
+- `guild` 由呼叫端交進來，這裡只用 `get_member`。
+"""
 
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, Optional
 
 from llm.preprocess import person_anchor
 from llm.preprocess.tokenization import tokens_for_debug
@@ -322,3 +337,38 @@ def format_persona_cards_for_context(cards: list[dict[str, Any]]) -> list[dict[s
                 }
             )
     return context_items
+
+
+def split_persona_cards(rag_context: Iterable[Mapping[str, Any]] | None, asker_id: str,
+                        mentioned_ids: Iterable[str] | None) -> tuple[Optional[str], list[str], Optional[list[str]], set[str]]:
+    """人物卡檢索的結果分三路（依優先序）：發問者本人的卡 → 發問者資料；被 @ 的人的卡 → target_profile（緊貼問題）；
+    其餘的卡 → 其他人的卡（背景）。回（發問者的卡或 None, 被 @ 的人的卡, 其餘的卡或 None, 有卡的被 @ 的 id）。"""
+    mentioned = set(mentioned_ids or [])
+    asker_text: Optional[str] = None
+    targets: list[str] = []
+    others: list[str] = []
+    matched: set[str] = set()
+    for item in rag_context or []:
+        content = item.get("content")
+        if not content or item.get("metadata") == "persona_card_header":
+            continue
+        person_id = item.get("person_id")
+        if person_id == asker_id and asker_text is None:
+            asker_text = content
+        elif person_id in mentioned:
+            targets.append(content)
+            matched.add(person_id)
+        else:
+            others.append(content)
+    return asker_text, targets, (others or None), matched
+
+
+def mention_hints(user_ids: Iterable[str], guild: Any, reason: str = "群內尚無此人的 persona 紀錄") -> list[str]:
+    """被 @ 了卻沒有卡可給的人（新進群、沒填自介、AI 觀察還沒跑、已不在群裡；高階題是不送別人的卡）：各給一句提示，
+    模型才不會反問或硬猜。"""
+    hints: list[str] = []
+    for uid in user_ids:
+        member = guild.get_member(int(uid)) if guild else None
+        name = person_anchor.label(member.display_name if member else "某人", uid)
+        hints.append(f"「{name}」— {reason}；可從 chat_history 推測，否則請老實說對此人不熟悉")
+    return hints
