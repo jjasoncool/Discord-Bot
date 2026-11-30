@@ -256,12 +256,12 @@ def _find_direct_model_load_unload(path: Path) -> list[int]:
 
 
 def _find_direct_model_load_unload_in_tree(tree: ast.AST) -> list[int]:
-    """直接叫後端 admin 的載入、卸載、確認載入、重開（`admin.load`、`self._client.admin.unload`，不管有沒有包 to_thread）：
-    換模型、讓出顯示卡只在 LLMService 做，別處自己卸載入會在閘門外動模型、跟換模型搶格子。
+    """直接叫後端 admin 的載入、卸載、確認載入、重開、釘選（`admin.load`、`self._client.admin.unload`，不管有沒有包 to_thread）：
+    換模型、讓出顯示卡、載回讀字模型只在 LLMService 做，別處自己卸載入會在閘門外動模型、跟換模型搶格子。
     只認名字叫 `admin` 的變數或屬性：取別名（`a = self._client.admin`）、`getattr` 繞得過，審查時要留意。"""
     hits: list[int] = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Attribute) and node.attr in ("load", "unload", "ensure_loaded", "restart")):
+        if not (isinstance(node, ast.Attribute) and node.attr in ("load", "unload", "ensure_loaded", "restart", "pin")):
             continue
         owner = node.value
         if (isinstance(owner, ast.Name) and owner.id == "admin") or (isinstance(owner, ast.Attribute) and owner.attr == "admin"):
@@ -1755,7 +1755,8 @@ RULES = [
     Rule(
         name="直接叫後端載入、卸載模型（閘門外動模型會擠掉格子；換模型時顯示卡放不下，後端會清空全部模型）",
         finder=_find_direct_model_load_unload,
-        canonical="LLMService：設定檔 backends.<後端>.swap_in_models 換入、release_model 讓出顯示卡（都拿著 GPU 閘門）",
+        canonical="LLMService：設定檔 backends.<後端>.swap_in_models 換入、release_model 讓出顯示卡、load_ocr_model 載回讀字模型"
+                  "（都拿著 GPU 閘門）、pin_model 釘選",
         allowed={
             "services/llm_service.py",
             # 各家 admin 自己的載入、卸載與自癒重開
@@ -2040,8 +2041,9 @@ class DirectModelLoadFinderTests(unittest.TestCase):
             "await asyncio.to_thread(self._client.admin.unload, model='m')\n"
             "admin.ensure_loaded(model='m', options={})\n"
             "self.admin.restart(model='m')\n"
+            "await asyncio.to_thread(self._client.admin.pin, model='m')\n"
         )
-        self.assertEqual(sorted(self._scan(src)), [1, 2, 3, 4])
+        self.assertEqual(sorted(self._scan(src)), [1, 2, 3, 4, 5])
 
     def test_unrelated_load_calls_pass(self):
         src = (

@@ -47,7 +47,15 @@
       },
       "swap_in_models": [
         "user.Qwen2.5-7B-Instruct-GGUF-Q4_K_M"
-      ]
+      ],
+      "ocr_load_options": {
+        "GLM-OCR-GGUF-F16": {
+          "ctx_size": 8192,
+          "llamacpp_args": "--spec-type none --parallel 1",
+          "llamacpp_device": "vulkan1",
+          "merge_args": false
+        }
+      }
     },
     "vllm": {
       "extra_body": {}

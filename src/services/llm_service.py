@@ -9,8 +9,12 @@
 - `LLMService.generate_reply(...)`：組 prompt bundle、呼叫模型（可帶工具輪）、錯誤轉成 ⚠️ 字串與 `error_kind`。
 - `LLMService.chat_raw(...)`／`chat_with_tools(...)`：自組 messages 的一問一答／工具呼叫版，錯誤往外丟。
 - `LLMService.probe(...)`／`probe_backend(model)`：拿閘門真的算一次，看後端活不活。`probe_as_is(model, messages=)`：
-  對 bot 不管它載入的模型（讀字模型）送一次請求，不推載入選項、不自癒。
+  對不走一般確認載入的模型（讀字模型）送一次請求，不推載入選項、不自癒。
 - `LLMService.ensure_model_loaded(model)`／`release_model(model)`／`model_loaded(model)`／`replaced_backends()`：載入選項、卸載、狀態。
+  `loaded_models()`（後端載著哪些，名稱 → pid、pinned…；查名字用 `find_loaded`）、`backend_trouble(window)`（後端最近壞過沒）、
+  `pin_model(model)`（釘選）、`resolve_embed_model()`。
+- `LLMService.load_ocr_model(verify_messages=, require=, ...)` → `OcrLoadResult`：把讀字模型載回來（拿閘門、照設定檔
+  `ocr_load_options`、讀一張小圖確認、釘選），只給每分鐘的檢查用；失敗不重試。
 - `model_swap_in_progress()`：bot 正拿著顯示卡換模型（/askai 排隊提示用）。
 - `ModelSwapError`：換模型沒做成、請求沒送出。
 - `log_llm_usage(trace, model, completion)`：每個請求一行用量紀錄。
@@ -39,6 +43,8 @@
   `ModelSwapError`（`generate_reply` 回 `error_kind="model_swap"`），暫停換入 `ModelSwapSettings.pause_seconds`、通知群主，呼叫端自己決定要不要改用主模型。
 - 後端之間的差異（思考設定的寫法、載入、自癒）交給 `llm.client.backend_admin` 與各家 admin；這裡只看能力（admin 有沒有那個方法），
   不認得後端名字。
+- 讀字模型不在請求路徑上載入（不進 `model_load_options`）：只有 `load_ocr_model` 載它，呼叫端（讀圖核心每分鐘的檢查）
+  負責什麼時候載（開關、不在多久、後端最近壞過沒、維護時段），這裡負責怎麼載（閘門、等別的載入做完、該在的模型在、只送一次）。
 - Claude（`is_claude_model`）一律經 Hermes 打（`commands.llm_commands.LLMCommands.tool_reply` 開成對話工作），這裡不送：
   模型是 Claude 的請求在送出前丟 `ClaudeUnavailable(kind="claude_unavailable", detail="not_via_hermes")`，不會被送到本地
   後端。交給 Hermes 前一定過 `check_claude_request`；預扣、結算、上游的錯在轉送端點（`services.llm_proxy.ClaudeRelay`）。
@@ -480,6 +486,24 @@ class GenerateReplyResult:
 LLMAPIError = LlmAPIError
 
 
+#: 載讀字模型時閘門持有者的名稱
+OCR_LOAD_OWNER = "ocr_load"
+#: 管理 API 與探測會丟的例外：都當「這一步沒做成」
+_ADMIN_ERRORS = (LlmAPIError, LlmTimeoutError, LlmConnectionError)
+
+
+def find_loaded(snapshot: Optional[dict[str, dict[str, Any]]], model: Optional[str]) -> Optional[dict[str, Any]]:
+    """`loaded_models()` 的結果裡這顆模型的那一筆（名稱前的 `user.` 有沒有寫都認）；不在、沒查到回 None。"""
+    if not snapshot or not model:
+        return None
+    return snapshot.get(model.removeprefix("user."))
+
+
+def _entry_pid(entry: Optional[dict[str, Any]]) -> Optional[int]:
+    pid = entry.get("pid") if isinstance(entry, dict) else None
+    return pid if isinstance(pid, int) else None
+
+
 async def _run_to_end(func: Callable[..., Any], /, **kwargs: Any) -> Any:
     """在執行緒裡跑一個管理 API 的呼叫；呼叫端被取消時等它做完才讓取消往外走：呼叫端拿著閘門，一往外走閘門就放掉，
     執行緒裡的載入卻還在跑，下一個拿閘門的（換模型）就會在模型載到一半時動模型。"""
@@ -491,6 +515,21 @@ async def _run_to_end(func: Callable[..., Any], /, **kwargs: Any) -> Any:
         if not task.cancelled():
             task.exception()   # 做完的結果不管成敗，標成已讀，免得事後記「沒人取用的例外」
         raise
+
+
+@dataclass(frozen=True)
+class OcrLoadResult:
+    """`LLMService.load_ocr_model` 一次的結果。`outcome`：
+    `loaded`＝載入、讀了一張小圖（`pinned` 說有沒有釘住，沒釘住的原因在 `detail`）；`present`＝進閘門後發現已經在了；
+    `busy`＝等不到閘門、後端一直在載別的（下次再試）；`blocked`＝沒設定、後端不能載、狀態查不到、該在的模型不在（沒送載入）；
+    `failed`＝送了載入或驗證沒過（不重試）。`vanished`＝載入失敗後 health 裡不見的模型（送之前在、之後不在）。"""
+    outcome: str
+    model: str = ""
+    detail: str = ""
+    seconds: float = 0.0
+    pid: Optional[int] = None
+    pinned: bool = False
+    vanished: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -572,6 +611,13 @@ class LLMService:
         candidate = (runtime_config.ocr_model or "").strip()
         return candidate or None
 
+    def resolve_embed_model(self) -> Optional[str]:
+        """向量模型的名稱；讀不到設定檔回 None。"""
+        runtime_config = self._load_runtime_config_cached()
+        if runtime_config is None:
+            return None
+        return (runtime_config.embed_model or "").strip() or None
+
     def resolve_request_think(self, override_think: Optional[bool] = None) -> bool:
         """這次請求要不要思考：呼叫端指定的優先，否則照設定檔頂層的 `think`（讀不到設定檔時 True）。
         各家怎麼寫由 `_build_chat_extra_body` 交給 `backend_admin.chat_style_for` 翻。"""
@@ -647,6 +693,100 @@ class LLMService:
             return None
         return await asyncio.to_thread(check, model)
 
+    async def loaded_models(self) -> Optional[dict[str, dict[str, Any]]]:
+        """後端現在載著哪些模型：名稱（去掉 `user.`）→ 那一筆（pid、type、pinned…；查名字用 `find_loaded`）。後端說不出來
+        （沒有這種管理 API、狀態查不到）回 None。只查狀態、不觸發載入；一次看好幾顆用。"""
+        check = getattr(self._client.admin, "loaded_models", None)
+        if check is None:
+            return None
+        return await asyncio.to_thread(check)
+
+    async def backend_trouble(self, window_seconds: float) -> Optional[str]:
+        """後端最近有沒有壞過（正在重開、自癒放棄中、這段時間有請求回報壞了）：有就回一句原因。後端的 admin 說不出來回 None。
+        只看行程內的紀錄、不打網路（拿 admin 的鎖，丟執行緒）。"""
+        check = getattr(self._client.admin, "recent_trouble", None)
+        if check is None:
+            return None
+        return await asyncio.to_thread(check, window_seconds)
+
+    async def pin_model(self, model: str) -> None:
+        """釘住一顆載著的模型（格子滿了不被擠掉；只設旗標、不載入、不拿閘門）。後端不能釘丟 `LlmAPIError(kind="unsupported")`。"""
+        pin = getattr(self._client.admin, "pin", None)
+        if pin is None:
+            raise LLMAPIError("這個後端不能釘選模型", kind="unsupported")
+        await asyncio.to_thread(pin, model=model)
+
+    async def load_ocr_model(self, *, verify_messages: list[dict[str, object]], require: Iterable[str] = (),
+                             gate_seconds: float, load_timeout: float, verify_timeout: float) -> OcrLoadResult:
+        """把讀字模型載回來：拿顯示卡閘門（最多等 `gate_seconds`）、等這個行程的載入與自癒做完、卸掉換入沒收乾淨的那顆、
+        再看一次它真的不在而 `require` 的模型都在，照設定檔 `ocr_load_options` 載入（不存進後端的設定）、送 `verify_messages`（呼叫端給的一張小圖）
+        確認讀得了、釘選。只送一次、不重試；載入失敗時比對送之前與之後的 health，列出跟著不見的模型。
+        只給每分鐘的檢查用：載入要等好幾秒、拿著閘門，不能放在請求路徑上。"""
+        model = self.resolve_ocr_model()
+        runtime = self._load_runtime_config_cached()
+        profile = runtime.backends.get(runtime.backend) if runtime is not None else None
+        options = dict(profile.ocr_load_options.get(model) or {}) if profile is not None and model else {}
+        if not model:
+            return OcrLoadResult("blocked", detail="沒有設定讀字模型（ocr_model）")
+        if not options:
+            return OcrLoadResult("blocked", model, "設定檔沒有它的載入參數（backends.<後端>.ocr_load_options）")
+        admin = self._client.admin
+        if any(getattr(admin, name, None) is None for name in ("load", "pin", "loaded_models")):
+            return OcrLoadResult("blocked", model, "這個後端不能由 bot 載入、釘選模型")
+        started = time.monotonic()
+        try:
+            async with wait_at_most(gpu_exclusive(OCR_LOAD_OWNER), gate_seconds):
+                return await self._load_ocr_in_gate(model, options, list(require), verify_messages, runtime,
+                                                    load_timeout=load_timeout, verify_timeout=verify_timeout,
+                                                    started=started)
+        except GpuBusy as exc:
+            return OcrLoadResult("busy", model, f"顯示卡被別的工作佔著（{exc}）", time.monotonic() - started)
+
+    async def _load_ocr_in_gate(self, model: str, options: dict[str, Any], require: list[str],
+                                verify_messages: list[dict[str, object]], runtime: Optional[LLMRuntimeConfig], *,
+                                load_timeout: float, verify_timeout: float, started: float) -> OcrLoadResult:
+        """`load_ocr_model` 拿到閘門之後的部分。"""
+        admin = self._client.admin
+
+        def result(outcome: str, detail: str = "", **fields: Any) -> OcrLoadResult:
+            return OcrLoadResult(outcome, model, detail, time.monotonic() - started, **fields)
+
+        # 這個行程正在載入或重開別的模型（自癒、被取消後還在跑的確認載入）：等它做完，不在別顆載到一半時再送一個載入
+        if not await self._wait_backend_idle():
+            return result("busy", "後端一直在載入或重開別的模型")
+        # 上一輪換入沒收乾淨的那顆還佔著一格的話，讀字模型載進來時後端會照最久沒用的規則擠掉別顆：先卸掉
+        profile = runtime.backends.get(runtime.backend) if runtime is not None else None
+        await self._clear_swap_leftovers(profile.swap_in_models if profile is not None else [])
+        before = await self.loaded_models()
+        if before is None:
+            return result("blocked", "查不到後端載著哪些模型")
+        entry = find_loaded(before, model)
+        if entry is not None:
+            return result("present", "已經在了", pid=_entry_pid(entry), pinned=entry.get("pinned") is True)
+        missing = [name for name in require if name and find_loaded(before, name) is None]
+        if missing:
+            return result("blocked", f"{'、'.join(missing)} 不在")
+        try:
+            await _run_to_end(admin.load, model_name=model, recipe_options=options, timeout=load_timeout,
+                              save_options=False)
+        except _ADMIN_ERRORS as exc:
+            after = await self.loaded_models()
+            detail = f"載入失敗：{(backend_message(exc) or str(exc) or type(exc).__name__)[:200]}"
+            if after is None:
+                return result("failed", detail + "；之後查不到後端載著哪些模型")
+            return result("failed", detail, vanished=tuple(sorted(name for name in before if name not in after)))
+        try:
+            await self._probe_chat(model, messages=verify_messages, max_tokens=8, self_heal=False, runtime=runtime,
+                                   limit=verify_timeout)
+        except _ADMIN_ERRORS as exc:
+            return result("failed", f"載入了，但讀不了一張小圖：{(backend_message(exc) or str(exc) or type(exc).__name__)[:200]}")
+        pinned, note = True, ""
+        try:
+            await _run_to_end(admin.pin, model=model)
+        except _ADMIN_ERRORS as exc:
+            pinned, note = False, f"釘選失敗：{(backend_message(exc) or str(exc) or type(exc).__name__)[:200]}"
+        return result("loaded", note, pid=_entry_pid(find_loaded(await self.loaded_models(), model)), pinned=pinned)
+
     # ---------- 換模型：不常駐的模型用時才換進來 ----------
 
     def _needs_swap(self, model: str) -> bool:
@@ -710,7 +850,7 @@ class LLMService:
         await self._clear_swap_leftovers(profile.swap_in_models if profile is not None else [])
         # 主模型載著、或狀態查不到：卸掉，做完一定載回（還載著時再送一次載入，後端什麼都不做）
         main_out = await self.model_loaded(main) is not False
-        # 讀字模型 bot 不載：換入失敗時看它還在不在，不在了（後端清空全部模型）要告訴群主自己載回
+        # 讀字模型不在換入裡載：換入失敗時看它還在不在，不在了（後端清空全部模型）要告訴群主
         ocr = self.resolve_ocr_model()
         ocr_before = await self.model_loaded(ocr) if ocr else None
         load_sent = False
@@ -911,7 +1051,7 @@ class LLMService:
 
     async def probe_as_is(self, model: str, *, messages: list[dict[str, object]],
                           timeout: Optional[float] = None) -> ProbeResult:
-        """對一顆 bot 不管它載入的模型（群主在後端載入的讀字模型）真的送一次對話請求：拿 GPU 閘門（等有上限）、不重試、
+        """對一顆不走一般確認載入的模型（讀字模型）真的送一次對話請求：拿 GPU 閘門（等有上限）、不重試、
         不自癒、不先推載入選項、最多寫幾個字。`probe` 不行：它先確認載入，壞了還照一般路徑叫後端重開那顆模型——重開就是
         卸載再載入，載入失敗會把其他模型一起卸掉。"""
         runtime = self._load_runtime_config_cached()

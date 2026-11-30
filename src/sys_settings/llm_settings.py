@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Tuple
@@ -223,17 +224,32 @@ class BackendProfile(BaseModel):
       `/api/v1/load`，避免每次調 ctx_size 都要去 Lemonade UI 手動設）。
       key 是 model id，value 是 Lemonade `recipe_options` dict（如
       `{"ctx_size": 12288}`）。Ollama / vLLM 在這個欄位就空著（Ollama 的 OpenAI 相容端點收不到上下文長度，
-      要在 Modelfile 設；vLLM 是 server 啟動參數）。不可放讀字模型（設定檔驗證擋）：寫了 bot 就會自己叫後端載入它。
+      要在 Modelfile 設；vLLM 是 server 啟動參數）。不可放讀字模型（設定檔驗證擋）：寫了每個對它的請求都會先推一次載入、
+      還存進後端的設定；讀字模型的載入參數寫在 `ocr_load_options`。
 
     `swap_in_models`：不常駐、要用時才換進來的模型（例：印象審核的小模型）。後端同時能載的對話模型格子
       都被主模型與讀字模型佔著、顯示卡也放不下第三顆時，這幾顆的請求由 `LLMService` 拿著顯示卡閘門
       卸掉主模型、載入它、送完、卸掉、載回主模型（同一段時間排隊的請求共用一次換入）。只有能載入與卸載的
-      後端做得到，其他後端照一般請求送。不可放主模型、讀字模型（bot 不叫後端載入讀字模型）。
+      後端做得到，其他後端照一般請求送。不可放主模型、讀字模型（讀字模型要常駐，換入用完就卸掉）。
+
+    `ocr_load_options`：讀字模型（頂層的 `ocr_model`）的載入參數，key 是那顆模型的名稱、value 是 Lemonade 的載入參數。
+      只給開關 `ocr_autoload_mode` 開著時每分鐘的檢查把它載回用（`LLMService.load_ocr_model`，不存進後端的設定）；
+      請求路徑不看它。這版後端載入失敗會把全部模型卸掉，所以設定檔驗證擋寫錯的（見 `_ocr_load_options_are_safe`）。
     """
 
     extra_body: dict[str, Any] = Field(default_factory=dict)
     model_load_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
     swap_in_models: list[str] = Field(default_factory=list)
+    ocr_load_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+#: Lemonade 啟動 llama-server 時自己帶的旗標：`llamacpp_args` 再寫一次就重複，多半起不來（載入失敗會清空全部模型）
+LEMONADE_MANAGED_FLAGS = frozenset({
+    "-m", "--model", "-c", "--ctx-size", "-dev", "--device", "--port", "--host", "--jinja", "--metrics",
+    "-lv", "--log-verbosity", "--mmproj", "--embedding", "--embeddings", "--reranking", "--rerank",
+})
+#: 載入參數裡不能寫的 key：模型名稱、存不存、釘不釘由 bot 決定（寫在參數裡會蓋掉 bot 給的）
+_OCR_LOAD_RESERVED_KEYS = ("model_name", "save_options", "pinned")
 
 
 class ClaudeModelPrice(BaseModel):
@@ -351,6 +367,7 @@ class LLMRuntimeConfig(BaseModel):
         for profile in self.backends.values():
             local.update(profile.model_load_options)
             local.update(profile.swap_in_models)
+            local.update(profile.ocr_load_options)
         wrong = sorted(claude.intersection(name.strip() for name in local))
         if wrong:
             raise ValueError(f"Claude 的模型不可填進本地模型的欄位：{wrong}")
@@ -358,7 +375,7 @@ class LLMRuntimeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _swap_in_models_are_extra(self) -> "LLMRuntimeConfig":
-        """換入清單裡出現主模型（換出去又換進來）或讀字模型（bot 不叫後端載入它）就是寫錯：整份不採用、沿用上次讀到的。"""
+        """換入清單裡出現主模型（換出去又換進來）或讀字模型（它要常駐，換入用完會卸掉）就是寫錯：整份不採用、沿用上次讀到的。"""
         forbidden = {name.strip() for name in (self.model, self.ocr_model or "") if name and name.strip()}
         for backend, profile in self.backends.items():
             wrong = sorted(forbidden.intersection(name.strip() for name in profile.swap_in_models))
@@ -368,14 +385,50 @@ class LLMRuntimeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _ocr_model_has_no_load_options(self) -> "LLMRuntimeConfig":
-        """讀字模型寫進載入選項，每次對它的請求都會先推一次載入（bot 自己叫後端載入它）；這版後端載入失敗會把所有
-        模型都卸掉，所以讀字模型只由群主在後端的介面載入。寫了就整份不採用、沿用上次讀到的。"""
+        """讀字模型寫進載入選項，每次對它的請求都會先推一次載入（還存進後端的設定）；這版後端載入失敗會把所有模型
+        都卸掉，所以讀字模型不在請求路徑上載入：群主在後端的介面載，或開關 `ocr_autoload_mode` 開著時由每分鐘的檢查
+        照 `ocr_load_options` 載。寫了就整份不採用、沿用上次讀到的。"""
         ocr = (self.ocr_model or "").strip()
         if not ocr:
             return self
         for backend, profile in self.backends.items():
             if ocr in {name.strip() for name in profile.model_load_options}:
-                raise ValueError(f"backends.{backend}.model_load_options 不可放讀字模型 {ocr}：bot 不叫後端載入它")
+                raise ValueError(f"backends.{backend}.model_load_options 不可放讀字模型 {ocr}："
+                                 f"它的載入參數寫在 backends.{backend}.ocr_load_options")
+        return self
+
+    @model_validator(mode="after")
+    def _ocr_load_options_are_safe(self) -> "LLMRuntimeConfig":
+        """讀字模型的載入參數寫錯，bot 自己載入時就會失敗，這版後端載入失敗會把全部模型卸掉：只能放 `ocr_model` 那一顆
+        （它不能換入由 `_swap_in_models_are_extra` 擋）；要明寫 `merge_args: false`（沒寫的話後端會照模型檔自己加參數，讀字模型會被加上它跑不起來的
+        那一項）與 `llamacpp_device`（放哪張卡）；`llamacpp_args` 不能帶後端自己管的旗標（`LEMONADE_MANAGED_FLAGS`）；
+        模型名稱、存不存、釘不釘由 bot 決定、不能寫。寫錯就整份不採用、沿用上次讀到的。"""
+        ocr = (self.ocr_model or "").strip()
+        for backend, profile in self.backends.items():
+            where = f"backends.{backend}.ocr_load_options"
+            for name, options in profile.ocr_load_options.items():
+                if not ocr:
+                    raise ValueError(f"{where} 有寫，但頂層沒有設定 ocr_model")
+                if name.strip() != ocr:
+                    raise ValueError(f"{where} 只能放讀字模型 {ocr}，不能放 {name}")
+                if options.get("merge_args") is not False:
+                    raise ValueError(f'{where}.{name} 要明寫 "merge_args": false：沒寫的話後端會照模型檔自己加參數')
+                device = options.get("llamacpp_device")
+                if not isinstance(device, str) or not device.strip():
+                    raise ValueError(f"{where}.{name} 要明寫 llamacpp_device（放哪張卡）")
+                reserved = [key for key in _OCR_LOAD_RESERVED_KEYS if key in options]
+                if reserved:
+                    raise ValueError(f"{where}.{name} 不能寫 {reserved}：由 bot 決定")
+                args = options.get("llamacpp_args", "")
+                if not isinstance(args, str):
+                    raise ValueError(f"{where}.{name}.llamacpp_args 要是一串文字")
+                try:
+                    tokens = shlex.split(args)
+                except ValueError as exc:
+                    raise ValueError(f"{where}.{name}.llamacpp_args 讀不懂（{exc}）") from exc
+                managed = sorted({token.split("=", 1)[0] for token in tokens} & LEMONADE_MANAGED_FLAGS)
+                if managed:
+                    raise ValueError(f"{where}.{name}.llamacpp_args 不能帶後端自己管的旗標 {managed}")
         return self
 
 

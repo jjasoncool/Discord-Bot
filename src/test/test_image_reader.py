@@ -25,6 +25,8 @@
   - 開了分段：主模型拿到讀字結果與縮圖；主模型失敗就回讀字模型的原文
   - 一個畫面大小的圖給讀字模型時放大、分格，每格的輸出長度照放大後的大小算；主模型自己看時不放大、整張給
   - 只有一塊的圖（放大後）寫不完時，分兩塊重讀也照原本的倍率
+  - 設定檔：讀字模型的載入參數只能放 ocr_model 那一顆、要明寫 merge_args false 與放哪張卡、不帶後端自己管的旗標、
+    不寫模型名稱與存不存、不能同時換入；讀字模型放進 model_load_options 的錯誤指向新欄位
 
 執行：
     cd src && python -m unittest test.test_image_reader -v
@@ -651,9 +653,39 @@ class OcrModelConfigTest(unittest.TestCase):
 
     def test_ocr_model_in_load_options_is_rejected(self):
         from pydantic import ValidationError
-        with self.assertRaises(ValidationError):
+        with self.assertRaises(ValidationError) as caught:
             self.config({"main": {"ctx_size": 65536}, "ocr": {"ctx_size": 4096}})
+        self.assertIn("ocr_load_options", caught.exception.errors()[0]["msg"], "錯誤訊息指向讀字模型自己的載入參數")
         self.assertEqual(self.config({"main": {"ctx_size": 65536}}).ocr_model.strip(), "ocr")
+
+    def test_ocr_load_options_rules(self):
+        """讀字模型的載入參數寫錯，bot 自己載入時就會失敗，這版後端載入失敗會清空全部模型：寫錯就整份不採用。"""
+        from pydantic import ValidationError
+        from sys_settings.llm_settings import BackendProfile, LLMRuntimeConfig
+        good = {"ctx_size": 8192, "llamacpp_args": "--spec-type none --parallel 1", "llamacpp_device": "vulkan1",
+                "merge_args": False}
+
+        def config(options, *, ocr_model=" ocr ", swap=()):
+            return LLMRuntimeConfig(backend="lemonade", model="main", embed_model="emb", ocr_model=ocr_model,
+                                    backends={"lemonade": BackendProfile(ocr_load_options=options, swap_in_models=list(swap))})
+
+        self.assertEqual(config({"ocr": good}).backends["lemonade"].ocr_load_options["ocr"]["llamacpp_device"], "vulkan1")
+        bad = {
+            "沒有讀字模型": dict(options={"ocr": good}, ocr_model=None),
+            "不是讀字模型": dict(options={"main": good}),
+            "沒寫 merge_args": dict(options={"ocr": {k: v for k, v in good.items() if k != "merge_args"}}),
+            "merge_args 是 true": dict(options={"ocr": dict(good, merge_args=True)}),
+            "沒寫放哪張卡": dict(options={"ocr": {k: v for k, v in good.items() if k != "llamacpp_device"}}),
+            "後端自己管的旗標": dict(options={"ocr": dict(good, llamacpp_args="--parallel 1 --ctx-size 4096")}),
+            "旗標寫成等號": dict(options={"ocr": dict(good, llamacpp_args="--device=vulkan0")}),
+            "寫了存不存": dict(options={"ocr": dict(good, save_options=True)}),
+            "寫了模型名稱": dict(options={"ocr": dict(good, model_name="other")}),
+            "引號不成對": dict(options={"ocr": dict(good, llamacpp_args="--chat-template-kwargs '{")}),
+            "同時換入": dict(options={"ocr": good}, swap=("ocr",)),
+        }
+        for label, case in bad.items():
+            with self.subTest(label), self.assertRaises(ValidationError):
+                config(case["options"], ocr_model=case.get("ocr_model", " ocr "), swap=case.get("swap", ()))
 
     def test_resolve_ocr_model_trims_and_blank_means_none(self):
         from services.llm_service import LLMService
