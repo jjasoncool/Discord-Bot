@@ -14,8 +14,8 @@
   - 取消：模型呼叫前已取消就不叫模型、不送回覆；生成途中取消就中斷、不送；不是使用者按的取消（底層連帶取消）
     回「這次沒有順利回答」而且不往外丟
   - 記錄：回應歷史帶 trace_id、模型、think、三種 meta、錯誤類型；prompt 紀錄與 debug 紀錄各寫一筆
-  - 高階（Claude）：系統提示詞照 Claude 組；叫模型的 task 裡有這題的帳（乾爹工作區、askai_premium、發問者、trace_id、
-    思考中等、最後一則下快取點），上限至少 16K；網搜備援記在發問者；不標記前景活動。送出的只有發問者本人的卡：
+  - 高階（Claude）：一律開成一件 Hermes 的對話工作、不叫 bot 自己的模型；系統提示詞照 Claude 組；那件記這題的帳（乾爹
+    工作區、askai_premium、發問者、trace_id）、思考中等、上限至少 16K；網搜備援記在發問者；不標記前景活動。送出的只有發問者本人的卡：
     別人的卡、名字對照、最近被刪的訊息都不帶，被 @ 的人換成「不提供」的提示。回答標出高階用的模型
   - 高階沒答（額度、斷線、總開關、帳寫不進去）：照收好的上下文改用本地模型再答一次、兩次都記，最後一句小字講原因
     （個人額度和總池分開講）；被 Claude 擋下就照它的拒絕，不改用本地。發問者自己新跨過的額度門檻加在最後
@@ -95,9 +95,8 @@ class _FakeLLM:
         self.raise_cancel = False
         self.models = ["主模型"]      # 每問一次拿下一個、問完停在最後一個：放兩個＝一題中途有人換了模型
         self.model_asked = 0
-        self.results: list[GenerateReplyResult] = []   # 有放就依序回（高階沒答、改用本地再答一次）
-        self.claude_calls = []        # 每次叫模型時生效的 Claude 帳（`claude_call`）
-        self.during_call = None       # 叫模型時順便做的事（例如結算時跨過額度門檻）
+        self.results: list[GenerateReplyResult] = []   # 有放就依序回
+        self.during_call = None       # 叫模型時順便做的事（收到這次的參數）
         self.bundles = []             # 交給 Hermes 那條組過的 prompt
 
     def prompt_bundle(self, prompt, system=None, *, tool_instructions="", has_tools=False, **context):
@@ -119,9 +118,8 @@ class _FakeLLM:
 
     async def generate_reply(self, **kwargs):
         self.calls.append(kwargs)
-        self.claude_calls.append(llm_service._CLAUDE_CALL.get())
         if self.during_call is not None:
-            self.during_call(self.claude_calls[-1])
+            self.during_call(kwargs)
         if self.raise_cancel:
             raise asyncio.CancelledError()
         if self.block is not None:
@@ -179,7 +177,7 @@ class _Harness:
         self.foreground = 0          # 標記前景（本地大模型）活動幾次
         self.switch = SimpleNamespace(askai_web_search_mode=web_mode, askai_intel_search_mode=intel_mode,
                                       askai_rerank_mode="off", askai_chat_search_mode=chat_mode,
-                                      askai_image_read_mode=image_mode, claude_route="direct")
+                                      askai_image_read_mode=image_mode)
         self.chat_tool_kwargs = None
         self.web_tool_kwargs = None
         self.web_tool_calls = [{"kind": "general", "query": "q"}]   # 網搜工具的呼叫紀錄
@@ -605,37 +603,32 @@ def _claude_failed(kind, detail=None):
 
 
 class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
-    """/askai 高階（Claude）這一題怎麼收資料、怎麼送、沒答時怎麼改用本地。"""
+    """/askai 高階（Claude，經 Hermes）這一題怎麼收資料、怎麼送、沒答時怎麼改用本地。"""
 
     def _harness(self, **kwargs):
-        h = _Harness(**kwargs)
-        stack = contextlib.ExitStack()
-        for patch in h.patches():
-            stack.enter_context(patch)
-        self.addCleanup(stack.close)
-        return h
+        return _premium_harness(self, **kwargs)
 
     async def test_the_question_goes_to_claude_billed_to_the_asker(self):
         h = await self._harness(web_mode="tool").run(question="今汐怎麼配隊", model=SONNET)
         self.assertEqual([SONNET], h.system_models, "系統提示詞照 Claude 組（不接只給本地的守則）")
-        self.assertEqual((SONNET, f"SYSTEM:{SONNET}"), (h.prompt["model"], h.prompt["system"]))
-        call = h.llm.claude_calls[0]
-        self.assertIsNotNone(call, "叫模型的那個 task 裡要有這題的帳，不然 Claude 不送")
-        self.assertEqual((SPONSOR, "askai_premium", "1111"), (call.charge.workspace, call.charge.feature, call.charge.user_id))
-        self.assertTrue(call.charge.ref.startswith("ask-"), "帳上記這題的 trace_id")
-        self.assertEqual(("medium", True), (call.effort, call.cache_tail))
-        self.assertGreaterEqual(h.prompt["max_tokens"], 16000, "Claude 的上限連思考一起算，不能用本地的回答上限")
-        self.assertIsNone(llm_service._CLAUDE_CALL.get(), "帳只在這題的 task 裡生效")
+        self.assertEqual(f"SYSTEM:{SONNET}", h.llm.bundles[0]["system"])
+        self.assertEqual([], h.llm.calls, "不叫 bot 自己的模型")
+        spec = h.jobs.specs[0]
+        self.assertEqual(SONNET, spec.model)
+        self.assertEqual((SPONSOR, "askai_premium", "1111"), (spec.charge.workspace, spec.charge.feature, spec.charge.user_id))
+        self.assertTrue(spec.charge.ref.startswith("ask-"), "帳上記這題的 trace_id")
+        self.assertEqual({"reasoning_effort": "medium"}, spec.model_options)
+        self.assertGreaterEqual(spec.max_output_tokens, 16000, "Claude 的上限連思考一起算，不能用本地的回答上限")
         self.assertEqual({(SPONSOR, "1111")}, {(c.workspace, c.user_id) for c in h.fallback_charges},
                          "網搜備援記在發問的乾爹")
         self.assertEqual("備援:sponsor", h.web_tool_kwargs["fallback"])
         self.assertEqual(0, h.foreground, "高階不用顯示卡，背景插話不必讓位")
-        self.assertIn("💬 **回答（高階 Sonnet 5.5）：** 回答在這", h.sent[0])
+        self.assertIn("💬 **回答（高階 Sonnet 5.5）：** Hermes 的回答", h.sent[0])
         self.assertEqual(SONNET, h.history[0]["model"])
 
     async def test_a_local_question_carries_no_claude_bill(self):
         h = await self._harness(web_mode="tool").run(question="今汐怎麼配隊")
-        self.assertEqual([None], h.llm.claude_calls)
+        self.assertEqual([], h.jobs.specs, "本地題不交給 Hermes")
         self.assertEqual([], h.fallback_charges, "本地題的網搜備援記在夜間工作區（模組載入時就建好）")
         self.assertIs(lc._LOCAL_WEB_FALLBACK, h.web_tool_kwargs["fallback"])
         self.assertEqual(1, h.foreground, "本地題開始時標記前景活動（結束那次在排隊工作者裡）")
@@ -657,7 +650,7 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         harness = self._harness()
         harness.deleted = ["[11/11 20:57] 乙#2222【已刪】: 打錯了"]
         h = await harness.run(question="<@2222> 跟 <@4444> 是誰", model=SONNET)
-        p = h.prompt
+        p = h.llm.bundles[0]
         self.assertIn("persona_summary: 甲#1111：愛講冷笑話", p["asker_profile"], "發問者本人的卡照送")
         self.assertIsNone(p["persona_context"], "別人的卡、名字對照（別人的暱稱）都不送")
         self.assertEqual(2, len(p["target_profiles"]), "被 @ 的人換成提示，不給卡")
@@ -680,14 +673,15 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         for failed, note in cases:
             with self.subTest(kind=failed.error_kind, detail=failed.error_detail):
                 harness = self._harness()
-                harness.llm.results = [failed]
+                harness.jobs.result = JobResult("j", "completed", output="",
+                                                failure=(failed.error_kind, failed.error_detail))
                 h = await harness.run(question="<@2222> 是誰", model=SONNET)
-                self.assertEqual([SONNET, "主模型"], [c["model"] for c in h.llm.calls], "Claude 沒答就改用本地再答一次")
+                self.assertEqual(1, len(h.jobs.specs))
+                self.assertEqual(["主模型"], [c["model"] for c in h.llm.calls], "Claude 沒答就改用本地再答一次")
                 self.assertEqual([SONNET, "主模型"], h.system_models, "系統提示詞照本地模型重組")
-                self.assertEqual("SYSTEM", h.llm.calls[1]["system"])
-                self.assertIsNone(h.llm.claude_calls[1], "本地那次不帶 Claude 的帳")
-                self.assertEqual(lc.ASKAI_SETTINGS.answer_max_tokens, h.llm.calls[1]["max_tokens"])
-                self.assertEqual(h.llm.calls[0]["target_profiles"], h.llm.calls[1]["target_profiles"],
+                self.assertEqual("SYSTEM", h.llm.calls[0]["system"])
+                self.assertEqual(lc.ASKAI_SETTINGS.answer_max_tokens, h.llm.calls[0]["max_tokens"])
+                self.assertEqual(h.llm.bundles[0]["target_profiles"], h.llm.calls[0]["target_profiles"],
                                  "照收好的上下文答（不再去拿別人的卡）")
                 self.assertEqual(1, h.foreground, "改用本地時才標記前景活動")
                 self.assertEqual([failed.error_kind, None], [r["error_kind"] for r in h.history], "兩次都記")
@@ -702,26 +696,18 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual([], private)
 
-    async def test_a_claude_refusal_stands_and_the_local_model_does_not_answer(self):
-        harness = self._harness()
-        harness.llm.results = [_claude_failed("claude_refusal", "general_harms")]
-        h = await harness.run(question="越界的問題", model=SONNET)
-        self.assertEqual(1, len(h.llm.calls))
-        self.assertIn(llm_service.CLAUDE_REPLIES["claude_refusal"], h.sent[0])
-        self.assertNotIn("-# ", h.sent[0])
-
     async def test_cancelling_during_the_local_retry_sends_nothing(self):
         harness = self._harness()
         cancel = asyncio.Event()
-        harness.llm.results = [_claude_failed("claude_unavailable")]
-        harness.llm.during_call = lambda call: cancel.set() if call is None else None
+        harness.jobs.result = JobResult("j", "start_failed")
+        harness.llm.during_call = lambda kwargs: cancel.set()      # 只有本地接手那次叫 bot 自己的模型
         h = await harness.run(question="嗨", model=SONNET, cancel_event=cancel)
-        self.assertEqual(2, len(h.llm.calls))
+        self.assertEqual(1, len(h.llm.calls))
         self.assertEqual([], h.sent)
 
     async def test_the_askers_own_quota_notices_go_only_to_the_asker(self):
         harness = self._harness()
-        harness.llm.during_call = lambda call: call.notices.extend([
+        harness.jobs.result = JobResult("j", "completed", output="答案", notices=[
             Notice("user:1111", 0.8, 8.02, 10.0), Notice("pool", 0.8, 80.5, 100.0), Notice("user:2222", 1.0, 10.1, 10.0)])
         h = await harness.run(question="嗨", model=SONNET)
         self.assertNotIn("乾爹額度", h.sent[0], "/askai 的回答是公開的：額度不放在回答裡")
@@ -786,19 +772,24 @@ class _FakeChatJobs:
         return self.result or JobResult(job_id=spec.job_id, status="completed", output="Hermes 的回答")
 
 
+def _premium_harness(test, **kwargs):
+    """高階題的測試台：Claude 總開關開著，交給 Hermes 的對話工作換成假的（`h.jobs`）。"""
+    h = _Harness(**kwargs)
+    h.switch.claude_mode = "on"
+    stack = contextlib.ExitStack()
+    for patch in h.patches():
+        stack.enter_context(patch)
+    test.addCleanup(stack.close)
+    h.jobs = h.cog._hermes_chat = _FakeChatJobs()
+    return h
+
+
 class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
-    """開關 claude_route 是 hermes：高階題開成一件 Hermes 的對話工作，不叫 bot 自己的工具輪；結果照直接打 Claude 的
-    方式送出或改用本地（原因、額度門檻、網搜來源一樣）；按取消就叫停那件。"""
+    """高階題開成一件 Hermes 的對話工作，不叫 bot 自己的工具輪；結果照 `generate_reply` 的樣子送出或改用本地
+    （原因、額度門檻、網搜來源一樣）；按取消就叫停那件。"""
 
     def _harness(self, **kwargs):
-        h = _Harness(**kwargs)
-        h.switch.claude_route, h.switch.claude_mode = "hermes", "on"
-        stack = contextlib.ExitStack()
-        for patch in h.patches():
-            stack.enter_context(patch)
-        self.addCleanup(stack.close)
-        h.jobs = h.cog._hermes_chat = _FakeChatJobs()
-        return h
+        return _premium_harness(self, **kwargs)
 
     async def test_the_question_becomes_one_chat_job(self):
         h = await self._harness(web_mode="tool", intel_mode="on", chat_mode="on").run(question="今汐怎麼配隊", model=SONNET)
@@ -876,8 +867,9 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
         h = self._harness()
         h.jobs.result = JobResult("j", "completed", output="", refusal="cyber")
         await h.run(question="越界的問題", model=SONNET)
-        self.assertEqual([], h.llm.calls)
+        self.assertEqual([], h.llm.calls, "不改用本地")
         self.assertIn(llm_service.CLAUDE_REPLIES["claude_refusal"], h.sent[0])
+        self.assertNotIn("-# ", h.sent[0])
 
     async def test_a_failed_check_before_sending_starts_no_job(self):
         h = self._harness()

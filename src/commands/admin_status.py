@@ -508,13 +508,11 @@ async def image_read_retest(bot, key: str) -> RetestResult:
 # ---------- Claude API、Claude 預算 ----------
 
 def claude_api_status(bot) -> Status:
-    """金鑰、總開關、停用中、上次成功與上次錯誤；不打網路（重測才列一次模型，不花錢）。"""
+    """金鑰、總開關、上次成功與上次錯誤；不打網路（重測才列一次模型，不花錢）。"""
     state = llm_service.claude_status()
     mode = switches.current().claude_mode
     if not state["keys"]:
         return Status("ok", f"沒設金鑰：不用 Claude（總開關 {mode}）")
-    if state["disabled"]:
-        return Status("alert", "用量帳寫不進去，Claude 停用到重啟（看資料庫那一項）")
     keys = "、".join(state["keys"])
     if state.get("error_kind") and state.get("error_at", 0) > state.get("ok_at", 0):
         level = "alert" if state.get("alert") else "watch"

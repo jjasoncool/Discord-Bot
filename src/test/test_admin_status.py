@@ -8,7 +8,7 @@
   不另發訊息
 - 面板整體顏色跟最壞的那項走；標題下寫幾項要處理、幾項觀察、幾項正常
 - 全部重測：每一項各重測一次（模型後端排最後）、結果寫在面板最上面、整個面板重畫；一項出錯不中斷
-- Claude API：沒金鑰＝綠（不用 Claude）、停用中＝紅、上次失敗比上次成功晚＝要人處理的紅、其他黃；重測列模型不花錢。
+- Claude API：沒金鑰＝綠（不用 Claude）、上次失敗比上次成功晚＝要人處理的紅、其他黃；重測列模型不花錢。
   Claude 預算：讀最近一次算到的這期總額已用與今天的額度（不查資料庫），用到第一個提醒門檻（照設定檔）黃、用完紅，
   個人用完不算；結算日沒設時至少黃、第一句請群主去主控台設，重測也不算好；重測查一次總覽
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
@@ -670,7 +670,7 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
 
 class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.state = {"keys": ["sponsor"], "disabled": False}
+        self.state = {"keys": ["sponsor"]}
         for patcher in (mock.patch.object(admin_status.llm_service, "claude_status", lambda: dict(self.state)),
                         mock.patch.object(admin_status.switches, "current", lambda: SimpleNamespace(claude_mode="on")),
                         mock.patch.dict(admin_status._LAST_PROBE, clear=True)):
@@ -681,9 +681,7 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
         now = time.time()
         self.state["keys"] = []
         self.assertEqual(admin_status.claude_api_status(None).level, "ok")
-        self.state.update(keys=["sponsor"], disabled=True)
-        self.assertEqual(admin_status.claude_api_status(None).level, "alert")
-        self.state.update(disabled=False, ok_at=now - 60, error_kind="credit", error_at=now - 10, alert=True)
+        self.state.update(keys=["sponsor"], ok_at=now - 60, error_kind="credit", error_at=now - 10, alert=True)
         status = admin_status.claude_api_status(None)
         self.assertEqual(status.level, "alert")
         self.assertIn("credit", status.text)

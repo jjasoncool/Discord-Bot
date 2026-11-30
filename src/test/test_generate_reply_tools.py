@@ -19,9 +19,8 @@
   - 沒給工具、或工具清單是空的：跟原本一樣一問一答
   - 模型呼叫失敗：一樣回友善錯誤訊息（和沒有工具的路徑共用）
   - askai_prompt.txt 記到的內容包含工具呼叫與結果
-  - Claude 的模型：工具輪把 Claude 原本的區塊（思考含簽章）原封放回下一輪；查滿輪數還想查時，最後那次照帶同一份
-    工具、改 tool_choice none，不改用不帶工具的呼叫；第一次呼叫失敗、想太久、答案被切都不重答（一題只付一次錢）；
-    Claude 沒答時回 `claude_` 開頭的 error_kind 與給人看的一句（拒答與額度用完各有一句）
+  - Claude 的模型在 bot 裡不送（一律經 Hermes）：送出前就擋下、不碰本地後端與閘門；`generate_reply` 回
+    `claude_unavailable`（細節 `not_via_hermes`）與給人看的一句，不走任何退路（不帶工具重問、退成 PNG、關思考重答）
 
 執行：
     cd src && python -m unittest test.test_generate_reply_tools -v
@@ -43,7 +42,6 @@ from llm.client.http_client import LlmTimeoutError  # noqa: E402
 from services.llm_service import LLMAPIError, TOOL_ROUNDS_NUDGE, TRUNCATED_NOTE  # noqa: E402
 from llm.prompt.prompt_builder import PromptBundle  # noqa: E402
 from services.llm_service import CLAUDE_REPLIES, ChatMessageResult, ClaudeUnavailable, LLMService  # noqa: E402
-from llm.client.anthropic_client import CLAUDE_BLOCKS_KEY  # noqa: E402
 
 BUNDLE = PromptBundle(messages=[{"role": "system", "content": "你是 bot"}, {"role": "user", "content": "深塔多久重置？"}],
                       prompt_record_log="PROMPT")
@@ -606,7 +604,6 @@ class SharedPiecesTests(unittest.TestCase):
         alerts = []
         with mock.patch.object(ls, "switches", SimpleNamespace(current=lambda: SimpleNamespace(claude_mode="on"))), \
                 mock.patch.object(ls, "local_guardrails_text", lambda: "只給本地"), \
-                mock.patch.object(ls, "_claude_disabled", False), \
                 mock.patch.object(ls.owner_alerts, "emit", lambda *a, **k: alerts.append(a[:2])):
             ls.check_claude_request(["人設"], "claude-x")
             with self.assertRaises(ClaudeUnavailable) as ctx:
@@ -621,11 +618,9 @@ class SharedPiecesTests(unittest.TestCase):
     def test_claude_ready_kind(self):
         from services import llm_service as ls
 
-        for mode, disabled, kind in (("on", False, None), ("off", False, "claude_off"), ("off", True, "claude_off"),
-                                     ("on", True, "claude_ledger")):
-            with self.subTest(mode=mode, disabled=disabled), \
-                    mock.patch.object(ls, "switches", SimpleNamespace(current=lambda: SimpleNamespace(claude_mode=mode))), \
-                    mock.patch.object(ls, "_claude_disabled", disabled):
+        for mode, kind in (("on", None), ("off", "claude_off")):
+            with self.subTest(mode=mode), \
+                    mock.patch.object(ls, "switches", SimpleNamespace(current=lambda: SimpleNamespace(claude_mode=mode))):
                 self.assertEqual(kind, ls.claude_ready_kind())
                 if kind is None:
                     ls._claude_ready()
@@ -636,7 +631,7 @@ class SharedPiecesTests(unittest.TestCase):
 
 
 class HermesMappingTests(unittest.TestCase):
-    """一題交給 Hermes：送的跟直接打 Claude 是同一份；做完的樣子換成 `generate_reply` 一樣的結果、`local_reason` 照用。"""
+    """一題交給 Hermes：送的跟本地模型收到的是同一份；做完的樣子換成 `generate_reply` 一樣的結果、`local_reason` 照用。"""
 
     def bundle(self, images=None):
         user = {"role": "user", "content": "<latest>問題</latest>"}
@@ -654,7 +649,7 @@ class HermesMappingTests(unittest.TestCase):
         self.assertEqual("人設與規則", instructions)
         parts = message[0]["content"]
         self.assertEqual("user", message[0]["role"])
-        self.assertEqual(["image_url", "image_url", "text"], [p["type"] for p in parts], "圖在文字前面，跟直接打 Claude 一樣")
+        self.assertEqual(["image_url", "image_url", "text"], [p["type"] for p in parts], "圖在文字前面")
         self.assertTrue(all(p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts[:2]), "GIF 轉成 PNG")
         self.assertEqual("<latest>問題</latest>", parts[2]["text"])
 
@@ -683,71 +678,48 @@ class HermesMappingTests(unittest.TestCase):
             with self.subTest(args=args):
                 result = hermes_reply_result(*args, self.bundle())
                 self.assertEqual((kind, detail, reason), (result.error_kind, result.error_detail, local_reason(result)))
-                self.assertEqual(CLAUDE_REPLIES.get(kind, _CLAUDE_REPLY_DEFAULT), result.reply, "跟直接打 Claude 同一句")
+                self.assertEqual(CLAUDE_REPLIES.get(kind, _CLAUDE_REPLY_DEFAULT), result.reply, "跟 generate_reply 同一句")
 
 
-class ClaudeToolLoopTests(unittest.IsolatedAsyncioTestCase):
-    """只借用 GenerateReplyToolTests 的假服務與 `ask`，不繼承它的測試（那些是本地模型的退路）。"""
+class ClaudeOnlyViaHermesTests(unittest.IsolatedAsyncioTestCase):
+    """Claude 的模型交到 bot 的送出路徑：送出前擋下，不會被當成本地模型的名稱送到後端。"""
 
     ask = GenerateReplyToolTests.ask
 
     def setUp(self):
         GenerateReplyToolTests.setUp(self)
+        self.blocked = ClaudeUnavailable("Claude 只經 Hermes 送", kind="claude_unavailable", detail="not_via_hermes")
         self.svc._resolve_runtime_model = lambda model: "claude-x"
-        patcher = mock.patch("services.llm_service.is_claude_model", lambda model: model == "claude-x")
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
-    async def test_claude_blocks_go_back_untouched_in_the_next_round(self):
-        blocks = [{"type": "thinking", "thinking": "", "signature": "s1"},
-                  {"type": "tool_use", "id": "c1", "name": "search", "input": {}}]
-        self.replies = [ChatMessageResult(content="", tool_calls=[call("c1")], finish_reason="tool_calls", usage={},
-                                          replay=blocks), says("兩週重置")]
-        result = await self.ask(FakeRunner())
-        self.assertEqual(result.reply, "兩週重置")
-        assistant = [m for m in self.model_calls[1]["messages"] if m.get("role") == "assistant"][0]
-        self.assertIs(assistant[CLAUDE_BLOCKS_KEY], blocks)
+    async def test_the_send_path_refuses_a_claude_model_before_the_backend(self):
+        from services import llm_service as ls
 
-    async def test_the_last_answer_keeps_the_tools_and_forbids_calling_them(self):
-        self.replies = [wants(call("c1")), wants(call("c2")), wants(call("c3")), says("就查到的回答")]
-        result = await self.ask(FakeRunner(), max_tool_rounds=1)
-        self.assertEqual(result.reply, "就查到的回答")
-        self.svc.chat_raw.assert_not_awaited()
-        last = self.model_calls[-1]
-        self.assertEqual((last["tools"], last["tool_choice"]), (TOOLS, {"type": "none"}))
+        svc = LLMService.__new__(LLMService)
+        svc._client = SimpleNamespace(chat_completion=mock.AsyncMock(side_effect=AssertionError("送到本地後端了")))
+        svc._needs_swap = lambda model: False
+        with mock.patch.object(ls, "is_claude_model", lambda model: model == "claude-x"), \
+                mock.patch.object(ls, "stream_exclusive", mock.Mock(side_effect=AssertionError("拿了 GPU 閘門"))):
+            with self.assertRaises(ClaudeUnavailable) as ctx:
+                await svc._chat_completion_checked(model="claude-x", messages=[{"role": "user", "content": "嗨"}],
+                                                   temperature=0.8, top_p=0.9, timeout=60, extra_body={}, trace_label="t")
+        self.assertEqual(("claude_unavailable", "not_via_hermes"), (ctx.exception.kind, ctx.exception.detail))
+        svc._client.chat_completion.assert_not_awaited()
 
-    async def test_no_fallbacks_for_claude(self):
-        for error in (ClaudeUnavailable("壞了", kind="claude_unavailable", detail="server"),
-                      LLMAPIError("沒產出", kind="length"), LLMAPIError("400", status=400)):
-            with self.subTest(kind=error.kind):
-                async def chat_with_tools(**kwargs):
-                    raise error
+    async def test_generate_reply_reports_it_without_any_fallback(self):
+        async def chat_with_tools(**kwargs):
+            raise self.blocked
 
-                self.svc.chat_with_tools = chat_with_tools
+        self.svc.chat_with_tools = chat_with_tools
+        self.svc.chat_raw = mock.AsyncMock(side_effect=self.blocked)
+        for runner in (FakeRunner(), None):
+            with self.subTest(tools=runner is not None):
+                self.svc.chat_raw.reset_mock()
                 with self.assertLogs("services.llm_service", "WARNING"):
-                    result = await self.ask(FakeRunner(), max_tokens=4096, images=["aGVsbG8="])
-                self.assertTrue(result.error_kind.startswith("claude_"), result.error_kind)
-                self.svc.chat_raw.assert_not_awaited()
-
-    async def test_a_cut_off_answer_is_not_answered_again(self):
-        self.replies = [says("答到一半", finish="length")]
-        result = await self.ask(FakeRunner(), max_tokens=4096)
-        self.assertTrue(result.reply.startswith("答到一半"))
-        self.assertTrue(result.reply.endswith(TRUNCATED_NOTE))
-        self.svc.chat_raw.assert_not_awaited()
-
-    async def test_refusal_and_quota_have_their_own_lines(self):
-        for kind, detail in (("claude_refusal", "general_harms"), ("claude_quota", "user"), ("claude_off", None)):
-            with self.subTest(kind=kind):
-                async def chat_with_tools(**kwargs):
-                    raise ClaudeUnavailable("x", kind=kind, detail=detail)
-
-                self.svc.chat_with_tools = chat_with_tools
-                with self.assertLogs("services.llm_service", "WARNING"):
-                    result = await self.ask(FakeRunner())
-                self.assertEqual(result.error_kind, kind)
-                self.assertEqual(result.error_detail, detail, "細節交給呼叫端（額度是個人還是總池）")
-                self.assertEqual(result.reply, CLAUDE_REPLIES.get(kind, "⚠️ Claude 暫時用不了，請稍後再試。"))
+                    result = await self.ask(runner, max_tokens=4096, images=["aGVsbG8="])
+                self.assertEqual(("claude_unavailable", "not_via_hermes"), (result.error_kind, result.error_detail))
+                self.assertEqual("⚠️ Claude 暫時用不了，請稍後再試。", result.reply)
+                self.assertEqual(0 if runner is not None else 1, self.svc.chat_raw.await_count,
+                                 "帶工具的那次不改用不帶工具的呼叫；不帶工具的只送一次（不退成 PNG 重送）")
 
 
 if __name__ == "__main__":

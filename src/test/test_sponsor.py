@@ -1101,9 +1101,8 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(rs, "switches", SimpleNamespace(current=lambda: self.switch)))
         from services import llm_service
         self.llm_service = llm_service
-        # 能不能送照真的 claude_ready_kind 判：總開關看同一個 switch、停用中看 _claude_disabled
+        # 能不能送照真的 claude_ready_kind 判：總開關看同一個 switch
         self.enterContext(mock.patch.object(llm_service, "switches", SimpleNamespace(current=lambda: self.switch)))
-        self.enterContext(mock.patch.object(llm_service, "_claude_disabled", False))
         self.enterContext(mock.patch.object(llm_service, "claude_unreachable", lambda: self.unreachable))
         self.enterContext(mock.patch.object(rs.hot_files, "read_text", lambda path, label=None: "研究規則"))
 
@@ -1134,9 +1133,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("暫停收單", await self.research.order(OWNER, THREAD, "題目"))
         self.switch.sponsor_research_mode, self.switch.claude_mode = "on", "off"
         self.assertIn("線上模型暫停中", await self.research.order(OWNER, THREAD, "題目"))
-        self.switch.claude_mode, self.llm_service._claude_disabled = "on", True
-        self.assertIn("暫時用不了", await self.research.order(OWNER, THREAD, "題目"))
-        self.llm_service._claude_disabled, self.unreachable = False, True
+        self.switch.claude_mode, self.unreachable = "on", True
         self.assertIn("連不上", await self.research.order(OWNER, THREAD, "題目"))
         self.unreachable = False
         self.assertIn("自己的乾爹串", await self.research.order(OTHER, THREAD, "題目"))

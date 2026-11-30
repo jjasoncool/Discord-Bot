@@ -19,7 +19,7 @@
 - `Quote`、`Reply`；`RULES_PATH`：給 Hermes 的規則（`hermes_rules.txt`，每件當 instructions 交出去）。
 
 規則：
-- 收單與開跑都要：`claude_mode` 開著、Claude 沒停用、最近十分鐘打 Claude 沒有失敗（連不上就不收單、排著的先不跑）；
+- 收單與開跑都要：`claude_mode` 開著、最近十分鐘打 Claude 沒有失敗（連不上就不收單、排著的先不跑）；
   收單另外要 `sponsor_research_mode` 開著（關了不收新單，排著的照跑）。只在自己的乾爹串下單。
 - 額度：剩的＝min(這位乾爹今天的上限−這期已用−自己的預留, 這期總額−這期全部已用−所有研究的預留)（上限與總額照
   `ClaudeLedger.budget_today`：總額是乾爹與夜間共用的，每人上限這期最後幾天會放寬）；預留＝還沒過期的報價與排著的研究

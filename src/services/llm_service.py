@@ -15,22 +15,21 @@
 - `ModelSwapError`：換模型沒做成、請求沒送出。
 - `log_llm_usage(trace, model, completion)`：每個請求一行用量紀錄。
 - `collect_reasoning()`：一段期間裡模型回應的思考內容（插話的紀錄檔用）。
-- `ClaudeCall`／`claude_call(call)`：這段期間（同一個 task 裡）送 Claude 的請求算誰的、思考深淺、輸出上限、快取點；
-  模型是 Claude 清單裡的那顆（`is_claude_model`）時，請求改走 Claude，沒包在 `claude_call` 裡就不送（`claude_unbilled`）。
-- `claude_input_tokens(system, messages, tools=)`：預扣用的輸入估計（直接打 Claude 與轉送端點共用；圖一張照上限算，其餘照
+- `ClaudeCall`：交給 Hermes 的一題算誰的、思考深淺、輸出上限；花費、新跨過的門檻、網搜來源、查了什麼收回這裡。
+- `claude_input_tokens(system, messages, tools=)`：預扣用的輸入估計（轉送端點用；圖一張照上限算，其餘照
   UTF-8 位元組 ÷ `CLAUDE_BYTES_PER_TOKEN`）。
 - `LLMService.prompt_bundle(prompt, system, tool_instructions=, has_tools=, **context)`：組一題的 prompt bundle（`generate_reply`
-  用它，交給 Hermes 的對話也用同一份）；`PROMPT_FIELDS`：`generate_reply` 的參數裡屬於 prompt 的那幾個。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、停用中、
+  用它，交給 Hermes 的對話也用同一份）；`PROMPT_FIELDS`：`generate_reply` 的參數裡屬於 prompt 的那幾個。`check_claude_request(system_texts, model)`：送 Claude 前的檢查（總開關、
   只給本地的守則）；`claude_failure_result(kind, detail, log, messages)`：Claude 沒答的結果。
 - `hermes_job_input(bundle)` → （instructions, input）：一題交給 Hermes 時送什麼；`hermes_reply_result(status, output, failure,
-  refusal, bundle)`：Hermes 做完的樣子換成 `GenerateReplyResult`（種類跟直接打 Claude 的一樣，`local_reason` 照用；算不算
+  refusal, bundle)`：Hermes 做完的樣子換成 `GenerateReplyResult`（沒答時是 `claude_` 開頭的種類，`local_reason` 照用；算不算
   回答照 `services.hermes_jobs.answered`）。
 - `ClaudeUnavailable`：Claude 這次沒送出或沒答（`kind` 以 `claude_` 開頭），`generate_reply` 回同名的 `error_kind`
   （細節在 `error_detail`：額度是哪個上限、API 錯誤的種類），呼叫端照它決定要不要改用本地模型。
-- `note_claude_outcome(error_kind=)`：別的出口（轉送端點）打 Claude 的結果記進同一份狀態；`claude_unreachable()`：最近一次是失敗、
-  而且就在十分鐘內（交辦研究看這個決定收不收單）；`claude_ready_kind()`：現在不能送的種類（總開關關著、停用中），能送回 None
+- `note_claude_outcome(error_kind=)`：轉送端點打 Claude 的結果記進狀態；`claude_unreachable()`：最近一次是失敗、
+  而且就在十分鐘內（交辦研究看這個決定收不收單）；`claude_ready_kind()`：現在不能送的種類（總開關關著），能送回 None
   （送出前的檢查與交辦研究、夜間共用）。
-- `claude_status()`：狀態面板讀的現況（有沒有金鑰、是不是停用中、上次成功與上次 API 錯誤）；`claude_probe()`：列一次模型
+- `claude_status()`：狀態面板讀的現況（哪幾個工作區有金鑰、上次成功與上次 API 錯誤；不打網路）；`claude_probe()`：列一次模型
   （不花錢）看金鑰與網路通不通。
 
 規則：
@@ -41,11 +40,9 @@
   `ModelSwapError`（`generate_reply` 回 `error_kind="model_swap"`），暫停換入 `ModelSwapSettings.pause_seconds`、通知群主，呼叫端自己決定要不要改用主模型。
 - 後端之間的差異（思考設定的寫法、載入、自癒）交給 `llm.client.backend_admin` 與各家 admin；這裡只看能力（admin 有沒有那個方法），
   不認得後端名字。
-- Claude（`is_claude_model`）：不拿 GPU 閘門、不載入模型。送出前看總開關（`claude_mode`）、確認系統提示詞沒有混進只給本地模型
-  的守則、照工作區預扣（`services.claude_usage`）；回來照實際跑的模型結算，提醒門檻收進 `ClaudeCall.notices`。現有的退路
-  （帶圖失敗退成 PNG 重送、想太久關掉思考重答、帶工具失敗改不帶工具重問）都不走：一題只付一次錢。查滿輪數還想查時，
-  最後那次照帶同一份工具、改 `tool_choice: none`（中途拿掉工具會讓前面的思考區塊失效）。Claude 擋下（拒答）時照實回報
-  （`claude_refusal`），不改叫本地模型代答。結算寫不進去就停用 Claude 到重啟、通知群主：花了錢沒記到，額度就不準。
+- Claude（`is_claude_model`）一律經 Hermes 打（`commands.llm_commands.LLMCommands.tool_reply` 開成對話工作），這裡不送：
+  模型是 Claude 的請求在送出前丟 `ClaudeUnavailable(kind="claude_unavailable", detail="not_via_hermes")`，不會被送到本地
+  後端。交給 Hermes 前一定過 `check_claude_request`；預扣、結算、上游的錯在轉送端點（`services.llm_proxy.ClaudeRelay`）。
 
 例外與決策：
 - 換模型而不是讓後端自己擠：後端同時只能載兩顆對話模型、顯示卡也放不下第三顆，讓它照最久沒用的規則擠會擠掉讀字模型，
@@ -73,10 +70,7 @@ from pathlib import Path
 from llm.client.gpu_gate import GpuBusy, current_owner, gpu_exclusive, stream_exclusive, wait_at_most
 from llm.client.backend_admin import admin_for, chat_style_for, snapshot_probes
 from llm.client.embedding_client import make_safe_llm_embedding
-from llm.client.anthropic_client import (
-    CLAUDE_BLOCKS_KEY, PERSONAL_BLOCK_KEY, ClaudeCallError, ClaudeClient, ClaudeReply, image_data_url, to_claude_messages,
-    to_claude_tools,
-)
+from llm.client.anthropic_client import ClaudeCallError, ClaudeClient, image_data_url
 from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_arguments, has_tool_call_text, tool_message
 from llm.preprocess.vision_image import is_universal_image, to_png_first_frame
 from llm.prompt.prompt_builder import build_prompt_bundle, local_guardrails_text
@@ -91,7 +85,6 @@ from llm.client.http_client import (
 
 from sys_settings import switches
 from sys_settings.llm_settings import (
-    LLM_RUNTIME_CONFIG_PATH,
     ClaudeSettings,
     LLMRuntimeConfig,
     LLMServiceSettings,
@@ -100,9 +93,7 @@ from sys_settings.llm_settings import (
     load_context_safety_rules,
     load_llm_runtime_config,
 )
-from services.claude_usage import (
-    Charge, LedgerError, Notice, QuotaExceeded, estimate_usd, get_ledger, parts_from_usage,
-)
+from services.claude_usage import Charge, Notice
 from utils import owner_alerts
 from utils.background_tasks import spawn
 
@@ -142,40 +133,24 @@ def collect_reasoning() -> Iterator[list[str]]:
 
 @dataclass
 class ClaudeCall:
-    """送 Claude 的請求算誰的、怎麼送：`effort` 思考深淺（乾爹串 low、/askai 高階 medium）、`max_tokens` 沒給時的輸出上限
-    （思考也算在裡面，至少留 16K）、`cache_ttl` system 的快取時間、`cache_tail` 最後一則 user 要不要也下快取點（同一題的
-    工具輪適合，聊天的滑動視窗不要）。`notices` 收結算時新跨過的提醒門檻、`spent_usd` 收這段期間花了多少、`sources`
-    收交給 Hermes 時用到的 Claude 網搜來源（直接打的網搜來源記在網搜工具的呼叫紀錄）、`lookups` 收交給 Hermes 時在
-    search-mcp 查了什麼（/askai 收夜間資料庫的候選用；不進回應紀錄）。"""
+    """交給 Hermes 的一題算誰的、怎麼送：`effort` 思考深淺（乾爹串 low、/askai 高階 medium）、`max_tokens` 輸出上限
+    （思考也算在裡面，至少留 16K）。`notices` 收結算時新跨過的提醒門檻、`spent_usd` 收這題花了多少、`sources`
+    收用到的 Claude 網搜來源、`lookups` 收在 search-mcp 查了什麼（/askai 收夜間資料庫的候選用；不進回應紀錄）。"""
 
     charge: Charge
     effort: str = "medium"
     max_tokens: int = 16000
-    cache_ttl: str = "1h"
-    cache_tail: bool = False
     notices: list[Notice] = field(default_factory=list)
     spent_usd: float = 0.0
     sources: list[str] = field(default_factory=list)
     lookups: list[dict[str, str]] = field(default_factory=list)
 
 
-_CLAUDE_CALL: ContextVar[Optional[ClaudeCall]] = ContextVar("claude_call", default=None)
-
-
-@contextmanager
-def claude_call(call: ClaudeCall) -> Iterator[ClaudeCall]:
-    """這段期間（同一個 task 裡）送 Claude 的請求照 `call` 算帳與設定。"""
-    token = _CLAUDE_CALL.set(call)
-    try:
-        yield call
-    finally:
-        _CLAUDE_CALL.reset(token)
-
-
 class ClaudeUnavailable(LlmAPIError):
-    """Claude 這次沒送出或沒答：`kind` 是 `claude_off`（總開關關著）、`claude_unbilled`（沒說算誰的）、`claude_quota`
-    （上限不夠）、`claude_ledger`（帳寫不進去，停用中）、`claude_guardrail`（系統提示詞混進只給本地模型的守則）、
-    `claude_unavailable`（API 失敗，`detail` 是錯誤種類）、`claude_refusal`（Claude 擋下這題，`detail` 是類別）。"""
+    """Claude 這次沒送出或沒答：`kind` 是 `claude_off`（總開關關著）、`claude_quota`（上限不夠）、`claude_ledger`
+    （帳寫不進去）、`claude_guardrail`（系統提示詞混進只給本地模型的守則）、`claude_unavailable`（沒送成，`detail` 是
+    原因：API 錯誤的種類、Hermes 的狀態，或 `not_via_hermes`＝想在 bot 裡直接送）、`claude_refusal`（Claude 擋下這題，
+    `detail` 是類別）。"""
 
 
 #: Claude 這次沒答時給看回答的人的話（呼叫端會改用本地模型的就不會出現在群裡）
@@ -184,25 +159,18 @@ CLAUDE_REPLIES = {
     "claude_quota": "⚠️ 這期的 Claude 額度用完了。",
 }
 _CLAUDE_REPLY_DEFAULT = "⚠️ Claude 暫時用不了，請稍後再試。"
-#: Claude 的停止原因 → bot 沿用的 OpenAI 寫法
-_CLAUDE_FINISH = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls", "max_tokens": "length",
-                  "refusal": "refusal", "pause_turn": "stop"}
-#: 發問者資料在 system 裡的開頭（`build_prompt_bundle` 把它接在 system 最後）
-_PERSONAL_MARK = "\n\n<asker_profile>"
 #: 估輸入 token：UTF-8 幾個位元組算一個 token（中文一個字三個位元組、大約一個 token；英文會估多，預扣寧可多）；
 #: 一張圖照最大的算
 CLAUDE_BYTES_PER_TOKEN = 3
 _CLAUDE_IMAGE_TOKENS = 4800
 
-#: 結算寫不進去之後停用 Claude（到重啟為止）
-_claude_disabled = False
 _claude_client: Optional[ClaudeClient] = None
 #: 上次成功、上次 API 錯誤（種類、時間）：狀態面板讀
 _claude_last: dict[str, Any] = {}
 
 
 def note_claude_outcome(error_kind: Optional[str] = None, *, alert: bool = False) -> None:
-    """別的出口（轉送給 Hermes 的端點）打 Claude 的結果也記進狀態：成功記時間，失敗記種類與時間（狀態面板、交辦研究
+    """轉送給 Hermes 的端點打 Claude 的結果記進狀態：成功記時間，失敗記種類與時間（狀態面板、交辦研究
     「線上模型連不上就不收單」都讀這份）。"""
     if error_kind is None:
         _claude_last["ok_at"] = time.time()
@@ -217,10 +185,10 @@ def claude_unreachable(window_seconds: float = 600) -> bool:
 
 
 def claude_status() -> dict[str, Any]:
-    """狀態面板讀的現況：`keys`（哪幾個工作區有金鑰）、`disabled`、`ok_at`、`error_kind`、`error_at`、`alert`（那個錯要不要人處理）。"""
-    client = _get_claude_client()
-    return {"keys": [ws for ws in ("sponsor", "nightly") if client.has_key(ws)], "disabled": _claude_disabled,
-            **_claude_last}
+    """狀態面板讀的現況：`keys`（哪幾個工作區有金鑰）、`ok_at`、`error_kind`、`error_at`、`alert`（那個錯要不要人處理）。"""
+    settings = ClaudeSettings()
+    keys = [ws for ws, key in (("sponsor", settings.sponsor_api_key), ("nightly", settings.nightly_api_key)) if key]
+    return {"keys": keys, **_claude_last}
 
 
 async def claude_probe() -> tuple[bool, str]:
@@ -265,8 +233,7 @@ def claude_failure_result(kind: str, detail: Any, prompt_record_log: str,
 
 def hermes_job_input(bundle: Any) -> tuple[str, Any]:
     """一題的 prompt bundle → 交給 Hermes 的（instructions, input）：系統提示詞整段當 instructions，user 那則當 input
-    （跟直接打 Claude 送的是同一份文字）。有圖時 input 是一則 user 訊息、圖在文字前面（跟直接打 Claude 的順序一樣），
-    圖一律轉成 JPEG 或 PNG 的 data URL。"""
+    （跟本地模型收到的是同一份文字）。有圖時 input 是一則 user 訊息、圖在文字前面，圖一律轉成 JPEG 或 PNG 的 data URL。"""
     system = next((str(m.get("content") or "") for m in bundle.messages if m.get("role") == "system"), "")
     user = next((m for m in reversed(bundle.messages) if m.get("role") == "user"), {})
     text = str(user.get("content") or "")
@@ -299,8 +266,8 @@ def hermes_reply_result(status: str, output: str, failure: Optional[tuple[str, O
 
 
 def check_claude_request(system_texts: Iterable[str], model: str) -> None:
-    """送 Claude 之前一定要過的檢查（bot 直接打與交給 Hermes 共用）：總開關開著、沒在停用中，系統提示詞沒混進只給本地
-    模型的守則（混進了通知群主）。不過丟 `ClaudeUnavailable`。"""
+    """交給 Hermes 之前一定要過的檢查：總開關開著，系統提示詞沒混進只給本地模型的守則（混進了通知群主）。
+    不過丟 `ClaudeUnavailable`。"""
     _claude_ready()
     local = local_guardrails_text()
     if local and any(local in str(text or "") for text in system_texts):
@@ -309,96 +276,27 @@ def check_claude_request(system_texts: Iterable[str], model: str) -> None:
 
 
 #: `claude_ready_kind` 的種類 → 丟 `ClaudeUnavailable` 時的說明
-_NOT_READY = {"claude_off": "Claude 總開關關著", "claude_ledger": "Claude 用量帳寫不進去，停用到重啟"}
+_NOT_READY = {"claude_off": "Claude 總開關關著"}
 
 
 def claude_ready_kind() -> Optional[str]:
-    """現在不能送 Claude 的原因種類：總開關關著 `claude_off`、用量帳寫不進去而停用中 `claude_ledger`；能送回 None。
+    """現在不能送 Claude 的原因種類：總開關關著 `claude_off`；能送回 None。
     不看最近連不連得上（`claude_unreachable`）：那份只有乾爹工作區會記，要不要看由呼叫端決定。"""
     if switches.current().claude_mode != "on":
         return "claude_off"
-    if _claude_disabled:
-        return "claude_ledger"
     return None
 
 
 def _claude_ready() -> None:
-    """總開關開著、沒在停用中才送；不然丟 `ClaudeUnavailable`。"""
+    """總開關開著才送；不然丟 `ClaudeUnavailable`。"""
     kind = claude_ready_kind()
     if kind is not None:
         raise ClaudeUnavailable(_NOT_READY[kind], kind=kind)
 
 
-async def _claude_send(call: ClaudeCall, *, model: str, system: list[dict[str, Any]], turns: list[dict[str, Any]],
-                       max_tokens: int, tools: Optional[list[dict[str, Any]]], tool_choice: Optional[dict[str, Any]],
-                       trace_label: str) -> ClaudeReply:
-    """預扣 → 送 → 結算（記帳與錯誤處理只有這一份，`_claude_completion` 用）。"""
-    global _claude_disabled
-    prices = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
-    estimate = estimate_usd(model, prices, input_tokens=claude_input_tokens(system, turns, tools), max_tokens=max_tokens)
-    ledger = get_ledger()
-    try:
-        reservation = await ledger.areserve(call.charge, estimate)
-    except QuotaExceeded as exc:
-        raise ClaudeUnavailable(exc.describe(), kind="claude_quota",
-                                detail=exc.scope) from exc
-    except LedgerError as exc:
-        _claude_disabled = True
-        owner_alerts.emit("claude_ledger", "llm_service", f"Claude 用量帳寫不進去，先停用 Claude 到重啟：{exc}")
-        raise ClaudeUnavailable(f"用量帳寫不進去：{exc}", kind="claude_ledger") from exc
-    try:
-        reply = await _get_claude_client().create(
-            workspace=call.charge.workspace, model=model, system=system, messages=turns, max_tokens=max_tokens,
-            effort=call.effort, tools=tools, tool_choice=tool_choice, cache_ttl=call.cache_ttl, cache_tail=call.cache_tail)
-    except ClaudeCallError as exc:
-        try:
-            await ledger.arelease(reservation)
-        except LedgerError as release_exc:
-            logger.warning("Claude 撤銷預扣失敗 trace=%s：%s", trace_label, release_exc)
-        if exc.kind == "credit":
-            await ledger.anote_credit_out()
-        if exc.kind != "no_sdk":
-            # 沒有套件只影響 bot 直接打的這條，轉送（交辦研究）照樣能用：不記成連不上，不然研究會跟著停收單
-            _claude_last.update(error_kind=exc.kind, error_at=time.time(), alert=exc.alert_owner)
-        if exc.alert_owner:
-            owner_alerts.emit("claude_api", exc.kind, f"Claude API 回錯（{exc.kind}，HTTP {exc.status}）：{exc}")
-        logger.warning("Claude 請求失敗 trace=%s kind=%s status=%s request_id=%s",
-                       trace_label, exc.kind, exc.status, exc.request_id)
-        raise ClaudeUnavailable(str(exc), kind="claude_unavailable", detail=exc.kind) from exc
-    try:
-        settled = await ledger.asettle(reservation, parts_from_usage(reply.model or model, reply.usage))
-    except LedgerError as exc:
-        _claude_disabled = True
-        owner_alerts.emit("claude_ledger", "llm_service", f"Claude 用量帳結算寫不進去，先停用 Claude 到重啟：{exc}")
-        settled = None
-    _claude_last["ok_at"] = time.time()
-    if settled is not None:
-        call.spent_usd += settled.cost_usd
-        call.notices.extend(settled.notices)
-    logger.info("llm_usage feature=%s trace=%s model=%s input=%s cache_read=%s output=%s usd=%s stop=%s",
-                trace_label.split("-", 1)[0] if trace_label != "-" else "-", trace_label, reply.model,
-                reply.usage.get("input_tokens"), reply.usage.get("cache_read_input_tokens"),
-                reply.usage.get("output_tokens"), f"{settled.cost_usd:.4f}" if settled else "-", reply.stop_reason)
-    return reply
-
-
-def _split_personal(system: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """system 最後一塊裡的發問者資料（誰、現在幾點）切成另一塊、標成個人資料：快取點下在它前面，人設、工具規則、
-    安全規則那一大段才是大家共用的同一份快取（不切的話每個人每分鐘都寫一份新的 1 小時快取，比不快取還貴）。"""
-    if not system:
-        return system
-    text = str(system[-1].get("text") or "")
-    cut = text.find(_PERSONAL_MARK)
-    if cut <= 0:
-        return system
-    return [*system[:-1], {"type": "text", "text": text[:cut]},
-            {"type": "text", "text": text[cut + 2:], PERSONAL_BLOCK_KEY: True}]
-
-
 def claude_input_tokens(system: Any, messages: Any, tools: Any = None) -> int:
-    """預扣用的輸入估計（直接打 Claude 與 Hermes 的轉送端點共用）：圖一張照上限算、不看圖的資料多長（走 Hermes 時本文裡是
-    整段 base64，照位元組算會多估幾十倍，同一題換條路就被當成預算不夠）；其餘（文字、工具參數與結果、工具宣告）照 UTF-8
-    位元組數 ÷ `CLAUDE_BYTES_PER_TOKEN`。`system` 與每則的 `content` 是字串或區塊清單都收，工具結果裡的圖也算。"""
+    """預扣用的輸入估計（Hermes 的轉送端點用）：圖一張照上限算、不看圖的資料多長（本文裡是整段 base64，照位元組算會
+    多估幾十倍）；其餘（文字、工具參數與結果、工具宣告）照 UTF-8 位元組數 ÷ `CLAUDE_BYTES_PER_TOKEN`。`system` 與每則的 `content` 是字串或區塊清單都收，工具結果裡的圖也算。"""
     images = 0
 
     def without_images(value: Any) -> Any:
@@ -567,8 +465,6 @@ class ChatMessageResult:
     tool_calls: list[dict[str, Any]]
     finish_reason: str
     usage: dict[str, Any]
-    #: Claude 原本回的區塊（思考含簽章、文字、工具呼叫），工具輪下一輪原樣送回；本地模型是 None
-    replay: Optional[list[dict[str, Any]]] = None
 
     @property
     def wants_tool_call(self) -> bool:
@@ -1270,9 +1166,9 @@ class LLMService:
         是錯誤，對 tool-calling 卻是正常結果，交由各自的呼叫端決定。
         """
         if is_claude_model(model):
-            # 不拿 GPU 閘門、不載入模型、不轉圖片格式（Claude 的客戶端自己轉）
-            return await self._claude_completion(model=model, messages=messages, extra_body=extra_body,
-                                                 trace_label=trace_label)
+            # Claude 一律經 Hermes 打（金鑰、記帳都在轉送端點）：這裡送就會把 Claude 的模型名稱送到本地後端
+            raise ClaudeUnavailable("Claude 只經 Hermes 送，bot 不直接打", kind="claude_unavailable",
+                                    detail="not_via_hermes")
         # 把 Ollama 風格 images=[base64...] 轉成 OpenAI vision content array
         openai_messages = _convert_messages_for_openai(messages)
 
@@ -1346,35 +1242,12 @@ class LLMService:
                                        trace_label, model, len(reasoning), reasoning[-REASONING_TAIL_CHARS:])
         return choices[0], completion
 
-    async def _claude_completion(self, *, model: str, messages: list[dict[str, object]], extra_body: dict[str, Any],
-                                 trace_label: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        """送 Claude（規則見模組說明），回和本地模型同樣形狀的 (choice, completion)；choice 的 message 帶原本的區塊。"""
-        call = _CLAUDE_CALL.get()
-        if call is None:
-            raise ClaudeUnavailable("Claude 的請求沒有說算誰的", kind="claude_unbilled")
-        system, turns = to_claude_messages(messages)
-        system = _split_personal(system)
-        check_claude_request((block.get("text") for block in system), model)
-        reply = await _claude_send(call, model=model, system=system, turns=turns,
-                                   max_tokens=int(extra_body.get("max_tokens") or call.max_tokens),
-                                   tools=to_claude_tools(extra_body.get("tools")) or None,
-                                   tool_choice=extra_body.get("tool_choice"), trace_label=trace_label)
-        if reply.refused:
-            raise ClaudeUnavailable("Claude 擋下這題", kind="claude_refusal", detail=str(reply.refusal_category or ""))
-        message: dict[str, Any] = {"role": "assistant", "content": reply.text, CLAUDE_BLOCKS_KEY: reply.blocks}
-        if reply.tool_calls:
-            message["tool_calls"] = reply.tool_calls
-        choice = {"message": message, "finish_reason": _CLAUDE_FINISH.get(reply.stop_reason, "stop")}
-        usage = {"prompt_tokens": reply.usage.get("input_tokens"), "completion_tokens": reply.usage.get("output_tokens")}
-        return choice, {"choices": [choice], "usage": usage, "model": reply.model}
-
     async def chat_with_tools(
         self,
         *,
         model: str,
         messages: list[dict[str, object]],
         tools: Optional[list[dict[str, Any]]] = None,
-        tool_choice: Optional[dict[str, Any]] = None,
         response_format: Optional[dict[str, Any]] = None,
         think: Optional[bool] = None,
         temperature: Optional[float] = None,
@@ -1422,8 +1295,6 @@ class LLMService:
         )
         if tools:
             extra_body["tools"] = tools
-            if tool_choice:
-                extra_body["tool_choice"] = tool_choice
         if response_format:
             extra_body["response_format"] = response_format
         if max_tokens is not None:
@@ -1476,7 +1347,6 @@ class LLMService:
             tool_calls=list(tool_calls),
             finish_reason=str(choice.get("finish_reason") or ""),
             usage=completion.get("usage") or {},
-            replay=message.get(CLAUDE_BLOCKS_KEY),
         )
 
     async def _snapshot_backend_state(
@@ -1573,8 +1443,6 @@ class LLMService:
         after_limit_left = after_limit_rounds
         answered_once = False
         nudged = False
-        # Claude：一題只付一次錢，不走「改用不帶工具的呼叫」；最後要文字時照帶同一份工具、不准叫工具
-        claude = is_claude_model(model)
         common = dict(model=model, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
                       keep_alive=keep_alive, trace_id=trace_id, max_tokens=max_tokens,
                       reasoning_effort=reasoning_effort)
@@ -1582,8 +1450,10 @@ class LLMService:
             try:
                 result = await self.chat_with_tools(messages=messages, tools=runner.tools, think=think, **common)
             except LLMAPIError as exc:
-                # 換模型沒做成（model_swap）是請求根本沒送出、跟工具無關，不再對同一顆換入模型送一次
-                if answered_once or exc.kind in ("length", "model_swap") or not plain_fallback or claude:
+                # 換模型沒做成（model_swap）是請求根本沒送出、跟工具無關，不再對同一顆換入模型送一次；
+                # Claude 的模型在這裡送不出去（`ClaudeUnavailable`），不帶工具也一樣
+                if (answered_once or exc.kind in ("length", "model_swap") or not plain_fallback
+                        or isinstance(exc, ClaudeUnavailable)):
                     raise
                 logger.warning("工具輪 trace=%s 帶工具的第一次呼叫失敗（%s），這次不查、照原本的方式回答",
                                trace_id or "-", exc)
@@ -1601,7 +1471,7 @@ class LLMService:
                 else:
                     general_rounds += 1
                 rounds += 1
-                messages.append(assistant_message(result.content, result.tool_calls, replay=result.replay))
+                messages.append(assistant_message(result.content, result.tool_calls))
                 for call in result.tool_calls:
                     name, arguments = call_name_and_arguments(call)
                     payload = await runner.execute(name, arguments)
@@ -1624,12 +1494,6 @@ class LLMService:
                             trace_id or "-", rounds)
                 return ""
             logger.warning("工具輪 trace=%s 查滿 %d 輪仍只給工具呼叫，改用不帶工具的呼叫取得回答", trace_id or "-", rounds)
-            if claude:
-                last = await self.chat_with_tools(messages=messages, tools=runner.tools, tool_choice={"type": "none"},
-                                                  think=think, **common)
-                if last.finish_reason == "length" and max_tokens is not None and last.content.strip():
-                    return last.content.rstrip() + "\n" + TRUNCATED_NOTE
-                return last.content
             return await self.chat_raw(messages=messages, think=think, **common)
 
     def prompt_bundle(self, prompt: str, system: Optional[str] = None, *, tool_instructions: str = "",
@@ -1808,10 +1672,9 @@ class LLMService:
             return GenerateReplyResult(reply=reply, prompt_record_log=record_log(transcript), messages_sent=messages,
                                        error_kind=None)
 
-        claude = is_claude_model(target_model)
         try:
             reply, final_messages, transcript = await answer(sent_messages)
-            if reply.endswith(TRUNCATED_NOTE) and target_think and max_tokens is not None and not claude:
+            if reply.endswith(TRUNCATED_NOTE) and target_think and max_tokens is not None:
                 # 想到快用完上限才開始寫、答案被切到一半：和「什麼都沒寫出來」用同一個補救
                 logger.warning("LLM 回答被長度上限切斷 trace=%s：關掉思考再答一次", trace_label)
                 retry_messages = list(progress) or list(sent_messages)
@@ -1822,11 +1685,10 @@ class LLMService:
                     logger.warning("LLM 關掉思考重答仍失敗 trace=%s：%s，照截斷的回答", trace_label, retry_exc)
             return finished(reply, final_messages, transcript)
         except LLMAPIError as exc:
-            if claude or (exc.kind or "").startswith("claude_"):
-                # Claude 不走任何退路（一題只付一次錢）；要不要改用本地模型由呼叫端照 error_kind 決定
-                kind = exc.kind if (exc.kind or "").startswith("claude_") else f"claude_{exc.kind or 'error'}"
-                logger.warning("Claude 沒答 trace=%s kind=%s detail=%s", trace_label, kind, exc.detail)
-                return claude_failure_result(kind, exc.detail, record_log(transcript_so_far),
+            if isinstance(exc, ClaudeUnavailable):
+                # Claude 的模型在 bot 裡不送（一律經 Hermes）、不走任何退路；要不要改用本地模型由呼叫端照 error_kind 決定
+                logger.warning("Claude 沒答 trace=%s kind=%s detail=%s", trace_label, exc.kind, exc.detail)
+                return claude_failure_result(exc.kind, exc.detail, record_log(transcript_so_far),
                                              list(progress) or list(bundle.messages))
             # 帶了非 jpeg/png 的圖而請求失敗 → 可能是後端解不了那個格式（gif/webp 支援度看模型）。
             # 退成 PNG 第一幀重試一次。刻意不預先轉檔：那會把「讀得懂 gif 的模型」一起打死。

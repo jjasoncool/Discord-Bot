@@ -1299,7 +1299,7 @@ async def _job_usage(job_id: str):
 
 
 def _not_ready() -> Optional[str]:
-    """晚上、早上開跑前：能不能送線上模型（總開關、停用中）、夜間工作區的金鑰、Hermes 的轉送與 API 金鑰。可以回 None。
+    """晚上、早上開跑前：能不能送線上模型（總開關）、夜間工作區的金鑰、Hermes 的轉送與 API 金鑰。可以回 None。
     不看「最近連不連得上」：那份只有乾爹工作區會記，看它會讓夜間白停一晚；真的連不上時那一批會失敗、記下種類。"""
     from services import llm_service
     from sys_settings.hermes_settings import HermesSettings

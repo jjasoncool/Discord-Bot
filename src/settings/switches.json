@@ -47,11 +47,6 @@
     "on：照各功能自己的開關用 Claude，花的是訂閱附送的 API 額度"
   ],
   "claude_mode": "off",
-  "_claude_route 可以填": [
-    "direct：乾爹串與 /askai 高階由 bot 直接打 Claude（跟原本一樣）",
-    "hermes：每則訊息開一件 Hermes 的對話工作（經 bot 轉送打 Claude、bot 的工具端點給聊天搜尋與讀圖）；Hermes 那邊的對話 profile、HERMES_CHAT_API_KEY、HERMES_TOOLS_KEY 要先設好。沒答一樣由本地接手，有問題切回 direct"
-  ],
-  "claude_route": "direct",
   "_claude_web_fallback_mode 可以填": [
     "off：SearXNG 壞掉時就查不到，跟原本一樣",
     "record：SearXNG 壞掉時只記一行「本來會用 Claude 網搜」，不花錢（先看一陣子會用幾次）",

@@ -58,7 +58,7 @@ from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_line, persona
 from services.llm_proxy import claude_web_fallback
 from services.hermes_jobs import HermesJobs, JobResult, JobSpec
 from services.llm_service import (
-    PROMPT_FIELDS, ClaudeCall, ClaudeUnavailable, GenerateReplyResult, LLMService, check_claude_request, claude_call,
+    PROMPT_FIELDS, ClaudeCall, ClaudeUnavailable, GenerateReplyResult, LLMService, check_claude_request,
     claude_failure_result, hermes_job_input, hermes_reply_result, model_swap_in_progress,
 )
 from sys_settings import switches
@@ -456,9 +456,9 @@ _WEB_TOOL = WEB_SEARCH_TOOL["function"]["name"]
 
 
 def hermes_tool_plan(tools: AskaiToolSet, settings: HermesSettings | None = None) -> HermesToolPlan:
-    """`askai_tools(hermes=True)` 建的那組 → 交給 Hermes 時的工具。開關跟直接打 Claude 一樣：情報開著放行搜尋與讀全文，
+    """`askai_tools(hermes=True)` 建的那組 → 交給 Hermes 時的工具。開關跟 bot 自己的工具輪一樣：情報開著放行搜尋與讀全文，
     網搜只在工具模式放行（關鍵字模式已經先查好放進提示詞），聊天搜尋、讀圖有建才放行。Hermes 直接叫 search-mcp，
-    情報與網搜不經 bot；bot 自己的只有聊天搜尋與讀圖。規則照直接打 Claude 的順序接（情報、網搜、聊天搜尋、讀圖），
+    情報與網搜不經 bot；bot 自己的只有聊天搜尋與讀圖。規則照 bot 自己的工具輪的順序接（情報、網搜、聊天搜尋、讀圖），
     最後一行對照規則裡的工具名與 Hermes 那邊的名字（`mcp__<條目>__<工具>`）。"""
     settings = settings or HERMES_SETTINGS
     wire = {name.split("__")[-1]: name for name in settings.chat_tools}
@@ -1235,10 +1235,10 @@ class LLMCommands(commands.Cog):
         target_model = inputs.model
         target_think = self.llm_service.resolve_request_think()
         inputs.think = target_think
-        # 高階題：花費記在發問的乾爹；思考強度中等；同一題的工具輪重送一樣的前段，最後一則也下快取點
+        # 高階題：花費記在發問的乾爹；思考強度中等
         inputs.claude = ClaudeCall(
             charge=Charge(SPONSOR, "askai_premium", user_id=str(interaction.user.id), ref=inputs.trace_id),
-            effort="medium", cache_tail=True,
+            effort="medium",
         ) if is_claude_model(target_model) else None
         tools = await self.askai_tools(guild=interaction.guild, user=interaction.user, model=target_model,
                                        trace_id=inputs.trace_id, mention_ids=list(inputs.mention_anchors))
@@ -1301,10 +1301,10 @@ class LLMCommands(commands.Cog):
         """這一題交給模型的工具，照各自的開關（/askai 與乾爹串共用）：遊戲情報、網路搜尋（工具模式）、聊天紀錄搜尋、
         讀文章裡的圖。`user` 是發問的人：名字檢查、聊天搜尋看得到的頻道、Claude 網搜備援算誰的都照他；`mention_ids`
         是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串（沒給用 trace_id）。`hermes`：這題交給
-        Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）；沒給就照模型與開關 `claude_route` 決定
-        （Claude 清單上的模型、開關是 hermes）。"""
+        Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）；沒給就照模型決定（Claude 清單上的模型一律
+        交給 Hermes）。"""
         if hermes is None:
-            hermes = is_claude_model(model) and switches.current().claude_route == "hermes"
+            hermes = is_claude_model(model)
         # 查遊戲情報（llm.retrievers.intel → search-mcp）：開關開著才連；連不上就照原本的方式回答。
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
@@ -1338,12 +1338,11 @@ class LLMCommands(commands.Cog):
                          cancel_event: asyncio.Event | None, trace_id: str, on_lost=None, log_queries: bool = True,
                          on_queued=None, on_started=None, **reply_kwargs):
         """帶著 `tools` 叫 `generate_reply`（情報、網搜、聊天搜尋、讀圖同一個工具輪），回結果；使用者按取消、或不是
-        使用者按的取消（底層連線出錯時的連帶取消，先叫 `on_lost`）回 None。`claude` 給了就照它算帳（要在建 task
-        之前設好：task 建立時複製當下的 context）。`log_queries=False` 時 log 只記次數不記查詢字（乾爹串的內容不進紀錄）。
-        `reply_kwargs` 是交給 `generate_reply` 的其他參數（題目、系統提示詞、上下文、模型…）。
-        工具是照 Hermes 建的（`tools.hermes`）而且有 `claude`：這題開成一件 Hermes 的對話工作（`_hermes_job`），結果
-        換成跟 `generate_reply` 一樣的樣子；花費、新跨過的門檻、網搜來源記進 `claude`。對話的位子滿了先叫 `on_queued()`、
-        開成時叫 `on_started()`（呼叫端顯示、收回排隊中；直接打 Claude 時不叫）。"""
+        使用者按的取消（底層連線出錯時的連帶取消，先叫 `on_lost`）回 None。`log_queries=False` 時 log 只記次數不記
+        查詢字（乾爹串的內容不進紀錄）。`reply_kwargs` 是交給 `generate_reply` 的其他參數（題目、系統提示詞、上下文、模型…）。
+        工具是照 Hermes 建的（`tools.hermes`）而且有 `claude`（算誰的）：這題開成一件 Hermes 的對話工作（`_hermes_job`），
+        結果換成跟 `generate_reply` 一樣的樣子；花費、新跨過的門檻、網搜來源記進 `claude`。對話的位子滿了先叫
+        `on_queued()`、開成時叫 `on_started()`（呼叫端顯示、收回排隊中；本地模型回答時不叫）。"""
         intel_mode, intel_meta = tools.intel_mode, tools.intel_meta
         image_session = tools.image_session
         image_tools = image_session.tools if image_session is not None else None
@@ -1379,18 +1378,17 @@ class LLMCommands(commands.Cog):
         if hermes:
             prepared = self._hermes_job(tools, claude=claude, log_queries=log_queries, reply_kwargs=reply_kwargs)
             if isinstance(prepared, GenerateReplyResult):
-                return prepared       # 送出前的檢查沒過（總開關、停用中、守則）：不開工作，呼叫端照種類改用本地
+                return prepared       # 送出前的檢查沒過（總開關、守則）：不開工作，呼叫端照種類改用本地
             spec, bundle = prepared
             llm_task = asyncio.create_task(self._chat_jobs().run(spec, on_started=_started, on_queued=on_queued))
         else:
-            with claude_call(claude) if claude is not None else contextlib.nullcontext():
-                llm_task = asyncio.create_task(run_with_intel(
-                    _generate, question=question, enabled=intel_mode == "on", meta=intel_meta,
-                    settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
-                    with_intel=[image_tools] if image_tools is not None else [],
-                    after_fetch=image_session.attach if image_session is not None else None,
-                    after_fetch_rules=image_session.fetch_rules if image_session is not None else "",
-                ))
+            llm_task = asyncio.create_task(run_with_intel(
+                _generate, question=question, enabled=intel_mode == "on", meta=intel_meta,
+                settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
+                with_intel=[image_tools] if image_tools is not None else [],
+                after_fetch=image_session.attach if image_session is not None else None,
+                after_fetch_rules=image_session.fetch_rules if image_session is not None else "",
+            ))
 
         # 同時等 LLM 回覆和取消事件
         if cancel_event:
@@ -1450,9 +1448,9 @@ class LLMCommands(commands.Cog):
         return jobs
 
     def _hermes_job(self, tools: "AskaiToolSet", *, claude: ClaudeCall, log_queries: bool, reply_kwargs: dict[str, Any]):
-        """這題交給 Hermes 的那件工作：prompt 跟直接打 Claude 同一份（工具規則換成 `hermes_tool_plan` 的），系統提示詞
+        """這題交給 Hermes 的那件工作：prompt 跟本地模型同一套組法（工具規則換成 `hermes_tool_plan` 的），系統提示詞
         當 instructions、題目與圖當 input；算誰的、輸出上限、思考深淺照 `claude`，每則的預算與時間照 `HermesSettings`。
-        送出前的檢查（總開關、停用中、只給本地模型的守則）沒過就回 Claude 沒答的結果、不開工作。回（工作, prompt）。"""
+        送出前的檢查（總開關、只給本地模型的守則）沒過就回 Claude 沒答的結果、不開工作。回（工作, prompt）。"""
         plan = hermes_tool_plan(tools)
         bundle = self.llm_service.prompt_bundle(
             tool_instructions=plan.rules, has_tools=bool(plan.allowed),
