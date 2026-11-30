@@ -11,7 +11,8 @@
     擁有者講的那幾則是這一輪的問題
   - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
     叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；人物卡跟 /askai 一樣分：
-    本人的進發問者資料，他 @ 的人進 target_profile（沒卡的給提示、@ 琇紫不算），其他人的卡加名字對照；送出換字形、附小字
+    本人的進發問者資料（不放會變的時間，隔幾分鐘再問也一字不差；日期與時間在 user 段），他 @ 的人進 target_profile
+    （沒卡的給提示、@ 琇紫不算），其他人的卡加名字對照；送出換字形、附小字
     （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
   - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
   - 取消加成：串鎖起來、重新加成解開（成員更新只看這個伺服器的加成；封存沒鎖的不動；解開封存的串要先解封、再封存回去）；
@@ -411,6 +412,19 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["【名字對照】", "- 乙#2222 也叫：小乙"], call["persona_context"])
         self.assertEqual([OWNER, str(OTHER), "4444", str(OTHER), str(OWNER)], self.name_map_ids[0],
                          "名字對照：本人、他 @ 的人、有卡的人")
+
+    async def test_the_owner_block_stays_the_same_minute_to_minute(self):
+        """提示詞快取對的是 system 的前段：隔幾分鐘再講，發問者資料一字不差，現在幾點放在 user 段。"""
+        times = iter([NOW + timedelta(minutes=40), NOW + timedelta(minutes=47)])
+        self.chat.now = lambda: next(times)
+        before, after = self.channel(_msg(OWNER_M, "第一句", 5)), self.channel(_msg(OWNER_M, "第二句", 5))
+        before.name, after.name = "新的對話", "第一句"   # 第一則回答後串名改成問題
+        await self.say("第一句", channel=before)
+        await self.say("第二句", channel=after)
+        first, second = self.engine.calls
+        self.assertEqual(first["asker_profile"], second["asker_profile"])
+        self.assertEqual(("2026-11-26（星期四），現在 16:40", "2026-11-26（星期四），現在 16:47"),
+                         (first["today"], second["today"]))
 
     async def test_others_bots_and_unknown_threads_are_ignored(self):
         waiting = self.channel(_msg(OWNER_M, "還沒回的", 4), _msg(OTHER_M, "我也要", 5))

@@ -3,7 +3,7 @@
 守的底線（使用者看得到、或接到下游的約定）：
   - 給模型的東西：問題裡的 <@id> 換成「名字#尾碼」；聊天紀錄逐行、bot 自己的回覆另一段；人物卡分三路——
     發問者的進 asker_profile、被 @ 的進 target_profiles、其餘進 persona_context；名字對照接在 persona_context 尾端；
-    被 @ 但沒有卡的人給一句「沒有紀錄」提示
+    被 @ 但沒有卡的人給一句「沒有紀錄」提示；今天的日期與現在幾點放 user 段，asker_profile 不放會變的時間
   - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；圖不合格就什麼都不送、不叫模型；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
@@ -16,7 +16,8 @@
   - 記錄：回應歷史帶 trace_id、模型、think、三種 meta、錯誤類型；prompt 紀錄與 debug 紀錄各寫一筆
   - 高階（Claude）：一律開成一件 Hermes 的對話工作、不叫 bot 自己的模型；系統提示詞照 Claude 組；那件記這題的帳（乾爹
     工作區、askai_premium、發問者、trace_id）、思考中等、上限至少 16K；網搜備援記在發問者；不標記前景活動。人物卡、名字對照
-    跟本地一樣帶，最近被刪的訊息不帶（連查都不查）。回答標出高階用的模型
+    跟本地一樣帶，最近被刪的訊息不帶（連查都不查）。同一人在同一頻道隔幾分鐘再問，交給 Hermes 的 instructions 一字不差
+    （提示詞快取才對得上），現在幾點在 input。回答標出高階用的模型
   - 高階沒答（額度、斷線、總開關、帳寫不進去）：照收好的上下文改用本地模型再答一次、兩次都記，最後一句小字講原因
     （個人額度和總池分開講）；被 Claude 擋下就照它的拒絕，不改用本地。發問者自己新跨過的額度門檻加在最後
   - 選了高階：不是乾爹、高階或 Claude 開關關著、選項不在 Claude 清單上都排本地的隊、最後講一句；乾爹排高階自己的隊，
@@ -39,6 +40,7 @@ import contextlib
 import os
 import sys
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest import mock
 
@@ -56,6 +58,8 @@ from services import llm_service  # noqa: E402
 from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
 from services.hermes_jobs import JobResult  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
+from llm.prompt.prompt_builder import build_prompt_bundle  # noqa: E402
+from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 
 class _Msg:
@@ -325,8 +329,9 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p["target_profiles"], ["乙#2222：很會吐槽"], "被 @ 的人的卡放 target_profiles")
         self.assertEqual(p["persona_context"], ["丙#3333：常常潛水", *NAME_MAP], "其餘人物卡＋名字對照")
         self.assertIn("persona_summary: 甲#1111：愛講冷笑話", p["asker_profile"], "發問者自己的卡進 asker_profile")
-        for line in ("display_name: 甲#", "user_id: 1111", "guild_name: 觀星台", "channel_name: 閒聊", "current_time:"):
+        for line in ("display_name: 甲#", "user_id: 1111", "guild_name: 觀星台", "channel_name: 閒聊"):
             self.assertIn(line, p["asker_profile"])
+        self.assertNotIn("current_time", p["asker_profile"], "會變的時間不放 system")
         self.assertTrue(p["asker_display_name"].startswith("甲#"))
         self.assertTrue(p["bot_display_name"].startswith("柔喵#"))
         self.assertEqual((p["model"], p["think"], p["images"], p["web_context"]), ("主模型", True, None, None))
@@ -476,10 +481,10 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         harness.cog._document_images = SimpleNamespace(reader=SimpleNamespace(available_ocr=available_ocr))
         return harness
 
-    async def test_the_model_is_told_todays_date(self):
-        """問「現在開著哪些卡池」：不給日期，她只能猜現在是哪一版。"""
+    async def test_the_model_is_told_todays_date_and_the_time(self):
+        """問「現在開著哪些卡池」：不給日期，她只能猜現在是哪一版；「剛剛」要知道現在幾點。"""
         h = await self._harness(intel_mode="on").run()
-        self.assertRegex(h.prompt["today"], r"^\d{4}-\d{2}-\d{2}（星期.）$")
+        self.assertRegex(h.prompt["today"], r"^\d{4}-\d{2}-\d{2}（星期.），現在 \d{2}:\d{2}$")
 
     async def test_after_the_search_rounds_one_more_round_may_read_full_text(self):
         """兩輪都搜尋、第二次才搜到對題的那篇時，還讀得到它的全文；讀圖開不開都一樣。"""
@@ -597,6 +602,15 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
 SONNET = "claude-sonnet-5-5"
 
 
+def _clock(now):
+    """換掉 llm_commands 的 datetime：`now()` 回固定的時刻，其他照舊。"""
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+    return Clock
+
+
 def _claude_failed(kind, detail=None):
     return GenerateReplyResult(reply=llm_service.CLAUDE_REPLIES.get(kind, "⚠️ Claude 暫時用不了"), prompt_record_log="LOG",
                                messages_sent=[], error_kind=kind, error_detail=detail)
@@ -659,6 +673,29 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(p["deleted_messages"], "最近被刪的訊息不送")
         self.assertEqual([], h.deleted_calls, "連查都不查")
         self.assertEqual(p["chat_context"], [item["content"] for item in DISCORD_CONTEXT], "這個頻道的聊天照帶（發問者看得到）")
+
+    async def test_the_instructions_stay_the_same_minute_to_minute(self):
+        """提示詞快取對的是 system 的前段：同一人在同一頻道隔幾分鐘再問，交給 Hermes 的 instructions 一字不差，
+        現在幾點放在 input。"""
+        rules = SimpleNamespace(system_safety_prompt="【安全規則】", untrusted_context_intro="【不可信】",
+                                image_instruction_prompt="【看圖】")
+
+        def real_bundle(prompt, system=None, *, tool_instructions="", has_tools=False, **context):
+            system = f"{system}\n\n{tool_instructions}" if tool_instructions else system
+            return build_prompt_bundle(safety_rules=rules, latest_open_tag="<latest_user_message>",
+                                       latest_close_tag="</latest_user_message>", has_tools=has_tools, system=system,
+                                       user_query_text=prompt, **context)
+
+        h = self._harness()
+        h.llm.prompt_bundle = real_bundle
+        for minute in (40, 47):
+            with mock.patch.object(lc, "datetime", _clock(datetime(2026, 11, 30, 15, minute, tzinfo=APP_TZ))):
+                await h.run(question="今汐怎麼配隊", model=SONNET)
+        first, second = h.jobs.specs
+        self.assertIn("<asker_profile>", first.instructions)
+        self.assertEqual(first.instructions, second.instructions)
+        self.assertIn("（今天是 2026-11-30（星期一），現在 15:40）", first.input)
+        self.assertIn("（今天是 2026-11-30（星期一），現在 15:47）", second.input)
 
     async def test_when_claude_cannot_answer_the_local_model_answers_with_the_reason(self):
         cases = [

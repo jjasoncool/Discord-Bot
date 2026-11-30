@@ -36,8 +36,8 @@
   （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
   之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
-  人物卡放發問者資料（system 最後，送 Claude 時在快取點後面）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容
-  （`split_persona_cards`）；夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）放對話內容；不帶群裡的回憶。
+  人物卡放發問者資料（system 最後）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容（`split_persona_cards`）；
+  夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）、現在的日期時間也放對話內容；不帶群裡的回憶。
 - Claude 沒答（額度、斷線、總開關、帳寫不進去）改由本地琇紫接手、最後說明一句，而且不帶只給本地的那段尺度
   （那是群聊用的，串是一對一、不限年齡）；被 Claude 擋下就照它的拒絕，不叫本地代答。
 - 串的內容不進任何紀錄：不寫 /askai 的提示詞紀錄與回應歷史，log 只記中繼資料（查詢字不記）。
@@ -94,6 +94,8 @@ PAUSED = "AI 對話暫停中，晚點再來。"
 QUEUED = "-# 排隊中…線上模型這時候比較忙，輪到你就回。"
 #: 新串的名字：擁有者講第一句後改成那句的前幾個字（串名就是第一句，不另存）
 NEW_THREAD_NAME = "新的對話"
+#: 發問者資料裡的頻道名稱（不用串名：串名會改）
+SPONSOR_THREAD_LABEL = "乾爹串"
 #: 乾爹串的場合規則
 SPONSOR_RULES_PATH = PROMPTS_DIR / "sponsor_chat_rules.txt"
 _ASKAI = AskAICommandSettings()
@@ -410,7 +412,8 @@ class ThreadChat:
         own_card, cards = await self._cards(guild, owner, question, pending)
         profile = asker_profile_block(
             display_name=name_with_anchor(owner), user_id=owner.id, persona_text=own_card,
-            now=now, guild_name=guild.name, channel_name=getattr(channel, "name", "") or "(unknown)")
+            # 串名在第一則回答後會改成問題，寫固定的名字，發問者資料才不會因此讓提示詞快取對不上
+            guild_name=guild.name, channel_name=SPONSOR_THREAD_LABEL)
         images = await self._images(pending)
         queue = _QueueNotice(channel)
         async with channel.typing():
@@ -478,7 +481,7 @@ class ThreadChat:
             knowledge_context=await self._knowledge(guild, question, now),
             think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,
             asker_display_name=name_with_anchor(owner), bot_display_name=bot_anchor(guild, None),
-            today=today_label(now),
+            today=today_label(now, with_time=True),
             max_tokens=claude.max_tokens if claude is not None else _ASKAI.answer_max_tokens,
         )
         return result, tools

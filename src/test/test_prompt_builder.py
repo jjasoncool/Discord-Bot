@@ -11,6 +11,7 @@
   6. 沒有任何 context 時不放「以下是不可信內容」的開場說明；有給機器人名稱時，就算沒有歷史回覆，
      也保留空殼標籤當身份錨點。
   7. 給了今天的日期，它是 user 段的第一行、在開場說明之前（system 段一變整份快取都可能重讀）；沒給就沒有這行。
+     要現在幾點的（/askai、乾爹串）接在日期後面；發問者資料（放 system）不放會變的時間。
   8. system 段的人設各層只有一個函式疊（`persona_system`）：身分 → 守則 → 場合規則 → 範例卡 → 模型補丁，沒給、讀不到、
      空的層略過；檔案改了下一次就生效。/askai、插話、日記都交給它。
   9. 前四層一個字都沒讀到就回空字串，不單獨送補丁：插話與日記因此退回各自的預設 prompt。
@@ -208,6 +209,10 @@ class TodayLabelTests(unittest.TestCase):
         from datetime import datetime
         self.assertEqual("2026-11-24（星期二）", today_label(datetime(2026, 11, 24, 23, 59)))
         self.assertEqual("2026-11-29（星期日）", today_label(datetime(2026, 11, 29)))
+
+    def test_with_the_time(self):
+        from datetime import datetime
+        self.assertEqual("2026-11-24（星期二），現在 18:05", today_label(datetime(2026, 11, 24, 18, 5), with_time=True))
 
 
 class GenerateReplyPassThroughTests(unittest.TestCase):
@@ -556,16 +561,15 @@ class SurfacesUseTheSharedLayersTests(unittest.TestCase):
 
 
 class AskerProfileTests(unittest.TestCase):
-    def test_the_block_names_the_asker_and_the_time(self):
-        from datetime import datetime
-
-        from sys_settings.time_settings import APP_TZ
-        text = asker_profile_block(display_name="甲#1111", user_id=1111, persona_text=None,
-                                   now=datetime(2026, 11, 26, 18, 40, tzinfo=APP_TZ), guild_name="觀星台", channel_name="乾爹串")
-        self.assertTrue(text.startswith("<asker_profile>\n"), "送 Claude 時照這個開頭切成個人那一塊")
-        for line in ("display_name: 甲#1111", "user_id: 1111", "persona_summary: （無）", "current_time: 2026-11-26 18:40 (UTC+8)",
-                     "guild_name: 觀星台", "channel_name: 乾爹串", "</asker_profile>"):
+    def test_the_block_names_the_asker_but_not_the_time(self):
+        """放 system 最後：會變的時間不放這裡（放 user 段），同一人連問時 system 才一字不差、提示詞快取對得上。"""
+        text = asker_profile_block(display_name="甲#1111", user_id=1111, persona_text=None, guild_name="觀星台",
+                                   channel_name="乾爹串")
+        self.assertTrue(text.startswith("<asker_profile>\n"))
+        for line in ("display_name: 甲#1111", "user_id: 1111", "persona_summary: （無）", "guild_name: 觀星台",
+                     "channel_name: 乾爹串", "</asker_profile>"):
             self.assertIn(line, text)
+        self.assertNotIn("time", text)
 
 
 if __name__ == "__main__":

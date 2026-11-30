@@ -690,7 +690,7 @@ def _asker_profile_text(interaction: discord.Interaction, asker_display_name: st
     """可信的發問者身份資訊（給 system block）。display_name 永遠帶 #XXXX，跟 chat_history / persona card 對齊。"""
     return asker_profile_block(
         display_name=asker_display_name, user_id=interaction.user.id, persona_text=asker_persona_text,
-        now=datetime.now(APP_TZ), guild_name=interaction.guild.name if interaction.guild else "(DM)",
+        guild_name=interaction.guild.name if interaction.guild else "(DM)",
         channel_name=getattr(interaction.channel, "name", "") or "(unknown)")
 
 
@@ -1239,7 +1239,7 @@ class LLMCommands(commands.Cog):
             # 一條路——產圖排程在 `gpu_exclusive` 內呼叫 `LLMService.release_model()`。
             keep_alive="1h",
             # 不給日期的話，問「現在開著哪些卡池」她只能猜現在是哪一版（實測猜成三個版本前）；放 user 段不動快取
-            today=today_label(datetime.now(APP_TZ)),
+            today=today_label(datetime.now(APP_TZ), with_time=True),
             # Claude 的上限連思考一起算，至少要留 16K（ClaudeCall 的預設）
             max_tokens=inputs.claude.max_tokens if inputs.claude is not None else ASKAI_SETTINGS.answer_max_tokens,
         )

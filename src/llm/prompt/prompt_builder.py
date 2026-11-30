@@ -17,14 +17,16 @@
     （同一份文字給好幾顆模型用時）。
   - `LOCAL_GUARDRAILS_PATH`：只給本地模型的守則檔；`local_guardrails_text()` 讀它（送 Claude 前比對用）。
   - `build_prompt_bundle(...)`：system、聊天紀錄、人物卡、搜尋結果等組成送給模型的 messages 與可讀紀錄。
-  - `today_label(now)`：交給 `today=` 的今天日期（「2026-11-24（星期二）」）；插話與 /askai 共用一種寫法。
+  - `today_label(now, with_time=)`：交給 `today=` 的今天日期（「2026-11-24（星期二）」），/askai 與乾爹串再接現在幾點；
+    插話、/askai、乾爹串共用一種寫法。
 
 規則：
   - system 段的層次只有一份，由前到後：身分 → 守則 → 只給本地模型的守則 → 場合規則 → 範例卡 → 模型補丁（以上 `persona_system`）
     → 工具的使用規則（`generate_reply`，有工具才有）→ 安全規則 → 發問者資料（以上 `build_prompt_bundle`）。
     每件事只寫在一層：她是誰寫在身分、不能做的寫在守則、這個場合才有的事寫在場合規則、某顆模型的壞習慣寫在模型補丁。
     插話在點名的人還在記仇名單時，會在 `persona_system` 回傳的文字後面再接一段【你的心情】：那是插話自己的事，不算這裡的層次。
-  - 會變的資料（聊天紀錄、人物卡、圖片清單、今天的日期）都放 user 段：system 段一變，整份提示詞快取都可能重讀。
+  - 會變的資料（聊天紀錄、人物卡、圖片清單、今天的日期與現在幾點）都放 user 段：system 段一變，整份提示詞快取都可能重讀。
+    system 最後的發問者資料只放同一人在同一頻道不會變的欄位。
   - 模型補丁照模型名稱挑：`settings/prompts/models/` 裡檔名對得上模型名稱的 .txt 全部都接，由粗到細
     （家族 → 這一代 → 這一版 → 這個大小）。換模型時人設不動，只加或換這裡的檔。
   - 怎樣算對得上：不分大小寫；`:`、`/`、`_`、空白都當成 `-`（各家後端分段的寫法不同，`abc3.8-27b.txt` 也對得上
@@ -156,10 +158,13 @@ def _attached_notes(model: Optional[str]) -> list[tuple[str, str]]:
 _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
 
-def today_label(now: datetime) -> str:
+def today_label(now: datetime, *, with_time: bool = False) -> str:
     """今天的日期加星期（「2026-11-24（星期二）」），給 `build_prompt_bundle(today=)`：模型不知道今天幾號，
-    問「現在、最近」的題目只能猜現在是哪一版，查到的東西也判斷不了新不新。`now` 由呼叫端用本機時區給。"""
-    return f"{now:%Y-%m-%d}（{_WEEKDAYS[now.weekday()]}）"
+    問「現在、最近」的題目只能猜現在是哪一版，查到的東西也判斷不了新不新。`now` 由呼叫端用本機時區給。
+    `with_time` 再接現在幾點（「2026-11-24（星期二），現在 18:40」）：/askai 與乾爹串用，時間放 user 段，system 才不會
+    每分鐘都不一樣、提示詞快取對不上。"""
+    label = f"{now:%Y-%m-%d}（{_WEEKDAYS[now.weekday()]}）"
+    return f"{label}，現在 {now:%H:%M}" if with_time else label
 
 
 def persona_system(
@@ -189,17 +194,17 @@ def persona_system(
     return "\n\n".join(parts + [notes] if notes else parts)
 
 
-def asker_profile_block(*, display_name: str, user_id: Any, persona_text: Optional[str], now: datetime,
-                        guild_name: str, channel_name: str) -> str:
-    """可信的發問者資料（`build_prompt_bundle(asker_profile=)`，放 system 最後；送 Claude 時切成另一塊、放在快取點後面）。
-    `display_name` 帶「名字#尾碼」，跟聊天紀錄與人物卡對齊。"""
+def asker_profile_block(*, display_name: str, user_id: Any, persona_text: Optional[str], guild_name: str,
+                        channel_name: str) -> str:
+    """可信的發問者資料（`build_prompt_bundle(asker_profile=)`，放 system 最後）。`display_name` 帶「名字#尾碼」，跟聊天紀錄
+    與人物卡對齊。不放會變的時間：同一人在同一個頻道連問，system 要一字不差，提示詞快取才對得上（時間用 `today_label`
+    放 user 段）。"""
     return "\n".join([
         "<asker_profile>",
         f"display_name: {display_name}",
         f"user_id: {user_id}",
         "roles: (未啟用)",
         f"persona_summary: {persona_text or '（無）'}",
-        f"current_time: {now.strftime('%Y-%m-%d %H:%M (UTC+8)')}",
         f"guild_name: {guild_name}",
         f"channel_name: {channel_name}",
         "</asker_profile>",
