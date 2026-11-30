@@ -373,7 +373,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         claude = call["claude"]
         self.assertEqual(("sponsor", "sponsor_chat", str(OWNER), str(THREAD)),
                          (claude.charge.workspace, claude.charge.feature, claude.charge.user_id, claude.charge.ref))
-        self.assertEqual(("low", 16000, 16000), (claude.effort, claude.max_tokens, call["max_tokens"]))
+        self.assertEqual(("medium", 16000, 16000), (claude.effort, claude.max_tokens, call["max_tokens"]))
         self.assertFalse(call["log_queries"], "串的內容不進 log")
         self.assertEqual(("claude-opus-5-5", "SYSTEM:claude-opus-5-5"), (call["model"], call["system"]))
         self.assertEqual(tc.SPONSOR_RULES_PATH, self.systems[0]["rules"])

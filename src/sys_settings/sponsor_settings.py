@@ -35,8 +35,8 @@ class SponsorSettings(BaseSettings):
     page_size: int = 10
     #: 串名＝擁有者第一句的前幾個字
     title_chars: int = 20
-    #: 串裡的思考強度（快、便宜；/askai 高階用 medium）
-    effort: str = "low"
+    #: 串裡的思考強度（跟 /askai 高階一樣：low 常常不查就下結論）
+    effort: str = "medium"
     #: 輸出上限（思考也算在裡面，至少留 16K）
     max_tokens: int = 16000
     #: 「還能聊幾則、問幾題」用的平均花費（美元）：10 美元約 300～1,000 則聊天、90～100 題 /askai 高階
