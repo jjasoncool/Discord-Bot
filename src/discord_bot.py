@@ -348,7 +348,7 @@ def _start_background_loops() -> None:
                 lambda: periodic(_NAME_PARTS_EVERY, _export_member_name_parts, name="群友名字片段匯出",
                                  first_after=_NAME_PARTS_FIRST_AFTER),
                 "群友名字片段匯出已啟動（每 %d 秒）" % _NAME_PARTS_EVERY)
-    # 備份在主機的 cron 跑，bot 只看它寫的狀態檔：紅了私訊群主一次、回到綠解除
+    # 備份在主機上跑，bot 只看它寫的狀態檔：紅了私訊群主一次、回到綠解除
     _start_once("_backup_watch_task", "每日備份檢查",
                 lambda: periodic(admin_status.BACKUP_CHECK_SECONDS, admin_status.check_backup, name="每日備份檢查",
                                  first_after=admin_status.BACKUP_CHECK_FIRST_AFTER),

@@ -20,7 +20,7 @@
   夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
   （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
-  沒有檔＝黃（主機上的排程可能還沒裝）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
+  沒有檔＝黃（主機上還沒跑過備份）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
 - 讀圖（讀字模型）那一列照每分鐘的檢查記下的樣子標燈（不打網路）：在＝綠（帶行程、有沒有釘選）、不在＝黃（從幾點起、自動載入關著或在等什麼）、查不到後端狀態＝黃、自己載回失敗停用中＝紅（人工載回來了但還停著＝黃）
 - 只有群主能按；私訊裡也能用
 - 補跑 04:00 維護要先確認；確認後背景跑 `daily_maintenance.run_once`、面板最上面寫一行、做完一行通知；已經有一輪在跑就只講這件事
@@ -1034,7 +1034,7 @@ class BackupStatusTests(unittest.IsolatedAsyncioTestCase):
         return success
 
     def test_a_missing_file_is_yellow_and_says_the_schedule_may_not_be_installed(self):
-        self.assertEqual(admin_status.backup_status(None), Status("watch", "還沒有備份紀錄：主機上的排程可能還沒裝"))
+        self.assertEqual(admin_status.backup_status(None), Status("watch", "還沒有備份紀錄：主機上還沒跑過備份"))
 
     def test_a_recent_success_is_green_with_its_date_size_and_time(self):
         success = self.write(ok=True, finished_hours_ago=2, success_hours_ago=2)

@@ -109,11 +109,11 @@ _ROW_MIN_CHARS = 80
 _STARTED = time.time()
 #: 重測時才打網路的項目，最近一次探測：kind → (time.time(), Status)
 _LAST_PROBE: dict[str, tuple[float, Status]] = {}
-#: 主機上的每日備份（cron 07:40、12:30）寫的狀態檔；compose 把 ./logs 掛到 LOGS_DIR
+#: 主機上的每日備份寫的狀態檔；compose 把 ./logs 掛到 LOGS_DIR
 BACKUP_STATUS_FILE = LOGS_DIR / "backup_status.json"
 BACKUP_ALERT_KIND = "backup"
 BACKUP_ALERT_KEY = "daily"
-#: 多久沒有成功的備份算紅：一天兩次機會，30 小時＝昨天成功之後今天兩次都沒成
+#: 多久沒有成功的備份算紅：照每天備份一次算，30 小時＝昨天成功之後今天還沒成
 _BACKUP_STALE_S = 30 * 3600
 #: 多久看一次備份狀態檔（只讀一個小 JSON）、啟動後多久看第一次
 BACKUP_CHECK_SECONDS = 600
@@ -747,7 +747,7 @@ def _backup_state() -> tuple[Optional[dict], Optional[Status]]:
         with open(BACKUP_STATUS_FILE, encoding="utf-8") as f:
             state = json.load(f)
     except FileNotFoundError:
-        return None, Status("watch", "還沒有備份紀錄：主機上的排程可能還沒裝")
+        return None, Status("watch", "還沒有備份紀錄：主機上還沒跑過備份")
     except (OSError, ValueError) as exc:
         return None, Status("alert", f"備份狀態檔讀不到（{type(exc).__name__}），看不出備份有沒有成功")
     if not isinstance(state, dict):
@@ -757,7 +757,7 @@ def _backup_state() -> tuple[Optional[dict], Optional[Status]]:
 
 def backup_status(bot) -> Status:
     """讀主機上的備份腳本寫的狀態檔（不跑備份、不連資料庫）：30 小時內成功過＝綠；最後一次失敗之後還沒成功、
-    或超過 30 小時沒有成功的＝紅；沒有檔（還沒跑過、排程沒裝）＝黃。"""
+    或超過 30 小時沒有成功的＝紅；沒有檔（還沒跑過）＝黃。"""
     state, problem = _backup_state()
     if problem is not None:
         return problem
@@ -772,7 +772,7 @@ def backup_status(bot) -> Status:
         return Status("alert", "狀態檔沒有上次成功的時間，看不出備份有沒有成功")
     age = time.time() - success.timestamp()
     if age > _BACKUP_STALE_S:
-        return Status("alert", f"超過 {int(age // 3600)} 小時沒有成功的備份；{last_ok}。主機的排程沒在跑？（VM 沒開、crontab 被改）")
+        return Status("alert", f"超過 {int(age // 3600)} 小時沒有成功的備份；{last_ok}")
     return Status("ok", last_ok)
 
 
