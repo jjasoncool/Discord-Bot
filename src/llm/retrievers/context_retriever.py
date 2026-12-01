@@ -375,6 +375,7 @@ def search_chat(
     candidate_ids: list[str] | None = None,
     channel_id: str | None = None,
     before_timestamp: str | None = None,
+    since_timestamp: str | None = None,
     author_id: str | None = None,
     text_contains: str | None = None,
     return_meta: bool = False,
@@ -396,6 +397,10 @@ def search_chat(
     - channel_id：把結果收斂到單一頻道（chat 文件有 channel_id、無 guild_id）。
     - before_timestamp（ISO 字串）：只取早於此時刻的訊息，用來排除近窗（chat metadata 的
       timestamp 為 msg.created_at.isoformat()，帶 +00:00，字串 `<` 即時序比較）。
+    - since_timestamp（同一種寫法）：只取不早於此時刻的訊息（聊天搜尋工具問「最近在聊什麼」）。時間的值有統計
+      （頻道＋時間、作者＋時間兩個索引的第二欄），範圍窄時規劃器改走那兩個索引、把範圍內的每一則都算距離，
+      不會像 HNSW 先找近鄰再過濾那樣湊不滿，但範圍內的列都要讀，範圍越寬越慢；範圍寬時照樣走 HNSW，
+      iterative_scan 不足額會繼續往外找。
     - author_id：只取該作者說的訊息（callback target 模式用——撈「目標本人」原話）。
     - text_contains：只取內文含這段字的（ILIKE 子字串；聊天搜尋工具把語意搜尋鎖在「提到某個詞」的句子）。
     - min_chars：只取 `length(text) >= min_chars` 的。插話回憶把太短的擋在 SQL 裡，候選池才不會被反應詞佔掉
@@ -472,6 +477,9 @@ def search_chat(
     if before_timestamp is not None:
         where.append("metadata_->>'timestamp' < %s")
         params.append(before_timestamp)
+    if since_timestamp is not None:
+        where.append("metadata_->>'timestamp' >= %s")
+        params.append(since_timestamp)
     if author_id is not None:
         where.append("metadata_->>'author_id' = %s")
         params.append(author_id)

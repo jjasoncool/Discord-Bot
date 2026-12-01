@@ -14,6 +14,7 @@
   - 插話回憶把 min_chars 交給 search_chat，注入行尾標「同一人說過 N 次」
   - 問句向量可以由呼叫端先算好交進來（評估程式一次算完再逐題查，不再找 embedding 模型）；回傳的列帶 channel_id
   - text_contains 把語意搜尋鎖在內文含某段字的列（ILIKE、% 與 _ 跳脫）
+  - since_timestamp 只取不早於那個時刻的列（`>=`，和 before_timestamp 同一種字串比較）；沒給不加條件
   - 給了 timeout_seconds 就在同一個交易裡設查詢的時間上限（在查詢之前）；沒給不設
   - raise_errors：查詢失敗、問句向量算不出來時往外丟；預設照舊回空 list
   - 插話回憶的查詢帶時間上限（設定 `callback_search_timeout_seconds`）
@@ -182,6 +183,13 @@ class SearchChatCollapseTests(unittest.TestCase):
         _, cursor = self._run(return_meta=True, text_contains="100%_x")
         self.assertIn("text ILIKE %s ESCAPE '\\'", cursor.sql)
         self.assertIn("%100\\%\\_x%", cursor.params)
+
+    def test_since_timestamp_keeps_rows_from_that_moment_on(self):
+        _, cursor = self._run(return_meta=True, since_timestamp="2026-11-24T16:00:00+00:00")
+        self.assertIn("metadata_->>'timestamp' >= %s", cursor.sql)
+        self.assertIn("2026-11-24T16:00:00+00:00", cursor.params)
+        _, cursor = self._run(return_meta=True)
+        self.assertNotIn("timestamp' >=", cursor.sql)
 
     def test_full_corpus_search_opens_ef_search_to_the_pgvector_limit(self):
         """同一句話重複幾十次的向量一模一樣，ef_search 太窄會把整團繞過（實測 200 一列都沒回來、1000 才回來）。"""

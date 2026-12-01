@@ -8,6 +8,9 @@
   - topic：走 `search_chat` 全庫（不限頻道、折疊、過品質閘），回最像的幾則例句，加上「最像的 N 句裡誰說了幾句」的統計：
     距離超過上限的不算、同一句重複講的算次數、bot 自己的不算
   - contains 把兩種模式的範圍鎖在含某個詞的句子（phrase 多一個 ILIKE、topic 交給 search_chat 的 text_contains）
+  - since（本地日期）把兩種模式都鎖在那天本地 00:00 起：換成向量庫的 UTC 寫法，phrase 多一個時間條件、topic 交給
+    search_chat 的 since_timestamp，字面改照意思找時也帶著；讀不懂、晚於今天回錯誤、不查；沒給就不加條件。
+    兩種宣告（全伺服器、鎖一個頻道）都有這個參數
   - author／channel 用模型看到的名字對：對到一個就過濾；對不到或對到好幾個回錯誤（列出候選）
   - 任何失敗（參數錯、不認得的工具、DB 壞）都回 `{"error": ...}`，不往外丟；經過記在 `calls`
   - 給了固定頻道（插話用）：宣告裡沒有 channel 參數、說明不講其他頻道，兩種模式都只查那個頻道，模型填別的頻道也不看；
@@ -148,6 +151,8 @@ class ChatSearchToolsTests(unittest.TestCase):
         self.assertIn("author", params["properties"])
         self.assertIn("channel", params["properties"])
         self.assertIn("contains", params["properties"])
+        self.assertIn("since", params["properties"])
+        self.assertIn("YYYY-MM-DD", params["properties"]["since"]["description"])
 
     def test_rules_file_is_readable_from_the_default_path(self):
         runner = cs.ChatSearchTools(member_names=MEMBERS, channel_names=CHANNELS)
@@ -242,6 +247,47 @@ class ChatSearchToolsTests(unittest.TestCase):
         self.assertEqual(sql.count("text ILIKE %s ESCAPE"), 2)
         self.assertEqual(params[:2], ("%好了啦%", "%50\\%\\_%"))
 
+    # ── 時間下限 ──
+    def test_since_limits_both_modes_to_messages_from_that_local_day_on(self):
+        # 本地 11-25 00:00 是 UTC 11-24 16:00；向量庫存的是 UTC isoformat，同一種寫法字串比大小才等於比先後
+        runner = self.tools()
+        with mock.patch.object(cs, "_today", lambda: cs.date(2026, 12, 2)):
+            payload = self.run_tool(runner, {"query": "好了啦", "mode": "phrase", "since": "2026-11-25"})
+            self.assertEqual("2026-11-25", payload["since"])
+            sql, params = self.cursor.executed[1]
+            self.assertIn("metadata_->>'timestamp' >= %s", sql)
+            self.assertEqual(("%好了啦%", "2026-11-24T16:00:00+00:00", cs.AskAIChatSearchSettings().phrase_scan_rows), params)
+
+            payload = self.run_tool(runner, {"query": "版本 抽卡", "since": "２０２６/11/25"})
+            self.assertEqual("2026-11-24T16:00:00+00:00", self.search_calls[0]["since_timestamp"])
+            self.assertEqual("2026-11-25", payload["since"])
+        self.assertEqual(["2026-11-25", "2026-11-25"], [call["since"] for call in runner.calls])
+
+    def test_since_survives_the_fallback_from_phrase_to_topic(self):
+        self.cursor.queue = [[]]
+        with mock.patch.object(cs, "_today", lambda: cs.date(2026, 12, 2)):
+            payload = self.run_tool(self.tools(), {"query": "不喝水", "mode": "phrase", "since": "2026-12-02"})
+        self.assertEqual("topic", payload["mode"])
+        self.assertEqual("2026-12-01T16:00:00+00:00", self.search_calls[0]["since_timestamp"], "今天也可以")
+        self.assertEqual("2026-12-02", payload["since"])
+
+    def test_an_unreadable_or_future_since_is_an_error_and_nothing_is_searched(self):
+        runner = self.tools()
+        with mock.patch.object(cs, "_today", lambda: cs.date(2026, 12, 2)):
+            unreadable = self.run_tool(runner, {"query": "好了啦", "mode": "phrase", "since": "上週"})
+            future = self.run_tool(runner, {"query": "不喝水", "since": "2026-12-03"})
+        self.assertIn("YYYY-MM-DD", unreadable["error"])
+        self.assertIn("不能晚於今天", future["error"])
+        self.assertEqual([], self.cursor.executed)
+        self.assertEqual([], self.search_calls)
+
+    def test_without_since_there_is_no_time_condition(self):
+        self.run_tool(self.tools(), {"query": "好了啦", "mode": "phrase"})
+        self.assertNotIn("timestamp' >=", self.cursor.executed[1][0])
+        payload = self.run_tool(self.tools(), {"query": "不喝水"})
+        self.assertIsNone(self.search_calls[0]["since_timestamp"])
+        self.assertNotIn("since", payload)
+
     # ── 鎖在一個頻道（插話用） ──
     def test_one_channel_tools_declare_no_channel_and_always_search_that_channel(self):
         runner = self.tools(fixed_channel_id=77)
@@ -249,8 +295,9 @@ class ChatSearchToolsTests(unittest.TestCase):
         self.assertNotIn("channel", tool["function"]["parameters"]["properties"])
         self.assertIn("這個頻道的聊天紀錄", tool["function"]["description"])
         self.assertNotIn("看得到的頻道", tool["function"]["description"])
-        for other in ("query", "mode", "author", "contains"):
+        for other in ("query", "mode", "author", "contains", "since"):
             self.assertIn(other, tool["function"]["parameters"]["properties"])
+        self.assertIn("沒給 since 就是所有時間", tool["function"]["description"])
 
         payload = self.run_tool(runner, {"query": "好了啦", "mode": "phrase", "channel": "鳴潮"})
         self.assertNotIn("error", payload, "模型填了別的頻道也不看、不報錯")

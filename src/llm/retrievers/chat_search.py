@@ -19,6 +19,8 @@
   的問題；topic＝照意思找（`search_chat` 全庫、同一人同一句折成一則），回最像的幾則例句，加上「最像的 N 句裡誰說了幾句」
   的統計（距離在上限內才算、同一句重複講的算次數），給印象、話題與「誰最常欺負／嘲笑／稱讚…」這類沒有字面關鍵字的題目。
   phrase 一筆都沒有時自動改走 topic，回傳裡註明「不是一字不差」。`contains` 把兩種模式的範圍都鎖在含某個詞的句子。
+- `since`（本地日期 YYYY-MM-DD）把兩種模式都鎖在那天 00:00 起的訊息：問「最近在聊什麼」時，全時間的語意搜尋會被舊的
+  相似句佔掉名額。換成向量庫存的 UTC isoformat 字串再比大小（同一種寫法，字串比大小就是比先後）；讀不懂或晚於今天回錯誤。
 - 結果一律標「頻道、名字#尾碼、時間」：/askai 本來只看一個頻道的視窗，全庫搜回來的東西不標出處會混在一起。
 - 聊天表沒存 guild_id（只有 channel_id），bot 目前只在一個伺服器，所以不分伺服器。bot 自己的訊息不算（`self_id`）。
 - 給了 `allowed_channel_ids`（/askai 交發問者看得到的頻道與討論串）就只回這些頻道的訊息，頻道名稱也只認這些：
@@ -53,7 +55,7 @@ import logging
 import re
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from llm.client.tool_calls import ToolArgumentError, parse_arguments
@@ -64,6 +66,7 @@ from sys_settings.llm_settings import AskAIChatSearchSettings, LLMServiceSetting
 from sys_settings.pgvector_settings import HYBRID_RETRIEVAL_SETTINGS
 from sys_settings.time_settings import APP_TZ
 from utils import hot_files
+from utils.user_dates import parse_user_date
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +83,8 @@ CHAT_SEARCH_TOOL: dict[str, Any] = {
     "function": {
         "name": "chat_search",
         "description": (
-            "搜尋這個伺服器的聊天紀錄（發問者看得到的頻道、所有時間）。問「誰說過／誰常說某句話」「之前有人提過某件事嗎」"
-            "「某人講過什麼」時用。phrase＝照字面找那句話、按人與頻道計數，附每人最近幾則原文（口頭禪、名言、要數次數的問題）；"
+            "搜尋這個伺服器的聊天紀錄（發問者看得到的頻道；沒給 since 就是所有時間）。問「誰說過／誰常說某句話」「之前有人提過某件事嗎」"
+            "「某人講過什麼」「最近在聊什麼」時用。phrase＝照字面找那句話、按人與頻道計數，附每人最近幾則原文（口頭禪、名言、要數次數的問題）；"
             "topic＝照意思找（印象、話題、誰最常欺負／嘲笑／稱讚某人這類沒有固定字眼的行為），回最像的幾則含誰、哪個頻道、何時，"
             "加上最像的句子裡誰說了幾句的統計。結果裡的 name 是「名字#尾碼」。"
         ),
@@ -96,6 +99,9 @@ CHAT_SEARCH_TOOL: dict[str, Any] = {
                 "channel": {"type": "string", "description": "只找這個頻道（頻道名稱）"},
                 "contains": {"type": "string",
                              "description": "句子裡要含的詞，把範圍鎖在提到它的句子（例：找對阿喵說的話就填 阿喵）"},
+                "since": {"type": "string",
+                          "description": "只找這天（含）之後的訊息，YYYY-MM-DD。問最近、這幾天、某天以來在聊什麼時給那段時間的起點，"
+                                         "舊的相似句才不會佔掉名額"},
             },
             "required": ["query"],
         },
@@ -108,7 +114,7 @@ def _one_channel_tool() -> dict[str, Any]:
     tool = copy.deepcopy(CHAT_SEARCH_TOOL)
     function = tool["function"]
     function["description"] = function["description"].replace(
-        "搜尋這個伺服器的聊天紀錄（發問者看得到的頻道、所有時間）", "搜尋這個頻道的聊天紀錄（所有時間）")
+        "搜尋這個伺服器的聊天紀錄（發問者看得到的頻道；沒給 since 就是所有時間）", "搜尋這個頻道的聊天紀錄（沒給 since 就是所有時間）")
     del function["parameters"]["properties"]["channel"]
     return tool
 
@@ -129,6 +135,28 @@ def _when(ts: Any) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(APP_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def _today() -> date:
+    """本地的今天（測試換掉它）。"""
+    return datetime.now(APP_TZ).date()
+
+
+def _since_bound(raw: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """模型給的 since → (那天, 向量庫比大小用的下限, 給模型的錯誤)；沒給三個都是 None。
+
+    下限是那天本地 00:00 換成 UTC 的 isoformat：向量庫存的 timestamp 是 `created_at.isoformat()`（UTC、帶 +00:00），
+    同一種寫法字串比大小才等於比先後。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None, None, None
+    day = parse_user_date(text)
+    if day is None:
+        return None, None, f"since 要寫成 YYYY-MM-DD（例：{_today():%Y-%m-%d}），收到的是「{text}」"
+    if day > _today():
+        return None, None, f"since 不能晚於今天（{_today():%Y-%m-%d}）"
+    bound = datetime.combine(day, datetime.min.time(), tzinfo=APP_TZ).astimezone(timezone.utc).isoformat()
+    return f"{day:%Y-%m-%d}", bound, None
 
 
 def _clip(text: str, limit: int) -> str:
@@ -271,9 +299,21 @@ class ChatSearchTools:
             if error:
                 return {"error": error}
         contains = str(args.get("contains") or "").strip() or None
+        since, since_timestamp, error = _since_bound(args.get("since"))
+        if error:
+            return {"error": error}
         record.update(query=query, mode=mode, author_id=author_id, channel_id=channel_id, contains=contains)
-        scope = {"author_id": author_id, "channel_id": channel_id, "contains": contains}
+        if since:
+            record["since"] = since
+        scope = {"author_id": author_id, "channel_id": channel_id, "contains": contains,
+                 "since_timestamp": since_timestamp}
+        payload = await self._search(query, mode, scope, record)
+        if since:
+            payload["since"] = since
+        return payload
 
+    async def _search(self, query: str, mode: str, scope: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+        """照模式查；字面太短或一筆都沒有改照意思找，回傳裡註明。"""
         too_short = mode == "phrase" and len("".join(query.split())) < self.settings.phrase_min_chars
         if too_short:
             record["fallback"] = "topic"
@@ -294,9 +334,10 @@ class ChatSearchTools:
         return payload
 
     # ── 兩種模式的後端（同步、碰 DB） ─────────────────────────────────────
-    def phrase_search(self, query: str, *, author_id: Optional[str] = None,
-                      channel_id: Optional[str] = None, contains: Optional[str] = None) -> dict[str, Any]:
-        """照字面找：按人與頻道計數，每人附最近幾則原文。一次掃描：計數與最近幾則都從同一個 CTE 來。"""
+    def phrase_search(self, query: str, *, author_id: Optional[str] = None, channel_id: Optional[str] = None,
+                      contains: Optional[str] = None, since_timestamp: Optional[str] = None) -> dict[str, Any]:
+        """照字面找：按人與頻道計數，每人附最近幾則原文。一次掃描：計數與最近幾則都從同一個 CTE 來。
+        `since_timestamp` 是向量庫寫法的時間下限（`_since_bound`），計數與例句都只算那之後的。"""
         s = self.settings
         where = ["text ILIKE %s ESCAPE '\\'"]
         params: list[Any] = [context_retriever.ilike_pattern(query)]
@@ -309,6 +350,9 @@ class ChatSearchTools:
         if channel_id:
             where.append("metadata_->>'channel_id' = %s")
             params.append(channel_id)
+        if since_timestamp:
+            where.append("metadata_->>'timestamp' >= %s")
+            params.append(since_timestamp)
         table = HYBRID_RETRIEVAL_SETTINGS.physical_table(HYBRID_RETRIEVAL_SETTINGS.get_chat_table_name())
         sql = f"""
             WITH hits AS (
@@ -383,8 +427,8 @@ class ChatSearchTools:
                 cur.execute(f"SELECT message_id FROM {_RAW_TABLE} WHERE message_id = ANY(%s) AND is_deleted", (ids,))
                 return {str(row[0]) for row in cur.fetchall()} | (pending & set(ids))
 
-    def topic_search(self, query: str, *, author_id: Optional[str] = None,
-                     channel_id: Optional[str] = None, contains: Optional[str] = None) -> dict[str, Any]:
+    def topic_search(self, query: str, *, author_id: Optional[str] = None, channel_id: Optional[str] = None,
+                     contains: Optional[str] = None, since_timestamp: Optional[str] = None) -> dict[str, Any]:
         """照意思找：全庫語意搜尋。回最像的幾則例句，加上「最像的 N 句裡誰說了幾句」的統計——距離在上限內才算像，
         同一人同一句重複講的算進次數。這樣「誰最常欺負某人」答的是「像欺負的句子裡誰最多」，不是誰最常提到名字。"""
         s = self.settings
@@ -392,7 +436,7 @@ class ChatSearchTools:
         filtering = self.allowed_channel_ids is not None and channel_id is None
         rows = context_retriever.search_chat(
             question=query, limit=s.topic_tally_limit * (2 if filtering else 1), logger=logger, candidate_ids=None,
-            channel_id=channel_id, author_id=author_id, text_contains=contains,
+            channel_id=channel_id, author_id=author_id, text_contains=contains, since_timestamp=since_timestamp,
             return_meta=True, min_chars=s.topic_min_chars, collapse=True,
             timeout_seconds=s.statement_timeout_seconds, raise_errors=True,
         )
