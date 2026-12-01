@@ -2,7 +2,7 @@
 
 守的底線：
   - 只比本文：長的中文詞出現就算；中文兩字以下的短詞、英數的詞、設了完整比對的詞要前後都是字界，短詞或同一個詞的別的
-    寫法也出現在這句就算；撞到群友名字的寫法不算；同一個詞只帶一次、照出現的位置排、最多 5 條
+    寫法也出現在這句就算（只差大小寫的算同一個寫法）；撞到群友名字的寫法不算；同一個詞只帶一次、照出現的位置排、最多 5 條
   - 詞義照日期挑：落在活躍期的優先，都不在就用最近的；每行有詞、類別、日期，太長截斷
   - 發布清單有快取：過期才重讀，讀不到留著舊的、記下原因給狀態面板
   - 退回馬上生效：退回的詞義先從手上的清單拿掉；退回時剛好在讀、或重讀失敗，都不會把它帶回來；退回之後才開始讀的那次
@@ -102,6 +102,13 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(["AI"], [m.term for m in index.match("這個 ai 好強", on=TODAY)], "不分大小寫")
         self.assertEqual([], index.match("新的大模型時代來了", on=TODAY), "設了完整比對：前後要是字界")
         self.assertEqual(["大模型時代"], [m.term for m in index.match("「大模型時代」來了", on=TODAY)])
+
+    def test_spellings_that_differ_only_in_case_count_as_one(self):
+        """比對不分大小寫：只差大小寫的別名會一起中，不能當成「別的寫法也出現」來放寬字界。"""
+        index = ak.KnowledgeIndex([entry(1, "PY", aliases=("py", "Py"))])
+        self.assertEqual([], index.match("我最近在學 python", on=TODAY), "python 不算提到 py")
+        self.assertEqual([], index.match("PYTHON 好難", on=TODAY))
+        self.assertEqual(["PY"], [m.term for m in index.match("這個 py 交易很怪", on=TODAY)])
 
     def test_member_names_are_not_terms(self):
         index = ak.KnowledgeIndex([entry(1, "老黃", aliases=("黃仁勳",))])

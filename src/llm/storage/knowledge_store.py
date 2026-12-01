@@ -11,7 +11,8 @@
 - 資料：`Term`（詞：種類、要不要完整比對、來源、狀態）、`Sense`（詞義：原意、群裡的用法、類別、狀態、日期、誰寫的、熱度）、
   `Evidence`（佐證）、`Event`（事件）、`Entity`（人物或組織）、`Published`（發布給白天比對用的一條：詞、別名、詞義、日期）。
 - `KnowledgeStore(db=)`，都是同步的，呼叫端丟執行緒：
-  - 詞：`upsert_term(term, kind=, source=)` → 詞的 id（不分大小寫；手寫的詞夜間不改）、`add_alias(term_id, alias, kind=)`、
+  - 詞：`upsert_term(term, kind=, source=)` → 詞的 id（不分大小寫；手寫的詞夜間不改）、`add_alias(term_id, alias, kind=)`
+    （跟詞本身或已有的別名只差大小寫的不寫）、
     `find_term(text)`（照詞或別名找，不分大小寫）、`set_full_match(term_id, on)`。
   - 詞義：`add_sense(sense)` → id（直接寫成可信只有群主手寫的可以）、`write_sense(sense, evidence, promote=)` → id（夜間：
     同一個交易裡寫待確認、寫佐證，`promote` 時照升級那條改可信）、`add_evidence(evidence)`、
@@ -198,8 +199,14 @@ ON CONFLICT ((lower(term))) DO UPDATE SET kind = EXCLUDED.kind, updated_at = now
 RETURNING id
 """
 _SQL_TERM_ID = "SELECT id FROM knowledge.terms WHERE lower(term) = lower(%s)"
-_SQL_ADD_ALIAS = ("INSERT INTO knowledge.aliases (term_id, alias, kind) VALUES (%s, %s, %s)"
-                  " ON CONFLICT (term_id, alias) DO NOTHING")
+# 別名：跟詞本身或這個詞已有的別名只差大小寫就不寫（白天比對不分大小寫，多存一份只會被當成另一種寫法）
+_SQL_ADD_ALIAS = """
+INSERT INTO knowledge.aliases (term_id, alias, kind)
+SELECT %(term_id)s, %(alias)s, %(kind)s
+WHERE NOT EXISTS (SELECT 1 FROM knowledge.terms WHERE id = %(term_id)s AND lower(term) = lower(%(alias)s))
+  AND NOT EXISTS (SELECT 1 FROM knowledge.aliases WHERE term_id = %(term_id)s AND lower(alias) = lower(%(alias)s))
+ON CONFLICT (term_id, alias) DO NOTHING
+"""
 _TERM_COLUMNS = "t.id, t.term, t.kind, t.full_match, t.source"
 _SQL_FIND_TERM = (f"SELECT DISTINCT {_TERM_COLUMNS} FROM knowledge.terms t LEFT JOIN knowledge.aliases a ON a.term_id = t.id"
                   " WHERE lower(t.term) = lower(%s) OR lower(a.alias) = lower(%s) ORDER BY t.id LIMIT 1")
@@ -539,9 +546,10 @@ class KnowledgeStore(PgStore):
 
     @_db_errors
     def add_alias(self, term_id: int, alias: str, *, kind: str = "alias") -> None:
+        """加一個別名；跟詞本身或已有的別名只差大小寫的不寫。"""
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_ADD_ALIAS, (term_id, alias, kind))
+            cur.execute(_SQL_ADD_ALIAS, {"term_id": term_id, "alias": alias, "kind": kind})
 
     @_db_errors
     def find_term(self, text: str) -> Optional[Term]:

@@ -61,7 +61,8 @@
 
 規則：
 - 只比訊息本文，不比顯示名稱（很多暱稱就是角色名）。英數的詞要前後都是字界；中文兩個字以下的詞要前後都是字界
-  （標點、頭尾、換一類文字），或同一個詞的別的寫法也出現在這句；設了「要完整比對」的詞不管長短都要前後是字界。
+  （標點、頭尾、換一類文字），或同一個詞的別的寫法也出現在這句（只差大小寫的算同一個寫法）；設了「要完整比對」的詞
+  不管長短都要前後是字界。
 - 碰到的字是群友的名字（新聞人物的別名撞到群友暱稱）就不算。
 - 一個詞有好幾個詞義：日期落在活躍期的那個優先，都不在就用最近的那個；帶日期，她才知道是哪時候的事。只帶可信的
   （發布清單本來就只有可信的）。插話不附網址。
@@ -222,8 +223,9 @@ class KnowledgeIndex:
             if not hits:
                 continue
             ok = [n for n in hits if _found(lowered, n.lower(), strict=_strict(n, first.full_match))]
-            # 短詞沒有字界：同一個詞的別的寫法也出現在這句才算（設了完整比對的不放寬）
-            if not ok and not first.full_match and len(set(hits)) >= 2:
+            # 短詞沒有字界：同一個詞的別的寫法也出現在這句才算（設了完整比對的不放寬）。只差大小寫的是同一個寫法：
+            # 比對本來就不分大小寫，「PY」「py」兩個別名在 python 裡會一起中，不能當成兩種寫法都出現
+            if not ok and not first.full_match and len({h.lower() for h in hits}) >= 2:
                 ok = hits
             if ok:
                 found.append(Match(term=first.term, needle=ok[0], entry=self._pick(entries, on)))

@@ -2,7 +2,7 @@
 不建分區、不碰正式表，跑完撤回。做法：模組裡每一條 SQL 的 `knowledge.` 換成 `pg_temp.`、建表換成建暫存表、不建分區；
 換完還有一條寫著 `knowledge.` 就停。
 
-看：手寫的詞與詞義夜間改不動、群主自己改得動；詞不分大小寫；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；
+看：手寫的詞與詞義夜間改不動、群主自己改得動；詞不分大小寫、只差大小寫的別名不另存；本地草稿不能直接可信；升級記時間、退回只改狀態不刪列；
 發布清單只有可信的詞義、連同別名；夜間寫詞義（佐證接上、升級記時間）；事件照日期撈；人物別名合併；執行紀錄（模式、進度、
 早晚各自最近一輪、重啟時跑中的改失敗）；白天收的候選（同一個來源、同一則訊息、同一個詞只記一次，沒有訊息的也一樣）；
 晚上的候選（照人數排、排除有結論的與手寫的、同一種模式查過的不再出現、有新紀錄再上來、到期再查、本地草稿等重查的不出現）；
@@ -80,7 +80,14 @@ def main() -> int:
                 check("小寫的唯一索引擋得住", False)
             except Exception:
                 check("小寫的唯一索引擋得住", True)
-            manual = store.upsert_term("老黃", kind="public", source="manual")
+            py = store.upsert_term("PY")
+            for alias in ("py", "派森", "Py派森", "PY派森"):
+                store.add_alias(py, alias)
+            with real.cursor() as cur:
+                cur.execute("SELECT alias FROM pg_temp.aliases WHERE term_id = %s ORDER BY alias", (py,))
+                check("只差大小寫的別名不另存（跟詞本身、跟已有的別名）",
+                      [r[0] for r in cur.fetchall()] == ["Py派森", "派森"])
+            manual =store.upsert_term("老黃", kind="public", source="manual")
             check("手寫的詞夜間改不動、照樣回 id", store.upsert_term("老黃", kind="group") == manual
                   and store.find_term("老黃").kind == "public" and store.find_term("老黃").source == "manual")
             store.set_full_match(meme, True)
