@@ -10,7 +10,8 @@
 - 表單類（Telegram 路由）：選了先開表單輸入來源；送出後面板換成選目標頻道（輸入正規化後帶在 custom_id、不可為空、不能太長或含冒號），
   選了交給登記的寫入函式、結果寫在面板上；同一個來源再設一次就多一個頻道、不重複；表單取消時私訊裡的面板用 bot 的身分重畫
 - 每頁最多 25 項（一個選單的上限），設定超過也夾回來
-- 解除綁定：換成只列本頁已綁項目的畫面，選了就刪 key、面板重畫
+- 解除綁定：換成只列本頁已綁項目的畫面，選了就刪 key、面板重畫；沒登記解除後動作的照講「已發出去的面板訊息不會刪」；
+  登記了的（乾爹頻道）本來有綁才跑、拿到原本的頻道與伺服器，它回的那句取代「不會刪」，解除畫面的說明也標出它例外
 - 清單類（夜間不讀的頻道）：面板那一行列出清單（頻道用提及、分類用名稱、已刪的標「已不在」；空清單「沒有，夜間會讀全部」、
   缺 key「還沒設」）；選了不開表單、直接換成選頻道的畫面，列文字、公告、論壇、語音、舞台頻道與分類，已在清單的標出來；
   選一個加進、再選一次拿掉（在寫檔的那一份上重讀清單），拿到空也留下空清單；做完停在選頻道的畫面同一頁、結果寫在標題下；
@@ -436,7 +437,29 @@ class FlowTests(PanelTestBase):
         text = layout_text(self.shown(pick)["view"])
         self.assertIn("已解除「AI 插話頻道」", text)
         self.assertIn("<#201>", text)
+        self.assertIn("已發出去的面板訊息不會刪", text, "沒有解除後動作的照舊講面板不會刪")
         self.assertIn("**AI 插話頻道**　未綁定", text, "面板照現況重畫")
+        self.assertNoNewMessages(pick)
+
+    async def test_unbind_runs_the_after_action_and_shows_its_sentence(self):
+        removed = mock.AsyncMock(return_value="已刪掉面板與置頂的說明。")
+        self.registry[1].on_unbind = removed
+        interaction = self.interaction()
+        await channel_panel.PanelButton("unbind", 0, label="解除某一項").callback(interaction)
+        header = layout_text(interaction.response.edit_message.await_args.kwargs["view"])
+        self.assertIn("面板訊息不會刪（AI 插話頻道除外", header, "解除畫面要講這一項會收掉面板")
+
+        pick = self.interaction()
+        unbind = channel_panel.UnbindSelect(0, options=[discord.SelectOption(label="AI 插話頻道", value="AI 插話頻道")])
+        unbind.item._values = ["AI 插話頻道"]
+        await unbind.callback(pick)
+        self.assertNotIn("ambient_chat_channel_id", self.config.data, "先刪 key")
+        ctx = removed.await_args.args[0]
+        self.assertEqual((201, self.guild, self.bot), (ctx.channel_id, ctx.guild, ctx.bot), "拿到原本的頻道、伺服器與 bot")
+        text = layout_text(self.shown(pick)["view"])
+        self.assertIn("已解除「AI 插話頻道」", text)
+        self.assertIn("已刪掉面板與置頂的說明。", text, "解除後動作回的那句寫在標題下")
+        self.assertNotIn("不會刪", text, "收掉了就不能再講面板不會刪")
         self.assertNoNewMessages(pick)
 
     async def test_unbind_with_nothing_bound_on_this_page(self):
@@ -674,7 +697,8 @@ class ListItemTests(PanelTestBase):
         with mock.patch.object(channel_panel, "ADMIN_CONSOLE_SETTINGS", SimpleNamespace(bindings_page_size=25)):
             view = await channel_panel.render_unbind(self.guild, 0)
         self.assertEqual([o.value for o in self.select_of(view).options], ["交易頻道", "AI 插話頻道", "音樂語音頻道"])
-        self.assertEqual(await channel_registry.unbind(self.listed), None, "清單類沒有單一頻道可以解除")
+        self.assertEqual(await channel_registry.unbind(self.listed, bot=self.bot, guild=self.guild), (None, None),
+                         "清單類沒有單一頻道可以解除")
         self.assertEqual(self.config.data[LIST_KEY], [201])
 
     def test_custom_ids_with_this_label_round_trip(self):
@@ -709,9 +733,18 @@ class RegistryWriteTests(PanelTestBase):
         self.assertIn("<#201>", reply)
 
     async def test_unbind_returns_previous_and_tolerates_missing(self):
-        self.assertEqual(await channel_registry.unbind(self.registry[0]), 101)
-        self.assertIsNone(await channel_registry.unbind(self.registry[0]))
-        self.assertIsNone(await channel_registry.unbind(self.registry[3]), "表單類沒有 key 可以解除")
+        unbind = channel_registry.unbind
+        self.assertEqual(await unbind(self.registry[0], bot=self.bot, guild=self.guild), (101, None), "沒有解除後動作就沒有那句")
+        self.assertEqual(await unbind(self.registry[0], bot=self.bot, guild=self.guild), (None, None))
+        self.assertEqual(await unbind(self.registry[3], bot=self.bot, guild=self.guild), (None, None), "表單類沒有 key 可以解除")
+
+    async def test_the_after_action_runs_only_when_something_was_bound(self):
+        removed = mock.AsyncMock(return_value="已刪掉面板。")
+        self.registry[0].on_unbind = removed
+        first = await channel_registry.unbind(self.registry[0], bot=self.bot, guild=self.guild)
+        second = await channel_registry.unbind(self.registry[0], bot=self.bot, guild=self.guild)
+        self.assertEqual(((101, "已刪掉面板。"), (None, None)), (first, second))
+        removed.assert_awaited_once()
 
     def test_telegram_routes_normalises_values(self):
         routes = channel_registry.telegram_routes({"telegram_channel_routes": {

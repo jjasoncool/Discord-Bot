@@ -62,7 +62,7 @@ from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY
 from services import claude_usage
 from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
-from utils.discord_content import (edit_screen, guarded_screen, message_custom_ids, split_message,
+from utils.discord_content import (DISCORD_IO_ERRORS, edit_screen, guarded_screen, message_custom_ids, split_message,
                                    sweep_bot_messages)
 from utils.discord_members import home_guild, no_home_guild_reason, require_access, resolve_member
 from utils.utils import ChannelConfig, paginate, safe_send_interaction_message
@@ -413,9 +413,11 @@ async def _repost_sponsor_panel(bot, guild) -> str:
         return "⚠️ 還沒綁乾爹頻道（主控台的「頻道設定」），面板沒有發"
     try:
         return "📌 " + await cog.post_panel(channel)
-    except discord.HTTPException as exc:
-        logger.warning("主控台：重發乾爹面板失敗：%s", exc)
-        return f"⚠️ 面板發送失敗：{exc}"
+    except DISCORD_IO_ERRORS as exc:   # 連線斷、逾時也照實講，不讓整個畫面變成「操作失敗」
+        logger.warning("主控台：重發乾爹面板失敗：%s", str(exc) or type(exc).__name__)
+        if isinstance(exc, discord.Forbidden):
+            return "⚠️ 面板發送失敗：bot 在乾爹頻道沒有「發送訊息」的權限，補了再重發一次"
+        return "⚠️ 面板發送失敗，晚點再重發一次"
 
 
 async def _open_claude(interaction, guild, action, page) -> None:

@@ -237,7 +237,7 @@ async def render_channel_pick(guild: discord.Guild, setting: ChannelSetting, pag
 async def render_unbind(guild: discord.Guild, page: int) -> discord.ui.LayoutView:
     """解除某一項的畫面：只列本頁已綁的項目；這一頁沒有已綁的就退回面板並說原因。"""
     items, page, _ = page_items(page)
-    options = []
+    options, cleans = [], []
     for setting in items:
         # 清單類、表單類沒有 config_key，bound_channel_id 回 None，不會列進來（清單類在選頻道的畫面上逐個拿掉）
         channel_id = await channel_registry.bound_channel_id(setting)
@@ -246,11 +246,15 @@ async def render_unbind(guild: discord.Guild, page: int) -> discord.ui.LayoutVie
                 label=setting.label[:100], value=setting.label[:100],
                 description=f"目前：{getattr(guild.get_channel(channel_id), 'name', channel_id)}"[:100],
                 emoji=channel_registry.type_icon(setting.channel_type)))
+            if setting.on_unbind is not None:
+                cleans.append(setting.label)
     if not options:
         view, _ = await render(guild, page, notice="⚠️ 這一頁沒有已綁定的項目。")
         return view
+    # 登記了解除後動作的（乾爹頻道）會自己收掉面板：要講出來，不然群主以為面板會留著
+    kept = "已發出去的面板訊息不會刪" + (f"（{'、'.join(cleans)}除外，會一起刪掉）" if cleans else "")
     box = discord.ui.Container(accent_colour=discord.Color.red())
-    box.add_item(discord.ui.TextDisplay("## 解除某一項\n-# 解除綁定後那個功能會停用，直到再綁一次；已發出去的面板訊息不會刪。只列這一頁已綁的。"))
+    box.add_item(discord.ui.TextDisplay(f"## 解除某一項\n-# 解除綁定後那個功能會停用，直到再綁一次；{kept}。只列這一頁已綁的。"))
     return screen_view(box, [UnbindSelect(page, options=options)], [PanelButton("refresh", page, label="↩️ 回上一層")])
 
 
@@ -472,14 +476,15 @@ class UnbindSelect(discord.ui.DynamicItem[discord.ui.Select], template=UNBIND_TE
                 return
             await _show_panel(interaction, guild, self.page, notice=f"⏳ 正在解除「{setting.label}」…", busy=True)
             try:
-                previous = await channel_registry.unbind(setting)
+                unbound = await channel_registry.unbind(setting, bot=interaction.client, guild=guild)
             except ConfigWriteError as exc:
                 logger.error("解除「%s」寫入設定檔失敗: %s", setting.label, exc)
                 await _show_panel(interaction, guild, self.page, notice=_CONFIG_BROKEN)
                 return
-            was = f"（原本是 <#{previous}>）" if previous else ""
+            was = f"（原本是 <#{unbound.previous}>）" if unbound.previous else ""
+            after = unbound.note or "已發出去的面板訊息不會刪。"
             await _show_panel(interaction, guild, self.page,
-                              notice=f"✅ 已解除「{setting.label}」的綁定{was}。那個功能會停用到再綁一次；已發出去的面板訊息不會刪。")
+                              notice=f"✅ 已解除「{setting.label}」的綁定{was}。那個功能會停用到再綁一次；{after}")
 
         await _guarded(interaction, self.custom_id, self.page, run)
 

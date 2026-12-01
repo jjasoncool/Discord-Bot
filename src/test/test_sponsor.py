@@ -22,8 +22,30 @@
   - 面板（`commands/sponsor_commands.py`）：載入時清掉 Hermes 對話上次留下的 session；三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
     個人額度（照今天的上限，最後幾天放寬）與這期總額都還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
     過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
-    額度算還能聊幾則、問幾題（總額剩得比個人少照總額）與重置日，不給乾爹看共用的總額度；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂隱私說明（舊的刪掉）；
-    頻道登記的 key 跟 sponsor_store 同一個
+    額度算還能聊幾則、問幾題（總額剩得比個人少照總額）與重置日，不給乾爹看共用的總額度；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂說明（舊的刪掉），說明講到的按鈕跟面板上的對得上、不講重置日與「這期」；
+    置頂後 Discord 貼的這則的釘選通知刪掉，找不到、讀不到或刪不掉記警告、請群主到頻道手動刪；置頂失敗是缺權限才講要「釘選訊息」權限，
+    其他錯（連線斷）講晚點再綁、不往外丟；說明發不出去講說明沒發出去（不說成面板發送失敗），舊說明刪掉了就清紀錄，再綁一次補發；
+    以前的說明留下的釘選通知（bot 貼的；bot 在這個頻道只釘說明）綁定（舊頻道與新頻道，新頻道以前綁過留下的也算）與解除時都刪，
+    群友釘的通知（指向說明或別則）、bot 的一般訊息不動，讀不到或刪不掉照實講；刪不掉的講到哪個頻道刪（綁同一個頻道講「這個頻道」、
+    換頻道講「原本的頻道」、兩邊都有兩邊都講）；
+    讀頻道讀不到（缺「讀取訊息歷史」或 Discord 出錯）跟刪不掉分開：只講沒辦法確認有沒有舊的（哪幾種），缺權限才叫人補權限；
+    解除時已經刪掉的，再綁時不說成沒刪掉；
+    以前的說明留下的釘選通知前後夾了超過 5 則別的訊息也翻得到；
+    換到別的頻道綁，舊頻道的面板與說明都刪掉，刪不掉的照實講是哪個（沒有紀錄時的殘留面板也算）；解除綁定刪掉面板與說明、清掉紀錄（再綁一次照常發），刪不掉的照實講、紀錄留著，
+    分開講刪掉了（釘選通知講幾則、沒有就不提）、本來就不在（面板從來沒發成功、說明被人刪了，不講「已刪掉」）、刪不掉、讀不到；
+    這次刪掉了、還有殘留刪不掉時兩個都講；沒釘上的說明不講「置頂的」；照 id 刪完，綁的頻道、面板與說明所在的頻道都再翻一次，
+    舊程式漏刪的殘留面板與 bot 釘的舊說明一起清掉；
+    釘選裡找到的說明刪不掉算沒刪掉；翻最近的訊息回找不到算頻道不在（不叫群主去那裡刪），其他讀不到講沒辦法確認、不往外丟；
+    沒有成員快取時認不出哪些是 bot 貼的，殘留面板、說明與舊通知講沒辦法確認（不說成沒刪掉）；排在解除或換頻道後面的重發不發；
+    綁定失敗講要哪些權限（含讀取訊息歷史）；
+    說明刪不掉時記下它在哪個頻道（下次換頻道綁也找得到；舊格式的紀錄換頻道、舊說明刪不掉、新說明又發不出去時也一樣）；
+    直接再綁（不先解除）也照 id 刪完再翻釘選與最近的訊息，舊說明與殘留面板一起清掉；照 id 刪不掉的面板與說明翻的時候
+    不再刪一次（解除時不會說「已刪掉面板…還有面板」）；換頻道時讀不到原本的頻道，請人去原本的頻道看（再綁不會回去翻）；
+    照 id 刪掉了說明、翻釘選回找不到不說頻道不在；
+    說明照自己記的頻道找（面板紀錄清掉也找得到）、綁的頻道不在了照紀錄到面板所在的頻道刪、紀錄在 A 而綁的是 B 時刪 A 的，
+    舊格式只記說明 id 的到綁的頻道刪、只有面板兩欄與說明 id 的舊紀錄照面板的頻道找說明、紀錄不見時到釘選裡認 bot 自己釘的說明（新舊版），
+    讀不到釘選講沒辦法確認說明還在不在、釘選回找不到算頻道不在；頻道都已經不在只清紀錄、講頻道不在（不講「已刪掉」），
+    功能沒載入或出錯時講面板與說明沒刪；發面板與收面板同時來時排隊做（不多留一則說明）；頻道登記的 key 跟 sponsor_store 同一個
   - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；今天的個人上限扣掉這期已用與自己
     排著、跑著的研究的預算，這期總額扣掉全部已用、所有研究的預留與夜間正在跑那批還沒花完的預算（照夜間工作區讀），不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
     只有下單的人、只一次、過期取消；取消只能還沒開始的；跑完照結果寫表、清掉題目、報告貼回那一串（做完的照原樣加標題，
@@ -36,9 +58,12 @@
 執行：
     cd src && python -m unittest test.test_sponsor -v
 """
+import collections
 import contextlib
+import itertools
 import os
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from unittest import mock
@@ -54,6 +79,7 @@ import asyncio  # noqa: E402
 from datetime import timedelta  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
+import aiohttp  # noqa: E402
 import discord  # noqa: E402
 
 from commands import sponsor_commands as sc  # noqa: E402
@@ -948,42 +974,14 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["defer", "edit"], [c[0] for c in calls])
         self.assertEqual({}, calls[0][2], "改原本那一則：不另開「思考中」")
 
-    async def test_binding_the_channel_posts_the_panel_and_pins_the_privacy_note(self):
-        posted, notes = [], []
-
-        class Note:
-            def __init__(self, nid, fail_pin=False):
-                self.id, self.fail_pin, self.pinned, self.deleted = nid, fail_pin, False, False
-
-            async def pin(self):
-                if self.fail_pin:
-                    raise discord.HTTPException(SimpleNamespace(status=403, reason="x"), "no")
-                self.pinned = True
-
-            async def delete(self):
-                self.deleted = True
-
-        async def bump(channel):
-            posted.append(channel)
-
-        async def send(content):
-            notes.append(Note(800 + len(notes), fail_pin=len(notes) == 1))
-            return notes[-1]
-
-        async def fetch_message(mid):
-            return next(n for n in notes if n.id == mid)
-
-        runtime = {}
-        channel = SimpleNamespace(send=send, fetch_message=fetch_message)
-        self.cog._bumper = SimpleNamespace(bump=bump)
-        with mock.patch.object(sc.panel_bump, "load_runtime", lambda path: dict(runtime)), \
-                mock.patch.object(sc.panel_bump, "update_runtime", lambda path, **kw: runtime.update(kw)):
-            self.assertEqual("已發面板與置頂的隱私說明。", await self.cog.post_panel(channel))
-            with self.assertLogs(sc.logger, "WARNING"):
-                self.assertIn("置頂失敗", await self.cog.post_panel(channel))
-        self.assertEqual([channel, channel], posted)
-        self.assertTrue(notes[0].pinned and notes[0].deleted, "再綁一次就刪掉舊的那則")
-        self.assertEqual(801, runtime["privacy_message_id"])
+    def test_the_usage_note_names_every_panel_button(self):
+        """置頂說明講到的按鈕跟面板上的按鈕對得上：面板改了按鈕名稱，說明也要跟著改，群友才找得到。"""
+        labels = [c.item.label for c in sc.render_panel().walk_children() if isinstance(c, sc.SponsorButton)]
+        self.assertEqual(3, len(labels), "面板上的三顆按鈕都要走到")
+        for label in labels:
+            self.assertIn(f"「{label}」", sc.USAGE_NOTE, f"說明沒講到面板上的按鈕「{label}」")
+        self.assertNotIn("重置", sc.USAGE_NOTE, "每期最後幾天額度畫面不講重置日，說明也不能講")
+        self.assertNotIn("這期", sc.USAGE_NOTE, "每期最後幾天額度畫面講的是今天的額度，說明不能講「這期用了多少」")
 
     async def test_a_boost_change_relocks_that_owners_threads(self):
         synced = []
@@ -1026,6 +1024,726 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         for cid in ("sponsor:open", "sponsor:history:3", "sponsor:quota", "sponsor:delete:601", "sponsor:confirm:601"):
             self.assertIsNotNone(re.fullmatch(sc.BUTTON_TEMPLATE, cid), cid)
         self.assertIsNotNone(re.fullmatch(sc.MODEL_TEMPLATE, "sponsor:model:601"))
+
+
+BOT_ME = SimpleNamespace(id=1)
+
+
+class _PanelChannel:
+    """乾爹頻道的替身：記著頻道裡還在的訊息（面板、說明、釘選通知），刪掉就拿掉；`broken` 裡的那幾則刪不掉，`flaky`
+    裡的第一次刪不掉、再刪就刪得掉；每一則試著刪了幾次記在 `attempts`。
+    釘選照 Discord 的樣子：成功後頻道多一則 bot 貼的釘選通知（`pin_notice=False` 時不貼），`pin_fails` 時丟 403。
+    `pins_error`／`history_error` 設了就在讀釘選、讀最近的訊息時丟它。"""
+
+    def __init__(self, cid, guild, ids):
+        self.id, self.guild, self._ids = cid, guild, ids
+        self.messages: dict[int, SimpleNamespace] = {}
+        self.broken: set[int] = set()
+        self.flaky: set[int] = set()
+        self.attempts: collections.Counter = collections.Counter()
+        self.pin_fails = False
+        self.pin_notice = True
+        self.pins_error = None
+        self.history_error = None
+
+    def add(self, content="", *, view=None, author=BOT_ME, kind=discord.MessageType.default, reference=None,
+            pinned=False):
+        message = SimpleNamespace(id=next(self._ids), content=content, view=view, author=author, type=kind,
+                                  reference=reference, pinned=pinned,
+                                  components=list(view.children) if view is not None else [])
+
+        async def pin():
+            if self.pin_fails:
+                raise discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
+            message.pinned = True
+            if self.pin_notice:
+                self.add(kind=discord.MessageType.pins_add, reference=SimpleNamespace(message_id=message.id))
+        message.pin = pin
+        message.delete = self.get_partial_message(message.id).delete
+        self.messages[message.id] = message
+        return message
+
+    async def send(self, content=None, *, view=None):
+        return self.add(content or "", view=view)
+
+    def get_partial_message(self, mid):
+        async def delete():
+            self.attempts[mid] += 1
+            if mid in self.broken or mid in self.flaky:
+                self.flaky.discard(mid)
+                raise discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+            if self.messages.pop(mid, None) is None:
+                raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "gone")
+        return SimpleNamespace(delete=delete)
+
+    async def history(self, limit):
+        if self.history_error is not None:
+            raise self.history_error
+        for message in [m for _, m in sorted(self.messages.items(), reverse=True)][:limit]:
+            yield message
+
+    async def pins(self, limit=50):
+        if self.pins_error is not None:
+            raise self.pins_error
+        for message in [m for _, m in sorted(self.messages.items(), reverse=True) if m.pinned][:limit]:
+            yield message
+
+    def notice(self, note_id, *, author=BOT_ME):
+        """一則釘選通知（Discord 在有人釘選後貼的），指向 `note_id`。"""
+        return self.add(kind=discord.MessageType.pins_add, author=author, reference=SimpleNamespace(message_id=note_id))
+
+    def kinds(self) -> list[str]:
+        def kind(m):
+            if m.type == discord.MessageType.pins_add:
+                return "pin notice"
+            return "panel" if m.view is not None else ("note" if m.content == sc.USAGE_NOTE else m.content)
+        return sorted(kind(m) for m in self.messages.values())
+
+    def note(self):
+        return next(m for m in self.messages.values() if m.content == sc.USAGE_NOTE)
+
+
+class _Config:
+    """config.json 的替身（綁定寫、解除綁定讀與刪 key、發面板前確認還綁著）。"""
+
+    def __init__(self, data):
+        self.data = data
+
+    async def get_configured_id(self, key, caller=""):
+        return self.data.get(key)
+
+    async def update_config(self, apply, caller=""):
+        apply(self.data)
+        return dict(self.data)
+
+
+class SponsorPanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    """綁定、換頻道、解除：面板與置頂說明跟著頻道走（真的 PanelBumper，紀錄寫在暫存檔）。"""
+
+    async def asyncSetUp(self):
+        self.path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "sponsor_panel.json")
+        self.enterContext(mock.patch.object(sc, "PANEL_PATH", self.path))
+        self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
+        self.bot = SimpleNamespace(add_dynamic_items=lambda *items: None,
+                                   get_cog=lambda name: self.cog if name == "SponsorCommands" else None)
+        self.cog = sc.SponsorCommands(self.bot, store=ss.SponsorStore(db=FakeDb()))
+        ids = itertools.count(800)
+        self.guild = SimpleNamespace(me=BOT_ME, channels={})
+        self.guild.get_channel = self.guild.channels.get
+        self.a, self.b = _PanelChannel(100, self.guild, ids), _PanelChannel(200, self.guild, ids)
+        self.guild.channels.update({100: self.a, 200: self.b})
+        from settings import channel_registry
+        self.registry = channel_registry
+        self.setting = next(s for s in channel_registry._REGISTRY if s.config_key == ss.SPONSOR_CHANNEL_KEY)
+        self.config = _Config({})
+        self.enterContext(mock.patch.object(sc, "ChannelConfig", self.config))
+        self.enterContext(mock.patch.object(channel_registry, "ChannelConfig", self.config))
+
+    def runtime(self) -> dict:
+        return sc.panel_bump.load_runtime(self.path)
+
+    def record(self) -> tuple:
+        runtime = self.runtime()
+        return tuple(runtime.get(k) for k in ("panel_channel_id", "panel_message_id", "note_channel_id",
+                                              "privacy_message_id"))
+
+    def old_binding(self):
+        """舊程式綁過兩次留下的樣子：紀錄只有面板兩欄與說明 id；說明是舊版的，頻道裡兩則 bot 的釘選通知
+        （一則指向已經刪掉的更舊的說明、一則指向現在這則），中間夾著群友的話。"""
+        panel = self.a.add(view=sc.render_panel())
+        self.a.notice(1)
+        self.a.add("大家好", author=SimpleNamespace(id=5))
+        note = self.a.add("**隱私說明**：舊版", pinned=True)
+        self.a.notice(note.id)
+        sc.panel_bump.update_runtime(self.path, panel_channel_id=100, panel_message_id=panel.id,
+                                     privacy_message_id=note.id)
+        return panel, note
+
+    async def post(self, channel):
+        """綁到 `channel`：照綁定的順序先寫設定、再發面板。"""
+        self.config.data[ss.SPONSOR_CHANNEL_KEY] = channel.id
+        return await self.cog.post_panel(channel)
+
+    async def unbind(self, channel_id=100):
+        self.config.data[ss.SPONSOR_CHANNEL_KEY] = channel_id
+        return await self.registry.unbind(self.setting, bot=self.bot, guild=self.guild)
+
+    async def test_binding_the_channel_posts_the_panel_and_pins_the_usage_note(self):
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a))
+        first = self.a.note()
+        self.assertTrue(first.pinned)
+        self.assertEqual(["note", "panel"], self.a.kinds(), "釘選通知刪掉，頻道裡只留面板與說明")
+        self.assertEqual((100, first.id), self.record()[2:], "說明的頻道與 id 都記下")
+
+        self.a.pin_fails = True
+        with self.assertLogs(sc.logger, "WARNING"):
+            text = await self.post(self.a)
+        self.assertIn("置頂失敗", text)
+        self.assertIn("「釘選訊息」", text, "Discord 把釘選從「管理訊息」拆出來了，講新的名稱")
+        self.assertNotIn(first.id, self.a.messages, "再綁一次就刪掉舊的那則")
+        self.assertEqual(["note", "panel"], self.a.kinds())
+        self.assertEqual(self.a.note().id, self.record()[3])
+
+    async def test_only_the_bots_pin_notices_are_deleted(self):
+        others = []
+        real_add = self.a.add
+
+        def add(*args, **kwargs):
+            message = real_add(*args, **kwargs)
+            if message.type == discord.MessageType.pins_add and not others:
+                # 通知後面緊接著來的（比它新）：bot 釘別則的通知、群友釘這則的通知、bot 回這則的一般訊息
+                note_ref = SimpleNamespace(message_id=message.reference.message_id)
+                others.extend([
+                    real_add(kind=discord.MessageType.pins_add, reference=SimpleNamespace(message_id=1)),
+                    real_add(kind=discord.MessageType.pins_add, author=SimpleNamespace(id=5), reference=note_ref),
+                    real_add("收到", reference=note_ref)])
+            return message
+        self.a.add = add
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a))
+        self.assertEqual(["note", "panel", "pin notice", "收到"], self.a.kinds(),
+                         "bot 貼的釘選通知都刪（bot 在這裡只釘說明，指向別則的是以前的說明留下的），群友的通知與一般訊息不動")
+        self.assertNotIn(others[0].id, self.a.messages)
+        self.assertTrue(all(m.id in self.a.messages for m in others[1:]))
+
+    async def test_a_pin_notice_that_is_missing_or_stuck_is_reported(self):
+        warned = "已發面板與置頂的說明。\n⚠️ 這次的釘選通知沒刪掉，請到這個頻道手動刪除。"
+        self.a.pin_notice = False
+        with self.assertLogs(sc.logger, "WARNING") as logs:
+            self.assertEqual(warned, await self.post(self.a), "找不到：可能在更上面，請群主看一下")
+        self.assertIn("找不到釘選通知", "\n".join(logs.output))
+
+        self.a.pin_notice = True
+        real_add = self.a.add
+
+        def add_stuck(*args, **kwargs):
+            message = real_add(*args, **kwargs)
+            if message.type == discord.MessageType.pins_add:
+                self.a.broken.add(message.id)
+            return message
+        self.a.add = add_stuck
+        with self.assertLogs(sc.logger, "WARNING"):
+            self.assertEqual(warned, await self.post(self.a), "刪不掉：說明已經釘好，通知留在頻道要人刪")
+        self.assertEqual(["note", "panel", "pin notice"], self.a.kinds())
+
+        self.a.add = real_add
+        self.a.broken.clear()
+        self.a.history_error = discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+        with self.assertLogs(sc.logger, "WARNING"):
+            self.assertTrue((await self.post(self.a)).startswith(warned), "讀不到最近的訊息也算沒刪掉")
+
+    async def test_rebinding_to_another_channel_moves_the_panel_and_the_note(self):
+        await self.post(self.a)
+        self.assertEqual(["note", "panel"], self.a.kinds())
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.b))
+        self.assertEqual([], self.a.kinds(), "舊頻道的面板與說明都刪掉")
+        self.assertEqual(["note", "panel"], self.b.kinds())
+        note = self.b.note()
+        self.assertTrue(note.pinned)
+        self.assertEqual((200, 200, note.id), (self.record()[0], *self.record()[2:]))
+
+    async def test_rebinding_says_which_old_message_was_left(self):
+        await self.post(self.a)
+        self.a.broken.add(self.a.note().id)
+        with self.assertLogs(sc.logger, "WARNING"):
+            text = await self.post(self.b)
+        self.assertIn("⚠️ 舊的說明沒刪掉，請到原本的頻道手動刪除。", text)
+        self.assertTrue(text.startswith("已發面板與置頂的說明。"))
+
+        stuck_in_a = self.a.note().id
+        self.a.broken.clear()       # 能刪了：再綁回 A 時翻釘選就清掉
+        panel_id = self.record()[1]
+        self.b.broken.update({panel_id, self.b.note().id})
+        with self.assertLogs(level="WARNING"):
+            text = await self.post(self.a)
+        self.assertIn("⚠️ 舊的面板與說明沒刪掉，請到原本的頻道手動刪除。", text)
+        self.assertNotIn(stuck_in_a, self.a.messages, "上次沒刪掉的舊說明，再綁時翻釘選清掉")
+
+        self.a.broken.add(self.record()[1])
+        with self.assertLogs("utils.panel_bump", "WARNING"):
+            text = await self.post(self.a)
+        self.assertIn("⚠️ 舊的面板沒刪掉", text)
+        self.assertNotIn("說明沒刪掉", text)
+
+    async def test_unbinding_deletes_the_panel_and_the_note(self):
+        await self.post(self.a)
+        unbound = await self.unbind()
+        self.assertEqual(100, unbound.previous)
+        self.assertIn("已刪掉面板與置頂的說明", unbound.note, "綁定畫面標題下那行講刪掉了")
+        self.assertEqual([], self.a.kinds())
+        self.assertEqual((None,) * 4, self.record(), "紀錄清掉")
+        await self.post(self.a)
+        self.assertEqual(["note", "panel"], self.a.kinds(), "再綁一次照常發")
+
+    async def test_the_note_is_found_by_its_own_record_after_the_panel_record_is_gone(self):
+        await self.post(self.a)
+        sc.panel_bump.update_runtime(self.path, panel_channel_id=None, panel_message_id=None)
+        unbound = await self.unbind(200)
+        self.assertEqual([], self.a.kinds(), "說明照自己記的頻道找到、刪掉；沒有面板紀錄時說明所在的頻道也翻一次找殘留面板")
+        self.assertEqual("已刪掉面板與置頂的說明。", unbound.note)
+        self.assertEqual((None,) * 4, self.record())
+
+    async def test_unbinding_b_deletes_the_panel_and_the_note_left_in_a(self):
+        await self.post(self.a)
+        unbound = await self.unbind(200)
+        self.assertEqual([], self.a.kinds(), "紀錄在 A：A 的面板與說明都刪掉")
+        self.assertIn("已刪掉面板與置頂的說明", unbound.note)
+        self.assertEqual((None,) * 4, self.record())
+
+    async def test_unbinding_a_channel_that_is_gone_still_cleans_where_the_panel_is(self):
+        await self.post(self.a)
+        unbound = await self.unbind(300)
+        self.assertEqual([], self.a.kinds(), "綁的頻道不在了：照紀錄到面板與說明所在的頻道刪")
+        self.assertIn("已刪掉面板與置頂的說明", unbound.note)
+        self.assertEqual((None,) * 4, self.record())
+
+    async def test_an_old_record_with_only_the_note_id_is_cleaned_on_unbind(self):
+        old_note = self.a.add("**隱私說明**：舊版", pinned=True)
+        stray_panel = self.a.add(view=sc.render_panel())
+        sc.panel_bump.update_runtime(self.path, privacy_message_id=old_note.id)
+        unbound = await self.unbind(100)
+        self.assertNotIn(old_note.id, self.a.messages, "舊格式的紀錄：到綁的頻道照 id 刪")
+        self.assertNotIn(stray_panel.id, self.a.messages, "沒有面板紀錄：翻頻道清掉殘留的面板")
+        self.assertIn("已刪掉面板與置頂的說明", unbound.note)
+        self.assertEqual((None,) * 4, self.record())
+
+    async def test_without_a_note_record_the_pinned_note_is_found(self):
+        human = SimpleNamespace(id=5)
+        old_note = self.a.add("**隱私說明**：舊版", pinned=True)
+        newer_note = self.a.add(sc.USAGE_NOTE, pinned=True)
+        keep = [self.a.add("**說明** 群友自己釘的", author=human, pinned=True),
+                self.a.add("**說明** 沒釘的", pinned=False),
+                self.a.add("活動公告", pinned=True)]
+        self.assertTrue(sc.USAGE_NOTE.startswith(sc.NOTE_PREFIXES), "現在的說明也認得出來")
+        self.assertEqual("已刪掉置頂的說明。\n面板本來就不在了。", (await self.unbind(100)).note, "沒發過面板就不講刪掉了")
+        self.assertFalse({old_note.id, newer_note.id} & set(self.a.messages), "bot 釘的說明（新舊版）都刪掉")
+        self.assertTrue(all(m.id in self.a.messages for m in keep), "別人釘的、沒釘的、不是說明的不動")
+
+        stale = self.b.add("**隱私說明**：舊版", pinned=True)
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.b))
+        self.assertNotIn(stale.id, self.b.messages, "綁定時紀錄不見也到釘選裡找")
+        self.assertEqual(["note", "panel"], self.b.kinds())
+
+    async def test_unbinding_says_so_when_the_panel_is_left(self):
+        await self.post(self.a)
+        self.bot.get_cog = lambda name: None
+        self.assertEqual("⚠️ 乾爹功能模組尚未載入，面板與置頂的說明沒有刪。", (await self.unbind()).note)
+        self.bot.get_cog = lambda name: self.cog
+        with mock.patch.object(self.cog, "remove_panel", mock.AsyncMock(side_effect=RuntimeError("boom"))), \
+                self.assertLogs(self.registry.logger, "ERROR"):
+            self.assertIn("沒有刪掉", (await self.unbind()).note, "出錯不讓解除失敗，只講沒刪")
+        self.assertEqual(["note", "panel"], self.a.kinds())
+
+    async def test_a_note_that_cannot_be_deleted_is_reported_and_kept(self):
+        await self.post(self.a)
+        note_id = self.runtime()["privacy_message_id"]
+        self.a.broken.add(note_id)
+        with self.assertLogs(sc.logger, "WARNING"):
+            text = await self.cog.remove_panel(self.guild, 100)
+        self.assertIn("置頂的說明沒有刪掉", text)
+        self.assertEqual(1, self.a.attempts[note_id], "照 id 刪不掉的那則，翻釘選時不再刪一次")
+        self.assertNotIn("面板與", text, "面板刪掉了，只講說明")
+        self.assertEqual(["note"], self.a.kinds())
+        self.assertEqual((100, note_id), self.record()[2:], "說明的兩欄都留著，再綁一次時再刪")
+
+    async def test_a_deleted_channel_only_clears_the_record(self):
+        await self.post(self.a)
+        del self.guild.channels[100]
+        self.assertEqual("原本的頻道已經不在，紀錄清掉了。", await self.cog.remove_panel(self.guild, 100),
+                         "頻道不在了不能說「已刪掉」")
+        self.assertEqual((None,) * 4, self.record())
+
+    async def test_an_old_binding_and_its_pin_notices_are_cleaned_then_rebound(self):
+        self.old_binding()
+        unbound = await self.unbind(100)
+        self.assertEqual("已刪掉面板、置頂的說明與 2 則釘選通知。", unbound.note, "刪了幾則釘選通知講出來")
+        self.assertEqual(["大家好"], self.a.kinds(), "面板、說明、兩則舊的釘選通知都刪掉，群友的話不動")
+        self.assertEqual((None,) * 4, self.record())
+
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a))
+        self.assertEqual(["note", "panel", "大家好"], self.a.kinds(), "再綁只剩新的面板與說明（新的釘選通知也刪了）")
+
+    async def test_an_old_binding_moved_to_b_cleans_a(self):
+        self.old_binding()
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.b))
+        self.assertEqual(["大家好"], self.a.kinds(), "A 的面板、說明、舊的釘選通知都刪掉")
+        self.assertEqual(["note", "panel"], self.b.kinds())
+        self.assertEqual((200, 200, self.b.note().id), (self.record()[0], *self.record()[2:]))
+
+    async def test_old_pin_notices_that_are_left_are_reported(self):
+        _, note = self.old_binding()
+        stuck = self.a.notice(note.id)
+        self.a.broken.add(stuck.id)
+        with self.assertLogs(sc.logger, "WARNING"):
+            text = await self.post(self.a)
+        self.assertEqual("已發面板與置頂的說明。\n⚠️ 舊的釘選通知沒刪掉，請到這個頻道手動刪除。", text)
+
+        with self.assertLogs(sc.logger, "WARNING"):
+            unbound = await self.unbind(100)
+        self.assertIn("已刪掉面板與置頂的說明。", unbound.note)
+        self.assertIn("⚠️ 釘選通知沒有刪掉，請到原本的頻道手動刪除。", unbound.note)
+        self.assertEqual((None, None, 100, None), self.record(), "說明刪掉了；通知還在，記著頻道")
+
+        self.a.broken.clear()
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a))
+        self.a.history_error = discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+        with self.assertLogs(sc.logger, "WARNING"):
+            unbound = await self.unbind(100)
+        self.assertEqual("已刪掉面板與置頂的說明。\n⚠️ 讀不到原本的頻道的訊息，沒辦法確認還有沒有面板或釘選通知；"
+                         "請到原本的頻道看一下，有的話手動刪除。", unbound.note,
+                         "讀不到最近的訊息：只講沒辦法確認，不說成沒刪掉；不是缺權限就不叫人補權限")
+
+    async def test_a_stray_panel_that_cannot_be_deleted_is_reported(self):
+        stray = self.a.add(view=sc.render_panel())
+        self.a.broken.add(stray.id)
+        with self.assertLogs("utils.panel_bump", "WARNING"):
+            text = await self.post(self.a)
+        self.assertIn("⚠️ 舊的面板沒刪掉，請到這個頻道手動刪除。", text,
+                      "沒有紀錄時翻到的殘留面板刪不掉也要講；綁的還是同一個頻道，不叫人到「原本的頻道」")
+
+        sc.panel_bump.update_runtime(self.path, panel_channel_id=None, panel_message_id=None)
+        with self.assertLogs("utils.panel_bump", "WARNING"):
+            unbound = await self.unbind(100)
+        self.assertIn("已刪掉面板與置頂的說明。", unbound.note)
+        self.assertIn("⚠️ 還有面板沒有刪掉，請到原本的頻道手動刪除。", unbound.note, "這次發的刪掉了、舊的殘留還在：兩個都講")
+        self.assertEqual(["panel"], self.a.kinds(), "只剩刪不掉的那則")
+
+    async def test_unreadable_pins_leave_the_note_and_a_missing_channel_is_gone(self):
+        human_pin = self.a.add("**說明**：群友釘的", author=SimpleNamespace(id=5), pinned=True)
+        self.a.add("**隱私說明**：舊版", pinned=True)
+        self.a.pins_error = discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
+        with self.assertLogs(sc.logger, "WARNING"):
+            unbound = await self.unbind(100)
+        self.assertIn("⚠️ 讀不到原本的頻道的訊息（缺「讀取訊息歷史」權限），沒辦法確認還有沒有置頂的說明；", unbound.note,
+                      "讀不到釘選：說明可能還在，但不能說成沒刪掉")
+        self.assertNotIn("沒有刪掉", unbound.note)
+        self.assertEqual(100, self.record()[2], "記下說明在哪個頻道")
+
+        self.a.pins_error = discord.NotFound(SimpleNamespace(status=404, reason="x"), "unknown channel")
+        unbound = await self.unbind(100)
+        self.assertIn("置頂的說明所在的頻道已經不在，紀錄清掉了。", unbound.note, "釘選回找不到：頻道已經不在")
+        self.assertNotIn("沒有刪掉", unbound.note)
+        self.assertEqual((None,) * 4, self.record())
+        self.assertIn(human_pin.id, self.a.messages)
+
+    async def test_a_note_left_on_unbind_is_found_in_its_channel_next_time(self):
+        _, note = self.old_binding()
+        self.a.broken.add(note.id)
+        with self.assertLogs(sc.logger, "WARNING"):
+            self.assertIn("⚠️ 置頂的說明沒有刪掉", await self.cog.remove_panel(self.guild, 100))
+        self.assertEqual((None, None, 100, note.id), self.record(), "面板紀錄清掉了，說明在哪個頻道另外記下")
+
+        self.a.broken.clear()
+        await self.post(self.b)
+        self.assertNotIn(note.id, self.a.messages, "換到 B 綁時照記下的頻道找到 A 的說明")
+
+    async def test_posting_twice_at_once_leaves_one_panel_and_one_note(self):
+        real_send = self.a.send
+
+        async def slow_send(content=None, *, view=None):
+            # 說明比面板慢送到：沒排隊時，第二次會在第一次記下說明之前讀到同一份舊紀錄
+            for _ in range(1 if view is not None else 10):
+                await asyncio.sleep(0)
+            return await real_send(content, view=view)
+        self.a.send = slow_send
+        await asyncio.gather(self.post(self.a), self.post(self.a))
+        self.assertEqual(["note", "panel"], self.a.kinds(), "主控台重發與綁定同時來：排隊做，不多留一則說明")
+        self.assertEqual(self.a.note().id, self.record()[3])
+
+    async def test_a_repost_queued_behind_an_unbind_posts_nothing(self):
+        """主控台重發讀設定時還綁著、排在解除後面：輪到它時已經解除，不能在原本的頻道又發一份。"""
+        await self.post(self.a)
+        gate = asyncio.Event()
+        real_remove = self.cog._bumper.remove
+
+        async def slow_remove(*channels):
+            await gate.wait()
+            return await real_remove(*channels)
+        self.cog._bumper.remove = slow_remove
+        unbinding = asyncio.create_task(self.unbind(100))
+        await eventually(self.cog._panel_lock.locked)
+        repost = asyncio.create_task(self.cog.post_panel(self.a))
+        await asyncio.sleep(0)
+        gate.set()
+        self.assertEqual("已刪掉面板與置頂的說明。", (await asyncio.wait_for(unbinding, 2)).note)
+        not_bound = "這個頻道已經不是乾爹頻道（剛解除或換了頻道），面板沒有發。"
+        self.assertEqual(not_bound, await asyncio.wait_for(repost, 2))
+        self.assertEqual([], self.a.kinds(), "解除後頻道裡什麼都不留")
+        self.assertEqual((None,) * 4, self.record())
+
+        # 進來時還綁著、等鎖的時候被解除或換到 B：拿到鎖之後才確認
+        for after in (None, 200):
+            self.config.data[ss.SPONSOR_CHANNEL_KEY] = 100
+            async with self.cog._panel_lock:           # 前一次發面板或收面板還在跑
+                repost = asyncio.create_task(self.cog.post_panel(self.a))
+                await asyncio.sleep(0)
+                self.config.data[ss.SPONSOR_CHANNEL_KEY] = after
+            self.assertEqual(not_bound, await asyncio.wait_for(repost, 2), after)
+            self.assertEqual([], self.a.kinds(), after)
+
+    async def test_unbinding_with_nothing_posted_says_nothing_was_there(self):
+        """面板從來沒發成功、紀錄也不見：翻了綁的頻道什麼都沒有，不能講「已刪掉」。"""
+        self.assertEqual("面板與置頂的說明本來就不在了。", (await self.unbind(100)).note)
+        self.assertEqual((None,) * 4, self.record())
+
+        await self.post(self.a)
+        self.a.messages.pop(self.a.note().id)          # 說明被人手動刪了
+        self.assertEqual("已刪掉面板。\n置頂的說明本來就不在了。", (await self.unbind(100)).note)
+        self.assertEqual([], self.a.kinds())
+
+    async def test_a_pinned_note_found_without_a_record_that_cannot_be_deleted_is_left(self):
+        old_note = self.a.add("**隱私說明**：舊版", pinned=True)
+        self.a.broken.add(old_note.id)
+        with self.assertLogs(sc.logger, "WARNING"):
+            note = (await self.unbind(100)).note
+        self.assertIn("⚠️ 置頂的說明沒有刪掉，請到原本的頻道手動刪除。", note, "從釘選找到卻刪不掉：說明還在")
+        self.assertNotIn("已刪掉", note)
+        self.assertEqual((None, None, 100, None), self.record(), "記下說明在哪個頻道，下次再刪")
+
+    async def test_old_pin_notices_further_back_are_found(self):
+        """以前的說明留下的釘選通知可能被群友的話壓在上面：前後各夾超過 5 則別的訊息也要翻到。"""
+        human = SimpleNamespace(id=5)
+        self.a.notice(1)
+        chat = [self.a.add(f"聊天{n}", author=human) for n in range(6)]
+        self.a.notice(2)
+        chat += [self.a.add(f"聊天{n}", author=human) for n in range(6, 12)]
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a))
+        self.assertEqual(sorted(["note", "panel"] + [m.content for m in chat]), self.a.kinds(), "兩則舊的通知都刪掉")
+
+    async def test_a_channel_gone_on_discord_is_not_left_to_the_owner(self):
+        """快取裡還有、Discord 上已經刪掉的頻道：翻最近的訊息與釘選回找不到，殘留跟著不見，不叫群主去那裡刪。"""
+        await self.post(self.a)
+        self.a.history_error = discord.NotFound(SimpleNamespace(status=404, reason="x"), "unknown channel")
+        self.assertEqual("已刪掉面板與置頂的說明。", (await self.unbind(100)).note, "舊的釘選通知不能算沒刪掉")
+        self.assertEqual((None,) * 4, self.record())
+
+        self.a.add(view=sc.render_panel())
+        self.a.add("**隱私說明**：舊版", pinned=True)
+        self.a.pins_error = self.a.history_error
+        note = (await self.unbind(100)).note
+        self.assertEqual("面板本來就不在了。\n置頂的說明所在的頻道已經不在，紀錄清掉了。", note)
+        self.assertNotIn("手動刪除", note)
+        self.assertEqual((None,) * 4, self.record())
+
+    async def test_unreadable_recent_messages_leave_the_stray_panel_without_raising(self):
+        self.a.add(view=sc.render_panel())
+        old_note = self.a.add("**隱私說明**：舊版", pinned=True)
+        self.a.history_error = discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+        with self.assertLogs(level="WARNING"):
+            note = (await self.unbind(100)).note
+        self.assertEqual("已刪掉置頂的說明。\n⚠️ 讀不到原本的頻道的訊息，沒辦法確認還有沒有面板或釘選通知；"
+                         "請到原本的頻道看一下，有的話手動刪除。", note)
+        self.assertNotIn(old_note.id, self.a.messages)
+        self.assertEqual((None, None, 100, None), self.record(), "通知可能還在：記著頻道")
+
+    async def test_without_the_member_cache_old_notes_and_notices_are_unsure(self):
+        """沒有成員快取時認不出哪些是 bot 貼的：不能說都不在了，也不能說成沒刪掉（不知道有沒有），只講沒辦法確認。"""
+        self.a.add("**隱私說明**：舊版", pinned=True)
+        self.a.notice(1)
+        self.guild.me = None
+        with self.assertLogs(sc.logger, "WARNING"):
+            note = (await self.unbind(100)).note
+        self.assertEqual("⚠️ 沒辦法確認原本的頻道還有沒有面板、置頂的說明或釘選通知；請到原本的頻道看一下，有的話手動刪除。",
+                         note, "殘留面板也認不出是不是 bot 的：不能說本來就不在")
+        self.assertNotIn("沒有刪掉", note)
+        self.assertEqual((None, None, 100, None), self.record())
+
+        with self.assertLogs(level="WARNING"):
+            text = await self.post(self.b)
+        self.assertIn("⚠️ 沒辦法確認原本的頻道與這個頻道有沒有舊的面板、說明或釘選通知；"
+                      "請到原本的頻道與這個頻道看一下，有的話手動刪除。", text, "綁定時也一樣，不叫人再綁一次")
+
+    async def test_a_failed_binding_lists_the_permissions_the_panel_needs(self):
+        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
+        with mock.patch.object(self.cog, "post_panel", mock.AsyncMock(side_effect=forbidden)), \
+                self.assertLogs(self.registry.logger, "ERROR"):
+            note = await self.registry.apply(self.setting, bot=self.bot, guild=self.guild, channel=self.a)
+        self.assertIn("面板發送失敗", note)
+        for name in ("發送訊息", "讀取訊息歷史", "釘選訊息", "建立私人討論串"):
+            self.assertIn(f"{name}", note, "翻殘留與讀釘選要讀取訊息歷史")
+
+    async def test_without_read_history_deleted_messages_are_not_called_left(self):
+        """缺「讀取訊息歷史」：照 id 刪得掉，翻釘選與最近的訊息讀不到。刪掉的講刪掉，讀不到的只講沒辦法確認，
+        再綁一次也不能把解除時已經刪掉的說成沒刪掉。"""
+        await self.post(self.a)
+        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
+        self.a.history_error = self.a.pins_error = forbidden
+        with self.assertLogs(level="WARNING"):
+            unbound = await self.unbind(100)
+        self.assertEqual("已刪掉面板與置頂的說明。\n⚠️ 讀不到原本的頻道的訊息（缺「讀取訊息歷史」權限），沒辦法確認還有沒有"
+                         "面板、置頂的說明或釘選通知；請到原本的頻道看一下，有的話手動刪除。", unbound.note)
+        self.assertEqual([], self.a.kinds())
+
+        with self.assertLogs(level="WARNING"):
+            text = await self.post(self.a)
+        self.assertEqual("已發面板與置頂的說明。\n⚠️ 這次的釘選通知沒刪掉，請到這個頻道手動刪除。\n"
+                         "⚠️ 讀不到這個頻道的訊息（缺「讀取訊息歷史」權限），沒辦法確認有沒有舊的面板、說明或釘選通知；"
+                         "補了權限再綁一次。", text)
+        self.assertNotIn("舊的面板、說明與釘選通知沒刪掉", text)
+
+        self.a.history_error = self.a.pins_error = discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+        with self.assertLogs(level="WARNING"):
+            await self.unbind(100)
+        with self.assertLogs(level="WARNING"):
+            text = await self.post(self.a)
+        self.assertIn("⚠️ 讀不到這個頻道的訊息，沒辦法確認有沒有舊的面板、說明或釘選通知；晚點再綁一次。", text,
+                      "不是缺權限：不叫人補權限")
+        self.assertNotIn("權限", text)
+
+    async def test_unbinding_sweeps_pins_and_recent_messages_after_deleting_by_id(self):
+        """照 id 刪完再翻一次：舊程式漏刪的殘留面板與 bot 釘的舊說明一起清掉，群友釘的不動。"""
+        await self.post(self.a)
+        stray = self.a.add(view=sc.render_panel())
+        old_note = self.a.add("**隱私說明**：舊版", pinned=True)
+        human_pin = self.a.add("**說明**：群友釘的", author=SimpleNamespace(id=5), pinned=True)
+        self.assertEqual("已刪掉面板與置頂的說明。", (await self.unbind(100)).note)
+        self.assertFalse({stray.id, old_note.id} & set(self.a.messages), "殘留面板與舊說明都刪掉")
+        self.assertEqual([human_pin.content], self.a.kinds())
+        self.assertEqual((None,) * 4, self.record())
+
+    async def test_a_note_that_never_got_pinned_is_not_called_pinned(self):
+        self.a.pin_fails = True
+        with self.assertLogs(sc.logger, "WARNING"):
+            await self.post(self.a)
+        self.a.pin_fails = False
+        self.assertEqual("已刪掉面板與說明。", (await self.unbind(100)).note, "沒釘上的說明不講「置頂的」")
+
+        await self.post(self.a)
+        self.assertEqual("已刪掉面板與置頂的說明。", (await self.unbind(100)).note)
+
+    async def test_a_pin_that_fails_for_other_reasons_does_not_ask_for_permissions(self):
+        async def pin():
+            raise aiohttp.ClientConnectionError("reset")
+        real_send = self.a.send
+
+        async def send(content=None, *, view=None):
+            message = await real_send(content, view=view)
+            if view is None:
+                message.pin = pin
+            return message
+        self.a.send = send
+        with self.assertLogs(sc.logger, "WARNING"):
+            text = await self.post(self.a)
+        self.assertEqual("已發面板與說明；⚠️ 置頂失敗，晚點再綁定一次。", text, "連線斷了不是缺權限，也不往外丟")
+
+    async def test_a_note_that_cannot_be_sent_is_not_a_failed_panel(self):
+        """面板已經發了、說明發不出去（Discord 出錯、連線斷）：講說明沒發出去，不說成面板發送失敗。"""
+        await self.post(self.a)
+        real_send = self.a.send
+        for error in (discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom"),
+                      aiohttp.ClientConnectionError("reset")):
+            async def send(content=None, *, view=None, error=error):
+                if view is None:
+                    raise error
+                return await real_send(content, view=view)
+            self.a.send = send
+            with self.assertLogs(sc.logger, "WARNING"):
+                note = await self.registry.apply(self.setting, bot=self.bot, guild=self.guild, channel=self.a)
+            self.assertEqual("\n已發面板；⚠️ 置頂的說明沒發出去，晚點再綁一次就會補發。", note, repr(error))
+            self.assertEqual(["panel"], self.a.kinds(), "舊的說明刪掉了、新的面板在")
+            self.assertEqual((100, None), (self.record()[2], self.record()[3]), "舊說明刪掉了：紀錄清掉，下次不再找它")
+
+        self.a.send = real_send
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a), "再綁一次就補發")
+        self.assertEqual(["note", "panel"], self.a.kinds())
+
+    async def test_a_members_pin_notice_for_another_message_is_kept(self):
+        """群友釘別則訊息的通知：綁定、解除都不動（bot 只刪自己貼的通知）。"""
+        human = SimpleNamespace(id=5)
+        human_notice = self.a.notice(1, author=human)
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a))
+        self.assertIn(human_notice.id, self.a.messages, "綁定時不刪")
+        self.assertEqual("已刪掉面板與置頂的說明。", (await self.unbind(100)).note)
+        self.assertIn(human_notice.id, self.a.messages, "解除時也不刪")
+
+    async def test_moving_to_a_channel_with_old_pin_notices_cleans_both(self):
+        """A 換到 B：B 以前綁過、留著 bot 的舊釘選通知，也要清掉；刪不掉的講在哪個頻道。"""
+        await self.post(self.a)
+        chat = self.b.add("聊天", author=SimpleNamespace(id=5))
+        old_in_b = self.b.notice(1)
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.b))
+        self.assertNotIn(old_in_b.id, self.b.messages, "新頻道上以前留下的通知刪掉")
+        self.assertEqual(["note", "panel", chat.content], self.b.kinds())
+        self.assertEqual([], self.a.kinds())
+
+        stuck_in_a = self.a.notice(2)
+        stuck_in_b = self.b.notice(3)
+        self.a.broken.add(stuck_in_a.id)
+        self.b.broken.add(stuck_in_b.id)
+        with self.assertLogs(sc.logger, "WARNING"):
+            text = await self.post(self.a)
+        self.assertIn("⚠️ 舊的釘選通知沒刪掉，請到原本的頻道與這個頻道手動刪除。", text, "兩邊都有刪不掉的：兩邊都講")
+
+    async def test_rebinding_the_same_channel_sweeps_like_unbinding(self):
+        """不先解除、直接再綁：照 id 刪完也翻一次釘選與最近的訊息，舊程式漏刪的舊說明與殘留面板一起清掉；照 id 刪不掉的
+        面板不再刪一次（只講一次沒刪掉）。"""
+        await self.post(self.a)
+        old_note = self.a.add("**隱私說明**：舊版", pinned=True)
+        stray = self.a.add(view=sc.render_panel())
+        human_pin = self.a.add("**說明**：群友釘的", author=SimpleNamespace(id=5), pinned=True)
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.a))
+        self.assertFalse({old_note.id, stray.id} & set(self.a.messages), "舊說明與殘留面板都清掉")
+        self.assertEqual(sorted(["note", "panel", human_pin.content]), self.a.kinds())
+
+        panel_id = self.record()[1]
+        self.a.broken.add(panel_id)
+        with self.assertLogs("utils.panel_bump", "WARNING"):
+            text = await self.post(self.a)
+        self.assertEqual("已發面板與置頂的說明。\n⚠️ 舊的面板沒刪掉，請到這個頻道手動刪除。", text)
+        self.assertEqual(1, self.a.attempts[panel_id], "照 id 刪不掉的那則，翻殘留時不再刪一次")
+
+    async def test_rebinding_elsewhere_when_the_old_channel_is_unreadable_says_go_look(self):
+        """換頻道時讀不到原本的頻道：再綁一次也不會回去翻原本的頻道，所以不叫人補權限再綁，請人自己去看。"""
+        await self.post(self.a)
+        self.a.history_error = self.a.pins_error = discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
+        with self.assertLogs(level="WARNING"):
+            text = await self.post(self.b)
+        self.assertEqual("已發面板與置頂的說明。\n⚠️ 讀不到原本的頻道的訊息（缺「讀取訊息歷史」權限），沒辦法確認有沒有舊的"
+                         "面板、說明或釘選通知；請到原本的頻道看一下，有的話手動刪除。", text)
+        self.assertEqual(["note", "panel"], self.b.kinds())
+
+    async def test_a_panel_that_fails_by_id_is_not_swept_again_on_unbind(self):
+        """解除時面板照 id 刪失敗、翻殘留時又碰到同一則：不再刪一次，照實講面板沒刪掉（不說「已刪掉面板…還有面板」），
+        紀錄留著下次再刪。"""
+        await self.post(self.a)
+        panel_id = self.record()[1]
+        self.a.flaky.add(panel_id)
+        with self.assertLogs("utils.panel_bump", "WARNING"):
+            unbound = await self.unbind(100)
+        self.assertEqual("已刪掉置頂的說明。\n⚠️ 面板沒有刪掉，請到原本的頻道手動刪除。", unbound.note)
+        self.assertEqual(1, self.a.attempts[panel_id])
+        self.assertIn(panel_id, self.a.messages)
+        self.assertEqual((100, panel_id), self.record()[:2], "面板紀錄留著，下次置底照 id 再刪")
+
+    async def test_an_old_note_left_behind_is_still_found_when_the_new_one_cannot_be_sent(self):
+        """舊格式的紀錄（沒記說明在哪個頻道）換到 B 綁、A 的舊說明刪不掉、B 的說明又發不出去：紀錄留著指向 A 的舊說明
+        （置底把面板紀錄換成 B 之前先記下 A），下次綁定照紀錄到 A 刪掉。"""
+        _, old_note = self.old_binding()
+        self.a.broken.add(old_note.id)
+        real_send = self.b.send
+
+        async def note_fails(content=None, *, view=None):
+            if view is None:
+                raise discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+            return await real_send(content, view=view)
+        self.b.send = note_fails
+        with self.assertLogs(sc.logger, "WARNING"):
+            text = await self.post(self.b)
+        self.assertTrue(text.startswith("已發面板；⚠️ 置頂的說明沒發出去"), text)
+        self.assertIn("⚠️ 舊的說明沒刪掉，請到原本的頻道手動刪除。", text)
+        self.assertEqual((200, 100, old_note.id), (self.record()[0], *self.record()[2:]),
+                         "面板紀錄換成 B，說明的紀錄還指向 A 的舊說明")
+
+        self.a.broken.clear()
+        self.b.send = real_send
+        self.assertEqual("已發面板與置頂的說明。", await self.post(self.b))
+        self.assertNotIn(old_note.id, self.a.messages, "下次綁定照紀錄到 A 刪掉")
+        self.assertEqual(["note", "panel"], self.b.kinds())
+
+    async def test_a_note_deleted_by_id_is_not_called_gone_with_its_channel(self):
+        """照 id 刪掉了說明、翻釘選時 Discord 卻回找不到：有一次讀得到就不能說「所在的頻道已經不在」。"""
+        await self.post(self.a)
+        self.a.pins_error = discord.NotFound(SimpleNamespace(status=404, reason="x"), "unknown channel")
+        self.assertEqual("已刪掉面板與置頂的說明。", (await self.unbind(100)).note)
 
 
 async def eventually(condition, timeout=3.0):

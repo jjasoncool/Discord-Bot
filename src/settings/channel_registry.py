@@ -6,7 +6,8 @@
   下層：`ChannelConfig`；綁定後動作透過 `ctx.bot.get_cog(...)` 叫各 cog（寫在各功能的登記旁邊）。
 
 介面：
-- `register_channel(label, channel_type, config_key, *, color, desc)`：登記一個「選頻道」功能；當裝飾器用就把下方函式設成綁定後動作。
+- `register_channel(label, channel_type, config_key, *, color, desc, on_unbind=None)`：登記一個「選頻道」功能；當裝飾器用就把下方函式
+  設成綁定後動作；`on_unbind` 是解除綁定後要做的事（例：收掉綁定時發的面板）。
 - `register_custom(label, *, color, desc, describe=, input=)`：登記一個「先輸入一段文字、再選一個頻道」的功能（例：Telegram 路由先輸入來源）；
   `input` 是表單欄位怎麼長（`InputSpec`），裝飾的函式吃 (輸入的文字, 頻道 id) 做寫入、回結果一句；`describe(config)` 回面板上「現在設了什麼」的一行。
 - `register_list(label, config_key, *, pick_types, color, desc) -> ChannelSetting`：登記一個「頻道清單」（例：夜間不讀的頻道）：
@@ -18,7 +19,8 @@
   （缺 key 回 None＝還沒設；空清單回空 set＝設了、全部都讀）；`knowledge_channel_excluded(guild, channel_id, ids)`：
   這個頻道算不算不讀（私人討論串、頻道本身、它的分類、討論串的上層頻道與其分類在清單裡，或頻道已經不在）。
 - `apply(setting, *, bot, guild, channel) -> str`：寫進 config.json、跑綁定後動作，回要附在成功訊息後的附註；寫不進去丟 `ConfigWriteError`。
-- `unbind(setting) -> Optional[int]`：刪掉那個 key，回原本的頻道 id（本來就沒綁回 None）。
+- `unbind(setting, *, bot, guild) -> Unbound`：刪掉那個 key、本來有綁就跑解除後動作；回原本的頻道 id（本來就沒綁是 None）
+  與解除後動作回的一句（沒有動作是 None）。
 - `type_icon(channel_type)`／`type_name(channel_type)`：面板與選單用的圖示與名稱（認文字、公告、論壇、語音、舞台、分類，
   其他都是「其他設定」）。
 
@@ -35,7 +37,9 @@
 
 例外與決策：
 - 綁定後動作可能失敗（cog 沒載入、沒權限發面板）：寫入已經完成，動作失敗只回附註、不回滾——頻道綁好是主要目的。
-- 解除綁定只刪 key、不刪已發出去的面板訊息：那些訊息要不要留由人決定。
+- 解除綁定預設只刪 key、不刪已發出去的面板訊息：那些訊息要不要留由人決定。登記了 `on_unbind` 的才收（乾爹頻道：
+  面板與置頂說明留在解除的頻道，會讓人以為還能用；說明改了不用先解除，直接再綁同一個頻道也會換新）。
+  解除後動作跟綁定後動作一樣，失敗只回附註、不回滾。
 - 清單拿到最後一個也留下空清單、不刪 key：「設了、全部都讀」和「還沒設」要分得出來，讀的一方才知道群主看過這一項。
 - 夜間不讀的判斷把找不到的頻道當成不讀：頻道被刪了就查不到它在哪個分類，寧可少讀也不要讀到原本排除的分類。
   私人討論串一律不讀（只有被邀的人看得到，內容不該進全群的資料庫）。討論串傳討論串本身的 id，才看得到它是不是私人的；
@@ -46,7 +50,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Collection, Iterable, Optional
+from typing import Any, Awaitable, Callable, Collection, Iterable, NamedTuple, Optional
 
 import discord
 
@@ -73,6 +77,26 @@ OnSet = Callable[[ChannelSetContext], Awaitable[Optional[str]]]
 ApplyInput = Callable[[str, int], Awaitable[str]]
 
 
+@dataclass
+class ChannelUnbindContext:
+    """傳給 on_unbind 的情境：key 已經刪掉了，原本的頻道從這裡拿。"""
+
+    guild: discord.Guild
+    channel_id: int               # 原本綁的頻道 id（頻道本身可能已經被刪了）
+    bot: Any                      # commands.Bot；避免額外 import 用 Any
+
+
+# on_unbind 簽名：吃 ctx，回面板上要講的一句（取代「已發出去的面板訊息不會刪」）
+OnUnbind = Callable[[ChannelUnbindContext], Awaitable[str]]
+
+
+class Unbound(NamedTuple):
+    """解除綁定的結果。"""
+
+    previous: Optional[int]       # 原本綁的頻道 id；本來就沒綁是 None
+    note: Optional[str] = None    # 解除後動作回的一句；沒有那個動作（或本來就沒綁）是 None
+
+
 @dataclass(frozen=True)
 class InputSpec:
     """表單類功能的那一格文字欄位長什麼樣，以及輸入完要選哪種頻道。"""
@@ -96,6 +120,7 @@ class ChannelSetting:
     color: discord.Color                        # 選單 / embed 用色
     desc: str                                   # 選單說明
     on_set: Optional[OnSet] = None              # 設定完成後要做的事，沒有就 None
+    on_unbind: Optional[OnUnbind] = None        # 解除綁定後要做的事，沒有就 None
     input: Optional[InputSpec] = None           # 表單類：先輸入文字、再選頻道
     apply_input: Optional[ApplyInput] = None    # 表單類的寫入；清單類是切換有沒有在清單裡
     describe: Optional[Describe] = None         # 表單類在面板上顯示現況的一行
@@ -136,12 +161,13 @@ def register_channel(
     *,
     color: discord.Color,
     desc: str,
+    on_unbind: Optional[OnUnbind] = None,
 ) -> Callable[[OnSet], OnSet]:
     """登記一個「選頻道」功能。
 
-    可當一般函式呼叫（無 hook），也可當裝飾器用（把下方函式設為 on_set）。
+    可當一般函式呼叫（無 hook），也可當裝飾器用（把下方函式設為 on_set）；`on_unbind` 是解除綁定後要做的事。
     """
-    setting = ChannelSetting(label, channel_type, config_key, color, desc)
+    setting = ChannelSetting(label, channel_type, config_key, color, desc, on_unbind=on_unbind)
     _REGISTRY.append(setting)
 
     def deco(fn: OnSet) -> OnSet:
@@ -310,14 +336,17 @@ async def apply(setting: ChannelSetting, *, bot: Any, guild: discord.Guild, chan
     return note or ""
 
 
-async def unbind(setting: ChannelSetting) -> Optional[int]:
-    """解除綁定：刪掉那個 key（各功能讀到沒綁就靜默）。回原本的頻道 id，本來就沒綁回 None。"""
+async def unbind(setting: ChannelSetting, *, bot: Any, guild: discord.Guild) -> Unbound:
+    """解除綁定：刪掉那個 key（各功能讀到沒綁就靜默），本來有綁、登記了 on_unbind 就接著跑它。
+    回原本的頻道 id 與解除後動作的一句；寫不進去丟 `ConfigWriteError`，什麼都沒改。"""
     if not setting.config_key:
-        return None
+        return Unbound(None)
     previous = await bound_channel_id(setting)
     await ChannelConfig.update_config(lambda c: c.pop(setting.config_key, None), caller="channel_registry")
     logger.info("%s 已解除綁定（原本 %s）", setting.label, previous)
-    return previous
+    if previous is None or setting.on_unbind is None:
+        return Unbound(previous)
+    return Unbound(previous, await setting.on_unbind(ChannelUnbindContext(guild=guild, channel_id=previous, bot=bot)))
 
 
 # ════════════════════════════ 功能登記 ════════════════════════════
@@ -375,14 +404,26 @@ async def _on_set_shop(ctx: ChannelSetContext) -> Optional[str]:
         logger.error(f"設定商品上架論壇後發置頂上架說明失敗: {e}", exc_info=True)
         return "\n⚠️ 置頂的上架說明發送失敗，請確認 bot 在這個論壇有發文、管理貼文的權限後再綁定一次。"
 
-# ── 乾爹頻道：綁定後自動發面板與置頂的隱私說明（行為依賴 SponsorCommands cog；key 跟 sponsor_store 的 SPONSOR_CHANNEL_KEY
-#    同一個，測試對過）──
+# ── 乾爹頻道：綁定後自動發面板與置頂的說明、解除後收掉（行為依賴 SponsorCommands cog；key 跟 sponsor_store 的
+#    SPONSOR_CHANNEL_KEY 同一個，測試對過）──
+async def _on_unbind_sponsor(ctx: ChannelUnbindContext) -> str:
+    cog = ctx.bot.get_cog("SponsorCommands")
+    if cog is None:
+        return "⚠️ 乾爹功能模組尚未載入，面板與置頂的說明沒有刪。"
+    try:
+        return await cog.remove_panel(ctx.guild, ctx.channel_id)
+    except Exception as e:   # 邊界：key 已經刪了，收面板失敗只回附註、不讓解除綁定失敗
+        logger.error(f"解除乾爹頻道後刪面板失敗: {e}", exc_info=True)
+        return "⚠️ 面板與置頂的說明沒有刪掉，請到原本的頻道手動刪除。"
+
+
 @register_channel(
     "乾爹頻道",
     discord.ChannelType.text,
     "sponsor_channel_id",
     color=discord.Color.magenta(),
-    desc="加成伺服器乾爹專屬功能：放面板、開私人討論串的頻道（綁定後自動發面板與置頂的隱私說明）",
+    desc="加成伺服器乾爹專屬功能：放面板、開私人討論串的頻道（綁定後自動發面板與置頂的說明，解除時刪掉）",
+    on_unbind=_on_unbind_sponsor,
 )
 async def _on_set_sponsor(ctx: ChannelSetContext) -> Optional[str]:
     cog = ctx.bot.get_cog("SponsorCommands")
@@ -392,7 +433,7 @@ async def _on_set_sponsor(ctx: ChannelSetContext) -> Optional[str]:
         return "\n" + await cog.post_panel(ctx.channel)
     except Exception as e:
         logger.error(f"設定乾爹頻道後發面板失敗: {e}", exc_info=True)
-        return "\n⚠️ 面板發送失敗，請確認 bot 在這個頻道有發訊息、釘選、建立私人討論串的權限後再綁定一次。"
+        return "\n⚠️ 面板發送失敗，請確認 bot 在這個頻道有發送訊息、讀取訊息歷史、釘選訊息、建立私人討論串的權限後再綁定一次。"
 
 
 register_channel(

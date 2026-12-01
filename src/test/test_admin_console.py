@@ -17,7 +17,8 @@
   （名稱或 ID，撞名要講）、主控台只講「開始跑了」；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
   照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
 - Claude 用量：這期起訖與結算日、兩個工作區已用與上限、各功能、花最多的乾爹、今天的網搜次數；帳讀不到照實說、
-  畫面照樣出來；設定結算日用表單，只收 1～31，不對就不改
+  畫面照樣出來；設定結算日用表單，只收 1～31，不對就不改；重發乾爹面板發不出去（Discord 出錯、連線斷、逾時）照實講在畫面上，
+  不變成「操作失敗」，缺權限才講權限
 - 幽靈點名面板另發到群主私訊（刪舊發新），主控台只在自己畫面上回連結
 - 角色管理：主畫面列 Trader、Moderator 目前對應的身份組，新增／移除進勾選畫面（bot 自己列、分頁、多選），寫 config.json 的 role_mapping；
   舊設定的 [0] 當沒設
@@ -29,6 +30,7 @@
 執行：
     cd src && python -m unittest test.test_admin_console -v
 """
+import asyncio
 import logging
 import os
 import re
@@ -44,6 +46,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import aiohttp
 import discord
 
 from commands import admin_console, channel_panel, management_commands
@@ -575,7 +578,7 @@ class ScreenTests(ConsoleTestBase):
 
         async def post_panel(channel):
             posted.append(channel.id)
-            return "已發面板與置頂的隱私說明。"
+            return "已發面板與置頂的說明。"
 
         self.cogs["SponsorCommands"] = SimpleNamespace(post_panel=post_panel)
         with self.assertLogs(admin_console.logger, "WARNING"):
@@ -584,8 +587,19 @@ class ScreenTests(ConsoleTestBase):
         config["sponsor_channel_id"] = self.channels[0].id
         with self.assertLogs(admin_console.logger, "WARNING"):
             interaction = await self.press("console:claude:panel")
-        self.assertIn("📌 已發面板與置頂的隱私說明。", layout_text(self.view(interaction)))
+        self.assertIn("📌 已發面板與置頂的說明。", layout_text(self.view(interaction)))
         self.assertEqual([self.channels[0].id], posted)
+
+        # 連線斷、逾時、Discord 出錯都照實講在畫面上，不變成整個畫面的「操作失敗」；缺權限才講權限
+        for error, expected in ((aiohttp.ClientConnectionError("reset"), "⚠️ 面板發送失敗，晚點再重發一次"),
+                                (asyncio.TimeoutError(), "⚠️ 面板發送失敗，晚點再重發一次"),
+                                (discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no"), "「發送訊息」的權限")):
+            self.cogs["SponsorCommands"] = SimpleNamespace(post_panel=mock.AsyncMock(side_effect=error))
+            with self.assertLogs(admin_console.logger, "WARNING"):
+                interaction = await self.press("console:claude:panel")
+            text = layout_text(self.view(interaction))
+            self.assertIn(expected, text, repr(error))
+            self.assertNotIn("操作失敗", text, repr(error))
 
     async def test_claude_screen_still_opens_when_the_ledger_cannot_be_read(self):
         def broken():

@@ -1744,7 +1744,7 @@ RULES = [
     Rule(
         name="把頻道綁定寫進 config.json（會繞過綁定後動作）",
         finder=_find_channel_binding_writes,
-        canonical="settings.channel_registry.apply(setting, bot=, guild=, channel=)／unbind(setting)／登記的 setting.apply_input（表單類、清單類）",
+        canonical="settings.channel_registry.apply(setting, bot=, guild=, channel=)／unbind(setting, bot=, guild=)／登記的 setting.apply_input（表單類、清單類）",
         allowed={"settings/channel_registry.py"},
     ),
     Rule(
