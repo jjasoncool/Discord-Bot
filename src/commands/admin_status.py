@@ -58,7 +58,7 @@ from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
-from services import claude_usage, llm_service, notify_server
+from services import claude_usage, llm_proxy, llm_service, notify_server
 from services.hermes_jobs import HermesJobs
 from services.llm_proxy import ClaudeRelay
 from services.events import event_scheduler
@@ -99,6 +99,8 @@ _SCRAPER_QUIET_DEFAULT = 3 * 3600
 _TELEGRAM_QUIET_S = 12 * 3600
 #: 探測（會打網路）的結果多久內還算新；密鑰不符被拒也看這段時間
 _PROBE_FRESH_S = 3600
+#: Hermes 對話工作的請求連著少同一個工具多久才標黃（秒）：bot 重啟後 Hermes 最多約 5 分鐘才接回 bot 的工具端點
+_TOOL_GAP_WATCH_S = 600
 #: 整則文字的預算（Discord 上限 4000，留餘裕給「…（看詳細）」這類尾巴）
 _TEXT_BUDGET = 3700
 #: 看詳細一頁放多少字（一則新版版面的文字總長上限 4000）
@@ -534,8 +536,34 @@ async def image_read_retest(bot, key: str) -> RetestResult:
 
 # ---------- Claude API、Claude 預算 ----------
 
+def _tool_gap_note() -> tuple[bool, str]:
+    """Hermes 對話工作的請求少了授權的工具（轉送端點記的）：回（要不要標黃, 一句；沒少回空字串）。同一個工具連著少超過
+    `_TOOL_GAP_WATCH_S` 才標黃：bot 重啟後 Hermes 要幾分鐘才接回 bot 的工具端點，這段少了是正常的，標黃就分不出來。"""
+    gaps = llm_proxy.CHAT_TOOL_GAPS.current()
+    lasting = [gap for gap in gaps if gap.seen - gap.since >= _TOOL_GAP_WATCH_S]
+    fresh = [gap for gap in gaps if gap not in lasting]
+    parts = []
+    if lasting:
+        hints = []
+        if any(not gap.bot_tool for gap in lasting):
+            hints.append("看 Hermes 對話設定（config/hermes/chat/config.yaml）的 include 是不是少了，改了要重啟 hermes")
+        if any(gap.bot_tool for gap in lasting):
+            hints.append(f"bot 的工具端點（port {HermesSettings().tools_port}）Hermes 一直沒接上、或 include 少了："
+                         "看 hermes 的 log，必要時重啟 hermes")
+        parts.append(f"Hermes 對話一直少了 {'、'.join(gap.label for gap in lasting)}"
+                     f"（{_stamp(min(gap.since for gap in lasting))} 到 {_stamp(max(gap.seen for gap in lasting))} 的請求都沒有）："
+                     + "；".join(hints) + "。下一次對話帶齊了就自動解除")
+    if fresh:
+        why = "bot 剛重啟時 Hermes 要幾分鐘才接回 bot 的工具；" if all(gap.bot_tool for gap in fresh) else ""
+        # 最近一次看到還少之後可能一直沒有新的對話：照實寫多久前看到，不說成「剛才」
+        parts.append(f"Hermes 對話少了 {'、'.join(gap.label for gap in fresh)}"
+                     f"（最近一次是 {_ago(time.time() - max(gap.seen for gap in fresh))}的請求）：{why}"
+                     f"連著少超過 {_TOOL_GAP_WATCH_S // 60} 分鐘才標黃")
+    return bool(lasting), "；".join(parts)
+
+
 def claude_api_status(bot) -> Status:
-    """金鑰、總開關、上次成功與上次錯誤（轉送端點記的）、最近一次重測；不打網路（重測才連，不花錢）。"""
+    """金鑰、總開關、上次成功與上次錯誤（轉送端點記的）、對話工作少了的工具、最近一次重測；不打網路（重測才連，不花錢）。"""
     state = llm_service.claude_status()
     mode = switches.current().claude_mode
     if not state["keys"]:
@@ -548,6 +576,11 @@ def claude_api_status(bot) -> Status:
         level, text = "ok", f"上次請求成功 {_ago(time.time() - state['ok_at'])}"
     else:
         level, text = "ok", "啟動後還沒有請求"
+    gap_watch, gaps = _tool_gap_note()
+    if gap_watch and level == "ok":
+        level = "watch"
+    if gaps:
+        text = f"{text}；{gaps}"
     if _probe_level("claude_api") == "alert":
         level = "alert"
     return Status(level, f"{text}；金鑰：{keys}；總開關 {mode}。{probe_note('claude_api')}"[:700])

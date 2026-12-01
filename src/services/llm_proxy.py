@@ -16,6 +16,8 @@
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
+- `CHAT_TOOL_GAPS`（`ChatToolGaps`）：對話工作的請求少了哪些授權給那件的工具、從什麼時候開始少（`current()` → `ToolGap`），
+  狀態面板「Claude API」那一項讀。
 - `RELAY_JOBS.claim_tool_call(tool, key, max_age=)` → `Claimed`／`Ambiguous`／`NO_MATCH`：bot 的工具端點收到 Hermes 叫的工具時，
   照轉送端點從 Claude 回應記下的呼叫（`RelayJob.tickets`，鍵是 `tool_args_key`）認是哪件工作。
 - `WebSearchRelay(settings, secret, tickets=, ...)`：`add_routes(app)` 掛 `/websearch/v1/messages`，search-mcp 打 Claude
@@ -41,7 +43,8 @@
   - 對話工作（`tool_check="enforce"`，Hermes 對話 profile）：工具表以外的（記憶、技能這類 Hermes 內建的、別的 MCP 條目的）
     整件拒絕、通知群主、記成 `chat_tools` 沒送成；工具表上有、這件不放行的（授權表沒給、這則關掉的功能）轉送前拿掉
     （Hermes 開 run 時不能逐件選工具）。Hermes 替 search-mcp 與 bot 的條目自動加的 resources、prompts 通用工具
-    （`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算工具表以外。
+    （`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算工具表以外。反過來這件授權了、請求裡卻沒有的（Hermes 對話設定的 include
+    少了、或還沒接上那個工具端點）不擋，記進 `CHAT_TOOL_GAPS`：bot 看不到 Hermes 的設定檔，只能從請求看。
   - 交辦研究、夜間（`tool_check="record"`，Hermes 預設 profile）：只看 `mcp__` 開頭的（請求帶的工具、Claude 回應裡叫的，
     含工具搜尋包著的那層），授權表不放行的記一行 log（每件每個工具一次）、不擋；Hermes 內建的工具由 Hermes 設定管。
 - 有 bot 工具的工作（`RelayJob.tools`，對話）：讀 Claude 的回應時把叫 bot 工具的區塊（`mcp__<tools_mcp_servers 的條目>__<這件
@@ -523,6 +526,65 @@ class RelayJobs:
 #: bot 共用的那一份
 RELAY_JOBS = RelayJobs()
 
+#: Hermes 那邊的工具名 → 給人看的名字（狀態面板列少了哪些工具用）
+_WIRE_LABELS = {tool_access.wire_name(name): tool.label for name, tool in tool_access.TOOLS.items()}
+
+
+@dataclass(frozen=True)
+class ToolGap:
+    """對話工作的請求少了的一個工具（Hermes 那邊的名字）：`since` 第一次看到少了、`seen` 最近一次看到還少
+    （`time.time()`）。`bot_tool`：bot 自己的工具端點的（聊天搜尋、讀圖），bot 重啟後 Hermes 要幾分鐘才接回來。"""
+
+    name: str
+    label: str
+    bot_tool: bool
+    since: float
+    seen: float
+
+
+class ChatToolGaps:
+    """Hermes 對話工作送來的請求少了授權給那件的工具（`RelayJob.allowed_tools` 有、請求的工具清單沒有）：每個工具各自記
+    從什麼時候開始少、最近一次看到還少，給狀態面板。少了只是那題查不到，不擋請求。
+
+    - 不帶工具的請求只在這段對話還沒叫過工具時算（全部都少）：Hermes 叫到輪數上限時，最後要它總結的那次不帶任何工具、
+      看不出它接上了哪些，那次之前一定叫過工具；還沒叫過就不帶，是 Hermes 一個工具都沒接上（只授權了 bot 的工具、
+      bot 剛重啟時就會這樣）。
+    - 這件沒授權的工具（另一個功能的、這則關掉的）這次看不出有沒有，紀錄不動；請求帶了就解除。
+    - 新少了的工具記一行 WARNING（還少著不再記），帶回來了記一行 INFO。
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._clock = clock
+        self._gaps: dict[str, ToolGap] = {}
+
+    def observe(self, *, allowed: frozenset[str], offered: set[str], bot_servers: tuple[str, ...] = (),
+                job_id: str = "") -> None:
+        now = self._clock()
+        back = sorted(name for name in self._gaps if name in offered)
+        for name in back:
+            del self._gaps[name]
+        new = []
+        for name in sorted(allowed - offered):
+            gap = self._gaps.get(name)
+            if gap is None:
+                new.append(name)
+                parts = name.split("__")
+                gap = ToolGap(name, _WIRE_LABELS.get(name, name), len(parts) == 3 and parts[1] in bot_servers, now, now)
+            self._gaps[name] = ToolGap(gap.name, gap.label, gap.bot_tool, gap.since, now)
+        if new:
+            logger.warning("Claude 轉送：對話工作的請求少了授權給這件的工具 %s（bot 剛重啟時是 Hermes 還沒接回 bot 的工具端點，"
+                           "幾分鐘內會好；一直少就看 Hermes 對話設定的 include）job=%s", "、".join(new), job_id)
+        if back:
+            logger.info("Claude 轉送：對話工作的請求又帶了 %s job=%s", "、".join(back), job_id)
+
+    def current(self) -> list[ToolGap]:
+        """還少著的工具，最早開始少的排前面。"""
+        return sorted(self._gaps.values(), key=lambda gap: (gap.since, gap.name))
+
+
+#: bot 共用的那一份（轉送端點記、狀態面板讀）
+CHAT_TOOL_GAPS = ChatToolGaps()
+
 
 def _anthropic_error(status: int, kind: str, message: str, *, retry: Optional[bool] = None,
                      extra: Optional[dict[str, Any]] = None) -> web.Response:
@@ -535,6 +597,19 @@ def _anthropic_error(status: int, kind: str, message: str, *, retry: Optional[bo
 def _quota_error(message: str) -> web.Response:
     """額度不夠：402 `billing_error`，Hermes 歸成付款問題、不重試（回 429 它會一直退避重送）。"""
     return _anthropic_error(402, "billing_error", message, retry=False, extra={"code": "terminal_quota_exhausted"})
+
+
+def _tool_names(body: Mapping[str, Any]) -> list[str]:
+    """請求帶的工具名（照順序；沒寫名字的是空字串）。"""
+    tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+    return [str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)]
+
+
+def _called_tools(messages: Any) -> bool:
+    """請求的對話裡已經有叫工具或工具結果的區塊。"""
+    return any(isinstance(block, Mapping) and block.get("type") in ("tool_use", "tool_result")
+               for message in (messages if isinstance(messages, list) else []) if isinstance(message, Mapping)
+               for block in (message.get("content") if isinstance(message.get("content"), list) else []))
 
 
 def _kept_tool(tool: Any) -> bool:
@@ -811,7 +886,7 @@ class ClaudeRelay:
     def __init__(self, settings: HermesSettings, *, jobs: RelayJobs = RELAY_JOBS, ledger: Optional[ClaudeLedger] = None,
                  claude_settings: Optional[ClaudeSettings] = None,
                  prices: Callable[[], Mapping[str, ClaudeModelPrice]] = _real_prices,
-                 owner_id: Callable[[], int] = lambda: 0) -> None:
+                 owner_id: Callable[[], int] = lambda: 0, tool_gaps: Optional[ChatToolGaps] = None) -> None:
         self.settings = settings
         self.jobs = jobs
         self._ledger = ledger
@@ -819,10 +894,15 @@ class ClaudeRelay:
         self._prices = prices
         #: 群主的 Discord id（介面層交進來；0＝沒有群主）：只有群主自己的工作會把送出的請求寫進除錯檔
         self._owner_id = owner_id
+        self._tool_gaps = tool_gaps
 
     @property
     def ledger(self) -> ClaudeLedger:
         return self._ledger or get_ledger()
+
+    @property
+    def tool_gaps(self) -> ChatToolGaps:
+        return self._tool_gaps if self._tool_gaps is not None else CHAT_TOOL_GAPS
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_post("/{workspace:sponsor|nightly}/v1/messages", self.handle_messages)
@@ -891,14 +971,13 @@ class ClaudeRelay:
             logger.info("Claude 轉送：拿掉或改了 %s job=%s", "、".join(changed), job_id)
         self._drop_answered(job, body)
         if job.allowed_tools is not None and job.tool_check == "enforce":
+            self._watch_chat_tools(body, job, job_id)
             refused = self._limit_chat_tools(body, job, job_id)
             if refused is not None:
                 return refused
         elif job.allowed_tools is not None:
-            tools = body.get("tools") if isinstance(body.get("tools"), list) else []
-            for tool in tools:
-                if isinstance(tool, dict):
-                    self._note_unlisted(job, str(tool.get("name") or ""), job_id)
+            for name in _tool_names(body):
+                self._note_unlisted(job, name, job_id)
         if not job.warned_missing_thinking and _missing_thinking(body.get("messages"), job.thought_tool_uses):
             job.warned_missing_thinking = True
             logger.warning("Claude 轉送：有叫工具的那則沒有思考區塊，Hermes 可能把轉送端點當成第三方了 job=%s", job_id)
@@ -964,12 +1043,21 @@ class ClaudeRelay:
         logger.warning("Claude 轉送：照授權表會擋下的工具 %s（%s，交辦研究與夜間目前只記、不擋）job=%s",
                        name, job.charge.feature, job_id)
 
+    def _watch_chat_tools(self, body: Mapping[str, Any], job: RelayJob, job_id: str) -> None:
+        """對話工作：這次請求帶的工具跟這件授權的比，少了的記進 `tool_gaps`。Hermes 對話設定的 include 少了工具、或還沒
+        接上某個工具端點，請求裡就沒有那個工具；bot 看不到 Hermes 的設定檔，只能從請求看。不帶工具、對話裡又叫過工具的
+        是輪數用完要它總結的那次，不判斷（`ChatToolGaps`）。"""
+        offered = set(_tool_names(body)) - {""}
+        if offered or not _called_tools(body.get("messages")):
+            self.tool_gaps.observe(allowed=job.allowed_tools, offered=offered,
+                                   bot_servers=tuple(self.settings.tools_mcp_servers), job_id=job_id)
+
     def _limit_chat_tools(self, body: dict[str, Any], job: RelayJob, job_id: str) -> Optional[web.Response]:
         """對話工作的工具：工具表以外的就整個拒絕、通知群主（profile 設錯時，記憶、技能這類工具會把一位發問者的資料帶進
         另一位的工作）；工具表上有、這件不放行的（授權表沒給、這則訊息關掉的，`job.allowed_tools` 沒有的）、Hermes 自動加的
         通用工具（`_mcp_utility`）轉送前拿掉。"""
         tools = body.get("tools") if isinstance(body.get("tools"), list) else []
-        names = [str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)]
+        names = _tool_names(body)
         known = tool_access.all_wire_names()
         extra = [name for name in names if name not in known and not self._mcp_utility(name)]
         if extra:

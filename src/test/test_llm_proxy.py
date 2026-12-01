@@ -489,9 +489,12 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=str(self.upstream_client.make_url("")).rstrip("/"))
+        # 少了工具的紀錄每個測試一份（共用的那份給狀態面板讀，不能被測試寫到）；時刻照 self.wall
+        self.wall = 1_800_000_000.0
+        self.gaps = llm_proxy.ChatToolGaps(clock=lambda: self.wall)
         self.relay = llm_proxy.ClaudeRelay(settings, jobs=self.jobs, ledger=self.ledger, prices=lambda: PRICES,
                                            claude_settings=ClaudeSettings(sponsor_api_key="real-sponsor-key",
-                                                                          nightly_api_key=""))
+                                                                          nightly_api_key=""), tool_gaps=self.gaps)
         app = web.Application()
         self.relay.add_routes(app)
         self.client = TestClient(TestServer(app))
@@ -870,6 +873,82 @@ class RelayChatToolTests(RelayTestBase):
         await self.post(self.body(tools=self.tools("memory", "anything")))
         self.assertEqual(["memory", "anything"], [t["name"] for t in self.upstream.requests[-1][1]["tools"]],
                          "交辦研究不檢查")
+
+
+class RelayChatToolGapTests(RelayTestBase):
+    """對話工作的請求少了這件授權的工具（Hermes 對話設定的 include 少了、或還沒接上 bot 的工具端點）：照送、不擋；每個
+    工具各自記從什麼時候開始少，新少的記一行 WARNING、還少著不再記，帶回來就解除；交辦研究不看；不帶工具的請求只在
+    對話裡還沒叫過工具時算（一個都沒接上），叫過之後不帶的是輪數用完要它總結的那次、不看。"""
+
+    CHAT = ("mcp__intel__search", "mcp__intel__internet_search", "mcp__bot_chat__chat_search")
+
+    def tools(self, *names):
+        return [{"name": name, "input_schema": {"type": "object"}} for name in names]
+
+    def missing(self):
+        return {gap.name: gap for gap in self.gaps.current()}
+
+    async def test_a_missing_granted_tool_is_recorded_once_and_cleared_when_it_comes_back(self):
+        self.job.allowed_tools = frozenset(self.CHAT)
+        with self.assertLogs(llm_proxy.logger, "WARNING") as logs:
+            response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__intel__internet_search")))
+        self.assertEqual(200, response.status, "少了工具照送")
+        self.assertEqual(1, len([line for line in logs.output if "chat_search" in line]))
+        gap = self.missing()["mcp__bot_chat__chat_search"]
+        self.assertEqual((self.wall, self.wall, True, "聊天紀錄搜尋"), (gap.since, gap.seen, gap.bot_tool, gap.label))
+        self.assertEqual([], self.alerts, "不私訊群主，狀態面板看")
+        started = self.wall
+        self.wall += 700
+        with self.assertNoLogs(llm_proxy.logger, "WARNING"):
+            await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__intel__internet_search")))
+        gap = self.missing()["mcp__bot_chat__chat_search"]
+        self.assertEqual((started, self.wall), (gap.since, gap.seen), "還少著：從第一次看到算起")
+        with self.assertLogs(llm_proxy.logger, "INFO") as logs:
+            await self.post(self.body(tools=self.tools(*self.CHAT)))
+        self.assertEqual({}, self.missing(), "帶回來就解除")
+        self.assertTrue(any("又帶了" in line for line in logs.output))
+
+    async def test_only_tools_this_job_is_granted_count_and_others_are_left_alone(self):
+        self.job.allowed_tools = frozenset(self.CHAT)
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.post(self.body(tools=self.tools("mcp__intel__search")))
+        self.assertEqual({"mcp__intel__internet_search", "mcp__bot_chat__chat_search"}, set(self.missing()))
+        self.assertFalse(self.missing()["mcp__intel__internet_search"].bot_tool)
+        # 這件關掉了網搜：請求裡沒有網搜看不出 Hermes 有沒有接上，紀錄不動；聊天搜尋帶了就解除
+        self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__bot_chat__chat_search"})
+        await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__bot_chat__chat_search")))
+        self.assertEqual({"mcp__intel__internet_search"}, set(self.missing()))
+        # 沒授權卻帶了（轉送前會拿掉）也算 Hermes 接上了
+        await self.post(self.body(tools=self.tools(*self.CHAT)))
+        self.assertEqual({}, self.missing())
+
+    async def test_a_request_without_any_tool_before_a_tool_round_counts_every_granted_tool(self):
+        """只授權了 bot 的工具、Hermes 還沒接回 bot 的工具端點：第一個請求一個工具都沒有，也要記下來。"""
+        self.job.allowed_tools = frozenset({"mcp__bot_chat__chat_search"})
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.post(self.body())
+        self.assertEqual(200, response.status)
+        self.assertEqual({"mcp__bot_chat__chat_search"}, set(self.missing()))
+        self.assertTrue(self.missing()["mcp__bot_chat__chat_search"].bot_tool)
+
+    async def test_the_summary_after_tool_rounds_and_research_jobs_are_not_judged(self):
+        """Hermes 叫到輪數上限時最後那次不帶工具（對話裡已經叫過工具）；交辦研究、夜間的工具藏在工具搜尋後面。"""
+        self.job.allowed_tools = frozenset(self.CHAT)
+        summary = self.body(messages=[
+            {"role": "user", "content": "查一下"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "mcp__intel__search",
+                                               "input": {"query": "x"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "沒有"},
+                                         {"type": "text", "text": "輪數用完了，請總結"}]}])
+        await self.post(summary)
+        self.assertEqual({}, self.missing())
+        self.job.tool_check = "record"
+        await self.post(self.body(tools=self.tools("mcp__intel__search")))
+        self.assertEqual({}, self.missing())
+        self.job.tool_check = "enforce"
+        self.job.allowed_tools = None
+        await self.post(self.body(tools=self.tools("mcp__intel__search")))
+        self.assertEqual({}, self.missing(), "沒登記放行名單的不檢查")
 
 
 class RelayRecordToolTests(RelayTestBase):

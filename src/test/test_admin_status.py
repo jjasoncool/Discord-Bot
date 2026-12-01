@@ -10,7 +10,7 @@
 - 全部重測：每一項各重測一次（模型後端排最後）、結果寫在面板最上面、整個面板重畫；一項出錯不中斷
 - Claude API：沒金鑰＝綠（不用 Claude）、上次失敗比上次成功晚＝要人處理的紅、其他黃、剛重測失敗＝紅；重測不花錢，打真的
   會用到的兩段（兩把工作區金鑰到 Anthropic、bot 的對話金鑰到 Hermes），兩段都通才算好；有 Claude 金鑰而對話金鑰
-  沒設也算不通
+  沒設也算不通；Hermes 對話的請求少了授權的工具：剛少只列出來、同一個工具連著少超過 10 分鐘才黃，帶齊了解除
   Claude 預算：讀最近一次算到的這期總額已用與今天的額度（不查資料庫），用到第一個提醒門檻（照設定檔）黃、用完紅，
   個人用完不算；結算日沒設時至少黃、第一句請群主去主控台設，重測也不算好；重測查一次總覽
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
@@ -755,11 +755,45 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
 class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.state = {"keys": ["sponsor"]}
+        self.gaps = admin_status.llm_proxy.ChatToolGaps(clock=lambda: self.wall)
+        self.wall = time.time()
         for patcher in (mock.patch.object(admin_status.llm_service, "claude_status", lambda: dict(self.state)),
                         mock.patch.object(admin_status.switches, "current", lambda: SimpleNamespace(claude_mode="on")),
+                        mock.patch.object(admin_status.llm_proxy, "CHAT_TOOL_GAPS", self.gaps),
                         mock.patch.dict(admin_status._LAST_PROBE, clear=True)):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def see(self, *offered, allowed=("mcp__intel__search", "mcp__intel__read_webpage", "mcp__bot_chat__chat_search")):
+        self.gaps.observe(allowed=frozenset(allowed), offered=set(offered), bot_servers=("bot_chat", "bot_images"))
+
+    def test_missing_chat_tools_turn_yellow_only_when_they_stay_missing(self):
+        """Hermes 對話的請求少了授權的工具：剛少（bot 剛重啟、Hermes 還沒接回 bot 的工具）只列出來、不標黃；同一個工具
+        連著少超過 10 分鐘才黃，說是 include 少了還是工具端點沒接上；帶回來就解除；紅不會被蓋成黃。"""
+        self.state.update(ok_at=self.wall)
+        self.see("mcp__intel__search", "mcp__intel__read_webpage")
+        status = admin_status.claude_api_status(None)
+        self.assertEqual("ok", status.level, "剛少：可能只是還沒接上")
+        self.assertIn("對話少了 聊天紀錄搜尋（最近一次是", status.text)
+        self.assertIn("bot 剛重啟", status.text)
+        self.wall += 11 * 60
+        self.see("mcp__intel__search")
+        status = admin_status.claude_api_status(None)
+        self.assertEqual("watch", status.level, "聊天紀錄搜尋連著少 11 分鐘")
+        self.assertIn("一直少了 聊天紀錄搜尋", status.text)
+        self.assertIn("工具端點", status.text)
+        self.assertIn("對話少了 讀網頁（最近一次是", status.text, "讀網頁才剛少")
+        self.assertNotIn("bot 剛重啟", status.text, "剛少的不是 bot 的工具，不講 bot 重啟")
+        self.wall += 11 * 60
+        self.see("mcp__intel__search")
+        self.assertIn("include", admin_status.claude_api_status(None).text, "讀網頁也一直少：看設定的 include")
+        self.state.update(error_kind="credit", error_at=self.wall + 1, alert=True)
+        self.assertEqual("alert", admin_status.claude_api_status(None).level)
+        self.state.update(ok_at=self.wall + 2)
+        self.see("mcp__intel__search", "mcp__intel__read_webpage", "mcp__bot_chat__chat_search")
+        status = admin_status.claude_api_status(None)
+        self.assertEqual("ok", status.level, "帶齊了就解除")
+        self.assertNotIn("少了", status.text)
 
     def test_api_levels(self):
         now = time.time()

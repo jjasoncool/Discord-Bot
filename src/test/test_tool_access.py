@@ -13,7 +13,8 @@
   - 開關關掉拿不到、授權表沒給的開關開著也拿不到（/askai、高階交給 Hermes、乾爹串、插話）；關鍵字模式的網搜也照授權表
   - 情報客戶端只給 bot 自己也叫同名、而且授權表有給的（網路搜尋、讀網頁不給本地模型）
   - Hermes 對話 profile 設定的 include 聯集＝授權表給乾爹串、/askai 高階（任何對象）的聯集。discord-bot 容器沒掛
-    `config/hermes`，找不到檔案時略過：設 `HERMES_CHAT_CONFIG` 指到那個檔，或在看得到 repo 根目錄的地方跑
+    `config/hermes`，找不到檔案時略過：設 `HERMES_CHAT_CONFIG` 指到那個檔，或在看得到 repo 根目錄的地方跑。
+    執行時轉送端點另外照請求核對少了哪些（`test_llm_proxy` 的 `RelayChatToolGapTests`）
   - 轉送端點照表放行與拒絕、只記不擋在 `test_llm_proxy`（`RelayChatToolTests`、`RelayRecordToolTests`）；交辦研究、夜間
     登記的放行名單在 `test_sponsor`、`test_ambient_knowledge`
 
