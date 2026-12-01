@@ -6,6 +6,7 @@
 
 架構定位：AI 功能（`llm.ambient`）。依賴 `llm.storage.knowledge_store`（夜間資料庫的表）、`llm.persona.member_names`
   （詞是不是撞到群友的名字）、`utils.chinese_text`（字界判斷，跟群友名字比對同一份）、`sys_settings.switches`、
+  `sys_settings.tool_access`（交給 Hermes 的工作放行哪些工具）、
   `llm.retrievers.web`（/askai 網搜紀錄的工具名與題目類型、早上的新聞搜尋、本地補寫的搜尋）、`llm.prompt.answer_line`
   （交回來的 JSON）、`services.hermes_jobs`（交一件工作、工作表）、`services.claude_usage`（今天夜間還能花多少、每件花費）、
   `services.llm_service`（Claude 能不能送、本地補寫的模型）、`llm.storage.raw_message_store`（送出前重讀原文）、
@@ -132,7 +133,7 @@ from llm.storage.knowledge_store import (
     Sighting,
 )
 from services.claude_usage import FEATURE_EVENING, FEATURE_MORNING
-from sys_settings import switches
+from sys_settings import switches, tool_access
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.time_settings import APP_TZ
 from utils import hot_files, owner_alerts
@@ -1618,9 +1619,11 @@ async def run_job(deps: NightDeps, *, job_id: str, feature: str, model: str, bud
         except HermesStoreError as exc:   # 這一列留在跑中，下次重啟會標成中斷
             logger.warning("夜間資料庫：%s 的結果寫不進工作表：%s", job_id, exc)
 
+    # 放行的工具照授權表的夜間那列（早晚兩輪都是），登記給轉送端點
     spec = JobSpec(job_id=job_id, charge=Charge(NIGHTLY, feature, ref=job_id), model=model, budget_usd=budget,
                    max_seconds=max_seconds, input=text, instructions=instructions or None, wrap_up_text=wrap_up,
-                   model_options={"reasoning_effort": effort} if effort else None)
+                   model_options={"reasoning_effort": effort} if effort else None,
+                   allowed_tools=tool_access.wire_names(tool_access.allowed_tools("nightly", "system")))
     try:
         result = await deps.runner.run(spec, on_started=save_run_id)
     except asyncio.CancelledError:

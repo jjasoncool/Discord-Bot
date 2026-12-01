@@ -3,8 +3,8 @@
 
 架構定位：AI 功能（`llm.sponsor`）。依賴 `services.hermes_jobs`（工作表、跑一件）、`services.claude_usage`（已用多少、
   每件花費、門檻的話）、`services.llm_service`（Claude 用不用得了）、`llm.storage.sponsor_store`（這串是誰的、用哪顆模型）、
-  `llm.retrievers.web`（來源那一行）、`utils.hot_files`（給 Hermes 的規則）、`sys_settings`。貼回串裡由上層交進來
-  （`post(thread_id, text)`），這裡不認 Discord 物件。
+  `llm.retrievers.web`（來源那一行）、`utils.hot_files`（給 Hermes 的規則）、`utils.discord_members`（誰是群主）、
+  `sys_settings`（含授權表 `tool_access`）。貼回串裡由上層交進來（`post(thread_id, text)`），這裡不認 Discord 物件。
   上層：`commands.sponsor_commands`（`/research` 指令、確認與取消按鈕、刪串、啟動時叫 `recover` 並開工作者）。
 
 介面：
@@ -17,6 +17,7 @@
   - `run_forever()`：工作者，一次一件、跑完再拿下一件；`kick()` 叫醒它。
   - `recover()`：啟動時把上次跑到一半的標成中斷、在那一串說已花多少、收掉 Hermes 那邊；排著的照排。
 - `Quote`、`Reply`；`RULES_PATH`：給 Hermes 的規則（`hermes_rules.txt`，每件當 instructions 交出去）。
+- `research_tools(user_id)`：這件研究放行的工具（授權表 research 那列，Hermes 那邊的名字）。
 
 規則：
 - 收單與開跑都要：`claude_mode` 開著、最近十分鐘打 Claude 沒有失敗（連不上就不收單、排著的先不跑）；
@@ -29,7 +30,8 @@
   （工作者搶到才跑）、跑著→做完／失敗／中斷。確認、取消、工作者撞在一起時只有一個成功。
 - 報價 `research_quote_minutes` 分鐘內有效；過期沒確認的在收單、工作者每一輪、啟動時取消並清題目。
 - 開跑前再看一次這一串還在、還是同一個人的（串刪了就取消、不跑）。給 Hermes 的題目前面加今天的日期，「最近」「上週」
-  照今天換成日期範圍（表上的題目與報告標題照原樣）。
+  照今天換成日期範圍（表上的題目與報告標題照原樣）。放行的工具照授權表的 research 那列（下單的是群主算 owner、其他算
+  sponsor）登記給轉送端點。
 - 一次一件（Hermes 那邊夜間工作另外一件）；交辦研究排在夜間前面、先來先跑。開跑後出了任何錯（不是取消）都盡力收掉
   Hermes 那邊、標成失敗、在串裡說一句，不讓那件卡在「跑著」。
 - 報告：只有 `JobResult.answered` 的才是報告（Hermes 說做完、有字、轉送端點沒記沒送成的原因、也沒被 Claude 擋下），
@@ -56,11 +58,12 @@ from services.claude_usage import (SPONSOR, BudgetToday, Charge, LedgerError, ge
                                    relaxed_next)
 from services.hermes_jobs import (HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec, interrupt_running,
                                   unspent_promises)
-from sys_settings import switches
+from sys_settings import switches, tool_access
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils import hot_files
+from utils.discord_members import bot_owner_id
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +121,14 @@ class Reply:
     text: str
     #: 報價那一則要不要換成這句、拿掉按鈕（暫停、出錯、不是下單的人都不是：按鈕留著可以再按）
     final: bool
+
+
+def research_tools(user_id: Optional[str]) -> frozenset[str]:
+    """交辦研究放行的工具（Hermes 那邊的名字）：授權表 research 那列，下單的是群主照 owner、其他照 sponsor（下單時已經確認
+    是乾爹）。"""
+    owner = bot_owner_id()
+    who = tool_access.audience(owner=bool(owner) and str(user_id) == str(owner), sponsor=True)
+    return tool_access.wire_names(tool_access.allowed_tools("research", who))
 
 
 def dated_topic(topic: str, now: datetime) -> str:
@@ -367,7 +378,8 @@ class Research:
             spec = JobSpec(job_id=job.job_id, charge=Charge(SPONSOR, "research", user_id=job.user_id, ref=job.job_id),
                            model=job.model, budget_usd=job.budget_usd, max_seconds=job.max_seconds,
                            input=dated_topic(job.topic or "", self.now()),
-                           instructions=hot_files.read_text(RULES_PATH, label="交辦研究規則") or None)
+                           instructions=hot_files.read_text(RULES_PATH, label="交辦研究規則") or None,
+                           allowed_tools=research_tools(job.user_id))
             result = await self.runner.run(spec, on_started=save_run_id)
             spent = result.spent_usd if result.cost_complete else await self._ledger_spent(job.job_id, result.spent_usd)
             done = result.answered

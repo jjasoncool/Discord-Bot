@@ -376,8 +376,11 @@ class AskaiWiringTests(unittest.TestCase):
     def test_web_search_mode_picks_keyword_or_tool_never_both(self):
         self.assertIn("web_mode = switches.current().askai_web_search_mode", self.askai)
         self.assertIn('run_web = web_mode == "keyword" and intent.triggered', self.askai)
-        self.assertRegex(self.askai, re.compile(r'WebSearchTools\(\s*settings=WEB_SETTINGS,.*?\) if web_mode == "tool" else None',
-                                                re.DOTALL))
+        self.assertRegex(self.askai, re.compile(
+            r'WebSearchTools\(\s*settings=WEB_SETTINGS,.*?\) if web_mode == "tool" and INTERNET_SEARCH_TOOL in allowed else None',
+            re.DOTALL))
+        # 授權表沒給網路搜尋時關鍵字模式也不查（先查好也是送查詢字出網）
+        self.assertIn('web_mode = switches.current().askai_web_search_mode if allowed else "off"', self.askai)
         self.assertIn("also=[tools for tools in (web_tools, chat_tools) if tools is not None]", self.askai)
         self.assertIn('web_meta["calls"] = tools.web.calls', self.askai)
         # 關鍵字模式：只有直接答案（匯率、天氣）沒有網頁時，也要給模型
@@ -386,7 +389,8 @@ class AskaiWiringTests(unittest.TestCase):
 
     def test_image_reading_is_wired_in_behind_its_switch(self):
         self.assertIn('if switches.current().askai_image_read_mode != "on":', self.askai)
-        self.assertIn('image_session = await self._image_read_session(trace_id, hermes=hermes) if intel_mode == "on" else None', self.askai)
+        self.assertRegex(self.askai, re.compile(r'image_session = \(await self\._image_read_session\(trace_id, hermes=hermes\)'
+                                                r'\s+if intel_mode == "on" and _READ_IMAGES in allowed else None\)'))
         self.assertIn("after_fetch=image_session.attach if image_session is not None else None", self.askai)
         self.assertIn("max_tool_rounds=INTEL_SETTINGS.max_tool_rounds + (IMAGE_SETTINGS.extra_tool_rounds if offered else 0),",
                       self.askai)

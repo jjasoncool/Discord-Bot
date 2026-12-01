@@ -4,15 +4,18 @@
 下層：`llm.retrievers.intel`（遊戲情報工具，連 search-mcp）、`llm.retrievers.web`（網路搜尋工具）、
 `llm.retrievers.chat_search`（聊天紀錄搜尋的宣告；工具本身由 `ambient_reply` 建好交進來，這一層不認 Discord）、
 `llm.persona.member_names`（名字檢查）、`llm.storage.member_profile_store`（自介與印象裡的暱稱）、
-`utils.daily_quota`、`utils.hot_files`、`sys_settings.switches`。
+`utils.daily_quota`、`utils.hot_files`、`sys_settings.switches`、`sys_settings.tool_access`（授權表）。
 
 介面：
 - `mode()`：開關的值（off／dry_run／on）。
-- `prepare(question, *, now, names, trace_id, chat=)`：開關開著、今天還有額度，就準備這次插話的那組工具（情報的 search＋
-  web_search，`ambient_chat_search_mode` 開著再加 chat_search）；否則回 None（照原本的方式生成）。`names` 是取群友名字
-  片段的 async 函式，第一次要檢查查詢字時才呼叫；`chat` 是建出「鎖在這個頻道的聊天紀錄搜尋」的函式，真的要查才呼叫。
+- `prepare(question, *, now, names, trace_id, chat=)`：開關開著、今天還有額度，就準備這次插話的那組工具（授權表
+  `sys_settings.tool_access` 給插話的：目前是情報的 search＋web_search，`ambient_chat_search_mode` 開著再加 chat_search）；
+  否則回 None（照原本的方式生成）。`names` 是取群友名字片段的 async 函式，第一次要檢查查詢字時才呼叫；`chat` 是建出
+  「鎖在這個頻道的聊天紀錄搜尋」的函式，真的要查才呼叫。
+- `allowed()`：授權表給插話的工具。
 - `looked_up(records)`：這次真的去查的網路、情報搜尋（查詢字, 前幾筆），夜間資料庫收候選用。
-- `AmbientSearchTools`：交給 `LLMService.generate_reply(tool_runner=…)` 的那組工具；`records` 是這次查了什麼
+- `AmbientSearchTools(…, tools=)`：交給 `LLMService.generate_reply(tool_runner=…)` 的那組工具（`tools` 是授權表給的，
+  只宣告其中的；沒給就現讀）；`records` 是這次查了什麼
   （工具、查詢字、判定，網路搜尋另有題目類型 `kind`，網路與情報搜尋查到的話另有前幾筆 `top`：夜間資料庫的候選從這幾個網址
   開始查證），
   `web_calls` 是網路搜尋那一組的呼叫紀錄（用到 Claude 網搜備援時送出的回覆要附來源）。
@@ -22,7 +25,8 @@
 規則：
 - 自發、被 @、接續三種插話給一字不差的同一份宣告與規則，提示詞快取才只在上線與改規則時失效一次；額度用完
   當天整天不宣告（提示詞一天只變一次），不是宣告了再回錯誤（那樣照樣多跑一輪）。
-- 同一次插話只執行第一個工具呼叫（共用迴圈會把同一輪的呼叫全執行，這裡擋）；情報只宣告 search、不宣告 fetch。
+- 同一次插話只執行第一個工具呼叫（共用迴圈會把同一輪的呼叫全執行，這裡擋）；宣告哪幾個照授權表的 ambient 那列
+  （不分是誰觸發的，一律照 everyone：回話在公開頻道），目前情報只有 search、沒有 fetch。
 - web_search 的查詢字先過名字與識別碼檢查，擋下的不出網、記下原因；情報查詢只到本機的 search-mcp，不檢查；
   chat_search 只查本機的聊天紀錄，本來就要填群友的名字，也不檢查。三個工具共用「一次插話只查一次」與每天的額度。
 - chat_search 的規則寫在同一份規則檔的最後一段（從 `CHAT_RULES_HEADING` 那個標題起到檔尾），只在它有宣告時給：
@@ -48,14 +52,15 @@ from typing import Any, Awaitable, Callable, Iterable, Optional
 
 from llm.client.tool_calls import ToolArgumentError, parse_arguments
 from llm.persona.member_names import member_names_from_guild, merge_names, name_parts, query_names_member
-from llm.retrievers.intel import prepare_intel_session
+from llm.retrievers.intel import FETCH_TOOL, prepare_intel_session
 from llm.retrievers.web import WebSearchTools
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ONE_CHANNEL_TOOL
 from llm.retrievers.web.tools import ANSWER_KINDS, WEB_SEARCH_TOOL
 from services.claude_usage import NIGHTLY, Charge
 from services.llm_proxy import claude_web_fallback
-from sys_settings import switches
+from sys_settings import switches, tool_access
 from sys_settings.llm_settings import AmbientSearchSettings, AskAIIntelSettings, AskAIWebSettings
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL
 from utils import hot_files
 from utils.daily_quota import DailyQuota
 
@@ -68,6 +73,10 @@ _QUOTA = DailyQuota(_SETTINGS.daily_limit)
 _WEB_TOOL = WEB_SEARCH_TOOL["function"]["name"]
 _CHAT_TOOL = CHAT_SEARCH_TOOL["function"]["name"]
 _INTEL_SEARCH = "search"
+#: 情報那組（search-mcp）的工具在 bot 這邊的名字：授權表一個都沒給就不連 search-mcp
+_INTEL_TOOLS = frozenset({_INTEL_SEARCH, FETCH_TOOL})
+#: 插話不分是誰觸發的，一律照授權表 everyone 那列：回話在公開頻道，查詢是替整個頻道做的
+_AUDIENCE = "everyone"
 
 #: 查滿輪數還想查時提醒模型的話：系統口吻（自發插話看的是旁觀的對話，用 user 口吻說會被當成有人在跟它講話），
 #: 並明講可以 [PASS]——/askai 那句「直接回答原本的問題」會把本該閉嘴的插話推向開口
@@ -102,15 +111,23 @@ def _tool_name(tool: dict[str, Any]) -> str:
     return str((tool.get("function") or {}).get("name") or "")
 
 
+def allowed() -> frozenset[str]:
+    """授權表給插話的工具（工具表的名字）。"""
+    return tool_access.allowed_tools("ambient", _AUDIENCE)
+
+
 class AmbientSearchTools:
     """一次插話的那組工具（`llm.client.tool_calls.ToolRunner`）。"""
 
     def __init__(self, *, mode: str, intel: Any, web: Any, names: NamesProvider, now: Callable[[], datetime],
-                 settings: AmbientSearchSettings = _SETTINGS, trace_id: str = "-", chat: Optional[ChatProvider] = None):
+                 settings: AmbientSearchSettings = _SETTINGS, trace_id: str = "-", chat: Optional[ChatProvider] = None,
+                 tools: Optional[frozenset[str]] = None):
         self.mode = mode
+        #: 授權表給插話的工具（沒給就現讀）：情報那組只宣告其中的，網路搜尋、聊天紀錄沒給就不宣告
+        self._allowed = allowed() if tools is None else tools
         self._intel = intel
-        self._web = web
-        self._chat = chat     # 真的要查才呼叫：建它要掃整個伺服器的成員名單
+        self._web = web if INTERNET_SEARCH_TOOL in self._allowed else None
+        self._chat = chat if _CHAT_TOOL in self._allowed else None     # 真的要查才呼叫：建它要掃整個伺服器的成員名單
         self._names = names
         self._now = now
         self._settings = settings
@@ -134,9 +151,11 @@ class AmbientSearchTools:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        intel_tools = [t for t in (self._intel.tools if self._intel is not None else []) if _tool_name(t) == _INTEL_SEARCH]
+        names = tool_access.local_names(self._allowed)
+        intel_tools = [t for t in (self._intel.tools if self._intel is not None else []) if _tool_name(t) in names]
         # 聊天紀錄用「鎖在一個頻道」那份宣告：內容固定，不隨頻道、不隨這次是誰觸發而變
-        return [*intel_tools, *self._web.tools, *([ONE_CHANNEL_TOOL] if self._chat is not None else [])]
+        return [*intel_tools, *(self._web.tools if self._web is not None else []),
+                *([ONE_CHANNEL_TOOL] if self._chat is not None else [])]
 
     async def execute(self, name: str, arguments: Any) -> str:
         started = time.perf_counter()
@@ -236,22 +255,27 @@ async def prepare(question: str, *, now: Callable[[], datetime], names: NamesPro
     if _QUOTA.remaining(now(), settings.daily_limit) <= 0:
         logger.info("ambient 查詢：今天的 %d 次用完，這次不宣告工具 trace=%s", settings.daily_limit, trace_id)
         return None
+    granted = allowed()
     intel = None
-    try:
-        intel = await asyncio.wait_for(
-            prepare_intel_session(question=question, settings=intel_settings, server=server),
-            timeout=settings.intel_prepare_seconds,
-        )
-    except asyncio.TimeoutError:
-        logger.warning("ambient 查詢：準備情報工具超過 %.0f 秒，這次只給網路搜尋 trace=%s",
-                       settings.intel_prepare_seconds, trace_id)
+    if tool_access.local_names(granted) & _INTEL_TOOLS:
+        try:
+            intel = await asyncio.wait_for(
+                prepare_intel_session(question=question, settings=intel_settings, server=server, allowed=granted),
+                timeout=settings.intel_prepare_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("ambient 查詢：準備情報工具超過 %.0f 秒，這次只給網路搜尋 trace=%s",
+                           settings.intel_prepare_seconds, trace_id)
     # SearXNG 壞掉時改用 Claude 網搜（開關 claude_web_fallback_mode），花費記在夜間工作區
     web = WebSearchTools(settings=_WEB_SETTINGS, instructions="",
-                         fallback=claude_web_fallback(Charge(NIGHTLY, "web_fallback", ref="ambient")))
+                         fallback=claude_web_fallback(Charge(NIGHTLY, "web_fallback", ref="ambient")),
+                         ) if INTERNET_SEARCH_TOOL in granted else None
     if switches.current().ambient_chat_search_mode != "on":
         chat = None
-    return AmbientSearchTools(mode=current, intel=intel, web=web, names=names, now=now, settings=settings,
-                              trace_id=trace_id, chat=chat)
+    tools = AmbientSearchTools(mode=current, intel=intel, web=web, names=names, now=now, settings=settings,
+                               trace_id=trace_id, chat=chat, tools=granted)
+    # 授權表一個都沒給（或給的都準備不出來）：照原本的方式生成，不宣告空的工具組
+    return tools if tools.tools else None
 
 
 async def name_parts_for(guild: Any, participant_ids: Iterable[int]) -> frozenset[str]:

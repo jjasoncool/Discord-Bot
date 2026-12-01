@@ -174,7 +174,7 @@ class ReplyEngine(Protocol):
     llm_service: Any
 
     async def askai_tools(self, *, guild, user, model: Optional[str], trace_id: str, mention_ids=(),
-                          ref: Optional[str] = None) -> Any: ...
+                          ref: Optional[str] = None, feature: Optional[str] = None) -> Any: ...
 
     async def tool_reply(self, tools, *, question: str, claude: Optional[ClaudeCall], cancel_event, trace_id: str,
                          on_lost=None, log_queries: bool = True, on_queued=None, on_started=None,
@@ -618,8 +618,9 @@ class ThreadChat:
         guild = channel.guild
         system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
                                 rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
+        # 工具照授權表的乾爹串那列（Claude 用不了、由本地接手時也是）
         tools = await self.engine.askai_tools(guild=guild, user=owner, model=model, trace_id=trace,
-                                              ref=str(thread.thread_id))
+                                              ref=str(thread.thread_id), feature="sponsor_chat")
         result = await self.engine.tool_reply(
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
             on_queued=queue.show if queue is not None else None, on_started=queue.hide if queue is not None else None,

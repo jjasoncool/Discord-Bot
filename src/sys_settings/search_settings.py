@@ -18,9 +18,6 @@ from sys_settings.paths import ARTICLES_DB
 INTERNET_SEARCH_TOOL = "internet_search"
 #: search-mcp 給 Hermes 的讀網頁工具名稱（交辦研究、夜間工作讀搜到的網頁全文）
 READ_WEBPAGE_TOOL = "read_webpage"
-#: 只給 Hermes 的工具：/askai 與插話讀 search-mcp 的工具清單時濾掉（它們有自己的網路搜尋與輪數、額度，也不讀外部網頁）；
-#: Hermes 的對話工作也只放行 `HermesSettings.chat_tools` 列的那幾個
-HERMES_ONLY_TOOLS = (INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL)
 #: bot 呼叫 `internet_search` 時放在 MCP `_meta` 裡的號碼牌欄位：有它代表 bot 自己的 SearXNG 已經壞了，search-mcp
 #: 不再查 SearXNG、直接打 Claude 網搜，號碼牌原樣交給 bot 的轉送端點記帳。放 `_meta` 是因為模型看不到、Hermes 也帶不了
 WEB_TICKET_META = "discord-bot/web-ticket"

@@ -23,14 +23,14 @@ from llm.retrievers.intel.client import intel_rules
 from llm.retrievers.images.document_images import DocumentImages
 from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
-from llm.retrievers.images.tools import ImageReadSession
+from llm.retrievers.images.tools import READ_TOOL, ImageReadSession
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
 from llm.storage.sponsor_store import is_sponsor_thread
 from llm.sponsor.thread_chat import (
     PERSONAL_QUOTA_SCOPES, REASON_PAUSED, REASON_PERSON_QUOTA, REASON_POOL_QUOTA, REASON_UNAVAILABLE, local_reason,
 )
-from llm.retrievers.chat_search import ChatSearchTools
+from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ChatSearchTools
 from llm.retrievers.web import (
     WebRetrievalOutcome, WebSearchTools, fallback_sources, format_web_context_lines, screen_query, search_web, should_search,
     source_note, with_fallback,
@@ -61,7 +61,7 @@ from services.llm_service import (
     PROMPT_FIELDS, ClaudeCall, ClaudeUnavailable, GenerateReplyResult, LLMService, check_claude_request,
     claude_failure_result, hermes_job_input, hermes_reply_result, model_swap_in_progress,
 )
-from sys_settings import switches
+from sys_settings import switches, tool_access
 from sys_settings.llm_settings import (
     AskAIChatSearchSettings, AskAICommandSettings, AskAIImageReadSettings, AskAIIntelSettings, AskAIWebSettings,
     is_claude_model,
@@ -76,7 +76,9 @@ from utils import hot_files, owner_alerts
 from utils.chinese_text import model_text
 from utils.discord_content import send_model_text
 from utils.dm_notifier import send_dm
-from utils.discord_members import home_guild, is_sponsor, no_home_guild_reason, require_access, visible_channel_ids
+from utils.discord_members import (
+    bot_owner_id, home_guild, is_sponsor, no_home_guild_reason, require_access, visible_channel_ids,
+)
 from utils.utils import safe_send_interaction_message
 from utils.safe_fetch import public_only_session
 from utils.background_tasks import supervise
@@ -427,7 +429,8 @@ class _AskaiInputs:
 class AskaiToolSet:
     """一題交給模型的工具（`LLMCommands.askai_tools` 建、`tool_reply` 用；/askai 與乾爹串共用）：情報開關與查了什麼
     （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖；沒開的是 None。`hermes`：這題交給 Hermes（建工具時就決定，
-    `tool_reply` 照它走，兩邊不會因為中途改了開關而不一致）。"""
+    `tool_reply` 照它走，兩邊不會因為中途改了開關而不一致）。`allowed`：授權表給這一題的工具（工具表的名字，
+    `sys_settings.tool_access`）；上面幾個只在授權表有給時才建，情報那組與交給 Hermes 的工具也只給其中的。"""
 
     intel_mode: str
     intel_meta: dict[str, object]
@@ -435,6 +438,7 @@ class AskaiToolSet:
     chat: Any = None
     image_session: Any = None
     hermes: bool = False
+    allowed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -453,27 +457,34 @@ class HermesToolPlan:
 #: internet_search，參數一樣）
 _INTEL_SEARCH = "search"
 _WEB_TOOL = WEB_SEARCH_TOOL["function"]["name"]
+#: 情報那組（search-mcp）在 bot 這邊的名字：授權表一個都沒給就當情報關著
+_INTEL_TOOLS = frozenset({_INTEL_SEARCH, FETCH_TOOL})
+#: 授權表裡聊天紀錄搜尋、讀圖的名字（跟 bot 自己的工具同名）
+_CHAT_SEARCH = CHAT_SEARCH_TOOL["function"]["name"]
+_READ_IMAGES = READ_TOOL
 
 
-def hermes_tool_plan(tools: AskaiToolSet, settings: HermesSettings | None = None) -> HermesToolPlan:
-    """`askai_tools(hermes=True)` 建的那組 → 交給 Hermes 時的工具。開關跟 bot 自己的工具輪一樣：情報開著放行搜尋與讀全文，
-    網搜只在工具模式放行（關鍵字模式已經先查好放進提示詞），聊天搜尋、讀圖有建才放行。Hermes 直接叫 search-mcp，
-    情報與網搜不經 bot；bot 自己的只有聊天搜尋與讀圖。規則照 bot 自己的工具輪的順序接（情報、網搜、聊天搜尋、讀圖），
-    最後一行對照規則裡的工具名與 Hermes 那邊的名字（`mcp__<條目>__<工具>`）。"""
-    settings = settings or HERMES_SETTINGS
-    wire = {name.split("__")[-1]: name for name in settings.chat_tools}
+def hermes_tool_plan(tools: AskaiToolSet) -> HermesToolPlan:
+    """`askai_tools(hermes=True)` 建的那組 → 交給 Hermes 時的工具。只給授權表有給的（`tools.allowed`），開關跟 bot 自己的
+    工具輪一樣：情報開著放行搜尋與讀全文，網搜只在工具模式放行（關鍵字模式已經先查好放進提示詞），讀網頁跟網搜同一個
+    開關（讀的是搜到的網頁），聊天搜尋、讀圖有建才放行。Hermes 直接叫 search-mcp，情報、網搜與讀網頁不經 bot；bot 自己的
+    只有聊天搜尋與讀圖。規則照 bot 自己的工具輪的順序接（情報、網搜、讀網頁、聊天搜尋、讀圖），最後一行對照規則裡的
+    工具名與 Hermes 那邊的名字（`tool_access.wire_name`）。"""
+    allowed = tools.allowed
     image_tools = tools.image_session.tools if tools.image_session is not None else None
-    offered: list[tuple[str, str]] = []      # （規則裡的名字, Hermes 那邊的工具名）
+    offered: list[tuple[str, str | None]] = []      # （規則裡的名字, Hermes 那邊的工具名）
     rules: list[str] = []
-    if tools.intel_mode == "on":
-        offered += [(_INTEL_SEARCH, wire.get(_INTEL_SEARCH)), (FETCH_TOOL, wire.get(FETCH_TOOL))]
+    intel = [(name, tool_access.wire_name(name)) for name in (_INTEL_SEARCH, FETCH_TOOL) if name in allowed]
+    if tools.intel_mode == "on" and intel:
+        offered += intel
         rules.append(intel_rules(INTEL_SETTINGS))
-    if tools.web is not None:
-        offered.append((_WEB_TOOL, wire.get(INTERNET_SEARCH_TOOL)))
+    if tools.web is not None and INTERNET_SEARCH_TOOL in allowed:
+        offered.append((_WEB_TOOL, tool_access.wire_name(INTERNET_SEARCH_TOOL)))
         rules.append(tools.web.instructions)
-    bot_tools = [runner for runner in (tools.chat, image_tools) if runner is not None]
+    bot_tools = [runner for runner in (tools.chat, image_tools)
+                 if runner is not None and all(name in allowed for name in _tool_names(runner))]
     for runner in bot_tools:
-        offered += [(name, wire.get(name)) for name in _tool_names(runner)]
+        offered += [(name, tool_access.wire_name(name)) for name in _tool_names(runner)]
         rules.append(runner.instructions)
     offered = [(name, wired) for name, wired in offered if wired]
     if offered:
@@ -489,6 +500,12 @@ def hermes_tool_plan(tools: AskaiToolSet, settings: HermesSettings | None = None
 
 def _tool_names(runner) -> list[str]:
     return [str(tool["function"]["name"]) for tool in runner.tools]
+
+
+def _tool_audience(user) -> str:
+    """發問的人算授權表的哪一種對象：群主（`OWNER_ID`）、乾爹（`is_sponsor`）、所有人。"""
+    owner = bot_owner_id()
+    return tool_access.audience(owner=bool(owner) and getattr(user, "id", None) == owner, sponsor=is_sponsor(user))
 
 
 _ASKAI_RERANKER = None
@@ -621,14 +638,15 @@ async def _keyword_web_search(query: str, intent, screen, fallback=_LOCAL_WEB_FA
     return outcome
 
 
-def _start_web_search(resolved_question: str, screen=None, fallback=_LOCAL_WEB_FALLBACK):
+def _start_web_search(resolved_question: str, screen=None, fallback=_LOCAL_WEB_FALLBACK, *, allowed: bool):
     """網路搜尋（開關 askai_web_search_mode）：keyword＝關鍵字判斷要不要查、背景先查好塞進 prompt（與 discord / rag
     檢索並行）；tool＝做成工具，由模型和遊戲情報一起決定查哪邊（兩邊不會同時塞資料，見 run_with_intel）；off＝不查。
     `screen` 是查詢字的名字檢查（`_member_name_screen`），keyword 送出前檢查；`fallback` 是 SearXNG 壞掉時的備援。
+    `allowed`：授權表有沒有給這一題網路搜尋；沒給就當 off（關鍵字模式先查好也是送查詢字出網）。
 
     回傳 (web_mode, intent, run_web, 背景查詢的 task 或 None)。
     """
-    web_mode = switches.current().askai_web_search_mode
+    web_mode = switches.current().askai_web_search_mode if allowed else "off"
     intent = should_search(resolved_question)
     run_web = web_mode == "keyword" and intent.triggered
 
@@ -1060,9 +1078,10 @@ class LLMCommands(commands.Cog):
         system_prompt = load_system_prompt(model)
         guild = interaction.guild
         resolved_question, mentioned_user_ids, mention_anchors = _resolve_mentions(question, guild)
+        granted = tool_access.allowed_tools("askai_premium" if online else "askai", _tool_audience(interaction.user))
         web_mode, intent, run_web, web_task = _start_web_search(
             resolved_question, _member_name_screen(guild, [interaction.user.id, *mentioned_user_ids]),
-            _web_fallback(model, interaction.user.id, trace_id))
+            _web_fallback(model, interaction.user.id, trace_id), allowed=INTERNET_SEARCH_TOOL in granted)
 
         limits = _context_limits(has_image=image is not None)
         discord_context, bot_history_context, discord_meta = await retrieve_discord_context(
@@ -1252,20 +1271,26 @@ class LLMCommands(commands.Cog):
         return llm_result, tools.intel_meta, tools.web
 
     async def askai_tools(self, *, guild, user, model: str | None, trace_id: str, mention_ids=(),
-                          ref: str | None = None, hermes: bool | None = None) -> "AskaiToolSet":
-        """這一題交給模型的工具，照各自的開關（/askai 與乾爹串共用）：遊戲情報、網路搜尋（工具模式）、聊天紀錄搜尋、
-        讀文章裡的圖。`user` 是發問的人：名字檢查、聊天搜尋看得到的頻道、Claude 網搜備援算誰的都照他；`mention_ids`
-        是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串（沒給用 trace_id）。`hermes`：這題交給
-        Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）；沒給就照模型決定（Claude 清單上的模型一律
-        交給 Hermes）。"""
+                          ref: str | None = None, hermes: bool | None = None,
+                          feature: str | None = None) -> "AskaiToolSet":
+        """這一題交給模型的工具，照授權表（`sys_settings.tool_access`）與各自的開關（/askai 與乾爹串共用）：遊戲情報、
+        網路搜尋（工具模式）、聊天紀錄搜尋、讀文章裡的圖。`user` 是發問的人：授權表的對象、名字檢查、聊天搜尋看得到的頻道、
+        Claude 網搜備援算誰的都照他；`mention_ids` 是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串
+        （沒給用 trace_id）。`hermes`：這題交給 Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）；
+        沒給就照模型決定（Claude 清單上的模型一律交給 Hermes）。`feature`：授權表的哪個功能（乾爹串給 sponsor_chat）；
+        沒給就是 /askai：交給 Hermes 的算高階（askai_premium），其他算本地（askai）。"""
         if hermes is None:
             hermes = is_claude_model(model)
+        allowed = tool_access.allowed_tools(feature or ("askai_premium" if hermes else "askai"), _tool_audience(user))
         # 查遊戲情報（llm.retrievers.intel → search-mcp）：開關開著才連；連不上就照原本的方式回答。
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
+        if not tool_access.local_names(allowed) & _INTEL_TOOLS:
+            intel_mode = "off"
         # 讀文章裡的圖：圖來自情報工具讀的文章，情報關著就不讀。有讀字模型時讀全文就附上圖上的字；
         # 沒有時給主模型讀圖工具：一般的輪數多給一輪，只叫讀圖工具的那幾輪另外算（不佔搜尋、讀全文的輪數）
-        image_session = await self._image_read_session(trace_id, hermes=hermes) if intel_mode == "on" else None
+        image_session = (await self._image_read_session(trace_id, hermes=hermes)
+                         if intel_mode == "on" and _READ_IMAGES in allowed else None)
         # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
         web_mode = switches.current().askai_web_search_mode
         web_tools = WebSearchTools(
@@ -1273,11 +1298,11 @@ class LLMCommands(commands.Cog):
             # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
             screen=_member_name_screen(guild, [user.id, *mention_ids]),
             fallback=_web_fallback(model, user.id, ref or trace_id),
-        ) if web_mode == "tool" else None
+        ) if web_mode == "tool" and INTERNET_SEARCH_TOOL in allowed else None
         # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
         # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述
         chat_tools = None
-        if switches.current().askai_chat_search_mode == "on" and guild:
+        if switches.current().askai_chat_search_mode == "on" and guild and _CHAT_SEARCH in allowed:
             me = getattr(guild, "me", None)
             chat_tools = ChatSearchTools(
                 settings=CHAT_SEARCH_SETTINGS,
@@ -1287,7 +1312,7 @@ class LLMCommands(commands.Cog):
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )
         return AskaiToolSet(intel_mode=intel_mode, intel_meta={"mode": intel_mode}, web=web_tools, chat=chat_tools,
-                            image_session=image_session, hermes=hermes)
+                            image_session=image_session, hermes=hermes, allowed=allowed)
 
     async def tool_reply(self, tools: "AskaiToolSet", *, question: str, claude: ClaudeCall | None,
                          cancel_event: asyncio.Event | None, trace_id: str, on_lost=None, log_queries: bool = True,
@@ -1338,7 +1363,7 @@ class LLMCommands(commands.Cog):
             llm_task = asyncio.create_task(self._chat_jobs().run(spec, on_started=_started, on_queued=on_queued))
         else:
             llm_task = asyncio.create_task(run_with_intel(
-                _generate, question=question, enabled=intel_mode == "on", meta=intel_meta,
+                _generate, question=question, enabled=intel_mode == "on", meta=intel_meta, allowed=tools.allowed,
                 settings=INTEL_SETTINGS, also=[tools for tools in (web_tools, chat_tools) if tools is not None],
                 with_intel=[image_tools] if image_tools is not None else [],
                 after_fetch=image_session.attach if image_session is not None else None,

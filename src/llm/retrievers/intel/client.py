@@ -1,13 +1,14 @@
 """bot 端的情報搜尋客戶端：透過 MCP 連常駐的 search-mcp，把它的 search／fetch 交給模型當工具用。
 
 架構定位：LLM 技術層（`llm.retrievers.intel`），依賴 MCP 客戶端套件、`llm.client.tool_calls`（工具的訊息格式與合併）、
-  `utils.hot_files`（規則檔熱讀）；不 import discord。
+  `utils.hot_files`（規則檔熱讀）、`sys_settings.tool_access`（給哪幾個工具）；不 import discord。
   上層：/askai（`commands.llm_commands` 用 `run_with_intel` 把情報工具交給回答流程）。下層：search-mcp（`llm.mcp_server --http`）。
 
 介面：
-- `await run_with_intel(generate, question=, enabled=, meta=, settings=, also=, with_intel=, after_fetch=, after_fetch_rules=)`：
-  開關開著就準備情報工具、和其他工具合成一組交給 `generate`；關著或連不上時不給情報工具。經過寫進 `meta`。
-- `await prepare_intel_session(question=, settings=, after_fetch=, after_fetch_rules=)` → `IntelSearchSession` 或 None（連不上）。
+- `await run_with_intel(generate, question=, enabled=, meta=, settings=, also=, with_intel=, after_fetch=, after_fetch_rules=,
+  allowed=)`：開關開著就準備情報工具、和其他工具合成一組交給 `generate`；關著或連不上時不給情報工具。經過寫進 `meta`。
+- `await prepare_intel_session(question=, settings=, after_fetch=, after_fetch_rules=, allowed=)` → `IntelSearchSession` 或
+  None（連不上）。`allowed` 是授權表給這個功能的工具名（`sys_settings.tool_access`）；沒給＝工具表上 bot 直接用的全部。
 - `IntelSearchSession.tools`／`execute(name, arguments)`／`instructions`／`calls`：宣告、執行、使用規則、這次的呼叫紀錄。
 - `FETCH_TOOL`：讀全文那個工具的名稱（呼叫端要對它另算輪數時用）。
 - `intel_rules(settings, after_fetch_rules=)`：怎麼用情報工具的規則（交給 Hermes 的對話也用這一份）。
@@ -20,6 +21,8 @@
   排隊的工作者跟著結束，實測過）；短連線在關閉時會把它轉成一般的錯誤，回給模型就好。
   連線都在呼叫端的 task 裡開關，/askai 按取消時進行中的搜尋一起中斷
 - 工具定義每次請求從伺服器讀（search-mcp 可以單獨重啟，改了工具說明下一次就生效），不在啟動時快取
+- 只給 search-mcp 上 bot 自己的工具輪也叫同一個名字的工具（工具表的 `local`）：網路搜尋在 bot 這邊是自己的 web_search
+  （同名會撞、也會繞過自己的輪數與額度），讀網頁本地模型沒有；其中再只留授權表給這個功能的
 - 怎麼用這組工具的規則（`settings/prompts/askai_intel_rules.txt`）只在真的有工具時才給模型：開關關著或連不上時，
   提示詞跟原本完全一樣，模型不會被要求「先查」卻沒有工具。讀全文另外加工時（`after_fetch`，/askai 附上圖上的字），
   怎麼看加工的那部分由呼叫端一起交進來（`after_fetch_rules`），接在情報規則後面：不講的話模型不知道讀全文拿得到
@@ -38,7 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any, Awaitable, Callable, Optional, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Collection, Optional, Sequence, TypeVar
 
 from mcp.client.client import Client
 
@@ -47,7 +50,8 @@ from llm.retrievers.web.searxng import WebRetrievalOutcome
 from llm.retrievers.web.tools import outcome_from_payload
 from utils import hot_files
 from sys_settings.llm_settings import AskAIIntelSettings
-from sys_settings.search_settings import HERMES_ONLY_TOOLS, INTERNET_SEARCH_TOOL, WEB_TICKET_META
+from sys_settings import tool_access
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, WEB_TICKET_META
 
 logger = logging.getLogger(__name__)
 
@@ -195,10 +199,12 @@ async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelS
                                 server: Any = None,
                                 after_fetch: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None,
                                 after_fetch_rules: str = "",
+                                allowed: Optional[Collection[str]] = None,
                                 ) -> Optional[IntelSearchSession]:
     """讀 search-mcp 的工具清單、準備這次請求的工具。連不上（服務沒開、網路斷）回 None：呼叫端照原本的方式回答。
 
     `after_fetch_rules`：讀全文加工後怎麼看（和 `after_fetch` 一起給），接在情報規則後面。
+    `allowed`：授權表給這個功能的工具名，只給其中的；沒給＝工具表上 bot 直接用的全部。
     `server` 給單元測試用（同一個行程裡的 `MCPServer`）；正式環境連設定裡的網址。"""
     settings = settings or AskAIIntelSettings()
     target = server if server is not None else settings.mcp_url
@@ -209,9 +215,9 @@ async def prepare_intel_session(*, question: str, settings: Optional[AskAIIntelS
         logger.warning("連不上情報搜尋服務（%s），這次不查：%s: %s", settings.mcp_url, type(exc).__name__, exc)
         return None
     instructions = intel_rules(settings, after_fetch_rules if after_fetch is not None else "")
-    # search-mcp 給 Hermes 的網路搜尋與讀網頁不給 /askai 與插話：它們有自己的 web_search，同名會撞、也會繞過自己的
-    # 輪數與額度；讀外部網頁也不開給它們
-    offered = [tool for tool in listed.tools if tool.name not in HERMES_ONLY_TOOLS]
+    names = tool_access.TOOLS if allowed is None else allowed
+    offered = [tool for tool in listed.tools
+               if tool.name in names and tool.name in tool_access.local_names([tool.name])]
     return IntelSearchSession(target, offered, question=question, settings=settings,
                               instructions=instructions, after_fetch=after_fetch)
 
@@ -221,7 +227,7 @@ async def run_with_intel(generate: Callable[[Optional[ToolRunner]], Awaitable[T]
                          server: Any = None, also: Sequence[Optional[ToolRunner]] = (),
                          with_intel: Sequence[Optional[ToolRunner]] = (),
                          after_fetch: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None,
-                         after_fetch_rules: str = "") -> T:
+                         after_fetch_rules: str = "", allowed: Optional[Collection[str]] = None) -> T:
     """開關開著就準備情報工具、交給 `generate`；關著或連不上就不給情報工具（照原本的方式回答）。
 
     `also`：其他一起交給模型的工具（/askai 的網路搜尋），和情報工具合成一組（`combine_runners`），模型在同一個
@@ -230,12 +236,13 @@ async def run_with_intel(generate: Callable[[Optional[ToolRunner]], Awaitable[T]
     就沒有東西可讀，給了只會讓模型白叫一輪）。
     `after_fetch`：讀全文回來後再加工那一篇（/askai 讀文章裡的圖，把圖上的字接上去）；`after_fetch_rules`：告訴模型
     讀全文會多拿到什麼、怎麼看（接在情報規則後面，只在有 `after_fetch` 時給）。
+    `allowed`：授權表給這個功能的工具名（情報工具只給其中的）。
     查情報的經過寫進 `meta`（`connected`：有沒有連上；`calls`：呼叫了哪些情報工具），給 /askai 的回應紀錄用。
     每次工具呼叫的短連線都在呼叫端的 task 裡開關：/askai 把整段包成一個 task，按取消時搜尋一起中斷。"""
     if not enabled:
         return await generate(combine_runners(*also))
     session = await prepare_intel_session(question=question, settings=settings, server=server, after_fetch=after_fetch,
-                                          after_fetch_rules=after_fetch_rules)
+                                          after_fetch_rules=after_fetch_rules, allowed=allowed)
     meta["connected"] = session is not None
     try:
         return await generate(combine_runners(session, *also, *(with_intel if session is not None else ())))

@@ -520,7 +520,8 @@ class HermesProfileTests(HermesTestBase):
         def during():
             job = self.jobs.get("chat-1")
             if job is not None and not seen:
-                seen.update(tools=job.tools, names=job.tool_names, allowed=job.allowed_tools, log=job.log_queries)
+                seen.update(tools=job.tools, names=job.tool_names, allowed=job.allowed_tools, log=job.log_queries,
+                            check=job.tool_check)
                 job.tool_calls.append({"tool": "chat_search"})
 
         self.hermes.statuses = ["running", "completed"]
@@ -528,8 +529,23 @@ class HermesProfileTests(HermesTestBase):
         result = await runner.run(self.spec(job_id="chat-1", profile="chat", tools=tools, tool_names={"chat_search"},
                                             allowed_tools=frozenset({"mcp__bot_chat__chat_search"}), log_queries=False))
         self.assertEqual(dict(tools=tools, names=frozenset({"chat_search"}),
-                              allowed=frozenset({"mcp__bot_chat__chat_search"}), log=False), seen)
+                              allowed=frozenset({"mcp__bot_chat__chat_search"}), log=False, check="enforce"), seen,
+                         "對話 profile 的照授權表擋")
         self.assertEqual([{"tool": "chat_search"}], result.tool_calls)
+
+    async def test_default_profile_jobs_register_their_tools_to_be_noted_not_blocked(self):
+        """交辦研究、夜間走預設 profile：放行名單照樣登記，但轉送端點只記、不擋（MCP 工具藏在 Hermes 的工具搜尋後面）。"""
+        seen = {}
+
+        def during():
+            job = self.jobs.get(JOB)
+            if job is not None and not seen:
+                seen.update(allowed=job.allowed_tools, check=job.tool_check)
+
+        self.hermes.statuses = ["running", "completed"]
+        self.hermes.on_poll = during
+        await self.runner.run(self.spec(allowed_tools=frozenset({"mcp__intel__search"})))
+        self.assertEqual(dict(allowed=frozenset({"mcp__intel__search"}), check="record"), seen)
 
     async def test_the_relay_job_knows_when_the_job_will_be_stopped(self):
         """工具端點不跑過叫停的時刻：開 run 後在轉送端點的那件記下（照轉送端點的鐘）。"""

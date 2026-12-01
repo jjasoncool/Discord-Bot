@@ -1,0 +1,46 @@
+{
+  "_說明": "誰能用哪些工具：每個功能對每種對象，給哪幾類工具、這幾類裡哪幾個不給。改了下一次用到就生效、不用重啟；寫壞了（不是 JSON、名字打錯、格式不對）記 warning、整份沿用上一次讀到的好內容，bot 剛啟動就讀不到時一律不給工具。功能自己的開關照舊：最後拿到的是這裡給的、而且開關開著的那幾個；這裡給了、功能本身沒做的工具也不會出現（例：插話沒有讀圖）。",
+  "_categories 可以填": [
+    "local：本機——遊戲情報搜尋 search、讀全文 fetch、聊天紀錄搜尋 chat_search、讀圖 read_images",
+    "network：出網——網路搜尋 internet_search、讀網頁 read_webpage；查詢字與網址送出前先過群友名字檢查",
+    "paid_model：外部付費模型——目前沒有工具；要 claude_mode 開著、花費記在叫它的人、Claude 用不了就直接回做不了"
+  ],
+  "_對象可以填": [
+    "owner：群主",
+    "sponsor：乾爹（正在加成的人，群主也算）",
+    "everyone：所有人",
+    "system：沒有發問的人（夜間工作）",
+    "某個功能沒寫 owner 那列就照 sponsor、沒寫 sponsor 就照 everyone；都沒寫＝不給工具（system 不往下找）"
+  ],
+  "_每一列": "categories：給哪幾類；except：這幾類裡不給的工具（填工具名）",
+
+  "_ambient": "插話：不分是誰觸發的，一律照 everyone（回話在公開頻道）。插話本身只做了遊戲情報搜尋、網路搜尋、這個頻道的聊天紀錄；開關 ambient_search_mode、ambient_chat_search_mode",
+  "ambient": {
+    "everyone": {"categories": ["local", "network"], "except": ["fetch", "read_images", "read_webpage"]}
+  },
+
+  "_askai": "本地的 /askai（選了高階卻改用本地回答時也是這列）；開關 askai_intel_search_mode、askai_web_search_mode、askai_chat_search_mode、askai_image_read_mode。本地模型沒有讀網頁",
+  "askai": {
+    "everyone": {"categories": ["local", "network"], "except": ["read_webpage"]}
+  },
+
+  "_askai_premium": "/askai 高階（交給 Hermes 的對話）。改了這列或 sponsor_chat，config/hermes/chat/config.yaml 的 include 要跟著改、重啟 hermes（測試核對兩邊一致）",
+  "askai_premium": {
+    "sponsor": {"categories": ["local", "network"], "except": ["read_webpage"]}
+  },
+
+  "_sponsor_chat": "乾爹串（交給 Hermes 的對話；Claude 用不了改由本地接手時也是這列，本地模型沒有讀網頁）",
+  "sponsor_chat": {
+    "sponsor": {"categories": ["local", "network"], "except": ["read_webpage"]}
+  },
+
+  "_research": "交辦研究（Hermes 預設 profile）：那份設定沒接 bot 的工具端點，聊天紀錄搜尋與讀圖暫不給。研究與夜間的工具藏在 Hermes 的工具搜尋後面，轉送端點照這裡會擋下的目前只記 log、不擋",
+  "research": {
+    "sponsor": {"categories": ["local", "network"], "except": ["chat_search", "read_images"]}
+  },
+
+  "_nightly": "夜間工作（早晚兩輪，Hermes 預設 profile）：同交辦研究",
+  "nightly": {
+    "system": {"categories": ["local", "network"], "except": ["chat_search", "read_images"]}
+  }
+}

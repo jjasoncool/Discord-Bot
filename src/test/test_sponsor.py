@@ -2476,6 +2476,9 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(spec.input.startswith("今天是 2026-11-26") and spec.input.endswith("這期的深塔怎麼打\n補充說明"))
         self.assertEqual(("sponsor", "research", str(OWNER), job_id),
                          (spec.charge.workspace, spec.charge.feature, spec.charge.user_id, spec.charge.ref))
+        from sys_settings import tool_access
+        self.assertEqual(tool_access.wire_names(tool_access.allowed_tools("research", "sponsor")), spec.allowed_tools,
+                         "放行的工具照授權表的研究那列登記給轉送端點")
         job = self.jobs.get(job_id)
         self.assertEqual(("done", None, 0.42, "completed", "run_1"),
                          (job.status, job.topic, job.spent_usd, job.result, job.run_id), "跑完清掉題目")

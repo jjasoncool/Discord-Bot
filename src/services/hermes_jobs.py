@@ -11,7 +11,8 @@
   profile=, model_options=, poll_seconds=)`：一件工作；`charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一
   （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user，不是就丟 ValueError、什麼都不送）；
   `wrap_up_at=None` 不請它收尾；`model_options` 原樣交給這次 run；`tools`、`tool_names`、`allowed_tools`、`log_queries`
-  （對話工作的 bot 工具與放行的工具）原樣登記到轉送端點。
+  （對話工作的 bot 工具；放行的工具是授權表給這件的，三種工作都帶）原樣登記到轉送端點：走對話 profile 的照授權表擋，
+  走預設 profile 的（交辦研究、夜間）只記照授權表會擋下的（`RelayJob.tool_check`）。
 - `JobResult`：做完的樣子（`answered`：`output` 能不能當回答，規則在 `answered(status, output, failure, refusal)`，
   交給 Hermes 的對話換回答也用它）。`status` 是 Hermes 的 `completed`／`failed`／`cancelled`，或 bot 自己判的 `timeout`
   （超過時間叫停）、`lost`（問不到狀態、Hermes 重開後回 unknown）、`start_failed`（沒開成）。只有 `completed` 的
@@ -159,8 +160,9 @@ class JobSpec:
     model_options: Optional[dict[str, Any]] = None
     #: 多久問一次狀態（秒）；None＝`HermesSettings.job_poll_seconds`（對話要回得快，問得勤一點）
     poll_seconds: Optional[float] = None
-    #: 對話工作：bot 工具端點替這件執行的工具（聊天搜尋、讀圖）與它們的名字、放行哪些工具（Hermes 叫 Claude 時帶的
-    #: 工具名）、工具的參數要不要記進 log；原樣登記到轉送端點（`RelayJob` 的同名欄位）。交辦研究都不給
+    #: 對話工作：bot 工具端點替這件執行的工具（聊天搜尋、讀圖）與它們的名字、工具的參數要不要記進 log；放行哪些工具
+    #: （Hermes 叫 Claude 時帶的工具名，`tool_access.wire_names` 換好的授權表）三種工作都給，沒給＝轉送端點不檢查。
+    #: 原樣登記到轉送端點（`RelayJob` 的同名欄位）
     tools: Optional[Any] = None
     tool_names: frozenset = frozenset()
     allowed_tools: Optional[frozenset] = None
@@ -395,7 +397,9 @@ class HermesJobs:
         relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd,
                              max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens,
                              tools=spec.tools, tool_names=frozenset(spec.tool_names), allowed_tools=spec.allowed_tools,
-                             log_queries=spec.log_queries)
+                             log_queries=spec.log_queries,
+                             # 預設 profile 把 MCP 工具藏在 Hermes 的工具搜尋後面，轉送端點擋不在叫之前：先只記
+                             tool_check="enforce" if spec.profile is not None else "record")
         result = JobResult(job_id=spec.job_id, status="start_failed")
         key, key_name = self._key(spec.profile)
         if not key:

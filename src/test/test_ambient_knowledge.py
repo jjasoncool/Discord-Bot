@@ -1248,6 +1248,9 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
                          "工作說明是說明檔；工作包只在 input")
         self.assertEqual(("nightly", "knowledge_evening", spec.job_id), (spec.charge.workspace, spec.charge.feature,
                                                                          spec.charge.ref))
+        from sys_settings import tool_access
+        self.assertEqual(tool_access.wire_names(tool_access.allowed_tools("nightly", "system")), spec.allowed_tools,
+                         "放行的工具照授權表的夜間那列登記給轉送端點")
         # 用量帳靠 job- 開頭認出夜間工作叫的網搜備援，才算進夜間的次數與錢；也要能當 Hermes 的 session id
         self.assertEqual("job-nightly-r9-b1", spec.job_id)
         from services.hermes_jobs import check_job_id

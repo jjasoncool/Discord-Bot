@@ -36,9 +36,14 @@
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過網搜備援每天的次數與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
-- 對話工作（`RelayJob.allowed_tools` 有給）只放行 `HermesSettings.chat_tools` 名單上的工具：多了別的就拒絕、通知群主、
-  記成 `chat_tools` 沒送成；名單上但這則訊息關掉的功能（開關）轉送前拿掉（Hermes 開 run 時不能逐件選工具）。Hermes
-  替 search-mcp 與 bot 的條目自動加的 resources、prompts 通用工具（`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算名單外。
+- 工具照授權表（`sys_settings.tool_access`）把關，每件工作登記時帶這件放行的工具（`RelayJob.allowed_tools`：授權表給的 ∩
+  這則開著的功能，Hermes 那邊的名字）：
+  - 對話工作（`tool_check="enforce"`，Hermes 對話 profile）：工具表以外的（記憶、技能這類 Hermes 內建的、別的 MCP 條目的）
+    整件拒絕、通知群主、記成 `chat_tools` 沒送成；工具表上有、這件不放行的（授權表沒給、這則關掉的功能）轉送前拿掉
+    （Hermes 開 run 時不能逐件選工具）。Hermes 替 search-mcp 與 bot 的條目自動加的 resources、prompts 通用工具
+    （`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算工具表以外。
+  - 交辦研究、夜間（`tool_check="record"`，Hermes 預設 profile）：只看 `mcp__` 開頭的（請求帶的工具、Claude 回應裡叫的，
+    含工具搜尋包著的那層），授權表不放行的記一行 log（每件每個工具一次）、不擋；Hermes 內建的工具由 Hermes 設定管。
 - 有 bot 工具的工作（`RelayJob.tools`，對話）：讀 Claude 的回應時把叫 bot 工具的區塊（`mcp__<tools_mcp_servers 的條目>__<這件
   的工具>`）記成一筆，先記再轉給 Hermes；工具端點收到呼叫時照工具名與參數認領（正好一件才算，不只一件就拒絕，免得用錯人的
   頻道權限）；那個呼叫的結果回到下一個請求時丟掉（`tools_ticket_seconds` 只是保險）。只讀回應、不讀請求裡的歷史。
@@ -101,7 +106,7 @@ from services.claude_usage import (
 from services.llm_service import (
     LLM_SERVICE_SETTINGS, LLMService, claude_input_tokens, log_llm_usage, note_claude_outcome,
 )
-from sys_settings import switches
+from sys_settings import switches, tool_access
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
 from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER
@@ -351,9 +356,13 @@ class RelayJob:
     #: 對話工作在 search-mcp 查了什麼（情報搜尋、網路搜尋的查詢字；跟 bot 自己的工具紀錄同一個樣子）：/askai 照它收夜間
     #: 資料庫的候選，走 Hermes 時搜尋在 search-mcp 那邊跑，bot 這邊只看得到 Claude 回應裡叫工具的參數
     lookups: list[dict[str, str]] = field(default_factory=list)
-    #: 對話工作放行哪些工具（Hermes 叫 Claude 時帶的工具名）；None＝不檢查（交辦研究）。在 `HermesSettings.chat_tools`
-    #: 裡、但不在這裡的（這則訊息關掉的功能）轉送前拿掉
+    #: 這件工作放行哪些工具（Hermes 叫 Claude 時帶的工具名：授權表給的 ∩ 這則開著的功能）；None＝不檢查
     allowed_tools: Optional[frozenset[str]] = None
+    #: 工具怎麼把關（見模組說明）：enforce＝對話工作，照授權表擋；record＝交辦研究、夜間，Hermes 預設 profile 把 MCP
+    #: 工具藏在工具搜尋後面，轉送端點要等 Claude 叫了才看得到、擋不在前面，照授權表會擋下的先只記 log
+    tool_check: str = "enforce"
+    #: 記過「照授權表會擋下」的工具（每件每個工具只記一次）
+    noted_tools: set[str] = field(default_factory=set)
     #: 這件工作什麼時候會被叫停（`RelayJobs.now()` 的鐘；開 run 後才有）：工具端點跑 bot 的工具不跑過這個時刻，叫停後的
     #: 結果沒人收，讀圖還會一直佔著顯示卡
     ends_at: Optional[float] = None
@@ -881,10 +890,15 @@ class ClaudeRelay:
         if changed:
             logger.info("Claude 轉送：拿掉或改了 %s job=%s", "、".join(changed), job_id)
         self._drop_answered(job, body)
-        if job.allowed_tools is not None:
+        if job.allowed_tools is not None and job.tool_check == "enforce":
             refused = self._limit_chat_tools(body, job, job_id)
             if refused is not None:
                 return refused
+        elif job.allowed_tools is not None:
+            tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+            for tool in tools:
+                if isinstance(tool, dict):
+                    self._note_unlisted(job, str(tool.get("name") or ""), job_id)
         if not job.warned_missing_thinking and _missing_thinking(body.get("messages"), job.thought_tool_uses):
             job.warned_missing_thinking = True
             logger.warning("Claude 轉送：有叫工具的那則沒有思考區塊，Hermes 可能把轉送端點當成第三方了 job=%s", job_id)
@@ -941,17 +955,27 @@ class ClaudeRelay:
         return (len(parts) == 3 and parts[0] == "mcp" and parts[2] in _MCP_UTILITY_TOOLS
                 and (parts[1] == self.settings.search_mcp_server or parts[1] in self.settings.tools_mcp_servers))
 
+    def _note_unlisted(self, job: RelayJob, name: str, job_id: str) -> None:
+        """交辦研究、夜間：`mcp__` 開頭、授權表不放行的工具記一行 log（每件每個工具一次），不擋（見模組說明）。"""
+        if (not name.startswith("mcp__") or name in job.allowed_tools or self._mcp_utility(name)
+                or name in job.noted_tools):
+            return
+        job.noted_tools.add(name)
+        logger.warning("Claude 轉送：照授權表會擋下的工具 %s（%s，交辦研究與夜間目前只記、不擋）job=%s",
+                       name, job.charge.feature, job_id)
+
     def _limit_chat_tools(self, body: dict[str, Any], job: RelayJob, job_id: str) -> Optional[web.Response]:
-        """對話工作的工具：有名單（`chat_tools`）外的就整個拒絕、通知群主（profile 設錯時，記憶、技能這類工具會把一位
-        發問者的資料帶進另一位的工作）；名單內但這則訊息關掉的（`job.allowed_tools` 沒有的）、Hermes 自動加的通用工具
-        （`_mcp_utility`）轉送前拿掉。"""
+        """對話工作的工具：工具表以外的就整個拒絕、通知群主（profile 設錯時，記憶、技能這類工具會把一位發問者的資料帶進
+        另一位的工作）；工具表上有、這件不放行的（授權表沒給、這則訊息關掉的，`job.allowed_tools` 沒有的）、Hermes 自動加的
+        通用工具（`_mcp_utility`）轉送前拿掉。"""
         tools = body.get("tools") if isinstance(body.get("tools"), list) else []
         names = [str(tool.get("name") or "") for tool in tools if isinstance(tool, dict)]
-        extra = [name for name in names if name not in self.settings.chat_tools and not self._mcp_utility(name)]
+        known = tool_access.all_wire_names()
+        extra = [name for name in names if name not in known and not self._mcp_utility(name)]
         if extra:
-            logger.warning("Claude 轉送：對話工作帶了名單外的工具 %s，拒絕 job=%s", extra, job_id)
+            logger.warning("Claude 轉送：對話工作帶了工具表以外的工具 %s，拒絕 job=%s", extra, job_id)
             owner_alerts.emit("claude_relay", "chat_tools",
-                              f"對話工作帶了名單外的工具（{'、'.join(extra[:5])}），已拒絕；看 Hermes 對話 profile 的工具設定")
+                              f"對話工作帶了不該有的工具（{'、'.join(extra[:5])}），已拒絕；看 Hermes 對話 profile 的工具設定")
             return _failed(job, "claude_unavailable", "chat_tools",
                            _anthropic_error(403, "permission_error", "對話工作只放行指定的工具", retry=False))
         off = [name for name in names if name not in job.allowed_tools]
@@ -962,13 +986,15 @@ class ClaudeRelay:
             else:
                 body.pop("tools", None)
                 body.pop("tool_choice", None)
-            logger.info("Claude 轉送：拿掉這則不給的工具（關掉的功能、Hermes 自動加的通用工具）%s job=%s", "、".join(off), job_id)
+            logger.info("Claude 轉送：拿掉這則不給的工具（授權表沒給、關掉的功能、Hermes 自動加的通用工具）%s job=%s",
+                        "、".join(off), job_id)
         return None
 
-    def _ticket_recorder(self, job: RelayJob) -> Optional[Callable[[str, Any], None]]:
+    def _ticket_recorder(self, job: RelayJob, job_id: str) -> Optional[Callable[[str, Any], None]]:
         """回應裡叫工具的區塊記成一筆，之後照它認是哪件工作叫的：每件工作都記 search-mcp 的網路搜尋（SearXNG 壞掉時
         它打網搜轉送，要記在那件的帳上）；有 bot 工具的（對話）再記叫 bot 工具的（`mcp__<bot 的條目>__<這件的工具>`，
-        工具端點收到呼叫時認領）。讀回應時先記、再把那一塊轉給 Hermes，所以 Hermes 叫工具的時候這筆一定已經在了。"""
+        工具端點收到呼叫時認領）。讀回應時先記、再把那一塊轉給 Hermes，所以 Hermes 叫工具的時候這筆一定已經在了。
+        交辦研究、夜間叫了授權表不放行的工具也在這裡記 log（`_note_unlisted`）。"""
         def record(name: str, arguments: Any, use_id: str) -> None:
             if name == _TOOL_CALL_WRAPPER:
                 for inner, inner_args in _wrapped_calls(arguments):
@@ -977,7 +1003,9 @@ class ClaudeRelay:
             parts = name.split("__")
             if len(parts) != 3 or parts[0] != "mcp":
                 return
-            if parts[1] == self.settings.search_mcp_server and job.allowed_tools is not None:
+            if job.allowed_tools is not None and job.tool_check == "record":
+                self._note_unlisted(job, name, job_id)
+            if parts[1] == self.settings.search_mcp_server and job.allowed_tools is not None and job.tool_check == "enforce":
                 _note_lookup(job, parts[2], arguments)
             if parts[1] == self.settings.search_mcp_server and parts[2] == INTERNET_SEARCH_TOOL:
                 key = internet_search_key(arguments)
@@ -1047,7 +1075,7 @@ class ClaudeRelay:
         `job_outcome`：這次的結果（沒送成的原因、被擋下）記不記在那件工作上；Claude 網搜備援不記，它失敗不代表那件工作
         打不到 Claude。"""
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
-        meter = meter or _Meter(job.model, self._ticket_recorder(job))
+        meter = meter or _Meter(job.model, self._ticket_recorder(job, job_id))
         outcome = "keep"   # keep＝沒收到用量（照輸入估計結算）、release＝撤銷（上游沒收）、settle＝照用量結算
         url = self.settings.relay_upstream.rstrip("/") + "/v1/messages"
         try:

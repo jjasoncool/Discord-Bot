@@ -1,0 +1,448 @@
+"""工具類別與授權（`sys_settings.tool_access`）：模型叫得到的工具各屬哪一類、各功能給各種對象哪幾個。
+
+守的底線：
+  - 工具表：search-mcp 的工具、bot 工具端點的工具、本地工具輪的工具都登記了（漏登記就紅）；類別只有三種；Hermes 那邊的
+    條目名稱跟 bot 的設定一樣
+  - 授權表：正式那份讀得進來；寫壞了（不是 JSON、功能／對象／類別／工具名打錯、少了 categories、多了欄位）整份不收、
+    沿用上一次的好內容、同一份壞檔只記一次 warning；bot 啟動後還沒讀成功過、或檔案不見，一律不給工具；`_` 開頭的是說明
+  - 每個功能 × 對象拿到的工具跟收斂前一樣
+  - 對象：群主照群主那列、沒有就照乾爹、再沒有就照所有人；夜間（system）不往下找；/askai 怎麼判斷群主與乾爹；
+    交辦研究下單的是群主時照群主那列
+  - 開關關掉拿不到、授權表沒給的開關開著也拿不到（/askai、高階交給 Hermes、乾爹串、插話）；關鍵字模式的網搜也照授權表
+  - 情報客戶端只給 bot 自己也叫同名、而且授權表有給的（網路搜尋、讀網頁不給本地模型）
+  - Hermes 對話 profile 設定的 include 聯集＝授權表給乾爹串、/askai 高階（任何對象）的聯集。discord-bot 容器沒掛
+    `config/hermes`，找不到檔案時略過：設 `HERMES_CHAT_CONFIG` 指到那個檔，或在看得到 repo 根目錄的地方跑
+  - 轉送端點照表放行與拒絕、只記不擋在 `test_llm_proxy`（`RelayChatToolTests`、`RelayRecordToolTests`）；交辦研究、夜間
+    登記的放行名單在 `test_sponsor`、`test_ambient_knowledge`
+
+執行：
+    cd src && python -m unittest test.test_tool_access -v
+"""
+
+import asyncio
+import contextlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(HERE)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import yaml  # noqa: E402
+
+from commands import llm_commands as lc  # noqa: E402
+from llm import mcp_server  # noqa: E402
+from llm.ambient import ambient_search  # noqa: E402
+from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ONE_CHANNEL_TOOL  # noqa: E402
+from llm.retrievers.images.tools import HERMES_READ_TOOL, READ_TOOL, VIEW_TOOL  # noqa: E402
+from llm.retrievers.intel import FETCH_TOOL, prepare_intel_session  # noqa: E402
+from llm.retrievers.web.tools import WEB_SEARCH_TOOL  # noqa: E402
+from llm.sponsor import research  # noqa: E402
+from sys_settings import tool_access  # noqa: E402
+from sys_settings.hermes_settings import HermesSettings  # noqa: E402
+from sys_settings.paths import APP_ROOT  # noqa: E402
+from test.test_ambient_search import NAMES, NOON, FakeIntel, FakeWeb  # noqa: E402
+from test.test_askai_flow import _Harness, _interaction  # noqa: E402
+
+TOOLS = tool_access.TOOLS
+#: 收斂前各功能實際拿到的工具（只列各功能真的會用到的對象）：插話不分人、/askai 誰都一樣、高階與乾爹串只有乾爹（群主也算）
+#: 進得去、交辦研究與夜間是 Hermes 預設 profile 上的 search-mcp 四個工具
+_LOCAL_ASKAI = {"search", "fetch", "chat_search", "read_images", "internet_search"}
+_DEFAULT_PROFILE = {"search", "fetch", "internet_search", "read_webpage"}
+BEFORE = {
+    ("ambient", "everyone"): {"search", "internet_search", "chat_search"},
+    **{("askai", who): _LOCAL_ASKAI for who in ("owner", "sponsor", "everyone")},
+    **{(feature, who): _LOCAL_ASKAI for feature in ("askai_premium", "sponsor_chat") for who in ("owner", "sponsor")},
+    **{("research", who): _DEFAULT_PROFILE for who in ("owner", "sponsor")},
+    ("nightly", "system"): _DEFAULT_PROFILE,
+}
+#: 收斂前轉送端點放行對話工作的名單（`HermesSettings.chat_tools`）
+BEFORE_CHAT_WIRE = {"mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
+                    "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"}
+#: Hermes 對話 profile 的功能（`HermesSettings.chat_profile` 上跑的）
+CHAT_PROFILE_FEATURES = ("askai_premium", "sponsor_chat")
+
+
+class _TableFile:
+    """把授權表換成暫存檔：每個測試一個新路徑（熱讀照路徑快取），寫入時把修改時間往後推，熱讀一定看得到改了。"""
+
+    def __init__(self, test: unittest.TestCase):
+        folder = tempfile.TemporaryDirectory()
+        test.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "tool_access.json"
+        self._mtime = 1_700_000_000 * 10**9
+        for patch in (mock.patch.object(tool_access, "TOOL_ACCESS_PATH", self.path),
+                      mock.patch.object(tool_access, "_reported_mtime", None),
+                      mock.patch.object(tool_access, "_missing_warned", False)):
+            patch.start()
+            test.addCleanup(patch.stop)
+
+    def write(self, data) -> None:
+        self.path.write_text(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self._mtime += 10**9
+        os.utime(self.path, ns=(self._mtime, self._mtime))
+
+
+def _row(*categories, exclude=()):
+    return {"categories": list(categories), "except": list(exclude)}
+
+
+class ToolTableTests(unittest.IsolatedAsyncioTestCase):
+    def test_every_tool_has_one_of_the_three_categories_and_a_label(self):
+        self.assertEqual(("local", "network", "paid_model"), tool_access.CATEGORIES)
+        for name, tool in TOOLS.items():
+            with self.subTest(tool=name):
+                self.assertEqual(name, tool.name)
+                self.assertIn(tool.category, tool_access.CATEGORIES)
+                self.assertTrue(tool.label.strip())
+        self.assertEqual({"search", "fetch", "chat_search", "read_images"},
+                         {n for n, t in TOOLS.items() if t.category == "local"})
+        self.assertEqual({"internet_search", "read_webpage"}, {n for n, t in TOOLS.items() if t.category == "network"})
+
+    async def test_every_search_mcp_tool_is_registered_under_its_entry(self):
+        listed = {tool.name for tool in await mcp_server.server.list_tools()}
+        search_mcp = HermesSettings().search_mcp_server
+        self.assertEqual(listed, {name for name, tool in TOOLS.items() if tool.server == search_mcp},
+                         "search-mcp 加了工具就要在工具表登記類別")
+
+    def test_the_bot_tool_endpoint_tools_are_registered_under_the_bot_entries(self):
+        settings = HermesSettings()
+        for declaration in (CHAT_SEARCH_TOOL, HERMES_READ_TOOL):     # discord_bot 交給 HermesTools 的那兩個
+            tool = TOOLS[declaration["function"]["name"]]
+            self.assertIn(tool.server, settings.tools_mcp_servers)
+        self.assertEqual({settings.search_mcp_server, *settings.tools_mcp_servers}, {t.server for t in TOOLS.values()})
+
+    def test_every_tool_of_the_bots_own_tool_loop_is_registered(self):
+        local = tool_access.local_names(TOOLS)
+        for name in (WEB_SEARCH_TOOL["function"]["name"], CHAT_SEARCH_TOOL["function"]["name"],
+                     ONE_CHANNEL_TOOL["function"]["name"], READ_TOOL, VIEW_TOOL, FETCH_TOOL, "search"):
+            self.assertIn(name, local)
+
+    def test_wire_names(self):
+        self.assertEqual("mcp__intel__read_webpage", tool_access.wire_name("read_webpage"))
+        self.assertEqual("mcp__bot_images__read_images", tool_access.wire_name("read_images"))
+        self.assertIsNone(tool_access.wire_name("memory"))
+        self.assertEqual(frozenset({"mcp__intel__search"}), tool_access.wire_names(["search", "memory"]))
+        self.assertEqual(len(TOOLS), len(tool_access.all_wire_names()))
+
+
+class TableFileTests(unittest.TestCase):
+    """授權表的格式與熱讀。"""
+
+    def setUp(self):
+        self.table = _TableFile(self)
+
+    def test_the_real_file_loads_with_every_feature(self):
+        real = tool_access._parse((APP_ROOT / "settings" / "tool_access.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(tool_access.FEATURES), set(real))
+
+    def test_a_change_takes_effect_on_the_next_read(self):
+        self.table.write({"askai": {"everyone": _row("local")}})
+        self.assertEqual({"search", "fetch", "chat_search", "read_images"}, tool_access.allowed_tools("askai", "everyone"))
+        self.table.write({"askai": {"everyone": _row("local", "network", exclude=["read_images"])}})
+        self.assertEqual({"search", "fetch", "chat_search", "internet_search", "read_webpage"},
+                         tool_access.allowed_tools("askai", "everyone"))
+
+    def test_a_broken_file_keeps_the_last_good_one_and_warns_once(self):
+        self.table.write({"askai": {"everyone": _row("local")}})
+        good = tool_access.allowed_tools("askai", "everyone")
+        self.table.write('{"askai": ')
+        with self.assertLogs(tool_access.logger, "WARNING") as logs:
+            self.assertEqual(good, tool_access.allowed_tools("askai", "everyone"))
+            self.assertEqual(good, tool_access.allowed_tools("askai", "everyone"))
+        self.assertEqual(1, len(logs.output), "同一份壞檔只記一次")
+        self.assertIn("沿用上一次", logs.output[0])
+
+    def test_any_mistake_rejects_the_whole_file(self):
+        good = {"askai": {"everyone": _row("local")}, "ambient": {"everyone": _row("network")}}
+        mistakes = {
+            "不認得的功能": {**good, "askai2": {"everyone": _row("local")}},
+            "不認得的對象": {**good, "askai": {"everybody": _row("local")}},
+            "不認得的類別": {**good, "askai": {"everyone": _row("local", "cloud")}},
+            "不認得的工具": {**good, "askai": {"everyone": _row("local", exclude=["read_image"])}},
+            "少了 categories": {**good, "askai": {"everyone": {"except": []}}},
+            "多了欄位": {**good, "askai": {"everyone": {**_row("local"), "only": ["search"]}}},
+            "類別不是清單": {**good, "askai": {"everyone": {"categories": "local"}}},
+            "列不是物件": {**good, "askai": ["local"]},
+            "最外層不是物件": [good],
+        }
+        for label, data in mistakes.items():
+            with self.subTest(label):
+                with self.assertRaises(ValueError):
+                    tool_access._parse(json.dumps(data, ensure_ascii=False))
+        self.table.write(good)
+        self.assertEqual({"internet_search", "read_webpage"}, tool_access.allowed_tools("ambient", "everyone"))
+        self.table.write(mistakes["不認得的工具"])
+        with self.assertLogs(tool_access.logger, "WARNING"):
+            self.assertEqual({"internet_search", "read_webpage"}, tool_access.allowed_tools("ambient", "everyone"),
+                             "壞的是 askai 那列，ambient 也照上一次：整份不收")
+
+    def test_notes_are_ignored_at_every_level(self):
+        self.table.write({"_說明": "x", "askai": {"_說明": "y", "everyone": {**_row("network"), "_說明": "z"}}})
+        self.assertEqual({"internet_search", "read_webpage"}, tool_access.allowed_tools("askai", "everyone"))
+
+    def test_never_read_or_missing_gives_no_tools(self):
+        with self.assertLogs(tool_access.logger, "WARNING") as logs:
+            self.assertEqual(frozenset(), tool_access.allowed_tools("askai", "everyone"))
+            self.assertEqual(frozenset(), tool_access.allowed_tools("askai", "everyone"))
+        self.assertEqual(1, len(logs.output), "檔案不見只記一次")
+        self.table.write("不是 JSON")
+        with self.assertLogs(tool_access.logger, "WARNING"):
+            self.assertEqual(frozenset(), tool_access.allowed_tools("askai", "everyone"), "啟動後還沒讀成功過：一律不給")
+
+    def test_unknown_feature_or_audience_is_a_programming_error(self):
+        with self.assertRaises(ValueError):
+            tool_access.allowed_tools("askai_pro", "everyone")
+        with self.assertRaises(ValueError):
+            tool_access.allowed_tools("askai", "admin")
+
+
+class CurrentBehaviorTests(unittest.TestCase):
+    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣。"""
+
+    def test_each_feature_and_audience_gets_what_it_got_before(self):
+        for (feature, who), before in BEFORE.items():
+            with self.subTest(feature=feature, audience=who):
+                self.assertEqual(before, set(tool_access.allowed_tools(feature, who)))
+
+    def test_features_only_sponsors_reach_give_everyone_else_nothing(self):
+        for feature in ("askai_premium", "sponsor_chat", "research"):
+            self.assertEqual(frozenset(), tool_access.allowed_tools(feature, "everyone"))
+        for who in ("owner", "sponsor", "everyone"):
+            self.assertEqual(frozenset(), tool_access.allowed_tools("nightly", who), "夜間只有 system 那列")
+
+    def test_the_chat_profile_gets_the_old_relay_list(self):
+        union = set()
+        for feature in CHAT_PROFILE_FEATURES:
+            for who in tool_access.AUDIENCES:
+                union |= tool_access.wire_names(tool_access.allowed_tools(feature, who))
+        self.assertEqual(BEFORE_CHAT_WIRE, union)
+
+
+class AudienceTests(unittest.TestCase):
+    def setUp(self):
+        self.table = _TableFile(self)
+        self.table.write({
+            "askai": {"everyone": _row("local"), "owner": _row("local", "network")},
+            "research": {"sponsor": _row("local"), "owner": _row("local", "network", exclude=["read_webpage"])},
+            "nightly": {"everyone": _row("local")},
+        })
+
+    def test_owner_then_sponsor_then_everyone_and_system_does_not_fall_back(self):
+        self.assertEqual(("owner", "sponsor", "everyone"),
+                         (tool_access.audience(owner=True, sponsor=True), tool_access.audience(owner=False, sponsor=True),
+                          tool_access.audience(owner=False, sponsor=False)))
+        local = {"search", "fetch", "chat_search", "read_images"}
+        self.assertEqual(local | {"internet_search", "read_webpage"}, tool_access.allowed_tools("askai", "owner"))
+        self.assertEqual(local, tool_access.allowed_tools("askai", "sponsor"), "沒寫乾爹那列照所有人")
+        self.assertEqual(local, tool_access.allowed_tools("askai", "everyone"))
+        self.assertEqual(local, tool_access.allowed_tools("research", "sponsor"))
+        self.assertEqual(frozenset(), tool_access.allowed_tools("research", "everyone"))
+        self.assertEqual(frozenset(), tool_access.allowed_tools("nightly", "system"), "夜間不往所有人那列找")
+
+    def test_askai_tells_the_owner_sponsors_and_everyone_apart(self):
+        owner = SimpleNamespace(id=42, boosting=True)
+        sponsor = SimpleNamespace(id=7, boosting=True)
+        member = SimpleNamespace(id=8, boosting=False)
+        with mock.patch.dict(os.environ, {"OWNER_ID": "42"}), \
+                mock.patch.object(lc, "is_sponsor", lambda user: user.boosting):
+            self.assertEqual(["owner", "sponsor", "everyone"], [lc._tool_audience(u) for u in (owner, sponsor, member)])
+        with mock.patch.dict(os.environ, {"OWNER_ID": "0"}), mock.patch.object(lc, "is_sponsor", lambda user: False):
+            self.assertEqual("everyone", lc._tool_audience(SimpleNamespace(id=0)), "沒設群主時誰都不是群主")
+
+    def test_research_ordered_by_the_owner_uses_the_owner_row(self):
+        with mock.patch.dict(os.environ, {"OWNER_ID": "42"}):
+            self.assertEqual({"mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
+                              "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"}, research.research_tools("42"))
+            self.assertEqual(tool_access.wire_names({"search", "fetch", "chat_search", "read_images"}),
+                             research.research_tools("7"))
+
+
+class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
+    """/askai、高階、乾爹串：拿到的＝授權表給的 ∩ 開關開著的。"""
+
+    def harness(self, *, on: bool):
+        h = _Harness(web_mode="tool" if on else "off", intel_mode="on" if on else "off", chat_mode="on" if on else "off",
+                     image_mode="on" if on else "off")
+        stack = contextlib.ExitStack()
+        for patch in h.patches():
+            stack.enter_context(patch)
+        self.addCleanup(stack.close)
+
+        async def available_ocr():
+            return None
+        h.cog._document_images = SimpleNamespace(reader=SimpleNamespace(available_ocr=available_ocr))
+        return h
+
+    async def tools(self, h, *, model="主模型", **kwargs):
+        interaction = _interaction()
+        return await h.cog.askai_tools(guild=interaction.guild, user=interaction.user, model=model, trace_id="t1", **kwargs)
+
+    @staticmethod
+    def offered(tools):
+        return {"intel": tools.intel_mode == "on", "web": tools.web is not None, "chat": tools.chat is not None,
+                "image": tools.image_session is not None}
+
+    async def test_with_everything_switched_on_each_feature_gets_its_row(self):
+        h = self.harness(on=True)
+        local = await self.tools(h)
+        self.assertEqual(tool_access.allowed_tools("askai", "sponsor"), local.allowed)
+        self.assertEqual(dict(intel=True, web=True, chat=True, image=True), self.offered(local))
+        premium = await self.tools(h, model="claude-opus-5-5")
+        self.assertEqual(tool_access.allowed_tools("askai_premium", "sponsor"), premium.allowed)
+        self.assertEqual(tool_access.wire_names(premium.allowed), lc.hermes_tool_plan(premium).allowed,
+                         "高階交給 Hermes 的就是授權表給的")
+        thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat")
+        self.assertEqual(tool_access.allowed_tools("sponsor_chat", "sponsor"), thread.allowed)
+
+    async def test_switched_off_tools_are_not_given_even_when_the_table_gives_them(self):
+        h = self.harness(on=False)
+        for model in ("主模型", "claude-opus-5-5"):
+            with self.subTest(model=model):
+                tools = await self.tools(h, model=model)
+                self.assertEqual(dict(intel=False, web=False, chat=False, image=False), self.offered(tools))
+                plan = lc.hermes_tool_plan(tools)
+                self.assertEqual((frozenset(), ""), (plan.allowed, plan.rules))
+
+    async def test_tools_the_table_does_not_give_are_not_given_even_when_switched_on(self):
+        table = _TableFile(self)
+        table.write({"askai": {"everyone": _row("local", exclude=["chat_search", "read_images"])},
+                     "askai_premium": {"sponsor": _row("local", "network", exclude=["read_webpage", "fetch"])},
+                     "sponsor_chat": {"sponsor": _row("network")}})
+        h = self.harness(on=True)
+        h.audience = "everyone"
+        local = await self.tools(h)
+        self.assertEqual(dict(intel=True, web=False, chat=False, image=False), self.offered(local))
+        h.audience = "sponsor"
+        plan = lc.hermes_tool_plan(await self.tools(h, model="claude-opus-5-5"))
+        self.assertEqual({"mcp__intel__search", "mcp__intel__internet_search", "mcp__bot_chat__chat_search",
+                          "mcp__bot_images__read_images"}, set(plan.allowed))
+        self.assertNotIn("【讀網頁】", plan.rules)
+        self.assertNotIn("fetch＝", plan.rules)
+        thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat")
+        self.assertEqual(dict(intel=False, web=True, chat=False, image=False), self.offered(thread))
+        self.assertEqual({"mcp__intel__internet_search"}, set(lc.hermes_tool_plan(thread).allowed))
+
+    async def test_the_tool_loop_passes_the_table_to_the_intel_client(self):
+        h = self.harness(on=True)
+        tools = await self.tools(h)
+        await h.cog.tool_reply(tools, question="q", claude=None, cancel_event=None, trace_id="t1", prompt="q", model="主模型")
+        self.assertEqual([tools.allowed], [call["allowed"] for call in h.intel_calls])
+
+    async def test_keyword_mode_web_search_follows_the_table(self):
+        """關鍵字模式先查好塞進提示詞也是送查詢字出網：授權表沒給網路搜尋就當關著。"""
+        async def searched(*args):
+            return None
+
+        with mock.patch.object(lc.switches, "current", lambda: SimpleNamespace(askai_web_search_mode="keyword")), \
+                mock.patch.object(lc, "should_search", lambda q: SimpleNamespace(triggered=True, cleaned_query="q")), \
+                mock.patch.object(lc, "_keyword_web_search", searched):
+            denied = lc._start_web_search("台北天氣", allowed=False)
+            granted = lc._start_web_search("台北天氣", allowed=True)
+            await asyncio.gather(*(task for task in (denied[3], granted[3]) if task is not None))
+        self.assertEqual(("off", False, None), (denied[0], denied[2], denied[3]))
+        self.assertEqual(("keyword", True), (granted[0], granted[2]), "授權表有給就照開關")
+
+
+class AmbientTests(unittest.IsolatedAsyncioTestCase):
+    """插話：宣告哪幾個照授權表的 ambient 那列，開關照舊。"""
+
+    def setUp(self):
+        ambient_search._QUOTA.reset()
+        self.addCleanup(ambient_search._QUOTA.reset)
+        self.intel_allowed = []
+
+        async def intel(**kwargs):
+            self.intel_allowed.append(kwargs.get("allowed"))
+            return FakeIntel()
+
+        for patch in (mock.patch.object(ambient_search, "mode", return_value="on"),
+                      mock.patch.object(ambient_search, "prepare_intel_session", intel),
+                      mock.patch.object(ambient_search, "WebSearchTools", lambda **kw: FakeWeb()),
+                      mock.patch.object(ambient_search.switches, "current",
+                                        lambda: SimpleNamespace(ambient_chat_search_mode="on"))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def prepare(self):
+        return await ambient_search.prepare("何意味", now=lambda: NOON, names=NAMES, chat=lambda: None)
+
+    @staticmethod
+    def names(tools):
+        return [t["function"]["name"] for t in tools.tools]
+
+    async def test_the_real_table_gives_search_web_search_and_chat_search(self):
+        tools = await self.prepare()
+        self.assertEqual(["search", "web_search", "chat_search"], self.names(tools))
+        self.assertEqual([tool_access.allowed_tools("ambient", "everyone")], self.intel_allowed)
+
+    async def test_the_switch_still_turns_it_off(self):
+        with mock.patch.object(ambient_search, "mode", return_value="off"):
+            self.assertIsNone(await self.prepare())
+
+    async def test_what_the_table_does_not_give_is_not_declared(self):
+        table = _TableFile(self)
+        table.write({"ambient": {"everyone": _row("local", "network", exclude=["internet_search", "chat_search"])}})
+        tools = await self.prepare()
+        self.assertEqual(["search", "fetch"], self.names(tools), "這裡給了讀全文就宣告讀全文")
+        table.write({"ambient": {"everyone": _row("network", exclude=["internet_search"])}})
+        self.assertIsNone(await self.prepare(), "一個能用的都沒有：照原本的方式生成")
+        self.assertEqual(1, len(self.intel_allowed), "沒給情報的工具就不連 search-mcp")
+
+    def test_the_tool_set_itself_only_declares_what_it_is_given(self):
+        """交進來的工具比授權表多（例：別處建好的）也只宣告授權表給的。"""
+        tools = ambient_search.AmbientSearchTools(mode="on", intel=FakeIntel(), web=FakeWeb(), names=NAMES,
+                                                  now=lambda: NOON, chat=lambda: None, tools=frozenset({"fetch"}))
+        self.assertEqual(["fetch"], self.names(tools))
+        tools = ambient_search.AmbientSearchTools(mode="on", intel=None, web=FakeWeb(), names=NAMES, now=lambda: NOON,
+                                                  chat=lambda: None, tools=frozenset({"internet_search", "chat_search"}))
+        self.assertEqual(["web_search", "chat_search"], self.names(tools))
+
+
+class IntelClientTests(unittest.IsolatedAsyncioTestCase):
+    """情報客戶端只給 bot 自己的工具輪也叫同名、而且授權表有給的。"""
+
+    async def offered(self, allowed):
+        session = await prepare_intel_session(question="q", server=mcp_server.server, allowed=allowed)
+        return {tool["function"]["name"] for tool in session.tools}
+
+    async def test_only_same_named_and_granted_tools(self):
+        self.assertEqual({"search", "fetch"}, await self.offered(None))
+        self.assertEqual({"search"}, await self.offered(tool_access.allowed_tools("ambient", "everyone")))
+        self.assertEqual({"search", "fetch"}, await self.offered(tool_access.allowed_tools("research", "sponsor")),
+                         "網路搜尋、讀網頁本地模型不用 search-mcp 的")
+        self.assertEqual(set(), await self.offered(frozenset()))
+
+
+def _chat_config_path():
+    """Hermes 對話 profile 的設定檔：`HERMES_CHAT_CONFIG` 指定的，或 repo 根目錄的 config/hermes/chat/config.yaml。"""
+    candidates = [os.environ.get("HERMES_CHAT_CONFIG"), str(Path(SRC_DIR).parent / "config" / "hermes" / "chat" / "config.yaml")]
+    return next((Path(c) for c in candidates if c and Path(c).is_file()), None)
+
+
+class HermesChatConfigTests(unittest.TestCase):
+    """Hermes 對話 profile 看得到的工具＝授權表給乾爹串、/askai 高階的：多了轉送端點會拿掉（白佔提示詞），少了乾爹用不到。"""
+
+    def test_the_include_lists_match_the_table(self):
+        path = _chat_config_path()
+        if path is None:
+            self.skipTest("看不到 config/hermes/chat/config.yaml（discord-bot 容器沒掛）；設 HERMES_CHAT_CONFIG 指到它再跑")
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        included = {f"mcp__{server}__{tool}" for server, entry in (config.get("mcp_servers") or {}).items()
+                    for tool in ((entry or {}).get("tools") or {}).get("include") or []}
+        granted = set()
+        for feature in CHAT_PROFILE_FEATURES:
+            for who in tool_access.AUDIENCES:
+                granted |= tool_access.wire_names(tool_access.allowed_tools(feature, who))
+        self.assertEqual(granted, included)
+
+
+if __name__ == "__main__":
+    unittest.main()

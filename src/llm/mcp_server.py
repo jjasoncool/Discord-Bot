@@ -19,8 +19,8 @@
 規則：
 - **stdio 模式下 stdout 是協定通道**：不能 print，log 一律寫 `mcp_server.log`（見 `main`）。
 - bot 不直接 import `services.search`：索引只掛在 search-mcp 容器、也只該有一個行程在寫。
-- 網路搜尋與讀網頁只給 Hermes（`HERMES_ONLY_TOOLS`）：/askai 與插話讀工具清單時濾掉（它們有自己的網路搜尋與輪數、額度）；
-  Hermes 的對話工作只放行 `HermesSettings.chat_tools`，讀網頁不在裡面，交辦研究與夜間工作才有。
+- 網路搜尋與讀網頁只給 Hermes：/askai 與插話讀工具清單時只留 bot 自己的工具輪也叫同一個名字的（它們有自己的網路搜尋
+  與輪數、額度，本地模型也不讀網頁）；哪個功能能用哪幾個照授權表（`sys_settings.tool_access`），轉送端點把關。
 - 網路搜尋的查詢字、讀網頁的網址送出前檢查群友名字：名字片段讀 bot 匯出的那份（`exported_name_parts`），還沒匯出時也當成
   有問題。查詢字照 `query_names_member`、記下或擋照 `AskAIWebSettings.name_check`（和 /askai 同一套）；網址照
   `url_names_member`（網址裡的長數字是文章編號與日期，不當識別碼）、記下或擋照 `SearchSettings.webpage_name_check`。

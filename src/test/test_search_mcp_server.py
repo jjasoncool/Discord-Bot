@@ -2,7 +2,7 @@
 
 守的底線：
   - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有給 Hermes 的網路搜尋
-    （`internet_search`）與讀網頁（`read_webpage`），/askai 與插話讀清單時濾掉（`HERMES_ONLY_TOOLS`）
+    （`internet_search`）與讀網頁（`read_webpage`），/askai 與插話讀清單時濾掉（工具表上 bot 自己的工具輪沒有同名的）
   - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
     （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶跟夜間查證網頁佐證同一份的瀏覽器標頭（`browser_headers`）；只讀網頁與純文字；回標題、
     轉址後的網址、內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的群友名字
@@ -48,8 +48,9 @@ from services.search import SOURCES  # noqa: E402
 from services.search.text import html_to_text, normalize, page_text  # noqa: E402
 from llm.retrievers.web import WebResult, WebRetrievalOutcome  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
+from sys_settings import tool_access  # noqa: E402
 from sys_settings.search_settings import (  # noqa: E402
-    HERMES_ONLY_TOOLS, INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, SearchSettings,
+    INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, SearchSettings,
 )
 from utils.safe_fetch import Fetched  # noqa: E402
 from test import timing_sensitive  # noqa: E402
@@ -88,7 +89,8 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
     async def test_exposes_search_fetch_and_the_hermes_tools(self):
         tools = await mcp_server.server.list_tools()
         self.assertEqual({t.name for t in tools}, {"search", "fetch", INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL})
-        self.assertEqual(set(HERMES_ONLY_TOOLS), {INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL})
+        hermes_only = {t.name for t in tools if t.name not in tool_access.local_names([t.name])}
+        self.assertEqual(hermes_only, {INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL}, "bot 自己的工具輪沒有同名的，只給 Hermes")
 
     async def _internet(self, query, *, parts, name_check="record", kind="general"):
         searched = []

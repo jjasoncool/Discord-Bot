@@ -10,7 +10,7 @@ model:
 
 fallback_providers: []           # 不換本地模型接手（會超出 context、佔顯示卡）
 
-# 只留下面的 MCP 工具：轉送端點只放行 bot 的 chat_tools 名單
+# 只留下面的 MCP 工具：轉送端點照 bot 的授權表（src/settings/tool_access.json）放行
 platform_toolsets:
   api_server: []
 

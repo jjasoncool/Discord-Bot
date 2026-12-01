@@ -41,6 +41,7 @@ if SRC_DIR not in sys.path:
 
 from sys_settings.pgvector_settings import HYBRID_RETRIEVAL_SETTINGS as H  # noqa: E402
 from settings import channel_registry as _channel_registry  # noqa: E402
+from sys_settings import tool_access as _tool_access  # noqa: E402
 
 
 class Rule:
@@ -424,6 +425,35 @@ def _find_unrestricted_image_decoding_in_tree(tree: ast.AST) -> list[int]:
                 and id(node) not in restricted:
             hits.append(node.lineno)
     return sorted(hits)
+
+
+#: Hermes 那邊的工具名（`mcp__<條目>__<工具>`）
+_WIRE_TOOL_NAME = re.compile(r"^mcp__\w+?__\w+$")
+
+
+def _tool_name_constants() -> frozenset[str]:
+    """工具表上的名字，加 bot 自己的工具輪裡的名字（web_search、view_original_images…）。"""
+    return frozenset(_tool_access.TOOLS) | frozenset(
+        local for tool in _tool_access.TOOLS.values() for local in tool.local)
+
+
+def _find_tool_name_lists(path: Path) -> list[int]:
+    """自己列一份工具名單：tuple、list、set 裡直接寫兩個以上的工具名，或任何一個 Hermes 那邊的工具名。誰能用哪些工具
+    只寫在授權表（`sys_settings.tool_access`），各處各列一份就會跟它對不上（收斂前散在七處）。字串常數在 regex 前會被
+    遮掉，所以走 AST；set()、frozenset() 包著的也是裡面那個字面值。"""
+    return _find_tool_name_lists_in_tree(_parse(path))
+
+
+def _find_tool_name_lists_in_tree(tree: ast.AST) -> list[int]:
+    names = _tool_name_constants()
+    hits = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            continue
+        consts = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if sum(c in names for c in consts) >= 2 or any(_WIRE_TOOL_NAME.match(c) for c in consts):
+            hits.append(node.lineno)
+    return hits
 
 
 def _find_tool_call_text_checks(path: Path) -> list[int]:
@@ -1206,6 +1236,13 @@ RULES = [
         pattern=r"^\s*(import\s+anthropic\b|from\s+anthropic\b)",
         canonical="llm.client.anthropic_client（ClaudeClient；轉換、錯誤分類、金鑰都在那裡，別處不要自己叫套件）",
         allowed={"llm/client/anthropic_client.py"},
+    ),
+    Rule(
+        name="工具名單（誰能用哪些工具；各處各列一份就會跟授權表對不上）",
+        finder=_find_tool_name_lists,
+        canonical="sys_settings.tool_access（工具表 TOOLS、授權表 settings/tool_access.json 用 allowed_tools 讀；"
+                  "Hermes 那邊的名字用 wire_name／wire_names）",
+        allowed={"sys_settings/tool_access.py"},
     ),
     Rule(
         name="回答裡有沒有工具呼叫漏成的文字",
@@ -2120,6 +2157,33 @@ class DirectModelLoadFinderTests(unittest.TestCase):
             "model.load(path)\n"
             "svc.release_model('m')\n"
         )
+        self.assertEqual(self._scan(src), [])
+
+
+class ToolNameListFinderTests(unittest.TestCase):
+    """「工具名單只在授權表」的偵測器：兩個以上的工具名、任何一個 Hermes 那邊的工具名列在一起都抓；只有一個工具名、
+    拿常數組的、不是工具名的不抓。"""
+
+    def _scan(self, src):
+        return _find_tool_name_lists_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_hand_written_tool_lists(self):
+        src = """
+            ONLY = ("internet_search", "read_webpage")
+            CHAT = ("mcp__intel__search",)
+            if name in {"search", "fetch"}:
+                pass
+            ok = frozenset(["chat_search", "web_search"])
+        """
+        self.assertEqual(self._scan(src), [2, 3, 4, 6])
+
+    def test_single_names_constants_and_other_words_pass(self):
+        src = """
+            KIND_ORDER = ("discord_perm", "scraper", "web_search", "gpu_lock")
+            pair = (WEB_TOOL, INTEL_SEARCH)
+            timeouts = {"chat_search": 90.0, "read_images": 300.0}
+            servers = ("bot_chat", "bot_images")
+        """
         self.assertEqual(self._scan(src), [])
 
 

@@ -807,10 +807,20 @@ class RelayLookupTests(RelayToolTicketTests):
 
 
 class RelayChatToolTests(RelayTestBase):
-    """對話工作只放行名單上的工具；名單上但這則關掉的拿掉；交辦研究不檢查。"""
+    """對話工作照授權表把關：工具表以外的整件拒絕；工具表上有、這件不放行的（授權表沒給、這則關掉的）拿掉；沒登記放行
+    名單的不檢查。"""
 
     def tools(self, *names):
         return [{"name": name, "input_schema": {"type": "object"}} for name in names]
+
+    async def test_a_table_tool_this_job_is_not_given_is_removed_not_refused(self):
+        """工具表上的工具（例：授權表沒給的讀網頁）只是這件不放行：拿掉照送，不當成 profile 設錯；授權表改了、Hermes
+        還沒重啟時對話照常。"""
+        self.job.allowed_tools = frozenset({"mcp__intel__search"})
+        response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__intel__read_webpage")))
+        self.assertEqual(200, response.status)
+        self.assertEqual(["mcp__intel__search"], [t["name"] for t in self.upstream.requests[-1][1]["tools"]])
+        self.assertEqual(([], None), (self.alerts, self.job.failure))
 
     async def test_an_extra_tool_refuses_the_whole_request(self):
         self.job.allowed_tools = frozenset({"mcp__intel__search"})
@@ -850,6 +860,74 @@ class RelayChatToolTests(RelayTestBase):
         await self.post(self.body(tools=self.tools("memory", "anything")))
         self.assertEqual(["memory", "anything"], [t["name"] for t in self.upstream.requests[-1][1]["tools"]],
                          "交辦研究不檢查")
+
+
+class RelayRecordToolTests(RelayTestBase):
+    """交辦研究、夜間（Hermes 預設 profile）：照授權表只看 `mcp__` 開頭的，會擋下的記一行 log、不擋；夜間現在實際帶的
+    工具（Hermes 的技能、待辦、工具搜尋三件，search-mcp 四個工具與通用工具）全部照送、不記。"""
+
+    #: 預設 profile 在 Hermes 註冊的（agent.log 的 registered tools，加上 api_server 給的技能、待辦與工具搜尋的三件）
+    NIGHTLY_TOOLS = ("skills_list", "skill_view", "skill_manage", "todo_list", "tool_search", "tool_describe", "tool_call",
+                     "mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search", "mcp__intel__read_webpage",
+                     "mcp__intel__list_resources", "mcp__intel__read_resource", "mcp__intel__list_prompts",
+                     "mcp__intel__get_prompt")
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        from sys_settings import tool_access
+
+        # 工作本身是交辦研究（測試的轉送只開了乾爹工作區的金鑰）；放行名單用夜間那列，研究那列一樣
+        self.job.tools, self.job.tool_names = None, frozenset()
+        self.job.tool_check = "record"
+        self.job.allowed_tools = tool_access.wire_names(tool_access.allowed_tools("nightly", "system"))
+        self.assertEqual(self.job.allowed_tools, tool_access.wire_names(tool_access.allowed_tools("research", "sponsor")))
+
+    stream = RelayToolTicketTests.stream
+    run_stream = RelayToolTicketTests.run_stream
+
+    def tools(self, *names):
+        return [{"name": name, "input_schema": {"type": "object"}} for name in names]
+
+    def wrapped(self, *names):
+        return _tool_use_events("tool_call", [json.dumps({"calls": [{"name": name, "arguments": {"query": "x"}}
+                                                                    for name in names]})])
+
+    async def test_everything_the_nightly_job_sends_today_goes_through_without_a_note(self):
+        with self.assertNoLogs(llm_proxy.logger, "WARNING"):
+            response = await self.post(self.body(tools=self.tools(*self.NIGHTLY_TOOLS), stream=True,
+                                                  tool_choice={"type": "auto"}))
+            self.assertEqual(200, response.status, "Hermes 內建的工具不看、只記不擋")
+            await response.read()
+            await self.settled()
+            self.ledger.done.clear()
+            self.upstream.events = self.stream(self.wrapped("mcp__intel__internet_search", "mcp__intel__read_webpage",
+                                                            "mcp__intel__fetch"))
+            await (await self.post(self.body(stream=True))).read()
+            await self.settled()
+        self.assertEqual(list(self.NIGHTLY_TOOLS), [t["name"] for t in self.upstream.requests[0][1]["tools"]],
+                         "照原樣送：一個都沒拿掉")
+        self.assertEqual(([], None, []), (self.alerts, self.job.failure, self.job.lookups),
+                         "不通知群主、不算沒送成、不收查詢字（那是對話工作給 /askai 收候選的）")
+
+    async def test_a_tool_the_table_would_refuse_is_only_noted_once(self):
+        with self.assertLogs(llm_proxy.logger, "WARNING") as logs:
+            for _ in range(2):
+                response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__bot_chat__chat_search",
+                                                                      "memory")))
+                self.assertEqual(200, response.status)
+                await self.settled()
+                self.ledger.done.clear()
+            await self.run_stream(self.stream(self.wrapped("mcp__bot_images__read_images"),
+                                              _tool_use_events("mcp__other__thing", ['{}'], 2)))
+        noted = [line for line in logs.output if "照授權表會擋下" in line]
+        self.assertEqual(3, len(noted), noted)
+        for name in ("mcp__bot_chat__chat_search", "mcp__bot_images__read_images", "mcp__other__thing"):
+            self.assertTrue(any(name in line for line in noted), name)
+        self.assertFalse(any("memory" in line for line in noted), "Hermes 內建的工具由 Hermes 設定管，不看")
+        self.assertEqual(["mcp__intel__search", "mcp__bot_chat__chat_search", "memory"],
+                         [t["name"] for t in self.upstream.requests[0][1]["tools"]], "只記、不擋")
+        self.assertEqual(([], None, []), (self.alerts, self.job.failure, self.job.lookups),
+                         "不通知群主、不算沒送成、不收查詢字（那是對話工作的）")
 
 
 class RelayToolClaimTests(unittest.TestCase):
@@ -1153,8 +1231,8 @@ class RelayBodyTests(unittest.TestCase):
         self.assertNotIn("fallbacks", body)
         self.assertIn("tool:web_fetch_20260209", changed)
 
-    def test_the_read_webpage_tool_reaches_research_but_not_chat_jobs(self):
-        """search-mcp 的讀網頁是 Hermes 自己的工具（沒寫 type）：轉送不拿掉；對話工作的名單裡沒有它。"""
+    def test_the_read_webpage_tool_is_not_dropped_as_a_server_tool(self):
+        """search-mcp 的讀網頁是 Hermes 自己的工具（沒寫 type）：轉送不拿掉；誰能用照授權表（`RelayChatToolTests`）。"""
         from sys_settings.hermes_settings import HermesSettings
         from sys_settings.search_settings import READ_WEBPAGE_TOOL
 
@@ -1164,7 +1242,6 @@ class RelayBodyTests(unittest.TestCase):
         body, changed = llm_proxy.prepare_relay_body({"model": "m", "tools": [tool, {"type": "custom", **tool}]})
         self.assertEqual([t["name"] for t in body["tools"]], [name, name])
         self.assertEqual([c for c in changed if c.startswith("tool:")], [])
-        self.assertNotIn(name, settings.chat_tools, "對話工作不給讀網頁")
 
     def test_missing_thinking_becomes_adaptive_with_the_binding(self):
         body, _ = llm_proxy.prepare_relay_body({"model": "m", "messages": []})

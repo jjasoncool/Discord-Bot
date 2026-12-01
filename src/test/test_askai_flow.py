@@ -59,6 +59,7 @@ from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
 from services.hermes_jobs import JobResult  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 from llm.prompt.prompt_builder import build_prompt_bundle  # noqa: E402
+from sys_settings import tool_access  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 
@@ -185,6 +186,8 @@ class _Harness:
         self.chat_tool_kwargs = None
         self.web_tool_kwargs = None
         self.web_tool_calls = [{"kind": "general", "query": "q"}]   # 網搜工具的呼叫紀錄
+        #: 發問的人算授權表的哪一種對象（高階題只有乾爹問得到，假的使用者不是 discord.Member，在這裡指定）
+        self.audience = "sponsor"
         self.name_part_ids = None
         self.intent = SimpleNamespace(triggered=web_triggered, reason="r", trigger_keyword="天氣" if web_triggered else None,
                                       cleaned_query="台北 天氣" if web_triggered else None,
@@ -214,10 +217,10 @@ class _Harness:
         return self.web_outcome
 
     async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=(), with_intel=(), after_fetch=None,
-                              after_fetch_rules=""):
+                              after_fetch_rules="", allowed=None):
         self.intel_calls.append({"question": question, "enabled": enabled, "also": list(also),
                                  "with_intel": list(with_intel), "after_fetch": after_fetch,
-                                 "after_fetch_rules": after_fetch_rules})
+                                 "after_fetch_rules": after_fetch_rules, "allowed": allowed})
         meta["connected"] = self.intel_connected
         return await generate(combine_runners(*with_intel) if self.intel_connected else None)
 
@@ -268,6 +271,7 @@ class _Harness:
             mock.patch.object(lc, "expand_tweets", self._none_pair),
             mock.patch.object(lc, "external_emoji_context", self._none_pair),
             mock.patch.object(lc, "run_with_intel", self._run_with_intel),
+            mock.patch.object(lc, "_tool_audience", lambda user: self.audience),
             mock.patch.object(lc.switches, "current", lambda: self.switch),
             mock.patch.object(lc, "should_search", lambda q: self.intent),
             mock.patch.object(lc, "search_web", self._search_web),
@@ -1009,13 +1013,13 @@ class HermesToolPlanTests(unittest.IsolatedAsyncioTestCase):
     """交給 Hermes 的一題：讀圖改成一律給讀圖工具、聊天搜尋照舊只搜發問者看得到的頻道；轉送端點放行的工具照開關、
     bot 工具端點只執行聊天搜尋與讀圖、規則照直接打 Claude 的順序接，最後一行對照 Hermes 那邊的工具名。"""
 
-    def tool_set(self, *, intel="on", web=True, chat=True, image=True):
+    def tool_set(self, *, intel="on", web=True, chat=True, image=True, allowed=None):
         return lc.AskaiToolSet(
             intel_mode=intel, intel_meta={"mode": intel},
             web=SimpleNamespace(instructions="【網搜規則】") if web else None,
             chat=_PlanRunner(CHAT_SEARCH_TOOL, "【聊天規則】") if chat else None,
             image_session=SimpleNamespace(tools=_PlanRunner(HERMES_READ_TOOL, "【讀圖規則】")) if image else None,
-            hermes=True)
+            hermes=True, allowed=tool_access.allowed_tools("askai_premium", "sponsor") if allowed is None else allowed)
 
     def plan(self, **kwargs):
         with mock.patch.object(lc, "intel_rules", lambda settings: "【情報規則】"):
