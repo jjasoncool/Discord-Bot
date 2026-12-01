@@ -474,7 +474,8 @@ class GenerateReplyResult:
     prompt_record_log: str
     messages_sent: list[dict[str, object]]
     error_kind: Optional[str] = None  # None=success / 'no_choices' / 'empty_content' / 'http_error' / 'timeout' / 'connection' / 'model_swap'（換模型沒做成、沒送出）/ 'length'（想太久沒答案）/ 'tool_text'（回答只是工具呼叫漏成的文字）/ 'unknown'
-    #: 錯誤的細節：Claude 額度不夠時是哪個上限（`user` 那位乾爹、`pool` 這期總額、`nightly` 今天夜間工作的），API 失敗時是錯誤種類、拒答時是類別
+    #: 錯誤的細節：Claude 額度不夠時是哪個上限（`user` 那位乾爹、`pool` 這期總額、`nightly` 今天夜間工作的），API 失敗時是錯誤種類、拒答時是類別；
+    #: `http_error` 是後端回的狀態碼（4xx 是這個請求本身不被收，再送一樣失敗）
     error_detail: Optional[str] = None
 
     def __iter__(self):
@@ -1840,6 +1841,7 @@ class LLMService:
                     prompt_record_log=record_log(transcript_so_far),
                     messages_sent=list(progress) or list(bundle.messages),
                     error_kind="http_error",
+                    error_detail=str(exc.status),
                 )
             if exc.kind == "length":
                 logger.warning("LLM 回答超過長度上限且沒有內容 trace=%s detail=%s", trace_label, exc.detail)

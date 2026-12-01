@@ -17,7 +17,7 @@
     第一次呼叫失敗照實回報、提醒後還要工具就回空字串（插話把空字串當沒話講）
   - 工具的使用規則只在有工具時接在系統提示詞後面；網路搜尋的指示知道這次有工具
   - 沒給工具、或工具清單是空的：跟原本一樣一問一答
-  - 模型呼叫失敗：一樣回友善錯誤訊息（和沒有工具的路徑共用）
+  - 模型呼叫失敗：一樣回友善錯誤訊息（和沒有工具的路徑共用）；後端回 HTTP 錯誤時細節是狀態碼
   - askai_prompt.txt 記到的內容包含工具呼叫與結果
   - Claude 的模型在 bot 裡不送（一律經 Hermes）：送出前就擋下、不碰本地後端與閘門；`generate_reply` 回
     `claude_unavailable`（細節 `not_via_hermes`）與給人看的一句，不走任何退路（不帶工具重問、退成 PNG、關思考重答）
@@ -302,6 +302,7 @@ class GenerateReplyToolTests(unittest.IsolatedAsyncioTestCase):
             result = await self.ask(FakeRunner())
 
         self.assertEqual(result.error_kind, "http_error")              # 查到的資料不能被悄悄丟掉、改用沒查的回答
+        self.assertEqual("500", result.error_detail, "狀態碼交給呼叫端分暫時的（5xx）與這題本身的（4xx）")
         self.svc.chat_raw.assert_not_awaited()
         self.assertEqual(result.messages_sent[-1]["role"], "tool")
 
