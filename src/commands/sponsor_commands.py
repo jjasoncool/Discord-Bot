@@ -16,7 +16,7 @@
   `remove_panel(guild, channel_id)`（解除綁定時刪面板、說明與舊的釘選通知，照 id 刪完再翻一次釘選與最近的訊息；
   分開講刪掉了（釘選通知講幾則）、本來就不在、刪不掉、沒辦法確認）；兩個排隊做，不會同時跑，輪到發面板時頻道已經不是
   乾爹頻道（排在解除或換頻道後面）就不發。說明的頻道、id、有沒有釘上自己記；紀錄不見時到釘選裡認 bot 自己貼的說明；
-  bot 貼的舊釘選通知（以前的說明留下的）綁定與解除時都清掉。翻頻道時讀不到（缺「讀取訊息歷史」或 Discord 出錯）、
+  bot 貼的舊釘選通知（以前的說明留下的）綁定與解除時都清掉。翻頻道時讀不到（缺「檢視頻道」或「讀取訊息歷史」、Discord 出錯）、
   認不出哪些是 bot 貼的（沒有成員快取）跟刪不掉分開講：不知道有沒有舊的，只講沒辦法確認；缺權限才叫人補權限，
   再綁一次也不會回去翻的頻道（換頻道時原本的）請人自己去看；
   `/research 題目`：在自己的乾爹串交辦研究（回報價與確認、取消按鈕）。載入時收掉上次跑到一半的研究、開研究的工作者，
@@ -70,7 +70,7 @@ from sys_settings.time_settings import APP_TZ
 from utils import panel_bump
 from utils.background_tasks import spawn, supervise
 from utils.discord_content import (
-    DISCORD_IO_ERRORS, READ_FORBIDDEN, UNRECOGNIZED, Swept, delete_message, merge_read_failures, merge_swept,
+    DISCORD_IO_ERRORS, MISSING_PERMISSION, UNRECOGNIZED, Swept, delete_message, merge_read_failures, merge_swept,
     send_model_text, sweep_bot_messages,
 )
 from utils.discord_members import is_sponsor, require_access
@@ -277,11 +277,12 @@ def _place(channel_ids: set[int], here: int) -> str:
 
 
 def _unsure_head(kind: str, place: str) -> str:
-    """沒辦法確認的那句開頭：讀不到講是哪個頻道、缺權限才講缺「讀取訊息歷史」；認不出哪些是 bot 貼的（沒有成員快取）
-    只講沒辦法確認。"""
+    """沒辦法確認的那句開頭：讀不到講是哪個頻道、缺權限才講缺哪個（「檢視頻道」或「讀取訊息歷史」）；認不出哪些是
+    bot 貼的（沒有成員快取）只講沒辦法確認。"""
     if kind == UNRECOGNIZED:
         return f"沒辦法確認{place}"
-    why = "（缺「讀取訊息歷史」權限）" if kind == READ_FORBIDDEN else ""
+    permission = MISSING_PERMISSION.get(kind)
+    why = f"（缺「{permission}」權限）" if permission else ""
     return f"讀不到{place}的訊息{why}，沒辦法確認"
 
 
@@ -301,7 +302,7 @@ def _old_lines(olds: list[tuple[str, int, Swept]], here: int) -> list[str]:
         if place != "這個頻道" or kind == UNRECOGNIZED:
             then = f"請到{place}看一下，有的話手動刪除。"
         else:
-            then = "補了權限再綁一次。" if kind == READ_FORBIDDEN else "晚點再綁一次。"
+            then = "補了權限再綁一次。" if kind in MISSING_PERMISSION else "晚點再綁一次。"
         lines.append(f"⚠️ {_unsure_head(kind, place)}有沒有舊的{names}；{then}")
     return lines
 

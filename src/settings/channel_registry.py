@@ -433,7 +433,7 @@ async def _on_set_sponsor(ctx: ChannelSetContext) -> Optional[str]:
         return "\n" + await cog.post_panel(ctx.channel)
     except Exception as e:
         logger.error(f"設定乾爹頻道後發面板失敗: {e}", exc_info=True)
-        return "\n⚠️ 面板發送失敗，請確認 bot 在這個頻道有發送訊息、讀取訊息歷史、釘選訊息、建立私人討論串的權限後再綁定一次。"
+        return "\n⚠️ 面板發送失敗，請確認 bot 在這個頻道有檢視頻道、發送訊息、讀取訊息歷史、釘選訊息、建立私人討論串的權限後再綁定一次。"
 
 
 register_channel(

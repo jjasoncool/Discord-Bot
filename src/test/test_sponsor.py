@@ -42,7 +42,8 @@
     以前的說明留下的釘選通知（bot 貼的；bot 在這個頻道只釘說明）綁定（舊頻道與新頻道，新頻道以前綁過留下的也算）與解除時都刪，
     群友釘的通知（指向說明或別則）、bot 的一般訊息不動，讀不到或刪不掉照實講；刪不掉的講到哪個頻道刪（綁同一個頻道講「這個頻道」、
     換頻道講「原本的頻道」、兩邊都有兩邊都講）；
-    讀頻道讀不到（缺「讀取訊息歷史」或 Discord 出錯）跟刪不掉分開：只講沒辦法確認有沒有舊的（哪幾種），缺權限才叫人補權限；
+    讀頻道讀不到（缺「檢視頻道」、缺「讀取訊息歷史」（Discord 回空清單，要先看權限）或 Discord 出錯）跟刪不掉分開：
+    只講沒辦法確認有沒有舊的（哪幾種），缺權限才叫人補權限、講缺哪個；
     解除時已經刪掉的，再綁時不說成沒刪掉；
     以前的說明留下的釘選通知前後夾了超過 5 則別的訊息也翻得到；
     換到別的頻道綁，舊頻道的面板與說明都刪掉，刪不掉的照實講是哪個（沒有紀錄時的殘留面板也算）；解除綁定刪掉面板與說明、清掉紀錄（再綁一次照常發），刪不掉的照實講、紀錄留著，
@@ -51,7 +52,7 @@
     舊程式漏刪的殘留面板與 bot 釘的舊說明一起清掉；
     釘選裡找到的說明刪不掉算沒刪掉；翻最近的訊息回找不到算頻道不在（不叫群主去那裡刪），其他讀不到講沒辦法確認、不往外丟；
     沒有成員快取時認不出哪些是 bot 貼的，殘留面板、說明與舊通知講沒辦法確認（不說成沒刪掉）；排在解除或換頻道後面的重發不發；
-    綁定失敗講要哪些權限（含讀取訊息歷史）；
+    綁定失敗講要哪些權限（含檢視頻道、讀取訊息歷史）；
     說明刪不掉時記下它在哪個頻道（下次換頻道綁也找得到；舊格式的紀錄換頻道、舊說明刪不掉、新說明又發不出去時也一樣）；
     直接再綁（不先解除）也照 id 刪完再翻釘選與最近的訊息，舊說明與殘留面板一起清掉；照 id 刪不掉的面板與說明翻的時候
     不再刪一次（解除時不會說「已刪掉面板…還有面板」）；換頻道時讀不到原本的頻道，請人去原本的頻道看（再綁不會回去翻）；
@@ -1464,7 +1465,8 @@ class _PanelChannel:
     """乾爹頻道的替身：記著頻道裡還在的訊息（面板、說明、釘選通知），刪掉就拿掉；`broken` 裡的那幾則刪不掉，`flaky`
     裡的第一次刪不掉、再刪就刪得掉；每一則試著刪了幾次記在 `attempts`。
     釘選照 Discord 的樣子：成功後頻道多一則 bot 貼的釘選通知（`pin_notice=False` 時不貼），`pin_fails` 時丟 403。
-    `pins_error`／`history_error` 設了就在讀釘選、讀最近的訊息時丟它。"""
+    `pins_error`／`history_error` 設了就在讀釘選、讀最近的訊息時丟它。bot 在這裡的權限是 `perms`：照 Discord 的樣子，
+    缺「讀取訊息歷史」時讀釘選與最近的訊息不報錯、回空的。"""
 
     def __init__(self, cid, guild, ids):
         self.id, self.guild, self._ids = cid, guild, ids
@@ -1476,6 +1478,10 @@ class _PanelChannel:
         self.pin_notice = True
         self.pins_error = None
         self.history_error = None
+        self.perms = discord.Permissions(view_channel=True, read_message_history=True)
+
+    def permissions_for(self, member):
+        return self.perms
 
     def add(self, content="", *, view=None, author=BOT_ME, kind=discord.MessageType.default, reference=None,
             pinned=False):
@@ -1510,13 +1516,15 @@ class _PanelChannel:
     async def history(self, limit):
         if self.history_error is not None:
             raise self.history_error
-        for message in [m for _, m in sorted(self.messages.items(), reverse=True)][:limit]:
+        readable = self.perms.read_message_history
+        for message in [m for _, m in sorted(self.messages.items(), reverse=True) if readable][:limit]:
             yield message
 
     async def pins(self, limit=50):
         if self.pins_error is not None:
             raise self.pins_error
-        for message in [m for _, m in sorted(self.messages.items(), reverse=True) if m.pinned][:limit]:
+        readable = self.perms.read_message_history
+        for message in [m for _, m in sorted(self.messages.items(), reverse=True) if m.pinned and readable][:limit]:
             yield message
 
     def notice(self, note_id, *, author=BOT_ME):
@@ -1844,8 +1852,8 @@ class SponsorPanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.a.pins_error = discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
         with self.assertLogs(sc.logger, "WARNING"):
             unbound = await self.unbind(100)
-        self.assertIn("⚠️ 讀不到原本的頻道的訊息（缺「讀取訊息歷史」權限），沒辦法確認還有沒有置頂的說明；", unbound.note,
-                      "讀不到釘選：說明可能還在，但不能說成沒刪掉")
+        self.assertIn("⚠️ 讀不到原本的頻道的訊息（缺「檢視頻道」權限），沒辦法確認還有沒有置頂的說明；", unbound.note,
+                      "讀不到釘選：說明可能還在，但不能說成沒刪掉；403 是看不到頻道")
         self.assertNotIn("沒有刪掉", unbound.note)
         self.assertEqual(100, self.record()[2], "記下說明在哪個頻道")
 
@@ -1989,15 +1997,14 @@ class SponsorPanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLogs(self.registry.logger, "ERROR"):
             note = await self.registry.apply(self.setting, bot=self.bot, guild=self.guild, channel=self.a)
         self.assertIn("面板發送失敗", note)
-        for name in ("發送訊息", "讀取訊息歷史", "釘選訊息", "建立私人討論串"):
+        for name in ("檢視頻道", "發送訊息", "讀取訊息歷史", "釘選訊息", "建立私人討論串"):
             self.assertIn(f"{name}", note, "翻殘留與讀釘選要讀取訊息歷史")
 
     async def test_without_read_history_deleted_messages_are_not_called_left(self):
-        """缺「讀取訊息歷史」：照 id 刪得掉，翻釘選與最近的訊息讀不到。刪掉的講刪掉，讀不到的只講沒辦法確認，
-        再綁一次也不能把解除時已經刪掉的說成沒刪掉。"""
+        """缺「讀取訊息歷史」：照 id 刪得掉，翻釘選與最近的訊息 Discord 回空的（不報錯）。刪掉的講刪掉，翻不到的只講
+        沒辦法確認（不能說成本來就不在），再綁一次也不能把解除時已經刪掉的說成沒刪掉。"""
         await self.post(self.a)
-        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
-        self.a.history_error = self.a.pins_error = forbidden
+        self.a.perms = discord.Permissions(view_channel=True, read_message_history=False)
         with self.assertLogs(level="WARNING"):
             unbound = await self.unbind(100)
         self.assertEqual("已刪掉面板與置頂的說明。\n⚠️ 讀不到原本的頻道的訊息（缺「讀取訊息歷史」權限），沒辦法確認還有沒有"
@@ -2011,6 +2018,7 @@ class SponsorPanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
                          "補了權限再綁一次。", text)
         self.assertNotIn("舊的面板、說明與釘選通知沒刪掉", text)
 
+        self.a.perms = discord.Permissions(view_channel=True, read_message_history=True)
         self.a.history_error = self.a.pins_error = discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
         with self.assertLogs(level="WARNING"):
             await self.unbind(100)
@@ -2128,7 +2136,7 @@ class SponsorPanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.a.history_error = self.a.pins_error = discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no")
         with self.assertLogs(level="WARNING"):
             text = await self.post(self.b)
-        self.assertEqual("已發面板與置頂的說明。\n⚠️ 讀不到原本的頻道的訊息（缺「讀取訊息歷史」權限），沒辦法確認有沒有舊的"
+        self.assertEqual("已發面板與置頂的說明。\n⚠️ 讀不到原本的頻道的訊息（缺「檢視頻道」權限），沒辦法確認有沒有舊的"
                          "面板、說明或釘選通知；請到原本的頻道看一下，有的話手動刪除。", text)
         self.assertEqual(["note", "panel"], self.b.kinds())
 

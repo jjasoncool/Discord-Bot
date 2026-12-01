@@ -13,8 +13,11 @@
   沒辦法確認（全否＝本來就不在）；紀錄那一則刪不掉時紀錄留著（下次置底再刪），只有殘留刪不掉或讀不到時紀錄清掉；
   頻道都已經不在只清紀錄、回頻道不在；紀錄的頻道 `recorded_channel_id` 讀得到
 - 另外翻一個頻道清殘留（`sweep`，綁定時用）：現在的面板（紀錄那一則）不動、紀錄不動
-- 翻殘留時頻道回找不到：算頻道已經不在、沒有殘留；其他讀不到的錯誤（缺權限、Discord 回錯、連線斷）：回在 `unread`
-  （缺權限分得出來），不算刪不掉，不往外丟，置底照樣發新的；幾次合起來時缺權限優先、其次讀不到、最後認不出
+- 翻殘留時頻道回找不到：算頻道已經不在、沒有殘留；其他讀不到的錯誤（403、Discord 回錯、連線斷）：回在 `unread`
+  （403 是缺「檢視頻道」），不算刪不掉，不往外丟，置底照樣發新的；幾次合起來時缺權限優先（缺「檢視頻道」最先）、
+  其次讀不到、最後認不出
+- 讀之前先看權限：缺「讀取訊息歷史」時 Discord 回空清單、不報錯，不能當成本來就沒有殘留，要回在 `unread`（缺「檢視
+  頻道」也一樣先看）；私訊、沒有 `permissions_for` 的頻道照舊翻；給的是使用者（`client.user`）時照伺服器裡的自己算
 - 幾次清理合起來（`merge_swept`）：刪掉的加總、有一次刪不掉就算刪不掉、每次都是頻道不在才算頻道不在
 - 置底時舊面板刪不掉：`bump_report` 講出來（`old_left`），`bump` 的回傳照舊是 (新面板, 有沒有刪到舊的)
 - 照 id 刪一則（`delete_message`）：刪掉了、本來就不在（找不到、頻道或 id 沒有）、刪不掉（Discord 回錯、連線斷、逾時；
@@ -42,8 +45,9 @@ if SRC_DIR not in sys.path:
 
 import discord
 
-from utils.discord_content import (READ_FAILED, READ_FORBIDDEN, UNRECOGNIZED, Swept, delete_message, merge_read_failures,
-                                   merge_swept, read_failure)
+from utils.discord_content import (MISSING_PERMISSION, READ_FAILED, READ_NO_HISTORY, READ_NO_VIEW, UNRECOGNIZED, Swept,
+                                   delete_message, merge_read_failures, merge_swept, missing_read_permission,
+                                   read_failure, sweep_bot_messages)
 from utils.panel_bump import PanelBumper, load_runtime, update_runtime
 
 BOT_ID = 1
@@ -77,6 +81,20 @@ def _channel(channel_id=500, history=()):
         for message in list(history)[:limit]:
             yield message
     channel.history = MagicMock(side_effect=_history)
+    return channel
+
+
+def _missing(channel, **perms):
+    """讓 bot 在 `channel` 缺這幾個權限（例：`read_message_history=False`）。照 Discord 的樣子：缺「讀取訊息歷史」時
+    翻最近的訊息與釘選不報錯、回空清單（不先看權限就會當成沒有殘留）。"""
+    channel.permissions_for.return_value = discord.Permissions(**{"view_channel": True, "read_message_history": True,
+                                                                  **perms})
+    if not channel.permissions_for.return_value.read_message_history:
+        async def _empty(limit):
+            return
+            yield  # noqa: 讓它是 async generator
+        channel.history = MagicMock(side_effect=_empty)
+        channel.pins = MagicMock(side_effect=_empty)
     return channel
 
 
@@ -207,7 +225,7 @@ class BumpWithoutRecordTests(BumperTestBase):
         self.assertEqual({"panel_channel_id": None, "panel_message_id": None}, load_runtime(self.path))
 
     async def test_unreadable_recent_messages_are_unread_not_left_without_raising(self):
-        for error, kind in ((discord.Forbidden(MagicMock(status=403), "no"), READ_FORBIDDEN),
+        for error, kind in ((discord.Forbidden(MagicMock(status=403), "no"), READ_NO_VIEW),
                             (discord.HTTPException(MagicMock(status=500), "boom"), READ_FAILED),
                             (aiohttp.ClientConnectionError("reset"), READ_FAILED)):
             channel = _unreadable(_channel(), error)
@@ -237,6 +255,71 @@ class BumpWithoutRecordTests(BumperTestBase):
         update_runtime(self.path, panel_channel_id=None, panel_message_id=None)
         with self.assertLogs("utils.panel_bump", "WARNING"):
             self.assertEqual(Swept(unread=UNRECOGNIZED), await self.bumper().remove(channel), "解除時也是沒辦法確認")
+
+
+class ReadPermissionTests(BumperTestBase):
+    """讀之前先看權限：缺「讀取訊息歷史」時 Discord 回空清單，不先看就會說成沒有殘留。"""
+
+    async def test_missing_permissions_are_unread_not_absent(self):
+        for perms, kind in (({"read_message_history": False}, READ_NO_HISTORY), ({"view_channel": False}, READ_NO_VIEW)):
+            channel = _missing(_channel(history=[_history_message(10, custom_ids=("panel:a",))]), **perms)
+            with self.assertLogs("utils.panel_bump", "WARNING") as logs:
+                bumped = await self.bumper().bump_report(channel)
+            self.assertEqual((False, False, kind), (bumped.deleted_old, bumped.old_left, bumped.unread),
+                             f"殘留可能還在：不能當成本來就不在，也不算刪不掉 {perms}")
+            self.assertIn(f"缺「{MISSING_PERMISSION[kind]}」", logs.output[0])
+            channel.history.assert_not_called()
+            channel.send.assert_awaited_once()   # 讀不到舊的不擋發新的
+
+            update_runtime(self.path, panel_channel_id=None, panel_message_id=None)
+            with self.assertLogs("utils.panel_bump", "WARNING"):
+                self.assertEqual(Swept(unread=kind), await self.bumper().remove(channel), f"解除時也一樣 {perms}")
+
+    async def test_pins_need_read_history_too(self):
+        channel = _missing(_channel(), read_message_history=False)
+        with self.assertLogs("呼叫端", "WARNING"):
+            swept = await sweep_bot_messages(channel, lambda m: True, what="說明", pins=True,
+                                             log=logging.getLogger("呼叫端"))
+        self.assertEqual(Swept(unread=READ_NO_HISTORY), swept)
+        channel.pins.assert_not_called()
+
+    async def test_with_the_permissions_the_channel_is_read(self):
+        stray = _history_message(10, custom_ids=("panel:a",))
+        channel = _missing(_channel(history=[stray]))
+        self.assertEqual(Swept(1), await self.bumper().remove(channel))
+        channel.permissions_for.assert_called_with(channel.guild.me)
+        stray.delete.assert_awaited_once()
+
+    async def test_direct_messages_and_bare_channels_are_read_as_before(self):
+        """私訊沒有權限這回事（主控台清私訊裡的舊主控台）；沒有 `permissions_for` 的頻道物件也照舊翻。"""
+        stray = _history_message(10, custom_ids=("panel:a",))
+
+        async def history(limit):
+            yield stray
+        dm = MagicMock(spec=["id", "history", "get_partial_message", "permissions_for"])
+        dm.history, dm.get_partial_message.return_value = history, stray
+        dm.permissions_for.return_value = discord.Permissions.none()   # 就算說全都沒有也不看
+        bare = MagicMock(spec=["id", "guild", "history", "get_partial_message"])
+        bare.history, bare.get_partial_message.return_value = history, stray
+        for channel, me in ((dm, MagicMock(id=BOT_ID)), (bare, None)):
+            if me is None:
+                bare.guild.me.id = BOT_ID
+            stray.delete.reset_mock()
+            self.assertEqual(Swept(1), await sweep_bot_messages(channel, lambda m: True, what="主控台", me=me))
+            stray.delete.assert_awaited_once()
+
+    def test_a_user_in_a_guild_channel_is_checked_as_the_member(self):
+        """給的是使用者（`client.user`）：伺服器的權限照成員算，不拿使用者去算（discord.py 會丟 AttributeError）。"""
+        channel = _missing(_channel(), read_message_history=False)
+        self.assertEqual(READ_NO_HISTORY, missing_read_permission(channel, MagicMock(spec=discord.ClientUser)))
+        channel.permissions_for.assert_called_once_with(channel.guild.me)
+        channel.guild.me = None
+        self.assertEqual("", missing_read_permission(channel, MagicMock(spec=discord.ClientUser)), "沒有成員快取：不看")
+
+    def test_a_thread_without_its_parent_in_cache_is_read_as_before(self):
+        thread = MagicMock(spec=discord.Thread)
+        thread.permissions_for.side_effect = discord.ClientException("Parent channel not found")
+        self.assertEqual("", missing_read_permission(thread, thread.guild.me), "算不出權限：照舊讀，讀的時候出錯再照錯誤講")
 
 
 class RemoveTests(BumperTestBase):
@@ -297,7 +380,7 @@ class RemoveTests(BumperTestBase):
         stuck.delete.side_effect = discord.HTTPException(MagicMock(status=500), "boom")
         for channel, expected in ((_channel(500, history=[stuck]), Swept(1, True)),
                                   (_unreadable(_channel(500), discord.Forbidden(MagicMock(status=403), "no")),
-                                   Swept(1, False, READ_FORBIDDEN))):
+                                   Swept(1, False, READ_NO_VIEW))):
             update_runtime(self.path, panel_channel_id=500, panel_message_id=111)
             with self.assertLogs("utils.panel_bump", "WARNING"):
                 self.assertEqual(expected, await self.bumper().remove(channel))
@@ -398,22 +481,25 @@ class DeleteMessageTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReadFailureTests(unittest.TestCase):
-    def test_only_forbidden_asks_for_the_permission_and_wins_when_merged(self):
-        self.assertEqual(READ_FORBIDDEN, read_failure(discord.Forbidden(MagicMock(status=403), "no")))
+    def test_403_is_missing_view_channel_and_missing_permissions_win_when_merged(self):
+        self.assertEqual(READ_NO_VIEW, read_failure(discord.Forbidden(MagicMock(status=403), "no")),
+                         "缺「讀取訊息歷史」不會報錯，403 是看不到頻道")
+        self.assertEqual({READ_NO_VIEW: "檢視頻道", READ_NO_HISTORY: "讀取訊息歷史"}, MISSING_PERMISSION)
         for error in (discord.HTTPException(MagicMock(status=500), "boom"), aiohttp.ClientConnectionError("reset"),
                       asyncio.TimeoutError()):
             self.assertEqual(READ_FAILED, read_failure(error), repr(error))
         self.assertEqual("", merge_read_failures("", ""), "都讀得到")
         self.assertEqual(READ_FAILED, merge_read_failures("", READ_FAILED))
-        self.assertEqual(READ_FORBIDDEN, merge_read_failures(READ_FAILED, READ_FORBIDDEN, ""), "缺權限優先：補了才讀得到")
+        self.assertEqual(READ_NO_HISTORY, merge_read_failures(READ_FAILED, READ_NO_HISTORY, ""), "缺權限優先：補了才讀得到")
+        self.assertEqual(READ_NO_VIEW, merge_read_failures(READ_NO_HISTORY, READ_NO_VIEW), "看不到頻道最先：補了才談得上讀歷史")
         self.assertEqual(READ_FAILED, merge_read_failures(UNRECOGNIZED, READ_FAILED), "讀不到的優先：晚點再試就讀得到")
         self.assertEqual(UNRECOGNIZED, merge_read_failures("", UNRECOGNIZED))
 
 
 class MergeSweptTests(unittest.TestCase):
     def test_counts_add_up_and_the_channel_is_gone_only_if_every_time_says_so(self):
-        merged = merge_swept(Swept(1), Swept(2, True), Swept(0, False, READ_FORBIDDEN, True))
-        self.assertEqual(Swept(3, True, READ_FORBIDDEN, False), merged, "有一次讀得到就不能說頻道不在")
+        merged = merge_swept(Swept(1), Swept(2, True), Swept(0, False, READ_NO_HISTORY, True))
+        self.assertEqual(Swept(3, True, READ_NO_HISTORY, False), merged, "有一次讀得到就不能說頻道不在")
         self.assertEqual(Swept(no_channel=True), merge_swept(Swept(no_channel=True), Swept(no_channel=True)))
         self.assertEqual(Swept(), merge_swept(), "沒有結果：全否")
 

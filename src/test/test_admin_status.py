@@ -428,6 +428,9 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         status = await admin_status.discord_perm_status(self.bot)
         self.assertEqual(status.level, "alert")
         self.assertIn("官方文章更新（<#11>）缺「發送訊息」", status.text)
+        self.channel_perms[11] = perms(view_channel=False)
+        self.assertIn("官方文章更新（<#11>）缺「檢視頻道」", (await admin_status.discord_perm_status(self.bot)).text,
+                      "用 Discord 介面上的名稱，跟讀不到頻道時講的一樣")
         self.channel_perms[11] = perms()
         self.guild.me.guild_permissions.manage_events = False
         self.assertEqual((await admin_status.discord_perm_status(self.bot)).level, "watch", "dry_run 中缺管理活動只是觀察")

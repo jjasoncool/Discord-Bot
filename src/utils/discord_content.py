@@ -13,8 +13,10 @@
     其他錯誤（Discord 回錯、連線斷、逾時）記警告、回 `failed`，不往外丟）；`sweep_bot_messages(channel, pick, what=,
     limit=, pins=, skip=, me=, log=)` → `Swept`（翻一個頻道最近的訊息或釘選，bot 自己貼、`pick` 認得的照 id 刪掉），
     幾次的結果用 `merge_swept` 合起來；`DISCORD_IO_ERRORS`：讀頻道（最近的訊息、釘選）時算讀不到的錯誤，跟刪不掉的是
-    同一組；`read_failure(exc)`：讀不到是缺權限（`READ_FORBIDDEN`）還是別的錯（`READ_FAILED`），認不出哪些是 bot 貼的是
-    `UNRECOGNIZED`，`merge_read_failures(*種類)` 把幾次的合成一個。
+    同一組；`missing_read_permission(channel, me)`：讀之前先看缺不缺「檢視頻道」（`READ_NO_VIEW`）、「讀取訊息歷史」
+    （`READ_NO_HISTORY`）；`read_failure(exc)`：讀的時候出錯是缺「檢視頻道」還是別的錯（`READ_FAILED`）；
+    `MISSING_PERMISSION`：缺權限的種類對到 Discord 介面上的權限名稱；認不出哪些是 bot 貼的是 `UNRECOGNIZED`，
+    `merge_read_failures(*種類)` 把幾次的合成一個。
   - 論壇標籤：`find_forum_tags`（照快取找）、`ensure_forum_tags`（沒有就建）、`get_forum_tags`（找一個，舊介面）。
   - 連結：`channel_url(guild_id, channel_id, message_id=)`（只有 id 時組頻道、thread、訊息的網址）、
     `masked_link(label, url)`（`[字](網址)`，字裡的方括號與 markdown 符號先處理掉）。
@@ -29,6 +31,8 @@
     頻道不在、讀不到、沒有成員快取、刪不掉各有各的意思，各寫一份時總有一份接錯。
   - 讀頻道讀不到跟刪不掉分開回：讀不到時不知道有沒有舊的，講成「沒刪掉」會讓人去找已經刪掉的訊息。沒有成員快取
     （`guild.me` 是 None）時認不出哪些是 bot 貼的，也算沒辦法確認（`UNRECOGNIZED`），不算刪不掉。
+  - 讀頻道之前先看權限：缺「讀取訊息歷史」時 Discord 讀最近的訊息與釘選不報錯、回空清單，不先看就會當成本來就沒有；
+    缺「檢視頻道」才回 403。私訊沒有權限這回事，不看。
   - Discord 網址只由 `channel_url` 組（守衛擋別處寫 `discord.com/channels/`）；手上有物件就用它的 `jump_url`。
   - 給人點的 thread 連結，讀的地方在私訊裡、或那個 thread 可能已封存（交易對話、論壇貼文）時，用網址不用 `<#id>`：
     用戶端只認得自己載入過的頻道，封存的 thread 不會載入，`<#id>` 會顯示成「# 不明」而且點不進去；
@@ -158,22 +162,47 @@ def message_custom_ids(message) -> set[str]:
 #: 跟 Discord 讀寫時算失敗、不往外丟的錯誤：Discord 回錯、連線斷、逾時
 DISCORD_IO_ERRORS = (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError)
 
-#: 讀頻道（最近的訊息、釘選）讀不到的兩種原因：缺權限（要人補「讀取訊息歷史」）、其他（Discord 出錯、連線斷、逾時）
-READ_FORBIDDEN, READ_FAILED = "forbidden", "failed"
+#: 讀頻道（最近的訊息、釘選）讀不到的原因：缺「檢視頻道」（讀的時候 Discord 回 403）、缺「讀取訊息歷史」（Discord
+#: 不報錯、回空清單，只能讀之前先看權限）、其他（Discord 出錯、連線斷、逾時，晚點再試）
+READ_NO_VIEW, READ_NO_HISTORY, READ_FAILED = "no_view", "no_history", "failed"
+#: 缺權限的種類 → 要補的權限（Discord 介面上的名稱）；不在裡面的種類補權限沒用
+MISSING_PERMISSION = {READ_NO_VIEW: "檢視頻道", READ_NO_HISTORY: "讀取訊息歷史"}
 #: 讀得到、卻認不出哪些是 bot 貼的（沒有成員快取）：一樣沒辦法確認有沒有舊的
 UNRECOGNIZED = "unrecognized"
 
 
+def missing_read_permission(channel, me) -> str:
+    """讀頻道之前先看 `me`（伺服器裡是成員 `guild.me`）缺不缺讀要的權限：缺「檢視頻道」回 `READ_NO_VIEW`、缺「讀取訊息
+    歷史」回 `READ_NO_HISTORY`、都有回空字串。私訊（沒有伺服器）與沒有 `permissions_for` 的頻道物件不看。"""
+    guild = getattr(channel, "guild", None)
+    permissions_for = getattr(channel, "permissions_for", None)
+    if guild is None or permissions_for is None:
+        return ""
+    if isinstance(me, discord.user.BaseUser):
+        me = guild.me   # 給的是使用者（client.user）：伺服器的權限要照成員算
+        if me is None:
+            return ""
+    try:
+        perms = permissions_for(me)
+    except discord.ClientException:
+        return ""   # 討論串的上層頻道不在快取裡算不出權限：照舊讀，讀的時候出錯再照錯誤講
+    if not getattr(perms, "view_channel", True):
+        return READ_NO_VIEW
+    return "" if getattr(perms, "read_message_history", True) else READ_NO_HISTORY
+
+
 def read_failure(exc: BaseException) -> str:
-    """讀頻道讀不到時是哪一種：缺權限才叫人補權限，其他的請人晚點再試。"""
-    return READ_FORBIDDEN if isinstance(exc, discord.Forbidden) else READ_FAILED
+    """讀的時候出錯是哪一種：403 是缺「檢視頻道」（缺「讀取訊息歷史」不會報錯，由 `missing_read_permission` 先看），
+    其他的請人晚點再試。"""
+    return READ_NO_VIEW if isinstance(exc, discord.Forbidden) else READ_FAILED
 
 
 def merge_read_failures(*kinds: str) -> str:
-    """幾次沒辦法確認的原因（`read_failure`、`UNRECOGNIZED` 或空字串＝確認得了）合成一個：有缺權限的就是缺權限
-    （補了權限才讀得到），其次是其他讀不到的、認不出來的；都確認得了回空字串。"""
+    """幾次沒辦法確認的原因（`missing_read_permission`、`read_failure`、`UNRECOGNIZED` 或空字串＝確認得了）合成一個：
+    缺權限的優先（補了權限才讀得到；缺「檢視頻道」再優先，看不到頻道就談不上讀歷史），其次是其他讀不到的、
+    認不出來的；都確認得了回空字串。"""
     failed = set(kinds) - {""}
-    for kind in (READ_FORBIDDEN, READ_FAILED, UNRECOGNIZED):
+    for kind in (READ_NO_VIEW, READ_NO_HISTORY, READ_FAILED, UNRECOGNIZED):
         if kind in failed:
             return kind
     return READ_FAILED if failed else ""
@@ -206,7 +235,7 @@ class Swept(NamedTuple):
 
     deleted: int = 0           # 這次刪掉幾則
     left: bool = False         # 有刪不掉的（沒權限、Discord 出錯、連線斷、逾時），訊息還在
-    unread: str = ""           # 沒辦法確認有沒有（`read_failure` 的種類或 `UNRECOGNIZED`）；確認得了是空字串
+    unread: str = ""           # 沒辦法確認有沒有（缺權限、`read_failure` 的種類或 `UNRECOGNIZED`）；確認得了是空字串
     no_channel: bool = False   # 所在的頻道已經不在，訊息跟著不見
 
     @classmethod
@@ -229,8 +258,9 @@ async def sweep_bot_messages(channel, pick: Callable[[Any], bool], *, what: str,
     伺服器的 `guild.me`（私訊裡沒有，給 `client.user`）。`what` 是記 log 時這種訊息的名字。
 
     頻道是 None、或讀的時候 Discord 回找不到：頻道已經不在（`no_channel`）。沒有成員快取：認不出哪些是 bot 貼的，
-    不刪、回 `UNRECOGNIZED`。讀不到（缺權限、Discord 出錯、連線斷、逾時）記警告、回 `read_failure` 的種類；刪不掉的
-    記警告、回 `left`。都不往外丟。翻到之後、刪之前被別人刪掉的不算刪不掉。"""
+    不刪、回 `UNRECOGNIZED`。缺讀要的權限（`missing_read_permission`）不讀、回那個種類：缺「讀取訊息歷史」時 Discord
+    回空清單，讀了會當成本來就沒有。讀不到（Discord 出錯、連線斷、逾時、403）記警告、回 `read_failure` 的種類；
+    刪不掉的記警告、回 `left`。都不往外丟。翻到之後、刪之前被別人刪掉的不算刪不掉。"""
     if channel is None:
         return Swept(no_channel=True)
     if me is None:
@@ -239,6 +269,12 @@ async def sweep_bot_messages(channel, pick: Callable[[Any], bool], *, what: str,
     if me_id is None:
         log.warning("沒有成員快取，認不出哪些%s是 bot 貼的，沒刪 channel_id=%s", what, getattr(channel, "id", None))
         return Swept(unread=UNRECOGNIZED)
+    where = "釘選" if pins else "最近的訊息"
+    missing = missing_read_permission(channel, me)
+    if missing:
+        log.warning("缺「%s」權限，讀不到%s，不知道有沒有%s channel_id=%s", MISSING_PERMISSION[missing], where, what,
+                    channel.id)
+        return Swept(unread=missing)
     deleted, left = 0, False
     try:
         messages = channel.pins(limit=limit) if pins else channel.history(limit=limit)
@@ -254,8 +290,7 @@ async def sweep_bot_messages(channel, pick: Callable[[Any], bool], *, what: str,
         log.info("頻道已經不在，沒有%s可清 channel_id=%s", what, channel.id)
         return Swept(deleted, no_channel=True)
     except DISCORD_IO_ERRORS as e:
-        log.warning("讀不到%s，不知道有沒有%s channel_id=%s: %s", "釘選" if pins else "最近的訊息", what, channel.id,
-                    str(e) or type(e).__name__)
+        log.warning("讀不到%s，不知道有沒有%s channel_id=%s: %s", where, what, channel.id, str(e) or type(e).__name__)
         return Swept(deleted, left, read_failure(e))
     return Swept(deleted, left)
 

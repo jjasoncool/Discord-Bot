@@ -416,7 +416,7 @@ async def _repost_sponsor_panel(bot, guild) -> str:
     except DISCORD_IO_ERRORS as exc:   # 連線斷、逾時也照實講，不讓整個畫面變成「操作失敗」
         logger.warning("主控台：重發乾爹面板失敗：%s", str(exc) or type(exc).__name__)
         if isinstance(exc, discord.Forbidden):
-            return "⚠️ 面板發送失敗：bot 在乾爹頻道沒有「發送訊息」的權限，補了再重發一次"
+            return "⚠️ 面板發送失敗：bot 在乾爹頻道沒有「檢視頻道」或「發送訊息」的權限，補了再重發一次"
         return "⚠️ 面板發送失敗，晚點再重發一次"
 
 

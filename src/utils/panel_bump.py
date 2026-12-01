@@ -25,8 +25,9 @@
   3. 舊面板刪不掉（沒權限、Discord 出錯、連線斷、逾時）只記警告、照發新的，只在 bump_report／remove 的回傳裡講；
      只用 bump／bump_safe 的面板（自介、社群查詢、週期提醒…）沒有人會被告知，舊的那則留在頻道，要人手動刪。
   4. 翻頻道清殘留時紀錄那一則不動：照 id 刪不掉的不再刪一次（不重複講、不會先說沒刪掉又刪掉），現在的面板也不會被刪。
-  5. 翻頻道時頻道回找不到算頻道已經不在（沒有殘留）；其他讀不到的錯誤、沒有成員快取認不出自己發的，回在 unread
-     （沒辦法確認有沒有殘留），不算刪不掉，不往外丟。機制在 `utils.discord_content.sweep_bot_messages`。
+  5. 翻頻道時頻道回找不到算頻道已經不在（沒有殘留）；缺「檢視頻道」或「讀取訊息歷史」（後者 Discord 回空清單，
+     讀之前先看權限）、其他讀不到的錯誤、沒有成員快取認不出自己發的，回在 unread（沒辦法確認有沒有殘留），不算刪不掉，
+     不往外丟。機制在 `utils.discord_content.sweep_bot_messages`。
 
 例外與決策
   - 置底時沒有完整紀錄（第一次上線、runtime 檔被刪、舊版只記了訊息 id）才翻頻道最近的訊息，刪掉 bot 自己發、按鈕 custom_id
@@ -73,7 +74,7 @@ class Bumped(NamedTuple):
     message: discord.Message
     deleted_old: bool   # 有沒有刪到舊的
     old_left: bool      # 舊的有刪不掉的（沒權限、Discord 出錯），要人去刪
-    unread: str = ""    # 沒辦法確認有沒有殘留（翻的時候讀不到，或認不出自己發的；種類同 `Swept.unread`）；確認得了是空字串
+    unread: str = ""    # 沒辦法確認有沒有殘留（缺權限、翻的時候讀不到，或認不出自己發的；種類同 `Swept.unread`）；確認得了是空字串
 
 
 class PanelBumper:
