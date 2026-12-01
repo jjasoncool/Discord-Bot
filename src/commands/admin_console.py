@@ -8,7 +8,7 @@
   `ManagementCommands.open_roles`、`ArticleCommands` 的 `monitor_status_text`／`api_test_report`／`resend_result`／`baha_sync_result`、
   `RollCallCommands.deliver_admin_panel`、`PersonalityCommands` 的 `write_diary_now`／`start_persona_test`／
   `knowledge_promoted`／`revert_knowledge`）、
-  `utils.discord_content`（換畫面、錯誤邊界、訊息上的 custom_id）、`utils.discord_members`（群主檢查、私訊裡找伺服器、取成員）。
+  `utils.discord_content`（換畫面、錯誤邊界、訊息上的 custom_id、翻私訊清舊主控台）、`utils.discord_members`（群主檢查、私訊裡找伺服器、取成員）。
 
 介面：
 - `send_console(interaction, screen="home")`：回一則主控台（伺服器裡只有本人看得到；私訊裡一般訊息，並刪掉私訊裡上一則主控台）。
@@ -62,7 +62,8 @@ from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY
 from services import claude_usage
 from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
-from utils.discord_content import edit_screen, guarded_screen, message_custom_ids, split_message
+from utils.discord_content import (edit_screen, guarded_screen, message_custom_ids, split_message,
+                                   sweep_bot_messages)
 from utils.discord_members import home_guild, no_home_guild_reason, require_access, resolve_member
 from utils.utils import ChannelConfig, paginate, safe_send_interaction_message
 
@@ -481,18 +482,14 @@ def _is_console(message) -> bool:
 
 
 async def _delete_old_consoles(interaction: discord.Interaction, *, keep: Optional[int]) -> None:
-    """私訊裡只留最新的一則主控台：翻最近幾則，bot 自己發、上面有主控台按鈕的都刪；刪不掉只記一行。"""
+    """私訊裡只留最新的一則主控台：翻最近幾則，bot 自己發、上面有主控台按鈕的都刪（`keep` 是剛發的那則）；
+    讀不到、刪不掉只記一行。私訊裡沒有 `guild.me`，bot 自己用 `client.user` 認。"""
     me = interaction.client.user
     channel = interaction.channel
     if me is None or channel is None or not hasattr(channel, "history"):
         return
-    try:
-        async for message in channel.history(limit=_DM_SCAN_LIMIT):
-            if message.id == keep or message.author.id != me.id or not _is_console(message):
-                continue
-            await message.delete()
-    except discord.HTTPException as exc:
-        logger.warning("主控台：清掉私訊裡的舊主控台失敗：%s", exc)
+    await sweep_bot_messages(channel, _is_console, what="私訊裡的舊主控台", limit=_DM_SCAN_LIMIT,
+                             skip=(keep,) if keep else (), me=me, log=logger)
 
 
 async def send_console(interaction: discord.Interaction, *, screen: str = "home") -> None:

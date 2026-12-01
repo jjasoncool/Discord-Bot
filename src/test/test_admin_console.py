@@ -132,7 +132,9 @@ class ConsoleTestBase(unittest.IsolatedAsyncioTestCase):
         async def history(limit=None):
             for message in list(self.history):
                 yield message
-        self.dm = SimpleNamespace(id=555, history=history)
+        # 照 id 刪的是翻到的那一則（刪的結果看它的 delete）
+        self.dm = SimpleNamespace(id=555, history=history,
+                                  get_partial_message=lambda mid: next(m for m in self.history if m.id == mid))
         self.bot = SimpleNamespace(guilds=[self.guild], get_cog=lambda name: self.cogs.get(name), user=self.me,
                                    add_view=mock.Mock(), add_dynamic_items=mock.Mock())
         patcher = mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)})

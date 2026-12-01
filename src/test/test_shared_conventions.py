@@ -1168,6 +1168,30 @@ def _find_guild_lists(path: Path) -> list[int]:
     return _find_guild_lists_in_tree(_parse(path))
 
 
+def _call_name(node: ast.AST) -> str:
+    func = node.func if isinstance(node, ast.Call) else None
+    return func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+
+
+def _find_sweep_delete_loops_in_tree(tree: ast.Module) -> list[int]:
+    """翻頻道（`….history(`／`….pins(`）的 `async for` 迴圈裡又刪訊息（`.delete(`、`delete_message(`）。走 AST：
+    翻與刪在不同行，逐行比對看不到。"""
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.AsyncFor):
+            continue
+        if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("history", "pins")
+                   for n in ast.walk(node.iter)):
+            continue
+        if any(_call_name(n) in ("delete", "delete_message") for stmt in node.body for n in ast.walk(stmt)):
+            found.append(node.lineno)
+    return found
+
+
+def _find_sweep_delete_loops(path: Path) -> list[int]:
+    return _find_sweep_delete_loops_in_tree(_parse(path))
+
+
 RULES = [
     Rule(
         name="跑遍 bot 所在的伺服器、拿「主伺服器」（別人把 bot 拉進去的伺服器也在 guilds 裡，排第一個時維護會跑在別人那邊）",
@@ -1724,6 +1748,19 @@ RULES = [
         allowed={"settings/channel_registry.py"},
     ),
     Rule(
+        name="照 id 刪一則訊息（找不到算已經刪了、其他錯誤記警告；各寫一份時總有一份漏接其中一種）",
+        pattern=r"get_partial_message\(.*\)\.delete\(",
+        canonical="utils.discord_content.delete_message(channel, message_id, what=, log=)",
+        allowed={"utils/discord_content.py"},
+    ),
+    Rule(
+        name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、沒有成員快取、刪不掉，各寫一份時總有一份接錯）",
+        finder=_find_sweep_delete_loops,
+        canonical="utils.discord_content.sweep_bot_messages(channel, pick, what=, limit=, pins=, skip=, me=, log=) → Swept"
+                  "（幾次的合起來用 merge_swept）",
+        allowed={"utils/discord_content.py"},
+    ),
+    Rule(
         name="背景任務：結果被丟掉的 create_task（沒人留參照、失敗沒人知道）",
         finder=_find_discarded_create_task,
         canonical="utils.background_tasks.spawn（該一直跑的迴圈用 supervise）",
@@ -1955,6 +1992,38 @@ class DiscordUrlFinderTests(unittest.TestCase):
 
     def test_ignores_docstrings_and_comments(self):
         src = '"""網址長得像 https://discord.com/channels/g/t。"""\n# https://discord.com/channels/x/y\nx = 1\n'
+        self.assertEqual(self._scan(src), [])
+
+
+class SweepDeleteLoopFinderTests(unittest.TestCase):
+    """「翻頻道再逐則刪只走 sweep_bot_messages」規則的偵測器：翻最近的訊息或釘選、迴圈裡刪的都抓，只翻不刪的不抓。"""
+
+    def _scan(self, src):
+        return _find_sweep_delete_loops_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_history_and_pins_loops_that_delete(self):
+        src = """
+            async def a(channel):
+                async for m in channel.history(limit=50):
+                    if m.author.id == 1:
+                        await m.delete()
+            async def b(channel):
+                async for m in channel.pins():
+                    await delete_message(channel, m.id, what="x")
+            async def c(channel, pins):
+                async for m in channel.pins() if pins else channel.history(limit=5):
+                    await channel.get_partial_message(m.id).delete()
+        """
+        self.assertEqual(self._scan(src), [3, 7, 10])
+
+    def test_ignores_loops_that_only_read(self):
+        src = """
+            async def a(thread):
+                async for m in thread.history(limit=None):
+                    found.append(m)
+                for m in found:
+                    await m.delete()
+        """
         self.assertEqual(self._scan(src), [])
 
 

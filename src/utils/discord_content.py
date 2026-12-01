@@ -3,12 +3,18 @@
 架構定位：基礎層（`utils/`），列在分層守衛的 `DISCORD_HELPERS_IN_BASE`，可以 import discord，不依賴其他層。
   - 上層（誰呼叫）：轉發來源（官網、巴哈、PTT、FB、Telegram）、交易與商品市集、社群查詢、AI 插話與日記、
     主控台與各種面板（`commands/`）、面板置底（`utils.panel_bump`）。
-  - 下層（呼叫誰）：discord.py。
+  - 下層（呼叫誰）：discord.py；aiohttp 只拿來認連線錯誤。
 
 介面：
   - 發文：`post_to_channel`（論壇／文字頻道自動分流、附件分批、失敗退純文字）、`send_model_text`（模型寫的文字：切段、不 @ 任何人，要 @ 的人由呼叫端指定）。
   - 長文：`split_message`、`DISCORD_MESSAGE_LIMIT`。
   - 畫面：`edit_screen`、`guarded_screen`、`layout_text`、`message_custom_ids`。
+  - 刪訊息：`delete_message(channel, message_id, what=, log=)` → `Deletion`（照 id 刪一則：找不到算已經刪了，
+    其他錯誤（Discord 回錯、連線斷、逾時）記警告、回 `failed`，不往外丟）；`sweep_bot_messages(channel, pick, what=,
+    limit=, pins=, skip=, me=, log=)` → `Swept`（翻一個頻道最近的訊息或釘選，bot 自己貼、`pick` 認得的照 id 刪掉），
+    幾次的結果用 `merge_swept` 合起來；`DISCORD_IO_ERRORS`：讀頻道（最近的訊息、釘選）時算讀不到的錯誤，跟刪不掉的是
+    同一組；`read_failure(exc)`：讀不到是缺權限（`READ_FORBIDDEN`）還是別的錯（`READ_FAILED`），認不出哪些是 bot 貼的是
+    `UNRECOGNIZED`，`merge_read_failures(*種類)` 把幾次的合成一個。
   - 論壇標籤：`find_forum_tags`（照快取找）、`ensure_forum_tags`（沒有就建）、`get_forum_tags`（找一個，舊介面）。
   - 連結：`channel_url(guild_id, channel_id, message_id=)`（只有 id 時組頻道、thread、訊息的網址）、
     `masked_link(label, url)`（`[字](網址)`，字裡的方括號與 markdown 符號先處理掉）。
@@ -17,6 +23,12 @@
 規則：
   - 這裡只放機制，訊息長什麼樣子由呼叫端決定。
   - 建論壇標籤只走 `ensure_forum_tags`（守衛擋直接 `create_tag`）。
+  - 照 id 刪一則訊息只走 `delete_message`（守衛擋自己寫 `get_partial_message(…).delete()`）：各寫一份時總有一份
+    漏接找不到或連線錯誤其中一種。
+  - 翻頻道找 bot 自己的某種訊息再逐則刪只走 `sweep_bot_messages`（守衛擋自己寫翻 `history`／`pins` 再刪的迴圈）：
+    頻道不在、讀不到、沒有成員快取、刪不掉各有各的意思，各寫一份時總有一份接錯。
+  - 讀頻道讀不到跟刪不掉分開回：讀不到時不知道有沒有舊的，講成「沒刪掉」會讓人去找已經刪掉的訊息。沒有成員快取
+    （`guild.me` 是 None）時認不出哪些是 bot 貼的，也算沒辦法確認（`UNRECOGNIZED`），不算刪不掉。
   - Discord 網址只由 `channel_url` 組（守衛擋別處寫 `discord.com/channels/`）；手上有物件就用它的 `jump_url`。
   - 給人點的 thread 連結，讀的地方在私訊裡、或那個 thread 可能已封存（交易對話、論壇貼文）時，用網址不用 `<#id>`：
     用戶端只認得自己載入過的頻道，封存的 thread 不會載入，`<#id>` 會顯示成「# 不明」而且點不進去；
@@ -31,8 +43,9 @@ import asyncio
 import hashlib
 import logging
 import re
-from typing import Any, Awaitable, Callable, Iterable, List, Optional, Sequence
+from typing import Any, Awaitable, Callable, Collection, Iterable, List, NamedTuple, Optional, Sequence
 
+import aiohttp
 import discord
 
 logger = logging.getLogger(__name__)
@@ -140,6 +153,111 @@ def message_custom_ids(message) -> set[str]:
     for component in components if isinstance(components, (list, tuple)) else ():
         walk(component, 0)
     return found
+
+
+#: 跟 Discord 讀寫時算失敗、不往外丟的錯誤：Discord 回錯、連線斷、逾時
+DISCORD_IO_ERRORS = (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError)
+
+#: 讀頻道（最近的訊息、釘選）讀不到的兩種原因：缺權限（要人補「讀取訊息歷史」）、其他（Discord 出錯、連線斷、逾時）
+READ_FORBIDDEN, READ_FAILED = "forbidden", "failed"
+#: 讀得到、卻認不出哪些是 bot 貼的（沒有成員快取）：一樣沒辦法確認有沒有舊的
+UNRECOGNIZED = "unrecognized"
+
+
+def read_failure(exc: BaseException) -> str:
+    """讀頻道讀不到時是哪一種：缺權限才叫人補權限，其他的請人晚點再試。"""
+    return READ_FORBIDDEN if isinstance(exc, discord.Forbidden) else READ_FAILED
+
+
+def merge_read_failures(*kinds: str) -> str:
+    """幾次沒辦法確認的原因（`read_failure`、`UNRECOGNIZED` 或空字串＝確認得了）合成一個：有缺權限的就是缺權限
+    （補了權限才讀得到），其次是其他讀不到的、認不出來的；都確認得了回空字串。"""
+    failed = set(kinds) - {""}
+    for kind in (READ_FORBIDDEN, READ_FAILED, UNRECOGNIZED):
+        if kind in failed:
+            return kind
+    return READ_FAILED if failed else ""
+
+
+class Deletion(NamedTuple):
+    """照 id 刪一則訊息的結果；本來就不在（頻道或那則已經不見）兩個都是 False。"""
+
+    deleted: bool   # 這次刪掉了
+    failed: bool    # 刪不掉（沒權限、Discord 出錯、連線斷、逾時），訊息還在
+
+
+async def delete_message(channel, message_id, *, what: str, log: logging.Logger = logger) -> Deletion:
+    """照 id 刪一則訊息：找不到算已經刪了；其他錯誤記 WARNING（`log` 給呼叫端自己的 logger）、回 `failed`，不往外丟。
+    `channel` 是 None 或沒有 id 都當成本來就不在。"""
+    if channel is None or not message_id:
+        return Deletion(False, False)
+    try:
+        await channel.get_partial_message(int(message_id)).delete()
+    except discord.NotFound:
+        return Deletion(False, False)  # 已經被刪掉了
+    except DISCORD_IO_ERRORS as e:
+        log.warning("%s刪不掉 message_id=%s: %s", what, message_id, str(e) or type(e).__name__)
+        return Deletion(False, True)
+    return Deletion(True, False)
+
+
+class Swept(NamedTuple):
+    """清一種舊訊息（翻一個頻道、或照 id 刪一則）的結果；全是否（0、空字串）就是本來就不在。"""
+
+    deleted: int = 0           # 這次刪掉幾則
+    left: bool = False         # 有刪不掉的（沒權限、Discord 出錯、連線斷、逾時），訊息還在
+    unread: str = ""           # 沒辦法確認有沒有（`read_failure` 的種類或 `UNRECOGNIZED`）；確認得了是空字串
+    no_channel: bool = False   # 所在的頻道已經不在，訊息跟著不見
+
+    @classmethod
+    def of(cls, deletion: Deletion) -> "Swept":
+        """照 id 刪一則（`delete_message`）的結果換成這個樣子，才能跟翻頻道的合起來。"""
+        return cls(int(deletion.deleted), deletion.failed)
+
+
+def merge_swept(*results: Swept) -> Swept:
+    """同一種舊訊息清了幾次（照 id、翻幾個頻道）合起來：刪掉的加總、有一次刪不掉就算刪不掉、沒辦法確認的原因照
+    `merge_read_failures`；每次都是頻道不在才算頻道不在（有一次讀得到，就不能說訊息跟著頻道不見）。沒有結果回全否。"""
+    return Swept(sum(r.deleted for r in results), any(r.left for r in results),
+                 merge_read_failures(*(r.unread for r in results)), bool(results) and all(r.no_channel for r in results))
+
+
+async def sweep_bot_messages(channel, pick: Callable[[Any], bool], *, what: str, limit: int = 50, pins: bool = False,
+                             skip: Collection[int] = (), me=None, log: logging.Logger = logger) -> Swept:
+    """翻一個頻道最近 `limit` 則訊息（`pins=True` 翻釘選），bot 自己貼、`pick` 認得的照 id 刪掉（`delete_message`）。
+    `skip` 裡的 id 不動（呼叫端照 id 刪不掉的那則不再刪一次、剛發的那則不刪）；`me` 是 bot 自己，不給就用頻道所在
+    伺服器的 `guild.me`（私訊裡沒有，給 `client.user`）。`what` 是記 log 時這種訊息的名字。
+
+    頻道是 None、或讀的時候 Discord 回找不到：頻道已經不在（`no_channel`）。沒有成員快取：認不出哪些是 bot 貼的，
+    不刪、回 `UNRECOGNIZED`。讀不到（缺權限、Discord 出錯、連線斷、逾時）記警告、回 `read_failure` 的種類；刪不掉的
+    記警告、回 `left`。都不往外丟。翻到之後、刪之前被別人刪掉的不算刪不掉。"""
+    if channel is None:
+        return Swept(no_channel=True)
+    if me is None:
+        me = getattr(getattr(channel, "guild", None), "me", None)
+    me_id = getattr(me, "id", None)
+    if me_id is None:
+        log.warning("沒有成員快取，認不出哪些%s是 bot 貼的，沒刪 channel_id=%s", what, getattr(channel, "id", None))
+        return Swept(unread=UNRECOGNIZED)
+    deleted, left = 0, False
+    try:
+        messages = channel.pins(limit=limit) if pins else channel.history(limit=limit)
+        async for message in messages:
+            if message.id in skip or getattr(message.author, "id", None) != me_id or not pick(message):
+                continue
+            deletion = await delete_message(channel, message.id, what=what, log=log)
+            if deletion.deleted:
+                log.info("已刪掉%s message_id=%s", what, message.id)
+            deleted, left = deleted + deletion.deleted, left or deletion.failed
+    except discord.NotFound:
+        # 刪不掉的那幾則跟著頻道不見，不算留著
+        log.info("頻道已經不在，沒有%s可清 channel_id=%s", what, channel.id)
+        return Swept(deleted, no_channel=True)
+    except DISCORD_IO_ERRORS as e:
+        log.warning("讀不到%s，不知道有沒有%s channel_id=%s: %s", "釘選" if pins else "最近的訊息", what, channel.id,
+                    str(e) or type(e).__name__)
+        return Swept(deleted, left, read_failure(e))
+    return Swept(deleted, left)
 
 
 def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
