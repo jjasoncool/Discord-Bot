@@ -457,6 +457,7 @@ class _Channel:
 
     async def send(self, content=None, **kwargs):
         self.tried.append(content)
+        await asyncio.sleep(0)      # 跟真的一樣會讓出：不讓出時「送出途中又有人講話」這類交錯測不到
         error = self.fail_send(content) if self.fail_send is not None else None
         if error is not None:
             raise error
