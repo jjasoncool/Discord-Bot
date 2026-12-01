@@ -1,7 +1,8 @@
 """Claude 的用量帳與額度（`services/claude_usage.py`）。
 
 守的底線：
-  - API 的 usage 轉成一段用量：快取寫入有分 5 分鐘、1 小時就照分，沒分全算 5 分鐘；網搜次數；缺的欄位當 0
+  - API 的 usage 轉成一段用量：快取寫入有分 5 分鐘、1 小時就照分，沒分全算 5 分鐘；細項加起來比總數少時差額照補
+    （只有 1 小時有數字補 1 小時，其他補 5 分鐘），比總數多照細項；網搜次數；缺的欄位當 0
   - 計價照每段實際跑的模型（官方換手時一次呼叫有好幾段）：輸入、快取讀、快取寫（5 分鐘、1 小時）、輸出各照各的價，
     網搜每次 0.01 美元；價目表沒有那顆模型就丟錯，不當成 0。預扣的估計輸入照沒有快取算、輸出照上限算
   - 一期從結算日 00:00 起算：結算日還沒到算上一期；小月沒有那一天用月底；跨年接得上；結算日沒設或寫錯當成 1 號；
@@ -200,6 +201,26 @@ class CostTests(unittest.TestCase):
         self.assertEqual(split, cu.UsagePart("m-a", 10, 20, 10, 20, 5, 2))
         unsplit = cu.part_from_usage("m-a", {"cache_creation_input_tokens": 30, "output_tokens": None})
         self.assertEqual(unsplit, cu.UsagePart("m-a", cache_write_5m_tokens=30), "沒分就全算 5 分鐘；缺的、不是數字的當 0")
+
+    def test_cache_writes_missing_from_the_split_are_charged_from_the_total(self):
+        def writes(total, write_5m, write_1h):
+            part = cu.part_from_usage("m-a", {"cache_creation_input_tokens": total, "cache_creation": {
+                "ephemeral_5m_input_tokens": write_5m, "ephemeral_1h_input_tokens": write_1h}})
+            return part.cache_write_5m_tokens, part.cache_write_1h_tokens
+
+        # 實測：伺服器端工具連跑好幾步做檔，細項只有第一步的，總數才是全部
+        self.assertEqual(writes(789_179, 6_095, 0), (789_179, 0), "差額補進 5 分鐘")
+        self.assertEqual(writes(100, 10, 20), (80, 20), "兩格都有數字時差額補進 5 分鐘")
+        self.assertEqual(writes(50, 0, 0), (50, 0), "兩格都是 0 時照總數算 5 分鐘")
+        self.assertEqual(writes(100, 0, 30), (0, 100), "只有 1 小時有數字時差額補進 1 小時")
+        self.assertEqual(writes(30, 10, 20), (10, 20), "細項等於總數照細項")
+        self.assertEqual(writes(20, 10, 20), (10, 20), "細項比總數多也照細項，不扣")
+        no_total = cu.part_from_usage("m-a", {"cache_creation": {"ephemeral_5m_input_tokens": 10}})
+        self.assertEqual((no_total.cache_write_5m_tokens, no_total.cache_write_1h_tokens), (10, 0), "沒給總數照細項")
+        iterations = {"iterations": [{"type": "message", "model": "m-a", "cache_creation_input_tokens": 100,
+                                      "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 40}}]}
+        self.assertEqual(cu.parts_from_usage("m-a", iterations), [cu.UsagePart("m-a", cache_write_1h_tokens=100)],
+                         "照 iterations 拆段時每一段也照總數補")
 
     def test_a_fallback_call_is_split_by_the_model_that_ran(self):
         usage = {"input_tokens": 300, "output_tokens": 70, "server_tool_use": {"web_search_requests": 1},

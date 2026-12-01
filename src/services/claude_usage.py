@@ -10,6 +10,7 @@
 介面：
 - `UsagePart`：一段用量（模型、各種 token、網搜次數）。官方換手（Claude 擋下、改由另一顆接手）時一次呼叫有好幾段。
 - `part_from_usage(model, usage)`：API 回應裡的 `usage`（dict）→ `UsagePart`：快取寫入有分 5 分鐘、1 小時就照分的，
+  細項加起來比總數 `cache_creation_input_tokens` 少時差額補進去（只有 1 小時有數字補 1 小時，其他補 5 分鐘），
   沒分就全算 5 分鐘；網搜次數讀 `server_tool_use.web_search_requests`。轉送端點與 Claude 客戶端共用。
 - `parts_from_usage(model, usage)`：同上，但官方換手時照 `usage.iterations` 每一段實際跑的模型拆開（`message`、
   `fallback_message`；其他種類的不算），網搜次數算在最後一段；沒有 `iterations` 就是一段。
@@ -429,10 +430,19 @@ def part_from_usage(model: str, usage: Mapping[str, Any]) -> UsagePart:
         return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
     split = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), Mapping) else {}
+    total_write = count(usage.get("cache_creation_input_tokens"))
     if "ephemeral_5m_input_tokens" in split or "ephemeral_1h_input_tokens" in split:
         write_5m, write_1h = count(split.get("ephemeral_5m_input_tokens")), count(split.get("ephemeral_1h_input_tokens"))
+        # Claude 在 Anthropic 那邊連跑好幾步（伺服器端工具）時，細項只算到第一步、總數才是全部：
+        # 差額照總數補上帳才跟帳單一致；只有 1 小時那格有數字時補進 1 小時，其他補進 5 分鐘
+        shortfall = total_write - write_5m - write_1h
+        if shortfall > 0:
+            if write_1h and not write_5m:
+                write_1h += shortfall
+            else:
+                write_5m += shortfall
     else:
-        write_5m, write_1h = count(usage.get("cache_creation_input_tokens")), 0
+        write_5m, write_1h = total_write, 0
     server = usage.get("server_tool_use") if isinstance(usage.get("server_tool_use"), Mapping) else {}
     return UsagePart(model=model, input_tokens=count(usage.get("input_tokens")),
                      cache_read_tokens=count(usage.get("cache_read_input_tokens")),
