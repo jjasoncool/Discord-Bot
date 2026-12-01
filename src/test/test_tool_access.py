@@ -5,6 +5,8 @@
     條目名稱跟 bot 的設定一樣
   - 授權表：正式那份讀得進來；寫壞了（不是 JSON、功能／對象／類別／工具名打錯、少了 categories、多了欄位）整份不收、
     沿用上一次的好內容、同一份壞檔只記一次 warning；bot 啟動後還沒讀成功過、或檔案不見，一律不給工具；`_` 開頭的是說明
+  - 狀態面板讀的問題（`table_problem`）：一律不給的兩種、讀得進來卻一個功能的列都沒有標成全擋，沿用上一次與缺了某幾個
+    功能的列不算全擋，都說得出是哪裡；改好了、或故意寫空的 categories 就不報
   - 每個功能 × 對象拿到的工具跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁
   - 對象：群主照群主那列、沒有就照乾爹、再沒有就照所有人；夜間（system）不往下找；/askai 怎麼判斷群主與乾爹；
     交辦研究下單的是群主時照群主那列
@@ -202,6 +204,63 @@ class TableFileTests(unittest.TestCase):
             tool_access.allowed_tools("askai_pro", "everyone")
         with self.assertRaises(ValueError):
             tool_access.allowed_tools("askai", "admin")
+
+
+class TableProblemTests(unittest.TestCase):
+    """狀態面板讀的授權表問題：一律不給（檔案不見、啟動後還沒讀成功過）、沿用上一次、缺了功能的列，各自講得出是哪個。"""
+
+    def setUp(self):
+        self.table = _TableFile(self)
+        self.full = {feature: {"system" if feature == "nightly" else "everyone": _row("local")}
+                     for feature in tool_access.FEATURES}
+
+    def test_the_real_file_has_no_problem(self):
+        self.table.write((APP_ROOT / "settings" / "tool_access.json").read_text(encoding="utf-8"))
+        self.assertIsNone(tool_access.table_problem())
+
+    def test_a_missing_file_denies_everything(self):
+        with self.assertLogs(tool_access.logger, "WARNING"):
+            problem = tool_access.table_problem()
+        self.assertTrue(problem.denies_all)
+        self.assertIn("找不到", problem.text)
+
+    def test_broken_since_start_denies_everything_and_says_why(self):
+        self.table.write({**self.full, "askai2": {"everyone": _row("local")}})
+        with self.assertLogs(tool_access.logger, "WARNING"):
+            problem = tool_access.table_problem()
+        self.assertTrue(problem.denies_all)
+        self.assertIn("還沒讀成功過", problem.text)
+        self.assertIn("askai2", problem.text, "看詳細要知道是哪裡寫壞")
+
+    def test_broken_after_a_good_read_keeps_the_last_one_and_clears_when_fixed(self):
+        self.table.write(self.full)
+        self.assertIsNone(tool_access.table_problem())
+        self.table.write({**self.full, "askai": {"everyone": _row("local", exclude=["read_image"])}})
+        with self.assertLogs(tool_access.logger, "WARNING"):
+            problem = tool_access.table_problem()
+        self.assertFalse(problem.denies_all)
+        self.assertIn("沿用上一次", problem.text)
+        self.assertIn("read_image", problem.text)
+        self.table.write(self.full)
+        self.assertIsNone(tool_access.table_problem(), "改好了就不報")
+
+    def test_a_feature_without_rows_is_named(self):
+        self.table.write({**{k: v for k, v in self.full.items() if k != "sponsor_chat"}, "ambient": {}})
+        problem = tool_access.table_problem()
+        self.assertFalse(problem.denies_all, "別的功能照常給")
+        self.assertIn("ambient", problem.text)
+        self.assertIn("sponsor_chat", problem.text)
+        self.assertNotIn("askai_premium", problem.text)
+        self.table.write({**self.full, "ambient": {"everyone": _row()}})
+        self.assertIsNone(tool_access.table_problem(), "寫一列空的 categories＝故意關掉，不報")
+
+    def test_a_table_without_any_feature_rows_denies_everything(self):
+        for data in ({}, {"_說明": "只剩說明"}):
+            self.table.write(data)
+            problem = tool_access.table_problem()
+            self.assertTrue(problem.denies_all, f"{data}：讀得進來，但每個功能都拿不到工具")
+            self.assertIn("一個功能的列都沒有", problem.text)
+            self.assertEqual(frozenset(), tool_access.allowed_tools("askai", "everyone"))
 
 
 class CurrentBehaviorTests(unittest.TestCase):

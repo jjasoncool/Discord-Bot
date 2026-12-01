@@ -15,6 +15,8 @@
 - `allowed_tools(feature, audience)` → 這個功能給這種對象的工具名（`frozenset`）。
 - `wire_name(name)`／`wire_names(names)`／`all_wire_names()`：Hermes 叫 Claude 時帶的工具名（`mcp__<條目>__<工具>`）。
 - `local_names(names)`：bot 自己的工具輪裡這幾個工具的名字。
+- `table_problem()` → `TableProblem`／None：授權表現在有沒有問題（找不到、寫壞了、缺了某個功能的列），給狀態面板；
+  只讀本機的檔（熱讀，沒改就是快取）。
 
 規則：
 - 功能自己的開關照舊各自一個：最後拿到的工具＝這裡給的 ∩ 開關開著的，交集由呼叫端做。這裡給了、功能本身沒做的工具
@@ -22,7 +24,9 @@
 - 對象：某個功能沒寫這個對象的那列時，照下一個更大的找（owner → sponsor → everyone）；system（夜間工作）不往下找。
   都沒寫＝不給工具。
 - 授權表寫壞了（不是 JSON、功能／對象／類別／工具名不認得、格式不對）整份不收：記 warning、沿用上一次讀到的好內容；
-  bot 剛啟動就讀不到時一律不給工具（權限表寧可少給）。
+  bot 剛啟動就讀不到時一律不給工具（權限表寧可少給）。這兩種、檔案不見、缺了某個功能的列，狀態面板的「設定」那一項
+  照 `table_problem()` 標燈：一律不給的紅（一個功能的列都沒有也算），沿用上一次與缺列的黃（缺列可能是故意的，要關掉
+  一個功能寫空的 categories）。
 - 加工具：在 `TOOLS` 登記類別（測試擋漏登記），再到授權表給要用的功能。
 - 共同規則跟著類別走：出網（network）的查詢字與網址送出前先過群友名字檢查；外部付費模型（paid_model）要 `claude_mode`
   開著、花費記在叫它的人、Claude 用不了就直接回做不了（不退回別的做法）。
@@ -158,17 +162,59 @@ def _on_error(exc: Exception) -> None:
                    exc, TOOL_ACCESS_PATH)
 
 
-def _table() -> dict[str, dict[str, _Grant]]:
+def _read() -> tuple[Optional[dict[str, dict[str, _Grant]]], Optional[str]]:
+    """讀一次授權表，回（正在用的內容, 這次讀檔的錯誤）。內容是 None＝一律不給（檔案不見、或還沒讀成功過）；
+    有內容又有錯誤＝檔案寫壞了、內容是上一次讀到的好內容。"""
     global _missing_warned
+    errors: list[Exception] = []
+
+    def on_error(exc: Exception) -> None:
+        errors.append(exc)
+        _on_error(exc)
+
     value = hot_files.read_parsed(TOOL_ACCESS_PATH, parse=_parse, label="工具授權表", missing_ok=True,
-                                  on_error=_on_error)
+                                  on_error=on_error)
     if value is not None:
         _missing_warned = False
-        return value
-    if not TOOL_ACCESS_PATH.exists() and not _missing_warned:
+    elif not TOOL_ACCESS_PATH.exists() and not _missing_warned:
         _missing_warned = True
         logger.warning("找不到工具授權表，一律不給工具：%s", TOOL_ACCESS_PATH)
-    return {}
+    return value, (str(errors[-1]) if errors else None)
+
+
+def _table() -> dict[str, dict[str, _Grant]]:
+    value, _error = _read()
+    return value if value is not None else {}
+
+
+@dataclass(frozen=True)
+class TableProblem:
+    """授權表的問題：`text` 給群主看（哪個問題、影響什麼）；`denies_all`＝現在每個功能都拿不到工具。"""
+
+    text: str
+    denies_all: bool
+
+
+def table_problem() -> Optional[TableProblem]:
+    """授權表現在的問題，沒問題回 None。照檔案現在的樣子讀（熱讀：沒改就是快取），只讀不寫。"""
+    value, error = _read()
+    where = "settings/tool_access.json"
+    if value is None:
+        if error is None:
+            return TableProblem(f"找不到工具授權表（{where}）：每個功能都一律不給工具", denies_all=True)
+        return TableProblem(f"工具授權表寫壞了、bot 啟動後還沒讀成功過：每個功能都一律不給工具（{error}）", denies_all=True)
+    notes = []
+    if error is not None:
+        notes.append(f"工具授權表寫壞了，沿用上一次讀到的內容（{error}）")
+    missing = [feature for feature in FEATURES if not value.get(feature)]
+    if len(missing) == len(FEATURES):
+        # 讀得進來卻一列都沒有（例如被存成 `{}`）：跟找不到一樣，每個功能都拿不到工具
+        notes.append(f"工具授權表裡一個功能的列都沒有（{where}）：每個功能都一律不給工具")
+        return TableProblem("；".join(notes), denies_all=True)
+    if missing:
+        notes.append(f"工具授權表沒有 {'、'.join(missing)} 的列：這幾個功能一律不給工具"
+                     "（故意關掉的話寫一列空的 categories，這裡就不會報）")
+    return TableProblem("；".join(notes), denies_all=False) if notes else None
 
 
 def audience(*, owner: bool, sponsor: bool) -> str:

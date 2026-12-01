@@ -15,7 +15,7 @@
   個人用完不算；結算日沒設時至少黃、第一句請群主去主控台設，重測也不算好；重測查一次總覽
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
   顯示卡閘門等滿 15 分鐘硬闖中＝紅、別的行程拿著＝黃、bot 自己用＝綠；資料庫原始備份連續失敗 3 次＝紅；
-  Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃；
+  Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃、工具授權表一律不給工具（含一個功能的列都沒有）＝紅、沿用上一次或缺了某幾個功能的列＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃；
   乾爹頻道另外要私人討論串、管理討論串、「釘選訊息」（只有「管理訊息」釘不了）與讀取訊息歷史，缺了紅；
   夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
   （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
@@ -602,6 +602,26 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
                 status = await admin_status.settings_status(self.bot)
             self.assertIn("別款遊戲名單讀不到", status.text)
             self.assertIn("ValidationError", status.text)
+
+    async def test_tool_access_table_problems_show_on_the_settings_line(self):
+        """工具授權表一律不給工具＝紅、沿用上一次或缺了功能的列＝黃，說是哪個問題；沒問題不提。"""
+        self.config.data.update(event_schedule_dry_run=False, ambient_chat_channel_id=33)
+        switch = SimpleNamespace(telegram_filter_mode="on", ambient_search_mode="on", askai_intel_search_mode="on",
+                                 askai_web_search_mode="tool")
+        problem = admin_status.tool_access.TableProblem
+        self.enterContext(mock.patch.object(admin_status, "other_games_problem", return_value=None))
+        with mock.patch.object(admin_status.switches, "current", return_value=switch):
+            with mock.patch.object(admin_status.tool_access, "table_problem", return_value=None):
+                status = await admin_status.settings_status(self.bot)
+            self.assertEqual("ok", status.level, status.text)
+            self.assertNotIn("授權表", status.text)
+            for denies_all, level in ((True, "alert"), (False, "watch")):
+                with self.subTest(denies_all=denies_all):
+                    with mock.patch.object(admin_status.tool_access, "table_problem",
+                                           return_value=problem("工具授權表寫壞了（askai2）", denies_all)):
+                        status = await admin_status.settings_status(self.bot)
+                    self.assertEqual(level, status.level)
+                    self.assertIn("工具授權表寫壞了（askai2）", status.text)
 
     async def test_probe_results_feed_the_status_line(self):
         with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_intel_search_mode="on", ambient_search_mode="off")):

@@ -65,7 +65,7 @@ from services.events import event_scheduler
 from services.relay.base_monitor import SCRAPER_API_URL
 from services.relay.telegram_filter import other_games_problem
 from settings import channel_registry
-from sys_settings import switches
+from sys_settings import switches, tool_access
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import AskAIWebSettings, LLMServiceSettings
 from sys_settings.paths import LOGS_DIR
@@ -823,6 +823,9 @@ async def settings_status(bot) -> Status:
     failed = list(getattr(bot, "failed_extensions", []) or [])
     if failed:
         problems.append(f"指令模組載不起來：{'、'.join(m.rsplit('.', 1)[-1] for m in failed)}")
+    access = tool_access.table_problem()
+    if access is not None:
+        (problems if access.denies_all else watch).append(access.text)
     server = getattr(bot, "_notify_server", None)
     if server is None:
         problems.append("通知伺服器沒起來")
