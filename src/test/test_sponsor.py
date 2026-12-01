@@ -1322,13 +1322,13 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_quota_counts_what_is_left(self):
         text = await self.cog.quota(OWNER)
         self.assertIn("你用了 $2.50／$10.00", text)
-        self.assertIn("大約還能聊 375 則，或問 75 題 /askai 高階", text)
+        self.assertIn("大約還能聊 93 則，或問 75 題 /askai 高階", text)
         self.assertIn("12/01 重置。", text)
         self.assertNotIn("總額度", text, "不給乾爹看共用的總額度")
         self.ledger.today = _today(spent=198.5, person=15.0)
         text = await self.cog.quota(OWNER)
         self.assertIn("你用了 $2.50／$15.00", text, "上限照今天的（最後幾天放寬）")
-        self.assertIn("大約還能聊 75 則", text, "總額剩得比個人少時照總額算")
+        self.assertIn("大約還能聊 18 則", text, "總額剩得比個人少時照總額算")
         self.ledger.fail = True
         with self.assertLogs(sc.logger, "WARNING"):
             self.assertIn("查不到", await self.cog.quota(OWNER))

@@ -39,8 +39,9 @@ class SponsorSettings(BaseSettings):
     effort: str = "medium"
     #: 輸出上限（思考也算在裡面，至少留 16K）
     max_tokens: int = 16000
-    #: 「還能聊幾則、問幾題」用的平均花費（美元）：10 美元約 300～1,000 則聊天、90～100 題 /askai 高階
-    chat_usd_estimate: float = 0.02
+    #: 「還能聊幾則、問幾題」用的平均花費（美元）：聊天每則約 0.08（照串裡實際記的帳，查過情報的一則就在這附近），
+    #: 10 美元約 125 則；/askai 高階 10 美元約 90～100 題
+    chat_usd_estimate: float = 0.08
     askai_usd_estimate: float = 0.1
     #: 交辦研究：單件預算上限（美元）與時間上限（秒）；剩的不到 `research_min_usd` 就不收單（至少要夠一般的花費：
     #: 轉送端點每次請求先照全額估計，預算太小的研究在收尾前就被擋下、沒有報告）
