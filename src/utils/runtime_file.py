@@ -6,7 +6,7 @@
 
 介面：
 - `load(path) -> dict`：讀整份；缺檔或壞檔回空 dict，回傳的是複本，改它不會寫回。
-- `save(path, data)`：整份換掉（呼叫端自己持有完整狀態時用）。
+- `save(path, data)`：整份換掉（呼叫端自己持有完整狀態時用）；寫完丟掉這個檔的熱讀快取，下一次 `load` 一定重讀。
 - `update(path, **fields)`：重讀最新內容、只合併這幾個頂層欄位再寫回（多個地方各寫自己的欄位時用）。
 - 寫入失敗拋例外，要不要吞由呼叫端決定（面板置底吞掉記 log，點名記 log）。
 
@@ -19,6 +19,8 @@
 - 留 JSON 檔、不搬進 SQLite（StateDB）：九個檔加起來不到 10 KB，問題是七套讀寫各自為政，不是容量；搬進資料庫要遷移資料、
   每個檔都要備份與確認，換到的只是少幾個檔。
 - 備份放 `LOGS_DIR/runtime_backup`（和 config.json、字典的備份同一處），不放 `settings/`：備份是歷史紀錄，不該和程式一起掛載。
+- 寫完丟快取：熱讀快取只看修改時間，同一瞬間寫兩次時修改時間一樣，不丟的話之後讀到的是第一次的內容，
+  `update` 還會拿舊內容合併、蓋掉第二次寫的欄位。
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ import os
 from pathlib import Path
 
 from sys_settings.paths import LOGS_DIR
-from utils.hot_files import read_parsed
+from utils.hot_files import forget, read_parsed
 from utils.safe_write import replace_text
 
 #: 每天第一次改寫前備份到這裡；環境變數 `RUNTIME_BACKUP_DIR` 可換（測試套件換成暫存目錄）
@@ -52,6 +54,7 @@ def save(path: str | Path, data: dict, *, backup_dir: str | Path | None = None) 
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     replace_text(path, json.dumps(data, ensure_ascii=False, indent=2),
                  backup_dir=backup_dir if backup_dir is not None else default_backup_dir())
+    forget(path)
 
 
 def update(path: str | Path, *, backup_dir: str | Path | None = None, **fields) -> None:

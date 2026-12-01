@@ -1,4 +1,5 @@
-"""守的底線：狀態 JSON 只有一套讀寫——缺檔與壞檔不炸、改檔即生效、更新只動自己的欄位、寫入先備份且不留半成品。"""
+"""守的底線：狀態 JSON 只有一套讀寫——缺檔與壞檔不炸、改檔即生效、更新只動自己的欄位、寫入先備份且不留半成品；
+同一瞬間寫兩次（修改時間一樣）讀到的也是後一次的。"""
 import json
 import os
 import sys
@@ -49,6 +50,25 @@ class RuntimeFileTests(unittest.TestCase):
         path = Path(self.tmp.name) / "deeper" / "y_runtime.json"
         runtime_file.save(path, {"only": True}, backup_dir=self.backup)
         self.assertEqual({"only": True}, runtime_file.load(path))
+
+    def test_writes_in_the_same_instant_are_both_seen(self):
+        """熱讀快取只看修改時間：同一瞬間寫兩次（修改時間一樣）也要讀到後一次的，`update` 也不能拿舊的合併。"""
+        same = os.stat(self.tmp.name).st_mtime_ns
+
+        def at_same_instant():
+            os.utime(self.path, ns=(same, same))
+
+        runtime_file.save(self.path, {"a": 1}, backup_dir=self.backup)
+        at_same_instant()
+        self.assertEqual({"a": 1}, runtime_file.load(self.path))
+        runtime_file.save(self.path, {"a": 2}, backup_dir=self.backup)
+        at_same_instant()
+        self.assertEqual({"a": 2}, runtime_file.load(self.path))
+        runtime_file.update(self.path, b=3, backup_dir=self.backup)
+        at_same_instant()
+        runtime_file.update(self.path, c=4, backup_dir=self.backup)
+        self.assertEqual({"a": 2, "b": 3, "c": 4}, json.loads(self.path.read_text(encoding="utf-8")),
+                         "後一次合併要拿到前一次寫的欄位")
 
     def test_returned_dict_is_a_copy(self):
         self._write('{"a": {"b": 1}}')
