@@ -5,6 +5,8 @@ requests
 beautifulsoup4
 lxml
 aiohttp
+# utils/safe_fetch：照 aiohttp 正規化網址的方式認要連的主機。原本是 aiohttp 帶進來的，直接用到所以明列
+yarl
 html2text
 fake-useragent
 pydantic>=2.7,<3
@@ -48,6 +50,10 @@ davey>=0.1.0,<0.2.0
 # === MCP（Model Context Protocol）===
 # llm/mcp_server.py：讓 Claude Code 查本地資料（官網公告、論壇）。2.x 起主類別改名為 MCPServer。
 mcp>=2.2,<3
+# services/hermes_tools 用 MCP 低階 server 的型別（套件 mcp-types，版本由 mcp 決定）；它與 llm/mcp_server 都用 uvicorn
+# 開 HTTP server。原本是 mcp 帶進來的，直接用到所以明列
+mcp-types
+uvicorn
 # services/search：建搜尋索引與查詢時簡轉繁（巴哈、PTT 有簡體字的文章，不轉就搜不到）
 opencc>=1.1,<2
 
