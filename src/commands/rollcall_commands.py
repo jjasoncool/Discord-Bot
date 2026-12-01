@@ -36,7 +36,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils.discord_content import edit_screen, guarded_screen
+from utils.discord_content import delete_message, edit_screen, guarded_screen
 from utils.discord_members import (
     addable_role_ids, home_guild, no_home_guild_reason, require_access, resolve_member, role_ids_after, role_ids_changed, role_name,
     role_select_options, roles_by_position,
@@ -538,16 +538,12 @@ class RollCallCommands(commands.Cog):
             return None
         # 私訊頻道重啟後不在快取裡；面板固定在群主私訊，所以快取裡找不到的就是正要發的這個私訊
         old_channel = (self.bot.get_channel(old_channel_id) if old_channel_id else None) or new_channel
-        try:
-            old_msg = await old_channel.fetch_message(old_msg_id)
-            await old_msg.delete()
-        except discord.NotFound:
-            return None   # 已經被手動刪了
-        except discord.HTTPException as exc:
-            logger.warning("幽靈點名：舊面板刪不掉 channel=%s message=%s：%s", old_channel_id, old_msg_id, exc)
-            where = getattr(old_channel, "mention", None) or "私訊"
-            return f"舊面板刪不掉（{where} 的訊息 {old_msg_id}：{exc.text or type(exc).__name__}），請手動刪掉。"
-        return None
+        # 找不到算已經被手動刪了；刪不掉的原因記在 log
+        deletion = await delete_message(old_channel, old_msg_id, what=f"幽靈點名的舊面板（channel={old_channel_id}）", log=logger)
+        if not deletion.failed:
+            return None
+        where = getattr(old_channel, "mention", None) or "私訊"
+        return f"舊面板刪不掉（{where} 的訊息 {old_msg_id}），請手動刪掉。"
 
     async def _post_panel(self, channel, guild: discord.Guild) -> discord.Message:
         embed, view = render_home(self.service, guild)

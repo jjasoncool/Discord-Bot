@@ -1203,23 +1203,120 @@ def _call_name(node: ast.AST) -> str:
     return func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
 
 
+_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def _own_nodes(scope: ast.AST):
+    """`scope`（模組或一個函式）自己的節點，不進巢狀的函式與類別：名字只在同一個函式裡追。"""
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, _SCOPE_NODES):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _scopes(tree: ast.Module):
+    yield tree
+    yield from (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
+
+
+def _bound_names(target: ast.AST) -> set[str]:
+    """賦值、迴圈變數、`x.append(…)` 的收件者裡寫到的名字（`a`、`a, b`、`a[i]`、`a.b` 都算寫到 `a`）。"""
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*map(_bound_names, target.elts))
+    while isinstance(target, (ast.Subscript, ast.Attribute, ast.Starred)):
+        target = target.value
+    return {target.id} if isinstance(target, ast.Name) else set()
+
+
+def _carried_names(scope: ast.AST, carries) -> set[str]:
+    """同一個函式裡帶著某種東西的名字：賦值的值、迴圈（含推導式）跑的對象 `carries(值, 已知的名字)` 成立，寫到的名字
+    就帶著；`x.append(帶著的)`／`extend`／`add`／`insert` 讓 `x` 也帶著。反覆追到不再變（先收進清單再迴圈也追得到）。"""
+    nodes = list(_own_nodes(scope))
+    names: set[str] = set()
+    while True:
+        size = len(names)
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if node.value is not None and carries(node.value, names):
+                    names |= set().union(*map(_bound_names, targets))
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and carries(node.iter, names):
+                names |= _bound_names(node.target)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and node.func.attr in ("append", "extend", "add", "insert", "appendleft")
+                  and any(carries(arg, names) for arg in node.args)):
+                names |= _bound_names(node.func.value)
+        if len(names) == size:
+            return names
+
+
+def _reads_channel(expr: ast.AST, names: set[str]) -> bool:
+    """`expr` 裡有翻頻道（`….history(`／`….pins(`），或用到翻出來的東西（`names`）。"""
+    return any((isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("history", "pins"))
+               or (isinstance(n, ast.Name) and n.id in names) for n in ast.walk(expr))
+
+
+#: 刪訊息的呼叫：一則（`.delete(`、`delete_message(`）與一次刪一批（`delete_messages(`）
+_DELETE_CALLS = ("delete", "delete_message", "delete_messages")
+
+
+def _deletes(node: ast.AST) -> bool:
+    return any(_call_name(n) in _DELETE_CALLS for n in ast.walk(node))
+
+
 def _find_sweep_delete_loops_in_tree(tree: ast.Module) -> list[int]:
-    """翻頻道（`….history(`／`….pins(`）的 `async for` 迴圈裡又刪訊息（`.delete(`、`delete_message(`）。走 AST：
-    翻與刪在不同行，逐行比對看不到。"""
-    found = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.AsyncFor):
-            continue
-        if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("history", "pins")
-                   for n in ast.walk(node.iter)):
-            continue
-        if any(_call_name(n) in ("delete", "delete_message") for stmt in node.body for n in ast.walk(stmt)):
-            found.append(node.lineno)
-    return found
+    """翻頻道（`….history(`／`….pins(`）再刪訊息：直接在翻的迴圈裡刪、先把翻的結果存成變數或收進清單再迴圈刪
+    （含推導式裡刪、`delete_messages(` 一次刪一批），以及 `….purge(`（Discord 自己翻再刪）。走 AST、同一個函式裡
+    追名字：翻與刪在不同行，逐行比對看不到。"""
+    found: set[int] = set()
+    for scope in _scopes(tree):
+        names = _carried_names(scope, _reads_channel)
+        for node in _own_nodes(scope):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "purge":
+                found.add(node.lineno)
+            elif isinstance(node, ast.Call) and _call_name(node) == "delete_messages" and any(
+                    _reads_channel(arg, names) for arg in node.args):
+                found.add(node.lineno)
+            elif isinstance(node, (ast.For, ast.AsyncFor)) and _reads_channel(node.iter, names) and any(
+                    _deletes(stmt) for stmt in node.body):
+                found.add(node.lineno)
+            elif (isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp))
+                  and any(_reads_channel(gen.iter, names) for gen in node.generators) and _deletes(node.elt)):
+                found.add(node.lineno)
+    return sorted(found)
 
 
 def _find_sweep_delete_loops(path: Path) -> list[int]:
     return _find_sweep_delete_loops_in_tree(_parse(path))
+
+
+def _fetched_message(expr: ast.AST, names: set[str]) -> bool:
+    """`expr` 的值就是 `fetch_message(…)` 拿到的那則（`await` 包著、`a or b`、`a if c else b` 也算），或拿到的名字。
+    只看值本身、不看裡面用到什麼：`m.thread` 是另一個東西，刪它不是刪那則訊息。"""
+    while isinstance(expr, ast.Await):
+        expr = expr.value
+    if isinstance(expr, ast.BoolOp):
+        return any(_fetched_message(value, names) for value in expr.values)
+    if isinstance(expr, ast.IfExp):
+        return _fetched_message(expr.body, names) or _fetched_message(expr.orelse, names)
+    return (isinstance(expr, ast.Name) and expr.id in names) or _call_name(expr) == "fetch_message"
+
+
+def _find_fetch_then_delete_in_tree(tree: ast.Module) -> list[int]:
+    """先 `fetch_message(…)` 再 `.delete()`：直接接著刪、或先存成變數再刪（同一個函式裡追名字）。"""
+    found: set[int] = set()
+    for scope in _scopes(tree):
+        names = _carried_names(scope, _fetched_message)
+        found.update(node.lineno for node in _own_nodes(scope)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                     and node.func.attr == "delete" and _fetched_message(node.func.value, names))
+    return sorted(found)
+
+
+def _find_fetch_then_delete(path: Path) -> list[int]:
+    return _find_fetch_then_delete_in_tree(_parse(path))
 
 
 RULES = [
@@ -1791,7 +1888,15 @@ RULES = [
         allowed={"utils/discord_content.py"},
     ),
     Rule(
-        name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、沒有成員快取、刪不掉，各寫一份時總有一份接錯）",
+        name="先 fetch_message 再刪（多打一次 API；找不到、刪不掉、連線斷各寫一份時總有一份漏接）",
+        finder=_find_fetch_then_delete,
+        canonical="utils.discord_content.delete_message(channel, message_id, what=, log=)（只有 id 就照 id 刪，不先讀）",
+        # 沒有例外：要先看內容才決定刪不刪的，翻頻道的用 sweep_bot_messages、照 id 的讀完照樣交給 delete_message
+        allowed=set(),
+    ),
+    Rule(
+        name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、缺權限、沒有成員快取、刪不掉，各寫一份時總有一份接錯）"
+             "：在翻的迴圈裡刪、先存成變數或收進清單再刪、purge",
         finder=_find_sweep_delete_loops,
         canonical="utils.discord_content.sweep_bot_messages(channel, pick, what=, limit=, pins=, skip=, me=, log=) → Swept"
                   "（幾次的合起來用 merge_swept）",
@@ -2033,7 +2138,8 @@ class DiscordUrlFinderTests(unittest.TestCase):
 
 
 class SweepDeleteLoopFinderTests(unittest.TestCase):
-    """「翻頻道再逐則刪只走 sweep_bot_messages」規則的偵測器：翻最近的訊息或釘選、迴圈裡刪的都抓，只翻不刪的不抓。"""
+    """「翻頻道再逐則刪只走 sweep_bot_messages」規則的偵測器：翻最近的訊息或釘選、迴圈裡刪的都抓，先存成變數、
+    先收進清單、推導式裡刪、一次刪一批、purge 也抓；只翻不刪的、照 id 刪不翻的、交給 sweep_bot_messages 的不抓。"""
 
     def _scan(self, src):
         return _find_sweep_delete_loops_in_tree(ast.parse(textwrap.dedent(src)))
@@ -2053,13 +2159,90 @@ class SweepDeleteLoopFinderTests(unittest.TestCase):
         """
         self.assertEqual(self._scan(src), [3, 7, 10])
 
-    def test_ignores_loops_that_only_read(self):
+    def test_catches_history_kept_in_a_variable_or_a_list_and_purge(self):
+        src = """
+            async def a(channel):
+                messages = channel.history(limit=50)
+                async for m in messages:
+                    await m.delete()
+            async def b(thread):
+                found = []
+                async for m in thread.history(limit=None):
+                    if m.author.id == 1:
+                        found.append(m)
+                for m in found:
+                    await m.delete()
+            async def c(channel):
+                stale = [m async for m in channel.pins() if m.author.id == 1]
+                ids = [m.id for m in stale]
+                for mid in ids:
+                    await delete_message(channel, mid, what="x")
+            async def d(channel):
+                await channel.purge(limit=10, check=lambda m: m.author.id == 1)
+            async def e(channel):
+                old = [m async for m in channel.history(limit=5)]
+                await channel.delete_messages(old)
+                await asyncio.gather(*(m.delete() for m in old))
+        """
+        self.assertEqual(self._scan(src), [4, 11, 16, 19, 22, 23])
+
+    def test_ignores_loops_that_only_read_or_delete_by_id(self):
         src = """
             async def a(thread):
+                found = []
                 async for m in thread.history(limit=None):
                     found.append(m)
                 for m in found:
+                    await m.edit(view=None)
+            async def b(channel, ids):
+                for mid in ids:
+                    await delete_message(channel, mid, what="x")
+            async def c(channel):
+                return await sweep_bot_messages(channel, pick, what="x", pins=True)
+            async def d(channel, found):
+                async for m in channel.history(limit=5):
+                    found.append(m.id)
+            async def e(channel, found):
+                for m in found:
                     await m.delete()
+        """
+        self.assertEqual(self._scan(src), [], "名字只在同一個函式裡追：別的函式收的清單不算")
+
+
+class FetchThenDeleteFinderTests(unittest.TestCase):
+    """「照 id 刪一則只走 delete_message」規則的偵測器（先讀再刪那半）：`fetch_message` 直接接 `.delete()`、
+    先存成變數（含 `a or await …fetch_message(…)`）再刪都抓；讀了只改、刪讀到的別的東西、照 id 刪的不抓。"""
+
+    def _scan(self, src):
+        return _find_fetch_then_delete_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_direct_and_stored_fetches(self):
+        src = """
+            async def a(channel, mid):
+                await (await channel.fetch_message(mid)).delete()
+            async def b(channel, mid):
+                old = await channel.fetch_message(mid)
+                await old.delete()
+            async def c(thread, sent, mid):
+                try:
+                    msg = sent.get(mid) or await thread.fetch_message(mid)
+                    again = msg
+                    await again.delete()
+                except discord.NotFound:
+                    pass
+        """
+        self.assertEqual(self._scan(src), [3, 6, 11])
+
+    def test_ignores_edits_other_objects_and_deleting_by_id(self):
+        src = """
+            async def a(channel, mid):
+                msg = await channel.fetch_message(mid)
+                await msg.edit(view=None)
+                await msg.thread.delete()
+            async def b(channel, mid):
+                await delete_message(channel, mid, what="x")
+            async def c(channel, message):
+                await message.delete()
         """
         self.assertEqual(self._scan(src), [])
 

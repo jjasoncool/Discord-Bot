@@ -38,6 +38,7 @@ from services.community.community_lookup_service import (
 )
 from services.source_urls import bahamut_floor_url
 from services.state_db import StateDB
+from utils.discord_content import delete_message
 from utils.discord_threads import fetch_thread
 from utils.panel_bump import PanelBumper
 from sys_settings.paths import runtime_path
@@ -1223,11 +1224,7 @@ class CommunityLookupFlow:
 
             # 刪除舊控制訊息（不管同日跨日都要移到最底）
             if state and state.get("control_msg_id"):
-                try:
-                    old_ctrl = await thread.fetch_message(state["control_msg_id"])
-                    await old_ctrl.delete()
-                except (discord.NotFound, discord.Forbidden):
-                    pass
+                await delete_message(thread, state["control_msg_id"], what="社群查詢的舊控制訊息", log=logger)
 
             # 組新 section 的 embeds
             header_embed = _build_header_embed(
@@ -1339,13 +1336,7 @@ class CommunityLookupFlow:
         msg_ids.extend(slots.get("post_slot_msg_ids") or [])
         msg_ids.extend(slots.get("comment_slot_msg_ids") or [])
         for mid in msg_ids:
-            try:
-                m = await thread.fetch_message(mid)
-                await m.delete()
-            except (discord.NotFound, discord.Forbidden):
-                continue
-            except discord.HTTPException as e:
-                logger.warning("刪除舊 section msg 失敗 mid=%s: %s", mid, e)
+            await delete_message(thread, mid, what="社群查詢的舊 section 訊息", log=logger)
 
     async def _notify_parent(
         self,

@@ -4,6 +4,7 @@ import discord
 from .models import Song
 from .ytdl import YTDLSource
 from .config import read_state, save_state
+from utils.discord_content import delete_message
 from utils.dm_notifier import notify_song_liked
 
 logger = logging.getLogger(__name__)
@@ -267,12 +268,9 @@ class Announcer:
             return
         old_id = self._load_panel_id()
         if old_id:
-            try:
-                old_msg = await channel.fetch_message(old_id)
-                await old_msg.delete()
+            # 刪不掉的只記警告、紀錄照樣清掉：舊面板留在頻道裡要人手動刪
+            if (await delete_message(channel, old_id, what="[Announcer] 舊面板訊息", log=logger)).deleted:
                 logger.info(f"[Announcer] 已清理舊面板訊息: {old_id}")
-            except (discord.NotFound, discord.HTTPException):
-                pass
             self._save_panel_id(None)
 
     async def send_now_playing(self, song: Song):

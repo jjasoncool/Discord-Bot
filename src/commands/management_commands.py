@@ -12,7 +12,7 @@ from discord.ext import commands
 from typing import Optional
 
 from utils.discord_members import home_guild, no_home_guild_reason, require_access
-from utils.discord_content import edit_screen, guarded_screen
+from utils.discord_content import delete_message, edit_screen, guarded_screen
 from utils.discord_members import (
     addable_role_ids, role_ids_after, role_ids_changed, role_name, role_select_options, roles_by_position,
 )
@@ -725,19 +725,10 @@ class ManagementCommands(commands.Cog):
 
         deleted_any = False
         for field_name in message_id_fields:
-            message_id = record.get(field_name)
-            if not message_id:
-                continue
-            try:
-                old_message = await target_channel.fetch_message(int(message_id))
-                await old_message.delete()
-                deleted_any = True
-            except discord.NotFound:
-                logger.info("舊訊息不存在，略過刪除: category=%s field=%s message_id=%s", category, field_name, message_id)
-            except discord.Forbidden:
-                logger.warning("無權限刪除舊訊息: category=%s field=%s message_id=%s", category, field_name, message_id)
-            except Exception as e:
-                logger.error("刪除舊訊息失敗: category=%s field=%s message_id=%s err=%s", category, field_name, message_id, e, exc_info=True)
+            # 找不到算已經刪了；刪不掉的記警告，紀錄照樣清掉（舊的那則要人手動刪）
+            deletion = await delete_message(target_channel, record.get(field_name),
+                                            what=f"舊提交訊息（{category}／{field_name}）", log=logger)
+            deleted_any = deleted_any or deletion.deleted
 
         submissions.pop(record_key, None)
         _save_intro_submission_runtime_config(runtime_data)

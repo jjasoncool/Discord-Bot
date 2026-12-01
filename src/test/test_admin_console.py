@@ -1077,7 +1077,8 @@ class RollCallPanelInDmTests(unittest.IsolatedAsyncioTestCase):
         async def fetch_members(limit=None):
             for m in self.members:
                 yield m
-        self.rollcall_channel = SimpleNamespace(id=77, name="幽靈點名", mention="<#77>", fetch_message=mock.AsyncMock())
+        self.rollcall_channel = SimpleNamespace(id=77, name="幽靈點名", mention="<#77>",
+                                                get_partial_message=mock.Mock(return_value=SimpleNamespace(delete=mock.AsyncMock())))
         self.guild = SimpleNamespace(id=1, name="觀星台", roles=[everyone, *self.roles], fetch_members=fetch_members,
                                      get_role=lambda rid: next((r for r in self.roles if r.id == rid), None),
                                      get_member=lambda uid: next((m for m in self.members if m.id == uid), None),
@@ -1089,7 +1090,7 @@ class RollCallPanelInDmTests(unittest.IsolatedAsyncioTestCase):
         self.panel = SimpleNamespace(id=9001, jump_url="https://discord.com/channels/@me/555/9001",
                                      edit=mock.AsyncMock(), delete=mock.AsyncMock())
         # 私訊頻道：故意沒有 mention（DMChannel 本來就沒有）
-        self.dm = SimpleNamespace(id=555, send=mock.AsyncMock(return_value=self.panel), fetch_message=mock.AsyncMock(return_value=self.panel))
+        self.dm = SimpleNamespace(id=555, send=mock.AsyncMock(return_value=self.panel), get_partial_message=mock.Mock(return_value=self.panel))
         self.data = {"rollcall_channel_id": 77, "rollcall_target_role_ids": [100, 101], "rollcall_exclude_role_ids": [102]}
 
         async def apply(fn, *args, **kwargs):
@@ -1163,11 +1164,11 @@ class RollCallPanelInDmTests(unittest.IsolatedAsyncioTestCase):
         """從伺服器裡按：面板發到自己的私訊、公開頻道那張刪掉、位置記進 runtime、回連結（私訊頻道沒有 mention 也不炸）。"""
         old = SimpleNamespace(delete=mock.AsyncMock())
         self.runtime.admin_panel_message_id, self.runtime.channel_id = 1234, 77
-        self.rollcall_channel.fetch_message = mock.AsyncMock(return_value=old)
+        self.rollcall_channel.get_partial_message = mock.Mock(return_value=old)
         interaction = self.interaction(dm=False)
         await self.cog.open_admin_panel(interaction)
         interaction.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
-        self.rollcall_channel.fetch_message.assert_awaited_once_with(1234)
+        self.rollcall_channel.get_partial_message.assert_called_once_with(1234)
         old.delete.assert_awaited_once()
         sent = self.dm.send.await_args.kwargs
         ids = [c.custom_id for c in sent["view"].children]
@@ -1185,7 +1186,8 @@ class RollCallPanelInDmTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_panel_that_cannot_be_deleted_is_reported_not_swallowed(self):
         self.runtime.admin_panel_message_id, self.runtime.channel_id = 1234, 77
         response = SimpleNamespace(status=403, reason="Forbidden")
-        self.rollcall_channel.fetch_message = mock.AsyncMock(side_effect=discord.Forbidden(response, {"message": "Missing Access"}))
+        stuck = SimpleNamespace(delete=mock.AsyncMock(side_effect=discord.Forbidden(response, {"message": "Missing Access"})))
+        self.rollcall_channel.get_partial_message = mock.Mock(return_value=stuck)
         interaction = self.interaction()
         with self.assertLogs("commands.rollcall_commands", "WARNING"):
             await self.cog.open_admin_panel(interaction)
