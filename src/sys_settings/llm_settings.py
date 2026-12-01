@@ -1287,7 +1287,7 @@ class KnowledgeJobSettings(BaseSettings):
     rich_reasoning_effort: ReasoningEffort = "medium"
 
     #: 兩個時段（本機時區的 時, 分）。晚上避開 00:00 日記、02:30 週日自動重開機、03:00 補算向量；早上在 04:00～07:30
-    #: 維護與 07:40 備份之後。被重啟打斷的那一輪，同一個時段裡再接一次
+    #: 維護之後。被重啟打斷的那一輪，同一個時段裡再接一次
     evening_window: tuple[tuple[int, int], tuple[int, int]] = ((1, 0), (2, 20))
     morning_window: tuple[tuple[int, int], tuple[int, int]] = ((8, 0), (9, 30))
     #: 時段剩不到這麼多秒就不開新的一批（一批做不完會被叫停，錢白花）
@@ -1363,11 +1363,10 @@ class KnowledgeJobSettings(BaseSettings):
     #: 熱度看近幾天的候選紀錄
     heat_days: int = 14
 
-    #: 開寫入（knowledge_mode=on）前至少要照跑不寫做完幾晚；每日備份也要在「備份」那一項是綠的（多久算新照那一項），
-    #: 不然照樣只記不寫
+    #: 開寫入（knowledge_mode=on）前至少要照跑不寫做完幾晚，不到之前照樣只記不寫
     dry_run_nights_before_on: int = 3
 
-    #: 本地補寫：當天幾點前做完（04:00 維護的最後一步，之後 07:40 開始備份）、一晚最多幾個詞、每個詞讀幾頁搜尋結果
+    #: 本地補寫：當天幾點前做完（04:00 維護的最後一步，要在 07:30 維護時段結束前收掉）、一晚最多幾個詞、每個詞讀幾頁搜尋結果
     local_draft_deadline: tuple[int, int] = (7, 20)
     local_draft_max: int = 5
     local_draft_pages: int = 3

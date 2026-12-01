@@ -80,7 +80,7 @@ class Switches(BaseModel):
     knowledge_inject_mode: Literal["off", "on"] = "off"
     #: 夜間資料庫的收集與查證（`llm.ambient.ambient_knowledge`、早晚兩輪的 Hermes 工作）：off＝不收候選、不跑；
     #: dry_run＝白天收候選寫進資料庫（待確認、不發布），早晚照跑、查證，但解釋與升級只記在執行紀錄、不寫進詞義；
-    #: on＝查證通過的自動升可信（備份要先上線；照跑不寫要先做完 `KnowledgeJobSettings.dry_run_nights_before_on` 晚，
+    #: on＝查證通過的自動升可信（照跑不寫要先做完 `KnowledgeJobSettings.dry_run_nights_before_on` 晚，
     #: 不到之前開成 on 也照樣只記不寫）
     knowledge_mode: Literal["off", "dry_run", "on"] = "off"
     #: 夜間資料庫的本地補寫（04:00 維護的最後一步）：晚上那輪連不上線上模型或 Hermes、或今天的錢不夠一批時，由本地模型

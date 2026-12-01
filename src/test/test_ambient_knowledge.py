@@ -32,14 +32,14 @@
     （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
     樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
     手寫的詞不動；用量帳認得這件和它叫的網搜備援是夜間工作（早上那件也是）；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分（扣掉交辦研究答應出去還沒花的）、不到門檻就停並私訊；一批沒答好不標
-    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、這期總額滿或 Hermes 沒回應整輪停、今天夜間的錢在途中用完跟開頭就不夠一樣（做完、留到下一晚、不算失敗）；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算）、備份
-    最近成功過（備份好了、開關不是 on 就解除備份那則警告）；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
+    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、這期總額滿或 Hermes 沒回應整輪停、今天夜間的錢在途中用完跟開頭就不夠一樣（做完、留到下一晚、不算失敗）；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算），
+    不看每日備份；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
   - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
     不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
     沒有任何來源時不叫 Hermes
   - 排程：啟動時夜間跑到一半的工作標中斷、收掉 Hermes 那邊（開關關著也收，交辦研究的不碰）；開關 off 時一次 tick 不碰夜間
     資料庫；時段裡今天還沒跑就跑、跑過不再跑、被重啟打斷的接一次、第二次不接；時段外、時段剩不到一批時不跑；第一次 tick
-    把上次跑中的標失敗；早上、晚上不會同時跑；bot 啟動時有掛上、備份狀態從介面層交下去
+    把上次跑中的標失敗；早上、晚上不會同時跑；bot 啟動時有掛上
   - 本地補寫：開關關、knowledge_mode 關、線上模型的總開關關、晚上那輪做完或是別的原因失敗（Hermes 回 429）、過了截止、
     不是主伺服器、今天已經補寫完一輪（補跑維護時）都不做；寫成待確認的本地草稿（不升），照跑不寫一列都不寫；被刪的樣本不交給本地模型；每個詞之間讓路給
     前景、到截止就停；一個詞出錯只記那個詞、下一個照做，本地模型整個連不上才停；本地模型的輸出格式跟晚上那份同一組欄位
@@ -1194,9 +1194,9 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             return ak.Page(ak._squash(PAGE), "", url)
         return ak.Page("", "抓不到（gone：HTTP 404）", url)
 
-    def deps(self, store, runner, *, backup=True):
+    def deps(self, store, runner):
         return ak.NightDeps(store=store, jobs=_Jobs(), runner=runner, settings=self.settings, now=lambda: NOW,
-                            backup_ok=lambda: backup, session_factory=_Session)
+                            session_factory=_Session)
 
     async def run_evening(self, store, runner, **kw):
         deps = self.deps(store, runner, **kw)
@@ -1300,7 +1300,8 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("write_sense", manual.names())
         self.assertEqual("manual", manual.finished["detail"]["items"][0]["written"])
 
-    async def test_on_waits_for_three_dry_run_nights_and_a_live_backup(self):
+    async def test_on_waits_for_three_dry_run_nights_and_not_for_backups(self):
+        """備份不排程、手動跑：照跑不寫做完 3 晚就寫入，不看備份有沒有成功、也不為備份發警告。"""
         self.mode = "on"
         store = _NightStore(candidates=[_candidate(samples=self.samples)], dry_runs=2)
         outcome, _ = await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))))
@@ -1308,9 +1309,11 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("write_sense", store.names())
         self.assertIn("2 晚", store.finished["detail"]["mode_note"])
         store = _NightStore(candidates=[_candidate(samples=self.samples)], dry_runs=3)
-        outcome, _ = await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))), backup=False)
-        self.assertEqual("dry_run", outcome.mode)
-        self.assertIn(("knowledge", "backup"), [a[:2] for a in self.alerts])
+        outcome, _ = await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))))
+        self.assertEqual("on", outcome.mode)
+        self.assertIn("write_sense", store.names())
+        self.assertIsNone(store.finished["detail"]["mode_note"])
+        self.assertNotIn(("knowledge", "backup"), [a[:2] for a in self.alerts])
 
     async def test_dry_run_nights_that_sent_nothing_do_not_count(self):
         """沒有要查的詞、樣本都濾掉、錢不夠一批的晚上什麼結果都沒看到：不算在「照跑不寫做完幾晚」裡。"""
@@ -1559,7 +1562,7 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
 
     def deps(self, store, runner):
         return ak.NightDeps(store=store, jobs=_Jobs(), runner=runner, settings=self.settings, now=lambda: NOW,
-                            backup_ok=lambda: True, session_factory=_Session)
+                            session_factory=_Session)
 
     async def run_morning(self, store, runner, crawlers=None):
         return await ak.run_morning(self.bot, deps=self.deps(store, runner), deadline=NOW + timedelta(hours=1),
@@ -1724,45 +1727,42 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         await ak.tick(SimpleNamespace(), morning, deps=self.deps(store, morning))
         self.assertEqual(["morning"], [k for k, _ in self.ran])
 
-    def test_windows_avoid_the_diary_reembed_maintenance_backup_and_sunday_reboot(self):
+    def test_windows_avoid_the_diary_reembed_maintenance_and_sunday_reboot(self):
+        from sys_settings.time_settings import MAINTENANCE_END
+
         (es, ee), (ms, me) = self.settings.evening_window, self.settings.morning_window
         self.assertTrue((0, 0) < es and ee < (2, 30), "日記 00:00 之後、週日 02:30 重開機之前（也在 03:00 補算向量之前）")
-        self.assertTrue((7, 40) < ms and ms < me, "04:00～07:30 維護與 07:40 備份之後")
+        self.assertTrue((MAINTENANCE_END.hour, MAINTENANCE_END.minute) < ms and ms < me, "04:00～07:30 維護之後")
 
-    def test_wired_into_the_bot_with_the_backup_state(self):
+    def test_wired_into_the_bot(self):
         with open(os.path.join(SRC_DIR, "discord_bot.py"), encoding="utf-8") as f:
             source = f.read()
-        self.assertIn("ambient_knowledge.schedule_loop(", source)
-        self.assertIn("backup_ok=lambda: admin_status.backup_status(None).level == \"ok\"", source)
+        self.assertIn("ambient_knowledge.schedule_loop(bot)", source)
 
 
-class BackupWarningTests(unittest.IsolatedAsyncioTestCase):
-    """開寫入時備份最近沒成功：發一則警告、先照跑不寫；備份好了（或開關不是 on）就解除，面板那一項不會一直黃著。"""
+class WriteModeTests(unittest.IsolatedAsyncioTestCase):
+    """開寫入的守門只數照跑不寫做完幾晚：做滿了寫入、少一晚照跑不寫並說差幾晚，開關是 dry_run 照原樣，不發警告。
+    04:00 維護叫本地補寫時不帶替身的那條路在 `LocalDraftTests.test_from_maintenance_without_deps_writes_once_enough_nights`。"""
 
     def setUp(self):
         from sys_settings.llm_settings import KnowledgeJobSettings
 
         ak.owner_alerts.reset()
         self.addCleanup(ak.owner_alerts.reset)
-        self.backup = False
-        self.deps = ak.NightDeps(store=_NightStore(dry_runs=5), jobs=_Jobs(), runner=_Runner(),
-                                 settings=KnowledgeJobSettings(), now=lambda: NOW, backup_ok=lambda: self.backup)
+        self.settings = KnowledgeJobSettings()
 
-    def warned(self) -> bool:
-        return any((a.kind, a.key) == (ak.ALERT_KIND, "backup") for a in ak.owner_alerts.active())
+    def deps(self, dry_runs: int):
+        return ak.NightDeps(store=_NightStore(dry_runs=dry_runs), jobs=_Jobs(), runner=_Runner(), settings=self.settings,
+                            now=lambda: NOW)
 
-    async def test_the_warning_clears_once_backups_are_fine(self):
-        self.assertEqual("dry_run", (await ak.write_mode(self.deps, "on"))[0])
-        self.assertTrue(self.warned())
-        self.backup = True
-        self.assertEqual(("on", None), await ak.write_mode(self.deps, "on"))
-        self.assertFalse(self.warned())
-
-    async def test_the_warning_clears_when_the_switch_is_not_on(self):
-        await ak.write_mode(self.deps, "on")
-        self.assertTrue(self.warned())
-        self.assertEqual(("dry_run", None), await ak.write_mode(self.deps, "dry_run"))
-        self.assertFalse(self.warned())
+    async def test_on_writes_once_enough_dry_run_nights_are_done(self):
+        enough = self.settings.dry_run_nights_before_on
+        self.assertEqual(("on", None), await ak.write_mode(self.deps(enough), "on"))
+        mode, note = await ak.write_mode(self.deps(enough - 1), "on")
+        self.assertEqual("dry_run", mode)
+        self.assertIn(f"{enough - 1} 晚", note)
+        self.assertEqual(("dry_run", None), await ak.write_mode(self.deps(enough), "dry_run"))
+        self.assertEqual([], ak.owner_alerts.active())
 
 
 class RoundLockTests(unittest.IsolatedAsyncioTestCase):
@@ -1849,7 +1849,7 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
 
     async def draft(self, store, llm, deadline=None):
         deps = ak.NightDeps(store=store, jobs=_Jobs(), runner=_Runner(), settings=self.settings,
-                            now=lambda: self.clock[0], backup_ok=lambda: True, session_factory=_Session)
+                            now=lambda: self.clock[0], session_factory=_Session)
         return await ak.local_drafts(self.guild, deadline=deadline or NOW.replace(hour=7, minute=20), model="本地模型",
                                      deps=deps, llm=llm, search=self.search)
 
@@ -1869,6 +1869,20 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("本地模型", call.kwargs["model"])
         self.assertEqual("local", store.calls[[n for n, *_ in store.calls].index("start_run")][1][0])
         self.assertEqual([], store.marked, "本地補寫不標查過：晚上照樣要交給線上模型")
+
+    async def test_from_maintenance_without_deps_writes_once_enough_nights(self):
+        """04:00 維護叫本地補寫時不帶 deps（正式的存放、設定由 `_deps` 補上）：照跑不寫做滿了一樣寫入。開寫入的守門
+        不能看只有介面層交得進來的東西，不然這條路永遠只記不寫。"""
+        store, real = self.store(), ak.NightDeps
+        with mock.patch.object(ak, "NightDeps", lambda: real(now=lambda: self.clock[0])), \
+                mock.patch.object(ak, "KnowledgeStore", return_value=store), \
+                mock.patch("services.hermes_jobs.HermesJobStore", _Jobs), mock.patch.object(ak, "_RUNNER", _Runner()), \
+                mock.patch("utils.safe_fetch.public_only_session", _Session):
+            written = await ak.local_drafts(self.guild, deadline=NOW.replace(hour=7, minute=20), model="本地模型",
+                                            llm=self.llm(GOOD_ITEM), search=self.search)
+        self.assertEqual(1, written)
+        self.assertEqual("on", store.calls[[n for n, *_ in store.calls].index("start_run")][2]["mode"])
+        self.assertEqual(1, len([c for c in store.calls if c[0] == "write_sense"]))
 
     async def test_dry_run_writes_no_draft(self):
         self.switch.knowledge_mode = "dry_run"

@@ -1771,7 +1771,7 @@ class PersonalityCommands(commands.Cog):
         """近 `KNOWLEDGE_RECENT_DAYS` 天夜間查證後自動升成可信的詞義，新的在前；主控台列給群主退回。
         開關都關著（不讀、不建表）或讀不到（原因在 log）時回要顯示的一句。照跑不寫時資料庫裡沒有新升的，改回 `WouldPromote`：
         近幾天晚上那輪記下「會升」的條目（沒寫進去，沒有退回鈕）。照跑不寫的時候有兩種：開關是 dry_run，或開關是 on、但開寫入
-        的守門（照跑不寫的晚數不夠、備份最近沒成功）讓最近一輪還在照跑不寫，這時這週也還沒有新升的。"""
+        的守門（照跑不寫的晚數不夠）讓最近一輪還在照跑不寫，這時這週也還沒有新升的。"""
         if ambient_knowledge.switched_off():
             return KNOWLEDGE_OFF
         since = (now or datetime.now(APP_TZ)) - timedelta(days=KNOWLEDGE_RECENT_DAYS)

@@ -15,7 +15,7 @@
   `settings.channel_registry`（夜間不讀的頻道）。上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
   把回傳的幾行交給 `generate_reply(knowledge_context=)`；主控台（`commands.llm_commands.PersonalityCommands`）退回叫
   `invalidate`、清單用 `category_label`；狀態面板（`commands.admin_status`）讀 `snapshot`、`last_outcomes`，兩邊都先問
-  `switched_off`；`discord_bot` 掛 `schedule_loop`（備份有沒有成功由它交進來）；04:00 維護（`llm.persona.daily_maintenance`）
+  `switched_off`；`discord_bot` 掛 `schedule_loop`；04:00 維護（`llm.persona.daily_maintenance`）
   第 ⑤ 步叫 `collect_slang`、第 ⑥ 步叫 `local_drafts`。
 
 介面：
@@ -56,7 +56,7 @@
   `last_outcomes()`（這個行程裡各種最近一輪）；`job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
   常數 `FEATURE_EVENING`、`FEATURE_MORNING`（用量帳定義的夜間功能代號，這裡沿用）、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
-- 排程：`schedule_loop(bot, backup_ok=)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
+- 排程：`schedule_loop(bot)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
   `next_window_start`。
 
 規則：
@@ -86,9 +86,8 @@
   線上模型或 Hermes 的金鑰不齊記一輪失敗並私訊群主。錢每輪問用量帳今天夜間還能花多少（`_budget_today` 是唯一叫它的地方），
   晚上先替還沒跑的早上留一份，剩的照詞數分給每一批（分到的不到 `min_batch_usd` 時給 `min_batch_usd`），剩的不到
   `min_batch_usd` 就不開新的一批並私訊一次。
-- 開寫入（on）也先照跑不寫，直到照跑不寫的晚上那輪做完 `dry_run_nights_before_on` 晚（真的核對過詞的晚上才算）、
-  而且每日備份最近成功過。照跑不寫時
-  詞、別名、詞義、佐證、事件、人物、熱度一列都不寫，結果只記在執行紀錄的 detail（主控台列「會升」的那幾條）。
+- 開寫入（on）也先照跑不寫，直到照跑不寫的晚上那輪做完 `dry_run_nights_before_on` 晚（真的核對過詞的晚上才算）。
+  照跑不寫時詞、別名、詞義、佐證、事件、人物、熱度一列都不寫，結果只記在執行紀錄的 detail（主控台列「會升」的那幾條）。
 - 送出前每則訊息重讀原始訊息表：被刪的、別的伺服器的、內文已經沒有這個詞的不送，改過的用現在的內容；頻道要讀得到
   （排除的、私人討論串、快取裡找不到的討論串都不讀，找不到的另外數）；提及、自訂表情、防雷拿掉，不送 Discord id、作者、
   人物卡。外人寫的字一律包在標籤裡、尖括號換成全形，工作說明寫明標籤裡是資料；工作包只放工作的 input。
@@ -107,6 +106,7 @@
 - 本地補寫的觸發：連不上線上模型或 Hermes、額度滿、今天的錢不夠一批；Hermes 回 429（件數設太小）與群主關掉線上模型都不補。
   一天只補寫一輪（做完的那輪才算）：群主補跑 04:00 維護時不多寫，一晚最多 `local_draft_max` 個。
 - 重啟打斷的那一輪，同一個時段裡接一次：查過的已經標了、錢從用量帳算進今天，不會多花也不會漏詞。
+- 開寫入不看每日備份有沒有成功：備份不排程、手動跑，看它的話開成 on 也一直只記不寫。
 """
 from __future__ import annotations
 
@@ -1334,13 +1334,12 @@ _sleep = asyncio.sleep
 
 @dataclass
 class NightDeps:
-    """一輪用到的東西（測試換成替身）：夜間資料庫、Hermes 工作表、跑工作的、設定、現在幾點、備份有沒有在跑、開網頁連線的。"""
+    """一輪用到的東西（測試換成替身）：夜間資料庫、Hermes 工作表、跑工作的、設定、現在幾點、開網頁連線的。"""
     store: Any = None
     jobs: Any = None
     runner: Any = None
     settings: Any = None
     now: Callable[[], datetime] = field(default=lambda: datetime.now(APP_TZ))
-    backup_ok: Optional[Callable[[], bool]] = None
     session_factory: Optional[Callable[[], Any]] = None
 
 
@@ -1674,22 +1673,14 @@ def dry_run_nights(store) -> int:
 
 
 async def write_mode(deps: NightDeps, mode: str) -> tuple[str, Optional[str]]:
-    """開關是 on 也先照跑不寫，直到兩件事都成立：照跑不寫的晚上那輪已經做完 `dry_run_nights_before_on` 晚（`dry_run_nights`：
-    真的核對過詞的才算）、每日備份最近
-    成功過（`backup_ok`，由介面層交進來：備份狀態檔只有狀態面板在讀；沒交、看不出來都算沒有）。回（這一輪的模式, 為什麼
-    沒寫入）。備份那則警告在不用看備份（開關不是 on）、或備份好了的時候解除：不然面板那一項一直黃著。"""
+    """開關是 on 也先照跑不寫，直到照跑不寫的晚上那輪已經做完 `dry_run_nights_before_on` 晚（`dry_run_nights`：真的核對過詞的
+    才算）。回（這一輪的模式, 為什麼沒寫入）。"""
     if mode != "on":
-        owner_alerts.resolve(ALERT_KIND, "backup")
         return mode, None
     s = deps.settings
     done = await asyncio.to_thread(dry_run_nights, deps.store)
     if done < s.dry_run_nights_before_on:
         return "dry_run", f"照跑不寫才做完 {done} 晚（要 {s.dry_run_nights_before_on} 晚才寫入）"
-    if deps.backup_ok is None or not deps.backup_ok():
-        owner_alerts.emit(ALERT_KIND, "backup", "📚 夜間資料庫的開關是 on，但每日備份最近沒有成功："
-                                                "先照跑不寫，備份好了下一輪就會寫入", severity="warning")
-        return "dry_run", "每日備份最近沒有成功，先只記不寫"
-    owner_alerts.resolve(ALERT_KIND, "backup")
     return "on", None
 
 
@@ -2427,12 +2418,11 @@ async def tick(bot, now: datetime, *, deps: NightDeps) -> datetime:
     return next_window_start(deps.now(), s)
 
 
-async def schedule_loop(bot, *, backup_ok: Optional[Callable[[], bool]] = None) -> None:
-    """先收掉上次跑到一半的夜間工作，再照早晚兩個時段跑（`run_due_loop`，給 `supervise`）。`backup_ok` 由介面層交進來：
-    每日備份最近有沒有成功（開寫入的守門要看）。"""
+async def schedule_loop(bot) -> None:
+    """先收掉上次跑到一半的夜間工作，再照早晚兩個時段跑（`run_due_loop`，給 `supervise`）。"""
     from utils.due_loop import run_due_loop
 
-    deps = _deps(NightDeps(backup_ok=backup_ok))
+    deps = _deps(None)
     await recover_jobs(deps)
     await run_due_loop("夜間資料庫", lambda at: tick(bot, at, deps=deps), max_sleep=3600, retry_after=600,
                        now=lambda: datetime.now(APP_TZ))

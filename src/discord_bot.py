@@ -342,10 +342,7 @@ def _start_background_loops() -> None:
                 "每日維護排程已啟動（每日 04:00 UTC+8，含啟動補跑檢查）")
     _start_once("_diary_task", "日記排程", lambda: ambient_diary.schedule_loop(bot),
                 "AI 日記定期排程已啟動（每日 00:00 UTC+8）")
-    # 夜間資料庫：開寫入前要看每日備份最近有沒有成功，備份的狀態只有狀態面板在讀，從這裡交下去
-    _start_once("_knowledge_task", "夜間資料庫排程",
-                lambda: ambient_knowledge.schedule_loop(
-                    bot, backup_ok=lambda: admin_status.backup_status(None).level == "ok"),
+    _start_once("_knowledge_task", "夜間資料庫排程", lambda: ambient_knowledge.schedule_loop(bot),
                 "夜間資料庫排程已啟動（晚上與早上各一個時段，開關 knowledge_mode）")
     _start_once("_name_parts_task", "群友名字片段匯出",
                 lambda: periodic(_NAME_PARTS_EVERY, _export_member_name_parts, name="群友名字片段匯出",
