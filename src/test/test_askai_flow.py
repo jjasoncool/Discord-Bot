@@ -1049,15 +1049,17 @@ class HermesToolPlanTests(unittest.IsolatedAsyncioTestCase):
     async def test_everything_on(self):
         plan = self.plan()
         self.assertEqual({"mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
-                          "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"}, set(plan.allowed))
+                          "mcp__intel__read_webpage", "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"},
+                         set(plan.allowed))
         self.assertEqual({"chat_search", "read_images"}, set(plan.tool_names))
         self.assertEqual("chat_search 跑了", await plan.runner.execute("chat_search", {"query": "好了啦"}))
         self.assertEqual("read_images 跑了", await plan.runner.execute("read_images", {"id": "ptt:1"}))
-        order = [plan.rules.index(text) for text in ("【情報規則】", "【網搜規則】", "【聊天規則】", "【讀圖規則】")]
-        self.assertEqual(sorted(order), order, "規則照直接打 Claude 的順序接")
+        order = [plan.rules.index(text) for text in ("【情報規則】", "【網搜規則】", "【讀網頁】", "【聊天規則】", "【讀圖規則】")]
+        self.assertEqual(sorted(order), order, "規則照直接打 Claude 的順序接，讀網頁接在網搜後面")
         last = plan.rules.splitlines()[-1]
         for pair in ("search＝mcp__intel__search", "fetch＝mcp__intel__fetch", "web_search＝mcp__intel__internet_search",
-                     "chat_search＝mcp__bot_chat__chat_search", "read_images＝mcp__bot_images__read_images"):
+                     "read_webpage＝mcp__intel__read_webpage", "chat_search＝mcp__bot_chat__chat_search",
+                     "read_images＝mcp__bot_images__read_images"):
             self.assertIn(pair, last)
 
     async def test_switched_off_tools_are_not_allowed(self):
@@ -1067,7 +1069,9 @@ class HermesToolPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("【讀圖規則】", plan.rules)
         plan = self.plan(web=False)     # 網搜是關鍵字模式（已經先查好放進提示詞）或關著
         self.assertNotIn("mcp__intel__internet_search", plan.allowed)
+        self.assertNotIn("mcp__intel__read_webpage", plan.allowed, "讀網頁跟網搜同一個開關")
         self.assertNotIn("web_search＝", plan.rules)
+        self.assertNotIn("【讀網頁】", plan.rules)
         plan = self.plan(intel="off", web=False, image=False)
         self.assertEqual({"mcp__bot_chat__chat_search"}, set(plan.allowed))
         self.assertNotIn("【情報規則】", plan.rules)

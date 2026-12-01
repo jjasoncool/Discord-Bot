@@ -5,7 +5,7 @@
     條目名稱跟 bot 的設定一樣
   - 授權表：正式那份讀得進來；寫壞了（不是 JSON、功能／對象／類別／工具名打錯、少了 categories、多了欄位）整份不收、
     沿用上一次的好內容、同一份壞檔只記一次 warning；bot 啟動後還沒讀成功過、或檔案不見，一律不給工具；`_` 開頭的是說明
-  - 每個功能 × 對象拿到的工具跟收斂前一樣
+  - 每個功能 × 對象拿到的工具跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁
   - 對象：群主照群主那列、沒有就照乾爹、再沒有就照所有人；夜間（system）不往下找；/askai 怎麼判斷群主與乾爹；
     交辦研究下單的是群主時照群主那列
   - 開關關掉拿不到、授權表沒給的開關開著也拿不到（/askai、高階交給 Hermes、乾爹串、插話）；關鍵字模式的網搜也照授權表
@@ -205,12 +205,13 @@ class TableFileTests(unittest.TestCase):
 
 
 class CurrentBehaviorTests(unittest.TestCase):
-    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣。"""
+    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁。"""
 
-    def test_each_feature_and_audience_gets_what_it_got_before(self):
+    def test_each_feature_and_audience_gets_what_it_got_before_plus_read_webpage_for_the_chat_profile(self):
         for (feature, who), before in BEFORE.items():
             with self.subTest(feature=feature, audience=who):
-                self.assertEqual(before, set(tool_access.allowed_tools(feature, who)))
+                added = {"read_webpage"} if feature in CHAT_PROFILE_FEATURES else set()
+                self.assertEqual(before | added, set(tool_access.allowed_tools(feature, who)))
 
     def test_features_only_sponsors_reach_give_everyone_else_nothing(self):
         for feature in ("askai_premium", "sponsor_chat", "research"):
@@ -218,12 +219,12 @@ class CurrentBehaviorTests(unittest.TestCase):
         for who in ("owner", "sponsor", "everyone"):
             self.assertEqual(frozenset(), tool_access.allowed_tools("nightly", who), "夜間只有 system 那列")
 
-    def test_the_chat_profile_gets_the_old_relay_list(self):
+    def test_the_chat_profile_gets_the_old_relay_list_plus_read_webpage(self):
         union = set()
         for feature in CHAT_PROFILE_FEATURES:
             for who in tool_access.AUDIENCES:
                 union |= tool_access.wire_names(tool_access.allowed_tools(feature, who))
-        self.assertEqual(BEFORE_CHAT_WIRE, union)
+        self.assertEqual(BEFORE_CHAT_WIRE | {"mcp__intel__read_webpage"}, union)
 
 
 class AudienceTests(unittest.TestCase):
@@ -298,7 +299,7 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
         premium = await self.tools(h, model="claude-opus-5-5")
         self.assertEqual(tool_access.allowed_tools("askai_premium", "sponsor"), premium.allowed)
         self.assertEqual(tool_access.wire_names(premium.allowed), lc.hermes_tool_plan(premium).allowed,
-                         "高階交給 Hermes 的就是授權表給的")
+                         "高階交給 Hermes 的就是授權表給的（含讀網頁）")
         thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat")
         self.assertEqual(tool_access.allowed_tools("sponsor_chat", "sponsor"), thread.allowed)
 
@@ -328,7 +329,7 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fetch＝", plan.rules)
         thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat")
         self.assertEqual(dict(intel=False, web=True, chat=False, image=False), self.offered(thread))
-        self.assertEqual({"mcp__intel__internet_search"}, set(lc.hermes_tool_plan(thread).allowed))
+        self.assertEqual({"mcp__intel__internet_search", "mcp__intel__read_webpage"}, set(lc.hermes_tool_plan(thread).allowed))
 
     async def test_the_tool_loop_passes_the_table_to_the_intel_client(self):
         h = self.harness(on=True)

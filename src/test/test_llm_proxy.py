@@ -822,6 +822,16 @@ class RelayChatToolTests(RelayTestBase):
         self.assertEqual(["mcp__intel__search"], [t["name"] for t in self.upstream.requests[-1][1]["tools"]])
         self.assertEqual(([], None), (self.alerts, self.job.failure))
 
+    async def test_chat_jobs_get_what_the_table_gives_sponsors_including_read_webpage(self):
+        from sys_settings import tool_access
+
+        self.job.allowed_tools = tool_access.wire_names(tool_access.allowed_tools("sponsor_chat", "sponsor"))
+        names = ("mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search", "mcp__intel__read_webpage",
+                 "mcp__bot_chat__chat_search", "mcp__bot_images__read_images")
+        self.assertEqual(200, (await self.post(self.body(tools=self.tools(*names)))).status)
+        self.assertEqual(list(names), [t["name"] for t in self.upstream.requests[-1][1]["tools"]])
+        self.assertEqual([], self.alerts)
+
     async def test_an_extra_tool_refuses_the_whole_request(self):
         self.job.allowed_tools = frozenset({"mcp__intel__search"})
         with self.assertLogs(llm_proxy.logger, "WARNING"):

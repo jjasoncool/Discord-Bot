@@ -77,13 +77,14 @@ secrets:
 
 # 每個條目都關 resources、prompts：不然 Hermes 會多加四個通用工具
 mcp_servers:
-  # 情報搜尋三個工具；X-Hermes-Profile 讓這條連線不和預設 profile 共用
+  # 情報搜尋與出網的四個工具（include 要跟授權表給乾爹串、/askai 高階的一致，測試核對）；
+  # X-Hermes-Profile 讓這條連線不和預設 profile 共用
   intel:
     url: "http://search-mcp:8765/mcp"
     headers:
       X-Hermes-Profile: chat
     tools:
-      include: [search, fetch, internet_search]
+      include: [search, fetch, internet_search, read_webpage]
       resources: false
       prompts: false
   # bot 的工具端點（聊天搜尋、讀圖）；timeout 要和 bot 的 tools_hermes_timeouts 一樣

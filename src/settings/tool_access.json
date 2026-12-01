@@ -24,14 +24,14 @@
     "everyone": {"categories": ["local", "network"], "except": ["read_webpage"]}
   },
 
-  "_askai_premium": "/askai 高階（交給 Hermes 的對話）。改了這列或 sponsor_chat，config/hermes/chat/config.yaml 的 include 要跟著改、重啟 hermes（測試核對兩邊一致）",
+  "_askai_premium": "/askai 高階（交給 Hermes 的對話）。改了這列或 sponsor_chat，config/hermes/chat/config.yaml 的 include 要跟著改、重啟 hermes（測試核對兩邊一致）；讀網頁跟網路搜尋同一個開關（askai_web_search_mode 是 tool 才有）",
   "askai_premium": {
-    "sponsor": {"categories": ["local", "network"], "except": ["read_webpage"]}
+    "sponsor": {"categories": ["local", "network"], "except": []}
   },
 
   "_sponsor_chat": "乾爹串（交給 Hermes 的對話；Claude 用不了改由本地接手時也是這列，本地模型沒有讀網頁）",
   "sponsor_chat": {
-    "sponsor": {"categories": ["local", "network"], "except": ["read_webpage"]}
+    "sponsor": {"categories": ["local", "network"], "except": []}
   },
 
   "_research": "交辦研究（Hermes 預設 profile）：那份設定沒接 bot 的工具端點，聊天紀錄搜尋與讀圖暫不給。研究與夜間的工具藏在 Hermes 的工具搜尋後面，轉送端點照這裡會擋下的目前只記 log、不擋",
