@@ -16,6 +16,7 @@
 - 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
   顯示卡閘門等滿 15 分鐘硬闖中＝紅、別的行程拿著＝黃、bot 自己用＝綠；資料庫原始備份連續失敗 3 次＝紅；
   Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃；
+  乾爹頻道另外要私人討論串、管理討論串、「釘選訊息」（只有「管理訊息」釘不了）與讀取訊息歷史，缺了紅；
   夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
   （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
@@ -449,12 +450,26 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_sponsor_channel_needs_the_thread_permissions(self):
         self.registry.append(ChannelSetting("乾爹頻道", TEXT, "sponsor_channel_id", discord.Color.magenta(), "乾爹"))
         self.config.data["sponsor_channel_id"] = 11
-        self.channel_perms[11] = perms(create_private_threads=True, manage_threads=True, manage_messages=True)
+        full = dict(create_private_threads=True, manage_threads=True, pin_messages=True, read_message_history=True)
+        self.channel_perms[11] = perms(**full)
         self.assertEqual("ok", (await admin_status.discord_perm_status(self.bot)).level)
-        self.channel_perms[11] = perms(create_private_threads=False, manage_threads=True, manage_messages=False)
+
+        # Discord 把釘選從「管理訊息」拆出來了：只有管理訊息釘不了
+        self.channel_perms[11] = perms(**{**full, "pin_messages": False, "manage_messages": True})
+        status = await admin_status.discord_perm_status(self.bot)
+        self.assertEqual("alert", status.level, "只有管理訊息要紅")
+        self.assertIn("乾爹頻道（<#11>）缺「釘選訊息」", status.text)
+
+        # 翻殘留面板、讀釘選都要讀取訊息歷史
+        self.channel_perms[11] = perms(**{**full, "read_message_history": False})
         status = await admin_status.discord_perm_status(self.bot)
         self.assertEqual("alert", status.level)
-        self.assertIn("乾爹頻道（<#11>）缺「建立私人討論串、管理訊息（釘選）」", status.text)
+        self.assertIn("乾爹頻道（<#11>）缺「讀取訊息歷史」", status.text)
+
+        self.channel_perms[11] = perms(**{**full, "create_private_threads": False, "pin_messages": False})
+        status = await admin_status.discord_perm_status(self.bot)
+        self.assertEqual("alert", status.level)
+        self.assertIn("乾爹頻道（<#11>）缺「建立私人討論串、釘選訊息」", status.text)
         self.assertNotIn("官方文章更新（<#11>）缺", status.text, "別的功能綁同一個頻道不另外要求")
 
     async def test_list_items_are_skipped_by_the_channel_checks(self):

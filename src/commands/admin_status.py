@@ -129,9 +129,12 @@ _PERMS_FORUM = {"must": (("view_channel", "看頻道"), ("send_messages", "發�
                          ("embed_links", "嵌入連結")), "nice": (("attach_files", "附加檔案"),)}
 _PERMS_VOICE = {"must": (("view_channel", "看頻道"), ("connect", "連接"), ("speak", "說話")), "nice": ()}
 _PERMS_BY_TYPE = {discord.ChannelType.forum: _PERMS_FORUM, discord.ChannelType.voice: _PERMS_VOICE}
-#: 個別功能另外要的權限（頻道登記的 key → 缺了就是紅）：乾爹頻道要開私人討論串、在串裡回話、封存多開的串、釘選隱私說明
+#: 個別功能另外要的權限（頻道登記的 key → 缺了就是紅）：乾爹頻道要開私人討論串、在串裡回話、封存多開的串、釘選說明、
+#: 翻最近的訊息與釘選（清殘留面板、舊說明、釘選通知）。釘選只看「釘選訊息」：Discord 已經把它從「管理訊息」拆出來，
+#: 只有管理訊息釘不了
 _PERMS_EXTRA = {"sponsor_channel_id": (("create_private_threads", "建立私人討論串"), ("send_messages_in_threads", "在討論串發送訊息"),
-                                       ("manage_threads", "管理討論串"), ("manage_messages", "管理訊息（釘選）"))}
+                                       ("manage_threads", "管理討論串"), ("pin_messages", "釘選訊息"),
+                                       ("read_message_history", "讀取訊息歷史"))}
 
 
 def _stamp(at: Optional[float] = None) -> str:
