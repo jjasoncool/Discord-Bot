@@ -1,5 +1,5 @@
-"""管理主控台：群主的管理操作都在一則訊息上輪流顯示幾個畫面（主選單、機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、AI、Claude 用量、交易看板），
-每個畫面都有「回主控台」，操作結果寫在畫面最上面一行；私訊與伺服器裡同一份，重啟後按鈕照樣能按。
+"""管理主控台：群主的管理操作都在一則訊息上輪流顯示幾個畫面（主選單、機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、AI、Claude 用量、交易看板、
+別人的伺服器），每個畫面都有「回主控台」，操作結果寫在畫面最上面一行；私訊與伺服器裡同一份，重啟後按鈕照樣能按。
 
 架構定位：介面層（commands）的 view 與流程，沒有自己的 cog。
   上層：`commands.management_commands`（/server_manager、/server_info 進來；`cog_load` 登記這裡的 DynamicItem）。
@@ -7,7 +7,7 @@
   是它們 import 這裡；這裡要畫它們時才載入，模組層不互相 import）、各功能的 cog（用 `interaction.client.get_cog` 取，不 import：
   `ManagementCommands.open_roles`、`ArticleCommands` 的 `monitor_status_text`／`api_test_report`／`resend_result`／`baha_sync_result`、
   `RollCallCommands.deliver_admin_panel`、`PersonalityCommands` 的 `write_diary_now`／`start_persona_test`／
-  `knowledge_promoted`／`revert_knowledge`）、
+  `knowledge_promoted`／`revert_knowledge`、`OwnerAlertCommands` 的 `foreign_guilds`／`decide_guild_access`）、
   `utils.discord_content`（換畫面、錯誤邊界、訊息上的 custom_id、翻私訊清舊主控台）、`utils.discord_members`（群主檢查、私訊裡找伺服器、取成員）。
 
 介面：
@@ -18,7 +18,8 @@
   `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, budget)`：
   Claude 用量畫面（這期起訖與還能用幾天、總額已用與兩個工作區各用多少、起點、每人上限、替乾爹留的、夜間今天還能花的、
   各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
-  「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）。
+  「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）；
+  `render_guilds(entries, notice=, page=, busy=)`：別人的伺服器（名稱、擁有者、人數、處置，每個一排「留著」「退出」）。
 - `dispatch(interaction, screen, action=, page=)`：按鈕按下去的入口（檢查群主、找伺服器、換畫面、錯誤邊界）。
 - `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
   伺服器資訊兩顆、角色管理三顆）的 custom_id，按了把那則訊息換成主控台；`DYNAMIC_ITEMS` 給 cog_load 登記。
@@ -40,6 +41,8 @@
 - 「本週新升的知識」一顆按鈕退回一條、不再確認：退回只改狀態、列還在，按錯了把狀態改回可信就好；
   退回後畫面重列、回第一頁（頁碼欄位放的是詞義 id）。
 - 人格 agent 測試與立即寫日記都在背景跑、結果私訊一行（等模型可能超過互動 token 的 15 分鐘，畫面不能停在「處理中」），主控台只講「開始跑了」。
+- 別人的伺服器：「留著」「退出」與那則私訊上的按鈕是同一份處置（`OwnerAlertCommands.decide_guild_access`），這裡只畫畫面；
+  按鈕的頁碼欄位放的是伺服器 id，按完重列、回第一頁（還沒決定的排前面，剛處置的那個位置也變了）。
 - 同一則訊息的 custom_id 不能重複（Discord 整則退件、錯誤看不出哪兩顆撞）：`screen_view` 組畫面時就擋，翻頁按鈕只在超過一頁時放。
 - 私訊裡清舊主控台認的是按鈕的 custom_id：主控台自己的、舊版選單的，和停在子畫面時的頻道綁定／角色管理／機器人狀態按鈕；
   警報私訊（`owner:retest:`）與點名面板（`rollcall:`）是別的訊息，刻意不認。
@@ -64,7 +67,8 @@ from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
 from utils.discord_content import (DISCORD_IO_ERRORS, edit_screen, guarded_screen, message_custom_ids, split_message,
                                    sweep_bot_messages)
-from utils.discord_members import home_guild, no_home_guild_reason, require_access, resolve_member
+from utils.discord_members import (FOREIGN_GUILD_IDLE, GUILD_ACCESS_CHOICES, home_guild, no_home_guild_reason,
+                                   require_access, resolve_member)
 from utils.utils import ChannelConfig, paginate, safe_send_interaction_message
 
 logger = logging.getLogger(__name__)
@@ -93,6 +97,7 @@ ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("ai", "AI", "立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識", "開啟"),
     ("claude", "Claude 用量", "這期花了多少、各功能與誰用得多、今天的 Claude 網搜、設定結算日", "開啟"),
     ("market", "交易看板", "還沒結束的交易、每位觀星者要處理幾筆、週報沒送到的", "開啟"),
+    ("guilds", "別人的伺服器", "別人把機器人拉進去的伺服器：誰的、幾個人、留著或退出", "開啟"),
 )
 _RESEND_KINDS = (("article", "官網公告（文章 ID）"), ("fb", "FB 貼文（資料庫 ID）"),
                  ("it_article", "IT 文章（hkepc_id）"), ("telegram", "Telegram（db id 或 msg #id）"))
@@ -661,10 +666,79 @@ async def _open_market(interaction, guild, action, page) -> None:
         await edit_screen(interaction, view=render_market(text, sellers, page=page if action == "page" else 0))
 
 
+# ── 別人的伺服器 ──
+
+#: 別人的伺服器一頁幾個（每個一段文字加一排兩顆按鈕＝4 個元件；一則最多 40 個，另外留翻頁與回去）
+GUILDS_PAGE_SIZE = 5
+#: 清單與處置在這個 cog 身上（私訊上的「留著」「退出」也走它）
+_GUILDS_COG = "OwnerAlertCommands"
+_GUILDS_FOOTNOTE = (f"-# 機器人在這些伺服器{FOREIGN_GUILD_IDLE}{GUILD_ACCESS_CHOICES}"
+                    "只裝了指令、機器人本人不在的伺服器列不出來。")
+
+
+def _guild_line(entry) -> str:
+    """一個伺服器的一段：名稱與 id、擁有者、人數、處置。名稱是對方取的，markdown 符號先跳脫。"""
+    owner = f"{discord.utils.escape_markdown(entry.owner_name or '不明')}（{entry.owner_id or '?'}）"
+    state = "📌 留著" if entry.kept else "🟡 還沒決定"
+    return (f"**{discord.utils.escape_markdown(entry.name)}**（{entry.guild_id}）\n"
+            f"-# 擁有者 {owner} · {entry.member_count} 人 · {state}")
+
+
+def render_guilds(entries, *, notice: Optional[str] = None, page: int = 0, busy: bool = False) -> discord.ui.LayoutView:
+    """別人的伺服器：每個一段加一排「留著」「退出」（custom_id 帶伺服器 id），照 `foreign_guilds` 的順序（還沒決定的在前）；
+    超過一頁才放翻頁。已經留著的「留著」灰掉，「退出」照樣能按；busy 時按鈕全灰。"""
+    pending = sum(1 for entry in entries if not entry.kept)
+    shown, page, pages = paginate(list(entries), page, GUILDS_PAGE_SIZE)
+    caption = (f"共 {len(entries)} 個，還沒決定 {pending} 個" + (f" · 第 {page + 1}／{pages} 頁" if pages > 1 else "")
+               if entries else "機器人被別人拉進去的伺服器")
+    box = screen_box(f"## 別人的伺服器\n-# {caption}", notice=notice,
+                     colour=discord.Color.gold() if pending else discord.Color.greyple())
+    if not entries:
+        box.add_item(discord.ui.TextDisplay("沒有：機器人只在群主自己的伺服器裡。"))
+    for entry in shown:
+        box.add_item(discord.ui.TextDisplay(_guild_line(entry)))
+        row = discord.ui.ActionRow()
+        row.add_item(ConsoleButton("guilds", "keep", entry.guild_id, label="📌 留著", disabled=busy or entry.kept))
+        row.add_item(ConsoleButton("guilds", "leave", entry.guild_id, label="🚪 退出", style=discord.ButtonStyle.danger,
+                                   disabled=busy))
+        box.add_item(row)
+    box.add_item(discord.ui.Separator())
+    box.add_item(discord.ui.TextDisplay(_GUILDS_FOOTNOTE))
+    rows = []
+    if pages > 1:
+        # 只有一頁時不放：兩顆的 custom_id 會撞
+        rows.append([ConsoleButton("guilds", "page", max(page - 1, 0), label="◀ 上一頁", disabled=busy or page == 0),
+                     ConsoleButton("guilds", "page", min(page + 1, pages - 1), label=f"下一頁 ▶（{page + 1}/{pages}）",
+                                   disabled=busy or page == pages - 1)])
+    rows.append([ConsoleButton("guilds", label="🔁 重新整理", disabled=busy), back_button(disabled=busy)])
+    return screen_view(box, *rows)
+
+
+async def _open_guilds(interaction, guild, action, page) -> None:
+    cog = _cog(interaction, _GUILDS_COG)
+    if cog is None:
+        await _no_cog(interaction)
+        return
+    notice = None
+    if action in ("keep", "leave"):
+        # 頁碼欄位放的是伺服器 id；先在那個伺服器所在的那一頁切成「處理中」，做完重列、回第一頁
+        entries = await cog.foreign_guilds()
+        index = next((n for n, entry in enumerate(entries) if entry.guild_id == page), None)
+        name = discord.utils.escape_markdown(entries[index].name) if index is not None else str(page)
+        verb = "退出" if action == "leave" else "留著"
+        await edit_screen(interaction, view=render_guilds(
+            entries, notice=f"⏳ 正在{verb}「{name}」…", page=(index or 0) // GUILDS_PAGE_SIZE, busy=True))
+        notice = (await cog.decide_guild_access(action, page)).line
+        page = 0
+    elif action != "page":
+        page = 0
+    await edit_screen(interaction, view=render_guilds(await cog.foreign_guilds(), notice=notice, page=page))
+
+
 _SCREENS: dict[str, Callable[..., Awaitable[None]]] = {
     "home": _open_home, "status": _open_status, "channels": _open_channels, "roles": _open_roles, "info": _open_info,
     "articles": _open_articles, "rollcall": _open_rollcall, "ai": _open_ai, "market": _open_market,
-    "claude": _open_claude,
+    "claude": _open_claude, "guilds": _open_guilds,
 }
 
 

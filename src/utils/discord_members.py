@@ -14,6 +14,8 @@
 - `interaction_refusal(interaction)`：這次互動（斜線指令、按鈕、表單）不能處理時回給對方的那句，能處理回 None：私訊放行；
   在伺服器裡要 bot 真的在那個伺服器（快取查得到）、而且擁有者是群主，不行回 `FOREIGN_GUILD`；快取裡那個伺服器還是空殼
   時回 `GUILD_LOADING`。`discord_bot.GuardedTree` 與 `require_access` 都用它。
+- `FOREIGN_GUILD_IDLE`、`GUILD_ACCESS_CHOICES`：給群主看的，機器人在別人的伺服器做什麼、「留著」「退出」各是什麼
+  （私訊通知與主控台的「別人的伺服器」共用）。
 - `served_guilds(client)`：bot 服務的伺服器；跑遍伺服器、拿主伺服器的地方用它，不直接用 `client.guilds`。
 - `main_guild(client)`：主伺服器（`served_guilds` 的第一個，沒有回 None）：每天的維護、夜間資料庫用它。
 - `check_role(user, required_role)`：使用者有沒有 `config.json` `role_mapping` 裡那個身分組；群主自動通過。
@@ -119,6 +121,9 @@ def bot_owner_id() -> int:
 
 #: 別人的伺服器裡用指令、按按鈕時回的那句
 FOREIGN_GUILD = "這個機器人只在群主的伺服器提供服務。"
+#: 給群主看的：機器人在別人的伺服器裡做什麼、「留著」「退出」各是什麼（私訊通知與主控台的清單共用，說法才不會分岔）
+FOREIGN_GUILD_IDLE = f"什麼都不做：指令一律回「{FOREIGN_GUILD}」，訊息不讀、不存。"
+GUILD_ACCESS_CHOICES = "「留著」：機器人待在那邊，但一樣不提供任何服務，之後不再提醒。「退出」：機器人離開那個伺服器。"
 #: 剛連上、伺服器的資料還沒到時（快取裡是空殼）回的那句：自己的伺服器這幾秒也是空殼，不能說成別人的
 GUILD_LOADING = "機器人剛連上伺服器，請過幾秒再試。"
 

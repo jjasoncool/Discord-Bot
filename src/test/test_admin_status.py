@@ -22,6 +22,8 @@
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
   沒有檔＝黃（主機上還沒跑過備份）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
 - 讀圖（讀字模型）那一列照每分鐘的檢查記下的樣子標燈（不打網路）：在＝綠（帶行程、有沒有釘選）、不在＝黃（從幾點起、自動載入關著或在等什麼）、查不到後端狀態＝黃、自己載回失敗停用中＝紅（人工載回來了但還停著＝黃）
+- 別人的伺服器：有還沒決定的黃、都留著或一個都沒有綠；說明（看詳細）列名稱與處置（名稱跳脫 markdown），名字多時只列前幾個加「等 N 個」；
+  沒有重測按鈕（處置在主控台）；通知元件沒載入時黃、照實講
 - 只有群主能按；私訊裡也能用
 - 補跑 04:00 維護要先確認；確認後背景跑 `daily_maintenance.run_once`、面板最上面寫一行、做完一行通知；已經有一輪在跑就只講這件事
 
@@ -1180,6 +1182,69 @@ class BackupStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(order.index("backup"), order.index("settings"))
         admin_status.register_kinds(SimpleNamespace())
         self.assertEqual(owner_alerts.title("backup"), "備份")
+
+
+class ForeignGuildsStatusTests(unittest.IsolatedAsyncioTestCase):
+    """「別人的伺服器」那一項：有還沒決定的黃、都留著或沒有綠；說明（看詳細）列名稱與處置；沒有重測按鈕。"""
+
+    def setUp(self):
+        owner_alerts.reset()
+        self.addCleanup(owner_alerts.reset)
+        owner_alerts.set_listener(lambda alert: None)
+        self.entries = []
+        cog = SimpleNamespace(foreign_guilds=mock.AsyncMock(side_effect=lambda: list(self.entries)))
+        self.bot = SimpleNamespace(get_cog=lambda name: cog if name == "OwnerAlertCommands" else None)
+
+    @staticmethod
+    def entry(gid, name, kept):
+        from commands.owner_alert_commands import ForeignGuild
+        return ForeignGuild(guild_id=gid, name=name, owner_id=7, owner_name="the_owner", member_count=4, kept=kept)
+
+    async def test_undecided_is_yellow_and_names_are_listed(self):
+        status = await admin_status.foreign_guilds_status(self.bot)
+        self.assertEqual("ok", status.level)
+        self.assertIn("沒有", status.text)
+        self.entries = [self.entry(900, "別人的伺服器", False), self.entry(901, "Alpha", True)]
+        status = await admin_status.foreign_guilds_status(self.bot)
+        self.assertEqual("watch", status.level)
+        self.assertIn("還沒決定 1 個：別人的伺服器（900）", status.text)
+        self.assertIn("留著 1 個：Alpha（901）", status.text)
+        self.assertIn("主控台的「別人的伺服器」", status.text)
+        self.entries = [self.entry(901, "Alpha", True)]
+        self.assertEqual("ok", (await admin_status.foreign_guilds_status(self.bot)).level, "都留著是綠")
+        self.entries = [self.entry(1000 + n, f"站{n}", False) for n in range(15)]
+        status = await admin_status.foreign_guilds_status(self.bot)
+        self.assertIn("等 15 個", status.text)
+        self.assertLessEqual(len(status.text), 700)
+
+    async def test_names_are_escaped(self):
+        """伺服器名稱是對方取的：遮罩連結、暴雷、粗體都不能照畫出來。"""
+        self.entries = [self.entry(900, "[重新偵測](https://example.com) ||藏|| **粗**", False)]
+        status = await admin_status.foreign_guilds_status(self.bot)
+        self.assertIn(r"\[重新偵測](https://example.com) \|\|藏\|\| \*\*粗\*\*（900）", status.text)
+        self.assertNotIn("||藏||", status.text)
+
+    async def test_without_the_cog_it_says_so(self):
+        status = await admin_status.foreign_guilds_status(SimpleNamespace(get_cog=lambda name: None))
+        self.assertEqual("watch", status.level)
+        self.assertIn("沒有載入", status.text)
+
+    async def test_the_panel_row_and_the_details(self):
+        admin_status.register_kinds(self.bot)
+        [spec] = [s for s in owner_alerts.kinds() if s.kind == "foreign_guilds"]
+        self.assertEqual("別人的伺服器", spec.title)
+        self.assertIsNone(spec.retest, "沒有東西可探測：處置在主控台")
+        self.entries = [self.entry(900, "別人的伺服器", False)]
+        status = await owner_alerts.status_of("foreign_guilds")
+        self.assertEqual("watch", status.level)
+        details = "\n".join(admin_status._details_pages([(spec, status, "*")]))
+        self.assertIn("🟡 **別人的伺服器**：還沒決定 1 個：別人的伺服器（900）", details)
+        owner_alerts.reset()
+        owner_alerts.register("foreign_guilds", title="別人的伺服器", status=lambda: admin_status.foreign_guilds_status(self.bot))
+        view = await admin_status.render_status()
+        self.assertIn("🟡 **別人的伺服器**", layout_text(view))
+        self.assertNotIn("owner:panel:0:foreign_guilds:*", ids_of(view), "沒有重測按鈕")
+        assert_unique_ids(self, view)
 
 
 if __name__ == "__main__":

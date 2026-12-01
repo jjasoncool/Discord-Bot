@@ -22,7 +22,8 @@
 - `OWNER_ID` 沒設：不送、不炸
 - 別人把 bot 拉進他的伺服器（擁有者不是群主）：私訊群主那個伺服器的樣子（人數、擁有者、誰什麼時候拉的、給了哪些權限、
   裡面的主伺服器群友）與「留著」「退出」，只有群主按得了；開機時還沒決定的每個行程提醒一次，按過留著就不再提醒；
-  退出後紀錄拿掉，再被拉進去會重新私訊。那邊來的事件在總入口就丟掉、斜線指令與 require_access 都擋（在自己伺服器是
+  退出後紀錄拿掉，再被拉進去會重新私訊。主控台與狀態面板看的清單只有別人的伺服器、還沒決定的排前面；剛退出的不列、
+  不會再退一次、開機的提醒也不送，退出失敗照樣列著。對方取的伺服器名稱與帳號名稱在私訊與結果那一行都跳脫 markdown。那邊來的事件在總入口就丟掉、斜線指令與 require_access 都擋（在自己伺服器是
   管理員不等於是我們的管理員）；私訊裡認主伺服器、每天的維護都只看群主擁有的伺服器
 
 執行：
@@ -825,7 +826,7 @@ class ForeignGuildTests(unittest.IsolatedAsyncioTestCase):
     async def test_join_sends_the_owner_a_dm_with_keep_and_leave(self):
         await self.cog.on_guild_join(self.foreign)
         [message] = self.sent
-        for part in ("別人的伺服器（900）", "真人 3、機器人 1", "the_owner（7）", "對方在主伺服器的暱稱",
+        for part in ("別人的伺服器（900）", "真人 3、機器人 1", "the\\_owner（7）", "對方在主伺服器的暱稱",
                      "11-20 11:12", "系統管理員", "檢視稽核紀錄", "主伺服器的阿明"):
             self.assertIn(part, message.content)
         self.assertNotIn("路人", message.content, "不在主伺服器的人不列名字")
@@ -924,6 +925,70 @@ class ForeignGuildTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.handle_guild_access(waiting, "leave", 1)
         shell.leave.assert_not_awaited()
         self.assertIn(discord_members.GUILD_LOADING, waiting.response.edit_message.await_args.kwargs["content"])
+
+    async def test_the_list_has_other_peoples_servers_undecided_first(self):
+        """主控台與狀態面板看的清單：只有別人的伺服器（群主自己的、資料還沒到的空殼不列），還沒決定的排前面。"""
+        kept = self._guild(901)
+        kept.name = "Alpha"
+        shell = SimpleNamespace(id=2, name="", owner_id=None, unavailable=True, members=[])
+        self.bot.guilds = [self.home, kept, self.foreign, shell]
+        self.bot.get_guild = lambda gid: {1: self.home, 900: self.foreign, 901: kept}.get(gid)
+        await self.cog.decide_guild_access("keep", 901)
+        entries = await self.cog.foreign_guilds()
+        self.assertEqual([(e.guild_id, e.kept) for e in entries], [(900, False), (901, True)],
+                         "「Alpha」照名稱排在前面，但已經留著，排到還沒決定的後面")
+        first = entries[0]
+        self.assertEqual((first.name, first.owner_id, first.owner_name, first.member_count),
+                         ("別人的伺服器", 7, "the_owner", 4))
+
+    async def test_after_leaving_the_server_is_not_listed_or_left_twice(self):
+        """按了退出、Discord 的離開事件還沒到：清單先不列，再按一次不會再叫一次退出；之後再被拉進去照樣列。"""
+        result = await self.cog.decide_guild_access("leave", 900)
+        self.assertIn("已退出", result.line)
+        self.assertEqual((result.keep_enabled, result.leave_enabled), (False, False))
+        self.assertEqual([], await self.cog.foreign_guilds())
+        again = await self.cog.decide_guild_access("leave", 900)
+        self.assertIn("已經不在", again.line)
+        self.foreign.leave.assert_awaited_once()
+        await self.cog.on_guild_join(self.foreign)
+        self.assertEqual([900], [e.guild_id for e in await self.cog.foreign_guilds()])
+
+    async def test_a_server_left_from_the_console_gets_no_startup_reminder(self):
+        """開機時伺服器還沒到齊就從主控台退出：最後一個到了才判斷提醒，那時剛退出的離開事件可能還沒到，不能再私訊它。"""
+        shell = SimpleNamespace(id=1, name="", owner_id=None, unavailable=True, members=[])
+        self.bot.guilds = [shell, self.foreign]
+        await self.cog.on_ready()
+        await self.cog.decide_guild_access("leave", 900)
+        self.bot.guilds = [self.home, self.foreign]
+        await self.cog.on_guild_available(self.home)
+        self.assertEqual([], self.sent)
+
+    async def test_names_from_the_other_server_are_escaped(self):
+        """伺服器名稱、對方的帳號名稱是別人取的：私訊與結果那一行都跳脫 markdown；說明跟主控台同一份。"""
+        self.foreign.name = "[重新偵測](https://example.com) ||藏||"
+        escaped = r"\[重新偵測](https://example.com) \|\|藏\|\|"
+        for member in self.foreign.members:
+            if member.id == 7:
+                member.name = "the_**owner**"
+        await self.cog.on_guild_join(self.foreign)
+        [message] = self.sent
+        self.assertIn(f"伺服器：{escaped}（900）", message.content)
+        self.assertIn(r"擁有者：the\_\*\*owner\*\*（7）", message.content)
+        self.assertNotIn("||藏||", message.content)
+        self.assertIn(discord_members.FOREIGN_GUILD_IDLE, message.content)
+        self.assertIn(discord_members.GUILD_ACCESS_CHOICES, message.content)
+        kept = await self.cog.decide_guild_access("keep", 900)
+        self.assertIn(f"已留著「{escaped}」", kept.line)
+        left = await self.cog.decide_guild_access("leave", 900)
+        self.assertIn(f"已退出「{escaped}」", left.line)
+
+    async def test_a_failed_leave_keeps_the_server_listed(self):
+        self.foreign.leave.side_effect = discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+        with self.assertLogs(oac.logger, "WARNING"):
+            result = await self.cog.decide_guild_access("leave", 900)
+        self.assertIn("退出失敗", result.line)
+        self.assertEqual((result.keep_enabled, result.leave_enabled), (True, True))
+        self.assertEqual([900], [e.guild_id for e in await self.cog.foreign_guilds()])
 
     async def test_only_the_owner_can_decide(self):
         await self.cog.on_guild_join(self.foreign)

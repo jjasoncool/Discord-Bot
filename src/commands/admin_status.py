@@ -9,12 +9,14 @@
   與 repository 的 `latest_message_time()`、`llm.retrievers.intel.prepare_intel_session`、`settings.channel_registry`、
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
   `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
-  `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
-  與 `services.hermes_jobs.HermesJobs.probe_chat`、
-  主機上的每日備份（`scripts/backup_daily.py`，主機的 cron 跑）寫的狀態檔 `LOGS_DIR/backup_status.json`。
+  `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、`services.llm_proxy.CHAT_TOOL_GAPS`（Hermes 對話
+  工作的請求少了哪些授權的工具）、重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
+  與 `services.hermes_jobs.HermesJobs.probe_chat`、`sys_settings.tool_access.table_problem`（工具授權表的問題）、
+  主機上跑的每日備份（`scripts/backup_daily.py`）寫的狀態檔 `LOGS_DIR/backup_status.json`、
+  `OwnerAlertCommands.foreign_guilds`（別人的伺服器與處置；用 `get_cog` 取，它 import 這裡）。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的十三項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的十四項（模型後端由 owner_alert_commands 自己登記）。
 - `check_backup()`：看一次備份狀態檔，紅了私訊群主一次、回到綠解除（`discord_bot` 用 `periodic` 每 `BACKUP_CHECK_SECONDS` 秒叫一次）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
@@ -37,6 +39,8 @@
 - 「跑今天的 04:00 維護」白天按只會做字典、衰減、發布三步：persona agent 那步有 07:00 的截止，過了就不跑；要先確認才跑，
   因為它會佔模型一段時間。
 - Discord 權限只看權限位元，不真的送訊息、不建活動、不跑點名（點名那條會再私訊、再踢人）。
+- 別人的伺服器沒有重測：沒有東西可探測，要處置到主控台的「別人的伺服器」；有還沒決定的黃（等群主決定、不是壞了），
+  都留著或一個都沒有綠。
 """
 from __future__ import annotations
 
@@ -89,7 +93,7 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
-              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "knowledge", "backup", "settings")
+              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "knowledge", "backup", "foreign_guilds", "settings")
 _ICON = {"alert": "🔴", "watch": "🟡", "ok": "🟢"}
 _LEVEL_WORD = {"alert": "要處理", "watch": "觀察", "ok": "正常"}
 #: 爬蟲各來源多久沒推送算有事（秒）：公告每 15 分鐘推一次（0 筆也推），其他每小時
@@ -836,6 +840,38 @@ async def check_backup() -> None:
         owner_alerts.inform(BACKUP_ALERT_KIND, BACKUP_ALERT_KEY, f"💾 每日備份恢復正常：{status.text}")
 
 
+# ---------- 別人的伺服器 ----------
+
+#: 別人的伺服器那一項每種處置最多列幾個名字（完整清單在主控台的「別人的伺服器」）
+_FOREIGN_NAMES = 10
+
+
+def _guild_names(entries) -> str:
+    """名稱是對方取的：markdown 符號先跳脫，不然面板上會畫成連結、暴雷或粗體。"""
+    names = "、".join(f"{discord.utils.escape_markdown(entry.name)}（{entry.guild_id}）" for entry in entries[:_FOREIGN_NAMES])
+    return names + (f" 等 {len(entries)} 個" if len(entries) > _FOREIGN_NAMES else "")
+
+
+async def foreign_guilds_status(bot) -> Status:
+    """bot 所在、不是群主擁有的伺服器（`OwnerAlertCommands.foreign_guilds`，只讀快取與處置紀錄）：有還沒決定的黃、
+    都留著或一個都沒有綠；說明列名稱與處置，看詳細就看得到。"""
+    cog = bot.get_cog("OwnerAlertCommands") if hasattr(bot, "get_cog") else None
+    if cog is None:
+        return Status("watch", "找不到通知元件（OwnerAlertCommands 沒有載入），看不出來；請看 log")
+    entries = await cog.foreign_guilds()
+    if not entries:
+        return Status("ok", "沒有：機器人只在群主自己的伺服器裡")
+    pending = [entry for entry in entries if not entry.kept]
+    kept = [entry for entry in entries if entry.kept]
+    parts = []
+    if pending:
+        parts.append(f"還沒決定 {len(pending)} 個：{_guild_names(pending)}")
+    if kept:
+        parts.append(f"留著 {len(kept)} 個：{_guild_names(kept)}")
+    text = "；".join(parts) + "。在那邊一樣不提供服務；要留著或退出到主控台的「別人的伺服器」"
+    return Status("watch" if pending else "ok", text[:700])
+
+
 # ---------- ⑩ 設定 ----------
 
 async def settings_status(bot) -> Status:
@@ -899,7 +935,7 @@ async def settings_retest(bot, key: str) -> RetestResult:
 # ---------- 登記 ----------
 
 def register_kinds(bot) -> None:
-    """登記模型後端以外的十三項；狀態函式與重測都綁在這個 bot 上。"""
+    """登記模型後端以外的十四項；狀態函式與重測都綁在這個 bot 上（別人的伺服器只有狀態，沒有重測）。"""
     def bind(fn: Callable[..., Any]):
         def status_fn():
             return fn(bot)
@@ -924,6 +960,7 @@ def register_kinds(bot) -> None:
                           retest=bind_retest(claude_budget_retest))
     owner_alerts.register("knowledge", title="夜間資料庫", status=bind(knowledge_status), retest=bind_retest(knowledge_retest))
     owner_alerts.register(BACKUP_ALERT_KIND, title="備份", status=bind(backup_status), retest=bind_retest(backup_retest))
+    owner_alerts.register("foreign_guilds", title="別人的伺服器", status=bind(foreign_guilds_status))
     owner_alerts.register("settings", title="設定", status=bind(settings_status), retest=bind_retest(settings_retest))
 
 

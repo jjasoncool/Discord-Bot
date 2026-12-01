@@ -1,7 +1,7 @@
 """管理主控台（commands/admin_console.py）、各 cog 配合主控台的畫面（角色管理、伺服器資訊、文章、AI）、共用的畫面工具。
 
 守的底線：
-- 主控台是一則訊息、幾個畫面：主選單列九組（機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、幽靈點名、AI、Claude 用量、交易看板），每組一顆按鈕，
+- 主控台是一則訊息、幾個畫面：主選單列十組（機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、幽靈點名、AI、Claude 用量、交易看板、別人的伺服器），每組一顆按鈕，
   custom_id `console:<畫面>[:<動作>[:<頁碼>]]` 重啟後解析得回；是新版版面、元件不超過 40
 - 每個操作都改主控台這一則（沒有 send_message、沒有 followup）：子畫面有「回主控台」或「回上一層」、結果寫在標題下那一行、
   要等的先切「處理中」（按鈕全灰）；做壞了換回主選單並標錯誤
@@ -20,6 +20,10 @@
   畫面照樣出來；設定結算日用表單，只收 1～31，不對就不改；重發乾爹面板發不出去（Discord 出錯、連線斷、逾時）照實講在畫面上，
   不變成「操作失敗」，缺權限才講權限
 - 幽靈點名面板另發到群主私訊（刪舊發新），主控台只在自己畫面上回連結
+- 別人的伺服器：只列別人的（群主自己的不列）、名稱、擁有者、人數、處置，還沒決定的排前面，超過一頁才翻頁、一個不漏不重；
+  每個一排「留著」「退出」，和私訊上的按鈕寫同一份處置紀錄；按了先切「處理中」、結果寫在標題下那一行；留著的「留著」灰掉、
+  退出照樣能按；退出後馬上不列；群主自己的伺服器按退出也不退；只有群主按得了；一個都沒有時講沒有；名稱在清單、
+  「處理中」與結果那一行都跳脫 markdown；說明跟私訊同一份
 - 角色管理：主畫面列 Trader、Moderator 目前對應的身份組，新增／移除進勾選畫面（bot 自己列、分頁、多選），寫 config.json 的 role_mapping；
   舊設定的 [0] 當沒設
 - 舊版選單（伺服器管理三顆、伺服器資訊兩顆、角色管理三顆）的按鈕按了把那則換成主控台；舊的文章／AI 子選單 custom_id 也接得回
@@ -820,6 +824,164 @@ class ScreenTests(ConsoleTestBase):
         self.assertIs(await admin_console.find_member(self.guild, "DOG"), self.members[0], "帳號名稱不分大小寫")
         self.assertIsNone(await admin_console.find_member(self.guild, "米拉"), "撞名回 None")
         self.assertIsNone(await admin_console.find_member(self.guild, ""))
+
+
+class GuildsScreenTests(ConsoleTestBase):
+    """別人的伺服器：清單畫在主控台那一則上，「留著」「退出」和私訊上的按鈕是同一份處置（用真的 OwnerAlertCommands）。"""
+
+    def setUp(self):
+        super().setUp()
+        from commands import owner_alert_commands as oac
+        self.oac = oac
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(oac, "GUILD_ACCESS_FILE", os.path.join(tmp.name, "guild_access.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.guild.owner_id = OWNER
+        self.bot.get_guild = lambda gid: next((g for g in self.bot.guilds if g.id == gid), None)
+        self.cog = oac.OwnerAlertCommands(self.bot)
+        self.cogs["OwnerAlertCommands"] = self.cog
+
+    def foreign(self, gid, name, *, count=4):
+        owner = SimpleNamespace(id=7, name="the_owner", display_name="擁有者")
+        guild = SimpleNamespace(id=gid, name=name, owner_id=7, member_count=count, members=[owner],
+                                get_member=lambda uid: owner if uid == 7 else None, leave=mock.AsyncMock())
+        self.bot.guilds.append(guild)
+        return guild
+
+    def records(self):
+        return self.oac._guild_records()
+
+    async def test_lists_other_peoples_servers_with_the_undecided_first(self):
+        self.foreign(901, "Alpha 小站", count=12)
+        self.foreign(900, "別人的伺服器")
+        await self.cog.decide_guild_access("keep", 901)
+        interaction = await self.press("console:guilds")
+        view = self.view(interaction)
+        text = layout_text(view)
+        self.assertIn("共 2 個，還沒決定 1 個", text)
+        self.assertNotIn("觀星台", text, "群主自己的伺服器不列")
+        self.assertLess(text.index("別人的伺服器"), text.index("Alpha 小站"), "還沒決定的排前面，不照名稱")
+        # 名稱是對方取的：markdown 符號跳脫（底線不跳脫會變斜體）
+        for part in ("（900）", "擁有者 the\\_owner（7）", "4 人", "🟡 還沒決定", "12 人", "📌 留著"):
+            self.assertIn(part, text)
+        buttons = buttons_of(view)
+        self.assertFalse(buttons["console:guilds:keep:900"].disabled)
+        self.assertFalse(buttons["console:guilds:leave:900"].disabled)
+        self.assertTrue(buttons["console:guilds:keep:901"].disabled, "已經留著的「留著」灰掉")
+        self.assertFalse(buttons["console:guilds:leave:901"].disabled, "留著之後照樣能退出")
+        self.assertIn("console:home", buttons)
+        self.assertNotIn("console:guilds:page:0", buttons, "一頁放得下就不放翻頁")
+        self.assertLessEqual(view._total_children, 40)
+        self.assertNoNewMessages(interaction)
+
+    async def test_nothing_to_list(self):
+        view = self.view(await self.press("console:guilds"))
+        self.assertIn("沒有：機器人只在群主自己的伺服器裡", layout_text(view))
+        self.assertEqual({"console:guilds", "console:home"}, set(buttons_of(view)))
+
+    async def test_keep_shows_busy_then_records_the_same_decision_as_the_dm(self):
+        target = self.foreign(900, "別人的伺服器")
+        interaction = await self.press("console:guilds:keep:900")
+        self.assertBusy(interaction, "⏳ 正在留著「別人的伺服器」")
+        view = self.view(interaction)
+        self.assertIn("已留著「別人的伺服器」", layout_text(view).split("\n")[2], "結果寫在標題下那一行")
+        self.assertEqual(self.records()["900"]["state"], self.oac.GUILD_KEPT, "和私訊上按「留著」寫的是同一份紀錄")
+        target.leave.assert_not_awaited()
+        self.assertIn("📌 留著", layout_text(view))
+        self.assertTrue(buttons_of(view)["console:guilds:keep:900"].disabled)
+        restarted = self.oac.OwnerAlertCommands(self.bot)
+        with mock.patch.object(restarted, "notify_foreign_guild", mock.AsyncMock()) as notify:
+            await restarted.on_ready()
+        notify.assert_not_awaited()
+        self.assertNoNewMessages(interaction)
+
+    async def test_leave_leaves_and_the_server_drops_off_the_list(self):
+        target = self.foreign(900, "別人的伺服器")
+        self.foreign(901, "還在的")
+        interaction = await self.press("console:guilds:leave:900")
+        self.assertBusy(interaction, "⏳ 正在退出「別人的伺服器」")
+        target.leave.assert_awaited_once()
+        view = self.view(interaction)
+        self.assertIn("已退出「別人的伺服器」", layout_text(view))
+        self.assertNotIn("console:guilds:leave:900", buttons_of(view), "Discord 的離開事件還沒到也不再列")
+        self.assertIn("console:guilds:leave:901", buttons_of(view))
+
+    async def test_names_in_the_busy_and_result_lines_are_escaped(self):
+        """伺服器名稱是對方取的：清單、「處理中」那行、結果那行都跳脫 markdown，不會畫成連結、暴雷或粗體。"""
+        name = "[重新偵測](https://example.com) ||藏|| **粗**"
+        escaped = r"\[重新偵測](https://example.com) \|\|藏\|\| \*\*粗\*\*"
+        self.foreign(900, name)
+        self.foreign(901, name)
+        for action, gid, busy, done in (("keep", 900, "⏳ 正在留著", "已留著"), ("leave", 901, "⏳ 正在退出", "已退出")):
+            interaction = await self.press(f"console:guilds:{action}:{gid}")
+            self.assertBusy(interaction, f"{busy}「{escaped}」")
+            text = layout_text(self.view(interaction))
+            self.assertIn(f"{done}「{escaped}」", text)
+            self.assertNotIn("||藏||", text)
+
+    def test_the_footnote_says_what_the_dm_says(self):
+        """說明跟私訊同一份：機器人在那邊做什麼、留著與退出各是什麼。"""
+        from utils.discord_members import FOREIGN_GUILD, FOREIGN_GUILD_IDLE, GUILD_ACCESS_CHOICES
+
+        text = layout_text(admin_console.render_guilds([]))
+        self.assertIn(FOREIGN_GUILD, text, "指令實際回的那句")
+        self.assertIn(FOREIGN_GUILD_IDLE, text)
+        self.assertIn(GUILD_ACCESS_CHOICES, text)
+
+    async def test_the_owners_own_server_is_never_left_from_the_console(self):
+        self.guild.leave = mock.AsyncMock()
+        view = self.view(await self.press("console:guilds:leave:1"))
+        self.guild.leave.assert_not_awaited()
+        self.assertIn("這是群主自己的伺服器，不會退出", layout_text(view))
+
+    async def test_only_the_owner_can_decide(self):
+        target = self.foreign(900, "別人的伺服器")
+        for custom_id in ("console:guilds", "console:guilds:keep:900", "console:guilds:leave:900"):
+            stranger = await self.press(custom_id, self.interaction(user_id=7))
+            self.assertIn("擁有者", stranger.response.send_message.await_args.kwargs["content"])
+            stranger.response.edit_message.assert_not_awaited()
+        target.leave.assert_not_awaited()
+        self.assertEqual({}, self.records())
+
+    async def test_more_servers_than_a_page_are_paged_without_losing_any(self):
+        for n in range(12):
+            self.foreign(900 + n, f"伺服器{n:02d}")
+        for n in (0, 1, 2):
+            await self.cog.decide_guild_access("keep", 900 + n)
+        seen = []
+        for page in range(4):
+            view = self.view(await self.press(f"console:guilds:page:{page}"))
+            self.assertLessEqual(view._total_children, 40)
+            self.assertLessEqual(view.content_length(), 4000)
+            text = layout_text(view)
+            shown = [int(cid.rsplit(":", 1)[1]) for cid in buttons_of(view) if cid.startswith("console:guilds:leave:")]
+            self.assertLessEqual(len(shown), admin_console.GUILDS_PAGE_SIZE)
+            if page < 3:
+                seen += shown
+                self.assertIn(f"第 {page + 1}／3 頁", text)
+            else:
+                self.assertIn("第 3／3 頁", text, "頁碼超過夾回最後一頁")
+        self.assertEqual(seen, [903 + n for n in range(9)] + [900, 901, 902], "一個不漏不重、還沒決定的在前")
+        # 在第二頁的伺服器按留著：處理中停在它那一頁，做完回第一頁
+        interaction = await self.press("console:guilds:keep:911")
+        busy = interaction.response.edit_message.await_args.kwargs["view"]
+        self.assertIn("console:guilds:leave:911", buttons_of(busy))
+        self.assertIn("第 2／3 頁", layout_text(busy))
+        self.assertIn("第 1／3 頁", layout_text(self.view(interaction)))
+
+    async def test_a_failing_decision_restores_the_console(self):
+        self.foreign(900, "別人的伺服器")
+        with mock.patch.object(self.cog, "decide_guild_access", mock.AsyncMock(side_effect=RuntimeError("壞了"))), \
+                self.assertLogs("commands.admin_console", "ERROR"):
+            interaction = await self.press("console:guilds:leave:900")
+        text = layout_text(self.view(interaction))
+        self.assertIn("伺服器管理", text)
+        self.assertIn("操作失敗", text)
+
+    def test_the_cog_name_matches_the_real_cog(self):
+        self.assertEqual(admin_console._GUILDS_COG, self.oac.OwnerAlertCommands.__cog_name__)
 
 
 class RolesScreenTests(ConsoleTestBase):
