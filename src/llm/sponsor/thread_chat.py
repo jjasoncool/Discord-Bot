@@ -19,8 +19,9 @@
 - `set_thread_lock(thread, locked)`：一串鎖起來或解開（已經是那樣就不動），回有沒有改。
   `sync_owner_locks(client, store, member)`：一位擁有者加成的狀態變了（成員更新），這個伺服器裡他的串照現在的狀態鎖或解。
   `reconcile_locks(store, channel)`：啟動時補做 bot 沒在線時錯過的加成變化（乾爹頻道裡鎖著與開著的串）。
-- `LOCKED`、`NOT_BOOSTING`、`PAUSED`：鎖起來時貼的一行、沒鎖成時的回話、功能暫停時的回話；`NEW_THREAD_NAME`：新串的
-  名字（擁有者講第一句後改成那句的前 `title_chars` 個字）。
+- `LOCKED`、`NOT_BOOSTING`、`PAUSED`、`FAILED`、`LOCAL_FAILED`、`CONTENT_FAILED`：鎖起來時貼的一行、沒鎖成時的回話、
+  功能暫停時的回話、這一輪暫時沒回成時的回話（本地接手也沒回成時用 `LOCAL_FAILED`）、這題本身答不出來時的回話；
+  `NEW_THREAD_NAME`：新串的名字（擁有者講第一句後改成那句的前 `title_chars` 個字）。
 
 規則：
 - 只回開串的人；bot 自己與別人的話不處理。每則現查是不是乾爹。
@@ -29,24 +30,43 @@
   （`reconcile_locks`）。封存而沒鎖的串不先鎖：封存的串改不了，等他講話解封再鎖。解開封存的串要先解封才改得動，
   改完照原樣封存回去（解開不代表要佔一個開著的位子）。鎖不起來（權限不夠）、或已經鎖著他還講得了話（有管理討論串
   的權限）就回一句「加成後才能繼續」。
-- 同一串一次只跑一個請求：跑的時候進來的不另外跑，跑完再看一次有沒有新的，有就再跑一輪（讀串時會一起帶到）。
+- 同一串一次只跑一個請求：跑的時候他又講了話就不另外跑，這一輪跑完再讀一次串、回還沒回的那幾則；跑的期間沒有新訊息
+  就不再讀（沒回成的那題等他下次講話）。
 - 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉；
   沒開成這一輪結束也刪，比這一輪結束還晚送到的那則一送到就刪。
 - 帶最近幾則（從 Discord 讀，`SponsorSettings.history_messages`）：擁有者的一般訊息與回覆、bot 的回答；bot 的提示
-  （責任聲明、模型選單、額度提醒：有按鈕或嵌入、或整則都是小字）與系統訊息（改串名）不帶，回答最後的小字（`-# `）去掉。最後一則 bot 回答
-  之後擁有者講的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
+  （責任聲明、模型選單、報價：有元件（按鈕、新版版面）；排隊中、暫停中、沒回成：整則都是小字）與系統訊息（改串名）
+  不帶，回答最後的小字（`-# `）去掉；嵌入不看（回答裡網址自動長出的連結預覽也可能是 rich，分不出是不是 bot 做的），
+  串裡 bot 的提示也沒有一則用嵌入。回答用 Discord 的回覆指向這一輪回的最後一則，讀串時照它分：指到的那則與更早的
+  算回了，回答途中他又講的、只貼了提示沒回成的都還沒回；整則小字而有回覆指向的也照指向算回過：答不出來、請他換個
+  問法的那行去掉小字記號、當成她講的一句放進前文（模型才知道那題沒答出來、不再回它），回答切段後只剩小字的最後一段
+  不帶。還沒回的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
   人物卡放發問者資料（system 最後）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容（`split_persona_cards`）；
   夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）、現在的日期時間也放對話內容；不帶群裡的回憶。
 - Claude 沒答（額度、斷線、總開關、帳寫不進去）改由本地琇紫接手、最後說明一句，而且不帶只給本地的那段尺度
-  （那是群聊用的，串是一對一、不限年齡）；被 Claude 擋下就照它的拒絕，不叫本地代答。
+  （那是群聊用的，串是一對一、不限年齡）；被 Claude 擋下就照它的拒絕（算回過），不叫本地代答。
+- 沒回成時錯誤訊息不當她的回答送，照原因分兩種。暫時的（沒有結果、逾時、連不上、換模型沒做成、後端 5xx、限流與其他
+  4xx（金鑰、權限、端點這類設定問題）、回應格式異常、未預期的錯誤；Claude 沒答而本地接手也暫時失敗）：貼一整則小字
+  `FAILED`／`LOCAL_FAILED`、不帶回覆，那題留到下一輪。這題本身造成的（想太久、工具呼叫漏成文字、後端回 400／413／422
+  （不收這個請求，例：解不了的圖、太大））：貼一整則小字 `CONTENT_FAILED` 請他換個問法、回覆那題，那題算回過；留著的話
+  之後每一句都帶著它、跟著同一個原因失敗。
+- 一輪途中丟例外（讀串、送出、工具輪）：記 ERROR、貼 `FAILED`（不帶回覆；貼不出去只記 log），那題留到下一輪；回答的
+  第一段已經帶著回覆送出、後面幾段才出錯時，那題已經算回過（半截回答在前文）。回答已經整個送出之後才出錯就不再貼。
 - 串的內容不進任何紀錄：不寫 /askai 的提示詞紀錄與回應歷史，log 只記中繼資料（查詢字不記）。
-- 送出：換字形、切段（程式碼區塊不切壞）、不 @ 任何人；最後附小字：改用本地的原因、本人新跨過的額度門檻、網搜來源。
+- 送出：換字形、切段（程式碼區塊不切壞）、每段都回覆這一輪的最後一則、不 @ 任何人（被回的人也不 @）；最後附小字：
+  改用本地的原因、本人新跨過的額度門檻、網搜來源。每段都要求被回的那則還在：回答途中被刪了，改回覆這一輪還在的
+  最新一則（從新到舊），都不在就回覆讀到的最後一則回答，再退回這一輪讀串時已經在的任何一則 bot 的一般訊息或回覆
+  （責任聲明這類擁有者刪不掉的；系統訊息不能回覆），再不行才不帶回覆；後面幾段從前一段指的那則接著找。
 - 回完更新最後活動時間；擁有者開著的串超過上限（照資料庫的最後活動時間算，不看 Discord 的 archived）就封存最久沒動的。
 
 例外與決策：
 - 串裡的對話當成聊天紀錄（每行「名字#尾碼: 內容」）交給 `generate_reply`，不另做多輪的 messages：工具輪、錯誤處理、
   圖都跟 /askai 同一條路；最近幾則的視窗每則都在滑動，本來就不下快取。
+- 被回的那則不在了也不直接改成不帶回覆送：沒有回覆指向的回答，讀串時算回了在它之前的全部，回答途中他又講的會被
+  算成回過；所以先找一則還在的回覆。退路裡的訊息都是這一輪讀串時就在的，比回答途中新講的舊，指過去不會把新講的
+  算成回過（新串第一句在回答途中被刪掉重打時，指向責任聲明，重打的那句下一輪接著回）。
+- 交辦研究的報告與「研究中斷」目前沒有回覆指向，讀串時會把還沒回的話算成回過；研究改版時一起處理。
 """
 from __future__ import annotations
 
@@ -76,7 +96,7 @@ from sys_settings.llm_settings import AskAICommandSettings
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
-from utils.discord_content import send_model_text
+from utils.discord_content import DISCORD_IO_ERRORS, send_model_text
 from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
 from utils.discord_threads import fetch_thread, reopen_thread
@@ -84,13 +104,32 @@ from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
 
+# 串裡貼的提示都是整則小字：讀串時當成 bot 的提示、不帶給模型。沒帶回覆指向的不算回答過他前面的話（那幾則下一輪
+# 接著回）；帶回覆指向的（答不出來的那行）照指向把那題算成回過
+
 #: 沒在加成、串卻沒鎖成時的回話：鎖不起來（權限不夠），或已經鎖著他還講得了話（有管理討論串的權限）
-NOT_BOOSTING = "加成後才能繼續。"
-#: 擁有者沒在加成了、串鎖起來時貼的一行（整則小字：讀串時當成 bot 的提示、不帶給模型）
+NOT_BOOSTING = "-# 加成後才能繼續。"
+#: 擁有者沒在加成了、串鎖起來時貼的一行
 LOCKED = "-# 你現在沒有加成，這串先鎖起來（還看得到，不能講話）；重新加成後會自動解開。"
-#: 開關 sponsor_chat_mode 關著時的回話
+#: 開關 sponsor_chat_mode 關著時的回話（面板開串時也回這句；串裡貼成小字）
 PAUSED = "AI 對話暫停中，晚點再來。"
-#: 交給 Hermes 的對話位子都滿了時貼的一行（整則小字：讀串時當成 bot 的提示、不帶給模型），開始回答就刪掉
+#: 這一輪暫時沒回成（沒有結果、逾時、連不上…，或途中出錯）、沒經過本地接手時貼的一行，那題留到下一輪
+FAILED = "-# ⚠️ 這次沒有順利回答，再講一句就會接著回。"
+#: Claude 沒答、本地接手也暫時沒回成時貼的一行；`reason` 是 `local_reason` 的原因
+LOCAL_FAILED = "-# ⚠️ {reason}，本地的琇紫也沒回成，再講一句就會接著回。"
+#: 這題本身答不出來時貼的一行（回覆那題、那題算回過）：`who` 是「這題」或「原因，本地的琇紫」，`what` 是卡在哪裡
+CONTENT_FAILED = "-# ⚠️ {who}{what}，換個問法再問一次。"
+_CONTENT_WHAT = {"length": "想太久，沒整理出答案", "tool_text": "查到一半，沒整理出答案"}
+_CONTENT_WHAT_OTHER = "沒答出來"
+#: 讀串時認那行的頭尾（跟著 `CONTENT_FAILED` 走）：回答切段後只剩小字的最後一段也是帶回覆指向的整則小字，不是那行
+_CONTENT_FAILED_HEAD = CONTENT_FAILED.split("{", 1)[0]
+_CONTENT_FAILED_TAIL = CONTENT_FAILED.rsplit("}", 1)[1]
+#: 這題本身造成的錯誤種類（再帶同一題也一樣失敗）：想太久、工具呼叫漏成文字
+_CONTENT_KINDS = frozenset({"length", "tool_text"})
+#: 後端不收這個請求的狀態碼（例：解不了的圖、太大、格式不對）；其他 4xx 是金鑰、權限、端點這類設定問題或逾時、限流，
+#: 換個問法也沒用，算暫時的
+_CONTENT_STATUSES = frozenset({400, 413, 422})
+#: 交給 Hermes 的對話位子都滿了時貼的一行，開始回答就刪掉
 QUEUED = "-# 排隊中…線上模型這時候比較忙，輪到你就回。"
 #: 新串的名字：擁有者講第一句後改成那句的前幾個字（串名就是第一句，不另存）
 NEW_THREAD_NAME = "新的對話"
@@ -173,16 +212,27 @@ class _QueueNotice:
             logger.warning("乾爹串：排隊中的提示刪不掉 thread=%s：%s", getattr(self.channel, "id", None), exc)
 
 
-def _is_notice(message) -> bool:
-    """bot 的提示（責任聲明、模型選單、額度提醒）：有按鈕、嵌入，或整則都是小字。"""
-    if getattr(message, "components", None) or getattr(message, "embeds", None):
-        return True
+def _small_only(message) -> bool:
     return all(line.startswith("-# ") or not line.strip() for line in (message.content or "").splitlines())
+
+
+def _is_notice(message) -> bool:
+    """bot 的提示（責任聲明、模型選單、報價、排隊中、暫停中、沒回成）：有元件（按鈕、新版版面），或整則都是小字。
+    嵌入不看：回答裡的網址 Discord 會自動加連結預覽，網頁或推文的預覽也可能是 rich，跟 bot 自己做的分不出來。"""
+    return bool(getattr(message, "components", None)) or _small_only(message)
 
 
 def _answer_text(content: str) -> str:
     """bot 的回答去掉最後的小字（改用本地的原因、額度提醒、來源）。"""
     return "\n".join(line for line in (content or "").splitlines() if not line.startswith("-# ")).strip()
+
+
+def _content_failed_text(message) -> Optional[str]:
+    """答不出來的那行（`CONTENT_FAILED`）去掉小字記號；不是那行回 None。"""
+    content = (message.content or "").strip()
+    if "\n" in content or not (content.startswith(_CONTENT_FAILED_HEAD) and content.endswith(_CONTENT_FAILED_TAIL)):
+        return None
+    return content.removeprefix("-# ")
 
 
 def _owner_text(message) -> str:
@@ -199,9 +249,17 @@ def _line(message, text: str, tz) -> str:
 _SPOKEN = (discord.MessageType.default, discord.MessageType.reply)
 
 
+def _is_answer(message, bot_id: int) -> bool:
+    """bot 的回答：bot 講的話、不是提示（讀串時分回過沒有、找回覆的對象都照這個認）。"""
+    return (getattr(message, "type", None) in _SPOKEN and getattr(message.author, "id", None) == bot_id
+            and not _is_notice(message))
+
+
 def split_history(messages, *, owner_id: int, bot_id: int, tz=APP_TZ) -> tuple[list[str], list[Any]]:
-    """讀到的訊息（舊到新）→（給模型的聊天行, 最後一則 bot 回答之後擁有者講的那幾則）。只留擁有者的一般訊息與回覆、
-    bot 的回答（提示與系統訊息不留、最後的小字去掉）；別人的話不留。"""
+    """讀到的訊息（舊到新）→（給模型的聊天行, 擁有者還沒被回答的那幾則）。只留擁有者的一般訊息與回覆、bot 的回答
+    （提示與系統訊息不留、最後的小字去掉）；別人的話不留。回答用 Discord 的回覆指向它回的最後一則：那則與更早的算回了，
+    回答途中他又講的還沒；沒指向的回答（指的那則被刪了、或以前的回答）算回了在它之前的全部。整則小字而有回覆指向的
+    也照指向算回過：答不出來、請他換個問法的那行去掉小字記號當成她的一句帶著，回答切段後只剩小字的最後一段不帶。"""
     lines: list[str] = []
     pending: list[Any] = []
     for message in messages:
@@ -209,14 +267,16 @@ def split_history(messages, *, owner_id: int, bot_id: int, tz=APP_TZ) -> tuple[l
         if getattr(message, "type", None) not in _SPOKEN:
             continue
         if author_id == bot_id:
-            if _is_notice(message):
+            upto = getattr(getattr(message, "reference", None), "message_id", None)
+            answer = _is_answer(message, bot_id)
+            if not answer and (upto is None or not _small_only(message)):
                 continue
-            text = _answer_text(message.content)
-            if not text:
-                continue
-            lines.extend(_line(m, _owner_text(m), tz) for m in pending)
-            pending = []
-            lines.append(_line(message, text, tz))
+            answered = [m for m in pending if upto is None or m.id <= upto]
+            pending = [m for m in pending if upto is not None and m.id > upto]
+            lines.extend(_line(m, _owner_text(m), tz) for m in answered)
+            said = _answer_text(message.content) if answer else _content_failed_text(message)
+            if said:
+                lines.append(_line(message, said, tz))
         elif author_id == owner_id:
             if _owner_text(message):
                 pending.append(message)
@@ -339,11 +399,59 @@ def hand_to_sponsor(bot, message) -> None:
         spawn(sponsor.chat.handle(message), name="乾爹串回話")
 
 
+def _content_failure(result) -> bool:
+    """這一輪的錯誤是這題本身造成的：再帶同一題也一樣失敗，要他換個問法（想太久、工具呼叫漏成文字、後端回 400／413／422
+    不收這個請求）。其他（逾時、連不上、換模型沒做成、5xx、其他 4xx、回應格式異常、未預期的錯誤、狀態碼不明）算暫時的。"""
+    if result.error_kind in _CONTENT_KINDS:
+        return True
+    detail = result.error_detail or ""
+    return result.error_kind == "http_error" and detail.isdigit() and int(detail) in _CONTENT_STATUSES
+
+
+def _content_failed_line(kind: Optional[str], reason: Optional[str]) -> str:
+    return CONTENT_FAILED.format(who=f"{reason}，本地的琇紫" if reason else "這題",
+                                 what=_CONTENT_WHAT.get(kind or "", _CONTENT_WHAT_OTHER))
+
+
+def _reply_target_gone(exc: discord.HTTPException) -> bool:
+    """送出時 Discord 說要回覆的那則不在了：表單錯誤（50035）落在 message_reference（「Unknown message」）；
+    10008（Unknown Message）也算。"""
+    return exc.code == 10008 or (exc.code == 50035 and "message_reference" in (exc.text or ""))
+
+
+class _ReplySender:
+    """回答（與答不出來的那行）回覆這一輪回的最後一則，當 `send_model_text` 的送出函式。每段都要求那則還在
+    （`fail_if_not_exists=True`）：回答途中被刪了就照 `targets` 的順序改回覆下一則（後面幾段從前一段指的那則接著找），
+    都不在才不帶回覆。沒有回覆指向的回答讀串時會把回答途中他又講的算成回過，所以先找還在的。"""
+
+    def __init__(self, channel, targets: list[int]) -> None:
+        self.channel = channel
+        self.targets = targets
+        self.index = 0
+
+    async def __call__(self, content, **kwargs):
+        while self.index < len(self.targets):
+            target = self.targets[self.index]
+            reference = discord.MessageReference(message_id=target, channel_id=self.channel.id, fail_if_not_exists=True)
+            try:
+                return await self.channel.send(content, reference=reference, **kwargs)
+            except discord.HTTPException as exc:
+                if not _reply_target_gone(exc):
+                    raise
+                logger.info("乾爹串：要回覆的那則不在了 thread=%s message=%s，改回覆前一則", self.channel.id, target)
+                self.index += 1
+                if self.index == len(self.targets):
+                    logger.warning("乾爹串：要回覆的都不在了 thread=%s，這次不帶回覆", self.channel.id)
+        return await self.channel.send(content, **kwargs)
+
+
 @dataclass
 class _Turn:
-    """一串正在跑的那一輪：跑的時候又有新訊息就記一筆，跑完再跑一輪。"""
+    """一串正在跑的那一輪：跑的時候又有新訊息就記一筆，跑完再跑一輪。`sent`：這一輪的回答已經整個送出（之後才出錯
+    就不再貼沒回成）。"""
 
     again: bool = False
+    sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -374,7 +482,7 @@ class ThreadChat:
         if thread is None or message.author.id != thread.owner_id:
             return
         if switches.current().sponsor_chat_mode != "on":
-            await message.channel.send(PAUSED)
+            await message.channel.send(f"-# {PAUSED}")
             return
         if not is_sponsor(message.author):
             await self._lock(message.channel)
@@ -387,11 +495,25 @@ class ThreadChat:
         try:
             while True:
                 turn.again = False
-                await self._answer(message.channel, thread, message.author)
+                turn.sent = False
+                try:
+                    await self._answer(message.channel, thread, message.author, turn)
+                except Exception as exc:  # 邊界：一輪出錯（讀串、送出、工具輪）不讓這串卡住，那題留到下一輪
+                    logger.error("乾爹串這一輪出錯 thread=%s：%s: %s", thread.thread_id, type(exc).__name__, exc,
+                                 exc_info=True)
+                    if not turn.sent:
+                        await self._post_failed(message.channel)
                 if not turn.again:
                     break
         finally:
             self._turns.pop(thread.thread_id, None)
+
+    async def _post_failed(self, channel) -> None:
+        """一輪出錯時貼沒回成（不帶回覆：那題留到下一輪）。"""
+        try:
+            await channel.send(FAILED)
+        except DISCORD_IO_ERRORS as exc:   # 邊界：貼不出去只記一筆，他再講一句時照樣會回
+            logger.warning("乾爹串：沒回成的提示貼不出去 thread=%s：%s", getattr(channel, "id", None), exc)
 
     async def _lock(self, channel) -> None:
         """擁有者在串裡講話，但已經沒在加成：鎖起來（貼的那行就是說明）。鎖不起來、或已經鎖著他還講得了話（有管理討論串
@@ -404,13 +526,21 @@ class ThreadChat:
             logger.warning("乾爹串：鎖不起來 thread=%s：%s", channel.id, exc)
         await channel.send(NOT_BOOSTING)
 
-    async def _answer(self, channel, thread: SponsorThread, owner) -> None:
+    async def _answer(self, channel, thread: SponsorThread, owner, turn: _Turn) -> None:
         guild = channel.guild
         history = [m async for m in channel.history(limit=self.settings.history_messages)]
         history.reverse()
-        context, pending = split_history(history, owner_id=thread.owner_id, bot_id=guild.me.id)
+        bot_id = guild.me.id
+        context, pending = split_history(history, owner_id=thread.owner_id, bot_id=bot_id)
         if not pending:
             return
+        # 回覆的對象：這一輪的最後一則；回答途中被刪了從新到舊找還在的，都不在就回覆讀到的最後一則回答，再退回這一輪
+        # 讀到的任何一則 bot 講的（責任聲明這類擁有者刪不掉的；系統訊息不能回覆）：都比回答途中新講的舊
+        last_answer = next((m for m in reversed(history) if _is_answer(m, bot_id)), None)
+        said = [m.id for m in reversed(history)
+                if getattr(m.author, "id", None) == bot_id and getattr(m, "type", None) in _SPOKEN]
+        targets = list(dict.fromkeys([*(m.id for m in reversed(pending)),
+                                      *([last_answer.id] if last_answer is not None else []), *said]))
         now = self.now()
         trace = f"sp-{str(owner.id)[-4:]}-{int(time.time() * 1000)}"
         question = "\n".join(_owner_text(m) for m in pending)
@@ -440,8 +570,18 @@ class ThreadChat:
                 result, tools = await self._reply(channel, owner, thread, model=self.engine.llm_service.resolve_request_model(),
                                                   claude=None, question=question, context=context, profile=profile,
                                                   cards=cards, images=images, trace=trace, now=now)
-        if result is None:
-            await channel.send("⚠️ 這次沒有順利回答，請再說一次。")
+        if result is not None and _content_failure(result):
+            # 這題本身答不出來：請他換個問法，回覆那題讓它算回過（不然之後每一句都帶著它、跟著失敗）
+            logger.warning("乾爹串這題答不出來 trace=%s thread=%s kind=%s detail=%s", trace, thread.thread_id,
+                           result.error_kind, result.error_detail)
+            await _ReplySender(channel, targets)(_content_failed_line(result.error_kind, reason),
+                                                 allowed_mentions=discord.AllowedMentions.none())
+            return
+        if result is None or (result.error_kind and result.error_kind != "claude_refusal"):
+            # 暫時的：錯誤訊息不當她的回答送（送了會帶回覆、那題算回過），貼一整則小字、不帶回覆，那題下一輪接著回
+            logger.warning("乾爹串這一輪沒回成 trace=%s thread=%s kind=%s", trace, thread.thread_id,
+                           result.error_kind if result is not None else "none")
+            await channel.send(LOCAL_FAILED.format(reason=reason) if reason else FAILED)
             return
         if claude is not None:
             notes += [notice_line(n) for n in personal_notices(claude.notices, owner.id)]
@@ -451,7 +591,9 @@ class ThreadChat:
         if sources:
             notes.append(source_note(sources))
         reply = result.reply if result.error_kind else model_text(result.reply, feature="sponsor_chat")
-        await send_model_text(channel.send, reply + "".join(f"\n-# {note}" for note in notes))
+        # 回覆指向這一輪回的最後一則：回答途中他又講的，讀串時才分得出還沒回
+        await send_model_text(_ReplySender(channel, targets), reply + "".join(f"\n-# {note}" for note in notes))
+        turn.sent = True
         logger.info("乾爹串回答 trace=%s thread=%s model=%s error=%s usd=%s", trace, thread.thread_id,
                     thread.model if claude is not None else "local", result.error_kind,
                     f"{claude.spent_usd:.4f}" if claude is not None else "-")

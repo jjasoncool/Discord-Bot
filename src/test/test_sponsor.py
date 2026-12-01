@@ -8,13 +8,27 @@
   - 查一串、更新最後活動時間與模型；擁有者的串照最後活動時間新到舊、可分頁，另有總數（別人的不算）
   - 乾爹可選的模型都在 Claude 清單上、第一個是 Sonnet；閒置封存時間是 Discord 收的值
   - 讀串：只留擁有者的一般訊息與 bot 的回答（提示、別人的話、系統訊息不留——bot 改串名的那則也不算回答；回答最後的
-    小字去掉）；最後一則回答之後擁有者講的那幾則是這一輪的問題
-  - 一則訊息：bot 與別人的不理；開關關著回暫停中；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
+    小字去掉）；回答回覆它回的最後一則，那則與更早的算回了，回答途中他又講的下一輪回、已回的不重答；沒回覆的回答算回了
+    之前全部；回答帶自動連結預覽照樣是回答（rich 的預覽也是：嵌入不看）；暫停中、加成後才能繼續、沒回成、排隊中、鎖起來
+    都是小字提示，不算回答過前面的話；整則小字而有回覆指向的（答不出來、請他換個問法）照指向算回過，那行去掉小字記號
+    當成她的一句進前文；回答切段後只剩小字的最後一段照指向算回過、不進前文
+  - 一則訊息：bot 與別人的不理；開關關著貼一行小字暫停中（開了之後他再講一句就一起回）；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
     叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；人物卡跟 /askai 一樣分：
     本人的進發問者資料（不放會變的時間，隔幾分鐘再問也一字不差；日期與時間在 user 段），他 @ 的人進 target_profile
     （沒卡的給提示、@ 琇紫不算），其他人的卡加名字對照；送出換字形、附小字
-    （本人的額度門檻、網搜來源）；回完更新最後活動、封存多開的串
-  - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕；跑的時候進來的併到下一輪
+    （本人的額度門檻、網搜來源），每段都回覆這一輪的最後一則、不 @ 被回的人；回完更新最後活動、封存多開的串；
+    每段都要求被回的那則還在：回答途中被刪了改回覆這一輪還在的最新一則，都不在回覆讀到的最後一則回答，再退回這一輪讀到的
+    bot 講過的那則（責任聲明；系統訊息不選），再不行才不帶回覆，後面幾段從前一段指的那則接著找；新串第一句回答途中被刪掉
+    重打，重打的那句下一輪回；Discord 說回覆的那則不在（表單錯誤落在 message_reference、10008）才換，別的送出錯誤不換
+  - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕、算回過；跑的時候進來的下一輪回
+    （跑完一輪停得下來：改壞時逾時轉紅、不卡住；每則訊息的處理都有時限）；
+    錯誤訊息不當她的回答送。暫時的失敗（沒有結果、逾時、連不上、換模型沒做成、5xx、限流、逾時與設定問題的 4xx（401、403、
+    404、408）、狀態碼不明、回應格式異常、未預期的錯誤，本地接手也暫時失敗的講原因）貼一整則小字、不帶回覆，那題他再講
+    一句時一起回；這題本身造成的（想太久、工具呼叫漏成文字、400／413／422）貼一則請他換個問法的小字、回覆那題，他再講
+    一句時題目只有新的那句；
+    一輪途中丟例外（工具輪、讀串、送出）記 ERROR、貼一行沒回成（不帶回覆）、那題留到下一輪；回答整個送出後才出錯不再貼，
+    上一輪送出過不算（第一輪答完、第二輪出錯照樣貼）；
+    那行貼不出去只記 log
   - 取消加成：串鎖起來、重新加成解開（成員更新只看這個伺服器的加成；封存沒鎖的不動；解開封存的串要先解封、再封存回去）；
     啟動時補做錯過的（鎖著的看 Discord 列的封存串、開著的看快取；查不到擁有者的那串不動，查到不在伺服器才鎖）；交給 Hermes 時位子都滿了串裡貼排隊中、開始就刪（比這一輪結束還晚送到的也刪）
   - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
@@ -246,12 +260,21 @@ def _person(uid, name, bot=False):
     return SimpleNamespace(id=uid, display_name=name, name=name, bot=bot)
 
 
-def _msg(author, content, minute, *, components=(), embeds=(), kind=discord.MessageType.default, attachments=()):
+def _msg(author, content, minute, *, components=(), embeds=(), kind=discord.MessageType.default, attachments=(),
+         mid=None, reference=None):
     return SimpleNamespace(author=author, content=content, created_at=NOW + timedelta(minutes=minute), type=kind,
-                           components=list(components), embeds=list(embeds), attachments=list(attachments), guild=None)
+                           components=list(components), embeds=list(embeds), attachments=list(attachments), guild=None,
+                           id=mid, reference=reference)
+
+
+def _reply_to(message_id):
+    """bot 的回答回覆某一則（Discord 讀回來的 reference）。"""
+    return discord.MessageReference(message_id=message_id, channel_id=THREAD)
 
 
 OWNER_M, BOT_M, OTHER_M = _person(OWNER, "甲"), _person(BOT, "琇紫", bot=True), _person(OTHER, "乙")
+#: 真的切段送出（看每段的送出參數用）；其他測試換成只記文字的假函式
+REAL_SEND_MODEL_TEXT = tc.send_model_text
 
 
 class SplitHistoryTests(unittest.TestCase):
@@ -289,32 +312,171 @@ class SplitHistoryTests(unittest.TestCase):
         lines, pending = tc.split_history([_msg(OWNER_M, "嗨", 0), _msg(BOT_M, "嗨嗨", 1)], owner_id=OWNER, bot_id=BOT)
         self.assertEqual(([2], []), ([len(lines)], pending))
 
+    def test_what_the_owner_says_while_she_answers_is_still_pending(self):
+        """回答回覆它這一輪回的最後一則：回答途中他又講的（時間在回答之前）還沒回，下一輪要回它。"""
+        history = [
+            _msg(OWNER_M, "第一句", 1, mid=101),
+            _msg(OWNER_M, "第二句", 2, mid=102),
+            _msg(BOT_M, "回答一", 3, mid=103, kind=discord.MessageType.reply, reference=_reply_to(101)),
+        ]
+        lines, pending = tc.split_history(history, owner_id=OWNER, bot_id=BOT)
+        self.assertEqual(["第二句"], [m.content for m in pending])
+        self.assertEqual(["甲#1111: 第一句", "琇紫#5555: 回答一"], [line.split("] ", 1)[1] for line in lines])
+        history += [_msg(OWNER_M, "第三句", 4, mid=104),
+                    _msg(BOT_M, "回答二", 5, mid=105, kind=discord.MessageType.reply, reference=_reply_to(104))]
+        lines, pending = tc.split_history(history, owner_id=OWNER, bot_id=BOT)
+        self.assertEqual([], pending, "已回的不重答")
+        self.assertEqual(["第一句", "回答一", "第二句", "第三句", "回答二"], [line.split(": ", 1)[1] for line in lines],
+                         "途中講的跟下一句併成一題")
+
+    def test_an_answer_that_replies_to_nothing_answers_everything_before_it(self):
+        """以前的回答、或回覆的那則被刪了（照常送出、沒有回覆）：算回了在它之前的全部。"""
+        history = [_msg(OWNER_M, "第一句", 1, mid=101), _msg(OWNER_M, "第二句", 2, mid=102),
+                   _msg(BOT_M, "回答", 3, mid=103)]
+        self.assertEqual([], tc.split_history(history, owner_id=OWNER, bot_id=BOT)[1])
+
+    def test_a_link_preview_on_an_answer_keeps_it_an_answer(self):
+        """回答裡沒包 <> 的網址，Discord 自動加連結預覽：那則還是回答，不然上一題會跟下一句併成一題重答。網頁設了
+        og:type=rich、帶欄位的推文預覽也是 rich，跟 bot 自己做的嵌入分不出來，所以嵌入一律不看。"""
+        tweet = discord.Embed(description="推文內容", url="https://x.com/a/status/1").add_field(name="讚", value="12")
+        previews = {kind: discord.Embed.from_dict({"type": kind}) for kind in ("link", "article", "video", "image", "gifv",
+                                                                               "rich")}
+        previews["rich_tweet"] = tweet
+        for kind, embed in previews.items():
+            with self.subTest(kind=kind):
+                history = [_msg(OWNER_M, "官網在哪", 1, mid=101),
+                           _msg(BOT_M, "在 https://a.example", 2, mid=102, kind=discord.MessageType.reply,
+                                reference=_reply_to(101), embeds=[embed]),
+                           _msg(OWNER_M, "謝啦", 3, mid=103)]
+                lines, pending = tc.split_history(history, owner_id=OWNER, bot_id=BOT)
+                self.assertEqual(["謝啦"], [m.content for m in pending])
+                self.assertEqual(2, len(lines))
+
+    def test_the_lines_the_thread_posts_are_notices_not_answers(self):
+        """暫停中、加成後才能繼續、沒回成（含本地接手也沒回成，原因最長的那句）、排隊中、鎖起來：都不算回答過他前面的話，那幾則下一輪接著回。"""
+        history = [_msg(OWNER_M, "第一句", 1, mid=101), _msg(BOT_M, f"-# {tc.PAUSED}", 2, mid=102),
+                   _msg(OWNER_M, "第二句", 3, mid=103), _msg(BOT_M, tc.NOT_BOOSTING, 4, mid=104),
+                   _msg(OWNER_M, "第三句", 5, mid=105), _msg(BOT_M, tc.FAILED, 6, mid=106),
+                   _msg(BOT_M, tc.QUEUED, 7, mid=107), _msg(BOT_M, tc.LOCKED, 8, mid=108),
+                   _msg(BOT_M, tc.LOCAL_FAILED.format(reason=tc.REASON_PERSON_DAY_QUOTA), 9, mid=109)]
+        lines, pending = tc.split_history(history, owner_id=OWNER, bot_id=BOT)
+        self.assertEqual(([], ["第一句", "第二句", "第三句"]), (lines, [m.content for m in pending]))
+
+    def test_a_small_line_that_replies_settles_up_to_what_it_points_to(self):
+        """整則小字而有回覆指向（這題答不出來、請他換個問法）：指到的那則與更早的算回了，之後講的還沒；那行去掉小字記號
+        當成她的一句進前文（模型才知道那題沒答出來、不再回它）。整則小字沒有回覆指向的照舊只是提示。"""
+        for who in ("這題", f"{tc.REASON_UNAVAILABLE}，本地的琇紫"):
+            with self.subTest(who=who):
+                settled = tc.CONTENT_FAILED.format(who=who, what="想太久，沒整理出答案")
+                history = [_msg(OWNER_M, "第一句", 1, mid=101), _msg(OWNER_M, "第二句", 2, mid=102),
+                           _msg(BOT_M, settled, 3, mid=103, kind=discord.MessageType.reply, reference=_reply_to(101)),
+                           _msg(OWNER_M, "第三句", 4, mid=104), _msg(BOT_M, tc.FAILED, 5, mid=105)]
+                lines, pending = tc.split_history(history, owner_id=OWNER, bot_id=BOT)
+                self.assertEqual(["第二句", "第三句"], [m.content for m in pending])
+                self.assertEqual(["甲#1111: 第一句", f"琇紫#5555: {settled.removeprefix('-# ')}"],
+                                 [line.split("] ", 1)[1] for line in lines], "那行去掉小字記號、接在那題後面")
+
+    def test_the_small_last_part_of_a_split_answer_stays_out(self):
+        """回答切段時最後的小字（來源、額度提醒、本地接手的原因）可能自己成一段：也是帶回覆指向的整則小字，但不是答不出來
+        的那行，照指向算回過、不進前文。"""
+        history = [_msg(OWNER_M, "第一句", 1, mid=101),
+                   _msg(BOT_M, "很長的回答", 2, mid=102, kind=discord.MessageType.reply, reference=_reply_to(101)),
+                   _msg(BOT_M, "-# 來源：<https://a.example>\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。", 3, mid=103,
+                        kind=discord.MessageType.reply, reference=_reply_to(101)),
+                   _msg(OWNER_M, "第二句", 4, mid=104)]
+        lines, pending = tc.split_history(history, owner_id=OWNER, bot_id=BOT)
+        self.assertEqual(["甲#1111: 第一句", "琇紫#5555: 很長的回答"], [line.split("] ", 1)[1] for line in lines])
+        self.assertEqual(["第二句"], [m.content for m in pending])
+
+
+def _discord_error(status, code, message, errors=None):
+    """Discord 回的錯誤（discord.py 照回應的 JSON 組 code 與 text）。"""
+    return discord.HTTPException(SimpleNamespace(status=status, reason="x"),
+                                 {"code": code, "message": message, **({"errors": errors} if errors else {})})
+
+
+def _reply_gone():
+    """回覆一則已經不在的訊息、又要求它在（fail_if_not_exists=True）時 Discord 回的錯：400、表單錯誤落在 message_reference。"""
+    return _discord_error(400, 50035, "Invalid Form Body", {"message_reference": {"_errors": [
+        {"code": "MESSAGE_REFERENCE_UNKNOWN_MESSAGE", "message": "Unknown message"}]}})
+
 
 class _Channel:
+    """假的乾爹串：送出的每一則（回答與提示）照時間接在串的最後，跟 Discord 一樣下一輪讀串時讀得到；id 越晚越大。
+    回覆一則不在的訊息、又要求它在時跟 Discord 一樣拒絕（記在 `refused`、什麼都沒貼）。"""
+
     def __init__(self, history):
         self.id = THREAD
         self.name = "乾爹串"
-        self.history_msgs = history
+        self.history_msgs = []
         self.sent = []
+        self.send_kwargs = []
+        self.refused = []
+        self.tried = []             # 每次送出的內容（含被拒絕的）
+        self.fail_send = None       # 送某一則時丟的錯：給內容、回例外或 None
+        self.gone = _reply_gone     # 要回覆的那則不在時 Discord 回的錯
+        self.after_send = None      # 每一則貼出去之後要做的事（給貼出去的那則）：模擬送到一半時群友刪掉訊息
+        self.fail_history = None    # 讀串時丟的錯
         self.deleted = []
         self.locked = self.archived = False
         self.edits = []
         self.fail_edit = False
         self.guild = SimpleNamespace(id=9, name="觀星台", me=BOT_M)
+        self.last_id = 1000         # 刪掉的 id 不再發（跟 Discord 一樣）
+        for message in history:
+            self._append(message)
+
+    def _append(self, message):
+        last = self.history_msgs[-1] if self.history_msgs else None
+        if message.id is None:
+            message.id = self.last_id + 1
+        self.last_id = max(self.last_id, message.id)
+        if last is not None and message.created_at <= last.created_at:
+            message.created_at = last.created_at + timedelta(seconds=1)
+        self.history_msgs.append(message)
+        return message
+
+    def add(self, author, content):
+        """擁有者（或別人）接著講一則。"""
+        return self._append(_msg(author, content, 0))
+
+    def remove(self, *messages):
+        """群友刪掉這幾則。"""
+        for message in messages:
+            self.history_msgs.remove(message)
 
     def history(self, *, limit):
         async def gen():
+            if self.fail_history is not None:
+                raise self.fail_history
             for message in list(reversed(self.history_msgs))[:limit]:
+                await asyncio.sleep(0)      # 跟真的一樣會讓出：改壞成停不下來的迴圈時測試逾時轉紅，不會卡住
                 yield message
         return gen()
 
     async def send(self, content=None, **kwargs):
+        self.tried.append(content)
+        error = self.fail_send(content) if self.fail_send is not None else None
+        if error is not None:
+            raise error
+        reference = kwargs.get("reference")
+        if (reference is not None and reference.fail_if_not_exists
+                and reference.message_id not in {m.id for m in self.history_msgs}):
+            self.refused.append(reference.message_id)
+            raise self.gone()
         self.sent.append(content)
+        self.send_kwargs.append(kwargs)
+        posted = self._append(_msg(BOT_M, content, 0, components=[kwargs["view"]] if kwargs.get("view") else (),
+                                   kind=discord.MessageType.reply if reference else discord.MessageType.default,
+                                   reference=reference))
+        if self.after_send is not None:
+            self.after_send(posted)
         channel = self
 
         class Sent:
             async def delete(self):
                 channel.deleted.append(content)
+                channel.history_msgs.remove(posted)
         return Sent()
 
     async def edit(self, **kwargs):
@@ -364,6 +526,10 @@ class _Engine:
         return self.results.pop(0) if self.results else GenerateReplyResult(reply="好喔", prompt_record_log="", messages_sent=[])
 
 
+def _failed(kind, detail=None, reply="⚠️ 無法連線到 LLM 服務。"):
+    return GenerateReplyResult(reply=reply, prompt_record_log="", messages_sent=[], error_kind=kind, error_detail=detail)
+
+
 class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = ss.SponsorStore(db=FakeDb())
@@ -396,6 +562,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def _send(self, send, text, **kwargs):
         self.sent_text.append(text)
+        await send(text)      # 回答也接在串的最後，下一輪讀串時讀得到
 
     async def _archive(self, client, store, owner_id, settings, *, now):
         self.archived.append(owner_id)
@@ -407,7 +574,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
     async def say(self, text="今天抽哪個池好", author=OWNER_M, channel=None):
         channel = channel or self.channel(_msg(author, text, 5))
         message = SimpleNamespace(author=author, channel=channel, content=text)
-        await self.chat.handle(message)
+        await asyncio.wait_for(self.chat.handle(message), 2)     # 改壞成停不下來時逾時轉紅，不卡住
         return channel
 
     async def test_a_message_from_the_owner_is_answered_with_claude_billed_to_this_thread(self):
@@ -434,7 +601,26 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         await self.say("再問一次")
         self.assertEqual("這樣", self.sent_text[-1], "送出前換字形")
         self.assertEqual(NOW + timedelta(hours=1), self.store.get(THREAD).last_active_at)
-        self.assertEqual([], channel.sent)
+        self.assertEqual(["好喔"], channel.sent, "只貼回答，沒有別的提示")
+
+    async def test_the_answer_replies_to_the_last_message_it_answers_without_pinging(self):
+        """每段回答都回覆這一輪回的最後一則（他講了兩句就回覆第二句）；被回的人不 @，那則被刪了也照常送。"""
+        self.enterContext(mock.patch.object(tc, "send_model_text", REAL_SEND_MODEL_TEXT))
+        self.engine.results = [GenerateReplyResult(reply="長" * 2500, prompt_record_log="", messages_sent=[])]
+        channel = self.channel(_msg(OWNER_M, "第一句", 5), _msg(OWNER_M, "第二句", 6))
+        second = channel.history_msgs[-1]
+        await self.say("第二句", channel=channel)
+        self.assertEqual("第一句\n第二句", self.engine.calls[0]["prompt"], "兩句併成一題")
+        self.assertEqual(2, len(channel.send_kwargs), "切成兩段")
+        for kwargs in channel.send_kwargs:
+            reference = kwargs["reference"]
+            self.assertEqual((second.id, THREAD, True), (reference.message_id, reference.channel_id,
+                                                         reference.fail_if_not_exists),
+                             "每段都要求被回的那則還在（被刪了才找得到別則回）")
+            self.assertFalse(kwargs["allowed_mentions"].replied_user)
+        channel.add(OWNER_M, "第三句")
+        self.assertEqual(["第三句"], [m.content for m in tc.split_history(
+            channel.history_msgs, owner_id=OWNER, bot_id=BOT)[1]], "兩段都算回過")
 
     async def test_people_the_owner_mentions_come_with_their_cards(self):
         """跟 /askai 一樣：他 @ 的人的卡放 target_profile，沒卡的給一句提示；其他人的卡後面接名字對照；@ 琇紫不算。"""
@@ -475,10 +661,89 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.engine.calls)
 
     async def test_paused_gets_one_line_and_no_model(self):
+        """暫停中貼一行小字、不叫模型；那句不算回答，開了之後他再講一句，兩句一起回。"""
         self.switch.sponsor_chat_mode = "off"
-        channel = await self.say()
-        self.assertEqual([tc.PAUSED], channel.sent)
+        channel = await self.say("第一句")
+        self.assertEqual([f"-# {tc.PAUSED}"], channel.sent)
         self.assertEqual([], self.engine.calls)
+        self.switch.sponsor_chat_mode = "on"
+        channel.add(OWNER_M, "第二句")
+        await self.say("第二句", channel=channel)
+        self.assertEqual(["第一句\n第二句"], [call["prompt"] for call in self.engine.calls])
+
+    async def test_a_round_without_a_result_is_answered_with_the_next_words(self):
+        """這一輪沒有結果：貼一行小字（照實說再講一句就接著回），那題不算回過，他再講一句時一起回。"""
+        self.engine.results = [None]
+        channel = await self.say("第一句")
+        self.assertEqual([tc.FAILED], channel.sent)
+        self.assertEqual([], self.sent_text)
+        self.assertIn("再講一句", tc.FAILED)
+        channel.add(OWNER_M, "第二句")
+        await self.say("第二句", channel=channel)
+        self.assertEqual(["第一句", "第一句\n第二句"], [call["prompt"] for call in self.engine.calls])
+        self.assertEqual(["好喔"], self.sent_text)
+
+    async def test_a_passing_failure_keeps_the_question_for_the_next_words(self):
+        """暫時的失敗（逾時、連不上、換模型沒做成、後端 5xx、限流與逾時、金鑰權限端點這類設定問題的 4xx、狀態碼不明、
+        回應格式異常、未預期的錯誤）：錯誤訊息不當她的回答送，貼一整則小字、不帶回覆，那題不算回過，他再講一句時兩句
+        一起回。Claude 沒答、本地接手也暫時失敗的講原因。"""
+        cases = [("timeout", None), ("connection", None), ("model_swap", None), ("http_error", "500"),
+                 ("http_error", "429"), ("http_error", "408"), ("http_error", "401"), ("http_error", "403"),
+                 ("http_error", "404"), ("http_error", None), ("empty_content", None), ("unknown_format", None),
+                 ("unknown", None)]
+        for takeover in (True, False):
+            for kind, detail in cases:
+                with self.subTest(takeover=takeover, kind=kind, detail=detail):
+                    self.engine.calls.clear()
+                    self.sent_text.clear()
+                    self.engine.results = [*([_failed("claude_unavailable", reply="")] if takeover else []),
+                                           _failed(kind, detail)]
+                    channel = await self.say("第一句")
+                    self.assertEqual(["claude-opus-5-5", "本地模型"][: 2 if takeover else 1],
+                                     [call["model"] for call in self.engine.calls])
+                    notice = "-# ⚠️ 線上模型暫時用不了，本地的琇紫也沒回成，再講一句就會接著回。" if takeover else tc.FAILED
+                    self.assertEqual([notice], channel.sent)
+                    self.assertEqual([{}], channel.send_kwargs, "不帶回覆")
+                    self.assertEqual([], self.sent_text, "錯誤訊息不當她的回答送")
+                    channel.add(OWNER_M, "第二句")
+                    await self.say("第二句", channel=channel)
+                    self.assertEqual("第一句\n第二句", self.engine.calls[-1]["prompt"], "那題留到下一輪")
+                    self.assertEqual(["好喔"], self.sent_text)
+
+    async def test_a_question_she_cannot_answer_is_settled_so_the_next_words_stand_alone(self):
+        """這題本身造成的失敗（想太久、工具呼叫漏成文字、後端回 400／413／422 不收這個請求）：再帶同一題也一樣失敗，
+        所以貼一則小字請他換個問法、回覆那題（那題算回過）；他再講一句時題目只有新的那句，那行去掉小字記號接在那題後面
+        進前文。本地接手的講原因。"""
+        cases = [("length", None, "想太久"), ("tool_text", None, "查到一半"), ("http_error", "400", "沒答出來"),
+                 ("http_error", "413", "沒答出來"), ("http_error", "422", "沒答出來")]
+        for takeover in (False, True):
+            for kind, detail, what in cases:
+                with self.subTest(takeover=takeover, kind=kind, detail=detail):
+                    self.engine.calls.clear()
+                    self.sent_text.clear()
+                    self.engine.results = [*([_failed("claude_unavailable", reply="")] if takeover else []),
+                                           _failed(kind, detail)]
+                    channel = self.channel(_msg(OWNER_M, "第一句", 5))
+                    first = channel.history_msgs[-1]
+                    await self.say("第一句", channel=channel)
+                    self.assertEqual(1, len(channel.sent))
+                    line = channel.sent[0]
+                    self.assertTrue(line.startswith("-# ⚠️ ") and "\n" not in line, "一整則小字")
+                    self.assertIn(what, line)
+                    self.assertIn("換個問法", line)
+                    self.assertEqual(takeover, line.startswith("-# ⚠️ 線上模型暫時用不了，本地的琇紫"), "本地接手的講原因")
+                    reference = channel.send_kwargs[0]["reference"]
+                    self.assertEqual((first.id, True), (reference.message_id, reference.fail_if_not_exists), "回覆那題")
+                    self.assertFalse(channel.send_kwargs[0]["allowed_mentions"].replied_user, "不 @ 他")
+                    self.assertEqual([], self.sent_text, "錯誤訊息不當她的回答送")
+                    channel.add(OWNER_M, "第二句")
+                    await self.say("第二句", channel=channel)
+                    call = self.engine.calls[-1]
+                    self.assertEqual("第二句", call["prompt"], "答不出來的那題不再帶")
+                    self.assertTrue(call["chat_context"][-2].endswith("甲#1111: 第一句"), "那題算回過、留在前文")
+                    self.assertTrue(call["chat_context"][-1].endswith(f"琇紫#5555: {line.removeprefix('-# ')}"),
+                                    "那行去掉小字記號當成她的一句：模型知道那題沒答出來")
+                    self.assertEqual(["好喔"], self.sent_text)
 
     async def test_an_owner_who_stopped_boosting_gets_the_thread_locked_once(self):
         """沒在加成了：鎖起來（還看得到、不能講話）並貼一行小字，不叫模型；已經鎖著他還講得了話（有管理討論串的權限）
@@ -510,9 +775,10 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_refusal_stands(self):
         self.engine.results = [GenerateReplyResult(reply="⚠️ 這題被擋下了", prompt_record_log="", messages_sent=[],
                                                    error_kind="claude_refusal")]
-        await self.say()
+        channel = await self.say()
         self.assertEqual(1, len(self.engine.calls))
         self.assertEqual(["⚠️ 這題被擋下了"], self.sent_text)
+        self.assertEqual([], tc.split_history(channel.history_msgs, owner_id=OWNER, bot_id=BOT)[1], "擋下照舊算回過")
 
     async def test_the_owners_own_notices_and_the_sources_are_added(self):
         self.during_call = lambda kwargs: kwargs["claude"] and kwargs["claude"].notices.extend(
@@ -534,8 +800,9 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
                 self.engine.queue = queue
                 self.sent_text.clear()
                 channel = await self.say()
-                self.assertEqual(([tc.QUEUED], [tc.QUEUED]), (channel.sent, channel.deleted))
+                self.assertEqual(([tc.QUEUED, "好喔"], [tc.QUEUED]), (channel.sent, channel.deleted))
                 self.assertEqual(["好喔"], self.sent_text, "回答照送一次")
+                self.assertNotIn(tc.QUEUED, [m.content for m in channel.history_msgs], "串裡不留排隊中")
         lines, _pending = tc.split_history([_msg(OWNER_M, "問", 0), _msg(BOT_M, tc.QUEUED, 1), _msg(BOT_M, "答", 2)],
                                            owner_id=OWNER, bot_id=BOT)
         self.assertEqual(2, len(lines), "排隊中那行不帶給模型")
@@ -556,19 +823,183 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         await self.say(channel=channel)
         self.assertEqual(["好喔"], self.sent_text)
         gate.set()
-        await self.engine.late
-        self.assertEqual(([tc.QUEUED], [tc.QUEUED]), (channel.sent, channel.deleted))
+        await asyncio.wait_for(self.engine.late, 2)
+        self.assertEqual((["好喔", tc.QUEUED], [tc.QUEUED]), (channel.sent, channel.deleted))
 
     async def test_messages_during_a_reply_are_answered_in_the_next_round(self):
+        """他講第一句 → 開始答 → 又講第二句 → 回答貼出（時間在第二句之後）：下一輪回第二句，第一句不重答。"""
         self.engine.block = asyncio.Event()
         channel = self.channel(_msg(OWNER_M, "第一句", 5))
         first = asyncio.create_task(self.say("第一句", channel=channel))
-        await asyncio.sleep(0.05)
+
+        async def asked():
+            while not self.engine.calls:       # 第一輪已經讀完串、正在等模型
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(asked(), 2)     # 第一輪沒叫到模型就逾時轉紅，不卡住
+        channel.add(OWNER_M, "第二句")
         await self.say("第二句", channel=channel)      # 正在跑：不另外跑
         self.assertEqual(1, len(self.engine.calls))
         self.engine.block.set()
-        await first
-        self.assertEqual(2, len(self.engine.calls), "跑完再看一次，有新的就再跑一輪")
+        await asyncio.wait_for(first, 2)       # 跑完一輪停不下來就逾時轉紅，不卡住
+        self.assertEqual(["第一句", "第二句"], [call["prompt"] for call in self.engine.calls],
+                         "跑完再讀一次串，途中講的那句下一輪回")
+        self.assertTrue(self.engine.calls[1]["chat_context"][-1].endswith("琇紫#5555: 好喔"), "上一輪的回答在前文裡")
+        self.assertEqual(["好喔", "好喔"], channel.sent)
+        await self.say("第二句", channel=channel)
+        self.assertEqual(2, len(self.engine.calls), "都回過了：同一則再進來不重答")
+
+    async def test_when_the_message_she_replies_to_is_deleted_she_replies_to_one_still_there(self):
+        """回答途中他刪掉要回的那則、又講了一句：不改成不帶回覆（那樣新的那句會被算成回過），改回覆這一輪還在的最新一則；
+        這一輪的都不在就回覆讀到的最後一則回答；連它也不在才不帶回覆。Discord 說那則不在有兩種講法（表單錯誤落在
+        message_reference、10008 Unknown Message），都要認得。"""
+        self.enterContext(mock.patch.object(tc, "send_model_text", REAL_SEND_MODEL_TEXT))
+        cases = {"剩第一句": lambda first, second, last: [second],
+                 "這一輪的都不在": lambda first, second, last: [first, second],
+                 "連回答也不在": lambda first, second, last: [first, second, last]}
+        errors = {"表單錯誤": _reply_gone, "Unknown Message": lambda: _discord_error(404, 10008, "Unknown Message")}
+        for (case, gone), (error_name, error) in itertools.product(cases.items(), errors.items()):
+            with self.subTest(case=case, error=error_name):
+                self.engine.results = [GenerateReplyResult(reply="長" * 2500, prompt_record_log="", messages_sent=[])]
+                channel = self.channel(_msg(OWNER_M, "第一句", 5), _msg(OWNER_M, "第二句", 6))
+                channel.gone = error
+                last, first, second = channel.history_msgs[1], channel.history_msgs[2], channel.history_msgs[3]
+
+                def meanwhile(_kwargs, channel=channel, removed=gone(first, second, last)):
+                    channel.remove(*removed)
+                    channel.add(OWNER_M, "回答途中講的")
+                self.during_call = meanwhile
+                expected = {"剩第一句": first.id, "這一輪的都不在": last.id, "連回答也不在": None}[case]
+                if expected is None:
+                    with self.assertLogs(tc.logger, "WARNING"):
+                        await self.say("第二句", channel=channel)
+                else:
+                    await self.say("第二句", channel=channel)
+                self.assertEqual(2, len(channel.send_kwargs), "兩段都送出")
+                references = [kwargs.get("reference") for kwargs in channel.send_kwargs]
+                self.assertEqual([expected, expected], [ref.message_id if ref else None for ref in references])
+                pending = [m.content for m in tc.split_history(channel.history_msgs, owner_id=OWNER, bot_id=BOT)[1]]
+                if expected is None:
+                    self.assertEqual([], pending, "沒有回覆指向：算回了之前全部（已知的限制，只剩這條路時才走）")
+                    continue
+                self.assertEqual([True, True], [ref.fail_if_not_exists for ref in references])
+                self.assertEqual(["回答途中講的"], pending, "回答途中講的還沒回")
+
+    async def test_a_first_question_retyped_while_she_answers_is_answered_next(self):
+        """新串的第一句在回答途中被刪掉重打：要回的那則不在、也還沒有回答，退回回覆這一輪讀到的 bot 講過的那則（責任聲明，
+        擁有者刪不掉）；系統訊息（bot 把他加進串）不能回覆，不選它。重打的那句比它新，下一輪接著回，不被算成回過。"""
+        self.enterContext(mock.patch.object(tc, "send_model_text", REAL_SEND_MODEL_TEXT))
+        disclaimer = _msg(BOT_M, "", 0, components=["模型選單"])
+        channel = _Channel([disclaimer, _msg(BOT_M, "", 1, kind=discord.MessageType.recipient_add),
+                            _msg(OWNER_M, "第一句打錯", 5)])
+        typo = channel.history_msgs[-1]
+
+        def meanwhile(_kwargs):
+            channel.remove(typo)
+            channel.add(OWNER_M, "第一句")
+        self.during_call = meanwhile
+        await self.say("第一句打錯", channel=channel)
+        reference = channel.send_kwargs[0]["reference"]
+        self.assertEqual((disclaimer.id, True), (reference.message_id, reference.fail_if_not_exists),
+                         "回覆責任聲明（還在、比重打的那句舊），不回系統訊息、不改成不帶回覆")
+        self.assertEqual(["第一句"], [m.content for m in tc.split_history(
+            channel.history_msgs, owner_id=OWNER, bot_id=BOT)[1]], "重打的那句沒被吞掉")
+        self.during_call = None
+        await self.say("第一句", channel=channel)
+        self.assertEqual(["第一句打錯", "第一句"], [call["prompt"] for call in self.engine.calls], "下一輪回重打的那句")
+
+    async def test_each_part_needs_the_message_it_replies_to(self):
+        """切段的後面幾段也要求被回的那則還在：送到一半那則被刪了，照同一份退路往下找（從前一段指的那則接著找）；
+        回答途中講的照樣下一輪回。"""
+        self.enterContext(mock.patch.object(tc, "send_model_text", REAL_SEND_MODEL_TEXT))
+        self.engine.results = [GenerateReplyResult(reply="長" * 2500, prompt_record_log="", messages_sent=[])]
+        channel = self.channel(_msg(OWNER_M, "第一句", 5), _msg(OWNER_M, "第二句", 6))
+        first, second = channel.history_msgs[2], channel.history_msgs[3]
+
+        def first_part_out(posted):
+            channel.after_send = None
+            channel.remove(second)
+            channel.add(OWNER_M, "送到一半時講的")
+        channel.after_send = first_part_out
+        await self.say("第二句", channel=channel)
+        references = [kwargs["reference"] for kwargs in channel.send_kwargs]
+        self.assertEqual([(second.id, True), (first.id, True)],
+                         [(ref.message_id, ref.fail_if_not_exists) for ref in references],
+                         "第二段要回的那則不在了：改回覆下一則還在的，不帶著不在的那則照送")
+        self.assertEqual([second.id], channel.refused)
+        self.assertEqual(["送到一半時講的"], [m.content for m in tc.split_history(
+            channel.history_msgs, owner_id=OWNER, bot_id=BOT)[1]])
+
+    async def test_an_error_in_the_middle_of_a_round_posts_one_line_and_keeps_the_question(self):
+        """一輪途中丟例外（工具輪、讀串、送出時 Discord 5xx、要回覆的那則以外的送出錯誤）：記 ERROR、貼一行沒回成（不帶回覆），
+        那題留到下一輪，他再講一句時兩句一起回。"""
+        def broken_model(_kwargs):
+            raise RuntimeError("Hermes 的工作炸了")
+
+        unavailable = _discord_error(503, 0, "Service Unavailable")
+        not_the_reply = _discord_error(400, 50035, "Invalid Form Body", {"content": {"_errors": [
+            {"code": "BASE_TYPE_MAX_LENGTH", "message": "Must be 2000 or fewer in length."}]}})
+        setups = {
+            "工具輪": lambda channel: setattr(self, "during_call", broken_model),
+            "讀串": lambda channel: setattr(channel, "fail_history", unavailable),
+            "送出": lambda channel: setattr(channel, "fail_send", lambda content: unavailable if content == "好喔" else None),
+            "送出的表單錯誤": lambda channel: setattr(channel, "fail_send",
+                                               lambda content: not_the_reply if content == "好喔" else None),
+        }
+        for case, setup in setups.items():
+            with self.subTest(case=case):
+                self.engine.calls.clear()
+                self.sent_text.clear()
+                self.during_call = None
+                channel = self.channel(_msg(OWNER_M, "第一句", 5))
+                setup(channel)
+                with self.assertLogs(tc.logger, "ERROR"):
+                    await self.say("第一句", channel=channel)
+                self.assertEqual(([tc.FAILED], [{}]), (channel.sent, channel.send_kwargs), "貼一行沒回成、不帶回覆")
+                self.assertLessEqual(channel.tried.count("好喔"), 1, "不是回覆的那則不在：不換別則回、不重送")
+                self.during_call = channel.fail_send = channel.fail_history = None
+                channel.add(OWNER_M, "第二句")
+                await self.say("第二句", channel=channel)
+                self.assertEqual("第一句\n第二句", self.engine.calls[-1]["prompt"], "那題留到下一輪")
+
+    async def test_a_round_that_fails_after_an_answered_round_still_says_so(self):
+        """第一輪答完、途中他又講話，第二輪出錯：上一輪送出過不算這一輪送出過，照樣貼沒回成（那題留到下一輪）。"""
+        self.engine.block = asyncio.Event()
+        channel = self.channel(_msg(OWNER_M, "第一句", 5))
+        first = asyncio.create_task(self.say("第一句", channel=channel))
+
+        async def asked():
+            while not self.engine.calls:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(asked(), 2)
+        channel.add(OWNER_M, "第二句")
+        await self.say("第二句", channel=channel)
+
+        def second_round_breaks(_kwargs):
+            if len(self.engine.calls) == 2:
+                raise RuntimeError("第二輪炸了")
+        self.during_call = second_round_breaks
+        with self.assertLogs(tc.logger, "ERROR"):
+            self.engine.block.set()
+            await asyncio.wait_for(first, 2)
+        self.assertEqual(["第一句", "第二句"], [call["prompt"] for call in self.engine.calls])
+        self.assertEqual(["好喔", tc.FAILED], channel.sent, "第二輪沒回成也要講")
+
+    async def test_an_error_after_the_answer_went_out_posts_nothing_more(self):
+        """回答整個送出之後才出錯（封存多開的串時炸了）：記 ERROR，不再貼沒回成（題目已經回過）；沒回成那行也貼不出去時
+        只記 log，不往外丟。"""
+        async def broken_archive(*_args, **_kwargs):
+            raise RuntimeError("封存炸了")
+        self.enterContext(mock.patch.object(tc, "archive_extra_threads", broken_archive))
+        with self.assertLogs(tc.logger, "ERROR"):
+            channel = await self.say("第一句")
+        self.assertEqual(["好喔"], channel.sent)
+        unavailable = _discord_error(503, 0, "Service Unavailable")
+        dead = self.channel(_msg(OWNER_M, "第一句", 5))
+        dead.fail_send = lambda content: unavailable
+        with self.assertLogs(tc.logger, "WARNING") as logs:
+            await self.say("第一句", channel=dead)
+        self.assertEqual([], dead.sent)
+        self.assertTrue(any("貼不出去" in line for line in logs.output))
 
 
 class _LockThread:
