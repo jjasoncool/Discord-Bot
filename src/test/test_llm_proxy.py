@@ -19,6 +19,9 @@
     beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
     輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
     Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算；沒設轉送權杖就不掛路由
+    對話工作帶的附圖（Hermes 直接放進主請求）原樣送上游、工具照樣把關。
+    對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
+    還少著不再記，帶回來就解除；交辦研究不看；不帶工具的請求只在對話裡還沒叫過工具時算（輪數用完要它總結的那次不看）
   - 狀態面板的重測（`ClaudeRelay.probe_keys`）：兩把工作區金鑰各列一次 Anthropic 的模型（跟轉送同一個上游、同樣挑金鑰），
     沒設的標「沒設」不算失敗；被拒、連不上算失敗；不通知群主、不記進 Claude 狀態
 
@@ -834,6 +837,21 @@ class RelayChatToolTests(RelayTestBase):
         self.assertEqual(200, (await self.post(self.body(tools=self.tools(*names)))).status)
         self.assertEqual(list(names), [t["name"] for t in self.upstream.requests[-1][1]["tools"]])
         self.assertEqual([], self.alerts)
+
+    async def test_an_attached_image_goes_upstream_untouched_and_tools_are_still_checked(self):
+        """對話 profile 把附圖直接放進主請求（不先叫一次模型寫成文字）：圖的區塊原樣送上游，工具照樣把關。"""
+        import base64
+        self.job.allowed_tools = frozenset({"mcp__intel__search"})
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                             "data": base64.b64encode(b"\xff\xd8\xff" + bytes(300_000)).decode()}}
+        messages = [{"role": "user", "content": [image, {"type": "text", "text": "這張圖是什麼"}]}]
+        response = await self.post(self.body(messages=messages,
+                                             tools=self.tools("mcp__intel__search", "mcp__intel__read_webpage")))
+        self.assertEqual(200, response.status)
+        sent = self.upstream.requests[-1][1]
+        self.assertEqual(messages, sent["messages"], "圖一個位元組都不改")
+        self.assertEqual(["mcp__intel__search"], [t["name"] for t in sent["tools"]])
+        self.assertEqual(([], None), (self.alerts, self.job.failure))
 
     async def test_an_extra_tool_refuses_the_whole_request(self):
         self.job.allowed_tools = frozenset({"mcp__intel__search"})

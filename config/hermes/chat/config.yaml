@@ -7,6 +7,9 @@ _config_version: 51              # 寫成目前版本，Hermes 才不會想遷�
 model:
   default: "claude-sonnet-5-5"
   provider: "claude-sponsor"
+  # 附圖直接放進主請求。Hermes 照這個判斷模型看不看得懂圖：轉送端點的模型不在它的目錄裡，沒寫就當成看不懂，
+  # 先另叫一次模型把圖寫成文字、主回答只拿到那段描述（image_input_mode 管不到 API 進來的圖）
+  supports_vision: true
 
 fallback_providers: []           # 不換本地模型接手（會超出 context、佔顯示卡）
 
@@ -16,6 +19,7 @@ platform_toolsets:
 
 agent:
   max_turns: 7
+  image_input_mode: native         # 收到的圖一律直接給模型、不先轉成文字（API 進來的圖看上面的 supports_vision）
   # 其他工具組全關：記憶、技能、搜 session 會把一位發問者的內容帶給別人
   disabled_toolsets: [terminal, file, browser, code_execution, delegation, web, search, session_search, image_gen,
                       vision, tts, cronjob, memory, skills, todo, clarify, kanban, connections, x_search]
