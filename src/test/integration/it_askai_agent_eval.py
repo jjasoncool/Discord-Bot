@@ -20,6 +20,8 @@
     報告裡的 `queries` 可以直接交給搜尋評估重放，和外部 agent 改寫的那一份用同一把尺比：
         docker exec -w /app search-mcp python -m services.search.eval.evaluate --mode 關鍵字 --rerank on \\
             --keywords services/search/eval/reports/<報告檔> --label Agent-模型自己寫的查詢
+    工具回錯誤的呼叫不改分數（回錯誤的那次 search 算有查、沒找到，同一題別次 search 查到的照算）；報告的
+    `summary` 另外列幾題、哪幾題（`failed_tool_qids`、`failed_search_qids`），印出來的摘要也有一行
 回答內容對不對要人看（對照 `services/search/eval/private/questions_with_evidence.json` 的證據句），這支腳本不判。
 """
 import argparse
@@ -125,6 +127,14 @@ def _print_summary(report: dict) -> None:
     for name, block in report["by_category"].items():
         print(f"  {name} {block['n']} 題：有查 {block['searched']}、第一次 Hit@5 {block['first_search']['hit@5']:.0%}、"
               f"任一次 Hit@5 {block['any_search']['hit@5']:.0%}")
+    failed_line = f"工具呼叫失敗：{s['questions_with_failed_tools']} 題"
+    if s["failed_tool_qids"]:
+        failed_line += f"（{'、'.join(s['failed_tool_qids'])}），其中搜尋失敗 {s['questions_with_failed_search']} 題"
+    if s["failed_search_qids"]:
+        # 名次一次一次算：講成整題沒找到，讀的人會把別次查到的題也扣掉
+        failed_line += (f"（{'、'.join(s['failed_search_qids'])}）；"
+                   "失敗的那次 search 在上面算成沒找到，同一題別次 search 查到的照算")
+    print(failed_line)
     print(f"回答：有附連結 {s['cited_any']} 題、附到正確答案那篇 {s['cited_relevant']} 題、"
           f"附了不在查詢結果裡的連結 {s['replies_with_unseen_urls']} 題；用 fetch 讀到正確答案 {s['fetched_relevant']} 題")
     print(f"查了幾輪（輪數: 題數）：{s['tool_rounds']}；每題中位數 {s['elapsed_s_median']} 秒、最久 {s['elapsed_s_max']} 秒")
