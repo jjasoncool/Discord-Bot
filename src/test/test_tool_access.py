@@ -11,6 +11,7 @@
     模型）只有乾爹串拿得到，插話、/askai、/askai 高階、交辦研究、夜間誰都拿不到
   - 做檔工具只在乾爹串交給 Hermes、授權表有給、兩個開關（claude_document_mode、claude_mode）開著、給了這一輪的做檔單、
     有開放的格式時才建；建了就交給 Hermes（放行名單、bot 工具端點、規則都有），記在發問的人與這一串
+  - 做檔規則：前兩條與最後一條共用、中間幾條照交檔的地方換，依序編號；乾爹串那份跟拆開之前一字不差
   - 對象：群主照群主那列、沒有就照乾爹、再沒有就照所有人；夜間（system）不往下找；/askai 怎麼判斷群主與乾爹；
     交辦研究下單的是群主時照群主那列
   - 開關關掉拿不到、授權表沒給的開關開著也拿不到（/askai、高階交給 Hermes、乾爹串、插話）；關鍵字模式的網搜也照授權表
@@ -448,6 +449,30 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
                 tools = await self.tools(h, **args)
                 self.assertIsNone(tools.documents)
                 self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
+
+    def test_the_sponsor_thread_gets_the_same_document_rules_as_before_they_were_split(self):
+        """做檔規則拆成共用與乾爹串才有的之後，乾爹串組出來的字一個字都不變（期望值是拆開前那段原樣貼過來）。"""
+        before_the_split = (
+            "【做檔】\n"
+            "1. 乾爹明講要檔（Word、PDF、簡報、文件、檔案）才用 make_document，不要主動做；沒講格式就做 Word。現在能做：Word；"
+            "他要的不在裡面就照實說現在能做哪些。\n"
+            "2. content_markdown 放完整的內容（Markdown：標題、段落、清單、表格），照對話與他的要求寫，不加沒查到的資料；要幾種格式"
+            "一次給齊，一份內容只叫一次。title 是檔名用的短標題。\n"
+            "3. 他要改上一份：對話內容最後有上一份的原稿，照他說的改好、整份重交；那裡寫只附了一部分或沒附上時不能整份重交，"
+            "照那裡寫的跟他說。\n"
+            "4. 收到「已開始做」：回答只講一兩句，說檔案做好會另外貼上來，不要把內容再貼一次。收到「做不了」：照原因跟他說，不要再叫。"
+        )
+        self.assertEqual(before_the_split, lc.document_rules(("docx",)))
+
+    def test_other_middle_rules_sit_between_the_shared_ones_and_are_numbered_in_order(self):
+        lines = lc.document_rules(("docx", "pdf"), middle=("中間一。", "中間二。")).splitlines()
+        self.assertEqual("【做檔】", lines[0])
+        self.assertEqual(["1.", "2.", "3.", "4.", "5."], [line.split(" ", 1)[0] for line in lines[1:]])
+        self.assertIn("現在能做：Word、PDF；", lines[1])
+        self.assertTrue(lines[2].startswith("2. content_markdown 放完整的內容"))
+        self.assertEqual(["3. 中間一。", "4. 中間二。"], lines[3:5])
+        self.assertTrue(lines[5].startswith("5. 收到「已開始做」"))
+        self.assertNotIn("改上一份", "\n".join(lines), "改上一份只有乾爹串有")
 
     async def test_the_tool_loop_passes_the_table_to_the_intel_client(self):
         h = self.harness(on=True)
