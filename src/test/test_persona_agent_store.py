@@ -9,6 +9,7 @@
   - 欄位數／佔位符數／參數數三者必須一致（少一個就整列寫不進去）
   - 每一個真實呼叫端都要能跑得起來（包含平常不會執行的隔離路徑）
   - 序列化失敗只能丟掉那個欄位，不能賠掉整列 run 記錄
+  - 連續失敗只數真的跑過的（隔離那列不算），隔離滿幾天自動再試一次
 
 執行：
     cd src && python -m unittest test.test_persona_agent_store -v
@@ -20,6 +21,7 @@ import re
 import sys
 import unittest
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -157,7 +159,7 @@ class SkippedChangesTests(unittest.TestCase):
 class SerialisationFailureTests(unittest.TestCase):
     """序列化炸掉只能丟欄位，不能賠掉整列。
 
-    `rejected` 裝的是 LLM 原樣輸出。整列寫不進去的話，`consecutive_failures`
+    `rejected` 裝的是 LLM 原樣輸出。整列寫不進去的話，`failure_streak`
     數不到這次執行，隔離機制就永遠爬不到門檻——沉默失敗比丟一個欄位嚴重得多。
     """
 
@@ -250,7 +252,8 @@ class CallSiteTests(unittest.TestCase):
             seen.update(kw)
             return True
 
-        with mock.patch.object(store, "consecutive_failures", return_value=99), \
+        recent = store.FailureStreak(99, datetime.now(timezone.utc) - timedelta(hours=1))
+        with mock.patch.object(store, "failure_streak", return_value=recent), \
              mock.patch.object(store, "record_run", side_effect=fake_record_run):
             run, validated = asyncio.run(agent.run_and_persist(
                 user_id=ALICE, guild_id=GUILD, ctx=object(), model="m",
@@ -265,6 +268,85 @@ class CallSiteTests(unittest.TestCase):
             if p.default is inspect.Parameter.empty
         }
         self.assertEqual(required - set(seen), set(), "隔離路徑漏帶了必填參數")
+
+
+class FailureStreakTests(unittest.TestCase):
+    """連續失敗只數真的跑過的：隔離那列算進去的話，被隔離的人永遠解不開。"""
+
+    NOW = datetime(2026, 12, 1, 4, 30, tzinfo=timezone.utc)
+
+    def _streak(self, rows):
+        cur = FakeCursor()
+        cur.rows = rows
+        with _patch_cursor(cur):
+            return store.failure_streak(GUILD, ALICE), cur
+
+    def test_quarantine_rows_are_left_out_of_the_query(self):
+        """要在 SQL 排除：讀出來再跳過的話 LIMIT 會被隔離那幾列佔滿。"""
+        _, cur = self._streak([])
+        self.assertIn(store.QUARANTINED, cur.params)
+        self.assertIn("status <>", cur.sql)
+
+    def test_streak_carries_the_newest_failure_time(self):
+        rows = [("error", None, self.NOW - timedelta(days=d)) for d in (10, 11, 12)]
+        streak, _ = self._streak(rows)
+        self.assertEqual(streak, store.FailureStreak(3, self.NOW - timedelta(days=10)))
+
+    def test_success_ends_the_streak(self):
+        rows = [("max_steps", None, self.NOW),
+                ("ok", "confidence=low（模型自認資料不足，不寫入新版本）", self.NOW - timedelta(days=1)),
+                ("error", None, self.NOW - timedelta(days=2))]
+        streak, _ = self._streak(rows)
+        self.assertEqual(streak, store.FailureStreak(1, self.NOW))
+
+    def test_no_failures(self):
+        streak, _ = self._streak([("ok", None, self.NOW)])
+        self.assertEqual(streak, store.FailureStreak())
+
+
+class QuarantineTests(unittest.TestCase):
+    """隔離滿幾天要自動再試，不然一個人跑不成之後就永遠停在最後一版。"""
+
+    def _persist(self, last_failed_days_ago, failures=3):
+        from llm.persona.agent import agent
+
+        recorded, ran = {}, {}
+
+        async def fake_run_for_user(**kw):
+            ran.update(kw)
+            return agent.AgentRun(user_id=ALICE, status="error", error="boom")
+
+        streak = store.FailureStreak(
+            failures, datetime.now(timezone.utc) - timedelta(days=last_failed_days_ago))
+        with mock.patch.object(store, "failure_streak", return_value=streak), \
+             mock.patch.object(agent, "run_for_user", side_effect=fake_run_for_user), \
+             mock.patch.object(store, "record_run",
+                               side_effect=lambda **kw: recorded.update(kw) or True):
+            run, _ = asyncio.run(agent.run_and_persist(
+                user_id=ALICE, guild_id=GUILD, ctx=object(), model="m",
+                run_id="batch-x", llm_service=None, save=True,
+            ))
+        return run, recorded, ran
+
+    def test_recent_failures_stay_quarantined(self):
+        run, recorded, ran = self._persist(last_failed_days_ago=1)
+        self.assertEqual(run.status, store.QUARANTINED)
+        self.assertEqual(ran, {}, "隔離期間不跑模型")
+        self.assertEqual(recorded["status"], store.QUARANTINED)
+        self.assertIn("前跳過", recorded["error"], "要寫出隔離到什麼時候")
+
+    def test_retry_after_the_quarantine_period(self):
+        from llm.persona.agent import agent
+
+        run, recorded, ran = self._persist(last_failed_days_ago=agent.QUARANTINE_RETRY_DAYS + 1)
+        self.assertNotEqual(run.status, store.QUARANTINED, "隔離滿了要再跑一次")
+        self.assertEqual(ran["token_budget"], int(agent.TOKEN_BUDGET * 0.5), "用最低的預算")
+        self.assertEqual(recorded["status"], "error", "再試的結果照實記，失敗就再隔離一輪")
+
+    def test_below_threshold_is_never_quarantined(self):
+        run, _, ran = self._persist(last_failed_days_ago=0, failures=2)
+        self.assertNotEqual(run.status, store.QUARANTINED)
+        self.assertTrue(ran)
 
 
 if __name__ == "__main__":

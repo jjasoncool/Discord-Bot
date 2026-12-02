@@ -23,6 +23,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
 
 from llm.client.gpu_gate import yield_to_foreground
@@ -32,6 +33,7 @@ from llm.persona.agent import tools as agent_tools
 from llm.persona.agent.schema import build_response_format
 from sys_settings.llm_settings import AmbientChatSettings
 from sys_settings.paths import prompt_file
+from sys_settings.time_settings import APP_TZ
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +467,10 @@ async def run_for_user(
 #: 降到第 3 次仍失敗就隔離，讓它浮出來變成維運報告上的一行。
 DEGRADE_BY_FAILURES = {0: 1.0, 1: 0.7, 2: 0.5}
 QUARANTINE_AFTER_FAILURES = 3
+#: 隔離幾天後自動再試一次，從最近一次真的失敗算起。一週：模型預設讀最近 7 天的發言，
+#: 一週後讀到的是整批新訊息，卡住它的那幾則已經不在；一人一次幾分鐘，一週試一次不佔
+#: 什麼顯示卡時間。再試仍失敗就從那次起再隔離一週，成功就回到正常。
+QUARANTINE_RETRY_DAYS = 7
 
 
 def resolve_keeps(
@@ -636,14 +642,21 @@ async def run_and_persist(
     呼叫這支即可。`save=False` 時只驗證不寫，給除錯指令用。
 
     **執行前先看連續失敗次數**：失敗越多次預算調得越保守，超過門檻就跳過並記
-    `quarantined`——不然某個人可能每晚都失敗、而沒有任何地方看得出來。
+    `quarantined`——不然某個人可能每晚都失敗、而沒有任何地方看得出來。隔離從最近一次
+    真的失敗起算 `QUARANTINE_RETRY_DAYS` 天，之後照最低預算再跑一次。
     """
     from llm.persona.agent import store, validation
 
-    failures = await run_db(store.consecutive_failures, guild_id, user_id) if save else 0
-    if failures >= QUARANTINE_AFTER_FAILURES:
-        run = AgentRun(user_id=str(user_id), status="quarantined")
-        run.error = f"連續失敗 {failures} 次，本次跳過（需人工檢視）"
+    streak = await run_db(store.failure_streak, guild_id, user_id) if save else None
+    failures = streak.count if streak else 0
+    retry_at = (
+        streak.last_failed_at + timedelta(days=QUARANTINE_RETRY_DAYS)
+        if streak and failures >= QUARANTINE_AFTER_FAILURES and streak.last_failed_at else None
+    )
+    if retry_at and datetime.now(timezone.utc) < retry_at:
+        run = AgentRun(user_id=str(user_id), status=store.QUARANTINED)
+        run.error = (f"連續失敗 {failures} 次，{retry_at.astimezone(APP_TZ):%m-%d %H:%M} 前"
+                     f"跳過（需人工檢視）")
         logger.warning("persona agent %s 已隔離：%s", user_id, run.error)
         if save:
             await run_db(
@@ -658,6 +671,9 @@ async def run_and_persist(
             )
         return run, None
 
+    if retry_at:
+        logger.warning("persona agent %s 隔離滿 %d 天，用最低預算再試一次",
+                       user_id, QUARANTINE_RETRY_DAYS)
     budget = int(TOKEN_BUDGET * DEGRADE_BY_FAILURES.get(failures, 0.5))
     if failures:
         logger.info(

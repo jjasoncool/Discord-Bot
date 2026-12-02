@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Optional
 
 from sys_settings.llm_settings import LLMServiceSettings
@@ -158,8 +160,13 @@ def evidence_history(guild_id: int, author_id: str) -> dict[str, list[str]]:
 _NON_FAILURE_SKIPS = ("confidence=low",)
 
 
+#: 隔離期間每晚記的那一列。它沒有真的跑，所以不算失敗、也不打斷連續失敗：算成失敗的話
+#: 最近幾筆永遠是它、隔離解不開；算成成功又等於隔天就放行。
+QUARANTINED = "quarantined"
+
+
 def _is_failure(status: str, skip_reason: Optional[str]) -> bool:
-    """這一次執行算不算失敗（用於連續失敗計數）。"""
+    """這一次執行算不算失敗（用於連續失敗計數；隔離那列不經過這裡，見 `failure_streak`）。"""
     if status != "ok":
         return True
     if not skip_reason:
@@ -167,31 +174,44 @@ def _is_failure(status: str, skip_reason: Optional[str]) -> bool:
     return not any(ok in skip_reason for ok in _NON_FAILURE_SKIPS)
 
 
-def consecutive_failures(guild_id: int, author_id: str, *, look_back: int = 5) -> int:
-    """數最近連續幾次沒有成功寫入版本。
+@dataclass(frozen=True)
+class FailureStreak:
+    """最近連續幾次真的跑了卻沒寫成版本，與其中最近那次的時間（沒有連續失敗時是 None）。"""
+
+    count: int = 0
+    last_failed_at: Optional[datetime] = None
+
+
+def failure_streak(guild_id: int, author_id: str, *, look_back: int = 5) -> FailureStreak:
+    """數最近連續幾次沒有成功寫入版本，只看真的跑過的（隔離那列在 SQL 就排除）。
 
     給「漸進降級 + 隔離」用：連續失敗越多次就把預算調得越保守，超過門檻就跳過並
     列進維運報告。**重點不是省 GPU（一人一晚約 3 分鐘），是避免沉默失敗**——
-    某個人永遠跑不成而沒人知道，才是真正的損害。
+    某個人永遠跑不成而沒人知道，才是真正的損害。最近那次失敗的時間給呼叫端算隔離到哪天。
+
+    隔離那列要在 SQL 排除、不能讀出來再跳過：`LIMIT` 會被它佔滿，隔離幾晚之後
+    最近幾筆全是它，數出來變成 0。
     """
     sql = f"""
-        SELECT status, skip_reason FROM {RUNS_TABLE}
-        WHERE guild_id = %s AND author_id = %s
+        SELECT status, skip_reason, created_at FROM {RUNS_TABLE}
+        WHERE guild_id = %s AND author_id = %s AND status <> %s
         ORDER BY created_at DESC LIMIT %s
     """
     try:
         with LLMServiceSettings().pgvector_cursor() as cur:
-            cur.execute(sql, (str(guild_id), str(author_id), look_back))
+            cur.execute(sql, (str(guild_id), str(author_id), QUARANTINED, look_back))
             rows = cur.fetchall()
     except Exception as exc:
         logger.warning("讀取連續失敗次數失敗（視為 0）：%s", exc)
-        return 0
+        return FailureStreak()
     count = 0
-    for status, skip_reason in rows:
+    last_failed_at = None
+    for status, skip_reason, created_at in rows:
         if not _is_failure(status, skip_reason):
             break
         count += 1
-    return count
+        last_failed_at = last_failed_at or created_at
+    return FailureStreak(count, last_failed_at)
 
 
 def write_version(
@@ -276,7 +296,7 @@ def record_run(
         """序列化失敗不該賠掉整列。
 
         `rejected` 裝的是 LLM 原樣輸出，jsonb 不吃的字元（`\u0000`）會讓整句 INSERT
-        炸掉；而「這次 run 沒被記錄」會連帶讓 `consecutive_failures` 數不到它，
+        炸掉；而「這次 run 沒被記錄」會連帶讓 `failure_streak` 數不到它，
         隔離機制就永遠爬不到門檻。寧可丟掉這個欄位也要把 run 記下來。
         """
         if value is None:

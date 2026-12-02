@@ -868,7 +868,7 @@ class KeepEndToEndTests(unittest.TestCase):
             fetch=lambda sql, params: [(i, "") for i in params[1] if i.isdigit()],
         )
         with mock.patch.object(agent, "run_for_user", side_effect=fake_run_for_user), \
-             mock.patch.object(store, "consecutive_failures", return_value=0), \
+             mock.patch.object(store, "failure_streak", return_value=store.FailureStreak()), \
              mock.patch.object(store, "latest_version",
                                return_value={"version": 3, "changes": self.PREV}), \
              mock.patch.object(store, "evidence_history", return_value=history or {}), \
@@ -931,7 +931,7 @@ class KeepEndToEndTests(unittest.TestCase):
             fetch=lambda sql, params: [(i, "") for i in params[1] if i.isdigit()],
         )
         with mock.patch.object(agent, "run_for_user", side_effect=fake_run_for_user), \
-             mock.patch.object(store, "consecutive_failures", return_value=0), \
+             mock.patch.object(store, "failure_streak", return_value=store.FailureStreak()), \
              mock.patch.object(store, "latest_version", side_effect=RuntimeError("db down")), \
              mock.patch.object(store, "write_version",
                                side_effect=AssertionError("讀不到上一版時不可以寫入")), \
