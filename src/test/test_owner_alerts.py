@@ -1,5 +1,5 @@
 """要群主介入的狀況：`utils/owner_alerts.py` 的警報匯流排、`commands/owner_alert_commands.py` 的私訊＋「重新偵測」與
-「機器人狀態」、`utils/discord_members.require_access(allow_dm=)`、`utils/dm_notifier.send_dm(view=)`、`LLMService.probe`。
+「機器人狀態」、`utils/discord_members.require_access(allow_dm=)`、`utils/dm_notifier.send_dm(view=, files=)`、`LLMService.probe`。
 
 守的底線：
 - 下層任何執行緒 `emit` 一把警報，群主收到一則私訊、底下一顆「重新偵測」；同一把一小時內只送一次，嚴重度升高照送，
@@ -20,6 +20,7 @@
 - `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
   不往外丟；等不到閘門也回報；用完就丟的連線池會關掉
 - `OWNER_ID` 沒設：不送、不炸
+- 私訊的 `view`、`file`、`files` 有給才帶；私訊的單檔上限跟沒加成的伺服器一樣，比加成過的伺服器小（私訊用不到加成）
 - 別人把 bot 拉進他的伺服器（擁有者不是群主）：私訊群主那個伺服器的樣子（人數、擁有者、誰什麼時候拉的、給了哪些權限、
   裡面的主伺服器群友）與「留著」「退出」，只有群主按得了；開機時還沒決定的每個行程提醒一次，按過留著就不再提醒；
   退出後紀錄拿掉，再被拉進去會重新私訊。主控台與狀態面板看的清單只有別人的伺服器、還沒決定的排前面；剛退出的不列、
@@ -51,7 +52,7 @@ import discord
 from commands import admin_status
 from commands import owner_alert_commands as oac
 from services import llm_service
-from utils.discord_content import layout_text
+from utils.discord_content import DM_UPLOAD_LIMIT, layout_text, upload_limit
 from services.llm_service import LLMService, ProbeResult
 from utils import discord_members, dm_notifier, owner_alerts
 from utils.owner_alerts import RetestResult
@@ -1127,6 +1128,21 @@ class SendDmTests(unittest.IsolatedAsyncioTestCase):
         user.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "closed")
         self.assertIsNone(await dm_notifier.send_dm(user, content="hi"))
         self.assertIsNone(await dm_notifier.send_dm(None, content="hi"))
+
+    async def test_several_files_are_passed_only_when_given(self):
+        user = SimpleNamespace(id=1, name="u", send=mock.AsyncMock(return_value="message"))
+        await dm_notifier.send_dm(user, content="hi")
+        self.assertNotIn("files", user.send.await_args.kwargs, "沒給檔就不帶 files")
+        files = [object(), object()]
+        self.assertEqual(await dm_notifier.send_dm(user, content="hi", files=files), "message")
+        self.assertIs(user.send.await_args.kwargs["files"], files)
+        self.assertNotIn("file", user.send.await_args.kwargs, "只給 files 時不帶 file：兩個一起帶 discord.py 會拒絕")
+
+    def test_a_dm_gets_the_upload_limit_of_a_server_without_boosts(self):
+        unboosted = SimpleNamespace(filesize_limit=discord.utils.DEFAULT_FILE_SIZE_LIMIT_BYTES)
+        self.assertEqual(upload_limit(unboosted), DM_UPLOAD_LIMIT, "跟頻道留一樣的餘裕")
+        boosted = SimpleNamespace(filesize_limit=50 * 1024 * 1024)
+        self.assertLess(DM_UPLOAD_LIMIT, upload_limit(boosted), "放得進加成過的頻道，不代表放得進私訊")
 
 
 class ProbeTests(unittest.IsolatedAsyncioTestCase):

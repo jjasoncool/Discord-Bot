@@ -22,7 +22,8 @@
   - 論壇標籤：`find_forum_tags`（照快取找）、`ensure_forum_tags`（沒有就建）、`get_forum_tags`（找一個，舊介面）。
   - 連結：`channel_url(guild_id, channel_id, message_id=)`（只有 id 時組頻道、thread、訊息的網址）、
     `masked_link(label, url)`（`[字](網址)`，字裡的方括號與 markdown 符號先處理掉）。
-  - 其他：`upload_limit`、`chunk_discord_files`、`sanitize_forum_thread_title`、`linkify_image_urls`、`content_hash`。
+  - 上傳上限：`upload_limit`（頻道或伺服器的單檔上限，照加成）、`DM_UPLOAD_LIMIT`（私訊的單檔上限，用不到加成）。
+  - 其他：`chunk_discord_files`、`sanitize_forum_thread_title`、`linkify_image_urls`、`content_hash`。
 
 規則：
   - 這裡只放機制，訊息長什麼樣子由呼叫端決定。
@@ -449,10 +450,15 @@ def content_hash(text: str) -> str:
 _UPLOAD_MARGIN = 512 * 1024
 #: 拿不到伺服器資訊時的上限（沿用 Telegram 轉發原本的值；實際發文都有伺服器資訊，走不到這裡）
 _FALLBACK_UPLOAD_LIMIT = 25 * 1024 * 1024 - _UPLOAD_MARGIN
+#: 私訊的單檔上限：私訊用不到伺服器的加成，照伺服器上限下載的檔放得進頻道不代表放得進私訊
+DM_UPLOAD_LIMIT = discord.utils.DEFAULT_FILE_SIZE_LIMIT_BYTES - _UPLOAD_MARGIN
 
 
 def upload_limit(target) -> int:
-    """這個頻道（或伺服器）能傳的單檔上限。每次從伺服器讀，加成等級變了就跟著變。"""
+    """這個頻道（或伺服器）能傳的單檔上限。每次從伺服器讀，加成等級變了就跟著變。
+
+    私訊用 `DM_UPLOAD_LIMIT`：私訊頻道沒有伺服器，這裡會退回給頻道用的預設值，比私訊的上限大。
+    """
     guild = getattr(target, "guild", target)
     limit = getattr(guild, "filesize_limit", None)
     return limit - _UPLOAD_MARGIN if limit else _FALLBACK_UPLOAD_LIMIT

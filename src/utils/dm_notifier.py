@@ -6,7 +6,8 @@
   下層：discord.py 的 `User.send`。
 
 介面：
-- `send_dm(user, *, embed=, content=, file=, view=)`：對已解析的 User／Member 發私訊，回送出的訊息；失敗回 None（已記 log），永不 raise。
+- `send_dm(user, *, embed=, content=, file=, files=, view=)`：對已解析的 User／Member 發私訊（`files` 一次附幾個檔），
+  回送出的訊息；失敗回 None（已記 log），永不 raise。
 - `notify_keyword_hit(bot, user_id, message, found_keywords, *, guild=)`／`notify_song_liked(user, song, *, voice_channel=)`。
 
 規則：
@@ -22,10 +23,11 @@ from utils.discord_members import resolve_user
 logger = logging.getLogger(__name__)
 
 
-async def send_dm(user, *, embed=None, content=None, file=None, view=None) -> Optional[discord.Message]:
+async def send_dm(user, *, embed=None, content=None, file=None, files=None, view=None) -> Optional[discord.Message]:
     """對已解析的 User/Member 發送 DM。回送出的訊息（呼叫端要回寫時用）；失敗回 None（已 log），永不 raise。
 
-    `file`、`view`：discord.py 的 `send` 對它們用 MISSING 哨兵而非 None，傳 None 會炸 → 有給才帶。
+    `file`、`files`、`view`：discord.py 的 `send` 對它們用 MISSING 哨兵而非 None，傳 None 會炸 → 有給才帶。
+    檔案大小呼叫端先挑過：私訊的單檔上限是 `utils.discord_content.DM_UPLOAD_LIMIT`，用不到伺服器的加成。
     """
     if user is None:
         return None
@@ -33,6 +35,8 @@ async def send_dm(user, *, embed=None, content=None, file=None, view=None) -> Op
         kwargs = {"content": content, "embed": embed}
         if file is not None:
             kwargs["file"] = file
+        if files is not None:
+            kwargs["files"] = files
         if view is not None:
             kwargs["view"] = view
         message = await user.send(**kwargs)

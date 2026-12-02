@@ -1618,8 +1618,8 @@ RULES = [
     ),
     Rule(
         name="Discord 上傳單檔上限（離上限留一點餘裕）",
-        pattern=r"filesize_limit\s*-\s*512",
-        canonical="utils.discord_content.upload_limit",
+        pattern=r"filesize_limit\s*-\s*512|DEFAULT_FILE_SIZE_LIMIT_BYTES",
+        canonical="utils.discord_content.upload_limit（頻道、伺服器）／DM_UPLOAD_LIMIT（私訊）",
         allowed={"utils/discord_content.py"},
     ),
     Rule(
