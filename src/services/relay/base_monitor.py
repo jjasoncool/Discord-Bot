@@ -100,32 +100,6 @@ class BaseContentMonitor:
 
         return []
 
-    async def send_embed_to_channels(self, embed, channel_ids: List[int], files: List = None) -> bool:
-        """將 Embed 發送到指定頻道的通用方法"""
-        success_count = 0
-
-        for channel_id in channel_ids:
-            try:
-                channel = self.bot.get_channel(channel_id)
-                if not channel:
-                    logger.error(f"找不到頻道 ID: {channel_id}")
-                    continue
-
-                # 發送主要 embed
-                await channel.send(embed=embed)
-
-                # 如果有附件，一起發送
-                if files:
-                    await channel.send(files=files)
-
-                success_count += 1
-                logger.info(f"成功發送到頻道 {channel_id}")
-
-            except Exception as e:
-                logger.error(f"發送到頻道 {channel_id} 失敗: {e}")
-
-        return success_count > 0
-
     async def mark_content_as_sent(self, content_type: str, content_id) -> None:
         """標記內容為已發送"""
         db = await self._get_state_db()
