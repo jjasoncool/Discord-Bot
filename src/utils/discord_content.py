@@ -2,12 +2,14 @@
 
 架構定位：基礎層（`utils/`），列在分層守衛的 `DISCORD_HELPERS_IN_BASE`，可以 import discord，不依賴其他層。
   - 上層（誰呼叫）：轉發來源（官網、巴哈、PTT、FB、Telegram）、交易與商品市集、社群查詢、AI 插話與日記、
-    主控台與各種面板（`commands/`）、面板置底（`utils.panel_bump`）。
+    乾爹串、主控台與各種面板（`commands/`）、面板置底（`utils.panel_bump`）。
   - 下層（呼叫誰）：discord.py；aiohttp 只拿來認連線錯誤。
 
 介面：
   - 發文：`post_to_channel`（論壇／文字頻道自動分流、附件分批、失敗退純文字）、`send_model_text`（模型寫的文字：切段、不 @ 任何人，要 @ 的人由呼叫端指定）。
   - 長文：`split_message`、`DISCORD_MESSAGE_LIMIT`。
+  - 回覆：`ReplySender(channel, targets, log=)`（回覆一串回覆對象中第一則還在的，可當 `send_model_text` 的送出函式）、
+    `reply_target_gone(exc)`（Discord 說要回覆的那則不在了）、`sent_ids(messages)`（送出去的那幾則的 id）。
   - 畫面：`edit_screen`、`guarded_screen`、`layout_text`、`message_custom_ids`。
   - 刪訊息：`delete_message(channel, message_id, what=, log=)` → `Deletion`（照 id 刪一則：找不到算已經刪了，
     其他錯誤（Discord 回錯、連線斷、逾時）記警告、回 `failed`，不往外丟）；`sweep_bot_messages(channel, pick, what=,
@@ -25,6 +27,8 @@
 規則：
   - 這裡只放機制，訊息長什麼樣子由呼叫端決定。
   - 建論壇標籤只走 `ensure_forum_tags`（守衛擋直接 `create_tag`）。
+  - 回覆一則又要求它還在（`fail_if_not_exists=True`）只走 `ReplySender`（守衛擋別處寫）：那則不在時要接著試下一則、
+    附件要重做一份，各寫一份時總有一份漏掉。
   - 照 id 刪一則訊息只走 `delete_message`（守衛擋自己寫 `get_partial_message(…).delete()`、先 `fetch_message` 再刪）：
     各寫一份時總有一份漏接找不到或連線錯誤其中一種；先讀一次再刪也多打一次 API。
   - 翻頻道找 bot 自己的某種訊息再逐則刪只走 `sweep_bot_messages`（守衛擋自己寫翻 `history`／`pins` 再刪的迴圈，
@@ -389,6 +393,51 @@ async def send_model_text(
         mentions = discord.AllowedMentions(everyone=False, roles=False, users=users, replied_user=False)
         sent.append(await send(part, allowed_mentions=mentions))
     return sent
+
+
+def reply_target_gone(exc: discord.HTTPException) -> bool:
+    """送出時 Discord 說要回覆的那則不在了：表單錯誤（50035）落在 message_reference（「Unknown message」）；
+    10008（Unknown Message）也算。"""
+    return exc.code == 10008 or (exc.code == 50035 and "message_reference" in (exc.text or ""))
+
+
+def sent_ids(messages) -> list[int]:
+    """送出去的那幾則的 id（送出函式回的訊息；沒有整數 id 的略過）。"""
+    return [message.id for message in messages or [] if isinstance(getattr(message, "id", None), int)]
+
+
+class ReplySender:
+    """回覆一串回覆對象（`targets`，先試的在前）中第一則還在的；可以直接當 `send_model_text` 的送出函式。
+    每次送出都要求被回的那則還在（`fail_if_not_exists=True`）：那則不在了就照順序改回覆下一則，之後的送出從上一次
+    指到的那則接著找，都不在才不帶回覆。附件每試一次重做一份（`files_factory`）；Discord 回的別的錯照樣往外丟、
+    不換下一則。`log` 給呼叫端自己的 logger，才看得出是哪個功能的回覆。
+
+    不在了不直接改成不帶回覆：呼叫端常靠回覆指向認這則在回哪一則（例：乾爹串讀串時照它分回過與還沒回）。"""
+
+    def __init__(self, channel, targets: Sequence[int], *, log: logging.Logger = logger) -> None:
+        self.channel = channel
+        self.targets = list(targets)
+        self.log = log
+        self.index = 0
+
+    async def __call__(self, content, *, files_factory: Optional[Callable[[], list]] = None, **kwargs):
+        """送一則。`files_factory`：附件每試一次重做一份：discord.py 送一次就把附件讀到底，換下一個回覆對象重送時是空檔。"""
+        def attach() -> dict[str, Any]:
+            return {**kwargs, "files": files_factory()} if files_factory is not None else kwargs
+
+        while self.index < len(self.targets):
+            target = self.targets[self.index]
+            reference = discord.MessageReference(message_id=target, channel_id=self.channel.id, fail_if_not_exists=True)
+            try:
+                return await self.channel.send(content, reference=reference, **attach())
+            except discord.HTTPException as exc:
+                if not reply_target_gone(exc):
+                    raise
+                self.log.info("要回覆的那則不在了 channel=%s message=%s，改回覆下一則", self.channel.id, target)
+                self.index += 1
+                if self.index == len(self.targets):
+                    self.log.warning("要回覆的都不在了 channel=%s，這次不帶回覆", self.channel.id)
+        return await self.channel.send(content, **attach())
 
 
 def content_hash(text: str) -> str:

@@ -5,7 +5,7 @@
   `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`services.claude_documents`（這一輪
   開的做檔單、交檔的介面）、`llm.prompt.prompt_builder`（人設、發問者資料）、`llm.retrievers`（人物卡、網搜來源）、
   `llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖）、`utils.discord_members`（是不是乾爹）、
-  `utils.discord_content`（切段送出、上傳上限）、`utils.chinese_text`（換字形）、`sys_settings`。
+  `utils.discord_content`（切段送出、回覆還在的那則、上傳上限）、`utils.chinese_text`（換字形）、`sys_settings`。
   工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
   上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`；成員更新與
   啟動時叫 `sync_owner_locks`、`reconcile_locks`；把 `ThreadDocumentDesk` 登記成乾爹串交檔的地方）。
@@ -107,7 +107,8 @@ from sys_settings.llm_settings import AskAICommandSettings
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
-from utils.discord_content import DISCORD_IO_ERRORS, send_model_text, upload_limit as discord_upload_limit
+from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, send_model_text, sent_ids,
+                                   upload_limit as discord_upload_limit)
 from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
 from utils.discord_threads import fetch_thread, reopen_thread
@@ -433,17 +434,6 @@ def _content_failed_line(kind: Optional[str], reason: Optional[str]) -> str:
                                  what=_CONTENT_WHAT.get(kind or "", _CONTENT_WHAT_OTHER))
 
 
-def _reply_target_gone(exc: discord.HTTPException) -> bool:
-    """送出時 Discord 說要回覆的那則不在了：表單錯誤（50035）落在 message_reference（「Unknown message」）；
-    10008（Unknown Message）也算。"""
-    return exc.code == 10008 or (exc.code == 50035 and "message_reference" in (exc.text or ""))
-
-
-def _ids(messages) -> list[int]:
-    """送出去的那幾則的 id（送出函式回的訊息；沒有 id 的略過）。"""
-    return [message.id for message in messages or [] if isinstance(getattr(message, "id", None), int)]
-
-
 def latest_draft(messages, *, bot_id: int):
     """讀到的訊息（舊到新）裡最近一份做檔原稿：bot 回答（交檔那則）附的 .md 附件；沒有回 None。"""
     for message in reversed(messages):
@@ -512,7 +502,7 @@ class ThreadDocumentDesk:
                 logger.info("乾爹串：交檔時串已經不在了 thread=%s", order.thread_id)
                 return False
             await reopen_thread(thread, force=True)
-            await _ReplySender(thread, list(order.reply_targets))(
+            await ReplySender(thread, list(order.reply_targets), log=logger)(
                 delivery_text(order, delivery), files_factory=files if attached else None,
                 allowed_mentions=discord.AllowedMentions.none())
         except DISCORD_IO_ERRORS as exc:   # 邊界：一次交檔；貼不出去回 False，服務照樣刪檔、記沒交成
@@ -523,36 +513,6 @@ class ThreadDocumentDesk:
         except SponsorStoreError as exc:
             logger.warning("乾爹串：交檔後最後活動時間寫不進去 thread=%s：%s", order.thread_id, exc)
         return True
-
-
-class _ReplySender:
-    """回答（與答不出來的那行）回覆這一輪回的最後一則，當 `send_model_text` 的送出函式。每段都要求那則還在
-    （`fail_if_not_exists=True`）：回答途中被刪了就照 `targets` 的順序改回覆下一則（後面幾段從前一段指的那則接著找），
-    都不在才不帶回覆。沒有回覆指向的回答讀串時會把回答途中他又講的算成回過，所以先找還在的。"""
-
-    def __init__(self, channel, targets: list[int]) -> None:
-        self.channel = channel
-        self.targets = targets
-        self.index = 0
-
-    async def __call__(self, content, *, files_factory: Optional[Callable[[], list]] = None, **kwargs):
-        """送一則。`files_factory`：附件每試一次重做一份：discord.py 送一次就把附件讀到底，換下一個回覆對象重送時是空檔。"""
-        def attach() -> dict[str, Any]:
-            return {**kwargs, "files": files_factory()} if files_factory is not None else kwargs
-
-        while self.index < len(self.targets):
-            target = self.targets[self.index]
-            reference = discord.MessageReference(message_id=target, channel_id=self.channel.id, fail_if_not_exists=True)
-            try:
-                return await self.channel.send(content, reference=reference, **attach())
-            except discord.HTTPException as exc:
-                if not _reply_target_gone(exc):
-                    raise
-                logger.info("乾爹串：要回覆的那則不在了 thread=%s message=%s，改回覆前一則", self.channel.id, target)
-                self.index += 1
-                if self.index == len(self.targets):
-                    logger.warning("乾爹串：要回覆的都不在了 thread=%s，這次不帶回覆", self.channel.id)
-        return await self.channel.send(content, **attach())
 
 
 @dataclass
@@ -702,9 +662,9 @@ class ThreadChat:
             # 這題本身答不出來：請他換個問法，回覆那題讓它算回過（不然之後每一句都帶著它、跟著失敗）
             logger.warning("乾爹串這題答不出來 trace=%s thread=%s kind=%s detail=%s", trace, thread.thread_id,
                            result.error_kind, result.error_detail)
-            sent = await _ReplySender(channel, targets)(_content_failed_line(result.error_kind, reason),
-                                                        allowed_mentions=discord.AllowedMentions.none())
-            answered.extend(_ids([sent]))
+            sent = await ReplySender(channel, targets, log=logger)(_content_failed_line(result.error_kind, reason),
+                                                                   allowed_mentions=discord.AllowedMentions.none())
+            answered.extend(sent_ids([sent]))
             return
         if result is None or (result.error_kind and result.error_kind != "claude_refusal"):
             # 暫時的：錯誤訊息不當她的回答送（送了會帶回覆、那題算回過），貼一整則小字、不帶回覆，那題下一輪接著回
@@ -722,8 +682,9 @@ class ThreadChat:
             notes.append(source_note(sources))
         reply = result.reply if result.error_kind else model_text(result.reply, feature="sponsor_chat")
         # 回覆指向這一輪回的最後一則：回答途中他又講的，讀串時才分得出還沒回
-        sent = await send_model_text(_ReplySender(channel, targets), reply + "".join(f"\n-# {note}" for note in notes))
-        answered.extend(_ids(sent)[-1:])
+        sent = await send_model_text(ReplySender(channel, targets, log=logger),
+                                     reply + "".join(f"\n-# {note}" for note in notes))
+        answered.extend(sent_ids(sent)[-1:])
         turn.sent = True
         logger.info("乾爹串回答 trace=%s thread=%s model=%s error=%s usd=%s", trace, thread.thread_id,
                     thread.model if claude is not None else "local", result.error_kind,

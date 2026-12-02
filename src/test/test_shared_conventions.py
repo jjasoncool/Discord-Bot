@@ -1623,6 +1623,12 @@ RULES = [
         allowed={"utils/discord_content.py"},
     ),
     Rule(
+        name="回覆某則訊息、那則不在了換下一則",
+        pattern=r"fail_if_not_exists\s*=\s*True",
+        canonical="utils.discord_content.ReplySender（寫明 fail_if_not_exists=True 的回覆重送只走這一份）",
+        allowed={"utils/discord_content.py"},
+    ),
+    Rule(
         name="爬蟲存媒體檔（已有完整的檔不重抓、中斷不傷舊檔）",
         pattern=r"\bdownload_with_stall_guard\(",
         canonical="telegram_scraper.media_download.fetch_media_file",
