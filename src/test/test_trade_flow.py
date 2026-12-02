@@ -26,12 +26,16 @@
  12. 給群友看的訊息不寫程式用語：交易 thread 一律說「對話」。
  13. 讀交易對話只在 TradeThreadLog（上線匯入、收按鈕）：一律讀完整串；最新那則通知才算數；只認 bot 的訊息；
      收按鈕時連商品的交易進度一起收，訂單紀錄不算交易按鈕。
+ 14. /select_item：伺服器裡的群友都能用（不用 Trader），私訊與別人的伺服器擋下並說明；確定購買後 bot 在自由市場代發
+     需求貼文，內文 @ 下單的人（供應方接單時他就是需求方）、掛「代儲」標籤（論壇上沒有就建，建不了照樣發、不掛）；
+     沒綁論壇或找不到時說明、不發文；取消不發文；按過確定或取消，按鈕收起來。
 """
 
 import ast
 import asyncio
 import itertools
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -62,6 +66,10 @@ from services.community.trade_service import (  # noqa: E402
     read_trade_thread,
 )
 from services.market_db import MarketDB  # noqa: E402
+from commands import trade_commands  # noqa: E402
+from constants import ITEMS  # noqa: E402
+from utils import discord_members  # noqa: E402
+from utils.utils import ChannelConfig  # noqa: E402
 
 GUILD_ID = 1
 FORUM_ID = 100
@@ -335,6 +343,42 @@ class FakeCart:
         self.all_threads.append(thread)
         self.world.channels[thread.id] = thread
         return thread
+
+
+class FakeMarketForum:
+    """自由市場論壇（/select_item 代發需求貼文的地方）。標籤照真的 discord.py：`edit(available_tags=)` 整份覆寫，
+    缺「管理頻道」權限時 Discord 拒絕；貼文的 @ 照內文認（全域預設會 @ 內文寫到的人）。"""
+
+    type = discord.ChannelType.forum
+
+    def __init__(self, world, *, tags=()):
+        self.world = world
+        self.id = FORUM_ID
+        self.guild = world.guild
+        self._tag_ids = itertools.count(800)
+        self.available_tags = [self._new_tag(name) for name in tags]
+        self.tag_edits = 0
+        self.can_manage = True
+        self.posts = []
+
+    def _new_tag(self, name):
+        tag = discord.ForumTag(name=name)
+        tag.id = next(self._tag_ids)
+        return tag
+
+    async def edit(self, *, available_tags):
+        if not self.can_manage:
+            raise discord.Forbidden(mock.MagicMock(status=403), "Missing Permissions")
+        self.tag_edits += 1
+        self.available_tags = [tag if tag.id else self._new_tag(tag.name) for tag in available_tags]
+        return self
+
+    async def create_thread(self, *, name, content, applied_tags=()):
+        mentioned = [self.world.members[int(uid)] for uid in re.findall(r"<@!?(\d+)>", content)]
+        post = self.world.post(BOT, content, mentions=mentioned, title=name)
+        post.applied_tags = list(applied_tags)
+        self.posts.append(post)
+        return SimpleNamespace(thread=post, message=post.messages[0])
 
 
 def _make_view(ref, actions):
@@ -1484,6 +1528,158 @@ class ServerNicknameTests(TradeFlowTestCase):
         with self.assertLogs("utils.discord_members", level="WARNING"):   # 取成員收成一份，log 在那裡
             self.assertIsNone(self.react(post, SUPPLIER))
         self.assertEqual(self.world.cart.all_threads, [])
+
+
+class SelectItemTests(TradeFlowTestCase):
+    """/select_item：群友挑品項，按完成、確定購買後由 bot 在自由市場代發需求貼文。"""
+
+    def setUp(self):
+        super().setUp()
+        self.forum = FakeMarketForum(self.world)
+        self.world.channels[FORUM_ID] = self.forum
+        self.world.guild.get_channel = self.world.channels.get
+
+        async def fetch_channel(channel_id):
+            return self.world.channels[channel_id]
+
+        self.world.guild.fetch_channel = fetch_channel
+        # 下單的人：一般群友，沒有 Trader 身分組
+        self.buyer = SimpleNamespace(**vars(REQUESTER), name="requester_account")
+        self.told = mock.AsyncMock(name="safe_send_interaction_message")
+        patches = [
+            mock.patch.object(trade_commands, "safe_send_interaction_message", self.told),
+            mock.patch.object(discord_members, "safe_send_interaction_message", self.told),
+            mock.patch.object(ChannelConfig, "load_config", side_effect=lambda *a, **k: dict(self.config)),
+            mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER.id)}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.cog = trade_commands.TradeCommands(self.world.bot)
+
+    def member_interaction(self, user, *, guild_id=GUILD_ID, message=None):
+        interaction = self.interaction(user, None, message)
+        interaction.guild_id = guild_id
+        interaction.guild = self.world.guild if guild_id == GUILD_ID else (
+            None if guild_id is None else SimpleNamespace(id=guild_id))
+        interaction.client = self.world.bot
+        return interaction
+
+    def open_menu(self, user, **where):
+        self.call(self.cog.select_item_cmd.callback(self.cog, self.member_interaction(user, **where)))
+
+    def told_texts(self):
+        return [call.args[1] for call in self.told.await_args_list if len(call.args) > 1]
+
+    def checkout(self, values):
+        """開選單、選品項、按完成：回傳最終確認那一則的 embed 與按鈕。"""
+        self.open_menu(self.buyer)
+        menu = self.told.await_args.kwargs
+        menu["file"].close()
+        select = menu["view"].children[0]
+        select._values = list(values)   # Discord 送回來的選擇
+        self.call(select.callback(self.member_interaction(self.buyer)))
+        quantities = self.told.await_args.kwargs["view"]
+        finish = next(c for c in quantities.children if c.custom_id == "select_item_finish")
+        finishing = self.member_interaction(self.buyer)
+        self.call(finish.callback(finishing))
+        final = finishing.response.edit_message.await_args.kwargs
+        return final["embed"], final["view"]
+
+    def press_final(self, button, values=("moon_60",)):
+        embed, view = self.checkout(values)
+        self.told.reset_mock()
+        interaction = self.member_interaction(self.buyer, message=SimpleNamespace(embeds=[embed]))
+        self.call(getattr(view, button).callback(interaction))
+        return interaction
+
+    def test_any_member_of_the_server_gets_the_item_menu(self):
+        self.open_menu(self.buyer)
+
+        self.assertEqual(self.told_texts(), [], "沒有 Trader 身分組也不該被擋")
+        menu = self.told.await_args.kwargs
+        menu["file"].close()
+        self.assertTrue(menu["ephemeral"])
+        select = menu["view"].children[0]
+        self.assertEqual([o.value for o in select.options], [item["value"] for item in ITEMS])
+        self.assertEqual(select.max_values, len(ITEMS))
+
+    def test_refused_in_dms_and_in_other_servers(self):
+        for where, expected in ((None, "只能在伺服器中使用"), (777, discord_members.FOREIGN_GUILD)):
+            with self.subTest(guild_id=where):
+                self.told.reset_mock()
+                self.open_menu(self.buyer, guild_id=where)
+                self.assertEqual(len(self.told.await_args_list), 1)
+                self.assertEqual(len(self.told_texts()), 1, "只回擋下的那句，不給選單")
+                self.assertIn(expected, self.told_texts()[0])
+                self.assertNotIn("view", self.told.await_args.kwargs)
+
+    def test_confirmed_purchase_posts_a_tagged_request_the_buyer_owns(self):
+        interaction = self.press_final("confirm_purchase", ("moon_60", "moon_card"))
+
+        interaction.response.edit_message.assert_awaited_once_with(view=None)
+        (said,) = self.told_texts()
+        self.assertIn("確認", said)
+        self.assertIn("1 個 60月相", said)
+        self.assertIn("1 個 月相觀測卡", said)
+        self.assertTrue(self.told.await_args.kwargs["ephemeral"])
+        (post,) = self.forum.posts
+        self.assertIn(REQUESTER.display_name, post.name)
+        content = post.messages[0].content
+        self.assertIn(REQUESTER.mention, content)
+        self.assertIn("1 個 60月相\n1 個 月相觀測卡", content)
+        # 論壇上原本沒有「代儲」：建一次再掛上
+        self.assertEqual([t.name for t in post.applied_tags], ["代儲"])
+        self.assertEqual([t.name for t in self.forum.available_tags], ["代儲"])
+        self.assertEqual(self.forum.tag_edits, 1)
+        # 供應方接單時，需求方是下單的人，不是代發貼文的 bot
+        opened = self.react(post, SUPPLIER)
+        self.assertEqual(self.trade_row(opened.thread).requester_id, REQUESTER.id)
+
+    def test_existing_tag_is_reused(self):
+        self.forum = FakeMarketForum(self.world, tags=("其他", "代儲"))
+        self.world.channels[FORUM_ID] = self.forum
+        existing = self.forum.available_tags[1]
+
+        self.press_final("confirm_purchase")
+
+        (post,) = self.forum.posts
+        self.assertIn(REQUESTER.display_name, post.name)
+        self.assertIn("60月相", post.name)
+        self.assertEqual([t.id for t in post.applied_tags], [existing.id])
+        self.assertEqual(self.forum.tag_edits, 0)
+
+    def test_request_goes_out_untagged_when_the_tag_cannot_be_created(self):
+        self.forum.can_manage = False
+
+        with self.assertLogs("utils.discord_content", level="WARNING"):
+            self.press_final("confirm_purchase")
+
+        (post,) = self.forum.posts
+        self.assertEqual(post.applied_tags, [])
+        (said,) = self.told_texts()   # 只有確認那一則，不回錯誤
+        self.assertIn("確認", said)
+        self.assertIn("1 個 60月相", said)
+
+    def test_unbound_or_missing_forum_is_explained_and_nothing_is_posted(self):
+        for forum_id, expected in ((None, "交易論壇頻道尚未設定"), (555, "無法找到設定的論壇頻道")):
+            with self.subTest(forum_id=forum_id):
+                if forum_id is None:
+                    self.config.pop("trade_forum_channel_id", None)
+                else:
+                    self.config["trade_forum_channel_id"] = forum_id
+                self.press_final("confirm_purchase")
+                self.assertEqual(len(self.told_texts()), 2)
+                self.assertIn(expected, self.told_texts()[-1])
+                self.assertEqual(self.forum.posts, [])
+
+    def test_cancelled_purchase_posts_nothing(self):
+        interaction = self.press_final("cancel_purchase")
+
+        interaction.response.edit_message.assert_awaited_once_with(view=None)
+        (said,) = self.told_texts()
+        self.assertIn("取消", said)
+        self.assertEqual(self.forum.posts, [])
 
 
 class NamingTests(unittest.TestCase):
