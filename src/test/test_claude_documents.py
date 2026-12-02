@@ -33,7 +33,8 @@
     還在送時停機就照樣收完（記沒交成、刪檔），重啟後不再講
   - 交檔內容：檔名用標題（拿掉不能用的字、最多 40 字）、附原稿 .md（就是交進來的內容）、花費與新跨過的門檻；交完內容不留
   - 交檔那則的字（各功能共用）：做好了、可能沒做完、沒做成、太大各一行，太大那行接上交檔處給的結尾；什麼都沒有寫「這份
-    沒有交出檔案」，重啟中斷的不寫（中斷那句由交檔處加）；回答後面那行小字的分鐘數照開單時的設定加總、至少 1
+    沒有交出檔案」，重啟中斷的不寫（中斷那句由交檔處加）；跟錢有關的原因（每個講額度、上限的）可以不寫，拿掉的那幾句另外
+    拿得到；回答後面那行小字的分鐘數照開單時的設定加總、至少 1
   - 表：開單寫的那一列沒有內容與標題；檔案編號一出現就寫表
   - 重啟：表上做到一半的照預扣額結算、刪檔、交「中斷」、記中斷；做好還沒交的照表上的編號挑檔、交、刪；這個行程開過的單
     不動（還在做的、剛收完但讀到的表還是舊的）；這個行程收完、最後那次寫表沒寫進去的，下一次收尾時補寫，不當成沒交、
@@ -1119,6 +1120,25 @@ class DeliveryTextTests(unittest.TestCase):
         self.assertEqual(["這份沒有交出檔案"], cd.delivery_lines(self.delivery()))
         interrupted = self.delivery(cost_usd=1.5, interrupted=True, reserved_cost=True)
         self.assertEqual([], cd.delivery_lines(interrupted), "中斷那句與花費由交檔處自己寫")
+
+    def test_withheld_money_reasons_move_to_their_own_lines(self):
+        delivery = self.delivery(files=[cd.DocFile("docx", "配隊.docx", b"PK")],
+                                 unfinished={"docx": cd.REASONS["usd_cap"]},
+                                 failed={"pdf": cd.REASONS["low_budget"], "pptx": cd.REASONS["timeout"]})
+        public = cd.delivery_lines(delivery, withhold=cd.MONEY_REASONS)
+        self.assertEqual(["做好了：配隊.docx", "Word 可能沒做完，先附上做到的版本", "PDF 沒做成", "簡報 沒做成：做太久"], public)
+        for word in ("額度", "上限"):
+            self.assertNotIn(word, "\n".join(public))
+        self.assertEqual(["Word 可能沒做完：超過這份的上限", "PDF 沒做成：剩的額度不夠做完這份"],
+                         cd.withheld_lines(delivery, cd.MONEY_REASONS))
+        self.assertEqual(["做好了：配隊.docx", "Word 可能沒做完（超過這份的上限），先附上做到的版本",
+                          "PDF 沒做成：剩的額度不夠做完這份", "簡報 沒做成：做太久"], cd.delivery_lines(delivery),
+                         "沒給 withhold 照樣整句寫")
+        self.assertEqual([], cd.withheld_lines(delivery, ()))
+
+    def test_every_reason_about_money_is_withheld(self):
+        about_money = {text for text in cd.REASONS.values() if "額度" in text or "上限" in text}
+        self.assertEqual(about_money, set(cd.MONEY_REASONS))
 
     def test_the_note_adds_up_the_minutes_set_when_the_order_opened(self):
         order = self.order(("docx", "pptx"), doc_config())

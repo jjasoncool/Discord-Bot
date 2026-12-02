@@ -1,0 +1,248 @@
+"""/askai 高階做檔的交檔處：這一題給不給做檔工具、這一題的做檔單怎麼開一輪與收尾，檔做好回覆在公開的回答底下，花費只給本人。
+
+架構定位：介面層（`commands`），可以 import discord。依賴 `services.claude_documents`（一輪的單、交檔的介面、交檔那則
+  的字、取消一輪）、`services.claude_usage`（本人新跨過的門檻）、`utils.discord_content`（回覆還在的那則、上傳上限、
+  連結）、`utils.dm_notifier`（私訊）、`utils.discord_members`（找人、主伺服器）、`utils.background_tasks`。
+  上層：/askai 一題的指令層（照 `files_postable` 決定要不要建一輪、`document_round` 建、結束時 `end_round`；把
+  `AskaiDocumentDesk` 登記成 `FEATURE` 交檔的地方）。
+  下層：`services.claude_documents.get_document_orders()`（做檔服務交檔時叫 `deliver`；這裡叫它取消一輪）、discord.py。
+
+介面：
+- `FEATURE`：/askai 高階開單的功能名；`lock_for(user_id)`：一人一次一張的鍵。
+- `files_postable(interaction)`：bot 與發問者在下指令的頻道都貼得了檔（不行就不給做檔工具）。
+- `document_round(interaction)`：這一題的 `DocumentRound`（交檔在下指令的頻道、開單時沒有回覆對象、一人一把鍵、
+  互動放 `origin`）。
+- `end_round(interaction, docs, sent)`：這一題結束（同步，在 finally 叫）：有貼出回答就放行交檔，一段都沒貼出去就在
+  背景取消這一輪；bot 停機中不動。
+- `cancel_round(client, docs)`：取消這一輪，停在交檔之前、花了錢或跨了門檻的單只對本人講。
+- `AskaiDocumentDesk(client)`：交檔的地方（`services.claude_documents.DocumentDesk`）：`upload_limit`、`deliver`；
+  `tell_asker(order, lines, files=, dm=, posted=, guild=)` 送只給本人的那則（取消一輪也用它）。
+- `TOO_BIG_TAIL`、`INTERRUPTED_PUBLIC`、`SPENT`、`INTERRUPTED_SPENT`、`CANCELLED_SPENT`、`NOT_POSTED`、`DM_TOO_BIG`：
+  給人看的字。
+
+規則：
+- 公開那則回覆回答的最後一段（被刪了往前一段找，都不在就不帶回覆），只寫做好了哪些、沒做成與太大的；跟錢有關的原因
+  （`MONEY_REASONS`）、花費、門檻不寫，不附原稿，不 @ 任何人。重啟時做到一半的只公開一句「檔沒做完」。
+- 花費、公開那則拿掉的原因、本人新跨過的門檻只給本人：互動還沒過期用只有本人看得到的一則；過期、送不出去、重啟後
+  （沒有互動）改私訊。私訊送不到只記一行、不重試（額度在乾爹面板看得到）。
+- 沒有回答可以回覆（重啟時那題還沒回答）或公開那則貼不出去：做好的檔私訊給本人，先送文字（為什麼沒貼在頻道、做好了
+  哪些、花費），再送放得進私訊上限的檔，放不進的寫在文字裡。`deliver` 回的是公開那則貼出去了沒。
+- 一段公開回答都沒貼出去（按取消、連帶取消、回答前出錯）就取消這一輪：已開的單停下、照已花的結算，只對停在交檔之前、
+  花了錢或跨了門檻的講。bot 停機中（`client.is_closed()`）不動：單留在表上給重啟收尾。
+- 交檔與取消後的告知都是邊界：Discord 的錯接住、記一行，不讓例外回到做檔服務。
+
+例外與決策：
+- 交檔的頻道 id 放在做檔單原本的 `thread_id`（欄與表都不改名）；一次一張的鍵另給（`lock_for`）：同一人的 /askai 一次
+  一張，不擋他自己乾爹串裡的單。
+- 找頻道用 `get_partial_messageable`，不另外向 Discord 讀：一般頻道、討論串都送得進去，封存而沒鎖的討論串送出時
+  Discord 會自己解封；鎖住的在 `files_postable` 就擋了。
+- 表上沒有伺服器 id：重啟後用 `main_guild`（bot 只服務一個伺服器）。
+- 發問者自己在那個頻道不能附加檔案就不給做檔工具：頻道不讓他貼檔的地方也不替他貼（他可以到乾爹串做）。
+"""
+from __future__ import annotations
+
+import io
+import logging
+from typing import Any, Optional, Sequence
+
+import discord
+
+from services.claude_documents import (MONEY_REASONS, Delivery, DocFile, DocOrder, DocumentRound, delivery_lines,
+                                       get_document_orders, withheld_lines)
+from services.claude_usage import notice_line, personal_notices
+from utils.background_tasks import spawn
+from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySender, channel_url, masked_link, sent_ids,
+                                   upload_limit as discord_upload_limit)
+from utils.discord_members import main_guild, resolve_user
+from utils.dm_notifier import send_dm
+
+logger = logging.getLogger(__name__)
+
+#: /askai 高階開的單（授權表、開關、做檔的格式、位子、交檔處都照這個名字）
+FEATURE = "askai_premium"
+
+#: 太大的檔那一行最後接的：/askai 不能改上一份，請他精簡後重問
+TOO_BIG_TAIL = "，可以請她精簡一點、再問一次"
+#: 重啟時做到一半：公開那則只講這句，記了多少私下講
+INTERRUPTED_PUBLIC = "檔沒做完：做到一半時 bot 重新啟動了，要的話再問一次"
+#: 只給本人的那則開頭：這份的花費
+SPENT = "這份檔花了 ${cost:.2f}（記在你的乾爹額度）"
+INTERRUPTED_SPENT = "做檔中斷（bot 重新啟動），這份{capped}記 ${cost:.2f}"
+CANCELLED_SPENT = "這題取消了，檔也不貼了；這份記 ${cost:.2f}"
+#: 公開那則沒貼成：只給本人的那則改寫做好了哪些、沒做成的原因（跟錢有關的也寫）
+NOT_POSTED = "檔沒貼在頻道裡（{why}）"
+_NO_ANSWER = "那題的回答沒貼出來"
+_POST_FAILED = "貼不進那個頻道"
+#: 私訊附不上的檔（私訊用不到伺服器的加成上限）
+DM_TOO_BIG = "{name} 太大（{size:.1f} MB），私訊放不下（上限 {limit:.1f} MB）"
+#: 私訊開頭指回那題的那一行
+_DM_HEAD = "/askai 做檔：{link}"
+_MB = 1024 * 1024
+
+_THREAD_TYPES = frozenset({discord.ChannelType.public_thread, discord.ChannelType.private_thread,
+                           discord.ChannelType.news_thread})
+
+
+def lock_for(user_id: Any) -> str:
+    """/askai 一人一次一張的鍵：換個頻道問也是同一把；跟乾爹串的鍵（照串）不同，不互相擋。"""
+    return f"askai:{user_id}"
+
+
+def files_postable(interaction) -> bool:
+    """bot 在下指令的頻道貼得了帶附件、回覆回答的那則，發問者自己在那裡也能附加檔案。看互動帶的權限，不打 API。
+
+    bot 要：檢視頻道、附加檔案、讀取訊息歷史（回覆指向要它）、送訊息（討論串看在討論串送訊息）；鎖住的討論串另外要
+    管理討論串；私人討論串另外要管理討論串或 bot 在串裡。任一項沒有就不給做檔工具：做好了也貼不出去。"""
+    app = interaction.app_permissions
+    channel = interaction.channel
+    kind = getattr(channel, "type", None)
+    in_thread = kind in _THREAD_TYPES
+    send = app.send_messages_in_threads if in_thread else app.send_messages
+    if not (app.view_channel and app.attach_files and app.read_message_history and send):
+        return False
+    if in_thread and getattr(channel, "locked", False) and not app.manage_threads:
+        return False
+    if kind == discord.ChannelType.private_thread and getattr(channel, "me", None) is None and not app.manage_threads:
+        return False
+    return bool(interaction.permissions.attach_files)
+
+
+def document_round(interaction) -> DocumentRound:
+    """這一題的做檔單一輪：交檔在下指令的頻道；開單時還沒有回覆對象（「思考中」與排隊訊息只有本人看得到，不能回覆），
+    回答貼出去後 `end_round` 才接上；一人一把鍵；互動放 `origin`，交檔處拿它找伺服器、送只有本人看得到的那則。"""
+    return DocumentRound(thread_id=interaction.channel_id, reply_targets=[], lock=lock_for(interaction.user.id),
+                         origin=interaction)
+
+
+def end_round(interaction, docs: DocumentRound, sent: Sequence) -> None:
+    """這一題結束了（同步，在處理這題的 finally 叫）。`sent` 是貼出去的回答那幾則：有的話放行交檔，回覆對象從最後一段
+    往前排（最後一段被刪了就回覆前一段）；一段都沒貼出去（按取消、連帶取消、回答前出錯）就在背景取消這一輪，已開的單
+    停下、照已花的結算，之後才開成的撤掉。bot 停機中不動：取消會把該留給重啟收尾的單記成取消。"""
+    client = interaction.client
+    if client.is_closed():
+        return
+    ids = sent_ids(sent)
+    if ids:
+        docs.finish(list(reversed(ids)))
+        return
+    spawn(cancel_round(client, docs), name="/askai 做檔取消這一輪")
+
+
+async def cancel_round(client, docs: DocumentRound) -> None:
+    """取消這一輪；這次停在交檔之前的單（已經交過、自己收完的不再講一次）花了錢或跨了本人的門檻，只對本人講。"""
+    stopped = await get_document_orders().cancel_round(docs)
+    desk = AskaiDocumentDesk(client)
+    for order in stopped:
+        notices = personal_notices(order.notices, order.charge.user_id)
+        if order.spent_usd <= 0 and not notices:
+            continue
+        await desk.tell_asker(order, [CANCELLED_SPENT.format(cost=order.spent_usd),
+                                      *(notice_line(notice) for notice in notices)])
+
+
+class AskaiDocumentDesk:
+    """/askai 高階交檔的地方（`services.claude_documents.DocumentDesk`）：做好的檔回覆在公開的回答底下另貼一則，花費、
+    跟錢有關的原因與門檻只給本人；公開那則貼不出去時檔私訊給本人。"""
+
+    def __init__(self, client):
+        self.client = client
+
+    def _guild(self, order: DocOrder):
+        """交檔的伺服器：還有互動就照互動，重啟後（沒有互動）用主伺服器。"""
+        guild = getattr(order.origin, "guild", None)
+        return guild if guild is not None else main_guild(self.client)
+
+    async def upload_limit(self, order: DocOrder) -> Optional[int]:
+        guild = self._guild(order)
+        return discord_upload_limit(guild) if guild is not None else None
+
+    async def deliver(self, order: DocOrder, delivery: Delivery) -> bool:
+        guild = self._guild(order)
+        posted, why = None, None
+        if not order.reply_targets:
+            why = _NO_ANSWER
+        elif guild is None:
+            logger.warning("/askai 做檔 %s：找不到伺服器，公開那則不貼", order.order_id)
+            why = _POST_FAILED
+        else:
+            posted = await self._post(order, delivery, guild)
+            why = None if posted is not None else _POST_FAILED
+        if delivery.interrupted:
+            lines = [INTERRUPTED_SPENT.format(capped="照上限" if delivery.reserved_cost else "", cost=delivery.cost_usd)]
+            dm_files: list[DocFile] = []
+        elif why is not None:
+            lines = [NOT_POSTED.format(why=why), *delivery_lines(delivery, too_big_tail=TOO_BIG_TAIL),
+                     SPENT.format(cost=delivery.cost_usd)]
+            dm_files = list(delivery.files)
+        else:
+            lines = [SPENT.format(cost=delivery.cost_usd), *withheld_lines(delivery, MONEY_REASONS)]
+            dm_files = []
+        fitting = [doc for doc in dm_files if len(doc.data) <= DM_UPLOAD_LIMIT]
+        lines += [DM_TOO_BIG.format(name=doc.name, size=len(doc.data) / _MB, limit=DM_UPLOAD_LIMIT / _MB)
+                  for doc in dm_files if doc not in fitting]
+        lines += [notice_line(notice) for notice in personal_notices(delivery.notices, order.charge.user_id)]
+        await self.tell_asker(order, lines, files=fitting, dm=bool(dm_files),
+                              posted=posted if not delivery.interrupted else None, guild=guild)
+        return posted is not None
+
+    async def _post(self, order: DocOrder, delivery: Delivery, guild) -> Any:
+        """公開那則：回覆回答的最後一段，附做好的檔（不附原稿），不 @ 任何人；回貼出去的那則，貼不出去回 None。"""
+        if delivery.interrupted:
+            text = INTERRUPTED_PUBLIC
+        else:
+            text = "\n".join(delivery_lines(delivery, too_big_tail=TOO_BIG_TAIL, withhold=MONEY_REASONS))
+        attached = list(delivery.files)
+
+        def files() -> list:
+            return [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in attached]
+
+        try:
+            channel = self.client.get_partial_messageable(order.thread_id, guild_id=guild.id)
+            return await ReplySender(channel, order.reply_targets, log=logger)(
+                text, files_factory=files if attached else None, allowed_mentions=discord.AllowedMentions.none())
+        except DISCORD_IO_ERRORS as exc:   # 邊界：一次交檔；貼不出去改私訊本人，服務照樣刪檔、記沒交成
+            logger.warning("/askai 做檔 %s：公開那則貼不出去 channel=%s：%s: %s", order.order_id, order.thread_id,
+                           type(exc).__name__, exc)
+            return None
+
+    async def tell_asker(self, order: DocOrder, lines: Sequence[str], *, files: Sequence[DocFile] = (),
+                         dm: bool = False, posted: Any = None, guild: Any = None) -> None:
+        """只給本人的那則。互動還沒過期、不用附檔（`dm` 是 False）時用只有本人看得到的一則；過期、送不出去、重啟後、
+        要附檔時私訊（開頭一行指回那題，`files` 另送一則）。私訊送不到只記一行。"""
+        text = "\n".join(lines)
+        origin = order.origin
+        if not dm and origin is not None and not origin.is_expired():
+            try:
+                await origin.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                return
+            except DISCORD_IO_ERRORS as exc:   # 邊界：剛好過期、互動的 webhook 不在了：改私訊
+                logger.info("/askai 做檔 %s：只有本人看得到的那則送不出去（%s），改私訊", order.order_id,
+                            type(exc).__name__)
+        guild = guild if guild is not None else self._guild(order)
+        user = None
+        if order.charge.user_id:
+            try:
+                user = await resolve_user(self.client, int(order.charge.user_id), guild=guild)
+            except DISCORD_IO_ERRORS as exc:   # 邊界：找不到人就當私訊送不到
+                logger.info("/askai 做檔 %s：找不到本人（%s）", order.order_id, type(exc).__name__)
+        head = self._pointer(order, posted, guild)
+        if user is None or await send_dm(user, content="\n".join([*head, text])) is None:
+            logger.info("/askai 做檔 %s：本人那則沒送到", order.order_id)
+            return
+        if files:
+            attachments = [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in files]
+            if await send_dm(user, files=attachments) is None:
+                logger.info("/askai 做檔 %s：私訊的檔沒送到", order.order_id)
+
+    @staticmethod
+    def _pointer(order: DocOrder, posted: Any, guild: Any) -> list[str]:
+        """私訊開頭指回那題的一行：貼出去的那則，沒貼成就指回答（回覆對象最後一個是回答的第一段，問題在那裡），
+        沒有回答就指頻道；不知道伺服器就不寫。"""
+        if posted is not None:
+            return [_DM_HEAD.format(link=masked_link("做好的檔", posted.jump_url))]
+        if guild is None:
+            return []
+        if order.reply_targets:
+            url = channel_url(guild.id, order.thread_id, order.reply_targets[-1])
+            return [_DM_HEAD.format(link=masked_link("那題的回答", url))]
+        return [_DM_HEAD.format(link=masked_link("問那題的頻道", channel_url(guild.id, order.thread_id)))]

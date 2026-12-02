@@ -1,0 +1,496 @@
+"""/askai 高階做檔的交檔處 commands.askai_documents。
+
+守的底線：
+  1. 公開那則回覆回答的最後一段（被刪了往前一段找），不 @ 任何人，只附做好的檔（不附原稿），不寫花費；跟錢有關的原因
+     （剩的額度不夠、超過這份的上限）不在公開那則，改在只給本人的那則。
+  2. 只給本人的那則：花費與本人自己的門檻（別人的、這期總額的不給）；互動還沒過期用只有本人看得到的一則，過期、送不出去、
+     重啟後（沒有互動）改私訊，開頭一行指回那題；私訊送不到只記 INFO、不丟錯。
+  3. 重啟時做到一半：公開只講一句「檔沒做完」，記了多少私訊本人。
+  4. 沒有回答可以回覆、或公開那則貼不出去：不公開貼，檔私訊給本人：先送文字（沒貼在頻道的原因、做好了哪些、花費），
+     再送放得進私訊上限的檔，放不進的寫在文字裡；回傳沒貼出去。
+  5. 上傳上限照互動的伺服器，重啟後照主伺服器，都沒有回 None（服務就不下載）。
+  6. 給不給做檔工具（files_postable）：bot 缺檢視頻道、附加檔案、讀取訊息歷史、送訊息任一項，鎖住的討論串沒有管理討論串，
+     私人討論串 bot 不在串裡也沒有管理討論串，發問者自己不能附加檔案，都不給；討論串看「在討論串送訊息」。
+  7. 一題結束：有貼出回答就放行交檔（回覆對象從最後一段往前排）；一段都沒貼出去就在背景取消這一輪；bot 停機中不動。
+     取消後只對這次停在交檔之前、花了錢或跨了本人門檻的單講，只講給本人。
+"""
+import asyncio
+import logging
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import discord
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+from commands import askai_documents as ad  # noqa: E402
+from services.claude_documents import DOCUMENT_FEATURE, REASONS, Delivery, DocFile, DocOrder  # noqa: E402
+from services.claude_usage import SPONSOR, Charge, Notice, notice_line  # noqa: E402
+from utils.discord_content import DM_UPLOAD_LIMIT, channel_url, masked_link  # noqa: E402
+from utils.discord_members import bot_owner_id  # noqa: E402
+
+ASKER, OTHER = 4242, 777
+CHANNEL, GUILD, OTHER_GUILD = 5001, 6001, 6002
+#: 回答貼出去的兩段：第一段 901、最後一段 902；回覆對象從最後一段往前排
+FIRST_PART, LAST_PART = 901, 902
+MB = 1024 * 1024
+OWN = Notice(f"user:{ASKER}", 0.8, 8.0, 10.0)
+OTHERS = Notice(f"user:{OTHER}", 0.8, 8.0, 10.0)
+POOL = Notice("pool", 0.8, 80.0, 100.0)
+
+
+def _discord_error(status, code, message, errors=None):
+    """Discord 回的錯誤（discord.py 照回應的 JSON 組 code 與 text）。"""
+    return discord.HTTPException(SimpleNamespace(status=status, reason="x"),
+                                 {"code": code, "message": message, **({"errors": errors} if errors else {})})
+
+
+def _reply_gone():
+    """回覆一則已經不在的訊息、又要求它在時 Discord 回的錯：400、表單錯誤落在 message_reference。"""
+    return _discord_error(400, 50035, "Invalid Form Body", {"message_reference": {"_errors": [
+        {"code": "MESSAGE_REFERENCE_UNKNOWN_MESSAGE", "message": "Unknown message"}]}})
+
+
+def _read(files):
+    """送出的附件（檔名, 內容）。"""
+    return [(item.filename, item.fp.read()) for item in files or []]
+
+
+class _Message:
+    def __init__(self, message_id, channel_id):
+        self.id = message_id
+        self.jump_url = channel_url(GUILD, channel_id, message_id)
+
+
+class _Channel:
+    """`get_partial_messageable` 拿到的頻道：送出的每一則記下來；回覆一則不在的訊息、又要求它在時跟 Discord 一樣拒絕。"""
+
+    def __init__(self, channel_id=CHANNEL, *, gone=(), fail=None):
+        self.id = channel_id
+        self.gone = set(gone)
+        self.fail = fail
+        self.sent = []
+        self.refused = []
+        self.next_id = 9000
+
+    async def send(self, content=None, *, reference=None, files=None, **kwargs):
+        await asyncio.sleep(0)
+        if self.fail is not None:
+            raise self.fail
+        if reference is not None and reference.message_id in self.gone:
+            self.refused.append(reference.message_id)
+            raise _reply_gone()
+        self.next_id += 1
+        self.sent.append(SimpleNamespace(content=content, reference=reference, files=_read(files), kwargs=kwargs))
+        return _Message(self.next_id, self.id)
+
+
+class _User:
+    def __init__(self, user_id=ASKER, *, dm_closed=False):
+        self.id = user_id
+        self.name = "乾爹"
+        self.dm_closed = dm_closed
+        self.dms = []
+
+    async def send(self, **kwargs):
+        await asyncio.sleep(0)
+        if self.dm_closed:
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="x"), "Cannot send messages to this user")
+        self.dms.append(SimpleNamespace(content=kwargs.get("content"), files=_read(kwargs.get("files"))))
+        return SimpleNamespace(id=len(self.dms))
+
+
+class _Guild:
+    def __init__(self, guild_id=GUILD, *, limit=25 * MB, members=()):
+        self.id = guild_id
+        self.filesize_limit = limit
+        self.owner_id = bot_owner_id()
+        self.members = {member.id: member for member in members}
+
+    def get_member(self, user_id):
+        return self.members.get(user_id)
+
+    async def fetch_member(self, user_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "Unknown Member")
+
+
+class _Client:
+    def __init__(self, *, guilds=(), channels=(), closed=False):
+        self.guilds = list(guilds)
+        self.channels = {channel.id: channel for channel in channels}
+        self.closed = closed
+        self.partial = []
+
+    def get_partial_messageable(self, channel_id, *, guild_id=None):
+        self.partial.append((channel_id, guild_id))
+        return self.channels[channel_id]
+
+    def is_closed(self):
+        return self.closed
+
+    def get_user(self, user_id):
+        return None
+
+    async def fetch_user(self, user_id):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "Unknown User")
+
+
+class _Followup:
+    def __init__(self, fail=None):
+        self.fail = fail
+        self.sent = []
+
+    async def send(self, content=None, **kwargs):
+        await asyncio.sleep(0)
+        if self.fail is not None:
+            raise self.fail
+        self.sent.append(SimpleNamespace(content=content, kwargs=kwargs))
+
+
+class _Interaction:
+    def __init__(self, client, guild, *, expired=False, channel=None, app=None, perms=None, followup=None):
+        self.client = client
+        self.guild = guild
+        self.channel_id = CHANNEL
+        self.user = SimpleNamespace(id=ASKER)
+        self.followup = followup or _Followup()
+        self.expired = expired
+        self.channel = channel if channel is not None else SimpleNamespace(type=discord.ChannelType.text)
+        self.app_permissions = app
+        self.permissions = perms
+
+    def is_expired(self):
+        return self.expired
+
+
+def _order(origin=None, *, targets=(LAST_PART, FIRST_PART), formats=("docx",), spent=0.0, notices=()):
+    """一張 /askai 的做檔單（服務開的那種）；做檔本身在 test_claude_documents 測。"""
+    return DocOrder(order_id="doc-1", feature=ad.FEATURE,
+                    charge=Charge(SPONSOR, DOCUMENT_FEATURE, user_id=str(ASKER), ref="ask-4242-1"),
+                    thread_id=CHANNEL, formats=tuple(formats), reply_targets=list(targets), lock=ad.lock_for(ASKER),
+                    origin=origin, spent_usd=spent, notices=list(notices))
+
+
+def _delivery(**kwargs):
+    values = dict(files=[DocFile("docx", "配隊.docx", b"PK-docx")], failed={}, too_big={},
+                  draft=DocFile("md", "配隊.md", "# 配隊".encode("utf-8")), cost_usd=0.3, notices=[])
+    values.update(kwargs)
+    return Delivery(**values)
+
+
+class DeskTestBase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.user = _User()
+        self.guild = _Guild(members=[self.user])
+        self.channel = _Channel()
+        self.client = _Client(guilds=[self.guild], channels=[self.channel])
+        self.desk = ad.AskaiDocumentDesk(self.client)
+        self.interaction = _Interaction(self.client, self.guild)
+
+    async def deliver(self, order, delivery):
+        return await asyncio.wait_for(self.desk.deliver(order, delivery), 2)
+
+
+class PublicPostTests(DeskTestBase):
+    """公開那則：回覆回答的最後一段、只附成品、不 @、不寫錢。"""
+
+    async def test_files_reply_to_the_last_part_without_pinging_or_money(self):
+        self.assertTrue(await self.deliver(_order(self.interaction), _delivery()))
+        self.assertEqual([(CHANNEL, GUILD)], self.client.partial, "交在下指令的頻道")
+        post = self.channel.sent[-1]
+        self.assertEqual(LAST_PART, post.reference.message_id)
+        self.assertEqual(discord.AllowedMentions.none().to_dict(), post.kwargs["allowed_mentions"].to_dict())
+        self.assertEqual([("配隊.docx", b"PK-docx")], post.files, "不附原稿")
+        self.assertEqual("做好了：配隊.docx", post.content)
+        self.assertNotIn("$", post.content)
+
+    async def test_a_deleted_last_part_moves_to_the_part_before_with_whole_files(self):
+        self.channel.gone = {LAST_PART}
+        self.assertTrue(await self.deliver(_order(self.interaction), _delivery()))
+        self.assertEqual([LAST_PART], self.channel.refused)
+        self.assertEqual(FIRST_PART, self.channel.sent[-1].reference.message_id)
+        self.assertEqual([("配隊.docx", b"PK-docx")], self.channel.sent[-1].files)
+
+    async def test_money_reasons_stay_out_of_the_public_message(self):
+        delivery = _delivery(failed={"pdf": REASONS["low_budget"], "pptx": REASONS["timeout"]},
+                             unfinished={"docx": REASONS["usd_cap"]})
+        order = _order(self.interaction, formats=("docx", "pdf", "pptx"))
+        self.assertTrue(await self.deliver(order, delivery))
+        public = self.channel.sent[-1].content
+        self.assertEqual(["做好了：配隊.docx", "Word 可能沒做完，先附上做到的版本", "PDF 沒做成", "簡報 沒做成：做太久"],
+                         public.splitlines())
+        private = self.interaction.followup.sent[-1].content
+        self.assertIn("Word 可能沒做完：超過這份的上限", private)
+        self.assertIn("PDF 沒做成：剩的額度不夠做完這份", private)
+        self.assertNotIn("做太久", private, "公開那則講過的不再講")
+
+    async def test_too_big_asks_to_ask_again(self):
+        delivery = _delivery(too_big={"pptx": (30 * MB, 24 * MB)})
+        self.assertTrue(await self.deliver(_order(self.interaction, formats=("docx", "pptx")), delivery))
+        self.assertEqual("簡報 太大（30.0 MB，這裡上限 24.0 MB）" + ad.TOO_BIG_TAIL,
+                         self.channel.sent[-1].content.splitlines()[-1])
+
+    async def test_interrupted_says_one_line_publicly_and_the_cost_by_dm(self):
+        delivery = _delivery(files=[], draft=None, cost_usd=1.5, notices=[OWN, OTHERS, POOL], interrupted=True,
+                             reserved_cost=True)
+        await self.deliver(_order(None), delivery)
+        post = self.channel.sent[-1]
+        self.assertEqual(ad.INTERRUPTED_PUBLIC, post.content)
+        self.assertEqual(LAST_PART, post.reference.message_id)
+        self.assertEqual([], post.files)
+        link = masked_link("那題的回答", channel_url(GUILD, CHANNEL, FIRST_PART))
+        self.assertEqual([f"/askai 做檔：{link}", "做檔中斷（bot 重新啟動），這份照上限記 $1.50", notice_line(OWN)],
+                         self.user.dms[-1].content.splitlines())
+        self.assertEqual(1, len(self.user.dms))
+
+    async def test_interrupted_before_the_answer_posts_nothing(self):
+        delivery = _delivery(files=[], draft=None, cost_usd=1.5, interrupted=True, reserved_cost=False)
+        self.assertFalse(await self.deliver(_order(None, targets=()), delivery))
+        self.assertEqual([], self.channel.sent)
+        self.assertEqual([f"/askai 做檔：{masked_link('問那題的頻道', channel_url(GUILD, CHANNEL))}",
+                          "做檔中斷（bot 重新啟動），這份記 $1.50"], self.user.dms[-1].content.splitlines())
+        self.assertEqual(1, len(self.user.dms))
+
+
+class UnpostedTests(DeskTestBase):
+    """沒有回答可以回覆、或公開那則貼不出去：檔私訊給本人。"""
+
+    async def test_no_answer_to_reply_to_posts_nothing_and_dms_the_files(self):
+        self.assertFalse(await self.deliver(_order(None, targets=()), _delivery(notices=[OWN])))
+        self.assertEqual([], self.channel.sent, "沒有回答可以掛就不公開貼")
+        text, files = self.user.dms
+        self.assertEqual([f"/askai 做檔：{masked_link('問那題的頻道', channel_url(GUILD, CHANNEL))}",
+                          "檔沒貼在頻道裡（那題的回答沒貼出來）", "做好了：配隊.docx",
+                          "這份檔花了 $0.30（記在你的乾爹額度）", notice_line(OWN)], text.content.splitlines())
+        self.assertEqual([], text.files, "先送文字")
+        self.assertEqual([("配隊.docx", b"PK-docx")], files.files, "再送檔，不附原稿")
+
+    async def test_a_failed_post_dms_what_fits_and_names_the_rest(self):
+        self.channel.fail = _discord_error(403, 50013, "Missing Permissions")
+        big = DocFile("pdf", "配隊.pdf", b"x" * (DM_UPLOAD_LIMIT + 1))
+        delivery = _delivery(files=[DocFile("docx", "配隊.docx", b"PK-docx"), big],
+                             failed={"pptx": REASONS["low_budget"]})
+        order = _order(self.interaction, formats=("docx", "pdf", "pptx"))
+        with self.assertLogs(ad.logger, "WARNING"):
+            self.assertFalse(await self.deliver(order, delivery))
+        self.assertEqual([], self.interaction.followup.sent, "要附檔就走私訊")
+        text, files = self.user.dms
+        lines = text.content.splitlines()
+        self.assertEqual(f"/askai 做檔：{masked_link('那題的回答', channel_url(GUILD, CHANNEL, FIRST_PART))}", lines[0])
+        self.assertIn("檔沒貼在頻道裡（貼不進那個頻道）", lines)
+        self.assertIn("簡報 沒做成：剩的額度不夠做完這份", lines, "私訊裡跟錢有關的原因照寫")
+        size = (DM_UPLOAD_LIMIT + 1) / MB
+        self.assertIn(f"配隊.pdf 太大（{size:.1f} MB），私訊放不下（上限 {DM_UPLOAD_LIMIT / MB:.1f} MB）", lines)
+        self.assertEqual([("配隊.docx", b"PK-docx")], files.files)
+
+    async def test_nothing_fits_in_a_dm_sends_only_the_text(self):
+        self.channel.fail = _discord_error(503, 0, "Service Unavailable")
+        big = DocFile("docx", "配隊.docx", b"x" * (DM_UPLOAD_LIMIT + 1))
+        with self.assertLogs(ad.logger, "WARNING"):
+            self.assertFalse(await self.deliver(_order(self.interaction), _delivery(files=[big])))
+        self.assertEqual(1, len(self.user.dms), "沒有放得進的檔就不送空的那則")
+        self.assertIn("配隊.docx 太大", self.user.dms[0].content)
+
+
+class AskerMessageTests(DeskTestBase):
+    """只給本人的那則：互動還在用只有本人看得到的一則，不然私訊。"""
+
+    async def test_a_live_interaction_gets_an_ephemeral_message_with_the_cost_and_own_notices(self):
+        self.assertTrue(await self.deliver(_order(self.interaction), _delivery(notices=[OWN, OTHERS, POOL])))
+        message = self.interaction.followup.sent[-1]
+        self.assertTrue(message.kwargs["ephemeral"])
+        self.assertEqual(discord.AllowedMentions.none().to_dict(), message.kwargs["allowed_mentions"].to_dict())
+        self.assertEqual(["這份檔花了 $0.30（記在你的乾爹額度）", notice_line(OWN)], message.content.splitlines())
+        self.assertEqual([], self.user.dms)
+
+    async def test_an_expired_interaction_goes_by_dm_with_a_link_to_the_files(self):
+        self.interaction.expired = True
+        self.assertTrue(await self.deliver(_order(self.interaction), _delivery()))
+        self.assertEqual([], self.interaction.followup.sent)
+        posted = self.channel.sent[-1]
+        self.assertEqual(1, len(self.user.dms))
+        link = masked_link("做好的檔", channel_url(GUILD, CHANNEL, self.channel.next_id))
+        self.assertEqual([f"/askai 做檔：{link}", "這份檔花了 $0.30（記在你的乾爹額度）"],
+                         self.user.dms[0].content.splitlines())
+        self.assertNotIn("$", posted.content)
+
+    async def test_an_ephemeral_send_error_falls_back_to_a_dm(self):
+        self.interaction.followup.fail = _discord_error(404, 10015, "Unknown Webhook")
+        with self.assertLogs(ad.logger, "INFO") as logs:
+            self.assertTrue(await self.deliver(_order(self.interaction), _delivery()))
+        self.assertTrue(any("改私訊" in line for line in logs.output))
+        self.assertIn("這份檔花了 $0.30（記在你的乾爹額度）", self.user.dms[-1].content)
+
+    async def test_a_dm_that_cannot_be_sent_is_only_logged(self):
+        self.user.dm_closed = True
+        with self.assertLogs(ad.logger, "INFO") as logs:
+            self.assertTrue(await self.deliver(_order(None), _delivery()))
+        self.assertTrue(any("本人那則沒送到" in line for line in logs.output))
+        self.assertEqual({logging.INFO}, {record.levelno for record in logs.records})
+        self.assertEqual(1, len(self.channel.sent), "公開那則照樣貼")
+
+
+class UploadLimitTests(DeskTestBase):
+    async def test_the_interactions_guild_then_the_main_guild_then_none(self):
+        boosted = _Guild(OTHER_GUILD, limit=100 * MB)
+        self.interaction.guild = boosted
+        self.assertEqual(100 * MB - 512 * 1024, await self.desk.upload_limit(_order(self.interaction)))
+        self.assertEqual(25 * MB - 512 * 1024, await self.desk.upload_limit(_order(None)), "重啟後照主伺服器")
+        self.client.guilds = []
+        self.assertIsNone(await self.desk.upload_limit(_order(None)))
+
+
+_BOT_NEEDS = ("view_channel", "attach_files", "read_message_history", "send_messages")
+
+
+def _perms(*names, **flags):
+    return discord.Permissions(**{name: True for name in names}, **flags)
+
+
+class FilesPostableTests(unittest.TestCase):
+    """bot 與發問者都貼得了檔才給做檔工具。"""
+
+    def postable(self, *, channel=None, app=None, perms=None):
+        interaction = _Interaction(_Client(), _Guild(), channel=channel,
+                                   app=app if app is not None else _perms(*_BOT_NEEDS),
+                                   perms=perms if perms is not None else _perms("attach_files"))
+        return ad.files_postable(interaction)
+
+    def test_a_text_channel_with_every_permission_is_postable(self):
+        self.assertTrue(self.postable())
+
+    def test_each_missing_bot_permission_is_not(self):
+        for name in _BOT_NEEDS:
+            with self.subTest(missing=name):
+                self.assertFalse(self.postable(app=_perms(*(n for n in _BOT_NEEDS if n != name))))
+
+    def test_the_asker_has_to_be_able_to_attach_files(self):
+        self.assertFalse(self.postable(perms=_perms("send_messages")))
+
+    def test_threads_need_send_messages_in_threads(self):
+        thread = SimpleNamespace(type=discord.ChannelType.public_thread, locked=False)
+        in_threads = _perms("view_channel", "attach_files", "read_message_history", "send_messages_in_threads")
+        self.assertTrue(self.postable(channel=thread, app=in_threads))
+        self.assertFalse(self.postable(channel=thread, app=_perms(*_BOT_NEEDS)))
+
+    def test_a_locked_thread_needs_manage_threads(self):
+        thread = SimpleNamespace(type=discord.ChannelType.public_thread, locked=True)
+        base = ("view_channel", "attach_files", "read_message_history", "send_messages_in_threads")
+        self.assertFalse(self.postable(channel=thread, app=_perms(*base)))
+        self.assertTrue(self.postable(channel=thread, app=_perms(*base, "manage_threads")))
+
+    def test_a_private_thread_needs_the_bot_in_it_or_manage_threads(self):
+        base = ("view_channel", "attach_files", "read_message_history", "send_messages_in_threads")
+        outside = SimpleNamespace(type=discord.ChannelType.private_thread, locked=False, me=None)
+        inside = SimpleNamespace(type=discord.ChannelType.private_thread, locked=False, me=object())
+        self.assertFalse(self.postable(channel=outside, app=_perms(*base)))
+        self.assertTrue(self.postable(channel=inside, app=_perms(*base)))
+        self.assertTrue(self.postable(channel=outside, app=_perms(*base, "manage_threads")))
+
+
+class _Orders:
+    """假的做檔服務：`cancel_round` 回事先指定的「這次停在交檔之前」的單。"""
+
+    def __init__(self, stopped=()):
+        self.stopped = list(stopped)
+        self.rounds = []
+        self.called = asyncio.Event()
+
+    async def cancel_round(self, docs):
+        await asyncio.sleep(0)
+        docs.cancelled = docs.closed = True
+        self.rounds.append(docs)
+        self.called.set()
+        return list(self.stopped)
+
+
+class RoundTests(DeskTestBase):
+    """一題的一輪：交檔在下指令的頻道、一人一把鍵；結束時放行或取消。"""
+
+    def test_a_round_delivers_in_the_channel_with_one_key_per_person(self):
+        docs = ad.document_round(self.interaction)
+        self.assertEqual((CHANNEL, [], f"askai:{ASKER}"), (docs.thread_id, docs.reply_targets, docs.lock))
+        self.assertIs(self.interaction, docs.origin)
+        self.assertEqual(ad.lock_for(ASKER), docs.lock)
+
+    async def test_ending_with_an_answer_hands_over_from_the_last_part(self):
+        orders = _Orders()
+        docs = ad.document_round(self.interaction)
+        order = _order(self.interaction, targets=())
+        docs.add(order)
+        sent = [SimpleNamespace(id=FIRST_PART), SimpleNamespace(id=LAST_PART), SimpleNamespace(id=None)]
+        with mock.patch.object(ad, "get_document_orders", return_value=orders):
+            ad.end_round(self.interaction, docs, sent)
+            await asyncio.sleep(0)
+        self.assertTrue(order.handed_over.is_set())
+        self.assertEqual([LAST_PART, FIRST_PART], order.reply_targets)
+        self.assertEqual([], orders.rounds)
+
+    async def test_ending_without_an_answer_cancels_the_round_in_the_background(self):
+        orders = _Orders()
+        docs = ad.document_round(self.interaction)
+        order = _order(self.interaction, targets=())
+        docs.add(order)
+        with mock.patch.object(ad, "get_document_orders", return_value=orders):
+            ad.end_round(self.interaction, docs, [])
+            await asyncio.wait_for(orders.called.wait(), 2)
+        self.assertEqual([docs], orders.rounds)
+        self.assertFalse(order.handed_over.is_set())
+
+    async def test_nothing_happens_while_the_bot_shuts_down(self):
+        orders = _Orders()
+        self.client.closed = True
+        docs = ad.document_round(self.interaction)
+        order = _order(self.interaction, targets=())
+        docs.add(order)
+        with mock.patch.object(ad, "get_document_orders", return_value=orders):
+            for sent in ([SimpleNamespace(id=LAST_PART)], []):
+                ad.end_round(self.interaction, docs, sent)
+            for _ in range(5):
+                await asyncio.sleep(0)
+        self.assertEqual([], orders.rounds)
+        self.assertFalse(docs.closed)
+        self.assertFalse(order.handed_over.is_set(), "單留給重啟收尾")
+
+
+class CancelTests(DeskTestBase):
+    """取消一輪：只對這次停在交檔之前、花了錢或跨了本人門檻的單講，只講給本人。"""
+
+    async def cancel(self, docs, stopped):
+        orders = _Orders(stopped)
+        with mock.patch.object(ad, "get_document_orders", return_value=orders):
+            await asyncio.wait_for(ad.cancel_round(self.client, docs), 2)
+        self.assertEqual([docs], orders.rounds)
+
+    async def test_only_orders_stopped_before_delivery_that_cost_something_are_told(self):
+        docs = ad.document_round(self.interaction)
+        spent = _order(self.interaction, targets=(), spent=0.4, notices=[OWN, POOL])
+        free = _order(self.interaction, targets=())
+        delivered = _order(self.interaction, targets=(), spent=1.0)
+        crossed = _order(self.interaction, targets=(), notices=[OWN, OTHERS])
+        for order in (spent, free, delivered, crossed):
+            docs.add(order)
+        await self.cancel(docs, [spent, free, crossed])
+        told = [message.content.splitlines() for message in self.interaction.followup.sent]
+        self.assertEqual([["這題取消了，檔也不貼了；這份記 $0.40", notice_line(OWN)],
+                          ["這題取消了，檔也不貼了；這份記 $0.00", notice_line(OWN)]], told)
+        self.assertTrue(all(message.kwargs["ephemeral"] for message in self.interaction.followup.sent))
+        self.assertEqual([], self.channel.sent, "不公開講")
+
+    async def test_a_cancel_after_the_interaction_expired_goes_by_dm(self):
+        self.interaction.expired = True
+        docs = ad.document_round(self.interaction)
+        order = _order(self.interaction, targets=(), spent=0.4)
+        docs.add(order)
+        await self.cancel(docs, [order])
+        link = masked_link("問那題的頻道", channel_url(GUILD, CHANNEL))
+        self.assertEqual([f"/askai 做檔：{link}", "這題取消了，檔也不貼了；這份記 $0.40"],
+                         self.user.dms[-1].content.splitlines())
+
+
+if __name__ == "__main__":
+    unittest.main()

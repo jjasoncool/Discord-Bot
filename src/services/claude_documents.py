@@ -5,9 +5,10 @@
   （`claude.documents`、價目、金鑰）、`sys_settings.hermes_settings`（上游網址、等下一塊資料的上限：跟轉送端點打同一個上游）、
   `sys_settings.switches`、`sys_settings.paths`、`utils.hot_files`、`utils.pg_store`、`utils.owner_alerts`、`utils.background_tasks`、
   `llm.client.tool_calls`（解析工具參數）、aiohttp。上層：建做檔工具的指令層（`commands.llm_commands`）、交檔的地方
-  （乾爹串的 `llm.sponsor.thread_chat`：交檔的介面、交檔那則與回答小字的字）、登記交檔的地方與重啟收尾
-  （`commands.sponsor_commands`）、工具宣告（`discord_bot`）、bot 的工具端點（`services.hermes_tools`：工具名）；
-  之後交辦研究也用同一份（`feature="research"`）。下層：Anthropic 的 Messages API（串流）與 Files API。
+  （乾爹串的 `llm.sponsor.thread_chat`、/askai 高階的 `commands.askai_documents`：交檔的介面、交檔那則與回答小字的字）、
+  登記交檔的地方與重啟收尾（`commands.sponsor_commands`）、工具宣告（`discord_bot`）、bot 的工具端點
+  （`services.hermes_tools`：工具名）；之後交辦研究也用同一份（`feature="research"`）。
+  下層：Anthropic 的 Messages API（串流）與 Files API。
 
 介面：
 - `DOCUMENT_TOOL`、`DOCUMENT_TOOL_NAME`：給模型叫的工具宣告與名字；`DOCUMENT_FEATURE`：用量帳的功能代號；`ALERT_KIND`：
@@ -37,7 +38,8 @@
 - `DocumentTools`：給模型叫的那一組工具（`llm.client.tool_calls.ToolRunner`），開單就回；`keep_usd` 與這一輪的鍵、
   `origin` 交給 `open`。
 - `DocumentDesk`（功能層實作）、`Delivery`、`DocFile`：交檔的介面與內容。
-- `delivery_lines(delivery, too_big_tail=)`：交檔那則的本文（做好了哪些、沒做成與太大的原因）。
+- `delivery_lines(delivery, too_big_tail=, withhold=)`：交檔那則的本文（做好了哪些、沒做成與太大的原因）；
+  `withheld_lines(delivery, withhold)`：本文因 `withhold` 沒寫的原因；`MONEY_REASONS`：跟錢有關的原因。
 - `document_note(order)`：開單那一輪的回答後面那行小字（哪幾種檔另外貼、大約幾分鐘）。
 - `DocumentStore`：表 `cloud_llm.documents`（每張單一列）；`DocumentStoreError`。
 - `StreamedMessage`、`file_ids_in`、`render_hit`、`interrupted_usage`：讀串流、找檔案編號、擋把圖讀回來、中斷時估用量。
@@ -759,7 +761,8 @@ class DocOrder:
 
 
 class DocumentDesk(Protocol):
-    """功能層實作的交檔的地方（乾爹串是 `llm.sponsor.thread_chat.ThreadDocumentDesk`）。"""
+    """功能層實作的交檔的地方（乾爹串是 `llm.sponsor.thread_chat.ThreadDocumentDesk`，/askai 高階是
+    `commands.askai_documents.AskaiDocumentDesk`）。"""
 
     async def upload_limit(self, order: DocOrder) -> Optional[int]:
         """單檔上限（位元組）；找不到交檔的地方（串或頻道不在了）回 None。"""
@@ -772,24 +775,37 @@ class DocumentDesk(Protocol):
 
 # ── 交檔那則與回答小字的字（各功能的交檔處共用） ──
 
+#: 跟錢有關的沒做成原因（`Delivery` 帶的是給人看的話）：公開的交檔那則不寫，只給本人看
+MONEY_REASONS = frozenset({REASONS["usd_cap"], REASONS["low_budget"]})
 _MB = 1024 * 1024
 
 
-def delivery_lines(delivery: Delivery, *, too_big_tail: str = "") -> list[str]:
+def delivery_lines(delivery: Delivery, *, too_big_tail: str = "", withhold: Collection[str] = ()) -> list[str]:
     """交檔那則的本文，各一行：做好了哪些、交了但可能沒做完的、沒做成的原因、太大的（大小、上限，`too_big_tail` 接在
-    最後：各功能叫人重做的說法不同）。什麼都沒有時是「這份沒有交出檔案」；bot 重新啟動、做到一半的回空的。花費、門檻、
-    中斷的那句由交檔處自己加：誰看得到不一樣。"""
+    最後：各功能叫人重做的說法不同）。原因在 `withhold` 裡的只寫沒做成、可能沒做完，不寫原因（拿掉的見 `withheld_lines`）。
+    什麼都沒有時是「這份沒有交出檔案」；bot 重新啟動、做到一半的回空的。花費、門檻、中斷的那句由交檔處自己加：
+    誰看得到不一樣。"""
     lines: list[str] = []
     if delivery.files:
         lines.append("做好了：" + "、".join(doc.name for doc in delivery.files))
     for fmt, reason in delivery.unfinished.items():
-        lines.append(f"{format_labels([fmt])} 可能沒做完（{reason}），先附上做到的版本")
+        why = "" if reason in withhold else f"（{reason}）"
+        lines.append(f"{format_labels([fmt])} 可能沒做完{why}，先附上做到的版本")
     for fmt, reason in delivery.failed.items():
-        lines.append(f"{format_labels([fmt])} 沒做成：{reason}")
+        why = "" if reason in withhold else f"：{reason}"
+        lines.append(f"{format_labels([fmt])} 沒做成{why}")
     for fmt, (size, limit) in delivery.too_big.items():
         lines.append(f"{format_labels([fmt])} 太大（{size / _MB:.1f} MB，這裡上限 {limit / _MB:.1f} MB）{too_big_tail}")
     if not lines and not delivery.interrupted:
         lines.append("這份沒有交出檔案")
+    return lines
+
+
+def withheld_lines(delivery: Delivery, withhold: Collection[str]) -> list[str]:
+    """`delivery_lines` 因 `withhold` 沒寫出來的原因，各一行（給只有本人看得到的那則）。"""
+    lines = [f"{format_labels([fmt])} 可能沒做完：{reason}"
+             for fmt, reason in delivery.unfinished.items() if reason in withhold]
+    lines += [f"{format_labels([fmt])} 沒做成：{reason}" for fmt, reason in delivery.failed.items() if reason in withhold]
     return lines
 
 

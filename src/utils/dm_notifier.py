@@ -2,7 +2,8 @@
 
 架構定位：基礎層（utils）裡的 Discord 工具（登記在 `test_layering.DISCORD_HELPERS_IN_BASE`），只依賴 discord.py 與
   `utils.discord_members`（找人、群主 id）。
-  上層：關鍵字監看、音樂面板、點名、交易、/askai 的結果附件、群主通知（`commands.owner_alert_commands`）。
+  上層：關鍵字監看、音樂面板、點名、交易、人格測試的結果附件、/askai 高階做檔的交檔處（花費與公開貼不出去的檔）、
+  群主通知（`commands.owner_alert_commands`）。
   下層：discord.py 的 `User.send`。
 
 介面：

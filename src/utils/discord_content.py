@@ -2,7 +2,7 @@
 
 架構定位：基礎層（`utils/`），列在分層守衛的 `DISCORD_HELPERS_IN_BASE`，可以 import discord，不依賴其他層。
   - 上層（誰呼叫）：轉發來源（官網、巴哈、PTT、FB、Telegram）、交易與商品市集、社群查詢、AI 插話與日記、
-    乾爹串、主控台與各種面板（`commands/`）、面板置底（`utils.panel_bump`）。
+    /askai（回答、高階做檔的交檔處）、乾爹串、主控台與各種面板（`commands/`）、面板置底（`utils.panel_bump`）。
   - 下層（呼叫誰）：discord.py；aiohttp 只拿來認連線錯誤。
 
 介面：
