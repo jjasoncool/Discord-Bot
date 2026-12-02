@@ -6,9 +6,10 @@ import traceback
 # 從 constants.py 導入物品選項配置
 from constants import ITEMS
 from utils.discord_content import ensure_forum_tags
-from utils.utils import safe_send_interaction_message
+from utils.utils import ChannelConfig, safe_send_interaction_message
 from services.community import item_prices
 from sys_settings.paths import STATIC_DIR
+from sys_settings.trade_settings import TradeSettings
 
 # 獲取 logger
 logger = logging.getLogger(__name__)
@@ -50,18 +51,15 @@ class SelectItemFinalConfirmView(discord.ui.View):
         await safe_send_interaction_message(interaction, f"您已確認購買：\n" + "\n".join(purchase_summary), ephemeral=True)
         logger.info(f'用戶已確認購買: {purchase_summary}')
 
-        # 檢查是否已設定交易論壇頻道
-        from utils.utils import get_trade_forum_channel_id
-        logger.debug("準備調用 get_trade_forum_channel_id 函數 (調用者: TradeCommands)")
-        forum_channel_id = await get_trade_forum_channel_id(caller="TradeCommands")
-        logger.debug(f"從 get_trade_forum_channel_id 函數返回的 forum_channel_id: {forum_channel_id} (調用者: TradeCommands)")
-        if forum_channel_id == 1234567890:
+        # 每次重讀：頻道是在 /server_manager 綁的，bot 不重啟也可能改
+        forum_channel_id = await ChannelConfig.get_configured_id(TradeSettings().forum_channel_key, caller="TradeCommands")
+        if forum_channel_id is None:
             await safe_send_interaction_message(
                 interaction,
                 "交易論壇頻道尚未設定，請通知管理員。",
                 ephemeral=True
             )
-            logger.warning("交易論壇頻道未設定，使用預設佔位符 ID")
+            logger.warning("交易論壇頻道沒有綁定，/select_item 的需求貼文沒有發出")
             return
 
         try:

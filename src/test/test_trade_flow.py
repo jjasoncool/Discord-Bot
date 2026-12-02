@@ -71,6 +71,9 @@ from constants import ITEMS  # noqa: E402
 from utils import discord_members  # noqa: E402
 from utils.utils import ChannelConfig  # noqa: E402
 
+# 交易流程的共用替身把 get_configured_id 換成直接查字典；指令層的測試要真的那份（缺 key、佔位符、空值都算沒綁）
+_REAL_GET_CONFIGURED_ID = ChannelConfig.__dict__["get_configured_id"]
+
 GUILD_ID = 1
 FORUM_ID = 100
 OTHER_FORUM_ID = 101
@@ -1550,6 +1553,7 @@ class SelectItemTests(TradeFlowTestCase):
             mock.patch.object(trade_commands, "safe_send_interaction_message", self.told),
             mock.patch.object(discord_members, "safe_send_interaction_message", self.told),
             mock.patch.object(ChannelConfig, "load_config", side_effect=lambda *a, **k: dict(self.config)),
+            mock.patch.object(ChannelConfig, "get_configured_id", _REAL_GET_CONFIGURED_ID),
             mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER.id)}),
         ]
         for p in patches:
@@ -1662,9 +1666,12 @@ class SelectItemTests(TradeFlowTestCase):
         self.assertIn("1 個 60月相", said)
 
     def test_unbound_or_missing_forum_is_explained_and_nothing_is_posted(self):
-        for forum_id, expected in ((None, "交易論壇頻道尚未設定"), (555, "無法找到設定的論壇頻道")):
-            with self.subTest(forum_id=forum_id):
-                if forum_id is None:
+        unbound = "交易論壇頻道尚未設定"
+        cases = (("解除綁定（沒有 key）", "missing", unbound), ("佔位符", ChannelConfig.DEFAULT_ID, unbound),
+                 ("手改成空值", None, unbound), ("頻道已不在", 555, "無法找到設定的論壇頻道"))
+        for case, forum_id, expected in cases:
+            with self.subTest(case):
+                if forum_id == "missing":
                     self.config.pop("trade_forum_channel_id", None)
                 else:
                     self.config["trade_forum_channel_id"] = forum_id
