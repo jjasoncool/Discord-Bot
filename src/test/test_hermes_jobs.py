@@ -2,7 +2,7 @@
 
 守的底線：
   - 工作編號就是 Hermes 的 session id：只收英數小寫與連字號；轉送標頭可能帶的兩種值（子代理的 session id、主回合的
-    `gwk_` 雜湊，照 Hermes 0.23.4 的算法，釘一組已知的值）都登記成同一件工作，結束後全部取消登記
+    `gwk_` 雜湊，照 Hermes 0.22.5 的算法，釘一組已知的值）都登記成同一件工作，結束後全部取消登記
   - 開 run：帶 Bearer 金鑰、session_id、model、照工作區的 provider、input、instructions，不帶 `Idempotency-Key`（帶了
     Hermes 會把報告留 24 小時）；429／503 照 Retry-After 再試，送出後斷線不重送，`admission_queued` 與其他錯誤＝沒開成；沒設金鑰不開、不登記；開成時叫 on_started(run id)；
     同一個工作編號還在跑就不開
