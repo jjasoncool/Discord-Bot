@@ -25,7 +25,8 @@
     兩條隊各一個工作者；乾爹串裡本地與高階都擋
   - 用到 Claude 網搜備援的回答（工具模式看每次呼叫、關鍵字模式看 web_meta）最後附一行來源；SearXNG 查到的、
     沒有回答（錯誤）的不附
-  - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；高階題這位乾爹自己額度的
+  - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；貼出去的那幾則照順序交回
+    呼叫端，後面幾段送出時出錯，已經貼出去的那幾則照樣拿得到；高階題這位乾爹自己額度的
     門檻與用完的原因另送一則只有本人看得到的，公開的回答不帶；
     准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知；
     送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
@@ -237,8 +238,12 @@ class _Harness:
     def _file_logger(self, *, name, **kwargs):
         return self.file_logs.setdefault(name, mock.Mock())
 
-    async def _send(self, interaction, text, **kwargs):
+    async def _send(self, interaction, text, *, sent=None, **kwargs):
         self.sent.append(text)
+        message = SimpleNamespace(id=900 + len(self.sent))   # 貼出去的那則（有 id 才回覆得到）
+        if sent is not None:
+            sent.append(message)
+        return [message]
 
     async def _prepare_image(self, interaction, image):
         return self.image_payload
@@ -1246,6 +1251,43 @@ class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
         got, sent, _ = await self._prepare(VisionFetch([], too_big=False))
         self.assertIsNone(got)
         self.assertIn("讀取失敗", sent[0][0])
+
+
+class AskaiPostedAnswerTests(unittest.IsolatedAsyncioTestCase):
+    """回答貼出去的那幾則交回呼叫端：要回覆這題回答的地方照它找最後一則，送到一半出錯時已貼出的也要拿得到。"""
+
+    LONG_REPLY = "\n".join(f"第{i}行，" + "回答內容" * 30 for i in range(40))
+
+    def _interaction(self, *, fail_at=None):
+        """followup 照順序回有 id 的訊息；`fail_at` 是第幾段（從 0 算）送出時出錯。"""
+        self.posted = []
+
+        async def send(content, **kwargs):
+            await asyncio.sleep(0)
+            if len(self.posted) == fail_at:
+                raise RuntimeError("送不出去")
+            message = SimpleNamespace(id=500 + len(self.posted), content=content)
+            self.posted.append(message)
+            return message
+
+        return SimpleNamespace(user=SimpleNamespace(id=1111, mention="<@1111>"), followup=SimpleNamespace(send=send))
+
+    def _send(self, interaction, sent):
+        inputs = SimpleNamespace(question="今汐怎麼配隊", mention_anchors={}, model="主模型")
+        return asyncio.wait_for(lc._askai_send(interaction, inputs, self.LONG_REPLY, None, None, None, sent=sent), 2)
+
+    async def test_every_part_is_handed_back_in_order(self):
+        sent = []
+        returned = await self._send(self._interaction(), sent)
+        self.assertGreater(len(self.posted), 1, "回答要長到切成好幾段")
+        self.assertEqual([m.id for m in self.posted], [m.id for m in sent])
+        self.assertEqual([m.id for m in self.posted], [m.id for m in returned])
+
+    async def test_parts_posted_before_an_error_are_still_handed_back(self):
+        sent = []
+        with self.assertRaises(RuntimeError):
+            await self._send(self._interaction(fail_at=1), sent)
+        self.assertEqual([500], [m.id for m in sent], "第二段出錯時第一段已經貼出去了")
 
 
 if __name__ == "__main__":

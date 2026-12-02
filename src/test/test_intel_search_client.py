@@ -9,7 +9,7 @@
   - 服務連不上就給 None（呼叫端照原本的方式回答）；工具的使用規則跟著工具一起給（只有真的有工具時才有）
   - `run_with_intel`：開關關著不連線；開著就把工具交給回答流程，並記下有沒有連上、呼叫了哪些工具；
     其他工具（網路搜尋）和情報工具合成一組給模型，情報關著或連不上時照樣給
-  - /askai 的接線：照開關決定、經過寫進回應紀錄、長回答切成多則
+  - /askai 的接線：照開關決定、經過寫進回應紀錄、長回答切成多則、貼出去的那幾則交回呼叫端
   - 讀全文回來後可以由呼叫端再加工那一篇（/askai 讀文章裡的圖）；搜尋不經過它
   - /askai 讀圖：開關關著不建、準備失敗照原本的方式回答；有讀圖工具時多給輪數、讀全文交給它加工
   - 只跟著情報給的工具（讀圖工具）：情報關著或連不上時不給，輪數也不多給（模型白叫一輪）
@@ -371,7 +371,8 @@ class AskaiWiringTests(unittest.TestCase):
         self.assertIn("switches.current().askai_intel_search_mode", self.askai)
         self.assertIn('enabled=intel_mode == "on"', self.askai)
         self.assertIn("tool_runner=tool_runner,", self.askai)
-        self.assertIn("await send_followup_in_parts(interaction, response_text, mention_users=mention_users)", self.askai)
+        self.assertIn("posted = await send_followup_in_parts(interaction, response_text, mention_users=mention_users, sent=sent)",
+                      self.askai)
 
     def test_web_search_mode_picks_keyword_or_tool_never_both(self):
         self.assertIn("web_mode = switches.current().askai_web_search_mode", self.askai)
@@ -410,12 +411,14 @@ class AskaiWiringTests(unittest.TestCase):
         user = SimpleNamespace(id=7)
         interaction = SimpleNamespace(user=user, followup=SimpleNamespace(send=send))
         text = "\n".join(f"第{i}行，" + "回答內容" * 30 for i in range(40))
-        asyncio.run(llm_commands.send_followup_in_parts(interaction, text))
+        posted = []
+        asyncio.run(llm_commands.send_followup_in_parts(interaction, text, sent=posted))
 
         self.assertGreater(len(sent), 1)
         self.assertTrue(all(len(m["content"]) <= 2000 for m in sent))
         self.assertEqual(sent[0]["allowed_mentions"].users, [user])
         self.assertTrue(all(m["allowed_mentions"].users is False for m in sent[1:]))
+        self.assertEqual([], posted, "送出函式沒回訊息時沒有東西可以交回，也不出錯")
 
     def test_response_log_records_the_intel_lookup(self):
         from commands import llm_commands

@@ -340,13 +340,22 @@ def append_askai_response_log(
     response_logger.info(json.dumps(record, ensure_ascii=False))
 
 
-async def send_followup_in_parts(interaction: discord.Interaction, text: str, *, mention_users=None) -> None:
+async def send_followup_in_parts(interaction: discord.Interaction, text: str, *, mention_users=None,
+                                 sent: list | None = None) -> list:
     """把 /askai 的回覆送出去；超過 Discord 一則 2000 字就切成多則，只有第一則 @ 人：發問者，加上他在問題裡點名的人
-    （`mention_users`，沒給就只 @ 發問者）。
+    （`mention_users`，沒給就只 @ 發問者）。回傳各段送出的訊息。
 
     問題（斜線指令可以打到 6000 字）＋回答＋引用網址很容易超過（2026-05-04 出過錯，使用者只看到「執行命令時
-    發生錯誤」）。切段與不提及的規則在 send_model_text。"""
-    await send_model_text(interaction.followup.send, text, mention_users=mention_users or [interaction.user])
+    發生錯誤」）。切段與不提及的規則在 send_model_text。
+    `sent` 是呼叫端的清單，每段一送出就放進去：後面幾段才出錯時，前面已經貼出去的呼叫端照樣拿得到
+    （要回覆這題回答的地方回覆最後貼出去的那一則）。"""
+    async def send(content, **kwargs):
+        message = await interaction.followup.send(content, **kwargs)
+        if sent is not None and message is not None:
+            sent.append(message)
+        return message
+
+    return await send_model_text(send, text, mention_users=mention_users or [interaction.user])
 
 
 class _AskaiCancelButton(discord.ui.View):
@@ -837,10 +846,10 @@ def _askai_record(inputs: "_AskaiInputs", result, *, intel_meta: dict[str, objec
 
 # ── 第 4 段：送出 ───────────────────────────────────────────────────────
 async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", reply: str, image, cancel_view, thinking_msg,
-                     notes: list[str] | None = None) -> None:
+                     notes: list[str] | None = None, *, sent: list | None = None) -> list:
     """用 followup 回覆（避免互動超時）：@ 發問者、問題、回答（高階題標出模型）、附圖網址、`notes`（改用本地的原因、
     網搜來源，小字；這位乾爹自己額度的門檻與用完的原因不放這裡，呼叫端另送只有本人看得到的一則）；完成後把取消按鈕改成
-    「已完成」。
+    「已完成」。回傳回答貼出去的那幾則；`sent` 交給 send_followup_in_parts，送到一半出錯時已貼出的也在裡面。
 
     准 @ 的人只有發問者和他在問題裡點名的人（原樣貼出的問題、回答裡換回的 <@id> 都會真的通知到）；
     這些人發問者本來就能自己 @，沒有新的被濫用面。模型寫的其他 @ 一律不通知。"""
@@ -857,7 +866,7 @@ async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", 
     response_text = "\n".join(response_lines)
 
     mention_users = [interaction.user, *(discord.Object(id=int(uid)) for uid in anchors)]
-    await send_followup_in_parts(interaction, response_text, mention_users=mention_users)
+    posted = await send_followup_in_parts(interaction, response_text, mention_users=mention_users, sent=sent)
 
     if cancel_view and thinking_msg:
         for item in cancel_view.children:
@@ -870,6 +879,7 @@ async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", 
             await thinking_msg.edit(content="✅ AI 已回覆。", view=cancel_view)
         except Exception:
             pass
+    return posted
 
 
 class LLMCommands(commands.Cog):
