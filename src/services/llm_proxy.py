@@ -1305,8 +1305,9 @@ class WebSearchRelay(ClaudeRelay):
     """Claude 網搜備援的轉送端點 `/websearch/v1/messages`（Anthropic 格式）：search-mcp 用 anthropic 套件打這裡，
     bot 檢查開關與每天次數、換上工作區的金鑰、重新組請求、預扣與結算（送出與結算沿用 `ClaudeRelay`）。
 
-    - 只認通知伺服器的共用密鑰（compose 給 search-mcp 的也是這把；新版 anthropic 套件放在 `Authorization: Bearer`、
-      舊版放 `x-api-key`，兩種都收）；Hermes 的轉送金鑰、`X-Notify-Secret` 標頭在這裡無效。
+    - 只認 search-mcp 專用的 `NOTIFY_SEARCH_RELAY_KEY`（建構時交進來的 `secret`；新版 anthropic 套件放在
+      `Authorization: Bearer`、舊版放 `x-api-key`，兩種都收）；通知的共用密鑰、Hermes 的轉送金鑰、`X-Notify-Secret`
+      標頭在這裡無效。
     - 開關：`claude_web_fallback_mode` 是 off 回 403；record 只記一行查詢字、回 403（總開關關著也照記，接線對不對
       看得到）；on 時總開關 `claude_mode` 不是 on 也回 403。
     - 每天的次數分兩份、都從用量帳讀（還在預扣中的每筆先算一次，同時打進來的不會一起超過）：夜間工作
@@ -1336,7 +1337,7 @@ class WebSearchRelay(ClaudeRelay):
         app.router.add_post("/websearch/v1/messages", self.handle_messages)
 
     def _authorized(self, request: web.Request) -> bool:
-        """比的是通知伺服器的共用密鑰，不是 Hermes 的轉送金鑰。"""
+        """比的是 search-mcp 專用的轉送金鑰，不是 Hermes 的轉送金鑰。"""
         return _anthropic_key_matches(request, self.secret)
 
     def _payer(self, request: web.Request):

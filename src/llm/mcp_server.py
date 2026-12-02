@@ -29,8 +29,9 @@
 
 例外與決策：
 - Claude 網搜備援（`relay_web_fallback`）：SearXNG 壞掉（重查一次也一樣）時，這裡用 Claude 客戶端（anthropic 套件，
-  多階段建置只裝在 search-mcp 的映像）打 bot 的網搜轉送端點 `NOTIFY_BOT_URL` + `/websearch`，金鑰是通知伺服器的共用密鑰；
-  bot 換上工作區的金鑰、檢查開關與每天次數、記帳。`NOTIFY_BOT_URL` 或密鑰沒設就不用備援。兩種來源：
+  多階段建置只裝在 search-mcp 的映像）打 bot 的網搜轉送端點 `NOTIFY_BOT_URL` + `/websearch`，金鑰是 search-mcp 專用的
+  `NOTIFY_SEARCH_RELAY_KEY`（不是 scraper 打通知用的共用密鑰）；bot 換上工作區的金鑰、檢查開關與每天次數、記帳。
+  `NOTIFY_BOT_URL` 或金鑰沒設就不用備援。兩種來源：
   - Hermes 叫 `internet_search`：SearXNG 壞了才用，帶這次的原始參數，bot 照它認是哪件工作叫的、記在那件的帳上
   - bot 自己的網搜壞掉時也叫 `internet_search`，號碼牌放在 MCP 的 `_meta`（`WEB_TICKET_META`，模型看不到、Hermes 帶不了）：
     這時不再查 SearXNG，直接打 Claude，號碼牌放進轉送請求的標頭讓 bot 照牌記帳，結果原樣交回（`outcome_payload`）
@@ -190,12 +191,12 @@ def relay_web_fallback(settings: NotifyServerSettings, *, ticket: str = "", sear
     """SearXNG 壞掉時打 Claude 網搜（給 `WebSearchTools(fallback=)`）：用 Claude 客戶端（anthropic 套件，只裝在 search-mcp
     的映像）打 bot 的網搜轉送端點（`/websearch`），金鑰、開關、每天次數、記帳都在 bot。`ticket` 是 bot 自己的網搜交來的
     號碼牌，放進標頭讓 bot 照牌記帳；Hermes 叫的沒有號碼牌，帶這次網路搜尋的原始參數（`search_args`），bot 照它認是
-    哪件工作。bot 網址或密鑰沒設回 None（不用）。
+    哪件工作。bot 網址或轉送金鑰（`search_relay_key`）沒設回 None（不用）。
     bot 回 402（今天的次數用完、額度不夠）時那句話是給模型轉告的，放進結果的 error；其他錯誤、映像還沒裝套件
     （`no_sdk`）都回 None，照原本的錯誤處理。`client` 給測試換掉。"""
-    if not (settings.bot_url and settings.shared_secret):
+    if not (settings.bot_url and settings.search_relay_key):
         return None
-    claude = client or _relay_client(settings.bot_url.rstrip("/") + "/websearch", settings.shared_secret)
+    claude = client or _relay_client(settings.bot_url.rstrip("/") + "/websearch", settings.search_relay_key)
     if ticket:
         headers = {WEB_TICKET_HEADER: ticket}
     elif search_args is not None:

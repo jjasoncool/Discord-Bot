@@ -13,8 +13,8 @@ endpoint：
 - POST /{sponsor|nightly}/v1/messages — Hermes 打 Claude 的轉送（`services.llm_proxy.ClaudeRelay`），只認 HERMES_RELAY_KEY；
   沒設就不掛。
 - POST /websearch/v1/messages — search-mcp 在 SearXNG 壞掉時打 Claude 網搜的轉送（`services.llm_proxy.WebSearchRelay`）；
-  只認通知的共用密鑰（放在 anthropic 套件帶金鑰的標頭：`Authorization: Bearer` 或 `x-api-key`），沒設密鑰就不掛
-  （會花錢）。開關、每天次數、算誰的都在那裡。
+  只認 search-mcp 專用的 NOTIFY_SEARCH_RELAY_KEY（放在 anthropic 套件帶金鑰的標頭：`Authorization: Bearer` 或
+  `x-api-key`），沒設就不掛（會花錢）；通知的共用密鑰在這裡無效。開關、每天次數、算誰的都在那裡。
 """
 import asyncio
 import hmac
@@ -109,10 +109,11 @@ class NotifyServer:
         self.claude_relay_enabled = bool(self.hermes_settings.relay_key)
         if self.claude_relay_enabled:
             ClaudeRelay(self.hermes_settings, owner_id=bot_owner_id).add_routes(self._app)
-        # search-mcp 在 SearXNG 壞掉時經這裡打 Claude 網搜：會花錢，沒設密鑰就不開
-        self.web_search_relay_enabled = bool(self.settings.shared_secret)
+        # search-mcp 在 SearXNG 壞掉時經這裡打 Claude 網搜：會花錢，用 search-mcp 自己那把，沒設就不開；
+        # 不收 scraper 的共用密鑰，scraper 被拿走那把也花不到錢
+        self.web_search_relay_enabled = bool(self.settings.search_relay_key)
         if self.web_search_relay_enabled:
-            WebSearchRelay(self.hermes_settings, self.settings.shared_secret).add_routes(self._app)
+            WebSearchRelay(self.hermes_settings, self.settings.search_relay_key).add_routes(self._app)
 
     async def start(self, port: int = NOTIFY_SERVER_PORT) -> None:
         """啟動 HTTP 伺服器。"""
@@ -122,8 +123,9 @@ class NotifyServer:
         await self._runner.setup()
         site = web.TCPSite(self._runner, "0.0.0.0", port)
         await site.start()
-        logger.info("Notify server 已啟動: port=%s, 支援來源=%s, 模型端點=%s",
-                    port, list(self._handlers.keys()), "開" if self.model_endpoint_enabled else "關（沒設 HERMES_API_KEY）")
+        logger.info("Notify server 已啟動: port=%s, 支援來源=%s, 模型端點=%s, 網搜轉送=%s",
+                    port, list(self._handlers.keys()), "開" if self.model_endpoint_enabled else "關（沒設 HERMES_API_KEY）",
+                    "開" if self.web_search_relay_enabled else "關（沒設 NOTIFY_SEARCH_RELAY_KEY）")
         self._warn_if_unprotected()
 
     def _warn_if_unprotected(self) -> None:

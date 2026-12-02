@@ -9,7 +9,8 @@
   - 等閘門超過上限回 503＋Retry-After；正在產圖直接 503；後端非 2xx 的狀態碼與本文原樣交回；
     後端連不上或逾時回 503；串流途中出錯在串流裡回報、閘門照放
   - 通知伺服器掛路由時放大本文上限、開 handler_cancellation（對方斷線就取消、放鎖）
-  - Claude 網搜轉送（`/websearch`）：只認通知共用密鑰（x-api-key 或 Authorization: Bearer，新版套件送後者）；總開關或網搜備援關著 403、只記錄時記查詢字回 403；
+  - Claude 網搜轉送（`/websearch`）：只認 search-mcp 專用的轉送金鑰（`search_relay_key`；x-api-key 或 Authorization: Bearer，
+    新版套件送後者），Hermes 的轉送權杖、放在通知的 X-Notify-Secret 標頭都回 401；總開關或網搜備援關著 403、只記錄時記查詢字回 403；
     只收網搜的樣子（指定模型、一個網搜工具、一句查詢字），送出時照 bot 這份重新組；每天次數用完回 402（訊息給模型轉告）、
     次數白天與夜間工作（夜間工作區裡 Hermes 工作叫的）分開數、上限照今天的額度；讀不到次數不查、用到最後一次通知群主；算誰的：號碼牌優先、其次正好一件在跑的工作（預算用完 402；花費、門檻、
     來源算進那件）、否則夜間；號碼牌不對 403 不扣額度；串流也照樣記帳、讀來源。bot 自己的備援用完號碼牌就收回
@@ -1366,7 +1367,7 @@ from llm.retrievers.web.tools import (  # noqa: E402
     CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
 )
 
-WEB_SECRET = "notify-secret-0123456789"
+WEB_SECRET = "search-relay-key-0123456789"
 WEB_HEADERS = {"x-api-key": WEB_SECRET, "anthropic-version": "2023-06-01"}
 WEB_PRICES = {**PRICES, CLAUDE_WEB_MODEL: PRICES[CLAUDE_MODEL]}
 WEB_MESSAGE = {
@@ -1383,8 +1384,8 @@ WEB_MESSAGE = {
 
 
 class WebSearchRelayTests(RelayTestBase):
-    """search-mcp 打 Claude 網搜的轉送：只認共用密鑰、看開關與每天次數、只收網搜的樣子而且照 bot 這份重新組、
-    算誰的照號碼牌或正在跑的那件工作。"""
+    """search-mcp 打 Claude 網搜的轉送：只認 search-mcp 專用的金鑰、看開關與每天次數、只收網搜的樣子而且照 bot 這份
+    重新組、算誰的照號碼牌或正在跑的那件工作。"""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -1428,7 +1429,7 @@ class WebSearchRelayTests(RelayTestBase):
         return await self.web_client.post("/websearch/v1/messages", json=body or self.web_body(),
                                           headers=WEB_HEADERS if headers is None else headers)
 
-    async def test_only_the_shared_secret_gets_in(self):
+    async def test_only_the_search_relay_key_gets_in(self):
         for headers in ({**WEB_HEADERS, "x-api-key": "wrong"}, {**WEB_HEADERS, "x-api-key": RELAY_KEY},
                         {"X-Notify-Secret": WEB_SECRET}, {"Authorization": "Bearer wrong"},
                         {"Authorization": WEB_SECRET}):

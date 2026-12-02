@@ -4,7 +4,8 @@
   - 有設密鑰：沒帶或帶錯的通知回 401、不會排進處理；帶對的照常受理
   - 沒設密鑰：照常受理（升級順序不受限），但啟動時警告一次
   - 健康檢查不需要密鑰
-  - Claude 網搜轉送（search-mcp 在 SearXNG 壞掉時打）：沒設密鑰就不掛（檢查與記帳的細節在 test_llm_proxy）
+  - Claude 網搜轉送（search-mcp 在 SearXNG 壞掉時打）：只認 search-mcp 自己那把（`search_relay_key`），沒設就不掛；
+    只設了通知的共用密鑰也不掛、共用密鑰不會被當成轉送金鑰（檢查與記帳的細節在 test_llm_proxy）
 
 不開 port：直接呼叫處理函式，請求是假物件；背景處理用假的 spawn 接住。
 """
@@ -122,16 +123,31 @@ class EverySenderCarriesTheSecretTests(unittest.TestCase):
 
 
 class WebSearchRelayMountTests(unittest.TestCase):
-    """Claude 網搜轉送（`/websearch/v1/messages`）會花錢：沒設共用密鑰就不掛。檢查與記帳的細節在 test_llm_proxy。"""
+    """Claude 網搜轉送（`/websearch/v1/messages`）會花錢：只認 search-mcp 專用的金鑰，沒設就不掛；scraper 打通知的
+    共用密鑰拿來也花不到錢。檢查與記帳的細節在 test_llm_proxy。"""
 
-    def routes(self, secret):
-        server = notify_server.NotifyServer(SimpleNamespace(), settings=NotifyServerSettings(shared_secret=secret))
-        return {getattr(r.resource, "canonical", "") for r in server._app.router.routes()}
+    def server(self, *, secret="", relay_key=""):
+        settings = NotifyServerSettings(shared_secret=secret, search_relay_key=relay_key)
+        return notify_server.NotifyServer(SimpleNamespace(), settings=settings)
 
-    def test_the_paid_route_needs_a_secret(self):
-        self.assertNotIn("/websearch/v1/messages", self.routes(""))
-        self.assertIn("/websearch/v1/messages", self.routes("s3cret"))
-        self.assertNotIn("/claude/web_search", self.routes("s3cret"), "舊的代查端點拿掉了")
+    def web_route(self, server):
+        """掛著的話回那條路由，沒掛回 None。"""
+        for route in server._app.router.routes():
+            if getattr(route.resource, "canonical", "") == "/websearch/v1/messages":
+                return route
+        return None
+
+    def test_only_the_search_relay_key_mounts_the_paid_route(self):
+        self.assertIsNone(self.web_route(self.server()))
+        self.assertIsNone(self.web_route(self.server(secret="s3cret")), "只有通知的共用密鑰不開花錢的轉送")
+        route = self.web_route(self.server(secret="n", relay_key="k"))
+        self.assertIsNotNone(route)
+        self.assertEqual("k", route.handler.__self__.secret, "轉送只認自己那把，不是通知的共用密鑰")
+        self.assertIsNotNone(self.web_route(self.server(relay_key="k")), "沒設通知密鑰也照掛")
+
+    def test_the_old_lookup_route_is_gone(self):
+        routes = {getattr(r.resource, "canonical", "") for r in self.server(relay_key="k")._app.router.routes()}
+        self.assertNotIn("/claude/web_search", routes, "舊的代查端點拿掉了")
 
 
 if __name__ == "__main__":

@@ -61,8 +61,8 @@ services:
       start_period: 5m
       start_interval: 10s
     expose:
-      # notify server：/notify/* 給 scraper（驗 X-Notify-Secret）、/websearch/* 給 search-mcp 打 Claude 網搜（驗同一把
-      # NOTIFY_SHARED_SECRET，放在 anthropic 套件送的金鑰標頭）；/v1/* 給 hermes 用本地模型（驗 HERMES_API_KEY）；
+      # notify server：/notify/* 給 scraper（驗 X-Notify-Secret）、/websearch/* 給 search-mcp 打 Claude 網搜（驗
+      # NOTIFY_SEARCH_RELAY_KEY，放在 anthropic 套件送的金鑰標頭）；/v1/* 給 hermes 用本地模型（驗 HERMES_API_KEY）；
       # /sponsor/*、/nightly/* 給 hermes 打 Claude（驗 HERMES_RELAY_KEY）
       - "5000"
       # Hermes 的對話工作叫 bot 的工具（MCP：聊天搜尋、讀圖；驗 HERMES_TOOLS_KEY，沒設就不開）。只是標示：同一個 docker
@@ -135,9 +135,10 @@ services:
       - PGVECTOR_DB=${PGVECTOR_DB:-discord_data}
       - PGVECTOR_USER=${PGVECTOR_USER:?PGVECTOR_USER_required}
       - PGVECTOR_PASSWORD=${PGVECTOR_PASSWORD:?PGVECTOR_PASSWORD_required}
-      # SearXNG 壞掉時經 bot 的 /websearch 打 Claude 網搜：bot 的網址與共用密鑰（和 bot 同一個值）；密鑰沒設就不用這個備援
+      # SearXNG 壞掉時經 bot 的 /websearch 打 Claude 網搜：bot 的網址與 search-mcp 專用的金鑰（和 bot 同一個值）；
+      # 金鑰沒設就不用這個備援
       - NOTIFY_BOT_URL=http://discord-bot:5000
-      - NOTIFY_SHARED_SECRET=${NOTIFY_SHARED_SECRET:-}
+      - NOTIFY_SEARCH_RELAY_KEY=${NOTIFY_SEARCH_RELAY_KEY:-}
     networks:
       - discord-net
       - hermes-net

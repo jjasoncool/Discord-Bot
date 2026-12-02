@@ -13,7 +13,8 @@
     推文）也只花線性的時間（公告轉文字走同一套）
   - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
     bot 還沒匯出名字片段時也當成有問題；說明裡要求 query 只放 2～3 個詞（Hermes 讀不到 /askai 的規則檔）
-  - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（密鑰是通知的共用密鑰、網址沒設就不用）；bot 回 402 的那句
+  - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（金鑰是 search-mcp 專用的 `search_relay_key`，只有通知的共用
+    密鑰不算；金鑰或網址沒設就不用）；bot 回 402 的那句
     交給模型、其他錯誤照 SearXNG 原本的錯誤；bot 帶號碼牌來（MCP `_meta`）時不查 SearXNG、號碼牌放進轉送的標頭、
     結果原樣交回 bot
   - `sources` 能選的值由來源登記表產生，跟 `services.search.SOURCES` 永遠一致
@@ -483,15 +484,20 @@ class RelayWebFallbackTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from sys_settings.notify_settings import NotifyServerSettings
 
-        self.settings = NotifyServerSettings(shared_secret="s3cret", bot_url="http://bot:5000/")
+        self.settings = NotifyServerSettings(shared_secret="n0tify", search_relay_key="s3cret", bot_url="http://bot:5000/")
         self.claude = FakeClaude()
 
-    async def test_without_the_bot_url_or_secret_there_is_no_fallback(self):
+    async def test_without_the_bot_url_or_key_there_is_no_fallback(self):
         from sys_settings.notify_settings import NotifyServerSettings
-        self.assertIsNone(mcp_server.relay_web_fallback(NotifyServerSettings(shared_secret="s3cret", bot_url="")))
-        self.assertIsNone(mcp_server.relay_web_fallback(NotifyServerSettings(shared_secret="", bot_url="http://bot:5000")))
+        self.assertIsNone(mcp_server.relay_web_fallback(NotifyServerSettings(search_relay_key="s3cret", bot_url="")))
+        self.assertIsNone(mcp_server.relay_web_fallback(NotifyServerSettings(search_relay_key="", bot_url="http://bot:5000")))
 
-    async def test_the_client_points_at_the_bot_relay_with_the_shared_secret(self):
+    async def test_the_notify_secret_alone_is_not_the_relay_key(self):
+        from sys_settings.notify_settings import NotifyServerSettings
+        only_notify = NotifyServerSettings(shared_secret="n0tify", search_relay_key="", bot_url="http://bot:5000")
+        self.assertIsNone(mcp_server.relay_web_fallback(only_notify), "只有 scraper 那把時不用備援")
+
+    async def test_the_client_points_at_the_bot_relay_with_the_relay_key(self):
         mcp_server._relay_client.cache_clear()
         self.addCleanup(mcp_server._relay_client.cache_clear)
         with mock.patch.object(mcp_server, "_relay_client", wraps=mcp_server._relay_client) as made:
