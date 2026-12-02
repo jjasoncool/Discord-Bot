@@ -17,6 +17,9 @@ SQLAlchemy>=2.0.0
 # PostgreSQL 的同步與非同步驅動程式
 psycopg2-binary
 asyncpg
+# services/state_db、market_db、community/community_lookup_service：SQLite 的非同步連線（已送紀錄、市集資料庫、唯讀讀爬蟲資料庫）。
+# 原本是 llama-index-core 帶進來的，直接用到所以明列
+aiosqlite
 # 讓 SQLAlchemy 支援 PostgreSQL 的向量擴充
 pgvector
 
