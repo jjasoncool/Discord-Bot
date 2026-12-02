@@ -34,7 +34,7 @@
     "sponsor": {"categories": ["local", "network"], "except": []}
   },
 
-  "_research": "交辦研究（Hermes 預設 profile）：那份設定沒接 bot 的工具端點，聊天紀錄搜尋與讀圖暫不給。研究與夜間的工具藏在 Hermes 的工具搜尋後面，轉送端點照這裡會擋下的目前只記 log、不擋",
+  "_research": "交辦研究（Hermes 預設 profile）：那份設定沒接 bot 的工具端點，聊天紀錄搜尋與讀圖暫不給。轉送端點照這裡擋：沒給的工具轉送前拿掉；Hermes 預設 profile 還開著工具搜尋時工具藏在它後面、擋不在前面，先只記 log、不擋",
   "research": {
     "sponsor": {"categories": ["local", "network"], "except": ["chat_search", "read_images"]}
   },

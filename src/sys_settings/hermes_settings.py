@@ -94,6 +94,9 @@ class HermesSettings(BaseSettings):
     #: Hermes 設定裡 search-mcp 的條目名稱：它的網路搜尋 SearXNG 壞掉時會打 bot 的網搜轉送，轉送端點照 Claude 回應裡
     #: 記下的 `mcp__<這個>__internet_search` 認是哪件工作叫的、記在那件的帳上
     search_mcp_server: str = "intel"
+    #: Hermes 預設 profile（交辦研究、夜間）可以帶的內建工具：技能三個、待辦一個（api_server 的工具組只給 skills、todo）。
+    #: 其他內建工具（記憶、搜 session、終端機…）出現在請求裡＝設定被改壞了，轉送端點整件拒絕：它們會把一位乾爹的資料帶給別人
+    default_builtin_tools: tuple[str, ...] = ("skills_list", "skill_view", "skill_manage", "todo_list")
 
     #: bot 給 Hermes 叫的工具端點（MCP：聊天搜尋、讀圖，`services.hermes_tools`）的金鑰（`HERMES_TOOLS_KEY`）：Hermes
     #: 對話 profile 的設定在這兩個條目的 headers 帶 `Authorization: Bearer <同一個值>`。空字串＝不開端點

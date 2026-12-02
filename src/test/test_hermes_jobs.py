@@ -6,6 +6,8 @@
   - 開 run：帶 Bearer 金鑰、session_id、model、照工作區的 provider、input、instructions，不帶 `Idempotency-Key`（帶了
     Hermes 會把報告留 24 小時）；429／503 照 Retry-After 再試，送出後斷線不重送，`admission_queued` 與其他錯誤＝沒開成；沒設金鑰不開、不登記；開成時叫 on_started(run id)；
     同一個工作編號還在跑就不開
+  - 登記到轉送端點的工具：對話工作帶 bot 的工具組、放行名單，照授權表擋（`enforce`）；交辦研究、夜間（預設 profile）
+    帶放行名單，也照授權表擋（`enforce_default`）
   - 等結束：輪詢到 completed／failed／cancelled；時間或花費到八成先 steer 一次請它收尾（running 才送）；超過時間叫停、
     等它停下回 timeout（被叫停的 run 沒有報告）；問不到狀態太多次回 lost 並叫停；Hermes 重開後回 unknown 就送
     resolve-unknown、回 lost、不叫停；開 run 後把會被叫停的時刻記在轉送端點的那件（工具端點不跑過它）
@@ -533,8 +535,9 @@ class HermesProfileTests(HermesTestBase):
                          "對話 profile 的照授權表擋")
         self.assertEqual([{"tool": "chat_search"}], result.tool_calls)
 
-    async def test_default_profile_jobs_register_their_tools_to_be_noted_not_blocked(self):
-        """交辦研究、夜間走預設 profile：放行名單照樣登記，但轉送端點只記、不擋（MCP 工具藏在 Hermes 的工具搜尋後面）。"""
+    async def test_default_profile_jobs_register_their_tools_to_be_enforced(self):
+        """交辦研究、夜間走預設 profile：放行名單照樣登記，轉送端點照預設 profile 的規則擋（MCP 工具照授權表拿掉、
+        內建工具只放行技能與待辦）。"""
         seen = {}
 
         def during():
@@ -545,7 +548,7 @@ class HermesProfileTests(HermesTestBase):
         self.hermes.statuses = ["running", "completed"]
         self.hermes.on_poll = during
         await self.runner.run(self.spec(allowed_tools=frozenset({"mcp__intel__search"})))
-        self.assertEqual(dict(allowed=frozenset({"mcp__intel__search"}), check="record"), seen)
+        self.assertEqual(dict(allowed=frozenset({"mcp__intel__search"}), check="enforce_default"), seen)
 
     async def test_the_relay_job_knows_when_the_job_will_be_stopped(self):
         """工具端點不跑過叫停的時刻：開 run 後在轉送端點的那件記下（照轉送端點的鐘）。"""

@@ -23,6 +23,10 @@
     對話工作帶的附圖（Hermes 直接放進主請求）原樣送上游、工具照樣把關。
     對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
     還少著不再記，帶回來就解除；交辦研究不看；不帶工具的請求只在對話裡還沒叫過工具時算（輪數用完要它總結的那次不看）
+    交辦研究、夜間（Hermes 預設 profile）：授權表沒給的 MCP 工具與 Hermes 自動加的通用工具拿掉、照送；技能與待辦以外的
+    內建工具整件拒絕、通知群主、不扣額度、不送出；請求裡有工具搜尋的橋接工具時那件改成只記不擋、全部照送，同一個
+    轉送端點只通知群主一次；下一件沒帶橋接工具的解除那把（之後又帶就再通知一次），下一件沒帶不該有的內建工具的解除
+    內建工具那把
   - 狀態面板的重測（`ClaudeRelay.probe_keys`）：兩把工作區金鑰各列一次 Anthropic 的模型（跟轉送同一個上游、同樣挑金鑰），
     沒設的標「沒設」不算失敗；被拒、連不上算失敗；不通知群主、不記進 Claude 狀態
 
@@ -961,24 +965,30 @@ class RelayChatToolGapTests(RelayTestBase):
                                          {"type": "text", "text": "輪數用完了，請總結"}]}])
         await self.post(summary)
         self.assertEqual({}, self.missing())
-        self.job.tool_check = "record"
-        await self.post(self.body(tools=self.tools("mcp__intel__search")))
-        self.assertEqual({}, self.missing())
+        for check in ("record", "enforce_default"):
+            self.job.tool_check = check
+            await self.post(self.body(tools=self.tools("mcp__intel__search")))
+            self.assertEqual({}, self.missing(), check)
         self.job.tool_check = "enforce"
         self.job.allowed_tools = None
         await self.post(self.body(tools=self.tools("mcp__intel__search")))
         self.assertEqual({}, self.missing(), "沒登記放行名單的不檢查")
 
 
-class RelayRecordToolTests(RelayTestBase):
-    """交辦研究、夜間（Hermes 預設 profile）：照授權表只看 `mcp__` 開頭的，會擋下的記一行 log、不擋；夜間現在實際帶的
-    工具（Hermes 的技能、待辦、工具搜尋三件，search-mcp 四個工具與通用工具）全部照送、不記。"""
+class DefaultProfileToolBase(RelayTestBase):
+    """交辦研究、夜間（Hermes 預設 profile）的工具把關：子類別給 `CHECK`。"""
 
-    #: 預設 profile 在 Hermes 註冊的（agent.log 的 registered tools，加上 api_server 給的技能、待辦與工具搜尋的三件）
-    NIGHTLY_TOOLS = ("skills_list", "skill_view", "skill_manage", "todo_list", "tool_search", "tool_describe", "tool_call",
-                     "mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search", "mcp__intel__read_webpage",
-                     "mcp__intel__list_resources", "mcp__intel__read_resource", "mcp__intel__list_prompts",
-                     "mcp__intel__get_prompt")
+    CHECK = ""
+    #: 預設 profile 允許的 Hermes 內建工具（api_server 的工具組只給技能、待辦）
+    BUILTINS = ("skills_list", "skill_view", "skill_manage", "todo_list")
+    #: 授權表給夜間（與交辦研究）的 search-mcp 工具
+    INTEL = ("mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search", "mcp__intel__read_webpage")
+    #: Hermes 替 search-mcp 的條目自動加的通用工具
+    UTILITIES = ("mcp__intel__list_resources", "mcp__intel__read_resource", "mcp__intel__list_prompts",
+                 "mcp__intel__get_prompt")
+    #: 預設 profile 在 Hermes 註冊的（agent.log 的 registered tools，加上 api_server 給的技能、待辦與工具搜尋的三件）：
+    #: 工具搜尋還開著時夜間實際送來的樣子
+    NIGHTLY_TOOLS = (*BUILTINS, "tool_search", "tool_describe", "tool_call", *INTEL, *UTILITIES)
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -986,9 +996,10 @@ class RelayRecordToolTests(RelayTestBase):
 
         # 工作本身是交辦研究（測試的轉送只開了乾爹工作區的金鑰）；放行名單用夜間那列，研究那列一樣
         self.job.tools, self.job.tool_names = None, frozenset()
-        self.job.tool_check = "record"
+        self.job.tool_check = self.CHECK
         self.job.allowed_tools = tool_access.wire_names(tool_access.allowed_tools("nightly", "system"))
         self.assertEqual(self.job.allowed_tools, tool_access.wire_names(tool_access.allowed_tools("research", "sponsor")))
+        self.assertEqual(frozenset(self.INTEL), self.job.allowed_tools)
 
     stream = RelayToolTicketTests.stream
     run_stream = RelayToolTicketTests.run_stream
@@ -999,6 +1010,120 @@ class RelayRecordToolTests(RelayTestBase):
     def wrapped(self, *names):
         return _tool_use_events("tool_call", [json.dumps({"calls": [{"name": name, "arguments": {"query": "x"}}
                                                                     for name in names]})])
+
+    async def send(self, *names, headers=None, **extra):
+        response = await self.post(self.body(tools=self.tools(*names), **extra), headers=headers)
+        if response.status == 200:
+            await self.settled()
+            self.ledger.done.clear()
+        return response
+
+
+class RelayDefaultProfileToolTests(DefaultProfileToolBase):
+    """預設 profile 關掉工具搜尋之後：MCP 工具照授權表拿掉、內建工具只放行技能與待辦；工具搜尋還開著（請求裡有橋接
+    工具）時那件改成只記不擋、照舊跑完，群主只通知一次。"""
+
+    CHECK = "enforce_default"
+
+    async def test_after_tool_search_is_off_only_granted_tools_go_upstream(self):
+        """關掉工具搜尋後的樣子：Hermes 自動加的通用工具、授權表沒給的（bot 的聊天搜尋、search-mcp 之後加的新工具）
+        轉送前拿掉，技能、待辦與授權表給的照送、照順序。"""
+        names = (*self.BUILTINS, *self.INTEL, *self.UTILITIES, "mcp__intel__claude_x", "mcp__bot_chat__chat_search")
+        with self.assertNoLogs(llm_proxy.logger, "WARNING"):
+            response = await self.send(*names, tool_choice={"type": "auto"})
+        self.assertEqual(200, response.status)
+        sent = self.upstream.requests[0][1]
+        self.assertEqual([*self.BUILTINS, *self.INTEL], [tool["name"] for tool in sent["tools"]])
+        self.assertEqual({"type": "auto"}, sent["tool_choice"], "還有工具：工具選擇照留")
+        self.assertEqual(([], None, "enforce_default"), (self.alerts, self.job.failure, self.job.tool_check))
+
+    async def test_when_every_tool_is_ungranted_tool_choice_goes_too(self):
+        self.job.allowed_tools = frozenset()
+        response = await self.send("mcp__intel__search", "mcp__intel__x", tool_choice={"type": "auto"})
+        self.assertEqual(200, response.status)
+        sent = self.upstream.requests[0][1]
+        self.assertNotIn("tools", sent)
+        self.assertNotIn("tool_choice", sent, "只有工具選擇、沒有工具 Anthropic 會回 400")
+
+    async def test_a_builtin_other_than_skills_and_todo_refuses_the_request(self):
+        for name in ("memory", "session_search", "terminal"):
+            with self.subTest(name=name):
+                self.alerts.clear()
+                self.upstream.requests.clear()
+                self.ledger.reserved.clear()
+                self.job.failure = None
+                with self.assertLogs(llm_proxy.logger, "WARNING"):
+                    response = await self.send(*self.BUILTINS, name, *self.INTEL)
+                self.assertEqual(403, response.status)
+                self.assertEqual(("claude_unavailable", "default_tools"), self.job.failure)
+                self.assertEqual([("claude_relay", "default_tools")], [alert[:2] for alert in self.alerts])
+                self.assertIn(name, self.alerts[0][2], "群主看得到是哪個工具")
+                self.assertEqual(([], []), (self.upstream.requests, self.ledger.reserved), "不送出、不扣額度")
+
+    async def test_tool_search_still_on_falls_back_to_noting_and_alerts_once(self):
+        """預設 profile 還開著 Hermes 的工具搜尋（請求帶 tool_search 等橋接工具）時：整件照送、這件改成只記；授權表沒給的
+        照舊記一行 log；同一個轉送端點再來一件也帶橋接工具，不再通知群主。"""
+        with self.assertLogs(llm_proxy.logger, "WARNING") as logs:
+            response = await self.send(*self.NIGHTLY_TOOLS, "mcp__bot_chat__chat_search", "memory")
+            self.assertEqual(200, response.status, "照舊跑完，不整件拒絕")
+            await self.run_stream(self.stream(self.wrapped("mcp__bot_images__read_images", "mcp__intel__search")))
+        self.assertEqual([*self.NIGHTLY_TOOLS, "mcp__bot_chat__chat_search", "memory"],
+                         [tool["name"] for tool in self.upstream.requests[0][1]["tools"]], "一個都沒拿掉")
+        self.assertEqual("record", self.job.tool_check, "這件之後都只記")
+        self.assertEqual([("claude_relay", "default_tool_search")], [alert[:2] for alert in self.alerts])
+        noted = [line for line in logs.output if "照授權表會擋下" in line]
+        self.assertEqual(2, len(noted), noted)
+        self.assertTrue(any("mcp__bot_chat__chat_search" in line for line in noted), "改成只記的那一則也記")
+        self.assertTrue(any("mcp__bot_images__read_images" in line for line in noted), "回應裡叫的照舊記")
+        self.assertIsNone(self.job.failure)
+
+        other = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "research", user_id="7", ref="job_0002"),
+                                   CLAUDE_MODEL, 2.0, 16000, allowed_tools=self.job.allowed_tools,
+                                   tool_check="enforce_default")
+        self.jobs.register("job_0002", other)
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.send(*self.NIGHTLY_TOOLS, headers={**RELAY_HEADERS, "X-Bot-Job": "job_0002"})
+        self.assertEqual(200, response.status)
+        self.assertEqual("record", other.tool_check)
+        self.assertEqual(1, len(self.alerts), "一個行程只通知一次")
+
+    def another_job(self, job_id: str) -> dict:
+        job = llm_proxy.RelayJob(claude_usage.Charge(claude_usage.SPONSOR, "research", user_id="7", ref=job_id),
+                                 CLAUDE_MODEL, 2.0, 16000, allowed_tools=self.job.allowed_tools,
+                                 tool_check="enforce_default")
+        self.jobs.register(job_id, job)
+        return {**RELAY_HEADERS, "X-Bot-Job": job_id}
+
+    async def test_the_alerts_clear_on_the_next_clean_request(self):
+        """群主照警報改好設定後不必等 bot 重啟：下一件沒帶橋接工具的解除工具搜尋那把（再打開會再通知一次），下一件沒帶
+        不該有的內建工具的解除內建工具那把。"""
+        resolved = []
+        self.enterContext(mock.patch.object(llm_proxy.owner_alerts, "resolve",
+                                            lambda kind, key: resolved.append((kind, key))))
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.send(*self.NIGHTLY_TOOLS)
+        self.assertNotIn(("claude_relay", "default_tool_search"), resolved)
+        await self.send(*self.BUILTINS, *self.INTEL, headers=self.another_job("job_0003"))
+        self.assertIn(("claude_relay", "default_tool_search"), resolved, "關掉工具搜尋之後解除")
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await self.send(*self.NIGHTLY_TOOLS, headers=self.another_job("job_0004"))
+        self.assertEqual([("claude_relay", "default_tool_search")] * 2, [alert[:2] for alert in self.alerts],
+                         "解除之後又打開：再通知一次")
+
+        resolved.clear()
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.send(*self.BUILTINS, "memory", headers=self.another_job("job_0005"))
+        self.assertEqual(403, response.status)
+        self.assertNotIn(("claude_relay", "default_tools"), resolved)
+        await self.send(*self.BUILTINS, *self.INTEL, headers=self.another_job("job_0006"))
+        self.assertIn(("claude_relay", "default_tools"), resolved, "沒帶不該有的內建工具：解除")
+
+
+class RelayRecordToolTests(DefaultProfileToolBase):
+    """只記不擋的那件（預設 profile 還開著工具搜尋）：照授權表只看 `mcp__` 開頭的，會擋下的記一行 log、不擋；夜間現在
+    實際帶的工具（Hermes 的技能、待辦、工具搜尋三件，search-mcp 四個工具與通用工具）全部照送、不記。"""
+
+    CHECK = "record"
 
     async def test_everything_the_nightly_job_sends_today_goes_through_without_a_note(self):
         with self.assertNoLogs(llm_proxy.logger, "WARNING"):
@@ -1031,7 +1156,7 @@ class RelayRecordToolTests(RelayTestBase):
         self.assertEqual(3, len(noted), noted)
         for name in ("mcp__bot_chat__chat_search", "mcp__bot_images__read_images", "mcp__other__thing"):
             self.assertTrue(any(name in line for line in noted), name)
-        self.assertFalse(any("memory" in line for line in noted), "Hermes 內建的工具由 Hermes 設定管，不看")
+        self.assertFalse(any("memory" in line for line in noted), "只記不擋時內建的工具不看")
         self.assertEqual(["mcp__intel__search", "mcp__bot_chat__chat_search", "memory"],
                          [t["name"] for t in self.upstream.requests[0][1]["tools"]], "只記、不擋")
         self.assertEqual(([], None, []), (self.alerts, self.job.failure, self.job.lookups),

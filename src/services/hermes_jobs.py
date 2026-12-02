@@ -11,8 +11,8 @@
   profile=, model_options=, poll_seconds=)`：一件工作；`charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一
   （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user，不是就丟 ValueError、什麼都不送）；
   `wrap_up_at=None` 不請它收尾；`model_options` 原樣交給這次 run；`tools`、`tool_names`、`allowed_tools`、`log_queries`
-  （對話工作的 bot 工具；放行的工具是授權表給這件的，三種工作都帶）原樣登記到轉送端點：走對話 profile 的照授權表擋，
-  走預設 profile 的（交辦研究、夜間）只記照授權表會擋下的（`RelayJob.tool_check`）。
+  （對話工作的 bot 工具；放行的工具是授權表給這件的，三種工作都帶）原樣登記到轉送端點，兩個 profile 都照授權表擋；
+  走預設 profile 的（交辦研究、夜間）在它還開著 Hermes 的工具搜尋時只記、不擋（`RelayJob.tool_check`）。
 - `JobResult`：做完的樣子（`answered`：`output` 能不能當回答，規則在 `answered(status, output, failure, refusal)`，
   交給 Hermes 的對話換回答也用它）。`status` 是 Hermes 的 `completed`／`failed`／`cancelled`，或 bot 自己判的 `timeout`
   （超過時間叫停）、`lost`（問不到狀態、Hermes 重開後回 unknown）、`start_failed`（沒開成）。只有 `completed` 的
@@ -398,8 +398,9 @@ class HermesJobs:
                              max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens,
                              tools=spec.tools, tool_names=frozenset(spec.tool_names), allowed_tools=spec.allowed_tools,
                              log_queries=spec.log_queries,
-                             # 預設 profile 把 MCP 工具藏在 Hermes 的工具搜尋後面，轉送端點擋不在叫之前：先只記
-                             tool_check="enforce" if spec.profile is not None else "record")
+                             # 預設 profile（交辦研究、夜間）：MCP 工具照授權表在轉送前拿掉、內建工具只放行技能與待辦；
+                             # 它還開著 Hermes 的工具搜尋時轉送端點擋不在前面，那件改成只記
+                             tool_check="enforce" if spec.profile is not None else "enforce_default")
         result = JobResult(job_id=spec.job_id, status="start_failed")
         key, key_name = self._key(spec.profile)
         if not key:
