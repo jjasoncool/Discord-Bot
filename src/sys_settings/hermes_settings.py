@@ -2,7 +2,7 @@
 provider 名稱、輪詢與收尾的時間。
 
 架構定位：基礎層（`sys_settings`），只依賴 `sys_settings.paths`（log 資料夾）。上層：`services.llm_proxy`、`services.notify_server`、`services.hermes_jobs`、
-`services.hermes_tools`。下層：無。
+`services.hermes_tools`、`services.claude_documents`（做檔跟轉送端點打同一個上游）。下層：無。
 
 介面：`HermesSettings`。
 
@@ -45,7 +45,7 @@ class HermesSettings(BaseSettings):
     proxy_lease_extra_seconds: float = 30.0
     #: Claude 轉送端點的金鑰（Hermes 放在 x-api-key）；空字串＝不開轉送端點
     relay_key: str = ""
-    #: 轉送給哪裡（Anthropic 官方 API）
+    #: 轉送給哪裡（Anthropic 官方 API；做檔也打這裡）
     relay_upstream: str = "https://api.anthropic.com"
     #: 等上游下一塊資料最多幾秒：Opus 長時間思考時中間沒有輸出，不設總時長上限，只看多久沒動靜
     relay_read_timeout_seconds: float = 300.0

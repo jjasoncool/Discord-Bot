@@ -16,7 +16,7 @@
   立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
   （名稱或 ID，撞名要講）、主控台只講「開始跑了」；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
   照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
-- Claude 用量：這期起訖與結算日、兩個工作區已用與上限、各功能、花最多的乾爹、今天的網搜次數；帳讀不到照實說、
+- Claude 用量：這期起訖與結算日、兩個工作區已用與上限、各功能（有中文名的照中文名，含 Claude 做檔）、花最多的乾爹、今天的網搜次數；帳讀不到照實說、
   畫面照樣出來；設定結算日用表單，只收 1～31，不對就不改；重發乾爹面板發不出去（Discord 出錯、連線斷、逾時）照實講在畫面上，
   不變成「操作失敗」，缺權限才講權限
 - 幽靈點名面板另發到群主私訊（刪舊發新），主控台只在自己畫面上回連結
@@ -535,7 +535,8 @@ class ScreenTests(ConsoleTestBase):
             period_start=datetime(2026, 11, 15, tzinfo=admin_console.APP_TZ),
             period_end=datetime(2026, 12, 15, tzinfo=admin_console.APP_TZ),
             workspace_usd={"sponsor": 3.5, "nightly": 1.25},
-            by_feature=[("sponsor", "sponsor_chat", 2.0), ("sponsor", "askai_premium", 1.5), ("nightly", "nightly", 1.25)],
+            by_feature=[("sponsor", "sponsor_chat", 2.0), ("sponsor", "askai_premium", 1.5), ("nightly", "nightly", 1.25),
+                        ("sponsor", "claude_document", 0.3)],
             top_users=[("111", 2.5)], web_searches_today=admin_console.claude_usage.WebSearches(day=3, night=1),
             budget=admin_console.claude_usage.BudgetToday(
                 total_usd=200, spent_usd=4.75, days_left=13, sponsor_reserve_usd=20, nightly_usd=13.4, person_usd=10,
@@ -548,7 +549,7 @@ class ScreenTests(ConsoleTestBase):
         for expected in ("這期：11/15～12/14", "還能用 13 天", "總額度：已用 $4.75／$200（乾爹 $3.50、夜間 $1.25）",
                          "起點：乾爹 $150、夜間 $50（不是上限", "每人上限 $10.00；替乾爹留著 $20.00",
                          "夜間工作今天還能花 $13.40",
-                         "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25", "<@111> $2.50",
+                         "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25；Claude 做檔 $0.30", "<@111> $2.50",
                          "今天 Claude 網搜：白天 3／30 次、夜間工作 1／120 次（基本 10、40 次"):
             self.assertIn(expected, text)
         self.assertNotIn("放寬了", text, "還沒到最後幾天，每人上限沒放寬")

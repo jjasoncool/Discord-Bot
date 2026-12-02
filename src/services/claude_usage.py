@@ -4,7 +4,7 @@
 架構定位：服務層（`services`）。依賴 `sys_settings.llm_settings`（價格、額度分配 `claude.budget`，每次用到都重讀）、
   `sys_settings.time_settings`、`utils.runtime_file`（結算日）、`utils.pg_store`（帳的連線、建表、例外；表在分區
   `cloud_llm`）、`utils.owner_alerts`；不 import discord，也不 import anthropic：Claude 客戶端把回應的用量整理成
-  `UsagePart` 交進來。上層：叫 Claude 的地方（乾爹串、/askai 高階、轉送給 Hermes 的端點、網搜備援的轉送）、乾爹面板、
+  `UsagePart` 交進來。上層：叫 Claude 的地方（乾爹串、/askai 高階、轉送給 Hermes 的端點、網搜備援的轉送、做檔）、乾爹面板、
   交辦研究與主控台（讀已用多少、還能花多少）、夜間工作（`budget_today`：今天能花多少）。
 
 介面：
@@ -27,8 +27,13 @@
 - `WebSearches(day, night)`：今天的 Claude 網搜次數，白天（夜間工作以外全部）與夜間工作分開數。
 - `ClaudeLedger`：
   - `reserve(charge, estimate)` → `Reservation`：預扣；哪個上限不夠就丟 `QuotaExceeded`（哪一個、上限、已用多少）。
+  - `reserve_up_to(charge, wanted, minimum, keep=)` → `Reservation`：預扣 `wanted`，但不超過這筆查的幾個上限還剩的、再
+    扣掉 `keep`（做檔照格式的上限合計預扣，乾爹剩得不多時照剩的做；`keep` 留給同一輪接著要送的請求）；扣掉 `keep` 後
+    剩不到 `minimum` 丟 `QuotaExceeded`（最緊的那個範圍，`estimate` 是 `minimum + keep`）。
   - `settle(reservation, parts)` → `Settled`：照實際用量結算；回這筆花了多少、這次新跨過的提醒門檻（每期每個對象只回一次）。
   - `release(reservation)`：沒送出去（送出前就失敗）撤銷預扣。
+  - `settle_reserved(reservation_id)` → （`Settled`, 這次結的）或 None：bot 重啟後收做到一半的單：那一筆還是預扣中就照
+    預扣額結算（回 True 與新跨過的門檻）；已經結算過回那筆的花費與 False；找不到或已撤銷回 None。
   - `spent(workspace, user_id=)`：本期那個工作區（或那位乾爹）已用多少（含還沒結算的預扣）；`period()`：本期起訖。
   - `budget_today(now=None)` → `BudgetToday`：照帳算今天的額度（規則見下）；`budget_config()`：照的是哪一份額度分配
     （設定檔現在的值）。
@@ -39,9 +44,9 @@
     各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串花費、研究結算用）。
   - `last_used`：最近一次結算或總覽算到的各對象（`pool`＝這期總額、`user:<id>`）→（已用, 上限）；`last_budget`：最近一次
     算到的 `BudgetToday`。狀態面板讀這兩個，不必查資料庫。
-  - `areserve`、`asettle`、`arelease`、`aspent`、`abudget_today`、`aweb_searches_today`、`asummary`、`aspent_by_refs`、
-    `ausage_by_refs`：同上，丟到這裡自己的單一執行緒跑。`asettle` 另外把這期總額新跨過的門檻通知群主（狀態面板
-    「Claude 預算」那一項）；個人的門檻交回呼叫端轉告那位乾爹。
+  - `areserve`、`areserve_up_to`、`asettle`、`asettle_reserved`、`arelease`、`aspent`、`abudget_today`、
+    `aweb_searches_today`、`asummary`、`aspent_by_refs`、`ausage_by_refs`：同上，丟到這裡自己的單一執行緒跑。`asettle`、
+    `asettle_reserved` 另外把這期總額新跨過的門檻通知群主（狀態面板「Claude 預算」那一項）；個人的門檻交回呼叫端轉告那位乾爹。
 - `QuotaExceeded.describe()`：哪個額度不夠、還剩多少的一句話（轉告 Hermes、寫 log 用）。
 - `personal_notices(notices, user_id)`、`notice_line(notice)`：挑出某位乾爹自己的門檻、給他看的一句話。
 - `get_ledger()`：bot 共用的那一本帳。
@@ -103,6 +108,7 @@ import calendar
 import functools
 import json
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
@@ -225,6 +231,12 @@ _SQL_SETTLE = (f"UPDATE {_USAGE} SET status = '{SETTLED}', model = %s, input_tok
                f" cost_usd = %s, parts = %s::jsonb, settled_at = now() WHERE id = %s AND status = '{RESERVED}' RETURNING id")
 _SQL_RELEASE = (f"UPDATE {_USAGE} SET status = '{RELEASED}', cost_usd = 0, settled_at = now()"
                 f" WHERE id = %s AND status = '{RESERVED}' RETURNING id")
+#: 重啟後照預扣額結算要的那一列（鎖住：同時有兩個行程收同一張單時只有一個結得到）
+_SQL_ROW_FOR_UPDATE = (f"SELECT status, cost_usd, created_at, workspace, feature, user_id, ref FROM {_USAGE}"
+                       " WHERE id = %s FOR UPDATE")
+#: 照預扣額結算：花費維持預扣時的數字，用量寫成「中斷」（沒有實際的 token 數）
+_SQL_SETTLE_RESERVED = (f"UPDATE {_USAGE} SET status = '{SETTLED}', parts = %s::jsonb, settled_at = now()"
+                        f" WHERE id = %s AND status = '{RESERVED}' RETURNING cost_usd")
 _SQL_NOTICE = (f"INSERT INTO {_NOTICES} (period_start, scope, level) VALUES (%s, %s, %s)"
                " ON CONFLICT DO NOTHING RETURNING level")
 #: 今天的 Claude 網搜次數，白天（夜間工作以外）與夜間工作分開：結算過的照實際；網搜備援還在預扣中（送出了、還沒
@@ -655,6 +667,27 @@ class ClaudeLedger(PgStore):
         self.last_used["pool"] = (books.total, budget.total_usd)
         return today, nightly_allowance
 
+    def _room(self, cur, charge: Charge, now: datetime, start: datetime, end: datetime,
+              budget: ClaudeBudget) -> list[tuple[str, float, float]]:
+        """這筆預扣要查的上限，照查的順序：（範圍, 上限, 已用）。乾爹（有給人）先查個人的；每一筆都查這期總額；
+        夜間工作再查今天夜間能花的。"""
+        books = self._books(cur, now, start, end, budget.reserve_window_days)
+        today, nightly_allowance = _plan(books, budget, now)
+        limits = []
+        if charge.workspace == SPONSOR and charge.user_id:
+            used = self._sum(cur, SPONSOR, start, end, charge.user_id)
+            # 放寬期間的上限每天重算：跟乾爹說的是「今天的」用完了、明天再試，不是等下次結算日
+            limits.append(("user_today" if today.relaxed else "user", today.person_usd, used))
+        limits.append(("pool", budget.total_usd, books.total))
+        if is_nightly_job(charge):
+            limits.append(("nightly", nightly_allowance, books.nightly_jobs_today))
+        return limits
+
+    def _insert_reservation(self, cur, charge: Charge, amount: float, start: datetime, end: datetime) -> Reservation:
+        cur.execute(_SQL_RESERVE, (charge.workspace, charge.feature, _db_user(charge.user_id), charge.ref, amount, amount))
+        row_id = cur.fetchone()[0]
+        return Reservation(id=int(row_id), charge=charge, estimate_usd=amount, period_start=start, period_end=end)
+
     @_db_errors
     def reserve(self, charge: Charge, estimate: float) -> Reservation:
         self._ensure_tables()
@@ -663,21 +696,64 @@ class ClaudeLedger(PgStore):
         budget = self._budget()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_LOCK, (_LOCK_KEY,))
-            books = self._books(cur, now, start, end, budget.reserve_window_days)
-            today, nightly_allowance = _plan(books, budget, now)
-            if charge.workspace == SPONSOR and charge.user_id:
-                used = self._sum(cur, SPONSOR, start, end, charge.user_id)
-                if used + estimate > today.person_usd:
-                    # 放寬期間的上限每天重算：跟乾爹說的是「今天的」用完了、明天再試，不是等下次結算日
-                    raise QuotaExceeded("user_today" if today.relaxed else "user", today.person_usd, used, estimate)
-            if books.total + estimate > budget.total_usd:
-                raise QuotaExceeded("pool", budget.total_usd, books.total, estimate)
-            if is_nightly_job(charge) and books.nightly_jobs_today + estimate > nightly_allowance:
-                raise QuotaExceeded("nightly", nightly_allowance, books.nightly_jobs_today, estimate)
-            cur.execute(_SQL_RESERVE, (charge.workspace, charge.feature, _db_user(charge.user_id), charge.ref, estimate,
-                                       estimate))
-            row_id = cur.fetchone()[0]
-        return Reservation(id=int(row_id), charge=charge, estimate_usd=estimate, period_start=start, period_end=end)
+            for scope, limit, used in self._room(cur, charge, now, start, end, budget):
+                if used + estimate > limit:
+                    raise QuotaExceeded(scope, limit, used, estimate)
+            return self._insert_reservation(cur, charge, estimate, start, end)
+
+    @_db_errors
+    def reserve_up_to(self, charge: Charge, wanted: float, minimum: float, keep: float = 0.0) -> Reservation:
+        self._ensure_tables()
+        now = self._now()
+        start, end = billing_period(now, billing_day())
+        budget = self._budget()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_LOCK, (_LOCK_KEY,))
+            limits = self._room(cur, charge, now, start, end, budget)
+            scope, limit, used = min(limits, key=lambda item: item[1] - item[2])
+            # 同一輪還有請求要送（開單那一輪的回答）：整筆拿光的話，那則會被同一個上限擋下
+            room = limit - used - keep
+            if room < minimum:
+                raise QuotaExceeded(scope, limit, used, minimum + keep)
+            # 往下取到小數第 6 位：四捨五入會比剩的多一點點，下一筆就以為還有
+            amount = math.floor(min(wanted, room) * 1_000_000) / 1_000_000
+            return self._insert_reservation(cur, charge, amount, start, end)
+
+    def _new_notices(self, cur, charge: Charge, start: datetime, end: datetime, now: datetime,
+                     budget: ClaudeBudget) -> list[Notice]:
+        """剛結算的這筆（期間 `start`～`end`）新跨過的提醒門檻；同時記下各對象的已用（`last_used`、`last_budget`）。"""
+        books = self._books(cur, now, start, end, budget.reserve_window_days)
+        today, _ = self._remember(books, budget, now)
+        scopes = [("pool", books.total, budget.total_usd)]
+        if charge.workspace == SPONSOR and charge.user_id:
+            used = self._sum(cur, SPONSOR, start, end, charge.user_id)
+            scopes.insert(0, (f"user:{charge.user_id}", used, today.person_usd))
+        notices = []
+        for scope, used, limit in scopes:
+            self.last_used[scope] = (used, limit)
+            relaxed = today.relaxed and scope != "pool"
+            if scope != "pool" and now >= end:
+                # 上一期最後一天預扣、過了 00:00 才結算：那一期已經結束，個人的提醒（放寬與否）都不發；這期總額照舊通知群主
+                continue
+            # 放寬期間每人的上限每天重算：門檻每天各算一次（鍵是今天、範圍加後綴），不然放寬前發過的那次會把之後的都擋掉；
+            # 後綴讓它跟每期一次的鍵分開，結算日怎麼改都不會撞
+            key = (now.date(), scope + _DAILY_SUFFIX) if relaxed else (start.date(), scope)
+            words = dict(relaxed=relaxed, last_day=today.last_day, base_usd=budget.person_usd) if relaxed else {}
+            for ratio in budget.notice_ratios:
+                if used < ratio * limit:
+                    continue
+                cur.execute(_SQL_NOTICE, (*key, ratio))
+                if cur.fetchone() is not None:
+                    notices.append(Notice(scope=scope, ratio=ratio, used=used, limit=limit, **words))
+            if relaxed and used >= budget.person_usd and limit > budget.person_usd:
+                # 到了原本的上限、但上限已經放寬：說一次現在的上限（這期一次）。放寬前就用到或被擋下的人收過「這期的」，
+                # 放寬後再用時才知道還能用
+                cur.execute(_SQL_NOTICE, (start.date(), scope, _RAISED_LEVEL))
+                # 同一筆已經送了放寬的門檻提醒（裡面就有現在的上限）：記下這期說過了，不另送一則
+                if cur.fetchone() is not None and not any(n.scope == scope for n in notices):
+                    notices.append(Notice(scope=scope, ratio=_RAISED_LEVEL, used=used, limit=limit, kind="raised",
+                                          **words))
+        return notices
 
     @_db_errors
     def settle(self, reservation: Reservation, parts: list[UsagePart]) -> Settled:
@@ -687,10 +763,8 @@ class ClaudeLedger(PgStore):
         totals = {name: sum(getattr(part, name) for part in parts)
                   for name in ("input_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
                                "output_tokens", "web_searches")}
-        charge = reservation.charge
         budget = self._budget()
         now = self._now()
-        start, end = reservation.period_start, reservation.period_end
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_LOCK, (_LOCK_KEY,))
             cur.execute(_SQL_SETTLE, (parts[-1].model, totals["input_tokens"], totals["cache_read_tokens"],
@@ -699,38 +773,33 @@ class ClaudeLedger(PgStore):
                                       json.dumps([asdict(part) for part in parts]), reservation.id))
             if cur.fetchone() is None:
                 raise LedgerError(f"第 {reservation.id} 筆預扣不在了或已經結算")
-            books = self._books(cur, now, start, end, budget.reserve_window_days)
-            today, _ = self._remember(books, budget, now)
-            scopes = [("pool", books.total, budget.total_usd)]
-            if charge.workspace == SPONSOR and charge.user_id:
-                used = self._sum(cur, SPONSOR, start, end, charge.user_id)
-                scopes.insert(0, (f"user:{charge.user_id}", used, today.person_usd))
-            notices = []
-            for scope, used, limit in scopes:
-                self.last_used[scope] = (used, limit)
-                relaxed = today.relaxed and scope != "pool"
-                if scope != "pool" and now >= end:
-                    # 上一期最後一天預扣、過了 00:00 才結算：那一期已經結束，個人的提醒（放寬與否）都不發；這期總額照舊通知群主
-                    continue
-                # 放寬期間每人的上限每天重算：門檻每天各算一次（鍵是今天、範圍加後綴），不然放寬前發過的那次會把之後的都擋掉；
-                # 後綴讓它跟每期一次的鍵分開，結算日怎麼改都不會撞
-                key = (now.date(), scope + _DAILY_SUFFIX) if relaxed else (start.date(), scope)
-                words = dict(relaxed=relaxed, last_day=today.last_day, base_usd=budget.person_usd) if relaxed else {}
-                for ratio in budget.notice_ratios:
-                    if used < ratio * limit:
-                        continue
-                    cur.execute(_SQL_NOTICE, (*key, ratio))
-                    if cur.fetchone() is not None:
-                        notices.append(Notice(scope=scope, ratio=ratio, used=used, limit=limit, **words))
-                if relaxed and used >= budget.person_usd and limit > budget.person_usd:
-                    # 到了原本的上限、但上限已經放寬：說一次現在的上限（這期一次）。放寬前就用到或被擋下的人收過「這期的」，
-                    # 放寬後再用時才知道還能用
-                    cur.execute(_SQL_NOTICE, (start.date(), scope, _RAISED_LEVEL))
-                    # 同一筆已經送了放寬的門檻提醒（裡面就有現在的上限）：記下這期說過了，不另送一則
-                    if cur.fetchone() is not None and not any(n.scope == scope for n in notices):
-                        notices.append(Notice(scope=scope, ratio=_RAISED_LEVEL, used=used, limit=limit, kind="raised",
-                                              **words))
+            notices = self._new_notices(cur, reservation.charge, reservation.period_start, reservation.period_end,
+                                        now, budget)
         return Settled(cost_usd=cost, notices=notices)
+
+    @_db_errors
+    def settle_reserved(self, reservation_id: int) -> Optional[tuple[Settled, bool]]:
+        self._ensure_tables()
+        budget = self._budget()
+        now = self._now()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_LOCK, (_LOCK_KEY,))
+            cur.execute(_SQL_ROW_FOR_UPDATE, (reservation_id,))
+            row = cur.fetchone()
+            if row is None or row[0] == RELEASED:
+                return None
+            status, cost, created_at, workspace, feature, user_id, ref = row
+            if status == SETTLED:
+                return Settled(cost_usd=float(cost)), False
+            cur.execute(_SQL_SETTLE_RESERVED, (json.dumps([{"interrupted": True}]), reservation_id))
+            if cur.fetchone() is None:
+                raise LedgerError(f"第 {reservation_id} 筆預扣結算不了")
+            charge = Charge(str(workspace), str(feature), user_id=str(user_id) if user_id is not None else None,
+                            ref=ref)
+            # 期間照預扣那一刻算：跨過結算日才收的單算在它開單的那一期
+            start, end = billing_period(created_at.astimezone(APP_TZ), billing_day())
+            notices = self._new_notices(cur, charge, start, end, now, budget)
+        return Settled(cost_usd=float(cost), notices=notices), True
 
     @_db_errors
     def release(self, reservation: Reservation) -> None:
@@ -821,10 +890,21 @@ class ClaudeLedger(PgStore):
                           f"可能有別的地方在用這份額度，或結算日設錯了（現在是每月 {billing_day()} 號）。",
                           severity="warning")
 
+    async def areserve_up_to(self, charge: Charge, wanted: float, minimum: float, keep: float = 0.0) -> Reservation:
+        reservation = await self._run(self.reserve_up_to, charge, wanted, minimum, keep)
+        _warn_if_billing_day_unset()
+        return reservation
+
     async def asettle(self, reservation: Reservation, parts: list[UsagePart]) -> Settled:
         settled = await self._run(self.settle, reservation, parts)
         _alert_owner(settled.notices)
         return settled
+
+    async def asettle_reserved(self, reservation_id: int) -> Optional[tuple[Settled, bool]]:
+        result = await self._run(self.settle_reserved, reservation_id)
+        if result is not None:
+            _alert_owner(result[0].notices)
+        return result
 
     async def arelease(self, reservation: Reservation) -> None:
         await self._run(self.release, reservation)

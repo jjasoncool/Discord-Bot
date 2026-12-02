@@ -63,6 +63,10 @@
     "on：乾爹串照常回（用 Claude，花費記在那位乾爹；額度用完或連不上由本地的琇紫接手並說明一句）。要 claude_mode 也開著才用 Claude"
   ],
   "sponsor_chat_mode": "on",
+  "_claude_document_mode 可以填": [
+    "off：不做檔（預設）",
+    "on：乾爹在自己的乾爹串明講要 Word、PDF 或簡報時，她把整理好的內容交給 Claude 做成檔、另外貼在串裡；做檔另外算錢，記在那位乾爹的額度，貼出來時附上這份花了多少。要 claude_mode、sponsor_chat_mode 也開著"
+  ],
   "_sponsor_research_mode 可以填": [
     "off：不收交辦研究的單（已經排著的照跑）",
     "on：乾爹可以在自己的乾爹串用 /research 交辦研究，bot 報價、按確認後排隊交給 Hermes，報告貼回那一串。要 claude_mode 也開著"

@@ -3,7 +3,8 @@
 
 架構定位：基礎層（`utils`）。依賴 `sys_settings.llm_settings`（pgvector 那個 Postgres 的連線）、`sys_settings.pgvector_settings`
   （分區）、psycopg2；不 import discord。上層：各存放類別（`services.claude_usage.ClaudeLedger`、`services.hermes_jobs.HermesJobStore`、
-  `llm.storage.sponsor_store.SponsorStore`、`llm.storage.image_text_store.ImageTextStore`、`llm.storage.knowledge_store.KnowledgeStore`）。
+  `services.claude_documents.DocumentStore`、`llm.storage.sponsor_store.SponsorStore`、`llm.storage.image_text_store.ImageTextStore`、
+  `llm.storage.knowledge_store.KnowledgeStore`）。
 
 介面：
 - `PgStore(db=None)`：存放類別的基底。子類別給 `DDL`（建表語句）與 `SCHEMA`（表建在哪個分區；舊表還在 public 的給 None）；

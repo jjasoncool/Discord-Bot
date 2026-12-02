@@ -17,6 +17,11 @@
     乾爹以外到今天 00:00 已用的）÷用過的乾爹人數（不少於原本的），乾爹自己花了不會讓上限縮，一位乾爹用得到這期
     總額擋下為止、兩位各用到一半；網搜次數錢多時放寬、最多三倍、不比基本次數少；額度分配每次都重讀
   - 預扣照估計算進已用；結算照實際；撤銷後不算、也不能再結算；結算不到那一筆丟 LedgerError
+  - 照剩的預扣（做檔）：預扣想要的數，但不超過個人上限、這期總額還剩的（查的上限跟一般預扣同一份）再扣掉替同一輪留的
+    `keep`；扣掉後剩不到最少的那麼多丟 QuotaExceeded（最緊的那個範圍，估計是最少的加上留的）、不留預扣；留下來的那筆
+    同一輪接著送的請求預扣得到
+  - 重啟後照預扣額結算：還在預扣中的照預扣額記成結算（門檻照算、期間照預扣那一刻）；結算過的回那筆的花費、不再結；
+    撤銷過的或找不到的回 None
   - 用到 8 成、10 成各提醒一次（門檻照設定檔）：看這期總額與每位乾爹的上限；同一期同一個對象同一個門檻只回一次，
     一次跨過兩個門檻兩個都回
   - 這期總額的門檻（async 結算時）通知群主：8 成是提醒、用完是警報；個人的不通知群主，交回呼叫端，
@@ -34,6 +39,7 @@
 """
 import asyncio
 import contextlib
+import json
 import os
 import sys
 import tempfile
@@ -134,7 +140,8 @@ class _Cursor:
         elif sql == cu._SQL_RESERVE:
             workspace, feature, user_id, ref, estimate, cost = params
             row = dict(id=len(db.rows) + 1, workspace=workspace, feature=feature, user_id=user_id, ref=ref,
-                       status=cu.RESERVED, cost=cost, web=0, created_at=db.now(), model="", tokens=(0, 0, 0, 0, 0))
+                       status=cu.RESERVED, cost=cost, web=0, created_at=db.now(), model="", tokens=(0, 0, 0, 0, 0),
+                       parts=[])
             db.rows.append(row)
             self.result = (row["id"],)
         elif sql == cu._SQL_SETTLE:
@@ -142,6 +149,15 @@ class _Cursor:
             if row:
                 row.update(status=cu.SETTLED, model=params[0], web=params[6], cost=params[7], tokens=tuple(params[1:6]))
             self.result = (row["id"],) if row else None
+        elif sql == cu._SQL_ROW_FOR_UPDATE:
+            row = next((r for r in db.rows if r["id"] == params[0]), None)
+            self.result = (row["status"], row["cost"], row["created_at"], row["workspace"], row["feature"],
+                           row["user_id"], row["ref"]) if row else None
+        elif sql == cu._SQL_SETTLE_RESERVED:
+            row = next((r for r in db.rows if r["id"] == params[1] and r["status"] == cu.RESERVED), None)
+            if row:
+                row.update(status=cu.SETTLED, parts=json.loads(params[0]))
+            self.result = (row["cost"],) if row else None
         elif sql == cu._SQL_RELEASE:
             row = next((r for r in db.rows if r["id"] == params[0] and r["status"] == cu.RESERVED), None)
             if row:
@@ -501,6 +517,74 @@ class LedgerTests(unittest.TestCase):
             self.ledger.settle(reservation, [cu.UsagePart("m-a", output_tokens=1)])
         with self.assertRaises(cu.LedgerError):
             self.ledger.settle(self.ledger.reserve(self.a, 0.1), [])
+
+    def test_reserving_up_to_what_is_left(self):
+        self.ledger.reserve(self.a, 0.5)
+        first = self.ledger.reserve_up_to(self.a, 3.0, 0.2)
+        self.assertEqual((0.5, 0.5), (first.estimate_usd, self.db.rows[-1]["cost"]),
+                         "想要 3、這位乾爹只剩 0.5：照剩的預扣")
+        self.assertEqual(cu.RESERVED, self.db.rows[-1]["status"])
+        b = cu.Charge(cu.SPONSOR, "claude_document", user_id="222", ref="t2")
+        second = self.ledger.reserve_up_to(b, 3.0, 0.2)
+        self.assertEqual(0.5, second.estimate_usd, "另一位的個人上限還有 1，但這期總額只剩 1.5 − 1.0")
+        rows = len(self.db.rows)
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve_up_to(cu.Charge(cu.SPONSOR, "claude_document", user_id="333"), 3.0, 0.2)
+        self.assertEqual(("pool", 0.0, 0.2), (ctx.exception.scope, ctx.exception.remaining, ctx.exception.estimate),
+                         "擋下時講最緊的那個上限")
+        self.assertEqual(rows, len(self.db.rows), "擋下的不留預扣")
+        self.assertEqual(["claude_usage"] * 4, self.db.locks, "跟一般預扣同一把鎖")
+
+    def test_reserving_up_to_stops_at_the_personal_limit_first(self):
+        self.budget = budget(total_usd=100, sponsor_share_usd=60, nightly_share_usd=40, person_usd=1.0)
+        self.ledger.reserve(self.a, 0.9)
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve_up_to(self.a, 1.5, 0.2)
+        self.assertEqual(("user", 0.1), (ctx.exception.scope, round(ctx.exception.remaining, 6)))
+        taken = self.ledger.reserve_up_to(cu.Charge(cu.SPONSOR, "claude_document", user_id="222"), 1.5, 0.2)
+        self.assertEqual(1.0, taken.estimate_usd, "總額還很多時照個人上限夾")
+        wanted = self.ledger.reserve_up_to(cu.Charge(cu.SPONSOR, "claude_document", user_id="333"), 0.4, 0.2)
+        self.assertEqual(0.4, wanted.estimate_usd, "剩的比想要的多就照想要的")
+
+    def test_reserving_up_to_keeps_room_for_the_rest_of_the_round(self):
+        """做檔的預扣替同一輪接著要送的請求留 `keep`：最緊的那個上限扣掉 keep 才是能預扣的；不夠最少的連 keep 一起講。"""
+        self.budget = budget(total_usd=100, sponsor_share_usd=60, nightly_share_usd=40, person_usd=2.0)
+        document = cu.Charge(cu.SPONSOR, "claude_document", user_id="111", ref="t1")
+        taken = self.ledger.reserve_up_to(document, 1.5, 0.2, keep=1.0)
+        self.assertEqual(1.0, taken.estimate_usd, "個人剩 2、留 1：照 1 預扣")
+        follow_up = self.ledger.reserve(self.a, 0.9)
+        self.assertEqual(0.9, follow_up.estimate_usd, "同一輪寫回答的那則還預扣得到")
+        with self.assertRaises(cu.QuotaExceeded) as ctx:
+            self.ledger.reserve_up_to(cu.Charge(cu.SPONSOR, "claude_document", user_id="111", ref="t2"), 1.5, 0.2,
+                                      keep=1.0)
+        self.assertEqual(("user", 1.2), (ctx.exception.scope, round(ctx.exception.estimate, 6)), "最少的加上留的")
+
+    def test_an_interrupted_reservation_is_settled_at_the_reserved_amount(self):
+        reservation = self.ledger.reserve_up_to(self.a, 0.85, 0.2)
+        settled, now_settled = self.ledger.settle_reserved(reservation.id)
+        self.assertTrue(now_settled)
+        self.assertEqual(0.85, settled.cost_usd)
+        self.assertEqual([("user:111", 0.8)], [(n.scope, n.ratio) for n in settled.notices], "門檻照算")
+        row = self.db.rows[-1]
+        self.assertEqual((cu.SETTLED, 0.85, [{"interrupted": True}]), (row["status"], row["cost"], row["parts"]))
+        again = self.ledger.settle_reserved(reservation.id)
+        self.assertEqual((0.85, [], False), (again[0].cost_usd, again[0].notices, again[1]), "結過的不再結")
+        released = self.ledger.reserve(self.a, 0.05)
+        self.ledger.release(released)
+        self.assertIsNone(self.ledger.settle_reserved(released.id))
+        self.assertIsNone(self.ledger.settle_reserved(999))
+
+    def test_an_interrupted_reservation_stays_in_the_period_it_was_made(self):
+        self.ledger.reserve(cu.Charge(cu.SPONSOR, "askai_premium", user_id="222"), 0.5)
+        reservation = self.ledger.reserve_up_to(self.a, 0.9, 0.2)
+        self.clock[0] = datetime(2026, 12, 2, 9, tzinfo=APP_TZ)
+        settled, now_settled = self.ledger.settle_reserved(reservation.id)
+        self.assertTrue(now_settled)
+        self.assertEqual([("pool", 0.8)], [(n.scope, n.ratio) for n in settled.notices],
+                         "門檻照開單那一期算（總額 1.4／1.5）；那一期已經結束，個人的不發")
+        self.assertEqual(0.0, self.ledger.spent(cu.SPONSOR, "111"), "新的一期沒有算到它")
+        self.clock[0] = NOW
+        self.assertEqual(0.9, self.ledger.spent(cu.SPONSOR, "111"))
 
     def test_each_notice_level_is_returned_once_per_period_and_scope(self):
         first = self.ledger.settle(self.ledger.reserve(self.a, 0.5), [cu.UsagePart("m-a", output_tokens=85_000)])

@@ -72,6 +72,9 @@ class Switches(BaseModel):
     #: 乾爹串（AI 私聊第一階段，`llm.sponsor.thread_chat`）：off＝串裡講話只回一句暫停中、面板不開新串；on＝照常
     #: （要 claude_mode 也開著才用 Claude，不然由本地接手）
     sponsor_chat_mode: Literal["off", "on"] = "off"
+    #: 乾爹串的 Claude 做檔（services.claude_documents）：on＝乾爹明講要 Word、PDF、簡報時，她把整理好的內容交給 Claude
+    #: 做成檔、另外貼在串裡，錢另算、記在那位乾爹；off＝不給做檔工具。要 claude_mode、sponsor_chat_mode 也開著
+    claude_document_mode: Literal["off", "on"] = "off"
     #: 交辦研究（`llm.sponsor.research`，乾爹在串裡用 /research 下單、Hermes 跑）：off＝不收單（排著的照跑）；on＝收單
     #: （要 claude_mode 也開著）
     sponsor_research_mode: Literal["off", "on"] = "off"

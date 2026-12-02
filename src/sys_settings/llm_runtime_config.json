@@ -80,6 +80,29 @@
       "web_day_limit": 10,
       "web_night_limit": 40,
       "notice_ratios": [0.8, 1.0]
+    },
+    "documents": {
+      "model": "claude-sonnet-5-5",
+      "api_version": "2026-10-21",
+      "tool_version": "code_execution_20260521",
+      "betas": [],
+      "cache": true,
+      "slots": 2,
+      "sponsor_chat": ["docx", "pdf", "pptx"],
+      "formats": {
+        "docx": {"cap_usd": 1.5, "max_seconds": 300, "max_tokens": 40000, "effort": null, "eta_minutes": 1},
+        "pdf": {"cap_usd": 1.5, "max_seconds": 300, "max_tokens": 40000, "effort": null, "eta_minutes": 1},
+        "pptx": {"cap_usd": 3.0, "max_seconds": 420, "max_tokens": 40000, "effort": null, "eta_minutes": 2}
+      },
+      "min_start_usd": 0.2,
+      "min_output_tokens": 4096,
+      "server_prompt_tokens": 5000,
+      "later_steps_usd": 0.3,
+      "max_steps": 12,
+      "max_requests": 4,
+      "max_markdown_chars": 60000,
+      "draft_max_chars": 30000,
+      "hold_max_seconds": 900
     }
   }
 }

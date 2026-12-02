@@ -1,0 +1,1307 @@
+"""Claude 做檔（`services/claude_documents.py`）。
+
+守的底線：
+  - 設定（`llm_runtime_config.json` 的 `claude.documents`）：沒寫照預設（三種格式都有上限）；拼錯的欄位只記警告、不採用；
+    上限是 0 或負的整份不採用；正式的設定檔讀得到三種格式的上限，做檔的模型在 Claude 清單上
+  - 請求本文：模型固定是設定的那顆、system 是規則檔、只帶程式執行工具、技能只有那一種格式、容器裡的檔名是英數、
+    開自動快取、思考強度照設定（沒設不送）；不帶思考、網搜、MCP、官方換手、取樣參數；標頭帶乾爹工作區的金鑰與設定的版本
+  - 開單把關：三個開關任一不是 on 回「做檔暫停中」、帳上沒有任何一列；同一串第二張回「正在做另一份」；同時在做的滿了回
+    「做檔的人多」；剩的錢不到最少的（`min_start_usd` 與第一次請求送得出去要的取大的）回「額度不夠」、不留預扣、不送；
+    開成時帳上正好一筆預扣，金額是上限合計與剩的（扣掉替這一輪留的）取小的；預扣之後這一輪的對話請求照樣預扣得到；
+    兩個開單同時進來（預扣那步讓出執行權），同一串只開得成一張
+  - 串流守門：偏高的估計超過這次能花的就關上游、記「超過上限」（被乾爹剩的額度夾住時記「額度不夠」）、整張單只結算一次、
+    記的不超過預扣；要把圖讀回來的工具呼叫在它的結果之前關上游；工具呼叫超過步數上限時關上游；之後每一步重讀第一步的
+    內容照快取讀算
+  - 送出前的估法跟守門對齊：伺服器的提示詞讓第一步比本文大好幾千 token 時，照剩的錢夾過的請求照樣做得完
+  - pause_turn：續跑帶同一個容器、前一次的回應原樣接在後面；到了次數上限就停；兩次請求的單在帳上只有一筆、結算一次、金額
+    是兩次用量的合計
+  - 輸出上限照剩的錢往下夾（先扣第一步與替之後幾步留的）；夾到比最小輸出還小就不送、記「超過上限」或「額度不夠」、
+    撤銷預扣
+  - 上游回錯：沒有用量就撤銷預扣；帳號類的錯通知群主；額度不足請帳核對
+  - 挑檔：同一種格式交了兩份時交建立時間晚的那份；副檔名不對的不交；全部照樣刪；交出檔之後又開始改、改到一半停下來的
+    照樣交、講可能沒做完（想轉圖檢查的那次不算）；重啟後收的單照表上的原因講
+  - 下載：比上傳上限大的不下載、記「太大」、照樣刪；交檔的地方不在了不下載、照樣刪、記沒交成
+  - 刪除：不論交成沒有都刪每個編號；404 算刪掉；刪不掉的留在表上，每小時清理時再刪、刪掉的從表上拿掉
+  - 交檔時機：開單那一輪的回答還沒貼完不交（檔做好了也等），貼完才交、回覆對象接上回答那則；等太久照樣交
+  - 交檔內容：檔名用標題（拿掉不能用的字、最多 40 字）、附原稿 .md（就是交進來的內容）、花費與新跨過的門檻；交完內容不留
+  - 表：開單寫的那一列沒有內容與標題；檔案編號一出現就寫表
+  - 重啟：表上做到一半的照預扣額結算、刪檔、交「中斷」、記中斷；做好還沒交的照表上的編號挑檔、交、刪；這個行程開過的單
+    不動（還在做的、剛收完但讀到的表還是舊的）；這個行程收完、最後那次寫表沒寫進去的，下一次收尾時補寫，不當成沒交、
+    不再交一次
+  - 刪串：關上游、照已收的用量結算、刪檔、不交檔、記取消；停機時的取消不收尾（表上留著做檔中、預扣留著）；取消剛好撞上
+    結算或撤銷時等它做完，不結第二次、不誤報、預扣不會一直掛著
+  - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求
+  - 工具：參數驗證（太長、不認得的格式、沒開放的格式、formats 給字串也收、沒給是 Word）；開成時這一輪多一張單；回的是
+    一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔
+  - 對話那件工作（轉送端點登記的 RelayJob）的失敗、擋下、花費、結算中都不會被做檔碰到
+
+上游是本機的假 Anthropic（aiohttp），帳是 `ClaudeLedger` 接記憶體裡的假表，做檔單的表是記憶體裡的假表；時間用假時鐘。
+
+執行：
+    cd src && python -m unittest test.test_claude_documents -v
+"""
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(HERE)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from aiohttp import web  # noqa: E402
+from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+from services import claude_documents as cd  # noqa: E402
+from services import claude_usage as cu  # noqa: E402
+from services import llm_proxy  # noqa: E402
+from sys_settings.hermes_settings import HermesSettings  # noqa: E402
+from sys_settings.llm_settings import (  # noqa: E402
+    LLM_RUNTIME_CONFIG_PATH,
+    ClaudeBudget,
+    ClaudeConfig,
+    ClaudeDocumentFormat,
+    ClaudeDocuments,
+    ClaudeModelPrice,
+    ClaudeSettings,
+    _parse_llm_runtime_config,
+    load_llm_runtime_config,
+)
+from sys_settings.time_settings import APP_TZ  # noqa: E402
+from test.fake_clock import FakeClock  # noqa: E402
+from test.test_claude_usage import FakeDb  # noqa: E402
+from utils import owner_alerts  # noqa: E402
+
+MODEL = "m-doc"
+PRICES = {MODEL: ClaudeModelPrice(input=2, output=10, cache_read=0.1, cache_write_5m=2.5, cache_write_1h=4)}
+NOW = datetime(2026, 11, 26, 15, 0, tzinfo=APP_TZ)
+SPONSOR_ID = "111"
+THREAD = 555
+API_KEY = "doc-key"
+
+
+def doc_config(**overrides) -> ClaudeDocuments:
+    values = dict(model=MODEL)
+    values.update(overrides)
+    return ClaudeDocuments(**values)
+
+
+# ── 假的 Anthropic ──
+
+def sse(event: dict) -> bytes:
+    return f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+def start(usage=None, container=None) -> list[dict]:
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": [],
+               "usage": usage or {"input_tokens": 100, "output_tokens": 1}}
+    if container:
+        message["container"] = {"id": container}
+    return [{"type": "message_start", "message": message}]
+
+
+def bash(index: int, command: str) -> list[dict]:
+    return [{"type": "content_block_start", "index": index,
+             "content_block": {"type": "server_tool_use", "id": f"srv_{index}", "name": "bash_code_execution",
+                               "input": {}}},
+            {"type": "content_block_delta", "index": index,
+             "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": command})}},
+            {"type": "content_block_stop", "index": index}]
+
+
+def result(index: int, *file_ids: str) -> list[dict]:
+    return [{"type": "content_block_start", "index": index,
+             "content_block": {"type": "bash_code_execution_tool_result", "tool_use_id": f"srv_{index - 1}",
+                               "content": {"type": "bash_code_execution_result", "stdout": "ok", "stderr": "",
+                                           "return_code": 0,
+                                           "content": [{"type": "bash_code_execution_output", "file_id": fid}
+                                                       for fid in file_ids]}}},
+            {"type": "content_block_stop", "index": index}]
+
+
+def text(index: int, words: str) -> list[dict]:
+    return [{"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": words}},
+            {"type": "content_block_stop", "index": index}]
+
+
+def end(stop_reason="end_turn", usage=None, container=None) -> list[dict]:
+    delta = {"stop_reason": stop_reason}
+    if container:
+        delta["container"] = {"id": container}
+    return [{"type": "message_delta", "delta": delta, "usage": usage or {"input_tokens": 1000, "output_tokens": 2000}},
+            {"type": "message_stop"}]
+
+
+def made(*file_ids: str, usage=None, stop="end_turn", container=None) -> dict:
+    """一次做完的回應：一步 bash、結果帶檔案編號、一句說明。"""
+    return {"events": start(container=container) + bash(0, 'cp document.docx "$OUTPUT_DIR/"') + result(1, *file_ids)
+            + text(2, "做好了") + end(stop, usage=usage, container=container)}
+
+
+#: 一般的最後用量：輸入 1000、輸出 2000 → 0.002 + 0.02
+USUAL_COST = 0.022
+
+
+class FakeAnthropic:
+    """照劇本回串流；檔案的讀資訊、下載、刪除。劇本 `hang` 的那次送完事件後一直送 ping，直到 bot 關連線。"""
+
+    def __init__(self) -> None:
+        self.scripts: list[dict] = []
+        self.requests: list[tuple[dict, dict]] = []
+        self.files: dict[str, dict] = {}
+        self.metadata_gets: list[str] = []
+        self.content_gets: list[str] = []
+        self.deletes: list[str] = []
+        self.delete_status: dict[str, int] = {}
+        self.closed_early = 0
+        self.pinging = asyncio.Event()
+        self.keys: set[str] = set()
+        self.app = web.Application()
+        self.app.router.add_post("/v1/messages", self.messages)
+        self.app.router.add_get("/v1/files/{file_id}", self.metadata)
+        self.app.router.add_get("/v1/files/{file_id}/content", self.content)
+        self.app.router.add_delete("/v1/files/{file_id}", self.delete)
+
+    def add_file(self, file_id: str, filename: str, data: bytes = b"DATA", *, created: str = "2026-11-26T07:00:00Z",
+                 size=None, downloadable=True) -> None:
+        self.files[file_id] = {"filename": filename, "data": data, "created_at": created,
+                               "size_bytes": len(data) if size is None else size, "downloadable": downloadable}
+
+    async def messages(self, request: web.Request) -> web.StreamResponse:
+        self.keys.add(request.headers.get("x-api-key", ""))
+        self.requests.append((await request.json(), dict(request.headers)))
+        script = self.scripts.pop(0)
+        if script.get("status"):
+            return web.json_response(script["error"], status=script["status"])
+        resp = web.StreamResponse(headers={"content-type": "text/event-stream"})
+        await resp.prepare(request)
+        try:
+            for event in script["events"]:
+                await resp.write(sse(event))
+            if script.get("hang"):
+                self.pinging.set()
+                for _ in range(300):
+                    await asyncio.sleep(0.01)
+                    await resp.write(sse({"type": "ping"}))
+        except OSError:
+            self.closed_early += 1
+            return resp
+        except asyncio.CancelledError:
+            # bot 關了連線：aiohttp 取消這個處理中的請求
+            self.closed_early += 1
+            raise
+        await resp.write_eof()
+        return resp
+
+    async def metadata(self, request: web.Request) -> web.Response:
+        self.keys.add(request.headers.get("x-api-key", ""))
+        file_id = request.match_info["file_id"]
+        self.metadata_gets.append(file_id)
+        meta = self.files.get(file_id)
+        if meta is None:
+            return web.json_response({"type": "error", "error": {"type": "not_found_error", "message": "x"}}, status=404)
+        return web.json_response({"id": file_id, "type": "file", "filename": meta["filename"],
+                                  "mime_type": "application/octet-stream", "size_bytes": meta["size_bytes"],
+                                  "downloadable": meta["downloadable"], "created_at": meta["created_at"]})
+
+    async def content(self, request: web.Request) -> web.Response:
+        file_id = request.match_info["file_id"]
+        self.content_gets.append(file_id)
+        return web.Response(body=self.files[file_id]["data"])
+
+    async def delete(self, request: web.Request) -> web.Response:
+        file_id = request.match_info["file_id"]
+        self.deletes.append(file_id)
+        status = self.delete_status.get(file_id)
+        if status:
+            return web.json_response({"type": "error", "error": {"type": "api_error", "message": "x"}}, status=status)
+        if self.files.pop(file_id, None) is None:
+            return web.json_response({"type": "error", "error": {"type": "not_found_error", "message": "x"}}, status=404)
+        return web.json_response({"id": file_id, "type": "file_deleted"})
+
+
+class MemoryStore:
+    """記憶體裡的做檔單表（照 `DocumentStore` 的介面）；`history` 記每次寫了什麼。"""
+
+    def __init__(self, now) -> None:
+        self.rows: dict[str, dict] = {}
+        self.history: list[tuple[str, str, dict]] = []
+        self.now = now
+        self.fail_add = False
+
+    def add(self, order: cd.DocOrder) -> None:
+        if self.fail_add:
+            raise cd.DocumentStoreError("down")
+        row = dict(order_id=order.order_id, feature=order.feature, user_id=order.charge.user_id, ref=order.charge.ref,
+                   thread_id=order.thread_id, reply_targets=list(order.reply_targets), formats=tuple(order.formats),
+                   status=order.status, reasons={}, reservation_id=order.reservation.id if order.reservation else None,
+                   file_ids=[], spent_usd=0.0, created_at=self.now(), finished_at=None)
+        self.rows[order.order_id] = row
+        self.history.append((order.order_id, "add", dict(row)))
+
+    def put(self, **row) -> None:
+        values = dict(feature="sponsor_chat", user_id=SPONSOR_ID, ref=str(THREAD), thread_id=THREAD, reply_targets=[],
+                      formats=("docx",), reasons={}, reservation_id=None, file_ids=[], spent_usd=0.0,
+                      created_at=self.now(), finished_at=None)
+        values.update(row)
+        self.rows[values["order_id"]] = values
+
+    def update(self, order_id: str, *, finished: bool = False, **fields) -> None:
+        unknown = set(fields) - cd._UPDATABLE
+        if unknown:
+            raise ValueError(unknown)
+        row = self.rows[order_id]
+        for key, value in fields.items():
+            row[key] = list(value) if isinstance(value, (list, tuple)) else (dict(value) if isinstance(value, dict)
+                                                                            else value)
+        if finished:
+            row["finished_at"] = self.now()
+        self.history.append((order_id, "update", dict(fields)))
+
+    def _doc(self, row: dict) -> cd.DocRow:
+        return cd.DocRow(**{**row, "reply_targets": list(row["reply_targets"]), "formats": tuple(row["formats"]),
+                            "file_ids": list(row["file_ids"]), "reasons": dict(row["reasons"])})
+
+    def get(self, order_id: str):
+        row = self.rows.get(order_id)
+        return self._doc(row) if row else None
+
+    def unfinished(self):
+        return [self._doc(r) for r in self.rows.values() if r["status"] in (cd.MAKING, cd.READY)]
+
+    def leftovers(self, before):
+        return [self._doc(r) for r in self.rows.values()
+                if r["file_ids"] and r["finished_at"] is not None and r["finished_at"] < before]
+
+
+class FakeDesk:
+    def __init__(self) -> None:
+        self.limit = 25 * 1024 * 1024
+        self.result = True
+        self.deliveries: list[tuple[list[int], str, cd.Delivery]] = []
+
+    async def upload_limit(self, order):
+        return self.limit
+
+    async def deliver(self, order, delivery):
+        self.deliveries.append((list(order.reply_targets), order.title, delivery))
+        return self.result
+
+
+class DocTestBase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.upstream = FakeAnthropic()
+        self.client = TestClient(TestServer(self.upstream.app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+        self.db = FakeDb(lambda: NOW)
+        self.budget = ClaudeBudget(total_usd=200, nightly_share_usd=50, sponsor_share_usd=150, person_usd=10,
+                                   reserve_floor_usd=0, relax_last_days=0)
+        self.ledger = cu.ClaudeLedger(db=self.db, budget=lambda: self.budget, prices=lambda: PRICES, now=lambda: NOW)
+        self.enterContext(mock.patch.object(cu, "billing_day", lambda: 1))
+        self.enterContext(mock.patch.object(cu, "_billing_day_warned", True))
+        self.alerts: list[tuple] = []
+        self.enterContext(mock.patch.object(owner_alerts, "emit",
+                                            lambda kind, key, text, **kw: self.alerts.append((kind, key, text))))
+        self.outcomes: list = []
+        self.enterContext(mock.patch.object(cd, "note_claude_outcome",
+                                            lambda kind=None, **kw: self.outcomes.append(("ok", kind))))
+        self.enterContext(mock.patch.object(llm_proxy, "note_claude_outcome",
+                                            lambda kind=None, **kw: self.outcomes.append(("error", kind))))
+        self.wall = datetime(2026, 11, 26, 7, 0, tzinfo=timezone.utc)
+        self.store = MemoryStore(lambda: self.wall)
+        self.cfg = doc_config()
+        self.switch = SimpleNamespace(claude_mode="on", claude_document_mode="on", sponsor_chat_mode="on",
+                                      sponsor_research_mode="off")
+        self.rules = "做檔規則"
+        self.clock = FakeClock(1000.0)
+        self.sleep = self.clock.sleep
+        self.orders = cd.DocumentOrders(
+            store=self.store, ledger=self.ledger, settings=lambda: self.cfg, prices=lambda: PRICES,
+            rules=lambda: self.rules, switch=lambda: self.switch,
+            hermes_settings=HermesSettings(relay_upstream=str(self.client.make_url("")).rstrip("/")),
+            claude_settings=ClaudeSettings(sponsor_api_key=API_KEY, nightly_api_key=""),
+            clock=self.clock.now, sleep=lambda seconds: self.sleep(seconds), now=lambda: self.wall)
+        self.desk = FakeDesk()
+        self.orders.set_desk("sponsor_chat", self.desk)
+        self.charge = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id=SPONSOR_ID, ref=str(THREAD))
+
+    def spend(self, usd: float, user_id: str = SPONSOR_ID) -> None:
+        """這位乾爹這期先用掉 `usd`（結算過的一筆對話）。"""
+        reservation = self.ledger.reserve(cu.Charge(cu.SPONSOR, "sponsor_chat", user_id=user_id, ref="old"), usd)
+        self.ledger.settle(reservation, [cu.UsagePart(MODEL, output_tokens=int(round(usd * 100_000)))])
+
+    def document_rows(self) -> list[dict]:
+        return [r for r in self.db.rows if r["feature"] == cd.DOCUMENT_FEATURE]
+
+    async def open(self, *, formats=("docx",), thread=THREAD, title="報告", markdown="# 報告\n內容", targets=(11,)):
+        return await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=thread, formats=formats,
+                                      title=title, markdown=markdown, reply_targets=targets)
+
+    async def finish(self, order: cd.DocOrder) -> None:
+        done, _ = await asyncio.wait({order.task}, timeout=10)
+        self.assertTrue(done, "做檔單 10 秒內沒做完")
+
+    async def make(self, *, answer=(22,), **kwargs) -> cd.DocOrder:
+        order = await self.open(**kwargs)
+        self.assertIsInstance(order, cd.DocOrder, order)
+        order.hand_over(answer)
+        await self.finish(order)
+        return order
+
+    async def until(self, condition, seconds: float = 5.0) -> None:
+        for _ in range(int(seconds / 0.01)):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("等不到預期的狀態")
+
+    def delivery(self, index: int = -1) -> cd.Delivery:
+        return self.desk.deliveries[index][2]
+
+
+# ── 設定與請求本文 ──
+
+class SettingsTests(unittest.TestCase):
+    def test_defaults_cover_three_formats(self):
+        documents = ClaudeConfig().documents
+        self.assertEqual({"docx": 1.5, "pdf": 1.5, "pptx": 3.0},
+                         {fmt: spec.cap_usd for fmt, spec in documents.formats.items()})
+        self.assertEqual(("docx", "pdf", "pptx"), documents.sponsor_chat)
+        self.assertIsNone(documents.formats["docx"].effort)
+
+    def test_misspelled_fields_are_warned_and_not_used(self):
+        with self.assertLogs("sys_settings.llm_settings", "WARNING") as logs:
+            documents = ClaudeDocuments.model_validate({"slotz": 5, "formats": {"docx": {"cap_usd": 1, "capp": 9}}})
+        self.assertEqual(2, documents.slots)
+        text = "\n".join(logs.output)
+        self.assertIn("claude.documents 有不認得的欄位", text)
+        self.assertIn("slotz", text)
+        self.assertIn("claude.documents.formats 有不認得的欄位", text)
+
+    def test_a_zero_or_negative_cap_rejects_the_whole_file(self):
+        with open(LLM_RUNTIME_CONFIG_PATH, encoding="utf-8") as handle:
+            raw = json.load(handle)
+        for cap in (0, -1):
+            with self.subTest(cap=cap):
+                broken = json.loads(json.dumps(raw))
+                broken["claude"].setdefault("documents", {})["formats"] = {"docx": {"cap_usd": cap}}
+                with self.assertRaises(ValidationError):
+                    _parse_llm_runtime_config(json.dumps(broken))
+
+    def test_the_real_config_has_caps_for_every_format(self):
+        config = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude
+        documents = config.documents
+        self.assertEqual(set(cd.FORMATS), set(documents.formats))
+        self.assertTrue(all(spec.cap_usd > 0 for spec in documents.formats.values()))
+        self.assertIn(documents.model, config.models, "做檔的模型要在 Claude 清單上，不然開不了單")
+        self.assertTrue(set(documents.sponsor_chat) <= set(documents.formats))
+
+
+class RequestBodyTests(unittest.TestCase):
+    def test_one_format_one_skill_and_only_code_execution(self):
+        cfg = doc_config()
+        body = cd.document_body("pptx", "# 標題\n內容第一段", rules="規則", cfg=cfg, max_tokens=1234)
+        self.assertEqual(MODEL, body["model"])
+        self.assertEqual(1234, body["max_tokens"])
+        self.assertEqual([{"type": "text", "text": "規則"}], body["system"])
+        self.assertEqual([{"type": cfg.tool_version, "name": "code_execution"}], body["tools"])
+        self.assertEqual({"skills": [{"type": "anthropic", "skill_id": "pptx", "version": "latest"}]}, body["container"])
+        self.assertEqual({"type": "ephemeral"}, body["cache_control"])
+        task = body["messages"][0]["content"][0]["text"]
+        self.assertIn("檔名 document.pptx", task)
+        self.assertIn("<content>\n# 標題\n內容第一段\n</content>", task)
+        self.assertTrue(body["stream"])
+        for key in ("thinking", "mcp_servers", "fallbacks", "temperature", "top_p", "top_k", "output_config"):
+            self.assertNotIn(key, body)
+
+    def test_effort_and_cache_follow_the_config(self):
+        cfg = doc_config(cache=False, formats={"docx": {"cap_usd": 1.5, "effort": "low"}})
+        body = cd.document_body("docx", "x", rules="r", cfg=cfg, max_tokens=5000)
+        self.assertEqual({"effort": "low"}, body["output_config"])
+        self.assertNotIn("cache_control", body)
+
+    def test_a_title_becomes_a_safe_file_name(self):
+        today = datetime(2026, 11, 26).date()
+        self.assertEqual("ab.c", cd.safe_title(' a/b\\:*?"<>|.c. ', today))
+        self.assertEqual("文件-1126", cd.safe_title("  ..  ", today))
+        self.assertEqual(40, len(cd.safe_title("長" * 60, today)))
+        self.assertEqual("報告", cd.safe_title("報\x00告\n", today))
+
+
+# ── 開單 ──
+
+class EstimateTests(unittest.TestCase):
+    def test_later_steps_reread_the_first_step_at_the_cache_read_price(self):
+        """第一步寫進快取的那段，之後每一步照快取讀算（Anthropic 就是這樣計費），不是每一步都照快取寫；沒進快取的照輸入。"""
+        stream = cd.StreamedMessage()
+        for event in (start(usage={"input_tokens": 3, "cache_creation_input_tokens": 6000,
+                                   "cache_read_input_tokens": 1000, "output_tokens": 1})
+                      + bash(0, "a") + result(1) + bash(2, "b") + result(3)):
+            stream.feed(sse(event))
+        part, basis = cd.interrupted_usage(stream, {"max_tokens": 1000, "cache_control": {"type": "ephemeral"}}, MODEL)
+        self.assertEqual(3, basis["steps"])
+        self.assertEqual(3 * 3, part.input_tokens, "沒進快取的每一步照輸入")
+        self.assertEqual(6000 + basis["streamed_chars_written"], part.cache_write_5m_tokens, "第一步的那段只寫一次")
+        self.assertEqual(1000 + 7000 * 2 + basis["streamed_chars_reread"], part.cache_read_tokens,
+                         "第二、三步重讀第一步的那段（寫進的與讀到的）")
+
+    def test_a_capped_part_never_costs_more_than_allowed(self):
+        part = cu.UsagePart(MODEL, input_tokens=150_000, cache_write_5m_tokens=7_777, output_tokens=40_000)
+        capped = cd.capped_part(part, 0.6, PRICES)
+        self.assertLessEqual(cu.cost_usd([capped], PRICES), 0.6)
+        self.assertAlmostEqual(0.6, cu.cost_usd([capped], PRICES), places=4)
+        self.assertIs(part, cd.capped_part(part, 5.0, PRICES), "沒超過的不動")
+
+    def test_the_send_estimate_and_the_floor_match_the_guard(self):
+        cfg = doc_config(server_prompt_tokens=5000, later_steps_usd=0.3, min_output_tokens=4096)
+        price = PRICES[MODEL]
+        self.assertAlmostEqual((1000 + 5000) * 2.5 / 1e6, cd.first_step_usd(1000, cfg, price))
+        self.assertAlmostEqual((1000 + 5000) * 2 / 1e6, cd.first_step_usd(1000, doc_config(cache=False), price),
+                               msg="沒開快取照輸入算")
+        self.assertEqual(int((0.5 - 0.015 - 0.3) / 10 * 1e6), cd.affordable_output(0.5, 1000, cfg, price))
+        floor = cd.request_floor_usd(1000, cfg, price)
+        self.assertEqual(4096, cd.affordable_output(floor + 1e-7, 1000, cfg, price), "剛好夠最小輸出")
+
+
+class OpeningTests(DocTestBase):
+    async def test_each_switch_has_to_be_on(self):
+        for name in ("claude_mode", "claude_document_mode", "sponsor_chat_mode"):
+            with self.subTest(switch=name):
+                setattr(self.switch, name, "off")
+                self.assertEqual("做不了：做檔暫停中", await self.open())
+                setattr(self.switch, name, "on")
+        self.assertEqual([], self.document_rows(), "沒開單就不預扣")
+        self.assertEqual([], self.upstream.requests)
+
+    async def test_one_order_per_thread_and_a_limit_on_orders_at_once(self):
+        self.cfg = doc_config(slots=1)
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        first = await self.open()
+        self.assertIsInstance(first, cd.DocOrder)
+        self.assertEqual("做不了：正在做另一份，做好再請她做", await self.open())
+        self.assertEqual("做不了：現在做檔的人多，等一下再請她做", await self.open(thread=THREAD + 1))
+        self.assertEqual(1, self.orders.busy("sponsor_chat"))
+        await self.orders.cancel_thread(THREAD)
+        self.assertEqual(1, len(self.document_rows()))
+
+    def floor_usd(self, markdown="# 報告\n內容") -> float:
+        """照請求本文獨立算一次請求最少要多少：（本文 + 伺服器提示詞）× 快取寫 + 替之後幾步留的 + 最小輸出 × 輸出價。"""
+        body = cd.document_body("docx", markdown, rules=self.rules, cfg=self.cfg, max_tokens=40_000)
+        tokens = cd.input_tokens(body) + self.cfg.server_prompt_tokens
+        return tokens * 2.5 / 1_000_000 + self.cfg.later_steps_usd + self.cfg.min_output_tokens * 10 / 1_000_000
+
+    async def test_too_little_money_left_is_refused_without_a_reservation(self):
+        self.spend(9.9)
+        rows = len(self.db.rows)
+        self.assertEqual(f"做不了：額度不夠（剩 $0.10），做一份最少要 ${self.floor_usd():.2f}", await self.open())
+        self.assertEqual(rows, len(self.db.rows))
+        self.assertIsNone(self.orders.active(THREAD), "沒開成的不佔著這串")
+
+    async def test_the_minimum_is_what_one_request_needs_when_that_is_more(self):
+        """剩 0.3：比 min_start_usd 多，但伺服器的提示詞、替之後幾步留的與最小輸出加起來不夠：開單時就回額度不夠，
+        不是開了單才在串流裡被守門關掉（那樣會照估計記一筆錢、檔也沒有）。"""
+        self.spend(9.7)
+        floor = self.floor_usd()
+        self.assertGreater(floor, 0.3)
+        rows = len(self.db.rows)
+        self.assertEqual(f"做不了：額度不夠（剩 $0.30），做一份最少要 ${floor:.2f}", await self.open())
+        self.assertEqual(rows, len(self.db.rows), "不留預扣")
+        self.assertEqual([], self.upstream.requests)
+
+    async def test_room_is_kept_for_the_rest_of_the_round(self):
+        """做檔與開單那一輪的對話記在同一位乾爹身上：預扣替這一輪留一件對話的預算，工具回了之後寫回答的那則照樣預扣得到。"""
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        self.spend(8.4)
+        order = await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=THREAD, formats=("docx",),
+                                       title="", markdown="x", reply_targets=(), keep_usd=1.0)
+        self.assertIsInstance(order, cd.DocOrder, order)
+        self.assertAlmostEqual(0.6, order.reservation.estimate_usd, places=5,
+                               msg="剩 1.6、留 1.0：照 0.6 預扣，不是上限 1.5")
+        follow_up = self.ledger.reserve(cu.Charge(cu.SPONSOR, "sponsor_chat", user_id=SPONSOR_ID, ref=str(THREAD)), 0.45)
+        self.assertEqual(0.45, follow_up.estimate_usd, "寫回答的那則沒被做檔的預扣擋下")
+        await self.orders.cancel_thread(THREAD)
+        self.spend(9.0, user_id="333")
+        other = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id="333", ref="777")
+        self.assertEqual(f"做不了：額度不夠（剩 $1.00；做一份最少要 ${self.floor_usd('y'):.2f}，還要留 $1.00 給這次的回答）",
+                         await self.orders.open(feature="sponsor_chat", charge=other, thread_id=777, formats=("docx",),
+                                                title="", markdown="y", reply_targets=(), keep_usd=1.0),
+                         "剩 1.0 全都要留給這一輪：開不成")
+
+    async def test_the_reservation_is_the_cap_sum_or_what_is_left(self):
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.scripts.append(made("file_2"))
+        self.upstream.add_file("file_1", "document.docx")
+        self.upstream.add_file("file_2", "document.pptx")
+        self.spend(7.0)
+        order = await self.open(formats=("docx", "pptx"))
+        rows = self.document_rows()
+        self.assertEqual(1, len(rows))
+        self.assertEqual((cu.RESERVED, 3.0), (rows[0]["status"], rows[0]["cost"]), "上限合計 4.5、這位乾爹只剩 3")
+        self.assertEqual((int(SPONSOR_ID), str(THREAD)), (rows[0]["user_id"], rows[0]["ref"]),
+                         "記在那位乾爹、那一串（過往對話照串讀得到）")
+        order.hand_over()
+        await self.finish(order)
+        other = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id="222", ref="777")
+        self.upstream.scripts.append(made("file_3"))
+        self.upstream.add_file("file_3", "document.docx")
+        second = await self.orders.open(feature="sponsor_chat", charge=other, thread_id=777, formats=("docx",),
+                                        title="", markdown="x", reply_targets=())
+        self.assertEqual(1.5, second.reservation.estimate_usd, "錢夠時照格式的上限")
+        second.hand_over()
+        await self.finish(second)
+
+    async def test_two_opens_at_once_only_one_gets_the_thread(self):
+        gate = asyncio.Event()
+        real = self.ledger.areserve_up_to
+
+        async def slow(*args, **kwargs):
+            await gate.wait()
+            return await real(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(self.ledger, "areserve_up_to", slow))
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        first = asyncio.ensure_future(self.open())
+        await asyncio.sleep(0)
+        second = asyncio.ensure_future(self.open())
+        await asyncio.sleep(0)
+        gate.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second), 5)
+        opened = [r for r in results if isinstance(r, cd.DocOrder)]
+        for order in opened:
+            order.hand_over()
+            await self.finish(order)
+        self.assertEqual(1, len(opened), "第一張還在預扣時第二張就被擋下")
+        self.assertIn("做不了：正在做另一份，做好再請她做", results)
+        self.assertEqual(1, len(self.document_rows()))
+
+    async def test_missing_setup_is_refused_and_the_owner_told(self):
+        self.rules = ""
+        self.assertEqual("做不了：做檔服務沒設定好，晚點再試", await self.open())
+        self.assertEqual("doc_setup", self.alerts[-1][1])
+        self.assertIn("規則檔", self.alerts[-1][2])
+        self.rules = "r"
+        self.cfg = doc_config(model="not-listed")
+        self.assertEqual("做不了：做檔服務沒設定好，晚點再試", await self.open())
+        self.assertIn("not-listed", self.alerts[-1][2])
+        self.assertEqual([], self.document_rows())
+
+    async def test_a_table_failure_releases_the_reservation(self):
+        self.store.fail_add = True
+        self.assertEqual("做不了：記錄寫不進去，晚點再試", await self.open())
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()])
+        self.assertIsNone(self.orders.active(THREAD))
+        self.assertEqual("doc_store", self.alerts[-1][1])
+
+
+# ── 送出與串流 ──
+
+class StreamTests(DocTestBase):
+    async def test_a_finished_document_is_settled_once_at_the_real_cost(self):
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx", b"WORD")
+        order = await self.make()
+        body, headers = self.upstream.requests[0]
+        self.assertEqual((API_KEY, self.cfg.api_version), (headers["x-api-key"], headers["anthropic-version"]))
+        self.assertNotIn("anthropic-beta", headers)
+        self.assertEqual({API_KEY}, self.upstream.keys, "做檔、讀檔案資訊都用乾爹工作區的金鑰")
+        self.assertEqual("做檔規則", body["system"][0]["text"])
+        rows = self.document_rows()
+        self.assertEqual([(cu.SETTLED, USUAL_COST)], [(r["status"], r["cost"]) for r in rows])
+        self.assertEqual(cd.DELIVERED, self.store.rows[order.order_id]["status"])
+        self.assertEqual([("ok", None)], self.outcomes)
+
+    async def test_the_money_guard_closes_the_stream(self):
+        """這份的上限夾住：第一步的輸入 15 萬 × 2 加上輸出上限 4 萬 × 10 就是 0.7，超過上限 0.6 就關；記的是 0.6，不是 0.7。"""
+        self.cfg = doc_config(formats={"docx": ClaudeDocumentFormat(cap_usd=0.6)}, later_steps_usd=0.0)
+        self.upstream.scripts.append({"events": start(usage={"input_tokens": 150_000, "output_tokens": 1})
+                                      + bash(0, "python build.py") + result(1) + bash(2, "ls"), "hang": True})
+        order = await self.make()
+        await self.until(lambda: self.upstream.closed_early == 1)   # 關了上游
+        self.assertEqual({"docx": "超過這份的上限"}, self.delivery().failed)
+        rows = self.document_rows()
+        self.assertEqual(1, len(rows))
+        self.assertEqual(cu.SETTLED, rows[0]["status"])
+        self.assertLessEqual(rows[0]["cost"], order.reservation.estimate_usd, "記帳不超過預扣")
+        self.assertAlmostEqual(0.6, rows[0]["cost"], places=4, msg="照偏高的估計結算一次，最多記到這次能花的")
+        self.assertEqual("usd_cap", order.reasons["docx"])
+
+    async def test_a_guard_stop_never_books_more_than_the_reservation(self):
+        """乾爹剩的額度夾住（預扣比這份的上限少）：守門關掉時記的不超過預扣，原因講額度不夠。"""
+        self.spend(9.4)
+        self.upstream.scripts.append({"events": start(usage={"input_tokens": 150_000, "output_tokens": 1})
+                                      + bash(0, "python build.py") + result(1) + bash(2, "ls"), "hang": True})
+        order = await self.make()
+        await self.until(lambda: self.upstream.closed_early == 1)
+        self.assertEqual("low_budget", order.reasons["docx"])
+        self.assertEqual({"docx": "剩的額度不夠做完這份"}, self.delivery().failed)
+        rows = self.document_rows()
+        self.assertEqual(1, len(rows))
+        self.assertAlmostEqual(0.6, order.reservation.estimate_usd, places=5)
+        self.assertLessEqual(rows[0]["cost"], order.reservation.estimate_usd, "記帳不超過預扣")
+        self.assertLessEqual(self.ledger.spent(cu.SPONSOR, SPONSOR_ID), 10.0, "乾爹不會被記到超過上限")
+
+    async def test_a_clamped_request_with_the_real_server_prefix_finishes(self):
+        """伺服器替程式執行與技能加的提示詞讓第一步比本文大好幾千 token（實測約 6 千、照快取寫算）：剩的錢只夠夾過的
+        輸出上限時，守門不會在第一個區塊就關掉；做完照實際用量結算，不超過預扣。"""
+        self.spend(9.62)
+        server_start = {"input_tokens": 3, "cache_creation_input_tokens": 12_000, "cache_read_input_tokens": 0,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 12_000, "ephemeral_1h_input_tokens": 0},
+                        "output_tokens": 1}
+        final = {"input_tokens": 12, "cache_creation_input_tokens": 20_000, "cache_read_input_tokens": 30_000,
+                 "output_tokens": 5_000}
+        self.upstream.scripts.append({"events": start(usage=server_start) + bash(0, "python build.py")
+                                      + result(1) + bash(2, 'cp document.docx "$OUTPUT_DIR/"') + result(3, "file_1")
+                                      + text(4, "做好了") + end(usage=final)})
+        self.upstream.add_file("file_1", "document.docx", b"WORD")
+        order = await self.make()
+        body = self.upstream.requests[0][0]
+        self.assertLess(body["max_tokens"], 40_000, "輸出上限照剩的錢夾過")
+        self.assertEqual({}, order.reasons)
+        self.assertEqual([("docx", b"WORD")], [(f.fmt, f.data) for f in self.delivery().files])
+        rows = self.document_rows()
+        self.assertEqual(cu.SETTLED, rows[0]["status"])
+        self.assertLessEqual(rows[0]["cost"], order.reservation.estimate_usd)
+        self.assertAlmostEqual(0.0000240 + 0.05 + 0.003 + 0.05, rows[0]["cost"], places=6, msg="照實際用量")
+
+    async def test_reading_a_picture_back_is_stopped_before_its_result(self):
+        self.upstream.scripts.append({"events": start() + bash(0, "python build.py") + result(1)
+                                      + bash(2, "base64 /tmp/out/page1.png | head -c 100") + result(3, "file_leak"),
+                                      "hang": True})
+        order = await self.make(formats=("pptx",))
+        await self.until(lambda: self.upstream.closed_early == 1)
+        self.assertEqual({"pptx": "沒照規則做（想把頁面轉成圖檢查），先停下來了"}, self.delivery().failed)
+        self.assertNotIn("file_leak", order.file_ids, "那一步的結果沒讀")
+        self.assertEqual(1, len(self.upstream.requests), "不續跑")
+
+    async def test_too_many_steps_stop_the_stream(self):
+        self.cfg = doc_config(max_steps=2)
+        self.upstream.scripts.append({"events": start() + bash(0, "a") + result(1) + bash(2, "b") + result(3)
+                                      + bash(4, "c") + result(5, "file_late"), "hang": True})
+        order = await self.make()
+        self.assertEqual("step_cap", order.reasons["docx"])
+        await self.until(lambda: self.upstream.closed_early == 1)
+        self.assertNotIn("file_late", order.file_ids)
+
+    async def test_pause_turn_continues_in_the_same_container_and_settles_once(self):
+        self.upstream.scripts.append({"events": start(container="cont_1") + bash(0, "python build.py") + result(1)
+                                      + end("pause_turn", usage={"input_tokens": 1000, "output_tokens": 500},
+                                            container="cont_1")})
+        self.upstream.scripts.append(made("file_1", usage={"input_tokens": 2000, "output_tokens": 1000}))
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.make()
+        first, second = (body for body, _ in self.upstream.requests)
+        self.assertEqual({"skills": [cd.skill_ref("docx")]}, first["container"])
+        self.assertEqual({"id": "cont_1", "skills": [cd.skill_ref("docx")]}, second["container"])
+        self.assertEqual(2, len(second["messages"]))
+        self.assertEqual("assistant", second["messages"][1]["role"])
+        self.assertEqual([block["type"] for block in second["messages"][1]["content"]],
+                         ["server_tool_use", "bash_code_execution_tool_result"], "前一次的回應原樣接上")
+        self.assertEqual({"command": "python build.py"}, second["messages"][1]["content"][0]["input"])
+        rows = self.document_rows()
+        self.assertEqual([(cu.SETTLED, 0.021)], [(r["status"], round(r["cost"], 6)) for r in rows],
+                         "一張單一筆：0.002 + 0.005 + 0.004 + 0.01")
+        self.assertEqual(0.021, round(self.delivery().cost_usd, 6))
+        self.assertEqual({}, order.reasons)
+
+    async def test_pause_turn_stops_at_the_request_limit(self):
+        self.cfg = doc_config(max_requests=2)
+        for _ in range(3):
+            self.upstream.scripts.append({"events": start(container="cont_1") + bash(0, "x") + result(1)
+                                          + end("pause_turn", container="cont_1")})
+        order = await self.make()
+        self.assertEqual(2, len(self.upstream.requests))
+        self.assertEqual("step_cap", order.reasons["docx"])
+
+    async def test_the_output_limit_follows_the_money_left(self):
+        self.spend(9.5)
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        await self.make()
+        body = self.upstream.requests[0][0]
+        tokens_in = cd.input_tokens({**body, "max_tokens": 0})
+        first_step = (tokens_in + self.cfg.server_prompt_tokens) * 2.5 / 1_000_000
+        expected = int((0.5 - first_step - self.cfg.later_steps_usd) / 10 * 1_000_000)
+        self.assertLess(body["max_tokens"], 40_000)
+        self.assertAlmostEqual(expected, body["max_tokens"], delta=1,
+                               msg="剩 0.5：扣掉第一步（本文加伺服器的提示詞，照快取寫）與替之後幾步留的，剩下的才是輸出")
+
+    async def test_too_little_for_a_useful_output_is_not_sent(self):
+        self.cfg = doc_config(min_output_tokens=30_000, formats={"docx": ClaudeDocumentFormat(cap_usd=0.4)})
+        order = await self.make()
+        self.assertEqual([], self.upstream.requests)
+        self.assertEqual("usd_cap", order.reasons["docx"])
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()], "沒送出去就撤銷預扣")
+        self.assertEqual(0.0, self.delivery().cost_usd)
+
+    async def test_running_out_of_a_clamped_output_is_about_money_not_length(self):
+        """輸出上限照剩的錢夾過、寫到上限停下：講額度不夠，不是內容太長（請乾爹精簡也沒用）。沒夾過的才是內容太長。"""
+        self.spend(9.5)
+        self.upstream.scripts.append({"events": start() + text(0, "寫到一半") + end("max_tokens")})
+        order = await self.make()
+        self.assertEqual("low_budget", order.reasons["docx"])
+        self.upstream.scripts.append({"events": start() + text(0, "寫到一半") + end("max_tokens")})
+        other = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id="222", ref="777")
+        second = await self.orders.open(feature="sponsor_chat", charge=other, thread_id=777, formats=("docx",),
+                                        title="", markdown="x", reply_targets=())
+        second.hand_over()
+        await self.finish(second)
+        self.assertEqual(40_000, self.upstream.requests[-1][0]["max_tokens"])
+        self.assertEqual("too_long", second.reasons["docx"])
+
+    async def test_money_for_the_second_format_runs_out_without_sending(self):
+        """預扣照剩的扣：第一種做完，剩的不夠第二種送一次，第二種不送、講額度不夠；結算只算送了的那次。"""
+        self.spend(9.5)
+        self.upstream.scripts.append(made("file_1", usage={"input_tokens": 1000, "output_tokens": 20_000}))
+        self.upstream.add_file("file_1", "document.docx", b"WORD")
+        order = await self.make(formats=("docx", "pdf"))
+        self.assertEqual(1, len(self.upstream.requests), "PDF 沒送")
+        self.assertEqual({"pdf": "low_budget"}, order.reasons)
+        self.assertEqual({"pdf": "剩的額度不夠做完這份"}, self.delivery().failed)
+        self.assertEqual([cu.SETTLED], [r["status"] for r in self.document_rows()])
+        self.assertAlmostEqual(0.202, self.document_rows()[0]["cost"], places=6)
+
+    async def test_an_upstream_error_releases_and_tells_the_owner(self):
+        self.upstream.scripts.append({"status": 401, "error": {"type": "error", "error": {
+            "type": "authentication_error", "message": "invalid x-api-key"}}})
+        order = await self.make()
+        self.assertEqual("upstream", order.reasons["docx"])
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()])
+        self.assertIn(("claude_api", "auth"), [(kind, key) for kind, key, _ in self.alerts])
+        self.assertIn("Claude 做檔的請求沒送成", next(text for kind, key, text in self.alerts if key == "auth"),
+                      "警報講是做檔，不是經轉送的請求")
+        self.assertEqual([("error", "auth")], self.outcomes)
+        self.assertEqual({"docx": "Claude 回錯，晚點再試"}, self.delivery().failed)
+
+    async def test_running_out_of_credit_asks_the_ledger_to_check(self):
+        check = mock.AsyncMock()
+        self.enterContext(mock.patch.object(self.ledger, "anote_credit_out", check))
+        self.upstream.scripts.append({"status": 400, "error": {"type": "error", "error": {
+            "type": "invalid_request_error", "message": "Your credit balance is too low to access the API."}}})
+        await self.make()
+        check.assert_awaited_once()
+
+
+# ── 挑檔、下載、刪除、交檔 ──
+
+class DeliveryTests(DocTestBase):
+    async def test_the_latest_file_of_a_format_is_delivered_and_all_are_deleted(self):
+        self.upstream.scripts.append(made("file_new", "file_old", "file_png"))
+        self.upstream.add_file("file_new", "document.pptx", b"NEW", created="2026-11-26T07:00:05.5Z")
+        self.upstream.add_file("file_old", "/tmp/outputs/document.pptx", b"OLD", created="2026-11-26T07:00:01Z")
+        self.upstream.add_file("file_png", "preview.png", b"PNG")
+        await self.make(formats=("pptx",))
+        self.assertEqual([("pptx", b"NEW")], [(f.fmt, f.data) for f in self.delivery().files])
+        self.assertEqual(["file_new"], self.upstream.content_gets, "只下載挑中的")
+        self.assertEqual({"file_new", "file_old", "file_png"}, set(self.upstream.deletes))
+
+    async def test_a_file_saved_before_the_model_stopped_working_is_sent_as_maybe_unfinished(self):
+        """交出檔之後又開始改（下一個工具呼叫），改到一半被步數上限停下：交的是改之前那份，照樣交、講可能沒做完；表上
+        記著原因（重啟後收這張單也講得出來）。被擋下的那個工具呼叫沒收進回應，但它已經開始動手了，也算。"""
+        cases = {
+            "改到一半被步數上限停下": (2, bash(2, "python fix_fonts.py") + result(3) + bash(4, "python fix_more.py"),
+                              True, "step_cap"),
+            "剛開始改就被擋下": (1, bash(2, "python fix_fonts.py"), True, "step_cap"),
+            "改了一步就斷線": (12, bash(2, "python fix_fonts.py") + result(3), False, "connection"),
+        }
+        for number, (label, (max_steps, after, hang, code)) in enumerate(cases.items()):
+            with self.subTest(label):
+                self.desk.deliveries.clear()
+                self.cfg = doc_config(max_steps=max_steps)
+                self.upstream.scripts.append({"events": start() + bash(0, 'cp document.pptx "$OUTPUT_DIR/"')
+                                              + result(1, f"file_{number}") + after, "hang": hang})
+                self.upstream.add_file(f"file_{number}", "document.pptx", b"OLD")
+                order = await self.make(formats=("pptx",))
+                delivery = self.delivery()
+                self.assertEqual([b"OLD"], [f.data for f in delivery.files])
+                self.assertEqual({"pptx": cd.REASONS[code]}, delivery.unfinished)
+                self.assertEqual({}, delivery.failed)
+                self.assertEqual({"pptx": code}, self.store.rows[order.order_id]["reasons"])
+
+    async def test_a_file_followed_only_by_a_check_or_by_closing_words_is_done(self):
+        """交出檔之後想轉成圖檢查被擋下：檔已經交了，算做完。交出檔之後只在寫說明字時斷線：它在收尾，也算做完。"""
+        cases = {"想轉圖檢查": (bash(2, "base64 /tmp/out/page1.png"), True),
+                 "寫說明字時斷線": (text(2, "做好了，共 8 頁"), False)}
+        for number, (label, (after, hang)) in enumerate(cases.items()):
+            with self.subTest(label):
+                self.desk.deliveries.clear()
+                self.upstream.scripts.append({"events": start() + bash(0, 'cp document.pptx "$OUTPUT_DIR/"')
+                                              + result(1, f"file_{number}") + after, "hang": hang})
+                self.upstream.add_file(f"file_{number}", "document.pptx", b"DONE")
+                order = await self.make(formats=("pptx",))
+                delivery = self.delivery()
+                self.assertEqual(([b"DONE"], {}, {}),
+                                 ([f.data for f in delivery.files], delivery.unfinished, delivery.failed))
+                self.assertEqual({}, self.store.rows[order.order_id]["reasons"])
+
+    async def test_a_file_over_the_upload_limit_is_not_downloaded(self):
+        self.desk.limit = 1000
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx", b"x" * 10, size=5000)
+        order = await self.make()
+        self.assertEqual({"docx": (5000, 1000)}, self.delivery().too_big)
+        self.assertEqual([], self.delivery().files)
+        self.assertEqual([], self.upstream.content_gets)
+        self.assertEqual(["file_1"], self.upstream.deletes)
+        self.assertEqual(cd.DELIVERED, self.store.rows[order.order_id]["status"])
+
+    async def test_no_place_to_deliver_still_deletes(self):
+        async def gone(order):
+            return None
+
+        self.desk.upload_limit = gone
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.make()
+        self.assertEqual([], self.desk.deliveries)
+        self.assertEqual([], self.upstream.content_gets)
+        self.assertEqual(["file_1"], self.upstream.deletes)
+        self.assertEqual(cd.UNDELIVERED, self.store.rows[order.order_id]["status"])
+
+    async def test_files_are_deleted_whether_or_not_posting_worked_and_leftovers_are_swept(self):
+        self.desk.result = False
+        self.upstream.scripts.append(made("file_ok", "file_stuck", "file_gone"))
+        self.upstream.add_file("file_ok", "document.docx")
+        self.upstream.add_file("file_stuck", "draft.docx", created="2026-11-26T06:00:00Z")
+        self.upstream.delete_status["file_stuck"] = 500
+        order = await self.make()
+        self.assertEqual(["file_ok", "file_stuck", "file_gone"], self.upstream.deletes)
+        row = self.store.rows[order.order_id]
+        self.assertEqual((cd.UNDELIVERED, ["file_stuck"]), (row["status"], row["file_ids"]),
+                         "404 算刪掉；刪不掉的留在表上")
+        await self.orders.sweep()
+        self.assertEqual(["file_stuck"], row["file_ids"], "結束還不到一小時的不清")
+        self.upstream.delete_status.clear()
+        self.wall += timedelta(hours=2)
+        await self.orders.sweep()
+        self.assertEqual([], row["file_ids"])
+        self.assertEqual("file_stuck", self.upstream.deletes[-1])
+
+    async def test_delivery_waits_for_the_answer_of_that_round(self):
+        never = asyncio.Event()
+
+        async def wait_forever(seconds):
+            await never.wait()
+
+        self.sleep = wait_forever
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.open(targets=(11, 12))
+        await self.until(lambda: order.status == cd.READY)
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+        self.assertEqual([], self.desk.deliveries, "回答還沒貼完：檔做好了也先不交")
+        order.hand_over([33])
+        order.hand_over([44])
+        await self.finish(order)
+        self.assertEqual([11, 12, 33], self.desk.deliveries[0][0], "回覆對象接上回答那則；只認第一次")
+
+    async def test_delivery_goes_ahead_after_waiting_too_long(self):
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.open()
+        with self.assertLogs(cd.logger, "WARNING") as logs:
+            await self.finish(order)
+        self.assertEqual(1, len(self.desk.deliveries))
+        self.assertIn("照樣交檔", "\n".join(logs.output))
+        self.assertGreaterEqual(self.clock.now(), 1000.0 + self.cfg.hold_max_seconds)
+
+    async def test_what_is_delivered(self):
+        self.spend(7.9)
+        markdown = "# 標題\n\n| 欄 | 值 |\n|---|---|\n| a | 1 |"
+        self.upstream.scripts.append(made("file_1", usage={"input_tokens": 1000, "output_tokens": 15_000}))
+        self.upstream.add_file("file_1", "document.docx", b"WORD")
+        order = await self.make(title='週報/第3週:草稿?' + "長" * 50, markdown=markdown)
+        delivery = self.delivery()
+        name = "週報第3週草稿" + "長" * 33
+        self.assertEqual([("docx", f"{name}.docx", b"WORD")], [(f.fmt, f.name, f.data) for f in delivery.files])
+        self.assertEqual(("md", f"{name}.md", markdown.encode("utf-8")),
+                         (delivery.draft.fmt, delivery.draft.name, delivery.draft.data))
+        self.assertEqual(0.152, round(delivery.cost_usd, 6))
+        self.assertEqual([(f"user:{SPONSOR_ID}", 0.8)], [(n.scope, n.ratio) for n in delivery.notices])
+        self.assertFalse(delivery.interrupted)
+        self.assertIsNone(order.markdown, "交完不留內容")
+        self.assertEqual("", order.title)
+
+
+# ── 表 ──
+
+class _RecordingCursor:
+    def __init__(self, db):
+        self.db = db
+
+    def execute(self, sql, params=()):
+        self.db.executed.append((sql, params))
+
+    def fetchone(self):
+        return self.db.rows[0] if self.db.rows else None
+
+    def fetchall(self):
+        return list(self.db.rows)
+
+
+class _RecordingDb:
+    def __init__(self):
+        self.executed = []
+        self.rows = []
+
+    @contextlib.contextmanager
+    def pgvector_cursor(self, *, commit=False):
+        yield _RecordingCursor(self)
+
+
+class StoreTests(DocTestBase):
+    def test_the_table_never_holds_the_content_or_the_title(self):
+        db = _RecordingDb()
+        store = cd.DocumentStore(db=db)
+        order = cd.DocOrder(order_id="doc-1", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
+                            formats=("docx", "pdf"), reply_targets=[11], title="秘密標題", markdown="秘密內容",
+                            status=cd.MAKING,
+                            reservation=cu.Reservation(id=7, charge=self.charge, estimate_usd=3.0, period_start=NOW,
+                                                       period_end=NOW))
+        store.add(order)
+        sql, params = db.executed[-1]
+        self.assertEqual(sql, cd._SQL_ADD)
+        self.assertEqual(("doc-1", "sponsor_chat", int(SPONSOR_ID), str(THREAD), THREAD, [11], ["docx", "pdf"],
+                          cd.MAKING, 7), params)
+        for value in params:
+            self.assertNotIn("秘密", str(value))
+        columns = set(cd._COLUMNS)
+        self.assertFalse(columns & {"title", "content", "markdown"}, "表沒有內容與標題的欄位")
+        store.update("doc-1", status=cd.READY, reasons={"pdf": "no_file"}, spent_usd=0.5, finished=True)
+        sql, params = db.executed[-1]
+        self.assertIn("reasons = %s::jsonb", sql)
+        self.assertIn("finished_at = now()", sql)
+        self.assertEqual(('{"pdf": "no_file"}', 0.5, cd.READY, "doc-1"), params)
+        with self.assertRaises(ValueError):
+            store.update("doc-1", markdown="x")
+
+    def test_a_row_reads_back(self):
+        db = _RecordingDb()
+        db.rows = [("doc-1", "sponsor_chat", 111, "555", 555, [11, 22], ["docx"], cd.READY, {"pdf": "no_file"}, 7,
+                    ["file_1"], 0.5, NOW, None)]
+        row = cd.DocumentStore(db=db).get("doc-1")
+        self.assertEqual(("111", [11, 22], ("docx",), {"pdf": "no_file"}, 7, ["file_1"], 0.5),
+                         (row.user_id, row.reply_targets, row.formats, row.reasons, row.reservation_id, row.file_ids,
+                          row.spent_usd))
+
+    async def test_file_ids_are_written_as_soon_as_they_appear(self):
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.make()
+        writes = [fields for oid, op, fields in self.store.history if oid == order.order_id and op == "update"]
+        self.assertEqual({"file_ids": ["file_1"]}, writes[0], "做出來就寫表（bot 這時重啟還刪得到）")
+        self.assertEqual(cd.READY, writes[1]["status"])
+        added = next(row for oid, op, row in self.store.history if op == "add")
+        self.assertEqual(cd.MAKING, added["status"])
+
+
+# ── 重啟、刪串 ──
+
+class RecoveryTests(DocTestBase):
+    async def test_unfinished_orders_are_closed_after_a_restart(self):
+        reservation = self.ledger.reserve_up_to(self.charge, 1.5, 0.2)
+        self.store.put(order_id="doc-making", status=cd.MAKING, reservation_id=reservation.id, file_ids=["file_m"],
+                       reply_targets=[11])
+        self.upstream.add_file("file_m", "document.docx")
+        self.store.put(order_id="doc-ready", status=cd.READY, file_ids=["file_r"], reply_targets=[7, 8], spent_usd=0.05,
+                       reasons={})
+        self.upstream.add_file("file_r", "document.docx", b"READY")
+        self.store.put(order_id="doc-live", status=cd.MAKING, reservation_id=None, file_ids=["file_live"])
+        self.orders._mine.add("doc-live")    # 這個行程開的單
+        self.store.put(order_id="doc-partial", status=cd.READY, file_ids=["file_p"], reply_targets=[9],
+                       formats=("pptx",), reasons={"pptx": "timeout"})
+        self.upstream.add_file("file_p", "document.pptx", b"PART")
+        await self.orders.recover()
+        row = next(r for r in self.document_rows() if r["id"] == reservation.id)
+        self.assertEqual((cu.SETTLED, 1.5), (row["status"], row["cost"]), "做到一半的照預扣額結算")
+        making = self.store.rows["doc-making"]
+        self.assertEqual((cd.INTERRUPTED, 1.5, []), (making["status"], making["spent_usd"], making["file_ids"]))
+        interrupted = next(d for targets, _, d in self.desk.deliveries if d.interrupted)
+        self.assertEqual((True, 1.5, [], None), (interrupted.reserved_cost, interrupted.cost_usd, interrupted.files,
+                                                  interrupted.draft))
+        ready = next((targets, d) for targets, _, d in self.desk.deliveries if targets == [7, 8])
+        self.assertEqual(([7, 8], [b"READY"], 0.05, {}),
+                         (ready[0], [f.data for f in ready[1].files], ready[1].cost_usd, ready[1].unfinished))
+        self.assertEqual("文件-1126.docx", ready[1].files[0].name, "重啟後沒有標題")
+        self.assertEqual(cd.DELIVERED, self.store.rows["doc-ready"]["status"])
+        partial = next(d for targets, _, d in self.desk.deliveries if targets == [9])
+        self.assertEqual(([b"PART"], {"pptx": "做太久"}), ([f.data for f in partial.files], partial.unfinished),
+                         "表上留著原因、又有檔：做到一半停下的那份，照樣交、講可能沒做完")
+        self.assertEqual({"file_m", "file_r", "file_p"}, set(self.upstream.deletes))
+        self.assertEqual(cd.MAKING, self.store.rows["doc-live"]["status"], "這個行程開的單不動")
+        await self.orders.recover()
+        self.assertEqual(3, len(self.desk.deliveries), "收過的不再收")
+
+    async def test_an_order_this_process_just_closed_is_not_recovered_from_an_older_read(self):
+        """每小時的清理讀表時，剛收完的單最後那次寫表還沒進去（讀到的還是做檔中）、記憶體裡已經拿掉：不當成重啟留下的
+        再收一次（不再結一次、不貼「做檔中斷」）。"""
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.make()
+        self.assertIsNone(self.orders.active(THREAD))
+        self.store.rows[order.order_id]["status"] = cd.MAKING
+        await self.orders.recover()
+        self.assertEqual(1, len(self.desk.deliveries))
+        self.assertFalse(any(d.interrupted for _, _, d in self.desk.deliveries))
+        self.assertEqual([(cu.SETTLED, USUAL_COST)], [(r["status"], r["cost"]) for r in self.document_rows()])
+
+    async def test_a_cancelled_open_whose_record_failed_is_written_later_not_charged(self):
+        """開單途中串被刪：撤掉預扣、記取消；記取消那次寫不進表時，這個行程之後補寫，不會被當成做到一半照預扣額結算。"""
+        gate = asyncio.Event()
+        real = self.ledger.areserve_up_to
+
+        async def slow(*args, **kwargs):
+            await gate.wait()
+            return await real(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(self.ledger, "areserve_up_to", slow))
+        real_update = self.store.update
+
+        def down_at_the_end(order_id, *, finished=False, **fields):
+            if finished:
+                raise cd.DocumentStoreError("down")
+            return real_update(order_id, finished=finished, **fields)
+
+        self.store.update = down_at_the_end
+        opening = asyncio.ensure_future(self.open())
+        await asyncio.sleep(0.01)
+        await self.orders.cancel_thread(THREAD)
+        gate.set()
+        self.assertEqual("做不了：這串已經不在了", await asyncio.wait_for(opening, 5))
+        order_id = next(iter(self.store.rows))
+        await self.until(lambda: self.document_rows() and self.document_rows()[0]["status"] == cu.RELEASED)
+        await self.until(lambda: order_id in self.orders._unrecorded)
+        self.store.update = real_update
+        await self.orders.recover()
+        self.assertEqual(cd.CANCELLED, self.store.rows[order_id]["status"])
+        self.assertEqual([], self.desk.deliveries, "沒貼「做檔中斷」")
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()], "沒照預扣額結算")
+
+
+    async def test_a_final_status_that_was_not_written_is_written_later_not_delivered_again(self):
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        real = self.store.update
+
+        def down_at_the_end(order_id, *, finished=False, **fields):
+            if finished:
+                raise cd.DocumentStoreError("down")
+            return real(order_id, finished=finished, **fields)
+
+        self.store.update = down_at_the_end
+        order = await self.make()
+        self.assertEqual(cd.READY, self.store.rows[order.order_id]["status"], "最後那次沒寫進去")
+        await self.orders.recover()
+        self.assertEqual(1, len(self.desk.deliveries), "表還是寫不進去：收完的不當成沒交、不再交一次")
+        self.store.update = real
+        await self.orders.recover()
+        self.assertEqual(1, len(self.desk.deliveries))
+        self.assertEqual((cd.DELIVERED, []), (self.store.rows[order.order_id]["status"],
+                                               self.store.rows[order.order_id]["file_ids"]))
+
+
+class CancelTests(DocTestBase):
+    async def test_a_cancel_during_the_settlement_settles_once_without_a_false_alert(self):
+        """結算已經寫進帳、還沒回來時串被刪：等它回來、照它記，收尾不再結一次（帳會說那筆不在了，群主收到假警報）。"""
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        real = self.ledger.asettle
+        calls, entered, gate = [], asyncio.Event(), asyncio.Event()
+
+        async def slow_settle(reservation, parts):
+            calls.append(reservation.id)
+            settled = await real(reservation, parts)
+            entered.set()
+            await gate.wait()
+            return settled
+
+        self.enterContext(mock.patch.object(self.ledger, "asettle", slow_settle))
+        order = await self.open()
+        order.hand_over()
+        await asyncio.wait_for(entered.wait(), 5)
+        cancelling = asyncio.ensure_future(self.orders.cancel_thread(THREAD))
+        await asyncio.sleep(0.01)
+        gate.set()
+        await asyncio.wait_for(cancelling, 5)
+        self.assertEqual(1, len(calls), "結過的不再結")
+        self.assertNotIn("doc_ledger", [key for _, key, _ in self.alerts])
+        self.assertEqual([(cu.SETTLED, USUAL_COST)], [(r["status"], r["cost"]) for r in self.document_rows()])
+        self.assertEqual((cd.CANCELLED, USUAL_COST), (self.store.rows[order.order_id]["status"],
+                                                      self.store.rows[order.order_id]["spent_usd"]))
+        self.assertEqual([], self.desk.deliveries)
+
+    async def test_a_cancel_during_the_release_still_releases(self):
+        """沒有用量要撤銷預扣時串被刪：撤銷照樣做完，預扣不會一直掛著（掛著會一直算在乾爹的已用裡）。"""
+        self.upstream.scripts.append({"status": 401, "error": {"type": "error", "error": {
+            "type": "authentication_error", "message": "x"}}})
+        real = self.ledger.arelease
+        entered, gate = asyncio.Event(), asyncio.Event()
+
+        async def slow_release(reservation):
+            entered.set()
+            await gate.wait()
+            await real(reservation)
+
+        self.enterContext(mock.patch.object(self.ledger, "arelease", slow_release))
+        await self.open()
+        await asyncio.wait_for(entered.wait(), 5)
+        cancelling = asyncio.ensure_future(self.orders.cancel_thread(THREAD))
+        await asyncio.sleep(0.01)
+        gate.set()
+        await asyncio.wait_for(cancelling, 5)
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()])
+
+    async def test_deleting_the_thread_stops_settles_and_does_not_deliver(self):
+        self.upstream.scripts.append({"events": start(usage={"input_tokens": 1000, "output_tokens": 1})
+                                      + bash(0, "cp document.docx $OUTPUT_DIR") + result(1, "file_1"), "hang": True})
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.open()
+        await asyncio.wait_for(self.upstream.pinging.wait(), 5)
+        await asyncio.sleep(0.05)   # 讓 bot 這邊讀到開頭的用量與檔案編號
+        await self.orders.cancel_thread(THREAD)
+        self.assertTrue(order.task.done())
+        await self.until(lambda: self.upstream.closed_early == 1)
+        self.assertEqual([], self.desk.deliveries)
+        self.assertEqual(["file_1"], self.upstream.deletes)
+        self.assertEqual(cd.CANCELLED, self.store.rows[order.order_id]["status"])
+        self.assertEqual([cu.SETTLED], [r["status"] for r in self.document_rows()], "照已收的用量結算")
+        self.assertIsNone(self.orders.active(THREAD))
+
+    async def test_a_shutdown_leaves_the_order_for_the_restart(self):
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        order = await self.open()
+        await asyncio.wait_for(self.upstream.pinging.wait(), 5)
+        order.task.cancel()
+        await asyncio.wait({order.task})
+        self.assertEqual(cd.MAKING, self.store.rows[order.order_id]["status"])
+        self.assertEqual([cu.RESERVED], [r["status"] for r in self.document_rows()], "預扣留著，重啟後照預扣額結算")
+        self.assertEqual([], self.upstream.deletes)
+
+
+# ── 給模型叫的工具 ──
+
+class ToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.round = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        self.opened = mock.AsyncMock(return_value="做不了：做檔暫停中")
+        self.orders = SimpleNamespace(settings=lambda: doc_config(max_markdown_chars=1000), open=self.opened)
+        self.charge = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id=SPONSOR_ID, ref=str(THREAD))
+        self.tools = cd.DocumentTools(self.orders, feature="sponsor_chat", charge=self.charge, round=self.round,
+                                      formats=("docx", "pdf"), instructions="【做檔】")
+
+    async def call(self, **args) -> str:
+        return await self.tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps(args, ensure_ascii=False))
+
+    async def test_the_arguments_are_checked_before_opening(self):
+        self.assertEqual("做不了：內容太長（上限 1000 字），精簡一點再交", await self.call(content_markdown="字" * 1001))
+        self.assertIn("content_markdown 是空的", await self.call(content_markdown="  "))
+        self.assertEqual("做不了：只能做 Word、PDF、簡報", await self.call(content_markdown="x", formats=["xlsx"]))
+        self.assertEqual("做不了：簡報目前沒開放，現在可以做Word、PDF",
+                         await self.call(content_markdown="x", formats=["pptx"]))
+        self.opened.assert_not_awaited()
+
+    async def test_formats_as_a_string_or_missing(self):
+        await self.call(content_markdown="  # x  ", formats="DOCX, pdf、docx", title="週報")
+        kwargs = self.opened.await_args.kwargs
+        self.assertEqual((["docx", "pdf"], "# x", "週報", THREAD, [11], "sponsor_chat"),
+                         (kwargs["formats"], kwargs["markdown"], kwargs["title"], kwargs["thread_id"],
+                          kwargs["reply_targets"], kwargs["feature"]))
+        await self.call(content_markdown="x", title=3)
+        self.assertEqual((["docx"], ""), (self.opened.await_args.kwargs["formats"], self.opened.await_args.kwargs["title"]))
+
+    async def test_the_room_kept_for_the_round_goes_to_the_order(self):
+        tools = cd.DocumentTools(self.orders, feature="sponsor_chat", charge=self.charge, round=self.round,
+                                 formats=("docx",), instructions="", keep_usd=1.0)
+        await tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps({"content_markdown": "x"}))
+        self.assertEqual(1.0, self.opened.await_args.kwargs["keep_usd"])
+
+    async def test_an_opened_order_joins_the_round_and_the_answer_is_plain_text(self):
+        order = cd.DocOrder(order_id="doc-1", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
+                            formats=("docx", "pdf"))
+        self.opened.return_value = order
+        reply = await self.call(content_markdown="x", formats=["docx", "pdf"])
+        self.assertTrue(reply.startswith("已開始做（Word、PDF）。做好會另外貼在串裡"), reply)
+        with self.assertRaises(ValueError):
+            json.loads(reply)
+        self.assertEqual([order], self.round.orders)
+        self.opened.return_value = "做不了：正在做另一份，做好再請她做"
+        self.assertEqual("做不了：正在做另一份，做好再請她做", await self.call(content_markdown="y"))
+        self.assertEqual([order], self.round.orders)
+
+    async def test_an_unexpected_error_is_one_sentence(self):
+        self.opened.side_effect = RuntimeError("boom")
+        with self.assertLogs(cd.logger, "WARNING"):
+            self.assertEqual("做不了：做檔服務出錯了，晚點再試", await self.call(content_markdown="x"))
+        self.assertIn("沒有名為", await self.tools.execute("other", "{}"))
+        self.assertEqual([cd.DOCUMENT_TOOL], self.tools.tools)
+        self.assertEqual("【做檔】", self.tools.instructions)
+
+    def test_finishing_a_round_hands_every_order_over_once(self):
+        orders = [cd.DocOrder(order_id=f"doc-{i}", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
+                              formats=("docx",), reply_targets=[11]) for i in range(2)]
+        self.round.orders.extend(orders)
+        self.round.finish([22])
+        self.round.finish([33])
+        self.assertEqual([[11, 22], [11, 22]], [o.reply_targets for o in orders])
+        self.assertTrue(all(o.handed_over.is_set() for o in orders))
+
+
+class AlertTests(DocTestBase):
+    async def test_each_alert_clears_on_the_next_order_that_gets_past_it(self):
+        """群主改好設定、帳或表恢復之後，下一張開得過那一步的單就解除那一把（不必等 bot 重啟或按重測）。"""
+        resolved = []
+        self.enterContext(mock.patch.object(owner_alerts, "resolve", lambda kind, key: resolved.append((kind, key))))
+        self.rules = ""
+        self.assertEqual("做不了：做檔服務沒設定好，晚點再試", await self.open())
+        self.assertEqual([], resolved)
+        self.rules = "r"
+        self.store.fail_add = True
+        self.assertEqual("做不了：記錄寫不進去，晚點再試", await self.open())
+        self.assertEqual([(cd.ALERT_KIND, "doc_setup"), (cd.ALERT_KIND, "doc_ledger")], resolved)
+        self.store.fail_add = False
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        await self.make()
+        self.assertIn((cd.ALERT_KIND, "doc_store"), resolved)
+        self.assertEqual(3, resolved.count((cd.ALERT_KIND, "doc_ledger")), "預扣成了兩次、結算成了一次")
+
+    def test_setup_problems_checks_the_open_formats_without_an_order(self):
+        self.assertEqual([], self.orders.setup_problems(self.cfg))
+        self.rules = ""
+        self.cfg = doc_config(model="not-listed")
+        problems = self.orders.setup_problems(self.cfg)
+        self.assertEqual(2, len(problems), problems)
+        self.assertIn("not-listed", problems[0])
+
+
+class ChatJobUntouchedTests(DocTestBase):
+    async def test_the_chat_job_in_the_relay_is_not_touched(self):
+        job = llm_proxy.RelayJob(charge=cu.Charge(cu.SPONSOR, "sponsor_chat", user_id=SPONSOR_ID, ref=str(THREAD)),
+                                 model=MODEL, budget_usd=1.0, max_output_tokens=16000)
+        llm_proxy.RELAY_JOBS.register("chat-doc-test", job)
+        self.addCleanup(llm_proxy.RELAY_JOBS.unregister, "chat-doc-test")
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        await self.make()
+        self.upstream.scripts.append({"status": 401, "error": {"type": "error", "error": {
+            "type": "authentication_error", "message": "x"}}})
+        await self.make()
+        self.switch.claude_document_mode = "off"
+        self.assertEqual("做不了：做檔暫停中", await self.open())
+        self.assertEqual((None, None, 0.0, 0), (job.failure, job.refusal, job.spent_usd, job.settling))
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.WARNING)
+    unittest.main()

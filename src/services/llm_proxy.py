@@ -3,7 +3,9 @@
 一律經這裡，金鑰、記帳、預算都在 bot。
 
 架構定位：服務層（`services`），不 import discord。上層：`services.notify_server`（把路由掛到它的 aiohttp app）；
-插話、/askai（`claude_web_fallback`）；狀態面板（`probe_keys`）。下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、
+插話、/askai（`claude_web_fallback`）；狀態面板（`probe_keys`）；bot 的工具端點（`services.hermes_tools`：`RELAY_JOBS`、
+比對鍵）；做檔（`services.claude_documents`：`note_upstream_error`）。
+下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、
 `llm.client.gpu_gate`（閘門）、`llm.retrievers.intel`（請 search-mcp 打 Claude 網搜）、`llm.retrievers.web.tools`（網搜請求的樣子）。
 
 介面：
@@ -16,6 +18,8 @@
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
+- `note_upstream_error(status, data, workspace, via=)`：Anthropic 回錯時分類、帳號類的通知群主（`via` 寫哪一種請求）、
+  記 Claude 狀態；回錯誤種類。轉送端點與做檔共用。
 - `CHAT_TOOL_GAPS`（`ChatToolGaps`）：對話工作的請求少了哪些授權給那件的工具、從什麼時候開始少（`current()` → `ToolGap`），
   狀態面板「Claude API」那一項讀。
 - `RELAY_JOBS.claim_tool_call(tool, key, max_age=)` → `Claimed`／`Ambiguous`／`NO_MATCH`：bot 的工具端點收到 Hermes 叫的工具時，
@@ -872,16 +876,16 @@ def _classify_upstream(status: int, data: bytes) -> ClaudeCallError:
     return classify_status(status, str(error.get("message") or ""), details.get("error_code"))
 
 
-def _note_upstream_error(status: int, data: bytes, workspace: str) -> str:
+def note_upstream_error(status: int, data: bytes, workspace: str, *, via: str = "經轉送的請求") -> str:
     """上游回錯時：帳號那邊的錯（`_ACCOUNT_ERRORS`）通知群主，整個組織用不了的、或乾爹工作區自己的上限與金鑰，再記進
     Claude 狀態（交辦研究照它停收單：研究記在乾爹工作區，夜間工作區的金鑰壞了不該擋研究）；其他 5xx 照舊只記狀態碼；
-    其他 4xx 多半是這一個請求的問題，只留 log。"""
+    其他 4xx 多半是這一個請求的問題，只留 log。回錯誤的種類。`via` 寫進警報：哪一種請求沒送成（群主照它找是哪條路）。"""
     error = _classify_upstream(status, data)
     kind = error.kind
     if kind in _ACCOUNT_ERRORS:
         if kind in _ORG_ERRORS or workspace == SPONSOR:
             note_claude_outcome(kind, alert=True)
-        owner_alerts.emit("claude_api", kind, f"Claude API 回錯（{kind}，HTTP {status}），經轉送的請求沒送成："
+        owner_alerts.emit("claude_api", kind, f"Claude API 回錯（{kind}，HTTP {status}），{via}沒送成："
                                               f"{str(error)[:200]}")
     elif status >= 500:
         note_claude_outcome(f"relay_{status}")
@@ -1217,7 +1221,7 @@ class ClaudeRelay:
                        job_outcome: bool = True) -> web.StreamResponse:
         """送到上游、回應原樣交回，用量記在 `job`。`meter` 給了就用它讀用量（呼叫端之後要看回應內容時），
         沒給照 `job.model` 新建；`feature` 是 `llm_usage` 那行的功能名；`unfinished`：串流中途斷掉、沒收到最後的用量時
-        改照這份結算（不給就照已經收到的那部分）。上游回錯時照錯誤種類判斷要不要通知群主（`_note_upstream_error`）。
+        改照這份結算（不給就照已經收到的那部分）。上游回錯時照錯誤種類判斷要不要通知群主（`note_upstream_error`）。
         `job_outcome`：這次的結果（沒送成的原因、被擋下）記不記在那件工作上；Claude 網搜備援不記，它失敗不代表那件工作
         打不到 Claude。"""
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
@@ -1231,7 +1235,7 @@ class ClaudeRelay:
                     outcome = "release"
                     data = await upstream.read()
                     logger.warning("Claude 轉送：上游回 %s job=%s：%s", upstream.status, job_id, data[:300])
-                    kind = _note_upstream_error(upstream.status, data, job.charge.workspace)
+                    kind = note_upstream_error(upstream.status, data, job.charge.workspace)
                     if kind == "credit":
                         await self.ledger.anote_credit_out()
                     if job_outcome:

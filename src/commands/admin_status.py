@@ -11,12 +11,13 @@
   `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
   `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、`services.llm_proxy.CHAT_TOOL_GAPS`（Hermes 對話
   工作的請求少了哪些授權的工具）、重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
-  與 `services.hermes_jobs.HermesJobs.probe_chat`、`sys_settings.tool_access.table_problem`（工具授權表的問題）、
+  與 `services.hermes_jobs.HermesJobs.probe_chat`、`services.claude_documents`（做檔的開關與正在做幾張、重測時查設定、
+  用量帳與做檔單的表）、`sys_settings.tool_access.table_problem`（工具授權表的問題）、
   主機上跑的每日備份（`scripts/backup_daily.py`）寫的狀態檔 `LOGS_DIR/backup_status.json`、
   `OwnerAlertCommands.foreign_guilds`（別人的伺服器與處置；用 `get_cog` 取，它 import 這裡）。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的十四項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的十五項（模型後端由 owner_alert_commands 自己登記）。
 - `check_backup()`：看一次備份狀態檔，紅了私訊群主一次、回到綠解除（`discord_bot` 用 `periodic` 每 `BACKUP_CHECK_SECONDS` 秒叫一次）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
@@ -62,7 +63,7 @@ from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
-from services import claude_usage, llm_proxy, llm_service, notify_server
+from services import claude_documents, claude_usage, llm_proxy, llm_service, notify_server
 from services.hermes_jobs import HermesJobs
 from services.llm_proxy import ClaudeRelay
 from services.events import event_scheduler
@@ -93,7 +94,8 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
-              "intel", image_reader.ALERT_KIND, "claude_api", "claude_budget", "knowledge", "backup", "foreign_guilds", "settings")
+              "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget", "knowledge", "backup",
+              "foreign_guilds", "settings")
 _ICON = {"alert": "🔴", "watch": "🟡", "ok": "🟢"}
 _LEVEL_WORD = {"alert": "要處理", "watch": "觀察", "ok": "正常"}
 #: 爬蟲各來源多久沒推送算有事（秒）：公告每 15 分鐘推一次（0 筆也推），其他每小時
@@ -602,6 +604,43 @@ async def claude_api_retest(bot, key: str) -> RetestResult:
     return RetestResult(ok, status.text)
 
 
+#: 轉送端點的警報裡，下一件交辦研究或夜間的請求沒問題時會自己解除的那幾把
+_RELAY_SELF_CLEARING = ("default_tool_search", "default_tools")
+
+
+def claude_relay_status(bot) -> Status:
+    """做檔的開關與乾爹串正在做幾張（記憶體裡的數）；轉送端點與做檔的警報由 `owner_alerts.status_of` 蓋上去。不打網路。"""
+    mode = switches.current().claude_document_mode
+    making = claude_documents.get_document_orders().busy("sponsor_chat")
+    return Status("ok", f"做檔開關 {mode}；乾爹串正在做 {making} 張")
+
+
+async def claude_relay_retest(bot, key: str) -> RetestResult:
+    """做檔的三把各自重查：設定（跟開單前同一份檢查）、用量帳（讀一次今天的額度）、做檔單的表（讀一次還沒收完的單）。
+    轉送端點那幾把要等 Hermes 再送請求才看得出來，沒辦法主動測：預設 profile 的兩把下一件請求沒問題時自己解除；其他的
+    按了就解除，再發生會再通知。"""
+    orders = claude_documents.get_document_orders()
+    if key in ("doc_setup", "*"):
+        problems = orders.setup_problems(claude_documents.document_settings())
+        return RetestResult(not problems, "；".join(problems) or "做檔的設定齊了")
+    if key == "doc_ledger":
+        try:
+            await claude_usage.get_ledger().abudget_today()
+        except claude_usage.LedgerError as exc:
+            return RetestResult(False, f"用量帳讀不到：{exc}")
+        return RetestResult(True, "用量帳讀得到")
+    if key == "doc_store":
+        try:
+            await asyncio.to_thread(orders.store.unfinished)
+        except claude_documents.DocumentStoreError as exc:
+            return RetestResult(False, f"做檔單的表讀不到：{exc}")
+        return RetestResult(True, "做檔單的表讀得到")
+    if key in _RELAY_SELF_CLEARING:
+        return RetestResult(False, "要等 Hermes 再送請求才看得出來：下一件交辦研究或夜間的請求沒問題時自動解除",
+                            untested=True)
+    return RetestResult(True, "要等 Hermes 再送請求才看得出來，沒辦法主動測：先解除，再發生會再通知")
+
+
 def _budget_line(ledger) -> tuple[str, str]:
     """最近一次結算或重測算到的這期總額已用與今天的額度（不查資料庫）：用到第一個提醒門檻黃、用完紅（門檻照設定檔）。
     夜間今天能花多少每天都變，只列出來、不算燈號。"""
@@ -935,7 +974,7 @@ async def settings_retest(bot, key: str) -> RetestResult:
 # ---------- 登記 ----------
 
 def register_kinds(bot) -> None:
-    """登記模型後端以外的十四項；狀態函式與重測都綁在這個 bot 上（別人的伺服器只有狀態，沒有重測）。"""
+    """登記模型後端以外的十五項；狀態函式與重測都綁在這個 bot 上（別人的伺服器只有狀態，沒有重測）。"""
     def bind(fn: Callable[..., Any]):
         def status_fn():
             return fn(bot)
@@ -956,6 +995,8 @@ def register_kinds(bot) -> None:
     owner_alerts.register(image_reader.ALERT_KIND, title="讀圖（讀字模型）", status=bind(image_read_status),
                           retest=bind_retest(image_read_retest))
     owner_alerts.register("claude_api", title="Claude API", status=bind(claude_api_status), retest=bind_retest(claude_api_retest))
+    owner_alerts.register(claude_documents.ALERT_KIND, title="Claude 轉送與做檔", status=bind(claude_relay_status),
+                          retest=bind_retest(claude_relay_retest))
     owner_alerts.register("claude_budget", title="Claude 預算", status=bind(claude_budget_status),
                           retest=bind_retest(claude_budget_retest))
     owner_alerts.register("knowledge", title="夜間資料庫", status=bind(knowledge_status), retest=bind_retest(knowledge_retest))

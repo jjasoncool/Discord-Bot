@@ -19,6 +19,9 @@
   乾爹頻道另外要私人討論串、管理討論串、「釘選訊息」（只有「管理訊息」釘不了）與讀取訊息歷史，缺了紅；
   夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
   （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
+- Claude 轉送與做檔（轉送端點與做檔服務的警報那一項，排在 Claude API 後面）：狀態只讀做檔的開關與正在做幾張；重測：
+  做檔設定照開單前同一份檢查重查、用量帳與做檔單的表各讀一次，壞了照實講；預設 profile 那兩把等下一件請求自己解除
+  （「沒測到」，不寫成還是壞）；其他轉送端點的沒辦法主動測，按了就解除
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
   沒有檔＝黃（主機上還沒跑過備份）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
 - 讀圖（讀字模型）那一列照每分鐘的檢查記下的樣子標燈（不打網路）：在＝綠（帶行程、有沒有釘選）、不在＝黃（從幾點起、自動載入關著或在等什麼）、查不到後端狀態＝黃、自己載回失敗停用中＝紅（人工載回來了但還停著＝黃）
@@ -176,7 +179,7 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("owner:status:collapse", ids)
         for action in ("refresh1", "all1", "details1", "maintenance1"):
             self.assertIn(f"owner:status:{action}", ids, "按鈕記得面板是展開的")
-        self.assertIn("owner:panel:1:pgvector:*", ids)
+        self.assertIn("owner:panel:1:gpu_lock:*", ids, "放得下的前幾項帶重測按鈕、記得面板是展開的")
         self.assertEqual(view.children[0].accent_colour, discord.Color.green())
         components = view.to_components()
         self.assertLessEqual(view._total_children, 40)
@@ -908,6 +911,67 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
         ledger.last_used = {"pool": (200.0, 200.0)}
         self.assertEqual("alert", admin_status.claude_budget_status(None).level, "用完了照樣紅")
 
+
+
+class ClaudeRelayKindTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        owner_alerts.reset()
+        self.addCleanup(owner_alerts.reset)
+        owner_alerts.set_listener(lambda alert: None)
+        from services import claude_documents, claude_usage
+        self.docs, self.usage = claude_documents, claude_usage
+        self.problems = []
+        self.read_store = mock.Mock(return_value=[])
+        self.orders = SimpleNamespace(setup_problems=lambda cfg: list(self.problems), busy=lambda feature: 1,
+                                      store=SimpleNamespace(unfinished=self.read_store))
+        self.enterContext(mock.patch.object(claude_documents, "get_document_orders", lambda: self.orders))
+        self.enterContext(mock.patch.object(claude_documents, "document_settings", lambda: None))
+        self.budget_read = mock.AsyncMock()
+        self.enterContext(mock.patch.object(claude_usage, "get_ledger",
+                                            lambda: SimpleNamespace(abudget_today=self.budget_read)))
+
+    def test_registered_as_its_own_row_after_claude_api(self):
+        order = admin_status.KIND_ORDER
+        self.assertEqual(order.index("claude_api") + 1, order.index(self.docs.ALERT_KIND))
+        admin_status.register_kinds(SimpleNamespace())
+        self.assertEqual("Claude 轉送與做檔", owner_alerts.title(self.docs.ALERT_KIND))
+
+    async def test_the_status_reads_only_the_switch_and_orders_in_progress(self):
+        with mock.patch.object(admin_status.switches, "current", lambda: SimpleNamespace(claude_document_mode="on")):
+            status = admin_status.claude_relay_status(None)
+        self.assertEqual(("ok", "做檔開關 on；乾爹串正在做 1 張"), (status.level, status.text))
+        self.read_store.assert_not_called()
+        self.budget_read.assert_not_awaited()
+
+    async def test_the_document_alerts_are_rechecked_and_cleared_when_fixed(self):
+        admin_status.register_kinds(SimpleNamespace())
+        kind = self.docs.ALERT_KIND
+        self.problems = ["規則檔是空的或讀不到"]
+        owner_alerts.emit(kind, "doc_setup", "Claude 做檔沒設定好")
+        result = await owner_alerts.retest(kind, "doc_setup")
+        self.assertEqual((False, "規則檔是空的或讀不到"), (result.ok, result.text))
+        self.problems = []
+        self.assertTrue((await owner_alerts.retest(kind, "doc_setup")).ok)
+        self.assertEqual([], owner_alerts.active(), "設定好了：解除")
+        self.budget_read.side_effect = self.usage.LedgerError("down")
+        result = await admin_status.claude_relay_retest(None, "doc_ledger")
+        self.assertFalse(result.ok)
+        self.assertIn("down", result.text)
+        self.budget_read.side_effect = None
+        self.assertTrue((await admin_status.claude_relay_retest(None, "doc_ledger")).ok)
+        self.read_store.side_effect = self.docs.DocumentStoreError("down")
+        self.assertFalse((await admin_status.claude_relay_retest(None, "doc_store")).ok)
+        self.read_store.side_effect = None
+        self.assertTrue((await admin_status.claude_relay_retest(None, "doc_store")).ok)
+
+    async def test_relay_alerts_that_cannot_be_probed(self):
+        for key in ("default_tool_search", "default_tools"):
+            with self.subTest(key):
+                result = await admin_status.claude_relay_retest(None, key)
+                self.assertEqual((False, True), (result.ok, result.untested), "等下一件請求自己解除：不寫成還是壞")
+                self.assertIn("自動解除", result.text)
+        result = await admin_status.claude_relay_retest(None, "chat_tools")
+        self.assertTrue(result.ok, "沒辦法主動測的：按了就解除，再發生會再通知")
 
 
 class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):

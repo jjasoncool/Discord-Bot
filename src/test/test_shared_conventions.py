@@ -1005,6 +1005,9 @@ _find_sticker_dictionary_paths = _string_mentions("sticker_dictionary.txt")
 #: 人物卡的表頭標記：讀到它的就是在自己拆檢索回來的人物卡。/askai 與乾爹串曾經各拆一份，
 #: 乾爹串那份只認本人，同一題在兩個場合拿到的卡就不一樣。
 _find_persona_card_header_reads = _string_mentions("persona_card_header")
+#: Anthropic 的 Files API：做檔的成品留在那邊，內容是乾爹串的。下載前要看上傳上限、交完不論成敗都要刪，
+#: 別處自己打就可能下載放不上 Discord 的檔，或漏刪一直留在 Anthropic。
+_find_files_api_calls = _string_mentions("/v1/files")
 
 
 def _find_sleep_until_in_tree(tree: ast.Module) -> list[int]:
@@ -1335,6 +1338,13 @@ RULES = [
         allowed={"llm/client/anthropic_client.py"},
     ),
     Rule(
+        name="Anthropic 的 Files API（程式執行做出來的檔：讀資訊、下載、刪除）",
+        finder=_find_files_api_calls,
+        canonical="services.claude_documents.ClaudeFiles（下載前看上傳上限、交完不論成敗都刪、404 算已經刪了；"
+                  "刪不掉的由 DocumentOrders.sweep 每小時再刪）",
+        allowed={"services/claude_documents.py"},
+    ),
+    Rule(
         name="工具名單（誰能用哪些工具；各處各列一份就會跟授權表對不上）",
         finder=_find_tool_name_lists,
         canonical="sys_settings.tool_access（工具表 TOOLS、授權表 settings/tool_access.json 用 allowed_tools 讀；"
@@ -1357,10 +1367,10 @@ RULES = [
         name="抓外人寫的網址：每一跳都檢查、只連公開網路、邊讀邊算大小（aiohttp 自己跟轉址就能被帶進內網）",
         finder=_find_unchecked_outbound_fetches,
         canonical="utils.safe_fetch.fetch(session, url, …)，連線用 utils.safe_fetch.public_only_session()",
-        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉）、SearXNG。
+        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉；做檔與 Files API）、SearXNG。
         # 爬蟲是另一個容器，本來就是去抓外面的網頁。search-mcp（llm/mcp_server.py）不在這裡：它的讀網頁工具抓的是模型寫的網址
         allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py",
-                 "llm/retrievers/web/searxng.py", "scraper/", "telegram_scraper/"},
+                 "services/claude_documents.py", "llm/retrievers/web/searxng.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(
         name="讀文章裡的圖：解開下載來的檔案",
@@ -2915,8 +2925,8 @@ class PgStoreTests(unittest.TestCase):
         from utils import pg_store
 
         still_public = {"ImageTextStore"}
-        for module in ("services.claude_usage", "services.hermes_jobs", "llm.storage.sponsor_store",
-                       "llm.storage.image_text_store", "llm.storage.knowledge_store"):
+        for module in ("services.claude_usage", "services.hermes_jobs", "services.claude_documents",
+                       "llm.storage.sponsor_store", "llm.storage.image_text_store", "llm.storage.knowledge_store"):
             importlib.import_module(module)
         stores = {cls.__name__: cls for cls in pg_store.PgStore.__subclasses__()
                   if cls.__module__.split(".")[0] in ("services", "llm")}

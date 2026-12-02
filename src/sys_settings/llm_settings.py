@@ -262,6 +262,15 @@ class ClaudeModelPrice(BaseModel):
     cache_write_1h: float
 
 
+def _warn_unknown_fields(cls: type[BaseModel], data: Any, where: str) -> Any:
+    """多寫或拼錯的欄位記一行警告、不採用，其他欄位照常生效（新版加的欄位舊版讀到也不會整份不採用）。"""
+    if isinstance(data, dict):
+        unknown = sorted(str(key) for key in data if key not in cls.model_fields)
+        if unknown:
+            logger.warning("llm_runtime_config.json 的 %s 有不認得的欄位，沒有採用（是不是拼錯）：%s", where, unknown)
+    return data
+
+
 class ClaudeBudget(BaseModel):
     """Claude 額度怎麼分（美元；一期＝結算日起的一個月）。每次用到都重讀（熱讀），改檔下一次用到就生效。
 
@@ -299,11 +308,7 @@ class ClaudeBudget(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _note_unknown_fields(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            unknown = sorted(str(key) for key in data if key not in cls.model_fields)
-            if unknown:
-                logger.warning("llm_runtime_config.json 的 claude.budget 有不認得的欄位，沒有採用（是不是拼錯）：%s", unknown)
-        return data
+        return _warn_unknown_fields(cls, data, "claude.budget")
 
     @model_validator(mode="after")
     def _within_total(self) -> "ClaudeBudget":
@@ -316,6 +321,88 @@ class ClaudeBudget(BaseModel):
         return self
 
 
+#: Claude 做檔能做的格式（官方技能的名字就是格式名）
+DocumentFormat = Literal["docx", "pdf", "pptx"]
+
+
+class ClaudeDocumentFormat(BaseModel):
+    """一種格式做一份的上限（`services.claude_documents`）。
+
+    - `cap_usd`：這種格式一份最多花多少；開單時照選的格式加總預扣（只防失控，乾爹的個人額度照常擋）。
+    - `max_seconds`：做一份最多幾秒（含續跑）。
+    - `max_tokens`：每次請求的輸出上限（思考也算在裡面）；錢不夠時送出前再往下夾。
+    - `effort`：思考強度（請求的 `output_config.effort`）；None＝不送，用模型預設。
+    - `eta_minutes`：回答後面那行小字寫「大約幾分鐘」。
+    """
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    cap_usd: float = Field(gt=0)
+    max_seconds: float = Field(300.0, gt=0)
+    max_tokens: int = Field(40000, ge=1024)
+    effort: str | None = Field(None, min_length=1)
+    eta_minutes: int = Field(1, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _note_unknown_fields(cls, data: Any) -> Any:
+        return _warn_unknown_fields(cls, data, "claude.documents.formats")
+
+
+def _default_document_formats() -> dict[str, ClaudeDocumentFormat]:
+    return {"docx": ClaudeDocumentFormat(cap_usd=1.5), "pdf": ClaudeDocumentFormat(cap_usd=1.5),
+            "pptx": ClaudeDocumentFormat(cap_usd=3.0, max_seconds=420.0, eta_minutes=2)}
+
+
+class ClaudeDocuments(BaseModel):
+    """Claude 做檔（`services.claude_documents`）：bot 直接打 Anthropic，用程式執行加官方技能把交來的內容做成檔。
+    每次用到都重讀（熱讀），改檔下一次開單就生效。
+
+    - `model`：做檔固定用這一顆，不管對話選哪顆（要在 `claude.models` 上，不在就不開單、通知群主）。
+    - `api_version`、`tool_version`、`betas`：請求的 `anthropic-version`、程式執行工具的版本、`anthropic-beta`（空的不帶）。
+    - `cache`：請求頂層開自動快取（續跑時整段重送）。
+    - `slots`：乾爹串同時最多幾張單在做（等交檔的不算）。
+    - `sponsor_chat`：乾爹串開放的格式（還要在 `formats` 裡有上限才算）；空的＝乾爹串不開做檔。
+    - `formats`：每種格式的上限（`ClaudeDocumentFormat`）。
+    - `min_start_usd`：乾爹或這期總額剩不到這麼多就不開單（第一次請求本身要的更多時照那個數，見下面兩項）。
+    - `min_output_tokens`：錢只夠更小的輸出上限時不送：寫不完一份，送了也是白花。
+    - `server_prompt_tokens`：伺服器替程式執行與技能加的提示詞大約幾個 token（請求本文裡看不到）；送出前估第一步的輸入
+      要加上，估得比串流中的守門少，夾過的輸出上限一開始就會碰到守門。
+    - `later_steps_usd`：每次請求替之後幾步留的錢：伺服器每跑一步都重讀前面的內容，守門照偏高的估計一步步加上去；送出前
+      照剩的錢夾輸出上限時先扣掉這筆。開單時剩的錢要夠一次請求（第一步、這筆、`min_output_tokens` 的輸出），不夠就不開單。
+    - `max_steps`：每種格式最多讓伺服器跑幾步工具；`max_requests`：每種格式最多送幾次（第一次加上續跑）。
+    - `max_markdown_chars`：交來的內容最多幾字；`draft_max_chars`：下一輪交給模型的原稿最多幾字。
+    - `hold_max_seconds`：檔做好後等開單那一輪的回答貼完最多幾秒，過了照樣交。
+
+    多寫或拼錯的欄位記一行警告、不採用；數字不合理（上限是 0 或負的）整份設定檔不採用、沿用上次讀到的。
+    """
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    model: str = Field("claude-sonnet-5-5", min_length=1)
+    api_version: str = Field("2026-10-21", min_length=1)
+    tool_version: str = Field("code_execution_20260521", min_length=1)
+    betas: tuple[str, ...] = ()
+    cache: bool = True
+    slots: int = Field(2, ge=1)
+    sponsor_chat: tuple[DocumentFormat, ...] = ("docx", "pdf", "pptx")
+    formats: dict[DocumentFormat, ClaudeDocumentFormat] = Field(default_factory=_default_document_formats)
+    min_start_usd: float = Field(0.2, gt=0)
+    min_output_tokens: int = Field(4096, ge=1024)
+    server_prompt_tokens: int = Field(5000, ge=0)
+    later_steps_usd: float = Field(0.3, ge=0)
+    max_steps: int = Field(12, ge=1)
+    max_requests: int = Field(4, ge=1)
+    max_markdown_chars: int = Field(60000, ge=1000)
+    draft_max_chars: int = Field(30000, ge=1000)
+    hold_max_seconds: float = Field(900.0, gt=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _note_unknown_fields(cls, data: Any) -> Any:
+        return _warn_unknown_fields(cls, data, "claude.documents")
+
+
 class ClaudeConfig(BaseModel):
     """線上模型（Claude API）的模型清單、價格與額度分配。
 
@@ -324,11 +411,13 @@ class ClaudeConfig(BaseModel):
       Claude 擋下時官方換手的模型（Sonnet 5.5 → Sonnet 5、Opus 5.5 → Opus 5）也要列，計價照實際跑的那一顆。
       Anthropic 改價時改這裡就生效。
     `budget`：額度怎麼分（`ClaudeBudget`）；沒寫照預設值。
+    `documents`：Claude 做檔的設定（`ClaudeDocuments`）；沒寫照預設值。
     不認得的欄位照 pydantic 預設略過：還在跑的舊版 bot 讀到新版加的段落不會整份不採用。
     """
 
     models: dict[str, ClaudeModelPrice] = Field(default_factory=dict)
     budget: ClaudeBudget = Field(default_factory=ClaudeBudget)
+    documents: ClaudeDocuments = Field(default_factory=ClaudeDocuments)
 
 
 class LLMRuntimeConfig(BaseModel):
