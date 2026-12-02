@@ -644,6 +644,9 @@ async def run_and_persist(
     **執行前先看連續失敗次數**：失敗越多次預算調得越保守，超過門檻就跳過並記
     `quarantined`——不然某個人可能每晚都失敗、而沒有任何地方看得出來。隔離從最近一次
     真的失敗起算 `QUARANTINE_RETRY_DAYS` 天，之後照最低預算再跑一次。
+
+    版本沒寫成（資料庫錯誤）也算這次失敗：照記 ok 的話連續失敗會歸零、這個人要等
+    下次講話才重跑，通過驗證的內容也只剩記憶體裡這一份。
     """
     from llm.persona.agent import store, validation
 
@@ -746,6 +749,15 @@ async def run_and_persist(
                 notes=str(run.diff.get("notes") or ""),
                 model=model, based_on=base,
             )
+            if version is None:
+                run.status = "error"
+                run.error = "寫入版本失敗"
+                # 有原因才會把通過驗證的內容存進 runs 表（skipped_changes），也才算失敗
+                result.skip_reason = "寫入版本失敗，這次的內容沒有存成版本"
+                # 沒寫入就沒有東西消失，跟其他不寫的情況一致
+                if result.ref_accounting is not None:
+                    result.ref_accounting["lost"] = []
+                logger.error("persona agent %s 版本沒寫成，這次記成失敗", user_id)
 
     if save:
         await run_db(

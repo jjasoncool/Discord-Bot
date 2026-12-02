@@ -19,7 +19,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from llm.persona.agent import validation  # noqa: E402
+from llm.persona.agent import store, validation  # noqa: E402
 
 ALICE = "1001"
 REAL = ["m1", "m2", "m3"]
@@ -239,9 +239,9 @@ class QuoteMatchTests(unittest.TestCase):
 class DropTests(unittest.TestCase):
     """drop：刪除既有項目。不描述任何人，所以 text 與證據可空，但一定要說為什麼刪。"""
 
-    def _run(self, changes, base_refs=None):
+    def _run(self, changes, base_refs=None, confidence="high"):
         return validation.validate_diff(
-            diff(changes), user_id=ALICE, fetch=fetch_only({"m1"}),
+            diff(changes, confidence=confidence), user_id=ALICE, fetch=fetch_only({"m1"}),
             base_refs=base_refs,
         )
 
@@ -250,6 +250,25 @@ class DropTests(unittest.TestCase):
                         "reason": "跟第 1 項重複", "evidence_msg_ids": []}])
         self.assertEqual(len(r.accepted), 1)
         self.assertEqual(r.rejected, [])
+
+    def test_only_drops_are_not_written(self):
+        """只剩刪除時新版本的描述是空的：整筆不寫、上一版原封不動，所以也沒有東西消失。"""
+        drops = [{"type": "drop", "ref": n, "trait": "", "text": "",
+                  "reason": "過時", "evidence_msg_ids": []} for n in (1, 2)]
+        r = self._run(drops, base_refs=[1, 2])
+        self.assertIn("只剩刪除", r.skip_reason or "")
+        self.assertEqual(r.ref_accounting["lost"], [])
+        with_add = self._run([drops[0], change()], base_refs=[1, 2])
+        self.assertIsNone(with_add.skip_reason, "還有描述可寫時照寫")
+
+    def test_low_confidence_drops_are_not_a_failure(self):
+        """模型自認資料不足時只剩刪除也一樣不寫，但不算失敗：話少的人不該因此被降預算、隔離。"""
+        drops = [{"type": "drop", "ref": n, "trait": "", "text": "",
+                  "reason": "過時", "evidence_msg_ids": []} for n in (1, 2)]
+        r = self._run(drops, base_refs=[1, 2], confidence="low")
+        self.assertIn("confidence=low", r.skip_reason or "")
+        self.assertFalse(store._is_failure("ok", r.skip_reason), "不寫，但不算進連續失敗")
+        self.assertEqual(r.ref_accounting["lost"], [])
 
     def test_drop_without_reason_is_rejected(self):
         """沒理由的刪除等於又回到無聲消失。"""

@@ -845,7 +845,7 @@ class KeepEndToEndTests(unittest.TestCase):
          "evidence_msg_ids": ["1547184851646423110"]},
     ]
 
-    def _run(self, changes, history=None, served=3, diff_user=ALICE):
+    def _run(self, changes, history=None, served=3, diff_user=ALICE, write_result=4):
         written = {}
         recorded = {}
         run = agent.AgentRun(user_id=ALICE, status="ok", diff={
@@ -860,7 +860,7 @@ class KeepEndToEndTests(unittest.TestCase):
 
         def fake_write_version(**kw):
             written.update(kw)
-            return 4
+            return write_result
 
         from llm.persona.agent import store
         ctx = tools.ToolContext.build(
@@ -973,6 +973,28 @@ class KeepEndToEndTests(unittest.TestCase):
                 "evidence_msg_ids": ["1552306186831794217"]}]
         _, recorded = self._run(add, served=None, diff_user="999")
         self.assertIn("user_id 不符", recorded["skip_reason"])
+
+    def test_failed_write_is_recorded_as_a_failure(self):
+        """版本沒寫成卻記 ok 的話：連續失敗歸零、隔天不重跑，通過驗證的內容也沒地方查。"""
+        from llm.persona.agent import store
+        keeps = [{"type": "keep", "ref": n, "trait": "", "text": "", "reason": "r",
+                  "evidence_msg_ids": []} for n in (1, 2)]
+        _, recorded = self._run(keeps, write_result=None)
+        self.assertNotEqual(recorded["status"], "ok")
+        self.assertIn("寫入版本失敗", recorded["skip_reason"] or "")
+        self.assertTrue(store._is_failure(recorded["status"], recorded["skip_reason"]),
+                        "要算進連續失敗")
+        self.assertEqual([c["text"] for c in recorded["skipped_changes"]],
+                         [c["text"] for c in self.PREV], "沒寫成的內容要留在 runs 表")
+        self.assertEqual(recorded["ref_accounting"]["lost"], [], "沒寫入就沒有東西消失")
+
+    def test_only_drops_never_write_an_empty_description(self):
+        """只剩刪除時寫出去的描述是空的——留著上一版。"""
+        drops = [{"type": "drop", "ref": n, "trait": "", "text": "", "reason": "過時",
+                  "evidence_msg_ids": []} for n in (1, 2)]
+        written, recorded = self._run(drops)
+        self.assertEqual(written, {}, "不可以寫出空描述的版本")
+        self.assertIn("只剩刪除", recorded["skip_reason"] or "")
 
     def test_history_reaches_the_written_version(self):
         """歷史裡被換掉的證據要真的寫進新版本，不是只在函式裡算對。"""

@@ -225,11 +225,18 @@ def write_version(
     model: str,
     based_on: str,
 ) -> Optional[int]:
-    """寫入新版本（版本號自動遞增）。回傳版本號；失敗回 None。
+    """寫入新版本（版本號自動遞增）。回傳版本號；失敗或描述是空的回 None。
 
     **永不原地覆蓋**——這正是要修掉的痛點：production 的 `auto_personality` 是
     一人一卡、寫新的就蓋掉舊的，寫壞了沒有退路。
+
+    空描述不寫：它會變成最新一版，下一晚模型以空白為基準、上一版的條目全部斷掉。
+    驗證層已經擋只剩刪除的 diff，這裡是寫進表之前的最後一道。
     """
+    if not persona_text.strip():
+        logger.error("persona 版本的描述是空的，不寫入 author=%s（%d 項變更）",
+                     author_id, len(changes))
+        return None
     sql = f"""
         INSERT INTO {VERSIONS_TABLE}
           (guild_id, author_id, version, persona_text, changes,

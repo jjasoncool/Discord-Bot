@@ -10,6 +10,7 @@
   - 每一個真實呼叫端都要能跑得起來（包含平常不會執行的隔離路徑）
   - 序列化失敗只能丟掉那個欄位，不能賠掉整列 run 記錄
   - 連續失敗只數真的跑過的（隔離那列不算），隔離滿幾天自動再試一次
+  - 空描述不寫進版本表
 
 執行：
     cd src && python -m unittest test.test_persona_agent_store -v
@@ -347,6 +348,21 @@ class QuarantineTests(unittest.TestCase):
         run, _, ran = self._persist(last_failed_days_ago=0, failures=2)
         self.assertNotEqual(run.status, store.QUARANTINED)
         self.assertTrue(ran)
+
+
+class EmptyVersionTests(unittest.TestCase):
+    """空描述不寫進版本表：它會變成最新一版，下一晚模型以空白為基準。"""
+
+    def test_blank_text_is_refused_before_touching_the_table(self):
+        cur = FakeCursor()
+        with _patch_cursor(cur):
+            version = store.write_version(
+                guild_id=GUILD, author_id=ALICE, persona_text="  ",
+                changes=[{"type": "drop", "ref": 1, "reason": "過時"}],
+                confidence="medium", notes="", model="m", based_on="v3",
+            )
+        self.assertIsNone(version)
+        self.assertIsNone(cur.sql, "不可以送出 INSERT")
 
 
 if __name__ == "__main__":

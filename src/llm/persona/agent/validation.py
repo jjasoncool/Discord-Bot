@@ -438,7 +438,12 @@ def validate_diff(
     elif str(diff.get("confidence") or "").lower() == "low":
         # confidence 只用在這裡：模型自認資料不足時不覆寫既有描述。
         # **不用它判斷單項可信度**——編造 ID 那次自己標的就是 high。
+        # 排在「只剩刪除」前面：兩邊都不寫，但這個理由不算失敗，話少的人不該因此被降預算、隔離。
         result.skip_reason = "confidence=low（模型自認資料不足，不寫入新版本）"
+    elif all(str(c.get("type") or "") == "drop" for c in result.accepted):
+        # 只剩刪除時寫出去的描述是空的：下一晚模型從空白重寫、上一版的條目全部斷掉，
+        # 發布卻停在最後一版。一個人整份被刪光不是正常結果，留著上一版
+        result.skip_reason = "通過驗證的只剩刪除（寫進去會是空的描述），保留上一版"
 
     if base is not None:
         result.ref_accounting = _account_refs(diff["changes"], base)
