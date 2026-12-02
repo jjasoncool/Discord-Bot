@@ -28,7 +28,9 @@
      收按鈕時連商品的交易進度一起收，訂單紀錄不算交易按鈕。
  14. /select_item：伺服器裡的群友都能用（不用 Trader），私訊與別人的伺服器擋下並說明；確定購買後 bot 在自由市場代發
      需求貼文，內文 @ 下單的人（供應方接單時他就是需求方）、掛「代儲」標籤（論壇上沒有就建，建不了照樣發、不掛）；
-     沒綁論壇或找不到時說明、不發文；取消不發文；按過確定或取消，按鈕收起來。
+     沒綁論壇（缺 key、佔位符、空值都算）說尚未設定、找不到時說明，都不發文；選數量時或最終確認時取消都不發文；
+     按過確定或取消，按鈕收起來。
+ 15. /set_item_prices：按「取消」收起按鈕、只讓本人看到一句已取消，價格不動。
 """
 
 import ast
@@ -1533,8 +1535,8 @@ class ServerNicknameTests(TradeFlowTestCase):
         self.assertEqual(self.world.cart.all_threads, [])
 
 
-class SelectItemTests(TradeFlowTestCase):
-    """/select_item：群友挑品項，按完成、確定購買後由 bot 在自由市場代發需求貼文。"""
+class TradeCommandsTestCase(TradeFlowTestCase):
+    """交易指令（/select_item、/set_item_prices）：bot 的設定照假的 config.json 讀，供應方照 TRADERS 認。"""
 
     def setUp(self):
         super().setUp()
@@ -1554,6 +1556,10 @@ class SelectItemTests(TradeFlowTestCase):
             mock.patch.object(discord_members, "safe_send_interaction_message", self.told),
             mock.patch.object(ChannelConfig, "load_config", side_effect=lambda *a, **k: dict(self.config)),
             mock.patch.object(ChannelConfig, "get_configured_id", _REAL_GET_CONFIGURED_ID),
+            mock.patch.object(discord_members, "check_role",
+                              side_effect=lambda member, role: role == "Trader" and member.id in TRADERS),
+            mock.patch.object(trade_commands.item_prices, "user_prices", return_value={"moon_60": 300}),
+            mock.patch.object(trade_commands.item_prices, "set_user_prices"),
             mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER.id)}),
         ]
         for p in patches:
@@ -1569,24 +1575,36 @@ class SelectItemTests(TradeFlowTestCase):
         interaction.client = self.world.bot
         return interaction
 
-    def open_menu(self, user, **where):
-        self.call(self.cog.select_item_cmd.callback(self.cog, self.member_interaction(user, **where)))
-
     def told_texts(self):
         return [call.args[1] for call in self.told.await_args_list if len(call.args) > 1]
 
-    def checkout(self, values):
-        """開選單、選品項、按完成：回傳最終確認那一則的 embed 與按鈕。"""
+    def press_button(self, view, custom_id, user):
+        """照 custom_id 按畫面上的一顆按鈕，回傳這次互動。"""
+        button = next(c for c in view.children if c.custom_id == custom_id)
+        interaction = self.member_interaction(user)
+        self.call(button.callback(interaction))
+        return interaction
+
+
+class SelectItemTests(TradeCommandsTestCase):
+    """/select_item：群友挑品項，按完成、確定購買後由 bot 在自由市場代發需求貼文。"""
+
+    def open_menu(self, user, **where):
+        self.call(self.cog.select_item_cmd.callback(self.cog, self.member_interaction(user, **where)))
+
+    def choose(self, values):
+        """開選單、選品項：回傳選數量那一則的按鈕。"""
         self.open_menu(self.buyer)
         menu = self.told.await_args.kwargs
         menu["file"].close()
         select = menu["view"].children[0]
         select._values = list(values)   # Discord 送回來的選擇
         self.call(select.callback(self.member_interaction(self.buyer)))
-        quantities = self.told.await_args.kwargs["view"]
-        finish = next(c for c in quantities.children if c.custom_id == "select_item_finish")
-        finishing = self.member_interaction(self.buyer)
-        self.call(finish.callback(finishing))
+        return self.told.await_args.kwargs["view"]
+
+    def checkout(self, values):
+        """選品項、按完成：回傳最終確認那一則的 embed 與按鈕。"""
+        finishing = self.press_button(self.choose(values), "select_item_finish", self.buyer)
         final = finishing.response.edit_message.await_args.kwargs
         return final["embed"], final["view"]
 
@@ -1687,6 +1705,38 @@ class SelectItemTests(TradeFlowTestCase):
         (said,) = self.told_texts()
         self.assertIn("取消", said)
         self.assertEqual(self.forum.posts, [])
+
+    def test_cancel_while_choosing_quantities_posts_nothing(self):
+        quantities = self.choose(("moon_60",))
+        self.told.reset_mock()
+
+        interaction = self.press_button(quantities, "select_item_cancel", self.buyer)
+
+        interaction.response.edit_message.assert_awaited_once_with(view=None)
+        (said,) = self.told_texts()
+        self.assertIn("已取消", said)
+        self.assertTrue(self.told.await_args.kwargs["ephemeral"])
+        self.assertEqual(self.forum.posts, [])
+
+
+class SetItemPricesTests(TradeCommandsTestCase):
+    """/set_item_prices：觀星者（Trader）設定自己的物品價格。"""
+
+    def open_panel(self, user):
+        self.call(self.cog.set_item_prices_cmd.callback(self.cog, self.member_interaction(user)))
+        return self.told.await_args.kwargs["view"]
+
+    def test_cancel_collapses_the_panel_and_keeps_the_prices(self):
+        panel = self.open_panel(SUPPLIER)
+        self.told.reset_mock()
+
+        interaction = self.press_button(panel, "set_prices_cancel", SUPPLIER)
+
+        interaction.response.edit_message.assert_awaited_once_with(view=None)
+        (said,) = self.told_texts()
+        self.assertIn("已取消", said)
+        self.assertTrue(self.told.await_args.kwargs["ephemeral"])
+        trade_commands.item_prices.set_user_prices.assert_not_called()
 
 
 class NamingTests(unittest.TestCase):

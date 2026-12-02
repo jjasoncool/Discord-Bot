@@ -93,9 +93,7 @@ class SelectItemFinalConfirmView(discord.ui.View):
 
     @discord.ui.button(label="取消購買", style=discord.ButtonStyle.red, custom_id="select_item_cancel_purchase")
     async def cancel_purchase(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(view=None)
-        await safe_send_interaction_message(interaction, "您已取消購買。", ephemeral=True)
-        logger.info(f'用戶已取消購買 user_id={interaction.user.id}')
+        await self.cog.handle_cancel(interaction, "購買", "您已取消購買。")
 
 
 class TradeSessionRecoveryView(discord.ui.View):
@@ -157,6 +155,12 @@ class TradeExpiredButtonView(discord.ui.View):
 class TradeCommands(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+    async def handle_cancel(self, interaction: discord.Interaction, operation: str, message: str = "操作已取消。"):
+        """設定價格、選數量、最終確認的「取消」：收起按鈕，只讓本人看到一句已取消。"""
+        await interaction.response.edit_message(view=None)
+        await safe_send_interaction_message(interaction, message, ephemeral=True)
+        logger.info(f'用戶 {interaction.user} 已取消{operation}操作。')
 
     async def cog_load(self):
         # 註冊 persistent view，確保最終確認按鈕在重啟後仍可互動
@@ -275,7 +279,7 @@ class TradeCommands(commands.Cog):
             finish_button.callback = lambda inter: finish_editing(inter)
             view.add_item(finish_button)
             cancel_button = discord.ui.Button(label="取消", style=discord.ButtonStyle.danger, custom_id="set_prices_cancel")
-            cancel_button.callback = lambda inter: self.handle_cancel(inter, "設定物品價格", "操作已取消。")
+            cancel_button.callback = lambda inter: self.handle_cancel(inter, "設定物品價格")
             view.add_item(cancel_button)
             return view
 
@@ -365,13 +369,6 @@ class TradeCommands(commands.Cog):
             options=[discord.SelectOption(**item) for item in ITEMS]
         )
 
-        async def handle_cancel(interaction: discord.Interaction, operation: str, message: str, additional_log: str = ""):
-            """處理取消操作"""
-            await interaction.response.edit_message(view=None)
-            await safe_send_interaction_message(interaction, message, ephemeral=True)
-            logger.info(f'用戶 {interaction.user} 已取消{operation}操作。{additional_log}')
-
-
         async def select_callback(interaction: discord.Interaction):
             """處理多選下拉選單的回調，進入數量指定階段"""
             logger.info(f'開始執行 select_item select_callback，選擇的選項: {select.values}')
@@ -437,7 +434,7 @@ class TradeCommands(commands.Cog):
                     finish_button.callback = lambda inter: finish_editing(inter)
                     view.add_item(finish_button)
                     cancel_button = discord.ui.Button(label="取消", style=discord.ButtonStyle.danger, custom_id="select_item_cancel")
-                    cancel_button.callback = lambda inter: handle_cancel(inter, "選取物品", "操作已取消。")
+                    cancel_button.callback = lambda inter: self.handle_cancel(inter, "選取物品")
                     view.add_item(cancel_button)
                     return view
 
