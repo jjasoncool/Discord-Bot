@@ -24,9 +24,11 @@
   - `set_desk(feature, desk)`：登記那個功能交檔的地方（`DocumentDesk`）。
   - `active(thread_id)`：這串還沒交完的那張；`busy(feature)`：那個功能正在做的張數。
   - `cancel_order(order)`：停下一張單（關上游、照已收的用量結算、刪檔、不交檔），回這次是不是停在交檔之前；
-    `cancel_thread(thread_id)`：串被刪了，停下這串的單。
+    `cancel_thread(thread_id)`：串被刪了，停下這串的單；`cancel_round(round)`：那一輪取消了，停下這一輪的單，回停在交檔之前
+    的那幾張。
   - `recover()`：啟動時收上次沒做完、沒交的單；`sweep()`：刪結束一小時還留在 Anthropic 的檔，順便 `recover`。
-- `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象；`finish(answer_ids)` 放行交檔。
+- `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象；`finish(answer_ids)` 放行交檔；`add(order)` 加進開成的單
+  （結束了就馬上放行，取消了回 False）。
 - `DocumentTools`：給模型叫的那一組工具（`llm.client.tool_calls.ToolRunner`），開單就回；`keep_usd` 交給 `open`。
 - `DocumentDesk`（功能層實作）、`Delivery`、`DocFile`：交檔的介面與內容。
 - `delivery_lines(delivery, too_big_tail=)`：交檔那則的本文（做好了哪些、沒做成與太大的原因）。
@@ -48,6 +50,8 @@
   關連線；`pause_turn` 帶同一個容器續跑。交出檔之後模型又開始改、改到一半停下來的，照樣交那份、講可能沒做完。
 - 交檔等開單那一輪的回答貼完（`DocumentRound.finish`，最多 `hold_max_seconds`），交給那個功能登記的 `DocumentDesk`；
   下載前先問上傳上限，太大的不下載。交完不論成敗都刪 Anthropic 上這張單的每個檔（404 算已經刪了）。
+- 一輪結束之後才開成的單馬上放行；一輪取消了（`cancel_round`），已開的照已收的用量結算、不交檔，之後才開成的撤掉
+  （撤銷預扣、記取消），取消之後不再開單。
 - 表不存內容與標題（`reasons` 只有代碼）；內容與標題只在記憶體，交完就丟。log 只記單號、格式、字數與花費。
 - bot 停機時正在做的單不收尾：表上留著 making，重啟後 `recover` 照預扣額結算、刪檔、在串裡講一聲。`recover` 只收別的
   行程留下的單（這個行程開過的不收）。
@@ -682,6 +686,7 @@ class DocOrder:
     task: Optional[asyncio.Task] = field(default=None, repr=False)
     #: 背景那件已經跑進接取消的那段：之後才取消得到收尾。還沒跑第一步的 task 被取消，連 finally 都不會跑
     started: bool = False
+    #: 串被刪了或那一輪取消了：停下來、不交檔
     cancelled_by_owner: bool = False
     #: 開單時讀的規則與設定：一張單從頭到尾用同一份，做到一半改設定不會兩種格式照不同的規矩做
     rules: str = field(default="", repr=False)
@@ -895,7 +900,8 @@ _BUSY_SLOTS = "做不了：現在做檔的人多，等一下再請她做"
 _NOT_READY = "做不了：做檔服務沒設定好，晚點再試"
 _LEDGER_DOWN = "做不了：帳記不進去，晚點再試"
 _STORE_DOWN = "做不了：記錄寫不進去，晚點再試"
-_THREAD_GONE = "做不了：這串已經不在了"
+#: 開單途中或開成時，交檔的串被刪了、那一輪取消了（只有模型看得到：乾爹串那時串已經不在了）
+_CANCELLED = "做不了：這一輪取消了"
 
 
 class DocumentOrders:
@@ -1059,7 +1065,7 @@ class DocumentOrders:
             return refusal
         if order.cancelled_by_owner:
             spawn(self._undo_open(opening, order), name="Claude 做檔撤單")
-            return _THREAD_GONE
+            return _CANCELLED
         order.task = spawn(self._run(order), name="Claude 做檔")
         logger.info("Claude 做檔開單 %s（%s）：%s，%d 字，預扣 $%.2f", order.order_id, feature, ",".join(formats),
                     len(markdown), order.reservation.estimate_usd if order.reservation else 0.0)
@@ -1171,7 +1177,8 @@ class DocumentOrders:
                     if not order.cancelled_by_owner:
                         raise   # 停機：不收尾，表上留著 making，重啟後照預扣額結算、在串裡講一聲
                     await self._close_out(files, order, CANCELLED)
-                    logger.info("Claude 做檔 %s：串被刪了，取消（花了 $%.4f）", order.order_id, order.spent_usd)
+                    logger.info("Claude 做檔 %s：取消了（串被刪了或那一輪取消了），花了 $%.4f", order.order_id,
+                                order.spent_usd)
                     raise
                 except Exception as exc:   # 邊界：一張做檔單；意外的錯也要結算、刪檔、跟乾爹講一聲
                     logger.exception("Claude 做檔 %s 出錯：%s", order.order_id, type(exc).__name__)
@@ -1558,6 +1565,14 @@ class DocumentOrders:
         if order is not None:
             await self.cancel_order(order)
 
+    async def cancel_round(self, round: DocumentRound) -> list[DocOrder]:
+        """那一輪取消了（沒有回答可以掛）：這一輪的單照 `cancel_order` 一起停下來，之後才開成的單由工具撤掉、不再開單。
+        回這次停在交檔之前的那幾張：已經交過、自己收完的交檔處不必再講一次花費。"""
+        round.cancelled = round.closed = True
+        orders = list(round.orders)
+        stopped = await asyncio.gather(*(self.cancel_order(order) for order in orders))
+        return [order for order, was_stopped in zip(orders, stopped) if was_stopped]
+
     async def recover(self) -> None:
         """啟動時（伺服器資料到了之後）收上次沒做完、沒交的單：做到一半的照預扣額結算、刪檔、在交檔的地方講一聲；做好還沒
         交的照表上的檔案編號挑檔、下載、交、刪。表讀不到只記一行，下一次清殘檔時再試。"""
@@ -1686,17 +1701,39 @@ def get_document_orders() -> DocumentOrders:
 
 @dataclass
 class DocumentRound:
-    """一輪對話開的做檔單：開單時的回覆對象（那一輪讀串時就決定好的）、開了哪幾張。"""
+    """一輪對話開的做檔單：開單時的回覆對象（那一輪讀串時就決定好的）、開了哪幾張、這一輪結束或取消了沒。
+
+    工具呼叫可能在這一輪結束或取消之後才開成單：Hermes 叫工具的那次在 bot 的工具端點跑，對話工作到時限被叫停、使用者按
+    取消都不會中斷它。所以結束之後才加進來的單馬上放行（不然要等 `hold_max_seconds`），取消之後才開成的由工具撤掉。"""
 
     thread_id: int
     reply_targets: list[int]
     orders: list[DocOrder] = field(default_factory=list)
+    #: 結束了（`finish`）或取消了（`DocumentOrders.cancel_round`）
+    closed: bool = False
+    #: 取消了：已開的單停下來，之後才開成的撤掉、不再開單
+    cancelled: bool = False
+    #: 結束時貼出的回答那幾則：之後才開成的單也接上
+    answer_ids: list[int] = field(default_factory=list)
 
     def finish(self, answer_ids: Sequence[int] = ()) -> None:
         """這一輪結束了（回答貼完、沒回成、改由本地接手、出錯都要叫）：每張單把回答那幾則接在回覆對象最後、放行交檔。
-        同步的，可以在 finally 裡叫。"""
+        只認第一次（取消過的也不再放行）。同步的，可以在 finally 裡叫。"""
+        if self.closed:
+            return
+        self.closed = True
+        self.answer_ids = list(answer_ids)
         for order in self.orders:
-            order.hand_over(answer_ids)
+            order.hand_over(self.answer_ids)
+
+    def add(self, order: DocOrder) -> bool:
+        """開成的單加進這一輪；這一輪已經結束的馬上放行。已經取消的回 False、不加進來：呼叫端把單撤掉。"""
+        if self.cancelled:
+            return False
+        self.orders.append(order)
+        if self.closed:
+            order.hand_over(self.answer_ids)
+        return True
 
 
 _TEXT_SPLIT = re.compile(r"[\s,，、;；]+")
@@ -1775,12 +1812,20 @@ class DocumentTools:
         closed = [fmt for fmt in formats if fmt not in self.formats]
         if closed:
             return f"做不了：{format_labels(closed)}目前沒開放，現在可以做{format_labels(self.formats)}"
+        if self.round.cancelled:
+            return _CANCELLED
         result = await self.orders.open(feature=self.feature, charge=self.charge, thread_id=self.round.thread_id,
                                         formats=formats, title=title, markdown=content,
                                         reply_targets=self.round.reply_targets, keep_usd=self.keep_usd)
         if isinstance(result, str):
             logger.info("Claude 做檔沒開單（%s，%d 字）：%s", ",".join(formats), len(content), result)
             return result
-        self.round.orders.append(result)
+        if not self.round.add(result):
+            # 開單途中這一輪取消了。背景那件比撤單先排進去、會先跑第一步：旗標先在這裡設好（開成之後沒有 await），
+            # 它一開始就看到、不送請求就收；撤單那件只等它收完
+            result.cancelled_by_owner = True
+            spawn(self.orders.cancel_order(result), name="Claude 做檔撤單")
+            logger.info("Claude 做檔 %s：開成時那一輪已經取消了，撤單", result.order_id)
+            return _CANCELLED
         return (f"已開始做（{format_labels(formats)}）。做好會另外貼在串裡，不用再叫一次；回答只講一兩句，說檔案做好會另外附上，"
                 f"不要把內容再貼一次。")

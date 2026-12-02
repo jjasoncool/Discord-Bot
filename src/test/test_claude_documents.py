@@ -36,6 +36,10 @@
   - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求
   - 工具：參數驗證（太長、不認得的格式、沒開放的格式、formats 給字串也收、沒給是 Word）；開成時這一輪多一張單；回的是
     一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔
+  - 一輪結束、取消之後才開成的單（工具呼叫不會因為對話工作被叫停而中斷）：結束之後才開成的馬上放行、回覆對象接上那時的
+    回答（不等上限）；取消一輪時做到一半的停下、照已收的用量結算、不交檔、記取消，回傳停在交檔之前的那幾張（已經交過的
+    不在裡面）；取消之後工具不再開單；開單途中、或開成的同一刻這一輪取消了，那張單撤銷預扣、記取消、不送出，工具回
+    「這一輪取消了」
   - 對話那件工作（轉送端點登記的 RelayJob）的失敗、擋下、花費、結算中都不會被做檔碰到
 
 上游是本機的假 Anthropic（aiohttp），帳是 `ClaudeLedger` 接記憶體裡的假表，做檔單的表是記憶體裡的假表；時間用假時鐘。
@@ -1130,7 +1134,7 @@ class RecoveryTests(DocTestBase):
         await asyncio.sleep(0.01)
         await self.orders.cancel_thread(THREAD)
         gate.set()
-        self.assertEqual("做不了：這串已經不在了", await asyncio.wait_for(opening, 5))
+        self.assertEqual(cd._CANCELLED, await asyncio.wait_for(opening, 5))
         order_id = next(iter(self.store.rows))
         await self.until(lambda: self.document_rows() and self.document_rows()[0]["status"] == cu.RELEASED)
         await self.until(lambda: order_id in self.orders._unrecorded)
@@ -1371,6 +1375,159 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.round.finish([33])
         self.assertEqual([[11, 22], [11, 22]], [o.reply_targets for o in orders])
         self.assertTrue(all(o.handed_over.is_set() for o in orders))
+
+    def test_a_round_takes_orders_after_it_ends_but_not_after_it_is_cancelled(self):
+        def order(i):
+            return cd.DocOrder(order_id=f"doc-{i}", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
+                               formats=("docx",), reply_targets=[11])
+
+        early = order(1)
+        self.assertTrue(self.round.add(early))
+        self.assertFalse(early.handed_over.is_set(), "還在這一輪：等回答")
+        self.round.finish([22])
+        self.round.finish([33])
+        late = order(2)
+        self.assertTrue(self.round.add(late))
+        self.assertTrue(late.handed_over.is_set(), "結束之後才加進來：馬上放行")
+        self.assertEqual(([early, late], [11, 22]), (self.round.orders, late.reply_targets))
+
+        cancelled = cd.DocumentRound(thread_id=THREAD, reply_targets=[11], closed=True, cancelled=True)
+        withdrawn = order(3)
+        self.assertFalse(cancelled.add(withdrawn), "取消了的一輪：呼叫端把單撤掉")
+        self.assertEqual([], cancelled.orders)
+        self.assertFalse(withdrawn.handed_over.is_set())
+
+    async def test_a_cancelled_round_opens_nothing(self):
+        self.round.cancelled = True
+        self.assertEqual(cd._CANCELLED, await self.call(content_markdown="x"))
+        self.opened.assert_not_awaited()
+
+
+class RoundTests(DocTestBase):
+    """一輪結束或取消之後才開成的單：Hermes 叫工具的那次不會因為對話工作被叫停、使用者按取消而中斷。"""
+
+    def tools_for(self, round_: cd.DocumentRound) -> cd.DocumentTools:
+        return cd.DocumentTools(self.orders, feature="sponsor_chat", charge=self.charge, round=round_,
+                                formats=("docx",), instructions="")
+
+    async def ask(self, tools: cd.DocumentTools) -> str:
+        args = {"content_markdown": "# 報告\n內容", "title": "報告"}
+        return await asyncio.wait_for(tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps(args, ensure_ascii=False)), 5)
+
+    async def test_an_order_opened_after_the_round_ended_is_handed_over_at_once(self):
+        never = asyncio.Event()
+
+        async def wait_forever(seconds):
+            await never.wait()
+
+        self.sleep = wait_forever   # 等回答的上限永遠不到：交得出去只因為放行了
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        round_.finish([33, 22])
+        reply = await self.ask(self.tools_for(round_))
+        self.assertTrue(reply.startswith("已開始做"), reply)
+        order = round_.orders[0]
+        self.assertTrue(order.handed_over.is_set(), "結束之後才開成：馬上放行")
+        await self.finish(order)
+        self.assertEqual([[11, 33, 22]], [targets for targets, _, _ in self.desk.deliveries], "回覆對象接上那時的回答")
+        self.assertEqual(1000.0, self.clock.now(), "沒等到上限")
+
+    async def test_cancelling_a_round_stops_its_order_and_opens_no_more(self):
+        self.upstream.scripts.append({"events": start(usage={"input_tokens": 1000, "output_tokens": 1})
+                                      + bash(0, "cp document.docx $OUTPUT_DIR") + result(1, "file_1"), "hang": True})
+        self.upstream.add_file("file_1", "document.docx")
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        tools = self.tools_for(round_)
+        self.assertTrue((await self.ask(tools)).startswith("已開始做"))
+        order = round_.orders[0]
+        await asyncio.wait_for(self.upstream.pinging.wait(), 5)
+        await asyncio.sleep(0.05)   # 讓 bot 這邊讀到開頭的用量與檔案編號
+        async with asyncio.timeout(5):
+            stopped = await self.orders.cancel_round(round_)
+        self.assertEqual([order], stopped, "停在交檔之前")
+        self.assertTrue(order.task.done())
+        await self.until(lambda: self.upstream.closed_early == 1)
+        self.assertEqual([], self.desk.deliveries)
+        self.assertEqual(["file_1"], self.upstream.deletes)
+        self.assertEqual(cd.CANCELLED, self.store.rows[order.order_id]["status"])
+        self.assertEqual([cu.SETTLED], [r["status"] for r in self.document_rows()], "照已收的用量結算一次")
+        self.assertGreater(order.spent_usd, 0)
+
+        self.assertEqual(cd._CANCELLED, await self.ask(tools))
+        self.assertEqual([order.order_id], list(self.store.rows), "取消了的一輪不再開單")
+        self.assertEqual(1, len(self.document_rows()), "也沒有新的預扣")
+        self.assertEqual([order], round_.orders)
+
+    async def test_orders_already_delivered_are_not_counted_as_stopped(self):
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        await self.ask(self.tools_for(round_))
+        round_.finish([22])
+        await self.finish(round_.orders[0])
+        async with asyncio.timeout(5):
+            self.assertEqual([], await self.orders.cancel_round(round_), "已經交過：交檔處不再講一次花費")
+        self.assertEqual(1, len(self.desk.deliveries))
+        self.assertEqual(cd.DELIVERED, self.store.rows[round_.orders[0].order_id]["status"])
+
+    async def test_an_order_that_opens_after_the_round_was_cancelled_is_withdrawn(self):
+        gate = asyncio.Event()
+        real = self.ledger.areserve_up_to
+
+        async def slow(*args, **kwargs):
+            await gate.wait()
+            return await real(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(self.ledger, "areserve_up_to", slow))
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        asking = asyncio.ensure_future(self.ask(self.tools_for(round_)))
+        await asyncio.sleep(0.01)   # 卡在預扣：單還沒開成，這一輪還沒有它
+        async with asyncio.timeout(5):
+            self.assertEqual([], await self.orders.cancel_round(round_))
+        gate.set()
+        self.assertEqual(cd._CANCELLED, await asking)
+        order_id = next(iter(self.store.rows))
+        await self.until(lambda: self.store.rows[order_id]["status"] == cd.CANCELLED)
+        await self.until(lambda: self.orders.active(THREAD) is None)
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()], "預扣撤銷、帳上沒有殘留")
+        self.assertEqual([], self.upstream.requests, "沒送出")
+        self.assertEqual([], self.desk.deliveries)
+        self.assertEqual([], round_.orders)
+
+    async def test_a_round_cancelled_as_the_order_opens_still_closes_it(self):
+        """開成的同一刻（工具拿到單、還沒加進這一輪）這一輪就取消了：背景那件還沒跑第一步，照樣撤銷預扣、記取消、
+        不送出、不再佔著這串。"""
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        real_open = self.orders.open
+        opened: list[cd.DocOrder] = []
+
+        async def open_then_cancel(**kwargs):
+            order = await real_open(**kwargs)
+            opened.append(order)
+            self.assertFalse(order.started, "背景那件還沒跑第一步")
+            self.assertEqual([], await self.orders.cancel_round(round_))
+            return order
+
+        self.enterContext(mock.patch.object(self.orders, "open", open_then_cancel))
+        with self.assertLogs(cd.logger, "INFO") as logs:
+            self.assertEqual(cd._CANCELLED, await self.ask(self.tools_for(round_)))
+            order = opened[0]
+            done, _ = await asyncio.wait({order.task}, timeout=5)
+        self.assertTrue(done, "單 5 秒內沒收完")
+        self.assertIn("還沒開始做就取消了", "\n".join(logs.output), "背景那件一開始就收，沒有開始送請求")
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()], "預扣撤銷")
+        self.assertEqual(cd.CANCELLED, self.store.rows[order.order_id]["status"])
+        self.assertIsNotNone(self.store.rows[order.order_id]["finished_at"])
+        self.assertIsNone(self.orders.active(THREAD), "不再佔著這串")
+        self.assertEqual(0, self.orders.busy("sponsor_chat"))
+        self.assertEqual([], self.upstream.requests, "沒送出")
+        self.assertEqual([], self.desk.deliveries)
+        self.assertEqual([], round_.orders)
 
 
 class AlertTests(DocTestBase):
