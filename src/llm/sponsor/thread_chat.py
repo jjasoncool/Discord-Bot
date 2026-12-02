@@ -635,6 +635,8 @@ class ThreadChat:
                 await queue.hide()      # 沒開成、被取消時「開始」不會來
             notes: list[str] = []
             reason = local_reason(result) if result is not None else None
+            # 本地接手時 claude 換成 None，Claude 那次新跨過的本人門檻照這一份講
+            attempt = claude
             if reason:
                 logger.warning("乾爹串 Claude 沒答 trace=%s kind=%s detail=%s，改由本地接手", trace, result.error_kind,
                                result.error_detail)
@@ -658,8 +660,7 @@ class ThreadChat:
             await channel.send(LOCAL_FAILED.format(reason=reason) if reason else FAILED)
             return
         notes += [document_note(order) for order in docs.orders]
-        if claude is not None:
-            notes += [notice_line(n) for n in personal_notices(claude.notices, owner.id)]
+        notes += [notice_line(n) for n in personal_notices(attempt.notices, owner.id)]
         # 網搜來源：bot 自己的網搜記在呼叫紀錄，交給 Hermes 的記在 claude（本地接手時 claude 已經換成 None）
         sources = [] if result.error_kind else fallback_sources(
             tools.web.calls if tools.web is not None else [], also=claude.sources if claude is not None else ())

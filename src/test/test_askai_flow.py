@@ -20,6 +20,7 @@
     （提示詞快取才對得上），現在幾點在 input。回答標出高階用的模型
   - 高階沒答（額度、斷線、總開關、帳寫不進去）：照收好的上下文改用本地模型再答一次、兩次都記，最後一句小字講原因
     （個人額度和總池分開講）；被 Claude 擋下就照它的拒絕，不改用本地。發問者自己新跨過的額度門檻加在最後
+    （Claude 那次跨過、之後由本地接手的照樣講）
   - 選了高階：不是乾爹、高階或 Claude 開關關著、選項不在 Claude 清單上都排本地的隊、最後講一句；乾爹排高階自己的隊，
     兩條隊各一個工作者；乾爹串裡本地與高階都擋
   - 用到 Claude 網搜備援的回答（工具模式看每次呼叫、關鍵字模式看 web_meta）最後附一行來源；SearXNG 查到的、
@@ -902,6 +903,19 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
                            if kwargs.get("ephemeral") and str(content).startswith("-# ")]
                 self.assertEqual([f"-# {lc.PREMIUM_PERSON_QUOTA}"] if note == lc.PREMIUM_LOCAL else [], private,
                                  "個人額度用完的原因只給本人看")
+
+    async def test_the_claude_attempts_own_notices_stay_when_the_local_model_answers(self):
+        h = self._harness()
+        h.jobs.result = JobResult("j", "completed", output="", failure=("claude_quota", "pool"), spent_usd=0.4,
+                                  notices=[Notice("user:1111", 0.8, 8.0, 10.0), Notice("pool", 1.0, 100.2, 100.0)])
+        await h.run(question="嗨", model=SONNET)
+        self.assertEqual(["主模型"], [c["model"] for c in h.llm.calls], "這期總額用完：改用本地再答一次")
+        self.assertTrue(h.sent[0].endswith(f"-# {lc.PREMIUM_POOL_QUOTA}"))
+        self.assertNotIn("乾爹額度", h.sent[0], "/askai 的回答是公開的：門檻不放在回答裡")
+        private = [content for content, kwargs in h.interaction.followup.sent
+                   if kwargs.get("ephemeral") and str(content).startswith("-# ")]
+        self.assertEqual(["-# 你這期的乾爹額度已用到 80%（$8.00／$10）。"], private,
+                         "Claude 那次新跨過的本人門檻：本地接手後照樣只給本人講；總池的通知群主")
 
     async def test_a_refusal_stands(self):
         h = self._harness()

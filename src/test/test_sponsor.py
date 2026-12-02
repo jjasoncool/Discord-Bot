@@ -20,7 +20,7 @@
     每段都要求被回的那則還在：回答途中被刪了改回覆這一輪還在的最新一則，都不在回覆讀到的最後一則回答，再退回這一輪讀到的
     bot 講過的那則（責任聲明；系統訊息不選），再不行才不帶回覆，後面幾段從前一段指的那則接著找；新串第一句回答途中被刪掉
     重打，重打的那句下一輪回；Discord 說回覆的那則不在（表單錯誤落在 message_reference、10008）才換，別的送出錯誤不換
-  - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句）；被 Claude 擋下照拒絕、算回過；跑的時候進來的下一輪回
+  - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句；Claude 那次新跨過的本人門檻照樣講）；被 Claude 擋下照拒絕、算回過；跑的時候進來的下一輪回
     （跑完一輪停得下來：改壞時逾時轉紅、不卡住；每則訊息的處理都有時限）；
     錯誤訊息不當她的回答送。暫時的失敗（沒有結果、逾時、連不上、換模型沒做成、5xx、限流、逾時與設定問題的 4xx（401、403、
     404、408）、狀態碼不明、回應格式異常、未預期的錯誤，本地接手也暫時失敗的講原因）貼一整則小字、不帶回覆，那題他再講
@@ -803,6 +803,16 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.engine.web_calls = [{"fallback_source": "claude", "fallback_urls": ["https://a.example"]}]
         await self.say()
         self.assertEqual(["好喔\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。\n-# 來源：<https://a.example>"], self.sent_text)
+
+    async def test_the_claude_attempts_own_notices_stay_when_the_local_model_answers(self):
+        self.engine.results = [_failed("claude_quota", "pool", reply="")]
+        self.during_call = lambda kwargs: kwargs["claude"] and kwargs["claude"].notices.extend(
+            [Notice(f"user:{OWNER}", 0.8, 8.0, 10.0), Notice("pool", 1.0, 100.2, 100.0)])
+        await self.say()
+        self.assertEqual(["claude-opus-5-5", "本地模型"], [c["model"] for c in self.engine.calls])
+        self.assertEqual([f"好喔\n-# {tc.REASON_POOL_QUOTA}，這次由本地的琇紫接手。"
+                          "\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。"], self.sent_text,
+                         "Claude 那次新跨過的本人門檻：本地接手的回答後面照樣講；總池的通知群主")
 
     async def test_sources_a_hermes_job_recorded_are_added(self):
         """交給 Hermes 時網搜來源記在 claude（轉送端點記的），不在 bot 自己網搜工具的呼叫紀錄裡。"""
