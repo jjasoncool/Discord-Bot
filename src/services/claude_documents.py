@@ -48,13 +48,15 @@
 - 一種格式一個請求鏈、只帶那種技能；每次送出前照剩的錢夾輸出上限（先扣第一步與替之後幾步留的），夾到比
   `min_output_tokens` 小就不送。串流中照偏高的估計守錢（超過這次能花的就關連線）、守步數、在把圖讀回來的工具呼叫跑之前
   關連線；`pause_turn` 帶同一個容器續跑。交出檔之後模型又開始改、改到一半停下來的，照樣交那份、講可能沒做完。
-- 交檔等開單那一輪的回答貼完（`DocumentRound.finish`，最多 `hold_max_seconds`），交給那個功能登記的 `DocumentDesk`；
-  下載前先問上傳上限，太大的不下載。交完不論成敗都刪 Anthropic 上這張單的每個檔（404 算已經刪了）。
+- 交檔（出了意外的錯、只講沒做成的那次也一樣）等開單那一輪的回答貼完（`DocumentRound.finish`，最多 `hold_max_seconds`），
+  交給那個功能登記的 `DocumentDesk`；下載前先問上傳上限，太大的不下載。交完不論成敗都刪 Anthropic 上這張單的每個檔
+  （404 算已經刪了）。
 - 一輪結束之後才開成的單馬上放行；一輪取消了（`cancel_round`），已開的照已收的用量結算、不交檔，之後才開成的撤掉
   （撤銷預扣、記取消），取消之後不再開單。
 - 表不存內容與標題（`reasons` 只有代碼）；內容與標題只在記憶體，交完就丟。log 只記單號、格式、字數與花費。
-- bot 停機時正在做的單不收尾：表上留著 making，重啟後 `recover` 照預扣額結算、刪檔、在串裡講一聲。`recover` 只收別的
-  行程留下的單（這個行程開過的不收）。
+- bot 停機時正在做的單不收尾（出了錯、還在等回答的也是；出了錯、已經交給交檔處的照樣收完）：表上留著 making，重啟後
+  `recover` 照預扣額結算（已經結過的照結過的記）、刪檔、在串裡講一聲。`recover` 只收別的行程留下的單（這個行程開過的
+  不收）。
 - 群主警報（種類 `claude_relay`，狀態面板「Claude 轉送與做檔」）：設定、帳、表恢復正常的下一張單自己解除。
 
 例外與決策：
@@ -1182,13 +1184,28 @@ class DocumentOrders:
                     raise
                 except Exception as exc:   # 邊界：一張做檔單；意外的錯也要結算、刪檔、跟乾爹講一聲
                     logger.exception("Claude 做檔 %s 出錯：%s", order.order_id, type(exc).__name__)
+                    status = UNDELIVERED
+                    shutdown = False
                     try:
                         await self._settle(order)
                         if not order.desk_called:
                             order.reasons = {fmt: "error" for fmt in order.formats}
+                            # 跟交檔同一條規矩：先講的話，那句會貼在回答前面，或那時還沒有回答可以掛
+                            await self._hold(order, cfg)
                             await self._deliver_failure(order)
+                    except asyncio.CancelledError:
+                        if order.cancelled_by_owner:
+                            status = CANCELLED
+                            logger.info("Claude 做檔 %s：出錯後取消了（串被刪了或那一輪取消了），花了 $%.4f",
+                                        order.order_id, order.spent_usd)
+                        else:
+                            # 停機：還沒交給交檔處的（多半在等回答）收尾會記成收完、重啟後就沒人講這份了，表上留著 making
+                            # 給重啟後收尾；已經交給交檔處的照樣收完，不然重啟後在同一個地方再講一次中斷
+                            shutdown = not order.desk_called
+                        raise
                     finally:
-                        await self._close_out(files, order, UNDELIVERED)
+                        if not shutdown:
+                            await self._close_out(files, order, status)
                 else:
                     await self._close_out(files, order, status)
         finally:

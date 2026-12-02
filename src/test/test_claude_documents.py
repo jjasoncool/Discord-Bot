@@ -22,7 +22,10 @@
     照樣交、講可能沒做完（想轉圖檢查的那次不算）；重啟後收的單照表上的原因講
   - 下載：比上傳上限大的不下載、記「太大」、照樣刪；交檔的地方不在了不下載、照樣刪、記沒交成
   - 刪除：不論交成沒有都刪每個編號；404 算刪掉；刪不掉的留在表上，每小時清理時再刪、刪掉的從表上拿掉
-  - 交檔時機：開單那一輪的回答還沒貼完不交（檔做好了也等），貼完才交、回覆對象接上回答那則；等太久照樣交
+  - 交檔時機：開單那一輪的回答還沒貼完不交（檔做好了也等），貼完才交、回覆對象接上回答那則；等太久照樣交。出了意外的錯、
+    只講沒做成的那次也一樣等；等的途中那一輪取消了就不講、記取消，取消一輪回的停在交檔之前的單裡有它；等的途中 bot
+    停機就不收尾（表上留著做檔中），重啟後收尾照結過的花費講一次中斷、帳上不再結一次；「沒做成」那句已經交給交檔處、
+    還在送時停機就照樣收完（記沒交成、刪檔），重啟後不再講
   - 交檔內容：檔名用標題（拿掉不能用的字、最多 40 字）、附原稿 .md（就是交進來的內容）、花費與新跨過的門檻；交完內容不留
   - 交檔那則的字（各功能共用）：做好了、可能沒做完、沒做成、太大各一行，太大那行接上交檔處給的結尾；什麼都沒有寫「這份
     沒有交出檔案」，重啟中斷的不寫（中斷那句由交檔處加）；回答後面那行小字的分鐘數照開單時的設定加總、至少 1
@@ -332,15 +335,19 @@ class DocTestBase(unittest.IsolatedAsyncioTestCase):
         self.rules = "做檔規則"
         self.clock = FakeClock(1000.0)
         self.sleep = self.clock.sleep
-        self.orders = cd.DocumentOrders(
+        self.orders = self.new_orders()
+        self.desk = FakeDesk()
+        self.orders.set_desk("sponsor_chat", self.desk)
+        self.charge = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id=SPONSOR_ID, ref=str(THREAD))
+
+    def new_orders(self) -> cd.DocumentOrders:
+        """接同一張表、同一本帳、同一個上游的一份（另建一份＝重啟後的行程）；交檔的地方由呼叫端登記。"""
+        return cd.DocumentOrders(
             store=self.store, ledger=self.ledger, settings=lambda: self.cfg, prices=lambda: PRICES,
             rules=lambda: self.rules, switch=lambda: self.switch,
             hermes_settings=HermesSettings(relay_upstream=str(self.client.make_url("")).rstrip("/")),
             claude_settings=ClaudeSettings(sponsor_api_key=API_KEY, nightly_api_key=""),
             clock=self.clock.now, sleep=lambda seconds: self.sleep(seconds), now=lambda: self.wall)
-        self.desk = FakeDesk()
-        self.orders.set_desk("sponsor_chat", self.desk)
-        self.charge = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id=SPONSOR_ID, ref=str(THREAD))
 
     def spend(self, usd: float, user_id: str = SPONSOR_ID) -> None:
         """這位乾爹這期先用掉 `usd`（結算過的一筆對話）。"""
@@ -1528,6 +1535,141 @@ class RoundTests(DocTestBase):
         self.assertEqual([], self.upstream.requests, "沒送出")
         self.assertEqual([], self.desk.deliveries)
         self.assertEqual([], round_.orders)
+
+    def fail_after_making(self) -> None:
+        """做完、結算過之後出了意外的錯（挑檔那步丟例外）；等回答的上限永遠不到：交得出去只因為放行了。"""
+        never = asyncio.Event()
+
+        async def wait_forever(seconds):
+            await never.wait()
+
+        async def broken(files, order):
+            raise RuntimeError("壞了")
+
+        self.sleep = wait_forever
+        self.enterContext(mock.patch.object(self.orders, "_pick", broken))
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+
+    async def test_an_unexpected_error_is_reported_after_the_rounds_answer(self):
+        """出了意外的錯，沒做成那句也等開單那一輪的回答貼完：先講會貼在回答前面，或那時還沒有回答可以掛。"""
+        self.fail_after_making()
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        with self.assertLogs(cd.logger, "INFO") as logs:
+            self.assertTrue((await self.ask(self.tools_for(round_))).startswith("已開始做"))
+            order = round_.orders[0]
+            await self.until(lambda: order.reasons.get("docx") == "error")
+            for _ in range(10):
+                await asyncio.sleep(0.01)
+            self.assertEqual([], self.desk.deliveries, "回答還沒貼完：沒做成也先不講")
+            round_.finish([33])
+            await self.finish(order)
+        self.assertIn("出錯：RuntimeError", "\n".join(logs.output))
+        self.assertEqual([[11, 33]], [targets for targets, _, _ in self.desk.deliveries], "回覆對象接上回答那則")
+        self.assertEqual(({"docx": cd.REASONS["error"]}, []), (self.delivery().failed, self.delivery().files))
+        self.assertEqual(cd.UNDELIVERED, self.store.rows[order.order_id]["status"])
+        self.assertEqual([cu.SETTLED], [r["status"] for r in self.document_rows()])
+        self.assertEqual(["file_1"], self.upstream.deletes)
+
+    async def test_cancelling_the_round_while_a_failed_order_waits_reports_nothing(self):
+        """沒做成、還在等回答時這一輪取消了：不講、記取消，`cancel_round` 回的有它（交檔處照它跟本人講花費）。"""
+        self.fail_after_making()
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        with self.assertLogs(cd.logger, "INFO") as logs:
+            self.assertTrue((await self.ask(self.tools_for(round_))).startswith("已開始做"))
+            order = round_.orders[0]
+            await self.until(lambda: order.reasons.get("docx") == "error")
+            async with asyncio.timeout(5):
+                stopped = await self.orders.cancel_round(round_)
+        self.assertEqual([order], stopped, "停在交檔之前")
+        self.assertTrue(order.task.cancelled(), "取消照樣往外丟")
+        self.assertIn("出錯後取消了", "\n".join(logs.output))
+        self.assertEqual([], self.desk.deliveries)
+        self.assertEqual(cd.CANCELLED, self.store.rows[order.order_id]["status"])
+        self.assertEqual([cu.SETTLED], [r["status"] for r in self.document_rows()], "照已收的用量結算一次")
+        self.assertGreater(order.spent_usd, 0)
+        self.assertEqual(["file_1"], self.upstream.deletes)
+        self.assertIsNone(self.orders.active(THREAD))
+
+    async def test_a_shutdown_while_a_failed_order_waits_is_left_for_the_restart(self):
+        """沒做成、還在等回答時 bot 停機：不收尾、不講，表上留著做檔中；重啟後收尾在回覆對象底下講一次中斷，花費照結過的、
+        帳上不再結一次。停機時收尾的話表上記成收完，重啟後就沒人講這份了。"""
+        self.fail_after_making()
+        settles = []
+        real_settle = self.ledger.asettle
+
+        async def counted(*args, **kwargs):
+            settles.append(args)
+            return await real_settle(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(self.ledger, "asettle", counted))
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        self.assertTrue((await self.ask(self.tools_for(round_))).startswith("已開始做"))
+        order = round_.orders[0]
+        await self.until(lambda: order.reasons.get("docx") == "error")
+        self.assertEqual(1, len(self.upstream.requests), "真的送過一次請求")
+        order.task.cancel()   # 停機：不是這一輪取消
+        await asyncio.wait({order.task})
+        self.assertTrue(order.task.cancelled(), "停機的取消照樣往外丟")
+        row = self.store.rows[order.order_id]
+        self.assertEqual((cd.MAKING, None), (row["status"], row["finished_at"]), "表上留著做檔中、沒記成收完")
+        self.assertEqual([], self.desk.deliveries, "停機時不講")
+        self.assertEqual([], self.upstream.deletes, "檔留給重啟後收尾刪")
+        self.assertIsNone(self.orders.active(THREAD))
+        cost = order.spent_usd
+        self.assertGreater(cost, 0)
+        self.assertEqual([(cu.SETTLED, cost)], [(r["status"], r["cost"]) for r in self.document_rows()])
+
+        restarted = self.new_orders()
+        restarted.set_desk("sponsor_chat", self.desk)
+        await asyncio.wait_for(restarted.recover(), 5)
+        self.assertEqual([([11], True, False, cost)],
+                         [(targets, d.interrupted, d.reserved_cost, d.cost_usd) for targets, _, d in self.desk.deliveries],
+                         "重啟後在回覆對象底下講一次中斷，花費照結過的")
+        self.assertEqual(cd.INTERRUPTED, self.store.rows[order.order_id]["status"])
+        self.assertEqual(["file_1"], self.upstream.deletes)
+        self.assertEqual([(cu.SETTLED, cost)], [(r["status"], r["cost"]) for r in self.document_rows()])
+        self.assertEqual(1, len(settles), "帳上只結一次")
+        await asyncio.wait_for(restarted.recover(), 5)
+        self.assertEqual(1, len(self.desk.deliveries), "只講一次")
+
+    async def test_a_shutdown_while_the_desk_says_a_failed_order_was_not_made_still_closes_it_out(self):
+        """「沒做成」那句已經交給交檔處、還在送時 bot 停機：照樣收完（記沒交成、刪檔），重啟後不再講。留著做檔中的話，
+        重啟後會在同一個地方再講一次中斷，跟「沒做成」那句對不上。"""
+        self.fail_after_making()
+        sending, never = asyncio.Event(), asyncio.Event()
+
+        class StuckDesk(FakeDesk):
+            async def deliver(self, order, delivery):
+                await super().deliver(order, delivery)
+                sending.set()
+                await never.wait()   # 公開那則送到一半
+
+        stuck = StuckDesk()
+        self.orders.set_desk("sponsor_chat", stuck)
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        self.assertTrue((await self.ask(self.tools_for(round_))).startswith("已開始做"))
+        order = round_.orders[0]
+        round_.finish([33])
+        await asyncio.wait_for(sending.wait(), 5)
+        self.assertTrue(order.desk_called)
+        order.task.cancel()   # 停機：不是這一輪取消
+        done, _ = await asyncio.wait({order.task}, timeout=5)
+        self.assertTrue(done, "單 5 秒內沒收完")
+        self.assertTrue(order.task.cancelled(), "停機的取消照樣往外丟")
+        self.assertEqual([({"docx": cd.REASONS["error"]}, [])], [(d.failed, d.files) for _, _, d in stuck.deliveries])
+        row = self.store.rows[order.order_id]
+        self.assertEqual(cd.UNDELIVERED, row["status"])
+        self.assertIsNotNone(row["finished_at"], "記了收完")
+        self.assertEqual(["file_1"], self.upstream.deletes)
+        self.assertEqual([cu.SETTLED], [r["status"] for r in self.document_rows()])
+
+        restarted = self.new_orders()
+        after = FakeDesk()
+        restarted.set_desk("sponsor_chat", after)
+        await asyncio.wait_for(restarted.recover(), 5)
+        self.assertEqual([], after.deliveries, "重啟後不再講一次")
+        self.assertEqual(cd.UNDELIVERED, self.store.rows[order.order_id]["status"])
 
 
 class AlertTests(DocTestBase):
