@@ -56,7 +56,7 @@
 - 表不存內容與標題（`reasons` 只有代碼）；內容與標題只在記憶體，交完就丟。log 只記單號、格式、字數與花費。
 - bot 停機時正在做的單不收尾（出了錯、還在等回答的也是；出了錯、已經交給交檔處的照樣收完）：表上留著 making，重啟後
   `recover` 照預扣額結算（已經結過的照結過的記）、刪檔、在串裡講一聲。`recover` 只收別的行程留下的單（這個行程開過的
-  不收）。
+  不收）。回覆對象在放行交檔時就寫進表：檔還在做時重啟，那句照樣回覆在回答底下。
 - 群主警報（種類 `claude_relay`，狀態面板「Claude 轉送與做檔」）：設定、帳、表恢復正常的下一張單自己解除。
 
 例外與決策：
@@ -1164,6 +1164,7 @@ class DocumentOrders:
 
     async def _run(self, order: DocOrder) -> None:
         cfg = order.config or self.settings()
+        saver = spawn(self._save_targets(order), name="Claude 做檔記回覆對象")
         try:
             async with self._session() as session:
                 files = self._files(session, cfg)
@@ -1209,7 +1210,14 @@ class DocumentOrders:
                 else:
                     await self._close_out(files, order, status)
         finally:
+            saver.cancel()
             self._forget(order)
+
+    async def _save_targets(self, order: DocOrder) -> None:
+        """放行交檔（開單那一輪的回答貼好）就把回覆對象寫進表一次，寫不進去只記一行。檔還在做時 bot 重啟，表上只有開單時
+        的回覆對象，重啟後收尾那句回覆不到回答底下（開單時還沒有回覆對象的，只能不帶回覆貼）。單收完時由 `_run` 取消。"""
+        await order.handed_over.wait()
+        await self._write(order, reply_targets=order.reply_targets)
 
     async def _produce(self, session: aiohttp.ClientSession, files: ClaudeFiles, order: DocOrder,
                        cfg: ClaudeDocuments) -> str:

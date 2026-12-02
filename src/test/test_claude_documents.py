@@ -32,7 +32,7 @@
   - 表：開單寫的那一列沒有內容與標題；檔案編號一出現就寫表
   - 重啟：表上做到一半的照預扣額結算、刪檔、交「中斷」、記中斷；做好還沒交的照表上的編號挑檔、交、刪；這個行程開過的單
     不動（還在做的、剛收完但讀到的表還是舊的）；這個行程收完、最後那次寫表沒寫進去的，下一次收尾時補寫，不當成沒交、
-    不再交一次
+    不再交一次；回答貼好、檔還在做時重啟，放行那時就寫進表的回答那幾則，交「中斷」時照樣回覆得到
   - 刪串：關上游、照已收的用量結算、刪檔、不交檔、記取消；停機時的取消不收尾（表上留著做檔中、預扣留著）；取消剛好撞上
     結算或撤銷時等它做完，不結第二次、不誤報、預扣不會一直掛著；開成的同一刻就刪串（背景那件還沒跑第一步）也一樣
     撤銷預扣、記取消、不再佔著這串；停一張單回的「這次停在交檔之前」只在還沒交給交檔的地方時是真
@@ -1062,7 +1062,9 @@ class StoreTests(DocTestBase):
         self.upstream.scripts.append(made("file_1"))
         self.upstream.add_file("file_1", "document.docx")
         order = await self.make()
-        writes = [fields for oid, op, fields in self.store.history if oid == order.order_id and op == "update"]
+        # 回覆對象放行就寫（`make` 開成就放行），跟做檔的進度無關
+        writes = [fields for oid, op, fields in self.store.history
+                  if oid == order.order_id and op == "update" and set(fields) != {"reply_targets"}]
         self.assertEqual({"file_ids": ["file_1"]}, writes[0], "做出來就寫表（bot 這時重啟還刪得到）")
         self.assertEqual(cd.READY, writes[1]["status"])
         added = next(row for oid, op, row in self.store.history if op == "add")
@@ -1172,6 +1174,23 @@ class RecoveryTests(DocTestBase):
         self.assertEqual(1, len(self.desk.deliveries))
         self.assertEqual((cd.DELIVERED, []), (self.store.rows[order.order_id]["status"],
                                                self.store.rows[order.order_id]["file_ids"]))
+
+    async def test_the_answer_is_in_the_table_once_handed_over_so_a_restart_still_replies_to_it(self):
+        """回答貼好、檔還在做時 bot 重啟：放行那時就寫進表的回答那幾則，重啟後收尾的「中斷」照樣回覆得到。"""
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        order = await self.open(targets=(11,))
+        await asyncio.wait_for(self.upstream.pinging.wait(), 5)
+        order.hand_over((22, 23))
+        await self.until(lambda: self.store.rows[order.order_id]["reply_targets"] == [11, 22, 23])
+        self.assertEqual(cd.MAKING, self.store.rows[order.order_id]["status"], "檔還在做")
+        order.task.cancel()   # 停機：表上留著做檔中
+        await asyncio.wait({order.task})
+
+        restarted = self.new_orders()
+        restarted.set_desk("sponsor_chat", self.desk)
+        await asyncio.wait_for(restarted.recover(), 5)
+        self.assertEqual([([11, 22, 23], True)], [(targets, d.interrupted) for targets, _, d in self.desk.deliveries])
+        self.assertEqual(cd.INTERRUPTED, self.store.rows[order.order_id]["status"])
 
 
 class CancelTests(DocTestBase):
