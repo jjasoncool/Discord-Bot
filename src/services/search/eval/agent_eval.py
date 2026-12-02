@@ -10,6 +10,7 @@
 
 這個檔只算分，不碰模型也不碰索引；跑題目的是 `test/integration/it_askai_agent_eval.py`（要真的模型與
 search-mcp）。回答內容對不對要人看，不在這裡算。
+沒有經過紀錄的題目（跑到一半中斷）不算分；報告另外寫應測幾題、缺哪幾題。
 
 每題的經過（`record`）長這樣，由跑題目的那支腳本從模型實際收到的訊息整理出來：
     {"qid", "question", "reply", "error_kind", "elapsed_s",
@@ -222,15 +223,20 @@ def first_queries(results: list[AgentQuestionResult]) -> dict[str, str]:
 
 def build_report(questions: list[dict[str, Any]], records: list[dict[str, Any]],
                  controls: list[dict[str, Any]]) -> dict[str, Any]:
-    """考卷＋每題的經過 → 可以公開的報告內容（分數、查詢字、文件 id；不含回答與論壇原文）。"""
+    """考卷＋每題的經過 → 可以公開的報告內容（分數、查詢字、文件 id；不含回答與論壇原文）。
+    `summary` 的 `n` 是有紀錄、實際算到的題數；`expected` 是考卷題數、`missing` 是沒紀錄的題號（照考卷順序）、
+    `complete`：沒有缺題才是 True。"""
     by_qid = {record["qid"]: record for record in records}
     results = [score_question(q, by_qid[q["qid"]]) for q in questions if q["qid"] in by_qid]
+    # 題數只算有紀錄的：不另外寫應測幾題，中斷後重算的報告看起來就像一份題數比較少的完整報告
+    missing = [q["qid"] for q in questions if q["qid"] not in by_qid]
     groups = {
         "情報": [r for r in results if r.category == "情報"],
         "攻略": [r for r in results if r.category.startswith("攻略")],
     }
     return {
-        "summary": summarize_agent(results),
+        "summary": {**summarize_agent(results), "expected": len(questions), "missing": missing,
+                    "complete": not missing},
         "by_category": {name: summarize_agent(items) for name, items in groups.items() if items},
         "controls": summarize_controls(controls),
         "queries": first_queries(results),

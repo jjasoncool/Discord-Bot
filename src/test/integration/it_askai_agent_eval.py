@@ -22,6 +22,8 @@
             --keywords services/search/eval/reports/<報告檔> --label Agent-模型自己寫的查詢
     工具回錯誤的呼叫不改分數（回錯誤的那次 search 算有查、沒找到，同一題別次 search 查到的照算）；報告的
     `summary` 另外列幾題、哪幾題（`failed_tool_qids`、`failed_search_qids`），印出來的摘要也有一行
+    沒有經過紀錄的題目不算分：`summary` 寫應測幾題（`expected`）、缺哪幾題（`missing`）、完不完整（`complete`），
+    印出來的摘要也講；`--limit` 記在 `settings.limit`，試跑的報告才不會被當成整份考卷
 回答內容對不對要人看（對照 `services/search/eval/private/questions_with_evidence.json` 的證據句），這支腳本不判。
 """
 import argparse
@@ -108,8 +110,27 @@ def load_records(path: Path) -> list[dict]:
     return list(records.values())
 
 
+def _settings(limit: int | None, extra_rules: str) -> dict:
+    """報告裡記的這次怎麼跑。"""
+    return {
+        "path": "/askai 工具模式（遊戲情報＋網路搜尋），沒有聊天紀錄與人物卡；每題跑一次",
+        "search_limit": INTEL_SETTINGS.search_limit, "max_tool_rounds": INTEL_SETTINGS.max_tool_rounds,
+        "fetch_rounds_after_limit": INTEL_SETTINGS.fetch_rounds_after_limit,
+        "note": f"名次看模型實際看到的前 {INTEL_SETTINGS.search_limit} 筆；要和搜尋評估（前 20 筆）用同一把尺比，"
+                "把這份報告當 --keywords 重放",
+        # 只記這次跑的時候給的；--score-only 重算時沒給就是空的
+        "extra_rules": extra_rules,
+        # 試跑只測考卷前幾題，應測題數跟著變小：不記的話試跑的報告會被當成整份考卷
+        "limit": limit,
+    }
+
+
 def _print_summary(report: dict) -> None:
     s = report["summary"]
+    print("=" * 70)
+    print(f"應測 {s['expected']} 題、有結果 {s['n']} 題")
+    if s["missing"]:
+        print(f"這份報告不完整：缺 {len(s['missing'])} 題（{'、'.join(s['missing'])}）")
     if not s.get("n"):
         print("沒有可以算分的題目")
         return
@@ -118,8 +139,7 @@ def _print_summary(report: dict) -> None:
         return (f"{title}（{block['n']} 題）：" + "、".join(f"Hit@{k} {block[f'hit@{k}']:.0%}" for k in HIT_KS)
                 + f"、MRR@{MRR_K} {block[f'mrr@{MRR_K}']:.3f}")
 
-    print("=" * 70)
-    print(f"考卷 {s['n']} 題：有查遊戲情報 {s['searched']} 題、只查網路 {s['web_only']} 題、"
+    print(f"有結果的 {s['n']} 題：有查遊戲情報 {s['searched']} 題、只查網路 {s['web_only']} 題、"
           f"完全沒查 {s['no_tool']} 題、出錯 {s['errors']} 題")
     print(line("第一次 search", s["first_search"]))
     print(line("任一次 search", s["any_search"]))
@@ -181,15 +201,7 @@ def main(argv: list[str] | None = None) -> Path:
     report_path = REPORT_DIR / f"{stem}.json"
     report_path.write_text(json.dumps({
         "label": args.label, "when": datetime.now(APP_TZ).isoformat(),
-        "settings": {
-            "path": "/askai 工具模式（遊戲情報＋網路搜尋），沒有聊天紀錄與人物卡；每題跑一次",
-            "search_limit": INTEL_SETTINGS.search_limit, "max_tool_rounds": INTEL_SETTINGS.max_tool_rounds,
-            "fetch_rounds_after_limit": INTEL_SETTINGS.fetch_rounds_after_limit,
-            "note": f"名次看模型實際看到的前 {INTEL_SETTINGS.search_limit} 筆；要和搜尋評估（前 20 筆）用同一把尺比，"
-                    "把這份報告當 --keywords 重放",
-            # 只記這次跑的時候給的；--score-only 重算時沒給就是空的
-            "extra_rules": extra_rules,
-        },
+        "settings": _settings(args.limit, extra_rules),
         **report,
     }, ensure_ascii=False, indent=1), encoding="utf-8")
     _print_summary(report)

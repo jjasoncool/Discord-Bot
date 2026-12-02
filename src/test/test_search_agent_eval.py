@@ -16,6 +16,9 @@
     也算），題號照傳進來的順序；印出來那一行，兩邊的題數與題號不能印到對方那邊
   - 不該查的閒聊叫了工具要被數到
   - 報告裡的 `queries` 可以直接當搜尋評估的關鍵字檔（沒查的題目是空字串）；報告不含回答全文
+  - 沒有經過紀錄的題目不算進題數與分數，但報告與印出來的摘要要講應測幾題、缺哪幾題（照考卷順序）、完不完整；
+    一題紀錄都沒有也要講；完不完整看考卷上每一題有沒有紀錄，不是比筆數；印出來先講應測、再講有結果
+  - 試跑只測考卷前幾題（`--limit`）要記在報告的設定裡，沒給是空的；從命令列一路到寫出來的報告檔都要對
 
 執行：
     cd src && python -m unittest test.test_search_agent_eval -v
@@ -25,8 +28,12 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
@@ -394,6 +401,43 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(report["summary"]["n"], 1)
         self.assertEqual([r["qid"] for r in report["results"]], ["q01"])
 
+    def test_report_says_how_many_were_expected_and_which_are_missing(self):
+        # 考卷 4 題、紀錄 3 筆（q02 那筆整題出錯），缺 q03
+        records = [self.records[0], dict(self.records[1], error_kind="timeout"), self.records[3]]
+        s = build_report(self.questions, records, [])["summary"]
+
+        self.assertEqual((s["n"], s["expected"], s["missing"], s["complete"]), (3, 4, ["q03"], False))
+        self.assertEqual(s["errors"], 1)
+
+    def test_report_with_every_question_is_complete(self):
+        s = build_report(self.questions, self.records, [])["summary"]
+
+        self.assertEqual((s["n"], s["expected"], s["missing"], s["complete"]), (4, 4, [], True))
+
+    def test_missing_questions_follow_the_order_of_the_paper(self):
+        paper = [self.questions[i] for i in (2, 0, 3, 1)]       # q03、q01、q04、q02
+        s = build_report(paper, [self.records[0]], [])["summary"]
+
+        self.assertEqual((s["n"], s["expected"], s["missing"]), (1, 4, ["q03", "q04", "q02"]))
+
+    def test_a_shortened_paper_expects_only_its_own_questions(self):
+        # 考卷只取前 2 題、經過檔有 4 筆：應測 2 題，多的紀錄不算
+        s = build_report(self.questions[:2], self.records, [])["summary"]
+
+        self.assertEqual((s["n"], s["expected"], s["missing"], s["complete"]), (2, 2, [], True))
+
+    def test_enough_records_do_not_make_up_for_a_missing_question(self):
+        # 考卷只取前 2 題、紀錄有 3 筆，但 q02 沒紀錄：筆數夠也不算完整
+        records = [dict(record(search("ptt:9")), qid=qid) for qid in ("q01", "q03", "q04")]
+        s = build_report(self.questions[:2], records, [])["summary"]
+
+        self.assertEqual((s["n"], s["expected"], s["missing"], s["complete"]), (1, 2, ["q02"], False))
+
+    def test_report_without_any_record_still_says_what_is_missing(self):
+        s = build_report(self.questions, [], [])["summary"]
+
+        self.assertEqual(s, {"n": 0, "expected": 4, "missing": ["q01", "q02", "q03", "q04"], "complete": False})
+
 
 class PrintedSummaryTests(unittest.TestCase):
     """跑題目那支腳本印的摘要：只比對題數、題號這些關鍵資訊。"""
@@ -449,6 +493,83 @@ class PrintedSummaryTests(unittest.TestCase):
 
         self.assertIn("0 題", line)
         self.assertNotIn("沒找到", line)
+
+    def coverage_line(self, out):
+        lines = [line for line in out.splitlines() if "應測" in line]
+        self.assertEqual(len(lines), 1, out)
+        return lines[0]
+
+    def test_missing_questions_are_named_and_the_report_called_incomplete(self):
+        records = [dict(record(search("ptt:9")), qid=qid) for qid in ("q01", "q02", "q04")]
+        out = printed(build_report(self.questions, records, []))
+
+        # 先應測、再有結果：兩個數字不能對調
+        self.assertEqual(re.findall(r"\d+", self.coverage_line(out)), ["4", "3"])
+        incomplete = [line for line in out.splitlines() if "不完整" in line]
+        self.assertEqual(len(incomplete), 1, out)
+        self.assertIn("q03", incomplete[0])
+        for qid in ("q01", "q02", "q04"):
+            self.assertNotIn(qid, incomplete[0])
+
+    def test_a_complete_report_is_not_called_incomplete(self):
+        records = [dict(record(search("ptt:9")), qid=q["qid"]) for q in self.questions]
+        out = printed(build_report(self.questions, records, []))
+
+        self.assertEqual(self.coverage_line(out).count("4 題"), 2)
+        self.assertNotIn("不完整", out)
+
+    def test_nothing_scored_still_names_the_missing_questions(self):
+        out = printed(build_report(self.questions, [], []))
+
+        self.assertEqual(re.findall(r"\d+", self.coverage_line(out)), ["4", "0"])
+        incomplete = [line for line in out.splitlines() if "不完整" in line]
+        self.assertEqual(len(incomplete), 1, out)
+        for qid in ("q01", "q02", "q03", "q04"):
+            self.assertIn(qid, incomplete[0])
+
+
+class ReportSettingsTests(unittest.TestCase):
+    def test_limit_is_recorded_and_empty_when_not_given(self):
+        self.assertEqual(eval_script._settings(limit=2, extra_rules="")["limit"], 2)
+        self.assertIsNone(eval_script._settings(limit=None, extra_rules="")["limit"])
+        # 沒給也要有這一欄：報告裡是 null，不是少一欄
+        self.assertIn('"limit": null', json.dumps(eval_script._settings(limit=None, extra_rules="")))
+
+    def test_extra_rules_are_still_recorded(self):
+        self.assertEqual(eval_script._settings(limit=None, extra_rules="多接一段")["extra_rules"], "多接一段")
+
+
+class ReportFileTests(unittest.TestCase):
+    """從命令列到寫出來的報告檔：只重算分數、不跑模型，報告寫進暫存資料夾。"""
+
+    def write_report(self, *extra_args):
+        # 考卷 4 題，經過檔只有 q01、q03 兩筆
+        questions = [dict(QUESTION, qid=f"q{i:02d}", reviewed=True) for i in range(1, 5)]
+        records = [dict(record(search("ptt:9")), qid=qid, kind="考卷") for qid in ("q01", "q03")]
+        with tempfile.TemporaryDirectory() as tmp:
+            paper = Path(tmp) / "questions.json"
+            paper.write_text(json.dumps({"questions": questions}, ensure_ascii=False), encoding="utf-8")
+            trail = Path(tmp) / "試跑-經過.jsonl"
+            trail.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
+            with mock.patch.object(eval_script, "REPORT_DIR", Path(tmp) / "reports"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                path = eval_script.main(["--score-only", str(trail), "--questions", str(paper), *extra_args])
+            return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_limit_from_the_command_line_reaches_the_report_file(self):
+        report = self.write_report("--limit", "3")
+        s = report["summary"]
+
+        self.assertEqual(report["settings"]["limit"], 3)
+        # 考卷取前 3 題：q02 沒紀錄
+        self.assertEqual((s["n"], s["expected"], s["missing"], s["complete"]), (2, 3, ["q02"], False))
+
+    def test_without_limit_the_report_file_expects_the_whole_paper(self):
+        report = self.write_report()
+        s = report["summary"]
+
+        self.assertIsNone(report["settings"]["limit"])
+        self.assertEqual((s["n"], s["expected"], s["missing"], s["complete"]), (2, 4, ["q02", "q04"], False))
 
 
 if __name__ == "__main__":
