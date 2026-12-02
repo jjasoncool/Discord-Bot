@@ -27,7 +27,8 @@
   - `set_desk(feature, desk)`：登記那個功能交檔的地方（`DocumentDesk`）。
   - `holding(lock)`：佔著這把鍵、還沒交完的那張；`active(thread_id)`：這串的鍵佔著的那張；`busy(feature)`：那個功能
     正在做的張數。
-  - `cancel_order(order)`：停下一張單（關上游、照已收的用量結算、刪檔、不交檔），回這次是不是停在交檔之前；
+  - `cancel_order(order)`：停下一張單（關上游、照已收的用量結算、刪檔、不交檔；已經交給交檔處的不打斷、等它收完），
+    回這次是不是停在交檔之前；
     `cancel_thread(thread_id)`：串被刪了，停下這串的單；`cancel_round(round)`：那一輪取消了，停下這一輪的單，回停在交檔之前
     的那幾張。
   - `recover()`：啟動時收上次沒做完、沒交的單；`sweep()`：刪結束一小時還留在 Anthropic 的檔，順便 `recover`。
@@ -1634,15 +1635,17 @@ class DocumentOrders:
     # ── 刪串、重啟收尾、清殘檔 ──
 
     async def cancel_order(self, order: DocOrder) -> bool:
-        """停下一張單：關上游、照已收的用量結算（沒有就撤銷）、刪檔、不交檔、記取消；等它收完。回這次是不是把它停在
-        交檔之前（叫的時候還沒收完、收完時還沒交給交檔的地方）：已經交過、自己收完的回 False，呼叫端不必再講一次花費。"""
+        """停下一張單：關上游、照已收的用量結算（沒有就撤銷）、刪檔、不交檔、記取消；等它收完。已經交給交檔的地方的不打斷，
+        等它交完、收完。回這次是不是把它停在交檔之前（叫的時候還沒收完、收完時還沒交給交檔的地方）：已經交過、自己收完的
+        回 False，呼叫端不必再講一次花費。"""
         already = order.cancelled_by_owner
         order.cancelled_by_owner = True
         task = order.task
         if task is None or task.done():
             return False   # 還在開單：開完看到取消就自己撤；或已經收完
-        if order.started and not already:
-            # 還沒開始跑的不取消：直接取消，協程一行都不跑、收尾全部跳過（預扣掛著、表上留做檔中）；它開始跑時會看到旗標
+        # 還沒開始跑的不取消：直接取消，協程一行都不跑、收尾全部跳過（預扣掛著、表上留做檔中）；它開始跑時會看到旗標。
+        # 已經交給交檔的地方的也不取消：打斷收尾的話表上留著做好了、檔案編號還在，重啟後會再交一次
+        if order.started and not already and not order.desk_called:
             task.cancel()   # 再取消一次會打斷正在收尾的那次
         await asyncio.wait({task})
         return not order.desk_called

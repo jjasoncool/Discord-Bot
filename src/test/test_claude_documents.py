@@ -40,7 +40,8 @@
     不再交一次；回答貼好、檔還在做時重啟，放行那時就寫進表的回答那幾則，交「中斷」時照樣回覆得到
   - 刪串：關上游、照已收的用量結算、刪檔、不交檔、記取消；停機時的取消不收尾（表上留著做檔中、預扣留著）；取消剛好撞上
     結算或撤銷時等它做完，不結第二次、不誤報、預扣不會一直掛著；開成的同一刻就刪串（背景那件還沒跑第一步）也一樣
-    撤銷預扣、記取消、不再佔著這串；停一張單回的「這次停在交檔之前」只在還沒交給交檔的地方時是真
+    撤銷預扣、記取消、不再佔著這串；停一張單回的「這次停在交檔之前」只在還沒交給交檔的地方時是真；已經交給交檔的地方
+    的不打斷、等它交完收完（表上記收完、檔刪掉，重啟後不再交一次）
   - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求；沒有單時查設定，乾爹串與 /askai
     高階開放的格式都查
   - 工具：參數驗證（太長、不認得的格式、沒開放的格式、formats 給字串也收、沒給是 Word）；開成時這一輪多一張單；回的是
@@ -1453,8 +1454,13 @@ class CancelTests(DocTestBase):
         delivering = await self.open()
         delivering.hand_over((22,))
         await asyncio.wait_for(posted.wait(), 5)
+        stopping = asyncio.ensure_future(self.orders.cancel_order(delivering))
+        await asyncio.sleep(0.01)
+        self.assertFalse(stopping.done(), "交檔處還在送：不打斷，等它交完")
+        gate.set()
         async with asyncio.timeout(5):
-            self.assertFalse(await self.orders.cancel_order(delivering), "已經交給交檔的地方")
+            self.assertFalse(await stopping, "已經交給交檔的地方")
+        self.assertEqual(cd.DELIVERED, self.store.rows[delivering.order_id]["status"])
 
         self.orders.set_desk("sponsor_chat", self.desk)
         self.upstream.scripts.append(made("file_2"))
@@ -1469,6 +1475,41 @@ class CancelTests(DocTestBase):
                               formats=("docx",))
         self.assertFalse(await self.orders.cancel_order(opening), "還在開單：開完看到取消自己撤")
         self.assertTrue(opening.cancelled_by_owner)
+
+    async def test_stopping_an_order_the_desk_already_has_lets_it_close_out(self):
+        """交給交檔的地方之後才停（收尾還在刪檔）：不打斷，等它收完。打斷的話表上留著做好了、檔案編號還在、沒記收完，
+        重啟後收尾會再交一次。"""
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        real = self.orders._delete_files
+        deleting, gate = asyncio.Event(), asyncio.Event()
+
+        async def slow_delete(files, file_ids, order_id):
+            deleting.set()
+            await gate.wait()
+            return await real(files, file_ids, order_id)
+
+        self.enterContext(mock.patch.object(self.orders, "_delete_files", slow_delete))
+        order = await self.open()
+        order.hand_over((22,))
+        await asyncio.wait_for(deleting.wait(), 5)
+        self.assertEqual(1, len(self.desk.deliveries), "交過了、正在收尾")
+        stopping = asyncio.ensure_future(self.orders.cancel_order(order))
+        await asyncio.sleep(0.01)
+        self.assertFalse(stopping.done(), "等它收完")
+        gate.set()
+        async with asyncio.timeout(5):
+            self.assertFalse(await stopping, "已經交給交檔的地方：不算停在交檔之前")
+        self.assertFalse(order.task.cancelled())
+        row = self.store.rows[order.order_id]
+        self.assertEqual((cd.DELIVERED, []), (row["status"], row["file_ids"]))
+        self.assertIsNotNone(row["finished_at"], "記了收完")
+        self.assertEqual(["file_1"], self.upstream.deletes)
+
+        restarted = self.new_orders()
+        restarted.set_desk("sponsor_chat", self.desk)
+        await asyncio.wait_for(restarted.recover(), 5)
+        self.assertEqual(1, len(self.desk.deliveries), "重啟後不再交一次")
 
 
 # ── 給模型叫的工具 ──
