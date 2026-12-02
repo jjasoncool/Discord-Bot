@@ -7,7 +7,10 @@
     沿用上一次的好內容、同一份壞檔只記一次 warning；bot 啟動後還沒讀成功過、或檔案不見，一律不給工具；`_` 開頭的是說明
   - 狀態面板讀的問題（`table_problem`）：一律不給的兩種、讀得進來卻一個功能的列都沒有標成全擋，沿用上一次與缺了某幾個
     功能的列不算全擋，都說得出是哪裡；改好了、或故意寫空的 categories 就不報
-  - 每個功能 × 對象拿到的工具跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁
+  - 每個功能 × 對象拿到的工具跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁、乾爹串多了 Claude 做檔；做檔（外部付費
+    模型）只有乾爹串拿得到，插話、/askai、/askai 高階、交辦研究、夜間誰都拿不到
+  - 做檔工具只在乾爹串交給 Hermes、授權表有給、兩個開關（claude_document_mode、claude_mode）開著、給了這一輪的做檔單、
+    有開放的格式時才建；建了就交給 Hermes（放行名單、bot 工具端點、規則都有），記在發問的人與這一串
   - 對象：群主照群主那列、沒有就照乾爹、再沒有就照所有人；夜間（system）不往下找；/askai 怎麼判斷群主與乾爹；
     交辦研究下單的是群主時照群主那列
   - 開關關掉拿不到、授權表沒給的開關開著也拿不到（/askai、高階交給 Hermes、乾爹串、插話）；關鍵字模式的網搜也照授權表
@@ -48,8 +51,10 @@ from llm.retrievers.images.tools import HERMES_READ_TOOL, READ_TOOL, VIEW_TOOL  
 from llm.retrievers.intel import FETCH_TOOL, prepare_intel_session  # noqa: E402
 from llm.retrievers.web.tools import WEB_SEARCH_TOOL  # noqa: E402
 from llm.sponsor import research  # noqa: E402
+from services.claude_documents import DOCUMENT_TOOL, DocumentRound  # noqa: E402
 from sys_settings import tool_access  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
+from sys_settings.llm_settings import ClaudeDocuments  # noqa: E402
 from sys_settings.paths import APP_ROOT  # noqa: E402
 from test.test_ambient_search import NAMES, NOON, FakeIntel, FakeWeb  # noqa: E402
 from test.test_askai_flow import _Harness, _interaction  # noqa: E402
@@ -108,6 +113,7 @@ class ToolTableTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"search", "fetch", "chat_search", "read_images"},
                          {n for n, t in TOOLS.items() if t.category == "local"})
         self.assertEqual({"internet_search", "read_webpage"}, {n for n, t in TOOLS.items() if t.category == "network"})
+        self.assertEqual({"make_document"}, {n for n, t in TOOLS.items() if t.category == "paid_model"})
 
     async def test_every_search_mcp_tool_is_registered_under_its_entry(self):
         listed = {tool.name for tool in await mcp_server.server.list_tools()}
@@ -117,7 +123,7 @@ class ToolTableTests(unittest.IsolatedAsyncioTestCase):
 
     def test_the_bot_tool_endpoint_tools_are_registered_under_the_bot_entries(self):
         settings = HermesSettings()
-        for declaration in (CHAT_SEARCH_TOOL, HERMES_READ_TOOL):     # discord_bot 交給 HermesTools 的那兩個
+        for declaration in (CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL):     # discord_bot 交給 HermesTools 的那三個
             tool = TOOLS[declaration["function"]["name"]]
             self.assertIn(tool.server, settings.tools_mcp_servers)
         self.assertEqual({settings.search_mcp_server, *settings.tools_mcp_servers}, {t.server for t in TOOLS.values()})
@@ -265,13 +271,21 @@ class TableProblemTests(unittest.TestCase):
 
 
 class CurrentBehaviorTests(unittest.TestCase):
-    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁。"""
+    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁、乾爹串多了做檔。"""
 
     def test_each_feature_and_audience_gets_what_it_got_before_plus_read_webpage_for_the_chat_profile(self):
         for (feature, who), before in BEFORE.items():
             with self.subTest(feature=feature, audience=who):
                 added = {"read_webpage"} if feature in CHAT_PROFILE_FEATURES else set()
+                added |= {"make_document"} if feature == "sponsor_chat" else set()
                 self.assertEqual(before | added, set(tool_access.allowed_tools(feature, who)))
+
+    def test_only_sponsor_threads_get_the_paid_document_tool(self):
+        for feature in tool_access.FEATURES:
+            for who in tool_access.AUDIENCES:
+                with self.subTest(feature=feature, audience=who):
+                    granted = "make_document" in tool_access.allowed_tools(feature, who)
+                    self.assertEqual(feature == "sponsor_chat" and who in ("owner", "sponsor"), granted)
 
     def test_features_only_sponsors_reach_give_everyone_else_nothing(self):
         for feature in ("askai_premium", "sponsor_chat", "research"):
@@ -284,7 +298,7 @@ class CurrentBehaviorTests(unittest.TestCase):
         for feature in CHAT_PROFILE_FEATURES:
             for who in tool_access.AUDIENCES:
                 union |= tool_access.wire_names(tool_access.allowed_tools(feature, who))
-        self.assertEqual(BEFORE_CHAT_WIRE | {"mcp__intel__read_webpage"}, union)
+        self.assertEqual(BEFORE_CHAT_WIRE | {"mcp__intel__read_webpage", "mcp__bot_docs__make_document"}, union)
 
 
 class AudienceTests(unittest.TestCase):
@@ -390,6 +404,50 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
         thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat")
         self.assertEqual(dict(intel=False, web=True, chat=False, image=False), self.offered(thread))
         self.assertEqual({"mcp__intel__internet_search", "mcp__intel__read_webpage"}, set(lc.hermes_tool_plan(thread).allowed))
+
+    async def test_the_document_tool_only_for_sponsor_threads_handed_to_hermes_with_its_switches_on(self):
+        h = self.harness(on=True)
+        h.switch.claude_document_mode = h.switch.claude_mode = "on"
+        orders = object()
+        settings = [ClaudeDocuments()]
+        self.enterContext(mock.patch.object(lc, "get_document_orders", lambda: orders))
+        self.enterContext(mock.patch.object(lc, "document_settings", lambda: settings[0]))
+        docs = DocumentRound(thread_id=501, reply_targets=[1003, 1002])
+        thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat", ref="501", documents=docs)
+        tool = thread.documents
+        self.assertIsNotNone(tool)
+        self.assertEqual(("sponsor", "claude_document", "1111", "501"),
+                         (tool.charge.workspace, tool.charge.feature, tool.charge.user_id, tool.charge.ref),
+                         "記在發問的乾爹、這一串（我的過往對話照 ref 算得到）")
+        self.assertIs(docs, tool.round)
+        self.assertIs(orders, tool.orders)
+        self.assertEqual(("sponsor_chat", ("docx", "pdf", "pptx")), (tool.feature, tool.formats))
+        self.assertEqual(lc.HERMES_SETTINGS.chat_budget_usd, tool.keep_usd,
+                         "預扣替這一輪留一件對話工作的預算：工具回了之後 Hermes 還要送請求寫回答")
+        plan = lc.hermes_tool_plan(thread)
+        self.assertIn("mcp__bot_docs__make_document", plan.allowed)
+        self.assertIn("make_document", plan.tool_names)
+        self.assertIn("【做檔】", plan.rules)
+        self.assertIn("現在能做：Word、PDF、簡報", plan.rules)
+        self.assertIn("make_document＝mcp__bot_docs__make_document", plan.rules.splitlines()[-1])
+        self.assertIn(DOCUMENT_TOOL, plan.runner.tools, "bot 工具端點替這件跑的那組裡有做檔（服務本身在 test_claude_documents）")
+        for label, change, kwargs in (
+                ("做檔關著", lambda: setattr(h.switch, "claude_document_mode", "off"), {}),
+                ("線上模型關著", lambda: setattr(h.switch, "claude_mode", "off"), {}),
+                ("/askai 高階不是乾爹串", None, {"feature": None}),
+                ("這一輪沒給做檔單", None, {"documents": None}),
+                ("本地模型", None, {"model": "主模型"}),
+                ("沒有開放的格式", lambda: settings.__setitem__(0, ClaudeDocuments(sponsor_chat=())), {})):
+            with self.subTest(label):
+                h.switch.claude_document_mode = h.switch.claude_mode = "on"
+                settings[0] = ClaudeDocuments()
+                if change is not None:
+                    change()
+                args = dict(model="claude-opus-5-5", feature="sponsor_chat", ref="501", documents=docs)
+                args.update(kwargs)
+                tools = await self.tools(h, **args)
+                self.assertIsNone(tools.documents)
+                self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
 
     async def test_the_tool_loop_passes_the_table_to_the_intel_client(self):
         h = self.harness(on=True)

@@ -67,6 +67,14 @@
     沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳；Hermes 遇錯自己收尾的回答不算報告，照轉送端點
     記的原因講）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
     排著的照排；工作者交辦研究先跑；`/research` 的報價貼在串裡、按鈕換成結果
+  - 做檔（服務本身在 test_claude_documents）：開了單的那一輪，回答最後多一行小字說哪幾種檔、大約幾分鐘；不論這一輪怎麼
+    結束（回答、答不出來、沒回成、本地接手、途中出錯）都放行交檔，回答的最後一段（答不出來的那行）接在回覆對象最後；
+    交檔那則回覆這一輪的回覆對象（他問的那則被刪了改下一個，都刪了才回覆回答那則；每次重送附件都是完整的）、
+    不 @ 人，附成品與原稿 .md，最後小字是這份的花費與本人新跨過的門檻（別人的與總額的不給）；沒做成一行一般字講原因、
+    照樣附原稿；交了但可能沒做完的一行講原因；太大一行說明、不附那個檔；bot 重新啟動做到一半的講中斷與照上限記多少、不再另列花費；串不在了不貼；
+    貼不出去回 False 不往外丟；交完記最後活動。讀串：交檔那則當她的一句帶進前文，之後他講的不算回過；最近一份原稿
+    接在前文最後（超過上限只附前面一段、開頭照實說後面沒附；太大的檔不讀、只接一句說沒附上；做檔關著不讀），之後的回答沒附原稿也照樣帶最近那份；面板說明有做檔那一行、
+    刪串時停掉那串的做檔、連上 Discord 後只開一次重啟收尾與每小時清殘檔、卸載時停掉清殘檔
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -102,7 +110,9 @@ from llm.sponsor import research as rs  # noqa: E402
 from services.hermes_jobs import HermesJob, JobResult  # noqa: E402
 from llm.sponsor import thread_chat as tc  # noqa: E402
 from llm.storage import sponsor_store as ss  # noqa: E402
-from services.claude_usage import BudgetToday, Notice  # noqa: E402
+from services.claude_documents import DOCUMENT_FEATURE, Delivery, DocFile, DocOrder, DocumentRound  # noqa: E402
+from services.claude_usage import SPONSOR, BudgetToday, Charge, Notice  # noqa: E402
+from sys_settings.llm_settings import ClaudeDocuments  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 from sys_settings.llm_settings import is_claude_model  # noqa: E402
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings  # noqa: E402
@@ -414,6 +424,7 @@ class _Channel:
         self.send_kwargs = []
         self.refused = []
         self.tried = []             # 每次送出的內容（含被拒絕的）
+        self.files_tried = []       # 每次送出帶的附件（檔名, 內容）（含被拒絕的）
         self.fail_send = None       # 送某一則時丟的錯：給內容、回例外或 None
         self.gone = _reply_gone     # 要回覆的那則不在時 Discord 回的錯
         self.after_send = None      # 每一則貼出去之後要做的事（給貼出去的那則）：模擬送到一半時群友刪掉訊息
@@ -457,6 +468,8 @@ class _Channel:
 
     async def send(self, content=None, **kwargs):
         self.tried.append(content)
+        # 附件照 discord.py 的樣子讀到底（送一次就讀完，同一份 File 再送一次是空的）；每次送出各記一份
+        self.files_tried.append([(f.filename, f.fp.read()) for f in kwargs.get("files") or []])
         await asyncio.sleep(0)      # 跟真的一樣會讓出：不讓出時「送出途中又有人講話」這類交錯測不到
         error = self.fail_send(content) if self.fail_send is not None else None
         if error is not None:
@@ -476,6 +489,8 @@ class _Channel:
         channel = self
 
         class Sent:
+            id = posted.id
+
             async def delete(self):
                 channel.deleted.append(content)
                 channel.history_msgs.remove(posted)
@@ -537,7 +552,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.store = ss.SponsorStore(db=FakeDb())
         self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
         self.store.add(ss.SponsorThread(THREAD, 9, OWNER, "claude-opus-5-5", NOW, NOW))
-        self.switch = SimpleNamespace(sponsor_chat_mode="on")
+        self.switch = SimpleNamespace(sponsor_chat_mode="on", claude_document_mode="off")
         self.sponsor = True
         self.sent_text = []
         self.systems = []
@@ -564,7 +579,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def _send(self, send, text, **kwargs):
         self.sent_text.append(text)
-        await send(text)      # 回答也接在串的最後，下一輪讀串時讀得到
+        return [await send(text)]      # 回答也接在串的最後，下一輪讀串時讀得到
 
     async def _archive(self, client, store, owner_id, settings, *, now):
         self.archived.append(owner_id)
@@ -1004,6 +1019,263 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("貼不出去" in line for line in logs.output))
 
 
+def _order(thread_id=THREAD, targets=(), formats=("docx",)):
+    """一張做檔單（服務開的那種）；做檔本身在 test_claude_documents 測。"""
+    return DocOrder(order_id="doc-1", feature="sponsor_chat",
+                    charge=Charge(SPONSOR, DOCUMENT_FEATURE, user_id=str(OWNER), ref=str(thread_id)), thread_id=thread_id,
+                    formats=tuple(formats), reply_targets=list(targets), config=ClaudeDocuments())
+
+
+class _Attachment:
+    def __init__(self, filename, data, *, fail=None):
+        self.filename, self.data, self.size, self.fail = filename, data, len(data), fail
+        self.reads = 0
+
+    async def read(self):
+        self.reads += 1
+        if self.fail is not None:
+            raise self.fail
+        return self.data
+
+
+class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
+    """乾爹串那一輪跟做檔的接點：工具組拿到這一輪的做檔單、回答後面的小字、回答貼完放行交檔。"""
+
+    asyncSetUp = ThreadChatTests.asyncSetUp
+    _send, _archive, channel, say = ThreadChatTests._send, ThreadChatTests._archive, ThreadChatTests.channel, ThreadChatTests.say
+
+    def model_orders(self, formats=("docx",), *, then=None):
+        """這一輪的模型叫了做檔：照工具的樣子開一張單、加進這一輪（本地接手那次沒有做檔單）；`then` 是開完之後再做的事。"""
+        self.orders = []
+
+        def during(kwargs):
+            docs = self.engine.tools_asked[-1].get("documents")
+            if docs is None:
+                return
+            order = _order(docs.thread_id, docs.reply_targets, formats)
+            docs.orders.append(order)
+            self.orders.append(order)
+            if then is not None:
+                then()
+        self.during_call = during
+
+    async def test_a_round_that_opens_an_order_says_so_and_hands_over_after_the_answer(self):
+        self.model_orders(("docx", "pptx"))
+        channel = await self.say("幫我做成 Word 跟簡報")
+        docs = self.engine.tools_asked[0]["documents"]
+        question, previous = channel.history_msgs[2], channel.history_msgs[1]
+        self.assertEqual((THREAD, [question.id, previous.id]), (docs.thread_id, docs.reply_targets),
+                         "做檔單的回覆對象就是這一輪回答的回覆對象")
+        self.assertEqual("好喔\n-# Word、簡報 另外貼在下面（大約 3 分鐘）", self.sent_text[0])
+        order = self.orders[0]
+        answer = channel.history_msgs[-1]
+        self.assertTrue(order.handed_over.is_set(), "回答貼完就放行交檔")
+        self.assertEqual([question.id, previous.id, answer.id], order.reply_targets,
+                         "回答那則接在最後：指到回答會把回答途中他又講的算成回過")
+
+    async def test_no_order_no_line(self):
+        await self.say("今天抽哪個池好")
+        self.assertEqual(["好喔"], self.sent_text)
+        self.assertEqual([], self.engine.tools_asked[0]["documents"].orders)
+
+    async def test_every_ending_of_the_round_hands_the_order_over(self):
+        """沒回成、本地接手、答不出來、途中出錯都放行（不然要等到上限才交）；只有帶回覆送出的那則接在回覆對象最後。"""
+        def boom():
+            raise RuntimeError("工具輪炸了")
+
+        for label, results, then, answered in (
+                ("暫時沒回成", [_failed("timeout")], None, False),
+                ("本地接手", [_failed("claude_quota", "user"), GenerateReplyResult(reply="本地的回答", prompt_record_log="",
+                                                                                   messages_sent=[])], None, True),
+                ("答不出來", [_failed("length", reply="")], None, True),
+                ("途中出錯", [], boom, False)):
+            with self.subTest(label):
+                self.sent_text = []
+                self.engine.results = list(results)
+                self.model_orders(then=then)
+                if then is None:
+                    channel = await self.say("做成 Word")
+                else:
+                    with self.assertLogs(tc.logger, "ERROR"):
+                        channel = await self.say("做成 Word")
+                order = self.orders[0]
+                self.assertTrue(order.handed_over.is_set())
+                last = channel.history_msgs[-1]
+                self.assertEqual(answered, order.reply_targets[-1] == last.id)
+                self.assertEqual(1, len(self.orders), "本地接手那次不給做檔")
+
+    async def test_the_local_answer_after_an_order_still_says_the_file_follows(self):
+        """Claude 叫了做檔之後才沒答（例：時間到），本地接手回答：檔照樣會貼，小字照樣講。"""
+        self.engine.results = [_failed("claude_quota", "user"),
+                               GenerateReplyResult(reply="本地的回答", prompt_record_log="", messages_sent=[])]
+        self.model_orders()
+        await self.say("做成 Word")
+        self.assertIn("-# Word 另外貼在下面（大約 1 分鐘）", self.sent_text[0])
+        self.assertIsNone(self.engine.tools_asked[1]["documents"], "本地模型沒有做檔工具")
+
+    def delivered(self, draft_text="# 舊稿", *, older=False):
+        """串裡交過檔：他問（1001）→ 回答（1002）→ 他又講（1003）→ 交檔那則（1004，回覆 1001、附原稿）；`older` 再在前面
+        多一份更舊的交檔。"""
+        att = _Attachment("報告.md", draft_text.encode("utf-8"))
+        history = []
+        if older:
+            history += [_msg(OWNER_M, "先做一份", 0, mid=990),
+                        _msg(BOT_M, "做好了：舊.docx\n-# 這份花了 $0.20", 0, mid=991, kind=discord.MessageType.reply,
+                             reference=_reply_to(990), attachments=[_Attachment("舊.md", b"# \xe6\x9b\xb4\xe8\x88\x8a")])]
+        history += [_msg(OWNER_M, "幫我做成 Word", 1, mid=1001),
+                    _msg(BOT_M, "好，做好另外貼上來", 2, mid=1002, kind=discord.MessageType.reply, reference=_reply_to(1001)),
+                    _msg(OWNER_M, "順便問一下明天的池", 3, mid=1003),
+                    _msg(BOT_M, "做好了：報告.docx\n-# 這份花了 $0.30", 4, mid=1004, kind=discord.MessageType.reply,
+                         reference=_reply_to(1001), attachments=[att])]
+        return _Channel(history), att
+
+    async def test_the_delivery_is_her_line_and_the_latest_draft_follows_the_chat(self):
+        self.switch.claude_document_mode = "on"
+        channel, att = self.delivered("# 報告\n第三段", older=True)
+        channel.add(OWNER_M, "改第三段")
+        await self.say("改第三段", channel=channel)
+        call = self.engine.calls[0]
+        self.assertEqual("順便問一下明天的池\n改第三段", call["prompt"], "交檔那則回覆的是更早的那句，之後他講的還沒回")
+        lines = call["chat_context"]
+        self.assertTrue(any(line.endswith(": 做好了：報告.docx") for line in lines), "交檔那則當她的一句（小字去掉）")
+        self.assertEqual(f"{tc.DRAFT_LEAD}\n# 報告\n第三段", lines[-1], "最近一份原稿接在前文最後")
+        self.assertEqual(1, att.reads)
+
+    async def test_a_later_answer_without_a_draft_keeps_the_latest_one(self):
+        self.switch.claude_document_mode = "on"
+        channel, _att = self.delivered("# 報告")
+        channel.add(BOT_M, "還有別的嗎")
+        channel.add(OWNER_M, "再改一下")
+        await self.say("再改一下", channel=channel)
+        self.assertEqual(f"{tc.DRAFT_LEAD}\n# 報告", self.engine.calls[0]["chat_context"][-1])
+
+    async def test_drafts_are_cut_to_the_limit_skipped_when_too_big_or_unreadable_or_switched_off(self):
+        self.switch.claude_document_mode = "on"
+        self.enterContext(mock.patch.object(tc, "document_settings", lambda: ClaudeDocuments(draft_max_chars=1000)))
+        channel, att = self.delivered("甲" * 1200)          # 3600 bytes：比 1000 字 × 4 小，讀了再截
+        channel.add(OWNER_M, "改一下")
+        await self.say("改一下", channel=channel)
+        draft = self.engine.calls[-1]["chat_context"][-1]
+        self.assertEqual(f"{tc.DRAFT_PARTIAL_LEAD.format(total=1200, limit=1000)}\n{'甲' * 1000}", draft,
+                         "截過的原稿照實說只附了前面一段：照它整份重交會把後面弄丟")
+        self.assertFalse(draft.startswith(tc.DRAFT_LEAD))
+        self.assertIn("共 1200 字", draft)
+        channel, att = self.delivered("# 原稿")
+        att.size = 4001
+        channel.add(OWNER_M, "改一下")
+        await self.say("改一下", channel=channel)
+        self.assertEqual(tc.DRAFT_TOO_BIG, self.engine.calls[-1]["chat_context"][-1], "太大不讀：說有上一份、沒附上")
+        self.assertEqual(0, att.reads)
+        for label, setup in (("讀不到", lambda a: setattr(a, "fail", discord.HTTPException(
+                                 SimpleNamespace(status=500, reason="x"), "boom"))),
+                             ("做檔關著", lambda a: setattr(self.switch, "claude_document_mode", "off"))):
+            with self.subTest(label):
+                self.switch.claude_document_mode = "on"
+                channel, att = self.delivered("# 原稿")
+                setup(att)
+                channel.add(OWNER_M, "改一下")
+                with contextlib.ExitStack() as stack:
+                    if label == "讀不到":
+                        stack.enter_context(self.assertLogs(tc.logger, "WARNING"))
+                    await self.say("改一下", channel=channel)
+                self.assertFalse(any(line.startswith((tc.DRAFT_LEAD, "（上一份文件"))
+                                     for line in self.engine.calls[-1]["chat_context"]))
+                if label != "讀不到":
+                    self.assertEqual(0, att.reads)
+
+
+class _DeskClient:
+    def __init__(self, channel=None):
+        self.channel = channel
+
+    def get_channel(self, cid):
+        return self.channel if self.channel is not None and cid == self.channel.id else None
+
+    async def fetch_channel(self, cid):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "Unknown Channel")
+
+
+class ThreadDocumentDeskTests(unittest.IsolatedAsyncioTestCase):
+    """乾爹串交檔：回覆這一輪的回覆對象另貼一則，附成品、原稿與花費。"""
+
+    async def asyncSetUp(self):
+        self.store = ss.SponsorStore(db=FakeDb())
+        self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
+        self.store.add(ss.SponsorThread(THREAD, 9, OWNER, "claude-opus-5-5", NOW, NOW))
+        self.channel = _Channel([_msg(OWNER_M, "上次的問題", 0), _msg(BOT_M, "上次的回答", 1),
+                                 _msg(OWNER_M, "幫我做成 Word", 2)])
+        self.question, self.previous = self.channel.history_msgs[2], self.channel.history_msgs[1]
+        self.answer = self.channel._append(_msg(BOT_M, "好，做好另外貼上來", 3, kind=discord.MessageType.reply,
+                                                reference=_reply_to(self.question.id)))
+        self.channel.guild.filesize_limit = 10 * 1024 * 1024
+        self.desk = tc.ThreadDocumentDesk(_DeskClient(self.channel), self.store, now=lambda: NOW + timedelta(hours=2))
+        self.order = _order(targets=[self.question.id, self.previous.id, self.answer.id])
+
+    def delivery(self, **kwargs):
+        values = dict(files=[DocFile("docx", "配隊.docx", b"PK-docx")], failed={}, too_big={},
+                      draft=DocFile("md", "配隊.md", "# 配隊\n今汐".encode("utf-8")), cost_usd=0.3, notices=[])
+        values.update(kwargs)
+        return Delivery(**values)
+
+    async def test_files_draft_and_cost_reply_to_the_question_without_pinging(self):
+        notices = [Notice(f"user:{OWNER}", 0.8, 8.0, 10.0), Notice(f"user:{OTHER}", 0.8, 8.0, 10.0),
+                   Notice("pool", 0.8, 80.0, 100.0)]
+        self.assertEqual(10 * 1024 * 1024 - 512 * 1024, await self.desk.upload_limit(self.order))
+        self.assertTrue(await self.desk.deliver(self.order, self.delivery(notices=notices)))
+        kwargs = self.channel.send_kwargs[-1]
+        self.assertEqual(self.question.id, kwargs["reference"].message_id, "跟回答回覆同一則")
+        self.assertEqual(discord.AllowedMentions.none().to_dict(), kwargs["allowed_mentions"].to_dict())
+        self.assertEqual([("配隊.docx", b"PK-docx"), ("配隊.md", "# 配隊\n今汐".encode("utf-8"))], self.channel.files_tried[-1])
+        text = self.channel.sent[-1]
+        self.assertEqual("做好了：配隊.docx", text.splitlines()[0])
+        self.assertIn("-# 這份花了 $0.30", text)
+        self.assertIn("-# 你這期的乾爹額度已用到 80%", text)
+        self.assertEqual(2, text.count("-# "), "別人的門檻、這期總額不給乾爹看")
+        self.assertEqual(NOW + timedelta(hours=2), self.store.get(THREAD).last_active_at, "交檔也算最後活動")
+
+    async def test_a_deleted_question_moves_on_with_whole_files_and_the_answer_comes_last(self):
+        self.channel.remove(self.question)
+        self.assertTrue(await self.desk.deliver(self.order, self.delivery()))
+        self.assertEqual([self.question.id], self.channel.refused)
+        self.assertEqual(self.previous.id, self.channel.send_kwargs[-1]["reference"].message_id)
+        self.assertEqual(2, len(self.channel.files_tried))
+        self.assertEqual(self.channel.files_tried[0], self.channel.files_tried[1], "重送的附件跟第一次一樣完整")
+        self.assertEqual(b"PK-docx", self.channel.files_tried[1][0][1])
+        self.channel.remove(self.previous)
+        self.assertTrue(await self.desk.deliver(self.order, self.delivery()))
+        self.assertEqual(self.answer.id, self.channel.send_kwargs[-1]["reference"].message_id, "都刪了才回覆回答那則")
+
+    async def test_what_failed_is_said_in_plain_words_with_the_draft(self):
+        delivery = self.delivery(files=[], failed={"docx": "超過這份的上限"}, cost_usd=1.5)
+        self.assertTrue(await self.desk.deliver(self.order, delivery))
+        self.assertEqual("Word 沒做成：超過這份的上限\n-# 這份花了 $1.50", self.channel.sent[-1])
+        self.assertEqual(["配隊.md"], [name for name, _data in self.channel.files_tried[-1]], "回答只寫了一兩句，原稿要給")
+        big = self.delivery(files=[DocFile("docx", "配隊.docx", b"PK")], too_big={"pptx": (30 * 1024 * 1024, 10 * 1024 * 1024)})
+        await self.desk.deliver(_order(targets=[self.question.id], formats=("docx", "pptx")), big)
+        self.assertIn("簡報 太大（30.0 MB，這裡上限 10.0 MB）", self.channel.sent[-1])
+        self.assertEqual(["配隊.docx", "配隊.md"], [name for name, _data in self.channel.files_tried[-1]])
+
+    async def test_a_file_that_may_be_unfinished_says_so(self):
+        delivery = self.delivery(unfinished={"docx": "步驟太多，停下來了"})
+        self.assertTrue(await self.desk.deliver(self.order, delivery))
+        self.assertEqual(["做好了：配隊.docx", "Word 可能沒做完（步驟太多，停下來了），先附上做到的版本", "-# 這份花了 $0.30"],
+                         self.channel.sent[-1].splitlines())
+
+    async def test_an_interrupted_order_says_what_was_charged(self):
+        delivery = self.delivery(files=[], draft=None, cost_usd=1.5, interrupted=True, reserved_cost=True)
+        self.assertTrue(await self.desk.deliver(self.order, delivery))
+        self.assertEqual("做檔中斷（bot 重新啟動），這份照上限記 $1.50", self.channel.sent[-1])
+        self.assertEqual([], self.channel.files_tried[-1])
+
+    async def test_a_gone_thread_or_a_failed_post_is_false_not_an_error(self):
+        gone = tc.ThreadDocumentDesk(_DeskClient(None), self.store)
+        self.assertIsNone(await gone.upload_limit(self.order))
+        self.assertFalse(await gone.deliver(self.order, self.delivery()))
+        self.channel.fail_send = lambda content: discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+        with self.assertLogs(tc.logger, "WARNING"):
+            self.assertFalse(await self.desk.deliver(self.order, self.delivery()))
+
+
 class _LockThread:
     def __init__(self, tid, *, archived=False, locked=False):
         self.id, self.archived, self.locked = tid, archived, locked
@@ -1233,7 +1505,19 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         for name, value in (("get_ledger", lambda: self.ledger), ("switches", SimpleNamespace(current=lambda: self.switch)),
                             ("fetch_thread", self._fetch), ("archive_extra_threads", self._archive)):
             self.enterContext(mock.patch.object(sc, name, value))
-        self.cog = sc.SponsorCommands(bot, store=self.store)
+        self.documents = SimpleNamespace(desks={}, cancelled=[], recovered=0)
+        self.documents.set_desk = lambda feature, desk: self.documents.desks.__setitem__(feature, desk)
+
+        async def cancel_thread(thread_id):
+            self.documents.cancelled.append(thread_id)
+
+        async def recover():
+            self.documents.recovered += 1
+
+        async def sweep():
+            pass
+        self.documents.cancel_thread, self.documents.recover, self.documents.sweep = cancel_thread, recover, sweep
+        self.cog = sc.SponsorCommands(bot, store=self.store, documents=self.documents)
         self.cog.research.stop_for_thread = mock.AsyncMock()
 
     async def _fetch(self, client, tid, **kwargs):
@@ -1376,6 +1660,7 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         refused = await self.cog.delete(OTHER, 601)
         self.assertIn("不是你開的", "\n".join(i.content for i in refused.walk_children() if isinstance(i, discord.ui.TextDisplay)))
         self.assertIsNotNone(self.store.get(601))
+        self.assertEqual([], self.documents.cancelled, "別人刪不了，那串做到一半的檔也不停")
         thread.fail_delete = True
         with self.assertLogs(sc.logger, "WARNING"):
             await self.cog.delete(OWNER, 601)
@@ -1385,6 +1670,7 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(thread.deleted)
         self.assertIsNone(self.store.get(601))
         self.cog.research.stop_for_thread.assert_awaited_with(601)
+        self.assertEqual(601, self.documents.cancelled[-1], "那串做到一半的檔停下來、照已花的結算")
         self.assertFalse(ss.is_sponsor_thread(601))
 
     async def test_only_the_owner_picks_the_model(self):
@@ -1415,6 +1701,32 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"「{label}」", sc.USAGE_NOTE, f"說明沒講到面板上的按鈕「{label}」")
         self.assertNotIn("重置", sc.USAGE_NOTE, "每期最後幾天額度畫面不講重置日，說明也不能講")
         self.assertNotIn("這期", sc.USAGE_NOTE, "每期最後幾天額度畫面講的是今天的額度，說明不能講「這期用了多少」")
+        self.assertIn("Word、PDF 或簡報", sc.USAGE_NOTE, "做檔另外算額度要先講")
+        self.assertIn("另外算額度", sc.USAGE_NOTE)
+
+    def test_sponsor_threads_hand_their_files_to_the_thread_desk(self):
+        desk = self.documents.desks["sponsor_chat"]
+        self.assertIsInstance(desk, tc.ThreadDocumentDesk)
+        self.assertIs(self.store, desk.store)
+
+    async def test_documents_are_recovered_once_after_connecting_and_swept_until_unloaded(self):
+        sweeps = []
+
+        def supervise(factory, *, name):
+            coroutine = factory()
+            sweeps.append((name, coroutine.cr_code.co_name))
+            coroutine.close()
+            return mock.Mock()
+
+        with mock.patch.object(sc.SponsorCommands, "_reconcile_locks", mock.AsyncMock()), \
+                mock.patch.object(sc, "supervise", supervise):
+            await self.cog.on_ready()
+            await self.cog.on_ready()          # 重新連線時 on_ready 會再觸發
+            await eventually(lambda: self.documents.recovered)
+        self.assertEqual(1, self.documents.recovered, "重啟收尾只做一次")
+        self.assertEqual([("Claude 做檔清殘檔", "periodic")], sweeps)
+        await self.cog.cog_unload()
+        self.cog._doc_sweep.cancel.assert_called_once()
 
     async def test_a_boost_change_relocks_that_owners_threads(self):
         synced = []

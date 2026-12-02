@@ -261,7 +261,7 @@ async def on_ready():
     await auto_start_article_monitor(bot)
     await auto_start_telegram_relay(bot)
     await auto_start_notify_server(bot)   # 接收 Scraper webhook 通知
-    await auto_start_hermes_tools(bot)    # Hermes 的對話工作叫的聊天搜尋、讀圖
+    await auto_start_hermes_tools(bot)    # Hermes 的對話工作叫的聊天搜尋、讀圖、做檔
 
 
 def _log_invite_url() -> None:
@@ -889,7 +889,7 @@ async def auto_start_notify_server(bot):
 
 
 async def auto_start_hermes_tools(bot):
-    """啟動給 Hermes 叫的工具端點（聊天搜尋、讀圖）；沒設 `HERMES_TOOLS_KEY` 就不開。"""
+    """啟動給 Hermes 叫的工具端點（聊天搜尋、讀圖、做檔）；沒設 `HERMES_TOOLS_KEY` 就不開。"""
     try:
         if bot._shutdown_started:
             return  # 啟動沒幾秒就停機：收尾已經跳過這裡了，現在才開就沒人停
@@ -897,9 +897,10 @@ async def auto_start_hermes_tools(bot):
             return  # on_ready 在重新連線時會再觸發
         from llm.retrievers.chat_search import CHAT_SEARCH_TOOL
         from llm.retrievers.images.tools import HERMES_READ_TOOL
+        from services.claude_documents import DOCUMENT_TOOL
         from services.hermes_tools import HermesTools
 
-        tools = HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL])
+        tools = HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL])
         if not await tools.start():
             logger.info("沒設 HERMES_TOOLS_KEY，不開 Hermes 的 bot 工具端點")
             return

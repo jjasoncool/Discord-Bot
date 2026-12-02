@@ -2,18 +2,22 @@
 帶 /askai 高階同一套工具叫模型、Claude 沒答就改由本地接手、送出、記最後活動、開著的串超過上限就封存最久沒動的。
 
 架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存、鎖）、`llm.storage.sponsor_store`（這串是誰的）、
-  `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`llm.prompt.prompt_builder`（人設、
-  發問者資料）、`llm.retrievers`（人物卡、網搜來源）、`llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、
-  圖）、`utils.discord_members`（是不是乾爹）、`utils.discord_content`（切段送出）、`utils.chinese_text`（換字形）、`sys_settings`。
+  `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`services.claude_documents`（這一輪
+  開的做檔單、交檔的介面）、`llm.prompt.prompt_builder`（人設、發問者資料）、`llm.retrievers`（人物卡、網搜來源）、
+  `llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖）、`utils.discord_members`（是不是乾爹）、
+  `utils.discord_content`（切段送出、上傳上限）、`utils.chinese_text`（換字形）、`sys_settings`。
   工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
   上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`；成員更新與
-  啟動時叫 `sync_owner_locks`、`reconcile_locks`）。
+  啟動時叫 `sync_owner_locks`、`reconcile_locks`；把 `ThreadDocumentDesk` 登記成乾爹串交檔的地方）。
 
 介面：
 - `ThreadChat(engine, client, store=, settings=, now=)`：`handle(message)` 處理乾爹串裡的一則訊息。
 - `hand_to_sponsor(bot, message)`：訊息事件的入口碰到乾爹串時用（`return hand_to_sponsor(...)`）：交給乾爹功能在背景回話，
   入口本身不存、不外送（守衛只放行這個名字）。
 - `split_history(messages, *, owner_id, bot_id, tz)`：讀到的訊息（舊到新）→（給模型的聊天行, 還沒回的那幾則）。
+- `latest_draft(messages, *, bot_id)`：讀到的訊息裡最近一份做檔原稿（交檔那則附的 .md）。
+- `ThreadDocumentDesk(client, store, now=)`：乾爹串交檔的地方（`services.claude_documents.DocumentDesk`）；
+  `delivery_text(order, delivery)` 是交檔那則的字，`document_note(order)` 是回答後面那行小字。
 - `archive_extra_threads(client, store, owner_id, settings, *, now)`：擁有者開著的串超過上限，封存最久沒動的那幾串。
 - `local_reason(result)`：Claude 沒答、要改用本地時的原因（/askai 高階共用）；被擋下或有答回 None。
 - `set_thread_lock(thread, locked)`：一串鎖起來或解開（已經是那樣就不動），回有沒有改。
@@ -59,6 +63,11 @@
   最新一則（從新到舊），都不在就回覆讀到的最後一則回答，再退回這一輪讀串時已經在的任何一則 bot 的一般訊息或回覆
   （責任聲明這類擁有者刪不掉的；系統訊息不能回覆），再不行才不帶回覆；後面幾段從前一段指的那則接著找。
 - 回完更新最後活動時間；擁有者開著的串超過上限（照資料庫的最後活動時間算，不看 Discord 的 archived）就封存最久沒動的。
+- 做檔（交給 Hermes 時才有工具，`claude_document_mode`）：開單那一輪的回答後面加一行小字（`document_note`）；檔做好
+  回覆這一輪的回覆對象（最後才是回答那則：指到回答會把回答途中他又講的算成回過）另貼一則，附成品、原稿 .md、這份的
+  花費與本人新跨過的門檻；沒做成照樣貼原因與原稿（一般字，下一輪模型看得到）。這一輪不論怎麼結束（回答、沒回成、
+  本地接手、途中出錯）都放行交檔。下一輪把最近一份原稿（`draft_max_chars` 字內）接在對話內容最後，「改第三段」照它改；
+  比上限長的只附前面一段、照實說後面沒附，模型就不會拿那段整份重交。
 
 例外與決策：
 - 串裡的對話當成聊天紀錄（每行「名字#尾碼: 內容」）交給 `generate_reply`，不另做多輪的 messages：工具輪、錯誤處理、
@@ -72,6 +81,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import io
 import logging
 import time
 from dataclasses import dataclass
@@ -89,6 +99,7 @@ from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
 from llm.retrievers.web import fallback_sources, source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
+from services.claude_documents import Delivery, DocOrder, DocumentRound, document_settings, format_labels
 from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_line, personal_notices
 from services.llm_service import ClaudeCall
 from sys_settings import switches
@@ -96,7 +107,7 @@ from sys_settings.llm_settings import AskAICommandSettings
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
-from utils.discord_content import DISCORD_IO_ERRORS, send_model_text
+from utils.discord_content import DISCORD_IO_ERRORS, send_model_text, upload_limit as discord_upload_limit
 from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
 from utils.discord_threads import fetch_thread, reopen_thread
@@ -133,6 +144,14 @@ _CONTENT_STATUSES = frozenset({400, 413, 422})
 QUEUED = "-# 排隊中…線上模型這時候比較忙，輪到你就回。"
 #: 新串的名字：擁有者講第一句後改成那句的前幾個字（串名就是第一句，不另存）
 NEW_THREAD_NAME = "新的對話"
+#: 上一份做檔原稿接在對話內容最後時的開頭
+DRAFT_LEAD = "（上一份文件的原稿，乾爹要改就照這份改、整份重交）"
+#: 原稿比帶得下的長時，換掉上面那句：只附前面一段，照它整份重交會把後面的內容弄丟
+DRAFT_PARTIAL_LEAD = ("（上一份文件的原稿共 {total} 字，這裡只附前 {limit} 字、後面沒附：不能拿這段整份重交，"
+                      "乾爹要改的話跟他說原稿太長、請他把要改的段落貼上來）")
+#: 原稿大到不讀時接的一句（模型才知道有上一份、只是改不了）
+DRAFT_TOO_BIG = "（上一份文件的原稿太長，沒附上：乾爹要改的話跟他說原稿太長、請他把要改的段落貼上來）"
+_MB = 1024 * 1024
 #: 發問者資料裡的頻道名稱（不用串名：串名會改）
 SPONSOR_THREAD_LABEL = "乾爹串"
 #: 乾爹串的場合規則
@@ -174,7 +193,8 @@ class ReplyEngine(Protocol):
     llm_service: Any
 
     async def askai_tools(self, *, guild, user, model: Optional[str], trace_id: str, mention_ids=(),
-                          ref: Optional[str] = None, feature: Optional[str] = None) -> Any: ...
+                          ref: Optional[str] = None, feature: Optional[str] = None,
+                          documents: Optional[DocumentRound] = None) -> Any: ...
 
     async def tool_reply(self, tools, *, question: str, claude: Optional[ClaudeCall], cancel_event, trace_id: str,
                          on_lost=None, log_queries: bool = True, on_queued=None, on_started=None,
@@ -419,6 +439,92 @@ def _reply_target_gone(exc: discord.HTTPException) -> bool:
     return exc.code == 10008 or (exc.code == 50035 and "message_reference" in (exc.text or ""))
 
 
+def _ids(messages) -> list[int]:
+    """送出去的那幾則的 id（送出函式回的訊息；沒有 id 的略過）。"""
+    return [message.id for message in messages or [] if isinstance(getattr(message, "id", None), int)]
+
+
+def latest_draft(messages, *, bot_id: int):
+    """讀到的訊息（舊到新）裡最近一份做檔原稿：bot 回答（交檔那則）附的 .md 附件；沒有回 None。"""
+    for message in reversed(messages):
+        if not _is_answer(message, bot_id):
+            continue
+        for attachment in getattr(message, "attachments", None) or []:
+            if (getattr(attachment, "filename", "") or "").lower().endswith(".md"):
+                return attachment
+    return None
+
+
+def document_note(order: DocOrder) -> str:
+    """開單那一輪的回答後面那行小字：哪幾種檔另外貼、大約幾分鐘（照開單時的設定）。"""
+    cfg = order.config or document_settings()
+    minutes = sum(cfg.formats[fmt].eta_minutes for fmt in order.formats if fmt in cfg.formats)
+    return f"{format_labels(order.formats)} 另外貼在下面（大約 {max(minutes, 1)} 分鐘）"
+
+
+def delivery_text(order: DocOrder, delivery: Delivery) -> str:
+    """交檔那則的字：做好了哪些、交了但可能沒做完的、沒做成與太大的原因（一般字：下一輪模型讀得到，知道這份怎麼了），
+    最後小字是這份的花費與本人新跨過的門檻。bot 重新啟動、做到一半的只講中斷與記了多少。"""
+    lines: list[str] = []
+    if delivery.interrupted:
+        lines.append(f"做檔中斷（bot 重新啟動），這份{'照上限' if delivery.reserved_cost else ''}記 ${delivery.cost_usd:.2f}")
+    if delivery.files:
+        lines.append("做好了：" + "、".join(doc.name for doc in delivery.files))
+    for fmt, reason in delivery.unfinished.items():
+        lines.append(f"{format_labels([fmt])} 可能沒做完（{reason}），先附上做到的版本")
+    for fmt, reason in delivery.failed.items():
+        lines.append(f"{format_labels([fmt])} 沒做成：{reason}")
+    for fmt, (size, limit) in delivery.too_big.items():
+        lines.append(f"{format_labels([fmt])} 太大（{size / _MB:.1f} MB，這裡上限 {limit / _MB:.1f} MB），可以請她精簡一點再做")
+    if not lines:
+        lines.append("這份沒有交出檔案")
+    small = [] if delivery.interrupted else [f"這份花了 ${delivery.cost_usd:.2f}"]
+    small += [notice_line(notice) for notice in personal_notices(delivery.notices, order.charge.user_id)]
+    return "\n".join([*lines, *(f"-# {line}" for line in small)])
+
+
+class ThreadDocumentDesk:
+    """乾爹串交檔的地方（`services.claude_documents.DocumentDesk`）：做好的檔回覆這一輪的回覆對象另貼一則（附成品、原稿
+    與花費），貼好記最後活動。串不在了回 None／False，服務照樣刪檔、記沒交成。"""
+
+    def __init__(self, client, store: SponsorStore, *, now: Callable[[], datetime] = lambda: datetime.now(APP_TZ)):
+        self.client = client
+        self.store = store
+        self.now = now
+
+    async def upload_limit(self, order: DocOrder) -> Optional[int]:
+        try:
+            thread = await fetch_thread(self.client, order.thread_id)
+        except DISCORD_IO_ERRORS as exc:   # 邊界：問不到串當成不在，服務照樣刪檔、記沒交成
+            logger.warning("乾爹串：交檔前找不到串 thread=%s：%s", order.thread_id, type(exc).__name__)
+            return None
+        return discord_upload_limit(thread) if thread is not None else None
+
+    async def deliver(self, order: DocOrder, delivery: Delivery) -> bool:
+        attached = [*delivery.files, *([delivery.draft] if delivery.draft is not None else [])]
+
+        def files() -> list:
+            return [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in attached]
+
+        try:
+            thread = await fetch_thread(self.client, order.thread_id)
+            if thread is None:
+                logger.info("乾爹串：交檔時串已經不在了 thread=%s", order.thread_id)
+                return False
+            await reopen_thread(thread, force=True)
+            await _ReplySender(thread, list(order.reply_targets))(
+                delivery_text(order, delivery), files_factory=files if attached else None,
+                allowed_mentions=discord.AllowedMentions.none())
+        except DISCORD_IO_ERRORS as exc:   # 邊界：一次交檔；貼不出去回 False，服務照樣刪檔、記沒交成
+            logger.warning("乾爹串：交檔貼不出去 thread=%s：%s: %s", order.thread_id, type(exc).__name__, exc)
+            return False
+        try:
+            await asyncio.to_thread(self.store.touch, order.thread_id, self.now())
+        except SponsorStoreError as exc:
+            logger.warning("乾爹串：交檔後最後活動時間寫不進去 thread=%s：%s", order.thread_id, exc)
+        return True
+
+
 class _ReplySender:
     """回答（與答不出來的那行）回覆這一輪回的最後一則，當 `send_model_text` 的送出函式。每段都要求那則還在
     （`fail_if_not_exists=True`）：回答途中被刪了就照 `targets` 的順序改回覆下一則（後面幾段從前一段指的那則接著找），
@@ -429,12 +535,16 @@ class _ReplySender:
         self.targets = targets
         self.index = 0
 
-    async def __call__(self, content, **kwargs):
+    async def __call__(self, content, *, files_factory: Optional[Callable[[], list]] = None, **kwargs):
+        """送一則。`files_factory`：附件每試一次重做一份：discord.py 送一次就把附件讀到底，換下一個回覆對象重送時是空檔。"""
+        def attach() -> dict[str, Any]:
+            return {**kwargs, "files": files_factory()} if files_factory is not None else kwargs
+
         while self.index < len(self.targets):
             target = self.targets[self.index]
             reference = discord.MessageReference(message_id=target, channel_id=self.channel.id, fail_if_not_exists=True)
             try:
-                return await self.channel.send(content, reference=reference, **kwargs)
+                return await self.channel.send(content, reference=reference, **attach())
             except discord.HTTPException as exc:
                 if not _reply_target_gone(exc):
                     raise
@@ -442,7 +552,7 @@ class _ReplySender:
                 self.index += 1
                 if self.index == len(self.targets):
                     logger.warning("乾爹串：要回覆的都不在了 thread=%s，這次不帶回覆", self.channel.id)
-        return await self.channel.send(content, **kwargs)
+        return await self.channel.send(content, **attach())
 
 
 @dataclass
@@ -541,6 +651,24 @@ class ThreadChat:
                 if getattr(m.author, "id", None) == bot_id and getattr(m, "type", None) in _SPOKEN]
         targets = list(dict.fromkeys([*(m.id for m in reversed(pending)),
                                       *([last_answer.id] if last_answer is not None else []), *said]))
+        draft = await self._draft(history, bot_id)
+        if draft:
+            context = [*context, draft]
+        # 這一輪開的做檔單：檔做好後回覆這一輪的回覆對象另貼一則，回答那則接在最後。這一輪不論怎麼結束都放行交檔，
+        # 不然要等到 hold_max_seconds 才交
+        docs = DocumentRound(thread_id=thread.thread_id, reply_targets=list(targets))
+        answered: list[int] = []
+        try:
+            await self._round(channel, thread, owner, turn, pending=pending, context=context, targets=targets, docs=docs,
+                              answered=answered)
+        finally:
+            docs.finish(answered)
+
+    async def _round(self, channel, thread: SponsorThread, owner, turn: _Turn, *, pending, context: list[str],
+                     targets: list[int], docs: DocumentRound, answered: list[int]) -> None:
+        """讀完串之後的這一輪：叫模型、送出回答（或沒回成的那行）、記最後活動。帶回覆送出的那則（回答的最後一段、
+        答不出來的那行）的 id 記進 `answered`：交檔那則最後才回覆它。"""
+        guild = channel.guild
         now = self.now()
         trace = f"sp-{str(owner.id)[-4:]}-{int(time.time() * 1000)}"
         question = "\n".join(_owner_text(m) for m in pending)
@@ -557,7 +685,7 @@ class ThreadChat:
             try:
                 result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude,
                                                   question=question, context=context, profile=profile, cards=cards,
-                                                  images=images, trace=trace, now=now, queue=queue)
+                                                  images=images, trace=trace, now=now, queue=queue, documents=docs)
             finally:
                 await queue.hide()      # 沒開成、被取消時「開始」不會來
             notes: list[str] = []
@@ -574,8 +702,9 @@ class ThreadChat:
             # 這題本身答不出來：請他換個問法，回覆那題讓它算回過（不然之後每一句都帶著它、跟著失敗）
             logger.warning("乾爹串這題答不出來 trace=%s thread=%s kind=%s detail=%s", trace, thread.thread_id,
                            result.error_kind, result.error_detail)
-            await _ReplySender(channel, targets)(_content_failed_line(result.error_kind, reason),
-                                                 allowed_mentions=discord.AllowedMentions.none())
+            sent = await _ReplySender(channel, targets)(_content_failed_line(result.error_kind, reason),
+                                                        allowed_mentions=discord.AllowedMentions.none())
+            answered.extend(_ids([sent]))
             return
         if result is None or (result.error_kind and result.error_kind != "claude_refusal"):
             # 暫時的：錯誤訊息不當她的回答送（送了會帶回覆、那題算回過），貼一整則小字、不帶回覆，那題下一輪接著回
@@ -583,6 +712,7 @@ class ThreadChat:
                            result.error_kind if result is not None else "none")
             await channel.send(LOCAL_FAILED.format(reason=reason) if reason else FAILED)
             return
+        notes += [document_note(order) for order in docs.orders]
         if claude is not None:
             notes += [notice_line(n) for n in personal_notices(claude.notices, owner.id)]
         # 網搜來源：bot 自己的網搜記在呼叫紀錄，交給 Hermes 的記在 claude（本地接手時 claude 已經換成 None）
@@ -592,7 +722,8 @@ class ThreadChat:
             notes.append(source_note(sources))
         reply = result.reply if result.error_kind else model_text(result.reply, feature="sponsor_chat")
         # 回覆指向這一輪回的最後一則：回答途中他又講的，讀串時才分得出還沒回
-        await send_model_text(_ReplySender(channel, targets), reply + "".join(f"\n-# {note}" for note in notes))
+        sent = await send_model_text(_ReplySender(channel, targets), reply + "".join(f"\n-# {note}" for note in notes))
+        answered.extend(_ids(sent)[-1:])
         turn.sent = True
         logger.info("乾爹串回答 trace=%s thread=%s model=%s error=%s usd=%s", trace, thread.thread_id,
                     thread.model if claude is not None else "local", result.error_kind,
@@ -612,15 +743,15 @@ class ThreadChat:
 
     async def _reply(self, channel, owner, thread: SponsorThread, *, model: str, claude: Optional[ClaudeCall],
                      question: str, context: list[str], profile: str, cards: _Cards, images: list[str], trace: str,
-                     now: datetime, queue: Optional[_QueueNotice] = None):
+                     now: datetime, queue: Optional[_QueueNotice] = None, documents: Optional[DocumentRound] = None):
         """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`queue`：交給 Hermes
-        時位子都滿了就貼排隊中、開始就刪。"""
+        時位子都滿了就貼排隊中、開始就刪。`documents`：這一輪的做檔單（給了才可能有做檔工具；本地接手不給）。"""
         guild = channel.guild
         system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
                                 rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
         # 工具照授權表的乾爹串那列（Claude 用不了、由本地接手時也是）
         tools = await self.engine.askai_tools(guild=guild, user=owner, model=model, trace_id=trace,
-                                              ref=str(thread.thread_id), feature="sponsor_chat")
+                                              ref=str(thread.thread_id), feature="sponsor_chat", documents=documents)
         result = await self.engine.tool_reply(
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
             on_queued=queue.show if queue is not None else None, on_started=queue.hide if queue is not None else None,
@@ -633,6 +764,32 @@ class ThreadChat:
             max_tokens=claude.max_tokens if claude is not None else _ASKAI.answer_max_tokens,
         )
         return result, tools
+
+    async def _draft(self, history, bot_id: int) -> Optional[str]:
+        """最近一份做檔原稿，接在對話內容最後：乾爹說「改第三段」時模型照它改、整份重交。做檔關著不讀；讀不到就不給。
+        比上限（`draft_max_chars` 字）長的只附前面一段、開頭照實說後面沒附（不然模型照它整份重交，後面的內容就丟了）；
+        大到一字 4 bytes 都超過上限的不讀、只接一句說沒附上。"""
+        if switches.current().claude_document_mode != "on":
+            return None
+        attachment = latest_draft(history, bot_id=bot_id)
+        if attachment is None:
+            return None
+        limit = document_settings().draft_max_chars
+        if (getattr(attachment, "size", 0) or 0) > limit * 4:
+            logger.info("乾爹串：上一份原稿太大（%s bytes），不帶給模型", attachment.size)
+            return DRAFT_TOO_BIG
+        try:
+            data = await attachment.read()
+        except DISCORD_IO_ERRORS as exc:   # 邊界：讀不到原稿照樣回答，只是改不了上一份
+            logger.warning("乾爹串：上一份原稿讀不到：%s", type(exc).__name__)
+            return None
+        text = data.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None
+        if len(text) > limit:
+            logger.info("乾爹串：上一份原稿 %d 字，只帶前 %d 字", len(text), limit)
+            return f"{DRAFT_PARTIAL_LEAD.format(total=len(text), limit=limit)}\n{text[:limit]}"
+        return f"{DRAFT_LEAD}\n{text}"
 
     async def _knowledge(self, guild, question: str, now: datetime) -> Optional[list[str]]:
         """命中的可信條目（夜間資料庫；開關關著、沒碰到回 None）。群友的名字不算詞。"""

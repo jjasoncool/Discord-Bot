@@ -21,6 +21,8 @@
     輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
     Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算；沒設轉送權杖就不掛路由
     對話工作帶的附圖（Hermes 直接放進主請求）原樣送上游、工具照樣把關。
+    對話工作叫 bot 的工具：號碼牌的鍵只算工具宣告裡型別是字串的參數（做檔的 formats 被 Hermes 從字串改成陣列照樣認得）；
+    讀不懂的工具參數 log 只記長度、不記內容；/askai 高階的請求帶了做檔工具（授權表沒給）轉送前拿掉、不拒絕
     對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
     還少著不再記，帶回來就解除；交辦研究不看；不帶工具的請求只在對話裡還沒叫過工具時算（輪數用完要它總結的那次不看）
     交辦研究、夜間（Hermes 預設 profile）：授權表沒給的 MCP 工具與 Hermes 自動加的通用工具拿掉、照送；技能與待辦以外的
@@ -778,9 +780,10 @@ class RelayToolTicketTests(RelayTestBase):
         self.assertEqual([], self.job.tickets, "請求裡的歷史不算")
 
     async def test_bad_json_and_upstream_errors_give_no_ticket(self):
-        with self.assertLogs(llm_proxy.logger, "WARNING"):
-            await self.run_stream(self.stream(_tool_use_events("mcp__bot_chat__chat_search", ['{"query": "x'])))
+        with self.assertLogs(llm_proxy.logger, "WARNING") as logs:
+            await self.run_stream(self.stream(_tool_use_events("mcp__bot_chat__chat_search", ['{"query": "群友的祕密'])))
         self.assertEqual([], self.job.tickets)
+        self.assertNotIn("祕密", "\n".join(logs.output), "參數是群友的內容（做檔是整份文件），只記長度")
         self.upstream.status = 529
         with self.assertLogs(llm_proxy.logger, "WARNING"):
             await self.post(self.body(stream=True))
@@ -797,6 +800,25 @@ class RelayToolTicketTests(RelayTestBase):
         await self.post()
         await self.settled()
         self.assertEqual([], self.job.tickets, "交辦研究沒有 bot 的工具：不讀")
+
+
+class RelayDocumentTicketTests(RelayToolTicketTests):
+    """做檔的參數有陣列（formats）：Hermes 照 schema 改型別，號碼牌只拿宣告裡型別是字串的參數，工具端點才認得到。"""
+
+    async def test_a_document_call_is_claimed_after_hermes_retypes_the_formats(self):
+        from services.claude_documents import DOCUMENT_TOOL
+
+        self.job.tools = SimpleNamespace(instructions="", tools=[DOCUMENT_TOOL], execute=None)
+        self.job.tool_names = frozenset({"make_document"})
+        claude_args = {"content_markdown": "# 配隊\n今汐、守岸人", "title": "配隊", "formats": "docx"}
+        await self.run_stream(self.stream(_tool_use_events("mcp__bot_docs__make_document",
+                                                           [json.dumps(claude_args, ensure_ascii=False)])))
+        self.assertEqual(1, len(self.job.tickets))
+        hermes_args = {**claude_args, "formats": ["docx"]}      # Hermes 把陣列欄位收到的字串包成陣列再交給工具端點
+        keys = llm_proxy.string_params([DOCUMENT_TOOL])["make_document"]
+        claimed = self.jobs.claim_tool_call("make_document", llm_proxy.tool_args_key(hermes_args, keys), max_age=60)
+        self.assertIsInstance(claimed, llm_proxy.Claimed)
+        self.assertIs(self.job, claimed.job)
 
 
 class RelayLookupTests(RelayToolTicketTests):
@@ -881,6 +903,16 @@ class RelayChatToolTests(RelayTestBase):
         with self.assertLogs(llm_proxy.logger, "WARNING"):
             response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__other__list_resources")))
         self.assertEqual(403, response.status, "別的條目本來就不該在對話工作裡")
+
+    async def test_premium_askai_drops_the_document_tool_without_refusing(self):
+        """/askai 高階跟乾爹串共用 Hermes 的對話設定：請求裡有做檔工具，但授權表只給乾爹串，轉送前拿掉、照常送。"""
+        from sys_settings import tool_access
+
+        self.job.allowed_tools = tool_access.wire_names(tool_access.allowed_tools("askai_premium", "sponsor"))
+        response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__bot_docs__make_document")))
+        self.assertEqual(200, response.status)
+        self.assertEqual(["mcp__intel__search"], [t["name"] for t in self.upstream.requests[-1][1]["tools"]])
+        self.assertEqual(([], None), (self.alerts, self.job.failure))
 
     async def test_switched_off_tools_are_removed_and_research_is_untouched(self):
         self.job.allowed_tools = frozenset({"mcp__intel__search", "mcp__bot_chat__chat_search"})
@@ -1200,6 +1232,20 @@ class RelayToolClaimTests(unittest.TestCase):
 
     def test_the_key_ignores_order_and_nulls(self):
         self.assertEqual(llm_proxy.tool_args_key({"b": "乙", "a": "x", "c": None}), '{"a":"x","b":"乙"}')
+
+    def test_the_key_only_uses_text_params(self):
+        """Hermes 照工具的 schema 改數字、布林、陣列（一個字串包成陣列），字串它不改：只拿字串比。"""
+        from llm.retrievers.chat_search import CHAT_SEARCH_TOOL
+        from services.claude_documents import DOCUMENT_TOOL
+
+        self.assertEqual('{"a":"x"}', llm_proxy.tool_args_key({"a": "x", "n": 3, "flag": True, "list": ["x"]}))
+        params = llm_proxy.string_params([DOCUMENT_TOOL, CHAT_SEARCH_TOOL, {"type": "function"}, "壞的"])
+        self.assertEqual(frozenset({"content_markdown", "title"}), params["make_document"])
+        self.assertEqual(frozenset({"query", "mode", "author", "channel", "contains", "since"}), params["chat_search"])
+        keys = params["make_document"]
+        as_claude_sent = llm_proxy.tool_args_key({"content_markdown": "內容", "title": "t", "formats": "docx"}, keys)
+        self.assertEqual('{"content_markdown":"內容","title":"t"}', as_claude_sent,
+                         "宣告寫陣列的不算，就算 Claude 給的是字串（Hermes 會把它包成陣列）")
 
 
 class RelayOutputCapTests(RelayTestBase):

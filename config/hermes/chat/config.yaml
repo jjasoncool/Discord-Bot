@@ -1,5 +1,6 @@
 # chat profile（/p/chat：乾爹串、/askai 高階）的 Hermes 設定，唯讀掛到 profiles/chat/config.yaml。
-# 沒寫的鍵用 Hermes 內建預設；兩個 profile 共用的在 managed.yaml。改了重啟 hermes。
+# 沒寫的鍵用 Hermes 內建預設；兩個 profile 共用的在 managed.yaml。改了重啟 hermes；只新增 MCP 條目時 Hermes
+# 大約半分鐘內會自己接上（bot 剛重啟、新條目的工具沒出現時一樣重啟 hermes）。
 
 _config_version: 51              # 寫成目前版本，Hermes 才不會想遷移這個唯讀檔
 
@@ -91,7 +92,7 @@ mcp_servers:
       include: [search, fetch, internet_search, read_webpage]
       resources: false
       prompts: false
-  # bot 的工具端點（聊天搜尋、讀圖）；timeout 要和 bot 的 tools_hermes_timeouts 一樣
+  # bot 的工具端點（聊天搜尋、讀圖、做檔）；timeout 要和 bot 的 tools_hermes_timeouts 一樣
   bot_chat:
     url: "http://discord-bot:5100/mcp"
     headers:
@@ -108,5 +109,15 @@ mcp_servers:
     timeout: 300
     tools:
       include: [read_images]
+      resources: false
+      prompts: false
+  # Claude 做檔（只給乾爹串）：工具收單就回、檔在 bot 背景做，timeout 只等收單
+  bot_docs:
+    url: "http://discord-bot:5100/mcp"
+    headers:
+      Authorization: "Bearer ${HERMES_TOOLS_KEY}"
+    timeout: 60
+    tools:
+      include: [make_document]
       resources: false
       prompts: false

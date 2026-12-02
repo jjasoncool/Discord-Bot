@@ -3,7 +3,7 @@
   "_categories 可以填": [
     "local：本機——遊戲情報搜尋 search、讀全文 fetch、聊天紀錄搜尋 chat_search、讀圖 read_images",
     "network：出網——網路搜尋 internet_search、讀網頁 read_webpage；查詢字與網址送出前先過群友名字檢查",
-    "paid_model：外部付費模型——目前沒有工具；要 claude_mode 開著、花費記在叫它的人、Claude 用不了就直接回做不了"
+    "paid_model：外部付費模型——Claude 做檔 make_document（只有乾爹串）；要 claude_mode、claude_document_mode 開著、花費記在叫它的人、Claude 用不了就直接回做不了"
   ],
   "_對象可以填": [
     "owner：群主",
@@ -29,9 +29,9 @@
     "sponsor": {"categories": ["local", "network"], "except": []}
   },
 
-  "_sponsor_chat": "乾爹串（交給 Hermes 的對話；Claude 用不了改由本地接手時也是這列，本地模型沒有讀網頁）",
+  "_sponsor_chat": "乾爹串（交給 Hermes 的對話；Claude 用不了改由本地接手時也是這列，本地模型沒有讀網頁、做檔）；做檔另外算錢（開關 claude_document_mode）",
   "sponsor_chat": {
-    "sponsor": {"categories": ["local", "network"], "except": []}
+    "sponsor": {"categories": ["local", "network", "paid_model"], "except": []}
   },
 
   "_research": "交辦研究（Hermes 預設 profile）：那份設定沒接 bot 的工具端點，聊天紀錄搜尋與讀圖暫不給。轉送端點照這裡擋：沒給的工具轉送前拿掉；Hermes 預設 profile 還開著工具搜尋時工具藏在它後面、擋不在前面，先只記 log、不擋",

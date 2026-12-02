@@ -180,11 +180,12 @@ class LateStartTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HermesToolsStartTests(unittest.IsolatedAsyncioTestCase):
-    """Hermes 的 bot 工具端點：給聊天搜尋與讀圖的宣告；沒設金鑰不開、不記在 bot 上；重新連線不再開一份。"""
+    """Hermes 的 bot 工具端點：給聊天搜尋、讀圖與做檔的宣告；沒設金鑰不開、不記在 bot 上；重新連線不再開一份。"""
 
-    async def test_started_with_the_two_tools_and_skipped_without_a_key(self):
+    async def test_started_with_the_bot_tools_and_skipped_without_a_key(self):
         from llm.retrievers.chat_search import CHAT_SEARCH_TOOL
         from llm.retrievers.images.tools import HERMES_READ_TOOL
+        from services.claude_documents import DOCUMENT_TOOL
 
         for has_key in (True, False):
             with self.subTest(has_key=has_key):
@@ -195,7 +196,7 @@ class HermesToolsStartTests(unittest.IsolatedAsyncioTestCase):
                 with mock.patch("services.hermes_tools.HermesTools", return_value=endpoint) as made:
                     await discord_bot.auto_start_hermes_tools(bot)
                     await discord_bot.auto_start_hermes_tools(bot)
-                self.assertEqual([CHAT_SEARCH_TOOL, HERMES_READ_TOOL], made.call_args.args[0])
+                self.assertEqual([CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL], made.call_args.args[0])
                 self.assertEqual(has_key, getattr(bot, "_hermes_tools", None) is endpoint)
                 self.assertEqual(1 if has_key else 2, made.call_count, "開了就不再開第二份")
 

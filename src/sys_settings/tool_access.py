@@ -34,6 +34,8 @@
 例外與決策：
 - Claude 網搜備援不是模型叫的工具，不在工具表：它是網路搜尋（出網）在 SearXNG 壞掉時的內部做法，照舊由開關
   `claude_web_fallback_mode` 管；它會花外部模型的錢，帳記在叫網路搜尋的那一題。
+- Claude 做檔（`make_document`）是模型叫的工具，在工具表（外部付費模型）：模型決定要不要叫、交什麼內容，誰能用要照
+  授權表給；另外有自己的開關 `claude_document_mode`。
 - 工具表放程式、授權表放設定檔：工具屬於哪一類跟著程式改（新工具本來就要寫程式），誰能用哪些是群主隨時會調的。
 - Hermes 那邊的工具名照工具表的 `server` 組：bot 的設定（`HermesSettings.search_mcp_server`、`tools_mcp_servers`）與
   Hermes 對話 profile 的設定檔要用同樣的條目名稱（測試核對）。
@@ -80,7 +82,7 @@ class Tool:
     local: tuple[str, ...] = ()
 
 
-#: 工具表。Hermes 設定裡 search-mcp 的條目叫 intel，bot 工具端點的兩個條目叫 bot_chat、bot_images
+#: 工具表。Hermes 設定裡 search-mcp 的條目叫 intel，bot 工具端點的三個條目叫 bot_chat、bot_images、bot_docs
 TOOLS: Mapping[str, Tool] = MappingProxyType({tool.name: tool for tool in (
     Tool("search", "local", "遊戲情報搜尋", "intel", ("search",)),
     Tool("fetch", "local", "讀全文", "intel", ("fetch",)),
@@ -90,6 +92,8 @@ TOOLS: Mapping[str, Tool] = MappingProxyType({tool.name: tool for tool in (
     # 本地模型用 bot 自己的網路搜尋（web_search）：search-mcp 那個同功能的只給 Hermes
     Tool(INTERNET_SEARCH_TOOL, "network", "網路搜尋", "intel", ("web_search",)),
     Tool(READ_WEBPAGE_TOOL, "network", "讀網頁", "intel"),
+    # 收單就回、檔在 bot 背景做（services.claude_documents）；本地模型沒有
+    Tool("make_document", "paid_model", "Claude 做檔", "bot_docs"),
 )})
 
 

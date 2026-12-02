@@ -14,8 +14,8 @@ provider 名稱、輪詢與收尾的時間。
   用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
   當成 OAuth、改寫請求。
 
-- bot 給 Hermes 叫的工具端點（聊天搜尋、讀圖）另用一把 `HERMES_TOOLS_KEY`，沒設就不開；Hermes 對話 profile 的設定在
-  那兩個 MCP 條目的 headers 帶同一個值。不和上面幾把共用：各自擋的是不同方向的請求。
+- bot 給 Hermes 叫的工具端點（聊天搜尋、讀圖、做檔）另用一把 `HERMES_TOOLS_KEY`，沒設就不開；Hermes 對話 profile 的設定在
+  那幾個 MCP 條目的 headers 帶同一個值。不和上面幾把共用：各自擋的是不同方向的請求。
 
 - `soul_path` 只能是指到 SOUL.md 的絕對路徑（載入時檢查）：Hermes 的設定目錄整個掛進 bot，寫錯檔會蓋掉它的設定。
 
@@ -85,9 +85,9 @@ class HermesSettings(BaseSettings):
     #: 同時交給 Hermes 的對話最多幾件，多的在 bot 排隊（Hermes 的 max_concurrent_runs 是 6：對話 4、交辦研究與夜間各 1；
     #: Hermes 滿了直接回 429、不排隊）
     chat_slots: int = 4
-    #: Hermes 設定裡 bot 自己的工具端點（MCP server 條目名稱）：聊天搜尋、讀圖。Hermes 叫它們時工具名是
+    #: Hermes 設定裡 bot 自己的工具端點（MCP server 條目名稱）：聊天搜尋、讀圖、做檔。Hermes 叫它們時工具名是
     #: `mcp__<條目>__<工具>`，轉送端點從 Claude 的回應先記下「哪件工作要叫什麼」，工具端點收到呼叫時照這個認是哪件
-    tools_mcp_servers: tuple[str, ...] = ("bot_chat", "bot_images")
+    tools_mcp_servers: tuple[str, ...] = ("bot_chat", "bot_images", "bot_docs")
     #: 記下的工具呼叫最多留多久（秒）。平常在結果帶回下一個請求時就丟掉，這個只是保險（例：那件工作中途被叫停）；
     #: 不設短：Hermes 一輪的 MCP 呼叫依序跑、同一個 server 共用一把鎖，排在後面的要等好幾分鐘才真的送出
     tools_ticket_seconds: float = 1800.0
@@ -98,22 +98,22 @@ class HermesSettings(BaseSettings):
     #: 其他內建工具（記憶、搜 session、終端機…）出現在請求裡＝設定被改壞了，轉送端點整件拒絕：它們會把一位乾爹的資料帶給別人
     default_builtin_tools: tuple[str, ...] = ("skills_list", "skill_view", "skill_manage", "todo_list")
 
-    #: bot 給 Hermes 叫的工具端點（MCP：聊天搜尋、讀圖，`services.hermes_tools`）的金鑰（`HERMES_TOOLS_KEY`）：Hermes
-    #: 對話 profile 的設定在這兩個條目的 headers 帶 `Authorization: Bearer <同一個值>`。空字串＝不開端點
+    #: bot 給 Hermes 叫的工具端點（MCP：聊天搜尋、讀圖、做檔，`services.hermes_tools`）的金鑰（`HERMES_TOOLS_KEY`）：Hermes
+    #: 對話 profile 的設定在這幾個條目的 headers 帶 `Authorization: Bearer <同一個值>`。空字串＝不開端點
     tools_key: str = ""
     #: 工具端點聽的位址與 port：容器裡聽所有介面；compose 沒對主機開，只有同一個 docker 網路連得到
     tools_host: str = "0.0.0.0"
     tools_port: int = 5100
     #: 允許的 Host 標頭（MCP 套件防 DNS rebinding）：Hermes 用服務名稱連，本機測試用 127.0.0.1
     tools_allowed_hosts: tuple[str, ...] = ("discord-bot:*", "127.0.0.1:*", "localhost:*")
-    #: 請求本文上限：工具的參數只有幾個短字串
-    tools_max_body_bytes: int = 256 * 1024
-    #: Hermes 設定裡各個 bot 工具的逾時（秒；config.yaml 的 mcp_servers 那兩個條目的 timeout 要設成一樣）。Hermes
-    #: 排隊等同一個條目的鎖也算在裡面；到了就當這次失敗、記成那個條目的一次錯
-    tools_hermes_timeouts: dict[str, float] = {"chat_search": 90.0, "read_images": 300.0}
+    #: 請求本文上限：做檔的參數是整份內容（中文經 JSON 轉義每字 6 bytes，內容上限 6 萬字約 360 KB）
+    tools_max_body_bytes: int = 1024 * 1024
+    #: Hermes 設定裡各個 bot 工具的逾時（秒；config.yaml 的 mcp_servers 那幾個條目的 timeout 要設成一樣）。Hermes
+    #: 排隊等同一個條目的鎖也算在裡面；到了就當這次失敗、記成那個條目的一次錯。做檔只收單（檔在背景做），等不久
+    tools_hermes_timeouts: dict[str, float] = {"chat_search": 90.0, "read_images": 300.0, "make_document": 60.0}
     #: bot 這邊每次最多跑幾秒：比 Hermes 的逾時短，跑不完回一句請模型就手上的資料回答，Hermes 不會記成錯。另外也不跑過
     #: 那件工作被叫停的時刻（`RelayJob.ends_at`，對話是 `chat_max_seconds`）
-    tools_call_caps: dict[str, float] = {"chat_search": 60.0, "read_images": 240.0}
+    tools_call_caps: dict[str, float] = {"chat_search": 60.0, "read_images": 240.0, "make_document": 30.0}
     #: 算還剩多少時間時多留的秒數（結果送回 Hermes 的路上）
     tools_reply_margin_seconds: float = 10.0
 

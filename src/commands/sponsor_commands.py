@@ -1,8 +1,9 @@
 """加成伺服器乾爹專屬功能的介面：乾爹頻道的面板（三顆按鈕）、開私人討論串、過往對話、額度，串裡第一則的模型選單；
 乾爹串裡的訊息交給 `llm.sponsor.thread_chat.ThreadChat`。
 
-架構定位：介面層（`commands`）。依賴 `llm.sponsor.thread_chat`（串裡怎麼回、封存多開的串）、`llm.storage.sponsor_store`
-  （登記、查串）、`services.claude_usage`（已用多少、每串花費、這一期）、`commands.admin_console`（畫面外框）、
+架構定位：介面層（`commands`）。依賴 `llm.sponsor.thread_chat`（串裡怎麼回、封存多開的串、交檔的地方）、
+  `llm.storage.sponsor_store`（登記、查串）、`services.claude_usage`（已用多少、每串花費、這一期）、
+  `services.claude_documents`（做檔單：登記交檔的地方、重啟收尾、清殘檔、刪串取消）、`commands.admin_console`（畫面外框）、
   `utils.discord_members`（是不是乾爹）、`utils.discord_threads`、`utils.panel_bump`（面板記在哪、刪舊發新）、
   `utils.discord_content`（照 id 刪一則、翻頻道清舊訊息、沒辦法確認的種類、送模型寫的字）、`sys_settings`。
   工具輪借 `LLMCommands`（`askai_tools`、`tool_reply`），用到時才向 bot 要。
@@ -20,11 +21,13 @@
   認不出哪些是 bot 貼的（沒有成員快取）跟刪不掉分開講：不知道有沒有舊的，只講沒辦法確認；缺權限才叫人補權限，
   再綁一次也不會回去翻的頻道（換頻道時原本的）請人自己去看；
   `/research 題目`：在自己的乾爹串交辦研究（回報價與確認、取消按鈕）。載入時收掉上次跑到一半的研究、開研究的工作者，
-  清掉 Hermes 對話 profile 上次留下的 session。
+  清掉 Hermes 對話 profile 上次留下的 session。`documents`（做檔單，bot 共用的那一份）：建立時把乾爹串交檔的地方
+  （`ThreadDocumentDesk`）登記上去；連上 Discord 後（伺服器資料到了，上傳上限才讀得到）收上次沒做完、沒交的單，
+  之後每小時清一次留在 Anthropic 的檔。
 - `SponsorButton`（面板與過往對話的按鈕）、`ModelSelect`（串裡的模型選單）、`ResearchButton`（報價上的確認、取消）：
   DynamicItem，重啟後照樣能按。
 - `render_panel()`、`render_history(...)`、`render_confirm(...)`、`first_message(thread_id)`、`quota_text(...)`：畫面。
-- `USAGE_NOTE`：置頂的使用說明（面板三顆按鈕怎麼用）。
+- `USAGE_NOTE`：置頂的使用說明（面板三顆按鈕怎麼用、做檔另外算額度）。
 
 規則：
 - 擁有者取消加成：他的乾爹串鎖起來（還看得到、不能講話），重新加成就解開（`thread_chat.sync_owner_locks`；
@@ -35,8 +38,8 @@
   私人討論串、關邀請、閒置後 Discord 自動封存；第一則是
   責任聲明加模型選單（預設 `SPONSOR_MODELS` 的第一個）；登記不進去就把串刪掉；開完封存多開的串。
 - 過往對話：只列自己的、最近動過的在前、一頁 `page_size` 串；每串一行（開串日期、串名、這串花了多少、連結）加「刪除」；
-  刪除要再按一次確認，刪 Discord 的串和登記那一列（那串還沒開始的研究取消、跑著的叫停），花費紀錄留在用量帳。
-  只有開串的人刪得掉。
+  刪除要再按一次確認，刪 Discord 的串和登記那一列（那串還沒開始的研究取消、跑著的叫停、做到一半的檔停下來、照已花的
+  結算），花費紀錄留在用量帳。只有開串的人刪得掉。
 - 額度：這期已用與上限、大約還能聊幾則或問幾題（`SponsorSettings` 的平均花費估，總額剩得比個人少時照總額算）、
   哪天重置；放寬的最後幾天講今天的已用與上限、明天怎麼算（`relaxed_next`），不講重置日。不列這期總額（乾爹與夜間共用）。
 - 模型選單只有開串的人能改；之後的回答照新的模型。
@@ -58,9 +61,10 @@ from discord.ext import commands
 from commands.admin_console import screen_box, screen_view
 from llm.sponsor.research import Quote, Research
 from llm.sponsor.thread_chat import (
-    NEW_THREAD_NAME, PAUSED, ThreadChat, archive_extra_threads, reconcile_locks, sync_owner_locks,
+    NEW_THREAD_NAME, PAUSED, ThreadChat, ThreadDocumentDesk, archive_extra_threads, reconcile_locks, sync_owner_locks,
 )
 from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY, SponsorStore, SponsorStoreError, SponsorThread
+from services.claude_documents import DocumentOrders, get_document_orders
 from services.claude_usage import RELAXED_RULE, SPONSOR, LedgerError, Notice, get_ledger, notice_line, relaxed_next
 from services.hermes_jobs import HermesJobs
 from sys_settings import switches
@@ -68,7 +72,7 @@ from sys_settings.paths import runtime_path
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils import panel_bump
-from utils.background_tasks import spawn, supervise
+from utils.background_tasks import periodic, spawn, supervise
 from utils.discord_content import (
     DISCORD_IO_ERRORS, MISSING_PERMISSION, UNRECOGNIZED, Swept, delete_message, merge_read_failures, merge_swept,
     send_model_text, sweep_bot_messages,
@@ -88,7 +92,8 @@ USAGE_NOTE = (
     "**說明**\n"
     "- 按「我要開啟 AI 對話」開一串私人對話，直接在串裡講話就好；串的第一則可以換模型。\n"
     "- 「我的過往對話」看以前開過的串，不要的可以刪掉。\n"
-    "- 「我還有多少額度」看還能用多少、大約還能聊幾則。"
+    "- 「我還有多少額度」看還能用多少、大約還能聊幾則。\n"
+    "- 想要 Word、PDF 或簡報檔，直接跟她說；做檔另外算額度，做好會附上這份花了多少。"
 )
 #: 置頂說明那則記在 runtime 檔的欄位；名稱沿用舊的，改了就找不到已經發出去的那則
 NOTE_KEY = "privacy_message_id"
@@ -434,11 +439,16 @@ class _Engine:
 
 
 class SponsorCommands(commands.Cog):
-    def __init__(self, bot, *, store: Optional[SponsorStore] = None, settings: SponsorSettings = SETTINGS):
+    def __init__(self, bot, *, store: Optional[SponsorStore] = None, settings: SponsorSettings = SETTINGS,
+                 documents: Optional[DocumentOrders] = None):
         self.bot = bot
         self.store = store or SponsorStore()
         self.settings = settings
         self.chat = ThreadChat(_Engine(bot), bot, store=self.store, settings=settings)
+        # 做檔單是 bot 共用的那一份（建做檔工具的 /askai 工具組也用它）：乾爹串的檔交到這裡
+        self.documents = documents or get_document_orders()
+        self.documents.set_desk("sponsor_chat", ThreadDocumentDesk(bot, self.store))
+        self._doc_sweep = None
         self.research = Research(runner=HermesJobs(), threads=self.store, post=self._post_to_thread, settings=settings)
         self._research_task = None
         #: 啟動時補做錯過的加成變化只做一次（on_ready 在重新連線時會再觸發）
@@ -477,6 +487,10 @@ class SponsorCommands(commands.Cog):
         if not self._locks_checked:
             self._locks_checked = True
             spawn(self._reconcile_locks(), name="乾爹串的鎖（啟動時）")
+            # 上次沒做完、沒交的檔：伺服器資料到了才收（交檔要讀伺服器的上傳上限），之後每小時清一次留在 Anthropic 的檔
+            spawn(self.documents.recover(), name="Claude 做檔重啟收尾")
+            self._doc_sweep = supervise(lambda: periodic(3600, self.documents.sweep, name="Claude 做檔清殘檔"),
+                                        name="Claude 做檔清殘檔")
 
     async def _reconcile_locks(self) -> None:
         """bot 沒在線時有人取消或重新加成：照現在的狀態補鎖、補解（乾爹頻道沒綁就不做）。"""
@@ -488,6 +502,8 @@ class SponsorCommands(commands.Cog):
     async def cog_unload(self) -> None:
         if self._research_task is not None:
             self._research_task.cancel()
+        if self._doc_sweep is not None:
+            self._doc_sweep.cancel()
 
     async def _post_to_thread(self, thread_id: int, text: str) -> None:
         thread = await fetch_thread(self.bot, thread_id)
@@ -706,6 +722,7 @@ class SponsorCommands(commands.Cog):
         if thread is None:
             return await self.history(user_id, 0, notice="找不到這串，或這串不是你開的。")
         await self.research.stop_for_thread(thread.thread_id)      # 這串的研究：沒開始的取消、跑著的叫停
+        await self.documents.cancel_thread(thread.thread_id)       # 這串做到一半的檔：停下來、照已花的結算、刪檔
         try:
             found = await fetch_thread(self.bot, thread.thread_id, raise_errors=True)
             if found is not None:

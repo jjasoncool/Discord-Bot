@@ -1,10 +1,11 @@
-"""bot 給 Hermes 叫的工具端點（MCP）：Hermes 的對話工作叫聊天搜尋、讀圖時，這裡認出是哪件工作，用那件自己的那組工具
-（只搜發問者看得到的頻道）執行。
+"""bot 給 Hermes 叫的工具端點（MCP）：Hermes 的對話工作叫聊天搜尋、讀圖、做檔時，這裡認出是哪件工作，用那件自己的那組工具
+（只搜發問者看得到的頻道、做檔記在發問的乾爹）執行。
 
 架構定位：服務層（`services`），不 import discord。依賴 `services.llm_proxy`（`RELAY_JOBS`：轉送端點從 Claude 回應記下
-  的工具呼叫、`tool_args_key`）、`llm.retrievers.images.tools`（讀圖工具的名字）、`sys_settings.hermes_settings`（金鑰、
-  port、逾時）、`utils.owner_alerts`、`utils.background_tasks`、MCP 套件的低階 server、uvicorn。工具的宣告由呼叫端交進來（`discord_bot` 給聊天搜尋與讀圖
-  的宣告）；工具本體是每件工作登記時帶的那組（`RelayJob.tools`，介面層照發問者建，見 `commands.llm_commands`）。
+  的工具呼叫、`tool_args_key`、`string_params`）、`llm.retrievers.images.tools`（讀圖工具的名字）、`services.claude_documents`
+  （做檔工具的名字）、`sys_settings.hermes_settings`（金鑰、port、逾時）、`utils.owner_alerts`、`utils.background_tasks`、
+  MCP 套件的低階 server、uvicorn。工具的宣告由呼叫端交進來（`discord_bot` 給聊天搜尋、讀圖與做檔的宣告）；工具本體是
+  每件工作登記時帶的那組（`RelayJob.tools`，介面層照發問者建，見 `commands.llm_commands`）。
   上層：`discord_bot`（連上 Discord 後 `start`、停機時 `stop`）。下層：MCP 套件、uvicorn。
 
 介面：
@@ -16,17 +17,18 @@
 規則：
 - 只認 `Authorization: Bearer <HERMES_TOOLS_KEY>`（hmac 比對）；Host 標頭只收 `tools_allowed_hosts`（防 DNS rebinding）；
   本文有上限。
-- 認人：照工具名與參數（`tool_args_key`）向 `RELAY_JOBS.claim_tool_call` 認是哪件，正好一件才執行那件的工具。認不到
-  （沒有任何一件記著）回一句、通知群主，log 只記參數的鍵、不記值；不只一件回一句請它換個寫法再查（讀圖只有文章 id，
-  請它再叫一次同一篇；每件都記一筆、什麼都不拿掉）：認錯一件就是拿別人的頻道權限查。
+- 認人：照工具名與參數（`tool_args_key`，只拿宣告裡型別是字串的參數：Hermes 會改寫其他型別）向
+  `RELAY_JOBS.claim_tool_call` 認是哪件，正好一件才執行那件的工具。認不到（沒有任何一件記著）回一句、通知群主，log 只記
+  參數的鍵、不記值；不只一件回一句請它換個寫法再查（讀圖只有文章 id，請它再叫一次同一篇；做檔請它換個標題；每件都記
+  一筆、什麼都不拿掉）：認錯一件就是拿別人的頻道權限查、記到別人的帳上。
 - 時間：每次最多跑 `tools_call_caps`，而且要在 Hermes 那邊的逾時（`tools_hermes_timeouts`，從轉送端點記下那筆算起：
   Hermes 排隊等鎖也算在裡面）之前回去，也不跑過那件工作被叫停的時刻（`RelayJob.ends_at`：叫停後的結果沒人收）；
   已經沒時間就不跑。
 - 回給 Hermes 的一律是一般的文字結果（不標錯誤、不帶結構化內容）：Hermes 把標成錯誤的結果記成那個條目的一次錯，
   連幾次就把整個條目停用一陣子，所有對話都叫不到。工具自己回的 `{"error": …}` 照原樣當文字交回（Hermes 包成
-  `{"result": …}`，不算錯）。
+  `{"result": …}`，不算錯）。做檔沒跑成（對不上、沒開、沒時間、逾時、出錯）回請它晚點再做的那句（`NOT_DONE_DOCUMENT`）。
 - 每次呼叫記進那件工作的 `RelayJob.tool_calls`（工具、結果、花多久）；log 只在 `RelayJob.log_queries` 開著時記參數
-  （乾爹串的查詢字不進 log）。
+  （乾爹串的查詢字不進 log）；做檔的參數是整份內容，一律只記鍵。
 
 例外與決策：
 - 跟 bot 同一個行程、同一個 event loop：工具要用 bot 手上的成員、頻道資料與讀圖元件。工具本體不能卡住 loop（聊天搜尋、
@@ -53,7 +55,8 @@ from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 
 from llm.retrievers.images.tools import READ_TOOL
-from services.llm_proxy import RELAY_JOBS, Ambiguous, Claimed, RelayJob, RelayJobs, tool_args_key
+from services.claude_documents import DOCUMENT_TOOL_NAME
+from services.llm_proxy import RELAY_JOBS, Ambiguous, Claimed, RelayJob, RelayJobs, string_params, tool_args_key
 from sys_settings.hermes_settings import HermesSettings
 from utils import owner_alerts
 from utils.background_tasks import supervise
@@ -71,11 +74,21 @@ UNMATCHED = "這次的查詢對不上是哪一則對話送出的，沒有查。�
 AMBIGUOUS = "同一時間有別的對話送出一模一樣的查詢，這次分不出是誰的，沒有查。換個寫法（多一個詞或換個說法）再查一次。"
 #: 讀圖只有文章 id 一個參數，換不了寫法：再叫一次同一篇就認得出來（對方那件帶回結果後，它記的那筆就丟掉了）
 AMBIGUOUS_SAME_DOC = "同一時間有別的對話也在讀這篇的圖，這次分不出是誰的，沒有讀。再叫一次同一篇就好。"
-_AMBIGUOUS_BY_TOOL = {READ_TOOL: AMBIGUOUS_SAME_DOC}
+#: 做檔的參數是整份內容：撞到一樣的只可能是同時交了同一份，換個標題就分得出來
+AMBIGUOUS_DOCUMENT = "同一時間有別的對話交了一模一樣的內容，這次分不出是誰的，沒有做。標題換一下再交一次。"
+_AMBIGUOUS_BY_TOOL = {READ_TOOL: AMBIGUOUS_SAME_DOC, DOCUMENT_TOOL_NAME: AMBIGUOUS_DOCUMENT}
 NOT_ENABLED = "這個工具這次沒有開，請就手上的資料回答。"
 NO_TIME = "這次的查詢排太久，來不及查了。請就手上的資料回答。"
 TIMED_OUT = "這次查太久沒查完。請就手上的資料回答。"
 FAILED = "這次查不到。請就手上的資料回答。"
+#: 做檔不是查詢：沒開成（對不上、沒開、排太久、收單太久、出錯）時請它照實跟乾爹說，不是「就手上的資料回答」
+#: （那樣它會把整份內容貼進回答）
+NOT_DONE_DOCUMENT = "做檔服務這次沒回應，跟乾爹說晚點再請你做。"
+
+
+def _not_done(name: str, text: str) -> str:
+    """這次沒跑成時回給 Hermes 的那句：做檔換成請它晚點再做，其他工具照原本那句。"""
+    return NOT_DONE_DOCUMENT if name == DOCUMENT_TOOL_NAME else text
 
 
 class _QuietServer(uvicorn.Server):
@@ -127,6 +140,8 @@ class HermesTools:
         self.settings = settings or HermesSettings()
         self.jobs = jobs
         self._tools = [_mcp_tool(tool) for tool in tools]
+        #: 每個工具宣告裡型別是字串的參數：認人的鍵只拿這幾個（轉送端點照同一份宣告記）
+        self._string_params = string_params(tools)
         self._server: Optional[_QuietServer] = None
         self._served: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task] = None
@@ -153,7 +168,8 @@ class HermesTools:
     async def call(self, name: str, arguments: Any) -> str:
         args = arguments if isinstance(arguments, dict) else {}
         now = self.jobs.now()
-        found = self.jobs.claim_tool_call(name, tool_args_key(args), max_age=self.settings.tools_ticket_seconds, now=now)
+        found = self.jobs.claim_tool_call(name, tool_args_key(args, self._string_params.get(name)),
+                                          max_age=self.settings.tools_ticket_seconds, now=now)
         if isinstance(found, Ambiguous):
             logger.warning("bot 工具 %s：%d 件工作送出一樣的呼叫，分不出是誰的，沒有查 jobs=%s", name, len(found.job_ids),
                            list(found.job_ids))
@@ -169,7 +185,7 @@ class HermesTools:
                               f"Hermes 叫 bot 的工具 {name}，對不上是哪件工作送出的，沒有查。"
                               "多半是 Hermes 改了工具參數的寫法，或那件工作已經結束；看 discord_bot.log 的 bot 工具那幾行",
                               severity="warning")
-            return UNMATCHED
+            return _not_done(name, UNMATCHED)
         return await self._run(found, name, args, now)
 
     def _deadline(self, name: str, waited: float, left: float = math.inf) -> float:
@@ -184,22 +200,23 @@ class HermesTools:
         started = time.perf_counter()
         deadline = self._deadline(name, now - found.at, job.ends_at - now if job.ends_at is not None else math.inf)
         if job.tools is None or name not in job.tool_names:
-            record["outcome"], text = "not_enabled", NOT_ENABLED
+            record["outcome"], text = "not_enabled", _not_done(name, NOT_ENABLED)
         elif deadline <= 0:
-            record["outcome"], text = "no_time", NO_TIME
+            record["outcome"], text = "no_time", _not_done(name, NO_TIME)
         else:
             try:
                 text = await asyncio.wait_for(job.tools.execute(name, args), timeout=deadline)
                 record["outcome"] = "ok"
             except asyncio.TimeoutError:
-                record["outcome"], text = "timeout", TIMED_OUT
+                record["outcome"], text = "timeout", _not_done(name, TIMED_OUT)
             except Exception as exc:  # 邊界：一次工具呼叫，失敗回一句給模型，不讓 Hermes 記成錯
                 logger.warning("bot 工具 %s 失敗 job=%s：%s: %s", name, found.job_id, type(exc).__name__, exc)
-                record["outcome"], text = "error", FAILED
+                record["outcome"], text = "error", _not_done(name, FAILED)
         record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
         job.tool_calls.append(record)
+        shown = args if job.log_queries and name != DOCUMENT_TOOL_NAME else sorted(args)
         logger.info("bot 工具 %s job=%s 結果=%s 等了=%.1f 秒 花了=%d ms 參數=%s", name, found.job_id, record["outcome"],
-                    now - found.at, record["elapsed_ms"], args if job.log_queries else sorted(args))
+                    now - found.at, record["elapsed_ms"], shown)
         return text
 
     # ── 開關 ──

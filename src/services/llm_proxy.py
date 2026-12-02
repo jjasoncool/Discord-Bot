@@ -24,6 +24,7 @@
   狀態面板「Claude API」那一項讀。
 - `RELAY_JOBS.claim_tool_call(tool, key, max_age=)` → `Claimed`／`Ambiguous`／`NO_MATCH`：bot 的工具端點收到 Hermes 叫的工具時，
   照轉送端點從 Claude 回應記下的呼叫（`RelayJob.tickets`，鍵是 `tool_args_key`）認是哪件工作。
+- `tool_args_key(args, keys=)`、`string_params(declarations)`：比對鍵只拿工具宣告裡型別是字串、值也是字串的參數。
 - `WebSearchRelay(settings, secret, tickets=, ...)`：`add_routes(app)` 掛 `/websearch/v1/messages`，search-mcp 打 Claude
   網搜的轉送（開關、每天次數、算誰的見類別說明）；`web_query(body)`、`web_search_body(query, stream=)`：收什麼、送什麼。
 - `claude_web_fallback(charge)`：bot 自己的網搜在 SearXNG 壞掉時的備援，請 search-mcp 打 Claude 網搜、花費記在 `charge`；
@@ -60,6 +61,8 @@
 - 有 bot 工具的工作（`RelayJob.tools`，對話）：讀 Claude 的回應時把叫 bot 工具的區塊（`mcp__<tools_mcp_servers 的條目>__<這件
   的工具>`）記成一筆，先記再轉給 Hermes；工具端點收到呼叫時照工具名與參數認領（正好一件才算，不只一件就拒絕，免得用錯人的
   頻道權限）；那個呼叫的結果回到下一個請求時丟掉（`tools_ticket_seconds` 只是保險）。只讀回應、不讀請求裡的歷史。
+  比對只拿字串參數：Hermes 會照工具的 schema 改其他型別（數字、布林；陣列欄位收到一個字串包成陣列、收到 JSON 字串解開），
+  兩邊看到的值不一樣；字串它不改。
   每件工作（交辦研究也是）另外記 search-mcp 的網路搜尋，給網搜轉送認是哪件；Hermes 開著工具搜尋時 MCP 工具包在
   `tool_call` 裡，照它的寫法拆開。
 - 每件工作記最近一次沒送成的原因（`RelayJob.failure`：沒金鑰、總開關關著、額度、帳寫不進去、上游的錯、連不上，種類跟
@@ -97,7 +100,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Collection, Iterable, Mapping, Optional
 
 import aiohttp
 from aiohttp import web
@@ -443,13 +446,29 @@ def internet_search_key(args: Any) -> str:
     return tool_args_key({"query": str(args.get("query") or ""), "kind": str(args.get("kind") or "general")})
 
 
-def tool_args_key(args: Any) -> str:
-    """工具參數的比對鍵：鍵排序、值是 None 的拿掉、緊湊、不轉義中文。Claude 回應裡的參數與 Hermes 轉給工具端點的
-    參數用同一個寫法比對（兩個 bot 工具的參數都是字串，Hermes 不會改寫字串）。"""
+def tool_args_key(args: Any, keys: Optional[Collection[str]] = None) -> str:
+    """工具參數的比對鍵：只拿值是字串的參數（`keys` 給了再限在這幾個：工具宣告裡型別是字串的，`string_params`），鍵排序、
+    緊湊、不轉義中文。Claude 回應裡的參數與 Hermes 轉給工具端點的參數用同一個寫法比對：Hermes 會照工具的 schema 改
+    其他型別（陣列欄位收到一個字串就包成陣列），只有 schema 寫字串的它原樣轉。"""
     if not isinstance(args, dict):
         return json.dumps(args, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return json.dumps({key: value for key, value in args.items() if value is not None}, ensure_ascii=False,
-                      separators=(",", ":"), sort_keys=True)
+    return json.dumps({key: value for key, value in args.items()
+                       if isinstance(value, str) and (keys is None or key in keys)},
+                      ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def string_params(declarations: Any) -> dict[str, frozenset[str]]:
+    """工具宣告（OpenAI 格式）→ 每個工具型別是字串的參數名，給 `tool_args_key` 的 `keys`。讀不懂的宣告略過。"""
+    found: dict[str, frozenset[str]] = {}
+    for declaration in declarations or ():
+        function = declaration.get("function") if isinstance(declaration, Mapping) else None
+        if not isinstance(function, Mapping):
+            continue
+        parameters = function.get("parameters") if isinstance(function.get("parameters"), Mapping) else {}
+        properties = parameters.get("properties") if isinstance(parameters.get("properties"), Mapping) else {}
+        found[str(function.get("name") or "")] = frozenset(
+            name for name, spec in properties.items() if isinstance(spec, Mapping) and spec.get("type") == "string")
+    return found
 
 
 @dataclass(frozen=True)
@@ -849,7 +868,8 @@ class _Meter:
         try:
             arguments = json.loads(text) if text else {}
         except ValueError:
-            logger.warning("Claude 轉送：工具 %s 的參數讀不懂，不記：%r", name, text[:120])
+            # 參數可能是群友的內容（做檔是整份文件）：只記長度
+            logger.warning("Claude 轉送：工具 %s 的參數讀不懂（%d 字），不記", name, len(text))
             return
         self._on_tool_use(name, arguments, use_id)
 
@@ -1160,7 +1180,7 @@ class ClaudeRelay:
             if parts[1] == self.settings.search_mcp_server and parts[2] == INTERNET_SEARCH_TOOL:
                 key = internet_search_key(arguments)
             elif job.tools is not None and parts[1] in self.settings.tools_mcp_servers and parts[2] in job.tool_names:
-                key = tool_args_key(arguments)
+                key = tool_args_key(arguments, string_params(getattr(job.tools, "tools", None)).get(parts[2]))
             else:
                 return
             now = self.jobs.now()

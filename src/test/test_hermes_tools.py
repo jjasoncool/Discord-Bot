@@ -1,4 +1,4 @@
-"""bot 給 Hermes 叫的工具端點（`services/hermes_tools.py`）：聊天搜尋、讀圖經 MCP 交給 Hermes 的對話工作。
+"""bot 給 Hermes 叫的工具端點（`services/hermes_tools.py`）：聊天搜尋、讀圖、做檔經 MCP 交給 Hermes 的對話工作。
 
 守的底線：
   - 沒帶或帶錯 Bearer 金鑰回 401；Host 不在名單上的擋掉；工具清單照交進來的宣告
@@ -8,6 +8,9 @@
     那件工作被叫停的時刻
   - 回給 Hermes 的都是一般文字（不標錯誤）：認不到、分不出、沒開、沒時間、逾時、工具出錯都一樣
   - 乾爹串的工作（`log_queries=False`）log 不記參數的值；對不上時也只記參數的鍵
+  - 做檔：照號碼牌認領、跑那件自己的做檔工具；比對只拿宣告裡型別是字串的參數，Hermes 把 formats 從字串改成陣列（或
+    沒改）都認得到；6 萬字的中文內容經 MCP 送得進來（本文上限）；兩件交了一樣的內容請它換標題；對不上、收單太久回「晚點
+    再請你做」，不是「就手上的資料回答」（那樣它會把整份內容貼進回答）；內容不進 log（那件記查詢字也一樣）
   - 每次呼叫記進那件工作的 `tool_calls`
   - 開關：沒設金鑰不開；開了聽設定的 port，停掉後 port 放出來；不接停止訊號（SIGINT 留給 bot 收尾）、不改 log 設定
 
@@ -36,8 +39,9 @@ from mcp.client.streamable_http import streamable_http_client  # noqa: E402
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
 from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
 from services import hermes_tools as ht  # noqa: E402
+from services.claude_documents import DOCUMENT_TOOL  # noqa: E402
 from services.claude_usage import SPONSOR, Charge  # noqa: E402
-from services.llm_proxy import RelayJob, RelayJobs, tool_args_key  # noqa: E402
+from services.llm_proxy import RelayJob, RelayJobs, string_params, tool_args_key  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 
 KEY = "t" * 32
@@ -187,6 +191,106 @@ class CallTests(HermesToolsBase):
                 with self.assertLogs(ht.logger, "INFO") as logs:
                     await self.tools.call("chat_search", {"query": "祕密的查詢字"})
                 self.assertEqual(shown, "祕密的查詢字" in "\n".join(logs.output))
+
+
+class _DocRunner(_Runner):
+    """一件乾爹串工作的做檔工具的替身（開單就回）。"""
+
+    def __init__(self, reply="已開始做（Word）。", **kwargs):
+        super().__init__(reply, **kwargs)
+        self.tools = [DOCUMENT_TOOL]
+
+
+class DocumentToolTests(HermesToolsBase):
+    """做檔經同一個工具端點：參數是整份內容，formats 是陣列（Hermes 會照 schema 改型別）。"""
+
+    MARKDOWN = "# 這期配隊\n\n| 角色 | 定位 |\n|---|---|\n| 今汐 | 主C |\n"
+
+    def setUp(self):
+        super().setUp()
+        self.settings = HermesSettings(tools_key=KEY, tools_call_caps={"make_document": 1.0},
+                                       tools_hermes_timeouts={"make_document": 30.0}, tools_reply_margin_seconds=2.0)
+        self.tools = ht.HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL], settings=self.settings,
+                                    jobs=self.jobs)
+
+    def doc_job(self, job_id="chat-a", runner=None):
+        return self.job(job_id, runner=runner or _DocRunner(), names=("make_document",), log_queries=False)
+
+    def claude_ticket(self, job, claude_args):
+        """轉送端點從 Claude 回應記的那筆：照這件工具組的宣告只拿字串參數（`_ticket_recorder` 的寫法）。"""
+        keys = string_params(job.tools.tools).get("make_document")
+        job.tickets.append(("make_document", tool_args_key(claude_args, keys), self.now[0], "toolu_d"))
+
+    async def test_a_document_call_is_claimed_however_hermes_retypes_the_formats(self):
+        for label, claude_formats, hermes_formats in (("Hermes 把一個字串包成陣列", "docx", ["docx"]),
+                                                       ("Hermes 沒改", "docx", "docx"),
+                                                       ("兩邊都是陣列", ["docx", "pdf"], ["docx", "pdf"])):
+            with self.subTest(label):
+                runner = _DocRunner()
+                job = self.doc_job(f"chat-{label}", runner)
+                self.claude_ticket(job, {"content_markdown": self.MARKDOWN, "title": "配隊", "formats": claude_formats})
+                hermes_args = {"content_markdown": self.MARKDOWN, "title": "配隊", "formats": hermes_formats}
+                self.assertEqual("已開始做（Word）。", await self.tools.call("make_document", hermes_args))
+                self.assertEqual([("make_document", hermes_args)], runner.ran, "參數照 Hermes 給的交給做檔工具")
+                self.assertEqual([], job.tickets)
+                self.jobs.unregister(f"chat-{label}")
+        self.assertEqual([], self.alerts)
+
+    async def test_the_content_never_reaches_the_log(self):
+        """做檔的參數是整份內容：那件記不記查詢字都一樣，只記參數的鍵。"""
+        job = self.job("chat-a", runner=_DocRunner(), names=("make_document",), log_queries=True)
+        args = {"content_markdown": "# 群友的祕密企劃", "title": "祕密"}
+        self.claude_ticket(job, args)
+        with self.assertLogs(ht.logger, "INFO") as logs:
+            await self.tools.call("make_document", args)
+        self.assertNotIn("祕密", "\n".join(logs.output))
+        self.assertIn("content_markdown", "\n".join(logs.output))
+
+    async def test_two_jobs_with_the_same_content_are_asked_to_change_the_title(self):
+        a, b = self.doc_job("chat-a"), self.doc_job("chat-b")
+        args = {"content_markdown": self.MARKDOWN, "title": "配隊", "formats": ["docx"]}
+        self.claude_ticket(a, args)
+        self.claude_ticket(b, args)
+        with self.assertLogs(ht.logger, "WARNING"):
+            text = await self.tools.call("make_document", args)
+        self.assertEqual(ht.AMBIGUOUS_DOCUMENT, text)
+        self.assertIn("標題換一下", text)
+        self.assertEqual([], a.tools.ran + b.tools.ran)
+
+    async def test_a_slow_or_unmatched_order_says_try_later_not_answer_with_what_you_have(self):
+        job = self.doc_job(runner=_DocRunner(delay=5.0))
+        args = {"content_markdown": self.MARKDOWN, "title": "配隊"}
+        self.claude_ticket(job, args)
+        text = await self.tools.call("make_document", args)
+        self.assertEqual(ht.NOT_DONE_DOCUMENT, text)
+        self.assertNotIn("手上的資料", text, "叫它就手上的資料回答，它會把整份內容貼進回答")
+        self.assertEqual(["timeout"], [c["outcome"] for c in job.tool_calls])
+        with self.assertLogs(ht.logger, "WARNING"):
+            self.assertEqual(ht.NOT_DONE_DOCUMENT, await self.tools.call("make_document", {"content_markdown": "別的"}))
+        self.assertEqual([("hermes_tools", "unmatched")], [a[:2] for a in self.alerts], "對不上照樣通知群主")
+
+    async def test_sixty_thousand_chinese_characters_fit_through_mcp(self):
+        """整份內容在 MCP 請求本文裡：內容上限 6 萬字，客戶端把中文轉義成 \\uXXXX 時每字 6 bytes，約 360 KB。"""
+        markdown = "# 長文\n" + "琇紫的攻略整理" * (60000 // 7)
+        job = self.doc_job()
+        args = {"content_markdown": markdown, "title": "長文", "formats": ["docx"]}
+        self.claude_ticket(job, args)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "make_document", "arguments": args}}).encode()   # 預設把中文轉義
+        self.assertGreater(len(body), 256 * 1024)
+        gate = self.tools.app()
+        async with gate.app.router.lifespan_context(gate.app), \
+                httpx2.AsyncClient(transport=httpx2.ASGITransport(app=gate), base_url="http://discord-bot:5100",
+                                   headers={"Authorization": f"Bearer {KEY}"}) as http:
+            with self.assertLogs(ht.logger, "INFO"):
+                response = await http.post("/mcp", content=body, headers={
+                    "Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+                    "MCP-Protocol-Version": "2025-06-18"})
+        self.assertEqual(200, response.status_code)
+        result = response.json()["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual("已開始做（Word）。", result["content"][0]["text"])
+        self.assertEqual(markdown, job.tools.ran[0][1]["content_markdown"])
 
 
 class HttpTests(HermesToolsBase):
