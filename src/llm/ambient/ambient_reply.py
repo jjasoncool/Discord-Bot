@@ -7,7 +7,7 @@
 `llm.retrievers.chat_search`（建出只查這個頻道的聊天紀錄搜尋，交給 `ambient_search`）、
 `ambient_style_lines`（語氣參考句）、
 `llm.preprocess`（聊天行格式、人名錨點、貼文與表情描述）、`llm.storage.ai_interactions_store`（互動紀錄）、
-`llm.client.gpu_gate`（前景讓位）、`utils.discord_content`（回覆太長時切段）。
+`llm.client.gpu_gate`（前景讓位）、`utils.discord_content`（回覆太長時切段、認出被回覆的那則已刪）。
 
 介面：
 - `maybe_ambient_reply(bot, message)`：入口。硬過濾、靜默期合併 burst、判斷被點名／接續，然後交給單次評估。
@@ -125,7 +125,7 @@ from utils.background_tasks import spawn
 from utils.link_fix import TWEET_LINK_RE
 from utils.safe_fetch import public_only_session
 from utils.chinese_text import model_text
-from utils.discord_content import DISCORD_MESSAGE_LIMIT, send_model_text, split_message
+from utils.discord_content import DISCORD_MESSAGE_LIMIT, reply_target_gone, send_model_text, split_message
 
 logger = logging.getLogger(__name__)
 
@@ -2335,9 +2335,9 @@ async def _deliver(
             try:
                 sent_msg = await _send(functools.partial(message.reply, mention_author=False))
             except discord.HTTPException as reply_exc:
-                # 原訊息被刪（reply reference 失效，50035）就直接發到頻道，照樣回得到、只是沒有 reply 串接；
+                # 原訊息被刪（Discord 說回覆對象不在了）就直接發到頻道，照樣回得到、只是沒有 reply 串接；
                 # 其他原因一樣退回頻道，但分開記，才看得出不是訊息被刪
-                why = "原訊息已刪" if getattr(reply_exc, "code", None) == 50035 else f"送出失敗 {reply_exc}"
+                why = "原訊息已刪" if reply_target_gone(reply_exc) else f"送出失敗 {reply_exc}"
                 logger.info("ambient reply 失敗（%s）trace=%s → 改直接發頻道", why, trace_id)
                 sent_msg = await _send(message.channel.send)
         else:

@@ -3,6 +3,7 @@
 斷言使用者看得到的事：哪些情況不勞動模型、模型回了什麼就送到哪裡（reply 還是裸送）、送出後
 冷卻與額度怎麼算、接續怎麼武裝、互動紀錄記了什麼。模型與 Discord 都是假的，只有 ambient_reply
 本身是真的。
+被點名時回覆觸發那則送不出去，不論什麼錯都改發頻道；log 分得出是那則已刪還是別的送出錯誤。
 另守：查詢工具有就交給模型（一輪、插話的提醒、不退回不帶工具的呼叫），沒有就跟原本一樣；今天的日期一起送；
 被 @ 才有輸出上限；夾著工具呼叫原文的回答不送；回覆超過 Discord 上限只送第一段、回覆不 @ 任何人；
 用到 Claude 網搜備援的回覆最後附一行來源（太長先截話、留住來源），插話紀錄留原句；SearXNG 查到的不附；
@@ -58,6 +59,12 @@ NOW = datetime(2026, 10, 7, 12, 0, tzinfo=timezone.utc)
 
 def _http_error(text="Unknown message"):
     return discord.HTTPException(SimpleNamespace(status=400, reason="Bad"), text)
+
+
+def _discord_error(status, code, message, errors=None):
+    """Discord 回的錯誤（discord.py 照回應的 JSON 組 code 與 text）。"""
+    return discord.HTTPException(SimpleNamespace(status=status, reason="x"),
+                                 {"code": code, "message": message, **({"errors": errors} if errors else {})})
 
 
 def _hook(passed=True, explore=False, veto=None, signals=None):
@@ -971,6 +978,32 @@ class PassFlowTests(unittest.TestCase):
         msg.channel.send.assert_awaited_once()
         self.assertEqual("在。", msg.channel.send.await_args.args[0])
         self.assertEqual("9001", self._state()["last_reply_message_id"])
+
+    def test_the_fallback_log_tells_a_deleted_trigger_from_other_send_errors(self):
+        reference_gone = {"message_reference": {"_errors": [
+            {"code": "MESSAGE_REFERENCE_UNKNOWN_MESSAGE", "message": "Unknown message"}]}}
+        other_field = {"content": {"_errors": [{"code": "BASE_TYPE_MAX_LENGTH", "message": "Too long"}]}}
+        cases = {
+            "回覆對象不在（表單錯誤落在 message_reference）": (
+                _discord_error(400, 50035, "Invalid Form Body", reference_gone), True),
+            "Unknown Message": (_discord_error(404, 10008, "Unknown Message"), True),
+            "別的欄位的表單錯誤": (_discord_error(400, 50035, "Invalid Form Body", other_field), False),
+            "伺服器錯誤": (_discord_error(500, 0, "Internal Server Error"), False),
+        }
+        for label, (error, gone) in cases.items():
+            with self.subTest(label):
+                ambient_reply._PROC_STATE.clear()
+                self.tracker.update(last_ts=0.0, hour_count=0)
+                self._model_says("在。")
+                msg = _message()
+                msg.reply.side_effect = error
+                with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                    self._run(msg, directed=True)
+                msg.channel.send.assert_awaited_once()   # 不論哪種錯都改發頻道
+                fallback = [line for line in logs.output if "改直接發頻道" in line]
+                self.assertEqual(1, len(fallback))
+                self.assertEqual(gone, "原訊息已刪" in fallback[0])
+                self.assertEqual(not gone, "送出失敗" in fallback[0])
 
     def test_spontaneous_answer_replies_to_the_line_the_model_chose(self):
         self.earlier = _message("前一句", author_id=EARLIER_AUTHOR, mid=6000)
