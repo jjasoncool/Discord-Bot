@@ -24,6 +24,8 @@
   - 刪除：不論交成沒有都刪每個編號；404 算刪掉；刪不掉的留在表上，每小時清理時再刪、刪掉的從表上拿掉
   - 交檔時機：開單那一輪的回答還沒貼完不交（檔做好了也等），貼完才交、回覆對象接上回答那則；等太久照樣交
   - 交檔內容：檔名用標題（拿掉不能用的字、最多 40 字）、附原稿 .md（就是交進來的內容）、花費與新跨過的門檻；交完內容不留
+  - 交檔那則的字（各功能共用）：做好了、可能沒做完、沒做成、太大各一行，太大那行接上交檔處給的結尾；什麼都沒有寫「這份
+    沒有交出檔案」，重啟中斷的不寫（中斷那句由交檔處加）；回答後面那行小字的分鐘數照開單時的設定加總、至少 1
   - 表：開單寫的那一列沒有內容與標題；檔案編號一出現就寫表
   - 重啟：表上做到一半的照預扣額結算、刪檔、交「中斷」、記中斷；做好還沒交的照表上的編號挑檔、交、刪；這個行程開過的單
     不動（還在做的、剛收完但讀到的表還是舊的）；這個行程收完、最後那次寫表沒寫進去的，下一次收尾時補寫，不當成沒交、
@@ -932,6 +934,55 @@ class DeliveryTests(DocTestBase):
         self.assertFalse(delivery.interrupted)
         self.assertIsNone(order.markdown, "交完不留內容")
         self.assertEqual("", order.title)
+
+
+class DeliveryTextTests(unittest.TestCase):
+    """交檔那則的本文與回答後面那行小字：各功能的交檔處共用，誰看得到的部分（花費、門檻、中斷）由交檔處自己加。"""
+
+    MB = 1024 * 1024
+
+    @staticmethod
+    def delivery(**kwargs) -> cd.Delivery:
+        values = dict(files=[], failed={}, too_big={}, draft=None, cost_usd=0.3, notices=[])
+        values.update(kwargs)
+        return cd.Delivery(**values)
+
+    @staticmethod
+    def order(formats, config) -> cd.DocOrder:
+        return cd.DocOrder(order_id="doc-1", feature="sponsor_chat",
+                           charge=cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id=SPONSOR_ID, ref=str(THREAD)),
+                           thread_id=THREAD, formats=tuple(formats), config=config)
+
+    def test_each_kind_gets_its_own_line(self):
+        delivery = self.delivery(files=[cd.DocFile("docx", "配隊.docx", b"PK"), cd.DocFile("pptx", "配隊.pptx", b"PK")],
+                                 unfinished={"docx": cd.REASONS["step_cap"]}, failed={"pdf": cd.REASONS["timeout"]},
+                                 too_big={"pptx": (30 * self.MB, 10 * self.MB)})
+        self.assertEqual(["做好了：配隊.docx、配隊.pptx",
+                          "Word 可能沒做完（步驟太多，停下來了），先附上做到的版本",
+                          "PDF 沒做成：做太久",
+                          "簡報 太大（30.0 MB，這裡上限 10.0 MB）"], cd.delivery_lines(delivery))
+
+    def test_the_too_big_tail_ends_only_that_line(self):
+        delivery = self.delivery(files=[cd.DocFile("docx", "配隊.docx", b"PK")], too_big={"pptx": (25 * self.MB, 10 * self.MB)})
+        self.assertEqual(["做好了：配隊.docx", "簡報 太大（25.0 MB，這裡上限 10.0 MB），再問一次"],
+                         cd.delivery_lines(delivery, too_big_tail="，再問一次"))
+
+    def test_nothing_delivered_says_so_but_an_interrupted_order_leaves_it_to_the_desk(self):
+        self.assertEqual(["這份沒有交出檔案"], cd.delivery_lines(self.delivery()))
+        interrupted = self.delivery(cost_usd=1.5, interrupted=True, reserved_cost=True)
+        self.assertEqual([], cd.delivery_lines(interrupted), "中斷那句與花費由交檔處自己寫")
+
+    def test_the_note_adds_up_the_minutes_set_when_the_order_opened(self):
+        order = self.order(("docx", "pptx"), doc_config())
+        with mock.patch.object(cd, "document_settings", side_effect=AssertionError("開單時的設定就夠了")):
+            self.assertEqual("Word、簡報 另外貼在下面（大約 3 分鐘）", cd.document_note(order))
+        only_word = doc_config(formats={"docx": ClaudeDocumentFormat(cap_usd=1.0, eta_minutes=4)})
+        self.assertEqual("PDF 另外貼在下面（大約 1 分鐘）", cd.document_note(self.order(("pdf",), only_word)), "至少 1 分鐘")
+
+    def test_the_note_reads_the_settings_when_the_order_has_none(self):
+        slow = doc_config(formats={"docx": ClaudeDocumentFormat(cap_usd=1.0, eta_minutes=5)})
+        with mock.patch.object(cd, "document_settings", return_value=slow):
+            self.assertEqual("Word 另外貼在下面（大約 5 分鐘）", cd.document_note(self.order(("docx",), None)))
 
 
 # ── 表 ──

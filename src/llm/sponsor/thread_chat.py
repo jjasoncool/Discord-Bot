@@ -3,9 +3,10 @@
 
 架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存、鎖）、`llm.storage.sponsor_store`（這串是誰的）、
   `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`services.claude_documents`（這一輪
-  開的做檔單、交檔的介面）、`llm.prompt.prompt_builder`（人設、發問者資料）、`llm.retrievers`（人物卡、網搜來源）、
-  `llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖）、`utils.discord_members`（是不是乾爹）、
-  `utils.discord_content`（切段送出、回覆還在的那則、上傳上限）、`utils.chinese_text`（換字形）、`sys_settings`。
+  開的做檔單、交檔的介面、交檔那則與回答小字的字）、`llm.prompt.prompt_builder`（人設、發問者資料）、
+  `llm.retrievers`（人物卡、網搜來源）、`llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖）、
+  `utils.discord_members`（是不是乾爹）、`utils.discord_content`（切段送出、回覆還在的那則、上傳上限）、
+  `utils.chinese_text`（換字形）、`sys_settings`。
   工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
   上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`；成員更新與
   啟動時叫 `sync_owner_locks`、`reconcile_locks`；把 `ThreadDocumentDesk` 登記成乾爹串交檔的地方）。
@@ -17,7 +18,7 @@
 - `split_history(messages, *, owner_id, bot_id, tz)`：讀到的訊息（舊到新）→（給模型的聊天行, 還沒回的那幾則）。
 - `latest_draft(messages, *, bot_id)`：讀到的訊息裡最近一份做檔原稿（交檔那則附的 .md）。
 - `ThreadDocumentDesk(client, store, now=)`：乾爹串交檔的地方（`services.claude_documents.DocumentDesk`）；
-  `delivery_text(order, delivery)` 是交檔那則的字，`document_note(order)` 是回答後面那行小字。
+  `delivery_text(order, delivery)` 是交檔那則的字。
 - `archive_extra_threads(client, store, owner_id, settings, *, now)`：擁有者開著的串超過上限，封存最久沒動的那幾串。
 - `local_reason(result)`：Claude 沒答、要改用本地時的原因（/askai 高階共用）；被擋下或有答回 None。
 - `set_thread_lock(thread, locked)`：一串鎖起來或解開（已經是那樣就不動），回有沒有改。
@@ -99,7 +100,8 @@ from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
 from llm.retrievers.web import fallback_sources, source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
-from services.claude_documents import Delivery, DocOrder, DocumentRound, document_settings, format_labels
+from services.claude_documents import (Delivery, DocOrder, DocumentRound, delivery_lines, document_note,
+                                      document_settings)
 from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_line, personal_notices
 from services.llm_service import ClaudeCall
 from sys_settings import switches
@@ -152,7 +154,6 @@ DRAFT_PARTIAL_LEAD = ("（上一份文件的原稿共 {total} 字，這裡只附
                       "乾爹要改的話跟他說原稿太長、請他把要改的段落貼上來）")
 #: 原稿大到不讀時接的一句（模型才知道有上一份、只是改不了）
 DRAFT_TOO_BIG = "（上一份文件的原稿太長，沒附上：乾爹要改的話跟他說原稿太長、請他把要改的段落貼上來）"
-_MB = 1024 * 1024
 #: 發問者資料裡的頻道名稱（不用串名：串名會改）
 SPONSOR_THREAD_LABEL = "乾爹串"
 #: 乾爹串的場合規則
@@ -445,29 +446,13 @@ def latest_draft(messages, *, bot_id: int):
     return None
 
 
-def document_note(order: DocOrder) -> str:
-    """開單那一輪的回答後面那行小字：哪幾種檔另外貼、大約幾分鐘（照開單時的設定）。"""
-    cfg = order.config or document_settings()
-    minutes = sum(cfg.formats[fmt].eta_minutes for fmt in order.formats if fmt in cfg.formats)
-    return f"{format_labels(order.formats)} 另外貼在下面（大約 {max(minutes, 1)} 分鐘）"
-
-
 def delivery_text(order: DocOrder, delivery: Delivery) -> str:
-    """交檔那則的字：做好了哪些、交了但可能沒做完的、沒做成與太大的原因（一般字：下一輪模型讀得到，知道這份怎麼了），
+    """交檔那則的字：`delivery_lines`（一般字：下一輪模型讀得到，知道這份怎麼了；串裡只有本人，跟錢有關的原因也照寫），
     最後小字是這份的花費與本人新跨過的門檻。bot 重新啟動、做到一半的只講中斷與記了多少。"""
     lines: list[str] = []
     if delivery.interrupted:
         lines.append(f"做檔中斷（bot 重新啟動），這份{'照上限' if delivery.reserved_cost else ''}記 ${delivery.cost_usd:.2f}")
-    if delivery.files:
-        lines.append("做好了：" + "、".join(doc.name for doc in delivery.files))
-    for fmt, reason in delivery.unfinished.items():
-        lines.append(f"{format_labels([fmt])} 可能沒做完（{reason}），先附上做到的版本")
-    for fmt, reason in delivery.failed.items():
-        lines.append(f"{format_labels([fmt])} 沒做成：{reason}")
-    for fmt, (size, limit) in delivery.too_big.items():
-        lines.append(f"{format_labels([fmt])} 太大（{size / _MB:.1f} MB，這裡上限 {limit / _MB:.1f} MB），可以請她精簡一點再做")
-    if not lines:
-        lines.append("這份沒有交出檔案")
+    lines += delivery_lines(delivery, too_big_tail="，可以請她精簡一點再做")
     small = [] if delivery.interrupted else [f"這份花了 ${delivery.cost_usd:.2f}"]
     small += [notice_line(notice) for notice in personal_notices(delivery.notices, order.charge.user_id)]
     return "\n".join([*lines, *(f"-# {line}" for line in small)])
