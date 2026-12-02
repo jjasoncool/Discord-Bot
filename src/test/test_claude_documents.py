@@ -2,14 +2,18 @@
 
 守的底線：
   - 設定（`llm_runtime_config.json` 的 `claude.documents`）：沒寫照預設（三種格式都有上限）；拼錯的欄位只記警告、不採用；
-    上限是 0 或負的整份不採用；正式的設定檔讀得到三種格式的上限，做檔的模型在 Claude 清單上
+    上限是 0 或負的整份不採用；正式的設定檔讀得到三種格式的上限，做檔的模型在 Claude 清單上；/askai 高階預設不開放任何
+    格式，各功能只看自己那一欄開放的格式，正式設定檔填了的都有上限（填不填不管）
+  - 給不給做檔工具（`document_offer`）：授權表、三個開關（只看那個功能自己的）、設定讀不讀得到、
+    開放的格式，依序看、每一道擋下時說是哪一道；開放的格式要有上限才算
   - 請求本文：模型固定是設定的那顆、system 是規則檔、只帶程式執行工具、技能只有那一種格式、容器裡的檔名是英數、
     開自動快取、思考強度照設定（沒設不送）；不帶思考、網搜、MCP、官方換手、取樣參數；標頭帶乾爹工作區的金鑰與設定的版本
-  - 開單把關：三個開關任一不是 on 回「做檔暫停中」、帳上沒有任何一列；同一串第二張回「正在做另一份」；同時在做的滿了回
-    「做檔的人多」；剩的錢不到最少的（`min_start_usd` 與第一次請求送得出去要的取大的）回「額度不夠」、不留預扣、不送；
-    開成時帳上正好一筆預扣，金額是上限合計與剩的（扣掉替這一輪留的）取小的；預扣之後這一輪的對話請求照樣預扣得到；
-    兩個開單同時進來（預扣那步讓出執行權），同一串只開得成一張；一次一張照開單給的鍵、不照交檔的地方（同一把鍵交到別的
-    頻道也回「正在做另一份」、同一個地方別的鍵照開），沒給鍵的照交檔的串
+  - 開單把關：三個開關任一不是 on 回「做檔暫停中」、帳上沒有任何一列（乾爹串、/askai 高階各看自己的開關，關一個不擋
+    另一個）；同一串第二張回「正在做另一份」；同時在做的滿了回「做檔的人多」（各功能的位子各算各的）；剩的錢不到最少的
+    （`min_start_usd` 與第一次請求送得出去要的取大的）回「額度不夠」、不留預扣、不送；開成時帳上正好一筆預扣，金額是
+    上限合計與剩的（扣掉替這一輪留的）取小的；預扣之後這一輪的對話請求照樣預扣得到；兩個開單同時進來（預扣那步讓出
+    執行權），同一串只開得成一張；一次一張照開單給的鍵、不照交檔的地方（同一把鍵交到別的頻道也回「正在做另一份」、
+    同一個地方別的鍵照開），沒給鍵的照交檔的串；交檔處要的東西（/askai 的互動）原樣放在單上、不寫表
   - 串流守門：偏高的估計超過這次能花的就關上游、記「超過上限」（被乾爹剩的額度夾住時記「額度不夠」）、整張單只結算一次、
     記的不超過預扣；要把圖讀回來的工具呼叫在它的結果之前關上游；工具呼叫超過步數上限時關上游；之後每一步重讀第一步的
     內容照快取讀算
@@ -37,9 +41,11 @@
   - 刪串：關上游、照已收的用量結算、刪檔、不交檔、記取消；停機時的取消不收尾（表上留著做檔中、預扣留著）；取消剛好撞上
     結算或撤銷時等它做完，不結第二次、不誤報、預扣不會一直掛著；開成的同一刻就刪串（背景那件還沒跑第一步）也一樣
     撤銷預扣、記取消、不再佔著這串；停一張單回的「這次停在交檔之前」只在還沒交給交檔的地方時是真
-  - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求
+  - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求；沒有單時查設定，乾爹串與 /askai
+    高階開放的格式都查
   - 工具：參數驗證（太長、不認得的格式、沒開放的格式、formats 給字串也收、沒給是 Word）；開成時這一輪多一張單；回的是
-    一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔；這一輪的鍵交給開單
+    一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔；這一輪的鍵與交檔處要的東西交給開單；
+    宣告與開成時的回話不講「串」（同一份給每個功能的工作）
   - 一輪結束、取消之後才開成的單（工具呼叫不會因為對話工作被叫停而中斷）：結束之後才開成的馬上放行、回覆對象接上那時的
     回答（不等上限）；取消一輪時做到一半的停下、照已收的用量結算、不交檔、記取消，回傳停在交檔之前的那幾張（已經交過的
     不在裡面）；取消之後工具不再開單；開單途中、或開成的同一刻這一輪取消了，那張單撤銷預扣、記取消、不送出，工具回
@@ -332,7 +338,7 @@ class DocTestBase(unittest.IsolatedAsyncioTestCase):
         self.store = MemoryStore(lambda: self.wall)
         self.cfg = doc_config()
         self.switch = SimpleNamespace(claude_mode="on", claude_document_mode="on", sponsor_chat_mode="on",
-                                      sponsor_research_mode="off")
+                                      askai_premium_mode="on", sponsor_research_mode="off")
         self.rules = "做檔規則"
         self.clock = FakeClock(1000.0)
         self.sleep = self.clock.sleep
@@ -358,9 +364,10 @@ class DocTestBase(unittest.IsolatedAsyncioTestCase):
     def document_rows(self) -> list[dict]:
         return [r for r in self.db.rows if r["feature"] == cd.DOCUMENT_FEATURE]
 
-    async def open(self, *, formats=("docx",), thread=THREAD, title="報告", markdown="# 報告\n內容", targets=(11,)):
-        return await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=thread, formats=formats,
-                                      title=title, markdown=markdown, reply_targets=targets)
+    async def open(self, *, formats=("docx",), thread=THREAD, title="報告", markdown="# 報告\n內容", targets=(11,),
+                   feature="sponsor_chat", lock=None, origin=None):
+        return await self.orders.open(feature=feature, charge=self.charge, thread_id=thread, formats=formats,
+                                      title=title, markdown=markdown, reply_targets=targets, lock=lock, origin=origin)
 
     async def finish(self, order: cd.DocOrder) -> None:
         done, _ = await asyncio.wait({order.task}, timeout=10)
@@ -392,7 +399,14 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual({"docx": 1.5, "pdf": 1.5, "pptx": 3.0},
                          {fmt: spec.cap_usd for fmt, spec in documents.formats.items()})
         self.assertEqual(("docx", "pdf", "pptx"), documents.sponsor_chat)
+        self.assertEqual((), documents.askai_premium, "/askai 做檔沒填格式就不開")
         self.assertIsNone(documents.formats["docx"].effort)
+
+    def test_each_feature_reads_its_own_open_formats(self):
+        documents = ClaudeDocuments(sponsor_chat=("pdf",), askai_premium=("docx", "pptx"))
+        self.assertEqual(("pdf",), documents.open_formats("sponsor_chat"))
+        self.assertEqual(("docx", "pptx"), documents.open_formats("askai_premium"))
+        self.assertEqual((), documents.open_formats("research"), "沒有自己那一欄的功能不開")
 
     def test_misspelled_fields_are_warned_and_not_used(self):
         with self.assertLogs("sys_settings.llm_settings", "WARNING") as logs:
@@ -420,6 +434,8 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(all(spec.cap_usd > 0 for spec in documents.formats.values()))
         self.assertIn(documents.model, config.models, "做檔的模型要在 Claude 清單上，不然開不了單")
         self.assertTrue(set(documents.sponsor_chat) <= set(documents.formats))
+        # 填不填 /askai 的格式是上線與否，這裡只看填了的都有上限
+        self.assertTrue(set(documents.askai_premium) <= set(documents.formats))
 
 
 class RequestBodyTests(unittest.TestCase):
@@ -488,15 +504,108 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(4096, cd.affordable_output(floor + 1e-7, 1000, cfg, price), "剛好夠最小輸出")
 
 
+class DocumentOfferTests(unittest.TestCase):
+    """給不給做檔工具：每一道擋下時說得出是哪一道。"""
+
+    def setUp(self):
+        self.allowed = frozenset({cd.DOCUMENT_TOOL_NAME, "search"})
+        self.cfg = doc_config(askai_premium=("pptx", "docx"))
+        self.switch = SimpleNamespace(claude_mode="on", claude_document_mode="on", sponsor_chat_mode="on",
+                                      askai_premium_mode="on")
+
+    def offer(self, feature="askai_premium", **changes) -> cd.DocumentOffer:
+        values = dict(allowed=self.allowed, cfg=self.cfg, switch=self.switch)
+        values.update(changes)
+        return cd.document_offer(feature, values.pop("allowed"), **values)
+
+    def test_everything_open_gives_the_open_formats(self):
+        self.assertEqual(cd.DocumentOffer(("pptx", "docx"), ""), self.offer())
+        self.assertEqual(cd.DocumentOffer(("docx", "pdf", "pptx"), ""), self.offer("sponsor_chat"))
+
+    def test_each_gate_says_which_one_is_closed(self):
+        def switch(**off):
+            return SimpleNamespace(**{**vars(self.switch), **off})
+
+        cases = (
+            ("授權表沒給", dict(allowed=frozenset({"search"}))),
+            ("claude_mode 關著", dict(switch=switch(claude_mode="off"))),
+            ("claude_document_mode 關著", dict(switch=switch(claude_document_mode="off"))),
+            ("askai_premium_mode 關著", dict(switch=switch(askai_premium_mode="off"))),
+            ("設定檔讀不到", dict(cfg=None)),
+            ("沒有開放的格式", dict(cfg=doc_config())),
+        )
+        for closed, changes in cases:
+            with self.subTest(closed=closed):
+                self.assertEqual(cd.DocumentOffer((), closed), self.offer(**changes))
+        self.assertEqual(cd.DocumentOffer((), "授權表沒給"),
+                         self.offer(allowed=frozenset(), switch=switch(claude_mode="off"), cfg=None),
+                         "照順序：先看授權表")
+        self.assertEqual("sponsor_chat_mode 關著", self.offer("sponsor_chat", switch=switch(sponsor_chat_mode="off")).closed)
+        self.assertEqual(cd.DocumentOffer(("pptx", "docx"), ""), self.offer(switch=switch(sponsor_chat_mode="off")),
+                         "只看這個功能自己的開關")
+        self.assertTrue(self.offer("nobody").closed, "沒登記開關的功能不給")
+
+    def test_a_format_without_a_cap_does_not_count(self):
+        caps = {"docx": {"cap_usd": 1.5}, "pdf": {"cap_usd": 1.5}}
+        self.assertEqual(("docx",), self.offer(cfg=doc_config(askai_premium=("pptx", "docx"), formats=caps)).formats)
+        self.assertEqual(cd.DocumentOffer((), "沒有開放的格式"),
+                         self.offer(cfg=doc_config(askai_premium=("pptx",), formats=caps)))
+
+
 class OpeningTests(DocTestBase):
     async def test_each_switch_has_to_be_on(self):
-        for name in ("claude_mode", "claude_document_mode", "sponsor_chat_mode"):
-            with self.subTest(switch=name):
-                setattr(self.switch, name, "off")
-                self.assertEqual("做不了：做檔暫停中", await self.open())
-                setattr(self.switch, name, "on")
+        for feature, own in (("sponsor_chat", "sponsor_chat_mode"), ("askai_premium", "askai_premium_mode")):
+            for name in ("claude_mode", "claude_document_mode", own):
+                with self.subTest(feature=feature, switch=name):
+                    setattr(self.switch, name, "off")
+                    self.assertEqual("做不了：做檔暫停中", await self.open(feature=feature))
+                    setattr(self.switch, name, "on")
         self.assertEqual([], self.document_rows(), "沒開單就不預扣")
         self.assertEqual([], self.upstream.requests)
+
+    async def test_each_feature_reads_only_its_own_switch(self):
+        """/askai 高階的單看 askai_premium_mode、乾爹串的看 sponsor_chat_mode：關掉一個不擋另一個。"""
+        for _ in range(2):
+            self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        self.switch.sponsor_chat_mode = "off"
+        askai = await self.open(feature="askai_premium", lock="askai:5")
+        self.assertIsInstance(askai, cd.DocOrder, askai)
+        self.switch.sponsor_chat_mode, self.switch.askai_premium_mode = "on", "off"
+        sponsor = await self.open(thread=THREAD + 1)
+        self.assertIsInstance(sponsor, cd.DocOrder, sponsor)
+        self.assertEqual("做不了：做檔暫停中", await self.open(feature="askai_premium", thread=THREAD + 2, lock="askai:6"))
+        async with asyncio.timeout(5):
+            await self.orders.cancel_order(askai)
+            await self.orders.cancel_order(sponsor)
+
+    async def test_each_feature_has_its_own_slots(self):
+        """同時在做的張數照功能各算各的：乾爹串的位子滿了，/askai 高階照樣開得成；它自己的滿了才回「做檔的人多」。"""
+        self.cfg = doc_config(slots=1)
+        for _ in range(2):
+            self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        sponsor = await self.open()
+        self.assertIsInstance(sponsor, cd.DocOrder, sponsor)
+        self.assertEqual("做不了：現在做檔的人多，等一下再請她做", await self.open(thread=THREAD + 1), "乾爹串的滿了")
+        askai = await self.open(feature="askai_premium", thread=THREAD + 2, lock="askai:5")
+        self.assertIsInstance(askai, cd.DocOrder, "乾爹串滿了不擋 /askai 高階")
+        self.assertEqual((1, 1), (self.orders.busy("sponsor_chat"), self.orders.busy("askai_premium")))
+        self.assertEqual("做不了：現在做檔的人多，等一下再請她做",
+                         await self.open(feature="askai_premium", thread=THREAD + 2, lock="askai:6"), "/askai 高階的也滿了")
+        async with asyncio.timeout(5):
+            await self.orders.cancel_order(sponsor)
+            await self.orders.cancel_order(askai)
+
+    async def test_the_origin_rides_on_the_order_and_is_not_written(self):
+        """交檔處要的東西（/askai 是那次互動）原樣放在單上，沒給時是 None。
+        表裡不寫它由 StoreTests.test_the_table_never_holds_the_content_or_the_title 守：這裡的假表照固定欄位建列，比不出來。"""
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        origin = SimpleNamespace(guild="伺服器")
+        order = await self.open(feature="askai_premium", lock="askai:5", origin=origin)
+        self.assertIs(origin, order.origin)
+        self.assertIsNone(cd.DocOrder(order_id="doc-x", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
+                                      formats=("docx",)).origin, "沒給（重啟收尾建的單）是 None")
+        async with asyncio.timeout(5):
+            await self.orders.cancel_order(order)
 
     async def test_one_order_per_thread_and_a_limit_on_orders_at_once(self):
         self.cfg = doc_config(slots=1)
@@ -1055,7 +1164,7 @@ class StoreTests(DocTestBase):
         store = cd.DocumentStore(db=db)
         order = cd.DocOrder(order_id="doc-1", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
                             formats=("docx", "pdf"), reply_targets=[11], title="秘密標題", markdown="秘密內容",
-                            status=cd.MAKING,
+                            status=cd.MAKING, lock="askai:5", origin=SimpleNamespace(note="秘密互動"),
                             reservation=cu.Reservation(id=7, charge=self.charge, estimate_usd=3.0, period_start=NOW,
                                                        period_end=NOW))
         store.add(order)
@@ -1067,6 +1176,7 @@ class StoreTests(DocTestBase):
             self.assertNotIn("秘密", str(value))
         columns = set(cd._COLUMNS)
         self.assertFalse(columns & {"title", "content", "markdown"}, "表沒有內容與標題的欄位")
+        self.assertFalse((columns | cd._UPDATABLE) & {"lock", "origin"}, "鍵與交檔處要的東西只在記憶體")
         store.update("doc-1", status=cd.READY, reasons={"pdf": "no_file"}, spent_usd=0.5, finished=True)
         sql, params = db.executed[-1]
         self.assertIn("reasons = %s::jsonb", sql)
@@ -1406,12 +1516,24 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("askai:5", THREAD), (self.opened.await_args.kwargs["lock"],
                                                 self.opened.await_args.kwargs["thread_id"]))
 
+    async def test_the_rounds_origin_goes_to_the_order(self):
+        await self.call(content_markdown="x")
+        self.assertIsNone(self.opened.await_args.kwargs["origin"])
+        self.round.origin = interaction = SimpleNamespace(channel_id=THREAD)
+        await self.call(content_markdown="x")
+        self.assertIs(interaction, self.opened.await_args.kwargs["origin"])
+
+    def test_one_declaration_fits_every_feature(self):
+        """同一份宣告給乾爹串與 /askai 高階的工作：說明裡不講交到串裡。"""
+        self.assertNotIn("串", json.dumps(cd.DOCUMENT_TOOL, ensure_ascii=False))
+        self.assertIn("檔做好會另外貼出來", cd.DOCUMENT_TOOL["function"]["description"])
+
     async def test_an_opened_order_joins_the_round_and_the_answer_is_plain_text(self):
         order = cd.DocOrder(order_id="doc-1", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
                             formats=("docx", "pdf"))
         self.opened.return_value = order
         reply = await self.call(content_markdown="x", formats=["docx", "pdf"])
-        self.assertTrue(reply.startswith("已開始做（Word、PDF）。做好會另外貼在串裡"), reply)
+        self.assertTrue(reply.startswith("已開始做（Word、PDF）。做好會另外貼出來"), reply)
         with self.assertRaises(ValueError):
             json.loads(reply)
         self.assertEqual([order], self.round.orders)
@@ -1751,6 +1873,19 @@ class AlertTests(DocTestBase):
         problems = self.orders.setup_problems(self.cfg)
         self.assertEqual(2, len(problems), problems)
         self.assertIn("not-listed", problems[0])
+
+    def test_setup_problems_without_formats_checks_every_feature(self):
+        """狀態面板重測時沒有單：乾爹串與 /askai 高階開放的格式都要有上限。"""
+        caps = {"docx": {"cap_usd": 1.5}, "pdf": {"cap_usd": 1.5}}
+        self.cfg = doc_config(sponsor_chat=("docx",), askai_premium=("pptx",), formats=caps)
+        problems = self.orders.setup_problems(self.cfg)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("pptx", problems[0], "/askai 高階開放的簡報沒有上限")
+        self.cfg = doc_config(sponsor_chat=("pptx",), askai_premium=("docx",), formats=caps)
+        self.assertIn("pptx", "".join(self.orders.setup_problems(self.cfg)), "乾爹串的也查")
+        self.cfg = doc_config(sponsor_chat=("docx",), askai_premium=(), formats=caps)
+        self.assertEqual([], self.orders.setup_problems(self.cfg))
+        self.assertEqual([], self.orders.setup_problems(self.cfg, ("pdf",)), "給了格式就只查那幾種")
 
 
 class ChatJobUntouchedTests(DocTestBase):

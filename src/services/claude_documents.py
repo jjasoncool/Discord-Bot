@@ -14,13 +14,16 @@
   群主警報的種類（`doc_setup`、`doc_ledger`、`doc_store` 三把）。
 - `FORMATS`、`FORMAT_LABELS`：能做的格式與給人看的叫法；`REASONS`：沒做成的原因代碼 → 給乾爹看的話。
 - `document_settings()`：`llm_runtime_config.json` 的 `claude.documents`（熱讀）。
+- `document_offer(feature, allowed, cfg=, switch=)` → `DocumentOffer`：這個功能給不給做檔工具、開放哪幾種格式，不給時
+  是擋在哪一道（授權表、開關、設定、格式）。
 - `document_body(fmt, markdown, rules=, cfg=, max_tokens=)`：做一種格式第一次送出的請求本文。
 - `first_step_usd`、`affordable_output`、`request_floor_usd`：送出前照剩的錢估第一步、夾輸出上限、開單最少要多少（跟串流
   中的守門同一套算法）；`capped_part`：估計的用量縮到不超過能花的。
 - `DocumentOrders`（`get_document_orders()` 是 bot 共用的那一份）：
-  - `open(feature=, charge=, thread_id=, formats=, title=, markdown=, reply_targets=, keep_usd=, lock=)` → `DocOrder`，
-    沒開成回給模型的一句話。`thread_id` 是交檔的頻道或串，`lock` 是一次一張的鍵（沒給照交檔的串）。
-  - `setup_problems(cfg, formats=)`：設定缺了什麼（開單前與狀態面板的重測用）。
+  - `open(feature=, charge=, thread_id=, formats=, title=, markdown=, reply_targets=, keep_usd=, lock=, origin=)` →
+    `DocOrder`，沒開成回給模型的一句話。`thread_id` 是交檔的頻道或串，`lock` 是一次一張的鍵（沒給照交檔的串），
+    `origin` 原樣放在單上給交檔處（/askai 是那次互動；不寫表）。
+  - `setup_problems(cfg, formats=)`：設定缺了什麼（開單前與狀態面板的重測用；沒給格式查每個功能開放的）。
   - `set_desk(feature, desk)`：登記那個功能交檔的地方（`DocumentDesk`）。
   - `holding(lock)`：佔著這把鍵、還沒交完的那張；`active(thread_id)`：這串的鍵佔著的那張；`busy(feature)`：那個功能
     正在做的張數。
@@ -28,9 +31,10 @@
     `cancel_thread(thread_id)`：串被刪了，停下這串的單；`cancel_round(round)`：那一輪取消了，停下這一輪的單，回停在交檔之前
     的那幾張。
   - `recover()`：啟動時收上次沒做完、沒交的單；`sweep()`：刪結束一小時還留在 Anthropic 的檔，順便 `recover`。
-- `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象；`finish(answer_ids)` 放行交檔；`add(order)` 加進開成的單
-  （結束了就馬上放行，取消了回 False）。
-- `DocumentTools`：給模型叫的那一組工具（`llm.client.tool_calls.ToolRunner`），開單就回；`keep_usd` 交給 `open`。
+- `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象、鍵、`origin`；`finish(answer_ids)` 放行交檔；`add(order)`
+  加進開成的單（結束了就馬上放行，取消了回 False）。
+- `DocumentTools`：給模型叫的那一組工具（`llm.client.tool_calls.ToolRunner`），開單就回；`keep_usd` 與這一輪的鍵、
+  `origin` 交給 `open`。
 - `DocumentDesk`（功能層實作）、`Delivery`、`DocFile`：交檔的介面與內容。
 - `delivery_lines(delivery, too_big_tail=)`：交檔那則的本文（做好了哪些、沒做成與太大的原因）。
 - `document_note(order)`：開單那一輪的回答後面那行小字（哪幾種檔另外貼、大約幾分鐘）。
@@ -42,10 +46,10 @@
 - 開單就整張預扣一筆（`ClaudeLedger.reserve_up_to`：選的格式上限合計，但不超過乾爹與這期總額剩的、再扣掉替這一輪
   接著要送的請求留的 `keep_usd`），做完照實際用量結算一次（每種格式、每次續跑的用量加總）；沒有用量就撤銷。剩的不夠
   `min_start_usd` 或第一次請求要的（`request_floor_usd`）就不開單。花費記在 `Charge(SPONSOR, DOCUMENT_FEATURE,
-  user_id=乾爹, ref=那一串)`，「我的過往對話」照 ref 讀得到。對話那件工作（Hermes 轉送端點的 `RelayJob`）的錢、失敗、
+  user_id=乾爹, ref=那一串或那一題)`，「我的過往對話」照 ref 讀得到。對話那件工作（Hermes 轉送端點的 `RelayJob`）的錢、失敗、
   拒絕一概不碰。結算一定不超過預扣：中斷的請求照偏高的估計記，但最多記到那次能花的。
-- 同一把鍵一次一張（沒給鍵＝一串一張）；同一個功能同時最多 `claude.documents.slots` 張在做（等交檔的不算）。開單前
-  查三個開關：`claude_mode`、`claude_document_mode`、那個功能自己的開關。
+- 同一把鍵一次一張（乾爹串一串、/askai 一人；沒給鍵＝一串一張）；每個功能同時最多 `claude.documents.slots` 張在做
+  （各算各的，等交檔的不算）。開單前查三個開關：`claude_mode`、`claude_document_mode`、那個功能自己的開關。
 - 一種格式一個請求鏈、只帶那種技能；每次送出前照剩的錢夾輸出上限（先扣第一步與替之後幾步留的），夾到比
   `min_output_tokens` 小就不送。串流中照偏高的估計守錢（超過這次能花的就關連線）、守步數、在把圖讀回來的工具呼叫跑之前
   關連線；`pause_turn` 帶同一個容器續跑。交出檔之後模型又開始改、改到一半停下來的，照樣交那份、講可能沒做完。
@@ -56,7 +60,7 @@
   （撤銷預扣、記取消），取消之後不再開單。
 - 表不存內容與標題（`reasons` 只有代碼）；內容與標題只在記憶體，交完就丟。log 只記單號、格式、字數與花費。
 - bot 停機時正在做的單不收尾（出了錯、還在等回答的也是；出了錯、已經交給交檔處的照樣收完）：表上留著 making，重啟後
-  `recover` 照預扣額結算（已經結過的照結過的記）、刪檔、在串裡講一聲。`recover` 只收別的行程留下的單（這個行程開過的
+  `recover` 照預扣額結算（已經結過的照結過的記）、刪檔、在交檔處講一聲。`recover` 只收別的行程留下的單（這個行程開過的
   不收）。回覆對象在放行交檔時就寫進表：檔還在做時重啟，那句照樣回覆在回答底下。
 - 群主警報（種類 `claude_relay`，狀態面板「Claude 轉送與做檔」）：設定、帳、表恢復正常的下一張單自己解除。
 
@@ -83,7 +87,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
+from typing import Any, Callable, Collection, Mapping, Optional, Protocol, Sequence, Union
 
 import aiohttp
 
@@ -138,7 +142,7 @@ DOCUMENT_TOOL: dict[str, Any] = {
     "function": {
         "name": DOCUMENT_TOOL_NAME,
         "description": ("把整理好的完整內容（Markdown）交給 Claude 做成 Word、PDF 或簡報檔。乾爹明講要檔時才用；一份內容叫一次，"
-                        "要幾種格式一次給齊。回「已開始做」就不要再叫，檔做好會另外貼在串裡；回「做不了」就照原因跟乾爹說、"
+                        "要幾種格式一次給齊。回「已開始做」就不要再叫，檔做好會另外貼出來；回「做不了」就照原因跟乾爹說、"
                         "不要再試。"),
         "parameters": {
             "type": "object",
@@ -171,7 +175,8 @@ REASONS = {
     "error": "做檔服務出錯了，晚點再試",
 }
 #: 每個功能自己的開關（`switches.Switches` 的欄位）：關著就不開單
-_FEATURE_SWITCHES = {"sponsor_chat": "sponsor_chat_mode", "research": "sponsor_research_mode"}
+_FEATURE_SWITCHES = {"sponsor_chat": "sponsor_chat_mode", "askai_premium": "askai_premium_mode",
+                     "research": "sponsor_research_mode"}
 #: 狀態：開單中（還沒寫表）→ 做檔中 → 做好了、等交檔 → 交了／沒交成；刪串取消；bot 重啟時做到一半
 OPENING, MAKING, READY = "opening", "making", "ready"
 DELIVERED, UNDELIVERED, CANCELLED, INTERRUPTED = "delivered", "undelivered", "cancelled", "interrupted"
@@ -206,6 +211,44 @@ def _read_rules() -> str:
 def format_labels(formats: Sequence[str]) -> str:
     """給人看的格式名，用「、」接（例：Word、簡報）。"""
     return "、".join(FORMAT_LABELS.get(fmt, fmt) for fmt in formats)
+
+
+def _switches_closed(feature: str, switch: switches.Switches) -> str:
+    """關著的那一把開關的名字（依序看 `claude_mode`、`claude_document_mode`、那個功能自己的），都開著回空字串；沒登記
+    開關的功能算關著。開單與 `document_offer` 共用。"""
+    own = _FEATURE_SWITCHES.get(feature)
+    for name in ("claude_mode", "claude_document_mode", own):
+        if name is None:
+            return f"{feature} 的開關"
+        if getattr(switch, name, "off") != "on":
+            return name
+    return ""
+
+
+@dataclass(frozen=True)
+class DocumentOffer:
+    """這個功能給不給做檔工具：`formats` 是開放的格式（不給時是空的）；`closed` 是擋下的那一道（給群主看的話，
+    空字串＝給）。"""
+
+    formats: tuple[str, ...]
+    closed: str
+
+
+def document_offer(feature: str, allowed: Collection[str], *, cfg: Optional[ClaudeDocuments],
+                   switch: switches.Switches) -> DocumentOffer:
+    """這個功能現在給不給做檔工具、開放哪幾種格式。純函式：授權表給的工具（`allowed`）、設定（讀不到給 None）、開關
+    都由呼叫端讀好交進來。依序看授權表、開關、設定讀不讀得到、開放的格式（要在 `formats` 有上限才算）。"""
+    if DOCUMENT_TOOL_NAME not in allowed:
+        return DocumentOffer((), "授權表沒給")
+    closed = _switches_closed(feature, switch)
+    if closed:
+        return DocumentOffer((), f"{closed} 關著")
+    if cfg is None:
+        return DocumentOffer((), "設定檔讀不到")
+    formats = tuple(dict.fromkeys(fmt for fmt in cfg.open_formats(feature) if fmt in cfg.formats))
+    if not formats:
+        return DocumentOffer((), "沒有開放的格式")
+    return DocumentOffer(formats, "")
 
 
 def skill_ref(fmt: str) -> dict[str, str]:
@@ -656,7 +699,7 @@ class DocOrder:
     """一張做檔單。`title`、`markdown` 只在記憶體（不寫表），交完就丟；重啟後收尾的單兩個都是空的。"""
 
     order_id: str
-    #: 哪個功能開的（`sponsor_chat`；之後 `research`）：交檔照它找 `DocumentDesk`
+    #: 哪個功能開的（`sponsor_chat`、`askai_premium`；之後 `research`）：交檔照它找 `DocumentDesk`
     feature: str
     charge: Charge
     #: 交檔的頻道或串（乾爹串是那一串，/askai 是下指令的頻道）
@@ -667,6 +710,8 @@ class DocOrder:
     #: 一次一張的鍵：同一把鍵還有沒交完的單就不開新的。跟交檔的地方分開：一人一次一張的功能（/askai）換個頻道問
     #: 也是同一把。只在記憶體、不寫表（重啟收尾的單不佔鍵）
     lock: str = ""
+    #: 交檔處要的東西（/askai 放那次互動）：服務不看、不寫表，重啟收尾的單是 None
+    origin: Any = field(default=None, repr=False)
     title: str = field(default="", repr=False)
     markdown: Optional[str] = field(default=None, repr=False)
     status: str = OPENING
@@ -716,7 +761,7 @@ class DocumentDesk(Protocol):
     """功能層實作的交檔的地方（乾爹串是 `llm.sponsor.thread_chat.ThreadDocumentDesk`）。"""
 
     async def upload_limit(self, order: DocOrder) -> Optional[int]:
-        """單檔上限（位元組）；找不到交檔的地方（串不在了）回 None。"""
+        """單檔上限（位元組）；找不到交檔的地方（串或頻道不在了）回 None。"""
         ...
 
     async def deliver(self, order: DocOrder, delivery: Delivery) -> bool:
@@ -1017,9 +1062,10 @@ class DocumentOrders:
     # ── 開單 ──
 
     def setup_problems(self, cfg: ClaudeDocuments, formats: Sequence[str] = ()) -> list[str]:
-        """做檔的設定缺了什麼（給群主看的句子，空的＝齊了）。`formats` 是這張單要的格式，沒給查乾爹串開放的那幾種。
-        狀態面板重測「沒設定好」那一把也用它。"""
-        formats = tuple(formats) or tuple(cfg.sponsor_chat)
+        """做檔的設定缺了什麼（給群主看的句子，空的＝齊了）。`formats` 是這張單要的格式，沒給查每個功能開放的格式合起來
+        （乾爹串、/askai 高階）。狀態面板重測「沒設定好」那一把也用它。"""
+        formats = tuple(formats) or tuple(dict.fromkeys(fmt for feature in _FEATURE_SWITCHES
+                                                        for fmt in cfg.open_formats(feature)))
         missing = []
         if any(fmt not in cfg.formats for fmt in formats):
             missing.append(f"格式 {list(formats)} 沒有上限設定")
@@ -1033,10 +1079,7 @@ class DocumentOrders:
 
     def _refusal(self, feature: str, lock: str, formats: Sequence[str], cfg: ClaudeDocuments) -> Optional[str]:
         """開單前同步就查得完的：開關、這把鍵、位子、設定。"""
-        switch = self._switch()
-        feature_switch = _FEATURE_SWITCHES.get(feature)
-        if (switch.claude_mode != "on" or switch.claude_document_mode != "on" or feature_switch is None
-                or getattr(switch, feature_switch, "off") != "on"):
+        if _switches_closed(feature, self._switch()):
             return _PAUSED
         if self.holding(lock) is not None:
             return _BUSY_THREAD
@@ -1052,10 +1095,11 @@ class DocumentOrders:
 
     async def open(self, *, feature: str, charge: Charge, thread_id: int, formats: Sequence[str], title: str,
                    markdown: str, reply_targets: Sequence[int], keep_usd: float = 0.0,
-                   lock: Optional[str] = None) -> Union[DocOrder, str]:
+                   lock: Optional[str] = None, origin: Any = None) -> Union[DocOrder, str]:
         """開一張單：成了回 `DocOrder`（已經在背景做），沒開成回給模型的一句話。開成之後不再 await：被取消時不會留下
         開了一半的單。`thread_id` 是交檔的頻道或串；`lock` 是一次一張的鍵，沒給照交檔的串鎖（一串一張）。
-        `keep_usd`：預扣時替同一輪接著要送的請求留的錢（開單那一輪的回答也記在同一位乾爹身上）。"""
+        `keep_usd`：預扣時替同一輪接著要送的請求留的錢（開單那一輪的回答也記在同一位乾爹身上）。`origin`：原樣放在單上
+        給交檔處用（/askai 是那次互動），不寫表。"""
         cfg = self.settings()
         formats = tuple(dict.fromkeys(formats))
         if not formats:
@@ -1065,8 +1109,8 @@ class DocumentOrders:
         if refusal is not None:
             return refusal
         order = DocOrder(order_id=f"doc-{uuid.uuid4()}", feature=feature, charge=charge, thread_id=thread_id,
-                         formats=formats, reply_targets=[int(t) for t in reply_targets], lock=lock, title=title or "",
-                         markdown=markdown, rules=self._rules(), config=cfg)
+                         formats=formats, reply_targets=[int(t) for t in reply_targets], lock=lock, origin=origin,
+                         title=title or "", markdown=markdown, rules=self._rules(), config=cfg)
         # 先佔這把鍵與位子：預扣要等資料庫，同一把鍵同時叫兩次時第二張在這裡就被擋下
         self._orders[order.order_id] = order
         self._mine.add(order.order_id)
@@ -1197,7 +1241,7 @@ class DocumentOrders:
                     status = await self._produce(session, files, order, cfg)
                 except asyncio.CancelledError:
                     if not order.cancelled_by_owner:
-                        raise   # 停機：不收尾，表上留著 making，重啟後照預扣額結算、在串裡講一聲
+                        raise   # 停機：不收尾，表上留著 making，重啟後照預扣額結算、在交檔的地方講一聲
                     await self._close_out(files, order, CANCELLED)
                     logger.info("Claude 做檔 %s：取消了（串被刪了或那一輪取消了），花了 $%.4f", order.order_id,
                                 order.spent_usd)
@@ -1761,6 +1805,8 @@ class DocumentRound:
     answer_ids: list[int] = field(default_factory=list)
     #: 這一輪開單用的一次一張的鍵（交給 `DocumentOrders.open`）；None＝照交檔的串
     lock: Optional[str] = None
+    #: 交給每張單的 `origin`（交檔處要的東西，/askai 是那次互動）
+    origin: Any = field(default=None, repr=False)
 
     def finish(self, answer_ids: Sequence[int] = ()) -> None:
         """這一輪結束了（回答貼完、沒回成、改由本地接手、出錯都要叫）：每張單把回答那幾則接在回覆對象最後、放行交檔。
@@ -1863,7 +1909,7 @@ class DocumentTools:
         result = await self.orders.open(feature=self.feature, charge=self.charge, thread_id=self.round.thread_id,
                                         formats=formats, title=title, markdown=content,
                                         reply_targets=self.round.reply_targets, keep_usd=self.keep_usd,
-                                        lock=self.round.lock)
+                                        lock=self.round.lock, origin=self.round.origin)
         if isinstance(result, str):
             logger.info("Claude 做檔沒開單（%s，%d 字）：%s", ",".join(formats), len(content), result)
             return result
@@ -1874,5 +1920,5 @@ class DocumentTools:
             spawn(self.orders.cancel_order(result), name="Claude 做檔撤單")
             logger.info("Claude 做檔 %s：開成時那一輪已經取消了，撤單", result.order_id)
             return _CANCELLED
-        return (f"已開始做（{format_labels(formats)}）。做好會另外貼在串裡，不用再叫一次；回答只講一兩句，說檔案做好會另外附上，"
+        return (f"已開始做（{format_labels(formats)}）。做好會另外貼出來，不用再叫一次；回答只講一兩句，說檔案做好會另外附上，"
                 f"不要把內容再貼一次。")

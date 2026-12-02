@@ -361,8 +361,10 @@ class ClaudeDocuments(BaseModel):
     - `model`：做檔固定用這一顆，不管對話選哪顆（要在 `claude.models` 上，不在就不開單、通知群主）。
     - `api_version`、`tool_version`、`betas`：請求的 `anthropic-version`、程式執行工具的版本、`anthropic-beta`（空的不帶）。
     - `cache`：請求頂層開自動快取（續跑時整段重送）。
-    - `slots`：乾爹串同時最多幾張單在做（等交檔的不算）。
+    - `slots`：每個功能同時最多幾張在做（乾爹串、/askai 高階各算各的；等交檔的不算）。
     - `sponsor_chat`：乾爹串開放的格式（還要在 `formats` 裡有上限才算）；空的＝乾爹串不開做檔。
+    - `askai_premium`：/askai 高階開放的格式（同上）；空的＝/askai 不開做檔（預設空的：/askai 做檔要在設定檔填上格式
+      才開放）。
     - `formats`：每種格式的上限（`ClaudeDocumentFormat`）。
     - `min_start_usd`：乾爹或這期總額剩不到這麼多就不開單（第一次請求本身要的更多時照那個數，見下面兩項）。
     - `min_output_tokens`：錢只夠更小的輸出上限時不送：寫不完一份，送了也是白花。
@@ -386,6 +388,7 @@ class ClaudeDocuments(BaseModel):
     cache: bool = True
     slots: int = Field(2, ge=1)
     sponsor_chat: tuple[DocumentFormat, ...] = ("docx", "pdf", "pptx")
+    askai_premium: tuple[DocumentFormat, ...] = ()
     formats: dict[DocumentFormat, ClaudeDocumentFormat] = Field(default_factory=_default_document_formats)
     min_start_usd: float = Field(0.2, gt=0)
     min_output_tokens: int = Field(4096, ge=1024)
@@ -401,6 +404,14 @@ class ClaudeDocuments(BaseModel):
     @classmethod
     def _note_unknown_fields(cls, data: Any) -> Any:
         return _warn_unknown_fields(cls, data, "claude.documents")
+
+    def open_formats(self, feature: str) -> tuple[str, ...]:
+        """那個功能開放的格式（乾爹串、/askai 高階各看自己那一欄；其他功能沒有，回空的）。還要在 `formats` 有上限才算數。"""
+        if feature == "sponsor_chat":
+            return tuple(self.sponsor_chat)
+        if feature == "askai_premium":
+            return tuple(self.askai_premium)
+        return ()
 
 
 class ClaudeConfig(BaseModel):
