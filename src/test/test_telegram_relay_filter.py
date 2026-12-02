@@ -9,7 +9,9 @@
 - 沒看到完整內容不判、照常送：相簿等待逾時只到齊一部分、單則的圖等太久還沒到（只看一部分會錯關情報）；
   文字點名別款遊戲例外，那不用看圖：進隔離區、晚到的圖也跟進去；只記錄模式照常送主頻道
 - 單則有圖標示、圖還沒下載到：先不送、不判、不記成處理過，等爬蟲補到圖的通知；有文字的滿 30 分鐘先送文字，
-  沒文字的等到補圖時限
+  沒文字的等到補圖時限。先送了文字的，圖補到後以「（補圖）」只送圖、跟著文字的去向（隔離的進 thread、
+  放回過的進主頻道），不判、不重貼文字、送出時間不動；重複通知或重啟後都不再補。爬蟲補到圖只通知一次：
+  bot 停機或 LISTEN 重連時錯過了，啟動與每小時的補償輪詢照欠圖的紀錄撿回來補
 - 隔離 thread 開在主頻道底下、7 天才封存，之後一直用同一個（重啟也是）；封存的先解封；開不了就這次不送、
   不寫紀錄（之後重試），主頻道也不送
 - 一次性搬移腳本（只走 HTTP、沒有 thread 快取）也找得到開著的那個；腳本與 bot 各自記 thread 時不互相蓋掉
@@ -43,7 +45,7 @@ if SRC_DIR not in sys.path:
 
 from services.relay.telegram_filter import OTHER_GAME_LABEL, Verdict
 from services.relay.telegram_quarantine import QuarantineThreads
-from test.telegram_relay_fakes import CHANNEL, FakeBot, FakeFilter, make_worker, media_of
+from test.telegram_relay_fakes import CHANNEL, FakeBot, FakeFilter, make_worker, media_of, run_queued
 
 
 def ago(**kwargs) -> datetime:
@@ -161,6 +163,102 @@ class WaitForMediaTests(FilterTestBase):
         await self.worker._process_one(10)
         self.assertEqual(self.publisher.sent, [])
         self.assertTrue(self.worker._seen_processed(10), "超過補圖時限才當空訊息略過")
+
+    async def test_image_landing_after_the_text_went_out_is_sent_as_followup(self):
+        self.repo.add_row(9, 200, grouped_id=None, text="4.0 卡池", date=ago(minutes=31))
+        await self.worker._process_one(9)
+        [text] = self.publisher.to(CHANNEL)
+        self.assertEqual(text["media"], [])
+        self.assertFalse(self.worker._seen_processed(9), "不能記成處理過，爬蟲補到圖的通知才進得來")
+        sent_at = self.repo.delivered[(9, CHANNEL)]
+
+        self.repo.add_media(9)          # 爬蟲補到圖、通知
+        await self.worker._process_one(9)
+        [_, late] = self.publisher.to(CHANNEL)
+        self.assertEqual(late["media"], media_of(9), "補到的圖要送出去")
+        self.assertEqual(late["text"], "", "文字已經送過，不再貼一次")
+        self.assertEqual(late["title_suffix"], "（補圖）")
+        self.assertEqual(self.filter.calls, [], "補圖跟著文字的去向，不判")
+        self.assertEqual(self.repo.delivered[(9, CHANNEL)], sent_at, "送出時間不動：搬移照它找原貼文")
+
+        await self.worker._process_one(9)       # 同一個行程又收到通知
+        self.assertEqual(len(self.publisher.to(CHANNEL)), 2, "補過的圖不再補")
+        self.restart()
+        await self.worker._process_one(9)       # 重啟後又排進來
+        self.assertEqual(self.publisher.sent, [], "重啟後也不再補")
+
+    async def test_image_landing_while_the_bot_was_down_is_sent_after_restart(self):
+        self.repo.add_row(9, 200, grouped_id=None, text="4.0 卡池", date=ago(minutes=31))
+        await self.worker._process_one(9)
+        self.repo.add_media(9)          # bot 停機時爬蟲補到圖：那次通知沒人收，游標也早就推過這則
+        self.restart()
+        with mock.patch("services.relay.telegram_relay_service.supervise"):
+            await self.worker.start()
+        await run_queued(self.worker)
+        [late] = self.publisher.to(CHANNEL)
+        self.assertEqual((late["media"], late["text"], late["title_suffix"]), (media_of(9), "", "（補圖）"))
+
+        self.restart()
+        with mock.patch("services.relay.telegram_relay_service.supervise"):
+            await self.worker.start()
+        await run_queued(self.worker)
+        self.assertEqual(self.publisher.sent, [], "補過的下次啟動不再補")
+
+    async def test_image_whose_notification_was_missed_is_picked_up_by_the_hourly_poll(self):
+        """LISTEN 重連的空檔錯過補圖通知：每小時的補償輪詢撿回來補。"""
+        self.repo.add_row(9, 200, grouped_id=None, text="4.0 卡池", date=ago(minutes=31))
+        await self.worker._process_one(9)
+        self.repo.add_media(9)
+        await self.worker._poll_once()
+        await run_queued(self.worker)
+        [_, late] = self.publisher.to(CHANNEL)
+        self.assertEqual((late["media"], late["text"]), (media_of(9), ""))
+
+    async def test_late_image_of_text_naming_another_game_follows_into_the_thread(self):
+        self.filter.other_games["NTE"] = "異環"
+        self.repo.add_row(9, 200, grouped_id=None, text="NTE 1.5 新角色", date=ago(minutes=31))
+        await self.worker._process_one(9)
+        thread = self.thread()
+        self.assertEqual(len(self.publisher.to(thread.id)), 1)
+
+        self.repo.add_media(9)
+        await self.worker._process_one(9)
+        [_, late] = self.publisher.to(thread.id)
+        self.assertEqual((late["media"], late["text"], late.header), (media_of(9), "", ""))
+        self.assertEqual(self.publisher.to(CHANNEL), [], "隔離的文字，補圖也不能進主頻道")
+        self.assertEqual(self.repo.channels_of(9), {thread.id})
+
+    async def test_late_image_after_restore_goes_to_main_only(self):
+        self.filter.other_games["NTE"] = "異環"
+        self.repo.add_row(9, 200, grouped_id=None, text="NTE 聯動", date=ago(minutes=31))
+        await self.worker._process_one(9)
+        thread = self.thread()
+        ok, note = await self.worker.restore(9, "小明")
+        self.assertTrue(ok, note)
+        [restored] = self.publisher.to(CHANNEL)
+        self.assertEqual(restored["media"], [], "放回時圖還沒到")
+
+        self.repo.add_media(9)
+        await self.worker._process_one(9)
+        [_, late] = self.publisher.to(CHANNEL)
+        self.assertEqual((late["media"], late["text"]), (media_of(9), ""), "放回過的，圖跟著補進主頻道")
+        self.assertEqual(len(self.publisher.to(thread.id)), 1, "隔離區那份不另外補")
+
+    async def test_image_landing_before_restore_is_not_sent_again(self):
+        """圖到了、補圖還在排隊時被放回：主頻道那則已經帶圖，輪到補圖時哪邊都不再補。"""
+        self.filter.other_games["NTE"] = "異環"
+        self.repo.add_row(9, 200, grouped_id=None, text="NTE 聯動", date=ago(minutes=31))
+        await self.worker._process_one(9)
+        thread = self.thread()
+        self.repo.add_media(9)
+        ok, note = await self.worker.restore(9, "小明")
+        self.assertTrue(ok, note)
+        [restored] = self.publisher.to(CHANNEL)
+        self.assertEqual(restored["media"], media_of(9))
+
+        await self.worker._process_one(9)
+        self.assertEqual(len(self.publisher.to(CHANNEL)), 1)
+        self.assertEqual(len(self.publisher.to(thread.id)), 1)
 
 
 class StripMediaTests(FilterTestBase):

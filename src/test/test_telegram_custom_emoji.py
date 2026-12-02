@@ -86,8 +86,8 @@ class ApplyMessageEntitiesCustomEmojiTests(unittest.TestCase):
 
 
 class RelayTablesTests(unittest.IsolatedAsyncioTestCase):
-    """轉發的建表：補判欄位已經在就不送 ALTER（它要整張表的排他鎖，每日備份匯出時會卡住後面的讀寫）；
-    真的要補時等鎖最多 5 秒。"""
+    """轉發的建表：補判、欠圖欄位已經在就不送 ALTER（它要整張表的排他鎖，每日備份匯出時會卡住後面的讀寫）；
+    真的要補時每一欄都等鎖最多 5 秒。"""
 
     class _Conn:
         def __init__(self, has_column):
@@ -96,7 +96,7 @@ class RelayTablesTests(unittest.IsolatedAsyncioTestCase):
         async def execute(self, sql):
             self.sql.append(" ".join(sql.split()))
 
-        async def fetchval(self, sql):
+        async def fetchval(self, sql, *args):
             self.sql.append(" ".join(sql.split()))
             return 1 if self.has_column else None
 
@@ -142,9 +142,13 @@ class RelayTablesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_missing_column_is_added_with_a_lock_limit(self):
         sql = await self._tables(False)
-        alter = next(i for i, s in enumerate(sql) if s.startswith("ALTER TABLE telegram_relay_delivery_state"))
-        self.assertEqual(sql[alter - 2:alter + 2][:2], ["BEGIN", "SET LOCAL lock_timeout = '5s'"])
-        self.assertEqual(sql[alter + 1], "COMMIT")
+        alters = [i for i, s in enumerate(sql) if s.startswith("ALTER TABLE telegram_relay_delivery_state")]
+        self.assertEqual(len(alters), 2)
+        self.assertTrue(any("needs_recheck" in sql[i] for i in alters))
+        self.assertTrue(any("awaiting_media" in sql[i] for i in alters))
+        for alter in alters:
+            self.assertEqual(sql[alter - 2:alter], ["BEGIN", "SET LOCAL lock_timeout = '5s'"])
+            self.assertEqual(sql[alter + 1], "COMMIT")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,9 @@
   找原貼文只掃送出的前後，影片壓縮很久才寫紀錄也找得到本文
 - 手動搬相簿不用等補圖時效：搬的途中與之後晚到的圖都跟進 thread、不會留在主頻道；正在處理中的相簿請他稍後再試；
   只有腳本（另一個行程，擋不住補圖）要等，並講幾點之後可以搬
+- 單則先送文字、圖幾小時後才以補圖貼出：點哪一則都兩則一起搬；搬之後才到的圖補進 thread，
+  搬之前就到的（thread 那份已經帶圖）不再補。搬移途中補到的圖等搬完才送、跟進 thread；補圖讀完紀錄後
+  剛好被搬走的照搬完的紀錄走；補圖送出途中按搬移請他稍後再試。主頻道都不會留下圖
 
 執行：
     cd src && python -m unittest test.test_telegram_quarantine_move -v
@@ -42,7 +45,7 @@ import discord
 
 from services.relay.telegram_filter import Verdict
 from services.relay.telegram_relay_service import relay_post_pks
-from test.telegram_relay_fakes import CHANNEL, FakeBot, FakeFilter, FakeMessage, make_worker, media_of
+from test.telegram_relay_fakes import CHANNEL, FakeBot, FakeFilter, FakeMessage, make_worker, media_of, run_queued
 
 SPAM = Verdict(True, label="灌水", reason="每日打卡")
 TZ8 = timezone(timedelta(hours=8))
@@ -69,6 +72,12 @@ class MoveTestBase(unittest.IsolatedAsyncioTestCase):
 
     async def post_single(self, pk, text="今日首水"):
         self.repo.add_row(pk, 200 + pk, grouped_id=None, text=text, has_media=False)
+        await self.worker._process_one(pk)
+
+    async def post_text_first(self, pk, text="4.0 卡池"):
+        """有圖標示、圖等滿 30 分鐘還沒下載到：主頻道先只有文字。"""
+        self.repo.add_row(pk, 200 + pk, grouped_id=None, text=text,
+                          date=datetime.now(timezone.utc) - timedelta(minutes=31))
         await self.worker._process_one(pk)
 
     async def post_album(self, pks, gid=77, text="說明"):
@@ -273,6 +282,90 @@ class ManualMoveTests(MoveTestBase):
                          [{"after": sent - timedelta(hours=1), "before": sent + timedelta(hours=1)}])
         self.assertEqual(relay_post_pks(self.main_messages()[0]), {10}, "別的貼文不動")
 
+    async def test_late_image_of_a_single_moves_with_it(self):
+        """文字先送、圖幾小時後才以補圖貼出：點補圖那則也算整則，兩則一起搬，thread 那份文字和圖在一起。"""
+        await self.post_text_first(9)
+        self.age_posts(9, hours=5)
+        self.repo.add_media(9)
+        await self.worker._process_one(9)
+        posts = [m for m in self.main_messages() if 9 in relay_post_pks(m)]
+        self.assertEqual(len(posts), 2, "文字＋補圖")
+
+        item, note = await self.worker.preview_manual_move(posts[-1])
+        self.assertEqual(item.pk, 9)
+        self.assertIn("會刪主頻道 2 則", note)
+        ok, note = await self.worker.move_manually(9, "小明")
+        self.assertTrue(ok, note)
+        self.assertTrue(all(m.deleted for m in posts), "補圖那則不能留在主頻道")
+        [copy] = self.publisher.to(self.thread().id)
+        self.assertEqual((copy["text"], copy["media"]), ("4.0 卡池", media_of(9)))
+
+    async def test_image_landing_during_a_single_move_follows_into_the_thread(self):
+        await self.post_text_first(9)
+        self.publisher.delay = 0.05
+        tasks = []
+
+        def image_lands():
+            # 搬移正在貼 thread 那份（只有文字）、主頻道原貼文還沒刪時，爬蟲補到圖
+            if self.bot.main.all_threads and 9 not in self.repo.media:
+                self.repo.add_media(9)
+                tasks.append(asyncio.get_running_loop().create_task(self.worker._process_one(9)))
+        self.publisher.on_publish = image_lands
+
+        ok, note = await self.worker.move_manually(9, "小明")
+        self.assertTrue(ok, note)
+        await asyncio.gather(*tasks)
+        await run_queued(self.worker)
+        self.assertEqual(self.main_messages(), [], "搬移途中補到的圖不能留在主頻道")
+        [copy, late] = self.publisher.to(self.thread().id)
+        self.assertEqual(copy["media"], [])
+        self.assertEqual((late["media"], late["text"], late["title_suffix"]), (media_of(9), "", "（補圖）"))
+        self.assertEqual(self.repo.awaiting_media, set())
+
+    async def test_single_moved_right_after_its_late_image_was_looked_up_keeps_nothing_in_main(self):
+        """補圖讀完發送紀錄、還沒送出時，管理員把這則搬走（圖已經到了，thread 那份帶圖）：照搬完的紀錄，不再補。"""
+        await self.post_text_first(9)
+        self.repo.add_media(9)
+        real = self.repo.awaiting_media_channels
+        moved = []
+
+        async def admin_moves_meanwhile(pk):
+            owed = await real(pk)
+            if not moved:
+                moved.append(await self.worker.move_manually(9, "小明"))
+            return owed
+        with mock.patch.object(self.repo, "awaiting_media_channels", admin_moves_meanwhile):
+            await self.worker._process_one(9)
+        await run_queued(self.worker)
+        self.assertTrue(moved[0][0], moved[0][1])
+        self.assertEqual(self.main_messages(), [], "不能把圖補進原貼文已經刪掉的主頻道")
+        [copy] = self.publisher.to(self.thread().id)
+        self.assertEqual(copy["media"], media_of(9))
+
+    async def test_single_whose_late_image_is_being_sent_is_left_alone(self):
+        """補圖送出途中按搬移：請他稍後再試；補完再搬，文字和補圖兩則一起搬。"""
+        await self.post_text_first(9)
+        self.repo.add_media(9)
+        attempts = []
+
+        def admin_moves():
+            if not attempts:
+                attempts.append(asyncio.get_running_loop().create_task(self.worker.move_manually(9, "小明")))
+        self.publisher.on_publish = admin_moves
+        self.publisher.delay = 0.05
+        await self.worker._process_one(9)
+        ok, note = await attempts[0]
+        self.assertFalse(ok)
+        self.assertIn("處理中", note)
+        self.assertEqual(self.repo.channels_of(9), {CHANNEL})
+
+        self.publisher.on_publish = None
+        ok, note = await self.worker.move_manually(9, "小明")
+        self.assertTrue(ok, note)
+        self.assertEqual(self.main_messages(), [])
+        [copy] = self.publisher.to(self.thread().id)
+        self.assertEqual(copy["media"], media_of(9))
+
     async def test_finds_the_body_when_the_record_was_written_much_later(self):
         """影片壓縮很久：本文先貼出去，發送紀錄整組送完才寫。"""
         await self.post_single(9)
@@ -325,6 +418,32 @@ class MoveTests(MoveTestBase):
         self.assertEqual(self.repo.channels_of(9), {CHANNEL})
         [plan] = self.publisher.to(thread.id)
         self.assertEqual(plan["media"], media_of(1, 2, 3, 4), "整本連同補圖合成一則")
+
+    async def test_image_landing_after_a_single_was_moved_follows_into_the_thread(self):
+        await self.post_text_first(9)
+        ok, note = await self.move(9)
+        self.assertTrue(ok, note)
+        thread = self.thread()
+
+        self.repo.add_media(9)
+        await self.worker._process_one(9)
+        [_, late] = self.publisher.to(thread.id)
+        self.assertEqual((late["media"], late["text"], late["title_suffix"]), (media_of(9), "", "（補圖）"))
+        self.assertEqual(len(self.publisher.to(CHANNEL)), 1, "主頻道只有原本那則（已刪）")
+
+    async def test_image_already_in_the_moved_copy_is_not_sent_again(self):
+        """圖到了、補圖還在排隊時被搬走：thread 那份已經帶圖，輪到補圖時不再補一次。"""
+        await self.post_text_first(9)
+        self.repo.add_media(9)
+        ok, note = await self.move(9)
+        self.assertTrue(ok, note)
+        thread = self.thread()
+        [copy] = self.publisher.to(thread.id)
+        self.assertEqual(copy["media"], media_of(9))
+
+        await self.worker._process_one(9)
+        self.assertEqual(len(self.publisher.to(thread.id)), 1)
+        self.assertEqual(len(self.publisher.to(CHANNEL)), 1)
 
     async def test_restore_after_move(self):
         await self.post_single(9)

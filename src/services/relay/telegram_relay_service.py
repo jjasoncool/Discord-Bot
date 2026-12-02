@@ -209,20 +209,23 @@ class TelegramMessageRepository:
                 );
                 """
             )
-            # 要補判：開著過濾、模型沒判到就送進主頻道的（欄名要讓人看得懂）。預設 FALSE，加欄不改既有資料。
-            # 欄位在就不送 ALTER：`ADD COLUMN IF NOT EXISTS` 照樣要整張表的排他鎖，每日備份匯出時會排在它後面、
-            # 後面的讀寫也一起卡住；真的要補時最多等 5 秒的鎖
-            has_column = await conn.fetchval(
-                "SELECT 1 FROM information_schema.columns"
-                " WHERE table_name = 'telegram_relay_delivery_state' AND column_name = 'needs_recheck'"
-            )
-            if not has_column:
-                async with conn.transaction():
-                    await conn.execute("SET LOCAL lock_timeout = '5s'")
-                    await conn.execute(
-                        "ALTER TABLE telegram_relay_delivery_state "
-                        "ADD COLUMN IF NOT EXISTS needs_recheck BOOLEAN NOT NULL DEFAULT FALSE;"
-                    )
+            # needs_recheck＝要補判：開著過濾、模型沒判到就送進主頻道的（欄名要讓人看得懂）。
+            # awaiting_media＝欠圖：有圖標示、圖還沒下載到就先送了文字的單則，圖補到後以「（補圖）」補上再清掉。
+            # 預設 FALSE，加欄不改既有資料。欄位在就不送 ALTER：`ADD COLUMN IF NOT EXISTS` 照樣要整張表的排他鎖，
+            # 每日備份匯出時會排在它後面、後面的讀寫也一起卡住；真的要補時最多等 5 秒的鎖
+            for column in ("needs_recheck", "awaiting_media"):
+                has_column = await conn.fetchval(
+                    "SELECT 1 FROM information_schema.columns"
+                    " WHERE table_name = 'telegram_relay_delivery_state' AND column_name = $1",
+                    column,
+                )
+                if not has_column:
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL lock_timeout = '5s'")
+                        await conn.execute(
+                            "ALTER TABLE telegram_relay_delivery_state "
+                            f"ADD COLUMN IF NOT EXISTS {column} BOOLEAN NOT NULL DEFAULT FALSE;"
+                        )
             await conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS telegram_relay_runtime_state (
@@ -431,21 +434,50 @@ class TelegramMessageRepository:
             return int(first_pk) if first_pk is not None else int(row["id"])
 
     async def mark_message_published(self, message_pk: int, discord_channel_id: int, *,
-                                     needs_recheck: bool = False) -> None:
-        """記成送到這個頻道；`needs_recheck`＝模型沒判到就送出，之後要補判（跟發送紀錄同一句寫，不會送了卻沒記）。"""
+                                     needs_recheck: bool = False, awaiting_media: bool = False) -> None:
+        """記成送到這個頻道；`needs_recheck`＝模型沒判到就送出，之後要補判；`awaiting_media`＝圖還沒下載到、
+        只送了文字，圖到了要補（跟發送紀錄同一句寫，不會送了卻沒記）。"""
         if self.pool is None:
             raise RuntimeError("TelegramMessageRepository 尚未 connect")
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO telegram_relay_delivery_state (message_pk, discord_channel_id, delivered_at, needs_recheck)
-                VALUES ($1, $2, NOW(), $3)
+                INSERT INTO telegram_relay_delivery_state
+                    (message_pk, discord_channel_id, delivered_at, needs_recheck, awaiting_media)
+                VALUES ($1, $2, NOW(), $3, $4)
                 ON CONFLICT (message_pk, discord_channel_id)
-                DO UPDATE SET delivered_at = NOW(), needs_recheck = EXCLUDED.needs_recheck;
+                DO UPDATE SET delivered_at = NOW(), needs_recheck = EXCLUDED.needs_recheck,
+                              awaiting_media = EXCLUDED.awaiting_media;
                 """,
                 int(message_pk),
                 int(discord_channel_id),
                 bool(needs_recheck),
+                bool(awaiting_media),
+            )
+
+    async def awaiting_media_channels(self, message_pk: int) -> set[int]:
+        """這則只送了文字、圖還欠著的發送紀錄在哪些頻道（主頻道或隔離 thread）。"""
+        if self.pool is None:
+            raise RuntimeError("TelegramMessageRepository 尚未 connect")
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT discord_channel_id FROM telegram_relay_delivery_state WHERE message_pk = $1 AND awaiting_media;",
+                int(message_pk),
+            )
+        return {int(row["discord_channel_id"]) for row in rows}
+
+    async def clear_awaiting_media(self, message_pk: int, channel_ids: list[int]) -> None:
+        """補圖送出了：清掉這幾列欠圖的標記。送出時間不動（搬移、補判照它找原貼文）。"""
+        if self.pool is None:
+            raise RuntimeError("TelegramMessageRepository 尚未 connect")
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE telegram_relay_delivery_state SET awaiting_media = FALSE
+                WHERE message_pk = $1 AND discord_channel_id = ANY($2::bigint[]) AND awaiting_media;
+                """,
+                int(message_pk),
+                [int(ch) for ch in channel_ids],
             )
 
     async def mark_not_tracked(self, message_pk: int) -> None:
@@ -491,9 +523,11 @@ class TelegramMessageRepository:
             )
 
     @contextlib.asynccontextmanager
-    async def moving_deliveries(self, message_pks: list[int], from_channel_id: int, to_channel_id: int):
+    async def moving_deliveries(self, message_pks: list[int], from_channel_id: int, to_channel_id: int, *,
+                                media_sent: bool = False):
         """把這批 pk 的發送紀錄從 from 頻道改記成 to 頻道：只改頻道欄位（並清掉要補判的標記），`delivered_at` 不動（相簿補圖看第一次
-        送出多久了，改成現在會讓舊相簿重新收補圖）。區塊內出錯就整批不改——搬移時區塊內刪主頻道原貼文，
+        送出多久了，改成現在會讓舊相簿重新收補圖）。欠圖的標記跟著搬，圖之後補進 to 頻道；`media_sent`＝搬過去那份
+        已經帶了圖，標記清掉、不再補。區塊內出錯就整批不改——搬移時區塊內刪主頻道原貼文，
         刪不掉就不能改紀錄。產出被改的（列 id, pk），寫進 log 供整批復原。"""
         if self.pool is None:
             raise RuntimeError("TelegramMessageRepository 尚未 connect")
@@ -502,13 +536,14 @@ class TelegramMessageRepository:
                 rows = await conn.fetch(
                     """
                     UPDATE telegram_relay_delivery_state
-                    SET discord_channel_id = $3, needs_recheck = FALSE
+                    SET discord_channel_id = $3, needs_recheck = FALSE, awaiting_media = awaiting_media AND NOT $4
                     WHERE message_pk = ANY($1::bigint[]) AND discord_channel_id = $2
                     RETURNING id, message_pk;
                     """,
                     [int(pk) for pk in message_pks],
                     int(from_channel_id),
                     int(to_channel_id),
+                    bool(media_sent),
                 )
                 yield [(int(r["id"]), int(r["message_pk"])) for r in rows]
 
@@ -565,6 +600,28 @@ class TelegramMessageRepository:
                 int(limit),
             )
         return [int(row["id"]) for row in rows]
+
+    async def list_late_media_pks(self, within: timedelta) -> list[int]:
+        """先送了文字、圖之後已經下載到、補圖還沒送出的單則（欠圖那列在 `within` 內送出的）。
+
+        爬蟲補到圖只通知一次，錯過那次（bot 停機、LISTEN 重連）就要靠這裡撿；
+        上面的「沒有任何發送紀錄」撈不到它們：文字已經記過了。
+        """
+        if self.pool is None:
+            raise RuntimeError("TelegramMessageRepository 尚未 connect")
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT d.message_pk
+                FROM telegram_relay_delivery_state d
+                WHERE d.awaiting_media
+                  AND d.delivered_at > NOW() - $1::interval
+                  AND EXISTS (SELECT 1 FROM telegram_message_media mm WHERE mm.message_id = d.message_pk)
+                ORDER BY d.message_pk;
+                """,
+                within,
+            )
+        return [int(row["message_pk"]) for row in rows]
 
     async def get_message_by_pk(self, message_pk: int) -> Optional[TelegramMessageRecord]:
         if self.pool is None:
@@ -1533,8 +1590,9 @@ class MessageRelayWorker:
 
         # 正在收集的 media group（key=(chat_id, grouped_id)）。收集期間到的組員只登記到
         # _dirty_groups 就返回，由收集者發完後回頭複查，不各自佔處理槽空等。
-        self._active_groups: set[tuple[int, int]] = set()
-        self._dirty_groups: set[tuple[int, int]] = set()
+        # 搬移、放回、補圖途中的單則也擋在這裡（key=("pk", pk)，見 `_hold_key`）。
+        self._active_groups: set[tuple] = set()
+        self._dirty_groups: set[tuple] = set()
 
     @property
     def running(self) -> bool:
@@ -1611,6 +1669,7 @@ class MessageRelayWorker:
                     reconcile_count,
                 )
                 bootstrap_count += reconcile_count
+        bootstrap_count += await self._enqueue_late_media()
 
         self._running = True
 
@@ -1731,20 +1790,38 @@ class MessageRelayWorker:
         while self._running:
             try:
                 await asyncio.sleep(self.poll_interval_sec)
-                new_pks = await self.repository.list_new_message_pks(after_pk=self._last_polled_pk, limit=500)
-                if not new_pks:
-                    continue
-
-                for message_pk in new_pks:
-                    await self._enqueue_message_pk(message_pk)
-                self._last_polled_pk = max(self._last_polled_pk, max(new_pks))
-                logger.info("Telegram relay 補償輪詢捕捉 %s 筆新訊息", len(new_pks))
-
+                await self._poll_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.error("Telegram relay 補償輪詢失敗: %s", exc, exc_info=True)
                 await asyncio.sleep(5)
+
+    async def _poll_once(self) -> None:
+        """補償輪詢一次：LISTEN 漏掉的新訊息，與錯過補圖通知的單則。"""
+        await self._enqueue_late_media()
+        new_pks = await self.repository.list_new_message_pks(after_pk=self._last_polled_pk, limit=500)
+        if not new_pks:
+            return
+        for message_pk in new_pks:
+            await self._enqueue_message_pk(message_pk)
+        self._last_polled_pk = max(self._last_polled_pk, max(new_pks))
+        logger.info("Telegram relay 補償輪詢捕捉 %s 筆新訊息", len(new_pks))
+
+    async def _enqueue_late_media(self) -> int:
+        """先送了文字、圖之後才補到、補圖還沒送的單則排進佇列，由 `_process_one` 照欠圖的紀錄補上。
+
+        爬蟲補到圖只通知一次，bot 停機或 LISTEN 重連時錯過就沒人送；游標早就推過它，新訊息的輪詢撿不到。
+        只撿欠圖那列送出 `MEDIA_RETRY_WINDOW` 內的：跟相簿補圖時效一樣，手動搬移往後找補圖也只找這麼遠。
+        這個行程裡處理過的不再排（補圖送失敗的也是），跟其他送失敗一樣等重啟。
+        """
+        pks = [pk for pk in await self.repository.list_late_media_pks(MEDIA_RETRY_WINDOW)
+               if not self._seen_processed(pk)]
+        for message_pk in pks:
+            await self._enqueue_message_pk(message_pk)
+        if pks:
+            logger.info("Telegram relay 撿回錯過通知的補圖 %s 則: message_pks=%s", len(pks), pks)
+        return len(pks)
 
     async def _resolve_channel(self, channel_id: int) -> Optional[discord.abc.Messageable]:
         channel = self.bot.get_channel(channel_id)
@@ -2074,6 +2151,61 @@ class MessageRelayWorker:
         """同一則、不帶媒體：文字照送主頻道用。"""
         return replace(unit, media_items=[])
 
+    @staticmethod
+    def _media_pending(message: TelegramMessageRecord) -> bool:
+        """有圖標示、但圖還沒下載到（爬蟲先寫訊息列、下載完才寫媒體列）。"""
+        return message.has_media and not message.media_items
+
+    async def _late_media_rows(self, route_id: int, delivered: _RouteDeliveries, owed: set[int]) -> list[int]:
+        """單則先送了文字、圖這次才到：這個主頻道該補圖的那幾列發送紀錄（頻道 id）；不用補回空清單。
+
+        跟相簿的補圖一樣跟著去向：有主頻道紀錄（含從隔離區放回的）就看主頻道那列，沒有才看它底下的隔離 thread。
+        放回時圖已經到了的，主頻道那則本來就帶圖，隔離 thread 那列的標記留著也不補。
+        `owed`：這則還欠圖的發送紀錄的頻道（`awaiting_media_channels`）。
+        """
+        if delivered.main:
+            return [route_id] if route_id in owed else []
+        rows = []
+        if self._quarantine is not None:
+            for channel_id in owed:
+                if channel_id != route_id and await self._quarantine.parent_of(channel_id) == route_id:
+                    rows.append(channel_id)
+        return rows
+
+    async def _send_late_media(self, message: TelegramMessageRecord, route_ids: list[int]) -> int:
+        """補圖：跟著文字的去向（主頻道或隔離 thread）、不再判，只送圖、標題加「（補圖）」；送出後只清欠圖的標記，
+        送出時間不動。回傳送出幾則。
+
+        呼叫端擋住這則（`_unit_on_hold`）之後才叫，發送紀錄在這裡重讀：先前讀到擋住之間可能剛搬移或放回過，
+        照舊的紀錄會把圖補進原貼文已經刪掉的主頻道。
+        """
+        message_pk = message.message_pk
+        deliveries = await self._route_deliveries([message_pk], route_ids)
+        owed = await self.repository.awaiting_media_channels(message_pk)
+        count = 0
+        for channel_id in route_ids:
+            delivered = deliveries.get(channel_id)
+            if delivered is None or not delivered.sent or not owed:
+                continue
+            rows = await self._late_media_rows(channel_id, delivered, owed)
+            if not rows:
+                continue
+            dest = await self._destination(channel_id, not delivered.main)
+            if dest is None:
+                continue
+            target, target_id = dest
+            try:
+                count += await self._send_unit(
+                    replace(message, text="", entities=[]), [message_pk], target, target_id,
+                    title_suffix=self._GROUP_FOLLOWUP_TITLE_SUFFIX, late_media_of=rows,
+                )
+                if target_id != channel_id:
+                    self._quarantine.changed(channel_id, target)
+            except Exception as exc:
+                logger.error("Telegram relay 補圖失敗: message_pk=%s channel_id=%s err=%s",
+                             message_pk, channel_id, exc, exc_info=True)
+        return count
+
     async def _stripped_home(self, unit: TelegramMessageRecord, channel, strip: bool):
         """圖要拿掉時，先拿到放圖的隔離 thread；不用拿、或拿不到（開不了、出錯）回 None，呼叫端就整則照送。
 
@@ -2139,12 +2271,16 @@ class MessageRelayWorker:
         record: bool = True,
         sent: Optional[list] = None,
         needs_recheck: bool = False,
+        awaiting_media: bool = False,
+        late_media_of: Optional[list[int]] = None,
     ) -> int:
         """把一個發送單位送到頻道（或 thread），並把這批 pk 記成送到那裡。單則、相簿、隔離共用。
 
         `record=False`：不寫紀錄（搬移：主頻道原貼文刪掉後由呼叫端改；被拿掉的圖留在隔離區的那一份：不寫也不補寫）；
         `sent`：收集送出的 Discord 訊息；
-        `needs_recheck`：模型沒判到就送出，紀錄記成要補判。
+        `needs_recheck`：模型沒判到就送出，紀錄記成要補判；
+        `awaiting_media`：圖還沒下載到、只送了文字，紀錄記成欠圖；
+        `late_media_of`：這次送的是單則晚到的圖，補的是這幾列（頻道 id）欠的：只清掉它們欠圖的標記，不另寫發送紀錄。
         """
         logger.info(
             "Telegram relay 發送目標: channel_id=%s guild=%r channel=%r",
@@ -2161,7 +2297,11 @@ class MessageRelayWorker:
             return count
         try:
             for pk in pks:
-                await self.repository.mark_message_published(pk, channel_id, needs_recheck=needs_recheck)
+                if late_media_of is not None:
+                    await self.repository.clear_awaiting_media(pk, late_media_of)
+                else:
+                    await self.repository.mark_message_published(pk, channel_id, needs_recheck=needs_recheck,
+                                                                 awaiting_media=awaiting_media)
         except Exception as exc:
             raise SentButNotRecorded(f"已送到 {channel_id}，但發送紀錄沒寫上：{exc}") from exc
         return count
@@ -2205,22 +2345,31 @@ class MessageRelayWorker:
             record = await self.repository.get_message_by_pk(message_pk)
             if record is None:
                 return False, "找不到這則訊息。"
-            async with self._album_on_hold(record) as free:
+            async with self._unit_on_hold(record) as free:
                 if not free:
-                    return False, "這本相簿正在處理中，請稍後再試。"
+                    return False, self._busy_note(record)
                 return await self._restore_unit(record, restored_by)
 
+    @staticmethod
+    def _hold_key(record: TelegramMessageRecord) -> tuple:
+        """`_active_groups` 的鍵：相簿 (來源, grouped_id)，單則 ("pk", pk)。"""
+        if record.grouped_id is None:
+            return ("pk", record.message_pk)
+        return (record.telegram_chat_id, int(record.grouped_id))
+
+    @staticmethod
+    def _busy_note(record: TelegramMessageRecord) -> str:
+        return "這本相簿正在處理中，請稍後再試。" if record.grouped_id is not None else "這則正在處理中，請稍後再試。"
+
     @contextlib.asynccontextmanager
-    async def _album_on_hold(self, record: TelegramMessageRecord):
-        """換一本相簿去向的途中算「處理中」：這段時間晚到的組員先登記，做完再處理，那時發送紀錄已經改好，會跟著新去向。
+    async def _unit_on_hold(self, record: TelegramMessageRecord):
+        """換一個發送單位去向的途中算「處理中」：這段時間晚到的圖先登記，做完再處理，那時發送紀錄已經改好，會跟著新去向。
 
         不然它會照舊去向送出：放回途中的圖進隔離區，這本永遠留在選單裡放不回去；搬移途中的圖留在主頻道。
-        yield 能不能動手（False＝有人正在處理這本）；單則不用擋，一律 True。
+        單則只有先送了文字、圖晚到的那張會撞上：補圖途中也擋著，搬移、放回請操作的人稍後再試。
+        yield 能不能動手（False＝有人正在處理這個單位）。
         """
-        if record.grouped_id is None:
-            yield True
-            return
-        key = (record.telegram_chat_id, int(record.grouped_id))
+        key = self._hold_key(record)
         if key in self._active_groups:
             yield False
             return
@@ -2231,9 +2380,13 @@ class MessageRelayWorker:
             self._active_groups.discard(key)
             if key in self._dirty_groups:
                 self._dirty_groups.discard(key)
-                spawn(self._after_album_hold(record), name="Telegram 相簿補發")
+                spawn(self._after_unit_hold(record), name="Telegram 晚到的圖補發")
 
-    async def _after_album_hold(self, record: TelegramMessageRecord) -> None:
+    async def _after_unit_hold(self, record: TelegramMessageRecord) -> None:
+        if record.grouped_id is None:
+            # 單則照一般流程重排：沒記成處理過，進得了佇列
+            await self._enqueue_message_pk(record.message_pk)
+            return
         try:
             await self._process_group_member(record, time.perf_counter())
         except Exception as exc:
@@ -2257,7 +2410,9 @@ class MessageRelayWorker:
             channel, channel_id = dest
             note = ""
             try:
-                await self._send_unit(unit, q_pks, channel, channel_id)
+                # 單則放回時圖還沒到：主頻道那列記成欠圖，圖到了補進主頻道（有主頻道紀錄的補圖跟著主頻道）
+                await self._send_unit(unit, q_pks, channel, channel_id,
+                                      awaiting_media=record.grouped_id is None and self._media_pending(record))
             except SentButNotRecorded as exc:
                 # 主頻道已經有了：不能回報失敗（再按一次會貼兩則），照樣標成已放回
                 logger.error("Telegram 隔離區放回：%s", exc)
@@ -2391,9 +2546,9 @@ class MessageRelayWorker:
         if record is None:
             return False, f"找不到這則訊息（db#{message_pk}）。"
         verdict = Verdict(True, label=MANUAL_MOVE_LABEL, reason=moved_by, by_model=False)
-        async with self._album_on_hold(record) as free:
+        async with self._unit_on_hold(record) as free:
             if not free:
-                return False, "這本相簿正在處理中，請稍後再試。"
+                return False, self._busy_note(record)
             posts = await self._unit_posts(record)
             return await self.move_to_quarantine(message_pk, verdict, posts, apply=apply, followups_on_hold=True)
 
@@ -2401,9 +2556,11 @@ class MessageRelayWorker:
         """這個發送單位在主頻道的貼文。只掃它送出的前後：掃到最新的話，舊貼文要翻很久，管理員會一直等。
 
         發送紀錄是整組送完才寫，影片壓縮時本文可能早就貼出去，所以前後都留 `_MOVE_SCAN_MARGIN`。
+        有圖的單則可能先送了文字、圖晚幾個小時才補，補圖那則不另寫紀錄，往後多掃到爬蟲還會補圖的時限。
         """
         route_ids = self._routes(record.telegram_chat_id)
         deliveries = await self._route_deliveries(await self.unit_pks(record), route_ids)
+        late_media = MEDIA_RETRY_WINDOW if record.grouped_id is None and record.has_media else timedelta(0)
         posts: dict[int, list[discord.Message]] = {}
         for route_id in route_ids:
             delivered = deliveries.get(route_id)
@@ -2412,7 +2569,7 @@ class MessageRelayWorker:
                 continue
             times = delivered.main.values()
             found = await self.relay_posts(channel, after=min(times) - self._MOVE_SCAN_MARGIN,
-                                           before=max(times) + self._MOVE_SCAN_MARGIN)
+                                           before=max(times) + late_media + self._MOVE_SCAN_MARGIN)
             for pk, messages in found.items():
                 posts.setdefault(pk, []).extend(messages)
         return posts
@@ -2424,7 +2581,7 @@ class MessageRelayWorker:
         順序：照正常流程貼進隔離 thread（帶判定那行）→ 刪主頻道原貼文 → 發送紀錄的頻道從主頻道改成 thread。
         原貼文一則都沒刪掉就不改紀錄、收回 thread 那份：不然面板會列出它，放回後主頻道變兩份。
         `posts`：`relay_posts` 掃主頻道的結果。`apply=False`：只做同樣的檢查、回報會刪幾則（腳本的預覽）。
-        `followups_on_hold`：呼叫端在這個行程裡擋住了這本的補圖（`_album_on_hold`），不用等補圖時效；
+        `followups_on_hold`：呼叫端在這個行程裡擋住了這本的補圖（`_unit_on_hold`），不用等補圖時效；
         腳本是另一個行程擋不住，要等。
         回傳 (有沒有搬（預覽：會不會搬）, 說明)。
         """
@@ -2489,10 +2646,13 @@ class MessageRelayWorker:
         thread, thread_id = dest
         copies: list[discord.Message] = []
         deleted = 0
+        # 單則的圖在搬之前就到了：thread 那份已經帶圖，欠圖的標記不跟過去，不然之後又補一次
+        media_sent = record.grouped_id is None and bool(unit.media_items)
         try:
             await self._send_unit(unit, main_pks, thread, thread_id, header=self._verdict_header(verdict),
                                   record=False, sent=copies)
-            async with self.repository.moving_deliveries(main_pks, route_id, thread_id) as rows:
+            async with self.repository.moving_deliveries(main_pks, route_id, thread_id,
+                                                         media_sent=media_sent) as rows:
                 for message in originals:
                     try:
                         await message.delete()
@@ -2502,7 +2662,7 @@ class MessageRelayWorker:
         except Exception as exc:
             if deleted < len(originals):
                 return await self._abandon_move(record, main_pks, originals, copies, deleted, exc)
-            rows = await self._record_after_deleted(main_pks, route_id, thread_id, exc)
+            rows = await self._record_after_deleted(main_pks, route_id, thread_id, exc, media_sent=media_sent)
             if rows is None:
                 return False, f"原貼文已全刪、發送紀錄改不上（db#{record.message_pk}，log 有要手動執行的 SQL）。"
         logger.info("Telegram 隔離區：已搬移 db#%s 主頻道 %s → thread %s；刪原貼文 %s 則；發送紀錄（列 id, pk）=%s",
@@ -2527,18 +2687,19 @@ class MessageRelayWorker:
         return False, f"搬移失敗，沒搬（db#{record.message_pk}）：{exc}"
 
     async def _record_after_deleted(self, main_pks: list[int], route_id: int, thread_id: int,
-                                    exc: Exception) -> Optional[list[tuple[int, int]]]:
+                                    exc: Exception, *, media_sent: bool = False) -> Optional[list[tuple[int, int]]]:
         """原貼文全刪了才失敗（多半是寫入資料庫時）：這時改紀錄已經安全（主頻道不會變兩份），交易外再試一次。
         不改的話重跑會因為主頻道找不到原貼文而不搬，這則就卡在面板外面。還是失敗就在 log 留要手動執行的 SQL。"""
         try:
-            async with self.repository.moving_deliveries(main_pks, route_id, thread_id) as rows:
+            async with self.repository.moving_deliveries(main_pks, route_id, thread_id, media_sent=media_sent) as rows:
                 pass
         except Exception as retry_exc:
             logger.error(
                 "Telegram 隔離區搬移：主頻道原貼文已全刪，發送紀錄改不上（%s；第一次：%s）。要手動執行："
-                "UPDATE telegram_relay_delivery_state SET discord_channel_id = %s "
+                "UPDATE telegram_relay_delivery_state SET discord_channel_id = %s%s "
                 "WHERE message_pk = ANY('{%s}'::bigint[]) AND discord_channel_id = %s;",
-                retry_exc, exc, thread_id, ",".join(str(pk) for pk in main_pks), route_id, exc_info=True,
+                retry_exc, exc, thread_id, ", awaiting_media = FALSE" if media_sent else "",
+                ",".join(str(pk) for pk in main_pks), route_id, exc_info=True,
             )
             return None
         logger.warning("Telegram 隔離區搬移：改紀錄第一次失敗（%s），原貼文已全刪，重試成功", exc)
@@ -2786,8 +2947,8 @@ class MessageRelayWorker:
 
         # 有圖標示、但圖還沒下載到（爬蟲先寫訊息列、下載完才寫媒體列，每小時輪詢與重啟補償會撿到中間狀態）：
         # 先不處理、也不記成處理過，等爬蟲補到圖的通知，文字和圖一起送。有文字的最多等 30 分鐘就先送文字、
-        # 沒文字的等到補圖時限；時間基準跟爬蟲一樣用 Telegram 發文時間。
-        media_pending = message.has_media and not message.media_items
+        # 圖之後補到再以「（補圖）」補上；沒文字的等到補圖時限；時間基準跟爬蟲一樣用 Telegram 發文時間。
+        media_pending = self._media_pending(message)
         if media_pending:
             age = self._message_age(message)
             wait_limit = MEDIA_HOLD_NOTIFY if message.text.strip() else MEDIA_RETRY_WINDOW
@@ -2820,16 +2981,23 @@ class MessageRelayWorker:
             return
 
         published_count = 0
+        followup = False
         force_replay = await self._is_force_replay(message.telegram_chat_id, message_pk)
-        # 送過主頻道或隔離 thread 的路由都不再送（隔離過的只查主頻道會被當成沒送過、重判重貼）
+        # 送過主頻道或隔離 thread 的路由都不再送（隔離過的只查主頻道會被當成沒送過、重判重貼）；
+        # 只有先送了文字、圖這次才到的要補圖（重送模式不看發送紀錄，不補）
         deliveries = {} if force_replay else await self._route_deliveries([message_pk], route_ids)
+        owed = (await self.repository.awaiting_media_channels(message_pk)
+                if message.media_items and not force_replay else set())
         pending_routes = []
+        late = False
         for channel_id in route_ids:
             delivered = deliveries.get(channel_id)
-            if delivered is not None and delivered.sent:
-                logger.info("Telegram relay 略過已發送訊息: message_pk=%s channel_id=%s", message_pk, channel_id)
-            else:
+            if delivered is None or not delivered.sent:
                 pending_routes.append(channel_id)
+            elif owed and await self._late_media_rows(channel_id, delivered, owed):
+                late = True
+            else:
+                logger.info("Telegram relay 略過已發送訊息: message_pk=%s channel_id=%s", message_pk, channel_id)
 
         verdict, recheck, strip = (await self._judge_unit(message, complete=not media_pending)
                                    if pending_routes else (None, False, False))
@@ -2844,7 +3012,7 @@ class MessageRelayWorker:
                 published_count += await self._send_unit(
                     self._without_media(message) if home is not None else message,
                     [message_pk], target, target_id, header=self._verdict_header(verdict),
-                    needs_recheck=recheck and target_id == channel_id,
+                    needs_recheck=recheck and target_id == channel_id, awaiting_media=media_pending,
                 )
                 if target_id != channel_id:
                     self._quarantine.changed(channel_id, target)
@@ -2859,12 +3027,28 @@ class MessageRelayWorker:
                     exc_info=True,
                 )
 
-        self._mark_processed(message_pk)
+        deferred = False
+        if late:
+            async with self._unit_on_hold(message) as free:
+                if free:
+                    late_count = await self._send_late_media(message, route_ids)
+                    published_count += late_count
+                    followup = late_count > 0
+                else:
+                    # 管理員正在搬移或放回這則：那邊做完會重排一次，補圖才跟著新去向
+                    self._dirty_groups.add(self._hold_key(message))
+                    deferred = True
+                    logger.info("Telegram relay 補圖等搬移或放回做完再送: message_pk=%s", message_pk)
+
+        # 文字先送了、圖還沒到：不記成處理過，不然爬蟲補到圖的通知會被當成重複丟掉；補圖等著重排的也是。
+        # 重送模式不看發送紀錄、只靠這份去重，照記
+        if not deferred and (force_replay or not media_pending):
+            self._mark_processed(message_pk)
         await self._advance_cursor(message_pk)
         latency_ms = int((time.perf_counter() - started) * 1000)
         result = "published" if published_count > 0 else "failed_or_skipped"
         logger.info(
-            "telegram_relay_result message_pk=%s telegram_chat_id=%s telegram_message_id=%s route_count=%s published_count=%s latency_ms=%s result=%s grouped_id=%s group_size=%s",
+            "telegram_relay_result message_pk=%s telegram_chat_id=%s telegram_message_id=%s route_count=%s published_count=%s latency_ms=%s result=%s grouped_id=%s group_size=%s followup=%s",
             message.message_pk,
             message.telegram_chat_id,
             message.telegram_message_id,
@@ -2874,6 +3058,7 @@ class MessageRelayWorker:
             result,
             message.grouped_id,
             1,
+            followup,
         )
 
     # 同時處理訊息的並行上限（避免大檔壓縮卡住整條 pipeline）

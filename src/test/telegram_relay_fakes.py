@@ -39,7 +39,11 @@ class FakeRepository:
         self.delivered: dict[tuple[int, int], datetime] = {}
         #: 要補判的 (pk, 頻道)
         self.needs_recheck: set[tuple[int, int]] = set()
+        #: 欠圖的 (pk, 頻道)：圖還沒下載到、只送了文字
+        self.awaiting_media: set[tuple[int, int]] = set()
         self.replay_pk = None
+        #: 轉發的游標（`set_runtime_cursor_pk` 寫、重啟時讀）
+        self.cursor: int | None = None
         self.reads: list[int] = []
         self.read_delay = 0.0
         #: 改紀錄（搬移）要出錯的時機："start"＝一開始、"commit"＝區塊做完要寫入時；`fail_move_once` 只錯一次
@@ -111,9 +115,21 @@ class FakeRepository:
         return sorted(unique, key=lambda r: (r["message_date"] or datetime.min.replace(tzinfo=timezone.utc),
                                              r["telegram_message_id"]))
 
-    async def mark_message_published(self, pk, discord_channel_id, *, needs_recheck=False):
+    async def mark_message_published(self, pk, discord_channel_id, *, needs_recheck=False, awaiting_media=False):
         self.delivered[(pk, discord_channel_id)] = datetime.now(timezone.utc)
         (self.needs_recheck.add if needs_recheck else self.needs_recheck.discard)((pk, discord_channel_id))
+        (self.awaiting_media.add if awaiting_media else self.awaiting_media.discard)((pk, discord_channel_id))
+
+    async def awaiting_media_channels(self, pk):
+        return {ch for (p, ch) in self.awaiting_media if p == pk}
+
+    async def clear_awaiting_media(self, pk, channel_ids):
+        self.awaiting_media -= {(pk, ch) for ch in channel_ids}
+
+    async def list_late_media_pks(self, within):
+        now = datetime.now(timezone.utc)
+        return sorted({pk for pk, ch in self.awaiting_media
+                       if pk in self.media and now - self.delivered[(pk, ch)] < within})
 
     async def mark_not_tracked(self, pk):
         self.delivered.setdefault((pk, 0), datetime.now(timezone.utc))
@@ -126,19 +142,24 @@ class FakeRepository:
         self.needs_recheck -= {(pk, discord_channel_id) for pk in message_pks}
 
     @contextlib.asynccontextmanager
-    async def moving_deliveries(self, message_pks, from_channel_id, to_channel_id):
-        """跟真的一樣是一筆交易：只改頻道、時間不動；區塊內出錯（或寫入失敗）就整批還原。"""
+    async def moving_deliveries(self, message_pks, from_channel_id, to_channel_id, *, media_sent=False):
+        """跟真的一樣是一筆交易：只改頻道、時間不動，欠圖的標記跟著搬（`media_sent` 就清掉）；
+        區塊內出錯（或寫入失敗）就整批還原。"""
         if self.fail_move == "start":
             self._failed_move()
             raise RuntimeError("資料庫斷線")
         if any((pk, from_channel_id) in self.delivered and (pk, to_channel_id) in self.delivered for pk in message_pks):
             raise RuntimeError("唯一鍵衝突（同一則已有 to 那列）")   # 跟真的一樣：(pk, 頻道) 是唯一鍵
-        before, recheck_before = dict(self.delivered), set(self.needs_recheck)
+        before, recheck_before, awaiting_before = dict(self.delivered), set(self.needs_recheck), set(self.awaiting_media)
         moved = []
         for pk in message_pks:
             if (pk, from_channel_id) in self.delivered:
                 self.delivered[(pk, to_channel_id)] = self.delivered.pop((pk, from_channel_id))
                 self.needs_recheck.discard((pk, from_channel_id))
+                if (pk, from_channel_id) in self.awaiting_media:
+                    self.awaiting_media.discard((pk, from_channel_id))
+                    if not media_sent:
+                        self.awaiting_media.add((pk, to_channel_id))
                 moved.append((len(moved) + 1, pk))
         try:
             yield moved
@@ -146,15 +167,32 @@ class FakeRepository:
                 self._failed_move()
                 raise RuntimeError("寫入失敗")
         except BaseException:
-            self.delivered, self.needs_recheck = before, recheck_before
+            self.delivered, self.needs_recheck, self.awaiting_media = before, recheck_before, awaiting_before
             raise
 
     def _failed_move(self) -> None:
         if self.fail_move_once:
             self.fail_move = None
 
-    async def set_runtime_cursor_pk(self, pk):
+    # 啟動流程（`MessageRelayWorker.start`）用到的
+    async def connect(self):
         pass
+
+    async def ensure_relay_tables(self):
+        pass
+
+    async def get_runtime_cursor_pk(self):
+        return self.cursor
+
+    async def set_runtime_cursor_pk(self, pk):
+        self.cursor = pk
+
+    async def list_new_message_pks(self, after_pk, limit=200):
+        return sorted(pk for pk in self.rows if pk > after_pk)[:limit]
+
+    async def list_undelivered_message_pks(self, after_pk=0, limit=500):
+        delivered = {pk for pk, _ in self.delivered}
+        return sorted(pk for pk in self.rows if pk > after_pk and pk not in delivered)[:limit]
 
     async def get_pk_by_telegram_message_id(self, telegram_message_id, telegram_chat_id=None):
         return self.replay_pk
@@ -171,6 +209,12 @@ class FakeRouteResolver:
     def resolve_replay_msg_id(self, chat_id):
         return self.replay_msg_id
 
+    def validate_telegram_config(self):
+        return True, ""
+
+    def get_all_replay_msg_ids(self):
+        return [] if self.replay_msg_id is None else [self.replay_msg_id]
+
 
 class FakePlan(dict):
     """跟 RenderPlan 一樣有 operations（第一則的 content 放隔離那行），內容用 dict 方便斷言。"""
@@ -186,6 +230,9 @@ class FakePlan(dict):
 
 class FakeRenderAdapter:
     app_root = "/tmp"
+
+    def check_media_root(self):
+        return True
 
     def render(self, message, emoji_map=None, title_suffix=""):
         return FakePlan(
@@ -450,3 +497,12 @@ def make_worker(*, content_filter=None, quarantine: bool = False, bot: FakeBot |
 
 def media_of(*pks):
     return [f"media/{pk}.jpg" for pk in pks]
+
+
+async def run_queued(worker: MessageRelayWorker) -> None:
+    """把排進佇列的逐則處理（測試不開背景迴圈）。先讓出一下：放開擋住時才排的那則是另開的 task 排的。"""
+    await asyncio.sleep(0.01)
+    while not worker._queue.empty():
+        pk = worker._queue.get_nowait()
+        worker._queued_set.discard(pk)
+        await worker._process_one(pk)
