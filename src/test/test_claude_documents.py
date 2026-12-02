@@ -8,7 +8,8 @@
   - 開單把關：三個開關任一不是 on 回「做檔暫停中」、帳上沒有任何一列；同一串第二張回「正在做另一份」；同時在做的滿了回
     「做檔的人多」；剩的錢不到最少的（`min_start_usd` 與第一次請求送得出去要的取大的）回「額度不夠」、不留預扣、不送；
     開成時帳上正好一筆預扣，金額是上限合計與剩的（扣掉替這一輪留的）取小的；預扣之後這一輪的對話請求照樣預扣得到；
-    兩個開單同時進來（預扣那步讓出執行權），同一串只開得成一張
+    兩個開單同時進來（預扣那步讓出執行權），同一串只開得成一張；一次一張照開單給的鍵、不照交檔的地方（同一把鍵交到別的
+    頻道也回「正在做另一份」、同一個地方別的鍵照開），沒給鍵的照交檔的串
   - 串流守門：偏高的估計超過這次能花的就關上游、記「超過上限」（被乾爹剩的額度夾住時記「額度不夠」）、整張單只結算一次、
     記的不超過預扣；要把圖讀回來的工具呼叫在它的結果之前關上游；工具呼叫超過步數上限時關上游；之後每一步重讀第一步的
     內容照快取讀算
@@ -38,7 +39,7 @@
     撤銷預扣、記取消、不再佔著這串；停一張單回的「這次停在交檔之前」只在還沒交給交檔的地方時是真
   - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求
   - 工具：參數驗證（太長、不認得的格式、沒開放的格式、formats 給字串也收、沒給是 Word）；開成時這一輪多一張單；回的是
-    一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔
+    一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔；這一輪的鍵交給開單
   - 一輪結束、取消之後才開成的單（工具呼叫不會因為對話工作被叫停而中斷）：結束之後才開成的馬上放行、回覆對象接上那時的
     回答（不等上限）；取消一輪時做到一半的停下、照已收的用量結算、不交檔、記取消，回傳停在交檔之前的那幾張（已經交過的
     不在裡面）；取消之後工具不再開單；開單途中、或開成的同一刻這一輪取消了，那張單撤銷預扣、記取消、不送出，工具回
@@ -598,6 +599,31 @@ class OpeningTests(DocTestBase):
         self.assertEqual(1, len(opened), "第一張還在預扣時第二張就被擋下")
         self.assertIn("做不了：正在做另一份，做好再請她做", results)
         self.assertEqual(1, len(self.document_rows()))
+
+    async def test_one_order_per_key_wherever_the_files_go(self):
+        """一次一張照開單給的鍵，不照交檔的地方：同一把鍵交到別的頻道也擋；同一個地方、別的鍵照開；沒給鍵的照串鎖。"""
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+
+        async def open_at(thread_id, lock):
+            return await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=thread_id,
+                                          formats=("docx",), title="", markdown="x", reply_targets=(), lock=lock)
+
+        first = await open_at(THREAD, "askai:5")
+        self.assertIsInstance(first, cd.DocOrder, first)
+        self.assertEqual("做不了：正在做另一份，做好再請她做", await open_at(THREAD + 1, "askai:5"),
+                         "同一把鍵、交到別的頻道：照樣擋")
+        self.assertIs(first, self.orders.holding("askai:5"))
+        self.assertIsNone(self.orders.active(THREAD), "給了鍵的單不佔交檔的那一串")
+        second = await open_at(THREAD, None)
+        self.assertIsInstance(second, cd.DocOrder, "同一個地方、別的鍵：照開")
+        self.assertIs(second, self.orders.active(THREAD), "沒給鍵：照交檔的串鎖")
+        self.assertEqual("做不了：正在做另一份，做好再請她做", await self.open(), "那一串已經佔著了")
+        self.assertEqual(2, len(self.store.rows))
+        async with asyncio.timeout(5):
+            await self.orders.cancel_order(first)
+            await self.orders.cancel_order(second)
+        self.assertIsNone(self.orders.holding("askai:5"), "收完就不再佔著")
 
     async def test_missing_setup_is_refused_and_the_owner_told(self):
         self.rules = ""
@@ -1371,6 +1397,14 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
                                  formats=("docx",), instructions="", keep_usd=1.0)
         await tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps({"content_markdown": "x"}))
         self.assertEqual(1.0, self.opened.await_args.kwargs["keep_usd"])
+
+    async def test_the_rounds_key_goes_to_the_order(self):
+        await self.call(content_markdown="x")
+        self.assertIsNone(self.opened.await_args.kwargs["lock"], "這一輪沒給鍵：照交檔的串")
+        self.round.lock = "askai:5"
+        await self.call(content_markdown="x")
+        self.assertEqual(("askai:5", THREAD), (self.opened.await_args.kwargs["lock"],
+                                                self.opened.await_args.kwargs["thread_id"]))
 
     async def test_an_opened_order_joins_the_round_and_the_answer_is_plain_text(self):
         order = cd.DocOrder(order_id="doc-1", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
