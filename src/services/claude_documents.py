@@ -6,8 +6,10 @@
   `sys_settings.switches`、`sys_settings.paths`、`utils.hot_files`、`utils.pg_store`、`utils.owner_alerts`、`utils.background_tasks`、
   `llm.client.tool_calls`（解析工具參數）、aiohttp。上層：建做檔工具的指令層（`commands.llm_commands`：乾爹串與
   /askai 高階）、交檔的地方（乾爹串的 `llm.sponsor.thread_chat`、/askai 高階的 `commands.askai_documents`：交檔的介面、
-  交檔那則與回答小字的字）、登記交檔的地方與重啟收尾（`commands.sponsor_commands`）、工具宣告（`discord_bot`）、bot 的
-  工具端點（`services.hermes_tools`：工具名）；之後交辦研究也用同一份（`feature="research"`）。
+  交檔那則與回答小字的字）、登記交檔的地方（乾爹串在 `commands.sponsor_commands`、/askai 高階在 `commands.llm_commands`）、
+  重啟收尾（`commands.sponsor_commands`）、工具宣告（`discord_bot`）、bot 的工具端點（`services.hermes_tools`：工具名）、
+  狀態面板（`commands.admin_status`：各功能正在做幾張、/askai 高階給不給做檔工具、重測查設定與表）；之後交辦研究也用
+  同一份（`feature="research"`）。
   下層：Anthropic 的 Messages API（串流）與 Files API。
 
 介面：
@@ -16,7 +18,7 @@
 - `FORMATS`、`FORMAT_LABELS`：能做的格式與給人看的叫法；`REASONS`：沒做成的原因代碼 → 給乾爹看的話。
 - `document_settings()`：`llm_runtime_config.json` 的 `claude.documents`（熱讀）。
 - `document_offer(feature, allowed, cfg=, switch=)` → `DocumentOffer`：這個功能給不給做檔工具、開放哪幾種格式，不給時
-  是擋在哪一道（授權表、開關、設定、格式）。
+  是擋在哪一道（授權表、開關、設定、格式）；建工具的指令層與狀態面板共用。
 - `document_body(fmt, markdown, rules=, cfg=, max_tokens=)`：做一種格式第一次送出的請求本文。
 - `first_step_usd`、`affordable_output`、`request_floor_usd`：送出前照剩的錢估第一步、夾輸出上限、開單最少要多少（跟串流
   中的守門同一套算法）；`capped_part`：估計的用量縮到不超過能花的。
@@ -240,7 +242,8 @@ class DocumentOffer:
 def document_offer(feature: str, allowed: Collection[str], *, cfg: Optional[ClaudeDocuments],
                    switch: switches.Switches) -> DocumentOffer:
     """這個功能現在給不給做檔工具、開放哪幾種格式。純函式：授權表給的工具（`allowed`）、設定（讀不到給 None）、開關
-    都由呼叫端讀好交進來。依序看授權表、開關、設定讀不讀得到、開放的格式（要在 `formats` 有上限才算）。"""
+    都由呼叫端讀好交進來。依序看授權表、開關、設定讀不讀得到、開放的格式（要在 `formats` 有上限才算）。建工具的指令層
+    與狀態面板都照它，兩邊講的一定一樣。"""
     if DOCUMENT_TOOL_NAME not in allowed:
         return DocumentOffer((), "授權表沒給")
     closed = _switches_closed(feature, switch)
@@ -1808,7 +1811,8 @@ def get_document_orders() -> DocumentOrders:
 
 @dataclass
 class DocumentRound:
-    """一輪對話開的做檔單：開單時的回覆對象（那一輪讀串時就決定好的）、開了哪幾張、這一輪結束或取消了沒。
+    """一輪對話開的做檔單：開單時的回覆對象（乾爹串是讀串時決定好的；/askai 是空的，回答貼出去才接上）、開了哪幾張、
+    這一輪結束或取消了沒。
 
     工具呼叫可能在這一輪結束或取消之後才開成單：Hermes 叫工具的那次在 bot 的工具端點跑，對話工作到時限被叫停、使用者按
     取消都不會中斷它。所以結束之後才加進來的單馬上放行（不然要等 `hold_max_seconds`），取消之後才開成的由工具撤掉。"""

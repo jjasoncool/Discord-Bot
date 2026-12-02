@@ -11,8 +11,9 @@
   `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
   `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、`services.llm_proxy.CHAT_TOOL_GAPS`（Hermes 對話
   工作的請求少了哪些授權的工具）、重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
-  與 `services.hermes_jobs.HermesJobs.probe_chat`、`services.claude_documents`（做檔的開關與正在做幾張、重測時查設定、
-  用量帳與做檔單的表）、`sys_settings.tool_access.table_problem`（工具授權表的問題）、
+  與 `services.hermes_jobs.HermesJobs.probe_chat`、`services.claude_documents`（做檔的開關、兩個功能各自正在做幾張、
+  /askai 高階給不給做檔工具的 `document_offer`、重測時查設定、用量帳與做檔單的表）、`sys_settings.tool_access`
+  （`table_problem` 工具授權表的問題、`allowed_tools` 授權表給不給 /askai 高階做檔）、
   主機上跑的每日備份（`scripts/backup_daily.py`）寫的狀態檔 `LOGS_DIR/backup_status.json`、
   `OwnerAlertCommands.foreign_guilds`（別人的伺服器與處置；用 `get_cog` 取，它 import 這裡）。
 
@@ -609,10 +610,21 @@ _RELAY_SELF_CLEARING = ("default_tool_search", "default_tools")
 
 
 def claude_relay_status(bot) -> Status:
-    """做檔的開關與乾爹串正在做幾張（記憶體裡的數）；轉送端點與做檔的警報由 `owner_alerts.status_of` 蓋上去。不打網路。"""
-    mode = switches.current().claude_document_mode
-    making = claude_documents.get_document_orders().busy("sponsor_chat")
-    return Status("ok", f"做檔開關 {mode}；乾爹串正在做 {making} 張")
+    """做檔的開關、乾爹串與 /askai 高階各自正在做幾張（記憶體裡的數）、/askai 高階給不給做檔工具（開放的格式，或擋在
+    哪一道；跟建工具的指令層同一份 `document_offer`）；轉送端點與做檔的警報由 `owner_alerts.status_of` 蓋上去。
+    只讀熱讀的本機檔，不打網路。"""
+    current = switches.current()
+    orders = claude_documents.get_document_orders()
+    making = f"乾爹串 {orders.busy('sponsor_chat')} 張、/askai 高階 {orders.busy('askai_premium')} 張"
+    try:
+        cfg = claude_documents.document_settings()
+    except RuntimeError:   # 設定檔讀不到：照實寫出來；其他錯是程式的錯，照樣往外丟，面板把這一項標黃
+        cfg = None
+    # /askai 高階是給乾爹的功能（群主那列沒寫時也照乾爹），看乾爹那列
+    offer = claude_documents.document_offer("askai_premium", tool_access.allowed_tools("askai_premium", "sponsor"),
+                                            cfg=cfg, switch=current)
+    askai = claude_documents.format_labels(offer.formats) if offer.formats else offer.closed
+    return Status("ok", f"做檔開關 {current.claude_document_mode}；正在做：{making}；/askai 高階做檔：{askai}")
 
 
 async def claude_relay_retest(bot, key: str) -> RetestResult:

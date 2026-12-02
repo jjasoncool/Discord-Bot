@@ -19,7 +19,9 @@
   乾爹頻道另外要私人討論串、管理討論串、「釘選訊息」（只有「管理訊息」釘不了）與讀取訊息歷史，缺了紅；
   夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
   （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
-- Claude 轉送與做檔（轉送端點與做檔服務的警報那一項，排在 Claude API 後面）：狀態只讀做檔的開關與正在做幾張；重測：
+- Claude 轉送與做檔（轉送端點與做檔服務的警報那一項，排在 Claude API 後面）：狀態只讀做檔的開關、乾爹串與 /askai 高階
+  各自正在做幾張、/askai 高階開放的格式或擋在哪一道（沒有開放的格式、設定檔讀不到、授權表沒給、開關關著；其他讀設定的錯
+  照樣丟出）；重測：
   做檔設定照開單前同一份檢查重查、用量帳與做檔單的表各讀一次，壞了照實講；預設 profile 那兩把等下一件請求自己解除
   （「沒測到」，不寫成還是壞）；其他轉送端點的沒辦法主動測，按了就解除
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
@@ -59,6 +61,7 @@ from settings import channel_registry
 from settings.channel_registry import ChannelSetting
 from utils import owner_alerts
 from utils.discord_content import layout_text
+from sys_settings.llm_settings import ClaudeDocuments
 from sys_settings.time_settings import APP_TZ
 from utils.owner_alerts import RetestResult, Status
 
@@ -922,10 +925,16 @@ class ClaudeRelayKindTests(unittest.IsolatedAsyncioTestCase):
         self.docs, self.usage = claude_documents, claude_usage
         self.problems = []
         self.read_store = mock.Mock(return_value=[])
-        self.orders = SimpleNamespace(setup_problems=lambda cfg: list(self.problems), busy=lambda feature: 1,
+        # 兩個功能的張數不一樣：數錯功能才看得出來
+        self.orders = SimpleNamespace(setup_problems=lambda cfg: list(self.problems),
+                                      busy=lambda feature: {"sponsor_chat": 1, "askai_premium": 2}[feature],
                                       store=SimpleNamespace(unfinished=self.read_store))
         self.enterContext(mock.patch.object(claude_documents, "get_document_orders", lambda: self.orders))
-        self.enterContext(mock.patch.object(claude_documents, "document_settings", lambda: None))
+        self.settings = ClaudeDocuments(askai_premium=("docx",))
+        self.read_settings = mock.Mock(side_effect=lambda: self.settings)
+        self.enterContext(mock.patch.object(claude_documents, "document_settings", self.read_settings))
+        self.grant = mock.Mock(return_value=frozenset({claude_documents.DOCUMENT_TOOL_NAME}))
+        self.enterContext(mock.patch.object(admin_status.tool_access, "allowed_tools", self.grant))
         self.budget_read = mock.AsyncMock()
         self.enterContext(mock.patch.object(claude_usage, "get_ledger",
                                             lambda: SimpleNamespace(abudget_today=self.budget_read)))
@@ -936,12 +945,43 @@ class ClaudeRelayKindTests(unittest.IsolatedAsyncioTestCase):
         admin_status.register_kinds(SimpleNamespace())
         self.assertEqual("Claude 轉送與做檔", owner_alerts.title(self.docs.ALERT_KIND))
 
-    async def test_the_status_reads_only_the_switch_and_orders_in_progress(self):
-        with mock.patch.object(admin_status.switches, "current", lambda: SimpleNamespace(claude_document_mode="on")):
-            status = admin_status.claude_relay_status(None)
-        self.assertEqual(("ok", "做檔開關 on；乾爹串正在做 1 張"), (status.level, status.text))
+    def _status(self, **switch):
+        on = dict(claude_mode="on", claude_document_mode="on", askai_premium_mode="on")
+        with mock.patch.object(admin_status.switches, "current", lambda: SimpleNamespace(**{**on, **switch})):
+            return admin_status.claude_relay_status(None)
+
+    async def test_the_status_reads_the_switch_each_features_orders_and_what_askai_offers(self):
+        status = self._status()
+        self.assertEqual(("ok", "做檔開關 on；正在做：乾爹串 1 張、/askai 高階 2 張；/askai 高階做檔：Word"),
+                         (status.level, status.text))
+        self.grant.assert_called_once_with("askai_premium", "sponsor")
         self.read_store.assert_not_called()
         self.budget_read.assert_not_awaited()
+
+    async def test_askai_premium_says_which_gate_is_closed(self):
+        def no_settings():
+            raise RuntimeError("讀不到")
+
+        cases = [
+            ("沒有開放的格式", dict(settings=ClaudeDocuments())),
+            ("設定檔讀不到", dict(read=no_settings)),
+            ("授權表沒給", dict(granted=frozenset())),
+            ("askai_premium_mode 關著", dict(switch=dict(askai_premium_mode="off"))),
+        ]
+        for closed, case in cases:
+            with self.subTest(closed):
+                self.settings = case.get("settings", ClaudeDocuments(askai_premium=("docx",)))
+                self.read_settings.side_effect = case.get("read", lambda: self.settings)
+                self.grant.return_value = case.get("granted", frozenset({self.docs.DOCUMENT_TOOL_NAME}))
+                status = self._status(**case.get("switch", {}))
+                self.assertEqual("ok", status.level, "只寫出擋在哪一道；設定壞了由做檔的警報標燈")
+                self.assertTrue(status.text.endswith(f"；/askai 高階做檔：{closed}"), status.text)
+                self.assertIn("正在做：乾爹串 1 張、/askai 高階 2 張", status.text)
+
+    async def test_other_errors_reading_the_settings_are_not_hidden(self):
+        self.read_settings.side_effect = ValueError("壞掉的設定")
+        with self.assertRaises(ValueError):
+            self._status()
 
     async def test_the_document_alerts_are_rechecked_and_cleared_when_fixed(self):
         admin_status.register_kinds(SimpleNamespace())
