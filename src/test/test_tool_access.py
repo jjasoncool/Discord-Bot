@@ -7,10 +7,12 @@
     沿用上一次的好內容、同一份壞檔只記一次 warning；bot 啟動後還沒讀成功過、或檔案不見，一律不給工具；`_` 開頭的是說明
   - 狀態面板讀的問題（`table_problem`）：一律不給的兩種、讀得進來卻一個功能的列都沒有標成全擋，沿用上一次與缺了某幾個
     功能的列不算全擋，都說得出是哪裡；改好了、或故意寫空的 categories 就不報
-  - 每個功能 × 對象拿到的工具跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁、乾爹串多了 Claude 做檔；做檔（外部付費
-    模型）只有乾爹串拿得到，插話、/askai、/askai 高階、交辦研究、夜間誰都拿不到
-  - 做檔工具只在乾爹串交給 Hermes、授權表有給、兩個開關（claude_document_mode、claude_mode）開著、給了這一輪的做檔單、
-    有開放的格式時才建；建了就交給 Hermes（放行名單、bot 工具端點、規則都有），記在發問的人與這一串
+  - 每個功能 × 對象拿到的工具跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁與 Claude 做檔；做檔（外部付費模型）只有
+    乾爹串與 /askai 高階拿得到，插話、本地 /askai、交辦研究、夜間誰都拿不到
+  - 做檔工具只在交給 Hermes、給了這一輪的做檔單、這個功能的授權表有給、開關（claude_mode、claude_document_mode、
+    功能自己的 sponsor_chat_mode／askai_premium_mode）開著、設定有開放的格式時才建；設定檔讀不到就不建、照常回答；
+    建了就交給 Hermes（放行名單、bot 工具端點、規則都有），記在發問的人與這一串（/askai 高階是這一題的 trace_id）；
+    /askai 高階的規則中間換成它自己的（公開回覆在回答底下、不能改上一份）
   - 做檔規則：前兩條與最後一條共用、中間幾條照交檔的地方換，依序編號；乾爹串那份跟拆開之前一字不差
   - 對象：群主照群主那列、沒有就照乾爹、再沒有就照所有人；夜間（system）不往下找；/askai 怎麼判斷群主與乾爹；
     交辦研究下單的是群主時照群主那列
@@ -272,21 +274,20 @@ class TableProblemTests(unittest.TestCase):
 
 
 class CurrentBehaviorTests(unittest.TestCase):
-    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁、乾爹串多了做檔。"""
+    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁與做檔。"""
 
     def test_each_feature_and_audience_gets_what_it_got_before_plus_read_webpage_for_the_chat_profile(self):
         for (feature, who), before in BEFORE.items():
             with self.subTest(feature=feature, audience=who):
-                added = {"read_webpage"} if feature in CHAT_PROFILE_FEATURES else set()
-                added |= {"make_document"} if feature == "sponsor_chat" else set()
+                added = {"read_webpage", "make_document"} if feature in CHAT_PROFILE_FEATURES else set()
                 self.assertEqual(before | added, set(tool_access.allowed_tools(feature, who)))
 
-    def test_only_sponsor_threads_get_the_paid_document_tool(self):
+    def test_only_the_chat_profile_features_get_the_paid_document_tool(self):
         for feature in tool_access.FEATURES:
             for who in tool_access.AUDIENCES:
                 with self.subTest(feature=feature, audience=who):
                     granted = "make_document" in tool_access.allowed_tools(feature, who)
-                    self.assertEqual(feature == "sponsor_chat" and who in ("owner", "sponsor"), granted)
+                    self.assertEqual(feature in CHAT_PROFILE_FEATURES and who in ("owner", "sponsor"), granted)
 
     def test_features_only_sponsors_reach_give_everyone_else_nothing(self):
         for feature in ("askai_premium", "sponsor_chat", "research"):
@@ -373,8 +374,8 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(intel=True, web=True, chat=True, image=True), self.offered(local))
         premium = await self.tools(h, model="claude-opus-5-5")
         self.assertEqual(tool_access.allowed_tools("askai_premium", "sponsor"), premium.allowed)
-        self.assertEqual(tool_access.wire_names(premium.allowed), lc.hermes_tool_plan(premium).allowed,
-                         "高階交給 Hermes 的就是授權表給的（含讀網頁）")
+        self.assertEqual(tool_access.wire_names(premium.allowed - {"make_document"}), lc.hermes_tool_plan(premium).allowed,
+                         "高階交給 Hermes 的就是授權表給的（含讀網頁）；做檔要給了這一題的做檔單才有")
         thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat")
         self.assertEqual(tool_access.allowed_tools("sponsor_chat", "sponsor"), thread.allowed)
 
@@ -432,21 +433,74 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("現在能做：Word、PDF、簡報", plan.rules)
         self.assertIn("make_document＝mcp__bot_docs__make_document", plan.rules.splitlines()[-1])
         self.assertIn(DOCUMENT_TOOL, plan.runner.tools, "bot 工具端點替這件跑的那組裡有做檔（服務本身在 test_claude_documents）")
+        self.assertIn("對話內容最後有上一份的原稿", tool.instructions, "乾爹串改得了上一份")
         for label, change, kwargs in (
                 ("做檔關著", lambda: setattr(h.switch, "claude_document_mode", "off"), {}),
                 ("線上模型關著", lambda: setattr(h.switch, "claude_mode", "off"), {}),
-                ("/askai 高階不是乾爹串", None, {"feature": None}),
+                ("乾爹串關著", lambda: setattr(h.switch, "sponsor_chat_mode", "off"), {}),
                 ("這一輪沒給做檔單", None, {"documents": None}),
                 ("本地模型", None, {"model": "主模型"}),
                 ("沒有開放的格式", lambda: settings.__setitem__(0, ClaudeDocuments(sponsor_chat=())), {})):
             with self.subTest(label):
-                h.switch.claude_document_mode = h.switch.claude_mode = "on"
+                h.switch.claude_document_mode = h.switch.claude_mode = h.switch.sponsor_chat_mode = "on"
                 settings[0] = ClaudeDocuments()
                 if change is not None:
                     change()
                 args = dict(model="claude-opus-5-5", feature="sponsor_chat", ref="501", documents=docs)
                 args.update(kwargs)
                 tools = await self.tools(h, **args)
+                self.assertIsNone(tools.documents)
+                self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
+
+    async def test_askai_premium_gets_the_document_tool_with_its_own_rules(self):
+        """/askai 高階（沒給 feature、交給 Hermes）照它自己那列與開關給做檔工具：記在發問的乾爹與這一題的 trace_id，
+        規則中間換成 /askai 的（公開回覆在回答底下、不能改上一份）。"""
+        h = self.harness(on=True)
+        h.switch.claude_document_mode = h.switch.claude_mode = "on"
+        orders = object()
+        settings: list = [ClaudeDocuments(askai_premium=("docx", "pdf"))]
+
+        def read_settings():
+            if isinstance(settings[0], Exception):
+                raise settings[0]
+            return settings[0]
+
+        self.enterContext(mock.patch.object(lc, "get_document_orders", lambda: orders))
+        self.enterContext(mock.patch.object(lc, "document_settings", read_settings))
+        docs = DocumentRound(thread_id=77, reply_targets=[], lock="askai:1111")
+        premium = await self.tools(h, model="claude-opus-5-5", documents=docs)
+        tool = premium.documents
+        self.assertIsNotNone(tool)
+        self.assertEqual(("askai_premium", ("docx", "pdf")), (tool.feature, tool.formats))
+        self.assertEqual(("sponsor", "claude_document", "1111", "t1"),
+                         (tool.charge.workspace, tool.charge.feature, tool.charge.user_id, tool.charge.ref),
+                         "記在發問的乾爹、這一題的 trace_id（跟那題的對話工作同一個 ref）")
+        self.assertIs(docs, tool.round)
+        self.assertIs(orders, tool.orders)
+        self.assertEqual(lc.HERMES_SETTINGS.chat_budget_usd, tool.keep_usd)
+        self.assertEqual(lc.document_rules(("docx", "pdf"), middle=lc.ASKAI_DOC_RULES), tool.instructions)
+        self.assertIn("這個頻道的人都看得到", tool.instructions)
+        self.assertIn("這裡不能改上一份", tool.instructions)
+        self.assertNotIn("對話內容最後有上一份的原稿", tool.instructions, "改上一份只有乾爹串有")
+        plan = lc.hermes_tool_plan(premium)
+        self.assertIn("mcp__bot_docs__make_document", plan.allowed)
+        self.assertIn("現在能做：Word、PDF", plan.rules)
+        for label, value, change, kwargs in (
+                ("沒有開放的格式", ClaudeDocuments(), None, {}),
+                ("設定檔讀不到", RuntimeError("讀不到設定"), None, {}),
+                ("/askai 高階關著", None, lambda: setattr(h.switch, "askai_premium_mode", "off"), {}),
+                ("本地模型", None, None, {"model": "主模型"})):
+            with self.subTest(label):
+                h.switch.askai_premium_mode = "on"
+                settings[0] = value if value is not None else ClaudeDocuments(askai_premium=("docx",))
+                if change is not None:
+                    change()
+                args = dict(model="claude-opus-5-5", documents=docs)
+                args.update(kwargs)
+                with contextlib.ExitStack() as stack:
+                    if isinstance(value, Exception):
+                        stack.enter_context(self.assertLogs(lc.logger, "WARNING"))
+                    tools = await self.tools(h, **args)
                 self.assertIsNone(tools.documents)
                 self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
 

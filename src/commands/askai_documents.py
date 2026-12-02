@@ -3,8 +3,8 @@
 架構定位：介面層（`commands`），可以 import discord。依賴 `services.claude_documents`（一輪的單、交檔的介面、交檔那則
   的字、取消一輪）、`services.claude_usage`（本人新跨過的門檻）、`utils.discord_content`（回覆還在的那則、上傳上限、
   連結）、`utils.dm_notifier`（私訊）、`utils.discord_members`（找人、主伺服器）、`utils.background_tasks`。
-  上層：/askai 一題的指令層（照 `files_postable` 決定要不要建一輪、`document_round` 建、結束時 `end_round`；把
-  `AskaiDocumentDesk` 登記成 `FEATURE` 交檔的地方）。
+  上層：`commands.llm_commands`（/askai 一題：照 `files_postable` 決定要不要建一輪、`document_round` 建、結束時
+  `end_round`；`LLMCommands.__init__` 把 `AskaiDocumentDesk` 登記成 `FEATURE` 交檔的地方）。
   下層：`services.claude_documents.get_document_orders()`（做檔服務交檔時叫 `deliver`；這裡叫它取消一輪）、discord.py。
 
 介面：

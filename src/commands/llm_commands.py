@@ -53,7 +53,8 @@ from llm.preprocess.vision_image import (
     remote_image,
 )
 from services.claude_documents import (
-    DOCUMENT_FEATURE, DOCUMENT_TOOL_NAME, DocumentRound, DocumentTools, document_settings, format_labels, get_document_orders,
+    DOCUMENT_FEATURE, DocumentRound, DocumentTools, document_note, document_offer, document_settings, format_labels,
+    get_document_orders,
 )
 from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_line, personal_notices
 from services.llm_proxy import claude_web_fallback
@@ -82,6 +83,7 @@ from utils.discord_members import (
 from utils.utils import safe_send_interaction_message
 from utils.safe_fetch import public_only_session
 from utils.background_tasks import supervise
+from commands import askai_documents
 
 logger = logging.getLogger(__name__)
 
@@ -437,9 +439,10 @@ class _AskaiInputs:
 @dataclass
 class AskaiToolSet:
     """一題交給模型的工具（`LLMCommands.askai_tools` 建、`tool_reply` 用；/askai 與乾爹串共用）：情報開關與查了什麼
-    （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖、做檔（只有乾爹串交給 Hermes 時）；沒開的是 None。`hermes`：這題交給
-    Hermes（建工具時就決定，`tool_reply` 照它走，兩邊不會因為中途改了開關而不一致）。`allowed`：授權表給這一題的工具
-    （工具表的名字，`sys_settings.tool_access`）；上面幾個只在授權表有給時才建，情報那組與交給 Hermes 的工具也只給其中的。"""
+    （`intel_meta`）、網搜工具、聊天搜尋工具、讀圖、做檔（乾爹串與 /askai 高階交給 Hermes 時）；沒開的是 None。
+    `hermes`：這題交給 Hermes（建工具時就決定，`tool_reply` 照它走，兩邊不會因為中途改了開關而不一致）。`allowed`：授權表
+    給這一題的工具（工具表的名字，`sys_settings.tool_access`）；上面幾個只在授權表有給時才建，情報那組與交給 Hermes 的工具
+    也只給其中的。"""
 
     intel_mode: str
     intel_meta: dict[str, object]
@@ -500,6 +503,12 @@ _DOC_RULES_TAIL = (
 )
 #: 乾爹串的中間那幾條
 SPONSOR_DOC_RULES = (_DOC_RULE_REVISE,)
+#: /askai 高階的中間那幾條：檔公開回覆在回答底下，整個頻道都看得到；/askai 沒有上一份的原稿可以改
+ASKAI_DOC_RULES = (
+    "檔會回覆在這則回答底下，這個頻道的人都看得到：內容只寫回答這題要的，不放群友的私事，也不放只有他看得到的頻道裡的"
+    "聊天內容。",
+    "這裡不能改上一份：他要改就請他重新問一次、把要改的地方講清楚，或到乾爹串請她重做一份。",
+)
 
 
 def document_rules(formats, *, middle: tuple[str, ...] = SPONSOR_DOC_RULES) -> str:
@@ -890,6 +899,8 @@ class LLMCommands(commands.Cog):
         self._askai_premium_task: asyncio.Task | None = None
         #: 讀文章裡的圖要用的元件，開關第一次打開時才建
         self._document_images: DocumentImages | None = None
+        # /askai 高階開的做檔單交到這裡；在 on_ready 的重啟收尾之前登記好，收尾時才找得到交檔的地方
+        get_document_orders().set_desk(askai_documents.FEATURE, askai_documents.AskaiDocumentDesk(bot))
 
     def _image_reading(self) -> DocumentImages:
         """讀文章裡的圖的元件（讀圖核心、存放、照官網校正名稱），第一次用到才建。"""
@@ -1062,48 +1073,67 @@ class LLMCommands(commands.Cog):
         if cancel_event and cancel_event.is_set():
             return
 
-        generated = await self._askai_generate(inputs, interaction, cancel_event, thinking_msg)
-        if generated is None:
-            return  # 使用者取消、或底層連帶取消（已回覆）
-        result, intel_meta, web_tools = generated
-
-        _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
-        _collect_lookups(question, interaction, intel_meta, web_tools, inputs.claude)
-        # 本地接手時 `_askai_generate` 會把 inputs.claude 換成 None，Claude 那次新跨過的本人門檻照這一份講
-        attempt = inputs.claude
-        fallback = _premium_fallback_note(result) if inputs.claude is not None else None
-        # 跟這位乾爹自己額度有關的（門檻、個人額度用完）另外送只有他看得到的一則：/askai 的回答是公開的
-        private: list[str] = []
-        if fallback:
-            logger.warning("askai 高階沒答 trace=%s kind=%s detail=%s，改用本地模型", trace_id, result.error_kind,
-                           result.error_detail)
-            note = fallback
-            if result.error_kind == "claude_quota" and result.error_detail in PERSONAL_QUOTA_SCOPES:
-                note, private = PREMIUM_LOCAL, [fallback]
-            inputs.model = self.llm_service.resolve_request_model()
-            inputs.system_prompt = load_system_prompt(inputs.model)
-            note_foreground_activity()
-            generated = await self._askai_generate(inputs, interaction, cancel_event, thinking_msg)
+        # 這一題的做檔單一輪：高階題、而且 bot 與發問者在這個頻道都貼得了檔才開（給不給工具再照授權表、開關與格式）。
+        # 放在 inputs 外面：本地接手會把 inputs.claude 換成 None，Claude 那次開的單照做、交在本地的回答底下
+        docs = (askai_documents.document_round(interaction)
+                if model and askai_documents.files_postable(interaction) else None)
+        sent: list = []            # 貼出去的回答那幾則：檔回覆在最後一段底下
+        stopping = False
+        try:
+            generated = await self._askai_generate(inputs, interaction, cancel_event, thinking_msg, documents=docs)
             if generated is None:
-                return
+                return  # 使用者取消、或底層連帶取消（已回覆）
             result, intel_meta, web_tools = generated
-            _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
-            _collect_lookups(question, interaction, intel_meta, web_tools)
 
-        notes = [note] if note else []
-        if attempt is not None:
-            private += [notice_line(n) for n in personal_notices(attempt.notices, interaction.user.id)]
-        # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫，交給 Hermes 的記在 claude）
-        sources = [] if result.error_kind else fallback_sources(
-            [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])],
-            also=inputs.claude.sources if inputs.claude is not None else ())
-        if sources:
-            notes.append(source_note(sources))
-        # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
-        reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
-        await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes)
-        if private:
-            await interaction.followup.send("\n".join(f"-# {line}" for line in private), ephemeral=True)
+            _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
+            _collect_lookups(question, interaction, intel_meta, web_tools, inputs.claude)
+            # 本地接手時 `_askai_generate` 會把 inputs.claude 換成 None，Claude 那次新跨過的本人門檻照這一份講
+            attempt = inputs.claude
+            fallback = _premium_fallback_note(result) if inputs.claude is not None else None
+            # 跟這位乾爹自己額度有關的（門檻、個人額度用完）另外送只有他看得到的一則：/askai 的回答是公開的
+            private: list[str] = []
+            if fallback:
+                logger.warning("askai 高階沒答 trace=%s kind=%s detail=%s，改用本地模型", trace_id, result.error_kind,
+                               result.error_detail)
+                note = fallback
+                if result.error_kind == "claude_quota" and result.error_detail in PERSONAL_QUOTA_SCOPES:
+                    note, private = PREMIUM_LOCAL, [fallback]
+                inputs.model = self.llm_service.resolve_request_model()
+                inputs.system_prompt = load_system_prompt(inputs.model)
+                note_foreground_activity()
+                generated = await self._askai_generate(inputs, interaction, cancel_event, thinking_msg)
+                if generated is None:
+                    return
+                result, intel_meta, web_tools = generated
+                _askai_record(inputs, result, intel_meta=intel_meta, web_tools=web_tools)
+                _collect_lookups(question, interaction, intel_meta, web_tools)
+
+            notes = [note] if note else []
+            # Claude 那次開了單的：回答講一聲哪幾種檔另外貼（改由本地回答時也照講，檔照做）；已經交給交檔處的不講
+            # （等回答等過了上限，沒有回答可以掛，檔已經私訊給本人）
+            if docs is not None:
+                notes += [document_note(order) for order in docs.orders if not order.desk_called]
+            if attempt is not None:
+                private += [notice_line(n) for n in personal_notices(attempt.notices, interaction.user.id)]
+            # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫，交給 Hermes 的記在 claude）
+            sources = [] if result.error_kind else fallback_sources(
+                [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])],
+                also=inputs.claude.sources if inputs.claude is not None else ())
+            if sources:
+                notes.append(source_note(sources))
+            # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
+            reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
+            await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes, sent=sent)
+            if private:
+                await interaction.followup.send("\n".join(f"-# {line}" for line in private), ephemeral=True)
+        except asyncio.CancelledError:
+            # 這裡只有 bot 停機會丟它（按取消、連帶取消都是回 None）：這一輪的單留在表上給重啟收尾，不放行也不取消
+            stopping = True
+            raise
+        finally:
+            if docs is not None and not stopping:
+                # 有貼出回答就放行交檔，一段都沒貼出去（按取消、連帶取消、回答前出錯）就在背景取消這一輪
+                askai_documents.end_round(interaction, docs, sent)
 
     # ── 第 1 段：收集上下文 ────────────────────────────────────────────────
     async def _askai_gather(
@@ -1255,8 +1285,11 @@ class LLMCommands(commands.Cog):
         interaction: discord.Interaction,
         cancel_event: asyncio.Event | None,
         thinking_msg,
+        *,
+        documents: DocumentRound | None = None,
     ):
-        """叫模型（含情報與網搜工具輪）。回傳 (結果, intel_meta, web_tools)；使用者取消或底層連帶取消回 None。"""
+        """叫模型（含情報與網搜工具輪）。回傳 (結果, intel_meta, web_tools)；使用者取消或底層連帶取消回 None。
+        `documents`：這一題的做檔單一輪（高階題交給 Hermes 時才可能給做檔工具；本地接手那次不給）。"""
         target_model = inputs.model
         target_think = self.llm_service.resolve_request_think()
         inputs.think = target_think
@@ -1266,7 +1299,8 @@ class LLMCommands(commands.Cog):
             effort="medium",
         ) if is_claude_model(target_model) else None
         tools = await self.askai_tools(guild=interaction.guild, user=interaction.user, model=target_model,
-                                       trace_id=inputs.trace_id, mention_ids=list(inputs.mention_anchors))
+                                       trace_id=inputs.trace_id, mention_ids=list(inputs.mention_anchors),
+                                       documents=documents)
 
         async def lost() -> None:
             if thinking_msg:
@@ -1329,12 +1363,14 @@ class LLMCommands(commands.Cog):
         Claude 網搜備援算誰的都照他；`mention_ids` 是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串
         （沒給用 trace_id）。`hermes`：這題交給 Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）；
         沒給就照模型決定（Claude 清單上的模型一律交給 Hermes）。`feature`：授權表的哪個功能（乾爹串給 sponsor_chat）；
-        沒給就是 /askai：交給 Hermes 的算高階（askai_premium），其他算本地（askai）。`documents`：乾爹串這一輪的回覆對象與
-        開的單（`DocumentRound`）；給了、乾爹串交給 Hermes、授權表有給、開關 `claude_document_mode` 與 `claude_mode` 開著、
-        有開放的格式，才給做檔工具（記在發問的人、`ref` 那一串）。"""
+        沒給就是 /askai：交給 Hermes 的算高階（askai_premium），其他算本地（askai）。`documents`：這一輪（乾爹串一輪、
+        /askai 高階一題）的回覆對象與開的單（`DocumentRound`）；給了、交給 Hermes、`document_offer` 照這個功能的授權表、
+        開關與設定有開放的格式，才給做檔工具（記在發問的人、`ref` 那一串或這一題；規則的中間幾條照功能換）。"""
         if hermes is None:
             hermes = is_claude_model(model)
-        allowed = tool_access.allowed_tools(feature or ("askai_premium" if hermes else "askai"), _tool_audience(user))
+        # 這一題算授權表的哪個功能：工具、做檔給不給、開哪個功能的單都照它
+        name = feature or ("askai_premium" if hermes else "askai")
+        allowed = tool_access.allowed_tools(name, _tool_audience(user))
         # 查遊戲情報（llm.retrievers.intel → search-mcp）：開關開著才連；連不上就照原本的方式回答。
         # 要不要查、查什麼由模型決定（之前定案：關鍵字觸發會漏掉該查的，見 generate_reply 的工具輪）
         intel_mode = switches.current().askai_intel_search_mode
@@ -1364,18 +1400,24 @@ class LLMCommands(commands.Cog):
                 self_id=str(me.id) if me is not None else None,
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )
-        # 做檔（乾爹串交給 Hermes 時）：工具收單就回，檔在背景做好另外貼在串裡；錢另算、記在發問的乾爹與這一串
+        # 做檔（交給 Hermes 時）：工具收單就回，檔在背景做好另外貼出來；錢另算、記在發問的乾爹與這一串或這一題。
+        # 給不給照 `document_offer`（授權表、開關、設定的格式），狀態面板也照它講
         doc_tools = None
-        if (documents is not None and hermes and feature == "sponsor_chat" and DOCUMENT_TOOL_NAME in allowed
-                and switches.current().claude_document_mode == "on" and switches.current().claude_mode == "on"):
-            doc_settings = document_settings()
-            formats = [fmt for fmt in doc_settings.sponsor_chat if fmt in doc_settings.formats]
-            if formats:
+        if documents is not None and hermes:
+            try:
+                doc_settings = document_settings()
+            except RuntimeError as exc:   # 設定檔讀不到：這一題不給做檔工具，照常回答
+                logger.warning("askai 做檔設定讀不到 trace=%s：%s", trace_id, exc)
+                doc_settings = None
+            offer = document_offer(name, allowed, cfg=doc_settings, switch=switches.current())
+            if offer.formats:
+                middle = ASKAI_DOC_RULES if name == askai_documents.FEATURE else SPONSOR_DOC_RULES
                 # 預扣替這一輪留一件對話工作的預算：工具回了之後 Hermes 還要再送請求寫回答，跟做檔記在同一位乾爹身上
                 doc_tools = DocumentTools(
-                    get_document_orders(), feature="sponsor_chat",
+                    get_document_orders(), feature=name,
                     charge=Charge(SPONSOR, DOCUMENT_FEATURE, user_id=str(user.id), ref=ref or trace_id),
-                    round=documents, formats=formats, instructions=document_rules(formats),
+                    round=documents, formats=offer.formats,
+                    instructions=document_rules(offer.formats, middle=middle),
                     keep_usd=HERMES_SETTINGS.chat_budget_usd)
         return AskaiToolSet(intel_mode=intel_mode, intel_meta={"mode": intel_mode}, web=web_tools, chat=chat_tools,
                             image_session=image_session, documents=doc_tools, hermes=hermes, allowed=allowed)

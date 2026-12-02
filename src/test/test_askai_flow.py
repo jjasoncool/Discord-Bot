@@ -30,6 +30,10 @@
     門檻與用完的原因另送一則只有本人看得到的，公開的回答不帶；
     准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知；
     送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
+  - 高階題的做檔：bot 與發問者在這個頻道都貼得了檔才開這一題的做檔單一輪（交在下指令的頻道、一人一把鍵、互動交給
+    交檔處），本地題不開；開了單的回答（含本地接手的）講一聲哪幾種檔另外貼，交檔處已經拿去交了的（等回答等過了上限）
+    不講；回答貼完放行、回覆對象從最後一段往前排，送到一半出錯放行已貼出的；一段都沒貼出去（按取消、送不出去）在背景
+    取消這一輪；bot 停機時不放行也不取消（留給重啟收尾）；cog 建好時把 /askai 的交檔處登記給做檔服務
 
 hermetic：Discord 互動、檢索、網搜、情報、模型服務全換成假的；不碰網路與資料庫。
 
@@ -46,22 +50,27 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest import mock
 
+import discord
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from commands import askai_documents  # noqa: E402
 from commands import llm_commands as lc  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from llm.client.tool_calls import combine_runners  # noqa: E402
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
 from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
 from services import llm_service  # noqa: E402
+from services.claude_documents import DocOrder, document_note  # noqa: E402
 from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
 from services.hermes_jobs import JobResult  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 from llm.prompt.prompt_builder import build_prompt_bundle  # noqa: E402
 from sys_settings import tool_access  # noqa: E402
+from sys_settings.llm_settings import ClaudeDocuments  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 
@@ -139,8 +148,11 @@ def _interaction():
     members = {1111: asker, 2222: SimpleNamespace(id=2222, display_name="乙", name="yi")}
     me = SimpleNamespace(id=5555, display_name="柔喵", name="bot")   # 錨點取 id 末四碼，太短的 id 不會有錨點
     guild = SimpleNamespace(id=9, name="觀星台", me=me, get_member=lambda uid: members.get(uid))
-    return SimpleNamespace(user=asker, guild=guild, channel=SimpleNamespace(id=77, name="閒聊"),
-                           client=SimpleNamespace(user=me), followup=_Followup())
+    # 權限：bot 與發問者在這個頻道什麼都能做（高階題才貼得了檔、給得了做檔單）；互動沒過期、bot 沒在停機
+    return SimpleNamespace(user=asker, guild=guild, channel=SimpleNamespace(id=77, name="閒聊"), channel_id=77,
+                           app_permissions=discord.Permissions.all(), permissions=discord.Permissions.all(),
+                           is_expired=lambda: False, client=SimpleNamespace(user=me, is_closed=lambda: False),
+                           followup=_Followup())
 
 
 DISCORD_CONTEXT = [
@@ -175,6 +187,10 @@ class _Harness:
         self.intel_connected = False
         self.history = []
         self.sent = []
+        #: 一則回答切成幾段貼出去；`fail_after`：貼完這麼多段後下一段出錯（None＝不出錯）
+        self.parts = 1
+        self.fail_after = None
+        self.posted = 0
         self.file_logs = {}
         self.debug_kwargs = None
         self.image_payload = ["B64"]
@@ -182,9 +198,11 @@ class _Harness:
         self.deleted_calls = []
         self.fallback_charges = []   # Claude 網搜備援記在誰（高階題才會新建）
         self.foreground = 0          # 標記前景（本地大模型）活動幾次
+        # 做檔給不給照功能自己的開關（/askai 高階、乾爹串各一把）：少了欄位會被當成關著，所以都寫出來
         self.switch = SimpleNamespace(askai_web_search_mode=web_mode, askai_intel_search_mode=intel_mode,
                                       askai_rerank_mode="off", askai_chat_search_mode=chat_mode,
-                                      askai_image_read_mode=image_mode)
+                                      askai_image_read_mode=image_mode, claude_mode="off", claude_document_mode="off",
+                                      sponsor_chat_mode="on", askai_premium_mode="on")
         self.chat_tool_kwargs = None
         self.web_tool_kwargs = None
         self.web_tool_calls = [{"kind": "general", "query": "q"}]   # 網搜工具的呼叫紀錄
@@ -240,10 +258,16 @@ class _Harness:
 
     async def _send(self, interaction, text, *, sent=None, **kwargs):
         self.sent.append(text)
-        message = SimpleNamespace(id=900 + len(self.sent))   # 貼出去的那則（有 id 才回覆得到）
-        if sent is not None:
-            sent.append(message)
-        return [message]
+        posted = []
+        for _ in range(self.parts):
+            if self.fail_after == len(posted):
+                raise RuntimeError("這一段送不出去")
+            self.posted += 1
+            message = SimpleNamespace(id=900 + self.posted)   # 貼出去的那則（有 id 才回覆得到）
+            if sent is not None:
+                sent.append(message)
+            posted.append(message)
+        return posted
 
     async def _prepare_image(self, interaction, image):
         return self.image_payload
@@ -302,9 +326,9 @@ class _Harness:
         self.debug_kwargs = kwargs
         return "DEBUG"
 
-    async def run(self, question="今汐怎麼配隊", image=None, cancel_event=None, model=None, note=None):
+    async def run(self, question="今汐怎麼配隊", image=None, cancel_event=None, model=None, note=None, interaction=None):
         # 排隊工作者一定會給 cancel_event（取消按鈕靠它），所以預設也給一個
-        self.interaction = _interaction()
+        self.interaction = interaction or _interaction()
         await self.cog._handle_askai_request(self.interaction, question, image, cancel_event or asyncio.Event(),
                                              model=model, note=note)
         return self
@@ -800,6 +824,8 @@ class _FakeChatJobs:
         self.queued = False
         self.cancelled = False
         self.events = []
+        #: 這件跑到一半時做的事（收到這件的 spec）：模型叫 bot 的工具
+        self.during = None
 
     async def run(self, spec, on_started=None, on_queued=None):
         self.specs.append(spec)
@@ -809,6 +835,8 @@ class _FakeChatJobs:
         if on_started is not None:
             self.events.append("started")
             await on_started("run_1")
+        if self.during is not None:
+            await self.during(spec)
         if self.block is not None:
             try:
                 await self.block.wait()
@@ -818,12 +846,43 @@ class _FakeChatJobs:
         return self.result or JobResult(job_id=spec.job_id, status="completed", output="Hermes 的回答")
 
 
+class _FakeOrders:
+    """做檔服務（`DocumentOrders`）的替身：開單照參數做一張真的 `DocOrder`（不在背景做），取消一輪只記下來。"""
+
+    def __init__(self, settings):
+        self._settings = settings
+        self.opened: list[DocOrder] = []
+        self.cancelled_rounds = []
+
+    def settings(self):
+        return self._settings()
+
+    async def open(self, *, feature, charge, thread_id, formats, title, markdown, reply_targets, keep_usd=0.0,
+                   lock=None, origin=None):
+        order = DocOrder(order_id=f"doc-{len(self.opened) + 1}", feature=feature, charge=charge, thread_id=thread_id,
+                         formats=tuple(formats), reply_targets=list(reply_targets), lock=lock or "", origin=origin,
+                         title=title, markdown=markdown, config=self._settings())
+        self.opened.append(order)
+        return order
+
+    async def cancel_round(self, docs):
+        docs.cancelled = docs.closed = True
+        self.cancelled_rounds.append(docs)
+        return []
+
+
 def _premium_harness(test, **kwargs):
-    """高階題的測試台：Claude 總開關開著，交給 Hermes 的對話工作換成假的（`h.jobs`）。"""
+    """高階題的測試台：Claude 總開關與做檔開關開著，交給 Hermes 的對話工作（`h.jobs`）與做檔服務（`h.orders`）換成
+    假的；做檔的設定是 `h.doc_settings`（預設 /askai 高階沒有開放的格式＝不給做檔工具，要做檔的測試自己給）。"""
     h = _Harness(**kwargs)
     h.switch.claude_mode = "on"
+    h.switch.claude_document_mode = "on"
+    h.doc_settings = ClaudeDocuments()
+    h.orders = _FakeOrders(lambda: h.doc_settings)
     stack = contextlib.ExitStack()
-    for patch in h.patches():
+    for patch in (*h.patches(), mock.patch.object(lc, "document_settings", lambda: h.doc_settings),
+                  mock.patch.object(lc, "get_document_orders", lambda: h.orders),
+                  mock.patch.object(askai_documents, "get_document_orders", lambda: h.orders)):
         stack.enter_context(patch)
     test.addCleanup(stack.close)
     h.jobs = h.cog._hermes_chat = _FakeChatJobs()
@@ -1288,6 +1347,189 @@ class AskaiPostedAnswerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self._send(self._interaction(fail_at=1), sent)
         self.assertEqual([500], [m.id for m in sent], "第二段出錯時第一段已經貼出去了")
+
+
+class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
+    """高階題的做檔單一輪：貼得了檔才給、開了單的回答講一聲、回答貼完放行（回覆最後一段）、沒貼出回答就取消、停機不動。"""
+
+    def _harness(self, *, formats=("docx",), **kwargs):
+        h = _premium_harness(self, **kwargs)
+        h.doc_settings = ClaudeDocuments(askai_premium=formats)
+        h.rounds = []
+        build = askai_documents.document_round
+        self.enterContext(mock.patch.object(askai_documents, "document_round",
+                                            lambda interaction: h.rounds.append(build(interaction)) or h.rounds[-1]))
+        return h
+
+    @staticmethod
+    def make_document(h, formats=("docx",)):
+        """這件工作途中模型叫了做檔工具（經 bot 工具端點替這件跑的那組；這件沒有 bot 的工具就叫不到）。"""
+        h.tool_said = None
+
+        async def during(spec):
+            if spec.tools is not None:
+                h.tool_said = await spec.tools.execute(
+                    "make_document", {"content_markdown": "# 配隊", "title": "配隊", "formats": list(formats)})
+        h.jobs.during = during
+
+    @staticmethod
+    async def settle():
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    async def test_a_premium_question_where_files_can_be_posted_gets_a_round(self):
+        h = self._harness()
+        self.make_document(h)
+        await h.run(question="做成 Word", model=SONNET)
+        (docs,) = h.rounds
+        self.assertEqual((77, [], "askai:1111"), (docs.thread_id, docs.reply_targets, docs.lock),
+                         "交在下指令的頻道、開單時沒有回覆對象、一人一把鍵")
+        self.assertIs(h.interaction, docs.origin)
+        spec = h.jobs.specs[0]
+        self.assertIn("mcp__bot_docs__make_document", spec.allowed_tools)
+        self.assertIn("make_document", spec.tool_names)
+        self.assertIn("這個頻道的人都看得到", spec.instructions, "/askai 自己的做檔規則")
+        (order,) = h.orders.opened
+        self.assertTrue(h.tool_said.startswith("已開始做"))
+        self.assertEqual(("askai_premium", 77, "askai:1111", ("docx",)),
+                         (order.feature, order.thread_id, order.lock, order.formats))
+        self.assertIs(h.interaction, order.origin)
+        self.assertEqual(("claude_document", "1111"), (order.charge.feature, order.charge.user_id))
+        self.assertEqual(spec.charge.ref, order.charge.ref, "跟這題的對話工作記在同一個 trace_id")
+
+    async def test_no_round_where_files_cannot_be_posted_or_for_a_local_question(self):
+        def no_bot_attach(i):
+            i.app_permissions.attach_files = False
+
+        def asker_cannot_attach(i):
+            i.permissions.attach_files = False
+
+        for label, change, model in (("bot 不能附加檔案", no_bot_attach, SONNET),
+                                     ("發問者不能附加檔案", asker_cannot_attach, SONNET),
+                                     ("本地題", None, None)):
+            with self.subTest(label):
+                h = self._harness()
+                self.make_document(h)
+                interaction = _interaction()
+                if change is not None:
+                    change(interaction)
+                await h.run(question="做成 Word", model=model, interaction=interaction)
+                self.assertEqual([], h.rounds, "不開這一輪")
+                self.assertEqual([], h.orders.opened)
+                for spec in h.jobs.specs:
+                    self.assertNotIn("mcp__bot_docs__make_document", spec.allowed_tools)
+                self.assertNotIn("另外貼在下面", h.sent[0])
+
+    async def test_an_opened_order_is_noted_and_handed_over_under_the_last_part(self):
+        h = self._harness(formats=("docx", "pdf"))
+        h.parts = 2
+        self.make_document(h, formats=("docx", "pdf"))
+        await h.run(question="做成 Word 跟 PDF", model=SONNET)
+        (order,) = h.orders.opened
+        self.assertIn(f"-# {document_note(order)}", h.sent[0], "回答講一聲哪幾種檔另外貼")
+        self.assertIn("Word、PDF 另外貼在下面", h.sent[0])
+        self.assertTrue(order.handed_over.is_set(), "回答貼完就放行交檔")
+        self.assertEqual([902, 901], order.reply_targets, "回覆對象從最後一段往前排：最後一段被刪了就回覆前一段")
+        await self.settle()
+        self.assertEqual([], h.orders.cancelled_rounds)
+
+    async def test_an_order_the_desk_already_took_is_not_noted(self):
+        """等回答等過了上限、交檔處已經把檔私訊給本人的單，回答不再說「另外貼在下面」；還在等的照講。"""
+        for formats in (("docx",), ("docx", "pdf")):
+            with self.subTest(formats=formats):
+                h = self._harness(formats=formats)
+
+                async def during(spec, h=h, formats=formats):
+                    for fmt in formats:
+                        await spec.tools.execute(
+                            "make_document", {"content_markdown": "# 配隊", "title": "配隊", "formats": [fmt]})
+                    h.orders.opened[0].desk_called = True   # 等過了上限，交檔處已經私訊交了
+
+                h.jobs.during = during
+                await h.run(question="做成檔", model=SONNET)
+                self.assertEqual(len(formats), len(h.orders.opened))
+                taken, *waiting = h.orders.opened
+                self.assertNotIn(document_note(taken), h.sent[0], "已經交了：不說另外貼")
+                if waiting:
+                    self.assertIn(f"-# {document_note(waiting[0])}", h.sent[0], "還在等的照講")
+                else:
+                    self.assertNotIn("另外貼在下面", h.sent[0])
+
+    async def test_cancelling_cancels_the_round_in_the_background(self):
+        h = self._harness()
+        h.jobs.block = asyncio.Event()
+        self.make_document(h)
+        cancel = asyncio.Event()
+        run = asyncio.create_task(h.run(question="做成 Word", model=SONNET, cancel_event=cancel))
+        for _ in range(200):
+            if h.orders.opened or run.done():
+                break
+            await asyncio.sleep(0)
+        cancel.set()
+        await asyncio.wait_for(run, timeout=5)
+        await self.settle()
+        self.assertEqual([], h.sent)
+        self.assertEqual(h.rounds, h.orders.cancelled_rounds, "一段回答都沒貼出去：這一輪在背景取消")
+        self.assertFalse(h.orders.opened[0].handed_over.is_set(), "沒放行交檔")
+
+    async def test_the_local_answer_carries_the_note_and_gets_the_files(self):
+        h = self._harness()
+        self.make_document(h)
+        h.jobs.result = JobResult("j", "completed", output="", failure=("claude_unavailable", "job_budget"))
+        await h.run(question="做成 Word", model=SONNET)
+        self.assertEqual(["主模型"], [c["model"] for c in h.llm.calls], "Claude 沒答：本地接手")
+        self.assertIn("💬 **回答：** 回答在這", h.sent[0])
+        (order,) = h.orders.opened
+        self.assertIn(f"-# {document_note(order)}", h.sent[0], "Claude 那次開的單照做，本地的回答照樣講一聲")
+        self.assertEqual([901], order.reply_targets, "交在本地的回答底下")
+
+    async def test_a_send_error_hands_over_what_was_posted_or_cancels_when_nothing_was(self):
+        for fail_after, posted in ((1, [901]), (0, [])):
+            with self.subTest(fail_after=fail_after):
+                h = self._harness()
+                self.make_document(h)
+                h.parts, h.fail_after = 2, fail_after
+                with self.assertRaises(RuntimeError):
+                    await h.run(question="做成 Word", model=SONNET)
+                await self.settle()
+                (order,) = h.orders.opened
+                if posted:
+                    self.assertEqual(posted, order.reply_targets, "第二段出錯：回覆已經貼出去的那段")
+                    self.assertEqual([], h.orders.cancelled_rounds)
+                else:
+                    self.assertFalse(order.handed_over.is_set())
+                    self.assertEqual(h.rounds, h.orders.cancelled_rounds, "一段都沒貼出去：取消這一輪")
+
+    async def test_a_shutdown_leaves_the_round_for_the_restart(self):
+        h = self._harness()
+        h.jobs.block = asyncio.Event()
+        self.make_document(h)
+        run = asyncio.create_task(h.run(question="做成 Word", model=SONNET))
+        for _ in range(200):
+            if h.orders.opened or run.done():
+                break
+            await asyncio.sleep(0)
+        run.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(run, timeout=5)
+        h.jobs.block.set()
+        await self.settle()
+        (order,) = h.orders.opened
+        self.assertEqual([], h.orders.cancelled_rounds, "停機時不取消：單留在表上給重啟收尾")
+        self.assertFalse(order.handed_over.is_set(), "也不放行")
+        self.assertFalse(h.rounds[0].closed)
+
+    def test_the_cog_registers_the_askai_desk(self):
+        desks = []
+        orders = SimpleNamespace(set_desk=lambda feature, desk: desks.append((feature, desk)))
+        bot = SimpleNamespace()
+        with mock.patch.object(lc, "LLMService", lambda: SimpleNamespace()), \
+                mock.patch.object(lc, "get_document_orders", lambda: orders):
+            lc.LLMCommands(bot)
+        self.assertEqual(["askai_premium"], [feature for feature, _desk in desks])
+        desk = desks[0][1]
+        self.assertIsInstance(desk, askai_documents.AskaiDocumentDesk)
+        self.assertIs(bot, desk.client)
 
 
 if __name__ == "__main__":

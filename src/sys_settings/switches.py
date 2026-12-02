@@ -72,8 +72,10 @@ class Switches(BaseModel):
     #: 乾爹串（AI 私聊第一階段，`llm.sponsor.thread_chat`）：off＝串裡講話只回一句暫停中、面板不開新串；on＝照常
     #: （要 claude_mode 也開著才用 Claude，不然由本地接手）
     sponsor_chat_mode: Literal["off", "on"] = "off"
-    #: 乾爹串的 Claude 做檔（services.claude_documents）：on＝乾爹明講要 Word、PDF、簡報時，她把整理好的內容交給 Claude
-    #: 做成檔、另外貼在串裡，錢另算、記在那位乾爹；off＝不給做檔工具。要 claude_mode、sponsor_chat_mode 也開著
+    #: Claude 做檔（services.claude_documents；乾爹串與 /askai 高階）：on＝乾爹明講要 Word、PDF、簡報時，她把整理好的內容
+    #: 交給 Claude 做成檔另外貼出來（乾爹串貼在串裡；/askai 回覆在公開的回答底下、花費只給本人看），錢另算、記在那位乾爹；
+    #: off＝不給做檔工具。要 claude_mode 也開著；乾爹串要 sponsor_chat_mode，/askai 要 askai_premium_mode 開著、
+    #: llm_runtime_config.json 的 claude.documents.askai_premium 有格式
     claude_document_mode: Literal["off", "on"] = "off"
     #: 交辦研究（`llm.sponsor.research`，乾爹在串裡用 /research 下單、Hermes 跑）：off＝不收單（排著的照跑）；on＝收單
     #: （要 claude_mode 也開著）

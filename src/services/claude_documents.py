@@ -4,10 +4,10 @@
   （上游錯誤的分類與通知，跟轉送端點同一份）、`services.llm_service`（輸入估計、Claude 狀態）、`sys_settings.llm_settings`
   （`claude.documents`、價目、金鑰）、`sys_settings.hermes_settings`（上游網址、等下一塊資料的上限：跟轉送端點打同一個上游）、
   `sys_settings.switches`、`sys_settings.paths`、`utils.hot_files`、`utils.pg_store`、`utils.owner_alerts`、`utils.background_tasks`、
-  `llm.client.tool_calls`（解析工具參數）、aiohttp。上層：建做檔工具的指令層（`commands.llm_commands`）、交檔的地方
-  （乾爹串的 `llm.sponsor.thread_chat`、/askai 高階的 `commands.askai_documents`：交檔的介面、交檔那則與回答小字的字）、
-  登記交檔的地方與重啟收尾（`commands.sponsor_commands`）、工具宣告（`discord_bot`）、bot 的工具端點
-  （`services.hermes_tools`：工具名）；之後交辦研究也用同一份（`feature="research"`）。
+  `llm.client.tool_calls`（解析工具參數）、aiohttp。上層：建做檔工具的指令層（`commands.llm_commands`：乾爹串與
+  /askai 高階）、交檔的地方（乾爹串的 `llm.sponsor.thread_chat`、/askai 高階的 `commands.askai_documents`：交檔的介面、
+  交檔那則與回答小字的字）、登記交檔的地方與重啟收尾（`commands.sponsor_commands`）、工具宣告（`discord_bot`）、bot 的
+  工具端點（`services.hermes_tools`：工具名）；之後交辦研究也用同一份（`feature="research"`）。
   下層：Anthropic 的 Messages API（串流）與 Files API。
 
 介面：

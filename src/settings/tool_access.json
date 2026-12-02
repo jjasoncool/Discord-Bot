@@ -3,7 +3,7 @@
   "_categories 可以填": [
     "local：本機——遊戲情報搜尋 search、讀全文 fetch、聊天紀錄搜尋 chat_search、讀圖 read_images",
     "network：出網——網路搜尋 internet_search、讀網頁 read_webpage；查詢字與網址送出前先過群友名字檢查",
-    "paid_model：外部付費模型——Claude 做檔 make_document（只有乾爹串）；要 claude_mode、claude_document_mode 開著、花費記在叫它的人、Claude 用不了就直接回做不了"
+    "paid_model：外部付費模型——Claude 做檔 make_document（乾爹串、/askai 高階）；要 claude_mode、claude_document_mode 開著、花費記在叫它的人、Claude 用不了就直接回做不了"
   ],
   "_對象可以填": [
     "owner：群主",
@@ -24,9 +24,9 @@
     "everyone": {"categories": ["local", "network"], "except": ["read_webpage"]}
   },
 
-  "_askai_premium": "/askai 高階（交給 Hermes 的對話）。改了這列或 sponsor_chat，config/hermes/chat/config.yaml 的 include 要跟著改、重啟 hermes（測試核對兩邊一致）；讀網頁跟網路搜尋同一個開關（askai_web_search_mode 是 tool 才有）",
+  "_askai_premium": "/askai 高階（交給 Hermes 的對話）。改了這列或 sponsor_chat，config/hermes/chat/config.yaml 的 include 要跟著改、重啟 hermes（測試核對兩邊一致）；讀網頁跟網路搜尋同一個開關（askai_web_search_mode 是 tool 才有）；做檔另外算錢（開關 claude_document_mode，llm_runtime_config.json 的 claude.documents.askai_premium 有格式才給）",
   "askai_premium": {
-    "sponsor": {"categories": ["local", "network"], "except": []}
+    "sponsor": {"categories": ["local", "network", "paid_model"], "except": []}
   },
 
   "_sponsor_chat": "乾爹串（交給 Hermes 的對話；Claude 用不了改由本地接手時也是這列，本地模型沒有讀網頁、做檔）；做檔另外算錢（開關 claude_document_mode）",

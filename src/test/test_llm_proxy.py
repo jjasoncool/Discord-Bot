@@ -22,7 +22,7 @@
     Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算；沒設轉送權杖就不掛路由
     對話工作帶的附圖（Hermes 直接放進主請求）原樣送上游、工具照樣把關。
     對話工作叫 bot 的工具：號碼牌的鍵只算工具宣告裡型別是字串的參數（做檔的 formats 被 Hermes 從字串改成陣列照樣認得）；
-    讀不懂的工具參數 log 只記長度、不記內容；/askai 高階的請求帶了做檔工具（授權表沒給）轉送前拿掉、不拒絕
+    讀不懂的工具參數 log 只記長度、不記內容；/askai 高階的請求帶了做檔工具（這一題沒給做檔）轉送前拿掉、不拒絕
     對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
     還少著不再記，帶回來就解除；交辦研究不看；不帶工具的請求只在對話裡還沒叫過工具時算（輪數用完要它總結的那次不看）
     交辦研究、夜間（Hermes 預設 profile）：授權表沒給的 MCP 工具與 Hermes 自動加的通用工具拿掉、照送；技能與待辦以外的
@@ -905,10 +905,12 @@ class RelayChatToolTests(RelayTestBase):
         self.assertEqual(403, response.status, "別的條目本來就不該在對話工作裡")
 
     async def test_premium_askai_drops_the_document_tool_without_refusing(self):
-        """/askai 高階跟乾爹串共用 Hermes 的對話設定：請求裡有做檔工具，但授權表只給乾爹串，轉送前拿掉、照常送。"""
+        """/askai 高階跟乾爹串共用 Hermes 的對話設定：請求裡有做檔工具，但這一題沒給做檔（沒有開放的格式、頻道貼不了檔：
+        這件放行的是授權表給的、少了做檔），轉送前拿掉、照常送。"""
         from sys_settings import tool_access
 
-        self.job.allowed_tools = tool_access.wire_names(tool_access.allowed_tools("askai_premium", "sponsor"))
+        granted = tool_access.allowed_tools("askai_premium", "sponsor") - {"make_document"}
+        self.job.allowed_tools = tool_access.wire_names(granted)
         response = await self.post(self.body(tools=self.tools("mcp__intel__search", "mcp__bot_docs__make_document")))
         self.assertEqual(200, response.status)
         self.assertEqual(["mcp__intel__search"], [t["name"] for t in self.upstream.requests[-1][1]["tools"]])
