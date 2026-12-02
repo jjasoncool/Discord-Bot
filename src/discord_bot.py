@@ -61,6 +61,7 @@ COMMAND_MODULES = [
     'commands.music_commands',
     'commands.owner_alert_commands',
     'commands.periodic_reminder_commands',
+    'commands.personality_commands',
     'commands.rollcall_commands',
     'commands.shop_commands',
     'commands.sponsor_commands',

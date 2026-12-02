@@ -4,7 +4,7 @@
   八張表在分區 `knowledge`（`knowledge.terms`、`aliases`、`senses`、`evidence`、`events`、`entities`、`runs`、
   `sightings`）；
   不 import discord。上層：`llm.ambient.ambient_knowledge`（白天收候選、早晚兩輪組工作包與寫回、本地補寫、到期重查與熱度、
-  排程、發布、比對）、`commands.llm_commands.PersonalityCommands`（主控台的本週新升的、照跑不寫會升的、退回）、
+  排程、發布、比對）、`commands.personality_commands.PersonalityCommands`（主控台的本週新升的、照跑不寫會升的、退回）、
   `commands.admin_status`（狀態面板重測：各種最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）。
 
 介面：

@@ -370,7 +370,7 @@ class NoHomeGuildTests(unittest.IsolatedAsyncioTestCase):
             run_once.assert_not_awaited()
 
     async def test_starting_a_persona_test_from_dms(self):
-        from commands.llm_commands import PersonalityCommands
+        from commands.personality_commands import PersonalityCommands
         from utils.discord_members import GUILD_LOADING, NO_HOME_GUILD
         for guilds, expected in (([self.shell], GUILD_LOADING), (self.two, NO_HOME_GUILD)):
             reply = await PersonalityCommands.start_persona_test(None, make_interaction(guilds=guilds), SimpleNamespace(id=7))

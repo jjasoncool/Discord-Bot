@@ -77,7 +77,7 @@ logger = logging.getLogger(__name__)
 CONSOLE_TEMPLATE = r"console:(?P<screen>[a-z_]+)(?::(?P<action>[a-z][a-z0-9_]*))?(?::(?P<page>\d+))?"
 LEGACY_TEMPLATE = (r"(?P<action>role_manager|set_channel|bot_status|list_channels|list_roles|"
                    r"set_role_permissions|list_role_permissions|remove_role_permissions)")
-#: 日記與人格測試的 cog 名稱（`commands.llm_commands` 裡 /askai 與這兩個指令是兩個 cog）
+#: 日記、人格測試與夜間資料庫的 cog 名稱（`commands.personality_commands` 的 cog）
 AI_COG = "PersonalityCommands"
 #: 誰能用；要放寬到管理員只改這裡（私訊裡只放得了群主）
 _ACCESS = dict(owner_only=True, allow_dm=True)

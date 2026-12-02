@@ -13,7 +13,7 @@
   `llm.retrievers.chat_search`（群裡第一次出現）、`services.search.text`（網頁轉文字與比對用的正規化）、`utils.safe_fetch`
   （抓網頁佐證）、`services.relay` 的各監看（早上讀爬蟲）、`llm.client.gpu_gate`（本地補寫讓路給前景）、`utils.owner_alerts`、
   `settings.channel_registry`（夜間不讀的頻道）。上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
-  把回傳的幾行交給 `generate_reply(knowledge_context=)`；主控台（`commands.llm_commands.PersonalityCommands`）退回叫
+  把回傳的幾行交給 `generate_reply(knowledge_context=)`；主控台（`commands.personality_commands.PersonalityCommands`）退回叫
   `invalidate`、清單用 `category_label`；狀態面板（`commands.admin_status`）讀 `snapshot`、`last_outcomes`，兩邊都先問
   `switched_off`；`discord_bot` 掛 `schedule_loop`；04:00 維護（`llm.persona.daily_maintenance`）
   第 ⑤ 步叫 `collect_slang`、第 ⑥ 步叫 `local_drafts`。

@@ -9,6 +9,7 @@
   按鈕的；點名面板、警報私訊、別人的不動）；每個畫面的 custom_id 不重複（`screen_view` 擋）；
   只有群主能用（選單、每顆按鈕、每個表單都擋）；私訊裡用 bot 唯一的伺服器，不只一個就請到伺服器裡操作
 - 機器人狀態、頻道設定直接畫在主控台那一則上；角色管理交給 ManagementCommands 畫在同一則上；模組沒載入要講
+- 主控台照名字找的 AI cog 要對得上真的類別，定義它的模組要登記在 bot 的 `COMMAND_MODULES`
 - 伺服器資訊：列出頻道、列出身份組是分頁畫面（一頁一頁翻、每頁都放得下、一個不漏不重、分組標題跟著頁走），不連發訊息
 - 文章轉發：監控狀態寫在畫面上；測 API 先選哪個、處理中、結果換成一頁文字；重送一篇用表單、結果寫回畫面；巴哈同步結果寫回畫面
 - AI：本週新升的知識一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁、退回後重列回第一頁，開關關著不讀資料庫；
@@ -657,7 +658,7 @@ class ScreenTests(ConsoleTestBase):
     async def test_the_ai_cog_lists_and_reverts_through_the_store(self):
         """主控台叫的兩個方法：照近 7 天撈、整理成一行；退回只改狀態（群主手動）、改到才叫白天比對重讀。"""
         from datetime import datetime, timedelta, timezone
-        from commands import llm_commands
+        from commands import personality_commands
         from llm.storage.knowledge_store import KnowledgeStoreError
         from sys_settings.time_settings import APP_TZ
 
@@ -672,16 +673,16 @@ class ScreenTests(ConsoleTestBase):
         reverts = []
         store = SimpleNamespace(promoted_since=promoted_since,
                                 set_sense_status=lambda sid, status, *, actor: reverts.append((sid, status, actor)) or True)
-        cog = llm_commands.PersonalityCommands(bot=None)
+        cog = personality_commands.PersonalityCommands(bot=None)
         cog.knowledge_store = store
-        self.enterContext(mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=False))
+        self.enterContext(mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=False))
         entries = await cog.knowledge_promoted(now=now)
         self.assertEqual(seen["since"], now - timedelta(days=7))
         self.assertEqual([(e.sense_id, e.term) for e in entries], [(7, "何意味")])
         self.assertTrue(entries[0].line.startswith("何意味（梗，11/25 15:10 升）：群裡拿來很"), "資料庫回的時刻換成台灣時間")
         self.assertTrue(entries[0].line.endswith("…"), "長的截掉")
 
-        with mock.patch.object(llm_commands.ambient_knowledge, "invalidate") as invalidate:
+        with mock.patch.object(personality_commands.ambient_knowledge, "invalidate") as invalidate:
             self.assertIn("退回了", await cog.revert_knowledge(7))
             self.assertEqual(reverts, [(7, "reverted", "manual")])
             invalidate.assert_called_once_with([7])
@@ -694,13 +695,13 @@ class ScreenTests(ConsoleTestBase):
 
         store.promoted_since = broken
         store.set_sense_status = broken
-        with self.assertLogs(llm_commands.logger, "WARNING"):
+        with self.assertLogs(personality_commands.logger, "WARNING"):
             self.assertEqual("⚠️ 夜間資料庫讀不到（看 log）。", await cog.knowledge_promoted(now=now))
             self.assertIn("退回失敗", await cog.revert_knowledge(7))
 
     async def test_dry_run_lists_what_would_be_promoted_without_revert_buttons(self):
         from datetime import datetime, timedelta
-        from commands import llm_commands
+        from commands import personality_commands
         from sys_settings.time_settings import APP_TZ
 
         now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
@@ -710,10 +711,10 @@ class ScreenTests(ConsoleTestBase):
                 {"mode": "on", "started_at": now, "detail": {"items": [dict(items[0], term="寫入模式的")]}}]
         store = SimpleNamespace(runs_since=lambda since, **kw: runs,
                                 promoted_since=mock.Mock(side_effect=AssertionError("照跑不寫沒有新升的")))
-        cog = llm_commands.PersonalityCommands(bot=None)
+        cog = personality_commands.PersonalityCommands(bot=None)
         cog.knowledge_store = store
-        self.enterContext(mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=False))
-        self.enterContext(mock.patch.object(llm_commands.switches, "current",
+        self.enterContext(mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=False))
+        self.enterContext(mock.patch.object(personality_commands.switches, "current",
                                             return_value=SimpleNamespace(knowledge_mode="dry_run")))
         text = await cog.knowledge_promoted(now=now)
         self.assertIsInstance(text, str)
@@ -729,17 +730,17 @@ class ScreenTests(ConsoleTestBase):
         """開關是 on、開寫入的守門還在照跑不寫（晚數不夠、備份沒成功）：這週沒有新升的，改列最近照跑不寫記下會升的，
         畫面說明也是照跑不寫。最近一輪已經寫入了，就照資料庫列（這週沒升就說沒有）。"""
         from datetime import datetime, timedelta
-        from commands import llm_commands
+        from commands import personality_commands
         from sys_settings.time_settings import APP_TZ
 
         now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
         item = {"term": "何意味", "category": "meme", "meaning": "原意", "usage": "", "promote": True}
         runs = [{"mode": "dry_run", "started_at": now - timedelta(days=1), "detail": {"items": [item]}}]
         store = SimpleNamespace(runs_since=lambda since, **kw: runs, promoted_since=lambda since: [])
-        cog = llm_commands.PersonalityCommands(bot=None)
+        cog = personality_commands.PersonalityCommands(bot=None)
         cog.knowledge_store = store
-        self.enterContext(mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=False))
-        self.enterContext(mock.patch.object(llm_commands.switches, "current",
+        self.enterContext(mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=False))
+        self.enterContext(mock.patch.object(personality_commands.switches, "current",
                                             return_value=SimpleNamespace(knowledge_mode="on")))
         text = await cog.knowledge_promoted(now=now)
         self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意", text)
@@ -748,29 +749,39 @@ class ScreenTests(ConsoleTestBase):
         self.assertEqual([], await cog.knowledge_promoted(now=now), "最近一輪寫入了：照資料庫列")
 
         self.cogs[admin_console.AI_COG] = SimpleNamespace(knowledge_promoted=mock.AsyncMock(
-            return_value=llm_commands.WouldPromote("照跑不寫的結果（還沒寫進資料庫，所以沒有退回鈕）：\n1. 何意味")))
+            return_value=personality_commands.WouldPromote("照跑不寫的結果（還沒寫進資料庫，所以沒有退回鈕）：\n1. 何意味")))
         view = self.view(await self.press("console:ai:knowledge"))
         self.assertIn("照跑不寫中", layout_text(view), "說明照清單本身換，不看開關")
         self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"])
 
     async def test_the_ai_cog_does_not_touch_the_tables_while_switched_off(self):
         """開關都關著：清單與退回都不碰資料庫（碰了就會在正式庫建表），回一句說明。"""
-        from commands import llm_commands
-        cog = llm_commands.PersonalityCommands(bot=None)
+        from commands import personality_commands
+        cog = personality_commands.PersonalityCommands(bot=None)
         cog.knowledge_store = SimpleNamespace(promoted_since=mock.Mock(side_effect=AssertionError("不該讀")),
                                               set_sense_status=mock.Mock(side_effect=AssertionError("不該寫")))
-        with mock.patch.object(llm_commands.ambient_knowledge, "switched_off", return_value=True):
-            self.assertEqual(llm_commands.KNOWLEDGE_OFF, await cog.knowledge_promoted())
-            self.assertEqual(llm_commands.KNOWLEDGE_OFF, await cog.revert_knowledge(7))
+        with mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=True):
+            self.assertEqual(personality_commands.KNOWLEDGE_OFF, await cog.knowledge_promoted())
+            self.assertEqual(personality_commands.KNOWLEDGE_OFF, await cog.revert_knowledge(7))
 
     def test_ai_cog_name_matches_the_real_cog(self):
-        """日記與人格測試在 llm_commands 的第二個 cog：主控台查的名字要對得上真的類別，方法也要在那上面。"""
-        from commands import llm_commands
-        self.assertEqual(admin_console.AI_COG, llm_commands.PersonalityCommands.__cog_name__)
+        """日記與人格測試在 `commands.personality_commands`：主控台查的名字要對得上真的類別，方法也要在那上面；
+        定義它的模組要登記在 `COMMAND_MODULES`，不然主控台只會回「模組沒有載入」（gate 只查清單上的字串找得到，
+        不查該登記的有沒有登記）。清單用 AST 讀：import discord_bot 會設 log、讀環境變數。"""
+        import ast
+        from commands import llm_commands, personality_commands
+        cog = personality_commands.PersonalityCommands
+        self.assertEqual(admin_console.AI_COG, cog.__cog_name__)
         for name in ("write_diary_now", "start_persona_test", "run_diary", "run_persona_test", "knowledge_promoted",
                      "revert_knowledge"):
-            self.assertTrue(hasattr(llm_commands.PersonalityCommands, name), name)
+            self.assertTrue(hasattr(cog, name), name)
         self.assertFalse(hasattr(llm_commands.LLMCommands, "write_diary_now"))
+
+        with open(os.path.join(SRC_DIR, "discord_bot.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        modules = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                       and any(isinstance(t, ast.Name) and t.id == "COMMAND_MODULES" for t in node.targets))
+        self.assertIn(cog.__module__, modules, "主控台照名字找的 cog 要跟著 bot 載入")
 
     def test_cog_methods_the_console_calls_exist(self):
         """主控台用名字叫各 cog 的方法：改名就會變成按了沒反應，這裡釘住。"""
@@ -781,8 +792,8 @@ class ScreenTests(ConsoleTestBase):
         self.assertTrue(hasattr(management_commands.ManagementCommands, "open_roles"))
         self.assertTrue(hasattr(article_commands.ApiTestReport, "text"))
         import inspect
-        from commands import llm_commands
-        self.assertEqual(inspect.signature(llm_commands.PersonalityCommands.write_diary_now).return_annotation, str,
+        from commands import personality_commands
+        self.assertEqual(inspect.signature(personality_commands.PersonalityCommands.write_diary_now).return_annotation, str,
                          "主控台把回傳當結果一句私訊出去")
 
     # ── 幽靈點名 ──
