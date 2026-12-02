@@ -31,7 +31,8 @@
     不動（還在做的、剛收完但讀到的表還是舊的）；這個行程收完、最後那次寫表沒寫進去的，下一次收尾時補寫，不當成沒交、
     不再交一次
   - 刪串：關上游、照已收的用量結算、刪檔、不交檔、記取消；停機時的取消不收尾（表上留著做檔中、預扣留著）；取消剛好撞上
-    結算或撤銷時等它做完，不結第二次、不誤報、預扣不會一直掛著
+    結算或撤銷時等它做完，不結第二次、不誤報、預扣不會一直掛著；開成的同一刻就刪串（背景那件還沒跑第一步）也一樣
+    撤銷預扣、記取消、不再佔著這串；停一張單回的「這次停在交檔之前」只在還沒交給交檔的地方時是真
   - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求
   - 工具：參數驗證（太長、不認得的格式、沒開放的格式、formats 給字串也收、沒給是 Word）；開成時這一輪多一張單；回的是
     一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔
@@ -1238,6 +1239,70 @@ class CancelTests(DocTestBase):
         self.assertEqual(cd.MAKING, self.store.rows[order.order_id]["status"])
         self.assertEqual([cu.RESERVED], [r["status"] for r in self.document_rows()], "預扣留著，重啟後照預扣額結算")
         self.assertEqual([], self.upstream.deletes)
+
+    async def test_deleting_the_thread_right_after_the_open_still_closes_the_order(self):
+        """開成的同一刻就刪串（背景那件還沒跑第一步）：直接取消那件的話連收尾都不跑，預扣一直掛著、表上留著做檔中、
+        這串一直被佔著。"""
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        order = await self.open()
+        self.assertIsInstance(order, cd.DocOrder, order)
+        self.assertFalse(order.started, "背景那件還沒跑第一步")
+        async with asyncio.timeout(5):
+            await self.orders.cancel_thread(THREAD)
+        self.assertTrue(order.task.done())
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()], "預扣撤銷")
+        self.assertEqual(cd.CANCELLED, self.store.rows[order.order_id]["status"])
+        self.assertIsNotNone(self.store.rows[order.order_id]["finished_at"])
+        self.assertIsNone(self.orders.active(THREAD), "不再佔著這串")
+        self.assertEqual(0, self.orders.busy("sponsor_chat"))
+        self.assertEqual([], self.upstream.requests, "沒送出")
+        self.assertEqual([], self.desk.deliveries)
+
+    async def test_stopping_an_order_says_whether_it_was_stopped_before_delivery(self):
+        """回傳值只有這次停在交檔之前才是真：已經交給交檔的地方、已經收完、還在開單的都不是（呼叫端照它決定要不要
+        再跟本人講一次花費）。"""
+        self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
+        making = await self.open()
+        await asyncio.wait_for(self.upstream.pinging.wait(), 5)
+        async with asyncio.timeout(5):
+            self.assertTrue(await self.orders.cancel_order(making), "做到一半停下")
+
+        just_opened = await self.open()
+        async with asyncio.timeout(5):
+            self.assertTrue(await self.orders.cancel_order(just_opened), "開成的同一刻停下")
+
+        posted, gate = asyncio.Event(), asyncio.Event()
+
+        class SlowDesk(FakeDesk):
+            async def deliver(self, order, delivery):
+                result = await super().deliver(order, delivery)
+                posted.set()
+                await gate.wait()   # 公開那則貼了、還在送只給本人的那則
+                return result
+
+        self.orders.set_desk("sponsor_chat", SlowDesk())
+        self.upstream.scripts.append(made("file_1"))
+        self.upstream.add_file("file_1", "document.docx")
+        delivering = await self.open()
+        delivering.hand_over((22,))
+        await asyncio.wait_for(posted.wait(), 5)
+        async with asyncio.timeout(5):
+            self.assertFalse(await self.orders.cancel_order(delivering), "已經交給交檔的地方")
+
+        self.orders.set_desk("sponsor_chat", self.desk)
+        self.upstream.scripts.append(made("file_2"))
+        self.upstream.add_file("file_2", "document.docx")
+        closed = await self.make()
+        self.assertEqual(1, len(self.desk.deliveries))
+        async with asyncio.timeout(5):
+            self.assertFalse(await self.orders.cancel_order(closed), "已經收完")
+        self.assertEqual(1, len(self.desk.deliveries), "收完的不再交一次")
+
+        opening = cd.DocOrder(order_id="doc-opening", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
+                              formats=("docx",))
+        self.assertFalse(await self.orders.cancel_order(opening), "還在開單：開完看到取消自己撤")
+        self.assertTrue(opening.cancelled_by_owner)
 
 
 # ── 給模型叫的工具 ──

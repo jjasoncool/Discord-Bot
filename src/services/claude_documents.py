@@ -23,7 +23,8 @@
   - `setup_problems(cfg, formats=)`：設定缺了什麼（開單前與狀態面板的重測用）。
   - `set_desk(feature, desk)`：登記那個功能交檔的地方（`DocumentDesk`）。
   - `active(thread_id)`：這串還沒交完的那張；`busy(feature)`：那個功能正在做的張數。
-  - `cancel_thread(thread_id)`：串被刪了：關上游、照已收的用量結算、刪檔、不交檔。
+  - `cancel_order(order)`：停下一張單（關上游、照已收的用量結算、刪檔、不交檔），回這次是不是停在交檔之前；
+    `cancel_thread(thread_id)`：串被刪了，停下這串的單。
   - `recover()`：啟動時收上次沒做完、沒交的單；`sweep()`：刪結束一小時還留在 Anthropic 的檔，順便 `recover`。
 - `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象；`finish(answer_ids)` 放行交檔。
 - `DocumentTools`：給模型叫的那一組工具（`llm.client.tool_calls.ToolRunner`），開單就回；`keep_usd` 交給 `open`。
@@ -679,6 +680,8 @@ class DocOrder:
     desk_called: bool = False
     handed_over: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     task: Optional[asyncio.Task] = field(default=None, repr=False)
+    #: 背景那件已經跑進接取消的那段：之後才取消得到收尾。還沒跑第一步的 task 被取消，連 finally 都不會跑
+    started: bool = False
     cancelled_by_owner: bool = False
     #: 開單時讀的規則與設定：一張單從頭到尾用同一份，做到一半改設定不會兩種格式照不同的規矩做
     rules: str = field(default="", repr=False)
@@ -1157,6 +1160,12 @@ class DocumentOrders:
             async with self._session() as session:
                 files = self._files(session, cfg)
                 try:
+                    # 設旗標與看取消之間不能有 await：在這之前被要求取消的單 task 沒被取消（見 `cancel_order`），在這裡收
+                    order.started = True
+                    if order.cancelled_by_owner:
+                        await self._close_out(files, order, CANCELLED)
+                        logger.info("Claude 做檔 %s：還沒開始做就取消了", order.order_id)
+                        return
                     status = await self._produce(session, files, order, cfg)
                 except asyncio.CancelledError:
                     if not order.cancelled_by_owner:
@@ -1529,19 +1538,25 @@ class DocumentOrders:
 
     # ── 刪串、重啟收尾、清殘檔 ──
 
-    async def cancel_thread(self, thread_id: int) -> None:
-        """串被刪了：這串的單關上游、照已收的用量結算（沒有就撤銷）、刪檔、不交檔。"""
-        order = self.active(thread_id)
-        if order is None:
-            return
+    async def cancel_order(self, order: DocOrder) -> bool:
+        """停下一張單：關上游、照已收的用量結算（沒有就撤銷）、刪檔、不交檔、記取消；等它收完。回這次是不是把它停在
+        交檔之前（叫的時候還沒收完、收完時還沒交給交檔的地方）：已經交過、自己收完的回 False，呼叫端不必再講一次花費。"""
         already = order.cancelled_by_owner
         order.cancelled_by_owner = True
         task = order.task
         if task is None or task.done():
-            return   # 還在開單：開完看到取消就自己撤
-        if not already:
+            return False   # 還在開單：開完看到取消就自己撤；或已經收完
+        if order.started and not already:
+            # 還沒開始跑的不取消：直接取消，協程一行都不跑、收尾全部跳過（預扣掛著、表上留做檔中）；它開始跑時會看到旗標
             task.cancel()   # 再取消一次會打斷正在收尾的那次
         await asyncio.wait({task})
+        return not order.desk_called
+
+    async def cancel_thread(self, thread_id: int) -> None:
+        """串被刪了：這串的單照 `cancel_order` 停下來。"""
+        order = self.active(thread_id)
+        if order is not None:
+            await self.cancel_order(order)
 
     async def recover(self) -> None:
         """啟動時（伺服器資料到了之後）收上次沒做完、沒交的單：做到一半的照預扣額結算、刪檔、在交檔的地方講一聲；做好還沒
