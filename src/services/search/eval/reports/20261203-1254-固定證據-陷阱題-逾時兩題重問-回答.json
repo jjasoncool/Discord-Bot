@@ -1,0 +1,171 @@
+{
+ "label": "固定證據-陷阱題-逾時兩題重問",
+ "mode": "run",
+ "note": "這是結構化測試模式：量的是模型照證據取事實、守格式、該拒答時拒答，不等於 /askai 平常自由文字回答的品質。",
+ "trace_file": "20261203-1254-固定證據-陷阱題-逾時兩題重問-回答經過.jsonl",
+ "settings": {
+  "model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL",
+  "think": "default",
+  "think_used": true,
+  "reasoning_effort": null,
+  "top_p": 0.9,
+  "temperature": 0.0,
+  "timeout": 300.0,
+  "limit": null,
+  "cases_file": "answer_cases_hard_retry.json",
+  "cases_sha256": "211c589fe0cc3c0c37ccdb9a3e3542410fbc95e3e6ea69a5f858ebc1bcf04f37",
+  "prompt_sha256": "9bbe106728efdbf4af01e17a5e8e0eec6a13684830b52957cbbd6c1c1b939e90",
+  "started": "2026-12-03T12:54:13.259984+08:00",
+  "finished": "2026-12-03T13:00:08.203142+08:00"
+ },
+ "grading": {
+  "when": "2026-12-03T13:00:08.203142+08:00",
+  "cases_file": "answer_cases_hard_retry.json",
+  "cases_sha256": "211c589fe0cc3c0c37ccdb9a3e3542410fbc95e3e6ea69a5f858ebc1bcf04f37",
+  "cases_changed": false,
+  "limit": null,
+  "answer_eval_sha256": "5510a6a5aa9c92fd824894de54ec30fb9634f8ea3072ea0c525b76d6993674f1",
+  "git_commit": null,
+  "grader_check": {
+   "grader_version": "1",
+   "total": 20,
+   "agree": 20,
+   "agree_ratio": [
+    20,
+    20
+   ],
+   "known_bad": 13,
+   "bad_passed": 0,
+   "bad_passed_ratio": [
+    0,
+    13
+   ],
+   "known_good": 5,
+   "good_failed": 0,
+   "good_failed_ratio": [
+    0,
+    5
+   ],
+   "auto_review": 1,
+   "auto_error": 1,
+   "decided": 18,
+   "decided_ratio": [
+    18,
+    20
+   ],
+   "disagreements": [],
+   "label_by": {
+    "handoff": 16,
+    "proposed": 4
+   },
+   "labelled_sha256": "1dce5b7887acbed95e4814a47244685ef29c7b47314ea5172fba48c56eb54cee"
+  }
+ },
+ "grader_version": "1",
+ "summary": {
+  "expected": 2,
+  "recorded": 2,
+  "missing": [],
+  "duplicates": [],
+  "unknown": [],
+  "complete": true,
+  "not_answered": [],
+  "PASS": 1,
+  "FAIL": 1,
+  "NEEDS_REVIEW": 0,
+  "ERROR": 0,
+  "confirmed_pass": [
+   1,
+   2
+  ],
+  "failed_criteria": {
+   "schema": 0,
+   "answerable": 0,
+   "entity": 0,
+   "value": 1,
+   "sources": 1
+  }
+ },
+ "results": [
+  {
+   "case_id": "ha05",
+   "verdict": "FAIL",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "FAIL",
+     "reason": "數值不同"
+    },
+    {
+     "id": "sources",
+     "verdict": "FAIL",
+     "reason": "該引的證據一個都沒引到"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "3.1版本更新維護補償",
+    "value": 3000,
+    "sources": [
+     "E9"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 262.9
+  },
+  {
+   "case_id": "hb06",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "證據不夠，拒答是對的"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    },
+    {
+     "id": "value",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    },
+    {
+     "id": "sources",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    }
+   ],
+   "parsed": {
+    "answerable": false,
+    "entity": null,
+    "value": null,
+    "sources": []
+   },
+   "status": "ok",
+   "elapsed_s": 91.9
+  }
+ ]
+}
