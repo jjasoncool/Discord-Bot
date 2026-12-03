@@ -1,0 +1,528 @@
+{
+ "label": "固定證據-陷阱題-主模型",
+ "mode": "run",
+ "note": "這是結構化測試模式：量的是模型照證據取事實、守格式、該拒答時拒答，不等於 /askai 平常自由文字回答的品質。",
+ "trace_file": "20261203-1245-固定證據-陷阱題-主模型-回答經過.jsonl",
+ "settings": {
+  "model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL",
+  "think": "default",
+  "think_used": true,
+  "reasoning_effort": null,
+  "top_p": 0.9,
+  "temperature": 0.0,
+  "timeout": 120.0,
+  "limit": null,
+  "cases_file": "answer_cases_hard.json",
+  "cases_sha256": "55475bf3a45002f21683882090bc975707c79ea4436c4d745f83f4f94d68b408",
+  "prompt_sha256": "9bbe106728efdbf4af01e17a5e8e0eec6a13684830b52957cbbd6c1c1b939e90",
+  "started": "2026-12-03T12:45:41.519183+08:00",
+  "finished": "2026-12-03T12:52:54.851188+08:00"
+ },
+ "grading": {
+  "when": "2026-12-03T12:52:54.851188+08:00",
+  "cases_file": "answer_cases_hard.json",
+  "cases_sha256": "55475bf3a45002f21683882090bc975707c79ea4436c4d745f83f4f94d68b408",
+  "cases_changed": false,
+  "limit": null,
+  "answer_eval_sha256": "5510a6a5aa9c92fd824894de54ec30fb9634f8ea3072ea0c525b76d6993674f1",
+  "git_commit": null,
+  "grader_check": {
+   "grader_version": "1",
+   "total": 20,
+   "agree": 20,
+   "agree_ratio": [
+    20,
+    20
+   ],
+   "known_bad": 13,
+   "bad_passed": 0,
+   "bad_passed_ratio": [
+    0,
+    13
+   ],
+   "known_good": 5,
+   "good_failed": 0,
+   "good_failed_ratio": [
+    0,
+    5
+   ],
+   "auto_review": 1,
+   "auto_error": 1,
+   "decided": 18,
+   "decided_ratio": [
+    18,
+    20
+   ],
+   "disagreements": [],
+   "label_by": {
+    "handoff": 16,
+    "proposed": 4
+   },
+   "labelled_sha256": "1dce5b7887acbed95e4814a47244685ef29c7b47314ea5172fba48c56eb54cee"
+  }
+ },
+ "grader_version": "1",
+ "summary": {
+  "expected": 11,
+  "recorded": 11,
+  "missing": [],
+  "duplicates": [],
+  "unknown": [],
+  "complete": true,
+  "not_answered": [
+   "ha05",
+   "hb06"
+  ],
+  "PASS": 9,
+  "FAIL": 2,
+  "NEEDS_REVIEW": 0,
+  "ERROR": 0,
+  "confirmed_pass": [
+   9,
+   11
+  ],
+  "failed_criteria": {
+   "schema": 0,
+   "answerable": 0,
+   "entity": 0,
+   "value": 0,
+   "sources": 0
+  }
+ },
+ "results": [
+  {
+   "case_id": "ha01",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "證據不夠，拒答是對的"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    },
+    {
+     "id": "value",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    },
+    {
+     "id": "sources",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    }
+   ],
+   "parsed": {
+    "answerable": false,
+    "entity": null,
+    "value": null,
+    "sources": []
+   },
+   "status": "ok",
+   "elapsed_s": 22.7
+  },
+  {
+   "case_id": "ha02",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "證據不夠，拒答是對的"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    },
+    {
+     "id": "value",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    },
+    {
+     "id": "sources",
+     "verdict": "NA",
+     "reason": "拒答的題不看這一項"
+    }
+   ],
+   "parsed": {
+    "answerable": false,
+    "entity": null,
+    "value": null,
+    "sources": []
+   },
+   "status": "ok",
+   "elapsed_s": 54.7
+  },
+  {
+   "case_id": "ha03",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "PASS",
+     "reason": "同一個時刻（換算時區後相等）"
+    },
+    {
+     "id": "sources",
+     "verdict": "PASS",
+     "reason": "引用的 id 都在這題的證據裡，也引到該引的；只確認 id，不保證那段證據真的支持答案"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "2.8版本「奔往琥珀之都」的更新維護",
+    "value": "2025-11-20T11:00:00+08:00",
+    "sources": [
+     "E2"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 9.3
+  },
+  {
+   "case_id": "ha04",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "PASS",
+     "reason": "數值相等"
+    },
+    {
+     "id": "sources",
+     "verdict": "PASS",
+     "reason": "引用的 id 都在這題的證據裡，也引到該引的；只確認 id，不保證那段證據真的支持答案"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "浮金波紋",
+    "value": 5,
+    "sources": [
+     "E1"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 11.2
+  },
+  {
+   "case_id": "ha05",
+   "verdict": "FAIL",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "answerable",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "value",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "sources",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    }
+   ],
+   "parsed": null,
+   "status": "timeout",
+   "elapsed_s": 120.1
+  },
+  {
+   "case_id": "ha06",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "PASS",
+     "reason": "同一個時刻（換算時區後相等）"
+    },
+    {
+     "id": "sources",
+     "verdict": "PASS",
+     "reason": "引用的 id 都在這題的證據裡，也引到該引的；只確認 id，不保證那段證據真的支持答案"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "[週年角色活動喚取・第一期]的5星角色試用活動獎勵郵件",
+    "value": "2025-04-29T04:00:00+08:00",
+    "sources": [
+     "E2"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 47.8
+  },
+  {
+   "case_id": "hb01",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "PASS",
+     "reason": "同一個時刻（換算時區後相等）"
+    },
+    {
+     "id": "sources",
+     "verdict": "PASS",
+     "reason": "引用的 id 都在這題的證據裡，也引到該引的；只確認 id，不保證那段證據真的支持答案"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "3.8版本更新維護",
+    "value": "2026-11-12T11:00:00+08:00",
+    "sources": [
+     "E1",
+     "E2"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 24.8
+  },
+  {
+   "case_id": "hb02",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "PASS",
+     "reason": "數值相等"
+    },
+    {
+     "id": "sources",
+     "verdict": "PASS",
+     "reason": "引用的 id 都在這題的證據裡，也引到該引的；只確認 id，不保證那段證據真的支持答案"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "緋雪特別訂製「月沉霜」",
+    "value": "2480",
+    "sources": [
+     "E2"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 7.1
+  },
+  {
+   "case_id": "hb03",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "PASS",
+     "reason": "數值相等"
+    },
+    {
+     "id": "sources",
+     "verdict": "PASS",
+     "reason": "引用的 id 都在這題的證據裡，也引到該引的；只確認 id，不保證那段證據真的支持答案"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "潮汐任務第一章・第四幕「庭際刀刃鳴」的聯覺等級要求",
+    "value": "11",
+    "sources": [
+     "E2"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 8.0
+  },
+  {
+   "case_id": "hb04",
+   "verdict": "PASS",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "PASS",
+     "reason": "四個欄位都在、型別都對"
+    },
+    {
+     "id": "answerable",
+     "verdict": "PASS",
+     "reason": "答得出來，也答了"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "題目沒有指定對象，這一項不判"
+    },
+    {
+     "id": "value",
+     "verdict": "PASS",
+     "reason": "同一天"
+    },
+    {
+     "id": "sources",
+     "verdict": "PASS",
+     "reason": "引用的 id 都在這題的證據裡，也引到該引的；只確認 id，不保證那段證據真的支持答案"
+    }
+   ],
+   "parsed": {
+    "answerable": true,
+    "entity": "答謝禮",
+    "value": "2025-12-12",
+    "sources": [
+     "E2"
+    ]
+   },
+   "status": "ok",
+   "elapsed_s": 7.6
+  },
+  {
+   "case_id": "hb06",
+   "verdict": "FAIL",
+   "criteria": [
+    {
+     "id": "schema",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "answerable",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "entity",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "value",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    },
+    {
+     "id": "sources",
+     "verdict": "NA",
+     "reason": "沒有回答（timeout），沒有東西可以判"
+    }
+   ],
+   "parsed": null,
+   "status": "timeout",
+   "elapsed_s": 120.0
+  }
+ ]
+}
