@@ -7,7 +7,7 @@
   - /askai 相關名額：純貼圖／純表情描述／純連結不佔名額、不同人說的同一句只留一則；保底的最近幾則不受影響
   - 有 reranker 時在 bot 的 GPU 閘門裡重排、照它的分數挑相關訊息、低於門檻的不進；閘門等不到、reranker 壞掉或回錯筆數
     就照融合名次
-  - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前
+  - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前；前文每則帶著那則訊息（呼叫端收圖用）
   - 品質閘認得寫進向量庫的格式（`:描述:`、`[貼圖：…]`）
   - 查詢前設 HNSW 的 ef_search 與 iterative_scan（索引建好才有作用，沒索引時無害）；全庫搜尋把 ef_search 開到上限 1000，窗內重排不用
   - 專用的聊天表不帶 doc_type 篩選（沒統計的 JSON 欄位會讓規劃器放著 HNSW 走全表掃描）；只有和別的來源共用一張表時才篩
@@ -484,6 +484,17 @@ class RelevantSelectionTests(unittest.TestCase):
         context, _, meta = self._run(max_relevant=3, reranker=reranker, rerank_candidates=30, rerank_min_score=None)
         self.assertEqual(self._ids(context), ["5", "6", "7", "8"])
         self.assertEqual(meta["reranked_count"], 2)
+
+    def test_each_line_carries_its_message(self):
+        """前文每則帶著那則訊息：呼叫端照它收這則的圖，不必再讀一次頻道。"""
+        msg = SimpleNamespace(
+            id=21, content="看這張", stickers=[], mentions=[], embeds=[], reference=None, guild=None,
+            attachments=[SimpleNamespace(filename="a.png")], channel=SimpleNamespace(id=5),
+            author=SimpleNamespace(id=7, bot=False, display_name="u7", name="u7"),
+            created_at=datetime(2026, 10, 1, tzinfo=timezone.utc))
+        item = cr._build_discord_context_item(msg, timezone.utc)
+        self.assertIs(msg, item["message"])
+        self.assertTrue(item["content"].endswith("看這張 (圖)"))
 
     def test_the_bots_own_lines_come_old_to_new(self):
         """bot 自己的話另一段，跟聊天紀錄一樣舊的在前：新的在前時，模型會把最舊那句當成它剛講的。"""

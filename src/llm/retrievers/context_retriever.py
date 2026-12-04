@@ -6,8 +6,8 @@
 不 import discord：Discord 物件由上層傳進來，這裡只讀屬性（守衛 `test_layering`）。
 
 介面：
-- `retrieve_discord_context(channel, question, ...)`：頻道近期訊息 → 最近幾則＋關鍵字與向量混合挑出的相關幾則，
-  bot 自己的回覆另一段；回 (context, bot_context, meta)。
+- `retrieve_discord_context(interaction, question, ...)`：頻道近期訊息 → 最近幾則＋關鍵字與向量混合挑出的相關幾則，
+  bot 自己的回覆另一段；回 (context, bot_context, meta)。每則的 dict 帶著那則訊息（`message`），呼叫端收它的圖用。
 - `retrieve_rag_context_sync(question, guild_id, requester, participants, logger, top_k, mentioned_user_ids, member_names)`：
   人物卡。四段：`_parse_profile_question`（誰在問、提到誰、在場誰）→ `_collect_profile_candidates`
   （三路 SQL：本人、在場的人、提到的人與別名；一路語意 `_vector_profile_route`）→ `_dedup_profile_docs`
@@ -582,7 +582,7 @@ def _build_vector_rank(
     return ranks
 
 
-def _build_discord_context_item(msg: discord.Message, tz: timezone) -> dict[str, str]:
+def _build_discord_context_item(msg: discord.Message, tz: timezone) -> dict[str, Any]:
     """
     回傳包含元資料的 dict，確保可觀測性與後續 Debug 能力。
     同時將給 LLM 看的文字組合在 'content' 欄位中。
@@ -591,10 +591,12 @@ def _build_discord_context_item(msg: discord.Message, tz: timezone) -> dict[str,
     日記同一份邏輯。`date` 欄供組裝層做「換日才印日期 header」，content 內的時間戳保留完整
     YYYY-MM-DD（time_only=False）；若日後改成日期 header 模式，把這裡切 time_only=True 即可。
     產出格式範例：[2026-02-26 14:30] 老哥#1234: 昨天抽卡又保底了 :哭哭貓:
+    `message` 是那則訊息本身：呼叫端收這則的圖用；寫紀錄的只讀 content，不會把它寫出去。
     """
     return {
         "role": "user",
         "content": format_chat_line(msg, tz),
+        "message": msg,
         "message_id": str(msg.id),
         "author_id": str(msg.author.id),
         "display_name": getattr(msg.author, "display_name", msg.author.name),
@@ -683,7 +685,7 @@ async def retrieve_discord_context(
     rerank_min_score: float | None = None,
     rerank_gpu_wait_seconds: float = 10.0,
     rerank_lease_seconds: float = 240.0,
-) -> tuple[list[dict[str, str]], list[dict[str, str]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """從 Discord 歷史訊息檢索上下文：近期保底 + Hybrid 關聯檢索。
 
     `reranker`（有 `rerank(query, passages) -> list[float]` 的物件，例如情報搜尋的 `HttpReranker`，建立時要讓它自己不拿鎖）
@@ -704,8 +706,8 @@ async def retrieve_discord_context(
     # - BM25 可能把「有加倍掉寶」字面最接近的訊息排前面
     # - Vector 可能把「Maple 活動加倍時間」這類語意接近訊息排前面
     # - RRF 融合後，兩者都高的訊息通常會浮到前面
-    context: list[dict[str, str]] = []
-    bot_context: list[dict[str, str]] = []
+    context: list[dict[str, Any]] = []
+    bot_context: list[dict[str, Any]] = []
     meta = {
         "fetched_count": 0,
         "recent_selected_count": 0,
