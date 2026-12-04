@@ -51,7 +51,7 @@ if TYPE_CHECKING:  # 只給型別註解；服務層不認 discord，Discord 物�
     import discord
 
 from llm.client.gpu_gate import gpu_exclusive, wait_at_most
-from llm.preprocess.chat_line import format_chat_line, image_marker, is_link_repost, name_with_anchor
+from llm.preprocess.chat_line import format_chat_line, image_marker, is_link_repost, name_with_anchor, repost_poster
 from llm.preprocess.emoji_text_utils import is_emoji_or_symbol_only, is_link_only
 from llm.preprocess.tokenization import dedup_key, tokenize_for_retrieval, tokens_for_debug
 from llm.persona.member_names import display_names, match_members
@@ -601,8 +601,7 @@ def _build_discord_context_item(msg: discord.Message, tz: timezone, *, self_id: 
     `message` 是那則訊息本身：呼叫端收這則的圖用；寫紀錄的只讀 content，不會把它寫出去。
     `self_id` 是 bot 自己：它的自動轉貼標「(你自己)」、寫出轉的是誰的連結（Discord 一起附上的原訊息才寫得出來）。
     """
-    origin = (getattr(getattr(getattr(msg, "reference", None), "resolved", None), "author", None)
-              if is_link_repost(msg) else None)
+    origin = repost_poster(msg)
     return {
         "role": "user",
         "content": format_chat_line(msg, tz, self_id=self_id,

@@ -20,7 +20,7 @@
   （有附其他圖時、一張都沒附時）。
 - `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
   聊天紀錄後面再編幾則。
-- `is_link_repost(msg)`、`repost_note(target)`：bot 的自動轉貼與它的標記。
+- `is_link_repost(msg)`、`repost_poster(msg)`、`repost_note(target)`：bot 的自動轉貼、它替誰轉的、它的標記。
 - `link_previews(msg, skip_tweets=)`、`preview_images(msg, …)`：Discord 抓到的連結預覽文字與預覽上的圖。
 
 規則：
@@ -214,6 +214,13 @@ def is_link_repost(msg) -> bool:
     """bot 的自動轉貼：bot 發的、內文只有替代網址（fixupx、vxtwitter、vxbilibili）。"""
     author = getattr(msg, "author", None)
     return bool(getattr(author, "bot", False)) and is_repost_text(getattr(msg, "content", "") or "")
+
+
+def repost_poster(msg):
+    """bot 的自動轉貼是替誰轉的：Discord 一起附上的原訊息的作者；不是轉貼、或沒附上原訊息回 None。"""
+    if not is_link_repost(msg):
+        return None
+    return getattr(getattr(getattr(msg, "reference", None), "resolved", None), "author", None)
 
 
 def repost_note(target: Optional[str] = None) -> str:
