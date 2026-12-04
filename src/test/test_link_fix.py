@@ -44,6 +44,7 @@ import discord  # noqa: E402
 from llm.ambient import ambient_reply  # noqa: E402
 from llm.preprocess import chat_line  # noqa: E402
 from llm.preprocess.chat_line import fetch_recent_lines, format_chat_line, name_with_anchor  # noqa: E402
+from llm.preprocess import vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from llm.storage import store_chat  # noqa: E402
 from services.relay import link_repost  # noqa: E402
@@ -520,7 +521,7 @@ class LinkPreviewContextTests(unittest.TestCase):
             self.downloads.append(image.url)
             return VisionFetch(["IMG"], too_big=False)
 
-        patcher = mock.patch.object(ambient_reply, "fetch_for_vision", fake_fetch)
+        patcher = mock.patch.object(vision_image, "fetch_for_vision", fake_fetch)
         patcher.start()
         self.addCleanup(patcher.stop)
 

@@ -4,7 +4,7 @@
   - 上層（誰呼叫）：/askai 的上下文（`llm.retrievers.context_retriever`）、插話（`llm.ambient.ambient_reply`）、
     日記（`llm.ambient.ambient_diary`）、看圖補字典（`llm.preprocess.emoji_autofill`）。
   - 下層（呼叫誰）：`person_anchor`（名字錨點）、`emoji_text_utils`（表情語意化、預覽標記）、`sticker_cache`、
-    `vision_image.is_vision_image`、`utils.link_fix`（認出 bot 的自動轉貼與 X 的預覽）。
+    `vision_image.vision_attachments`（哪些附件是圖）、`utils.link_fix`（認出 bot 的自動轉貼與 X 的預覽）。
 
 介面：
 - `format_chat_line(msg, tz, …)`：一行聊天紀錄（參數見函式說明）；`fetch_recent_lines(channel, …)`：抓近期訊息組成行。
@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from llm.preprocess import person_anchor
 from llm.preprocess.emoji_text_utils import preview_marker, preview_text, replace_custom_emoji_with_description
 from llm.preprocess.sticker_cache import get_sticker_text
-from llm.preprocess.vision_image import RemoteImage, is_vision_image, remote_image
+from llm.preprocess.vision_image import RemoteImage, remote_image, vision_attachments
 from utils.link_fix import TWEET_LINK_RE, is_repost_text
 
 if TYPE_CHECKING:  # 僅型別註解用；runtime 不依賴 discord（保持 leaf 輕量）
@@ -129,8 +129,7 @@ def image_marker(msg) -> str:
     有文字又有圖的訊息本來不會在 chat_history 留下任何痕跡（只印得出文字），模型從
     vision payload 收到圖、卻不知道那張圖掛在哪一行——多人同時貼圖時就會安錯人。
     """
-    atts = getattr(msg, "attachments", None) or []
-    n = sum(1 for a in atts if is_vision_image(getattr(a, "filename", "") or ""))
+    n = len(vision_attachments(msg))
     if not n:
         return ""
     return "(圖)" if n == 1 else f"(圖×{n})"

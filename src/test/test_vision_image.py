@@ -10,6 +10,10 @@
 主機寫成內部 IP 的不連；只看開頭的可以只讀前一段；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）；
 要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，只挑桌機的識別字串、產生器只建一次，沒裝 fake_useragent 也給得出識別字串。
 下載來的檔案縮圖時只用限定的格式開。
+一輪收哪些圖（插話、/askai、乾爹串共用）：張數、動圖、總幀數三個上限，動圖還有名額時每張照動圖抓、名額用完標了會動的
+不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度；已經在手上的一張算一張；沒有要抓的不開連線、
+開了一定關；抓圖函式在叫的時候才找（測試換得到）。圖片清單照送出去的幀編號；那則貼的比附上的多要講；哪幾則有圖卻沒附
+只認附件。
 
 執行：
     cd src && python -m unittest test.test_vision_image -v
@@ -715,6 +719,142 @@ class FetchForVisionTests(unittest.TestCase):
             got = _fetch(_Session(proxy=_Resp(body=_png())), _image())
         self.assertEqual(len(got.frames), 1)
         self.assertEqual(threads, [False], "拆幀、轉檔要丟到執行緒，不卡音樂與 Discord 連線")
+
+def _pic_msg(mid, *names):
+    """貼了這幾個附件的訊息（網址記著是哪一則的第幾張）。"""
+    return SimpleNamespace(id=mid, attachments=[
+        SimpleNamespace(filename=name, url=f"att://{mid}/{index}", proxy_url=None) for index, name in enumerate(names)])
+
+
+class PictureBudgetTests(unittest.TestCase):
+    def test_animated_pictures_take_up_to_four_frames_while_there_is_room(self):
+        budget = vision_image.PictureBudget(pictures=3, animated=1, frames=9)
+        gif = RemoteImage(None, "u.gif", animated=True)
+        self.assertEqual(4, budget.frames_for(gif))
+        budget.take(["1", "2", "3", "4"])
+        self.assertEqual(0, budget.frames_for(gif), "動圖的名額用完，標了會動的不收")
+        self.assertEqual(1, budget.frames_for(RemoteImage(None, "u.png")), "沒標的照靜態圖收一幀")
+
+    def test_full_when_pictures_or_frames_run_out(self):
+        budget = vision_image.PictureBudget(pictures=1, animated=1, frames=9)
+        budget.take(["1"])
+        self.assertTrue(budget.full)
+        budget = vision_image.PictureBudget(pictures=3, animated=1, frames=2)
+        self.assertEqual(2, budget.frames_for(RemoteImage(None, "u.png")), "幀數只剩兩張時動圖最多拆兩幀")
+        budget.take(["1", "2"])
+        self.assertTrue(budget.full)
+
+
+class CollectPicturesTests(unittest.TestCase):
+    def setUp(self):
+        self.fetched = []
+        self.sessions = []
+        self.frames = {}          # 網址 → 抓到的幀；沒列的抓不到
+        self.too_big = set()
+
+        class Session:
+            closed = False
+
+            async def close(session):
+                session.closed = True
+
+        def open_session():
+            self.sessions.append(Session())
+            return self.sessions[-1]
+
+        patcher = mock.patch.object(vision_image, "public_only_session", open_session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def _fetch(self, session, image, *, max_frames=4, **kwargs):
+        self.fetched.append((image.url, max_frames))
+        return vision_image.VisionFetch(list(self.frames.get(image.url, []))[:max_frames],
+                                        too_big=image.url in self.too_big)
+
+    def collect(self, budget, sources, **kwargs):
+        return asyncio.run(vision_image.collect_pictures(budget, sources, **kwargs))
+
+    def test_sources_are_taken_in_order_and_misses_are_counted_on_their_source(self):
+        first = vision_image.PictureSource("甲", "own", vision_image.ATTACHED,
+                                           remote=[RemoteImage(None, "a"), RemoteImage(None, "gone")])
+        second = vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "big")],
+                                            clue="線索")
+        self.frames = {"a": ["A"]}
+        self.too_big = {"big"}
+        got = self.collect(vision_image.PictureBudget(3, 1, 9), [first, second], fetch=self._fetch)
+        self.assertEqual([(["A"], "甲", "own", "attached", "")], [(p.frames, p.source, p.role, p.kind, p.clue) for p in got])
+        self.assertEqual((1, False), (first.missed, first.too_big))
+        self.assertEqual((1, True), (second.missed, second.too_big), "太大的另外標，/askai 照它回發問的人")
+        self.assertEqual(1, len(self.sessions))
+        self.assertTrue(self.sessions[0].closed, "收完就關連線")
+
+    def test_pictures_in_hand_count_one_each_and_collecting_stops_when_full(self):
+        self.frames = {"a": ["A1", "A2", "A3", "A4"], "b": ["B"]}
+        sources = [vision_image.PictureSource("甲", "own", vision_image.ATTACHED, remote=[RemoteImage(None, "a")]),
+                   vision_image.PictureSource("甲", "own", vision_image.EMBEDDED, ready=["X", "Y", "Z"]),
+                   vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "b")])]
+        got = self.collect(vision_image.PictureBudget(3, 1, 9), sources, fetch=self._fetch)
+        self.assertEqual([["A1", "A2", "A3", "A4"], ["X"], ["Y"]], [p.frames for p in got])
+        self.assertEqual(["A1", "A2", "A3", "A4", "X", "Y"], vision_image.picture_frames(got))
+        self.assertEqual([("a", 4)], self.fetched, "滿了之後的不抓")
+        self.assertEqual(0, sources[2].missed, "沒抓的不算沒抓到")
+
+    def test_no_connection_is_opened_when_there_is_nothing_to_fetch(self):
+        got = self.collect(vision_image.PictureBudget(3, 1, 9),
+                           [vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"])],
+                           fetch=self._fetch)
+        self.assertEqual(1, len(got))
+        self.assertEqual([], self.sessions)
+
+    def test_the_fetch_is_looked_up_when_collecting(self):
+        """不給 `fetch=` 時叫的是這個模組當下的 `fetch_for_vision`：測試換掉它就換得到，不會漏抓真的網路。"""
+        self.frames = {"a": ["A"]}
+        with mock.patch.object(vision_image, "fetch_for_vision", self._fetch):
+            got = self.collect(vision_image.PictureBudget(3, 1, 9),
+                               [vision_image.PictureSource("甲", "own", vision_image.ATTACHED,
+                                                           remote=[RemoteImage(None, "a")])])
+        self.assertEqual([["A"]], [p.frames for p in got])
+
+
+class PictureNotesTests(unittest.TestCase):
+    def test_attachments_that_are_pictures(self):
+        msg = _pic_msg(1, "a.PNG", "b.pdf", "c.gif")
+        msg.attachments.append(SimpleNamespace(filename="d.jpg", url=None, proxy_url=None))
+        self.assertEqual(["a.PNG", "c.gif", "d.jpg"], [a.filename for a in vision_image.vision_attachments(msg)])
+        self.assertEqual(["att://1/0", "att://1/2"], [i.url for i in vision_image.attached_images(msg)],
+                         "沒有網址的抓不了")
+        self.assertEqual([], vision_image.vision_attachments(SimpleNamespace()))
+
+    def test_the_list_numbers_pictures_by_the_frames_sent(self):
+        pics = [vision_image.Picture(["1"], None, "r", "attached"), vision_image.Picture(["1", "2", "3", "4"], None, "r",
+                                                                                         "attached"),
+                vision_image.Picture(["1"], None, "r", "embedded")]
+        lines = vision_image.picture_list(pics, lambda position, pic: f"位置{position}")
+        self.assertEqual(["這次附了 6 張圖，照順序：", "・第 1 張：位置0", "・第 2～5 張：位置1", "・第 6 張：位置2"], lines)
+        self.assertEqual([], vision_image.picture_list([], lambda position, pic: ""))
+
+    def test_a_message_with_more_pictures_than_were_sent_says_so_on_its_last_one(self):
+        msg = _pic_msg(1, "a.png", "b.png", "c.png")
+        pics = [vision_image.Picture(["A"], msg, "r", "attached"), vision_image.Picture(["B"], msg, "r", "attached"),
+                vision_image.Picture(["P"], msg, "r", "preview")]
+        self.assertEqual("", vision_image.partly_attached(pics, 0), "不是那則最後一張附上的")
+        self.assertEqual("那則貼了 3 張，這次只附 2 張", vision_image.partly_attached(pics, 1))
+        self.assertEqual("", vision_image.partly_attached(pics, 2), "預覽的圖不算")
+        whole = [vision_image.Picture(["A"], _pic_msg(2, "a.png"), "r", "attached"),
+                 vision_image.Picture(["Q"], None, "question", "embedded")]
+        self.assertEqual(["", ""], [vision_image.partly_attached(whole, i) for i in range(2)])
+
+    def test_unseen_are_the_messages_with_pictures_none_attached(self):
+        seen, unseen, plain = _pic_msg(1, "a.png"), _pic_msg(2, "b.png"), _pic_msg(3, "c.txt")
+        pics = [vision_image.Picture(["A"], seen, "r", "attached"), vision_image.Picture(["U"], unseen, "r", "preview"),
+                vision_image.Picture(["Q"], None, "question", "embedded")]
+        self.assertEqual(["#2"], vision_image.unseen_pictures([("#1", seen), ("#2", unseen), ("#3", plain)], pics),
+                         "附的是那則的預覽不算看過它貼的圖")
+
+    def test_missed_note(self):
+        self.assertEqual(["", "（這張圖沒抓到）", "（有 2 張圖沒抓到）"],
+                         [vision_image.missed_note(n) for n in (0, 1, 2)])
+
 
 if __name__ == "__main__":
     unittest.main()
