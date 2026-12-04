@@ -16,7 +16,7 @@
   `line_label(msg, tz, time_only=, self_id=)`：那一行的行首「[時間] 名字#尾碼」（沒有編號的聊天紀錄用它指出是哪一行）。
 - `asks_about_a_picture(text)`：這句話是不是在問某張圖（插話、/askai 照它決定要不要收沒人點名的圖）。
 - 圖的說明（收圖本身在 `vision_image`）：`picture_log(pictures, tz)` 是 log 用的每張出處；`said_clue(text)` 是清單上
-  「那則寫「…」」；`unseen_line(labels)`、`unseen_note(labels)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明
+  「那則寫「…」」；`unseen_line(labels)`、`unseen_note(labels, then=)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明
   （有附其他圖時、一張都沒附時）。
 - `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
   聊天紀錄後面再編幾則。
@@ -196,14 +196,15 @@ def unseen_line(labels: list[str]) -> str:
     return f"聊天紀錄裡其他標 (圖) 的行（{'、'.join(labels)}）這次沒附，那些圖你沒看到。"
 
 
-def unseen_note(labels: list[str]) -> str:
-    """一張圖都沒附、聊天紀錄裡卻有標 `(圖)` 的行時，接在最新那則（問題）後面的說明。沒有就回空字串。
+def unseen_note(labels: list[str], *, then: str = "不要講圖裡的東西") -> str:
+    """一張圖都沒附、聊天紀錄裡卻有標 `(圖)` 的行時，接在最新那則（問題）後面的說明。沒有就回空字串。`then` 是最後
+    那句要她怎麼做（乾爹串前幾輪的圖：她當時的回答還在，改成只照那些回答講）。
 
     圖片清單只在有附圖時才給；沒附的時候模型照樣看得到「回覆那張圖」的對話，卻不知道自己沒看到圖，會照著講圖裡的東西。
     """
     if not labels:
         return ""
-    return f"（聊天紀錄裡標 (圖) 的行（{'、'.join(labels)}）這次都沒附，那些圖你沒看到，不要講圖裡的東西）"
+    return f"（聊天紀錄裡標 (圖) 的行（{'、'.join(labels)}）這次都沒附，那些圖你沒看到，{then}）"
 
 
 # markdown 連結 `[文字](網址)`：fixupx 的描述用它放按讚、轉推的連結

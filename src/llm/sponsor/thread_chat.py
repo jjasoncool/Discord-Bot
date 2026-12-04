@@ -5,7 +5,7 @@
   `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`services.claude_documents`（這一輪
   開的做檔單、交檔的介面、交檔那則與回答小字的字）、`llm.prompt.prompt_builder`（人設、發問者資料）、
   `llm.retrievers`（人物卡、網搜來源）、`llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖）、
-  `utils.discord_members`（是不是乾爹）、`utils.discord_content`（切段送出、回覆還在的那則、上傳上限）、
+  `utils.discord_members`（是不是乾爹）、`utils.discord_content`（切段送出、回覆還在的那則、讀他回覆的那則、上傳上限）、
   `utils.chinese_text`（換字形）、`sys_settings`。
   工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
   上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`；成員更新與
@@ -26,7 +26,8 @@
   `reconcile_locks(store, channel)`：啟動時補做 bot 沒在線時錯過的加成變化（乾爹頻道裡鎖著與開著的串）。
 - `LOCKED`、`NOT_BOOSTING`、`PAUSED`、`FAILED`、`LOCAL_FAILED`、`CONTENT_FAILED`：鎖起來時貼的一行、沒鎖成時的回話、
   功能暫停時的回話、這一輪暫時沒回成時的回話（本地接手也沒回成時用 `LOCAL_FAILED`）、這題本身答不出來時的回話；
-  `NEW_THREAD_NAME`：新串的名字（擁有者講第一句後改成那句的前 `title_chars` 個字）。
+  `NEW_THREAD_NAME`：新串的名字（擁有者講第一句後改成那句的前 `title_chars` 個字）；`EARLIER_SEEN`、`PICTURE_RULE`：
+  給模型的圖片說明裡，前幾輪的圖這次沒附時接的那句、圖片清單的最後一句。
 
 規則：
 - 只回開串的人；bot 自己與別人的話不處理。每則現查是不是乾爹。
@@ -45,8 +46,11 @@
   串裡 bot 的提示也沒有一則用嵌入。回答用 Discord 的回覆指向這一輪回的最後一則，讀串時照它分：指到的那則與更早的
   算回了，回答途中他又講的、只貼了提示沒回成的都還沒回；整則小字而有回覆指向的也照指向算回過：答不出來、請他換個
   問法的那行去掉小字記號、當成她講的一句放進前文（模型才知道那題沒答出來、不再回它），回答切段後只剩小字的最後一段
-  不帶。還沒回的那幾則是這一輪的問題，圖也只從這幾則拿（近的優先；張數、動圖、總幀數各有上限，收法與額度跟插話、
-  /askai 同一套）；附了哪幾張、哪幾則的圖沒附照圖片清單跟模型講（放 <image_instruction>），沒抓到的在那則後面講。
+  不帶。還沒回的那幾則是這一輪的問題。圖先從這幾則拿（近的優先），還有名額再拿這幾則用回覆指到的那則的圖（在前文裡
+  就用、不在照回覆讀一次，只認這串裡的）；張數、動圖、總幀數各有上限，收法與額度跟插話、/askai 同一套。附了哪幾張、
+  這一輪與前幾輪哪幾則的圖沒附照圖片清單跟模型講（放 <image_instruction>；前幾輪的另外講她前面的回答是當時看得到的
+  圖寫的、講到那些圖只照那些回答講，最後請她先帶到圖的重點：之後幾輪看不到圖），一張都沒附時前幾輪沒附的接在題目
+  最後；沒抓到的在那則後面講。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
   人物卡放發問者資料（system 最後）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容（`split_persona_cards`）；
   夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）、現在的日期時間也放對話內容；不帶群裡的回憶。
@@ -96,7 +100,7 @@ from llm.ambient.ambient_knowledge import knowledge_lines
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import (bot_anchor, image_marker, mentions_to_names, name_with_anchor, picture_log,
-                                     posted_by, said_clue)
+                                     posted_by, said_clue, unseen_line, unseen_note)
 from llm.preprocess.vision_image import (ATTACHED, Picture, PictureBudget, PictureSource, attached_images,
                                          collect_pictures, missed_note, moving_note, partly_attached, picture_frames,
                                          picture_list, unseen_pictures, vision_attachments)
@@ -113,7 +117,7 @@ from sys_settings.llm_settings import AskAICommandSettings
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
-from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, send_model_text, sent_ids,
+from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, referenced_message, send_model_text, sent_ids,
                                    upload_limit as discord_upload_limit)
 from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
@@ -270,12 +274,30 @@ def _owner_text(message) -> str:
     return " ".join(part for part in (_owner_words(message), image_marker(message)) if part)
 
 
-#: 這一輪的圖的出處（log 照它寫）
-_THIS_ROUND = "pending"
+#: 一張圖是哪來的（log 照它寫）
+_THIS_ROUND = "pending"     # 這一輪他貼的
+_REPLIED = "replied"        # 這一輪他用回覆指到的那則
+
+#: 前幾輪標 (圖) 的行這次沒附時接的一句：那些圖這次看不到，她當時看得到的已經寫進回答，講到那些圖照回答接著聊。
+#: 不說「看過那些圖」：當時被額度擠掉、沒抓到的那張她也沒看過，回答裡本來就沒有
+EARLIER_SEEN = "你前面的回答是當時看得到的圖寫的，講到那些圖只照那些回答講"
+#: 乾爹串圖片清單的最後一句（乾爹串的規則沒有別處講到圖）：之後幾輪只看得到她的回答、看不到圖，回答裡要留下圖的重點
+PICTURE_RULE = "回答時先帶到圖裡跟他問的有關的重點：之後再聊到這些圖，你看不到圖，只看得到這次的回答。"
 
 
-def _picture_note(pictures: list[Picture], pending, missed: dict) -> Optional[str]:
-    """圖片清單（放 <image_instruction>）：這次附的每一張是他幾點哪一則貼的，這一輪還有哪幾則的圖沒附。沒附圖回 None。
+def _earlier_unseen(pictures: list[Picture], earlier) -> list[str]:
+    """前幾輪他貼了圖、這次一張都沒附的那幾行（`earlier` 是聊天紀錄裡他的訊息）的稱呼：行首再接那則寫了什麼（他常在
+    同一分鐘連貼幾則，光看行首分不出是哪一行）。"""
+    def label(message) -> str:
+        clue = said_clue(_owner_words(message))
+        return _head(message, APP_TZ) + (f"（{clue}）" if clue else "")
+
+    return list(dict.fromkeys(unseen_pictures(((label(m), m) for m in earlier), pictures)))
+
+
+def _picture_note(pictures: list[Picture], pending, missed: dict, earlier_unseen: list[str]) -> Optional[str]:
+    """圖片清單（放 <image_instruction>）：這次附的每一張是他幾點哪一則貼的（他回覆的那則貼的另外講明，寫成那則在
+    聊天紀錄裡的行首：常是前幾輪、甚至前幾天的），這一輪、前幾輪還有哪幾則的圖沒附（`earlier_unseen`）。沒附圖回 None。
 
     題目只有他打的字、沒有時間，所以每張再接那則寫了什麼，模型才對得上是哪一句的圖。沒抓到的那則已經在題目裡講了，
     這裡不再列成沒附。"""
@@ -283,7 +305,11 @@ def _picture_note(pictures: list[Picture], pending, missed: dict) -> Optional[st
         return None
 
     def origin(position: int, picture: Picture) -> str:
-        what = f"{posted_by(picture.source, APP_TZ)} 貼的{moving_note(len(picture.frames))}"
+        moving = moving_note(len(picture.frames))
+        if picture.role == _REPLIED:
+            what = f"他回覆的那則（{_head(picture.source, APP_TZ)}）貼的{moving}"
+        else:
+            what = f"{posted_by(picture.source, APP_TZ)} 貼的{moving}"
         clues = [clue for clue in (said_clue(_owner_words(picture.source)), partly_attached(pictures, position)) if clue]
         return what + (f"（{'；'.join(clues)}）" if clues else "")
 
@@ -292,11 +318,38 @@ def _picture_note(pictures: list[Picture], pending, missed: dict) -> Optional[st
     if unseen:
         lines.append(f"他這一輪貼的其他圖（{'、'.join(unseen)} {'那則' if len(unseen) == 1 else '那幾則'}）這次沒附，"
                      "那些你沒看到。")
+    if earlier_unseen:
+        lines.append(f"{unseen_line(earlier_unseen)}{EARLIER_SEEN}。")
+    lines.append(PICTURE_RULE)
     return "\n".join(lines)
 
 
+async def _replied_to(channel, history, pending) -> list:
+    """這一輪那幾則用 Discord 的回覆指到的訊息（近的優先、不重複；這一輪本身的不算）。Discord 一起附上的、讀到的前文裡
+    的就直接用，都沒有才讀一次（`referenced_message`），讀不到略過。只認這串裡的：回覆指到別的頻道的不收。"""
+    known = {m.id: m for m in history}
+    seen = {m.id for m in pending}
+    found = []
+    for message in reversed(pending):
+        reference = getattr(message, "reference", None)
+        target_id = getattr(reference, "message_id", None)
+        if (getattr(message, "type", None) != discord.MessageType.reply or target_id is None or target_id in seen
+                or getattr(reference, "channel_id", None) != channel.id):
+            continue
+        seen.add(target_id)
+        target = await referenced_message(channel, reference, cached=known.get, what="乾爹串他回覆的那則", log=logger)
+        if target is not None:
+            found.append(target)
+    return found
+
+
+def _head(message, tz) -> str:
+    """聊天紀錄一行的行首「[月/日 時:分] 名字#尾碼」。"""
+    return f"[{message.created_at.astimezone(tz):%m/%d %H:%M}] {name_with_anchor(message.author)}"
+
+
 def _line(message, text: str, tz) -> str:
-    return f"[{message.created_at.astimezone(tz):%m/%d %H:%M}] {name_with_anchor(message.author)}: {text}"
+    return f"{_head(message, tz)}: {text}"
 
 
 #: 算成一則話的訊息種類；系統訊息（改串名、開串）的作者也可能是 bot 或擁有者，內容卻不是誰講的話
@@ -636,12 +689,12 @@ class ThreadChat:
         docs = DocumentRound(thread_id=thread.thread_id, reply_targets=list(targets))
         answered: list[int] = []
         try:
-            await self._round(channel, thread, owner, turn, pending=pending, context=context, targets=targets, docs=docs,
-                              answered=answered)
+            await self._round(channel, thread, owner, turn, history=history, pending=pending, context=context,
+                              targets=targets, docs=docs, answered=answered)
         finally:
             docs.finish(answered)
 
-    async def _round(self, channel, thread: SponsorThread, owner, turn: _Turn, *, pending, context: list[str],
+    async def _round(self, channel, thread: SponsorThread, owner, turn: _Turn, *, history, pending, context: list[str],
                      targets: list[int], docs: DocumentRound, answered: list[int]) -> None:
         """讀完串之後的這一輪：叫模型、送出回答（或沒回成的那行）、記最後活動。帶回覆送出的那則（回答的最後一段、
         答不出來的那行）的 id 記進 `answered`：交檔那則最後才回覆它。"""
@@ -655,10 +708,17 @@ class ThreadChat:
             display_name=name_with_anchor(owner), user_id=owner.id, persona_text=own_card,
             # 串名在第一則回答後會改成問題，寫固定的名字，發問者資料才不會因此讓提示詞快取對不上
             guild_name=guild.name, channel_name=SPONSOR_THREAD_LABEL)
-        pictures, missed = await self._pictures(pending, trace)
+        pictures, missed = await self._pictures(channel, history, pending, trace)
+        waiting = {m.id for m in pending}
+        said_before = [m for m in history if m.id not in waiting and getattr(m.author, "id", None) == thread.owner_id
+                       and getattr(m, "type", None) in _SPOKEN]
+        earlier = _earlier_unseen(pictures, said_before)
         prompt = "\n".join(_owner_text(m) + missed.get(m.id, "") for m in pending)
+        if earlier and not pictures:
+            # 一張都沒附就沒有圖片清單：前幾輪沒附的圖接在題目最後講
+            prompt += f"\n{unseen_note(earlier, then=EARLIER_SEEN)}"
         images = picture_frames(pictures)
-        image_note = _picture_note(pictures, pending, missed)
+        image_note = _picture_note(pictures, pending, missed, earlier)
         queue = _QueueNotice(channel)
         async with channel.typing():
             claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
@@ -809,14 +869,19 @@ class ThreadChat:
         others = [*(others or []), *name_map] or None
         return own, _Cards(targets=targets or None, others=others)
 
-    async def _pictures(self, pending, trace: str) -> tuple[list[Picture], dict[int, str]]:
-        """這一輪擁有者貼的圖（近的優先；張數、動圖、總幀數各有上限）→（收到的圖, 訊息 id → 那則沒抓到的說明）。
+    async def _pictures(self, channel, history, pending, trace: str) -> tuple[list[Picture], dict[int, str]]:
+        """這一輪的圖（張數、動圖、總幀數各有上限）→（收到的圖, 這一輪的訊息 id → 那則沒抓到的說明）。先收這一輪他貼的
+        （近的優先），還有名額再收這一輪那幾則用回覆指到的那則貼的：他回覆舊圖來問，問的就是那張（名額滿了就不去找那則）。
         log 只記每張是誰幾點貼的（串的內容不進紀錄）。"""
         sources = [PictureSource(m, _THIS_ROUND, ATTACHED, remote=attached_images(m))
                    for m in reversed(pending) if vision_attachments(m)]
         budget = PictureBudget(pictures=self.settings.history_images, animated=self.settings.image_max_animated,
                                frames=self.settings.image_max_count)
         pictures = await collect_pictures(budget, sources)
+        if not budget.full:
+            pictures += await collect_pictures(budget, [
+                PictureSource(m, _REPLIED, ATTACHED, remote=attached_images(m))
+                for m in await _replied_to(channel, history, pending) if vision_attachments(m)])
         if pictures:
             logger.info("乾爹串附圖 trace=%s：%s", trace, picture_log(pictures, APP_TZ))
         return pictures, {source.message.id: missed_note(source.missed) for source in sources if source.missed}
