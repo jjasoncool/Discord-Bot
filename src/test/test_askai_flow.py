@@ -10,7 +10,7 @@
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
   - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
     → 發問者自己貼的 → 其他人的（每一組新的在前）；有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
-    「[時間] 名字#尾碼」講，同一個人同一分鐘的幾則再講那則寫了什麼，沒附的那幾行也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
+    「[時間] 名字#尾碼」講，同一個人同一分鐘的幾則再講那則寫了什麼，沒附的那幾行、問題裡被額度擠掉的圖也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
     一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄；
     聊天紀錄裡的連結預覽圖（bot 的自動轉貼也在聊天紀錄裡）排在貼的圖後面；bot 不算參與者；抓不到幾張就不再抓；聊天紀錄裡標成暴雷的圖不收
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
@@ -1458,6 +1458,19 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
             f"・第 5 張：聊天紀錄 {_label(posted)} 那行貼的",
             f"・第 6 張：聊天紀錄 {_label(posted)} 那行貼的",
             lc.ASKAI_PICTURE_RULE]), h.prompt["image_note"])
+
+    async def test_question_pictures_past_the_budget_are_said_to_be_left_out(self):
+        """問題後面的說明照舊寫附上了：被額度擠掉的那幾張要在清單裡講。"""
+        h = self._harness()
+        h.tweet_result = (["（X 貼文：兩張圖，附上 2 張）"] * 2, ["T1", "T2", "T3", "T4"])
+        await h.run(question="這兩篇在講什麼")
+        self.assertEqual(["T1", "T2", "T3"], h.prompt["images"])
+        self.assertIn("問題後面說附上的 X 貼文或表情貼圖的圖，有 1 張這次沒附，那些你沒看到。", h.prompt["image_note"])
+
+        h = self._harness()
+        h.tweet_result = (["（X 貼文：一張圖，附上 1 張）"], ["T1"])
+        await h.run(question="這篇在講什麼")
+        self.assertNotIn("這次沒附", h.prompt["image_note"], "全部附上的不講")
 
     async def test_lines_from_the_same_person_in_the_same_minute_are_told_apart(self):
         """同一個人同一分鐘的幾則行首一樣：清單再講那則寫了什麼；都沒字的只列一次。"""

@@ -819,8 +819,10 @@ def _context_picture_sources(messages: list, *, asker_id, mentioned_ids) -> list
               for m, images in sorted(newest_first, key=lambda pair: _CONTEXT_ORDER[role(pair[0])])), *previews]
 
 
-def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None) -> tuple[str | None, str]:
-    """（圖片清單, 一張都沒附時接在問題後面的一句）；沒有要講的是 (None, "")。
+def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None, left_out: int = 0
+                        ) -> tuple[str | None, str]:
+    """（圖片清單, 一張都沒附時接在問題後面的一句）；沒有要講的是 (None, "")。`left_out` 是問題裡 X 貼文、表情的圖
+    被額度擠掉幾張：問題後面的說明照舊寫附上了，清單要講那幾張沒附。
 
     圖另外送，文字裡看不出哪張對哪一行。聊天紀錄沒有編號，照那一行的行首「[時間] 名字#尾碼」指出是哪一行（`self_id`
     是 bot 自己，跟那幾行一樣標「(你自己)」）；同一個人同一分鐘講了好幾則時行首分不出來，再講那則寫了什麼。
@@ -858,6 +860,8 @@ def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None
         return what + (f"（{'；'.join(clues)}）" if clues else "")
 
     lines = picture_list(pictures, origin)
+    if left_out > 0:
+        lines.append(f"問題後面說附上的 X 貼文或表情貼圖的圖，有 {left_out} 張這次沒附，那些你沒看到。")
     unseen_text = unseen_line(unseen)
     if unseen_text:
         lines.append(unseen_text)
@@ -1367,11 +1371,14 @@ class LLMCommands(commands.Cog):
         tweet_notes, tweet_images = await expand_tweets(question)
         emoji_notes, emoji_images = await external_emoji_context(question)
         context_messages = _context_messages(discord_context)
+        in_question = PictureSource(None, _FROM_QUESTION, EMBEDDED, ready=tweet_images + emoji_images)
         pictures += await collect_pictures(budget, [
-            PictureSource(None, _FROM_QUESTION, EMBEDDED, ready=tweet_images + emoji_images),
+            in_question,
             *_context_picture_sources(context_messages, asker_id=interaction.user.id, mentioned_ids=mentioned_user_ids),
         ])
-        image_note, unseen = _askai_picture_note(pictures, context_messages, self_id=bot_id)
+        # 說明行照舊寫「附上」，被額度擠掉的那幾張要在清單裡講
+        left_out = len(in_question.ready) - sum(1 for picture in pictures if picture.role == _FROM_QUESTION)
+        image_note, unseen = _askai_picture_note(pictures, context_messages, self_id=bot_id, left_out=left_out)
         extra_notes = tweet_notes + emoji_notes + ([unseen] if unseen else [])
         # 本伺服器的表情換成描述，模型才看得懂（只換給模型的這份：檢索、網搜照原問題。換法會把換行壓成空白，
         # 斜線指令的問題本來就只有一行）
