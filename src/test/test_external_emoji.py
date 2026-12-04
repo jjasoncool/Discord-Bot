@@ -1,7 +1,7 @@
 """別的伺服器的表情與貼圖給模型看圖（llm/preprocess/external_emoji.py）與共用圖片下載。
 
 守的底線：
-- 只處理別的伺服器的：表情名稱不在字典、貼圖不在本伺服器快取；本伺服器的不下載（描述由管理員維護）
+- 只處理別的伺服器的：表情名稱不在字典、貼圖不在本伺服器（快取還沒載完時看伺服器自己的清單）；本伺服器的不下載（描述由管理員維護）
 - Lottie 動態貼圖沒有圖檔，跳過；每則最多 2 張
 - 下載失敗或沒有對象時什麼都不加，不擋回覆；沒有對象時完全不連網
 - 下載的圖一律縮到長邊上限、轉 JPEG；打不開的（回 200 的錯誤頁、不收的格式）跳過
@@ -42,8 +42,20 @@ def sticker(sid, name, fmt="png"):
 class TargetTests(unittest.TestCase):
     def targets(self, text, stickers=(), known_stickers=()):
         with mock.patch.object(ed, "entries", return_value=KNOWN), \
-             mock.patch.object(xe.sticker_cache, "is_known", side_effect=lambda sid: sid in known_stickers):
+             mock.patch.object(xe.sticker_cache, "is_known", side_effect=lambda sid, guild=None: sid in known_stickers):
             return xe._targets(text, stickers)
+
+    def test_a_sticker_of_this_server_counts_as_ours_before_the_cache_is_loaded(self):
+        """重啟後快取還沒載完時，本伺服器的貼圖在伺服器自己的清單裡：不當成別的伺服器的、不附圖。"""
+        guild = SimpleNamespace(stickers=[SimpleNamespace(id=10)])
+        with mock.patch.object(ed, "entries", return_value=KNOWN), \
+             mock.patch.object(xe.sticker_cache, "_sticker_cache", {}), \
+             mock.patch.object(xe.sticker_dictionary, "lookup", return_value=None), \
+             mock.patch.object(xe, "download_images", mock.AsyncMock(return_value=["圖"])) as download:
+            got = asyncio.run(xe.external_emoji_context("", [sticker(10, "本服的"), sticker(11, "別人的")], guild=guild,
+                                                        session=object()))
+        self.assertEqual((["（附圖：別的伺服器的貼圖「別人的」）"], ["圖"]), got)
+        self.assertEqual(1, download.await_count)
 
     def test_only_other_servers(self):
         got = self.targets("<:frog_angry:1> <:pending:2> <a:worryWDYM:3>",

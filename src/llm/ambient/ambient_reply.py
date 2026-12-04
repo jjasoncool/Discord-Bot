@@ -979,7 +979,8 @@ async def _media_context(msg: discord.Message) -> tuple[list[str], list[str]]:
     """
     content = msg.content or ""
     tweet_notes, tweet_imgs = await expand_tweets(content)
-    emoji_notes, emoji_imgs = await external_emoji_context(content, getattr(msg, "stickers", None) or ())
+    emoji_notes, emoji_imgs = await external_emoji_context(content, getattr(msg, "stickers", None) or (),
+                                                           guild=getattr(msg, "guild", None))
     return tweet_notes + emoji_notes, tweet_imgs + emoji_imgs
 
 
