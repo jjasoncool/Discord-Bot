@@ -94,7 +94,7 @@ import discord
 from llm.ambient.ambient_knowledge import knowledge_lines
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
-from llm.preprocess.chat_line import bot_anchor, mentions_to_names, name_with_anchor
+from llm.preprocess.chat_line import bot_anchor, image_marker, mentions_to_names, name_with_anchor
 from llm.preprocess.vision_image import fetch_for_vision, is_vision_image, remote_image
 from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
@@ -258,9 +258,9 @@ def _content_failed_text(message) -> Optional[str]:
 
 
 def _owner_text(message) -> str:
-    text = mentions_to_names(message.content or "", getattr(message, "guild", None))
-    pictures = sum(1 for att in getattr(message, "attachments", None) or [] if is_vision_image((att.filename or "").lower()))
-    return (text + (f"（附圖 {pictures} 張）" if pictures else "")).strip()
+    """擁有者的一則話給模型看的樣子：打的字（@ 換成名字），貼了圖接 `(圖)`／`(圖×N)`，跟聊天紀錄其他地方同一個標記。"""
+    words = mentions_to_names(message.content or "", getattr(message, "guild", None)).strip()
+    return " ".join(part for part in (words, image_marker(message)) if part)
 
 
 def _line(message, text: str, tz) -> str:

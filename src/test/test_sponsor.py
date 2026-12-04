@@ -75,7 +75,8 @@
     貼不出去回 False 不往外丟；交完記最後活動。讀串：交檔那則當她的一句帶進前文，之後他講的不算回過；最近一份原稿
     接在前文最後（超過上限只附前面一段、開頭照實說後面沒附；太大的檔不讀、只接一句說沒附上；做檔關著不讀），之後的回答沒附原稿也照樣帶最近那份；面板說明有做檔那一行、
     刪串時停掉那串的做檔、連上 Discord 後只開一次重啟收尾與每小時清殘檔、卸載時停掉清殘檔
-  - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張；抓不到的不送
+  - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張；抓不到的不送；貼了圖的那則
+    接 `(圖)`／`(圖×N)`（跟聊天紀錄同一個標記），只貼圖的也算一題
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -700,6 +701,16 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
                                _msg(OWNER_M, "第二組", 6, attachments=[_pic("b1"), _pic("b2")]))
         await self.say("第二組", channel=channel)
         self.assertEqual({"B1", "B2", "A1"}, set(self.engine.calls[0]["images"]), "近的那則先收，收滿 3 張就停")
+
+    async def test_pictures_are_marked_like_the_other_chat_lines(self):
+        """貼了圖的那則接 `(圖)`／`(圖×N)`（跟聊天紀錄其他地方同一個標記，模型才知道圖掛在哪一句）；只貼圖的也算一題。"""
+        self.pictures({})
+        channel = _Channel([_msg(OWNER_M, "看這張", 0, attachments=[_pic("old")]), _msg(BOT_M, "是貓", 1),
+                            _msg(OWNER_M, "", 5, attachments=[_pic("a"), _pic("b")])])
+        await self.say("", channel=channel)
+        call = self.engine.calls[0]
+        self.assertEqual("(圖×2)", call["prompt"])
+        self.assertTrue(call["chat_context"][0].endswith("甲#1111: 看這張 (圖)"))
 
     async def test_a_picture_that_cannot_be_fetched_is_left_out(self):
         self.pictures({"p://ok": ["OK"]})
