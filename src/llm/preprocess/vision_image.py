@@ -16,7 +16,8 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - `extract_key_frames`／`select_key_frames`／`video_key_frames`：動圖、影片挑關鍵幀；`fit_for_vision`：縮圖轉 JPEG。
 - `flatten(im)`：Pillow 圖轉 RGB，有透明度的先鋪白底。
 - `is_vision_image`、`VISION_IMAGE_EXTS`、`DEFAULT_MAX_FRAMES`、`MAX_FETCH_BYTES`：全專案唯一一份的格式、幀數、大小上限。
-- 一輪收哪些圖（插話、/askai、乾爹串共用）：`vision_attachments(msg)`／`attached_images(msg)`：一則訊息貼的圖；
+- 一輪收哪些圖（插話、/askai、乾爹串共用）：`vision_attachments(msg)`／`attached_images(msg, spoilers=)`：一則訊息貼的圖
+  （`is_spoiler(att)`：標成暴雷的附件）；
   `PictureSource`（一則訊息帶來的一種圖：`ATTACHED`、`PREVIEW`、`EMBEDDED`）照順序交給
   `collect_pictures(PictureBudget(張數, 動圖, 總幀數), sources)` → `Picture` 清單，`picture_frames` 攤成送給模型的圖。
 - 跟模型講圖的事：`picture_list(pictures, origin)`（「這次附了 N 張圖」與每張的「第 a～b 張」）、`moving_note`／
@@ -445,9 +446,16 @@ def vision_attachments(msg) -> list:
     return [att for att in getattr(msg, "attachments", None) or [] if is_vision_image(getattr(att, "filename", "") or "")]
 
 
-def attached_images(msg) -> list[RemoteImage]:
-    """這則訊息貼的圖換成 `RemoteImage`（兩個網址都沒有的跳過），還沒抓。"""
-    return [image for att in vision_attachments(msg) if (image := remote_image(att)) is not None]
+def is_spoiler(att) -> bool:
+    """群友標成暴雷的附件（Discord 照檔名開頭或附件的旗標認）。"""
+    return ((getattr(att, "filename", "") or "").startswith("SPOILER_")
+            or bool(getattr(getattr(att, "flags", None), "spoiler", False)))
+
+
+def attached_images(msg, *, spoilers: bool = True) -> list[RemoteImage]:
+    """這則訊息貼的圖換成 `RemoteImage`（兩個網址都沒有的跳過），還沒抓；`spoilers=False` 時標成暴雷的不給。"""
+    return [image for att in vision_attachments(msg)
+            if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
 
 
 @dataclass

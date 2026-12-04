@@ -66,7 +66,6 @@ from llm.preprocess.vision_image import (
     preview_note,
     remote_image,
     unseen_pictures,
-    vision_attachments,
 )
 from services.claude_documents import (
     DOCUMENT_FEATURE, DocumentRound, DocumentTools, document_note, document_offer, document_settings, format_labels,
@@ -804,18 +803,19 @@ def _context_picture_sources(messages: list, *, asker_id, mentioned_ids) -> list
     """聊天紀錄裡貼了圖的那幾則，照收圖的順序：問題 @ 到的人貼的 → 發問者自己貼的 → 其他人的，每一組新的在前；
     連結預覽上的圖排在最後（新的在前，一則最多 `link_preview_max_previews` 個預覽；bot 的只收自動轉貼、有暴雷的不收；
     X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一看得到貼文圖的地方）。
-    問的多半是點名的人或自己剛貼的那張；別人的圖收進來，回答就可能混進那張圖的內容。"""
+    問的多半是點名的人或自己剛貼的那張；別人的圖收進來，回答就可能混進那張圖的內容。
+    標成暴雷的圖不收：回答是公開的，群友遮起來的東西不先講給模型聽（附圖選項是發問者自己附的，照收）。"""
     mentioned = {str(uid) for uid in mentioned_ids or ()}
 
     def role(message) -> str:
         author = str(getattr(message.author, "id", ""))
         return _FROM_MENTIONED if author in mentioned else _FROM_ASKER if author == str(asker_id) else _FROM_RECENT
 
-    newest_first = [m for m in reversed(messages) if vision_attachments(m)]
+    newest_first = [(m, images) for m in reversed(messages) if (images := attached_images(m, spoilers=False))]
     previews = [PictureSource(m, _FROM_RECENT, PREVIEW, remote=images) for m in reversed(messages)
                 if (images := preview_images(m, limit=ASKAI_SETTINGS.link_preview_max_previews, skip_tweets=False))]
-    return [*(PictureSource(m, role(m), ATTACHED, remote=attached_images(m))
-              for m in sorted(newest_first, key=lambda m: _CONTEXT_ORDER[role(m)])), *previews]
+    return [*(PictureSource(m, role(m), ATTACHED, remote=images)
+              for m, images in sorted(newest_first, key=lambda pair: _CONTEXT_ORDER[role(pair[0])])), *previews]
 
 
 def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None) -> tuple[str | None, str]:

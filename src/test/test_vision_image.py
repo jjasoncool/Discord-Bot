@@ -12,7 +12,7 @@
 下載來的檔案縮圖時只用限定的格式開。
 一輪收哪些圖（插話、/askai、乾爹串共用）：張數、動圖、總幀數三個上限，動圖還有名額時每張照動圖抓、名額用完標了會動的
 不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手；已經在手上的
-一張算一張；沒有要抓的不開連線、
+一張算一張；要的話標成暴雷的附件不給；沒有要抓的不開連線、
 開了一定關；抓圖函式在叫的時候才找（測試換得到）。圖片清單照送出去的幀編號；那則貼的比附上的多要講；哪幾則有圖卻沒附
 只認附件。
 
@@ -842,6 +842,13 @@ class PictureNotesTests(unittest.TestCase):
         self.assertEqual(["att://1/0", "att://1/2"], [i.url for i in vision_image.attached_images(msg)],
                          "沒有網址的抓不了")
         self.assertEqual([], vision_image.vision_attachments(SimpleNamespace()))
+
+    def test_spoiler_pictures_can_be_left_out(self):
+        msg = _pic_msg(1, "a.png", "SPOILER_b.png", "c.png")
+        msg.attachments[2].flags = SimpleNamespace(spoiler=True)
+        self.assertEqual(["att://1/0", "att://1/1", "att://1/2"], [i.url for i in vision_image.attached_images(msg)])
+        self.assertEqual(["att://1/0"], [i.url for i in vision_image.attached_images(msg, spoilers=False)],
+                         "檔名開頭或附件旗標標成暴雷的都不給")
 
     def test_the_list_numbers_pictures_by_the_frames_sent(self):
         pics = [vision_image.Picture(["1"], None, "r", "attached"), vision_image.Picture(["1", "2", "3", "4"], None, "r",
