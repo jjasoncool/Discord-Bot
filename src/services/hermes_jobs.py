@@ -1,8 +1,9 @@
 """交給 Hermes 的長工作（交辦研究、夜間工作）：開一件 run、等它做完、拿報告、收尾。
 
 架構定位：服務層（`services`）。依賴 `services.llm_proxy`（`RELAY_JOBS`：登記工作，Hermes 經轉送打 Claude 時才認得
-  是哪件、照它的預算擋）、`services.claude_usage`（`Charge`、`Notice`）、`sys_settings.hermes_settings`（Hermes 的網址、
-  金鑰、provider 名稱、等多久）、`utils.pg_store`（工作表的連線、建表、例外；表在分區 `cloud_llm`）、
+  是哪件、照它的預算擋；`input_mark`：題目的指紋）、`services.claude_usage`（`Charge`、`Notice`）、
+  `sys_settings.hermes_settings`（Hermes 的網址、金鑰、provider 名稱、等多久）、
+  `utils.pg_store`（工作表的連線、建表、例外；表在分區 `cloud_llm`）、
   `llm.prompt.prompt_builder` 與 `utils.safe_write`（Hermes 的身分檔）、aiohttp。不 import discord：排隊、報價、報告怎麼貼、門檻怎麼轉告由呼叫端（交辦研究、
   夜間工作）做。
 
@@ -48,9 +49,11 @@
 
 規則：
 - session id 用工作編號：Hermes 主回合打轉送時那個標頭帶的是 `"gwk_" + sha256("api_server|agent:<profile>:api_server:dm:<session id>|")`
-  的前 24 碼（預設那份的 profile 段是 `main`），子代理帶 session id 本身；兩個都登記成同一件工作。這是 Hermes 0.22.5
-  （目前裝的）的內部算法（`agent/prompt_cache_scope.py`、`gateway/session.py`），換版本要重新核對；對不上時轉送端點拒絕、
-  通知群主、log 記下實際的值（不會記錯帳，工作會失敗）。
+  的前 24 碼（預設那份的 profile 段是 `main`），子代理帶 session id 本身；兩個都登記成同一件工作，轉送端點照它直接認，
+  這是平常走的那條路。這是 Hermes 0.22.5 的內部算法（`agent/prompt_cache_scope.py`、`gateway/session.py`），換版本可能
+  就變，所以每件工作登記時另外帶題目的指紋（`llm_proxy.input_mark(spec.input)`：只有字數與雜湊，題目不留在轉送端點）：
+  標頭的值對不上時，轉送端點照請求的第一則訊息認出是哪件、照常記帳，提醒群主一次（之後把這裡的算法對回新版就好）。
+  讀不出文字的題目（只有圖）沒有指紋，那件只能靠標頭認。
 - profile：`JobSpec.profile` 給了就走那個 profile（`/p/<名稱>` 底下、用它自己的金鑰，目前只認 `chat_profile`）；同一件工作
   的開 run、問狀態、steer、叫停、刪 session 都走同一個 profile，走錯會 404，刪 session 會以為刪掉了。
 - 開 run 帶 provider（照工作區：`job_provider_sponsor`／`job_provider_nightly`，兩個工作區的轉送網址不同；只送模型名稱
@@ -96,7 +99,7 @@ import aiohttp
 
 from llm.prompt.prompt_builder import persona_system, shared_model_notes
 from services.claude_usage import SPONSOR, Charge, Notice
-from services.llm_proxy import RELAY_JOBS, RelayJob, RelayJobs
+from services.llm_proxy import RELAY_JOBS, RelayJob, RelayJobs, input_mark
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, AskAICommandSettings, load_llm_runtime_config
 from sys_settings.pgvector_settings import CLOUD_LLM, qualified
@@ -400,7 +403,9 @@ class HermesJobs:
                              log_queries=spec.log_queries,
                              # 預設 profile（交辦研究、夜間）：MCP 工具照授權表在轉送前拿掉、內建工具只放行技能與待辦；
                              # 它還開著 Hermes 的工具搜尋時轉送端點擋不在前面，那件改成只記
-                             tool_check="enforce" if spec.profile is not None else "enforce_default")
+                             tool_check="enforce" if spec.profile is not None else "enforce_default",
+                             # 標頭的值對不上（Hermes 換了算法）時，轉送端點照題目的指紋認這件
+                             input_mark=input_mark(spec.input))
         result = JobResult(job_id=spec.job_id, status="start_failed")
         key, key_name = self._key(spec.profile)
         if not key:

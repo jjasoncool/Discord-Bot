@@ -23,7 +23,7 @@
   （照標頭認到時順便用內容比過幾件、幾件對不上）。`RelayJob.recognised`：這件的第一個請求怎麼認到的；
   `content_agrees`：內容比的結果。
 - `input_mark(JobSpec.input)` → `InputMark`（題目的指紋：字數、sha256、有沒有圖；讀不出文字回 None、不丟例外），登記
-  工作時放進 `RelayJob.input_mark`；沒給的那件不靠內容認。
+  工作時放進 `RelayJob.input_mark`（`HermesJobs.run` 開的每一件都給）；沒給的那件不靠內容認。
 - `HEADER_NOTICES`：標頭的值算不出來時給群主的三種提醒的 key（每個行程各發一次；狀態面板的重測照它回話）。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
 - `note_upstream_error(status, data, workspace, via=)`：Anthropic 回錯時分類、帳號類的通知群主（`via` 寫哪一種請求）、

@@ -2,7 +2,10 @@
 
 守的底線：
   - 工作編號就是 Hermes 的 session id：只收英數小寫與連字號；轉送標頭可能帶的兩種值（子代理的 session id、主回合的
-    `gwk_` 雜湊，照 Hermes 0.22.5 的算法，釘一組已知的值）都登記成同一件工作，結束後全部取消登記
+    `gwk_` 雜湊，照 Hermes 0.22.5 的算法，釘一組已知的值）都登記成同一件工作，結束後全部取消登記；這是平常認工作的路
+  - 每件工作登記時帶題目的指紋（Hermes 換了算法、標頭的值對不上時，轉送端點照內容認）：文字的題目照去掉頭尾空白後
+    的字算，照 Hermes 實際送出的文字找得到在跑的那件；帶圖的訊息清單取文字那一段、標成有圖；指紋算不出來的題目
+    （落單的代理字元、沒有文字）不擋工作：照樣跑完
   - 開 run：帶 Bearer 金鑰、session_id、model、照工作區的 provider、input、instructions，不帶 `Idempotency-Key`（帶了
     Hermes 會把報告留 24 小時）；429／503 照 Retry-After 再試，送出後斷線不重送，`admission_queued` 與其他錯誤＝沒開成；沒設金鑰不開、不登記；開成時叫 on_started(run id)；
     同一個工作編號還在跑就不開
@@ -19,6 +22,7 @@
   - 轉送端點的工作表：別名認得到同一件；`only()` 照工作算（不照別名算）；結束的工作一小時內認得是「剛結束」
 """
 import asyncio
+import dataclasses
 import os
 import sys
 import tempfile
@@ -42,7 +46,7 @@ from pydantic import ValidationError  # noqa: E402
 from llm.prompt import prompt_builder  # noqa: E402
 from services import hermes_jobs as hj  # noqa: E402
 from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
-from services.llm_proxy import RelayJob, RelayJobs  # noqa: E402
+from services.llm_proxy import RelayJob, RelayJobs, input_mark  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 from utils import hot_files  # noqa: E402
 
@@ -837,6 +841,52 @@ class HermesProfileTests(HermesTestBase):
         self.assertEqual(("POST", "/p/chat/v1/runs/run_abc/stop"), calls[0])
         self.assertEqual(("DELETE", "/p/chat/api/sessions/chat-1"), calls[-1])
         self.assertEqual(3, calls.count(("GET", "/p/chat/v1/runs/run_abc")), "停下（終止狀態）之後才刪")
+
+
+class InputMarkTests(HermesTestBase):
+    """每件工作登記時帶題目的指紋：標頭的值轉送端點不認得時，照 Hermes 實際送出的第一則訊息找得到這件。"""
+
+    async def run_and_look(self, spec, sent, has_image=False):
+        """跑一件；回（結果, 跑的時候登記的那件, 那時照 Hermes 送出的文字找到的工作編號）。"""
+        seen = {}
+
+        def during():
+            if not seen:
+                seen["job"] = self.jobs.get(spec.job_id)
+                seen["found"] = [name for name, _job in self.jobs.by_input(sent, has_image, SPONSOR)]
+
+        self.hermes.statuses = ["running", "completed"]
+        self.hermes.on_poll = during
+        result = await self.runner.run(spec)
+        return result, seen["job"], seen["found"]
+
+    async def test_a_text_job_is_registered_with_the_mark_of_its_text(self):
+        _result, job, found = await self.run_and_look(self.spec(), "查一下這個")
+        self.assertIsNotNone(job.input_mark)
+        self.assertEqual((input_mark("查一下這個"), [JOB]), (job.input_mark, found))
+
+    async def test_a_list_input_is_marked_by_its_text_part_and_as_having_images(self):
+        message = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                                                {"type": "text", "text": "看這張圖"}]}]
+        sent = "看這張圖\n\n[Image attached at: /x/a.png]"       # Hermes 把圖片的提示行接在文字後面
+        _result, job, found = await self.run_and_look(self.spec(input=message), sent, True)
+        self.assertEqual(dataclasses.replace(input_mark("看這張圖"), images=True), job.input_mark)
+        self.assertEqual([JOB], found)
+
+    async def test_the_running_job_is_found_by_the_text_as_hermes_sends_it(self):
+        _result, _job, found = await self.run_and_look(self.spec(input="  查一下這個\n\n"), "查一下這個")
+        self.assertEqual([JOB], found, "Hermes 送出前去掉頭尾空白，登記的指紋也要照去掉後的算")
+
+    async def test_an_input_the_mark_cannot_read_does_not_stop_the_job(self):
+        lone = "查一下\ud83d這個"           # 落單的代理字元（Discord 訊息裡切壞的表情）
+        result, _job, found = await self.run_and_look(self.spec(input=lone), lone)
+        self.assertEqual(("completed", [JOB]), (result.status, found), "照樣跑完，同一段文字也還認得到")
+        no_text = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+        result, job, found = await self.run_and_look(self.spec(input=no_text), "What do you see in this image?", True)
+        self.assertEqual(("completed", None, []), (result.status, job.input_mark, found), "沒有文字：不靠內容認，工作照跑")
+        for odd in (None, {}, {"role": "user"}, [], [1, "x"], [{"role": "user"}], [{"role": "user", "content": 3}], 7, " \n"):
+            with self.subTest(odd=odd):
+                self.assertIsNone(input_mark(odd))
 
 
 class HermesJobStoreTests(unittest.TestCase):
