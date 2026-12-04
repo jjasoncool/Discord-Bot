@@ -2,14 +2,20 @@
 
 架構定位：主機上的維運腳本，不在容器裡跑、不屬於 bot 的分層。在主機上用系統的 python3 跑，只用標準庫、
   不 import 專案的模組（主機沒裝專案的套件）；測試 `scripts/test/test_backup_daily.py` 也在主機跑。
-  上層：群主在主機上手動跑（狀態面板與私訊叫他補跑的就是這個指令），要排程時照下面加進 crontab；
+  上層：群主在主機上手動跑（狀態面板與私訊叫他補跑的就是第一行）；要排程時照下面「主機排程」加進 crontab。
+      python3 scripts/backup_daily.py          （跑一輪備份）
+      python3 scripts/backup_daily.py test     （只跑這支腳本自己的測試）
   Windows 主機之後經 SSH 把日期資料夾抓走（不在這裡）。
   下層：docker CLI（pgvector 容器裡的 psql、pg_dump、pg_restore）、git、sqlite3 的線上備份 API、tarfile。
   bot 只讀它寫的狀態檔：`commands.admin_status` 的「備份」一項（容器裡看得到 logs/）。
 
 介面：
-- `main() -> int`：跑一輪，回 exit code（0＝做完、今天已經做過或另一輪正在跑；1＝失敗）。
-- `run_backup(config) -> int`：同上；路徑、跑指令、時鐘、剩餘空間都從 `Config` 拿，測試換成暫存目錄與假的。
+- `main(argv=None) -> int`：不帶參數跑一輪，回 exit code（0＝做完、今天已經做過或另一輪正在跑；1＝失敗）；
+  `test` 只跑自己的測試（`run_own_tests`）；其他參數印用法、結束碼 2，不備份。
+- `run_backup(config) -> int`：跑一輪，回 exit code 同上；路徑、跑指令、時鐘、剩餘空間都從 `Config` 拿，測試換成暫存目錄與假的。
+- `run_own_tests(tests=OWN_TESTS, timeout=OWN_TESTS_TIMEOUT_S) -> int`：用現在的 python 開子行程跑測試檔
+  （不寫 __pycache__）、在測試的資料夾裡跑、有時限，輸出直接上畫面；過了回 0，沒過、找不到、沒跑完回 1。
+  它開的子行程設環境變數 `OWN_TESTS_ENV`：在那裡面又被叫到時直接回 1，測試忘了換成假的也不會一層層開下去。
 - 產出 `data/backups/<YYYY-MM-DD>/`：
   `<資料庫>.dump`（pg_dump -Fc，還原用 pg_restore）、`articles.db`、`sent_articles.db`、`market.db`、
   `hermes/` 底下 Hermes 的各個 .db（相對位置照原樣）、`hermes.tar.gz`（Hermes 其他檔）、`repo.bundle`（git clone 得回來）、
@@ -43,9 +49,12 @@
   關掉後也留著；資料庫本身不動，Hermes 之後照常沿用。
 - 腳本自己也鎖住備份資料夾（flock）：手動多跑一輪時，不會把正在跑的那輪的暫存資料夾當成殘留刪掉。
 - 不備份 Postgres 的帳號（pg_dumpall --globals-only）：裡面有密碼雜湊；容器第一次啟動時照 .env 建回帳號。
+- 備份前不先跑自己的測試，只在群主下 `test` 時跑：排程或沒人看著時，不要因為測試沒過就少一天備份；
+  備份真的失敗時，狀態面板的「備份」會亮紅、私訊群主。
 """
 from __future__ import annotations
 
+import argparse
 import fcntl
 import hashlib
 import json
@@ -72,6 +81,12 @@ logger = logging.getLogger("backup_daily")
 
 #: 這個檔在 <repo>/scripts/，往上一層是 repo
 REPO_ROOT = Path(__file__).resolve().parents[1]
+#: 這支腳本自己的測試
+OWN_TESTS = Path(__file__).resolve().parent / "test" / "test_backup_daily.py"
+#: 自己的測試最多跑多久（秒）：平常十幾秒
+OWN_TESTS_TIMEOUT_S = 600
+#: 跑自己的測試的子行程設這個環境變數：在那裡面又叫到 run_own_tests，就是有測試忘了換成假的
+OWN_TESTS_ENV = "BACKUP_DAILY_SELF_TEST"
 TAIPEI = ZoneInfo("Asia/Taipei")
 GB = 1024 ** 3
 #: 留幾份完整的備份
@@ -726,7 +741,40 @@ def _human(size: int) -> str:
     return f"{size / 1024 ** 2:.1f} MB"
 
 
-def main() -> int:
+def run_own_tests(tests: Path = OWN_TESTS, timeout: float = OWN_TESTS_TIMEOUT_S) -> int:
+    """`test` 子指令：用現在的 python 開子行程跑測試檔（-B：不寫 __pycache__），輸出直接上畫面；過了回 0，其他回 1。"""
+    if os.environ.get(OWN_TESTS_ENV):
+        print("在自己的測試裡又叫到 run_own_tests：那個測試要把它換成假的。", flush=True)
+        return 1
+    if not tests.is_file():
+        print(f"找不到這支腳本的測試：{tests}", flush=True)
+        return 1
+    try:
+        # 在測試的資料夾裡跑：-m 會把下指令所在的資料夾排在 import 路徑最前面，那裡的同名檔會蓋掉標準庫
+        done = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", str(tests.parent),
+                               "-t", str(tests.parent), "-p", tests.name],
+                              cwd=tests.parent, env={**os.environ, OWN_TESTS_ENV: "1"},
+                              stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        print(f"測試超過 {timeout:.0f} 秒沒跑完，已中止。", flush=True)
+        return 1
+    except OSError as exc:
+        print(f"測試跑不起來：{exc}", flush=True)
+        return 1
+    # 一個測試都沒跑到時 unittest 回 5：也算沒過
+    return 0 if done.returncode == 0 else 1
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="backup_daily.py", description="每日備份：不帶參數跑一輪。")
+    parser.add_argument("command", nargs="?", choices=["test"], help="test：只跑這支腳本自己的測試，過了回 0、沒過回 1")
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = _parser().parse_args(argv)
+    if args.command == "test":
+        return run_own_tests()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     os.nice(10)
     return run_backup(Config.for_repo(REPO_ROOT))

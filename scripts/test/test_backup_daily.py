@@ -13,14 +13,20 @@
 - MANIFEST 最後寫：列出其他每個檔的 sha256、大小、相對路徑
 - 清舊的：只留最新 3 份有 MANIFEST 的日期資料夾；名字不是日期的、不是資料夾的、符號連結都不碰
 - 位置：往上數到的是 repo 根目錄；狀態面板與私訊叫群主補跑的指令、模組說明裡 crontab 那兩行，寫的都是這支腳本現在的路徑
+- 入口：不帶參數跑一輪備份、不先跑測試；`test` 只跑自己的測試、不備份；打錯參數不備份也不跑測試
+- `test`：用現在的 python 開子行程、不寫 __pycache__、輸出上畫面；過了回 0，沒過、找不到、一個都沒有、沒跑完回 1；
+  在測試的資料夾裡跑，下指令所在的資料夾不進 import 路徑；在它開的子行程裡又被叫到時回 1、不再往下跑
 
 執行（主機上、repo 根目錄；系統的 python3，只用標準庫）：
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/test -v     （scripts/ 底下全部的測試）
     PYTHONDONTWRITEBYTECODE=1 python3 scripts/test/test_backup_daily.py           （只跑這一份）
+    python3 scripts/backup_daily.py test                                          （同上，由腳本自己跑）
 """
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -31,6 +37,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -570,6 +577,169 @@ class LocationTests(unittest.TestCase):
         self.assertEqual(len(crontab), 2)
         for line in crontab:
             self.assertIn(f"/usr/bin/python3 {here} ", line)
+
+
+class EntryTests(unittest.TestCase):
+    def test_no_argument_runs_one_backup_without_running_the_tests_first(self):
+        with mock.patch.object(bd, "run_backup", return_value=0) as backup, \
+                mock.patch.object(bd, "run_own_tests") as own, \
+                mock.patch.object(bd.os, "nice"), mock.patch.object(bd.logging, "basicConfig"):
+            self.assertEqual(bd.main([]), 0)
+        backup.assert_called_once()
+        self.assertEqual(backup.call_args.args[0].repo, bd.REPO_ROOT)
+        own.assert_not_called()
+
+    def test_the_test_command_only_runs_the_tests(self):
+        for result in (0, 1):
+            with self.subTest(result=result), mock.patch.object(bd, "run_backup") as backup, \
+                    mock.patch.object(bd, "run_own_tests", return_value=result) as own:
+                self.assertEqual(bd.main(["test"]), result)
+                own.assert_called_once_with()
+                backup.assert_not_called()
+
+    def test_a_mistyped_argument_neither_backs_up_nor_tests(self):
+        for argv in (["tset"], ["test", "x"], ["--force"]):
+            with self.subTest(argv=argv), mock.patch.object(bd, "run_backup") as backup, \
+                    mock.patch.object(bd, "run_own_tests") as own, contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    bd.main(argv)
+                self.assertNotEqual(raised.exception.code, 0)
+                backup.assert_not_called()
+                own.assert_not_called()
+
+    def test_the_file_runs_by_itself_from_any_folder(self):
+        done = subprocess.run([sys.executable, str(_SCRIPT), "--help"], cwd=tempfile.gettempdir(), capture_output=True,
+                              timeout=60, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        self.assertIn("test", done.stdout.decode())
+
+    def test_the_tests_it_runs_are_these(self):
+        self.assertEqual(bd.OWN_TESTS, Path(__file__).resolve())
+
+
+class OwnTestsTests(unittest.TestCase):
+    """真的跑測試的那隻，跑的是這裡寫的小測試檔。它的輸出直接寫到 fd 1、2，這裡接進暫存檔再讀回來。"""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="backup_own_tests_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        # `backup_daily.py test` 跑這份測試時，這一份也在那個子行程裡：先拿掉它設的環境變數，這裡才叫得動真的那隻；
+        # 不寫 __pycache__ 要靠 -B 自己做到，跑這份測試的人設了 PYTHONDONTWRITEBYTECODE 也一樣拿掉
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop(bd.OWN_TESTS_ENV, None)
+        os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+
+    def write(self, name: str, body: str) -> Path:
+        path = self.folder / name
+        path.write_text(textwrap.dedent(body), encoding="utf-8")
+        return path
+
+    def run_tests(self, tests: Path, timeout: float = 60) -> tuple[int, str]:
+        with tempfile.TemporaryFile() as screen:
+            saved = [os.dup(1), os.dup(2)]
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(screen.fileno(), 1)
+            os.dup2(screen.fileno(), 2)
+            try:
+                code = bd.run_own_tests(tests, timeout=timeout)
+            finally:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os.dup2(saved[0], 1)
+                os.dup2(saved[1], 2)
+                for fd in saved:
+                    os.close(fd)
+            screen.seek(0)
+            return code, screen.read().decode("utf-8", "replace")
+
+    def test_a_passing_file_returns_zero_and_shows_the_run(self):
+        self.write("helper_for_sample.py", "VALUE = 1\n")
+        tests = self.write("test_sample.py", f"""
+            import os, sys, unittest
+            import helper_for_sample
+
+            class Sample(unittest.TestCase):
+                def test_same_python_and_marked(self):
+                    self.assertEqual(sys.executable, {sys.executable!r})
+                    self.assertEqual(helper_for_sample.VALUE, 1)
+                    self.assertEqual(os.environ.get({bd.OWN_TESTS_ENV!r}), "1")
+        """)
+        code, shown = self.run_tests(tests)
+        self.assertEqual(code, 0, shown)
+        self.assertIn("Ran 1 test", shown)
+        self.assertEqual(list(self.folder.rglob("__pycache__")), [], "不寫 __pycache__")
+
+    def test_a_failing_file_returns_one_and_names_the_test(self):
+        tests = self.write("test_sample.py", """
+            import unittest
+
+            class Sample(unittest.TestCase):
+                def test_wrong(self):
+                    self.assertEqual(1, 2)
+        """)
+        code, shown = self.run_tests(tests)
+        self.assertEqual(code, 1)
+        self.assertIn("test_wrong", shown)
+        self.assertIn("FAILED", shown)
+
+    def test_a_missing_or_empty_file_is_not_a_pass(self):
+        missing = self.folder / "test_missing.py"
+        code, shown = self.run_tests(missing)
+        self.assertEqual(code, 1)
+        self.assertIn(str(missing), shown)
+        code, shown = self.run_tests(self.write("test_empty.py", "import unittest\n"))
+        self.assertEqual(code, 1, "一個測試都沒跑到也算沒過")
+
+    def test_a_run_that_takes_too_long_is_stopped(self):
+        tests = self.write("test_sample.py", """
+            import time, unittest
+
+            class Sample(unittest.TestCase):
+                def test_slow(self):
+                    time.sleep(30)
+        """)
+        started = time.monotonic()
+        code, shown = self.run_tests(tests, timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn("沒跑完", shown)
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_the_folder_the_owner_is_in_does_not_leak_into_the_run(self):
+        # -m 會把下指令所在的資料夾排在 import 路徑最前面：那裡的同名檔會蓋掉標準庫
+        elsewhere = Path(tempfile.mkdtemp(prefix="backup_own_tests_cwd_"))
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        (elsewhere / "shadow_for_sample.py").write_text("VALUE = 1\n", encoding="utf-8")
+        tests = self.write("test_sample.py", """
+            import importlib.util, unittest
+
+            class Sample(unittest.TestCase):
+                def test_not_from_the_owners_folder(self):
+                    self.assertIsNone(importlib.util.find_spec("shadow_for_sample"))
+        """)
+        here = os.getcwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, here)
+        code, shown = self.run_tests(tests)
+        self.assertEqual(code, 0, shown)
+
+    def test_called_again_inside_its_own_run_it_does_not_go_deeper(self):
+        marker = self.folder / "ran"
+        tests = self.write("test_sample.py", f"""
+            import unittest
+            from pathlib import Path
+
+            class Sample(unittest.TestCase):
+                def test_marks(self):
+                    Path({str(marker)!r}).write_text("x")
+        """)
+        os.environ[bd.OWN_TESTS_ENV] = "1"
+        code, shown = self.run_tests(tests)
+        self.assertEqual(code, 1)
+        self.assertIn("換成假的", shown)
+        self.assertFalse(marker.exists(), "沒有再開子行程")
 
 
 class PruneTests(unittest.TestCase):
