@@ -75,6 +75,7 @@
     貼不出去回 False 不往外丟；交完記最後活動。讀串：交檔那則當她的一句帶進前文，之後他講的不算回過；最近一份原稿
     接在前文最後（超過上限只附前面一段、開頭照實說後面沒附；太大的檔不讀、只接一句說沒附上；做檔關著不讀），之後的回答沒附原稿也照樣帶最近那份；面板說明有做檔那一行、
     刪串時停掉那串的做檔、連上 Discord 後只開一次重啟收尾與每小時清殘檔、卸載時停掉清殘檔
+  - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張；抓不到的不送
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -117,6 +118,7 @@ from services.llm_service import GenerateReplyResult  # noqa: E402
 from sys_settings.llm_settings import is_claude_model  # noqa: E402
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
+from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 16, 0, tzinfo=APP_TZ)
 
@@ -276,6 +278,11 @@ def _msg(author, content, minute, *, components=(), embeds=(), kind=discord.Mess
     return SimpleNamespace(author=author, content=content, created_at=NOW + timedelta(minutes=minute), type=kind,
                            components=list(components), embeds=list(embeds), attachments=list(attachments), guild=None,
                            id=mid, reference=reference)
+
+
+def _pic(name):
+    """擁有者貼的一張圖（網址記著是哪一張，假的抓圖照它找）。"""
+    return SimpleNamespace(filename=f"{name}.png", url=f"p://{name}", proxy_url=None, width=None, height=None)
 
 
 def _reply_to(message_id):
@@ -667,6 +674,38 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["asker_profile"], second["asker_profile"])
         self.assertEqual(("2026-11-26（星期四），現在 16:40", "2026-11-26（星期四），現在 16:47"),
                          (first["today"], second["today"]))
+
+    def pictures(self, frames):
+        """抓圖換成假的：`frames` 是網址 → 抓到的幀（沒列的抓不到）；回抓過的網址。"""
+        fetched = []
+
+        async def fetch(session, image, *, max_frames=4, **kwargs):
+            fetched.append(image.url)
+            return VisionFetch(list(frames.get(image.url, []))[:max_frames])
+
+        self.enterContext(mock.patch.object(tc, "fetch_for_vision", fetch))
+        return fetched
+
+    async def test_pictures_come_only_from_this_rounds_messages(self):
+        """前一輪已經回過的那則帶的圖不再送：那題回過了，再看一次只會把舊圖安到新問題上。"""
+        self.pictures({"p://old": ["OLD"], "p://new": ["NEW"]})
+        channel = _Channel([_msg(OWNER_M, "看這張", 0, attachments=[_pic("old")]), _msg(BOT_M, "是貓", 1),
+                            _msg(OWNER_M, "這張呢", 5, attachments=[_pic("new")])])
+        await self.say("這張呢", channel=channel)
+        self.assertEqual(["NEW"], self.engine.calls[0]["images"])
+
+    async def test_at_most_three_pictures_and_the_newest_first(self):
+        self.pictures({f"p://{name}": [name.upper()] for name in ("a1", "a2", "b1", "b2")})
+        channel = self.channel(_msg(OWNER_M, "第一組", 5, attachments=[_pic("a1"), _pic("a2")]),
+                               _msg(OWNER_M, "第二組", 6, attachments=[_pic("b1"), _pic("b2")]))
+        await self.say("第二組", channel=channel)
+        self.assertEqual({"B1", "B2", "A1"}, set(self.engine.calls[0]["images"]), "近的那則先收，收滿 3 張就停")
+
+    async def test_a_picture_that_cannot_be_fetched_is_left_out(self):
+        self.pictures({"p://ok": ["OK"]})
+        channel = self.channel(_msg(OWNER_M, "兩張", 5, attachments=[_pic("ok"), _pic("gone")]))
+        await self.say("兩張", channel=channel)
+        self.assertEqual(["OK"], self.engine.calls[0]["images"])
 
     async def test_others_bots_and_unknown_threads_are_ignored(self):
         waiting = self.channel(_msg(OWNER_M, "還沒回的", 4), _msg(OTHER_M, "我也要", 5))

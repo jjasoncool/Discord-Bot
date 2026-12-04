@@ -29,7 +29,7 @@ class SponsorSettings(BaseSettings):
     idle_archive_minutes: int = 1440
     #: 串裡帶最近幾則給模型（從 Discord 讀，只留擁有者的話與 bot 的回答）
     history_messages: int = 40
-    #: 視窗裡最多帶幾張圖（近的優先）
+    #: 這一輪還沒回的那幾則裡最多帶幾張圖（近的優先；動圖拆成幾幀仍算一張）
     history_images: int = 3
     #: 「我的過往對話」一頁幾串
     page_size: int = 10
