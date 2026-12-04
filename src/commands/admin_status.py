@@ -554,9 +554,10 @@ def _tool_gap_note() -> tuple[bool, str]:
     if lasting:
         hints = []
         if any(not gap.bot_tool for gap in lasting):
-            hints.append("看 Hermes 對話設定（config/hermes/chat/config.yaml）的 include 是不是少了，改了要重啟 hermes")
+            hints.append("看 Hermes 對話設定（config/hermes/chat/config.yaml）的 include 與 platform_toolsets.api_server "
+                         "是不是少了，改了要重啟 hermes")
         if any(gap.bot_tool for gap in lasting):
-            hints.append(f"bot 的工具端點（port {HermesSettings().tools_port}）Hermes 一直沒接上、或 include 少了："
+            hints.append(f"bot 的工具端點（port {HermesSettings().tools_port}）Hermes 一直沒接上、或 include 與 api_server 少了："
                          "看 hermes 的 log，必要時重啟 hermes")
         parts.append(f"Hermes 對話一直少了 {'、'.join(gap.label for gap in lasting)}"
                      f"（{_stamp(min(gap.since for gap in lasting))} 到 {_stamp(max(gap.seen for gap in lasting))} 的請求都沒有）："

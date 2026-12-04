@@ -1663,9 +1663,9 @@ class RelayChatToolTests(RelayTestBase):
 
 
 class RelayChatToolGapTests(RelayTestBase):
-    """對話工作的請求少了這件授權的工具（Hermes 對話設定的 include 少了、或還沒接上 bot 的工具端點）：照送、不擋；每個
-    工具各自記從什麼時候開始少，新少的記一行 WARNING、還少著不再記，帶回來就解除；交辦研究不看；不帶工具的請求只在
-    對話裡還沒叫過工具時算（一個都沒接上），叫過之後不帶的是輪數用完要它總結的那次、不看。"""
+    """對話工作的請求少了這件授權的工具（Hermes 對話設定的 include 或 api_server 少了、或還沒接上 bot 的工具端點）：照送、
+    不擋；每個工具各自記從什麼時候開始少，新少的記一行 WARNING、還少著不再記，帶回來就解除；交辦研究不看；不帶工具的
+    請求只在對話裡還沒叫過工具時算（一個都沒接上），叫過之後不帶的是輪數用完要它總結的那次、不看。"""
 
     CHAT = ("mcp__intel__search", "mcp__intel__internet_search", "mcp__bot_chat__chat_search")
 
