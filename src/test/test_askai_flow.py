@@ -3,7 +3,8 @@
 守的底線（使用者看得到、或接到下游的約定）：
   - 給模型的東西：問題裡的 <@id> 換成「名字#尾碼」；聊天紀錄逐行、bot 自己的回覆另一段；人物卡分三路——
     發問者的進 asker_profile、被 @ 的進 target_profiles、其餘進 persona_context；名字對照接在 persona_context 尾端；
-    被 @ 但沒有卡的人給一句「沒有紀錄」提示；今天的日期與現在幾點放 user 段，asker_profile 不放會變的時間
+    被 @ 但沒有卡的人給一句「沒有紀錄」提示；今天的日期與現在幾點放 user 段，asker_profile 不放會變的時間；
+    問題裡的 X 貼文、別的伺服器的表情：說明接在給模型的問題後面、圖一起送，檢索與網搜照舊用原問題
   - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；圖不合格就什麼都不送、不叫模型；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
@@ -196,6 +197,9 @@ class _Harness:
         self.file_logs = {}
         self.debug_kwargs = None
         self.image_payload = ["B64"]
+        self.media_calls = []        # 問題交給 X 貼文、別的伺服器表情兩個零件的順序與文字
+        self.tweet_result = ([], [])
+        self.emoji_result = ([], [])
         self.deleted = None          # 這個頻道最近被刪的訊息（deleted_context 的回傳）
         self.deleted_calls = []
         self.fallback_charges = []   # Claude 網搜備援記在誰（高階題才會新建）
@@ -300,8 +304,8 @@ class _Harness:
             mock.patch.object(lc, "retrieve_rag_context_sync", self._rag),
             mock.patch.object(lc, "member_names_from_guild", lambda guild: {"1111": ["甲"], "2222": ["乙", "小乙"]}),
             mock.patch.object(lc, "name_map_lines", lambda guild_id, ids, names: list(NAME_MAP)),
-            mock.patch.object(lc, "expand_tweets", self._none_pair),
-            mock.patch.object(lc, "external_emoji_context", self._none_pair),
+            mock.patch.object(lc, "expand_tweets", self._tweets),
+            mock.patch.object(lc, "external_emoji_context", self._emojis),
             mock.patch.object(lc, "run_with_intel", self._run_with_intel),
             mock.patch.object(lc, "_tool_audience", lambda user: self.audience),
             mock.patch.object(lc.switches, "current", lambda: self.switch),
@@ -321,8 +325,13 @@ class _Harness:
             mock.patch.object(lc.LLMCommands, "_prepare_image_payload", self._prepare_image),
         ]
 
-    async def _none_pair(self, text):
-        return [], []
+    async def _tweets(self, text):
+        self.media_calls.append(("tweets", text))
+        return self.tweet_result
+
+    async def _emojis(self, text, *args, **kwargs):
+        self.media_calls.append(("emoji", text))
+        return self.emoji_result
 
     def _debug_log(self, **kwargs):
         self.debug_kwargs = kwargs
@@ -438,6 +447,19 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.prompt["images"], ["B64"])
         self.assertEqual(h.debug_kwargs["image_meta"], {"attached": True, "count": 1, "filename": "a.png", "size_bytes": 100})
         self.assertIn("🖼️ **圖片：** https://cdn/x.png", h.sent[0])
+
+    async def test_tweets_and_foreign_emoji_explain_themselves_and_bring_their_pictures(self):
+        """問題裡的 X 貼文、別的伺服器的表情：說明接在給模型的問題後面、圖交給模型；檢索與網搜照舊用原問題。"""
+        h = self._harness()
+        h.tweet_result = (["（X 貼文：花瓶）"], ["TW"])
+        h.emoji_result = (["（附圖：別的伺服器的貼圖「哭哭」）"], ["EM"])
+        question = "<@2222> 這是什麼 https://x.com/a/status/1"
+        await h.run(question=question)
+        self.assertEqual([("tweets", question), ("emoji", question)], h.media_calls)
+        self.assertEqual("@乙#2222 這是什麼 https://x.com/a/status/1\n\n（X 貼文：花瓶）\n（附圖：別的伺服器的貼圖「哭哭」）",
+                         h.prompt["prompt"])
+        self.assertEqual(["TW", "EM"], h.prompt["images"])
+        self.assertEqual("@乙#2222 這是什麼 https://x.com/a/status/1", h.discord_kwargs["question"])
 
     async def test_bad_image_stops_before_the_model(self):
         h = self._harness()

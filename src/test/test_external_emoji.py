@@ -5,7 +5,7 @@
 - Lottie 動態貼圖沒有圖檔，跳過；每則最多 2 張
 - 下載失敗或沒有對象時什麼都不加，不擋回覆；沒有對象時完全不連網
 - 下載的圖一律縮到長邊上限、轉 JPEG；打不開的（回 200 的錯誤頁、不收的格式）跳過
-- 插話（最新那則、被回覆的那則）與 /askai 都有接上
+- 插話（`_media_context`：文字、貼圖、伺服器都交進去，貼文的在前）與 /askai（test_askai_flow）都有接上
 
 執行：
     cd src && python -m unittest test.test_external_emoji -v
@@ -13,7 +13,6 @@
 
 import asyncio
 import base64
-import inspect
 import io
 import os
 import sys
@@ -148,18 +147,30 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(1, len(self.download(pages, limit=1)))
 
 
-class WiredInTests(unittest.TestCase):
-    def test_ambient_and_askai_use_it(self):
+class AmbientMediaTests(unittest.TestCase):
+    """插話的 `_media_context`：一則訊息的文字與貼圖交給 X 貼文、表情兩個零件，說明與圖都是貼文的在前。
+    最新那則、被回覆那則都走它，照行為測在 test_ambient_pass_flow。"""
+
+    def test_text_stickers_and_guild_reach_both_and_tweets_come_first(self):
         from llm.ambient import ambient_reply
-        media = inspect.getsource(ambient_reply._media_context)
-        self.assertIn("expand_tweets(content)", media)
-        self.assertIn("external_emoji_context(content", media)
-        main = inspect.getsource(ambient_reply._gather_inputs)
-        self.assertIn("await _media_context(replied_msg)", main)
-        self.assertIn("await _media_context(message)", main)
-        with open(os.path.join(SRC_DIR, "commands", "llm_commands.py"), encoding="utf-8") as f:
-            askai = f.read()
-        self.assertIn("await external_emoji_context(question)", askai)
+
+        calls = []
+
+        async def tweets(text):
+            calls.append(("tweets", text))
+            return ["（X 貼文）"], ["TW"]
+
+        async def emojis(text, stickers=(), *, guild=None, session=None):
+            calls.append(("emoji", text, list(stickers), guild))
+            return ["（附圖：表情）"], ["EM"]
+
+        guild, st = SimpleNamespace(id=1), sticker(10, "NanaSussy")
+        msg = SimpleNamespace(content="看 https://x.com/a/status/1", stickers=[st], guild=guild)
+        with mock.patch.object(ambient_reply, "expand_tweets", tweets), \
+             mock.patch.object(ambient_reply, "external_emoji_context", emojis):
+            got = asyncio.run(ambient_reply._media_context(msg))
+        self.assertEqual((["（X 貼文）", "（附圖：表情）"], ["TW", "EM"]), got)
+        self.assertEqual([("tweets", msg.content), ("emoji", msg.content, [st], guild)], calls)
 
 
 if __name__ == "__main__":
