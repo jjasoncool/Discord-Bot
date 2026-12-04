@@ -45,8 +45,8 @@ from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_descriptio
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
 from llm.preprocess.chat_line import (
-    bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, preview_images, said_clue,
-    semantic_message_text, unseen_line, unseen_note,
+    asks_about_a_picture, bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, preview_images,
+    repost_poster, said_clue, semantic_message_text, unseen_line, unseen_note,
 )
 from llm.preprocess.vision_image import (
     ATTACHED,
@@ -783,7 +783,7 @@ _FROM_OPTION = "option"         # 附圖選項
 _FROM_QUESTION = "question"     # 問題裡 X 貼文、別的伺服器表情的圖
 _FROM_MENTIONED = "mentioned"   # 聊天紀錄裡問題 @ 到的人貼的
 _FROM_ASKER = "asker"           # 聊天紀錄裡發問者自己貼的
-_FROM_RECENT = "recent"         # 聊天紀錄裡其他人貼的
+_FROM_RECENT = "recent"         # 聊天紀錄裡其他人貼的（問題在問某張圖才收）
 _CONTEXT_ORDER = {_FROM_MENTIONED: 0, _FROM_ASKER: 1, _FROM_RECENT: 2}
 
 #: 圖片清單的最後一句：附的圖可能不只發問者的，講之前要先對是哪一行的
@@ -800,23 +800,28 @@ def _context_messages(discord_context: list[dict]) -> list:
     return [item["message"] for item in discord_context if item.get("message") is not None]
 
 
-def _context_picture_sources(messages: list, *, asker_id, mentioned_ids) -> list[PictureSource]:
-    """聊天紀錄裡貼了圖的那幾則，照收圖的順序：問題 @ 到的人貼的 → 發問者自己貼的 → 其他人的，每一組新的在前；
-    連結預覽上的圖排在最後（新的在前，一則最多 `link_preview_max_previews` 個預覽；bot 的只收自動轉貼、有暴雷的不收；
-    X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一看得到貼文圖的地方）。
-    問的多半是點名的人或自己剛貼的那張；別人的圖收進來，回答就可能混進那張圖的內容。
+def _context_picture_sources(messages: list, *, asker_id, mentioned_ids, asking: bool) -> list[PictureSource]:
+    """聊天紀錄裡要收的圖，照收圖的順序：問題 @ 到的人貼的 → 發問者自己貼的 → 其他人的，每一組新的在前；連結預覽上的圖
+    排在貼的圖後面、照同樣的順序（一則最多 `link_preview_max_previews` 個預覽；bot 的只收自動轉貼、算原貼者的；有暴雷的
+    不收；X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一看得到貼文圖的地方）。
+    問的多半是點名的人或自己剛貼的那張：其他人的圖與預覽只在問題是在問某張圖時才收（`asking`），跟插話一樣不收沒人
+    點名的圖；收進來的話回答可能混進那張圖的內容，每題也白白多抓、多算幾張圖（交給 Hermes 時每幀都要預扣）。
     標成暴雷的圖不收：回答是公開的，群友遮起來的東西不先講給模型聽（附圖選項是發問者自己附的，照收）。"""
     mentioned = {str(uid) for uid in mentioned_ids or ()}
 
     def role(message) -> str:
-        author = str(getattr(message.author, "id", ""))
-        return _FROM_MENTIONED if author in mentioned else _FROM_ASKER if author == str(asker_id) else _FROM_RECENT
+        poster = str(getattr(repost_poster(message) or message.author, "id", ""))
+        return _FROM_MENTIONED if poster in mentioned else _FROM_ASKER if poster == str(asker_id) else _FROM_RECENT
 
-    newest_first = [(m, images) for m in reversed(messages) if (images := attached_images(m, spoilers=False))]
-    previews = [PictureSource(m, _FROM_RECENT, PREVIEW, remote=images) for m in reversed(messages)
+    def by_role(pair) -> int:
+        return _CONTEXT_ORDER[role(pair[0])]
+
+    newest_first = [m for m in reversed(messages) if asking or role(m) != _FROM_RECENT]
+    attached = [(m, images) for m in newest_first if (images := attached_images(m, spoilers=False))]
+    previews = [(m, images) for m in newest_first
                 if (images := preview_images(m, limit=ASKAI_SETTINGS.link_preview_max_previews, skip_tweets=False))]
-    return [*(PictureSource(m, role(m), ATTACHED, remote=images)
-              for m, images in sorted(newest_first, key=lambda pair: _CONTEXT_ORDER[role(pair[0])])), *previews]
+    return [*(PictureSource(m, role(m), ATTACHED, remote=images) for m, images in sorted(attached, key=by_role)),
+            *(PictureSource(m, role(m), PREVIEW, remote=images) for m, images in sorted(previews, key=by_role))]
 
 
 def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None, left_out: int = 0
@@ -1374,7 +1379,8 @@ class LLMCommands(commands.Cog):
         in_question = PictureSource(None, _FROM_QUESTION, EMBEDDED, ready=tweet_images + emoji_images)
         pictures += await collect_pictures(budget, [
             in_question,
-            *_context_picture_sources(context_messages, asker_id=interaction.user.id, mentioned_ids=mentioned_user_ids),
+            *_context_picture_sources(context_messages, asker_id=interaction.user.id, mentioned_ids=mentioned_user_ids,
+                                      asking=asks_about_a_picture(question)),
         ])
         # 說明行照舊寫「附上」，被額度擠掉的那幾張要在清單裡講
         left_out = len(in_question.ready) - sum(1 for picture in pictures if picture.role == _FROM_QUESTION)
