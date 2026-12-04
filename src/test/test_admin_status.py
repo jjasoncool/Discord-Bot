@@ -23,7 +23,8 @@
   各自正在做幾張、/askai 高階開放的格式或擋在哪一道（沒有開放的格式、設定檔讀不到、授權表沒給、開關關著；其他讀設定的錯
   照樣丟出）；重測：
   做檔設定照開單前同一份檢查重查、用量帳與做檔單的表各讀一次，壞了照實講；預設 profile 那兩把等下一件請求自己解除
-  （「沒測到」，不寫成還是壞）；其他轉送端點的沒辦法主動測，按了就解除
+  （「沒測到」，不寫成還是壞）；工作標頭算不出來的三種提醒按了就解除、講明每次啟動只發一次（不說再發生會再通知）；
+  其他轉送端點的沒辦法主動測，按了就解除
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
   沒有檔＝黃（主機上還沒跑過備份）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
 - 讀圖（讀字模型）那一列照每分鐘的檢查記下的樣子標燈（不打網路）：在＝綠（帶行程、有沒有釘選）、不在＝黃（從幾點起、自動載入關著或在等什麼）、查不到後端狀態＝黃、自己載回失敗停用中＝紅（人工載回來了但還停著＝黃）
@@ -1012,6 +1013,14 @@ class ClaudeRelayKindTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("自動解除", result.text)
         result = await admin_status.claude_relay_retest(None, "chat_tools")
         self.assertTrue(result.ok, "沒辦法主動測的：按了就解除，再發生會再通知")
+
+    async def test_the_header_notices_are_acknowledged_as_sent_once_per_start(self):
+        for key in ("job_header_learned", "job_header_missing", "job_header_shared"):
+            with self.subTest(key):
+                result = await admin_status.claude_relay_retest(None, key)
+                self.assertTrue(result.ok, "按了就解除")
+                self.assertIn("每次啟動只發一次", result.text)
+                self.assertNotIn("再發生會再通知", result.text, "這幾種這個行程不會再發，不能說會再通知")
 
 
 class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):

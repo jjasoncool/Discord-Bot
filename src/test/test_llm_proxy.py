@@ -26,6 +26,25 @@
     關著時認不得的工作不通知群主。
     Claude 回應裡每個叫工具區塊的 id 記在那件工作上：那一塊轉回給 Hermes 之前就記好，串流與整份回應都記、參數讀不懂的
     也記，只留最新的幾個（滿了丟最舊的）；Claude 網搜備援的回應不記到工作上。
+    標頭的值不是登記的（Hermes 換了算法、沒帶標頭）：照請求的第一則 user 訊息認同一個工作區裡題目一字不差的那一件
+    （字串或一個文字區塊、頭尾空白不算；帶圖的題目另外放行後面的圖片提示行，要有圖片區塊、是登記時有圖的工作；多了別的字、
+    只是包含題目、字數一樣內容不同都不算；提示行要緊接在空白後面、是 Hermes 的那個樣子、行數與長度有上限；一字不差的
+    優先於只多了提示行的），照常送出、預扣記在那件上。幾件題目一樣時只認對話裡帶著自己叫過的工具的那一件，分不出來拒絕。
+    題目對得上、對話裡叫工具的 id 卻都不是那件的：拒絕（值是剛結束的工作記下的就安靜地拒絕），值是這件自己記下的不看
+    （記給別件的值不算）。叫工具的 id 只從 Claude 的回應記，請求的歷史帶來的不算這件叫過的。
+    記下的值只當佐證：題目對不上時要對話裡有這件叫過的工具，或是壓縮對話的那種請求（一則 user、不帶工具）而且這件
+    已經收過 Claude 叫工具的回應、登記中的其他工作（兩個工作區都算）都認到了，才算那件（還沒叫過工具的工作收到那種
+    請求：拒絕、通知群主、不扣額度，別件叫過工具也不算）；單獨一個記下的值一律拒絕，什麼都不記到那件上（預扣、工具呼叫、群主的除錯檔）。
+    記下的值帶著別件的題目來：算別件的，這個值從此不認（帶著它的請求照內容認、不再當成剛結束那件的
+    收尾）。結束的工作記下的值只留一小時，過了跟沒看過的值一樣。登記的值永遠優先：內容對得上別件也照標頭算，
+    打到另一個工作區的網址一律拒絕（內容對得上那邊的工作也一樣）；剛結束的工作登記的值一小時內安靜地拒絕、不看內容，
+    過了才照內容認。沒帶標頭：每次照內容認、什麼都不記。
+    給群主的提醒每個行程各一次（記下新的值、沒帶標頭、值不只一件在用），寫值的樣子不寫整個值；沒帶標頭、值不只一件
+    在用的 log 一件工作最多一行，早就記給這件的值不再記；認不出來而拒絕的照原因講（幾件題目一樣、對話裡的工具呼叫
+    不是那件的）、計數加一，安靜拒絕的不算。每件工作的第一個請求照標頭認到時順便用內容比一次，對不上記一行（一件
+    最多一行）、不影響算誰的；題目一樣的有兩件算對不上，本文讀不懂的那次、照內容認到的不比。怎麼認到的在總開關
+    擋下之前就記在工作上；總開關關著時剛結束的工作也先照總開關擋。這條路的 log、給群主的話、工作的 repr 都沒有
+    題目與請求的文字。
     對話工作叫 bot 的工具：號碼牌的鍵只算工具宣告裡型別是字串的參數（做檔的 formats 被 Hermes 從字串改成陣列照樣認得）；
     讀不懂的工具參數 log 只記長度、不記內容；/askai 高階的請求帶了做檔工具（這一題沒給做檔）轉送前拿掉、不拒絕
     對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
@@ -45,6 +64,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -923,6 +943,592 @@ class RelayToolUseIdTests(RelayTestBase):
         ids = list(self.job.seen_tool_uses)
         self.assertEqual((kept, "toolu_1", f"toolu_{kept}"), (len(ids), ids[0], ids[-1]),
                          "滿了只丟最舊的那個；最新的一定留著（下一個請求帶回來的就是它）")
+
+
+# ── 標頭的值不認得時照題目內容認工作 ──
+
+#: 測試用的題目與請求內容都帶這幾個字：log、給群主的話、工作的 repr 都不能出現
+SECRET = "機密題目"
+TOPIC = f"{SECRET}：幫我查卡池"
+OTHER_TOPIC = f"{SECRET}：另一件要查的事"
+#: 對不上任何題目的第一則訊息（壓縮後的摘要、Hermes 改過的題目）
+SUMMARY = f"{SECRET}：前面的對話整理成的摘要"
+#: bot 算不出來的標頭值（Hermes 換了算法之後帶的樣子）
+NEW_VALUE = "nwk_" + "ab12" * 6
+SEARCH_TOOL = {"name": "mcp__intel__search", "description": "查情報", "input_schema": {"type": "object"}}
+IMAGE_BLOCK = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJDREVGRw=="}}
+
+
+class _Records(logging.Handler):
+    """收下轉送端點記的每一行 log（`assertLogs` 只收它那一段，這裡要整個測試的）。"""
+
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+class RelayContentTestBase(RelayTestBase):
+    """標頭的值不是登記的那幾個時，照請求的第一則 user 訊息認工作。每件工作的 `charge.ref` 是它的工作編號，看預扣記在
+    誰的 ref 就知道算到哪件。每個測試結束時都查一次：log、給群主的話、工作的 repr 都沒有題目與請求的文字。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.now = [1000.0]
+        self.jobs = llm_proxy.RelayJobs(clock=lambda: self.now[0])
+        self.relay.jobs = self.jobs
+        self.job.input_mark = llm_proxy.input_mark(TOPIC)
+        self.jobs.register(JOB, self.job)
+        self.made = [self.job]
+        self.log = _Records()
+        level = llm_proxy.logger.level
+        llm_proxy.logger.addHandler(self.log)
+        llm_proxy.logger.setLevel(logging.DEBUG)
+        self.addCleanup(llm_proxy.logger.setLevel, level)
+        self.addCleanup(llm_proxy.logger.removeHandler, self.log)
+        self.addCleanup(self.assert_the_input_never_leaks)
+
+    def assert_the_input_never_leaks(self):
+        for where, texts in (("log", [record.getMessage() for record in self.log.records]),
+                             ("給群主的話", [str(alert) for alert in self.alerts]),
+                             ("工作的 repr", [repr(job) for job in self.made])):
+            for text in texts:
+                self.assertNotIn(SECRET, text, f"{where}不能有題目或請求的文字")
+
+    def add_job(self, job_id, topic=TOPIC, *, workspace=claude_usage.SPONSOR, aliases=()):
+        job = llm_proxy.RelayJob(charge=claude_usage.Charge(workspace, "research", user_id="8", ref=job_id),
+                                 model=CLAUDE_MODEL, budget_usd=2.0, max_output_tokens=16000,
+                                 input_mark=llm_proxy.input_mark(topic))
+        self.jobs.register(job_id, job, aliases=aliases)
+        self.made.append(job)
+        return job
+
+    @staticmethod
+    def image_input(text):
+        """帶一張圖的題目（`JobSpec.input` 的樣子）。"""
+        return [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDREVGRw=="}},
+            {"type": "text", "text": text}]}]
+
+    @staticmethod
+    def history(*ids):
+        """叫過工具之後請求裡多出來的兩則：assistant 叫工具、user 帶回結果。"""
+        return [{"role": "assistant", "content": [{"type": "tool_use", "id": use_id, "name": "mcp__intel__search",
+                                                   "input": {"query": "卡池"}} for use_id in ids]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use_id, "content": "結果"}
+                                             for use_id in ids]}]
+
+    async def ask(self, first=TOPIC, *more, value=NEW_VALUE, workspace="sponsor", **extra):
+        """送一個請求：第一則 user 訊息是 `first`，標頭帶 `value`（None＝沒帶標頭）。"""
+        headers = {key: text for key, text in RELAY_HEADERS.items() if key != "X-Bot-Job"}
+        if value is not None:
+            headers["X-Bot-Job"] = value
+        response = await self.post(self.body(messages=[{"role": "user", "content": first}, *more], **extra),
+                                   headers=headers, workspace=workspace)
+        await response.read()
+        return response
+
+    async def ask_and_get_a_tool_call(self, *args, use_id="toolu_real", **kwargs):
+        """送一個請求，假的上游這次回一個叫工具的區塊：轉送端點照平常的讀法把它的 id 記在認到的那件上。"""
+        self.upstream.message = {**MESSAGE, "stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "id": use_id, "name": "mcp__intel__search", "input": {"query": "卡池"}}]}
+        try:
+            return await self.ask(*args, **kwargs)
+        finally:
+            self.upstream.message = MESSAGE
+
+    def payers(self):
+        """每一筆預扣算到哪件工作（照順序）。"""
+        return [reservation.charge.ref for reservation in self.ledger.reserved]
+
+    def told(self, key):
+        return [alert for alert in self.alerts if alert[:2] == ("claude_relay", key)]
+
+    def warnings(self):
+        return [record for record in self.log.records if record.levelno >= logging.WARNING]
+
+    async def assert_refused(self, response, message="沒有對應的工作"):
+        self.assertEqual(403, response.status)
+        self.assertEqual(message, (await response.json())["error"]["message"])
+        self.assertEqual("false", response.headers.get("x-should-retry"))
+
+
+class RelayContentMatchTests(RelayContentTestBase):
+    """題目的比法：去掉頭尾空白後一字不差；帶圖的題目另外放行 Hermes 接在後面的圖片提示行；只看同一個工作區。"""
+
+    async def test_an_unknown_header_is_matched_by_the_first_message(self):
+        response = await self.ask()
+        self.assertEqual(200, response.status)
+        self.assertEqual(1, len(self.upstream.requests), "照常送出")
+        self.assertEqual([JOB], self.payers(), "預扣記在題目對得上的那件")
+        self.assertEqual("content", self.job.recognised)
+
+    async def test_the_first_message_as_one_text_block_matches(self):
+        response = await self.ask([{"type": "text", "text": TOPIC, "cache_control": {"type": "ephemeral"}}])
+        self.assertEqual(200, response.status, "Hermes 掛快取標記時把字串換成一個文字區塊")
+        self.assertEqual([JOB], self.payers())
+
+    async def test_whitespace_around_the_input_does_not_matter(self):
+        self.add_job("job_0002", f"  \n{OTHER_TOPIC}\n\n ")
+        response = await self.ask(OTHER_TOPIC)
+        self.assertEqual(200, response.status, "Hermes 送出前把字串的頭尾空白去掉，登記的那邊也要去")
+        response = await self.ask([{"type": "text", "text": f"\n{TOPIC}  "}], value="nwk_" + "cd34" * 6)
+        self.assertEqual(200, response.status, "區塊裡的文字 Hermes 不去空白，比的時候去")
+        self.assertEqual(["job_0002", JOB], self.payers())
+
+    async def test_more_text_or_merely_containing_the_input_does_not_match(self):
+        for first in (f"{TOPIC}\n\n（接在後面的字）", f"前言。{TOPIC}。後語", f"前言。{TOPIC}"):
+            with self.subTest(first=first.replace(TOPIC, "題目")):
+                await self.assert_refused(await self.ask(first))
+        self.assertEqual(3, len(self.told("unattributed")), "認不出來：通知群主")
+        self.assertEqual(([], []), (self.ledger.reserved, self.upstream.requests), "不扣任何人的額度、不送出")
+
+    async def test_another_text_of_the_same_length_is_not_the_input(self):
+        other, swapped = f"{SECRET}：幫我查武器", f"{SECRET}：另一件要查的人"
+        self.assertEqual((len(TOPIC), len(OTHER_TOPIC)), (len(other), len(swapped)))
+        await self.assert_refused(await self.ask(other))
+        self.add_job("job_0002", self.image_input(OTHER_TOPIC))
+        first = [IMAGE_BLOCK, {"type": "text", "text": f"{swapped}\n\n[Image attached at: /x/a.png]"}]
+        await self.assert_refused(await self.ask(first))
+        self.assertEqual(([], []), (self.ledger.reserved, self.upstream.requests), "比的是內容，不是字數")
+
+    async def test_an_exact_match_wins_over_one_that_only_adds_image_hints(self):
+        longer = f"{OTHER_TOPIC}\n\n[Image attached at: /x/a.png]"
+        self.add_job("job_0002", self.image_input(OTHER_TOPIC))
+        self.add_job("job_0003", self.image_input(longer))
+        response = await self.ask([IMAGE_BLOCK, {"type": "text", "text": longer}])
+        self.assertEqual(200, response.status, "題目本身就以提示行的樣子結尾的那件一字不差：不算兩件都對得上")
+        self.assertEqual(["job_0003"], self.payers())
+
+    async def test_an_image_job_matches_with_the_image_hints_after_its_text(self):
+        self.add_job("job_0002", [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDREVGRw=="}},
+            {"type": "text", "text": OTHER_TOPIC}]}])
+        one = [IMAGE_BLOCK, {"type": "text", "text": f"{OTHER_TOPIC}\n\n[Image attached at: /x/a.png]"}]
+        two = [IMAGE_BLOCK, IMAGE_BLOCK, {"type": "text", "text": f"{OTHER_TOPIC}\n\n[Image attached at: /x/a.png]\n"
+                                                                    "[Image attached at: /x/b.png]"}]
+        for first in (one, two):
+            self.assertEqual(200, (await self.ask(first)).status)
+        self.assertEqual(["job_0002", "job_0002"], self.payers())
+
+    async def test_a_tail_needs_an_image_block_the_hint_shape_and_an_image_job(self):
+        self.add_job("job_0002", self.image_input(OTHER_TOPIC))
+        hint = "\n\n[Image attached at: /x/a.png]"
+        tails = {"後面接的不是圖片提示": f"\n\n順便{SECRET}",
+                 "方括號裡不是圖片提示": f"\n\n[順便{SECRET}]",
+                 "提示行多過上限": "\n" + "\n[Image attached at: /x/a.png]" * 17,
+                 "一行提示長過上限": f"\n\n[Image attached at: /{'x' * 500}.png]",
+                 "提示中間換行": "\n\n[Image attached at: /x\n/a.png]",
+                 "提示緊接在題目後面、沒有空白": hint.strip()}
+        cases = {"請求裡沒有圖片區塊": [{"type": "text", "text": OTHER_TOPIC + hint}],
+                 "登記時沒有圖的工作": [IMAGE_BLOCK, {"type": "text", "text": TOPIC + hint}],
+                 **{name: [IMAGE_BLOCK, {"type": "text", "text": OTHER_TOPIC + tail}] for name, tail in tails.items()}}
+        for name, first in cases.items():
+            with self.subTest(name):
+                await self.assert_refused(await self.ask(first))
+        self.assertEqual(([], []), (self.ledger.reserved, self.upstream.requests))
+
+    async def test_a_job_in_the_other_workspace_is_never_matched(self):
+        self.relay.claude_settings = ClaudeSettings(sponsor_api_key="real-sponsor-key", nightly_api_key="real-nightly-key")
+        self.add_job("job_night", OTHER_TOPIC, workspace=claude_usage.NIGHTLY)
+        await self.assert_refused(await self.ask(OTHER_TOPIC))
+        self.assertEqual([("claude_relay", "unattributed")], [alert[:2] for alert in self.alerts],
+                         "打到乾爹工作區的網址：夜間那件不算對得上，也不把這個值記給它")
+        self.assertEqual(([], None), (self.ledger.reserved, self.jobs.learned(NEW_VALUE)))
+        self.add_job("job_night_twin", TOPIC, workspace=claude_usage.NIGHTLY)
+        self.assertEqual(200, (await self.ask()).status, "另一個工作區有題目一樣的工作，不算分不出來")
+        self.assertEqual(200, (await self.ask(value="nwk_" + "cd34" * 6, workspace="nightly")).status)
+        self.assertEqual([JOB, "job_night_twin"], self.payers(), "網址是哪個工作區就只認那個工作區的")
+
+
+class RelayLearnedValueTests(RelayContentTestBase):
+    """照內容認到之後記下的標頭值只當佐證：單獨不算數、不蓋過內容；同一個值出現在第二件工作上就不再認它。"""
+
+    async def test_a_learned_value_with_this_jobs_tool_call_carries_a_changed_first_message(self):
+        await self.ask()
+        self.job.saw_tool_use("toolu_mine")
+        response = await self.ask(SUMMARY, *self.history("toolu_mine"))
+        self.assertEqual(200, response.status, "第二次壓縮後第一則變成摘要：記下的值加上這件叫過的工具")
+        self.assertEqual([JOB, JOB], self.payers())
+
+    async def test_a_learned_value_carries_the_summary_request_once_every_other_job_is_recognised(self):
+        self.add_job("job_0002", OTHER_TOPIC)
+        await self.ask_and_get_a_tool_call()
+        await self.ask(OTHER_TOPIC, value="job_0002")
+        response = await self.ask(SUMMARY)
+        self.assertEqual(200, response.status, "壓縮對話的那種請求：一則 user、不帶工具")
+        self.assertEqual([JOB, "job_0002", JOB], self.payers())
+
+    async def test_the_summary_request_is_refused_until_claude_has_answered_the_job_with_a_tool_call(self):
+        await self.ask()                       # 記下這個值；Claude 這次沒有叫工具
+        unknown = self.jobs.unknown_requests
+        await self.assert_refused(await self.ask(SUMMARY))
+        self.assertEqual(([JOB], 1, unknown + 1),
+                         (self.payers(), len(self.told("unattributed")), self.jobs.unknown_requests),
+                         "還沒叫過工具的工作不會被壓縮對話：一則、不帶工具的請求是別的 session 的，不算到這件上")
+        await self.ask_and_get_a_tool_call()
+        self.assertEqual(["toolu_real"], list(self.job.seen_tool_uses))
+        self.assertEqual(200, (await self.ask(SUMMARY)).status, "Claude 回過叫工具的區塊之後，同一個請求才算這件的")
+        self.assertEqual([JOB, JOB, JOB], self.payers())
+
+    async def test_another_jobs_tool_call_does_not_carry_this_jobs_summary_request(self):
+        self.add_job("job_0002", OTHER_TOPIC)
+        await self.ask()                       # 記下這個值；Claude 這次沒有叫工具
+        await self.ask_and_get_a_tool_call(OTHER_TOPIC, value="job_0002")
+        self.assertEqual(([], ["toolu_real"]), (list(self.job.seen_tool_uses), list(self.made[-1].seen_tool_uses)))
+        await self.assert_refused(await self.ask(SUMMARY))
+        self.assertEqual([JOB, "job_0002"], self.payers(), "叫過工具的是別件：這個請求不算到這件上，什麼都沒預扣")
+
+    async def test_the_summary_request_is_refused_while_another_job_has_not_been_recognised(self):
+        await self.ask_and_get_a_tool_call()
+        for workspace in (claude_usage.SPONSOR, claude_usage.NIGHTLY):
+            with self.subTest(workspace):
+                self.add_job(f"job_{workspace}", OTHER_TOPIC, workspace=workspace)
+                await self.assert_refused(await self.ask(SUMMARY))
+                self.assertEqual([JOB], self.payers(), "還有一件沒送過請求：分不出這個請求是不是它的")
+                self.jobs.unregister(f"job_{workspace}")
+        self.assertEqual(200, (await self.ask(SUMMARY)).status, "只剩這一件時照記下的值認")
+
+    async def test_a_learned_value_alone_is_not_enough(self):
+        await self.ask()
+        self.job.saw_tool_use("toolu_mine")
+        result = [{"type": "tool_result", "tool_use_id": "toolu_other", "content": "結果"}, {"type": "text", "text": SUMMARY}]
+        cases = {"幾則訊息、沒有叫工具的 id": dict(more=[{"role": "assistant", "content": "好"},
+                                                    {"role": "user", "content": "繼續"}]),
+                 "一則訊息、帶著工具": dict(tools=[SEARCH_TOOL]),
+                 "叫工具的 id 不是這件的": dict(more=self.history("toolu_other")),
+                 "一則訊息、不帶工具，裡面的工具結果不是這件的": dict(first=result)}
+        for name, case in cases.items():
+            with self.subTest(name):
+                await self.assert_refused(await self.ask(case.pop("first", SUMMARY), *case.pop("more", ()), **case))
+        self.assertEqual([JOB], self.payers(), "記下的值單獨不算數：什麼都沒記到那件上")
+        self.assertEqual(1, len(self.upstream.requests))
+
+    async def test_a_shared_value_never_moves_a_request_onto_the_first_jobs_account(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        dump = Path(folder.name) / "claude_prompt.txt"
+        self.relay.settings = self.relay.settings.model_copy(update={"relay_prompt_log_path": str(dump)})
+        self.relay._owner_id = lambda: 7             # 第一件是群主自己的：送出的請求會寫進除錯檔
+        self.job.tools = SimpleNamespace(instructions="", tools=[], execute=None)
+        self.job.tool_names = frozenset({"chat_search"})
+        await self.ask()
+        await self.settled()
+        before = (dump.read_text(encoding="utf-8"), self.job.spent_usd, list(self.ledger.reserved))
+        self.add_job("job_0002", OTHER_TOPIC)
+        self.upstream.message = {**MESSAGE, "content": [{"type": "tool_use", "id": "toolu_x", "input": {"query": "卡池"},
+                                                          "name": "mcp__bot_chat__chat_search"}]}
+        # 第二件的第一個請求帶著同一個值，題目又被 Hermes 改過（對不上它登記的）
+        response = await self.ask(f"{OTHER_TOPIC}\n\n（Hermes 接在後面的字）", tools=[SEARCH_TOOL])
+        await self.assert_refused(response)
+        self.assertEqual(before, (dump.read_text(encoding="utf-8"), self.job.spent_usd, self.ledger.reserved),
+                         "別人的請求不寫進群主的除錯檔、不花第一件的錢")
+        self.assertEqual(([], 1), (self.job.tickets, len(self.upstream.requests)), "也不會替第一件記下工具呼叫")
+
+    async def test_a_learned_value_arriving_with_another_jobs_input_goes_to_that_job_and_stops_counting(self):
+        await self.ask()
+        self.job.saw_tool_use("toolu_mine")
+        self.add_job("job_0002", OTHER_TOPIC)
+        self.assertEqual(200, (await self.ask(OTHER_TOPIC)).status)
+        self.assertEqual([JOB, "job_0002"], self.payers(), "內容說是第二件就是第二件，記下的值不蓋過內容")
+        self.assertEqual(1, len(self.told("job_header_shared")))
+        await self.assert_refused(await self.ask(SUMMARY, *self.history("toolu_mine")))
+        self.assertEqual([JOB, "job_0002"], self.payers(), "兩件用過的值不再認：帶著第一件叫過的工具也一樣")
+
+    async def test_a_value_of_an_ended_job_arriving_with_a_live_jobs_input_goes_to_the_live_job(self):
+        await self.ask()
+        self.jobs.unregister(JOB)
+        self.add_job("job_0002")
+        self.assertEqual(200, (await self.ask()).status, "同一個題目重新下單：只有一則訊息，跟新那件的第一個請求一模一樣")
+        self.assertEqual([JOB, "job_0002"], self.payers())
+        self.assertEqual(1, len(self.told("job_header_shared")))
+        self.assertEqual("shared", self.jobs.learn("job_0002", NEW_VALUE), "這個值兩件都用過")
+        alerts, unknown = len(self.told("unattributed")), self.jobs.unknown_requests
+        await self.assert_refused(await self.ask(SUMMARY, *self.history("toolu_other")))
+        self.assertEqual((alerts + 1, unknown + 1, False),
+                         (len(self.told("unattributed")), self.jobs.unknown_requests, self.jobs.recently_learned(NEW_VALUE)),
+                         "兩件用過的值不再當成剛結束那件的收尾：認不出來就照認不出來的講")
+
+    async def test_a_shared_value_keeps_working_by_content_and_is_told_once(self):
+        await self.ask()
+        self.add_job("job_0002", OTHER_TOPIC)
+        warnings = len(self.warnings())
+        for _ in range(3):
+            self.assertEqual(200, (await self.ask(OTHER_TOPIC)).status)
+        self.assertEqual(200, (await self.ask()).status)
+        self.assertEqual([JOB, "job_0002", "job_0002", "job_0002", JOB], self.payers(), "之後每個請求都照內容認")
+        self.assertEqual((1, warnings + 1), (len(self.told("job_header_shared")), len(self.warnings())),
+                         "提醒一個行程一次；之後每個請求都帶這個值，log 不能跟著每次一行")
+
+    async def test_a_value_learned_for_another_live_job_does_not_excuse_foreign_tool_calls(self):
+        await self.ask()                       # 第一件記下這個值，還在跑
+        self.add_job("job_0002", OTHER_TOPIC)
+        await self.assert_refused(await self.ask(OTHER_TOPIC, *self.history("toolu_other")))
+        self.assertEqual([JOB], self.payers(), "題目是第二件的、對話裡的工具卻不是它叫的：值是別件記下的不能免查")
+        self.assertEqual((JOB, self.job), self.jobs.learned(NEW_VALUE), "這個值沒有記給第二件，也沒有變成共用")
+
+    async def test_tool_ids_from_a_requests_history_never_become_the_jobs_own(self):
+        await self.ask()
+        self.assertEqual(200, (await self.ask(TOPIC, *self.history("toolu_from_request"))).status)
+        await self.assert_refused(await self.ask(SUMMARY, *self.history("toolu_from_request")))
+        self.assertEqual([JOB, JOB], self.payers(), "叫工具的 id 只從 Claude 的回應記：請求帶來的不能當下一次的佐證")
+
+    async def test_the_ended_jobs_trailing_request_is_refused_quietly(self):
+        await self.ask()
+        self.jobs.unregister(JOB)
+        self.add_job("job_0002")
+        alerts, warnings, unknown = list(self.alerts), len(self.warnings()), self.jobs.unknown_requests
+        logged = len(self.log.records)
+        response = await self.ask(TOPIC, *self.history("toolu_old"))
+        await self.assert_refused(response, "這件工作已經結束")
+        self.assertEqual([logging.INFO], [record.levelno for record in self.log.records[logged:]], "只留一行 INFO")
+        self.assertEqual([JOB], self.payers(), "對話裡的工具是舊那件叫的：不算到題目一樣的新那件")
+        self.assertEqual((alerts, warnings, unknown), (self.alerts, len(self.warnings()), self.jobs.unknown_requests),
+                         "收尾中的請求：不通知群主、不記警告、不算認不出來")
+        self.assertEqual((None, True), (self.jobs.learned(NEW_VALUE), self.jobs.recently_learned(NEW_VALUE)),
+                         "這個值沒有記給新那件，也沒有被記成共用")
+
+    async def test_a_new_value_with_a_live_jobs_input_and_foreign_tool_calls_is_refused_and_reported(self):
+        response = await self.ask(TOPIC, *self.history("toolu_other"))
+        await self.assert_refused(response)
+        (alert,) = self.told("unattributed")
+        self.assertIn("工具", alert[2], "講得出是對話裡的工具呼叫不是那件的")
+        self.assertEqual(([], 1), (self.ledger.reserved, self.jobs.unknown_requests))
+
+    async def test_the_jobs_own_learned_value_still_works_after_its_old_tool_ids_are_dropped(self):
+        await self.ask()
+        response = await self.ask(TOPIC, *self.history("toolu_long_ago"))
+        self.assertEqual(200, response.status, "值是這件自己記下的、題目也對：很久以前叫的工具 id 不在了照樣認")
+        self.assertEqual([JOB, JOB], self.payers())
+        self.assertEqual(1, len(self.warnings()), "早就記給這件的值：第二個請求不再記一行")
+
+    async def test_two_jobs_with_the_same_input_cannot_be_told_apart_on_a_first_request(self):
+        self.add_job("job_0002")
+        await self.assert_refused(await self.ask())
+        (alert,) = self.told("unattributed")
+        self.assertIn("2 件", alert[2], "講得出有幾件題目一樣")
+        self.assertEqual(([], []), (self.ledger.reserved, self.upstream.requests))
+
+    async def test_among_twins_the_one_whose_tool_call_the_request_carries_is_used(self):
+        await self.ask()                       # 先開始的那件自己跑的時候記下了這個值
+        twin = self.add_job("job_0002")
+        twin.saw_tool_use("toolu_twin")
+        response = await self.ask(TOPIC, *self.history("toolu_twin"))
+        self.assertEqual(200, response.status)
+        self.assertEqual([JOB, "job_0002"], self.payers(), "對話裡帶著誰叫過的工具就是誰的，不看這個值先記給了誰")
+
+    async def test_no_header_at_all_is_matched_by_content_every_time_and_told_once(self):
+        self.add_job("job_0002", OTHER_TOPIC)
+        self.job.saw_tool_use("toolu_mine")
+        for first, more in ((TOPIC, ()), (TOPIC, self.history("toolu_mine")), (TOPIC, ()), (OTHER_TOPIC, ())):
+            self.assertEqual(200, (await self.ask(first, *more, value=None)).status)
+        self.assertEqual([JOB, JOB, JOB, "job_0002"], self.payers())
+        self.assertEqual([("claude_relay", "job_header_missing")], [alert[:2] for alert in self.alerts],
+                         "沒帶標頭只提醒一次，也沒有東西可以記")
+        self.assertIsNone(self.jobs.learned(""))
+        lines = [record for record in self.log.records if record.levelno == logging.INFO and "標頭" in record.getMessage()]
+        self.assertEqual(2, len(lines), "log 一件工作一行，不是每個請求一行")
+
+    async def test_no_header_with_another_sessions_tool_calls_is_refused(self):
+        response = await self.ask(TOPIC, *self.history("toolu_other"), value=None)
+        await self.assert_refused(response)
+        self.assertEqual(([], []), (self.ledger.reserved, self.upstream.requests))
+
+    async def test_the_owner_is_told_once_per_process_about_an_unknown_header_value(self):
+        self.add_job("job_0002", OTHER_TOPIC)
+        await self.ask()
+        await self.ask(OTHER_TOPIC, value="nwk_" + "cd34" * 6)
+        self.assertEqual([JOB, "job_0002"], self.payers())
+        told = self.told("job_header_learned")
+        self.assertEqual(1, len(told), "兩件都是照內容認到的，同一個行程只提醒一次")
+        alert = told[0]
+        self.assertIn("nwk_", alert[2], "值的樣子：開頭幾個字")
+        self.assertIn(str(len(NEW_VALUE)), alert[2], "值的樣子：總長")
+        self.assertNotIn(NEW_VALUE, alert[2])
+
+    def test_what_learning_a_value_answers(self):
+        jobs = self.jobs
+        self.add_job("job_0002", OTHER_TOPIC)
+        self.assertEqual(["none", "learned", "known"], [jobs.learn(JOB, value) for value in ("", "v1", "v1")])
+        self.assertEqual(["learned"] * 3 + ["full"], [jobs.learn(JOB, f"v{n}") for n in (2, 3, 4, 5)],
+                         "一件工作只記幾個值")
+        self.assertEqual((JOB, self.job), jobs.learned("v1"))
+        self.assertEqual("shared", jobs.learn("job_0002", "v1"), "第二件也帶這個值")
+        self.assertEqual((None, "shared"), (jobs.learned("v1"), jobs.learn(JOB, "v1")), "兩邊都不再認它")
+        jobs.unregister(JOB)
+        self.assertEqual((None, True), (jobs.learned("v2"), jobs.recently_learned("v2")))
+        self.now[0] += 3601
+        self.assertFalse(jobs.recently_learned("v2"), "結束一小時後不再當成剛結束")
+        kept = llm_proxy._SHARED_KEPT
+        for number in range(kept):
+            self.add_job(f"job_s{number}", OTHER_TOPIC)
+            self.assertEqual(["learned", "shared"], [jobs.learn(name, f"s{number}") for name in (f"job_s{number}", "job_0002")])
+        self.assertEqual(("learned", "shared", "shared"),
+                         (jobs.learn("job_0002", "v1"), jobs.learn("job_0002", f"s{kept - 1}"), jobs.learn("job_0002", "s0")),
+                         "共用的值只記最新的幾個（正好上限那麼多），最舊的丟掉")
+
+    def test_a_value_of_a_job_that_ended_over_an_hour_ago_is_like_a_new_value(self):
+        jobs = self.jobs
+        self.assertEqual(["learned", "learned"], [jobs.learn(JOB, value) for value in ("v1", "v2")])
+        jobs.unregister(JOB)
+        self.add_job("job_0002", OTHER_TOPIC)
+        self.now[0] += 3599
+        self.assertEqual("shared", jobs.learn("job_0002", "v1"), "一小時內：剛結束的那件也用過")
+        self.now[0] += 2
+        self.assertEqual("learned", jobs.learn("job_0002", "v2"), "過了一小時就不算，不必等別的工作結束時清掉")
+
+    def test_what_is_remembered_about_ended_jobs_does_not_pile_up(self):
+        for number in range(200):
+            self.add_job(f"job_m{number}", OTHER_TOPIC)
+            self.jobs.learn(f"job_m{number}", f"m{number}")
+            self.now[0] += 60
+            self.jobs.unregister(f"job_m{number}")
+        self.assertEqual(({}, 60), (self.jobs._learned, len(self.jobs._recent_learned)),
+                         "結束的工作記下的值只留一小時（每分鐘結束一件：留 60 個）")
+
+
+class RelayRecognitionOrderTests(RelayContentTestBase):
+    """登記的值（工作編號、別名）一律優先，內容不會蓋過它；內容的認法平常只在每件的第一個請求順便比一次。"""
+
+    async def test_a_computed_value_of_a_just_ended_job_never_falls_back_to_content(self):
+        self.add_job("job_old", OTHER_TOPIC, aliases=(ALIAS,))
+        self.jobs.unregister("job_old")
+        self.now[0] += 3599
+        await self.assert_refused(await self.ask(value=ALIAS), "這件工作已經結束")
+        self.assertEqual(([], []), (self.ledger.reserved, self.alerts), "題目跟進行中的那件一樣也不算到它頭上")
+        self.now[0] += 2
+        self.assertEqual(200, (await self.ask(value=ALIAS)).status, "過了一小時：跟其他不認得的值一樣照內容認")
+        self.assertEqual([JOB], self.payers())
+
+    async def test_a_computed_value_sent_to_the_other_workspace_is_refused_whatever_the_content(self):
+        self.relay.claude_settings = ClaudeSettings(sponsor_api_key="real-sponsor-key", nightly_api_key="real-nightly-key")
+        self.add_job("job_night", OTHER_TOPIC, workspace=claude_usage.NIGHTLY)
+        response = await self.ask(OTHER_TOPIC, value=JOB, workspace="nightly")
+        await self.assert_refused(response)
+        self.assertEqual(([], 1), (self.ledger.reserved, self.jobs.unknown_requests),
+                         "標頭是乾爹工作區那件登記的值：題目對得上夜間的工作也不改算給它")
+        self.assertEqual([("claude_relay", "unattributed")], [alert[:2] for alert in self.alerts])
+
+    async def test_a_computed_header_wins_over_content_that_equals_another_jobs_input(self):
+        self.add_job("job_0002", OTHER_TOPIC)
+        response = await self.ask(OTHER_TOPIC, value=JOB)
+        self.assertEqual(200, response.status)
+        self.assertEqual([JOB], self.payers(), "標頭是登記的值：照標頭算，內容不看")
+        self.assertEqual(1, len(self.warnings()), "內容的認法對不上：記一行")
+        self.assertIn(f"job={JOB}", self.warnings()[0].getMessage())
+        self.assertEqual((False, "header"), (self.job.content_agrees, self.job.recognised))
+
+    async def test_the_shadow_check_runs_on_a_jobs_first_request_only(self):
+        other = self.add_job("job_0002", OTHER_TOPIC)
+        await self.ask(value=JOB)
+        self.assertEqual((True, []), (self.job.content_agrees, self.warnings()), "內容也認得到同一件：不記")
+        for _ in range(2):
+            self.assertEqual(200, (await self.ask(SUMMARY, value="job_0002")).status)
+        self.assertEqual((False, 1), (other.content_agrees, len(self.warnings())), "一件最多一行")
+        self.assertEqual((2, 1), (self.jobs.shadow_checked, self.jobs.shadow_disagreed))
+        self.assertEqual([JOB, "job_0002", "job_0002"], self.payers(), "比的結果不影響算誰的")
+
+    async def test_how_a_job_was_recognised_is_kept_when_the_master_switch_then_refuses(self):
+        self.switch.claude_mode = "off"
+        other = self.add_job("job_0002", OTHER_TOPIC)
+        for first, value in ((TOPIC, JOB), (OTHER_TOPIC, NEW_VALUE)):
+            await self.assert_refused(await self.ask(first, value=value), "線上模型暫停中")
+        self.assertEqual(("header", True, "content"), (self.job.recognised, self.job.content_agrees, other.recognised),
+                         "被總開關擋下的那件，也看得出 Hermes 送來的請求認得到")
+        self.assertEqual((None, 1), (other.content_agrees, self.jobs.shadow_checked), "照內容認到的沒有標頭的結果可以比")
+
+    async def test_the_master_switch_is_checked_before_a_just_ended_job(self):
+        self.add_job("job_old", OTHER_TOPIC, aliases=(ALIAS,))
+        self.jobs.unregister("job_old")
+        self.switch.claude_mode = "off"
+        await self.assert_refused(await self.ask(value=ALIAS), "線上模型暫停中")
+
+    async def test_a_twin_with_the_same_input_counts_as_content_not_agreeing(self):
+        self.add_job("job_0002")
+        self.assertEqual(200, (await self.ask(value=JOB)).status)
+        self.assertIs(False, self.job.content_agrees, "題目一樣的有兩件：只靠內容分不出來")
+
+    async def test_an_unreadable_first_request_is_not_counted_as_content_disagreeing(self):
+        self.relay.settings = self.relay.settings.model_copy(update={"proxy_max_body_bytes": 2000})
+        self.assertEqual(413, (await self.ask("x" * 5000, value=JOB)).status)
+        self.assertEqual(200, (await self.ask(value=JOB)).status)
+        self.assertEqual(("header", None, (0, 0), []),
+                         (self.job.recognised, self.job.content_agrees,
+                          (self.jobs.shadow_checked, self.jobs.shadow_disagreed), self.warnings()),
+                         "本文太大讀不到內容：沒有東西可以比，不能記成內容的認法對不上")
+
+    async def test_refused_unknown_requests_are_counted_but_quiet_refusals_are_not(self):
+        await self.assert_refused(await self.ask(SUMMARY))
+        await self.assert_refused(await self.ask(SUMMARY, value=None))
+        self.assertEqual(2, self.jobs.unknown_requests)
+        self.add_job("job_old", OTHER_TOPIC, aliases=(ALIAS,))
+        await self.ask(OTHER_TOPIC, value="nwk_" + "cd34" * 6)       # 這件記下一個值之後結束
+        self.jobs.unregister("job_old")
+        for value in (ALIAS, "nwk_" + "cd34" * 6):
+            await self.assert_refused(await self.ask(SUMMARY, value=value), "這件工作已經結束")
+        self.assertEqual(200, (await self.ask()).status)
+        self.assertEqual(2, self.jobs.unknown_requests, "收尾中的請求、認得到的請求都不算")
+
+
+class RelayContentHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.job = llm_proxy.RelayJob(charge=claude_usage.Charge(claude_usage.SPONSOR, "research", ref=JOB),
+                                      model=CLAUDE_MODEL, budget_usd=1.0, max_output_tokens=16000)
+        self.job.saw_tool_use("toolu_mine")
+
+    def continues(self, *more):
+        return llm_proxy._continues(self.job, {"messages": [{"role": "user", "content": "題目"}, *more]})
+
+    def test_continuity_is_read_from_the_tool_ids_in_the_history(self):
+        history = RelayContentTestBase.history
+        self.assertIsNone(self.continues(), "第一個請求：沒有叫工具的 id，看不出來")
+        self.assertIsNone(self.continues({"role": "assistant", "content": "好"}, {"role": "user", "content": "繼續"}))
+        self.assertIs(True, self.continues(*history("toolu_other", "toolu_mine", "toolu_third")),
+                      "幾個裡面有一個是這件的就算")
+        self.assertIs(False, self.continues(*history("toolu_other")), "帶了 id 卻沒有一個是這件的：別的 session")
+        result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_mine", "content": "結果"}]}
+        self.assertIs(True, self.continues(result), "壓縮後只剩工具結果那一則也認得")
+        swapped = [{"role": "user", "content": [{"type": "tool_use", "id": "toolu_mine", "name": "x", "input": {}}]},
+                   {"role": "assistant", "content": [{"type": "tool_result", "tool_use_id": "toolu_mine", "content": "x"}]}]
+        self.assertIsNone(self.continues(*swapped), "只認 assistant 叫工具、user 帶回結果這兩種位置")
+        self.assertIsNone(llm_proxy._continues(self.job, None))
+
+    def test_odd_request_shapes_are_read_as_no_text_without_raising(self):
+        for body in (None, [], "x", {}, {"messages": "x"}, {"messages": []}, {"messages": [1]},
+                     {"messages": [{"role": "assistant", "content": "題目"}]},
+                     {"messages": [{"role": "assistant", "content": "好"}, {"role": "user", "content": "題目"}]},
+                     {"messages": [{"role": "user", "content": [{"type": "image"}, 3]}]},
+                     {"messages": [{"role": "user", "content": [{"type": "text", "text": None}]}]},
+                     {"messages": [{"role": "user", "content": "  \n "}]}, {"messages": [{"role": "user"}]}):
+            with self.subTest(body=body):
+                self.assertIsNone(llm_proxy._first_user_text(body))
+                self.assertIsNone(llm_proxy._continues(self.job, body))
+                self.assertIsInstance(llm_proxy._summary_shaped(body), bool)
+        self.assertEqual(("題目", True), llm_proxy._first_user_text(
+            {"messages": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": " 題目\n"},
+                                                       {"type": "text", "text": "第二段"}]}]}))
+
+    def test_the_mark_is_read_from_the_last_message_and_its_first_text_part(self):
+        mark = llm_proxy.input_mark([{"role": "user", "content": "前一則"}, {"role": "assistant", "content": "好"},
+                                     {"role": "user", "content": [{"type": "text", "text": "第一段"},
+                                                                  {"type": "text", "text": "第二段"}]}])
+        self.assertEqual(llm_proxy.input_mark("第一段"), mark, "題目是最後一則的第一個文字段：Hermes 把圖片提示接在那一段後面")
+
+    def test_the_value_shape_tells_hex_from_other_text(self):
+        hexadecimal, other = llm_proxy._value_shape(NEW_VALUE), llm_proxy._value_shape("job-" + "xyz!" * 6)
+        self.assertEqual((False, True), ("不是" in hexadecimal, "不是" in other))
+        self.assertEqual((False, False), (NEW_VALUE in hexadecimal, "xyz!" in other), "只寫樣子，不寫整個值")
+
+    def test_the_summary_shape_is_one_user_message_without_tools(self):
+        one = {"messages": [{"role": "user", "content": "請整理前面的對話"}]}
+        self.assertEqual([True, True], [llm_proxy._summary_shaped(body) for body in (one, {**one, "tools": []})])
+        for name, body in (("帶工具", {**one, "tools": [SEARCH_TOOL]}),
+                           ("不只一則", {"messages": [*one["messages"], {"role": "assistant", "content": "好"}]}),
+                           ("不是 user", {"messages": [{"role": "assistant", "content": "好"}]})):
+            with self.subTest(name):
+                self.assertFalse(llm_proxy._summary_shaped(body))
 
 
 class RelayDocumentTicketTests(RelayToolTicketTests):

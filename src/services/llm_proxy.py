@@ -17,7 +17,14 @@
   覆寫進 `relay_prompt_log_path`（`prompt_dump(body, job_id=)`：圖不貼 base64、工具只列名稱；別人的工作不寫）。
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。標頭帶的值（工作編號或登記的別名）查工作用
-  `get(值)`，連 bot 自己的工作編號一起要用 `find(值)`。
+  `get(值)`，連 bot 自己的工作編號一起要用 `find(值)`。標頭的值不是登記的那幾個時照題目內容認：`all()`、
+  `by_input(文字, 有沒有圖, 工作區)`、`learn(工作編號, 值)`／`learned(值)`／`recently_learned(值)`（學到的值）；
+  計數 `unknown_requests`（認不出是哪件而拒絕的請求，安靜拒絕的不算）、`shadow_checked`／`shadow_disagreed`
+  （照標頭認到時順便用內容比過幾件、幾件對不上）。`RelayJob.recognised`：這件的第一個請求怎麼認到的；
+  `content_agrees`：內容比的結果。
+- `input_mark(JobSpec.input)` → `InputMark`（題目的指紋：字數、sha256、有沒有圖；讀不出文字回 None、不丟例外），登記
+  工作時放進 `RelayJob.input_mark`；沒給的那件不靠內容認。
+- `HEADER_NOTICES`：標頭的值算不出來時給群主的三種提醒的 key（每個行程各發一次；狀態面板的重測照它回話）。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
 - `note_upstream_error(status, data, workspace, via=)`：Anthropic 回錯時分類、帳號類的通知群主（`via` 寫哪一種請求）、
   記 Claude 狀態；回錯誤種類。轉送端點與做檔共用。
@@ -39,7 +46,8 @@
 - 每次請求記一行 `llm_usage`（功能名 hermes），和 bot 自己的請求同一個檔。
 - Claude 轉送端點：只認 `HERMES_RELAY_KEY`，放在 `x-api-key` 或 `Authorization: Bearer` 都收（Hermes 映像裡的
   anthropic 套件 0.x 送前者、2.x 改送後者，升級後不必改這裡；比對寫法跟網搜轉送同一份）；工作編號在 `relay_job_header`
-  （Hermes 的 `session_affinity_header`），沒有或不認得就拒絕並通知群主，不扣任何人的額度；模型只放行那件工作選的。
+  （Hermes 的 `session_affinity_header`），是登記的值就照它認，沒帶或不認得時照題目內容認（下一條），認不出是哪件就
+  拒絕、不扣任何人的額度，並通知群主（安靜地拒絕的那幾種不通知，見下一條）；模型只放行那件工作選的。
   認到工作之後，log 與群主的除錯檔寫 bot 自己的工作編號，不寫標頭的值（Hermes 帶的多半是別名）。
   拒絕的順序：金鑰不符 → 工作區沒金鑰 → 總開關關著 → 工作剛結束 → 認不得的工作 → 本文太大或不是 JSON → 其餘檢查；
   所以總開關關著時認不得的工作不通知群主，本文讀不懂的錯記在認到的那件上（巢狀太深、解不開的本文也算不是 JSON）。
@@ -47,6 +55,38 @@
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過網搜備援每天的次數與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
   歷史會被拒，Hermes 壓縮後一定會改到）。不拿 GPU 閘門。
+- 認是哪件工作（`ClaudeRelay._resolve`），三條不變的規則：登記的值不會被內容蓋過；學到的值不會蓋過內容；學到的值
+  不單獨算數。
+  - 標頭的值是登記的（工作編號、登記時算好的別名）就是那件，內容不看；那件一小時內才結束的也不看內容、
+    安靜地拒絕（只記一行 INFO、不通知群主、不算進 `unknown_requests`）：那是它收尾中的請求，不改算給題目一樣的別件。
+  - 其他的值（Hermes 換了算法、沒帶標頭）照內容：請求的第一則 user 訊息跟同一個工作區每件工作的題目指紋比
+    （`InputMark.match`：去掉頭尾空白後一字不差；帶圖的題目另外放行 Hermes 接在後面的圖片提示行；不收「包含」，
+    認錯比拒絕糟：算錯人的帳、用錯人的頻道權限）。正好一件對得上就是那件，除非標頭的值不是這件學到的、對話裡帶的
+    叫工具 id 又沒有一個是這件的（`seen_tool_uses`；多半是題目一樣的另一件還在收尾）；幾件對得上時只認對話裡帶著
+    自己叫過的工具的那一件，分不出來就拒絕。認到後把標頭的值記給那件（學到的值）。
+    值是這件自己學到的、題目又只對得上這一件時不看叫工具的 id，一個都不是這件的也收：很長的工作只留最新的
+    `_SEEN_TOOL_USES_KEPT` 個 id，舊的不在了不能當成別件的。代價：Hermes 讓幾個 session 帶同一個值時，題目一樣的
+    另一個 session（bot 已經取消登記的、bot 重啟前留下的）帶著這個值來的請求會算在這件上。
+  - 學到的值只當佐證（Hermes 沒保證每個 session 帶不同的值）：題目對不上時，要對話裡有這件叫過的工具，或是壓縮對話的
+    那種請求（只有一則 user、不帶工具）而且這件已經收過叫工具的回應、登記中的其他工作（兩個工作區都算）都已經認到，
+    才算那件的。Hermes 叫過工具之後才會壓縮對話：還沒叫過工具的工作收到這種請求，是別的 session 的第一個請求。
+    同一個值出現在第二件工作上（在跑的、一小時內結束的）就記成共用，之後不拿它認工作。
+  - 那件結束後學到的值再記一小時，過了就跟沒看過的值一樣。這一小時內帶著這個值、認不到工作的請求（題目對不上
+    任何一件，或對得上一件、叫工具的 id 卻不是它的）一律安靜地拒絕，跟登記的值一樣只記一行 INFO、不通知、不計數；
+    幾件題目一樣分不出來的照常通知。多半是那件收尾中的請求，但 Hermes 把同一個值給了新開的工作時，新那件認不到的
+    請求也這樣沒聲音地被擋；要等它有一個請求照內容認到、值變成共用，之後才照認不出來的講。
+  - 這些都只在記憶體，bot 重啟就忘（剛結束的工作、學到的值、每件叫過的工具 id）。重啟前留下的 session 再打進來時
+    跟沒看過的值一樣照內容認：題目對不上進行中的工作就照認不出來的拒絕（會通知群主，不是安靜地拒絕）；題目跟重啟後
+    新開的一件一樣時，不帶叫工具 id 的請求分不出來、算在新那件上，帶著 id 的拒絕，除非值已經記給新那件（見上）。
+  - 題目原文不留在轉送端點（只留指紋）；這條路的 log 與提醒只寫字數、件數、標頭值的樣子，不寫題目與請求的內容。
+  - 給群主的提醒（`HEADER_NOTICES`，每個行程各一次）：學到新的值、沒帶標頭、值不只一件在用；認到那一刻就發，那個
+    請求之後還要過總開關、模型、預算，所以提醒只講認到了、帳記在哪件，不講這個請求送出了沒。沒帶標頭、值不只一件
+    在用的 log 一件工作最多一行（之後每個請求都一樣）。認不出來而拒絕的每次記一行 WARNING、
+    `RelayJobs.unknown_requests` 加一，照原因發警報（沒有對得上的、幾件題目一樣、對話是別件的；同一把警報
+    `owner_alerts` 一小時只私訊一次）；安靜拒絕的這三樣都不做。
+  - 每件工作的第一個請求照標頭認到時，順便用內容認一次（`RelayJob.content_agrees`），對不上記一行 WARNING（一件最多
+    一行）：內容那條路平常用不到，這樣才知道要用的時候通不通。只記，不影響這個請求算誰的。本文讀不懂的那次不比
+    （沒有內容可以比，不是認法對不上）。
 - 工具照授權表（`sys_settings.tool_access`）把關，每件工作登記時帶這件放行的工具（`RelayJob.allowed_tools`：授權表給的 ∩
   這則開著的功能，Hermes 那邊的名字）：
   - 對話工作（`tool_check="enforce"`，Hermes 對話 profile）：工具表以外的（記憶、技能這類 Hermes 內建的、別的 MCP 條目的）
@@ -98,10 +138,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import json
 import logging
 import math
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -339,6 +381,127 @@ _DEFAULT_API_VERSION = "2023-06-01"
 _MIN_OUTPUT_TOKENS = 1024
 #: 每件工作最多記幾個叫工具區塊的 id，滿了丟最舊的（接著同一件的請求帶著最近叫的那幾個，舊的丟了照樣認得）
 _SEEN_TOOL_USES_KEPT = 2000
+#: 帶圖的題目，Hermes 會在文字後面接上每張圖的提示行；只放行這個樣子的尾巴，其他多出來的字一律算對不上
+_IMAGE_TAIL = re.compile(r"\s+(?:\[Image attached[^\]\n]{0,400}\]\s*){1,16}")
+
+
+def _digest(text: str) -> str:
+    """指紋的雜湊；落單的代理字元照樣算得出來（Discord 訊息裡可能有），登記與比對兩邊同一個算法。"""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+@dataclass(frozen=True)
+class InputMark:
+    """一件工作題目的指紋：正規化後的字數與 sha256、有沒有附圖。題目原文不留在轉送端點。"""
+
+    length: int
+    #: 不進 repr：短題目的雜湊猜得回原文，工作被印進 log 時不帶出去
+    digest: str = field(repr=False)
+    images: bool = False
+
+    def match(self, text: str, has_image: bool) -> Optional[str]:
+        """請求第一則 user 訊息的文字（去掉頭尾空白的）是不是這個題目：一字不差回 `exact`；帶圖的題目後面只多了
+        Hermes 的圖片提示行回 `tail`；其他回 None。不收「包含」：短題目會對上別人的請求，算錯人的帳。"""
+        if len(text) == self.length:
+            return "exact" if _digest(text) == self.digest else None
+        if (self.images and has_image and len(text) > self.length
+                and _digest(text[:self.length]) == self.digest and _IMAGE_TAIL.fullmatch(text[self.length:])):
+            return "tail"
+        return None
+
+
+def input_mark(value: Any) -> Optional[InputMark]:
+    """`JobSpec.input` → 指紋；讀不出文字回 None（這件不能靠內容認）。只做型別檢查、不丟例外：登記工作時在開跑前算，
+    丟了那件就開不成。"""
+    text, images = value, False
+    if isinstance(value, list):
+        last = value[-1] if value else None
+        text = last.get("content") if isinstance(last, Mapping) else None
+        if isinstance(text, list):
+            parts = [part for part in text if isinstance(part, Mapping)]
+            images = any(part.get("type") == "image_url" for part in parts)
+            # Hermes 把圖片提示接在第一個文字段後面，比對時看的也是那一段
+            text = next((part.get("text") for part in parts if part.get("type") == "text"), None)
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = text.strip()     # Hermes 送出前會去掉頭尾空白，要跟它實際送的比
+    return InputMark(len(text), _digest(text), images)
+
+
+def _first_user_text(body: Any) -> Optional[tuple[str, bool]]:
+    """請求的第一則 user 訊息 → （去掉頭尾空白的文字, 有沒有圖片區塊）；不是 user、沒有文字、本文讀不懂回 None。"""
+    messages = body.get("messages") if isinstance(body, Mapping) else None
+    first = messages[0] if isinstance(messages, list) and messages else None
+    if not isinstance(first, Mapping) or first.get("role") != "user":
+        return None
+    text, image = first.get("content"), False
+    if isinstance(text, list):
+        blocks = [block for block in text if isinstance(block, Mapping)]
+        image = any(block.get("type") == "image" for block in blocks)
+        text = next((block.get("text") for block in blocks if block.get("type") == "text"), None)
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return text.strip(), image
+
+
+def _history_tool_ids(body: Any) -> list[str]:
+    """請求的對話裡帶的叫工具 id：assistant 訊息裡叫工具區塊的 id、user 訊息裡工具結果對應的 id。"""
+    found: list[str] = []
+    messages = body.get("messages") if isinstance(body, Mapping) else None
+    for message in messages if isinstance(messages, list) else []:
+        content = message.get("content") if isinstance(message, Mapping) else None
+        role = message.get("role") if isinstance(message, Mapping) else None
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, Mapping):
+                continue
+            if role == "assistant" and block.get("type") == "tool_use":
+                use_id = block.get("id")
+            elif role == "user" and block.get("type") == "tool_result":
+                use_id = block.get("tool_use_id")
+            else:
+                continue
+            if isinstance(use_id, str) and use_id:
+                found.append(use_id)
+    return found
+
+
+def _continues(job: "RelayJob", body: Any) -> Optional[bool]:
+    """這個請求是不是接著這件工作的對話：對話裡帶的叫工具 id 有一個是 Claude 回給這件的就是（True）；帶了 id 卻沒有
+    一個是這件記著的（False：多半是別的 session 送的；這件很久以前叫的、超過上限丟掉的 id 也落在這裡）；一個 id 都
+    沒帶看不出來（None：第一個請求、壓縮對話的請求）。id 是 Anthropic 產生的，只有收到那則回應的 session 送得回來。"""
+    ids = _history_tool_ids(body)
+    if not ids:
+        return None
+    return any(use_id in job.seen_tool_uses for use_id in ids)
+
+
+def _summary_shaped(body: Any) -> bool:
+    """Hermes 壓縮對話時送的那種請求的樣子：只有一則 user 訊息、不帶工具。"""
+    messages = body.get("messages") if isinstance(body, Mapping) else None
+    return (isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], Mapping)
+            and messages[0].get("role") == "user" and not body.get("tools"))
+
+
+def _value_shape(value: str) -> str:
+    """標頭的值長什麼樣（給群主看 Hermes 換了什麼算法）：前四個字、總長、後面是不是十六進位。"""
+    rest = value[4:]
+    hexadecimal = bool(rest) and all(char in "0123456789abcdefABCDEF" for char in rest)
+    return f"{value[:4]}…（共 {len(value)} 字，後面{'是' if hexadecimal else '不是'}十六進位）"
+
+
+def _text_shape(body: Any, mark: InputMark) -> str:
+    """第一則訊息的樣子，不含內容：字串或區塊、文字幾個字、幾張圖，跟登記的字數與有沒有圖。"""
+    messages = body.get("messages") if isinstance(body, Mapping) else None
+    first = messages[0] if isinstance(messages, list) and messages else None
+    content = first.get("content") if isinstance(first, Mapping) else None
+    seen = _first_user_text(body)
+    count = f"文字 {len(seen[0])} 字" if seen else "讀不出文字"
+    if isinstance(content, list):
+        images = sum(1 for block in content if isinstance(block, Mapping) and block.get("type") == "image")
+        shape = f"區塊、{count}、圖 {images} 張"
+    else:
+        shape = f"字串、{count}" if isinstance(content, str) else count
+    return f"{shape}／登記 {mark.length} 字（{'有' if mark.images else '沒有'}圖）"
 
 
 @dataclass
@@ -365,6 +528,13 @@ class RelayJob:
     #: Claude 回給這件的每個叫工具區塊的 id（照記下的順序，當集合用）：Hermes 會放在下一個請求的歷史裡原樣送回，
     #: 帶著其中一個的請求就是接著這件的對話
     seen_tool_uses: dict[str, None] = field(default_factory=dict)
+    #: 題目的指紋：標頭的值不認得時照它認是哪件；None＝這件不靠內容認（網搜的號碼牌、讀不出文字的題目）
+    input_mark: Optional[InputMark] = None
+    #: 這件的第一個請求是怎麼認到的：header＝標頭是登記的值、content＝照題目內容；None＝還沒收到請求
+    recognised: Optional[str] = None
+    #: 第一個請求照標頭認到時，順便用內容比的結果（內容的認法在平常的請求上對不對）；None＝沒比過（還沒收到請求、
+    #: 照內容認到的、那次本文讀不懂、這件沒有指紋）
+    content_agrees: Optional[bool] = None
     #: 最近一次請求沒送成的原因（`generate_reply` 同一套 `claude_` 開頭的種類, 細節）；之後有一次成功就清掉。
     #: Hermes 遇到錯誤會自己收尾成一般的回答，送工作的那邊要看這個才知道是額度用完、暫停中還是連不上
     failure: Optional[tuple[str, Optional[str]]] = None
@@ -405,6 +575,10 @@ class RelayJob:
 
 #: 剛結束的工作記多久（秒）：這段期間 Hermes 還打進來（被叫停的工作收尾中）只記 log，不當成設定錯誤通知群主
 _RECENT_SECONDS = 3600
+#: 每件工作最多記幾個學到的標頭值（一件工作 Hermes 只會帶一兩種值，多的不記）
+_LEARNED_PER_JOB = 4
+#: 最多記幾個「不只一件工作用過」的標頭值，滿了丟最舊的
+_SHARED_KEPT = 16
 
 
 #: Hermes 開著工具搜尋（tool_search）時，MCP 工具不直接出現在工具清單，Claude 叫的是這個包裝，真正的工具在參數裡
@@ -510,13 +684,27 @@ NO_MATCH = None
 
 class RelayJobs:
     """進行中的 Hermes 工作：工作編號 → `RelayJob`；另外記別名（Hermes 打轉送時標頭帶的其他值）→ 工作編號，
-    與剛結束的工作的編號與別名（`recently_finished`）。"""
+    與剛結束的工作的編號與別名（`recently_finished`）。
+
+    標頭的值 bot 算不出來時，照題目內容認到工作後把那個值記給那件（學到的值，`learn`）：它不像別名那樣單獨算數，
+    轉送端點另外要有佐證才用；同一個值出現在第二件工作上就改記成共用的，之後不拿它認工作。都只在記憶體。"""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._jobs: dict[str, RelayJob] = {}
         self._aliases: dict[str, str] = {}
         self._recent: dict[str, float] = {}
         self._clock = clock
+        #: 學到的標頭值 → 工作編號
+        self._learned: dict[str, str] = {}
+        #: 剛結束的工作學到的值 → 結束時刻（跟 `_recent` 同樣記一小時）
+        self._recent_learned: dict[str, float] = {}
+        #: 不只一件工作用過的值（不能拿來認工作）→ 記下的時刻
+        self._shared: dict[str, float] = {}
+        #: 認不出是哪件而拒絕的請求數
+        self.unknown_requests = 0
+        #: 照標頭認到時順便用內容比過的工作數、其中內容的認法對不上的
+        self.shadow_checked = 0
+        self.shadow_disagreed = 0
 
     def register(self, job_id: str, job: RelayJob, aliases=()) -> None:
         self._jobs[job_id] = job
@@ -530,6 +718,10 @@ class RelayJobs:
         for alias in [a for a, target in self._aliases.items() if target == job_id]:
             del self._aliases[alias]
             self._recent[alias] = now
+        self._recent_learned = {key: at for key, at in self._recent_learned.items() if now - at < _RECENT_SECONDS}
+        for value in [v for v, target in self._learned.items() if target == job_id]:
+            del self._learned[value]
+            self._recent_learned[value] = now
         job = self._jobs.pop(job_id, None)
         if job is not None:
             self._recent[job_id] = now
@@ -553,6 +745,55 @@ class RelayJobs:
         """標頭帶的值 → 工作：工作編號或別名都認得。"""
         found = self.find(key)
         return found[1] if found is not None else None
+
+    def all(self) -> list[tuple[str, RelayJob]]:
+        """登記中的每一件：（工作編號, 工作）。"""
+        return list(self._jobs.items())
+
+    def by_input(self, text: str, has_image: bool, workspace: str) -> list[tuple[str, RelayJob]]:
+        """這個工作區裡題目跟這段文字對得上的工作（`InputMark.match`）：有一字不差的就只回那幾件，沒有才回只多了
+        圖片提示行的。另一個工作區的不看：網址決定算哪個工作區的錢。"""
+        found: dict[str, list[tuple[str, RelayJob]]] = {"exact": [], "tail": []}
+        for job_id, job in self._jobs.items():
+            if job.input_mark is None or job.charge.workspace != workspace:
+                continue
+            how = job.input_mark.match(text, has_image)
+            if how is not None:
+                found[how].append((job_id, job))
+        return found["exact"] or found["tail"]
+
+    def learned(self, value: str) -> Optional[tuple[str, RelayJob]]:
+        """這個標頭值學給了哪件還在跑的工作；空的值、不只一件用過的值、沒學過的回 None。"""
+        job_id = self._learned.get(value) if value and value not in self._shared else None
+        job = self._jobs.get(job_id) if job_id is not None else None
+        return (job_id, job) if job_id is not None and job is not None else None
+
+    def learn(self, job_id: str, value: str) -> str:
+        """照內容認到 `job_id` 的請求帶著這個標頭值：記給這件，回發生了什麼。`none`＝沒帶值；`known`＝早就記給這件；
+        `learned`＝新記下；`full`＝這件記滿了、不記；`shared`＝這個值別件（在跑的、一小時內結束的）也用過：Hermes 沒有每件
+        給不同的值，兩邊都不再認它（留給先用的那件，後來那件不帶內容的請求會算到它頭上）。"""
+        if not value:
+            return "none"
+        if value in self._shared:
+            return "shared"
+        owner = self._learned.get(value)
+        if owner == job_id:
+            return "known"
+        if owner is not None or self.recently_learned(value):
+            self._learned.pop(value, None)
+            self._shared[value] = self._clock()
+            while len(self._shared) > _SHARED_KEPT:
+                del self._shared[next(iter(self._shared))]
+            return "shared"
+        if sum(1 for target in self._learned.values() if target == job_id) >= _LEARNED_PER_JOB:
+            return "full"
+        self._learned[value] = job_id
+        return "learned"
+
+    def recently_learned(self, value: str) -> bool:
+        """這個值是不是學給一件一小時內才結束的工作（而且不是不只一件用過的值）。"""
+        at = self._recent_learned.get(value)
+        return at is not None and value not in self._shared and self._clock() - at < _RECENT_SECONDS
 
     def count(self) -> int:
         return len(self._jobs)
@@ -952,6 +1193,25 @@ def _failed(job: Optional[RelayJob], kind: str, detail: Optional[str], response:
 #: 狀態面板列一次模型最多等幾秒
 _PROBE_SECONDS = 15
 
+#: 標頭的值 bot 算不出來時給群主的三種提醒（`claude_relay` 底下的 key）：每個行程各發一次，重測沒有東西可測
+HEADER_NOTICES = frozenset({"job_header_learned", "job_header_missing", "job_header_shared"})
+#: 認不出是哪件工作時寫進 log 的原因
+_UNKNOWN_REASONS = {"none": "沒有對得上的", "foreign": "對話裡的工具呼叫不是那件的"}
+
+
+def _unattributed_text(why: str, same: int) -> str:
+    """認不出是哪件工作而拒絕時給群主的話（照 `_resolve` 給的原因；`same` 是題目一樣的工作數）。"""
+    if why == "none":
+        return ("Hermes 打 Claude 的請求認不出是哪件工作（標頭沒帶或值不認得，題目內容也對不上進行中的工作），"
+                "已拒絕、沒有扣額度；看 Hermes 的 session_affinity_header 設定")
+    if why == "ambiguous":
+        return (f"Hermes 打 Claude 的請求分不出是哪件工作（標頭沒帶或值不認得，有 {same} 件進行中的工作題目一模一樣），"
+                "已拒絕、沒有扣額度")
+    if why == "foreign":
+        return ("Hermes 打 Claude 的請求題目對得上一件進行中的工作，但對話裡的工具呼叫不是那件叫的"
+                "（多半是題目一樣的另一件還在收尾），已拒絕、沒有扣額度")
+    return "Hermes 打 Claude 沒帶認得的工作編號，已拒絕、沒有扣額度；看 Hermes 的 session_affinity_header 設定"
+
 
 def _real_prices() -> Mapping[str, ClaudeModelPrice]:
     return load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models
@@ -972,6 +1232,8 @@ class ClaudeRelay:
         self._tool_gaps = tool_gaps
         #: 通知過「預設 profile 還開著工具搜尋」了沒：每件夜間與交辦研究都會碰到，一個行程講一次就夠
         self._bridge_warned = False
+        #: 標頭的值算不出來的那幾種提醒（`HEADER_NOTICES`）發過哪幾種：之後每個請求都一樣，一個行程各講一次就夠
+        self._header_told: set[str] = set()
 
     @property
     def ledger(self) -> ClaudeLedger:
@@ -1007,10 +1269,16 @@ class ClaudeRelay:
         value = request.headers.get(self.settings.relay_job_header, "")
         # 本文只能讀一次，後面都用這一份；讀壞了的錯等過了前面幾道拒絕才回
         body, bad = await self._read_body(request)
-        found = self.jobs.find(value)
+        found, how, why, same = self._resolve(value, body, workspace)
         # 之後一律用 bot 自己的工作編號：標頭帶的多半是別名，跟其他紀錄對不起來
         job_id, job = found or (value, None)
         known = job if job is not None and job.charge.workspace == workspace else None
+        if known is not None and known.recognised is None:
+            # 排在下面幾道拒絕之前：總開關關著被擋的那件，也看得出 Hermes 送來的請求認得到
+            # 本文讀不懂時沒有內容可以比，不算認法對不上
+            if how == "header" and bad is None:
+                self._shadow_check(job_id, known, body, workspace)
+            known.recognised = how
         api_key = self._workspace_key(workspace)
         if not api_key:
             return _failed(known, "claude_unavailable", "no_key",
@@ -1018,14 +1286,14 @@ class ClaudeRelay:
         if switches.current().claude_mode != "on":
             # 總開關關著：所有送 Claude 的請求都擋（排著、跑著的 Hermes 工作也一樣停下）
             return _failed(known, "claude_off", None, _anthropic_error(403, "permission_error", "線上模型暫停中", retry=False))
-        if job is None and self.jobs.recently_finished(value):
+        if job is None and why == "finished":
             logger.info("Claude 轉送：工作已經結束，拒絕收尾中的請求 job=%r", value[:60])
             return _anthropic_error(403, "permission_error", "這件工作已經結束", retry=False)
         if job is None or job.charge.workspace != workspace:
-            logger.warning("Claude 轉送：認不得的工作 workspace=%s job=%r", workspace, job_id[:60])
-            owner_alerts.emit("claude_relay", "unattributed",
-                              "Hermes 打 Claude 沒帶認得的工作編號，已拒絕、沒有扣額度；看 Hermes 的 session_affinity_header 設定",
-                              severity="warning")
+            self.jobs.unknown_requests += 1
+            reason = f"{same} 件題目一樣" if why == "ambiguous" else _UNKNOWN_REASONS.get(why, "工作區不對")
+            logger.warning("Claude 轉送：認不得的工作 workspace=%s job=%r 原因=%s", workspace, job_id[:60], reason)
+            owner_alerts.emit("claude_relay", "unattributed", _unattributed_text(why, same), severity="warning")
             return _anthropic_error(403, "permission_error", "沒有對應的工作", retry=False)
         if bad is not None:
             return _failed(job, "claude_unavailable", "bad_request", bad)
@@ -1098,6 +1366,101 @@ class ClaudeRelay:
         if owner and job.charge.user_id == str(owner):
             await self._write_prompt_log(body, job_id)
         return await self._forward(request, body, headers, job, job_id, reservation, input_tokens)
+
+    def _resolve(self, value: str, body: Any, workspace: str
+                 ) -> tuple[Optional[tuple[str, RelayJob]], str, str, int]:
+        """標頭的值 → （（工作編號, 工作）或 None, 怎麼認到的, 認不到的原因, 題目一樣的工作數）。
+        登記的值（工作編號、別名）直接算數，內容不看；其他的值照第一則 user 訊息對題目的指紋，學到的值只當佐證
+        （規則見模組說明）。原因：none＝對不上、ambiguous＝幾件題目一樣、foreign＝題目對得上但叫工具的 id 不是那件的；
+        finished＝值是一小時內結束的工作的（登記的值不看內容；學到的值是在原本該回 none、foreign 的時候），呼叫端
+        安靜地拒絕。值是這件自己學到的、題目只對得上這一件時不查 foreign。"""
+        found = self.jobs.find(value)
+        if found is not None:
+            return found, "header", "", 0
+        if self.jobs.recently_finished(value):
+            # 算得出來的值、那件剛結束：是它收尾中的請求，不看內容（不改算給題目一樣的別件）
+            return None, "header", "finished", 0
+        seen = _first_user_text(body)
+        matches = self.jobs.by_input(seen[0], seen[1], workspace) if seen else []
+        same = len(matches)
+        learned = self.jobs.learned(value)
+        gone = "finished" if self.jobs.recently_learned(value) else ""
+        if not matches:
+            # 題目對不上：學到的值單獨不算數，要有第二個佐證
+            if learned is not None and learned[1].charge.workspace == workspace and self._backed(learned, body):
+                return learned, "content", "", 0
+            return None, "content", gone or "none", 0
+        if len(matches) > 1:
+            # 題目一樣的幾件：只有對話裡帶著自己叫過的工具的那一件分得出來
+            matches = [match for match in matches if _continues(match[1], body) is True]
+            if len(matches) != 1:
+                return None, "content", "ambiguous", same
+        else:
+            own_value = learned is not None and learned[0] == matches[0][0]
+            if not own_value and _continues(matches[0][1], body) is False:
+                # 題目對得上，但對話裡的工具呼叫沒有一個是這件叫的：別件（剛結束、題目一樣的）還在收尾
+                return None, "content", gone or "foreign", same
+        job_id, job = matches[0]
+        self._note_content_match(job_id, job, value, self.jobs.learn(job_id, value))
+        return (job_id, job), "content", "", same
+
+    def _backed(self, learned: tuple[str, RelayJob], body: Any) -> bool:
+        """學到的值加上哪個佐證才算數：對話裡有這件叫過的工具；或是壓縮對話的那種請求（一則、沒帶工具），而且這件
+        已經收過叫工具的回應、登記中的其他工作（兩個工作區都算）都已經認到。Hermes 叫過工具之後才會壓縮對話：還沒
+        叫過工具的工作收到一則、不帶工具的請求，是別的 session 的第一個請求。還有哪件沒認到時，分不出這個請求是不是
+        它的。"""
+        job_id, job = learned
+        continues = _continues(job, body)
+        if continues is True:
+            return True
+        return (continues is None and _summary_shaped(body) and bool(job.seen_tool_uses)
+                and all(other.recognised is not None for name, other in self.jobs.all() if name != job_id))
+
+    def _tell_once(self, key: str, text: str) -> None:
+        """標頭算不出來的提醒：同一種一個行程只發一次。"""
+        if key not in self._header_told:
+            self._header_told.add(key)
+            owner_alerts.emit("claude_relay", key, text, severity="warning")
+
+    def _note_content_match(self, job_id: str, job: RelayJob, value: str, outcome: str) -> None:
+        """照內容認到一件之後，照 `RelayJobs.learn` 的結果記 log、提醒群主；早就記過、記滿了的不講。認到就發：這個請求
+        之後還可能被總開關、預算擋下，提醒的話只講認到了、帳記在哪件。"""
+        if outcome == "learned":
+            logger.warning("Claude 轉送：標頭的值不認得，照題目內容認出工作、記住這個值 job=%s 標頭=%r", job_id, value[:60])
+            self._tell_once("job_header_learned",
+                            f"Hermes 打 Claude 時帶的工作標頭，bot 算不出這個值（樣子：{_value_shape(value)}）。這件已經改用"
+                            "題目內容認出來，帳照樣記在這件上，不會因為標頭被擋下。多半是 Hermes 升版改了算法，之後請 AI 更新 "
+                            "bot 這邊的算法就好。這個提醒 bot 每次啟動只發一次。")
+        elif outcome == "shared":
+            # 值變成共用之後每個請求都是這個結果：一件工作記一行（行程裡的第一次一定記）
+            if job.recognised is None or "job_header_shared" not in self._header_told:
+                logger.warning("Claude 轉送：標頭的值不只一件工作在用，之後都照題目內容認 job=%s 標頭=%r", job_id, value[:60])
+            self._tell_once("job_header_shared",
+                            f"Hermes 帶的工作標頭不同工作用了同一個值（樣子：{_value_shape(value)}），不能拿它認工作。bot 改成"
+                            "每個請求都照題目內容認，帳照樣記在認到的那件上；很長的工作壓縮對話時的那種請求會認不到、被擋下。"
+                            "這個提醒 bot 每次啟動只發一次。")
+        elif outcome == "none":
+            if job.recognised is None:
+                logger.info("Claude 轉送：沒帶工作標頭，照題目內容認出工作 job=%s", job_id)
+            self._tell_once("job_header_missing",
+                            "Hermes 打 Claude 沒帶工作標頭。這件已經改用題目內容認出來，帳照樣記在這件上；很長的工作壓縮對話時的"
+                            "那種請求會認不到、被擋下。看 config/hermes/managed.yaml 兩個 provider 的 "
+                            "session_affinity_header 還在不在，或 Hermes 新版是不是改了這個設定的名字。"
+                            "這個提醒 bot 每次啟動只發一次。")
+
+    def _shadow_check(self, job_id: str, job: RelayJob, body: Any, workspace: str) -> None:
+        """一件工作的第一個請求照標頭認到時，順便用內容認一次、記下對不對：標頭的算法哪天失效要靠內容認，平常就
+        看得出那條路通不通。只記不改：這個請求照標頭算。"""
+        if job.input_mark is None:
+            return
+        seen = _first_user_text(body)
+        matches = self.jobs.by_input(seen[0], seen[1], workspace) if seen else []
+        job.content_agrees = [name for name, _ in matches] == [job_id]
+        self.jobs.shadow_checked += 1
+        if not job.content_agrees:
+            self.jobs.shadow_disagreed += 1
+            logger.warning("Claude 轉送：題目內容的認法跟標頭不一致 job=%s 內容認成=%s 第一則=%s",
+                           job_id, [name for name, _ in matches] or "沒有", _text_shape(body, job.input_mark))
 
     async def _read_body(self, request: web.Request) -> tuple[Any, Optional[web.Response]]:
         """請求本文解成 JSON：回（本文, None）；太大或不是 JSON 回（None, 該回的錯誤），由呼叫端決定什麼時候回、

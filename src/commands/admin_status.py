@@ -10,7 +10,8 @@
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
   `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
   `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、`services.llm_proxy.CHAT_TOOL_GAPS`（Hermes 對話
-  工作的請求少了哪些授權的工具）、重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
+  工作的請求少了哪些授權的工具）與 `HEADER_NOTICES`（工作標頭算不出來的那三種提醒）、
+  重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
   與 `services.hermes_jobs.HermesJobs.probe_chat`、`services.claude_documents`（做檔的開關、兩個功能各自正在做幾張、
   /askai 高階給不給做檔工具的 `document_offer`、重測時查設定、用量帳與做檔單的表）、`sys_settings.tool_access`
   （`table_problem` 工具授權表的問題、`allowed_tools` 授權表給不給 /askai 高階做檔）、
@@ -629,8 +630,8 @@ def claude_relay_status(bot) -> Status:
 
 async def claude_relay_retest(bot, key: str) -> RetestResult:
     """做檔的三把各自重查：設定（跟開單前同一份檢查）、用量帳（讀一次今天的額度）、做檔單的表（讀一次還沒收完的單）。
-    轉送端點那幾把要等 Hermes 再送請求才看得出來，沒辦法主動測：預設 profile 的兩把下一件請求沒問題時自己解除；其他的
-    按了就解除，再發生會再通知。"""
+    轉送端點那幾把要等 Hermes 再送請求才看得出來，沒辦法主動測：預設 profile 的兩把下一件請求沒問題時自己解除；工作標頭
+    算不出來的那三種提醒每次啟動只發一次，按了就解除、照實講不會再通知；其他的按了就解除，再發生會再通知。"""
     orders = claude_documents.get_document_orders()
     if key in ("doc_setup", "*"):
         problems = orders.setup_problems(claude_documents.document_settings())
@@ -650,6 +651,8 @@ async def claude_relay_retest(bot, key: str) -> RetestResult:
     if key in _RELAY_SELF_CLEARING:
         return RetestResult(False, "要等 Hermes 再送請求才看得出來：下一件交辦研究或夜間的請求沒問題時自動解除",
                             untested=True)
+    if key in llm_proxy.HEADER_NOTICES:
+        return RetestResult(True, "知道了。這個提醒 bot 每次啟動只發一次；工作照常用題目內容認")
     return RetestResult(True, "要等 Hermes 再送請求才看得出來，沒辦法主動測：先解除，再發生會再通知")
 
 
