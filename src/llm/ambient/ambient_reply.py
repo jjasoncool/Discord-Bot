@@ -268,6 +268,11 @@ def _note_sent(tracker: dict, *, cooldown: bool = True) -> None:
     tracker["hour_count"] += 1
 
 
+def _self_id(guild) -> Optional[int]:
+    """bot 在這個伺服器的 id（聊天行的「(你自己)」、@ 名單去掉自己都照它）；不在伺服器裡回 None。"""
+    return getattr(getattr(guild, "me", None), "id", None)
+
+
 async def _fetch_recent(
     message: discord.Message, thread_map: Optional[dict] = None
 ) -> tuple[Optional[list[str]], list[int]]:
@@ -280,7 +285,7 @@ async def _fetch_recent(
     bot 自己的行會被標「(你自己)」（self_id），讓模型在混合脈絡裡認得哪幾行是自己講的，
     不致把自己的話當別人（gate #4「我剛插過沒」也靠這個認）。
     """
-    self_id = message.guild.me.id if message.guild and message.guild.me else None
+    self_id = _self_id(message.guild)
     collected, participant_ids = await fetch_recent_lines(
         message.channel,
         tz=APP_TZ,
@@ -322,7 +327,7 @@ async def _fetch_after(message: discord.Message, thread_map: dict, directed: boo
         return []
     left_out = len(msgs) > _SETTINGS.catchup_limit   # 多抓一則才分得出「剛好這麼多」和「還有更早的」
     msgs = list(reversed(msgs[: _SETTINGS.catchup_limit]))
-    self_id = message.guild.me.id if message.guild and message.guild.me else None
+    self_id = _self_id(message.guild)
     if not directed:
         msgs = [msg for msg in msgs if msg.author.id == self_id]
     lines = continue_thread_lines(msgs, tz=APP_TZ, thread_map=thread_map, self_id=self_id, max_len=200,
@@ -381,7 +386,7 @@ def _mentioned_user_ids(message: discord.Message) -> list[str]:
     """最新這則 @ 了誰（去掉 bot 自己）：從原文的 <@id> 抽，Discord 解析好的 mentions 也算。
     給模型看的文字已經把 @ 換成名字，從那裡抽不到。人物卡檢索、名字檢查用這份：用回覆功能時 Discord 自動 @ 的
     被回的人也在 mentions 裡，他在這段對話裡，卡片要有。"""
-    bot_id = str(message.guild.me.id) if message.guild and message.guild.me else None
+    bot_id = str(me) if (me := _self_id(message.guild)) is not None else None
     ids = [*_typed_mentions(message), *(str(m.id) for m in (getattr(message, "mentions", None) or []))]
     return [uid for uid in dict.fromkeys(ids) if uid != bot_id]
 
@@ -393,7 +398,7 @@ def _typed_mentions(message: discord.Message) -> list[str]:
     撈回來的十句舊話全是被回的那個人的。"""
     from llm.persona.persona_card_builder import extract_mentioned_user_ids
 
-    bot_id = str(message.guild.me.id) if message.guild and message.guild.me else None
+    bot_id = str(me) if (me := _self_id(message.guild)) is not None else None
     return [uid for uid in extract_mentioned_user_ids(message.content or "") if uid != bot_id]
 
 
@@ -936,7 +941,7 @@ def _picture_origin(
     else:
         where = "更早的一則（不在上面的聊天紀錄裡）"
 
-    me = getattr(getattr(trigger.guild, "me", None), "id", None)
+    me = _self_id(trigger.guild)
     name = name_with_anchor(source.author) + ("(你自己)" if me is not None and source.author.id == me else "")
     posted = f"{name} {source.created_at.astimezone(APP_TZ).strftime('%H:%M')}"
     frames = len(pic.frames)
@@ -1840,7 +1845,7 @@ def _chat_search_here(message: discord.Message) -> ChatSearchTools:
     return ChatSearchTools(
         member_names=member_names_from_guild(message.guild),
         channel_names={channel.id: getattr(channel, "name", None) or "這個頻道"},
-        self_id=getattr(getattr(message.guild, "me", None), "id", None),
+        self_id=_self_id(message.guild),
         fixed_channel_id=channel.id, instructions="",
         settings=AskAIChatSearchSettings(phrase_min_chars=ambient_search.chat_phrase_min_chars()),
         pending_deleted=pending_deleted_ids,
@@ -1928,7 +1933,7 @@ async def _gather_inputs(
             reply_link_note, reply_previews = await _link_preview_context(bot, replied_msg)
             replied_preview = _PicSource(replied_msg, _REPLIED, _PREVIEW, remote=reply_previews)
             replied_to_from = name_with_anchor(replied_msg.author)
-            if message.guild.me is not None and replied_msg.author.id == message.guild.me.id:
+            if replied_msg.author.id == _self_id(message.guild):
                 replied_to_from += "(你自己)"   # 跟聊天紀錄裡她自己那幾行同一個標記，不然要自己對尾碼才知道是在回她
             replied_to_text = rtext + reply_link_note
             misread = await _misread_note(message, replied_msg, thread_map) if directed else ""
@@ -2056,8 +2061,7 @@ def _frame_latest(
     if stripped or posted_picture:
         # 觸發訊息本體不截斷（time_only 不帶日期，與近期視窗一致）；compact=False 保留原貌。
         # 只有圖的那一行跟聊天紀錄其他行同一個標記 `(圖)`：圖片清單與插話規則都是照這個標記講的
-        guild = getattr(message, "guild", None)
-        self_id = guild.me.id if guild is not None and getattr(guild, "me", None) is not None else None
+        self_id = _self_id(getattr(message, "guild", None))
         chat_context = (chat_context or []) + [
             # 預覽由 link_note 給（原訊息的預覽被壓掉時，那份是從轉貼拿的），這裡不再自己讀。
             # 回覆標記跟聊天紀錄其他行一樣：沒有它，她看不出最新這則在回誰、句子裡的「你」指誰
@@ -2261,8 +2265,8 @@ async def _misread_note(message: discord.Message, replied_msg, thread_map: dict)
     她掛錯人時（內容在對甲講、句尾也叫甲，卻用回覆掛在乙那則上），乙回「我哪有」，她會照掛著的那則推斷自己剛才在虧乙，
     順著乙的否認繼續虧他。提示詞要她看叫的名字，實測一半的時候照樣看掛在哪；名字比對交給程式，她只要照著講清楚。
     叫的人用 Discord 名字加上自介、印象的暱稱比（群友多半用暱稱叫人）。"""
-    me = message.guild.me if message.guild else None
-    if me is None or replied_msg.author.id != me.id or is_link_repost(replied_msg):
+    me = _self_id(message.guild)
+    if me is None or replied_msg.author.id != me or is_link_repost(replied_msg):
         return ""
     anchored = getattr(getattr(getattr(replied_msg, "reference", None), "resolved", None), "author", None)
     if anchored is None or anchored.id != message.author.id:
