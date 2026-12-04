@@ -12,7 +12,7 @@
     → 發問者自己貼的 → 其他人的（每一組新的在前）；有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
     「[時間] 名字#尾碼」講，沒附的那幾行也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
     一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄；
-    聊天紀錄裡的連結預覽圖（bot 的自動轉貼也在聊天紀錄裡）排在貼的圖後面；bot 不算參與者
+    聊天紀錄裡的連結預覽圖（bot 的自動轉貼也在聊天紀錄裡）排在貼的圖後面；bot 不算參與者；抓不到幾張就不再抓
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
     兩種模式都檢查查詢字裡的群友名字，名字來自全伺服器加上發問者與問題裡點名的人的暱稱：設定 record 照查、
     記進回應紀錄；block 不查
@@ -1469,6 +1469,16 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f"上面那張是什麼\n\n（聊天紀錄裡標 (圖) 的行（{_label(posted)}）這次都沒附，那些圖你沒看到，"
                          "不要講圖裡的東西）", h.prompt["prompt"])
         self.assertIsNone(h.debug_kwargs["image_meta"])
+
+    async def test_chat_pictures_stop_being_fetched_after_a_few_misses(self):
+        """聊天紀錄的圖抓不到幾張就不再抓（圖床卡住時一張要等好幾十秒）；沒抓的照樣算這次沒附。"""
+        h = self._harness()
+        posted = [_chat_msg(i, 3333, "丙", i, f"gone{i}") for i in range(1, 5)]
+        h.discord_context = _context_of(*posted)
+        await h.run(question="上面那些是什麼")
+        self.assertEqual(lc.ASKAI_SETTINGS.image_max_misses, len(self.fetched))
+        self.assertEqual(["pic://gone4", "pic://gone3"], self.fetched, "新的先抓")
+        self.assertIn(f"（聊天紀錄裡標 (圖) 的行（{'、'.join(_label(m) for m in posted)}）這次都沒附", h.prompt["prompt"])
 
     async def test_pictures_in_the_chat_do_not_shrink_the_chat(self):
         """只有附圖選項才縮聊天紀錄：聊天紀錄裡的圖照收，聊天紀錄照原本的則數送。"""

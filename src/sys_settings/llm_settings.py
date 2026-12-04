@@ -559,6 +559,8 @@ class AskAICommandSettings(BaseSettings):
     image_max_count: int = 9
     #: 聊天紀錄裡一則訊息最多看幾個連結預覽的圖（排在貼的圖後面，跟它們共用同一份額度）
     link_preview_max_previews: int = 2
+    #: 抓不到幾張圖就不再抓：聊天紀錄的候選多，一張抓不到最久要等兩個網址各自逾時，圖床卡住時會拖住整題
+    image_max_misses: int = 2
 
     discord_context_begin: str = "<context:discord_chat_begin>"
     discord_context_end: str = "</context:discord_chat_end>"

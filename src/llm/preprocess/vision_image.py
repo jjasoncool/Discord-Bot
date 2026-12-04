@@ -27,7 +27,8 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
 - 解碼、拆幀是 CPU 工作：`fetch_for_vision`、`download_images` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
 - 一張抓不到只是少一張，不往外丟例外；`fetch_for_vision` 記一行 INFO 說兩邊各是什麼原因。
-- 收圖的額度：張數、其中動圖幾張、總幀數；照呼叫端排好的順序收、收滿就停，收得下才抓，抓不到記在那個出處（不算額度）。
+- 收圖的額度：張數、其中動圖幾張、總幀數；照呼叫端排好的順序收、收滿就停，收得下才抓，抓不到記在那個出處（不算額度；
+  呼叫端可以給抓不到幾張就停手）。
   從哪幾則收、照什麼順序、各種的名稱（role）、額度數字、清單上每張怎麼寫都是呼叫端的事。
 - 抓圖一律經 `utils.safe_fetch.fetch`（呼叫端給 `public_only_session()` 開的連線）：網址是群友、外人寫的，aiohttp
   預設會自己跟著轉址，轉到哪都不再檢查，一轉址就能把 bot 帶到任何地方（包括內部網路）。
@@ -478,23 +479,28 @@ class PictureSource:
 
 
 class PictureBudget:
-    """這一輪還收得下多少圖：張數、其中動圖幾張、總幀數各有上限。動圖拆成幾幀仍算一張。"""
+    """這一輪還收得下多少圖：張數、其中動圖幾張、總幀數各有上限。動圖拆成幾幀仍算一張。
 
-    def __init__(self, pictures: int, animated: int, frames: int) -> None:
+    `misses` 是抓不到幾張就不再抓（None＝不限）：一張抓不到最久要等兩個網址各自逾時，候選多的呼叫端（/askai 的聊天
+    紀錄）沒有它，圖床卡住時整題會被拖好幾分鐘。
+    """
+
+    def __init__(self, pictures: int, animated: int, frames: int, misses: Optional[int] = None) -> None:
         self.pictures = pictures
         self.animated = animated
         self.frames = frames
+        self.misses = misses
 
     @property
     def full(self) -> bool:
         return self.pictures <= 0 or self.frames <= 0
 
     def frames_for(self, image: RemoteImage) -> int:
-        """這張可以拆幾幀；0＝不收（滿了，或它是動圖而動圖的名額用完了）。
+        """這張可以拆幾幀；0＝不抓（滿了、抓不到的已經夠多了，或它是動圖而動圖的名額用完了）。
 
         動圖還有名額時每張都照動圖抓：沒標成會動的圖也可能會動，抓回來拆得出幾幀才知道。
         """
-        if self.full:
+        if self.full or (self.misses is not None and self.misses <= 0):
             return 0
         if self.animated > 0:
             return min(DEFAULT_MAX_FRAMES, self.frames)
@@ -506,14 +512,18 @@ class PictureBudget:
         if len(frames) > 1:
             self.animated -= 1
 
+    def missed(self) -> None:
+        if self.misses is not None:
+            self.misses -= 1
+
 
 async def collect_pictures(budget: PictureBudget, sources: Iterable[PictureSource], *,
                            fetch: Optional[Callable] = None) -> list[Picture]:
     """照順序把各出處的圖收進額度 → 收到的圖（順序就是送給模型的順序）。
 
     收得下才抓（`fetch`，預設 `fetch_for_vision`：先抓 Discord 代理的縮小版、不行才抓原檔；動圖拆成幾張關鍵幀，後端
-    直接吃 gif 只讀得到第一幀）。抓不到的記在那個出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了之後的不抓，
-    也不算沒抓到。連線要抓時才開、收完就關。
+    直接吃 gif 只讀得到第一幀）。抓不到的記在那個出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了、抓不到的
+    到了 `budget.misses` 之後的不抓，也不算沒抓到。連線要抓時才開、收完就關。
     """
     fetch = fetch or fetch_for_vision   # 呼叫時才解析：測試換掉這個模組的 fetch_for_vision 就換得到
     pictures: list[Picture] = []
@@ -530,6 +540,7 @@ async def collect_pictures(budget: PictureBudget, sources: Iterable[PictureSourc
                 if not got.frames:
                     source.missed += 1
                     source.too_big = source.too_big or got.too_big
+                    budget.missed()
                     continue
                 budget.take(got.frames)
                 pictures.append(Picture(got.frames, source.message, source.role, source.kind, source.clue))

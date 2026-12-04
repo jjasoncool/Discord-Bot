@@ -792,7 +792,7 @@ ASKAI_PICTURE_RULE = "講圖裡的東西之前，先對一下那張是哪一行�
 
 def _askai_budget() -> PictureBudget:
     return PictureBudget(pictures=ASKAI_SETTINGS.image_max_pictures, animated=ASKAI_SETTINGS.image_max_animated,
-                         frames=ASKAI_SETTINGS.image_max_count)
+                         frames=ASKAI_SETTINGS.image_max_count, misses=ASKAI_SETTINGS.image_max_misses)
 
 
 def _context_messages(discord_context: list[dict]) -> list:

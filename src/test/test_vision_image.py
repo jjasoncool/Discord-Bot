@@ -11,7 +11,8 @@
 要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，只挑桌機的識別字串、產生器只建一次，沒裝 fake_useragent 也給得出識別字串。
 下載來的檔案縮圖時只用限定的格式開。
 一輪收哪些圖（插話、/askai、乾爹串共用）：張數、動圖、總幀數三個上限，動圖還有名額時每張照動圖抓、名額用完標了會動的
-不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度；已經在手上的一張算一張；沒有要抓的不開連線、
+不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手；已經在手上的
+一張算一張；沒有要抓的不開連線、
 開了一定關；抓圖函式在叫的時候才找（測試換得到）。圖片清單照送出去的幀編號；那則貼的比附上的多要講；哪幾則有圖卻沒附
 只認附件。
 
@@ -798,6 +799,23 @@ class CollectPicturesTests(unittest.TestCase):
         self.assertEqual(["A1", "A2", "A3", "A4", "X", "Y"], vision_image.picture_frames(got))
         self.assertEqual([("a", 4)], self.fetched, "滿了之後的不抓")
         self.assertEqual(0, sources[2].missed, "沒抓的不算沒抓到")
+
+    def test_fetching_stops_after_the_allowed_misses(self):
+        """抓不到的到了 `misses` 就不再抓（一張抓不到最久要等兩個網址的逾時）；之後的不算沒抓到，已經在手上的照收。"""
+        self.frames = {"ok": ["OK"], "late": ["L"]}
+        first = vision_image.PictureSource("甲", "own", vision_image.ATTACHED,
+                                           remote=[RemoteImage(None, "gone1"), RemoteImage(None, "ok"),
+                                                   RemoteImage(None, "gone2")])
+        later = vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "late")])
+        ready = vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"])
+        got = self.collect(vision_image.PictureBudget(3, 1, 9, misses=2), [first, later, ready], fetch=self._fetch)
+        self.assertEqual(["gone1", "ok", "gone2"], [url for url, _frames in self.fetched])
+        self.assertEqual([["OK"], ["X"]], [p.frames for p in got])
+        self.assertEqual((2, 0), (first.missed, later.missed))
+        unlimited = vision_image.PictureBudget(3, 0, 9)
+        for _ in range(5):
+            unlimited.missed()
+        self.assertEqual(1, unlimited.frames_for(RemoteImage(None, "u.png")), "沒給上限就照舊一直抓")
 
     def test_no_connection_is_opened_when_there_is_nothing_to_fetch(self):
         got = self.collect(vision_image.PictureBudget(3, 1, 9),
