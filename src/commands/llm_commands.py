@@ -41,6 +41,7 @@ from llm.ambient import ambient_knowledge
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, query_names_member
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
+from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_description
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
 from llm.preprocess.chat_line import (
@@ -420,7 +421,7 @@ class _AskaiInputs:
     trace_id: str
     question: str                 # 使用者打的原句：回覆、記錄用
     resolved_question: str        # <@id> 換成「名字#尾碼」：檢索、工具輪用
-    llm_question: str             # 再加上 X 貼文、別的伺服器表情的說明（聊天紀錄的圖一張都沒附時再加一句）：給模型的問題
+    llm_question: str             # 表情換成描述，再加上 X 貼文、別的伺服器表情的說明（聊天紀錄的圖一張都沒附時再加一句）：給模型的問題
     system_prompt: str
     chat_context: list[str] | None
     bot_history: list[str] | None
@@ -1341,7 +1342,10 @@ class LLMCommands(commands.Cog):
         ])
         image_note, unseen = _askai_picture_note(pictures, context_messages)
         extra_notes = tweet_notes + emoji_notes + ([unseen] if unseen else [])
-        llm_question = resolved_question + ("\n\n" + "\n".join(extra_notes) if extra_notes else "")
+        # 本伺服器的表情換成描述，模型才看得懂（只換給模型的這份：檢索、網搜照原問題。換法會把換行壓成空白，
+        # 斜線指令的問題本來就只有一行）
+        llm_question = (replace_custom_emoji_with_description(resolved_question)
+                        + ("\n\n" + "\n".join(extra_notes) if extra_notes else ""))
         image_payload = picture_frames(pictures) or None
 
         # 這個頻道最近被刪的訊息：問到才帶（看問題裡的字眼），講不講由模型看前後文判斷；送 Claude 的不帶

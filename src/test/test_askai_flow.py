@@ -4,7 +4,8 @@
   - 給模型的東西：問題裡的 <@id> 換成「名字#尾碼」；聊天紀錄逐行、bot 自己的回覆另一段；人物卡分三路——
     發問者的進 asker_profile、被 @ 的進 target_profiles、其餘進 persona_context；名字對照接在 persona_context 尾端；
     被 @ 但沒有卡的人給一句「沒有紀錄」提示；今天的日期與現在幾點放 user 段，asker_profile 不放會變的時間；
-    問題裡的 X 貼文、別的伺服器的表情：說明接在給模型的問題後面、圖一起送，檢索與網搜照舊用原問題
+    問題裡的 X 貼文、別的伺服器的表情：說明接在給模型的問題後面、圖一起送，檢索與網搜照舊用原問題；
+    本伺服器的表情在給模型的問題裡換成描述
   - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；圖不合格就什麼都不送、不叫模型；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
   - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
@@ -67,7 +68,7 @@ if SRC_DIR not in sys.path:
 
 from commands import askai_documents  # noqa: E402
 from commands import llm_commands as lc  # noqa: E402
-from llm.preprocess import vision_image  # noqa: E402
+from llm.preprocess import emoji_dictionary, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from llm.preprocess.chat_line import line_label  # noqa: E402
 from llm.client.tool_calls import combine_runners  # noqa: E402
@@ -474,6 +475,14 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
                          h.prompt["prompt"])
         self.assertEqual(["TW", "EM"], h.prompt["images"])
         self.assertEqual("@乙#2222 這是什麼 https://x.com/a/status/1", h.discord_kwargs["question"])
+
+    async def test_this_servers_emoji_reach_the_model_as_their_descriptions(self):
+        """問題裡本伺服器的表情換成字典的描述（模型看不懂 <:名稱:id>）；檢索與網搜照舊用原問題。"""
+        known = {"frog_angry": emoji_dictionary.EmojiEntry("frog_angry", "生氣", "negative")}
+        with mock.patch.object(emoji_dictionary, "entries", return_value=known):
+            h = await self._harness().run(question="<:frog_angry:1> 今汐怎麼配隊")
+        self.assertEqual(":生氣: 今汐怎麼配隊", h.prompt["prompt"])
+        self.assertEqual("<:frog_angry:1> 今汐怎麼配隊", h.discord_kwargs["question"])
 
     async def test_bad_image_stops_before_the_model(self):
         h = self._harness()
