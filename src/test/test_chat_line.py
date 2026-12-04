@@ -3,7 +3,7 @@
 覆蓋 askai / ambient / 日記三條路徑共用的組行邏輯：名字錨點、時間戳（完整 vs time_only）、
 單行空白壓縮、max_len 截斷、自訂 emoji 不殘留 raw 代碼。
 發話者標籤：bot 自己的加「(你自己)」；誰幾點貼的；圖的 log 寫每張的出處（不是哪一則訊息的寫 -）；
-「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給。
+「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給；行首「[時間] 名字#尾碼」單獨拿得到、跟組好的行一字不差。
 
 執行：
     cd src && python -m pytest test/test_chat_line.py -v
@@ -26,6 +26,7 @@ if SRC_DIR not in sys.path:
 from llm.preprocess.chat_line import (
     fetch_recent_lines,
     format_chat_line,
+    line_label,
     name_with_anchor,
     picture_log,
     posted_by,
@@ -95,6 +96,17 @@ class SpeakerAndPictureNoteTests(unittest.TestCase):
         pics = [SimpleNamespace(role="trigger", kind="attached", source=msg, frames=["a", "b"]),
                 SimpleNamespace(role="question", kind="embedded", source=None, frames=["c"])]
         self.assertEqual("trigger/attached 甲#1111 23:30×2；question/embedded -×1", picture_log(pics, TZ8))
+
+    def test_the_line_label_is_the_head_of_the_line(self):
+        bot_id = 555512345678
+        for author_id in (11111111, bot_id):
+            msg = _msg("看", author_name="甲", author_id=author_id)
+            msg.attachments, msg.mentions, msg.embeds, msg.reference, msg.guild = [], [], [], None, None
+            for time_only in (False, True):
+                with self.subTest(author_id=author_id, time_only=time_only):
+                    label = line_label(msg, TZ8, time_only=time_only, self_id=bot_id)
+                    self.assertEqual(f"{label}: 看", format_chat_line(msg, TZ8, time_only=time_only, self_id=bot_id))
+        self.assertEqual("[2026-06-25 23:30] 甲#5678(你自己)", line_label(msg, TZ8, self_id=bot_id))
 
     def test_unseen_notes_need_lines_to_name(self):
         self.assertEqual(("", ""), (unseen_line([]), unseen_note([])))

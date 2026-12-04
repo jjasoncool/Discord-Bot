@@ -11,7 +11,8 @@
 - `semantic_message_text(msg)`：發話者自己的內容（文字、表情、@、貼圖），不含預覽與標記。
 - `name_with_anchor(author)`、`resolve_user_mentions(text, msg)`（手上只有字串時用 `mentions_to_names(text, guild)`）、
   `image_marker(msg)`。
-- `speaker_label(author, self_id=)`：發話者「名字#尾碼」，bot 自己加「(你自己)」；`posted_by(msg, tz, self_id=)`：誰幾點貼的。
+- `speaker_label(author, self_id=)`：發話者「名字#尾碼」，bot 自己加「(你自己)」；`posted_by(msg, tz, self_id=)`：誰幾點貼的；
+  `line_label(msg, tz, time_only=, self_id=)`：那一行的行首「[時間] 名字#尾碼」（沒有編號的聊天紀錄用它指出是哪一行）。
 - 圖的說明（收圖本身在 `vision_image`）：`picture_log(pictures, tz)` 是 log 用的每張出處；`unseen_line(labels)`、
   `unseen_note(labels)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明（有附其他圖時、一張都沒附時）。
 - `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
@@ -67,6 +68,12 @@ def speaker_label(author, self_id: int | None = None) -> str:
 def posted_by(msg, tz: tzinfo, self_id: int | None = None) -> str:
     """「名字#尾碼 HH:MM」：圖片清單、log 講一張圖是誰幾點貼的。"""
     return f"{speaker_label(msg.author, self_id)} {msg.created_at.astimezone(tz).strftime('%H:%M')}"
+
+
+def line_label(msg, tz: tzinfo, *, time_only: bool = False, self_id: int | None = None) -> str:
+    """聊天行的行首「[時間] 名字#尾碼」（`format_chat_line` 同一個寫法）：沒有編號的聊天紀錄（/askai）照它指出是哪一行。"""
+    ts = msg.created_at.astimezone(tz).strftime("%H:%M" if time_only else "%Y-%m-%d %H:%M")
+    return f"[{ts}] {speaker_label(msg.author, self_id)}"
 
 
 def bot_anchor(guild, client) -> Optional[str]:
@@ -284,7 +291,6 @@ def format_chat_line(
       標記都接在截斷之後：內容再長也不能把它們截掉。
     - note：再接在最後的說明（插話給改過的訊息附「（改過，原本打：…）」）。
     """
-    name = speaker_label(msg.author, self_id)
     text = semantic_message_text(msg)
     if compact:
         text = " ".join(text.split())
@@ -303,9 +309,7 @@ def format_chat_line(
         text = f"{text}{note}" if text else note
     if not text and empty_placeholder is not None:
         text = empty_placeholder
-    fmt = "%H:%M" if time_only else "%Y-%m-%d %H:%M"
-    ts = msg.created_at.astimezone(tz).strftime(fmt)
-    return f"{prefix}[{ts}] {name}: {text}{suffix}"
+    return f"{prefix}{line_label(msg, tz, time_only=time_only, self_id=self_id)}: {text}{suffix}"
 
 
 # 已警告過的撞號組合（避免同一組每次組 prompt 都洗一次 log）
