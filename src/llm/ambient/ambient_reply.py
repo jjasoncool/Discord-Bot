@@ -95,6 +95,7 @@ from llm.preprocess.chat_line import (
     preview_images,
     reply_suffix,
     repost_note,
+    said_clue,
     semantic_message_text,
     speaker_label,
     unseen_line,
@@ -124,9 +125,11 @@ from llm.preprocess.vision_image import (
     attached_images,
     collect_pictures,
     missed_note,
+    moving_note,
     partly_attached,
     picture_frames,
     picture_list,
+    preview_note,
     unseen_pictures,
     vision_attachments,
 )
@@ -836,9 +839,9 @@ def _picture_origin(
     posted = posted_by(source, APP_TZ, _self_id(trigger.guild))
     frames = len(pic.frames)
     if pic.kind == ATTACHED:
-        what = f"{posted} 貼的" + (f"動圖，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "")
+        what = f"{posted} 貼的{moving_note(frames)}"
     elif pic.kind == PREVIEW:
-        what = f"{posted} 那則的連結預覽" + (f"，會動，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "縮圖")
+        what = f"{posted} 那則的連結預覽{preview_note(frames)}"
     else:
         what = f"{posted} 那則裡 X 貼文或表情貼圖的圖"
 
@@ -854,9 +857,9 @@ def _picture_origin(
     if pic.role == _OWN:
         clues.append("貼的人接著講的那幾則就在它後面")
     if not number and not in_latest:
-        gist = " ".join(semantic_message_text(source).split())[:60]
-        if gist:
-            clues.append(f"那則寫「{gist}」")
+        said = said_clue(semantic_message_text(source))
+        if said:
+            clues.append(said)
     partly = partly_attached(pics, position)
     if partly:
         clues.append(partly)

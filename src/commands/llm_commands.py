@@ -59,9 +59,11 @@ from llm.preprocess.vision_image import (
     attached_images,
     collect_pictures,
     is_vision_image,
+    moving_note,
     partly_attached,
     picture_frames,
     picture_list,
+    preview_note,
     remote_image,
     unseen_pictures,
     vision_attachments,
@@ -830,15 +832,13 @@ def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None
         return None, unseen_note(unseen)
 
     def origin(position: int, picture: Picture) -> str:
-        frames = len(picture.frames)
-        moving = f"動圖，同一張圖照時間順序的 {frames} 幀" if frames > 1 else ""
+        moving = moving_note(len(picture.frames))
         if picture.role == _FROM_OPTION:
             return f"發問者這次附上的{moving or '圖'}"
         if picture.role == _FROM_QUESTION:
             return "問題裡 X 貼文或表情貼圖的圖"
         if picture.kind == PREVIEW:
-            return (f"聊天紀錄 {label(picture.source)} 那行的連結預覽"
-                    + (f"，會動，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "縮圖"))
+            return f"聊天紀錄 {label(picture.source)} 那行的連結預覽{preview_note(len(picture.frames))}"
         partly = partly_attached(pictures, position)
         return f"聊天紀錄 {label(picture.source)} 那行貼的{moving}" + (f"（{partly}）" if partly else "")
 

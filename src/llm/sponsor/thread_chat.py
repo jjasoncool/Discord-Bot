@@ -96,10 +96,10 @@ from llm.ambient.ambient_knowledge import knowledge_lines
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import (bot_anchor, image_marker, mentions_to_names, name_with_anchor, picture_log,
-                                     posted_by)
+                                     posted_by, said_clue)
 from llm.preprocess.vision_image import (ATTACHED, Picture, PictureBudget, PictureSource, attached_images,
-                                         collect_pictures, missed_note, partly_attached, picture_frames, picture_list,
-                                         unseen_pictures, vision_attachments)
+                                         collect_pictures, missed_note, moving_note, partly_attached, picture_frames,
+                                         picture_list, unseen_pictures, vision_attachments)
 from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
 from llm.retrievers.web import fallback_sources, source_note
@@ -283,11 +283,8 @@ def _picture_note(pictures: list[Picture], pending, missed: dict) -> Optional[st
         return None
 
     def origin(position: int, picture: Picture) -> str:
-        frames = len(picture.frames)
-        what = f"{posted_by(picture.source, APP_TZ)} 貼的" + (
-            f"動圖，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "")
-        words = " ".join(_owner_words(picture.source).split())[:60]
-        clues = [clue for clue in (f"那則寫「{words}」" if words else "", partly_attached(pictures, position)) if clue]
+        what = f"{posted_by(picture.source, APP_TZ)} 貼的{moving_note(len(picture.frames))}"
+        clues = [clue for clue in (said_clue(_owner_words(picture.source)), partly_attached(pictures, position)) if clue]
         return what + (f"（{'；'.join(clues)}）" if clues else "")
 
     lines = picture_list(pictures, origin)

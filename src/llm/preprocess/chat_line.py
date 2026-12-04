@@ -14,8 +14,9 @@
   `image_marker(msg)`。
 - `speaker_label(author, self_id=)`：發話者「名字#尾碼」，bot 自己加「(你自己)」；`posted_by(msg, tz, self_id=)`：誰幾點貼的；
   `line_label(msg, tz, time_only=, self_id=)`：那一行的行首「[時間] 名字#尾碼」（沒有編號的聊天紀錄用它指出是哪一行）。
-- 圖的說明（收圖本身在 `vision_image`）：`picture_log(pictures, tz)` 是 log 用的每張出處；`unseen_line(labels)`、
-  `unseen_note(labels)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明（有附其他圖時、一張都沒附時）。
+- 圖的說明（收圖本身在 `vision_image`）：`picture_log(pictures, tz)` 是 log 用的每張出處；`said_clue(text)` 是清單上
+  「那則寫「…」」；`unseen_line(labels)`、`unseen_note(labels)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明
+  （有附其他圖時、一張都沒附時）。
 - `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
   聊天紀錄後面再編幾則。
 - `is_link_repost(msg)`、`repost_note(target)`：bot 的自動轉貼與它的標記。
@@ -163,6 +164,12 @@ def picture_log(pictures, tz: tzinfo) -> str:
         f"{pic.role}/{pic.kind} {posted_by(pic.source, tz) if pic.source is not None else '-'}×{len(pic.frames)}"
         for pic in pictures
     )
+
+
+def said_clue(text: str) -> str:
+    """圖片清單上靠那則的字認出是哪一則：「那則寫「…」」（前 60 字、空白壓成一個）；沒有字回空字串。"""
+    words = " ".join((text or "").split())[:60]
+    return f"那則寫「{words}」" if words else ""
 
 
 def unseen_line(labels: list[str]) -> str:

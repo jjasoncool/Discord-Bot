@@ -19,8 +19,9 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 一輪收哪些圖（插話、/askai、乾爹串共用）：`vision_attachments(msg)`／`attached_images(msg)`：一則訊息貼的圖；
   `PictureSource`（一則訊息帶來的一種圖：`ATTACHED`、`PREVIEW`、`EMBEDDED`）照順序交給
   `collect_pictures(PictureBudget(張數, 動圖, 總幀數), sources)` → `Picture` 清單，`picture_frames` 攤成送給模型的圖。
-- 跟模型講圖的事：`picture_list(pictures, origin)`（「這次附了 N 張圖」與每張的「第 a～b 張」）、`partly_attached`
-  （那則貼了幾張、這次附了幾張）、`unseen_pictures(labelled, pictures)`（哪幾則有圖卻沒附）、`missed_note(n)`（沒抓到）。
+- 跟模型講圖的事：`picture_list(pictures, origin)`（「這次附了 N 張圖」與每張的「第 a～b 張」）、`moving_note`／
+  `preview_note`（動圖、連結預覽那張多講的字）、`partly_attached`（那則貼了幾張、這次附了幾張）、
+  `unseen_pictures(labelled, pictures)`（哪幾則有圖卻沒附）、`missed_note(n)`（沒抓到）。
 
 規則：
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
@@ -570,6 +571,16 @@ def picture_list(pictures: list[Picture], origin: Callable[[int, Picture], str])
         lines.append(f"・{which}：{origin(position, picture)}")
         first = last + 1
     return lines
+
+
+def moving_note(frames: int) -> str:
+    """清單上動圖那張多講的「動圖，同一張圖照時間順序的 N 幀」（不講的話模型以為是 N 張不同的圖）；不是動圖回空字串。"""
+    return f"動圖，同一張圖照時間順序的 {frames} 幀" if frames > 1 else ""
+
+
+def preview_note(frames: int) -> str:
+    """清單上接在「…的連結預覽」後面的字：會動的講幾幀，不會動的是「縮圖」。"""
+    return f"，會動，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "縮圖"
 
 
 def partly_attached(pictures: list[Picture], position: int) -> str:
