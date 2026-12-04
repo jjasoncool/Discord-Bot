@@ -18,7 +18,7 @@ gate:
 
 ## lint（主機）：只開「一定是錯」的規則，設定在 pyproject.toml
 lint:
-	python3 -m ruff check src
+	python3 -m ruff check src scripts
 
 ## 型別檢查（主機；pyright 第一次執行會下載 node 執行檔）
 typecheck:

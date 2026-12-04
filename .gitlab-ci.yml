@@ -16,7 +16,7 @@ lint:
   stage: lint
   script:
     - pip install -r requirements-dev.txt
-    - python -m ruff check src
+    - python -m ruff check src scripts
 
 unit-tests:
   stage: test

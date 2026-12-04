@@ -21,8 +21,8 @@ ignore = ["E501"]
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
-include = ["src"]
-exclude = ["src/scraper", "src/telegram_scraper", "**/__pycache__", "src/test"]
+include = ["src", "scripts"]
+exclude = ["src/scraper", "src/telegram_scraper", "**/__pycache__", "src/test", "scripts/test"]
 # 套件只裝在容器裡：主機跑 pyright 時找不到 discord、pydantic 這些，先不當錯誤報
 reportMissingImports = false
 reportMissingModuleSource = false
