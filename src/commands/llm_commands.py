@@ -45,12 +45,13 @@ from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_descriptio
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
 from llm.preprocess.chat_line import (
-    bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, unseen_line, unseen_note,
+    bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, preview_images, unseen_line, unseen_note,
 )
 from llm.preprocess.vision_image import (
     ATTACHED,
     EMBEDDED,
     MAX_FETCH_BYTES,
+    PREVIEW,
     VISION_IMAGE_EXTS,
     Picture,
     PictureBudget,
@@ -798,7 +799,9 @@ def _context_messages(discord_context: list[dict]) -> list:
 
 
 def _context_picture_sources(messages: list, *, asker_id, mentioned_ids) -> list[PictureSource]:
-    """聊天紀錄裡貼了圖的那幾則，照收圖的順序：問題 @ 到的人貼的 → 發問者自己貼的 → 其他人的，每一組新的在前。
+    """聊天紀錄裡貼了圖的那幾則，照收圖的順序：問題 @ 到的人貼的 → 發問者自己貼的 → 其他人的，每一組新的在前；
+    連結預覽上的圖排在最後（新的在前，一則最多 `link_preview_max_previews` 個預覽；bot 的只收自動轉貼、有暴雷的不收；
+    X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一看得到貼文圖的地方）。
     問的多半是點名的人或自己剛貼的那張；別人的圖收進來，回答就可能混進那張圖的內容。"""
     mentioned = {str(uid) for uid in mentioned_ids or ()}
 
@@ -807,16 +810,22 @@ def _context_picture_sources(messages: list, *, asker_id, mentioned_ids) -> list
         return _FROM_MENTIONED if author in mentioned else _FROM_ASKER if author == str(asker_id) else _FROM_RECENT
 
     newest_first = [m for m in reversed(messages) if vision_attachments(m)]
-    return [PictureSource(m, role(m), ATTACHED, remote=attached_images(m))
-            for m in sorted(newest_first, key=lambda m: _CONTEXT_ORDER[role(m)])]
+    previews = [PictureSource(m, _FROM_RECENT, PREVIEW, remote=images) for m in reversed(messages)
+                if (images := preview_images(m, limit=ASKAI_SETTINGS.link_preview_max_previews, skip_tweets=False))]
+    return [*(PictureSource(m, role(m), ATTACHED, remote=attached_images(m))
+              for m in sorted(newest_first, key=lambda m: _CONTEXT_ORDER[role(m)])), *previews]
 
 
-def _askai_picture_note(pictures: list[Picture], messages: list) -> tuple[str | None, str]:
+def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None) -> tuple[str | None, str]:
     """（圖片清單, 一張都沒附時接在問題後面的一句）；沒有要講的是 (None, "")。
 
-    圖另外送，文字裡看不出哪張對哪一行。聊天紀錄沒有編號，照那一行的行首「[時間] 名字#尾碼」指出是哪一行；
-    標 (圖) 卻沒附的那幾行也講，模型才不會照著別人的話講它沒看到的圖。"""
-    unseen = unseen_pictures(((line_label(m, APP_TZ), m) for m in messages), pictures)
+    圖另外送，文字裡看不出哪張對哪一行。聊天紀錄沒有編號，照那一行的行首「[時間] 名字#尾碼」指出是哪一行（`self_id`
+    是 bot 自己，跟那幾行一樣標「(你自己)」）；標 (圖) 卻沒附的那幾行也講，模型才不會照著別人的話講它沒看到的圖。"""
+
+    def label(message) -> str:
+        return line_label(message, APP_TZ, self_id=self_id)
+
+    unseen = unseen_pictures(((label(m), m) for m in messages), pictures)
     if not pictures:
         return None, unseen_note(unseen)
 
@@ -827,8 +836,11 @@ def _askai_picture_note(pictures: list[Picture], messages: list) -> tuple[str | 
             return f"發問者這次附上的{moving or '圖'}"
         if picture.role == _FROM_QUESTION:
             return "問題裡 X 貼文或表情貼圖的圖"
+        if picture.kind == PREVIEW:
+            return (f"聊天紀錄 {label(picture.source)} 那行的連結預覽"
+                    + (f"，會動，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "縮圖"))
         partly = partly_attached(pictures, position)
-        return f"聊天紀錄 {line_label(picture.source, APP_TZ)} 那行貼的{moving}" + (f"（{partly}）" if partly else "")
+        return f"聊天紀錄 {label(picture.source)} 那行貼的{moving}" + (f"（{partly}）" if partly else "")
 
     lines = picture_list(pictures, origin)
     unseen_text = unseen_line(unseen)
@@ -838,12 +850,12 @@ def _askai_picture_note(pictures: list[Picture], messages: list) -> tuple[str | 
     return "\n".join(lines), ""
 
 
-def _participant_ids(discord_context: list[dict]) -> list[int]:
-    """聊天紀錄裡的發言者 id，去重、照出現順序。"""
+def _participant_ids(discord_context: list[dict], *, skip=None) -> list[int]:
+    """聊天紀錄裡的發言者 id，去重、照出現順序；`skip` 是 bot 自己（它的自動轉貼也在聊天紀錄裡，它不是參與者）。"""
     ids: list[int] = []
     for item in discord_context:
         author_id_raw = str(item.get("author_id", "")).strip()
-        if author_id_raw.isdigit():
+        if author_id_raw.isdigit() and author_id_raw != str(skip):
             ids.append(int(author_id_raw))
     return list(dict.fromkeys(ids))
 
@@ -1267,7 +1279,8 @@ class LLMCommands(commands.Cog):
             rerank_gpu_wait_seconds=ASKAI_SETTINGS.rerank_gpu_wait_seconds,
             rerank_lease_seconds=ASKAI_SETTINGS.rerank_lease_seconds,
         )
-        participant_user_ids = _participant_ids(discord_context)
+        bot_id = getattr(getattr(interaction.client, "user", None), "id", None)
+        participant_user_ids = _participant_ids(discord_context, skip=bot_id)
 
         # retrieve_rag_context 內部呼叫 LlamaIndex 同步 API（embedding + pgvector），
         # 在 executor 中執行以避免阻塞 event loop（影響語音 heartbeat 等）。
@@ -1311,7 +1324,7 @@ class LLMCommands(commands.Cog):
             guild.id if guild else 0,
             [
                 asker_uid_str,
-                *(item.get("author_id") for item in discord_context or []),
+                *(item.get("author_id") for item in discord_context or [] if item.get("author_id") != str(bot_id)),
                 *(mentioned_user_ids or []),
                 *(item.get("person_id") for item in rag_context or []),
             ],
@@ -1343,7 +1356,7 @@ class LLMCommands(commands.Cog):
             PictureSource(None, _FROM_QUESTION, EMBEDDED, ready=tweet_images + emoji_images),
             *_context_picture_sources(context_messages, asker_id=interaction.user.id, mentioned_ids=mentioned_user_ids),
         ])
-        image_note, unseen = _askai_picture_note(pictures, context_messages)
+        image_note, unseen = _askai_picture_note(pictures, context_messages, self_id=bot_id)
         extra_notes = tweet_notes + emoji_notes + ([unseen] if unseen else [])
         # 本伺服器的表情換成描述，模型才看得懂（只換給模型的這份：檢索、網搜照原問題。換法會把換行壓成空白，
         # 斜線指令的問題本來就只有一行）

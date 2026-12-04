@@ -11,7 +11,8 @@
   - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
     → 發問者自己貼的 → 其他人的（每一組新的在前）；有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
     「[時間] 名字#尾碼」講，沒附的那幾行也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
-    一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄
+    一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄；
+    聊天紀錄裡的連結預覽圖（bot 的自動轉貼也在聊天紀錄裡）排在貼的圖後面；bot 不算參與者
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
     兩種模式都檢查查詢字裡的群友名字，名字來自全伺服器加上發問者與問題裡點名的人的暱稱：設定 record 照查、
     記進回應紀錄；block 不查
@@ -1477,6 +1478,41 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
         await h.run(question="這張是什麼")
         self.assertEqual(["P"], h.prompt["images"])
         self.assertEqual(lc.ASKAI_SETTINGS.max_context_to_send, h.discord_kwargs["max_context_to_send"])
+
+    async def test_link_preview_pictures_come_after_the_posted_ones_and_the_bot_is_no_participant(self):
+        """bot 的自動轉貼留在聊天紀錄（預覽在那行）：預覽上的圖排在群友貼的圖後面；bot 不算參與者，不進人物卡與名字對照。"""
+        h = self._harness()
+        me = SimpleNamespace(id=5555, display_name="柔喵", name="bot", bot=True)
+        repost = SimpleNamespace(
+            id=2, content="https://www.vxbilibili.com/video/BV1", author=me,
+            created_at=datetime(2026, 12, 5, 12, 2, tzinfo=APP_TZ), attachments=[],
+            embeds=[SimpleNamespace(url="https://www.bilibili.com/video/BV1", title="影片", description=None, image=None,
+                                    thumbnail=SimpleNamespace(url="pic://thumb", proxy_url=None, width=None, height=None))])
+        posted = _chat_msg(1, 3333, "丙", 1, "p")
+        h.discord_context = _context_of(posted, repost)
+        self.frames = {"pic://p": ["P"], "pic://thumb": ["T"]}
+        await h.run(question="這是什麼")
+        self.assertEqual(["P", "T"], h.prompt["images"])
+        self.assertIn(f"・第 2 張：聊天紀錄 {line_label(repost, APP_TZ, self_id=5555)} 那行的連結預覽縮圖",
+                      h.prompt["image_note"])
+        self.assertIn("(你自己)", line_label(repost, APP_TZ, self_id=5555))
+        args, _kwargs = h.rag_call
+        self.assertEqual([3333], args[3], "參與者不含 bot")
+
+    async def test_an_x_post_in_the_chat_brings_its_preview_picture(self):
+        """聊天紀錄裡的 X 貼文不另外展開，轉貼那行的預覽圖是唯一看得到貼文圖的地方：照收。"""
+        h = self._harness()
+        me = SimpleNamespace(id=5555, display_name="柔喵", name="bot", bot=True)
+        repost = SimpleNamespace(
+            id=2, content="https://fixupx.com/a/status/1", author=me,
+            created_at=datetime(2026, 12, 5, 12, 2, tzinfo=APP_TZ), attachments=[],
+            embeds=[SimpleNamespace(url="https://fixupx.com/a/status/1", title="X 貼文", description=None,
+                                    thumbnail=None,
+                                    image=SimpleNamespace(url="pic://tweet", proxy_url=None, width=None, height=None))])
+        h.discord_context = _context_of(repost)
+        self.frames = {"pic://tweet": ["TW"]}
+        await h.run(question="這篇在講什麼")
+        self.assertEqual(["TW"], h.prompt["images"])
 
     async def test_no_pictures_means_no_list(self):
         h = await self._harness().run(question="嗨")

@@ -557,6 +557,8 @@ class AskAICommandSettings(BaseSettings):
     image_max_animated: int = 1
     #: 所有圖加起來最多送幾幀：幀多了回得慢，交給 Hermes 時每幀都要預扣
     image_max_count: int = 9
+    #: 聊天紀錄裡一則訊息最多看幾個連結預覽的圖（排在貼的圖後面，跟它們共用同一份額度）
+    link_preview_max_previews: int = 2
 
     discord_context_begin: str = "<context:discord_chat_begin>"
     discord_context_end: str = "</context:discord_chat_end>"

@@ -8,6 +8,7 @@
 介面：
 - `retrieve_discord_context(interaction, question, ...)`：頻道近期訊息 → 最近幾則＋關鍵字與向量混合挑出的相關幾則，
   bot 自己的回覆另一段；回 (context, bot_context, meta)。每則的 dict 帶著那則訊息（`message`），呼叫端收它的圖用。
+  bot 的自動轉貼留在聊天紀錄裡（標「(你自己)」與轉的是誰的連結）：連結預覽在轉貼那行，拿掉就看不到群友貼的影片是什麼。
 - `retrieve_rag_context_sync(question, guild_id, requester, participants, logger, top_k, mentioned_user_ids, member_names)`：
   人物卡。四段：`_parse_profile_question`（誰在問、提到誰、在場誰）→ `_collect_profile_candidates`
   （三路 SQL：本人、在場的人、提到的人與別名；一路語意 `_vector_profile_route`）→ `_dedup_profile_docs`
@@ -50,7 +51,7 @@ if TYPE_CHECKING:  # 只給型別註解；服務層不認 discord，Discord 物�
     import discord
 
 from llm.client.gpu_gate import gpu_exclusive, wait_at_most
-from llm.preprocess.chat_line import format_chat_line, image_marker
+from llm.preprocess.chat_line import format_chat_line, image_marker, is_link_repost, name_with_anchor
 from llm.preprocess.emoji_text_utils import is_emoji_or_symbol_only, is_link_only
 from llm.preprocess.tokenization import dedup_key, tokenize_for_retrieval, tokens_for_debug
 from llm.persona.member_names import display_names, match_members
@@ -588,7 +589,7 @@ def _has_line(msg) -> bool:
     return bool((msg.content or "").strip() or getattr(msg, "stickers", None) or image_marker(msg))
 
 
-def _build_discord_context_item(msg: discord.Message, tz: timezone) -> dict[str, Any]:
+def _build_discord_context_item(msg: discord.Message, tz: timezone, *, self_id: int | None = None) -> dict[str, Any]:
     """
     回傳包含元資料的 dict，確保可觀測性與後續 Debug 能力。
     同時將給 LLM 看的文字組合在 'content' 欄位中。
@@ -598,10 +599,14 @@ def _build_discord_context_item(msg: discord.Message, tz: timezone) -> dict[str,
     YYYY-MM-DD（time_only=False）；若日後改成日期 header 模式，把這裡切 time_only=True 即可。
     產出格式範例：[2026-02-26 14:30] 老哥#1234: 昨天抽卡又保底了 :哭哭貓:
     `message` 是那則訊息本身：呼叫端收這則的圖用；寫紀錄的只讀 content，不會把它寫出去。
+    `self_id` 是 bot 自己：它的自動轉貼標「(你自己)」、寫出轉的是誰的連結（Discord 一起附上的原訊息才寫得出來）。
     """
+    origin = (getattr(getattr(getattr(msg, "reference", None), "resolved", None), "author", None)
+              if is_link_repost(msg) else None)
     return {
         "role": "user",
-        "content": format_chat_line(msg, tz),
+        "content": format_chat_line(msg, tz, self_id=self_id,
+                                    repost_target=name_with_anchor(origin) if origin is not None else None),
         "message": msg,
         "message_id": str(msg.id),
         "author_id": str(msg.author.id),
@@ -746,11 +751,12 @@ async def retrieve_discord_context(
             msg
             async for msg in interaction.channel.history(limit=max_context_messages)
         ]
-        history_messages = [msg for msg in all_messages if not msg.author.bot]
+        # bot 的話只留自動轉貼（預覽在那行），其他的另一段
+        history_messages = [msg for msg in all_messages if not msg.author.bot or is_link_repost(msg)]
         # 自己的回覆：從最近 10 則中用 BM25 挑最相關的 3 則
         bot_candidates = [
             msg for msg in all_messages
-            if msg.author.id == bot_user_id and msg.content and msg.content.strip()
+            if msg.author.id == bot_user_id and msg.content and msg.content.strip() and not is_link_repost(msg)
         ][:10] if bot_user_id else []
         if bot_candidates and len(bot_candidates) > 3:
             bot_ordered = list(reversed(bot_candidates))  # 舊 -> 新
@@ -915,7 +921,7 @@ async def retrieve_discord_context(
             })
 
             context.extend(
-                _build_discord_context_item(msg, taipei_tz) for msg in selected_messages
+                _build_discord_context_item(msg, taipei_tz, self_id=bot_user_id) for msg in selected_messages
             )
 
         meta["selected_count_before_trim"] = len(context)
