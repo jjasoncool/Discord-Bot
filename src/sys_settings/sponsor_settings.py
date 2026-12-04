@@ -31,6 +31,9 @@ class SponsorSettings(BaseSettings):
     history_messages: int = 40
     #: 這一輪還沒回的那幾則裡最多帶幾張圖（近的優先；動圖拆成幾幀仍算一張）
     history_images: int = 3
+    #: 其中最多幾張動圖、所有圖加起來最多幾幀（跟插話一樣：幀多了回得慢，交給 Hermes 時每幀都要預扣）
+    image_max_animated: int = 1
+    image_max_count: int = 9
     #: 「我的過往對話」一頁幾串
     page_size: int = 10
     #: 串名＝擁有者第一句的前幾個字

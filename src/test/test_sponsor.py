@@ -75,8 +75,10 @@
     貼不出去回 False 不往外丟；交完記最後活動。讀串：交檔那則當她的一句帶進前文，之後他講的不算回過；最近一份原稿
     接在前文最後（超過上限只附前面一段、開頭照實說後面沒附；太大的檔不讀、只接一句說沒附上；做檔關著不讀），之後的回答沒附原稿也照樣帶最近那份；面板說明有做檔那一行、
     刪串時停掉那串的做檔、連上 Discord 後只開一次重啟收尾與每小時清殘檔、卸載時停掉清殘檔
-  - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張；抓不到的不送；貼了圖的那則
-    接 `(圖)`／`(圖×N)`（跟聊天紀錄同一個標記），只貼圖的也算一題
+  - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張、動圖 1 張（帶它的幾幀）、
+    總幀數有上限；抓不到的不送、在給模型的題目裡那則後面講明（查情報、人物卡用的不帶）；貼了圖的那則接 `(圖)`／`(圖×N)`
+    （跟聊天紀錄同一個標記），只貼圖的也算一題；有附圖就給圖片清單（每張是他幾點哪一則貼的、那則只附了幾張、額度外
+    沒附的別則），本地接手照帶；沒圖沒有清單
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -119,6 +121,7 @@ from services.llm_service import GenerateReplyResult  # noqa: E402
 from sys_settings.llm_settings import is_claude_model  # noqa: E402
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
+from llm.preprocess import vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 16, 0, tzinfo=APP_TZ)
@@ -281,9 +284,9 @@ def _msg(author, content, minute, *, components=(), embeds=(), kind=discord.Mess
                            id=mid, reference=reference)
 
 
-def _pic(name):
+def _pic(name, ext="png"):
     """擁有者貼的一張圖（網址記著是哪一張，假的抓圖照它找）。"""
-    return SimpleNamespace(filename=f"{name}.png", url=f"p://{name}", proxy_url=None, width=None, height=None)
+    return SimpleNamespace(filename=f"{name}.{ext}", url=f"p://{name}", proxy_url=None, width=None, height=None)
 
 
 def _reply_to(message_id):
@@ -684,8 +687,64 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
             fetched.append(image.url)
             return VisionFetch(list(frames.get(image.url, []))[:max_frames])
 
-        self.enterContext(mock.patch.object(tc, "fetch_for_vision", fetch))
+        self.enterContext(mock.patch.object(vision_image, "fetch_for_vision", fetch))
         return fetched
+
+    @staticmethod
+    def posted(message):
+        return f"甲#1111 {message.created_at.astimezone(APP_TZ):%H:%M}"
+
+    async def test_one_moving_picture_comes_with_its_frames_and_the_list_says_whose(self):
+        """收圖跟插話同一套額度：動圖只收一張（帶它的幾幀），第二張動圖不收；清單講每張是他幾點哪一則貼的。"""
+        fetched = self.pictures({"p://g1": ["G1", "G2", "G3", "G4", "G5"], "p://g2": ["H1"]})
+        moving = _msg(OWNER_M, "動起來", 5, attachments=[_pic("g1", "gif"), _pic("g2", "gif")])
+        await self.say("動起來", channel=self.channel(moving))
+        call = self.engine.calls[0]
+        self.assertEqual(["G1", "G2", "G3", "G4"], call["images"])
+        self.assertEqual(["p://g1"], fetched, "動圖的名額用完，第二張不抓")
+        posted = self.posted(moving)
+        self.assertEqual(f"這次附了 4 張圖，照順序：\n・第 1～4 張：{posted} 貼的動圖，同一張圖照時間順序的 4 幀"
+                         f"（那則寫「動起來」；那則貼了 2 張，這次只附 1 張）", call["image_note"])
+
+    async def test_the_frames_have_a_total_cap(self):
+        self.chat.settings = SponsorSettings(image_max_count=2)
+        self.pictures({f"p://{name}": [name.upper()] for name in ("a", "b", "c")})
+        channel = self.channel(_msg(OWNER_M, "三張", 5, attachments=[_pic("a"), _pic("b"), _pic("c")]))
+        await self.say("三張", channel=channel)
+        self.assertEqual(["A", "B"], self.engine.calls[0]["images"])
+
+    async def test_a_picture_that_was_not_fetched_is_named_in_the_prompt_only(self):
+        """沒抓到的圖在給模型的題目裡那則後面講明（不然會自己編看不到的理由）；人物卡、查情報用的照他打的。
+        沒附到的別則也講。"""
+        self.pictures({"p://ok": ["OK"]})
+        latest = _msg(OWNER_M, "還有這張", 6, attachments=[_pic("ok")])
+        await self.say("還有這張", channel=self.channel(_msg(OWNER_M, "這張", 5, attachments=[_pic("gone")]), latest))
+        call = self.engine.calls[0]
+        self.assertEqual("這張 (圖)（這張圖沒抓到）\n還有這張 (圖)", call["prompt"])
+        self.assertEqual("這張 (圖)\n還有這張 (圖)", call["question"])
+        self.assertEqual(f"這次附了 1 張圖，照順序：\n・第 1 張：{self.posted(latest)} 貼的（那則寫「還有這張」）",
+                         call["image_note"], "沒抓到的那則已經在題目裡講了，不再列成沒附")
+
+    async def test_pictures_left_out_by_the_cap_are_listed_as_unseen(self):
+        self.chat.settings = SponsorSettings(history_images=1)
+        self.pictures({"p://a": ["A"], "p://b": ["B"]})
+        first = _msg(OWNER_M, "第一張", 5, attachments=[_pic("a")])
+        await self.say("第二張", channel=self.channel(first, _msg(OWNER_M, "第二張", 6, attachments=[_pic("b")])))
+        note = self.engine.calls[0]["image_note"]
+        self.assertTrue(note.endswith(f"他這一輪貼的其他圖（{self.posted(first)} 那則）這次沒附，"
+                                      "那些你沒看到。"), note)
+
+    async def test_the_local_takeover_gets_the_same_pictures_and_list(self):
+        self.pictures({"p://a": ["A"]})
+        self.engine.results = [_failed("claude_quota", "user", reply="")]
+        await self.say("看", channel=self.channel(_msg(OWNER_M, "看", 5, attachments=[_pic("a")])))
+        claude, local = self.engine.calls
+        self.assertEqual((["A"], claude["image_note"], claude["prompt"]), (local["images"], local["image_note"], local["prompt"]))
+        self.assertIsNotNone(local["image_note"])
+
+    async def test_no_pictures_means_no_list(self):
+        await self.say("嗨")
+        self.assertEqual((None, None), (self.engine.calls[0]["images"], self.engine.calls[0]["image_note"]))
 
     async def test_pictures_come_only_from_this_rounds_messages(self):
         """前一輪已經回過的那則帶的圖不再送：那題回過了，再看一次只會把舊圖安到新問題上。"""
@@ -704,7 +763,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pictures_are_marked_like_the_other_chat_lines(self):
         """貼了圖的那則接 `(圖)`／`(圖×N)`（跟聊天紀錄其他地方同一個標記，模型才知道圖掛在哪一句）；只貼圖的也算一題。"""
-        self.pictures({})
+        self.pictures({"p://a": ["A"], "p://b": ["B"]})
         channel = _Channel([_msg(OWNER_M, "看這張", 0, attachments=[_pic("old")]), _msg(BOT_M, "是貓", 1),
                             _msg(OWNER_M, "", 5, attachments=[_pic("a"), _pic("b")])])
         await self.say("", channel=channel)

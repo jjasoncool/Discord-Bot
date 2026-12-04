@@ -45,7 +45,8 @@
   串裡 bot 的提示也沒有一則用嵌入。回答用 Discord 的回覆指向這一輪回的最後一則，讀串時照它分：指到的那則與更早的
   算回了，回答途中他又講的、只貼了提示沒回成的都還沒回；整則小字而有回覆指向的也照指向算回過：答不出來、請他換個
   問法的那行去掉小字記號、當成她講的一句放進前文（模型才知道那題沒答出來、不再回它），回答切段後只剩小字的最後一段
-  不帶。還沒回的那幾則是這一輪的問題，圖也只從這幾則拿（最多 `history_images` 張）。
+  不帶。還沒回的那幾則是這一輪的問題，圖也只從這幾則拿（近的優先；張數、動圖、總幀數各有上限，收法與額度跟插話、
+  /askai 同一套）；附了哪幾張、哪幾則的圖沒附照圖片清單跟模型講（放 <image_instruction>），沒抓到的在那則後面講。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
   人物卡放發問者資料（system 最後）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容（`split_persona_cards`）；
   夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）、現在的日期時間也放對話內容；不帶群裡的回憶。
@@ -94,8 +95,11 @@ import discord
 from llm.ambient.ambient_knowledge import knowledge_lines
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
-from llm.preprocess.chat_line import bot_anchor, image_marker, mentions_to_names, name_with_anchor
-from llm.preprocess.vision_image import fetch_for_vision, is_vision_image, remote_image
+from llm.preprocess.chat_line import (bot_anchor, image_marker, mentions_to_names, name_with_anchor, picture_log,
+                                     posted_by)
+from llm.preprocess.vision_image import (ATTACHED, Picture, PictureBudget, PictureSource, attached_images,
+                                         collect_pictures, missed_note, partly_attached, picture_frames, picture_list,
+                                         unseen_pictures, vision_attachments)
 from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
 from llm.retrievers.web import fallback_sources, source_note
@@ -114,7 +118,6 @@ from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, send_model_te
 from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
 from utils.discord_threads import fetch_thread, reopen_thread
-from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
 
@@ -257,10 +260,42 @@ def _content_failed_text(message) -> Optional[str]:
     return content.removeprefix("-# ")
 
 
+def _owner_words(message) -> str:
+    """擁有者打的字（@ 換成名字）。"""
+    return mentions_to_names(message.content or "", getattr(message, "guild", None)).strip()
+
+
 def _owner_text(message) -> str:
-    """擁有者的一則話給模型看的樣子：打的字（@ 換成名字），貼了圖接 `(圖)`／`(圖×N)`，跟聊天紀錄其他地方同一個標記。"""
-    words = mentions_to_names(message.content or "", getattr(message, "guild", None)).strip()
-    return " ".join(part for part in (words, image_marker(message)) if part)
+    """擁有者的一則話給模型看的樣子：打的字，貼了圖接 `(圖)`／`(圖×N)`，跟聊天紀錄其他地方同一個標記。"""
+    return " ".join(part for part in (_owner_words(message), image_marker(message)) if part)
+
+
+#: 這一輪的圖的出處（log 照它寫）
+_THIS_ROUND = "pending"
+
+
+def _picture_note(pictures: list[Picture], pending, missed: dict) -> Optional[str]:
+    """圖片清單（放 <image_instruction>）：這次附的每一張是他幾點哪一則貼的，這一輪還有哪幾則的圖沒附。沒附圖回 None。
+
+    題目只有他打的字、沒有時間，所以每張再接那則寫了什麼，模型才對得上是哪一句的圖。沒抓到的那則已經在題目裡講了，
+    這裡不再列成沒附。"""
+    if not pictures:
+        return None
+
+    def origin(position: int, picture: Picture) -> str:
+        frames = len(picture.frames)
+        what = f"{posted_by(picture.source, APP_TZ)} 貼的" + (
+            f"動圖，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "")
+        words = " ".join(_owner_words(picture.source).split())[:60]
+        clues = [clue for clue in (f"那則寫「{words}」" if words else "", partly_attached(pictures, position)) if clue]
+        return what + (f"（{'；'.join(clues)}）" if clues else "")
+
+    lines = picture_list(pictures, origin)
+    unseen = unseen_pictures(((posted_by(m, APP_TZ), m) for m in pending if m.id not in missed), pictures)
+    if unseen:
+        lines.append(f"他這一輪貼的其他圖（{'、'.join(unseen)} {'那則' if len(unseen) == 1 else '那幾則'}）這次沒附，"
+                     "那些你沒看到。")
+    return "\n".join(lines)
 
 
 def _line(message, text: str, tz) -> str:
@@ -616,21 +651,26 @@ class ThreadChat:
         guild = channel.guild
         now = self.now()
         trace = f"sp-{str(owner.id)[-4:]}-{int(time.time() * 1000)}"
+        # 人物卡、夜間資料庫、串名照他打的；給模型的題目另外在沒抓到圖的那則後面講明（不然模型會自己編看不到的理由）
         question = "\n".join(_owner_text(m) for m in pending)
         own_card, cards = await self._cards(guild, owner, question, pending)
         profile = asker_profile_block(
             display_name=name_with_anchor(owner), user_id=owner.id, persona_text=own_card,
             # 串名在第一則回答後會改成問題，寫固定的名字，發問者資料才不會因此讓提示詞快取對不上
             guild_name=guild.name, channel_name=SPONSOR_THREAD_LABEL)
-        images = await self._images(pending)
+        pictures, missed = await self._pictures(pending, trace)
+        prompt = "\n".join(_owner_text(m) + missed.get(m.id, "") for m in pending)
+        images = picture_frames(pictures)
+        image_note = _picture_note(pictures, pending, missed)
         queue = _QueueNotice(channel)
         async with channel.typing():
             claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
                                 effort=self.settings.effort, max_tokens=self.settings.max_tokens)
             try:
                 result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude,
-                                                  question=question, context=context, profile=profile, cards=cards,
-                                                  images=images, trace=trace, now=now, queue=queue, documents=docs)
+                                                  question=question, prompt=prompt, context=context, profile=profile,
+                                                  cards=cards, images=images, image_note=image_note, trace=trace,
+                                                  now=now, queue=queue, documents=docs)
             finally:
                 await queue.hide()      # 沒開成、被取消時「開始」不會來
             notes: list[str] = []
@@ -643,8 +683,9 @@ class ThreadChat:
                 notes.append(f"{reason}，這次由本地的琇紫接手。")
                 claude = None
                 result, tools = await self._reply(channel, owner, thread, model=self.engine.llm_service.resolve_request_model(),
-                                                  claude=None, question=question, context=context, profile=profile,
-                                                  cards=cards, images=images, trace=trace, now=now)
+                                                  claude=None, question=question, prompt=prompt, context=context,
+                                                  profile=profile, cards=cards, images=images, image_note=image_note,
+                                                  trace=trace, now=now)
         if result is not None and _content_failure(result):
             # 這題本身答不出來：請他換個問法，回覆那題讓它算回過（不然之後每一句都帶著它、跟著失敗）
             logger.warning("乾爹串這題答不出來 trace=%s thread=%s kind=%s detail=%s", trace, thread.thread_id,
@@ -689,10 +730,12 @@ class ThreadChat:
         await archive_extra_threads(self.client, self.store, owner.id, self.settings, now=now)
 
     async def _reply(self, channel, owner, thread: SponsorThread, *, model: str, claude: Optional[ClaudeCall],
-                     question: str, context: list[str], profile: str, cards: _Cards, images: list[str], trace: str,
-                     now: datetime, queue: Optional[_QueueNotice] = None, documents: Optional[DocumentRound] = None):
-        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`queue`：交給 Hermes
-        時位子都滿了就貼排隊中、開始就刪。`documents`：這一輪的做檔單（給了才可能有做檔工具；本地接手不給）。"""
+                     question: str, prompt: str, context: list[str], profile: str, cards: _Cards, images: list[str],
+                     image_note: Optional[str], trace: str, now: datetime, queue: Optional[_QueueNotice] = None,
+                     documents: Optional[DocumentRound] = None):
+        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`question` 是他打的
+        （查情報、夜間資料庫用），`prompt` 是給模型的題目，`image_note` 是圖片清單。`queue`：交給 Hermes 時位子都滿了就貼
+        排隊中、開始就刪。`documents`：這一輪的做檔單（給了才可能有做檔工具；本地接手不給）。"""
         guild = channel.guild
         system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
                                 rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
@@ -702,7 +745,8 @@ class ThreadChat:
         result = await self.engine.tool_reply(
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
             on_queued=queue.show if queue is not None else None, on_started=queue.hide if queue is not None else None,
-            prompt=question, system=system, chat_context=context or None, images=images or None, model=model,
+            prompt=prompt, system=system, chat_context=context or None, images=images or None, image_note=image_note,
+            model=model,
             target_profiles=cards.targets, persona_context=cards.others,
             knowledge_context=await self._knowledge(guild, question, now),
             think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,
@@ -768,18 +812,14 @@ class ThreadChat:
         others = [*(others or []), *name_map] or None
         return own, _Cards(targets=targets or None, others=others)
 
-    async def _images(self, pending) -> list[str]:
-        """這一輪擁有者貼的圖（近的優先、最多 `history_images` 張；動圖帶它的幾幀）。抓不到的略過。"""
-        attachments = [att for message in reversed(pending) for att in getattr(message, "attachments", None) or []
-                       if is_vision_image((att.filename or "").lower())][: self.settings.history_images]
-        frames: list[str] = []
-        if not attachments:
-            return frames
-        async with public_only_session() as session:
-            for att in reversed(attachments):
-                source = remote_image(att)
-                if source is None:
-                    continue
-                fetched = await fetch_for_vision(session, source)
-                frames.extend(fetched.frames)
-        return frames
+    async def _pictures(self, pending, trace: str) -> tuple[list[Picture], dict[int, str]]:
+        """這一輪擁有者貼的圖（近的優先；張數、動圖、總幀數各有上限）→（收到的圖, 訊息 id → 那則沒抓到的說明）。
+        log 只記每張是誰幾點貼的（串的內容不進紀錄）。"""
+        sources = [PictureSource(m, _THIS_ROUND, ATTACHED, remote=attached_images(m))
+                   for m in reversed(pending) if vision_attachments(m)]
+        budget = PictureBudget(pictures=self.settings.history_images, animated=self.settings.image_max_animated,
+                               frames=self.settings.image_max_count)
+        pictures = await collect_pictures(budget, sources)
+        if pictures:
+            logger.info("乾爹串附圖 trace=%s：%s", trace, picture_log(pictures, APP_TZ))
+        return pictures, {source.message.id: missed_note(source.missed) for source in sources if source.missed}
