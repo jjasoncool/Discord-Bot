@@ -10,15 +10,15 @@ Discord 的附件、預覽物件由呼叫端交進來、這裡只讀屬性。抓
 - `fetch_for_vision(session, image, max_frames=)`：先抓代理的縮小版、不行才抓原檔 → `VisionFetch`（給模型的圖、是不是太大）。
 - `proxy_variant(image)`：向 Discord 媒體代理要的縮小版網址。
 - `vision_frames(data, max_frames)`：下載到的圖 → 動圖的關鍵幀（PNG）或一張靜態圖（JPEG）。
-- `download_images(session, urls, limit=)`：幾個網址各抓一張（動圖只取第一幀）。下載來的檔案只用 `DOWNLOAD_FORMATS`
-  這幾種格式的解析器開。
+- `download_images(session, urls, limit=)`：幾個網址各抓一張，縮到長邊 `STATIC_MAX_SIDE`、轉 JPEG（動圖取第一幀）；只用
+  `DOWNLOAD_FORMATS` 這幾種格式的解析器開，打不開的（例：回 200 的錯誤頁）跳過。
 - `extract_key_frames`／`select_key_frames`／`video_key_frames`：動圖、影片挑關鍵幀；`fit_for_vision`：縮圖轉 JPEG。
 - `flatten(im)`：Pillow 圖轉 RGB，有透明度的先鋪白底。
 - `is_vision_image`、`VISION_IMAGE_EXTS`、`DEFAULT_MAX_FRAMES`、`MAX_FETCH_BYTES`：全專案唯一一份的格式、幀數、大小上限。
 
 規則：
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
-- 解碼、拆幀是 CPU 工作：`fetch_for_vision` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
+- 解碼、拆幀是 CPU 工作：`fetch_for_vision`、`download_images` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
 - 一張抓不到只是少一張，不往外丟例外；`fetch_for_vision` 記一行 INFO 說兩邊各是什麼原因。
 - 抓圖一律經 `utils.safe_fetch.fetch`（呼叫端給 `public_only_session()` 開的連線）：網址是群友、外人寫的，aiohttp
   預設會自己跟著轉址，轉到哪都不再檢查，一轉址就能把 bot 帶到任何地方（包括內部網路）。
@@ -279,10 +279,12 @@ def to_png_first_frame(data: bytes) -> bytes:
 
 async def download_images(session, urls, *, limit: int, max_bytes: int = 5 * 1024 * 1024,
                           timeout: float = 8) -> list[str]:
-    """下載網址上的圖 → base64（給 vision 模型），最多 `limit` 張；動圖只取第一幀。
+    """下載網址上的圖 → base64 的 JPEG（給 vision 模型），最多 `limit` 張；縮圖、轉檔照 `fit_for_vision`（動圖取第一幀），
+    只用 `DOWNLOAD_FORMATS` 的解析器開：網址是外人寫的，`llm_service` 也一律標成 JPEG 送出。
 
-    任何一張失敗（逾時、非 200、太大、空檔）就跳過那張，不拋例外——圖只是補充，少一張不該擋住回覆。
-    X 貼文縮圖（`tweet_context`）與別的伺服器的表情／貼圖（`external_emoji`）共用。
+    任何一張失敗（逾時、非 200、太大、空檔、打不開）就跳過那張，不拋例外——圖只是補充，少一張不該擋住回覆。
+    打不開的多半是回 200 的錯誤頁、佔位頁，照送的話模型收到的是一頁 HTML。
+    X 貼文縮圖（`tweet_context`）、別的伺服器的表情／貼圖（`external_emoji`）與看圖補字典共用。
     """
     out: list[str] = []
     for url in urls:
@@ -292,7 +294,11 @@ async def download_images(session, urls, *, limit: int, max_bytes: int = 5 * 102
         if data is None:
             logger.debug("下載圖片失敗 %s：%s", url, why)
             continue
-        out.extend(base64.b64encode(f).decode("utf-8") for f in extract_key_frames(data, max_frames=1)[:1])
+        image = await asyncio.to_thread(fit_for_vision, data, formats=DOWNLOAD_FORMATS)
+        if image is None:
+            logger.debug("下載的檔案不是打得開的圖 %s", url)
+            continue
+        out.append(base64.b64encode(image).decode("utf-8"))
     return out
 
 

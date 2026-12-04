@@ -4,6 +4,7 @@
 - 只處理別的伺服器的：表情名稱不在字典、貼圖不在本伺服器快取；本伺服器的不下載（描述由管理員維護）
 - Lottie 動態貼圖沒有圖檔，跳過；每則最多 2 張
 - 下載失敗或沒有對象時什麼都不加，不擋回覆；沒有對象時完全不連網
+- 下載的圖一律縮到長邊上限、轉 JPEG；打不開的（回 200 的錯誤頁、不收的格式）跳過
 - 插話（最新那則、被回覆的那則）與 /askai 都有接上
 
 執行：
@@ -13,6 +14,7 @@
 import asyncio
 import base64
 import inspect
+import io
 import os
 import sys
 import unittest
@@ -103,15 +105,35 @@ class _Resp:
         return False
 
 
+def _picture(size, fmt="PNG"):
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", size, (200, 30, 30, 128)).save(buf, format=fmt)
+    return buf.getvalue()
+
+
 class DownloadTests(unittest.TestCase):
-    def test_skips_failures_and_respects_limit(self):
-        pages = {"ok1": _Resp(200, b"a"), "bad": _Resp(404, b""), "big": _Resp(200, b"x" * 20), "ok2": _Resp(200, b"b"),
-                 "ok3": _Resp(200, b"c")}
+    def download(self, pages, *, limit):
         session = SimpleNamespace(get=lambda url, **kwargs: pages[url.rsplit("/", 1)[-1]])
-        got = asyncio.run(vision_image.download_images(session, [f"https://cdn.example/{name}" for name in pages],
-                                                       limit=2, max_bytes=10))
-        self.assertEqual(got, [base64.b64encode(b"a").decode(), base64.b64encode(b"b").decode()],
-                         "失敗、太大的跳過，最多 limit 張")
+        return asyncio.run(vision_image.download_images(session, [f"https://cdn.example/{name}" for name in pages],
+                                                        limit=limit, max_bytes=50_000))
+
+    def test_only_pictures_that_open_come_back_as_shrunk_jpegs(self):
+        pages = {"small": _Resp(200, _picture((10, 10))), "page": _Resp(200, b"<html>not found</html>"),
+                 "bitmap": _Resp(200, _picture((10, 10), "BMP")), "bad": _Resp(404, b""),
+                 "big": _Resp(200, b"x" * 60_000), "wide": _Resp(200, _picture((3000, 40)))}
+        got = [base64.b64decode(b64) for b64 in self.download(pages, limit=5)]
+        self.assertEqual(2, len(got), "錯誤頁、不收的格式、404、太大的跳過")
+        self.assertTrue(all(image.startswith(b"\xff\xd8\xff") for image in got), "一律轉成 JPEG")
+        from PIL import Image
+
+        with Image.open(io.BytesIO(got[1])) as wide:
+            self.assertEqual(1280, max(wide.size), "大圖縮到長邊上限")
+
+    def test_stops_at_the_limit(self):
+        pages = {"a": _Resp(200, _picture((10, 10))), "b": _Resp(200, _picture((12, 12)))}
+        self.assertEqual(1, len(self.download(pages, limit=1)))
 
 
 class WiredInTests(unittest.TestCase):
