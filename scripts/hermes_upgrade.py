@@ -967,13 +967,29 @@ def _shown(cfg: Config, path: Path) -> str:
 
 # ---------- 做完時 ----------
 
+#: bot 的轉送端點記的兩句話：對話工作的請求少了授權給那件的工具、之後又帶回來。做完那幾行叫群主 grep 它們：
+#: bot 改了這兩句 grep 就永遠是空的、會當成沒事，所以測試核對 bot 的原始碼裡還有
+CHAT_TOOL_GAP_LOG = "少了授權給這件的工具"
+CHAT_TOOL_BACK_LOG = "請求又帶了"
+
+
 def after_lines(cfg: Config) -> list[str]:
-    """做完之後請群主自己看的幾樣：新版哪裡不對，最先在這幾處看得出來。腳本只印出來，不替他看。"""
+    """做完之後請群主自己看的幾樣：新版哪裡不對，最先在這幾處看得出來。腳本只印出來，不替他看。
+
+    在乾爹串問一題之後看的是 Hermes 有沒有把工具給她：bot log 的「工具=[…]」只記她叫了哪些，新版把工具全拿掉時
+    她不叫、那裡也只是空的，看不出差別。少了的工具 bot 只在開始少時記一次、帶回來再記一次，只 grep「少了」會把已經
+    好了的舊警告當成還壞著，所以兩句一起印、看先後。"""
+    chat_log = shlex.quote(str(cfg.data_dir / "profiles" / "chat" / "logs" / "agent.log"))
+    gaps = shlex.quote(f"{CHAT_TOOL_GAP_LOG}|{CHAT_TOOL_BACK_LOG}")
     return [
         "升級完自己看這幾樣：",
         f"  1. docker logs {cfg.service} --since 5m：有沒有錯誤，或設定遷移的訊息。",
         "  2. 主控台「機器人狀態」按「全部重測」：「Claude API」要是綠的。",
-        "  3. 在乾爹串問一題要查資料的，看她有沒有查、答不答得出來。",
+        "  3. 在乾爹串問一題要查資料的，答完看下面兩處（bot log 的「工具=[…]」是她叫了哪些、不是 Hermes 給了哪些，"
+        "不能拿來判斷）：",
+        f"     docker logs {cfg.bot} --since 30m 2>&1 | grep -E {gaps}：某個工具記了「少了」、後面沒有它的「又帶了」，"
+        "就是 Hermes 沒把它給她。沒印東西不算沒事：升級前就少了的不會再記，要再看下一處。",
+        f"     grep 'tool mcp__' {chat_log} | tail -5：要有你問完之後的 mcp__ 開頭的工具 completed 紀錄。",
         "  4. 看私訊有沒有「認不出是哪件工作」這類通知。",
     ]
 
