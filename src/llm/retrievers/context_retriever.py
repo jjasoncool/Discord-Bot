@@ -928,12 +928,9 @@ async def retrieve_discord_context(
             len(bm25_rank), len(vector_rank), len(fused_scores),
             meta["relevant_skipped_noise"], meta["relevant_skipped_repeat"], meta["reranked_count"],
         )
-        # Bot 自身回覆（獨立於 chat_history 額度外）
+        # Bot 自身回覆（獨立於 chat_history 額度外）；bot_messages 上面已經排成舊 -> 新
         if bot_messages:
-            bot_context.extend(
-                _build_discord_context_item(msg, taipei_tz)
-                for msg in reversed(bot_messages)  # 舊 -> 新
-            )
+            bot_context.extend(_build_discord_context_item(msg, taipei_tz) for msg in bot_messages)
             meta["bot_history_count"] = len(bot_context)
 
     except Exception as exc:

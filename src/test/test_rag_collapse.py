@@ -7,6 +7,7 @@
   - /askai 相關名額：純貼圖／純表情描述／純連結不佔名額、不同人說的同一句只留一則；保底的最近幾則不受影響
   - 有 reranker 時在 bot 的 GPU 閘門裡重排、照它的分數挑相關訊息、低於門檻的不進；閘門等不到、reranker 壞掉或回錯筆數
     就照融合名次
+  - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前
   - 品質閘認得寫進向量庫的格式（`:描述:`、`[貼圖：…]`）
   - 查詢前設 HNSW 的 ef_search 與 iterative_scan（索引建好才有作用，沒索引時無害）；全庫搜尋把 ef_search 開到上限 1000，窗內重排不用
   - 專用的聊天表不帶 doc_type 篩選（沒統計的 JSON 欄位會讓規劃器放著 HNSW 走全表掃描）；只有和別的來源共用一張表時才篩
@@ -483,6 +484,24 @@ class RelevantSelectionTests(unittest.TestCase):
         context, _, meta = self._run(max_relevant=3, reranker=reranker, rerank_candidates=30, rerank_min_score=None)
         self.assertEqual(self._ids(context), ["5", "6", "7", "8"])
         self.assertEqual(meta["reranked_count"], 2)
+
+    def test_the_bots_own_lines_come_old_to_new(self):
+        """bot 自己的話另一段，跟聊天紀錄一樣舊的在前：新的在前時，模型會把最舊那句當成它剛講的。"""
+        messages = [*self.MESSAGES, _msg(11, "第一句", 999, bot=True), _msg(12, "好喔", 1),
+                    _msg(13, "第二句", 999, bot=True)]
+        _, bot_context, _ = self._run(messages=messages)
+        self.assertEqual(["11", "13"], self._ids(bot_context))
+
+    def test_the_bots_most_relevant_lines_also_come_old_to_new(self):
+        """超過 3 句時挑最相關的 3 句，照樣舊的在前。"""
+        messages = [*self.MESSAGES, *(_msg(10 + n, f"第 {n} 句", 999, bot=True) for n in range(1, 6))]
+
+        def bm25(*, question, messages):
+            ranks = {"14": 1, "12": 2, "15": 3, "11": 4, "13": 5}
+            return {str(m.id): ranks[str(m.id)] for m in messages if str(m.id) in ranks}
+
+        _, bot_context, _ = self._run(messages=messages, bm25=bm25)
+        self.assertEqual(["12", "14", "15"], self._ids(bot_context))
 
 
 class CallbackLinesTests(unittest.TestCase):
