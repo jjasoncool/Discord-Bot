@@ -10,7 +10,7 @@
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
   - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
     → 發問者自己貼的 → 其他人的（每一組新的在前）；有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
-    「[時間] 名字#尾碼」講，沒附的那幾行也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
+    「[時間] 名字#尾碼」講，同一個人同一分鐘的幾則再講那則寫了什麼，沒附的那幾行也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
     一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄；
     聊天紀錄裡的連結預覽圖（bot 的自動轉貼也在聊天紀錄裡）排在貼的圖後面；bot 不算參與者；抓不到幾張就不再抓；聊天紀錄裡標成暴雷的圖不收
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
@@ -1372,7 +1372,7 @@ class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
 def _chat_msg(mid, author_id, name, minute, *pictures, content="看這個"):
     """聊天紀錄裡的一則（貼的圖網址記著是哪一張，假的抓圖照它找）。"""
     return SimpleNamespace(id=mid, content=content, created_at=datetime(2026, 12, 5, 12, minute, tzinfo=APP_TZ),
-                           author=SimpleNamespace(id=author_id, display_name=name, name=name, bot=False),
+                           author=SimpleNamespace(id=author_id, display_name=name, name=name, bot=False), stickers=[],
                            attachments=[SimpleNamespace(filename=f"{p}.png", url=f"pic://{p}", proxy_url=None)
                                         for p in pictures])
 
@@ -1458,6 +1458,25 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
             f"・第 5 張：聊天紀錄 {_label(posted)} 那行貼的",
             f"・第 6 張：聊天紀錄 {_label(posted)} 那行貼的",
             lc.ASKAI_PICTURE_RULE]), h.prompt["image_note"])
+
+    async def test_lines_from_the_same_person_in_the_same_minute_are_told_apart(self):
+        """同一個人同一分鐘的幾則行首一樣：清單再講那則寫了什麼；都沒字的只列一次。"""
+        h = self._harness()
+        first, second = (_chat_msg(1, 3333, "丙", 1, "p1", content="左邊這隻"),
+                         _chat_msg(2, 3333, "丙", 1, "p2", content="右邊這隻"))
+        h.discord_context = _context_of(first, second)
+        self.frames = {"pic://p1": ["P1"], "pic://p2": ["P2"]}
+        await h.run(question="哪隻比較可愛")
+        self.assertEqual(["P2", "P1"], h.prompt["images"])
+        self.assertIn(f"・第 1 張：聊天紀錄 {_label(second)} 那行貼的（那則寫「右邊這隻」）", h.prompt["image_note"])
+        self.assertIn(f"・第 2 張：聊天紀錄 {_label(first)} 那行貼的（那則寫「左邊這隻」）", h.prompt["image_note"])
+
+        h = self._harness()
+        bare = [_chat_msg(i, 3333, "丙", 1, f"gone{i}", content="") for i in (1, 2)]
+        h.discord_context = _context_of(*bare)
+        self.frames = {}
+        await h.run(question="上面那些是什麼")
+        self.assertIn(f"（聊天紀錄裡標 (圖) 的行（{_label(bare[0])}）這次都沒附", h.prompt["prompt"])
 
     async def test_when_no_picture_is_attached_the_question_says_so(self):
         h = self._harness()

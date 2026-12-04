@@ -45,7 +45,8 @@ from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_descriptio
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
 from llm.preprocess.chat_line import (
-    bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, preview_images, unseen_line, unseen_note,
+    bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, preview_images, said_clue,
+    semantic_message_text, unseen_line, unseen_note,
 )
 from llm.preprocess.vision_image import (
     ATTACHED,
@@ -822,12 +823,22 @@ def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None
     """（圖片清單, 一張都沒附時接在問題後面的一句）；沒有要講的是 (None, "")。
 
     圖另外送，文字裡看不出哪張對哪一行。聊天紀錄沒有編號，照那一行的行首「[時間] 名字#尾碼」指出是哪一行（`self_id`
-    是 bot 自己，跟那幾行一樣標「(你自己)」）；標 (圖) 卻沒附的那幾行也講，模型才不會照著別人的話講它沒看到的圖。"""
+    是 bot 自己，跟那幾行一樣標「(你自己)」）；同一個人同一分鐘講了好幾則時行首分不出來，再講那則寫了什麼。
+    標 (圖) 卻沒附的那幾行也講，模型才不會照著別人的話講它沒看到的圖。"""
+    heads = [line_label(m, APP_TZ, self_id=self_id) for m in messages]
+    shared_heads = {head for head in heads if heads.count(head) > 1}
 
-    def label(message) -> str:
+    def head(message) -> str:
         return line_label(message, APP_TZ, self_id=self_id)
 
-    unseen = unseen_pictures(((label(m), m) for m in messages), pictures)
+    def said(message) -> str:
+        return said_clue(semantic_message_text(message)) if head(message) in shared_heads else ""
+
+    def label(message) -> str:
+        return head(message) + (f"（{clue}）" if (clue := said(message)) else "")
+
+    # 行首撞在一起、那幾則又都沒字時，同一個稱呼只列一次
+    unseen = list(dict.fromkeys(unseen_pictures(((label(m), m) for m in messages), pictures)))
     if not pictures:
         return None, unseen_note(unseen)
 
@@ -838,9 +849,13 @@ def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None
         if picture.role == _FROM_QUESTION:
             return "問題裡 X 貼文或表情貼圖的圖"
         if picture.kind == PREVIEW:
-            return f"聊天紀錄 {label(picture.source)} 那行的連結預覽{preview_note(len(picture.frames))}"
-        partly = partly_attached(pictures, position)
-        return f"聊天紀錄 {label(picture.source)} 那行貼的{moving}" + (f"（{partly}）" if partly else "")
+            what = f"聊天紀錄 {head(picture.source)} 那行的連結預覽{preview_note(len(picture.frames))}"
+            clues = [said(picture.source)]
+        else:
+            what = f"聊天紀錄 {head(picture.source)} 那行貼的{moving}"
+            clues = [said(picture.source), partly_attached(pictures, position)]
+        clues = [clue for clue in clues if clue]
+        return what + (f"（{'；'.join(clues)}）" if clues else "")
 
     lines = picture_list(pictures, origin)
     unseen_text = unseen_line(unseen)
