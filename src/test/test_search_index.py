@@ -11,7 +11,7 @@
     （不替新文章加分）；這份「近期」名單也守呼叫端給的日期範圍
   - 新文章、改過的、刪掉的，下一次搜尋前都會跟上；只被「看過」（時間戳變了、內容沒變）的不重建
   - **絕不寫 scraper 的資料庫**（articles.db 是使用者資料，只能唯讀開）
-  - 讀全文時帶上 PTT 推文、巴哈留言，並分頁
+  - 讀全文時帶上 PTT 推文、巴哈留言，並分頁；照預設的每頁字數，約五千字的官方公告一頁就回完（模型幾乎不翻第二頁）
   - 一次搜尋超過門檻秒數，就把每一步（同步、向量、關鍵字、重排）花的時間寫進 log；快的不寫
   - 索引檔是好幾個行程共用的：索引裡有這個行程不認得的來源就略過；搜尋不排在同一行程正在跑的同步後面，
     別的行程握著寫入鎖時照樣用現有的資料搜尋
@@ -658,6 +658,18 @@ class FetchTests(SearchIndexTestBase):
 
         self.assertNotIn("<p>", doc.text)
         self.assertIn("第一段", doc.text)
+
+    def test_long_announcement_comes_back_in_one_page_by_default(self):
+        # 模型幾乎不翻第二頁：約五千字的官方公告照預設的每頁字數要一次回完，放在最後的那段也在
+        paragraphs = [f"<p>第{i:03d}段，卡池說明與活動規則的補充內容寫在這裡。</p>" for i in range(1, 191)]
+        self.db.article(1, "卡池公告", "<div>" + "".join(paragraphs) + "<p>第三把武器寫在公告最後</p></div>")
+        index = SearchIndex(index_path=self.index_path, articles_db_path=self.db.path, sync_min_interval_seconds=0)
+
+        doc = index.fetch("article:1")
+
+        self.assertGreater(len(doc.text), 4500)
+        self.assertEqual(doc.total_pages, 1)
+        self.assertIn("第三把武器寫在公告最後", doc.text)
 
     def test_unknown_or_malformed_id_raises(self):
         index = self.make_index()

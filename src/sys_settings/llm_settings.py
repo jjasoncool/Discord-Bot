@@ -706,7 +706,7 @@ class AskAIIntelSettings(BaseSettings):
     search_limit: int = 6
     #: fetch 的全文最多給模型幾個字（PTT、巴哈的留言很長，而且是任何人都能寫的內容）。
     #: search-mcp 每頁的字數（SEARCH_SETTINGS.fetch_page_chars）不能超過這個值，否則每頁後段永遠讀不到
-    fetch_max_chars: int = 2500
+    fetch_max_chars: int = 6000
     #: 怎麼用情報工具的規則：只在真的有工具時接在系統提示詞後面（改檔即生效）
     rules_path: str = prompt_file("askai_intel_rules.txt")
 
