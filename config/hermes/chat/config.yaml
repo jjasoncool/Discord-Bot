@@ -112,7 +112,7 @@ mcp_servers:
       include: [read_images]
       resources: false
       prompts: false
-  # Claude 做檔（只給乾爹串）：工具收單就回、檔在 bot 背景做，timeout 只等收單
+  # Claude 做檔（給乾爹串與 /askai 高階）：工具收單就回、檔在 bot 背景做，timeout 只等收單
   bot_docs:
     url: "http://discord-bot:5100/mcp"
     headers:
