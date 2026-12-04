@@ -21,6 +21,9 @@
     輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
     Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算；沒設轉送權杖就不掛路由
     對話工作帶的附圖（Hermes 直接放進主請求）原樣送上游、工具照樣把關。
+    標頭帶的是登記的別名時，log 與群主的除錯檔寫的還是 bot 自己的工作編號；本文不是 JSON（巢狀太深、解不開的
+    也算）或太大：認不得的工作回 403、通知群主，認得的回 400／413 並記在那件上，總開關關著時先照總開關擋；總開關
+    關著時認不得的工作不通知群主。
     對話工作叫 bot 的工具：號碼牌的鍵只算工具宣告裡型別是字串的參數（做檔的 formats 被 Hermes 從字串改成陣列照樣認得）；
     讀不懂的工具參數 log 只記長度、不記內容；/askai 高階的請求帶了做檔工具（這一題沒給做檔）轉送前拿掉、不拒絕
     對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
@@ -388,6 +391,8 @@ class RealGateTests(unittest.IsolatedAsyncioTestCase):
 RELAY_KEY = "relay-key-abcdef0123456789"
 CLAUDE_MODEL = "claude-x-1"
 JOB = "job_0001"
+#: 登記成別名的另一個標頭值（Hermes 實際帶的多半是這種）
+ALIAS = "gwk_0123456789abcdef01234567"
 RELAY_HEADERS = {"x-api-key": RELAY_KEY, "anthropic-version": "2023-06-01", "X-Bot-Job": JOB,
                  "anthropic-beta": "fast-mode-2026-01-01,interleaved-thinking-2025-05-14"}
 PRICES = {CLAUDE_MODEL: ClaudeModelPrice(input=2, output=10, cache_read=0.1, cache_write_5m=2.5, cache_write_1h=4)}
@@ -612,6 +617,63 @@ class RelayAccessTests(RelayTestBase):
         self.assertEqual(403, response.status)
         self.assertEqual("false", response.headers.get("x-should-retry"))
         self.assertEqual([], self.alerts, "被叫停的工作收尾中打進來，不是設定錯誤")
+        self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []))
+
+    async def test_logs_name_the_bots_job_id_when_the_header_is_an_alias(self):
+        self.jobs.register(JOB, self.job, aliases=(ALIAS,))
+        with self.assertLogs(llm_proxy.logger, "INFO") as logs:
+            response = await self.post(self.body(temperature=0.7), headers={**RELAY_HEADERS, "X-Bot-Job": ALIAS})
+            await self.settled()
+            await asyncio.sleep(0)
+        self.assertEqual(200, response.status)
+        (dropped,) = [line for line in logs.output if "拿掉或改了" in line]
+        self.assertIn(f"job={JOB}", dropped, "照這個編號才對得到 bot 其他的紀錄")
+        self.assertNotIn(ALIAS, "\n".join(logs.output), "標頭的值不進 log")
+
+    async def test_an_unknown_job_with_an_unreadable_body_is_still_refused_as_unknown(self):
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.client.post("/sponsor/v1/messages", data=b"{",
+                                              headers={**RELAY_HEADERS, "X-Bot-Job": "job_9999"})
+        self.assertEqual(403, response.status)
+        self.assertEqual("沒有對應的工作", (await response.json())["error"]["message"])
+        self.assertEqual([("claude_relay", "unattributed")], [a[:2] for a in self.alerts], "本文讀不懂也要通知群主：不是哪件工作的請求")
+
+    async def test_an_unknown_job_while_the_master_switch_is_off_raises_no_alert(self):
+        self.switch.claude_mode = "off"
+        response = await self.post(headers={**RELAY_HEADERS, "X-Bot-Job": "job_9999"})
+        self.assertEqual(403, response.status)
+        self.assertEqual("線上模型暫停中", (await response.json())["error"]["message"])
+        self.assertEqual([], self.alerts, "總開關關著時不拿認不得的工作吵群主")
+
+    async def test_a_known_job_with_an_unreadable_body_gets_the_error_recorded_on_it(self):
+        self.relay.settings = self.relay.settings.model_copy(update={"proxy_max_body_bytes": 4096})
+        for data, status in ((b"{", 400), (json.dumps(self.body(pad="x" * 8192)).encode(), 413)):
+            with self.subTest(status=status):
+                self.job.failure = None
+                response = await self.client.post("/sponsor/v1/messages", data=data, headers=RELAY_HEADERS)
+                self.assertEqual(status, response.status)
+                self.assertEqual(("claude_unavailable", "bad_request"), self.job.failure)
+        self.switch.claude_mode = "off"
+        response = await self.client.post("/sponsor/v1/messages", data=b"{", headers=RELAY_HEADERS)
+        self.assertEqual(403, response.status, "總開關關著時先照總開關擋")
+        self.assertEqual(("claude_off", None), self.job.failure)
+        self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []))
+
+    async def test_a_body_nested_too_deep_to_parse_is_an_unreadable_body(self):
+        nested = b"[" * 20000 + b"]" * 20000
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            response = await self.client.post("/sponsor/v1/messages", data=nested,
+                                              headers={**RELAY_HEADERS, "X-Bot-Job": "job_9999"})
+            self.assertEqual(403, response.status, "解不開的本文不能讓認不得的工作變成伺服器錯誤")
+        self.assertEqual("沒有對應的工作", (await response.json())["error"]["message"])
+        self.assertEqual([("claude_relay", "unattributed")], [a[:2] for a in self.alerts])
+        response = await self.client.post("/sponsor/v1/messages", data=nested, headers=RELAY_HEADERS)
+        self.assertEqual(400, response.status)
+        self.assertEqual(("claude_unavailable", "bad_request"), self.job.failure, "認得的那件：記成本文讀不懂")
+        self.switch.claude_mode = "off"
+        response = await self.client.post("/sponsor/v1/messages", data=nested, headers=RELAY_HEADERS)
+        self.assertEqual(403, response.status)
+        self.assertEqual(("claude_off", None), self.job.failure, "總開關關著時先照總開關擋")
         self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []))
 
     async def test_only_the_jobs_model_is_allowed(self):
@@ -1473,6 +1535,13 @@ class RelayPromptLogTests(RelayTestBase):
             self.assertIn(expected, text)
         for secret in ("QUJDREVGRw==", "長長的說明", RELAY_KEY, "real-sponsor-key"):
             self.assertNotIn(secret, text, "圖不貼 base64、工具只列名稱、金鑰不寫")
+
+    async def test_the_dump_names_the_bots_job_id_when_the_header_is_an_alias(self):
+        self.jobs.register(JOB, self.job, aliases=(ALIAS,))
+        await (await self.post(self.asked(), headers={**RELAY_HEADERS, "X-Bot-Job": ALIAS})).read()
+        text = self.log.read_text(encoding="utf-8")
+        self.assertIn(f"job={JOB}", text)
+        self.assertNotIn(ALIAS, text)
 
     async def test_only_the_latest_request_is_kept(self):
         await (await self.post(self.asked(system="第一份"))).read()

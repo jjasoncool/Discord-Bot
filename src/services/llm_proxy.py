@@ -16,7 +16,8 @@
   Anthropic 的模型（不花錢，狀態面板「Claude API」的重測用）。`owner_id=` 給了群主，群主自己的工作每次送出的請求
   覆寫進 `relay_prompt_log_path`（`prompt_dump(body, job_id=)`：圖不貼 base64、工具只列名稱；別人的工作不寫）。
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
-  bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。
+  bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。標頭帶的值（工作編號或登記的別名）查工作用
+  `get(值)`，連 bot 自己的工作編號一起要用 `find(值)`。
 - `prepare_relay_body(body)`／`relay_betas(raw, binding=)`：轉送前一定做的刪改。
 - `note_upstream_error(status, data, workspace, via=)`：Anthropic 回錯時分類、帳號類的通知群主（`via` 寫哪一種請求）、
   記 Claude 狀態；回錯誤種類。轉送端點與做檔共用。
@@ -39,6 +40,9 @@
 - Claude 轉送端點：只認 `HERMES_RELAY_KEY`，放在 `x-api-key` 或 `Authorization: Bearer` 都收（Hermes 映像裡的
   anthropic 套件 0.x 送前者、2.x 改送後者，升級後不必改這裡；比對寫法跟網搜轉送同一份）；工作編號在 `relay_job_header`
   （Hermes 的 `session_affinity_header`），沒有或不認得就拒絕並通知群主，不扣任何人的額度；模型只放行那件工作選的。
+  認到工作之後，log 與群主的除錯檔寫 bot 自己的工作編號，不寫標頭的值（Hermes 帶的多半是別名）。
+  拒絕的順序：金鑰不符 → 工作區沒金鑰 → 總開關關著 → 工作剛結束 → 認不得的工作 → 本文太大或不是 JSON → 其餘檢查；
+  所以總開關關著時認不得的工作不通知群主，本文讀不懂的錯記在認到的那件上（巢狀太深、解不開的本文也算不是 JSON）。
   每次都做一樣的刪改：拿掉取樣參數（新模型收到就 400）、快速模式與指定地區（加價）、Anthropic 代連 MCP 與程式執行容器、
   官方換手重試、伺服器端工具（網搜、抓網頁、跑程式：會繞過網搜備援每天的次數與名字檢查；Hermes 也認不得那些回應區塊）；強制
   叫工具改成 auto（新模型收到就 400）；思考是 adaptive（或沒寫）就補「對不上的思考區塊丟掉、不要 400」（新帳號改過
@@ -525,9 +529,16 @@ class RelayJobs:
         at = self._recent.get(key)
         return at is not None and self._clock() - at < _RECENT_SECONDS
 
+    def find(self, key: str) -> Optional[tuple[str, RelayJob]]:
+        """標頭帶的值 → （工作編號, 工作）：工作編號或別名都認得；回的是 bot 自己的工作編號，不是標頭的值。"""
+        job_id = self._aliases.get(key, key)
+        job = self._jobs.get(job_id)
+        return (job_id, job) if job is not None else None
+
     def get(self, key: str) -> Optional[RelayJob]:
         """標頭帶的值 → 工作：工作編號或別名都認得。"""
-        return self._jobs.get(self._aliases.get(key, key))
+        found = self.find(key)
+        return found[1] if found is not None else None
 
     def count(self) -> int:
         return len(self._jobs)
@@ -974,8 +985,12 @@ class ClaudeRelay:
         if not self._authorized(request):
             logger.warning("Claude 轉送：金鑰不符 remote=%s", request.remote)
             return _anthropic_error(401, "authentication_error", "金鑰不符", retry=False)
-        job_id = request.headers.get(self.settings.relay_job_header, "")
-        job = self.jobs.get(job_id)
+        value = request.headers.get(self.settings.relay_job_header, "")
+        # 本文只能讀一次，後面都用這一份；讀壞了的錯等過了前面幾道拒絕才回
+        body, bad = await self._read_body(request)
+        found = self.jobs.find(value)
+        # 之後一律用 bot 自己的工作編號：標頭帶的多半是別名，跟其他紀錄對不起來
+        job_id, job = found or (value, None)
         known = job if job is not None and job.charge.workspace == workspace else None
         api_key = self._workspace_key(workspace)
         if not api_key:
@@ -984,8 +999,8 @@ class ClaudeRelay:
         if switches.current().claude_mode != "on":
             # 總開關關著：所有送 Claude 的請求都擋（排著、跑著的 Hermes 工作也一樣停下）
             return _failed(known, "claude_off", None, _anthropic_error(403, "permission_error", "線上模型暫停中", retry=False))
-        if job is None and self.jobs.recently_finished(job_id):
-            logger.info("Claude 轉送：工作已經結束，拒絕收尾中的請求 job=%r", job_id[:60])
+        if job is None and self.jobs.recently_finished(value):
+            logger.info("Claude 轉送：工作已經結束，拒絕收尾中的請求 job=%r", value[:60])
             return _anthropic_error(403, "permission_error", "這件工作已經結束", retry=False)
         if job is None or job.charge.workspace != workspace:
             logger.warning("Claude 轉送：認不得的工作 workspace=%s job=%r", workspace, job_id[:60])
@@ -993,15 +1008,8 @@ class ClaudeRelay:
                               "Hermes 打 Claude 沒帶認得的工作編號，已拒絕、沒有扣額度；看 Hermes 的 session_affinity_header 設定",
                               severity="warning")
             return _anthropic_error(403, "permission_error", "沒有對應的工作", retry=False)
-        try:
-            raw = await request.clone(client_max_size=self.settings.proxy_max_body_bytes).read()
-            body = json.loads(raw)
-        except web.HTTPRequestEntityTooLarge:
-            return _failed(job, "claude_unavailable", "bad_request",
-                           _anthropic_error(413, "request_too_large", "請求本文太大", retry=False))
-        except ValueError:
-            return _failed(job, "claude_unavailable", "bad_request",
-                           _anthropic_error(400, "invalid_request_error", "請求本文不是 JSON", retry=False))
+        if bad is not None:
+            return _failed(job, "claude_unavailable", "bad_request", bad)
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
             return _failed(job, "claude_unavailable", "bad_request",
                            _anthropic_error(400, "invalid_request_error", "缺少 messages", retry=False))
@@ -1071,6 +1079,17 @@ class ClaudeRelay:
         if owner and job.charge.user_id == str(owner):
             await self._write_prompt_log(body, job_id)
         return await self._forward(request, body, headers, job, job_id, reservation, input_tokens)
+
+    async def _read_body(self, request: web.Request) -> tuple[Any, Optional[web.Response]]:
+        """請求本文解成 JSON：回（本文, None）；太大或不是 JSON 回（None, 該回的錯誤），由呼叫端決定什麼時候回、
+        記在哪件工作上。"""
+        try:
+            return json.loads(await request.clone(client_max_size=self.settings.proxy_max_body_bytes).read()), None
+        except web.HTTPRequestEntityTooLarge:
+            return None, _anthropic_error(413, "request_too_large", "請求本文太大", retry=False)
+        except (ValueError, RecursionError):
+            # 巢狀太深的本文解到一半丟的是 RecursionError：一樣是讀不懂的本文，不能變成伺服器錯誤
+            return None, _anthropic_error(400, "invalid_request_error", "請求本文不是 JSON", retry=False)
 
     async def _write_prompt_log(self, body: Mapping[str, Any], job_id: str) -> None:
         """群主自己的工作：這次送給 Claude 的請求覆寫進除錯檔（只留最新一份）。別人的工作不寫：乾爹串的內容不進 bot 的紀錄。"""
