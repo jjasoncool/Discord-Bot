@@ -287,7 +287,7 @@ class PassTests(unittest.TestCase):
 
     @staticmethod
     def _its_message():
-        return SimpleNamespace(id=BOT_MSG, author=SimpleNamespace(id=BOT_ID, bot=True),
+        return SimpleNamespace(id=BOT_MSG, author=SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇紫"),
                                content="前一句", attachments=[])
 
     # ── 模型判定被惡意辱罵 ──
@@ -315,7 +315,7 @@ class PassTests(unittest.TestCase):
         self.mark_insulted.assert_not_called()
 
     def test_mentioning_it_while_replying_to_someone_else_marks_no_message(self):
-        someone = SimpleNamespace(id=31337, author=SimpleNamespace(id=OTHER, bot=False),
+        someone = SimpleNamespace(id=31337, author=SimpleNamespace(id=OTHER, bot=False, display_name="乙", name="乙"),
                                   content="我要去北海道", attachments=[])
         msg = self._message("<@1385591938438135848> 你也閉嘴", author_id=INSULTER)
         self._run(msg, directed=True, reply="[INSULT]", replied=someone)

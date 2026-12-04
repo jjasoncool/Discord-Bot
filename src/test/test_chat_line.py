@@ -2,6 +2,8 @@
 
 覆蓋 askai / ambient / 日記三條路徑共用的組行邏輯：名字錨點、時間戳（完整 vs time_only）、
 單行空白壓縮、max_len 截斷、自訂 emoji 不殘留 raw 代碼。
+發話者標籤：bot 自己的加「(你自己)」；誰幾點貼的；圖的 log 寫每張的出處（不是哪一則訊息的寫 -）；
+「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給。
 
 執行：
     cd src && python -m pytest test/test_chat_line.py -v
@@ -25,7 +27,12 @@ from llm.preprocess.chat_line import (
     fetch_recent_lines,
     format_chat_line,
     name_with_anchor,
+    picture_log,
+    posted_by,
     semantic_message_text,
+    speaker_label,
+    unseen_line,
+    unseen_note,
 )
 
 TZ8 = timezone(timedelta(hours=8))
@@ -69,6 +76,30 @@ class NameAnchorTests(unittest.TestCase):
     def test_no_id_no_anchor(self):
         author = SimpleNamespace(display_name="無id", name="無id", id="")
         self.assertEqual(name_with_anchor(author), "無id")
+
+
+class SpeakerAndPictureNoteTests(unittest.TestCase):
+    def test_the_bot_itself_is_marked(self):
+        bot = SimpleNamespace(display_name="琇紫", name="琇紫", id=555512345678)
+        self.assertEqual("琇紫#5678(你自己)", speaker_label(bot, 555512345678))
+        self.assertEqual("琇紫#5678", speaker_label(bot, 1))
+        self.assertEqual("琇紫#5678", speaker_label(bot))
+
+    def test_who_posted_and_when(self):
+        msg = _msg("看", author_name="甲", author_id=11111111)
+        self.assertEqual("甲#1111 23:30", posted_by(msg, TZ8))
+        self.assertEqual("甲#1111(你自己) 23:30", posted_by(msg, TZ8, 11111111))
+
+    def test_picture_log_names_each_source(self):
+        msg = _msg("看", author_name="甲", author_id=11111111)
+        pics = [SimpleNamespace(role="trigger", kind="attached", source=msg, frames=["a", "b"]),
+                SimpleNamespace(role="question", kind="embedded", source=None, frames=["c"])]
+        self.assertEqual("trigger/attached 甲#1111 23:30×2；question/embedded -×1", picture_log(pics, TZ8))
+
+    def test_unseen_notes_need_lines_to_name(self):
+        self.assertEqual(("", ""), (unseen_line([]), unseen_note([])))
+        self.assertEqual("聊天紀錄裡其他標 (圖) 的行（#1、#3）這次沒附，那些圖你沒看到。", unseen_line(["#1", "#3"]))
+        self.assertEqual("（聊天紀錄裡標 (圖) 的行（#2）這次都沒附，那些圖你沒看到，不要講圖裡的東西）", unseen_note(["#2"]))
 
 
 class SemanticTextTests(unittest.TestCase):

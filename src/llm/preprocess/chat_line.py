@@ -11,6 +11,9 @@
 - `semantic_message_text(msg)`：發話者自己的內容（文字、表情、@、貼圖），不含預覽與標記。
 - `name_with_anchor(author)`、`resolve_user_mentions(text, msg)`（手上只有字串時用 `mentions_to_names(text, guild)`）、
   `image_marker(msg)`。
+- `speaker_label(author, self_id=)`：發話者「名字#尾碼」，bot 自己加「(你自己)」；`posted_by(msg, tz, self_id=)`：誰幾點貼的。
+- 圖的說明（收圖本身在 `vision_image`）：`picture_log(pictures, tz)` 是 log 用的每張出處；`unseen_line(labels)`、
+  `unseen_note(labels)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明（有附其他圖時、一張都沒附時）。
 - `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
   聊天紀錄後面再編幾則。
 - `is_link_repost(msg)`、`repost_note(target)`：bot 的自動轉貼與它的標記。
@@ -53,6 +56,17 @@ def name_with_anchor(author) -> str:
     """顯示名稱 + #尾碼（見 `person_anchor`），跟人物卡、名字對照對齊，穩定分辨同名/相似的人。"""
     name = getattr(author, "display_name", None) or author.name
     return person_anchor.label(name, getattr(author, "id", "") or "")
+
+
+def speaker_label(author, self_id: int | None = None) -> str:
+    """發話者的「名字#尾碼」；是 bot 自己（`self_id`）就加「(你自己)」：模型在混合的聊天紀錄裡才認得哪幾句是它講的。"""
+    label = name_with_anchor(author)
+    return label + "(你自己)" if self_id is not None and getattr(author, "id", None) == self_id else label
+
+
+def posted_by(msg, tz: tzinfo, self_id: int | None = None) -> str:
+    """「名字#尾碼 HH:MM」：圖片清單、log 講一張圖是誰幾點貼的。"""
+    return f"{speaker_label(msg.author, self_id)} {msg.created_at.astimezone(tz).strftime('%H:%M')}"
 
 
 def bot_anchor(guild, client) -> Optional[str]:
@@ -133,6 +147,31 @@ def image_marker(msg) -> str:
     if not n:
         return ""
     return "(圖)" if n == 1 else f"(圖×{n})"
+
+
+def picture_log(pictures, tz: tzinfo) -> str:
+    """log 用：每張圖的出處（哪一種、誰幾點、幾幀），查「它到底看了哪張」時不必回頭拼；不是哪一則訊息的寫 `-`。"""
+    return "；".join(
+        f"{pic.role}/{pic.kind} {posted_by(pic.source, tz) if pic.source is not None else '-'}×{len(pic.frames)}"
+        for pic in pictures
+    )
+
+
+def unseen_line(labels: list[str]) -> str:
+    """圖片清單上的一句：聊天紀錄裡其他標 `(圖)` 的行（`labels` 是那幾行的稱呼）這次沒附。沒有就回空字串。"""
+    if not labels:
+        return ""
+    return f"聊天紀錄裡其他標 (圖) 的行（{'、'.join(labels)}）這次沒附，那些圖你沒看到。"
+
+
+def unseen_note(labels: list[str]) -> str:
+    """一張圖都沒附、聊天紀錄裡卻有標 `(圖)` 的行時，接在最新那則（問題）後面的說明。沒有就回空字串。
+
+    圖片清單只在有附圖時才給；沒附的時候模型照樣看得到「回覆那張圖」的對話，卻不知道自己沒看到圖，會照著講圖裡的東西。
+    """
+    if not labels:
+        return ""
+    return f"（聊天紀錄裡標 (圖) 的行（{'、'.join(labels)}）這次都沒附，那些圖你沒看到，不要講圖裡的東西）"
 
 
 # markdown 連結 `[文字](網址)`：fixupx 的描述用它放按讚、轉推的連結
@@ -245,9 +284,7 @@ def format_chat_line(
       標記都接在截斷之後：內容再長也不能把它們截掉。
     - note：再接在最後的說明（插話給改過的訊息附「（改過，原本打：…）」）。
     """
-    name = name_with_anchor(msg.author)
-    if self_id is not None and getattr(msg.author, "id", None) == self_id:
-        name += "(你自己)"
+    name = speaker_label(msg.author, self_id)
     text = semantic_message_text(msg)
     if compact:
         text = " ".join(text.split())
@@ -317,9 +354,7 @@ def _earlier_reply_suffix(msg, self_id: int | None) -> str:
     author = getattr(target, "author", None)
     if author is None:
         return " ↩(較早)"
-    who = name_with_anchor(author)
-    if self_id is not None and getattr(author, "id", None) == self_id:
-        who += "(你自己)"
+    who = speaker_label(author, self_id)
     return f" ↩(較早：{who}{' 的圖' if image_marker(target) else ''})"
 
 

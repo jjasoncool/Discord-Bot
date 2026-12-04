@@ -90,10 +90,15 @@ from llm.preprocess.chat_line import (
     link_previews,
     mentions_to_names,
     name_with_anchor,
+    picture_log,
+    posted_by,
     preview_images,
     reply_suffix,
     repost_note,
     semantic_message_text,
+    speaker_label,
+    unseen_line,
+    unseen_note,
 )
 from llm.preprocess import person_anchor
 from llm.preprocess.external_emoji import external_emoji_context
@@ -122,6 +127,7 @@ from llm.preprocess.vision_image import (
     partly_attached,
     picture_frames,
     picture_list,
+    unseen_pictures,
     vision_attachments,
 )
 from llm.logger_factory import get_or_create_file_logger
@@ -790,10 +796,9 @@ def _picture_list(pics: list[Picture], trigger: discord.Message, thread_map: dic
     line_of = {m.id: no for no, m in thread_map.items()}
     lines = picture_list(pics, lambda position, pic: _picture_origin(pic, pics, position, trigger, thread_map, line_of,
                                                                       directed))
-    attached = {pic.source.id for pic in pics if pic.kind == ATTACHED}
-    unseen = [f"#{no}" for no, m in sorted(thread_map.items()) if m.id not in attached and image_marker(m)]
+    unseen = unseen_line(_unseen(pics, thread_map))
     if unseen:
-        lines.append(f"聊天紀錄裡其他標 (圖) 的行（{'、'.join(unseen)}）這次沒附，那些圖你沒看到。")
+        lines.append(unseen)
     if directed:
         # 這些圖是為了發問的人收的（他貼的、他回覆的、沿著他回覆的那串找到的、他在問的）：不能叫模型避開他
         lines.append("講圖裡的東西之前，先對一下那張是誰貼的、誰回覆過它。發問的人問的是哪一張就講哪一張；跟他問的無關的圖，不要拿來回他。")
@@ -803,18 +808,14 @@ def _picture_list(pics: list[Picture], trigger: discord.Message, thread_map: dic
     return "\n".join(lines)
 
 
-def _unseen_pictures_note(pics: list[Picture], thread_map: dict) -> str:
-    """一張圖都沒附、聊天紀錄裡卻有標 `(圖)` 的行時，接在最新那則後面的說明。
+def _unseen(pics: list[Picture], thread_map: dict) -> list[str]:
+    """聊天紀錄裡貼了圖、這次卻沒附的那幾行的編號（`#N`）。"""
+    return unseen_pictures(((f"#{no}", m) for no, m in sorted(thread_map.items())), pics)
 
-    圖片清單只在有附圖時才給。沒附的時候模型照樣看得到「↩ 回覆那張圖」的對話，卻不知道自己沒看到圖，
-    會照著講圖裡的東西。
-    """
-    if pics:
-        return ""
-    unseen = [f"#{no}" for no, m in sorted(thread_map.items()) if image_marker(m)]
-    if not unseen:
-        return ""
-    return f"（聊天紀錄裡標 (圖) 的行（{'、'.join(unseen)}）這次都沒附，那些圖你沒看到，不要講圖裡的東西）"
+
+def _unseen_pictures_note(pics: list[Picture], thread_map: dict) -> str:
+    """一張圖都沒附、聊天紀錄裡卻有標 `(圖)` 的行時，接在最新那則後面的說明（見 `chat_line.unseen_note`）。"""
+    return "" if pics else unseen_note(_unseen(pics, thread_map))
 
 
 def _picture_origin(
@@ -832,9 +833,7 @@ def _picture_origin(
     else:
         where = "更早的一則（不在上面的聊天紀錄裡）"
 
-    me = _self_id(trigger.guild)
-    name = name_with_anchor(source.author) + ("(你自己)" if me is not None and source.author.id == me else "")
-    posted = f"{name} {source.created_at.astimezone(APP_TZ).strftime('%H:%M')}"
+    posted = posted_by(source, APP_TZ, _self_id(trigger.guild))
     frames = len(pic.frames)
     if pic.kind == ATTACHED:
         what = f"{posted} 貼的" + (f"動圖，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "")
@@ -1098,15 +1097,6 @@ async def _window_pictures(
         and (asking or _took_part(trigger.author.id, m, trigger, thread_map))
     ]
     return await collect_pictures(budget, [*own, *discussed])
-
-
-def _picture_log(pics: list[Picture]) -> str:
-    """log 用：每張圖的出處（哪一種、誰、幾點、幾幀），查「它到底看了哪張」時不必回頭拼。"""
-    return "；".join(
-        f"{pic.role}/{pic.kind} {name_with_anchor(pic.source.author)} "
-        f"{pic.source.created_at.astimezone(APP_TZ).strftime('%H:%M')}×{len(pic.frames)}"
-        for pic in pics
-    )
 
 
 # per-channel 序列處理狀態：同頻道同時只有一個 ambient 在跑。生成期間進來的訊息不平行觸發，
@@ -1821,9 +1811,8 @@ async def _gather_inputs(
             # 連結預覽、自動轉貼的標記接在截斷之後：網址再長也不能把影片內容截掉
             reply_link_note, reply_previews = await _link_preview_context(bot, replied_msg)
             replied_preview = PictureSource(replied_msg, _REPLIED, PREVIEW, remote=reply_previews)
-            replied_to_from = name_with_anchor(replied_msg.author)
-            if replied_msg.author.id == _self_id(message.guild):
-                replied_to_from += "(你自己)"   # 跟聊天紀錄裡她自己那幾行同一個標記，不然要自己對尾碼才知道是在回她
+            # 是她自己那句就標「(你自己)」：跟聊天紀錄裡她自己那幾行同一個標記，不然要自己對尾碼才知道是在回她
+            replied_to_from = speaker_label(replied_msg.author, _self_id(message.guild))
             replied_to_text = rtext + reply_link_note
             misread = await _misread_note(message, replied_msg, thread_map) if directed else ""
             if misread:
@@ -1865,7 +1854,7 @@ async def _gather_inputs(
     if unseen_note:
         latest_notes = [*latest_notes, unseen_note]
     if pics:
-        logger.info("ambient 附圖 trace=%s：%s", trace_id, _picture_log(pics))
+        logger.info("ambient 附圖 trace=%s：%s", trace_id, picture_log(pics, APP_TZ))
     image_payload: Optional[list[str]] = picture_frames(pics) or None
 
     prompt_text, chat_context, asker_for_bundle = _frame_latest(
