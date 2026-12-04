@@ -19,6 +19,8 @@ Python / asyncio / discord.py / Telethon / asyncpg；程式在 `src/`，跑在 d
 - 容器內完整測試全綠（主機沒有 discord 套件）：
   `docker exec -w /app discord-bot python -m unittest discover -s test -t . -p 'test_*.py'`
   （同 `make test`；啟動 gate 只跑 `src/test/gate.py` 列的守衛、import 解析與設定載入，新的守衛要加進那張清單；lint 與型別檢查 `make lint`、`make typecheck`，工具在 `requirements-dev.txt`）
+  改了 `scripts/` 底下的 Python，或改了它們依賴的 bot 端名字（`time_settings.busy_hours` 的名字、參數與印出的時段名稱，`admin_status.BACKUP_RERUN`，compose 的服務與容器名稱），在主機的 repo 根目錄也跑它們的測試（系統的 python3；容器裡看不到 `scripts/`；升級指令的約定測試唯讀地問正在跑的 bot、bot 不健康就略過，改了 `busy_hours` 要等 bot 重啟後再跑）：
+  `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/test`
   新增的測試要故意改壞一次程式，確認它會紅。
 - 回寫 `AI_HANDOFF_AND_TODO.md`：已定案的決定與理由、**還沒定案的問題（選項＋建議）**、狀態、盤點紀錄。討論或 grill 的**每一輪**都回寫，不只定案時。寫法規則在該檔開頭。
 - 等使用者明說才 commit。訊息用英文 conventional commits，body 3～5 點 `- ` 條列，不加 Co-Authored-By。
@@ -182,12 +184,13 @@ Python / asyncio / discord.py / Telethon / asyncpg；程式在 `src/`，跑在 d
 - 新增欄位或改介面時，列出所有牽動點並逐一確認。
 - 細項設定放 `sys_settings/` 的 pydantic settings（frozen）；功能開關放 `settings/switches.json`（見共用元件表）。
 - **分層方向**（`src/test/test_layering.py` 守衛，啟動 gate 會跑）：基礎（`utils/`、`sys_settings/`、`settings/`、`constants`）← 技術 ← 服務 ← 功能 ← 介面（`commands/`、`discord_bot.py`、`music/`），import 只能指向同層或更下層，函式內的延遲 import 也算。`llm/` 與 `services/` 各自橫跨三層（`services/`＝服務，但 `relay`／`events`／`community`／`notify_server` 是功能；`llm/`＝LLM 技術，但 `ambient`、`persona/agent`、`emoji_autofill`、`store_chat` 是功能，`member_profile_store`、`context_retriever`、`llm_service` 的零件是服務），所以分類寫在那個測試的 `LAYERS` 表，到子資料夾／模組。新資料夾要先登記層級；下層需要上層的東西，由上層交進來（介面、callback），不往上 import。跨容器（`scraper/`、`telegram_scraper/`）的 import 一律不准，現有例外列在 `CROSS_CONTAINER_ALLOWED` 並寫理由。**技術層與服務層不可 import discord**（`if TYPE_CHECKING:` 裡的型別註解不算）：要 Discord 物件就由功能層或介面層傳進來，向 Discord 要資料的那段寫在呼叫端；功能層與介面層是 Discord 應用本身，可以；基礎層只有列在 `DISCORD_HELPERS_IN_BASE` 的 Discord 工具（`utils.utils`、`discord_content`、`discord_threads`、`dm_notifier`、`panel_bump`、`channel_registry`）可以。
+- 腳本在哪裡執行就放哪裡：主機上跑的（只用標準庫、不 import 專案模組；容器重啟、不齊全時也要能用）放根目錄 `scripts/`；容器裡跑、會 import 專案模組的工具放 `src/scripts/`。
 
 ## 測試
 
-- 單元測試放 `src/test/test_<功能>.py`，檔案開頭寫「守的底線」。斷言使用者看得到的約定（誰被 @、何時發、刪了哪則）；文案只比對關鍵資訊。
+- 單元測試放 `src/test/test_<功能>.py`（`scripts/` 底下腳本的測試放 `scripts/test/`、在主機跑，指令在「收工」），檔案開頭寫「守的底線」。斷言使用者看得到的約定（誰被 @、何時發、刪了哪則）；文案只比對關鍵資訊。
 - 需要真實服務的放 `src/test/integration/it_*.py`，不進啟動 gate，手動執行。
-- 測試會自動把 log 寫到 `/logs/test_run.log`，正式 log 不受影響。
+- 容器裡的測試會自動把 log 寫到 `/logs/test_run.log`，正式 log 不受影響。
 - 靠時間的邏輯（租約到期、排隊上限、相簿安靜期）看時間、睡覺要經過可換的名字（`gpu_gate._clock`／`_async_sleep`、轉發 worker 的 `_clock`／`_sleep`），測試換成 `test.fake_clock.FakeClock`，不要真的 sleep。流程裡夾著真的執行緒 IO（aiosqlite、to_thread）換不成假時鐘的，掛 `@timing_sensitive`（`test/__init__.py`）：啟動 gate 設了 `APP_STARTUP_GATE=1` 會跳過、手動與 CI 照跑。容器啟動時負載高，靠真實時間的測試會把幾十毫秒的誤差判成失敗，bot 就多等一輪 gate。
-- 突變測試複製到容器的 `/tmp` 做，只複製需要的目錄（`/app/telegram_scraper` 有 30 GB）；設 `PYTHONDONTWRITEBYTECODE=1` 並先清 `__pycache__`——同一秒內改壞又還原、檔案大小不變時，Python 會沿用改壞的 `.pyc`，結果不可信。
+- 突變測試複製到容器的 `/tmp` 做，只複製需要的目錄（`/app/telegram_scraper` 有 30 GB）；設 `PYTHONDONTWRITEBYTECODE=1` 並先清 `__pycache__`——同一秒內改壞又還原、檔案大小不變時，Python 會沿用改壞的 `.pyc`，結果不可信。`scripts/` 的測試在主機另開一個資料夾複製來改壞（容器裡看不到 `scripts/`）。
 - 在副本跑完整測試（例：驗拆開的 commit 各自過不過）：只排除資料（`telegram_scraper/media`、`telegram_scraper/session`、`music/cache`、`scraper` 的 `.db` 與 `data/`），程式一個都不能少（`music/` 有程式）；`APP_ROOT` 設成副本的路徑，不然守衛掃的是 `/app` 的檔案，會報一堆和改動無關的失敗。
