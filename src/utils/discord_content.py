@@ -10,6 +10,9 @@
   - 長文：`split_message`、`DISCORD_MESSAGE_LIMIT`。
   - 回覆：`ReplySender(channel, targets, log=)`（回覆一串回覆對象中第一則還在的，可當 `send_model_text` 的送出函式）、
     `reply_target_gone(exc)`（Discord 說要回覆的那則不在了）、`sent_ids(messages)`（送出去的那幾則的 id）。
+  - 讀訊息：`referenced_message(channel, reference, cached=, what=, log=)`（回覆指到的那則：Discord 一起附上的、呼叫端
+    手上的（`cached(id)`），都沒有才讀一次；已刪、讀不到回 None）、`message_by_id(channel, message_id, cached=, what=,
+    log=)`（只有 id 時）。
   - 畫面：`edit_screen`、`guarded_screen`、`layout_text`、`message_custom_ids`。
   - 刪訊息：`delete_message(channel, message_id, what=, log=)` → `Deletion`（照 id 刪一則：找不到算已經刪了，
     其他錯誤（Discord 回錯、連線斷、逾時）記警告、回 `failed`，不往外丟）；`sweep_bot_messages(channel, pick, what=,
@@ -35,6 +38,8 @@
   - 翻頻道找 bot 自己的某種訊息再逐則刪只走 `sweep_bot_messages`（守衛擋自己寫翻 `history`／`pins` 再刪的迴圈，
     含先存成變數、先收進清單再刪，以及 `purge`）：頻道不在、讀不到、缺權限、沒有成員快取、刪不掉各有各的意思，
     各寫一份時總有一份接錯。
+  - 讀回覆指到的那則只走 `referenced_message`（守衛擋同一個檔又讀 `reference.resolved` 又自己 `fetch_message`）：
+    各寫一份時，有的漏看 Discord 已經附上的那份、多打一次 API，有的漏接連線錯誤，已刪的也白讀一次。
   - 讀頻道讀不到跟刪不掉分開回：讀不到時不知道有沒有舊的，講成「沒刪掉」會讓人去找已經刪掉的訊息。沒有成員快取
     （`guild.me` 是 None）時認不出哪些是 bot 貼的，也算沒辦法確認（`UNRECOGNIZED`），不算刪不掉。
   - 讀頻道之前先看權限：缺「讀取訊息歷史」時 Discord 讀最近的訊息與釘選不報錯、回空清單，不先看就會當成本來就沒有；
@@ -212,6 +217,36 @@ def merge_read_failures(*kinds: str) -> str:
         if kind in failed:
             return kind
     return READ_FAILED if failed else ""
+
+
+async def message_by_id(channel, message_id, *, cached: Optional[Callable[[int], Any]] = None, what: str,
+                        log: logging.Logger = logger):
+    """`channel` 裡的某一則：先看 `cached(id)`（呼叫端手上的，例如 bot 的訊息快取、讀到的前文），沒有才讀一次。
+    讀不到（找不到、沒權限、Discord 出錯、連線斷、逾時）記 INFO（`log` 給呼叫端自己的 logger）、回 None，不往外丟。"""
+    found = cached(message_id) if cached is not None else None
+    if found is not None:
+        return found
+    try:
+        return await channel.fetch_message(message_id)
+    except DISCORD_IO_ERRORS as e:
+        log.info("讀不到%s message_id=%s：%s", what, message_id, str(e) or type(e).__name__)
+        return None
+
+
+async def referenced_message(channel, reference, *, cached: Optional[Callable[[int], Any]] = None, what: str,
+                             log: logging.Logger = logger):
+    """一則訊息用 Discord 的回覆（`reference`）指到的那則：Discord 一起附上的那份優先，沒有再照 `message_by_id`
+    （`cached`、讀一次）。沒有回覆關係、讀不到回 None；Discord 附上的是「那則已刪」的記號時不讀（讀了也是找不到）。
+    只在 `channel` 裡找：回覆指到別的頻道時要不要找由呼叫端先看 `reference.channel_id`。"""
+    message_id = getattr(reference, "message_id", None)
+    if message_id is None:
+        return None
+    resolved = getattr(reference, "resolved", None)
+    if isinstance(resolved, discord.Message):
+        return resolved
+    if isinstance(resolved, discord.DeletedReferencedMessage):
+        return None
+    return await message_by_id(channel, message_id, cached=cached, what=what, log=log)
 
 
 class Deletion(NamedTuple):

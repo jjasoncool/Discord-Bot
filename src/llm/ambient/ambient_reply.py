@@ -7,7 +7,7 @@
 `llm.retrievers.chat_search`（建出只查這個頻道的聊天紀錄搜尋，交給 `ambient_search`）、
 `ambient_style_lines`（語氣參考句）、
 `llm.preprocess`（聊天行格式、人名錨點、貼文與表情描述）、`llm.storage.ai_interactions_store`（互動紀錄）、
-`llm.client.gpu_gate`（前景讓位）、`utils.discord_content`（回覆太長時切段、認出被回覆的那則已刪）。
+`llm.client.gpu_gate`（前景讓位）、`utils.discord_content`（回覆太長時切段、認出被回覆的那則已刪、讀回覆指到的那則）。
 
 介面：
 - `maybe_ambient_reply(bot, message)`：入口。硬過濾、靜默期合併 burst、判斷被點名／接續，然後交給單次評估。
@@ -144,7 +144,8 @@ from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
 from utils.link_fix import TWEET_LINK_RE
 from utils.chinese_text import model_text
-from utils.discord_content import DISCORD_MESSAGE_LIMIT, reply_target_gone, send_model_text, split_message
+from utils.discord_content import (DISCORD_MESSAGE_LIMIT, message_by_id, referenced_message, reply_target_gone,
+                                   send_model_text, split_message)
 
 logger = logging.getLogger(__name__)
 
@@ -913,26 +914,14 @@ async def _referenced_message(bot, msg: discord.Message) -> Optional[discord.Mes
 
     依序看 Discord 一起送來的那份、bot 的訊息快取，都沒有才問一次 API；沒有回覆關係、已刪或抓不到回 None。
     """
-    ref = getattr(msg, "reference", None)
-    mid = getattr(ref, "message_id", None)
-    if mid is None:
-        return None
-    resolved = getattr(ref, "resolved", None)
-    if isinstance(resolved, discord.Message):
-        return resolved
-    return await _message_by_id(bot, msg.channel, mid)
+    return await referenced_message(msg.channel, getattr(msg, "reference", None),
+                                    cached=lambda mid: _cached_message(bot, mid), what="回覆指到的那則", log=logger)
 
 
 async def _message_by_id(bot, channel, message_id: int) -> Optional[discord.Message]:
     """這個頻道的某一則訊息：先看 bot 的訊息快取，沒有才問一次 API；已刪或抓不到回 None。"""
-    cached = _cached_message(bot, message_id)
-    if cached is not None:
-        return cached
-    try:
-        return await channel.fetch_message(message_id)
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
-        logger.debug("ambient 補抓訊息失敗：%s", exc)
-    return None
+    return await message_by_id(channel, message_id, cached=lambda mid: _cached_message(bot, mid),
+                               what="插話要補的那則", log=logger)
 
 
 async def _seen_by_bot(bot, said: discord.Message) -> Optional[discord.Message]:

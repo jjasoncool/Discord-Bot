@@ -1588,7 +1588,7 @@ class _Fetched(discord.Message):
 
 
 class ReferencedMessageTests(unittest.TestCase):
-    """讀「這則回了哪一則」：Discord 一起送來的那份、bot 的訊息快取都沒有，才問 API。"""
+    """讀「這則回了哪一則」：Discord 一起送來的那份、bot 的訊息快取都沒有，才問 API；Discord 說那則已刪就不問。"""
 
     def _lookup(self, msg, *cached):
         return asyncio.run(ambient_reply._referenced_message(SimpleNamespace(cached_messages=list(cached)), msg))
@@ -1613,6 +1613,13 @@ class ReferencedMessageTests(unittest.TestCase):
 
     def test_a_message_that_replies_to_nothing_is_none(self):
         msg = _Fetched(2)
+        self.assertIsNone(self._lookup(msg))
+        msg.channel.fetch_message.assert_not_awaited()
+
+    def test_a_deleted_message_is_not_read_again(self):
+        """Discord 附上的是「那則已刪」的記號：讀了也是找不到，不打 API。"""
+        msg = _Fetched(2, ref=1, resolved=discord.DeletedReferencedMessage(
+            discord.MessageReference(message_id=1, channel_id=9)))
         self.assertIsNone(self._lookup(msg))
         msg.channel.fetch_message.assert_not_awaited()
 

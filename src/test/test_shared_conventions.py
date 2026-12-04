@@ -1353,6 +1353,27 @@ def _find_fetch_then_delete(path: Path) -> list[int]:
     return _find_fetch_then_delete_in_tree(_parse(path))
 
 
+def _reads_resolved(node: ast.AST) -> bool:
+    """`….resolved` 或 `getattr(…, "resolved", …)`：Discord 跟著回覆一起附上的那則。"""
+    if isinstance(node, ast.Attribute) and node.attr == "resolved":
+        return True
+    return (_call_name(node) == "getattr" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "resolved")
+
+
+def _find_reply_target_reads_in_tree(tree: ast.Module) -> list[int]:
+    """同一個檔又讀 Discord 附上的被回覆那則（`resolved`）、又自己 `fetch_message(`：自己寫了一份「回覆指到的那則：
+    附上的優先、沒有才讀」。看整個檔：讀的那段常拆成另一個小函式，只看同一個函式抓不到。回 `fetch_message(` 那幾行。"""
+    nodes = list(ast.walk(tree))
+    if not any(_reads_resolved(node) for node in nodes):
+        return []
+    return sorted(node.lineno for node in nodes if isinstance(node, ast.Call) and _call_name(node) == "fetch_message")
+
+
+def _find_reply_target_reads(path: Path) -> list[int]:
+    return _find_reply_target_reads_in_tree(_parse(path))
+
+
 RULES = [
     Rule(
         name="跑遍 bot 所在的伺服器、拿「主伺服器」（別人把 bot 拉進去的伺服器也在 guilds 裡，排第一個時維護會跑在別人那邊）",
@@ -1952,6 +1973,14 @@ RULES = [
         allowed=set(),
     ),
     Rule(
+        name="讀回覆指到的那則（Discord 附上的優先、沒有才讀；各寫一份時，有的漏看附上的那份多打 API、有的漏接連線錯誤、"
+             "已刪的也白讀一次）：同一個檔又讀 reference.resolved 又自己 fetch_message",
+        finder=_find_reply_target_reads,
+        canonical="utils.discord_content.referenced_message(channel, reference, cached=, what=, log=)"
+                  "（只有 id 時 message_by_id）",
+        allowed={"utils/discord_content.py"},
+    ),
+    Rule(
         name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、缺權限、沒有成員快取、刪不掉，各寫一份時總有一份接錯）"
              "：在翻的迴圈裡刪、先存成變數或收進清單再刪、purge",
         finder=_find_sweep_delete_loops,
@@ -2302,6 +2331,39 @@ class FetchThenDeleteFinderTests(unittest.TestCase):
                 await message.delete()
         """
         self.assertEqual(self._scan(src), [])
+
+
+class ReplyTargetReadFinderTests(unittest.TestCase):
+    """「讀回覆指到的那則只走 referenced_message」規則的偵測器：同一個檔讀了 `resolved`（屬性或 getattr）又自己
+    `fetch_message(` 就抓，讀的那段拆成另一個函式也抓；只讀附上的、只照 id 讀的不抓。"""
+
+    def _scan(self, src):
+        return _find_reply_target_reads_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_reading_the_attached_copy_and_fetching_in_one_file(self):
+        src = """
+            async def a(msg):
+                resolved = msg.reference.resolved
+                return resolved or await msg.channel.fetch_message(msg.reference.message_id)
+            async def b(channel, reference):
+                found = getattr(reference, "resolved", None)
+                return found or await _read(channel, reference.message_id)
+            async def _read(channel, mid):
+                return await channel.fetch_message(mid)
+        """
+        self.assertEqual(self._scan(src), [4, 9])
+
+    def test_ignores_files_that_only_do_one_of_them(self):
+        self.assertEqual(self._scan("""
+            def a(msg):
+                return getattr(getattr(msg, "reference", None), "resolved", None)
+        """), [])
+        self.assertEqual(self._scan("""
+            async def a(thread, mid):
+                return await thread.fetch_message(mid)
+            def b(inputs):
+                return inputs.resolved_question
+        """), [])
 
 
 class GuildListFinderTests(unittest.TestCase):
