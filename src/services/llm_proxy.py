@@ -1022,7 +1022,9 @@ def _missing_thinking(messages: Any, thought: set[str]) -> bool:
         if not isinstance(content, list):
             continue
         blocks = [block for block in content if isinstance(block, dict)]
-        if (any(block.get("type") == "tool_use" and block.get("id") in thought for block in blocks)
+        # id 不是字串的不是 Claude 給的那種，不拿去比（不能雜湊的值比了會出錯）
+        if (any(block.get("type") == "tool_use" and isinstance(block.get("id"), str) and block["id"] in thought
+                for block in blocks)
                 and not any(block.get("type") in _THINKING_BLOCKS for block in blocks)):
             return True
     return False

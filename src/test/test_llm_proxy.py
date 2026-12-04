@@ -19,7 +19,8 @@
     送出時換成 bot 的金鑰、拿掉取樣參數與快速模式、拿掉伺服器端工具、強制叫工具改 auto、adaptive 補思考區塊綁定與它的
     beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
     輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
-    Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算；沒設轉送權杖就不掛路由
+    Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算，歷史裡叫工具區塊的
+    id 不是字串的不看、請求照送；沒設轉送權杖就不掛路由
     對話工作帶的附圖（Hermes 直接放進主請求）原樣送上游、工具照樣把關。
     標頭帶的是登記的別名時，log 與群主的除錯檔寫的還是 bot 自己的工作編號；本文不是 JSON（巢狀太深、解不開的
     也算）或太大：認不得的工作回 403、通知群主，認得的回 400／413 並記在那件上，總開關關著時先照總開關擋；總開關
@@ -2172,6 +2173,16 @@ class RelayForwardingTests(RelayTestBase):
         with self.assertLogs(llm_proxy.logger, "WARNING"):
             await self.post(self.body(messages=self.tool_turn(call)))
         self.assertEqual([a[:2] for a in self.alerts], [("claude_relay", "thinking_stripped")])
+
+    async def test_a_tool_use_id_that_is_not_a_string_is_not_compared_and_the_request_goes_on(self):
+        """歷史裡叫工具區塊的 id 不是字串（不是 Claude 給的樣子）：不拿去比，請求照送，不能整個出錯。"""
+        call = {"type": "tool_use", "id": "t1", "name": "search", "input": {}}
+        await self.answer({"type": "thinking", "thinking": "先查", "signature": "sig"}, call)
+        for odd in ({"a": 1}, ["t1"], 7):
+            with self.subTest(odd=odd):
+                history = self.tool_turn({"type": "tool_use", "id": odd, "name": "search", "input": {}})
+                self.assertEqual(200, (await self.post(self.body(messages=history))).status)
+        self.assertEqual([], self.alerts, "那幾則不是 Claude 想過的那則：不算少了思考區塊")
 
 
 class RelayPromptLogTests(RelayTestBase):
