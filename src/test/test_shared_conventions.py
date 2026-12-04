@@ -338,7 +338,9 @@ def _find_official_media_domain(path: Path) -> list[int]:
     return hits
 
 
-_UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", "_fetch_bytes", "urlopen"}
+# collect_pictures 預設也是用 fetch_for_vision 抓
+_UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", "collect_pictures", "_fetch_bytes",
+                        "urlopen"}
 
 
 def _find_unchecked_image_downloads(path: Path) -> list[int]:
@@ -353,6 +355,35 @@ def _find_unchecked_image_downloads(path: Path) -> list[int]:
         if name in _UNCHECKED_DOWNLOADS:
             hits.append(node.lineno)
     return hits
+
+
+#: 可以只看檔名判斷「這個附件是不是模型看得懂的圖」的地方：/askai 附圖選項的那一個附件（格式不對要回發問者一句）
+_VISION_IMAGE_CHECK_ALLOWED = {("commands/llm_commands.py", "_prepare_image_payload")}
+
+
+def _find_vision_image_checks(path: Path) -> list[int]:
+    """自己拿 `is_vision_image` 數一則訊息貼了哪幾張圖。`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，一律走
+    `vision_attachments`；整個檔放行的話，同一個檔裡再掃一次附件也擋不到，所以只放行那一個函式。"""
+    return _find_vision_image_checks_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
+
+
+def _find_vision_image_checks_in_tree(tree: ast.AST, rel: str) -> list[int]:
+    allowed = {name for file, name in _VISION_IMAGE_CHECK_ALLOWED if file == rel}
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def in_allowed_function(node: ast.AST) -> bool:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in allowed:
+                return True
+        return False
+
+    hits = []
+    for node in ast.walk(tree):
+        name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+        if name == "is_vision_image" and not in_allowed_function(node):
+            hits.append(node.lineno)
+    return sorted(hits)
 
 
 #: 函式裡用到這些名字，就是在連爬蟲容器的 API（主機是程式自己組的）
@@ -1697,6 +1728,20 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py", "services/relay/telegram_filter.py"},
     ),
     Rule(
+        name="一輪給模型看的圖：收哪幾張、額度（張數、動圖、總幀數）、沒抓到的記在哪一則只有一份（插話、/askai、乾爹串"
+             "各寫一份時，乾爹串沒有動圖與幀數上限、抓不到也不講，/askai 聊天紀錄的圖一張都不收）",
+        pattern=r"\bfetch_for_vision\(",
+        canonical="llm.preprocess.vision_image.collect_pictures(PictureBudget(…), [PictureSource(…)])",
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
+        name="一則訊息貼了哪幾張可看的圖只有一份：`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，各自掃附件就會對不起來",
+        finder=_find_vision_image_checks,
+        canonical="llm.preprocess.vision_image.vision_attachments(msg)／attached_images(msg)",
+        # /askai 附圖選項的那一個附件在 finder 裡放行（只放行那個函式）
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
         name="跑子行程（ffmpeg 這類）：每一處都要有逾時、逾時要收掉行程（轉發一次只處理一則，卡住整條就停）",
         pattern=r"create_subprocess_exec\(|create_subprocess_shell\(|subprocess\.(?:run|Popen|check_output)\(",
         canonical="utils.media_probe.run_media_tool(cmd, timeout=…)",
@@ -2400,6 +2445,25 @@ class ToolCallTextFinderTests(unittest.TestCase):
             'def f(reply):\n    """回答裡夾著 <tool_call> 就不送。"""\n    return has_tool_call_text(reply)\n'
         )
         self.assertEqual(self._scan(src), [])
+
+
+class VisionImageCheckFinderTests(unittest.TestCase):
+    """「一則訊息貼了哪幾張圖只數一次」的偵測器：`is_vision_image` 只放行 /askai 附圖選項那一個函式，同一個檔的其他地方照抓。"""
+
+    SRC = (
+        "def _prepare_image_payload(self, interaction, image):\n"
+        "    if not is_vision_image(image.filename):\n"
+        "        return None\n"
+        "def _context_sources(messages):\n"
+        "    return [a for m in messages for a in m.attachments if vision_image.is_vision_image(a.filename)]\n"
+        "ok = filter(is_vision_image, names)\n"
+    )
+
+    def test_only_the_attached_picture_option_may_check_a_file_name(self):
+        self.assertEqual([5, 6], _find_vision_image_checks_in_tree(ast.parse(self.SRC), "commands/llm_commands.py"))
+
+    def test_the_same_function_name_elsewhere_is_not_let_through(self):
+        self.assertEqual([2, 5, 6], _find_vision_image_checks_in_tree(ast.parse(self.SRC), "llm/sponsor/thread_chat.py"))
 
 
 class RawUrlDedupFinderTests(unittest.TestCase):
