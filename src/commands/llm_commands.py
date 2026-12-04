@@ -603,6 +603,9 @@ def _askai_reranker():
 def _context_limits(*, has_image: bool) -> dict[str, int]:
     """聊天紀錄要抓多少、送多少。視覺請求時縮短，降低 token 與 timeout 風險。
 
+    `has_image` 只看附圖選項：聊天紀錄裡的圖是讀完聊天紀錄才收的，而且照它縮會把聊天紀錄縮到 5 則，
+    那幾張圖是誰在講什麼反而看不出來。
+
     `max_context_to_send` 在 retriever 內代表「聊天訊息數」，另會保留 1 行 header，
     所以最終 sent_count 可能是 6（1 header + 5 聊天）。
     """

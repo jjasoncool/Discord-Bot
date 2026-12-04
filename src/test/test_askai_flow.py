@@ -11,7 +11,7 @@
   - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
     → 發問者自己貼的 → 其他人的（每一組新的在前）；有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
     「[時間] 名字#尾碼」講，沒附的那幾行也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
-    一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log
+    一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
     兩種模式都檢查查詢字裡的群友名字，名字來自全伺服器加上發問者與問題裡點名的人的暱稱：設定 record 照查、
     記進回應紀錄；block 不查
@@ -1468,6 +1468,15 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f"上面那張是什麼\n\n（聊天紀錄裡標 (圖) 的行（{_label(posted)}）這次都沒附，那些圖你沒看到，"
                          "不要講圖裡的東西）", h.prompt["prompt"])
         self.assertIsNone(h.debug_kwargs["image_meta"])
+
+    async def test_pictures_in_the_chat_do_not_shrink_the_chat(self):
+        """只有附圖選項才縮聊天紀錄：聊天紀錄裡的圖照收，聊天紀錄照原本的則數送。"""
+        h = self._harness()
+        h.discord_context = _context_of(_chat_msg(1, 3333, "丙", 1, "p"))
+        self.frames = {"pic://p": ["P"]}
+        await h.run(question="這張是什麼")
+        self.assertEqual(["P"], h.prompt["images"])
+        self.assertEqual(lc.ASKAI_SETTINGS.max_context_to_send, h.discord_kwargs["max_context_to_send"])
 
     async def test_no_pictures_means_no_list(self):
         h = await self._harness().run(question="嗨")
