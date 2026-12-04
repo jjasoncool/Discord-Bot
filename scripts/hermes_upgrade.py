@@ -6,16 +6,22 @@
   上層：群主手動執行，在哪個資料夾下指令都可以：
       python3 scripts/hermes_upgrade.py check
       python3 scripts/hermes_upgrade.py upgrade [--force] [--dry-run]
-  下層：docker CLI（inspect、image ls、compose config／pull／stop／start／up、tag、進 bot 容器問兩件事）、tar。
+      python3 scripts/hermes_upgrade.py test
+  下層：docker CLI（inspect、image ls、compose config／pull／stop／start／up、tag、進 bot 容器問兩件事）、tar；
+  自己的測試（同一個 python 開的子行程）。
   時段不寫在這裡：問 bot 容器的 `sys_settings.time_settings.busy_hours`，跟 bot 自己看的是同一份設定。
   進 bot 容器問的那兩行是跟 bot 的約定：測試照 `busy_hours_command`、`version_command` 組的指令真的進去問一次。
 
 介面：
 - `main(argv=None, config=None) -> int`：照子指令跑，回 exit code。
+- `own_tests(config) -> bool`：跑 `Config.self_test`、印結果（過了幾個、花多久、略過的與原因；沒過的測試名稱），回過了沒。
+  `check`、`upgrade`（含 `--dry-run`）一開始先叫它；`test` 子指令只叫它。
+- `run_own_tests(tests=OWN_TESTS, timeout=SELF_TEST_TIMEOUT_S) -> SelfTest`：真的那隻，`Config.for_repo` 給：用現在的
+  python 開子行程跑測試檔（不寫 __pycache__）、有時限、輸出收起來，只取結果（`SelfTest.ok`、`failed`、`skipped`、`trouble`）。
 - `check(config) -> list[Problem]`：只讀的檢查，回沒過的幾項（`Problem.forceable`：`--force` 跳不跳得過）。
 - `notices(config) -> list[str]`：只提醒、不擋的事（compose 有還沒套用的變更、拉過還沒換上的映像、
   沒做完的那次升級的下一步寫在哪、之前升級留下可以刪的資料夾與映像標籤）；檢查沒過時也印。
-- `run_check(config) -> int`：`check` 子指令；印結果，回 0（可以升）或 1。
+- `run_check(config) -> int`：`check` 子指令；先跑自己的測試，再檢查、印結果，回 0（可以升）或 1。
 - `upgrade(config, *, force, dry_run) -> int`：整個升級；路徑、跑指令、時鐘、睡覺、剩餘空間、擁有者都從 `Config` 拿，
   測試換成暫存目錄與假的。
 - `rollback_lines(config, stamp, old_version, owner) -> list[str]`：退回的指令（只印出來、寫進 ROLLBACK.txt，腳本自己不跑）。
@@ -31,7 +37,11 @@
 - 順序：檢查 → 拉映像（Hermes 照常在跑）→ 映像沒變就結束 → 再檢查一次（容器也要還是一開始那個映像）→
   舊映像打標籤、建資料夾 → 停 Hermes → 打包、檢查壓縮檔 → 寫 ROLLBACK.txt → 起新版 → 等它站穩 →
   確認容器用的是新映像。停機只有停 Hermes 之後那一段。
-- `check` 與 `--dry-run` 只查不改：不跑會改東西的指令、不建任何檔；`--dry-run` 跑的查詢不超出 `check` 跑的那幾個。
+- 一開始先跑自己的測試（含進 bot 容器真的問一次的約定測試）：沒過、找不到、沒跑完都停下、回 1，`--force` 也跳不過。
+- 測試裡叫 `main`、`upgrade`、`run_check` 時，`Config.self_test` 一定換成假的；真的那隻在它開的子行程裡被叫到時
+  直接回沒跑成（環境變數 `SELF_TEST_ENV`），不會一層層再跑下去。
+- `check` 與 `--dry-run` 只查不改：不跑會改東西的指令、不建任何檔（自己的測試只在暫存目錄裡建檔、跑完清掉）；
+  `--dry-run` 跑的查詢不超出 `check` 跑的那幾個。
 - 每個外部指令都有時限。會上畫面的只有 docker 與 tar 自己印的進度與錯誤；查詢與進容器問話的輸出收起來，只取答案。
 - data/hermes 只讀（tar -c）：不寫、不搬、不刪裡面任何東西。腳本不刪東西；退回的指令照著做一次也不刪
   （做第二次會蓋掉第一次搬開的，所以那幾行寫明只做一次）。
@@ -49,6 +59,10 @@
 - 新版起來之後讀不到容器用哪個映像，不算沒升成：版本已經問得到、Hermes 在跑；做完那幾行改說映像讀不到。
 - 終端機斷線也當成中斷：畫面可能已經看不到，所以沒做完時同樣的幾行另外寫進備份資料夾。
 - 停 Hermes 之前的 Ctrl-C 也接（拉映像要好幾分鐘，最常在這時候按）：只講還沒動到 Hermes、回 1，不丟一段堆疊。
+  `check`、`test` 裡的 Ctrl-C 也一樣，只講什麼都沒動。
+- 每次都先跑自己的測試：腳本是在容器重啟、不齊全時用的，動 Hermes 之前先確認它自己與跟 bot 的約定都還對；只用標準庫，
+  幾秒跑完。約定測試在 bot 不是 healthy、Hermes 沒在跑時略過、不算沒過：那時候 `check` 自己會擋下。
+- 直接建的 `Config`（沒經 `for_repo`）跑測試的那隻手一律回沒過：寧可擋下，也不要沒跑測試就升。
 """
 from __future__ import annotations
 
@@ -120,12 +134,52 @@ POLL_SECONDS = 5
 TIMED_OUT = 124
 NOT_RUN = 127
 
+#: 這支腳本自己的測試
+OWN_TESTS = Path(__file__).resolve().parent / "test" / "test_hermes_upgrade.py"
+#: 自己的測試最多跑多久（秒）：平常幾秒，含進 bot 容器問兩次
+SELF_TEST_TIMEOUT_S = 300
+#: 沒過的測試最多列幾個名字：一次壞一大片時，前幾個就看得出是哪裡
+SHOW_FAILED = 20
+#: 跑自己的測試的子行程設這個環境變數：在那裡面又叫到真的那隻，就是有測試忘了換成假的
+SELF_TEST_ENV = "HERMES_UPGRADE_SELF_TEST"
+#: 子行程裡跑測試檔、最後一行印結果（JSON）：測試自己印的字都在它前面，前面先換行，沒換行的字才不會黏上去
+_SELF_TEST_PY = """\
+import io, json, os, sys, unittest
+folder, name = sys.argv[1], sys.argv[2]
+os.environ[sys.argv[3]] = "1"
+suite = unittest.defaultTestLoader.discover(folder, pattern=name, top_level_dir=folder)
+result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+failed = [test.id() for test, _ in result.failures + result.errors] + [test.id() for test in result.unexpectedSuccesses]
+skipped = [[test.id(), str(reason)] for test, reason in result.skipped]
+sys.stdout.write("\\n" + json.dumps({"ran": result.testsRun, "failed": failed, "skipped": skipped}) + "\\n")
+"""
+
 
 @dataclass(frozen=True)
 class Result:
     code: int
     out: str = ""
     err: str = ""
+
+
+@dataclass(frozen=True)
+class SelfTest:
+    """自己的測試跑完的結果。trouble 不是空字串＝沒跑成（找不到、逾時、結果讀不懂）。"""
+    ran: int = 0
+    seconds: float = 0.0
+    #: 沒過的測試名稱（失敗、出錯、不該過卻過了）
+    failed: tuple = ()
+    #: (測試名稱, 略過的原因)
+    skipped: tuple = ()
+    trouble: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.trouble and not self.failed and self.ran > 0
+
+
+def _self_test_not_given() -> SelfTest:
+    return SelfTest(trouble="沒有給跑測試的那隻手（Config 要經 Config.for_repo 建）")
 
 
 @dataclass(frozen=True)
@@ -197,6 +251,8 @@ class Config:
     free_bytes: Callable[[Path], int] = _free_bytes
     owner: Callable[[Path], tuple] = _owner
     out: Callable[[str], None] = _say
+    #: 跑這支腳本自己的測試；真的那隻（run_own_tests）由 for_repo 給，測試換成假的
+    self_test: Callable[[], SelfTest] = _self_test_not_given
 
     @classmethod
     def for_repo(cls, repo: Path, **overrides) -> "Config":
@@ -204,7 +260,7 @@ class Config:
         repo = Path(repo)
         data = repo / "data"
         values = dict(repo=repo, data_dir=data / "hermes", backup_root=data / "hermes-upgrade",
-                      daily_backups=data / "backups")
+                      daily_backups=data / "backups", self_test=run_own_tests)
         values.update(overrides)
         return cls(**values)
 
@@ -308,6 +364,72 @@ def hermes_version(cfg: Config) -> str:
     answer = _ask(cfg, version_command(cfg))
     value = _last_line(answer.out)
     return value if answer.code == 0 and VERSION.fullmatch(value) else ""
+
+
+# ---------- 自己的測試 ----------
+
+def run_own_tests(tests: Path = OWN_TESTS, timeout: float = SELF_TEST_TIMEOUT_S) -> SelfTest:
+    """用現在的 python 開子行程跑測試檔（-B：不寫 __pycache__）、有時限、輸出收起來，只取最後一行的結果。"""
+    if os.environ.get(SELF_TEST_ENV):
+        return SelfTest(trouble="在自己的測試裡又叫到真的跑測試那隻：那個測試要把 Config.self_test 換成假的")
+    if not tests.is_file():
+        return SelfTest(trouble=f"找不到 {tests}")
+    started = time.monotonic()
+    done = run_command([sys.executable, "-B", "-c", _SELF_TEST_PY, str(tests.parent), tests.name, SELF_TEST_ENV],
+                       timeout=timeout, cwd=tests.parent)
+    seconds = time.monotonic() - started
+    if done.code == TIMED_OUT:
+        return SelfTest(seconds=seconds, trouble=f"超過 {timeout:.0f} 秒沒跑完")
+    if done.code == NOT_RUN:
+        return SelfTest(trouble=f"{sys.executable} 跑不起來")
+    report = _self_test_report(_last_line(done.out))
+    if report is None:
+        return SelfTest(seconds=seconds, trouble=f"結果讀不懂（結束碼 {done.code}）")
+    ran, failed, skipped = report
+    if ran == 0:
+        return SelfTest(seconds=seconds, trouble="一個測試都沒跑到")
+    return SelfTest(ran=ran, seconds=seconds, failed=failed, skipped=skipped)
+
+
+def _self_test_report(line: str) -> Optional[tuple]:
+    """子行程最後一行印的結果：(跑了幾個, 沒過的名稱, (名稱, 略過的原因))；不是那個樣子回 None。"""
+    try:
+        data = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    ran, failed, skipped = data.get("ran"), data.get("failed"), data.get("skipped")
+    if type(ran) is not int or not isinstance(failed, list) or not isinstance(skipped, list):
+        return None
+    if not all(isinstance(name, str) for name in failed):
+        return None
+    if not all(isinstance(pair, list) and len(pair) == 2 and all(isinstance(x, str) for x in pair) for pair in skipped):
+        return None
+    return ran, tuple(failed), tuple(tuple(pair) for pair in skipped)
+
+
+def own_tests(cfg: Config) -> bool:
+    """跑這支腳本自己的測試、印結果；回過了沒。"""
+    cfg.out("跑這支腳本自己的測試…")
+    report = cfg.self_test()
+    if report.ok:
+        passed = report.ran - len(report.skipped)
+        skipped = f"，略過 {len(report.skipped)} 個：" if report.skipped else "。"
+        cfg.out(f"自己的測試過了：{passed} 個，花了 {report.seconds:.1f} 秒{skipped}")
+        for name, why in report.skipped:
+            cfg.out(f"    {name}（{why}）")
+        return True
+    if report.trouble:
+        cfg.out(f"自己的測試沒跑成：{report.trouble}。")
+    else:
+        cfg.out(f"自己的測試有 {len(report.failed)} 個沒過（共 {report.ran} 個）：")
+        for name in report.failed[:SHOW_FAILED]:
+            cfg.out(f"    {name}")
+        if len(report.failed) > SHOW_FAILED:
+            cfg.out(f"    …還有 {len(report.failed) - SHOW_FAILED} 個")
+    cfg.out(f"看細節：python3 {shlex.quote(str(OWN_TESTS))}")
+    return False
 
 
 # ---------- 檢查 ----------
@@ -477,6 +599,9 @@ def _report(cfg: Config, problems: list[Problem], force: bool) -> bool:
 
 def run_check(cfg: Config) -> int:
     """`check` 子指令：只查，什麼都不改。"""
+    if not own_tests(cfg):
+        cfg.out("腳本自己的測試沒過，什麼都沒動。")
+        return EXIT_UNTOUCHED
     blocked = _report(cfg, check(cfg), force=False)
     for line in notices(cfg):
         cfg.out(line)
@@ -503,6 +628,9 @@ def upgrade(cfg: Config, *, force: bool = False, dry_run: bool = False) -> int:
 def _upgrade(cfg: Config, force: bool, dry_run: bool) -> int:
     pulling = False
     try:
+        if not own_tests(cfg):
+            cfg.out("腳本自己的測試沒過，什麼都沒動" + ("（--force 也跳不過）。" if force else "。"))
+            return EXIT_UNTOUCHED
         run = _first_look(cfg, force)
         if not isinstance(run, _Run):
             return run
@@ -880,7 +1008,8 @@ def _size(path: Path) -> str:
 
 #: 打錯指令時跟在 argparse 的英文訊息後面
 USAGE = ("用法：python3 scripts/hermes_upgrade.py check，"
-         "或 python3 scripts/hermes_upgrade.py upgrade [--force] [--dry-run]")
+         "或 python3 scripts/hermes_upgrade.py upgrade [--force] [--dry-run]，"
+         "或 python3 scripts/hermes_upgrade.py test（只跑自己的測試）")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -891,20 +1020,28 @@ class _Parser(argparse.ArgumentParser):
 
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="hermes_upgrade.py", description="Hermes 升版：檢查、拉新映像、備份 data/hermes、換上新版。")
-    commands = parser.add_subparsers(dest="command", required=True, metavar="check｜upgrade")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="check｜upgrade｜test")
     commands.add_parser("check", help="只檢查能不能升，什麼都不改")
     up = commands.add_parser("upgrade", help="升級；沒做完會說下一步，做完印怎麼退回")
     up.add_argument("--force", action="store_true", help="夜間或維護時段、有工作在跑、每日備份在跑（或查不出來）時照樣升")
     up.add_argument("--dry-run", action="store_true", help="只印會做什麼，會改東西的指令一個都不跑")
+    commands.add_parser("test", help="只跑這支腳本自己的測試（check、upgrade 一開始也會先跑）")
     return parser
 
 
 def main(argv: Optional[list[str]] = None, config: Optional[Config] = None) -> int:
     args = _parser().parse_args(argv)
     cfg = config or Config.for_repo(REPO_ROOT)
-    if args.command == "check":
+    if args.command == "upgrade":
+        return upgrade(cfg, force=args.force, dry_run=args.dry_run)
+    try:
+        if args.command == "test":
+            return EXIT_OK if own_tests(cfg) else EXIT_UNTOUCHED
         return run_check(cfg)
-    return upgrade(cfg, force=args.force, dry_run=args.dry_run)
+    except KeyboardInterrupt:
+        # check 與 test 只查不改：講一句就好，不丟一段堆疊
+        cfg.out("中斷了，什麼都沒動。")
+        return EXIT_UNTOUCHED
 
 
 if __name__ == "__main__":

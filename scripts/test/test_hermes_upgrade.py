@@ -16,7 +16,7 @@
   之前拉過還沒換上）：都講這時候跑一般的 docker compose up -d 會直接換上新版、不會先備份；沒有這種映像時不講
 - 拉完映像再檢查一次：這段時間 bot 壞了、有工作開始跑、容器被重建過（或讀不到它用哪個映像），就停在停 Hermes 之前；
   不能強制的，加了 `--force` 也一樣停
-- 停 Hermes 之前按 Ctrl-C：講還沒動到 Hermes，結束碼 1，不是一段堆疊
+- 停 Hermes 之前按 Ctrl-C：講還沒動到 Hermes，結束碼 1，不是一段堆疊；`check`、`test` 裡按也一樣，講什麼都沒動
 - 順序：拉映像 → 舊映像打標籤 → 停 → 打包 → 檢查壓縮檔 → 起新版；資料夾 700、壓縮檔 600、裡面有 state.db 與 .env；
   ROLLBACK.txt 在壓縮檔檢查過之後才有；資料夾本身一個位元組都不改；標籤、資料夾、ROLLBACK.txt 是同一個時間
 - 備份沒做成：檔名改成 .FAILED、把舊容器開回來、不起新版；沒通過檢查的壓縮檔不會被說成能用
@@ -35,14 +35,20 @@
 - 每個指令都有時限、都在 repo 底下跑、不等鍵盤；停容器的時限比給 Hermes 收尾的秒數長、拉映像至少一刻鐘；
   docker 與 tar 自己的進度上畫面，資料夾裡的檔案內容與查詢的錯誤輸出不上畫面；剩餘空間量的是 data/ 那顆磁碟
 - 只用標準庫；在別的資料夾直接用 python 跑這個檔也可以
-- 打錯指令的結束碼是 1：2 只留給「Hermes 停下之後才失敗」；打錯時印出兩個指令怎麼下
+- 打錯指令的結束碼是 1：2 只留給「Hermes 停下之後才失敗」；打錯時印出三個指令怎麼下
+- `check`、`upgrade`（含 `--dry-run`）在任何 docker 指令之前先跑自己的測試，印過了幾個、花多久、略過的與原因；
+  沒過、沒跑成、一個都沒跑到：印沒過的名稱與「什麼都沒動」、回 1、一個 docker 指令都不跑，`--force` 也一樣；
+  `test` 子指令只跑測試、回 0／1；經 `Config.for_repo` 才拿到真的那隻，直接建的 Config 一律算沒過
+- 真的那隻：用現在的 python 開子行程、不寫 __pycache__、有時限；名字列出失敗、出錯、import 不起來的測試與略過的原因；
+  找不到檔、沒跑完、子行程半路死掉、一個測試都沒有都算沒跑成；在它開的子行程裡再被叫到時不再往下跑
 - 腳本寫死的服務、容器名稱與 compose 檔一致
 - 跟 bot 的約定：照腳本自己組的指令真的進 bot 容器問一次（只讀），時段印 free 或認得的時段名稱、版本照版本號的樣子；
   docker 不能用、bot 不是 healthy（版本那項：Hermes 沒在跑）時略過並寫原因
 
 執行（主機上、repo 根目錄；系統的 python3，只用標準庫）：
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/test -v     （scripts/ 底下全部的測試）
-    PYTHONDONTWRITEBYTECODE=1 python3 scripts/test/test_hermes_upgrade.py         （只跑這一份）
+    PYTHONDONTWRITEBYTECODE=1 python3 scripts/test/test_hermes_upgrade.py         （只跑這一份，輸出完整）
+    python3 scripts/hermes_upgrade.py test                                        （升級指令自己跑的就是這一份，只印結果）
 """
 import dataclasses
 import fcntl
@@ -59,9 +65,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "hermes_upgrade.py"
 _spec = importlib.util.spec_from_file_location("hermes_upgrade", _SCRIPT)
@@ -272,8 +280,12 @@ class TreeCase(unittest.TestCase):
         #: 每問一次擁有者拿下一個，最後一個一直用
         self.owners = [(1000, 1000)]
         self.ticks = itertools.count()
+        #: 假的自己的測試回什麼；每次被叫時記下在它之前已經跑了幾個 docker 指令
+        self.own_result = hu.SelfTest(ran=95, seconds=2.5)
+        self.own_calls: list[int] = []
         self.cfg = hu.Config.for_repo(self.repo, run=self.docker, now=self.now, sleep=self.sleeps.append,
-                                      free_bytes=self.free_bytes, owner=self.owner, out=self.lines.append)
+                                      free_bytes=self.free_bytes, owner=self.owner, out=self.lines.append,
+                                      self_test=self.fake_own_tests)
         self.folder = self.cfg.backup_root / STAMP
         self.umask = os.umask(0o022)
         self.addCleanup(os.umask, self.umask)
@@ -294,6 +306,10 @@ class TreeCase(unittest.TestCase):
 
     def owner(self, path):
         return self.owners.pop(0) if len(self.owners) > 1 else self.owners[0]
+
+    def fake_own_tests(self) -> "hu.SelfTest":
+        self.own_calls.append(len(self.docker.calls))
+        return self.own_result
 
     def now(self) -> datetime:
         """每問一次晚一秒：標籤、資料夾、ROLLBACK.txt 要是同一個時間，多問一次名字就對不上。"""
@@ -1168,8 +1184,10 @@ class EntryTests(TreeCase):
 
     def test_the_file_runs_by_itself_from_any_folder(self):
         usage = "hermes_upgrade.py upgrade [--force] [--dry-run]"
-        for argv, code, word in ((["--help"], 0, "upgrade"), (["upgrade", "--help"], 0, "--dry-run"), (["chek"], 1, "chek"),
-                                 (["chek"], 1, usage), (["check", "--force"], 1, usage), (["upgrade", "--forse"], 1, usage)):
+        for argv, code, word in ((["--help"], 0, "upgrade"), (["--help"], 0, "test"), (["upgrade", "--help"], 0, "--dry-run"),
+                                 (["chek"], 1, "chek"), (["chek"], 1, usage), (["chek"], 1, "hermes_upgrade.py test"),
+                                 (["check", "--force"], 1, usage), (["upgrade", "--forse"], 1, usage),
+                                 (["test", "--force"], 1, usage)):
             with self.subTest(argv=argv):
                 done = subprocess.run([sys.executable, str(_SCRIPT), *argv], cwd=self.base, capture_output=True,
                                       timeout=60, check=False)
@@ -1198,7 +1216,7 @@ class EntryTests(TreeCase):
         self.assertIn("up", self.docker.actions())
 
     def test_a_mistyped_command_never_exits_with_the_code_for_a_broken_upgrade(self):
-        for argv in ([], ["upgrde"], ["upgrade", "--forse"], ["check", "--force"]):
+        for argv in ([], ["upgrde"], ["upgrade", "--forse"], ["check", "--force"], ["test", "x"]):
             with self.subTest(argv=argv), open(os.devnull, "w") as quiet:
                 stderr, sys.stderr = sys.stderr, quiet
                 try:
@@ -1208,6 +1226,232 @@ class EntryTests(TreeCase):
                     sys.stderr = stderr
                 self.assertEqual(raised.exception.code, 1)
         self.assertEqual(self.docker.calls, [])
+        self.assertEqual(self.own_calls, [], "打錯指令連測試都不跑")
+
+
+class OwnTestsTests(TreeCase):
+    COMMANDS = (["check"], ["upgrade"], ["upgrade", "--dry-run"], ["upgrade", "--force"],
+                ["upgrade", "--force", "--dry-run"])
+
+    def main(self, argv) -> int:
+        self.lines.clear()
+        self.docker.calls.clear()
+        self.own_calls.clear()
+        code = hu.main(argv, config=self.cfg)
+        self.text = "\n".join(self.lines)
+        return code
+
+    def test_the_own_tests_run_first_and_say_how_many_and_how_long(self):
+        for argv in self.COMMANDS:
+            with self.subTest(argv=argv):
+                self.assertEqual(self.main(argv), 0, self.text)
+                self.assertEqual(self.own_calls, [0], "只跑一次，而且在任何 docker 指令之前")
+                self.assertIn("自己的測試過了：95 個，花了 2.5 秒。", self.lines[:2])
+                self.assertTrue(self.docker.calls, "過了就往下做")
+
+    def test_skipped_tests_are_listed_with_the_reason(self):
+        self.own_result = hu.SelfTest(ran=95, seconds=2.5, skipped=(("t.BotContractTests.test_x", "discord-bot 現在是 starting"),))
+        self.assertEqual(self.main(["check"]), 0, self.text)
+        self.assertIn("自己的測試過了：94 個，花了 2.5 秒，略過 1 個：", self.text)
+        self.assertIn("t.BotContractTests.test_x（discord-bot 現在是 starting）", self.text)
+
+    def assertStoppedByOwnTests(self, argv):
+        self.assertEqual(self.main(argv), 1, self.text)
+        self.assertEqual(self.docker.calls, [], "一個 docker 指令都不跑，連查詢也不跑")
+        self.assertIn("腳本自己的測試沒過，什麼都沒動", self.text)
+        self.assertIn(str(hu.OWN_TESTS), self.text, "說去哪裡看細節")
+        self.assertNotIn("檢查通過", self.text)
+        self.assertNotIn("會執行", self.text)
+        if "--force" in argv:
+            self.assertIn("--force 也跳不過", self.text)
+        self.assertFalse(self.cfg.backup_root.exists())
+
+    def test_failing_own_tests_stop_everything_even_with_force(self):
+        self.own_result = hu.SelfTest(ran=95, seconds=2.5, failed=("test_hermes_upgrade.CheckTests.test_x",
+                                                                   "test_hermes_upgrade.UpgradeTests.test_y"))
+        for argv in self.COMMANDS:
+            with self.subTest(argv=argv):
+                self.assertStoppedByOwnTests(argv)
+                self.assertIn("2 個沒過（共 95 個）", self.text)
+                self.assertIn("    test_hermes_upgrade.CheckTests.test_x", self.lines)
+                self.assertIn("    test_hermes_upgrade.UpgradeTests.test_y", self.lines)
+
+    def test_own_tests_that_did_not_run_stop_everything_even_with_force(self):
+        for result in (hu.SelfTest(trouble="找不到 /x/test_hermes_upgrade.py"), hu.SelfTest(ran=0)):
+            self.own_result = result
+            for argv in self.COMMANDS:
+                with self.subTest(result=result, argv=argv):
+                    self.assertStoppedByOwnTests(argv)
+        self.own_result = hu.SelfTest(trouble="找不到 /x/test_hermes_upgrade.py")
+        self.main(["upgrade"])
+        self.assertIn("找不到 /x/test_hermes_upgrade.py", self.text)
+
+    def test_a_long_list_of_failures_is_cut_short(self):
+        self.own_result = hu.SelfTest(ran=95, failed=tuple(f"t.C.test_{n}" for n in range(30)))
+        self.assertEqual(self.main(["check"]), 1)
+        self.assertIn("    t.C.test_19", self.lines)
+        self.assertNotIn("    t.C.test_20", self.lines)
+        self.assertIn("    …還有 10 個", self.lines)
+
+    def test_the_test_command_only_runs_the_tests(self):
+        self.assertEqual(self.main(["test"]), 0)
+        self.assertEqual(self.own_calls, [0])
+        self.assertEqual(self.docker.calls, [])
+        self.assertIn("自己的測試過了", self.text)
+        self.own_result = hu.SelfTest(ran=95, failed=("t.C.test_x",))
+        self.assertEqual(self.main(["test"]), 1)
+        self.assertEqual(self.docker.calls, [])
+        self.assertIn("    t.C.test_x", self.lines)
+
+    def test_ctrl_c_during_the_own_tests_touches_nothing(self):
+        def ctrl_c():
+            raise KeyboardInterrupt
+        self.cfg.self_test = ctrl_c
+        for argv, said in ((["upgrade"], "還沒動到 Hermes"), (["upgrade", "--dry-run"], "還沒動到 Hermes"),
+                           (["check"], "什麼都沒動"), (["test"], "什麼都沒動")):
+            with self.subTest(argv=argv):
+                try:
+                    code = self.main(argv)
+                except KeyboardInterrupt:
+                    self.fail("Ctrl-C 直接變成一段堆疊，沒講有沒有動到東西")
+                self.assertEqual(code, 1)
+                self.assertIn("中斷", self.text)
+                self.assertIn(said, self.text)
+                self.assertEqual(self.docker.calls, [])
+
+    def test_ctrl_c_during_the_checks_touches_nothing(self):
+        def ctrl_c():
+            raise KeyboardInterrupt
+        self.docker.before = {"busy": ctrl_c}
+        try:
+            code = self.main(["check"])
+        except KeyboardInterrupt:
+            self.fail("Ctrl-C 直接變成一段堆疊，沒講有沒有動到東西")
+        self.assertEqual(code, 1)
+        self.assertIn("中斷了，什麼都沒動", self.text)
+        self.assertEqual(self.docker.actions(CHANGING), [])
+
+    def test_only_for_repo_hands_out_the_real_runner(self):
+        self.assertIs(hu.Config.for_repo(self.repo).self_test, hu.run_own_tests)
+        bare = hu.Config(repo=self.repo, data_dir=self.data, backup_root=self.cfg.backup_root,
+                         daily_backups=self.cfg.daily_backups, run=self.docker, out=self.lines.append)
+        self.assertFalse(bare.self_test().ok)
+        self.lines.clear()
+        self.assertEqual(hu.main(["upgrade"], config=bare), 1, "直接建的 Config：寧可擋下，也不要沒跑測試就升")
+        self.assertEqual(self.docker.calls, [])
+
+
+class OwnTestRunnerTests(unittest.TestCase):
+    """真的跑測試的那隻，跑的是這裡寫的小測試檔。"""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="hermes_upgrade_own_"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        # 升級指令跑自己的測試時，這一份也在那個子行程裡：先拿掉它設的環境變數，這裡才叫得動真的那隻；
+        # 不寫 __pycache__ 要靠 -B 自己做到，跑這份測試的人設了 PYTHONDONTWRITEBYTECODE 也一樣拿掉
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop(hu.SELF_TEST_ENV, None)
+        os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+
+    def write(self, name: str, body: str) -> Path:
+        path = self.folder / name
+        path.write_text(textwrap.dedent(body), encoding="utf-8")
+        return path
+
+    def test_a_passing_file_reports_what_ran_and_what_was_skipped(self):
+        self.write("helper_for_sample.py", "VALUE = 1\n")
+        tests = self.write("test_sample.py", f"""
+            import os, sys, unittest
+            import helper_for_sample
+
+            class Sample(unittest.TestCase):
+                def test_prints(self):
+                    print("測試自己印的字")
+                    sys.stdout.write("沒換行的字")
+                    self.assertEqual(helper_for_sample.VALUE, 1)
+
+                def test_same_python_and_marked(self):
+                    self.assertEqual(sys.executable, {sys.executable!r})
+                    self.assertEqual(os.environ.get({hu.SELF_TEST_ENV!r}), "1")
+
+                @unittest.skip("這裡沒有 docker")
+                def test_skipped(self):
+                    pass
+        """)
+        report = hu.run_own_tests(tests, timeout=60)
+        self.assertTrue(report.ok, report)
+        self.assertEqual(report.ran, 3)
+        self.assertEqual(report.skipped, (("test_sample.Sample.test_skipped", "這裡沒有 docker"),))
+        self.assertGreater(report.seconds, 0)
+        self.assertEqual(list(self.folder.rglob("__pycache__")), [], "不寫 __pycache__：check 與 --dry-run 不建任何檔")
+
+    def test_failures_errors_and_unexpected_passes_are_named(self):
+        tests = self.write("test_sample.py", """
+            import unittest
+
+            class Sample(unittest.TestCase):
+                def test_fine(self):
+                    pass
+
+                def test_wrong(self):
+                    self.assertEqual(1, 2)
+
+                def test_broken(self):
+                    raise RuntimeError("壞了")
+
+                @unittest.expectedFailure
+                def test_should_have_failed(self):
+                    pass
+        """)
+        report = hu.run_own_tests(tests, timeout=60)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.ran, 4)
+        self.assertEqual(sorted(report.failed), ["test_sample.Sample.test_broken", "test_sample.Sample.test_should_have_failed",
+                                                 "test_sample.Sample.test_wrong"])
+
+    def test_a_file_that_cannot_be_imported_does_not_pass(self):
+        tests = self.write("test_sample.py", "import no_such_module_for_this_test\n")
+        report = hu.run_own_tests(tests, timeout=60)
+        self.assertFalse(report.ok)
+        self.assertTrue(report.failed)
+
+    def test_what_did_not_run_is_trouble(self):
+        missing = self.folder / "test_missing.py"
+        self.assertIn(str(missing), hu.run_own_tests(missing, timeout=60).trouble)
+        empty = self.write("test_empty.py", "import unittest\n")
+        self.assertIn("一個測試都沒跑到", hu.run_own_tests(empty, timeout=60).trouble)
+        dies = self.write("test_dies.py", "import os\nos._exit(3)\n")
+        self.assertIn("讀不懂", hu.run_own_tests(dies, timeout=60).trouble)
+
+    def test_a_run_that_takes_too_long_is_stopped(self):
+        tests = self.write("test_sample.py", """
+            import time, unittest
+
+            class Sample(unittest.TestCase):
+                def test_slow(self):
+                    time.sleep(30)
+        """)
+        report = hu.run_own_tests(tests, timeout=1)
+        self.assertIn("秒沒跑完", report.trouble)
+        self.assertLess(report.seconds, 20)
+
+    def test_called_again_inside_its_own_run_it_does_not_go_deeper(self):
+        marker = self.folder / "ran"
+        tests = self.write("test_sample.py", f"""
+            import unittest
+            from pathlib import Path
+
+            class Sample(unittest.TestCase):
+                def test_marks(self):
+                    Path({str(marker)!r}).write_text("x")
+        """)
+        os.environ[hu.SELF_TEST_ENV] = "1"
+        report = hu.run_own_tests(tests, timeout=60)
+        self.assertFalse(report.ok)
+        self.assertIn("換成假的", report.trouble)
+        self.assertFalse(marker.exists(), "沒有再開子行程")
 
 
 class RunCommandTests(unittest.TestCase):
