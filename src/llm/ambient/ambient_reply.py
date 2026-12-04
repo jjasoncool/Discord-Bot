@@ -81,6 +81,7 @@ from llm.storage import deleted_and_edited
 from llm.ambient.ambient_hooks import HookDecision, evaluate as evaluate_hook
 from llm.ambient.ambient_memory import enqueue_for_memory, recall_lines, recall_signature_tags
 from llm.preprocess.chat_line import (
+    asks_about_a_picture,
     bot_anchor,
     continue_thread_lines,
     fetch_recent_lines,
@@ -1048,21 +1049,6 @@ def _own_run(trigger: discord.Message, thread_map: dict) -> list[discord.Message
     return run
 
 
-#: 要有指著某張圖的寫法才算：單一個「圖」字會把地圖、圖鑑、企圖都算進來，「這張」後面接卡、票的是在講別的東西
-_PICTURE_WORDS = re.compile(
-    r"[這那哪](?:一)?張(?![卡票牌單])|上一張"
-    r"|(?:上面|剛剛|剛才|前面)[^，。？！\s]{0,3}圖"
-    r"|[這那]圖|什麼圖|(?<![地拼企意試藍])圖[裡上中片]|看圖|照片|截圖|梗圖"
-)
-#: 提及與表情的記號：裡面的名字不算他打的字
-_ANGLE_TOKENS = re.compile(r"<[^>]*>")
-
-
-def _asks_about_a_picture(trigger: discord.Message) -> bool:
-    """他這句話是不是在問某張圖。只看字面，認不出來的就當不是：寧可沒附，也不要把別人的圖混進回他的話。"""
-    return bool(_PICTURE_WORDS.search(_ANGLE_TOKENS.sub("", trigger.content or "")))
-
-
 def _took_part(person_id: int, picture: discord.Message, trigger: discord.Message, thread_map: dict) -> bool:
     """這個人有沒有參與這張圖的討論：圖是他貼的，或他用回覆接著它講過（回覆它的、再回覆那些回覆的都算）。"""
     if picture.author.id == person_id:
@@ -1851,7 +1837,7 @@ async def _gather_inputs(
         taken.add(replied_msg.id)
         pics += await _chain_pictures(bot, budget, message, replied_msg, taken)
     # 被點名、字面在問圖、前面卻一張都沒收到：他問的多半是聊天紀錄裡別人正在講的那張
-    asking = directed and not pics and _asks_about_a_picture(message)
+    asking = directed and not pics and asks_about_a_picture(message.content or "")
     pics += await _window_pictures(budget, message, thread_map, taken, asking)
     unseen_note = _unseen_pictures_note(pics, thread_map)
     if unseen_note:

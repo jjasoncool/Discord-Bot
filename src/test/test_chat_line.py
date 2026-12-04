@@ -3,7 +3,8 @@
 覆蓋 askai / ambient / 日記三條路徑共用的組行邏輯：名字錨點、時間戳（完整 vs time_only）、
 單行空白壓縮、max_len 截斷、自訂 emoji 不殘留 raw 代碼。
 發話者標籤：bot 自己的加「(你自己)」；誰幾點貼的；圖的 log 寫每張的出處（不是哪一則訊息的寫 -）；
-「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給；行首「[時間] 名字#尾碼」單獨拿得到、跟組好的行一字不差。
+「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給；行首「[時間] 名字#尾碼」單獨拿得到、跟組好的行一字不差；
+「在問某張圖」要有指著某張圖的寫法（地圖、圖鑑、這張卡不算，提及與表情記號裡的字不算）。
 
 執行：
     cd src && python -m pytest test/test_chat_line.py -v
@@ -24,6 +25,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm.preprocess.chat_line import (
+    asks_about_a_picture,
     fetch_recent_lines,
     format_chat_line,
     line_label,
@@ -112,6 +114,16 @@ class SpeakerAndPictureNoteTests(unittest.TestCase):
         self.assertEqual(("", ""), (unseen_line([]), unseen_note([])))
         self.assertEqual("聊天紀錄裡其他標 (圖) 的行（#1、#3）這次沒附，那些圖你沒看到。", unseen_line(["#1", "#3"]))
         self.assertEqual("（聊天紀錄裡標 (圖) 的行（#2）這次都沒附，那些圖你沒看到，不要講圖裡的東西）", unseen_note(["#2"]))
+
+    def test_asking_about_a_picture_needs_words_that_point_at_one(self):
+        """要有指著某張圖的寫法才算；地圖、圖鑑、「這張卡」不算；提及與表情記號裡的名字不算他打的字。"""
+        for text in ("上面那張是什麼", "這張跟那張哪隻比較可愛", "剛剛那個圖在講什麼", "這圖好好笑", "圖裡的角色是誰",
+                     "上一張呢", "<@123> 這張是什麼"):
+            with self.subTest(text=text):
+                self.assertTrue(asks_about_a_picture(text))
+        for text in ("嗨", "地圖在哪", "圖鑑有收嗎", "這張卡好用嗎", "<:這張:123> 早安", "<@1> 早", "", None):
+            with self.subTest(text=text):
+                self.assertFalse(asks_about_a_picture(text))
 
 
 class SemanticTextTests(unittest.TestCase):

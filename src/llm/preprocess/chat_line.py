@@ -14,6 +14,7 @@
   `image_marker(msg)`。
 - `speaker_label(author, self_id=)`：發話者「名字#尾碼」，bot 自己加「(你自己)」；`posted_by(msg, tz, self_id=)`：誰幾點貼的；
   `line_label(msg, tz, time_only=, self_id=)`：那一行的行首「[時間] 名字#尾碼」（沒有編號的聊天紀錄用它指出是哪一行）。
+- `asks_about_a_picture(text)`：這句話是不是在問某張圖（插話、/askai 照它決定要不要收沒人點名的圖）。
 - 圖的說明（收圖本身在 `vision_image`）：`picture_log(pictures, tz)` 是 log 用的每張出處；`said_clue(text)` 是清單上
   「那則寫「…」」；`unseen_line(labels)`、`unseen_note(labels)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明
   （有附其他圖時、一張都沒附時）。
@@ -164,6 +165,22 @@ def picture_log(pictures, tz: tzinfo) -> str:
         f"{pic.role}/{pic.kind} {posted_by(pic.source, tz) if pic.source is not None else '-'}×{len(pic.frames)}"
         for pic in pictures
     )
+
+
+#: 要有指著某張圖的寫法才算：單一個「圖」字會把地圖、圖鑑、企圖都算進來，「這張」後面接卡、票的是在講別的東西
+_PICTURE_WORDS = re.compile(
+    r"[這那哪](?:一)?張(?![卡票牌單])|上一張"
+    r"|(?:上面|剛剛|剛才|前面)[^，。？！\s]{0,3}圖"
+    r"|[這那]圖|什麼圖|(?<![地拼企意試藍])圖[裡上中片]|看圖|照片|截圖|梗圖"
+)
+#: 提及與表情的記號：裡面的名字不算他打的字
+_ANGLE_TOKENS = re.compile(r"<[^>]*>")
+
+
+def asks_about_a_picture(text: str) -> bool:
+    """這句話是不是在問某張圖（Discord 原文，`<@id>`、`<:表情:id>` 照原樣）。只看字面，認不出來的就當不是：寧可沒附，
+    也不要把別人的圖混進回他的話。"""
+    return bool(_PICTURE_WORDS.search(_ANGLE_TOKENS.sub("", text or "")))
 
 
 def said_clue(text: str) -> str:
