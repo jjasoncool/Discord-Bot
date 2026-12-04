@@ -7,6 +7,10 @@
     問題裡的 X 貼文、別的伺服器的表情：說明接在給模型的問題後面、圖一起送，檢索與網搜照舊用原問題
   - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；圖不合格就什麼都不送、不叫模型；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
+  - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
+    → 發問者自己貼的 → 其他人的（每一組新的在前）；有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
+    「[時間] 名字#尾碼」講，沒附的那幾行也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
+    一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
     兩種模式都檢查查詢字裡的群友名字，名字來自全伺服器加上發問者與問題裡點名的人的暱稱：設定 record 照查、
     記進回應紀錄；block 不查
@@ -45,6 +49,7 @@ hermetic：Discord 互動、檢索、網搜、情報、模型服務全換成假�
 """
 
 import asyncio
+import base64
 import contextlib
 import os
 import sys
@@ -62,7 +67,9 @@ if SRC_DIR not in sys.path:
 
 from commands import askai_documents  # noqa: E402
 from commands import llm_commands as lc  # noqa: E402
+from llm.preprocess import vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
+from llm.preprocess.chat_line import line_label  # noqa: E402
 from llm.client.tool_calls import combine_runners  # noqa: E402
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
 from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
@@ -197,6 +204,7 @@ class _Harness:
         self.file_logs = {}
         self.debug_kwargs = None
         self.image_payload = ["B64"]
+        self.discord_context = list(DISCORD_CONTEXT)   # 聊天紀錄（有圖的測試換成帶訊息的那幾則）
         self.media_calls = []        # 問題交給 X 貼文、別的伺服器表情兩個零件的順序與文字
         self.tweet_result = ([], [])
         self.emoji_result = ([], [])
@@ -224,7 +232,7 @@ class _Harness:
 
     async def _discord(self, interaction, question, **kwargs):
         self.discord_kwargs = {"question": question, **kwargs}
-        return list(DISCORD_CONTEXT), list(BOT_HISTORY), {"fetched_count": 2, "retrieval_debug": {"bm25": []}}
+        return list(self.discord_context), list(BOT_HISTORY), {"fetched_count": 2, "retrieval_debug": {"bm25": []}}
 
     def _rag(self, *args, **kwargs):
         self.rag_call = (args, kwargs)
@@ -275,8 +283,11 @@ class _Harness:
             posted.append(message)
         return posted
 
-    async def _prepare_image(self, interaction, image):
-        return self.image_payload
+    async def _prepare_image(self, interaction, image, budget):
+        if self.image_payload is None:
+            return None
+        budget.take(self.image_payload)
+        return [lc.Picture(list(self.image_payload), None, lc._FROM_OPTION, lc.ATTACHED)]
 
     def _system_prompt(self, model):
         self.system_model = model
@@ -445,7 +456,10 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.discord_kwargs["max_context_to_send"], 5)
         self.assertEqual(h.discord_kwargs["max_context_messages"], 20)
         self.assertEqual(h.prompt["images"], ["B64"])
-        self.assertEqual(h.debug_kwargs["image_meta"], {"attached": True, "count": 1, "filename": "a.png", "size_bytes": 100})
+        self.assertEqual(h.debug_kwargs["image_meta"], {"attached": True, "count": 1, "filename": "a.png", "size_bytes": 100,
+                                                        "pictures": "option/attached -×1"})
+        self.assertEqual("這次附了 1 張圖，照順序：\n・第 1 張：發問者這次附上的圖\n" + lc.ASKAI_PICTURE_RULE,
+                         h.prompt["image_note"])
         self.assertIn("🖼️ **圖片：** https://cdn/x.png", h.sent[0])
 
     async def test_tweets_and_foreign_emoji_explain_themselves_and_bring_their_pictures(self):
@@ -1322,13 +1336,13 @@ class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
             seen.append(source)
             return fetched
 
-        with mock.patch.object(lc, "fetch_for_vision", fake_fetch):
-            got = await lc.LLMCommands._prepare_image_payload(None, interaction, image)
+        with mock.patch.object(vision_image, "fetch_for_vision", fake_fetch):
+            got = await lc.LLMCommands._prepare_image_payload(None, interaction, image, lc._askai_budget())
         return got, interaction.followup.sent, seen
 
     async def test_a_big_gif_goes_through_the_proxy_instead_of_being_refused(self):
         got, sent, seen = await self._prepare(VisionFetch(["F1", "F2"], too_big=False))
-        self.assertEqual(got, ["F1", "F2"])
+        self.assertEqual([(["F1", "F2"], None, "option")], [(p.frames, p.source, p.role) for p in got])
         self.assertEqual(sent, [])
         self.assertEqual((seen[0].proxy_url, seen[0].url, seen[0].animated),
                          ("https://media/big.gif", "https://cdn/big.gif", True))
@@ -1343,6 +1357,153 @@ class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
         got, sent, _ = await self._prepare(VisionFetch([], too_big=False))
         self.assertIsNone(got)
         self.assertIn("讀取失敗", sent[0][0])
+
+
+def _chat_msg(mid, author_id, name, minute, *pictures, content="看這個"):
+    """聊天紀錄裡的一則（貼的圖網址記著是哪一張，假的抓圖照它找）。"""
+    return SimpleNamespace(id=mid, content=content, created_at=datetime(2026, 12, 5, 12, minute, tzinfo=APP_TZ),
+                           author=SimpleNamespace(id=author_id, display_name=name, name=name, bot=False),
+                           attachments=[SimpleNamespace(filename=f"{p}.png", url=f"pic://{p}", proxy_url=None)
+                                        for p in pictures])
+
+
+def _label(message):
+    return line_label(message, APP_TZ)
+
+
+def _context_of(*messages):
+    """`retrieve_discord_context` 回的聊天紀錄：開頭一行說明，之後每則帶著那則訊息。"""
+    return [{"role": "system", "content": "--- 聊天紀錄 ---", "metadata": "header"},
+            *({"content": f"{_label(m)}: {m.content}", "author_id": str(m.author.id), "message": m} for m in messages)]
+
+
+class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
+    """聊天紀錄的圖照順序收進同一份額度、清單講每張是哪來的；交給 Hermes 時圖與清單照帶。"""
+
+    def setUp(self):
+        self.frames = {}          # 網址 → 抓到的幀；沒列的抓不到
+        self.fetched = []
+
+        async def fetch(session, image, *, max_frames=4, **kwargs):
+            self.fetched.append(image.url)
+            return VisionFetch(list(self.frames.get(image.url, []))[:max_frames])
+
+        patcher = mock.patch.object(vision_image, "fetch_for_vision", fetch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _harness(self, premium=False, **kwargs):
+        if premium:
+            return _premium_harness(self, **kwargs)
+        h = _Harness(**kwargs)
+        stack = contextlib.ExitStack()
+        for patch in h.patches():
+            stack.enter_context(patch)
+        self.addCleanup(stack.close)
+        return h
+
+    def test_pictures_from_the_mentioned_then_the_asker_then_the_rest_newest_first(self):
+        messages = [_chat_msg(1, 3333, "丙", 1, "o1"), _chat_msg(2, 1111, "甲", 2, "a1"), _chat_msg(3, 3333, "丙", 3, "o3"),
+                    _chat_msg(4, 2222, "乙", 4, "m4"), _chat_msg(5, 1111, "甲", 5, "a5"), _chat_msg(6, 2222, "乙", 6)]
+        sources = lc._context_picture_sources(messages, asker_id=1111, mentioned_ids=["2222"])
+        self.assertEqual([(4, "mentioned"), (5, "asker"), (2, "asker"), (3, "recent"), (1, "recent")],
+                         [(s.message.id, s.role) for s in sources])
+
+    async def test_the_budget_is_shared_and_the_list_names_each_line(self):
+        h = self._harness()
+        mentioned, asker, other = (_chat_msg(1, 2222, "乙", 1, "m"), _chat_msg(2, 1111, "甲", 2, "a"),
+                                   _chat_msg(3, 3333, "丙", 3, "o"))
+        h.discord_context = _context_of(mentioned, asker, other)
+        h.tweet_result = (["（X 貼文：花瓶）"], ["TW"])
+        self.frames = {"pic://m": ["M"], "pic://a": ["A"], "pic://o": ["O"]}
+        with self.assertLogs("commands.llm_commands", level="INFO") as logs:
+            await h.run(question="<@2222> 這張是什麼")
+        self.assertEqual(["TW", "M", "A"], h.prompt["images"], "附圖選項與問題裡的先、再來是 @ 到的人、發問者，收滿 3 張")
+        self.assertEqual(["pic://m", "pic://a"], self.fetched, "收滿之後的不抓")
+        self.assertEqual("\n".join([
+            "這次附了 3 張圖，照順序：",
+            "・第 1 張：問題裡 X 貼文或表情貼圖的圖",
+            f"・第 2 張：聊天紀錄 {_label(mentioned)} 那行貼的",
+            f"・第 3 張：聊天紀錄 {_label(asker)} 那行貼的",
+            f"聊天紀錄裡其他標 (圖) 的行（{_label(other)}）這次沒附，那些圖你沒看到。",
+            lc.ASKAI_PICTURE_RULE]), h.prompt["image_note"])
+        meta = h.debug_kwargs["image_meta"]
+        self.assertEqual((False, 3), (meta["attached"], meta["count"]))
+        self.assertEqual("question/embedded -×1；mentioned/attached 乙#2222 12:01×1；asker/attached 甲#1111 12:02×1",
+                         meta["pictures"])
+        self.assertTrue(any(f"askai 附圖 trace={h.history[0]['trace_id']}：{meta['pictures']}" in line
+                            for line in logs.output))
+
+    async def test_a_moving_picture_in_the_chat_is_listed_with_its_frames(self):
+        h = self._harness()
+        posted = _chat_msg(1, 3333, "丙", 1, "g", "h")
+        h.discord_context = _context_of(posted)
+        self.frames = {"pic://g": ["G1", "G2"], "pic://h": ["H"]}
+        h.image_payload = ["OPT1", "OPT2", "OPT3", "OPT4"]      # 附圖選項是動圖：佔掉動圖的名額與 4 幀
+        await h.run(image=SimpleNamespace(filename="a.gif", size=100, url="https://cdn/a.gif"))
+        self.assertEqual(["OPT1", "OPT2", "OPT3", "OPT4", "G1", "H"], h.prompt["images"])
+        self.assertEqual("\n".join([
+            "這次附了 6 張圖，照順序：",
+            "・第 1～4 張：發問者這次附上的動圖，同一張圖照時間順序的 4 幀",
+            f"・第 5 張：聊天紀錄 {_label(posted)} 那行貼的",
+            f"・第 6 張：聊天紀錄 {_label(posted)} 那行貼的",
+            lc.ASKAI_PICTURE_RULE]), h.prompt["image_note"])
+
+    async def test_when_no_picture_is_attached_the_question_says_so(self):
+        h = self._harness()
+        posted = _chat_msg(1, 3333, "丙", 1, "gone")
+        h.discord_context = _context_of(posted)
+        await h.run(question="上面那張是什麼")
+        self.assertIsNone(h.prompt["images"])
+        self.assertIsNone(h.prompt["image_note"])
+        self.assertEqual(f"上面那張是什麼\n\n（聊天紀錄裡標 (圖) 的行（{_label(posted)}）這次都沒附，那些圖你沒看到，"
+                         "不要講圖裡的東西）", h.prompt["prompt"])
+        self.assertIsNone(h.debug_kwargs["image_meta"])
+
+    async def test_no_pictures_means_no_list(self):
+        h = await self._harness().run(question="嗨")
+        self.assertEqual((None, None, "嗨"), (h.prompt["images"], h.prompt["image_note"], h.prompt["prompt"]))
+
+    async def test_hermes_gets_the_pictures_and_the_list_in_its_input(self):
+        rules = SimpleNamespace(system_safety_prompt="【安全規則】", untrusted_context_intro="【不可信】",
+                                image_instruction_prompt="【看圖】")
+
+        def real_bundle(prompt, system=None, *, tool_instructions="", has_tools=False, **context):
+            system = f"{system}\n\n{tool_instructions}" if tool_instructions else system
+            return build_prompt_bundle(safety_rules=rules, latest_open_tag="<latest_user_message>",
+                                       latest_close_tag="</latest_user_message>", has_tools=has_tools, system=system,
+                                       user_query_text=prompt, **context)
+
+        h = self._harness(premium=True)
+        h.llm.prompt_bundle = real_bundle
+        h.discord_context = _context_of(_chat_msg(1, 3333, "丙", 1, "p"))
+        self.frames = {"pic://p": [base64.b64encode(_png_bytes()).decode()]}
+        await h.run(question="這張是什麼", model=SONNET)
+        parts = h.jobs.specs[0].input[0]["content"]
+        self.assertEqual(["image_url", "text"], [part["type"] for part in parts])
+        self.assertIn("<image_instruction>", parts[-1]["text"])
+        self.assertIn("這次附了 1 張圖", parts[-1]["text"])
+        self.assertNotIn("【看圖】", parts[-1]["text"], "有清單就不用共用的那句")
+
+    async def test_the_local_takeover_keeps_the_pictures_and_the_list(self):
+        h = self._harness(premium=True)
+        h.jobs.result = JobResult("j", "completed", output="", failure=("claude_quota", "pool"))
+        h.discord_context = _context_of(_chat_msg(1, 3333, "丙", 1, "p"))
+        picture = base64.b64encode(_png_bytes()).decode()
+        self.frames = {"pic://p": [picture]}
+        await h.run(question="這張是什麼", model=SONNET)
+        local = h.llm.calls[0]
+        self.assertEqual([picture], local["images"])
+        self.assertIn("這次附了 1 張圖", local["image_note"])
+
+
+def _png_bytes():
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (4, 4), (255, 0, 0)).save(buf, format="PNG")
+    return buf.getvalue()
 
 
 class AskaiPostedAnswerTests(unittest.IsolatedAsyncioTestCase):

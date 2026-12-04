@@ -1697,7 +1697,8 @@ class LLMService:
         `deleted_messages`：這個頻道最近群友自己刪掉的訊息與前後文（被點名的插話、/askai 傳），放 user 段的
         <deleted_messages>。
         `knowledge_context`：夜間資料庫的可信條目（訊息本文碰到的詞、/askai 的時間軸），放 user 段的 <knowledge>。
-        `image_note`：有附圖時 <image_instruction> 裡寫的話（插話傳圖片清單：每張圖是誰、在哪一則貼的）；沒給用共用的那句。
+        `image_note`：有附圖時 <image_instruction> 裡寫的話（插話、/askai、乾爹串都傳圖片清單：每張圖是誰、在哪一則貼的）；
+        沒給才用共用的那句。
         `reply_to_note`：<reply_to> 下面那句說明（插話自發時傳中性的說法，見 `build_prompt_bundle`）。
 
         呼叫端給了 `max_tokens`、而模型開著思考卻想到上限還沒寫出答案（或答案才開了頭就被切，結尾有
