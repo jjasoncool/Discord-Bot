@@ -89,6 +89,7 @@
       "cache": true,
       "slots": 2,
       "sponsor_chat": ["docx", "pdf", "pptx"],
+      "askai_premium": ["docx", "pdf", "pptx"],
       "formats": {
         "docx": {"cap_usd": 1.5, "max_seconds": 300, "max_tokens": 40000, "effort": null, "eta_minutes": 1},
         "pdf": {"cap_usd": 1.5, "max_seconds": 300, "max_tokens": 40000, "effort": null, "eta_minutes": 1},
