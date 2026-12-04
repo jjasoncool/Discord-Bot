@@ -24,6 +24,8 @@
     標頭帶的是登記的別名時，log 與群主的除錯檔寫的還是 bot 自己的工作編號；本文不是 JSON（巢狀太深、解不開的
     也算）或太大：認不得的工作回 403、通知群主，認得的回 400／413 並記在那件上，總開關關著時先照總開關擋；總開關
     關著時認不得的工作不通知群主。
+    Claude 回應裡每個叫工具區塊的 id 記在那件工作上：那一塊轉回給 Hermes 之前就記好，串流與整份回應都記、參數讀不懂的
+    也記，只留最新的幾個（滿了丟最舊的）；Claude 網搜備援的回應不記到工作上。
     對話工作叫 bot 的工具：號碼牌的鍵只算工具宣告裡型別是字串的參數（做檔的 formats 被 Hermes 從字串改成陣列照樣認得）；
     讀不懂的工具參數 log 只記長度、不記內容；/askai 高階的請求帶了做檔工具（這一題沒給做檔）轉送前拿掉、不拒絕
     對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
@@ -862,6 +864,65 @@ class RelayToolTicketTests(RelayTestBase):
         await self.post()
         await self.settled()
         self.assertEqual([], self.job.tickets, "交辦研究沒有 bot 的工具：不讀")
+
+
+class RelayToolUseIdTests(RelayTestBase):
+    """Claude 回給一件工作的叫工具區塊 id：Hermes 還沒收到那一塊之前就記在那件上（它會放在下一個請求的歷史裡送回來）。"""
+
+    async def test_a_streamed_id_is_on_the_job_when_its_chunk_is_written_back(self):
+        start, *rest = _tool_use_events("mcp__intel__search", ['{"query": "卡池"}'])
+        self.upstream.events = [SSE_EVENTS[0], start, *rest, SSE_EVENTS[3], SSE_EVENTS[4]]
+        self.upstream.hold_after = 1                # 上游送完區塊的開頭就停住：參數、結尾都還沒來
+        at_write = []
+        job = self.job
+
+        class CheckingResponse(web.StreamResponse):
+            async def write(self, chunk):
+                if b"content_block_start" in chunk:
+                    at_write.append(list(job.seen_tool_uses))
+                await super().write(chunk)
+
+        class RelayWeb:
+            """只換轉送端點回給 Hermes 的那個串流回應；假的上游用的是原本的。"""
+            StreamResponse = CheckingResponse
+
+            def __getattr__(self, name):
+                return getattr(web, name)
+
+        with mock.patch.object(llm_proxy, "web", RelayWeb()):
+            response = await self.post(self.body(stream=True))
+            seen = b""
+            while b"content_block_start" not in seen:
+                seen += await response.content.readany()
+            self.assertEqual([["toolu_1"]], at_write, "那一塊寫回去的當下就已經記在這件上")
+            self.upstream.release.set()
+            await response.read()
+            await self.settled()
+
+    async def test_a_whole_response_records_every_tool_use_id(self):
+        self.upstream.message = {**MESSAGE, "stop_reason": "tool_use", "content": [
+            {"type": "text", "text": "我查一下"},
+            {"type": "tool_use", "id": "toolu_a", "name": "mcp__intel__search", "input": {"query": "卡池"}},
+            {"type": "tool_use", "id": "toolu_b", "name": "mcp__intel__fetch", "input": {"id": "ptt:1"}}]}
+        await (await self.post()).read()
+        await self.settled()
+        self.assertEqual(["toolu_a", "toolu_b"], list(self.job.seen_tool_uses))
+
+    async def test_a_block_whose_arguments_never_parse_is_still_recorded(self):
+        self.upstream.events = [SSE_EVENTS[0], *_tool_use_events("mcp__intel__search", ['{"query": "半截']),
+                                SSE_EVENTS[3], SSE_EVENTS[4]]
+        with self.assertLogs(llm_proxy.logger, "WARNING"):
+            await (await self.post(self.body(stream=True))).read()
+            await self.settled()
+        self.assertEqual(["toolu_1"], list(self.job.seen_tool_uses), "Hermes 一樣會把這個區塊放在歷史裡送回來")
+
+    def test_only_the_newest_ids_are_kept(self):
+        kept = llm_proxy._SEEN_TOOL_USES_KEPT
+        for number in range(kept + 1):
+            self.job.saw_tool_use(f"toolu_{number}")
+        ids = list(self.job.seen_tool_uses)
+        self.assertEqual((kept, "toolu_1", f"toolu_{kept}"), (len(ids), ids[0], ids[-1]),
+                         "滿了只丟最舊的那個；最新的一定留著（下一個請求帶回來的就是它）")
 
 
 class RelayDocumentTicketTests(RelayToolTicketTests):
@@ -1776,6 +1837,16 @@ class WebSearchRelayTests(RelayTestBase):
             self.assertEqual(403, (await self.search()).status,
                              "認不出是哪件又不只一件在跑：不查（不能把乾爹的花費記到夜間、繞過那件的預算）")
         self.assertEqual(before, len(self.ledger.reserved))
+
+    async def test_a_web_fallback_reply_adds_no_tool_use_id_to_the_job(self):
+        """網搜備援的回應不是那件工作跟 Claude 的對話：裡面叫工具的區塊不算那件叫過的。"""
+        self.jobs.register(JOB, self.job)
+        self.upstream.message = {**WEB_MESSAGE, "content": [
+            *WEB_MESSAGE["content"], {"type": "tool_use", "id": "toolu_web", "name": "search", "input": {}}]}
+        self.assertEqual(200, (await self.search()).status)
+        await self.settled()
+        self.assertGreater(self.job.spent_usd, 0, "花費照樣算在那件上")
+        self.assertEqual({}, self.job.seen_tool_uses)
 
     async def test_a_hermes_search_is_matched_to_the_job_whose_claude_reply_asked_for_it(self):
         """Hermes 叫 search-mcp 的網路搜尋：轉送端點先從那件的 Claude 回應記下，search-mcp 帶原始參數來，照它認領。"""

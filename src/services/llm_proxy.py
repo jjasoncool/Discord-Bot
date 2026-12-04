@@ -69,6 +69,9 @@
   兩邊看到的值不一樣；字串它不改。
   每件工作（交辦研究也是）另外記 search-mcp 的網路搜尋，給網搜轉送認是哪件；Hermes 開著工具搜尋時 MCP 工具包在
   `tool_call` 裡，照它的寫法拆開。
+- 每件工作記 Claude 回應裡每個叫工具區塊的 id（`RelayJob.seen_tool_uses`，最多 `_SEEN_TOOL_USES_KEPT` 個、滿了丟最舊的）：
+  區塊一出現就記（串流、整份回應都是；參數讀不懂的也記），先記再把那一塊轉給 Hermes，所以 Hermes 送回這個 id 時一定
+  已經在了。只記 Hermes 自己的請求的回應，Claude 網搜備援的不記。
 - 每件工作記最近一次沒送成的原因（`RelayJob.failure`：沒金鑰、總開關關著、額度、帳寫不進去、上游的錯、連不上，種類跟
   `generate_reply` 回的 `claude_` 開頭那套一樣）與被 Claude 擋下的類別（`RelayJob.refusal`）；之後收到一次完整的回應就照
   那次的更新。Hermes 遇到錯誤會自己收尾成一般的回答，送工作的那邊要看這兩個才知道該怎麼告訴發問者。
@@ -334,6 +337,8 @@ _PASS_HEADER_PREFIXES = ("anthropic-ratelimit-",)
 _DEFAULT_API_VERSION = "2023-06-01"
 #: 預算快用完時，這次呼叫的輸出上限最少夾到多少（再少寫不出一段像樣的回答，不如直接 402 讓那件收尾）
 _MIN_OUTPUT_TOKENS = 1024
+#: 每件工作最多記幾個叫工具區塊的 id，滿了丟最舊的（接著同一件的請求帶著最近叫的那幾個，舊的丟了照樣認得）
+_SEEN_TOOL_USES_KEPT = 2000
 
 
 @dataclass
@@ -357,6 +362,9 @@ class RelayJob:
     #: Claude 回了思考區塊的那幾則回應裡叫工具的區塊 id：送回來時只有這幾則少了思考區塊才算被拿掉
     #: （自適應思考在簡單的步驟會不思考、直接叫工具，那幾則本來就沒有）
     thought_tool_uses: set[str] = field(default_factory=set)
+    #: Claude 回給這件的每個叫工具區塊的 id（照記下的順序，當集合用）：Hermes 會放在下一個請求的歷史裡原樣送回，
+    #: 帶著其中一個的請求就是接著這件的對話
+    seen_tool_uses: dict[str, None] = field(default_factory=dict)
     #: 最近一次請求沒送成的原因（`generate_reply` 同一套 `claude_` 開頭的種類, 細節）；之後有一次成功就清掉。
     #: Hermes 遇到錯誤會自己收尾成一般的回答，送工作的那邊要看這個才知道是額度用完、暫停中還是連不上
     failure: Optional[tuple[str, Optional[str]]] = None
@@ -387,6 +395,12 @@ class RelayJob:
     #: 這件工作什麼時候會被叫停（`RelayJobs.now()` 的鐘；開 run 後才有）：工具端點跑 bot 的工具不跑過這個時刻，叫停後的
     #: 結果沒人收，讀圖還會一直佔著顯示卡
     ends_at: Optional[float] = None
+
+    def saw_tool_use(self, use_id: str) -> None:
+        """Claude 回給這件一個叫工具的區塊：記下它的 id，超過上限丟最舊的。"""
+        self.seen_tool_uses[use_id] = None
+        while len(self.seen_tool_uses) > _SEEN_TOOL_USES_KEPT:
+            del self.seen_tool_uses[next(iter(self.seen_tool_uses))]
 
 
 #: 剛結束的工作記多久（秒）：這段期間 Hermes 還打進來（被叫停的工作收尾中）只記 log，不當成設定錯誤通知群主
@@ -776,10 +790,13 @@ def _missing_thinking(messages: Any, thought: set[str]) -> bool:
 class _Meter:
     """從上游回應讀用量：串流讀 `message_start` 的輸入與快取、`message_delta` 的累計輸出；非串流讀整份的 `usage`。"""
 
-    def __init__(self, model: str, on_tool_use: Optional[Callable[[str, Any, str], None]] = None) -> None:
+    def __init__(self, model: str, on_tool_use: Optional[Callable[[str, Any, str], None]] = None,
+                 on_tool_id: Optional[Callable[[str], None]] = None) -> None:
         self.model = model
         #: 回應裡每個叫工具的區塊讀完時叫一次（工具名, 參數, 那個區塊的 id）；給了才讀
         self._on_tool_use = on_tool_use
+        #: 回應裡每個叫工具的區塊一出現就叫一次（那個區塊的 id）：不等參數收完，參數讀不懂的區塊 Hermes 一樣會送回來
+        self._on_tool_id = on_tool_id
         self._tool_blocks: dict[int, tuple[str, list[str], str]] = {}
         self.usage: dict[str, Any] = {}
         self.transformations = 0
@@ -827,6 +844,8 @@ class _Meter:
             self.thought = True
         elif block.get("type") == "tool_use" and block.get("id"):
             self.tool_use_ids.append(str(block["id"]))
+            if self._on_tool_id is not None:
+                self._on_tool_id(str(block["id"]))
         if block.get("type") != "web_search_tool_result":
             return
         for item in block.get("content") if isinstance(block.get("content"), list) else []:
@@ -1264,7 +1283,8 @@ class ClaudeRelay:
         `job_outcome`：這次的結果（沒送成的原因、被擋下）記不記在那件工作上；Claude 網搜備援不記，它失敗不代表那件工作
         打不到 Claude。"""
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
-        meter = meter or _Meter(job.model, self._ticket_recorder(job, job_id))
+        # 呼叫端給的讀法不接 `saw_tool_use`：那是 Claude 網搜備援的回應，不是這件工作跟 Claude 的對話
+        meter = meter or _Meter(job.model, self._ticket_recorder(job, job_id), on_tool_id=job.saw_tool_use)
         outcome = "keep"   # keep＝沒收到用量（照輸入估計結算）、release＝撤銷（上游沒收）、settle＝照用量結算
         url = self.settings.relay_upstream.rstrip("/") + "/v1/messages"
         try:
