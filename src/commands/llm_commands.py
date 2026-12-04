@@ -618,11 +618,12 @@ def _resolve_mentions(question: str, guild) -> tuple[str, list[str], dict[str, s
 
 
 def _anchors_to_mentions(reply: str, anchors: dict[str, str]) -> str:
-    """回答裡提到發問者點名的人（模型寫的是「名字#尾碼」，可能照問題的寫法帶 @）換回 <@id>，送出時真的 @ 到他；
-    只認帶尾碼的錨點，光是名字不換。"""
+    """回答裡提到發問者點名的人（模型寫的是「名字#尾碼」，可能照問題的寫法帶 @；交給 Hermes 的題目在 @ 後面隔了一個
+    空白，照抄時也帶著）換回 <@id>，送出時真的 @ 到他；只認帶尾碼的錨點，光是名字不換。"""
     for uid, label in sorted(anchors.items(), key=lambda item: -len(item[1])):
         if "#" in label:
-            reply = reply.replace("@" + label, f"<@{uid}>").replace(label, f"<@{uid}>")
+            mention = f"<@{uid}>"
+            reply = reply.replace("@" + label, mention).replace("@ " + label, mention).replace(label, mention)
     return reply
 
 

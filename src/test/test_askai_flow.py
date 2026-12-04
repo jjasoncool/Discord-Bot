@@ -28,7 +28,8 @@
   - 送出：回覆經 send_followup_in_parts（@ 發問者、問題、回答），完成後把「思考中」改成「已回覆」；貼出去的那幾則照順序交回
     呼叫端，後面幾段送出時出錯，已經貼出去的那幾則照樣拿得到；高階題這位乾爹自己額度的
     門檻與用完的原因另送一則只有本人看得到的，公開的回答不帶；
-    准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @，其他人不通知；
+    准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @（前面帶 @、@ 後面隔著空白的
+    也只換成一個 @），其他人不通知；
     送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
   - 高階題的做檔：bot 與發問者在這個頻道都貼得了檔才開這一題的做檔單一輪（交在下指令的頻道、一人一把鍵、互動交給
     交檔處），本地題不開；開了單的回答（含本地接手的）講一聲哪幾種檔另外貼，交檔處已經拿去交了的（等回答等過了上限）
@@ -1559,6 +1560,11 @@ class AskaiMentionTests(unittest.IsolatedAsyncioTestCase):
     def test_a_name_written_with_at_becomes_one_mention(self):
         # 問題裡的點名寫成 @名字#尾碼，模型照抄時帶著 @：換回真的 @ 後不能多一個 @
         self.assertEqual("<@2222> 說吃滷肉飯", lc._anchors_to_mentions("@乙#2222 說吃滷肉飯", {"2222": "乙#2222"}))
+
+    def test_a_name_copied_with_a_space_after_the_at_becomes_one_mention(self):
+        # 交給 Hermes 的題目在 @ 後面隔了一個空白，模型照抄時帶著：換回真的 @ 後不能留下落單的 @
+        self.assertEqual("<@2222> 說吃滷肉飯",
+                         lc._anchors_to_mentions("@ someone#2222 說吃滷肉飯", {"2222": "someone#2222"}))
 
     async def test_without_named_people_only_the_asker_is_pinged(self):
         sent = []

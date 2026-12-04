@@ -215,7 +215,8 @@ class ChatSearchTools:
 
     def resolve_author(self, raw: Any) -> tuple[Optional[str], Optional[str]]:
         """模型給的名字 → author_id。對到一個人回 (id, None)；對不到或對到好幾個回 (None, 給模型的錯誤)。"""
-        text = str(raw or "").strip().lstrip("@")
+        # `@` 後面可能隔著空白：交給 Hermes 的題目是那個寫法，模型會照抄
+        text = str(raw or "").strip().lstrip("@").strip()
         if not text:
             return None, None
         mention = re.fullmatch(r"<@!?(\d+)>|(\d{15,})", text)

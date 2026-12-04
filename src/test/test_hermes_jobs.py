@@ -21,10 +21,22 @@
   - 狀態面板的重測（`probe_chat`）：用對話 profile 的金鑰列一次 `/p/chat/v1/models`；200 才算通，被拒、連不上算失敗，
     沒設金鑰標「沒設」、呼叫端說一定要有時（有 Claude 金鑰）才算失敗
   - 轉送端點的工作表：別名認得到同一件；`only()` 照工作算（不照別名算）；結束的工作一小時內認得是「剛結束」
+  - 題目裡會被 Hermes 當成引用展開的 `@`（`@diff`、`@staged`、`@file:`、`@folder:`、`@git:`、`@url:`、別的 `@字:值`；
+    在最前面、換行後、中文字後、括號後的都算）送到 Hermes 時後面多一個空白；`@` 後面是中文的名字、電子郵件、
+    `…/@名字` 的網址、接在英數後面的 `@`、落單的 `@` 原樣送到；補過的字再送一次不變。訊息清單只改每則的文字內容與
+    每個文字段（一則裡有幾段就改幾段），圖片、其他的段、文字不是字串的段原樣，呼叫端手上那份不被改；`instructions`
+    與請它收尾的話照原樣送。登記的指紋是補過之後的字：照 Hermes 收到的字找得到那件，照原本的字找不到；有限件數的
+    執行器（對話工作走的）送出與登記的也是補過的那一份。照 Hermes 0.22.5 的兩條引用規則產生的幾萬個寫法（`@` 前面
+    放每一個 ASCII 字元與幾種不是 ASCII 的字），補過之後一個都對不上
+  - 訊息清單裡的圖片只收 `data:` 網址、裡面不能有引用的寫法（哪一則都一樣）：遠端的網址、帶著引用寫法的、不是字串的
+    都丟 ValueError，什麼都不送、不登記
 """
 import asyncio
+import copy
 import dataclasses
+import itertools
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -902,6 +914,177 @@ class InputMarkTests(HermesTestBase):
         for odd in (None, {}, {"role": "user"}, [], [1, "x"], [{"role": "user"}], [{"role": "user", "content": 3}], 7, " \n"):
             with self.subTest(odd=odd):
                 self.assertIsNone(input_mark(odd))
+
+
+#: Hermes 0.22.5 認引用的兩條規則（`agent/context_references.py`），照抄來對照：內建的種類、外掛的 `@字:值`。
+#: 只證明這一版擋得住，Hermes 改了規則這裡不會跟著變
+_QUOTED_VALUE = r'(?:`[^`\n]+`|"[^"\n]+"|\'[^\'\n]+\')'
+HERMES_REFERENCE = re.compile(
+    rf"(?<![\w/])@(?:(?P<simple>diff|staged)\b|(?P<kind>file|folder|git|url):(?P<value>{_QUOTED_VALUE}(?::\d+(?:-\d+)?)?|\S+))")
+HERMES_PLUGIN_REFERENCE = re.compile(
+    rf"(?<![\w/])@(?P<kind>[a-zA-Z][a-zA-Z0-9_-]*):(?P<value>{_QUOTED_VALUE}(?::\d+(?:-\d+)?)?|\S+)")
+#: 題目裡會被當成引用的寫法 → Hermes 該收到的字
+REFERENCE_LIKE = {
+    "看一下 @diff 好嗎": "看一下 @ diff 好嗎",
+    "他說 @staged#1a2b 壞了": "他說 @ staged#1a2b 壞了",
+    "讀 @file:x": "讀 @ file:x",
+    "列 @folder:x": "列 @ folder:x",
+    "最近 @git:3": "最近 @ git:3",
+    "抓 @url:http://a": "抓 @ url:http://a",
+    "別的種類 @abc:def": "別的種類 @ abc:def",
+    "大寫開頭 @Abc:def": "大寫開頭 @ Abc:def",
+    "@diff 在最前面": "@ diff 在最前面",
+    "第一行\n@file:x": "第一行\n@ file:x",
+    "接在中文後面你@file:x": "接在中文後面你@ file:x",
+    "(@url:http://a)": "(@ url:http://a)",
+    "（@diff#12）": "（@ diff#12）",
+}
+#: 不是引用的 `@`：原樣送到
+PLAIN_AT = ("問 @小明#1234 吃什麼", "寄到 someone@example.com", "看 https://youtube.com/@name 的影片", "x@diff",
+            "@", "中間有一個 @ 符號", "結尾是 @")
+
+
+def _reads_as_reference(text):
+    return bool(HERMES_REFERENCE.search(text) or HERMES_PLUGIN_REFERENCE.search(text))
+
+
+class ReferenceAtTests(HermesTestBase):
+    """題目裡會被 Hermes 當成引用展開的 `@`：送到 Hermes 時後面多一個空白；其他的 `@`、呼叫端手上那份都不動。"""
+
+    async def posted(self, spec):
+        """跑一件，回 Hermes 收到的開 run 本文。"""
+        self.hermes.statuses = ["completed"]
+        before = len(self.hermes.runs_posted)
+        result = await self.runner.run(spec)
+        self.assertEqual(("completed", before + 1), (result.status, len(self.hermes.runs_posted)))
+        return self.hermes.runs_posted[-1][1]
+
+    async def test_a_reference_like_at_reaches_hermes_with_a_space_after_it(self):
+        for sent, expected in REFERENCE_LIKE.items():
+            with self.subTest(sent=sent):
+                # 接在中文後面的那個 Hermes 現在不認，照樣補：規則不跟著 Hermes 的寫法走
+                self.assertTrue(_reads_as_reference(sent) or "你@" in sent, "其他每一個 Hermes 現在都會當成引用")
+                self.assertEqual(expected, (await self.posted(self.spec(input=sent)))["input"])
+
+    async def test_any_other_at_reaches_hermes_as_written(self):
+        for sent in PLAIN_AT:
+            with self.subTest(sent=sent):
+                self.assertEqual(sent, (await self.posted(self.spec(input=sent)))["input"])
+
+    async def test_text_that_already_has_the_space_is_sent_as_it_is(self):
+        for once in REFERENCE_LIKE.values():
+            with self.subTest(once=once):
+                self.assertEqual(once, hj.defuse_references(once))
+        once = "讀 @ file:x\n（@ diff#12）"
+        self.assertEqual(once, (await self.posted(self.spec(input=once)))["input"], "補過的再送一次不會多一個空白")
+
+    async def test_a_list_input_changes_only_its_text_and_the_callers_list_is_left_alone(self):
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        other = {"type": "note", "text": "不是文字段 @diff"}
+        odd = {"type": "text", "text": None}
+        message = [{"role": "user", "content": "前一則 @diff"},
+                   {"role": "user", "content": [image, {"type": "text", "text": "看這張 @file:x"}, other, odd,
+                                                {"type": "text", "text": "第二段 @diff"}]}]
+        before = copy.deepcopy(message)
+        spec = self.spec(input=message)
+        body = await self.posted(spec)
+        self.assertEqual([{"role": "user", "content": "前一則 @ diff"},
+                          {"role": "user", "content": [image, {"type": "text", "text": "看這張 @ file:x"}, other, odd,
+                                                       {"type": "text", "text": "第二段 @ diff"}]}],
+                         body["input"], "每則的文字內容與每個文字段補空白；圖片、其他的段、文字不是字串的段原樣")
+        self.assertIs(message, spec.input)
+        self.assertEqual(before, message, "呼叫端手上那份沒被改")
+        text_spec = self.spec(input="讀 @file:x")
+        await self.posted(text_spec)
+        self.assertEqual("讀 @file:x", text_spec.input)
+
+    async def test_an_image_that_is_not_a_plain_data_url_is_refused_before_anything_is_sent(self):
+        # Hermes 存不下來的圖片網址會被它寫成一行提示接在文字後面、一起拿去展開；圖片段補不了空白
+        bad = {"遠端網址": "https://img.example/a.png", "遠端網址帶引用": "https://img.example/a.png?from=@file:x",
+               "data 網址帶引用": "data:text/plain,@file:x", "不是字串": None}
+        for name, url in bad.items():
+            for earlier in (False, True):
+                with self.subTest(name, earlier=earlier):
+                    image = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
+                                                          {"type": "text", "text": "看這張"}]}]
+                    message = image + [{"role": "user", "content": "接著問"}] if earlier else image
+                    with self.assertRaises(ValueError):
+                        await self.runner.run(self.spec(input=message))
+        with self.assertRaises(ValueError):
+            await self.runner.run(self.spec(input=[{"role": "user", "content": [{"type": "image_url", "image_url": "x"}]}]))
+        self.assertEqual(([], None), (self.hermes.runs_posted, self.jobs.get(JOB)), "什麼都沒送、沒登記")
+
+    async def test_a_runner_with_slots_sends_and_registers_the_same_defused_text(self):
+        # 對話工作都走有限件數的那條路
+        runner = hj.HermesJobs(self.runner.settings, jobs=self.jobs, sleep=self.runner._sleep, clock=self.runner._clock,
+                               slots=1)
+        seen = {}
+
+        def during():
+            seen.setdefault("mark", self.jobs.get(JOB).input_mark)
+        self.hermes.statuses, self.hermes.on_poll = ["running", "completed"], during
+        spec = self.spec(input="讀 @file:x")
+        result = await runner.run(spec)
+        self.assertEqual("completed", result.status)
+        self.assertEqual("讀 @ file:x", self.hermes.runs_posted[-1][1]["input"])
+        self.assertEqual(input_mark("讀 @ file:x"), seen["mark"], "登記的指紋跟送出的是同一段字")
+        self.assertEqual("讀 @file:x", spec.input)
+
+    async def test_the_instructions_and_the_wrap_up_text_are_sent_as_written(self):
+        self.hermes.statuses = ["running", "running", "completed"]
+
+        def spend():
+            job = self.jobs.get(JOB)
+            if job is not None:
+                job.spent_usd = 1.7      # 預算 2 的八成以上：請它收尾
+        self.hermes.on_poll = spend
+        await self.runner.run(self.spec(input="讀 @file:x", instructions="規則裡的 @diff", wrap_up_text="收尾 @staged"))
+        body = self.hermes.runs_posted[0][1]
+        self.assertEqual(("讀 @ file:x", "規則裡的 @diff"), (body["input"], body["instructions"]))
+        self.assertEqual([("steer", {"input": "收尾 @staged"})], self.hermes.controls, "這兩段 Hermes 不展開，不必改")
+
+    async def test_the_registered_mark_is_the_mark_of_what_hermes_received(self):
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        cases = {"文字": ("幫我看 @file:x", False, ""),
+                 "帶圖": ([{"role": "user", "content": [image, {"type": "text", "text": "幫我看 @file:x"}]}], True,
+                        "\n\n[Image attached at: /x/a.png]")}       # Hermes 把圖片的提示行接在文字後面
+        for name, (value, has_image, hint) in cases.items():
+            with self.subTest(name):
+                seen = {}
+
+                def during(seen=seen, has_image=has_image, hint=hint):
+                    if not seen:
+                        seen["mark"] = self.jobs.get(JOB).input_mark
+                        seen["found"] = [[job_id for job_id, _job in self.jobs.by_input(text + hint, has_image, SPONSOR)]
+                                         for text in ("幫我看 @ file:x", "幫我看 @file:x")]
+                self.hermes.statuses = ["running", "completed"]
+                self.hermes.on_poll = during
+                await self.runner.run(self.spec(input=value))
+                self.assertEqual(dataclasses.replace(input_mark("幫我看 @ file:x"), images=has_image), seen["mark"])
+                self.assertEqual([[JOB], []], seen["found"],
+                                 "照 Hermes 收到的字找得到這件；照補空白之前的字找不到（Hermes 不會送那段字）")
+
+    def test_nothing_hermes_reads_as_a_reference_is_left_in_generated_texts(self):
+        # `@` 前面的字：每一個 ASCII 字元，加上幾個不是 ASCII 的（中文、全形標點、不換行空白、零寬空白、帶重音的字母）
+        before_at = ("", *map(chr, range(128)), "你", "（", "，", "\u00a0", "\u200b", "é", "＠")
+        kinds = ("diff", "staged", "file:", "folder:", "git:", "url:", "abc:", "Abc:", "a-b_c:", "different")
+        after_kind = ("", "x", "#1a2b", "3", "\"a b\"", "`p`:3-4", "'q'", "http://a", " x", "你", "-x", "：x", ")", "@diff")
+        single = [lead + "@" + kind + tail for lead, kind, tail in itertools.product(before_at, kinds, after_kind)]
+        # 兩個寫法接在一起：每一個配固定間隔外的另一個，分隔照順序輪
+        joined = [first + ("", " ", "\n", "x")[index % 4] + single[(index * 7 + 3) % len(single)]
+                  for index, first in enumerate(single)]
+        loose = ["".join(combo) for size in (1, 2, 3) for combo in itertools.product(("@", "d", "diff", "file:x", " ", "/", "你", ":"),
+                                                                                    repeat=size)]
+        texts = single + joined + loose
+        matched_before = sum(1 for text in texts if _reads_as_reference(text))
+        self.assertGreater(len(texts), 30000)
+        self.assertGreater(matched_before, 10000, "產生的寫法裡要有夠多 Hermes 會當成引用的，這個測試才有東西可擋")
+        left = [text for text in texts if _reads_as_reference(hj.defuse_references(text))]
+        self.assertEqual([], left[:5], "補過之後 Hermes 的兩條規則一個都對不上")
+        unstable = [text for text in texts if hj.defuse_references(hj.defuse_references(text)) != hj.defuse_references(text)]
+        self.assertEqual([], unstable[:5], "補過的再補一次不變")
+        grown = [text for text in texts if hj.defuse_references(text).replace(" ", "") != text.replace(" ", "")]
+        self.assertEqual([], grown[:5], "只多空白，別的字不動")
 
 
 class HermesJobStoreTests(unittest.TestCase):

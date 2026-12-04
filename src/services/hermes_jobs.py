@@ -10,7 +10,8 @@
 介面：
 - `JobSpec(job_id, charge, model, budget_usd, max_seconds, input, instructions=, max_output_tokens=, wrap_up_at=, wrap_up_text=,
   profile=, model_options=, poll_seconds=)`：一件工作；`charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一
-  （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user，不是就丟 ValueError、什麼都不送）；
+  （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user、圖片要是 `data:` 網址，不是就丟
+  ValueError、什麼都不送）；
   `wrap_up_at=None` 不請它收尾；`model_options` 原樣交給這次 run；`tools`、`tool_names`、`allowed_tools`、`log_queries`
   （對話工作的 bot 工具；放行的工具是授權表給這件的，三種工作都帶）原樣登記到轉送端點，兩個 profile 都照授權表擋；
   走預設 profile 的（交辦研究、夜間）在它還開著 Hermes 的工具搜尋時只記、不擋（`RelayJob.tool_check`）。
@@ -23,8 +24,9 @@
   類別：Hermes 遇到錯誤會自己收尾成一般的回答，要看這兩個才知道該怎麼講）、`tool_calls`（bot 工具端點替它執行過的）。
 - `HermesJobs(settings=, jobs=, session_factory=, sleep=, clock=, slots=)`：`slots` 給了就限同時幾件（對話用
   `HermesSettings.chat_slots`；交辦研究與夜間只有一個工作者，不給）。
-  - `run(spec, on_started=, on_queued=)`：（有限件數時先等位子，沒位子先叫一次 `on_queued()`）→ 登記 → 開 run（開成時叫
-    `on_started(run_id)`，給呼叫端存進工作表、收回排隊中的提示；排過隊的等 `on_queued` 送完才叫）→ 等到結束
+  - `run(spec, on_started=, on_queued=)`：題目先過 `defuse_references`（呼叫端那份不動）→（有限件數時先等位子，沒位子
+    先叫一次 `on_queued()`）→ 登記 → 開 run（開成時叫 `on_started(run_id)`，給呼叫端存進工作表、收回排隊中的提示；
+    排過隊的等 `on_queued` 送完才叫）→ 等到結束
     （會被叫停的時刻記在轉送端點那件的 `ends_at`；快到上限先請它收尾、到頂叫停）→ 等結算寫完 → 讀報告 → 刪 session → 取消登記，回 `JobResult`。
   - `steer(job_id, text)`：做到一半補一句話（Hermes 做完手上這批工具才看到）；`stop(job_id)`：叫停。回有沒有收下。
   - `cleanup(job_id, run_id=, profile=)`：盡力叫停、等它停下再刪 session（bot 重啟後把跑到一半的工作收掉用；run id 由
@@ -41,6 +43,8 @@
   （串刪掉時：還沒開始的取消、清題目，回還在跑的）；同步的，呼叫端丟執行緒。`HermesJob`：一列。`HermesStoreError`：資料庫錯誤。
 - `soul_text()`：Hermes 預設 profile 的身分檔內容；`write_soul(path)`：內容有變才寫，回有沒有寫。
 - `affinity_keys(job_id, profile=)`：Hermes 打轉送時 `session_affinity_header` 會帶的兩種值。
+- `defuse_references(input)`：題目裡會被 Hermes 當成引用展開的 `@` 後面補一個空白，回新的一份（文字，或訊息清單裡
+  每則的文字與每個文字段；圖片原樣）；補過的再補不變。`run` 送出的就是這一份。
 - `check_job_id(job_id)`：工作編號能不能當 Hermes 的 session id（不行丟 ValueError）。
 - `unspent_promises(store, ledger, kinds=, quoted_after=, exclude=)`：答應給這幾種工作、還沒花掉的錢（照乾爹分）；交辦研究算
   能接多少、夜間算今晚能花多少都扣它，兩邊從同一個這期總額拿錢。
@@ -51,9 +55,20 @@
 - session id 用工作編號：Hermes 主回合打轉送時那個標頭帶的是 `"gwk_" + sha256("api_server|agent:<profile>:api_server:dm:<session id>|")`
   的前 24 碼（預設那份的 profile 段是 `main`），子代理帶 session id 本身；兩個都登記成同一件工作，轉送端點照它直接認，
   這是平常走的那條路。這是 Hermes 0.22.5 的內部算法（`agent/prompt_cache_scope.py`、`gateway/session.py`），換版本可能
-  就變，所以每件工作登記時另外帶題目的指紋（`llm_proxy.input_mark(spec.input)`：只有字數與雜湊，題目不留在轉送端點）：
+  就變，所以每件工作登記時另外帶題目的指紋（`llm_proxy.input_mark`，照送給 Hermes 的那份算：只有字數與雜湊，題目不留在
+  轉送端點）：
   標頭的值對不上時，轉送端點照請求的第一則訊息認出是哪件、照常記帳，提醒群主一次（之後把這裡的算法對回新版就好）。
   讀不出文字的題目（只有圖）沒有指紋，那件只能靠標頭認。
+- 題目裡的 `@`：照 Hermes 0.22.5 的原始碼（`agent/context_references.py`），API 送來的題目裡 `@file:路徑`、
+  `@folder:`、`@git:`、`@url:網址`、`@diff`、`@staged` 這類寫法會被當成引用展開（讀它自己資料夾裡的檔案接在題目後面、
+  把網址交給外面的服務去抓），沒有設定關得掉；題目裡有群友的聊天內容，誰打一句就會觸發。所以 `run` 一開始就把題目
+  換成 `defuse_references` 補過空白的那一份（`@` 後面隔一個空白 Hermes 就不認），登記的指紋與送出的本文都用它，
+  轉送端點照內容認工作時兩邊才是同一段字。`instructions` 與請它收尾的話 Hermes 不展開，不動。補哪些 `@` 不照 Hermes
+  的種類清單（它加新種類時不必跟著改）：前面不是英數、底線、斜線，後面緊接英文字母的都補；`@` 後面是中文的名字、
+  電子郵件、`…/@名字` 的網址不動。補一般的空白，不用看不見的字元或全形的 `＠`：模型照抄進工具參數時 bot 還認得出
+  名字；看不見的字元哪天被 Hermes 濾掉，這道防護就無聲無息地沒了。
+  訊息清單裡的圖片只收 `data:` 網址、裡面不能有引用的寫法（不是就丟 ValueError）：Hermes 存不下來的圖片網址
+  （遠端的、格式它不收的）會被它原樣寫成一行提示接在題目的文字後面，再一起拿去展開；圖片段補不了空白，只能不收。
 - profile：`JobSpec.profile` 給了就走那個 profile（`/p/<名稱>` 底下、用它自己的金鑰，目前只認 `chat_profile`）；同一件工作
   的開 run、問狀態、steer、叫停、刪 session 都走同一個 profile，走錯會 404，刪 session 會以為刪掉了。
 - 開 run 帶 provider（照工作區：`job_provider_sponsor`／`job_provider_nightly`，兩個工作區的轉送網址不同；只送模型名稱
@@ -61,7 +76,8 @@
   還沒收下就回的，重送不會開出第二件；其他錯誤就是沒開成。
 - 不帶 `Idempotency-Key`：帶了 Hermes 會把報告全文留在 runs_idempotency.db 24 小時（每日備份也會收進去），和「報告不存」
   矛盾。所以送出後斷線、逾時不重送（分不出 Hermes 收下了沒，重送可能開出第二件），直接算沒開成、盡力刪掉那個 session
-  （題目不留在 Hermes）；Hermes 那邊如果其實開起來了，bot 已經取消登記，它打轉送會被拒、不扣錢，那件很快就失敗。
+  （題目不留在 Hermes）；Hermes 那邊如果其實開起來了，bot 已經取消登記，它打轉送會被拒、不扣錢，那件很快就失敗
+  （題目跟另一件進行中的工作一模一樣時例外：轉送端點照內容會認成那一件）。
   連都沒連上（請求沒送出去）照樣隔 2 秒再試幾次。
 - 前提：Hermes 給 api_server 的工具組不含 delegation。開了的話子代理在背景跑，run 先回 completed、報告只有一行狀態。
 - 等結束用輪詢（`GET /v1/runs/{id}`），不用事件流：沒人接的事件流 5 分鐘就被收掉，長工作輪詢最穩。
@@ -70,7 +86,8 @@
   `job_max_poll_errors` 次就放棄（也叫停一次）；Hermes 重開後回 unknown 就照它要的回一次 resolve-unknown、放棄。
 - 結束後等這件工作的轉送都送完、結算寫完（`RelayJob.settling` 歸零，最多 `job_settle_wait_seconds`）；讀完報告才刪
   session（刪了就讀不到）；刪 session 失敗只記警告。
-- 不管怎麼結束都取消登記：之後 Hermes 再打轉送會被拒、不扣錢。被取消（bot 關機）時盡力叫停、刪 session 再往外丟。
+- 不管怎麼結束都取消登記：之後 Hermes 再打轉送會被拒、不扣錢（題目跟另一件進行中的工作一模一樣時例外：轉送端點
+  照內容會認成那一件）。被取消（bot 關機）時盡力叫停、刪 session 再往外丟。
 - 同一個工作編號同時只能跑一件（還登記著就丟 ValueError）。
 - 身分檔：預設 profile 的工作（交辦研究、夜間）開 run 前先把 `HermesSettings.soul_path` 對齊人設，Hermes 每件工作開新
   session 時才讀，所以改了人設檔下一件就生效。內容是乾爹串同一份身分與守則，不接只給本地模型的守則，模型補丁只放每顆
@@ -91,7 +108,7 @@ import logging
 import re
 import time
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Iterable, Optional, Union
 
@@ -128,6 +145,8 @@ _PURGE_PAGES = 5
 _CLEANUP_POLL_SECONDS = 0.5
 #: 開始的通知最多等排隊中的通知幾秒（Discord 限流時送得慢；等不到就照樣通知開始）
 _NOTICE_WAIT_SECONDS = 10.0
+#: 題目裡會被 Hermes 當成引用的 `@`：前面不是英數、底線、斜線，後面緊接英文字母。不照 Hermes 的種類清單寫
+_REFERENCE_AT = re.compile(r"(?<![A-Za-z0-9_/])@(?=[A-Za-z])")
 #: 請它收尾的預設的話
 WRAP_UP_TEXT = "快到時間或預算上限了：不要再查新的資料，用目前查到的整理成報告交出來。"
 
@@ -236,11 +255,49 @@ def _after_notice(on_started: Optional[OnStarted], notice: Optional[asyncio.Futu
 
 
 def _check_input(value: Any) -> None:
-    """題目是文字，或最後一則是 user 的訊息清單（不是的話 Hermes 會把它當成接著寫，不先送出去）。"""
+    """題目是文字，或最後一則是 user 的訊息清單（不是的話 Hermes 會把它當成接著寫，不先送出去）。清單裡圖片段的網址
+    只收 `data:` 開頭、裡面沒有引用寫法的：Hermes 收不下的圖片網址會被它原樣寫進要展開的那段文字。"""
     if isinstance(value, str):
         return
     if not (isinstance(value, list) and value and isinstance(value[-1], dict) and value[-1].get("role") == "user"):
         raise ValueError("工作的題目要是文字，或最後一則是 user 的訊息清單")
+    for message in value:
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else ():
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else None
+                if not (isinstance(url, str) and url.startswith("data:")) or _REFERENCE_AT.search(url):
+                    raise ValueError("工作題目裡的圖片要是 data: 網址，而且裡面不能有 @ 引用的寫法")
+
+
+def _defused_text(text: str) -> str:
+    return _REFERENCE_AT.sub("@ ", text)
+
+
+def _defused_part(part: Any) -> Any:
+    """訊息內容裡的一段：文字段換成補過的新的一段，圖片與其他的原樣。"""
+    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+        return {**part, "text": _defused_text(part["text"])}
+    return part
+
+
+def defuse_references(value: Any) -> Any:
+    """題目裡會被 Hermes 當成引用展開的 `@` 後面補一個空白，回新的一份，原本那份不動。文字就是那段文字；訊息清單是每則
+    的文字內容與內容裡每個文字段，圖片與其他東西原樣放進新的清單。補過的再補一次不變。"""
+    if isinstance(value, str):
+        return _defused_text(value)
+    if not isinstance(value, list):
+        return value
+    messages = []
+    for message in value:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            message = {**message, "content": _defused_text(content)}
+        elif isinstance(content, list):
+            message = {**message, "content": [_defused_part(part) for part in content]}
+        messages.append(message)
+    return messages
 
 
 def affinity_keys(job_id: str, profile: Optional[str] = None) -> tuple[str, str]:
@@ -361,6 +418,8 @@ class HermesJobs:
         位子拿到開 run 之前、放掉在刪完 session 之後（被取消時是收尾做完之後）：Hermes 要等 run 真的結束才空出位子。"""
         check_job_id(spec.job_id)
         _check_input(spec.input)
+        # 之後登記的指紋、送給 Hermes 的本文都用這一份：兩邊是同一段字，轉送端點才照內容認得到
+        spec = replace(spec, input=defuse_references(spec.input))
         if self._slots is None:
             return await self._run(spec, on_started)
         notice = await self._take_slot(on_queued)

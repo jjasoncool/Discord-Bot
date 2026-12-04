@@ -11,7 +11,8 @@
   - since（本地日期）把兩種模式都鎖在那天本地 00:00 起：換成向量庫的 UTC 寫法，phrase 多一個時間條件、topic 交給
     search_chat 的 since_timestamp，字面改照意思找時也帶著；讀不懂、晚於今天回錯誤、不查；沒給就不加條件。
     兩種宣告（全伺服器、鎖一個頻道）都有這個參數
-  - author／channel 用模型看到的名字對：對到一個就過濾；對不到或對到好幾個回錯誤（列出候選）
+  - author／channel 用模型看到的名字對：對到一個就過濾；對不到或對到好幾個回錯誤（列出候選）；名字前面帶 `@`、
+    `@` 後面隔著空白的（交給 Hermes 的題目是那個寫法，模型照抄）一樣對得到
   - 任何失敗（參數錯、不認得的工具、DB 壞）都回 `{"error": ...}`，不往外丟；經過記在 `calls`
   - 給了固定頻道（插話用）：宣告裡沒有 channel 參數、說明不講其他頻道，兩種模式都只查那個頻道，模型填別的頻道也不看；
     原本那份全伺服器的宣告不受影響
@@ -191,6 +192,12 @@ class ChatSearchToolsTests(unittest.TestCase):
         self.assertEqual(params, ("%好了啦%", MING, "88", cs.AskAIChatSearchSettings().phrase_scan_rows))
         self.assertEqual(runner.calls[0]["author_id"], MING)
         self.assertEqual(runner.calls[0]["channel_id"], "88")
+
+    def test_a_name_copied_with_a_space_after_the_at_still_finds_the_member(self):
+        runner = self.tools()
+        for author in ("@ming#0111", "@ ming#0111", "@ming", "@ ming", " @  ming "):
+            with self.subTest(author=author):
+                self.assertEqual((MING, None), runner.resolve_author(author))
 
     def test_author_resolution_errors_name_the_candidates(self):
         runner = self.tools()

@@ -23,7 +23,8 @@
     才收，每則佐證一列；開關關著、清單沒設不收
   - 夜間交回來的 JSON：整段拿出來（圍欄、前後夾說明都照收）再一項一項驗，壞的那一項丟掉、其他照收；代號不在這一批、
     類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
-  - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上；
+  - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上
+    （引文裡 `@` 後面多一個空白的照樣對得上、照抄也照樣抓得到：交給 Hermes 的題目是那個寫法）；
     網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文；網址有群友名字的照讀網頁工具的設定記下或不抓）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
     連結（換個寫法的同一頁也算）照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
     名字、照抄群友訊息、別名撞到別的詞
@@ -818,6 +819,15 @@ class VerifyTests(unittest.TestCase):
         for note, (result,) in cases.items():
             self.assertFalse(result.ok, note)
             self.assertEqual(note, result.note)
+
+    def test_a_space_after_an_at_in_what_comes_back_does_not_change_the_checks(self):
+        original = "何意味啦 @someone 這個太好笑"
+        own = {"m1": ak.PackMessage("m1", 101, 7, 1, TODAY, original, frozenset())}
+        rows = {"101": {"guild_id": "1", "content": original, "is_deleted": False}}
+        item = _night_item(kind="group", message_evidence=[{"ref": "m1", "quote": "何意味啦 @ someone 這個太好笑"}])
+        (check,) = ak.check_messages(item, needles=["何意味"], own=own, rows=rows, main_guild_id=1, min_chars=8)
+        self.assertTrue(check.ok, check.note)
+        self.assertTrue(ak.copies_messages("他說@ someone 這個太好笑", [original], 12), "多一個空白不算換句話說")
 
     @staticmethod
     def fetch_page(got):
