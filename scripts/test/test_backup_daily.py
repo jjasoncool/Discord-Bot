@@ -12,9 +12,11 @@
   相對位置照原樣；讀之前不見的、讀的時候被改短的檔都不讓整輪失敗
 - MANIFEST 最後寫：列出其他每個檔的 sha256、大小、相對路徑
 - 清舊的：只留最新 3 份有 MANIFEST 的日期資料夾；名字不是日期的、不是資料夾的、符號連結都不碰
+- 位置：往上數到的是 repo 根目錄；狀態面板與私訊叫群主補跑的指令、模組說明裡 crontab 那兩行，寫的都是這支腳本現在的路徑
 
-執行：
-    cd src && python -m unittest test.test_backup_daily -v
+執行（主機上、repo 根目錄；系統的 python3，只用標準庫）：
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/test -v     （scripts/ 底下全部的測試）
+    PYTHONDONTWRITEBYTECODE=1 python3 scripts/test/test_backup_daily.py           （只跑這一份）
 """
 import fcntl
 import hashlib
@@ -36,13 +38,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "backup_daily.py"
+_SCRIPT = Path(__file__).resolve().parents[1] / "backup_daily.py"
 _spec = importlib.util.spec_from_file_location("backup_daily", _SCRIPT)
 bd = importlib.util.module_from_spec(_spec)
 sys.modules["backup_daily"] = bd
 _spec.loader.exec_module(bd)
 
 GB = bd.GB
+#: 正式部署的 repo 在主機上的位置：面板叫群主補跑的指令、模組說明裡的 crontab 都寫它
+DEPLOYED = Path("/home/jason/discord")
 TODAY = "2026-11-27"
 NOW = datetime(2026, 11, 27, 7, 40, tzinfo=bd.TAIPEI)
 
@@ -546,6 +550,26 @@ class HermesTests(RepoCase):
         with tarfile.open(self.base / "t.tar.gz") as tar:
             self.assertEqual(tar.getnames(), ["tree/keep.txt", "tree/big.txt"])
             self.assertEqual(tar.extractfile("tree/big.txt").read(), b"x" * 10)
+
+
+class LocationTests(unittest.TestCase):
+    """搬了位置之後，算 repo 根目錄的層數、叫群主照貼的指令都要跟著改，不然照貼跑不起來。"""
+
+    def test_the_real_configuration_points_at_this_repository(self):
+        self.assertEqual(bd.REPO_ROOT, _SCRIPT.parents[1])
+        self.assertTrue((bd.REPO_ROOT / "docker-compose.yaml").is_file(), "往上數到的是 repo 的根目錄")
+        cfg = bd.Config.for_repo(bd.REPO_ROOT)
+        self.assertEqual(cfg.backups_root, bd.REPO_ROOT / "data" / "backups")
+        self.assertEqual(cfg.status_file, bd.REPO_ROOT / "logs" / "backup_status.json", "bot 讀的是 repo 根目錄的 logs/")
+
+    def test_the_rerun_command_and_the_crontab_lines_name_this_script(self):
+        here = DEPLOYED / _SCRIPT.relative_to(bd.REPO_ROOT)
+        panel = (bd.REPO_ROOT / "src" / "commands" / "admin_status.py").read_text(encoding="utf-8")
+        self.assertIn(f'\nBACKUP_RERUN = "python3 {here}"\n', panel, "狀態面板與私訊叫群主在主機上補跑的指令")
+        crontab = [line for line in bd.__doc__.splitlines() if "flock" in line and "python3" in line]
+        self.assertEqual(len(crontab), 2)
+        for line in crontab:
+            self.assertIn(f"/usr/bin/python3 {here} ", line)
 
 
 class PruneTests(unittest.TestCase):

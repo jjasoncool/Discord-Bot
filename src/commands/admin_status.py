@@ -129,7 +129,7 @@ _BACKUP_STALE_S = 30 * 3600
 BACKUP_CHECK_SECONDS = 600
 BACKUP_CHECK_FIRST_AFTER = 60
 #: 在主機上重跑一次備份的指令（私訊與重測的說明裡給群主照貼）
-BACKUP_RERUN = "python3 /home/jason/discord/src/scripts/backup_daily.py"
+BACKUP_RERUN = "python3 /home/jason/discord/scripts/backup_daily.py"
 #: 發警報時狀態檔是哪一輪（`finished_at`）：重測時還是同一輪，代表主機還沒重跑，不能說成「還是壞」
 _backup_alerted_round: Optional[str] = None
 #: 每個頻道型別要有的權限：must 缺了就紅，nice 缺了黃

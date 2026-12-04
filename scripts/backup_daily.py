@@ -1,8 +1,9 @@
 """每日備份：兩個 Postgres 資料庫、SQLite 檔、Hermes 資料與幾樣不含密鑰的雜項，寫進 VM 上當天日期的資料夾，留 3 份。
 
-架構定位：主機上的維運腳本，不在容器裡跑、不屬於 bot 的分層。主機的 cron 用系統的 python3 跑，只用標準庫、
-  不 import 專案的模組（主機沒裝專案的套件）；容器裡的 Python 3.12 也 import 得起來，單元測試才跑得到。
-  上層：主機的 crontab（一天兩次，見下）；Windows 主機之後經 SSH 把日期資料夾抓走（不在這裡）。
+架構定位：主機上的維運腳本，不在容器裡跑、不屬於 bot 的分層。在主機上用系統的 python3 跑，只用標準庫、
+  不 import 專案的模組（主機沒裝專案的套件）；測試 `scripts/test/test_backup_daily.py` 也在主機跑。
+  上層：群主在主機上手動跑（狀態面板與私訊叫他補跑的就是這個指令），要排程時照下面加進 crontab；
+  Windows 主機之後經 SSH 把日期資料夾抓走（不在這裡）。
   下層：docker CLI（pgvector 容器裡的 psql、pg_dump、pg_restore）、git、sqlite3 的線上備份 API、tarfile。
   bot 只讀它寫的狀態檔：`commands.admin_status` 的「備份」一項（容器裡看得到 logs/）。
 
@@ -17,8 +18,8 @@
   與上次成功的 last_success_date、last_success_at、last_success_size_bytes（這輪失敗時照抄上一份）。
 
 主機排程（`crontab -e` 加這兩行；flock 擋兩輪重疊，log 接到 logs/backup.log）：
-    40 7 * * * /usr/bin/flock -n /home/jason/discord/run/backup.lock /usr/bin/python3 /home/jason/discord/src/scripts/backup_daily.py >> /home/jason/discord/logs/backup.log 2>&1
-    30 12 * * * /usr/bin/flock -n /home/jason/discord/run/backup.lock /usr/bin/python3 /home/jason/discord/src/scripts/backup_daily.py >> /home/jason/discord/logs/backup.log 2>&1
+    40 7 * * * /usr/bin/flock -n /home/jason/discord/run/backup.lock /usr/bin/python3 /home/jason/discord/scripts/backup_daily.py >> /home/jason/discord/logs/backup.log 2>&1
+    30 12 * * * /usr/bin/flock -n /home/jason/discord/run/backup.lock /usr/bin/python3 /home/jason/discord/scripts/backup_daily.py >> /home/jason/discord/logs/backup.log 2>&1
 
 規則：
 - 一天一份（台北日期）：當天的資料夾已經有 MANIFEST 就說「今天已經備份過」結束，12:30 那輪只在早上失敗或沒跑時補做。
@@ -69,8 +70,8 @@ from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("backup_daily")
 
-#: 這個檔在 <repo>/src/scripts/，往上兩層是 repo
-REPO_ROOT = Path(__file__).resolve().parents[2]
+#: 這個檔在 <repo>/scripts/，往上一層是 repo
+REPO_ROOT = Path(__file__).resolve().parents[1]
 TAIPEI = ZoneInfo("Asia/Taipei")
 GB = 1024 ** 3
 #: 留幾份完整的備份
