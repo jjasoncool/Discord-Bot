@@ -1374,6 +1374,33 @@ def _find_reply_target_reads(path: Path) -> list[int]:
     return _find_reply_target_reads_in_tree(_parse(path))
 
 
+def _find_repost_poster_reads_in_tree(tree: ast.Module) -> list[int]:
+    """自己認 bot 的自動轉貼是替誰轉的：`if`／條件式的條件叫 `is_link_repost(`、分支裡讀 `resolved`（原訊息）。
+    只看分支：同一個函式先排除轉貼、再讀別的回覆（插話認她掛錯人）是另一件事，不算。"""
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.If, ast.IfExp)) or not any(
+                _call_name(n) == "is_link_repost" for n in ast.walk(node.test)):
+            continue
+        branches = [*node.body, *node.orelse] if isinstance(node, ast.If) else [node.body, node.orelse]
+        if any(_reads_resolved(n) for branch in branches for n in ast.walk(branch)):
+            found.append(node.lineno)
+    return sorted(found)
+
+
+def _find_repost_poster_reads(path: Path) -> list[int]:
+    return _find_repost_poster_reads_in_tree(_parse(path))
+
+
+def _find_picture_question_words_in_tree(tree: ast.Module) -> list[int]:
+    """自己寫一份「在問某張圖」的字詞樣式：程式裡的字串（docstring 不算）同時有「張」「圖」和選項的 `|`。"""
+    return sorted({line for line, text in _code_strings_in_tree(tree) if "張" in text and "圖" in text and "|" in text})
+
+
+def _find_picture_question_words(path: Path) -> list[int]:
+    return _find_picture_question_words_in_tree(_parse(path))
+
+
 RULES = [
     Rule(
         name="跑遍 bot 所在的伺服器、拿「主伺服器」（別人把 bot 拉進去的伺服器也在 guilds 裡，排第一個時維護會跑在別人那邊）",
@@ -1981,6 +2008,18 @@ RULES = [
         allowed={"utils/discord_content.py"},
     ),
     Rule(
+        name="bot 的自動轉貼是替誰轉的（/askai 的聊天行標記與收圖各認一次時，一處認得原貼者、一處當成 bot 的）",
+        finder=_find_repost_poster_reads,
+        canonical="llm.preprocess.chat_line.repost_poster(msg)",
+        allowed={"llm/preprocess/chat_line.py"},
+    ),
+    Rule(
+        name="「在問某張圖」的字詞（插話與 /askai 各寫一份時，一邊加了字、另一邊照舊，同一句話一邊收別人的圖一邊不收）",
+        finder=_find_picture_question_words,
+        canonical="llm.preprocess.chat_line.asks_about_a_picture(text)",
+        allowed={"llm/preprocess/chat_line.py"},
+    ),
+    Rule(
         name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、缺權限、沒有成員快取、刪不掉，各寫一份時總有一份接錯）"
              "：在翻的迴圈裡刪、先存成變數或收進清單再刪、purge",
         finder=_find_sweep_delete_loops,
@@ -2364,6 +2403,58 @@ class ReplyTargetReadFinderTests(unittest.TestCase):
             def b(inputs):
                 return inputs.resolved_question
         """), [])
+
+
+class RepostPosterFinderTests(unittest.TestCase):
+    """「轉貼替誰轉的只走 repost_poster」規則的偵測器：條件是 `is_link_repost(` 的 `if`／條件式、分支裡讀 `resolved`
+    （屬性或 getattr）就抓；先排除轉貼、分支外才讀別的回覆的不抓。"""
+
+    def _scan(self, src):
+        return _find_repost_poster_reads_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_reading_the_original_inside_a_repost_branch(self):
+        src = """
+            def a(msg):
+                return (getattr(getattr(msg.reference, "resolved", None), "author", None)
+                        if is_link_repost(msg) else None)
+            def b(msg):
+                if is_link_repost(msg):
+                    return msg.reference.resolved.author
+                return msg.author
+        """
+        self.assertEqual(self._scan(src), [3, 6])
+
+    def test_ignores_ruling_reposts_out_before_reading_another_reply(self):
+        src = """
+            def a(replied):
+                if replied.author.id != 1 or is_link_repost(replied):
+                    return ""
+                return getattr(getattr(replied, "reference", None), "resolved", None)
+        """
+        self.assertEqual(self._scan(src), [])
+
+
+class PictureQuestionWordsFinderTests(unittest.TestCase):
+    """「在問某張圖只走 asks_about_a_picture」規則的偵測器：字串裡有「張」「圖」與 `|` 的樣式就抓；docstring、
+    只有其中幾個的字串不抓。"""
+
+    def _scan(self, src):
+        return _find_picture_question_words_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_a_pattern_of_picture_words(self):
+        src = """
+            import re
+            WORDS = re.compile(r"這張|上面那張圖|截圖")
+        """
+        self.assertEqual(self._scan(src), [3])
+
+    def test_ignores_docstrings_and_other_strings(self):
+        src = """
+            def a():
+                \"\"\"這張|那張圖 的說明。\"\"\"
+                return "這張圖" + "a|b"
+        """
+        self.assertEqual(self._scan(src), [])
 
 
 class GuildListFinderTests(unittest.TestCase):
