@@ -82,6 +82,14 @@ services:
         target: /hermes
         bind:
           create_host_path: false
+      # Hermes 對話 profile 的設定，只給測試與啟動 gate 核對工具設定用（bot 執行時不讀）；放在 /app 的上一層，
+      # 對應 repo 裡 src/ 旁邊的 config/，測試照預設路徑就找得到
+      - type: bind
+        source: ./config/hermes
+        target: /config/hermes
+        read_only: true
+        bind:
+          create_host_path: false
       - *gpu-lock-mount
     env_file:
       - .env
