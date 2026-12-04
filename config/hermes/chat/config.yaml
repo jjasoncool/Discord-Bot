@@ -2,7 +2,7 @@
 # 沒寫的鍵用 Hermes 內建預設；兩個 profile 共用的在 managed.yaml。改了重啟 hermes；只新增 MCP 條目時 Hermes
 # 大約半分鐘內會自己接上（bot 剛重啟、新條目的工具沒出現時一樣重啟 hermes）。
 
-_config_version: 51              # 寫成目前版本，Hermes 才不會想遷移這個唯讀檔
+_config_version: 56              # 寫成目前版本，Hermes 才不會想遷移這個唯讀檔
 
 # bot 每件工作都會指定模型與 provider，這裡是沒指定時的預設
 model:
@@ -14,9 +14,10 @@ model:
 
 fallback_providers: []           # 不換本地模型接手（會超出 context、佔顯示卡）
 
-# 只留下面的 MCP 工具：轉送端點照 bot 的授權表（src/settings/tool_access.json）放行
+# 只給下面這幾個 MCP 條目的工具（轉送端點再照 bot 的授權表 src/settings/tool_access.json 放行）。
+# 條目名一定要列：明寫空清單＝一個工具都不給；整行拿掉會改用平台整組預設，轉送端點會整件拒絕
 platform_toolsets:
-  api_server: []
+  api_server: [intel, bot_chat, bot_images, bot_docs]
 
 agent:
   max_turns: 7
@@ -80,7 +81,7 @@ secrets:
     helper_timeout_seconds: 3
     override_existing: false
 
-# 每個條目都關 resources、prompts：不然 Hermes 會多加四個通用工具
+# 每個條目都關 resources、prompts：不然 Hermes 會多加四個通用工具。新增或改名條目時，名字也要列進上面的 platform_toolsets
 mcp_servers:
   # 情報搜尋與出網的四個工具（include 要跟授權表給乾爹串、/askai 高階的一致，測試核對）；
   # X-Hermes-Profile 讓這條連線不和預設 profile 共用
