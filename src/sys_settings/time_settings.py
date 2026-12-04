@@ -45,7 +45,11 @@ def in_maintenance(now: datetime) -> bool:
 
 
 def busy_hours(now: Optional[datetime] = None, lead_seconds: float = 0) -> Optional[str]:
-    """現在是不是在夜間工作或每日維護的時段裡，或 `lead_seconds` 秒內就到：回那個時段的名字，都不是回 None。"""
+    """現在是不是在夜間工作或每日維護的時段裡，或 `lead_seconds` 秒內就到：回那個時段的名字，都不是回 None。
+
+    主機上的 Hermes 升版腳本進 bot 容器照這個名字、`lead_seconds` 與印出來的時段名稱問：改了要在主機跑 `scripts/test`
+    （它問的是正在跑的 bot，bot 重啟之後才驗得到）。
+    """
     # 夜間工作的時段跟著它的設定走；在這裡才 import，這個模組不必為了一個函式在載入時就拉進整份 LLM 設定
     from sys_settings.llm_settings import KnowledgeJobSettings
 
