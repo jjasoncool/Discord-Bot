@@ -16,6 +16,7 @@
     resolve-unknown、回 lost、不叫停；開 run 後把會被叫停的時刻記在轉送端點的那件（工具端點不跑過它）
   - 收尾：等轉送都送完、結算寫完才讀花費與門檻（等不到標成花費可能少算）；讀完報告才刪 session（還有回合在跑就等一下
     再刪）；來源、門檻、花費交回；被取消時盡力叫停、刪 session、取消登記再往外丟；cleanup 叫停加刪 session
+  - Hermes 回的本文解不開（不是 JSON、巢狀太深）：當成空的、照狀態碼處理，不往外丟
   - steer／stop 只對進行中的工作送，Hermes 拒絕回 False
   - 狀態面板的重測（`probe_chat`）：用對話 profile 的金鑰列一次 `/p/chat/v1/models`；200 才算通，被拒、連不上算失敗，
     沒設金鑰標「沒設」、呼叫端說一定要有時（有 Claude 金鑰）才算失敗
@@ -60,6 +61,8 @@ JOB = "research-test-1"
 JOB_GWK = "gwk_8c0bfd381d9db31672faf59c"
 CHAT_KEY = "c" * 20
 _CLEANUP_STEP = hj._CLEANUP_POLL_SECONDS
+#: 巢狀深到解 JSON 時會丟 RecursionError 的本文
+DEEP = "[" * 200_000 + "]" * 200_000
 
 
 class FakeHermes:
@@ -116,6 +119,9 @@ class FakeHermes:
         self.runs_posted.append((dict(request.headers), await request.json()))
         if self.start_replies:
             status, body, headers = self.start_replies.pop(0)
+            if isinstance(body, str):
+                # 字串原樣當本文（解不開的 JSON 用）
+                return web.Response(text=body, status=status, headers=headers, content_type="application/json")
             return web.json_response(body, status=status, headers=headers)
         return web.json_response({"run_id": "run_abc", "status": "started", "replayed": False}, status=202)
 
@@ -246,6 +252,15 @@ class HermesJobsTests(HermesTestBase):
                 self.assertIn(code, result.error)
                 self.assertIsNone(self.jobs.get(JOB), "沒開成也取消登記")
         self.assertEqual([JOB], self.hermes.deleted, "沒開成就不刪 session")
+
+    async def test_a_reply_that_cannot_be_parsed_is_handled_by_its_status_alone(self):
+        for label, body in (("不是 JSON", "<html>壞了</html>"), ("巢狀太深", DEEP)):
+            with self.subTest(label):
+                self.hermes.start_replies = [(400, body, {})]
+                with self.assertLogs(hj.logger, "WARNING"):
+                    result = await self.runner.run(self.spec())
+                self.assertEqual("start_failed", result.status, "讀不懂的本文當成空的、照狀態碼處理，不往外丟")
+                self.assertIsNone(self.jobs.get(JOB), "沒開成也取消登記")
 
     async def test_a_dropped_connection_is_not_resent_and_the_session_is_cleaned(self):
         """送出後斷線分不出 Hermes 收下了沒：重送可能開出第二件，所以只送一次、算沒開成，並盡力刪掉那個 session。"""

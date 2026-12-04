@@ -331,7 +331,8 @@ class HermesJobs:
             async with session.request(method, url, json=json, headers=sent) as response:
                 try:
                     body = await response.json(content_type=None)
-                except (ValueError, aiohttp.ContentTypeError):
+                except (ValueError, aiohttp.ContentTypeError, RecursionError):
+                    # 巢狀太深的本文解到一半丟的是 RecursionError：一樣當成讀不懂的本文
                     body = {}
                 return response.status, body if isinstance(body, dict) else {}, response.headers
 
