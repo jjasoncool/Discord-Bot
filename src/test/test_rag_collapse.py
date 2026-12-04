@@ -5,6 +5,7 @@
     不同人的同一句各自保留；純標點不折；`min_chars` 擋在 SQL；折疊前多撈、折疊後才裁到 limit
   - /askai 視窗：同一人同一句只留最新的一則，關鍵字與向量兩路都吃折好的清單（兩路投同一則）
   - /askai 相關名額：純貼圖／純表情描述／純連結不佔名額、不同人說的同一句只留一則；保底的最近幾則不受影響
+  - /askai 最近幾則：只貼圖、只貼貼圖的也算一則；只有別種附件、空的不算
   - 有 reranker 時在 bot 的 GPU 閘門裡重排、照它的分數挑相關訊息、低於門檻的不進；閘門等不到、reranker 壞掉或回錯筆數
     就照融合名次
   - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前；前文每則帶著那則訊息（呼叫端收圖用）
@@ -397,7 +398,7 @@ class RelevantSelectionTests(unittest.TestCase):
     ]
     VECTOR_RANK = {"2": 1, "3": 2, "1": 3, "4": 4, "5": 5, "6": 6}
 
-    def _run(self, *, max_relevant=3, messages=None, bm25=None, gate=None, **kwargs):
+    def _run(self, *, max_relevant=3, messages=None, bm25=None, gate=None, recent=2, **kwargs):
         interaction = SimpleNamespace(channel=_Channel(messages or self.MESSAGES),
                                       client=SimpleNamespace(user=SimpleNamespace(id=999)))
         self.gate = gate or _Gate()
@@ -407,7 +408,7 @@ class RelevantSelectionTests(unittest.TestCase):
              mock.patch.object(cr, "_build_discord_context_item",
                                lambda msg, tz: {"role": "user", "content": msg.content, "message_id": str(msg.id)}):
             return asyncio.run(cr.retrieve_discord_context(
-                interaction, "維護到幾點", max_context_messages=100, min_recent_context=2,
+                interaction, "維護到幾點", max_context_messages=100, min_recent_context=recent,
                 max_relevant_context=max_relevant, max_context_to_send=50, taipei_tz=timezone.utc, logger=LOG, **kwargs,
             ))
 
@@ -484,6 +485,18 @@ class RelevantSelectionTests(unittest.TestCase):
         context, _, meta = self._run(max_relevant=3, reranker=reranker, rerank_candidates=30, rerank_min_score=None)
         self.assertEqual(self._ids(context), ["5", "6", "7", "8"])
         self.assertEqual(meta["reranked_count"], 2)
+
+    def test_picture_and_sticker_only_messages_count_among_the_latest(self):
+        """最近幾則裡只貼圖、只貼貼圖的也成行（模型才知道那時有人貼過）；只有別種附件、什麼都沒有的照舊不算。"""
+        def bare(mid, **fields):
+            return SimpleNamespace(**{**vars(_msg(mid, "")), "attachments": [], "stickers": [], **fields})
+
+        messages = [*self.MESSAGES, bare(21, attachments=[SimpleNamespace(filename="a.PNG")]),
+                    bare(22, stickers=[SimpleNamespace(id=1, name="讚")]),
+                    bare(23, attachments=[SimpleNamespace(filename="a.pdf")]), bare(24)]
+        context, _, meta = self._run(messages=messages, recent=4, max_relevant=0)
+        self.assertEqual(["21", "22"], self._ids(context))
+        self.assertEqual(2, meta["recent_selected_count"])
 
     def test_each_line_carries_its_message(self):
         """前文每則帶著那則訊息：呼叫端照它收這則的圖，不必再讀一次頻道。"""

@@ -50,7 +50,7 @@ if TYPE_CHECKING:  # 只給型別註解；服務層不認 discord，Discord 物�
     import discord
 
 from llm.client.gpu_gate import gpu_exclusive, wait_at_most
-from llm.preprocess.chat_line import format_chat_line
+from llm.preprocess.chat_line import format_chat_line, image_marker
 from llm.preprocess.emoji_text_utils import is_emoji_or_symbol_only, is_link_only
 from llm.preprocess.tokenization import dedup_key, tokenize_for_retrieval, tokens_for_debug
 from llm.persona.member_names import display_names, match_members
@@ -582,6 +582,12 @@ def _build_vector_rank(
     return ranks
 
 
+def _has_line(msg) -> bool:
+    """最近幾則裡這則要不要成一行：有字、貼了貼圖或圖。只貼圖的那則不成行的話，模型不知道那時有人貼過圖，
+    圖片清單講「那則沒附」也指不到它。"""
+    return bool((msg.content or "").strip() or getattr(msg, "stickers", None) or image_marker(msg))
+
+
 def _build_discord_context_item(msg: discord.Message, tz: timezone) -> dict[str, Any]:
     """
     回傳包含元資料的 dict，確保可觀測性與後續 Debug 能力。
@@ -765,7 +771,7 @@ async def retrieve_discord_context(
         selected_indices = {
             idx
             for idx, msg in enumerate(ordered_messages)
-            if idx >= recent_start_index and msg.content and msg.content.strip()
+            if idx >= recent_start_index and _has_line(msg)
         }
         meta["recent_selected_count"] = len(selected_indices)
 
