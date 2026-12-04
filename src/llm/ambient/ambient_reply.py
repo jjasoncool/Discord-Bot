@@ -81,6 +81,7 @@ from llm.storage import deleted_and_edited
 from llm.ambient.ambient_hooks import HookDecision, evaluate as evaluate_hook
 from llm.ambient.ambient_memory import enqueue_for_memory, recall_lines, recall_signature_tags
 from llm.preprocess.chat_line import (
+    bot_anchor,
     continue_thread_lines,
     fetch_recent_lines,
     format_chat_line,
@@ -1864,13 +1865,8 @@ async def _gather_inputs(
 ) -> Optional[_Inputs]:
     """把要給模型看的材料全部備齊；途中的降溫硬閘、鉤子閘、「沒東西可接」擋下就回 None。"""
     cid = message.channel.id
-    # 帶 #XXXX 錨點（與 chat_history 裡 bot 自己的行 name_with_anchor 一致）→ 讓模型能精準
-    # 認出 chat_history 裡哪幾行是自己講的。guild.me 是 discord.py 即時提供的 bot Member（動態暱稱）。
-    bot_display_name = None
-    if message.guild.me is not None:
-        bot_display_name = name_with_anchor(message.guild.me)
-    elif bot.user is not None:
-        bot_display_name = name_with_anchor(bot.user)
+    # 帶 #XXXX 錨點（與 chat_history 裡 bot 自己的行同一個寫法）→ 讓模型能精準認出 chat_history 裡哪幾行是自己講的
+    bot_display_name = bot_anchor(message.guild, bot)
     # 讓琇紫知道「當下是誰在跟它講話」——帶發話者顯示名稱 + #XXXX 錨點（跟 chat_history、
     # persona card 對齊，多人也分得清）。guardrails 已說明 #XXXX 是內部碼、不可對外講出。
     asker_display_name = name_with_anchor(message.author)

@@ -62,7 +62,7 @@ def _switch(test, mode):
 
 def _guild(*, emojis=True):
     emoji_list = [SimpleNamespace(name="sointeresting", available=True, id=77)] if emojis else []
-    return SimpleNamespace(id=GUILD_ID, emojis=emoji_list, me=SimpleNamespace(id=BOT_ID))
+    return SimpleNamespace(id=GUILD_ID, emojis=emoji_list, me=SimpleNamespace(id=BOT_ID, display_name="琇紫", name="琇紫"))
 
 
 class MarkerTests(unittest.TestCase):
