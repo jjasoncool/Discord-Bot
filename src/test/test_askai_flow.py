@@ -17,7 +17,8 @@
   - 高階（Claude）：一律開成一件 Hermes 的對話工作、不叫 bot 自己的模型；系統提示詞照 Claude 組；那件記這題的帳（乾爹
     工作區、askai_premium、發問者、trace_id）、思考中等、上限至少 16K；網搜備援記在發問者；不標記前景活動。人物卡、名字對照
     跟本地一樣帶，最近被刪的訊息不帶（連查都不查）。同一人在同一頻道隔幾分鐘再問，交給 Hermes 的 instructions 一字不差
-    （提示詞快取才對得上），現在幾點在 input。回答標出高階用的模型
+    （提示詞快取才對得上），現在幾點在 input。回答標出高階用的模型。交給 Hermes 的規則最後一定講明「@ 後面的空白是
+    傳送時加的、照抄時拿掉」（沒有工具的題目也講）
   - 高階沒答（額度、斷線、總開關、帳寫不進去）：照收好的上下文改用本地模型再答一次、兩次都記，最後一句小字講原因
     （個人額度和總池分開講）；被 Claude 擋下就照它的拒絕，不改用本地。發問者自己新跨過的額度門檻加在最後
     （Claude 那次跨過、之後由本地接手的照樣講）
@@ -709,6 +710,14 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], h.deleted_calls, "連查都不查")
         self.assertEqual(p["chat_context"], [item["content"] for item in DISCORD_CONTEXT], "這個頻道的聊天照帶（發問者看得到）")
 
+    async def test_a_chat_job_without_any_tool_is_still_told_about_the_space_after_at(self):
+        # 沒有工具的題目也會照抄對話裡的字（程式碼、帳號）：這句不跟著工具規則走
+        h = await self._harness().run(question="今汐怎麼配隊", model=SONNET)
+        self.assertEqual(lc.HERMES_AT_NOTE, h.llm.bundles[0]["tool_instructions"])
+        self.assertTrue(h.jobs.specs[0].instructions.endswith(lc.HERMES_AT_NOTE))
+        self.assertIn("空白", lc.HERMES_AT_NOTE)
+        self.assertIn("拿掉", lc.HERMES_AT_NOTE)
+
     async def test_the_instructions_stay_the_same_minute_to_minute(self):
         """提示詞快取對的是 system 的前段：同一人在同一頻道隔幾分鐘再問，交給 Hermes 的 instructions 一字不差，
         現在幾點放在 input。"""
@@ -913,6 +922,7 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(spec.instructions.startswith(f"SYSTEM:{SONNET}"), "系統提示詞照 Claude 組、整段當 instructions")
         for rules in ("【網搜規則】", "【聊天規則】", "mcp__bot_chat__chat_search"):
             self.assertIn(rules, spec.instructions)
+        self.assertTrue(spec.instructions.endswith(lc.HERMES_AT_NOTE), "規則最後講明 @ 後面的空白是傳送時加的")
         self.assertIn("今汐怎麼配隊", spec.input)
         self.assertIn(DISCORD_CONTEXT[0]["content"], spec.input, "聊天紀錄照帶")
         self.assertIn("mcp__bot_chat__chat_search", spec.allowed_tools)

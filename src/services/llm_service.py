@@ -212,8 +212,8 @@ def claude_failure_result(kind: str, detail: Any, prompt_record_log: str,
 
 def hermes_job_input(bundle: Any) -> tuple[str, Any]:
     """一題的 prompt bundle → 交給 Hermes 的（instructions, input）：系統提示詞整段當 instructions，user 那則當 input
-    （跟本地模型收到的是同一份文字；`HermesJobs.run` 送出前另外在 Hermes 會當成引用的 `@` 後面補一個空白）。有圖時 input
-    是一則 user 訊息、圖在文字前面，圖一律轉成 JPEG 或 PNG 的 data URL。"""
+    （跟本地模型收到的是同一份文字；`HermesJobs.run` 送出前另外在 Hermes 會當成引用的 `@` 後面補一個空白，`bundle`
+    與回應紀錄留的是沒補的那一份）。有圖時 input 是一則 user 訊息、圖在文字前面，圖一律轉成 JPEG 或 PNG 的 data URL。"""
     system = next((str(m.get("content") or "") for m in bundle.messages if m.get("role") == "system"), "")
     user = next((m for m in reversed(bundle.messages) if m.get("role") == "user"), {})
     text = str(user.get("content") or "")
