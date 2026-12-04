@@ -92,7 +92,7 @@ from llm.prompt.prompt_builder import asker_profile_block, persona_system, today
 from llm.storage.raw_message_store import pending_deleted_ids
 from utils import hot_files, owner_alerts
 from utils.chinese_text import model_text
-from utils.discord_content import send_model_text
+from utils.discord_content import DISCORD_IO_ERRORS, send_model_text
 from utils.discord_members import (
     bot_owner_id, is_sponsor, require_access, visible_channel_ids,
 )
@@ -795,6 +795,29 @@ def _askai_budget() -> PictureBudget:
                          frames=ASKAI_SETTINGS.image_max_count, misses=ASKAI_SETTINGS.image_max_misses)
 
 
+def _image_refusal(image) -> str | None:
+    """附圖選項的檔案模型看不懂（看副檔名）時只對本人講的那一句（呼叫端回完就結束，不進隊伍）；看得懂回 None。"""
+    if is_vision_image(getattr(image, "filename", None) or ""):
+        return None
+    return "⚠️ 目前僅支援 " + " / ".join(e.lstrip(".") for e in VISION_IMAGE_EXTS) + " 圖片。"
+
+
+async def _option_pictures(image, budget: PictureBudget) -> tuple[list[Picture], str | None]:
+    """附圖選項的那張 → (收進這一題的額度（`budget`）的圖, None)；抓不到回 ([], 只對本人講的那一句)。格式在進隊伍前看過了。
+
+    收法跟插話、前文的圖同一套（`collect_pictures`）：附件大小不先擋，先抓 Discord 代理的縮小版，太大的 GIF 縮完常常
+    就放得下；代理不行才抓原檔。動圖拆成關鍵幀（後端直接吃 gif 只讀得到第一幀）。
+    """
+    remote = remote_image(image)
+    source = PictureSource(None, _FROM_OPTION, ATTACHED, remote=[remote] if remote is not None else [])
+    pictures = await collect_pictures(budget, [source])
+    if pictures:
+        return pictures, None
+    if source.too_big:
+        return [], f"⚠️ 圖片大小超過 {MAX_FETCH_BYTES // (1024 * 1024)}MB，請縮圖或換小一點的檔案。"
+    return [], "⚠️ 圖片讀取失敗，請重新上傳。"
+
+
 def _context_messages(discord_context: list[dict]) -> list:
     """聊天紀錄那幾行的訊息（舊到新；開頭的說明那行沒有）。"""
     return [item["message"] for item in discord_context if item.get("message") is not None]
@@ -1091,6 +1114,11 @@ class LLMCommands(commands.Cog):
         if is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)):
             await safe_send_interaction_message(interaction, IN_SPONSOR_THREAD, ephemeral=True)
             return
+        # 附圖選項的格式模型看不懂：只對本人回一句就結束，不進隊伍（檢索、網搜一次都不跑）
+        refusal = _image_refusal(image) if image is not None else None
+        if refusal:
+            await safe_send_interaction_message(interaction, refusal, ephemeral=True)
+            return
 
         self._ensure_askai_worker()
 
@@ -1188,9 +1216,25 @@ class LLMCommands(commands.Cog):
             wait=True,
         )
 
-        inputs = await self._askai_gather(interaction, question, image, trace_id=trace_id, model=model)
-        if inputs is None:
-            return  # 圖不合格，已回覆使用者
+        # 附圖選項先抓：抓不到就把「思考中」那則換成原因、拿掉取消鈕，檢索與模型都不跑
+        budget = _askai_budget()
+        option: list[Picture] = []
+        if image is not None:
+            option, refusal = await _option_pictures(image, budget)
+            if refusal:
+                if cancel_view is not None:
+                    cancel_view.stop()
+                try:
+                    await thinking_msg.edit(content=refusal, view=None)
+                except DISCORD_IO_ERRORS:    # 那則被他關掉了：另送一則
+                    try:
+                        await interaction.followup.send(refusal, ephemeral=True)
+                    except DISCORD_IO_ERRORS as exc:    # 排太久互動過期也送不出去：他看不到原因，只記一筆
+                        logger.warning("askai 附圖抓不到的原因送不出去 trace=%s：%s", trace_id, exc)
+                return
+
+        inputs = await self._askai_gather(interaction, question, image, trace_id=trace_id, model=model, option=option,
+                                          budget=budget)
 
         # 取消檢查：context 檢索完、LLM 呼叫前
         if cancel_event and cancel_event.is_set():
@@ -1266,12 +1310,14 @@ class LLMCommands(commands.Cog):
         image: discord.Attachment | None,
         *,
         trace_id: str,
+        option: list[Picture],
+        budget: PictureBudget,
         model: str | None = None,
-    ) -> "_AskaiInputs | None":
+    ) -> "_AskaiInputs":
         """把要給模型的東西收齊：聊天紀錄、人物卡、名字對照、發問者資料、網搜（keyword 模式）、圖。
 
         順序刻意保留：網搜先在背景起跑，和聊天／人物卡檢索並行；人物卡檢索要等聊天紀錄
-        回來（參與者名單從那裡來）。圖不合格回 None（已回覆使用者）。
+        回來（參與者名單從那裡來）。`option` 是排隊後先抓好的附圖選項、已經佔了 `budget`（這一題的圖的額度）。
 
         `model` 是高階題的 Claude 模型：人物卡、名字對照跟本地一樣帶，最近被刪的訊息不帶（群友自己刪掉的話不送出去）。
         """
@@ -1362,15 +1408,9 @@ class LLMCommands(commands.Cog):
         )
         asker_profile = _asker_profile_text(interaction, asker_display_name, asker_persona_text)
 
-        # 圖照順序收進同一份額度（張數、動圖、總幀數）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡的（見
-        # `_context_picture_sources`）。附圖選項抓不到回本人一句、整題停：那張是他明確附的
-        budget = _askai_budget()
-        pictures: list[Picture] = []
-        if image:
-            option = await self._prepare_image_payload(interaction, image, budget)
-            if option is None:
-                return None
-            pictures += option
+        # 圖照順序收進同一份額度（張數、動圖、總幀數）：附圖選項（已經收好）→ 問題裡 X 貼文與表情的 → 聊天紀錄裡的（見
+        # `_context_picture_sources`）
+        pictures: list[Picture] = list(option)
 
         # X 貼文連結、別的伺服器的表情：補上說明與圖給模型看（只加在給模型的問題，檢索與網搜照舊用原問題）
         tweet_notes, tweet_images = await expand_tweets(question)
@@ -1718,37 +1758,6 @@ class LLMCommands(commands.Cog):
         logger.info("askai Hermes 對話 trace=%s job=%s 狀態=%s 花費=%.4f 沒送成=%s 擋下=%s 工具=%s%s", trace_id, job.job_id,
                     job.status, job.spent_usd, job.failure, job.refusal, calls, f" 錯誤={job.error}" if job.error else "")
         return hermes_reply_result(job.status, job.output, job.failure, job.refusal, bundle)
-
-    async def _prepare_image_payload(
-        self,
-        interaction: discord.Interaction,
-        image: discord.Attachment,
-        budget: PictureBudget,
-    ) -> list[Picture] | None:
-        """附圖選項的那張 → 收進這一題的額度（`budget`）的圖；不能用時回一句只有本人看得到的話、回 None。
-
-        收法跟插話、前文的圖同一套（`collect_pictures`）：附件大小不先擋，先抓 Discord 代理的縮小版，太大的 GIF 縮完常常
-        就放得下；代理不行才抓原檔。動圖拆成關鍵幀（後端直接吃 gif 只讀得到第一幀）。
-        """
-        filename = (image.filename or "").lower()
-        if not is_vision_image(filename):
-            await interaction.followup.send(
-                "⚠️ 目前僅支援 " + " / ".join(e.lstrip(".") for e in VISION_IMAGE_EXTS) + " 圖片。",
-                ephemeral=True,
-            )
-            return None
-
-        remote = remote_image(image)
-        source = PictureSource(None, _FROM_OPTION, ATTACHED, remote=[remote] if remote is not None else [])
-        pictures = await collect_pictures(budget, [source])
-        if not pictures:
-            if source.too_big:
-                text = f"⚠️ 圖片大小超過 {MAX_FETCH_BYTES // (1024 * 1024)}MB，請縮圖或換小一點的檔案。"
-            else:
-                text = "⚠️ 圖片讀取失敗，請重新上傳。"
-            await interaction.followup.send(text, ephemeral=True)
-            return None
-        return pictures
 
 
 async def setup(bot):

@@ -357,8 +357,8 @@ def _find_unchecked_image_downloads(path: Path) -> list[int]:
     return hits
 
 
-#: 可以只看檔名判斷「這個附件是不是模型看得懂的圖」的地方：/askai 附圖選項的那一個附件（格式不對要回發問者一句）
-_VISION_IMAGE_CHECK_ALLOWED = {("commands/llm_commands.py", "_prepare_image_payload")}
+#: 可以只看檔名判斷「這個附件是不是模型看得懂的圖」的地方：/askai 附圖選項的那一個附件（格式不對要在進隊伍前回發問者一句）
+_VISION_IMAGE_CHECK_ALLOWED = {("commands/llm_commands.py", "_image_refusal")}
 
 
 def _find_vision_image_checks(path: Path) -> list[int]:
@@ -2513,7 +2513,7 @@ class VisionImageCheckFinderTests(unittest.TestCase):
     """「一則訊息貼了哪幾張圖只數一次」的偵測器：`is_vision_image` 只放行 /askai 附圖選項那一個函式，同一個檔的其他地方照抓。"""
 
     SRC = (
-        "def _prepare_image_payload(self, interaction, image):\n"
+        "def _image_refusal(image):\n"
         "    if not is_vision_image(image.filename):\n"
         "        return None\n"
         "def _context_sources(messages):\n"

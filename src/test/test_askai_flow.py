@@ -6,7 +6,9 @@
     被 @ 但沒有卡的人給一句「沒有紀錄」提示；今天的日期與現在幾點放 user 段，asker_profile 不放會變的時間；
     問題裡的 X 貼文、別的伺服器的表情：說明接在給模型的問題後面、圖一起送，檢索與網搜照舊用原問題；
     本伺服器的表情在給模型的問題裡換成描述
-  - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；圖不合格就什麼都不送、不叫模型；
+  - 有圖時：聊天紀錄縮到 5 則、圖以 base64 交給模型、回覆附圖片網址；附圖選項的格式模型看不懂時只對本人回一句、
+    不進隊伍；抓不到時檢索與模型都不跑，「思考中」那則換成原因、取消鈕拿掉（改不了就另送一則、也送不出去只記一筆）；
+    合格的只抓一次、跟後面的圖共用額度；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
   - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
     → 發問者自己貼的 → 其他人的（每一組新的在前；其他人的圖與預覽只在問題是在問某張圖時才收，bot 的轉貼算原貼者的）；
@@ -87,11 +89,18 @@ from sys_settings.llm_settings import ClaudeDocuments  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 
+def _gone():
+    return discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+
+
 class _Msg:
-    def __init__(self):
+    def __init__(self, *, fail_edit=False):
         self.edits = []
+        self.fail_edit = fail_edit      # 那則被他關掉了：改不了
 
     async def edit(self, **kwargs):
+        if self.fail_edit:
+            raise _gone()
         self.edits.append(kwargs)
 
 
@@ -99,10 +108,16 @@ class _Followup:
     def __init__(self):
         self.sent = []
         self.last_msg = None
+        self.msgs = []      # 送出的每一則（第一則是「思考中」）
+        self.fail_edits = False         # 送出的每一則都改不了
+        self.fail_after = None          # 送出幾則之後，再送就失敗（互動過期）
 
     async def send(self, content=None, **kwargs):
+        if self.fail_after is not None and len(self.sent) >= self.fail_after:
+            raise _gone()
         self.sent.append((content, kwargs))
-        self.last_msg = _Msg()
+        self.last_msg = _Msg(fail_edit=self.fail_edits)
+        self.msgs.append(self.last_msg)
         return self.last_msg
 
 
@@ -185,8 +200,11 @@ NAME_MAP = ["【名字對照】", "- 乙#2222 也叫：小乙"]
 class _Harness:
     """把 /askai 流程周邊全換成假的，留下紀錄給測試看。"""
 
-    def __init__(self, *, web_mode="off", intel_mode="off", web_triggered=False, chat_mode="off", image_mode="off"):
+    def __init__(self, *, web_mode="off", intel_mode="off", web_triggered=False, chat_mode="off", image_mode="off",
+                 real_option=False):
         self.llm = _FakeLLM()
+        #: 附圖選項照真的抓（抓圖換成假的由測試自己做）；不然直接拿 `image_payload` 當抓到的幀
+        self.real_option = real_option
         self.cog = lc.LLMCommands.__new__(lc.LLMCommands)
         self.cog.bot = None
         self.cog.llm_service = self.llm
@@ -286,11 +304,11 @@ class _Harness:
             posted.append(message)
         return posted
 
-    async def _prepare_image(self, interaction, image, budget):
+    async def _option(self, image, budget):
         if self.image_payload is None:
-            return None
+            return [], "⚠️ 圖片讀取失敗，請重新上傳。"
         budget.take(self.image_payload)
-        return [lc.Picture(list(self.image_payload), None, lc._FROM_OPTION, lc.ATTACHED)]
+        return [lc.Picture(list(self.image_payload), None, lc._FROM_OPTION, lc.ATTACHED)], None
 
     def _system_prompt(self, model):
         self.system_model = model
@@ -336,7 +354,7 @@ class _Harness:
             mock.patch.object(lc, "append_askai_response_log", lambda **kwargs: self.history.append(kwargs)),
             mock.patch.object(lc, "send_followup_in_parts", self._send),
             mock.patch.object(lc, "_AskaiCancelButton", _FakeView),
-            mock.patch.object(lc.LLMCommands, "_prepare_image_payload", self._prepare_image),
+            *([] if self.real_option else [mock.patch.object(lc, "_option_pictures", self._option)]),
         ]
 
     async def _tweets(self, text):
@@ -485,14 +503,6 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
             h = await self._harness().run(question="<:frog_angry:1> 今汐怎麼配隊")
         self.assertEqual(":生氣: 今汐怎麼配隊", h.prompt["prompt"])
         self.assertEqual("<:frog_angry:1> 今汐怎麼配隊", h.discord_kwargs["question"])
-
-    async def test_bad_image_stops_before_the_model(self):
-        h = self._harness()
-        h.image_payload = None
-        await h.run(image=SimpleNamespace(filename="a.txt", size=1, url="u"))
-        self.assertEqual(h.llm.calls, [])
-        self.assertEqual(h.sent, [])
-        self.assertEqual(h.history, [])
 
     async def test_keyword_web_search_runs_first_and_feeds_the_prompt(self):
         h = await self._harness(web_mode="keyword", web_triggered=True).run(question="台北明天天氣")
@@ -1248,7 +1258,7 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(lc.is_claude_model(choice.value), choice.value)
             self.assertLessEqual(len(choice.name), 100, "Discord 選項名稱上限 100 字")
 
-    async def _ask(self, *, premium=None, in_sponsor_thread=False):
+    async def _ask(self, *, premium=None, in_sponsor_thread=False, image=None):
         cog = lc.LLMCommands.__new__(lc.LLMCommands)
         cog._ensure_askai_worker = lambda: None
         queues = {"local": lc._AskaiQueue(), "premium": lc._AskaiQueue()}
@@ -1268,7 +1278,7 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(lc, "is_sponsor_thread", lambda cid, parent: in_sponsor_thread and (cid, parent) == (88, 77)), \
                 mock.patch.object(lc, "imagegen_busy", lambda: True), \
                 mock.patch.object(lc, "model_swap_in_progress", lambda: False):
-            task = asyncio.create_task(lc.LLMCommands.askai_cmd.callback(cog, interaction, "問題", None, premium))
+            task = asyncio.create_task(lc.LLMCommands.askai_cmd.callback(cog, interaction, "問題", image, premium))
             await asyncio.sleep(0)
             queued = {name: queue._pending[:] for name, queue in queues.items()}
             for items in queued.values():
@@ -1289,6 +1299,16 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(None, lc.PREMIUM_NOT_SPONSOR)], [(i.model, i.note) for i in queued["local"]])
         self.assertEqual([], queued["premium"])
         self.assertIn("產圖", replies[0])
+
+    async def test_a_picture_the_model_cannot_read_is_refused_before_the_queue(self):
+        """附圖選項的副檔名模型看不懂：只對本人回一句，不進隊伍（檢索、模型都不跑）；看得懂的照常排隊。"""
+        queued, replies = await self._ask(image=SimpleNamespace(filename="notes.txt"))
+        self.assertEqual({"local": [], "premium": []}, queued)
+        self.assertEqual(1, len(replies))
+        self.assertIn("目前僅支援", replies[0])
+        queued, replies = await self._ask(image=SimpleNamespace(filename="cat.PNG"))
+        self.assertEqual(1, len(queued["local"]))
+        self.assertNotIn("目前僅支援", replies[0])
 
     async def test_askai_is_refused_in_a_sponsor_thread(self):
         for premium in (None, lc.PREMIUM_CHOICES[0]):
@@ -1337,7 +1357,6 @@ class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
     """附件的圖走共用的抓圖：13 MB 的 GIF 不先擋，交給代理縮小；抓不到時照原因回一句。"""
 
     async def _prepare(self, fetched):
-        interaction = SimpleNamespace(followup=_Followup())
         image = SimpleNamespace(filename="big.gif", size=13 * 1024 * 1024, url="https://cdn/big.gif",
                                 proxy_url="https://media/big.gif", width=570, height=570,
                                 flags=SimpleNamespace(animated=True))
@@ -1348,26 +1367,25 @@ class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
             return fetched
 
         with mock.patch.object(vision_image, "fetch_for_vision", fake_fetch):
-            got = await lc.LLMCommands._prepare_image_payload(None, interaction, image, lc._askai_budget())
-        return got, interaction.followup.sent, seen
+            got, refusal = await lc._option_pictures(image, lc._askai_budget())
+        return got, refusal, seen
 
     async def test_a_big_gif_goes_through_the_proxy_instead_of_being_refused(self):
-        got, sent, seen = await self._prepare(VisionFetch(["F1", "F2"], too_big=False))
+        got, refusal, seen = await self._prepare(VisionFetch(["F1", "F2"], too_big=False))
         self.assertEqual([(["F1", "F2"], None, "option")], [(p.frames, p.source, p.role) for p in got])
-        self.assertEqual(sent, [])
+        self.assertIsNone(refusal)
         self.assertEqual((seen[0].proxy_url, seen[0].url, seen[0].animated),
                          ("https://media/big.gif", "https://cdn/big.gif", True))
 
     async def test_too_big_on_both_sides_says_so(self):
-        got, sent, _ = await self._prepare(VisionFetch([], too_big=True))
-        self.assertIsNone(got)
-        self.assertIn("10MB", sent[0][0])
-        self.assertTrue(sent[0][1]["ephemeral"])
+        got, refusal, _ = await self._prepare(VisionFetch([], too_big=True))
+        self.assertEqual([], got)
+        self.assertIn("10MB", refusal)
 
     async def test_other_failures_ask_to_upload_again(self):
-        got, sent, _ = await self._prepare(VisionFetch([], too_big=False))
-        self.assertIsNone(got)
-        self.assertIn("讀取失敗", sent[0][0])
+        got, refusal, _ = await self._prepare(VisionFetch([], too_big=False))
+        self.assertEqual([], got)
+        self.assertIn("讀取失敗", refusal)
 
 
 def _chat_msg(mid, author_id, name, minute, *pictures, content="看這個"):
@@ -1624,6 +1642,50 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_pictures_means_no_list(self):
         h = await self._harness().run(question="嗨")
         self.assertEqual((None, None, "嗨"), (h.prompt["images"], h.prompt["image_note"], h.prompt["prompt"]))
+
+    async def test_an_attached_picture_that_cannot_be_fetched_stops_before_retrieval(self):
+        """附圖選項抓不到：檢索、模型都不跑；「思考中」那則換成原因、取消鈕拿掉，不另外送一則。"""
+        h = self._harness(real_option=True)
+        await h.run(image=SimpleNamespace(filename="a.png", size=100, url="pic://gone", proxy_url=None))
+        self.assertEqual(["pic://gone"], self.fetched)
+        self.assertIsNone(h.discord_kwargs, "沒有檢索")
+        self.assertIsNone(h.rag_call)
+        self.assertEqual(([], [], []), (h.llm.calls, h.sent, h.history))
+        self.assertEqual(1, len(h.interaction.followup.sent), "只有「思考中」那一則")
+        self.assertEqual([{"content": "⚠️ 圖片讀取失敗，請重新上傳。", "view": None}], h.interaction.followup.msgs[0].edits)
+        self.assertTrue(h.interaction.followup.sent[0][1]["view"].stopped, "取消鈕停掉")
+
+    async def test_a_refusal_goes_out_on_its_own_when_the_thinking_message_is_gone(self):
+        """「思考中」那則被他關掉、改不了：原因另送一則只有他看得到的；那則也送不出去（排太久互動過期）只記一筆，
+        不往外丟成「排隊處理失敗」。檢索照樣不跑。"""
+        h = self._harness(real_option=True)
+        interaction = _interaction()
+        interaction.followup.fail_edits = True
+        await h.run(image=SimpleNamespace(filename="a.png", size=100, url="pic://gone", proxy_url=None),
+                    interaction=interaction)
+        self.assertEqual([lc.ASKAI_THINKING, "⚠️ 圖片讀取失敗，請重新上傳。"], [c for c, _ in interaction.followup.sent])
+        self.assertTrue(interaction.followup.sent[1][1]["ephemeral"])
+        self.assertIsNone(h.discord_kwargs)
+
+        h = self._harness(real_option=True)
+        interaction = _interaction()
+        interaction.followup.fail_edits, interaction.followup.fail_after = True, 1
+        with self.assertLogs("commands.llm_commands", level="WARNING") as logs:
+            await h.run(image=SimpleNamespace(filename="a.png", size=100, url="pic://gone", proxy_url=None),
+                        interaction=interaction)
+        self.assertEqual([lc.ASKAI_THINKING], [c for c, _ in interaction.followup.sent])
+        self.assertTrue(any("送不出去" in line for line in logs.output))
+        self.assertIsNone(h.discord_kwargs)
+
+    async def test_an_attached_picture_is_fetched_once_and_shares_the_budget(self):
+        """附圖選項在檢索之前抓好、只抓一次；它佔的額度照算（動圖一張帶 4 幀），後面的圖只收得下剩的。"""
+        h = self._harness(real_option=True)
+        h.discord_context = _context_of(*(_chat_msg(i, 1111, "甲", i, name) for i, name in ((1, "a"), (2, "b"), (3, "c"))))
+        self.frames = {"pic://opt": ["O1", "O2", "O3", "O4"], "pic://a": ["A"], "pic://b": ["B"], "pic://c": ["C"]}
+        await h.run(question="嗨", image=SimpleNamespace(filename="opt.gif", size=100, url="pic://opt", proxy_url=None))
+        self.assertEqual(["pic://opt", "pic://c", "pic://b"], self.fetched)
+        self.assertEqual(["O1", "O2", "O3", "O4", "C", "B"], h.prompt["images"])
+        self.assertEqual(lc.ASKAI_THINKING, h.interaction.followup.sent[0][0])
 
     async def test_hermes_gets_the_pictures_and_the_list_in_its_input(self):
         rules = SimpleNamespace(system_safety_prompt="【安全規則】", untrusted_context_intro="【不可信】",
