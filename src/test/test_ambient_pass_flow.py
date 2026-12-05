@@ -1036,27 +1036,53 @@ class PassFlowTests(unittest.TestCase):
         self.assertIn("trace=amb-", line)
         self.assertIn("讀了 3 則，1 則是他們貼的圖", line)
 
-    def test_a_mentioned_persons_earlier_picture_keeps_others_pictures_out(self):
-        # 往前找到的也算他 @ 的人有圖：抓不到也一樣，別人在講、他沒參與的那張不補進來
-        self._others_are_discussing_a_picture()
-        self.older = [self._earlier_by_mentioned(6100, 30)]       # 沒列在 images：抓不到
-        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
-        kw = self._generate_kwargs()
-        self.assertIsNone(kw["images"])
-        self.assertIn("att://6100/0", self.fetched)
-        self.assertNotIn("att://6000/0", self.fetched)
-        self.assertIn("貼的圖沒抓到，你沒看到：發問的這則 @ 了貼的人", kw["prompt"], "要講他更早那張沒抓到")
-
-    def test_a_mentioned_persons_earlier_picture_comes_instead_of_the_discussed_one(self):
-        # 取捨：「@乙 上面那張」而上面那張是別人的、乙一小時內在聊天紀錄外貼過圖時，附的是乙那張
+    def test_a_mentioned_persons_earlier_picture_and_the_discussed_one_both_come(self):
+        # 「@乙 上面那張」而上面那張是別人的、乙一小時內在聊天紀錄外貼過圖：「上面那張」通常指看得到的那張，往前找到的
+        # 只是推測。名額內兩張都附，清單分別寫是誰的、怎麼找到的
         self._others_are_discussing_a_picture()
         self.older = [self._earlier_by_mentioned(6100, 45)]
         self.images[6100] = ["HIS"]
         self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
         kw = self._generate_kwargs()
-        self.assertEqual(["HIS"], kw["images"])
-        self.assertNotIn("att://6000/0", self.fetched)
-        self.assertIn("聊天紀錄裡其他標 (圖) 的行（#1）這次沒附", kw["image_note"])
+        self.assertEqual(["HIS", "THEIRS"], kw["images"], "被 @ 的人那組排在聊天紀錄裡被回覆過的前面")
+        his, theirs = self._list()[1:3]
+        self.assertTrue(his.startswith("・第 1 張：更早的一則（不在上面的聊天紀錄裡），某人#"), his)
+        self.assertIn("發問的這則 @ 了貼的人", his)
+        self.assertTrue(theirs.startswith("・第 2 張：聊天紀錄 #1，"), theirs)
+        self.assertIn("#2 回覆的就是這張", theirs)
+        self.assertNotIn("這次沒附", kw["image_note"])
+
+    def test_a_mentioned_persons_earlier_picture_that_failed_to_download_leaves_the_discussed_one_in(self):
+        # 往前找到的不擋聊天紀錄裡別人在講的那張，抓不到也一樣；他更早那張沒抓到照樣講
+        self._others_are_discussing_a_picture()
+        self.older = [self._earlier_by_mentioned(6100, 30)]       # 沒列在 images：抓不到
+        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual(["THEIRS"], kw["images"])
+        self.assertIn("att://6100/0", self.fetched)
+        self.assertIn("貼的圖沒抓到，你沒看到：發問的這則 @ 了貼的人", kw["prompt"], "要講他更早那張沒抓到")
+
+    def test_a_mentioned_persons_picture_in_the_chat_window_keeps_others_out_beside_one_read_back(self):
+        # @ 了兩個人：甲的圖在聊天紀錄裡、乙的要往前讀。甲那張照舊擋別人在講的那張（抓到沒有都一樣），
+        # 不因為另外還有往前讀到的就放行
+        other = 633333333333333333
+        for fetched in (True, False):
+            with self.subTest(fetched=fetched):
+                self.llm.generate_reply.reset_mock()
+                self.fetched.clear()
+                self._others_are_discussing_a_picture()
+                self.window.append(_message("", author_id=other, mid=6300, attachments=[_att(6300)],
+                                            created_at=NOW - timedelta(minutes=3)))
+                self.older = [self._earlier_by_mentioned(6100, 45)]
+                self.images[6100] = ["HIS"]
+                if fetched:
+                    self.images[6300] = ["OTHER"]
+                else:
+                    self.images.pop(6300, None)
+                self._run(_message(f"<@{other}> <@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+                self.assertEqual(["OTHER", "HIS"] if fetched else ["HIS"], self._generate_kwargs()["images"])
+                self.assertIn("att://6100/0", self.fetched)
+                self.assertNotIn("att://6000/0", self.fetched)
 
     def test_reading_back_takes_only_what_the_mentioned_person_posted(self):
         # bot 替他轉的連結照原貼者認，但轉貼沒有貼的圖、預覽這組不收；bot 自己貼的圖不是他的
