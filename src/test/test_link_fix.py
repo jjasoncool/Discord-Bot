@@ -18,7 +18,7 @@
   降溫閘不把影片標題當成群友在嫌它吵
 - 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
   （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）
-- 標記的意思寫在共用的 system_safety_prompt
+- 標記的意思寫在共用的 system_safety_prompt（`(圖)` 標記也是：有附的照圖片清單、沒講到的就是沒附）
 
 執行：
     cd src && python -m unittest test.test_link_fix -v
@@ -44,6 +44,7 @@ import discord  # noqa: E402
 from llm.ambient import ambient_reply  # noqa: E402
 from llm.preprocess import chat_line  # noqa: E402
 from llm.preprocess.chat_line import fetch_recent_lines, format_chat_line, name_with_anchor  # noqa: E402
+from llm.preprocess import vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from llm.storage import store_chat  # noqa: E402
 from services.relay import link_repost  # noqa: E402
@@ -520,7 +521,7 @@ class LinkPreviewContextTests(unittest.TestCase):
             self.downloads.append(image.url)
             return VisionFetch(["IMG"], too_big=False)
 
-        patcher = mock.patch.object(ambient_reply, "fetch_for_vision", fake_fetch)
+        patcher = mock.patch.object(vision_image, "fetch_for_vision", fake_fetch)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -616,12 +617,15 @@ class WiredInTests(unittest.TestCase):
 
 
 class PromptExplainsMarkersTests(unittest.TestCase):
-    def test_shared_safety_prompt_explains_both_markers(self):
+    def test_shared_safety_prompt_explains_the_markers(self):
         with open(os.path.join(SRC_DIR, "settings", "prompts", "llm_context_safety_rules.json"), encoding="utf-8") as f:
             prompt = json.load(f)["system_safety_prompt"]
         self.assertIn("[預覽：…]", prompt)
         self.assertIn("不是發話者打的字", prompt)
         self.assertIn("自動轉貼", prompt)
+        # (圖) 標記插話、/askai、乾爹串都用：沒講明的話，沒附的那幾則模型會照別人的話猜圖裡有什麼
+        self.assertIn("`(圖)`", prompt)
+        self.assertIn("<image_instruction>", prompt)
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ import psycopg2  # noqa: E402
 from llm.ambient import ambient_insult, ambient_reply, ambient_search, ambient_style_lines  # noqa: E402
 from llm.storage import ai_interactions_store, deleted_and_edited  # noqa: E402
 from llm.ambient.ambient_hooks import HookDecision  # noqa: E402
+from llm.preprocess import vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from services import llm_service  # noqa: E402
 from sys_settings import switches  # noqa: E402
@@ -201,7 +202,6 @@ class PassFlowTests(unittest.TestCase):
             _load_ambient_prompt=lambda model: setattr(self, "prompt_model", model) or "SYS",
             _referenced_message=mock.AsyncMock(side_effect=_referenced),
             _media_context=mock.AsyncMock(side_effect=_media),
-            fetch_for_vision=_fetch_picture,
             trigger_message_id=_trigger_of,
             _message_by_id=mock.AsyncMock(side_effect=lambda bot, channel, mid: self.by_id.get(mid)),
             _build_persona_context=mock.AsyncMock(return_value=self.persona_cards),
@@ -222,7 +222,9 @@ class PassFlowTests(unittest.TestCase):
         self.prepare_search = stubs["_prepare_search_tools"]
         self.recall = stubs["recall_lines"]
         self.fetch_after = stubs["_fetch_after"]
+        # 抓圖換在收圖那一層（`collect_pictures` 叫的時候才去找 `vision_image.fetch_for_vision`）
         with mock.patch.multiple(ambient_reply, **stubs), \
+                mock.patch.object(vision_image, "fetch_for_vision", _fetch_picture), \
                 mock.patch.object(ambient_style_lines, "enabled", lambda: self.style_lines_on), \
                 mock.patch.object(ambient_insult, "grudges", _grudges), \
                 mock.patch.object(ambient_insult, "enabled", lambda: True), \
@@ -1586,7 +1588,7 @@ class _Fetched(discord.Message):
 
 
 class ReferencedMessageTests(unittest.TestCase):
-    """讀「這則回了哪一則」：Discord 一起送來的那份、bot 的訊息快取都沒有，才問 API。"""
+    """讀「這則回了哪一則」：Discord 一起送來的那份、bot 的訊息快取都沒有，才問 API；Discord 說那則已刪就不問。"""
 
     def _lookup(self, msg, *cached):
         return asyncio.run(ambient_reply._referenced_message(SimpleNamespace(cached_messages=list(cached)), msg))
@@ -1611,6 +1613,13 @@ class ReferencedMessageTests(unittest.TestCase):
 
     def test_a_message_that_replies_to_nothing_is_none(self):
         msg = _Fetched(2)
+        self.assertIsNone(self._lookup(msg))
+        msg.channel.fetch_message.assert_not_awaited()
+
+    def test_a_deleted_message_is_not_read_again(self):
+        """Discord 附上的是「那則已刪」的記號：讀了也是找不到，不打 API。"""
+        msg = _Fetched(2, ref=1, resolved=discord.DeletedReferencedMessage(
+            discord.MessageReference(message_id=1, channel_id=9)))
         self.assertIsNone(self._lookup(msg))
         msg.channel.fetch_message.assert_not_awaited()
 

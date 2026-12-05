@@ -551,6 +551,16 @@ class AskAICommandSettings(BaseSettings):
     #: reranker 分數低於這個值的不進 prompt；None＝不設門檻。實測分數非常兩極（答得到的 0.95 以上、不相干的 0.0001
     #: 以下），0.1 只擋明顯不相干的；分布記在 askai_response_history 的 retrieval_debug.reranked，要調看那裡
     rerank_min_score: float | None = 0.1
+    #: 一題最多給模型看幾張圖（附圖選項、問題裡的貼文與表情、聊天紀錄裡的，照這個順序收；動圖拆成幾幀仍算一張）
+    image_max_pictures: int = 3
+    #: 其中動圖最多幾張（那一張照樣拆成幾幀，其餘的動圖不收）
+    image_max_animated: int = 1
+    #: 所有圖加起來最多送幾幀：幀多了回得慢，交給 Hermes 時每幀都要預扣
+    image_max_count: int = 9
+    #: 聊天紀錄裡一則訊息最多看幾個連結預覽的圖（排在貼的圖後面，跟它們共用同一份額度）
+    link_preview_max_previews: int = 2
+    #: 抓不到幾張圖就不再抓：聊天紀錄的候選多，一張抓不到最久要等兩個網址各自逾時，圖床卡住時會拖住整題
+    image_max_misses: int = 2
 
     discord_context_begin: str = "<context:discord_chat_begin>"
     discord_context_end: str = "</context:discord_chat_end>"

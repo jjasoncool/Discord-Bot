@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
 
-from llm.preprocess import emoji_dictionary, sticker_cache, sticker_dictionary
-from llm.preprocess.external_emoji import custom_emojis, sticker_image_url
+from llm.preprocess import emoji_dictionary, sticker_dictionary
+from llm.preprocess.external_emoji import custom_emojis, foreign_sticker, sticker_image_url
 from llm.preprocess.vision_image import download_images
 from utils import hot_files
 from utils.daily_quota import DailyQuota
@@ -70,9 +70,9 @@ def targets(message: Any) -> list[Target]:
         if entry is None or entry.needs_description:
             out.setdefault(f"emoji:{name}", Target("emoji", f"emoji:{name}", name, url))
     for st in getattr(message, "stickers", None) or ():
-        sticker_id = getattr(st, "id", 0)
-        if sticker_cache.is_known(sticker_id, guild) or sticker_dictionary.lookup(sticker_id):
+        if not foreign_sticker(st, guild):
             continue
+        sticker_id = getattr(st, "id", 0)
         url = sticker_image_url(st)
         if url:
             key = f"sticker:{sticker_id}"

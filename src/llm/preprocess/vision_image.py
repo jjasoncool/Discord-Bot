@@ -1,25 +1,36 @@
 """給 vision 模型的圖：抓網路上的圖、動圖拆關鍵幀、縮圖，以及格式降級備援。
 
 架構定位：LLM 技術層（`llm.preprocess`）。依賴 Pillow、aiohttp、`utils.media_probe`（ffmpeg）；不 import discord，
-Discord 的附件、預覽物件由呼叫端交進來、這裡只讀屬性。抓網址走 `utils.safe_fetch`。上層：插話（附件、連結預覽）、/askai 的附件、
-看圖補字典、別的伺服器的表情、X 貼文、Telegram 過濾、讀文章裡的圖（`llm.retrievers.images`：下載、縮圖），
-切圖（`image_slices`：鋪白底、下載檔案的格式）。
+Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬性。抓網址走 `utils.safe_fetch`。上層：插話（附件、連結預覽）、
+/askai 與乾爹串（附圖、前文的圖；收圖的額度三邊共用）、看圖補字典、別的伺服器的表情、X 貼文、Telegram 過濾、
+讀文章裡的圖（`llm.retrievers.images`：下載、縮圖），切圖（`image_slices`：鋪白底、下載檔案的格式）、
+聊天行的 `(圖)` 標記（`chat_line`）。
 
 介面：
 - `remote_image(media)`：Discord 的附件或預覽上的圖 → `RemoteImage`（代理網址、原檔網址、寬高、會不會動）。
 - `fetch_for_vision(session, image, max_frames=)`：先抓代理的縮小版、不行才抓原檔 → `VisionFetch`（給模型的圖、是不是太大）。
 - `proxy_variant(image)`：向 Discord 媒體代理要的縮小版網址。
 - `vision_frames(data, max_frames)`：下載到的圖 → 動圖的關鍵幀（PNG）或一張靜態圖（JPEG）。
-- `download_images(session, urls, limit=)`：幾個網址各抓一張（動圖只取第一幀）。下載來的檔案只用 `DOWNLOAD_FORMATS`
-  這幾種格式的解析器開。
+- `download_images(session, urls, limit=)`：幾個網址各抓一張，縮到長邊 `STATIC_MAX_SIDE`、轉 JPEG（動圖取第一幀）；只用
+  `DOWNLOAD_FORMATS` 這幾種格式的解析器開，打不開的（例：回 200 的錯誤頁）跳過。
 - `extract_key_frames`／`select_key_frames`／`video_key_frames`：動圖、影片挑關鍵幀；`fit_for_vision`：縮圖轉 JPEG。
 - `flatten(im)`：Pillow 圖轉 RGB，有透明度的先鋪白底。
 - `is_vision_image`、`VISION_IMAGE_EXTS`、`DEFAULT_MAX_FRAMES`、`MAX_FETCH_BYTES`：全專案唯一一份的格式、幀數、大小上限。
+- 一輪收哪些圖（插話、/askai、乾爹串共用）：`vision_attachments(msg)`／`attached_images(msg, spoilers=)`：一則訊息貼的圖
+  （`is_spoiler(att)`：標成暴雷的附件）；
+  `PictureSource`（一則訊息帶來的一種圖：`ATTACHED`、`PREVIEW`、`EMBEDDED`）照順序交給
+  `collect_pictures(PictureBudget(張數, 動圖, 總幀數), sources)` → `Picture` 清單，`picture_frames` 攤成送給模型的圖。
+- 跟模型講圖的事：`picture_list(pictures, origin)`（「這次附了 N 張圖」與每張的「第 a～b 張」）、`moving_note`／
+  `preview_note`（動圖、連結預覽那張多講的字）、`partly_attached`（那則貼了幾張、這次附了幾張）、
+  `unseen_pictures(labelled, pictures)`（哪幾則有圖卻沒附）、`missed_note(n)`（沒抓到）。
 
 規則：
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
-- 解碼、拆幀是 CPU 工作：`fetch_for_vision` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
+- 解碼、拆幀是 CPU 工作：`fetch_for_vision`、`download_images` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
 - 一張抓不到只是少一張，不往外丟例外；`fetch_for_vision` 記一行 INFO 說兩邊各是什麼原因。
+- 收圖的額度：張數、其中動圖幾張、總幀數；照呼叫端排好的順序收、收滿就停，收得下才抓，抓不到記在那個出處（不算額度；
+  呼叫端可以給抓不到幾張就停手）。
+  從哪幾則收、照什麼順序、各種的名稱（role）、額度數字、清單上每張怎麼寫都是呼叫端的事。
 - 抓圖一律經 `utils.safe_fetch.fetch`（呼叫端給 `public_only_session()` 開的連線）：網址是群友、外人寫的，aiohttp
   預設會自己跟著轉址，轉到哪都不再檢查，一轉址就能把 bot 帶到任何地方（包括內部網路）。
 
@@ -42,14 +53,14 @@ import base64
 import logging
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urlencode, urlsplit
 
 from utils.media_probe import probe_duration, run_media_tool
-from utils.safe_fetch import fetch
+from utils.safe_fetch import fetch, public_only_session
 
 logger = logging.getLogger(__name__)
 
@@ -279,10 +290,12 @@ def to_png_first_frame(data: bytes) -> bytes:
 
 async def download_images(session, urls, *, limit: int, max_bytes: int = 5 * 1024 * 1024,
                           timeout: float = 8) -> list[str]:
-    """下載網址上的圖 → base64（給 vision 模型），最多 `limit` 張；動圖只取第一幀。
+    """下載網址上的圖 → base64 的 JPEG（給 vision 模型），最多 `limit` 張；縮圖、轉檔照 `fit_for_vision`（動圖取第一幀），
+    只用 `DOWNLOAD_FORMATS` 的解析器開：網址是外人寫的，`llm_service` 也一律標成 JPEG 送出。
 
-    任何一張失敗（逾時、非 200、太大、空檔）就跳過那張，不拋例外——圖只是補充，少一張不該擋住回覆。
-    X 貼文縮圖（`tweet_context`）與別的伺服器的表情／貼圖（`external_emoji`）共用。
+    任何一張失敗（逾時、非 200、太大、空檔、打不開）就跳過那張，不拋例外——圖只是補充，少一張不該擋住回覆。
+    打不開的多半是回 200 的錯誤頁、佔位頁，照送的話模型收到的是一頁 HTML。
+    X 貼文縮圖（`tweet_context`）、別的伺服器的表情／貼圖（`external_emoji`）與看圖補字典共用。
     """
     out: list[str] = []
     for url in urls:
@@ -292,7 +305,11 @@ async def download_images(session, urls, *, limit: int, max_bytes: int = 5 * 102
         if data is None:
             logger.debug("下載圖片失敗 %s：%s", url, why)
             continue
-        out.extend(base64.b64encode(f).decode("utf-8") for f in extract_key_frames(data, max_frames=1)[:1])
+        image = await asyncio.to_thread(fit_for_vision, data, formats=DOWNLOAD_FORMATS)
+        if image is None:
+            logger.debug("下載的檔案不是打得開的圖 %s", url)
+            continue
+        out.append(base64.b64encode(image).decode("utf-8"))
     return out
 
 
@@ -414,3 +431,193 @@ async def fetch_for_vision(session, image: RemoteImage, *, max_frames: int = DEF
     logger.info("圖片沒抓到（%s）：%s", "；".join(tried) or "沒有網址", _without_query(image.url or image.proxy_url))
     return VisionFetch([], too_big=too_big)
 
+
+# ── 一輪收哪些圖：插話、/askai、乾爹串共用 ──────────────────────────────────
+
+# 一張圖是那則訊息的哪一種：貼上去的附件、連結預覽上的圖、X 貼文與別的伺服器的表情貼圖（已經在手上的）。
+# 「聊天紀錄裡哪幾則有 (圖) 卻沒附」只認附件：(圖) 標記數的就是附件
+ATTACHED = "attached"
+PREVIEW = "preview"
+EMBEDDED = "embedded"
+
+
+def vision_attachments(msg) -> list:
+    """這則訊息貼的圖（附件裡模型看得懂的格式，只看副檔名、還沒抓）。`(圖)` 標記、收圖、「哪幾則有圖沒附」都照它數。"""
+    return [att for att in getattr(msg, "attachments", None) or [] if is_vision_image(getattr(att, "filename", "") or "")]
+
+
+def is_spoiler(att) -> bool:
+    """群友標成暴雷的附件（Discord 照檔名開頭或附件的旗標認）。"""
+    return ((getattr(att, "filename", "") or "").startswith("SPOILER_")
+            or bool(getattr(getattr(att, "flags", None), "spoiler", False)))
+
+
+def attached_images(msg, *, spoilers: bool = True) -> list[RemoteImage]:
+    """這則訊息貼的圖換成 `RemoteImage`（兩個網址都沒有的跳過），還沒抓；`spoilers=False` 時標成暴雷的不給。"""
+    return [image for att in vision_attachments(msg)
+            if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
+
+
+@dataclass
+class Picture:
+    """給模型看的一張圖（動圖是同一張的幾幀），連同它是哪一則訊息帶來的；不是哪一則訊息的（/askai 的附圖選項、
+    問題裡的圖）`source` 是 None。"""
+    frames: list[str]
+    source: Any
+    role: str
+    kind: str
+    clue: str = ""      # 圖片清單上多講的一句（認得出這張的線索）
+
+
+@dataclass
+class PictureSource:
+    """一則訊息帶來的一種圖：還沒抓的（附件、預覽）放 `remote`，已經在手上的（X 貼文、表情貼圖）放 `ready`。
+
+    `missed`、`too_big` 由 `collect_pictures` 填：這個出處有幾張該抓卻沒抓到、其中有沒有一張是太大（呼叫端照它在那則
+    後面標「這張圖沒抓到」，或回發問的人「太大」）。
+    """
+    message: Any
+    role: str
+    kind: str
+    remote: list[RemoteImage] = field(default_factory=list)
+    ready: list[str] = field(default_factory=list)
+    clue: str = ""
+    missed: int = 0
+    too_big: bool = False
+
+
+class PictureBudget:
+    """這一輪還收得下多少圖：張數、其中動圖幾張、總幀數各有上限。動圖拆成幾幀仍算一張。
+
+    `misses` 是抓不到幾張就不再抓（None＝不限）：一張抓不到最久要等兩個網址各自逾時，候選多的呼叫端（/askai 的聊天
+    紀錄）沒有它，圖床卡住時整題會被拖好幾分鐘。
+    """
+
+    def __init__(self, pictures: int, animated: int, frames: int, misses: Optional[int] = None) -> None:
+        self.pictures = pictures
+        self.animated = animated
+        self.frames = frames
+        self.misses = misses
+
+    @property
+    def full(self) -> bool:
+        return self.pictures <= 0 or self.frames <= 0
+
+    def frames_for(self, image: RemoteImage) -> int:
+        """這張可以拆幾幀；0＝不抓（滿了、抓不到的已經夠多了，或它是動圖而動圖的名額用完了）。
+
+        動圖還有名額時每張都照動圖抓：沒標成會動的圖也可能會動，抓回來拆得出幾幀才知道。
+        """
+        if self.full or (self.misses is not None and self.misses <= 0):
+            return 0
+        if self.animated > 0:
+            return min(DEFAULT_MAX_FRAMES, self.frames)
+        return 0 if image.animated else 1
+
+    def take(self, frames: list[str]) -> None:
+        self.pictures -= 1
+        self.frames -= len(frames)
+        if len(frames) > 1:
+            self.animated -= 1
+
+    def missed(self) -> None:
+        if self.misses is not None:
+            self.misses -= 1
+
+
+async def collect_pictures(budget: PictureBudget, sources: Iterable[PictureSource], *,
+                           fetch: Optional[Callable] = None) -> list[Picture]:
+    """照順序把各出處的圖收進額度 → 收到的圖（順序就是送給模型的順序）。
+
+    收得下才抓（`fetch`，預設 `fetch_for_vision`：先抓 Discord 代理的縮小版、不行才抓原檔；動圖拆成幾張關鍵幀，後端
+    直接吃 gif 只讀得到第一幀）。抓不到的記在那個出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了、抓不到的
+    到了 `budget.misses` 之後的不抓，也不算沒抓到。連線要抓時才開、收完就關。
+    """
+    fetch = fetch or fetch_for_vision   # 呼叫時才解析：測試換掉這個模組的 fetch_for_vision 就換得到
+    pictures: list[Picture] = []
+    session = None
+    try:
+        for source in sources:
+            for image in source.remote:
+                max_frames = budget.frames_for(image)
+                if not max_frames:
+                    continue
+                if session is None:
+                    session = public_only_session()
+                got = await fetch(session, image, max_frames=max_frames)
+                if not got.frames:
+                    source.missed += 1
+                    source.too_big = source.too_big or got.too_big
+                    budget.missed()
+                    continue
+                budget.take(got.frames)
+                pictures.append(Picture(got.frames, source.message, source.role, source.kind, source.clue))
+            for frame in source.ready:
+                if budget.full:
+                    break
+                budget.take([frame])
+                pictures.append(Picture([frame], source.message, source.role, source.kind, source.clue))
+    finally:
+        if session is not None:
+            await session.close()
+    return pictures
+
+
+def picture_frames(pictures: Iterable[Picture]) -> list[str]:
+    """收到的圖攤成送給模型的那一串（動圖的幾幀接在一起）。"""
+    return [frame for picture in pictures for frame in picture.frames]
+
+
+def missed_note(missed: int) -> str:
+    """有圖沒抓到時接在那則後面的說明：模型手上沒有圖卻不知道，會自己編看不到的理由（曾從檔名猜成被暴雷蓋住）。"""
+    if missed <= 0:
+        return ""
+    return "（這張圖沒抓到）" if missed == 1 else f"（有 {missed} 張圖沒抓到）"
+
+
+def picture_list(pictures: list[Picture], origin: Callable[[int, Picture], str]) -> list[str]:
+    """圖片清單的開頭與每張那一行：「這次附了 N 張圖，照順序：」「・第 a～b 張：{origin(位置, 圖)}」；沒附圖回空清單。
+
+    張數照送出去的算：動圖拆成幾幀就佔幾張，模型才對得上手上第幾張是哪一張。每張是誰的、怎麼寫由呼叫端的 `origin` 決定。
+    """
+    if not pictures:
+        return []
+    lines = [f"這次附了 {sum(len(picture.frames) for picture in pictures)} 張圖，照順序："]
+    first = 1
+    for position, picture in enumerate(pictures):
+        last = first + len(picture.frames) - 1
+        which = f"第 {first} 張" if last == first else f"第 {first}～{last} 張"
+        lines.append(f"・{which}：{origin(position, picture)}")
+        first = last + 1
+    return lines
+
+
+def moving_note(frames: int) -> str:
+    """清單上動圖那張多講的「動圖，同一張圖照時間順序的 N 幀」（不講的話模型以為是 N 張不同的圖）；不是動圖回空字串。"""
+    return f"動圖，同一張圖照時間順序的 {frames} 幀" if frames > 1 else ""
+
+
+def preview_note(frames: int) -> str:
+    """清單上接在「…的連結預覽」後面的字：會動的講幾幀，不會動的是「縮圖」。"""
+    return f"，會動，同一張圖照時間順序的 {frames} 幀" if frames > 1 else "縮圖"
+
+
+def partly_attached(pictures: list[Picture], position: int) -> str:
+    """清單上這張是那則貼的圖裡最後附上的一張，而那則貼的比附上的多：回「那則貼了 X 張，這次只附 Y 張」；其他回空字串。"""
+    picture = pictures[position]
+    source = picture.source
+    if picture.kind != ATTACHED or source is None:
+        return ""
+    if any(later.source is not None and later.source.id == source.id and later.kind == picture.kind
+           for later in pictures[position + 1:]):
+        return ""
+    posted = len(attached_images(source))
+    got = sum(1 for other in pictures
+              if other.source is not None and other.source.id == source.id and other.kind == ATTACHED)
+    return f"那則貼了 {posted} 張，這次只附 {got} 張" if got < posted else ""
+
+
+def unseen_pictures(labelled: Iterable[tuple[str, Any]], pictures: Iterable[Picture]) -> list[str]:
+    """`labelled` 是 (那則在提示詞裡的稱呼, 訊息)：回貼了圖、這次卻一張都沒以附件附上的那幾則的稱呼，照原順序。"""
+    attached = {getattr(picture.source, "id", None) for picture in pictures if picture.kind == ATTACHED}
+    return [label for label, msg in labelled if vision_attachments(msg) and getattr(msg, "id", None) not in attached]

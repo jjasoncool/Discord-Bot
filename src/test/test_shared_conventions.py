@@ -338,7 +338,9 @@ def _find_official_media_domain(path: Path) -> list[int]:
     return hits
 
 
-_UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", "_fetch_bytes", "urlopen"}
+# collect_pictures 預設也是用 fetch_for_vision 抓
+_UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", "collect_pictures", "_fetch_bytes",
+                        "urlopen"}
 
 
 def _find_unchecked_image_downloads(path: Path) -> list[int]:
@@ -353,6 +355,35 @@ def _find_unchecked_image_downloads(path: Path) -> list[int]:
         if name in _UNCHECKED_DOWNLOADS:
             hits.append(node.lineno)
     return hits
+
+
+#: 可以只看檔名判斷「這個附件是不是模型看得懂的圖」的地方：/askai 附圖選項的那一個附件（格式不對要在進隊伍前回發問者一句）
+_VISION_IMAGE_CHECK_ALLOWED = {("commands/llm_commands.py", "_image_refusal")}
+
+
+def _find_vision_image_checks(path: Path) -> list[int]:
+    """自己拿 `is_vision_image` 數一則訊息貼了哪幾張圖。`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，一律走
+    `vision_attachments`；整個檔放行的話，同一個檔裡再掃一次附件也擋不到，所以只放行那一個函式。"""
+    return _find_vision_image_checks_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
+
+
+def _find_vision_image_checks_in_tree(tree: ast.AST, rel: str) -> list[int]:
+    allowed = {name for file, name in _VISION_IMAGE_CHECK_ALLOWED if file == rel}
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def in_allowed_function(node: ast.AST) -> bool:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in allowed:
+                return True
+        return False
+
+    hits = []
+    for node in ast.walk(tree):
+        name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+        if name == "is_vision_image" and not in_allowed_function(node):
+            hits.append(node.lineno)
+    return sorted(hits)
 
 
 #: 函式裡用到這些名字，就是在連爬蟲容器的 API（主機是程式自己組的）
@@ -1322,6 +1353,54 @@ def _find_fetch_then_delete(path: Path) -> list[int]:
     return _find_fetch_then_delete_in_tree(_parse(path))
 
 
+def _reads_resolved(node: ast.AST) -> bool:
+    """`….resolved` 或 `getattr(…, "resolved", …)`：Discord 跟著回覆一起附上的那則。"""
+    if isinstance(node, ast.Attribute) and node.attr == "resolved":
+        return True
+    return (_call_name(node) == "getattr" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "resolved")
+
+
+def _find_reply_target_reads_in_tree(tree: ast.Module) -> list[int]:
+    """同一個檔又讀 Discord 附上的被回覆那則（`resolved`）、又自己 `fetch_message(`：自己寫了一份「回覆指到的那則：
+    附上的優先、沒有才讀」。看整個檔：讀的那段常拆成另一個小函式，只看同一個函式抓不到。回 `fetch_message(` 那幾行。"""
+    nodes = list(ast.walk(tree))
+    if not any(_reads_resolved(node) for node in nodes):
+        return []
+    return sorted(node.lineno for node in nodes if isinstance(node, ast.Call) and _call_name(node) == "fetch_message")
+
+
+def _find_reply_target_reads(path: Path) -> list[int]:
+    return _find_reply_target_reads_in_tree(_parse(path))
+
+
+def _find_repost_poster_reads_in_tree(tree: ast.Module) -> list[int]:
+    """自己認 bot 的自動轉貼是替誰轉的：`if`／條件式的條件叫 `is_link_repost(`、分支裡讀 `resolved`（原訊息）。
+    只看分支：同一個函式先排除轉貼、再讀別的回覆（插話認她掛錯人）是另一件事，不算。"""
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.If, ast.IfExp)) or not any(
+                _call_name(n) == "is_link_repost" for n in ast.walk(node.test)):
+            continue
+        branches = [*node.body, *node.orelse] if isinstance(node, ast.If) else [node.body, node.orelse]
+        if any(_reads_resolved(n) for branch in branches for n in ast.walk(branch)):
+            found.append(node.lineno)
+    return sorted(found)
+
+
+def _find_repost_poster_reads(path: Path) -> list[int]:
+    return _find_repost_poster_reads_in_tree(_parse(path))
+
+
+def _find_picture_question_words_in_tree(tree: ast.Module) -> list[int]:
+    """自己寫一份「在問某張圖」的字詞樣式：程式裡的字串（docstring 不算）同時有「張」「圖」和選項的 `|`。"""
+    return sorted({line for line, text in _code_strings_in_tree(tree) if "張" in text and "圖" in text and "|" in text})
+
+
+def _find_picture_question_words(path: Path) -> list[int]:
+    return _find_picture_question_words_in_tree(_parse(path))
+
+
 RULES = [
     Rule(
         name="跑遍 bot 所在的伺服器、拿「主伺服器」（別人把 bot 拉進去的伺服器也在 guilds 裡，排第一個時維護會跑在別人那邊）",
@@ -1697,6 +1776,20 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py", "services/relay/telegram_filter.py"},
     ),
     Rule(
+        name="一輪給模型看的圖：收哪幾張、額度（張數、動圖、總幀數）、沒抓到的記在哪一則只有一份（插話、/askai、乾爹串"
+             "各寫一份時，乾爹串沒有動圖與幀數上限、抓不到也不講，/askai 聊天紀錄的圖一張都不收）",
+        pattern=r"\bfetch_for_vision\(",
+        canonical="llm.preprocess.vision_image.collect_pictures(PictureBudget(…), [PictureSource(…)])",
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
+        name="一則訊息貼了哪幾張可看的圖只有一份：`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，各自掃附件就會對不起來",
+        finder=_find_vision_image_checks,
+        canonical="llm.preprocess.vision_image.vision_attachments(msg)／attached_images(msg)",
+        # /askai 附圖選項的那一個附件在 finder 裡放行（只放行那個函式）
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
         name="跑子行程（ffmpeg 這類）：每一處都要有逾時、逾時要收掉行程（轉發一次只處理一則，卡住整條就停）",
         pattern=r"create_subprocess_exec\(|create_subprocess_shell\(|subprocess\.(?:run|Popen|check_output)\(",
         canonical="utils.media_probe.run_media_tool(cmd, timeout=…)",
@@ -1905,6 +1998,26 @@ RULES = [
         canonical="utils.discord_content.delete_message(channel, message_id, what=, log=)（只有 id 就照 id 刪，不先讀）",
         # 沒有例外：要先看內容才決定刪不刪的，翻頻道的用 sweep_bot_messages、照 id 的讀完照樣交給 delete_message
         allowed=set(),
+    ),
+    Rule(
+        name="讀回覆指到的那則（Discord 附上的優先、沒有才讀；各寫一份時，有的漏看附上的那份多打 API、有的漏接連線錯誤、"
+             "已刪的也白讀一次）：同一個檔又讀 reference.resolved 又自己 fetch_message",
+        finder=_find_reply_target_reads,
+        canonical="utils.discord_content.referenced_message(channel, reference, cached=, what=, log=)"
+                  "（只有 id 時 message_by_id）",
+        allowed={"utils/discord_content.py"},
+    ),
+    Rule(
+        name="bot 的自動轉貼是替誰轉的（/askai 的聊天行標記與收圖各認一次時，一處認得原貼者、一處當成 bot 的）",
+        finder=_find_repost_poster_reads,
+        canonical="llm.preprocess.chat_line.repost_poster(msg)",
+        allowed={"llm/preprocess/chat_line.py"},
+    ),
+    Rule(
+        name="「在問某張圖」的字詞（插話與 /askai 各寫一份時，一邊加了字、另一邊照舊，同一句話一邊收別人的圖一邊不收）",
+        finder=_find_picture_question_words,
+        canonical="llm.preprocess.chat_line.asks_about_a_picture(text)",
+        allowed={"llm/preprocess/chat_line.py"},
     ),
     Rule(
         name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、缺權限、沒有成員快取、刪不掉，各寫一份時總有一份接錯）"
@@ -2259,6 +2372,91 @@ class FetchThenDeleteFinderTests(unittest.TestCase):
         self.assertEqual(self._scan(src), [])
 
 
+class ReplyTargetReadFinderTests(unittest.TestCase):
+    """「讀回覆指到的那則只走 referenced_message」規則的偵測器：同一個檔讀了 `resolved`（屬性或 getattr）又自己
+    `fetch_message(` 就抓，讀的那段拆成另一個函式也抓；只讀附上的、只照 id 讀的不抓。"""
+
+    def _scan(self, src):
+        return _find_reply_target_reads_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_reading_the_attached_copy_and_fetching_in_one_file(self):
+        src = """
+            async def a(msg):
+                resolved = msg.reference.resolved
+                return resolved or await msg.channel.fetch_message(msg.reference.message_id)
+            async def b(channel, reference):
+                found = getattr(reference, "resolved", None)
+                return found or await _read(channel, reference.message_id)
+            async def _read(channel, mid):
+                return await channel.fetch_message(mid)
+        """
+        self.assertEqual(self._scan(src), [4, 9])
+
+    def test_ignores_files_that_only_do_one_of_them(self):
+        self.assertEqual(self._scan("""
+            def a(msg):
+                return getattr(getattr(msg, "reference", None), "resolved", None)
+        """), [])
+        self.assertEqual(self._scan("""
+            async def a(thread, mid):
+                return await thread.fetch_message(mid)
+            def b(inputs):
+                return inputs.resolved_question
+        """), [])
+
+
+class RepostPosterFinderTests(unittest.TestCase):
+    """「轉貼替誰轉的只走 repost_poster」規則的偵測器：條件是 `is_link_repost(` 的 `if`／條件式、分支裡讀 `resolved`
+    （屬性或 getattr）就抓；先排除轉貼、分支外才讀別的回覆的不抓。"""
+
+    def _scan(self, src):
+        return _find_repost_poster_reads_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_reading_the_original_inside_a_repost_branch(self):
+        src = """
+            def a(msg):
+                return (getattr(getattr(msg.reference, "resolved", None), "author", None)
+                        if is_link_repost(msg) else None)
+            def b(msg):
+                if is_link_repost(msg):
+                    return msg.reference.resolved.author
+                return msg.author
+        """
+        self.assertEqual(self._scan(src), [3, 6])
+
+    def test_ignores_ruling_reposts_out_before_reading_another_reply(self):
+        src = """
+            def a(replied):
+                if replied.author.id != 1 or is_link_repost(replied):
+                    return ""
+                return getattr(getattr(replied, "reference", None), "resolved", None)
+        """
+        self.assertEqual(self._scan(src), [])
+
+
+class PictureQuestionWordsFinderTests(unittest.TestCase):
+    """「在問某張圖只走 asks_about_a_picture」規則的偵測器：字串裡有「張」「圖」與 `|` 的樣式就抓；docstring、
+    只有其中幾個的字串不抓。"""
+
+    def _scan(self, src):
+        return _find_picture_question_words_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_a_pattern_of_picture_words(self):
+        src = """
+            import re
+            WORDS = re.compile(r"這張|上面那張圖|截圖")
+        """
+        self.assertEqual(self._scan(src), [3])
+
+    def test_ignores_docstrings_and_other_strings(self):
+        src = """
+            def a():
+                \"\"\"這張|那張圖 的說明。\"\"\"
+                return "這張圖" + "a|b"
+        """
+        self.assertEqual(self._scan(src), [])
+
+
 class GuildListFinderTests(unittest.TestCase):
     """「跑遍伺服器、拿主伺服器只走 served_guilds／main_guild」規則的偵測器：屬性與 getattr 兩種寫法都抓。"""
 
@@ -2400,6 +2598,25 @@ class ToolCallTextFinderTests(unittest.TestCase):
             'def f(reply):\n    """回答裡夾著 <tool_call> 就不送。"""\n    return has_tool_call_text(reply)\n'
         )
         self.assertEqual(self._scan(src), [])
+
+
+class VisionImageCheckFinderTests(unittest.TestCase):
+    """「一則訊息貼了哪幾張圖只數一次」的偵測器：`is_vision_image` 只放行 /askai 附圖選項那一個函式，同一個檔的其他地方照抓。"""
+
+    SRC = (
+        "def _image_refusal(image):\n"
+        "    if not is_vision_image(image.filename):\n"
+        "        return None\n"
+        "def _context_sources(messages):\n"
+        "    return [a for m in messages for a in m.attachments if vision_image.is_vision_image(a.filename)]\n"
+        "ok = filter(is_vision_image, names)\n"
+    )
+
+    def test_only_the_attached_picture_option_may_check_a_file_name(self):
+        self.assertEqual([5, 6], _find_vision_image_checks_in_tree(ast.parse(self.SRC), "commands/llm_commands.py"))
+
+    def test_the_same_function_name_elsewhere_is_not_let_through(self):
+        self.assertEqual([2, 5, 6], _find_vision_image_checks_in_tree(ast.parse(self.SRC), "llm/sponsor/thread_chat.py"))
 
 
 class RawUrlDedupFinderTests(unittest.TestCase):

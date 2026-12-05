@@ -2,6 +2,10 @@
 
 覆蓋 askai / ambient / 日記三條路徑共用的組行邏輯：名字錨點、時間戳（完整 vs time_only）、
 單行空白壓縮、max_len 截斷、自訂 emoji 不殘留 raw 代碼。
+發話者標籤：bot 自己的加「(你自己)」；誰幾點貼的；圖的 log 寫每張的出處（不是哪一則訊息的寫 -）；
+「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給、一張都沒附那句最後要她怎麼做可以換；行首「[時間] 名字#尾碼」單獨拿得到、跟組好的行一字不差；
+「在問某張圖」要有指著某張圖的寫法（地圖、圖鑑、這張卡不算，提及與表情記號裡的字不算）；
+bot 的自動轉貼認得出是替誰轉的（Discord 一起附上原訊息時）。
 
 執行：
     cd src && python -m pytest test/test_chat_line.py -v
@@ -22,10 +26,18 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm.preprocess.chat_line import (
+    asks_about_a_picture,
     fetch_recent_lines,
     format_chat_line,
+    line_label,
     name_with_anchor,
+    picture_log,
+    posted_by,
+    repost_poster,
     semantic_message_text,
+    speaker_label,
+    unseen_line,
+    unseen_note,
 )
 
 TZ8 = timezone(timedelta(hours=8))
@@ -69,6 +81,66 @@ class NameAnchorTests(unittest.TestCase):
     def test_no_id_no_anchor(self):
         author = SimpleNamespace(display_name="無id", name="無id", id="")
         self.assertEqual(name_with_anchor(author), "無id")
+
+
+class SpeakerAndPictureNoteTests(unittest.TestCase):
+    def test_the_bot_itself_is_marked(self):
+        bot = SimpleNamespace(display_name="琇紫", name="琇紫", id=555512345678)
+        self.assertEqual("琇紫#5678(你自己)", speaker_label(bot, 555512345678))
+        self.assertEqual("琇紫#5678", speaker_label(bot, 1))
+        self.assertEqual("琇紫#5678", speaker_label(bot))
+
+    def test_who_posted_and_when(self):
+        msg = _msg("看", author_name="甲", author_id=11111111)
+        self.assertEqual("甲#1111 23:30", posted_by(msg, TZ8))
+        self.assertEqual("甲#1111(你自己) 23:30", posted_by(msg, TZ8, 11111111))
+
+    def test_picture_log_names_each_source(self):
+        msg = _msg("看", author_name="甲", author_id=11111111)
+        pics = [SimpleNamespace(role="trigger", kind="attached", source=msg, frames=["a", "b"]),
+                SimpleNamespace(role="question", kind="embedded", source=None, frames=["c"])]
+        self.assertEqual("trigger/attached 甲#1111 23:30×2；question/embedded -×1", picture_log(pics, TZ8))
+
+    def test_the_line_label_is_the_head_of_the_line(self):
+        bot_id = 555512345678
+        for author_id in (11111111, bot_id):
+            msg = _msg("看", author_name="甲", author_id=author_id)
+            msg.attachments, msg.mentions, msg.embeds, msg.reference, msg.guild = [], [], [], None, None
+            for time_only in (False, True):
+                with self.subTest(author_id=author_id, time_only=time_only):
+                    label = line_label(msg, TZ8, time_only=time_only, self_id=bot_id)
+                    self.assertEqual(f"{label}: 看", format_chat_line(msg, TZ8, time_only=time_only, self_id=bot_id))
+        self.assertEqual("[2026-06-25 23:30] 甲#5678(你自己)", line_label(msg, TZ8, self_id=bot_id))
+
+    def test_unseen_notes_need_lines_to_name(self):
+        self.assertEqual(("", ""), (unseen_line([]), unseen_note([])))
+        self.assertEqual("聊天紀錄裡其他標 (圖) 的行（#1、#3）這次沒附，那些圖你沒看到。", unseen_line(["#1", "#3"]))
+        self.assertEqual("（聊天紀錄裡標 (圖) 的行（#2）這次都沒附，那些圖你沒看到，不要講圖裡的東西）", unseen_note(["#2"]))
+        self.assertEqual("（聊天紀錄裡標 (圖) 的行（#2）這次都沒附，那些圖你沒看到，照你前面的回答講）",
+                         unseen_note(["#2"], then="照你前面的回答講"), "最後要她怎麼做由呼叫端換")
+
+    def test_a_link_repost_names_the_member_it_was_posted_for(self):
+        """bot 的自動轉貼是替原訊息的作者轉的（Discord 一起附上的那份）；沒附上、或不是轉貼的回 None。"""
+        poster = SimpleNamespace(id=2222, display_name="乙", name="乙")
+        bot = SimpleNamespace(id=5555, display_name="琇紫", name="琇紫", bot=True)
+        repost = SimpleNamespace(author=bot, content="https://fixupx.com/a/status/1",
+                                 reference=SimpleNamespace(message_id=1, resolved=SimpleNamespace(author=poster)))
+        self.assertIs(poster, repost_poster(repost))
+        repost.reference.resolved = None
+        self.assertIsNone(repost_poster(repost))
+        said = SimpleNamespace(author=bot, content="這是我自己講的", reference=SimpleNamespace(
+            message_id=1, resolved=SimpleNamespace(author=poster)))
+        self.assertIsNone(repost_poster(said), "bot 自己的話不是轉貼")
+
+    def test_asking_about_a_picture_needs_words_that_point_at_one(self):
+        """要有指著某張圖的寫法才算；地圖、圖鑑、「這張卡」不算；提及與表情記號裡的名字不算他打的字。"""
+        for text in ("上面那張是什麼", "這張跟那張哪隻比較可愛", "剛剛那個圖在講什麼", "這圖好好笑", "圖裡的角色是誰",
+                     "上一張呢", "<@123> 這張是什麼"):
+            with self.subTest(text=text):
+                self.assertTrue(asks_about_a_picture(text))
+        for text in ("嗨", "地圖在哪", "圖鑑有收嗎", "這張卡好用嗎", "<:這張:123> 早安", "<@1> 早", "", None):
+            with self.subTest(text=text):
+                self.assertFalse(asks_about_a_picture(text))
 
 
 class SemanticTextTests(unittest.TestCase):

@@ -1,19 +1,26 @@
 """Discord 訊息組成給模型看的聊天行：「[時間] 顯示名#XXXX: 內容」。
 
 架構定位：技術層（`llm/preprocess`），只吃 Discord 訊息物件的欄位（執行時不 import discord）。
-  - 上層（誰呼叫）：/askai 的上下文（`llm.retrievers.context_retriever`）、插話（`llm.ambient.ambient_reply`）、
+  - 上層（誰呼叫）：/askai 的上下文（`llm.retrievers.context_retriever`）與圖片清單（`commands.llm_commands`）、
+    插話（`llm.ambient.ambient_reply`）、乾爹串（`llm.sponsor.thread_chat`：名字、圖的標記與清單）、
     日記（`llm.ambient.ambient_diary`）、看圖補字典（`llm.preprocess.emoji_autofill`）。
   - 下層（呼叫誰）：`person_anchor`（名字錨點）、`emoji_text_utils`（表情語意化、預覽標記）、`sticker_cache`、
-    `vision_image.is_vision_image`、`utils.link_fix`（認出 bot 的自動轉貼與 X 的預覽）。
+    `vision_image.vision_attachments`（哪些附件是圖）、`utils.link_fix`（認出 bot 的自動轉貼與 X 的預覽）。
 
 介面：
 - `format_chat_line(msg, tz, …)`：一行聊天紀錄（參數見函式說明）；`fetch_recent_lines(channel, …)`：抓近期訊息組成行。
 - `semantic_message_text(msg)`：發話者自己的內容（文字、表情、@、貼圖），不含預覽與標記。
 - `name_with_anchor(author)`、`resolve_user_mentions(text, msg)`（手上只有字串時用 `mentions_to_names(text, guild)`）、
   `image_marker(msg)`。
+- `speaker_label(author, self_id=)`：發話者「名字#尾碼」，bot 自己加「(你自己)」；`posted_by(msg, tz, self_id=)`：誰幾點貼的；
+  `line_label(msg, tz, time_only=, self_id=)`：那一行的行首「[時間] 名字#尾碼」（沒有編號的聊天紀錄用它指出是哪一行）。
+- `asks_about_a_picture(text)`：這句話是不是在問某張圖（插話、/askai 照它決定要不要收沒人點名的圖）。
+- 圖的說明（收圖本身在 `vision_image`）：`picture_log(pictures, tz)` 是 log 用的每張出處；`said_clue(text)` 是清單上
+  「那則寫「…」」；`unseen_line(labels)`、`unseen_note(labels, then=)` 是聊天紀錄裡標 `(圖)` 卻沒附的那幾行的說明
+  （有附其他圖時、一張都沒附時）。
 - `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
   聊天紀錄後面再編幾則。
-- `is_link_repost(msg)`、`repost_note(target)`：bot 的自動轉貼與它的標記。
+- `is_link_repost(msg)`、`repost_poster(msg)`、`repost_note(target)`：bot 的自動轉貼、它替誰轉的、它的標記。
 - `link_previews(msg, skip_tweets=)`、`preview_images(msg, …)`：Discord 抓到的連結預覽文字與預覽上的圖。
 
 規則：
@@ -37,7 +44,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from llm.preprocess import person_anchor
 from llm.preprocess.emoji_text_utils import preview_marker, preview_text, replace_custom_emoji_with_description
 from llm.preprocess.sticker_cache import get_sticker_text
-from llm.preprocess.vision_image import RemoteImage, is_vision_image, remote_image
+from llm.preprocess.vision_image import RemoteImage, remote_image, vision_attachments
 from utils.link_fix import TWEET_LINK_RE, is_repost_text
 
 if TYPE_CHECKING:  # 僅型別註解用；runtime 不依賴 discord（保持 leaf 輕量）
@@ -53,6 +60,23 @@ def name_with_anchor(author) -> str:
     """顯示名稱 + #尾碼（見 `person_anchor`），跟人物卡、名字對照對齊，穩定分辨同名/相似的人。"""
     name = getattr(author, "display_name", None) or author.name
     return person_anchor.label(name, getattr(author, "id", "") or "")
+
+
+def speaker_label(author, self_id: int | None = None) -> str:
+    """發話者的「名字#尾碼」；是 bot 自己（`self_id`）就加「(你自己)」：模型在混合的聊天紀錄裡才認得哪幾句是它講的。"""
+    label = name_with_anchor(author)
+    return label + "(你自己)" if self_id is not None and getattr(author, "id", None) == self_id else label
+
+
+def posted_by(msg, tz: tzinfo, self_id: int | None = None) -> str:
+    """「名字#尾碼 HH:MM」：圖片清單、log 講一張圖是誰幾點貼的。"""
+    return f"{speaker_label(msg.author, self_id)} {msg.created_at.astimezone(tz).strftime('%H:%M')}"
+
+
+def line_label(msg, tz: tzinfo, *, time_only: bool = False, self_id: int | None = None) -> str:
+    """聊天行的行首「[時間] 名字#尾碼」（`format_chat_line` 同一個寫法）：沒有編號的聊天紀錄（/askai）照它指出是哪一行。"""
+    ts = msg.created_at.astimezone(tz).strftime("%H:%M" if time_only else "%Y-%m-%d %H:%M")
+    return f"[{ts}] {speaker_label(msg.author, self_id)}"
 
 
 def bot_anchor(guild, client) -> Optional[str]:
@@ -129,11 +153,58 @@ def image_marker(msg) -> str:
     有文字又有圖的訊息本來不會在 chat_history 留下任何痕跡（只印得出文字），模型從
     vision payload 收到圖、卻不知道那張圖掛在哪一行——多人同時貼圖時就會安錯人。
     """
-    atts = getattr(msg, "attachments", None) or []
-    n = sum(1 for a in atts if is_vision_image(getattr(a, "filename", "") or ""))
+    n = len(vision_attachments(msg))
     if not n:
         return ""
     return "(圖)" if n == 1 else f"(圖×{n})"
+
+
+def picture_log(pictures, tz: tzinfo) -> str:
+    """log 用：每張圖的出處（哪一種、誰幾點、幾幀），查「它到底看了哪張」時不必回頭拼；不是哪一則訊息的寫 `-`。"""
+    return "；".join(
+        f"{pic.role}/{pic.kind} {posted_by(pic.source, tz) if pic.source is not None else '-'}×{len(pic.frames)}"
+        for pic in pictures
+    )
+
+
+#: 要有指著某張圖的寫法才算：單一個「圖」字會把地圖、圖鑑、企圖都算進來，「這張」後面接卡、票的是在講別的東西
+_PICTURE_WORDS = re.compile(
+    r"[這那哪](?:一)?張(?![卡票牌單])|上一張"
+    r"|(?:上面|剛剛|剛才|前面)[^，。？！\s]{0,3}圖"
+    r"|[這那]圖|什麼圖|(?<![地拼企意試藍])圖[裡上中片]|看圖|照片|截圖|梗圖"
+)
+#: 提及與表情的記號：裡面的名字不算他打的字
+_ANGLE_TOKENS = re.compile(r"<[^>]*>")
+
+
+def asks_about_a_picture(text: str) -> bool:
+    """這句話是不是在問某張圖（Discord 原文，`<@id>`、`<:表情:id>` 照原樣）。只看字面，認不出來的就當不是：寧可沒附，
+    也不要把別人的圖混進回他的話。"""
+    return bool(_PICTURE_WORDS.search(_ANGLE_TOKENS.sub("", text or "")))
+
+
+def said_clue(text: str) -> str:
+    """圖片清單上靠那則的字認出是哪一則：「那則寫「…」」（前 60 字、空白壓成一個）；沒有字回空字串。"""
+    words = " ".join((text or "").split())[:60]
+    return f"那則寫「{words}」" if words else ""
+
+
+def unseen_line(labels: list[str]) -> str:
+    """圖片清單上的一句：聊天紀錄裡其他標 `(圖)` 的行（`labels` 是那幾行的稱呼）這次沒附。沒有就回空字串。"""
+    if not labels:
+        return ""
+    return f"聊天紀錄裡其他標 (圖) 的行（{'、'.join(labels)}）這次沒附，那些圖你沒看到。"
+
+
+def unseen_note(labels: list[str], *, then: str = "不要講圖裡的東西") -> str:
+    """一張圖都沒附、聊天紀錄裡卻有標 `(圖)` 的行時，接在最新那則（問題）後面的說明。沒有就回空字串。`then` 是最後
+    那句要她怎麼做（乾爹串前幾輪的圖：她當時的回答還在，改成只照那些回答講）。
+
+    圖片清單只在有附圖時才給；沒附的時候模型照樣看得到「回覆那張圖」的對話，卻不知道自己沒看到圖，會照著講圖裡的東西。
+    """
+    if not labels:
+        return ""
+    return f"（聊天紀錄裡標 (圖) 的行（{'、'.join(labels)}）這次都沒附，那些圖你沒看到，{then}）"
 
 
 # markdown 連結 `[文字](網址)`：fixupx 的描述用它放按讚、轉推的連結
@@ -144,6 +215,13 @@ def is_link_repost(msg) -> bool:
     """bot 的自動轉貼：bot 發的、內文只有替代網址（fixupx、vxtwitter、vxbilibili）。"""
     author = getattr(msg, "author", None)
     return bool(getattr(author, "bot", False)) and is_repost_text(getattr(msg, "content", "") or "")
+
+
+def repost_poster(msg):
+    """bot 的自動轉貼是替誰轉的：Discord 一起附上的原訊息的作者；不是轉貼、或沒附上原訊息回 None。"""
+    if not is_link_repost(msg):
+        return None
+    return getattr(getattr(getattr(msg, "reference", None), "resolved", None), "author", None)
 
 
 def repost_note(target: Optional[str] = None) -> str:
@@ -246,9 +324,6 @@ def format_chat_line(
       標記都接在截斷之後：內容再長也不能把它們截掉。
     - note：再接在最後的說明（插話給改過的訊息附「（改過，原本打：…）」）。
     """
-    name = name_with_anchor(msg.author)
-    if self_id is not None and getattr(msg.author, "id", None) == self_id:
-        name += "(你自己)"
     text = semantic_message_text(msg)
     if compact:
         text = " ".join(text.split())
@@ -267,9 +342,7 @@ def format_chat_line(
         text = f"{text}{note}" if text else note
     if not text and empty_placeholder is not None:
         text = empty_placeholder
-    fmt = "%H:%M" if time_only else "%Y-%m-%d %H:%M"
-    ts = msg.created_at.astimezone(tz).strftime(fmt)
-    return f"{prefix}[{ts}] {name}: {text}{suffix}"
+    return f"{prefix}{line_label(msg, tz, time_only=time_only, self_id=self_id)}: {text}{suffix}"
 
 
 # 已警告過的撞號組合（避免同一組每次組 prompt 都洗一次 log）
@@ -318,9 +391,7 @@ def _earlier_reply_suffix(msg, self_id: int | None) -> str:
     author = getattr(target, "author", None)
     if author is None:
         return " ↩(較早)"
-    who = name_with_anchor(author)
-    if self_id is not None and getattr(author, "id", None) == self_id:
-        who += "(你自己)"
+    who = speaker_label(author, self_id)
     return f" ↩(較早：{who}{' 的圖' if image_marker(target) else ''})"
 
 

@@ -131,6 +131,7 @@ def build_askai_prompt_log(
         prompt_parts.append(f"count={int(image_meta.get('count', 0))}")
         prompt_parts.append(f"filename={image_meta.get('filename', '')}")
         prompt_parts.append(f"size_bytes={int(image_meta.get('size_bytes', 0))}")
+        prompt_parts.append(f"pictures={image_meta.get('pictures', '')}")
     else:
         prompt_parts.append("attached=False")
         prompt_parts.append("count=0")

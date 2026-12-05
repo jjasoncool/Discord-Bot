@@ -8,14 +8,13 @@
 - 給模型看的說明有作者、內文（去掉 t.co 短網址）、影片秒數或圖片張數、敏感標記
 - 影片只附縮圖、圖片每篇最多 2 張；同一篇一小時內不重查；查不到就什麼都不加
 - 抽出共用查詢後，轉 fixupx 時判斷影片與否的結果跟以前一樣
-- 插話與 /askai 都有接上（被回覆的訊息、最新訊息、/askai 問題）
+- 插話與 /askai 的接法照行為測：插話在 test_external_emoji 與 test_ambient_pass_flow、/askai 在 test_askai_flow
 
 執行：
     cd src && python -m unittest test.test_tweet_context -v
 """
 
 import asyncio
-import inspect
 import os
 import sys
 import unittest
@@ -154,21 +153,6 @@ class ExpandTests(unittest.TestCase):
     def test_photo_posts_attach_at_most_two(self):
         (_, images), _, _ = self.expand("https://x.com/a/status/7", fetch_result=("ok", PHOTOS))
         self.assertEqual(len(images), 2)
-
-
-class WiredInTests(unittest.TestCase):
-    """插話（被回覆的訊息、最新訊息）與 /askai 都有接上。"""
-
-    def test_ambient_and_askai_use_it(self):
-        from llm.ambient import ambient_reply
-        self.assertIn("expand_tweets(content)", inspect.getsource(ambient_reply._media_context))
-        src = inspect.getsource(ambient_reply._gather_inputs)
-        self.assertIn("await _media_context(replied_msg)", src)
-        self.assertIn("await _media_context(message)", src)
-        with open(os.path.join(SRC_DIR, "commands", "llm_commands.py"), encoding="utf-8") as f:
-            askai = f.read()
-        self.assertIn("await expand_tweets(question)", askai)
-        self.assertIn("prompt=inputs.llm_question,", askai)
 
 
 if __name__ == "__main__":

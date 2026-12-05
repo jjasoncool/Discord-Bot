@@ -1,10 +1,11 @@
 """別的伺服器的表情與貼圖給模型看圖（llm/preprocess/external_emoji.py）與共用圖片下載。
 
 守的底線：
-- 只處理別的伺服器的：表情名稱不在字典、貼圖不在本伺服器快取；本伺服器的不下載（描述由管理員維護）
+- 只處理別的伺服器的：表情名稱不在字典、貼圖不在本伺服器（快取還沒載完時看伺服器自己的清單）；本伺服器的不下載（描述由管理員維護）
 - Lottie 動態貼圖沒有圖檔，跳過；每則最多 2 張
 - 下載失敗或沒有對象時什麼都不加，不擋回覆；沒有對象時完全不連網
-- 插話（最新那則、被回覆的那則）與 /askai 都有接上
+- 下載的圖一律縮到長邊上限、轉 JPEG；打不開的（回 200 的錯誤頁、不收的格式）跳過
+- 插話（`_media_context`：文字、貼圖、伺服器都交進去，貼文的在前）與 /askai（test_askai_flow）都有接上
 
 執行：
     cd src && python -m unittest test.test_external_emoji -v
@@ -12,7 +13,7 @@
 
 import asyncio
 import base64
-import inspect
+import io
 import os
 import sys
 import unittest
@@ -40,8 +41,20 @@ def sticker(sid, name, fmt="png"):
 class TargetTests(unittest.TestCase):
     def targets(self, text, stickers=(), known_stickers=()):
         with mock.patch.object(ed, "entries", return_value=KNOWN), \
-             mock.patch.object(xe.sticker_cache, "is_known", side_effect=lambda sid: sid in known_stickers):
+             mock.patch.object(xe.sticker_cache, "is_known", side_effect=lambda sid, guild=None: sid in known_stickers):
             return xe._targets(text, stickers)
+
+    def test_a_sticker_of_this_server_counts_as_ours_before_the_cache_is_loaded(self):
+        """重啟後快取還沒載完時，本伺服器的貼圖在伺服器自己的清單裡：不當成別的伺服器的、不附圖。"""
+        guild = SimpleNamespace(stickers=[SimpleNamespace(id=10)])
+        with mock.patch.object(ed, "entries", return_value=KNOWN), \
+             mock.patch.object(xe.sticker_cache, "_sticker_cache", {}), \
+             mock.patch.object(xe.sticker_dictionary, "lookup", return_value=None), \
+             mock.patch.object(xe, "download_images", mock.AsyncMock(return_value=["圖"])) as download:
+            got = asyncio.run(xe.external_emoji_context("", [sticker(10, "本服的"), sticker(11, "別人的")], guild=guild,
+                                                        session=object()))
+        self.assertEqual((["（附圖：別的伺服器的貼圖「別人的」）"], ["圖"]), got)
+        self.assertEqual(1, download.await_count)
 
     def test_only_other_servers(self):
         got = self.targets("<:frog_angry:1> <:pending:2> <a:worryWDYM:3>",
@@ -103,29 +116,61 @@ class _Resp:
         return False
 
 
+def _picture(size, fmt="PNG"):
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", size, (200, 30, 30, 128)).save(buf, format=fmt)
+    return buf.getvalue()
+
+
 class DownloadTests(unittest.TestCase):
-    def test_skips_failures_and_respects_limit(self):
-        pages = {"ok1": _Resp(200, b"a"), "bad": _Resp(404, b""), "big": _Resp(200, b"x" * 20), "ok2": _Resp(200, b"b"),
-                 "ok3": _Resp(200, b"c")}
+    def download(self, pages, *, limit):
         session = SimpleNamespace(get=lambda url, **kwargs: pages[url.rsplit("/", 1)[-1]])
-        got = asyncio.run(vision_image.download_images(session, [f"https://cdn.example/{name}" for name in pages],
-                                                       limit=2, max_bytes=10))
-        self.assertEqual(got, [base64.b64encode(b"a").decode(), base64.b64encode(b"b").decode()],
-                         "失敗、太大的跳過，最多 limit 張")
+        return asyncio.run(vision_image.download_images(session, [f"https://cdn.example/{name}" for name in pages],
+                                                        limit=limit, max_bytes=50_000))
+
+    def test_only_pictures_that_open_come_back_as_shrunk_jpegs(self):
+        pages = {"small": _Resp(200, _picture((10, 10))), "page": _Resp(200, b"<html>not found</html>"),
+                 "bitmap": _Resp(200, _picture((10, 10), "BMP")), "bad": _Resp(404, b""),
+                 "big": _Resp(200, b"x" * 60_000), "wide": _Resp(200, _picture((3000, 40)))}
+        got = [base64.b64decode(b64) for b64 in self.download(pages, limit=5)]
+        self.assertEqual(2, len(got), "錯誤頁、不收的格式、404、太大的跳過")
+        self.assertTrue(all(image.startswith(b"\xff\xd8\xff") for image in got), "一律轉成 JPEG")
+        from PIL import Image
+
+        with Image.open(io.BytesIO(got[1])) as wide:
+            self.assertEqual(1280, max(wide.size), "大圖縮到長邊上限")
+
+    def test_stops_at_the_limit(self):
+        pages = {"a": _Resp(200, _picture((10, 10))), "b": _Resp(200, _picture((12, 12)))}
+        self.assertEqual(1, len(self.download(pages, limit=1)))
 
 
-class WiredInTests(unittest.TestCase):
-    def test_ambient_and_askai_use_it(self):
+class AmbientMediaTests(unittest.TestCase):
+    """插話的 `_media_context`：一則訊息的文字與貼圖交給 X 貼文、表情兩個零件，說明與圖都是貼文的在前。
+    最新那則、被回覆那則都走它，照行為測在 test_ambient_pass_flow。"""
+
+    def test_text_stickers_and_guild_reach_both_and_tweets_come_first(self):
         from llm.ambient import ambient_reply
-        media = inspect.getsource(ambient_reply._media_context)
-        self.assertIn("expand_tweets(content)", media)
-        self.assertIn("external_emoji_context(content", media)
-        main = inspect.getsource(ambient_reply._gather_inputs)
-        self.assertIn("await _media_context(replied_msg)", main)
-        self.assertIn("await _media_context(message)", main)
-        with open(os.path.join(SRC_DIR, "commands", "llm_commands.py"), encoding="utf-8") as f:
-            askai = f.read()
-        self.assertIn("await external_emoji_context(question)", askai)
+
+        calls = []
+
+        async def tweets(text):
+            calls.append(("tweets", text))
+            return ["（X 貼文）"], ["TW"]
+
+        async def emojis(text, stickers=(), *, guild=None, session=None):
+            calls.append(("emoji", text, list(stickers), guild))
+            return ["（附圖：表情）"], ["EM"]
+
+        guild, st = SimpleNamespace(id=1), sticker(10, "NanaSussy")
+        msg = SimpleNamespace(content="看 https://x.com/a/status/1", stickers=[st], guild=guild)
+        with mock.patch.object(ambient_reply, "expand_tweets", tweets), \
+             mock.patch.object(ambient_reply, "external_emoji_context", emojis):
+            got = asyncio.run(ambient_reply._media_context(msg))
+        self.assertEqual((["（X 貼文）", "（附圖：表情）"], ["TW", "EM"]), got)
+        self.assertEqual([("tweets", msg.content), ("emoji", msg.content, [st], guild)], calls)
 
 
 if __name__ == "__main__":

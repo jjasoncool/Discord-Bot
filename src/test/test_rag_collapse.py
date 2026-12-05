@@ -5,8 +5,11 @@
     不同人的同一句各自保留；純標點不折；`min_chars` 擋在 SQL；折疊前多撈、折疊後才裁到 limit
   - /askai 視窗：同一人同一句只留最新的一則，關鍵字與向量兩路都吃折好的清單（兩路投同一則）
   - /askai 相關名額：純貼圖／純表情描述／純連結不佔名額、不同人說的同一句只留一則；保底的最近幾則不受影響
+  - /askai 最近幾則：只貼圖、只貼貼圖的也算一則；只有別種附件、空的不算；bot 的自動轉貼留在聊天紀錄（標「(你自己)」與
+    轉的是誰的連結）、不進它自己那一段
   - 有 reranker 時在 bot 的 GPU 閘門裡重排、照它的分數挑相關訊息、低於門檻的不進；閘門等不到、reranker 壞掉或回錯筆數
     就照融合名次
+  - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前；前文每則帶著那則訊息（呼叫端收圖用）
   - 品質閘認得寫進向量庫的格式（`:描述:`、`[貼圖：…]`）
   - 查詢前設 HNSW 的 ef_search 與 iterative_scan（索引建好才有作用，沒索引時無害）；全庫搜尋把 ef_search 開到上限 1000，窗內重排不用
   - 專用的聊天表不帶 doc_type 篩選（沒統計的 JSON 欄位會讓規劃器放著 HNSW 走全表掃描）；只有和別的來源共用一張表時才篩
@@ -396,7 +399,7 @@ class RelevantSelectionTests(unittest.TestCase):
     ]
     VECTOR_RANK = {"2": 1, "3": 2, "1": 3, "4": 4, "5": 5, "6": 6}
 
-    def _run(self, *, max_relevant=3, messages=None, bm25=None, gate=None, **kwargs):
+    def _run(self, *, max_relevant=3, messages=None, bm25=None, gate=None, recent=2, **kwargs):
         interaction = SimpleNamespace(channel=_Channel(messages or self.MESSAGES),
                                       client=SimpleNamespace(user=SimpleNamespace(id=999)))
         self.gate = gate or _Gate()
@@ -404,9 +407,9 @@ class RelevantSelectionTests(unittest.TestCase):
              mock.patch.object(cr, "_build_vector_rank", lambda **kw: dict(self.VECTOR_RANK)), \
              mock.patch.object(cr, "gpu_exclusive", self.gate), \
              mock.patch.object(cr, "_build_discord_context_item",
-                               lambda msg, tz: {"role": "user", "content": msg.content, "message_id": str(msg.id)}):
+                               lambda msg, tz, **_: {"role": "user", "content": msg.content, "message_id": str(msg.id)}):
             return asyncio.run(cr.retrieve_discord_context(
-                interaction, "維護到幾點", max_context_messages=100, min_recent_context=2,
+                interaction, "維護到幾點", max_context_messages=100, min_recent_context=recent,
                 max_relevant_context=max_relevant, max_context_to_send=50, taipei_tz=timezone.utc, logger=LOG, **kwargs,
             ))
 
@@ -483,6 +486,71 @@ class RelevantSelectionTests(unittest.TestCase):
         context, _, meta = self._run(max_relevant=3, reranker=reranker, rerank_candidates=30, rerank_min_score=None)
         self.assertEqual(self._ids(context), ["5", "6", "7", "8"])
         self.assertEqual(meta["reranked_count"], 2)
+
+    def test_picture_and_sticker_only_messages_count_among_the_latest(self):
+        """最近幾則裡只貼圖、只貼貼圖的也成行（模型才知道那時有人貼過）；只有別種附件、什麼都沒有的照舊不算。"""
+        def bare(mid, **fields):
+            return SimpleNamespace(**{**vars(_msg(mid, "")), "attachments": [], "stickers": [], **fields})
+
+        messages = [*self.MESSAGES, bare(21, attachments=[SimpleNamespace(filename="a.PNG")]),
+                    bare(22, stickers=[SimpleNamespace(id=1, name="讚")]),
+                    bare(23, attachments=[SimpleNamespace(filename="a.pdf")]), bare(24)]
+        context, _, meta = self._run(messages=messages, recent=4, max_relevant=0)
+        self.assertEqual(["21", "22"], self._ids(context))
+        self.assertEqual(2, meta["recent_selected_count"])
+
+    def test_the_bots_link_reposts_stay_in_the_chat_and_out_of_its_own_lines(self):
+        """bot 的自動轉貼留在聊天紀錄裡（連結預覽在那行），標「(你自己)」與轉的是誰的連結；它自己講的話照舊另一段。"""
+        def full(mid, content, author, reference=None):
+            return SimpleNamespace(
+                id=mid, content=content, author=author, reference=reference, stickers=[], attachments=[], mentions=[],
+                embeds=[], guild=None, channel=SimpleNamespace(id=5), created_at=datetime(2026, 10, 1, tzinfo=timezone.utc))
+
+        poster = SimpleNamespace(id=1234, bot=False, display_name="甲", name="甲")
+        me = SimpleNamespace(id=999, bot=True, display_name="琇紫", name="琇紫")
+        original = full(1, "https://www.bilibili.com/video/BV1", poster)
+        repost = full(2, "https://www.vxbilibili.com/video/BV1", me, SimpleNamespace(message_id=1, resolved=original))
+        said = full(3, "這部我看過", me)
+        interaction = SimpleNamespace(channel=_Channel([original, repost, said]),
+                                      client=SimpleNamespace(user=SimpleNamespace(id=999)))
+        with mock.patch.object(cr, "_build_bm25_rank", lambda **kw: {}), \
+             mock.patch.object(cr, "_build_vector_rank", lambda **kw: {}):
+            context, bot_context, _ = asyncio.run(cr.retrieve_discord_context(
+                interaction, "這是什麼", max_context_messages=100, min_recent_context=5, max_relevant_context=3,
+                max_context_to_send=50, taipei_tz=timezone.utc, logger=LOG))
+        self.assertEqual(["1", "2"], self._ids(context))
+        self.assertIn("琇紫(你自己): https://www.vxbilibili.com/video/BV1（自動轉貼 甲#1234 的連結）",
+                      context[-1]["content"])
+        self.assertEqual(["3"], self._ids(bot_context), "自動轉貼不算它自己講的話")
+
+    def test_each_line_carries_its_message(self):
+        """前文每則帶著那則訊息：呼叫端照它收這則的圖，不必再讀一次頻道。"""
+        msg = SimpleNamespace(
+            id=21, content="看這張", stickers=[], mentions=[], embeds=[], reference=None, guild=None,
+            attachments=[SimpleNamespace(filename="a.png")], channel=SimpleNamespace(id=5),
+            author=SimpleNamespace(id=7, bot=False, display_name="u7", name="u7"),
+            created_at=datetime(2026, 10, 1, tzinfo=timezone.utc))
+        item = cr._build_discord_context_item(msg, timezone.utc)
+        self.assertIs(msg, item["message"])
+        self.assertTrue(item["content"].endswith("看這張 (圖)"))
+
+    def test_the_bots_own_lines_come_old_to_new(self):
+        """bot 自己的話另一段，跟聊天紀錄一樣舊的在前：新的在前時，模型會把最舊那句當成它剛講的。"""
+        messages = [*self.MESSAGES, _msg(11, "第一句", 999, bot=True), _msg(12, "好喔", 1),
+                    _msg(13, "第二句", 999, bot=True)]
+        _, bot_context, _ = self._run(messages=messages)
+        self.assertEqual(["11", "13"], self._ids(bot_context))
+
+    def test_the_bots_most_relevant_lines_also_come_old_to_new(self):
+        """超過 3 句時挑最相關的 3 句，照樣舊的在前。"""
+        messages = [*self.MESSAGES, *(_msg(10 + n, f"第 {n} 句", 999, bot=True) for n in range(1, 6))]
+
+        def bm25(*, question, messages):
+            ranks = {"14": 1, "12": 2, "15": 3, "11": 4, "13": 5}
+            return {str(m.id): ranks[str(m.id)] for m in messages if str(m.id) in ranks}
+
+        _, bot_context, _ = self._run(messages=messages, bm25=bm25)
+        self.assertEqual(["12", "14", "15"], self._ids(bot_context))
 
 
 class CallbackLinesTests(unittest.TestCase):

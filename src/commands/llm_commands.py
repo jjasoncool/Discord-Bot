@@ -41,16 +41,32 @@ from llm.ambient import ambient_knowledge
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, query_names_member
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
+from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_description
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
-from llm.preprocess.chat_line import bot_anchor, mentions_to_names, name_with_anchor
+from llm.preprocess.chat_line import (
+    asks_about_a_picture, bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, preview_images,
+    repost_poster, said_clue, semantic_message_text, unseen_line, unseen_note,
+)
 from llm.preprocess.vision_image import (
+    ATTACHED,
+    EMBEDDED,
     MAX_FETCH_BYTES,
+    PREVIEW,
     VISION_IMAGE_EXTS,
-    VisionFetch,
-    fetch_for_vision,
+    Picture,
+    PictureBudget,
+    PictureSource,
+    attached_images,
+    collect_pictures,
     is_vision_image,
+    moving_note,
+    partly_attached,
+    picture_frames,
+    picture_list,
+    preview_note,
     remote_image,
+    unseen_pictures,
 )
 from services.claude_documents import (
     DOCUMENT_FEATURE, DocumentRound, DocumentTools, document_note, document_offer, document_settings, format_labels,
@@ -76,12 +92,11 @@ from llm.prompt.prompt_builder import asker_profile_block, persona_system, today
 from llm.storage.raw_message_store import pending_deleted_ids
 from utils import hot_files, owner_alerts
 from utils.chinese_text import model_text
-from utils.discord_content import send_model_text
+from utils.discord_content import DISCORD_IO_ERRORS, send_model_text
 from utils.discord_members import (
     bot_owner_id, is_sponsor, require_access, visible_channel_ids,
 )
 from utils.utils import safe_send_interaction_message
-from utils.safe_fetch import public_only_session
 from utils.background_tasks import supervise
 from commands import askai_documents
 
@@ -409,7 +424,7 @@ class _AskaiInputs:
     trace_id: str
     question: str                 # 使用者打的原句：回覆、記錄用
     resolved_question: str        # <@id> 換成「名字#尾碼」：檢索、工具輪用
-    llm_question: str             # 再加上 X 貼文、別的伺服器表情的說明：給模型的問題
+    llm_question: str             # 表情換成描述，再加上 X 貼文、別的伺服器表情的說明（聊天紀錄的圖一張都沒附時再加一句）：給模型的問題
     system_prompt: str
     chat_context: list[str] | None
     bot_history: list[str] | None
@@ -434,6 +449,7 @@ class _AskaiInputs:
     deleted_messages: list[str] | None = None   # 這個頻道最近群友自己刪掉的訊息與前後文（有人問才講）
     claude: Any = None            # 第 2 段填：送 Claude 時的 `ClaudeCall`（花了多少、新跨過的額度門檻）；本地模型是 None
     knowledge: list[str] | None = None   # 夜間資料庫：問句碰到的詞的可信解釋，加時間軸（開關 knowledge_inject_mode）
+    image_note: str | None = None        # 圖片清單（每張是哪來的、聊天紀錄裡哪幾行的圖沒附）；沒附圖是 None
 
 
 @dataclass
@@ -589,6 +605,9 @@ def _askai_reranker():
 
 def _context_limits(*, has_image: bool) -> dict[str, int]:
     """聊天紀錄要抓多少、送多少。視覺請求時縮短，降低 token 與 timeout 風險。
+
+    `has_image` 只看附圖選項：聊天紀錄裡的圖是讀完聊天紀錄才收的，而且照它縮會把聊天紀錄縮到 5 則，
+    那幾張圖是誰在講什麼反而看不出來。
 
     `max_context_to_send` 在 retriever 內代表「聊天訊息數」，另會保留 1 行 header，
     所以最終 sent_count 可能是 6（1 header + 5 聊天）。
@@ -759,12 +778,131 @@ async def _collect_web(web_task, *, web_mode: str, run_web: bool, intent) -> tup
     return web_context, web_meta
 
 
-def _participant_ids(discord_context: list[dict]) -> list[int]:
-    """聊天紀錄裡的發言者 id，去重、照出現順序。"""
+#: 一題的圖是從哪裡來的（圖片清單、log 照它寫）
+_FROM_OPTION = "option"         # 附圖選項
+_FROM_QUESTION = "question"     # 問題裡 X 貼文、別的伺服器表情的圖
+_FROM_MENTIONED = "mentioned"   # 聊天紀錄裡問題 @ 到的人貼的
+_FROM_ASKER = "asker"           # 聊天紀錄裡發問者自己貼的
+_FROM_RECENT = "recent"         # 聊天紀錄裡其他人貼的（問題在問某張圖才收）
+_CONTEXT_ORDER = {_FROM_MENTIONED: 0, _FROM_ASKER: 1, _FROM_RECENT: 2}
+
+#: 圖片清單的最後一句：附的圖可能不只發問者的，講之前要先對是哪一行的
+ASKAI_PICTURE_RULE = "講圖裡的東西之前，先對一下那張是哪一行、誰貼的：發問的人問的是哪一張就講哪一張，跟他問的無關的圖不要拿來回他。"
+
+
+def _askai_budget() -> PictureBudget:
+    return PictureBudget(pictures=ASKAI_SETTINGS.image_max_pictures, animated=ASKAI_SETTINGS.image_max_animated,
+                         frames=ASKAI_SETTINGS.image_max_count, misses=ASKAI_SETTINGS.image_max_misses)
+
+
+def _image_refusal(image) -> str | None:
+    """附圖選項的檔案模型看不懂（看副檔名）時只對本人講的那一句（呼叫端回完就結束，不進隊伍）；看得懂回 None。"""
+    if is_vision_image(getattr(image, "filename", None) or ""):
+        return None
+    return "⚠️ 目前僅支援 " + " / ".join(e.lstrip(".") for e in VISION_IMAGE_EXTS) + " 圖片。"
+
+
+async def _option_pictures(image, budget: PictureBudget) -> tuple[list[Picture], str | None]:
+    """附圖選項的那張 → (收進這一題的額度（`budget`）的圖, None)；抓不到回 ([], 只對本人講的那一句)。格式在進隊伍前看過了。
+
+    收法跟插話、前文的圖同一套（`collect_pictures`）：附件大小不先擋，先抓 Discord 代理的縮小版，太大的 GIF 縮完常常
+    就放得下；代理不行才抓原檔。動圖拆成關鍵幀（後端直接吃 gif 只讀得到第一幀）。
+    """
+    remote = remote_image(image)
+    source = PictureSource(None, _FROM_OPTION, ATTACHED, remote=[remote] if remote is not None else [])
+    pictures = await collect_pictures(budget, [source])
+    if pictures:
+        return pictures, None
+    if source.too_big:
+        return [], f"⚠️ 圖片大小超過 {MAX_FETCH_BYTES // (1024 * 1024)}MB，請縮圖或換小一點的檔案。"
+    return [], "⚠️ 圖片讀取失敗，請重新上傳。"
+
+
+def _context_messages(discord_context: list[dict]) -> list:
+    """聊天紀錄那幾行的訊息（舊到新；開頭的說明那行沒有）。"""
+    return [item["message"] for item in discord_context if item.get("message") is not None]
+
+
+def _context_picture_sources(messages: list, *, asker_id, mentioned_ids, asking: bool) -> list[PictureSource]:
+    """聊天紀錄裡要收的圖，照收圖的順序：問題 @ 到的人貼的 → 發問者自己貼的 → 其他人的，每一組新的在前；連結預覽上的圖
+    排在貼的圖後面、照同樣的順序（一則最多 `link_preview_max_previews` 個預覽；bot 的只收自動轉貼、算原貼者的；有暴雷的
+    不收；X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一看得到貼文圖的地方）。
+    問的多半是點名的人或自己剛貼的那張：其他人的圖與預覽只在問題是在問某張圖時才收（`asking`），跟插話一樣不收沒人
+    點名的圖；收進來的話回答可能混進那張圖的內容，每題也白白多抓、多算幾張圖（交給 Hermes 時每幀都要預扣）。
+    標成暴雷的圖不收：回答是公開的，群友遮起來的東西不先講給模型聽（附圖選項是發問者自己附的，照收）。"""
+    mentioned = {str(uid) for uid in mentioned_ids or ()}
+
+    def role(message) -> str:
+        poster = str(getattr(repost_poster(message) or message.author, "id", ""))
+        return _FROM_MENTIONED if poster in mentioned else _FROM_ASKER if poster == str(asker_id) else _FROM_RECENT
+
+    def by_role(pair) -> int:
+        return _CONTEXT_ORDER[role(pair[0])]
+
+    newest_first = [m for m in reversed(messages) if asking or role(m) != _FROM_RECENT]
+    attached = [(m, images) for m in newest_first if (images := attached_images(m, spoilers=False))]
+    previews = [(m, images) for m in newest_first
+                if (images := preview_images(m, limit=ASKAI_SETTINGS.link_preview_max_previews, skip_tweets=False))]
+    return [*(PictureSource(m, role(m), ATTACHED, remote=images) for m, images in sorted(attached, key=by_role)),
+            *(PictureSource(m, role(m), PREVIEW, remote=images) for m, images in sorted(previews, key=by_role))]
+
+
+def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None, left_out: int = 0
+                        ) -> tuple[str | None, str]:
+    """（圖片清單, 一張都沒附時接在問題後面的一句）；沒有要講的是 (None, "")。`left_out` 是問題裡 X 貼文、表情的圖
+    被額度擠掉幾張：問題後面的說明照舊寫附上了，清單要講那幾張沒附。
+
+    圖另外送，文字裡看不出哪張對哪一行。聊天紀錄沒有編號，照那一行的行首「[時間] 名字#尾碼」指出是哪一行（`self_id`
+    是 bot 自己，跟那幾行一樣標「(你自己)」）；同一個人同一分鐘講了好幾則時行首分不出來，再講那則寫了什麼。
+    標 (圖) 卻沒附的那幾行也講，模型才不會照著別人的話講它沒看到的圖。"""
+    heads = [line_label(m, APP_TZ, self_id=self_id) for m in messages]
+    shared_heads = {head for head in heads if heads.count(head) > 1}
+
+    def head(message) -> str:
+        return line_label(message, APP_TZ, self_id=self_id)
+
+    def said(message) -> str:
+        return said_clue(semantic_message_text(message)) if head(message) in shared_heads else ""
+
+    def label(message) -> str:
+        return head(message) + (f"（{clue}）" if (clue := said(message)) else "")
+
+    # 行首撞在一起、那幾則又都沒字時，同一個稱呼只列一次
+    unseen = list(dict.fromkeys(unseen_pictures(((label(m), m) for m in messages), pictures)))
+    if not pictures:
+        return None, unseen_note(unseen)
+
+    def origin(position: int, picture: Picture) -> str:
+        moving = moving_note(len(picture.frames))
+        if picture.role == _FROM_OPTION:
+            return f"發問者這次附上的{moving or '圖'}"
+        if picture.role == _FROM_QUESTION:
+            return "問題裡 X 貼文或表情貼圖的圖"
+        if picture.kind == PREVIEW:
+            what = f"聊天紀錄 {head(picture.source)} 那行的連結預覽{preview_note(len(picture.frames))}"
+            clues = [said(picture.source)]
+        else:
+            what = f"聊天紀錄 {head(picture.source)} 那行貼的{moving}"
+            clues = [said(picture.source), partly_attached(pictures, position)]
+        clues = [clue for clue in clues if clue]
+        return what + (f"（{'；'.join(clues)}）" if clues else "")
+
+    lines = picture_list(pictures, origin)
+    if left_out > 0:
+        lines.append(f"問題後面說附上的 X 貼文或表情貼圖的圖，有 {left_out} 張這次沒附，那些你沒看到。")
+    unseen_text = unseen_line(unseen)
+    if unseen_text:
+        lines.append(unseen_text)
+    lines.append(ASKAI_PICTURE_RULE)
+    return "\n".join(lines), ""
+
+
+def _participant_ids(discord_context: list[dict], *, skip=None) -> list[int]:
+    """聊天紀錄裡的發言者 id，去重、照出現順序；`skip` 是 bot 自己（它的自動轉貼也在聊天紀錄裡，它不是參與者）。"""
     ids: list[int] = []
     for item in discord_context:
         author_id_raw = str(item.get("author_id", "")).strip()
-        if author_id_raw.isdigit():
+        if author_id_raw.isdigit() and author_id_raw != str(skip):
             ids.append(int(author_id_raw))
     return list(dict.fromkeys(ids))
 
@@ -976,6 +1114,11 @@ class LLMCommands(commands.Cog):
         if is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)):
             await safe_send_interaction_message(interaction, IN_SPONSOR_THREAD, ephemeral=True)
             return
+        # 附圖選項的格式模型看不懂：只對本人回一句就結束，不進隊伍（檢索、網搜一次都不跑）
+        refusal = _image_refusal(image) if image is not None else None
+        if refusal:
+            await safe_send_interaction_message(interaction, refusal, ephemeral=True)
+            return
 
         self._ensure_askai_worker()
 
@@ -1073,9 +1216,25 @@ class LLMCommands(commands.Cog):
             wait=True,
         )
 
-        inputs = await self._askai_gather(interaction, question, image, trace_id=trace_id, model=model)
-        if inputs is None:
-            return  # 圖不合格，已回覆使用者
+        # 附圖選項先抓：抓不到就把「思考中」那則換成原因、拿掉取消鈕，檢索與模型都不跑
+        budget = _askai_budget()
+        option: list[Picture] = []
+        if image is not None:
+            option, refusal = await _option_pictures(image, budget)
+            if refusal:
+                if cancel_view is not None:
+                    cancel_view.stop()
+                try:
+                    await thinking_msg.edit(content=refusal, view=None)
+                except DISCORD_IO_ERRORS:    # 那則被他關掉了：另送一則
+                    try:
+                        await interaction.followup.send(refusal, ephemeral=True)
+                    except DISCORD_IO_ERRORS as exc:    # 排太久互動過期也送不出去：他看不到原因，只記一筆
+                        logger.warning("askai 附圖抓不到的原因送不出去 trace=%s：%s", trace_id, exc)
+                return
+
+        inputs = await self._askai_gather(interaction, question, image, trace_id=trace_id, model=model, option=option,
+                                          budget=budget)
 
         # 取消檢查：context 檢索完、LLM 呼叫前
         if cancel_event and cancel_event.is_set():
@@ -1151,12 +1310,14 @@ class LLMCommands(commands.Cog):
         image: discord.Attachment | None,
         *,
         trace_id: str,
+        option: list[Picture],
+        budget: PictureBudget,
         model: str | None = None,
-    ) -> "_AskaiInputs | None":
+    ) -> "_AskaiInputs":
         """把要給模型的東西收齊：聊天紀錄、人物卡、名字對照、發問者資料、網搜（keyword 模式）、圖。
 
         順序刻意保留：網搜先在背景起跑，和聊天／人物卡檢索並行；人物卡檢索要等聊天紀錄
-        回來（參與者名單從那裡來）。圖不合格回 None（已回覆使用者）。
+        回來（參與者名單從那裡來）。`option` 是排隊後先抓好的附圖選項、已經佔了 `budget`（這一題的圖的額度）。
 
         `model` 是高階題的 Claude 模型：人物卡、名字對照跟本地一樣帶，最近被刪的訊息不帶（群友自己刪掉的話不送出去）。
         """
@@ -1188,7 +1349,8 @@ class LLMCommands(commands.Cog):
             rerank_gpu_wait_seconds=ASKAI_SETTINGS.rerank_gpu_wait_seconds,
             rerank_lease_seconds=ASKAI_SETTINGS.rerank_lease_seconds,
         )
-        participant_user_ids = _participant_ids(discord_context)
+        bot_id = getattr(getattr(interaction.client, "user", None), "id", None)
+        participant_user_ids = _participant_ids(discord_context, skip=bot_id)
 
         # retrieve_rag_context 內部呼叫 LlamaIndex 同步 API（embedding + pgvector），
         # 在 executor 中執行以避免阻塞 event loop（影響語音 heartbeat 等）。
@@ -1232,7 +1394,7 @@ class LLMCommands(commands.Cog):
             guild.id if guild else 0,
             [
                 asker_uid_str,
-                *(item.get("author_id") for item in discord_context or []),
+                *(item.get("author_id") for item in discord_context or [] if item.get("author_id") != str(bot_id)),
                 *(mentioned_user_ids or []),
                 *(item.get("person_id") for item in rag_context or []),
             ],
@@ -1246,19 +1408,29 @@ class LLMCommands(commands.Cog):
         )
         asker_profile = _asker_profile_text(interaction, asker_display_name, asker_persona_text)
 
-        image_payload = None
-        if image:
-            image_payload = await self._prepare_image_payload(interaction, image)
-            if image_payload is None:
-                return None
+        # 圖照順序收進同一份額度（張數、動圖、總幀數）：附圖選項（已經收好）→ 問題裡 X 貼文與表情的 → 聊天紀錄裡的（見
+        # `_context_picture_sources`）
+        pictures: list[Picture] = list(option)
 
         # X 貼文連結、別的伺服器的表情：補上說明與圖給模型看（只加在給模型的問題，檢索與網搜照舊用原問題）
         tweet_notes, tweet_images = await expand_tweets(question)
         emoji_notes, emoji_images = await external_emoji_context(question)
-        extra_notes = tweet_notes + emoji_notes
-        llm_question = resolved_question + ("\n\n" + "\n".join(extra_notes) if extra_notes else "")
-        if tweet_images or emoji_images:
-            image_payload = (image_payload or []) + tweet_images + emoji_images
+        context_messages = _context_messages(discord_context)
+        in_question = PictureSource(None, _FROM_QUESTION, EMBEDDED, ready=tweet_images + emoji_images)
+        pictures += await collect_pictures(budget, [
+            in_question,
+            *_context_picture_sources(context_messages, asker_id=interaction.user.id, mentioned_ids=mentioned_user_ids,
+                                      asking=asks_about_a_picture(question)),
+        ])
+        # 說明行照舊寫「附上」，被額度擠掉的那幾張要在清單裡講
+        left_out = len(in_question.ready) - sum(1 for picture in pictures if picture.role == _FROM_QUESTION)
+        image_note, unseen = _askai_picture_note(pictures, context_messages, self_id=bot_id, left_out=left_out)
+        extra_notes = tweet_notes + emoji_notes + ([unseen] if unseen else [])
+        # 本伺服器的表情換成描述，模型才看得懂（只換給模型的這份：檢索、網搜照原問題。換法會把換行壓成空白，
+        # 斜線指令的問題本來就只有一行）
+        llm_question = (replace_custom_emoji_with_description(resolved_question)
+                        + ("\n\n" + "\n".join(extra_notes) if extra_notes else ""))
+        image_payload = picture_frames(pictures) or None
 
         # 這個頻道最近被刪的訊息：問到才帶（看問題裡的字眼），講不講由模型看前後文判斷；送 Claude 的不帶
         deleted_messages = None if online else await deleted_and_edited.deleted_context(
@@ -1266,13 +1438,16 @@ class LLMCommands(commands.Cog):
         knowledge = await _askai_knowledge(resolved_question, guild, member_names)
 
         image_meta = None
-        if image and image_payload:
+        if pictures:
+            # 每張的出處（哪來的、誰幾點貼的、幾幀）：查「它到底看了哪張」時不必回頭拼
             image_meta = {
-                "attached": True,
-                "count": len(image_payload),
-                "filename": image.filename or "",
-                "size_bytes": image.size or 0,
+                "attached": image is not None,
+                "count": len(picture_frames(pictures)),
+                "filename": (image.filename or "") if image else "",
+                "size_bytes": (image.size or 0) if image else 0,
+                "pictures": picture_log(pictures, APP_TZ),
             }
+            logger.info("askai 附圖 trace=%s：%s", trace_id, image_meta["pictures"])
 
         return _AskaiInputs(
             trace_id=trace_id, question=question, resolved_question=resolved_question, llm_question=llm_question,
@@ -1283,7 +1458,7 @@ class LLMCommands(commands.Cog):
             image_payload=image_payload, image_meta=image_meta,
             discord_context=discord_context, discord_meta=discord_meta, rag_context=rag_context, rag_meta=rag_meta,
             interaction=interaction, model=model, mention_anchors=mention_anchors,
-            deleted_messages=deleted_messages, knowledge=knowledge,
+            deleted_messages=deleted_messages, knowledge=knowledge, image_note=image_note,
         )
 
     # ── 第 2 段：生成 ───────────────────────────────────────────────────────
@@ -1339,6 +1514,7 @@ class LLMCommands(commands.Cog):
             deleted_messages=inputs.deleted_messages,
             knowledge_context=inputs.knowledge,
             images=inputs.image_payload,
+            image_note=inputs.image_note,
             model=target_model,
             think=target_think,
             asker_profile=inputs.asker_profile,
@@ -1582,38 +1758,6 @@ class LLMCommands(commands.Cog):
         logger.info("askai Hermes 對話 trace=%s job=%s 狀態=%s 花費=%.4f 沒送成=%s 擋下=%s 工具=%s%s", trace_id, job.job_id,
                     job.status, job.spent_usd, job.failure, job.refusal, calls, f" 錯誤={job.error}" if job.error else "")
         return hermes_reply_result(job.status, job.output, job.failure, job.refusal, bundle)
-
-    async def _prepare_image_payload(
-        self,
-        interaction: discord.Interaction,
-        image: discord.Attachment,
-    ) -> list[str] | None:
-        """附件的圖 → 給模型的 base64 清單；不能用時回一句只有本人看得到的話、回 None。
-
-        抓法跟插話同一套（`fetch_for_vision`）：附件大小不先擋，先抓 Discord 代理的縮小版，太大的 GIF 縮完常常就放得下；
-        代理不行才抓原檔。動圖拆成關鍵幀（後端直接吃 gif 只讀得到第一幀）。
-        """
-        filename = (image.filename or "").lower()
-        if not is_vision_image(filename):
-            await interaction.followup.send(
-                "⚠️ 目前僅支援 " + " / ".join(e.lstrip(".") for e in VISION_IMAGE_EXTS) + " 圖片。",
-                ephemeral=True,
-            )
-            return None
-
-        fetched = VisionFetch([])
-        source = remote_image(image)
-        if source is not None:
-            async with public_only_session() as session:
-                fetched = await fetch_for_vision(session, source)
-        if not fetched.frames:
-            if fetched.too_big:
-                text = f"⚠️ 圖片大小超過 {MAX_FETCH_BYTES // (1024 * 1024)}MB，請縮圖或換小一點的檔案。"
-            else:
-                text = "⚠️ 圖片讀取失敗，請重新上傳。"
-            await interaction.followup.send(text, ephemeral=True)
-            return None
-        return fetched.frames
 
 
 async def setup(bot):
