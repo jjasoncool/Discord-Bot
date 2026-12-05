@@ -25,7 +25,8 @@
     類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
   - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上
     （引文裡 `@` 後面多一個空白的照樣對得上、照抄也照樣抓得到：交給 Hermes 的題目是那個寫法）；
-    網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文；網址有群友名字的照讀網頁工具的設定記下或不抓）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
+    網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文；網址有群友名字的照讀網頁工具的設定記下或不抓，
+    網址只進 DEBUG、INFO 那行不帶網址）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
     連結（換個寫法的同一頁也算）照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
     名字、照抄群友訊息、別名撞到別的詞
   - 升級規則：公開名詞要兩個不同網站（照網域數，子網域、手機版算同一個）的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
@@ -50,6 +51,7 @@
 """
 import asyncio
 import json
+import logging
 import os
 import sys
 import unittest
@@ -65,6 +67,7 @@ if SRC_DIR not in sys.path:
 from llm.ambient import ambient_knowledge as ak  # noqa: E402
 from llm.storage.knowledge_store import Event, KnowledgeStoreError, Published  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
+from test import assert_only_in_debug  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 15, 0, tzinfo=APP_TZ)
 TODAY = NOW.date()
@@ -942,6 +945,33 @@ class VerifyTests(unittest.TestCase):
         fetched, cache = asyncio.run(run("block"))
         self.assertEqual(["https://y.example/ok"], fetched, "擋的模式下網址有群友名字的不抓")
         self.assertIn("群友的名字", cache["https://x.example/q?name=%E7%B3%AF%E7%B3%AF"].note)
+
+    def test_evidence_urls_with_member_names_stay_out_of_info_logs(self):
+        from sys_settings.search_settings import SearchSettings
+
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        async def fake_fetch(session, url):
+            return ak.Page("x" * 50, "", url)
+
+        url = "https://x.example/q?name=%E7%B3%AF%E7%B3%AF"
+
+        async def run():
+            with mock.patch.object(ak, "fetch_page", fake_fetch), \
+                    mock.patch("sys_settings.search_settings.SEARCH_SETTINGS", SearchSettings(webpage_name_check="block")), \
+                    self.assertLogs(ak.logger, "DEBUG") as logs:
+                await ak._fetch_pages(ak.NightDeps(session_factory=Session), [url], {}, member_parts=["糯糯"])
+            return logs.records
+
+        records = asyncio.run(run())
+        self.assertEqual(1, len([r for r in records if r.levelno >= logging.INFO]), "INFO 留一行：找到什麼、抓不抓")
+        # 網址裡有群友的名字：主機名也不進 INFO
+        assert_only_in_debug(self, records, [url, "x.example"], summary="不抓")
 
     def test_time_mismatch_edges(self):
         old, recent = TODAY.replace(year=TODAY.year - 3), TODAY.replace(month=1)

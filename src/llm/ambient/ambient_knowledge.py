@@ -98,7 +98,7 @@
 - 一批沒答好（Hermes 自己收尾的錯誤也算）交回來的照樣核對；沒交回來的詞、收尾時還沒查完的（unchecked）不標查過、
   本地草稿不退役，下一晚再送；額度滿、Hermes 沒回應整輪停。
 - 早晚與本地補寫同一時間只跑一輪；叫 Hermes 時不拿顯示卡的閘門（Hermes 會回頭打 bot 的端點）。log 只記數量與編號，
-  不記引文與題目。
+  不記引文與題目；網頁佐證的網址只記在 DEBUG（模型寫的網址可能帶群友的名字）。
 - 新聞搜尋與本地補寫的搜尋一次一個、中間隔開：連打會讓搜尋引擎把這台擋掉，白天插話與 /askai 也跟著查不到。
 
 例外與決策：
@@ -1726,9 +1726,12 @@ async def _fetch_pages(deps: NightDeps, urls: list[str], cache: dict[str, Page],
         if not reason:
             fetch_now.append(url)
             continue
-        logger.info("夜間資料庫：網頁佐證的網址有%s webpage_name_check=%s url=%r", reason,
-                    SEARCH_SETTINGS.webpage_name_check, url[:200])
-        if SEARCH_SETTINGS.webpage_name_check == "block":
+        blocked = SEARCH_SETTINGS.webpage_name_check == "block"
+        # 網址本身含群友的名字，只記在 DEBUG；INFO 那行只講找到什麼、抓不抓
+        logger.info("夜間資料庫：網頁佐證的網址有%s webpage_name_check=%s，%s", reason,
+                    SEARCH_SETTINGS.webpage_name_check, "不抓" if blocked else "照抓")
+        logger.debug("夜間資料庫：網址有%s的網頁佐證 url=%r", reason, url[:200])
+        if blocked:
             cache[url] = Page("", f"網址裡有群友的名字或帳號（{reason}），不抓", url)
         else:
             fetch_now.append(url)
