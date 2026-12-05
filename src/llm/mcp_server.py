@@ -28,6 +28,11 @@
   `url_names_member`（網址裡的長數字是文章編號與日期，不當識別碼）、記下或擋照 `SearchSettings.webpage_name_check`。
 - 讀網頁只走 `safe_fetch.fetch`＋`public_only_session`：只收 http、https 的公開網址，每一跳轉址都重新檢查、主機解析到內部
   網路就不連、邊讀邊算大小；只讀網頁與純文字。網址是模型寫的（可能來自搜到的網頁內容），所以和群友貼的網址一樣看待。
+- log 的 INFO、WARNING 不記查詢字、原句、網址，只記筆數、耗時、引擎狀態、原因；查詢字與網址另記一行 DEBUG。乾爹串、
+  /askai 高階經 Hermes 查的字也從這裡過，這裡不把它們記進正式的 log（INFO 以上）。要查問題時在
+  `settings/logging.json` 的 `loggers` 把 `llm.mcp_server`、`llm.retrievers.web`（慢查詢那行是 `services.search.index`）
+  臨時設成 `{"level": "DEBUG"}`、重啟 search-mcp（查 bot 自己的網搜是重啟 discord-bot），查完一定改回來：bot 與
+  search-mcp 掛同一個 `src`、共用這份設定，沒改回的話 bot 下次重啟後，它自己的網搜查詢字也會寫進 `discord_bot.log`。
 
 例外與決策：
 - Claude 網搜備援（`relay_web_fallback`）：SearXNG 壞掉（重查一次也一樣）時，這裡用 Claude 客戶端（anthropic 套件，
@@ -118,8 +123,9 @@ def search(
         hits = index.search(query, sources=sources, since=since, until=until, limit=limit, question=question)
     except _READABLE_ERRORS as exc:
         raise ToolError(str(exc)) from exc
-    logger.info("search query=%r question=%r sources=%s since=%s until=%s → %d 筆（%.1f 秒）",
-                query, question, sources, since, until, len(hits), time.monotonic() - started)
+    logger.info("search sources=%s since=%s until=%s 原句=%s → %d 筆（%.1f 秒）",
+                sources, since, until, "有" if question else "沒有", len(hits), time.monotonic() - started)
+    logger.debug("search query=%r question=%r", query, question)
     return {"results": [
         {
             "id": h.doc_id,
@@ -299,7 +305,8 @@ async def read_webpage(url: str) -> dict[str, Any]:
     settings = SEARCH_SETTINGS
     reason = await asyncio.to_thread(_url_name_screen, url)
     if reason:
-        logger.info("read_webpage 的網址有%s webpage_name_check=%s url=%r", reason, settings.webpage_name_check, url[:200])
+        logger.info("read_webpage 的網址有%s webpage_name_check=%s", reason, settings.webpage_name_check)
+        logger.debug("read_webpage 名字檢查 url=%r", url[:200])
         if settings.webpage_name_check == "block":
             raise ToolError(f"網址裡有群友的名字或帳號（{reason}），這類不讀")
     # 抓與抽內文跟夜間核對網頁佐證同一份（`read_page`）：Hermes 讀得到的引文，程式核對時才拿得到同一份內文
@@ -309,11 +316,13 @@ async def read_webpage(url: str) -> dict[str, Any]:
     if page.kind == "not_page":
         raise ToolError(f"這不是網頁（{page.reason}），不讀")
     if page.kind:
-        logger.info("read_webpage 讀不到 url=%s kind=%s：%s", url[:200], page.kind, page.reason)
+        logger.info("read_webpage 讀不到 kind=%s：%s", page.kind, page.reason)
+        logger.debug("read_webpage 讀不到 url=%s", url[:200])
         raise ToolError(f"{_UNREADABLE.get(page.kind, '讀不到')}（{page.reason}）")
     text, limit = page.text, settings.webpage_max_chars
-    logger.info("read_webpage url=%s → %s 字%s（%.1f 秒）名字檢查=%s", url[:200], len(text),
+    logger.info("read_webpage → %s 字%s（%.1f 秒）名字檢查=%s", len(text),
                 "，截斷" if len(text) > limit else "", time.monotonic() - started, reason or "-")
+    logger.debug("read_webpage url=%s", url[:200])
     return {"url": page.url, "title": page.title, "text": text[:limit], "truncated": len(text) > limit}
 
 

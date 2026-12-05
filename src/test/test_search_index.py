@@ -13,7 +13,8 @@
   - **絕不寫 scraper 的資料庫**（articles.db 是使用者資料，只能唯讀開）
   - 讀全文時帶上 PTT 推文、巴哈留言，並分頁；照預設的每頁字數，約五千字的官方公告一頁就回完（模型幾乎不翻第二頁）；
     記得內文到第幾頁為止：在那之前每頁都有內文，之後的頁只有推文、留言（翻頁提示照它講後面是哪一種）
-  - 一次搜尋超過門檻秒數，就把每一步（同步、向量、關鍵字、重排）花的時間寫進 log；快的不寫
+  - 一次搜尋超過門檻秒數，就把每一步（同步、向量、關鍵字、重排）花的時間寫進 log；快的不寫。查詢字只記在另一行 DEBUG
+    （乾爹串經 Hermes 查的字也從這裡過，不能進正式的 log）
   - 索引檔是好幾個行程共用的：索引裡有這個行程不認得的來源就略過；搜尋不排在同一行程正在跑的同步後面，
     別的行程握著寫入鎖時照樣用現有的資料搜尋
 
@@ -42,6 +43,7 @@ if SRC_DIR not in sys.path:
 from services.search import SOURCES, DocumentNotFound, SearchIndex  # noqa: E402
 from services.search import text as search_text  # noqa: E402
 from services.search.index import term_variants  # noqa: E402
+from test import assert_only_in_debug  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE article_details (id INTEGER PRIMARY KEY, article_id INTEGER, article_title TEXT,
@@ -817,6 +819,15 @@ class SlowSearchLogTests(SearchIndexTestBase):
             self.assertIn(step, line)
         # 看得出慢在向量那一步（比數值不比字串：機器忙時 0.2 秒可能被記成 0.3）
         self.assertGreaterEqual(float(re.search(r"向量 ([\d.]+)", line).group(1)), 0.2)
+
+    def test_the_query_is_only_in_the_debug_line(self):
+        # 門檻 0：每次都算慢，不靠真實時間
+        index = self.make_index(slow_search_seconds=0)
+
+        with self.assertLogs("services.search.index", level="DEBUG") as logs:
+            index.search("深塔海墟")
+
+        assert_only_in_debug(self, logs.records, ["深塔海墟"], summary="搜尋花了")
 
     def test_fast_search_is_not_logged(self):
         index = self.make_index(slow_search_seconds=60)

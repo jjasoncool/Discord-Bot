@@ -20,6 +20,8 @@
   - 向量、reranker 壞掉或等不到 GPU，都退回關鍵字的名次：搜尋本身不能因此失敗
   - 讀全文的分頁：內文後面接推文、留言，整段每 `fetch_page_chars` 字切一頁（內文的最後一頁可能也有推文）；
     `body_pages` 之後的頁只有推文或留言。呼叫端照它跟模型講後面還沒讀的是內文還是玩家反應
+  - 慢查詢的 WARNING 只記各步耗時與原因，查詢字另記一行 DEBUG：Hermes 替乾爹串查的字也從這裡過，不記進正式的 log
+    （INFO 以上）。logger 是 `services.search.index`，怎麼臨時開 DEBUG 見 `llm.mcp_server` 的模組說明
 
 例外與決策：
   - 搜尋的步驟（常見的「召回＋重排」）：
@@ -448,8 +450,8 @@ class SearchIndex:
             total = time.monotonic() - started
             if total >= self.slow_search_seconds:
                 steps = "、".join(f"{name} {seconds:.1f}" for name, seconds in timings.items())
-                logger.warning("搜尋花了 %.1f 秒（%s）%s query=%r", total, steps,
-                               "".join(f"；{n}" for n in notes), query)
+                logger.warning("搜尋花了 %.1f 秒（%s）%s", total, steps, "".join(f"；{n}" for n in notes))
+                logger.debug("慢的那次搜尋 query=%r", query)
 
     def _search(self, query: str, *, sources, since, until, limit, question, timings: dict[str, float],
                 notes: list[str]) -> list[SearchHit]:
