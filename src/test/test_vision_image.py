@@ -15,6 +15,12 @@
 一張算一張；要的話標成暴雷的附件不給；沒有要抓的不開連線、
 開了一定關；抓圖函式在叫的時候才找（測試換得到）。圖片清單照送出去的幀編號；那則貼的比附上的多要講；哪幾則有圖卻沒附
 只認附件。
+收圖表（`gather_pictures`）：表上的出處與組照順序收、None 跳過；組照種類把訊息包成出處（貼的圖照收不收暴雷、預覽照個數與
+跳不跳過 X，預覽那組沒給這兩個在建表時就出錯）、包好的出處保留自己的 role 與線索；同一則同一種圖只收一次（分兩次收也算），
+空的出處不記、不進 sources，也不擋後面收暴雷的那組；收滿就停：組裡之後的不再包、後面的函式不叫、往回讀的不再要下一則而且
+當場關掉；組的函式看得到前面收了什麼（清單、async 函式、async generator 都收）；抓不到幾張的上限跨組照算、但不擋後面的
+函式；一次最多開一個連線、出錯也關。剛貼的（`own_run`）碰到別人或比時限早就停、bot 替他轉的連結不切斷（沒附上原訊息的照
+bot 算）；這幾個人貼的（`posts_by`）照原貼者認；id 整數字串都比得上。
 
 執行：
     cd src && python -m unittest test.test_vision_image -v
@@ -26,6 +32,7 @@ import os
 import sys
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest import mock
@@ -746,11 +753,14 @@ class PictureBudgetTests(unittest.TestCase):
         self.assertTrue(budget.full)
 
 
-class CollectPicturesTests(unittest.TestCase):
+class _FakeFetching(unittest.TestCase):
+    """抓圖與連線都換成假的：`frames` 是網址 → 抓到的幀（沒列的抓不到）、`too_big` 是抓不到的原因是太大的網址；
+    `fetched` 記抓過哪些網址、幾幀，`sessions` 記開過的連線。"""
+
     def setUp(self):
         self.fetched = []
         self.sessions = []
-        self.frames = {}          # 網址 → 抓到的幀；沒列的抓不到
+        self.frames = {}
         self.too_big = set()
 
         class Session:
@@ -763,17 +773,20 @@ class CollectPicturesTests(unittest.TestCase):
             self.sessions.append(Session())
             return self.sessions[-1]
 
-        patcher = mock.patch.object(vision_image, "public_only_session", open_session)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, fake in (("public_only_session", open_session), ("fetch_for_vision", self._fetch)):
+            patcher = mock.patch.object(vision_image, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     async def _fetch(self, session, image, *, max_frames=4, **kwargs):
         self.fetched.append((image.url, max_frames))
         return vision_image.VisionFetch(list(self.frames.get(image.url, []))[:max_frames],
                                         too_big=image.url in self.too_big)
 
-    def collect(self, budget, sources, **kwargs):
-        return asyncio.run(vision_image.collect_pictures(budget, sources, **kwargs))
+
+class CollectPicturesTests(_FakeFetching):
+    def collect(self, budget, sources):
+        return asyncio.run(vision_image.collect_pictures(budget, sources))
 
     def test_sources_are_taken_in_order_and_misses_are_counted_on_their_source(self):
         first = vision_image.PictureSource("甲", "own", vision_image.ATTACHED,
@@ -782,7 +795,7 @@ class CollectPicturesTests(unittest.TestCase):
                                             clue="線索")
         self.frames = {"a": ["A"]}
         self.too_big = {"big"}
-        got = self.collect(vision_image.PictureBudget(3, 1, 9), [first, second], fetch=self._fetch)
+        got = self.collect(vision_image.PictureBudget(3, 1, 9), [first, second])
         self.assertEqual([(["A"], "甲", "own", "attached", "")], [(p.frames, p.source, p.role, p.kind, p.clue) for p in got])
         self.assertEqual((1, False), (first.missed, first.too_big))
         self.assertEqual((1, True), (second.missed, second.too_big), "太大的另外標，/askai 照它回發問的人")
@@ -794,7 +807,7 @@ class CollectPicturesTests(unittest.TestCase):
         sources = [vision_image.PictureSource("甲", "own", vision_image.ATTACHED, remote=[RemoteImage(None, "a")]),
                    vision_image.PictureSource("甲", "own", vision_image.EMBEDDED, ready=["X", "Y", "Z"]),
                    vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "b")])]
-        got = self.collect(vision_image.PictureBudget(3, 1, 9), sources, fetch=self._fetch)
+        got = self.collect(vision_image.PictureBudget(3, 1, 9), sources)
         self.assertEqual([["A1", "A2", "A3", "A4"], ["X"], ["Y"]], [p.frames for p in got])
         self.assertEqual(["A1", "A2", "A3", "A4", "X", "Y"], vision_image.picture_frames(got))
         self.assertEqual([("a", 4)], self.fetched, "滿了之後的不抓")
@@ -808,7 +821,7 @@ class CollectPicturesTests(unittest.TestCase):
                                                    RemoteImage(None, "gone2")])
         later = vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "late")])
         ready = vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"])
-        got = self.collect(vision_image.PictureBudget(3, 1, 9, misses=2), [first, later, ready], fetch=self._fetch)
+        got = self.collect(vision_image.PictureBudget(3, 1, 9, misses=2), [first, later, ready])
         self.assertEqual(["gone1", "ok", "gone2"], [url for url, _frames in self.fetched])
         self.assertEqual([["OK"], ["X"]], [p.frames for p in got])
         self.assertEqual((2, 0), (first.missed, later.missed))
@@ -819,19 +832,262 @@ class CollectPicturesTests(unittest.TestCase):
 
     def test_no_connection_is_opened_when_there_is_nothing_to_fetch(self):
         got = self.collect(vision_image.PictureBudget(3, 1, 9),
-                           [vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"])],
-                           fetch=self._fetch)
+                           [vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"])])
         self.assertEqual(1, len(got))
         self.assertEqual([], self.sessions)
 
     def test_the_fetch_is_looked_up_when_collecting(self):
-        """不給 `fetch=` 時叫的是這個模組當下的 `fetch_for_vision`：測試換掉它就換得到，不會漏抓真的網路。"""
-        self.frames = {"a": ["A"]}
-        with mock.patch.object(vision_image, "fetch_for_vision", self._fetch):
+        """叫的是這個模組當下的 `fetch_for_vision`：收圖之前才換掉的也換得到，測試不會漏抓真的網路。"""
+        async def other(session, image, *, max_frames=4, **kwargs):
+            return vision_image.VisionFetch(["B"])
+
+        with mock.patch.object(vision_image, "fetch_for_vision", other):
             got = self.collect(vision_image.PictureBudget(3, 1, 9),
                                [vision_image.PictureSource("甲", "own", vision_image.ATTACHED,
                                                            remote=[RemoteImage(None, "a")])])
-        self.assertEqual([["A"]], [p.frames for p in got])
+        self.assertEqual([["B"]], [p.frames for p in got])
+
+
+_T0 = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+
+
+def _post(mid, *names, by=1, minute=0, content="", embeds=(), bot=False):
+    """`by` 在 `_T0` 之後第 `minute` 分鐘貼的訊息，附件同 `_pic_msg`（網址 `att://則/第幾張`）。"""
+    msg = _pic_msg(mid, *names)
+    msg.author = SimpleNamespace(id=by, bot=bot)
+    msg.created_at = _T0 + timedelta(minutes=minute)
+    msg.content = content
+    msg.embeds = list(embeds)
+    msg.reference = None
+    return msg
+
+
+def _embed(thumb, url=None):
+    """連結預覽：縮圖網址是 `thumb`；`url` 給 X 的網址就是 X 的預覽。"""
+    return SimpleNamespace(url=url, title=None, description=None, image=None,
+                           thumbnail=SimpleNamespace(url=thumb, proxy_url=None))
+
+
+class PictureTableTests(_FakeFetching):
+    """收圖表（`gather_pictures`）與挑哪幾則（`own_run`、`posts_by`）。"""
+
+    def gather(self, table, budget=None):
+        got = vision_image.Gathered(budget or vision_image.PictureBudget(9, 0, 20))
+        asyncio.run(vision_image.gather_pictures(got, table))
+        return got
+
+    def _all_found(self, *mids):
+        self.frames = {f"att://{mid}/0": [f"P{mid}"] for mid in mids}
+
+    def test_sources_and_groups_are_taken_in_table_order(self):
+        self._all_found(1, 2)
+        self.frames["opt"] = ["O"]
+        table = [vision_image.PictureSource(None, "option", vision_image.ATTACHED, remote=[RemoteImage(None, "opt")]),
+                 None,
+                 vision_image.PictureGroup("group", [_post(1, "a.png"), _post(2, "b.png")]),
+                 vision_image.PictureSource(_post(3), "embedded", vision_image.EMBEDDED, ready=["E"])]
+        got = self.gather(table)
+        self.assertEqual([("option", "O"), ("group", "P1"), ("group", "P2"), ("embedded", "E")],
+                         [(p.role, p.frames[0]) for p in got.pictures])
+        self.assertEqual(["option", "group", "group", "embedded"], [s.role for s in got.sources])
+
+    def test_an_attached_group_takes_spoilers_only_if_asked_and_empty_sources_are_not_kept(self):
+        self.frames = {"att://1/0": ["S1"], "att://2/0": ["B"], "att://2/1": ["C"]}
+        spoiler_only, mixed, no_picture = _post(1, "SPOILER_a.png"), _post(2, "b.png", "SPOILER_c.png"), _post(3, "a.txt")
+        got = self.gather([vision_image.PictureGroup("public", [spoiler_only, mixed, no_picture], spoilers=False),
+                           vision_image.PictureSource(_post(4), "direct", vision_image.ATTACHED)])
+        self.assertEqual(["B"], vision_image.picture_frames(got.pictures), "回答公開的那組不收標成暴雷的")
+        self.assertEqual([2], [s.message.id for s in got.sources], "沒圖的、圖都被濾掉的、表上空的出處都不進 sources")
+        got = self.gather([vision_image.PictureGroup("any", [spoiler_only, mixed])])
+        self.assertEqual(["S1", "B", "C"], vision_image.picture_frames(got.pictures))
+
+    def test_a_preview_group_follows_its_limit_and_tweet_choice(self):
+        self.frames = {"t1": ["T1"], "t2": ["T2"], "t3": ["T3"]}
+        linked = _post(1, content="看這個",
+                       embeds=[_embed("t1", url="https://x.com/a/status/1"), _embed("t2"), _embed("t3")])
+
+        def previews(**options):
+            got = self.gather([vision_image.PictureGroup("preview", [linked], kind=vision_image.PREVIEW, **options)])
+            self.assertEqual({vision_image.PREVIEW}, {p.kind for p in got.pictures})
+            return vision_image.picture_frames(got.pictures)
+
+        self.assertEqual(["T1", "T2"], previews(previews=2, skip_tweets=False))
+        self.assertEqual(["T2", "T3"], previews(previews=2, skip_tweets=True))
+        self.assertEqual(["T2"], previews(previews=1, skip_tweets=True))
+        spoiled = _post(2, content="||雷||", embeds=[_embed("t2")])
+        got = self.gather([vision_image.PictureGroup("preview", [spoiled], kind=vision_image.PREVIEW, previews=2,
+                                                     skip_tweets=False)])
+        self.assertEqual(([], []), (got.pictures, got.sources), "有暴雷的那則不給預覽")
+        for options in ({"skip_tweets": False}, {"previews": 2}):
+            with self.subTest(options), self.assertRaises(ValueError):
+                vision_image.PictureGroup("preview", [], kind=vision_image.PREVIEW, **options)
+        with self.assertRaises(ValueError):
+            vision_image.PictureGroup("embedded", [], kind=vision_image.EMBEDDED)
+
+    def test_the_same_message_and_kind_is_taken_once(self):
+        self.frames = {"att://1/0": ["A1"], "t1": ["T1"], "att://2/0": ["S2"], "x": ["X"]}
+        both = _post(1, "a.png", content="https://example.com", embeds=[_embed("t1")])
+        spoiler_only = _post(2, "SPOILER_b.png")
+        got = self.gather([vision_image.PictureGroup("first", [both]),
+                           vision_image.PictureGroup("again", [both]),
+                           vision_image.PictureGroup("preview", [both], kind=vision_image.PREVIEW, previews=1,
+                                                     skip_tweets=True),
+                           vision_image.PictureGroup("public", [spoiler_only], spoilers=False),
+                           vision_image.PictureGroup("any", [spoiler_only])])
+        taken = [("first", "attached", 1), ("preview", "preview", 1), ("any", "attached", 2)]
+        self.assertEqual(taken, [(p.role, p.kind, p.source.id) for p in got.pictures],
+                         "貼圖與預覽各收一次；被不收暴雷的那組濾成空的，後面收暴雷的那組照樣收得到")
+        self.assertEqual(["first", "preview", "any"], [s.role for s in got.sources])
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.attached_source(both, "later"),
+                                                       vision_image.PictureGroup("later", [spoiler_only])]))
+        self.assertEqual(taken, [(p.role, p.kind, p.source.id) for p in got.pictures], "同一份分兩次收照樣跳過")
+        self.assertEqual(3, len(got.sources))
+        got = self.gather([vision_image.PictureSource("甲", "a", vision_image.ATTACHED, remote=[RemoteImage(None, "x")]),
+                           vision_image.PictureSource("甲", "b", vision_image.ATTACHED, remote=[RemoteImage(None, "x")])])
+        self.assertEqual(["a", "b"], [p.role for p in got.pictures], "沒有 id 的不記")
+
+    def test_a_full_budget_stops_the_table(self):
+        self._all_found(1, 2, 3, 5)
+        calls = []
+
+        def later(got):
+            calls.append(got)
+            return [_post(5, "e.png")]
+
+        # 直接放的出處夾在兩組中間：放在表尾的話，前面那組一看收滿就結束整張表，碰不到它
+        got = self.gather([vision_image.PictureGroup("first", [_post(1, "a.png"), _post(2, "b.png")]),
+                           vision_image.attached_source(_post(9, "z.png"), "after"),
+                           vision_image.PictureGroup("later", later)],
+                          budget=vision_image.PictureBudget(1, 0, 9))
+        self.assertEqual(["P1"], vision_image.picture_frames(got.pictures))
+        self.assertEqual([1], [s.message.id for s in got.sources],
+                         "組裡收滿之後的那幾則不再包，表上後面直接放的出處也不處理")
+        self.assertEqual([], calls, "收滿了後面那組的函式不叫")
+
+        read, closed = [], []
+
+        async def chain(_got):
+            try:
+                for mid in (1, 2, 3):
+                    read.append(mid)
+                    yield _post(mid, "a.png")
+            finally:
+                closed.append(mid)
+
+        async def run():
+            got = vision_image.Gathered(vision_image.PictureBudget(2, 0, 9))
+            await vision_image.gather_pictures(got, [vision_image.PictureGroup("chain", chain)])
+            return got, list(closed)
+
+        got, closed_when_done = asyncio.run(run())
+        self.assertEqual(["P1", "P2"], vision_image.picture_frames(got.pictures))
+        self.assertEqual([1, 2], read, "收滿就不再往回讀下一則")
+        self.assertEqual([2], closed_when_done, "收完當下就關掉，不等垃圾回收")
+
+    def test_a_group_function_sees_what_was_gathered(self):
+        self._all_found(1, 2, 3)
+
+        def pick(got):
+            seen.append(got)
+            return [_post(3, "c.png")] if any(s.role == "own" for s in got.sources) else [_post(2, "b.png")]
+
+        async def pick_later(got):
+            return pick(got)
+
+        async def stream(got):
+            for message in pick(got):
+                yield message
+
+        for shape in (pick, pick_later, stream):
+            for own, expected in ((_post(1, "a.png"), [1, 3]), (_post(1, "a.txt"), [2])):
+                with self.subTest(shape=shape.__name__, expected=expected):
+                    seen = []
+                    got = self.gather([vision_image.PictureGroup("own", [own]),
+                                       vision_image.PictureGroup("then", shape)])
+                    self.assertEqual(1, len(seen))
+                    self.assertIs(got, seen[0])
+                    self.assertEqual(expected, [p.source.id for p in got.pictures])
+
+    def test_sources_given_in_a_group_keep_their_role_and_clue(self):
+        self._all_found(1, 2)
+        got = self.gather([vision_image.PictureGroup("chain", [
+            vision_image.attached_source(_post(1, "a.png"), "seen", clue="你那句就是看了這張講的"), _post(2, "b.png")])])
+        self.assertEqual([("seen", "你那句就是看了這張講的"), ("chain", "")], [(p.role, p.clue) for p in got.pictures])
+
+    def test_misses_and_too_big_stay_on_the_sources_and_the_miss_limit_spans_groups(self):
+        self.frames = {"att://3/0": ["P3"]}
+        self.too_big = {"att://2/0"}
+        calls = []
+
+        def later(got):
+            calls.append(got)
+            return []
+
+        got = self.gather([vision_image.PictureGroup("a", [_post(1, "a.png")]),
+                           vision_image.PictureGroup("b", [_post(2, "b.png"), _post(3, "c.png")]),
+                           vision_image.PictureGroup("c", later)], budget=vision_image.PictureBudget(3, 0, 9, misses=2))
+        self.assertEqual(["att://1/0", "att://2/0"], [url for url, _frames in self.fetched],
+                         "抓不到兩張之後，下一組的也不抓")
+        self.assertEqual([(1, 1, False), (2, 1, True), (3, 0, False)],
+                         [(s.message.id, s.missed, s.too_big) for s in got.sources])
+        self.assertEqual([], got.pictures)
+        self.assertEqual(1, len(calls), "收滿只看張數與幀數：抓不到的次數用完，後面的組照叫")
+
+    def test_one_connection_at_most_and_it_is_closed(self):
+        self._all_found(1, 2, 3, 5)
+        got = self.gather([vision_image.PictureGroup("a", [_post(1, "a.png")]),
+                           vision_image.attached_source(_post(2, "b.png"), "b"),
+                           vision_image.PictureGroup("c", lambda _got: [_post(3, "c.png")])])
+        self.assertEqual(3, len(got.pictures))
+        self.assertEqual(1, len(self.sessions))
+        self.assertTrue(self.sessions[0].closed)
+        self.gather([vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"]),
+                     vision_image.PictureGroup("a", [_post(4, "a.txt")])])
+        self.assertEqual(1, len(self.sessions), "沒有要抓的不開連線")
+
+        async def broken(_got):
+            raise RuntimeError("讀不到 Discord")
+
+        with self.assertRaises(RuntimeError):
+            self.gather([vision_image.PictureGroup("a", [_post(5, "e.png")]), vision_image.PictureGroup("b", broken)])
+        self.assertEqual(2, len(self.sessions))
+        self.assertTrue(self.sessions[1].closed, "出錯照樣往外丟、連線照樣關")
+
+    def test_own_run_stops_at_someone_else_or_too_old(self):
+        first, other, older, newer = _post(1, by=1, minute=1), _post(2, by=2, minute=2), \
+            _post(3, by=1, minute=3), _post(5, by=1, minute=5)
+        repost = _post(4, by=99, bot=True, minute=4, content="https://fixupx.com/a/status/1")
+        repost.reference = SimpleNamespace(message_id=3, resolved=older)
+        newest_first = [newer, repost, older, other, first]
+        self.assertEqual([5, 4, 3], [m.id for m in vision_image.own_run(newest_first, 1, since=_T0)],
+                         "bot 替他轉的連結不切斷；碰到別人就停")
+        self.assertEqual([5, 4, 3], [m.id for m in vision_image.own_run(newest_first, "1", since=_T0)], "id 照字串比")
+        self.assertEqual([5, 4], [m.id for m in vision_image.own_run(newest_first, 1,
+                                                                     since=_T0 + timedelta(minutes=3, seconds=30))],
+                         "比時限早的就停")
+        self.assertEqual([], vision_image.own_run(newest_first, 2, since=_T0), "最新那則不是他的就沒有")
+        repost.reference.resolved = None
+        self.assertEqual([5], [m.id for m in vision_image.own_run(newest_first, 1, since=_T0)],
+                         "沒附上原訊息的轉貼照 bot 算")
+
+    def test_posts_by_keeps_those_people_in_order(self):
+        first, other, older, newer = _post(1, by=1, minute=1), _post(2, by=2, minute=2), \
+            _post(3, by=3, minute=3), _post(5, by=1, minute=5)
+        repost = _post(4, by=99, bot=True, minute=4, content="https://fixupx.com/a/status/1")
+        repost.reference = SimpleNamespace(message_id=3, resolved=older)
+        newest_first = [newer, repost, older, other, first]
+        self.assertEqual([5, 1], [m.id for m in vision_image.posts_by(newest_first, [1])])
+        self.assertEqual([4, 3, 2], [m.id for m in vision_image.posts_by(newest_first, ["3", 2])],
+                         "轉貼算原貼者的；id 照字串比")
+        self.assertEqual([5, 4, 3, 2], [m.id for m in vision_image.posts_by(newest_first, [1, 2, 3],
+                                                                             since=_T0 + timedelta(minutes=2))])
+
+    def test_attached_source(self):
+        msg = _post(1, "a.png", "SPOILER_b.png")
+        source = vision_image.attached_source(msg, "seen", clue="線索")
+        self.assertEqual((msg, "seen", vision_image.ATTACHED, ["att://1/0", "att://1/1"], "線索"),
+                         (source.message, source.role, source.kind, [i.url for i in source.remote], source.clue))
+        self.assertEqual(["att://1/0"], [i.url for i in vision_image.attached_source(msg, "r", spoilers=False).remote])
 
 
 class PictureNotesTests(unittest.TestCase):
