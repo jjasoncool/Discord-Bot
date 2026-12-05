@@ -1445,6 +1445,90 @@ def _find_picture_question_words(path: Path) -> list[int]:
     return _find_picture_question_words_in_tree(_parse(path))
 
 
+def _runs_a_hermes_job(node: ast.AST) -> bool:
+    """`….run(`：收件者叫 runner（`runner`、`self.runner`、`deps.runner`），或帶 `on_started=`（HermesJobs 開成時的回呼）。"""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "run"):
+        return False
+    receiver = node.func.value
+    name = receiver.attr if isinstance(receiver, ast.Attribute) else (receiver.id if isinstance(receiver, ast.Name) else "")
+    return name.lower().endswith("runner") or any(k.arg == "on_started" for k in node.keywords)
+
+
+def _expects_running(node: ast.AST) -> bool:
+    """`expect="running"`（或 tuple、list 裡有 "running"）：比對還是跑中才改這件的結果。"""
+    if not isinstance(node, ast.keyword) or node.arg != "expect":
+        return False
+    values = node.value.elts if isinstance(node.value, (ast.Tuple, ast.List, ast.Set)) else [node.value]
+    return any(isinstance(v, ast.Constant) and v.value == "running" for v in values)
+
+
+def _find_hand_rolled_job_recording_in_tree(tree: ast.Module) -> list[int]:
+    """自己寫一件 Hermes 工作的單件收尾：同一個函式（含裡面的小函式）裡又叫 runner 的 `.run(`、又用 `expect="running"`
+    改這件的結果。回那個函式的行號。"""
+    return sorted({
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(_runs_a_hermes_job(n) for n in ast.walk(node)) and any(_expects_running(n) for n in ast.walk(node))
+    })
+
+
+def _find_hand_rolled_job_recording(path: Path) -> list[int]:
+    return _find_hand_rolled_job_recording_in_tree(_parse(path))
+
+
+def _find_hand_rolled_notice_lines_in_tree(tree: ast.Module) -> list[int]:
+    """自己把本人的門檻換成句子：推導式或迴圈跑的是 `personal_notices(` 的結果（直接叫或先存成變數），裡面叫 `notice_line(`。
+    回推導式或迴圈那一行。"""
+    def carries(value: ast.AST, names: set[str]) -> bool:
+        return any(_call_name(n) == "personal_notices" or (isinstance(n, ast.Name) and n.id in names)
+                   for n in ast.walk(value))
+
+    def says(node: ast.AST) -> bool:
+        return any(_call_name(n) == "notice_line" for n in ast.walk(node))
+
+    found: set[int] = set()
+    for scope in _scopes(tree):
+        names = _carried_names(scope, carries)
+        for node in _own_nodes(scope):
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                body = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+                if any(carries(g.iter, names) for g in node.generators) and any(says(b) for b in body):
+                    found.add(node.lineno)
+            elif (isinstance(node, (ast.For, ast.AsyncFor)) and carries(node.iter, names)
+                  and any(says(b) for b in node.body)):
+                found.add(node.lineno)
+    return sorted(found)
+
+
+def _find_hand_rolled_notice_lines(path: Path) -> list[int]:
+    return _find_hand_rolled_notice_lines_in_tree(_parse(path))
+
+
+#: 跟一週有關的時間詞（`utils.user_dates.TIME_WORDS` 裡要照週一算的那幾個寫法）
+_WEEK_WORDS = ("上週", "上周", "這週", "這周", "本週")
+
+
+def _names_a_week_word(text: str) -> bool:
+    """拿來在句子裡找時間詞的字串：整個就是一個週的時間詞（`"上週" in text`、寫法清單），或是有它的 `|` 樣式。
+    「本週完成 3 筆」這種給人看的字不算：看板照週一算這週是另一件事。"""
+    return text.strip() in _WEEK_WORDS or ("|" in text and any(word in text for word in _WEEK_WORDS))
+
+
+def _find_hand_rolled_week_ranges_in_tree(tree: ast.Module) -> list[int]:
+    """自己把句子裡的「上週」「這週」換成日期範圍：同一個函式裡有找週的時間詞的字串（docstring 不算）、又叫 `.weekday()`。
+    回那個函式的行號。"""
+    return sorted({
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(_call_name(n) == "weekday" for n in ast.walk(node))
+        and any(_names_a_week_word(text) for _line, text in _code_strings_in_tree(node))
+    })
+
+
+def _find_hand_rolled_week_ranges(path: Path) -> list[int]:
+    return _find_hand_rolled_week_ranges_in_tree(_parse(path))
+
+
 RULES = [
     Rule(
         name="跑遍 bot 所在的伺服器、拿「主伺服器」（別人把 bot 拉進去的伺服器也在 guilds 裡，排第一個時維護會跑在別人那邊）",
@@ -2125,6 +2209,25 @@ RULES = [
             "services/search/rerank.py",
         },
     ),
+    Rule(
+        name="交給 Hermes 的長工作自己寫單件收尾（跑、記 run id、照用量帳記花費、比對還是跑中才改結果）：研究與夜間各寫一份時，"
+             "一份出錯往外丟、一份吞掉，研究組報告出錯還會把做完、花了錢的那件收掉並標成失敗",
+        finder=_find_hand_rolled_job_recording,
+        canonical="services.hermes_jobs.run_recorded（出錯往不往外丟給 reraise=）",
+        allowed={"services/hermes_jobs.py"},
+    ),
+    Rule(
+        name="自己把本人的額度門檻換成句子（personal_notices 再逐一 notice_line，六處各寫一份）",
+        finder=_find_hand_rolled_notice_lines,
+        canonical="services.claude_usage.notice_lines(notices, user_id)",
+        allowed={"services/claude_usage.py"},
+    ),
+    Rule(
+        name="自己把「上週」「這週」換成日期範圍（研究與夜間資料庫各寫一份，週的算法、「上周」這類寫法要兩邊一起改）",
+        finder=_find_hand_rolled_week_ranges,
+        canonical="utils.user_dates.time_words／word_range（「最近」幾天由呼叫端給）",
+        allowed={"utils/user_dates.py"},
+    ),
 ]
 
 
@@ -2506,6 +2609,108 @@ class PictureQuestionWordsFinderTests(unittest.TestCase):
             def a():
                 \"\"\"這張|那張圖 的說明。\"\"\"
                 return "這張圖" + "a|b"
+        """
+        self.assertEqual(self._scan(src), [])
+
+
+class JobRecordingFinderTests(unittest.TestCase):
+    """「單件收尾只走 run_recorded」規則的偵測器：同一個函式（含裡面的小函式）裡叫 runner 的 `.run(`（或帶 `on_started=`）、
+    又用 `expect="running"`（含 tuple）就抓；只有其中一樣的不抓。"""
+
+    def _scan(self, src):
+        return _find_hand_rolled_job_recording_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_running_and_finishing_a_job_in_one_function(self):
+        src = """
+            async def a(self, job):
+                result = await self.runner.run(spec)
+                store.update(job.job_id, expect="running", status="done")
+            async def b(deps, job_id):
+                async def finish(status):
+                    deps.jobs.update(job_id, expect=("running",), status=status)
+                result = await deps.jobs_api.run(spec, on_started=save)
+                await finish("done")
+        """
+        self.assertEqual(self._scan(src), [2, 5])
+
+    def test_ignores_one_without_the_other(self):
+        src = """
+            async def a(self, job):
+                return await self.runner.run(spec)
+            def b(store, job):
+                store.update(job.job_id, expect="queued", status="running")
+                store.update(job.job_id, expect="running", status="interrupted")
+            def c(loop):
+                return loop.run(main())
+        """
+        self.assertEqual(self._scan(src), [])
+
+
+class NoticeLinesFinderTests(unittest.TestCase):
+    """「本人的門檻換成句子只走 notice_lines」規則的偵測器：推導式或迴圈跑 `personal_notices(` 的結果（直接或先存成變數）、
+    裡面叫 `notice_line(` 就抓；自己組一個 Notice 再叫 `notice_line(`、只挑門檻不換句子的不抓。"""
+
+    def _scan(self, src):
+        return _find_hand_rolled_notice_lines_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_comprehensions_and_loops_over_personal_notices(self):
+        src = """
+            def a(notices, uid):
+                return [notice_line(n) for n in personal_notices(notices, uid)]
+            def b(order):
+                mine = personal_notices(order.notices, order.user)
+                return [*(cu.notice_line(n) for n in mine)]
+            def c(notices, uid, lines):
+                for n in personal_notices(notices, uid):
+                    lines.append(notice_line(n))
+        """
+        self.assertEqual(self._scan(src), [3, 6, 8])
+
+    def test_ignores_a_single_notice_and_plain_filtering(self):
+        src = """
+            def a(user, used):
+                return notice_line(Notice(f"user:{user}", 1.0, used, 10.0))
+            def b(notices, uid):
+                return [n.scope for n in personal_notices(notices, uid)]
+            def c(notices):
+                return [notice_line(n) for n in notices]
+        """
+        self.assertEqual(self._scan(src), [])
+
+
+class WeekRangeFinderTests(unittest.TestCase):
+    """「上週、這週的日期範圍只走 utils.user_dates」規則的偵測器：同一個函式裡拿週的時間詞在句子裡找（`in`、寫法清單、
+    `|` 樣式）、又叫 `.weekday()` 就抓；docstring 提到、給人看的字裡有「本週」、只有其中一樣的不抓。"""
+
+    def _scan(self, src):
+        return _find_hand_rolled_week_ranges_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_week_words_with_weekday(self):
+        src = """
+            def a(text, today):
+                if "上周" in text:
+                    return today - timedelta(days=today.weekday() + 7)
+            def b(text, now):
+                if any(word in text for word in ("這週", "本週")):
+                    return now.date() - timedelta(days=now.weekday())
+            def c(text, today):
+                if re.search(r"上週|上周", text):
+                    return today.weekday()
+        """
+        self.assertEqual(self._scan(src), [2, 5, 8])
+
+    def test_ignores_docstrings_labels_and_one_without_the_other(self):
+        src = """
+            def a(today):
+                \"\"\"「上週」換成日期範圍。\"\"\"
+                return today - timedelta(days=today.weekday())
+            def b():
+                return "本週新升的知識"
+            def c(now, done):
+                monday = now.date() - timedelta(days=now.weekday())
+                return f"本週完成 {done}"
+            def d(text):
+                return "上週" in text
         """
         self.assertEqual(self._scan(src), [])
 

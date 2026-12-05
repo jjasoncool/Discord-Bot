@@ -13,6 +13,7 @@
   決定要不要查、用 `intent._ROUTE_RULES` 路由，工具模式由模型選題目類型、路由寫在 `tools._KINDS`（關鍵字模式是保留下來
   退回用的舊做法，兩張表刻意分開）。
 - 同一個查詢（同字串、同路由）`settings.cache_seconds` 內直接回上次的結果；出錯、0 筆、有引擎沒回應的不記。
+- 查詢字只記 DEBUG，INFO 只記原因與筆數（記在哪個 logger 見 `searxng` 的模組說明，怎麼臨時開 DEBUG 見 `llm.mcp_server` 的）。
 
 例外與決策：
 - 新聞（`_search_news`）兩路同時送：新聞引擎有日期、一律不帶時間範圍（它不支援，帶了 SearXNG 直接跳過它、也不算
@@ -93,7 +94,8 @@ async def search_web(
     if worth_retry(outcome):
         # 單題逾時、引擎一時沒回應多半重查就好，不必動到 Claude 網搜備援
         reason = service_broken(outcome)
-        log.info("SearXNG 這次沒查成（%s），%.1f 秒後重查一次 query=%r", reason, settings.retry_delay_seconds, query[:80])
+        log.info("SearXNG 這次沒查成（%s），%.1f 秒後重查一次", reason, settings.retry_delay_seconds)
+        log.debug("SearXNG 要重查的查詢 query=%r", query[:80])
         await asyncio.sleep(settings.retry_delay_seconds)
         outcome = await _search(query, settings=settings, log=log, **route)
         outcome.meta["retried_after"] = reason
@@ -193,11 +195,11 @@ async def _search(query: str, *, settings: Any, categories: str | None, time_ran
         return outcome
 
     log.info(
-        "網路搜尋結果太少：主搜只有 %d 筆（< %d），改用通用引擎補查 (query=%s)",
+        "網路搜尋結果太少：主搜只有 %d 筆（< %d），改用通用引擎補查",
         len(outcome.results),
         settings.fallback_min_results,
-        query[:80],
     )
+    log.debug("網路搜尋要補查的查詢 query=%s", query[:80])
     fallback = await fetch_web_results(
         query,
         settings=settings,

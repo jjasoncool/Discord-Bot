@@ -30,6 +30,9 @@
     放每一個 ASCII 字元與幾種不是 ASCII 的字），補過之後一個都對不上
   - 訊息清單裡的圖片只收 `data:` 網址、裡面不能有引用的寫法（哪一則都一樣）：遠端的網址、帶著引用寫法的、不是字串的
     都丟 ValueError，什麼都不送、不登記
+  - 單件收尾（`run_recorded`，交辦研究與夜間共用）：開成時記 run id；花費照 Hermes 那件記的，結算沒寫完時以用量帳為準；
+    比對還是跑中才改成做完或失敗、清題目；Hermes 那一步出錯時收掉 Hermes 那邊、照用量帳記花費、標失敗，照參數往外丟
+    或記一筆 ERROR；工作表寫不進去只記警告
 """
 import asyncio
 import copy
@@ -1124,6 +1127,106 @@ class HermesJobStoreTests(unittest.TestCase):
         self.assertEqual(["nightly-r1-b1", "nightly-r1-b2"], store.ids_since("nightly", since))
         self.assertEqual([(hj._SQL_IDS_SINCE, ("nightly", since))], cursor.calls)
         self.assertIn("kind = %s AND created_at >= %s", hj._SQL_IDS_SINCE)
+
+
+class _RecordedJobs:
+    """記憶體裡的工作表：只有 `update(expect=)` 的比對語意（只在狀態是其中之一時才改）。"""
+
+    def __init__(self, status="running"):
+        self.row = {"status": status}
+        self.fail = False
+
+    def update(self, job_id, expect=None, **fields):
+        if self.fail:
+            raise hj.HermesStoreError("down")
+        if expect is not None and self.row["status"] not in ((expect,) if isinstance(expect, str) else expect):
+            return False
+        self.row.update(fields)
+        return True
+
+
+class _RecordedRunner:
+    def __init__(self, result=None, error=None):
+        self.result, self.error, self.cleaned = result, error, []
+
+    async def run(self, spec, on_started=None):
+        await on_started("run-7")
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def cleanup(self, job_id, run_id=None):
+        self.cleaned.append((job_id, run_id))
+
+
+class RunRecordedTests(unittest.IsolatedAsyncioTestCase):
+    """交辦研究與夜間共用的單件收尾：開成時記 run id；跑完照 Hermes 那件記的花費、結算沒寫完時以用量帳為準；比對還是跑中
+    才改成做完或失敗、清題目；Hermes 那一步出錯時收掉 Hermes 那邊、照用量帳記花費、標失敗，照參數往外丟或記一筆 ERROR。"""
+
+    NOW = datetime(2026, 11, 27, 1, 30, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.jobs = _RecordedJobs()
+        self.read = []
+        self.ledger = SimpleNamespace(usd=0.9, input_tokens=1200, output_tokens=300)
+        self.spec = hj.JobSpec(job_id="job-rec-1", charge=Charge(SPONSOR, "research", user_id="7", ref="job-rec-1"),
+                               model="m", budget_usd=2.0, max_seconds=900, input="題目")
+
+    async def usage(self, job_id):
+        self.read.append(job_id)
+        return self.ledger
+
+    async def record(self, runner, *, reraise=False):
+        return await hj.run_recorded(self.jobs, runner, self.spec, usage=self.usage, now=lambda: self.NOW,
+                                     reraise=reraise, label="測試", log=hj.logger)
+
+    def result(self, **fields):
+        return hj.JobResult(**{"job_id": "job-rec-1", "status": "completed", "output": "報告", "spent_usd": 0.4, **fields})
+
+    async def test_a_finished_job_records_the_run_id_and_its_cost(self):
+        run = await self.record(_RecordedRunner(self.result()))
+        self.assertEqual({"status": "done", "run_id": "run-7", "topic": None, "spent_usd": 0.4, "result": "completed",
+                          "finished_at": self.NOW}, self.jobs.row, "結算寫完：花費照 Hermes 那件記的")
+        self.assertEqual(["job-rec-1"], self.read, "照工作編號讀用量帳")
+        self.assertEqual((0.4, "completed"), (run.spent_usd, run.outcome))
+        self.assertIs(self.ledger, run.usage, "用量帳那筆交回呼叫端（夜間要 token）")
+
+    async def test_an_unsettled_cost_is_read_from_the_ledger(self):
+        run = await self.record(_RecordedRunner(self.result(status="timeout", output="半句", cost_complete=False)))
+        self.assertEqual(("failed", 0.9, "timeout"), (self.jobs.row["status"], self.jobs.row["spent_usd"],
+                                                      self.jobs.row["result"]), "結算沒寫完：以用量帳為準")
+        self.assertEqual(0.9, run.spent_usd)
+        self.ledger = None
+        run = await self.record(_RecordedRunner(self.result(cost_complete=False)))
+        self.assertEqual(0.4, run.spent_usd, "用量帳讀不到：照 Hermes 那件記的")
+
+    async def test_a_runner_error_cleans_up_marks_failed_and_raises_when_asked(self):
+        runner = _RecordedRunner(error=RuntimeError("boom"))
+        with self.assertRaises(RuntimeError):
+            await self.record(runner, reraise=True)
+        self.assertEqual([("job-rec-1", "run-7")], runner.cleaned, "收掉 Hermes 那邊")
+        self.assertEqual({"status": "failed", "run_id": "run-7", "topic": None, "spent_usd": 0.9, "result": "error",
+                          "finished_at": self.NOW}, self.jobs.row, "花費照用量帳")
+
+    async def test_a_runner_error_is_logged_and_returned_when_not_raised(self):
+        self.ledger = None
+        runner = _RecordedRunner(error=RuntimeError("boom"))
+        with self.assertLogs(hj.logger, "ERROR"):
+            run = await self.record(runner)
+        self.assertEqual((None, 0.0, "error"), (run.result, run.spent_usd, run.outcome))
+        self.assertEqual(("failed", "error", 0.0), (self.jobs.row["status"], self.jobs.row["result"],
+                                                    self.jobs.row["spent_usd"]))
+        self.assertEqual([("job-rec-1", "run-7")], runner.cleaned)
+
+    async def test_only_a_running_row_is_finished_and_store_errors_do_not_stop_it(self):
+        self.jobs.row["status"] = "interrupted"
+        await self.record(_RecordedRunner(self.result()))
+        self.assertEqual("interrupted", self.jobs.row["status"], "狀態只往前：不是跑中的不改")
+        self.jobs = _RecordedJobs()
+        self.jobs.fail = True
+        with self.assertLogs(hj.logger, "WARNING"):
+            run = await self.record(_RecordedRunner(self.result()))
+        self.assertEqual("completed", run.outcome, "工作表寫不進去只記警告，結果照樣交回")
 
 
 class AnsweredTests(unittest.TestCase):

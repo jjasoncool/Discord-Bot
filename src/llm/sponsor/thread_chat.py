@@ -109,7 +109,7 @@ from llm.retrievers.web import fallback_sources, source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
 from services.claude_documents import (Delivery, DocOrder, DocumentRound, delivery_lines, document_note,
                                       document_settings)
-from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_line, personal_notices
+from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_lines
 from services.llm_service import ClaudeCall
 from sys_settings import switches
 from sys_settings.llm_settings import AskAICommandSettings
@@ -538,7 +538,7 @@ def delivery_text(order: DocOrder, delivery: Delivery) -> str:
         lines.append(f"做檔中斷（bot 重新啟動），這份{'照上限' if delivery.reserved_cost else ''}記 ${delivery.cost_usd:.2f}")
     lines += delivery_lines(delivery, too_big_tail="，可以請她精簡一點再做")
     small = [] if delivery.interrupted else [f"這份花了 ${delivery.cost_usd:.2f}"]
-    small += [notice_line(notice) for notice in personal_notices(delivery.notices, order.charge.user_id)]
+    small += notice_lines(delivery.notices, order.charge.user_id)
     return "\n".join([*lines, *(f"-# {line}" for line in small)])
 
 
@@ -757,7 +757,7 @@ class ThreadChat:
             await channel.send(LOCAL_FAILED.format(reason=reason) if reason else FAILED)
             return
         notes += [document_note(order) for order in docs.orders]
-        notes += [notice_line(n) for n in personal_notices(attempt.notices, owner.id)]
+        notes += notice_lines(attempt.notices, owner.id)
         # 網搜來源：bot 自己的網搜記在呼叫紀錄，交給 Hermes 的記在 claude（本地接手時 claude 已經換成 None）
         sources = [] if result.error_kind else fallback_sources(
             tools.web.calls if tools.web is not None else [], also=claude.sources if claude is not None else ())

@@ -20,7 +20,11 @@
   - `sources` 能選的值由來源登記表產生，跟 `services.search.SOURCES` 永遠一致
   - 每筆結果都標明來源、是否官方、連結，模型才能分開講官方與玩家說法並附連結
   - 參數錯（不認得的來源、沒有的 id）要把**可讀的原因**送回模型，讓它改參數重試
+  - 讀全文還有下一頁時（`page_note`）講後面還沒讀的是內文（還有幾頁、下一頁的 page）還是只剩推文、留言，排在 text
+    前面（客戶端照欄位順序交給模型）；最後一頁、只有一頁的不講
   - 模型給了使用者的原句（`question`），重新排序要讀到原句，不是拆過的關鍵字
+  - 搜尋的查詢字與原句、讀網頁的網址只記在 DEBUG，INFO 只留筆數、耗時、原因那行摘要（乾爹串、/askai 高階經 Hermes
+    查的字也從這裡過，串的內容不進正式的 log）
   - 常駐模式（`--http`）：聽設定的 port、開背景工作（定期同步、每日維護）；只接受本機與 docker 服務名稱的 Host
     （防 DNS rebinding）；收到停止訊號後還開著的連線最多等 `mcp_shutdown_grace_seconds`（Claude Code 的 MCP 客戶端
     一直連著，沒有上限會等到 Docker 10 秒後 SIGKILL）；stdio 模式不開背景工作
@@ -30,6 +34,7 @@
 """
 
 import contextlib
+import json
 import os
 import sys
 import threading
@@ -54,7 +59,7 @@ from sys_settings.search_settings import (  # noqa: E402
     INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, SearchSettings,
 )
 from utils.safe_fetch import Fetched  # noqa: E402
-from test import timing_sensitive  # noqa: E402
+from test import assert_only_in_debug, timing_sensitive  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
 from test.test_search_rerank import StubReranker  # noqa: E402
 
@@ -211,6 +216,48 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((doc["page"], doc["total_pages"]), (1, 1))
         self.assertEqual(doc["metadata"]["source_label"], "PTT")
 
+    async def test_fetch_says_whether_the_body_or_only_the_pushes_are_left(self):
+        # 只給頁數時模型讀完第 1 頁就停；PTT 的分頁又多半是推文撐出來的，要分得出還沒讀完的是哪一種
+        pushes = [{"tag": "推", "user": "bob", "content": "好" * 40, "time": "10/08"} for _ in range(6)]
+        self.db.ptt("M.1.A.201", "[鳴潮] 長心得", "心" * 250, comments=pushes)
+        self.db.article(4931, "長公告", "<p>" + "公" * 250 + "</p>")
+        index = self.make_index(fetch_page_chars=100)
+        mcp_server.index_provider = lambda: index
+
+        async def fetch(doc_id, page=1):
+            result = await mcp_server.server.call_tool("fetch", {"id": doc_id, "page": page})
+            sent = json.loads(result.content[0].text)
+            self.assertEqual(list(sent), list(result.structured_content), "文字與結構化兩份的欄位順序一樣")
+            return sent
+
+        first = await fetch("ptt:M.1.A.201")
+        keys = list(first)
+        self.assertLess(keys.index("page_note"), keys.index("text"), "模型先看到後面還有")
+        self.assertEqual(first["total_pages"], 6)
+        self.assertIn("內文還沒讀完", first["page_note"])
+        self.assertIn("後面還有 2 頁內文", first["page_note"])
+        self.assertIn("再後面 3 頁是推文", first["page_note"])
+        self.assertIn("page=2", first["page_note"])
+
+        last_body = (await fetch("ptt:M.1.A.201", 2))["page_note"]
+        self.assertIn("內文還沒讀完", last_body, "只剩一頁內文也還沒讀完")
+        self.assertIn("後面還有 1 頁內文", last_body)
+        self.assertIn("再後面 3 頁是推文", last_body)
+        self.assertIn("page=3", last_body)
+
+        body_end = await fetch("ptt:M.1.A.201", 3)
+        self.assertNotIn("內文還沒讀完", body_end["page_note"])
+        self.assertIn("後面 3 頁是推文", body_end["page_note"])
+        self.assertIn("page=4", body_end["page_note"])
+        self.assertIn("後面 2 頁是推文", (await fetch("ptt:M.1.A.201", 4))["page_note"])
+
+        self.assertNotIn("page_note", await fetch("ptt:M.1.A.201", 6), "最後一頁不講")
+        self.assertNotIn("page_note", await fetch("ptt:M.1.A.001"), "只有一頁不講")
+
+        notice = (await fetch("article:4931"))["page_note"]
+        self.assertIn("後面還有 2 頁內文", notice)
+        self.assertNotIn("推文", notice, "公告沒有推文就不提")
+
     async def test_bad_arguments_come_back_as_readable_reasons(self):
         for name, args, reason in (
             ("fetch", {"id": "telegram:1"}, "沒有這份文件"),
@@ -236,6 +283,11 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         await mcp_server.server.call_tool("search", {"query": "桃園會展中心"})
 
         self.assertEqual(stub.queries, [normalize("演唱會在哪裡辦？"), normalize("桃園會展中心")])
+
+    async def test_the_query_and_question_are_only_in_the_debug_line(self):
+        with self.assertLogs(mcp_server.logger, "DEBUG") as logs:
+            await mcp_server.server.call_tool("search", {"query": "桃園會展中心", "question": "演唱會在哪裡辦？"})
+        assert_only_in_debug(self, logs.records, ["桃園會展中心", "演唱會在哪裡辦？"], summary="筆")
 
 
 _INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -409,6 +461,21 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
             await self.read("https://www.ettoday.net/news/20261128/3279896.htm")
         self.assertEqual(len(self.fetched), 3)
         self.assertFalse([line for line in logs.output if "的網址有" in line], logs.output)
+
+    async def test_the_url_is_only_in_the_debug_lines(self):
+        # 讀到、名字檢查、讀不到各跑一次，每次只有那一行 DEBUG 帶網址
+        with self.assertLogs(mcp_server.logger, "DEBUG") as logs:
+            await self.read("https://secret.example/ok")
+        assert_only_in_debug(self, logs.records, ["secret.example"], summary="秒")
+        block = SearchSettings(webpage_name_check="block")
+        with mock.patch.object(mcp_server, "SEARCH_SETTINGS", block), \
+                self.assertLogs(mcp_server.logger, "DEBUG") as logs, self.assertRaises(ToolError):
+            await self.read("https://secret.example/%E5%B0%8F%E4%B9%99")     # 小乙
+        assert_only_in_debug(self, logs.records, ["secret.example"], summary="群友名字")
+        self.reply = Fetched(None, "HTTP 404", "gone", 404)
+        with self.assertLogs(mcp_server.logger, "DEBUG") as logs, self.assertRaises(ToolError):
+            await self.read("https://secret.example/gone")
+        assert_only_in_debug(self, logs.records, ["secret.example"], summary="讀不到")
 
 
 class PageTextTests(unittest.TestCase):

@@ -24,8 +24,8 @@
   中的守門同一套算法）；`capped_part`：估計的用量縮到不超過能花的。
 - `DocumentOrders`（`get_document_orders()` 是 bot 共用的那一份）：
   - `open(feature=, charge=, thread_id=, formats=, title=, markdown=, reply_targets=, keep_usd=, lock=, origin=)` →
-    `DocOrder`，沒開成回給模型的一句話。`thread_id` 是交檔的頻道或串，`lock` 是一次一張的鍵（沒給照交檔的串），
-    `origin` 原樣放在單上給交檔處（/askai 是那次互動；不寫表）。
+    `DocOrder`，沒開成回給模型的一句話（跟錢有關的是 `MoneyRefusal`）。`thread_id` 是交檔的頻道或串，`lock` 是
+    一次一張的鍵（沒給照交檔的串），`origin` 原樣放在單上給交檔處（/askai 是那次互動；不寫表）。
   - `setup_problems(cfg, formats=)`：設定缺了什麼（開單前與狀態面板的重測用；沒給格式查每個功能開放的）。
   - `set_desk(feature, desk)`：登記那個功能交檔的地方（`DocumentDesk`）。
   - `holding(lock)`：佔著這把鍵、還沒交完的那張；`active(thread_id)`：這串的鍵佔著的那張；`busy(feature)`：那個功能
@@ -36,7 +36,9 @@
     的那幾張。
   - `recover()`：啟動時收上次沒做完、沒交的單；`sweep()`：刪結束一小時還留在 Anthropic 的檔，順便 `recover`。
 - `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象、鍵、`origin`；`finish(answer_ids)` 放行交檔；`add(order)`
-  加進開成的單（結束了就馬上放行，取消了回 False）。
+  加進開成的單（結束了就馬上放行，取消了回 False）。`private_money`：跟錢有關的開單拒絕只給本人；`note_private(text)`
+  記只給本人的一句、`take_private_notes()` 功能層拿走要送的、`on_private_note`：拿走之後或結束之後才來的交給它。
+- `MoneyRefusal`：開單時跟錢有關的拒絕（`str`，額度不夠、剩的不夠做一份）。
 - `DocumentTools`：給模型叫的那一組工具（`llm.client.tool_calls.ToolRunner`），開單就回；`keep_usd` 與這一輪的鍵、
   `origin` 交給 `open`。
 - `DocumentDesk`（功能層實作）、`Delivery`、`DocFile`：交檔的介面與內容。
@@ -68,6 +70,10 @@
   `recover` 照預扣額結算（已經結過的照結過的記）、刪檔、在交檔處講一聲。`recover` 只收別的行程留下的單（這個行程開過的
   不收）。回覆對象在放行交檔時就寫進表：檔還在做時重啟，那句照樣回覆在回答底下。
 - 群主警報（種類 `claude_relay`，狀態面板「Claude 轉送與做檔」）：設定、帳、表恢復正常的下一張單自己解除。
+- 回答公開的功能（/askai 高階）開 `DocumentRound(private_money=True)`：開單時跟錢有關的拒絕（`MoneyRefusal`，跟交檔那則的
+  `MONEY_REASONS` 同一條線）不交給模型，模型只拿到「這次做不了、原因已另外告訴他」，原句進 `private_notes`，由功能層
+  只給本人；功能層拿走之後、這一輪結束（含取消）之後才來的交給 `on_private_note`。開不開由交檔的功能層決定，這裡不照
+  功能判斷。
 
 例外與決策：
 - bot 直接打 Anthropic，不經 Hermes 的轉送端點：轉送前的整理會刪掉容器與伺服器端工具，做檔的錢也要跟對話那件分開算。
@@ -976,6 +982,12 @@ _LEDGER_DOWN = "做不了：帳記不進去，晚點再試"
 _STORE_DOWN = "做不了：記錄寫不進去，晚點再試"
 #: 開單途中或開成時，交檔的串被刪了、那一輪取消了（只有模型看得到：乾爹串那時串已經不在了）
 _CANCELLED = "做不了：這一輪取消了"
+#: 跟錢有關的拒絕只給本人時，模型拿到的那句（不寫額度：它會照原因講給整個頻道聽）
+_MONEY_ELSEWHERE = "做不了：這次做不了，原因已另外告訴他"
+
+
+class MoneyRefusal(str):
+    """開單時跟錢有關的拒絕（額度不夠、剩的不夠做一份）：照樣是給模型的那句話，另外分得出是錢的原因。"""
 
 
 def _thread_lock(thread_id: Optional[int]) -> str:
@@ -1174,9 +1186,9 @@ class DocumentOrders:
         except QuotaExceeded as exc:
             logger.info("Claude 做檔不開單：%s（最少 $%.2f、留 $%.2f）", exc.describe(), minimum, keep_usd)
             if keep_usd > 0:
-                return (f"做不了：額度不夠（剩 ${exc.remaining:.2f}；做一份最少要 ${minimum:.2f}，"
-                        f"還要留 ${keep_usd:.2f} 給這次的回答）")
-            return f"做不了：額度不夠（剩 ${exc.remaining:.2f}），做一份最少要 ${minimum:.2f}"
+                return MoneyRefusal(f"做不了：額度不夠（剩 ${exc.remaining:.2f}；做一份最少要 ${minimum:.2f}，"
+                                    f"還要留 ${keep_usd:.2f} 給這次的回答）")
+            return MoneyRefusal(f"做不了：額度不夠（剩 ${exc.remaining:.2f}），做一份最少要 ${minimum:.2f}")
         except LedgerError as exc:
             logger.warning("Claude 做檔預扣失敗：%s", exc)
             owner_alerts.emit(ALERT_KIND, "doc_ledger", f"Claude 做檔記不進用量帳，沒有開單：{exc}")
@@ -1830,6 +1842,30 @@ class DocumentRound:
     lock: Optional[str] = None
     #: 交給每張單的 `origin`（交檔處要的東西，/askai 是那次互動）
     origin: Any = field(default=None, repr=False)
+    #: 跟錢有關的開單拒絕只給本人（回答公開的功能開，交檔的功能層決定）：模型只拿到做不了，原句進 `private_notes`
+    private_money: bool = False
+    #: 只給本人的那幾句：功能層跟這一輪的回答一起送（`take_private_notes`）
+    private_notes: list[str] = field(default_factory=list)
+    #: 功能層拿走過 `private_notes` 了
+    notes_taken: bool = False
+    #: 拿走之後、這一輪結束（含取消）之後才來的那句交給它（功能層送；同步）
+    on_private_note: Optional[Callable[[str], Any]] = field(default=None, repr=False)
+
+    def note_private(self, text: str) -> None:
+        """只給本人的一句：功能層還沒拿走、這一輪也還沒結束的放進 `private_notes`；不然交給 `on_private_note`：清單已經
+        送出去、或沒有人會再送了。沒給就只記一行。"""
+        if not (self.notes_taken or self.closed):
+            self.private_notes.append(text)
+        elif self.on_private_note is not None:
+            self.on_private_note(text)
+        else:
+            logger.info("Claude 做檔：一輪結束之後才來的、只給本人的那句沒有地方送")
+
+    def take_private_notes(self) -> list[str]:
+        """功能層要送只給本人的那則時拿走目前的幾句；之後才來的改交 `on_private_note`。"""
+        self.notes_taken = True
+        notes, self.private_notes = self.private_notes, []
+        return notes
 
     def finish(self, answer_ids: Sequence[int] = ()) -> None:
         """這一輪結束了（回答貼完、沒回成、改由本地接手、出錯都要叫）：每張單把回答那幾則接在回覆對象最後、放行交檔。
@@ -1935,6 +1971,10 @@ class DocumentTools:
                                         lock=self.round.lock, origin=self.round.origin)
         if isinstance(result, str):
             logger.info("Claude 做檔沒開單（%s，%d 字）：%s", ",".join(formats), len(content), result)
+            if isinstance(result, MoneyRefusal) and self.round.private_money:
+                # 回答是公開的：剩多少錢只給本人，模型只知道這次做不了
+                self.round.note_private(str(result))
+                return _MONEY_ELSEWHERE
             return result
         if not self.round.add(result):
             # 開單途中這一輪取消了。背景那件比撤單先排進去、會先跑第一步：旗標先在這裡設好（開成之後沒有 await），

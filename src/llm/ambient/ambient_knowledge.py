@@ -11,8 +11,9 @@
   （交回來的 JSON）、`services.hermes_jobs`（交一件工作、工作表）、`services.claude_usage`（今天夜間還能花多少、每件花費）、
   `services.llm_service`（Claude 能不能送、本地補寫的模型）、`llm.storage.raw_message_store`（送出前重讀原文）、
   `llm.retrievers.chat_search`（群裡第一次出現）、`services.search.text`（網頁轉文字與比對用的正規化）、`utils.safe_fetch`
-  （抓網頁佐證）、`services.relay` 的各監看（早上讀爬蟲）、`llm.client.gpu_gate`（本地補寫讓路給前景）、`utils.owner_alerts`、
-  `settings.channel_registry`（夜間不讀的頻道）。上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
+  （抓網頁佐證）、`utils.user_dates`（時間詞的日期範圍）、`services.relay` 的各監看（早上讀爬蟲）、`llm.client.gpu_gate`
+  （本地補寫讓路給前景）、`utils.owner_alerts`、`settings.channel_registry`（夜間不讀的頻道）。
+  上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
   把回傳的幾行交給 `generate_reply(knowledge_context=)`；主控台（`commands.personality_commands.PersonalityCommands`）退回叫
   `invalidate`、清單用 `category_label`；狀態面板（`commands.admin_status`）讀 `snapshot`、`last_outcomes`，兩邊都先問
   `switched_off`；`discord_bot` 掛 `schedule_loop`；04:00 維護（`llm.persona.daily_maintenance`）
@@ -97,7 +98,7 @@
 - 一批沒答好（Hermes 自己收尾的錯誤也算）交回來的照樣核對；沒交回來的詞、收尾時還沒查完的（unchecked）不標查過、
   本地草稿不退役，下一晚再送；額度滿、Hermes 沒回應整輪停。
 - 早晚與本地補寫同一時間只跑一輪；叫 Hermes 時不拿顯示卡的閘門（Hermes 會回頭打 bot 的端點）。log 只記數量與編號，
-  不記引文與題目。
+  不記引文與題目；網頁佐證的網址只記在 DEBUG（模型寫的網址可能帶群友的名字）。
 - 新聞搜尋與本地補寫的搜尋一次一個、中間隔開：連打會讓搜尋引擎把這台擋掉，白天插話與 /askai 也跟著查不到。
 
 例外與決策：
@@ -140,6 +141,7 @@ from sys_settings.time_settings import APP_TZ
 from utils import hot_files, owner_alerts
 from utils.background_tasks import spawn
 from utils.chinese_text import is_boundary, script_of
+from utils.user_dates import time_words, word_range
 
 logger = logging.getLogger(__name__)
 
@@ -153,9 +155,8 @@ LINE_CHARS = 80
 SHORT_CJK = 2
 #: 時間軸最多帶幾件事件
 MAX_EVENTS = 8
-#: 「最近」「前幾天」往回算幾天
+#: 「最近」往回算幾天
 _RECENT_DAYS = 14
-_FEW_DAYS = 7
 _CATEGORY_LABELS = {"news": "新聞", "version": "版本", "meme": "梗", "group": "群內用語", "tech": "科技", "game": "遊戲",
                     "acg": "動漫", "event": "大事"}
 
@@ -355,21 +356,9 @@ async def knowledge_lines(text: str, *, now: datetime, member_parts: Iterable[st
 
 
 def date_range(text: str, now: datetime) -> Optional[tuple[date, date]]:
-    today = now.date()
-    if "上週" in text or "上周" in text:
-        monday = today - timedelta(days=today.weekday() + 7)
-        return monday, monday + timedelta(days=6)
-    if "這週" in text or "這周" in text or "本週" in text:
-        return today - timedelta(days=today.weekday()), today
-    if "前幾天" in text:
-        return today - timedelta(days=_FEW_DAYS), today
-    if "最近" in text:
-        return today - timedelta(days=_RECENT_DAYS), today
-    if "昨天" in text:
-        return today - timedelta(days=1), today - timedelta(days=1)
-    if "今天" in text:
-        return today, today
-    return None
+    """句子裡第一個時間詞（照 `user_dates.TIME_WORDS` 的優先序）的日期範圍；沒有時間詞回 None。"""
+    words = time_words(text)
+    return word_range(words[0], now.date(), recent_days=_RECENT_DAYS) if words else None
 
 
 async def timeline_lines(question: str, *, now: datetime, member_parts: Iterable[str] = (),
@@ -1594,51 +1583,27 @@ def failure_kind(result) -> Optional[str]:
 
 async def run_job(deps: NightDeps, *, job_id: str, feature: str, model: str, budget: float, max_seconds: float, text: str,
                   instructions: str, wrap_up: str, effort: Optional[str]) -> tuple[Any, float, Any]:
-    """交一件給 Hermes：先在工作表記一列跑中（重啟時照它收掉 Hermes 那邊）、跑、改成做完或失敗、清掉題目；花費照用量帳
-    （結算沒寫完時以用量帳為準）。回（結果, 花費, 用量帳那筆）。開跑後出錯就收掉 Hermes 那邊、記失敗再往外丟。
-    呼叫端不能拿著顯示卡的閘門叫這裡：Hermes 會回頭打 bot 的端點。"""
+    """交一件給 Hermes：先在工作表記一列跑中（重啟時照它收掉 Hermes 那邊），跑與記結果走 `hermes_jobs.run_recorded`
+    （改成做完或失敗、清掉題目；花費照用量帳，結算沒寫完時以用量帳為準）。回（結果, 花費, 用量帳那筆）。開跑後出錯就
+    收掉 Hermes 那邊、記失敗再往外丟（這一輪由呼叫端收）。呼叫端不能拿著顯示卡的閘門叫這裡：Hermes 會回頭打 bot 的端點。"""
     from services.claude_usage import NIGHTLY, Charge
-    from services.hermes_jobs import HermesJob, HermesStoreError, JobSpec
+    from services.hermes_jobs import HermesJob, JobSpec, run_recorded
 
     started = deps.now()
     await asyncio.to_thread(deps.jobs.add, HermesJob(
         job_id=job_id, kind="nightly", workspace=NIGHTLY, user_id=None, thread_id=None, model=model, status="running",
         topic=f"夜間資料庫 {job_id}", budget_usd=budget, max_seconds=int(max_seconds), created_at=started, started_at=started))
-    run_ids: list[str] = []
-
-    async def save_run_id(value: str) -> None:
-        run_ids.append(value)
-        try:
-            await asyncio.to_thread(deps.jobs.update, job_id, run_id=value)
-        except HermesStoreError as exc:   # 只有重啟時收掉 Hermes 那邊要用；記不進去不影響這一件
-            logger.warning("夜間資料庫：%s 的 run id 記不進工作表：%s", job_id, exc)
-
-    async def finish(status: str, spent: float, outcome: str) -> None:
-        try:
-            await asyncio.to_thread(deps.jobs.update, job_id, expect="running", status=status, topic=None,
-                                    spent_usd=spent, result=outcome, finished_at=deps.now())
-        except HermesStoreError as exc:   # 這一列留在跑中，下次重啟會標成中斷
-            logger.warning("夜間資料庫：%s 的結果寫不進工作表：%s", job_id, exc)
-
     # 放行的工具照授權表的夜間那列（早晚兩輪都是），登記給轉送端點
     spec = JobSpec(job_id=job_id, charge=Charge(NIGHTLY, feature, ref=job_id), model=model, budget_usd=budget,
                    max_seconds=max_seconds, input=text, instructions=instructions or None, wrap_up_text=wrap_up,
                    model_options={"reasoning_effort": effort} if effort else None,
                    allowed_tools=tool_access.wire_names(tool_access.allowed_tools("nightly", "system")))
-    try:
-        result = await deps.runner.run(spec, on_started=save_run_id)
-    except asyncio.CancelledError:
-        raise
-    except Exception:  # 邊界：開跑後出了任何錯都要收掉 Hermes 那邊、記下花費，不讓這件卡在跑中
-        await deps.runner.cleanup(job_id, run_id=run_ids[0] if run_ids else None)
-        usage = await _job_usage(job_id)
-        await finish("failed", usage.usd if usage else 0.0, "error")
-        raise
-    usage = await _job_usage(job_id)
-    spent = result.spent_usd if result.cost_complete or usage is None else usage.usd
-    await finish("done" if result.answered else "failed", spent, result.status)
-    logger.info("夜間資料庫：工作 %s 結束 status=%s answered=%s usd=%.4f", job_id, result.status, result.answered, spent)
-    return result, spent, usage
+    run = await run_recorded(deps.jobs, deps.runner, spec, usage=_job_usage, now=deps.now, reraise=True,
+                             label="夜間資料庫", log=logger)
+    result = run.result
+    logger.info("夜間資料庫：工作 %s 結束 status=%s answered=%s usd=%.4f", job_id, result.status, result.answered,
+                run.spent_usd)
+    return result, run.spent_usd, run.usage
 
 
 # ── 一輪的開頭與結尾 ──
@@ -1761,9 +1726,12 @@ async def _fetch_pages(deps: NightDeps, urls: list[str], cache: dict[str, Page],
         if not reason:
             fetch_now.append(url)
             continue
-        logger.info("夜間資料庫：網頁佐證的網址有%s webpage_name_check=%s url=%r", reason,
-                    SEARCH_SETTINGS.webpage_name_check, url[:200])
-        if SEARCH_SETTINGS.webpage_name_check == "block":
+        blocked = SEARCH_SETTINGS.webpage_name_check == "block"
+        # 網址本身含群友的名字，只記在 DEBUG；INFO 那行只講找到什麼、抓不抓
+        logger.info("夜間資料庫：網頁佐證的網址有%s webpage_name_check=%s，%s", reason,
+                    SEARCH_SETTINGS.webpage_name_check, "不抓" if blocked else "照抓")
+        logger.debug("夜間資料庫：網址有%s的網頁佐證 url=%r", reason, url[:200])
+        if blocked:
             cache[url] = Page("", f"網址裡有群友的名字或帳號（{reason}），不抓", url)
         else:
             fetch_now.append(url)

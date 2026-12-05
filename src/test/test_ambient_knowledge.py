@@ -8,7 +8,7 @@
   - 退回馬上生效：退回的詞義先從手上的清單拿掉；退回時剛好在讀、或重讀失敗，都不會把它帶回來；退回之後才開始讀的那次
     讀成功，就照資料庫（群主把它改回可信，會再出現）
   - 開關 knowledge_inject_mode 關著不比對
-  - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
+  - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天；上周、本週這類寫法也認，一句裡有好幾個時照具體的）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
     去重、照日期排、最多 8 件；讀不到就不帶
   - 群友問「X 是什麼」抽出那個詞：句型在子句結尾才算、指示詞代名詞時間詞開頭或含「的」疑問詞的不收、引號裡的照收、
     泛用名詞笑聲 bot 名字不收、引用行與暴雷與提及拿掉、一則裡同一個詞只收一次
@@ -25,7 +25,8 @@
     類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
   - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上
     （引文裡 `@` 後面多一個空白的照樣對得上、照抄也照樣抓得到：交給 Hermes 的題目是那個寫法）；
-    網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文；網址有群友名字的照讀網頁工具的設定記下或不抓）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
+    網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文；網址有群友名字的照讀網頁工具的設定記下或不抓，
+    網址只進 DEBUG、INFO 那行不帶網址）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
     連結（換個寫法的同一頁也算）照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
     名字、照抄群友訊息、別名撞到別的詞
   - 升級規則：公開名詞要兩個不同網站（照網域數，子網域、手機版算同一個）的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
@@ -50,6 +51,7 @@
 """
 import asyncio
 import json
+import logging
 import os
 import sys
 import unittest
@@ -65,6 +67,7 @@ if SRC_DIR not in sys.path:
 from llm.ambient import ambient_knowledge as ak  # noqa: E402
 from llm.storage.knowledge_store import Event, KnowledgeStoreError, Published  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
+from test import assert_only_in_debug  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 15, 0, tzinfo=APP_TZ)
 TODAY = NOW.date()
@@ -297,6 +300,11 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((date(2026, 11, 25), date(2026, 11, 25)), ak.date_range("昨天", NOW))
         self.assertEqual((TODAY, TODAY), ak.date_range("今天", NOW))
         self.assertIsNone(ak.date_range("卡池", NOW))
+
+    def test_the_most_specific_time_word_wins_and_other_spellings_count(self):
+        self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), ak.date_range("最近上周的卡池", NOW),
+                         "一句裡有好幾個時間詞：上週比最近具體")
+        self.assertEqual((date(2026, 11, 23), TODAY), ak.date_range("本週", NOW))
 
 
 class WiringTests(unittest.TestCase):
@@ -937,6 +945,33 @@ class VerifyTests(unittest.TestCase):
         fetched, cache = asyncio.run(run("block"))
         self.assertEqual(["https://y.example/ok"], fetched, "擋的模式下網址有群友名字的不抓")
         self.assertIn("群友的名字", cache["https://x.example/q?name=%E7%B3%AF%E7%B3%AF"].note)
+
+    def test_evidence_urls_with_member_names_stay_out_of_info_logs(self):
+        from sys_settings.search_settings import SearchSettings
+
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        async def fake_fetch(session, url):
+            return ak.Page("x" * 50, "", url)
+
+        url = "https://x.example/q?name=%E7%B3%AF%E7%B3%AF"
+
+        async def run():
+            with mock.patch.object(ak, "fetch_page", fake_fetch), \
+                    mock.patch("sys_settings.search_settings.SEARCH_SETTINGS", SearchSettings(webpage_name_check="block")), \
+                    self.assertLogs(ak.logger, "DEBUG") as logs:
+                await ak._fetch_pages(ak.NightDeps(session_factory=Session), [url], {}, member_parts=["糯糯"])
+            return logs.records
+
+        records = asyncio.run(run())
+        self.assertEqual(1, len([r for r in records if r.levelno >= logging.INFO]), "INFO 留一行：找到什麼、抓不抓")
+        # 網址裡有群友的名字：主機名也不進 INFO
+        assert_only_in_debug(self, records, [url, "x.example"], summary="不抓")
 
     def test_time_mismatch_edges(self):
         old, recent = TODAY.replace(year=TODAY.year - 3), TODAY.replace(month=1)

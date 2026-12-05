@@ -11,8 +11,10 @@
     （不替新文章加分）；這份「近期」名單也守呼叫端給的日期範圍
   - 新文章、改過的、刪掉的，下一次搜尋前都會跟上；只被「看過」（時間戳變了、內容沒變）的不重建
   - **絕不寫 scraper 的資料庫**（articles.db 是使用者資料，只能唯讀開）
-  - 讀全文時帶上 PTT 推文、巴哈留言，並分頁；照預設的每頁字數，約五千字的官方公告一頁就回完（模型幾乎不翻第二頁）
-  - 一次搜尋超過門檻秒數，就把每一步（同步、向量、關鍵字、重排）花的時間寫進 log；快的不寫
+  - 讀全文時帶上 PTT 推文、巴哈留言，並分頁；照預設的每頁字數，約五千字的官方公告一頁就回完（模型幾乎不翻第二頁）；
+    記得內文到第幾頁為止：在那之前每頁都有內文，之後的頁只有推文、留言（翻頁提示照它講後面是哪一種）
+  - 一次搜尋超過門檻秒數，就把每一步（同步、向量、關鍵字、重排）花的時間寫進 log；快的不寫。查詢字只記在另一行 DEBUG
+    （乾爹串經 Hermes 查的字也從這裡過，不能進正式的 log）
   - 索引檔是好幾個行程共用的：索引裡有這個行程不認得的來源就略過；搜尋不排在同一行程正在跑的同步後面，
     別的行程握著寫入鎖時照樣用現有的資料搜尋
 
@@ -41,6 +43,7 @@ if SRC_DIR not in sys.path:
 from services.search import SOURCES, DocumentNotFound, SearchIndex  # noqa: E402
 from services.search import text as search_text  # noqa: E402
 from services.search.index import term_variants  # noqa: E402
+from test import assert_only_in_debug  # noqa: E402
 
 SCHEMA = """
 CREATE TABLE article_details (id INTEGER PRIMARY KEY, article_id INTEGER, article_title TEXT,
@@ -639,6 +642,31 @@ class FetchTests(SearchIndexTestBase):
         self.assertIn("推文在最後", last.text)
         self.assertEqual(first.url, "https://www.ptt.cc/bbs/C_Chat/M.1.A.001.html")
 
+    def test_body_pages_is_where_the_body_ends(self):
+        # 內文只有「甲」、推文與留言只有「乙」：內文最後一頁之前每頁都看得到甲，之後的頁一個甲都沒有
+        pushes = [{"tag": "推", "user": "乙", "content": "乙" * 40, "time": "10/08"} for _ in range(6)]
+        self.db.ptt("M.1.A.101", "內文停在頁中間", "甲" * 250, comments=pushes)
+        self.db.ptt("M.1.A.102", "內文剛好切在頁尾", "甲" * 200, comments=pushes)
+        self.db.ptt("M.1.A.103", "只有推文", "", comments=pushes)
+        self.db.ptt("M.1.A.104", "一頁就完", "甲" * 30, comments=pushes[:1])
+        row = self.db.floor("7700", 2, "401", "甲" * 150)
+        for _ in range(4):
+            self.db.comment(row, "401", "乙", "乙" * 40)
+        self.db.article(2, "沒有推文的長公告", "<p>" + "甲" * 250 + "</p>")
+        index = self.make_index(fetch_page_chars=100)
+
+        for doc_id, body_pages in (("ptt:M.1.A.101", 3), ("ptt:M.1.A.102", 2), ("ptt:M.1.A.103", 0),
+                                   ("ptt:M.1.A.104", 1), ("bahamut:401", 2), ("article:2", 3)):
+            first = index.fetch(doc_id)
+            pages = [first] + [index.fetch(doc_id, page=n) for n in range(2, first.total_pages + 1)]
+            with self.subTest(doc_id=doc_id):
+                self.assertEqual({doc.body_pages for doc in pages}, {body_pages}, "每一頁記的都一樣")
+                self.assertEqual([("甲" in doc.text) for doc in pages],
+                                 [n <= body_pages for n in range(1, first.total_pages + 1)])
+        self.assertGreater(index.fetch("ptt:M.1.A.101").total_pages, 3, "推文另外撐出幾頁")
+        self.assertEqual(index.fetch("article:2").total_pages, 3, "沒有推文：最後一頁就是內文的最後一頁")
+        self.assertEqual(index.fetch("ptt:M.1.A.104").total_pages, 1)
+
     def test_bahamut_floor_includes_thread_title_and_its_comments(self):
         self.db.floor("7635", 1, "300", "主文", title="【攻略】槲生半島深囚者攻略")
         row = self.db.floor("7635", 2, "301", "後面可以再打兩次")
@@ -791,6 +819,15 @@ class SlowSearchLogTests(SearchIndexTestBase):
             self.assertIn(step, line)
         # 看得出慢在向量那一步（比數值不比字串：機器忙時 0.2 秒可能被記成 0.3）
         self.assertGreaterEqual(float(re.search(r"向量 ([\d.]+)", line).group(1)), 0.2)
+
+    def test_the_query_is_only_in_the_debug_line(self):
+        # 門檻 0：每次都算慢，不靠真實時間
+        index = self.make_index(slow_search_seconds=0)
+
+        with self.assertLogs("services.search.index", level="DEBUG") as logs:
+            index.search("深塔海墟")
+
+        assert_only_in_debug(self, logs.records, ["深塔海墟"], summary="搜尋花了")
 
     def test_fast_search_is_not_logged(self):
         index = self.make_index(slow_search_seconds=60)

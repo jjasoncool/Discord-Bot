@@ -53,6 +53,9 @@
     不在裡面）；取消之後工具不再開單；開單途中、或開成的同一刻這一輪取消了，那張單撤銷預扣、記取消、不送出，工具回
     「這一輪取消了」
   - 對話那件工作（轉送端點登記的 RelayJob）的失敗、擋下、花費、結算中都不會被做檔碰到
+  - 開單時跟錢有關的拒絕（剩的不夠、含替這一輪留的）分得出是錢的原因，暫停、正在做另一份不算；一輪開了 `private_money`
+    （回答公開的功能）時模型只拿到「這次做不了、原因已另外告訴他」（沒有數字、不寫額度），原句留在 `private_notes`；
+    不是錢的原因、沒開的那一輪照舊；功能層拿走之後、這一輪結束之後才來的那句交給 `on_private_note`
 
 上游是本機的假 Anthropic（aiohttp），帳是 `ClaudeLedger` 接記憶體裡的假表，做檔單的表是記憶體裡的假表；時間用假時鐘。
 
@@ -662,6 +665,18 @@ class OpeningTests(DocTestBase):
                          await self.orders.open(feature="sponsor_chat", charge=other, thread_id=777, formats=("docx",),
                                                 title="", markdown="y", reply_targets=(), keep_usd=1.0),
                          "剩 1.0 全都要留給這一輪：開不成")
+
+    async def test_refusals_about_money_are_told_apart(self):
+        """剩的不夠（含替這一輪留的）是錢的原因：回答公開的功能要分得出來、只給本人；暫停、正在做另一份不是。"""
+        self.spend(9.9)
+        self.assertIsInstance(await self.open(), cd.MoneyRefusal)
+        kept = await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=THREAD, formats=("docx",),
+                                      title="", markdown="x", reply_targets=(), keep_usd=1.0)
+        self.assertIsInstance(kept, cd.MoneyRefusal, "替這一輪留的錢不夠也是")
+        self.switch.claude_document_mode = "off"
+        paused = await self.open()
+        self.assertEqual(cd._PAUSED, paused)
+        self.assertNotIsInstance(paused, cd.MoneyRefusal)
 
     async def test_the_reservation_is_the_cap_sum_or_what_is_left(self):
         self.upstream.scripts.append(made("file_1"))
@@ -1645,6 +1660,44 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cd._CANCELLED, await self.call(content_markdown="x"))
         self.opened.assert_not_awaited()
 
+    async def test_a_money_refusal_goes_only_to_the_asker_when_the_round_says_so(self):
+        """回答公開的那一輪：剩多少錢不交給模型（它會照原因講給整個頻道聽），原句留給功能層只給本人；沒開的那一輪
+        （乾爹串）、不是錢的原因照舊。"""
+        said = "做不了：額度不夠（剩 $0.10；做一份最少要 $0.50，還要留 $1.00 給這次的回答）"
+        self.opened.return_value = cd.MoneyRefusal(said)
+        self.assertEqual(said, await self.call(content_markdown="x"), "沒開：照舊給模型")
+        self.assertEqual([], self.round.private_notes)
+        self.round.private_money = True
+        reply = await self.call(content_markdown="x")
+        self.assertEqual("做不了：這次做不了，原因已另外告訴他", reply)
+        self.assertNotIn("額度", reply)
+        self.assertNotRegex(reply, r"[0-9$]")
+        self.assertEqual([said], self.round.private_notes)
+        self.assertIs(str, type(self.round.private_notes[0]))
+        self.opened.return_value = "做不了：正在做另一份，做好再請她做"
+        self.assertEqual("做不了：正在做另一份，做好再請她做", await self.call(content_markdown="y"), "不是錢的原因照舊")
+        self.assertEqual([said], self.round.private_notes)
+
+    async def test_a_money_refusal_after_the_notes_were_taken_or_the_round_ended_goes_to_the_callback(self):
+        """工具呼叫可能晚到：功能層已經拿走要跟回答一起送的那幾句、或這一輪已經結束，之後才來的那句交給功能層給的
+        callback，不留在沒有人會送的清單裡。"""
+        said = "做不了：額度不夠（剩 $0.10），做一份最少要 $0.50"
+        self.opened.return_value = cd.MoneyRefusal(said)
+        told: list[str] = []
+        self.round.private_money, self.round.on_private_note = True, told.append
+        await self.call(content_markdown="x")
+        self.assertEqual(([said], []), (self.round.take_private_notes(), told))
+        await self.call(content_markdown="x")
+        self.assertEqual(([], [said]), (self.round.private_notes, told), "拿走之後才來的")
+
+        ended = cd.DocumentRound(thread_id=THREAD, reply_targets=[11], private_money=True, on_private_note=told.append)
+        ended.finish([22])
+        tools = cd.DocumentTools(self.orders, feature="askai_premium", charge=self.charge, round=ended,
+                                 formats=("docx",), instructions="")
+        self.assertEqual(cd._MONEY_ELSEWHERE,
+                         await tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps({"content_markdown": "x"})))
+        self.assertEqual(([], [said, said]), (ended.private_notes, told), "這一輪結束之後才來的")
+
 
 class RoundTests(DocTestBase):
     """一輪結束或取消之後才開成的單：Hermes 叫工具的那次不會因為對話工作被叫停、使用者按取消而中斷。"""
@@ -1675,6 +1728,17 @@ class RoundTests(DocTestBase):
         await self.finish(order)
         self.assertEqual([[11, 33, 22]], [targets for targets, _, _ in self.desk.deliveries], "回覆對象接上那時的回答")
         self.assertEqual(1000.0, self.clock.now(), "沒等到上限")
+
+    async def test_a_round_that_keeps_money_private_gives_the_model_no_amount(self):
+        """真的帳：回答公開的那一輪剩的錢不夠時，模型拿到的那句沒有數字、不寫額度，剩多少、最少要多少在只給本人的那幾句。"""
+        self.spend(9.9)
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[], private_money=True)
+        reply = await self.ask(self.tools_for(round_))
+        self.assertEqual("做不了：這次做不了，原因已另外告訴他", reply)
+        (note,) = round_.private_notes
+        self.assertTrue(note.startswith("做不了：額度不夠（剩 $0.10），做一份最少要 $"), note)
+        self.assertEqual([], round_.orders)
+        self.assertEqual([], self.document_rows(), "沒有預扣")
 
     async def test_cancelling_a_round_stops_its_order_and_opens_no_more(self):
         self.upstream.scripts.append({"events": start(usage={"input_tokens": 1000, "output_tokens": 1})

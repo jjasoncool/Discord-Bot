@@ -10,6 +10,7 @@
 - `await prepare_intel_session(question=, settings=, after_fetch=, after_fetch_rules=, allowed=)` → `IntelSearchSession` 或
   None（連不上）。`allowed` 是授權表給這個功能的工具名（`sys_settings.tool_access`）；沒給＝工具表上 bot 直接用的全部。
 - `IntelSearchSession.tools`／`execute(name, arguments)`／`instructions`／`calls`：宣告、執行、使用規則、這次的呼叫紀錄。
+  `execute` 回給模型的 JSON 字串；讀全文還有下一頁時帶翻頁提示 `page_note`。
 - `FETCH_TOOL`：讀全文那個工具的名稱（呼叫端要對它另算輪數時用）。
 - `intel_rules(settings, after_fetch_rules=)`：怎麼用情報工具的規則（交給 Hermes 的對話也用這一份）。
 - `await ask_web_fallback(query, kind, ticket, settings=, server=)` → `WebRetrievalOutcome` 或 None：bot 自己的網搜在
@@ -27,7 +28,9 @@
   提示詞跟原本完全一樣，模型不會被要求「先查」卻沒有工具。讀全文另外加工時（`after_fetch`，/askai 附上圖上的字），
   怎麼看加工的那部分由呼叫端一起交進來（`after_fetch_rules`），接在情報規則後面：不講的話模型不知道讀全文拿得到
   圖上的字，沒讀全文就說「看不到圖」
-- 結果整理成精簡的 JSON 給模型：只留回答用得到的欄位；全文截斷（論壇留言很長，也是任何人都能寫的內容）
+- 結果整理成精簡的 JSON 給模型：只留回答用得到的欄位；全文截斷（論壇留言很長，也是任何人都能寫的內容）。
+  讀全文的翻頁提示（`page_note`：後面還沒讀的是內文還是推文、留言）照留，排在 `text` 前面，也在 `after_fetch`
+  接上的欄位（讀圖附上的字）前面：模型照順序讀，排在長內文後面容易被略過
 - search 的原句一律換成使用者真正問的那句：搜尋端的重新排序要讀自然語言的問句才準，模型自己填的會跟著它改寫的
   查詢字一起變（不認得的新角色名被換成別的角色），排序就照錯的名字排
 - 任何失敗（參數錯、工具不存在、逾時、搜尋端錯誤）都轉成 `{"error": ...}` 回給模型，不讓整個回答中斷
@@ -152,7 +155,7 @@ class IntelSearchSession:
             "id": data.get("id"), "title": data.get("title"), "url": data.get("url"),
             "source_label": meta.get("source_label"), "official": meta.get("official"),
             "published_at": meta.get("published_at"), "page": data.get("page"),
-            "total_pages": data.get("total_pages"), "text": text,
+            "total_pages": data.get("total_pages"), "page_note": data.get("page_note"), "text": text,
         }
         return {key: value for key, value in doc.items() if value not in (None, "")}
 

@@ -41,14 +41,15 @@
     每筆先算一次）。
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數、今天的額度（主控台）。
   - `usage_by_refs(refs, *, workspace=SPONSOR)` → `RefUsage`：那個工作區裡這幾個 `ref`（乾爹串的 id、Hermes 的工作編號）
-    各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串花費、研究結算用）。
+    各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串的花費）。
   - `last_used`：最近一次結算或總覽算到的各對象（`pool`＝這期總額、`user:<id>`）→（已用, 上限）；`last_budget`：最近一次
     算到的 `BudgetToday`。狀態面板讀這兩個，不必查資料庫。
   - `areserve`、`areserve_up_to`、`asettle`、`asettle_reserved`、`arelease`、`aspent`、`abudget_today`、
     `aweb_searches_today`、`asummary`、`aspent_by_refs`、`ausage_by_refs`：同上，丟到這裡自己的單一執行緒跑。`asettle`、
     `asettle_reserved` 另外把這期總額新跨過的門檻通知群主（狀態面板「Claude 預算」那一項）；個人的門檻交回呼叫端轉告那位乾爹。
 - `QuotaExceeded.describe()`：哪個額度不夠、還剩多少的一句話（轉告 Hermes、寫 log 用）。
-- `personal_notices(notices, user_id)`、`notice_line(notice)`：挑出某位乾爹自己的門檻、給他看的一句話。
+- `personal_notices(notices, user_id)`、`notice_line(notice)`：挑出某位乾爹自己的門檻、給他看的一句話；
+  `notice_lines(notices, user_id)`：兩步接起來，他自己的門檻各一句（轉告本人的地方都用它）。
 - `get_ledger()`：bot 共用的那一本帳。
 - `billing_day()`／`set_billing_day(day)`：結算日（1～31）讀寫；`billing_day_set()`：群主設過沒有（狀態面板沒設就標黃）。
 - `ClaudeLedger.anote_credit_out()`：Anthropic 回「額度不足」時叫：帳上這期還沒用到總額就通知群主。
@@ -969,6 +970,11 @@ def notice_line(notice: Notice) -> str:
         return f"你這期的乾爹額度用完了（{used}／{limit}），下次結算日之後才能再用高階模型。"
     when = "今天" if notice.relaxed else "這期"
     return f"你{when}的乾爹額度已用到 {notice.ratio:.0%}（{used}／{limit}）。"
+
+
+def notice_lines(notices: Iterable[Notice], user_id: Any) -> list[str]:
+    """這位乾爹自己的門檻，各換成給他看的一句（`personal_notices` 再 `notice_line`）；沒有回空清單。"""
+    return [notice_line(notice) for notice in personal_notices(notices, user_id)]
 
 
 def get_ledger() -> ClaudeLedger:

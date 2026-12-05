@@ -89,3 +89,16 @@ if _TEST_RUN:
 import unittest  # noqa: E402
 
 timing_sensitive = unittest.skipIf(os.environ.get("APP_STARTUP_GATE") == "1", "靠真實時間，啟動 gate 不跑；手動與 CI 照跑")
+
+
+def assert_only_in_debug(case, records, words, summary):
+    """守「查詢字、網址只記在 DEBUG」：`records` 是 `assertLogs(..., "DEBUG")` 收到的紀錄。INFO 以上要有含 `summary`
+    的那行摘要（拆行，不是整行降級），而且不含 `words` 的任何一個；DEBUG 那幾行要有每一個。"""
+    import logging
+
+    above = [r.getMessage() for r in records if r.levelno >= logging.INFO]
+    debug = "\n".join(r.getMessage() for r in records if r.levelno < logging.INFO)
+    case.assertTrue([line for line in above if summary in line], f"INFO 以上要留「{summary}」那行摘要：{above}")
+    for word in words:
+        case.assertFalse([line for line in above if word in line], f"「{word}」不該記在 INFO 以上：{above}")
+        case.assertIn(word, debug, f"「{word}」要記在 DEBUG")

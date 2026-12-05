@@ -20,6 +20,11 @@
   所以也落在這裡）；有結果或直接答案就不算，引擎都回了卻查不到也不算。Claude 網搜備援只在這種時候用。
 - 壞的原因看起來是一時的（`worth_retry`：逾時、連不上、5xx、有引擎只是慢）時由 `search.search_web` 隔幾秒重查一次：
   逾時的引擎會被 SearXNG 暫停幾秒，馬上重查一定又沒回應（秒數見 `AskAIWebSettings.retry_delay_seconds`）。
+- 網路搜尋（這個資料夾）的 log：INFO、WARNING 只記筆數、耗時、引擎狀態、原因，查詢字另記一行 DEBUG；出錯時只記例外的
+  種類（`_error_kind`），例外本身只進 DEBUG：aiohttp 的例外字串常帶整個網址，網址裡的 q= 就是查詢字。search-mcp 替
+  Hermes 查的字（乾爹串、/askai 高階）也從這裡過，這裡不把它們記進正式的 log（INFO 以上）。給了 `logger_override` 的
+  記在那個 logger 底下（工具模式與 search-mcp 是 `llm.retrievers.web.tools`；/askai 關鍵字模式是
+  `commands.llm_commands`，它自己本來就在 INFO 記查詢字）。怎麼臨時開 DEBUG 見 `llm.mcp_server` 的模組說明。
 
 例外與決策：
 - 被擋的引擎：SearXNG 在回應的 `unresponsive_engines` 寫出哪個引擎沒回應、為什麼。真人驗證、限流、拒絕存取這類
@@ -36,6 +41,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import re
 import time
@@ -62,6 +68,17 @@ _blocked_until: dict[str, float] = {}
 #: 這些原因代表對方擋了我們，不是一時連不上（逾時、連線錯誤照常重試）。SearXNG 自己暫停的會寫「Suspended: 原因」
 #: ——逾時、HTTP 錯誤也會被它暫停幾秒（Suspended: timeout），所以看原因本身，不能看到 Suspended 就算被擋
 _BLOCK_MARKERS = ("captcha", "too many requests", "access denied")
+
+
+def _error_kind(exc: BaseException) -> str:
+    """WARNING 那行記的錯誤：例外的種類，加上不含網址的原因（HTTP 狀態、系統錯誤代碼）。系統錯誤的說明文字不用：
+    aiohttp 送請求失敗時會把整個網址寫進去。"""
+    kind = type(exc).__name__
+    if isinstance(exc, aiohttp.ClientResponseError) and exc.status:
+        return f"{kind}（HTTP {exc.status}）"
+    if isinstance(exc, OSError) and exc.errno in errno.errorcode:
+        return f"{kind}（{errno.errorcode[exc.errno]}）"
+    return kind
 
 
 def _usable_engines(engines: str) -> tuple[str, list[str]]:
@@ -379,12 +396,8 @@ async def fetch_web_results(
                 if resp.status != 200:
                     body = await resp.text()
                     meta["error"] = f"http_{resp.status}"
-                    log.warning(
-                        "SearXNG HTTP %s: %s (query=%s)",
-                        resp.status,
-                        body[:200],
-                        question[:80],
-                    )
+                    log.warning("SearXNG HTTP %s: %s", resp.status, body[:200])
+                    log.debug("SearXNG HTTP %s 的查詢 query=%s", resp.status, question[:80])
                     meta["elapsed_ms"] = int((time.monotonic() - started) * 1000)
                     return WebRetrievalOutcome(results=[], meta=meta)
 
@@ -392,21 +405,20 @@ async def fetch_web_results(
     except asyncio.TimeoutError:
         meta["error"] = "timeout"
         meta["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-        log.warning(
-            "SearXNG timeout after %.1fs (query=%s)",
-            settings.timeout_seconds,
-            question[:80],
-        )
+        log.warning("SearXNG timeout after %.1fs", settings.timeout_seconds)
+        log.debug("SearXNG timeout 的查詢 query=%s", question[:80])
         return WebRetrievalOutcome(results=[], meta=meta)
     except aiohttp.ClientError as exc:
         meta["error"] = f"client_error:{type(exc).__name__}"
         meta["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-        log.warning("SearXNG client error: %s (query=%s)", exc, question[:80])
+        log.warning("SearXNG client error: %s", _error_kind(exc))
+        log.debug("SearXNG client error 的查詢 query=%s：%s", question[:80], exc)
         return WebRetrievalOutcome(results=[], meta=meta)
     except Exception as exc:
         meta["error"] = f"unexpected:{type(exc).__name__}"
         meta["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-        log.warning("SearXNG unexpected error: %s (query=%s)", exc, question[:80])
+        log.warning("SearXNG unexpected error: %s", _error_kind(exc))
+        log.debug("SearXNG unexpected error 的查詢 query=%s：%s", question[:80], exc)
         return WebRetrievalOutcome(results=[], meta=meta)
 
     meta["elapsed_ms"] = int((time.monotonic() - started) * 1000)
@@ -448,15 +460,15 @@ async def fetch_web_results(
 
     meta["result_count"] = len(normalized)
     log.info(
-        "SearXNG ok: %d results、%d answers in %dms (engines=%s 略過=%s 沒回應=%s query=%s)",
+        "SearXNG ok: %d results、%d answers in %dms (engines=%s 略過=%s 沒回應=%s)",
         len(normalized),
         len(answers),
         meta["elapsed_ms"],
         effective_engines,
         skipped_engines or "-",
         [name for name, _ in meta["unresponsive_engines"]] or "-",
-        question[:80],
     )
+    log.debug("SearXNG ok 的查詢 engines=%s query=%s", effective_engines, question[:80])
     return WebRetrievalOutcome(results=normalized, meta=meta, answers=answers)
 
 

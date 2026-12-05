@@ -4,7 +4,8 @@
 架構定位：AI 功能（`llm.sponsor`）。依賴 `services.hermes_jobs`（工作表、跑一件）、`services.claude_usage`（已用多少、
   每件花費、門檻的話）、`services.llm_service`（Claude 用不用得了）、`llm.storage.sponsor_store`（這串是誰的、用哪顆模型）、
   `llm.retrievers.web`（來源那一行）、`utils.hot_files`（給 Hermes 的規則）、`utils.discord_members`（誰是群主）、
-  `sys_settings`（含授權表 `tool_access`）。貼回串裡由上層交進來（`post(thread_id, text)`），這裡不認 Discord 物件。
+  `utils.user_dates`（題目裡的時間詞）、`sys_settings`（含授權表 `tool_access`）。貼回串裡由上層交進來
+  （`post(thread_id, text)`），這裡不認 Discord 物件。
   上層：`commands.sponsor_commands`（`/research` 指令、確認與取消按鈕、刪串、啟動時叫 `recover` 並開工作者）。
 
 介面：
@@ -32,8 +33,11 @@
 - 開跑前再看一次這一串還在、還是同一個人的（串刪了就取消、不跑）。給 Hermes 的題目前面加今天的日期，「最近」「上週」
   照今天換成日期範圍（表上的題目與報告標題照原樣）。放行的工具照授權表的 research 那列（下單的是群主算 owner、其他算
   sponsor）登記給轉送端點。
-- 一次一件（Hermes 那邊夜間工作另外一件）；交辦研究排在夜間前面、先來先跑。開跑後出了任何錯（不是取消）都盡力收掉
-  Hermes 那邊、標成失敗、在串裡說一句，不讓那件卡在「跑著」。
+- 一次一件（Hermes 那邊夜間工作另外一件）；交辦研究排在夜間前面、先來先跑。跑一件與記進工作表走
+  `hermes_jobs.run_recorded`：交給 Hermes 那一步出了任何錯（不是取消）都盡力收掉 Hermes 那邊、標成失敗、在串裡說一句，
+  不讓那件卡在「跑著」。題目組不出來的那件也標失敗、說一句，不讓它一直排在最前面。報告在記完之後才組：組不出來不改
+  那件記好的結果，照原樣貼報告（沒有報告就說一句），本人新跨過的門檻、用到的 Claude 網搜來源照樣附上（附不上的那行
+  就算了，不讓退路再出錯）。
 - 報告：只有 `JobResult.answered` 的才是報告（Hermes 說做完、有字、轉送端點沒記沒送成的原因、也沒被 Claude 擋下），
   照原樣貼、加一行標題；其他的說一句為什麼、已花多少。Hermes 遇到錯誤（額度用完、暫停、連不上）會自己收尾成一般的
   回答，只看狀態會把那段英文的錯誤說明當成報告貼出去；被叫停的 run 沒有報告。最後附本人新跨過的額度門檻、用到的 Claude 網搜來源。花費照 Hermes 那件記到的；結算沒寫完時
@@ -54,16 +58,16 @@ from llm.prompt.prompt_builder import today_label
 from llm.retrievers.web import source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError
 from llm.sponsor.thread_chat import REASON_PERSON_DAY_QUOTA, REASON_PERSON_QUOTA
-from services.claude_usage import (SPONSOR, BudgetToday, Charge, LedgerError, get_ledger, notice_line, personal_notices,
-                                   relaxed_next)
+from services.claude_usage import SPONSOR, BudgetToday, Charge, LedgerError, get_ledger, notice_lines, relaxed_next
 from services.hermes_jobs import (HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec, interrupt_running,
-                                  unspent_promises)
+                                  run_recorded, unspent_promises)
 from sys_settings import switches, tool_access
 from sys_settings.paths import PROMPTS_DIR
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils import hot_files
 from utils.discord_members import bot_owner_id
+from utils.user_dates import time_words, word_range
 
 logger = logging.getLogger(__name__)
 
@@ -134,11 +138,11 @@ def research_tools(user_id: Optional[str]) -> frozenset[str]:
 def dated_topic(topic: str, now: datetime) -> str:
     """交給 Hermes 的題目：前面加今天的日期，題目裡有「最近」「上週」就換成日期範圍（Hermes 不知道今天幾號）。"""
     lines = [f"今天是 {today_label(now)}。"]
-    if "最近" in topic:
-        lines.append(f"「最近」指 {(now - timedelta(days=_RECENT_DAYS)):%Y-%m-%d}～{now:%Y-%m-%d}。")
-    if "上週" in topic or "上周" in topic:
-        monday = (now - timedelta(days=now.weekday() + 7)).date()
-        lines.append(f"「上週」指 {monday:%Y-%m-%d}～{monday + timedelta(days=6):%Y-%m-%d}。")
+    found = time_words(topic)
+    for word in ("最近", "上週"):
+        if word in found:
+            start, end = word_range(word, now.date(), recent_days=_RECENT_DAYS)
+            lines.append(f"「{word}」指 {start:%Y-%m-%d}～{end:%Y-%m-%d}。")
     return "\n".join(lines) + "\n\n" + topic
 
 
@@ -362,45 +366,43 @@ class Research:
                                     finished_at=self.now())
             logger.info("交辦研究 %s 的串不在了，取消", job.job_id)
             return
-        if not await asyncio.to_thread(self.jobs.update, job.job_id, expect="queued", status="running",
-                                       started_at=self.now()):
-            return    # 被取消了，或別的工作者拿走了
-        run_id: list[str] = []
-
-        async def save_run_id(value: str) -> None:
-            run_id.append(value)
-            try:
-                await asyncio.to_thread(self.jobs.update, job.job_id, run_id=value)
-            except HermesStoreError as exc:   # 只有重啟時收掉 Hermes 那邊要用；記不進去不影響這一件
-                logger.warning("交辦研究：%s 的 run id 記不進工作表：%s", job.job_id, exc)
-
         try:
             spec = JobSpec(job_id=job.job_id, charge=Charge(SPONSOR, "research", user_id=job.user_id, ref=job.job_id),
                            model=job.model, budget_usd=job.budget_usd, max_seconds=job.max_seconds,
                            input=dated_topic(job.topic or "", self.now()),
                            instructions=hot_files.read_text(RULES_PATH, label="交辦研究規則") or None,
                            allowed_tools=research_tools(job.user_id))
-            result = await self.runner.run(spec, on_started=save_run_id)
-            spent = result.spent_usd if result.cost_complete else await self._ledger_spent(job.job_id, result.spent_usd)
-            done = result.answered
-            report = self._report(job, result.output if done else None,
-                                  _unfinished_reason(result.status, result.failure, result.refusal), spent,
-                                  result.notices, result.sources)
-            status, outcome = ("done" if done else "failed"), result.status
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # 邊界：開跑後出了任何錯都要收尾，不讓這件卡在「跑著」、額度一直被預留
-            logger.exception("交辦研究 %s 跑的時候出錯", job.job_id)
-            await self.runner.cleanup(job.job_id, run_id=run_id[0] if run_id else None)
-            spent = await self._ledger_spent(job.job_id, 0.0)
-            report = self._report(job, None, _UNFINISHED["error"], spent, [], [])
-            status, outcome = "failed", "error"
+        except Exception:  # 邊界：題目組不出來就標失敗、說一句；留在排著會一直排最前面，後面的研究都跑不了
+            logger.exception("交辦研究 %s 的題目組不出來", job.job_id)
+            if await asyncio.to_thread(self.jobs.update, job.job_id, expect="queued", status="failed", topic=None,
+                                       spent_usd=0.0, result="error", finished_at=self.now()):
+                await self._post(job, self._report(job, None, _UNFINISHED["error"], 0.0, [], []))
+            return
+        if not await asyncio.to_thread(self.jobs.update, job.job_id, expect="queued", status="running",
+                                       started_at=self.now()):
+            return    # 被取消了，或別的工作者拿走了
+        # 出錯也不往外丟：工作者接著跑下一件，那件已經標失敗、照用量帳記了花費
+        run = await run_recorded(self.jobs, self.runner, spec, usage=self._usage, now=self.now, reraise=False,
+                                 label="交辦研究", log=logger)
+        logger.info("交辦研究 %s 結束 status=%s usd=%.4f", job.job_id, run.outcome, run.spent_usd)
+        result = run.result
+        if result is None:
+            output, reason, notices, sources = None, _UNFINISHED["error"], [], []
+        else:
+            output = result.output if result.answered else None
+            reason = _unfinished_reason(result.status, result.failure, result.refusal)
+            notices, sources = result.notices, result.sources
         try:
-            await asyncio.to_thread(self.jobs.update, job.job_id, expect="running", status=status, topic=None,
-                                    spent_usd=spent, result=outcome, finished_at=self.now())
-        except HermesStoreError as exc:   # 報告照貼；這一列留在 running，下次重啟會標成中斷
-            logger.warning("交辦研究：%s 的結果寫不進工作表：%s", job.job_id, exc)
-        logger.info("交辦研究 %s 結束 status=%s usd=%.4f", job.job_id, outcome, spent)
+            report = self._report(job, output, reason, run.spent_usd, notices, sources)
+        except Exception:  # 邊界：結果已經記進工作表；報告組不出來時照原樣貼報告（沒有就說一句），工作者照樣接下一件
+            logger.exception("交辦研究 %s 的報告組不出來", job.job_id)
+            report = output.strip() if output else f"這次研究沒做完，已花 ${run.spent_usd:.2f}。"
+            # 個人門檻每期只講一次、這次沒貼就不會再講；用到 Claude 網搜要附來源。各自盡量附，附不上的那行就算了
+            for lines in (lambda: notice_lines(notices, job.user_id), lambda: [source_note(sources)] if sources else []):
+                try:
+                    report += "".join(f"\n-# {note}" for note in lines())
+                except Exception:  # 邊界：退路不能再丟例外，報告照樣貼
+                    logger.exception("交辦研究 %s 報告組不出來時，附註也附不上", job.job_id)
         await self._post(job, report)
 
     def _report(self, job: HermesJob, output: Optional[str], reason: str, spent: float, notices, sources) -> str:
@@ -410,17 +412,22 @@ class Research:
             body = f"**交辦研究：{title}**\n{output.strip()}"
         else:
             body = f"**交辦研究：{title}**\n這次研究沒做完：{reason}。已花 ${spent:.2f}。"
-        notes = [notice_line(n) for n in personal_notices(notices, job.user_id)]
+        notes = notice_lines(notices, job.user_id)
         if sources:
             notes.append(source_note(sources))
         return body + "".join(f"\n-# {note}" for note in notes)
 
-    async def _ledger_spent(self, job_id: str, fallback: float) -> float:
+    async def _usage(self, job_id: str):
+        """用量帳上這件的一筆（有 `usd`）；沒有、讀不到回 None。"""
         try:
-            return (await self.ledger.aspent_by_refs([job_id])).get(job_id, fallback)
+            return (await self.ledger.ausage_by_refs([job_id], workspace=SPONSOR)).get(job_id)
         except LedgerError as exc:
             logger.warning("交辦研究：讀不到 %s 的花費：%s", job_id, exc)
-            return fallback
+            return None
+
+    async def _ledger_spent(self, job_id: str, fallback: float) -> float:
+        usage = await self._usage(job_id)
+        return usage.usd if usage is not None else fallback
 
     async def _post(self, job: HermesJob, text: str) -> None:
         if job.thread_id is None:

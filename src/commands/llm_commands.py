@@ -75,7 +75,7 @@ from services.claude_documents import (
     DOCUMENT_FEATURE, DocumentRound, DocumentTools, document_note, document_offer, document_settings, format_labels,
     get_document_orders,
 )
-from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_line, personal_notices
+from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_lines
 from services.llm_proxy import claude_web_fallback
 from services.hermes_jobs import HermesJobs, JobResult, JobSpec
 from services.llm_service import (
@@ -136,6 +136,8 @@ ASKAI_THINKING = "🔄 AI 思考中，請耐心等候..."
 ASKAI_QUEUED = "⏳ 線上模型這時候比較忙，排隊中…輪到你會自動開始。"
 #: 在乾爹串裡用 /askai 的回話：串的內容不能進 /askai 的紀錄
 IN_SPONSOR_THREAD = "這裡是乾爹串，直接在串裡問就好，不用 /askai。"
+#: 只給本人的那則改私訊時，開頭指回那題的一行
+_ASKAI_DM_HEAD = "/askai：{link}"
 
 
 class _AskaiQueueItem(NamedTuple):
@@ -1301,7 +1303,7 @@ class LLMCommands(commands.Cog):
             if docs is not None:
                 notes += [document_note(order) for order in docs.orders if not order.desk_called]
             if attempt is not None:
-                private += [notice_line(n) for n in personal_notices(attempt.notices, interaction.user.id)]
+                private += notice_lines(attempt.notices, interaction.user.id)
             # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫，交給 Hermes 的記在 claude）
             sources = [] if result.error_kind else fallback_sources(
                 [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])],
@@ -1311,8 +1313,16 @@ class LLMCommands(commands.Cog):
             # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
             reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
             await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes, sent=sent)
+            if docs is not None:
+                # 開單時跟錢有關的拒絕（剩多少、最少要多少）：模型只知道做不了，原句跟門檻一起只給本人；
+                # 這之後才來的由那一輪自己送
+                private += docs.take_private_notes()
             if private:
-                await interaction.followup.send("\n".join(f"-# {line}" for line in private), ephemeral=True)
+                # 互動過期（排很久、回答很長）就私訊
+                await askai_documents.tell_privately(interaction.client, interaction, interaction.user.id,
+                                                     [f"-# {line}" for line in private], what=f"/askai {trace_id}",
+                                                     pointer=askai_documents.channel_pointer(
+                                                         interaction.channel_id, head=_ASKAI_DM_HEAD))
         except asyncio.CancelledError:
             # 這裡只有 bot 停機會丟它（按取消、連帶取消都是回 None）：這一輪的單留在表上給重啟收尾，不放行也不取消
             stopping = True
