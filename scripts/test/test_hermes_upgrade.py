@@ -30,7 +30,9 @@
   照著做，data/hermes 這個資料夾本身還在（bot 掛著它），內容與檔案權限回到升級前，新版留下的東西搬進備份資料夾；
   那幾行寫明只做一次（做第二次會蓋掉第一次搬開的東西）
 - 做完的最後幾行：備份在哪、裡面有金鑰與還沒刪的對話、7 天內刪、不要 prune、怎麼退回、升級完自己看的四樣
-  （Hermes 的 log、機器人狀態的重測、在乾爹串問一題、私訊的通知；版本有沒有變都印同樣幾行）
+  （Hermes 的 log、機器人狀態的重測、在乾爹串問一題、私訊的通知；版本有沒有變都印同樣幾行）；問一題之後看的是
+  bot log 記的少了授權的工具與又帶回來的（兩句一起印、看先後）、對話 profile 的 agent.log 有沒有 mcp__ 工具的紀錄，
+  並講明 bot log 的「工具=[…]」不能拿來判斷
 - `--dry-run` 只跑 `check` 也跑的查詢、不建任何東西，印出會做的每一步；印的指令就是真的會跑的那幾個
 - 每個指令都有時限、都在 repo 底下跑、不等鍵盤；停容器的時限比給 Hermes 收尾的秒數長、拉映像至少一刻鐘；
   docker 與 tar 自己的進度上畫面，資料夾裡的檔案內容與查詢的錯誤輸出不上畫面；剩餘空間量的是 data/ 那顆磁碟
@@ -41,7 +43,7 @@
   `test` 子指令只跑測試、回 0／1；經 `Config.for_repo` 才拿到真的那隻，直接建的 Config 一律算沒過
 - 真的那隻：用現在的 python 開子行程、不寫 __pycache__、有時限；名字列出失敗、出錯、import 不起來的測試與略過的原因；
   找不到檔、沒跑完、子行程半路死掉、一個測試都沒有都算沒跑成；在它開的子行程裡再被叫到時不再往下跑
-- 腳本寫死的服務、容器名稱與 compose 檔一致
+- 腳本寫死的服務、容器名稱與 compose 檔一致；做完那幾行叫群主 grep 的那兩句，bot 的原始碼裡還有
 - 跟 bot 的約定：照腳本自己組的指令真的進 bot 容器問一次（只讀），時段印 free 或認得的時段名稱、版本照版本號的樣子；
   docker 不能用、bot 不是 healthy（版本那項：Hermes 沒在跑）時略過並寫原因
 
@@ -1101,22 +1103,34 @@ class UpgradeTests(TreeCase):
         for line in (self.folder / "ROLLBACK.txt").read_text(encoding="utf-8").splitlines():
             self.assertIn(f"    {line}", lines, "退回的那幾行整段印出來")
         self.assertNoPlainUpWarning()
-        after = lines[-5:]
+        after = lines[-len(hu.after_lines(self.cfg)):]
         self.assertIn("自己看", after[0])
-        for line, words in zip(after[1:], (("docker logs hermes --since 5m", "錯誤", "遷移"),
-                                           ("機器人狀態", "全部重測", "「Claude API」", "綠"),
-                                           ("乾爹串", "查資料"), ("私訊", "認不出是哪件工作"))):
+        items: list[str] = []
+        for line in after[1:]:
+            if re.match(r"  \d\. ", line):
+                items.append(line)
+            else:
+                items[-1] += "\n" + line
+        chat_log = str(self.data / "profiles" / "chat" / "logs" / "agent.log")
+        self.assertEqual(len(items), 4, items)
+        for item, words in zip(items, (("docker logs hermes --since 5m", "錯誤", "遷移"),
+                                       ("機器人狀態", "全部重測", "「Claude API」", "綠"),
+                                       ("乾爹串", "查資料", "docker logs discord-bot",
+                                        "grep -E '少了授權給這件的工具|請求又帶了'", "後面沒有它的「又帶了」",
+                                        "沒印東西不算沒事", "工具=[…]", "不能拿來判斷", chat_log, "mcp__"),
+                                       ("私訊", "認不出是哪件工作"))):
             for word in words:
-                self.assertIn(word, line)
+                self.assertIn(word, item)
 
     def test_the_closing_lines_are_the_same_whatever_happened_to_the_version_and_name_this_service(self):
         self.assertEqual(self.upgrade(), 0, self.text)
-        self.assertEqual(hu.after_lines(self.cfg), self.lines[-5:])
+        closing = len(hu.after_lines(self.cfg))
+        self.assertEqual(hu.after_lines(self.cfg), self.lines[-closing:])
         self.docker.container, self.docker.local = OLD_IMAGE, OLD_IMAGE
         self.cfg.now = lambda: NOW.replace(second=31)
         self.docker.versions[NEW_IMAGE] = "0.22.5"
         self.assertEqual(self.upgrade(), 0, self.text)
-        self.assertEqual(hu.after_lines(self.cfg), self.lines[-5:], "版本號沒變、只換映像也一樣要看")
+        self.assertEqual(hu.after_lines(self.cfg), self.lines[-closing:], "版本號沒變、只換映像也一樣要看")
         self.assertIn("docker logs agent --since 5m", "\n".join(hu.after_lines(dataclasses.replace(self.cfg, service="agent"))),
                       "看 log 的指令寫的是這個部署的服務名稱")
 
@@ -1486,7 +1500,7 @@ class RunCommandTests(unittest.TestCase):
 
 
 class DeploymentTests(unittest.TestCase):
-    """腳本寫死的名字要跟 compose 檔一致。"""
+    """腳本寫死的名字要跟 compose 檔一致；叫群主 grep 的那兩句要跟 bot 記的一致。"""
 
     def test_names_match_the_compose_file(self):
         text = (hu.REPO_ROOT / "docker-compose.yaml").read_text(encoding="utf-8")
@@ -1495,6 +1509,11 @@ class DeploymentTests(unittest.TestCase):
                        f"container_name: {cfg.bot}\n", f"container_name: {cfg.search}\n",
                        "source: ./data/hermes"):
             self.assertIn(needed, text)
+
+    def test_the_bot_still_logs_the_phrases_the_closing_lines_grep_for(self):
+        text = (hu.REPO_ROOT / "src" / "services" / "llm_proxy.py").read_text(encoding="utf-8")
+        for phrase in (hu.CHAT_TOOL_GAP_LOG, hu.CHAT_TOOL_BACK_LOG):
+            self.assertIn(phrase, text, "bot 改了這句，群主 grep 起來永遠是空的、會當成沒事")
 
 
 #: bot 的 busy_hours 會印的時段名稱（時間照設定，所以只比對樣子）

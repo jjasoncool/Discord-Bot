@@ -93,7 +93,8 @@
     整件拒絕、通知群主、記成 `chat_tools` 沒送成；工具表上有、這件不放行的（授權表沒給、這則關掉的功能）轉送前拿掉
     （Hermes 開 run 時不能逐件選工具）。Hermes 替 search-mcp 與 bot 的條目自動加的 resources、prompts 通用工具
     （`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算工具表以外。反過來這件授權了、請求裡卻沒有的（Hermes 對話設定的 include
-    少了、或還沒接上那個工具端點）不擋，記進 `CHAT_TOOL_GAPS`：bot 看不到 Hermes 的設定檔，只能從請求看。
+    或 platform_toolsets.api_server 少了、或還沒接上那個工具端點）不擋，記進 `CHAT_TOOL_GAPS`：bot 執行時不讀 Hermes 的
+    設定檔，只能從請求看。
   - 交辦研究、夜間（`tool_check="enforce_default"`，Hermes 預設 profile）：`mcp__` 開頭、這件不放行的（授權表沒給的、
     別的條目的、Hermes 自動加的通用工具）轉送前拿掉；Hermes 內建的只放行 `HermesSettings.default_builtin_tools`（技能、
     待辦），其他的整件拒絕、通知群主、記成 `default_tools` 沒送成（記憶、搜 session 會把一位乾爹的資料帶給別人）。
@@ -871,7 +872,8 @@ class ChatToolGaps:
             self._gaps[name] = ToolGap(gap.name, gap.label, gap.bot_tool, gap.since, now)
         if new:
             logger.warning("Claude 轉送：對話工作的請求少了授權給這件的工具 %s（bot 剛重啟時是 Hermes 還沒接回 bot 的工具端點，"
-                           "幾分鐘內會好；一直少就看 Hermes 對話設定的 include）job=%s", "、".join(new), job_id)
+                           "幾分鐘內會好；一直少就看 Hermes 對話設定的 include 與 platform_toolsets.api_server）job=%s",
+                           "、".join(new), job_id)
         if back:
             logger.info("Claude 轉送：對話工作的請求又帶了 %s job=%s", "、".join(back), job_id)
 
@@ -1535,9 +1537,9 @@ class ClaudeRelay:
         return None
 
     def _watch_chat_tools(self, body: Mapping[str, Any], job: RelayJob, job_id: str) -> None:
-        """對話工作：這次請求帶的工具跟這件授權的比，少了的記進 `tool_gaps`。Hermes 對話設定的 include 少了工具、或還沒
-        接上某個工具端點，請求裡就沒有那個工具；bot 看不到 Hermes 的設定檔，只能從請求看。不帶工具、對話裡又叫過工具的
-        是輪數用完要它總結的那次，不判斷（`ChatToolGaps`）。"""
+        """對話工作：這次請求帶的工具跟這件授權的比，少了的記進 `tool_gaps`。Hermes 對話設定的 include 或
+        platform_toolsets.api_server 少了、或還沒接上某個工具端點，請求裡就沒有那個工具；bot 執行時不讀 Hermes 的設定檔，
+        只能從請求看。不帶工具、對話裡又叫過工具的是輪數用完要它總結的那次，不判斷（`ChatToolGaps`）。"""
         offered = set(_tool_names(body)) - {""}
         if offered or not _called_tools(body.get("messages")):
             self.tool_gaps.observe(allowed=job.allowed_tools, offered=offered,

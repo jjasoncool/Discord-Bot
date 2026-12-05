@@ -778,7 +778,7 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
 
     def test_missing_chat_tools_turn_yellow_only_when_they_stay_missing(self):
         """Hermes 對話的請求少了授權的工具：剛少（bot 剛重啟、Hermes 還沒接回 bot 的工具）只列出來、不標黃；同一個工具
-        連著少超過 10 分鐘才黃，說是 include 少了還是工具端點沒接上；帶回來就解除；紅不會被蓋成黃。"""
+        連著少超過 10 分鐘才黃，說是設定（include、api_server）少了還是工具端點沒接上；帶回來就解除；紅不會被蓋成黃。"""
         self.state.update(ok_at=self.wall)
         self.see("mcp__intel__search", "mcp__intel__read_webpage")
         status = admin_status.claude_api_status(None)
@@ -795,7 +795,9 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("bot 剛重啟", status.text, "剛少的不是 bot 的工具，不講 bot 重啟")
         self.wall += 11 * 60
         self.see("mcp__intel__search")
-        self.assertIn("include", admin_status.claude_api_status(None).text, "讀網頁也一直少：看設定的 include")
+        text = admin_status.claude_api_status(None).text
+        self.assertIn("include", text, "讀網頁也一直少：看設定的 include")
+        self.assertIn("platform_toolsets.api_server", text, "api_server 沒列那個條目也是整組都少")
         self.state.update(error_kind="credit", error_at=self.wall + 1, alert=True)
         self.assertEqual("alert", admin_status.claude_api_status(None).level)
         self.state.update(ok_at=self.wall + 2)

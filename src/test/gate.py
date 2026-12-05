@@ -23,6 +23,8 @@ GATE_MODULES = [
     "test.test_channel_config",          # config.json 讀寫
     "test.test_llm_runtime_config_loader",  # LLM runtime 設定載得起來
     "test.test_logger_config",           # logging.json 載得起來、logger 名稱都對得到東西
+    # Hermes 對話 profile 的 api_server 列了每個 MCP 條目；include 那項對的是熱改的授權表，對不上不該讓 bot 起不來
+    "test.test_tool_access.HermesChatConfigTests.test_the_api_server_toolsets_name_every_mcp_entry",
 ]
 
 

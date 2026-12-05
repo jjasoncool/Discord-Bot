@@ -18,8 +18,10 @@
     交辦研究下單的是群主時照群主那列
   - 開關關掉拿不到、授權表沒給的開關開著也拿不到（/askai、高階交給 Hermes、乾爹串、插話）；關鍵字模式的網搜也照授權表
   - 情報客戶端只給 bot 自己也叫同名、而且授權表有給的（網路搜尋、讀網頁不給本地模型）
-  - Hermes 對話 profile 設定的 include 聯集＝授權表給乾爹串、/askai 高階（任何對象）的聯集。discord-bot 容器沒掛
-    `config/hermes`，找不到檔案時略過：設 `HERMES_CHAT_CONFIG` 指到那個檔，或在看得到 repo 根目錄的地方跑。
+  - Hermes 對話 profile 設定的 include 聯集＝授權表給乾爹串、/askai 高階（任何對象）的聯集；`platform_toolsets.api_server`
+    列的正好是 mcp_servers 的每個條目（明寫的空清單是一個工具都不給，少列的條目整組工具都沒有）。discord-bot 容器把
+    `config/hermes` 唯讀掛在 /config/hermes（重建容器後才有）；找不到檔案時略過：設 `HERMES_CHAT_CONFIG` 指到那個檔，
+    或在看得到 repo 根目錄的地方跑。啟動 gate 只跑 api_server 那項：include 那項連著群主熱改的授權表，對不上不擋啟動。
     執行時轉送端點另外照請求核對少了哪些（`test_llm_proxy` 的 `RelayChatToolGapTests`）
   - 轉送端點照表放行與拒絕、只記不擋在 `test_llm_proxy`（`RelayChatToolTests`、`RelayRecordToolTests`）；交辦研究、夜間
     登記的放行名單在 `test_sponsor`、`test_ambient_knowledge`
@@ -626,13 +628,18 @@ def _chat_config_path():
 
 
 class HermesChatConfigTests(unittest.TestCase):
-    """Hermes 對話 profile 看得到的工具＝授權表給乾爹串、/askai 高階的：多了轉送端點會拿掉（白佔提示詞），少了乾爹用不到。"""
+    """Hermes 對話 profile 看得到的工具＝授權表給乾爹串、/askai 高階的：多了轉送端點會拿掉（白佔提示詞），少了乾爹用不到。
+    api_server 要明列每個 MCP 條目，沒列到的條目整組工具都不會給。"""
 
-    def test_the_include_lists_match_the_table(self):
+    def chat_config(self) -> dict:
         path = _chat_config_path()
         if path is None:
-            self.skipTest("看不到 config/hermes/chat/config.yaml（discord-bot 容器沒掛）；設 HERMES_CHAT_CONFIG 指到它再跑")
-        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+            self.skipTest("看不到 config/hermes/chat/config.yaml：discord-bot 容器要照 docker-compose.yaml 重建後才掛得進來；"
+                          "在別處跑設 HERMES_CHAT_CONFIG 指到它")
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    def test_the_include_lists_match_the_table(self):
+        config = self.chat_config()
         included = {f"mcp__{server}__{tool}" for server, entry in (config.get("mcp_servers") or {}).items()
                     for tool in ((entry or {}).get("tools") or {}).get("include") or []}
         granted = set()
@@ -640,6 +647,14 @@ class HermesChatConfigTests(unittest.TestCase):
             for who in tool_access.AUDIENCES:
                 granted |= tool_access.wire_names(tool_access.allowed_tools(feature, who))
         self.assertEqual(granted, included)
+
+    def test_the_api_server_toolsets_name_every_mcp_entry(self):
+        config = self.chat_config()
+        toolsets = (config.get("platform_toolsets") or {}).get("api_server")
+        self.assertIsInstance(toolsets, list, "沒寫會改用 api_server 的整組預設，帶進轉送端點會拒絕的內建工具")
+        self.assertTrue(toolsets, "明寫的空清單是一個工具都不給，連 MCP 條目也不併進來")
+        self.assertEqual(set(config.get("mcp_servers") or {}), set(toolsets),
+                         "沒列到的 MCP 條目整組工具都不會給；多列的不是這個檔的條目")
 
 
 if __name__ == "__main__":
