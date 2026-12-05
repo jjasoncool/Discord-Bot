@@ -7,7 +7,8 @@
 外部網頁、bot 的網搜轉送端點。
 
 介面（MCP 工具）：
-- `search(query, sources=, since=, until=, limit=, question=)`／`fetch(id, page=)`：情報搜尋與讀全文。
+- `search(query, sources=, since=, until=, limit=, question=)`／`fetch(id, page=)`：情報搜尋與讀全文。讀全文還有下一頁時
+  多一欄 `page_note`（排在 `text` 前面），講後面還沒讀的是內文還是推文、留言。
 - `internet_search(query, kind=)`（名稱 `INTERNET_SEARCH_TOOL`）：網路搜尋，包 /askai 同一份 `WebSearchTools`。
 - `read_webpage(url)`（名稱 `READ_WEBPAGE_TOOL`）：讀一個外部網頁的標題、轉址後的網址、純文字內文（截到
   `SEARCH_SETTINGS.webpage_max_chars`）。
@@ -19,6 +20,7 @@
 規則：
 - **stdio 模式下 stdout 是協定通道**：不能 print，log 一律寫 `mcp_server.log`（見 `main`）。
 - bot 不直接 import `services.search`：索引只掛在 search-mcp 容器、也只該有一個行程在寫。
+- 讀全文還有下一頁才回 `page_note`、排在 `text` 前面，最後一頁不加；客戶端轉給模型時不丟、不挪到 `text` 後面。
 - 網路搜尋與讀網頁只給 Hermes：/askai 與插話讀工具清單時只留 bot 自己的工具輪也叫同一個名字的（它們有自己的網路搜尋
   與輪數、額度，本地模型也不讀網頁）；哪個功能能用哪幾個照授權表（`sys_settings.tool_access`），轉送端點把關。
 - 網路搜尋的查詢字、讀網頁的網址送出前檢查群友名字：名字片段讀 bot 匯出的那份（`exported_name_parts`），還沒匯出時也當成
@@ -36,6 +38,9 @@
   - bot 自己的網搜壞掉時也叫 `internet_search`，號碼牌放在 MCP 的 `_meta`（`WEB_TICKET_META`，模型看不到、Hermes 帶不了）：
     這時不再查 SearXNG，直接打 Claude，號碼牌放進轉送請求的標頭讓 bot 照牌記帳，結果原樣交回（`outcome_payload`）
 - 讀網頁不做分頁：超過上限的截掉、標 `truncated`。每讀一頁之後每一輪都要帶著它，預算照它算，分頁會讓模型把整篇讀完。
+- 讀全文的翻頁提示（`page_note`）：只給頁數時，模型讀完第 1 頁就停，內文還沒讀完也停；PTT 的分頁又多半只是推文撐出來的，
+  所以分開講「內文還有幾頁」和「後面只剩推文、留言」。排在 `text` 前面：客戶端照欄位順序把 JSON 交給模型，排在長內文
+  後面容易被略過。
 - 常駐模式不用 token：只有本機與同一個 docker 網路連得到，另用 Host 白名單防 DNS rebinding（`http_options`）。
 """
 from __future__ import annotations
@@ -59,7 +64,7 @@ from llm.retrievers.web.tools import (
     CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WebFallback, WebSearchTools,
     claude_web_outcome, claude_web_query, outcome_payload,
 )
-from services.search import SOURCES, DocumentNotFound, IndexTooNew, SearchIndex, default_index
+from services.search import SOURCES, DocumentNotFound, FetchedDoc, IndexTooNew, SearchIndex, default_index
 from services.search.text import read_page
 from sys_settings.llm_settings import AskAIWebSettings
 from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER, NotifyServerSettings
@@ -132,7 +137,7 @@ def search(
 
 @server.tool(description=(
     "讀一份文件的全文（id 來自 search 的結果）。PTT 會附推文、巴哈會附留言。"
-    "內容太長會分頁，page 從 1 開始，回傳裡有 total_pages。"
+    "內容太長會分頁，page 從 1 開始，回傳裡有 total_pages；還有下一頁時 page_note 講後面是內文還是推文、留言。"
 ))
 def fetch(id: str, page: int = 1) -> dict[str, Any]:  # noqa: A002 — 參數名照 MCP search/fetch 慣例
     try:
@@ -140,10 +145,12 @@ def fetch(id: str, page: int = 1) -> dict[str, Any]:  # noqa: A002 — 參數名
     except _READABLE_ERRORS as exc:
         raise ToolError(str(exc)) from exc
     logger.info("fetch id=%s page=%d/%d", id, doc.page, doc.total_pages)
+    note = _page_note(doc)
     return {
         "id": doc.doc_id,
         "title": doc.title,
         "url": doc.url,
+        **({"page_note": note} if note else {}),
         "text": doc.text,
         "page": doc.page,
         "total_pages": doc.total_pages,
@@ -154,6 +161,19 @@ def fetch(id: str, page: int = 1) -> dict[str, Any]:  # noqa: A002 — 參數名
             "published_at": doc.published_at,
         },
     }
+
+
+def _page_note(doc: FetchedDoc) -> Optional[str]:
+    """還有下一頁時，講後面還沒讀的是內文還是推文、留言；最後一頁回 None。"""
+    left = doc.total_pages - doc.page
+    if left <= 0:
+        return None
+    body_left = doc.body_pages - doc.page
+    if body_left > 0:
+        replies = doc.total_pages - doc.body_pages
+        tail = f"，再後面 {replies} 頁是推文／留言" if replies else ""
+        return f"內文還沒讀完：後面還有 {body_left} 頁內文{tail}。下一頁用 page={doc.page + 1} 讀。"
+    return f"內文已讀完，後面 {left} 頁是推文／留言，要看玩家反應再用 page={doc.page + 1} 讀。"
 
 
 async def _member_name_screen(query: str) -> Optional[str]:
