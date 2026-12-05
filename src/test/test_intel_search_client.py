@@ -4,6 +4,7 @@
   - 工具清單照 search-mcp 給的（名稱、說明、參數），轉成模型看得懂的 OpenAI 格式；只給 Hermes 的網路搜尋與讀網頁濾掉
   - search 結果只給模型回答用得到的欄位；模型漏帶原句時補上使用者的原句（重新排序才準）；筆數有上限
   - fetch 的全文有長度上限；search-mcp 每頁字數不超過這個上限（被截掉的一定能翻頁讀到）
+  - 讀全文的翻頁提示（後面還有內文、或只剩推文留言）不被精簡掉，排在全文與讀圖附上的字前面；最後一頁沒有
   - 參數錯、工具不存在、搜尋端錯誤都回 `{"error": ...}` 給模型，不往外丟；每次呼叫都記下來
   - **搜尋到一半連線斷掉（服務重啟）也只是回 `{"error": ...}`**：不能變成「取消」整個 /askai
   - 服務連不上就給 None（呼叫端照原本的方式回答）；工具的使用規則跟著工具一起給（只有真的有工具時才有）
@@ -233,6 +234,28 @@ class AfterFetchTests(_IntelServerBase):
 
         alone = await prepare_intel_session(question="q", server=mcp_server.server, after_fetch_rules="【讀全文】")
         self.assertNotIn("【讀全文】", alone.instructions)      # 沒有加工就不講
+
+    async def test_the_page_note_stays_ahead_of_the_text_and_the_picture_text(self):
+        index = self.make_index(fetch_page_chars=1000)
+        mcp_server.index_provider = lambda: index
+
+        async def attach(doc):
+            # 跟讀圖的 attach 一樣，在拿到的那份後面加欄位
+            doc["image_text"] = "圖上的字"
+            doc["image_note"] = "還有圖沒讀"
+            return doc
+
+        session = await prepare_intel_session(question="q", settings=AskAIIntelSettings(), server=mcp_server.server,
+                                              after_fetch=attach)
+        out = json.loads(await session.execute("fetch", '{"id": "ptt:M.1.A.001"}'))
+        keys = list(out)
+        self.assertIn("後面還有 3 頁內文", out["page_note"])
+        self.assertLess(keys.index("page_note"), keys.index("text"))
+        self.assertLess(keys.index("page_note"), keys.index("image_text"))
+        self.assertLess(keys.index("page_note"), keys.index("image_note"))
+
+        last = json.loads(await session.execute("fetch", {"id": "ptt:M.1.A.001", "page": out["total_pages"]}))
+        self.assertNotIn("page_note", last)
 
     async def test_the_full_text_tool_name_matches_the_server(self):
         session = await prepare_intel_session(question="q", server=mcp_server.server)
