@@ -15,6 +15,7 @@
   - 直接答案（匯率、天氣、維基摘要）在快取與補查之後都留著；只有直接答案、沒有網頁也算有結果
   - SearXNG 這次壞了而且可能是一時的（逾時、連不上、5xx、有引擎只是慢）就等一下、同一條路由重查一次，第一次的原因記在
     meta.retried_after；回 4xx、引擎全被擋、查不到、有結果都不重查
+  - 重查、補查的那行 log 只留原因與筆數，查詢字只記在 DEBUG（search-mcp 替 Hermes 查的字也從這裡過）
   - 守衛：別處直接呼叫 `fetch_web_results` 會被擋
 
 執行：
@@ -37,6 +38,7 @@ if SRC_DIR not in sys.path:
 from llm.retrievers.web import WebResult, WebRetrievalOutcome, search_web  # noqa: E402
 from llm.retrievers.web import search as web_search_module  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
+from test import assert_only_in_debug  # noqa: E402
 from test.test_shared_conventions import _find_direct_searxng_queries  # noqa: E402
 
 # 容器的通用環境變數（TOP_K）會蓋預設值；重查不等
@@ -249,6 +251,17 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.title for r in result.results], ["a1"])
         self.assertEqual(result.meta["retried_after"], "timeout")
         self.assertEqual([c["query"] for c in self.calls], ["颱風", "颱風"], "同一個查詢、同一條路由")
+
+    async def test_the_retry_and_top_up_lines_keep_the_query_in_debug(self):
+        self.replies = [outcome([], error="timeout"), outcome([hit(1)])]
+        with self.assertLogs("llm.retrievers.web.search", "DEBUG") as logs:
+            await search_web("颱風 動態", settings=SETTINGS)
+        assert_only_in_debug(self, logs.records, ["颱風"], summary="重查")
+
+        self.replies = [outcome([hit(1)]), outcome([hit(2, "b")])]
+        with self.assertLogs("llm.retrievers.web.search", "DEBUG") as logs:
+            await search_web("地震 速報", settings=SETTINGS, time_range="day")
+        assert_only_in_debug(self, logs.records, ["地震"], summary="補查")
 
     async def test_no_retry_when_asking_again_would_not_help(self):
         blocked = WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo,duckduckgo", "unresponsive_engines": [

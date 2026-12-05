@@ -138,7 +138,8 @@ class WebSearchTools:
         try:
             payload = await self._execute(name, arguments, record)
         except Exception as exc:
-            logger.warning("網路搜尋工具失敗 tool=%s：%s: %s", name, type(exc).__name__, exc)
+            logger.warning("網路搜尋工具失敗 tool=%s：%s", name, type(exc).__name__)
+            logger.debug("網路搜尋工具失敗 tool=%s arguments=%s：%s", name, str(arguments)[:300], exc)
             payload = {"error": f"這次查不到（{type(exc).__name__}），請就手上的資料回答"}
         record["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
         if "error" in payload:
@@ -317,5 +318,6 @@ async def screen_query(query: str, screen: Optional[QueryScreen], settings: Any)
     reason = await screen(query) if screen is not None else None
     if not reason:
         return None, False
-    logger.info("網路搜尋的查詢字有%s name_check=%s query=%r", reason, settings.name_check, query[:80])
+    logger.info("網路搜尋的查詢字有%s name_check=%s", reason, settings.name_check)
+    logger.debug("網路搜尋名字檢查 query=%r", query[:80])
     return reason, settings.name_check == "block"

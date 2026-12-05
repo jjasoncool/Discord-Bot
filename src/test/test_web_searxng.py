@@ -15,18 +15,24 @@
   - Yahoo 的結果（含別的引擎併進來的同一頁）沒有日期時，摘要開頭的「Nov 20, 2026 · 」「5 days ago · 」讀成結果的日期、
     摘要拿掉那一段；相對時間照現在往回算。SearXNG 給了日期、不是 Yahoo 的摘要、讀不懂的開頭都照原樣；
     大到算不出日期的數字（「200000 weeks ago」）也只是那筆照原樣，不丟例外、不影響其他結果
+  - 查詢字只記在 DEBUG：查到、HTTP 錯誤、逾時、連不上、回的不是 JSON、轉址繞圈、轉址到壞網址、送請求失敗、其他意外的錯，INFO、
+    WARNING 那行都只留結果與原因；出錯時只記例外的種類，例外本身（字串常帶整個網址、含 q=）只進 DEBUG
+    （search-mcp 替 Hermes 查的字也從這裡過，乾爹串的內容不進正式的 log）
 
 執行：
     cd src && python -m unittest test.test_web_searxng -v
 """
 
 import asyncio
+import logging
 import os
 import sys
 import unittest
 from datetime import datetime
 from unittest import mock
+from urllib.parse import quote
 
+import aiohttp
 from aiohttp import web
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +40,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from test import timing_sensitive  # noqa: E402
+from test import assert_only_in_debug, timing_sensitive  # noqa: E402
 from llm.retrievers.web import WebResult, fetch_web_results, format_web_context_lines  # noqa: E402
 from llm.retrievers.web import searxng  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
@@ -48,9 +54,21 @@ class FakeSearxng:
         self.requests = []
         self.unresponsive = []
         self.extra = {}
+        #: 回應的樣子：HTTP 狀態、不是 JSON 的內文、回應前先等幾秒、轉址（`redirect_base` 接在自己的網址前面，空的是轉回自己）
+        self.status = 200
+        self.raw = None
+        self.delay = 0
+        self.redirect = False
+        self.redirect_base = ""
 
     async def handle(self, request):
         self.requests.append(dict(request.query))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.redirect:
+            return web.Response(status=302, headers={"Location": self.redirect_base + str(request.rel_url)})
+        if self.status != 200 or self.raw is not None:
+            return web.Response(status=self.status, text=self.raw or "error")
         body = {
             "results": [{"url": "https://n.example/1", "title": "標題", "content": "摘要", "engine": "bing"}],
             "unresponsive_engines": self.unresponsive,
@@ -165,6 +183,69 @@ class FetchWebResultsTests(_FakeSearxngTestCase):
         await self.fetch(short)
 
         self.assertEqual(self.fake.requests[1]["engines"], "bing,duckduckgo")
+
+
+class QueryLogTests(_FakeSearxngTestCase):
+    """查詢字只記 DEBUG，INFO、WARNING 那行只留結果與原因。"""
+
+    async def logged(self, settings=None):
+        with self.assertLogs("llm.retrievers.web.searxng", "DEBUG") as logs:
+            await self.fetch(settings)
+        return logs.records
+
+    @staticmethod
+    def warnings(records):
+        return "\n".join(r.getMessage() for r in records if r.levelno >= logging.WARNING)
+
+    async def test_a_good_search(self):
+        assert_only_in_debug(self, await self.logged(), ["台積電"], summary="SearXNG ok")
+
+    async def test_an_http_error(self):
+        self.fake.status = 500
+        assert_only_in_debug(self, await self.logged(), ["台積電"], summary="HTTP 500")
+
+    async def test_a_reply_that_is_not_json(self):
+        self.fake.raw = "not json"
+        assert_only_in_debug(self, await self.logged(), ["台積電"], summary="unexpected")
+
+    async def test_a_timeout(self):
+        self.fake.delay = 0.3
+        quick = self.settings.model_copy(update={"timeout_seconds": 0.05})
+        assert_only_in_debug(self, await self.logged(quick), ["台積電"], summary="timeout")
+
+    async def test_a_connection_error(self):
+        nowhere = self.settings.model_copy(update={"searxng_url": "http://127.0.0.1:1/search"})
+        assert_only_in_debug(self, await self.logged(nowhere), ["台積電"], summary="client error")
+
+    async def test_a_redirect_loop(self):
+        # 轉址太多次的例外字串帶完整網址，q= 是百分比編碼過的查詢字
+        self.fake.redirect = True
+        assert_only_in_debug(self, await self.logged(), ["台積電", quote("台積電")], summary="TooManyRedirects")
+
+    async def test_a_redirect_to_a_bad_url(self):
+        # 轉址到不是 http 或不合法的網址：這兩種不是回應類的例外，字串一樣帶整個網址、含 q= 查詢字
+        self.fake.redirect = True
+        for base, kind in (("ftp://elsewhere", "NonHttpUrlRedirectClientError"),
+                           ("http://[::1", "InvalidUrlRedirectClientError")):
+            with self.subTest(kind=kind):
+                self.fake.redirect_base = base
+                records = await self.logged()
+                assert_only_in_debug(self, records, ["台積電", quote("台積電")], summary="client error")
+                self.assertIn(kind, self.warnings(records), "WARNING 記例外的種類")
+
+    async def test_a_send_error_that_carries_the_url(self):
+        # aiohttp 送請求失敗時把整個網址寫進系統錯誤的說明；WARNING 只記錯誤代碼
+        broken = aiohttp.ClientOSError(32, f"Can not write request body for {self.settings.searxng_url}?q={quote('台積電')}")
+        with mock.patch.object(aiohttp.ClientResponse, "json", side_effect=broken):
+            records = await self.logged()
+        assert_only_in_debug(self, records, ["台積電", quote("台積電")], summary="client error")
+        self.assertIn("ClientOSError（EPIPE）", self.warnings(records))
+
+    async def test_an_unexpected_error_that_carries_the_query(self):
+        with mock.patch.object(aiohttp.ClientResponse, "json", side_effect=ValueError("台積電 股價 讀不懂")):
+            records = await self.logged()
+        assert_only_in_debug(self, records, ["台積電", "讀不懂"], summary="unexpected error")
+        self.assertIn("ValueError", self.warnings(records), "WARNING 記例外的種類")
 
 
 class YahooDateTests(_FakeSearxngTestCase):
