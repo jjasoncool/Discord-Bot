@@ -41,7 +41,7 @@
     每筆先算一次）。
   - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數、今天的額度（主控台）。
   - `usage_by_refs(refs, *, workspace=SPONSOR)` → `RefUsage`：那個工作區裡這幾個 `ref`（乾爹串的 id、Hermes 的工作編號）
-    各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串花費、研究結算用）。
+    各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串的花費）。
   - `last_used`：最近一次結算或總覽算到的各對象（`pool`＝這期總額、`user:<id>`）→（已用, 上限）；`last_budget`：最近一次
     算到的 `BudgetToday`。狀態面板讀這兩個，不必查資料庫。
   - `areserve`、`areserve_up_to`、`asettle`、`asettle_reserved`、`arelease`、`aspent`、`abudget_today`、

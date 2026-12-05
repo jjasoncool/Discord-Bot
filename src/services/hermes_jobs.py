@@ -50,6 +50,9 @@
   能接多少、夜間算今晚能花多少都扣它，兩邊從同一個這期總額拿錢。
 - `interrupt_running(store, runner, kind=, spent=, now=)`：bot 啟動時把上次跑到一半的這一種工作標中斷、記花費、收掉 Hermes
   那邊；交辦研究與夜間的重啟收尾都用它。
+- `run_recorded(store, runner, spec, usage=, now=, reraise=, label=, log=)` → `RecordedRun`（結果、花費、用量帳那筆）：
+  工作表上已經標成跑中的一件交給 `runner.run`、記 run id、照用量帳記花費、比對還是跑中才改成做完或失敗；出錯時收掉
+  Hermes 那邊、標失敗，`reraise` 決定要不要再往外丟。交辦研究與夜間的單件收尾都用它。
 
 規則：
 - session id 用工作編號：Hermes 主回合打轉送時那個標頭帶的是 `"gwk_" + sha256("api_server|agent:<profile>:api_server:dm:<session id>|")`
@@ -946,3 +949,63 @@ async def interrupt_running(store: HermesJobStore, runner: Any, *, kind: str,
             continue
         done.append((job, usd))
     return done
+
+
+@dataclass(frozen=True)
+class RecordedRun:
+    """`run_recorded` 跑完的一件：Hermes 交回的結果（跑的時候出錯是 None）、記進工作表的花費、用量帳上那筆（讀不到是 None）。"""
+
+    result: Optional[JobResult]
+    spent_usd: float
+    usage: Any = None
+
+    @property
+    def outcome(self) -> str:
+        """工作表 `result` 欄記的：Hermes 的狀態，跑的時候出錯是 `error`。"""
+        return self.result.status if self.result is not None else "error"
+
+
+async def run_recorded(store: HermesJobStore, runner: Any, spec: JobSpec, *,
+                       usage: Callable[[str], Awaitable[Any]], now: Callable[[], datetime], reraise: bool,
+                       label: str, log: logging.Logger = logger) -> RecordedRun:
+    """跑一件工作表上已經標成跑中的工作，結果記回工作表：開成時記 run id（重啟收尾用）、跑完照用量帳讀花費、比對還是跑中才
+    改成做完或失敗、清題目。`usage(job_id)` 回用量帳上那件的一筆（有 `usd`；讀不到回 None）；花費照 Hermes 那件記到的，
+    結算沒寫完時以用量帳為準。
+
+    只有 `runner.run` 那一步出錯算這件失敗：收掉 Hermes 那邊、照用量帳記花費、標失敗，`reraise` 時再往外丟，不然記一筆
+    ERROR、回結果是 None 的那份。報告怎麼組、貼不貼由呼叫端在這之後做：組報告出錯不會讓一件已經做完的工作被收掉、標成失敗。
+    工作表寫不進去只記警告（那一列留在跑中，下次重啟標成中斷）。log 寫在呼叫端給的 `log`，開頭是 `label`。"""
+    run_ids: list[str] = []
+
+    async def save_run_id(value: str) -> None:
+        run_ids.append(value)
+        try:
+            await asyncio.to_thread(store.update, spec.job_id, run_id=value)
+        except HermesStoreError as exc:   # 只有重啟時收掉 Hermes 那邊要用；記不進去不影響這一件
+            log.warning("%s：%s 的 run id 記不進工作表：%s", label, spec.job_id, exc)
+
+    async def finish(run: RecordedRun) -> RecordedRun:
+        status = "done" if run.result is not None and run.result.answered else "failed"
+        try:
+            await asyncio.to_thread(store.update, spec.job_id, expect="running", status=status, topic=None,
+                                    spent_usd=run.spent_usd, result=run.outcome, finished_at=now())
+        except HermesStoreError as exc:   # 這一列留在跑中，下次重啟會標成中斷
+            log.warning("%s：%s 的結果寫不進工作表：%s", label, spec.job_id, exc)
+        return run
+
+    try:
+        result = await runner.run(spec, on_started=save_run_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # 邊界：開跑後出錯都要收掉 Hermes 那邊、記下花費，不讓這件卡在跑中、額度一直被預留；不往外丟只給一次跑一件的工作者：那件記成失敗、接著跑下一件
+        if not reraise:
+            log.exception("%s：%s 跑的時候出錯", label, spec.job_id)
+        await runner.cleanup(spec.job_id, run_id=run_ids[0] if run_ids else None)
+        record = await usage(spec.job_id)
+        run = await finish(RecordedRun(None, record.usd if record is not None else 0.0, record))
+        if reraise:
+            raise
+        return run
+    record = await usage(spec.job_id)
+    spent = result.spent_usd if result.cost_complete or record is None else record.usd
+    return await finish(RecordedRun(result, spent, record))

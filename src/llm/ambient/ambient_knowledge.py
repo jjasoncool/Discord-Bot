@@ -1583,51 +1583,27 @@ def failure_kind(result) -> Optional[str]:
 
 async def run_job(deps: NightDeps, *, job_id: str, feature: str, model: str, budget: float, max_seconds: float, text: str,
                   instructions: str, wrap_up: str, effort: Optional[str]) -> tuple[Any, float, Any]:
-    """交一件給 Hermes：先在工作表記一列跑中（重啟時照它收掉 Hermes 那邊）、跑、改成做完或失敗、清掉題目；花費照用量帳
-    （結算沒寫完時以用量帳為準）。回（結果, 花費, 用量帳那筆）。開跑後出錯就收掉 Hermes 那邊、記失敗再往外丟。
-    呼叫端不能拿著顯示卡的閘門叫這裡：Hermes 會回頭打 bot 的端點。"""
+    """交一件給 Hermes：先在工作表記一列跑中（重啟時照它收掉 Hermes 那邊），跑與記結果走 `hermes_jobs.run_recorded`
+    （改成做完或失敗、清掉題目；花費照用量帳，結算沒寫完時以用量帳為準）。回（結果, 花費, 用量帳那筆）。開跑後出錯就
+    收掉 Hermes 那邊、記失敗再往外丟（這一輪由呼叫端收）。呼叫端不能拿著顯示卡的閘門叫這裡：Hermes 會回頭打 bot 的端點。"""
     from services.claude_usage import NIGHTLY, Charge
-    from services.hermes_jobs import HermesJob, HermesStoreError, JobSpec
+    from services.hermes_jobs import HermesJob, JobSpec, run_recorded
 
     started = deps.now()
     await asyncio.to_thread(deps.jobs.add, HermesJob(
         job_id=job_id, kind="nightly", workspace=NIGHTLY, user_id=None, thread_id=None, model=model, status="running",
         topic=f"夜間資料庫 {job_id}", budget_usd=budget, max_seconds=int(max_seconds), created_at=started, started_at=started))
-    run_ids: list[str] = []
-
-    async def save_run_id(value: str) -> None:
-        run_ids.append(value)
-        try:
-            await asyncio.to_thread(deps.jobs.update, job_id, run_id=value)
-        except HermesStoreError as exc:   # 只有重啟時收掉 Hermes 那邊要用；記不進去不影響這一件
-            logger.warning("夜間資料庫：%s 的 run id 記不進工作表：%s", job_id, exc)
-
-    async def finish(status: str, spent: float, outcome: str) -> None:
-        try:
-            await asyncio.to_thread(deps.jobs.update, job_id, expect="running", status=status, topic=None,
-                                    spent_usd=spent, result=outcome, finished_at=deps.now())
-        except HermesStoreError as exc:   # 這一列留在跑中，下次重啟會標成中斷
-            logger.warning("夜間資料庫：%s 的結果寫不進工作表：%s", job_id, exc)
-
     # 放行的工具照授權表的夜間那列（早晚兩輪都是），登記給轉送端點
     spec = JobSpec(job_id=job_id, charge=Charge(NIGHTLY, feature, ref=job_id), model=model, budget_usd=budget,
                    max_seconds=max_seconds, input=text, instructions=instructions or None, wrap_up_text=wrap_up,
                    model_options={"reasoning_effort": effort} if effort else None,
                    allowed_tools=tool_access.wire_names(tool_access.allowed_tools("nightly", "system")))
-    try:
-        result = await deps.runner.run(spec, on_started=save_run_id)
-    except asyncio.CancelledError:
-        raise
-    except Exception:  # 邊界：開跑後出了任何錯都要收掉 Hermes 那邊、記下花費，不讓這件卡在跑中
-        await deps.runner.cleanup(job_id, run_id=run_ids[0] if run_ids else None)
-        usage = await _job_usage(job_id)
-        await finish("failed", usage.usd if usage else 0.0, "error")
-        raise
-    usage = await _job_usage(job_id)
-    spent = result.spent_usd if result.cost_complete or usage is None else usage.usd
-    await finish("done" if result.answered else "failed", spent, result.status)
-    logger.info("夜間資料庫：工作 %s 結束 status=%s answered=%s usd=%.4f", job_id, result.status, result.answered, spent)
-    return result, spent, usage
+    run = await run_recorded(deps.jobs, deps.runner, spec, usage=_job_usage, now=deps.now, reraise=True,
+                             label="夜間資料庫", log=logger)
+    result = run.result
+    logger.info("夜間資料庫：工作 %s 結束 status=%s answered=%s usd=%.4f", job_id, result.status, result.answered,
+                run.spent_usd)
+    return result, run.spent_usd, run.usage
 
 
 # ── 一輪的開頭與結尾 ──

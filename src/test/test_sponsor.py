@@ -65,7 +65,7 @@
     排著、跑著的研究的預算，這期總額扣掉全部已用、所有研究的預留與夜間正在跑那批還沒花完的預算（照夜間工作區讀），不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
     只有下單的人、只一次、過期取消；取消只能還沒開始的；跑完照結果寫表、清掉題目、報告貼回那一串（做完的照原樣加標題，
     沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳；Hermes 遇錯自己收尾的回答不算報告，照轉送端點
-    記的原因講）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
+    記的原因講；報告組不出來時那件照記好的結果、報告照原樣貼、附本人門檻與用到的來源（附不上的那行略過、照樣貼）；題目組不出來的標失敗、說一句，不卡在排著）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
     排著的照排；工作者交辦研究先跑；`/research` 的報價貼在串裡、按鈕換成結果
   - 做檔（服務本身在 test_claude_documents）：開了單的那一輪，回答最後多一行小字說哪幾種檔、大約幾分鐘；不論這一輪怎麼
     結束（回答、答不出來、沒回成、本地接手、途中出錯）都放行交檔，回答的最後一段（答不出來的那行）接在回覆對象最後；
@@ -3086,6 +3086,40 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("failed", None, 0.2, "error"), (job.status, job.topic, job.spent_usd, job.result))
         self.assertEqual([(job_id, "run_1")], self.runner.cleaned, "Hermes 那邊收掉")
         self.assertIn("bot 這邊出了錯", self.posted[0][1])
+
+    async def test_a_report_that_cannot_be_built_does_not_fail_a_finished_job(self):
+        job_id = await self.queued()
+        with mock.patch.object(rs.Research, "_report", side_effect=RuntimeError("組不出來")), \
+                self.assertLogs(rs.logger, "ERROR"):
+            await self.research.run_one(self.jobs.next_queued())
+        job = self.jobs.get(job_id)
+        self.assertEqual(("done", 0.42, "completed"), (job.status, job.spent_usd, job.result),
+                         "做完、花了錢的那件照記好的結果，不被標成失敗")
+        self.assertEqual([], self.runner.cleaned, "做完的不叫 cleanup")
+        self.assertEqual([(THREAD, "報告內容\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。\n-# 來源：<https://a.example>")],
+                         self.posted, "報告照原樣貼出去；本人新跨過的門檻每期只講一次、用到 Claude 網搜的來源，照樣附上")
+
+    async def test_a_note_that_cannot_be_built_either_does_not_stop_the_report(self):
+        job_id = await self.queued()
+        with mock.patch.object(rs.Research, "_report", side_effect=RuntimeError("組不出來")), \
+                mock.patch.object(rs, "source_note", side_effect=RuntimeError("來源也組不出來")), \
+                self.assertLogs(rs.logger, "ERROR"):
+            await self.research.run_one(self.jobs.next_queued())
+        self.assertEqual("done", self.jobs.get(job_id).status)
+        self.assertEqual([(THREAD, "報告內容\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。")], self.posted,
+                         "附不上的那行就算了，報告與門檻照樣貼")
+
+    async def test_a_topic_that_cannot_be_built_fails_the_job_instead_of_blocking_the_queue(self):
+        job_id = await self.queued()
+        with mock.patch.object(rs, "research_tools", side_effect=RuntimeError("組不出來")), \
+                self.assertLogs(rs.logger, "ERROR"):
+            await self.research.run_one(self.jobs.next_queued())
+        job = self.jobs.get(job_id)
+        self.assertEqual(("failed", None, "error"), (job.status, job.topic, job.result))
+        self.assertIsNone(self.jobs.next_queued(), "不留在排著：留著會一直排最前面，後面的研究都跑不了")
+        self.assertEqual([], self.runner.specs, "沒交給 Hermes")
+        self.assertEqual(1, len(self.posted))
+        self.assertIn("bot 這邊出了錯", self.posted[0][1], "在串裡說一句")
 
     async def test_a_cancelled_or_threadless_job_is_not_run(self):
         job_id = await self.queued()
