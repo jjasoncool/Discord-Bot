@@ -8,7 +8,8 @@
 
 介面：
   - `SearchIndex.search(query, sources=, since=, until=, limit=, question=)`：搜尋，回 `SearchHit` 清單
-  - `SearchIndex.fetch(doc_id, page=)`：直接從 articles.db 讀一份文件的最新全文（附推文、留言），分頁
+  - `SearchIndex.fetch(doc_id, page=)`：直接從 articles.db 讀一份文件的最新全文（附推文、留言），分頁；回 `FetchedDoc`
+    （`body_pages`：內文到第幾頁為止）
   - `SearchIndex.sync(force=)`：增量同步；`resolve_sources(sources)`：檢查來源名稱
   - `default_index()`：照設定建的共用索引
   - `term_variants(term)`：一個關鍵字算數的寫法（版本號「4.0」⇄「4.X」）
@@ -17,6 +18,8 @@
   - articles.db 是 scraper 的資料（使用者資料），**只准唯讀開**；索引是可以刪掉重建的衍生資料，放在容器的
     `/search_data`（主機端是 repo 的 `cache/search-mcp/`，見 `SEARCH_SETTINGS.index_path`）
   - 向量、reranker 壞掉或等不到 GPU，都退回關鍵字的名次：搜尋本身不能因此失敗
+  - 讀全文的分頁：內文後面接推文、留言，整段每 `fetch_page_chars` 字切一頁（內文的最後一頁可能也有推文）；
+    `body_pages` 之後的頁只有推文或留言。呼叫端照它跟模型講後面還沒讀的是內文還是玩家反應
 
 例外與決策：
   - 搜尋的步驟（常見的「召回＋重排」）：
@@ -162,6 +165,8 @@ class FetchedDoc:
     text: str
     page: int
     total_pages: int
+    #: 內文到第幾頁為止（內文是空的時候是 0）；之後的頁只有推文或留言
+    body_pages: int
 
 
 def parse_terms(query: str) -> list[str]:
@@ -714,13 +719,14 @@ class SearchIndex:
             raise DocumentNotFound(f"沒有這份文件：{doc_id}")
         doc, extras = loaded
         full = doc.body + (f"\n\n{extras}" if extras else "")
-        pages = [full[i:i + self.fetch_page_chars] for i in range(0, len(full), self.fetch_page_chars)] or [""]
+        size = self.fetch_page_chars
+        pages = [full[i:i + size] for i in range(0, len(full), size)] or [""]
         if not 1 <= page <= len(pages):
             raise ValueError(f"頁數超出範圍：這份文件共 {len(pages)} 頁")
         return FetchedDoc(
             doc_id=doc.doc_id, source=source.key, source_label=source.label, official=source.official,
             title=doc.title, url=doc.url, published_at=doc.published_at, text=pages[page - 1],
-            page=page, total_pages=len(pages),
+            page=page, total_pages=len(pages), body_pages=(len(doc.body) + size - 1) // size,
         )
 
 
