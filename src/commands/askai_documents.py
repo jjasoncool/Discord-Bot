@@ -1,4 +1,5 @@
-"""/askai 高階做檔的交檔處：這一題給不給做檔工具、這一題的做檔單怎麼開一輪與收尾，檔做好回覆在公開的回答底下，花費只給本人。
+"""/askai 高階做檔的交檔處：這一題給不給做檔工具、這一題的做檔單怎麼開一輪與收尾，檔做好回覆在公開的回答底下，花費只給本人；
+只給本人的那一則怎麼送。
 
 架構定位：介面層（`commands`），可以 import discord。依賴 `services.claude_documents`（一輪的單、交檔的介面、交檔那則
   的字、取消一輪）、`services.claude_usage`（本人新跨過的門檻）、`utils.discord_content`（回覆還在的那則、上傳上限、
@@ -17,6 +18,9 @@
 - `cancel_round(client, docs)`：取消這一輪，停在交檔之前、花了錢或跨了門檻的單只對本人講。
 - `AskaiDocumentDesk(client)`：交檔的地方（`services.claude_documents.DocumentDesk`）：`upload_limit`、`deliver`；
   `tell_asker(order, lines, files=, dm=, posted=, guild=)` 送只給本人的那則（取消一輪也用它）。
+- `tell_privately(client, origin, user_id, lines, what=, files=, dm=, guild=, pointer=)`：只給本人的一則怎麼送（不綁
+  做檔單）：互動沒過期用只有本人看得到的一則，不然私訊。
+- `channel_pointer(channel_id, head=)`：交給 `tell_privately(pointer=)` 的那一行，私訊開頭指回問那題的頻道。
 - `TOO_BIG_TAIL`、`INTERRUPTED_PUBLIC`、`SPENT`、`INTERRUPTED_SPENT`、`CANCELLED_SPENT`、`NOT_POSTED`、`DM_TOO_BIG`：
   給人看的字。
 
@@ -43,7 +47,7 @@ from __future__ import annotations
 
 import io
 import logging
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import discord
 
@@ -140,6 +144,53 @@ async def cancel_round(client, docs: DocumentRound) -> None:
                                       *(notice_line(notice) for notice in notices)])
 
 
+def channel_pointer(channel_id: Any, head: str = _DM_HEAD) -> Callable[[Any], list[str]]:
+    """交給 `tell_privately(pointer=)` 的：私訊開頭指回問那題的頻道的一行，`head` 是那一行的樣子（含 `{link}`）；
+    不知道伺服器就不寫。"""
+    def pointer(guild) -> list[str]:
+        if guild is None:
+            return []
+        return [head.format(link=masked_link("問那題的頻道", channel_url(guild.id, channel_id)))]
+    return pointer
+
+
+def _origin_guild(client, origin):
+    """那題的伺服器：還有互動就照互動，沒有（重啟後）用主伺服器。"""
+    guild = getattr(origin, "guild", None)
+    return guild if guild is not None else main_guild(client)
+
+
+async def tell_privately(client, origin, user_id: Any, lines: Sequence[str], *, what: str,
+                         files: Sequence[DocFile] = (), dm: bool = False, guild: Any = None,
+                         pointer: Optional[Callable[[Any], Sequence[str]]] = None) -> None:
+    """只給本人的一則（做檔的花費、開單時跟錢有關的拒絕、/askai 這位乾爹自己額度的門檻都用它）。`origin` 是那題的互動：
+    還沒過期、不用附檔（`dm` 是 False）時用只有本人看得到的一則；沒有互動（重啟後）、過期、送不出去、要附檔時私訊：
+    開頭接 `pointer(伺服器)` 給的幾行（指回那題），`files` 另送一則。私訊送不到只記一行；`what` 是 log 裡講這是哪件事的
+    開頭。Discord 的錯都接住、不往外丟。"""
+    text = "\n".join(lines)
+    if not dm and origin is not None and not origin.is_expired():
+        try:
+            await origin.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            return
+        except DISCORD_IO_ERRORS as exc:   # 邊界：剛好過期、互動的 webhook 不在了：改私訊
+            logger.info("%s：只有本人看得到的那則送不出去（%s），改私訊", what, type(exc).__name__)
+    guild = guild if guild is not None else _origin_guild(client, origin)
+    user = None
+    if user_id:
+        try:
+            user = await resolve_user(client, int(user_id), guild=guild)
+        except DISCORD_IO_ERRORS as exc:   # 邊界：找不到人就當私訊送不到
+            logger.info("%s：找不到本人（%s）", what, type(exc).__name__)
+    head = list(pointer(guild)) if pointer is not None else []
+    if user is None or await send_dm(user, content="\n".join([*head, text])) is None:
+        logger.info("%s：本人那則沒送到", what)
+        return
+    if files:
+        attachments = [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in files]
+        if await send_dm(user, files=attachments) is None:
+            logger.info("%s：私訊的檔沒送到", what)
+
+
 class AskaiDocumentDesk:
     """/askai 高階交檔的地方（`services.claude_documents.DocumentDesk`）：做好的檔回覆在公開的回答底下另貼一則，花費、
     跟錢有關的原因與門檻只給本人；公開那則貼不出去時檔私訊給本人。"""
@@ -149,8 +200,7 @@ class AskaiDocumentDesk:
 
     def _guild(self, order: DocOrder):
         """交檔的伺服器：還有互動就照互動，重啟後（沒有互動）用主伺服器。"""
-        guild = getattr(order.origin, "guild", None)
-        return guild if guild is not None else main_guild(self.client)
+        return _origin_guild(self.client, order.origin)
 
     async def upload_limit(self, order: DocOrder) -> Optional[int]:
         guild = self._guild(order)
@@ -209,30 +259,8 @@ class AskaiDocumentDesk:
                          dm: bool = False, posted: Any = None, guild: Any = None) -> None:
         """只給本人的那則。互動還沒過期、不用附檔（`dm` 是 False）時用只有本人看得到的一則；過期、送不出去、重啟後、
         要附檔時私訊（開頭一行指回那題，`files` 另送一則）。私訊送不到只記一行。"""
-        text = "\n".join(lines)
-        origin = order.origin
-        if not dm and origin is not None and not origin.is_expired():
-            try:
-                await origin.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-                return
-            except DISCORD_IO_ERRORS as exc:   # 邊界：剛好過期、互動的 webhook 不在了：改私訊
-                logger.info("/askai 做檔 %s：只有本人看得到的那則送不出去（%s），改私訊", order.order_id,
-                            type(exc).__name__)
-        guild = guild if guild is not None else self._guild(order)
-        user = None
-        if order.charge.user_id:
-            try:
-                user = await resolve_user(self.client, int(order.charge.user_id), guild=guild)
-            except DISCORD_IO_ERRORS as exc:   # 邊界：找不到人就當私訊送不到
-                logger.info("/askai 做檔 %s：找不到本人（%s）", order.order_id, type(exc).__name__)
-        head = self._pointer(order, posted, guild)
-        if user is None or await send_dm(user, content="\n".join([*head, text])) is None:
-            logger.info("/askai 做檔 %s：本人那則沒送到", order.order_id)
-            return
-        if files:
-            attachments = [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in files]
-            if await send_dm(user, files=attachments) is None:
-                logger.info("/askai 做檔 %s：私訊的檔沒送到", order.order_id)
+        await tell_privately(self.client, order.origin, order.charge.user_id, lines, what=f"/askai 做檔 {order.order_id}",
+                             files=files, dm=dm, guild=guild, pointer=lambda where: self._pointer(order, posted, where))
 
     @staticmethod
     def _pointer(order: DocOrder, posted: Any, guild: Any) -> list[str]:
@@ -245,4 +273,4 @@ class AskaiDocumentDesk:
         if order.reply_targets:
             url = channel_url(guild.id, order.thread_id, order.reply_targets[-1])
             return [_DM_HEAD.format(link=masked_link("那題的回答", url))]
-        return [_DM_HEAD.format(link=masked_link("問那題的頻道", channel_url(guild.id, order.thread_id)))]
+        return channel_pointer(order.thread_id)(guild)
