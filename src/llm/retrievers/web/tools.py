@@ -1,27 +1,47 @@
-"""網路搜尋（SearXNG）做成給模型用的工具：/askai 由模型自己決定要不要查、查什麼（開關 `askai_web_search_mode=tool`）。
+"""網路搜尋（SearXNG）做成給模型用的工具：模型自己決定要不要查、查什麼；另放 Claude 網搜備援的請求與結果格式。
 
-為什麼改成工具：關鍵字模式會先把網路結果塞進 prompt，模型自己查的遊戲情報又是另一份，
-兩邊說法不同時模型不知道該信誰。改成工具後，遊戲情報與網路搜尋在同一個工具輪裡（`combine_runners`）由模型挑，
-先後與出處的規則寫在 `settings/prompts/askai_web_rules.txt`，只在有這個工具時才給模型。
+架構定位：LLM 技術層（`llm/retrievers/web`），不 import discord。上層：/askai 與乾爹串的工具輪（`commands.llm_commands`，
+/askai 的開關 `askai_web_search_mode=tool`）、插話（`llm.ambient.ambient_search`）、夜間資料庫（`llm.ambient.ambient_knowledge`，
+認網搜的呼叫紀錄）、search-mcp 的 `internet_search`（`llm.mcp_server`）、bot 的情報客戶端（`llm.retrievers.intel.client`，
+把 search-mcp 回的結果換回來）、bot 的網搜轉送端點（`services.llm_proxy.WebSearchRelay`）、送出回答時附來源的地方、
+網路搜尋的評估。下層：`search.search_web`、`intent.clean_query`、`searxng`（結果格式、`service_broken`、`url_key`）。
 
-  - 題目類型由模型選（`kind`：一般／新聞／天氣／匯率），不用關鍵字分類（關鍵字分不準：
-    「台北今天幾度」被「今天」帶去新聞、「明天台北會下雨嗎」什麼都沒命中）。每種類型用哪些引擎、要不要限時間
-    寫在 `_KINDS`：那是實測出來的引擎特性（例：新聞不限時間、照日期排，限一週會把最準的新聞引擎擋掉），不交給模型
-  - 天氣、匯率走 SearXNG 內建的專用引擎，答案在 `answers`。查詢字先整理成引擎認得的樣子（天氣只留英文地名、
-    匯率整理成「1 USD to TWD」）；引擎有跑卻沒答案才回寫法提示，引擎這次沒回應就照實說，不叫模型改寫
-  - 查詢字只去掉「幫我查」這類贅字：模型寫的已經是關鍵字，不套用關鍵字模式給使用者原句用的新聞剝字（會切壞專有名詞）
-  - 查詢與「窄路由結果太少換通用引擎補查」走 `search_web`，和關鍵字模式同一份
-  - 任何失敗（參數錯、SearXNG 掛了、逾時）都轉成 `{"error": ...}` 回給模型，不讓整個回答中斷
-  - 給了 `screen`（查詢字送出前的檢查，/askai 給：查詢字裡有群友名字或識別碼就回原因）就先檢查要送出去的查詢字
-    （`screen_query`，/askai 關鍵字模式也用它）：有原因就記進這次的呼叫紀錄與 log，設定 `name_check` 是 block 才不查。
-    名字怎麼比對由上層決定（這一層不認得群友名單）。插話自己在外層檢查，不給 `screen`
-  - 給了 `fallback`（`WebFallback`：Claude 網搜備援，上層交進來）：SearXNG 這次壞了（`searxng.service_broken`，查不到不算）
-    就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型。
-    備援真的查了（`source` 是 claude）就把它給的網址記進這次的呼叫紀錄（`fallback_urls`）：用到 Claude 網搜的回答要附來源
-    （官方的使用條件），由送出回答的地方用 `fallback_sources`、`source_note` 加在最後
-  - Claude 網搜備援的請求長什麼樣（`CLAUDE_WEB_*`：模型、工具、system、輸出上限、每天次數；`claude_web_query` 照題目
-    類型補上要查什麼）、回應怎麼換成搜尋結果（`claude_web_outcome`）、結果怎麼在 search-mcp 與 bot 之間傳（`outcome_payload`／`outcome_from_payload`）也在這裡：
-    search-mcp 發請求、bot 的轉送端點檢查與記帳，兩邊照同一份
+介面：
+- `WebSearchTools(settings=, instructions=, screen=, fallback=)`：`tools`／`execute(name, arguments)`／`instructions`／`calls`
+  （`llm.client.tool_calls.ToolRunner`）；宣告是 `WEB_SEARCH_TOOL`，查答案（天氣、匯率）的題目類型是 `ANSWER_KINDS`。
+- `await screen_query(query, screen, settings)` →（原因或 None, 要不要擋）：查詢字送出前的檢查；`screen` 的型別 `QueryScreen`。
+- `await with_fallback(outcome, query, kind, fallback, record=)`：SearXNG 這次壞了就改用備援；備援的型別 `WebFallback`。
+- `fallback_sources(records, also=)`／`source_note(urls)`：用到 Claude 網搜的回答最後附的來源。
+- `CLAUDE_WEB_*`、`claude_web_query(query, kind)`、`claude_web_outcome(blocks, text)`、`outcome_payload(outcome)`／
+  `outcome_from_payload(payload)`：Claude 網搜備援的請求、回應換成搜尋結果、在 search-mcp 與 bot 之間傳。
+- `WEB_FALLBACK_EXHAUSTED`：備援今天的次數用完時，轉送端點回給模型轉告的那句。
+
+規則：
+- 任何失敗（參數錯、SearXNG 掛了、逾時）都轉成 `{"error": ...}` 回給模型，不讓整個回答中斷
+- 給了 `screen`（查詢字送出前的檢查，/askai 給：查詢字裡有群友名字或識別碼就回原因）就先檢查要送出去的查詢字
+  （`screen_query`，/askai 關鍵字模式也用它）：有原因就記進這次的呼叫紀錄與 log，設定 `name_check` 是 block 才不查。
+  名字怎麼比對由上層決定（這一層不認得群友名單）。插話自己在外層檢查，不給 `screen`
+- log 的 INFO、WARNING 不記查詢字，查詢字另記一行 DEBUG；工具出了意外的錯只記例外的種類，例外本身只進 DEBUG
+  （字串可能帶查詢字或網址）。怎麼臨時開 DEBUG 見 `llm.mcp_server` 的模組說明
+- 給了 `fallback`（`WebFallback`：Claude 網搜備援，上層交進來）：SearXNG 這次壞了（`searxng.service_broken`，查不到不算）
+  就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型。
+  備援真的查了（`source` 是 claude）就把它給的網址記進這次的呼叫紀錄（`fallback_urls`）：用到 Claude 網搜的回答要附來源
+  （官方的使用條件），由送出回答的地方用 `fallback_sources`、`source_note` 加在最後
+- Claude 網搜備援的請求長什麼樣（`CLAUDE_WEB_*`：模型、工具、system、輸出上限；`claude_web_query` 照題目
+  類型補上要查什麼）、回應怎麼換成搜尋結果（`claude_web_outcome`）、結果怎麼在 search-mcp 與 bot 之間傳
+  （`outcome_payload`／`outcome_from_payload`）也在這裡：search-mcp 發請求、bot 的轉送端點檢查與記帳，兩邊照同一份
+
+例外與決策：
+- 為什麼改成工具：關鍵字模式會先把網路結果塞進 prompt，模型自己查的遊戲情報又是另一份，
+  兩邊說法不同時模型不知道該信誰。改成工具後，遊戲情報與網路搜尋在同一個工具輪裡（`combine_runners`）由模型挑，
+  先後與出處的規則寫在 `settings/prompts/askai_web_rules.txt`，只在有這個工具時才給模型。
+- 題目類型由模型選（`kind`：一般／新聞／天氣／匯率），不用關鍵字分類（關鍵字分不準：
+  「台北今天幾度」被「今天」帶去新聞、「明天台北會下雨嗎」什麼都沒命中）。每種類型用哪些引擎、要不要限時間
+  寫在 `_KINDS`：那是實測出來的引擎特性（例：新聞不限時間、照日期排，限一週會把最準的新聞引擎擋掉），不交給模型
+- 天氣、匯率走 SearXNG 內建的專用引擎，答案在 `answers`。查詢字先整理成引擎認得的樣子（天氣只留英文地名、
+  匯率整理成「1 USD to TWD」）；引擎有跑卻沒答案才回寫法提示，引擎這次沒回應就照實說，不叫模型改寫
+- 查詢字只去掉「幫我查」這類贅字：模型寫的已經是關鍵字，不套用關鍵字模式給使用者原句用的新聞剝字（會切壞專有名詞）
+- 查詢與「窄路由結果太少換通用引擎補查」走 `search_web`，和關鍵字模式同一份
 """
 
 from __future__ import annotations
