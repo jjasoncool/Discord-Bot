@@ -23,8 +23,6 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
   訊息貼的圖用 `attached_source(msg, role, spoilers=, clue=)` 包）或一組 `PictureGroup(role, 訊息清單或輪到才叫的函式,
   kind=, spoilers=, previews=, skip_tweets=)`；收完看 `Gathered.pictures`（`Picture` 清單，`picture_frames` 攤成送給
   模型的圖）與 `.sources`（處理過的出處：抓不到幾張、是不是太大）。
-- `collect_pictures(budget, sources)`：`gather_pictures` 的薄包裝（一串出處照順序收 → `Picture` 清單；出處自己包的用
-  `attached_images(msg, spoilers=)` 拿一則訊息貼的圖）。
 - 挑哪幾則：`own_run(訊息, 人, since=)`（緊接在前面連著貼的）、`posts_by(訊息, 人們, since=)`（這幾個人貼的），
   都吃新到舊的清單、只看清單裡有的、照原貼者認人（bot 的自動轉貼算原貼者的）。
 - 跟模型講圖的事：`picture_list(pictures, origin)`（「這次附了 N 張圖」與每張的「第 a～b 張」）、`moving_note`／
@@ -40,6 +38,8 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
   照表收、同一則同一種圖只收一次（跨兩次呼叫也算）、收滿就停（後面那幾組的函式不叫、async generator 不再往下要）。
 - 空的出處（沒有要抓的、也沒有在手上的）不處理：不記成收過、不進 `.sources`。自己留著參照的出處，同一則同一種圖前面
   收過的話也不進 `.sources`、`missed` 停在 0。
+- `attached_images` 只給這個模組自己包出處、算那則附了幾張用；各入口叫它共用元件守衛會擋：數幾張用
+  `vision_attachments`，收圖用 `attached_source` 或 `PictureGroup`。
 - 抓圖一律經 `utils.safe_fetch.fetch`（呼叫端給 `public_only_session()` 開的連線）：網址是群友、外人寫的，aiohttp
   預設會自己跟著轉址，轉到哪都不再檢查，一轉址就能把 bot 帶到任何地方（包括內部網路）。
 
@@ -691,14 +691,6 @@ async def gather_pictures(got: Gathered, table: Iterable[PictureSource | Picture
                         break
     finally:
         await connection.close()
-
-
-async def collect_pictures(budget: PictureBudget, sources: Iterable[PictureSource]) -> list[Picture]:
-    """照順序把各出處的圖收進額度 → 收到的圖（順序就是送給模型的順序）。`gather_pictures` 的薄包裝：出處的清單就是一張
-    只有出處的收圖表。"""
-    got = Gathered(budget)
-    await gather_pictures(got, sources)
-    return got.pictures
 
 
 def _poster(message) -> str | None:

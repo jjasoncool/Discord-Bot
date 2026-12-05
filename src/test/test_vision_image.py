@@ -786,7 +786,10 @@ class _FakeFetching(unittest.TestCase):
 
 class CollectPicturesTests(_FakeFetching):
     def collect(self, budget, sources):
-        return asyncio.run(vision_image.collect_pictures(budget, sources))
+        """出處直接放在收圖表上收 → 收到的圖。"""
+        got = vision_image.Gathered(budget)
+        asyncio.run(vision_image.gather_pictures(got, sources))
+        return got.pictures
 
     def test_sources_are_taken_in_order_and_misses_are_counted_on_their_source(self):
         first = vision_image.PictureSource("甲", "own", vision_image.ATTACHED,

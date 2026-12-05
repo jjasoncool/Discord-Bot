@@ -222,7 +222,7 @@ class PassFlowTests(unittest.TestCase):
         self.prepare_search = stubs["_prepare_search_tools"]
         self.recall = stubs["recall_lines"]
         self.fetch_after = stubs["_fetch_after"]
-        # 抓圖換在收圖那一層（`collect_pictures` 叫的時候才去找 `vision_image.fetch_for_vision`）
+        # 抓圖換在收圖那一層（`gather_pictures` 叫的時候才去找 `vision_image.fetch_for_vision`）
         with mock.patch.multiple(ambient_reply, **stubs), \
                 mock.patch.object(vision_image, "fetch_for_vision", _fetch_picture), \
                 mock.patch.object(ambient_style_lines, "enabled", lambda: self.style_lines_on), \
