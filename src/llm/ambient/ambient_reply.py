@@ -42,11 +42,13 @@
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
   沒附。圖另外送，文字裡看不出哪張對哪一行，不講模型會把圖安到別人頭上。
 - 圖照收圖表的順序收（`gather_pictures`），收滿就停：最新那則 → 被回覆那則 → 回覆鏈再往前（時限與層數有上限；
-  鏈上是它自己的話，先收它當時對著講的那一則）→ 發話的人緊接在前面連著貼的圖 → 聊天紀錄裡被人回覆過的圖，都是近的
+  鏈上是它自己的話，先收它當時對著講的那一則）→ 這則打了 @ 別人（不算 bot、自己）、而且被點名或在問圖時，那些人
+  時限內貼的圖 → 發話的人緊接在前面連著貼的圖（bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖，都是近的
   優先；同一則裡群友自己貼的圖先、貼文表情與預覽上的圖後。
 - 聊天紀錄裡被人回覆過的圖只收發話的人有參與的（他貼的，或他用回覆接著講過）：別人在講、他沒參與的圖一旦在手上，
   回他的話就會混進那張圖的內容。被點名時多一種算數：他這句話在問圖（「上面那張是什麼」，常常沒用回覆功能），
-  而且前面一張他的圖都沒收到。一張都沒附、聊天紀錄裡卻有圖時，在最新那則後面講明那些圖沒看到。
+  而且前面沒收到任何圖（他這則、他回覆的那則、回覆鏈上的；沒抓到也算沒有），他剛貼的、他 @ 的人時限內貼的也都
+  沒有圖（這兩種看有沒有貼，沒抓到也算有）。一張都沒附、聊天紀錄裡卻有圖時，在最新那則後面講明那些圖沒看到。
   一輪最多 `image_max_pictures` 張，動圖算一張、最多 `image_max_animated` 張。
 
 例外與決策：靜默期依對話節奏切換（熱聊等不到安靜，而且插話本來就不需要空檔）；純機率的減壓閥已被鉤子閘取代
@@ -129,9 +131,11 @@ from llm.preprocess.vision_image import (
     gather_pictures,
     missed_note,
     moving_note,
+    own_run,
     partly_attached,
     picture_frames,
     picture_list,
+    posts_by,
     preview_note,
     unseen_pictures,
     vision_attachments,
@@ -779,6 +783,7 @@ _TRIGGER = "trigger"    # 觸發這次評估的那則
 _REPLIED = "replied"    # 它直接回覆的那則
 _CHAIN = "chain"        # 回覆鏈再往前的
 _SEEN = "seen"          # 回覆鏈上它自己的話，當時是看了這則才講的
+_TAGGED = "tagged"      # 這則打了 @ 的人貼的
 _OWN = "own"            # 發話的人緊接在前面連著貼的（先貼圖、下一則才打字）
 _WINDOW = "window"      # 聊天紀錄視窗裡被人回覆過的
 
@@ -807,11 +812,12 @@ def _picture_list(pics: list[Picture], trigger: discord.Message, thread_map: dic
     if unseen:
         lines.append(unseen)
     if directed:
-        # 這些圖是為了發問的人收的（他貼的、他回覆的、沿著他回覆的那串找到的、他在問的）：不能叫模型避開他
+        # 這些圖是為了發問的人收的（他貼的、他回覆的、沿著他回覆的那串找到的、他 @ 的人貼的、他在問的）：不能叫模型避開他
         lines.append("講圖裡的東西之前，先對一下那張是誰貼的、誰回覆過它。發問的人問的是哪一張就講哪一張；跟他問的無關的圖，不要拿來回他。")
     else:
-        lines.append("講圖裡的東西之前，先對一下那張是誰貼的、誰回覆過它：一張圖只拿來回貼它的人、回覆過它或沿著回覆接著講的人，"
-                     "接別人的話就不講那張圖裡的東西。")
+        # 自發插話也會收他 @ 的人貼的圖：不列進去的話，模型會照這句避開正是為他收的那張
+        lines.append("講圖裡的東西之前，先對一下那張是誰貼的、誰回覆過它：一張圖只拿來回貼它的人、回覆過它、沿著回覆接著講的人，"
+                     "或 @ 了貼它的人；接別人的話就不講那張圖裡的東西。")
     return "\n".join(lines)
 
 
@@ -858,6 +864,8 @@ def _picture_origin(
         clues.append(f"{'、'.join(replied_by)} 回覆的就是這張")
     if pic.role == _CHAIN:
         clues.append("沿著這串回覆往前找到的")
+    if pic.role == _TAGGED:
+        clues.append(f"{'發問的這則' if directed else '最新那則'} @ 了貼的人")
     if pic.role == _OWN:
         clues.append("貼的人接著講的那幾則就在它後面")
     if not number and not in_latest:
@@ -1007,25 +1015,31 @@ def _reference_id(message: discord.Message) -> Optional[int]:
     return getattr(getattr(message, "reference", None), "message_id", None)
 
 
+def _thread_newest(thread_map: dict) -> list[discord.Message]:
+    """聊天紀錄裡的訊息，新的在前（編號照時序舊到新）。"""
+    return [m for _no, m in sorted(thread_map.items(), reverse=True)]
+
+
 def _newest_first(trigger: discord.Message, thread_map: dict) -> list[discord.Message]:
-    """這次她看到的訊息，新的在前（編號照時序舊到新）；觸發那則不在編號裡就放最前面。"""
-    messages = [m for _no, m in sorted(thread_map.items(), reverse=True)]
+    """這次她看到的訊息，新的在前；觸發那則不在編號裡就放最前面。"""
+    messages = _thread_newest(thread_map)
     return messages if any(m.id == trigger.id for m in messages) else [trigger, *messages]
 
 
-def _own_run(trigger: discord.Message, thread_map: dict) -> list[discord.Message]:
-    """發話的人緊接在這則之前連著發的訊息，近的在前；中間換人講話就停，太久以前的也不算。
+def _tagged_posts(trigger: discord.Message, newest: list[discord.Message], directed: bool,
+                  since: datetime) -> list[discord.Message]:
+    """這則打了 @ 的人（不算 bot、不算發話者自己、不算回覆時 Discord 自動加的）在聊天紀錄裡 `since` 之後貼的，近的優先；
+    被點名、或這則在問圖時才收（「@乙 你那張是哪裡」）。只收貼的圖：預覽跟聊天紀錄其他圖一樣不收。`newest` 是新到舊。
 
-    先貼圖、下一則才打字的人，圖在這裡：他沒用回覆功能，照「被人回覆過」找不到，結果手上只有別人的圖。
-    時限沿用回覆鏈那一個（話題可能早就換了）。
+    @ 了人又在問圖，多半問的就是那個人的圖；他沒用回覆功能，照「被人回覆過」找不到。自發又沒在問圖時 @ 人只是在叫他，
+    不收。收到候選就不再收「有人回覆過、他沒參與」的圖（見 `_discussed`）：「@乙 你看上面那張」而上面那張是別人的時，
+    那張會被乙的圖擠掉；這是取捨：別人的圖混進來比沒附糟。
     """
-    max_age = timedelta(seconds=_SETTINGS.reply_chain_image_max_age_seconds)
-    run: list[discord.Message] = []
-    for _number, m in sorted(thread_map.items(), reverse=True):
-        if m.author.id != trigger.author.id or trigger.created_at - m.created_at > max_age:
-            break
-        run.append(m)
-    return run
+    me = str(trigger.author.id)
+    tagged = [uid for uid in _typed_mentions(trigger) if uid != me]
+    if not tagged or not (directed or asks_about_a_picture(trigger.content or "")):
+        return []
+    return posts_by(newest, tagged, since=since)
 
 
 def _took_part(person_id: int, picture: discord.Message, trigger: discord.Message, thread_map: dict) -> bool:
@@ -1048,11 +1062,12 @@ def _discussed(trigger: discord.Message, thread_map: dict, got: Gathered, *, ask
     才收（見 `_took_part`）：實例是甲貼圖、乙回覆它，五分鐘後丙自己貼了一張再講兩句，手上卻只有甲那張，
     回丙的話講的是甲那張圖的內容。`asking`（被點名、字面在問圖）：他是專程來問某張圖、手上卻還沒有任何一張他的圖
     （專程問它的人常常沒用回覆功能就問上面那張），這時別人在講的圖也收；前面收到了圖（他這則、他回覆的那則、回覆鏈上的；
-    沒抓到不算），或他剛貼的那幾則有圖（沒抓到也算），問的就是那一張，不算。
+    沒抓到不算），或他 @ 的人、他剛貼的那幾則有圖（沒抓到也算），問的就是那一張，不算。沒抓到也算：再去收別人在講的，
+    回答反而可能把別人那張講成他問的那張；沒抓到的那幾行照「這次沒附」講。
     """
-    asking = asking and not got.pictures and not any(source.role == _OWN for source in got.sources)
+    asking = asking and not got.pictures and not any(source.role in (_TAGGED, _OWN) for source in got.sources)
     replied_to = {_reference_id(m) for m in (*thread_map.values(), trigger)}
-    return [m for _number, m in sorted(thread_map.items(), reverse=True)
+    return [m for m in _thread_newest(thread_map)
             if m.id in replied_to and (asking or _took_part(trigger.author.id, m, trigger, thread_map))]
 
 
@@ -1784,7 +1799,10 @@ async def _gather_inputs(
     latest_link_note, latest_previews = await _link_preview_context(bot, message)
     latest_preview = PictureSource(message, _TRIGGER, PREVIEW, remote=latest_previews)
     # 先收最新那則的（貼的圖已經收了），再收被回覆那則的；同一則裡群友自己貼的圖先、貼文表情與預覽上的圖後。
-    # 還有名額再補跟這則有關的圖：沿回覆鏈往前，再來是發話的人剛貼的、聊天紀錄裡被人回覆過的。是哪一則的圖由圖片清單講
+    # 還有名額再補跟這則有關的圖：沿回覆鏈往前，再來是他 @ 的人貼的、發話的人剛貼的、聊天紀錄裡被人回覆過的。
+    # 是哪一則的圖由圖片清單講。回覆鏈、他 @ 的人貼的、他剛貼的只看時限內的：話題可能早就換了
+    since = message.created_at - timedelta(seconds=_SETTINGS.reply_chain_image_max_age_seconds)
+    newest = _thread_newest(thread_map)
     await gather_pictures(got, [
         PictureSource(message, _TRIGGER, EMBEDDED, ready=latest_imgs),
         latest_preview,
@@ -1792,8 +1810,12 @@ async def _gather_inputs(
         PictureSource(replied_msg, _REPLIED, EMBEDDED, ready=reply_imgs) if replied_msg is not None else None,
         replied_preview,
         PictureGroup(_CHAIN, lambda _so_far: _reply_chain(bot, message, replied_msg)) if replied_msg is not None else None,
-        PictureGroup(_OWN, _own_run(message, thread_map)),
-        # 被點名、字面在問圖、前面卻一張都沒收到：他問的多半是聊天紀錄裡別人正在講的那張（見 `_discussed`）
+        PictureGroup(_TAGGED, _tagged_posts(message, newest, directed, since)),
+        # 先貼圖、下一則才打字的人，圖在這裡：他沒用回覆功能，照「被人回覆過」找不到，手上就只有別人的圖。
+        # 照原貼者認人：bot 替他轉的連結不算有人插話
+        PictureGroup(_OWN, own_run(newest, message.author.id, since=since)),
+        # 被點名、字面在問圖、前面沒收到圖、他 @ 的人與他剛貼的也都沒有圖：他問的多半是聊天紀錄裡別人正在講的那張
+        # （見 `_discussed`）
         PictureGroup(_WINDOW, lambda so_far: _discussed(
             message, thread_map, so_far, asking=directed and asks_about_a_picture(message.content or ""))),
     ])

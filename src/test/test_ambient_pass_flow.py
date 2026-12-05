@@ -9,10 +9,12 @@
 用到 Claude 網搜備援的回覆最後附一行來源（太長先截話、留住來源），插話紀錄留原句；SearXNG 查到的不附；
 最新這則 @ 的人要傳進人物卡檢索與回憶對象（給模型看的文字已把 @ 換成名字，從那裡抓不到）。
 一輪最多給模型 3 張圖（動圖算一張、最多 1 張，那張照樣帶全部的幀），收滿就不再抓：最新那則 → 被回覆那則 →
-回覆鏈再往前（只追一小時內、最多 6 則，近的優先）→ 發話的人緊接在前面連著貼的圖（沒人回覆也收；中間換人講話、超過一小時就不算）
-→ 聊天紀錄裡被人回覆過的圖（近的優先；沒人回覆的不收）。
+回覆鏈再往前（只追一小時內、最多 6 則，近的優先）→ 這則打了 @ 的人一小時內貼的圖（被點名或在問圖才收；@ 她、@ 自己、
+回覆時自動加的 @ 不算；只收貼的圖、不收預覽）→ 發話的人緊接在前面連著貼的圖（沒人回覆也收；中間換人講話、超過一小時
+就不算；bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖（近的優先；沒人回覆的不收）。
 被人回覆過的圖要發話的人有參與才收（他貼的、他回覆過、或回覆過別人對它的回覆）；被點名時，他這句話在問圖也算，
-只是叫它、講別的事不算。
+只是叫它、講別的事不算；他剛貼的、他 @ 的人貼的有圖（沒抓到也算）就不算，他這則、他回覆的那則的圖沒抓到照樣算。
+自發插話的圖片清單：一張圖只拿來回貼它、回覆過它、沿著回覆接著講，或 @ 了貼它的人。
 自己貼的圖沒抓到時，補上的舊圖要標明是更早的一則。
 回覆鏈上是它自己的話：先附它當時對著講的那一則的圖（查互動紀錄；它的自動轉貼、別人的話不查）。
 被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由。
@@ -53,6 +55,7 @@ BOT_USER = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇
 SPEAKER = 430244604688990212
 EARLIER_AUTHOR = 537251366008127489
 BYSTANDER = 611111111111111111
+MENTIONED = 622222222222222222      # 觸發那則打了 @ 的人
 GUILD_ID = 1
 CHANNEL_ID = 4242
 NOW = datetime(2026, 10, 7, 12, 0, tzinfo=timezone.utc)
@@ -495,7 +498,8 @@ class PassFlowTests(unittest.TestCase):
         self.assertTrue(lines[1].startswith("・第 1 張：聊天紀錄 #3，某人#"), lines[1])
         self.assertTrue(lines[2].startswith("・第 2 張：聊天紀錄 #1，某人#"), lines[2])
         self.assertTrue(lines[2].endswith("19:57 貼的（#2 回覆的就是這張）"), lines[2])
-        self.assertIn("一張圖只拿來回貼它的人、回覆過它或沿著回覆接著講的人", lines[-1], "自發插話：接別人的話就不講那張圖")
+        self.assertIn("一張圖只拿來回貼它的人、回覆過它、沿著回覆接著講的人，或 @ 了貼它的人；接別人的話就不講那張圖",
+                      lines[-1], "自發插話：接別人的話就不講那張圖")
         self.assertNotIn("沒附", kw["image_note"])
 
     def test_window_pictures_nobody_replied_to_are_left_out_and_named(self):
@@ -611,6 +615,39 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message("這張是什麼", attachments=[_att(7001)]), directed=True)
         self.assertEqual(["MINE"], self._generate_kwargs()["images"])
 
+    def test_a_picture_he_just_posted_keeps_others_pictures_out_even_when_it_failed_to_download(self):
+        # 被點名、在問圖：他剛貼的那幾則有圖，問的就是那張；抓不到也一樣，別人在講、他沒參與的那張不補進來
+        theirs = self._said("", 6000, 5, image=True)
+        mine = _message("", mid=6002, attachments=[_att(6002)], created_at=NOW - timedelta(minutes=1))
+        self.window = [theirs, self._reply_to(theirs, mid=6001, author_id=BYSTANDER), mine]
+        self.images[6000] = ["THEIRS"]          # 他那張沒列：抓不到
+        self._run(_message("上面那張在笑什麼"), directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertIn("att://6002/0", self.fetched)
+        self.assertNotIn("att://6000/0", self.fetched)
+
+    def test_the_picture_he_just_posted_comes_before_one_he_replied_to_earlier(self):
+        theirs = self._said("", 6000, 5, image=True)
+        mine = _message("", mid=6002, attachments=[_att(6002)], created_at=NOW - timedelta(minutes=1))
+        self.window = [theirs, self._reply_to(theirs, mid=6001), mine]
+        self.images.update({6000: ["THEIRS"], 6002: ["MINE"]})
+        self._run(_message("還限制級"))
+        self.assertEqual(["MINE", "THEIRS"], self._generate_kwargs()["images"])
+
+    def test_the_bots_repost_of_his_link_does_not_cut_off_the_picture_he_posted_before_it(self):
+        # 他貼圖、再貼 X 連結，bot 自動轉貼成能播的網址，他才開口：轉貼是替他轉的，不算有人插話
+        mine = _message("", mid=6000, attachments=[_att(6000)], created_at=NOW - timedelta(minutes=3))
+        link = _message("https://x.com/a/status/1", mid=6001, created_at=NOW - timedelta(minutes=2))
+        repost = _message("https://fixupx.com/a/status/1", author_id=BOT_ID, mid=6002,
+                          created_at=NOW - timedelta(minutes=2),
+                          reference=SimpleNamespace(message_id=6001, resolved=link))
+        repost.author.bot = True
+        self.window = [mine, link, repost]
+        self.images[6000] = ["MINE"]
+        self._run(_message("這也太扯"))
+        self.assertEqual(["MINE"], self._generate_kwargs()["images"])
+        self.assertIn("貼的人接著講的那幾則就在它後面", self._list()[1])
+
     def test_words_that_only_contain_the_character_do_not_count_as_asking_about_a_picture(self):
         theirs = self._said("", 6000, 5, image=True)
         self.window = [theirs, self._reply_to(theirs, mid=6001, author_id=BYSTANDER)]
@@ -650,6 +687,98 @@ class PassFlowTests(unittest.TestCase):
         self.window = [theirs, self._reply_to(theirs, mid=6001, author_id=BYSTANDER)]
         self.images[6000] = ["THEIRS"]
         self._run(_message("上面那張在笑什麼"), directed=True)
+        self.assertEqual(["THEIRS"], self._generate_kwargs()["images"])
+
+    def test_a_replied_picture_that_failed_to_download_still_lets_the_discussed_one_come(self):
+        # 他這則、他回覆的那則、回覆鏈上的圖照「抓到沒」算：他回覆的那張沒抓到時，照樣去收別人在講的那張
+        self._others_are_discussing_a_picture()
+        self.replied = self._said("", 6002, 3, image=True)          # 沒列在 images：抓不到
+        self._run(_message("這張在笑什麼"), directed=True)
+        self.assertEqual(["THEIRS"], self._generate_kwargs()["images"])
+        self.assertIn("att://6002/0", self.fetched)
+
+    # ── 這則 @ 了人：被點名或在問圖時收那些人一小時內貼的圖 ──
+    def _posted_by_mentioned(self, *, mid=6100, minutes_ago=10):
+        return _message("", author_id=MENTIONED, mid=mid, attachments=[_att(mid)],
+                        created_at=NOW - timedelta(minutes=minutes_ago))
+
+    def test_the_mentioned_persons_picture_comes_after_the_chain_and_before_his_own(self):
+        self._chain(self._said("回你", 6001, 6), self._said("", 6000, 9, image=True))
+        mine = _message("", mid=6102, attachments=[_att(6102)], created_at=NOW - timedelta(minutes=1))
+        self.window = [self._posted_by_mentioned(), mine]
+        self.images.update({6000: ["CHAIN"], 6100: ["TAGGED"], 6102: ["MINE"]})
+        self._run(_message(f"<@{MENTIONED}> 你覺得呢"), directed=True)
+        self.assertEqual(["CHAIN", "TAGGED", "MINE"], self._generate_kwargs()["images"], "被點名時不看有沒有在問圖")
+        line = self._list()[2]
+        self.assertTrue(line.startswith("・第 2 張：聊天紀錄 #1，某人#"), line)
+        self.assertIn("發問的這則 @ 了貼的人", line)
+
+    def test_a_spontaneous_mention_that_is_not_about_a_picture_brings_nothing(self):
+        # 自發插話、沒在問圖：@ 人只是在叫他
+        self.window = [self._posted_by_mentioned()]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 你也來了喔"))
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertNotIn("att://6100/0", self.fetched)
+
+    def test_a_spontaneous_mention_asking_about_a_picture_brings_his_and_the_rule_allows_it(self):
+        self.window = [self._posted_by_mentioned()]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 這張哪裡拍的"))
+        self.assertEqual(["TAGGED"], self._generate_kwargs()["images"])
+        lines = self._list()
+        self.assertIn("最新那則 @ 了貼的人", lines[1])
+        self.assertIn("或 @ 了貼它的人", lines[-1], "規則句不能叫模型避開正是為他收的那張")
+
+    def test_the_automatic_mention_of_a_reply_is_not_a_mention(self):
+        # 用回覆功能回人時 Discord 自動 @ 他，原文沒有 <@…>：那只表示回的是他那則
+        self.replied = _message("我剛到", author_id=MENTIONED, mid=6101, created_at=NOW - timedelta(minutes=2))
+        self.window = [self._posted_by_mentioned(), self.replied]
+        self.images[6100] = ["TAGGED"]
+        trigger = _message("這張哪裡拍的", reference=SimpleNamespace(message_id=6101, resolved=None))
+        trigger.mentions = [SimpleNamespace(id=MENTIONED)]
+        self._run(trigger, directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertNotIn("att://6100/0", self.fetched)
+
+    def test_mentioning_the_bot_or_himself_is_not_mentioning_someone(self):
+        # @ 她是在叫她、@ 自己不是指著誰的圖：她貼過的圖、他自己較早的圖都不當成被 @ 的人貼的收進來
+        hers = _message("", author_id=BOT_ID, mid=6100, attachments=[_att(6100)], created_at=NOW - timedelta(minutes=10))
+        hers.author.bot = True
+        my_earlier = _message("", mid=6101, attachments=[_att(6101)], created_at=NOW - timedelta(minutes=8))
+        self.window = [hers, my_earlier, self._said("今天好冷", 6102, 5)]
+        self.images.update({6100: ["HERS"], 6101: ["MINE"]})
+        for text in (f"<@{BOT_ID}> 這張哪裡拍的", f"<@{SPEAKER}> 這張哪裡拍的"):
+            with self.subTest(text=text):
+                self.llm.generate_reply.reset_mock()
+                self.fetched.clear()
+                self._run(_message(text), directed=True)
+                self.assertIsNone(self._generate_kwargs()["images"])
+                self.assertEqual([], self.fetched)
+
+    def test_a_mentioned_persons_picture_over_an_hour_old_or_his_link_preview_is_not_taken(self):
+        link = _message("https://example.com/v/1", author_id=MENTIONED, mid=6101,
+                        created_at=NOW - timedelta(minutes=3), embeds=[_preview("https://i.example/a.jpg")])
+        self.window = [self._posted_by_mentioned(minutes_ago=61), link]
+        self.images[6100] = ["OLD"]
+        self.preview_frames["https://i.example/a.jpg"] = ["THUMB"]
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertEqual([], self.fetched, "只收一小時內貼的圖，預覽跟聊天紀錄其他圖一樣不收")
+
+    def test_a_mentioned_persons_picture_keeps_others_pictures_out_even_when_it_failed_to_download(self):
+        # @ 了人又在問圖，問的多半是那個人的圖：他那張抓不到也一樣，別人在講、他沒參與的那張不補進來
+        self._others_are_discussing_a_picture()
+        self.window.append(self._posted_by_mentioned(minutes_ago=3))   # 沒列在 images：抓不到
+        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertIn("att://6100/0", self.fetched)
+        self.assertNotIn("att://6000/0", self.fetched)
+
+    def test_without_a_picture_from_the_mentioned_person_the_discussed_one_still_comes(self):
+        self._others_are_discussing_a_picture()
+        self.window.append(_message("我也不知道", author_id=MENTIONED, mid=6100, created_at=NOW - timedelta(minutes=3)))
+        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
         self.assertEqual(["THEIRS"], self._generate_kwargs()["images"])
 
     def test_the_replied_picture_says_who_posted_it_and_who_replied_to_it(self):
