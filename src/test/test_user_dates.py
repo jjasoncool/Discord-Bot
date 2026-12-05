@@ -4,17 +4,19 @@
   1. 寫法寬鬆：`/` `-` `.`、年月日、八碼數字、全形字、一位數的月日時都讀得懂。
   2. 年份一定要四位數；不存在的日期（2/30）與時間（25:00）讀不懂。
   3. 只要日期的欄位多寫了時間算讀不懂；日期＋時間的欄位只寫日期時，用呼叫端給的預設時間，沒給就讀不懂。
+  4. 句子裡的時間詞（夜間資料庫的時間軸、交辦研究的題目共用）：「上周」「本週」這類寫法認成同一個詞、具體的詞優先；
+     一週從週一算起、「這週」到今天為止（週一、週日兩頭也對）；「最近」幾天照呼叫端給的；不認得的詞丟 ValueError。
 """
 
 import os
 import sys
 import unittest
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from utils.user_dates import parse_user_date, parse_user_datetime  # noqa: E402
+from utils.user_dates import parse_user_date, parse_user_datetime, time_words, word_range  # noqa: E402
 
 DAY = date(2026, 10, 20)
 
@@ -51,6 +53,38 @@ class ParseUserDatetimeTests(unittest.TestCase):
         for text in ("2026/10/20 25:00", "2026/10/20 23:60", "2026/02/30 12:00", "10/20 23:59", "2026/10/2023:59"):
             with self.subTest(text):
                 self.assertIsNone(parse_user_datetime(text, default_time=time(23, 59)))
+
+
+class TimeWordTests(unittest.TestCase):
+    THURSDAY = date(2026, 11, 26)
+
+    def test_spellings_and_priority(self):
+        self.assertEqual(["上週", "最近"], time_words("最近和上周的卡池"), "照優先序、上周也算上週")
+        self.assertEqual(["上週", "這週", "前幾天", "最近", "昨天", "今天"], time_words("今天昨天最近前幾天這週上週"),
+                         "具體的在前")
+        self.assertEqual(["這週"], time_words("本週的活動"))
+        self.assertEqual(["這週"], time_words("這周呢"))
+        self.assertEqual([], time_words("卡池"))
+        self.assertEqual([], time_words(None))
+
+    def test_ranges(self):
+        today = self.THURSDAY
+        self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), word_range("上週", today, recent_days=14))
+        self.assertEqual((date(2026, 11, 23), today), word_range("這週", today, recent_days=14))
+        self.assertEqual((date(2026, 11, 19), today), word_range("前幾天", today, recent_days=14))
+        self.assertEqual((date(2026, 11, 12), today), word_range("最近", today, recent_days=14))
+        self.assertEqual((date(2026, 10, 27), today), word_range("最近", today, recent_days=30), "最近幾天照呼叫端給的")
+        self.assertEqual((date(2026, 11, 25), date(2026, 11, 25)), word_range("昨天", today, recent_days=14))
+        self.assertEqual((today, today), word_range("今天", today, recent_days=14))
+        with self.assertRaises(ValueError):
+            word_range("去年", today, recent_days=14)
+
+    def test_week_edges(self):
+        monday, sunday = date(2026, 11, 23), date(2026, 11, 29)
+        self.assertEqual((monday, monday), word_range("這週", monday, recent_days=14), "週一：這週只有今天")
+        self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), word_range("上週", monday, recent_days=14))
+        self.assertEqual((monday, sunday), word_range("這週", sunday, recent_days=14), "週日還是同一週")
+        self.assertEqual((date(2026, 11, 16), monday - timedelta(days=1)), word_range("上週", sunday, recent_days=14))
 
 
 if __name__ == "__main__":

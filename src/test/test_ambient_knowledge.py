@@ -8,7 +8,7 @@
   - 退回馬上生效：退回的詞義先從手上的清單拿掉；退回時剛好在讀、或重讀失敗，都不會把它帶回來；退回之後才開始讀的那次
     讀成功，就照資料庫（群主把它改回可信，會再出現）
   - 開關 knowledge_inject_mode 關著不比對
-  - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
+  - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天；上周、本週這類寫法也認，一句裡有好幾個時照具體的）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
     去重、照日期排、最多 8 件；讀不到就不帶
   - 群友問「X 是什麼」抽出那個詞：句型在子句結尾才算、指示詞代名詞時間詞開頭或含「的」疑問詞的不收、引號裡的照收、
     泛用名詞笑聲 bot 名字不收、引用行與暴雷與提及拿掉、一則裡同一個詞只收一次
@@ -297,6 +297,11 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((date(2026, 11, 25), date(2026, 11, 25)), ak.date_range("昨天", NOW))
         self.assertEqual((TODAY, TODAY), ak.date_range("今天", NOW))
         self.assertIsNone(ak.date_range("卡池", NOW))
+
+    def test_the_most_specific_time_word_wins_and_other_spellings_count(self):
+        self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), ak.date_range("最近上周的卡池", NOW),
+                         "一句裡有好幾個時間詞：上週比最近具體")
+        self.assertEqual((date(2026, 11, 23), TODAY), ak.date_range("本週", NOW))
 
 
 class WiringTests(unittest.TestCase):

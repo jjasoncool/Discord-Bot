@@ -3168,6 +3168,9 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.endswith("最近和上週的卡池"))
         self.assertNotIn("上週", rs.dated_topic("卡池", NOW))
 
+    def test_other_spellings_of_last_week_are_spelled_out_too(self):
+        self.assertIn("「上週」指 2026-11-16～2026-11-22。", rs.dated_topic("上周的卡池", NOW))
+
 
 class ResearchCommandTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

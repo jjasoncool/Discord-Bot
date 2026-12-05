@@ -11,8 +11,9 @@
   （交回來的 JSON）、`services.hermes_jobs`（交一件工作、工作表）、`services.claude_usage`（今天夜間還能花多少、每件花費）、
   `services.llm_service`（Claude 能不能送、本地補寫的模型）、`llm.storage.raw_message_store`（送出前重讀原文）、
   `llm.retrievers.chat_search`（群裡第一次出現）、`services.search.text`（網頁轉文字與比對用的正規化）、`utils.safe_fetch`
-  （抓網頁佐證）、`services.relay` 的各監看（早上讀爬蟲）、`llm.client.gpu_gate`（本地補寫讓路給前景）、`utils.owner_alerts`、
-  `settings.channel_registry`（夜間不讀的頻道）。上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
+  （抓網頁佐證）、`utils.user_dates`（時間詞的日期範圍）、`services.relay` 的各監看（早上讀爬蟲）、`llm.client.gpu_gate`
+  （本地補寫讓路給前景）、`utils.owner_alerts`、`settings.channel_registry`（夜間不讀的頻道）。
+  上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
   把回傳的幾行交給 `generate_reply(knowledge_context=)`；主控台（`commands.personality_commands.PersonalityCommands`）退回叫
   `invalidate`、清單用 `category_label`；狀態面板（`commands.admin_status`）讀 `snapshot`、`last_outcomes`，兩邊都先問
   `switched_off`；`discord_bot` 掛 `schedule_loop`；04:00 維護（`llm.persona.daily_maintenance`）
@@ -140,6 +141,7 @@ from sys_settings.time_settings import APP_TZ
 from utils import hot_files, owner_alerts
 from utils.background_tasks import spawn
 from utils.chinese_text import is_boundary, script_of
+from utils.user_dates import time_words, word_range
 
 logger = logging.getLogger(__name__)
 
@@ -153,9 +155,8 @@ LINE_CHARS = 80
 SHORT_CJK = 2
 #: 時間軸最多帶幾件事件
 MAX_EVENTS = 8
-#: 「最近」「前幾天」往回算幾天
+#: 「最近」往回算幾天
 _RECENT_DAYS = 14
-_FEW_DAYS = 7
 _CATEGORY_LABELS = {"news": "新聞", "version": "版本", "meme": "梗", "group": "群內用語", "tech": "科技", "game": "遊戲",
                     "acg": "動漫", "event": "大事"}
 
@@ -355,21 +356,9 @@ async def knowledge_lines(text: str, *, now: datetime, member_parts: Iterable[st
 
 
 def date_range(text: str, now: datetime) -> Optional[tuple[date, date]]:
-    today = now.date()
-    if "上週" in text or "上周" in text:
-        monday = today - timedelta(days=today.weekday() + 7)
-        return monday, monday + timedelta(days=6)
-    if "這週" in text or "這周" in text or "本週" in text:
-        return today - timedelta(days=today.weekday()), today
-    if "前幾天" in text:
-        return today - timedelta(days=_FEW_DAYS), today
-    if "最近" in text:
-        return today - timedelta(days=_RECENT_DAYS), today
-    if "昨天" in text:
-        return today - timedelta(days=1), today - timedelta(days=1)
-    if "今天" in text:
-        return today, today
-    return None
+    """句子裡第一個時間詞（照 `user_dates.TIME_WORDS` 的優先序）的日期範圍；沒有時間詞回 None。"""
+    words = time_words(text)
+    return word_range(words[0], now.date(), recent_days=_RECENT_DAYS) if words else None
 
 
 async def timeline_lines(question: str, *, now: datetime, member_parts: Iterable[str] = (),

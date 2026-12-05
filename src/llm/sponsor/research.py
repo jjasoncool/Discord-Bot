@@ -4,7 +4,8 @@
 架構定位：AI 功能（`llm.sponsor`）。依賴 `services.hermes_jobs`（工作表、跑一件）、`services.claude_usage`（已用多少、
   每件花費、門檻的話）、`services.llm_service`（Claude 用不用得了）、`llm.storage.sponsor_store`（這串是誰的、用哪顆模型）、
   `llm.retrievers.web`（來源那一行）、`utils.hot_files`（給 Hermes 的規則）、`utils.discord_members`（誰是群主）、
-  `sys_settings`（含授權表 `tool_access`）。貼回串裡由上層交進來（`post(thread_id, text)`），這裡不認 Discord 物件。
+  `utils.user_dates`（題目裡的時間詞）、`sys_settings`（含授權表 `tool_access`）。貼回串裡由上層交進來
+  （`post(thread_id, text)`），這裡不認 Discord 物件。
   上層：`commands.sponsor_commands`（`/research` 指令、確認與取消按鈕、刪串、啟動時叫 `recover` 並開工作者）。
 
 介面：
@@ -63,6 +64,7 @@ from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils import hot_files
 from utils.discord_members import bot_owner_id
+from utils.user_dates import time_words, word_range
 
 logger = logging.getLogger(__name__)
 
@@ -133,11 +135,11 @@ def research_tools(user_id: Optional[str]) -> frozenset[str]:
 def dated_topic(topic: str, now: datetime) -> str:
     """交給 Hermes 的題目：前面加今天的日期，題目裡有「最近」「上週」就換成日期範圍（Hermes 不知道今天幾號）。"""
     lines = [f"今天是 {today_label(now)}。"]
-    if "最近" in topic:
-        lines.append(f"「最近」指 {(now - timedelta(days=_RECENT_DAYS)):%Y-%m-%d}～{now:%Y-%m-%d}。")
-    if "上週" in topic or "上周" in topic:
-        monday = (now - timedelta(days=now.weekday() + 7)).date()
-        lines.append(f"「上週」指 {monday:%Y-%m-%d}～{monday + timedelta(days=6):%Y-%m-%d}。")
+    found = time_words(topic)
+    for word in ("最近", "上週"):
+        if word in found:
+            start, end = word_range(word, now.date(), recent_days=_RECENT_DAYS)
+            lines.append(f"「{word}」指 {start:%Y-%m-%d}～{end:%Y-%m-%d}。")
     return "\n".join(lines) + "\n\n" + topic
 
 
