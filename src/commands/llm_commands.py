@@ -75,7 +75,7 @@ from services.claude_documents import (
     DOCUMENT_FEATURE, DocumentRound, DocumentTools, document_note, document_offer, document_settings, format_labels,
     get_document_orders,
 )
-from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_line, personal_notices
+from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_lines
 from services.llm_proxy import claude_web_fallback
 from services.hermes_jobs import HermesJobs, JobResult, JobSpec
 from services.llm_service import (
@@ -1303,7 +1303,7 @@ class LLMCommands(commands.Cog):
             if docs is not None:
                 notes += [document_note(order) for order in docs.orders if not order.desk_called]
             if attempt is not None:
-                private += [notice_line(n) for n in personal_notices(attempt.notices, interaction.user.id)]
+                private += notice_lines(attempt.notices, interaction.user.id)
             # 用到 Claude 網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫，交給 Hermes 的記在 claude）
             sources = [] if result.error_kind else fallback_sources(
                 [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])],

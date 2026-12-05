@@ -54,8 +54,7 @@ from llm.prompt.prompt_builder import today_label
 from llm.retrievers.web import source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError
 from llm.sponsor.thread_chat import REASON_PERSON_DAY_QUOTA, REASON_PERSON_QUOTA
-from services.claude_usage import (SPONSOR, BudgetToday, Charge, LedgerError, get_ledger, notice_line, personal_notices,
-                                   relaxed_next)
+from services.claude_usage import SPONSOR, BudgetToday, Charge, LedgerError, get_ledger, notice_lines, relaxed_next
 from services.hermes_jobs import (HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec, interrupt_running,
                                   unspent_promises)
 from sys_settings import switches, tool_access
@@ -410,7 +409,7 @@ class Research:
             body = f"**交辦研究：{title}**\n{output.strip()}"
         else:
             body = f"**交辦研究：{title}**\n這次研究沒做完：{reason}。已花 ${spent:.2f}。"
-        notes = [notice_line(n) for n in personal_notices(notices, job.user_id)]
+        notes = notice_lines(notices, job.user_id)
         if sources:
             notes.append(source_note(sources))
         return body + "".join(f"\n-# {note}" for note in notes)

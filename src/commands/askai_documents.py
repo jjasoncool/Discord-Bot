@@ -57,7 +57,7 @@ import discord
 
 from services.claude_documents import (MONEY_REASONS, Delivery, DocFile, DocOrder, DocumentRound, delivery_lines,
                                        get_document_orders, withheld_lines)
-from services.claude_usage import notice_line, personal_notices
+from services.claude_usage import notice_lines
 from utils.background_tasks import spawn
 from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySender, channel_url, masked_link, sent_ids,
                                    upload_limit as discord_upload_limit)
@@ -154,11 +154,10 @@ async def cancel_round(client, docs: DocumentRound) -> None:
         await _tell_notes(client, docs, notes)
     desk = AskaiDocumentDesk(client)
     for order in stopped:
-        notices = personal_notices(order.notices, order.charge.user_id)
-        if order.spent_usd <= 0 and not notices:
+        notes = notice_lines(order.notices, order.charge.user_id)
+        if order.spent_usd <= 0 and not notes:
             continue
-        await desk.tell_asker(order, [CANCELLED_SPENT.format(cost=order.spent_usd),
-                                      *(notice_line(notice) for notice in notices)])
+        await desk.tell_asker(order, [CANCELLED_SPENT.format(cost=order.spent_usd), *notes])
 
 
 async def _tell_notes(client, docs: DocumentRound, lines: Sequence[str]) -> None:
@@ -255,7 +254,7 @@ class AskaiDocumentDesk:
         fitting = [doc for doc in dm_files if len(doc.data) <= DM_UPLOAD_LIMIT]
         lines += [DM_TOO_BIG.format(name=doc.name, size=len(doc.data) / _MB, limit=DM_UPLOAD_LIMIT / _MB)
                   for doc in dm_files if doc not in fitting]
-        lines += [notice_line(notice) for notice in personal_notices(delivery.notices, order.charge.user_id)]
+        lines += notice_lines(delivery.notices, order.charge.user_id)
         await self.tell_asker(order, lines, files=fitting, dm=bool(dm_files),
                               posted=posted if not delivery.interrupted else None, guild=guild)
         return posted is not None

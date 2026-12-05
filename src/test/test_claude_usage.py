@@ -735,6 +735,16 @@ class LedgerTests(unittest.TestCase):
                           "乾爹額度放寬了：現在上限 $48.50（已用 $10.20；這期最後幾天上限每天重算），明天會照這期剩下的錢重算上限。"],
                          [cu.notice_line(n) for n in relaxed], "放寬期間：講今天的、明天重算，不叫人等到下次結算日")
 
+    def test_notice_lines_are_only_the_sponsors_own_in_order(self):
+        notices = [cu.Notice("user:111", 0.8, 8.02, 10.0), cu.Notice("pool", 0.8, 80.0, 100.0),
+                   cu.Notice("user:222", 1.0, 10.3, 10.0), cu.Notice("user:111", 1.0, 10.04, 10.0)]
+        self.assertEqual(["你這期的乾爹額度已用到 80%（$8.02／$10）。",
+                          "你這期的乾爹額度用完了（$10.04／$10），下次結算日之後才能再用高階模型。"],
+                         cu.notice_lines(notices, 111), "這期總額與別人的門檻不給他看")
+        self.assertEqual(["你這期的乾爹額度用完了（$10.30／$10），下次結算日之後才能再用高階模型。"],
+                         cu.notice_lines(iter(notices), "222"), "id 是字串、門檻是一次性的迭代器也照算")
+        self.assertEqual([], cu.notice_lines(notices, 333))
+
     def test_each_threads_cost_is_summed_across_periods(self):
         thread = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="501")
         self.ledger.settle(self.ledger.reserve(thread, 0.05), [cu.UsagePart("m-a", output_tokens=1_000)])
