@@ -911,6 +911,8 @@ class AmbientChatSettings(BaseSettings):
     # 往前收圖：回覆鏈、發話者剛貼的、被 @ 的人貼的都只看觸發前這段時間內的（話題可能早就換了）
     reply_chain_image_max_age_seconds: float = 3600.0
     reply_chain_image_max_hops: int = 6      # 沿回覆鏈最多往回幾則（見 _reply_chain；觸發那則回的算第 1 則）
+    # 被 @ 的人在聊天紀錄裡沒有圖時，往前找他的圖最多看到觸發那則之前第幾則：他常常是一陣子前貼的，中間已經聊了一大段
+    tagged_history_limit: int = 50
 
     # ── Phase C 記憶寫入（preference_fact）──
     extractor_prompt_path: str = prompt_file("preference_extractor_prompt.txt")
