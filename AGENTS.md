@@ -25,6 +25,11 @@ Python / asyncio / discord.py / Telethon / asyncpg；程式在 `src/`，跑在 d
 - 回寫 `AI_HANDOFF_AND_TODO.md`：已定案的決定與理由、**還沒定案的問題（選項＋建議）**、狀態、盤點紀錄。討論或 grill 的**每一輪**都回寫，不只定案時。寫法規則在該檔開頭。
 - 等使用者明說才 commit。訊息用英文 conventional commits，body 3～5 點 `- ` 條列，不加 Co-Authored-By。
 - 程式的 commit 要小：一個 commit 只做一件事（功能、重構、修錯各自分開），讓人一個一個讀得懂。不要等一整批做完才塞成一個大 commit，事後再拆很花時間。文件（交接檔、`dev/`、`AGENTS.md`）可以一次 commit；表情與貼圖字典另外一個 commit；評估報告（`services/search/eval/reports/`）也另外一個 commit：一份就幾千行，和程式放在一起會淹掉程式的 diff。
+- 進度分三層，主線是 master，讓使用者追進度時知道從哪個 commit 讀起：
+  - 主功能（使用者叫得出名字的一件事，例：乾爹用線上模型、/askai 看圖）：開工時打 `<名稱>-start`，全部做完、使用者點頭才打 `<名稱>-done`；兩個都是 annotated tag，說明寫這個功能的目的、怎樣算做完（done 另寫怎麼驗收）。只有 start 沒有 done 的就是還在做。一個功能的 done 剛好落在另一個的 start 時兩個都留，不覆蓋。
+  - 一批：從 master 切一支分支，做完、測完用 `--no-ff` 合回 master，合併 commit 第一行 `Merge <這一批>`、body 3～5 點寫這批做了什麼。`git log --first-parent master` 一行一批，看細節用 `git log --oneline <合併>^1..<合併>^2`。一個主功能可以分好幾批合；途中順手修到別處的（修 A 壞 B）跟著當時那批，commit 訊息自己講清楚，不另打 tag。兩個 session 同時做的各用各的分支，不疊在同一支上交錯。
+  - 一件事：一般的 commit，照上一條。
+  - tag 與分支名用英文短名，不寫題號與群友名字（tag 會推上公開鏡像）。
 
 追查過去的決定、找已完成或過時的項目：`dev/`（`dev/README.md` 有依領域與依日期的索引；交接檔各區塊 `@meta` 的 `history:` 指向該主題的歷史檔；每輪的流水帳在 `dev/journal/`，一個月一檔）。
 
