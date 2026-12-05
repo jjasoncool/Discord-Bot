@@ -338,8 +338,8 @@ def _find_official_media_domain(path: Path) -> list[int]:
     return hits
 
 
-# collect_pictures 預設也是用 fetch_for_vision 抓
-_UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", "collect_pictures", "_fetch_bytes",
+# gather_pictures 也是用 fetch_for_vision 抓，同樣不比對圖床名單
+_UNCHECKED_DOWNLOADS = {"ClientSession", "download_images", "fetch_for_vision", "gather_pictures", "_fetch_bytes",
                         "urlopen"}
 
 
@@ -357,33 +357,77 @@ def _find_unchecked_image_downloads(path: Path) -> list[int]:
     return hits
 
 
+def _inside_functions(tree: ast.AST, rel: str, allowed: set[tuple[str, str]]):
+    """回一個判斷 `(節點) -> bool`：節點在不在這個檔放行的那幾個函式裡（`allowed` 是 (檔, 函式名)）。整個檔放行的話，
+    同一個檔裡再寫一份也擋不到，所以只放行那個函式。"""
+    names = {name for file, name in allowed if file == rel}
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def inside(node: ast.AST) -> bool:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+                return True
+        return False
+
+    return inside
+
+
 #: 可以只看檔名判斷「這個附件是不是模型看得懂的圖」的地方：/askai 附圖選項的那一個附件（格式不對要在進隊伍前回發問者一句）
 _VISION_IMAGE_CHECK_ALLOWED = {("commands/llm_commands.py", "_image_refusal")}
 
 
 def _find_vision_image_checks(path: Path) -> list[int]:
     """自己拿 `is_vision_image` 數一則訊息貼了哪幾張圖。`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，一律走
-    `vision_attachments`；整個檔放行的話，同一個檔裡再掃一次附件也擋不到，所以只放行那一個函式。"""
+    `vision_attachments`；只放行附圖選項的那一個函式。"""
     return _find_vision_image_checks_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
 
 
 def _find_vision_image_checks_in_tree(tree: ast.AST, rel: str) -> list[int]:
-    allowed = {name for file, name in _VISION_IMAGE_CHECK_ALLOWED if file == rel}
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-
-    def in_allowed_function(node: ast.AST) -> bool:
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in allowed:
-                return True
-        return False
-
+    allowed = _inside_functions(tree, rel, _VISION_IMAGE_CHECK_ALLOWED)
     hits = []
     for node in ast.walk(tree):
         name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
-        if name == "is_vision_image" and not in_allowed_function(node):
+        if name == "is_vision_image" and not allowed(node):
             hits.append(node.lineno)
     return sorted(hits)
+
+
+#: 可以自己把附件包成 ATTACHED 出處的函式：/askai 的附圖選項不是哪一則訊息的圖，沒有訊息交給收圖表
+_PICTURE_SOURCE_ALLOWED = {("commands/llm_commands.py", "_option_pictures")}
+
+
+def _is_attached_kind(node: ast.AST) -> bool:
+    """出處的種類寫成 `ATTACHED`、`vision_image.ATTACHED` 或它的值。"""
+    return ((isinstance(node, ast.Name) and node.id == "ATTACHED")
+            or (isinstance(node, ast.Attribute) and node.attr == "ATTACHED")
+            or (isinstance(node, ast.Constant) and node.value == "attached"))
+
+
+def _find_hand_rolled_picture_tables(path: Path) -> list[int]:
+    """各入口自己寫「挑哪幾則、什麼順序」那一層：自己叫 `attached_images` 把訊息的附件拿出來收，或自己組 ATTACHED 的
+    `PictureSource`（一則訊息貼的圖一律經 `attached_source`、`PictureGroup` 包，收過就跳過、收滿就停才只有一份）。
+    走 AST：出處常拆成好幾行、種類也可能寫成 `kind=`、`vision_image.ATTACHED`。種類放在變數裡、附件用
+    `attached_images` 拿的，靠那一條擋；種類放在變數裡、又繞過 `attached_images` 自己掃附件的擋不到。"""
+    return _find_hand_rolled_picture_tables_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
+
+
+def _find_hand_rolled_picture_tables_in_tree(tree: ast.AST, rel: str) -> list[int]:
+    allowed = _inside_functions(tree, rel, _PICTURE_SOURCE_ALLOWED)
+    hits = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+        if name == "attached_images":
+            hits.append(node.lineno)
+        elif name == "PictureSource" and not allowed(node) and (
+                (len(node.args) >= 3 and _is_attached_kind(node.args[2]))
+                or any(kw.arg == "kind" and _is_attached_kind(kw.value) for kw in node.keywords)):
+            hits.append(node.lineno)
+    # 同一行的 PictureSource(…attached_images(…)) 只記一筆
+    return sorted(set(hits))
 
 
 #: 函式裡用到這些名字，就是在連爬蟲容器的 API（主機是程式自己組的）
@@ -1779,14 +1823,23 @@ RULES = [
         name="一輪給模型看的圖：收哪幾張、額度（張數、動圖、總幀數）、沒抓到的記在哪一則只有一份（插話、/askai、乾爹串"
              "各寫一份時，乾爹串沒有動圖與幀數上限、抓不到也不講，/askai 聊天紀錄的圖一張都不收）",
         pattern=r"\bfetch_for_vision\(",
-        canonical="llm.preprocess.vision_image.collect_pictures(PictureBudget(…), [PictureSource(…)])",
+        canonical="llm.preprocess.vision_image.gather_pictures(Gathered(PictureBudget(…)), [PictureSource／PictureGroup…])",
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
         name="一則訊息貼了哪幾張可看的圖只有一份：`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，各自掃附件就會對不起來",
         finder=_find_vision_image_checks,
-        canonical="llm.preprocess.vision_image.vision_attachments(msg)／attached_images(msg)",
+        canonical="llm.preprocess.vision_image.vision_attachments(msg)",
         # /askai 附圖選項的那一個附件在 finder 裡放行（只放行那個函式）
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
+        name="一輪要收哪幾則的圖（把訊息包成出處、照表分段收、同一則只收一次、收滿就停）只有一份：三個入口各寫一份時，"
+             "同一則的圖收兩次、收滿了還往回讀 Discord、「剛貼的」各認各的",
+        finder=_find_hand_rolled_picture_tables,
+        canonical="llm.preprocess.vision_image.gather_pictures(Gathered(PictureBudget(…)), [PictureSource／PictureGroup…])"
+                  "（訊息貼的圖用 attached_source／PictureGroup 包；剛貼的 own_run、這幾個人貼的 posts_by）",
+        # /askai 附圖選項那一個函式在 finder 裡放行（只放行那個函式）
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
@@ -2617,6 +2670,40 @@ class VisionImageCheckFinderTests(unittest.TestCase):
 
     def test_the_same_function_name_elsewhere_is_not_let_through(self):
         self.assertEqual([2, 5, 6], _find_vision_image_checks_in_tree(ast.parse(self.SRC), "llm/sponsor/thread_chat.py"))
+
+
+class HandRolledPictureTableTests(unittest.TestCase):
+    """「一輪要收哪幾則的圖只有一份」的偵測器：抓自己叫 `attached_images`、自己組 ATTACHED 出處的幾種寫法（拆成好幾行、
+    `kind=`、種類放在變數裡），不抓預覽、手上的圖、共用的包法；只放行 /askai 附圖選項那一個函式。"""
+
+    SRC = (
+        "def _context_sources(m, r, kind, x):\n"
+        "    a = PictureSource(m, 'own', ATTACHED, remote=attached_images(m))\n"
+        "    b = PictureSource(\n"
+        "        m, 'own',\n"
+        "        kind=vision_image.ATTACHED,\n"
+        "        remote=x,\n"
+        "    )\n"
+        "    c = PictureSource(m, r, kind, remote=attached_images(m))\n"
+        "    d = vision_image.attached_images(m, spoilers=False)\n"
+        "    e = vision_image.PictureSource(m, r, 'attached', remote=x)\n"
+        "    return [a, b, c, d, e]\n"
+        "def _not_attached(m, r, x):\n"
+        "    return [PictureSource(m, r, PREVIEW, remote=x), PictureSource(None, r, EMBEDDED, ready=x),\n"
+        "            attached_source(m, r), vision_attachments(m), PictureSource(m, r, kind=vision_image.PREVIEW)]\n"
+        "async def _option_pictures(image, budget):\n"
+        "    source = PictureSource(None, _FROM_OPTION, ATTACHED, remote=[remote_image(image)])\n"
+    )
+
+    def _scan(self, rel):
+        return _find_hand_rolled_picture_tables_in_tree(ast.parse(self.SRC), rel)
+
+    def test_catches_hand_rolled_attached_sources_in_any_shape(self):
+        self.assertEqual([2, 3, 8, 9, 10, 16], self._scan("llm/x.py"))
+
+    def test_only_the_attached_picture_option_is_let_through(self):
+        self.assertEqual([2, 3, 8, 9, 10], self._scan("commands/llm_commands.py"),
+                         "同一個檔的其他函式自己組 ATTACHED 出處照抓")
 
 
 class RawUrlDedupFinderTests(unittest.TestCase):

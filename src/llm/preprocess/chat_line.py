@@ -20,7 +20,8 @@
   （有附其他圖時、一張都沒附時）。
 - `reply_suffix(msg, thread_map)`：呼叫端自己組的那一行的回覆標記；`continue_thread_lines(msgs, …)`：接在已編號的
   聊天紀錄後面再編幾則。
-- `is_link_repost(msg)`、`repost_poster(msg)`、`repost_note(target)`：bot 的自動轉貼、它替誰轉的、它的標記。
+- `is_link_repost(msg)`、`repost_poster(msg)`、`repost_original(msg)`、`repost_note(target)`：bot 的自動轉貼、它替誰轉的、
+  它轉的那則原訊息、它的標記。
 - `link_previews(msg, skip_tweets=)`、`preview_images(msg, …)`：Discord 抓到的連結預覽文字與預覽上的圖。
 
 規則：
@@ -217,11 +218,18 @@ def is_link_repost(msg) -> bool:
     return bool(getattr(author, "bot", False)) and is_repost_text(getattr(msg, "content", "") or "")
 
 
-def repost_poster(msg):
-    """bot 的自動轉貼是替誰轉的：Discord 一起附上的原訊息的作者；不是轉貼、或沒附上原訊息回 None。"""
+def repost_original(msg):
+    """bot 的自動轉貼轉的那則原訊息（Discord 一起附上的那份）；不是轉貼、沒附上、或原訊息已刪回 None。"""
     if not is_link_repost(msg):
         return None
-    return getattr(getattr(getattr(msg, "reference", None), "resolved", None), "author", None)
+    original = getattr(getattr(msg, "reference", None), "resolved", None)
+    # 原訊息已刪時 Discord 附上的是只有 id 的空殼，沒有作者也沒有時刻
+    return original if getattr(original, "author", None) is not None else None
+
+
+def repost_poster(msg):
+    """bot 的自動轉貼是替誰轉的：Discord 一起附上的原訊息的作者；不是轉貼、或沒附上原訊息回 None。"""
+    return getattr(repost_original(msg), "author", None)
 
 
 def repost_note(target: Optional[str] = None) -> str:

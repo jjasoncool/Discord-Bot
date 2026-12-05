@@ -561,6 +561,8 @@ class AskAICommandSettings(BaseSettings):
     link_preview_max_previews: int = 2
     #: 抓不到幾張圖就不再抓：聊天紀錄的候選多，一張抓不到最久要等兩個網址各自逾時，圖床卡住時會拖住整題
     image_max_misses: int = 2
+    #: 發問者「剛貼的」圖：提問前這麼久以內、中間沒別人講話的才算（先貼圖、再用 /askai 問這是什麼）
+    just_posted_max_age_seconds: float = 3600.0
 
     discord_context_begin: str = "<context:discord_chat_begin>"
     discord_context_end: str = "</context:discord_chat_end>"
@@ -906,9 +908,11 @@ class AmbientChatSettings(BaseSettings):
     # 連結預覽（最新那則、被回覆那則的 [預覽：…] 與預覽上的圖；見 _link_preview_context）
     link_preview_wait_seconds: float = 3.0   # 最新那則有連結卻還沒預覽時最多等幾秒（Discord 抓預覽要一兩秒）
     link_preview_max_previews: int = 2       # 一則訊息最多看幾個預覽的圖（跟群友貼的圖共用同一份額度）
-    # 沿回覆鏈往前收圖（見 _chain_pictures）：圖要是觸發前多久內貼的、最多往回幾則（觸發那則回的算第 1 則）
+    # 往前收圖：回覆鏈、發話者剛貼的、被 @ 的人貼的都只看觸發前這段時間內的（話題可能早就換了）
     reply_chain_image_max_age_seconds: float = 3600.0
-    reply_chain_image_max_hops: int = 6
+    reply_chain_image_max_hops: int = 6      # 沿回覆鏈最多往回幾則（見 _reply_chain；觸發那則回的算第 1 則）
+    # 被 @ 的人在聊天紀錄裡沒有圖時，往前找他的圖最多看到觸發那則之前第幾則：他常常是一陣子前貼的，中間已經聊了一大段
+    tagged_history_limit: int = 50
 
     # ── Phase C 記憶寫入（preference_fact）──
     extractor_prompt_path: str = prompt_file("preference_extractor_prompt.txt")

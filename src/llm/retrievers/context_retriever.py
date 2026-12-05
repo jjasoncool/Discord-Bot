@@ -8,6 +8,8 @@
 介面：
 - `retrieve_discord_context(interaction, question, ...)`：頻道近期訊息 → 最近幾則＋關鍵字與向量混合挑出的相關幾則，
   bot 自己的回覆另一段；回 (context, bot_context, meta)。每則的 dict 帶著那則訊息（`message`），呼叫端收它的圖用。
+  保底最近幾則那段標 `latest_window`（讀的當下頻道最新、連著的一段，只少了 bot 不是轉貼的話與沒成行的訊息；/askai
+  照它認發問者剛貼的）。
   bot 的自動轉貼留在聊天紀錄裡（標「(你自己)」與轉的是誰的連結）：連結預覽在轉貼那行，拿掉就看不到群友貼的影片是什麼。
 - `retrieve_rag_context_sync(question, guild_id, requester, participants, logger, top_k, mentioned_user_ids, member_names)`：
   人物卡。四段：`_parse_profile_question`（誰在問、提到誰、在場誰）→ `_collect_profile_candidates`
@@ -908,10 +910,8 @@ async def retrieve_discord_context(
         meta["relevant_selected_count"] = len(top_relevant_indices)
         selected_indices.update(top_relevant_indices)
 
-        selected_messages = [ordered_messages[idx] for idx in sorted(selected_indices)]
-
         # 核心修改：以 dict 形式加入全域宣告，保持結構一致性
-        if selected_messages:
+        if selected_indices:
             channel_id = interaction.channel.id
             context.append({
                 "role": "system",
@@ -919,8 +919,11 @@ async def retrieve_discord_context(
                 "metadata": "header"
             })
 
+            # 保底最近那段標出來：合起來照時間排之後，清單本身看不出哪幾則是連著的最近一段、哪幾則是從較早挑的
             context.extend(
-                _build_discord_context_item(msg, taipei_tz, self_id=bot_user_id) for msg in selected_messages
+                {**_build_discord_context_item(ordered_messages[idx], taipei_tz, self_id=bot_user_id),
+                 "latest_window": idx >= recent_start_index}
+                for idx in sorted(selected_indices)
             )
 
         meta["selected_count_before_trim"] = len(context)

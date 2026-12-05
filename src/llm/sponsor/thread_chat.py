@@ -101,9 +101,8 @@ from llm.persona.member_names import member_names_from_guild, name_map_lines, na
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import (bot_anchor, image_marker, mentions_to_names, name_with_anchor, picture_log,
                                      posted_by, said_clue, unseen_line, unseen_note)
-from llm.preprocess.vision_image import (ATTACHED, Picture, PictureBudget, PictureSource, attached_images,
-                                         collect_pictures, missed_note, moving_note, partly_attached, picture_frames,
-                                         picture_list, unseen_pictures, vision_attachments)
+from llm.preprocess.vision_image import (Gathered, Picture, PictureBudget, PictureGroup, gather_pictures, missed_note,
+                                         moving_note, partly_attached, picture_frames, picture_list, unseen_pictures)
 from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
 from llm.retrievers.web import fallback_sources, source_note
@@ -870,18 +869,16 @@ class ThreadChat:
         return own, _Cards(targets=targets or None, others=others)
 
     async def _pictures(self, channel, history, pending, trace: str) -> tuple[list[Picture], dict[int, str]]:
-        """這一輪的圖（張數、動圖、總幀數各有上限）→（收到的圖, 這一輪的訊息 id → 那則沒抓到的說明）。先收這一輪他貼的
-        （近的優先），還有名額再收這一輪那幾則用回覆指到的那則貼的：他回覆舊圖來問，問的就是那張（名額滿了就不去找那則）。
-        log 只記每張是誰幾點貼的（串的內容不進紀錄）。"""
-        sources = [PictureSource(m, _THIS_ROUND, ATTACHED, remote=attached_images(m))
-                   for m in reversed(pending) if vision_attachments(m)]
-        budget = PictureBudget(pictures=self.settings.history_images, animated=self.settings.image_max_animated,
-                               frames=self.settings.image_max_count)
-        pictures = await collect_pictures(budget, sources)
-        if not budget.full:
-            pictures += await collect_pictures(budget, [
-                PictureSource(m, _REPLIED, ATTACHED, remote=attached_images(m))
-                for m in await _replied_to(channel, history, pending) if vision_attachments(m)])
-        if pictures:
-            logger.info("乾爹串附圖 trace=%s：%s", trace, picture_log(pictures, APP_TZ))
-        return pictures, {source.message.id: missed_note(source.missed) for source in sources if source.missed}
+        """這一輪的圖（張數、動圖、總幀數各有上限）→（收到的圖, 這一輪的訊息 id → 那則沒抓到的說明）。收圖表：這一輪
+        他貼的（近的優先）→ 這一輪那幾則用回覆指到的那則貼的：他回覆舊圖來問，問的就是那張（輪到這組、名額還沒滿才叫
+        `_replied_to`，名額滿了就不去讀那則）。log 只記每張是誰幾點貼的（串的內容不進紀錄）。"""
+        got = Gathered(PictureBudget(pictures=self.settings.history_images, animated=self.settings.image_max_animated,
+                                     frames=self.settings.image_max_count))
+        await gather_pictures(got, [
+            PictureGroup(_THIS_ROUND, list(reversed(pending))),
+            PictureGroup(_REPLIED, lambda _got: _replied_to(channel, history, pending)),
+        ])
+        if got.pictures:
+            logger.info("乾爹串附圖 trace=%s：%s", trace, picture_log(got.pictures, APP_TZ))
+        return got.pictures, {source.message.id: missed_note(source.missed) for source in got.sources
+                              if source.role == _THIS_ROUND and source.missed}

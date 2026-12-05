@@ -4,7 +4,8 @@
 Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬性。抓網址走 `utils.safe_fetch`。上層：插話（附件、連結預覽）、
 /askai 與乾爹串（附圖、前文的圖；收圖的額度三邊共用）、看圖補字典、別的伺服器的表情、X 貼文、Telegram 過濾、
 讀文章裡的圖（`llm.retrievers.images`：下載、縮圖），切圖（`image_slices`：鋪白底、下載檔案的格式）、
-聊天行的 `(圖)` 標記（`chat_line`）。
+聊天行的 `(圖)` 標記（`chat_line`）。`chat_line`（連結預覽上的圖、自動轉貼的原貼者）在用到的函式裡才 import：
+`chat_line` 在模組層 import 這個模組，反過來在模組層 import 會看誰先載入而壞掉。
 
 介面：
 - `remote_image(media)`：Discord 的附件或預覽上的圖 → `RemoteImage`（代理網址、原檔網址、寬高、會不會動）。
@@ -16,10 +17,14 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - `extract_key_frames`／`select_key_frames`／`video_key_frames`：動圖、影片挑關鍵幀；`fit_for_vision`：縮圖轉 JPEG。
 - `flatten(im)`：Pillow 圖轉 RGB，有透明度的先鋪白底。
 - `is_vision_image`、`VISION_IMAGE_EXTS`、`DEFAULT_MAX_FRAMES`、`MAX_FETCH_BYTES`：全專案唯一一份的格式、幀數、大小上限。
-- 一輪收哪些圖（插話、/askai、乾爹串共用）：`vision_attachments(msg)`／`attached_images(msg, spoilers=)`：一則訊息貼的圖
-  （`is_spoiler(att)`：標成暴雷的附件）；
-  `PictureSource`（一則訊息帶來的一種圖：`ATTACHED`、`PREVIEW`、`EMBEDDED`）照順序交給
-  `collect_pictures(PictureBudget(張數, 動圖, 總幀數), sources)` → `Picture` 清單，`picture_frames` 攤成送給模型的圖。
+- 一輪收哪些圖（插話、/askai、乾爹串共用）：`vision_attachments(msg)`：一則訊息貼了幾張模型看得懂的圖（`is_spoiler(att)`：
+  標成暴雷的附件）。各入口寫一張收圖表交給 `gather_pictures(Gathered(PictureBudget(張數, 動圖, 總幀數, misses=)), 表)`，
+  表從上往下就是收的順序：一項是一個出處 `PictureSource`（一則訊息帶來的一種圖：`ATTACHED`、`PREVIEW`、`EMBEDDED`；
+  訊息貼的圖用 `attached_source(msg, role, spoilers=, clue=)` 包）或一組 `PictureGroup(role, 訊息清單或輪到才叫的函式,
+  kind=, spoilers=, previews=, skip_tweets=)`；收完看 `Gathered.pictures`（`Picture` 清單，`picture_frames` 攤成送給
+  模型的圖）與 `.sources`（處理過的出處：抓不到幾張、是不是太大）。
+- 挑哪幾則：`own_run(訊息, 人, since=)`（緊接在前面連著貼的）、`posts_by(訊息, 人們, since=)`（這幾個人貼的），
+  都吃新到舊的清單、只看清單裡有的、照原貼者認人（bot 的自動轉貼算原貼者的）。
 - 跟模型講圖的事：`picture_list(pictures, origin)`（「這次附了 N 張圖」與每張的「第 a～b 張」）、`moving_note`／
   `preview_note`（動圖、連結預覽那張多講的字）、`partly_attached`（那則貼了幾張、這次附了幾張）、
   `unseen_pictures(labelled, pictures)`（哪幾則有圖卻沒附）、`missed_note(n)`（沒抓到）。
@@ -28,9 +33,13 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
 - 解碼、拆幀是 CPU 工作：`fetch_for_vision`、`download_images` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
 - 一張抓不到只是少一張，不往外丟例外；`fetch_for_vision` 記一行 INFO 說兩邊各是什麼原因。
-- 收圖的額度：張數、其中動圖幾張、總幀數；照呼叫端排好的順序收、收滿就停，收得下才抓，抓不到記在那個出處（不算額度；
-  呼叫端可以給抓不到幾張就停手）。
-  從哪幾則收、照什麼順序、各種的名稱（role）、額度數字、清單上每張怎麼寫都是呼叫端的事。
+- 收圖的額度：張數、其中動圖幾張、總幀數；收得下才抓，抓不到記在那個出處（不算額度；呼叫端可以給抓不到幾張就停手）。
+- 收圖表（哪幾組、什麼順序、什麼時候收別人的）、role 名稱、額度數字、清單上每張怎麼寫是呼叫端的事；這裡只做包成出處、
+  照表收、同一則同一種圖只收一次（跨兩次呼叫也算）、收滿就停（後面那幾組的函式不叫、async generator 不再往下要）。
+- 空的出處（沒有要抓的、也沒有在手上的）不處理：不記成收過、不進 `.sources`。自己留著參照的出處，同一則同一種圖前面
+  收過的話也不進 `.sources`、`missed` 停在 0。
+- `attached_images` 只給這個模組自己包出處、算那則附了幾張用；各入口叫它共用元件守衛會擋：數幾張用
+  `vision_attachments`，收圖用 `attached_source` 或 `PictureGroup`。
 - 抓圖一律經 `utils.safe_fetch.fetch`（呼叫端給 `public_only_session()` 開的連線）：網址是群友、外人寫的，aiohttp
   預設會自己跟著轉址，轉到哪都不再檢查，一轉址就能把 bot 帶到任何地方（包括內部網路）。
 
@@ -45,15 +54,24 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 先抓 Discord 媒體代理的縮小版：原檔有多大就得抓多大，一支 13 MB 的 GIF 原檔超過上限、代理縮成 512 只要 2.7 MB；
   別的網站的圖也都經過同一個代理。代理的參數是 Discord 用戶端自己在用、沒有正式文件，失效時靠退回原檔。
   原檔要用附件或預覽裡簽過名的網址：訊息裡貼的光網址，Discord 的 CDN 回 404。
+- 收哪幾則的判斷寫在各組的訊息清單或函式裡，執行器不認入口：三邊的規則刻意不同（/askai 問到圖時別人的圖照樣補剩下的
+  名額，插話不補）。
+- 收過照（訊息, 種類）認：同一則的貼圖與預覽是兩種圖，各收一次。空的不記：同一則先被不收暴雷的那組濾成空的，
+  後面收暴雷的那組還要收得到。
+- 收滿只看張數與幀數，不看抓不到幾次：抓不到的次數用完時，後面輪到才叫的組照叫（現在給上限的 /askai 沒有這種組）。
+- 預覽那組不給預設的預覽個數、跳不跳過 X：每個入口要的不同，忘了給在建表時就出錯。
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import inspect
 import logging
 import shutil
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -473,7 +491,7 @@ class Picture:
 class PictureSource:
     """一則訊息帶來的一種圖：還沒抓的（附件、預覽）放 `remote`，已經在手上的（X 貼文、表情貼圖）放 `ready`。
 
-    `missed`、`too_big` 由 `collect_pictures` 填：這個出處有幾張該抓卻沒抓到、其中有沒有一張是太大（呼叫端照它在那則
+    `missed`、`too_big` 由 `gather_pictures` 填：這個出處有幾張該抓卻沒抓到、其中有沒有一張是太大（呼叫端照它在那則
     後面標「這張圖沒抓到」，或回發問的人「太大」）。
     """
     message: Any
@@ -525,42 +543,186 @@ class PictureBudget:
             self.misses -= 1
 
 
-async def collect_pictures(budget: PictureBudget, sources: Iterable[PictureSource], *,
-                           fetch: Optional[Callable] = None) -> list[Picture]:
-    """照順序把各出處的圖收進額度 → 收到的圖（順序就是送給模型的順序）。
+def attached_source(message, role: str, *, spoilers: bool = True, clue: str = "") -> PictureSource:
+    """一則訊息貼的圖包成收圖的出處（還沒抓）；`spoilers=False` 時標成暴雷的不收；`clue` 是清單上認得出這張的那句。
 
-    收得下才抓（`fetch`，預設 `fetch_for_vision`：先抓 Discord 代理的縮小版、不行才抓原檔；動圖拆成幾張關鍵幀，後端
-    直接吃 gif 只讀得到第一幀）。抓不到的記在那個出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了、抓不到的
-    到了 `budget.misses` 之後的不抓，也不算沒抓到。連線要抓時才開、收完就關。
+    要自己留著這個出處看抓不到幾張的（插話最新那則、它回覆的那則），或回覆鏈上要換 role、加線索的，用它包。
     """
-    fetch = fetch or fetch_for_vision   # 呼叫時才解析：測試換掉這個模組的 fetch_for_vision 就換得到
-    pictures: list[Picture] = []
-    session = None
+    return PictureSource(message, role, ATTACHED, remote=attached_images(message, spoilers=spoilers), clue=clue)
+
+
+@dataclass(frozen=True)
+class PictureGroup:
+    """收圖表上的一組：同一個 role、同一種圖的幾則訊息，照順序一則一則包成出處。
+
+    `items` 是訊息（或 `attached_source` 包好、要換 role 或加線索的出處）的清單，照收的順序；也可以是「輪到這組、
+    額度還沒滿才叫」的函式：收到 `Gathered`（看前面收到了什麼決定這組收哪幾則），回清單、回清單的 awaitable，
+    或回 async generator（一則一則往回讀的，收滿就不再往下要）。非同步的只收 async generator：收完由執行器叫它的
+    `aclose` 關掉，自己寫的 async iterator 類別沒有 `aclose`，收完會出錯。
+    """
+    role: str
+    items: Any
+    kind: str = ATTACHED                  # ATTACHED（貼的圖）或 PREVIEW（連結預覽上的圖）
+    spoilers: bool = True                 # ATTACHED：標成暴雷的附件收不收
+    previews: Optional[int] = None        # PREVIEW 必給：一則最多看幾個預覽
+    skip_tweets: Optional[bool] = None    # PREVIEW 必給：X 的預覽跳不跳過（有暴雷 || 的那則本來就不給預覽）
+
+    def __post_init__(self) -> None:
+        # 預覽要看幾個、跳不跳過 X，每個入口想要的不同（插話另外查 X、/askai 靠預覽看 X）：不給預設，忘了給就在建表時出錯
+        if self.kind not in (ATTACHED, PREVIEW):
+            raise ValueError(f"收圖表的一組只收貼的圖或預覽：{self.kind}")
+        if self.kind == PREVIEW and (self.previews is None or self.skip_tweets is None):
+            raise ValueError("預覽那組要給 previews 與 skip_tweets")
+
+
+class Gathered:
+    """一輪收圖的進度：額度、收到的圖（`pictures`，順序就是送給模型的順序）、處理過的出處（`sources`：抓不到幾張
+    `missed`、有沒有太大 `too_big` 記在上面）、收過的那幾則。分兩次收的（插話先只收最新那則決定要不要往下做）把
+    同一份交給下一次 `gather_pictures` 就接著收，收過的照樣跳過。"""
+
+    def __init__(self, budget: PictureBudget) -> None:
+        self.budget = budget
+        self.pictures: list[Picture] = []
+        self.sources: list[PictureSource] = []
+        self._taken: set[tuple[Any, str]] = set()     # (訊息 id, 種類)
+
+    def _first_time(self, source: PictureSource) -> bool:
+        """這則的這種圖第一次碰到就記下、回 True；收過回 False。沒有訊息的出處（附圖選項、問題裡的圖）不記，一律算第一次。"""
+        message_id = getattr(source.message, "id", None)
+        if message_id is None:
+            return True
+        key = (message_id, source.kind)
+        if key in self._taken:
+            return False
+        self._taken.add(key)
+        return True
+
+
+class _Connection:
+    """一次 `gather_pictures` 共用的連線：有要抓的才開，收完由它關。"""
+
+    def __init__(self) -> None:
+        self._session = None
+
+    def open(self):
+        if self._session is None:
+            self._session = public_only_session()
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+
+
+def _source(group: PictureGroup, item) -> PictureSource:
+    """組裡的一項換成出處：包好的照用，訊息照這組的 role 與種類包（沒有這種圖就是空的出處）。"""
+    if isinstance(item, PictureSource):
+        return item
+    if group.kind == ATTACHED:
+        return attached_source(item, group.role, spoilers=group.spoilers)
+    # chat_line 在模組層 import 這個模組：放到模組層會看誰先載入而壞掉
+    from llm.preprocess import chat_line
+
+    return PictureSource(item, group.role, PREVIEW,
+                         remote=chat_line.preview_images(item, limit=group.previews, skip_tweets=group.skip_tweets))
+
+
+async def _take(got: Gathered, source: PictureSource, connection: _Connection) -> None:
+    """收一個出處：空的不處理；這則這種圖收過就跳過；其他記進 `got.sources`，照額度抓、收進 `got.pictures`。
+
+    收得下才抓（先抓 Discord 代理的縮小版、不行才抓原檔；動圖拆成幾張關鍵幀，後端直接吃 gif 只讀得到第一幀）。抓不到的
+    記在出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了、抓不到的到了 `budget.misses` 之後的不抓，也不算沒抓到。
+    """
+    if not (source.remote or source.ready) or not got._first_time(source):
+        return
+    got.sources.append(source)
+    budget = got.budget
+    for image in source.remote:
+        max_frames = budget.frames_for(image)
+        if not max_frames:
+            continue
+        # 叫的時候才找 fetch_for_vision：測試換掉這個模組上的 fetch_for_vision 就換得到，不會真的連網
+        fetched = await fetch_for_vision(connection.open(), image, max_frames=max_frames)
+        if not fetched.frames:
+            source.missed += 1
+            source.too_big = source.too_big or fetched.too_big
+            budget.missed()
+            continue
+        budget.take(fetched.frames)
+        got.pictures.append(Picture(fetched.frames, source.message, source.role, source.kind, source.clue))
+    for frame in source.ready:
+        if budget.full:
+            break
+        budget.take([frame])
+        got.pictures.append(Picture([frame], source.message, source.role, source.kind, source.clue))
+
+
+async def gather_pictures(got: Gathered, table: Iterable[PictureSource | PictureGroup | None]) -> None:
+    """照收圖表從上往下收進 `got`：表上一項是一個出處、一組（`PictureGroup`）或 None（跳過）。
+
+    每一項、每一組開始前、組裡每收完一則都看額度，滿了整張表就結束：後面那幾組的函式不叫、async generator 不再往下要
+    （已經開始的關掉）。結果在 `got.pictures` 與 `got.sources`。呼叫端自己留著參照的出處（看 `missed`、`too_big` 用），
+    同一則同一種圖前面收過的話會被跳過、不進 `got.sources`、`missed` 停在 0：要讀它之前先確定它是那則那種圖第一次出現。
+    連線有要抓的才開，一次呼叫最多開一個、收完就關。
+    """
+    connection = _Connection()
     try:
-        for source in sources:
-            for image in source.remote:
-                max_frames = budget.frames_for(image)
-                if not max_frames:
-                    continue
-                if session is None:
-                    session = public_only_session()
-                got = await fetch(session, image, max_frames=max_frames)
-                if not got.frames:
-                    source.missed += 1
-                    source.too_big = source.too_big or got.too_big
-                    budget.missed()
-                    continue
-                budget.take(got.frames)
-                pictures.append(Picture(got.frames, source.message, source.role, source.kind, source.clue))
-            for frame in source.ready:
-                if budget.full:
-                    break
-                budget.take([frame])
-                pictures.append(Picture([frame], source.message, source.role, source.kind, source.clue))
+        for entry in table:
+            if entry is None:
+                continue
+            if got.budget.full:
+                return
+            if isinstance(entry, PictureSource):
+                await _take(got, entry, connection)
+                continue
+            items = entry.items(got) if callable(entry.items) else entry.items
+            if inspect.isawaitable(items):
+                items = await items
+            if hasattr(items, "__aiter__"):
+                async with contextlib.aclosing(items) as stream:
+                    async for item in stream:
+                        await _take(got, _source(entry, item), connection)
+                        if got.budget.full:
+                            break
+            else:
+                for item in items:
+                    await _take(got, _source(entry, item), connection)
+                    if got.budget.full:
+                        break
     finally:
-        if session is not None:
-            await session.close()
-    return pictures
+        await connection.close()
+
+
+def _poster(message) -> str | None:
+    """這則是誰貼的（id 字串，認不出回 None）：bot 的自動轉貼算原貼者的，沒附上原訊息的轉貼照 bot 算。
+    id 一律照字串比：/askai 的 @ 是字串、作者 id 是整數。"""
+    # chat_line 在模組層 import 這個模組：放到模組層會看誰先載入而壞掉
+    from llm.preprocess import chat_line
+
+    author = chat_line.repost_poster(message) or getattr(message, "author", None)
+    poster_id = getattr(author, "id", None)
+    return None if poster_id is None else str(poster_id)
+
+
+def own_run(messages, person, *, since: datetime) -> list:
+    """`person` 緊接在前面連著貼的那幾則（新到舊）：`messages` 是新到舊、連著的一段，碰到別人貼的、或比 `since` 早的就停。
+
+    只看清單裡有的：呼叫端沒放進來的訊息（例如檢索濾掉的 bot 的話、提問之後才出現的）不算別人講話、不切斷。
+    """
+    person_id = str(person)
+    run = []
+    for message in messages:
+        if message.created_at < since or _poster(message) != person_id:
+            break
+        run.append(message)
+    return run
+
+
+def posts_by(messages, people, *, since: datetime | None = None) -> list:
+    """`messages`（新到舊）裡 `people` 貼的，照原順序；給了 `since` 只留那之後的。"""
+    wanted = {str(person) for person in people}
+    return [message for message in messages
+            if _poster(message) in wanted and (since is None or message.created_at >= since)]
 
 
 def picture_frames(pictures: Iterable[Picture]) -> list[str]:

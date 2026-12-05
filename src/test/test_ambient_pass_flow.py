@@ -9,13 +9,19 @@
 用到 Claude 網搜備援的回覆最後附一行來源（太長先截話、留住來源），插話紀錄留原句；SearXNG 查到的不附；
 最新這則 @ 的人要傳進人物卡檢索與回憶對象（給模型看的文字已把 @ 換成名字，從那裡抓不到）。
 一輪最多給模型 3 張圖（動圖算一張、最多 1 張，那張照樣帶全部的幀），收滿就不再抓：最新那則 → 被回覆那則 →
-回覆鏈再往前（只追一小時內、最多 6 則，近的優先）→ 發話的人緊接在前面連著貼的圖（沒人回覆也收；中間換人講話、超過一小時就不算）
-→ 聊天紀錄裡被人回覆過的圖（近的優先；沒人回覆的不收）。
+回覆鏈再往前（只追一小時內、最多 6 則，近的優先）→ 這則打了 @ 的人一小時內貼的圖（被點名或在問圖才收；@ 她、@ 自己、
+回覆時自動加的 @ 不算；只收貼的圖、不收預覽；聊天紀錄裡、前面收到的（他回覆的那則、回覆鏈上的，沒抓到也算）都沒有
+他貼的圖才往前讀一次頻道，幾個人沒圖也只讀一次、只找沒圖的人、連聊天紀錄最多到觸發那則之前第 tagged_history_limit 則、
+剛好一小時前的也算，聊天紀錄裡的先收、收滿了不讀、讀不到照常回話，清單寫成更早的一則）→ 發話的人緊接在前面連著貼的圖
+（沒人回覆也收；中間換人講話、超過一小時就不算；bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖
+（近的優先；沒人回覆的不收）。
 被人回覆過的圖要發話的人有參與才收（他貼的、他回覆過、或回覆過別人對它的回覆）；被點名時，他這句話在問圖也算，
-只是叫它、講別的事不算。
+只是叫它、講別的事不算；他剛貼的、他 @ 的人貼的有圖（沒抓到也算）就不算，他這則、他回覆的那則的圖沒抓到照樣算。
+自發插話的圖片清單：一張圖只拿來回貼它、回覆過它、沿著回覆接著講，或 @ 了貼它的人。
 自己貼的圖沒抓到時，補上的舊圖要標明是更早的一則。
 回覆鏈上是它自己的話：先附它當時對著講的那一則的圖（查互動紀錄；它的自動轉貼、別人的話不查）。
-被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由。
+被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由；
+聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）抓不到時，在最新那則後面講是誰幾點貼的、怎麼找到的、那則寫什麼。
 有附圖就給圖片清單：每張是誰、在哪一則貼的（發問的這則／聊天紀錄第幾行／更早的一則）、動圖是同一張的幾幀、
 預覽與貼文的圖不說成群友貼的、聊天紀錄裡哪幾行的圖沒附；沒附圖就沒有清單。
 被點名時才帶這個頻道最近被刪的訊息（查觸發那則所在的頻道；最新那句、被回覆那句、最近幾行聊天交去判斷有沒有人問），
@@ -53,6 +59,7 @@ BOT_USER = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇
 SPEAKER = 430244604688990212
 EARLIER_AUTHOR = 537251366008127489
 BYSTANDER = 611111111111111111
+MENTIONED = 622222222222222222      # 觸發那則打了 @ 的人
 GUILD_ID = 1
 CHANNEL_ID = 4242
 NOW = datetime(2026, 10, 7, 12, 0, tzinfo=timezone.utc)
@@ -136,6 +143,9 @@ class PassFlowTests(unittest.TestCase):
         self.said_about = {}       # 它的某句話（訊息 id）→ 當時觸發它的那則的 id（互動紀錄）
         self.asked_about = []      # 查過哪幾句話的互動紀錄
         self.by_id = {}            # 用 id 還讀得到的訊息
+        self.older = []            # 聊天紀錄視窗之前的訊息，照時間舊到新（往前找被 @ 的人的圖時讀）
+        self.history_calls = []    # 往前讀頻道紀錄時給的參數
+        self.history_error = None  # 往前讀時丟的錯
         self.grudges = {}
         self.persona_cards = None
         self.memory_lines = None
@@ -188,6 +198,21 @@ class PassFlowTests(unittest.TestCase):
         async def _grudges(guild_id):
             return dict(self.grudges)
 
+        def _history(**kwargs):
+            self.history_calls.append(kwargs)
+            # 跟 discord.py 一樣：要舊到新又只給 before 時，從頻道最早的那則開始給；新到舊時從 before 往前
+            oldest_first = kwargs.get("oldest_first", "after" in kwargs)
+            order = list(self.older) if oldest_first else list(reversed(self.older))
+
+            async def gen():
+                if self.history_error is not None:
+                    raise self.history_error
+                for msg in order[: kwargs.get("limit")]:
+                    yield msg
+            return gen()
+
+        message.channel.history = _history
+
         async def _deleted(guild, channel, *, tz, asked):
             self.deleted_calls.append(channel)
             self.deleted_asked = list(asked)
@@ -222,7 +247,7 @@ class PassFlowTests(unittest.TestCase):
         self.prepare_search = stubs["_prepare_search_tools"]
         self.recall = stubs["recall_lines"]
         self.fetch_after = stubs["_fetch_after"]
-        # 抓圖換在收圖那一層（`collect_pictures` 叫的時候才去找 `vision_image.fetch_for_vision`）
+        # 抓圖換在收圖那一層（`gather_pictures` 叫的時候才去找 `vision_image.fetch_for_vision`）
         with mock.patch.multiple(ambient_reply, **stubs), \
                 mock.patch.object(vision_image, "fetch_for_vision", _fetch_picture), \
                 mock.patch.object(ambient_style_lines, "enabled", lambda: self.style_lines_on), \
@@ -495,7 +520,8 @@ class PassFlowTests(unittest.TestCase):
         self.assertTrue(lines[1].startswith("・第 1 張：聊天紀錄 #3，某人#"), lines[1])
         self.assertTrue(lines[2].startswith("・第 2 張：聊天紀錄 #1，某人#"), lines[2])
         self.assertTrue(lines[2].endswith("19:57 貼的（#2 回覆的就是這張）"), lines[2])
-        self.assertIn("一張圖只拿來回貼它的人、回覆過它或沿著回覆接著講的人", lines[-1], "自發插話：接別人的話就不講那張圖")
+        self.assertIn("一張圖只拿來回貼它的人、回覆過它、沿著回覆接著講的人，或 @ 了貼它的人；接別人的話就不講那張圖",
+                      lines[-1], "自發插話：接別人的話就不講那張圖")
         self.assertNotIn("沒附", kw["image_note"])
 
     def test_window_pictures_nobody_replied_to_are_left_out_and_named(self):
@@ -611,6 +637,39 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message("這張是什麼", attachments=[_att(7001)]), directed=True)
         self.assertEqual(["MINE"], self._generate_kwargs()["images"])
 
+    def test_a_picture_he_just_posted_keeps_others_pictures_out_even_when_it_failed_to_download(self):
+        # 被點名、在問圖：他剛貼的那幾則有圖，問的就是那張；抓不到也一樣，別人在講、他沒參與的那張不補進來
+        theirs = self._said("", 6000, 5, image=True)
+        mine = _message("", mid=6002, attachments=[_att(6002)], created_at=NOW - timedelta(minutes=1))
+        self.window = [theirs, self._reply_to(theirs, mid=6001, author_id=BYSTANDER), mine]
+        self.images[6000] = ["THEIRS"]          # 他那張沒列：抓不到
+        self._run(_message("上面那張在笑什麼"), directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertIn("att://6002/0", self.fetched)
+        self.assertNotIn("att://6000/0", self.fetched)
+
+    def test_the_picture_he_just_posted_comes_before_one_he_replied_to_earlier(self):
+        theirs = self._said("", 6000, 5, image=True)
+        mine = _message("", mid=6002, attachments=[_att(6002)], created_at=NOW - timedelta(minutes=1))
+        self.window = [theirs, self._reply_to(theirs, mid=6001), mine]
+        self.images.update({6000: ["THEIRS"], 6002: ["MINE"]})
+        self._run(_message("還限制級"))
+        self.assertEqual(["MINE", "THEIRS"], self._generate_kwargs()["images"])
+
+    def test_the_bots_repost_of_his_link_does_not_cut_off_the_picture_he_posted_before_it(self):
+        # 他貼圖、再貼 X 連結，bot 自動轉貼成能播的網址，他才開口：轉貼是替他轉的，不算有人插話
+        mine = _message("", mid=6000, attachments=[_att(6000)], created_at=NOW - timedelta(minutes=3))
+        link = _message("https://x.com/a/status/1", mid=6001, created_at=NOW - timedelta(minutes=2))
+        repost = _message("https://fixupx.com/a/status/1", author_id=BOT_ID, mid=6002,
+                          created_at=NOW - timedelta(minutes=2),
+                          reference=SimpleNamespace(message_id=6001, resolved=link))
+        repost.author.bot = True
+        self.window = [mine, link, repost]
+        self.images[6000] = ["MINE"]
+        self._run(_message("這也太扯"))
+        self.assertEqual(["MINE"], self._generate_kwargs()["images"])
+        self.assertIn("貼的人接著講的那幾則就在它後面", self._list()[1])
+
     def test_words_that_only_contain_the_character_do_not_count_as_asking_about_a_picture(self):
         theirs = self._said("", 6000, 5, image=True)
         self.window = [theirs, self._reply_to(theirs, mid=6001, author_id=BYSTANDER)]
@@ -651,6 +710,397 @@ class PassFlowTests(unittest.TestCase):
         self.images[6000] = ["THEIRS"]
         self._run(_message("上面那張在笑什麼"), directed=True)
         self.assertEqual(["THEIRS"], self._generate_kwargs()["images"])
+
+    def test_a_replied_picture_that_failed_to_download_still_lets_the_discussed_one_come(self):
+        # 他這則、他回覆的那則、回覆鏈上的圖照「抓到沒」算：他回覆的那張沒抓到時，照樣去收別人在講的那張
+        self._others_are_discussing_a_picture()
+        self.replied = self._said("", 6002, 3, image=True)          # 沒列在 images：抓不到
+        self._run(_message("這張在笑什麼"), directed=True)
+        self.assertEqual(["THEIRS"], self._generate_kwargs()["images"])
+        self.assertIn("att://6002/0", self.fetched)
+
+    # ── 這則 @ 了人：被點名或在問圖時收那些人一小時內貼的圖 ──
+    def _posted_by_mentioned(self, *, mid=6100, minutes_ago=10):
+        return _message("", author_id=MENTIONED, mid=mid, attachments=[_att(mid)],
+                        created_at=NOW - timedelta(minutes=minutes_ago))
+
+    def test_the_mentioned_persons_picture_comes_after_the_chain_and_before_his_own(self):
+        self._chain(self._said("回你", 6001, 6), self._said("", 6000, 9, image=True))
+        mine = _message("", mid=6102, attachments=[_att(6102)], created_at=NOW - timedelta(minutes=1))
+        self.window = [self._posted_by_mentioned(), mine]
+        self.images.update({6000: ["CHAIN"], 6100: ["TAGGED"], 6102: ["MINE"]})
+        self._run(_message(f"<@{MENTIONED}> 你覺得呢"), directed=True)
+        self.assertEqual(["CHAIN", "TAGGED", "MINE"], self._generate_kwargs()["images"], "被點名時不看有沒有在問圖")
+        line = self._list()[2]
+        self.assertTrue(line.startswith("・第 2 張：聊天紀錄 #1，某人#"), line)
+        self.assertIn("發問的這則 @ 了貼的人", line)
+
+    def test_a_spontaneous_mention_that_is_not_about_a_picture_brings_nothing(self):
+        # 自發插話、沒在問圖：@ 人只是在叫他
+        self.window = [self._posted_by_mentioned()]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 你也來了喔"))
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertNotIn("att://6100/0", self.fetched)
+
+    def test_a_spontaneous_mention_asking_about_a_picture_brings_his_and_the_rule_allows_it(self):
+        self.window = [self._posted_by_mentioned()]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 這張哪裡拍的"))
+        self.assertEqual(["TAGGED"], self._generate_kwargs()["images"])
+        lines = self._list()
+        self.assertIn("最新那則 @ 了貼的人", lines[1])
+        self.assertIn("或 @ 了貼它的人", lines[-1], "規則句不能叫模型避開正是為他收的那張")
+
+    def test_the_automatic_mention_of_a_reply_is_not_a_mention(self):
+        # 用回覆功能回人時 Discord 自動 @ 他，原文沒有 <@…>：那只表示回的是他那則
+        self.replied = _message("我剛到", author_id=MENTIONED, mid=6101, created_at=NOW - timedelta(minutes=2))
+        self.window = [self._posted_by_mentioned(), self.replied]
+        self.images[6100] = ["TAGGED"]
+        trigger = _message("這張哪裡拍的", reference=SimpleNamespace(message_id=6101, resolved=None))
+        trigger.mentions = [SimpleNamespace(id=MENTIONED)]
+        self._run(trigger, directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertNotIn("att://6100/0", self.fetched)
+
+    def test_mentioning_the_bot_or_himself_is_not_mentioning_someone(self):
+        # @ 她是在叫她、@ 自己不是指著誰的圖：她貼過的圖、他自己較早的圖都不當成被 @ 的人貼的收進來
+        hers = _message("", author_id=BOT_ID, mid=6100, attachments=[_att(6100)], created_at=NOW - timedelta(minutes=10))
+        hers.author.bot = True
+        my_earlier = _message("", mid=6101, attachments=[_att(6101)], created_at=NOW - timedelta(minutes=8))
+        self.window = [hers, my_earlier, self._said("今天好冷", 6102, 5)]
+        self.images.update({6100: ["HERS"], 6101: ["MINE"]})
+        for text in (f"<@{BOT_ID}> 這張哪裡拍的", f"<@{SPEAKER}> 這張哪裡拍的"):
+            with self.subTest(text=text):
+                self.llm.generate_reply.reset_mock()
+                self.fetched.clear()
+                self._run(_message(text), directed=True)
+                self.assertIsNone(self._generate_kwargs()["images"])
+                self.assertEqual([], self.fetched)
+
+    def test_a_mentioned_persons_picture_over_an_hour_old_or_his_link_preview_is_not_taken(self):
+        link = _message("https://example.com/v/1", author_id=MENTIONED, mid=6101,
+                        created_at=NOW - timedelta(minutes=3), embeds=[_preview("https://i.example/a.jpg")])
+        self.window = [self._posted_by_mentioned(minutes_ago=61), link]
+        self.images[6100] = ["OLD"]
+        self.preview_frames["https://i.example/a.jpg"] = ["THUMB"]
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertEqual([], self.fetched, "只收一小時內貼的圖，預覽跟聊天紀錄其他圖一樣不收")
+
+    def test_a_mentioned_persons_picture_keeps_others_pictures_out_even_when_it_failed_to_download(self):
+        # @ 了人又在問圖，問的多半是那個人的圖：他那張抓不到也一樣，別人在講、他沒參與的那張不補進來
+        self._others_are_discussing_a_picture()
+        self.window.append(self._posted_by_mentioned(minutes_ago=3))   # 沒列在 images：抓不到
+        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+        kw = self._generate_kwargs()
+        self.assertIsNone(kw["images"])
+        self.assertIn("att://6100/0", self.fetched)
+        self.assertNotIn("att://6000/0", self.fetched)
+        self.assertNotIn("更早的一則", kw["prompt"], "聊天紀錄裡的照「這次都沒附」講，不再講一次")
+
+    def test_without_a_picture_from_the_mentioned_person_the_discussed_one_still_comes(self):
+        self._others_are_discussing_a_picture()
+        self.window.append(_message("我也不知道", author_id=MENTIONED, mid=6100, created_at=NOW - timedelta(minutes=3)))
+        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+        self.assertEqual(["THEIRS"], self._generate_kwargs()["images"])
+
+    # ── 被 @ 的人的圖不在聊天紀錄裡：再往前讀一次（一小時內、最多到觸發那則之前第 tagged_history_limit 則）──
+    def _chatter(self, count, *, minutes_ago=2, first_mid=6200):
+        """沒有圖的幾則（舊到新），別人講的。"""
+        return [_message(f"閒聊 {n}", author_id=BYSTANDER, mid=first_mid + n,
+                         created_at=NOW - timedelta(minutes=minutes_ago)) for n in range(count)]
+
+    def _earlier_by_mentioned(self, mid, minutes_ago, text=""):
+        return _message(text, author_id=MENTIONED, mid=mid, attachments=[_att(mid)],
+                        created_at=NOW - timedelta(minutes=minutes_ago))
+
+    def _read_back_logs(self, message, **kwargs):
+        """跑一次，回「往前找被 @ 的人貼的圖」那幾行 log。"""
+        with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+            ambient_reply.logger.info("（起點）")      # 一行都沒有時 assertLogs 會算失敗
+            self._run(message, **kwargs)
+        return [line for line in logs.output if line.startswith("INFO:") and "往前找被 @ 的人貼的圖" in line]
+
+    def test_a_mentioned_persons_picture_before_the_chat_window_is_read_once_and_listed_as_earlier(self):
+        # 他四十九分鐘前貼的圖，中間聊了一大段：聊天紀錄裡他只講了話、沒有圖
+        self.window = [*self._chatter(2), _message("我剛到", author_id=MENTIONED, mid=6210,
+                                                   created_at=NOW - timedelta(minutes=1))]
+        self.older = [self._earlier_by_mentioned(6100, 49, "我的新角色"),
+                      _message("好看", author_id=BYSTANDER, mid=6101, created_at=NOW - timedelta(minutes=40))]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertEqual(["TAGGED"], self._generate_kwargs()["images"])
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1 張：更早的一則（不在上面的聊天紀錄裡），某人#"), line)
+        self.assertIn("發問的這則 @ 了貼的人", line)
+        self.assertIn("那則寫「我的新角色」", line)
+        self.assertEqual(1, len(self.history_calls), "只讀一次")
+        call = self.history_calls[0]
+        self.assertIs(self.window[0], call["before"], "從聊天紀錄最舊那則再往前讀")
+        self.assertEqual(ambient_reply._SETTINGS.tagged_history_limit - 3, call["limit"], "連聊天紀錄算進去的上限")
+
+    def test_with_an_empty_chat_window_reading_back_starts_at_the_trigger(self):
+        self.older = [self._earlier_by_mentioned(6100, 30)]
+        self.images[6100] = ["TAGGED"]
+        trigger = _message(f"<@{MENTIONED}> 你那張是哪裡")
+        self._run(trigger, directed=True)
+        self.assertEqual(["TAGGED"], self._generate_kwargs()["images"])
+        self.assertIs(trigger, self.history_calls[0]["before"])
+        self.assertEqual(ambient_reply._SETTINGS.tagged_history_limit, self.history_calls[0]["limit"])
+
+    def test_the_mentioned_persons_earlier_pictures_come_newest_first_and_only_his(self):
+        # @ 了兩個人：甲的圖在聊天紀錄裡，只替沒圖的乙往前找；往前讀到的甲的圖不收
+        other = 633333333333333333
+        others = _message("", author_id=other, mid=6300, attachments=[_att(6300)], created_at=NOW - timedelta(minutes=3))
+        self.window = [*self._chatter(1, minutes_ago=5), others]
+        older_of_other = _message("", author_id=other, mid=6301, attachments=[_att(6301)],
+                                  created_at=NOW - timedelta(minutes=20))
+        self.older = [self._earlier_by_mentioned(6100, 50), older_of_other, self._earlier_by_mentioned(6101, 30)]
+        self.images.update({6300: ["OTHER"], 6301: ["OTHER_OLD"], 6100: ["FIRST"], 6101: ["SECOND"]})
+        self._run(_message(f"<@{other}> <@{MENTIONED}> 你們那兩張是哪裡"), directed=True)
+        self.assertEqual(["OTHER", "SECOND", "FIRST"], self._generate_kwargs()["images"], "近的在前")
+        self.assertNotIn("att://6301/0", self.fetched)
+
+    def test_a_mentioned_person_with_a_picture_in_the_chat_window_is_not_searched_further(self):
+        self.window = [self._posted_by_mentioned(minutes_ago=5)]
+        self.older = [self._earlier_by_mentioned(6101, 30)]
+        self.images.update({6100: ["NEW"], 6101: ["OLD"]})
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertEqual(["NEW"], self._generate_kwargs()["images"])
+        self.assertEqual([], self.history_calls)
+
+    def test_reading_back_stops_at_an_hour(self):
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 61)]
+        self.images[6100] = ["OLD"]
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertEqual(1, len(self.history_calls))
+
+    def test_no_reading_back_when_the_chat_window_already_reaches_past_an_hour(self):
+        self.window = [*self._chatter(1, minutes_ago=70), *self._chatter(1, first_mid=6201)]
+        self.older = [self._earlier_by_mentioned(6100, 75)]
+        self.images[6100] = ["OLD"]
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertEqual([], self.history_calls, "再往前都比一小時舊")
+
+    def test_no_reading_back_when_the_chat_window_already_reaches_the_limit(self):
+        limit = ambient_reply._SETTINGS.tagged_history_limit
+        self.older = [self._earlier_by_mentioned(6100, 30)]
+        self.images[6100] = ["TAGGED"]
+        for count, reads in ((limit, 0), (limit - 1, 1)):
+            with self.subTest(count=count):
+                self.llm.generate_reply.reset_mock()
+                self.history_calls.clear()
+                self.window = self._chatter(count)
+                logged = self._read_back_logs(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+                self.assertEqual(reads, len(self.history_calls))
+                self.assertEqual(reads, len(logged), "沒讀就不記")
+                if reads:
+                    self.assertEqual(1, self.history_calls[0]["limit"])
+
+    def test_a_spontaneous_mention_not_about_a_picture_reads_nothing_back(self):
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 30)]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 你也來了喔"))
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertEqual([], self.history_calls)
+
+    def test_a_spontaneous_mention_asking_about_a_picture_reads_back(self):
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 30)]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 這張哪裡拍的"))
+        self.assertEqual(["TAGGED"], self._generate_kwargs()["images"])
+        self.assertEqual(1, len(self.history_calls))
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1 張：更早的一則（不在上面的聊天紀錄裡），某人#"), line)
+        self.assertIn("最新那則 @ 了貼的人", line)
+
+    def test_two_mentioned_people_without_pictures_are_looked_for_in_one_read(self):
+        other = 633333333333333333
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 50),
+                      _message("", author_id=other, mid=6101, attachments=[_att(6101)],
+                               created_at=NOW - timedelta(minutes=40)),
+                      self._earlier_by_mentioned(6102, 20)]
+        self.images.update({6100: ["FIRST"], 6101: ["OTHER"], 6102: ["SECOND"]})
+        self._run(_message(f"<@{other}> <@{MENTIONED}> 你們那兩張是哪裡"), directed=True)
+        self.assertEqual(["SECOND", "OTHER", "FIRST"], self._generate_kwargs()["images"], "兩個人的照時間排、近的在前")
+        self.assertEqual(1, len(self.history_calls), "幾個人沒圖也只讀一次")
+
+    def test_reading_back_counts_a_message_exactly_an_hour_old(self):
+        # 聊天紀錄最舊那則、往前讀到的那則都剛好一小時前：跟聊天紀錄裡的一樣算在時限內
+        self.window = self._chatter(1, minutes_ago=60)
+        self.older = [self._earlier_by_mentioned(6100, 60)]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertEqual(["TAGGED"], self._generate_kwargs()["images"])
+        self.assertEqual(1, len(self.history_calls))
+
+    def test_no_reading_back_when_the_chat_window_pictures_fill_up_first(self):
+        # @ 了兩個人：一個在聊天紀錄裡的圖就收滿了，替另一個往前讀也用不到
+        other = 633333333333333333
+        self.window = [_message("", author_id=other, mid=6300 + n, attachments=[_att(6300 + n)],
+                                created_at=NOW - timedelta(minutes=5 - n)) for n in range(3)]
+        self.older = [self._earlier_by_mentioned(6100, 30)]
+        self.images.update({6100: ["TAGGED"], 6300: ["O3"], 6301: ["O2"], 6302: ["O1"]})
+        self._run(_message(f"<@{other}> <@{MENTIONED}> 你們那幾張是哪裡"), directed=True)
+        self.assertEqual(["O1", "O2", "O3"], self._generate_kwargs()["images"])
+        self.assertEqual([], self.history_calls, "聊天紀錄裡的先收，收滿了就不讀")
+
+    def test_a_mentioned_persons_picture_already_in_hand_is_not_searched_further(self):
+        # 回覆他聊天紀錄外那張又 @ 他：問的就是那張，往前找只會收進他別張不相干的圖；那張沒抓到也一樣
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6101, 45, "另一張")]
+        for fetched in (True, False):
+            with self.subTest(fetched=fetched):
+                self.llm.generate_reply.reset_mock()
+                self.history_calls.clear()
+                self.images = {6101: ["ANOTHER"], **({6100: ["REPLIED"]} if fetched else {})}
+                self.replied = self._earlier_by_mentioned(6100, 40)
+                self._run(_message(f"<@{MENTIONED}> 你這張哪裡拍的",
+                                   reference=SimpleNamespace(message_id=6100, resolved=None)), directed=True)
+                kw = self._generate_kwargs()
+                self.assertEqual(["REPLIED"] if fetched else None, kw["images"])
+                self.assertEqual([], self.history_calls)
+                if not fetched:
+                    self.assertIn("（這張圖沒抓到）", kw["replied_to_text"])
+                    self.assertNotIn("更早的一則", kw["prompt"], "被回覆那則的沒抓到標在它後面，不再講一次")
+
+    def test_a_mentioned_persons_picture_up_the_reply_chain_is_not_searched_further(self):
+        self._chain(self._said("回你", 6001, 6), self._earlier_by_mentioned(6100, 9))
+        self.older = [self._earlier_by_mentioned(6101, 30)]
+        self.images.update({6100: ["CHAIN"], 6101: ["ANOTHER"]})
+        self._run(_message(f"<@{MENTIONED}> 這張哪裡拍的"), directed=True)
+        self.assertEqual(["CHAIN"], self._generate_kwargs()["images"])
+        self.assertEqual([], self.history_calls)
+
+    def test_an_earlier_picture_that_failed_to_download_is_named_after_the_latest_message(self):
+        # 不在聊天紀錄裡的那則抓不到：不講的話模型不知道有這張
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 30, "我的新角色")]       # 沒列在 images：抓不到
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        kw = self._generate_kwargs()
+        self.assertIsNone(kw["images"])
+        self.assertIn("（更早的一則（不在上面的聊天紀錄裡），某人#", kw["prompt"])
+        self.assertIn("貼的圖沒抓到，你沒看到：發問的這則 @ 了貼的人；那則寫「我的新角色」）", kw["prompt"])
+
+        self.llm.generate_reply.reset_mock()
+        self._run(_message(f"<@{MENTIONED}> 這張哪裡拍的"))
+        last = self._generate_kwargs()["chat_context"][-1]
+        self.assertIn("貼的圖沒抓到，你沒看到：最新那則 @ 了貼的人", last, "自發插話接在最新那行後面")
+
+    def test_a_chain_picture_that_failed_to_download_is_named_after_the_latest_message(self):
+        self._chain(self._said("回你", 6001, 6), self._said("阿怎麼沒有聲優本人", 6000, 9, image=True))
+        self._run(_message("那背景機體的聲優是誰"), directed=True)
+        kw = self._generate_kwargs()
+        self.assertIsNone(kw["images"])
+        self.assertIn("19:51 貼的圖沒抓到，你沒看到：沿著這串回覆往前找到的；那則寫「阿怎麼沒有聲優本人」）", kw["prompt"])
+
+    def test_no_reading_back_once_the_pictures_are_full(self):
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 30)]
+        self.images.update({6100: ["TAGGED"], 7001: ["A", "B", "C"]})
+        self._run(_message(f"<@{MENTIONED}> 你看我這三張", attachments=[_att(7001, n) for n in range(3)]), directed=True)
+        self.assertEqual(["A", "B", "C"], self._generate_kwargs()["images"])
+        self.assertEqual([], self.history_calls, "收滿了就不讀")
+
+    def test_a_failed_read_back_brings_nothing_and_the_reply_still_goes_out(self):
+        self.window = self._chatter(2)
+        for error, said in ((_http_error("Service Unavailable"), "Service Unavailable"),
+                            (asyncio.TimeoutError(), "TimeoutError")):     # 逾時的訊息是空字串，記例外名稱
+            with self.subTest(error=said):
+                self.llm.generate_reply.reset_mock()
+                self.history_error = error
+                trigger = _message(f"<@{MENTIONED}> 你那張是哪裡")
+                with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                    self._run(trigger, directed=True)
+                self.assertIsNone(self._generate_kwargs()["images"])
+                trigger.reply.assert_awaited_once()
+                warned = [line for line in logs.output if line.startswith("WARNING:") and "讀不到" in line]
+                self.assertEqual(1, len(warned), logs.output)
+                self.assertIn("trace=amb-", warned[0], "對得上是哪一輪")
+                self.assertTrue(warned[0].endswith(said), warned[0])
+                self.assertFalse(any(line.startswith("INFO:") and "往前找" in line for line in logs.output),
+                                 "讀不到就不記讀了幾則")
+
+    def test_reading_back_is_logged_with_how_much_was_read(self):
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 30), *self._chatter(2, minutes_ago=20, first_mid=6400)]
+        self.images[6100] = ["TAGGED"]
+        [line] = self._read_back_logs(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertIn("trace=amb-", line)
+        self.assertIn("讀了 3 則，1 則是他們貼的圖", line)
+
+    def test_a_mentioned_persons_earlier_picture_and_the_discussed_one_both_come(self):
+        # 「@乙 上面那張」而上面那張是別人的、乙一小時內在聊天紀錄外貼過圖：「上面那張」通常指看得到的那張，往前找到的
+        # 只是推測。名額內兩張都附，清單分別寫是誰的、怎麼找到的
+        self._others_are_discussing_a_picture()
+        self.older = [self._earlier_by_mentioned(6100, 45)]
+        self.images[6100] = ["HIS"]
+        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual(["HIS", "THEIRS"], kw["images"], "被 @ 的人那組排在聊天紀錄裡被回覆過的前面")
+        his, theirs = self._list()[1:3]
+        self.assertTrue(his.startswith("・第 1 張：更早的一則（不在上面的聊天紀錄裡），某人#"), his)
+        self.assertIn("發問的這則 @ 了貼的人", his)
+        self.assertTrue(theirs.startswith("・第 2 張：聊天紀錄 #1，"), theirs)
+        self.assertIn("#2 回覆的就是這張", theirs)
+        self.assertNotIn("這次沒附", kw["image_note"])
+
+    def test_a_mentioned_persons_earlier_picture_that_failed_to_download_leaves_the_discussed_one_in(self):
+        # 往前找到的不擋聊天紀錄裡別人在講的那張，抓不到也一樣；他更早那張沒抓到照樣講
+        self._others_are_discussing_a_picture()
+        self.older = [self._earlier_by_mentioned(6100, 30)]       # 沒列在 images：抓不到
+        self._run(_message(f"<@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual(["THEIRS"], kw["images"])
+        self.assertIn("att://6100/0", self.fetched)
+        self.assertIn("貼的圖沒抓到，你沒看到：發問的這則 @ 了貼的人", kw["prompt"], "要講他更早那張沒抓到")
+
+    def test_a_mentioned_persons_picture_in_the_chat_window_keeps_others_out_beside_one_read_back(self):
+        # @ 了兩個人：甲的圖在聊天紀錄裡、乙的要往前讀。甲那張照舊擋別人在講的那張（抓到沒有都一樣），
+        # 不因為另外還有往前讀到的就放行
+        other = 633333333333333333
+        for fetched in (True, False):
+            with self.subTest(fetched=fetched):
+                self.llm.generate_reply.reset_mock()
+                self.fetched.clear()
+                self._others_are_discussing_a_picture()
+                self.window.append(_message("", author_id=other, mid=6300, attachments=[_att(6300)],
+                                            created_at=NOW - timedelta(minutes=3)))
+                self.older = [self._earlier_by_mentioned(6100, 45)]
+                self.images[6100] = ["HIS"]
+                if fetched:
+                    self.images[6300] = ["OTHER"]
+                else:
+                    self.images.pop(6300, None)
+                self._run(_message(f"<@{other}> <@{MENTIONED}> 上面那張在笑什麼"), directed=True)
+                self.assertEqual(["OTHER", "HIS"] if fetched else ["HIS"], self._generate_kwargs()["images"])
+                self.assertIn("att://6100/0", self.fetched)
+                self.assertNotIn("att://6000/0", self.fetched)
+
+    def test_reading_back_takes_only_what_the_mentioned_person_posted(self):
+        # bot 替他轉的連結照原貼者認，但轉貼沒有貼的圖、預覽這組不收；bot 自己貼的圖不是他的
+        link = _message("https://x.com/a/status/1", author_id=MENTIONED, mid=6101,
+                        created_at=NOW - timedelta(minutes=35), embeds=[_preview("https://i.example/a.jpg")])
+        repost = _message("https://fixupx.com/a/status/1", author_id=BOT_ID, mid=6102,
+                          created_at=NOW - timedelta(minutes=35), embeds=[_preview("https://i.example/r.jpg")],
+                          reference=SimpleNamespace(message_id=6101, resolved=link))
+        repost.author.bot = True
+        hers = _message("", author_id=BOT_ID, mid=6103, attachments=[_att(6103)], created_at=NOW - timedelta(minutes=32))
+        hers.author.bot = True
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 40), link, repost, hers]
+        self.images.update({6100: ["TAGGED"], 6103: ["HERS"]})
+        self.preview_frames.update({"https://i.example/a.jpg": ["THUMB"], "https://i.example/r.jpg": ["THUMB2"]})
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertEqual(["TAGGED"], self._generate_kwargs()["images"])
+        self.assertEqual(["att://6100/0"], self.fetched)
 
     def test_the_replied_picture_says_who_posted_it_and_who_replied_to_it(self):
         picture = self._said("", 6000, 9, image=True)
@@ -819,6 +1269,7 @@ class PassFlowTests(unittest.TestCase):
         kw = self._generate_kwargs()
         self.assertEqual(["CHAIN"], kw["images"])
         self.assertIn("（這張圖沒抓到）", kw["prompt"], "自己貼的那張沒抓到要講")
+        self.assertNotIn("沒抓到，你沒看到", kw["prompt"], "自己這則不是更早的一則")
         self.assertTrue(self._list()[1].startswith("・第 1 張：更早的一則"), "補上的舊圖要標明是更早的一則")
         self.assertNotIn("發問的這則，", kw["image_note"])
 
