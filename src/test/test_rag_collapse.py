@@ -9,7 +9,8 @@
     轉的是誰的連結）、不進它自己那一段
   - 有 reranker 時在 bot 的 GPU 閘門裡重排、照它的分數挑相關訊息、低於門檻的不進；閘門等不到、reranker 壞掉或回錯筆數
     就照融合名次
-  - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前；前文每則帶著那則訊息（呼叫端收圖用）
+  - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前；前文每則帶著那則訊息（呼叫端收圖用），保底最近那段
+    標 latest_window、從較早挑進來的相關訊息不標（/askai 照它認發問者剛貼的）
   - 品質閘認得寫進向量庫的格式（`:描述:`、`[貼圖：…]`）
   - 查詢前設 HNSW 的 ef_search 與 iterative_scan（索引建好才有作用，沒索引時無害）；全庫搜尋把 ef_search 開到上限 1000，窗內重排不用
   - 專用的聊天表不帶 doc_type 篩選（沒統計的 JSON 欄位會讓規劃器放著 HNSW 走全表掃描）；只有和別的來源共用一張表時才篩
@@ -424,6 +425,13 @@ class RelevantSelectionTests(unittest.TestCase):
         self.assertGreaterEqual(meta["relevant_skipped_repeat"], 1)
         self.assertEqual(meta["reranked_count"], 0)
         self.assertEqual(self.gate.owners, [])    # 沒給 reranker 就不碰 GPU 閘門
+
+    def test_the_latest_lines_are_marked_apart_from_older_relevant_ones(self):
+        """保底最近那段每則標 latest_window；從較早挑進來的相關訊息標 False；開頭的說明那行沒有這欄。"""
+        context, _, _ = self._run()
+        self.assertNotIn("latest_window", context[0])
+        self.assertEqual([("3", False), ("5", False), ("6", False), ("7", True), ("8", True)],
+                         [(item["message_id"], item["latest_window"]) for item in context[1:]])
 
     def test_same_author_repeats_are_collapsed_before_both_routes(self):
         received = []

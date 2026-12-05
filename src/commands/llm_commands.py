@@ -7,7 +7,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 import discord
 from discord import app_commands
@@ -45,8 +45,8 @@ from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_descriptio
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
 from llm.preprocess.chat_line import (
-    asks_about_a_picture, bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, preview_images,
-    repost_poster, said_clue, semantic_message_text, unseen_line, unseen_note,
+    asks_about_a_picture, bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, repost_original,
+    said_clue, semantic_message_text, unseen_line, unseen_note,
 )
 from llm.preprocess.vision_image import (
     ATTACHED,
@@ -54,16 +54,19 @@ from llm.preprocess.vision_image import (
     MAX_FETCH_BYTES,
     PREVIEW,
     VISION_IMAGE_EXTS,
+    Gathered,
     Picture,
     PictureBudget,
+    PictureGroup,
     PictureSource,
-    attached_images,
-    collect_pictures,
+    gather_pictures,
     is_vision_image,
     moving_note,
+    own_run,
     partly_attached,
     picture_frames,
     picture_list,
+    posts_by,
     preview_note,
     remote_image,
     unseen_pictures,
@@ -781,10 +784,10 @@ async def _collect_web(web_task, *, web_mode: str, run_web: bool, intent) -> tup
 #: 一題的圖是從哪裡來的（圖片清單、log 照它寫）
 _FROM_OPTION = "option"         # 附圖選項
 _FROM_QUESTION = "question"     # 問題裡 X 貼文、別的伺服器表情的圖
+_FROM_JUST_POSTED = "just_posted"   # 發問者緊接在提問前連著貼的
 _FROM_MENTIONED = "mentioned"   # 聊天紀錄裡問題 @ 到的人貼的
-_FROM_ASKER = "asker"           # 聊天紀錄裡發問者自己貼的
+_FROM_ASKER = "asker"           # 聊天紀錄裡發問者其他的（問題 @ 了人或在問某張圖才收）
 _FROM_RECENT = "recent"         # 聊天紀錄裡其他人貼的（問題在問某張圖才收）
-_CONTEXT_ORDER = {_FROM_MENTIONED: 0, _FROM_ASKER: 1, _FROM_RECENT: 2}
 
 #: 圖片清單的最後一句：附的圖可能不只發問者的，講之前要先對是哪一行的
 ASKAI_PICTURE_RULE = "講圖裡的東西之前，先對一下那張是哪一行、誰貼的：發問的人問的是哪一張就講哪一張，跟他問的無關的圖不要拿來回他。"
@@ -805,14 +808,16 @@ def _image_refusal(image) -> str | None:
 async def _option_pictures(image, budget: PictureBudget) -> tuple[list[Picture], str | None]:
     """附圖選項的那張 → (收進這一題的額度（`budget`）的圖, None)；抓不到回 ([], 只對本人講的那一句)。格式在進隊伍前看過了。
 
-    收法跟插話、前文的圖同一套（`collect_pictures`）：附件大小不先擋，先抓 Discord 代理的縮小版，太大的 GIF 縮完常常
+    收法跟插話、前文的圖同一套（`gather_pictures`）：附件大小不先擋，先抓 Discord 代理的縮小版，太大的 GIF 縮完常常
     就放得下；代理不行才抓原檔。動圖拆成關鍵幀（後端直接吃 gif 只讀得到第一幀）。
     """
     remote = remote_image(image)
+    # 附圖選項不是哪一則訊息的圖，沒有訊息可以交給收圖表的組，自己包成出處
     source = PictureSource(None, _FROM_OPTION, ATTACHED, remote=[remote] if remote is not None else [])
-    pictures = await collect_pictures(budget, [source])
-    if pictures:
-        return pictures, None
+    got = Gathered(budget)
+    await gather_pictures(got, [source])
+    if got.pictures:
+        return got.pictures, None
     if source.too_big:
         return [], f"⚠️ 圖片大小超過 {MAX_FETCH_BYTES // (1024 * 1024)}MB，請縮圖或換小一點的檔案。"
     return [], "⚠️ 圖片讀取失敗，請重新上傳。"
@@ -823,28 +828,43 @@ def _context_messages(discord_context: list[dict]) -> list:
     return [item["message"] for item in discord_context if item.get("message") is not None]
 
 
-def _context_picture_sources(messages: list, *, asker_id, mentioned_ids, asking: bool) -> list[PictureSource]:
-    """聊天紀錄裡要收的圖，照收圖的順序：問題 @ 到的人貼的 → 發問者自己貼的 → 其他人的，每一組新的在前；連結預覽上的圖
-    排在貼的圖後面、照同樣的順序（一則最多 `link_preview_max_previews` 個預覽；bot 的只收自動轉貼、算原貼者的；有暴雷的
-    不收；X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一看得到貼文圖的地方）。
-    問的多半是點名的人或自己剛貼的那張：其他人的圖與預覽只在問題是在問某張圖時才收（`asking`），跟插話一樣不收沒人
-    點名的圖；收進來的話回答可能混進那張圖的內容，每題也白白多抓、多算幾張圖（交給 Hermes 時每幀都要預扣）。
+def _posted_at(message) -> datetime:
+    """這則是什麼時候貼的；bot 的自動轉貼照它轉的那則原訊息。"""
+    return (repost_original(message) or message).created_at
+
+
+def _context_picture_table(context: list[dict], *, asker_id, tagged, asking: bool,
+                           asked_at: datetime) -> list[PictureGroup]:
+    """聊天紀錄（`retrieve_discord_context` 回的那份）裡要收的圖，表從上往下就是收的順序：發問者剛貼的 → 問題 @ 了人、
+    或在問某張圖（`asking`）時才收：@ 到的人貼的（`tagged`，已經去掉 bot 與發問者）、發問者其他的 → 在問某張圖時才收
+    其他人的。每一組新的在前；貼的圖全部排完才排連結預覽上的圖，預覽照同樣順序與條件（一則最多
+    `link_preview_max_previews` 個；bot 的只收自動轉貼；X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一
+    看得到貼文圖的地方）。認人照原貼者：bot 的自動轉貼算原貼者的。
+
+    剛貼的：緊接在提問前連著貼、中間沒別人講話、`just_posted_max_age_seconds` 以內，不看問題照收（先貼圖再問「這是
+    什麼」）。只從保底最近那段（`latest_window`）算：從較早挑進來的相關訊息跟它中間可能隔著沒選上的別人的話。也只算
+    他按下送出（`asked_at`）以前的：排到隊才檢索，讀到的最近幾則會混進排隊時別人講的話，那些不算切斷；他排隊時自己又貼的
+    也不算剛貼的。bot 的自動轉貼照它轉的那則原訊息的時刻篩、排：轉貼要先抓推文、預檢才送出，貼了 X 連結馬上問時常排在
+    提問之後，照轉貼的時刻就收不到那張預覽（原訊息的預覽那時已經被壓掉）；排也照原訊息，原訊息跟提問中間有人講話照樣切斷。
+    其他的圖要有人被點名或在問圖才收：沒在問圖的問題（「嗨」）收進來，回答可能混進那張圖的內容，每題也白白多抓、多算
+    幾張圖（交給 Hermes 時每幀都要預扣）。問到圖時前面已經有圖，別人的圖照樣補剩下的名額（插話不補：她在公開頻道插嘴，
+    別人的圖混進來比沒圖糟；/askai 是他專程問的）。
     標成暴雷的圖不收：回答是公開的，群友遮起來的東西不先講給模型聽（附圖選項是發問者自己附的，照收）。"""
-    mentioned = {str(uid) for uid in mentioned_ids or ()}
-
-    def role(message) -> str:
-        poster = str(getattr(repost_poster(message) or message.author, "id", ""))
-        return _FROM_MENTIONED if poster in mentioned else _FROM_ASKER if poster == str(asker_id) else _FROM_RECENT
-
-    def by_role(pair) -> int:
-        return _CONTEXT_ORDER[role(pair[0])]
-
-    newest_first = [m for m in reversed(messages) if asking or role(m) != _FROM_RECENT]
-    attached = [(m, images) for m in newest_first if (images := attached_images(m, spoilers=False))]
-    previews = [(m, images) for m in newest_first
-                if (images := preview_images(m, limit=ASKAI_SETTINGS.link_preview_max_previews, skip_tweets=False))]
-    return [*(PictureSource(m, role(m), ATTACHED, remote=images) for m, images in sorted(attached, key=by_role)),
-            *(PictureSource(m, role(m), PREVIEW, remote=images) for m, images in sorted(previews, key=by_role))]
+    newest = [item["message"] for item in reversed(context) if item.get("message") is not None]
+    before_ask = sorted((item["message"] for item in reversed(context)
+                         if item.get("latest_window") and item.get("message") is not None
+                         and _posted_at(item["message"]) <= asked_at), key=_posted_at, reverse=True)
+    run = own_run(before_ask, asker_id,
+                  since=asked_at - timedelta(seconds=ASKAI_SETTINGS.just_posted_max_age_seconds))
+    pointed = bool(tagged) or asking
+    mentioned = posts_by(newest, tagged) if pointed else []
+    asker = posts_by(newest, [asker_id]) if pointed else []
+    named = {m.id for m in posts_by(newest, [*tagged, asker_id])}
+    others = [m for m in newest if m.id not in named] if asking else []
+    groups = ((_FROM_JUST_POSTED, run), (_FROM_MENTIONED, mentioned), (_FROM_ASKER, asker), (_FROM_RECENT, others))
+    return [*(PictureGroup(role, messages, spoilers=False) for role, messages in groups),
+            *(PictureGroup(role, messages, kind=PREVIEW, previews=ASKAI_SETTINGS.link_preview_max_previews,
+                           skip_tweets=False) for role, messages in groups)]
 
 
 def _askai_picture_note(pictures: list[Picture], messages: list, *, self_id=None, left_out: int = 0
@@ -1408,20 +1428,19 @@ class LLMCommands(commands.Cog):
         )
         asker_profile = _asker_profile_text(interaction, asker_display_name, asker_persona_text)
 
-        # 圖照順序收進同一份額度（張數、動圖、總幀數）：附圖選項（已經收好）→ 問題裡 X 貼文與表情的 → 聊天紀錄裡的（見
-        # `_context_picture_sources`）
-        pictures: list[Picture] = list(option)
-
         # X 貼文連結、別的伺服器的表情：補上說明與圖給模型看（只加在給模型的問題，檢索與網搜照舊用原問題）
         tweet_notes, tweet_images = await expand_tweets(question)
         emoji_notes, emoji_images = await external_emoji_context(question)
         context_messages = _context_messages(discord_context)
         in_question = PictureSource(None, _FROM_QUESTION, EMBEDDED, ready=tweet_images + emoji_images)
-        pictures += await collect_pictures(budget, [
-            in_question,
-            *_context_picture_sources(context_messages, asker_id=interaction.user.id, mentioned_ids=mentioned_user_ids,
-                                      asking=asks_about_a_picture(question)),
-        ])
+        # 圖照順序收進同一份額度（張數、動圖、總幀數）：附圖選項（已經收好）→ 問題裡的 X 貼文與表情 → 聊天紀錄裡的（見
+        # `_context_picture_table`）。@ bot 是在叫她、@ 自己不是指著誰的圖：都不算 @ 了人
+        tagged = [uid for uid in mentioned_user_ids or () if uid not in (str(bot_id), str(interaction.user.id))]
+        got = Gathered(budget)      # 附圖選項已經佔了這份額度
+        await gather_pictures(got, [in_question, *_context_picture_table(
+            discord_context, asker_id=interaction.user.id, tagged=tagged, asking=asks_about_a_picture(question),
+            asked_at=interaction.created_at)])
+        pictures: list[Picture] = [*option, *got.pictures]
         # 說明行照舊寫「附上」，被額度擠掉的那幾張要在清單裡講
         left_out = len(in_question.ready) - sum(1 for picture in pictures if picture.role == _FROM_QUESTION)
         image_note, unseen = _askai_picture_note(pictures, context_messages, self_id=bot_id, left_out=left_out)

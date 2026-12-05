@@ -10,8 +10,11 @@
     不進隊伍；抓不到時檢索與模型都不跑，「思考中」那則換成原因、取消鈕拿掉（改不了就另送一則、也送不出去只記一筆）；
     合格的只抓一次、跟後面的圖共用額度；
     附件不先看大小擋，先試 Discord 代理的縮小版，兩邊都太大才回「超過 10MB」，其他抓不到回讀取失敗
-  - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡問題 @ 到的人貼的
-    → 發問者自己貼的 → 其他人的（每一組新的在前；其他人的圖與預覽只在問題是在問某張圖時才收，bot 的轉貼算原貼者的）；
+  - 圖照順序收進同一份額度（3 張、動圖 1 張、9 幀）：附圖選項 → 問題裡 X 貼文與表情的 → 聊天紀錄裡發問者剛貼的
+    （保底最近那段裡、提問以前、緊接在提問前連著貼、一小時內，不看問題照收；提問之後別人講的話不切斷、他自己提問後
+    貼的不算）→ 問題 @ 到的人貼的 → 發問者其他的 → 其他人的（每一組新的在前；@ 到的人與發問者其他的要問題 @ 了人或
+    在問某張圖才收，@ bot、@ 自己不算 @ 了人；其他人的圖與預覽只在問題是在問某張圖時才收；bot 的轉貼算原貼者的，
+    算不算剛貼的照原訊息的時刻：轉貼排在提問之後照樣算）；
     有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
     「[時間] 名字#尾碼」講，同一個人同一分鐘的幾則再講那則寫了什麼，沒附的那幾行、問題裡被額度擠掉的圖也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
     一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄；
@@ -171,16 +174,21 @@ class _FakeLLM:
         return self.results.pop(0) if self.results else self.result
 
 
+#: 測試的互動按下送出的時刻
+ASKED_AT = datetime(2026, 12, 5, 12, 30, tzinfo=APP_TZ)
+
+
 def _interaction():
     asker = SimpleNamespace(id=1111, display_name="甲", name="jia", mention="<@1111>")
     members = {1111: asker, 2222: SimpleNamespace(id=2222, display_name="乙", name="yi")}
     me = SimpleNamespace(id=5555, display_name="柔喵", name="bot")   # 錨點取 id 末四碼，太短的 id 不會有錨點
     guild = SimpleNamespace(id=9, name="觀星台", me=me, get_member=lambda uid: members.get(uid))
-    # 權限：bot 與發問者在這個頻道什麼都能做（高階題才貼得了檔、給得了做檔單）；互動沒過期、bot 沒在停機
+    # 權限：bot 與發問者在這個頻道什麼都能做（高階題才貼得了檔、給得了做檔單）；互動沒過期、bot 沒在停機。
+    # 按下送出的時刻晚於聊天紀錄的假訊息（12:01～12:06）：發問者「剛貼的」照它往前算
     return SimpleNamespace(user=asker, guild=guild, channel=SimpleNamespace(id=77, name="閒聊"), channel_id=77,
                            app_permissions=discord.Permissions.all(), permissions=discord.Permissions.all(),
                            is_expired=lambda: False, client=SimpleNamespace(user=me, is_closed=lambda: False),
-                           followup=_Followup())
+                           followup=_Followup(), created_at=ASKED_AT)
 
 
 DISCORD_CONTEXT = [
@@ -1388,22 +1396,33 @@ class AskaiImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("讀取失敗", refusal)
 
 
-def _chat_msg(mid, author_id, name, minute, *pictures, content="看這個"):
+def _chat_msg(mid, author_id, name, minute, *pictures, content="看這個", hour=12):
     """聊天紀錄裡的一則（貼的圖網址記著是哪一張，假的抓圖照它找）。"""
-    return SimpleNamespace(id=mid, content=content, created_at=datetime(2026, 12, 5, 12, minute, tzinfo=APP_TZ),
+    return SimpleNamespace(id=mid, content=content, created_at=datetime(2026, 12, 5, hour, minute, tzinfo=APP_TZ),
                            author=SimpleNamespace(id=author_id, display_name=name, name=name, bot=False), stickers=[],
                            attachments=[SimpleNamespace(filename=f"{p}.png", url=f"pic://{p}", proxy_url=None)
                                         for p in pictures])
+
+
+def _link_msg(mid, author_id, name, minute, picture):
+    """聊天紀錄裡貼了連結的一則，預覽上的縮圖網址是 pic://<picture>。"""
+    message = _chat_msg(mid, author_id, name, minute, content=f"https://example.com/{picture}")
+    message.embeds = [SimpleNamespace(url=message.content, title="文章", description=None, image=None,
+                                      thumbnail=SimpleNamespace(url=f"pic://{picture}", proxy_url=None, width=None,
+                                                                height=None))]
+    return message
 
 
 def _label(message):
     return line_label(message, APP_TZ)
 
 
-def _context_of(*messages):
-    """`retrieve_discord_context` 回的聊天紀錄：開頭一行說明，之後每則帶著那則訊息。"""
+def _context_of(*messages, relevant=()):
+    """`retrieve_discord_context` 回的聊天紀錄：開頭一行說明，之後每則帶著那則訊息；`relevant` 那幾則是從較早挑進來的
+    相關訊息，其他的是保底最近那段（`latest_window`）。"""
     return [{"role": "system", "content": "--- 聊天紀錄 ---", "metadata": "header"},
-            *({"content": f"{_label(m)}: {m.content}", "author_id": str(m.author.id), "message": m} for m in messages)]
+            *({"content": f"{_label(m)}: {m.content}", "author_id": str(m.author.id), "message": m,
+               "latest_window": not any(m is r for r in relevant)} for m in messages)]
 
 
 class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
@@ -1431,14 +1450,139 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(stack.close)
         return h
 
-    def test_pictures_from_the_mentioned_then_the_asker_then_the_rest_newest_first(self):
-        messages = [_chat_msg(1, 3333, "丙", 1, "o1"), _chat_msg(2, 1111, "甲", 2, "a1"), _chat_msg(3, 3333, "丙", 3, "o3"),
-                    _chat_msg(4, 2222, "乙", 4, "m4"), _chat_msg(5, 1111, "甲", 5, "a5"), _chat_msg(6, 2222, "乙", 6)]
-        sources = lc._context_picture_sources(messages, asker_id=1111, mentioned_ids=["2222"], asking=True)
-        self.assertEqual([(4, "mentioned"), (5, "asker"), (2, "asker"), (3, "recent"), (1, "recent")],
-                         [(s.message.id, s.role) for s in sources])
-        sources = lc._context_picture_sources(messages, asker_id=1111, mentioned_ids=["2222"], asking=False)
-        self.assertEqual([4, 5, 2], [s.message.id for s in sources], "沒在問圖：其他人的不收")
+    def test_the_table_goes_just_posted_mentioned_asker_rest_and_previews_after(self):
+        """剛貼的 → @ 到的人 → 發問者其他的 → 其他人，每組新的在前；貼的圖（暴雷不收）排完才排預覽，預覽照同樣順序。
+        沒 @ 人、沒問圖時只剩剛貼的那組。"""
+        messages = [_chat_msg(1, 3333, "丙", 1, "o1"), _chat_msg(2, 1111, "甲", 2, "a2"), _chat_msg(3, 3333, "丙", 3, "o3"),
+                    _chat_msg(4, 2222, "乙", 4, "m4"), _chat_msg(5, 1111, "甲", 5, "a5"), _chat_msg(6, 1111, "甲", 6)]
+
+        def shape(table):
+            return [(g.role, g.kind, [m.id for m in g.items]) for g in table]
+
+        table = lc._context_picture_table(_context_of(*messages), asker_id=1111, tagged=["2222"], asking=True,
+                                          asked_at=ASKED_AT)
+        groups = [("just_posted", [6, 5]), ("mentioned", [4]), ("asker", [6, 5, 2]), ("recent", [3, 1])]
+        self.assertEqual([*((role, "attached", ids) for role, ids in groups),
+                          *((role, "preview", ids) for role, ids in groups)], shape(table))
+        self.assertEqual({False}, {g.spoilers for g in table if g.kind == "attached"}, "回答是公開的：暴雷不收")
+        self.assertEqual({(lc.ASKAI_SETTINGS.link_preview_max_previews, False)},
+                         {(g.previews, g.skip_tweets) for g in table if g.kind == "preview"})
+
+        table = lc._context_picture_table(_context_of(*messages), asker_id=1111, tagged=[], asking=False,
+                                          asked_at=ASKED_AT)
+        self.assertEqual([("just_posted", [6, 5]), ("mentioned", []), ("asker", []), ("recent", [])],
+                         [(role, ids) for role, kind, ids in shape(table) if kind == "attached"])
+
+    async def test_just_posted_pictures_come_without_asking_and_before_the_mentioned(self):
+        """發問者緊接在提問前貼的圖不看問題照收，排在 @ 到的人前面；log 看得出是「剛貼的」收的。"""
+        mentioned, own = _chat_msg(1, 2222, "乙", 1, "m"), _chat_msg(2, 1111, "甲", 2, "a")
+        self.frames = {"pic://m": ["M"], "pic://a": ["A"]}
+        h = self._harness()
+        h.discord_context = _context_of(mentioned, own)
+        await h.run(question="<@2222> 你覺得呢")
+        self.assertEqual(["A", "M"], h.prompt["images"])
+        self.assertEqual("just_posted/attached 甲#1111 12:02×1；mentioned/attached 乙#2222 12:01×1",
+                         h.debug_kwargs["image_meta"]["pictures"])
+
+        h = self._harness()
+        h.discord_context = _context_of(mentioned, own)
+        await h.run(question="嗨")
+        self.assertEqual(["A"], h.prompt["images"], "沒 @、沒問圖也收")
+
+    async def test_just_posted_stops_at_someone_else_at_the_time_limit_and_at_older_relevant_lines(self):
+        """中間有別人講話、超過時限、從較早挑進來的相關訊息，都不算剛貼的：「嗨」時不收，那行列進「這次都沒附」。"""
+        def asked_hi(*messages, relevant=()):
+            h = self._harness()
+            h.discord_context = _context_of(*messages, relevant=relevant)
+            return h
+
+        self.frames = {"pic://a": ["A"], "pic://old": ["OLD"], "pic://new": ["NEW"]}
+        own = _chat_msg(1, 1111, "甲", 1, "a")
+        h = asked_hi(own, _chat_msg(2, 3333, "丙", 2, content="笑死"))
+        await h.run(question="嗨")
+        self.assertIsNone(h.prompt["images"])
+        self.assertEqual(f"嗨\n\n（聊天紀錄裡標 (圖) 的行（{_label(own)}）這次都沒附，那些圖你沒看到，不要講圖裡的東西）",
+                         h.prompt["prompt"])
+
+        stale = _chat_msg(1, 1111, "甲", 29, "a", hour=11)       # 提問前 61 分鐘
+        h = asked_hi(stale)
+        await h.run(question="嗨")
+        self.assertIsNone(h.prompt["images"], "超過時限")
+
+        old, new = _chat_msg(1, 1111, "甲", 1, "old"), _chat_msg(2, 1111, "甲", 5, "new")
+        h = asked_hi(old, new, relevant=[old])
+        await h.run(question="嗨")
+        self.assertEqual(["NEW"], h.prompt["images"], "相關訊息跟保底那段中間可能隔著別人的話：不接上")
+
+    async def test_only_lines_before_the_question_count_for_just_posted(self):
+        """排到隊才檢索：提問之後別人講的話不切斷，他提問之後自己貼的也不算剛貼的。"""
+        self.frames = {"pic://a": ["A"], "pic://late": ["LATE"]}
+        h = self._harness()
+        h.discord_context = _context_of(_chat_msg(1, 1111, "甲", 5, "a"), _chat_msg(2, 3333, "丙", 31, content="哈哈"))
+        await h.run(question="嗨")
+        self.assertEqual(["A"], h.prompt["images"])
+
+        h = self._harness()
+        late = _chat_msg(2, 1111, "甲", 31, "late")
+        h.discord_context = _context_of(_chat_msg(1, 3333, "丙", 5, content="哈哈"), late)
+        await h.run(question="嗨")
+        self.assertIsNone(h.prompt["images"])
+        self.assertIn(f"（聊天紀錄裡標 (圖) 的行（{_label(late)}）這次都沒附", h.prompt["prompt"])
+
+    async def test_the_askers_other_pictures_need_a_mention_or_a_picture_question(self):
+        """發問者剛貼的以外的圖：「嗨」不收，@ 了人、在問圖時才收。"""
+        own = _chat_msg(1, 1111, "甲", 1, "a")
+        self.frames = {"pic://a": ["A"]}
+        for question, expected in (("嗨", None), ("<@2222> 你覺得呢", ["A"]), ("上面那張是什麼", ["A"])):
+            with self.subTest(question=question):
+                h = self._harness()
+                h.discord_context = _context_of(own, _chat_msg(2, 3333, "丙", 2, content="笑死"))
+                await h.run(question=question)
+                self.assertEqual(expected, h.prompt["images"])
+                if expected:
+                    self.assertTrue(h.debug_kwargs["image_meta"]["pictures"].startswith("asker/attached"))
+                else:
+                    self.assertIn(f"（聊天紀錄裡標 (圖) 的行（{_label(own)}）這次都沒附", h.prompt["prompt"])
+
+        # 有收到剛貼的時，較早那張沒收的列在清單裡（不接在問題後面）
+        self.frames = {"pic://a1": ["A1"], "pic://a2": ["A2"]}
+        earlier = _chat_msg(1, 1111, "甲", 1, "a1")
+        h = self._harness()
+        h.discord_context = _context_of(earlier, _chat_msg(2, 3333, "丙", 2, content="笑死"),
+                                        _chat_msg(3, 1111, "甲", 3, "a2"))
+        await h.run(question="嗨")
+        self.assertEqual(["A2"], h.prompt["images"])
+        self.assertIn(f"聊天紀錄裡其他標 (圖) 的行（{_label(earlier)}）這次沒附", h.prompt["image_note"])
+        self.assertNotIn("這次都沒附", h.prompt["prompt"])
+
+    async def test_just_posted_previews_lead_the_previews_and_the_askers_other_previews_need_pointing(self):
+        """剛貼的那則的預覽不看問題照收、排在預覽最前面（貼的圖還是排在所有預覽前）；發問者其他的預覽要 @ 人或問圖。"""
+        self.frames = {"pic://m": ["M"], "pic://msite": ["MS"], "pic://asite": ["AS"]}
+        h = self._harness()
+        h.discord_context = _context_of(_chat_msg(1, 2222, "乙", 1, "m"), _link_msg(2, 2222, "乙", 2, "msite"),
+                                        _link_msg(3, 1111, "甲", 3, "asite"))
+        await h.run(question="<@2222> 你覺得呢")
+        self.assertEqual(["M", "AS", "MS"], h.prompt["images"])
+
+        own_link = _link_msg(1, 1111, "甲", 1, "asite")
+        for question, expected in (("嗨", None), ("<@2222> 你覺得呢", ["AS"])):
+            with self.subTest(question=question):
+                h = self._harness()
+                h.discord_context = _context_of(own_link, _chat_msg(2, 3333, "丙", 2, content="笑死"))
+                await h.run(question=question)
+                self.assertEqual(expected, h.prompt["images"])
+
+    async def test_mentioning_only_the_bot_or_oneself_is_not_pointing_at_someone(self):
+        """@ bot 是在叫她、@ 自己不是指著誰的圖：跟沒 @ 一樣，發問者較早的圖不收。"""
+        own = _chat_msg(1, 1111, "甲", 1, "a")
+        self.frames = {"pic://a": ["A"]}
+        for question in ("<@5555> 嗨", "<@1111> 嗨"):
+            with self.subTest(question=question):
+                h = self._harness()
+                h.discord_context = _context_of(own, _chat_msg(2, 3333, "丙", 2, content="笑死"))
+                await h.run(question=question)
+                self.assertIsNone(h.prompt["images"])
+                self.assertEqual([], self.fetched)
 
     async def test_the_budget_is_shared_and_the_list_names_each_line(self):
         h = self._harness()
@@ -1575,7 +1719,7 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_x_post_in_the_chat_brings_its_preview_picture(self):
         """聊天紀錄裡的 X 貼文不另外展開，轉貼那行的預覽圖是唯一看得到貼文圖的地方：照收。bot 的轉貼算原貼者的：
-        發問者自己貼的 X 連結，問的不是圖也收；別人貼的要問到圖才收。"""
+        發問者剛貼的 X 連結（原文＋轉貼都算他的），問的不是圖也收；別人貼的要問到圖才收。"""
         me = SimpleNamespace(id=5555, display_name="柔喵", name="bot", bot=True)
         for poster, question, expected in ((1111, "這篇在講什麼", ["TW"]), (3333, "這篇在講什麼", None),
                                            (3333, "這張圖在講什麼", ["TW"])):
@@ -1594,6 +1738,36 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
                 self.frames = {"pic://tweet": ["TW"]}
                 await h.run(question=question)
                 self.assertEqual(expected, h.prompt["images"])
+
+    async def test_a_repost_sent_after_the_question_counts_from_its_original(self):
+        """bot 的轉貼要先抓推文、預檢才送出，貼了 X 連結馬上問時常排在提問之後：照原訊息的時刻算剛貼的（原訊息的預覽
+        那時已經被壓掉，轉貼上的是唯一的圖）。原訊息跟提問中間有人講話照樣切斷；原訊息在提問之後的不算。"""
+        me = SimpleNamespace(id=5555, display_name="柔喵", name="bot", bot=True)
+
+        def x_post(original_minute, repost_minute, *between):
+            original = _chat_msg(1, 1111, "甲", original_minute, content="https://x.com/a/status/1")
+            repost = SimpleNamespace(
+                id=9, content="https://fixupx.com/a/status/1", author=me,
+                created_at=datetime(2026, 12, 5, 12, repost_minute, tzinfo=APP_TZ), attachments=[],
+                reference=SimpleNamespace(message_id=1, resolved=original),
+                embeds=[SimpleNamespace(url="https://fixupx.com/a/status/1", title="X 貼文", description=None,
+                                        thumbnail=None,
+                                        image=SimpleNamespace(url="pic://tweet", proxy_url=None, width=None,
+                                                              height=None))])
+            return [original, *between, repost]
+
+        self.frames = {"pic://tweet": ["TW"]}
+        cases = (("轉貼在提問之後、原訊息在提問之前", x_post(29, 31), ["TW"]),
+                 ("原訊息跟提問中間有人講話", x_post(28, 31, _chat_msg(2, 3333, "丙", 29, content="笑死")), None),
+                 ("原訊息在提問之後", x_post(31, 32), None))
+        for case, messages, expected in cases:
+            with self.subTest(case):
+                h = self._harness()
+                h.discord_context = _context_of(*messages)
+                await h.run(question="這篇在講什麼")
+                self.assertEqual(expected, h.prompt["images"])
+                if expected:
+                    self.assertTrue(h.debug_kwargs["image_meta"]["pictures"].startswith("just_posted/preview"))
 
     async def test_other_peoples_pictures_come_only_when_the_question_asks_about_one(self):
         """沒在問圖（「嗨」）：其他人貼的圖與預覽不抓，那幾行照樣算這次沒附；問「上面那張圖是什麼」才收。"""
@@ -1617,7 +1791,7 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["O", "S"], h.prompt["images"], "在問圖：其他人的圖與預覽都收")
 
     async def test_the_mentioned_and_the_askers_own_pictures_come_without_asking_about_one(self):
-        """問題 @ 到的人、發問者自己貼的圖與預覽照收，問的不是圖也收；其他人的照樣不收。"""
+        """問題 @ 了人：@ 到的人、發問者的圖與預覽照收，問的不是圖也收；其他人的照樣不收。沒 @ 人時發問者剛貼的照收。"""
         other, mentioned, own = (_chat_msg(1, 3333, "丙", 1, "o"), _chat_msg(2, 2222, "乙", 2, "m"),
                                  _chat_msg(3, 1111, "甲", 3, "a"))
         link = _chat_msg(4, 2222, "乙", 4, content="https://example.com/a")
@@ -1636,7 +1810,7 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
         h = self._harness()
         h.discord_context = _context_of(other, own)
         await h.run(question="嗨")
-        self.assertEqual(["A"], h.prompt["images"], "發問者自己貼的照收")
+        self.assertEqual(["A"], h.prompt["images"], "發問者剛貼的照收")
         self.assertEqual(["pic://a"], self.fetched)
 
     async def test_no_pictures_means_no_list(self):

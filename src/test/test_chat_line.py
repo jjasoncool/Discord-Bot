@@ -5,7 +5,7 @@
 發話者標籤：bot 自己的加「(你自己)」；誰幾點貼的；圖的 log 寫每張的出處（不是哪一則訊息的寫 -）；
 「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給、一張都沒附那句最後要她怎麼做可以換；行首「[時間] 名字#尾碼」單獨拿得到、跟組好的行一字不差；
 「在問某張圖」要有指著某張圖的寫法（地圖、圖鑑、這張卡不算，提及與表情記號裡的字不算）；
-bot 的自動轉貼認得出是替誰轉的（Discord 一起附上原訊息時）。
+bot 的自動轉貼認得出是替誰轉的、轉的是哪一則（Discord 一起附上原訊息時；原訊息已刪時只附上 id，兩個都認不出）。
 
 執行：
     cd src && python -m pytest test/test_chat_line.py -v
@@ -33,6 +33,7 @@ from llm.preprocess.chat_line import (
     name_with_anchor,
     picture_log,
     posted_by,
+    repost_original,
     repost_poster,
     semantic_message_text,
     speaker_label,
@@ -125,12 +126,16 @@ class SpeakerAndPictureNoteTests(unittest.TestCase):
         bot = SimpleNamespace(id=5555, display_name="琇紫", name="琇紫", bot=True)
         repost = SimpleNamespace(author=bot, content="https://fixupx.com/a/status/1",
                                  reference=SimpleNamespace(message_id=1, resolved=SimpleNamespace(author=poster)))
+        original = repost.reference.resolved
         self.assertIs(poster, repost_poster(repost))
+        self.assertIs(original, repost_original(repost))
+        repost.reference.resolved = SimpleNamespace(id=1)        # 原訊息已刪：Discord 只附上 id
+        self.assertEqual((None, None), (repost_poster(repost), repost_original(repost)))
         repost.reference.resolved = None
-        self.assertIsNone(repost_poster(repost))
+        self.assertEqual((None, None), (repost_poster(repost), repost_original(repost)))
         said = SimpleNamespace(author=bot, content="這是我自己講的", reference=SimpleNamespace(
             message_id=1, resolved=SimpleNamespace(author=poster)))
-        self.assertIsNone(repost_poster(said), "bot 自己的話不是轉貼")
+        self.assertEqual((None, None), (repost_poster(said), repost_original(said)), "bot 自己的話不是轉貼")
 
     def test_asking_about_a_picture_needs_words_that_point_at_one(self):
         """要有指著某張圖的寫法才算；地圖、圖鑑、「這張卡」不算；提及與表情記號裡的名字不算他打的字。"""

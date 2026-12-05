@@ -561,6 +561,8 @@ class AskAICommandSettings(BaseSettings):
     link_preview_max_previews: int = 2
     #: 抓不到幾張圖就不再抓：聊天紀錄的候選多，一張抓不到最久要等兩個網址各自逾時，圖床卡住時會拖住整題
     image_max_misses: int = 2
+    #: 發問者「剛貼的」圖：提問前這麼久以內、中間沒別人講話的才算（先貼圖、再用 /askai 問這是什麼）
+    just_posted_max_age_seconds: float = 3600.0
 
     discord_context_begin: str = "<context:discord_chat_begin>"
     discord_context_end: str = "</context:discord_chat_end>"
