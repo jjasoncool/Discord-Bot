@@ -5,17 +5,18 @@
   的字、取消一輪）、`services.claude_usage`（本人新跨過的門檻）、`utils.discord_content`（回覆還在的那則、上傳上限、
   連結）、`utils.dm_notifier`（私訊）、`utils.discord_members`（找人、主伺服器）、`utils.background_tasks`。
   上層：`commands.llm_commands`（/askai 一題：照 `files_postable` 決定要不要建一輪、`document_round` 建、結束時
-  `end_round`；`LLMCommands.__init__` 把 `AskaiDocumentDesk` 登記成 `FEATURE` 交檔的地方）。
+  `end_round`；`LLMCommands.__init__` 把 `AskaiDocumentDesk` 登記成 `FEATURE` 交檔的地方；這位乾爹自己額度的門檻、
+  開單時跟錢有關的拒絕用 `tell_privately` 只對本人講，私訊開頭照 `channel_pointer`）。
   下層：`services.claude_documents.get_document_orders()`（做檔服務交檔時叫 `deliver`；這裡叫它取消一輪）、discord.py。
 
 介面：
 - `FEATURE`：/askai 高階開單的功能名；`lock_for(user_id)`：一人一次一張的鍵。
 - `files_postable(interaction)`：bot 與發問者在下指令的頻道都貼得了檔（不行就不給做檔工具）。
 - `document_round(interaction)`：這一題的 `DocumentRound`（交檔在下指令的頻道、開單時沒有回覆對象、一人一把鍵、
-  互動放 `origin`）。
+  互動放 `origin`、跟錢有關的開單拒絕只給本人，一輪的回答送過之後才來的那句由這裡送）。
 - `end_round(interaction, docs, sent)`：這一題結束（同步，在 finally 叫）：有貼出回答就放行交檔，一段都沒貼出去就在
-  背景取消這一輪；bot 停機中不動。
-- `cancel_round(client, docs)`：取消這一輪，停在交檔之前、花了錢或跨了門檻的單只對本人講。
+  背景取消這一輪；還沒送的只給本人的那幾句照樣送；bot 停機中不動。
+- `cancel_round(client, docs)`：取消這一輪，停在交檔之前、花了錢或跨了門檻的單與這一輪只給本人的那幾句只對本人講。
 - `AskaiDocumentDesk(client)`：交檔的地方（`services.claude_documents.DocumentDesk`）：`upload_limit`、`deliver`；
   `tell_asker(order, lines, files=, dm=, posted=, guild=)` 送只給本人的那則（取消一輪也用它）。
 - `tell_privately(client, origin, user_id, lines, what=, files=, dm=, guild=, pointer=)`：只給本人的一則怎麼送（不綁
@@ -29,6 +30,9 @@
   （`MONEY_REASONS`）、花費、門檻不寫，不附原稿，不 @ 任何人。重啟時做到一半的只公開一句「檔沒做完」。
 - 花費、公開那則拿掉的原因、本人新跨過的門檻只給本人：互動還沒過期用只有本人看得到的一則；過期、送不出去、重啟後
   （沒有互動）改私訊。私訊送不到只記一行、不重試（額度在乾爹面板看得到）。
+- 開單時跟錢有關的拒絕（剩多少、最少要多少）也只給本人：這一輪開 `private_money`，模型只拿到「這次做不了」；那句跟
+  回答一起送（`take_private_notes`），回答沒送成的在 `end_round`、`cancel_round` 送，那之後才來的由這一輪的
+  `on_private_note` 送。不論哪條路送，每行都跟回答後面那則一樣用小字（`-# `）。
 - 沒有回答可以回覆（重啟時那題還沒回答）或公開那則貼不出去：做好的檔私訊給本人，先送文字（為什麼沒貼在頻道、做好了
   哪些、花費），再送放得進私訊上限的檔，放不進的寫在文字裡。`deliver` 回的是公開那則貼出去了沒。
 - 一段公開回答都沒貼出去（按取消、連帶取消、回答前出錯）就取消這一輪：已開的單停下、照已花的結算，只對停在交檔之前、
@@ -113,28 +117,41 @@ def files_postable(interaction) -> bool:
 
 def document_round(interaction) -> DocumentRound:
     """這一題的做檔單一輪：交檔在下指令的頻道；開單時還沒有回覆對象（「思考中」與排隊訊息只有本人看得到，不能回覆），
-    回答貼出去後 `end_round` 才接上；一人一把鍵；互動放 `origin`，交檔處拿它找伺服器、送只有本人看得到的那則。"""
-    return DocumentRound(thread_id=interaction.channel_id, reply_targets=[], lock=lock_for(interaction.user.id),
-                         origin=interaction)
+    回答貼出去後 `end_round` 才接上；一人一把鍵；互動放 `origin`，交檔處拿它找伺服器、送只有本人看得到的那則。
+    回答是公開的：跟錢有關的開單拒絕只給本人（`private_money`），回答送過之後才來的那句在背景另送。"""
+    docs = DocumentRound(thread_id=interaction.channel_id, reply_targets=[], lock=lock_for(interaction.user.id),
+                         origin=interaction, private_money=True)
+    client = interaction.client
+    docs.on_private_note = lambda text: spawn(_tell_notes(client, docs, [text]), name="/askai 做檔只給本人的一句")
+    return docs
 
 
 def end_round(interaction, docs: DocumentRound, sent: Sequence) -> None:
     """這一題結束了（同步，在處理這題的 finally 叫）。`sent` 是貼出去的回答那幾則：有的話放行交檔，回覆對象從最後一段
-    往前排（最後一段被刪了就回覆前一段）；一段都沒貼出去（按取消、連帶取消、回答前出錯）就在背景取消這一輪，已開的單
-    停下、照已花的結算，之後才開成的撤掉。bot 停機中不動：取消會把該留給重啟收尾的單記成取消。"""
+    往前排（最後一段被刪了就回覆前一段），跟回答一起送的那則沒送成的只給本人的那幾句在背景另送；一段都沒貼出去（按
+    取消、連帶取消、回答前出錯）就在背景取消這一輪，已開的單停下、照已花的結算，之後才開成的撤掉。bot 停機中不動：
+    取消會把該留給重啟收尾的單記成取消。"""
     client = interaction.client
     if client.is_closed():
         return
     ids = sent_ids(sent)
     if ids:
         docs.finish(list(reversed(ids)))
+        # 回答送到一半出錯：跟回答一起送的那則沒送成
+        leftover = docs.take_private_notes()
+        if leftover:
+            spawn(_tell_notes(client, docs, leftover), name="/askai 做檔只給本人的一句")
         return
     spawn(cancel_round(client, docs), name="/askai 做檔取消這一輪")
 
 
 async def cancel_round(client, docs: DocumentRound) -> None:
-    """取消這一輪；這次停在交檔之前的單（已經交過、自己收完的不再講一次）花了錢或跨了本人的門檻，只對本人講。"""
+    """取消這一輪；這一輪只給本人的那幾句（開單時跟錢有關的拒絕）照樣只對本人講；這次停在交檔之前的單（已經交過、
+    自己收完的不再講一次）花了錢或跨了本人的門檻，只對本人講。"""
     stopped = await get_document_orders().cancel_round(docs)
+    notes = docs.take_private_notes()
+    if notes:
+        await _tell_notes(client, docs, notes)
     desk = AskaiDocumentDesk(client)
     for order in stopped:
         notices = personal_notices(order.notices, order.charge.user_id)
@@ -142,6 +159,14 @@ async def cancel_round(client, docs: DocumentRound) -> None:
             continue
         await desk.tell_asker(order, [CANCELLED_SPENT.format(cost=order.spent_usd),
                                       *(notice_line(notice) for notice in notices)])
+
+
+async def _tell_notes(client, docs: DocumentRound, lines: Sequence[str]) -> None:
+    """這一輪只給本人的那幾句（開單時跟錢有關的拒絕），私訊時指回問那題的頻道。每行用小字：跟回答後面那則送的同一句
+    長得一樣。"""
+    user = getattr(docs.origin, "user", None)
+    await tell_privately(client, docs.origin, getattr(user, "id", None), [f"-# {line}" for line in lines],
+                         what="/askai 做檔沒開單", pointer=channel_pointer(docs.thread_id))
 
 
 def channel_pointer(channel_id: Any, head: str = _DM_HEAD) -> Callable[[Any], list[str]]:

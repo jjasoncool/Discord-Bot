@@ -13,6 +13,9 @@
      私人討論串 bot 不在串裡也沒有管理討論串，發問者自己不能附加檔案，都不給；討論串看「在討論串送訊息」。
   7. 一題結束：有貼出回答就放行交檔（回覆對象從最後一段往前排）；一段都沒貼出去就在背景取消這一輪；bot 停機中不動。
      取消後只對這次停在交檔之前、花了錢或跨了本人門檻的單講，只講給本人。
+  8. 開單時跟錢有關的拒絕（剩多少、最少要多少）：這一輪只給本人（`private_money`）；回答送過之後才來的、回答送到一半
+     出錯沒送成的、一段回答都沒貼出去（取消這一輪）的，都只給本人（互動過期改私訊、開頭一行指回問那題的頻道），
+     不公開貼；跟回答後面那則一樣用小字（`-# `）。
 """
 import asyncio
 import logging
@@ -41,6 +44,8 @@ MB = 1024 * 1024
 OWN = Notice(f"user:{ASKER}", 0.8, 8.0, 10.0)
 OTHERS = Notice(f"user:{OTHER}", 0.8, 8.0, 10.0)
 POOL = Notice("pool", 0.8, 80.0, 100.0)
+#: 開單時跟錢有關的拒絕（服務給本人的那句原話）
+MONEY = "做不了：額度不夠（剩 $0.10；做一份最少要 $0.50，還要留 $1.00 給這次的回答）"
 
 
 def _discord_error(status, code, message, errors=None):
@@ -441,6 +446,30 @@ class RoundTests(DeskTestBase):
         self.assertEqual([docs], orders.rounds)
         self.assertFalse(order.handed_over.is_set())
 
+    async def test_a_money_refusal_after_the_answer_goes_to_the_asker_alone(self):
+        """回答是公開的：這一輪的跟錢有關的拒絕只給本人；回答那邊已經拿走要送的之後才來的，在背景另送一則。"""
+        docs = ad.document_round(self.interaction)
+        self.assertTrue(docs.private_money)
+        self.assertEqual([], docs.take_private_notes(), "回答那邊送過了")
+        docs.note_private(MONEY)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        self.assertEqual([f"-# {MONEY}"], [message.content for message in self.interaction.followup.sent])
+        self.assertTrue(self.interaction.followup.sent[0].kwargs["ephemeral"])
+        self.assertEqual([], self.channel.sent, "不公開貼")
+
+    async def test_a_money_refusal_left_when_the_answer_broke_off_is_still_told(self):
+        """回答送到一半出錯：跟回答一起送的那則沒送成，結束時照樣只給本人。"""
+        docs = ad.document_round(self.interaction)
+        docs.note_private(MONEY)
+        with mock.patch.object(ad, "get_document_orders", return_value=_Orders()):
+            ad.end_round(self.interaction, docs, [SimpleNamespace(id=LAST_PART)])
+            for _ in range(10):
+                await asyncio.sleep(0)
+        self.assertEqual([f"-# {MONEY}"], [message.content for message in self.interaction.followup.sent])
+        self.assertTrue(self.interaction.followup.sent[0].kwargs["ephemeral"])
+        self.assertEqual([], docs.private_notes)
+
     async def test_nothing_happens_while_the_bot_shuts_down(self):
         orders = _Orders()
         self.client.closed = True
@@ -480,6 +509,23 @@ class CancelTests(DeskTestBase):
                           ["這題取消了，檔也不貼了；這份記 $0.00", notice_line(OWN)]], told)
         self.assertTrue(all(message.kwargs["ephemeral"] for message in self.interaction.followup.sent))
         self.assertEqual([], self.channel.sent, "不公開講")
+
+    async def test_a_money_refusal_is_told_only_to_the_asker_when_no_answer_was_posted(self):
+        docs = ad.document_round(self.interaction)
+        docs.note_private(MONEY)
+        await self.cancel(docs, [])
+        self.assertEqual([[f"-# {MONEY}"]], [message.content.splitlines() for message in self.interaction.followup.sent])
+        self.assertTrue(self.interaction.followup.sent[0].kwargs["ephemeral"])
+        self.assertEqual([], self.channel.sent, "不公開講")
+
+    async def test_a_money_refusal_after_the_interaction_expired_goes_by_dm(self):
+        self.interaction.expired = True
+        docs = ad.document_round(self.interaction)
+        docs.note_private(MONEY)
+        await self.cancel(docs, [])
+        link = masked_link("問那題的頻道", channel_url(GUILD, CHANNEL))
+        self.assertEqual([f"/askai 做檔：{link}", f"-# {MONEY}"], self.user.dms[-1].content.splitlines())
+        self.assertEqual([], self.interaction.followup.sent)
 
     async def test_a_cancel_after_the_interaction_expired_goes_by_dm(self):
         self.interaction.expired = True

@@ -49,6 +49,8 @@
     交檔處），本地題不開；開了單的回答（含本地接手的）講一聲哪幾種檔另外貼，交檔處已經拿去交了的（等回答等過了上限）
     不講；回答貼完放行、回覆對象從最後一段往前排，送到一半出錯放行已貼出的；一段都沒貼出去（按取消、送不出去）在背景
     取消這一輪；bot 停機時不放行也不取消（留給重啟收尾）；cog 建好時把 /askai 的交檔處登記給做檔服務
+  - 高階題開單時跟錢有關的拒絕：模型拿到的那句沒有金額，公開的回答（含本地接手的）也就沒有；剩多少、最少要多少接在
+    只有本人看得到的那則；只給本人的那則在互動過期時改私訊、開頭一行指回問那題的頻道
 
 hermetic：Discord 互動、檢索、網搜、情報、模型服務全換成假的；不碰網路與資料庫。
 
@@ -82,7 +84,7 @@ from llm.client.tool_calls import combine_runners  # noqa: E402
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
 from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
 from services import llm_service  # noqa: E402
-from services.claude_documents import DocOrder, document_note  # noqa: E402
+from services.claude_documents import DocOrder, MoneyRefusal, document_note  # noqa: E402
 from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
 from services.hermes_jobs import JobResult  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
@@ -2167,3 +2169,59 @@ class AskaiMentionTests(unittest.IsolatedAsyncioTestCase):
         await lc._askai_send(interaction, SimpleNamespace(question="嗨", mention_anchors={}, model="主模型"), "<@3333> 嗨", None, None, None)
         self.assertEqual([1111], [u.id for u in sent[0].users])
 
+
+class AskaiMoneyRefusalTests(unittest.IsolatedAsyncioTestCase):
+    """/askai 高階的回答是公開的：開單時剩多少錢的拒絕不進回答，只在只有本人看得到的那則；那則過期改私訊。"""
+
+    SAID = "做不了：額度不夠（剩 $0.10；做一份最少要 $0.50，還要留 $1.00 給這次的回答）"
+    #: 這一題 Claude 那次新跨過的本人門檻：跟那句同一則送
+    NOTICE = "你這期的乾爹額度已用到 80%（$8.00／$10）。"
+
+    def _harness(self, *, failure=None):
+        """模型叫做檔工具被擋下、回答照抄工具回的那句（看得到什麼就講什麼）；`failure` 給了就是 Claude 沒答、本地接手。"""
+        h = _premium_harness(self)
+        h.doc_settings = ClaudeDocuments(askai_premium=("docx",))
+        h.orders.open = mock.AsyncMock(return_value=MoneyRefusal(self.SAID))
+
+        async def during(spec):
+            said = await spec.tools.execute("make_document", {"content_markdown": "# 配隊", "formats": ["docx"]})
+            h.jobs.result = JobResult(spec.job_id, "completed", output="" if failure else f"好喔，{said}",
+                                      failure=failure, notices=[Notice("user:1111", 0.8, 8.0, 10.0)])
+        h.jobs.during = during
+        return h
+
+    @staticmethod
+    def private(h):
+        return [(content, kwargs["ephemeral"]) for content, kwargs in h.interaction.followup.sent
+                if kwargs.get("ephemeral") and str(content).startswith("-# ")]
+
+    async def test_the_public_answer_has_no_amount_and_the_asker_alone_gets_it(self):
+        for label, failure in (("Claude 回答", None), ("本地接手", ("claude_unavailable", "job_budget"))):
+            with self.subTest(label):
+                h = await self._harness(failure=failure).run(question="做成 Word", model=SONNET)
+                h.orders.open.assert_awaited_once()
+                self.assertEqual(1, len(h.sent))
+                self.assertNotIn("$", h.sent[0], "公開的回答沒有金額")
+                self.assertNotIn("額度", h.sent[0])
+                for _ in range(10):     # 另送的那則（拿走之後才來的、沒送成的）是背景工作：讓它跑完再數
+                    await asyncio.sleep(0)
+                told = [(content, kwargs.get("ephemeral")) for content, kwargs in h.interaction.followup.sent
+                        if self.SAID in str(content)]
+                self.assertEqual([(f"-# {self.NOTICE}\n-# {self.SAID}", True)], told,
+                                 "剩多少只給本人，跟門檻同一則、只送一次")
+
+    async def test_the_private_lines_go_by_dm_once_the_interaction_expired(self):
+        h = self._harness()
+        dms = []
+
+        async def send_dm(user, *, content=None, **kwargs):
+            dms.append((user.id, content))
+            return SimpleNamespace(id=1)
+
+        interaction = _interaction()
+        interaction.is_expired = lambda: True
+        with mock.patch.object(askai_documents, "send_dm", send_dm):
+            await h.run(question="做成 Word", model=SONNET, interaction=interaction)
+        self.assertEqual([], self.private(h), "互動過期：不用只有本人看得到的那則")
+        link = askai_documents.masked_link("問那題的頻道", askai_documents.channel_url(9, 77))
+        self.assertEqual([(1111, f"/askai：{link}\n-# {self.NOTICE}\n-# {self.SAID}")], dms)
