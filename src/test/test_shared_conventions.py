@@ -461,6 +461,21 @@ def _find_picture_embed_checks_in_tree(tree: ast.AST) -> list[int]:
     return sorted(hits)
 
 
+def _find_tweet_gif_links(path: Path) -> list[int]:
+    """自己寫推特 GIF 的轉檔主機或 GIF 的路徑（字串裡有 `gifconvert`、`tweet_video`，不分大小寫；正規式的 `\\.`、`[.]`
+    寫法都含這兩個字，照樣抓；說明文字與註解不算）。只看這兩個字，不看 `video.twimg.com`：那是整個 X 影片的主機，別處
+    講影片會用到。轉檔網址是群友寫的：怎麼認、抓那支 mp4 時每一跳放哪些網址各寫一份，就可能有一份沒擋 `url=` 指到別處，
+    變成叫 bot 去抓任意網址。網址只活在字串裡，走 AST。"""
+    return _find_tweet_gif_links_in_tree(_parse(path))
+
+
+_TWEET_GIF_WORDS = re.compile(r"gifconvert|tweet_video", re.IGNORECASE)
+
+
+def _find_tweet_gif_links_in_tree(tree: ast.Module) -> list[int]:
+    return sorted({line for line, text in _code_strings_in_tree(tree) if _TWEET_GIF_WORDS.search(text)})
+
+
 #: 可以自己把附件包成 ATTACHED 出處的函式：/askai 的附圖選項不是哪一則訊息的圖，沒有訊息交給收圖表
 _PICTURE_SOURCE_ALLOWED = {("commands/llm_commands.py", "_option_pictures")}
 
@@ -2063,6 +2078,14 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
+        name="推特 GIF 的轉檔網址怎麼認、抓那支 mp4 時每一跳放哪些網址只有一份（轉檔網址是群友寫的，各認各的就可能有一份"
+             "沒擋 `url=` 指到別處，變成叫 bot 去抓任意網址）；看 `gifconvert`、`tweet_video` 兩個字",
+        finder=_find_tweet_gif_links,
+        canonical="llm.preprocess.vision_image.remote_image（認網址 tweet_gif_video、每一跳檢查 is_tweet_gif_mp4；"
+                  "抓與拆幀在 fetch_for_vision）",
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
         name="一輪要收哪幾則的圖（把訊息包成出處、照表分段收、同一則只收一次、收滿就停）只有一份：三個入口各寫一份時，"
              "同一則的圖收兩次、收滿了還往回讀 Discord、「剛貼的」各認各的",
         finder=_find_hand_rolled_picture_tables,
@@ -3051,6 +3074,33 @@ class AttachmentOnlyPictureCountFinderTests(unittest.TestCase):
     def test_counting_posted_pictures_passes(self):
         self.assertEqual([], _find_attachment_only_picture_counts_in_tree(
             ast.parse("n = len(posted_pictures(msg))\nok = vision_image.posted_pictures(msg)\n"), "llm/x.py"))
+
+
+class TweetGifLinkFinderTests(unittest.TestCase):
+    """「推特 GIF 的轉檔網址只認一次」的偵測器：字串裡寫轉檔主機或 GIF 的路徑（一般字串、`\\.` 與 `[.]` 的正規式、f-string、
+    大寫）都抓；X 影片主機的其他路徑、說明文字、註解與叫共用函式的不抓。"""
+
+    def _scan(self, src):
+        return _find_tweet_gif_links_in_tree(ast.parse(src))
+
+    def test_catches_the_converter_and_the_gif_path_written_in_strings(self):
+        src = (
+            "a = 'https://gifconvert.vxtwitter.com/convert.avif'\n"
+            "b = re.compile(r'https://video\\.twimg\\.com/tweet_video/')\n"
+            "c = f'https://video.twimg.com/tweet_video/{name}.mp4'\n"
+            "d = vision_image.tweet_gif_video(url)\n"
+            "e = ('GIFCONVERT.vxtwitter.com',)\n"
+            "f = re.compile(r'gifconvert[.]vxtwitter[.]com')\n"
+            "g = re.compile(r'video[.]twimg[.]com/TWEET_VIDEO/')\n"
+        )
+        self.assertEqual([1, 2, 3, 5, 6, 7], self._scan(src))
+
+    def test_other_x_video_paths_docstrings_and_comments_pass(self):
+        src = ('"""推特 GIF 是 video.twimg.com 的 tweet_video，gifconvert 把它轉成 avif。"""\n'
+               "# https://video.twimg.com/tweet_video/a.mp4\n"
+               "a = 'https://video.twimg.com/ext_tw_video/1/pu/vid/a.mp4'\n"
+               "b = 'video.twimg.com'\n")
+        self.assertEqual([], self._scan(src))
 
 
 class PictureEmbedCheckFinderTests(unittest.TestCase):

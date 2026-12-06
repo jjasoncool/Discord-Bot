@@ -2,7 +2,7 @@
 
 守的底線：
   1. 逾時就砍掉行程、回 timed_out=True，不丟例外；做完回 returncode 與 stdout／stderr，ok 只在 rc=0 時為真。
-  2. probe_duration 照舊：讀到數字回秒數、逾時或讀不到回 0。
+  2. probe_duration 照舊：讀到數字回秒數、逾時或讀不到回 0；指定了格式就照它讀（`-f` 在輸入檔前面），沒指定不加。
   3. Telegram 影片壓縮、影片抽幀、點歌音量量測都走 run_media_tool（守衛擋自己 create_subprocess_exec）。
 
 不真的開行程：把建行程與等待換成假的。
@@ -87,6 +87,15 @@ class ProbeDurationTests(unittest.TestCase):
     def test_timeout_or_garbage_means_zero(self):
         self.assertEqual(0.0, self._probe(media_probe.ToolResult(None, b"", b"", timed_out=True)))
         self.assertEqual(0.0, self._probe(media_probe.ToolResult(0, b"not a number", b"")))
+
+    def test_the_given_format_comes_before_the_file(self):
+        tool = mock.AsyncMock(return_value=media_probe.ToolResult(0, b"1.0\n", b""))
+        with mock.patch.object(media_probe, "run_media_tool", tool):
+            asyncio.run(media_probe.probe_duration("a.mp4", input_format="mp4"))
+            asyncio.run(media_probe.probe_duration("b.mp4"))
+        forced, plain = (call.args[0] for call in tool.await_args_list)
+        self.assertEqual(["-f", "mp4", "a.mp4"], forced[-3:])
+        self.assertNotIn("-f", plain)
 
 
 class CallersTests(unittest.TestCase):

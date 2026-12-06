@@ -7,7 +7,7 @@
 「在問某張圖」要有指著某張圖的寫法（地圖、圖鑑、這張卡不算，提及與表情記號裡的字不算）；
 bot 的自動轉貼認得出是替誰轉的、轉的是哪一則（Discord 一起附上原訊息時；原訊息已刪時只附上 id，兩個都認不出）。
 `(圖)` 標記數貼的圖：附件與貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）一起數；網址照原樣留、標記接在後面、
-GIF 的標題照樣當預覽接在最後；格式模型看不懂的網址圖不標。
+GIF 的標題照樣當預覽接在最後；格式模型看不懂的網址圖不標，推特 GIF 的轉檔網址（avif，抓得到裡面那支 mp4）照標。
 
 執行：
     cd src && python -m pytest test/test_chat_line.py -v
@@ -191,13 +191,14 @@ class FormatChatLineTests(unittest.TestCase):
         self.assertEqual(line, "[23:30] 老哥#1234: 第一行\n第二行   有空白")
 
 
-def _pasted(content, *, kind="image", content_type="image/gif", title=None, attachments=()):
-    """貼成網址的圖：Discord 把貼上的網址直接顯示成那張圖的嵌入（縮圖是 Discord 簽過名的那份）。"""
+def _pasted(content, *, kind="image", content_type="image/gif", title=None, attachments=(),
+            thumb="https://media.discordapp.net/x/thumb?ex=1"):
+    """貼成網址的圖：Discord 把貼上的網址直接顯示成那張圖的嵌入（Discord 自己的附件網址縮圖是簽過名的那份，
+    別的網站的縮圖網址就是貼的網址）。"""
     msg = _msg(content)
     msg.attachments = [SimpleNamespace(filename=name) for name in attachments]
     msg.embeds = [SimpleNamespace(type=kind, url=content, title=title, description=None, image=None,
-                                  thumbnail=SimpleNamespace(url="https://media.discordapp.net/x/thumb?ex=1",
-                                                            proxy_url=None, content_type=content_type,
+                                  thumbnail=SimpleNamespace(url=thumb, proxy_url=None, content_type=content_type,
                                                             flags=SimpleNamespace(animated=True)))]
     return msg
 
@@ -212,10 +213,16 @@ class PostedPictureMarkerTests(unittest.TestCase):
         self.assertEqual(f"[23:30] 老哥#1234: {klipy} (圖) [預覽：貓咪跳舞]",
                          format_chat_line(_pasted(klipy, kind="gifv", content_type=None, title="貓咪跳舞"), TZ8,
                                           time_only=True), "網址、標記、GIF 的標題照這個順序")
-        avif = "https://gifconvert.vxtwitter.com/x.avif?url=1"
-        self.assertEqual(f"[23:30] 老哥#1234: {avif}",
-                         format_chat_line(_pasted(avif, content_type="image/avif"), TZ8, time_only=True),
-                         "模型看不懂的格式不標")
+        for avif in ("https://a.example/cat.avif", "https://gifconvert.vxtwitter.com/x.avif?url=1"):
+            self.assertEqual(f"[23:30] 老哥#1234: {avif}",
+                             format_chat_line(_pasted(avif, content_type="image/avif", thumb=avif), TZ8, time_only=True),
+                             "模型看不懂的格式不標")
+        tweet_gif = ("https://gifconvert.vxtwitter.com/convert.avif"
+                     "?url=https://video.twimg.com/tweet_video/HYDt6_EXUAEBwby.mp4")
+        self.assertEqual(f"[23:30] 老哥#1234: {tweet_gif} (圖)",
+                         format_chat_line(_pasted(tweet_gif, content_type="image/avif", thumb=tweet_gif), TZ8,
+                                          time_only=True),
+                         "推特 GIF 的轉檔網址抓那支 mp4，照貼的圖標")
 
 
 class FetchRecentLinesTests(unittest.IsolatedAsyncioTestCase):

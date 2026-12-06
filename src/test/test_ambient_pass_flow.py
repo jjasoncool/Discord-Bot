@@ -26,6 +26,8 @@
 貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算那則貼的圖：各組照貼的圖收（被 @ 的人在聊天紀錄裡貼過就不往前讀、
 往前讀到的也收、最新那則、被回覆那則的算「貼的」不算預覽、只抓一次），等完才長出來的照樣收（排在被回覆那則前面）、抓不到照樣標；
 沒收到的照「這次沒附」講；同一個網址連貼幾則只抓一次、另外幾則不佔額度、不說成沒附；GIF 面板的圖照動圖算（一輪只收一張動圖）；抓不到兩張就不再抓；自發插話的內容閘照舊只認附件（只貼圖片網址的不叫醒她）。
+推特 GIF 的轉檔網址（Discord 顯示成會動的 avif、模型看不懂）也算那則貼的動圖：只抓網址裡那支 mp4、拆成幾幀送給模型，清單寫成貼的動圖。
+真的抓網址的那一層（`vision_image.fetch`）預設換成記下來、回抓不到的假函式：哪個測試忘了換也不會連外網；要抓得到的測試自己換 `self.network`。
 被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由；
 被回覆那則不在聊天紀錄裡、它貼的圖被名額擋下時，在它後面講沒看到（在聊天紀錄裡的照清單講、沒抓到的照「沒抓到」講，都不重複）；
 聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）抓不到時，在最新那則後面講是誰幾點貼的、怎麼找到的、那則寫什麼。
@@ -35,7 +37,9 @@
 自發插話不帶；近況交給改過訊息的附註。
 """
 import asyncio
+import base64
 import copy
+import io
 import os
 import sys
 import time
@@ -59,6 +63,7 @@ from llm.ambient.ambient_hooks import HookDecision  # noqa: E402
 from llm.preprocess import chat_line, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from services import llm_service  # noqa: E402
+from utils.safe_fetch import Fetched  # noqa: E402
 from sys_settings import switches  # noqa: E402
 from sys_settings.switches import Switches  # noqa: E402
 
@@ -71,6 +76,8 @@ MENTIONED = 622222222222222222      # 觸發那則打了 @ 的人
 GUILD_ID = 1
 CHANNEL_ID = 4242
 NOW = datetime(2026, 10, 7, 12, 0, tzinfo=timezone.utc)
+#: 真的 `fetch_for_vision`：推特 GIF 的轉檔網址走真的抓法（網路與拆幀在那個測試裡換成假的）
+_REAL_FETCH_FOR_VISION = vision_image.fetch_for_vision
 
 
 def _http_error(text="Unknown message"):
@@ -174,6 +181,8 @@ class PassFlowTests(unittest.TestCase):
         self.history_error = None  # 往前讀時丟的錯
         self.rest_window = None    # 給了就照真的讀聊天紀錄：讀回來的是讀的那一刻的複本，跟 REST 一樣之後長出的預覽不在上面
         self.sleeps = []           # 等預覽時睡了幾次
+        self.network = self._no_network     # 真的抓網址的那一層（`vision_image.fetch`）；要抓得到的測試自己換
+        self.network_asked = []    # 預設的那一層被問過哪些網址
         self.grow = {}             # 等預覽時第幾次睡完，哪幾則長出什麼預覽：[(訊息, 預覽們)]
         self.now = NOW             # 現在的時刻：觸發那則多半是 NOW 貼的，等於剛貼
         self.grudges = {}
@@ -188,6 +197,10 @@ class PassFlowTests(unittest.TestCase):
         self.deleted_calls = []
         self.aliases = {}          # user_id 字串 → 自介、印象登記的暱稱
         self.alias_lookups = []    # 查過哪些人的暱稱（伺服器, 哪些人）
+
+    async def _no_network(self, session, url, **_kwargs):
+        self.network_asked.append(url)
+        return Fetched(None, "測試不連外網", "gone", 404)
 
     def _lookup_aliases(self, guild_id, user_ids):
         self.alias_lookups.append((guild_id, sorted(user_ids)))
@@ -210,6 +223,8 @@ class PassFlowTests(unittest.TestCase):
             return self.media.get(msg.id, ([], []))
 
         async def _fetch_picture(session, image, *, max_frames=4, **_kwargs):
+            if image.video is not None:
+                return await _REAL_FETCH_FOR_VISION(session, image, max_frames=max_frames)
             self.fetched.append(image.url)
             if not image.url.startswith("att://"):
                 return VisionFetch(list(self.preview_frames.get(image.url) or [])[:max_frames])
@@ -298,6 +313,7 @@ class PassFlowTests(unittest.TestCase):
         # 抓圖換在收圖那一層（`gather_pictures` 叫的時候才去找 `vision_image.fetch_for_vision`）
         with mock.patch.multiple(ambient_reply, **stubs), \
                 mock.patch.object(vision_image, "fetch_for_vision", _fetch_picture), \
+                mock.patch.object(vision_image, "fetch", self.network), \
                 mock.patch.object(chat_line, "_async_sleep", _sleep), \
                 mock.patch.object(deleted_and_edited, "edit_notes", _no_edits), \
                 mock.patch.object(ambient_style_lines, "enabled", lambda: self.style_lines_on), \
@@ -1439,6 +1455,48 @@ class PassFlowTests(unittest.TestCase):
         self.assertTrue(line.startswith("・第 1～4 張：聊天紀錄 #1，某人#"), line)
         self.assertIn("貼的動圖", line)
         self.assertNotIn("連結預覽", kw["image_note"])
+
+    def test_a_tweet_gif_conversion_link_is_seen_as_the_moving_picture_he_posted(self):
+        """實例：群友貼了 vxtwitter 把推特 GIF 轉成 avif 的網址（Discord 顯示成一張會動的圖，模型看不懂 avif、Discord 代理
+        也不給抓），有人回覆它問她。收成那則貼的動圖：只抓網址裡那支 mp4、拆成幾幀送給模型，清單寫成貼的動圖。"""
+        from PIL import Image
+
+        mp4 = "https://video.twimg.com/tweet_video/HYDt6_EXUAEBwby.mp4"
+        convert = f"https://gifconvert.vxtwitter.com/convert.avif?url={mp4}"
+        embed = SimpleNamespace(type="image", url=convert, title=None, description=None, image=None,
+                                thumbnail=SimpleNamespace(url=convert, proxy_url="https://images-ext-1.discordapp.net/x",
+                                                          width=476, height=480, content_type="image/avif",
+                                                          flags=SimpleNamespace(animated=True)))
+        gif = _message(convert, author_id=EARLIER_AUTHOR, mid=6000, created_at=NOW - timedelta(minutes=1),
+                       embeds=[embed])
+        self.window = [gif]
+        self.replied = gif
+        colours = [(200, 30, 30), (30, 200, 30), (30, 30, 200)]
+
+        def png(colour):
+            buf = io.BytesIO()
+            Image.new("RGB", (476, 480), colour).save(buf, format="PNG")
+            return buf.getvalue()
+
+        async def network(session, url, **kwargs):
+            self.fetched.append(url)
+            return Fetched(b"MP4", status=200) if url == mp4 else Fetched(None, "HTTP 403", "gone", 403)
+
+        async def key_frames(path, max_frames, **kwargs):
+            return [png(colour) for colour in colours][:max_frames]
+
+        self.network = network
+        with mock.patch.object(vision_image, "video_key_frames", key_frames):
+            self._run(_message(f"<@{BOT_ID}> 這隻貓在幹嘛", reference=SimpleNamespace(message_id=6000, resolved=None)),
+                      directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual([mp4], self.fetched, "只抓那支 mp4，不抓代理與轉檔網址")
+        sent = [Image.open(io.BytesIO(base64.b64decode(frame))).convert("RGB").getpixel((5, 5)) for frame in kw["images"]]
+        self.assertEqual(colours, sent)
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1～3 張：聊天紀錄 #1，某人#"), line)
+        self.assertTrue(line.endswith("貼的動圖，同一張圖照時間順序的 3 幀（發問的這則 回覆的就是這張）"), line)
+        self.assertNotIn("沒抓到", kw["prompt"])
 
     def test_only_pasted_gifs_still_do_not_wake_her_up(self):
         """自發插話的內容閘只認附件的圖：只貼 GIF 網址的一段跟純貼圖一樣，不讓她自己插話。"""
