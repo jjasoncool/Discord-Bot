@@ -430,6 +430,18 @@ def _find_hand_rolled_picture_tables_in_tree(tree: ast.AST, rel: str) -> list[in
     return sorted(set(hits))
 
 
+def _find_spoiler_mark_checks(path: Path) -> list[int]:
+    """自己看一則訊息有沒有暴雷記號：`"||" in …`、`"||" not in …`。預覽與等預覽各認各的，一邊給模型看的東西另一邊
+    會遮起來；切訊息、拿掉記號這些處理 `||` 的寫法不算。"""
+    return _find_spoiler_mark_checks_in_tree(_parse(path))
+
+
+def _find_spoiler_mark_checks_in_tree(tree: ast.AST) -> list[int]:
+    return sorted(node.lineno for node in ast.walk(tree)
+                  if isinstance(node, ast.Compare) and isinstance(node.left, ast.Constant) and node.left.value == "||"
+                  and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops))
+
+
 #: 函式裡用到這些名字，就是在連爬蟲容器的 API（主機是程式自己組的）
 _SCRAPER_API_NAMES = {"scraper_api_url", "SCRAPER_API_URL"}
 
@@ -1927,6 +1939,12 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
+        name="一則訊息有沒有暴雷記號只有一份：連結預覽、等預覽各認各的，就會一邊給模型看、另一邊遮起來",
+        finder=_find_spoiler_mark_checks,
+        canonical="llm.preprocess.vision_image.has_spoiler_marks(msg)",
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
         name="跑子行程（ffmpeg 這類）：每一處都要有逾時、逾時要收掉行程（轉發一次只處理一則，卡住整條就停）",
         pattern=r"create_subprocess_exec\(|create_subprocess_shell\(|subprocess\.(?:run|Popen|check_output)\(",
         canonical="utils.media_probe.run_media_tool(cmd, timeout=…)",
@@ -2909,6 +2927,34 @@ class HandRolledPictureTableTests(unittest.TestCase):
     def test_only_the_attached_picture_option_is_let_through(self):
         self.assertEqual([2, 3, 8, 9, 10], self._scan("commands/llm_commands.py"),
                          "同一個檔的其他函式自己組 ATTACHED 出處照抓")
+
+
+class SpoilerMarkFinderTests(unittest.TestCase):
+    """「暴雷記號只有一份」的偵測器：抓 `"||" in`／`"||" not in`，不抓數記號、接字串、拿掉記號、編碼這些處理 `||` 的寫法。"""
+
+    def _scan(self, src):
+        return _find_spoiler_mark_checks_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_checking_a_message_for_spoiler_marks(self):
+        src = """
+            def a(msg):
+                return "||" in msg.content
+            def b(text):
+                if '||' not in text:
+                    return text
+        """
+        self.assertEqual(self._scan(src), [3, 5])
+
+    def test_ignores_other_handling_of_the_marks(self):
+        src = """
+            def a(text, chunk):
+                odd = text.count("||") % 2
+                chunk = "||" + chunk
+                plain = text.replace("||", " ")
+                marker = "||".encode("utf-16-le")
+                return "|" in text
+        """
+        self.assertEqual(self._scan(src), [])
 
 
 class RawUrlDedupFinderTests(unittest.TestCase):

@@ -132,6 +132,7 @@ from llm.preprocess.vision_image import (
     RemoteImage,
     attached_source,
     gather_pictures,
+    has_spoiler_marks,
     missed_note,
     moving_note,
     own_run,
@@ -979,7 +980,7 @@ async def _seen_by_bot(bot, said: discord.Message) -> Optional[discord.Message]:
 def _waits_for_previews(bot, msg: discord.Message) -> bool:
     """這則有（X 以外的）連結、Discord 卻還沒長出預覽，轉貼也還沒出來。暴雷的不等：本來就不給預覽。"""
     content = msg.content or ""
-    if "||" in content or getattr(msg, "embeds", None):
+    if has_spoiler_marks(msg) or getattr(msg, "embeds", None):
         return False
     urls = _URL_RE.findall(content)
     if not urls or all(TWEET_LINK_RE.match(u) for u in urls):

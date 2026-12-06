@@ -5,7 +5,8 @@
     插話（`llm.ambient.ambient_reply`）、乾爹串（`llm.sponsor.thread_chat`：名字、圖的標記與清單）、
     日記（`llm.ambient.ambient_diary`）、看圖補字典（`llm.preprocess.emoji_autofill`）。
   - 下層（呼叫誰）：`person_anchor`（名字錨點）、`emoji_text_utils`（表情語意化、預覽標記）、`sticker_cache`、
-    `vision_image.vision_attachments`（哪些附件是圖）、`utils.link_fix`（認出 bot 的自動轉貼與 X 的預覽）。
+    `vision_image.vision_attachments`（哪些附件是圖）、`vision_image.embed_media`／`is_tweet_embed`／`has_spoiler_marks`
+    （嵌入上的那張圖、X 的預覽、暴雷：跟收圖同一份）、`utils.link_fix`（認出 bot 的自動轉貼）。
 
 介面：
 - `format_chat_line(msg, tz, …)`：一行聊天紀錄（參數見函式說明）；`fetch_recent_lines(channel, …)`：抓近期訊息組成行。
@@ -29,7 +30,7 @@
   模型靠標記分得出哪些不是他說的。標記的意思寫在共用的 `system_safety_prompt`。
 - 預覽放在 Discord 實際顯示它的那一則：被 bot 轉過的原訊息預覽已被壓掉，預覽在轉貼那行。
 - 群友的訊息全部預覽都收；bot 自己的訊息只收自動轉貼的（其他是 bot 自己組的 embed，不是連結預覽）。
-- 有暴雷 `||…||` 的訊息不給預覽與縮圖：群友遮起來的東西不先講給模型聽。
+- 有暴雷 `||…||` 的訊息不給預覽與縮圖（`vision_image.has_spoiler_marks`）：群友遮起來的東西不先講給模型聽。
 - 句子裡提到（@）的人寫成 `@顯示名#XXXX`，跟行首的發話者分得開；回覆視窗外的那則寫 `↩(較早：誰)`（回的是圖加「的圖」），
   模型才分得出句子裡的「你」在指誰。
 - 預覽裡的 markdown 連結只留文字、方括號換成全形：fixupx 的描述夾著一串按讚轉推的連結，`[`、`]` 也會讓
@@ -45,8 +46,9 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from llm.preprocess import person_anchor
 from llm.preprocess.emoji_text_utils import preview_marker, preview_text, replace_custom_emoji_with_description
 from llm.preprocess.sticker_cache import get_sticker_text
-from llm.preprocess.vision_image import RemoteImage, remote_image, vision_attachments
-from utils.link_fix import TWEET_LINK_RE, is_repost_text
+from llm.preprocess.vision_image import (RemoteImage, embed_media, has_spoiler_marks, is_tweet_embed, remote_image,
+                                         vision_attachments)
+from utils.link_fix import is_repost_text
 
 if TYPE_CHECKING:  # 僅型別註解用；runtime 不依賴 discord（保持 leaf 輕量）
     import discord
@@ -242,7 +244,7 @@ def _preview_source_ok(msg) -> bool:
     author = getattr(msg, "author", None)
     if getattr(author, "bot", False) and not is_link_repost(msg):
         return False
-    return "||" not in (getattr(msg, "content", "") or "")
+    return not has_spoiler_marks(msg)
 
 
 def _plain(text: Optional[str]) -> Optional[str]:
@@ -251,10 +253,6 @@ def _plain(text: Optional[str]) -> Optional[str]:
     text = _MD_LINK_RE.sub(r"\1", text).replace("**", "")
     text = " ".join(text.split())
     return text.replace("[", "［").replace("]", "］")
-
-
-def _is_tweet_embed(embed) -> bool:
-    return bool(TWEET_LINK_RE.match(getattr(embed, "url", None) or ""))
 
 
 def link_previews(msg, *, skip_tweets: bool = False) -> list[str]:
@@ -266,7 +264,7 @@ def link_previews(msg, *, skip_tweets: bool = False) -> list[str]:
         return []
     out: list[str] = []
     for embed in getattr(msg, "embeds", None) or []:
-        if skip_tweets and _is_tweet_embed(embed):
+        if skip_tweets and is_tweet_embed(embed):
             continue
         text = preview_text(_plain(getattr(embed, "title", None)), _plain(getattr(embed, "description", None)))
         if text:
@@ -283,13 +281,11 @@ def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteI
         return []
     images: list[RemoteImage] = []
     for embed in getattr(msg, "embeds", None) or []:
-        if skip_tweets and _is_tweet_embed(embed):
+        if skip_tweets and is_tweet_embed(embed):
             continue
-        for part in (getattr(embed, "thumbnail", None), getattr(embed, "image", None)):
-            image = remote_image(part)
-            if image is not None:
-                images.append(image)
-                break
+        image = remote_image(embed_media(embed))
+        if image is not None:
+            images.append(image)
         if len(images) >= limit:
             break
     return images

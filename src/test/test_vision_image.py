@@ -10,6 +10,8 @@
 主機寫成內部 IP 的不連；只看開頭的可以只讀前一段；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）；
 要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，只挑桌機的識別字串、產生器只建一次，沒裝 fake_useragent 也給得出識別字串。
 下載來的檔案縮圖時只用限定的格式開。
+讀 Discord 的嵌入（連結預覽共用）：嵌入上的圖縮圖有網址就拿縮圖、沒有才拿大圖；X 貼文照嵌入的網址認；整則文字有 `||`
+就算有暴雷記號。
 一輪收哪些圖（插話、/askai、乾爹串共用）：張數、動圖、總幀數三個上限，動圖還有名額時每張照動圖抓、名額用完標了會動的
 不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手；已經在手上的
 一張算一張；要的話標成暴雷的附件不給；沒有要抓的不開連線、
@@ -326,6 +328,35 @@ class RemoteImageTests(unittest.TestCase):
     def test_nothing_to_fetch_is_none(self):
         self.assertIsNone(remote_image(SimpleNamespace(proxy_url=None, url=None)))
         self.assertIsNone(remote_image(None))
+
+
+class EmbedReadingTests(unittest.TestCase):
+    """讀 Discord 嵌入的三個判斷：連結預覽照這幾個認，認法只有一份。"""
+
+    def test_the_thumbnail_comes_first_and_the_large_image_only_without_it(self):
+        thumb = SimpleNamespace(url="https://a/t.jpg", proxy_url=None)
+        proxied = SimpleNamespace(url=None, proxy_url="https://media/t.jpg")
+        large = SimpleNamespace(url="https://a/big.jpg", proxy_url="https://media/big.jpg")
+        empty = SimpleNamespace(url=None, proxy_url=None)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=thumb, image=large)), thumb)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=proxied, image=large)), proxied)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=empty, image=large)), large)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=None, image=large)), large)
+        self.assertIsNone(vision_image.embed_media(SimpleNamespace(thumbnail=empty, image=empty)))
+        self.assertIsNone(vision_image.embed_media(SimpleNamespace()))
+
+    def test_x_posts_are_known_by_the_embed_url(self):
+        for url in ("https://x.com/a/status/2", "https://fixupx.com/a/status/2", "https://twitter.com/a/status/2"):
+            self.assertTrue(vision_image.is_tweet_embed(SimpleNamespace(url=url)), url)
+        for url in ("https://youtu.be/x", "https://x.com/a", None):
+            self.assertFalse(vision_image.is_tweet_embed(SimpleNamespace(url=url)), url)
+        self.assertFalse(vision_image.is_tweet_embed(SimpleNamespace()))
+
+    def test_spoiler_marks_anywhere_in_the_text(self):
+        self.assertTrue(vision_image.has_spoiler_marks(SimpleNamespace(content="看 ||https://youtu.be/x||")))
+        self.assertFalse(vision_image.has_spoiler_marks(SimpleNamespace(content="a | b https://youtu.be/x")))
+        self.assertFalse(vision_image.has_spoiler_marks(SimpleNamespace(content=None)))
+        self.assertFalse(vision_image.has_spoiler_marks(SimpleNamespace()))
 
 
 class DownloadImageTest(unittest.TestCase):

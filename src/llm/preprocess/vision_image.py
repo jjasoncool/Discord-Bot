@@ -1,14 +1,17 @@
 """給 vision 模型的圖：抓網路上的圖、動圖拆關鍵幀、縮圖，以及格式降級備援。
 
 架構定位：LLM 技術層（`llm.preprocess`）。依賴 Pillow、aiohttp、`utils.media_probe`（ffmpeg）；不 import discord，
-Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬性。抓網址走 `utils.safe_fetch`。上層：插話（附件、連結預覽）、
+Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬性。抓網址走 `utils.safe_fetch`；X 貼文的網址照
+`utils.link_fix.TWEET_LINK_RE` 認。上層：插話（附件、連結預覽）、
 /askai 與乾爹串（附圖、前文的圖；收圖的額度三邊共用）、看圖補字典、別的伺服器的表情、X 貼文、Telegram 過濾、
 讀文章裡的圖（`llm.retrievers.images`：下載、縮圖），切圖（`image_slices`：鋪白底、下載檔案的格式）、
-聊天行的 `(圖)` 標記（`chat_line`）。`chat_line`（連結預覽上的圖、自動轉貼的原貼者）在用到的函式裡才 import：
+聊天行的 `(圖)` 標記與連結預覽（`chat_line`）。`chat_line`（連結預覽上的圖、自動轉貼的原貼者）在用到的函式裡才 import：
 `chat_line` 在模組層 import 這個模組，反過來在模組層 import 會看誰先載入而壞掉。
 
 介面：
 - `remote_image(media)`：Discord 的附件或預覽上的圖 → `RemoteImage`（代理網址、原檔網址、寬高、會不會動）。
+- 讀 Discord 的嵌入（連結預覽照這幾個判斷）：`embed_media(embed)` 嵌入上的那張圖（交給 `remote_image`）、
+  `is_tweet_embed(embed)` X 貼文的嵌入、`has_spoiler_marks(msg)` 整則文字有暴雷記號。
 - `fetch_for_vision(session, image, max_frames=)`：先抓代理的縮小版、不行才抓原檔 → `VisionFetch`（給模型的圖、是不是太大）。
 - `proxy_variant(image)`：向 Discord 媒體代理要的縮小版網址。
 - `vision_frames(data, max_frames)`：下載到的圖 → 動圖的關鍵幀（PNG）或一張靜態圖（JPEG）。
@@ -77,6 +80,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urlencode, urlsplit
 
+from utils.link_fix import TWEET_LINK_RE
 from utils.media_probe import probe_duration, run_media_tool
 from utils.safe_fetch import fetch, public_only_session
 
@@ -369,6 +373,24 @@ def remote_image(media) -> RemoteImage | None:
     width = getattr(media, "width", None) or None
     height = getattr(media, "height", None) or None
     return RemoteImage(proxy_url, url, int(width) if width else None, int(height) if height else None, animated)
+
+
+def embed_media(embed):
+    """嵌入上的那張圖（縮圖有網址就拿縮圖，沒有才拿大圖）；都沒有回 None。交給 `remote_image`。"""
+    for part in (getattr(embed, "thumbnail", None), getattr(embed, "image", None)):
+        if remote_image(part) is not None:
+            return part
+    return None
+
+
+def is_tweet_embed(embed) -> bool:
+    """X 貼文的嵌入（照嵌入的網址認）。"""
+    return bool(TWEET_LINK_RE.match(getattr(embed, "url", None) or ""))
+
+
+def has_spoiler_marks(msg) -> bool:
+    """整則文字有暴雷記號 `||`：嵌入本身沒有暴雷欄位，只能從文字看；預覽與等預覽都照它不給、不等。"""
+    return "||" in (getattr(msg, "content", "") or "")
 
 
 def proxy_variant(image: RemoteImage) -> str | None:
