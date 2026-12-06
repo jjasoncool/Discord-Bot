@@ -54,7 +54,8 @@
   而且前面沒收到任何圖（他這則、他回覆的那則、回覆鏈上的；沒抓到也算沒有），他剛貼的、他 @ 的人在聊天紀錄裡貼的
   也都沒有圖（這兩種看有沒有貼，沒抓到也算有）；往前讀到的他 @ 的人的圖不擋，抓到的話名額內兩張都附。一張都沒附、
   聊天紀錄裡卻有圖時，在最新那則後面講明那些圖沒看到；聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）的圖
-  沒抓到也在那裡講。
+  沒抓到也在那裡講。被回覆那則不在聊天紀錄裡、貼的圖這次沒附時，在它後面講明沒看到：那則的字在提示詞裡，不講的話
+  模型以為看過那張圖。
   一輪最多 `image_max_pictures` 張，動圖算一張、最多 `image_max_animated` 張；抓不到 `image_max_misses` 張就不再抓，
   之後沒去抓的也照沒抓到講。
 
@@ -803,6 +804,16 @@ def _new_budget() -> PictureBudget:
 
 def _missed_of(source: Optional[PictureSource]) -> str:
     return missed_note(source.missed) if source is not None else ""
+
+
+def _replied_unseen(replied: PictureSource, pics: list[Picture], thread_map: dict) -> str:
+    """被回覆那則不在聊天紀錄裡、貼的圖這次一張都沒附（名額滿了、動圖名額用完）時，接在它後面的說明。
+
+    那則的字在 <reply_to> 裡，不講的話模型以為看過那張圖。在聊天紀錄裡的由圖片清單講「這次沒附」，沒抓到的已經標了
+    「沒抓到」，這裡都不重複。"""
+    if replied.missed or replied.message.id in {m.id for m in thread_map.values()}:
+        return ""
+    return "（這則貼的圖這次沒附，你沒看到）" if unseen_pictures([("", replied.message)], pics) else ""
 
 
 def _picture_list(pics: list[Picture], trigger: discord.Message, thread_map: dict, directed: bool) -> Optional[str]:
@@ -1928,6 +1939,8 @@ async def _gather_inputs(
     latest_link_note += missed_note(latest_preview.missed)
     if replied_to_text is not None:
         replied_to_text += _missed_of(replied_preview) + _missed_of(replied_att)
+        if replied_att is not None:
+            replied_to_text += _replied_unseen(replied_att, pics, thread_map)
         if reply_notes:
             replied_to_text = replied_to_text + "\n" + "\n".join(reply_notes)
     latest_notes = [*latest_notes, *_missed_earlier(got, message, thread_map, directed)]
