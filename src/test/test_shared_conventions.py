@@ -373,23 +373,91 @@ def _inside_functions(tree: ast.AST, rel: str, allowed: set[tuple[str, str]]):
     return inside
 
 
-#: 可以只看檔名判斷「這個附件是不是模型看得懂的圖」的地方：/askai 附圖選項的那一個附件（格式不對要在進隊伍前回發問者一句）
-_VISION_IMAGE_CHECK_ALLOWED = {("commands/llm_commands.py", "_image_refusal")}
+#: 可以只看附件的地方（名字 → (檔, 函式)）：/askai 附圖選項的那一個附件只看檔名（格式不對要在進隊伍前回發問者一句）；
+#: 插話的內容閘只看附件（貼成網址的圖多半是 GIF 面板與收藏的反應 GIF，跟純貼圖一樣不讓她自己插話）
+_ATTACHMENT_ONLY_ALLOWED = {
+    "is_vision_image": {("commands/llm_commands.py", "_image_refusal")},
+    "vision_attachments": {("llm/ambient/ambient_reply.py", "_passes_content_gate")},
+}
 
 
-def _find_vision_image_checks(path: Path) -> list[int]:
-    """自己拿 `is_vision_image` 數一則訊息貼了哪幾張圖。`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，一律走
-    `vision_attachments`；只放行附圖選項的那一個函式。"""
-    return _find_vision_image_checks_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
+def _find_attachment_only_picture_counts(path: Path) -> list[int]:
+    """自己只看附件數一則訊息貼了哪幾張圖（`is_vision_image`、`vision_attachments`）。`(圖)` 標記、收圖、「哪幾則有圖
+    卻沒附」要數得一樣，貼成網址的圖也要算，一律走 `posted_pictures`；每個名字只放行它那一個函式。"""
+    return _find_attachment_only_picture_counts_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
 
 
-def _find_vision_image_checks_in_tree(tree: ast.AST, rel: str) -> list[int]:
-    allowed = _inside_functions(tree, rel, _VISION_IMAGE_CHECK_ALLOWED)
-    hits = []
+def _find_attachment_only_picture_counts_in_tree(tree: ast.AST, rel: str) -> list[int]:
+    found = [(node, name) for node in ast.walk(tree)
+             if (name := node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None)
+             in _ATTACHMENT_ONLY_ALLOWED]
+    if not found:
+        return []  # 大部分的檔停在這裡：放行判斷要走一遍整棵樹，啟動 gate 每次都跑
+    allowed = {name: _inside_functions(tree, rel, places) for name, places in _ATTACHMENT_ONLY_ALLOWED.items()}
+    return sorted({node.lineno for node, name in found if not allowed[name](node)})
+
+
+#: Discord 把貼上的網址直接顯示成那張圖的嵌入種類
+_PICTURE_EMBED_KINDS = ("image", "gifv")
+
+
+def _reads_type(node: ast.AST) -> bool:
+    """`….type` 或 `getattr(…, "type", …)`。"""
+    return ((isinstance(node, ast.Attribute) and node.attr == "type")
+            or (_call_name(node) == "getattr" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "type"))
+
+
+def _names_picture_embed_kind(node: ast.AST, kind_names: frozenset = frozenset()) -> bool:
+    """常數 `"image"`／`"gifv"`、含它們的 tuple、list、set，或同一個檔裡指定成這種 tuple、list、set 的名字。"""
+    if isinstance(node, ast.Name):
+        return node.id in kind_names
+    items = node.elts if isinstance(node, (ast.Tuple, ast.List, ast.Set)) else [node]
+    return any(isinstance(item, ast.Constant) and item.value in _PICTURE_EMBED_KINDS for item in items)
+
+
+def _picture_kind_names(node: ast.Assign | ast.AnnAssign) -> set[str]:
+    """`KINDS = ("image", …)` 這類指定（`frozenset(…)` 包起來的也算）指定到的名字：拿名字比也算自己認嵌入種類。"""
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    value = node.value
+    if isinstance(value, ast.Call) and _call_name(value) in ("frozenset", "set", "tuple", "list") and value.args:
+        value = value.args[0]
+    if not isinstance(value, (ast.Tuple, ast.List, ast.Set)) or not _names_picture_embed_kind(value):
+        return set()
+    return {target.id for target in targets if isinstance(target, ast.Name)}
+
+
+def _case_names_picture_kind(pattern: ast.AST) -> bool:
+    """`case "image":`、`case "video" | "image":`。"""
+    if isinstance(pattern, ast.MatchOr):
+        return any(_case_names_picture_kind(each) for each in pattern.patterns)
+    return isinstance(pattern, ast.MatchValue) and _names_picture_embed_kind(pattern.value)
+
+
+def _find_picture_embed_checks(path: Path) -> list[int]:
+    """自己認一個嵌入算不算貼成網址的圖：常數 `"gifv"`，或 `.type`（`getattr(…, "type", …)` 也算）跟 `"image"`／`"gifv"`
+    比（含放進 tuple、list、set 比，或比的是同一個檔裡指定成這種 tuple、list、set 的名字），或 `match ….type:` 底下
+    `case "image":`。預覽那邊讓出來、收圖那邊卻認不得，就會收兩次或漏收。請求內容的 `block.get("type") == "image"`、
+    `kind == "image"` 這類別的種類不算。"""
+    return _find_picture_embed_checks_in_tree(_parse(path))
+
+
+def _find_picture_embed_checks_in_tree(tree: ast.AST) -> list[int]:
+    hits, compares, kind_names = set(), [], set()
     for node in ast.walk(tree):
-        name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
-        if name == "is_vision_image" and not allowed(node):
-            hits.append(node.lineno)
+        if isinstance(node, ast.Constant) and node.value == "gifv":
+            hits.add(node.lineno)
+        elif isinstance(node, ast.Compare):
+            compares.append(node)      # 比的名字可能指定在後面（走訪不照原始碼的順序）：先收齊名字再比
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            kind_names |= _picture_kind_names(node)
+        elif isinstance(node, ast.Match) and _reads_type(node.subject):
+            hits.update(case.pattern.lineno for case in node.cases if _case_names_picture_kind(case.pattern))
+    kind_names = frozenset(kind_names)
+    for node in compares:
+        sides = [node.left, *node.comparators]
+        if any(_reads_type(side) for side in sides) and any(_names_picture_embed_kind(side, kind_names) for side in sides):
+            hits.add(node.lineno)
     return sorted(hits)
 
 
@@ -1981,10 +2049,17 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
-        name="一則訊息貼了哪幾張可看的圖只有一份：`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，各自掃附件就會對不起來",
-        finder=_find_vision_image_checks,
-        canonical="llm.preprocess.vision_image.vision_attachments(msg)",
-        # /askai 附圖選項的那一個附件在 finder 裡放行（只放行那個函式）
+        name="一則訊息貼了哪幾張可看的圖只有一份：`(圖)` 標記、收圖、「哪幾則有圖卻沒附」要數得一樣，各自掃附件就會對不起來；"
+             "貼成網址的圖要一起算",
+        finder=_find_attachment_only_picture_counts,
+        canonical="llm.preprocess.vision_image.posted_pictures(msg)（附件 vision_attachments＋貼成網址的圖 is_linked_picture）",
+        # /askai 附圖選項的那一個附件、插話的內容閘在 finder 裡放行（只放行那兩個函式）
+        allowed={"llm/preprocess/vision_image.py"},
+    ),
+    Rule(
+        name="嵌入算不算貼成網址的圖只認一次：預覽那邊讓出來、收圖那邊卻認不得，就會收兩次或漏收",
+        finder=_find_picture_embed_checks,
+        canonical="llm.preprocess.vision_image.is_linked_picture(msg, embed)",
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
@@ -2943,8 +3018,9 @@ class ToolCallTextFinderTests(unittest.TestCase):
         self.assertEqual(self._scan(src), [])
 
 
-class VisionImageCheckFinderTests(unittest.TestCase):
-    """「一則訊息貼了哪幾張圖只數一次」的偵測器：`is_vision_image` 只放行 /askai 附圖選項那一個函式，同一個檔的其他地方照抓。"""
+class AttachmentOnlyPictureCountFinderTests(unittest.TestCase):
+    """「一則訊息貼了哪幾張圖只數一次」的偵測器：`is_vision_image` 只放行 /askai 附圖選項那一個函式、`vision_attachments`
+    只放行插話內容閘那一個函式（各自只在自己的檔），同一個檔的其他地方照抓；`posted_pictures` 不抓。"""
 
     SRC = (
         "def _image_refusal(image):\n"
@@ -2953,13 +3029,94 @@ class VisionImageCheckFinderTests(unittest.TestCase):
         "def _context_sources(messages):\n"
         "    return [a for m in messages for a in m.attachments if vision_image.is_vision_image(a.filename)]\n"
         "ok = filter(is_vision_image, names)\n"
+        "def _passes_content_gate(msg):\n"
+        "    if vision_attachments(msg):\n"
+        "        return is_vision_image(msg.content)\n"
+        "def _marker(msg):\n"
+        "    return len(vision_image.vision_attachments(msg)), len(posted_pictures(msg))\n"
     )
 
-    def test_only_the_attached_picture_option_may_check_a_file_name(self):
-        self.assertEqual([5, 6], _find_vision_image_checks_in_tree(ast.parse(self.SRC), "commands/llm_commands.py"))
+    def _scan(self, rel):
+        return _find_attachment_only_picture_counts_in_tree(ast.parse(self.SRC), rel)
 
-    def test_the_same_function_name_elsewhere_is_not_let_through(self):
-        self.assertEqual([2, 5, 6], _find_vision_image_checks_in_tree(ast.parse(self.SRC), "llm/sponsor/thread_chat.py"))
+    def test_only_the_attached_picture_option_may_check_a_file_name(self):
+        self.assertEqual([5, 6, 8, 9, 11], self._scan("commands/llm_commands.py"))
+
+    def test_only_the_content_gate_may_count_attachments_alone(self):
+        self.assertEqual([2, 5, 6, 9, 11], self._scan("llm/ambient/ambient_reply.py"))
+
+    def test_the_same_function_names_elsewhere_are_not_let_through(self):
+        self.assertEqual([2, 5, 6, 8, 9, 11], self._scan("llm/sponsor/thread_chat.py"))
+
+    def test_counting_posted_pictures_passes(self):
+        self.assertEqual([], _find_attachment_only_picture_counts_in_tree(
+            ast.parse("n = len(posted_pictures(msg))\nok = vision_image.posted_pictures(msg)\n"), "llm/x.py"))
+
+
+class PictureEmbedCheckFinderTests(unittest.TestCase):
+    """「嵌入算不算貼成網址的圖只認一次」的偵測器：抓常數 `"gifv"`、嵌入的 `.type`（或 `getattr(…, "type", …)`）跟
+    `"image"`／`"gifv"` 比（直接寫、放在指定好的名字裡、`match` 的 `case`）；不抓請求內容的 `get("type")`、別的種類欄位、
+    訊息種類、說明文字裡提到 gifv、放的不是 image 的名字。"""
+
+    def _scan(self, src):
+        return _find_picture_embed_checks_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_checking_an_embed_kind(self):
+        src = """
+            def a(e, kind):
+                if e.type == "image":
+                    return getattr(e, "type", None) in ("image", "video")
+                if "image" != getattr(e, "type", ""):
+                    return e.type in {"image"}
+                if e.type not in ["image"]:
+                    return kind == "gifv"
+            KINDS = ["rich", "gifv"]
+        """
+        self.assertEqual(self._scan(src), [3, 4, 5, 6, 7, 8, 9])
+
+    def test_ignores_other_kinds_and_mentions(self):
+        src = """
+            def a(block, kind, m, msg):
+                \"\"\"預覽上的 gifv 照旗標。\"\"\"
+                if block.get("type") == "image" or kind == "image":
+                    return m.kind in ("image", "video")
+                if msg.type == discord.MessageType.reply or getattr(m, "type", None) in _SPOKEN:
+                    return e.type == "rich"
+                return {"type": "image"}
+        """
+        self.assertEqual(self._scan(src), [])
+
+    def test_catches_kinds_kept_in_a_name_and_match_cases(self):
+        src = """
+            IMAGE_KINDS: tuple = ("image",)
+            PICTURES = frozenset({"image", "video"})
+            OTHER = ("rich", "video")
+            def a(e):
+                if e.type in IMAGE_KINDS:
+                    return getattr(e, "type", None) not in PICTURES
+                match e.type:
+                    case "rich":
+                        return e.type in OTHER
+                    case "video" | "image":
+                        return True
+        """
+        self.assertEqual(self._scan(src), [6, 7, 11])
+
+    def test_ignores_other_names_and_match_on_other_fields(self):
+        src = """
+            KINDS = ("image", "video")
+            TEXT = ("text", "rich")
+            def b(block, kind, e):
+                if kind in KINDS or e.type in TEXT or e.kind in KINDS:
+                    return True
+                match block.get("type"):
+                    case "image":
+                        return True
+                match kind:
+                    case "image" | "video":
+                        return False
+        """
+        self.assertEqual(self._scan(src), [])
 
 
 class HandRolledPictureTableTests(unittest.TestCase):

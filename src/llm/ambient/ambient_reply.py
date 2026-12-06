@@ -1700,7 +1700,7 @@ async def _run_one_ambient_pass(
         ping-pong 的保護，也會在群裡已經喊停時還一路接下去。不吃冷卻（來回對話本該連貫）。
     """
     stripped = _message_text(message)
-    has_image = bool(vision_attachments(message))
+    has_image = bool(posted_pictures(message))
 
     gate = await _pass_gates(bot, message, directed, followup, burst)
     if gate is None:
@@ -1884,7 +1884,7 @@ async def _gather_inputs(
     if replied_msg is not None:
         replied_att = attached_source(replied_msg, _REPLIED)
         rtext = semantic_message_text(replied_msg)
-        if not rtext and vision_attachments(replied_msg):
+        if not rtext and posted_pictures(replied_msg):
             rtext = "(一張圖)"
         if rtext:
             if len(rtext) > 200:
