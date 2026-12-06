@@ -9,7 +9,8 @@
 - `LLMService.generate_reply(...)`：組 prompt bundle、呼叫模型（可帶工具輪）、錯誤轉成 ⚠️ 字串與 `error_kind`。
 - `LLMService.chat_raw(...)`／`chat_with_tools(...)`：自組 messages 的一問一答／工具呼叫版，錯誤往外丟。
 - `LLMService.probe(...)`／`probe_backend(model)`：拿閘門真的算一次，看後端活不活。`probe_as_is(model, messages=)`：
-  對不走一般確認載入的模型（讀字模型）送一次請求，不推載入選項、不自癒。
+  對不走一般確認載入的模型（讀字模型）送一次請求，不推載入選項、不自癒。`probe_reply(model, messages=, max_tokens=,
+  reasoning_effort=)`：照一般請求的思考設定送一題，看這顆收不收這組設定、寫不寫得出字（插話的重測）。
 - `LLMService.ensure_model_loaded(model)`／`release_model(model)`／`model_loaded(model)`／`replaced_backends()`：載入選項、卸載、狀態。
   `loaded_models()`（後端載著哪些，名稱 → pid、pinned…；查名字用 `find_loaded`）、`backend_trouble(window)`（後端最近壞過沒）、
   `pin_model(model)`（釘選）、`resolve_embed_model()`。
@@ -540,13 +541,27 @@ class OcrLoadResult:
 
 @dataclass(frozen=True)
 class ProbeResult:
-    """`LLMService.probe` 的結果：真的算了一次之後後端活不活、花了幾秒、失敗原因。
-    `busy`＝顯示卡被別的工作佔著、這次根本沒測到（不是後端壞了）。"""
+    """`LLMService` 各種探測的結果：真的算了一次之後後端活不活、花了幾秒、失敗原因。
+    `busy`＝這次根本沒測到（顯示卡被別的工作佔著；`probe_reply` 碰到用時才換進來的模型也是），不是後端壞了。
+    `kind`＝失敗的種類，跟 `generate_reply` 的 `error_kind` 同一套（timeout、length、http_error、connection、
+    empty_content…）：呼叫端拿來分「太慢」與「送不成」。"""
     ok: bool
     model: str
     seconds: float
     detail: str = ""
     busy: bool = False
+    kind: str = ""
+
+
+def _failure_kind(exc: BaseException) -> str:
+    """探測失敗的種類，照 `generate_reply` 給 `error_kind` 的分法。"""
+    if isinstance(exc, LlmTimeoutError):
+        return "timeout"
+    if isinstance(exc, LlmConnectionError):
+        return "connection"
+    if isinstance(exc, LlmAPIError):
+        return "http_error" if exc.status is not None else (exc.kind or "unknown_format")
+    return "unknown"
 
 
 class LLMService:
@@ -1072,6 +1087,34 @@ class LLMService:
 
         return await self._run_probe(model, attempt)
 
+    async def probe_reply(self, model: str, *, messages: list[dict[str, object]], max_tokens: int,
+                          reasoning_effort: Optional[str] = None, timeout: Optional[float] = None) -> ProbeResult:
+        """照一般請求的思考設定（頂層 `think`、這次給的強度，照那顆收的換）送一題，看這顆模型收不收這組設定、寫不寫得出字。
+        `probe` 關著思考送，測不到「這顆不收這個強度」這種壞法。
+
+        拿 GPU 閘門（等有上限，等不到回 `busy`）、先確認載入、不重試、不自癒：重開模型是「模型後端」那一項的事，這裡壞了
+        照實回報。沒寫出字算失敗（`kind` 是 `empty_content`；撞到長度上限是 `length`、逾時是 `timeout`，算不算壞由呼叫端決定）。
+        用時才換進來的模型不測（換一次要先卸主模型），回 `busy`。"""
+        if self._needs_swap(model):
+            return ProbeResult(False, model, 0.0, f"{model} 是用時才換進來的模型，探測不換它進來（換一次要先卸主模型）",
+                               busy=True)
+        runtime = self._load_runtime_config_cached()
+        limit = float(timeout if timeout is not None else self.settings.gated_embed_timeout)
+
+        async def attempt() -> None:
+            async with wait_at_most(gpu_exclusive("probe"), limit + _PROBE_GATE_GRACE):
+                await self._ensure_model_loaded(model)
+                completion = await self._probe_chat(model, messages=messages, max_tokens=max_tokens, self_heal=False,
+                                                    runtime=runtime, limit=limit, think=None,
+                                                    reasoning_effort=reasoning_effort)
+            choice = completion["choices"][0]
+            if not (choice.get("message") or {}).get("content"):
+                if choice.get("finish_reason") == "length":
+                    raise LLMAPIError("回答超過長度上限，沒有產出內容", kind="length")
+                raise LLMAPIError("回應沒有內容", kind="empty_content")
+
+        return await self._run_probe(model, attempt)
+
     @staticmethod
     async def _run_probe(target: str, attempt) -> ProbeResult:
         started = time.monotonic()
@@ -1083,7 +1126,7 @@ class LLMService:
         except Exception as exc:  # 邊界：探測就是要把任何失敗變成回報，不往外丟
             said = backend_message(exc)
             reason = f"{type(exc).__name__}: {exc}" + (f"：{said}" if said else "")
-            return ProbeResult(False, target, time.monotonic() - started, reason[:300])
+            return ProbeResult(False, target, time.monotonic() - started, reason[:300], kind=_failure_kind(exc))
         return ProbeResult(True, target, time.monotonic() - started, "")
 
     async def _probe_once(self, target: str, *, embedding: bool, runtime: Optional[LLMRuntimeConfig], limit: float) -> None:
@@ -1104,16 +1147,17 @@ class LLMService:
                                runtime=runtime, limit=limit)
 
     async def _probe_chat(self, target: str, *, messages: list[dict[str, object]], max_tokens: int, self_heal: bool,
-                          runtime: Optional[LLMRuntimeConfig], limit: float) -> None:
-        """送一次最小的對話請求（呼叫端拿著 GPU 閘門）；沒有 choices 就丟。不推載入選項：要不要先確認載入由呼叫端決定
-        （讀字模型不能推）。`self_heal=False`：後端壞了也不重開那顆模型。
+                          runtime: Optional[LLMRuntimeConfig], limit: float, think: Optional[bool] = False,
+                          reasoning_effort: Optional[str] = None) -> dict[str, Any]:
+        """送一次最小的對話請求（呼叫端拿著 GPU 閘門），回整份回應；沒有 choices 就丟。不推載入選項：要不要先確認載入由呼叫端決定
+        （讀字模型不能推）。`self_heal=False`：後端壞了也不重開那顆模型。預設關著思考；`think=None` 照一般請求的頂層設定。
         不重試、短逾時：探測要的是「現在答不答得出來」，不是等它慢慢好。admin 自己建一個，關的時候才不會關到正式 client 的"""
         backend = runtime.backend if runtime is not None else None
         client = LlmHttpClient(base_url=self.base_url, timeout=limit, max_retries=0,
                                admin=admin_for(backend, self.base_url, heal_load_timeout=limit))
         try:
-            extra_body = self._build_chat_extra_body(model=target, think=False, repeat_penalty=None, num_ctx=None,
-                                                     keep_alive=None)
+            extra_body = self._build_chat_extra_body(model=target, think=think, repeat_penalty=None, num_ctx=None,
+                                                     keep_alive=None, reasoning_effort=reasoning_effort)
             extra_body["max_tokens"] = max_tokens
             completion = await client.chat_completion(
                 model=target, messages=_convert_messages_for_openai(messages), temperature=0.0, timeout=limit,
@@ -1127,6 +1171,7 @@ class LLMService:
                 closer()
         if not completion.get("choices"):
             raise LLMAPIError("回應沒有 choices", kind="no_choices")
+        return completion
 
     def _build_chat_extra_body(
         self,

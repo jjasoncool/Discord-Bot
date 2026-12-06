@@ -18,6 +18,8 @@
 - 讀字模型每分鐘看一次（交給 /askai 的讀圖核心）：只在讀圖開關開著、/askai 的元件在時；cog 卸下時那個迴圈也停
 - `LLMService.probe` 真的算一次：拿著閘門、不重試；碰到後端壞掉的 5xx（叫過重開）再探一次；失敗回報原因（帶後端講的那句話）
 - `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
+- `LLMService.probe_reply`（照一般請求的思考設定送一題）：拿閘門（等有上限）、先確認載入、不自癒、不重試，思考開關照頂層、
+  強度照給的；沒寫出字算失敗，撞長度上限、逾時、後端回錯誤碼各自標出種類；用時才換進來的模型不換、算沒測到
   不往外丟；等不到閘門也回報；用完就丟的連線池會關掉
 - `OWNER_ID` 沒設：不送、不炸
 - 私訊的 `view`、`file`、`files` 有給才帶；私訊的單檔上限跟沒加成的伺服器一樣，比加成過的伺服器小（私訊用不到加成）
@@ -1330,6 +1332,79 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
             result = await self.service.probe_as_is("ocr", messages=messages)
         self.assertFalse(result.ok)
         self.assertIn("HTTP 500", result.detail)
+
+    def _reply_client(self, choice=None, error=None):
+        made = []
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                made.append(self)
+                self.kwargs = kwargs
+                self.admin = None
+                self.chat_completion = mock.AsyncMock(return_value={"choices": [choice]}, side_effect=error)
+                self.close = mock.Mock()
+                self.aclose = mock.AsyncMock()
+        return FakeClient, made
+
+    async def test_probe_reply_sends_with_the_request_thinking_settings_and_no_healing(self):
+        """插話的重測：照一般請求的思考開關與給的強度送（`probe` 關著思考，測不到強度這顆收不收）；拿閘門、先確認載入、
+        不重試、不自癒（重開模型是模型後端那一項的事）。"""
+        built = []
+        self.service._build_chat_extra_body = lambda **kw: built.append(kw) or {}
+        self.service._needs_swap = lambda model: False
+        FakeClient, made = self._reply_client({"message": {"content": "好"}, "finish_reason": "stop"})
+        messages = [{"role": "user", "content": "回一個字：好"}]
+        with mock.patch.object(llm_service, "LlmHttpClient", FakeClient), mock.patch.object(llm_service, "admin_for", return_value=None):
+            result = await self.service.probe_reply("amb", messages=messages, max_tokens=300, reasoning_effort="low", timeout=9)
+        self.assertTrue(result.ok, result.detail)
+        self.assertEqual(self.gate_calls, ["probe"])
+        self.service._ensure_model_loaded.assert_awaited_once_with("amb")
+        [client] = made
+        self.assertEqual((0, 9.0), (client.kwargs["max_retries"], client.kwargs["timeout"]))
+        call = client.chat_completion.await_args.kwargs
+        self.assertEqual(("amb", False, 300), (call["model"], call["self_heal"], call["extra_body"]["max_tokens"]))
+        [kw] = built
+        self.assertEqual(("amb", None, "low"), (kw["model"], kw["think"], kw["reasoning_effort"]),
+                         "思考開關照頂層（None）、強度照給的，再由 _build_chat_extra_body 照那顆收的換")
+
+    async def test_probe_reply_tells_what_kind_of_failure_it_was(self):
+        from llm.client.http_client import LlmAPIError, LlmTimeoutError
+        self.service._needs_swap = lambda model: False
+        cases = [
+            ({"message": {"content": ""}, "finish_reason": "stop"}, None, "empty_content"),
+            ({"message": {"content": None, "reasoning_content": "想…"}, "finish_reason": "length"}, None, "length"),
+            (None, LlmTimeoutError("read timeout", waited_for_reply=True), "timeout"),
+            (None, LlmAPIError("HTTP 500", status=500, detail="bad effort"), "http_error"),
+        ]
+        for choice, error, kind in cases:
+            FakeClient, _ = self._reply_client(choice, error)
+            with self.subTest(kind=kind), mock.patch.object(llm_service, "LlmHttpClient", FakeClient), \
+                 mock.patch.object(llm_service, "admin_for", return_value=None):
+                result = await self.service.probe_reply("amb", messages=[], max_tokens=10)
+                self.assertFalse(result.ok, "沒寫出字不算答得出來")
+                self.assertFalse(result.busy)
+                self.assertEqual(kind, result.kind)
+
+    async def test_probe_reply_does_not_swap_a_model_in(self):
+        self.service._needs_swap = lambda model: True
+        FakeClient, made = self._reply_client({"message": {"content": "好"}})
+        with mock.patch.object(llm_service, "LlmHttpClient", FakeClient):
+            result = await self.service.probe_reply("small", messages=[], max_tokens=10)
+        self.assertEqual((False, True), (result.ok, result.busy), "換一次要先卸主模型：不測、算沒測到")
+        self.assertEqual(([], []), (self.gate_calls, made))
+
+    async def test_probe_reply_gives_up_waiting_for_a_busy_gate(self):
+        self.service._needs_swap = lambda model: False
+
+        @contextlib.asynccontextmanager
+        async def taken(owner="llm", lease_seconds=None):
+            await asyncio.sleep(10)
+            yield
+
+        with mock.patch.object(llm_service, "gpu_exclusive", taken), mock.patch.object(llm_service, "_PROBE_GATE_GRACE", 0.0):
+            result = await self.service.probe_reply("amb", messages=[], max_tokens=10, timeout=0.01)
+        self.assertEqual((False, True), (result.ok, result.busy), "等不到閘門是沒測到，不是壞了")
+        self.service._ensure_model_loaded.assert_not_awaited()
 
     async def test_time_limit_only_covers_waiting_for_the_gate(self):
         """拿到閘門之後不再整段限時：時間到在重開做到一半時取消，會先放掉閘門、執行緒裡的重開卻還在跑。"""
