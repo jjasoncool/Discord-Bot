@@ -10,7 +10,8 @@
 
 介面：
 - `LlmProxy(settings, llm=, client=, gate=)`：`add_routes(app)` 掛兩條路由；`handle_models`、`handle_chat` 是 aiohttp 處理函式。
-- `allowed_models()`：目前放行的模型名稱（bot 正在用的那個）。
+- `allowed_models()`：目前放行的模型名稱（bot 正在用的主模型，加上固定代稱 `HermesSettings.proxy_model_alias`）；
+  `backend_model(name)`：對方給的名字實際要送哪一顆（代稱與真名都是當下的主模型，其他回 None）。
 - `ClaudeRelay(settings, jobs=, ledger=, ...)`：`add_routes(app)` 掛 `/{sponsor|nightly}/v1/messages` 與 `/{…}/v1/models`
   （Anthropic 格式；Hermes 兩個 provider 各用一個網址，網址決定算哪個工作區）；`probe_keys()`：兩把工作區金鑰各列一次
   Anthropic 的模型（不花錢，狀態面板「Claude API」的重測用）。`owner_id=` 給了群主，群主自己的工作每次送出的請求
@@ -40,9 +41,11 @@
 
 規則：
 - 只認 `Authorization: Bearer <HERMES_API_KEY>`；通知端點的 `X-Notify-Secret` 在這裡無效，反過來也一樣。
-- 模型名不是 bot 正在用的那個一律 400：Lemonade 一次只載得下一顆大模型，放行別的名字等於讓它再載一顆。
+- 模型名不是 bot 正在用的那個（或它的固定代稱）一律 400：Lemonade 一次只載得下一顆大模型，放行別的名字等於讓它再載一顆。
+  代稱在送出前換成主模型的真名，每個請求現讀：Hermes 的設定寫代稱，換主模型時那邊的模型名稱不用跟著改。換下來的舊真名不再放行。
 - 整段回應（含串流）都拿著 GPU 閘門，和插話、/askai 排同一個隊；串流每寫出一塊就續租，租約到期代表卡住、放鎖。
-- 不重試、不改請求內容（溫度、思考開關都照對方給的）；只補 `max_tokens` 上限與串流的 `stream_options.include_usage`。
+- 不重試、不改請求內容（溫度、思考開關與強度都照對方給的：換了主模型，Hermes 帶的強度新的那顆不收時一樣會失敗）；
+  只把代稱換成真名、補 `max_tokens` 上限與串流的 `stream_options.include_usage`。
 - 每次請求記一行 `llm_usage`（功能名 hermes），和 bot 自己的請求同一個檔。
 - Claude 轉送端點：只認 `HERMES_RELAY_KEY`，放在 `x-api-key` 或 `Authorization: Bearer` 都收（Hermes 映像裡的
   anthropic 套件 0.x 送前者、2.x 改送後者，升級後不必改這裡；比對寫法跟網搜轉送同一份）；工作編號在 `relay_job_header`
@@ -241,7 +244,16 @@ class LlmProxy:
         app.router.add_post("/v1/chat/completions", self.handle_chat)
 
     def allowed_models(self) -> set[str]:
-        return {self._llm.resolve_request_model()}
+        """放行的名字：當下的主模型，加上固定代稱（有設才有）。每次現讀，換了主模型下一個請求就照新的。"""
+        names = {self._llm.resolve_request_model()}
+        if self.settings.proxy_model_alias:
+            names.add(self.settings.proxy_model_alias)
+        return names
+
+    def backend_model(self, name: str) -> str | None:
+        """對方給的模型名稱實際要送哪一顆：代稱與主模型的真名都是當下的主模型，其他名字回 None（不放行）。"""
+        main = self._llm.resolve_request_model()
+        return main if name and name in (main, self.settings.proxy_model_alias) else None
 
     def _authorized(self, request: web.Request) -> bool:
         header = request.headers.get("Authorization", "")
@@ -271,10 +283,11 @@ class LlmProxy:
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
             return _error(400, "缺少 messages", code="invalid_request")
 
-        model = str(body.get("model") or "")
-        allowed = self.allowed_models()
-        if model not in allowed:
-            return _error(400, f"模型 {model!r} 不在白名單，只放行 {sorted(allowed)}", code="model_not_found")
+        asked = str(body.get("model") or "")
+        model = self.backend_model(asked)
+        if model is None:
+            return _error(400, f"模型 {asked!r} 不在白名單，只放行 {sorted(self.allowed_models())}", code="model_not_found")
+        body["model"] = model   # 後端只認真名：代稱在這裡換掉
 
         cap = self.settings.proxy_max_tokens
         # llama.cpp 以 n_predict 優先蓋掉 max_tokens、OpenAI 的 max_completion_tokens 也等價：三個一起夾、只留 max_tokens，
