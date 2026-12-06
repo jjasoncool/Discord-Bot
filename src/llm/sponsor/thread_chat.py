@@ -50,7 +50,7 @@
   就用、不在照回覆讀一次，只認這串裡的）；張數、動圖、總幀數各有上限，收法與額度跟插話、/askai 同一套。附了哪幾張、
   這一輪與前幾輪哪幾則的圖沒附照圖片清單跟模型講（放 <image_instruction>；前幾輪的另外講她前面的回答是當時看得到的
   圖寫的、講到那些圖只照那些回答講，最後請她先帶到圖的重點：之後幾輪看不到圖），一張都沒附時前幾輪沒附的接在題目
-  最後；沒抓到的在那則後面講。
+  最後；沒抓到的在那則後面講，抓不到幾張就不再抓（之後沒去抓的也照沒抓到講）。
 - 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
   人物卡放發問者資料（system 最後）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容（`split_persona_cards`）；
   夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）、現在的日期時間也放對話內容；不帶群裡的回憶。
@@ -869,11 +869,11 @@ class ThreadChat:
         return own, _Cards(targets=targets or None, others=others)
 
     async def _pictures(self, channel, history, pending, trace: str) -> tuple[list[Picture], dict[int, str]]:
-        """這一輪的圖（張數、動圖、總幀數各有上限）→（收到的圖, 這一輪的訊息 id → 那則沒抓到的說明）。收圖表：這一輪
-        他貼的（近的優先）→ 這一輪那幾則用回覆指到的那則貼的：他回覆舊圖來問，問的就是那張（輪到這組、名額還沒滿才叫
-        `_replied_to`，名額滿了就不去讀那則）。log 只記每張是誰幾點貼的（串的內容不進紀錄）。"""
+        """這一輪的圖（張數、動圖、總幀數各有上限，抓不到幾張就不再抓）→（收到的圖, 這一輪的訊息 id → 那則沒抓到的
+        說明）。收圖表：這一輪他貼的（近的優先）→ 這一輪那幾則用回覆指到的那則貼的：他回覆舊圖來問，問的就是那張
+        （輪到這組、名額還沒滿才叫 `_replied_to`，名額滿了就不去讀那則）。log 只記每張是誰幾點貼的（串的內容不進紀錄）。"""
         got = Gathered(PictureBudget(pictures=self.settings.history_images, animated=self.settings.image_max_animated,
-                                     frames=self.settings.image_max_count))
+                                     frames=self.settings.image_max_count, misses=self.settings.image_max_misses))
         await gather_pictures(got, [
             PictureGroup(_THIS_ROUND, list(reversed(pending))),
             PictureGroup(_REPLIED, lambda _got: _replied_to(channel, history, pending)),

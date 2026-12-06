@@ -54,7 +54,8 @@
   也都沒有圖（這兩種看有沒有貼，沒抓到也算有）；往前讀到的他 @ 的人的圖不擋，抓到的話名額內兩張都附。一張都沒附、
   聊天紀錄裡卻有圖時，在最新那則後面講明那些圖沒看到；聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）的圖
   沒抓到也在那裡講。
-  一輪最多 `image_max_pictures` 張，動圖算一張、最多 `image_max_animated` 張。
+  一輪最多 `image_max_pictures` 張，動圖算一張、最多 `image_max_animated` 張；抓不到 `image_max_misses` 張就不再抓，
+  之後沒去抓的也照沒抓到講。
 
 例外與決策：靜默期依對話節奏切換（熱聊等不到安靜，而且插話本來就不需要空檔）；純機率的減壓閥已被鉤子閘取代
 （隨機丟棄會丟掉好時機、留下爛時機，鉤子有判斷依據）。
@@ -795,7 +796,7 @@ _WINDOW = "window"      # 聊天紀錄視窗裡被人回覆過的
 
 def _new_budget() -> PictureBudget:
     return PictureBudget(pictures=_SETTINGS.image_max_pictures, animated=_SETTINGS.image_max_animated,
-                         frames=_SETTINGS.image_max_count)
+                         frames=_SETTINGS.image_max_count, misses=_SETTINGS.image_max_misses)
 
 
 def _missed_of(source: Optional[PictureSource]) -> str:

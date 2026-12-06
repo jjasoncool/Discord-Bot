@@ -36,7 +36,8 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
 - 解碼、拆幀是 CPU 工作：`fetch_for_vision`、`download_images` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
 - 一張抓不到只是少一張，不往外丟例外；`fetch_for_vision` 記一行 INFO 說兩邊各是什麼原因。
-- 收圖的額度：張數、其中動圖幾張、總幀數；收得下才抓，抓不到記在那個出處（不算額度；呼叫端可以給抓不到幾張就停手）。
+- 收圖的額度：張數、其中動圖幾張、總幀數；收得下才抓，抓不到記在那個出處（不算額度；呼叫端可以給抓不到幾張就停手，
+  停手之後收得下的也記成沒抓到）。
 - 收圖表（哪幾組、什麼順序、什麼時候收別人的）、role 名稱、額度數字、清單上每張怎麼寫是呼叫端的事；這裡只做包成出處、
   照表收、同一則同一種圖只收一次（跨兩次呼叫也算）、收滿就停（後面那幾組的函式不叫、async generator 不再往下要）。
 - 空的出處（沒有要抓的、也沒有在手上的）不處理：不記成收過、不進 `.sources`。自己留著參照的出處，同一則同一種圖前面
@@ -61,7 +62,9 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
   名額，插話不補）。
 - 收過照（訊息, 種類）認：同一則的貼圖與預覽是兩種圖，各收一次。空的不記：同一則先被不收暴雷的那組濾成空的，
   後面收暴雷的那組還要收得到。
-- 收滿只看張數與幀數，不看抓不到幾次：抓不到的次數用完時，後面輪到才叫的組照叫（現在給上限的 /askai 沒有這種組）。
+- 收滿只看張數與幀數，不看抓不到幾次：抓不到的次數用完時，收得下的圖不再抓、記成那個出處沒抓到，後面輪到才叫的組
+  照叫，在手上的圖照收。呼叫端照樣跟模型講那幾則有圖沒看到（插話的回覆鏈、被 @ 的人往前讀到的；讀 Discord 有則數
+  上限，不像抓圖會卡在圖床）：不講的話模型不知道有那張圖，會把手上別的圖當成他問的那張。
 - 預覽那組不給預設的預覽個數、跳不跳過 X：每個入口要的不同，忘了給在建表時就出錯。
 """
 from __future__ import annotations
@@ -513,8 +516,8 @@ class Picture:
 class PictureSource:
     """一則訊息帶來的一種圖：還沒抓的（附件、預覽）放 `remote`，已經在手上的（X 貼文、表情貼圖）放 `ready`。
 
-    `missed`、`too_big` 由 `gather_pictures` 填：這個出處有幾張該抓卻沒抓到、其中有沒有一張是太大（呼叫端照它在那則
-    後面標「這張圖沒抓到」，或回發問的人「太大」）。
+    `missed`、`too_big` 由 `gather_pictures` 填：這個出處有幾張該抓卻沒抓到（抓了沒抓到，或抓不到的次數用完、收得下
+    卻不再抓）、其中有沒有一張是太大（呼叫端照它在那則後面標「這張圖沒抓到」，或回發問的人「太大」）。
     """
     message: Any
     role: str
@@ -529,8 +532,8 @@ class PictureSource:
 class PictureBudget:
     """這一輪還收得下多少圖：張數、其中動圖幾張、總幀數各有上限。動圖拆成幾幀仍算一張。
 
-    `misses` 是抓不到幾張就不再抓（None＝不限）：一張抓不到最久要等兩個網址各自逾時，候選多的呼叫端（/askai 的聊天
-    紀錄）沒有它，圖床卡住時整題會被拖好幾分鐘。
+    `misses` 是抓不到幾張就不再抓（None＝不限）：一張抓不到最久要等兩個網址各自逾時，沒有它的話圖床卡住時整輪會被
+    拖好幾分鐘（插話、/askai、乾爹串都給）。
     """
 
     def __init__(self, pictures: int, animated: int, frames: int, misses: Optional[int] = None) -> None:
@@ -543,12 +546,17 @@ class PictureBudget:
     def full(self) -> bool:
         return self.pictures <= 0 or self.frames <= 0
 
+    @property
+    def gave_up(self) -> bool:
+        """抓不到的已經夠多了：之後收得下的也不再抓。"""
+        return self.misses is not None and self.misses <= 0
+
     def frames_for(self, image: RemoteImage) -> int:
-        """這張可以拆幾幀；0＝不抓（滿了、抓不到的已經夠多了，或它是動圖而動圖的名額用完了）。
+        """這張可以拆幾幀；0＝收不下（滿了，或它是動圖而動圖的名額用完了）。
 
         動圖還有名額時每張都照動圖抓：沒標成會動的圖也可能會動，抓回來拆得出幾幀才知道。
         """
-        if self.full or (self.misses is not None and self.misses <= 0):
+        if self.full:
             return 0
         if self.animated > 0:
             return min(DEFAULT_MAX_FRAMES, self.frames)
@@ -653,7 +661,8 @@ async def _take(got: Gathered, source: PictureSource, connection: _Connection) -
     """收一個出處：空的不處理；這則這種圖收過就跳過；其他記進 `got.sources`，照額度抓、收進 `got.pictures`。
 
     收得下才抓（先抓 Discord 代理的縮小版、不行才抓原檔；動圖拆成幾張關鍵幀，後端直接吃 gif 只讀得到第一幀）。抓不到的
-    記在出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了、抓不到的到了 `budget.misses` 之後的不抓，也不算沒抓到。
+    記在出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了的不抓、不算沒抓到。抓不到的到了 `budget.misses` 之後，
+    收得下的也不抓、記成沒抓到：呼叫端照它跟模型講那則有圖沒看到。
     """
     if not (source.remote or source.ready) or not got._first_time(source):
         return
@@ -662,6 +671,9 @@ async def _take(got: Gathered, source: PictureSource, connection: _Connection) -
     for image in source.remote:
         max_frames = budget.frames_for(image)
         if not max_frames:
+            continue
+        if budget.gave_up:
+            source.missed += 1
             continue
         # 叫的時候才找 fetch_for_vision：測試換掉這個模組上的 fetch_for_vision 就換得到，不會真的連網
         fetched = await fetch_for_vision(connection.open(), image, max_frames=max_frames)

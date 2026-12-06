@@ -904,6 +904,8 @@ class AmbientChatSettings(BaseSettings):
     image_max_pictures: int = 3          # 一輪最多給模型看幾張圖（動圖拆成幾幀仍算一張）：多一張就多一段算圖的時間，也更容易搞混
     image_max_animated: int = 1          # 其中動圖最多幾張（那一張照樣拆成幾幀，其餘的動圖不收）
     image_max_count: int = 9             # 實際送出去的張數（含動圖拆出來的幀）硬上限
+    # 抓不到幾張就不再抓：一張抓不到最久要等兩個網址各自逾時，圖床卡住時整輪會被拖好幾分鐘
+    image_max_misses: int = 2
     # 單張圖的大小上限、縮到多大寫在 vision_image（MAX_FETCH_BYTES 等），插話與 /askai 共用
     # 連結預覽（最新那則、被回覆那則的 [預覽：…] 與預覽上的圖；見 _link_preview_context）
     # 最新那則或剛貼的訊息有連結卻還沒預覽時，讀聊天紀錄前最多等到最新那則貼出後幾秒（Discord 抓預覽要一兩秒）

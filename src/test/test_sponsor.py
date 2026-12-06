@@ -76,7 +76,7 @@
     接在前文最後（超過上限只附前面一段、開頭照實說後面沒附；太大的檔不讀、只接一句說沒附上；做檔關著不讀），之後的回答沒附原稿也照樣帶最近那份；面板說明有做檔那一行、
     刪串時停掉那串的做檔、連上 Discord 後只開一次重啟收尾與每小時清殘檔、卸載時停掉清殘檔
   - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張、動圖 1 張（帶它的幾幀）、
-    總幀數有上限；抓不到的不送、在給模型的題目裡那則後面講明（查情報、人物卡用的不帶）；貼了圖的那則接 `(圖)`／`(圖×N)`
+    總幀數有上限；抓不到的不送、在給模型的題目裡那則後面講明（查情報、人物卡用的不帶），抓不到兩張就不再抓（沒去抓的照樣講明）；貼了圖的那則接 `(圖)`／`(圖×N)`
     （跟聊天紀錄同一個標記），只貼圖的也算一題；有附圖就給圖片清單（每張是他幾點哪一則貼的、那則只附了幾張、額度外
     沒附的別則，最後請她先帶到圖的重點），本地接手照帶；沒圖沒有清單；還有名額時再收這一輪他用回覆指到的那則的圖
     （排在這一輪的後面、清單講明是他回覆的那則、寫成那則在聊天紀錄裡的行首；Discord 一起附上的、在前文裡的不另外讀，
@@ -792,6 +792,20 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         call = self.engine.calls[0]
         self.assertEqual("(圖×2)", call["prompt"])
         self.assertTrue(call["chat_context"][0].endswith("甲#1111: 看這張 (圖)"))
+
+    async def test_pictures_stop_being_fetched_after_two_fail(self):
+        """抓不到兩張就不再抓（圖床卡住時一張要等好幾十秒）：更早貼的那張不去抓，三則照樣都在題目裡講沒抓到（一張都沒附
+        就沒有圖片清單，不講的話模型不知道第一則有圖）。"""
+        fetched = self.pictures({"p://c": ["C"]})
+        channel = self.channel(_msg(OWNER_M, "第一張", 4, mid=101, attachments=[_pic("c")]),
+                               _msg(OWNER_M, "第二張", 5, mid=102, attachments=[_pic("a")]),
+                               _msg(OWNER_M, "第三張", 6, mid=103, attachments=[_pic("b")]))
+        await self.say("第三張", channel=channel)
+        call = self.engine.calls[0]
+        self.assertEqual(["p://b", "p://a"], fetched, "近的先抓")
+        self.assertIsNone(call["images"])
+        self.assertEqual(["第一張 (圖)（這張圖沒抓到）", "第二張 (圖)（這張圖沒抓到）", "第三張 (圖)（這張圖沒抓到）"],
+                         call["prompt"].splitlines(), call["prompt"])
 
     async def test_a_picture_that_cannot_be_fetched_is_left_out(self):
         self.pictures({"p://ok": ["OK"]})

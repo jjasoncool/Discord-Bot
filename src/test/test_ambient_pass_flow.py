@@ -8,7 +8,7 @@
 被 @ 才有輸出上限；夾著工具呼叫原文的回答不送；回覆超過 Discord 上限只送第一段、回覆不 @ 任何人；
 用到 Claude 網搜備援的回覆最後附一行來源（太長先截話、留住來源），插話紀錄留原句；SearXNG 查到的不附；
 最新這則 @ 的人要傳進人物卡檢索與回憶對象（給模型看的文字已把 @ 換成名字，從那裡抓不到）。
-一輪最多給模型 3 張圖（動圖算一張、最多 1 張，那張照樣帶全部的幀），收滿就不再抓：最新那則 → 被回覆那則 →
+一輪最多給模型 3 張圖（動圖算一張、最多 1 張，那張照樣帶全部的幀），收滿或抓不到兩張就不再抓（手上已有的照收，沒去抓的照樣標沒抓到）：最新那則 → 被回覆那則 →
 回覆鏈再往前（只追一小時內、最多 6 則，近的優先）→ 這則打了 @ 的人一小時內貼的圖（被點名或在問圖才收；@ 她、@ 自己、
 回覆時自動加的 @ 不算；只收貼的圖、不收預覽；聊天紀錄裡、前面收到的（他回覆的那則、回覆鏈上的，沒抓到也算）都沒有
 他貼的圖才往前讀一次頻道，幾個人沒圖也只讀一次、只找沒圖的人、連聊天紀錄最多到觸發那則之前第 tagged_history_limit 則、
@@ -1164,6 +1164,31 @@ class PassFlowTests(unittest.TestCase):
         self.images[7001] = ["ONE"]          # 第二張沒抓到
         self._run(msg, directed=True)
         self.assertTrue(self._list()[1].endswith("（那則貼了 2 張，這次只附 1 張）"), self._list()[1])
+
+    def test_pictures_stop_being_fetched_after_two_fail(self):
+        """抓不到兩張就不再抓（圖床卡住時一張要等好幾十秒）：被回覆那則的圖不去抓、照樣標沒抓到（不標的話模型會把
+        手上那張 X 貼文的圖當成他回覆的那張），手上已經有的（X 貼文的圖）照收。"""
+        self.replied = self._said("", 6000, 3, image=True)
+        self.images[6000] = ["REPLIED"]
+        self.media[6000] = ([], ["TWEET"])
+        self._run(_message("看這些", attachments=[_att(7001, 0), _att(7001, 1)]), directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual(["att://7001/0", "att://7001/1"], self.fetched)
+        self.assertEqual(["TWEET"], kw["images"])
+        self.assertIn("（有 2 張圖沒抓到）", kw["prompt"])
+        self.assertEqual("(一張圖)（這張圖沒抓到）", kw["replied_to_text"])
+
+    def test_after_two_misses_a_mentioned_persons_earlier_picture_is_still_named(self):
+        """抓不到兩張之後照樣往前讀被 @ 的人的圖（讀 Discord 不會卡在圖床），不去抓、照樣講那則有圖沒看到。"""
+        self.window = self._chatter(2)
+        self.older = [self._earlier_by_mentioned(6100, 30, "我的新角色")]
+        self.images[6100] = ["TAGGED"]
+        self._run(_message(f"<@{MENTIONED}> 你那張是哪裡", attachments=[_att(7001, 0), _att(7001, 1)]), directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual(["att://7001/0", "att://7001/1"], self.fetched)
+        self.assertIsNone(kw["images"])
+        self.assertEqual(1, len(self.history_calls))
+        self.assertIn("貼的圖沒抓到，你沒看到：發問的這則 @ 了貼的人；那則寫「我的新角色」", kw["prompt"])
 
     # ── 連結預覽上的圖 ──
     def test_a_moving_preview_brings_all_its_frames(self):

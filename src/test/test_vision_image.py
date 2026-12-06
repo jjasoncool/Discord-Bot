@@ -13,7 +13,8 @@
 讀 Discord 的嵌入（連結預覽共用）：嵌入上的圖縮圖有網址就拿縮圖、沒有才拿大圖；X 貼文照嵌入的網址認；整則文字有 `||`
 就算有暴雷記號。
 一輪收哪些圖（插話、/askai、乾爹串共用）：張數、動圖、總幀數三個上限，動圖還有名額時每張照動圖抓、名額用完標了會動的
-不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手；已經在手上的
+不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手（之後收得下的
+也記成沒抓到，動圖名額用完的不算）；已經在手上的
 一張算一張；要的話標成暴雷的附件不給；沒有要抓的不開連線、
 開了一定關；抓圖函式在叫的時候才找（測試換得到）。圖片清單照送出去的幀編號；那則貼的比附上的多要講；哪幾則有圖卻沒附
 只認附件。
@@ -848,21 +849,24 @@ class CollectPicturesTests(_FakeFetching):
         self.assertEqual(0, sources[2].missed, "沒抓的不算沒抓到")
 
     def test_fetching_stops_after_the_allowed_misses(self):
-        """抓不到的到了 `misses` 就不再抓（一張抓不到最久要等兩個網址的逾時）；之後的不算沒抓到，已經在手上的照收。"""
+        """抓不到的到了 `misses` 就不再抓（一張抓不到最久要等兩個網址的逾時）；之後收得下的算沒抓到（呼叫端要跟模型講
+        那則有圖沒看到），動圖名額用完的照舊不算；已經在手上的照收。"""
         self.frames = {"ok": ["OK"], "late": ["L"]}
         first = vision_image.PictureSource("甲", "own", vision_image.ATTACHED,
                                            remote=[RemoteImage(None, "gone1"), RemoteImage(None, "ok"),
                                                    RemoteImage(None, "gone2")])
         later = vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "late")])
+        moving = vision_image.PictureSource("丙", "other", vision_image.ATTACHED,
+                                            remote=[RemoteImage(None, "m.gif", animated=True)])
         ready = vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"])
-        got = self.collect(vision_image.PictureBudget(3, 1, 9, misses=2), [first, later, ready])
+        got = self.collect(vision_image.PictureBudget(3, 0, 9, misses=2), [first, later, moving, ready])
         self.assertEqual(["gone1", "ok", "gone2"], [url for url, _frames in self.fetched])
         self.assertEqual([["OK"], ["X"]], [p.frames for p in got])
-        self.assertEqual((2, 0), (first.missed, later.missed))
+        self.assertEqual((2, 1, 0), (first.missed, later.missed, moving.missed))
         unlimited = vision_image.PictureBudget(3, 0, 9)
         for _ in range(5):
             unlimited.missed()
-        self.assertEqual(1, unlimited.frames_for(RemoteImage(None, "u.png")), "沒給上限就照舊一直抓")
+        self.assertFalse(unlimited.gave_up, "沒給上限就照舊一直抓")
 
     def test_no_connection_is_opened_when_there_is_nothing_to_fetch(self):
         got = self.collect(vision_image.PictureBudget(3, 1, 9),
@@ -1062,8 +1066,8 @@ class PictureTableTests(_FakeFetching):
                            vision_image.PictureGroup("c", later)], budget=vision_image.PictureBudget(3, 0, 9, misses=2))
         self.assertEqual(["att://1/0", "att://2/0"], [url for url, _frames in self.fetched],
                          "抓不到兩張之後，下一組的也不抓")
-        self.assertEqual([(1, 1, False), (2, 1, True), (3, 0, False)],
-                         [(s.message.id, s.missed, s.too_big) for s in got.sources])
+        self.assertEqual([(1, 1, False), (2, 1, True), (3, 1, False)],
+                         [(s.message.id, s.missed, s.too_big) for s in got.sources], "沒去抓的那張也算沒抓到、不算太大")
         self.assertEqual([], got.pictures)
         self.assertEqual(1, len(calls), "收滿只看張數與幀數：抓不到的次數用完，後面的組照叫")
 
