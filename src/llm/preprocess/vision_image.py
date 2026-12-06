@@ -78,6 +78,9 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 同一張貼成網址的圖照網址認（拿掉 Discord 的簽章參數）：群友收藏的 GIF 一張會貼好幾次，每則都抓的話，拆成一幀的圖
   會佔滿額度、多幀的後幾則被動圖名額擋下、說成沒看到。抓不到的不再抓第二次：同一個網址第二次多半也抓不到。附件不認
   同一張：每次上傳都是另一個檔。
+- GIF 面板的圖（gifv）算成貼的圖時當動圖要：縮圖會動卻沒標，當靜態圖要的話代理只回第一幀。動圖名額用完時第二張
+  整張不收，跟附件的動圖同一條規則。縮圖標成 jpeg、png 的（imgur 的 .gif）照旗標：那是一張靜態圖，當動圖要也只拿得到
+  一幀，動圖名額用完時反而整張不收。預覽不補：預覽那邊照旗標，不改它的現狀。
 """
 from __future__ import annotations
 
@@ -412,11 +415,18 @@ def has_spoiler_marks(msg) -> bool:
 
 #: Discord 把貼上的網址直接顯示成那張圖本身的嵌入種類：直連圖檔是 image；GIF 面板（Klipy、Tenor）與 imgur 的 .gif 是 gifv
 _PICTURE_EMBED_TYPES = ("image", "gifv")
+#: GIF 面板的圖（gifv）縮圖標了這幾種格式（空字串＝沒標，Klipy）才可能會動：imgur 的縮圖標成 jpeg，是一張靜態圖
+_MOVING_FORMATS = ("", "image/gif", "image/webp")
+
+
+def _content_type(media) -> str:
+    """Discord 給嵌入上那張圖標的格式（小寫、不帶參數）；沒標回空字串。"""
+    return (getattr(media, "content_type", None) or "").split(";")[0].strip().lower()
 
 
 def _readable_format(media) -> bool:
     """嵌入上那張圖的格式模型看不看得懂：Discord 有標 `content_type` 的照 `VISION_IMAGE_EXTS` 那幾種認，沒標的照收。"""
-    content_type = (getattr(media, "content_type", None) or "").split(";")[0].strip().lower()
+    content_type = _content_type(media)
     if not content_type:
         return True
     kind, _, subtype = content_type.partition("/")
@@ -564,13 +574,14 @@ def _spoiler_name(embed) -> bool:
 
 
 def _linked_image(embed, image: RemoteImage) -> RemoteImage:
-    """貼成網址的圖：嵌入上那張圖（`image`）帶上認同一張的鍵。"""
-    return replace(image, same=_same_picture(getattr(embed, "url", None)))
+    """貼成網址的圖：嵌入上那張圖（`image`）帶上認同一張的鍵；GIF 面板的（gifv）縮圖可能會動的當動圖。"""
+    moving = getattr(embed, "type", None) == "gifv" and _content_type(embed_media(embed)) in _MOVING_FORMATS
+    return replace(image, same=_same_picture(getattr(embed, "url", None)), animated=image.animated or moving)
 
 
 def attached_images(msg, *, spoilers: bool = True) -> list[RemoteImage]:
     """這則訊息貼的圖換成 `RemoteImage`，還沒抓：附件在前（兩個網址都沒有的跳過），貼成網址的圖在後（從嵌入抓、帶
-    認同一張的鍵）。`spoilers=False` 時標成暴雷的附件、檔名 `SPOILER_` 開頭的網址圖不給。"""
+    認同一張的鍵、GIF 面板縮圖可能會動的當動圖）。`spoilers=False` 時標成暴雷的附件、檔名 `SPOILER_` 開頭的網址圖不給。"""
     images = [image for att in vision_attachments(msg)
               if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
     images += [_linked_image(embed, image) for embed in _linked_pictures(msg)

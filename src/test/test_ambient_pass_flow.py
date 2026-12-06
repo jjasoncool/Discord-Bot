@@ -25,7 +25,7 @@
 最多等 3 秒，放了一陣子的不等。
 貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算那則貼的圖：各組照貼的圖收（被 @ 的人在聊天紀錄裡貼過就不往前讀、
 往前讀到的也收、最新那則、被回覆那則的算「貼的」不算預覽、只抓一次），等完才長出來的照樣收（排在被回覆那則前面）、抓不到照樣標；
-沒收到的照「這次沒附」講；同一個網址連貼幾則只抓一次、另外幾則不佔額度、不說成沒附；抓不到兩張就不再抓；自發插話的內容閘照舊只認附件（只貼圖片網址的不叫醒她）。
+沒收到的照「這次沒附」講；同一個網址連貼幾則只抓一次、另外幾則不佔額度、不說成沒附；GIF 面板的圖照動圖算（一輪只收一張動圖）；抓不到兩張就不再抓；自發插話的內容閘照舊只認附件（只貼圖片網址的不叫醒她）。
 被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由；
 被回覆那則不在聊天紀錄裡、它貼的圖被名額擋下時，在它後面講沒看到（在聊天紀錄裡的照清單講、沒抓到的照「沒抓到」講，都不重複）；
 聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）抓不到時，在最新那則後面講是誰幾點貼的、怎麼找到的、那則寫什麼。
@@ -111,11 +111,12 @@ SHOT_THUMB = "https://media.discordapp.net/attachments/1/2/shot.png?ex=1&is=2&hm
 
 def _linked(picture=GIF_THUMB, *, url=GIF_URL, kind="image", title=None):
     """貼成網址的圖：Discord 把貼上的網址（`url`）直接顯示成那張圖的嵌入，縮圖網址是 `picture`（假的抓圖照它找
-    `self.preview_frames`）；.gif 的標成會動。"""
+    `self.preview_frames`）；.gif 的標成會動。GIF 面板的（gifv）跟 Discord 給的一樣：縮圖是 .webp、沒標會動、沒標格式。"""
     moving = picture.split("?")[0].endswith(".gif")
     return SimpleNamespace(type=kind, url=url, title=title, description=None, image=None,
                            thumbnail=SimpleNamespace(url=picture, proxy_url=None, width=None, height=None,
-                                                     content_type="image/gif" if moving else "image/png",
+                                                     content_type=(None if kind == "gifv" else
+                                                                   "image/gif" if moving else "image/png"),
                                                      flags=SimpleNamespace(animated=moving)))
 
 
@@ -1339,6 +1340,21 @@ class PassFlowTests(unittest.TestCase):
                 self.assertEqual([*frames, "ATT"], kw["images"])
                 self.assertEqual([thumbs[2], "att://6100/0"], self.fetched)
                 self.assertNotIn("沒附", kw["image_note"])
+
+    def test_a_second_gif_picker_picture_is_left_out_once_one_moves(self):
+        """觸發那則貼了 GIF 面板的圖、又回覆另一張：GIF 面板的圖會動卻沒標，照動圖算，一輪只收一張，被回覆那張不抓、
+        在它後面講沒看到。"""
+        thumbs = {name: f"https://images-ext-1.discordapp.net/klipy/{name}.webp" for name in "ab"}
+        self.replied = _message("https://klipy.com/gifs/b", author_id=EARLIER_AUTHOR, mid=6000,
+                                created_at=NOW - timedelta(minutes=2),
+                                embeds=[_linked(thumbs["b"], url="https://klipy.com/gifs/b", kind="gifv", title="乙")])
+        trigger = _message("https://klipy.com/gifs/a", reference=SimpleNamespace(message_id=6000, resolved=None),
+                           embeds=[_linked(thumbs["a"], url="https://klipy.com/gifs/a", kind="gifv", title="甲")])
+        self.preview_frames = {thumbs["a"]: ["A1", "A2", "A3", "A4"], thumbs["b"]: ["B1", "B2", "B3", "B4"]}
+        self._run(trigger, directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual((["A1", "A2", "A3", "A4"], [thumbs["a"]]), (kw["images"], self.fetched))
+        self.assertEqual("https://klipy.com/gifs/b [預覽：乙]（這則貼的圖這次沒附，你沒看到）", kw["replied_to_text"])
 
     def test_a_mentioned_persons_pasted_picture_before_the_chat_window_is_read_back(self):
         self.window = self._chatter(2)
