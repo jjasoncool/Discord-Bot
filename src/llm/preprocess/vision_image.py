@@ -32,7 +32,7 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
   都吃新到舊的清單、只看清單裡有的、照原貼者認人（bot 的自動轉貼算原貼者的）。
 - 跟模型講圖的事：`picture_list(pictures, origin)`（「這次附了 N 張圖」與每張的「第 a～b 張」）、`moving_note`／
   `preview_note`（動圖、連結預覽那張多講的字）、`partly_attached`（那則貼了幾張、這次附了幾張）、
-  `unseen_pictures(labelled, pictures)`（哪幾則有圖卻沒附）、`missed_note(n)`（沒抓到）。
+  `unseen_pictures(labelled, pictures)`（哪幾則有圖卻沒附；同一張收到了的不算）、`missed_note(n)`（沒抓到）。
 
 規則：
 - 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
@@ -41,7 +41,8 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 收圖的額度：張數、其中動圖幾張、總幀數；收得下才抓，抓不到記在那個出處（不算額度；呼叫端可以給抓不到幾張就停手，
   停手之後收得下的也記成沒抓到）。
 - 收圖表（哪幾組、什麼順序、什麼時候收別人的）、role 名稱、額度數字、清單上每張怎麼寫是呼叫端的事；這裡只做包成出處、
-  照表收、同一則同一種圖只收一次（跨兩次呼叫也算）、收滿就停（後面那幾組的函式不叫、async generator 不再往下要）。
+  照表收、同一則同一種圖只收一次（跨兩次呼叫也算）、同一張貼成網址的圖一輪只抓一次、收滿就停（後面那幾組的函式不叫、
+  async generator 不再往下要）。
 - 空的出處（沒有要抓的、也沒有在手上的）不處理：不記成收過、不進 `.sources`。自己留著參照的出處，同一則同一種圖前面
   收過的話也不進 `.sources`、`missed` 停在 0。
 - `attached_images` 只給這個模組自己包出處、算那則附了幾張用；各入口叫它共用元件守衛會擋：數幾張用
@@ -74,6 +75,9 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 貼成網址的圖跟附件同一種（ATTACHED）、同一個出處：多一種的話每個講圖的地方都要多認一種；預覽那邊照
   `is_linked_picture` 讓出來，同一張才不會收兩次。
 - 檔名 `SPOILER_` 開頭的附件網址被貼成文字時，Discord 會不會遮起來沒核對：`spoilers=False` 保守不收。
+- 同一張貼成網址的圖照網址認（拿掉 Discord 的簽章參數）：群友收藏的 GIF 一張會貼好幾次，每則都抓的話，拆成一幀的圖
+  會佔滿額度、多幀的後幾則被動圖名額擋下、說成沒看到。抓不到的不再抓第二次：同一個網址第二次多半也抓不到。附件不認
+  同一張：每次上傳都是另一個檔。
 """
 from __future__ import annotations
 
@@ -84,12 +88,12 @@ import inspect
 import logging
 import shutil
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from utils.link_fix import TWEET_LINK_RE
 from utils.media_probe import probe_duration, run_media_tool
@@ -348,13 +352,15 @@ async def download_images(session, urls, *, limit: int, max_bytes: int = 5 * 102
 
 @dataclass(frozen=True)
 class RemoteImage:
-    """網路上的一張圖：Discord 媒體代理的網址（能要縮小版）、原檔網址、原圖寬高（不知道是 None）、會不會動。"""
+    """網路上的一張圖：Discord 媒體代理的網址（能要縮小版）、原檔網址、原圖寬高（不知道是 None）、會不會動，
+    以及認「同一張」的鍵（貼成網址的圖才有，見 `attached_images`）。"""
 
     proxy_url: str | None
     url: str | None
     width: int | None = None
     height: int | None = None
     animated: bool = False
+    same: str | None = None
 
 
 @dataclass(frozen=True)
@@ -538,17 +544,36 @@ def is_spoiler(att) -> bool:
             or bool(getattr(getattr(att, "flags", None), "spoiler", False)))
 
 
+#: Discord 附件網址的簽章參數：同一個檔每次讀到的簽章不同，認「同一張」時拿掉
+_SIGNATURE_PARAMS = ("ex", "is", "hm")
+
+
+def _same_picture(url: str | None) -> str | None:
+    """貼成網址的圖認「同一張」的鍵：貼的網址拿掉 Discord 的簽章參數（主機小寫、路徑、其他參數照原樣）；沒有網址回 None。"""
+    if not url:
+        return None
+    parts = urlsplit(url)
+    query = urlencode([(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                       if key not in _SIGNATURE_PARAMS])
+    return parts.netloc.lower() + parts.path + (f"?{query}" if query else "")
+
+
 def _spoiler_name(embed) -> bool:
     """貼成網址的圖，網址的檔名是 `SPOILER_` 開頭（別人標成暴雷的附件，網址被當文字貼上）。"""
     return urlsplit(getattr(embed, "url", None) or "").path.rsplit("/", 1)[-1].startswith("SPOILER_")
 
 
+def _linked_image(embed, image: RemoteImage) -> RemoteImage:
+    """貼成網址的圖：嵌入上那張圖（`image`）帶上認同一張的鍵。"""
+    return replace(image, same=_same_picture(getattr(embed, "url", None)))
+
+
 def attached_images(msg, *, spoilers: bool = True) -> list[RemoteImage]:
-    """這則訊息貼的圖換成 `RemoteImage`，還沒抓：附件在前（兩個網址都沒有的跳過），貼成網址的圖在後（從嵌入抓）。
-    `spoilers=False` 時標成暴雷的附件、檔名 `SPOILER_` 開頭的網址圖不給。"""
+    """這則訊息貼的圖換成 `RemoteImage`，還沒抓：附件在前（兩個網址都沒有的跳過），貼成網址的圖在後（從嵌入抓、帶
+    認同一張的鍵）。`spoilers=False` 時標成暴雷的附件、檔名 `SPOILER_` 開頭的網址圖不給。"""
     images = [image for att in vision_attachments(msg)
               if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
-    images += [image for embed in _linked_pictures(msg)
+    images += [_linked_image(embed, image) for embed in _linked_pictures(msg)
                if (spoilers or not _spoiler_name(embed)) and (image := remote_image(embed_media(embed))) is not None]
     return images
 
@@ -562,6 +587,7 @@ class Picture:
     role: str
     kind: str
     clue: str = ""      # 圖片清單上多講的一句（認得出這張的線索）
+    same: str | None = None     # 認同一張的鍵（貼成網址的圖才有）
 
 
 @dataclass
@@ -659,14 +685,15 @@ class PictureGroup:
 
 class Gathered:
     """一輪收圖的進度：額度、收到的圖（`pictures`，順序就是送給模型的順序）、處理過的出處（`sources`：抓不到幾張
-    `missed`、有沒有太大 `too_big` 記在上面）、收過的那幾則。分兩次收的（插話先只收最新那則決定要不要往下做）把
-    同一份交給下一次 `gather_pictures` 就接著收，收過的照樣跳過。"""
+    `missed`、有沒有太大 `too_big` 記在上面）、收過的那幾則、抓過的同一張。分兩次收的（插話先只收最新那則決定要不要
+    往下做）把同一份交給下一次 `gather_pictures` 就接著收，收過的照樣跳過。"""
 
     def __init__(self, budget: PictureBudget) -> None:
         self.budget = budget
         self.pictures: list[Picture] = []
         self.sources: list[PictureSource] = []
         self._taken: set[tuple[Any, str]] = set()     # (訊息 id, 種類)
+        self._same: set[str] = set()                  # 這一輪抓過的同一張（不論抓到沒）
 
     def _first_time(self, source: PictureSource) -> bool:
         """這則的這種圖第一次碰到就記下、回 True；收過回 False。沒有訊息的出處（附圖選項、問題裡的圖）不記，一律算第一次。"""
@@ -714,19 +741,24 @@ async def _take(got: Gathered, source: PictureSource, connection: _Connection) -
 
     收得下才抓（先抓 Discord 代理的縮小版、不行才抓原檔；動圖拆成幾張關鍵幀，後端直接吃 gif 只讀得到第一幀）。抓不到的
     記在出處的 `missed`（有一張是太大就標 `too_big`）；額度滿了的不抓、不算沒抓到。抓不到的到了 `budget.misses` 之後，
-    收得下的也不抓、記成沒抓到：呼叫端照它跟模型講那則有圖沒看到。
+    收得下的也不抓、記成沒抓到：呼叫端照它跟模型講那則有圖沒看到。同一張貼成網址的圖這一輪抓過（不論抓到沒）就跳過，
+    不算額度、不算沒抓到。
     """
     if not (source.remote or source.ready) or not got._first_time(source):
         return
     got.sources.append(source)
     budget = got.budget
     for image in source.remote:
+        if image.same is not None and image.same in got._same:
+            continue
         max_frames = budget.frames_for(image)
         if not max_frames:
             continue
         if budget.gave_up:
             source.missed += 1
             continue
+        if image.same is not None:
+            got._same.add(image.same)
         # 叫的時候才找 fetch_for_vision：測試換掉這個模組上的 fetch_for_vision 就換得到，不會真的連網
         fetched = await fetch_for_vision(connection.open(), image, max_frames=max_frames)
         if not fetched.frames:
@@ -735,7 +767,7 @@ async def _take(got: Gathered, source: PictureSource, connection: _Connection) -
             budget.missed()
             continue
         budget.take(fetched.frames)
-        got.pictures.append(Picture(fetched.frames, source.message, source.role, source.kind, source.clue))
+        got.pictures.append(Picture(fetched.frames, source.message, source.role, source.kind, source.clue, image.same))
     for frame in source.ready:
         if budget.full:
             break
@@ -867,6 +899,15 @@ def partly_attached(pictures: list[Picture], position: int) -> str:
 
 def unseen_pictures(labelled: Iterable[tuple[str, Any]], pictures: Iterable[Picture]) -> list[str]:
     """`labelled` 是 (那則在提示詞裡的稱呼, 訊息)：回貼了圖（附件或貼成網址的圖）、這次那則貼的圖卻一張都沒附上的那幾則
-    的稱呼，照原順序。"""
+    的稱呼，照原順序。那則貼的每一張都跟收到的圖是同一張（同一個網址連貼）的不算：模型看過那張，看得到兩行網址一樣。"""
+    pictures = list(pictures)
     attached = {getattr(picture.source, "id", None) for picture in pictures if picture.kind == ATTACHED}
-    return [label for label, msg in labelled if posted_pictures(msg) and getattr(msg, "id", None) not in attached]
+    seen = {picture.same for picture in pictures if picture.same is not None}
+
+    def unseen(msg) -> bool:
+        if not posted_pictures(msg) or getattr(msg, "id", None) in attached:
+            return False
+        images = attached_images(msg)
+        return not (images and all(image.same in seen for image in images))
+
+    return [label for label, msg in labelled if unseen(msg)]

@@ -25,7 +25,7 @@
 最多等 3 秒，放了一陣子的不等。
 貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算那則貼的圖：各組照貼的圖收（被 @ 的人在聊天紀錄裡貼過就不往前讀、
 往前讀到的也收、最新那則、被回覆那則的算「貼的」不算預覽、只抓一次），等完才長出來的照樣收（排在被回覆那則前面）、抓不到照樣標；
-沒收到的照「這次沒附」講；抓不到兩張就不再抓；自發插話的內容閘照舊只認附件（只貼圖片網址的不叫醒她）。
+沒收到的照「這次沒附」講；同一個網址連貼幾則只抓一次、另外幾則不佔額度、不說成沒附；抓不到兩張就不再抓；自發插話的內容閘照舊只認附件（只貼圖片網址的不叫醒她）。
 被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由；
 聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）抓不到時，在最新那則後面講是誰幾點貼的、怎麼找到的、那則寫什麼。
 有附圖就給圖片清單：每張是誰、在哪一則貼的（發問的這則／聊天紀錄第幾行／更早的一則）、動圖是同一張的幾幀、
@@ -1316,6 +1316,28 @@ class PassFlowTests(unittest.TestCase):
         line = self._list()[1]
         self.assertTrue(line.startswith("・第 1～4 張：聊天紀錄 #1，某人#"), line)
         self.assertTrue(line.endswith("貼的動圖，同一張圖照時間順序的 4 幀（發問的這則 @ 了貼的人）"), line)
+
+    def test_the_same_link_pasted_three_times_is_fetched_once(self):
+        """乙把同一個網址連貼三則（最新那則帶簽章參數；縮圖網址每則都不同）：只抓一次，另外兩則不佔額度、不說成沒附，
+        剩下的額度給他別張圖。幾乎不動、拆成一幀的 GIF 與會動的都一樣。"""
+        attached = _message("", author_id=MENTIONED, mid=6100, attachments=[_att(6100)],
+                            created_at=NOW - timedelta(minutes=5))
+        thumbs = [f"https://media.discordapp.net/attachments/1/2/cat.gif?ex={n}" for n in (1, 2, 3)]
+        urls = [GIF_URL, GIF_URL, f"{GIF_URL}?ex=69&is=68&hm=ab"]
+        self.window = [attached, *(_message(url, author_id=MENTIONED, mid=6101 + n, embeds=[_linked(thumb, url=url)],
+                                            created_at=NOW - timedelta(minutes=3 - n))
+                                   for n, (url, thumb) in enumerate(zip(urls, thumbs)))]
+        self.images[6100] = ["ATT"]
+        for frames in (["G"], ["F1", "F2", "F3", "F4"]):
+            with self.subTest(frames=frames):
+                self.llm.generate_reply.reset_mock()
+                self.fetched.clear()
+                self.preview_frames = {thumb: frames for thumb in thumbs}
+                self._run(_message(f"<@{BOT_ID}> <@{MENTIONED}> 貼了什麼"), directed=True)
+                kw = self._generate_kwargs()
+                self.assertEqual([*frames, "ATT"], kw["images"])
+                self.assertEqual([thumbs[2], "att://6100/0"], self.fetched)
+                self.assertNotIn("沒附", kw["image_note"])
 
     def test_a_mentioned_persons_pasted_picture_before_the_chat_window_is_read_back(self):
         self.window = self._chatter(2)

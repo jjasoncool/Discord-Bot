@@ -21,6 +21,9 @@
 貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖：嵌入種類 image、gifv）算這則貼的圖：群友貼的、整則沒有暴雷記號、
 不是 X 貼文、嵌入上拿得到一張圖、Discord 標的格式模型看得懂（沒標的照收），每一條都要成立；不比對訊息文字；附件在前、
 網址圖在後；不收暴雷時檔名 `SPOILER_` 開頭的網址圖也不收（但照樣算貼了圖）；跟預覽同一則時只收一次、算貼的圖。
+同一張貼成網址的圖（網址拿掉 Discord 簽章參數後相同）連貼幾則，一輪只抓一次（抓不到也不再抓），沒去抓的那幾則不算
+額度、不算沒抓到（抓不到的次數用完之後才再貼的也一樣），收到了的話也不列成沒附；不同網址各自抓（只拿掉簽章參數，
+其他參數不同的是不同網址）。
 收圖表（`gather_pictures`）：表上的出處與組照順序收、None 跳過；組照種類把訊息包成出處（貼的圖照收不收暴雷、預覽照個數與
 跳不跳過 X，預覽那組沒給這兩個在建表時就出錯）、包好的出處保留自己的 role 與線索；同一則同一種圖只收一次（分兩次收也算），
 空的出處不記、不進 sources，也不擋後面收暴雷的那組；收滿就停：組裡之後的不再包、後面的函式不叫、往回讀的不再要下一則而且
@@ -1275,6 +1278,66 @@ class LinkedPictureTests(_FakeFetching):
         got = vision_image.Gathered(vision_image.PictureBudget(1, 1, 9))
         asyncio.run(vision_image.gather_pictures(got, [vision_image.attached_source(msg, "own")]))
         self.assertEqual("那則貼了 2 張，這次只附 1 張", vision_image.partly_attached(got.pictures, 0))
+
+    def _pasted_again(self, mid, url, thumb):
+        return _post(mid, content=url, minute=mid, embeds=[_linked(thumb, url=url, content_type="image/png",
+                                                                   animated=False)])
+
+    def test_the_same_pasted_picture_is_fetched_once_a_round(self):
+        """同一個網址連貼三則（一則帶簽章參數、一則主機大寫）：抓一次，另外兩則不算額度、不列成沒附；不同的網址各自抓。
+        縮圖網址每則都不同（Discord 每次重新簽名），照貼的網址認。"""
+        url = "https://cdn.discordapp.com/attachments/1/2/cat.png"
+        posts = [self._pasted_again(1, f"{url}?ex=69&is=68&hm=ab", "t1"), self._pasted_again(2, url, "t2"),
+                 self._pasted_again(3, "https://CDN.discordapp.com/attachments/1/2/cat.png", "t3"),
+                 self._pasted_again(4, "https://cdn.discordapp.com/attachments/1/2/dog.png", "t4")]
+        self.frames = {f"t{n}": [f"P{n}"] for n in range(1, 5)}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1", "t4"], [url for url, _frames in self.fetched])
+        self.assertEqual([["P1"], ["P4"]], [p.frames for p in got.pictures])
+        self.assertEqual([0, 0, 0, 0], [s.missed for s in got.sources])
+        labelled = [(f"#{m.id}", m) for m in posts]
+        self.assertEqual([], vision_image.unseen_pictures(labelled, got.pictures), "看過同一張的那幾則不算沒附")
+        no_url = _pic_msg(9, "x.png")
+        no_url.attachments[0].url = None
+        self.assertEqual(["#9"], vision_image.unseen_pictures([("#9", no_url)], got.pictures),
+                         "貼了圖卻沒有網址抓的那則照舊算沒附")
+
+    def test_the_same_pasted_picture_that_failed_is_not_tried_again(self):
+        url = "https://cdn.discordapp.com/attachments/1/2/cat.png"
+        posts = [self._pasted_again(1, url, "t1"), self._pasted_again(2, url, "t2")]
+        self.frames = {"t2": ["P2"]}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1"], [url for url, _frames in self.fetched], "第二次多半也抓不到，不再等一次逾時")
+        self.assertEqual([1, 0], [s.missed for s in got.sources])
+        self.assertEqual(["#1", "#2"], vision_image.unseen_pictures([("#1", posts[0]), ("#2", posts[1])], got.pictures),
+                         "沒抓到的同一張不算看過：兩則都算沒附（沒抓到的那則呼叫端另外講）")
+
+    def test_links_that_differ_in_other_parameters_are_different_pictures(self):
+        """只拿掉 Discord 的簽章參數：其他參數不同（`?id=1`、`?id=2`）是兩張圖，各自抓、各自收。"""
+        posts = [self._pasted_again(1, "https://img.example/show.php?id=1&ex=1", "t1"),
+                 self._pasted_again(2, "https://img.example/show.php?id=2&ex=2", "t2")]
+        self.frames = {"t1": ["P1"], "t2": ["P2"]}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1", "t2"], [url for url, _frames in self.fetched])
+        self.assertEqual([], vision_image.unseen_pictures([(f"#{m.id}", m) for m in posts], got.pictures))
+
+    def test_a_picture_taken_earlier_is_no_miss_after_misses_run_out(self):
+        """先收到一張、接著兩張抓不到（抓不到的次數用完）、最後又貼同一張：那則不算沒抓到（她看過那張），只有抓不到的
+        那兩則算。"""
+        url = "https://cdn.discordapp.com/attachments/1/2/cat.png"
+        posts = [self._pasted_again(1, url, "t1"),
+                 self._pasted_again(2, "https://a.example/gone1.png", "t2"),
+                 self._pasted_again(3, "https://a.example/gone2.png", "t3"),
+                 self._pasted_again(4, url, "t4")]
+        self.frames = {"t1": ["P1"]}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9, misses=2))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1", "t2", "t3"], [url for url, _frames in self.fetched])
+        self.assertEqual([0, 1, 1, 0], [s.missed for s in got.sources])
+        self.assertEqual(["#2", "#3"], vision_image.unseen_pictures([(f"#{m.id}", m) for m in posts], got.pictures))
 
     def test_a_message_with_only_a_pasted_picture_is_unseen_when_not_taken(self):
         pasted, plain = _post(1, content=GIF_URL, embeds=[_linked()]), _post(2, content="笑死")
