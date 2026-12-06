@@ -6,7 +6,8 @@
 介面：
 - `run_media_tool(cmd, *, timeout)`：跑一個子行程，回 `ToolResult`（returncode、stdout、stderr、timed_out、ok）；
   逾時砍掉行程、記 warning、不丟例外；執行檔不存在這類啟動失敗丟 OSError。
-- `probe_duration(path, *, timeout=30)`：影片長度（秒）；讀不到、逾時、不是影片回 0。
+- `probe_duration(path, *, timeout=30, input_format=None)`：影片長度（秒）；讀不到、逾時、不是影片回 0。`input_format`
+  指定照哪種格式讀：內容是別人給的檔不要讓 ffprobe 照內容猜，猜成播放清單、concat 這類格式就會去讀別的檔。
 
 規則：
 - 專案裡跑子行程只走 `run_media_tool`（守衛擋自己 `create_subprocess_exec`）：每一處都有逾時、逾時都會收掉行程。
@@ -60,13 +61,13 @@ async def run_media_tool(cmd: Sequence[str], *, timeout: float) -> ToolResult:
     return ToolResult(proc.returncode, stdout, stderr)
 
 
-async def probe_duration(path: str, *, timeout: float = 30) -> float:
+async def probe_duration(path: str, *, timeout: float = 30, input_format: str | None = None) -> float:
     """影片長度（秒）；讀不到、逾時或不是影片回 0。不拋例外，要不要繼續由呼叫端決定。"""
     cmd = [
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
-        str(path),
+        *(("-f", input_format) if input_format else ()), str(path),
     ]
     try:
         result = await run_media_tool(cmd, timeout=timeout)

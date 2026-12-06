@@ -9,11 +9,15 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 `chat_line` 在模組層 import 這個模組，反過來在模組層 import 會看誰先載入而壞掉。
 
 介面：
-- `remote_image(media)`：Discord 的附件或預覽上的圖 → `RemoteImage`（代理網址、原檔網址、寬高、會不會動）。
+- `remote_image(media)`：Discord 的附件或預覽上的圖 → `RemoteImage`（代理網址、原檔網址、寬高、會不會動；推特 GIF 的
+  轉檔網址另記那支 mp4）。
+- `tweet_gif_video(url)`：推特 GIF 的轉檔網址 → 它 `url=` 指的那支 mp4（不是就回 None）；`is_tweet_gif_mp4(url)`：抓那支
+  mp4 時每一跳照它檢查。
 - 讀 Discord 的嵌入（連結預覽也照這幾個判斷）：`embed_media(embed)` 嵌入上的那張圖（交給 `remote_image`）、
   `is_tweet_embed(embed)` X 貼文的嵌入、`has_spoiler_marks(msg)` 整則文字有暴雷記號、`is_linked_picture(msg, embed)`
   這個嵌入是不是貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）。
-- `fetch_for_vision(session, image, max_frames=)`：先抓代理的縮小版、不行才抓原檔 → `VisionFetch`（給模型的圖、是不是太大）。
+- `fetch_for_vision(session, image, max_frames=)`：先抓代理的縮小版、不行才抓原檔 → `VisionFetch`（給模型的圖、是不是太大）；
+  推特 GIF 的轉檔網址只抓那支 mp4、拆成動圖的關鍵幀。
 - `proxy_variant(image)`：向 Discord 媒體代理要的縮小版網址。
 - `vision_frames(data, max_frames)`：下載到的圖 → 動圖的關鍵幀（PNG）或一張靜態圖（JPEG）。
 - `download_images(session, urls, limit=)`：幾個網址各抓一張，縮到長邊 `STATIC_MAX_SIDE`、轉 JPEG（動圖取第一幀）；只用
@@ -35,7 +39,8 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
   `unseen_pictures(labelled, pictures)`（哪幾則有圖卻沒附；同一張收到了的不算）、`missed_note(n)`（沒抓到）。
 
 規則：
-- 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。
+- 抓網路上的圖一律只在記憶體裡：下載、轉檔、交給模型，用完即丟，不寫硬碟。推特 GIF 的 mp4 例外：ffmpeg 要讀檔，
+  寫進暫存資料夾、拆完就刪。
 - 解碼、拆幀是 CPU 工作：`fetch_for_vision`、`download_images` 自己丟到執行緒；直接叫 `vision_frames`、`extract_key_frames` 的 async 呼叫端要自己丟。
 - 一張抓不到只是少一張，不往外丟例外；`fetch_for_vision` 記一行 INFO 說兩邊各是什麼原因。
 - 收圖的額度：張數、其中動圖幾張、總幀數；收得下才抓，抓不到記在那個出處（不算額度；呼叫端可以給抓不到幾張就停手，
@@ -71,7 +76,13 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 預覽那組不給預設的預覽個數、跳不跳過 X：每個入口要的不同，忘了給在建表時就出錯。
 - 貼成網址的圖照 Discord 的嵌入種類認（image、gifv），不照網址：GIF 面板的網址沒有副檔名；`<網址>`、壓掉的預覽沒有
   嵌入，畫面上也不是圖，照種類認都對。不比對訊息文字：群友組不了嵌入，而 Discord 會改寫網址（百分比編碼）。bot 的
-  不算：多半是它自己組的嵌入。格式只看 Discord 標的 `content_type`：直連圖檔都有標，GIF 面板的沒標要照收。
+  不算：多半是它自己組的嵌入。格式只看 Discord 標的 `content_type`：直連圖檔都有標，GIF 面板的沒標要照收。推特 GIF 的
+  轉檔網址例外（見下一條）。
+- 推特 GIF 的轉檔網址（Discord 標成 avif、會動）：模型看不懂 avif，Discord 代理回 401、轉檔服務回 403，改抓 `url=` 指的
+  那支 mp4 用 ffmpeg 拆幀，當貼的動圖收（佔動圖名額、標 `(圖)`）；預覽上的也照這樣抓、照舊算預覽。只收 video.twimg.com
+  的 tweet_video mp4、每一跳都照它檢查：轉檔網址是群友寫的，`url=` 隨便填就能叫 bot 去抓任意網址。抓到的檔照 mp4 讀，
+  不讓 ffmpeg 照內容猜格式。認的是嵌入上那張圖的網址，不比對訊息文字（理由同上一條）。轉檔服務的主機是固定名單：
+  fxtwitter 的 GIF 網址本來就是 webp，照一般的圖抓。
 - 貼成網址的圖跟附件同一種（ATTACHED）、同一個出處：多一種的話每個講圖的地方都要多認一種；預覽那邊照
   `is_linked_picture` 讓出來，同一張才不會收兩次。
 - 檔名 `SPOILER_` 開頭的附件網址被貼成文字時，Discord 會不會遮起來沒核對：`spoilers=False` 保守不收。
@@ -89,6 +100,7 @@ import base64
 import contextlib
 import inspect
 import logging
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field, replace
@@ -100,7 +112,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from utils.link_fix import TWEET_LINK_RE
 from utils.media_probe import probe_duration, run_media_tool
-from utils.safe_fetch import fetch, public_only_session
+from utils.safe_fetch import fetch, public_only_session, public_url
 
 logger = logging.getLogger(__name__)
 
@@ -261,7 +273,8 @@ def fit_for_vision(data: bytes, *, max_side: int = STATIC_MAX_SIDE, quality: int
 
 
 async def video_key_frames(path: str | Path, max_frames: int = DEFAULT_MAX_FRAMES, *, max_side: int = 1280,
-                           sample_frames: int = 12, timeout: float = 60, keyframes_only: bool = True) -> list[bytes]:
+                           sample_frames: int = 12, timeout: float = 60, keyframes_only: bool = True,
+                           input_format: str | None = None) -> list[bytes]:
     """影片 → 關鍵幀（PNG，長邊不超過 `max_side`）；解不開、逾時回空清單。
 
     ffmpeg 只解關鍵畫格（`-skip_frame nokey`）、在整支影片平均取 `sample_frames` 格再交給 `select_key_frames`：
@@ -269,7 +282,8 @@ async def video_key_frames(path: str | Path, max_frames: int = DEFAULT_MAX_FRAME
     所以先輸出成一張張 PNG 再讀回來。CPU 工作（讀檔、挑幀）與暫存資料夾的刪除丟到執行緒，不卡 event loop；建資料夾
     直接做：丟到執行緒的話，剛好在建的時候被取消（插話被新訊息打斷），建好的資料夾沒人收。
     `keyframes_only=False` 每一格都解：推特 GIF 轉成的短片只有頭尾一兩個關鍵畫格，只解關鍵畫格只拿得到一張、
-    看不到動作；這種片又小又短，全部解也快。
+    看不到動作；這種片又小又短，全部解也快。`input_format` 指定照哪種格式讀（ffprobe 與 ffmpeg 都是）：內容是別人給的
+    檔不要讓它照內容猜，猜成播放清單、concat 這類格式就會去讀別的檔。
 
     fps 濾鏡要 `eof_action=pass`：預設會在結尾丟掉最後一個輸入幀，只有一個關鍵畫格的短片（Telegram 的 GIF 轉
     mp4 多半如此，約一成影片）會一張都抽不出來，多個關鍵畫格的也可能漏掉最後一段。縮圖寬高各自不超過 `max_side`、
@@ -277,13 +291,14 @@ async def video_key_frames(path: str | Path, max_frames: int = DEFAULT_MAX_FRAME
     """
     if max_frames < 1:
         return []
-    duration = await probe_duration(str(path))
+    duration = await probe_duration(str(path), input_format=input_format)
     if duration <= 0:
         return []
     tmp = Path(tempfile.mkdtemp(prefix="vision_video_"))
     try:
         cmd = [
-            "ffmpeg", "-v", "error", "-nostdin", *(("-skip_frame", "nokey") if keyframes_only else ()), "-i", str(path),
+            "ffmpeg", "-v", "error", "-nostdin", *(("-skip_frame", "nokey") if keyframes_only else ()),
+            *(("-f", input_format) if input_format else ()), "-i", str(path),
             "-vf", f"fps={sample_frames}/{duration:.3f}:eof_action=pass,"
                    f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease",
             "-frames:v", str(sample_frames), str(tmp / "frame_%03d.png"),
@@ -361,7 +376,8 @@ async def download_images(session, urls, *, limit: int, max_bytes: int = 5 * 102
 @dataclass(frozen=True)
 class RemoteImage:
     """網路上的一張圖：Discord 媒體代理的網址（能要縮小版）、原檔網址、原圖寬高（不知道是 None）、會不會動，
-    以及認「同一張」的鍵（貼成網址的圖才有，見 `attached_images`）。"""
+    認「同一張」的鍵（貼成網址的圖才有，見 `attached_images`），以及這張動圖其實是哪一支短片（推特 GIF 的轉檔網址
+    才有，見 `tweet_gif_video`；有的話只抓這支片、不抓代理與原檔）。"""
 
     proxy_url: str | None
     url: str | None
@@ -369,6 +385,7 @@ class RemoteImage:
     height: int | None = None
     animated: bool = False
     same: str | None = None
+    video: str | None = None
 
 
 @dataclass(frozen=True)
@@ -379,11 +396,45 @@ class VisionFetch:
     too_big: bool = False
 
 
+#: 推特 GIF 的轉檔服務（把 video.twimg.com 上那支 mp4 轉成 avif）：Discord 顯示成一張會動的圖，模型卻看不懂 avif，
+#: Discord 代理與轉檔服務也都不給抓。主機只收這幾個，查得到它們轉的是推特 GIF 才加
+_TWEET_GIF_CONVERTERS = ("gifconvert.vxtwitter.com",)
+#: 轉檔網址裡 `url=` 指的那支推特 GIF：只收這個主機、這個路徑形狀，轉檔網址不能拿來叫 bot 去抓任意網址
+_TWEET_GIF_MP4 = re.compile(r"https://video\.twimg\.com/tweet_video/[A-Za-z0-9_-]+\.mp4")
+
+
+def is_tweet_gif_mp4(url: str) -> bool:
+    """這個網址是不是一支推特 GIF 的 mp4（`https://video.twimg.com/tweet_video/<檔名>.mp4`，沒有帳號密碼、埠、參數）。
+    抓的時候每一跳都照它檢查。"""
+    return isinstance(url, str) and _TWEET_GIF_MP4.fullmatch(url) is not None
+
+
+def tweet_gif_video(url: str | None) -> str | None:
+    """推特 GIF 的轉檔網址（主機在 `_TWEET_GIF_CONVERTERS`、https、沒有帳號密碼、預設埠、`url=` 只有一個而且是推特 GIF
+    的 mp4）→ 那支 mp4 的網址；其他回 None。`url=` 經過百分比編碼的也認。
+
+    轉檔網址本身不會被抓，只拿來認；真正擋住亂抓的是 mp4 的形狀：回的網址照 `is_tweet_gif_mp4` 整串比對過，抓的時候
+    每一跳也照它檢查。
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:          # 連接埠不是數字之類的壞網址
+        return None
+    if (parts.scheme.lower() != "https" or port not in (None, 443) or parts.username is not None
+            or parts.password is not None or (parts.hostname or "") not in _TWEET_GIF_CONVERTERS):
+        return None
+    targets = [value for key, value in parse_qsl(parts.query, keep_blank_values=True) if key == "url"]
+    return targets[0] if len(targets) == 1 and is_tweet_gif_mp4(targets[0]) else None
+
+
 def remote_image(media) -> RemoteImage | None:
     """Discord 的附件或預覽上的圖（`Attachment`、`embed.thumbnail`／`embed.image`）→ `RemoteImage`；兩個網址都沒有回 None。
 
     只讀屬性、不認 discord 的型別（這層不 import discord）。旗標沒標「會動」的 GIF 也當動圖：
-    舊的附件、別的網站的預覽不一定有旗標。
+    舊的附件、別的網站的預覽不一定有旗標。推特 GIF 的轉檔網址記下那支 mp4、當動圖。
     """
     if media is None:
         return None
@@ -392,12 +443,15 @@ def remote_image(media) -> RemoteImage | None:
     if not (proxy_url or url):
         return None
     names = (getattr(media, "filename", None) or "", urlsplit(url or proxy_url).path)
-    animated = (bool(getattr(getattr(media, "flags", None), "animated", False))
+    video = tweet_gif_video(url)
+    animated = (video is not None
+                or bool(getattr(getattr(media, "flags", None), "animated", False))
                 or (getattr(media, "content_type", None) or "").lower() == "image/gif"
                 or any(name.lower().endswith(".gif") for name in names))
     width = getattr(media, "width", None) or None
     height = getattr(media, "height", None) or None
-    return RemoteImage(proxy_url, url, int(width) if width else None, int(height) if height else None, animated)
+    return RemoteImage(proxy_url, url, int(width) if width else None, int(height) if height else None, animated,
+                       video=video)
 
 
 def embed_media(embed):
@@ -440,13 +494,14 @@ def _readable_format(media) -> bool:
 
 def is_linked_picture(msg, embed) -> bool:
     """這則的這個嵌入是不是貼成網址的圖：Discord 把貼上的網址直接顯示成那張圖（種類 image、gifv）、群友貼的、整則沒有
-    暴雷記號、不是 X 貼文、嵌入上拿得到一張圖、格式模型看得懂。收圖照它算成貼的圖，連結預覽照它讓出來。"""
+    暴雷記號、不是 X 貼文、嵌入上拿得到一張圖、格式模型看得懂（或是推特 GIF 的轉檔網址：抓那支 mp4 拆幀）。
+    收圖照它算成貼的圖，連結預覽照它讓出來。"""
     if getattr(embed, "type", None) not in _PICTURE_EMBED_TYPES:
         return False
     if getattr(getattr(msg, "author", None), "bot", False) or has_spoiler_marks(msg) or is_tweet_embed(embed):
         return False
     media = embed_media(embed)
-    return media is not None and _readable_format(media)
+    return media is not None and (_readable_format(media) or tweet_gif_video(getattr(media, "url", None)) is not None)
 
 
 def proxy_variant(image: RemoteImage) -> str | None:
@@ -489,10 +544,12 @@ def _encoded_frames(data: bytes, max_frames: int) -> list[str]:
 _TOO_BIG = "太大"
 
 
-async def _fetch_bytes(session, url: str, *, max_bytes: int, timeout: float) -> tuple[bytes | None, str]:
-    """抓一個網址 → (內容, "")；抓不到回 (None, 原因)。經 `safe_fetch.fetch`：每一跳都檢查、只連公開位址、邊讀邊算大小。"""
+async def _fetch_bytes(session, url: str, *, max_bytes: int, timeout: float,
+                       allowed: Callable[[str], bool] = public_url) -> tuple[bytes | None, str]:
+    """抓一個網址 → (內容, "")；抓不到回 (None, 原因)。經 `safe_fetch.fetch`：每一跳都照 `allowed` 檢查、只連公開位址、
+    邊讀邊算大小。"""
     try:
-        got = await fetch(session, url, max_bytes=max_bytes, timeout=timeout)
+        got = await fetch(session, url, allowed=allowed, max_bytes=max_bytes, timeout=timeout)
     except Exception as exc:  # 邊界：一張圖抓不到只是少一張，不擋住回覆
         return None, type(exc).__name__
     return (got.data, "") if got.data is not None else (None, got.reason)
@@ -508,8 +565,12 @@ async def fetch_for_vision(session, image: RemoteImage, *, max_frames: int = DEF
 
     先抓代理的縮小版（`proxy_variant`），代理抓不到、太大或解不開才抓原檔，兩邊上限都是 `max_bytes`。
     兩邊都不行回空的 `frames`、記一行 INFO 寫兩邊各是什麼原因，`too_big` 說是不是有一邊太大。
+    推特 GIF 的轉檔網址（`image.video`）只抓那支 mp4、拆成動圖的關鍵幀（見 `_clip_frames`），不抓代理與原檔：
+    兩邊都不給抓，抓到了也是模型看不懂的 avif。
     拆幀、轉檔丟到執行緒，不卡 event loop（音樂、Discord 連線都在上面）。
     """
+    if image.video is not None:
+        return await _fetch_clip(session, image.video, max_frames=max_frames, max_bytes=max_bytes, timeout=timeout)
     tried: list[str] = []
     too_big = False
     for label, url in (("代理", proxy_variant(image)), ("原檔", image.url)):
@@ -526,6 +587,42 @@ async def fetch_for_vision(session, image: RemoteImage, *, max_frames: int = DEF
         tried.append(f"{label} 解不開")
     logger.info("圖片沒抓到（%s）：%s", "；".join(tried) or "沒有網址", _without_query(image.url or image.proxy_url))
     return VisionFetch([], too_big=too_big)
+
+
+async def _fetch_clip(session, url: str, *, max_frames: int, max_bytes: int, timeout: float) -> VisionFetch:
+    """推特 GIF 的 mp4 → 動圖的關鍵幀；抓不到、太大、拆不出來回空的 `frames`、記一行 INFO。每一跳都只放推特 GIF 的 mp4。"""
+    data, why = await _fetch_bytes(session, url, max_bytes=max_bytes, timeout=timeout, allowed=is_tweet_gif_mp4)
+    if data is not None:
+        frames = await _clip_frames(data, max_frames, timeout=timeout)
+        if frames:
+            return VisionFetch(frames)
+        why = "拆不出幀"
+    logger.info("圖片沒抓到（推特 GIF 影片 %s）：%s", why, url)
+    return VisionFetch([], too_big=why.startswith(_TOO_BIG))
+
+
+async def _clip_frames(data: bytes, max_frames: int, *, timeout: float) -> list[str]:
+    """一支短片（記憶體裡的 mp4）→ 動圖的關鍵幀（base64 的 PNG、長邊 `ANIMATED_MAX_SIDE`）；拆不出來回空清單。
+
+    ffmpeg 要讀檔：寫進暫存資料夾、拆完就刪；資料夾直接建（理由同 `video_key_frames`）。每一格都解
+    （`keyframes_only=False`）：推特 GIF 的片關鍵畫格只有頭尾一兩個。照 mp4 讀（`input_format="mp4"`）：內容是對方給的。
+    """
+    try:
+        folder = Path(tempfile.mkdtemp(prefix="vision_clip_"))
+        clip = folder / "clip.mp4"
+        # 寫檔的執行緒取消不了：被取消時也等它寫完才刪，不然刪到一半它又把檔寫進去
+        writing = asyncio.ensure_future(asyncio.to_thread(clip.write_bytes, data))
+        try:
+            await asyncio.shield(writing)
+            frames = await video_key_frames(clip, max_frames, max_side=ANIMATED_MAX_SIDE, timeout=timeout,
+                                            keyframes_only=False, input_format="mp4")
+        finally:
+            await asyncio.wait([writing])
+            await asyncio.to_thread(shutil.rmtree, folder, True)
+    except Exception as exc:  # 邊界：一張圖拆不出來只是少一張
+        logger.warning("推特 GIF 影片拆幀失敗：%s：%s", type(exc).__name__, exc)
+        return []
+    return [base64.b64encode(frame).decode("ascii") for frame in frames]
 
 
 # ── 一輪收哪些圖：插話、/askai、乾爹串共用 ──────────────────────────────────

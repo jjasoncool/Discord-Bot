@@ -3,7 +3,14 @@
 拆幀的重點不是「拆出幾張」，是**只留變化大的**——反應 gif 常常幾十幀都在原地抖，
 等距抽樣會拿到一疊幾乎一樣的圖，白白吃掉 context 額度（總上限 9 張）。
 影片挑幀預設只解關鍵畫格；要每一格都解時，只有一個關鍵畫格的短片也抽得出動作與最後一段。
-影片挑幀的每幀長邊不超過給的上限（直的、橫的都是），比上限小的不放大；被取消時暫存資料夾不留（剛好在建資料夾時取消也一樣）。
+影片挑幀的每幀長邊不超過給的上限（直的、橫的都是），比上限小的不放大；被取消時暫存資料夾不留（剛好在建資料夾時取消也一樣）；
+指定了格式就照那個格式讀（ffprobe 與 ffmpeg 都是），偽裝成 mp4 的 concat 檔不會被跟著去讀別的檔。
+推特 GIF 的轉檔網址（gifconvert.vxtwitter.com 的 avif，`url=` 指著 video.twimg.com/tweet_video 底下的 mp4）：只認固定的
+轉檔主機、https、沒有帳號密碼、預設埠、`url=` 只有一個而且是推特 GIF 的 mp4（百分比編碼的也認），其他一律不認；認得的
+當動圖、只抓那支 mp4 一次（不抓代理與原檔、每一跳都只放推特 GIF 的 mp4、10 MB 上限），照 mp4 讀、每一格都解，拆成動圖的
+關鍵幀（PNG、長邊 512、最多照給的幀數），暫存的片拆完就刪（取消時也是）；太大、抓不到、拆不出來、拆的時候出任何錯都是
+沒抓到、不丟例外、太大另外標。
+貼的這種網址算這則貼的動圖（`(圖)` 照標、佔動圖名額、名額用完整張不收、算沒附）；bot 轉貼的預覽上有這種圖照預覽抓。
 
 抓圖守的底線：先抓 Discord 代理的縮小版、不行才抓原檔，兩邊上限都是 10 MB；代理的寬高照原圖比例、
 簽章參數原樣留著；動圖給最多 4 張 PNG 關鍵幀（長邊 512），靜態圖給一張 JPEG（長邊 1280）；
@@ -73,7 +80,7 @@ from llm.preprocess.vision_image import (  # noqa: E402
     to_png_first_frame,
 )
 from services.llm_service import _convert_messages_for_openai, _downgrade_images
-from utils import safe_fetch  # noqa: E402
+from utils import media_probe, safe_fetch  # noqa: E402
 from utils.safe_fetch import InternalAddressError, public_addresses, public_only_session  # noqa: E402
 
 try:
@@ -324,6 +331,45 @@ class VideoKeyFrameTests(unittest.TestCase):
         self.assertTrue(any(abs(v - 0xb0) < 25 for v in shades), f"最後一段要看得到：{shades}")
         self.assertEqual(len(shades), len({v // 20 for v in shades}), f"同一張不能送兩次：{shades}")
 
+    def test_a_concat_file_posing_as_mp4_is_not_followed_when_the_format_is_given(self):
+        """concat 檔寫著同資料夾的另一支片：照內容猜格式的話 ffmpeg 會去讀那支（先確認會），指定 mp4 就只是一個壞檔。"""
+        fake = self.folder / "fake.mp4"
+        fake.write_text("ffconcat version 1.0\nfile clip.mp4\nduration 4\n")
+        self.assertTrue(asyncio.run(vision_image.video_key_frames(fake, 4)), "沒指定格式時會被帶去讀別的檔")
+        self.assertEqual([], asyncio.run(vision_image.video_key_frames(fake, 4, input_format="mp4")))
+
+
+class VideoInputFormatTests(unittest.TestCase):
+    """指定了格式，ffprobe 與 ffmpeg 都照它讀（`-f` 放在輸入檔前面）；沒指定照舊不加。"""
+
+    def _commands(self, **kwargs):
+        probes, commands = [], []
+
+        async def duration(path, **probe_kwargs):
+            probes.append(probe_kwargs.get("input_format"))
+            return 3.0
+
+        async def tool(cmd, **_kwargs):
+            commands.append(list(cmd))
+            return media_probe.ToolResult(1, b"", b"")
+
+        with mock.patch.object(vision_image, "probe_duration", duration), \
+                mock.patch.object(vision_image, "run_media_tool", tool):
+            asyncio.run(vision_image.video_key_frames("clip.mp4", 4, **kwargs))
+        return probes, commands[0]
+
+    def test_the_given_format_goes_to_both_tools(self):
+        probes, cmd = self._commands(input_format="mp4")
+        self.assertEqual(["mp4"], probes)
+        at = cmd.index("-f")
+        self.assertEqual("mp4", cmd[at + 1])
+        self.assertLess(at, cmd.index("-i"), "-f 要放在輸入檔前面才管得到它")
+
+    def test_no_format_is_forced_by_default(self):
+        probes, cmd = self._commands()
+        self.assertEqual([None], probes)
+        self.assertNotIn("-f", cmd)
+
 
 def _cancelled_while_making_the_folder(make_work):
     """`make_work()` 回要跑的 coroutine；它建暫存資料夾的那一刻就請求取消、之後的 ffmpeg 永遠不回。回建過的資料夾。"""
@@ -427,6 +473,75 @@ class RemoteImageTests(unittest.TestCase):
     def test_nothing_to_fetch_is_none(self):
         self.assertIsNone(remote_image(SimpleNamespace(proxy_url=None, url=None)))
         self.assertIsNone(remote_image(None))
+
+    def test_a_tweet_gif_conversion_link_is_its_moving_mp4(self):
+        media = SimpleNamespace(url=CONVERT, proxy_url=CONVERT_PROXY, width=476, height=480, content_type="image/avif",
+                                flags=SimpleNamespace(animated=False))
+        self.assertEqual(RemoteImage(CONVERT_PROXY, CONVERT, 476, 480, True, video=MP4), remote_image(media))
+        other = remote_image(SimpleNamespace(url="https://a.example/cat.avif", proxy_url=None, content_type="image/avif"))
+        self.assertEqual((None, False), (other.video, other.animated), "其他 avif 照舊")
+
+
+#: 推特 GIF 的 mp4 與 vxtwitter 把它轉成 avif 的網址（群友從推文複製出來貼的那種）
+MP4 = "https://video.twimg.com/tweet_video/HYDt6_EXUAEBwby.mp4"
+CONVERT = f"https://gifconvert.vxtwitter.com/convert.avif?url={MP4}"
+CONVERT_PROXY = ("https://images-ext-1.discordapp.net/external/abc/https/gifconvert.vxtwitter.com/convert.avif"
+                 "%3Furl%3Dhttps%3A%2F%2Fvideo.twimg.com%2Ftweet_video%2FHYDt6_EXUAEBwby.mp4")
+
+
+class TweetGifLinkTests(unittest.TestCase):
+    """推特 GIF 的轉檔網址：認得的只有固定主機、`url=` 指著推特 GIF 的 mp4 那種；抓的時候每一跳也照同一個形狀檢查。"""
+
+    def test_conversion_links_point_at_their_mp4(self):
+        encoded = ("https://gifconvert.vxtwitter.com/convert.avif?url="
+                   "https%3A%2F%2Fvideo.twimg.com%2Ftweet_video%2FHYDt6_EXUAEBwby.mp4")
+        for url in (CONVERT, encoded, CONVERT.replace("gifconvert", "GIFCONVERT"),
+                    CONVERT.replace("vxtwitter.com/", "vxtwitter.com:443/"),
+                    f"https://gifconvert.vxtwitter.com/convert.avif?w=1&url={MP4}"):
+            with self.subTest(url):
+                self.assertEqual(MP4, vision_image.tweet_gif_video(url))
+
+    def test_anything_else_is_not_taken(self):
+        convert = "https://gifconvert.vxtwitter.com/convert.avif?url="
+        cases = {
+            "別的轉檔主機": f"https://gif.fxtwitter.com/convert.avif?url={MP4}",
+            "像轉檔主機的別人": f"https://gifconvert.vxtwitter.com.evil.example/convert.avif?url={MP4}",
+            "url= 指到別的網域": convert + "https://evil.example/tweet_video/a.mp4",
+            "url= 指到像推特的別人": convert + "https://video.twimg.com.evil.example/tweet_video/a.mp4",
+            "url= 再轉一次": convert + f"https://evil.example/r?to={MP4}",
+            "一般推特影片": convert + "https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/1280x720/a.mp4",
+            "推特影片的另一種": convert + "https://video.twimg.com/amplify_video/1/vid/avc1/720x720/a.mp4",
+            "往上一層": convert + "https://video.twimg.com/tweet_video/../ext_tw_video/a.mp4",
+            "更深一層": convert + "https://video.twimg.com/tweet_video/x/a.mp4",
+            "轉檔網址是 http": CONVERT.replace("https://gifconvert", "http://gifconvert"),
+            "mp4 是 http": convert + "http://video.twimg.com/tweet_video/a.mp4",
+            "轉檔網址帶帳密": CONVERT.replace("https://", "https://u:p@", 1),
+            "轉檔網址帶空的帳密": CONVERT.replace("https://", "https://@", 1),
+            "mp4 帶帳密": convert + "https://u@video.twimg.com/tweet_video/a.mp4",
+            "轉檔網址走別的埠": CONVERT.replace("vxtwitter.com/", "vxtwitter.com:8443/"),
+            "轉檔網址的埠壞掉": CONVERT.replace("vxtwitter.com/", "vxtwitter.com:abc/"),
+            "mp4 走別的埠": convert + "https://video.twimg.com:8443/tweet_video/a.mp4",
+            "沒有 url=": "https://gifconvert.vxtwitter.com/convert.avif",
+            "別的參數名": f"https://gifconvert.vxtwitter.com/convert.avif?URL={MP4}",
+            "兩個 url=": f"{CONVERT}&url={MP4}",
+            "不是 mp4": convert + "https://video.twimg.com/tweet_video/a.webm",
+            "mp4 後面還有": convert + "https://video.twimg.com/tweet_video/a.mp4.exe",
+            "mp4 帶參數": convert + "https://video.twimg.com/tweet_video/a.mp4?tag=1",
+            "全形字": convert + "https://ｖideo.twimg.com/tweet_video/a.mp4",
+            "反斜線": convert + "https://video.twimg.com\\@evil.example/tweet_video/a.mp4",
+        }
+        for name, url in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(vision_image.tweet_gif_video(url), url)
+        for url in (None, "", 3):
+            self.assertIsNone(vision_image.tweet_gif_video(url))
+
+    def test_only_tweet_gif_mp4s_may_be_fetched(self):
+        self.assertTrue(vision_image.is_tweet_gif_mp4(MP4))
+        for url in ("https://evil.example/tweet_video/a.mp4", "https://video.twimg.com/ext_tw_video/1/a.mp4",
+                    "http://video.twimg.com/tweet_video/a.mp4", "https://video.twimg.com/tweet_video/a.mp4?x=1",
+                    "https://VIDEO.twimg.com/tweet_video/a.mp4", None):
+            self.assertFalse(vision_image.is_tweet_gif_mp4(url), url)
 
 
 class EmbedReadingTests(unittest.TestCase):
@@ -857,6 +972,99 @@ class FetchForVisionTests(unittest.TestCase):
             got = _fetch(_Session(proxy=_Resp(body=_png())), _image())
         self.assertEqual(len(got.frames), 1)
         self.assertEqual(threads, [False], "拆幀、轉檔要丟到執行緒，不卡音樂與 Discord 連線")
+
+
+def _clip_image():
+    return RemoteImage(CONVERT_PROXY, CONVERT, 476, 480, True, video=MP4)
+
+
+@unittest.skipUnless(HAS_PIL, "需要 Pillow")
+class TweetGifFetchTests(unittest.TestCase):
+    """推特 GIF 的轉檔網址只抓那支 mp4，交給影片挑幀；拆幀換成假的（記下收到的片、參數、暫存在哪）。"""
+
+    def setUp(self):
+        self.calls = []
+        self.frames = [_png_of((600, 900)), _png_of((600, 900)), _png_of((600, 900))]
+        self.error = None
+
+        async def key_frames(path, max_frames, **kwargs):
+            self.calls.append((Path(path).read_bytes(), max_frames, kwargs, Path(path).parent))
+            if self.error is not None:
+                raise self.error
+            return list(self.frames)[:max_frames]
+
+        patcher = mock.patch.object(vision_image, "video_key_frames", key_frames)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_only_the_mp4_is_fetched_and_its_frames_come_back_as_a_moving_picture(self):
+        site = _Site({MP4: _Page(body=b"MP4")})
+        got = _fetch(site, _clip_image())
+        self.assertEqual([MP4], site.asked, "代理與轉檔網址都不抓")
+        self.assertEqual([base64.b64encode(frame).decode("ascii") for frame in self.frames], got.frames)
+        data, max_frames, kwargs, folder = self.calls[0]
+        self.assertEqual((b"MP4", 4), (data, max_frames))
+        self.assertEqual({"max_side": 512, "keyframes_only": False, "input_format": "mp4"},
+                         {key: kwargs[key] for key in ("max_side", "keyframes_only", "input_format")},
+                         "照動圖的規格、每一格都解、照 mp4 讀")
+        self.assertFalse(folder.exists(), "暫存的片拆完就刪")
+        self.assertEqual(2, len(_fetch(_Site({MP4: _Page(body=b"MP4")}), _clip_image(), max_frames=2).frames))
+
+    def test_nothing_comes_back_when_it_cannot_be_fetched_or_split(self):
+        cases = {
+            "宣告的大小太大": ({MP4: _Page(content_length=MAX_FETCH_BYTES + 1, body=b"MP4")}, None, [], True),
+            "下載下來太大": ({MP4: _Page(body=b"x" * (MAX_FETCH_BYTES + 1))}, None, [], True),
+            "403": ({MP4: _Page(403)}, None, [], False),
+            "轉址到別處": ({MP4: _Page(302, location="https://evil.example/a.mp4")}, None, [], False),
+            "拆不出幀": ({MP4: _Page(body=b"MP4")}, None, None, False),
+            "ffmpeg 叫不起來": ({MP4: _Page(body=b"MP4")}, FileNotFoundError("ffmpeg"), None, False),
+            "拆的時候出了別的錯": ({MP4: _Page(body=b"MP4")}, RuntimeError("壞掉"), None, False),
+        }
+        for name, (pages, error, frames, too_big) in cases.items():
+            with self.subTest(name):
+                self.calls.clear()
+                self.error = error
+                self.frames = frames if frames is not None else []
+                site = _Site(pages)
+                with self.assertLogs(vision_image.logger, "INFO") as logs:
+                    got = _fetch(site, _clip_image())
+                self.assertEqual(([], too_big), (got.frames, got.too_big))
+                self.assertEqual([MP4], site.asked)
+                self.assertIn("推特 GIF 影片", "\n".join(logs.output))
+                if frames == []:
+                    self.assertEqual([], self.calls, "沒抓到就不拆")
+                else:
+                    self.assertFalse(self.calls[0][3].exists(), "拆壞了也要刪暫存的片")
+
+    def test_a_redirect_to_another_tweet_gif_mp4_is_followed(self):
+        other = "https://video.twimg.com/tweet_video/OTHER.mp4"
+        site = _Site({MP4: _Page(302, location=other), other: _Page(body=b"MP4")})
+        self.assertEqual(3, len(_fetch(site, _clip_image()).frames))
+        self.assertEqual([MP4, other], site.asked)
+
+    def test_cancelling_right_when_the_folder_is_made_leaves_nothing(self):
+        made = _cancelled_while_making_the_folder(lambda: vision_image._clip_frames(b"MP4", 4, timeout=20))
+        self.assertEqual(1, len(made))
+        self.assertFalse(made[0].exists(), "取消了也要刪暫存的片")
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and HAS_PIL, "需要 ffmpeg 與 Pillow")
+class TweetGifClipTests(unittest.TestCase):
+    """真的用 ffmpeg 拆：只有一個關鍵畫格的片（推特 GIF 就是這樣）也拆得出好幾幀、看得到最後一段，直的片長邊也是 512。"""
+
+    def test_a_single_keyframe_clip_becomes_several_moving_frames(self):
+        with tempfile.TemporaryDirectory(prefix="vision_clip_test_") as folder:
+            clip = Path(folder) / "clip.mp4"
+            _make_clip(clip, size="360x1280")
+            data = clip.read_bytes()
+        got = _fetch(_Site({MP4: _Page(body=data)}), _clip_image())
+        shades = [_decoded(frame).convert("L").getpixel((5, 5)) for frame in got.frames]
+        self.assertTrue(3 <= len(shades) <= 4, shades)
+        self.assertTrue(any(abs(v - 0xb0) < 25 for v in shades), f"最後一段要看得到：{shades}")
+        for frame in got.frames:
+            with _decoded(frame) as im:
+                self.assertEqual((im.format, im.size), ("PNG", (144, 512)))
+
 
 def _pic_msg(mid, *names):
     """貼了這幾個附件的訊息（網址記著是哪一則的第幾張）。"""
@@ -1480,6 +1688,42 @@ class LinkedPictureTests(_FakeFetching):
         asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", [moving, imgur])]))
         self.assertEqual([("att://1/0", 4), (thumb, 1)], self.fetched)
         self.assertEqual([], vision_image.unseen_pictures([("#1", moving), ("#2", imgur)], got.pictures))
+
+    def _tweet_gif(self, mid, *, bot=False, kind="image"):
+        """貼了推特 GIF 轉檔網址的那則：Discord 顯示成一張會動的 avif（縮圖網址就是貼的網址）。"""
+        return _post(mid, content=CONVERT, bot=bot, embeds=[_linked(CONVERT, kind=kind, url=CONVERT,
+                                                                       content_type="image/avif", animated=True)])
+
+    def test_a_tweet_gif_conversion_link_is_a_moving_posted_picture(self):
+        msg = self._tweet_gif(1)
+        self.assertEqual(1, len(vision_image.posted_pictures(msg)))
+        self.assertEqual("(圖)", chat_line.image_marker(msg))
+        self.assertEqual([(MP4, True)], [(i.video, i.animated) for i in vision_image.attached_images(msg)])
+        self.frames = {CONVERT: ["T1", "T2", "T3"]}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.attached_source(msg, "own")]))
+        self.assertEqual([(CONVERT, 4)], self.fetched)
+        self.assertEqual([("own", "attached", ["T1", "T2", "T3"])], [(p.role, p.kind, p.frames) for p in got.pictures])
+        self.assertEqual([], chat_line.preview_images(msg, limit=2), "貼的圖讓出來，不再當預覽抓一次")
+        other = _post(2, content=CONVERT.replace("tweet_video", "ext_tw_video"), embeds=[_linked(
+            CONVERT.replace("tweet_video", "ext_tw_video"), url=CONVERT, content_type="image/avif")])
+        self.assertEqual(([], ""), (vision_image.posted_pictures(other), chat_line.image_marker(other)),
+                         "其他 avif 照舊不算")
+
+    def test_a_tweet_gif_is_left_out_once_the_moving_slot_is_used(self):
+        self.frames = {"att://1/0": ["A1", "A2"], CONVERT: ["T1", "T2", "T3"]}
+        moving, clip = _post(1, "a.gif"), self._tweet_gif(2)
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", [moving, clip])]))
+        self.assertEqual([("att://1/0", 4)], self.fetched)
+        self.assertEqual(["#2"], vision_image.unseen_pictures([("#1", moving), ("#2", clip)], got.pictures))
+
+    def test_a_tweet_gif_on_the_bots_repost_stays_a_preview(self):
+        repost = self._tweet_gif(1, bot=True, kind="rich")
+        repost.content = "https://vxtwitter.com/a/status/1"
+        self.assertEqual([], vision_image.posted_pictures(repost))
+        self.assertEqual([(MP4, True)], [(i.video, i.animated) for i in chat_line.preview_images(repost, limit=2,
+                                                                                                skip_tweets=False)])
 
     def test_a_message_with_only_a_pasted_picture_is_unseen_when_not_taken(self):
         pasted, plain = _post(1, content=GIF_URL, embeds=[_linked()]), _post(2, content="笑死")
