@@ -2,7 +2,7 @@
 
 拆幀的重點不是「拆出幾張」，是**只留變化大的**——反應 gif 常常幾十幀都在原地抖，
 等距抽樣會拿到一疊幾乎一樣的圖，白白吃掉 context 額度（總上限 9 張）。
-影片挑幀的每幀長邊不超過給的上限（直的、橫的都是），比上限小的不放大。
+影片挑幀的每幀長邊不超過給的上限（直的、橫的都是），比上限小的不放大；被取消時暫存資料夾不留（剛好在建資料夾時取消也一樣）。
 
 抓圖守的底線：先抓 Discord 代理的縮小版、不行才抓原檔，兩邊上限都是 10 MB；代理的寬高照原圖比例、
 簽章參數原樣留著；動圖給最多 4 張 PNG 關鍵幀（長邊 512），靜態圖給一張 JPEG（長邊 1280）；
@@ -313,6 +313,46 @@ class VideoKeyFrameTests(unittest.TestCase):
                 _make_clip(clip, size=size)
                 frames = asyncio.run(vision_image.video_key_frames(clip, 4, max_side=512))
                 self.assertEqual({expected}, {Image.open(BytesIO(frame)).size for frame in frames})
+
+
+def _cancelled_while_making_the_folder(make_work):
+    """`make_work()` 回要跑的 coroutine；它建暫存資料夾的那一刻就請求取消、之後的 ffmpeg 永遠不回。回建過的資料夾。"""
+    made = []
+    real = tempfile.mkdtemp
+
+    async def main():
+        task = None
+        loop = asyncio.get_running_loop()
+
+        def mkdtemp(*args, **kwargs):
+            made.append(Path(real(*args, **kwargs)))
+            loop.call_soon_threadsafe(task.cancel)
+            return str(made[-1])
+
+        async def duration(*_args, **_kwargs):
+            return 3.0
+
+        async def never(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        with mock.patch.object(tempfile, "mkdtemp", mkdtemp), \
+                mock.patch.object(vision_image, "probe_duration", duration), \
+                mock.patch.object(vision_image, "run_media_tool", never):
+            task = asyncio.ensure_future(make_work())
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(main())
+    return made
+
+
+class FrameTempFolderTests(unittest.TestCase):
+    def test_cancelling_right_when_the_folder_is_made_leaves_nothing(self):
+        made = _cancelled_while_making_the_folder(lambda: vision_image.video_key_frames("clip.mp4", 4))
+        self.assertEqual(1, len(made))
+        self.assertFalse(made[0].exists(), "取消了也要刪暫存資料夾")
 
 
 # ── 抓網路上的圖：先代理的縮小版、不行才抓原檔 ──

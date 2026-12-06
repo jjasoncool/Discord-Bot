@@ -266,7 +266,8 @@ async def video_key_frames(path: str | Path, max_frames: int = DEFAULT_MAX_FRAME
 
     ffmpeg 只解關鍵畫格（`-skip_frame nokey`）、在整支影片平均取 `sample_frames` 格再交給 `select_key_frames`：
     完整解碼 4K 影片要 40 秒，只解關鍵畫格 2 秒。ffmpeg 直接輸出動態 PNG 到管線會產生壞檔（被當成單張），
-    所以先輸出成一張張 PNG 再讀回來。CPU 工作（讀檔、挑幀）與暫存資料夾的建立、刪除丟到執行緒，不卡 event loop。
+    所以先輸出成一張張 PNG 再讀回來。CPU 工作（讀檔、挑幀）與暫存資料夾的刪除丟到執行緒，不卡 event loop；建資料夾
+    直接做：丟到執行緒的話，剛好在建的時候被取消（插話被新訊息打斷），建好的資料夾沒人收。
 
     fps 濾鏡要 `eof_action=pass`：預設會在結尾丟掉最後一個輸入幀，只有一個關鍵畫格的短片（Telegram 的 GIF 轉
     mp4 多半如此，約一成影片）會一張都抽不出來，多個關鍵畫格的也可能漏掉最後一段。縮圖寬高各自不超過 `max_side`、
@@ -277,7 +278,7 @@ async def video_key_frames(path: str | Path, max_frames: int = DEFAULT_MAX_FRAME
     duration = await probe_duration(str(path))
     if duration <= 0:
         return []
-    tmp = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="vision_video_"))
+    tmp = Path(tempfile.mkdtemp(prefix="vision_video_"))
     try:
         cmd = [
             "ffmpeg", "-v", "error", "-nostdin", "-skip_frame", "nokey", "-i", str(path),
