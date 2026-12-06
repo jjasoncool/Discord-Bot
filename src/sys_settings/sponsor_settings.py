@@ -34,6 +34,10 @@ class SponsorSettings(BaseSettings):
     #: 其中最多幾張動圖、所有圖加起來最多幾幀（跟插話一樣：幀多了回得慢，交給 Hermes 時每幀都要預扣）
     image_max_animated: int = 1
     image_max_count: int = 9
+    #: 抓不到幾張就不再抓：外站的網址圖一張抓不到最久要等兩個網址各自逾時，圖床卡住時整輪會被拖好幾分鐘
+    image_max_misses: int = 2
+    #: 他剛貼的連結還沒長出預覽時，讀串前最多等幾秒（貼成網址的圖要等預覽長出來才認得）
+    link_preview_wait_seconds: float = 3.0
     #: 「我的過往對話」一頁幾串
     page_size: int = 10
     #: 串名＝擁有者第一句的前幾個字

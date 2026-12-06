@@ -16,8 +16,12 @@
 - 存進向量庫的文字跟以前一字不差
 - 插話：回 bot 的自動轉貼不算在叫它（內文真的打 @ 才算）；被回覆的轉貼標出原貼者；原訊息的預覽被壓掉時拿轉貼上的；
   降溫閘不把影片標題當成群友在嫌它吵
+- 等預覽（`chat_line.await_link_previews`）：有 X 以外的連結、還沒長出預覽的才等，長出來就停；純文字、只有 X、暴雷、
+  已經有預覽、已經轉貼、按掉預覽、`<網址>` 包起來的不等；幾則一起等時共用一個時限、回等了幾秒；插話在讀聊天紀錄
+  之前等（讀回來的那份不會再變；先貼再 @ 的那則守在 test_ambient_pass_flow）、乾爹串在讀串之前等（守在 test_sponsor）
 - 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
-  （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）
+  （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）；預覽就是那張圖本身的（貼成網址的圖）不給、不佔個數，
+  bot 的自動轉貼的預覽照給、不算貼的圖
 - 標記的意思寫在共用的 system_safety_prompt（`(圖)` 標記也是：有附的照圖片清單、沒講到的就是沒附）
 
 執行：
@@ -442,6 +446,29 @@ class ChatLineTests(unittest.TestCase):
         got = chat_line.preview_images(_msg(1, "https://a https://b https://c", A, embeds=embeds), limit=2)
         self.assertEqual([i.url for i in got], ["https://i/0.jpg", "https://i/1.jpg"])
 
+    def test_a_preview_that_is_the_pasted_picture_itself_is_left_to_the_posted_pictures(self):
+        """貼成網址的圖（嵌入種類 image、gifv）算貼的圖：預覽不給、不佔個數；同一則的網頁預覽照給。"""
+        pasted = _embed(thumbnail="https://media.discordapp.net/attachments/1/2/cat.gif?ex=1",
+                        url="https://cdn.discordapp.com/attachments/1/2/cat.gif")
+        pasted.type = "image"
+        page = _embed(thumbnail="https://i/page.jpg", title="文章", url="https://example.com/page")
+        msg = _msg(1, "https://cdn.discordapp.com/attachments/1/2/cat.gif https://example.com/page", A,
+                   embeds=[pasted, page])
+        self.assertEqual(["https://i/page.jpg"], [i.url for i in chat_line.preview_images(msg, limit=2)])
+        self.assertEqual(["https://i/page.jpg"], [i.url for i in chat_line.preview_images(msg, limit=1)],
+                         "讓出來的不算進一則最多幾個預覽")
+        self.assertEqual(1, len(vision_image.posted_pictures(msg)))
+
+    def test_a_bots_repost_is_still_a_preview_and_not_a_posted_picture(self):
+        """bot 的自動轉貼就算長出 image 種類的嵌入，也照預覽給、不算它貼的圖。"""
+        embed = SimpleNamespace(type="image", url="https://www.vxbilibili.com/video/BV1", title=None, description=None,
+                                image=None, thumbnail=SimpleNamespace(url="https://i.hdslb/a.jpg",
+                                                                      proxy_url="https://images-ext-1.discordapp.net/a.jpg",
+                                                                      content_type="image/jpeg"))
+        repost = _msg(2, "https://www.vxbilibili.com/video/BV1", BOT, embeds=[embed], ref=1)
+        self.assertEqual(["https://i.hdslb/a.jpg"], [i.url for i in chat_line.preview_images(repost, limit=2)])
+        self.assertEqual([], vision_image.posted_pictures(repost))
+
     def test_text_stored_in_the_vector_store_is_unchanged(self):
         self.assertEqual(
             store_chat.compose_persist_text("https://youtu.be/x", [], ["標題 - 描述"]),
@@ -552,32 +579,69 @@ class LinkPreviewContextTests(unittest.TestCase):
         self._ctx(self.original)
         self.assertEqual(self.downloads, [])
 
+
+class AwaitLinkPreviewsTests(unittest.TestCase):
+    """等剛貼的連結長出預覽：訊息物件被 Discord 的更新事件就地改掉，睡一下再看。"""
+
+    def setUp(self):
+        self.sleeps = []
+        self.grow = {}      # 第幾次睡完之後，哪一則長出預覽
+
+        async def fake_sleep(seconds):
+            self.sleeps.append(seconds)
+            for msg in self.grow.pop(len(self.sleeps), ()):
+                msg.embeds = [BILI]   # Discord 的更新事件就地改了訊息物件
+
+        patcher = mock.patch.object(chat_line, "_async_sleep", fake_sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _wait(self, messages, seconds=3.0, **kwargs):
+        return asyncio.run(chat_line.await_link_previews(messages, seconds=seconds, **kwargs))
+
     def test_waits_for_a_late_preview_but_not_for_plain_text_or_x(self):
         late = _Msg(6, "這是什麼 https://youtu.be/x", A)
-        sleeps = []
+        self.grow = {2: [late]}
+        self.assertEqual(self._wait([late]), 1.0)
+        self.assertEqual(len(self.sleeps), 2)
+        for content in ("今天抽卡又歪了", "https://x.com/a/status/2", "||https://youtu.be/x||"):
+            self.sleeps.clear()
+            self.assertEqual(self._wait([_Msg(7, content, A)]), 0.0, content)
+            self.assertEqual(self.sleeps, [], content)
 
-        async def fake_sleep(seconds):
-            sleeps.append(seconds)
-            if len(sleeps) == 2:
-                late.embeds = [BILI]   # Discord 的更新事件就地改了訊息物件
+    def test_a_preview_already_there_or_a_repost_out_is_not_waited_for(self):
+        self.assertEqual(self._wait([_Msg(9, "https://youtu.be/x", A, embeds=[BILI])]), 0.0)
+        msg = _Msg(10, "https://www.bilibili.com/video/BV1", A)
+        self.assertEqual(self._wait([msg], reposted=lambda m: m is msg), 0.0)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self._wait([msg], seconds=1.0, reposted=lambda m: False), 1.0)
 
-        with mock.patch.object(ambient_reply, "_async_sleep", fake_sleep):
-            asyncio.run(ambient_reply._await_link_previews(self.bot, late))
-            self.assertEqual(len(sleeps), 2)
-            for content in ("今天抽卡又歪了", "https://x.com/a/status/2", "||https://youtu.be/x||"):
-                sleeps.clear()
-                asyncio.run(ambient_reply._await_link_previews(self.bot, _Msg(7, content, A)))
-                self.assertEqual(sleeps, [], content)
+    def test_wrapped_links_and_hidden_previews_are_not_waited_for(self):
+        hidden = _Msg(16, "https://youtu.be/x", A)
+        hidden.flags = SimpleNamespace(suppress_embeds=True)
+        self.assertEqual(self._wait([_Msg(15, "這個 <https://a.example>", A), hidden]), 0.0)
+        self.assertEqual(self.sleeps, [])
+        # 包起來的旁邊還有一般的連結、預覽沒按掉的照等
+        shown = _Msg(17, "https://youtu.be/x", A)
+        shown.flags = SimpleNamespace(suppress_embeds=False)
+        self.assertEqual(self._wait([_Msg(18, "<https://a.example> https://youtu.be/y", A)], seconds=1.0), 1.0)
+        self.assertEqual(self._wait([shown], seconds=1.0), 1.0)
+        # 只打了左括號的不算包起來：Discord 照樣長預覽
+        self.assertEqual(self._wait([_Msg(19, "<https://youtu.be/x 看這個", A)], seconds=1.0), 1.0)
 
     def test_gives_up_waiting_after_the_limit(self):
-        sleeps = []
+        self.assertEqual(self._wait([_Msg(8, "https://youtu.be/x", A)], seconds=3.0), 3.0)
+        self.assertAlmostEqual(sum(self.sleeps), 3.0)
 
-        async def fake_sleep(seconds):
-            sleeps.append(seconds)
-
-        with mock.patch.object(ambient_reply, "_async_sleep", fake_sleep):
-            asyncio.run(ambient_reply._await_link_previews(self.bot, _Msg(8, "https://youtu.be/x", A)))
-        self.assertAlmostEqual(sum(sleeps), ambient_reply._SETTINGS.link_preview_wait_seconds)
+    def test_several_messages_share_one_time_limit(self):
+        first, second = _Msg(11, "https://youtu.be/a", A), _Msg(12, "看 https://youtu.be/b", B)
+        self.grow = {2: [first], 4: [second]}
+        self.assertEqual(self._wait([first, second]), 2.0)
+        self.assertEqual(len(self.sleeps), 4)
+        self.sleeps.clear()
+        never = [_Msg(13, "https://youtu.be/c", A), _Msg(14, "https://youtu.be/d", B)]
+        self.assertEqual(self._wait(never, seconds=1.0), 1.0)
+        self.assertEqual(len(self.sleeps), 2, "兩則共用一個時限，不是每則各等")
 
 
 class BackoffTests(unittest.TestCase):
@@ -589,7 +653,7 @@ class BackoffTests(unittest.TestCase):
 
 
 class WiredInTests(unittest.TestCase):
-    """on_message 丟背景跑新的轉貼流程；插話的被回覆那則、最新那則都有接上預覽。"""
+    """on_message 丟背景跑新的轉貼流程；插話的被回覆那則、最新那則都有接上預覽；乾爹串讀串前等預覽。"""
 
     def test_on_message_and_ambient_use_it(self):
         import inspect
@@ -601,8 +665,21 @@ class WiredInTests(unittest.TestCase):
         src = inspect.getsource(ambient_reply._gather_inputs)
         self.assertIn("await _link_preview_context(bot, replied_msg)", src)
         self.assertIn("replied_to_text = rtext + reply_link_note", src)
-        self.assertIn("await _await_link_previews(bot, message)", src)
-        self.assertIn("await _link_preview_context(bot, message)", src)
+        wait = src.index("await await_link_previews([message, *_just_posted(bot, message)],")
+        self.assertIn("reposted=lambda m: _repost_of(bot, m) is not None", src)
+        # 聊天紀錄從 Discord 讀回來之後不會再變：先等再讀
+        self.assertLess(wait, src.index("await _fetch_recent(message, thread_map)"))
+        self.assertEqual(src.count("await_link_previews("), 1)
+
+    def test_the_sponsor_thread_waits_before_reading_the_thread(self):
+        import inspect
+
+        from llm.sponsor import thread_chat
+
+        src = inspect.getsource(thread_chat.ThreadChat._answer)
+        # 讀回來的串之後不會再變：先等再讀
+        self.assertLess(src.index("await await_link_previews(batch, seconds=left)"), src.index("channel.history("))
+        self.assertEqual(src.count("await_link_previews("), 1)
 
     def test_latest_message_carries_its_link_note_exactly_once(self):
         msg = _msg(10, "這是什麼 https://youtu.be/x", A, embeds=[BILI])

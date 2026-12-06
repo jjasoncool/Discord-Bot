@@ -18,7 +18,9 @@
     有附圖就給圖片清單（每張是哪來的、聊天紀錄的照那一行的行首
     「[時間] 名字#尾碼」講，同一個人同一分鐘的幾則再講那則寫了什麼，沒附的那幾行、問題裡被額度擠掉的圖也講），一張都沒附而聊天紀錄有圖時在問題後面講明；交給 Hermes 時圖與清單
     一起進 input；本地接手照帶；每張的出處記在 image_meta 與一行 log；只有附圖選項才縮聊天紀錄；
-    聊天紀錄裡的連結預覽圖（bot 的自動轉貼也在聊天紀錄裡）排在貼的圖後面；bot 不算參與者；抓不到幾張就不再抓；聊天紀錄裡標成暴雷的圖不收
+    聊天紀錄裡的連結預覽圖（bot 的自動轉貼也在聊天紀錄裡）排在貼的圖後面；bot 不算參與者；抓不到幾張就不再抓；聊天紀錄裡標成暴雷的圖不收；
+    貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算那行貼的圖：跟附件一起排在預覽前、清單寫「那行貼的」、
+    只抓一次；格式模型看不懂的網址圖不算、不擠掉附件；檔名 SPOILER_ 開頭的網址圖不收、那行照算沒附
   - 網路搜尋：keyword 模式先查好塞 web_context；tool 模式把工具交給工具輪，不先查；off 兩邊都不做。
     兩種模式都檢查查詢字裡的群友名字，名字來自全伺服器加上發問者與問題裡點名的人的暱稱：設定 record 照查、
     記進回應紀錄；block 不查
@@ -1415,6 +1417,16 @@ def _link_msg(mid, author_id, name, minute, picture):
     return message
 
 
+def _pasted_msg(mid, author_id, name, minute, picture, *, url=None, content_type="image/png", animated=False):
+    """聊天紀錄裡貼成網址的圖：Discord 把貼上的網址直接顯示成那張圖的嵌入，縮圖網址是 pic://<picture>。"""
+    message = _chat_msg(mid, author_id, name, minute, content=url or f"https://cdn.discordapp.com/attachments/1/2/{picture}")
+    message.embeds = [SimpleNamespace(type="image", url=message.content, title=None, description=None, image=None,
+                                      thumbnail=SimpleNamespace(url=f"pic://{picture}", proxy_url=None, width=None,
+                                                                height=None, content_type=content_type,
+                                                                flags=SimpleNamespace(animated=animated)))]
+    return message
+
+
 def _label(message):
     return line_label(message, APP_TZ)
 
@@ -1689,6 +1701,50 @@ class AskaiPictureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lc.ASKAI_SETTINGS.image_max_misses, len(self.fetched))
         self.assertEqual(["pic://gone4", "pic://gone3"], self.fetched, "新的先抓")
         self.assertIn(f"（聊天紀錄裡標 (圖) 的行（{'、'.join(_label(m) for m in posted)}）這次都沒附", h.prompt["prompt"])
+
+    async def test_a_mentioned_persons_pasted_picture_is_one_he_posted(self):
+        """貼成網址的圖算那行貼的：進 @ 到的人那組（不是預覽那組），清單寫「那行貼的」，只抓一次。"""
+        pasted = _pasted_msg(1, 2222, "乙", 1, "shot.png")
+        self.frames = {"pic://shot.png": ["SHOT"]}
+        h = self._harness()
+        h.discord_context = _context_of(pasted, _chat_msg(2, 3333, "丙", 2, content="笑死"))
+        await h.run(question="<@2222> 這是哪裡")
+        self.assertEqual((["SHOT"], ["pic://shot.png"]), (h.prompt["images"], self.fetched))
+        self.assertEqual("mentioned/attached 乙#2222 12:01×1", h.debug_kwargs["image_meta"]["pictures"])
+        self.assertIn(f"・第 1 張：聊天紀錄 {_label(pasted)} 那行貼的\n", h.prompt["image_note"])
+
+    async def test_pasted_pictures_come_before_link_previews(self):
+        """剛貼的網址圖比後來貼的網頁預覽先收（以前它是預覽，排在網頁預覽後面）。"""
+        gif = _pasted_msg(1, 1111, "甲", 1, "cat.gif", content_type="image/gif", animated=True)
+        self.frames = {"pic://cat.gif": ["G1", "G2"], "pic://page": ["PAGE"]}
+        h = self._harness()
+        h.discord_context = _context_of(gif, _link_msg(2, 1111, "甲", 2, "page"))
+        await h.run(question="嗨")
+        self.assertEqual(["G1", "G2", "PAGE"], h.prompt["images"])
+        self.assertIn(f"・第 1～2 張：聊天紀錄 {_label(gif)} 那行貼的動圖，同一張圖照時間順序的 2 幀\n",
+                      h.prompt["image_note"])
+
+    async def test_pasted_pictures_the_model_cannot_read_do_not_crowd_out_attachments(self):
+        """格式模型看不懂的網址圖（Discord 標了 avif）不算貼的圖：不在貼的圖那組用掉抓不到的次數，附件照抓。"""
+        attached = _chat_msg(1, 2222, "乙", 1, "real")
+        avif = [_pasted_msg(mid, 2222, "乙", mid, f"v{mid}.avif", content_type="image/avif") for mid in (2, 3)]
+        self.frames = {"pic://real": ["REAL"]}
+        h = self._harness()
+        h.discord_context = _context_of(attached, *avif)
+        await h.run(question="<@2222> 這些是什麼")
+        self.assertEqual(["REAL"], h.prompt["images"])
+        self.assertEqual("pic://real", self.fetched[0])
+
+    async def test_spoiler_named_pasted_pictures_are_left_out(self):
+        """檔名 SPOILER_ 開頭的附件網址被貼成文字：回答是公開的，不收；那行照樣算貼了圖、這次沒附。"""
+        hidden = _pasted_msg(1, 3333, "丙", 1, "SPOILER_end.png")
+        shown = _pasted_msg(2, 3333, "丙", 2, "fine.png")
+        self.frames = {"pic://SPOILER_end.png": ["S"], "pic://fine.png": ["F"]}
+        h = self._harness()
+        h.discord_context = _context_of(hidden, shown)
+        await h.run(question="上面那些圖在講什麼")
+        self.assertEqual((["F"], ["pic://fine.png"]), (h.prompt["images"], self.fetched))
+        self.assertIn(f"聊天紀錄裡其他標 (圖) 的行（{_label(hidden)}）這次沒附", h.prompt["image_note"])
 
     async def test_pictures_in_the_chat_do_not_shrink_the_chat(self):
         """只有附圖選項才縮聊天紀錄：聊天紀錄裡的圖照收，聊天紀錄照原本的則數送。"""

@@ -2,10 +2,12 @@
 
 架構定位：技術層（`llm/preprocess`），只吃 Discord 訊息物件的欄位（執行時不 import discord）。
   - 上層（誰呼叫）：/askai 的上下文（`llm.retrievers.context_retriever`）與圖片清單（`commands.llm_commands`）、
-    插話（`llm.ambient.ambient_reply`）、乾爹串（`llm.sponsor.thread_chat`：名字、圖的標記與清單）、
+    插話（`llm.ambient.ambient_reply`）、乾爹串（`llm.sponsor.thread_chat`：名字、圖的標記與清單、讀串前等預覽）、
     日記（`llm.ambient.ambient_diary`）、看圖補字典（`llm.preprocess.emoji_autofill`）。
   - 下層（呼叫誰）：`person_anchor`（名字錨點）、`emoji_text_utils`（表情語意化、預覽標記）、`sticker_cache`、
-    `vision_image.vision_attachments`（哪些附件是圖）、`utils.link_fix`（認出 bot 的自動轉貼與 X 的預覽）。
+    `vision_image.posted_pictures`（這則貼了哪些圖）、`vision_image.is_linked_picture`／`embed_media`／`is_tweet_embed`／
+    `has_spoiler_marks`（哪個嵌入就是貼的圖、嵌入上的那張圖、X 的預覽、暴雷：跟收圖同一份）、`utils.link_fix`（認出 bot 的
+    自動轉貼、X 貼文的網址）。
 
 介面：
 - `format_chat_line(msg, tz, …)`：一行聊天紀錄（參數見函式說明）；`fetch_recent_lines(channel, …)`：抓近期訊息組成行。
@@ -23,13 +25,18 @@
 - `is_link_repost(msg)`、`repost_poster(msg)`、`repost_original(msg)`、`repost_note(target)`：bot 的自動轉貼、它替誰轉的、
   它轉的那則原訊息、它的標記。
 - `link_previews(msg, skip_tweets=)`、`preview_images(msg, …)`：Discord 抓到的連結預覽文字與預覽上的圖。
+- `await_link_previews(messages, seconds=, reposted=)`：剛貼的連結 Discord 還沒長出預覽時，等它長出來（回等了幾秒）。
 
 規則：
 - 發話者打的字一字不改；圖、自動轉貼、連結預覽都用標記接在後面（`(圖)`、`（自動轉貼 #N 的連結）`、`[預覽：…]`），
   模型靠標記分得出哪些不是他說的。標記的意思寫在共用的 `system_safety_prompt`。
 - 預覽放在 Discord 實際顯示它的那一則：被 bot 轉過的原訊息預覽已被壓掉，預覽在轉貼那行。
-- 群友的訊息全部預覽都收；bot 自己的訊息只收自動轉貼的（其他是 bot 自己組的 embed，不是連結預覽）。
-- 有暴雷 `||…||` 的訊息不給預覽與縮圖：群友遮起來的東西不先講給模型聽。
+- 群友的訊息全部預覽都收，預覽就是那張圖本身的除外（貼成網址的圖：算貼的圖、標 `(圖)`，預覽的文字照給）；bot 自己的
+  訊息只收自動轉貼的（其他是 bot 自己組的 embed，不是連結預覽）。
+- 有暴雷 `||…||` 的訊息不給預覽與縮圖（`vision_image.has_spoiler_marks`，跟貼成網址的圖同一份）：群友遮起來的東西不先講
+  給模型聽。
+- 等預覽等的是 bot 快取裡那個訊息物件：Discord 的更新事件會就地改掉它，從 Discord 讀回來的那份之後不會再變。
+  睡覺經過 `_async_sleep`，測試換成假的。
 - 句子裡提到（@）的人寫成 `@顯示名#XXXX`，跟行首的發話者分得開；回覆視窗外的那則寫 `↩(較早：誰)`（回的是圖加「的圖」），
   模型才分得出句子裡的「你」在指誰。
 - 預覽裡的 markdown 連結只留文字、方括號換成全形：fixupx 的描述夾著一串按讚轉推的連結，`[`、`]` 也會讓
@@ -37,6 +44,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import tzinfo
@@ -45,7 +53,8 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from llm.preprocess import person_anchor
 from llm.preprocess.emoji_text_utils import preview_marker, preview_text, replace_custom_emoji_with_description
 from llm.preprocess.sticker_cache import get_sticker_text
-from llm.preprocess.vision_image import RemoteImage, remote_image, vision_attachments
+from llm.preprocess.vision_image import (RemoteImage, embed_media, has_spoiler_marks, is_linked_picture, is_tweet_embed,
+                                         posted_pictures, remote_image)
 from utils.link_fix import TWEET_LINK_RE, is_repost_text
 
 if TYPE_CHECKING:  # 僅型別註解用；runtime 不依賴 discord（保持 leaf 輕量）
@@ -149,12 +158,12 @@ def semantic_message_text(msg: discord.Message) -> str:
 
 
 def image_marker(msg) -> str:
-    """訊息帶了幾張圖 → `(圖)` / `(圖×N)`；沒帶就空字串。
+    """訊息貼了幾張圖（附件與貼成網址的圖）→ `(圖)` / `(圖×N)`；沒貼就空字串。
 
     有文字又有圖的訊息本來不會在 chat_history 留下任何痕跡（只印得出文字），模型從
     vision payload 收到圖、卻不知道那張圖掛在哪一行——多人同時貼圖時就會安錯人。
     """
-    n = len(vision_attachments(msg))
+    n = len(posted_pictures(msg))
     if not n:
         return ""
     return "(圖)" if n == 1 else f"(圖×{n})"
@@ -242,7 +251,7 @@ def _preview_source_ok(msg) -> bool:
     author = getattr(msg, "author", None)
     if getattr(author, "bot", False) and not is_link_repost(msg):
         return False
-    return "||" not in (getattr(msg, "content", "") or "")
+    return not has_spoiler_marks(msg)
 
 
 def _plain(text: Optional[str]) -> Optional[str]:
@@ -251,10 +260,6 @@ def _plain(text: Optional[str]) -> Optional[str]:
     text = _MD_LINK_RE.sub(r"\1", text).replace("**", "")
     text = " ".join(text.split())
     return text.replace("[", "［").replace("]", "］")
-
-
-def _is_tweet_embed(embed) -> bool:
-    return bool(TWEET_LINK_RE.match(getattr(embed, "url", None) or ""))
 
 
 def link_previews(msg, *, skip_tweets: bool = False) -> list[str]:
@@ -266,7 +271,7 @@ def link_previews(msg, *, skip_tweets: bool = False) -> list[str]:
         return []
     out: list[str] = []
     for embed in getattr(msg, "embeds", None) or []:
-        if skip_tweets and _is_tweet_embed(embed):
+        if skip_tweets and is_tweet_embed(embed):
             continue
         text = preview_text(_plain(getattr(embed, "title", None)), _plain(getattr(embed, "description", None)))
         if text:
@@ -276,6 +281,7 @@ def link_previews(msg, *, skip_tweets: bool = False) -> list[str]:
 
 def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteImage]:
     """連結預覽上的圖，一個預覽取一張（縮圖優先，沒有才拿大圖），最多 `limit` 個預覽；X 預設跳過（理由同上）。
+    預覽就是那張圖本身的（`is_linked_picture`）不給、不佔個數：那是貼的圖，收圖那邊照貼的圖收。
 
     代理與原檔網址都交出去，先抓哪個由 `fetch_for_vision` 決定。
     """
@@ -283,16 +289,51 @@ def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteI
         return []
     images: list[RemoteImage] = []
     for embed in getattr(msg, "embeds", None) or []:
-        if skip_tweets and _is_tweet_embed(embed):
+        if is_linked_picture(msg, embed) or (skip_tweets and is_tweet_embed(embed)):
             continue
-        for part in (getattr(embed, "thumbnail", None), getattr(embed, "image", None)):
-            image = remote_image(part)
-            if image is not None:
-                images.append(image)
-                break
+        image = remote_image(embed_media(embed))
+        if image is not None:
+            images.append(image)
         if len(images) >= limit:
             break
     return images
+
+
+_URL_RE = re.compile(r"https?://\S+")
+#: 用 `<>` 包起來的網址：Discord 不替它長預覽
+_WRAPPED_URL_RE = re.compile(r"<https?://[^\s>]+>")
+#: 等連結長出預覽時多久看一次（訊息物件會被 Discord 的更新事件就地改掉，只要重看）
+_PREVIEW_POLL_SECONDS = 0.5
+_async_sleep = asyncio.sleep
+
+
+def _waits_for_preview(msg, reposted: Optional[Callable[[object], bool]]) -> bool:
+    """這則有（X 以外的）連結、Discord 卻還沒長出預覽。暴雷的不等：本來就不給預覽；按掉預覽的、`<網址>` 包起來的
+    不等：Discord 不會替它們長，等了只是白等到時限。"""
+    content = getattr(msg, "content", "") or ""
+    if (has_spoiler_marks(msg) or getattr(msg, "embeds", None)
+            or getattr(getattr(msg, "flags", None), "suppress_embeds", False)):
+        return False
+    urls = _URL_RE.findall(_WRAPPED_URL_RE.sub(" ", content))
+    if not urls or all(TWEET_LINK_RE.match(u) for u in urls):
+        return False
+    return not (reposted is not None and reposted(msg))
+
+
+async def await_link_previews(messages: list, *, seconds: float,
+                              reposted: Optional[Callable[[object], bool]] = None) -> float:
+    """這幾則裡還有（X 以外的）連結、Discord 卻還沒長出預覽的，等到都長出來或 `seconds` 秒（共用一個時限，不是每則
+    各等）；回等了幾秒。Discord 抓預覽要一兩秒，不等的話模型只看得到網址。
+
+    `reposted(msg)` 回 True 的那則不等（插話：bot 的自動轉貼已經出來，原訊息的預覽會被壓掉）。有暴雷記號的、已經有
+    預覽的、按掉預覽的（`flags.suppress_embeds`）、`<網址>` 包起來的不等。要等的是 bot 快取裡那個訊息物件（從 Discord
+    讀回來的那份不會再變）。
+    """
+    waited = 0.0
+    while waited < seconds and any(_waits_for_preview(m, reposted) for m in messages):
+        await _async_sleep(_PREVIEW_POLL_SECONDS)
+        waited += _PREVIEW_POLL_SECONDS
+    return waited
 
 
 def format_chat_line(

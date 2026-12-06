@@ -10,11 +10,21 @@
 主機寫成內部 IP 的不連；只看開頭的可以只讀前一段；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）；
 要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，只挑桌機的識別字串、產生器只建一次，沒裝 fake_useragent 也給得出識別字串。
 下載來的檔案縮圖時只用限定的格式開。
+讀 Discord 的嵌入（連結預覽共用）：嵌入上的圖縮圖有網址就拿縮圖、沒有才拿大圖；X 貼文照嵌入的網址認；整則文字有 `||`
+就算有暴雷記號。
 一輪收哪些圖（插話、/askai、乾爹串共用）：張數、動圖、總幀數三個上限，動圖還有名額時每張照動圖抓、名額用完標了會動的
-不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手；已經在手上的
+不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手（之後收得下的
+也記成沒抓到，動圖名額用完的不算）；已經在手上的
 一張算一張；要的話標成暴雷的附件不給；沒有要抓的不開連線、
 開了一定關；抓圖函式在叫的時候才找（測試換得到）。圖片清單照送出去的幀編號；那則貼的比附上的多要講；哪幾則有圖卻沒附
-只認附件。
+只認貼的圖。
+貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖：嵌入種類 image、gifv）算這則貼的圖：群友貼的、整則沒有暴雷記號、
+不是 X 貼文、嵌入上拿得到一張圖、Discord 標的格式模型看得懂（沒標的照收），每一條都要成立；不比對訊息文字；附件在前、
+網址圖在後；不收暴雷時檔名 `SPOILER_` 開頭的網址圖也不收（但照樣算貼了圖）；跟預覽同一則時只收一次、算貼的圖。
+同一張貼成網址的圖（網址拿掉 Discord 簽章參數後相同）連貼幾則，一輪只抓一次（抓不到也不再抓），沒去抓的那幾則不算
+額度、不算沒抓到（抓不到的次數用完之後才再貼的也一樣），收到了的話也不列成沒附；不同網址各自抓（只拿掉簽章參數，
+其他參數不同的是不同網址）。GIF 面板的圖（gifv）算成貼的圖時當動圖要（縮圖會動卻沒標），
+動圖名額用完時整張不收、算沒附；縮圖標成 jpeg、png 的（imgur）照旗標，動圖名額用完照樣收一幀；預覽照旗標，不補。
 收圖表（`gather_pictures`）：表上的出處與組照順序收、None 跳過；組照種類把訊息包成出處（貼的圖照收不收暴雷、預覽照個數與
 跳不跳過 X，預覽那組沒給這兩個在建表時就出錯）、包好的出處保留自己的 role 與線索；同一則同一種圖只收一次（分兩次收也算），
 空的出處不記、不進 sources，也不擋後面收暴雷的那組；收滿就停：組裡之後的不再包、後面的函式不叫、往回讀的不再要下一則而且
@@ -43,7 +53,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from llm.preprocess import vision_image  # noqa: E402
+from llm.preprocess import chat_line, vision_image  # noqa: E402
 from llm.preprocess.vision_image import (  # noqa: E402
     MAX_FETCH_BYTES,
     RemoteImage,
@@ -326,6 +336,35 @@ class RemoteImageTests(unittest.TestCase):
     def test_nothing_to_fetch_is_none(self):
         self.assertIsNone(remote_image(SimpleNamespace(proxy_url=None, url=None)))
         self.assertIsNone(remote_image(None))
+
+
+class EmbedReadingTests(unittest.TestCase):
+    """讀 Discord 嵌入的三個判斷：連結預覽照這幾個認，認法只有一份。"""
+
+    def test_the_thumbnail_comes_first_and_the_large_image_only_without_it(self):
+        thumb = SimpleNamespace(url="https://a/t.jpg", proxy_url=None)
+        proxied = SimpleNamespace(url=None, proxy_url="https://media/t.jpg")
+        large = SimpleNamespace(url="https://a/big.jpg", proxy_url="https://media/big.jpg")
+        empty = SimpleNamespace(url=None, proxy_url=None)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=thumb, image=large)), thumb)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=proxied, image=large)), proxied)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=empty, image=large)), large)
+        self.assertIs(vision_image.embed_media(SimpleNamespace(thumbnail=None, image=large)), large)
+        self.assertIsNone(vision_image.embed_media(SimpleNamespace(thumbnail=empty, image=empty)))
+        self.assertIsNone(vision_image.embed_media(SimpleNamespace()))
+
+    def test_x_posts_are_known_by_the_embed_url(self):
+        for url in ("https://x.com/a/status/2", "https://fixupx.com/a/status/2", "https://twitter.com/a/status/2"):
+            self.assertTrue(vision_image.is_tweet_embed(SimpleNamespace(url=url)), url)
+        for url in ("https://youtu.be/x", "https://x.com/a", None):
+            self.assertFalse(vision_image.is_tweet_embed(SimpleNamespace(url=url)), url)
+        self.assertFalse(vision_image.is_tweet_embed(SimpleNamespace()))
+
+    def test_spoiler_marks_anywhere_in_the_text(self):
+        self.assertTrue(vision_image.has_spoiler_marks(SimpleNamespace(content="看 ||https://youtu.be/x||")))
+        self.assertFalse(vision_image.has_spoiler_marks(SimpleNamespace(content="a | b https://youtu.be/x")))
+        self.assertFalse(vision_image.has_spoiler_marks(SimpleNamespace(content=None)))
+        self.assertFalse(vision_image.has_spoiler_marks(SimpleNamespace()))
 
 
 class DownloadImageTest(unittest.TestCase):
@@ -817,21 +856,24 @@ class CollectPicturesTests(_FakeFetching):
         self.assertEqual(0, sources[2].missed, "沒抓的不算沒抓到")
 
     def test_fetching_stops_after_the_allowed_misses(self):
-        """抓不到的到了 `misses` 就不再抓（一張抓不到最久要等兩個網址的逾時）；之後的不算沒抓到，已經在手上的照收。"""
+        """抓不到的到了 `misses` 就不再抓（一張抓不到最久要等兩個網址的逾時）；之後收得下的算沒抓到（呼叫端要跟模型講
+        那則有圖沒看到），動圖名額用完的照舊不算；已經在手上的照收。"""
         self.frames = {"ok": ["OK"], "late": ["L"]}
         first = vision_image.PictureSource("甲", "own", vision_image.ATTACHED,
                                            remote=[RemoteImage(None, "gone1"), RemoteImage(None, "ok"),
                                                    RemoteImage(None, "gone2")])
         later = vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "late")])
+        moving = vision_image.PictureSource("丙", "other", vision_image.ATTACHED,
+                                            remote=[RemoteImage(None, "m.gif", animated=True)])
         ready = vision_image.PictureSource(None, "question", vision_image.EMBEDDED, ready=["X"])
-        got = self.collect(vision_image.PictureBudget(3, 1, 9, misses=2), [first, later, ready])
+        got = self.collect(vision_image.PictureBudget(3, 0, 9, misses=2), [first, later, moving, ready])
         self.assertEqual(["gone1", "ok", "gone2"], [url for url, _frames in self.fetched])
         self.assertEqual([["OK"], ["X"]], [p.frames for p in got])
-        self.assertEqual((2, 0), (first.missed, later.missed))
+        self.assertEqual((2, 1, 0), (first.missed, later.missed, moving.missed))
         unlimited = vision_image.PictureBudget(3, 0, 9)
         for _ in range(5):
             unlimited.missed()
-        self.assertEqual(1, unlimited.frames_for(RemoteImage(None, "u.png")), "沒給上限就照舊一直抓")
+        self.assertFalse(unlimited.gave_up, "沒給上限就照舊一直抓")
 
     def test_no_connection_is_opened_when_there_is_nothing_to_fetch(self):
         got = self.collect(vision_image.PictureBudget(3, 1, 9),
@@ -869,6 +911,18 @@ def _embed(thumb, url=None):
     """連結預覽：縮圖網址是 `thumb`；`url` 給 X 的網址就是 X 的預覽。"""
     return SimpleNamespace(url=url, title=None, description=None, image=None,
                            thumbnail=SimpleNamespace(url=thumb, proxy_url=None))
+
+
+GIF_URL = "https://cdn.discordapp.com/attachments/1/2/cat.gif"
+GIF_THUMB = "https://media.discordapp.net/attachments/1/2/cat.gif?ex=1&is=2&hm=3&"
+
+
+def _linked(thumb=GIF_THUMB, *, kind="image", url=GIF_URL, content_type="image/gif", animated=True):
+    """貼成網址的圖：Discord 把貼上的網址（`url`）直接顯示成那張圖的嵌入，縮圖網址是 `thumb`。"""
+    return SimpleNamespace(type=kind, url=url, title=None, description=None, image=None,
+                           thumbnail=SimpleNamespace(url=thumb, proxy_url=None, width=None, height=None,
+                                                     content_type=content_type,
+                                                     flags=SimpleNamespace(animated=animated)))
 
 
 class PictureTableTests(_FakeFetching):
@@ -1031,8 +1085,8 @@ class PictureTableTests(_FakeFetching):
                            vision_image.PictureGroup("c", later)], budget=vision_image.PictureBudget(3, 0, 9, misses=2))
         self.assertEqual(["att://1/0", "att://2/0"], [url for url, _frames in self.fetched],
                          "抓不到兩張之後，下一組的也不抓")
-        self.assertEqual([(1, 1, False), (2, 1, True), (3, 0, False)],
-                         [(s.message.id, s.missed, s.too_big) for s in got.sources])
+        self.assertEqual([(1, 1, False), (2, 1, True), (3, 1, False)],
+                         [(s.message.id, s.missed, s.too_big) for s in got.sources], "沒去抓的那張也算沒抓到、不算太大")
         self.assertEqual([], got.pictures)
         self.assertEqual(1, len(calls), "收滿只看張數與幀數：抓不到的次數用完，後面的組照叫")
 
@@ -1138,6 +1192,207 @@ class PictureNotesTests(unittest.TestCase):
     def test_missed_note(self):
         self.assertEqual(["", "（這張圖沒抓到）", "（有 2 張圖沒抓到）"],
                          [vision_image.missed_note(n) for n in (0, 1, 2)])
+
+
+class LinkedPictureTests(_FakeFetching):
+    """貼成網址的圖算這則貼的圖：跟附件一起數、一起收，連結預覽讓出來。"""
+
+    def test_picture_embeds_count_and_other_kinds_do_not(self):
+        for kind in ("image", "gifv"):
+            msg = _post(1, content=GIF_URL, embeds=[_linked(kind=kind)])
+            self.assertEqual(1, len(vision_image.posted_pictures(msg)), kind)
+            self.assertEqual([GIF_THUMB], [i.url for i in vision_image.attached_images(msg)], kind)
+        for kind in ("video", "rich", "article", "link", None):
+            embed = _linked(kind=kind)
+            if kind is None:
+                del embed.type          # 測試的連結預覽沒有種類
+            msg = _post(1, content=GIF_URL, embeds=[embed])
+            self.assertEqual(([], []), (vision_image.posted_pictures(msg), vision_image.attached_images(msg)), kind)
+
+    def test_each_condition_alone_keeps_a_picture_embed_out(self):
+        """其他條件都成立時，只要一條不成立就不算：bot 貼的、整則有暴雷記號、X 貼文的嵌入、嵌入上沒有圖、格式模型看不懂。"""
+        def pasted(**changes):
+            msg = _post(1, content=changes.pop("content", GIF_URL), bot=changes.pop("bot", False),
+                        embeds=[_linked(**changes)])
+            return msg
+
+        self.assertEqual(1, len(vision_image.posted_pictures(pasted())), "條件都成立的那則算")
+        no_picture = pasted()
+        no_picture.embeds[0].thumbnail = SimpleNamespace(url=None, proxy_url=None)
+        cases = {"bot 貼的": pasted(bot=True), "暴雷": pasted(content=f"||{GIF_URL}||"),
+                 "X 貼文": pasted(url="https://x.com/a/status/1"), "嵌入上沒有圖": no_picture,
+                 "格式看不懂": pasted(content_type="image/avif")}
+        for name, msg in cases.items():
+            with self.subTest(name):
+                self.assertFalse(vision_image.is_linked_picture(msg, msg.embeds[0]))
+                self.assertEqual(([], []), (vision_image.posted_pictures(msg), vision_image.attached_images(msg)))
+
+    def test_without_a_format_from_discord_it_still_counts(self):
+        """GIF 面板（gifv）的縮圖 Discord 沒標格式：照收。標了 jpeg、png、webp 的也收。"""
+        for content_type in (None, "image/jpeg", "image/png", "image/webp", "IMAGE/GIF"):
+            msg = _post(1, content="https://klipy.com/gifs/cat", embeds=[_linked(
+                "https://images-ext-1.discordapp.net/x/cat.webp", kind="gifv", url="https://klipy.com/gifs/cat",
+                content_type=content_type, animated=False)])
+            self.assertEqual(1, len(vision_image.posted_pictures(msg)), content_type)
+
+    def test_the_text_is_not_compared_with_the_embed(self):
+        """Discord 會改寫網址（中文路徑百分比編碼）：不拿訊息文字比對嵌入的網址。"""
+        msg = _post(1, content="https://na.cx/貓咪.gif", embeds=[_linked(url="https://na.cx/%E8%B2%93%E5%92%AA.gif")])
+        self.assertEqual(1, len(vision_image.posted_pictures(msg)))
+
+    def test_attachments_first_then_pictures_pasted_as_links(self):
+        msg = _post(1, "a.png", "b.gif", content=GIF_URL, embeds=[_linked()])
+        posted = vision_image.posted_pictures(msg)
+        self.assertEqual([msg.attachments[0], msg.attachments[1], msg.embeds[0]], posted)
+        self.assertEqual(["att://1/0", "att://1/1", GIF_THUMB], [i.url for i in vision_image.attached_images(msg)])
+        self.assertEqual(["a.png", "b.gif"], [a.filename for a in vision_image.vision_attachments(msg)],
+                         "只看附件的那一份照舊")
+
+    def test_spoiler_named_links_are_left_out_only_when_spoilers_are(self):
+        """檔名 `SPOILER_` 開頭的附件網址被貼成文字：不收暴雷時不收，照樣算貼了圖；一般的網址圖照收。"""
+        hidden = _linked("https://media.discordapp.net/attachments/1/2/SPOILER_end.png?ex=1",
+                         url="https://cdn.discordapp.com/attachments/1/2/SPOILER_end.png", content_type="image/png",
+                         animated=False)
+        msg = _post(1, "SPOILER_a.png", content=GIF_URL, embeds=[_linked(), hidden])
+        self.assertEqual(3, len(vision_image.posted_pictures(msg)))
+        self.assertEqual(["att://1/0", GIF_THUMB, hidden.thumbnail.url],
+                         [i.url for i in vision_image.attached_images(msg)])
+        self.assertEqual([GIF_THUMB], [i.url for i in vision_image.attached_images(msg, spoilers=False)])
+
+    def test_a_pasted_picture_is_taken_once_as_a_posted_picture(self):
+        """同一則的貼的圖與預覽：預覽就是那張圖本身的讓出來，收成貼的圖、只抓一次。"""
+        # 拆出一幀的 GIF（幾乎不動）：不佔動圖的名額，預覽那邊沒讓出來的話會再抓一次
+        self.frames = {GIF_THUMB: ["G"], "https://i.example/page.jpg": ["PAGE"]}
+        msg = _post(1, content=f"{GIF_URL} https://example.com/page",
+                    embeds=[_linked(), _embed("https://i.example/page.jpg")])
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [
+            vision_image.attached_source(msg, "own"),
+            vision_image.PictureGroup("preview", [msg], kind=vision_image.PREVIEW, previews=2, skip_tweets=True)]))
+        self.assertEqual([GIF_THUMB, "https://i.example/page.jpg"], [url for url, _frames in self.fetched])
+        self.assertEqual([("own", "attached", ["G"]), ("preview", "preview", ["PAGE"])],
+                         [(p.role, p.kind, p.frames) for p in got.pictures])
+
+    def test_how_many_a_message_posted_counts_pasted_pictures(self):
+        self.frames = {"att://1/0": ["A"], GIF_THUMB: ["G"]}
+        msg = _post(1, "a.png", content=GIF_URL, embeds=[_linked()])
+        got = vision_image.Gathered(vision_image.PictureBudget(1, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.attached_source(msg, "own")]))
+        self.assertEqual("那則貼了 2 張，這次只附 1 張", vision_image.partly_attached(got.pictures, 0))
+
+    def _pasted_again(self, mid, url, thumb):
+        return _post(mid, content=url, minute=mid, embeds=[_linked(thumb, url=url, content_type="image/png",
+                                                                   animated=False)])
+
+    def test_the_same_pasted_picture_is_fetched_once_a_round(self):
+        """同一個網址連貼三則（一則帶簽章參數、一則主機大寫）：抓一次，另外兩則不算額度、不列成沒附；不同的網址各自抓。
+        縮圖網址每則都不同（Discord 每次重新簽名），照貼的網址認。"""
+        url = "https://cdn.discordapp.com/attachments/1/2/cat.png"
+        posts = [self._pasted_again(1, f"{url}?ex=69&is=68&hm=ab", "t1"), self._pasted_again(2, url, "t2"),
+                 self._pasted_again(3, "https://CDN.discordapp.com/attachments/1/2/cat.png", "t3"),
+                 self._pasted_again(4, "https://cdn.discordapp.com/attachments/1/2/dog.png", "t4")]
+        self.frames = {f"t{n}": [f"P{n}"] for n in range(1, 5)}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1", "t4"], [url for url, _frames in self.fetched])
+        self.assertEqual([["P1"], ["P4"]], [p.frames for p in got.pictures])
+        self.assertEqual([0, 0, 0, 0], [s.missed for s in got.sources])
+        labelled = [(f"#{m.id}", m) for m in posts]
+        self.assertEqual([], vision_image.unseen_pictures(labelled, got.pictures), "看過同一張的那幾則不算沒附")
+        no_url = _pic_msg(9, "x.png")
+        no_url.attachments[0].url = None
+        self.assertEqual(["#9"], vision_image.unseen_pictures([("#9", no_url)], got.pictures),
+                         "貼了圖卻沒有網址抓的那則照舊算沒附")
+
+    def test_the_same_pasted_picture_that_failed_is_not_tried_again(self):
+        url = "https://cdn.discordapp.com/attachments/1/2/cat.png"
+        posts = [self._pasted_again(1, url, "t1"), self._pasted_again(2, url, "t2")]
+        self.frames = {"t2": ["P2"]}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1"], [url for url, _frames in self.fetched], "第二次多半也抓不到，不再等一次逾時")
+        self.assertEqual([1, 0], [s.missed for s in got.sources])
+        self.assertEqual(["#1", "#2"], vision_image.unseen_pictures([("#1", posts[0]), ("#2", posts[1])], got.pictures),
+                         "沒抓到的同一張不算看過：兩則都算沒附（沒抓到的那則呼叫端另外講）")
+
+    def test_links_that_differ_in_other_parameters_are_different_pictures(self):
+        """只拿掉 Discord 的簽章參數：其他參數不同（`?id=1`、`?id=2`）是兩張圖，各自抓、各自收。"""
+        posts = [self._pasted_again(1, "https://img.example/show.php?id=1&ex=1", "t1"),
+                 self._pasted_again(2, "https://img.example/show.php?id=2&ex=2", "t2")]
+        self.frames = {"t1": ["P1"], "t2": ["P2"]}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1", "t2"], [url for url, _frames in self.fetched])
+        self.assertEqual([], vision_image.unseen_pictures([(f"#{m.id}", m) for m in posts], got.pictures))
+
+    def test_a_picture_taken_earlier_is_no_miss_after_misses_run_out(self):
+        """先收到一張、接著兩張抓不到（抓不到的次數用完）、最後又貼同一張：那則不算沒抓到（她看過那張），只有抓不到的
+        那兩則算。"""
+        url = "https://cdn.discordapp.com/attachments/1/2/cat.png"
+        posts = [self._pasted_again(1, url, "t1"),
+                 self._pasted_again(2, "https://a.example/gone1.png", "t2"),
+                 self._pasted_again(3, "https://a.example/gone2.png", "t3"),
+                 self._pasted_again(4, url, "t4")]
+        self.frames = {"t1": ["P1"]}
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9, misses=2))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", posts)]))
+        self.assertEqual(["t1", "t2", "t3"], [url for url, _frames in self.fetched])
+        self.assertEqual([0, 1, 1, 0], [s.missed for s in got.sources])
+        self.assertEqual(["#2", "#3"], vision_image.unseen_pictures([(f"#{m.id}", m) for m in posts], got.pictures))
+
+    def test_gif_picker_pictures_are_taken_as_moving_ones(self):
+        """GIF 面板的圖（gifv）縮圖會動卻沒標、副檔名是 .webp：算成貼的圖時當動圖要；縮圖標成 jpeg、png 的 gifv（imgur）
+        與 image 種類照旗標。預覽不補：bot 轉貼上的 gifv 照舊照旗標。"""
+        klipy = _linked("https://images-ext-1.discordapp.net/x/cat.webp", kind="gifv", url="https://klipy.com/gifs/cat",
+                        content_type=None, animated=False)
+        still = _linked("https://media.discordapp.net/attachments/1/2/shot.png?ex=1",
+                        url="https://cdn.discordapp.com/attachments/1/2/shot.png", content_type="image/png",
+                        animated=False)
+        msg = _post(1, content="https://klipy.com/gifs/cat https://cdn.discordapp.com/attachments/1/2/shot.png",
+                    embeds=[klipy, still])
+        self.assertEqual([True, False], [i.animated for i in vision_image.attached_images(msg)])
+        for content_type, moving in ((None, True), ("image/webp", True), ("image/gif", True), ("image/jpeg", False),
+                                     ("image/png", False)):
+            gifv = _linked("https://images-ext-1.discordapp.net/x/cat.jpg", kind="gifv", url="https://i.imgur.com/cat.gif",
+                           content_type=content_type, animated=False)
+            self.assertEqual([moving], [i.animated for i in vision_image.attached_images(
+                _post(1, content="https://i.imgur.com/cat.gif", embeds=[gifv]))], f"縮圖標成 {content_type}")
+            image = _linked("https://images-ext-1.discordapp.net/x/cat.webp", url="https://a.example/cat.webp",
+                            content_type=content_type, animated=False)
+            self.assertEqual([content_type == "image/gif"], [i.animated for i in vision_image.attached_images(
+                _post(1, content="https://a.example/cat.webp", embeds=[image]))], f"image 種類照旗標：{content_type}")
+        reposted = _linked("https://images-ext-1.discordapp.net/x/v.webp", kind="gifv",
+                           url="https://www.vxbilibili.com/video/BV1", content_type=None, animated=False)
+        repost = _post(2, content="https://www.vxbilibili.com/video/BV1", bot=True, embeds=[reposted])
+        self.assertEqual([False], [i.animated for i in chat_line.preview_images(repost, limit=2)])
+
+    def test_a_second_gif_picker_picture_is_left_out_once_the_moving_slot_is_used(self):
+        """動圖名額用完：GIF 面板的圖整張不收、不抓，那則算沒附（跟附件的動圖同一條規則）。"""
+        self.frames = {"att://1/0": ["A1", "A2"], "https://images-ext-1.discordapp.net/x/cat.webp": ["K1", "K2"]}
+        moving = _post(1, "a.gif")
+        klipy = _post(2, content="https://klipy.com/gifs/cat", embeds=[_linked(
+            "https://images-ext-1.discordapp.net/x/cat.webp", kind="gifv", url="https://klipy.com/gifs/cat",
+            content_type=None, animated=False)])
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", [moving, klipy])]))
+        self.assertEqual([("att://1/0", 4)], self.fetched)
+        self.assertEqual(["#2"], vision_image.unseen_pictures([("#1", moving), ("#2", klipy)], got.pictures))
+
+    def test_a_gif_picker_picture_with_a_still_thumbnail_is_taken_after_the_moving_slot_is_used(self):
+        """imgur 的 .gif 也是 gifv，但縮圖是標成 jpeg 的靜態圖：照旗標當靜態圖，動圖名額用完照樣收一幀、不算沒附。"""
+        thumb = "https://images-ext-1.discordapp.net/x/cat.jpg"
+        self.frames = {"att://1/0": ["A1", "A2"], thumb: ["I1"]}
+        moving = _post(1, "a.gif")
+        imgur = _post(2, content="https://i.imgur.com/cat.gif", embeds=[_linked(
+            thumb, kind="gifv", url="https://i.imgur.com/cat.gif", content_type="image/jpeg", animated=False)])
+        got = vision_image.Gathered(vision_image.PictureBudget(3, 1, 9))
+        asyncio.run(vision_image.gather_pictures(got, [vision_image.PictureGroup("r", [moving, imgur])]))
+        self.assertEqual([("att://1/0", 4), (thumb, 1)], self.fetched)
+        self.assertEqual([], vision_image.unseen_pictures([("#1", moving), ("#2", imgur)], got.pictures))
+
+    def test_a_message_with_only_a_pasted_picture_is_unseen_when_not_taken(self):
+        pasted, plain = _post(1, content=GIF_URL, embeds=[_linked()]), _post(2, content="笑死")
+        self.assertEqual(["#1"], vision_image.unseen_pictures([("#1", pasted), ("#2", plain)], []))
 
 
 if __name__ == "__main__":

@@ -839,7 +839,7 @@ def _context_picture_table(context: list[dict], *, asker_id, tagged, asking: boo
                            asked_at: datetime) -> list[PictureGroup]:
     """聊天紀錄（`retrieve_discord_context` 回的那份）裡要收的圖，表從上往下就是收的順序：發問者剛貼的 → 問題 @ 了人、
     或在問某張圖（`asking`）時才收：@ 到的人貼的（`tagged`，已經去掉 bot 與發問者）、發問者其他的 → 在問某張圖時才收
-    其他人的。每一組新的在前；貼的圖全部排完才排連結預覽上的圖，預覽照同樣順序與條件（一則最多
+    其他人的。每一組新的在前；貼的圖（附件與貼成網址的圖）全部排完才排連結預覽上的圖，預覽照同樣順序與條件（一則最多
     `link_preview_max_previews` 個；bot 的只收自動轉貼；X 的也收：聊天紀錄裡的 X 貼文不像問題裡的另外展開，預覽是唯一
     看得到貼文圖的地方）。認人照原貼者：bot 的自動轉貼算原貼者的。
 
@@ -851,7 +851,8 @@ def _context_picture_table(context: list[dict], *, asker_id, tagged, asking: boo
     其他的圖要有人被點名或在問圖才收：沒在問圖的問題（「嗨」）收進來，回答可能混進那張圖的內容，每題也白白多抓、多算
     幾張圖（交給 Hermes 時每幀都要預扣）。問到圖時前面已經有圖，別人的圖照樣補剩下的名額（插話不補：她在公開頻道插嘴，
     別人的圖混進來比沒圖糟；/askai 是他專程問的）。
-    標成暴雷的圖不收：回答是公開的，群友遮起來的東西不先講給模型聽（附圖選項是發問者自己附的，照收）。"""
+    標成暴雷的圖（含檔名 `SPOILER_` 開頭的網址圖）不收：回答是公開的，群友遮起來的東西不先講給模型聽（附圖選項是
+    發問者自己附的，照收）。"""
     newest = [item["message"] for item in reversed(context) if item.get("message") is not None]
     before_ask = sorted((item["message"] for item in reversed(context)
                          if item.get("latest_window") and item.get("message") is not None

@@ -76,13 +76,16 @@
     接在前文最後（超過上限只附前面一段、開頭照實說後面沒附；太大的檔不讀、只接一句說沒附上；做檔關著不讀），之後的回答沒附原稿也照樣帶最近那份；面板說明有做檔那一行、
     刪串時停掉那串的做檔、連上 Discord 後只開一次重啟收尾與每小時清殘檔、卸載時停掉清殘檔
   - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張、動圖 1 張（帶它的幾幀）、
-    總幀數有上限；抓不到的不送、在給模型的題目裡那則後面講明（查情報、人物卡用的不帶）；貼了圖的那則接 `(圖)`／`(圖×N)`
+    總幀數有上限；抓不到的不送、在給模型的題目裡那則後面講明（查情報、人物卡用的不帶），抓不到兩張就不再抓（沒去抓的照樣講明）；貼了圖的那則接 `(圖)`／`(圖×N)`
     （跟聊天紀錄同一個標記），只貼圖的也算一題；有附圖就給圖片清單（每張是他幾點哪一則貼的、那則只附了幾張、額度外
     沒附的別則，最後請她先帶到圖的重點），本地接手照帶；沒圖沒有清單；還有名額時再收這一輪他用回覆指到的那則的圖
     （排在這一輪的後面、清單講明是他回覆的那則、寫成那則在聊天紀錄裡的行首；Discord 一起附上的、在前文裡的不另外讀，
     都沒有才照回覆讀一次，讀不到照樣回答；指到別的頻道不讀；收滿了不讀；同一則被回覆幾次、回覆這一輪自己那則都只收一次）；
     前幾輪貼的圖這次沒附：講是哪幾行、她前面的回答是當時看得到的圖寫的、講到那些圖只照那些回答講（一張都沒附時接在
-    題目最後，有附時寫進清單）
+    題目最後，有附時寫進清單）；貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算他貼的圖：收、標 `(圖)`，他回覆
+    指到的那則也收；bot 回答上的嵌入不算
+  - 等預覽：他剛貼的連結 Discord 還沒長出預覽時，讀串前等它長出來（讀回來的串之後不會再變），純文字、已經有預覽的不等；
+    等的時候他又講的一起等、共用一個時限（照設定）；回答途中講的下一輪讀串前等；別人的話、暫停中與沒在加成時他講的不等
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -91,6 +94,7 @@
 """
 import collections
 import contextlib
+import copy
 import itertools
 import os
 import sys
@@ -125,7 +129,7 @@ from services.llm_service import GenerateReplyResult  # noqa: E402
 from sys_settings.llm_settings import is_claude_model  # noqa: E402
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
-from llm.preprocess import vision_image  # noqa: E402
+from llm.preprocess import chat_line, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 16, 0, tzinfo=APP_TZ)
@@ -291,6 +295,15 @@ def _msg(author, content, minute, *, components=(), embeds=(), kind=discord.Mess
 def _pic(name, ext="png"):
     """擁有者貼的一張圖（網址記著是哪一張，假的抓圖照它找）。"""
     return SimpleNamespace(filename=f"{name}.{ext}", url=f"p://{name}", proxy_url=None, width=None, height=None)
+
+
+def _pasted(name, *, url=None, ext="gif"):
+    """貼成網址的圖：Discord 把貼上的網址直接顯示成那張圖的嵌入，縮圖網址是 p://<name>（假的抓圖照它找）。"""
+    return SimpleNamespace(type="image", url=url or f"https://cdn.discordapp.com/attachments/1/2/{name}.{ext}",
+                           title=None, description=None, image=None,
+                           thumbnail=SimpleNamespace(url=f"p://{name}", proxy_url=f"https://media.discordapp.net/{name}",
+                                                     width=None, height=None, content_type=f"image/{ext}",
+                                                     flags=SimpleNamespace(animated=ext == "gif")))
 
 
 def _reply_to(message_id):
@@ -595,6 +608,16 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.name_map_ids = []
         self.name_map = []
         self.engine = _Engine(self)
+        self.slept = []          # 讀串前等預覽睡過的每一次（秒）
+        self.on_sleep = {}       # 第幾次睡完要做的事：Discord 的更新事件就地改訊息、他又講了一句
+
+        async def fake_sleep(seconds):
+            self.slept.append(seconds)
+            action = self.on_sleep.pop(len(self.slept), None)
+            if action is not None and asyncio.iscoroutine(done := action()):
+                await done
+            await asyncio.sleep(0)
+        self.enterContext(mock.patch.object(chat_line, "_async_sleep", fake_sleep))
         for name, value in (
             ("switches", SimpleNamespace(current=lambda: self.switch)),
             ("is_sponsor", lambda member: self.sponsor),
@@ -626,6 +649,26 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(author=author, channel=channel, content=text)
         await asyncio.wait_for(self.chat.handle(message), 2)     # 改壞成停不下來時逾時轉紅，不卡住
         return channel
+
+    async def handle(self, message, channel):
+        """串裡的這一則交給乾爹串：就是串裡那個訊息物件（Discord 的更新事件就地改它，長出來的預覽看得到）。"""
+        message.channel = channel
+        await asyncio.wait_for(self.chat.handle(message), 2)
+
+    def rest_reads(self, channel):
+        """讀串照 Discord 的讀法：讀回來的是讀的那一刻的複本，之後才長出的預覽不在上面。回每次讀串前已經睡了幾次。"""
+        reads = []
+        history = channel.history
+
+        def read(*, limit):
+            reads.append(len(self.slept))
+
+            async def snapshot():
+                async for message in history(limit=limit):
+                    yield copy.copy(message)
+            return snapshot()
+        channel.history = read
+        return reads
 
     async def test_a_message_from_the_owner_is_answered_with_claude_billed_to_this_thread(self):
         channel = await self.say("这期抽哪個池好")
@@ -793,6 +836,20 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("(圖×2)", call["prompt"])
         self.assertTrue(call["chat_context"][0].endswith("甲#1111: 看這張 (圖)"))
 
+    async def test_pictures_stop_being_fetched_after_two_fail(self):
+        """抓不到兩張就不再抓（圖床卡住時一張要等好幾十秒）：更早貼的那張不去抓，三則照樣都在題目裡講沒抓到（一張都沒附
+        就沒有圖片清單，不講的話模型不知道第一則有圖）。"""
+        fetched = self.pictures({"p://c": ["C"]})
+        channel = self.channel(_msg(OWNER_M, "第一張", 4, mid=101, attachments=[_pic("c")]),
+                               _msg(OWNER_M, "第二張", 5, mid=102, attachments=[_pic("a")]),
+                               _msg(OWNER_M, "第三張", 6, mid=103, attachments=[_pic("b")]))
+        await self.say("第三張", channel=channel)
+        call = self.engine.calls[0]
+        self.assertEqual(["p://b", "p://a"], fetched, "近的先抓")
+        self.assertIsNone(call["images"])
+        self.assertEqual(["第一張 (圖)（這張圖沒抓到）", "第二張 (圖)（這張圖沒抓到）", "第三張 (圖)（這張圖沒抓到）"],
+                         call["prompt"].splitlines(), call["prompt"])
+
     async def test_a_picture_that_cannot_be_fetched_is_left_out(self):
         self.pictures({"p://ok": ["OK"]})
         channel = self.channel(_msg(OWNER_M, "兩張", 5, attachments=[_pic("ok"), _pic("gone")]))
@@ -898,6 +955,176 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         call = self.engine.calls[1]
         self.assertEqual("這張呢 (圖)", call["prompt"])
         self.assertIn(f"聊天紀錄裡其他標 (圖) 的行（{label}）這次沒附，那些圖你沒看到。{tc.EARLIER_SEEN}。", call["image_note"])
+
+    async def test_a_picture_he_pasted_as_a_link_is_his_picture(self):
+        """貼成網址的圖算他貼的：收進來、題目那則接 `(圖)`、清單照他貼的寫。"""
+        fetched = self.pictures({"p://cat": ["C1", "C2"]})
+        gif = _pasted("cat")
+        pasted = _msg(OWNER_M, gif.url, 5, embeds=[gif])
+        await self.handle(pasted, self.channel(pasted))
+        self.assertEqual([], self.slept, "已經有預覽，不等")
+        call = self.engine.calls[0]
+        self.assertEqual((["C1", "C2"], ["p://cat"]), (call["images"], fetched))
+        self.assertEqual(f"{gif.url} (圖)", call["prompt"])
+        self.assertTrue(call["image_note"].startswith(f"這次附了 2 張圖，照順序：\n・第 1～2 張：{self.posted(pasted)} 貼的動圖"))
+
+    async def test_the_picture_pasted_in_the_message_he_replies_to_comes_too(self):
+        fetched = self.pictures({"p://old": ["OLD"]})
+        old = _msg(OWNER_M, "https://cdn.discordapp.com/attachments/1/2/old.png", 0, mid=101,
+                   embeds=[_pasted("old", ext="png")])
+        channel = _Channel([old, _msg(BOT_M, "是貓", 1, mid=102, kind=discord.MessageType.reply, reference=_reply_to(101)),
+                            self._replying("剛剛那隻叫什麼", 6, 101, mid=104)])
+        await self.say("剛剛那隻叫什麼", channel=channel)
+        call = self.engine.calls[0]
+        self.assertEqual((["OLD"], ["p://old"]), (call["images"], fetched))
+        self.assertIn("・第 1 張：他回覆的那則（[11/26 16:00] 甲#1111）貼的", call["image_note"])
+
+    async def test_a_picture_on_her_answer_is_not_one_he_posted(self):
+        """他回覆她的回答：回答裡的網址長出的圖片嵌入是 bot 的，不收。"""
+        fetched = self.pictures({"p://x": ["X"]})
+        answer = _msg(BOT_M, "在 https://a.example/x.png", 1, mid=102, kind=discord.MessageType.reply,
+                      reference=_reply_to(101), embeds=[_pasted("x", url="https://a.example/x.png", ext="png")])
+        channel = _Channel([_msg(OWNER_M, "圖在哪", 0, mid=101), answer, self._replying("這張是什麼", 6, 102, mid=104)])
+        await self.say("這張是什麼", channel=channel)
+        self.assertEqual((None, []), (self.engine.calls[0]["images"], fetched))
+
+    async def test_his_link_waits_for_its_preview_before_the_thread_is_read(self):
+        """他剛貼的網址 Discord 還沒長出預覽：讀串前等它長出來（讀回來的串之後不會再變），那張圖才認得、收得到。
+        純文字不等。"""
+        fetched = self.pictures({"p://cat": ["C1"]})
+        gif = _pasted("cat", ext="png")
+        pasted = _msg(OWNER_M, gif.url, 5)
+        channel = self.channel(pasted)
+        reads = self.rest_reads(channel)
+        self.on_sleep = {2: lambda: setattr(pasted, "embeds", [gif])}
+        await self.handle(pasted, channel)
+        self.assertEqual(([0.5, 0.5], [2]), (self.slept, reads), "長出預覽才讀串")
+        call = self.engine.calls[0]
+        self.assertEqual((["C1"], ["p://cat"]), (call["images"], fetched))
+        self.assertEqual(f"{gif.url} (圖)", call["prompt"])
+
+        self.slept.clear()
+        plain = _msg(OWNER_M, "今天抽哪個池好", 5)
+        channel = self.channel(plain)
+        reads = self.rest_reads(channel)
+        await self.handle(plain, channel)
+        self.assertEqual(([], [0]), (self.slept, reads))
+
+    async def test_what_he_posts_while_waiting_is_waited_for_too(self):
+        """等預覽的時候他又貼了網址：一起等到也長出來才讀串，兩張都收。等的時間幾批共用一個時限（不是每批各等一次），
+        時限到了還沒等完的那則這次照樣讀進來、下一輪不再等。"""
+        fetched = self.pictures({"p://a": ["A"], "p://b": ["B"]})
+        first, second = _pasted("a", ext="png"), _pasted("b", ext="png")
+
+        async def round_with(first_url, second_url, grows):
+            """他貼第一則、第一次睡完又貼第二則；`grows`：第幾次睡完哪一則長出預覽。回（睡了幾次, 每次讀串前睡了幾次）。"""
+            self.slept.clear()
+            m1, m2 = _msg(OWNER_M, first_url, 5), _msg(OWNER_M, second_url, 6)
+            channel = self.channel(m1)
+            reads = self.rest_reads(channel)
+
+            async def posts_again():
+                channel._append(m2)
+                await self.handle(m2, channel)      # 正在跑：記下來，不另外跑
+            self.on_sleep = {1: posts_again, **{n: (lambda m=(m1, m2)[i], e=embed: setattr(m, "embeds", [e]))
+                                                 for n, (i, embed) in grows.items()}}
+            await self.handle(m1, channel)
+            return len(self.slept), reads
+
+        self.assertEqual((4, [4, 4]), await round_with(first.url, second.url, {2: (0, first), 4: (1, second)}),
+                         "第二則也長出預覽才讀串")
+        self.assertEqual(["p://b", "p://a"], fetched)
+        self.assertEqual(f"{first.url} (圖)\n{second.url} (圖)", self.engine.calls[0]["prompt"])
+        # 第一則睡 2 次長出來、第二則一直沒長：第二批只剩 2 秒（睡 4 次）
+        self.assertEqual((6, [6, 6]), await round_with(first.url, "https://a.example/2", {2: (0, first)}))
+        # 都沒長出來：第一批就用完時限，第二則這次照樣讀進來，下一輪不再等
+        self.assertEqual((6, [6, 6]), await round_with("https://a.example/1", "https://a.example/2", {}))
+
+    async def test_the_wait_follows_the_setting(self):
+        """等多久照設定：一直沒長出預覽的連結等到 `link_preview_wait_seconds` 就讀串。"""
+        self.chat.settings = SponsorSettings(link_preview_wait_seconds=1.0)
+        pasted = _msg(OWNER_M, "https://a.example/x", 5)
+        channel = self.channel(pasted)
+        reads = self.rest_reads(channel)
+        await self.handle(pasted, channel)
+        self.assertEqual(([0.5, 0.5], [2]), (self.slept, reads))
+
+    async def test_a_link_posted_while_she_answers_is_waited_for_in_the_next_round(self):
+        """回答途中他貼了網址、預覽還沒長出來：下一輪讀串前等它。"""
+        fetched = self.pictures({"p://b": ["B"]})
+        gif = _pasted("b", ext="png")
+        self.engine.block = asyncio.Event()
+        first = _msg(OWNER_M, "第一句", 5)
+        channel = self.channel(first)
+        reads = self.rest_reads(channel)
+        task = asyncio.create_task(self.handle(first, channel))
+
+        async def asked():
+            while not self.engine.calls:       # 第一輪已經讀完串、正在等模型
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(asked(), 2)
+        later = channel._append(_msg(OWNER_M, gif.url, 0))
+        await self.handle(later, channel)
+        self.assertEqual([], self.slept, "正在跑：不另外等、不另外讀")
+        self.on_sleep = {1: lambda: setattr(later, "embeds", [gif])}
+        self.engine.block.set()
+        await asyncio.wait_for(task, 2)
+        self.assertEqual([0, 1], reads, "第二輪等它長出預覽才讀串")
+        self.assertEqual(["p://b"], fetched)
+        self.assertEqual(f"{gif.url} (圖)", self.engine.calls[1]["prompt"])
+
+    async def test_someone_elses_link_is_not_waited_for(self):
+        """別人在串裡貼網址：不理，不等也不讀串；他的話正在答的時候別人貼的，下一輪也不等。"""
+        channel = self.channel(_msg(OWNER_M, "還沒回的", 4))
+        reads = self.rest_reads(channel)
+        await self.handle(channel._append(_msg(OTHER_M, "https://a.example/x", 5)), channel)
+        self.assertEqual(([], []), (self.slept, reads))
+
+        self.engine.block = asyncio.Event()
+        first = _msg(OWNER_M, "第一句", 5)
+        channel = self.channel(first)
+        reads = self.rest_reads(channel)
+        task = asyncio.create_task(self.handle(first, channel))
+
+        async def asked():
+            while not self.engine.calls:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(asked(), 2)
+        await self.handle(channel._append(_msg(OTHER_M, "https://a.example/x", 0)), channel)
+        await self.handle(channel._append(_msg(OWNER_M, "第二句", 0)), channel)
+        self.engine.block.set()
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(([], [0, 0]), (self.slept, reads))
+        self.assertEqual(["第一句", "第二句"], [call["prompt"] for call in self.engine.calls])
+
+    async def test_a_link_turned_away_while_she_answers_is_not_waited_for(self):
+        """正在答的時候功能暫停了、或他沒在加成了：那時他貼的網址回一句暫停或鎖串就結束，之後恢復了他再講一句，
+        下一輪讀串前不等那個網址。"""
+        for turn_away in ("paused", "not_boosting"):
+            with self.subTest(turn_away):
+                self.slept.clear()
+                self.engine.calls.clear()
+                self.engine.block = asyncio.Event()
+                first = _msg(OWNER_M, "第一句", 5)
+                channel = self.channel(first)
+                reads = self.rest_reads(channel)
+                task = asyncio.create_task(self.handle(first, channel))
+
+                async def asked():
+                    while not self.engine.calls:
+                        await asyncio.sleep(0.01)
+                await asyncio.wait_for(asked(), 2)
+                if turn_away == "paused":
+                    self.switch.sponsor_chat_mode = "off"
+                else:
+                    self.sponsor = False
+                await self.handle(channel._append(_msg(OWNER_M, "https://a.example/x", 0)), channel)
+                self.switch.sponsor_chat_mode, self.sponsor = "on", True
+                await self.handle(channel._append(_msg(OWNER_M, "第二句", 0)), channel)
+                self.engine.block.set()
+                await asyncio.wait_for(task, 2)
+                self.assertEqual(([], [0, 0]), (self.slept, reads))
+                self.assertEqual(2, len(self.engine.calls), "第二句照樣回")
 
     async def test_others_bots_and_unknown_threads_are_ignored(self):
         waiting = self.channel(_msg(OWNER_M, "還沒回的", 4), _msg(OTHER_M, "我也要", 5))
