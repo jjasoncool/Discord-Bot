@@ -10,6 +10,7 @@ provider 名稱、輪詢與收尾的時間。
 - 金鑰由環境變數 `HERMES_API_KEY` 給；compose 從 `.env` 帶進 bot，也以 `API_SERVER_KEY` 帶進 hermes 容器，兩個方向同一把。
   對話的 profile 另一把 `HERMES_CHAT_API_KEY`（寫在那個 profile 自己的設定裡）。
 - 沒設金鑰就不開模型端點。和通知密鑰「沒設就放行」不同：模型端點會占用顯示卡，不能沒驗證就開。
+- Hermes 設定裡的本地模型名稱寫 `proxy_model_alias`（固定代稱），不寫主模型的真名：真名只在 bot 的 LLM runtime 設定檔。
 - Claude 轉送端點（Hermes 經它打 Claude）另用一把 `HERMES_RELAY_KEY`，沒設就不開。不和 `HERMES_API_KEY` 共用：那把已經同時
   用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
   當成 OAuth、改寫請求。
@@ -40,6 +41,9 @@ class HermesSettings(BaseSettings):
     proxy_max_body_bytes: int = 32 * 1024 * 1024
     #: 每次呼叫最多讓模型寫幾個 token：串流時每一塊都會續租，租約擋不住寫不停的模型，只能靠這個上限
     proxy_max_tokens: int = 4096
+    #: 模型端點認的固定代稱：Hermes 的設定寫這個名字，bot 轉送時換成當下的主模型，換主模型時 Hermes 設定裡的模型名稱
+    #: 不用跟著改（它帶的其他參數照原樣送）。空字串＝不認代稱，只收主模型的真名
+    proxy_model_alias: str = "bot-mainmodel"
     #: 租約比 LLM 逾時再多幾秒：第一塊要等 prompt 讀完才來，64k 冷讀約 200 秒，所以 LLM_TIMEOUT 本身要比冷讀長
     #: （.env.template 用 300）；載入完成會續一次租，之後每一塊續一次
     proxy_lease_extra_seconds: float = 30.0

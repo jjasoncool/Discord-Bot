@@ -2,7 +2,9 @@
 
 守的底線：
   - 只認 Bearer HERMES_API_KEY：沒帶、帶錯、或帶通知密鑰都回 401；沒設金鑰就根本不掛路由
-  - 模型名不是 bot 正在用的那個回 400，而且不碰閘門、不打後端
+  - 模型名不是 bot 正在用的那個（或它的固定代稱）回 400，而且不碰閘門、不打後端
+  - 固定代稱（Hermes 的設定寫的名字）：送給後端、推載入、記用量的都是當下主模型的真名（串流也是）；換了主模型，
+    下一個請求就照新的，換下來的舊真名不再放行；代稱設成空字串就不認代稱
   - 整段回應都拿著 GPU 閘門（持有者標 hermes），結束才放；串流每寫一塊就續租
   - 請求原樣送出：只夾 max_tokens 上限、串流補 include_usage；後端的回應（JSON 或 SSE 每一行）原樣交回去
   - 每次請求記一行 llm_usage feature=hermes（串流從最後一塊取）
@@ -91,6 +93,7 @@ from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
 
 KEY = "test-key-0123456789"
 MODEL = "main-model"
+MODEL_ALIAS = "bot-mainmodel"   # Hermes 的設定寫的固定代稱（HermesSettings.proxy_model_alias 的預設值）
 AUTH = {"Authorization": f"Bearer {KEY}"}
 
 
@@ -195,11 +198,11 @@ class AuthAndAllowlistTests(ProxyTestBase):
         self.assertEqual([], self.gate.events, "沒通過驗證不能碰閘門")
         self.assertEqual([], self.upstream.calls)
 
-    async def test_models_lists_only_the_bot_model(self):
+    async def test_models_lists_only_the_bot_model_and_its_alias(self):
         client = await self.client_for(self.proxy())
         response = await client.get("/v1/models", headers=AUTH)
         self.assertEqual(200, response.status)
-        self.assertEqual([MODEL], [m["id"] for m in (await response.json())["data"]])
+        self.assertEqual(sorted([MODEL, MODEL_ALIAS]), [m["id"] for m in (await response.json())["data"]])
 
     async def test_other_model_is_rejected_without_touching_the_gpu(self):
         client = await self.client_for(self.proxy())
@@ -215,6 +218,74 @@ class AuthAndAllowlistTests(ProxyTestBase):
         self.assertEqual(400, response.status)
         response = await client.post("/v1/chat/completions", json={"model": MODEL}, headers=AUTH)
         self.assertEqual(400, response.status)
+
+
+class ModelAliasTests(ProxyTestBase):
+    """Hermes 的設定寫固定代稱，換主模型時不用跟著改：代稱在 bot 這裡換成當下主模型的真名。"""
+
+    def switchable_llm(self):
+        self.current = MODEL
+        return SimpleNamespace(resolve_request_model=lambda: self.current, ensure_model_loaded=mock.AsyncMock())
+
+    async def ask(self, client, model, **extra):
+        return await client.post("/v1/chat/completions", json={"model": model, "messages": [], **extra}, headers=AUTH)
+
+    def test_the_default_alias_is_bot_mainmodel(self):
+        """Hermes 那邊的設定不進版控：它寫的是不是這個名字，換代稱時要人工核對。"""
+        self.assertEqual(MODEL_ALIAS, HermesSettings(api_key=KEY).proxy_model_alias)
+
+    async def test_the_alias_reaches_the_backend_as_the_real_model(self):
+        llm = fake_llm()
+        client = await self.client_for(self.proxy(llm=llm))
+        with self.assertLogs("services.llm_service", "INFO") as logs:
+            response = await self.ask(client, MODEL_ALIAS)
+        self.assertEqual(200, response.status)
+        self.assertEqual(MODEL, self.upstream.calls[0][1]["model"], "後端只認真名")
+        llm.ensure_model_loaded.assert_awaited_once_with(MODEL)
+        self.assertTrue(any(f"model={MODEL}" in line for line in logs.output), logs.output)
+        self.assertFalse(any(MODEL_ALIAS in line for line in logs.output), "用量記的是真名，不是代稱")
+
+    async def test_the_alias_works_for_a_stream_too(self):
+        client = await self.client_for(self.proxy(upstream=FakeUpstream(lines=SSE_LINES)))
+        response = await self.ask(client, MODEL_ALIAS, stream=True)
+        self.assertEqual(200, response.status)
+        await response.read()
+        self.assertEqual(("stream", MODEL), (self.upstream.calls[0][0], self.upstream.calls[0][1]["model"]))
+
+    async def test_the_real_name_still_works_and_is_sent_unchanged(self):
+        client = await self.client_for(self.proxy())
+        self.assertEqual(200, (await self.ask(client, MODEL)).status)
+        self.assertEqual(MODEL, self.upstream.calls[0][1]["model"])
+
+    async def test_switching_the_main_model_moves_the_alias_and_drops_the_old_name(self):
+        client = await self.client_for(self.proxy(llm=self.switchable_llm()))
+        await self.ask(client, MODEL_ALIAS)
+        self.current = "new-main"
+        self.assertEqual(200, (await self.ask(client, MODEL_ALIAS)).status)
+        self.assertEqual([MODEL, "new-main"], [call[1]["model"] for call in self.upstream.calls], "下一個請求就照新的主模型")
+        response = await self.ask(client, MODEL)
+        self.assertEqual(400, response.status, "換下來的舊真名不再放行（放行等於讓後端再載一顆）")
+        self.assertEqual(2, len(self.upstream.calls))
+        listed = [m["id"] for m in (await (await client.get("/v1/models", headers=AUTH)).json())["data"]]
+        self.assertEqual(sorted([MODEL_ALIAS, "new-main"]), listed)
+
+    async def test_an_empty_alias_setting_accepts_only_the_real_name(self):
+        client = await self.client_for(self.proxy(proxy_model_alias=""))
+        for name in (MODEL_ALIAS, ""):
+            with self.subTest(name=name):
+                response = await self.ask(client, name)
+                self.assertEqual(400, response.status)
+                self.assertEqual("model_not_found", (await response.json())["error"]["code"])
+        self.assertEqual([], self.gate.events)
+        self.assertEqual([], self.upstream.calls)
+        listed = [m["id"] for m in (await (await client.get("/v1/models", headers=AUTH)).json())["data"]]
+        self.assertEqual([MODEL], listed)
+
+    async def test_a_missing_model_name_is_rejected_even_with_the_alias_on(self):
+        client = await self.client_for(self.proxy())
+        response = await client.post("/v1/chat/completions", json={"messages": []}, headers=AUTH)
+        self.assertEqual(400, response.status)
+        self.assertEqual([], self.upstream.calls)
 
 
 class ForwardingTests(ProxyTestBase):
