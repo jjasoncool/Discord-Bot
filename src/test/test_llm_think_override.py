@@ -8,6 +8,10 @@
   3. 思考強度：呼叫端指定的優先，否則照頂層 reasoning_effort；都沒有就不送（用模型模板的預設）。
   4. extra_body 裡舊寫法的思考設定、那家收不到的欄位（Ollama 的 options）不會送出，記一次警告；設定檔的快取物件不會被改到。
   5. 那家收不到的參數不送（Lemonade 的 keep_alive、num_ctx；Ollama 的 num_ctx、repeat_penalty）。
+  6. 思考強度照這顆模型收的送（設定檔 reasoning_efforts）：收就照用；不收就往下換成它收的第一級（不往上），往下沒有、
+     或模型沒登記就不帶；換了或沒帶記一行警告，同一種情況只記一次。關著思考時一律不帶強度、也不記警告
+     （模板收到「思考關＋強度」會讓整個請求失敗）。正式設定檔裡主模型、插話模型、人格模型都有登記。
+     夜間資料庫交給線上模型的強度不跟著放寬。
 
 執行：
     cd src && python -m unittest test.test_llm_think_override -v
@@ -24,7 +28,10 @@ if SRC_DIR not in sys.path:
 
 from services import llm_service as llm_service_module  # noqa: E402
 from services.llm_service import LLMService  # noqa: E402
-from sys_settings.llm_settings import BackendProfile, LLMRuntimeConfig  # noqa: E402
+from sys_settings.llm_settings import (  # noqa: E402
+    LLM_RUNTIME_CONFIG_PATH, REASONING_EFFORT_ORDER, BackendProfile, LLMRuntimeConfig, fit_reasoning_effort,
+    load_llm_runtime_config,
+)
 
 # 線上 llm_runtime_config.json 搬之前的寫法：思考開關還寫在各家的 extra_body
 LEMONADE_EXTRA_OLD = {"chat_template_kwargs": {"enable_thinking": True}, "cache_prompt": True}
@@ -34,16 +41,22 @@ LEMONADE_EXTRA = {"cache_prompt": True}
 OLLAMA_EXTRA = {"keep_alive": "10m"}
 
 
-def service_with(backend, extra_body, *, think=True, effort=None):
-    """繞過 __init__（會讀 prompt 檔），只裝上待測方法需要的狀態。"""
+#: 測試用的模型與它收的強度（預設收 medium、low 兩級）
+MODEL = "main-model"
+ACCEPTS = ("medium", "low")
+
+
+def service_with(backend, extra_body, *, think=True, effort=None, accepts=ACCEPTS):
+    """繞過 __init__（會讀 prompt 檔），只裝上待測方法需要的狀態。`accepts`：這顆模型收哪些強度；None＝設定檔沒登記這顆。"""
     svc = LLMService.__new__(LLMService)
     config = LLMRuntimeConfig(
         backend=backend,
-        model="main-model",
+        model=MODEL,
         embed_model="embed-model",
         backends={backend: BackendProfile(extra_body=dict(extra_body))},
         think=think,
         reasoning_effort=effort,
+        reasoning_efforts={} if accepts is None else {MODEL: list(accepts)},
     )
     svc._load_runtime_config_cached = lambda: config  # type: ignore[method-assign]
     return svc
@@ -52,12 +65,14 @@ def service_with(backend, extra_body, *, think=True, effort=None):
 def build(svc, **kwargs):
     for name in ("think", "repeat_penalty", "num_ctx", "keep_alive"):
         kwargs.setdefault(name, None)
+    kwargs.setdefault("model", MODEL)
     return svc._build_chat_extra_body(**kwargs)
 
 
 class _Base(unittest.TestCase):
     def setUp(self):
         llm_service_module._stale_think_keys_warned.clear()
+        llm_service_module._effort_changes_warned.clear()
 
 
 class LiveConfigTests(_Base):
@@ -140,6 +155,107 @@ class EffortTests(_Base):
     def test_ollama_thinking_off_beats_the_effort(self):
         body = build(service_with("ollama", OLLAMA_EXTRA), think=False, reasoning_effort="medium")
         self.assertEqual(body["reasoning_effort"], "none")
+
+
+class EffortPerModelTests(_Base):
+    """每顆模型的模板只收幾種強度，收到不認得的、或關著思考卻帶了強度，整個請求失敗：送出前照那顆收的換。"""
+
+    NO_MEDIUM = ("xhigh", "high", "low")
+    NO_HIGH = ("xhigh", "medium", "low")
+
+    def effort(self, wanted, accepts, **kwargs):
+        body = build(service_with("lemonade", LEMONADE_EXTRA, accepts=accepts), reasoning_effort=wanted, **kwargs)
+        return body["chat_template_kwargs"].get("reasoning_effort")
+
+    def test_a_level_the_model_takes_is_sent_as_is(self):
+        for level in self.NO_MEDIUM:
+            with self.subTest(level=level), self.assertNoLogs(llm_service_module.logger, "WARNING"):
+                self.assertEqual(level, self.effort(level, self.NO_MEDIUM))
+
+    def test_a_level_it_does_not_take_steps_down_never_up(self):
+        with self.assertLogs(llm_service_module.logger, "WARNING") as logs:
+            self.assertEqual("low", self.effort("medium", self.NO_MEDIUM), "medium 不收：往下是 low，不是往上的 high")
+        self.assertIn("medium", logs.output[0])
+        self.assertIn("low", logs.output[0])
+        self.assertIn(MODEL, logs.output[0])
+        with self.assertLogs(llm_service_module.logger, "WARNING"):
+            self.assertEqual("medium", self.effort("high", self.NO_HIGH))
+
+    def test_nothing_below_means_no_effort_is_sent(self):
+        with self.assertLogs(llm_service_module.logger, "WARNING"):
+            self.assertIsNone(self.effort("low", ("xhigh", "high")))
+        llm_service_module._effort_changes_warned.clear()   # 同一顆、同一級只記一次：下面是另一種情況，重新算
+        with self.assertLogs(llm_service_module.logger, "WARNING"):
+            self.assertIsNone(self.effort("low", ()), "登記成空清單＝這顆什麼強度都不收")
+
+    def test_a_model_that_is_not_listed_gets_no_effort(self):
+        with self.assertLogs(llm_service_module.logger, "WARNING") as logs:
+            self.assertIsNone(self.effort("low", None))
+        self.assertIn("reasoning_efforts", logs.output[0], "警告要講去哪裡登記")
+
+    def test_the_top_level_effort_is_fitted_too(self):
+        svc = service_with("lemonade", LEMONADE_EXTRA, effort="medium", accepts=self.NO_MEDIUM)
+        with self.assertLogs(llm_service_module.logger, "WARNING"):
+            self.assertEqual("low", build(svc)["chat_template_kwargs"]["reasoning_effort"])
+
+    def test_thinking_off_never_carries_an_effort(self):
+        for wanted in ("low", "medium", "xhigh"):
+            with self.subTest(wanted=wanted), self.assertNoLogs(llm_service_module.logger, "WARNING"):
+                self.assertIsNone(self.effort(wanted, self.NO_MEDIUM, think=False))
+        svc = service_with("lemonade", LEMONADE_EXTRA, think=False, effort="low", accepts=self.NO_MEDIUM)
+        self.assertEqual({"enable_thinking": False}, build(svc)["chat_template_kwargs"], "頂層關思考時頂層的強度也不帶")
+
+    def test_the_other_models_list_does_not_apply(self):
+        svc = service_with("lemonade", LEMONADE_EXTRA, accepts=self.NO_MEDIUM)
+        with self.assertLogs(llm_service_module.logger, "WARNING"):
+            body = build(svc, model="some-other-model", reasoning_effort="low")
+        self.assertNotIn("reasoning_effort", body["chat_template_kwargs"], "照送請求的那顆查，不是照主模型")
+
+    def test_the_warning_is_logged_once_per_model_and_level(self):
+        svc = service_with("lemonade", LEMONADE_EXTRA, accepts=self.NO_MEDIUM)
+        with self.assertLogs(llm_service_module.logger, "WARNING") as logs:
+            for _ in range(3):
+                build(svc, reasoning_effort="medium")
+            build(svc, reasoning_effort="medium", model="another")
+        self.assertEqual(2, len(logs.output), "同一顆、同一級只記一次；換一顆另記")
+        svc = service_with("lemonade", LEMONADE_EXTRA, accepts=("xhigh", "high"))
+        with self.assertLogs(llm_service_module.logger, "WARNING") as logs:
+            self.assertIsNone(build(svc, reasoning_effort="medium")["chat_template_kwargs"].get("reasoning_effort"))
+        self.assertIn("往下沒有", logs.output[0], "設定檔改了收哪些、換成的結果不同，要再記一次")
+
+    def test_fit_reasoning_effort_walks_down_the_order(self):
+        self.assertEqual(("xhigh", "high", "medium", "low"), REASONING_EFFORT_ORDER)
+        cases = [("xhigh", self.NO_HIGH, "xhigh"), ("high", self.NO_HIGH, "medium"), ("medium", self.NO_MEDIUM, "low"),
+                 ("xhigh", ("low",), "low"), ("low", ("xhigh",), None), (None, self.NO_MEDIUM, None), ("", self.NO_MEDIUM, None),
+                 ("low", None, None), ("max", self.NO_MEDIUM, None)]
+        for wanted, accepted, expected in cases:
+            with self.subTest(wanted=wanted, accepted=accepted):
+                self.assertEqual(expected, fit_reasoning_effort(wanted, accepted))
+
+    def test_the_config_rejects_a_level_that_is_not_one_of_the_four(self):
+        from pydantic import ValidationError
+        for bad in ({MODEL: ["max"]}, {MODEL: ["HIGH"]}, {MODEL: "low"}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                LLMRuntimeConfig(backend="lemonade", model=MODEL, embed_model="e", reasoning_efforts=bad)
+
+    def test_the_nightly_online_efforts_do_not_widen_with_the_local_ones(self):
+        """夜間資料庫交給線上模型的強度是另一個型別：本地模板放寬到四級，不代表線上那顆也收。"""
+        from pydantic import ValidationError
+        from sys_settings.llm_settings import KnowledgeJobSettings
+        self.assertEqual("medium", KnowledgeJobSettings(reasoning_effort="medium").reasoning_effort)
+        for bad in ("xhigh", "high"):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                KnowledgeJobSettings(reasoning_effort=bad)
+
+    def test_the_real_config_lists_every_model_it_asks_to_think(self):
+        """線上的設定檔：主模型、插話、人格三個欄位用的模型都要登記收哪些強度，不然設了強度也不會帶。"""
+        config = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH)
+        for field in ("model", "ambient_model", "personality_model"):
+            name = getattr(config, field)
+            if name:
+                with self.subTest(field=field, model=name):
+                    self.assertIn(name, config.reasoning_efforts)
+                    self.assertTrue(config.reasoning_efforts[name])
 
 
 class StaleProfileKeyTests(_Base):

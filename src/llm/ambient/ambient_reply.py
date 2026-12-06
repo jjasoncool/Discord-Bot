@@ -7,11 +7,14 @@
 `llm.retrievers.chat_search`（建出只查這個頻道的聊天紀錄搜尋，交給 `ambient_search`）、
 `ambient_style_lines`（語氣參考句）、
 `llm.preprocess`（聊天行格式、人名錨點、貼文與表情描述）、`llm.storage.ai_interactions_store`（互動紀錄）、
-`llm.client.gpu_gate`（前景讓位）、`utils.discord_content`（回覆太長時切段、認出被回覆的那則已刪、讀回覆指到的那則）。
+`llm.client.gpu_gate`（前景讓位）、`utils.discord_content`（回覆太長時切段、認出被回覆的那則已刪、讀回覆指到的那則）、
+`utils.owner_alerts`（生成連續失敗時通知群主）。
 
 介面：
 - `maybe_ambient_reply(bot, message)`：入口。硬過濾、靜默期合併 burst、判斷被點名／接續，然後交給單次評估。
 - `note_typing(channel_id, user_id)`：有人在打字，靜默期據此等一下。
+- `ALERT_KIND`、`failure_status()`、`not_running()`、`probe_generation()`：生成連續失敗時通知群主用的種類、狀態面板讀的現況
+  （連續幾輪、最近一次的原因、幾秒前；插話沒在運作的原因）、重測（照插話的模型與思考強度送一題短的，回 `RetestResult`）。
 - `_run_one_ambient_pass(bot, message, model, directed, burst, followup)`：單次評估，依序六段，任一段回 None 就不開口：
   `_pass_gates`（內容、冷卻、每小時上限、讓位、記仇）→ `_gather_inputs`（等剛貼的預覽、近期脈絡、降溫硬閘、鉤子閘、
   圖、被回覆的訊息、召回；最新一則怎麼包見 `_frame_latest`）→ `_generate`（叫模型、判讀 reply／pass／insult／error）→
@@ -29,6 +32,7 @@
 - 查詢工具（`ambient_search`）三種來源都給同一份宣告與規則，提示詞快取才穩；今天的日期放 user 段、不放 system 段
   （system 段一變整份快取都可能重讀）。輸出夾著工具呼叫的原文一律當 [PASS]，不會貼進群裡。
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
+- 生成失敗那一輪就略過、不重試；連續失敗到 `failure_alert_after` 輪通知群主一次，成功一次就解除（逾時與撞長度上限不算）。
 - 回覆超過 Discord 上限只送第一段；用回覆送出時也不 @ 任何人。
 - 回 bot 的自動轉貼不算在叫它（那是群友對影片、對原貼者的反應）；內文真的打了 @ 它才算。
 - 這一輪的觸發那則可能是一陣子以前的（排隊等著回的 @、上一輪生成時進來的那則）：那則之後她又講過話、或那則已經
@@ -155,6 +159,7 @@ from llm.prompt.prompt_builder import persona_system, today_label
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import fallback_sources, source_note
 from services.llm_service import LLMService, TRUNCATED_NOTE, collect_reasoning
+from utils import owner_alerts
 from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettings
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
@@ -2104,7 +2109,95 @@ async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tupl
     )
     if result.error_kind:
         logger.info("ambient 生成失敗 kind=%s trace=%s，略過", result.error_kind, inputs.trace_id)
+    _note_generation(result.error_kind, getattr(result, "error_detail", None), ambient_model)
     return outcome, line_choice, reply
+
+
+#: 群主通知的種類與 key（狀態面板「AI 插話」那一項）
+ALERT_KIND = "ambient"
+_FAILURE_KEY = "generate"
+#: 不算進「連續失敗」的結果：逾時是太慢、撞長度上限是想太久，都不是請求送不成
+_SLOW_KINDS = frozenset({"timeout", "length"})
+#: 警報裡照失敗的種類補的一句：去哪裡看原因
+_FAILURE_HINTS = {
+    "http_error": "後端回了錯誤碼，多半是送出的設定跟現在的模型對不上（設定檔或模型換過之後）；錯誤原文在 log 的「LLM 回應失敗」那行。",
+    "connection": "連不上模型後端，先看狀態面板「模型後端」那一項。",
+}
+_OTHER_HINT = "每一輪的原因在 log 的「ambient 生成失敗」那幾行。"
+#: 記「最近一次失敗是幾秒前」用的時鐘（測試換掉）
+_clock = time.monotonic
+#: 連續幾輪生成失敗（成功一次歸零）、最近一次的原因與時刻；只在 event loop 上讀寫
+_failure_streak = 0
+_last_failure: Optional[tuple[str, float]] = None
+
+
+def _failure_reason(kind: str, detail: Optional[str]) -> str:
+    return f"{kind} {detail}" if detail else kind
+
+
+def _note_generation(error_kind: Optional[str], detail: Optional[str], model: str) -> None:
+    """記這一輪生成成不成功：連續失敗到 `failure_alert_after` 輪通知群主（每輪都只記 log 的話，她一直不開口也沒人知道），
+    成功一次就歸零並解除。逾時與撞長度上限不算、也不歸零。"""
+    global _failure_streak, _last_failure
+    if error_kind in _SLOW_KINDS:
+        return
+    if error_kind is None:
+        if _failure_streak >= _SETTINGS.failure_alert_after:
+            owner_alerts.inform(ALERT_KIND, _FAILURE_KEY, "💬 插話恢復正常：這一輪生成成功")
+        _failure_streak, _last_failure = 0, None
+        return
+    _failure_streak += 1
+    reason = _failure_reason(error_kind, detail)
+    _last_failure = (reason, _clock())
+    if _failure_streak >= _SETTINGS.failure_alert_after:
+        owner_alerts.emit(
+            ALERT_KIND, _FAILURE_KEY,
+            f"💬 插話連續 {_failure_streak} 輪生成失敗（最近一次：{reason}，模型 {model}），這段時間她該開口都沒開口。"
+            + _FAILURE_HINTS.get(error_kind, _OTHER_HINT) + "按重新偵測會照插話的模型與思考強度送一題短的。")
+
+
+def failure_status() -> tuple[int, Optional[str], Optional[float]]:
+    """狀態面板用：連續失敗幾輪、最近一次的原因、那是幾秒前（沒有失敗時後兩項是 None）。只讀現況。"""
+    if _last_failure is None:
+        return _failure_streak, None, None
+    return _failure_streak, _last_failure[0], _clock() - _last_failure[1]
+
+
+def not_running() -> Optional[str]:
+    """插話現在沒在運作的原因（功能關著、設定檔沒有 ambient_model、沒綁插話頻道）；在運作回 None。
+    只讀設定（都有快取），不打網路。"""
+    if not _SETTINGS.enabled:
+        return "插話功能關著"
+    if not _get_llm().resolve_ambient_model():
+        return "設定檔沒有 ambient_model"
+    if _resolve_target_channel_id() is None:
+        return "還沒綁插話頻道"
+    return None
+
+
+async def probe_generation() -> owner_alerts.RetestResult:
+    """重測：照插話的模型、思考設定與強度送一題短的（`LLMService.probe_reply`：拿顯示卡等有上限、不重試、不自癒）。
+    不帶人設、聊天紀錄、工具與圖，只驗這顆模型收不收這組設定、寫不寫得出字。成功就把連續失敗歸零；插話沒在運作、
+    等不到顯示卡、太慢（逾時、撞長度上限：跟真的插話一樣不算壞）都算這次沒測到，計數不動。"""
+    global _failure_streak, _last_failure
+    off = not_running()
+    model = _get_llm().resolve_ambient_model()
+    if off is not None or not model:
+        return owner_alerts.RetestResult(False, f"{off or '設定檔沒有 ambient_model'}，沒有測", untested=True)
+    result = await _get_llm().probe_reply(
+        model, messages=[{"role": "user", "content": "回一個字：好"}], max_tokens=_SETTINGS.directed_max_tokens,
+        reasoning_effort=_reasoning_effort(), timeout=_SETTINGS.probe_timeout_seconds)
+    if result.busy:
+        return owner_alerts.RetestResult(False, result.detail, untested=True)
+    if result.kind in _SLOW_KINDS:
+        return owner_alerts.RetestResult(
+            False, f"模型 {model} 這一題寫太久（{result.kind}），這次判斷不了收不收這組設定；看下一輪插話", untested=True)
+    if not result.ok:
+        return owner_alerts.RetestResult(False, f"照插話的設定送一題失敗（模型 {model}）：{result.detail}"[:300])
+    _failure_streak, _last_failure = 0, None
+    return owner_alerts.RetestResult(
+        True, f"模型 {model} 照插話的思考強度答得出來（{result.seconds:.1f} 秒）；只驗了模型與強度，人設、聊天紀錄、"
+              "工具與圖要看下一輪插話")
 
 
 #: 自發插話時 <reply_to> 下面那句：最新那則是群友在回別人，不是對她說的（共用的那句會叫她「以它為對象回應」）

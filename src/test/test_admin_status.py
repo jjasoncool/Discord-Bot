@@ -28,6 +28,9 @@
 - 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
   沒有檔＝黃（主機上還沒跑過備份）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
 - 讀圖（讀字模型）那一列照每分鐘的檢查記下的樣子標燈（不打網路）：在＝綠（帶行程、有沒有釘選）、不在＝黃（從幾點起、自動載入關著或在等什麼）、查不到後端狀態＝黃、自己載回失敗停用中＝紅（人工載回來了但還停著＝黃）
+- AI 插話：生成沒有連續失敗＝綠；有失敗還沒到通知門檻＝黃（寫幾輪、原因、多久前）；到門檻發了警報＝紅；插話沒在運作照實寫、
+  綠；重測照插話的設定送一題，沒測到（顯示卡被佔著、太慢）照實回、不寫成還是壞
+- 全部重測：會拿顯示卡的（讀圖、AI 插話、模型後端）排最後，模型後端最後一個
 - 別人的伺服器：有還沒決定的黃、都留著或一個都沒有綠；說明（看詳細）列名稱與處置（名稱跳脫 markdown），名字多時只列前幾個加「等 N 個」；
   沒有重測按鈕（處置在主控台）；通知元件沒載入時黃、照實講
 - 只有群主能按；私訊裡也能用
@@ -267,7 +270,7 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         interaction = make_interaction()
         await admin_status.retest_all(interaction)
         interaction.response.defer.assert_awaited_once()
-        self.assertEqual(order[-1], "lemonade", "模型後端最後測（它會拿顯示卡）")
+        self.assertEqual(order[-3:], ["image_read", "ambient", "lemonade"], "會拿顯示卡的最後測，模型後端最後一個")
         self.assertEqual(sorted(order), sorted(admin_status.KIND_ORDER))
         interaction.response.edit_message.assert_not_awaited()
         text = layout_text(interaction.edit_original_response.await_args.kwargs["view"])
@@ -1023,6 +1026,71 @@ class ClaudeRelayKindTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result.ok, "按了就解除")
                 self.assertIn("每次啟動只發一次", result.text)
                 self.assertNotIn("再發生會再通知", result.text, "這幾種這個行程不會再發，不能說會再通知")
+
+
+class AmbientStatusTests(unittest.IsolatedAsyncioTestCase):
+    """AI 插話那一項：生成連續失敗時看得到（插話失敗只記 log，她不開口沒有人會發現）。"""
+
+    def setUp(self):
+        owner_alerts.reset()
+        self.addCleanup(owner_alerts.reset)
+        self.enterContext(mock.patch.object(admin_status.ambient_reply, "not_running", lambda: None))
+
+    def failures(self, streak, reason=None, seconds=None):
+        return mock.patch.object(admin_status.ambient_reply, "failure_status", lambda: (streak, reason, seconds))
+
+    def test_registered_with_a_retest_and_listed_on_the_panel(self):
+        self.assertIn(admin_status.ambient_reply.ALERT_KIND, admin_status.KIND_ORDER)
+        admin_status.register_kinds(SimpleNamespace())
+        spec = {s.kind: s for s in owner_alerts.kinds()}[admin_status.ambient_reply.ALERT_KIND]
+        self.assertEqual("AI 插話", spec.title)
+        self.assertIsNotNone(spec.retest)
+
+    def test_no_failures_is_green(self):
+        with self.failures(0):
+            self.assertEqual("ok", admin_status.ambient_status(None).level)
+
+    def test_failures_below_the_alert_threshold_show_yellow_with_the_reason(self):
+        with self.failures(2, "http_error 500", 125.0):
+            status = admin_status.ambient_status(None)
+        self.assertEqual("watch", status.level)
+        for word in ("2", "http_error 500", "2 分鐘前"):
+            self.assertIn(word, status.text)
+
+    def test_the_row_reads_the_real_failure_count_and_age(self):
+        """不替換插話那邊的計數：多久前要是真的經過的秒數，不是時鐘的讀數。"""
+        ambient = admin_status.ambient_reply
+        self.addCleanup(setattr, ambient, "_failure_streak", 0)
+        self.addCleanup(setattr, ambient, "_last_failure", None)
+        now = [5000.0]
+        with mock.patch.object(ambient, "_clock", lambda: now[0]):
+            ambient._note_generation("http_error", "500", "m")
+            ambient._note_generation("http_error", "500", "m")
+            now[0] += 125
+            status = admin_status.ambient_status(None)
+        self.assertEqual("watch", status.level)
+        for word in ("連續 2 輪", "http_error 500", "2 分鐘前"):
+            self.assertIn(word, status.text)
+
+    def test_interjections_not_running_say_so(self):
+        with mock.patch.object(admin_status.ambient_reply, "not_running", lambda: "還沒綁插話頻道"), self.failures(0):
+            status = admin_status.ambient_status(None)
+        self.assertEqual("ok", status.level)
+        self.assertIn("還沒綁插話頻道", status.text)
+        self.assertNotIn("生成正常", status.text, "沒在運作就沒有生成可說正常")
+
+    async def test_an_active_alert_turns_the_row_red(self):
+        admin_status.register_kinds(SimpleNamespace())
+        owner_alerts.emit(admin_status.ambient_reply.ALERT_KIND, "generate", "插話連續 3 輪生成失敗")
+        with self.failures(3, "http_error 500", 10.0):
+            self.assertEqual("alert", (await owner_alerts.status_of(admin_status.ambient_reply.ALERT_KIND)).level)
+
+    async def test_the_retest_reports_what_the_probe_found(self):
+        for found in (RetestResult(True, "答得出來"), RetestResult(False, "還是壞"),
+                      RetestResult(False, "顯示卡被別的工作佔著", untested=True)):
+            with self.subTest(found=found), mock.patch.object(admin_status.ambient_reply, "probe_generation",
+                                                              mock.AsyncMock(return_value=found)):
+                self.assertEqual(found, await admin_status.ambient_retest(None, "generate"), "沒測到要照實交回，不寫成還是壞")
 
 
 class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):

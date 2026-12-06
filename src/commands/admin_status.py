@@ -8,6 +8,8 @@
   `llm.storage.raw_message_store.flush_health`、`llm.storage.store_chat.buffer_status`、Telegram worker 的 `status()`
   與 repository 的 `latest_message_time()`、`llm.retrievers.intel.prepare_intel_session`、`settings.channel_registry`、
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
+  `llm.ambient.ambient_reply.failure_status`（插話的生成連續失敗幾輪）、`not_running`（插話沒在運作的原因）與重測才送的
+  `probe_generation`、
   `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
   `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、`services.llm_proxy.CHAT_TOOL_GAPS`（Hermes 對話
   工作的請求少了哪些授權的工具）與 `HEADER_NOTICES`（工作標頭算不出來的那三種提醒）、
@@ -19,7 +21,7 @@
   `OwnerAlertCommands.foreign_guilds`（別人的伺服器與處置；用 `get_cog` 取，它 import 這裡）。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的十五項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的十六項（模型後端由 owner_alert_commands 自己登記）。
 - `check_backup()`：看一次備份狀態檔，紅了私訊群主一次、回到綠解除（`discord_bot` 用 `periodic` 每 `BACKUP_CHECK_SECONDS` 秒叫一次）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
@@ -57,7 +59,7 @@ from typing import Any, Awaitable, Callable, Optional
 import aiohttp
 import discord
 
-from llm.ambient import ambient_knowledge
+from llm.ambient import ambient_knowledge, ambient_reply
 from llm.client import gpu_gate, lemonade_admin
 from llm.retrievers.images import reader as image_reader
 from llm.retrievers.intel import prepare_intel_session
@@ -96,8 +98,10 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
-              "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget", "knowledge", "backup",
-              "foreign_guilds", "settings")
+              "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget",
+              ambient_reply.ALERT_KIND, "knowledge", "backup", "foreign_guilds", "settings")
+#: 全部重測時排在最後的幾項：它們的重測會拿顯示卡，排在前面的話其他項目都得等（模型後端最後）
+_GPU_RETESTS = (image_reader.ALERT_KIND, ambient_reply.ALERT_KIND, lemonade_admin.ALERT_KIND)
 _ICON = {"alert": "🔴", "watch": "🟡", "ok": "🟢"}
 _LEVEL_WORD = {"alert": "要處理", "watch": "觀察", "ok": "正常"}
 #: 爬蟲各來源多久沒推送算有事（秒）：公告每 15 分鐘推一次（0 筆也推），其他每小時
@@ -735,6 +739,23 @@ def _outcome_note(level: str) -> tuple[str, list[str]]:
     return level, notes
 
 
+def ambient_status(bot) -> Status:
+    """插話的生成最近成不成功：連續失敗到通知門檻是紅（警報那邊標），還沒到門檻的失敗先標黃；只讀這個行程記的現況。
+    插話沒在運作（功能關著、沒設模型、沒綁頻道）照實寫、標綠：那是設定，頻道與開關在「設定」那一項。"""
+    off = ambient_reply.not_running()
+    if off is not None:
+        return Status("ok", f"插話沒在運作（{off}），沒有生成可看")
+    streak, reason, seconds = ambient_reply.failure_status()
+    if not streak or reason is None or seconds is None:
+        return Status("ok", "生成正常（這次啟動以來沒有連續失敗）")
+    return Status("watch", f"最近連續 {streak} 輪生成失敗（{reason}，{_ago(seconds)}）；她這幾輪該開口沒開口，"
+                           "按重測會照插話的設定送一題短的")
+
+
+async def ambient_retest(bot, key: str) -> RetestResult:
+    return await ambient_reply.probe_generation()
+
+
 def knowledge_status(bot) -> Status:
     """白天比對開不開、手上的發布清單幾個詞、多久前讀的、上次讀失敗沒有，加上這個行程裡早晚兩輪的結果；不查資料庫
     （重啟後的上一輪與各狀態數量看重測）。讀失敗時白天沿用舊清單、自己會再讀，所以是黃；上一輪失敗不用按重測就是紅。"""
@@ -990,7 +1011,7 @@ async def settings_retest(bot, key: str) -> RetestResult:
 # ---------- 登記 ----------
 
 def register_kinds(bot) -> None:
-    """登記模型後端以外的十五項；狀態函式與重測都綁在這個 bot 上（別人的伺服器只有狀態，沒有重測）。"""
+    """登記模型後端以外的十六項；狀態函式與重測都綁在這個 bot 上（別人的伺服器只有狀態，沒有重測）。"""
     def bind(fn: Callable[..., Any]):
         def status_fn():
             return fn(bot)
@@ -1015,6 +1036,8 @@ def register_kinds(bot) -> None:
                           retest=bind_retest(claude_relay_retest))
     owner_alerts.register("claude_budget", title="Claude 預算", status=bind(claude_budget_status),
                           retest=bind_retest(claude_budget_retest))
+    owner_alerts.register(ambient_reply.ALERT_KIND, title="AI 插話", status=bind(ambient_status),
+                          retest=bind_retest(ambient_retest))
     owner_alerts.register("knowledge", title="夜間資料庫", status=bind(knowledge_status), retest=bind_retest(knowledge_retest))
     owner_alerts.register(BACKUP_ALERT_KIND, title="備份", status=bind(backup_status), retest=bind_retest(backup_retest))
     owner_alerts.register("foreign_guilds", title="別人的伺服器", status=bind(foreign_guilds_status))
@@ -1262,10 +1285,10 @@ class StatusButton(discord.ui.DynamicItem[discord.ui.Button], template=STATUS_TE
 
 
 async def retest_all(interaction: discord.Interaction, *, expanded: bool = False) -> None:
-    """每一項都重測一次（模型後端最後，它會拿顯示卡）；結果寫在面板最上面、整個面板重畫。"""
+    """每一項都重測一次（會拿顯示卡的排最後：讀圖、AI 插話、模型後端）；結果寫在面板最上面、整個面板重畫。"""
     await interaction.response.defer()
     rows = await collect()
-    rows.sort(key=lambda row: row[0].kind == lemonade_admin.ALERT_KIND)
+    rows.sort(key=lambda row: _GPU_RETESTS.index(row[0].kind) + 1 if row[0].kind in _GPU_RETESTS else 0)
     summary: dict[str, int] = {"ok": 0, "bad": 0, "untested": 0}
     bad: list[str] = []
     cog = interaction.client.get_cog("OwnerAlertCommands")
