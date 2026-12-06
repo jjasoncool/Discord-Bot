@@ -7,7 +7,7 @@ import logging
 import shlex
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, Tuple
+from typing import Any, Literal, Sequence, Tuple
 from urllib.parse import quote_plus
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -17,9 +17,27 @@ from sys_settings.paths import LOGS_DIR, SYS_SETTINGS_DIR, prompt_file
 
 logger = logging.getLogger(__name__)
 
-#: 思考強度可以填的值（模型模板的 reasoning_effort）。模板遇到不認得的值會丟例外，所以只列實測過的；
+#: 思考強度可以填的值（模型模板的 reasoning_effort），由強到弱。每顆模型只收其中幾個、收到不認得的會讓整個請求失敗，
+#: 所以送出前照設定檔的 `reasoning_efforts`（那顆模型收哪些）換成它收的那一級（`fit_reasoning_effort`）；
 #: 設定檔頂層與插話開關共用這一份
-ReasoningEffort = Literal["medium", "low"]
+ReasoningEffort = Literal["xhigh", "high", "medium", "low"]
+#: 由強到弱的順序：要的那一級模型不收時，往下找它收的第一個
+REASONING_EFFORT_ORDER: tuple[str, ...] = ("xhigh", "high", "medium", "low")
+
+
+#: 夜間資料庫交給線上模型（經 Hermes）的思考強度：跟本地模板的 `ReasoningEffort` 分開，那邊放寬不會帶到這裡；
+#: 只列用過的值，要加別的先核對那顆線上模型收不收
+ClaudeReasoningEffort = Literal["medium", "low"]
+
+
+def fit_reasoning_effort(wanted: str | None, accepted: Sequence[str] | None) -> str | None:
+    """要的思考強度換成這顆模型收的：收就照用；不收就照 `REASONING_EFFORT_ORDER` 往下找它收的第一個。
+    回 None＝不帶強度（用模型模板的預設）：沒有要求、模型沒登記（`accepted` 是 None）、要的值不在順序表上、
+    或往下已經沒有它收的。只往下不往上：強度調低是為了少想一點，換成更強的會想更久。"""
+    if not wanted or accepted is None or wanted not in REASONING_EFFORT_ORDER:
+        return None
+    start = REASONING_EFFORT_ORDER.index(wanted)
+    return next((level for level in REASONING_EFFORT_ORDER[start:] if level in accepted), None)
 
 #: 可熱更新的模型設定檔（哪個後端、哪些模型、Claude 的清單與價格）
 LLM_RUNTIME_CONFIG_PATH = str(SYS_SETTINGS_DIR / "llm_runtime_config.json")
@@ -454,6 +472,9 @@ class LLMRuntimeConfig(BaseModel):
     think: bool = True
     #: 思考強度；None＝不送，用模型模板的預設。插話另有開關 ambient_reasoning_effort 可以只改插話
     reasoning_effort: ReasoningEffort | None = None
+    #: 每顆本地模型的模板收哪些思考強度（key 是模型名稱）。送出前照它把要的強度換成那顆收的（不收就往下找，
+    #: 見 `fit_reasoning_effort`）；沒列的模型一律不帶強度。換模型時照那顆的模板補一筆
+    reasoning_efforts: dict[str, list[ReasoningEffort]] = Field(default_factory=dict)
     #: 線上模型（Claude API）的模型清單與價格；跟本地後端無關，不是 `backend` 的一種
     claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
 
@@ -1400,8 +1421,8 @@ class KnowledgeJobSettings(BaseSettings):
     #: 一批最多跑多久（秒），也不會超過時段的結束
     job_max_seconds: int = 900
     #: 思考強度：平常低，錢多時（第 4 級）調中
-    reasoning_effort: ReasoningEffort = "low"
-    rich_reasoning_effort: ReasoningEffort = "medium"
+    reasoning_effort: ClaudeReasoningEffort = "low"
+    rich_reasoning_effort: ClaudeReasoningEffort = "medium"
 
     #: 兩個時段（本機時區的 時, 分）。晚上避開 00:00 日記、02:30 週日自動重開機、03:00 補算向量；早上在 04:00～07:30
     #: 維護之後。被重啟打斷的那一輪，同一個時段裡再接一次

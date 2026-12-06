@@ -122,9 +122,9 @@
   ],
   "ambient_seed_lines_mode": "on",
   "_ambient_reasoning_effort 可以填": [
-    "default：照 llm_runtime_config.json 頂層的 reasoning_effort；那裡沒設就是模型預設的最高強度，想比較久、比較容易逾時",
-    "medium：想短一點，插話比較不會逾時；改了第一次要整段重讀提示詞，約多 40 秒",
-    "low：再更短；對談測試裡語氣有變差，一般不用"
+    "default：照 llm_runtime_config.json 頂層的 reasoning_effort；那裡沒設就不帶強度，用這顆模型自己的預設",
+    "xhigh、high、medium、low：由強到弱。每顆模型只收其中幾個（寫在 llm_runtime_config.json 的 reasoning_efforts）；填了這顆不收的，送出前會往下換成它收的那一級並記一行警告，不會讓插話失敗",
+    "強度不只影響想多久，也會影響她開不開口：要換之前先拿真的插話紀錄比過。改了第一次要整段重讀提示詞"
   ],
   "ambient_reasoning_effort": "default",
   "_chat_vector_index 可以填": [

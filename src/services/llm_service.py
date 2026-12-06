@@ -94,6 +94,7 @@ from sys_settings.llm_settings import (
     LLMRuntimeConfig,
     LLMServiceSettings,
     ModelSwapSettings,
+    fit_reasoning_effort,
     is_claude_model,
     load_context_safety_rules,
     load_llm_runtime_config,
@@ -112,6 +113,9 @@ _PROBE_GATE_GRACE = 30.0
 
 #: 設定檔 extra_body 裡有不會送出的欄位（思考設定改由頂層決定、這家收不到的）的警告記過了沒：(後端, 欄位)，同一組一個行程只記一次
 _stale_think_keys_warned: set[tuple[str, tuple[str, ...]]] = set()
+#: 要的思考強度那顆模型不收（換了級數或沒帶）的警告記過了沒：(模型, 要的強度, 那顆收哪些)，同一組一個行程只記一次；
+#: 熱讀換了那顆收的，換成的結果可能不同，所以收哪些也算在鍵裡
+_effort_changes_warned: set[tuple[str, str, Optional[tuple[str, ...]]]] = set()
 
 #: 換模型（設定檔 `swap_in_models`）時閘門持有者名稱的開頭：/askai 排隊時看到它，就告訴使用者在等什麼
 SWAP_OWNER_PREFIX = "swap:"
@@ -1108,7 +1112,8 @@ class LLMService:
         client = LlmHttpClient(base_url=self.base_url, timeout=limit, max_retries=0,
                                admin=admin_for(backend, self.base_url, heal_load_timeout=limit))
         try:
-            extra_body = self._build_chat_extra_body(think=False, repeat_penalty=None, num_ctx=None, keep_alive=None)
+            extra_body = self._build_chat_extra_body(model=target, think=False, repeat_penalty=None, num_ctx=None,
+                                                     keep_alive=None)
             extra_body["max_tokens"] = max_tokens
             completion = await client.chat_completion(
                 model=target, messages=_convert_messages_for_openai(messages), temperature=0.0, timeout=limit,
@@ -1126,6 +1131,7 @@ class LLMService:
     def _build_chat_extra_body(
         self,
         *,
+        model: str,
         think: Optional[bool],
         repeat_penalty: Optional[float],
         num_ctx: Optional[int],
@@ -1135,8 +1141,8 @@ class LLMService:
         """組這次對話請求的 extra_body：設定檔裡這家後端的 `extra_body`（那家獨有的欄位）打底，思考開關、強度與每次請求的
         閒置卸載、上下文長度、重複懲罰交給 `backend_admin.chat_style_for` 翻成那家的寫法；那家收不到的記一行 debug。
 
-        思考開關沒指定照頂層 `think`；強度沒指定照頂層 `reasoning_effort`（也沒設就不送，用模型模板的預設）。
-        設定檔是共用的快取物件，先複製再改。
+        思考開關沒指定照頂層 `think`；強度沒指定照頂層 `reasoning_effort`（也沒設就不送，用模型模板的預設），
+        再照 `model` 這顆收的換（`_effort_for`）。設定檔是共用的快取物件，先複製再改。
         """
         runtime_config = self._load_runtime_config_cached()
         backend = runtime_config.backend if runtime_config is not None else None
@@ -1152,11 +1158,36 @@ class LLMService:
 
         if reasoning_effort is None and runtime_config is not None:
             reasoning_effort = runtime_config.reasoning_effort
-        ignored = style.apply(extra_body, think=self.resolve_request_think(think), reasoning_effort=reasoning_effort,
+        thinking = self.resolve_request_think(think)
+        reasoning_effort = self._effort_for(model, reasoning_effort, thinking=thinking, runtime_config=runtime_config)
+        ignored = style.apply(extra_body, think=thinking, reasoning_effort=reasoning_effort,
                               keep_alive=keep_alive, repeat_penalty=repeat_penalty, num_ctx=num_ctx)
         if ignored:
             logger.debug("chat_raw: backend=%s 收不到這些參數，不送：%s", backend, ignored)
         return extra_body
+
+    @staticmethod
+    def _effort_for(model: str, wanted: Optional[str], *, thinking: bool,
+                    runtime_config: Optional[LLMRuntimeConfig]) -> Optional[str]:
+        """這次請求實際帶的思考強度：照這顆模型收的換（`fit_reasoning_effort`）；不思考、沒要求、模型沒登記都不帶。
+
+        不帶的理由：模板收到不認得的強度、或關著思考卻帶了強度，整個請求回 5xx，一個字都不回。換了級數或該帶沒帶記一行
+        警告（同一種情況一個行程一次）；不思考時不帶是正常的，不記。"""
+        if not wanted or not thinking:
+            return None
+        accepted = runtime_config.reasoning_efforts.get(model) if runtime_config is not None else None
+        fitted = fit_reasoning_effort(wanted, accepted)
+        seen = (model, wanted, None if accepted is None else tuple(accepted))
+        if fitted != wanted and seen not in _effort_changes_warned:
+            _effort_changes_warned.add(seen)
+            if accepted is None:
+                logger.warning("思考強度 %s 沒帶：模型 %s 不在 llm_runtime_config.json 的 reasoning_efforts 裡"
+                               "（那顆的模板收哪些就填哪些）；這顆的請求先用模板的預設", wanted, model)
+            elif fitted is None:
+                logger.warning("思考強度 %s 沒帶：模型 %s 只收 %s，往下沒有它收的；用模板的預設", wanted, model, list(accepted))
+            else:
+                logger.warning("思考強度 %s 換成 %s：模型 %s 只收 %s", wanted, fitted, model, list(accepted))
+        return fitted
 
     async def chat_raw(
         self,
@@ -1212,6 +1243,7 @@ class LLMService:
         effective_timeout = timeout if timeout is not None else self.timeout
 
         extra_body = self._build_chat_extra_body(
+            model=model,
             think=think,
             repeat_penalty=repeat_penalty,
             num_ctx=num_ctx,
@@ -1409,6 +1441,7 @@ class LLMService:
         effective_timeout = timeout if timeout is not None else self.timeout
 
         extra_body = self._build_chat_extra_body(
+            model=model,
             think=think,
             repeat_penalty=None,
             num_ctx=num_ctx,

@@ -117,7 +117,9 @@ class Switches(BaseModel):
     #: on＝每次從預設句庫與學到的句子抽幾句放 user 段。要和新人格的提示詞一起切，舊人格配新句庫會兩邊打架
     ambient_seed_lines_mode: Literal["off", "on"] = "off"
     #: 插話的思考強度（主模型模板的 reasoning_effort）：default＝照 llm_runtime_config.json 頂層的 reasoning_effort，
-    #: 沒設就是模板預設的最高強度，開頭會叫模型仔細想；medium＝沒有那句，低一點。只影響插話。改了第一次要整段重讀提示詞，約多 40 秒
+    #: 沒設就不帶、用模型模板自己的預設；xhigh／high／medium／low 由強到弱。每顆模型只收其中幾個：送出前照設定檔的
+    #: `reasoning_efforts` 換成那顆收的，不收就往下找（`llm_settings.fit_reasoning_effort`），所以填了這顆不收的值不會讓
+    #: 插話失敗。只影響插話。改了第一次要整段重讀提示詞
     ambient_reasoning_effort: Literal["default"] | ReasoningEffort = "default"
     #: 自發插話送出前，看她句首、句尾叫的群友是不是她要掛的那則的發話者（llm.ambient.ambient_reply._check_target）：
     #: on＝不是就改掛那個人在聊天紀錄裡最新的一則；dry_run＝只在 log 記「會改掛到哪」；off＝不看

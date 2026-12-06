@@ -9,6 +9,10 @@
   "ocr_model": "GLM-OCR-GGUF-F16",
   "think": true,
   "reasoning_effort": null,
+  "reasoning_efforts": {
+    "Qwen4-35B-A3B-GGUF-UD-IQ4_XS": ["xhigh", "high", "low"],
+    "Qwen3.8-27B-GGUF-UD-Q4_K_XL": ["xhigh", "medium", "low"]
+  },
   "backends": {
     "ollama": {
       "extra_body": {
