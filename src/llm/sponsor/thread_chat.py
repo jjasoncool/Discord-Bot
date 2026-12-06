@@ -4,7 +4,7 @@
 架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存、鎖）、`llm.storage.sponsor_store`（這串是誰的）、
   `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`services.claude_documents`（這一輪
   開的做檔單、交檔的介面、交檔那則與回答小字的字）、`llm.prompt.prompt_builder`（人設、發問者資料）、
-  `llm.retrievers`（人物卡、網搜來源）、`llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖）、
+  `llm.retrievers`（人物卡、網搜來源）、`llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖、等預覽）、
   `utils.discord_members`（是不是乾爹）、`utils.discord_content`（切段送出、回覆還在的那則、讀他回覆的那則、上傳上限）、
   `utils.chinese_text`（換字形）、`sys_settings`。
   工具輪由上層交進來（`ReplyEngine`：/askai 的 `askai_tools`、`tool_reply` 與它的 `llm_service`），這裡不認 commands。
@@ -40,6 +40,9 @@
   就不再讀（沒回成的那題等他下次講話）。
 - 交給 Hermes 的對話位子都滿了（`HermesSettings.chat_slots`）：串裡貼一行小字「排隊中」（`QUEUED`），開始回答就刪掉；
   沒開成這一輪結束也刪，比這一輪結束還晚送到的那則一送到就刪。
+- 讀串前先等上次讀串後他講的那幾則長出預覽（最多 `link_preview_wait_seconds`，等的時候又講的一起等）：貼成網址的圖
+  要等 Discord 長出嵌入才認得，讀回來的串之後不會再變。先打字、讀串的那一瞬間才貼的網址圖這一輪看不到，下一輪也不會
+  再回那題。
 - 帶最近幾則（從 Discord 讀，`SponsorSettings.history_messages`）：擁有者的一般訊息與回覆、bot 的回答；bot 的提示
   （責任聲明、模型選單、報價：有元件（按鈕、新版版面）；排隊中、暫停中、沒回成：整則都是小字）與系統訊息（改串名）
   不帶，回答最後的小字（`-# `）去掉；嵌入不看（回答裡網址自動長出的連結預覽也可能是 rich，分不出是不是 bot 做的），
@@ -90,7 +93,7 @@ import functools
 import io
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional, Protocol
 
@@ -99,8 +102,8 @@ import discord
 from llm.ambient.ambient_knowledge import knowledge_lines
 from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
-from llm.preprocess.chat_line import (bot_anchor, image_marker, mentions_to_names, name_with_anchor, picture_log,
-                                     posted_by, said_clue, unseen_line, unseen_note)
+from llm.preprocess.chat_line import (await_link_previews, bot_anchor, image_marker, mentions_to_names, name_with_anchor,
+                                     picture_log, posted_by, said_clue, unseen_line, unseen_note)
 from llm.preprocess.vision_image import (Gathered, Picture, PictureBudget, PictureGroup, gather_pictures, missed_note,
                                          moving_note, partly_attached, picture_frames, picture_list, unseen_pictures)
 from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_system, today_label
@@ -587,10 +590,11 @@ class ThreadDocumentDesk:
 @dataclass
 class _Turn:
     """一串正在跑的那一輪：跑的時候又有新訊息就記一筆，跑完再跑一輪。`sent`：這一輪的回答已經整個送出（之後才出錯
-    就不再貼沒回成）。"""
+    就不再貼沒回成）。`arrived`：上次讀串之後進來的他的訊息（讀串前等它們長出預覽）。"""
 
     again: bool = False
     sent: bool = False
+    arrived: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -628,9 +632,10 @@ class ThreadChat:
             return
         turn = self._turns.get(thread.thread_id)
         if turn is not None:
+            turn.arrived.append(message)
             turn.again = True     # 正在跑：跑完那一輪會再看一次
             return
-        turn = self._turns[thread.thread_id] = _Turn()
+        turn = self._turns[thread.thread_id] = _Turn(arrived=[message])
         try:
             while True:
                 turn.again = False
@@ -667,6 +672,12 @@ class ThreadChat:
 
     async def _answer(self, channel, thread: SponsorThread, owner, turn: _Turn) -> None:
         guild = channel.guild
+        # 先等他剛講的那幾則長出預覽再讀串（讀回來的不會再變）；等的時候他又講的一起等，共用一個時限
+        left = self.settings.link_preview_wait_seconds
+        while turn.arrived and left > 0:
+            batch, turn.arrived = turn.arrived, []
+            left -= await await_link_previews(batch, seconds=left)
+        turn.arrived = []     # 時限到了還沒等完的這次照樣讀進來，下一輪不再等
         history = [m async for m in channel.history(limit=self.settings.history_messages)]
         history.reverse()
         bot_id = guild.me.id

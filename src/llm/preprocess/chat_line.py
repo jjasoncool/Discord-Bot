@@ -2,7 +2,7 @@
 
 架構定位：技術層（`llm/preprocess`），只吃 Discord 訊息物件的欄位（執行時不 import discord）。
   - 上層（誰呼叫）：/askai 的上下文（`llm.retrievers.context_retriever`）與圖片清單（`commands.llm_commands`）、
-    插話（`llm.ambient.ambient_reply`）、乾爹串（`llm.sponsor.thread_chat`：名字、圖的標記與清單）、
+    插話（`llm.ambient.ambient_reply`）、乾爹串（`llm.sponsor.thread_chat`：名字、圖的標記與清單、讀串前等預覽）、
     日記（`llm.ambient.ambient_diary`）、看圖補字典（`llm.preprocess.emoji_autofill`）。
   - 下層（呼叫誰）：`person_anchor`（名字錨點）、`emoji_text_utils`（表情語意化、預覽標記）、`sticker_cache`、
     `vision_image.posted_pictures`（這則貼了哪些圖）、`vision_image.is_linked_picture`／`embed_media`／`is_tweet_embed`／

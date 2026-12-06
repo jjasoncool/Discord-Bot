@@ -18,7 +18,7 @@
   降溫閘不把影片標題當成群友在嫌它吵
 - 等預覽（`chat_line.await_link_previews`）：有 X 以外的連結、還沒長出預覽的才等，長出來就停；純文字、只有 X、暴雷、
   已經有預覽、已經轉貼、按掉預覽、`<網址>` 包起來的不等；幾則一起等時共用一個時限、回等了幾秒；插話在讀聊天紀錄
-  之前等（讀回來的那份不會再變；先貼再 @ 的那則守在 test_ambient_pass_flow）
+  之前等（讀回來的那份不會再變；先貼再 @ 的那則守在 test_ambient_pass_flow）、乾爹串在讀串之前等（守在 test_sponsor）
 - 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
   （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）；預覽就是那張圖本身的（貼成網址的圖）不給、不佔個數，
   bot 的自動轉貼的預覽照給、不算貼的圖
@@ -653,7 +653,7 @@ class BackoffTests(unittest.TestCase):
 
 
 class WiredInTests(unittest.TestCase):
-    """on_message 丟背景跑新的轉貼流程；插話的被回覆那則、最新那則都有接上預覽。"""
+    """on_message 丟背景跑新的轉貼流程；插話的被回覆那則、最新那則都有接上預覽；乾爹串讀串前等預覽。"""
 
     def test_on_message_and_ambient_use_it(self):
         import inspect
@@ -669,6 +669,16 @@ class WiredInTests(unittest.TestCase):
         self.assertIn("reposted=lambda m: _repost_of(bot, m) is not None", src)
         # 聊天紀錄從 Discord 讀回來之後不會再變：先等再讀
         self.assertLess(wait, src.index("await _fetch_recent(message, thread_map)"))
+        self.assertEqual(src.count("await_link_previews("), 1)
+
+    def test_the_sponsor_thread_waits_before_reading_the_thread(self):
+        import inspect
+
+        from llm.sponsor import thread_chat
+
+        src = inspect.getsource(thread_chat.ThreadChat._answer)
+        # 讀回來的串之後不會再變：先等再讀
+        self.assertLess(src.index("await await_link_previews(batch, seconds=left)"), src.index("channel.history("))
         self.assertEqual(src.count("await_link_previews("), 1)
 
     def test_latest_message_carries_its_link_note_exactly_once(self):
