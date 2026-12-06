@@ -2003,7 +2003,8 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
-        name="等 Discord 替訊息長出預覽只有一份：各寫一份時哪幾種不用等（X、暴雷、已經有預覽的）會各認各的",
+        name="等 Discord 替訊息長出預覽只有一份：各寫一份時哪幾種不用等（X、暴雷、已經有預覽、`<網址>`、按掉預覽）"
+             "會各認各的",
         finder=_find_hand_rolled_preview_waits,
         canonical="llm.preprocess.chat_line.await_link_previews(訊息們, seconds=, reposted=)"
                   "（自動轉貼等自己轉貼的預覽是例外：要確定壓不壓原預覽，時間到還讀一次 API）",

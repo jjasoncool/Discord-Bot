@@ -17,7 +17,7 @@
 - 插話：回 bot 的自動轉貼不算在叫它（內文真的打 @ 才算）；被回覆的轉貼標出原貼者；原訊息的預覽被壓掉時拿轉貼上的；
   降溫閘不把影片標題當成群友在嫌它吵
 - 等預覽（`chat_line.await_link_previews`）：有 X 以外的連結、還沒長出預覽的才等，長出來就停；純文字、只有 X、暴雷、
-  已經有預覽、已經轉貼的不等；幾則一起等時共用一個時限、回等了幾秒
+  已經有預覽、已經轉貼、按掉預覽、`<網址>` 包起來的不等；幾則一起等時共用一個時限、回等了幾秒
 - 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
   （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）
 - 標記的意思寫在共用的 system_safety_prompt（`(圖)` 標記也是：有附的照圖片清單、沒講到的就是沒附）
@@ -590,6 +590,19 @@ class AwaitLinkPreviewsTests(unittest.TestCase):
         self.assertEqual(self._wait([msg], reposted=lambda m: m is msg), 0.0)
         self.assertEqual(self.sleeps, [])
         self.assertEqual(self._wait([msg], seconds=1.0, reposted=lambda m: False), 1.0)
+
+    def test_wrapped_links_and_hidden_previews_are_not_waited_for(self):
+        hidden = _Msg(16, "https://youtu.be/x", A)
+        hidden.flags = SimpleNamespace(suppress_embeds=True)
+        self.assertEqual(self._wait([_Msg(15, "這個 <https://a.example>", A), hidden]), 0.0)
+        self.assertEqual(self.sleeps, [])
+        # 包起來的旁邊還有一般的連結、預覽沒按掉的照等
+        shown = _Msg(17, "https://youtu.be/x", A)
+        shown.flags = SimpleNamespace(suppress_embeds=False)
+        self.assertEqual(self._wait([_Msg(18, "<https://a.example> https://youtu.be/y", A)], seconds=1.0), 1.0)
+        self.assertEqual(self._wait([shown], seconds=1.0), 1.0)
+        # 只打了左括號的不算包起來：Discord 照樣長預覽
+        self.assertEqual(self._wait([_Msg(19, "<https://youtu.be/x 看這個", A)], seconds=1.0), 1.0)
 
     def test_gives_up_waiting_after_the_limit(self):
         self.assertEqual(self._wait([_Msg(8, "https://youtu.be/x", A)], seconds=3.0), 3.0)

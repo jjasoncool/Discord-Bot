@@ -296,17 +296,21 @@ def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteI
 
 
 _URL_RE = re.compile(r"https?://\S+")
+#: 用 `<>` 包起來的網址：Discord 不替它長預覽
+_WRAPPED_URL_RE = re.compile(r"<https?://[^\s>]+>")
 #: 等連結長出預覽時多久看一次（訊息物件會被 Discord 的更新事件就地改掉，只要重看）
 _PREVIEW_POLL_SECONDS = 0.5
 _async_sleep = asyncio.sleep
 
 
 def _waits_for_preview(msg, reposted: Optional[Callable[[object], bool]]) -> bool:
-    """這則有（X 以外的）連結、Discord 卻還沒長出預覽。暴雷的不等：本來就不給預覽。"""
+    """這則有（X 以外的）連結、Discord 卻還沒長出預覽。暴雷的不等：本來就不給預覽；按掉預覽的、`<網址>` 包起來的
+    不等：Discord 不會替它們長，等了只是白等到時限。"""
     content = getattr(msg, "content", "") or ""
-    if has_spoiler_marks(msg) or getattr(msg, "embeds", None):
+    if (has_spoiler_marks(msg) or getattr(msg, "embeds", None)
+            or getattr(getattr(msg, "flags", None), "suppress_embeds", False)):
         return False
-    urls = _URL_RE.findall(content)
+    urls = _URL_RE.findall(_WRAPPED_URL_RE.sub(" ", content))
     if not urls or all(TWEET_LINK_RE.match(u) for u in urls):
         return False
     return not (reposted is not None and reposted(msg))
@@ -318,7 +322,8 @@ async def await_link_previews(messages: list, *, seconds: float,
     各等）；回等了幾秒。Discord 抓預覽要一兩秒，不等的話模型只看得到網址。
 
     `reposted(msg)` 回 True 的那則不等（插話：bot 的自動轉貼已經出來，原訊息的預覽會被壓掉）。有暴雷記號的、已經有
-    預覽的不等。要等的是 bot 快取裡那個訊息物件（從 Discord 讀回來的那份不會再變）。
+    預覽的、按掉預覽的（`flags.suppress_embeds`）、`<網址>` 包起來的不等。要等的是 bot 快取裡那個訊息物件（從 Discord
+    讀回來的那份不會再變）。
     """
     waited = 0.0
     while waited < seconds and any(_waits_for_preview(m, reposted) for m in messages):
