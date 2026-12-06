@@ -35,6 +35,10 @@
 預覽與貼文的圖不說成群友貼的、聊天紀錄裡哪幾行的圖沒附；沒附圖就沒有清單。
 被點名時才帶這個頻道最近被刪的訊息（查觸發那則所在的頻道；最新那句、被回覆那句、最近幾行聊天交去判斷有沒有人問），
 自發插話不帶；近況交給改過訊息的附註。
+生成連續失敗 3 輪通知群主一次（還在壞不重送、文字照最新的輪數、照失敗的種類講去哪裡看原因），成功一輪（含她選擇不開口）
+就歸零、通知過的講一聲恢復；逾時與撞長度上限不算失敗、也不把前面的失敗清掉；面板看得到最近一次失敗是多久前。
+重測照插話的模型與思考強度送一題（拿顯示卡等有上限、不自癒），成功就歸零；沒寫出字算壞；等不到顯示卡、太慢（逾時、
+撞長度上限）、插話沒在運作都算沒測到、不歸零。
 """
 import asyncio
 import base64
@@ -66,6 +70,7 @@ from services import llm_service  # noqa: E402
 from utils.safe_fetch import Fetched  # noqa: E402
 from sys_settings import switches  # noqa: E402
 from sys_settings.switches import Switches  # noqa: E402
+from utils import owner_alerts  # noqa: E402
 
 BOT_ID = 1385591938438135848
 BOT_USER = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇紫")
@@ -151,6 +156,8 @@ class PassFlowTests(unittest.TestCase):
     def setUp(self):
         ambient_reply._PROC_STATE.clear()
         self.addCleanup(ambient_reply._PROC_STATE.clear)
+        self._reset_failures()
+        self.addCleanup(self._reset_failures)
         self.bot = SimpleNamespace(user=BOT_USER, ambient_tracker={})
         self.tracker = {"last_ts": 0.0, "hour_start": time.monotonic(), "hour_count": 0}
         self.bot.ambient_tracker[CHANNEL_ID] = self.tracker
@@ -197,6 +204,12 @@ class PassFlowTests(unittest.TestCase):
         self.deleted_calls = []
         self.aliases = {}          # user_id 字串 → 自介、印象登記的暱稱
         self.alias_lookups = []    # 查過哪些人的暱稱（伺服器, 哪些人）
+
+    @staticmethod
+    def _reset_failures():
+        """生成連續失敗的計數與群主警報是模組層級的：每個測試前後清乾淨。"""
+        ambient_reply._failure_streak, ambient_reply._last_failure = 0, None
+        owner_alerts.reset()
 
     async def _no_network(self, session, url, **_kwargs):
         self.network_asked.append(url)
@@ -381,6 +394,84 @@ class PassFlowTests(unittest.TestCase):
 
     def test_a_chosen_effort_is_sent(self):
         self.assertEqual("medium", self._effort_sent_with("medium"))
+
+    # ── 生成連續失敗：只記 log 的話她一直不開口也沒人知道，到門檻要通知群主 ──
+    def _fail(self, kind="http_error", detail="500"):
+        self.llm.generate_reply.return_value = SimpleNamespace(
+            reply="", error_kind=kind, error_detail=detail, prompt_record_log="PROMPT")
+        self._run(_message("這波真的很誇張"), directed=True)
+
+    def _ambient_alerts(self):
+        return [a for a in owner_alerts.active() if a.kind == ambient_reply.ALERT_KIND]
+
+    def test_three_failed_rounds_in_a_row_alert_the_owner_once(self):
+        sent = []
+        owner_alerts.set_listener(sent.append)
+        self._fail()
+        self._fail()
+        self.assertEqual([], self._ambient_alerts(), "一兩次不吵：可能只是後端剛好在重載")
+        self.assertEqual(2, ambient_reply.failure_status()[0])
+        self._fail()
+        (alert,) = self._ambient_alerts()
+        self.assertEqual("error", alert.severity)
+        for word in ("3", "http_error 500", "模型 m", "LLM 回應失敗"):
+            self.assertIn(word, alert.text)
+        self._fail()
+        self.assertEqual(1, len(sent), "還在壞不重送")
+        self.assertIn("4", self._ambient_alerts()[0].text, "文字照最新的輪數")
+
+    def test_one_good_round_resets_the_count_and_clears_the_alert(self):
+        sent = []
+        owner_alerts.set_listener(sent.append)
+        for _ in range(3):
+            self._fail()
+        self._model_says("#1\n好喔")
+        self._run(_message("這波真的很誇張"), directed=True)
+        self.assertEqual([], self._ambient_alerts())
+        self.assertEqual((0, None, None), ambient_reply.failure_status())
+        self.assertEqual(["error", "info"], [a.severity for a in sent], "恢復時講一聲")
+        self._fail()
+        self._fail()
+        self.assertEqual([], self._ambient_alerts(), "歸零之後重新數")
+
+    def test_a_good_round_before_the_threshold_says_nothing(self):
+        sent = []
+        owner_alerts.set_listener(sent.append)
+        self._fail()
+        self._model_says("[PASS]")
+        self._run(_message("這波真的很誇張"), directed=True)
+        self.assertEqual([], sent, "沒通知過就不用講恢復；她選擇不開口也算生成成功")
+        self.assertEqual(0, ambient_reply.failure_status()[0])
+
+    def test_the_alert_points_where_to_look_for_that_kind_of_failure(self):
+        for kind, says, not_says in (("connection", "模型後端", "LLM 回應失敗"), ("empty_content", "ambient 生成失敗", "LLM 回應失敗"),
+                                     ("http_error", "LLM 回應失敗", "ambient 生成失敗")):
+            with self.subTest(kind=kind):
+                self._reset_failures()
+                for _ in range(3):
+                    self._fail(kind=kind, detail=None)
+                (alert,) = self._ambient_alerts()
+                self.assertIn(says, alert.text)
+                self.assertNotIn(not_says, alert.text, "只講這種失敗看得到原因的地方")
+                self.assertNotIn("例：思考強度", alert.text, "強度對不上已經會自己往下換，不再是常見原因")
+
+    def test_the_status_tells_how_long_ago_the_last_failure_was(self):
+        now = [1000.0]
+        with mock.patch.object(ambient_reply, "_clock", lambda: now[0]):
+            self._fail()
+            now[0] += 125
+            self.assertEqual((1, "http_error 500", 125.0), ambient_reply.failure_status())
+
+    def test_slow_rounds_neither_count_nor_reset(self):
+        self._fail()
+        self._fail()
+        for slow in ("timeout", "length"):
+            self._fail(kind=slow, detail=None)
+        self.assertEqual(2, ambient_reply.failure_status()[0], "逾時、撞長度上限是太慢，不是送不成")
+        self.assertEqual([], self._ambient_alerts())
+        self._fail(kind="connection", detail=None)
+        self.assertEqual(1, len(self._ambient_alerts()), "中間夾著逾時不會把前面的失敗清掉")
+        self.assertIn("connection", self._ambient_alerts()[0].text)
 
     # ── 閘門：不勞動模型 ──
     def test_burst_without_substance_is_skipped(self):
@@ -2216,6 +2307,77 @@ class PassFlowTests(unittest.TestCase):
         checked = self._check("on", "#2\n老大你這張圖哪來的")
         self.second.reply.assert_awaited_once()
         self.assertEqual([], checked)
+
+
+class GenerationProbeTests(unittest.IsolatedAsyncioTestCase):
+    """狀態面板「AI 插話」的重測：照插話實際的模型與思考強度送一題短的，才測得出「設定這顆模型不收」這種壞法。
+    拿顯示卡等有上限（交給 `LLMService.probe_reply`）；判成敗的標準跟真的插話輪一樣：太慢不算壞。"""
+
+    def setUp(self):
+        ambient_reply._failure_streak, ambient_reply._last_failure = 4, ("http_error 500", time.monotonic())
+        self.addCleanup(setattr, ambient_reply, "_failure_streak", 0)
+        self.addCleanup(setattr, ambient_reply, "_last_failure", None)
+        self.llm = SimpleNamespace(resolve_ambient_model=lambda: "ambient-m",
+                                   probe_reply=mock.AsyncMock(return_value=self._result(True)))
+        self.enterContext(mock.patch.object(ambient_reply, "_get_llm", lambda: self.llm))
+        self.enterContext(mock.patch.object(ambient_reply, "_resolve_target_channel_id", lambda: CHANNEL_ID))
+
+    @staticmethod
+    def _result(ok, *, kind="", busy=False, detail=""):
+        return llm_service.ProbeResult(ok, "ambient-m", 1.5, detail, busy=busy, kind=kind)
+
+    def _switch(self, effort):
+        return mock.patch.object(switches, "current", lambda: Switches(ambient_reasoning_effort=effort))
+
+    async def test_it_sends_one_short_question_with_the_interjection_settings(self):
+        with self._switch("low"):
+            result = await ambient_reply.probe_generation()
+        self.assertTrue(result.ok)
+        self.assertIn("ambient-m", result.text)
+        self.assertIn("只驗了模型與強度", result.text, "成功只代表這組設定收得下，真的插話要看下一輪")
+        (model,), kwargs = self.llm.probe_reply.await_args
+        settings = ambient_reply._SETTINGS
+        self.assertEqual(("ambient-m", "low", settings.directed_max_tokens, settings.probe_timeout_seconds),
+                         (model, kwargs["reasoning_effort"], kwargs["max_tokens"], kwargs["timeout"]))
+        self.assertEqual((0, None, None), ambient_reply.failure_status(), "測成功就不再標連續失敗")
+
+    async def test_the_default_switch_sends_no_effort(self):
+        with self._switch("default"):
+            await ambient_reply.probe_generation()
+        self.assertIsNone(self.llm.probe_reply.await_args.kwargs["reasoning_effort"])
+
+    async def test_a_backend_error_or_an_empty_answer_is_reported_and_the_count_stays(self):
+        for kind in ("http_error", "empty_content", "connection"):
+            self.llm.probe_reply.return_value = self._result(False, kind=kind, detail=f"{kind} 原因")
+            with self.subTest(kind=kind), self._switch("default"):
+                result = await ambient_reply.probe_generation()
+                self.assertEqual((False, False), (result.ok, result.untested), "沒寫出字跟後端回錯一樣是壞")
+                self.assertIn("ambient-m", result.text)
+                self.assertIn(f"{kind} 原因", result.text)
+                self.assertEqual(4, ambient_reply.failure_status()[0])
+
+    async def test_too_slow_or_a_busy_gpu_is_untested_not_broken(self):
+        for result in (self._result(False, kind="timeout"), self._result(False, kind="length"),
+                       self._result(False, busy=True, detail="顯示卡被別的工作佔著")):
+            self.llm.probe_reply.return_value = result
+            with self.subTest(kind=result.kind, busy=result.busy), self._switch("default"):
+                outcome = await ambient_reply.probe_generation()
+                self.assertEqual((False, True), (outcome.ok, outcome.untested), "跟真的插話一樣：太慢、沒排到不算壞")
+                self.assertEqual(4, ambient_reply.failure_status()[0], "沒測到不能把連續失敗清掉")
+
+    async def test_nothing_is_sent_when_interjections_are_not_running(self):
+        cases = (("_SETTINGS", ambient_reply._SETTINGS.model_copy(update={"enabled": False}), "關著"),
+                 ("_get_llm", lambda: SimpleNamespace(resolve_ambient_model=lambda: None,
+                                                      probe_reply=self.llm.probe_reply), "ambient_model"),
+                 ("_resolve_target_channel_id", lambda: None, "頻道"))
+        for name, replacement, says in cases:
+            with self.subTest(off=says), mock.patch.object(ambient_reply, name, replacement):
+                result = await ambient_reply.probe_generation()
+                self.assertEqual((False, True), (result.ok, result.untested))
+                self.assertIn(says, result.text)
+                self.assertIn(says, ambient_reply.not_running())
+        self.llm.probe_reply.assert_not_awaited()
+        self.assertIsNone(ambient_reply.not_running())
 
 
 class FetchAfterTests(unittest.TestCase):
