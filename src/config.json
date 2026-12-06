@@ -52,10 +52,10 @@
   "welcome_channel_id": 1276457968539537409,
   "periodic_reminder_channel_id": 1480854656342294569,
   "shop_forum_channel_id": 1555592376658174083,
-  "sponsor_channel_id": 1276421910187737119,
   "knowledge_exclude_channel_ids": [
     1276477216192069642,
     1376137468969095266,
     1276422381258149918
-  ]
+  ],
+  "sponsor_channel_id": 1276421910187737119
 }

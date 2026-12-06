@@ -473,6 +473,23 @@ YA = 開心、大笑 | laugh
 dog_21 = 得意、偷笑 | laugh
 GBF = 震驚、嚇到 | think
 FuXuanWOAH = 震驚、嚇到 | think
+turtle_gd = 開心、興奮 | laugh
+001_sus = 懷疑、可疑 | think
+Cat_facepalm2 = 捂臉、無奈 | negative
+emoji_51 = 震驚、嚇到 | think
+ranranwaiting = 等待、無語 | neutral
+emoji_22 = 哭哭難過 | negative
+claphands = 鼓掌、讚美 | agree
+Bruh = 懷疑、不信 | think
+_EMOTE1_2 = 愛心、喜歡 | agree
+esoYuki1004rock = 生氣、指責 | negative
+cattttt = 震驚、嚇到 | think
+PGR_AlphaLightning = 震驚、嚇到 | think
+smhwhy = 翻白眼、無語 | negative
+turtle_notgd = 震驚、嚇到 | think
+SCyes = 歪頭、疑惑 | think
+pepe_share = 難過、分離 | negative
+UN_BigSniffa = 低頭、難過 | negative
 
 # === 自動偵測 2026-11-20（待填寫） ===
 Brainwash =

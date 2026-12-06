@@ -9,6 +9,8 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-06 23:1x 群主「兩件都做」：①`chat-pictures-done` 打在 814af72（看圖最後一批的合併 commit；說明寫四批、從哪讀、怎麼驗收，推特 GIF 轉檔連結要下一次重啟才上線、群主同意先打）。②Cline 做好沒套的兩批（Hermes 固定代稱、思考強度照模型檢查與插話失敗通知）交給 workflow `wf_10c21a3f-276`：在副本從 2ca2efc 套上、切 commit、補 AGENTS.md 三列、兩路審查、修正、完整測試；做完主 agent 再各合一批、套回主目錄，上線要群主重啟 discord-bot 再重啟 hermes。
+- 2026-12-06 22:5x 群主要看圖這條線替 Cline commit、自己完成的也 commit：master 7d659b4 → 2ca2efc。三批各一個合併 commit、不打 tag：`linked-pictures`（12 個，疊到新 master 後最後的 tree 等於測過的 b9c593a3）、`main-model-qwen4`（Cline 已在主目錄的兩處：設定檔換 Qwen4 與載入參數、`ambient_reasoning_effort` 改 default）、`tweet-gif-links`（7 個），最後一個交接檔 docs commit（discord-b7 的三處留在工作區）。合併前主目錄完整測試 4843 過。Cline 做好、還沒套進主目錄的兩批（Hermes 固定代稱、思考強度照模型檢查）沒動，在 `/home/jason/qwen4_switch_keep/`。`chat-pictures-done` 等群主實測過再打。
 - 2026-12-06 22:xx 群主對 MO-Q8 的四點說「好」（預設留 default、不收就往下降、沒登記的模型不帶、插話連續失敗 3 輪私訊）。在乾淨副本實作（接在代稱那批之後）：送出前照模型換強度、狀態面板多「AI 插話」一項；新測試 24 個、改壞 6 處都紅，副本的啟動 gate 與完整測試 4,780 項都過；另在「主目錄現況的複本＋兩批」上跑完整測試 4,874 項也都過（22:28）。主目錄沒動（另一個 session 有未 commit 的修改），成品在 `/home/jason/qwen4_switch_keep/effort/`；沒重啟、未 commit，等群主點頭套進主目錄。
 - 2026-12-06 21:5x 群主選 MO-Q8 甲、要「找不到就往下降」，問預設用 xhigh 還是 default。唯讀補量：用插話規則檔加假對話量 low／high／xhigh 各 3 次，讀了 27B 的官方模板（收 xhigh／medium／low）。建議預設留 default；設計與四個待回的細節寫在 MO-Q8。沒改程式與設定。
 - 2026-12-06 21:2x 群主要清查 Qwen4 支援的思考強度：對線上的模型實打 36 格（思考開／關／不帶 × 12 種值），只認 `xhigh`／`high`／`low`／`off`、預設 `high`、要跟思考開關一致，跟官方模型卡一致；結果與程式的落差寫進「主模型換 Qwen4」那節（MO-Q8）。21:23 第一筆 Qwen4 的插話成功送出。只查沒改。
