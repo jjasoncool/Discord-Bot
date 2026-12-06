@@ -2,6 +2,7 @@
 
 拆幀的重點不是「拆出幾張」，是**只留變化大的**——反應 gif 常常幾十幀都在原地抖，
 等距抽樣會拿到一疊幾乎一樣的圖，白白吃掉 context 額度（總上限 9 張）。
+影片挑幀的每幀長邊不超過給的上限（直的、橫的都是），比上限小的不放大。
 
 抓圖守的底線：先抓 Discord 代理的縮小版、不行才抓原檔，兩邊上限都是 10 MB；代理的寬高照原圖比例、
 簽章參數原樣留著；動圖給最多 4 張 PNG 關鍵幀（長邊 512），靜態圖給一張 JPEG（長邊 1280）；
@@ -39,11 +40,15 @@ bot 算）；這幾個人貼的（`posts_by`）照原貼者認；id 整數字串
 import asyncio
 import base64
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qsl, urlsplit
@@ -272,6 +277,42 @@ class SelectKeyFramesTests(unittest.TestCase):
         kept, _ = select_key_frames(frames(), 3)
         self.assertEqual(len(kept), 3)
         self.assertLess(len(consumed), 40, "名額滿了就不再往下解")
+
+
+#: 灰階差很多的顏色（紅綠的灰階幾乎一樣，挑幀分不出來）
+GREYS = ("black", "white", "0x606060", "0xb0b0b0")
+
+
+def _make_clip(path, colours=GREYS, *, gop=1000, size="320x240"):
+    """每個顏色一秒的短片；`gop` 很大＝整支只有開頭一個關鍵畫格（推特 GIF 轉成的片就是這樣）。"""
+    parts = "".join(f"color=c={c}:s={size}:d=1,format=yuv420p[v{n}];" for n, c in enumerate(colours))
+    joined = "".join(f"[v{n}]" for n in range(len(colours)))
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"{parts}{joined}concat=n={len(colours)}:v=1:a=0",
+                    "-g", str(gop), "-sc_threshold", "0", "-y", str(path)], check=True)
+
+
+def _shades(frames):
+    return [Image.open(BytesIO(frame)).convert("L").getpixel((5, 5)) for frame in frames]
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and HAS_PIL, "需要 ffmpeg 與 Pillow")
+class VideoKeyFrameTests(unittest.TestCase):
+    """影片挑幀（真的跑 ffmpeg）。"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="vision_clip_test_")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.clip = self.folder / "clip.mp4"
+        _make_clip(self.clip)
+
+    def test_the_long_side_stays_within_the_limit(self):
+        for size, expected in (("360x1280", (144, 512)), ("1280x360", (512, 144)), ("200x100", (200, 100))):
+            with self.subTest(size):
+                clip = self.folder / f"{size}.mp4"
+                _make_clip(clip, size=size)
+                frames = asyncio.run(vision_image.video_key_frames(clip, 4, max_side=512))
+                self.assertEqual({expected}, {Image.open(BytesIO(frame)).size for frame in frames})
 
 
 # ── 抓網路上的圖：先代理的縮小版、不行才抓原檔 ──

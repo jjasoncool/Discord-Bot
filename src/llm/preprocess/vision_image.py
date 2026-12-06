@@ -269,7 +269,8 @@ async def video_key_frames(path: str | Path, max_frames: int = DEFAULT_MAX_FRAME
     所以先輸出成一張張 PNG 再讀回來。CPU 工作（讀檔、挑幀）與暫存資料夾的建立、刪除丟到執行緒，不卡 event loop。
 
     fps 濾鏡要 `eof_action=pass`：預設會在結尾丟掉最後一個輸入幀，只有一個關鍵畫格的短片（Telegram 的 GIF 轉
-    mp4 多半如此，約一成影片）會一張都抽不出來，多個關鍵畫格的也可能漏掉最後一段。
+    mp4 多半如此，約一成影片）會一張都抽不出來，多個關鍵畫格的也可能漏掉最後一段。縮圖寬高各自不超過 `max_side`、
+    照原比例縮（`force_original_aspect_ratio=decrease`）：只限寬的話直的片長邊會超過。
     """
     if max_frames < 1:
         return []
@@ -280,7 +281,8 @@ async def video_key_frames(path: str | Path, max_frames: int = DEFAULT_MAX_FRAME
     try:
         cmd = [
             "ffmpeg", "-v", "error", "-nostdin", "-skip_frame", "nokey", "-i", str(path),
-            "-vf", f"fps={sample_frames}/{duration:.3f}:eof_action=pass,scale='min({max_side},iw)':-2",
+            "-vf", f"fps={sample_frames}/{duration:.3f}:eof_action=pass,"
+                   f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease",
             "-frames:v", str(sample_frames), str(tmp / "frame_%03d.png"),
         ]
         result = await run_media_tool(cmd, timeout=timeout)
