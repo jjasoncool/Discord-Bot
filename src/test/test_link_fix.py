@@ -17,7 +17,8 @@
 - 插話：回 bot 的自動轉貼不算在叫它（內文真的打 @ 才算）；被回覆的轉貼標出原貼者；原訊息的預覽被壓掉時拿轉貼上的；
   降溫閘不把影片標題當成群友在嫌它吵
 - 等預覽（`chat_line.await_link_previews`）：有 X 以外的連結、還沒長出預覽的才等，長出來就停；純文字、只有 X、暴雷、
-  已經有預覽、已經轉貼、按掉預覽、`<網址>` 包起來的不等；幾則一起等時共用一個時限、回等了幾秒
+  已經有預覽、已經轉貼、按掉預覽、`<網址>` 包起來的不等；幾則一起等時共用一個時限、回等了幾秒；插話在讀聊天紀錄
+  之前等（讀回來的那份不會再變；先貼再 @ 的那則守在 test_ambient_pass_flow）
 - 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
   （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）
 - 標記的意思寫在共用的 system_safety_prompt（`(圖)` 標記也是：有附的照圖片清單、沒講到的就是沒附）
@@ -640,9 +641,11 @@ class WiredInTests(unittest.TestCase):
         src = inspect.getsource(ambient_reply._gather_inputs)
         self.assertIn("await _link_preview_context(bot, replied_msg)", src)
         self.assertIn("replied_to_text = rtext + reply_link_note", src)
-        wait = src.index("await await_link_previews([message], seconds=_SETTINGS.link_preview_wait_seconds,")
+        wait = src.index("await await_link_previews([message, *_just_posted(bot, message)],")
         self.assertIn("reposted=lambda m: _repost_of(bot, m) is not None", src)
-        self.assertLess(wait, src.index("await _link_preview_context(bot, message)"))
+        # 聊天紀錄從 Discord 讀回來之後不會再變：先等再讀
+        self.assertLess(wait, src.index("await _fetch_recent(message, thread_map)"))
+        self.assertEqual(src.count("await_link_previews("), 1)
 
     def test_latest_message_carries_its_link_note_exactly_once(self):
         msg = _msg(10, "這是什麼 https://youtu.be/x", A, embeds=[BILI])

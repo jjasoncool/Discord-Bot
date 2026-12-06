@@ -20,6 +20,8 @@
 自發插話的圖片清單：一張圖只拿來回貼它、回覆過它、沿著回覆接著講，或 @ 了貼它的人。
 自己貼的圖沒抓到時，補上的舊圖要標明是更早的一則。
 回覆鏈上是它自己的話：先附它當時對著講的那一則的圖（查互動紀錄；它的自動轉貼、別人的話不查）。
+讀聊天紀錄前先等最新那則、與群友在同一個頻道它前面幾秒內剛貼的連結長出預覽：讀回來的聊天紀錄之後不會再變，
+先貼連結再 @ 她的那則，聊天紀錄那行才有預覽；從最新那則貼出算起最多等 3 秒，放了一陣子的不等。
 被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由；
 聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）抓不到時，在最新那則後面講是誰幾點貼的、怎麼找到的、那則寫什麼。
 有附圖就給圖片清單：每張是誰、在哪一則貼的（發問的這則／聊天紀錄第幾行／更早的一則）、動圖是同一張的幾幀、
@@ -28,6 +30,7 @@
 自發插話不帶；近況交給改過訊息的附註。
 """
 import asyncio
+import copy
 import os
 import sys
 import time
@@ -48,7 +51,7 @@ import psycopg2  # noqa: E402
 from llm.ambient import ambient_insult, ambient_reply, ambient_search, ambient_style_lines  # noqa: E402
 from llm.storage import ai_interactions_store, deleted_and_edited  # noqa: E402
 from llm.ambient.ambient_hooks import HookDecision  # noqa: E402
-from llm.preprocess import vision_image  # noqa: E402
+from llm.preprocess import chat_line, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from services import llm_service  # noqa: E402
 from sys_settings import switches  # noqa: E402
@@ -146,6 +149,10 @@ class PassFlowTests(unittest.TestCase):
         self.older = []            # 聊天紀錄視窗之前的訊息，照時間舊到新（往前找被 @ 的人的圖時讀）
         self.history_calls = []    # 往前讀頻道紀錄時給的參數
         self.history_error = None  # 往前讀時丟的錯
+        self.rest_window = None    # 給了就照真的讀聊天紀錄：讀回來的是讀的那一刻的複本，跟 REST 一樣之後長出的預覽不在上面
+        self.sleeps = []           # 等預覽時睡了幾次
+        self.grow = {}             # 等預覽時第幾次睡完，哪幾則長出什麼預覽：[(訊息, 預覽們)]
+        self.now = NOW             # 現在的時刻：觸發那則多半是 NOW 貼的，等於剛貼
         self.grudges = {}
         self.persona_cards = None
         self.memory_lines = None
@@ -199,6 +206,11 @@ class PassFlowTests(unittest.TestCase):
             return dict(self.grudges)
 
         def _history(**kwargs):
+            if self.rest_window is not None and kwargs.get("before") is message:
+                async def window():
+                    for msg in list(reversed(self.rest_window))[: kwargs.get("limit")]:
+                        yield copy.copy(msg)
+                return window()
             self.history_calls.append(kwargs)
             # 跟 discord.py 一樣：要舊到新又只給 before 時，從頻道最早的那則開始給；新到舊時從 before 往前
             oldest_first = kwargs.get("oldest_first", "after" in kwargs)
@@ -213,6 +225,14 @@ class PassFlowTests(unittest.TestCase):
 
         message.channel.history = _history
 
+        async def _sleep(seconds):
+            self.sleeps.append(seconds)
+            for msg, embeds in self.grow.pop(len(self.sleeps), ()):
+                msg.embeds = list(embeds)   # Discord 的更新事件就地改了快取裡那個訊息物件
+
+        async def _no_edits(_msgs):
+            return {}
+
         async def _deleted(guild, channel, *, tz, asked):
             self.deleted_calls.append(channel)
             self.deleted_asked = list(asked)
@@ -225,6 +245,7 @@ class PassFlowTests(unittest.TestCase):
             _fetch_after=mock.AsyncMock(side_effect=lambda msg, thread_map, directed: list(getattr(self, "later_lines", []))),
             evaluate_hook=mock.AsyncMock(return_value=self.hook),
             _load_ambient_prompt=lambda model: setattr(self, "prompt_model", model) or "SYS",
+            _utcnow=lambda: self.now,
             _referenced_message=mock.AsyncMock(side_effect=_referenced),
             _media_context=mock.AsyncMock(side_effect=_media),
             trigger_message_id=_trigger_of,
@@ -242,6 +263,8 @@ class PassFlowTests(unittest.TestCase):
             _get_llm=lambda: self.llm,
             _aliases_of=self._lookup_aliases,
         )
+        if self.rest_window is not None:
+            del stubs["_fetch_recent"]
         self.evaluate_hook = stubs["evaluate_hook"]
         self.persona_builder = stubs["_build_persona_context"]
         self.prepare_search = stubs["_prepare_search_tools"]
@@ -250,6 +273,8 @@ class PassFlowTests(unittest.TestCase):
         # 抓圖換在收圖那一層（`gather_pictures` 叫的時候才去找 `vision_image.fetch_for_vision`）
         with mock.patch.multiple(ambient_reply, **stubs), \
                 mock.patch.object(vision_image, "fetch_for_vision", _fetch_picture), \
+                mock.patch.object(chat_line, "_async_sleep", _sleep), \
+                mock.patch.object(deleted_and_edited, "edit_notes", _no_edits), \
                 mock.patch.object(ambient_style_lines, "enabled", lambda: self.style_lines_on), \
                 mock.patch.object(ambient_insult, "grudges", _grudges), \
                 mock.patch.object(ambient_insult, "enabled", lambda: True), \
@@ -1168,6 +1193,53 @@ class PassFlowTests(unittest.TestCase):
         kw = self._generate_kwargs()
         self.assertEqual(["THUMB"], kw["images"])
         self.assertNotIn("沒抓到", kw["replied_to_text"])
+
+    # ── 剛貼的連結：讀聊天紀錄前先等它長出預覽（從 Discord 讀回來的那份之後不會再變）──
+    def test_a_link_posted_just_before_the_mention_has_its_preview_in_the_chat(self):
+        """先貼連結、一秒內再 @ 她：讀聊天紀錄前先等快取裡那則長出預覽，聊天紀錄那行才有 [預覽：…]。"""
+        link = _message("https://example.com/v/1", mid=6001, created_at=NOW - timedelta(seconds=1))
+        trigger = _message(f"<@{BOT_ID}> 你看")
+        self.bot.cached_messages = [link, trigger]
+        self.rest_window = [link]
+        self.grow = {2: [(link, [_preview("https://i.example/a.jpg", title="貓咪跳舞")])]}
+        self._run(trigger, directed=True)
+        context = self._generate_kwargs()["chat_context"]
+        self.assertEqual(1, len(context), context)
+        self.assertTrue(context[0].endswith("https://example.com/v/1 [預覽：貓咪跳舞]"), context)
+        self.assertEqual(2, len(self.sleeps))
+
+    def test_the_mentioning_message_waits_for_its_own_link_preview(self):
+        msg = _message("這啥 https://example.com/v/1")
+        self.grow = {1: [(msg, [_preview("https://i.example/a.jpg", title="貓咪跳舞")])]}
+        self._run(msg, directed=True)
+        self.assertTrue(self._generate_kwargs()["prompt"].endswith("[預覽：貓咪跳舞]（這張圖沒抓到）"))
+        self.assertEqual(1, len(self.sleeps))
+
+    def test_the_wait_counts_from_when_the_trigger_was_posted(self):
+        """從觸發那則貼出算起最多等 3 秒：放了一陣子還沒長的就不會長了（排隊等著回的 @、自發插話等過靜默期），
+        從現在起再等只會拖住同頻道排在後面的 @。"""
+        self.now = NOW + timedelta(seconds=1)
+        self._run(_message("這啥 https://example.com/v/1"), directed=True)
+        self.assertEqual(4, len(self.sleeps), "貼出一秒後才輪到：只剩兩秒")
+        posted = _message("這啥 https://example.com/v/1")
+        for ago, left in ((10, 0.0), (-1, 3.0)):
+            with mock.patch.object(ambient_reply, "_utcnow", lambda ago=ago: NOW + timedelta(seconds=ago)):
+                self.assertEqual(left, ambient_reply._preview_wait_left(posted),
+                                 "主機時鐘比 Discord 慢（那則看起來在未來）照設定的秒數算" if ago < 0 else "放太久不等")
+
+    def test_only_links_members_just_posted_here_are_waited_for(self):
+        trigger = _message(f"<@{BOT_ID}> 你看")
+        fresh = _message("https://example.com/v/1", author_id=EARLIER_AUTHOR, mid=6001,
+                         created_at=NOW - timedelta(seconds=3))
+        stale = _message("https://example.com/v/2", mid=6002, created_at=NOW - timedelta(seconds=4))
+        elsewhere = _message("https://example.com/v/3", mid=6003, created_at=NOW - timedelta(seconds=1))
+        elsewhere.channel = SimpleNamespace(id=CHANNEL_ID + 1)
+        by_bot = _message("https://example.com/v/4", author_id=BOT_ID, mid=6004, created_at=NOW - timedelta(seconds=1))
+        by_bot.author.bot = True
+        later = _message("https://example.com/v/5", mid=7002, created_at=NOW + timedelta(seconds=1))
+        self.bot.cached_messages = [stale, fresh, elsewhere, by_bot, trigger, later]
+        self.assertEqual([fresh], ambient_reply._just_posted(self.bot, trigger))
+        self.assertEqual([], ambient_reply._just_posted(SimpleNamespace(user=BOT_USER), trigger), "沒有訊息快取")
 
     # ── 回覆鏈再往前的圖：有名額就收，近的優先 ──
     def _said(self, text, mid, minutes_ago, *, image=False):

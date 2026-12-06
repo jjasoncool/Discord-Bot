@@ -13,8 +13,8 @@
 - `maybe_ambient_reply(bot, message)`：入口。硬過濾、靜默期合併 burst、判斷被點名／接續，然後交給單次評估。
 - `note_typing(channel_id, user_id)`：有人在打字，靜默期據此等一下。
 - `_run_one_ambient_pass(bot, message, model, directed, burst, followup)`：單次評估，依序六段，任一段回 None 就不開口：
-  `_pass_gates`（內容、冷卻、每小時上限、讓位、記仇）→ `_gather_inputs`（近期脈絡、降溫硬閘、鉤子閘、圖、被回覆
-  的訊息、召回；最新一則怎麼包見 `_frame_latest`）→ `_generate`（叫模型、判讀 reply／pass／insult／error）→
+  `_pass_gates`（內容、冷卻、每小時上限、讓位、記仇）→ `_gather_inputs`（等剛貼的預覽、近期脈絡、降溫硬閘、鉤子閘、
+  圖、被回覆的訊息、召回；最新一則怎麼包見 `_frame_latest`）→ `_generate`（叫模型、判讀 reply／pass／insult／error）→
   `_react_to_insult` 或 `_deliver`（被點名 reply 回去、自發錨定模型選的那一則、失效就裸送）→ `_bookkeep`
   （冷卻與額度、武裝接續）→ `_record_ambient_interaction`。
 
@@ -39,6 +39,8 @@
   叫的人用 Discord 名字加上自介、印象的暱稱比（`_names_of`），她照聊天紀錄寫的「@名字」「名字#尾碼」也認。
 - 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
+  讀聊天紀錄前先等最新那則與它前面幾秒內剛貼的長出預覽：從 Discord 讀回來的訊息之後不會再變，等晚了聊天紀錄裡
+  那幾行就沒有預覽。從最新那則貼出算起最多等幾秒：放了一陣子還沒長的就不會長了，再等只會拖住同頻道排在後面的 @。
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
   沒附。圖另外送，文字裡看不出哪張對哪一行，不講模型會把圖安到別人頭上。
 - 圖照收圖表的順序收（`gather_pictures`），收滿就停：最新那則 → 被回覆那則 → 回覆鏈再往前（時限與層數有上限；
@@ -944,6 +946,34 @@ def _repost_of(bot, msg: discord.Message) -> Optional[discord.Message]:
     return None
 
 
+def _just_posted(bot, message: discord.Message) -> list[discord.Message]:
+    """bot 訊息快取裡，群友在同一個頻道、觸發那則之前 `link_preview_wait_seconds` 秒內貼的訊息。
+
+    先貼連結、一兩秒內再 @ 她時，那則的預覽常常還沒長出來；聊天紀錄是從 Discord 讀的，讀的時候還沒有就一直沒有，
+    要在讀之前等快取裡這份（Discord 的更新事件會就地改掉它）。
+    """
+    since = message.created_at - timedelta(seconds=_SETTINGS.link_preview_wait_seconds)
+    return [m for m in getattr(bot, "cached_messages", None) or ()
+            if m.channel.id == message.channel.id and not m.author.bot
+            and since <= m.created_at < message.created_at]
+
+
+def _utcnow() -> datetime:
+    """現在的時刻（UTC）；測試換成固定的時刻。"""
+    return datetime.now(timezone.utc)
+
+
+def _preview_wait_left(message: discord.Message) -> float:
+    """等預覽還能等幾秒：從觸發那則貼出算起最多 `link_preview_wait_seconds`。
+
+    Discord 抓預覽要一兩秒：那則放了一陣子還沒長的（自發插話等過靜默期、排隊等著回的 @）就不會長了，從現在起再等
+    只會拖住同頻道排在後面的 @。主機的時鐘比 Discord 慢、那則看起來在未來時，照設定的秒數算。
+    """
+    limit = _SETTINGS.link_preview_wait_seconds
+    age = (_utcnow() - message.created_at).total_seconds()
+    return min(limit, max(0.0, limit - age))
+
+
 async def _referenced_message(bot, msg: discord.Message) -> Optional[discord.Message]:
     """這則用回覆功能指向的那則訊息：被回覆的訊息、自動轉貼的原訊息（轉貼是回覆原訊息送出的）。
 
@@ -1786,6 +1816,10 @@ async def _gather_inputs(
     # persona card 對齊，多人也分得清）。guardrails 已說明 #XXXX 是內部碼、不可對外講出。
     asker_display_name = name_with_anchor(message.author)
 
+    # 被 @ 時最新那則、或它前面剛貼的訊息常常還沒長出預覽：先等再讀聊天紀錄，從 Discord 讀回來的那份之後不會再變。
+    # bot 已經轉貼的不等：原訊息的預覽會被壓掉
+    await await_link_previews([message, *_just_posted(bot, message)], seconds=_preview_wait_left(message),
+                              reposted=lambda m: _repost_of(bot, m) is not None)
     thread_map: dict = {}
     chat_context, participant_ids = await _fetch_recent(message, thread_map)
 
@@ -1853,9 +1887,7 @@ async def _gather_inputs(
     # 模型原本看不懂的東西：X 貼文連結、別的伺服器的表情與貼圖（見 `_media_context`）
     reply_notes, reply_imgs = await _media_context(replied_msg) if replied_msg is not None else ([], [])
     latest_notes, latest_imgs = await _media_context(message)
-    # 最新那則的連結預覽（被 @ 時常常還沒長出來，先等一下；bot 已經轉貼的不等：原訊息的預覽會被壓掉）
-    await await_link_previews([message], seconds=_SETTINGS.link_preview_wait_seconds,
-                              reposted=lambda m: _repost_of(bot, m) is not None)
+    # 最新那則的連結預覽（開頭已經等過它長出來）
     latest_link_note, latest_previews = await _link_preview_context(bot, message)
     latest_preview = PictureSource(message, _TRIGGER, PREVIEW, remote=latest_previews)
     # 先收最新那則的（貼的圖已經收了），再收被回覆那則的；同一則裡群友自己貼的圖先、貼文表情與預覽上的圖後。
