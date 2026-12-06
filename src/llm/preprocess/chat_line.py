@@ -5,8 +5,9 @@
     插話（`llm.ambient.ambient_reply`）、乾爹串（`llm.sponsor.thread_chat`：名字、圖的標記與清單）、
     日記（`llm.ambient.ambient_diary`）、看圖補字典（`llm.preprocess.emoji_autofill`）。
   - 下層（呼叫誰）：`person_anchor`（名字錨點）、`emoji_text_utils`（表情語意化、預覽標記）、`sticker_cache`、
-    `vision_image.vision_attachments`（哪些附件是圖）、`vision_image.embed_media`／`is_tweet_embed`／`has_spoiler_marks`
-    （嵌入上的那張圖、X 的預覽、暴雷：跟收圖同一份）、`utils.link_fix`（認出 bot 的自動轉貼、X 貼文的網址）。
+    `vision_image.posted_pictures`（這則貼了哪些圖）、`vision_image.is_linked_picture`／`embed_media`／`is_tweet_embed`／
+    `has_spoiler_marks`（哪個嵌入就是貼的圖、嵌入上的那張圖、X 的預覽、暴雷：跟收圖同一份）、`utils.link_fix`（認出 bot 的
+    自動轉貼、X 貼文的網址）。
 
 介面：
 - `format_chat_line(msg, tz, …)`：一行聊天紀錄（參數見函式說明）；`fetch_recent_lines(channel, …)`：抓近期訊息組成行。
@@ -30,8 +31,10 @@
 - 發話者打的字一字不改；圖、自動轉貼、連結預覽都用標記接在後面（`(圖)`、`（自動轉貼 #N 的連結）`、`[預覽：…]`），
   模型靠標記分得出哪些不是他說的。標記的意思寫在共用的 `system_safety_prompt`。
 - 預覽放在 Discord 實際顯示它的那一則：被 bot 轉過的原訊息預覽已被壓掉，預覽在轉貼那行。
-- 群友的訊息全部預覽都收；bot 自己的訊息只收自動轉貼的（其他是 bot 自己組的 embed，不是連結預覽）。
-- 有暴雷 `||…||` 的訊息不給預覽與縮圖（`vision_image.has_spoiler_marks`）：群友遮起來的東西不先講給模型聽。
+- 群友的訊息全部預覽都收，預覽就是那張圖本身的除外（貼成網址的圖：算貼的圖、標 `(圖)`，預覽的文字照給）；bot 自己的
+  訊息只收自動轉貼的（其他是 bot 自己組的 embed，不是連結預覽）。
+- 有暴雷 `||…||` 的訊息不給預覽與縮圖（`vision_image.has_spoiler_marks`，跟貼成網址的圖同一份）：群友遮起來的東西不先講
+  給模型聽。
 - 等預覽等的是 bot 快取裡那個訊息物件：Discord 的更新事件會就地改掉它，從 Discord 讀回來的那份之後不會再變。
   睡覺經過 `_async_sleep`，測試換成假的。
 - 句子裡提到（@）的人寫成 `@顯示名#XXXX`，跟行首的發話者分得開；回覆視窗外的那則寫 `↩(較早：誰)`（回的是圖加「的圖」），
@@ -50,8 +53,8 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from llm.preprocess import person_anchor
 from llm.preprocess.emoji_text_utils import preview_marker, preview_text, replace_custom_emoji_with_description
 from llm.preprocess.sticker_cache import get_sticker_text
-from llm.preprocess.vision_image import (RemoteImage, embed_media, has_spoiler_marks, is_tweet_embed, remote_image,
-                                         vision_attachments)
+from llm.preprocess.vision_image import (RemoteImage, embed_media, has_spoiler_marks, is_linked_picture, is_tweet_embed,
+                                         posted_pictures, remote_image)
 from utils.link_fix import TWEET_LINK_RE, is_repost_text
 
 if TYPE_CHECKING:  # 僅型別註解用；runtime 不依賴 discord（保持 leaf 輕量）
@@ -155,12 +158,12 @@ def semantic_message_text(msg: discord.Message) -> str:
 
 
 def image_marker(msg) -> str:
-    """訊息帶了幾張圖 → `(圖)` / `(圖×N)`；沒帶就空字串。
+    """訊息貼了幾張圖（附件與貼成網址的圖）→ `(圖)` / `(圖×N)`；沒貼就空字串。
 
     有文字又有圖的訊息本來不會在 chat_history 留下任何痕跡（只印得出文字），模型從
     vision payload 收到圖、卻不知道那張圖掛在哪一行——多人同時貼圖時就會安錯人。
     """
-    n = len(vision_attachments(msg))
+    n = len(posted_pictures(msg))
     if not n:
         return ""
     return "(圖)" if n == 1 else f"(圖×{n})"
@@ -278,6 +281,7 @@ def link_previews(msg, *, skip_tweets: bool = False) -> list[str]:
 
 def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteImage]:
     """連結預覽上的圖，一個預覽取一張（縮圖優先，沒有才拿大圖），最多 `limit` 個預覽；X 預設跳過（理由同上）。
+    預覽就是那張圖本身的（`is_linked_picture`）不給、不佔個數：那是貼的圖，收圖那邊照貼的圖收。
 
     代理與原檔網址都交出去，先抓哪個由 `fetch_for_vision` 決定。
     """
@@ -285,7 +289,7 @@ def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteI
         return []
     images: list[RemoteImage] = []
     for embed in getattr(msg, "embeds", None) or []:
-        if skip_tweets and is_tweet_embed(embed):
+        if is_linked_picture(msg, embed) or (skip_tweets and is_tweet_embed(embed)):
             continue
         image = remote_image(embed_media(embed))
         if image is not None:

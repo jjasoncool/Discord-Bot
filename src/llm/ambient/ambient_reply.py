@@ -40,14 +40,15 @@
 - 模型每一輪的思考內容跟 prompt、原樣輸出一起寫進 ambient_prompt.txt（`services.llm_service.collect_reasoning`）。
 - 被回覆的那則、最新那則有連結時補上 Discord 抓到的預覽與縮圖；被轉過的原訊息預覽在轉貼上，從 bot 的訊息快取找。
   讀聊天紀錄前先等最新那則與它前面幾秒內剛貼的長出預覽：從 Discord 讀回來的訊息之後不會再變，等晚了聊天紀錄裡
-  那幾行就沒有預覽。從最新那則貼出算起最多等幾秒：放了一陣子還沒長的就不會長了，再等只會拖住同頻道排在後面的 @。
+  那幾行就沒有預覽，貼成網址的圖也認不得（要等 Discord 長出嵌入才認得）。從最新那則貼出算起最多等幾秒：放了一陣子
+  還沒長的就不會長了，再等只會拖住同頻道排在後面的 @。
 - 有附圖就給圖片清單（`_picture_list`，放 user 段的 <image_instruction>）：每張是誰、在哪一則貼的，聊天紀錄裡哪幾行的圖
   沒附。圖另外送，文字裡看不出哪張對哪一行，不講模型會把圖安到別人頭上。
 - 圖照收圖表的順序收（`gather_pictures`），收滿就停：最新那則 → 被回覆那則 → 回覆鏈再往前（時限與層數有上限；
   鏈上是它自己的話，先收它當時對著講的那一則）→ 這則打了 @ 別人（不算 bot、自己）、而且被點名或在問圖時，那些人
   時限內貼的圖（聊天紀錄裡、前面收到的都沒有他的圖，就再往前讀一次，則數有上限）→ 發話的人緊接在前面連著貼的圖
-  （bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖，都是近的優先；同一則裡群友自己貼的圖先、貼文表情與預覽
-  上的圖後。
+  （bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖，都是近的優先；同一則裡群友自己貼的圖（附件與貼成網址的圖）
+  先、貼文表情與預覽上的圖後。
 - 聊天紀錄裡被人回覆過的圖只收發話的人有參與的（他貼的，或他用回覆接著講過）：別人在講、他沒參與的圖一旦在手上，
   回他的話就會混進那張圖的內容。被點名時多一種算數：他這句話在問圖（「上面那張是什麼」，常常沒用回覆功能），
   而且前面沒收到任何圖（他這則、他回覆的那則、回覆鏈上的；沒抓到也算沒有），他剛貼的、他 @ 的人在聊天紀錄裡貼的
@@ -142,6 +143,7 @@ from llm.preprocess.vision_image import (
     partly_attached,
     picture_frames,
     picture_list,
+    posted_pictures,
     posts_by,
     preview_note,
     unseen_pictures,
@@ -1007,8 +1009,8 @@ async def _link_preview_context(bot, msg: discord.Message) -> tuple[str, list[Re
     - bot 的自動轉貼標「（自動轉貼 原貼者 的連結）」：被回覆的是轉貼時，模型才知道影片是誰貼的、不是它自己分享的。
     - 預覽用 `[預覽：…]`（跟聊天行同一個標記）；原訊息的預覽被壓掉了就拿 bot 轉貼上的。
     - X 的預覽跳過：`_media_context` 另外查 X，內容比預覽完整。
-    - 預覽的圖最多看 `link_preview_max_previews` 個預覽，算個數不算張數：貼成網址的 GIF 拆出來的幾幀全帶上，
-      跟附件的動圖同一套。
+    - 預覽的圖最多看 `link_preview_max_previews` 個預覽，算個數不算張數（會動的幾幀全帶上）；預覽就是那張圖本身的
+      算貼的圖，不在這裡。
     """
     note = ""
     if is_link_repost(msg):
@@ -1031,7 +1033,7 @@ async def _reply_chain(bot, trigger: discord.Message, replied: discord.Message) 
     - 其他訊息：收它自己貼的圖。追問到第二層以後，圖不在觸發那則、也不在它直接回的那則，模型手上沒圖卻不知道
       （會編「看不清楚」）。話題可能早就換了，所以只看觸發前 `reply_chain_image_max_age_seconds` 內的訊息；回覆只會
       指向更早的訊息，碰到一則太舊的就停。層數上限只防一直往回讀（觸發那則回的算第 1 則）。
-    只認附件：X 貼文、連結預覽的圖要另外下載或打外部服務。收過的那則、沒圖的那則由執行器跳過。
+    只認貼的圖（附件與貼成網址的圖）：X 貼文、連結預覽的圖要另外下載或打外部服務。收過的那則、沒圖的那則由執行器跳過。
     """
     max_age = timedelta(seconds=_SETTINGS.reply_chain_image_max_age_seconds)
     msg: Optional[discord.Message] = replied
@@ -1066,7 +1068,7 @@ def _newest_first(trigger: discord.Message, thread_map: dict) -> list[discord.Me
 async def _tagged_posts(trigger: discord.Message, newest: list[discord.Message], directed: bool,
                         since: datetime, trace_id: str, so_far: Gathered) -> AsyncIterator[discord.Message]:
     """這則打了 @ 的人（不算 bot、不算發話者自己、不算回覆時 Discord 自動加的）在 `since` 之後貼的，近的優先；
-    被點名、或這則在問圖時才收（「@乙 你那張是哪裡」）。只收貼的圖：預覽跟聊天紀錄其他圖一樣不收。`newest` 是聊天紀錄，
+    被點名、或這則在問圖時才收（「@乙 你那張是哪裡」）。只收貼的圖（含貼成網址的圖）：預覽跟聊天紀錄其他圖一樣不收。`newest` 是聊天紀錄，
     新到舊；`so_far` 是收圖表前面收到的。
 
     @ 了人又在問圖，多半問的就是那個人的圖；他沒用回覆功能，照「被人回覆過」找不到。自發又沒在問圖時 @ 人只是在叫他，
@@ -1084,7 +1086,7 @@ async def _tagged_posts(trigger: discord.Message, newest: list[discord.Message],
     held = [source.message for source in so_far.sources if source.kind == ATTACHED and source.message is not None]
     # 看有沒有貼圖、不看有沒有講話：他在聊天紀錄裡只講了話的話，圖還是要往前找
     missing = [uid for uid in tagged
-               if not posts_by(held, [uid]) and not any(vision_attachments(m) for m in posts_by(posts, [uid]))]
+               if not posts_by(held, [uid]) and not any(posted_pictures(m) for m in posts_by(posts, [uid]))]
     for post in posts:
         yield post
     if not missing:
@@ -1094,7 +1096,7 @@ async def _tagged_posts(trigger: discord.Message, newest: list[discord.Message],
         return
     found = posts_by(earlier, missing)
     logger.info("ambient 往前找被 @ 的人貼的圖 trace=%s：讀了 %d 則，%d 則是他們貼的圖", trace_id, len(earlier),
-                sum(1 for m in found if vision_attachments(m)))
+                sum(1 for m in found if posted_pictures(m)))
     for post in found:
         yield post
 
@@ -1597,12 +1599,13 @@ def _message_text(message: discord.Message) -> str:
 
 
 def _passes_content_gate(msg: discord.Message) -> bool:
-    """單則有沒有「可聊的內容」：非指令、非空、非純連結、非純表情、長度在區間內。有圖直接放行。"""
+    """單則有沒有「可聊的內容」：非指令、非空、非純連結、非純表情、長度在區間內。有附件的圖直接放行；貼成網址的圖
+    不算：多半是 GIF 面板與收藏的反應 GIF，跟純貼圖一樣不該讓它自己插話。"""
     stripped = (msg.content or "").strip()
     if _is_command_like(stripped):
         return False
     if vision_attachments(msg):
-        return True  # 有圖，圖就是內容
+        return True  # 有附件的圖，圖就是內容
     if not stripped or is_link_only(stripped):
         return False
     if is_emoji_or_symbol_only(stripped):
@@ -1817,8 +1820,8 @@ async def _gather_inputs(
     # persona card 對齊，多人也分得清）。guardrails 已說明 #XXXX 是內部碼、不可對外講出。
     asker_display_name = name_with_anchor(message.author)
 
-    # 被 @ 時最新那則、或它前面剛貼的訊息常常還沒長出預覽：先等再讀聊天紀錄，從 Discord 讀回來的那份之後不會再變。
-    # bot 已經轉貼的不等：原訊息的預覽會被壓掉
+    # 被 @ 時最新那則、或它前面剛貼的訊息常常還沒長出預覽：先等再讀聊天紀錄，從 Discord 讀回來的那份之後不會再變
+    # （貼成網址的圖也要等預覽長出來才認得）。bot 已經轉貼的不等：原訊息的預覽會被壓掉
     await await_link_previews([message, *_just_posted(bot, message)], seconds=_preview_wait_left(message),
                               reposted=lambda m: _repost_of(bot, m) is not None)
     thread_map: dict = {}
@@ -1897,7 +1900,10 @@ async def _gather_inputs(
     # 話題可能早就換了
     since = message.created_at - timedelta(seconds=_SETTINGS.reply_chain_image_max_age_seconds)
     newest = _thread_newest(thread_map)
+    # 等完才長出來的貼成網址的圖：前面沒收到就在這裡收（收過的照同一個鍵跳過）
+    own_late = attached_source(message, _TRIGGER)
     await gather_pictures(got, [
+        own_late,
         PictureSource(message, _TRIGGER, EMBEDDED, ready=latest_imgs),
         latest_preview,
         replied_att,
@@ -1917,8 +1923,8 @@ async def _gather_inputs(
     pics = got.pictures
 
     # 圖沒抓到要講：模型手上沒有圖卻不知道，會自己編看不到的理由
-    if own.missed:
-        latest_notes = [*latest_notes, missed_note(own.missed)]
+    if own.missed + own_late.missed:
+        latest_notes = [*latest_notes, missed_note(own.missed + own_late.missed)]
     latest_link_note += missed_note(latest_preview.missed)
     if replied_to_text is not None:
         replied_to_text += _missed_of(replied_preview) + _missed_of(replied_att)

@@ -20,7 +20,8 @@
   已經有預覽、已經轉貼、按掉預覽、`<網址>` 包起來的不等；幾則一起等時共用一個時限、回等了幾秒；插話在讀聊天紀錄
   之前等（讀回來的那份不會再變；先貼再 @ 的那則守在 test_ambient_pass_flow）
 - 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
-  （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）
+  （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）；預覽就是那張圖本身的（貼成網址的圖）不給、不佔個數，
+  bot 的自動轉貼的預覽照給、不算貼的圖
 - 標記的意思寫在共用的 system_safety_prompt（`(圖)` 標記也是：有附的照圖片清單、沒講到的就是沒附）
 
 執行：
@@ -444,6 +445,29 @@ class ChatLineTests(unittest.TestCase):
         embeds = [_embed(thumbnail=f"https://i/{n}.jpg", image=f"https://i/{n}-big.jpg") for n in range(3)]
         got = chat_line.preview_images(_msg(1, "https://a https://b https://c", A, embeds=embeds), limit=2)
         self.assertEqual([i.url for i in got], ["https://i/0.jpg", "https://i/1.jpg"])
+
+    def test_a_preview_that_is_the_pasted_picture_itself_is_left_to_the_posted_pictures(self):
+        """貼成網址的圖（嵌入種類 image、gifv）算貼的圖：預覽不給、不佔個數；同一則的網頁預覽照給。"""
+        pasted = _embed(thumbnail="https://media.discordapp.net/attachments/1/2/cat.gif?ex=1",
+                        url="https://cdn.discordapp.com/attachments/1/2/cat.gif")
+        pasted.type = "image"
+        page = _embed(thumbnail="https://i/page.jpg", title="文章", url="https://example.com/page")
+        msg = _msg(1, "https://cdn.discordapp.com/attachments/1/2/cat.gif https://example.com/page", A,
+                   embeds=[pasted, page])
+        self.assertEqual(["https://i/page.jpg"], [i.url for i in chat_line.preview_images(msg, limit=2)])
+        self.assertEqual(["https://i/page.jpg"], [i.url for i in chat_line.preview_images(msg, limit=1)],
+                         "讓出來的不算進一則最多幾個預覽")
+        self.assertEqual(1, len(vision_image.posted_pictures(msg)))
+
+    def test_a_bots_repost_is_still_a_preview_and_not_a_posted_picture(self):
+        """bot 的自動轉貼就算長出 image 種類的嵌入，也照預覽給、不算它貼的圖。"""
+        embed = SimpleNamespace(type="image", url="https://www.vxbilibili.com/video/BV1", title=None, description=None,
+                                image=None, thumbnail=SimpleNamespace(url="https://i.hdslb/a.jpg",
+                                                                      proxy_url="https://images-ext-1.discordapp.net/a.jpg",
+                                                                      content_type="image/jpeg"))
+        repost = _msg(2, "https://www.vxbilibili.com/video/BV1", BOT, embeds=[embed], ref=1)
+        self.assertEqual(["https://i.hdslb/a.jpg"], [i.url for i in chat_line.preview_images(repost, limit=2)])
+        self.assertEqual([], vision_image.posted_pictures(repost))
 
     def test_text_stored_in_the_vector_store_is_unchanged(self):
         self.assertEqual(

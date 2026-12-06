@@ -10,8 +10,9 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 
 介面：
 - `remote_image(media)`：Discord 的附件或預覽上的圖 → `RemoteImage`（代理網址、原檔網址、寬高、會不會動）。
-- 讀 Discord 的嵌入（連結預覽照這幾個判斷）：`embed_media(embed)` 嵌入上的那張圖（交給 `remote_image`）、
-  `is_tweet_embed(embed)` X 貼文的嵌入、`has_spoiler_marks(msg)` 整則文字有暴雷記號。
+- 讀 Discord 的嵌入（連結預覽也照這幾個判斷）：`embed_media(embed)` 嵌入上的那張圖（交給 `remote_image`）、
+  `is_tweet_embed(embed)` X 貼文的嵌入、`has_spoiler_marks(msg)` 整則文字有暴雷記號、`is_linked_picture(msg, embed)`
+  這個嵌入是不是貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）。
 - `fetch_for_vision(session, image, max_frames=)`：先抓代理的縮小版、不行才抓原檔 → `VisionFetch`（給模型的圖、是不是太大）。
 - `proxy_variant(image)`：向 Discord 媒體代理要的縮小版網址。
 - `vision_frames(data, max_frames)`：下載到的圖 → 動圖的關鍵幀（PNG）或一張靜態圖（JPEG）。
@@ -20,10 +21,11 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - `extract_key_frames`／`select_key_frames`／`video_key_frames`：動圖、影片挑關鍵幀；`fit_for_vision`：縮圖轉 JPEG。
 - `flatten(im)`：Pillow 圖轉 RGB，有透明度的先鋪白底。
 - `is_vision_image`、`VISION_IMAGE_EXTS`、`DEFAULT_MAX_FRAMES`、`MAX_FETCH_BYTES`：全專案唯一一份的格式、幀數、大小上限。
-- 一輪收哪些圖（插話、/askai、乾爹串共用）：`vision_attachments(msg)`：一則訊息貼了幾張模型看得懂的圖（`is_spoiler(att)`：
-  標成暴雷的附件）。各入口寫一張收圖表交給 `gather_pictures(Gathered(PictureBudget(張數, 動圖, 總幀數, misses=)), 表)`，
-  表從上往下就是收的順序：一項是一個出處 `PictureSource`（一則訊息帶來的一種圖：`ATTACHED`、`PREVIEW`、`EMBEDDED`；
-  訊息貼的圖用 `attached_source(msg, role, spoilers=, clue=)` 包）或一組 `PictureGroup(role, 訊息清單或輪到才叫的函式,
+- 一輪收哪些圖（插話、/askai、乾爹串共用）：`posted_pictures(msg)`：一則訊息貼了幾張模型看得懂的圖（附件裡的
+  `vision_attachments`＋貼成網址的圖；`is_spoiler(att)`：標成暴雷的附件）。各入口寫一張收圖表交給
+  `gather_pictures(Gathered(PictureBudget(張數, 動圖, 總幀數, misses=)), 表)`，表從上往下就是收的順序：一項是一個出處
+  `PictureSource`（一則訊息帶來的一種圖：`ATTACHED`、`PREVIEW`、`EMBEDDED`；訊息貼的圖用
+  `attached_source(msg, role, spoilers=, clue=)` 包）或一組 `PictureGroup(role, 訊息清單或輪到才叫的函式,
   kind=, spoilers=, previews=, skip_tweets=)`；收完看 `Gathered.pictures`（`Picture` 清單，`picture_frames` 攤成送給
   模型的圖）與 `.sources`（處理過的出處：抓不到幾張、是不是太大）。
 - 挑哪幾則：`own_run(訊息, 人, since=)`（緊接在前面連著貼的）、`posts_by(訊息, 人們, since=)`（這幾個人貼的），
@@ -43,7 +45,7 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - 空的出處（沒有要抓的、也沒有在手上的）不處理：不記成收過、不進 `.sources`。自己留著參照的出處，同一則同一種圖前面
   收過的話也不進 `.sources`、`missed` 停在 0。
 - `attached_images` 只給這個模組自己包出處、算那則附了幾張用；各入口叫它共用元件守衛會擋：數幾張用
-  `vision_attachments`，收圖用 `attached_source` 或 `PictureGroup`。
+  `posted_pictures`，收圖用 `attached_source` 或 `PictureGroup`。
 - 抓圖一律經 `utils.safe_fetch.fetch`（呼叫端給 `public_only_session()` 開的連線）：網址是群友、外人寫的，aiohttp
   預設會自己跟著轉址，轉到哪都不再檢查，一轉址就能把 bot 帶到任何地方（包括內部網路）。
 
@@ -57,15 +59,21 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
   `llm_service` 一律標成 JPEG 送出，代理給的 webp 不是每個後端都吃。
 - 先抓 Discord 媒體代理的縮小版：原檔有多大就得抓多大，一支 13 MB 的 GIF 原檔超過上限、代理縮成 512 只要 2.7 MB；
   別的網站的圖也都經過同一個代理。代理的參數是 Discord 用戶端自己在用、沒有正式文件，失效時靠退回原檔。
-  原檔要用附件或預覽裡簽過名的網址：訊息裡貼的光網址，Discord 的 CDN 回 404。
+  原檔要用附件或預覽裡簽過名的網址：訊息裡貼的光網址，Discord 的 CDN 回 404；貼成網址的圖也是從嵌入抓。
 - 收哪幾則的判斷寫在各組的訊息清單或函式裡，執行器不認入口：三邊的規則刻意不同（/askai 問到圖時別人的圖照樣補剩下的
   名額，插話不補）。
-- 收過照（訊息, 種類）認：同一則的貼圖與預覽是兩種圖，各收一次。空的不記：同一則先被不收暴雷的那組濾成空的，
-  後面收暴雷的那組還要收得到。
+- 收過照（訊息, 種類）認：同一則的貼圖與預覽是兩種圖，各收一次（預覽就是那張圖本身的算貼的圖，不在預覽裡）。
+  空的不記：同一則先被不收暴雷的那組濾成空的，後面收暴雷的那組還要收得到。
 - 收滿只看張數與幀數，不看抓不到幾次：抓不到的次數用完時，收得下的圖不再抓、記成那個出處沒抓到，後面輪到才叫的組
   照叫，在手上的圖照收。呼叫端照樣跟模型講那幾則有圖沒看到（插話的回覆鏈、被 @ 的人往前讀到的；讀 Discord 有則數
   上限，不像抓圖會卡在圖床）：不講的話模型不知道有那張圖，會把手上別的圖當成他問的那張。
 - 預覽那組不給預設的預覽個數、跳不跳過 X：每個入口要的不同，忘了給在建表時就出錯。
+- 貼成網址的圖照 Discord 的嵌入種類認（image、gifv），不照網址：GIF 面板的網址沒有副檔名；`<網址>`、壓掉的預覽沒有
+  嵌入，畫面上也不是圖，照種類認都對。不比對訊息文字：群友組不了嵌入，而 Discord 會改寫網址（百分比編碼）。bot 的
+  不算：多半是它自己組的嵌入。格式只看 Discord 標的 `content_type`：直連圖檔都有標，GIF 面板的沒標要照收。
+- 貼成網址的圖跟附件同一種（ATTACHED）、同一個出處：多一種的話每個講圖的地方都要多認一種；預覽那邊照
+  `is_linked_picture` 讓出來，同一張才不會收兩次。
+- 檔名 `SPOILER_` 開頭的附件網址被貼成文字時，Discord 會不會遮起來沒核對：`spoilers=False` 保守不收。
 """
 from __future__ import annotations
 
@@ -392,8 +400,32 @@ def is_tweet_embed(embed) -> bool:
 
 
 def has_spoiler_marks(msg) -> bool:
-    """整則文字有暴雷記號 `||`：嵌入本身沒有暴雷欄位，只能從文字看；預覽與等預覽都照它不給、不等。"""
+    """整則文字有暴雷記號 `||`：嵌入本身沒有暴雷欄位，只能從文字看；預覽、貼成網址的圖、等預覽都照它不給、不等。"""
     return "||" in (getattr(msg, "content", "") or "")
+
+
+#: Discord 把貼上的網址直接顯示成那張圖本身的嵌入種類：直連圖檔是 image；GIF 面板（Klipy、Tenor）與 imgur 的 .gif 是 gifv
+_PICTURE_EMBED_TYPES = ("image", "gifv")
+
+
+def _readable_format(media) -> bool:
+    """嵌入上那張圖的格式模型看不看得懂：Discord 有標 `content_type` 的照 `VISION_IMAGE_EXTS` 那幾種認，沒標的照收。"""
+    content_type = (getattr(media, "content_type", None) or "").split(";")[0].strip().lower()
+    if not content_type:
+        return True
+    kind, _, subtype = content_type.partition("/")
+    return kind == "image" and f".{subtype}" in VISION_IMAGE_EXTS
+
+
+def is_linked_picture(msg, embed) -> bool:
+    """這則的這個嵌入是不是貼成網址的圖：Discord 把貼上的網址直接顯示成那張圖（種類 image、gifv）、群友貼的、整則沒有
+    暴雷記號、不是 X 貼文、嵌入上拿得到一張圖、格式模型看得懂。收圖照它算成貼的圖，連結預覽照它讓出來。"""
+    if getattr(embed, "type", None) not in _PICTURE_EMBED_TYPES:
+        return False
+    if getattr(getattr(msg, "author", None), "bot", False) or has_spoiler_marks(msg) or is_tweet_embed(embed):
+        return False
+    media = embed_media(embed)
+    return media is not None and _readable_format(media)
 
 
 def proxy_variant(image: RemoteImage) -> str | None:
@@ -477,16 +509,27 @@ async def fetch_for_vision(session, image: RemoteImage, *, max_frames: int = DEF
 
 # ── 一輪收哪些圖：插話、/askai、乾爹串共用 ──────────────────────────────────
 
-# 一張圖是那則訊息的哪一種：貼上去的附件、連結預覽上的圖、X 貼文與別的伺服器的表情貼圖（已經在手上的）。
-# 「聊天紀錄裡哪幾則有 (圖) 卻沒附」只認附件：(圖) 標記數的就是附件
+# 一張圖是那則訊息的哪一種：貼的圖（附件與貼成網址的圖）、連結預覽上的圖、X 貼文與別的伺服器的表情貼圖（已經在手上的）。
+# 「聊天紀錄裡哪幾則有 (圖) 卻沒附」只認貼的圖：(圖) 標記數的就是它們
 ATTACHED = "attached"
 PREVIEW = "preview"
 EMBEDDED = "embedded"
 
 
 def vision_attachments(msg) -> list:
-    """這則訊息貼的圖（附件裡模型看得懂的格式，只看副檔名、還沒抓）。`(圖)` 標記、收圖、「哪幾則有圖沒附」都照它數。"""
+    """附件裡模型看得懂的圖（只看副檔名、還沒抓）。數一則貼了幾張用 `posted_pictures`（含貼成網址的圖）。"""
     return [att for att in getattr(msg, "attachments", None) or [] if is_vision_image(getattr(att, "filename", "") or "")]
+
+
+def _linked_pictures(msg) -> list:
+    """這則貼成網址的圖（嵌入，照 Discord 給的順序）。"""
+    return [embed for embed in getattr(msg, "embeds", None) or [] if is_linked_picture(msg, embed)]
+
+
+def posted_pictures(msg) -> list:
+    """這則訊息貼的圖：附件裡的圖（附件物件）＋貼成網址的圖（嵌入），還沒抓，只拿來數與判斷有沒有。
+    `(圖)` 標記、收圖、「哪幾則有圖沒附」都照它數。"""
+    return [*vision_attachments(msg), *_linked_pictures(msg)]
 
 
 def is_spoiler(att) -> bool:
@@ -495,10 +538,19 @@ def is_spoiler(att) -> bool:
             or bool(getattr(getattr(att, "flags", None), "spoiler", False)))
 
 
+def _spoiler_name(embed) -> bool:
+    """貼成網址的圖，網址的檔名是 `SPOILER_` 開頭（別人標成暴雷的附件，網址被當文字貼上）。"""
+    return urlsplit(getattr(embed, "url", None) or "").path.rsplit("/", 1)[-1].startswith("SPOILER_")
+
+
 def attached_images(msg, *, spoilers: bool = True) -> list[RemoteImage]:
-    """這則訊息貼的圖換成 `RemoteImage`（兩個網址都沒有的跳過），還沒抓；`spoilers=False` 時標成暴雷的不給。"""
-    return [image for att in vision_attachments(msg)
-            if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
+    """這則訊息貼的圖換成 `RemoteImage`，還沒抓：附件在前（兩個網址都沒有的跳過），貼成網址的圖在後（從嵌入抓）。
+    `spoilers=False` 時標成暴雷的附件、檔名 `SPOILER_` 開頭的網址圖不給。"""
+    images = [image for att in vision_attachments(msg)
+              if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
+    images += [image for embed in _linked_pictures(msg)
+               if (spoilers or not _spoiler_name(embed)) and (image := remote_image(embed_media(embed))) is not None]
+    return images
 
 
 @dataclass
@@ -532,8 +584,8 @@ class PictureSource:
 class PictureBudget:
     """這一輪還收得下多少圖：張數、其中動圖幾張、總幀數各有上限。動圖拆成幾幀仍算一張。
 
-    `misses` 是抓不到幾張就不再抓（None＝不限）：一張抓不到最久要等兩個網址各自逾時，沒有它的話圖床卡住時整輪會被
-    拖好幾分鐘（插話、/askai、乾爹串都給）。
+    `misses` 是抓不到幾張就不再抓（None＝不限）：一張抓不到最久要等兩個網址各自逾時，外站的網址圖、/askai 聊天紀錄的
+    候選又多，沒有它的話圖床卡住時整輪會被拖好幾分鐘（插話、/askai、乾爹串都給）。
     """
 
     def __init__(self, pictures: int, animated: int, frames: int, misses: Optional[int] = None) -> None:
@@ -814,6 +866,7 @@ def partly_attached(pictures: list[Picture], position: int) -> str:
 
 
 def unseen_pictures(labelled: Iterable[tuple[str, Any]], pictures: Iterable[Picture]) -> list[str]:
-    """`labelled` 是 (那則在提示詞裡的稱呼, 訊息)：回貼了圖、這次卻一張都沒以附件附上的那幾則的稱呼，照原順序。"""
+    """`labelled` 是 (那則在提示詞裡的稱呼, 訊息)：回貼了圖（附件或貼成網址的圖）、這次那則貼的圖卻一張都沒附上的那幾則
+    的稱呼，照原順序。"""
     attached = {getattr(picture.source, "id", None) for picture in pictures if picture.kind == ATTACHED}
-    return [label for label, msg in labelled if vision_attachments(msg) and getattr(msg, "id", None) not in attached]
+    return [label for label, msg in labelled if posted_pictures(msg) and getattr(msg, "id", None) not in attached]

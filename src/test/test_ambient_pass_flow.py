@@ -21,7 +21,11 @@
 自己貼的圖沒抓到時，補上的舊圖要標明是更早的一則。
 回覆鏈上是它自己的話：先附它當時對著講的那一則的圖（查互動紀錄；它的自動轉貼、別人的話不查）。
 讀聊天紀錄前先等最新那則、與群友在同一個頻道它前面幾秒內剛貼的連結長出預覽：讀回來的聊天紀錄之後不會再變，
-先貼連結再 @ 她的那則，聊天紀錄那行才有預覽；從最新那則貼出算起最多等 3 秒，放了一陣子的不等。
+先貼連結再 @ 她的那則，聊天紀錄那行才有預覽、貼成網址的圖那行才有 (圖)、剛貼的那組才收得到；從最新那則貼出算起
+最多等 3 秒，放了一陣子的不等。
+貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算那則貼的圖：各組照貼的圖收（被 @ 的人在聊天紀錄裡貼過就不往前讀、
+往前讀到的也收、最新那則、被回覆那則的算「貼的」不算預覽、只抓一次），等完才長出來的照樣收（排在被回覆那則前面）、抓不到照樣標；
+沒收到的照「這次沒附」講；抓不到兩張就不再抓；自發插話的內容閘照舊只認附件（只貼圖片網址的不叫醒她）。
 被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由；
 聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）抓不到時，在最新那則後面講是誰幾點貼的、怎麼找到的、那則寫什麼。
 有附圖就給圖片清單：每張是誰、在哪一則貼的（發問的這則／聊天紀錄第幾行／更早的一則）、動圖是同一張的幾幀、
@@ -98,6 +102,22 @@ def _preview(picture, *, title="影片標題", url="https://example.com/v/1"):
                            thumbnail=SimpleNamespace(url=picture, proxy_url=None, width=None, height=None))
 
 
+GIF_URL = "https://cdn.discordapp.com/attachments/1/2/cat.gif"
+GIF_THUMB = "https://media.discordapp.net/attachments/1/2/cat.gif?ex=1&is=2&hm=3&"
+SHOT_URL = "https://cdn.discordapp.com/attachments/1/2/shot.png"
+SHOT_THUMB = "https://media.discordapp.net/attachments/1/2/shot.png?ex=1&is=2&hm=3&"
+
+
+def _linked(picture=GIF_THUMB, *, url=GIF_URL, kind="image", title=None):
+    """貼成網址的圖：Discord 把貼上的網址（`url`）直接顯示成那張圖的嵌入，縮圖網址是 `picture`（假的抓圖照它找
+    `self.preview_frames`）；.gif 的標成會動。"""
+    moving = picture.split("?")[0].endswith(".gif")
+    return SimpleNamespace(type=kind, url=url, title=title, description=None, image=None,
+                           thumbnail=SimpleNamespace(url=picture, proxy_url=None, width=None, height=None,
+                                                     content_type="image/gif" if moving else "image/png",
+                                                     flags=SimpleNamespace(animated=moving)))
+
+
 def _message(content="今天抽卡又歪了啦", *, author_id=SPEAKER, mid=7001, attachments=(), reference=None,
              created_at=NOW, embeds=()):
     attachments = [att if getattr(att, "url", None) else _att(mid, index, att.filename)
@@ -140,6 +160,7 @@ class PassFlowTests(unittest.TestCase):
         self.window = []           # 聊天紀錄視窗裡的訊息，照順序是 #1、#2…（給了就不看 earlier）
         self.chat_lines = ["#1 [12:00] 某人: 前一句"]   # 聊天紀錄那幾行的文字
         self.media = {}            # id → (notes, imgs)
+        self.media_grow = {}       # id → 查 X 貼文那時才長出來的預覽（等預覽等完之後才到的）
         self.images = {}           # id → 那則每張附件抓到的圖（一張是字串，動圖是幾幀的清單）；沒列的就是沒抓到
         self.fetched = []          # 真的去抓了哪些網址
         self.preview_frames = {}   # 預覽縮圖的網址 → 抓到的圖
@@ -182,6 +203,8 @@ class PassFlowTests(unittest.TestCase):
             return (list(self.chat_lines), [msg.author.id])
 
         async def _media(msg):
+            if msg.id in self.media_grow:
+                msg.embeds = list(self.media_grow.pop(msg.id))
             return self.media.get(msg.id, ([], []))
 
         async def _fetch_picture(session, image, *, max_frames=4, **_kwargs):
@@ -1221,17 +1244,26 @@ class PassFlowTests(unittest.TestCase):
 
     # ── 剛貼的連結：讀聊天紀錄前先等它長出預覽（從 Discord 讀回來的那份之後不會再變）──
     def test_a_link_posted_just_before_the_mention_has_its_preview_in_the_chat(self):
-        """先貼連結、一秒內再 @ 她：讀聊天紀錄前先等快取裡那則長出預覽，聊天紀錄那行才有 [預覽：…]。"""
+        """先貼連結、一秒內再 @ 她：讀聊天紀錄前先等快取裡那則長出預覽，聊天紀錄那行才有 [預覽：…]；先貼的 GIF 網址那行
+        才有 (圖)，他剛貼的那組才收得到。"""
+        gif = _message(GIF_URL, mid=6000, created_at=NOW - timedelta(seconds=2))
         link = _message("https://example.com/v/1", mid=6001, created_at=NOW - timedelta(seconds=1))
         trigger = _message(f"<@{BOT_ID}> 你看")
-        self.bot.cached_messages = [link, trigger]
-        self.rest_window = [link]
-        self.grow = {2: [(link, [_preview("https://i.example/a.jpg", title="貓咪跳舞")])]}
+        self.bot.cached_messages = [gif, link, trigger]
+        self.rest_window = [gif, link]
+        self.grow = {1: [(gif, [_linked()])], 2: [(link, [_preview("https://i.example/a.jpg", title="貓咪跳舞")])]}
+        self.preview_frames[GIF_THUMB] = ["F1", "F2", "F3", "F4"]
         self._run(trigger, directed=True)
-        context = self._generate_kwargs()["chat_context"]
-        self.assertEqual(1, len(context), context)
-        self.assertTrue(context[0].endswith("https://example.com/v/1 [預覽：貓咪跳舞]"), context)
+        kw = self._generate_kwargs()
+        context = kw["chat_context"]
+        self.assertEqual(2, len(context), context)
+        self.assertTrue(context[0].endswith(f"{GIF_URL} (圖)"), context)
+        self.assertTrue(context[1].endswith("https://example.com/v/1 [預覽：貓咪跳舞]"), context)
         self.assertEqual(2, len(self.sleeps))
+        self.assertEqual(["F1", "F2", "F3", "F4"], kw["images"])
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1～4 張：聊天紀錄 #1，某人#"), line)
+        self.assertIn("貼的動圖，同一張圖照時間順序的 4 幀（貼的人接著講的那幾則就在它後面）", line)
 
     def test_the_mentioning_message_waits_for_its_own_link_preview(self):
         msg = _message("這啥 https://example.com/v/1")
@@ -1265,6 +1297,125 @@ class PassFlowTests(unittest.TestCase):
         self.bot.cached_messages = [stale, fresh, elsewhere, by_bot, trigger, later]
         self.assertEqual([fresh], ambient_reply._just_posted(self.bot, trigger))
         self.assertEqual([], ambient_reply._just_posted(SimpleNamespace(user=BOT_USER), trigger), "沒有訊息快取")
+
+    # ── 貼成網址的圖：算那則貼的圖 ──
+    def _pasted(self, mid, minutes_ago, *, author_id=EARLIER_AUTHOR, picture=GIF_THUMB, url=GIF_URL):
+        return _message(url, author_id=author_id, mid=mid, created_at=NOW - timedelta(minutes=minutes_ago),
+                        embeds=[_linked(picture, url=url)])
+
+    def test_asking_what_a_mentioned_person_pasted_brings_the_pasted_gif(self):
+        """實例：「@琇紫 @乙 貼了什麼」，乙連貼三則同一個 Discord 附件網址、後兩則刪了。聊天紀錄裡留下的那則是貼成網址的
+        動圖：算乙貼的圖收進來，清單寫成他貼的動圖，不再往前讀。"""
+        self.window = [self._pasted(6100, 2, author_id=MENTIONED), *self._chatter(1, minutes_ago=1)]
+        self.preview_frames[GIF_THUMB] = ["F1", "F2", "F3", "F4"]
+        self._run(_message(f"<@{BOT_ID}> <@{MENTIONED}> 貼了什麼"), directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual(["F1", "F2", "F3", "F4"], kw["images"])
+        self.assertEqual([GIF_THUMB], self.fetched)
+        self.assertEqual([], self.history_calls, "聊天紀錄裡就有他貼的圖，不往前讀")
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1～4 張：聊天紀錄 #1，某人#"), line)
+        self.assertTrue(line.endswith("貼的動圖，同一張圖照時間順序的 4 幀（發問的這則 @ 了貼的人）"), line)
+
+    def test_a_mentioned_persons_pasted_picture_before_the_chat_window_is_read_back(self):
+        self.window = self._chatter(2)
+        self.older = [self._pasted(6100, 30, author_id=MENTIONED)]
+        self.preview_frames[GIF_THUMB] = ["F1", "F2"]
+        logs = self._read_back_logs(_message(f"<@{MENTIONED}> 你那張是哪裡"), directed=True)
+        self.assertEqual(["F1", "F2"], self._generate_kwargs()["images"])
+        self.assertTrue(self._list()[1].startswith("・第 1～2 張：更早的一則（不在上面的聊天紀錄裡），某人#"))
+        self.assertEqual(1, len(logs))
+        self.assertIn("讀了 1 則，1 則是他們貼的圖", logs[0])
+
+    def test_a_picture_pasted_in_the_mentioning_message_is_what_it_posted(self):
+        """「@琇紫 這啥 <圖片網址>」：等它長出嵌入，收成發問的這則貼的圖（不是連結預覽），只抓一次。"""
+        msg = _message(f"<@{BOT_ID}> 這啥 {SHOT_URL}")
+        self.grow = {2: [(msg, [_linked(SHOT_THUMB, url=SHOT_URL)])]}
+        self.preview_frames[SHOT_THUMB] = ["SHOT"]
+        self._run(msg, directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual((["SHOT"], [SHOT_THUMB], 2), (kw["images"], self.fetched, len(self.sleeps)))
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1 張：發問的這則，某人#"), line)
+        self.assertTrue(line.endswith("20:00 貼的"), line)
+
+    def test_a_pasted_picture_whose_embed_comes_after_the_wait_is_still_taken(self):
+        """等完了還沒長出嵌入、查 X 那段才長出來：照樣收成發問的這則貼的圖；抓不到照樣在那則後面標。"""
+        msg = _message(f"這啥 {SHOT_URL}")
+        self.media_grow[msg.id] = [_linked(SHOT_THUMB, url=SHOT_URL)]
+        self.preview_frames[SHOT_THUMB] = ["SHOT"]
+        self._run(msg, directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual((["SHOT"], [SHOT_THUMB], 6), (kw["images"], self.fetched, len(self.sleeps)))
+        self.assertTrue(self._list()[1].startswith("・第 1 張：發問的這則，某人#"))
+
+        self.llm.generate_reply.reset_mock()
+        msg = _message(f"這啥 {SHOT_URL}")
+        self.media_grow[msg.id] = [_linked(SHOT_THUMB, url=SHOT_URL)]
+        self.preview_frames.clear()
+        self._run(msg, directed=True)
+        self.assertEqual(f"這啥 {SHOT_URL}\n（這張圖沒抓到）", self._generate_kwargs()["prompt"])
+
+    def test_a_late_pasted_gif_gets_the_moving_slot_before_the_replied_one(self):
+        """等完才長出嵌入的網址動圖排在被回覆那則前面：又回覆另一張動圖時，一輪一張的動圖名額給發問的這則。"""
+        self.replied = _message("", author_id=EARLIER_AUTHOR, mid=6000, attachments=[_att(6000, 0, "b.gif")],
+                                created_at=NOW - timedelta(minutes=2))
+        self.images[6000] = [["B1", "B2", "B3", "B4"]]
+        msg = _message(f"這啥 {GIF_URL}", reference=SimpleNamespace(message_id=6000, resolved=None))
+        self.media_grow[msg.id] = [_linked()]
+        self.preview_frames[GIF_THUMB] = ["F1", "F2", "F3", "F4"]
+        self._run(msg, directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual((["F1", "F2", "F3", "F4"], [GIF_THUMB]), (kw["images"], self.fetched))
+        self.assertTrue(self._list()[1].startswith("・第 1～4 張：發問的這則，某人#"), self._list()[1])
+
+    def test_a_replied_pasted_picture_is_what_that_message_posted(self):
+        replied = self._pasted(6000, 3, picture=SHOT_THUMB, url=SHOT_URL)
+        self.window = [replied]
+        self.replied = replied
+        self.preview_frames[SHOT_THUMB] = ["SHOT"]
+        self._run(_message("這張是什麼", reference=SimpleNamespace(message_id=6000, resolved=None)), directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual((["SHOT"], [SHOT_THUMB]), (kw["images"], self.fetched), "只收一次，算被回覆那則貼的")
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1 張：聊天紀錄 #1，某人#"), line)
+        self.assertTrue(line.endswith("貼的（發問的這則 回覆的就是這張）"), line)
+
+    def test_a_pasted_picture_that_was_not_taken_is_named_as_unseen(self):
+        self.window = [self._pasted(6000, 5)]
+        self._run(_message("今天好冷"))
+        kw = self._generate_kwargs()
+        self.assertIsNone(kw["images"])
+        self.assertIn("標 (圖) 的行（#1）這次都沒附，那些圖你沒看到", kw["chat_context"][-1])
+
+    def test_a_spontaneous_turn_ending_on_a_pasted_gif_lists_it_as_posted(self):
+        talk = _message("這也太好笑", mid=7000, created_at=NOW - timedelta(seconds=5))
+        gif = _message(GIF_URL, embeds=[_linked()])
+        self.preview_frames[GIF_THUMB] = ["F1", "F2", "F3", "F4"]
+        self._run(gif, burst=[talk, gif])
+        kw = self._generate_kwargs()
+        self.assertEqual((["F1", "F2", "F3", "F4"], [GIF_THUMB]), (kw["images"], self.fetched))
+        self.assertTrue(kw["chat_context"][-1].endswith(f"{GIF_URL} (圖)"), kw["chat_context"][-1])
+        line = self._list()[1]
+        self.assertTrue(line.startswith("・第 1～4 張：聊天紀錄 #1，某人#"), line)
+        self.assertIn("貼的動圖", line)
+        self.assertNotIn("連結預覽", kw["image_note"])
+
+    def test_only_pasted_gifs_still_do_not_wake_her_up(self):
+        """自發插話的內容閘只認附件的圖：只貼 GIF 網址的一段跟純貼圖一樣，不讓她自己插話。"""
+        gif = _message(GIF_URL, embeds=[_linked()])
+        self._run(gif, burst=[gif])
+        self.llm.generate_reply.assert_not_awaited()
+        self.assertEqual(["整段 burst（1 則）都沒有可聊的內容"], self.skips)
+
+    def test_pasted_pictures_stop_being_fetched_after_two_fail(self):
+        pictures = [(f"https://a.example/{n}.png", f"https://images-ext-1.discordapp.net/{n}.png") for n in range(3)]
+        msg = _message("看這些 " + " ".join(url for url, _thumb in pictures),
+                       embeds=[_linked(thumb, url=url) for url, thumb in pictures])
+        self._run(msg, directed=True)
+        kw = self._generate_kwargs()
+        self.assertEqual([thumb for _url, thumb in pictures[:2]], self.fetched)
+        self.assertTrue(kw["prompt"].endswith("（有 3 張圖沒抓到）"), kw["prompt"])
 
     # ── 回覆鏈再往前的圖：有名額就收，近的優先 ──
     def _said(self, text, mid, minutes_ago, *, image=False):

@@ -431,8 +431,8 @@ def _find_hand_rolled_picture_tables_in_tree(tree: ast.AST, rel: str) -> list[in
 
 
 def _find_spoiler_mark_checks(path: Path) -> list[int]:
-    """自己看一則訊息有沒有暴雷記號：`"||" in …`、`"||" not in …`。預覽與等預覽各認各的，一邊給模型看的東西另一邊
-    會遮起來；切訊息、拿掉記號這些處理 `||` 的寫法不算。"""
+    """自己看一則訊息有沒有暴雷記號：`"||" in …`、`"||" not in …`。預覽、貼成網址的圖、等預覽各認各的，一邊給模型看
+    的東西另一邊會遮起來；切訊息、拿掉記號這些處理 `||` 的寫法不算。"""
     return _find_spoiler_mark_checks_in_tree(_parse(path))
 
 
@@ -1997,7 +1997,7 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
-        name="一則訊息有沒有暴雷記號只有一份：連結預覽、等預覽各認各的，就會一邊給模型看、另一邊遮起來",
+        name="一則訊息有沒有暴雷記號只有一份：連結預覽、貼成網址的圖、等預覽各認各的，就會一邊給模型看、另一邊遮起來",
         finder=_find_spoiler_mark_checks,
         canonical="llm.preprocess.vision_image.has_spoiler_marks(msg)",
         allowed={"llm/preprocess/vision_image.py"},

@@ -34,7 +34,7 @@ class SponsorSettings(BaseSettings):
     #: 其中最多幾張動圖、所有圖加起來最多幾幀（跟插話一樣：幀多了回得慢，交給 Hermes 時每幀都要預扣）
     image_max_animated: int = 1
     image_max_count: int = 9
-    #: 抓不到幾張就不再抓：一張抓不到最久要等兩個網址各自逾時，圖床卡住時整輪會被拖好幾分鐘
+    #: 抓不到幾張就不再抓：外站的網址圖一張抓不到最久要等兩個網址各自逾時，圖床卡住時整輪會被拖好幾分鐘
     image_max_misses: int = 2
     #: 「我的過往對話」一頁幾串
     page_size: int = 10

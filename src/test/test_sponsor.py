@@ -82,7 +82,8 @@
     （排在這一輪的後面、清單講明是他回覆的那則、寫成那則在聊天紀錄裡的行首；Discord 一起附上的、在前文裡的不另外讀，
     都沒有才照回覆讀一次，讀不到照樣回答；指到別的頻道不讀；收滿了不讀；同一則被回覆幾次、回覆這一輪自己那則都只收一次）；
     前幾輪貼的圖這次沒附：講是哪幾行、她前面的回答是當時看得到的圖寫的、講到那些圖只照那些回答講（一張都沒附時接在
-    題目最後，有附時寫進清單）
+    題目最後，有附時寫進清單）；貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算他貼的圖：收、標 `(圖)`，他回覆
+    指到的那則也收；bot 回答上的嵌入不算
   - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
   - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
 
@@ -291,6 +292,15 @@ def _msg(author, content, minute, *, components=(), embeds=(), kind=discord.Mess
 def _pic(name, ext="png"):
     """擁有者貼的一張圖（網址記著是哪一張，假的抓圖照它找）。"""
     return SimpleNamespace(filename=f"{name}.{ext}", url=f"p://{name}", proxy_url=None, width=None, height=None)
+
+
+def _pasted(name, *, url=None, ext="gif"):
+    """貼成網址的圖：Discord 把貼上的網址直接顯示成那張圖的嵌入，縮圖網址是 p://<name>（假的抓圖照它找）。"""
+    return SimpleNamespace(type="image", url=url or f"https://cdn.discordapp.com/attachments/1/2/{name}.{ext}",
+                           title=None, description=None, image=None,
+                           thumbnail=SimpleNamespace(url=f"p://{name}", proxy_url=f"https://media.discordapp.net/{name}",
+                                                     width=None, height=None, content_type=f"image/{ext}",
+                                                     flags=SimpleNamespace(animated=ext == "gif")))
 
 
 def _reply_to(message_id):
@@ -912,6 +922,37 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         call = self.engine.calls[1]
         self.assertEqual("這張呢 (圖)", call["prompt"])
         self.assertIn(f"聊天紀錄裡其他標 (圖) 的行（{label}）這次沒附，那些圖你沒看到。{tc.EARLIER_SEEN}。", call["image_note"])
+
+    async def test_a_picture_he_pasted_as_a_link_is_his_picture(self):
+        """貼成網址的圖算他貼的：收進來、題目那則接 `(圖)`、清單照他貼的寫。"""
+        fetched = self.pictures({"p://cat": ["C1", "C2"]})
+        gif = _pasted("cat")
+        pasted = _msg(OWNER_M, gif.url, 5, embeds=[gif])
+        await self.say(gif.url, channel=self.channel(pasted))
+        call = self.engine.calls[0]
+        self.assertEqual((["C1", "C2"], ["p://cat"]), (call["images"], fetched))
+        self.assertEqual(f"{gif.url} (圖)", call["prompt"])
+        self.assertTrue(call["image_note"].startswith(f"這次附了 2 張圖，照順序：\n・第 1～2 張：{self.posted(pasted)} 貼的動圖"))
+
+    async def test_the_picture_pasted_in_the_message_he_replies_to_comes_too(self):
+        fetched = self.pictures({"p://old": ["OLD"]})
+        old = _msg(OWNER_M, "https://cdn.discordapp.com/attachments/1/2/old.png", 0, mid=101,
+                   embeds=[_pasted("old", ext="png")])
+        channel = _Channel([old, _msg(BOT_M, "是貓", 1, mid=102, kind=discord.MessageType.reply, reference=_reply_to(101)),
+                            self._replying("剛剛那隻叫什麼", 6, 101, mid=104)])
+        await self.say("剛剛那隻叫什麼", channel=channel)
+        call = self.engine.calls[0]
+        self.assertEqual((["OLD"], ["p://old"]), (call["images"], fetched))
+        self.assertIn("・第 1 張：他回覆的那則（[11/26 16:00] 甲#1111）貼的", call["image_note"])
+
+    async def test_a_picture_on_her_answer_is_not_one_he_posted(self):
+        """他回覆她的回答：回答裡的網址長出的圖片嵌入是 bot 的，不收。"""
+        fetched = self.pictures({"p://x": ["X"]})
+        answer = _msg(BOT_M, "在 https://a.example/x.png", 1, mid=102, kind=discord.MessageType.reply,
+                      reference=_reply_to(101), embeds=[_pasted("x", url="https://a.example/x.png", ext="png")])
+        channel = _Channel([_msg(OWNER_M, "圖在哪", 0, mid=101), answer, self._replying("這張是什麼", 6, 102, mid=104)])
+        await self.say("這張是什麼", channel=channel)
+        self.assertEqual((None, []), (self.engine.calls[0]["images"], fetched))
 
     async def test_others_bots_and_unknown_threads_are_ignored(self):
         waiting = self.channel(_msg(OWNER_M, "還沒回的", 4), _msg(OTHER_M, "我也要", 5))
