@@ -16,6 +16,8 @@
 - 存進向量庫的文字跟以前一字不差
 - 插話：回 bot 的自動轉貼不算在叫它（內文真的打 @ 才算）；被回覆的轉貼標出原貼者；原訊息的預覽被壓掉時拿轉貼上的；
   降溫閘不把影片標題當成群友在嫌它吵
+- 等預覽（`chat_line.await_link_previews`）：有 X 以外的連結、還沒長出預覽的才等，長出來就停；純文字、只有 X、暴雷、
+  已經有預覽、已經轉貼的不等；幾則一起等時共用一個時限、回等了幾秒
 - 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
   （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）
 - 標記的意思寫在共用的 system_safety_prompt（`(圖)` 標記也是：有附的照圖片清單、沒講到的就是沒附）
@@ -552,32 +554,56 @@ class LinkPreviewContextTests(unittest.TestCase):
         self._ctx(self.original)
         self.assertEqual(self.downloads, [])
 
+
+class AwaitLinkPreviewsTests(unittest.TestCase):
+    """等剛貼的連結長出預覽：訊息物件被 Discord 的更新事件就地改掉，睡一下再看。"""
+
+    def setUp(self):
+        self.sleeps = []
+        self.grow = {}      # 第幾次睡完之後，哪一則長出預覽
+
+        async def fake_sleep(seconds):
+            self.sleeps.append(seconds)
+            for msg in self.grow.pop(len(self.sleeps), ()):
+                msg.embeds = [BILI]   # Discord 的更新事件就地改了訊息物件
+
+        patcher = mock.patch.object(chat_line, "_async_sleep", fake_sleep)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _wait(self, messages, seconds=3.0, **kwargs):
+        return asyncio.run(chat_line.await_link_previews(messages, seconds=seconds, **kwargs))
+
     def test_waits_for_a_late_preview_but_not_for_plain_text_or_x(self):
         late = _Msg(6, "這是什麼 https://youtu.be/x", A)
-        sleeps = []
+        self.grow = {2: [late]}
+        self.assertEqual(self._wait([late]), 1.0)
+        self.assertEqual(len(self.sleeps), 2)
+        for content in ("今天抽卡又歪了", "https://x.com/a/status/2", "||https://youtu.be/x||"):
+            self.sleeps.clear()
+            self.assertEqual(self._wait([_Msg(7, content, A)]), 0.0, content)
+            self.assertEqual(self.sleeps, [], content)
 
-        async def fake_sleep(seconds):
-            sleeps.append(seconds)
-            if len(sleeps) == 2:
-                late.embeds = [BILI]   # Discord 的更新事件就地改了訊息物件
-
-        with mock.patch.object(ambient_reply, "_async_sleep", fake_sleep):
-            asyncio.run(ambient_reply._await_link_previews(self.bot, late))
-            self.assertEqual(len(sleeps), 2)
-            for content in ("今天抽卡又歪了", "https://x.com/a/status/2", "||https://youtu.be/x||"):
-                sleeps.clear()
-                asyncio.run(ambient_reply._await_link_previews(self.bot, _Msg(7, content, A)))
-                self.assertEqual(sleeps, [], content)
+    def test_a_preview_already_there_or_a_repost_out_is_not_waited_for(self):
+        self.assertEqual(self._wait([_Msg(9, "https://youtu.be/x", A, embeds=[BILI])]), 0.0)
+        msg = _Msg(10, "https://www.bilibili.com/video/BV1", A)
+        self.assertEqual(self._wait([msg], reposted=lambda m: m is msg), 0.0)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self._wait([msg], seconds=1.0, reposted=lambda m: False), 1.0)
 
     def test_gives_up_waiting_after_the_limit(self):
-        sleeps = []
+        self.assertEqual(self._wait([_Msg(8, "https://youtu.be/x", A)], seconds=3.0), 3.0)
+        self.assertAlmostEqual(sum(self.sleeps), 3.0)
 
-        async def fake_sleep(seconds):
-            sleeps.append(seconds)
-
-        with mock.patch.object(ambient_reply, "_async_sleep", fake_sleep):
-            asyncio.run(ambient_reply._await_link_previews(self.bot, _Msg(8, "https://youtu.be/x", A)))
-        self.assertAlmostEqual(sum(sleeps), ambient_reply._SETTINGS.link_preview_wait_seconds)
+    def test_several_messages_share_one_time_limit(self):
+        first, second = _Msg(11, "https://youtu.be/a", A), _Msg(12, "看 https://youtu.be/b", B)
+        self.grow = {2: [first], 4: [second]}
+        self.assertEqual(self._wait([first, second]), 2.0)
+        self.assertEqual(len(self.sleeps), 4)
+        self.sleeps.clear()
+        never = [_Msg(13, "https://youtu.be/c", A), _Msg(14, "https://youtu.be/d", B)]
+        self.assertEqual(self._wait(never, seconds=1.0), 1.0)
+        self.assertEqual(len(self.sleeps), 2, "兩則共用一個時限，不是每則各等")
 
 
 class BackoffTests(unittest.TestCase):
@@ -601,8 +627,9 @@ class WiredInTests(unittest.TestCase):
         src = inspect.getsource(ambient_reply._gather_inputs)
         self.assertIn("await _link_preview_context(bot, replied_msg)", src)
         self.assertIn("replied_to_text = rtext + reply_link_note", src)
-        self.assertIn("await _await_link_previews(bot, message)", src)
-        self.assertIn("await _link_preview_context(bot, message)", src)
+        wait = src.index("await await_link_previews([message], seconds=_SETTINGS.link_preview_wait_seconds,")
+        self.assertIn("reposted=lambda m: _repost_of(bot, m) is not None", src)
+        self.assertLess(wait, src.index("await _link_preview_context(bot, message)"))
 
     def test_latest_message_carries_its_link_note_exactly_once(self):
         msg = _msg(10, "這是什麼 https://youtu.be/x", A, embeds=[BILI])

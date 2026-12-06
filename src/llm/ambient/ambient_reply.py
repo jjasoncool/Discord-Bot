@@ -87,6 +87,7 @@ from llm.ambient.ambient_hooks import HookDecision, evaluate as evaluate_hook
 from llm.ambient.ambient_memory import enqueue_for_memory, recall_lines, recall_signature_tags
 from llm.preprocess.chat_line import (
     asks_about_a_picture,
+    await_link_previews,
     bot_anchor,
     continue_thread_lines,
     fetch_recent_lines,
@@ -132,7 +133,6 @@ from llm.preprocess.vision_image import (
     RemoteImage,
     attached_source,
     gather_pictures,
-    has_spoiler_marks,
     missed_note,
     moving_note,
     own_run,
@@ -152,7 +152,6 @@ from services.llm_service import LLMService, TRUNCATED_NOTE, collect_reasoning
 from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettings
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
-from utils.link_fix import TWEET_LINK_RE
 from utils.chinese_text import model_text
 from utils.discord_content import (DISCORD_IO_ERRORS, DISCORD_MESSAGE_LIMIT, message_by_id, referenced_message,
                                    reply_target_gone, send_model_text, split_message)
@@ -925,12 +924,6 @@ async def _media_context(msg: discord.Message) -> tuple[list[str], list[str]]:
     return tweet_notes + emoji_notes, tweet_imgs + emoji_imgs
 
 
-_URL_RE = re.compile(r"https?://\S+")
-#: 等最新那則長出預覽時，多久看一次（訊息物件會被 Discord 的更新事件就地改掉，只要重看）
-_LINK_PREVIEW_POLL_SECONDS = 0.5
-_async_sleep = asyncio.sleep
-
-
 def _cached_message(bot, message_id: int) -> Optional[discord.Message]:
     for m in reversed(getattr(bot, "cached_messages", None) or ()):
         if m.id == message_id:
@@ -975,25 +968,6 @@ async def _seen_by_bot(bot, said: discord.Message) -> Optional[discord.Message]:
     if not trigger_id:
         return None
     return await _message_by_id(bot, said.channel, int(trigger_id))
-
-
-def _waits_for_previews(bot, msg: discord.Message) -> bool:
-    """這則有（X 以外的）連結、Discord 卻還沒長出預覽，轉貼也還沒出來。暴雷的不等：本來就不給預覽。"""
-    content = msg.content or ""
-    if has_spoiler_marks(msg) or getattr(msg, "embeds", None):
-        return False
-    urls = _URL_RE.findall(content)
-    if not urls or all(TWEET_LINK_RE.match(u) for u in urls):
-        return False
-    return _repost_of(bot, msg) is None
-
-
-async def _await_link_previews(bot, msg: discord.Message) -> None:
-    """最新那則有連結卻還沒有預覽時等一下：Discord 抓預覽要一兩秒，被 @ 時不等的話模型只看得到網址。"""
-    waited = 0.0
-    while waited < _SETTINGS.link_preview_wait_seconds and _waits_for_previews(bot, msg):
-        await _async_sleep(_LINK_PREVIEW_POLL_SECONDS)
-        waited += _LINK_PREVIEW_POLL_SECONDS
 
 
 async def _link_preview_context(bot, msg: discord.Message) -> tuple[str, list[RemoteImage]]:
@@ -1879,8 +1853,9 @@ async def _gather_inputs(
     # 模型原本看不懂的東西：X 貼文連結、別的伺服器的表情與貼圖（見 `_media_context`）
     reply_notes, reply_imgs = await _media_context(replied_msg) if replied_msg is not None else ([], [])
     latest_notes, latest_imgs = await _media_context(message)
-    # 最新那則的連結預覽（被 @ 時常常還沒長出來，先等一下）
-    await _await_link_previews(bot, message)
+    # 最新那則的連結預覽（被 @ 時常常還沒長出來，先等一下；bot 已經轉貼的不等：原訊息的預覽會被壓掉）
+    await await_link_previews([message], seconds=_SETTINGS.link_preview_wait_seconds,
+                              reposted=lambda m: _repost_of(bot, m) is not None)
     latest_link_note, latest_previews = await _link_preview_context(bot, message)
     latest_preview = PictureSource(message, _TRIGGER, PREVIEW, remote=latest_previews)
     # 先收最新那則的（貼的圖已經收了），再收被回覆那則的；同一則裡群友自己貼的圖先、貼文表情與預覽上的圖後。

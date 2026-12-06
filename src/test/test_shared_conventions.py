@@ -442,6 +442,64 @@ def _find_spoiler_mark_checks_in_tree(tree: ast.AST) -> list[int]:
                   and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops))
 
 
+#: 可以自己等訊息更新事件的函式：自動轉貼等自己轉貼的預覽，要確定壓不壓原預覽，時間到還讀一次 API
+_MESSAGE_EDIT_WAIT_ALLOWED = {("services/relay/link_repost.py", "_wait_for_preview")}
+#: 可以自己隔一陣子重看訊息的嵌入的函式：共用的等預覽
+_PREVIEW_POLL_ALLOWED = {("llm/preprocess/chat_line.py", "await_link_previews")}
+_MESSAGE_EDIT_EVENTS = ("message_edit", "raw_message_edit")
+
+
+def _reads_embeds(node: ast.AST) -> bool:
+    """節點裡讀了 `….embeds` 或 `getattr(…, "embeds", …)`。"""
+    return any((isinstance(n, ast.Attribute) and n.attr == "embeds")
+               or (_call_name(n) == "getattr" and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant)
+                   and n.args[1].value == "embeds")
+               for n in ast.walk(node))
+
+
+def _awaits_sleep(body: list[ast.stmt]) -> bool:
+    return any(isinstance(n, ast.Await) and _call_name(n.value).endswith("sleep")
+               for stmt in body for n in ast.walk(stmt))
+
+
+def _waits_for_message_edit(node: ast.AST) -> bool:
+    if _call_name(node) != "wait_for":
+        return False
+    event = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "event"), None)
+    return isinstance(event, ast.Constant) and event.value in _MESSAGE_EDIT_EVENTS
+
+
+def _is_sleep_loop(node: ast.AST) -> bool:
+    """睡一下再看一次的迴圈：`while`，或 `for … in range(…)`（數著次數等）。"""
+    return ((isinstance(node, ast.While) or (isinstance(node, ast.For) and _call_name(node.iter) == "range"))
+            and _awaits_sleep(node.body))
+
+
+def _find_hand_rolled_preview_waits(path: Path) -> list[int]:
+    """自己寫「等 Discord 替訊息長出預覽」：等訊息更新事件（`wait_for("message_edit"…)`），或睡一下再看一次的迴圈
+    （`while`、`for … in range(…)`）裡看 `embeds`（條件或本體直接讀，或叫同一個檔裡讀 `embeds` 的函式）。各寫一份時
+    哪幾種不用等會各認各的。"""
+    return _find_hand_rolled_preview_waits_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
+
+
+def _find_hand_rolled_preview_waits_in_tree(tree: ast.AST, rel: str) -> list[int]:
+    edit_waits = [n for n in ast.walk(tree) if _waits_for_message_edit(n)]
+    sleep_loops = [n for n in ast.walk(tree) if _is_sleep_loop(n)]
+    if not edit_waits and not sleep_loops:
+        return []  # 大部分的檔停在這裡：底下的放行判斷每次都要走一遍整棵樹，啟動 gate 每次都跑
+    edit_wait_allowed = _inside_functions(tree, rel, _MESSAGE_EDIT_WAIT_ALLOWED)
+    poll_allowed = _inside_functions(tree, rel, _PREVIEW_POLL_ALLOWED)
+    embed_readers = {f.name for f in ast.walk(tree)
+                     if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and _reads_embeds(f)}
+
+    def looks_at_embeds(loop: ast.AST) -> bool:
+        return _reads_embeds(loop) or bool({_call_name(n) for n in ast.walk(loop)} & embed_readers)
+
+    hits = [n.lineno for n in edit_waits if not edit_wait_allowed(n)]
+    hits += [n.lineno for n in sleep_loops if not poll_allowed(n) and looks_at_embeds(n)]
+    return sorted(hits)
+
+
 #: 函式裡用到這些名字，就是在連爬蟲容器的 API（主機是程式自己組的）
 _SCRAPER_API_NAMES = {"scraper_api_url", "SCRAPER_API_URL"}
 
@@ -1945,6 +2003,14 @@ RULES = [
         allowed={"llm/preprocess/vision_image.py"},
     ),
     Rule(
+        name="等 Discord 替訊息長出預覽只有一份：各寫一份時哪幾種不用等（X、暴雷、已經有預覽的）會各認各的",
+        finder=_find_hand_rolled_preview_waits,
+        canonical="llm.preprocess.chat_line.await_link_previews(訊息們, seconds=, reposted=)"
+                  "（自動轉貼等自己轉貼的預覽是例外：要確定壓不壓原預覽，時間到還讀一次 API）",
+        # 共用的那一份與自動轉貼那一份在 finder 裡放行（只放行那兩個函式）
+        allowed=set(),
+    ),
+    Rule(
         name="跑子行程（ffmpeg 這類）：每一處都要有逾時、逾時要收掉行程（轉發一次只處理一則，卡住整條就停）",
         pattern=r"create_subprocess_exec\(|create_subprocess_shell\(|subprocess\.(?:run|Popen|check_output)\(",
         canonical="utils.media_probe.run_media_tool(cmd, timeout=…)",
@@ -2955,6 +3021,77 @@ class SpoilerMarkFinderTests(unittest.TestCase):
                 return "|" in text
         """
         self.assertEqual(self._scan(src), [])
+
+
+class PreviewWaitFinderTests(unittest.TestCase):
+    """「等預覽只有一份」的偵測器：睡一下再看一次的 `while`、`for … in range(…)`，條件或本體看 `embeds`（直接或經同一個
+    檔的函式）的都抓，等訊息更新事件也抓；跟預覽無關的等待、`asyncio.wait_for`、只讀一次 `embeds`、走訪一串資料的
+    `for` 不抓；只放行共用的那一份與自動轉貼那一份。"""
+
+    SRC = """
+        async def a(msg):
+            waited = 0
+            while waited < 3 and not msg.embeds:
+                await asyncio.sleep(0.5)
+        def _still(m):
+            return not getattr(m, "embeds", None)
+        async def b(m):
+            while _still(m):
+                await _async_sleep(0.5)
+        async def c(bot):
+            await bot.wait_for("raw_message_edit", check=lambda p: True)
+            await bot.wait_for(event="message_edit", timeout=3)
+        async def d(task, msg):
+            while not done:
+                await asyncio.sleep(1)
+            await asyncio.wait_for(task, 2)
+            await bot.wait_for("message", timeout=3)
+            for e in msg.embeds:
+                pass
+        async def await_link_previews(messages, seconds):
+            while any(_still(m) for m in messages):
+                await _async_sleep(0.5)
+        async def _wait_for_preview(bot, repost):
+            await bot.wait_for("raw_message_edit", check=lambda p: True)
+        async def e(msg):
+            for _ in range(6):
+                if msg.embeds:
+                    break
+                await asyncio.sleep(0.5)
+        async def f(msg):
+            waited = 0
+            while True:
+                if msg.embeds or waited > 3:
+                    break
+                await asyncio.sleep(0.5)
+                waited += 0.5
+        async def g(m, items):
+            while True:
+                if not _still(m):
+                    return
+                await asyncio.sleep(0.5)
+            for _ in range(3):
+                await asyncio.sleep(1)
+            for msg in items:
+                print(msg.embeds)
+                await asyncio.sleep(1)
+    """
+
+    def _scan(self, rel):
+        return _find_hand_rolled_preview_waits_in_tree(ast.parse(textwrap.dedent(self.SRC)), rel)
+
+    def test_catches_hand_rolled_waits_for_previews(self):
+        self.assertEqual(self._scan("llm/x.py"), [4, 9, 12, 13, 22, 25, 27, 33, 39])
+
+    def test_only_the_shared_wait_and_the_repost_wait_are_let_through(self):
+        self.assertEqual(self._scan("llm/preprocess/chat_line.py"), [4, 9, 12, 13, 25, 27, 33, 39])
+        self.assertEqual(self._scan("services/relay/link_repost.py"), [4, 9, 12, 13, 22, 27, 33, 39])
+
+    def test_a_file_with_only_one_kind_of_wait_is_still_scanned(self):
+        loop_only = "async def a(msg):\n    while not msg.embeds:\n        await asyncio.sleep(0.5)\n"
+        edit_only = "async def b(bot):\n    await bot.wait_for('message_edit')\n"
+        for src in (loop_only, edit_only):
+            self.assertEqual(_find_hand_rolled_preview_waits_in_tree(ast.parse(src), "llm/x.py"), [2], src)
 
 
 class RawUrlDedupFinderTests(unittest.TestCase):

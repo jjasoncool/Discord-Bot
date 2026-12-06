@@ -3,7 +3,8 @@
 架構定位：基礎層（`utils`），只用標準庫、aiohttp 與 `utils.safe_fetch`，不碰 Discord。
   - 上層（誰呼叫）：轉貼流程 `services.relay.link_repost`（挑網址、組轉貼內文）；給模型看 X 貼文的
     `llm.preprocess.tweet_context`（`fetch_tweet`、`tweet_ids`）；收圖的 `llm.preprocess.vision_image`
-    （`TWEET_LINK_RE` 認出 X 貼文的嵌入）；組聊天行的 `llm.preprocess.chat_line`（`is_repost_text` 認出自動轉貼）。
+    （`TWEET_LINK_RE` 認出 X 貼文的嵌入）；組聊天行的 `llm.preprocess.chat_line`（`is_repost_text` 認出自動轉貼、
+    `TWEET_LINK_RE` 在等預覽時跳過 X 連結）。
   - 下層（呼叫誰）：X 的 syndication CDN（查貼文類型）、替代網址本身（預檢）。
 
 介面：
