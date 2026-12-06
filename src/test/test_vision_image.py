@@ -2,6 +2,7 @@
 
 拆幀的重點不是「拆出幾張」，是**只留變化大的**——反應 gif 常常幾十幀都在原地抖，
 等距抽樣會拿到一疊幾乎一樣的圖，白白吃掉 context 額度（總上限 9 張）。
+影片挑幀預設只解關鍵畫格；要每一格都解時，只有一個關鍵畫格的短片也抽得出動作與最後一段。
 影片挑幀的每幀長邊不超過給的上限（直的、橫的都是），比上限小的不放大；被取消時暫存資料夾不留（剛好在建資料夾時取消也一樣）。
 
 抓圖守的底線：先抓 Discord 代理的縮小版、不行才抓原檔，兩邊上限都是 10 MB；代理的寬高照原圖比例、
@@ -313,6 +314,15 @@ class VideoKeyFrameTests(unittest.TestCase):
                 _make_clip(clip, size=size)
                 frames = asyncio.run(vision_image.video_key_frames(clip, 4, max_side=512))
                 self.assertEqual({expected}, {Image.open(BytesIO(frame)).size for frame in frames})
+
+    def test_only_keyframes_gives_one_frame_of_a_single_keyframe_clip(self):
+        self.assertEqual(1, len(asyncio.run(vision_image.video_key_frames(self.clip, 4))))
+
+    def test_every_frame_shows_the_motion_up_to_the_end(self):
+        shades = _shades(asyncio.run(vision_image.video_key_frames(self.clip, 4, keyframes_only=False)))
+        self.assertTrue(3 <= len(shades) <= 4, shades)
+        self.assertTrue(any(abs(v - 0xb0) < 25 for v in shades), f"最後一段要看得到：{shades}")
+        self.assertEqual(len(shades), len({v // 20 for v in shades}), f"同一張不能送兩次：{shades}")
 
 
 def _cancelled_while_making_the_folder(make_work):
