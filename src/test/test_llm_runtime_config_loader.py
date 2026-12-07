@@ -10,6 +10,7 @@
   - 角色（`model_roles`）：每顆模型擔任哪些工作；人格萃取空著算主模型的、插話空著不算角色、`user.` 前綴不分兩顆
   - 載入參數（`load_options_for`）：`ocr_load_options` 有的照那份、其次 `model_load_options`，名稱照比對鍵、回複本；
     `ocr_load_options` 有它的照讀字模型的載法（`loads_as_ocr`）
+  - 預覽一次改法（`preview_llm_runtime_config`）：回驗證器那一句、過了回 None，不寫檔
   - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
   - 本地模型的名稱比對（`model_key`）：前後空白與 `user.` 前綴不算差別（設定檔寫帶 `user.` 的、後端回不帶的）；
     後端狀態的查詢（`find_loaded`、`is_loaded`）照它比
@@ -410,6 +411,22 @@ class LoadOptionsTests(unittest.TestCase):
         self.assertTrue(cfg.loads_as_ocr("ocr"), "照讀字模型的載法：驗的時候讀小白圖")
         self.assertFalse(cfg.loads_as_ocr("main-model"))
         self.assertFalse(cfg.loads_as_ocr(None))
+
+
+class PreviewTests(unittest.TestCase):
+    def test_a_change_is_checked_by_the_validator_without_writing(self):
+        """主控台的確認畫面把驗證器那句話照樣顯示出來，不另寫一份規則；不寫檔。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            data = {**GOOD, "moderation_model": "user.small",
+                    "backends": {"lemonade": {"swap_in_models": ["user.small"]}}}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            before = path.read_text(encoding="utf-8")
+            self.assertIsNone(llm_settings.preview_llm_runtime_config([JsonSet(("model",), "other")], path=path))
+            said = llm_settings.preview_llm_runtime_config([JsonSet(("model",), "user.small")], path=path)
+            self.assertIn("swap_in_models 不可放主模型", said)
+            self.assertEqual(before, path.read_text(encoding="utf-8"))
+            self.assertIsNotNone(llm_settings.preview_llm_runtime_config([], path=Path(tmp) / "missing.json"))
 
 
 class ClaudeListTests(unittest.TestCase):

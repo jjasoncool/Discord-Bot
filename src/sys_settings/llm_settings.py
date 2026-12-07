@@ -1751,6 +1751,17 @@ def validation_reason(exc: BaseException) -> str:
     return str(exc)
 
 
+def preview_llm_runtime_config(changes: Sequence[JsonChange], *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> Optional[str]:
+    """照這次的改法在記憶體裡改一次、跑一次驗證（不寫檔）：回驗證器那一句（讀不到、讀不懂、改完不過），過了回 None。
+    主控台的確認畫面不另寫一份設定檔規則，直接把驗證器的話顯示出來。"""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+        _parse_llm_runtime_config(edit_json_text(text, changes))
+    except (OSError, ValueError) as exc:
+        return validation_reason(exc)
+    return None
+
+
 def update_llm_runtime_config(changes: Sequence[JsonChange], *, path: str | Path = LLM_RUNTIME_CONFIG_PATH,
                               expect: Optional[Callable[[LLMRuntimeConfig], Optional[str]]] = None,
                               backup_dir: str | Path | None = None) -> ConfigWrite:
