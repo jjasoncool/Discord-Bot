@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import Optional
 import copy
 import logging
@@ -6,11 +5,10 @@ import math
 import json
 import os
 import asyncio
-import threading
 import discord
 
 from sys_settings.paths import APP_ROOT, LOGS_DIR
-from utils.safe_write import replace_text
+from utils.safe_write import NotWrittenError, update_text
 from utils import hot_files
 from utils.discord_content import split_message
 
@@ -133,13 +131,10 @@ class ChannelConfig:
     影響別人。檔案壞掉（JSON 寫錯）時沿用上一次讀到的正確內容並記 error，不會讓所有綁頻道的功能一起停。
 
     **寫**：一律 `update_config`。寫入前重讀磁碟上最新的內容、只套用這次的變動、安全寫入（暫存檔換名，每天第一次
-    改寫前備份到 `/logs/config_backup`）。以前是拿 5 分鐘快取裡的整份設定寫回：使用者手改後 5 分鐘內有人從
+    改寫前備份到 `/logs/config_backup`）；底下走 `utils.safe_write.update_text`（同一個檔在行程內排隊、換名前再比一次）。以前是拿 5 分鐘快取裡的整份設定寫回：使用者手改後 5 分鐘內有人從
     Discord 存任何設定，手改的內容就被舊快取蓋掉；檔案壞掉時更會寫成只剩一個 key。
     """
     DEFAULT_ID = 1234567890  # 預設佔位符 ID
-    #: {config_file: (修改時間 ns, 設定)}
-    #: 同一個行程裡的寫入排隊（讀檔、改、寫回這三步不能交錯）
-    _write_lock = threading.Lock()
     BACKUP_DIR = str(LOGS_DIR / "config_backup")
     BACKUP_KEEP = 14
 
@@ -167,27 +162,27 @@ class ChannelConfig:
 
     @staticmethod
     def _update_sync(apply, config_file: str, caller: str) -> dict:
-        with ChannelConfig._write_lock:
-            path = Path(config_file)
-            # 檔案不見（被刪、編輯器存檔換名的瞬間）也拒絕：當成空的寫回去，整份設定就只剩這次改的那一項
-            if not path.exists():
-                raise ConfigWriteError(f"{config_file} 不存在，沒有寫入")
+        written: dict = {}
+
+        def transform(raw: str) -> str:
             try:
-                config = json.loads(path.read_text(encoding="utf-8"))
-            except Exception as e:
+                config = json.loads(raw)
+            except ValueError as e:
                 raise ConfigWriteError(f"{config_file} 格式錯誤，沒有寫入：{e}") from e
             if not isinstance(config, dict):
                 raise ConfigWriteError(f"{config_file} 最外層不是 JSON 物件，沒有寫入")
             apply(config)
-            try:
-                replace_text(path, json.dumps(config, indent=2), backup_dir=ChannelConfig.BACKUP_DIR,
-                             keep=ChannelConfig.BACKUP_KEEP)
-            except OSError as e:
-                # 備份目錄不能寫、磁碟滿：原檔不動，讓呼叫端回覆使用者（不然按了沒反應）
-                raise ConfigWriteError(f"{config_file} 寫入失敗，沒有寫入：{e}") from e
-            hot_files.forget(config_file)   # 剛寫的內容下次讀一定重新載入（修改時間解析度不夠時的保險）
-            logger.info(f"設定檔已寫入: {config_file} (調用者: {caller})")
-            return copy.deepcopy(config)
+            written["config"] = config
+            return json.dumps(config, indent=2)
+
+        try:
+            # 讀最新、換名前再比、檔案不見就拒絕（當成空的寫回去，整份設定就只剩這次改的那一項）都在 update_text
+            update_text(config_file, transform, backup_dir=ChannelConfig.BACKUP_DIR, keep=ChannelConfig.BACKUP_KEEP)
+        except NotWrittenError as e:
+            # 檔案不見、備份目錄不能寫、磁碟滿：原檔不動，讓呼叫端回覆使用者（不然按了沒反應）
+            raise ConfigWriteError(str(e)) from e
+        logger.info(f"設定檔已寫入: {config_file} (調用者: {caller})")
+        return copy.deepcopy(written["config"])
 
     @staticmethod
     async def update_config(apply, config_file=CONFIG_FILE, caller="unknown") -> dict:

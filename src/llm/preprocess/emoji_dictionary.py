@@ -18,13 +18,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from pathlib import Path
 
 from sys_settings.paths import settings_file
 from typing import Optional
 
 from utils import hot_files
-from utils.safe_write import replace_text
+from utils.safe_write import update_text
 
 logger = logging.getLogger(__name__)
 
@@ -94,23 +93,22 @@ def fill(name: str, description: str, category: Optional[str], *, backup_dir: st
     - 名稱不在檔裡 → 加到檔尾 AI 專區
     寫入前一刻重讀檔案，只動那一行，其他行原樣保留。
     """
-    path = Path(EMOJI_DICT_PATH)
-    raw = path.read_text(encoding="utf-8")
-    lines = raw.split("\n")
-    for i, line in enumerate(lines):
-        entry = parse_line(line)
-        if entry is None or entry.name != name:
-            continue
-        if not entry.needs_description:
-            return False
-        kept = entry.category or (entry.description.strip().lower() or None)
-        lines[i] = _format(name, description, kept or category)
-        break
-    else:
-        lines = _append_to_ai_section(lines, _format(name, description, category))
-    replace_text(path, "\n".join(lines), backup_dir=backup_dir, keep=backup_keep)
-    hot_files.forget(path)
-    return True
+    def transform(raw: str) -> Optional[str]:
+        lines = raw.split("\n")
+        for i, line in enumerate(lines):
+            entry = parse_line(line)
+            if entry is None or entry.name != name:
+                continue
+            if not entry.needs_description:
+                return None
+            kept = entry.category or (entry.description.strip().lower() or None)
+            lines[i] = _format(name, description, kept or category)
+            break
+        else:
+            lines = _append_to_ai_section(lines, _format(name, description, category))
+        return "\n".join(lines)
+
+    return update_text(EMOJI_DICT_PATH, transform, backup_dir=backup_dir, keep=backup_keep).written
 
 
 def _format(name: str, description: str, category: Optional[str]) -> str:

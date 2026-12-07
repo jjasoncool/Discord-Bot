@@ -9,6 +9,8 @@
   - 問題用哪個：呼叫端給了使用者的原句就用原句（reranker 是拿自然語言問句訓練的），沒給才用查詢字
   - 排 GPU 的隊（`gpu_gate.gpu_exclusive_sync`），最多等這次搜尋剩下的等待額度（`max_wait_seconds`，
     沒給就用 `query_gpu_wait_seconds`）；等不到或出錯就丟例外，搜尋照原本的名次（見 `index.SearchIndex._rerank`）
+  - 模型名稱與載入選項在拿到閘門之後才讀：search-mcp 是另一個行程，bot 記下的「換下來的模型」管不到它，等閘門的期間
+    主控台換了重排模型時照舊名送，後端會把換下來的那顆載回來
 """
 from __future__ import annotations
 
@@ -69,21 +71,23 @@ class HttpReranker:
 
     def rerank(self, query: str, passages: Sequence[str], *,
                max_wait_seconds: Optional[float] = None) -> list[float]:
-        model, options = self._fixed_model, None
-        if model is None or self._client is None:
-            settings, runtime = self._settings()
-            model = model or runtime.rerank_model
-            profile = runtime.backends.get(runtime.backend)
-            options = profile.model_load_options.get(model) if profile is not None and model else None
-            if self._client is None:
-                from llm.client.http_client import LlmHttpClient
-                from llm.client.backend_admin import admin_for
+        if self._client is None:
+            from llm.client.http_client import LlmHttpClient
+            from llm.client.backend_admin import admin_for
 
-                self._client = LlmHttpClient(base_url=settings.llm_base_url, timeout=60.0,
-                                             admin=admin_for(runtime.backend, settings.llm_base_url))
-        if not model:
-            raise RuntimeError("沒有設定 rerank_model（llm_runtime_config.json）")
+            settings, runtime = self._settings()
+            self._client = LlmHttpClient(base_url=settings.llm_base_url, timeout=60.0,
+                                         admin=admin_for(runtime.backend, settings.llm_base_url))
         with self._gate(max_wait_seconds=self.max_wait_seconds if max_wait_seconds is None else max_wait_seconds):
+            # 拿到閘門之後才讀模型名稱與載入選項：等閘門的期間主控台可能換了重排模型，照舊名送會讓後端把換下來的那顆載回來
+            model, options = self._fixed_model, None
+            if model is None:
+                _, runtime = self._settings()
+                model = runtime.rerank_model
+                profile = runtime.backends.get(runtime.backend)
+                options = profile.model_load_options.get(model) if profile is not None and model else None
+            if not model:
+                raise RuntimeError("沒有設定 rerank_model（llm_runtime_config.json）")
             if options and self._client.admin is not None:
                 # 跟 embedding 一樣：後端要用對的載入參數（例如固定在哪一張卡）
                 self._client.admin.ensure_loaded(model=model, options=options)

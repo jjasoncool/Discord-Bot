@@ -67,7 +67,7 @@ from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
-from services import claude_documents, claude_usage, llm_proxy, llm_service, notify_server
+from services import claude_documents, claude_usage, llm_proxy, llm_service, model_residency, notify_server
 from services.hermes_jobs import HermesJobs
 from services.llm_proxy import ClaudeRelay
 from services.events import event_scheduler
@@ -85,7 +85,7 @@ from utils.discord_members import bot_owner_id, home_guild, no_home_guild_reason
 from utils.owner_alerts import RetestResult, Status
 from utils.discord_content import edit_screen, guarded_screen
 from utils.utils import ChannelConfig, safe_send_interaction_message
-from commands.admin_console import back_button, screen_box, screen_view
+from commands.admin_console import ConsoleButton, back_button, screen_box, screen_view
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +97,8 @@ STATUS_REFRESH_ID = "owner:status:refresh"
 _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
-KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
+KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, model_residency.ALERT_KIND, "gpu_lock",
+              "pgvector", "telegram_scraper",
               "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget",
               ambient_reply.ALERT_KIND, "knowledge", "backup", "foreign_guilds", "settings")
 #: 全部重測時排在最後的幾項：它們的重測會拿顯示卡，排在前面的話其他項目都得等（模型後端最後）
@@ -488,7 +489,7 @@ def _askai_cog(bot):
 
 def image_read_status(bot) -> Status:
     """只讀現況（開關、設定、讀圖核心手上的停用時間與每分鐘檢查記下的讀字模型），不打網路、不動警報；讀字模型不在、出過錯、
-    自己載回失敗、存放出錯的警報由讀圖那邊發，面板會自動標色。開關關掉之後留著的警報，在重測或下一次 /askai 時解除。"""
+    存放出錯的警報由讀圖那邊發，面板會自動標色；不在時接一句模型常駐的現況（勾了沒、等什麼、停用中）。開關關掉之後留著的警報，在重測或下一次 /askai 時解除。"""
     if switches.current().askai_image_read_mode == "off":
         return Status("ok", "開關 off：/askai 不讀文章裡的圖")
     if switches.current().askai_intel_search_mode != "on":
@@ -507,23 +508,18 @@ def image_read_status(bot) -> Status:
     watch = reader.ocr_watch() if reader is not None else None
     if watch is None or watch.checked_at is None:
         return Status("ok", f"讀字模型 {model}；每分鐘查一次在不在，這個行程還沒查過")
-    autoload = switches.current().ocr_autoload_mode == "on"
-    stopped = f"自己載回失敗（{watch.stopped}），自動載入停用中，修好後按重測" if autoload and watch.stopped else ""
     if watch.state == "unknown":
-        return Status("watch", f"{_stamp(watch.checked_at)} 查不到後端載著哪些模型，不知道讀字模型 {model} 在不在"
-                               + (f"；{stopped}" if stopped else ""))
+        return Status("watch", f"{_stamp(watch.checked_at)} 查不到後端載著哪些模型，不知道讀字模型 {model} 在不在")
     if watch.state == "absent":
         since = watch.missing_since or watch.checked_at
         head = (f"讀字模型 {model} 不在（{_stamp(since)} 起、約 {int(max(0, watch.checked_at - since) // 60)} 分鐘），"
                 "讀圖由主模型代讀；")
-        if stopped:
-            return Status("alert", head + stopped)
-        if not autoload:
-            return Status("watch", head + "自動載入關著（ocr_autoload_mode），要用請在後端載入")
-        return Status("watch", head + (f"自動載入：{watch.waiting}" if watch.waiting else "自動載入：守門過了就載"))
+        owner = bot.get_cog("OwnerAlertCommands") if hasattr(bot, "get_cog") else None
+        residency = getattr(owner, "residency", None)
+        note = residency.describe(model) if residency is not None else ""
+        return Status("watch", head + (note or "模型常駐沒有在運作"))
     pin = {True: "、已釘選", False: "、沒釘選"}.get(watch.pinned, "")
-    text = f"讀字模型 {model} 在（行程 {watch.pid if watch.pid is not None else '?'}{pin}，{_stamp(watch.checked_at)} 查）"
-    return Status("watch", f"{text}；{stopped}") if stopped else Status("ok", text)
+    return Status("ok", f"讀字模型 {model} 在（行程 {watch.pid if watch.pid is not None else '?'}{pin}，{_stamp(watch.checked_at)} 查）")
 
 
 async def image_read_retest(bot, key: str) -> RetestResult:
@@ -1083,8 +1079,8 @@ async def render_status(*, expanded: bool = False, headline: str = "") -> discor
     box.add_item(discord.ui.Separator())
     shown = [(spec, status, key) for spec, status, key in rows if expanded or status.level != "ok"]
     hidden = [(spec, status, key) for spec, status, key in rows if not expanded and status.level == "ok"]
-    # 元件預算：容器 1＋標題 1＋分隔 2＋頁尾 1＋兩排按鈕 2＋最多 6 顆＝13，收合那列 3，每一項（Section＋文字＋按鈕）3
-    fixed = 13 + (3 if hidden else 0)
+    # 元件預算：容器 1＋標題 1＋分隔 2＋頁尾 1＋兩排按鈕 2＋最多 7 顆＝14，收合那列 3，每一項（Section＋文字＋按鈕）3
+    fixed = 14 + (3 if hidden else 0)
 
     def cost(plain: set) -> int:
         return fixed + sum(1 if spec.kind in plain else 3 for spec, _, _ in shown)
@@ -1138,6 +1134,7 @@ async def render_status(*, expanded: bool = False, headline: str = "") -> discor
     return screen_view(box, top_row, [
         StatusButton("details", expanded, label="看詳細"),
         StatusButton("maintenance", expanded, label="跑今天的 04:00 維護"),
+        ConsoleButton("models", label="模型"),
         back_button(),
     ])
 
@@ -1299,6 +1296,9 @@ async def retest_all(interaction: discord.Interaction, *, expanded: bool = False
             if spec.kind == lemonade_admin.ALERT_KIND and cog is not None:
                 # 全部重測只是看看：模型後端只探測，不清自癒紀錄與放棄名單（那是它那一列「重測」才做的事）
                 result = await cog.probe_lemonade()
+            elif spec.kind == model_residency.ALERT_KIND and cog is not None:
+                # 模型常駐只看現況、不解除停用：原因還沒排除前又自己載一次，可能再清空全部模型
+                result = await cog.look_residency()
             else:
                 result = await owner_alerts.retest(spec.kind, key)
         except Exception as exc:  # 邊界：一項重測出錯不能讓整輪停住，寫成那項還是壞
@@ -1315,7 +1315,7 @@ async def retest_all(interaction: discord.Interaction, *, expanded: bool = False
     if bad:
         line += f"（{'、'.join(bad)}）"
     if cog is not None:
-        line += "；模型後端只探測、沒清自癒紀錄"
+        line += "；模型後端只探測、沒清自癒紀錄；模型常駐只看現況、沒解除停用"
         await cog.close_resolved_dms()
     try:
         await edit_screen(interaction, view=await render_status(expanded=expanded, headline=line))

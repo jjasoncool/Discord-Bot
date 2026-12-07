@@ -16,8 +16,11 @@
    把主模型載回來擠格子）；換入的順序、同時段的請求共用一次、換不進來時請求不送且主模型照樣載回、
    暫停期內不再換、排在後面的主模型請求等主模型載回才送。
 
-5. **載回讀字模型（`load_ocr_model`）拿著閘門、只送一次。** 照設定檔的載入參數、不存進後端；先讀一張小圖確認（不自癒）
-   再釘選；進閘門後它已經在、或該在的模型不在就不送；載入失敗不重試、列出跟著不見的模型；等不到閘門回 busy、不送。
+6. **拿著閘門的後端會話（`held_backend`）。** 進入要拿到閘門（持有者 `models:` 開頭，/askai 排隊提示認得）、等這個行程的載入
+   做完、先清換入殘留；等不到丟 GpuBusy；後端不能載入釘選丟 unsupported；離開閘門後再叫方法丟錯。載入不存、不帶釘選，
+   逾時後等到出現＝appeared_late、到期限沒出現＝timeout；卸載 404 不算錯；對話題送之前那顆不在就不送、帶工具、強度照那顆收的換；
+   載入參數有讀字的那份就用那份、其次一般的、都沒有回 None；被取消時等管理 API 與寫設定檔做完才放閘門；
+   最壞情況（載入逾時、等到前進的期限、收拾也等滿）拿著閘門不超過總時限。
 
 執行：
     cd src && python -m unittest test.test_gpu_gate -v
@@ -509,6 +512,9 @@ class _SwapBackend:
         self.load_then_timeout: set[str] = set()
         #: 給了就讓確認載入卡在執行緒裡，等它被 set 才做完
         self.ensure_gate = None
+        #: 給了就讓 `load_gate_model` 的載入卡在執行緒裡，等它被 set 才做完
+        self.load_gate = None
+        self.load_gate_model = ""
         self.hold: asyncio.Event | None = None
         self.chat_started = asyncio.Event()
         self.admin = self
@@ -520,6 +526,8 @@ class _SwapBackend:
 
     def load(self, *, model_name: str, recipe_options: dict, timeout: float, save_options: bool = True) -> None:
         self.events.append(("load", model_name, dict(recipe_options), save_options, gate.current_owner()))
+        if self.load_gate is not None and model_name == self.load_gate_model:
+            self.load_gate.wait(5)
         if model_name in self.fail_load:
             raise LlmAPIError("HTTP 500", status=500, detail='{"error": {"message": "llama-server failed to start"}}')
         self.loaded.add(model_name)
@@ -834,6 +842,41 @@ class ModelSwapTests(_GateTestCase):
         self.assertFalse(gate.stream_busy())
         self.assertIn(("ensured", "main"), backend.events)
 
+    async def test_a_cancelled_swap_round_keeps_the_gate_until_the_load_finishes(self):
+        """換入那一輪被取消（bot 停機）時載入還在執行緒裡：等它做完才放閘門，不然下一個拿閘門的會在模型載到一半時動模型。"""
+        import threading
+        backend = _SwapBackend()
+        backend.load_gate, backend.load_gate_model = threading.Event(), "small"
+        caller = asyncio.create_task(_ask(_swap_service(backend), "small"))
+        for _ in range(200):
+            if [e for e in backend.of("load") if e[1] == "small"]:
+                break
+            await asyncio.sleep(0.01)
+        llm_service._SWAP_ROUNDS["small"].cancel()
+        await asyncio.sleep(0.05)
+        self.assertEqual(gate.current_owner(), "swap:small", "載入還在跑，閘門不能先放")
+        backend.load_gate.set()
+        with self.assertRaises((asyncio.CancelledError, llm_service.ModelSwapError)):
+            await asyncio.wait_for(caller, timeout=5)
+        for _ in range(100):
+            if gate.current_owner() is None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNone(gate.current_owner())
+
+    async def test_a_replaced_swap_in_model_round_sends_back_without_swapping(self):
+        """排進舊審核模型換入隊伍的請求：那顆在拿到閘門前被設定檔換掉了，這一輪不換、全部丟 ModelRetired（呼叫端改用主模型）。"""
+        from sys_settings.llm_settings import Replaced
+        backend = _SwapBackend()
+        retired = Replaced("small", None, ("moderation_model",), 0.0)
+        with mock.patch.object(llm_service, "replaced_model", lambda name, path=None: retired if name == "small" else None):
+            with self.assertRaises(llm_service.ModelRetired) as caught:
+                await asyncio.wait_for(_ask(_swap_service(backend), "small"), timeout=5)
+        self.assertEqual("model_swap", caught.exception.kind)
+        self.assertEqual([], backend.of("load"), "沒換：主模型沒卸、舊的沒載")
+        self.assertEqual([], backend.of("unload"))
+        self.assertEqual([], backend.of("chat"))
+
     async def test_tool_round_does_not_resend_after_a_swap_failure(self):
         backend = _SwapBackend()
         backend.fail_load = {"small"}
@@ -888,176 +931,186 @@ class SwapCapabilityContractTests(unittest.TestCase):
             self.assertTrue(admin.busy())
 
 
-class _OcrBackend(_SwapBackend):
-    """假的 Lemonade 加上 health 一次看全部（pid、pinned）與釘選；`wipe_on_fail` 照這版後端：載入失敗就卸掉全部。"""
+class _HeldBackend(_SwapBackend):
+    """`_SwapBackend` 加上會話要的 inventory、pin、verify、busy；`load_seconds` 給了就讓載入在假時鐘上花那麼久再逾時。"""
 
-    def __init__(self, loaded=("main", "emb")) -> None:
-        super().__init__(loaded)
-        self.pinned: set[str] = set()
-        self.fail_pin = False
-        self.wipe_on_fail = True
-        self.health_down = False
+    def __init__(self, loaded=("main", "ocr"), **kwargs):
+        super().__init__(loaded, **kwargs)
+        self.clock = None
+        self.load_seconds = None
+        self.busy_until = 0.0
+        self.appear_after = None   # 載入逾時後，假時鐘到了這個時刻才在 health 出現
 
-    def loaded_models(self):
-        if self.health_down:
-            return None
-        return {name: {"pid": 100 + len(name), "pinned": name in self.pinned} for name in sorted(self.loaded)}
+    def inventory(self, *, available=False):
+        from llm.client.http_client import BackendInventory, LoadedModel
+        self.events.append(("inventory", gate.current_owner()))
+        now = self.clock.now() if self.clock else 0.0
+        names = set(self.loaded)
+        if self.appear_after is not None and now >= self.appear_after:
+            names.add(self.late)
+        return BackendInventory(loaded={n: LoadedModel(n, "llm", 1, False, True, True, {}, {"model_name": n}) for n in names})
 
-    def load(self, *, model_name: str, recipe_options: dict, timeout: float, save_options: bool = True) -> None:
-        if model_name in self.fail_load and self.wipe_on_fail:
-            self.loaded.clear()
-        super().load(model_name=model_name, recipe_options=recipe_options, timeout=timeout, save_options=save_options)
+    def load(self, *, model_name, recipe_options, timeout, save_options=True):
+        self.events.append(("load", model_name, dict(recipe_options), save_options, gate.current_owner()))
+        if self.load_seconds is not None:
+            self.clock._now += min(timeout, self.load_seconds)
+            self.late = model_name
+            raise LlmTimeoutError("load timed out")
+        if model_name in self.fail_load:
+            raise LlmAPIError("HTTP 500", status=500)
+        self.loaded.add(model_name)
 
-    def pin(self, *, model: str, timeout: float = 30.0) -> None:
-        self.events.append(("pin", model, gate.current_owner()))
-        if self.fail_pin:
-            raise LlmAPIError("HTTP 400", status=400)
-        self.pinned.add(model)
+    def pin(self, *, model, pinned=True, timeout=30.0):
+        self.events.append(("pin", model, pinned, gate.current_owner()))
 
+    def verify(self, *, model, kind):
+        self.events.append(("verify", model, kind))
 
-_OCR_OPTIONS = {"ctx_size": 8192, "llamacpp_args": "--spec-type none --parallel 1", "llamacpp_device": "vulkan1",
-                "merge_args": False}
-
-
-def _ocr_service(backend: _OcrBackend, *, options=None) -> LLMService:
-    config = LLMRuntimeConfig(
-        backend="lemonade", model="main", embed_model="emb", ocr_model="ocr",
-        backends={"lemonade": BackendProfile(model_load_options={"main": {"ctx_size": 65536}},
-                                             ocr_load_options={"ocr": _OCR_OPTIONS} if options is None else options)},
-    )
-    svc = _swap_service(backend, config)
-    svc.verified = []
-
-    async def probe_chat(target, *, messages, max_tokens, self_heal, runtime, limit):
-        backend.events.append(("verify", target, gate.current_owner(), self_heal, target in backend.loaded))
-        svc.verified.append(messages)
-        if getattr(backend, "verify_error", None) is not None:
-            raise backend.verify_error
-    svc._probe_chat = probe_chat  # type: ignore[method-assign]
-    return svc
+    def busy(self):
+        return self.clock is not None and self.clock.now() < self.busy_until
 
 
-_TINY = [{"role": "user", "content": [{"type": "text", "text": "小圖"}]}]
+def _held_config(**extra) -> LLMRuntimeConfig:
+    return LLMRuntimeConfig(
+        backend="lemonade", model="main", embed_model="emb", ocr_model="ocr", moderation_model="small",
+        reasoning_effort="xhigh", reasoning_efforts={"main": ["medium"]},
+        backends={"lemonade": BackendProfile(
+            model_load_options={"main": {"ctx_size": 65536}, "small": {"ctx_size": 4096}},
+            swap_in_models=["small"],
+            ocr_load_options={"ocr": {"ctx_size": 8192, "llamacpp_device": "vulkan1", "merge_args": False}})},
+        **extra)
 
 
-async def _load_ocr(svc: LLMService, *, require=("main", "emb"), gate_seconds: float = 2.0):
-    return await asyncio.wait_for(svc.load_ocr_model(verify_messages=_TINY, require=require, gate_seconds=gate_seconds,
-                                                     load_timeout=30.0, verify_timeout=5.0), timeout=5)
+class HeldBackendTests(_GateTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.clock = FakeClock(1000.0)
+        for name, value in (("_swap_clock", self.clock.now), ("_swap_sleep", self.clock.sleep)):
+            patcher = mock.patch.object(llm_service, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.backend = _HeldBackend()
+        self.backend.clock = self.clock
+        self.svc = _swap_service(self.backend, _held_config())
 
+    async def test_enters_with_the_gate_waits_for_loading_and_clears_swap_leftovers_first(self):
+        self.backend.loaded.add("small")
+        self.backend.busy_until = 1010.0
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            self.assertEqual("models:test", gate.current_owner())
+            self.assertTrue(llm_service.model_swap_in_progress(), "排隊提示認得 models: 開頭")
+            self.assertGreaterEqual(self.clock.now(), 1010.0, "等這個行程的載入做完才動")
+            self.assertEqual([("unload", "small", "models:test")], self.backend.of("unload"), "先清換入殘留")
+            self.assertEqual(session.deadline - session.forward_deadline, llm_service._RESIDENCY.restore_reserve_seconds)
+        self.assertIsNone(gate.current_owner())
+        with self.assertRaises(RuntimeError):
+            await session.unload("main")
 
-class OcrLoadTests(_GateTestCase):
-    """`LLMService.load_ocr_model`：每分鐘的檢查把讀字模型載回來的那一步。"""
+    async def test_a_backend_busy_until_the_deadline_is_gpu_busy(self):
+        self.backend.busy_until = 10 ** 9
+        with self.assertRaises(gate.GpuBusy):
+            async with self.svc.held_backend("models:test", gate_seconds=5):
+                self.fail("不該進來")
 
-    async def test_loads_inside_the_gate_without_saving_then_verifies_then_pins(self):
-        backend = _OcrBackend()
-        svc = _ocr_service(backend)
-        result = await _load_ocr(svc)
-        self.assertEqual((result.outcome, result.pinned, result.pid), ("loaded", True, 103), result.detail)
-        owner = llm_service.OCR_LOAD_OWNER
-        self.assertEqual(backend.events, [
-            ("load", "ocr", _OCR_OPTIONS, False, owner),            # 設定檔的參數、不存進後端、拿著閘門
-            ("verify", "ocr", owner, False, True),                  # 讀一張小圖確認（不自癒）
-            ("pin", "ocr", owner),                                  # 最後才釘
-        ])
-        self.assertEqual(svc.verified, [_TINY])
+    async def test_a_backend_that_cannot_pin_is_unsupported(self):
+        self.backend.pin = None
+        with self.assertRaises(LlmAPIError) as caught:
+            async with self.svc.held_backend("models:test", gate_seconds=5):
+                pass
+        self.assertEqual("unsupported", caught.exception.kind)
 
-    async def test_a_leftover_swap_model_is_unloaded_first_so_nothing_gets_pushed_out(self):
-        backend = _OcrBackend(loaded=("main", "emb", "small"))
-        config = LLMRuntimeConfig(
-            backend="lemonade", model="main", embed_model="emb", ocr_model="ocr", moderation_model="small",
-            backends={"lemonade": BackendProfile(swap_in_models=["small"], ocr_load_options={"ocr": _OCR_OPTIONS})})
-        svc = _ocr_service(backend)
-        svc._load_runtime_config_cached = lambda: config  # type: ignore[method-assign]
-        result = await _load_ocr(svc)
-        self.assertEqual(result.outcome, "loaded")
-        self.assertEqual([e[:2] for e in backend.events][:2], [("unload", "small"), ("load", "ocr")])
+    async def test_load_does_not_save_or_pin_and_unload_404_is_fine(self):
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            sent = await session.load("gemma", options={"ctx_size": 1}, until=session.forward_deadline)
+            self.assertEqual("loaded", sent.outcome)
+            self.assertFalse(await session.unload("not-there"))
+        load = [e for e in self.backend.of("load") if e[1] == "gemma"][0]
+        self.assertEqual((load[2], load[3]), ({"ctx_size": 1}, False), "不存進後端、不帶釘選")
 
-    async def test_already_back_is_not_loaded_again(self):
-        backend = _OcrBackend(loaded=("main", "emb", "ocr"))
-        result = await _load_ocr(_ocr_service(backend))
-        self.assertEqual(result.outcome, "present")
-        self.assertEqual(backend.events, [])
+    async def test_a_load_that_times_out_waits_for_it_to_appear_until_the_deadline(self):
+        self.backend.load_seconds = 180
+        self.backend.appear_after = 1000 + 180 + 30
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            sent = await session.load("gemma", options=None, until=session.forward_deadline)
+        self.assertEqual("appeared_late", sent.outcome)
+        self.backend.appear_after = None
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            sent = await session.load("gemma", options=None, until=session.forward_deadline)
+            self.assertEqual("timeout", sent.outcome)
+            self.assertLessEqual(self.clock.now(), session.forward_deadline + 0.001)
 
-    async def test_required_models_missing_or_unknown_state_sends_nothing(self):
-        for loaded, word in ((("emb",), "main"), (("main",), "emb")):
-            with self.subTest(missing=word):
-                backend = _OcrBackend(loaded=loaded)
-                result = await _load_ocr(_ocr_service(backend))
-                self.assertEqual(result.outcome, "blocked")
-                self.assertIn(word, result.detail)
-                self.assertEqual(backend.events, [], "該在的不在（後端可能剛被清空）：不送載入")
-        backend = _OcrBackend()
-        backend.health_down = True
-        self.assertEqual((await _load_ocr(_ocr_service(backend))).outcome, "blocked")
-        self.assertEqual(backend.events, [])
+    async def test_worst_case_holds_the_gate_no_longer_than_the_total_limit(self):
+        """載入逾時、等到前進的期限、收拾的載入也逾時等到最後：拿著閘門不超過總時限。"""
+        self.backend.load_seconds = 10 ** 6
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            started = session.started
+            await session.load("new", options=None, until=session.forward_deadline)
+            await session.load("old", options=None, until=session.deadline)
+            await session.load("other", options=None, until=session.deadline)
+            await session.unload("new")
+        self.assertLessEqual(self.clock.now() - started, llm_service._RESIDENCY.gate_hold_max_seconds + 0.001)
 
-    async def test_failed_load_is_sent_once_and_lists_what_vanished(self):
-        backend = _OcrBackend(loaded=("main", "emb", "rerank"))
-        backend.fail_load.add("ocr")
-        result = await _load_ocr(_ocr_service(backend))
-        self.assertEqual(result.outcome, "failed")
-        self.assertIn("llama-server failed to start", result.detail, "原因帶後端講的那句話")
-        self.assertEqual(result.vanished, ("emb", "main", "rerank"))
-        self.assertEqual([e[0] for e in backend.events], ["load"], "只送一次、不重試、不驗證、不釘")
+    async def test_reply_is_not_sent_to_a_model_that_is_not_loaded(self):
+        sent = []
 
-    async def test_failed_load_that_wipes_nothing_says_so(self):
-        backend = _OcrBackend()
-        backend.fail_load.add("ocr")
-        backend.wipe_on_fail = False
-        result = await _load_ocr(_ocr_service(backend))
-        self.assertEqual((result.outcome, result.vanished), ("failed", ()))
+        async def probe_chat(target, **kwargs):
+            sent.append((target, kwargs))
+            return {"choices": [{"message": {"content": "ok"}}]}
+        self.svc._probe_chat = probe_chat
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            with self.assertRaises(LlmAPIError) as caught:
+                await session.reply("gone", messages=[{"role": "user", "content": "x"}], think=None,
+                                    reasoning_effort=None, max_tokens=8, timeout=30)
+            self.assertEqual("not_loaded", caught.exception.kind)
+            tools = [{"type": "function", "function": {"name": "weather"}}]
+            await session.reply("main", messages=[{"role": "user", "content": "x"}], think=None, reasoning_effort="low",
+                                max_tokens=8, timeout=30, tools=tools)
+        self.assertEqual(["main"], [target for target, _ in sent])
+        self.assertEqual(tools, sent[0][1]["tools"])
+        self.assertFalse(sent[0][1]["self_heal"], "不自癒")
 
-    async def test_loaded_but_unreadable_fails_without_pinning(self):
-        backend = _OcrBackend()
-        backend.verify_error = LlmAPIError("HTTP 500", status=500, detail='{"error": {"message": "ErrorDeviceLost"}}')
-        result = await _load_ocr(_ocr_service(backend))
-        self.assertEqual(result.outcome, "failed")
-        self.assertIn("讀不了一張小圖", result.detail)
-        self.assertNotIn("pin", [e[0] for e in backend.events])
+    async def test_load_options_prefer_the_ocr_ones_then_the_normal_ones(self):
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            self.assertEqual("vulkan1", session.options_for("ocr")["llamacpp_device"])
+            self.assertEqual({"ctx_size": 65536}, session.options_for("main"))
+            self.assertEqual({"ctx_size": 4096}, session.options_for("user.small"))
+            self.assertIsNone(session.options_for("gemma"), "都沒有：照後端存著的")
 
-    async def test_pin_failure_still_counts_as_loaded(self):
-        backend = _OcrBackend()
-        backend.fail_pin = True
-        result = await _load_ocr(_ocr_service(backend))
-        self.assertEqual((result.outcome, result.pinned), ("loaded", False))
-        self.assertIn("釘選失敗", result.detail)
+    def test_options_match_like_the_backend(self):
+        loaded = {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 6 -ts 55,45 --spec-type draft-mtp --parallel 1",
+                  "llamacpp_device": "Vulkan0,Vulkan1"}
+        self.assertTrue(llm_service.options_match(loaded, {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 6 -ts 55,45"}))
+        self.assertFalse(llm_service.options_match(loaded, {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 3"}))
+        self.assertFalse(llm_service.options_match(loaded, {"ctx_size": 4096}))
+        self.assertTrue(llm_service.options_match(loaded, {"llamacpp_device": "vulkan0,vulkan1"}))
+        self.assertTrue(llm_service.options_match(loaded, None), "不帶參數＝照後端存著的")
+        self.assertNotEqual(llm_service.options_fingerprint({"ctx_size": 1}), llm_service.options_fingerprint({"ctx_size": 2}))
+        self.assertEqual(llm_service.options_fingerprint(None, {"ctx_size": 3}), llm_service.options_fingerprint({"ctx_size": 3}))
 
-    async def test_busy_gate_means_busy_and_nothing_sent(self):
-        backend = _OcrBackend()
-        async with gate.gpu_exclusive("persona"):
-            result = await _load_ocr(_ocr_service(backend), gate_seconds=0.05)
-        self.assertEqual(result.outcome, "busy")
-        self.assertEqual(backend.events, [])
+    async def test_a_cancelled_config_write_finishes_before_the_gate_is_released(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
 
-    async def test_backend_still_loading_something_else_is_waited_for(self):
-        backend = _OcrBackend()
-        busy = iter([True, True, False])
-        backend.busy = lambda: next(busy, False)
-        with mock.patch.object(llm_service, "_swap_sleep", lambda _s: asyncio.sleep(0)):
-            result = await _load_ocr(_ocr_service(backend))
-        self.assertEqual(result.outcome, "loaded")
-        backend = _OcrBackend()
-        backend.busy = lambda: True
-        clock = iter(range(0, 100000, 100))
-        with mock.patch.object(llm_service, "_swap_clock", lambda: next(clock)), \
-                mock.patch.object(llm_service, "_swap_sleep", lambda _s: asyncio.sleep(0)):
-            result = await _load_ocr(_ocr_service(backend))
-        self.assertEqual(result.outcome, "busy")
-        self.assertEqual(backend.events, [], "一直在載別的就不送")
+        def slow_write(**kwargs):
+            started.set()
+            release.wait(5)
+            return "written"
 
-    async def test_without_its_load_options_or_a_backend_that_can_load_nothing_is_sent(self):
-        backend = _OcrBackend()
-        result = await _load_ocr(_ocr_service(backend, options={}))
-        self.assertEqual(result.outcome, "blocked")
-        self.assertIn("ocr_load_options", result.detail)
-        backend = _OcrBackend()
-        backend.pin = None
-        self.assertEqual((await _load_ocr(_ocr_service(backend))).outcome, "blocked")
-        self.assertEqual(backend.events, [])
+        async def hold():
+            async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+                with mock.patch.object(llm_service, "update_llm_runtime_config", slow_write):
+                    await session.write_config([], expect=None)
 
-    def test_lemonade_admin_offers_what_the_ocr_load_looks_for(self):
-        for name in ("load", "pin", "loaded_models", "recent_trouble", "busy"):
-            self.assertTrue(callable(getattr(LemonadeAdmin, name, None)), name)
+        task = asyncio.create_task(hold())
+        await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=10)
+        self.assertTrue(started.is_set(), "寫入的執行緒沒有開始")
+        task.cancel()
+        await asyncio.sleep(0.05)
+        self.assertEqual("models:test", gate.current_owner(), "寫到一半不放閘門")
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        self.assertIsNone(gate.current_owner())
 
 
 class SwapConfigTests(unittest.TestCase):

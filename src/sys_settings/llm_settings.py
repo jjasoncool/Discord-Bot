@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shlex
+import threading
+import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Sequence, Tuple
+from typing import Any, Callable, Literal, Optional, Sequence, Tuple
 from urllib.parse import quote_plus
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sys_settings.paths import LOGS_DIR, SYS_SETTINGS_DIR, prompt_file
+from utils.safe_write import JsonChange, NotWrittenError, edit_json_text, update_text
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,12 @@ def fit_reasoning_effort(wanted: str | None, accepted: Sequence[str] | None) -> 
 
 #: 可熱更新的模型設定檔（哪個後端、哪些模型、Claude 的清單與價格）
 LLM_RUNTIME_CONFIG_PATH = str(SYS_SETTINGS_DIR / "llm_runtime_config.json")
+
+
+def model_key(name: str | None) -> str:
+    """比對本地模型名稱用的鍵：去掉前後空白與自己登記的模型前面的 `user.`。設定檔裡審核模型、換入清單寫的是帶 `user.` 的
+    名稱，後端的 health 與模型清單回的不帶，不經這裡就比不到；設定檔的驗證、後端的狀態、主控台比名稱都用這一份。"""
+    return (name or "").strip().removeprefix("user.").strip()
 
 
 class LLMServiceSettings(BaseSettings):
@@ -250,14 +261,19 @@ class BackendProfile(BaseModel):
       卸掉主模型、載入它、送完、卸掉、載回主模型（同一段時間排隊的請求共用一次換入）。只有能載入與卸載的
       後端做得到，其他後端照一般請求送。不可放主模型、讀字模型（讀字模型要常駐，換入用完就卸掉）。
 
-    `ocr_load_options`：讀字模型（頂層的 `ocr_model`）的載入參數，key 是那顆模型的名稱、value 是 Lemonade 的載入參數。
-      只給開關 `ocr_autoload_mode` 開著時每分鐘的檢查把它載回用（`LLMService.load_ocr_model`，不存進後端的設定）；
-      請求路徑不看它。這版後端載入失敗會把全部模型卸掉，所以設定檔驗證擋寫錯的（見 `_ocr_load_options_are_safe`）。
+    `ocr_load_options`：讀字模型的載入參數，key 是那顆模型的名稱、value 是 Lemonade 的載入參數。有這一筆就表示「這顆要這樣載」，
+      不管它現在是不是讀字模型（主控台清空讀字模型、換讀字模型時留著）：bot 自己載它（模型常駐、主控台）一律照這一份、
+      不存進後端的設定；請求路徑不看它。這版後端載入失敗會把全部模型卸掉，所以設定檔驗證擋寫錯的（見 `_ocr_load_options_are_safe`）。
+
+    `resident_models`：群主勾的常駐模型（名稱照後端清單的 id）：bot 載著、釘選，不見了滿兩分鐘自己載回（`services.model_residency`）。
+      主控台「模型」勾選與取消會改這一欄（只改這一欄的那幾行），群主手改也照樣生效。跟換入清單不能重疊（設定檔驗證擋：
+      換入用完就卸掉、兩分鐘後常駐又載回來）。放在後端的 profile 裡：常駐是那家後端的能力，名稱也是那家的。
     """
 
     extra_body: dict[str, Any] = Field(default_factory=dict)
     model_load_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
     swap_in_models: list[str] = Field(default_factory=list)
+    resident_models: list[str] = Field(default_factory=list)
     ocr_load_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
@@ -449,6 +465,17 @@ class ClaudeConfig(BaseModel):
     documents: ClaudeDocuments = Field(default_factory=ClaudeDocuments)
 
 
+#: 設定檔裡「這件工作用哪顆本地模型」的欄位，照給人看的順序；名稱 → 角色、主控台換角色、換下來的模型都照這一份
+MODEL_ROLE_FIELDS: tuple[str, ...] = (
+    "model", "ambient_model", "personality_model", "ocr_model", "embed_model", "rerank_model", "moderation_model",
+)
+#: 每個角色欄位給人看的名字
+MODEL_ROLE_LABELS: dict[str, str] = {
+    "model": "主模型", "ambient_model": "插話", "personality_model": "人格萃取", "ocr_model": "讀字",
+    "embed_model": "向量", "rerank_model": "重排", "moderation_model": "審核",
+}
+
+
 class LLMRuntimeConfig(BaseModel):
     """LLM 執行時可熱更新設定（後端不限）。
 
@@ -478,18 +505,83 @@ class LLMRuntimeConfig(BaseModel):
     #: 線上模型（Claude API）的模型清單與價格；跟本地後端無關，不是 `backend` 的一種
     claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
 
+    def model_roles(self) -> dict[str, tuple[str, ...]]:
+        """哪顆本地模型擔任哪些角色：名稱（`model_key`）→ 角色欄位（`MODEL_ROLE_FIELDS` 的順序）。人格萃取空著就是跟主模型，
+        算主模型那顆的角色；插話空著是插話關著，不算角色。欄位清單只有這一份：設定檔的驗證、主控台、換下來的模型都照它。"""
+        roles: dict[str, list[str]] = {}
+        for field in MODEL_ROLE_FIELDS:
+            name = getattr(self, field) or ""
+            if field == "personality_model" and not name.strip():
+                name = self.model
+            key = model_key(name)
+            if key:
+                roles.setdefault(key, []).append(field)
+        return {name: tuple(fields) for name, fields in roles.items()}
+
+    def load_options_for(self, name: str | None) -> dict[str, Any] | None:
+        """這顆要用哪份載入參數（目前後端那份 profile）：`ocr_load_options` 有它就用那一份（有這筆就表示這顆要這樣載，不管它現在
+        是不是讀字模型）、其次 `model_load_options`；都沒有回 None（不帶參數、照後端存著的）。名稱照 `model_key` 比。
+        載入、量佔用的指紋、比對載著的參數都照這一條。"""
+        profile = self.backends.get(self.backend)
+        key = model_key(name)
+        if profile is None or not key:
+            return None
+        for table in (profile.ocr_load_options, profile.model_load_options):
+            for listed, options in table.items():
+                if model_key(listed) == key:
+                    return dict(options)
+        return None
+
+    def loads_as_ocr(self, name: str | None) -> bool:
+        """這顆照讀字模型的載法載（`ocr_load_options` 有它）：確認能算時讀一張小白圖。照載法、不照現在的 `ocr_model`：
+        換讀字模型時設定檔要驗過才寫，驗的那一刻 `ocr_model` 還是舊的；清空讀字模型之後再勾它也一樣。"""
+        profile = self.backends.get(self.backend)
+        key = model_key(name)
+        return bool(key) and profile is not None and key in {model_key(listed) for listed in profile.ocr_load_options}
+
+    def resident_models(self) -> list[str]:
+        """目前後端那份常駐清單（照設定檔寫的名字，經 `model_key` 去重、照原順序）。"""
+        profile = self.backends.get(self.backend)
+        seen: set[str] = set()
+        names = []
+        for name in (profile.resident_models if profile is not None else []):
+            key = model_key(name)
+            if key and key not in seen:
+                seen.add(key)
+                names.append(name.strip())
+        return names
+
+    @model_validator(mode="after")
+    def _resident_models_are_not_swapped_in(self) -> "LLMRuntimeConfig":
+        """常駐與換入互相矛盾（換入用完就卸掉、兩分鐘後常駐又載回來）：同一顆兩邊都有就整份不採用、沿用上次讀到的。"""
+        for backend, profile in self.backends.items():
+            swap = {model_key(name) for name in profile.swap_in_models}
+            both = sorted(name for name in profile.resident_models if model_key(name) in swap)
+            if both:
+                raise ValueError(f"backends.{backend}.resident_models 不可放換入清單（swap_in_models）的模型：{both}")
+        return self
+
+    @model_validator(mode="after")
+    def _one_set_of_load_options_per_model(self) -> "LLMRuntimeConfig":
+        """同一顆在 `model_load_options` 與 `ocr_load_options` 都有參數：請求路徑推前者、常駐照後者載，兩份不同後端會一直重載。"""
+        for backend, profile in self.backends.items():
+            ocr = {model_key(name) for name in profile.ocr_load_options}
+            both = sorted(name for name in profile.model_load_options if model_key(name) in ocr)
+            if both:
+                raise ValueError(f"backends.{backend} 的 model_load_options 與 ocr_load_options 不可都有同一顆：{both}")
+        return self
+
     @model_validator(mode="after")
     def _claude_models_stay_out_of_local_fields(self) -> "LLMRuntimeConfig":
         """Claude 的模型填進本地模型的欄位（主模型、插話、讀字…、載入選項、換入清單）就是寫錯：bot 會拿它去叫本地後端，
         Lemonade 載入失敗還會卸掉全部模型。整份不採用、沿用上次讀到的。"""
-        claude = set(self.claude.models)
-        local = {name for name in (self.model, self.embed_model, self.rerank_model, self.moderation_model, self.ocr_model,
-                                   self.personality_model, self.ambient_model) if name}
+        claude = {model_key(name) for name in self.claude.models}
+        local = set(self.model_roles())
         for profile in self.backends.values():
-            local.update(profile.model_load_options)
-            local.update(profile.swap_in_models)
-            local.update(profile.ocr_load_options)
-        wrong = sorted(claude.intersection(name.strip() for name in local))
+            for names in (profile.model_load_options, profile.swap_in_models, profile.ocr_load_options,
+                          profile.resident_models):
+                local.update(model_key(name) for name in names)
+        wrong = sorted(claude.intersection(local))
         if wrong:
             raise ValueError(f"Claude 的模型不可填進本地模型的欄位：{wrong}")
         return self
@@ -507,8 +599,7 @@ class LLMRuntimeConfig(BaseModel):
     @model_validator(mode="after")
     def _ocr_model_has_no_load_options(self) -> "LLMRuntimeConfig":
         """讀字模型寫進載入選項，每次對它的請求都會先推一次載入（還存進後端的設定）；這版後端載入失敗會把所有模型
-        都卸掉，所以讀字模型不在請求路徑上載入：群主在後端的介面載，或開關 `ocr_autoload_mode` 開著時由每分鐘的檢查
-        照 `ocr_load_options` 載。寫了就整份不採用、沿用上次讀到的。"""
+        都卸掉，所以讀字模型不在請求路徑上載入：由模型常駐照 `ocr_load_options` 載。寫了就整份不採用、沿用上次讀到的。"""
         ocr = (self.ocr_model or "").strip()
         if not ocr:
             return self
@@ -520,18 +611,13 @@ class LLMRuntimeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _ocr_load_options_are_safe(self) -> "LLMRuntimeConfig":
-        """讀字模型的載入參數寫錯，bot 自己載入時就會失敗，這版後端載入失敗會把全部模型卸掉：只能放 `ocr_model` 那一顆
-        （它不能換入由 `_swap_in_models_are_extra` 擋）；要明寫 `merge_args: false`（沒寫的話後端會照模型檔自己加參數，讀字模型會被加上它跑不起來的
-        那一項）與 `llamacpp_device`（放哪張卡）；`llamacpp_args` 不能帶後端自己管的旗標（`LEMONADE_MANAGED_FLAGS`）；
-        模型名稱、存不存、釘不釘由 bot 決定、不能寫。寫錯就整份不採用、沿用上次讀到的。"""
-        ocr = (self.ocr_model or "").strip()
+        """讀字模型的載入參數寫錯，bot 自己載入時就會失敗，這版後端載入失敗會把全部模型卸掉：每一筆都要明寫 `merge_args: false`
+        （沒寫的話後端會照模型檔自己加參數，讀字模型會被加上它跑不起來的那一項）與 `llamacpp_device`（放哪張卡）；`llamacpp_args`
+        不能帶後端自己管的旗標（`LEMONADE_MANAGED_FLAGS`）；模型名稱、存不存、釘不釘由 bot 決定、不能寫。寫錯就整份不採用、沿用上次讀到的。
+        不要求那一顆就是現在的 `ocr_model`：主控台取消讀字模型會清空 `ocr_model`，參數照留（下次換回來照它載）。"""
         for backend, profile in self.backends.items():
             where = f"backends.{backend}.ocr_load_options"
             for name, options in profile.ocr_load_options.items():
-                if not ocr:
-                    raise ValueError(f"{where} 有寫，但頂層沒有設定 ocr_model")
-                if name.strip() != ocr:
-                    raise ValueError(f"{where} 只能放讀字模型 {ocr}，不能放 {name}")
                 if options.get("merge_args") is not False:
                     raise ValueError(f'{where}.{name} 要明寫 "merge_args": false：沒寫的話後端會照模型檔自己加參數')
                 device = options.get("llamacpp_device")
@@ -1011,6 +1097,58 @@ class ModelSwapSettings(BaseSettings):
         return (init_settings,)
 
 
+class ModelResidencySettings(BaseSettings):
+    """拿著顯示卡閘門改模型（主控台的勾選、換角色，每分鐘的常駐檢查）的細項。只吃 class 預設值，改了要重啟。"""
+
+    #: 拿到閘門之後整段最多多久（秒）：別的行程等鎖檔超過 15 分鐘就硬闖，硬闖時可能正好打在退回的中間
+    gate_hold_max_seconds: float = 600.0
+    #: 替收拾（卸新的、載回舊的與跟著不見的、驗舊的）留多久；前進的步驟只能用到「總時限－這段」
+    restore_reserve_seconds: float = 240.0
+    #: 送一次載入最多等多久（秒）；逾時不放閘門，每 `load_poll_seconds` 秒看一次它出現了沒，最多看到這段操作的期限
+    load_timeout_seconds: float = 180.0
+    load_poll_seconds: float = 5.0
+    #: 卸載最多等多久（秒）
+    unload_timeout_seconds: float = 60.0
+    #: 載完確認能算，每一題最多等多久（秒）
+    verify_timeout_seconds: float = 60.0
+    #: 等閘門最多等多久（秒）：等不到這次不做（主控台回「顯示卡忙」、每分鐘的檢查略過這一輪）
+    gate_seconds: float = 120.0
+    #: 每分鐘的檢查多久一輪；勾著的不在滿多久才自己載回（躲換入審核模型、換主模型那幾十秒的不在）
+    check_seconds: float = 60.0
+    absent_seconds: float = 120.0
+    #: 後端最近壞過（自癒）多久內不自己載；外面清空過（兩顆以上同時不見）多久內不自己載
+    quiet_seconds: float = 1800.0
+    wipe_quiet_seconds: float = 600.0
+    #: 顯示卡放不放得下：它用到的每張卡除了它要的之外至少還要留多少（GiB）。預設不留：放哪幾顆是群主決定，bot 只擋放不下的
+    #: （讀字模型載完那張卡只剩約 0.1 GiB，照樣正常）
+    vram_margin_gb: float = 0.0
+    #: 載完它用到的卡剩不到這麼多（GiB）算「快滿了」：不擋，只在確認畫面與結果標出來（可能溢到共用記憶體、變慢）；
+    #: 主模型載著時再載別顆、估計會低於它，才量主模型載那顆前後的速度（見 `main_slowdown_ratio`）
+    vram_tight_gb: float = 1.0
+    #: 主模型的產生速度比載那顆之前掉超過這個比例（再量一次也一樣）才重載主模型；同一顆模型因為這條重載主模型，
+    #: `main_reload_cooldown_seconds` 內最多一次
+    main_slowdown_ratio: float = 0.15
+    main_reload_cooldown_seconds: float = 3600.0
+    #: 量到的佔用要差超過多少（GiB）才改寫
+    footprint_min_change_gb: float = 0.1
+    #: 換主模型的驗證每一題最多等多久（秒）；新的產生速度不到舊的這個比例就再量一次，還是不到就退回（多半是溢到共用記憶體）
+    switch_verify_timeout_seconds: float = 60.0
+    switch_speed_ratio: float = 0.5
+    #: 量速度那題產生幾個 token
+    speed_max_tokens: int = 128
+    #: 換角色之後盯換下來的那顆多久、多久看一次（秒）：換之前就排好的請求帶著舊名字會把它叫回來
+    retire_watch_seconds: float = 180.0
+    retire_watch_poll_seconds: float = 10.0
+
+    model_config = SettingsConfigDict(extra="ignore", frozen=True)
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls: type[BaseSettings], init_settings: Any, env_settings: Any,
+                                   dotenv_settings: Any, file_secret_settings: Any) -> Tuple[Any, ...]:
+        """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
+        return (init_settings,)
+
+
 class ImpressionModerationSettings(BaseSettings):
     """他人印象審核（`services.community.impression_moderation_service`）的細項。只吃 class 預設值，改了要重啟。"""
 
@@ -1152,16 +1290,8 @@ class AskAIImageReadSettings(BaseSettings):
     vision_max_pieces: int = 6
     #: 讀字模型壞掉之後多久內不再試（秒）；這段時間讀圖都由主模型自己看
     ocr_retry_seconds: float = 3600.0
-    #: 群主按重測時讓讀字模型讀一張小圖：等顯示卡閘門與等回應各最多幾秒（等不到閘門算沒測到，不算壞）；
-    #: 自己載回之後確認能讀也是這個時限
+    #: 群主按重測時讓讀字模型讀一張小圖：等顯示卡閘門與等回應各最多幾秒（等不到閘門算沒測到，不算壞）
     probe_timeout_seconds: float = 30.0
-    #: 讀字模型自己載回（開關 `ocr_autoload_mode`）：不在滿這麼久才載（剛好在重開、群主正在手動換的時候不插手）；
-    #: 後端這段時間內壞過（自癒、放棄）就先不載（顯示卡裝置剛掉時載入失敗會清空全部模型）
-    ocr_autoload_after_seconds: float = 300.0
-    ocr_autoload_quiet_seconds: float = 1800.0
-    #: 自己載回時等顯示卡閘門最多幾秒（等不到下一分鐘再試）、載入最多等幾秒（實測 2～8 秒）
-    ocr_autoload_gate_seconds: float = 120.0
-    ocr_autoload_load_timeout_seconds: float = 120.0
 
     #: 照官網公告校正名稱：幾個字到幾個字的詞才校正、補回的字在公告裡每百萬字出現不超過幾次才算罕見、
     #: 官網公告多久看一次有沒有變（秒）
@@ -1575,16 +1705,215 @@ def is_claude_model(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_
         return False
 
 
+# ---------- 寫設定檔：只改這次的鍵、保留排版、驗證、換名前比對 ----------
+
+#: 測試行程設成 True（`test/__init__.py`）：漏了替身的測試要寫正式的設定檔時直接丟錯
+_BLOCK_REAL_WRITES = False
+
+
+class RuntimeConfigNotWritten(NotWrittenError):
+    """設定檔確定沒寫（原檔不動）。"""
+
+
+class RuntimeConfigUnreadable(RuntimeConfigNotWritten):
+    """設定檔現在讀不懂（手改存了壞的 JSON、驗證不過）：先修好再改。"""
+
+
+class RuntimeConfigConflict(RuntimeConfigNotWritten):
+    """畫面顯示之後、按下去之前設定檔被改了，這次要改的已經對不上（例：主模型已經不是原本那顆）。"""
+
+
+class RuntimeConfigInvalid(RuntimeConfigNotWritten):
+    """照這次的改法改完，設定檔的驗證不過（訊息是驗證器那句）。"""
+
+
+@dataclass(frozen=True)
+class ConfigWrite:
+    """寫了設定檔（`written` 是 False＝要改的跟現在一樣，不用寫）。`overwritten`＝換名之後馬上被別人改過，請群主看一下。"""
+    before: LLMRuntimeConfig
+    after: LLMRuntimeConfig
+    written: bool
+    overwritten: bool = False
+
+
+def config_backup_dir() -> str:
+    """設定檔改寫前的每日備份放哪：環境變數 `LLM_CONFIG_BACKUP_DIR` 有設就用（測試行程指到暫存目錄），否則 `/logs` 底下。
+    `LOGS_DIR` 不跟 `APP_ROOT` 走，測試不換的話會在正式的備份資料夾寫出當天的假備份，群主那天第一次改就不會再備份。"""
+    return os.environ.get("LLM_CONFIG_BACKUP_DIR") or str(LOGS_DIR / "llm_runtime_config_backup")
+
+
+def validation_reason(exc: BaseException) -> str:
+    """驗證器那一句（pydantic 的錯誤去掉前綴）；JSON 壞掉回解析錯誤本身。"""
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            first = errors()[0]
+        except (IndexError, TypeError):
+            return str(exc)
+        where = ".".join(str(part) for part in first.get("loc", ()))
+        message = str(first.get("msg", "")).removeprefix("Value error, ")
+        return f"{where}：{message}" if where else message
+    return str(exc)
+
+
+def preview_llm_runtime_config(changes: Sequence[JsonChange], *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> Optional[str]:
+    """照這次的改法在記憶體裡改一次、跑一次驗證（不寫檔）：回驗證器那一句（讀不到、讀不懂、改完不過），過了回 None。
+    主控台的確認畫面不另寫一份設定檔規則，直接把驗證器的話顯示出來。"""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+        _parse_llm_runtime_config(edit_json_text(text, changes))
+    except (OSError, ValueError) as exc:
+        return validation_reason(exc)
+    return None
+
+
+def update_llm_runtime_config(changes: Sequence[JsonChange], *, path: str | Path = LLM_RUNTIME_CONFIG_PATH,
+                              expect: Optional[Callable[[LLMRuntimeConfig], Optional[str]]] = None,
+                              backup_dir: str | Path | None = None) -> ConfigWrite:
+    """改設定檔的這幾個鍵：讀最新內容 → 讀得懂才改 → `expect(改之前)` 回原因就不改（比的是意思：例「主模型已經不是 A 了」；
+    別人剛改了不相干的鍵不算）→ 原文只改這幾個鍵 → 驗證 → 換名（換名前再比一次全文、被改了照最新的重算）→ 熱讀拿到新的。
+
+    結果只有兩種：丟 `RuntimeConfigNotWritten`（或 `NotWrittenError`）＝確定沒寫；回 `ConfigWrite`＝寫了（或不用寫）。
+    同步函式（讀寫檔），async 呼叫端丟執行緒；bot 只在拿著顯示卡閘門時叫。"""
+    if _BLOCK_REAL_WRITES and Path(path).resolve() == Path(LLM_RUNTIME_CONFIG_PATH).resolve():
+        raise RuntimeError("測試行程不能寫正式的 LLM runtime 設定檔：請給暫存的 path")
+    parsed: dict[str, LLMRuntimeConfig] = {}
+
+    def transform(old: str) -> str:
+        try:
+            before = _parse_llm_runtime_config(old)
+        except ValueError as exc:
+            raise RuntimeConfigUnreadable(f"設定檔現在讀不懂：{validation_reason(exc)}；先修好再改") from exc
+        if expect is not None:
+            reason = expect(before)
+            if reason:
+                raise RuntimeConfigConflict(reason)
+        try:
+            new = edit_json_text(old, changes)
+        except ValueError as exc:
+            raise RuntimeConfigNotWritten(f"設定檔改不了：{exc}") from exc
+        try:
+            after = _parse_llm_runtime_config(new)
+        except ValueError as exc:
+            raise RuntimeConfigInvalid(validation_reason(exc)) from exc
+        parsed["before"], parsed["after"] = before, after
+        return new
+
+    rewrite = update_text(path, transform, backup_dir=backup_dir or config_backup_dir())
+    try:
+        load_llm_runtime_config(path)   # 熱讀拿到新的內容（update_text 已丟掉快取）
+    except RuntimeError:
+        logger.warning("設定檔寫完讀不回來：%s", path)
+    return ConfigWrite(parsed["before"], parsed["after"], rewrite.written, rewrite.overwritten)
+
+
+# ---------- 換下來的模型：設定檔換了角色時記下舊名，拿到顯示卡閘門的請求照它改送或不送 ----------
+
+#: 主模型那幾個欄位用的都是一般的對話模型：從這幾欄換下來的，請求轉給新的主模型
+_MAIN_FIELDS = ("model", "ambient_model", "personality_model")
+#: 看時間經過這個名字（只記下「幾點換下來的」，不設期限）
+_replace_clock = time.time
+
+
+@dataclass(frozen=True)
+class Replaced:
+    """一顆從設定檔換下來的模型。`successor`＝請求改送哪一顆（照著鏈往下找到的）；None＝墓碑：讀字、向量、重排、審核
+    換下來或清空的，請求不送（照一般路徑送，後端會照它存的選項自己把它載進來）。`roles`＝它換下來之前擔任的角色。"""
+    name: str
+    successor: Optional[str]
+    roles: tuple[str, ...]
+    at: float
+
+
+_REPLACED_LOCK = threading.Lock()
+#: 路徑 → 那個檔上一份成功解析的內容
+_LAST_CONFIG: dict[str, LLMRuntimeConfig] = {}
+#: 路徑 → 名稱（model_key）→ 那一筆紀錄
+_REPLACED: dict[str, dict[str, Replaced]] = {}
+
+
+def _path_key(path: str | Path) -> str:
+    return str(Path(path).resolve())
+
+
+def _kept_names(cfg: LLMRuntimeConfig) -> set[str]:
+    """這一份設定檔還留著的模型：角色、目前後端的換入清單（與常駐清單）。"""
+    kept = set(cfg.model_roles())
+    profile = cfg.backends.get(cfg.backend)
+    if profile is not None:
+        kept.update(model_key(name) for name in profile.swap_in_models)
+        kept.update(model_key(name) for name in profile.resident_models)
+    return kept
+
+
+def _note_replacements(path: str | Path, cfg: LLMRuntimeConfig) -> LLMRuntimeConfig:
+    """設定檔內容換了而且解析成功時，跟這個路徑上一份比：上一份是角色、這一份已經不留著的記一筆；這一份留著的刪掉紀錄。"""
+    key = _path_key(path)
+    with _REPLACED_LOCK:
+        previous = _LAST_CONFIG.get(key)
+        _LAST_CONFIG[key] = cfg
+        table = _REPLACED.setdefault(key, {})
+        kept = _kept_names(cfg)
+        for name in [name for name in table if name in kept]:
+            del table[name]
+        if previous is None:
+            return cfg
+        successor = cfg.model.strip() or None   # 送出時照設定檔寫的名字（自己登記的模型要帶 user.）
+        for name, roles in previous.model_roles().items():
+            if name in kept:
+                continue
+            main = any(role in _MAIN_FIELDS for role in roles)
+            table[name] = Replaced(name, successor if main else None, roles, _replace_clock())
+            logger.info("設定檔換下了模型 %s（原本是 %s）：%s", name, "、".join(MODEL_ROLE_LABELS[r] for r in roles),
+                        f"排隊中的請求改送 {successor}" if main else "排隊中的請求不送、由呼叫端退回")
+    return cfg
+
+
+def replaced_model(name: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> Optional[Replaced]:
+    """這顆模型是不是從設定檔換下來的：是就回那筆紀錄（`successor` 是照著鏈找到的最後一顆；鏈上繞圈或接到墓碑就是墓碑）。
+    查之前先熱讀一次設定檔，這次的變化才比得到。不設期限：會一直帶舊名的只有排隊中的請求與整批先解析好名稱的長工作，
+    兩者都該送新的；行程重啟就清空（排隊的請求也沒了）。"""
+    try:
+        load_llm_runtime_config(path)
+    except RuntimeError:
+        pass
+    key = model_key(name)
+    with _REPLACED_LOCK:
+        table = dict(_REPLACED.get(_path_key(path), {}))
+    first = table.get(key)
+    if first is None:
+        return None
+    successor, seen = first.successor, {key}
+    while successor is not None and model_key(successor) in table:
+        if model_key(successor) in seen:
+            successor = None
+            break
+        seen.add(model_key(successor))
+        successor = table[model_key(successor)].successor
+    return Replaced(first.name, successor, first.roles, first.at)
+
+
+def _reset_replacements() -> None:
+    """清掉換下來的紀錄與上一份設定（測試 setUp 用）。"""
+    with _REPLACED_LOCK:
+        _LAST_CONFIG.clear()
+        _REPLACED.clear()
+
+
 def load_llm_runtime_config(path: str | Path) -> LLMRuntimeConfig:
     """讀取 LLM 執行時設定（哪個後端、哪個模型、embedding 模型）。
 
     走 `utils.hot_files` 的機制：檔案修改時間沒變就回上次解析的結果，改檔即生效；改壞了沿用上次的好內容（hot_files
     會記錯誤）。十幾個地方每次用到都呼叫這裡，所以不能每次都重讀重驗。缺檔、或從來沒有成功讀過一次（例如一開始就是壞的）
     就拋錯：這些設定沒有合理的預設值。回傳的物件是共用的，呼叫端不要改它。
+
+    內容換了而且解析成功時跟上一份比，記下換下來的模型（`replaced_model`）：一個行程裡誰讀這個檔都經過這裡，主控台、
+    群主手改、另外的腳本改的都比得到。
     """
     from utils.hot_files import read_parsed
 
-    runtime_config = read_parsed(path, parse=_parse_llm_runtime_config, label="LLM runtime config")
+    runtime_config = read_parsed(path, parse=lambda raw: _note_replacements(path, _parse_llm_runtime_config(raw)),
+                                 label="LLM runtime config")
     if runtime_config is None:
         raise RuntimeError(f"無法載入 LLM runtime config: {path}")   # 缺檔，或從沒成功讀過一次
     return runtime_config

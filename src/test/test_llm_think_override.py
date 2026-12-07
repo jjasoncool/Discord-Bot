@@ -12,14 +12,22 @@
      或模型沒登記就不帶；換了或沒帶記一行警告，同一種情況只記一次。關著思考時一律不帶強度、也不記警告
      （模板收到「思考關＋強度」會讓整個請求失敗）。正式設定檔裡主模型、插話模型、人格模型都有登記。
      夜間資料庫交給線上模型的強度不跟著放寬。
+  7. 拿到閘門才決定送哪顆（`gate_model`）：設定檔主模型 A→B 之後，排隊時帶 A 的請求送的是 B、強度照 B 收的換、確認載入的是 B；
+     讀字模型清空後排隊中的讀字請求沒送出（`ModelRetired`，種類 model_swap）；審核模型換掉後走一般路徑的舊審核請求沒送出；
+     換入清單裡的名字到了一般路徑不送；探測也經它（清空後的讀字模型不會被探測送出去）；`generate_reply` 回 model_swap。
 
 執行：
     cd src && python -m unittest test.test_llm_think_override -v
 """
 
+import json
 import os
 import sys
+import tempfile
+import time
 import unittest
+import unittest.mock
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
@@ -312,3 +320,121 @@ class UnreachableKnobsTests(_Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GATE_CONFIG = {
+    "backend": "lemonade", "model": "A", "ambient_model": "A", "embed_model": "emb", "ocr_model": "X",
+    "moderation_model": "user.M1", "think": True, "reasoning_effort": "xhigh",
+    "reasoning_efforts": {"A": ["xhigh"], "B": ["medium", "low"]},
+    "backends": {"lemonade": {"model_load_options": {"A": {"ctx_size": 1}, "B": {"ctx_size": 2}},
+                              "swap_in_models": ["user.M1"]}},
+}
+
+
+class _GateClient:
+    """假的後端：記下送了哪顆、帶什麼 extra_body；admin 記確認載入。"""
+
+    def __init__(self):
+        self.sent = []
+        self.ensured = []
+        self.admin = self
+
+    def ensure_loaded(self, *, model, options, load_timeout=180.0):
+        self.ensured.append(model)
+
+    def is_loaded(self, model):
+        return True
+
+    def load(self, **kwargs):
+        raise AssertionError("不該載入")
+
+    def unload(self, **kwargs):
+        raise AssertionError("不該卸載")
+
+    async def chat_completion(self, *, model, messages, extra_body=None, **kwargs):
+        self.sent.append((model, extra_body))
+        return {"choices": [{"message": {"content": f"from {model}"}, "finish_reason": "stop"}]}
+
+
+class GateModelTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from sys_settings import llm_settings
+        from utils import hot_files
+        self.llm_settings, self.hot_files = llm_settings, hot_files
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "llm_runtime_config.json"
+        llm_settings._reset_replacements()
+        self.addCleanup(llm_settings._reset_replacements)
+        self.addCleanup(hot_files.forget, self.path)
+        self.stamp = time.time()
+        self.write(GATE_CONFIG)
+        svc = LLMService.__new__(LLMService)
+        svc.settings = llm_service_module.LLM_SERVICE_SETTINGS.model_copy(update={"llm_runtime_model_path": str(self.path)})
+        svc._load_runtime_config_cached = lambda: load_llm_runtime_config(self.path)  # type: ignore[method-assign]
+        svc.base_url = "http://backend.test"
+        svc.timeout = 30
+        svc.model_default = "A"
+        svc.context_safety_rules = llm_service_module.load_context_safety_rules(svc.settings.llm_context_safety_rules_path)
+        svc._client = _GateClient()
+        self.svc, self.client = svc, svc._client
+        llm_service_module._effort_changes_warned.clear()
+        patcher = unittest.mock.patch.object(llm_service_module, "_SWAP_LEFTOVERS_CHECKED", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, data):
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.stamp += 2
+        os.utime(self.path, (self.stamp, self.stamp))
+        self.hot_files.forget(self.path)
+        load_llm_runtime_config(self.path)
+
+    def changed(self, **fields):
+        data = json.loads(json.dumps(GATE_CONFIG))
+        backend = fields.pop("lemonade", None)
+        data.update(fields)
+        if backend:
+            data["backends"]["lemonade"].update(backend)
+        self.write(data)
+
+    async def test_a_request_queued_for_the_old_main_goes_to_the_new_one(self):
+        self.changed(model="B", ambient_model="B")
+        with self.assertLogs("services.llm_service", "INFO") as logs:
+            reply = await self.svc.chat_raw(model="A", messages=[{"role": "user", "content": "嗨"}])
+        self.assertEqual("from B", reply)
+        model, extra = self.client.sent[0]
+        self.assertEqual("B", model)
+        self.assertEqual("medium", extra["chat_template_kwargs"]["reasoning_effort"], "強度照實際送的那顆換")
+        self.assertEqual(["B"], self.client.ensured, "確認載入的是新的那顆")
+        self.assertTrue(any("改送 B" in line for line in logs.output))
+
+    async def test_a_request_for_the_cleared_ocr_model_is_not_sent(self):
+        self.changed(ocr_model=None)
+        with self.assertRaises(llm_service_module.ModelRetired) as caught:
+            await self.svc.chat_raw(model="X", messages=[{"role": "user", "content": "讀字"}], self_heal=False)
+        self.assertEqual("model_swap", caught.exception.kind)
+        self.assertEqual([], self.client.sent)
+
+    async def test_the_old_moderation_model_on_the_normal_path_is_not_sent(self):
+        self.changed(moderation_model="user.M2", lemonade={"swap_in_models": ["user.M2"]})
+        with self.assertRaises(llm_service_module.ModelRetired):
+            await self.svc.chat_raw(model="user.M1", messages=[{"role": "user", "content": "審核"}])
+        self.assertEqual([], self.client.sent, "沒送到新的審核模型、也沒照一般路徑送舊的")
+
+    def test_a_swap_in_name_on_the_normal_path_is_refused(self):
+        with self.assertRaises(llm_service_module.ModelRetired):
+            self.svc.gate_model("user.M1")
+        self.assertEqual("A", self.svc.gate_model("A"))
+
+    async def test_probing_the_cleared_ocr_model_sends_nothing(self):
+        self.changed(ocr_model=None)
+        result = await self.svc.probe_as_is("X", messages=[{"role": "user", "content": "x"}], timeout=5)
+        self.assertFalse(result.ok)
+        self.assertIn("換下來", result.detail)
+
+    async def test_generate_reply_reports_model_swap(self):
+        self.changed(ocr_model=None)
+        result = await self.svc.generate_reply(prompt="讀這張", system="你是讀字員", model="X", think=False)
+        self.assertEqual("model_swap", result.error_kind)
+        self.assertEqual([], self.client.sent)

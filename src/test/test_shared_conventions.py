@@ -270,6 +270,110 @@ def _find_direct_model_load_unload_in_tree(tree: ast.AST) -> list[int]:
     return hits
 
 
+def _find_hand_rolled_rewrites(path: Path) -> list[int]:
+    return _find_hand_rolled_rewrites_in_tree(_parse(path))
+
+
+def _find_hand_rolled_rewrites_in_tree(tree: ast.AST) -> list[int]:
+    """同一個函式裡讀一個檔（`X.read_text(`、`open(X)`）又對同一個 X 叫 `replace_text(`：自己寫「讀最新、改、寫回」。
+    原本四處各寫一套，有的缺檔照寫、有的 OSError 沒轉、有的沒有鎖；換名前再比一次、照路徑排隊只在 `update_text`。
+    看的是參數文字一不一樣：先存成別的名字再寫繞得過，審查時要留意。"""
+    hits: set[int] = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        reads: set[str] = set()
+        writes: list[tuple[str, int]] = []
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "read_text":
+                reads.add(ast.unparse(func.value))
+            elif isinstance(func, ast.Name) and func.id == "open" and node.args:
+                reads.add(ast.unparse(node.args[0]))
+            elif _call_name(node) == "replace_text" and node.args:
+                writes.append((ast.unparse(node.args[0]), node.lineno))
+        hits.update(line for target, line in writes if target in reads)
+    return sorted(hits)
+
+
+_RUNTIME_CONFIG_NAMES = ("LLM_RUNTIME_CONFIG_PATH", "llm_runtime_model_path", "llm_runtime_config")
+
+
+def _find_runtime_config_writes(path: Path) -> list[int]:
+    return _find_runtime_config_writes_in_tree(_parse(path))
+
+
+def _find_runtime_config_writes_in_tree(tree: ast.AST) -> list[int]:
+    """寫 LLM runtime 設定檔的那幾行：`replace_text(`／`update_text(` 的第一個參數、`X.write_text(` 的 X、`open(X, "w"/"a")`
+    的 X 文字裡有設定檔的名字。只看寫入呼叫的目標，不看整個檔有沒有提到設定檔（同一個檔提到它又寫別的檔不算）。"""
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        target = None
+        if _call_name(node) in ("replace_text", "update_text") and node.args:
+            target = node.args[0]
+        elif isinstance(func, ast.Attribute) and func.attr == "write_text":
+            target = func.value
+        elif isinstance(func, ast.Name) and func.id == "open" and len(node.args) >= 2:
+            mode = node.args[1]
+            if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and set(mode.value) & {"w", "a"}:
+                target = node.args[0]
+        if target is not None and any(name in ast.unparse(target) for name in _RUNTIME_CONFIG_NAMES):
+            hits.append(node.lineno)
+    return hits
+
+
+_GATED_SEND_NAMES = {"chat_completion", "chat_completion_raw", "chat_completion_stream", "send", "_probe_chat", "_probe_once",
+                     "check", "get_text_embedding"}
+_GATED_SEND_FILES = {"services/llm_service.py", "services/llm_proxy.py"}
+
+
+def _find_gated_sends_without_gate_model(path: Path) -> list[int]:
+    rel = str(path.relative_to(SRC_DIR)) if path.is_absolute() else str(path)
+    if rel not in _GATED_SEND_FILES:
+        return []
+    return _find_gated_sends_without_gate_model_in_tree(_parse(path))
+
+
+def _find_gated_sends_without_gate_model_in_tree(tree: ast.AST) -> list[int]:
+    """拿閘門的區塊（`async with`／`with` 的 context 文字有 exclusive 或 wait_at_most，或區塊裡 `enter_async_context(` 進的是它）
+    裡叫了送請求的名字（`asyncio.to_thread(名字, …)`、`_run_to_end(名字, …)` 的第一個參數也算）卻沒有叫 `gate_model(`：
+    排隊時選的名字直接送，換模型那幾分鐘排進來的請求會讓後端把換下來的模型載回來。"""
+    def gated(text: str) -> bool:
+        return "exclusive" in text or "wait_at_most" in text
+
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.With, ast.AsyncWith)):
+            continue
+        calls = [n for stmt in node.body for n in ast.walk(stmt) if isinstance(n, ast.Call)]
+        entered = any(_call_name(c) == "enter_async_context" and c.args and gated(ast.unparse(c.args[0])) for c in calls)
+        if not (entered or any(gated(ast.unparse(item.context_expr)) for item in node.items)):
+            continue
+        names = {_call_name(c) for c in calls}
+        names |= {_call_name(ast.Call(func=c.args[0], args=[], keywords=[])) for c in calls
+                  if _call_name(c) in ("to_thread", "_run_to_end") and c.args}
+        if names & _GATED_SEND_NAMES and "gate_model" not in names:
+            hits.append(node.lineno)
+    return hits
+
+
+def _find_model_changes_outside_residency(path: Path) -> list[int]:
+    return _find_model_changes_outside_residency_in_tree(_parse(path))
+
+
+def _find_model_changes_outside_residency_in_tree(tree: ast.AST) -> list[int]:
+    """叫 `.held_backend(`（拿著閘門載入、卸載、換角色、寫設定檔的模型欄位）或 `.pin_model(`（釘選、解除釘選）的那幾行：
+    各處自己載、自己釘會繞過維護時段、格子、停用、退回，釘了設定檔沒記的模型會讓設定檔要的那顆被拒絕載入。"""
+    return sorted({node.lineno for node in ast.walk(tree)
+                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr in ("held_backend", "pin_model")})
+
+
 def _find_raw_runtime_json_io(path: Path) -> list[int]:
     """自己 `open()`／`read_text()`／`write_text()` 一個 bot 寫的檔（`settings/runtime/` 底下、舊名 `*_runtime.json`、價格表）的那幾行。
 
@@ -1027,6 +1131,18 @@ def _code_strings_in_tree(tree: ast.Module):
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
             yield node.lineno, node.value
+
+
+_INVENTORY_ENDPOINT = re.compile(r"/api/v1/(models|system-stats)\b")
+
+
+def _find_backend_inventory_endpoints(path: Path) -> list[int]:
+    return _find_backend_inventory_endpoints_in_tree(_parse(path))
+
+
+def _find_backend_inventory_endpoints_in_tree(tree: ast.Module) -> list[int]:
+    """程式字串裡寫了後端的模型清單、顯示卡用量端點（docstring 不算）：怎麼推類型、卡剩多少只有 `LemonadeAdmin.inventory` 一份。"""
+    return sorted({line for line, text in _code_strings_in_tree(tree) if _INVENTORY_ENDPOINT.search(text)})
 
 
 def _find_browser_user_agents(path: Path) -> list[int]:
@@ -2379,7 +2495,7 @@ RULES = [
     Rule(
         name="直接叫後端載入、卸載模型（閘門外動模型會擠掉格子；換模型時顯示卡放不下，後端會清空全部模型）",
         finder=_find_direct_model_load_unload,
-        canonical="LLMService：設定檔 backends.<後端>.swap_in_models 換入、release_model 讓出顯示卡、load_ocr_model 載回讀字模型"
+        canonical="LLMService：設定檔 backends.<後端>.swap_in_models 換入、release_model 讓出顯示卡、held_backend 載入卸載與換角色"
                   "（都拿著 GPU 閘門）、pin_model 釘選",
         allowed={
             "services/llm_service.py",
@@ -2390,6 +2506,40 @@ RULES = [
             # embedding、重排模型推自己的載入選項：不佔對話模型的格子，換模型不動它們
             "llm/client/embedding_client.py",
             "services/search/rerank.py",
+        },
+    ),
+    Rule(
+        name="自己打後端的模型清單、顯示卡用量（第二份就會有第二套「類型怎麼推、卡剩多少」）",
+        finder=_find_backend_inventory_endpoints,
+        canonical="llm.client.lemonade_admin.LemonadeAdmin.inventory（經 LLMService.backend_inventory）",
+        allowed={"llm/client/lemonade_admin.py"},
+    ),
+    Rule(
+        name="拿著閘門改模型（載入、卸載、釘選、換角色）不經模型常駐（會繞過維護時段、格子、停用、退回）",
+        finder=_find_model_changes_outside_residency,
+        canonical="services.model_residency.ModelResidency（每分鐘的常駐檢查、主控台「模型」的勾選與換角色）",
+        allowed={"services/model_residency.py", "services/llm_service.py"},
+    ),
+    Rule(
+        name="拿著閘門送請求卻沒照 gate_model 決定送哪顆（排隊時選的舊名照送，後端會把換下來的模型載回來）",
+        finder=_find_gated_sends_without_gate_model,
+        canonical="services.llm_service.LLMService.gate_model（拿到閘門之後、送出之前叫）",
+        allowed=set(),
+    ),
+    Rule(
+        name="自己寫 LLM runtime 設定檔（整份重寫會把手寫的排版洗掉、蓋掉群主剛存的；沒驗證寫壞了整份不採用）",
+        finder=_find_runtime_config_writes,
+        canonical="sys_settings.llm_settings.update_llm_runtime_config（只改這次的鍵、保留排版、驗證、換名前比對、備份）",
+        allowed={"sys_settings/llm_settings.py"},
+    ),
+    Rule(
+        name="自己寫「讀最新內容、改、寫回」會被手改的檔（缺檔照寫會只剩這次改的、換名前沒再比會蓋掉剛存的、沒有鎖會互相蓋掉）",
+        finder=_find_hand_rolled_rewrites,
+        canonical="utils.safe_write.update_text（讀最新、transform、換名前再比、照路徑的鎖；換名之後不丟「沒寫」）",
+        allowed={
+            "utils/safe_write.py",
+            # 身分檔整份由 bot 產生，讀只為比對內容有沒有變，不是照舊內容改
+            "services/hermes_jobs.py",
         },
     ),
     Rule(
@@ -2991,6 +3141,126 @@ class DirectModelLoadFinderTests(unittest.TestCase):
             "model.load(path)\n"
             "svc.release_model('m')\n"
         )
+        self.assertEqual(self._scan(src), [])
+
+
+class InventoryEndpointFinderTests(unittest.TestCase):
+    """「自己打後端的模型清單、顯示卡用量」規則的偵測器。"""
+
+    def test_catches_the_endpoints_in_code_strings(self):
+        src = 'requests.get(host + "/api/v1/system-stats")\nurl = f"{host}/api/v1/models"\n'
+        self.assertEqual(_find_backend_inventory_endpoints_in_tree(ast.parse(src)), [1, 2])
+
+    def test_docstrings_and_other_paths_pass(self):
+        src = 'def f():\n    """讀 /api/v1/models 的那層在 lemonade_admin。"""\n    get("/api/v1/health")\n'
+        self.assertEqual(_find_backend_inventory_endpoints_in_tree(ast.parse(src)), [])
+
+
+class ModelChangeFinderTests(unittest.TestCase):
+    """「拿著閘門改模型不經模型常駐」規則的偵測器。"""
+
+    def test_catches_holding_the_backend_and_pinning(self):
+        src = "async with llm.held_backend('x', gate_seconds=1) as s:\n    pass\nawait self._llm.pin_model('m', pinned=False)\n"
+        self.assertEqual(_find_model_changes_outside_residency_in_tree(ast.parse(src)), [1, 3])
+
+    def test_other_calls_and_the_word_in_strings_pass(self):
+        src = "x = 'held_backend('\nawait llm.backend_inventory()\nmodel.pin(1)\n"
+        self.assertEqual(_find_model_changes_outside_residency_in_tree(ast.parse(src)), [])
+
+
+class GatedSendFinderTests(unittest.TestCase):
+    """「拿著閘門送請求卻沒經 gate_model」規則的偵測器。"""
+
+    def _scan(self, src):
+        return _find_gated_sends_without_gate_model_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_gated_sends_without_gate_model(self):
+        src = """
+        async def a(self):
+            async with stream_exclusive():
+                await self._client.chat_completion(model=m)
+        async def b(self):
+            async with wait_at_most(gpu_exclusive("probe"), 5):
+                await asyncio.to_thread(check, model)
+        async def c(self):
+            async with contextlib.AsyncExitStack() as stack:
+                lease = await stack.enter_async_context(wait_at_most(self._gate("hermes"), 5))
+                await self._client.chat_completion_raw(body)
+        """
+        self.assertEqual(self._scan(src), [3, 6, 9])
+
+    def test_gate_model_inside_or_no_send_passes(self):
+        src = """
+        async def a(self):
+            async with stream_exclusive():
+                live = self.gate_model(model)
+                await send(live)
+        async def b(self):
+            async with gpu_exclusive("swap:" + model):
+                await self._swap_round(model, jobs)
+        async def c(self):
+            async with lock:
+                await self._client.chat_completion(model=m)
+        """
+        self.assertEqual(self._scan(src), [])
+
+
+class RuntimeConfigWriteFinderTests(unittest.TestCase):
+    """「自己寫 LLM runtime 設定檔」規則的偵測器。"""
+
+    def _scan(self, src):
+        return _find_runtime_config_writes_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_writes_aimed_at_the_config(self):
+        src = """
+        replace_text(LLM_RUNTIME_CONFIG_PATH, text, backup_dir=b)
+        Path(self.settings.llm_runtime_model_path).write_text(text)
+        with open(llm_runtime_config, "w") as f:
+            pass
+        update_text(LLM_RUNTIME_CONFIG_PATH, transform, backup_dir=b)
+        """
+        self.assertEqual(sorted(self._scan(src)), [2, 3, 4, 6])
+
+    def test_writing_another_file_in_the_same_module_passes(self):
+        src = """
+        def write_soul(target, text):
+            replace_text(target, text, backup_dir=default_backup_dir())
+        cfg = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH)
+        dump.write_text(json.dumps(prompt))
+        with open(llm_runtime_config) as f:
+            pass
+        """
+        self.assertEqual(self._scan(src), [])
+
+
+class HandRolledRewriteFinderTests(unittest.TestCase):
+    """「自己寫讀最新、改、寫回」規則的偵測器。"""
+
+    def _scan(self, src):
+        return _find_hand_rolled_rewrites_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_reading_then_replacing_the_same_file(self):
+        src = """
+        def add(path):
+            raw = path.read_text(encoding="utf-8")
+            replace_text(path, raw + "x", backup_dir=b)
+
+        def edit(name):
+            with open(name) as f:
+                data = json.load(f)
+            safe_write.replace_text(name, json.dumps(data), backup_dir=b)
+        """
+        self.assertEqual(self._scan(src), [4, 9])
+
+    def test_ignores_whole_writes_and_other_files(self):
+        src = """
+        def write_soul(target, text):
+            replace_text(target, text, backup_dir=b)
+
+        def copy(src, dst):
+            raw = src.read_text()
+            replace_text(dst, raw, backup_dir=b)
+        """
         self.assertEqual(self._scan(src), [])
 
 

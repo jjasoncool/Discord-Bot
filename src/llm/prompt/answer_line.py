@@ -1,4 +1,4 @@
-"""模型回答的取法：「最後一行結論」（`final_line`、`answer_lines`），與回答裡的 JSON（`json_value`）。
+"""模型回答的取法：「最後一行結論」（`final_line`、`answer_lines`）、回答裡的 JSON（`json_value`）、有沒有思考漏進回答（`has_thinking`）。
 
 最後一行結論：prompt 要模型先寫一行看到什麼、最後一行才寫結論時，程式只取最後一行。
 
@@ -20,8 +20,17 @@ from typing import Any, Optional
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
 # 沒收尾的思考區塊（回答被截斷、或模型沒寫完）：從 <think> 到結尾都是思考，不是結論
 _OPEN_THINK = re.compile(r"<think>.*\Z", re.S)
+# 只剩結尾標記（模板吃掉了開頭那個）
+_CLOSE_THINK = "</think>"
 # 「第二行：」「第2行:」「看到什麼：」「描述：」「結論：」……這類照抄格式說明的前綴（可能連續好幾個）
 _LABEL_PREFIX = re.compile(r"^(?:(?:第\s*[一二三四五六七八九十\d]+\s*行|看到什麼|描述|結論|判斷|判定|回答|答案|結果)\s*[：:]\s*)+")
+
+
+def has_thinking(text: str) -> bool:
+    """回答裡有沒有思考區塊（完整的、沒收尾的、只剩結尾標記的）：關著思考、或思考該在另一欄時，思考漏進回答就是模型或模板的問題
+    （主控台換主模型時驗這個）。"""
+    text = text or ""
+    return bool(_THINK_BLOCK.search(text) or _OPEN_THINK.search(text) or _CLOSE_THINK in text)
 
 
 def answer_lines(text: str) -> list[str]:

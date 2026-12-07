@@ -2054,12 +2054,6 @@ def _frame_latest(
     return prompt_text, chat_context, None
 
 
-def _reasoning_effort() -> Optional[str]:
-    """開關 ambient_reasoning_effort：default 就不指定，照設定檔頂層的 reasoning_effort（也沒設就是模型模板的預設）。"""
-    effort = switches.current().ambient_reasoning_effort
-    return None if effort == "default" else effort
-
-
 async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tuple[str, Optional[int], str]:
     """叫模型，判讀它說了什麼。回 (outcome, 它宣告要接的行號, 要講的話)；
     outcome ∈ reply／pass／insult／error:<kind>，prompt 與原樣輸出一律寫進 debug 檔。"""
@@ -2186,7 +2180,7 @@ async def probe_generation() -> owner_alerts.RetestResult:
         return owner_alerts.RetestResult(False, f"{off or '設定檔沒有 ambient_model'}，沒有測", untested=True)
     result = await _get_llm().probe_reply(
         model, messages=[{"role": "user", "content": "回一個字：好"}], max_tokens=_SETTINGS.directed_max_tokens,
-        reasoning_effort=_reasoning_effort(), timeout=_SETTINGS.probe_timeout_seconds)
+        reasoning_effort=switches.ambient_reasoning_effort(), timeout=_SETTINGS.probe_timeout_seconds)
     if result.busy:
         return owner_alerts.RetestResult(False, result.detail, untested=True)
     if result.kind in _SLOW_KINDS:
@@ -2219,7 +2213,7 @@ async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
         recalled_context=inputs.recalled_context,
         style_refs=inputs.style_refs,
         style_refs_note=inputs.style_note,
-        reasoning_effort=_reasoning_effort(),
+        reasoning_effort=switches.ambient_reasoning_effort(),
         # 鉤子量到的事實（誰問了沒人回、誰連講沒人接、誰跟誰在來回）→ 卸掉模型自己推導
         # 時間關係的負擔，判斷仍歸它。directed 時 hook 為 None，不帶（對方在直接跟它說話）。
         situation_signals=(hook.signals if hook is not None else None) or None,

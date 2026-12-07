@@ -10,13 +10,12 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 from sys_settings.paths import settings_file
 from typing import Optional
 
 from utils import hot_files
-from utils.safe_write import replace_text
+from utils.safe_write import update_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +50,14 @@ def lookup(sticker_id: int) -> Optional[str]:
 
 def add(sticker_id: int, name: str, description: str, *, backup_dir: str, backup_keep: int = 14) -> bool:
     """記一張貼圖的描述。已經有了就不動（使用者可能改過）。回傳有沒有改檔。"""
-    path = Path(STICKER_DICT_PATH)
-    raw = path.read_text(encoding="utf-8") if path.exists() else _HEADER
-    if int(sticker_id) in parse_text(raw):
-        return False
     name = " ".join(str(name).split())
-    if not raw.endswith("\n"):
-        raw += "\n"
-    replace_text(path, f"{raw}{int(sticker_id)} = {name}｜{description}\n", backup_dir=backup_dir, keep=backup_keep)
-    hot_files.forget(path)
-    return True
+
+    def transform(raw: str) -> Optional[str]:
+        raw = raw or _HEADER
+        if int(sticker_id) in parse_text(raw):
+            return None
+        if not raw.endswith("\n"):
+            raw += "\n"
+        return f"{raw}{int(sticker_id)} = {name}｜{description}\n"
+
+    return update_text(STICKER_DICT_PATH, transform, backup_dir=backup_dir, keep=backup_keep, missing_ok=True).written

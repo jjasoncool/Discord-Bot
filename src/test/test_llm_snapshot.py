@@ -201,7 +201,7 @@ class SnapshotOnFailureTests(unittest.TestCase):
 
 
 class SelfHealPassThroughTests(unittest.TestCase):
-    """`chat_raw(self_heal=False)` 一路交到送出的那一層：群主自己載入的讀字模型出錯時，後端不重開它。"""
+    """`chat_raw(self_heal=False)` 一路交到送出的那一層：讀字模型出錯時，後端不重開它。"""
 
     def test_self_heal_reaches_the_http_client(self):
         svc = _make_service()

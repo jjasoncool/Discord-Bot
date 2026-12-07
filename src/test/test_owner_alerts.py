@@ -10,12 +10,14 @@
   它們的私訊也標成已恢復；從「機器人狀態」面板按的，結果寫在面板上、整個面板重畫（重新整理與各項目的按鈕都還在）
 - 通知一則一則依序送：同一把先「壞了」後「好了」，「好了」回寫得到「壞了」那則
 - 自癒成功那種一行通知沒有按鈕，順便把放棄那則標成已恢復
+- 「那一把還在不在」（`is_active`）、「這一種還有哪幾把」（`active(kind=)`）只查不改，key 照清理後的樣子比；解除後回 False
 - 「機器人狀態」是主控台的一個畫面（`admin_status`，那邊自己的測試守）；從面板按重測，結果寫在面板最上面、整個面板重畫
 - 私訊裡傳文字不會叫出任何選單（主控台只由 /server_manager 進）
 - Lemonade 的重測：清自癒紀錄、向量與聊天模型各真的算一次，各自照結果解除自己的警報；按的那一把照它那顆的結果回報；
   向量模型好了才回填向量、聊天模型好了才叫醒 Telegram 補判
 - 自癒放棄中的模型行程換了（群主重啟 Lemonade）：自動重新偵測；好了一行通知、舊警報標已恢復；還是壞就重發一則警報
-- 讀字模型每分鐘看一次（交給 /askai 的讀圖核心）：只在讀圖開關開著、/askai 的元件在時；cog 卸下時那個迴圈也停
+- 讀字模型在不在吃模型常駐那一輪的快照（交給 /askai 的讀圖核心）：只在讀圖開關開著、/askai 的元件在時；不另開一條輪詢
+- 模型常駐每分鐘一輪（cog 卸下時停）、登記「模型常駐」那一項；「全部重測」碰到它只看、不解除停用
 - `LLMService.probe` 真的算一次：拿著閘門、不重試；碰到後端壞掉的 5xx（叫過重開）再探一次；失敗回報原因（帶後端講的那句話）
 - `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
 - `LLMService.probe_reply`（照一般請求的思考設定送一題）：拿閘門（等有上限）、先確認載入、不自癒、不重試，思考開關照頂層、
@@ -120,6 +122,17 @@ class BusTests(unittest.TestCase):
         owner_alerts.inform("lemonade", "emb", "救回來了")
         self.assertEqual([a.severity for a in self.got], ["error", "info"])
         self.assertEqual(owner_alerts.active(), [])
+
+    def test_is_active_and_active_by_kind_only_look(self):
+        owner_alerts.emit("model_residency", "Big Model/7B", "不在")
+        owner_alerts.emit("lemonade", "emb", "壞了")
+        self.assertTrue(owner_alerts.is_active("model_residency", "Big Model/7B"), "key 照清理後的樣子比")
+        self.assertFalse(owner_alerts.is_active("lemonade", "Big Model/7B"))
+        self.assertEqual([a.key for a in owner_alerts.active(kind="model_residency")], ["Big_Model_7B"])
+        self.assertEqual(len(owner_alerts.active()), 2, "查詢不會解除任何一把")
+        self.assertFalse(owner_alerts.emit("model_residency", "Big Model/7B", "不在"), "只查不改：去重照舊")
+        owner_alerts.resolve("model_residency", "Big Model/7B")
+        self.assertFalse(owner_alerts.is_active("model_residency", "Big Model/7B"))
 
     def test_retest_resolves_only_on_success(self):
         calls = []
@@ -384,7 +397,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(kwargs["view"], discord.ui.LayoutView)
         self.assertIsNone(kwargs["content"])
         self.assertIsNone(kwargs["embed"])
-        self.assertIn("正常 1 項：模型後端", layout_text(kwargs["view"]), "重畫成新版面板（沒展開，正常的收成一行）")
+        self.assertIn("正常 2 項：模型後端", layout_text(kwargs["view"]), "重畫成新版面板（沒展開，正常的收成一行）")
 
     async def test_retest_all_only_probes_lemonade_without_resetting(self):
         """面板的「全部重測」只是看看：模型後端只探測，不清自癒紀錄與放棄名單。"""
@@ -402,8 +415,63 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         reset.assert_not_called()
         self.assertEqual(llm.probe.await_count, 2, "兩顆主模型各算一次")
         text = layout_text(interaction.edit_original_response.await_args.kwargs["view"])
-        self.assertIn("1 項正常", text)
+        self.assertIn("2 項正常", text)
         self.assertIn("沒清自癒紀錄", text)
+        self.assertIn("模型常駐只看現況、沒解除停用", text)
+
+    async def test_retest_all_only_looks_at_residency_without_resuming(self):
+        """「全部重測」碰到模型常駐只看（look），不解除停用（resume 只給私訊與那一列的重測）。"""
+        self.cog.residency = SimpleNamespace(look=mock.AsyncMock(return_value=RetestResult(False, "停用中")),
+                                             resume=mock.AsyncMock(), status=lambda: Status("alert", "停用中"))
+        owner_alerts.register(oac.model_residency.ALERT_KIND, title="模型常駐", retest=self.cog.retest_residency,
+                              status=self.cog.residency.status)
+        self.cog._llm = SimpleNamespace(probe=mock.AsyncMock(return_value=ProbeResult(True, "m", 0.1)),
+                                        probe_backend=mock.AsyncMock(), replaced_backends=lambda: [])
+        interaction = make_interaction()
+        interaction.client.get_cog = lambda name: self.cog if name == "OwnerAlertCommands" else None
+        with mock.patch.object(oac.lemonade_admin, "release"), \
+                mock.patch.object(oac.lemonade_admin, "heal_state", return_value=([], {})), \
+                mock.patch.object(oac.lemonade_admin, "heal_summary", return_value="沒有"):
+            await admin_status.retest_all(interaction)
+        self.cog.residency.look.assert_awaited_once()
+        self.cog.residency.resume.assert_not_awaited()
+
+    async def test_a_residency_retest_passes_its_key(self):
+        """私訊與那一列的「重新偵測」帶著警報的 key 交給模型常駐：只有停用那一則解除停用（判斷在模型常駐）。"""
+        self.cog.residency = SimpleNamespace(retest=mock.AsyncMock(return_value=RetestResult(False, "看過了")))
+        await self.cog.retest_residency("slots_llm")
+        self.cog.residency.retest.assert_awaited_once_with("slots_llm")
+
+    async def test_a_console_result_line_does_not_clear_the_stop_alert(self):
+        """主控台「模型」做完私訊一行（key console）；收拾不了而停用時，停用警報（key stopped）要留著。"""
+        kind = oac.model_residency.ALERT_KIND
+        owner_alerts.emit(kind, oac.model_residency.STOPPED_KEY, "🛑 停用", severity="error")
+        self.cog.residency = SimpleNamespace(try_start=lambda label: True, busy_with=None,
+                                             run_op=mock.AsyncMock(return_value="❌ 收拾不了，自動載入已停用"))
+        started, line = self.cog.start_residency_op("apply", page_models=["a"], picked=[])
+        self.assertTrue(started)
+        self.assertIn("開始", line)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertTrue(owner_alerts.is_active(kind, oac.model_residency.STOPPED_KEY))
+        self.assertTrue(any("收拾不了" in (m.content or "") for m in self.sent), "結果私訊出去")
+
+    async def test_a_second_console_operation_while_one_runs_is_told_to_wait(self):
+        from datetime import datetime
+        self.cog.residency = SimpleNamespace(try_start=lambda label: False,
+                                             busy_with=("改常駐模型", datetime(2026, 12, 7, 10, 31)))
+        started, line = self.cog.start_residency_op("apply", page_models=["a"], picked=[])
+        self.assertFalse(started)
+        self.assertIn("上一個操作還在做（改常駐模型，10:31 開始）", line)
+
+    async def test_the_residency_loop_runs_while_the_cog_is_loaded(self):
+        self.assertIsNotNone(self.cog.residency)
+        self.assertFalse(self.cog._residency_watch.done())
+        self.assertIn(oac.model_residency.ALERT_KIND, [spec.kind for spec in owner_alerts.kinds()])
+        task = self.cog._residency_watch
+        await self.cog.cog_unload()
+        await asyncio.sleep(0)
+        self.assertTrue(task.cancelled() or task.done())
 
     async def test_failed_retest_keeps_the_dm_for_a_later_heal(self):
         owner_alerts.register("lemonade", title="模型後端", retest=mock.AsyncMock(return_value=RetestResult(False, "還是 5xx")))
@@ -611,32 +679,30 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rr失敗", result.text)
         self.assertEqual([a.key for a in owner_alerts.active()], ["rr"])
 
-    async def test_ocr_is_checked_every_minute_only_while_image_reading_is_on(self):
-        watched = []
-        reader = SimpleNamespace(watch_ocr=mock.AsyncMock(side_effect=lambda: watched.append(1)))
+    async def test_the_residency_tick_feeds_the_reader_only_while_image_reading_is_on(self):
+        from services.model_residency import ResidencyTick
+        observed, resumed, wanted = [], [], []
+        reader = SimpleNamespace(observe_ocr=observed.append, resume_ocr=lambda: resumed.append(1))
         cog = SimpleNamespace(image_reader=lambda: reader)
+
+        async def tick(*, want_snapshot=False):
+            wanted.append(want_snapshot)
+            return ResidencyTick({"ocr": {"pid": 1}}, reloaded=("ocr",))
+        self.cog.residency = SimpleNamespace(tick=tick)
+        self.cog._llm = SimpleNamespace(resolve_ocr_model=lambda: "ocr")
         for mode, has_cog, expected in (("on", True, 1), ("off", True, 0), ("on", False, 0)):
             with self.subTest(mode=mode, has_cog=has_cog):
-                watched.clear()
+                observed.clear()
                 self.bot.get_cog = lambda name, has_cog=has_cog: cog if has_cog and name == "LLMCommands" else None
                 with mock.patch.object(oac.switches, "current", return_value=SimpleNamespace(askai_image_read_mode=mode)):
-                    await self.cog.check_ocr()
-                self.assertEqual(len(watched), expected)
+                    await self.cog.check_residency()
+                self.assertEqual(len(observed), expected)
+        self.assertEqual([True, False, False], wanted, "讀圖關著不要快照")
+        self.assertEqual([1], resumed, "常駐剛載回讀字模型：讀圖那邊的出錯停用提早結束")
 
-    async def test_the_ocr_check_loop_runs_while_the_cog_is_loaded(self):
-        task = self.cog._ocr_watch
-        self.assertIsNotNone(task)
-        self.assertFalse(task.done())
-        with mock.patch.object(oac, "periodic") as periodic:
-            await self.cog.cog_unload()
-            await asyncio.sleep(0)
-            self.assertTrue(task.cancelled() or task.done(), "卸下時迴圈要停")
-            await self.cog.cog_load()
-            await asyncio.sleep(0)
-        names = [call.kwargs.get("name") for call in periodic.call_args_list]
-        self.assertIn("讀字模型檢查", names)
-        self.assertEqual(next(call.args[0] for call in periodic.call_args_list if call.kwargs.get("name") == "讀字模型檢查"),
-                         oac._OCR_CHECK_SECONDS)
+    async def test_only_one_minute_loop_watches_the_models(self):
+        self.assertFalse(hasattr(self.cog, "_ocr_watch"), "讀字模型不另開一條輪詢")
+        self.assertFalse(hasattr(self.cog, "check_ocr"))
 
     async def test_this_process_heals_only_while_the_cog_is_loaded(self):
         self.assertTrue(oac.lemonade_admin._HEAL_ENABLED)
@@ -1150,10 +1216,11 @@ class SendDmTests(unittest.IsolatedAsyncioTestCase):
 class ProbeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.service = LLMService.__new__(LLMService)
-        self.service.settings = SimpleNamespace(gated_embed_timeout=5)
+        # 設定檔路徑給一個不存在的檔：拿到閘門才決定送哪顆（gate_model）時沒有換下來的紀錄，照原名送
+        self.service.settings = SimpleNamespace(gated_embed_timeout=5, llm_runtime_model_path="/nonexistent/llm.json")
         self.service.base_url = "http://backend.test"
         self.service._client = SimpleNamespace(admin="admin")
-        self.runtime = SimpleNamespace(embed_model="emb", model="chat", backend="lemonade")
+        self.runtime = SimpleNamespace(embed_model="emb", model="chat", backend="lemonade", backends={})
         self.service._load_runtime_config_cached = lambda: self.runtime
         self.service.resolve_request_model = lambda override=None: "chat"
         self.service._ensure_model_loaded = mock.AsyncMock()

@@ -10,6 +10,7 @@
 
 介面：
 - `LlmProxy(settings, llm=, client=, gate=)`：`add_routes(app)` 掛兩條路由；`handle_models`、`handle_chat` 是 aiohttp 處理函式。
+  閘門前照當下的主模型擋白名單（早點回 400），拿到閘門後再經 `LLMService.gate_model` 決定實際送哪顆。
 - `allowed_models()`：目前放行的模型名稱（bot 正在用的主模型，加上固定代稱 `HermesSettings.proxy_model_alias`）；
   `backend_model(name)`：對方給的名字實際要送哪一顆（代稱與真名都是當下的主模型，其他回 None）。
 - `ClaudeRelay(settings, jobs=, ledger=, ...)`：`add_routes(app)` 掛 `/{sponsor|nightly}/v1/messages` 與 `/{…}/v1/models`
@@ -315,6 +316,9 @@ class LlmProxy:
                     logger.warning("模型請求等 GPU 閘門超過 %.0f 秒，回 503 trace=%s", self.settings.proxy_max_wait_seconds, trace)
                     return _error(503, "顯示卡忙碌，請稍後重試", code="gpu_busy",
                                   retry_after=self.settings.proxy_retry_after_seconds)
+                # 等閘門的期間主模型可能換了：拿到閘門才決定送哪顆（舊名照送會讓後端把換下來的模型載回來）
+                model = self._llm.gate_model(model)
+                body["model"] = model
                 await self._llm.ensure_model_loaded(model)
                 if lease is not None:
                     lease.renew()   # 冷載入可能吃掉大半租約；載入完成是可觀測的進展
