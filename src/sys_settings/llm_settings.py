@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import shlex
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1697,16 +1699,113 @@ def update_llm_runtime_config(changes: Sequence[JsonChange], *, path: str | Path
     return ConfigWrite(parsed["before"], parsed["after"], rewrite.written, rewrite.overwritten)
 
 
+# ---------- 換下來的模型：設定檔換了角色時記下舊名，拿到顯示卡閘門的請求照它改送或不送 ----------
+
+#: 主模型那幾個欄位用的都是一般的對話模型：從這幾欄換下來的，請求轉給新的主模型
+_MAIN_FIELDS = ("model", "ambient_model", "personality_model")
+#: 看時間經過這個名字（只記下「幾點換下來的」，不設期限）
+_replace_clock = time.time
+
+
+@dataclass(frozen=True)
+class Replaced:
+    """一顆從設定檔換下來的模型。`successor`＝請求改送哪一顆（照著鏈往下找到的）；None＝墓碑：讀字、向量、重排、審核
+    換下來或清空的，請求不送（照一般路徑送，後端會照它存的選項自己把它載進來）。`roles`＝它換下來之前擔任的角色。"""
+    name: str
+    successor: Optional[str]
+    roles: tuple[str, ...]
+    at: float
+
+
+_REPLACED_LOCK = threading.Lock()
+#: 路徑 → 那個檔上一份成功解析的內容
+_LAST_CONFIG: dict[str, LLMRuntimeConfig] = {}
+#: 路徑 → 名稱（model_key）→ 那一筆紀錄
+_REPLACED: dict[str, dict[str, Replaced]] = {}
+
+
+def _path_key(path: str | Path) -> str:
+    return str(Path(path).resolve())
+
+
+def _kept_names(cfg: LLMRuntimeConfig) -> set[str]:
+    """這一份設定檔還留著的模型：角色、目前後端的換入清單（與常駐清單）。"""
+    kept = set(cfg.model_roles())
+    profile = cfg.backends.get(cfg.backend)
+    if profile is not None:
+        kept.update(model_key(name) for name in profile.swap_in_models)
+        kept.update(model_key(name) for name in getattr(profile, "resident_models", ()))
+    return kept
+
+
+def _note_replacements(path: str | Path, cfg: LLMRuntimeConfig) -> LLMRuntimeConfig:
+    """設定檔內容換了而且解析成功時，跟這個路徑上一份比：上一份是角色、這一份已經不留著的記一筆；這一份留著的刪掉紀錄。"""
+    key = _path_key(path)
+    with _REPLACED_LOCK:
+        previous = _LAST_CONFIG.get(key)
+        _LAST_CONFIG[key] = cfg
+        table = _REPLACED.setdefault(key, {})
+        kept = _kept_names(cfg)
+        for name in [name for name in table if name in kept]:
+            del table[name]
+        if previous is None:
+            return cfg
+        successor = cfg.model.strip() or None   # 送出時照設定檔寫的名字（自己登記的模型要帶 user.）
+        for name, roles in previous.model_roles().items():
+            if name in kept:
+                continue
+            main = any(role in _MAIN_FIELDS for role in roles)
+            table[name] = Replaced(name, successor if main else None, roles, _replace_clock())
+            logger.info("設定檔換下了模型 %s（原本是 %s）：%s", name, "、".join(MODEL_ROLE_LABELS[r] for r in roles),
+                        f"排隊中的請求改送 {successor}" if main else "排隊中的請求不送、由呼叫端退回")
+    return cfg
+
+
+def replaced_model(name: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> Optional[Replaced]:
+    """這顆模型是不是從設定檔換下來的：是就回那筆紀錄（`successor` 是照著鏈找到的最後一顆；鏈上繞圈或接到墓碑就是墓碑）。
+    查之前先熱讀一次設定檔，這次的變化才比得到。不設期限：會一直帶舊名的只有排隊中的請求與整批先解析好名稱的長工作，
+    兩者都該送新的；行程重啟就清空（排隊的請求也沒了）。"""
+    try:
+        load_llm_runtime_config(path)
+    except RuntimeError:
+        pass
+    key = model_key(name)
+    with _REPLACED_LOCK:
+        table = dict(_REPLACED.get(_path_key(path), {}))
+    first = table.get(key)
+    if first is None:
+        return None
+    successor, seen = first.successor, {key}
+    while successor is not None and model_key(successor) in table:
+        if model_key(successor) in seen:
+            successor = None
+            break
+        seen.add(model_key(successor))
+        successor = table[model_key(successor)].successor
+    return Replaced(first.name, successor, first.roles, first.at)
+
+
+def _reset_replacements() -> None:
+    """清掉換下來的紀錄與上一份設定（測試 setUp 用）。"""
+    with _REPLACED_LOCK:
+        _LAST_CONFIG.clear()
+        _REPLACED.clear()
+
+
 def load_llm_runtime_config(path: str | Path) -> LLMRuntimeConfig:
     """讀取 LLM 執行時設定（哪個後端、哪個模型、embedding 模型）。
 
     走 `utils.hot_files` 的機制：檔案修改時間沒變就回上次解析的結果，改檔即生效；改壞了沿用上次的好內容（hot_files
     會記錯誤）。十幾個地方每次用到都呼叫這裡，所以不能每次都重讀重驗。缺檔、或從來沒有成功讀過一次（例如一開始就是壞的）
     就拋錯：這些設定沒有合理的預設值。回傳的物件是共用的，呼叫端不要改它。
+
+    內容換了而且解析成功時跟上一份比，記下換下來的模型（`replaced_model`）：一個行程裡誰讀這個檔都經過這裡，主控台、
+    群主手改、另外的腳本改的都比得到。
     """
     from utils.hot_files import read_parsed
 
-    runtime_config = read_parsed(path, parse=_parse_llm_runtime_config, label="LLM runtime config")
+    runtime_config = read_parsed(path, parse=lambda raw: _note_replacements(path, _parse_llm_runtime_config(raw)),
+                                 label="LLM runtime config")
     if runtime_config is None:
         raise RuntimeError(f"無法載入 LLM runtime config: {path}")   # 缺檔，或從沒成功讀過一次
     return runtime_config

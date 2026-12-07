@@ -15,6 +15,8 @@
     多行照多行；插在指定的兄弟後面、縮排與逗號對；刪鍵；說明用的 `"_…"` 鍵與中文保留；意思對不上就丟錯、不回結果
   - 寫設定檔（`update_llm_runtime_config`）：寫成、熱讀拿到新的；現在讀不懂、改完驗證不過、`expect` 對不上都確定沒寫、原檔不動；
     換名之後被改回只標 `overwritten`、不算沒寫；測試行程寫正式路徑直接丟錯；測試行程的備份目錄不在正式的 /logs
+  - 換下來的模型（`replaced_model`）：主模型那幾欄換下來的轉給新主模型（照著鏈找到最後一顆、繞圈不卡住、不設期限），
+    讀字清空、審核換掉記墓碑（不送）；又變回角色或進了換入清單就刪紀錄；兩個路徑各記各的
   - 額度分配（`claude.budget`）：沒寫照預設；負的、無限大、每人上限或兩份起點比總額大、門檻不在 0～1 或沒排好整份不採用；
     不認得的欄位不採用、記警告，其他欄位照常生效；`claude` 段多了舊版不認得的欄位照樣讀得進來；環境變數只放兩把金鑰
 """
@@ -256,6 +258,83 @@ class UpdateRuntimeConfigTests(unittest.TestCase):
         backup = Path(llm_settings.config_backup_dir()).resolve()
         self.assertNotEqual(backup, (LOGS_DIR / "llm_runtime_config_backup").resolve())
         self.assertFalse(str(backup).startswith(str(LOGS_DIR.resolve()) + os.sep))
+
+
+class ReplacedModelTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "llm_runtime_config.json"
+        llm_settings._reset_replacements()
+        self.addCleanup(llm_settings._reset_replacements)
+        self.now = 1000.0
+        patcher = mock.patch.object(llm_settings, "_replace_clock", lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.stamp = time.time()
+        self.write(FIXTURE)
+
+    def write(self, text, path=None):
+        path = path or self.path
+        path.write_text(text, encoding="utf-8")
+        self.stamp += 2
+        os.utime(path, (self.stamp, self.stamp))
+        hot_files.forget(path)
+        self.addCleanup(hot_files.forget, path)
+        load_llm_runtime_config(path)
+
+    def edit(self, changes, path=None):
+        path = path or self.path
+        self.write(edit_json_text(path.read_text(encoding="utf-8"), changes), path)
+
+    def main_to(self, name):
+        self.edit([JsonSet((field,), name) for field in ("model", "ambient_model", "personality_model")])
+
+    def test_main_model_changes_forward_to_the_new_main(self):
+        self.main_to("B")
+        got = llm_settings.replaced_model("main-model", path=self.path)
+        self.assertEqual((got.successor, got.roles), ("B", ("model", "ambient_model", "personality_model")))
+        self.assertIsNone(llm_settings.replaced_model("B", path=self.path))
+
+    def test_following_the_chain_and_no_expiry(self):
+        self.main_to("B")
+        self.main_to("C")
+        self.now += 3 * 3600
+        self.assertEqual(llm_settings.replaced_model("main-model", path=self.path).successor, "C")
+        self.assertEqual(llm_settings.replaced_model("B", path=self.path).successor, "C")
+
+    def test_cleared_ocr_and_replaced_moderation_are_tombstones(self):
+        self.edit([JsonSet(("ocr_model",), None), JsonSet(("moderation_model",), "user.small"),
+                   JsonDelete(("backends", "lemonade", "ocr_load_options"))])
+        self.edit([JsonSet(("moderation_model",), "user.other"),
+                   JsonSet(("backends", "lemonade", "swap_in_models"), ["user.other"])])
+        ocr = llm_settings.replaced_model("ocr", path=self.path)
+        self.assertIsNotNone(ocr)
+        self.assertIsNone(ocr.successor, "讀字模型換下來不送")
+        small = llm_settings.replaced_model("user.small", path=self.path)
+        self.assertIsNone(small.successor)
+        self.assertEqual(small.roles, ("moderation_model",))
+
+    def test_a_model_that_comes_back_or_is_still_kept_is_forgotten(self):
+        self.main_to("B")
+        self.main_to("main-model")
+        self.assertIsNone(llm_settings.replaced_model("main-model", path=self.path))
+        self.assertEqual(llm_settings.replaced_model("B", path=self.path).successor, "main-model")
+        self.edit([JsonSet(("moderation_model",), "user.small")])
+        self.edit([JsonSet(("moderation_model",), None)])
+        self.assertIsNone(llm_settings.replaced_model("small", path=self.path), "還在換入清單上：不算換下來")
+
+    def test_a_loop_does_not_hang(self):
+        table = {"a": llm_settings.Replaced("a", "b", ("model",), 0), "b": llm_settings.Replaced("b", "a", ("model",), 0)}
+        with mock.patch.dict(llm_settings._REPLACED, {llm_settings._path_key(self.path): table}):
+            self.assertIsNone(llm_settings.replaced_model("a", path=self.path).successor)
+
+    def test_each_path_keeps_its_own_record(self):
+        other = Path(self.dir.name) / "other.json"
+        self.write(FIXTURE, other)
+        self.main_to("B")
+        self.assertIsNotNone(llm_settings.replaced_model("main-model", path=self.path))
+        self.assertIsNone(llm_settings.replaced_model("main-model", path=other))
 
 
 class ModelKeyTests(unittest.TestCase):
