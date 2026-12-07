@@ -7,8 +7,9 @@
 介面：
 - `opencc_converter(config)`：照設定檔名（例：`"s2t.json"`）回 OpenCC 轉換器；沒裝 opencc 回 None。同一個設定只載入一次。
 - `traditional_glyphs(text)`：把編不進 Big5、而且一個字轉得出另一個 Big5 字的字換掉（簡體或日文字形 → 繁體），其餘不動。
-- `model_text(text, feature=)`：模型寫的回答送出前用。同 `traditional_glyphs`，另外把這則換了幾個字記進當天的統計
-  （`settings/runtime/model_text_stats.json`，留 `MODEL_TEXT_STATS_DAYS` 天）。
+- `model_text(text, feature=)`：模型寫的回答送出前用。同 `traditional_glyphs`，再把當「麼」用的「么」換成「麼」
+  （前一個字在 `MO_BEFORE_YAO`、後一個字不在 `YOUNGEST_AFTER_YAO`）、「干么」換成「幹麼」，並把這則換了幾個字記進
+  當天的統計（`settings/runtime/model_text_stats.json`，留 `MODEL_TEXT_STATS_DAYS` 天）。
 - `model_text_stats(days)`：最近幾天（含今天）每個功能的統計：幾則回答、幾則有換字、共換幾個字。
 - `script_of(ch)`、`is_boundary(text, i)`：字界判斷（漢字與假名、韓文一類，其他文字與數字一類，符號另一類；頭尾、旁邊是
   符號、換了一類就是邊界）。群友名字比對（`llm.persona.member_names`）與夜間資料庫的詞比對共用這一份。
@@ -17,6 +18,7 @@
 - 整段簡轉繁只拿來比對（搜尋的索引與查詢兩邊一起轉）；要給人或模型看的字用 `traditional_glyphs`。
 - 轉換器是行程共用的物件，呼叫端不要改它。
 - `model_text` 只給模型寫的那段：/askai 不動群友打的問題，交易訊息不經過它。統計寫不進去只記一行 log，照樣回換好的字。
+- 「么」換「麼」只在 `model_text`，`traditional_glyphs` 不換：它只看單字，「么」要看前後的字才分得出是不是當「麼」用。
 
 例外與決策：
 - 不整段簡轉繁：OpenCC 會把本來就對的用語換成另一種寫法（「共鳴回路」變「共鳴迴路」、「凶」變「兇」），
@@ -24,8 +26,15 @@
   都是公告自己混進的簡體字。
 - 有假名的那一行整行不換：日文的漢字很多也編不進 Big5，換了會把日文改壞。
 - 一個字轉出不只一個字（詞組轉換）的不換。
-- 送出前換字而不是在提示詞裡要求寫繁體：提示詞補丁實測擋不住模型混進簡體字。統計只數得到 Big5 以外的字，
-  「什么」這類 Big5 裡就有的簡體字換不到也數不到，主控台照實標成「Big5 以外、已換掉的字」。
+- 送出前換字而不是在提示詞裡要求寫繁體：提示詞補丁實測擋不住模型混進簡體字。統計只數得到 Big5 以外的字與換掉的「么」「干」，
+  其他 Big5 裡就有的簡體字換不到也數不到，主控台照實標成「Big5 以外、已換掉的字」。
+- Big5 裡有的簡體字只換「么」：簡體把「麼」併進「么」，模型常寫出「那么」「這么」「是么？」。只換接在
+  `MO_BEFORE_YAO` 後面的（什么、这么、多么、要么，句尾問句的是么、好么、对么）；「对」也列著，沒裝 opencc 時它換不成
+  「對」。其他 Big5 裡有的簡體字（里、后、着）繁體也照樣在用，不換。
+- 「么」後面接 `YOUNGEST_AFTER_YAO`（兒、妹、女、弟這類稱呼）的不換：那是「么」在繁體自己的意思「最小的」，
+  「他是么兒」「是么妹」「這么女」的「么」都是這個；「儿」也列著，它在 Big5 裡，字形不會換成「兒」。
+- 「干么」整個換成「幹麼」：簡體的「干么」就是幹嘛，「干」接「么」在繁體沒有正常用法；「干」自己在繁體另有意思
+  （干涉、若干），所以只在接「么」時換。
 """
 from __future__ import annotations
 
@@ -89,6 +98,20 @@ def traditional_glyphs(text: str) -> str:
     )
 
 
+#: 接在這幾個字後面的「么」是當「麼」用：什么、这么、多么、要么，句尾問句的是么、好么、对么，幹么
+MO_BEFORE_YAO = "什甚怎那這这多要是好對对幹"
+#: 「么」後面接這幾個字時是「最小的」（么兒、么妹、么女），不換
+YOUNGEST_AFTER_YAO = "兒儿妹女子弟叔姑舅姨"
+_YAO_AS_MO = re.compile(f"(?<=[{MO_BEFORE_YAO}])么(?![{YOUNGEST_AFTER_YAO}])")
+#: 簡體的「干么」是幹嘛，「干」接「么」在繁體沒有正常用法，兩個字一起換
+_GAN_YAO = re.compile(f"干么(?![{YOUNGEST_AFTER_YAO}])")
+
+
+def _yao_as_mo(text: str) -> str:
+    """「干么」換成「幹麼」、當「麼」用的「么」換成「麼」；一個字只換成一個字。"""
+    return _YAO_AS_MO.sub("麼", _GAN_YAO.sub("幹麼", text))
+
+
 #: 模型回答換字的統計：{"days": {"YYYY-MM-DD": {功能: {"replies", "fixed", "chars"}}}}
 MODEL_TEXT_STATS_PATH = runtime_path("model_text_stats.json")
 #: 統計留幾天（主控台看昨天與近 7 天，多留一些給事後對照）
@@ -96,8 +119,10 @@ MODEL_TEXT_STATS_DAYS = 30
 
 
 def model_text(text: str, *, feature: str) -> str:
-    """模型寫的回答送出前換掉 Big5 以外的字形，並把這則換了幾個字記進當天、這個功能的統計。"""
+    """模型寫的回答送出前換掉 Big5 以外的字形與當「麼」用的「么」，並把這則換了幾個字記進當天、這個功能的統計。"""
     fixed = traditional_glyphs(text)
+    if fixed:
+        fixed = _yao_as_mo(fixed)
     # 一個字只換成一個字，長度不變，逐字比就是換了幾個
     changed = sum(1 for before, after in zip(text or "", fixed or "") if before != after)
     try:
