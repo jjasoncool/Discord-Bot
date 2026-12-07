@@ -509,6 +509,9 @@ class _SwapBackend:
         self.load_then_timeout: set[str] = set()
         #: 給了就讓確認載入卡在執行緒裡，等它被 set 才做完
         self.ensure_gate = None
+        #: 給了就讓 `load_gate_model` 的載入卡在執行緒裡，等它被 set 才做完
+        self.load_gate = None
+        self.load_gate_model = ""
         self.hold: asyncio.Event | None = None
         self.chat_started = asyncio.Event()
         self.admin = self
@@ -520,6 +523,8 @@ class _SwapBackend:
 
     def load(self, *, model_name: str, recipe_options: dict, timeout: float, save_options: bool = True) -> None:
         self.events.append(("load", model_name, dict(recipe_options), save_options, gate.current_owner()))
+        if self.load_gate is not None and model_name == self.load_gate_model:
+            self.load_gate.wait(5)
         if model_name in self.fail_load:
             raise LlmAPIError("HTTP 500", status=500, detail='{"error": {"message": "llama-server failed to start"}}')
         self.loaded.add(model_name)
@@ -833,6 +838,28 @@ class ModelSwapTests(_GateTestCase):
             await asyncio.wait_for(task, timeout=5)
         self.assertFalse(gate.stream_busy())
         self.assertIn(("ensured", "main"), backend.events)
+
+    async def test_a_cancelled_swap_round_keeps_the_gate_until_the_load_finishes(self):
+        """換入那一輪被取消（bot 停機）時載入還在執行緒裡：等它做完才放閘門，不然下一個拿閘門的會在模型載到一半時動模型。"""
+        import threading
+        backend = _SwapBackend()
+        backend.load_gate, backend.load_gate_model = threading.Event(), "small"
+        caller = asyncio.create_task(_ask(_swap_service(backend), "small"))
+        for _ in range(200):
+            if [e for e in backend.of("load") if e[1] == "small"]:
+                break
+            await asyncio.sleep(0.01)
+        llm_service._SWAP_ROUNDS["small"].cancel()
+        await asyncio.sleep(0.05)
+        self.assertEqual(gate.current_owner(), "swap:small", "載入還在跑，閘門不能先放")
+        backend.load_gate.set()
+        with self.assertRaises((asyncio.CancelledError, llm_service.ModelSwapError)):
+            await asyncio.wait_for(caller, timeout=5)
+        for _ in range(100):
+            if gate.current_owner() is None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNone(gate.current_owner())
 
     async def test_tool_round_does_not_resend_after_a_swap_failure(self):
         backend = _SwapBackend()

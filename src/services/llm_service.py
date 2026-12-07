@@ -55,6 +55,8 @@
   放不下時載入失敗還會清空全部模型。換掉主模型那格空間最大；代價是一輪要幾十秒、其他對話請求排隊，主模型換了行程、
   提示詞快取變空（實測數字記在交接檔讀圖區塊 askai-image-read 換模型那段）。
 - 換入的那一輪在背景 task 裡做：呼叫端（一份表單）被取消時，卸到一半的主模型照樣載回。
+- 拿著閘門的載入、卸載一律經 `_admin_load`／`_admin_unload`（`_run_to_end`）：被取消時等執行緒裡的那一步做完才放閘門；
+  用 `asyncio.to_thread` 的話取消會馬上往外走，閘門放掉時後端還在載。
 """
 from __future__ import annotations
 
@@ -809,6 +811,24 @@ class LLMService:
             pinned, note = False, f"釘選失敗：{(backend_message(exc) or str(exc) or type(exc).__name__)[:200]}"
         return result("loaded", note, pid=_entry_pid(find_loaded(await self.loaded_models(), model)), pinned=pinned)
 
+    # ---------- 載入、卸載（拿著閘門的呼叫端用；被取消也等它做完才往外走） ----------
+
+    async def _admin_load(self, model: str, options: Optional[dict[str, Any]], timeout: float) -> None:
+        """叫後端的 admin 載入一顆（不存進後端的設定、不帶釘選）；呼叫端拿著閘門，被取消時等執行緒裡的載入做完才往外走，
+        不然閘門放掉、下一個拿閘門的會在模型載到一半時動模型。"""
+        await _run_to_end(self._client.admin.load, model_name=model, recipe_options=dict(options or {}),
+                          timeout=timeout, save_options=False)
+
+    async def _admin_unload(self, model: str, timeout: float) -> bool:
+        """卸掉一顆；本來就不在（後端回 404：被擠掉了、或後端重啟過）回 False、不算錯。被取消時同樣等它做完。"""
+        try:
+            await _run_to_end(self._client.admin.unload, model=model, timeout=timeout)
+        except LlmAPIError as exc:
+            if exc.status != 404:
+                raise
+            return False
+        return True
+
     # ---------- 換模型：不常駐的模型用時才換進來 ----------
 
     def _needs_swap(self, model: str) -> bool:
@@ -883,8 +903,7 @@ class LLMService:
                     await self._unload_for_swap(main)
                 # 先記「送過載入」再送：用戶端逾時、連線斷掉、被取消時，後端可能還在載、或已經載好，收尾都要卸
                 load_sent = True
-                await asyncio.to_thread(admin.load, model_name=model, recipe_options=dict(load_options.get(model) or {}),
-                                        timeout=_SWAP.load_timeout_seconds, save_options=False)
+                await self._admin_load(model, load_options.get(model), _SWAP.load_timeout_seconds)
             except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
                 reason = (backend_message(exc) or str(exc))[:200]
                 what = f"{model} 載不進來" if load_sent else f"卸不掉主模型 {main}"
@@ -986,18 +1005,13 @@ class LLMService:
                 job.future.set_exception(error)
 
     async def _unload_for_swap(self, name: str) -> None:
-        """換模型時卸掉這顆；本來就不在（卸載回 404：被擠掉了、或後端重啟過）不算錯。"""
-        try:
-            await asyncio.to_thread(self._client.admin.unload, model=name, timeout=_SWAP.unload_timeout_seconds)
-        except LlmAPIError as exc:
-            if exc.status != 404:
-                raise
+        """換模型時卸掉這顆；本來就不在不算錯。"""
+        await self._admin_unload(name, _SWAP.unload_timeout_seconds)
 
     async def _restore_after_swap(self, main: str, options: Optional[dict[str, Any]]) -> bool:
         """換模型做完（或做壞）後把主模型載回去；失敗不重試，通知群主（「重新偵測」會再載一次主模型）。"""
         try:
-            await asyncio.to_thread(self._client.admin.load, model_name=main, recipe_options=dict(options or {}),
-                                    timeout=_SWAP.load_timeout_seconds, save_options=False)
+            await self._admin_load(main, options, _SWAP.load_timeout_seconds)
             return True
         except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
             logger.error("換模型後主模型載不回來 model=%s：%s", main, exc)
