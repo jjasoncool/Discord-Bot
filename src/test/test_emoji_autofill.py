@@ -6,7 +6,7 @@
 - 別的伺服器的表情集中寫在檔尾 AI 專區；別的伺服器的貼圖寫 `sticker_dictionary.txt`（用 ID 當鍵）
 - 每個只看一次：寫進字典就不再是對象；看不出來、失敗、試跑看過的，隔一段時間才再看；同一個表情連發只看一次
 - 試跑（dry_run）只寫 log、不寫檔；每天有上限；04:00 維護時段不跑；任何錯誤都不往外丟（不能打斷 on_message）
-- 每天第一次改寫字典前備份；寫進去的描述馬上被讀到（不用重啟）
+- 每天第一次改寫字典前備份；寫進去的描述馬上被讀到（不用重啟）；讀完到換名之間被手改了，照最新的重算、手改的留著
 - 本伺服器的貼圖有增刪改時，描述快取跟著更新；別的伺服器的貼圖查得到 AI 補的描述
 
 執行：
@@ -171,6 +171,36 @@ class FillTests(FilesTestBase):
         backups = list(self.backup_dir.iterdir())
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(encoding="utf-8"), DICT, "備份的是第一次改寫前的原檔")
+
+
+class HandEditWhileWritingTests(FilesTestBase):
+    """補字典時，讀完到換名之間使用者存了檔：照最新的內容重算一次，使用者改的留著。"""
+
+    def _user_saves(self, path, line):
+        from utils import safe_write
+        real = safe_write._read_latest
+        calls = {"n": 0}
+
+        def read(p, missing_ok):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                p.write_text(p.read_text(encoding="utf-8") + line, encoding="utf-8")
+            return real(p, missing_ok)
+        return mock.patch.object(safe_write, "_read_latest", read)
+
+    def test_emoji_fill(self):
+        with self._user_saves(self.emoji_path, "hand_added = 手寫的\n"):
+            self.assertTrue(ed.fill("worryWDYM", "擔心困惑", "think", backup_dir=str(self.backup_dir)))
+        lines = self.lines()
+        self.assertIn("hand_added = 手寫的", lines)
+        self.assertIn("worryWDYM = 擔心困惑 | think", lines)
+
+    def test_sticker_add(self):
+        sd.add(12, "First", "第一", backup_dir=str(self.backup_dir))
+        with self._user_saves(self.sticker_path, "99 = 手寫｜手寫的\n"):
+            self.assertTrue(sd.add(13, "Nana", "懷疑", backup_dir=str(self.backup_dir)))
+        self.assertEqual(sd.lookup(99), "手寫｜手寫的")
+        self.assertEqual(sd.lookup(13), "Nana｜懷疑")
 
 
 class StickerDictionaryTests(FilesTestBase):

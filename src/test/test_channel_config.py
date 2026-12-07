@@ -1,7 +1,8 @@
 """config.json 的讀寫（utils/utils.py 的 ChannelConfig）。
 
 守的底線：
-- 手改的內容不會被 Discord 存設定蓋掉：寫入前重讀磁碟上最新的內容，只改這次的那一項
+- 手改的內容不會被 Discord 存設定蓋掉：寫入前重讀磁碟上最新的內容，只改這次的那一項；讀完到換名之間被手改了，
+  照最新的內容重算一次，手改的留著
 - 手改後下一次讀就生效（看檔案修改時間，不是等 5 分鐘快取過期）
 - 檔案壞掉（JSON 寫錯）時：寫入拒絕、檔案不動；讀取沿用上次的正確內容，綁頻道的功能不會一起停
 - 讀到的是複本，呼叫端改了不會影響別人
@@ -113,10 +114,22 @@ class ConfigTests(ConfigTestBase):
 
     async def test_write_error_is_reported_and_file_untouched(self):
         before = self.path.read_text(encoding="utf-8")
-        with mock.patch("utils.utils.replace_text", side_effect=PermissionError("備份目錄不能寫")):
+        with mock.patch("utils.safe_write.replace_text", side_effect=PermissionError("備份目錄不能寫")):
             with self.assertRaises(ConfigWriteError):
                 await ChannelConfig.update_config(lambda c: c.__setitem__("b", 2), str(self.path), caller="test")
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+
+    async def test_hand_edit_between_reading_and_writing_is_kept(self):
+        edits = [{"a_channel_id": 1, "role_mapping": {"Trader": [5]}, "hand_edited": True}]
+
+        def apply(config):
+            if edits:
+                self.write(edits.pop())   # 讀完之後、換名之前有人存檔
+            config["b_channel_id"] = 2
+        await ChannelConfig.update_config(apply, str(self.path), caller="test")
+        disk = self.on_disk()
+        self.assertTrue(disk.get("hand_edited"), "換名前發現被改了，照最新的重算")
+        self.assertEqual(disk["b_channel_id"], 2)
 
     async def test_missing_file_reads_empty(self):
         self.path.unlink()

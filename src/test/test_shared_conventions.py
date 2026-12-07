@@ -270,6 +270,34 @@ def _find_direct_model_load_unload_in_tree(tree: ast.AST) -> list[int]:
     return hits
 
 
+def _find_hand_rolled_rewrites(path: Path) -> list[int]:
+    return _find_hand_rolled_rewrites_in_tree(_parse(path))
+
+
+def _find_hand_rolled_rewrites_in_tree(tree: ast.AST) -> list[int]:
+    """同一個函式裡讀一個檔（`X.read_text(`、`open(X)`）又對同一個 X 叫 `replace_text(`：自己寫「讀最新、改、寫回」。
+    原本四處各寫一套，有的缺檔照寫、有的 OSError 沒轉、有的沒有鎖；換名前再比一次、照路徑排隊只在 `update_text`。
+    看的是參數文字一不一樣：先存成別的名字再寫繞得過，審查時要留意。"""
+    hits: set[int] = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        reads: set[str] = set()
+        writes: list[tuple[str, int]] = []
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "read_text":
+                reads.add(ast.unparse(func.value))
+            elif isinstance(func, ast.Name) and func.id == "open" and node.args:
+                reads.add(ast.unparse(node.args[0]))
+            elif _call_name(node) == "replace_text" and node.args:
+                writes.append((ast.unparse(node.args[0]), node.lineno))
+        hits.update(line for target, line in writes if target in reads)
+    return sorted(hits)
+
+
 def _find_raw_runtime_json_io(path: Path) -> list[int]:
     """自己 `open()`／`read_text()`／`write_text()` 一個 bot 寫的檔（`settings/runtime/` 底下、舊名 `*_runtime.json`、價格表）的那幾行。
 
@@ -2393,6 +2421,16 @@ RULES = [
         },
     ),
     Rule(
+        name="自己寫「讀最新內容、改、寫回」會被手改的檔（缺檔照寫會只剩這次改的、換名前沒再比會蓋掉剛存的、沒有鎖會互相蓋掉）",
+        finder=_find_hand_rolled_rewrites,
+        canonical="utils.safe_write.update_text（讀最新、transform、換名前再比、照路徑的鎖；換名之後不丟「沒寫」）",
+        allowed={
+            "utils/safe_write.py",
+            # 身分檔整份由 bot 產生，讀只為比對內容有沒有變，不是照舊內容改
+            "services/hermes_jobs.py",
+        },
+    ),
+    Rule(
         name="交給 Hermes 的長工作自己寫單件收尾（跑、記 run id、照用量帳記花費、比對還是跑中才改結果）：研究與夜間各寫一份時，"
              "一份出錯往外丟、一份吞掉，研究組報告出錯還會把做完、花了錢的那件收掉並標成失敗",
         finder=_find_hand_rolled_job_recording,
@@ -2991,6 +3029,37 @@ class DirectModelLoadFinderTests(unittest.TestCase):
             "model.load(path)\n"
             "svc.release_model('m')\n"
         )
+        self.assertEqual(self._scan(src), [])
+
+
+class HandRolledRewriteFinderTests(unittest.TestCase):
+    """「自己寫讀最新、改、寫回」規則的偵測器。"""
+
+    def _scan(self, src):
+        return _find_hand_rolled_rewrites_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_reading_then_replacing_the_same_file(self):
+        src = """
+        def add(path):
+            raw = path.read_text(encoding="utf-8")
+            replace_text(path, raw + "x", backup_dir=b)
+
+        def edit(name):
+            with open(name) as f:
+                data = json.load(f)
+            safe_write.replace_text(name, json.dumps(data), backup_dir=b)
+        """
+        self.assertEqual(self._scan(src), [4, 9])
+
+    def test_ignores_whole_writes_and_other_files(self):
+        src = """
+        def write_soul(target, text):
+            replace_text(target, text, backup_dir=b)
+
+        def copy(src, dst):
+            raw = src.read_text()
+            replace_text(dst, raw, backup_dir=b)
+        """
         self.assertEqual(self._scan(src), [])
 
 
