@@ -229,7 +229,8 @@ class MenuTests(ConsoleTestBase):
         for action in ("role_manager", "set_channel", "bot_status", "list_channels", "list_roles",
                        "set_role_permissions", "list_role_permissions", "remove_role_permissions"):
             self.assertIsNotNone(admin_console.LegacyMenuButton.__discord_ui_compiled_template__.fullmatch(action), action)
-        self.assertEqual(admin_console.DYNAMIC_ITEMS, (admin_console.ConsoleButton, admin_console.LegacyMenuButton))
+        self.assertEqual(admin_console.DYNAMIC_ITEMS, (admin_console.ConsoleButton, admin_console.LegacyMenuButton,
+                                                       admin_console.ResidencySelect))
 
     async def test_send_console_is_owner_only_and_ephemeral_in_guild(self):
         dm = self.interaction()
@@ -1015,6 +1016,126 @@ class GuildsScreenTests(ConsoleTestBase):
         self.assertEqual(admin_console._GUILDS_COG, self.oac.OwnerAlertCommands.__cog_name__)
 
 
+class ModelsScreenTests(ConsoleTestBase):
+    """「模型」畫面：先切讀取中再畫；角色、格子、顯示卡、每顆一行；選單只列可以常駐的（加勾著但不能常駐的）；
+    送出＝背景開始做、畫面回「開始了」、控制項灰著；操作中再按回「還在做」。"""
+
+    def setUp(self):
+        super().setUp()
+        from llm.client.http_client import AvailableModel, BackendInventory, GpuMemory, LoadedModel
+        from services.model_residency import ModelsScreen
+        from sys_settings.llm_settings import LLMRuntimeConfig
+        cfg = LLMRuntimeConfig.model_validate({
+            "backend": "lemonade", "model": "Main", "ambient_model": "Main", "embed_model": "Emb", "ocr_model": "OCR",
+            "moderation_model": "user.Small", "rerank_model": "RR",
+            "backends": {"lemonade": {"swap_in_models": ["user.Small"], "resident_models": ["OCR", "Gone"]}}})
+        listed = {n: AvailableModel(n, t, (), size) for n, t, size in (
+            ("Main", "llm", 32.5), ("OCR", "llm", 2.1), ("Emb", "embedding", 0.6), ("Small", "llm", 4.4),
+            ("Gemma", "llm", 14.4), ("Voice", "tts", 1.0))}
+        inventory = BackendInventory(
+            loaded={"Main": LoadedModel("Main", "llm", 11, False, True, True), "OCR": LoadedModel("OCR", "llm", 12, True, True, True)},
+            max_models={"llm": 2, "embedding": 2}, gpus=(GpuMemory("a", "c", 13.4, 15.9), GpuMemory("b", "c", 12.5, 15.9)),
+            available=listed)
+        self.data = ModelsScreen(cfg, inventory, ("OCR", "Gone"), {"OCR": {"gpus": {"a": 0.0, "b": 2.4}}}, None, None)
+        self.started = []
+
+        def start(kind, **args):
+            self.started.append((kind, args))
+            return True, "⏳ 開始改常駐模型"
+        self.cog = SimpleNamespace(residency=object(), residency_screen=mock.AsyncMock(side_effect=lambda: self.data),
+                                   start_residency_op=start, resume_residency=mock.AsyncMock(return_value="✅ 已解除停用"))
+        self.cogs["OwnerAlertCommands"] = self.cog
+
+    async def test_the_main_menu_and_the_status_panel_lead_here_under_the_same_name(self):
+        self.assertIn(("models", "模型"), [(screen, title) for screen, title, _, _ in admin_console.ACTIONS])
+        from commands import admin_status
+        from utils import owner_alerts
+        owner_alerts.reset()
+        self.addCleanup(owner_alerts.reset)
+        panel = await admin_status.render_status()
+        self.assertIn("console:models", ids_of(panel))
+        self.assertLessEqual(panel._total_children, 40)
+
+    async def test_the_screen_reads_lemonade_first_then_lists_every_model(self):
+        interaction = await self.press("console:models")
+        self.assertIn("讀取 Lemonade", layout_text(interaction.response.edit_message.await_args.kwargs["view"]))
+        view = self.view(interaction)
+        text = layout_text(view)
+        self.assertIn("主模型：Main（插話、人格跟主模型）", text)
+        self.assertIn("讀字：OCR", text)
+        self.assertIn("對話 2/2：Main、OCR📌", text)
+        self.assertIn("第 1 張 13.4／15.9 GiB（剩 2.5）", text)
+        self.assertIn("☑ **OCR**", text)
+        self.assertIn("佔 0.0＋2.4 GiB（量過）", text)
+        self.assertIn("☐ **Gemma**", text)
+        self.assertIn("檔案 14.4 GB（沒量過）", text)
+        self.assertIn("換入用（用時才換進來），不能常駐", text)
+        self.assertIn("☑ **Gone**", text)
+        self.assertIn("Lemonade 清單上沒有", text)
+        [select] = [getattr(c, "item", c) for c in view.walk_children() if isinstance(getattr(c, "item", c), discord.ui.Select)]
+        self.assertEqual("models:pick:0", select.custom_id)
+        values = {o.value: o for o in select.options}
+        self.assertNotIn("Small", values, "沒勾的換入用不列成選項")
+        self.assertNotIn("Voice", values, "類型不認得、沒勾的不列")
+        self.assertIn("Gone", values, "勾著但不能常駐的列出來，群主才取消得了")
+        self.assertEqual("不能常駐，取消勾選", values["Gone"].description)
+        self.assertTrue(values["OCR"].default)
+        self.assertFalse(values["Gemma"].default)
+        self.assertIn("要先換角色才能取消", values["Main"].description)
+        self.assertEqual(0, select.min_values)
+        self.assertIn("**Emb**　向量　", text)
+        self.assertNotIn("向量・向量", text, "角色跟類型同名只寫一次")
+
+    async def test_a_loaded_model_with_other_options_says_checking_reloads_it(self):
+        from llm.client.http_client import LoadedModel
+        cfg = self.data.config.model_copy(deep=True)
+        cfg.backends["lemonade"].model_load_options["Gemma"] = {"ctx_size": 8192}
+        inventory = self.data.inventory
+        loaded = dict(inventory.loaded, Gemma=LoadedModel("Gemma", "llm", 13, False, True, True, {"ctx_size": 4096}))
+        self.data = self.data.__class__(**{**self.data.__dict__, "config": cfg,
+                                           "inventory": inventory.__class__(**{**inventory.__dict__, "loaded": loaded})})
+        view = self.view(await self.press("console:models"))
+        [select] = [getattr(c, "item", c) for c in view.walk_children() if isinstance(getattr(c, "item", c), discord.ui.Select)]
+        self.assertIn("照設定檔的參數重載", {o.value: o for o in select.options}["Gemma"].description)
+
+    async def test_submitting_the_select_starts_in_the_background_and_greys_the_controls(self):
+        interaction = self.interaction()
+        options = [discord.SelectOption(label=n, value=n) for n in ("Main", "OCR", "Gemma")]
+        await admin_console.models_pick(interaction, 0, [o.value for o in options], ["Main", "Gemma"])
+        self.assertEqual([("apply", {"page_models": ["Main", "OCR", "Gemma"], "picked": ["Main", "Gemma"]})], self.started)
+        first = layout_text(interaction.response.edit_message.await_args.kwargs["view"])
+        self.assertIn("讀取 Lemonade", first, "先回應（三秒內），再讀 Lemonade")
+        self.assertIn("開始改常駐模型", first)
+        self.data = self.data.__class__(**{**self.data.__dict__, "busy": "正在改常駐模型（12:00 開始；做完會私訊你）"})
+        interaction = self.interaction()
+        await admin_console.models_pick(interaction, 0, ["OCR"], [])
+        view = self.view(interaction)
+        self.assertIn("⏳ 正在改常駐模型", layout_text(view))
+        [select] = [getattr(c, "item", c) for c in view.walk_children() if isinstance(getattr(c, "item", c), discord.ui.Select)]
+        self.assertTrue(select.disabled, "操作中選單灰著")
+
+    async def test_a_page_without_options_is_reported_stale(self):
+        interaction = self.interaction()
+        await admin_console.models_pick(interaction, 0, [], [])
+        self.assertEqual([], self.started)
+        self.assertIn("畫面過期", layout_text(self.view(interaction)))
+
+    async def test_resume_button_only_when_stopped(self):
+        view = self.view(await self.press("console:models"))
+        self.assertNotIn("console:models:resume", ids_of(view))
+        self.data = self.data.__class__(**{**self.data.__dict__, "stopped": "載不進來"})
+        interaction = await self.press("console:models:resume")
+        view = self.view(interaction)
+        self.assertIn("✅ 已解除停用", layout_text(view))
+        self.cog.resume_residency.assert_awaited_once()
+
+    def test_the_select_custom_id_round_trips(self):
+        select = admin_console.ResidencySelect(3, options=[discord.SelectOption(label="a", value="a")])
+        self.assertEqual("models:pick:3", select.item.custom_id)
+        self.assertEqual("3", admin_console.ResidencySelect.__discord_ui_compiled_template__.fullmatch("models:pick:3")["page"])
+        self.assertIsNone(admin_console.ConsoleButton.__discord_ui_compiled_template__.fullmatch("models:pick:3"))
+
+
 class RolesScreenTests(ConsoleTestBase):
     """角色管理畫在主控台那一則上：列現況、勾選畫面分頁多選、寫 role_mapping。"""
 
@@ -1123,7 +1244,8 @@ class RolesScreenTests(ConsoleTestBase):
         # 名單寫死：少登記一個就是重啟後「此互動失敗」
         self.bot.add_dynamic_items.assert_called_once_with(
             channel_panel.PanelButton, channel_panel.PanelPickSelect, channel_panel.ChannelSelect, channel_panel.UnbindSelect,
-            admin_console.ConsoleButton, admin_console.LegacyMenuButton, management_commands.RoleButton, management_commands.RoleSelect)
+            admin_console.ConsoleButton, admin_console.LegacyMenuButton, admin_console.ResidencySelect,
+            management_commands.RoleButton, management_commands.RoleSelect)
         self.assertEqual(self.bot.add_view.call_count, 1, "只剩自我介紹面板是整張 persistent View")
         self.assertFalse(hasattr(management_commands, "ServerInfoView"))
         self.assertFalse(hasattr(management_commands, "RoleManagerView"))

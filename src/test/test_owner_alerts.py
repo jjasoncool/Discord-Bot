@@ -442,6 +442,28 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.retest_residency("slots_llm")
         self.cog.residency.retest.assert_awaited_once_with("slots_llm")
 
+    async def test_a_console_result_line_does_not_clear_the_stop_alert(self):
+        """主控台「模型」做完私訊一行（key console）；收拾不了而停用時，停用警報（key stopped）要留著。"""
+        kind = oac.model_residency.ALERT_KIND
+        owner_alerts.emit(kind, oac.model_residency.STOPPED_KEY, "🛑 停用", severity="error")
+        self.cog.residency = SimpleNamespace(try_start=lambda label: True, busy_with=None,
+                                             run_op=mock.AsyncMock(return_value="❌ 收拾不了，自動載入已停用"))
+        started, line = self.cog.start_residency_op("apply", page_models=["a"], picked=[])
+        self.assertTrue(started)
+        self.assertIn("開始", line)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertTrue(owner_alerts.is_active(kind, oac.model_residency.STOPPED_KEY))
+        self.assertTrue(any("收拾不了" in (m.content or "") for m in self.sent), "結果私訊出去")
+
+    async def test_a_second_console_operation_while_one_runs_is_told_to_wait(self):
+        from datetime import datetime
+        self.cog.residency = SimpleNamespace(try_start=lambda label: False,
+                                             busy_with=("改常駐模型", datetime(2026, 12, 7, 10, 31)))
+        started, line = self.cog.start_residency_op("apply", page_models=["a"], picked=[])
+        self.assertFalse(started)
+        self.assertIn("上一個操作還在做（改常駐模型，10:31 開始）", line)
+
     async def test_the_residency_loop_runs_while_the_cog_is_loaded(self):
         self.assertIsNotNone(self.cog.residency)
         self.assertFalse(self.cog._residency_watch.done())

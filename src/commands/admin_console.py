@@ -1,5 +1,5 @@
 """管理主控台：群主的管理操作都在一則訊息上輪流顯示幾個畫面（主選單、機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、AI、Claude 用量、交易看板、
-別人的伺服器），每個畫面都有「回主控台」，操作結果寫在畫面最上面一行；私訊與伺服器裡同一份，重啟後按鈕照樣能按。
+別人的伺服器、模型），每個畫面都有「回主控台」，操作結果寫在畫面最上面一行；私訊與伺服器裡同一份，重啟後按鈕照樣能按。
 
 架構定位：介面層（commands）的 view 與流程，沒有自己的 cog。
   上層：`commands.management_commands`（/server_manager、/server_info 進來；`cog_load` 登記這裡的 DynamicItem）。
@@ -7,7 +7,8 @@
   是它們 import 這裡；這裡要畫它們時才載入，模組層不互相 import）、各功能的 cog（用 `interaction.client.get_cog` 取，不 import：
   `ManagementCommands.open_roles`、`ArticleCommands` 的 `monitor_status_text`／`api_test_report`／`resend_result`／`baha_sync_result`、
   `RollCallCommands.deliver_admin_panel`、`PersonalityCommands` 的 `write_diary_now`／`start_persona_test`／
-  `knowledge_promoted`／`revert_knowledge`、`OwnerAlertCommands` 的 `foreign_guilds`／`decide_guild_access`）、
+  `knowledge_promoted`／`revert_knowledge`、`OwnerAlertCommands` 的 `foreign_guilds`／`decide_guild_access`／
+  `residency_screen`／`start_residency_op`／`resume_residency`）、
   `utils.discord_content`（換畫面、錯誤邊界、訊息上的 custom_id、翻私訊清舊主控台）、`utils.discord_members`（群主檢查、私訊裡找伺服器、取成員）。
 
 介面：
@@ -19,9 +20,10 @@
   Claude 用量畫面（這期起訖與還能用幾天、總額已用與兩個工作區各用多少、起點、每人上限、替乾爹留的、夜間今天還能花的、
   各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
   「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）；
-  `render_guilds(entries, notice=, page=, busy=)`：別人的伺服器（名稱、擁有者、人數、處置，每個一排「留著」「退出」）。
+  `render_guilds(entries, notice=, page=, busy=)`：別人的伺服器（名稱、擁有者、人數、處置，每個一排「留著」「退出」）；
+  `render_models(data, notice=, busy=, page=)`／`model_rows(data)`：模型（角色、格子、顯示卡、每顆一行、多選選單 `ResidencySelect`）。
 - `dispatch(interaction, screen, action=, page=)`：按鈕按下去的入口（檢查群主、找伺服器、換畫面、錯誤邊界）。
-- `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
+- `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`ResidencySelect`：`models:pick:<頁>`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
   伺服器資訊兩顆、角色管理三顆）的 custom_id，按了把那則訊息換成主控台；`DYNAMIC_ITEMS` 給 cog_load 登記。
 
 規則：
@@ -40,7 +42,10 @@
 - 測 API 的 JSON 檔只有 /article_manager 那條路會附；主控台畫面放文字摘要與截短的預覽（一則新版版面放不下三個檔）。
 - 「本週新升的知識」一顆按鈕退回一條、不再確認：退回只改狀態、列還在，按錯了把狀態改回可信就好；
   退回後畫面重列、回第一頁（頁碼欄位放的是詞義 id）。
-- 人格 agent 測試與立即寫日記都在背景跑、結果私訊一行（等模型可能超過互動 token 的 15 分鐘，畫面不能停在「處理中」），主控台只講「開始跑了」。
+- 人格 agent 測試、立即寫日記、模型的載入與卸載都在背景跑、結果私訊一行（等模型可能超過互動 token 的 15 分鐘，畫面不能停在
+  「處理中」），主控台只講「開始了」；模型的操作中控制項灰著，再按回「還在做」。
+- 「模型」的選單是勾選式（預設勾起、整頁換掉）：常駐只有幾顆，群主要一眼看到勾了哪些；這一頁有哪幾顆只認送出那則訊息上的
+  選單選項，畫面開到送出之間清單位移時，沒看到的那顆不會被當成取消。
 - 別人的伺服器：「留著」「退出」與那則私訊上的按鈕是同一份處置（`OwnerAlertCommands.decide_guild_access`），這裡只畫畫面；
   按鈕的頁碼欄位放的是伺服器 id，按完重列、回第一頁（還沒決定的排前面，剛處置的那個位置也變了）。
 - 同一則訊息的 custom_id 不能重複（Discord 整則退件、錯誤看不出哪兩顆撞）：`screen_view` 組畫面時就擋，翻頁按鈕只在超過一頁時放。
@@ -98,6 +103,7 @@ ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("claude", "Claude 用量", "這期花了多少、各功能與誰用得多、今天的 Claude 網搜、設定結算日", "開啟"),
     ("market", "交易看板", "還沒結束的交易、每位觀星者要處理幾筆、週報沒送到的", "開啟"),
     ("guilds", "別人的伺服器", "別人把機器人拉進去的伺服器：誰的、幾個人、留著或退出", "開啟"),
+    ("models", "模型", "哪幾顆一直載著；勾＝現在就載、取消＝現在就卸（設定檔跟著改）", "開啟"),
 )
 _RESEND_KINDS = (("article", "官網公告（文章 ID）"), ("fb", "FB 貼文（資料庫 ID）"),
                  ("it_article", "IT 文章（hkepc_id）"), ("telegram", "Telegram（db id 或 msg #id）"))
@@ -479,7 +485,7 @@ async def _ready(interaction: discord.Interaction) -> Optional[discord.Guild]:
 
 #: 停在子畫面的主控台上只有這幾種按鈕（頻道綁定、角色管理、機器人狀態的子畫面），也要認得；
 #: 警報私訊的 `owner:retest:`、點名面板的 `rollcall:`／`rollcall_admin_` 是別的訊息，刻意不認
-_SUBSCREEN_PREFIXES = ("chpanel:", "roles:", "owner:status:", "owner:panel:")
+_SUBSCREEN_PREFIXES = ("chpanel:", "roles:", "owner:status:", "owner:panel:", "models:")
 
 
 def _is_console(message) -> bool:
@@ -735,10 +741,210 @@ async def _open_guilds(interaction, guild, action, page) -> None:
     await edit_screen(interaction, view=render_guilds(await cog.foreign_guilds(), notice=notice, page=page))
 
 
+# ── 模型 ──
+
+#: 模型常駐所在的 cog（`commands.owner_alert_commands`）
+_MODELS_COG = "OwnerAlertCommands"
+MODELS_SELECT_TEMPLATE = r"models:pick:(?P<page>\d+)"
+_TYPE_WORD = {"llm": "對話", "embedding": "向量", "reranking": "重排"}
+
+
+def _role_line(cfg) -> str:
+    """角色一行：主模型／插話／人格、讀字、向量、重排、審核。"""
+    if cfg is None:
+        return "角色：設定檔讀不到"
+    from sys_settings.llm_settings import model_key
+    main = cfg.model
+    ambient = "插話關著" if not (cfg.ambient_model or "").strip() else \
+        ("插話" if model_key(cfg.ambient_model) == model_key(main) else f"插話：{cfg.ambient_model}")
+    persona = "人格跟主模型" if not (cfg.personality_model or "").strip() or \
+        model_key(cfg.personality_model) == model_key(main) else f"人格：{cfg.personality_model}"
+    parts = [f"主模型：{main}（{ambient}、{persona}）", f"讀字：{cfg.ocr_model or '（不用：讀圖由主模型代讀）'}",
+             f"向量：{cfg.embed_model}", f"重排：{cfg.rerank_model or '（沒有）'}",
+             f"審核：{cfg.moderation_model or '（用主模型）'}（用時才換進來）"]
+    return "**角色**　" + " · ".join(parts)
+
+
+def _slots_line(inventory) -> str:
+    if inventory is None or inventory.max_models is None:
+        return "**格子**　讀不到"
+    from services.model_residency import KNOWN_TYPES
+    parts = []
+    for kind in KNOWN_TYPES:
+        live = [e for e in inventory.loaded.values() if e.alive and e.standard and e.type == kind]
+        limit = inventory.max_models.get(kind)
+        if not live:
+            continue
+        names = "、".join(f"{e.name}{'📌' if e.pinned else ''}" for e in live)
+        parts.append(f"{_TYPE_WORD[kind]} {len(live)}/{'不限' if limit is None or limit < 0 else limit}：{names}")
+    return "**格子**　" + (" · ".join(parts) or "沒有載著的模型")
+
+
+def _gpu_line(inventory) -> str:
+    if inventory is None:
+        return ""
+    if not inventory.gpus_supported:
+        return "**顯示卡**　這版後端不提供，不看顯示卡"
+    if not inventory.gpus:
+        return "**顯示卡**　讀不到"
+    return "**顯示卡**　" + " · ".join(f"第 {n} 張 {g.used_gb:.1f}／{g.total_gb:.1f} GiB（剩 {g.free_gb:.1f}）"
+                                    for n, g in enumerate(inventory.gpus, 1))
+
+
+def model_rows(data) -> list[tuple[str, str, Optional[discord.SelectOption]]]:
+    """每顆一行與它在選單上的選項：(名稱, 一行, 選項或 None)。Lemonade 清單上的、加上設定檔勾著但清單上沒有的；
+    換入用的、類型不認得的不能常駐（勾著的才列成選項，好讓群主取消）。"""
+    from services.llm_service import options_match
+    from services.model_residency import KNOWN_TYPES
+    from sys_settings.llm_settings import MODEL_ROLE_LABELS, model_key
+    cfg, inventory = data.config, data.inventory
+    resident = {model_key(n) for n in data.resident}
+    roles = cfg.model_roles() if cfg is not None else {}
+    profile = cfg.backends.get(cfg.backend) if cfg is not None else None
+    swap = {model_key(n) for n in profile.swap_in_models} if profile is not None else set()
+    listed = dict((inventory.available or {}) if inventory is not None else {})
+    names = sorted(listed) + [model_key(n) for n in data.resident if model_key(n) not in listed]
+    rows = []
+    for name in names:
+        item = listed.get(name)
+        entry = inventory.live(name) if inventory is not None else None
+        kind = item.type if item is not None else (entry.type if entry is not None else "")
+        role = "／".join(MODEL_ROLE_LABELS[f] for f in roles.get(name, ()))
+        mark = "☑" if name in resident else "☐"
+        word = _TYPE_WORD.get(kind, kind or "?")
+        head = f"{mark} **{name}**　{word}" + (f"・{role}" if role and role != word else "")
+        if entry is not None:
+            state = f"載著{'・📌' if entry.pinned else ''}（行程 {entry.pid}）"
+        else:
+            state = "沒載"
+        footprint = data.footprints.get(name)
+        if isinstance(footprint, dict) and isinstance(footprint.get("gpus"), dict):
+            size = f"佔 {'＋'.join(f'{gb:.1f}' for gb in footprint['gpus'].values())} GiB（量過）"
+        elif item is not None and item.size_gb is not None:
+            size = f"檔案 {item.size_gb:.1f} GB（沒量過）"
+        else:
+            size = ""
+        able = item is not None and kind in KNOWN_TYPES and name not in swap
+        why = "換入用（用時才換進來），不能常駐" if name in swap else \
+            "Lemonade 清單上沒有" if item is None else "" if kind in KNOWN_TYPES else "類型不認得，不能常駐"
+        line = "　".join(part for part in (head, state, size, why) if part)
+        option = None
+        if able or name in resident:
+            desc = "不能常駐，取消勾選" if not able else \
+                (f"{role}：要先換角色才能取消" if role and set(roles.get(name, ())) != {"ocr_model"} else (role or "勾＝載著、釘選"))
+            if able and name not in resident and entry is not None and cfg is not None and \
+                    not options_match(entry.options, cfg.load_options_for(name)):
+                # 勾一顆載著、參數跟設定檔不同的會照設定檔重載：先講，群主才不會以為只是釘住
+                desc = "勾了會照設定檔的參數重載（載著的參數不同）"
+            option = discord.SelectOption(label=name[:100], value=name[:100], description=desc[:100],
+                                          default=name in resident)
+        rows.append((name, line, option))
+    return rows
+
+
+def render_models(data, *, notice: Optional[str] = None, busy: bool = False, page: int = 0) -> discord.ui.LayoutView:
+    """「模型」畫面：說明、正在做的操作、停用中、角色、格子、顯示卡、每顆一行，一個多選選單（這一頁的）。"""
+    box = screen_box("## 模型\n-# 勾了的 bot 會載著、釘選，不見了滿 2 分鐘自己載回（一次一顆、04:00～07:30 不載）；"
+                     "勾＝現在就載、取消＝現在就卸；設定檔會跟著改", notice=notice, colour=discord.Color.teal())
+    locked = busy or data.busy is not None
+    lines = []
+    if data.busy:
+        lines.append(f"⏳ {data.busy}")
+    if data.stopped:
+        lines.append(f"⛔ 自動載入停用中：{data.stopped}")
+    if data.problem:
+        lines.append(f"⚠️ {data.problem}")
+    lines += [_role_line(data.config), _slots_line(data.inventory)]
+    gpu = _gpu_line(data.inventory)
+    if gpu:
+        lines.append(gpu)
+    box.add_item(discord.ui.TextDisplay(_clip("\n".join(lines))))
+    rows = model_rows(data)
+    items, page, pages = paginate(rows, page, ADMIN_CONSOLE_SETTINGS.models_page_size)
+    box.add_item(discord.ui.Separator())
+    box.add_item(discord.ui.TextDisplay(_clip("\n".join(line for _, line, _ in items) or "（Lemonade 清單上沒有模型）")
+                                        + (f"\n-# 第 {page + 1}／{pages} 頁" if pages > 1 else "")))
+    option_rows = [option for _, _, option in items if option is not None]
+    action_rows: list[list[discord.ui.Item]] = []
+    if option_rows:
+        action_rows.append([ResidencySelect(page, options=option_rows, disabled=locked)])
+    buttons: list[discord.ui.Item] = [ConsoleButton("models", label="🔁 重新整理")]
+    if data.stopped:
+        buttons.append(ConsoleButton("models", "resume", label="🔓 解除停用", disabled=locked))
+    if pages > 1:
+        buttons.append(ConsoleButton("models", "list", max(page - 1, 0), label="◀ 上一頁", disabled=page <= 0))
+        buttons.append(ConsoleButton("models", "list", min(page + 1, pages - 1), label="下一頁 ▶", disabled=page >= pages - 1))
+    buttons.append(back_button())
+    action_rows.append(buttons)
+    return screen_view(box, *action_rows)
+
+
+def render_models_loading(*, notice: Optional[str] = None) -> discord.ui.LayoutView:
+    box = screen_box("## 模型\n-# ⏳ 讀取 Lemonade…", notice=notice, colour=discord.Color.teal())
+    return screen_view(box, [ConsoleButton("models", label="🔁 重新整理", disabled=True), back_button(disabled=True)])
+
+
+async def _open_models(interaction, guild, action, page) -> None:
+    cog = _cog(interaction, _MODELS_COG)
+    if cog is None or getattr(cog, "residency", None) is None:
+        await _no_cog(interaction)
+        return
+    notice = None
+    await edit_screen(interaction, view=render_models_loading())
+    if action == "resume":
+        notice = await cog.resume_residency()
+    elif action != "list":
+        page = 0
+    await edit_screen(interaction, view=render_models(await cog.residency_screen(), notice=notice, page=page))
+
+
+async def models_pick(interaction: discord.Interaction, page: int, page_models: list[str], picked: list[str]) -> None:
+    """選單送出：開始背景改（勾＝載入、取消＝卸載），畫面回「開始了」並灰掉控制項；上一個操作還在做就講還在做。"""
+    guild = await _ready(interaction)
+    if guild is None:
+        return
+
+    async def run() -> None:
+        cog = _cog(interaction, _MODELS_COG)
+        if cog is None or getattr(cog, "residency", None) is None:
+            await _no_cog(interaction)
+            return
+        if not page_models:
+            line = "⚠️ 畫面過期，請按重新整理"
+        else:
+            _, line = cog.start_residency_op("apply", page_models=page_models, picked=picked)
+        # 先回應（Discord 三秒內要回），讀 Lemonade 要好幾支請求
+        await edit_screen(interaction, view=render_models_loading(notice=line))
+        await edit_screen(interaction, view=render_models(await cog.residency_screen(), notice=line, page=page))
+
+    await guarded_screen(interaction, "主控台：models:pick", run, log=logger,
+                         rescue=lambda notice: edit_screen(interaction, view=render_console(notice=notice)))
+
+
+class ResidencySelect(discord.ui.DynamicItem[discord.ui.Select], template=MODELS_SELECT_TEMPLATE):
+    """「模型」畫面的多選選單：選項是這一頁可以常駐的（加上勾著但不能常駐的）；這一頁有哪幾顆只認送出那則訊息上的選項。"""
+
+    def __init__(self, page: int, *, options=(), disabled: bool = False):
+        opts = list(options)
+        super().__init__(discord.ui.Select(
+            custom_id=f"models:pick:{int(page)}", placeholder="勾＝現在就載、取消＝現在就卸…",
+            min_values=0, max_values=max(1, len(opts)), options=opts or [discord.SelectOption(label="-", value="-")],
+            disabled=disabled))
+        self.page = int(page)
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Select, match, /):
+        return cls(int(match["page"]), options=item.options)
+
+    async def callback(self, interaction: discord.Interaction):
+        page_models = [option.value for option in self.item.options if option.value != "-"]
+        await models_pick(interaction, self.page, page_models, list(self.item.values))
+
+
 _SCREENS: dict[str, Callable[..., Awaitable[None]]] = {
     "home": _open_home, "status": _open_status, "channels": _open_channels, "roles": _open_roles, "info": _open_info,
     "articles": _open_articles, "rollcall": _open_rollcall, "ai": _open_ai, "market": _open_market,
-    "claude": _open_claude, "guilds": _open_guilds,
+    "claude": _open_claude, "guilds": _open_guilds, "models": _open_models,
 }
 
 
@@ -863,4 +1069,4 @@ class LegacyMenuButton(discord.ui.DynamicItem[discord.ui.Button], template=LEGAC
         await dispatch(interaction, "home")
 
 
-DYNAMIC_ITEMS = (ConsoleButton, LegacyMenuButton)
+DYNAMIC_ITEMS = (ConsoleButton, LegacyMenuButton, ResidencySelect)

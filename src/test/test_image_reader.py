@@ -32,8 +32,8 @@
   - 載回成功：取消停用、一行通知（說有沒有釘住）；失敗只試一次、停到群主按重測，私訊帶原因，別顆跟著不見時寫明
     可能清空了全部模型；等不到閘門、進閘門後守門沒過不算失敗，下一分鐘再試
   - 開關開著時看到它在但沒釘就釘；同一個行程釘失敗不每分鐘再試，換了行程或按了重測才再試
-  - 設定檔：讀字模型的載入參數只能放 ocr_model 那一顆、要明寫 merge_args false 與放哪張卡、不帶後端自己管的旗標、
-    不寫模型名稱與存不存、不能同時換入；讀字模型放進 model_load_options 的錯誤指向新欄位
+  - 設定檔：讀字模型的載入參數每一筆都要明寫 merge_args false 與放哪張卡、不帶後端自己管的旗標、不寫模型名稱與存不存、
+    不能同時換入（`ocr_model` 清空或換了，那筆照留、照樣要過檢查）；讀字模型放進 model_load_options 的錯誤指向新欄位
 
 執行：
     cd src && python -m unittest test.test_image_reader -v
@@ -958,9 +958,10 @@ class OcrModelConfigTest(unittest.TestCase):
                                     backends={"lemonade": BackendProfile(ocr_load_options=options, swap_in_models=list(swap))})
 
         self.assertEqual(config({"ocr": good}).backends["lemonade"].ocr_load_options["ocr"]["llamacpp_device"], "vulkan1")
+        # 主控台取消讀字模型會清空 ocr_model、參數照留；換讀字模型時舊的那筆也留著：每一筆照樣要過安全檢查
+        self.assertEqual(config({"ocr": good}, ocr_model=None).ocr_model, None)
+        self.assertIn("other", config({"ocr": good, "other": good}).backends["lemonade"].ocr_load_options)
         bad = {
-            "沒有讀字模型": dict(options={"ocr": good}, ocr_model=None),
-            "不是讀字模型": dict(options={"main": good}),
             "沒寫 merge_args": dict(options={"ocr": {k: v for k, v in good.items() if k != "merge_args"}}),
             "merge_args 是 true": dict(options={"ocr": dict(good, merge_args=True)}),
             "沒寫放哪張卡": dict(options={"ocr": {k: v for k, v in good.items() if k != "llamacpp_device"}}),
@@ -970,6 +971,7 @@ class OcrModelConfigTest(unittest.TestCase):
             "寫了模型名稱": dict(options={"ocr": dict(good, model_name="other")}),
             "引號不成對": dict(options={"ocr": dict(good, llamacpp_args="--chat-template-kwargs '{")}),
             "同時換入": dict(options={"ocr": good}, swap=("ocr",)),
+            "不是讀字模型的那筆也寫錯": dict(options={"ocr": good, "other": dict(good, merge_args=True)}),
         }
         for label, case in bad.items():
             with self.subTest(label), self.assertRaises(ValidationError):

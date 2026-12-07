@@ -261,9 +261,9 @@ class BackendProfile(BaseModel):
       卸掉主模型、載入它、送完、卸掉、載回主模型（同一段時間排隊的請求共用一次換入）。只有能載入與卸載的
       後端做得到，其他後端照一般請求送。不可放主模型、讀字模型（讀字模型要常駐，換入用完就卸掉）。
 
-    `ocr_load_options`：讀字模型（頂層的 `ocr_model`）的載入參數，key 是那顆模型的名稱、value 是 Lemonade 的載入參數。
-      只給開關 `ocr_autoload_mode` 開著時每分鐘的檢查把它載回用（`LLMService.load_ocr_model`，不存進後端的設定）；
-      請求路徑不看它。這版後端載入失敗會把全部模型卸掉，所以設定檔驗證擋寫錯的（見 `_ocr_load_options_are_safe`）。
+    `ocr_load_options`：讀字模型的載入參數，key 是那顆模型的名稱、value 是 Lemonade 的載入參數。有這一筆就表示「這顆要這樣載」，
+      不管它現在是不是讀字模型（主控台清空讀字模型、換讀字模型時留著）：bot 自己載它（模型常駐、主控台）一律照這一份、
+      不存進後端的設定；請求路徑不看它。這版後端載入失敗會把全部模型卸掉，所以設定檔驗證擋寫錯的（見 `_ocr_load_options_are_safe`）。
 
     `resident_models`：群主勾的常駐模型（名稱照後端清單的 id）：bot 載著、釘選，不見了滿兩分鐘自己載回（`services.model_residency`）。
       主控台「模型」勾選與取消會改這一欄（只改這一欄的那幾行），群主手改也照樣生效。跟換入清單不能重疊（設定檔驗證擋：
@@ -599,8 +599,7 @@ class LLMRuntimeConfig(BaseModel):
     @model_validator(mode="after")
     def _ocr_model_has_no_load_options(self) -> "LLMRuntimeConfig":
         """讀字模型寫進載入選項，每次對它的請求都會先推一次載入（還存進後端的設定）；這版後端載入失敗會把所有模型
-        都卸掉，所以讀字模型不在請求路徑上載入：群主在後端的介面載，或開關 `ocr_autoload_mode` 開著時由每分鐘的檢查
-        照 `ocr_load_options` 載。寫了就整份不採用、沿用上次讀到的。"""
+        都卸掉，所以讀字模型不在請求路徑上載入：由模型常駐照 `ocr_load_options` 載。寫了就整份不採用、沿用上次讀到的。"""
         ocr = (self.ocr_model or "").strip()
         if not ocr:
             return self
@@ -612,18 +611,13 @@ class LLMRuntimeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _ocr_load_options_are_safe(self) -> "LLMRuntimeConfig":
-        """讀字模型的載入參數寫錯，bot 自己載入時就會失敗，這版後端載入失敗會把全部模型卸掉：只能放 `ocr_model` 那一顆
-        （它不能換入由 `_swap_in_models_are_extra` 擋）；要明寫 `merge_args: false`（沒寫的話後端會照模型檔自己加參數，讀字模型會被加上它跑不起來的
-        那一項）與 `llamacpp_device`（放哪張卡）；`llamacpp_args` 不能帶後端自己管的旗標（`LEMONADE_MANAGED_FLAGS`）；
-        模型名稱、存不存、釘不釘由 bot 決定、不能寫。寫錯就整份不採用、沿用上次讀到的。"""
-        ocr = (self.ocr_model or "").strip()
+        """讀字模型的載入參數寫錯，bot 自己載入時就會失敗，這版後端載入失敗會把全部模型卸掉：每一筆都要明寫 `merge_args: false`
+        （沒寫的話後端會照模型檔自己加參數，讀字模型會被加上它跑不起來的那一項）與 `llamacpp_device`（放哪張卡）；`llamacpp_args`
+        不能帶後端自己管的旗標（`LEMONADE_MANAGED_FLAGS`）；模型名稱、存不存、釘不釘由 bot 決定、不能寫。寫錯就整份不採用、沿用上次讀到的。
+        不要求那一顆就是現在的 `ocr_model`：主控台取消讀字模型會清空 `ocr_model`，參數照留（下次換回來照它載）。"""
         for backend, profile in self.backends.items():
             where = f"backends.{backend}.ocr_load_options"
             for name, options in profile.ocr_load_options.items():
-                if not ocr:
-                    raise ValueError(f"{where} 有寫，但頂層沒有設定 ocr_model")
-                if name.strip() != ocr:
-                    raise ValueError(f"{where} 只能放讀字模型 {ocr}，不能放 {name}")
                 if options.get("merge_args") is not False:
                     raise ValueError(f'{where}.{name} 要明寫 "merge_args": false：沒寫的話後端會照模型檔自己加參數')
                 device = options.get("llamacpp_device")

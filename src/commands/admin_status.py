@@ -85,7 +85,7 @@ from utils.discord_members import bot_owner_id, home_guild, no_home_guild_reason
 from utils.owner_alerts import RetestResult, Status
 from utils.discord_content import edit_screen, guarded_screen
 from utils.utils import ChannelConfig, safe_send_interaction_message
-from commands.admin_console import back_button, screen_box, screen_view
+from commands.admin_console import ConsoleButton, back_button, screen_box, screen_view
 
 logger = logging.getLogger(__name__)
 
@@ -1084,8 +1084,8 @@ async def render_status(*, expanded: bool = False, headline: str = "") -> discor
     box.add_item(discord.ui.Separator())
     shown = [(spec, status, key) for spec, status, key in rows if expanded or status.level != "ok"]
     hidden = [(spec, status, key) for spec, status, key in rows if not expanded and status.level == "ok"]
-    # 元件預算：容器 1＋標題 1＋分隔 2＋頁尾 1＋兩排按鈕 2＋最多 6 顆＝13，收合那列 3，每一項（Section＋文字＋按鈕）3
-    fixed = 13 + (3 if hidden else 0)
+    # 元件預算：容器 1＋標題 1＋分隔 2＋頁尾 1＋兩排按鈕 2＋最多 7 顆＝14，收合那列 3，每一項（Section＋文字＋按鈕）3
+    fixed = 14 + (3 if hidden else 0)
 
     def cost(plain: set) -> int:
         return fixed + sum(1 if spec.kind in plain else 3 for spec, _, _ in shown)
@@ -1139,6 +1139,7 @@ async def render_status(*, expanded: bool = False, headline: str = "") -> discor
     return screen_view(box, top_row, [
         StatusButton("details", expanded, label="看詳細"),
         StatusButton("maintenance", expanded, label="跑今天的 04:00 維護"),
+        ConsoleButton("models", label="模型"),
         back_button(),
     ])
 

@@ -17,6 +17,14 @@
 - bot 釘過、設定檔已經不要的解除釘選並私訊一次；群主自己釘的不碰；設定檔被別處改了角色或常駐清單私訊一行、只講一次
 - 「全部重測」用的 look 不解除停用；resume 清停用、解除這一種的警報；「重新偵測」只有停用那一則解除停用
 - 測試行程的 runtime 檔不是正式路徑
+- 主控台勾＝閘門裡載、確認、寫進設定檔（只動常駐清單那幾行）、重讀後才釘；放不下的非角色不寫、角色照寫並記下是 bot 寫的
+  （下一輪不當成手改），讀字模型講「每分鐘的檢查放得下時會載回」；已經載著但參數不同＝先卸再照設定檔載（失敗講沒有載回原本的）；
+  等閘門時進了維護時段不載；載入失敗設定檔不動、跟著不見的載回、收拾好了不停用，收拾不了停用、停用警報不被結果那行解除；
+  做完之後下一輪不拿操作前的現況比（一次取消兩顆不算外面清空）
+- 主控台取消＝先寫設定檔再解釘、卸載；寫不成什麼都沒卸；角色模型擋下、講角色；讀字模型＝清空 ocr_model 與拿掉清單同一次寫入，
+  之後再勾它照樣讀小白圖確認
+- 維護時段勾擋下、取消照做；選單送出只動選單上那幾顆；停用中照做、成功也不解除停用；操作中每分鐘的檢查略過；
+  程式錯誤停用、發警報、例外照樣往外
 
 hermetic：假的後端 admin（狀態在記憶體）、真的 LLMService.held_backend 與 GPU 閘門（每個測試自己的鎖檔）、暫存的設定檔與 runtime 檔。
 
@@ -82,6 +90,7 @@ CATALOG = {
     "Gemma": ("llm", 14.4, (7.5, 7.5)),
     "Tiny": ("llm", 1.0, (0.6, 0.6)),
     "RRsmall": ("reranking", 0.3, (0.2, 0.2)),
+    "RRother": ("reranking", 0.3, (0.2, 0.2)),
 }
 
 
@@ -578,6 +587,233 @@ class LookAndResumeTests(ResidencyTestBase):
         self.assertTrue(resumed.untested, "還不在：寫「沒測到」不寫成壞")
         await residency.tick()
         self.assertEqual(["OCR"], [e[1] for e in self.backend.of("load")], "解除後不用再等兩分鐘")
+
+
+class ConsoleCheckTests(ResidencyTestBase):
+    def config_text(self):
+        return self.config_path.read_text(encoding="utf-8")
+
+    async def test_check_loads_writes_only_the_list_then_pins(self):
+        self.backend.add("Main")
+        before = self.config_text()
+        line = await self.residency.check("RRsmall")
+        self.assertIn("✅ RRsmall 已常駐、釘選", line)
+        [load] = self.backend.of("load")
+        self.assertEqual(("RRsmall", "models:check"), (load[1], load[4]))
+        after = self.config_text()
+        changed = [l for l in after.splitlines() if l not in before.splitlines()]
+        self.assertEqual(['      "resident_models": [', '        "RRsmall"'], [l for l in changed if l.strip() not in ("],", "]")],
+                         "只動常駐清單那幾行")
+        self.assertEqual(["RRsmall"], load_llm_runtime_config(self.config_path).resident_models())
+        self.assertTrue(self.backend.loaded["RRsmall"]["pinned"])
+        self.assertEqual(["RRsmall"], self.state()["pinned_by_bot"])
+        self.assertEqual(["RRsmall"], self.state()["written"]["resident_models"])
+
+    async def test_a_model_that_does_not_fit_is_not_written_unless_it_is_a_role(self):
+        self.backend.add("OCR")
+        line = await self.residency.check("Gemma")
+        self.assertIn("沒勾 Gemma", line)
+        self.assertEqual([], load_llm_runtime_config(self.config_path).resident_models())
+        self.backend.loaded.clear()
+        self.backend.base = 15.0
+        line = await self.residency.check("Main")
+        self.assertIn("先記下了", line)
+        self.assertEqual(["Main"], load_llm_runtime_config(self.config_path).resident_models())
+        self.assertEqual([], self.backend.of("load"))
+
+    async def test_loaded_with_other_options_is_reloaded_by_the_config(self):
+        self.backend.add("Main")
+        self.backend.add("OCR")
+        self.backend.loaded["OCR"]["options"] = {"ctx_size": 4096}
+        line = await self.residency.check("OCR")
+        self.assertIn("照設定檔重載", line)
+        self.assertEqual([("unload", "OCR"), ("load", "OCR")], [(e[0], e[1]) for e in self.backend.events if e[0] in ("unload", "load")])
+
+    async def test_a_failed_load_leaves_the_config_and_reloads_what_vanished(self):
+        self.backend.add("Main")
+        self.backend.add("Emb")
+        self.backend.wipe_on.add("RRsmall")
+        before = self.config_text()
+        line = await self.residency.check("RRsmall")
+        self.assertIn("❌ 沒勾 RRsmall", line)
+        self.assertEqual(before, self.config_text(), "設定檔一字不動")
+        self.assertIn("Main", self.backend.loaded)
+        self.assertIn("Emb", self.backend.loaded)
+        self.assertNotIn("RRsmall", self.backend.loaded)
+        self.assertIsNone(self.state().get("stopped"), "收拾好了：群主在看結果，不停用")
+
+    async def test_a_failure_it_cannot_clean_up_stops_and_the_result_line_keeps_the_stop_alert(self):
+        self.backend.add("Main")
+        self.backend.wipe_on.add("RRsmall")
+        self.backend.fail_load.add("Main")
+        cog_line = await self.residency.run_op("改常駐模型", lambda: self.residency.check("RRsmall")) \
+            if self.residency.try_start("改常駐模型") else None
+        owner_alerts.inform(model_residency.ALERT_KIND, model_residency.CONSOLE_KEY, cog_line)
+        self.assertIn("自動載入已停用", cog_line)
+        self.assertEqual("console", self.state()["stopped"]["kind"])
+        self.assertTrue(owner_alerts.is_active(model_residency.ALERT_KIND, model_residency.STOPPED_KEY),
+                        "結果那一行用別的 key，不會把停用警報解除")
+
+    async def test_a_role_that_does_not_fit_is_recorded_as_written_by_the_bot(self):
+        """讀字模型放不下：照樣寫進常駐清單、記下是 bot 寫的（下一輪不私訊「不是從主控台改的」）；它不是請求叫得回來的，講每分鐘的檢查。"""
+        self.backend.add("Main")
+        self.assertIn("✅", await self.residency.check("RRsmall"))     # 先有一次 bot 寫的紀錄
+        self.backend.base = 13.0
+        line = await self.residency.check("OCR")
+        self.assertIn("📝 OCR 先記下了", line)
+        self.assertIn("每分鐘的檢查放得下時會載回", line)
+        self.assertNotIn("請求叫回來", line)
+        self.assertEqual(["RRsmall", "OCR"], self.state()["written"]["resident_models"])
+        await self.residency.tick()
+        self.assertFalse([a for a in self.sent("info") if "不是從主控台改的" in a.text])
+
+    async def test_a_gate_reached_in_maintenance_checks_nothing(self):
+        self.backend.on_busy = lambda: setattr(self, "now", datetime(2026, 12, 7, 4, 0, 30, tzinfo=APP_TZ))
+        self.now = datetime(2026, 12, 7, 3, 59, 50, tzinfo=APP_TZ)
+        line = await self.residency.check("RRsmall")
+        self.assertIn("維護時段", line)
+        self.assertEqual([], self.backend.of("load"))
+        self.assertEqual([], load_llm_runtime_config(self.config_path).resident_models())
+
+    async def test_a_reload_for_other_options_that_fails_says_so(self):
+        self.backend.add("Main")
+        self.backend.add("OCR")
+        self.backend.loaded["OCR"]["options"] = {"ctx_size": 4096}
+        self.backend.fail_load.add("OCR")
+        line = await self.residency.check("OCR")
+        self.assertIn("❌ 沒勾 OCR", line)
+        self.assertIn("沒有照原本的參數載回", line)
+
+    async def test_maintenance_refuses_check_but_uncheck_still_works(self):
+        self.now = datetime(2026, 12, 7, 5, 0, tzinfo=APP_TZ)
+        self.assertIn("維護時段", await self.residency.check("RRsmall"))
+        self.resident("RRsmall")
+        self.backend.add("RRsmall", pinned=True)
+        self.assertIn("已從常駐拿掉", await self.residency.uncheck("RRsmall"))
+
+    async def test_stopped_does_not_block_and_success_does_not_resume(self):
+        runtime_file.save(self.state_path, {"stopped": {"kind": "load", "model": "X", "reason": "載不進來"}})
+        residency = self.make()
+        line = await residency.check("RRsmall")
+        self.assertIn("✅", line)
+        self.assertIn("自動載入停用中", line)
+        self.assertIsNotNone(self.state().get("stopped"))
+
+
+class ConsoleUncheckTests(ResidencyTestBase):
+    async def test_uncheck_writes_first_then_unpins_and_unloads(self):
+        self.resident("RRsmall")
+        self.backend.add("RRsmall", pinned=True)
+        runtime_file.save(self.state_path, {"pinned_by_bot": ["RRsmall"]})
+        order = []
+        self.backend.on_load = None
+        real_unload = self.backend.unload
+
+        def unload(**kwargs):
+            order.append(("unload", load_llm_runtime_config(self.config_path).resident_models()))
+            return real_unload(**kwargs)
+        self.backend.unload = unload
+        line = await self.residency.uncheck("RRsmall")
+        self.assertIn("已從常駐拿掉", line)
+        self.assertEqual([("unload", [])], order, "先寫設定檔、再卸")
+        self.assertEqual([("pin", "RRsmall", False)], self.backend.of("pin"))
+        self.assertNotIn("RRsmall", self.backend.loaded)
+        self.assertEqual([], self.state()["pinned_by_bot"])
+
+    async def test_a_config_that_cannot_be_written_unloads_nothing(self):
+        self.resident("RRsmall")
+        self.backend.add("RRsmall", pinned=True)
+        broken = self.config_path.read_text(encoding="utf-8").replace('"think": true', '"think": tru')
+        self.config_path.write_text(broken, encoding="utf-8")
+        line = await self.residency.uncheck("RRsmall")
+        self.assertIn("沒取消", line)
+        self.assertEqual([], self.backend.of("unload"))
+        self.assertEqual([], self.backend.of("pin"))
+
+    async def test_a_role_model_is_refused_with_its_role(self):
+        self.resident("Main")
+        self.backend.add("Main", pinned=True)
+        line = await self.residency.uncheck("Main")
+        self.assertIn("主模型", line)
+        self.assertIn("換角色", line)
+        self.assertEqual(["Main"], load_llm_runtime_config(self.config_path).resident_models())
+        self.assertEqual([], [e for e in self.backend.events if e[0] in ("pin", "unload")])
+
+    async def test_unchecking_the_ocr_model_clears_it_in_the_same_write(self):
+        self.resident("OCR")
+        self.backend.add("OCR", pinned=True)
+        writes = []
+        real = llm_settings.update_llm_runtime_config
+
+        def spy(changes, **kwargs):
+            writes.append([c.path for c in changes])
+            return real(changes, **kwargs)
+        with mock.patch.object(llm_service, "update_llm_runtime_config", spy):
+            line = await self.residency.uncheck("OCR")
+        self.assertIn("讀字模型已清空", line)
+        self.assertEqual([[("backends", "lemonade", "resident_models"), ("ocr_model",)]], writes)
+        cfg = load_llm_runtime_config(self.config_path)
+        self.assertIsNone(cfg.ocr_model)
+        self.assertIn("OCR", cfg.backends["lemonade"].ocr_load_options, "載入參數照留")
+        self.assertNotIn("OCR", self.backend.loaded)
+
+    async def test_checking_the_ocr_model_again_after_clearing_it_checks_a_picture(self):
+        """取消讀字模型（ocr_model 清空）之後再勾它：照 ocr_load_options 認得它，照樣讀小白圖確認。"""
+        self.resident("OCR")
+        self.backend.add("OCR", pinned=True)
+        await self.residency.uncheck("OCR")
+        self.assertIsNone(load_llm_runtime_config(self.config_path).ocr_model)
+        picture = [{"role": "user", "content": [{"type": "text", "text": "小白圖"}]}]
+
+        async def ocr_probe():
+            return picture
+        line = await self.make(ocr_probe=ocr_probe).check("OCR")
+        self.assertIn("✅ OCR 已常駐", line)
+        self.assertEqual([picture], [kwargs["messages"] for target, kwargs in self.replies if target == "OCR"])
+
+
+class ConsolePageAndLockTests(ResidencyTestBase):
+    async def test_only_the_models_on_the_submitted_page_change(self):
+        self.resident("RRother", "Tiny")
+        self.backend.add("Main")
+        self.backend.add("RRother", pinned=True)
+        line = await self.residency.apply_page(["RRother", "RRsmall"], ["RRsmall"])
+        self.assertIn("RRother 已從常駐拿掉", line)
+        self.assertIn("RRsmall 已常駐", line)
+        self.assertEqual(["Tiny", "RRsmall"], load_llm_runtime_config(self.config_path).resident_models(),
+                         "不在這一頁的 Tiny 不被當成取消")
+
+    async def test_after_an_operation_the_next_round_does_not_see_an_outside_wipe(self):
+        """主控台一次取消兩顆：下一輪不拿操作前的現況比，不會當成後端剛被清空、十分鐘內不載。"""
+        self.resident("RRsmall", "RRother", "OCR")
+        self.backend.add("RRsmall", pinned=True)
+        self.backend.add("RRother", pinned=True)
+        await self.residency.tick()
+        self.assertTrue(self.residency.try_start("改常駐模型"))
+        line = await self.residency.run_op("改常駐模型",
+                                           lambda: self.residency.apply_page(["RRsmall", "RRother"], []))
+        self.assertIn("RRsmall 已從常駐拿掉", line)
+        self.t += 130
+        with self.assertNoLogs("services.model_residency", "WARNING"):
+            await self.residency.tick()
+        self.assertEqual(["OCR"], [e[1] for e in self.backend.of("load")])
+
+    async def test_the_minute_check_skips_while_an_operation_runs(self):
+        self.assertTrue(self.residency.try_start("改常駐模型"))
+        self.assertIsNone(await self.residency.tick())
+        self.assertFalse(self.residency.try_start("再按一次"))
+        self.residency.done()
+
+    async def test_a_program_error_stops_and_alerts_and_still_raises(self):
+        self.assertTrue(self.residency.try_start("改常駐模型"))
+
+        async def broken():
+            raise KeyError("boom")
+        with self.assertRaises(KeyError):
+            await self.residency.run_op("改常駐模型", broken)
+        self.assertEqual("error", self.state()["stopped"]["kind"])
+        self.assertTrue(owner_alerts.is_active(model_residency.ALERT_KIND, model_residency.STOPPED_KEY))
+        self.assertIsNone(self.residency.busy_with)
 
 
 class InGateTests(ResidencyTestBase):

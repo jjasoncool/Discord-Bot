@@ -18,7 +18,8 @@
 - `OwnerAlertCommands.check_backend_restarts()`：每分鐘一次：自癒放棄中的模型行程換了（群主重啟了 Lemonade）就自動重新偵測、私訊結果。
 - `OwnerAlertCommands.check_ocr()`：每分鐘一次：/askai 的讀圖開著時，請讀圖核心看讀字模型在不在（私訊、開關開著時載回）。
 - `OwnerAlertCommands.residency`（`services.model_residency.ModelResidency`）：`check_residency()` 每分鐘一輪、`retest_residency`
-  （私訊與狀態面板那一列的重測：停用那一則解除停用、其他只看）、`look_residency()`（「全部重測」只看）。
+  （私訊與狀態面板那一列的重測：停用那一則解除停用、其他只看）、`look_residency()`（「全部重測」只看）；主控台「模型」用的薄方法
+  `residency_screen()`（畫面資料）、`start_residency_op(kind, **args)`（拿操作鎖、背景跑、做完私訊一行）、`resume_residency()`。
 - `RetestButton`：DynamicItem，custom_id `owner:retest:<kind>:<key>`，警報私訊上那顆，重啟後照樣能按。
 - `OwnerAlertCommands.notify_foreign_guild(guild)`／`foreign_guild_text(guild)`：bot 被拉進別人的伺服器（擁有者不是群主）時
   私訊群主那個伺服器的樣子；`on_guild_join` 與 `on_ready`（還沒按「留著」的，每個行程一次）叫它。
@@ -635,6 +636,33 @@ class OwnerAlertCommands(commands.Cog):
     async def look_residency(self) -> RetestResult:
         """「全部重測」用：只看現況，不解除停用、不載、不補釘。"""
         return await self.residency.look()
+
+    # 主控台「模型」用的薄方法（主控台用 get_cog 叫，不碰服務層物件）
+
+    async def residency_screen(self):
+        """「模型」畫面要的資料（`ModelsScreen`）。"""
+        return await self.residency.screen()
+
+    def start_residency_op(self, kind: str, **args) -> tuple[bool, str]:
+        """試著拿操作鎖（不等）：拿到就背景跑、回 (True, 開始了那句)；拿不到回 (False, 還在做那句)。做完私訊一行
+        （key `console`，跟停用警報分開）；等模型可能超過互動 token 的 15 分鐘，畫面不能停在處理中。"""
+        ops = {"apply": ("改常駐模型", lambda: self.residency.apply_page(args["page_models"], args["picked"]))}
+        label, op = ops[kind]
+        if not self.residency.try_start(label):
+            busy, at = self.residency.busy_with
+            return False, f"上一個操作還在做（{busy}，{at.strftime('%H:%M')} 開始），做完再按"
+
+        async def run_and_tell() -> None:
+            line = await self.residency.run_op(label, op)
+            owner_alerts.inform(model_residency.ALERT_KIND, model_residency.CONSOLE_KEY, f"🧩 主控台「模型」：{line}")
+
+        spawn(run_and_tell(), name=f"主控台：{label}")
+        return True, f"⏳ 開始{label}（通常幾十秒到幾分鐘、最長 10 分鐘），做完會私訊你一行；按「重新整理」看進度"
+
+    async def resume_residency(self) -> str:
+        """主控台的「解除停用」：結果一句。"""
+        result = await self.residency.resume()
+        return ("✅ " if result.ok else "🔓 ") + result.text
 
     async def _ocr_probe_messages(self) -> list[dict]:
         """模型常駐驗讀字模型的那題：讀一張小白圖（跟讀圖的重測同一份請求）。哪幾顆要讀圖由模型常駐照 `ocr_load_options` 決定。"""

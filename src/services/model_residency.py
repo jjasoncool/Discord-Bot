@@ -13,6 +13,9 @@
   `retest(key)`（私訊與狀態面板那一列的「重新偵測」：停用那一則解除停用，其他只看）；
   `resume()`（解除停用：停用那一則的重新偵測、主控台的「解除停用」）；`status()`（狀態面板，只讀）；
   `describe(model)`（讀圖那一列接的現況）；`busy_with`（正在做的操作）。
+- 主控台：`screen()` → `ModelsScreen`（畫面資料）；`try_start(label)`／`run_op(label, op)`（操作鎖、背景跑一個操作、程式錯誤停用）；
+  `apply_page(page_models, picked)`（選單送出：先取消再勾）、`check(name)`（勾＝閘門裡載入、確認、寫設定檔、重讀後才釘）、
+  `uncheck(name)`（取消＝先寫設定檔、再解釘、卸載；角色模型擋下，讀字模型＝同一次清空 `ocr_model`），都回結果一句。
 - `is_resident(model)`／`stopped_note(path=)`：讀圖用（現讀設定檔與 runtime 檔）。
 - `ALERT_KIND`、`RESIDENCY_FILE`、`KNOWN_TYPES`；純函式 `slot_block`／`vram_check`／`footprint_valid`／`measure_seen`／`outside_wipe`。
 
@@ -22,14 +25,16 @@
 - 每分鐘的檢查是唯一的輪詢：勾著的在而沒釘就釘；不在滿兩分鐘、守門都過（不在維護時段、後端最近沒壞過、外面沒剛清空、格子、
   顯示卡）才拿閘門載回，拿到閘門後再看一次維護時段與放不放得下；一輪最多碰一顆，照檔案大小由小到大。
 - 載入一律不存進後端、不帶釘選；載完不論後端回什麼都比對前後（別顆不見或行程換了＝清空）；確認能算（`ocr_load_options` 有它的
-  讀一張小白圖，其他照類型送最小請求）；之後重讀設定檔，
-  還在常駐清單上才釘、記進 `pinned_by_bot`。送出第一個會改後端的請求之前先在 runtime 檔記 `attempt`，記不下就不送；
-  新行程或下一輪看到它還在＝上次做到一半中斷，停用。
+  讀一張小白圖，其他照類型送最小請求）；之後重讀設定檔，還在常駐清單上才釘、記進 `pinned_by_bot`。
+  送出第一個會改後端的請求之前先在 runtime 檔記 `attempt`，記不下就不送；新行程或下一輪看到它還在＝上次做到一半中斷，停用。
 - 每分鐘的檢查載入失敗一次就整個停（`stopped`）、私訊，等群主解除；收拾（卸掉這次載的、載回跟著不見的：照檔案大小由小到大、
   主模型最後）照做。
 - bot 釘過、設定檔已經不要的（不在常駐清單、也不是任何角色）每分鐘解除釘選；群主自己在後端釘的不碰。設定檔的角色或常駐清單
   不是 bot 寫的那樣（被手改、被舊內容蓋回）私訊一行、只講一次。
 - 主控台的操作與每分鐘的檢查共用一把操作鎖（不等）：拿不到的那一方這次不做。
+- 主控台的操作失敗自己收拾（卸掉這次載的、載回跟著不見的）；收拾得了不停用（群主在看結果），收拾不了才停用、私訊。
+  取消先寫設定檔再卸：寫不成就什麼都沒動；反過來的話寫失敗時已經卸掉、設定檔卻還勾著，兩分鐘後又被載回、釘住。
+- 自動載入停用中不擋主控台的勾選與取消（群主按的、常常正是在修停用的原因），成功也不解除停用。
 - 停用的警報 key 固定 `stopped`、主控台結果的一行 key `console`、每顆模型的「要群主」key 是模型名稱，互相不會順手解除；
   「重新偵測」只有停用那一則（面板那一列沒有警報時也算）解除停用，其他幾則只看現況：那幾則的原因跟停用無關。
 
@@ -50,6 +55,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -60,8 +66,10 @@ from llm.client import gpu_gate
 from llm.client.gpu_gate import GpuBusy
 from llm.client.http_client import BackendInventory, LlmAPIError, LlmConnectionError, LlmTimeoutError, backend_message
 from sys_settings.llm_settings import (
-    MODEL_ROLE_LABELS, LLMServiceSettings, LLMRuntimeConfig, ModelResidencySettings, load_llm_runtime_config, model_key,
+    MODEL_ROLE_LABELS, LLMServiceSettings, LLMRuntimeConfig, ModelResidencySettings, RuntimeConfigNotWritten,
+    load_llm_runtime_config, model_key,
 )
+from utils.safe_write import JsonSet, NotWrittenError
 from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ, in_maintenance
 from utils import hot_files, owner_alerts, runtime_file
@@ -313,6 +321,21 @@ def stopped_note(*, path: Optional[str] = None) -> Optional[str]:
     if not isinstance(stopped, dict):
         return None
     return str(stopped.get("reason") or "原因沒記下")
+
+
+# ---------- 主控台「模型」畫面要的資料 ----------
+
+@dataclass(frozen=True)
+class ModelsScreen:
+    """畫面資料（主控台畫）：`inventory` 是 None＝讀不到（`problem` 寫原因）；`resident` 是設定檔的常駐清單；`stopped`、`busy`
+    是停用與正在做的操作的一句；`footprints` 是量到的佔用；`tight_gb`、`config` 照現讀的。"""
+    config: Optional[LLMRuntimeConfig]
+    inventory: Optional[BackendInventory]
+    resident: tuple[str, ...]
+    footprints: dict[str, Any]
+    stopped: Optional[str]
+    busy: Optional[str]
+    problem: str = ""
 
 
 # ---------- 結果 ----------
@@ -870,6 +893,261 @@ class ModelResidency:
         footprints[name] = {"gpus": delta, "gpu_set": sorted(g.id for g in inventory.gpus), "options": fingerprint,
                             "version": inventory.version, "at": self._now().isoformat(), "how": "seen"}
         await self._write(footprints=footprints)
+
+    # ---------- 主控台的操作（背景跑、結果私訊一行；呼叫端先拿操作鎖） ----------
+
+    async def screen(self) -> ModelsScreen:
+        """主控台「模型」畫面要的資料：讀一次後端（含可以載入的清單）＋設定檔＋runtime 檔。"""
+        cfg = self._config()
+        state = self._state()
+        inventory = await self._llm.backend_inventory(available=True)
+        stopped = self.stopped()
+        busy = None
+        if self.busy_with is not None and self.busy_with[0] != "每分鐘的常駐檢查":
+            busy = f"正在{self.busy_with[0]}（{_now_text(self.busy_with[1])} 開始；做完會私訊你）"
+        return ModelsScreen(cfg, inventory, tuple(cfg.resident_models()) if cfg else (), dict(state.get("footprints") or {}),
+                            str(stopped.get("reason")) if stopped else None, busy,
+                            "" if inventory is not None else "讀不到 Lemonade（health 查不到）")
+
+    async def run_op(self, label: str, op: Callable[[], Awaitable[str]]) -> str:
+        """跑一個主控台的操作（呼叫端已拿到操作鎖，這裡做完放掉）。預期內的失敗由操作自己收拾、回結果一句；程式錯誤停用、發警報，
+        例外照樣往外（交給背景任務記 ERROR）；被取消（bot 停機）不再碰後端、不清 attempt。"""
+        finished = cancelled = False
+        try:
+            line = await op()
+            finished = True
+            return line
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            self.done()
+            # 操作改了載著哪些：下一輪別拿操作前的現況比（一次取消兩顆會被當成後端剛被清空、十分鐘不載）
+            self._previous = None
+            if not finished and not cancelled:
+                error = sys.exc_info()[1]
+                await self._stop("error", label, f"{label}時程式出錯（{type(error).__name__ if error else '?'}）")
+
+    def _resident_path(self, cfg: LLMRuntimeConfig) -> tuple[str, ...]:
+        return ("backends", cfg.backend, "resident_models")
+
+    def _resident_change(self, cfg: LLMRuntimeConfig, names: list[str]) -> JsonSet:
+        return JsonSet(self._resident_path(cfg), names, after="swap_in_models")
+
+    async def _record_written(self) -> None:
+        cfg = self._config(fresh=True)
+        if cfg is not None:
+            await self._write(written={**self.written_now(cfg), "at": self._now().isoformat()})
+
+    async def apply_page(self, page_models: list[str], picked: list[str]) -> str:
+        """主控台選單送出：這一頁有哪幾顆只認選單自己的選項（畫面開到送出之間清單位移，沒看到的不會被當成取消）。
+        先取消（騰出格子）、再勾（照檔案大小由小到大）；每一顆各拿一次閘門；一顆收拾不了而停用了就不做後面的。"""
+        cfg = self._config()
+        if cfg is None:
+            return "⚠️ 設定檔現在讀不懂或讀不到，沒有改；先修好再勾"
+        resident = {model_key(n) for n in cfg.resident_models()}
+        page = {model_key(n): n for n in page_models}
+        chosen = {model_key(n) for n in picked}
+        uncheck = [page[k] for k in page if k in resident and k not in chosen]
+        check = [page[k] for k in page if k not in resident and k in chosen]
+        if not uncheck and not check:
+            return "沒有變"
+        lines = []
+        for name in uncheck:
+            lines.append(await self.uncheck(name))
+            if self._console_stopped:
+                return "；".join(lines + ["收拾不了，後面的沒做"])
+        inventory = await self._llm.backend_inventory(available=True)
+        sizes = {k: (v.size_gb or 0.0) for k, v in ((inventory.available or {}) if inventory else {}).items()}
+        for name in sorted(check, key=lambda n: sizes.get(model_key(n), 0.0)):
+            lines.append(await self.check(name))
+            if self._console_stopped:
+                return "；".join(lines + ["收拾不了，後面的沒做"])
+        return "；".join(lines)
+
+    _console_stopped = False
+
+    async def check(self, name: str) -> str:
+        """勾一顆：閘門裡載入、確認、寫進設定檔、重讀後才釘。放不下時角色模型照樣寫進設定檔（請求叫回來時會釘）、其他不寫。"""
+        self._console_stopped = False
+        cfg = self._config()
+        if cfg is None:
+            return f"⚠️ 沒勾 {name}：設定檔讀不到"
+        if in_maintenance(self._now()):
+            return f"⚠️ 沒勾 {name}：04:00～07:30 維護時段不載（人格萃取在用主模型），07:30 以後再勾"
+        profile = cfg.backends.get(cfg.backend)
+        if profile is not None and model_key(name) in {model_key(n) for n in profile.swap_in_models}:
+            return f"⚠️ 沒勾 {name}：它是用時才換進來的模型，不能常駐"
+        stopped_note_text = f"（自動載入停用中：{self._stopped.get('reason')}；這次照做，停用要按「解除停用」才解除）" \
+            if self.stopped() is not None else ""
+        try:
+            async with self._llm.held_backend("models:check", gate_seconds=self.settings.gate_seconds,
+                                              settings=self.settings) as session:
+                line = await self._check_in_gate(session, name)
+        except GpuBusy:
+            return f"⚠️ 沒勾 {name}：顯示卡忙（別的工作拿著），等一下再按"
+        except LlmAPIError as exc:
+            return f"⚠️ 沒勾 {name}：{_reason(exc)}"
+        return line + stopped_note_text
+
+    async def _check_in_gate(self, session: "BackendSession", name: str) -> str:
+        if in_maintenance(self._now()):
+            # 等閘門的期間過了 04:00：人格萃取已經開始用主模型
+            return f"⚠️ 沒勾 {name}：等顯示卡時進了 04:00～07:30 維護時段（人格萃取在用主模型），07:30 以後再勾"
+        cfg = self._config(fresh=True)
+        if cfg is None:
+            return f"⚠️ 沒勾 {name}：設定檔現在讀不懂"
+        resident = [n for n in cfg.resident_models()]
+        before = await session.inventory(available=True)
+        if before is None:
+            return f"⚠️ 沒勾 {name}：查不到後端載著哪些模型"
+        listed = (before.available or {}).get(model_key(name))
+        roles = cfg.model_roles()
+        is_role = model_key(name) in roles
+        notes: list[str] = []
+        outcome = LoadOutcome(True, after=before)
+        entry = before.live(name)
+        reloading = False
+        if model_key(name) not in {model_key(n) for n in resident}:
+            if entry is not None and not session.options_match(entry, name):
+                # 群主按的勾選：照設定檔的參數重載（選單上那顆的說明先講了）；每分鐘的檢查不會為了參數不同重載
+                notes.append("載著的參數跟設定檔不同，照設定檔重載")
+                await session.unload(name)
+                before = await session.inventory(available=True) or before
+                entry = None
+                reloading = True
+            if entry is None:
+                block = slot_block(name, listed.type if listed else "llm", before, cfg) if listed else \
+                    "Lemonade 清單上沒有它"
+                verdict = None
+                if block is None:
+                    verdict = self._vram(name, before, cfg, roles)
+                    block = verdict.block
+                if block is not None:
+                    if not is_role:
+                        return f"⚠️ 沒勾 {name}：{block}"
+                    written = await self._write_resident(session, cfg, resident + [name], name)
+                    if written is True:
+                        await self._record_written()
+                        recalled = any(f in _RECALLED_ROLES for f in roles.get(model_key(name), ()))
+                        later = "請求叫回來時會釘住" if recalled else "每分鐘的檢查放得下時會載回、釘住"
+                        return f"📝 {name} 先記下了（{block}）；{later}"
+                    return f"⚠️ 沒勾 {name}：{block}；設定檔也沒寫成（{written}）"
+                outcome = await self._load_one(session, name, before, op="load")
+                if not outcome.ok:
+                    line = await self._console_failure(session, outcome, name, f"沒勾 {name}")
+                    return line + ("（它原本載著；照設定檔的參數重載沒成功，沒有照原本的參數載回）" if reloading else "")
+        written = await self._write_resident(session, cfg, resident + [name], name) \
+            if model_key(name) not in {model_key(n) for n in resident} else True
+        await self._finish(session, outcome, name)
+        fresh = self._config(fresh=True)
+        if fresh is None or model_key(name) not in {model_key(n) for n in fresh.resident_models()}:
+            if not is_role and outcome.after is not None and outcome.after.live(name) is not None:
+                await session.unload(name)
+            return f"⚠️ 沒勾 {name}：設定檔沒寫成（{written if isinstance(written, str) else '被別人改了'}）"
+        await self._record_written()
+        if outcome.after is None or outcome.after.live(name) is None:
+            return f"📝 {name} 已在常駐清單上，還沒載著：每分鐘的檢查會載回"
+        notes = notes + outcome.notes
+        left = _left_line(outcome.after)
+        return f"✅ {name} 已常駐、釘選" + (f"（{'；'.join(notes)}）" if notes else "") + (f"；{left}" if left else "")
+
+    async def _write_resident(self, session: "BackendSession", cfg: LLMRuntimeConfig, names: list[str], name: str):
+        """寫常駐清單；回 True＝寫了（或不用寫），回字串＝沒寫的原因。"""
+        def expect(current: LLMRuntimeConfig) -> Optional[str]:
+            swap = current.backends.get(current.backend)
+            if swap is not None and model_key(name) in {model_key(n) for n in swap.swap_in_models}:
+                return f"{name} 現在是換入用的模型"
+            return None
+        current = session.config() or cfg
+        names = [n for n in current.resident_models()]
+        if model_key(name) not in {model_key(n) for n in names}:
+            names.append(name)
+        try:
+            await session.write_config([self._resident_change(current, names)], expect=expect)
+        except (RuntimeConfigNotWritten, NotWrittenError) as exc:
+            return str(exc)
+        return True
+
+    async def _console_failure(self, session: "BackendSession", outcome: LoadOutcome, name: str, head: str) -> str:
+        """主控台操作載入失敗：`_load_one` 已經收拾；收拾好了不停用（群主在看結果），收拾不了才停用、私訊。"""
+        await self._finish(session, outcome, name)
+        vanished = f"；跟著不見的 {'、'.join(outcome.vanished)} " + ("已載回" if outcome.restored else "沒載回來") \
+            if outcome.vanished else ""
+        if not outcome.restored:
+            self._console_stopped = True
+            await self._stop("console", name, f"{_now_text(self._now())} {head}：{outcome.detail}，收拾不了")
+            return f"❌ {head}：{outcome.detail}{vanished}，自動載入已停用"
+        return f"❌ {head}：{outcome.detail}{vanished}"
+
+    async def uncheck(self, name: str) -> str:
+        """取消一顆：角色模型（讀字模型除外）擋下；閘門裡先寫設定檔（讀字模型同一次清空 `ocr_model`）、再解釘、卸載。"""
+        self._console_stopped = False
+        cfg = self._config()
+        if cfg is None:
+            return f"⚠️ 沒取消 {name}：設定檔讀不到"
+        roles = cfg.model_roles().get(model_key(name), ())
+        if roles and roles != ("ocr_model",):
+            return f"⚠️ 沒取消 {name}：它是{_labels(roles)}，要先在「換角色」換掉才能取消"
+        try:
+            async with self._llm.held_backend("models:uncheck", gate_seconds=self.settings.gate_seconds,
+                                              settings=self.settings) as session:
+                return await self._uncheck_in_gate(session, name)
+        except GpuBusy:
+            return f"⚠️ 沒取消 {name}：顯示卡忙（別的工作拿著），等一下再按"
+        except LlmAPIError as exc:
+            return f"⚠️ 沒取消 {name}：{_reason(exc)}"
+
+    async def _uncheck_in_gate(self, session: "BackendSession", name: str) -> str:
+        cfg = self._config(fresh=True)
+        if cfg is None:
+            return f"⚠️ 沒取消 {name}：設定檔現在讀不懂"
+        await self._write(attempt={"op": "unload", "model": name, "phase": "write", "at": self._now().isoformat()})
+        ocr = model_key(cfg.ocr_model) == model_key(name) and bool(cfg.ocr_model)
+        names = [n for n in cfg.resident_models() if model_key(n) != model_key(name)]
+        changes = [self._resident_change(cfg, names)]
+        if ocr:
+            changes.append(JsonSet(("ocr_model",), None))
+
+        def expect(current: LLMRuntimeConfig) -> Optional[str]:
+            if model_key(name) not in {model_key(n) for n in current.resident_models()} and not \
+                    (ocr and model_key(current.ocr_model) == model_key(name)):
+                return f"{name} 已經不在常駐清單上了"
+            return None
+        try:
+            await session.write_config(changes, expect=expect)
+        except (RuntimeConfigNotWritten, NotWrittenError) as exc:
+            await self._write(attempt=None)
+            return f"⚠️ 沒取消 {name}：{exc}（什麼都沒動）"
+        fresh = self._config(fresh=True)
+        state = self._state()
+        pinned = [str(n) for n in state.get("pinned_by_bot") or []]
+        if fresh is not None and model_key(name) in {model_key(n) for n in fresh.resident_models()}:
+            await self._write(attempt=None)
+            return f"⚠️ 沒取消 {name}：設定檔剛被別人改回去了"
+        parts = [f"✅ {name} 已從常駐拿掉"]
+        if ocr:
+            parts.append("讀字模型已清空（讀圖改由主模型代讀；要讀字模型回來在「換角色」選回它）")
+        unpinned = True
+        try:
+            await session.pin(name, False)
+        except LlmAPIError as exc:
+            if exc.status != 400:
+                unpinned = False
+                parts.append(f"還釘著（{_reason(exc)}），下一分鐘會再解")
+        except (LlmTimeoutError, LlmConnectionError) as exc:
+            unpinned = False
+            parts.append(f"還釘著（{_reason(exc)}），下一分鐘會再解")
+        try:
+            await session.unload(name)
+            parts.append("已卸載")
+        except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+            parts.append(f"卸不掉：{_reason(exc)}")
+        if unpinned:
+            pinned = [p for p in pinned if model_key(p) != model_key(name)]
+        await self._write(pinned_by_bot=pinned, attempt=None)
+        await self._record_written()
+        return "、".join(parts)
 
     # ---------- 查看、解除停用、狀態 ----------
 
