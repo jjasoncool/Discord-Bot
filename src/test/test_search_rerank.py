@@ -282,6 +282,34 @@ class HttpRerankerTests(unittest.TestCase):
         client.rerank.assert_not_called()
 
 
+class RerankModelReadInsideTheGateTests(unittest.TestCase):
+    def test_the_model_name_is_read_after_getting_the_gate(self):
+        """等閘門的期間主控台換了重排模型：拿到閘門才讀名字，送的是新的那顆。"""
+        events, client = [], mock.Mock(admin=None)
+        client.rerank.return_value = [0.5]
+
+        class Gate:
+            def __init__(self, max_wait_seconds=None):
+                pass
+
+            def __enter__(self):
+                events.append("gate")
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def settings():
+            events.append("read")
+            return mock.Mock(), mock.Mock(rerank_model="rr-new", backend="lemonade", backends={})
+
+        reranker = HttpReranker(client=client, gate=Gate)
+        with mock.patch.object(HttpReranker, "_settings", side_effect=settings):
+            reranker.rerank("問題", ["甲"])
+        self.assertEqual(["gate", "read"], events)
+        client.rerank.assert_called_once_with(model="rr-new", query="問題", documents=["甲"])
+
+
 class HttpClientRerankTests(unittest.TestCase):
     def test_scores_are_put_back_in_document_order(self):
         client = LlmHttpClient(base_url="http://example.invalid", timeout=1)
