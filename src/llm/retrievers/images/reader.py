@@ -214,7 +214,7 @@ class ImageReader:
         """讀字模型不在：第一次發現時私訊群主（之後只留著警報、面板黃燈）。"""
         # 「已經通知過」跟著警報本身走：警報被解除了（開關關掉、重測），再發現不在就重新登記、私訊一次，
         # 不然面板一直是綠燈，讀圖卻都由主模型代讀
-        noticed = self._ocr_absent and _alert_active("ocr")
+        noticed = self._ocr_absent and owner_alerts.is_active(ALERT_KIND, "ocr")
         self._ocr_absent = True
         if not noticed:
             owner_alerts.emit(ALERT_KIND, "ocr", f"讀字模型 {model} {why}，讀圖改由主模型自己看（比較慢、小字比較容易錯）。"
@@ -235,7 +235,7 @@ class ImageReader:
         """讀字模型載入著：之前發現它不在、警報還在，就說一聲載回來了（順便解除）；沒在停用就解除警報。"""
         if self._ocr_absent:
             self._ocr_absent = False
-            if _alert_active("ocr"):
+            if owner_alerts.is_active(ALERT_KIND, "ocr"):
                 owner_alerts.inform(ALERT_KIND, "ocr", f"讀字模型 {model} 載回來了，讀圖改回由它讀。")
                 return
         if not self.ocr_paused():
@@ -595,11 +595,6 @@ class ImageReader:
         if reply.rstrip().endswith(TRUNCATED_NOTE) and reply.replace(TRUNCATED_NOTE, "").strip():
             detail["cut_short"] = True
         return reply
-
-
-def _alert_active(key: str) -> bool:
-    """讀圖那一把警報現在還在（還沒被解除）。"""
-    return any(alert.kind == ALERT_KIND and alert.key == key for alert in owner_alerts.active())
 
 
 def _rejected_request(exc: BaseException) -> bool:

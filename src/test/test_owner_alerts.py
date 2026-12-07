@@ -10,6 +10,7 @@
   它們的私訊也標成已恢復；從「機器人狀態」面板按的，結果寫在面板上、整個面板重畫（重新整理與各項目的按鈕都還在）
 - 通知一則一則依序送：同一把先「壞了」後「好了」，「好了」回寫得到「壞了」那則
 - 自癒成功那種一行通知沒有按鈕，順便把放棄那則標成已恢復
+- 「那一把還在不在」（`is_active`）、「這一種還有哪幾把」（`active(kind=)`）只查不改，key 照清理後的樣子比；解除後回 False
 - 「機器人狀態」是主控台的一個畫面（`admin_status`，那邊自己的測試守）；從面板按重測，結果寫在面板最上面、整個面板重畫
 - 私訊裡傳文字不會叫出任何選單（主控台只由 /server_manager 進）
 - Lemonade 的重測：清自癒紀錄、向量與聊天模型各真的算一次，各自照結果解除自己的警報；按的那一把照它那顆的結果回報；
@@ -120,6 +121,17 @@ class BusTests(unittest.TestCase):
         owner_alerts.inform("lemonade", "emb", "救回來了")
         self.assertEqual([a.severity for a in self.got], ["error", "info"])
         self.assertEqual(owner_alerts.active(), [])
+
+    def test_is_active_and_active_by_kind_only_look(self):
+        owner_alerts.emit("model_residency", "Big Model/7B", "不在")
+        owner_alerts.emit("lemonade", "emb", "壞了")
+        self.assertTrue(owner_alerts.is_active("model_residency", "Big Model/7B"), "key 照清理後的樣子比")
+        self.assertFalse(owner_alerts.is_active("lemonade", "Big Model/7B"))
+        self.assertEqual([a.key for a in owner_alerts.active(kind="model_residency")], ["Big_Model_7B"])
+        self.assertEqual(len(owner_alerts.active()), 2, "查詢不會解除任何一把")
+        self.assertFalse(owner_alerts.emit("model_residency", "Big Model/7B", "不在"), "只查不改：去重照舊")
+        owner_alerts.resolve("model_residency", "Big Model/7B")
+        self.assertFalse(owner_alerts.is_active("model_residency", "Big Model/7B"))
 
     def test_retest_resolves_only_on_success(self):
         calls = []

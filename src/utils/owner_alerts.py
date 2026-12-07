@@ -16,7 +16,9 @@
 - `retest(kind, key) -> RetestResult`：跑登記的重測；成功就解除那一把。
 - `status_of(kind) -> Status`：那種狀況現在的燈號與一行說明：有 error 警報＝alert（紅）、有 warning 警報＝至少 watch（黃）、
   其餘照狀態函式回的（只回字串就算 ok）；`status_line(kind)` 只拿說明那一行。
-- `active()`／`resolve(kind, key)`／`kinds()`／`title(kind)`；`reset()` 清空（測試用）。
+- `active(kind=None)`／`resolve(kind, key)`／`kinds()`／`title(kind)`；`reset()` 清空（測試用）。
+- `is_active(kind, key) -> bool`：那一把警報現在還在不在（唯讀；key 照 `clean_key` 整理後比）。發警報的那層拿它判斷
+  「通知過沒」：警報還在＝講過了，被解除（重測、恢復）之後再發現就要再講。
 
 規則：
 - 通知群主要人介入只走這裡（守衛擋別處再寫一個 `notify_owner_*`）；文案由發出的那層寫，管理員訊息可以帶技術原因。
@@ -158,10 +160,17 @@ def resolve(kind: str, key: str) -> Optional[Alert]:
         return _ACTIVE.pop(pair, None)
 
 
-def active() -> list[Alert]:
-    """還沒解除的警報，先發生的在前。"""
+def active(kind: Optional[str] = None) -> list[Alert]:
+    """還沒解除的警報，先發生的在前；給了 `kind` 只列那一種。"""
     with _LOCK:
-        return sorted(_ACTIVE.values(), key=lambda a: a.since)
+        alerts = [a for a in _ACTIVE.values() if kind is None or a.kind == kind]
+    return sorted(alerts, key=lambda a: a.since)
+
+
+def is_active(kind: str, key: str) -> bool:
+    """那一把警報現在還在（還沒被解除）。只查、不改：通知的去重與重送照 `emit` 的規則。"""
+    with _LOCK:
+        return (kind, clean_key(key)) in _ACTIVE
 
 
 def set_listener(listener: Optional[Listener]) -> None:

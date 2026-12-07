@@ -180,8 +180,11 @@ class Alerts:
         self.texts.append(text)
         self.live.discard((kind, key))
 
-    def active(self):
-        return [SimpleNamespace(kind=kind, key=key) for kind, key in self.live]
+    def active(self, kind=None):
+        return [SimpleNamespace(kind=k, key=key) for k, key in self.live if kind is None or k == kind]
+
+    def is_active(self, kind, key):
+        return (kind, key) in self.live
 
 
 class Clock:
