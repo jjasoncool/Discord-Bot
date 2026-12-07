@@ -31,6 +31,11 @@
 - 載入一律不存進後端、不帶釘選；載完不論後端回什麼都比對前後（別顆不見或行程換了＝清空）；確認能算（`ocr_load_options` 有它的
   讀一張小白圖，其他照類型送最小請求）；之後重讀設定檔，還在常駐清單上才釘、記進 `pinned_by_bot`。
   送出第一個會改後端的請求之前先在 runtime 檔記 `attempt`，記不下就不送；新行程或下一輪看到它還在＝上次做到一半中斷，停用。
+- 主模型載著的時候要載別顆（每分鐘的檢查載回、主控台勾選、換讀字或重排、換失敗退回時載回舊的），估計載完它用到的卡剩不到
+  「快滿了」的門檻：同一段閘門裡載之前先量一次主模型的產生速度（固定一題），載完那幾張卡真的很擠就再量；掉超過
+  `main_slowdown_ratio` 再量一次確認，兩次都掉才卸主模型、照設定檔載回、照原本的釘選補釘、再量一次。剩很多、算不出來、
+  量不到速度都不量、不重載。同一顆一小時最多為它重載一次主模型（之後只載它）；重載主模型本身不會再觸發；重載後還是慢不再試、
+  私訊一次（key `slow_<那顆>`）、不停用。
 - 每分鐘的檢查載入失敗一次就整個停（`stopped`）、私訊，等群主解除；收拾（卸掉這次載的、載回跟著不見的：照檔案大小由小到大、
   主模型最後）照做。
 - bot 釘過、設定檔已經不要的（不在常駐清單、也不是任何角色）每分鐘解除釘選；群主自己在後端釘的不碰。設定檔的角色或常駐清單
@@ -57,6 +62,13 @@
   卡號），有一張放得下就算，其他跟合計比。放哪幾顆是群主決定，bot 只擋放不下的（預設不另留餘裕：讀字模型載完那張卡只剩約
   0.1 GiB 照樣正常）；剩不到「快滿了」的門檻只標出來；剩多少算不出來（後端不給每張卡用量）不算快滿。
 - 收拾時主模型最後載回：顯示卡快滿時先載的大模型會被擠到共用記憶體（後端不回錯、只是慢），讀不到檔案大小時也照這條。
+- 主模型要不要重載看速度、不看剩多少：主模型先在、讀字模型後載（那張卡剩約 0.1 GiB）時主模型慢三成；重排後載（剩約 0.9）
+  照樣正常。只看剩多少的話，重排每次被載回都會白白重載一次主模型（AI 排隊等它載回）。載之前量的速度當基準：主模型在那之前
+  就已經慢了的話比不出來（基準本身就是慢的）。
+- 會自己載入或卸載模型的只有這幾處：每分鐘的檢查（勾著的不在滿兩分鐘才載）、收拾（卸這次載的、載回跟著不見的）、
+  盯換下來的（只卸、不載），以及唯一會重載載著的模型的那條：上面的主模型速度重載（量到真的變慢才做）。載著的不因為參數跟
+  設定檔不同、量到的佔用作廢、釘選掉了（只補釘）、順序不理想而重載。主控台的勾選與換角色是群主按的：載著但參數跟設定檔
+  不同的照設定檔重載（選單與確認畫面先講）。
 - 被動量佔用：請求叫起來的主模型、向量也要量得到；只在 health 前後一致、閘門沒人拿、跟上一輪比只多一顆出現時量，只往大的方向改。
 - 外面清空過（兩顆以上同時不見或行程一起換）先等十分鐘：群主自己重啟、升級後端也會走到這裡，等太久讀字模型就一直不在。
 """
@@ -454,9 +466,25 @@ class ResidencyTick:
     reloaded: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class _MainSpeed:
+    """載別顆之前量的主模型速度：`main` 主模型名稱、`before` 產生速度（token／秒）、`pinned` 原本釘著沒（重載後照這個補釘）。"""
+    main: str
+    before: float
+    pinned: bool
+
+
+@dataclass(frozen=True)
+class _MainCheck:
+    """`_main_after` 的結果：`notes` 給結果的幾句；`failure` 不是 None＝重載主模型沒成（主模型可能不在）；`reloaded` 重載過主模型。"""
+    notes: list[str]
+    failure: Optional[str] = None
+    reloaded: bool = False
+
+
 @dataclass
 class LoadOutcome:
-    """`_load_one` 的結果：`ok`；`kind`（失敗的種類：load／timeout／verify／wiped）；`detail`；`vanished`（跟著不見的）；
+    """`_load_one` 的結果：`ok`；`kind`（失敗的種類：load／timeout／verify／wiped／main）；`detail`；`vanished`（跟著不見的）；
     `restored`（收拾後跟原本一樣）；`after`（最後讀到的現況）；`footprint`（這次量到的每張卡佔用）；`notes`（多講的幾句）。"""
     ok: bool
     kind: str = ""
@@ -500,6 +528,8 @@ class ModelResidency:
         self._waiting: dict[str, str] = {}
         self._last: Optional[tuple[datetime, str, str]] = None   # (幾點查, 燈號, 一行)
         self._slot_alerts: set[str] = set()
+        #: 為了載某一顆而重載主模型的時刻（`_clock`）：同一顆一小時最多一次
+        self._main_reloaded: dict[str, float] = {}
         self._started = False
 
     # ---------- runtime 檔 ----------
@@ -667,6 +697,8 @@ class ModelResidency:
             block, warn = self._gate_outside(name, cfg, inventory, roles, swap, clock)
             if block is None:
                 outcome = await self._reload(name, cfg)
+                # 這輪動過模型（重載主模型時它的行程也換了）：下一輪不拿這輪之前的現況比，免得被當成外面清空
+                self._previous = None
                 return ResidencyTick(outcome.after.loaded_map() if outcome.after else inventory.loaded_map(),
                                      (name,) if outcome.ok else ())
             reasons.append(f"{name}：{block}")
@@ -778,8 +810,10 @@ class ModelResidency:
         不寫設定檔、不釘：那是 `_finish` 的事。"""
         started = self._clock()
         notes: list[str] = []
+        attempt = {"op": op, "model": name}
+        main_speed = await self._main_before(session, name, before)
         try:
-            await self._write(attempt={"op": op, "model": name, "phase": "load", "at": self._now().isoformat()})
+            await self._write(attempt={**attempt, "phase": "load", "at": self._now().isoformat()})
         except OSError as exc:
             return LoadOutcome(False, "blocked", f"寫不了常駐檔，先不載（{exc}）", after=before)
         sent = await session.load(name, options=session.options_for(name), until=session.forward_deadline)
@@ -807,6 +841,20 @@ class ModelResidency:
         left = _used_left(before, after)
         if left is not None and left < self.settings.vram_tight_gb:
             notes.append(f"⚠️ 顯示卡快滿了（它用的那張卡剩 {left:.1f} GiB），可能溢到共用記憶體、變慢")
+        if main_speed is not None:
+            checked = await self._main_after(session, name, main_speed, before, after, until=session.forward_deadline,
+                                             attempt=attempt)
+            notes += checked.notes
+            if checked.failure is not None:
+                return await self._fail(session, before, name, "main", checked.failure, started, keep_loaded=True)
+            if checked.reloaded:
+                final = await session.inventory()
+                gone = sorted(n for n, e in before.loaded.items() if e.alive and (final is None or final.live(n) is None))
+                if final is None or final.live(name) is None or gone:
+                    return await self._fail(session, before, name, "wiped",
+                                            f"重載主模型 {main_speed.main} 之後 {'、'.join(gone) or name} 不見了", started,
+                                            vanished=tuple(gone))
+                after = final
         return LoadOutcome(True, after=after, footprint=footprint, seconds=self._clock() - started, notes=notes)
 
     async def _verify(self, session: "BackendSession", name: str, inventory: BackendInventory, *,
@@ -821,8 +869,9 @@ class ModelResidency:
                              timeout=min(self.settings.verify_timeout_seconds, session.remaining(limit)))
 
     async def _fail(self, session: "BackendSession", before: BackendInventory, name: str, kind: str, detail: str,
-                    started: float, *, vanished: tuple[str, ...] = ()) -> LoadOutcome:
-        restored, after = await self._restore(session, before, [name])
+                    started: float, *, vanished: tuple[str, ...] = (), keep_loaded: bool = False) -> LoadOutcome:
+        """收拾、回失敗；`keep_loaded`＝這次載的那顆照留（它本身沒問題，是重載主模型沒成）。"""
+        restored, after = await self._restore(session, before, [] if keep_loaded else [name])
         return LoadOutcome(False, kind, detail, vanished=vanished, restored=restored, after=after,
                            seconds=self._clock() - started)
 
@@ -856,6 +905,81 @@ class ModelResidency:
         final = await session.inventory()
         restored = final is not None and all(final.live(n) is not None for n, e in before.loaded.items() if e.alive)
         return restored, final
+
+    # ---------- 載別顆時看主模型的速度 ----------
+
+    def _cooling(self, name: str) -> bool:
+        """這顆一小時內為它重載過主模型：這次只載它、不量。"""
+        last = self._main_reloaded.get(model_key(name))
+        return last is not None and self._clock() - last < self.settings.main_reload_cooldown_seconds
+
+    async def _main_before(self, session: "BackendSession", name: str,
+                           inventory: BackendInventory) -> Optional[_MainSpeed]:
+        """載 `name` 之前：主模型載著、要載的不是它、估計載完它用到的卡剩不到「快滿了」、這顆一小時內沒為它重載過主模型，才在
+        同一段閘門裡量一次主模型；其他情況（剩很多、算不出來、量不到）回 None，之後不量也不重載。"""
+        cfg = session.config()
+        main = cfg.model.strip() if cfg is not None else ""
+        entry = inventory.live(main) if main else None
+        if cfg is None or entry is None or model_key(main) == model_key(name) or self._cooling(name):
+            return None
+        if not self._vram(name, inventory, cfg, cfg.model_roles()).tight(self.settings.vram_tight_gb):
+            return None
+        speed = await self._speed(session, main)
+        if speed is None:
+            logger.info("模型常駐：載 %s 之前量不到主模型 %s 的速度，這次不比", name, main)
+            return None
+        return _MainSpeed(main, speed, entry.pinned)
+
+    async def _main_after(self, session: "BackendSession", name: str, check: _MainSpeed, before: BackendInventory,
+                          after: BackendInventory, *, until: float, attempt: dict[str, Any]) -> _MainCheck:
+        """載完 `name` 之後（見模組說明）：它用到的卡其實還有餘裕就不量；不然量主模型，比載之前掉超過 `main_slowdown_ratio` 就再量
+        一次，兩次都掉才卸主模型、照設定檔載回、照原本的釘選補釘、再量一次；重載後還是慢不再試、私訊一次。"""
+        left = _used_left(before, after)
+        if left is not None and left >= self.settings.vram_tight_gb:
+            return _MainCheck([])
+        floor = check.before * (1 - self.settings.main_slowdown_ratio)
+        first = await self._speed(session, check.main, until=until)
+        if first is None or first >= floor:
+            return _MainCheck([f"主模型速度沒掉（{check.before:.0f}→{first:.0f} tok/s），沒重載"] if first else [])
+        again = await self._speed(session, check.main, until=until)
+        if again is None or again >= floor:
+            return _MainCheck([f"主模型速度沒掉（{check.before:.0f}→{max(first, again or 0.0):.0f} tok/s，"
+                               "第一次量的比較慢），沒重載"])
+        slowed = max(first, again)
+        self._main_reloaded[model_key(name)] = self._clock()
+        logger.warning("模型常駐：載 %s 之後主模型 %s 從 %.1f 掉到 %.1f tok/s，重載主模型", name, check.main, check.before, slowed)
+        head = f"載 {name} 之後主模型從 {check.before:.0f} 掉到 {slowed:.0f} tok/s"
+        await self._write(attempt={**attempt, "phase": "reload_main", "at": self._now().isoformat()})
+        try:
+            await session.unload(check.main)
+        except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+            return _MainCheck([], f"{head}，卸不掉主模型 {check.main}（{_reason(exc)}）")
+        back = await session.load(check.main, options=session.options_for(check.main), until=until)
+        if not back.ok:
+            return _MainCheck([], f"{head}，重載主模型 {check.main} 沒載回來（{back.detail}）", reloaded=True)
+        notes: list[str] = []
+        if check.pinned:
+            try:
+                await session.pin(check.main, True)
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                notes.append(f"主模型重載後沒釘上（{_reason(exc)}）")
+        final = await self._speed(session, check.main, until=until)
+        if final is None:
+            try:
+                await session.reply(check.main, messages=[{"role": "user", "content": "ping"}], think=False,
+                                    reasoning_effort=None, max_tokens=8,
+                                    timeout=min(self.settings.verify_timeout_seconds, session.remaining(until)))
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                return _MainCheck(notes, f"{head}，重載主模型 {check.main} 之後答不出來（{_reason(exc)}）", reloaded=True)
+        line = f"{head}，重載了主模型" + (f"（之後 {final:.0f} tok/s）" if final else "")
+        if final is not None and final < floor:
+            line += "，還是慢，不再試"
+            owner_alerts.emit(ALERT_KIND, f"slow_{name}",
+                              f"⚠️ 載 {name} 之後主模型 {check.main} 變慢：{check.before:.0f}→{slowed:.0f} tok/s；重載主模型之後"
+                              f"還是 {final:.0f} tok/s，不再試（一小時內載 {name} 不再重載主模型，自動載入照常）。"
+                              "可能要調整載入參數或少常駐一顆。", severity="warning")
+        logger.info("模型常駐：%s", line)
+        return _MainCheck([line] + notes, reloaded=True)
 
     # ---------- 收尾：一律重讀設定檔決定 ----------
 
@@ -1379,6 +1503,9 @@ class ModelResidency:
                 plan.blocks.append(verdict.block)
         elif verdict.tight(self.settings.vram_tight_gb):
             plan.warns.append(f"⚠️ 這張卡快滿了（估計剩 {verdict.left_gb:.1f} GiB），可能溢到共用記憶體、變慢")
+            if role != "main" and inventory.live(cfg.model) is not None:
+                plan.warns.append(f"⚠️ 主模型載著：換的時候量它載 {new} 前後的速度，掉超過 "
+                                  f"{self.settings.main_slowdown_ratio:.0%} 才重載主模型（多花幾十秒到一兩分鐘）")
 
     @staticmethod
     def _steps(role: str, old: Optional[str], new: Optional[str]) -> str:
@@ -1503,6 +1630,9 @@ class ModelResidency:
         entry = before.live(new)
         preloaded = entry is not None and session.options_match(entry, new)
         notes: list[str] = []
+        attempt = {"op": "switch", "role": role, "from": old, "to": new}
+        main_speed: Optional[_MainSpeed] = None
+        mid: Optional[BackendInventory] = None
         try:
             if entry is not None and not preloaded:
                 await session.unload(new)
@@ -1511,6 +1641,11 @@ class ModelResidency:
                     not [f for f in cfg.model_roles().get(model_key(old), ()) if f != field_name and
                          not (role == "main" and f in ("ambient_model", "personality_model"))]:
                 await session.unload(old)
+            if not preloaded and role in ("ocr", "rerank"):
+                # 新的在主模型之後載：卸掉舊的之後量一次主模型當基準（舊的在場時量到的可能已經是慢的）
+                mid = await session.inventory(available=True)
+                if mid is not None:
+                    main_speed = await self._main_before(session, new, mid)
             if not preloaded:
                 await self._write(attempt={"op": "switch", "role": role, "from": old, "to": new, "phase": "load",
                                            "at": self._now().isoformat()})
@@ -1530,6 +1665,12 @@ class ModelResidency:
                                        "at": self._now().isoformat()})
             notes += await self._verify_switch(session, role, new, after, old_speed,
                                                listed=(before.available or {}).get(model_key(new)))
+            if main_speed is not None and mid is not None:
+                checked = await self._main_after(session, new, main_speed, mid, after, until=session.forward_deadline,
+                                                 attempt=attempt)
+                notes += checked.notes
+                if checked.failure is not None:
+                    raise _SwitchFailed(checked.failure)
             if preloaded and old and before.live(old) is not None:
                 await session.unload(old)
             if in_maintenance(self._now()):
@@ -1548,11 +1689,14 @@ class ModelResidency:
             finally:
                 if not settled and not isinstance(sys.exc_info()[1], asyncio.CancelledError):
                     # 寫設定檔時出了意料外的錯：檔案可能已經換了，照重讀的設定檔收尾（新的就釘、舊的就退回），例外照樣往外
-                    await self._finish_switch(session, role, new, old, before, "❌ 寫設定檔時程式出錯", notes)
+                    await self._finish_switch(session, role, new, old, before, "❌ 寫設定檔時程式出錯", notes,
+                                              main_speed=main_speed, mid=mid)
         except _SwitchFailed as failed:
-            return await self._finish_switch(session, role, new, old, before, f"❌ 沒換：{failed}", notes)
+            return await self._finish_switch(session, role, new, old, before, f"❌ 沒換：{failed}", notes,
+                                             main_speed=main_speed, mid=mid)
         except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
-            return await self._finish_switch(session, role, new, old, before, f"❌ 沒換：{_reason(exc)}", notes)
+            return await self._finish_switch(session, role, new, old, before, f"❌ 沒換：{_reason(exc)}", notes,
+                                             main_speed=main_speed, mid=mid)
         failure = f"❌ 沒換：設定檔沒寫成（{write_error}）" if write_error else ""
         if written is not None and written.overwritten:
             notes.append("設定檔剛被別人改過，請看一下")
@@ -1588,9 +1732,11 @@ class ModelResidency:
         return f"✅ {word}{what}{tail}；設定檔已改" + (f"；{'、'.join(notes)}" if notes else "")
 
     async def _finish_switch(self, session: "BackendSession", role: str, new: str, old: Optional[str],
-                             before: BackendInventory, failure: str, notes: list[str]) -> str:
+                             before: BackendInventory, failure: str, notes: list[str], *,
+                             main_speed: Optional[_MainSpeed] = None, mid: Optional[BackendInventory] = None) -> str:
         """收尾一律重讀設定檔（直接讀檔）看角色的值：新的＝已提交（釘新的、舊的拿出 bot 釘的名單）；舊的＝退回模型（卸新的、
-        載回舊的與跟著不見的、驗舊的）；第三個值＝不釘任何一顆、不再動模型、停用並私訊現況。"""
+        載回舊的與跟著不見的、驗舊的；主模型一直載著的話，舊的是在它之後載回的，照 `main_speed` 那次的基準比速度）；
+        第三個值＝不釘任何一顆、不再動模型、停用並私訊現況。"""
         word = ROLE_WORDS[role]
         field_name = SWITCH_ROLES[role]
         cfg = self._config(fresh=True)
@@ -1625,6 +1771,16 @@ class ModelResidency:
                 except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
                     restored = False
                     notes.append(f"{old} 載回來了但答不出來（{_reason(exc)}）")
+            if restored and old and main_speed is not None and mid is not None and after is not None \
+                    and after.live(old) is not None and not self._cooling(old):
+                kept, then = after.live(main_speed.main), mid.live(main_speed.main)
+                if kept is not None and then is not None and kept.pid == then.pid:
+                    checked = await self._main_after(session, old, main_speed, mid, after, until=session.deadline,
+                                                     attempt={"op": "switch", "role": role, "from": old, "to": new})
+                    notes += checked.notes
+                    if checked.failure is not None:
+                        restored = False
+                        notes.append(checked.failure)
             if not restored:
                 await self._stop("console", new, f"{_now_text(self._now())} 換{word} {old} → {new}：{failure.removeprefix('❌ ')}，"
                                                  "載不回原本的")
@@ -1637,14 +1793,14 @@ class ModelResidency:
                                           f"bot 不動模型；Lemonade 載著 {loaded}")
         return f"⚠️ 設定檔的{word}現在是 {value or '讀不懂'}（不是 {old} 也不是 {new}），bot 不動模型、已停用自動載入，請看一下"
 
-    async def _speed(self, session: "BackendSession", model: str) -> Optional[float]:
-        """同一題量產生速度（token／秒）：後端回應沒有 timings 回 None（之後不比）。"""
+    async def _speed(self, session: "BackendSession", model: str, *, until: Optional[float] = None) -> Optional[float]:
+        """同一題量產生速度（token／秒）：後端回應沒有 timings、量的那題出錯都回 None（之後不比）。"""
         prompt = f"（{secrets.token_hex(4)}）{_SPEED_PASSAGE}"
+        limit = session.forward_deadline if until is None else until
         try:
             reply = await session.reply(model, messages=[{"role": "user", "content": prompt}], think=False,
                                         reasoning_effort=None, max_tokens=self.settings.speed_max_tokens,
-                                        timeout=min(self.settings.switch_verify_timeout_seconds,
-                                                    session.remaining(session.forward_deadline)))
+                                        timeout=min(self.settings.switch_verify_timeout_seconds, session.remaining(limit)))
         except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
             logger.info("量 %s 的速度失敗：%s", model, _reason(exc))
             return None

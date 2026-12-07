@@ -1122,8 +1122,13 @@ class ModelResidencySettings(BaseSettings):
     #: 顯示卡放不放得下：它用到的每張卡除了它要的之外至少還要留多少（GiB）。預設不留：放哪幾顆是群主決定，bot 只擋放不下的
     #: （讀字模型載完那張卡只剩約 0.1 GiB，照樣正常）
     vram_margin_gb: float = 0.0
-    #: 載完它用到的卡剩不到這麼多（GiB）算「快滿了」：不擋，只在確認畫面與結果標出來（可能溢到共用記憶體、變慢）
+    #: 載完它用到的卡剩不到這麼多（GiB）算「快滿了」：不擋，只在確認畫面與結果標出來（可能溢到共用記憶體、變慢）；
+    #: 主模型載著時再載別顆、估計會低於它，才量主模型載那顆前後的速度（見 `main_slowdown_ratio`）
     vram_tight_gb: float = 1.0
+    #: 主模型的產生速度比載那顆之前掉超過這個比例（再量一次也一樣）才重載主模型；同一顆模型因為這條重載主模型，
+    #: `main_reload_cooldown_seconds` 內最多一次
+    main_slowdown_ratio: float = 0.15
+    main_reload_cooldown_seconds: float = 3600.0
     #: 量到的佔用要差超過多少（GiB）才改寫
     footprint_min_change_gb: float = 0.1
     #: 換主模型的驗證每一題最多等多久（秒）；新的產生速度不到舊的這個比例就再量一次，還是不到就退回（多半是溢到共用記憶體）

@@ -16,6 +16,10 @@
 - 被動量佔用：只有一顆出現才記，消失的方向不記；bot 量的不被看到的蓋掉
 - bot 釘過、設定檔已經不要的解除釘選並私訊一次；群主自己釘的不碰；設定檔被別處改了角色或常駐清單私訊一行、只講一次
 - 「全部重測」用的 look 不解除停用；resume 清停用、解除這一種的警報；「重新偵測」只有停用那一則解除停用
+- 主模型載著時再載別顆：估計那幾張卡剩很多不量速度；剩不到門檻才量主模型載之前、之後的速度，速度沒掉（重排那種 37→36）
+  不重載；掉三成（讀字模型那種 37→26）再量一次也一樣，才依序卸主模型、照設定檔載回、照原本的釘選補釘、再量一次；
+  一小時內同一顆第二次只載它、不量；重載後還是慢不再試、私訊一次、不停用；重載主模型沒成＝停用、那顆照留；
+  換讀字模型、換失敗退回時載回舊的讀字模型也一樣
 - 測試行程的 runtime 檔不是正式路徑
 - 主控台勾＝閘門裡載、確認、寫進設定檔（只動常駐清單那幾行）、重讀後才釘；放不下的非角色不寫、角色照寫並記下是 bot 寫的
   （下一輪不當成手改），讀字模型講「每分鐘的檢查放得下時會載回」；已經載著但參數不同＝先卸再照設定檔載（失敗講沒有載回原本的）；
@@ -1220,6 +1224,177 @@ class SwitchOtherRolesTests(ResidencyTestBase):
         self.assertEqual(["OCR", "Gemma"], resident.value, "新的已在清單上：只拿掉舊的")
         self.assertEqual({("model",), ("ambient_model",), ("personality_model",)},
                          {c.path for c in changes if c.path[-1] != "resident_models"})
+
+
+class MainSpeedTests(ResidencyTestBase):
+    """主模型載著時再載別顆。線上實測：讀字模型在主模型之後載，主模型產生速度 37.1→25.6；重排在主模型之後載 37.1→36.0。
+    假的後端照這個算：在主模型之後載的那幾顆裡最慢的那個數字，沒有就是 37.1。"""
+
+    def setUp(self):
+        super().setUp()
+        self.slows = {"OCR": 25.6, "OCR2": 25.6, "RR1": 36.0}
+        self.always_slow = False
+        self.refuse = set()
+        self.reply_hook = self.speeds
+
+    def speeds(self, target, kwargs):
+        if target in self.refuse:
+            raise LlmAPIError("HTTP 500", status=500)
+        if target != "Main" or kwargs.get("max_tokens") != 128:
+            return reply()
+        loaded = self.backend.loaded
+        later = [gb for name, gb in self.slows.items()
+                 if name in loaded and (self.always_slow or loaded[name]["pid"] > loaded["Main"]["pid"])]
+        return reply(speed=min(later) if later else 37.1)
+
+    def measured(self):
+        return len([1 for target, kwargs in self.replies if target == "Main" and kwargs.get("max_tokens") == 128])
+
+    def order(self):
+        return [(e[0], e[1]) for e in self.backend.events if e[0] in ("load", "unload")
+                or (e[0] == "reply" and e[1] == "Main")]
+
+    async def reload_ocr(self):
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+
+    def live_layout(self):
+        """主模型、向量、重排在，讀字模型不見：第二張卡剩約 2.57，載回讀字模型剩約 0.17。"""
+        self.resident("OCR")
+        self.backend.add("Main", pinned=True)
+        self.backend.add("Emb")
+        self.backend.add("RR")
+        self.backend.base = 5.5
+
+    async def test_plenty_of_room_measures_nothing(self):
+        self.resident("OCR")
+        self.backend.add("Main")
+        await self.reload_ocr()
+        self.assertEqual(["OCR"], [e[1] for e in self.backend.of("load")])
+        self.assertEqual(0, self.measured(), "剩很多不浪費時間量")
+
+    async def test_a_tight_card_without_a_slowdown_keeps_the_main_model(self):
+        """第一張卡載完只剩約 0.9（重排那種）：量了，速度沒掉就不重載。"""
+        self.resident("RR1")
+        self.backend.add("OCR")
+        self.backend.add("Main")
+        self.backend.add("Emb")
+        self.backend.base = 7.13
+        await self.reload_ocr()
+        self.assertEqual([("load", "RR1")], [e for e in self.order() if e[0] != "reply"])
+        self.assertEqual(2, self.measured(), "載之前一次、載之後一次")
+        self.assertTrue(any("主模型速度沒掉（37→36 tok/s）" in a.text for a in self.sent("info")))
+
+    async def test_a_slowdown_reloads_the_main_model_and_measures_again(self):
+        self.live_layout()
+        await self.reload_ocr()
+        self.assertEqual([("reply", "Main"), ("load", "OCR"), ("reply", "Main"), ("reply", "Main"), ("unload", "Main"),
+                          ("load", "Main"), ("reply", "Main")], self.order())
+        main_load = [e for e in self.backend.of("load") if e[1] == "Main"][0]
+        self.assertEqual({"ctx_size": 65536}, main_load[2], "照設定檔的參數載回主模型")
+        self.assertTrue(self.backend.loaded["Main"]["pinned"], "原本釘著：重載後補釘")
+        self.assertTrue(self.backend.loaded["OCR"]["pinned"])
+        [line] = [a.text for a in self.sent("info") if "已自己載回" in a.text]
+        self.assertIn("主模型從 37 掉到 26 tok/s，重載了主模型（之後 37 tok/s）", line)
+        self.assertEqual([], self.sent("warning"))
+        self.assertIsNone(self.state().get("stopped"))
+
+    async def test_one_slow_measurement_is_measured_again_before_reloading(self):
+        """載完第一次量到慢、再量一次就正常（剛載好還在讀硬碟那種）：不重載。"""
+        self.live_layout()
+        calls = {"n": 0}
+        normal = self.speeds
+
+        def first_after_is_slow(target, kwargs):
+            if target == "Main" and kwargs.get("max_tokens") == 128:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    return reply(speed=25.6)
+                return reply(speed=37.1)
+            return normal(target, kwargs)
+        self.reply_hook = first_after_is_slow
+        await self.reload_ocr()
+        self.assertEqual(3, self.measured())
+        self.assertEqual([], [e for e in self.backend.of("unload") if e[1] == "Main"])
+        self.assertTrue(any("第一次量的比較慢" in a.text for a in self.sent("info")))
+
+    async def test_the_round_after_a_main_reload_is_not_an_outside_wipe(self):
+        """重載主模型時它的行程換了：下一輪再有一顆不見，不能跟它湊成「兩顆同時不見」當成外面清空。"""
+        self.live_layout()
+        await self.reload_ocr()
+        del self.backend.loaded["RR"]
+        with self.assertNoLogs("services.model_residency", "WARNING"):
+            await self.residency.tick()
+
+    async def test_within_an_hour_the_same_model_only_loads_itself(self):
+        self.live_layout()
+        await self.reload_ocr()
+        measured, unloads = self.measured(), len(self.backend.of("unload"))
+        del self.backend.loaded["OCR"]
+        await self.reload_ocr()
+        self.assertEqual(2, len([e for e in self.backend.of("load") if e[1] == "OCR"]))
+        self.assertEqual((measured, unloads), (self.measured(), len(self.backend.of("unload"))), "只載它、不量")
+        del self.backend.loaded["OCR"]
+        self.t += 3600
+        await self.reload_ocr()
+        self.assertGreater(self.measured(), measured, "過了一小時又會看")
+
+    async def test_still_slow_after_the_reload_is_told_once_and_not_retried(self):
+        self.live_layout()
+        self.always_slow = True
+        await self.reload_ocr()
+        self.assertEqual(1, len([e for e in self.backend.of("unload") if e[1] == "Main"]))
+        [slow] = self.sent("warning", "slow_OCR")
+        self.assertIn("37→26 tok/s", slow.text)
+        self.assertIn("還是 26 tok/s，不再試", slow.text)
+        self.assertIsNone(self.state().get("stopped"), "不停用")
+        del self.backend.loaded["OCR"]
+        await self.reload_ocr()
+        self.assertEqual(1, len([e for e in self.backend.of("unload") if e[1] == "Main"]), "不重試")
+        self.assertEqual(1, len(self.sent("warning", "slow_OCR")))
+
+    async def test_a_main_model_that_does_not_come_back_stops_and_keeps_the_new_one(self):
+        self.live_layout()
+        self.backend.fail_load.add("Main")
+        await self.reload_ocr()
+        self.assertEqual("main", self.state()["stopped"]["kind"])
+        self.assertIn("OCR", self.backend.loaded, "讀字模型本身沒問題：照留")
+
+    async def test_an_ocr_switch_also_watches_the_main_model(self):
+        """換讀字模型：卸掉舊的之後量主模型當基準、新的驗過之後再量，掉了才重載主模型；設定檔照樣改。"""
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["backends"]["lemonade"]["ocr_load_options"]["OCR2"] = {"ctx_size": 4096, "llamacpp_device": "vulkan1",
+                                                                    "merge_args": False}
+        self.write_config(data)
+        self.backend.add("Main", pinned=True)
+        self.backend.add("OCR")
+        self.backend.base = 6.57
+        line = await self.residency.switch_role("ocr", "OCR2", expect_old="OCR")
+        self.assertTrue(line.startswith("✅ 讀字模型換成 OCR2"), line)
+        self.assertIn("重載了主模型", line)
+        self.assertEqual([("reply", "Main"), ("load", "OCR2"), ("reply", "Main"), ("reply", "Main"), ("unload", "Main"),
+                          ("load", "Main"), ("reply", "Main")], self.order()[1:], "第一步是卸舊的讀字模型")
+        self.assertEqual("OCR2", load_llm_runtime_config(self.config_path).ocr_model)
+
+    async def test_a_rolled_back_ocr_switch_watches_the_main_model_too(self):
+        """換讀字模型失敗、退回時舊的在主模型之後載回：照卸掉舊的之後量的基準比，掉了一樣重載主模型。"""
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["backends"]["lemonade"]["ocr_load_options"]["OCR2"] = {"ctx_size": 4096, "llamacpp_device": "vulkan1",
+                                                                    "merge_args": False}
+        self.write_config(data)
+        self.backend.add("Main", pinned=True)
+        self.backend.add("OCR")
+        self.backend.base = 6.57
+        self.slows["OCR2"] = 37.0
+        self.refuse.add("OCR2")
+        line = await self.residency.switch_role("ocr", "OCR2", expect_old="OCR")
+        self.assertTrue(line.startswith("❌ 沒換"), line)
+        self.assertIn("已載回 OCR", line)
+        self.assertIn("重載了主模型", line)
+        loads = [e[1] for e in self.backend.of("load")]
+        self.assertEqual(["OCR2", "OCR", "Main"], loads, "主模型最後載")
+        self.assertEqual("OCR", load_llm_runtime_config(self.config_path).ocr_model)
 
 
 class InGateTests(ResidencyTestBase):
