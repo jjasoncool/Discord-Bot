@@ -1,6 +1,7 @@
 """Lemonade 後端的管理 API（載入、卸載）與後端壞掉時的自癒：OpenAI 相容流程以外、只有 Lemonade 才有的事都在這裡。
 
-架構定位：技術層（llm/client），只依賴 httpx、標準庫與同層的 http_client（例外型別、錯誤分類）；http_client 不認得這裡。
+架構定位：技術層（llm/client），只依賴 httpx、標準庫、同層的 http_client（例外型別、錯誤分類）與基礎層的 `llm_settings.model_key`
+  （名稱比對）；http_client 不認得這裡。
   上層：`backend_admin.admin_for`（建 `LlmHttpClient` 的地方依後端決定要不要掛）；`LLMService.replaced_backends`／
   `probe_backend`（介面層每分鐘問放棄中的模型行程換了沒、重新偵測時單獨驗一顆）、`load_ocr_model`／`loaded_models`／
   `pin_model`／`backend_trouble`（每分鐘看讀字模型、把它載回並釘選）；介面層 `commands.owner_alert_commands`
@@ -75,6 +76,7 @@ from llm.client.http_client import (
     judge_failure,
     raise_verdict,
 )
+from sys_settings.llm_settings import model_key
 from utils import owner_alerts
 
 logger = logging.getLogger(__name__)
@@ -383,7 +385,7 @@ class LemonadeAdmin:
         loaded = self.loaded_models()
         if loaded is None:
             return None
-        return model.removeprefix("user.") in loaded
+        return model_key(model) in loaded
 
     def loaded_models(self) -> Optional[dict[str, dict[str, Any]]]:
         """health 裡載入著、行程還活著的模型：名稱（去掉 `user.`）→ 那一筆（pid、type、pinned…）；查不到回 None。
@@ -391,7 +393,7 @@ class LemonadeAdmin:
         loaded = self._loaded_backends()
         if loaded is None:
             return None
-        return {name.removeprefix("user."): entry for name, entry in loaded.items()
+        return {model_key(name): entry for name, entry in loaded.items()
                 if entry.get("backend_alive") is not False}
 
     def recent_trouble(self, window_seconds: float) -> Optional[str]:

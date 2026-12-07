@@ -99,6 +99,7 @@ from sys_settings.llm_settings import (
     is_claude_model,
     load_context_safety_rules,
     load_llm_runtime_config,
+    model_key,
 )
 from services.claude_usage import Charge, Notice
 from utils import owner_alerts
@@ -503,7 +504,7 @@ def find_loaded(snapshot: Optional[dict[str, dict[str, Any]]], model: Optional[s
     """`loaded_models()` 的結果裡這顆模型的那一筆（名稱前的 `user.` 有沒有寫都認）；不在、沒查到回 None。"""
     if not snapshot or not model:
         return None
-    return snapshot.get(model.removeprefix("user."))
+    return snapshot.get(model_key(model))
 
 
 def _entry_pid(entry: Optional[dict[str, Any]]) -> Optional[int]:

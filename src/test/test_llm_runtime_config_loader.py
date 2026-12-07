@@ -8,6 +8,8 @@
   - Claude 的清單：「是不是 Claude」完全比對清單裡的名字（名稱帶 claude 的本地模型不算、大小寫不同不算），設定讀不到
     當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
   - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
+  - 本地模型的名稱比對（`model_key`）：前後空白與 `user.` 前綴不算差別（設定檔寫帶 `user.` 的、後端回不帶的）；
+    後端狀態的查詢（`find_loaded`、`is_loaded`）照它比
   - 額度分配（`claude.budget`）：沒寫照預設；負的、無限大、每人上限或兩份起點比總額大、門檻不在 0～1 或沒排好整份不採用；
     不認得的欄位不採用、記警告，其他欄位照常生效；`claude` 段多了舊版不認得的欄位照樣讀得進來；環境變數只放兩把金鑰
 """
@@ -27,6 +29,7 @@ if SRC_DIR not in sys.path:
 from sys_settings import llm_settings  # noqa: E402
 from sys_settings.llm_settings import (  # noqa: E402
     LLM_RUNTIME_CONFIG_PATH, ClaudeBudget, ClaudeSettings, LLMRuntimeConfig, is_claude_model, load_llm_runtime_config,
+    model_key,
 )
 from utils import hot_files  # noqa: E402
 
@@ -77,6 +80,20 @@ class RuntimeConfigLoaderTests(unittest.TestCase):
 
 
 PRICE = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4.0}
+
+
+class ModelKeyTests(unittest.TestCase):
+    def test_prefix_and_spaces_do_not_make_two_names_different(self):
+        self.assertEqual(model_key(" user.Small-7B "), "Small-7B")
+        self.assertEqual(model_key("Small-7B"), model_key("user.Small-7B"))
+        self.assertEqual(model_key(None), "")
+        self.assertNotEqual(model_key("Small-7B"), model_key("small-7b"), "大小寫不同就是不同的模型")
+
+    def test_backend_lookups_match_through_it(self):
+        from services.llm_service import find_loaded
+        snapshot = {"Small-7B": {"pid": 1}}
+        self.assertEqual(find_loaded(snapshot, " user.Small-7B")["pid"], 1)
+        self.assertIsNone(find_loaded(snapshot, "Other"))
 
 
 class ClaudeListTests(unittest.TestCase):

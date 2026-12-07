@@ -43,6 +43,12 @@ def fit_reasoning_effort(wanted: str | None, accepted: Sequence[str] | None) -> 
 LLM_RUNTIME_CONFIG_PATH = str(SYS_SETTINGS_DIR / "llm_runtime_config.json")
 
 
+def model_key(name: str | None) -> str:
+    """比對本地模型名稱用的鍵：去掉前後空白與自己登記的模型前面的 `user.`。設定檔裡審核模型、換入清單寫的是帶 `user.` 的
+    名稱，後端的 health 與模型清單回的不帶，不經這裡就比不到；設定檔的驗證、後端的狀態、主控台比名稱都用這一份。"""
+    return (name or "").strip().removeprefix("user.").strip()
+
+
 class LLMServiceSettings(BaseSettings):
     """LLM 服務層設定（可由 env/dotenv 覆寫；後端不限）。"""
 
