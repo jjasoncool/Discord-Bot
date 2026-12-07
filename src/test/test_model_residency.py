@@ -816,6 +816,17 @@ class ConsolePageAndLockTests(ResidencyTestBase):
         self.assertIsNone(self.residency.busy_with)
 
 
+class HasThinkingTests(unittest.TestCase):
+    """`llm.prompt.answer_line.has_thinking`：換主模型驗「關著思考、回答裡卻有思考標記」用。"""
+
+    def test_a_think_block_open_or_closing_tag_counts(self):
+        from llm.prompt.answer_line import has_thinking
+        for text in ("<think>想</think>答", "<think>還在想", "想完了</think>答案"):
+            self.assertTrue(has_thinking(text), text)
+        for text in ("答案是 2", "", None):
+            self.assertFalse(has_thinking(text), text)
+
+
 class InGateTests(ResidencyTestBase):
     async def test_the_gate_reached_after_four_does_not_load(self):
         """03:59:50 守門都過、等閘門等到 04:00 之後：閘門裡再看一次，不載（人格萃取已經開始用主模型）。"""
