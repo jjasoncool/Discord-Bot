@@ -23,6 +23,14 @@
   做完之後下一輪不拿操作前的現況比（一次取消兩顆不算外面清空）
 - 主控台取消＝先寫設定檔再解釘、卸載；寫不成什麼都沒卸；角色模型擋下、講角色；讀字模型＝清空 ocr_model 與拿掉清單同一次寫入，
   之後再勾它照樣讀小白圖確認
+- 換主模型：三個欄位（等於舊的才改，插話空著不被打開）＋常駐換名寫進設定檔、新的釘選、舊的卸掉；舊的先量速度；
+  按之前主模型變了什麼都不動；驗證任一題不過（短題空、思考漏出、強度回錯、工具漏成文字、看圖失敗、速度兩次都不到一半）都退回：
+  卸新的、載回舊的、設定檔一字不動、後面的題不送；速度第一次不到第二次到算過；載入回成功但別顆不見＝退回並載回；
+  設定檔寫不成＝退回；寫完才出錯＝不退回、照新的釘；寫到一半被取消＝不再動後端、attempt 留著、新的沒釘，重建後停用；
+  設定檔變成第三個值＝不釘、停用；03:50 按擋下、閘門裡到了 04:00＝退回；讀字換新的照它的載入參數、用小白圖驗
+  （設定檔還沒寫、`ocr_model` 還是舊的也一樣），沒參數或沒標看圖擋下；重排用最小請求驗，換失敗退回時舊的重排也照類型驗
+  （收不到對話請求）；確認畫面把舊的那顆佔的算回來（沒量過照檔案大小），第二張卡快滿不擋只用第一張的重排；
+  新的那顆載著、參數不同先講；審核只改設定檔、換入清單換名、新的在載就卸
 - 維護時段勾擋下、取消照做；選單送出只動選單上那幾顆；停用中照做、成功也不解除停用；操作中每分鐘的檢查略過；
   程式錯誤停用、發警報、例外照樣往外
 
@@ -91,7 +99,11 @@ CATALOG = {
     "Tiny": ("llm", 1.0, (0.6, 0.6)),
     "RRsmall": ("reranking", 0.3, (0.2, 0.2)),
     "RRother": ("reranking", 0.3, (0.2, 0.2)),
+    "OCR2": ("llm", 1.5, (0.0, 1.8)),
+    "Small2": ("llm", 4.0, (2.0, 2.0)),
 }
+#: 標了看圖的
+VISION = {"Gemma", "OCR", "OCR2", "Main"}
 
 
 class FakeLemonade:
@@ -114,6 +126,7 @@ class FakeLemonade:
         self.version = "2026.50.7"
         self.on_load = None
         self.on_busy = None
+        self.fail_verify: set[str] = set()
 
     def add(self, name, *, pinned=False):
         self.pid += 1
@@ -131,8 +144,8 @@ class FakeLemonade:
                                  {"model_name": n, "pid": e["pid"], "pinned": e["pinned"], "type": CATALOG[n][0]})
                   for n, e in self.loaded.items()}
         gpus = tuple(GpuMemory(card, "card", used, self.total) for card, used in zip(self.cards, self.used()))
-        listed = {n: AvailableModel(n, t, ("chat",) if t == "llm" else (t,), size, {}) for n, (t, size, _) in CATALOG.items()} \
-            if available else None
+        listed = {n: AvailableModel(n, t, (("chat", "vision") if n in VISION else ("chat",)) if t == "llm" else (t,), size, {})
+                  for n, (t, size, _) in CATALOG.items()} if available else None
         return BackendInventory(loaded=loaded, max_models={"llm": 2, "embedding": 2, "reranking": 2}, gpus=gpus,
                                 available=listed, version=self.version)
 
@@ -169,6 +182,8 @@ class FakeLemonade:
 
     def verify(self, *, model, kind):
         self.events.append(("verify", model, kind))
+        if model in self.fail_verify:
+            raise LlmAPIError("HTTP 500", status=500)
 
     def busy(self):
         if self.on_busy:         # 拿到閘門那一刻（held_backend 進門時先問後端忙不忙）
@@ -205,6 +220,7 @@ class ResidencyTestBase(unittest.IsolatedAsyncioTestCase):
         self.write_config(BASE_CONFIG)
         self.backend = FakeLemonade(self)
         self.replies: list[tuple] = []
+        self.reply_hook = None
         self.svc = self.service()
         self.t = 1000.0
         self.now = NOON
@@ -225,6 +241,8 @@ class ResidencyTestBase(unittest.IsolatedAsyncioTestCase):
         async def probe_chat(target, **kwargs):
             self.replies.append((target, kwargs))
             self.backend.events.append(("reply", target))
+            if self.reply_hook is not None:
+                return self.reply_hook(target, kwargs)
             return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_per_second": 40.0}}
         svc._probe_chat = probe_chat  # type: ignore[method-assign]
         return svc
@@ -816,6 +834,209 @@ class ConsolePageAndLockTests(ResidencyTestBase):
         self.assertIsNone(self.residency.busy_with)
 
 
+def reply(content="ok", *, speed=40.0, think_leak=False, tool_text=False, tool_calls=None):
+    text = ("<think>嗯</think>" if think_leak else "") + content + ("<tool_call>{}</tool_call>" if tool_text else "")
+    message = {"content": text}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return {"choices": [{"message": message, "finish_reason": "stop"}], "timings": {"predicted_per_second": speed}}
+
+
+class SwitchMainTests(ResidencyTestBase):
+    def setUp(self):
+        super().setUp()
+        self.resident("Main")
+        self.backend.add("Main", pinned=True)
+        self.backend.add("Emb")
+        runtime_file.save(self.state_path, {"pinned_by_bot": ["Main"]})
+        self.residency = self.make()
+        self.backend.base = 0.0
+
+    def cfg(self):
+        return load_llm_runtime_config(self.config_path)
+
+    async def switch(self, new="Gemma", old="Main"):
+        return await self.residency.switch_role("main", new, expect_old=old)
+
+    async def test_a_switch_writes_the_three_fields_and_carries_residency_then_pins(self):
+        line = await self.switch()
+        self.assertTrue(line.startswith("✅ 主模型換成 Gemma"), line)
+        cfg = self.cfg()
+        self.assertEqual(("Gemma", "Gemma", "Gemma"), (cfg.model, cfg.ambient_model, cfg.personality_model))
+        self.assertEqual(["Gemma"], cfg.resident_models())
+        self.assertNotIn("Main", self.backend.loaded)
+        self.assertTrue(self.backend.loaded["Gemma"]["pinned"])
+        self.assertEqual(["Gemma"], self.state()["pinned_by_bot"])
+        self.assertEqual("Main", self.replies[0][0], "卸舊之前先量舊的速度")
+        self.assertIsNone(self.state().get("attempt"))
+        pinned = {n for n, e in self.backend.loaded.items() if e["pinned"]}
+        self.assertLessEqual(pinned, {n for n in cfg.resident_models()}, "沒有釘著卻不在常駐清單上的")
+
+    async def test_an_empty_chime_in_stays_off(self):
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["ambient_model"] = None
+        self.write_config(data)
+        await self.switch()
+        self.assertIsNone(self.cfg().ambient_model, "插話關著不能被換主模型打開")
+
+    async def test_a_main_model_that_changed_before_the_press_moves_nothing(self):
+        line = await self.switch(old="Tiny")
+        self.assertIn("變了", line)
+        self.assertEqual([], self.backend.of("load"))
+        self.assertEqual("Main", self.cfg().model)
+
+    async def check_rolled_back(self, before_text):
+        self.assertEqual(before_text, self.config_path.read_text(encoding="utf-8"), "設定檔一字不動")
+        self.assertIn("Main", self.backend.loaded)
+        self.assertNotIn("Gemma", self.backend.loaded)
+        self.assertTrue(self.backend.loaded["Main"]["pinned"], "照設定檔釘回")
+
+    async def test_each_failed_check_rolls_back_and_stops_asking(self):
+        cases = {
+            "短題空的": lambda n, k, i: reply("") if n == "Gemma" else reply(),
+            "思考漏出": lambda n, k, i: reply(think_leak=True) if n == "Gemma" and k.get("think") is None else reply(),
+            "強度回錯": lambda n, k, i: (_raise(LlmAPIError("HTTP 500", status=500)) if n == "Gemma" and k.get("think") is None
+                                      else reply()),
+            "工具漏成文字": lambda n, k, i: reply(tool_text=True) if n == "Gemma" and k.get("tools") else reply(),
+            "看圖失敗": lambda n, k, i: reply("") if n == "Gemma" and isinstance(k["messages"][0]["content"], list) else reply(),
+            "速度兩次都不到一半": lambda n, k, i: reply(speed=10.0) if n == "Gemma" and k.get("max_tokens") == 128 else reply(),
+        }
+        for label, hook in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                before = self.config_path.read_text(encoding="utf-8")
+                counter = {"n": 0}
+
+                def run(target, kwargs, hook=hook):
+                    counter["n"] += 1
+                    return hook(target, kwargs, counter["n"])
+                self.reply_hook = run
+                line = await self.switch()
+                self.assertTrue(line.startswith("❌ 沒換"), (label, line))
+                self.assertIn("已載回 Main", line)
+                await self.check_rolled_back(before)
+
+    async def test_a_failed_short_question_sends_nothing_after_it(self):
+        self.reply_hook = lambda n, k: reply("") if n == "Gemma" else reply()
+        await self.switch()
+        self.assertEqual(1, len([t for t, _ in self.replies if t == "Gemma"]), "一題不過就停")
+
+    async def test_speed_slow_once_then_fine_passes(self):
+        calls = {"n": 0}
+
+        def hook(n, k):
+            if n == "Gemma" and k.get("max_tokens") == 128:
+                calls["n"] += 1
+                return reply(speed=10.0 if calls["n"] == 1 else 38.0)
+            return reply()
+        self.reply_hook = hook
+        line = await self.switch()
+        self.assertIn("✅", line)
+        self.assertIn("產生 38 tok/s，原本 40", line)
+
+    async def test_without_the_old_model_loaded_speed_is_not_compared(self):
+        del self.backend.loaded["Main"]
+        self.reply_hook = lambda n, k: reply(speed=5.0)
+        line = await self.switch()
+        self.assertIn("✅", line)
+        self.assertNotIn("原本", line)
+
+    async def test_a_load_that_wipes_others_rolls_back_and_reloads_them(self):
+        before = self.config_path.read_text(encoding="utf-8")
+        self.backend.wipe_on.add("Gemma")
+        line = await self.switch()
+        self.assertIn("跟著不見", line)
+        await self.check_rolled_back(before)
+        self.assertIn("Emb", self.backend.loaded)
+
+    async def test_an_already_loaded_new_model_is_verified_before_the_old_one_is_unloaded(self):
+        self.backend.add("Gemma")
+        await self.switch()
+        order = [(e[0], e[1]) for e in self.backend.events if e[0] in ("load", "unload", "reply")]
+        self.assertNotIn(("load", "Gemma"), order, "選項一樣：不重載")
+        self.assertLess(max(i for i, e in enumerate(order) if e == ("reply", "Gemma")), order.index(("unload", "Main")))
+
+    async def test_a_config_write_that_fails_rolls_the_models_back(self):
+        before = self.config_path.read_text(encoding="utf-8")
+
+        def refuse(**kwargs):
+            raise llm_settings.RuntimeConfigInvalid("驗證不過")
+        with mock.patch.object(llm_service, "update_llm_runtime_config", refuse):
+            line = await self.switch()
+        self.assertIn("設定檔沒寫成", line)
+        await self.check_rolled_back(before)
+
+    async def test_an_error_after_the_rename_keeps_the_new_model(self):
+        real = llm_settings.update_llm_runtime_config
+
+        def write_then_fail(**kwargs):
+            real(**kwargs)
+            raise RuntimeError("寫完才出事")
+        self.assertTrue(self.residency.try_start("換主模型"))
+        with mock.patch.object(llm_service, "update_llm_runtime_config", write_then_fail):
+            with self.assertRaises(RuntimeError):
+                await self.residency.run_op("換主模型", lambda: self.switch())
+        self.assertEqual("Gemma", self.cfg().model)
+        self.assertIn("Gemma", self.backend.loaded, "設定檔是新的：不退回")
+        self.assertTrue(self.backend.loaded["Gemma"]["pinned"])
+        self.assertEqual("error", self.state()["stopped"]["kind"])
+
+    async def test_a_cancel_while_writing_finishes_the_write_and_leaves_the_attempt(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+        real = llm_settings.update_llm_runtime_config
+
+        def slow(**kwargs):
+            started.set()
+            release.wait(5)
+            return real(**kwargs)
+        with mock.patch.object(llm_service, "update_llm_runtime_config", slow):
+            task = asyncio.create_task(self.switch())
+            await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=10)
+            self.assertTrue(started.is_set(), "寫入的執行緒沒有開始")
+            task.cancel()
+            await asyncio.sleep(0.05)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual("Gemma", self.cfg().model, "等它寫完")
+        self.assertFalse(self.backend.loaded["Gemma"]["pinned"], "停機時不再動後端：新的還沒釘")
+        self.assertEqual("write", self.state()["attempt"]["phase"])
+        await self.make().tick()
+        self.assertEqual("interrupted", self.state()["stopped"]["kind"])
+
+    async def test_a_third_value_pins_nothing_and_stops(self):
+        def move_main(name):
+            if name == "Gemma":
+                data = json.loads(self.config_path.read_text(encoding="utf-8"))
+                data["model"] = data["ambient_model"] = data["personality_model"] = "Small2"
+                self.write_config(data)
+        self.backend.on_load = move_main
+        line = await self.switch()
+        self.assertIn("bot 不動模型", line)
+        self.assertEqual("conflict", self.state()["stopped"]["kind"])
+        self.assertFalse(self.backend.loaded.get("Gemma", {}).get("pinned"))
+
+    async def test_the_maintenance_window_and_the_minutes_before_it(self):
+        self.now = datetime(2026, 12, 7, 3, 50, tzinfo=APP_TZ)
+        line = await self.switch()
+        self.assertIn("維護時段", line)
+        self.assertEqual([], self.backend.of("load"))
+        self.now = datetime(2026, 12, 7, 3, 40, tzinfo=APP_TZ)
+        before = self.config_path.read_text(encoding="utf-8")
+
+        def into_maintenance(name):
+            self.now = datetime(2026, 12, 7, 4, 0, tzinfo=APP_TZ)
+        self.backend.on_load = into_maintenance
+        line = await self.switch()
+        self.assertIn("維護時段", line)
+        await self.check_rolled_back(before)
+
+
+def _raise(exc):
+    raise exc
+
+
 class HasThinkingTests(unittest.TestCase):
     """`llm.prompt.answer_line.has_thinking`：換主模型驗「關著思考、回答裡卻有思考標記」用。"""
 
@@ -825,6 +1046,102 @@ class HasThinkingTests(unittest.TestCase):
             self.assertTrue(has_thinking(text), text)
         for text in ("答案是 2", "", None):
             self.assertFalse(has_thinking(text), text)
+
+
+class SwitchOtherRolesTests(ResidencyTestBase):
+    async def test_ocr_switch_uses_its_own_load_options_and_the_picture_check(self):
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["backends"]["lemonade"]["ocr_load_options"]["OCR2"] = {"ctx_size": 4096, "llamacpp_device": "vulkan0",
+                                                                    "merge_args": False}
+        self.write_config(data)
+        self.backend.add("Main")
+        self.backend.add("OCR")
+        picture = [{"role": "user", "content": [{"type": "text", "text": "小白圖"}]}]
+
+        async def ocr_probe():
+            return picture
+        residency = self.make(ocr_probe=ocr_probe)
+        line = await residency.switch_role("ocr", "OCR2", expect_old="OCR")
+        self.assertIn("✅ 讀字模型換成 OCR2", line)
+        load = [e for e in self.backend.of("load") if e[1] == "OCR2"][0]
+        self.assertEqual("vulkan0", load[2]["llamacpp_device"])
+        self.assertEqual([picture], [kwargs["messages"] for target, kwargs in self.replies if target == "OCR2"],
+                         "驗的時候設定檔的 ocr_model 還是 OCR：照 ocr_load_options 認得 OCR2 是讀字模型")
+        self.assertEqual("OCR2", load_llm_runtime_config(self.config_path).ocr_model)
+
+    async def test_the_plan_counts_the_unmeasured_old_model_as_freed(self):
+        """舊的讀字模型群主自己載的、bot 沒量過：確認畫面照它的檔案大小把空間算回來，第二張卡剩不多也不擋。"""
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["backends"]["lemonade"]["ocr_load_options"]["OCR2"] = {"ctx_size": 4096, "llamacpp_device": "vulkan1",
+                                                                    "merge_args": False}
+        self.write_config(data)
+        self.backend.add("Main")
+        self.backend.add("OCR")
+        self.backend.base = 7.5           # 兩張卡都放不下新的，要把舊的那顆算回來
+        plan = await self.residency.role_plan("ocr", "OCR2")
+        self.assertEqual([], plan.blocks)
+
+    async def test_a_full_second_card_does_not_block_a_rerank_switch(self):
+        for name in ("Main", "Emb", "OCR", "RR"):
+            self.backend.add(name)
+        self.backend.base = 6.0
+        plan = await self.residency.role_plan("rerank", "RRsmall")
+        self.assertEqual([], plan.blocks)
+
+    async def test_the_plan_says_a_loaded_new_model_with_other_options_is_reloaded(self):
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["backends"]["lemonade"]["model_load_options"]["RRsmall"] = {"ctx_size": 512}
+        self.write_config(data)
+        self.backend.add("RR")
+        self.backend.add("RRsmall")
+        plan = await self.residency.role_plan("rerank", "RRsmall")
+        self.assertTrue(any("載著的參數跟設定檔不同" in w for w in plan.warns), plan.warns)
+
+    async def test_a_failed_rerank_switch_checks_the_old_one_as_a_reranker(self):
+        """換重排失敗退回：舊的重排照類型驗（重排收不到對話請求），驗得過就是載回了、不停用。"""
+        self.backend.add("RR")
+        self.backend.fail_verify.add("RRsmall")
+        self.reply_hook = lambda target, kwargs: _raise(LlmAPIError("HTTP 501", status=501))
+        line = await self.residency.switch_role("rerank", "RRsmall", expect_old="RR")
+        self.assertTrue(line.startswith("❌ 沒換"), line)
+        self.assertIn("已載回 RR", line)
+        self.assertIn(("verify", "RR", "reranking"), self.backend.events)
+        self.assertIsNone(self.state().get("stopped"))
+        self.assertEqual([], self.replies, "沒有對重排送對話請求")
+
+    async def test_ocr_candidates_without_load_options_or_vision_are_blocked(self):
+        self.backend.add("Main")
+        plan = await self.residency.role_plan("ocr", "OCR2")
+        self.assertTrue(any("ocr_load_options 補" in b for b in plan.blocks))
+        plan = await self.residency.role_plan("ocr", "Tiny")
+        self.assertTrue(any("沒標看圖" in b for b in plan.blocks))
+
+    async def test_rerank_switch_checks_with_the_smallest_request(self):
+        self.backend.add("RR")
+        line = await self.residency.switch_role("rerank", "RRsmall", expect_old="RR")
+        self.assertIn("✅", line)
+        self.assertIn(("verify", "RRsmall", "reranking"), self.backend.events)
+        self.assertNotIn("RR", self.backend.loaded)
+
+    async def test_moderation_only_changes_the_config_and_swap_list(self):
+        self.backend.add("Small2")
+        line = await self.residency.switch_role("moderation", "Small2", expect_old="user.Small")
+        self.assertIn("✅ 審核模型換成 Small2", line)
+        cfg = load_llm_runtime_config(self.config_path)
+        self.assertEqual("Small2", cfg.moderation_model)
+        self.assertEqual(["Small2"], cfg.backends["lemonade"].swap_in_models)
+        self.assertNotIn("Small2", self.backend.loaded, "它從現在起是換入用的：在載就卸")
+        self.assertEqual([], self.backend.of("load"))
+
+    def test_config_changes_for_main_carry_residency_without_duplicates(self):
+        data = dict(BASE_CONFIG, backends={"lemonade": dict(BASE_CONFIG["backends"]["lemonade"],
+                                                            resident_models=["OCR", "Main", "Gemma"])})
+        cfg = llm_settings.LLMRuntimeConfig.model_validate(data)
+        changes = model_residency.config_changes_for("main", "Gemma", cfg)
+        resident = [c for c in changes if c.path[-1] == "resident_models"][0]
+        self.assertEqual(["OCR", "Gemma"], resident.value, "新的已在清單上：只拿掉舊的")
+        self.assertEqual({("model",), ("ambient_model",), ("personality_model",)},
+                         {c.path for c in changes if c.path[-1] != "resident_models"})
 
 
 class InGateTests(ResidencyTestBase):

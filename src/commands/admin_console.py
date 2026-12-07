@@ -21,9 +21,12 @@
   各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
   「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）；
   `render_guilds(entries, notice=, page=, busy=)`：別人的伺服器（名稱、擁有者、人數、處置，每個一排「留著」「退出」）；
-  `render_models(data, notice=, busy=, page=)`／`model_rows(data)`：模型（角色、格子、顯示卡、每顆一行、多選選單 `ResidencySelect`）。
+  `render_models(data, notice=, busy=, page=)`／`model_rows(data)`：模型（角色、格子、顯示卡、每顆一行、多選選單 `ResidencySelect`）；
+  `render_roles(data)`／`role_candidates(data, role)`：換角色（四個單選選單 `ModelRoleSelect`，向量只顯示）；
+  `render_role_plan(plan)`：確認畫面（`ModelOpButton`「確定換」，有 ⛔ 不放）。
 - `dispatch(interaction, screen, action=, page=)`：按鈕按下去的入口（檢查群主、找伺服器、換畫面、錯誤邊界）。
-- `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`ResidencySelect`：`models:pick:<頁>`；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
+- `ConsoleButton`：DynamicItem，custom_id `console:<screen>[:<action>[:<page>]]`；`ResidencySelect`：`models:pick:<頁>`；`ModelRoleSelect`：`models:role:<角色>`；
+  `ModelOpButton`：`models:do:<角色>:<新>:<舊>`（模型名稱的短碼，按下時照現況解回、對不到＝畫面過期）；`LegacyMenuButton`：舊版選單（伺服器管理三顆、
   伺服器資訊兩顆、角色管理三顆）的 custom_id，按了把那則訊息換成主控台；`DYNAMIC_ITEMS` 給 cog_load 登記。
 
 規則：
@@ -868,20 +871,233 @@ def render_models(data, *, notice: Optional[str] = None, busy: bool = False, pag
     action_rows: list[list[discord.ui.Item]] = []
     if option_rows:
         action_rows.append([ResidencySelect(page, options=option_rows, disabled=locked)])
-    buttons: list[discord.ui.Item] = [ConsoleButton("models", label="🔁 重新整理")]
+    buttons: list[discord.ui.Item] = [ConsoleButton("models", label="🔁 重新整理"),
+                                      ConsoleButton("models", "roles", label="🧩 換角色", disabled=locked)]
     if data.stopped:
         buttons.append(ConsoleButton("models", "resume", label="🔓 解除停用", disabled=locked))
-    if pages > 1:
-        buttons.append(ConsoleButton("models", "list", max(page - 1, 0), label="◀ 上一頁", disabled=page <= 0))
-        buttons.append(ConsoleButton("models", "list", min(page + 1, pages - 1), label="下一頁 ▶", disabled=page >= pages - 1))
     buttons.append(back_button())
     action_rows.append(buttons)
+    if pages > 1:
+        action_rows.append([
+            ConsoleButton("models", "list", max(page - 1, 0), label="◀ 上一頁", disabled=page <= 0),
+            ConsoleButton("models", "list", min(page + 1, pages - 1), label="下一頁 ▶", disabled=page >= pages - 1)])
     return screen_view(box, *action_rows)
 
 
 def render_models_loading(*, notice: Optional[str] = None) -> discord.ui.LayoutView:
     box = screen_box("## 模型\n-# ⏳ 讀取 Lemonade…", notice=notice, colour=discord.Color.teal())
     return screen_view(box, [ConsoleButton("models", label="🔁 重新整理", disabled=True), back_button(disabled=True)])
+
+
+MODEL_ROLE_TEMPLATE = r"models:role:(?P<role>main|ocr|rerank|moderation)"
+MODEL_OP_TEMPLATE = r"models:do:(?P<role>main|ocr|rerank|moderation):(?P<new>[0-9a-f]{10}|-):(?P<old>[0-9a-f]{10}|-)"
+#: 換角色畫面四個選單：角色代號、標題、設定檔欄位、可以選「不用」的那句
+_ROLE_MENUS = (("main", "主模型（插話、人格跟著換）", "model", None),
+               ("ocr", "讀字模型", "ocr_model", "（不用讀字模型：讀圖由主模型代讀）"),
+               ("rerank", "重排模型", "rerank_model", None),
+               ("moderation", "審核模型", "moderation_model", "（不用：審核用主模型）"))
+
+
+def role_candidates(data, role: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """換角色選單上能選的（名稱, 說明）與不能選的原因（每顆一句）。只列合格的：選了也會被擋的不列，原因寫在畫面上。"""
+    from sys_settings.llm_settings import model_key
+    cfg, inventory = data.config, data.inventory
+    if cfg is None or inventory is None:
+        return [], []
+    roles = cfg.model_roles()
+    profile = cfg.backends.get(cfg.backend)
+    swap = {model_key(n) for n in profile.swap_in_models} if profile is not None else set()
+    normal_opts = {model_key(n) for n in profile.model_load_options} if profile is not None else set()
+    resident = {model_key(n) for n in data.resident}
+    field = dict((r, f) for r, _, f, _ in _ROLE_MENUS)[role]
+    ok, refused = [], []
+    for name, item in sorted((inventory.available or {}).items()):
+        mine = [f for f in roles.get(name, ()) if f != field and not (role == "main" and f in ("ambient_model", "personality_model"))]
+        why = None
+        if role == "main":
+            if item.type != "llm":
+                continue
+            if name in swap:
+                why = "換入用"
+            elif name == model_key(cfg.ocr_model) or cfg.loads_as_ocr(name):
+                why = "讀字模型的載法"
+        elif role == "ocr":
+            if item.type != "llm":
+                continue
+            if "vision" not in item.labels:
+                why = "Lemonade 沒標看圖"
+            elif name in swap:
+                why = "換入用"
+            elif mine:
+                why = "已經是別的角色"
+            elif name in normal_opts:
+                why = "在 model_load_options 有參數"
+        elif role == "rerank":
+            if item.type != "reranking":
+                continue
+        else:
+            if item.type != "llm":
+                continue
+            if mine:
+                why = "已經是別的角色"
+            elif name in resident:
+                why = "勾了常駐"
+        if why:
+            refused.append(f"{name}（{why}）")
+            continue
+        footprint = data.footprints.get(name)
+        measured = f"・量過 {sum(footprint['gpus'].values()):.1f} GiB" if isinstance(footprint, dict) and \
+            isinstance(footprint.get("gpus"), dict) else ""
+        size = f"檔案 {item.size_gb:.1f} GB" if item.size_gb is not None else "大小不知道"
+        ok.append((name, f"{size}{measured}"))
+    return ok, refused
+
+
+def render_roles(data, *, notice: Optional[str] = None) -> discord.ui.LayoutView:
+    """換角色：每個角色一行現況、四個單選選單（現在的那顆預設選起）；向量只顯示、不給選單。"""
+    cfg = data.config
+    box = screen_box("## 換角色\n-# 設定檔裡每件工作用哪顆模型；選了先給你看會改什麼，按「確定」才換；換的時候拿著顯示卡"
+                     "（通常 1～3 分鐘、最長 10 分鐘），AI 的請求排隊", notice=notice, colour=discord.Color.teal())
+    lines = [_role_line(cfg)]
+    if cfg is not None:
+        lines.append(f"向量：{cfg.embed_model}（這裡不換：換了聊天、人物、情報搜尋的向量全部要重算）")
+    rows: list[list[discord.ui.Item]] = []
+    locked = data.busy is not None
+    if data.busy:
+        lines.insert(0, f"⏳ {data.busy}")
+    for role, title, field, none_label in _ROLE_MENUS:
+        ok, refused = role_candidates(data, role)
+        current = getattr(cfg, field) if cfg is not None else None
+        options = []
+        if none_label:
+            options.append(discord.SelectOption(label=none_label[:100], value="-", default=not current))
+        from sys_settings.llm_settings import model_key
+        for name, desc in ok[:25 - len(options)]:
+            options.append(discord.SelectOption(label=name[:100], value=name[:100], description=desc[:100],
+                                                default=model_key(current) == name))
+        hidden = len(ok) - (len(options) - (1 if none_label else 0))
+        if refused:
+            lines.append(f"不能當{title.split('（')[0]}的：{'、'.join(refused)}")
+        if hidden > 0:
+            lines.append(f"{title.split('（')[0]}：還有 {hidden} 顆沒列")
+        if options:
+            rows.append([ModelRoleSelect(role, title=title, options=options, disabled=locked)])
+    box.add_item(discord.ui.TextDisplay(_clip("\n".join(lines))))
+    rows.append([ConsoleButton("models", label="↩️ 回模型"), back_button()])
+    return screen_view(box, *rows)
+
+
+def render_role_plan(plan, *, notice: Optional[str] = None) -> discord.ui.LayoutView:
+    """確認畫面：現在 → 換成、會改設定檔的哪幾行、⚠️ 提醒、⛔ 擋下（有 ⛔ 不放「確定」）、怎麼換。"""
+    from services.model_residency import ROLE_WORDS, digest
+    word = ROLE_WORDS[plan.role]
+    box = screen_box(f"## 換{word}\n-# 現在：{plan.old or '（空）'} → 換成：{plan.new or '（不用）'}", notice=notice,
+                     colour=discord.Color.red() if plan.blocks else discord.Color.teal())
+    lines = []
+    if plan.lines:
+        lines.append("**會改設定檔**\n" + "\n".join(f"- {line}" for line in plan.lines))
+    lines += [f"⛔ {b}" for b in plan.blocks]
+    lines += [w if w.startswith("⚠️") else f"⚠️ {w}" for w in plan.warns]
+    if plan.steps:
+        lines.append(f"**怎麼換**：{plan.steps}")
+    box.add_item(discord.ui.TextDisplay(_clip("\n".join(lines))))
+    buttons: list[discord.ui.Item] = []
+    if not plan.blocks:
+        buttons.append(ModelOpButton(plan.role, digest(plan.new), digest(plan.old)))
+    buttons.append(ConsoleButton("models", "roles", label="取消"))
+    return screen_view(box, buttons)
+
+
+async def _models_cog(interaction):
+    cog = _cog(interaction, _MODELS_COG)
+    if cog is None or getattr(cog, "residency", None) is None:
+        await _no_cog(interaction)
+        return None
+    return cog
+
+
+async def models_role_picked(interaction: discord.Interaction, role: str, value: str) -> None:
+    """換角色的選單選了一顆：跟現在一樣回「沒有變」，不一樣換成確認畫面。"""
+    guild = await _ready(interaction)
+    if guild is None:
+        return
+
+    async def run() -> None:
+        cog = await _models_cog(interaction)
+        if cog is None:
+            return
+        await edit_screen(interaction, view=render_models_loading())     # 先回應（三秒內），再讀 Lemonade
+        data = await cog.residency_screen()
+        field = dict((r, f) for r, _, f, _ in _ROLE_MENUS)[role]
+        from sys_settings.llm_settings import model_key
+        new = None if value == "-" else value
+        if data.config is None or model_key(getattr(data.config, field)) == model_key(new):
+            await edit_screen(interaction, view=render_roles(data, notice="沒有變"))
+            return
+        await edit_screen(interaction, view=render_role_plan(await cog.role_plan(role, new)))
+
+    await guarded_screen(interaction, f"主控台：models:role:{role}", run, log=logger,
+                         rescue=lambda notice: edit_screen(interaction, view=render_console(notice=notice)))
+
+
+async def models_op(interaction: discord.Interaction, role: str, new_digest: str, old_digest: str) -> None:
+    """確認畫面的「確定換」：照現在的清單與設定檔把短碼解回名稱（對不到＝畫面過期），開始背景換、畫面回「開始了」。"""
+    guild = await _ready(interaction)
+    if guild is None:
+        return
+
+    async def run() -> None:
+        cog = await _models_cog(interaction)
+        if cog is None:
+            return
+        from services.model_residency import digest
+        await edit_screen(interaction, view=render_models_loading())     # 先回應（三秒內），再讀 Lemonade
+        data = await cog.residency_screen()
+        field = dict((r, f) for r, _, f, _ in _ROLE_MENUS)[role]
+        old = getattr(data.config, field) if data.config is not None else None
+        names = list((data.inventory.available or {}) if data.inventory is not None else {})
+        new = None if new_digest == "-" else next((n for n in names if digest(n) == new_digest), None)
+        if digest(old) != old_digest or (new_digest != "-" and new is None):
+            await edit_screen(interaction, view=render_roles(data, notice="⚠️ 畫面過期，請重新整理"))
+            return
+        _, line = cog.start_residency_op("switch", role=role, new=new, expect_old=old)
+        await edit_screen(interaction, view=render_models(await cog.residency_screen(), notice=line))
+
+    await guarded_screen(interaction, f"主控台：models:do:{role}", run, log=logger,
+                         rescue=lambda notice: edit_screen(interaction, view=render_console(notice=notice)))
+
+
+class ModelRoleSelect(discord.ui.DynamicItem[discord.ui.Select], template=MODEL_ROLE_TEMPLATE):
+    """換角色畫面的單選選單（一個角色一個）：選了換成確認畫面。"""
+
+    def __init__(self, role: str, *, title: str = "", options=(), disabled: bool = False):
+        opts = list(options) or [discord.SelectOption(label="-", value="-")]
+        super().__init__(discord.ui.Select(custom_id=f"models:role:{role}", placeholder=f"{title}…"[:150],
+                                           min_values=1, max_values=1, options=opts, disabled=disabled))
+        self.role = role
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Select, match, /):
+        return cls(match["role"], options=item.options)
+
+    async def callback(self, interaction: discord.Interaction):
+        await models_role_picked(interaction, self.role, self.item.values[0] if self.item.values else "-")
+
+
+class ModelOpButton(discord.ui.DynamicItem[discord.ui.Button], template=MODEL_OP_TEMPLATE):
+    """確認畫面的「確定換」：custom_id 帶角色與新、舊模型的短碼，按下時照現況解回名稱。"""
+
+    def __init__(self, role: str, new_digest: str, old_digest: str, *, disabled: bool = False):
+        super().__init__(discord.ui.Button(label="✅ 確定換", style=discord.ButtonStyle.danger,
+                                           custom_id=f"models:do:{role}:{new_digest}:{old_digest}", disabled=disabled))
+        self.role, self.new_digest, self.old_digest = role, new_digest, old_digest
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /):
+        return cls(match["role"], match["new"], match["old"])
+
+    async def callback(self, interaction: discord.Interaction):
+        await models_op(interaction, self.role, self.new_digest, self.old_digest)
 
 
 async def _open_models(interaction, guild, action, page) -> None:
@@ -891,6 +1107,9 @@ async def _open_models(interaction, guild, action, page) -> None:
         return
     notice = None
     await edit_screen(interaction, view=render_models_loading())
+    if action == "roles":
+        await edit_screen(interaction, view=render_roles(await cog.residency_screen()))
+        return
     if action == "resume":
         notice = await cog.resume_residency()
     elif action != "list":
@@ -1069,4 +1288,4 @@ class LegacyMenuButton(discord.ui.DynamicItem[discord.ui.Button], template=LEGAC
         await dispatch(interaction, "home")
 
 
-DYNAMIC_ITEMS = (ConsoleButton, LegacyMenuButton, ResidencySelect)
+DYNAMIC_ITEMS = (ConsoleButton, LegacyMenuButton, ResidencySelect, ModelRoleSelect, ModelOpButton)

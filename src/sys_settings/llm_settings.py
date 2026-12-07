@@ -1126,6 +1126,11 @@ class ModelResidencySettings(BaseSettings):
     vram_tight_gb: float = 1.0
     #: 量到的佔用要差超過多少（GiB）才改寫
     footprint_min_change_gb: float = 0.1
+    #: 換主模型的驗證每一題最多等多久（秒）；新的產生速度不到舊的這個比例就再量一次，還是不到就退回（多半是溢到共用記憶體）
+    switch_verify_timeout_seconds: float = 60.0
+    switch_speed_ratio: float = 0.5
+    #: 量速度那題產生幾個 token
+    speed_max_tokens: int = 128
 
     model_config = SettingsConfigDict(extra="ignore", frozen=True)
 

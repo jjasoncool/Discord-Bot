@@ -16,6 +16,9 @@
 - 主控台：`screen()` → `ModelsScreen`（畫面資料）；`try_start(label)`／`run_op(label, op)`（操作鎖、背景跑一個操作、程式錯誤停用）；
   `apply_page(page_models, picked)`（選單送出：先取消再勾）、`check(name)`（勾＝閘門裡載入、確認、寫設定檔、重讀後才釘）、
   `uncheck(name)`（取消＝先寫設定檔、再解釘、卸載；角色模型擋下，讀字模型＝同一次清空 `ocr_model`），都回結果一句。
+- 換角色：`role_plan(role, new)` → `RolePlan`（確認畫面：改哪些鍵、提醒、擋下）、`switch_role(role, new, expect_old=)`
+  （閘門裡驗過才寫設定檔、收尾重讀設定檔決定、不行就退回）；純函式 `config_changes_for(role, new, cfg)`、
+  `switch_blocked_by_maintenance(now, settings)`、`digest(name)`（按鈕上的模型短碼）。
 - `is_resident(model)`／`stopped_note(path=)`：讀圖用（現讀設定檔與 runtime 檔）。
 - `ALERT_KIND`、`RESIDENCY_FILE`、`KNOWN_TYPES`；純函式 `slot_block`／`vram_check`／`footprint_valid`／`measure_seen`／`outside_wipe`。
 
@@ -34,7 +37,12 @@
 - 主控台的操作與每分鐘的檢查共用一把操作鎖（不等）：拿不到的那一方這次不做。
 - 主控台的操作失敗自己收拾（卸掉這次載的、載回跟著不見的）；收拾得了不停用（群主在看結果），收拾不了才停用、私訊。
   取消先寫設定檔再卸：寫不成就什麼都沒動；反過來的話寫失敗時已經卸掉、設定檔卻還勾著，兩分鐘後又被載回、釘住。
-- 自動載入停用中不擋主控台的勾選與取消（群主按的、常常正是在修停用的原因），成功也不解除停用。
+- 自動載入停用中不擋主控台的勾選、取消與換角色（群主按的、常常正是在修停用的原因），成功也不解除停用。
+- 換角色：設定檔只在新模型驗過之後寫、釘選只在重讀確認設定檔是新的之後做；寫入結果只看重讀的設定檔（新的＝已提交、舊的＝退回、
+  第三個值＝不動模型、停用）；停機被取消時不退回（停機只給十秒，做不完），留下 attempt 交給重啟後停用並私訊。
+  主模型只換等於舊主模型的插話、人格欄位；換主模型照試（有速度比較兜底：新的不到舊的一半再量一次，還是不到就退回），
+  讀字、重排照放不放得下擋；讀字的新模型在 `ocr_load_options` 沒有參數就擋；向量不在主控台換；審核只改設定檔。
+  維護時段，以及換到一半會撞進 04:00 的那段不換；閘門裡寫設定檔前再看一次。
 - 停用的警報 key 固定 `stopped`、主控台結果的一行 key `console`、每顆模型的「要群主」key 是模型名稱，互相不會順手解除；
   「重新偵測」只有停用那一則（面板那一列沒有警報時也算）解除停用，其他幾則只看現況：那幾則的原因跟停用無關。
 
@@ -54,22 +62,30 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import io
 import logging
+import secrets
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from llm.client import gpu_gate
 from llm.client.gpu_gate import GpuBusy
 from llm.client.http_client import BackendInventory, LlmAPIError, LlmConnectionError, LlmTimeoutError, backend_message
+from llm.client.tool_calls import has_tool_call_text
+from llm.prompt.answer_line import has_thinking
+from llm.prompt.prompt_builder import model_note_files
+from sys_settings import switches
 from sys_settings.llm_settings import (
     MODEL_ROLE_LABELS, LLMServiceSettings, LLMRuntimeConfig, ModelResidencySettings, RuntimeConfigNotWritten,
-    load_llm_runtime_config, model_key,
+    load_llm_runtime_config, model_key, preview_llm_runtime_config,
 )
-from utils.safe_write import JsonSet, NotWrittenError
+from utils.safe_write import JsonChange, JsonSet, NotWrittenError
 from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ, in_maintenance
 from utils import hot_files, owner_alerts, runtime_file
@@ -298,6 +314,78 @@ def _now_text(now: datetime) -> str:
     return now.astimezone(APP_TZ).strftime("%m-%d %H:%M")
 
 
+# ---------- 換角色：改哪些鍵、維護時段 ----------
+
+#: 主控台能換的角色 → 設定檔欄位（向量不換：換了聊天、人物、情報索引的向量全部要重算；插話、人格跟著主模型）
+SWITCH_ROLES = {"main": "model", "ocr": "ocr_model", "rerank": "rerank_model", "moderation": "moderation_model"}
+ROLE_WORDS = {"main": "主模型", "ocr": "讀字模型", "rerank": "重排模型", "moderation": "審核模型"}
+#: 量速度那題：固定一段說明文字（長度寫死，新舊兩顆比的是同一題；開頭放亂數不吃提示詞快取）；不讀任何功能的 prompt 檔，
+#: 被改短或改名時新舊的數字就不能比
+_SPEED_PASSAGE = (
+    "這是一段給模型量產生速度用的說明文字，內容本身不重要，重要的是每次都一樣長。" * 12
+    + "請把上面這段重新整理成條列，每一條都寫完整的句子，盡量寫長一點，不要停下來問問題，也不要只寫一句就結束。"
+)
+#: 驗看圖那題的圖：一張紅色方塊（解碼一次就好）
+_RED_SQUARE: Optional[str] = None
+
+
+def _red_square() -> str:
+    global _RED_SQUARE
+    if _RED_SQUARE is None:
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.new("RGB", (64, 64), (220, 30, 30)).save(buffer, format="JPEG")
+        _RED_SQUARE = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    return _RED_SQUARE
+
+
+def digest(name: Optional[str]) -> str:
+    """模型名稱放進按鈕 custom_id 的短碼（sha256 前 10 碼；沒有就是 -）：按下時照現在的清單與設定檔解回名稱，對不到＝畫面過期。"""
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()[:10] if name else "-"
+
+
+def switch_blocked_by_maintenance(now: datetime, settings: ModelResidencySettings) -> bool:
+    """現在在維護時段，或換到一半會撞進維護時段（等閘門上限＋持閘上限之後碰到 04:00）：人格萃取 04:00 一次解析好模型名稱、
+    整批用到 07:30，換到一半的主模型會讓那一批用到換下來的那顆。"""
+    later = now + timedelta(seconds=settings.gate_seconds + settings.gate_hold_max_seconds)
+    return in_maintenance(now) or in_maintenance(later)
+
+
+def config_changes_for(role: str, new: Optional[str], cfg: LLMRuntimeConfig) -> list[JsonChange]:
+    """換角色要改設定檔的哪些鍵（確認畫面與實際寫入共用）：主模型只改等於舊主模型的插話、人格（空著的不動：插話空著＝關著）；
+    常駐帶過去（舊的在清單上就在同一個位置換成新的，新的已在清單上就只拿掉舊的）；審核換的是換入清單裡的那一顆。"""
+    field_name = SWITCH_ROLES[role]
+    old = getattr(cfg, field_name)
+    changes: list[JsonChange] = [JsonSet((field_name,), new)]
+    if role == "main":
+        for extra in ("ambient_model", "personality_model"):
+            value = getattr(cfg, extra)
+            if value and value.strip() and model_key(value) == model_key(old):
+                changes.append(JsonSet((extra,), new))
+    profile = cfg.backends.get(cfg.backend)
+    if profile is None:
+        return changes
+    if role == "moderation":
+        swap = list(profile.swap_in_models)
+        keys = [model_key(n) for n in swap]
+        if old and model_key(old) in keys:
+            index = keys.index(model_key(old))
+            swap = swap[:index] + ([new] if new and model_key(new) not in keys else []) + swap[index + 1:]
+        elif new and model_key(new) not in keys:
+            swap.append(new)
+        if swap != list(profile.swap_in_models):
+            changes.append(JsonSet(("backends", cfg.backend, "swap_in_models"), swap, after="model_load_options"))
+        return changes
+    resident = list(cfg.resident_models())
+    keys = [model_key(n) for n in resident]
+    if old and model_key(old) in keys:
+        index = keys.index(model_key(old))
+        replacement = [new] if new and model_key(new) not in keys else []
+        changes.append(JsonSet(("backends", cfg.backend, "resident_models"),
+                               resident[:index] + replacement + resident[index + 1:], after="swap_in_models"))
+    return changes
+
+
 # ---------- 讀圖用的查詢（現讀設定檔與 runtime 檔） ----------
 
 def _config_path() -> str:
@@ -336,6 +424,23 @@ class ModelsScreen:
     stopped: Optional[str]
     busy: Optional[str]
     problem: str = ""
+
+
+class _SwitchFailed(Exception):
+    """換角色的某一步沒過（預期內的失敗）：收尾照設定檔退回。"""
+
+
+@dataclass
+class RolePlan:
+    """換角色的確認畫面資料：`changes` 要改的鍵（`lines` 給人看）；`warns` 只提醒；`blocks` 擋下（有就不給確定）；`steps` 怎麼換。"""
+    role: str
+    old: Optional[str]
+    new: Optional[str]
+    changes: list[JsonChange] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+    warns: list[str] = field(default_factory=list)
+    blocks: list[str] = field(default_factory=list)
+    steps: str = ""
 
 
 # ---------- 結果 ----------
@@ -698,14 +803,16 @@ class ModelResidency:
             notes.append(f"⚠️ 顯示卡快滿了（它用的那張卡剩 {left:.1f} GiB），可能溢到共用記憶體、變慢")
         return LoadOutcome(True, after=after, footprint=footprint, seconds=self._clock() - started, notes=notes)
 
-    async def _verify(self, session: "BackendSession", name: str, inventory: BackendInventory) -> None:
+    async def _verify(self, session: "BackendSession", name: str, inventory: BackendInventory, *,
+                      until: Optional[float] = None) -> None:
         """確認能算：照讀字模型載法載的（`ocr_load_options` 有它）讀一張小白圖，其他照類型送最小請求。"""
         cfg = session.config()
         picture = self._ocr_probe is not None and cfg is not None and cfg.loads_as_ocr(name)
         messages = await self._ocr_probe() if picture else None
         kind = (inventory.live(name).type if inventory.live(name) else "") or "llm"
+        limit = session.forward_deadline if until is None else until
         await session.verify(name, kind=kind, messages=messages,
-                             timeout=min(self.settings.verify_timeout_seconds, session.remaining(session.forward_deadline)))
+                             timeout=min(self.settings.verify_timeout_seconds, session.remaining(limit)))
 
     async def _fail(self, session: "BackendSession", before: BackendInventory, name: str, kind: str, detail: str,
                     started: float, *, vanished: tuple[str, ...] = ()) -> LoadOutcome:
@@ -1148,6 +1255,414 @@ class ModelResidency:
         await self._write(pinned_by_bot=pinned, attempt=None)
         await self._record_written()
         return "、".join(parts)
+
+    # ---------- 換角色 ----------
+
+    async def role_plan(self, role: str, new: Optional[str]) -> RolePlan:
+        """確認畫面：會改什麼、要注意什麼、擋在哪（閘門外、唯讀；按「確定」時閘門裡會再查一次）。"""
+        cfg = self._config(fresh=True)
+        inventory = await self._llm.backend_inventory(available=True)
+        return self._plan(role, new, cfg, inventory)
+
+    def _plan(self, role: str, new: Optional[str], cfg: Optional[LLMRuntimeConfig],
+              inventory: Optional[BackendInventory]) -> RolePlan:
+        field_name = SWITCH_ROLES[role]
+        plan = RolePlan(role, getattr(cfg, field_name) if cfg is not None else None, new)
+        if cfg is None:
+            plan.blocks.append("設定檔現在讀不懂或讀不到，先修好再換")
+            return plan
+        if inventory is None:
+            plan.blocks.append("讀不到 Lemonade（health 查不到）")
+            return plan
+        if not inventory.residency_supported:
+            plan.blocks.append("這個後端不能由 bot 載入、卸載模型")
+        if switch_blocked_by_maintenance(self._now(), self.settings):
+            plan.blocks.append("04:00～07:30 維護時段（以及換到一半會撞進 04:00 的那段）不換：人格萃取 04:00 開始用主模型，07:30 以後再換")
+        old = plan.old
+        if model_key(old) == model_key(new):
+            plan.blocks.append("沒有變")
+            return plan
+        listed = (inventory.available or {}).get(model_key(new)) if new else None
+        if new and listed is None:
+            plan.blocks.append(f"Lemonade 清單上沒有 {new}")
+        roles = cfg.model_roles()
+        new_roles = [f for f in roles.get(model_key(new), ()) if f != field_name] if new else []
+        profile = cfg.backends.get(cfg.backend)
+        resident = {model_key(n) for n in cfg.resident_models()}
+        has_ocr_options = bool(new) and cfg.loads_as_ocr(new)
+        if role == "main":
+            if model_key(new) == model_key(cfg.ocr_model):
+                plan.blocks.append(f"{new} 現在是讀字模型：先在讀字那一欄換掉")
+            if has_ocr_options:
+                plan.blocks.append(f"{new} 在 ocr_load_options 有參數（那是讀字模型的載法），不能當主模型")
+            if listed is not None and listed.type != "llm":
+                plan.blocks.append(f"{new} 的類型是 {listed.type}，不是對話模型")
+        elif role == "ocr" and new:
+            if new_roles:
+                plan.blocks.append(f"{new} 現在是{_labels(tuple(new_roles))}，不能同時當讀字模型")
+            if listed is not None and (listed.type != "llm" or "vision" not in listed.labels):
+                plan.blocks.append(f"{new} Lemonade 沒標看圖（vision），讀不了圖")
+            if not has_ocr_options:
+                plan.blocks.append(f"先在設定檔 ocr_load_options 補 {new} 的參數（要 merge_args: false 與放哪張卡），再來換："
+                                   "沒有的話 Lemonade 會照模型檔自己加參數，載入失敗會清空全部模型")
+        elif role == "rerank" and listed is not None and listed.type != "reranking":
+            plan.blocks.append(f"{new} 的類型是 {listed.type}，不是重排模型")
+        elif role == "moderation" and new:
+            if new_roles:
+                plan.blocks.append(f"{new} 現在是{_labels(tuple(new_roles))}，不能同時當審核模型")
+            if model_key(new) in resident:
+                plan.blocks.append(f"{new} 勾了常駐：審核模型是用時才換進來的，先到「模型」取消勾選")
+        plan.changes = config_changes_for(role, new, cfg)
+        invalid = preview_llm_runtime_config(plan.changes, path=self._llm.settings.llm_runtime_model_path)
+        if invalid:
+            plan.blocks.append(f"改完的設定檔驗證不過：{invalid}")
+        for change in plan.changes:
+            before = cfg
+            for part in change.path:
+                before = getattr(before, part, None) if not isinstance(before, dict) else before.get(part)
+            shown = "、".join(change.value) if isinstance(change.value, list) else (change.value or "（空）")
+            was = "、".join(before) if isinstance(before, list) else (before or "（空）")
+            plan.lines.append(f"{'.'.join(change.path)}：{was} → {shown or '（空）'}")
+        if role == "main":
+            for extra in ("ambient_model", "personality_model"):
+                value = getattr(cfg, extra)
+                if value and value.strip() and model_key(value) != model_key(old):
+                    plan.warns.append(f"{MODEL_ROLE_LABELS[extra]}用的是 {value}，不跟著換")
+            if new and new.strip() not in cfg.reasoning_efforts and model_key(new) not in \
+                    {model_key(n) for n in cfg.reasoning_efforts}:
+                plan.warns.append(f"⚠️ {new} 沒登記思考強度：bot 不會送強度（插話開關設的強度也不送），要用請在設定檔 "
+                                  "reasoning_efforts 補一筆（照模板收哪幾級）")
+            old_notes, new_notes = model_note_files(old), model_note_files(new)
+            if old_notes != new_notes:
+                plan.warns.append(f"⚠️ 模型補丁：原本接 {'、'.join(old_notes) or '（沒有）'}，新的接 {'、'.join(new_notes) or '（沒有）'}")
+            if listed is not None and "vision" not in listed.labels:
+                plan.warns.append(f"⚠️ {new} Lemonade 沒標 vision：插話、/askai、乾爹串的圖會讀不了")
+        if new and role != "moderation" and not has_ocr_options and \
+                (profile is None or model_key(new) not in {model_key(n) for n in profile.model_load_options}):
+            saved = listed.saved_options if listed is not None else {}
+            plan.warns.append(f"⚠️ 設定檔沒有 {new} 的載入參數，照 Lemonade 存著的（{saved or '沒有'}）")
+        entry = inventory.live(new) if new else None
+        if entry is not None and role != "moderation":
+            from services.llm_service import options_match
+            if not options_match(entry.options, cfg.load_options_for(new)):
+                plan.warns.append(f"⚠️ {new} 載著的參數跟設定檔不同：會先卸掉、照設定檔重載")
+        if new and role != "moderation" and listed is not None:
+            self._plan_vram(plan, role, new, cfg, inventory)
+        if self.stopped() is not None:
+            plan.warns.append(f"⚠️ 自動載入停用中（{self._stopped.get('reason')}）；這次照做，停用要按「解除停用」才解除")
+        plan.steps = self._steps(role, old, new)
+        return plan
+
+    def _plan_vram(self, plan: RolePlan, role: str, new: str, cfg: LLMRuntimeConfig, inventory: BackendInventory) -> None:
+        """顯示卡：換主模型照試（有速度比較兜底），只提醒；讀字、重排照量到的佔用或檔案大小，放不下就擋。快滿了只標出來。
+        舊的那顆載著就把它佔的算回來：量過的照每張卡，沒量過的照檔案大小（不知道在哪張卡）。"""
+        freed, somewhere = None, 0.0
+        old = plan.old
+        if old and inventory.live(old) is not None:
+            record = (self._state().get("footprints") or {}).get(model_key(old))
+            if footprint_valid(record, inventory, _fingerprint(cfg, old, inventory)):
+                freed = {card: float(gb) for card, gb in record["gpus"].items()}
+            else:
+                listed_old = (inventory.available or {}).get(model_key(old))
+                somewhere = (listed_old.size_gb or 0.0) if listed_old is not None else 0.0
+        verdict = self._vram(new, inventory, cfg, cfg.model_roles(), freed=freed, freed_somewhere=somewhere)
+        if verdict.block is not None:
+            if role == "main":
+                plan.warns.append(f"⚠️ {verdict.block}；換主模型照試（載不下會退回、載回原本的；速度不到一半也退回）")
+            else:
+                plan.blocks.append(verdict.block)
+        elif verdict.tight(self.settings.vram_tight_gb):
+            plan.warns.append(f"⚠️ 這張卡快滿了（估計剩 {verdict.left_gb:.1f} GiB），可能溢到共用記憶體、變慢")
+
+    @staticmethod
+    def _steps(role: str, old: Optional[str], new: Optional[str]) -> str:
+        if role == "moderation":
+            return "只改設定檔（審核模型用時才換進來）；第一次審核時才換進來，換不進來照現有規則改用主模型審、私訊你"
+        if not new:
+            return f"拿顯示卡 → 改設定檔 → 解除釘選、卸掉 {old}"
+        verify = "短題、思考、工具、看圖、速度" if role == "main" else ("讀一張小白圖" if role == "ocr" else "最小請求")
+        first = f"量 {old} 的速度 → " if role == "main" and old else ""
+        return (f"拿顯示卡 → {first}卸 {old or '（沒有）'} → 載 {new} → 驗：{verify}（一題不過就停）→ 都過才改設定檔；"
+                f"不行就載回 {old or '原本的'}、設定檔不動。拿著顯示卡最長 10 分鐘")
+
+    async def switch_role(self, role: str, new: Optional[str], *, expect_old: Optional[str]) -> str:
+        """換角色（呼叫端已拿到操作鎖）：閘門外再查一次擋下的條件；閘門裡驗過新模型才寫設定檔、收尾一律重讀設定檔決定。"""
+        word = ROLE_WORDS[role]
+        plan = await self.role_plan(role, new)
+        if plan.blocks:
+            return f"⚠️ 沒換{word}：{plan.blocks[0]}"
+        if model_key(plan.old) != model_key(expect_old):
+            return f"⚠️ 沒換：{word}在你按之前變了（現在是 {plan.old or '（空）'}），請重新整理"
+        self.on_switch_start()
+        try:
+            async with self._llm.held_backend("models:switch", gate_seconds=self.settings.gate_seconds,
+                                              settings=self.settings) as session:
+                line = await self._switch_in_gate(session, role, new, expect_old)
+        except GpuBusy:
+            return f"⚠️ 沒換{word}：顯示卡忙（別的工作拿著），等一下再按"
+        except LlmAPIError as exc:
+            return f"⚠️ 沒換{word}：{_reason(exc)}"
+        if line.startswith("✅") and expect_old:
+            self.on_switched(expect_old)
+        return line + "".join(f"\n{w}" for w in plan.warns if w.startswith("⚠️"))
+
+    def on_switch_start(self) -> None:
+        """換角色開始前的掛勾（盯舊模型的工作在之後接上）。"""
+
+    def on_switched(self, old: str) -> None:
+        """換角色成功、放閘門之後的掛勾（盯舊模型的工作在之後接上）。"""
+
+    async def _switch_in_gate(self, session: "BackendSession", role: str, new: Optional[str],
+                              expect_old: Optional[str]) -> str:
+        word = ROLE_WORDS[role]
+        field_name = SWITCH_ROLES[role]
+        cfg = self._config(fresh=True)
+        if cfg is None:
+            return f"⚠️ 沒換{word}：設定檔現在讀不懂"
+        if model_key(getattr(cfg, field_name)) != model_key(expect_old):
+            return f"⚠️ 沒換：{word}在你按之前變了（現在是 {getattr(cfg, field_name) or '（空）'}），請重新整理"
+        before = await session.inventory(available=True)
+        plan = self._plan(role, new, cfg, before)
+        if plan.blocks:
+            return f"⚠️ 沒換{word}：{plan.blocks[0]}"
+
+        def expect(current: LLMRuntimeConfig) -> Optional[str]:
+            value = getattr(current, field_name)
+            if model_key(value) != model_key(expect_old):
+                return f"{word}已經不是 {expect_old or '（空）'} 了，現在是 {value or '（空）'}"
+            return None
+
+        if role == "moderation" or not new:
+            return await self._switch_config_only(session, role, new, expect_old, plan, expect)
+        old = expect_old
+        started = self._clock()
+        old_speed = None
+        if role == "main" and old and before.live(old) is not None:
+            old_speed = await self._speed(session, old)
+        await self._write(attempt={"op": "switch", "role": role, "from": old, "to": new, "phase": "unload",
+                                   "at": self._now().isoformat()})
+        entry = before.live(new)
+        preloaded = entry is not None and session.options_match(entry, new)
+        notes: list[str] = []
+        try:
+            if entry is not None and not preloaded:
+                await session.unload(new)
+                notes.append(f"{new} 載著的選項跟設定檔不同，重新照設定檔載")
+            if not preloaded and old and before.live(old) is not None and \
+                    not [f for f in cfg.model_roles().get(model_key(old), ()) if f != field_name and
+                         not (role == "main" and f in ("ambient_model", "personality_model"))]:
+                await session.unload(old)
+            if not preloaded:
+                await self._write(attempt={"op": "switch", "role": role, "from": old, "to": new, "phase": "load",
+                                           "at": self._now().isoformat()})
+                sent = await session.load(new, options=session.options_for(new), until=session.forward_deadline)
+                if not sent.ok:
+                    raise _SwitchFailed(f"{new} 載不進來（{sent.detail}）"
+                                        + ("；Lemonade 剛升級的話第一次載入比較久，等它載好再換一次" if sent.outcome == "timeout" else ""))
+            after = await session.inventory()
+            if after is None or after.live(new) is None:
+                raise _SwitchFailed(f"{new} 載完不在")
+            skip = {model_key(new), model_key(old)} if old else {model_key(new)}
+            vanished = sorted(n for n, e in before.loaded.items()
+                              if e.alive and n not in skip and (after.live(n) is None or after.live(n).pid != e.pid))
+            if vanished:
+                raise _SwitchFailed(f"Lemonade 載 {new} 之後 {'、'.join(vanished)} 跟著不見（它載入失敗時會先清空全部再重試）")
+            await self._write(attempt={"op": "switch", "role": role, "from": old, "to": new, "phase": "verify",
+                                       "at": self._now().isoformat()})
+            notes += await self._verify_switch(session, role, new, after, old_speed,
+                                               listed=(before.available or {}).get(model_key(new)))
+            if preloaded and old and before.live(old) is not None:
+                await session.unload(old)
+            if in_maintenance(self._now()):
+                raise _SwitchFailed("換到一半進了 04:00 的維護時段")
+            await self._write(attempt={"op": "switch", "role": role, "from": old, "to": new, "phase": "write",
+                                       "at": self._now().isoformat()})
+            write_error = None
+            settled = False
+            try:
+                try:
+                    written = await session.write_config(plan.changes, expect=expect)
+                except (RuntimeConfigNotWritten, NotWrittenError) as exc:
+                    write_error = str(exc)
+                    written = None
+                settled = True
+            finally:
+                if not settled and not isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                    # 寫設定檔時出了意料外的錯：檔案可能已經換了，照重讀的設定檔收尾（新的就釘、舊的就退回），例外照樣往外
+                    await self._finish_switch(session, role, new, old, before, "❌ 寫設定檔時程式出錯", notes)
+        except _SwitchFailed as failed:
+            return await self._finish_switch(session, role, new, old, before, f"❌ 沒換：{failed}", notes)
+        except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+            return await self._finish_switch(session, role, new, old, before, f"❌ 沒換：{_reason(exc)}", notes)
+        failure = f"❌ 沒換：設定檔沒寫成（{write_error}）" if write_error else ""
+        if written is not None and written.overwritten:
+            notes.append("設定檔剛被別人改過，請看一下")
+        notes.append(f"載入 {self._clock() - started:.0f} 秒")
+        return await self._finish_switch(session, role, new, old, before, failure, notes)
+
+    async def _switch_config_only(self, session: "BackendSession", role: str, new: Optional[str],
+                                  expect_old: Optional[str], plan: RolePlan, expect) -> str:
+        """審核換別顆或不用、讀字或重排改成不用：只改設定檔（拿著閘門寫，跟換入那一輪錯開），之後卸掉該卸的。"""
+        word = ROLE_WORDS[role]
+        try:
+            await session.write_config(plan.changes, expect=expect)
+        except (RuntimeConfigNotWritten, NotWrittenError) as exc:
+            return f"⚠️ 沒換{word}：{exc}"
+        notes = []
+        inventory = await session.inventory()
+        state = self._state()
+        pinned = [str(n) for n in state.get("pinned_by_bot") or []]
+        targets = [new] if role == "moderation" and new else ([expect_old] if role != "moderation" and expect_old else [])
+        for name in targets:
+            if inventory is not None and inventory.live(name) is not None:
+                try:
+                    await session.pin(name, False)
+                except LlmAPIError:
+                    pass
+                await session.unload(name)
+                notes.append(f"已卸掉 {name}")
+            pinned = [p for p in pinned if model_key(p) != model_key(name)]
+        await self._write(pinned_by_bot=pinned)
+        await self._record_written()
+        what = f"換成 {new}" if new else "改成不用"
+        tail = "（第一次審核時才換進來）" if role == "moderation" and new else ""
+        return f"✅ {word}{what}{tail}；設定檔已改" + (f"；{'、'.join(notes)}" if notes else "")
+
+    async def _finish_switch(self, session: "BackendSession", role: str, new: str, old: Optional[str],
+                             before: BackendInventory, failure: str, notes: list[str]) -> str:
+        """收尾一律重讀設定檔（直接讀檔）看角色的值：新的＝已提交（釘新的、舊的拿出 bot 釘的名單）；舊的＝退回模型（卸新的、
+        載回舊的與跟著不見的、驗舊的）；第三個值＝不釘任何一顆、不再動模型、停用並私訊現況。"""
+        word = ROLE_WORDS[role]
+        field_name = SWITCH_ROLES[role]
+        cfg = self._config(fresh=True)
+        value = getattr(cfg, field_name) if cfg is not None else None
+        state = self._state()
+        pinned = [str(n) for n in state.get("pinned_by_bot") or []]
+        if cfg is not None and model_key(value) == model_key(new):
+            after = await session.inventory()
+            if model_key(new) in {model_key(n) for n in cfg.resident_models()} and after is not None and after.live(new):
+                try:
+                    await session.pin(new, True)
+                    if model_key(new) not in {model_key(p) for p in pinned}:
+                        pinned.append(new)
+                except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                    notes.append(f"釘選失敗（{_reason(exc)}），下一分鐘再補")
+            if old:
+                pinned = [p for p in pinned if model_key(p) != model_key(old)]
+            await self._write(pinned_by_bot=pinned, attempt=None)
+            await self._record_written()
+            fields = "／".join(f for f in ("model", "ambient_model", "personality_model") if role == "main"
+                               and model_key(getattr(cfg, f)) == model_key(new)) or field_name
+            left = _left_line(after)
+            return (f"✅ {word}換成 {new}（{'；'.join(notes)}）；設定檔 {fields} 已改" + (f"；{left}" if left else "")
+                    + (f"\n（原本想退回：{failure}）" if failure else ""))
+        if cfg is not None and model_key(value) == model_key(old):
+            restored, after = await self._restore(session, before, [new])
+            if old and after is not None and after.live(old) is not None:
+                try:
+                    await self._verify(session, old, after, until=session.deadline)
+                    if model_key(old) in {model_key(n) for n in cfg.resident_models()}:
+                        await session.pin(old, True)
+                except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                    restored = False
+                    notes.append(f"{old} 載回來了但答不出來（{_reason(exc)}）")
+            if not restored:
+                await self._stop("console", new, f"{_now_text(self._now())} 換{word} {old} → {new}：{failure.removeprefix('❌ ')}，"
+                                                 "載不回原本的")
+                return f"{failure}；載不回原本的，自動載入已停用" + (f"（{'；'.join(notes)}）" if notes else "")
+            await self._write(attempt=None)
+            return f"{failure}；已載回 {old or '原本的'}，設定檔沒動" + (f"（{'；'.join(notes)}）" if notes else "")
+        now = await session.inventory()
+        loaded = "、".join(now.loaded) if now is not None else "查不到"
+        await self._stop("conflict", new, f"設定檔的{word}現在是 {value or '讀不懂'}（不是 {old or '（空）'} 也不是 {new}），"
+                                          f"bot 不動模型；Lemonade 載著 {loaded}")
+        return f"⚠️ 設定檔的{word}現在是 {value or '讀不懂'}（不是 {old} 也不是 {new}），bot 不動模型、已停用自動載入，請看一下"
+
+    async def _speed(self, session: "BackendSession", model: str) -> Optional[float]:
+        """同一題量產生速度（token／秒）：後端回應沒有 timings 回 None（之後不比）。"""
+        prompt = f"（{secrets.token_hex(4)}）{_SPEED_PASSAGE}"
+        try:
+            reply = await session.reply(model, messages=[{"role": "user", "content": prompt}], think=False,
+                                        reasoning_effort=None, max_tokens=self.settings.speed_max_tokens,
+                                        timeout=min(self.settings.switch_verify_timeout_seconds,
+                                                    session.remaining(session.forward_deadline)))
+        except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+            logger.info("量 %s 的速度失敗：%s", model, _reason(exc))
+            return None
+        speed = (reply.get("timings") or {}).get("predicted_per_second")
+        return float(speed) if isinstance(speed, (int, float)) and speed > 0 else None
+
+    async def _verify_switch(self, session: "BackendSession", role: str, new: str, inventory: BackendInventory,
+                             old_speed: Optional[float], *, listed: Any = None) -> list[str]:
+        """驗新的一顆（一題不過就丟 `_SwitchFailed`，後面不送）：主模型照 bot 平常做的事各送一題；讀字讀一張小白圖；其他最小請求。"""
+        if role != "main":
+            try:
+                await self._verify(session, new, inventory)
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                raise _SwitchFailed(f"{new} 載了但算不出來（{_reason(exc)}）") from exc
+            return []
+        notes: list[str] = []
+        cfg = session.config()
+        timeout = lambda: min(self.settings.switch_verify_timeout_seconds, session.remaining(session.forward_deadline))  # noqa: E731
+
+        async def ask(label: str, **kwargs: Any) -> dict[str, Any]:
+            try:
+                return await session.reply(new, timeout=timeout(), **kwargs)
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                raise _SwitchFailed(f"{new} 的{label}那題回錯（{_reason(exc)}）") from exc
+
+        def text_of(reply: dict[str, Any]) -> str:
+            return str(((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+
+        reply = await ask("短題", messages=[{"role": "user", "content": "用一句話介紹你自己。"}], think=False,
+                          reasoning_effort=None, max_tokens=64)
+        content = text_of(reply)
+        if not content.strip():
+            raise _SwitchFailed(f"{new} 的短題什麼都沒寫")
+        if has_thinking(content):
+            raise _SwitchFailed(f"{new} 關著思考，回答裡卻有思考標記")
+        efforts = [cfg.reasoning_effort if cfg is not None else None]
+        chime = switches.ambient_reasoning_effort()
+        if chime is not None and chime not in efforts:
+            efforts.append(chime)
+        for effort in efforts:
+            reply = await ask(f"思考（強度 {effort or '預設'}）", messages=[{"role": "user", "content": "1+1 等於多少？"}],
+                              think=None, reasoning_effort=effort, max_tokens=512)
+            content = text_of(reply)
+            if has_thinking(content):
+                raise _SwitchFailed(f"{new} 的思考漏進回答（強度 {effort or '預設'}）")
+            if not content.strip() and not ((reply.get("choices") or [{}])[0].get("message") or {}).get("reasoning_content"):
+                raise _SwitchFailed(f"{new} 的思考那題什麼都沒有（強度 {effort or '預設'}）")
+        tools = [{"type": "function", "function": {"name": "get_weather", "description": "查一個城市現在的天氣",
+                                                   "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                                                                  "required": ["city"]}}}]
+        reply = await ask("工具", messages=[{"role": "user", "content": "台北現在天氣怎樣？請用工具查。"}], think=False,
+                          reasoning_effort=None, max_tokens=256, tools=tools)
+        message = (reply.get("choices") or [{}])[0].get("message") or {}
+        if has_tool_call_text(str(message.get("content") or "")):
+            raise _SwitchFailed(f"{new} 的工具呼叫漏成文字")
+        if not message.get("tool_calls"):
+            notes.append("工具那題沒叫工具（只記下）")
+        if listed is not None and "vision" in listed.labels:
+            image = [{"type": "image_url", "image_url": {"url": _red_square()}}, {"type": "text", "text": "這張圖是什麼顏色？"}]
+            reply = await ask("看圖", messages=[{"role": "user", "content": image}], think=False, reasoning_effort=None,
+                              max_tokens=64)
+            if not text_of(reply).strip():
+                raise _SwitchFailed(f"{new} 看圖那題什麼都沒寫")
+        speed = await self._speed(session, new)
+        if old_speed and speed:
+            ratio = self.settings.switch_speed_ratio
+            if speed < old_speed * ratio:
+                again = await self._speed(session, new)
+                speed = max(speed, again or 0.0)
+                if speed < old_speed * ratio:
+                    raise _SwitchFailed(f"{new} 產生速度 {speed:.0f} tok/s，不到原本 {old_speed:.0f} 的一半"
+                                        "（多半是溢到共用記憶體）")
+            notes.append(f"產生 {speed:.0f} tok/s，原本 {old_speed:.0f}")
+        elif speed:
+            notes.append(f"產生 {speed:.0f} tok/s")
+        notes.insert(0, "短題、思考、工具" + ("、看圖" if listed is not None and "vision" in listed.labels else "") + "都過")
+        return notes
 
     # ---------- 查看、解除停用、狀態 ----------
 

@@ -230,7 +230,8 @@ class MenuTests(ConsoleTestBase):
                        "set_role_permissions", "list_role_permissions", "remove_role_permissions"):
             self.assertIsNotNone(admin_console.LegacyMenuButton.__discord_ui_compiled_template__.fullmatch(action), action)
         self.assertEqual(admin_console.DYNAMIC_ITEMS, (admin_console.ConsoleButton, admin_console.LegacyMenuButton,
-                                                       admin_console.ResidencySelect))
+                                                       admin_console.ResidencySelect, admin_console.ModelRoleSelect,
+                                                       admin_console.ModelOpButton))
 
     async def test_send_console_is_owner_only_and_ephemeral_in_guild(self):
         dm = self.interaction()
@@ -1129,11 +1130,79 @@ class ModelsScreenTests(ConsoleTestBase):
         self.assertIn("✅ 已解除停用", layout_text(view))
         self.cog.resume_residency.assert_awaited_once()
 
+    async def test_the_roles_screen_has_four_menus_and_no_embedding_menu(self):
+        view = self.view(await self.press("console:models:roles"))
+        text = layout_text(view)
+        self.assertIn("向量：Emb（這裡不換", text)
+        selects = {getattr(c, "item", c).custom_id: getattr(c, "item", c) for c in view.walk_children()
+                   if isinstance(getattr(c, "item", c), discord.ui.Select)}
+        self.assertEqual({"models:role:main", "models:role:ocr", "models:role:rerank", "models:role:moderation"} & set(selects),
+                         {"models:role:main", "models:role:ocr", "models:role:moderation"}, "沒有重排模型可選時不放空選單")
+        main = {o.value: o for o in selects["models:role:main"].options}
+        self.assertTrue(main["Main"].default, "現在的那顆預設選起")
+        self.assertNotIn("Small", main, "換入用的不能當主模型")
+        self.assertNotIn("OCR", main, "讀字模型不能當主模型")
+        self.assertIn("Small（換入用）", text)
+        ocr = {o.value: o for o in selects["models:role:ocr"].options}
+        self.assertIn("-", ocr, "可以選不用讀字模型")
+        self.assertNotIn("Gemma", ocr, "沒標看圖的不列")
+        self.assertLessEqual(view._total_children, 40)
+
+    async def test_picking_the_same_model_says_nothing_changed_and_another_shows_the_plan(self):
+        from services.model_residency import RolePlan
+        plan = RolePlan("main", "Main", "Gemma", lines=["model：Main → Gemma"], warns=["⚠️ Gemma 沒登記思考強度"],
+                        steps="拿顯示卡 → …")
+        self.cog.role_plan = mock.AsyncMock(return_value=plan)
+        interaction = self.interaction()
+        await admin_console.models_role_picked(interaction, "main", "Main")
+        self.assertIn("沒有變", layout_text(self.view(interaction)))
+        interaction = self.interaction()
+        await admin_console.models_role_picked(interaction, "main", "Gemma")
+        self.assertIn("讀取 Lemonade", layout_text(interaction.response.edit_message.await_args.kwargs["view"]),
+                      "先回應（三秒內），再讀 Lemonade")
+        view = self.view(interaction)
+        text = layout_text(view)
+        self.assertIn("model：Main → Gemma", text)
+        self.assertIn("⚠️ Gemma 沒登記思考強度", text)
+        from services.model_residency import digest
+        self.assertIn(f"models:do:main:{digest('Gemma')}:{digest('Main')}", ids_of(view))
+        blocked = RolePlan("main", "Main", "Gemma", blocks=["Gemma 現在是讀字模型"])
+        self.cog.role_plan = mock.AsyncMock(return_value=blocked)
+        interaction = self.interaction()
+        await admin_console.models_role_picked(interaction, "main", "Gemma")
+        view = self.view(interaction)
+        self.assertIn("⛔ Gemma 現在是讀字模型", layout_text(view))
+        self.assertFalse([i for i in ids_of(view) if i and i.startswith("models:do:")], "有 ⛔ 不放確定")
+
+    async def test_confirming_starts_in_the_background_and_a_stale_screen_is_refused(self):
+        from services.model_residency import digest
+        interaction = self.interaction()
+        await admin_console.models_op(interaction, "main", digest("Gemma"), digest("Main"))
+        self.assertEqual([("switch", {"role": "main", "new": "Gemma", "expect_old": "Main"})], self.started)
+        self.assertIn("讀取 Lemonade", layout_text(interaction.response.edit_message.await_args.kwargs["view"]),
+                      "先回應（三秒內），再讀 Lemonade")
+        self.assertIn("開始", layout_text(self.view(interaction)))
+        interaction = self.interaction()
+        await admin_console.models_op(interaction, "main", digest("Gemma"), digest("Tiny"))
+        self.assertIn("畫面過期", layout_text(self.view(interaction)))
+        self.assertEqual(1, len(self.started))
+
     def test_the_select_custom_id_round_trips(self):
         select = admin_console.ResidencySelect(3, options=[discord.SelectOption(label="a", value="a")])
         self.assertEqual("models:pick:3", select.item.custom_id)
         self.assertEqual("3", admin_console.ResidencySelect.__discord_ui_compiled_template__.fullmatch("models:pick:3")["page"])
         self.assertIsNone(admin_console.ConsoleButton.__discord_ui_compiled_template__.fullmatch("models:pick:3"))
+        from services.model_residency import digest
+        op = admin_console.ModelOpButton("ocr", digest("A"), "-")
+        m = admin_console.ModelOpButton.__discord_ui_compiled_template__.fullmatch(op.item.custom_id)
+        self.assertEqual(("ocr", digest("A"), "-"), (m["role"], m["new"], m["old"]))
+        role = admin_console.ModelRoleSelect("moderation", options=[discord.SelectOption(label="a", value="a")])
+        self.assertEqual("models:role:moderation", role.item.custom_id)
+        templates = [admin_console.ResidencySelect, admin_console.ModelRoleSelect, admin_console.ModelOpButton,
+                     admin_console.ConsoleButton]
+        for custom_id in ("models:pick:3", "models:role:main", op.item.custom_id, "console:models:roles"):
+            hits = [t for t in templates if t.__discord_ui_compiled_template__.fullmatch(custom_id)]
+            self.assertEqual(1, len(hits), f"{custom_id} 只認得一種")
 
 
 class RolesScreenTests(ConsoleTestBase):
@@ -1245,6 +1314,7 @@ class RolesScreenTests(ConsoleTestBase):
         self.bot.add_dynamic_items.assert_called_once_with(
             channel_panel.PanelButton, channel_panel.PanelPickSelect, channel_panel.ChannelSelect, channel_panel.UnbindSelect,
             admin_console.ConsoleButton, admin_console.LegacyMenuButton, admin_console.ResidencySelect,
+            admin_console.ModelRoleSelect, admin_console.ModelOpButton,
             management_commands.RoleButton, management_commands.RoleSelect)
         self.assertEqual(self.bot.add_view.call_count, 1, "只剩自我介紹面板是整張 persistent View")
         self.assertFalse(hasattr(management_commands, "ServerInfoView"))

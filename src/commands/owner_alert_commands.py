@@ -19,7 +19,8 @@
 - `OwnerAlertCommands.check_ocr()`：每分鐘一次：/askai 的讀圖開著時，請讀圖核心看讀字模型在不在（私訊、開關開著時載回）。
 - `OwnerAlertCommands.residency`（`services.model_residency.ModelResidency`）：`check_residency()` 每分鐘一輪、`retest_residency`
   （私訊與狀態面板那一列的重測：停用那一則解除停用、其他只看）、`look_residency()`（「全部重測」只看）；主控台「模型」用的薄方法
-  `residency_screen()`（畫面資料）、`start_residency_op(kind, **args)`（拿操作鎖、背景跑、做完私訊一行）、`resume_residency()`。
+  `residency_screen()`（畫面資料）、`role_plan(role, new)`（換角色的確認畫面資料）、`start_residency_op(kind, **args)`
+  （`apply` 改常駐、`switch` 換角色；拿操作鎖、背景跑、做完私訊一行）、`resume_residency()`。
 - `RetestButton`：DynamicItem，custom_id `owner:retest:<kind>:<key>`，警報私訊上那顆，重啟後照樣能按。
 - `OwnerAlertCommands.notify_foreign_guild(guild)`／`foreign_guild_text(guild)`：bot 被拉進別人的伺服器（擁有者不是群主）時
   私訊群主那個伺服器的樣子；`on_guild_join` 與 `on_ready`（還沒按「留著」的，每個行程一次）叫它。
@@ -646,8 +647,17 @@ class OwnerAlertCommands(commands.Cog):
     def start_residency_op(self, kind: str, **args) -> tuple[bool, str]:
         """試著拿操作鎖（不等）：拿到就背景跑、回 (True, 開始了那句)；拿不到回 (False, 還在做那句)。做完私訊一行
         （key `console`，跟停用警報分開）；等模型可能超過互動 token 的 15 分鐘，畫面不能停在處理中。"""
-        ops = {"apply": ("改常駐模型", lambda: self.residency.apply_page(args["page_models"], args["picked"]))}
-        label, op = ops[kind]
+        if kind == "switch":
+            word = model_residency.ROLE_WORDS[args["role"]]
+            label = f"換{word} {args.get('expect_old') or '（空）'} → {args.get('new') or '（不用）'}"
+
+            def op():
+                return self.residency.switch_role(args["role"], args.get("new"), expect_old=args.get("expect_old"))
+        else:
+            label = "改常駐模型"
+
+            def op():
+                return self.residency.apply_page(args["page_models"], args["picked"])
         if not self.residency.try_start(label):
             busy, at = self.residency.busy_with
             return False, f"上一個操作還在做（{busy}，{at.strftime('%H:%M')} 開始），做完再按"
@@ -657,7 +667,11 @@ class OwnerAlertCommands(commands.Cog):
             owner_alerts.inform(model_residency.ALERT_KIND, model_residency.CONSOLE_KEY, f"🧩 主控台「模型」：{line}")
 
         spawn(run_and_tell(), name=f"主控台：{label}")
-        return True, f"⏳ 開始{label}（通常幾十秒到幾分鐘、最長 10 分鐘），做完會私訊你一行；按「重新整理」看進度"
+        return True, f"⏳ 開始{label}（通常 1～3 分鐘、最長 10 分鐘），做完會私訊你一行；按「重新整理」看進度"
+
+    async def role_plan(self, role: str, new):
+        """換角色的確認畫面資料（`RolePlan`）。"""
+        return await self.residency.role_plan(role, new)
 
     async def resume_residency(self) -> str:
         """主控台的「解除停用」：結果一句。"""
