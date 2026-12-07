@@ -3,8 +3,8 @@
 架構定位：技術層（llm/client），只依賴 httpx、標準庫、同層的 http_client（例外型別、錯誤分類）與基礎層的 `llm_settings.model_key`
   （名稱比對）；http_client 不認得這裡。
   上層：`backend_admin.admin_for`（建 `LlmHttpClient` 的地方依後端決定要不要掛）；`LLMService.replaced_backends`／
-  `probe_backend`（介面層每分鐘問放棄中的模型行程換了沒、重新偵測時單獨驗一顆）、`load_ocr_model`／`loaded_models`／
-  `pin_model`／`backend_trouble`（每分鐘看讀字模型、把它載回並釘選）；介面層 `commands.owner_alert_commands`
+  `probe_backend`（介面層每分鐘問放棄中的模型行程換了沒、重新偵測時單獨驗一顆）、`held_backend`／`backend_inventory`／
+  `pin_model`／`backend_trouble`（模型常駐：列模型、格子、顯示卡，載入、卸載、釘選）；介面層 `commands.owner_alert_commands`
   用 `allow_heal` 打開自癒、`reset_cache`／`release` 清紀錄。
   下層：Lemonade 的 /api/v1/load、/api/v1/unload、/api/v1/health、/api/v1/models、/api/v1/system-stats、/internal/pin，
   重開後驗證打的 OpenAI 相容端點；自癒放棄、重開失敗、

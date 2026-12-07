@@ -7,7 +7,7 @@
   下層：`utils.owner_alerts`（警報與登記表）、`commands.admin_status`（面板、其餘各項的登記）、`utils.dm_notifier`（私訊）、
   `utils.discord_members`（群主、權限）、`llm.client.lemonade_admin`／`services.llm_service`（Lemonade 的重測）、
   `llm.storage.ai_interactions_store`（重測成功後回填向量）、`bot.telegram_relay_worker`（叫醒補判）、
-  /askai 的讀圖核心（`get_cog("LLMCommands").image_reader().watch_ocr`，每分鐘看讀字模型）、`services.model_residency`
+  /askai 的讀圖核心（`get_cog("LLMCommands").image_reader().observe_ocr`，吃常駐那一輪的快照看讀字模型）、`services.model_residency`
   （模型常駐，載完確認讀字模型時借讀圖的 `ocr_probe_messages`）。
 
 介面：
@@ -16,8 +16,8 @@
 - `OwnerAlertCommands.close_resolved_dms()`：把已解除的警報的私訊都標成已恢復（面板全部重測後呼叫）。
 - `OwnerAlertCommands.probe_lemonade()`：只探測不清紀錄（面板「全部重測」用；那一列自己的「重測」才清自癒紀錄）。
 - `OwnerAlertCommands.check_backend_restarts()`：每分鐘一次：自癒放棄中的模型行程換了（群主重啟了 Lemonade）就自動重新偵測、私訊結果。
-- `OwnerAlertCommands.check_ocr()`：每分鐘一次：/askai 的讀圖開著時，請讀圖核心看讀字模型在不在（私訊、開關開著時載回）。
-- `OwnerAlertCommands.residency`（`services.model_residency.ModelResidency`）：`check_residency()` 每分鐘一輪、`retest_residency`
+- `OwnerAlertCommands.residency`（`services.model_residency.ModelResidency`）：`check_residency()` 每分鐘一輪（唯一的輪詢；
+  讀圖開著時把快照交給讀圖核心的 `observe_ocr`）、`retest_residency`
   （私訊與狀態面板那一列的重測：停用那一則解除停用、其他只看）、`look_residency()`（「全部重測」只看）；主控台「模型」用的薄方法
   `residency_screen()`（畫面資料）、`role_plan(role, new)`（換角色的確認畫面資料）、`start_residency_op(kind, **args)`
   （`apply` 改常駐、`switch` 換角色；拿操作鎖、背景跑、做完私訊一行）、`resume_residency()`。
@@ -72,6 +72,7 @@ from services import model_residency
 from services.llm_service import LLMService, ProbeResult
 from services.model_residency import ModelResidency
 from sys_settings import switches
+from sys_settings.llm_settings import model_key
 from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts, runtime_file
@@ -93,8 +94,6 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NOT_LOADED = "狀態功能目前沒有在運作，請看 log。"
 #: 自癒放棄期間多久看一次模型行程換了沒（群主重啟 Lemonade 後自動重測）
 _RESTART_CHECK_SECONDS = 60
-#: 多久看一次讀字模型在不在（它的行程死掉後沒人叫就一直不在，只看讀圖當下的話要等有人問才發現）
-_OCR_CHECK_SECONDS = 60
 #: Discord 一則訊息的長度上限（留一點餘裕）
 _MESSAGE_MAX = 1900
 
@@ -250,7 +249,6 @@ class OwnerAlertCommands(commands.Cog):
         #: 通知一則一則送：同一把先壞後好時，「好了」要在「壞了」那則存起來之後才回寫得到
         self._deliver_lock = asyncio.Lock()
         self._restart_watch: Optional[asyncio.Task] = None
-        self._ocr_watch: Optional[asyncio.Task] = None
         self._residency_watch: Optional[asyncio.Task] = None
         #: 模型常駐（每分鐘的檢查、主控台「模型」的操作）；cog_load 建
         self.residency: Optional[ModelResidency] = None
@@ -275,8 +273,6 @@ class OwnerAlertCommands(commands.Cog):
             lambda: periodic(_RESTART_CHECK_SECONDS, self.check_backend_restarts, name="Lemonade 重開偵測"),
             name="Lemonade 重開偵測",
         )
-        self._ocr_watch = supervise(
-            lambda: periodic(_OCR_CHECK_SECONDS, self.check_ocr, name="讀字模型檢查"), name="讀字模型檢查")
         self._residency_watch = supervise(
             lambda: periodic(self.residency.settings.check_seconds, self.check_residency, name="模型常駐檢查"),
             name="模型常駐檢查")
@@ -284,10 +280,10 @@ class OwnerAlertCommands(commands.Cog):
             logger.warning("OWNER_ID 沒設定：要人介入的狀況沒人收得到私訊，管理主控台也沒人能用")
 
     async def cog_unload(self):
-        for task in (self._restart_watch, self._ocr_watch, self._residency_watch):
+        for task in (self._restart_watch, self._residency_watch):
             if task is not None:
                 task.cancel()
-        self._restart_watch = self._ocr_watch = self._residency_watch = None
+        self._restart_watch = self._residency_watch = None
         lemonade_admin.allow_heal(False)
         owner_alerts.set_listener(None)
         self.bot.remove_dynamic_items(RetestButton, GuildAccessButton, *admin_status.DYNAMIC_ITEMS)
@@ -612,22 +608,23 @@ class OwnerAlertCommands(commands.Cog):
                 owner_alerts.emit(kind, model, f"{head}還是壞——{summary}。bot 不會再自動重開它，請檢查那張卡或驅動"
                                                "（可能要重開機），修好後按「重新偵測」。")
 
-    async def check_ocr(self) -> None:
-        """每分鐘一次：/askai 的讀圖開關開著、/askai 的元件在，就請讀圖核心看讀字模型在不在（記下、私訊、開關
-        `ocr_autoload_mode` 開著時載回）。讀圖關著不看：用不到它。"""
-        if switches.current().askai_image_read_mode != "on":
-            return
-        cog = self.bot.get_cog("LLMCommands")
-        if cog is None:
-            return
-        await cog.image_reader().watch_ocr()
-
     # ---------- 模型常駐 ----------
 
     async def check_residency(self) -> None:
-        """每分鐘一次：模型常駐的檢查（勾著的不在就照守門載回、沒釘就釘）。"""
-        if self.residency is not None:
-            await self.residency.tick()
+        """每分鐘一次（唯一的輪詢）：模型常駐的檢查（勾著的不在就照守門載回、沒釘就釘）；/askai 的讀圖開著、元件在時，
+        把這一輪的快照交給讀圖核心看讀字模型在不在（私訊照現狀），常駐剛載回讀字模型就取消讀圖那邊的出錯停用。
+        讀圖關著不看讀字模型：用不到它（常駐照樣載著勾了的）。"""
+        if self.residency is None:
+            return
+        cog = self.bot.get_cog("LLMCommands") if switches.current().askai_image_read_mode == "on" else None
+        result = await self.residency.tick(want_snapshot=cog is not None)
+        if cog is None or result is None:
+            return
+        reader = cog.image_reader()
+        ocr = self._llm_service().resolve_ocr_model()
+        if ocr and model_key(ocr) in {model_key(n) for n in result.reloaded}:
+            reader.resume_ocr()
+        reader.observe_ocr(result.snapshot)
 
     async def retest_residency(self, key: str) -> RetestResult:
         """私訊上的「重新偵測」與狀態面板那一列的重測：停用那一則解除停用、讀一次後端回報；其他幾則只看現況

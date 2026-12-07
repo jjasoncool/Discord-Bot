@@ -20,7 +20,7 @@
     沒有放棄中的模型不打 health
   - 重開失敗、還是壞、放棄經 `owner_alerts.emit` 交給介面層（私訊＋重新偵測按鈕）、救回 `inform` 一行；接的人出錯不影響原本的請求
   - 重開是後端專屬的事：只有 Lemonade 有 admin（`admin_for`），沒有 admin 的後端（Ollama）遇到同樣的 5xx 只照一般重試收尾
-  - 呼叫端說這筆不重開（`self_heal=False`，群主自己載入的讀字模型）：裝置掉了也只照一般重試
+  - 呼叫端說這筆不重開（`self_heal=False`，由模型常駐載的讀字模型）：裝置掉了也只照一般重試
   - 失敗分類分得出整個後端連不上（連線錯誤、連線階段逾時）和那顆模型的問題（等回應逾時、上游卡死）
   - 給人看的原因是後端自己講的那句話（`backend_message` 取最裡層的 message），不是只有「HTTP 500」
   - 四種結果各一行、帶模型與原因
@@ -158,7 +158,7 @@ class HealOnBackendErrorTests(HealTestBase):
         self.assertEqual(self.outcomes(), ["healed"])
 
     def test_chat_request_that_must_not_heal_only_retries(self):
-        """群主自己在後端載入的模型（讀字模型）：裝置掉了也不重開它，照一般重試收尾。"""
+        """由模型常駐載的讀字模型：裝置掉了也不重開它（重開＝卸載再載入，載入失敗會清空全部），照一般重試收尾。"""
         ok = {"choices": [{"message": {"content": "字"}}]}
         client = self.client(resp(500, BROKEN), resp(200, payload=ok))
         got = asyncio.run(client.chat_completion(model="ocr", messages=[], self_heal=False))

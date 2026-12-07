@@ -667,7 +667,7 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
 
         def modes(image, intel="on"):
             return mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(
-                askai_image_read_mode=image, askai_intel_search_mode=intel, ocr_autoload_mode="off"))
+                askai_image_read_mode=image, askai_intel_search_mode=intel))
 
         resolved = []
         with mock.patch.object(admin_status.owner_alerts, "resolve", lambda kind, key: resolved.append((kind, key))):
@@ -704,19 +704,19 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse((await admin_status.image_read_retest(self.bot, "ocr")).ok)
 
     def test_image_reading_status_follows_the_minute_check(self):
-        """讀字模型那一列照每分鐘檢查記下的樣子標燈（不打網路）：在＝綠、不在＝黃、自己載回失敗停用中＝紅。"""
+        """讀字模型那一列照每分鐘檢查記下的樣子標燈（不打網路）：在＝綠、不在＝黃並接一句模型常駐的現況。"""
         watch = {"value": OcrWatch()}
         reader = SimpleNamespace(ocr_paused_seconds=lambda: 0.0, ocr_watch=lambda: watch["value"])
         cog = SimpleNamespace(llm_service=SimpleNamespace(resolve_ocr_model=lambda: "讀字模型"),
                               image_reader_if_built=lambda: reader)
-        self.bot.get_cog = lambda name: cog if name == "LLMCommands" else None
-        autoload = {"mode": "off"}
+        owner = SimpleNamespace(residency=SimpleNamespace(describe=lambda model: f"{model}：勾了常駐，不見了滿兩分鐘會自己載回"))
+        self.bot.get_cog = lambda name: {"LLMCommands": cog, "OwnerAlertCommands": owner}.get(name)
         now = time.time()
 
         def status(**fields):
             watch["value"] = OcrWatch(**fields)
             with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(
-                    askai_image_read_mode="on", askai_intel_search_mode="on", ocr_autoload_mode=autoload["mode"])):
+                    askai_image_read_mode="on", askai_intel_search_mode="on")):
                 return admin_status.image_read_status(self.bot)
 
         self.assertEqual(status().level, "ok")
@@ -728,21 +728,8 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         absent = status(checked_at=now, state="absent", missing_since=now - 600)
         self.assertEqual(absent.level, "watch", "不見了不再是固定的綠燈")
         self.assertIn("10 分鐘", absent.text)
-        self.assertIn("自動載入關著", absent.text)
+        self.assertIn("勾了常駐，不見了滿兩分鐘會自己載回", absent.text, "接常駐的現況")
         self.assertEqual(status(checked_at=now, state="unknown").level, "watch")
-        autoload["mode"] = "on"
-        waiting = status(checked_at=now, state="absent", missing_since=now - 60, waiting="不在才 1 分鐘，滿 5 分鐘才載")
-        self.assertEqual(waiting.level, "watch")
-        self.assertIn("滿 5 分鐘才載", waiting.text)
-        stopped = status(checked_at=now, state="absent", missing_since=now - 600, stopped="載入失敗：llama-server failed to start")
-        self.assertEqual(stopped.level, "alert", "自己載回失敗、停用中：要人處理")
-        self.assertIn("llama-server failed to start", stopped.text)
-        back = status(checked_at=now, state="present", pid=1, pinned=False, stopped="載入失敗：x")
-        self.assertEqual(back.level, "watch", "人工載回來了，但自動載入還停著，按重測才解除")
-        self.assertIn("沒釘選", back.text)
-        autoload["mode"] = "off"
-        self.assertEqual(status(checked_at=now, state="absent", missing_since=now, stopped="x").level, "watch",
-                         "開關關了就不提自動載入的停用")
 
     async def test_image_store_retest_really_tries_to_write(self):
         self.bot.get_cog = lambda name: SimpleNamespace() if name == "LLMCommands" else None

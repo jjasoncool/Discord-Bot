@@ -2483,7 +2483,7 @@ RULES = [
     Rule(
         name="直接叫後端載入、卸載模型（閘門外動模型會擠掉格子；換模型時顯示卡放不下，後端會清空全部模型）",
         finder=_find_direct_model_load_unload,
-        canonical="LLMService：設定檔 backends.<後端>.swap_in_models 換入、release_model 讓出顯示卡、load_ocr_model 載回讀字模型"
+        canonical="LLMService：設定檔 backends.<後端>.swap_in_models 換入、release_model 讓出顯示卡、held_backend 載入卸載與換角色"
                   "（都拿著 GPU 閘門）、pin_model 釘選",
         allowed={
             "services/llm_service.py",

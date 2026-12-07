@@ -6,7 +6,7 @@
 
 介面：
   - chat_completion／embedding／aembedding／rerank／list_models：標準端點，照 max_retries 重試。
-    chat_completion 的 `self_heal=False`：這筆出錯不叫 admin 重開模型（群主自己在後端載入、bot 不碰的那顆）。
+    chat_completion 的 `self_heal=False`：這筆出錯不叫 admin 重開模型（讀字模型：重開＝卸載再載入，載入失敗會清空全部）。
   - chat_completion_raw／chat_completion_stream：別人組好的請求原樣送出，不重試（對方自己有退避）。
   - admin_get(path)：任何後端的唯讀觀測端點，給故障快照用；永不 raise。
   - is_unreachable／is_backend_fault／is_disconnected／backend_looks_broken：給呼叫端分類錯誤。
@@ -375,8 +375,8 @@ class LlmHttpClient:
 
         等回應的逾時不重試：對話請求等到逾時，代表模型還在寫（或後端卡住），不是連線抖動；
         再送兩次只會讓同一題拿著顯示卡寫三遍（實測一題卡了 12 分半）。連不上（連線階段逾時）、連線錯誤與 5xx 照樣重試。
-        `self_heal=False`：後端壞了也不叫 admin 重開這顆模型（重試照舊）。給群主自己在後端載入、bot 不該自己卸載
-        再載入的模型：有的後端載入失敗會把其他模型一起卸掉。
+        `self_heal=False`：後端壞了也不叫 admin 重開這顆模型（重試照舊）。給讀字模型這種不該在請求路徑上卸載再載入的模型
+        （由模型常駐載）：有的後端載入失敗會把其他模型一起卸掉。
         """
         body: dict[str, Any] = {
             "model": model,

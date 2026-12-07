@@ -16,7 +16,7 @@
 - Lemonade 的重測：清自癒紀錄、向量與聊天模型各真的算一次，各自照結果解除自己的警報；按的那一把照它那顆的結果回報；
   向量模型好了才回填向量、聊天模型好了才叫醒 Telegram 補判
 - 自癒放棄中的模型行程換了（群主重啟 Lemonade）：自動重新偵測；好了一行通知、舊警報標已恢復；還是壞就重發一則警報
-- 讀字模型每分鐘看一次（交給 /askai 的讀圖核心）：只在讀圖開關開著、/askai 的元件在時；cog 卸下時那個迴圈也停
+- 讀字模型在不在吃模型常駐那一輪的快照（交給 /askai 的讀圖核心）：只在讀圖開關開著、/askai 的元件在時；不另開一條輪詢
 - 模型常駐每分鐘一輪（cog 卸下時停）、登記「模型常駐」那一項；「全部重測」碰到它只看、不解除停用
 - `LLMService.probe` 真的算一次：拿著閘門、不重試；碰到後端壞掉的 5xx（叫過重開）再探一次；失敗回報原因（帶後端講的那句話）
 - `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
@@ -679,32 +679,30 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rr失敗", result.text)
         self.assertEqual([a.key for a in owner_alerts.active()], ["rr"])
 
-    async def test_ocr_is_checked_every_minute_only_while_image_reading_is_on(self):
-        watched = []
-        reader = SimpleNamespace(watch_ocr=mock.AsyncMock(side_effect=lambda: watched.append(1)))
+    async def test_the_residency_tick_feeds_the_reader_only_while_image_reading_is_on(self):
+        from services.model_residency import ResidencyTick
+        observed, resumed, wanted = [], [], []
+        reader = SimpleNamespace(observe_ocr=observed.append, resume_ocr=lambda: resumed.append(1))
         cog = SimpleNamespace(image_reader=lambda: reader)
+
+        async def tick(*, want_snapshot=False):
+            wanted.append(want_snapshot)
+            return ResidencyTick({"ocr": {"pid": 1}}, reloaded=("ocr",))
+        self.cog.residency = SimpleNamespace(tick=tick)
+        self.cog._llm = SimpleNamespace(resolve_ocr_model=lambda: "ocr")
         for mode, has_cog, expected in (("on", True, 1), ("off", True, 0), ("on", False, 0)):
             with self.subTest(mode=mode, has_cog=has_cog):
-                watched.clear()
+                observed.clear()
                 self.bot.get_cog = lambda name, has_cog=has_cog: cog if has_cog and name == "LLMCommands" else None
                 with mock.patch.object(oac.switches, "current", return_value=SimpleNamespace(askai_image_read_mode=mode)):
-                    await self.cog.check_ocr()
-                self.assertEqual(len(watched), expected)
+                    await self.cog.check_residency()
+                self.assertEqual(len(observed), expected)
+        self.assertEqual([True, False, False], wanted, "讀圖關著不要快照")
+        self.assertEqual([1], resumed, "常駐剛載回讀字模型：讀圖那邊的出錯停用提早結束")
 
-    async def test_the_ocr_check_loop_runs_while_the_cog_is_loaded(self):
-        task = self.cog._ocr_watch
-        self.assertIsNotNone(task)
-        self.assertFalse(task.done())
-        with mock.patch.object(oac, "periodic") as periodic:
-            await self.cog.cog_unload()
-            await asyncio.sleep(0)
-            self.assertTrue(task.cancelled() or task.done(), "卸下時迴圈要停")
-            await self.cog.cog_load()
-            await asyncio.sleep(0)
-        names = [call.kwargs.get("name") for call in periodic.call_args_list]
-        self.assertIn("讀字模型檢查", names)
-        self.assertEqual(next(call.args[0] for call in periodic.call_args_list if call.kwargs.get("name") == "讀字模型檢查"),
-                         oac._OCR_CHECK_SECONDS)
+    async def test_only_one_minute_loop_watches_the_models(self):
+        self.assertFalse(hasattr(self.cog, "_ocr_watch"), "讀字模型不另開一條輪詢")
+        self.assertFalse(hasattr(self.cog, "check_ocr"))
 
     async def test_this_process_heals_only_while_the_cog_is_loaded(self):
         self.assertTrue(oac.lemonade_admin._HEAL_ENABLED)
