@@ -298,6 +298,35 @@ def _find_hand_rolled_rewrites_in_tree(tree: ast.AST) -> list[int]:
     return sorted(hits)
 
 
+_RUNTIME_CONFIG_NAMES = ("LLM_RUNTIME_CONFIG_PATH", "llm_runtime_model_path", "llm_runtime_config")
+
+
+def _find_runtime_config_writes(path: Path) -> list[int]:
+    return _find_runtime_config_writes_in_tree(_parse(path))
+
+
+def _find_runtime_config_writes_in_tree(tree: ast.AST) -> list[int]:
+    """寫 LLM runtime 設定檔的那幾行：`replace_text(`／`update_text(` 的第一個參數、`X.write_text(` 的 X、`open(X, "w"/"a")`
+    的 X 文字裡有設定檔的名字。只看寫入呼叫的目標，不看整個檔有沒有提到設定檔（同一個檔提到它又寫別的檔不算）。"""
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        target = None
+        if _call_name(node) in ("replace_text", "update_text") and node.args:
+            target = node.args[0]
+        elif isinstance(func, ast.Attribute) and func.attr == "write_text":
+            target = func.value
+        elif isinstance(func, ast.Name) and func.id == "open" and len(node.args) >= 2:
+            mode = node.args[1]
+            if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and set(mode.value) & {"w", "a"}:
+                target = node.args[0]
+        if target is not None and any(name in ast.unparse(target) for name in _RUNTIME_CONFIG_NAMES):
+            hits.append(node.lineno)
+    return hits
+
+
 def _find_raw_runtime_json_io(path: Path) -> list[int]:
     """自己 `open()`／`read_text()`／`write_text()` 一個 bot 寫的檔（`settings/runtime/` 底下、舊名 `*_runtime.json`、價格表）的那幾行。
 
@@ -2421,6 +2450,12 @@ RULES = [
         },
     ),
     Rule(
+        name="自己寫 LLM runtime 設定檔（整份重寫會把手寫的排版洗掉、蓋掉群主剛存的；沒驗證寫壞了整份不採用）",
+        finder=_find_runtime_config_writes,
+        canonical="sys_settings.llm_settings.update_llm_runtime_config（只改這次的鍵、保留排版、驗證、換名前比對、備份）",
+        allowed={"sys_settings/llm_settings.py"},
+    ),
+    Rule(
         name="自己寫「讀最新內容、改、寫回」會被手改的檔（缺檔照寫會只剩這次改的、換名前沒再比會蓋掉剛存的、沒有鎖會互相蓋掉）",
         finder=_find_hand_rolled_rewrites,
         canonical="utils.safe_write.update_text（讀最新、transform、換名前再比、照路徑的鎖；換名之後不丟「沒寫」）",
@@ -3029,6 +3064,34 @@ class DirectModelLoadFinderTests(unittest.TestCase):
             "model.load(path)\n"
             "svc.release_model('m')\n"
         )
+        self.assertEqual(self._scan(src), [])
+
+
+class RuntimeConfigWriteFinderTests(unittest.TestCase):
+    """「自己寫 LLM runtime 設定檔」規則的偵測器。"""
+
+    def _scan(self, src):
+        return _find_runtime_config_writes_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_writes_aimed_at_the_config(self):
+        src = """
+        replace_text(LLM_RUNTIME_CONFIG_PATH, text, backup_dir=b)
+        Path(self.settings.llm_runtime_model_path).write_text(text)
+        with open(llm_runtime_config, "w") as f:
+            pass
+        update_text(LLM_RUNTIME_CONFIG_PATH, transform, backup_dir=b)
+        """
+        self.assertEqual(sorted(self._scan(src)), [2, 3, 4, 6])
+
+    def test_writing_another_file_in_the_same_module_passes(self):
+        src = """
+        def write_soul(target, text):
+            replace_text(target, text, backup_dir=default_backup_dir())
+        cfg = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH)
+        dump.write_text(json.dumps(prompt))
+        with open(llm_runtime_config) as f:
+            pass
+        """
         self.assertEqual(self._scan(src), [])
 
 

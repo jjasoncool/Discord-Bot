@@ -38,6 +38,8 @@ if _TEST_RUN:
     os.environ["RUNTIME_BACKUP_DIR"] = os.path.join(_lock_dir, "runtime_backup")
     # Hermes 的身分檔也換到暫存目錄：容器裡 /hermes 掛的是正式的 Hermes 設定目錄，測試開預設 profile 的工作會寫它
     os.environ["HERMES_SOUL_PATH"] = os.path.join(_lock_dir, "hermes", "SOUL.md")
+    # LLM 設定檔改寫前的備份也一樣：正式的那份當天有備份就不再備，測試的假備份會讓群主那天第一次改沒有備份
+    os.environ["LLM_CONFIG_BACKUP_DIR"] = os.path.join(_lock_dir, "llm_config_backup")
 
 _SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SRC_DIR not in sys.path:
@@ -70,6 +72,11 @@ if _TEST_RUN:
         raise RuntimeError("測試沒有注入假的資料庫：不能碰正式的 Postgres 表")
 
     _pg_store.default_db = _no_real_pg_db
+
+    # 主控台會改寫 LLM 設定檔（模型、常駐清單）：漏了暫存路徑的測試寫正式的檔直接丟錯，不會改到 bot 正在讀的設定
+    from sys_settings import llm_settings as _llm_settings  # noqa: E402
+
+    _llm_settings._BLOCK_REAL_WRITES = True
 
     from services import claude_usage as _claude_usage  # noqa: E402
 

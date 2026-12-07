@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shlex
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Sequence, Tuple
+from typing import Any, Callable, Literal, Optional, Sequence, Tuple
 from urllib.parse import quote_plus
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sys_settings.paths import LOGS_DIR, SYS_SETTINGS_DIR, prompt_file
+from utils.safe_write import JsonChange, NotWrittenError, edit_json_text, update_text
 
 logger = logging.getLogger(__name__)
 
@@ -1601,6 +1604,97 @@ def is_claude_model(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_
         return name in load_llm_runtime_config(path).claude.models
     except RuntimeError:
         return False
+
+
+# ---------- 寫設定檔：只改這次的鍵、保留排版、驗證、換名前比對 ----------
+
+#: 測試行程設成 True（`test/__init__.py`）：漏了替身的測試要寫正式的設定檔時直接丟錯
+_BLOCK_REAL_WRITES = False
+
+
+class RuntimeConfigNotWritten(NotWrittenError):
+    """設定檔確定沒寫（原檔不動）。"""
+
+
+class RuntimeConfigUnreadable(RuntimeConfigNotWritten):
+    """設定檔現在讀不懂（手改存了壞的 JSON、驗證不過）：先修好再改。"""
+
+
+class RuntimeConfigConflict(RuntimeConfigNotWritten):
+    """畫面顯示之後、按下去之前設定檔被改了，這次要改的已經對不上（例：主模型已經不是原本那顆）。"""
+
+
+class RuntimeConfigInvalid(RuntimeConfigNotWritten):
+    """照這次的改法改完，設定檔的驗證不過（訊息是驗證器那句）。"""
+
+
+@dataclass(frozen=True)
+class ConfigWrite:
+    """寫了設定檔（`written` 是 False＝要改的跟現在一樣，不用寫）。`overwritten`＝換名之後馬上被別人改過，請群主看一下。"""
+    before: LLMRuntimeConfig
+    after: LLMRuntimeConfig
+    written: bool
+    overwritten: bool = False
+
+
+def config_backup_dir() -> str:
+    """設定檔改寫前的每日備份放哪：環境變數 `LLM_CONFIG_BACKUP_DIR` 有設就用（測試行程指到暫存目錄），否則 `/logs` 底下。
+    `LOGS_DIR` 不跟 `APP_ROOT` 走，測試不換的話會在正式的備份資料夾寫出當天的假備份，群主那天第一次改就不會再備份。"""
+    return os.environ.get("LLM_CONFIG_BACKUP_DIR") or str(LOGS_DIR / "llm_runtime_config_backup")
+
+
+def validation_reason(exc: BaseException) -> str:
+    """驗證器那一句（pydantic 的錯誤去掉前綴）；JSON 壞掉回解析錯誤本身。"""
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            first = errors()[0]
+        except (IndexError, TypeError):
+            return str(exc)
+        where = ".".join(str(part) for part in first.get("loc", ()))
+        message = str(first.get("msg", "")).removeprefix("Value error, ")
+        return f"{where}：{message}" if where else message
+    return str(exc)
+
+
+def update_llm_runtime_config(changes: Sequence[JsonChange], *, path: str | Path = LLM_RUNTIME_CONFIG_PATH,
+                              expect: Optional[Callable[[LLMRuntimeConfig], Optional[str]]] = None,
+                              backup_dir: str | Path | None = None) -> ConfigWrite:
+    """改設定檔的這幾個鍵：讀最新內容 → 讀得懂才改 → `expect(改之前)` 回原因就不改（比的是意思：例「主模型已經不是 A 了」；
+    別人剛改了不相干的鍵不算）→ 原文只改這幾個鍵 → 驗證 → 換名（換名前再比一次全文、被改了照最新的重算）→ 熱讀拿到新的。
+
+    結果只有兩種：丟 `RuntimeConfigNotWritten`（或 `NotWrittenError`）＝確定沒寫；回 `ConfigWrite`＝寫了（或不用寫）。
+    同步函式（讀寫檔），async 呼叫端丟執行緒；bot 只在拿著顯示卡閘門時叫。"""
+    if _BLOCK_REAL_WRITES and Path(path).resolve() == Path(LLM_RUNTIME_CONFIG_PATH).resolve():
+        raise RuntimeError("測試行程不能寫正式的 LLM runtime 設定檔：請給暫存的 path")
+    parsed: dict[str, LLMRuntimeConfig] = {}
+
+    def transform(old: str) -> str:
+        try:
+            before = _parse_llm_runtime_config(old)
+        except ValueError as exc:
+            raise RuntimeConfigUnreadable(f"設定檔現在讀不懂：{validation_reason(exc)}；先修好再改") from exc
+        if expect is not None:
+            reason = expect(before)
+            if reason:
+                raise RuntimeConfigConflict(reason)
+        try:
+            new = edit_json_text(old, changes)
+        except ValueError as exc:
+            raise RuntimeConfigNotWritten(f"設定檔改不了：{exc}") from exc
+        try:
+            after = _parse_llm_runtime_config(new)
+        except ValueError as exc:
+            raise RuntimeConfigInvalid(validation_reason(exc)) from exc
+        parsed["before"], parsed["after"] = before, after
+        return new
+
+    rewrite = update_text(path, transform, backup_dir=backup_dir or config_backup_dir())
+    try:
+        load_llm_runtime_config(path)   # 熱讀拿到新的內容（update_text 已丟掉快取）
+    except RuntimeError:
+        logger.warning("設定檔寫完讀不回來：%s", path)
+    return ConfigWrite(parsed["before"], parsed["after"], rewrite.written, rewrite.overwritten)
 
 
 def load_llm_runtime_config(path: str | Path) -> LLMRuntimeConfig:
