@@ -7,6 +7,9 @@
   - 沒裝 opencc 時原文照回；同一個設定的轉換器只載入一次
   - model_text：回換好的字，當天、這個功能記一則回答、有換字的記一則與換了幾個字；超過保留天數的日子刪掉；
     統計寫不進去照樣回換好的字；model_text_stats 只回要的那幾天
+  - model_text 另把當「麼」用的「么」換掉（那么、這么、什么、怎么、这么、是么、好么、對么、对么 → 麼）、
+    「干么」換成「幹麼」，換的字算進統計；「么」當「最小的」用的不動（老么、他是么兒、是么妹、這么女、么儿）；
+    traditional_glyphs 不換「么」；沒裝 opencc 時「这么」「对么」的么照換
 
 執行：
     cd src && python -m unittest test.test_chinese_text -v
@@ -68,6 +71,32 @@ class ModelTextTest(unittest.TestCase):
         self.assertEqual(day["askai"], {"replies": 2, "fixed": 1, "chars": 2}, "装、撃兩個字；第二則沒換字只算回答數")
         self.assertEqual(day["ambient"], {"replies": 1, "fixed": 1, "chars": 1})
 
+    def test_yao_used_as_mo_becomes_mo_and_is_counted(self):
+        self.assertEqual(model_text("那么強，這么快，什么都有，怎么辦", feature="askai"), "那麼強，這麼快，什麼都有，怎麼辦")
+        self.assertEqual(model_text("多么好；要么打要么跑；甚么", feature="askai"), "多麼好；要麼打要麼跑；甚麼")
+        day = model_text_stats(1)[self.today()]
+        self.assertEqual(day["askai"], {"replies": 2, "fixed": 2, "chars": 8}, "兩則各 4 個么")
+        self.assertEqual(traditional_glyphs("那么"), "那么", "讀圖那條路不換么")
+
+    def test_question_yao_and_gan_yao_become_mo(self):
+        self.assertEqual(model_text("是么？好么，對么；什么人那么多", feature="askai"), "是麼？好麼，對麼；什麼人那麼多")
+        self.assertEqual(model_text("你干么啦", feature="askai"), "你幹麼啦")
+        self.assertEqual(model_text("幹么這樣", feature="askai"), "幹麼這樣", "已經是繁體的幹，只換么")
+        self.assertEqual(model_text_stats(1)[self.today()]["askai"], {"replies": 3, "fixed": 3, "chars": 8},
+                         "第一則 5 個么；干么的干與么各算一個；幹么只算么")
+
+    @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
+    def test_simplified_zhe_and_dui_before_yao(self):
+        self.assertEqual(model_text("这么多", feature="ambient"), "這麼多")
+        self.assertEqual(model_text("对么？他是么儿", feature="ambient"), "對麼？他是么儿", "儿在 Big5 裡，不換字形")
+        self.assertEqual(model_text_stats(1)[self.today()]["ambient"], {"replies": 2, "fixed": 2, "chars": 4},
+                         "这么、对么各兩個字；儿前面的么不換")
+
+    def test_yao_meaning_youngest_is_left_alone(self):
+        text = "她是家裡的么妹，我是老么，么兒最小；他是么兒，是么妹，這么女，若干么妹"
+        self.assertEqual(model_text(text, feature="diary"), text)
+        self.assertEqual(model_text_stats(1)[self.today()]["diary"], {"replies": 1, "fixed": 0, "chars": 0})
+
     def test_days_older_than_the_keep_window_are_dropped(self):
         old = datetime(2026, 1, 1, 12, tzinfo=APP_TZ)
         chinese_text._record_model_text("askai", 0, now=old)
@@ -100,6 +129,13 @@ class MissingOpenCCTest(unittest.TestCase):
     def test_without_opencc_the_text_comes_back_unchanged(self):
         with mock.patch.object(chinese_text, "opencc_converter", lambda config: None):
             self.assertEqual(traditional_glyphs("装備反撃"), "装備反撃")
+
+    def test_without_opencc_model_text_still_fixes_yao(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(chinese_text, "MODEL_TEXT_STATS_PATH", os.path.join(tmp, "stats.json")), \
+                mock.patch.object(chinese_text, "opencc_converter", lambda config: None):
+            self.assertEqual(model_text("这么多，那么少", feature="askai"), "这麼多，那麼少", "这沒換成這，後面的么照換")
+            self.assertEqual(model_text("对么？是么儿", feature="askai"), "对麼？是么儿", "对沒換成對，照樣認得")
 
     @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
     def test_each_config_is_loaded_once(self):
