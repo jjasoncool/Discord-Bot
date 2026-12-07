@@ -15,7 +15,7 @@
 - AI：本週新升的知識一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁、退回後重列回第一頁，開關關著不讀資料庫；
   照跑不寫時（開關是 dry_run，或開關是 on 但守門還在照跑不寫）列會升的、沒有退回鈕、說明寫照跑不寫；
   立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
-  （名稱或 ID，撞名要講）、主控台只講「開始跑了」；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
+  （名稱或 ID，撞名要講）、主控台只講「開始跑了」；指定的模型已經從設定檔換下來就不跑、講明；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
   照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
 - Claude 用量：這期起訖與結算日、兩個工作區已用與上限、各功能（有中文名的照中文名，含 Claude 做檔）、花最多的乾爹、今天的網搜次數；帳讀不到照實說、
   畫面照樣出來；設定結算日用表單，只收 1～31，不對就不改；重發乾爹面板發不出去（Discord 出錯、連線斷、逾時）照實講在畫面上，
@@ -836,6 +836,25 @@ class ScreenTests(ConsoleTestBase):
         self.assertIs(await admin_console.find_member(self.guild, "DOG"), self.members[0], "帳號名稱不分大小寫")
         self.assertIsNone(await admin_console.find_member(self.guild, "米拉"), "撞名回 None")
         self.assertIsNone(await admin_console.find_member(self.guild, ""))
+
+
+class PersonaTestReplacedModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_replaced_model_is_not_tested(self):
+        """指定的模型已經從設定檔換下來：不跑（跑了會被轉給新的主模型，測不到它），回一句講明。"""
+        from commands.personality_commands import PersonalityCommands
+        from sys_settings import llm_settings
+        retired = llm_settings.Replaced("old-main", "new-main", ("model",), 0.0)
+        cog = SimpleNamespace(_track_task=mock.Mock())
+        guild = SimpleNamespace(id=1)
+        with mock.patch("commands.personality_commands.home_guild", return_value=guild), \
+                mock.patch.object(llm_settings, "replaced_model", lambda name, path=None: retired if name == "old-main" else None), \
+                mock.patch.object(asyncio, "create_task") as create_task:
+            reply = await PersonalityCommands.start_persona_test(cog, SimpleNamespace(id=9), SimpleNamespace(id=7),
+                                                                 model="old-main")
+        self.assertIn("old-main 已經換下來", reply)
+        self.assertIn("會被轉給 new-main", reply)
+        create_task.assert_not_called()
+        cog._track_task.assert_not_called()
 
 
 class GuildsScreenTests(ConsoleTestBase):

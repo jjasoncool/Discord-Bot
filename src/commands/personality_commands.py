@@ -22,6 +22,7 @@
 例外與決策：
 - 人格測試一定跑在 bot 的行程裡：agent 和 /askai、插話靠行程內的鎖輪流，另開行程跑時鎖各自一份，禮讓就失效。
 - 人格測試的結果用私訊送：它會禮讓前景、常跑超過互動 token 的 15 分鐘。
+- 人格測試指定的模型是從設定檔換下來的就不跑、講明：請求拿到閘門時會被轉給新的主模型，測到的不是指定的那顆。
 """
 import asyncio
 import io
@@ -139,10 +140,15 @@ class PersonalityCommands(commands.Cog):
         from sys_settings.llm_settings import (
             LLMServiceSettings,
             load_llm_runtime_config,
+            replaced_model,
         )
-        runtime_config = load_llm_runtime_config(
-            LLMServiceSettings().llm_runtime_model_path
-        )
+        config_path = LLMServiceSettings().llm_runtime_model_path
+        runtime_config = load_llm_runtime_config(config_path)
+        if model and (retired := replaced_model(model, path=config_path)) is not None:
+            # 指定的是換下來的模型：拿到閘門時會被轉給新的主模型（或不送），測到的不是它；只有這裡會明確指定一顆不是角色的對話模型
+            where = f"會被轉給 {retired.successor}" if retired.successor else "不會送出"
+            return (f"⚠️ {model} 已經換下來（主模型現在是 {runtime_config.model}），測試{where}、測不到它；"
+                    "要測它先在主控台「模型」換回來。")
         target_model = model or runtime_config.personality_model or runtime_config.model
         user_id = str(target.id)
         guild_id = guild.id
