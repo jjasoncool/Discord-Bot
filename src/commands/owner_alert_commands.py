@@ -7,7 +7,8 @@
   下層：`utils.owner_alerts`（警報與登記表）、`commands.admin_status`（面板、其餘各項的登記）、`utils.dm_notifier`（私訊）、
   `utils.discord_members`（群主、權限）、`llm.client.lemonade_admin`／`services.llm_service`（Lemonade 的重測）、
   `llm.storage.ai_interactions_store`（重測成功後回填向量）、`bot.telegram_relay_worker`（叫醒補判）、
-  /askai 的讀圖核心（`get_cog("LLMCommands").image_reader().watch_ocr`，每分鐘看讀字模型）。
+  /askai 的讀圖核心（`get_cog("LLMCommands").image_reader().watch_ocr`，每分鐘看讀字模型）、`services.model_residency`
+  （模型常駐，載完確認讀字模型時借讀圖的 `ocr_probe_messages`）。
 
 介面：
 - `OwnerAlertCommands.handle_retest(interaction, kind, key, panel_expanded=None)`：按鈕按下：重測、把結果回寫在同一則訊息上
@@ -16,6 +17,8 @@
 - `OwnerAlertCommands.probe_lemonade()`：只探測不清紀錄（面板「全部重測」用；那一列自己的「重測」才清自癒紀錄）。
 - `OwnerAlertCommands.check_backend_restarts()`：每分鐘一次：自癒放棄中的模型行程換了（群主重啟了 Lemonade）就自動重新偵測、私訊結果。
 - `OwnerAlertCommands.check_ocr()`：每分鐘一次：/askai 的讀圖開著時，請讀圖核心看讀字模型在不在（私訊、開關開著時載回）。
+- `OwnerAlertCommands.residency`（`services.model_residency.ModelResidency`）：`check_residency()` 每分鐘一輪、`retest_residency`
+  （私訊與狀態面板那一列的重測：停用那一則解除停用、其他只看）、`look_residency()`（「全部重測」只看）。
 - `RetestButton`：DynamicItem，custom_id `owner:retest:<kind>:<key>`，警報私訊上那顆，重啟後照樣能按。
 - `OwnerAlertCommands.notify_foreign_guild(guild)`／`foreign_guild_text(guild)`：bot 被拉進別人的伺服器（擁有者不是群主）時
   私訊群主那個伺服器的樣子；`on_guild_join` 與 `on_ready`（還沒按「留著」的，每個行程一次）叫它。
@@ -63,7 +66,9 @@ from discord.ext import commands
 
 from commands import admin_status
 from llm.client import lemonade_admin
+from services import model_residency
 from services.llm_service import LLMService, ProbeResult
+from services.model_residency import ModelResidency
 from sys_settings import switches
 from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ
@@ -244,6 +249,9 @@ class OwnerAlertCommands(commands.Cog):
         self._deliver_lock = asyncio.Lock()
         self._restart_watch: Optional[asyncio.Task] = None
         self._ocr_watch: Optional[asyncio.Task] = None
+        self._residency_watch: Optional[asyncio.Task] = None
+        #: 模型常駐（每分鐘的檢查、主控台「模型」的操作）；cog_load 建
+        self.residency: Optional[ModelResidency] = None
         #: 自動重測時顯示卡被佔著、沒測到的模型：下一分鐘再測
         self._recheck: set[str] = set()
         #: 這個行程已經私訊過的別人的伺服器（on_ready 在重連時會再觸發，不重複私訊）
@@ -255,6 +263,9 @@ class OwnerAlertCommands(commands.Cog):
         self.bot.add_dynamic_items(RetestButton, GuildAccessButton, *admin_status.DYNAMIC_ITEMS)
         owner_alerts.register(lemonade_admin.ALERT_KIND, title="模型後端（Lemonade）",
                               retest=self.retest_lemonade, status=self.lemonade_status)
+        self.residency = ModelResidency(self._llm_service(), ocr_probe=self._ocr_probe_messages)
+        owner_alerts.register(model_residency.ALERT_KIND, title="模型常駐", retest=self.retest_residency,
+                              status=self.residency.status)
         admin_status.register_kinds(self.bot)
         owner_alerts.set_listener(self._on_alert_threadsafe)
         lemonade_admin.allow_heal(True)
@@ -264,14 +275,17 @@ class OwnerAlertCommands(commands.Cog):
         )
         self._ocr_watch = supervise(
             lambda: periodic(_OCR_CHECK_SECONDS, self.check_ocr, name="讀字模型檢查"), name="讀字模型檢查")
+        self._residency_watch = supervise(
+            lambda: periodic(self.residency.settings.check_seconds, self.check_residency, name="模型常駐檢查"),
+            name="模型常駐檢查")
         if not bot_owner_id():
             logger.warning("OWNER_ID 沒設定：要人介入的狀況沒人收得到私訊，管理主控台也沒人能用")
 
     async def cog_unload(self):
-        for task in (self._restart_watch, self._ocr_watch):
+        for task in (self._restart_watch, self._ocr_watch, self._residency_watch):
             if task is not None:
                 task.cancel()
-        self._restart_watch = self._ocr_watch = None
+        self._restart_watch = self._ocr_watch = self._residency_watch = None
         lemonade_admin.allow_heal(False)
         owner_alerts.set_listener(None)
         self.bot.remove_dynamic_items(RetestButton, GuildAccessButton, *admin_status.DYNAMIC_ITEMS)
@@ -605,6 +619,28 @@ class OwnerAlertCommands(commands.Cog):
         if cog is None:
             return
         await cog.image_reader().watch_ocr()
+
+    # ---------- 模型常駐 ----------
+
+    async def check_residency(self) -> None:
+        """每分鐘一次：模型常駐的檢查（勾著的不在就照守門載回、沒釘就釘）。"""
+        if self.residency is not None:
+            await self.residency.tick()
+
+    async def retest_residency(self, key: str) -> RetestResult:
+        """私訊上的「重新偵測」與狀態面板那一列的重測：停用那一則解除停用、讀一次後端回報；其他幾則只看現況
+        （「全部重測」不走這裡，只看）。"""
+        return await self.residency.retest(key)
+
+    async def look_residency(self) -> RetestResult:
+        """「全部重測」用：只看現況，不解除停用、不載、不補釘。"""
+        return await self.residency.look()
+
+    async def _ocr_probe_messages(self) -> list[dict]:
+        """模型常駐驗讀字模型的那題：讀一張小白圖（跟讀圖的重測同一份請求）。哪幾顆要讀圖由模型常駐照 `ocr_load_options` 決定。"""
+        from llm.retrievers.images.reader import ocr_probe_messages
+        from sys_settings.llm_settings import AskAIImageReadSettings
+        return await asyncio.to_thread(ocr_probe_messages, AskAIImageReadSettings())
 
     async def _probe_lemonade(self, *, extra: Iterable[str] = ()) -> tuple[dict[str, ProbeResult], list[str]]:
         """向量、聊天兩顆主模型各真的算一次，`extra` 裡別的模型再單獨測；回 {模型的警報 key: 結果} 與每顆一行說明。

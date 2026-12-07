@@ -67,7 +67,7 @@ from llm.retrievers.web import search_web, searxng
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
-from services import claude_documents, claude_usage, llm_proxy, llm_service, notify_server
+from services import claude_documents, claude_usage, llm_proxy, llm_service, model_residency, notify_server
 from services.hermes_jobs import HermesJobs
 from services.llm_proxy import ClaudeRelay
 from services.events import event_scheduler
@@ -97,7 +97,8 @@ STATUS_REFRESH_ID = "owner:status:refresh"
 _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
-KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, "gpu_lock", "pgvector", "telegram_scraper",
+KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, model_residency.ALERT_KIND, "gpu_lock",
+              "pgvector", "telegram_scraper",
               "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget",
               ambient_reply.ALERT_KIND, "knowledge", "backup", "foreign_guilds", "settings")
 #: 全部重測時排在最後的幾項：它們的重測會拿顯示卡，排在前面的話其他項目都得等（模型後端最後）
@@ -1299,6 +1300,9 @@ async def retest_all(interaction: discord.Interaction, *, expanded: bool = False
             if spec.kind == lemonade_admin.ALERT_KIND and cog is not None:
                 # 全部重測只是看看：模型後端只探測，不清自癒紀錄與放棄名單（那是它那一列「重測」才做的事）
                 result = await cog.probe_lemonade()
+            elif spec.kind == model_residency.ALERT_KIND and cog is not None:
+                # 模型常駐只看現況、不解除停用：原因還沒排除前又自己載一次，可能再清空全部模型
+                result = await cog.look_residency()
             else:
                 result = await owner_alerts.retest(spec.kind, key)
         except Exception as exc:  # 邊界：一項重測出錯不能讓整輪停住，寫成那項還是壞
@@ -1315,7 +1319,7 @@ async def retest_all(interaction: discord.Interaction, *, expanded: bool = False
     if bad:
         line += f"（{'、'.join(bad)}）"
     if cog is not None:
-        line += "；模型後端只探測、沒清自癒紀錄"
+        line += "；模型後端只探測、沒清自癒紀錄；模型常駐只看現況、沒解除停用"
         await cog.close_resolved_dms()
     try:
         await edit_screen(interaction, view=await render_status(expanded=expanded, headline=line))

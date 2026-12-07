@@ -1,0 +1,649 @@
+"""模型常駐（services/model_residency.py）：群主勾的模型一直載著、釘選，不見了自己載回。
+
+守的底線：
+- 沒勾就不載也不私訊；勾著、載著、沒釘的補釘（同一個行程釘失敗過不再試、行程換了再釘；停用中不補停用的那顆）
+- 不在沒滿兩分鐘不載；維護時段、後端最近壞過、外面剛清空只等不私訊；等閘門時進了維護時段也不載；一輪最多載一顆、照檔案大小由小到大
+- 載入不存進後端、不帶釘選；送出前 runtime 檔已記 attempt；載完重讀設定檔、還在常駐清單上才釘；記下佔用、清 attempt、一行通知
+- 載入失敗、回成功但別顆不見（清空）都整個停用：停用寫進檔、警報 key 是 stopped、之後不再載；跟著不見的照樣載回；
+  上次做到一半中斷（attempt 留著）新的一份讀到就停用、私訊一次
+- 格子：連設定檔要用、現在不在的角色一起算；不是角色的不能把一類釘滿；只算活著、一般格子的；-1 不看；
+  全被釘住而設定檔要用的不在發錯誤警報
+- 顯示卡：量過的只看它用到的卡（另一張卡快滿不擋它）；卡號、選項、版本對不上就當沒量過、照檔案大小（只放一張卡的有一張
+  放得下就算）；請求會叫回來的角色放不下只等、不私訊（量過的也一樣）；剩多少算不出來不算快滿。照線上的擺法（讀字模型載完
+  第二張卡只剩約 0.1 GiB）：讀字模型不見會載回、第二張卡快滿時第一張卡上的重排照樣載回
+- 確認能算：`ocr_load_options` 有它的讀一張小白圖（讀字模型清空了也照它），其他不讀圖
+- 收拾時主模型最後載回（讀不到檔案大小也一樣）
+- 被動量佔用：只有一顆出現才記，消失的方向不記；bot 量的不被看到的蓋掉
+- bot 釘過、設定檔已經不要的解除釘選並私訊一次；群主自己釘的不碰；設定檔被別處改了角色或常駐清單私訊一行、只講一次
+- 「全部重測」用的 look 不解除停用；resume 清停用、解除這一種的警報；「重新偵測」只有停用那一則解除停用
+- 測試行程的 runtime 檔不是正式路徑
+
+hermetic：假的後端 admin（狀態在記憶體）、真的 LLMService.held_backend 與 GPU 閘門（每個測試自己的鎖檔）、暫存的設定檔與 runtime 檔。
+
+執行：
+    cd src && python -m unittest test.test_model_residency -v
+"""
+import asyncio
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(HERE)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from llm.client import gpu_gate  # noqa: E402
+from llm.client.http_client import (  # noqa: E402
+    AvailableModel, BackendInventory, GpuMemory, LlmAPIError, LoadedModel,
+)
+from services import llm_service, model_residency  # noqa: E402
+from services.llm_service import LLMService  # noqa: E402
+from services.model_residency import ModelResidency  # noqa: E402
+from sys_settings import llm_settings  # noqa: E402
+from sys_settings.llm_settings import ModelResidencySettings, load_llm_runtime_config  # noqa: E402
+from sys_settings.paths import runtime_path  # noqa: E402
+from sys_settings.time_settings import APP_TZ  # noqa: E402
+from utils import hot_files, owner_alerts, runtime_file  # noqa: E402
+
+CARDS = ("amd:A", "amd:B")
+NOON = datetime(2026, 12, 7, 12, 0, tzinfo=APP_TZ)
+
+#: 照正式設定檔的樣子：主模型（三個欄位一樣）、讀字、向量、重排、換入的審核
+BASE_CONFIG = {
+    "backend": "lemonade", "model": "Main", "ambient_model": "Main", "personality_model": "Main",
+    "moderation_model": "user.Small", "embed_model": "Emb", "rerank_model": "RR", "ocr_model": "OCR",
+    "think": True, "reasoning_efforts": {"Main": ["xhigh", "low"]},
+    "backends": {"lemonade": {
+        "model_load_options": {"Main": {"ctx_size": 65536}, "user.Small": {"ctx_size": 4096},
+                               "RR1": {"llamacpp_args": "-sm none -mg 0"}},
+        "swap_in_models": ["user.Small"],
+        "resident_models": [],
+        "ocr_load_options": {"OCR": {"ctx_size": 8192, "llamacpp_device": "vulkan1", "merge_args": False}},
+    }},
+}
+
+#: 後端清單：名稱 → (類型, 檔案大小 GB, 每張卡實際佔多少 GiB)
+CATALOG = {
+    "Main": ("llm", 32.5, (7.0, 7.0)),
+    "OCR": ("llm", 2.1, (0.0, 2.4)),
+    "Emb": ("embedding", 0.6, (0.4, 0.4)),
+    "RR": ("reranking", 0.6, (0.4, 0.4)),
+    "RR1": ("reranking", 0.6, (0.4, 0.0)),
+    "Small": ("llm", 4.4, (2.5, 2.5)),
+    "Gemma": ("llm", 14.4, (7.5, 7.5)),
+    "Tiny": ("llm", 1.0, (0.6, 0.6)),
+    "RRsmall": ("reranking", 0.3, (0.2, 0.2)),
+}
+
+
+class FakeLemonade:
+    """假的 Lemonade admin：載著哪些、每張卡用了多少都在記憶體；記下每個管理動作與當下閘門誰拿著。"""
+
+    alert_kind = "lemonade-test"
+
+    def __init__(self, test):
+        self.test = test
+        self.loaded: dict[str, dict] = {}
+        self.events: list[tuple] = []
+        self.base = 1.0
+        self.total = 15.87
+        self.pid = 100
+        self.fail_load: set[str] = set()
+        self.wipe_on: set[str] = set()
+        self.fail_pin: set[str] = set()
+        self.trouble = None
+        self.cards = CARDS
+        self.version = "2026.50.7"
+        self.on_load = None
+        self.on_busy = None
+
+    def add(self, name, *, pinned=False):
+        self.pid += 1
+        self.loaded[name] = {"pid": self.pid, "pinned": pinned, "options": {}}
+
+    def used(self):
+        totals = [self.base, self.base]
+        for name in self.loaded:
+            for i, gb in enumerate(CATALOG[name][2]):
+                totals[i] += gb
+        return totals
+
+    def inventory(self, *, available=False):
+        loaded = {n: LoadedModel(n, CATALOG[n][0], e["pid"], e["pinned"], True, True, dict(e["options"]),
+                                 {"model_name": n, "pid": e["pid"], "pinned": e["pinned"], "type": CATALOG[n][0]})
+                  for n, e in self.loaded.items()}
+        gpus = tuple(GpuMemory(card, "card", used, self.total) for card, used in zip(self.cards, self.used()))
+        listed = {n: AvailableModel(n, t, ("chat",) if t == "llm" else (t,), size, {}) for n, (t, size, _) in CATALOG.items()} \
+            if available else None
+        return BackendInventory(loaded=loaded, max_models={"llm": 2, "embedding": 2, "reranking": 2}, gpus=gpus,
+                                available=listed, version=self.version)
+
+    def loaded_models(self):
+        return {n: {"pid": e["pid"], "pinned": e["pinned"]} for n, e in self.loaded.items()}
+
+    def is_loaded(self, model):
+        return model.removeprefix("user.") in self.loaded
+
+    def load(self, *, model_name, recipe_options, timeout, save_options=True):
+        name = model_name.removeprefix("user.")
+        self.events.append(("load", name, dict(recipe_options), save_options, gpu_gate.current_owner()))
+        if self.on_load:
+            self.on_load(name)
+        if name in self.fail_load:
+            raise LlmAPIError("HTTP 500", status=500, detail='{"error": {"message": "llama-server failed"}}')
+        if name in self.wipe_on:
+            self.loaded.clear()
+        self.add(name)
+        self.loaded[name]["options"] = dict(recipe_options)
+
+    def unload(self, *, model, timeout=60.0):
+        name = model.removeprefix("user.")
+        self.events.append(("unload", name, gpu_gate.current_owner()))
+        if name not in self.loaded:
+            raise LlmAPIError("HTTP 404", status=404)
+        del self.loaded[name]
+
+    def pin(self, *, model, pinned=True, timeout=30.0):
+        self.events.append(("pin", model, pinned))
+        if model in self.fail_pin or model not in self.loaded:
+            raise LlmAPIError("HTTP 400", status=400)
+        self.loaded[model]["pinned"] = pinned
+
+    def verify(self, *, model, kind):
+        self.events.append(("verify", model, kind))
+
+    def busy(self):
+        if self.on_busy:         # 拿到閘門那一刻（held_backend 進門時先問後端忙不忙）
+            self.on_busy()
+        return False
+
+    def recent_trouble(self, window_seconds):
+        return self.trouble
+
+    def of(self, kind):
+        return [e for e in self.events if e[0] == kind]
+
+
+class ResidencyTestBase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        gpu_gate._GPU_LOCK = asyncio.Lock()
+        gpu_gate._holder = None
+        tmp = tempfile.mkdtemp()
+        self.tmp = Path(tmp)
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for target, name, value in ((gpu_gate, "CROSS_PROCESS_LOCK_PATH", os.path.join(tmp, "gpu.lock")),):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        owner_alerts.reset()
+        self.addCleanup(owner_alerts.reset)
+        self.alerts: list[owner_alerts.Alert] = []
+        owner_alerts.set_listener(self.alerts.append)
+        llm_settings._reset_replacements()
+        self.addCleanup(llm_settings._reset_replacements)
+        self.config_path = self.tmp / "llm_runtime_config.json"
+        self.state_path = str(self.tmp / "model_residency.json")
+        self.stamp = time.time()
+        self.write_config(BASE_CONFIG)
+        self.backend = FakeLemonade(self)
+        self.replies: list[tuple] = []
+        self.svc = self.service()
+        self.t = 1000.0
+        self.now = NOON
+        self.residency = self.make()
+
+    def make(self, **kwargs) -> ModelResidency:
+        settings = kwargs.pop("settings", ModelResidencySettings())
+        return ModelResidency(self.svc, path=self.state_path, settings=settings, clock=lambda: self.t,
+                              now=lambda: self.now, **kwargs)
+
+    def service(self) -> LLMService:
+        svc = LLMService.__new__(LLMService)
+        svc.settings = llm_service.LLM_SERVICE_SETTINGS.model_copy(update={"llm_runtime_model_path": str(self.config_path)})
+        svc._load_runtime_config_cached = lambda: load_llm_runtime_config(self.config_path)  # type: ignore[method-assign]
+        svc._client = SimpleNamespace(admin=self.backend)
+        svc.base_url = "http://backend.test"
+
+        async def probe_chat(target, **kwargs):
+            self.replies.append((target, kwargs))
+            self.backend.events.append(("reply", target))
+            return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_per_second": 40.0}}
+        svc._probe_chat = probe_chat  # type: ignore[method-assign]
+        return svc
+
+    def write_config(self, data):
+        self.config_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.stamp += 2
+        os.utime(self.config_path, (self.stamp, self.stamp))
+        hot_files.forget(self.config_path)
+        self.addCleanup(hot_files.forget, self.config_path)
+
+    def resident(self, *names):
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["backends"]["lemonade"]["resident_models"] = list(names)
+        self.write_config(data)
+
+    def state(self):
+        return runtime_file.load(self.state_path)
+
+    def sent(self, severity=None, key=None):
+        return [a for a in self.alerts if a.kind == model_residency.ALERT_KIND
+                and (severity is None or a.severity == severity) and (key is None or a.key == key)]
+
+
+class NothingCheckedTests(ResidencyTestBase):
+    async def test_nothing_checked_loads_nothing_and_says_nothing(self):
+        self.backend.add("Main")
+        await self.residency.tick()
+        self.assertEqual([], [e for e in self.backend.events if e[0] in ("load", "pin")])
+        self.assertEqual([], self.alerts)
+        self.assertEqual("ok", self.residency.status().level)
+
+    def test_the_test_process_uses_a_temporary_state_file(self):
+        self.assertNotEqual(model_residency.RESIDENCY_FILE, runtime_path("model_residency.json"))
+
+
+class PinTests(ResidencyTestBase):
+    async def test_present_but_unpinned_is_pinned_and_recorded(self):
+        self.resident("OCR")
+        self.backend.add("OCR")
+        await self.residency.tick()
+        self.assertTrue(self.backend.loaded["OCR"]["pinned"])
+        self.assertEqual(["OCR"], self.state()["pinned_by_bot"])
+
+    async def test_a_failed_pin_is_not_retried_for_the_same_process_but_is_for_a_new_one(self):
+        self.resident("OCR")
+        self.backend.add("OCR")
+        self.backend.fail_pin.add("OCR")
+        await self.residency.tick()
+        await self.residency.tick()
+        self.assertEqual(1, len(self.backend.of("pin")))
+        self.backend.fail_pin.clear()
+        self.backend.add("OCR")      # 行程換了
+        await self.residency.tick()
+        self.assertTrue(self.backend.loaded["OCR"]["pinned"])
+
+    async def test_the_stopped_model_is_not_pinned_while_stopped(self):
+        self.resident("OCR")
+        self.backend.add("OCR")
+        runtime_file.save(self.state_path, {"stopped": {"kind": "verify", "model": "OCR", "reason": "算不出來"}})
+        await self.make().tick()
+        self.assertEqual([], self.backend.of("pin"))
+
+
+class ReloadTests(ResidencyTestBase):
+    async def test_absent_less_than_two_minutes_waits_then_loads_without_saving_then_pins(self):
+        self.resident("OCR")
+        self.backend.add("Main")
+        self.backend.add("Emb")
+        await self.residency.tick()
+        self.assertEqual([], self.backend.of("load"), "剛不見：躲換模型那幾十秒")
+        self.t += 130
+        seen_attempt = []
+        self.backend.on_load = lambda name: seen_attempt.append(runtime_file.load(self.state_path).get("attempt"))
+        await self.residency.tick()
+        [load] = self.backend.of("load")
+        self.assertEqual(("OCR", False, "models:residency"), (load[1], load[3], load[4]), "不存進後端、拿著閘門")
+        self.assertNotIn("pinned", load[2], "載入不帶釘選")
+        self.assertEqual("vulkan1", load[2]["llamacpp_device"], "讀字模型照 ocr_load_options 載")
+        self.assertEqual("OCR", seen_attempt[0]["model"], "送出前檔裡已經記了正在載")
+        self.assertTrue(self.backend.loaded["OCR"]["pinned"], "重讀設定檔、還在清單上才釘")
+        state = self.state()
+        self.assertIsNone(state.get("attempt"))
+        self.assertIn("OCR", state["footprints"])
+        self.assertEqual({"amd:A": 0.0, "amd:B": 2.4}, state["footprints"]["OCR"]["gpus"])
+        self.assertEqual("bot", state["footprints"]["OCR"]["how"])
+        self.assertTrue(any("已自己載回" in a.text for a in self.sent("info")))
+
+    async def test_waits_without_dm_in_maintenance_or_after_backend_trouble(self):
+        self.resident("OCR")
+        self.backend.add("Main")
+        await self.residency.tick()
+        self.t += 600
+        self.now = datetime(2026, 12, 7, 5, 0, tzinfo=APP_TZ)
+        await self.residency.tick()
+        self.now = NOON
+        self.backend.trouble = "2 分鐘前有請求回報後端壞了"
+        await self.residency.tick()
+        self.assertEqual([], self.backend.of("load"))
+        self.assertEqual([], self.alerts)
+
+    async def test_one_load_per_tick_smallest_first(self):
+        self.resident("RR", "RRsmall")
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual(["RRsmall"], [e[1] for e in self.backend.of("load")])
+
+    async def test_a_failed_load_stops_everything_and_survives_a_restart(self):
+        self.resident("RRsmall")
+        self.backend.add("Main")
+        self.backend.fail_load.add("RRsmall")
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        [stop] = self.sent("error", model_residency.STOPPED_KEY)
+        self.assertIn("RRsmall", stop.text)
+        self.assertEqual("load", self.state()["stopped"]["kind"])
+        self.t += 600
+        await self.residency.tick()
+        self.assertEqual(1, len(self.backend.of("load")), "停用後不再載")
+        owner_alerts.reset()
+        owner_alerts.set_listener(self.alerts.append)
+        self.alerts.clear()
+        again = self.make()
+        await again.tick()
+        await again.tick()
+        self.assertEqual(1, len(self.sent("error", model_residency.STOPPED_KEY)), "重啟後還在停用：發一次")
+        self.assertEqual(1, len(self.backend.of("load")))
+
+    async def test_a_load_that_wipes_the_others_counts_as_failure_and_reloads_them(self):
+        self.resident("RRsmall")
+        self.backend.add("Main")
+        self.backend.add("Emb")
+        self.backend.wipe_on.add("RRsmall")
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual("wiped", self.state()["stopped"]["kind"])
+        self.assertEqual(sorted(["Emb", "Main"]), sorted(self.state()["stopped"]["vanished"]))
+        self.assertIn("Main", self.backend.loaded, "跟著不見的載回來")
+        self.assertIn("Emb", self.backend.loaded)
+        self.assertNotIn("RRsmall", self.backend.loaded, "這次載的卸掉")
+        self.assertNotIn("RRsmall", self.state().get("footprints") or {}, "清空那次不記佔用")
+
+    async def test_an_attempt_left_behind_stops_the_next_instance(self):
+        self.resident("OCR")
+        runtime_file.save(self.state_path, {"attempt": {"op": "load", "model": "OCR", "phase": "load", "at": "x"}})
+        residency = self.make()
+        await residency.tick()
+        self.assertEqual("interrupted", self.state()["stopped"]["kind"])
+        self.assertIsNone(self.state().get("attempt"))
+        self.assertEqual(1, len(self.sent("error", model_residency.STOPPED_KEY)))
+
+
+class SlotAndVramTests(ResidencyTestBase):
+    async def test_a_non_role_model_does_not_take_the_slot_the_absent_main_model_needs(self):
+        self.resident("Gemma")
+        self.backend.add("OCR")
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual([], self.backend.of("load"))
+        [warn] = self.sent("warning", "Gemma")
+        self.assertIn("Main", warn.text)
+        self.t += 60
+        await self.residency.tick()
+        self.assertEqual(1, len(self.sent("warning", "Gemma")), "原因沒變不再私訊")
+
+    def test_slot_rules(self):
+        cfg = load_llm_runtime_config(self.config_path)
+        self.backend.add("Main")
+        inv = self.backend.inventory(available=True)
+        self.assertIsNone(model_residency.slot_block("OCR", "llm", inv, cfg))
+        self.backend.add("OCR", pinned=True)
+        self.backend.loaded["Main"]["pinned"] = False
+        inv = self.backend.inventory(available=True)
+        self.assertIn("擠掉", model_residency.slot_block("Gemma", "llm", inv, cfg))
+        del self.backend.loaded["Main"]
+        inv = self.backend.inventory(available=True)
+        self.assertIn("佔掉 Main", model_residency.slot_block("Gemma", "llm", inv, cfg), "設定檔要用的不在也佔一格")
+        unlimited = BackendInventory(loaded=inv.loaded, max_models={"llm": -1}, available=inv.available)
+        self.assertIsNone(model_residency.slot_block("Gemma", "llm", unlimited, cfg))
+        only_rr = dict(BASE_CONFIG, model="OCR", ambient_model=None, personality_model=None, ocr_model=None,
+                       backends={"lemonade": dict(BASE_CONFIG["backends"]["lemonade"], ocr_load_options={})})
+        cfg2 = llm_settings.LLMRuntimeConfig.model_validate(only_rr)
+        self.assertIn("全被釘住", model_residency.slot_block("Gemma", "llm", inv, cfg2), "不是角色的不能把一類釘滿")
+
+    def test_vram_measured_versus_file_size(self):
+        self.backend.add("Main")
+        inv = self.backend.inventory(available=True)     # 兩張卡各剩 7.87
+        valid = {"gpus": {"amd:A": 1.0, "amd:B": 1.0}, "gpu_set": list(CARDS), "options": "fp", "version": "2026.50.7"}
+        ok = model_residency.vram_check("Gemma", inv, footprint=valid, fingerprint="fp", options=None, size_gb=14.4,
+                                        recalled=False, margin=0.5)
+        self.assertIsNone(ok.block, "量過的照量到的")
+        self.assertTrue(ok.measured)
+        moved = dict(valid, gpu_set=["amd:C", "amd:D"])
+        stale = model_residency.vram_check("Big", inv, footprint=dict(moved, gpus={"amd:A": 1.0, "amd:B": 1.0}),
+                                           fingerprint="fp", options=None, size_gb=20.0, recalled=False, margin=0.5)
+        self.assertIn("沒量過", stale.block, "卡號對不上：當沒量過、照檔案大小擋下")
+        self.assertFalse(stale.wait)
+        one = model_residency.vram_check("OCR", inv, footprint=None, fingerprint="fp",
+                                         options={"llamacpp_device": "vulkan1"}, size_gb=8.0, recalled=False, margin=0.0)
+        self.assertIn("只放一張卡", one.block)
+        both = model_residency.vram_check("OCR", inv, footprint=None, fingerprint="fp", options=None, size_gb=8.0,
+                                          recalled=False, margin=0.0)
+        self.assertIsNone(both.block, "兩張合計放得下")
+        role = model_residency.vram_check("Main", inv, footprint=None, fingerprint="fp", options=None, size_gb=32.5,
+                                          recalled=True, margin=0.0)
+        self.assertTrue(role.wait, "請求會叫回來的角色沒量過：只等")
+        unknown = BackendInventory(loaded=inv.loaded, gpus_supported=False, available=inv.available)
+        self.assertFalse(model_residency.vram_check("OCR", unknown, footprint=None, fingerprint="fp", options=None,
+                                                    size_gb=2.1, recalled=False, margin=0.0).tight(1.0),
+                         "剩多少算不出來不算快滿")
+
+    def test_only_the_cards_a_model_uses_count(self):
+        """照線上的擺法：第一張卡剩 0.9、第二張剩 0.08。量過只佔第一張的重排放得下；讀字模型不在時第二張剩 2.57，量過要 2.47
+        的讀字模型放得下（剩約 0.1，快滿）；沒量過、只放一張卡的照檔案大小也放得下（不知道是哪一張，有一張放得下就算）。"""
+        def inventory(free_a, free_b):
+            gpus = (GpuMemory("amd:A", "card", 15.87 - free_a, 15.87), GpuMemory("amd:B", "card", 15.87 - free_b, 15.87))
+            return BackendInventory(loaded={}, gpus=gpus, version="2026.50.7")
+
+        def measured(a, b):
+            return {"gpus": {"amd:A": a, "amd:B": b}, "gpu_set": list(CARDS), "options": "fp", "version": "2026.50.7"}
+        crowded = inventory(2.48, 0.08)
+        rerank = model_residency.vram_check("RR", crowded, footprint=measured(0.4, 0.0), fingerprint="fp", options=None,
+                                           size_gb=0.6, recalled=True, margin=0.5)
+        self.assertIsNone(rerank.block, "第二張卡快滿不擋只用第一張的")
+        self.assertAlmostEqual(2.08, rerank.left_gb, places=2)
+        ocr_gone = inventory(0.90, 2.57)
+        ocr = model_residency.vram_check("OCR", ocr_gone, footprint=measured(0.0, 2.47), fingerprint="fp", options=None,
+                                        size_gb=2.11, recalled=False, margin=0.0)
+        self.assertIsNone(ocr.block)
+        self.assertTrue(ocr.tight(1.0))
+        by_size = model_residency.vram_check("OCR", ocr_gone, footprint=None, fingerprint="fp",
+                                            options={"llamacpp_device": "vulkan1"}, size_gb=2.11, recalled=False,
+                                            margin=0.0)
+        self.assertIsNone(by_size.block, "沒量過：剩最多的那張放得下就算")
+        self.assertAlmostEqual(0.46, by_size.left_gb, places=2)
+        blocked = model_residency.vram_check("RR", crowded, footprint=measured(0.4, 0.0), fingerprint="fp", options=None,
+                                            size_gb=0.6, recalled=True, margin=2.5)
+        self.assertIn("放不下", blocked.block)
+        self.assertTrue(blocked.wait, "量過的放不下也照角色：請求會叫回來的只等、不私訊")
+
+    async def test_the_ocr_model_comes_back_with_the_live_layout(self):
+        """主模型、向量、重排都在，讀字模型不見：第二張卡剩約 2.6，照檔案大小載回；量過之後再不見照量到的也載回；都不私訊。"""
+        self.resident("OCR")
+        for name in ("Main", "Emb", "RR"):
+            self.backend.add(name)
+        self.backend.base = 5.5
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual(["OCR"], [e[1] for e in self.backend.of("load")])
+        self.assertEqual({"amd:A": 0.0, "amd:B": 2.4}, self.state()["footprints"]["OCR"]["gpus"])
+        del self.backend.loaded["OCR"]
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual(["OCR", "OCR"], [e[1] for e in self.backend.of("load")], "照量到的也放得下")
+        self.assertEqual([], self.sent("warning"))
+        self.assertTrue(any("快滿了" in a.text for a in self.sent("info")), "快滿了照樣標出來")
+
+    async def test_a_full_second_card_does_not_block_a_model_on_the_first(self):
+        """讀字模型在、第二張卡剩約 0.1：只放第一張卡的重排照檔案大小、照量到的都載得回來，不私訊。"""
+        self.resident("RR1")
+        for name in ("Main", "Emb", "OCR"):
+            self.backend.add(name)
+        self.backend.base = 5.97
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual({"amd:A": 0.4, "amd:B": 0.0}, self.state()["footprints"]["RR1"]["gpus"])
+        del self.backend.loaded["RR1"]
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual(["RR1", "RR1"], [e[1] for e in self.backend.of("load")])
+        self.assertEqual([], self.sent("warning"))
+
+    async def test_a_recalled_role_that_does_not_fit_by_file_size_only_waits(self):
+        self.resident("Main")
+        await self.residency.tick()
+        self.t += 130
+        await self.residency.tick()
+        self.assertEqual([], self.backend.of("load"))
+        self.assertEqual([], self.sent("warning"), "請求會叫回來：不私訊")
+
+
+class SeenAndWipeTests(ResidencyTestBase):
+    async def test_a_model_that_appears_is_measured_and_a_vanishing_one_is_not(self):
+        self.resident("OCR")
+        self.backend.add("OCR")
+        await self.residency.tick()
+        self.backend.add("Emb")
+        await self.residency.tick()
+        self.assertEqual({"amd:A": 0.4, "amd:B": 0.4}, {k: round(v, 3) for k, v in self.state()["footprints"]["Emb"]["gpus"].items()})
+        self.assertEqual("seen", self.state()["footprints"]["Emb"]["how"])
+        del self.backend.loaded["Emb"]
+        self.backend.base += 3.0          # 別的東西佔了卡
+        await self.residency.tick()
+        self.assertEqual(["Emb"], list(self.state()["footprints"]), "消失的方向不量")
+
+    async def test_two_models_vanishing_together_means_wait_ten_minutes(self):
+        self.resident("RRsmall")
+        self.backend.add("Main")
+        self.backend.add("Emb")
+        self.backend.add("RRsmall")
+        await self.residency.tick()
+        self.backend.loaded.clear()
+        await self.residency.tick()
+        self.t += 300
+        await self.residency.tick()
+        self.assertEqual([], self.backend.of("load"), "十分鐘內不載")
+        self.t += 400
+        await self.residency.tick()
+        self.assertEqual(["RRsmall"], [e[1] for e in self.backend.of("load")])
+        self.assertTrue(any("同時不見" in a.text for a in self.sent("info")))
+
+
+class OwnershipTests(ResidencyTestBase):
+    async def test_bot_pins_the_config_no_longer_wants_are_released_owner_pins_untouched(self):
+        self.backend.add("Gemma", pinned=True)
+        self.backend.add("Tiny", pinned=True)
+        runtime_file.save(self.state_path, {"pinned_by_bot": ["Gemma"]})
+        await self.residency.tick()
+        self.assertFalse(self.backend.loaded["Gemma"]["pinned"])
+        self.assertTrue(self.backend.loaded["Tiny"]["pinned"], "群主自己釘的不碰")
+        self.assertEqual([], self.state()["pinned_by_bot"])
+        self.assertEqual(1, len([a for a in self.sent("info") if "解除釘選" in a.text]))
+
+    async def test_a_hand_edit_of_roles_is_told_once(self):
+        cfg = load_llm_runtime_config(self.config_path)
+        runtime_file.save(self.state_path, {"written": {**ModelResidency.written_now(cfg), "at": "2026-12-07T11:00:00+08:00"}})
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["model"] = "Gemma"
+        self.write_config(data)
+        self.backend.add("Main")
+        await self.residency.tick()
+        await self.residency.tick()
+        edits = [a for a in self.sent("info") if "不是從主控台改的" in a.text]
+        self.assertEqual(1, len(edits))
+        self.assertIn("主模型從 Main 變成 Gemma", edits[0].text)
+
+
+class LookAndResumeTests(ResidencyTestBase):
+    async def test_look_keeps_the_stop_and_resume_clears_it(self):
+        self.resident("OCR")
+        runtime_file.save(self.state_path, {"stopped": {"kind": "load", "model": "OCR", "reason": "載不進來"}})
+        residency = self.make()
+        owner_alerts.emit(model_residency.ALERT_KIND, model_residency.STOPPED_KEY, "停用")
+        looked = await residency.look()
+        self.assertFalse(looked.ok)
+        self.assertIn("停用中", looked.text)
+        self.assertIsNotNone(self.state().get("stopped"))
+        self.assertEqual([], self.backend.events, "只看：不載、不釘")
+        resumed = await residency.resume()
+        self.assertIsNone(self.state().get("stopped"))
+        self.assertEqual([], owner_alerts.active(kind=model_residency.ALERT_KIND))
+        self.assertTrue(resumed.untested, "還不在：寫「沒測到」不寫成壞")
+        await residency.tick()
+        self.assertEqual(["OCR"], [e[1] for e in self.backend.of("load")], "解除後不用再等兩分鐘")
+
+
+class InGateTests(ResidencyTestBase):
+    async def test_the_gate_reached_after_four_does_not_load(self):
+        """03:59:50 守門都過、等閘門等到 04:00 之後：閘門裡再看一次，不載（人格萃取已經開始用主模型）。"""
+        self.resident("OCR")
+        self.backend.add("Main")
+        await self.residency.tick()
+        self.t += 130
+        self.now = datetime(2026, 12, 7, 3, 59, 50, tzinfo=APP_TZ)
+        self.backend.on_busy = lambda: setattr(self, "now", datetime(2026, 12, 7, 4, 0, 30, tzinfo=APP_TZ))
+        await self.residency.tick()
+        self.assertEqual([], self.backend.of("load"))
+        self.assertIn("維護時段", self.residency.describe("OCR"))
+
+    async def test_cleanup_loads_the_main_model_last_even_without_sizes(self):
+        """收拾時讀不到清單（檔案大小都不知道）：主模型照樣最後載回，不照 dict 的順序先載它。"""
+        for name in ("Main", "Emb", "OCR"):
+            self.backend.add(name)
+        before = self.backend.inventory()          # 沒要清單：檔案大小都不知道
+        self.backend.loaded.clear()
+        async with self.svc.held_backend("models:test", gate_seconds=5, settings=self.residency.settings) as session:
+            restored, _ = await self.residency._restore(session, before, [])
+        self.assertTrue(restored)
+        reloads = [e[1] for e in self.backend.of("load")]
+        self.assertEqual({"Main", "Emb", "OCR"}, set(reloads))
+        self.assertEqual("Main", reloads[-1], reloads)
+
+    async def test_the_ocr_model_is_checked_with_a_picture_by_its_load_options(self):
+        """照 ocr_load_options 決定要不要讀小白圖（不照現在的 ocr_model）：讀字模型讀圖，別顆照類型送最小請求、不讀圖。"""
+        picture = [{"role": "user", "content": [{"type": "text", "text": "小白圖"}]}]
+        asked = []
+
+        async def ocr_probe():
+            asked.append(1)
+            return picture
+        self.resident("OCR", "RRsmall")
+        self.backend.add("Main")
+        residency = self.make(ocr_probe=ocr_probe)
+        await residency.tick()
+        self.t += 130
+        await residency.tick()
+        await residency.tick()
+        self.assertEqual(["RRsmall", "OCR"], [e[1] for e in self.backend.of("load")])
+        self.assertEqual([picture], [kwargs["messages"] for target, kwargs in self.replies if target == "OCR"])
+        self.assertIn(("verify", "RRsmall", "reranking"), self.backend.events)
+        self.assertEqual(1, len(asked), "只有讀字模型要那張圖")
+
+
+class RetestTests(ResidencyTestBase):
+    async def test_only_the_stop_alert_lifts_the_stop(self):
+        """格子全被釘住、某顆先不載的那幾則按「重新偵測」只看現況：原因跟停用無關，不能順手放掉停用。"""
+        self.resident("OCR")
+        runtime_file.save(self.state_path, {"stopped": {"kind": "load", "model": "OCR", "reason": "載不進來"}})
+        residency = self.make()
+        looked = await residency.retest("slots_llm")
+        self.assertFalse(looked.ok)
+        self.assertIsNotNone(self.state().get("stopped"), "格子那則不解除停用")
+        self.assertIsNotNone(residency.stopped())
+        await residency.retest(model_residency.STOPPED_KEY)
+        self.assertIsNone(self.state().get("stopped"))
+        runtime_file.save(self.state_path, {"stopped": {"kind": "load", "model": "OCR", "reason": "載不進來"}})
+        residency = self.make()
+        await residency.retest("*")
+        self.assertIsNone(self.state().get("stopped"), "面板那一列沒有警報時（*）也解除")
+
+
+if __name__ == "__main__":
+    unittest.main()

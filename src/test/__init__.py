@@ -78,6 +78,11 @@ if _TEST_RUN:
 
     _llm_settings._BLOCK_REAL_WRITES = True
 
+    # 模型常駐的執行狀態（停用、正在做、量到的佔用、bot 釘過的）也換到暫存檔：漏了替身的測試不會改到正式的停用狀態
+    from services import model_residency as _model_residency  # noqa: E402
+
+    _model_residency.RESIDENCY_FILE = str(Path(_lock_dir) / "model_residency.json")
+
     from services import claude_usage as _claude_usage  # noqa: E402
 
     _claude_usage.BILLING_PATH = str(Path(_lock_dir) / "claude_billing.json")

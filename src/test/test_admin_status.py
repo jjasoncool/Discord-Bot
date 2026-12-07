@@ -186,7 +186,7 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("owner:status:collapse", ids)
         for action in ("refresh1", "all1", "details1", "maintenance1"):
             self.assertIn(f"owner:status:{action}", ids, "按鈕記得面板是展開的")
-        self.assertIn("owner:panel:1:gpu_lock:*", ids, "放得下的前幾項帶重測按鈕、記得面板是展開的")
+        self.assertIn("owner:panel:1:lemonade:*", ids, "放得下的前幾項帶重測按鈕、記得面板是展開的")
         self.assertEqual(view.children[0].accent_colour, discord.Color.green())
         components = view.to_components()
         self.assertLessEqual(view._total_children, 40)

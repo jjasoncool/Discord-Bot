@@ -8,7 +8,8 @@
   - Claude 的清單：「是不是 Claude」完全比對清單裡的名字（名稱帶 claude 的本地模型不算、大小寫不同不算），設定讀不到
     當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
   - 角色（`model_roles`）：每顆模型擔任哪些工作；人格萃取空著算主模型的、插話空著不算角色、`user.` 前綴不分兩顆
-  - 載入參數（`load_options_for`）：`ocr_load_options` 有的照那份、其次 `model_load_options`，名稱照比對鍵、回複本
+  - 載入參數（`load_options_for`）：`ocr_load_options` 有的照那份、其次 `model_load_options`，名稱照比對鍵、回複本；
+    `ocr_load_options` 有它的照讀字模型的載法（`loads_as_ocr`）
   - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
   - 本地模型的名稱比對（`model_key`）：前後空白與 `user.` 前綴不算差別（設定檔寫帶 `user.` 的、後端回不帶的）；
     後端狀態的查詢（`find_loaded`、`is_loaded`）照它比
@@ -18,6 +19,8 @@
     換名之後被改回只標 `overwritten`、不算沒寫；測試行程寫正式路徑直接丟錯；測試行程的備份目錄不在正式的 /logs
   - 換下來的模型（`replaced_model`）：主模型那幾欄換下來的轉給新主模型（照著鏈找到最後一顆、繞圈不卡住、不設期限），
     讀字清空、審核換掉記墓碑（不送）；又變回角色或進了換入清單就刪紀錄；兩個路徑各記各的
+  - 常駐清單（`resident_models`）：跟換入清單重疊（`user.` 前綴不同也算）整份不採用；同一顆兩份載入參數不採用；
+    Claude 的模型進常駐不採用；`resident_models()` 照目前後端、去重
   - 額度分配（`claude.budget`）：沒寫照預設；負的、無限大、每人上限或兩份起點比總額大、門檻不在 0～1 或沒排好整份不採用；
     不認得的欄位不採用、記警告，其他欄位照常生效；`claude` 段多了舊版不認得的欄位照樣讀得進來；環境變數只放兩把金鑰
 """
@@ -338,6 +341,28 @@ class ReplacedModelTests(unittest.TestCase):
         self.assertIsNone(llm_settings.replaced_model("main-model", path=other))
 
 
+class ResidentModelsConfigTests(unittest.TestCase):
+    def lemonade(self, **profile):
+        return LLMRuntimeConfig.model_validate({**GOOD, "backends": {"lemonade": profile}})
+
+    def test_resident_and_swap_in_cannot_overlap_even_with_a_different_prefix(self):
+        with self.assertRaises(ValueError):
+            self.lemonade(swap_in_models=["user.small"], resident_models=["small"])
+        cfg = self.lemonade(swap_in_models=["user.small"], resident_models=["ocr", " ocr", "other"])
+        self.assertEqual(["ocr", "other"], cfg.resident_models(), "去重、照原順序")
+
+    def test_one_model_cannot_have_both_sets_of_load_options(self):
+        ocr = {"llamacpp_device": "vulkan1", "merge_args": False}
+        with self.assertRaises(ValueError):
+            LLMRuntimeConfig.model_validate({**GOOD, "ocr_model": "ocr", "backends": {"lemonade": {
+                "model_load_options": {"user.ocr": {"ctx_size": 1}}, "ocr_load_options": {"ocr": ocr}}}})
+
+    def test_a_claude_model_cannot_be_resident(self):
+        with self.assertRaises(ValueError):
+            LLMRuntimeConfig.model_validate({**GOOD, "claude": {"models": {"claude-x-1": PRICE}},
+                                             "backends": {"lemonade": {"resident_models": ["claude-x-1"]}}})
+
+
 class ModelKeyTests(unittest.TestCase):
     def test_prefix_and_spaces_do_not_make_two_names_different(self):
         self.assertEqual(model_key(" user.Small-7B "), "Small-7B")
@@ -382,6 +407,9 @@ class LoadOptionsTests(unittest.TestCase):
         self.assertIsNone(cfg.load_options_for(None))
         cfg.load_options_for("ocr")["ctx_size"] = 1
         self.assertEqual(8192, cfg.load_options_for("ocr")["ctx_size"], "回的是複本")
+        self.assertTrue(cfg.loads_as_ocr("ocr"), "照讀字模型的載法：驗的時候讀小白圖")
+        self.assertFalse(cfg.loads_as_ocr("main-model"))
+        self.assertFalse(cfg.loads_as_ocr(None))
 
 
 class ClaudeListTests(unittest.TestCase):

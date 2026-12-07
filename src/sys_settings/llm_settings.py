@@ -264,11 +264,16 @@ class BackendProfile(BaseModel):
     `ocr_load_options`：讀字模型（頂層的 `ocr_model`）的載入參數，key 是那顆模型的名稱、value 是 Lemonade 的載入參數。
       只給開關 `ocr_autoload_mode` 開著時每分鐘的檢查把它載回用（`LLMService.load_ocr_model`，不存進後端的設定）；
       請求路徑不看它。這版後端載入失敗會把全部模型卸掉，所以設定檔驗證擋寫錯的（見 `_ocr_load_options_are_safe`）。
+
+    `resident_models`：群主勾的常駐模型（名稱照後端清單的 id）：bot 載著、釘選，不見了滿兩分鐘自己載回（`services.model_residency`）。
+      主控台「模型」勾選與取消會改這一欄（只改這一欄的那幾行），群主手改也照樣生效。跟換入清單不能重疊（設定檔驗證擋：
+      換入用完就卸掉、兩分鐘後常駐又載回來）。放在後端的 profile 裡：常駐是那家後端的能力，名稱也是那家的。
     """
 
     extra_body: dict[str, Any] = Field(default_factory=dict)
     model_load_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
     swap_in_models: list[str] = Field(default_factory=list)
+    resident_models: list[str] = Field(default_factory=list)
     ocr_load_options: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
@@ -527,6 +532,45 @@ class LLMRuntimeConfig(BaseModel):
                     return dict(options)
         return None
 
+    def loads_as_ocr(self, name: str | None) -> bool:
+        """這顆照讀字模型的載法載（`ocr_load_options` 有它）：確認能算時讀一張小白圖。照載法、不照現在的 `ocr_model`：
+        換讀字模型時設定檔要驗過才寫，驗的那一刻 `ocr_model` 還是舊的；清空讀字模型之後再勾它也一樣。"""
+        profile = self.backends.get(self.backend)
+        key = model_key(name)
+        return bool(key) and profile is not None and key in {model_key(listed) for listed in profile.ocr_load_options}
+
+    def resident_models(self) -> list[str]:
+        """目前後端那份常駐清單（照設定檔寫的名字，經 `model_key` 去重、照原順序）。"""
+        profile = self.backends.get(self.backend)
+        seen: set[str] = set()
+        names = []
+        for name in (profile.resident_models if profile is not None else []):
+            key = model_key(name)
+            if key and key not in seen:
+                seen.add(key)
+                names.append(name.strip())
+        return names
+
+    @model_validator(mode="after")
+    def _resident_models_are_not_swapped_in(self) -> "LLMRuntimeConfig":
+        """常駐與換入互相矛盾（換入用完就卸掉、兩分鐘後常駐又載回來）：同一顆兩邊都有就整份不採用、沿用上次讀到的。"""
+        for backend, profile in self.backends.items():
+            swap = {model_key(name) for name in profile.swap_in_models}
+            both = sorted(name for name in profile.resident_models if model_key(name) in swap)
+            if both:
+                raise ValueError(f"backends.{backend}.resident_models 不可放換入清單（swap_in_models）的模型：{both}")
+        return self
+
+    @model_validator(mode="after")
+    def _one_set_of_load_options_per_model(self) -> "LLMRuntimeConfig":
+        """同一顆在 `model_load_options` 與 `ocr_load_options` 都有參數：請求路徑推前者、常駐照後者載，兩份不同後端會一直重載。"""
+        for backend, profile in self.backends.items():
+            ocr = {model_key(name) for name in profile.ocr_load_options}
+            both = sorted(name for name in profile.model_load_options if model_key(name) in ocr)
+            if both:
+                raise ValueError(f"backends.{backend} 的 model_load_options 與 ocr_load_options 不可都有同一顆：{both}")
+        return self
+
     @model_validator(mode="after")
     def _claude_models_stay_out_of_local_fields(self) -> "LLMRuntimeConfig":
         """Claude 的模型填進本地模型的欄位（主模型、插話、讀字…、載入選項、換入清單）就是寫錯：bot 會拿它去叫本地後端，
@@ -534,7 +578,8 @@ class LLMRuntimeConfig(BaseModel):
         claude = {model_key(name) for name in self.claude.models}
         local = set(self.model_roles())
         for profile in self.backends.values():
-            for names in (profile.model_load_options, profile.swap_in_models, profile.ocr_load_options):
+            for names in (profile.model_load_options, profile.swap_in_models, profile.ocr_load_options,
+                          profile.resident_models):
                 local.update(model_key(name) for name in names)
         wrong = sorted(claude.intersection(local))
         if wrong:
@@ -1074,6 +1119,19 @@ class ModelResidencySettings(BaseSettings):
     verify_timeout_seconds: float = 60.0
     #: 等閘門最多等多久（秒）：等不到這次不做（主控台回「顯示卡忙」、每分鐘的檢查略過這一輪）
     gate_seconds: float = 120.0
+    #: 每分鐘的檢查多久一輪；勾著的不在滿多久才自己載回（躲換入審核模型、換主模型那幾十秒的不在）
+    check_seconds: float = 60.0
+    absent_seconds: float = 120.0
+    #: 後端最近壞過（自癒）多久內不自己載；外面清空過（兩顆以上同時不見）多久內不自己載
+    quiet_seconds: float = 1800.0
+    wipe_quiet_seconds: float = 600.0
+    #: 顯示卡放不放得下：它用到的每張卡除了它要的之外至少還要留多少（GiB）。預設不留：放哪幾顆是群主決定，bot 只擋放不下的
+    #: （讀字模型載完那張卡只剩約 0.1 GiB，照樣正常）
+    vram_margin_gb: float = 0.0
+    #: 載完它用到的卡剩不到這麼多（GiB）算「快滿了」：不擋，只在確認畫面與結果標出來（可能溢到共用記憶體、變慢）
+    vram_tight_gb: float = 1.0
+    #: 量到的佔用要差超過多少（GiB）才改寫
+    footprint_min_change_gb: float = 0.1
 
     model_config = SettingsConfigDict(extra="ignore", frozen=True)
 
@@ -1774,7 +1832,7 @@ def _kept_names(cfg: LLMRuntimeConfig) -> set[str]:
     profile = cfg.backends.get(cfg.backend)
     if profile is not None:
         kept.update(model_key(name) for name in profile.swap_in_models)
-        kept.update(model_key(name) for name in getattr(profile, "resident_models", ()))
+        kept.update(model_key(name) for name in profile.resident_models)
     return kept
 
 

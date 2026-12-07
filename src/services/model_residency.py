@@ -1,0 +1,948 @@
+"""模型常駐：群主勾的模型 bot 一直載著、釘選，不見了自己載回；主控台「模型」的載入、卸載、換角色也在這裡做。
+
+架構定位：服務層（services），不 import discord。依賴 `services.llm_service`（`held_backend` 拿著閘門的後端會話、閘門外唯讀的
+  `backend_inventory`、`pin_model`）、`sys_settings`（設定檔與它的寫入、細項設定、維護時段）、`utils`（runtime 檔、群主通知）、
+  `llm.client.gpu_gate`（閘門現況，被動量佔用時看）。
+  上層：介面層 `commands.owner_alert_commands`（建一份、每分鐘叫 `tick`、登記狀態面板那一項、主控台用的薄方法）、
+  `commands.admin_status`（「全部重測」只看 `look`）。
+  下層：Lemonade 的管理 API（經 `LLMService`）、設定檔 `llm_runtime_config.json`、`settings/runtime/model_residency.json`。
+
+介面：
+- `ModelResidency(llm, ocr_probe=, path=, settings=, clock=, now=)`（`ocr_probe` 給驗讀字模型的那題）：
+  `tick(want_snapshot=)` → `ResidencyTick`（每分鐘一輪；None＝操作鎖被拿著、這輪略過）；`look()`（只看、不解除停用）；
+  `retest(key)`（私訊與狀態面板那一列的「重新偵測」：停用那一則解除停用，其他只看）；
+  `resume()`（解除停用：停用那一則的重新偵測、主控台的「解除停用」）；`status()`（狀態面板，只讀）；
+  `describe(model)`（讀圖那一列接的現況）；`busy_with`（正在做的操作）。
+- `is_resident(model)`／`stopped_note(path=)`：讀圖用（現讀設定檔與 runtime 檔）。
+- `ALERT_KIND`、`RESIDENCY_FILE`、`KNOWN_TYPES`；純函式 `slot_block`／`vram_check`／`footprint_valid`／`measure_seen`／`outside_wipe`。
+
+規則：
+- 常駐清單只在設定檔 `backends.<後端>.resident_models`（群主的意圖）；bot 的執行狀態（停用、正在做、量到的佔用、bot 釘過的、
+  bot 最後一次寫設定檔後的樣子）只在 runtime 檔，經 `utils.runtime_file` 讀寫（缺檔或壞檔＝沒停用、沒量過、沒釘過）。
+- 每分鐘的檢查是唯一的輪詢：勾著的在而沒釘就釘；不在滿兩分鐘、守門都過（不在維護時段、後端最近沒壞過、外面沒剛清空、格子、
+  顯示卡）才拿閘門載回，拿到閘門後再看一次維護時段與放不放得下；一輪最多碰一顆，照檔案大小由小到大。
+- 載入一律不存進後端、不帶釘選；載完不論後端回什麼都比對前後（別顆不見或行程換了＝清空）；確認能算（`ocr_load_options` 有它的
+  讀一張小白圖，其他照類型送最小請求）；之後重讀設定檔，
+  還在常駐清單上才釘、記進 `pinned_by_bot`。送出第一個會改後端的請求之前先在 runtime 檔記 `attempt`，記不下就不送；
+  新行程或下一輪看到它還在＝上次做到一半中斷，停用。
+- 每分鐘的檢查載入失敗一次就整個停（`stopped`）、私訊，等群主解除；收拾（卸掉這次載的、載回跟著不見的：照檔案大小由小到大、
+  主模型最後）照做。
+- bot 釘過、設定檔已經不要的（不在常駐清單、也不是任何角色）每分鐘解除釘選；群主自己在後端釘的不碰。設定檔的角色或常駐清單
+  不是 bot 寫的那樣（被手改、被舊內容蓋回）私訊一行、只講一次。
+- 主控台的操作與每分鐘的檢查共用一把操作鎖（不等）：拿不到的那一方這次不做。
+- 停用的警報 key 固定 `stopped`、主控台結果的一行 key `console`、每顆模型的「要群主」key 是模型名稱，互相不會順手解除；
+  「重新偵測」只有停用那一則（面板那一列沒有警報時也算）解除停用，其他幾則只看現況：那幾則的原因跟停用無關。
+
+例外與決策：
+- 失敗一次全部停：後端載入失敗會把全部模型清掉；只停那一顆的話下一輪載下一顆、再清空一次。被清掉的主模型、向量、重排下一個請求
+  自己會叫回來，群主也馬上收到私訊。「全部重測」只看、不解除停用：原因還沒排除前再清空一次正是要防的。
+- 格子連設定檔要用、現在不在的角色模型一起算（預留），不是角色的不能把一類釘滿：只數載著的話，半夜沒人講話時常駐會先把勾著的
+  舊主模型載進去釘住，早上主模型的請求被拒、對話全停。
+- 卡的 id 是 Windows 的 adapter LUID，只保證開機期間不變：量到的佔用記下當時全部卡的 id、選項指紋、後端版本，任一不同整筆作廢。
+  量過的只看它用到的那幾張卡（另一張卡快滿不擋它）；沒量過的照檔案大小比：只放一張卡的不知道是哪一張（後端的裝置編號對不到
+  卡號），有一張放得下就算，其他跟合計比。放哪幾顆是群主決定，bot 只擋放不下的（預設不另留餘裕：讀字模型載完那張卡只剩約
+  0.1 GiB 照樣正常）；剩不到「快滿了」的門檻只標出來；剩多少算不出來（後端不給每張卡用量）不算快滿。
+- 收拾時主模型最後載回：顯示卡快滿時先載的大模型會被擠到共用記憶體（後端不回錯、只是慢），讀不到檔案大小時也照這條。
+- 被動量佔用：請求叫起來的主模型、向量也要量得到；只在 health 前後一致、閘門沒人拿、跟上一輪比只多一顆出現時量，只往大的方向改。
+- 外面清空過（兩顆以上同時不見或行程一起換）先等十分鐘：群主自己重啟、升級後端也會走到這裡，等太久讀字模型就一直不在。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+
+from llm.client import gpu_gate
+from llm.client.gpu_gate import GpuBusy
+from llm.client.http_client import BackendInventory, LlmAPIError, LlmConnectionError, LlmTimeoutError, backend_message
+from sys_settings.llm_settings import (
+    MODEL_ROLE_LABELS, LLMServiceSettings, LLMRuntimeConfig, ModelResidencySettings, load_llm_runtime_config, model_key,
+)
+from sys_settings.paths import runtime_path
+from sys_settings.time_settings import APP_TZ, in_maintenance
+from utils import hot_files, owner_alerts, runtime_file
+from utils.owner_alerts import RetestResult, Status
+
+if TYPE_CHECKING:
+    from services.llm_service import BackendSession, LLMService
+
+logger = logging.getLogger(__name__)
+
+#: 群主通知的種類（狀態面板那一項「模型常駐」）
+ALERT_KIND = "model_residency"
+#: runtime 檔的位置；測試行程由 `test/__init__.py` 換成暫存檔
+RESIDENCY_FILE = runtime_path("model_residency.json")
+#: 停用警報與主控台結果那一行的 key（跟每顆模型的 key 分開：`inform` 會順手解除同一把）
+STOPPED_KEY = "stopped"
+CONSOLE_KEY = "console"
+#: 閘門持有者
+OWNER_TICK = "models:residency"
+#: 請求會自己叫回來的角色：沒量過放不下時只等、不私訊（叫回來時 bot 會看到它出現、量一次）
+_RECALLED_ROLES = ("model", "ambient_model", "personality_model", "embed_model", "rerank_model")
+#: 會跟常駐搶格子的角色（審核是換入用的，不算）
+_SLOT_ROLES = ("model", "ambient_model", "personality_model", "ocr_model", "embed_model", "rerank_model")
+#: 能確認能算、能常駐的類型（主控台的「模型」畫面也照這一份）
+KNOWN_TYPES = ("llm", "embedding", "reranking")
+#: 被動量佔用：總和小於這個（GiB）當雜訊
+_SEEN_NOISE_GB = 0.05
+#: 量到的佔用在某張卡小於這個（GiB）當沒用到那張卡（前後兩次讀的雜訊）
+_USED_GB = 0.05
+
+#: 驗讀字模型的那題（讀一張小白圖的請求）；介面層給，服務層不建讀圖核心
+OcrProbe = Callable[[], Awaitable[list[dict[str, Any]]]]
+
+
+# ---------- 純函式：格子、顯示卡、佔用、外面清空 ----------
+
+def _type_of(name: str, inventory: BackendInventory) -> Optional[str]:
+    entry = inventory.loaded.get(model_key(name))
+    if entry is not None and entry.type:
+        return entry.type
+    listed = (inventory.available or {}).get(model_key(name))
+    return listed.type if listed is not None else None
+
+
+def _labels(fields: tuple[str, ...]) -> str:
+    return "、".join(MODEL_ROLE_LABELS.get(f, f) for f in fields)
+
+
+def slot_block(model: str, kind: str, inventory: BackendInventory, cfg: LLMRuntimeConfig) -> Optional[str]:
+    """這一類的格子放不放得下它：佔用（行程活著、一般格子、不是它自己）＋預留（設定檔要用、這一類、現在不在、不是它的角色模型）＋1
+    不能超過格數；它不是角色時，載了之後這一類釘住的不能等於格數。放得下回 None，不然回原因。"""
+    if inventory.max_models is None:
+        return "讀不到 Lemonade 每類幾格"
+    limit = inventory.max_models.get(kind)
+    if limit is None or limit < 0:
+        return None
+    key = model_key(model)
+    occupied = [e for e in inventory.loaded.values() if e.alive and e.standard and e.type == kind and e.name != key]
+    roles = cfg.model_roles()
+    reserved = []
+    for name, fields in roles.items():
+        if name == key or not any(f in _SLOT_ROLES for f in fields):
+            continue
+        if inventory.live(name) is None and _type_of(name, inventory) == kind:
+            reserved.append((name, fields))
+    if len(occupied) + len(reserved) + 1 > limit:
+        if reserved:
+            name, fields = reserved[0]
+            reason = f"載 {model} 會佔掉 {name}（{_labels(fields)}）要用的格子，它現在不在" + \
+                ("、請求會再叫它" if any(f in _RECALLED_ROLES for f in fields) else "")
+        else:
+            names = "、".join(f"{e.name}{'📌' if e.pinned else ''}" for e in occupied)
+            reason = f"{kind} 的 {limit} 格已經被 {names} 佔著，載 {model} 會擠掉其中一顆"
+            if occupied and all(e.pinned for e in occupied):
+                reason += "（全被釘著，Lemonade 會直接拒絕）"
+        if key not in roles:
+            reason += f"；{model} 不是設定檔用到的模型（可能是換下來的舊主模型），不要的話到主控台「模型」取消勾選"
+        return reason
+    if key not in roles and limit > 0:
+        pinned = [e for e in occupied if e.pinned]
+        if len(pinned) + 1 >= limit:
+            return f"載了會讓 {kind} 的格子全被釘住，之後設定檔換模型時 Lemonade 會拒絕載入新的那顆"
+    return None
+
+
+def footprint_valid(record: Optional[dict[str, Any]], inventory: BackendInventory, fingerprint: str) -> bool:
+    """量過的佔用還能不能用：卡組、選項指紋、後端版本都對得上，而且它的每一張卡這次都找得到；任一不同整筆作廢（不准逐張跳過）。"""
+    if not isinstance(record, dict) or not inventory.gpus:
+        return False
+    ids = sorted(g.id for g in inventory.gpus)
+    gpus = record.get("gpus")
+    return (isinstance(gpus, dict) and bool(gpus) and sorted(record.get("gpu_set") or []) == ids
+            and all(card in ids for card in gpus) and record.get("options") == fingerprint
+            and record.get("version") == inventory.version)
+
+
+def _single_card(options: Optional[dict[str, Any]]) -> bool:
+    """載入參數只放一張卡（`llamacpp_device` 是單一一張、或 `-sm none`）。"""
+    options = options or {}
+    device = str(options.get("llamacpp_device") or "")
+    args = str(options.get("llamacpp_args") or "")
+    return (bool(device) and "," not in device) or "-sm none" in " ".join(args.split())
+
+
+@dataclass(frozen=True)
+class VramVerdict:
+    """顯示卡判斷：`block` 放不下的原因（None＝放得下）；`wait`＝讀不到、或請求會叫回來的角色（只等、不私訊）；
+    `left_gb`＝估計載完它用到的卡最少剩多少（算不出來是 None）；`measured`＝照量到的佔用算的。"""
+    block: Optional[str] = None
+    wait: bool = False
+    left_gb: Optional[float] = None
+    measured: bool = False
+
+    def tight(self, threshold: float) -> bool:
+        """估計載完會剩不到門檻；算不出來不算（不知道就不當成快滿）。"""
+        return self.left_gb is not None and self.left_gb < threshold
+
+
+def vram_check(model: str, inventory: BackendInventory, *, footprint: Optional[dict[str, Any]], fingerprint: str,
+               options: Optional[dict[str, Any]], size_gb: Optional[float], recalled: bool,
+               margin: float, freed: Optional[dict[str, float]] = None, freed_somewhere: float = 0.0) -> VramVerdict:
+    """它放不放得下（見模組說明）。量過的只看它用到的卡：每張要「它的佔用＋餘裕」；沒量過的照檔案大小：只放一張卡的有一張放得下
+    就算（剩多少取放得下的那幾張裡最少的，寧可把快滿估多），其他跟合計比（剩多少取平均）。`freed`＝會先卸掉的那顆量過的每張卡
+    佔用；`freed_somewhere`＝會先卸掉、沒量過的那顆的檔案大小（不知道在哪張卡：只放一張卡的當成就在要放的那張，其他加進合計）。
+    system-stats 404 不看；其他讀不到只等。放不下時請求會叫回來的角色只等、不私訊。"""
+    if not inventory.gpus_supported:
+        return VramVerdict()
+    if not inventory.gpus:
+        return VramVerdict("讀不到每張卡用了多少", wait=True)
+    free = {g.id: g.free_gb + (freed or {}).get(g.id, 0.0) for g in inventory.gpus}
+    if footprint_valid(footprint, inventory, fingerprint):
+        need = {card: float(gb) for card, gb in footprint["gpus"].items() if float(gb) >= _USED_GB}
+        if not need:
+            return VramVerdict(measured=True)
+        left = min(free[card] - need[card] for card in need)
+        if any(free[card] < need[card] + margin for card in need):
+            return VramVerdict(f"顯示卡放不下：量過要 {sum(need.values()):.1f} GiB，它用的卡剩 "
+                               + "、".join(f"{free[c]:.1f}" for c in need) + " GiB", wait=recalled, left_gb=left,
+                               measured=True)
+        return VramVerdict(left_gb=left, measured=True)
+    if size_gb is None:
+        return VramVerdict(f"不知道 {model} 的檔案大小，也沒量過，判斷不了放不放得下", wait=recalled)
+    if _single_card(options):
+        room = {card: gb + freed_somewhere for card, gb in free.items()}
+        fits = [gb - size_gb for gb in room.values() if gb >= size_gb + margin]
+        if not fits:
+            most = max(room.values())
+            return VramVerdict(f"顯示卡放不下：沒量過，檔案 {size_gb:.1f} GB，只放一張卡，剩最多的那張剩 {most:.1f} GiB",
+                               wait=recalled, left_gb=most - size_gb)
+        return VramVerdict(left_gb=min(fits))
+    total = sum(free.values()) + freed_somewhere
+    left = (total - size_gb) / len(free)
+    if total < size_gb + margin:
+        return VramVerdict(f"顯示卡放不下：沒量過，檔案 {size_gb:.1f} GB，兩張卡合計剩 {total:.1f} GiB", wait=recalled,
+                           left_gb=left)
+    return VramVerdict(left_gb=left)
+
+
+def measure_seen(previous: Optional[BackendInventory], current: BackendInventory) -> Optional[tuple[str, dict[str, float]]]:
+    """每分鐘看到一顆新出現時量它的佔用：兩輪都穩（health 前後一致）、只有一顆出現、沒有別的消失或行程換掉，
+    每張卡這次−上次（負的當 0），總和太小當雜訊。消失那個方向不量（同時有別的在載入會讓差值偏小）。"""
+    if previous is None or not previous.steady or not current.steady or not previous.gpus or not current.gpus:
+        return None
+    before = {n: e.pid for n, e in previous.loaded.items() if e.alive}
+    after = {n: e.pid for n, e in current.loaded.items() if e.alive}
+    appeared = [n for n in after if n not in before]
+    if len(appeared) != 1 or any(n not in after or after[n] != pid for n, pid in before.items()):
+        return None
+    used_before = {g.id: g.used_gb for g in previous.gpus}
+    delta = {g.id: max(0.0, g.used_gb - used_before.get(g.id, g.used_gb)) for g in current.gpus}
+    if sum(delta.values()) < _SEEN_NOISE_GB:
+        return None
+    return appeared[0], delta
+
+
+def outside_wipe(previous: Optional[BackendInventory], current: BackendInventory, swap_in: set[str]) -> bool:
+    """跟上一輪比，換入清單以外的模型有兩顆以上同時不見或行程一起換掉：後端剛被清空過（別人的載入失敗、重啟後端）。"""
+    if previous is None:
+        return False
+    gone = 0
+    for name, entry in previous.loaded.items():
+        if not entry.alive or name in swap_in:
+            continue
+        now = current.loaded.get(name)
+        if now is None or not now.alive or now.pid != entry.pid:
+            gone += 1
+    return gone >= 2
+
+
+def _gpu_delta(before: BackendInventory, after: BackendInventory) -> Optional[dict[str, float]]:
+    if not before.gpus or not after.gpus:
+        return None
+    used = {g.id: g.used_gb for g in before.gpus}
+    return {g.id: max(0.0, round(g.used_gb - used.get(g.id, g.used_gb), 3)) for g in after.gpus}
+
+
+def _used_left(before: BackendInventory, after: BackendInventory) -> Optional[float]:
+    """載完之後它用到的那幾張卡（前後差至少 `_USED_GB`）最少剩多少；讀不到、看不出用了哪張回 None。"""
+    delta = _gpu_delta(before, after)
+    if not delta or not after.gpus:
+        return None
+    free = {g.id: g.free_gb for g in after.gpus}
+    used = [free[card] for card, gb in delta.items() if gb >= _USED_GB and card in free]
+    return min(used) if used else None
+
+
+def _fingerprint(cfg: Optional[LLMRuntimeConfig], name: str, inventory: Optional[BackendInventory]) -> str:
+    """量到的佔用跟哪份載入參數對：記的時候與比的時候都照這一條（設定檔的參數；沒寫照後端存著的）。"""
+    from services.llm_service import options_fingerprint
+    listed = ((inventory.available or {}) if inventory is not None else {}).get(model_key(name))
+    return options_fingerprint(cfg.load_options_for(name) if cfg is not None else None,
+                               listed.saved_options if listed is not None else None)
+
+
+def _left_line(inventory: Optional[BackendInventory]) -> str:
+    if inventory is None or not inventory.gpus:
+        return ""
+    return "、".join(f"第 {n} 張卡剩 {g.free_gb:.1f} GiB" for n, g in enumerate(inventory.gpus, 1))
+
+
+def _reason(exc: BaseException) -> str:
+    return (backend_message(exc) or str(exc) or type(exc).__name__)[:200]
+
+
+def _now_text(now: datetime) -> str:
+    return now.astimezone(APP_TZ).strftime("%m-%d %H:%M")
+
+
+# ---------- 讀圖用的查詢（現讀設定檔與 runtime 檔） ----------
+
+def _config_path() -> str:
+    return LLMServiceSettings().llm_runtime_model_path
+
+
+def is_resident(model: Optional[str], *, path: Optional[str] = None) -> bool:
+    """這顆勾了常駐沒（現讀設定檔；讀不到算沒勾）。"""
+    if not model:
+        return False
+    try:
+        cfg = load_llm_runtime_config(path or _config_path())
+    except RuntimeError:
+        return False
+    return model_key(model) in {model_key(name) for name in cfg.resident_models()}
+
+
+def stopped_note(*, path: Optional[str] = None) -> Optional[str]:
+    """自動載入停用中的原因（沒停用回 None）。"""
+    stopped = runtime_file.load(path or RESIDENCY_FILE).get("stopped")
+    if not isinstance(stopped, dict):
+        return None
+    return str(stopped.get("reason") or "原因沒記下")
+
+
+# ---------- 結果 ----------
+
+@dataclass(frozen=True)
+class ResidencyTick:
+    """一輪的結果：`snapshot`＝最後一次讀到的「名稱 → health 那一筆」（讀圖吃這份；None＝查不到）；`reloaded`＝這輪載回的。"""
+    snapshot: Optional[dict[str, dict]]
+    reloaded: tuple[str, ...] = ()
+
+
+@dataclass
+class LoadOutcome:
+    """`_load_one` 的結果：`ok`；`kind`（失敗的種類：load／timeout／verify／wiped）；`detail`；`vanished`（跟著不見的）；
+    `restored`（收拾後跟原本一樣）；`after`（最後讀到的現況）；`footprint`（這次量到的每張卡佔用）；`notes`（多講的幾句）。"""
+    ok: bool
+    kind: str = ""
+    detail: str = ""
+    vanished: tuple[str, ...] = ()
+    restored: bool = True
+    after: Optional[BackendInventory] = None
+    footprint: Optional[dict[str, float]] = None
+    seconds: float = 0.0
+    notes: list[str] = field(default_factory=list)
+
+
+class ModelResidency:
+    """模型常駐的本體（見模組說明）。"""
+
+    def __init__(self, llm: "LLMService", *, ocr_probe: Optional[OcrProbe] = None,
+                 path: Optional[str] = None, settings: Optional[ModelResidencySettings] = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 now: Callable[[], datetime] = lambda: datetime.now(APP_TZ)) -> None:
+        self._llm = llm
+        self._ocr_probe = ocr_probe
+        self.path = path or RESIDENCY_FILE
+        self.settings = settings or ModelResidencySettings()
+        self._clock = clock
+        self._now = now
+        #: 正在做的操作（操作鎖）：(說明, 幾點開始)
+        self.busy_with: Optional[tuple[str, datetime]] = None
+        self._absent_since: dict[str, float] = {}
+        self._load_now: set[str] = set()
+        self._pin_failed: dict[str, Optional[int]] = {}
+        self._warned: dict[str, str] = {}
+        self._previous: Optional[BackendInventory] = None
+        self._wipe_until = 0.0
+        self._wipe_at: Optional[datetime] = None
+        self._wipe_count = 0
+        self._stopped: Optional[dict[str, Any]] = None
+        self._waiting: dict[str, str] = {}
+        self._last: Optional[tuple[datetime, str, str]] = None   # (幾點查, 燈號, 一行)
+        self._slot_alerts: set[str] = set()
+        self._started = False
+
+    # ---------- runtime 檔 ----------
+
+    def _state(self) -> dict[str, Any]:
+        return runtime_file.load(self.path)
+
+    async def _write(self, **fields: Any) -> None:
+        await asyncio.to_thread(runtime_file.update, self.path, **fields)
+
+    def _config(self, *, fresh: bool = False) -> Optional[LLMRuntimeConfig]:
+        """設定檔現在的樣子；`fresh` 直接讀檔（不走快取的修改時間判斷）：收尾一律照磁碟上的決定。"""
+        path = self._llm.settings.llm_runtime_model_path
+        if fresh:
+            hot_files.forget(path)
+        try:
+            return load_llm_runtime_config(path)
+        except RuntimeError:
+            return None
+
+    # ---------- 操作鎖 ----------
+
+    def try_start(self, label: str) -> bool:
+        """試著拿操作鎖（不等）：拿到回 True；主控台的操作與每分鐘的檢查共用。"""
+        if self.busy_with is not None:
+            return False
+        self.busy_with = (label, self._now())
+        return True
+
+    def done(self) -> None:
+        self.busy_with = None
+
+    # ---------- 停用 ----------
+
+    def stopped(self) -> Optional[dict[str, Any]]:
+        if self._stopped is None:
+            stopped = self._state().get("stopped")
+            if isinstance(stopped, dict):
+                self._stopped = stopped
+        return self._stopped
+
+    async def _stop(self, kind: str, model: str, reason: str, *, vanished: tuple[str, ...] = ()) -> None:
+        """停用：先記憶體、再寫檔（寫 `stopped`、清 `attempt`）、最後發警報；寫檔失敗這個行程照樣停。"""
+        record = {"kind": kind, "model": model, "reason": reason, "at": self._now().isoformat(), "vanished": list(vanished)}
+        self._stopped = record
+        note = ""
+        try:
+            await self._write(stopped=record, attempt=None)
+        except OSError as exc:
+            logger.error("模型常駐：停用狀態寫不進檔：%s", exc)
+            note = "（停用狀態沒寫進檔，bot 重啟後會忘記）"
+        logger.error("模型常駐自動載入停用：%s %s：%s", kind, model, reason)
+        owner_alerts.emit(ALERT_KIND, STOPPED_KEY,
+                          f"🛑 模型常駐的自動載入停用：{reason}。不再自己載回；修好後按「重新偵測」或到主控台「模型」按「解除停用」。{note}",
+                          severity="error")
+
+    # ---------- 每分鐘的檢查 ----------
+
+    async def tick(self, *, want_snapshot: bool = False) -> Optional[ResidencyTick]:
+        """一輪：拿不到操作鎖就略過（主控台正在做）。見模組說明的規則。"""
+        if not self.try_start("每分鐘的常駐檢查"):
+            return None
+        try:
+            return await self._tick(want_snapshot)
+        finally:
+            self.done()
+
+    async def _tick(self, want_snapshot: bool) -> ResidencyTick:
+        now, clock = self._now(), self._clock()
+        state = self._state()
+        if isinstance(state.get("attempt"), dict) and self.stopped() is None:
+            attempt = state["attempt"]
+            await self._stop("interrupted", str(attempt.get("model") or attempt.get("to") or "?"),
+                             f"上次{attempt.get('op', '載入')} {attempt.get('model') or attempt.get('to') or '?'} 做到一半中斷"
+                             f"（停在 {attempt.get('phase', '?')}，{attempt.get('at', '?')}）")
+        cfg = self._config()
+        if cfg is None:
+            self._last = (now, "watch", "設定檔讀不到，不知道勾了哪些")
+            return ResidencyTick(None)
+        resident = cfg.resident_models()
+        bot_pinned = [str(n) for n in state.get("pinned_by_bot") or []]
+        await self._notice_hand_edits(cfg, state)
+        if not resident and not bot_pinned and not want_snapshot:
+            self._last = (now, "ok", "沒有勾常駐的模型")
+            self._previous = None
+            return ResidencyTick(None)
+        inventory = await self._llm.backend_inventory(available=bool(resident))
+        if inventory is None:
+            self._last = (now, "watch", "查不到 Lemonade 載著哪些模型")
+            return ResidencyTick(None)
+        if not inventory.residency_supported:
+            self._last = (now, "watch" if resident else "ok", "這個後端不能由 bot 載入、釘選模型")
+            return ResidencyTick(inventory.loaded_map())
+        swap_in = {model_key(n) for n in (cfg.backends.get(cfg.backend).swap_in_models if cfg.backends.get(cfg.backend) else [])}
+        if outside_wipe(self._previous, inventory, swap_in):
+            self._wipe_until = clock + self.settings.wipe_quiet_seconds
+            self._wipe_at = now
+            self._wipe_count = sum(1 for n, e in self._previous.loaded.items() if e.alive and n not in swap_in
+                                   and (inventory.live(n) is None or inventory.live(n).pid != e.pid))
+            logger.warning("模型常駐：%s 有 %d 顆同時不見，後端可能剛被清空，%d 分鐘內不自己載", _now_text(now),
+                           self._wipe_count, self.settings.wipe_quiet_seconds // 60)
+        await self._measure_seen(inventory, state)
+        await self._release_unwanted(cfg, inventory, state)
+        await self._repin(cfg, resident, inventory)
+        absent = self._track_absent(resident, inventory, clock)
+        self._check_slots_pinned(cfg, inventory)
+        self._previous = inventory
+        if self.stopped() is not None:
+            if not owner_alerts.is_active(ALERT_KIND, STOPPED_KEY):
+                owner_alerts.emit(ALERT_KIND, STOPPED_KEY,
+                                  f"🛑 模型常駐的自動載入停用中（{self._stopped.get('reason')}）。修好後按「重新偵測」。")
+            self._last = (now, "alert", f"自動載入停用中：{self._stopped.get('reason')}")
+            return ResidencyTick(inventory.loaded_map())
+        if not absent:
+            self._last = (now, "ok", f"常駐 {len(resident)} 顆都在" if resident else "沒有勾常駐的模型")
+            return ResidencyTick(inventory.loaded_map())
+        wait = self._wait_reason(now, clock)
+        if wait is None:
+            wait = await self._backend_trouble()
+        if wait is not None:
+            self._waiting = {name: wait for name in absent}
+            self._last = (now, "watch", f"{'、'.join(absent)} 不在：{wait}")
+            return ResidencyTick(inventory.loaded_map())
+        return await self._try_reload(cfg, absent, inventory, clock)
+
+    def _wait_reason(self, now: datetime, clock: float) -> Optional[str]:
+        if in_maintenance(now):
+            return "等 04:00～07:30 的維護時段結束"
+        if clock < self._wipe_until:
+            return f"{_now_text(self._wipe_at)} 有 {self._wipe_count} 顆同時不見，先等十分鐘再載"
+        return None
+
+    async def _backend_trouble(self) -> Optional[str]:
+        trouble = await self._llm.backend_trouble(self.settings.quiet_seconds)
+        return f"後端最近壞過（{trouble}），先不載" if trouble else None
+
+    def _track_absent(self, resident: list[str], inventory: BackendInventory, clock: float) -> list[str]:
+        absent = []
+        for name in resident:
+            key = model_key(name)
+            if inventory.live(key) is not None:
+                self._absent_since.pop(key, None)
+                self._waiting.pop(key, None)
+                if owner_alerts.is_active(ALERT_KIND, name):
+                    owner_alerts.inform(ALERT_KIND, name, f"常駐模型 {name} 回來了，先前的狀況解除。")
+                self._warned.pop(key, None)
+                continue
+            self._absent_since.setdefault(key, clock)
+            absent.append(name)
+        return absent
+
+    async def _try_reload(self, cfg: LLMRuntimeConfig, absent: list[str], inventory: BackendInventory,
+                          clock: float) -> ResidencyTick:
+        available = inventory.available or {}
+
+        def size(name: str) -> tuple[int, float, str]:
+            listed = available.get(model_key(name))
+            return (0, listed.size_gb, name) if listed is not None and listed.size_gb is not None else (1, 0.0, name)
+
+        roles = cfg.model_roles()
+        swap = {model_key(n) for n in cfg.backends[cfg.backend].swap_in_models} if cfg.backend in cfg.backends else set()
+        reasons: list[str] = []
+        for name in sorted(absent, key=size):
+            key = model_key(name)
+            block, warn = self._gate_outside(name, cfg, inventory, roles, swap, clock)
+            if block is None:
+                outcome = await self._reload(name, cfg)
+                return ResidencyTick(outcome.after.loaded_map() if outcome.after else inventory.loaded_map(),
+                                     (name,) if outcome.ok else ())
+            reasons.append(f"{name}：{block}")
+            self._waiting[key] = block
+            if warn:
+                self._warn(name, block)
+        self._last = (self._now(), "watch", "；".join(reasons))
+        return ResidencyTick(inventory.loaded_map())
+
+    def _gate_outside(self, name: str, cfg: LLMRuntimeConfig, inventory: BackendInventory, roles: dict,
+                      swap: set[str], clock: float) -> tuple[Optional[str], bool]:
+        """閘門外的守門（照順序，第一條沒過的就是原因）：回 (原因, 要不要私訊群主)。"""
+        key = model_key(name)
+        listed = (inventory.available or {}).get(key)
+        if key in swap:
+            return "是換入用的模型（用時才換進來），不能常駐", True
+        if listed is None:
+            return "Lemonade 清單上沒有它（被刪了、或名字打錯）", True
+        if listed.type not in KNOWN_TYPES:
+            return f"類型是 {listed.type}，沒辦法確認能算", True
+        since = self._absent_since.get(key, clock)
+        if key not in self._load_now and clock - since < self.settings.absent_seconds:
+            return f"不在還沒滿 {int(self.settings.absent_seconds // 60)} 分鐘", False
+        from services.llm_service import model_swap_in_progress
+        if model_swap_in_progress() or any(inventory.live(s) is not None for s in swap):
+            return "正在換入審核模型", False
+        slot = slot_block(name, listed.type, inventory, cfg)
+        if slot is not None:
+            return slot, True
+        verdict = self._vram(name, inventory, cfg, roles)
+        if verdict.block is not None:
+            return verdict.block, not verdict.wait
+        return None, False
+
+    def _vram(self, name: str, inventory: BackendInventory, cfg: LLMRuntimeConfig, roles: dict, *,
+              freed: Optional[dict[str, float]] = None, freed_somewhere: float = 0.0) -> VramVerdict:
+        key = model_key(name)
+        listed = (inventory.available or {}).get(key)
+        footprint = (self._state().get("footprints") or {}).get(key)
+        recalled = any(f in _RECALLED_ROLES for f in roles.get(key, ()))
+        return vram_check(name, inventory, footprint=footprint, fingerprint=_fingerprint(cfg, name, inventory),
+                          options=cfg.load_options_for(name), size_gb=listed.size_gb if listed else None,
+                          recalled=recalled, margin=self.settings.vram_margin_gb, freed=freed,
+                          freed_somewhere=freed_somewhere)
+
+    def _warn(self, name: str, reason: str) -> None:
+        """要群主的私訊：警報還在而且原因種類沒變就不再發；原因換了先解除再發（不然被一小時去重吃掉）。"""
+        key = model_key(name)
+        kind = reason.split("：", 1)[0][:20]
+        if owner_alerts.is_active(ALERT_KIND, name) and self._warned.get(key) == kind:
+            return
+        if owner_alerts.is_active(ALERT_KIND, name):
+            owner_alerts.resolve(ALERT_KIND, name)
+        self._warned[key] = kind
+        since = self._absent_since.get(key)
+        minutes = f" {int((self._clock() - since) // 60)} 分鐘" if since is not None else ""
+        owner_alerts.emit(ALERT_KIND, name, f"⚠️ 常駐模型 {name} 不在{minutes}，先不載：{reason}", severity="warning")
+
+    async def _reload(self, name: str, cfg: LLMRuntimeConfig) -> LoadOutcome:
+        """每分鐘的檢查載回一顆：拿閘門、閘門裡用新讀的數字再看一次、共用 `_load_one`、失敗就停用、收尾重讀設定檔才釘。"""
+        try:
+            async with self._llm.held_backend(OWNER_TICK, gate_seconds=self.settings.gate_seconds,
+                                              settings=self.settings) as session:
+                if in_maintenance(self._now()):
+                    # 等閘門的期間過了 04:00：人格萃取已經開始用主模型
+                    self._waiting[model_key(name)] = "等 04:00～07:30 的維護時段結束"
+                    return LoadOutcome(False, "blocked", "等顯示卡時進了維護時段")
+                before = await session.inventory(available=True)
+                if before is None:
+                    return LoadOutcome(False, "blocked", "查不到後端載著哪些模型")
+                if before.live(name) is not None:
+                    return LoadOutcome(True, after=before)
+                listed = (before.available or {}).get(model_key(name))
+                fresh = self._config() or cfg
+                block = slot_block(name, listed.type if listed else "llm", before, fresh) or \
+                    self._vram(name, before, fresh, fresh.model_roles()).block
+                if block is not None:
+                    self._waiting[model_key(name)] = block
+                    return LoadOutcome(False, "blocked", block, after=before)
+                outcome = await self._load_one(session, name, before, op="load")
+                await self._finish(session, outcome, name)
+        except GpuBusy as exc:
+            self._waiting[model_key(name)] = f"顯示卡被別的工作佔著（{exc}）"
+            return LoadOutcome(False, "busy", str(exc))
+        if outcome.kind == "blocked":
+            self._waiting[model_key(name)] = outcome.detail
+            return outcome
+        if outcome.ok:
+            self._absent_since.pop(model_key(name), None)
+            self._load_now.discard(model_key(name))
+            notes = "；".join(outcome.notes)
+            wiped = f"（{_now_text(self._wipe_at)} 有 {self._wipe_count} 顆同時不見）" if self._wipe_at else ""
+            owner_alerts.inform(ALERT_KIND, name, f"🔁 常駐模型 {name} 不見了{wiped}，bot 已自己載回（{outcome.seconds:.0f} 秒、"
+                                                 f"確認能算、已釘選）。" + (f"{notes}。" if notes else "")
+                                + (f"{_left_line(outcome.after)}" if outcome.after else ""))
+            self._last = (self._now(), "ok", f"已載回 {name}")
+        else:
+            vanished = f"；{'、'.join(outcome.vanished)} 跟著不見" + ("，已載回" if outcome.restored else "、沒載回來") \
+                if outcome.vanished else ""
+            await self._stop(outcome.kind or "load", name, f"{_now_text(self._now())} 載 {name}：{outcome.detail}{vanished}",
+                             vanished=outcome.vanished)
+        return outcome
+
+    # ---------- 共用的載入一顆（每分鐘的檢查、主控台勾選） ----------
+
+    async def _load_one(self, session: "BackendSession", name: str, before: BackendInventory, *, op: str,
+                        verify: bool = True) -> LoadOutcome:
+        """記 attempt → 載 → 比對前後 → 確認；失敗照 `_restore` 收拾（卸掉這次載的、載回跟著不見的）。
+        不寫設定檔、不釘：那是 `_finish` 的事。"""
+        started = self._clock()
+        notes: list[str] = []
+        try:
+            await self._write(attempt={"op": op, "model": name, "phase": "load", "at": self._now().isoformat()})
+        except OSError as exc:
+            return LoadOutcome(False, "blocked", f"寫不了常駐檔，先不載（{exc}）", after=before)
+        sent = await session.load(name, options=session.options_for(name), until=session.forward_deadline)
+        after = await session.inventory()
+        if after is None:
+            return await self._fail(session, before, name, "load", "載完查不到後端載著哪些模型", started)
+        vanished = tuple(sorted(n for n, e in before.loaded.items()
+                                if e.alive and n != model_key(name)
+                                and (after.live(n) is None or after.live(n).pid != e.pid)))
+        if vanished:
+            return await self._fail(session, before, name, "wiped",
+                                    f"Lemonade 回{'報成功' if sent.ok else '錯'}，但 {'、'.join(vanished)} 跟著不見"
+                                    "（它載入失敗時會先清空全部再重試）", started, vanished=vanished)
+        if not sent.ok:
+            kind = "timeout" if sent.outcome == "timeout" else "load"
+            return await self._fail(session, before, name, kind, f"載不進來（{sent.detail}）", started)
+        if sent.outcome == "appeared_late":
+            notes.append(sent.detail)
+        if verify:
+            try:
+                await self._verify(session, name, after)
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                return await self._fail(session, before, name, "verify", f"載了但算不出來（{_reason(exc)}）", started)
+        footprint = None if set(after.loaded) - set(before.loaded) - {model_key(name)} else _gpu_delta(before, after)
+        left = _used_left(before, after)
+        if left is not None and left < self.settings.vram_tight_gb:
+            notes.append(f"⚠️ 顯示卡快滿了（它用的那張卡剩 {left:.1f} GiB），可能溢到共用記憶體、變慢")
+        return LoadOutcome(True, after=after, footprint=footprint, seconds=self._clock() - started, notes=notes)
+
+    async def _verify(self, session: "BackendSession", name: str, inventory: BackendInventory) -> None:
+        """確認能算：照讀字模型載法載的（`ocr_load_options` 有它）讀一張小白圖，其他照類型送最小請求。"""
+        cfg = session.config()
+        picture = self._ocr_probe is not None and cfg is not None and cfg.loads_as_ocr(name)
+        messages = await self._ocr_probe() if picture else None
+        kind = (inventory.live(name).type if inventory.live(name) else "") or "llm"
+        await session.verify(name, kind=kind, messages=messages,
+                             timeout=min(self.settings.verify_timeout_seconds, session.remaining(session.forward_deadline)))
+
+    async def _fail(self, session: "BackendSession", before: BackendInventory, name: str, kind: str, detail: str,
+                    started: float, *, vanished: tuple[str, ...] = ()) -> LoadOutcome:
+        restored, after = await self._restore(session, before, [name])
+        return LoadOutcome(False, kind, detail, vanished=vanished, restored=restored, after=after,
+                           seconds=self._clock() - started)
+
+    async def _restore(self, session: "BackendSession", before: BackendInventory,
+                       loaded_by_us: list[str]) -> tuple[bool, Optional[BackendInventory]]:
+        """收拾（用收拾留的時間）：卸掉這次載的；before 裡有、現在不見的照大小由小到大各載回一次、主模型最後（不重試，一顆失敗
+        就停）。收拾好了沒照做完再讀一次的現況判斷（名稱都在、行程活著），不看每一步回的是不是成功。"""
+        for name in loaded_by_us:
+            now = await session.inventory()
+            if now is not None and now.live(name) is not None:
+                try:
+                    await session.unload(name)
+                except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                    logger.error("模型常駐：收拾時卸不掉 %s：%s", name, _reason(exc))
+        now = await session.inventory()
+        if now is None:
+            return False, None
+        missing = [n for n, e in before.loaded.items() if e.alive and now.live(n) is None]
+        cfg = session.config()
+        main = model_key(cfg.model) if cfg is not None else ""
+        listed = before.available or {}
+
+        def order(n: str) -> tuple[bool, float]:
+            # 主模型最後：讀不到清單（檔案大小都是 0）時也不會照 dict 的順序先載它
+            return n == main, (listed[n].size_gb or 0.0) if n in listed else 0.0
+        for name in sorted(missing, key=order):
+            sent = await session.load(name, options=session.options_for(name), until=session.deadline)
+            if not sent.ok:
+                logger.error("模型常駐：收拾時 %s 載不回來：%s", name, sent.detail)
+                break
+        final = await session.inventory()
+        restored = final is not None and all(final.live(n) is not None for n, e in before.loaded.items() if e.alive)
+        return restored, final
+
+    # ---------- 收尾：一律重讀設定檔決定 ----------
+
+    async def _finish(self, session: "BackendSession", outcome: LoadOutcome, name: str) -> None:
+        """重讀設定檔（直接讀檔）：載著、在常駐清單上的才釘、記進 `pinned_by_bot`；記佔用；清 `attempt`。"""
+        cfg = self._config(fresh=True)
+        state = self._state()
+        pinned = [str(n) for n in state.get("pinned_by_bot") or []]
+        footprints = dict(state.get("footprints") or {})
+        resident = {model_key(n) for n in cfg.resident_models()} if cfg is not None else set()
+        if outcome.ok and outcome.after is not None and model_key(name) in resident and outcome.after.live(name) is not None:
+            try:
+                await session.pin(name, True)
+                if model_key(name) not in {model_key(p) for p in pinned}:
+                    pinned.append(name)
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                outcome.notes.append(f"釘選失敗（{_reason(exc)}），下一分鐘再補")
+        if outcome.ok and outcome.footprint and outcome.after is not None and outcome.after.gpus:
+            footprints[model_key(name)] = {
+                "gpus": outcome.footprint, "gpu_set": sorted(g.id for g in outcome.after.gpus),
+                "options": _fingerprint(cfg if cfg is not None else session.config(), name, outcome.after),
+                "version": outcome.after.version, "at": self._now().isoformat(), "how": "bot"}
+        fields: dict[str, Any] = {"pinned_by_bot": pinned, "footprints": footprints}
+        if outcome.ok or outcome.restored:
+            fields["attempt"] = None
+        await self._write(**fields)
+
+    # ---------- 每輪的其他事 ----------
+
+    async def _repin(self, cfg: LLMRuntimeConfig, resident: list[str], inventory: BackendInventory) -> None:
+        """勾著、載著、沒釘的補釘（只設旗標、不拿閘門）；同一個行程釘失敗過不再試；停用中不補停用的那顆。"""
+        stopped_model = model_key((self.stopped() or {}).get("model"))
+        state = self._state()
+        pinned = [str(n) for n in state.get("pinned_by_bot") or []]
+        changed = False
+        for name in resident:
+            entry = inventory.live(name)
+            key = model_key(name)
+            if entry is None or entry.pinned or key == stopped_model:
+                continue
+            if key in self._pin_failed and self._pin_failed[key] == entry.pid:
+                continue
+            try:
+                await self._llm.pin_model(name, pinned=True)
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                self._pin_failed[key] = entry.pid
+                logger.warning("模型常駐：釘不住 %s（行程 %s）：%s", name, entry.pid, _reason(exc))
+                continue
+            if key not in {model_key(p) for p in pinned}:
+                pinned.append(name)
+                changed = True
+        if changed:
+            await self._write(pinned_by_bot=pinned)
+
+    async def _release_unwanted(self, cfg: LLMRuntimeConfig, inventory: BackendInventory, state: dict) -> None:
+        """bot 釘過、設定檔已經不要的（不在常駐清單、也不是任何角色）解除釘選；群主自己在後端釘的不在名單上、不碰。"""
+        pinned = [str(n) for n in state.get("pinned_by_bot") or []]
+        if not pinned:
+            return
+        wanted = {model_key(n) for n in cfg.resident_models()} | set(cfg.model_roles())
+        keep, released = [], []
+        for name in pinned:
+            entry = inventory.live(name)
+            if model_key(name) in wanted:
+                keep.append(name)
+                continue
+            if entry is not None and entry.pinned:
+                try:
+                    await self._llm.pin_model(name, pinned=False)
+                except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                    logger.warning("模型常駐：解不了 %s 的釘選：%s", name, _reason(exc))
+                    keep.append(name)
+                    continue
+            released.append(name)
+        if released:
+            await self._write(pinned_by_bot=keep)
+            owner_alerts.inform(ALERT_KIND, "released",
+                                f"📌 設定檔已經不要 {'、'.join(released)}（不在常駐清單、也不是任何角色），bot 先前釘住的已解除釘選。")
+
+    async def _notice_hand_edits(self, cfg: LLMRuntimeConfig, state: dict) -> None:
+        """角色欄位或常駐清單跟 bot 最後一次寫的不同、而且檔案在那之後改過：私訊一行（只講一次），把 `written` 更新成現在的。"""
+        written = state.get("written")
+        if not isinstance(written, dict):
+            return
+        current = self.written_now(cfg)
+        if current["roles"] == written.get("roles") and current["resident_models"] == written.get("resident_models"):
+            return
+        try:
+            mtime = Path(self._llm.settings.llm_runtime_model_path).stat().st_mtime
+            at = datetime.fromisoformat(str(written.get("at"))).timestamp()
+        except (OSError, ValueError, TypeError):
+            return
+        if mtime <= at:
+            return
+        changes = []
+        old_roles = written.get("roles") or {}
+        for field_name, value in current["roles"].items():
+            if old_roles.get(field_name) != value:
+                changes.append(f"{MODEL_ROLE_LABELS.get(field_name, field_name)}從 {old_roles.get(field_name) or '（空）'} 變成 "
+                               f"{value or '（空）'}")
+        if current["resident_models"] != written.get("resident_models"):
+            changes.append(f"常駐清單變成 {'、'.join(current['resident_models']) or '（空）'}")
+        owner_alerts.inform(ALERT_KIND, "hand_edit", f"📝 設定檔的{'；'.join(changes)}（不是從主控台改的）。")
+        await self._write(written={**current, "at": self._now().isoformat()})
+
+    @staticmethod
+    def written_now(cfg: LLMRuntimeConfig) -> dict[str, Any]:
+        from sys_settings.llm_settings import MODEL_ROLE_FIELDS
+        return {"roles": {f: getattr(cfg, f) for f in MODEL_ROLE_FIELDS}, "resident_models": list(cfg.resident_models())}
+
+    def _check_slots_pinned(self, cfg: LLMRuntimeConfig, inventory: BackendInventory) -> None:
+        """某一類釘住的筆數＝格數，而這一類有設定檔要用的不在：Lemonade 會拒絕載入它（錯誤警報，key `slots_<類型>`）。"""
+        if inventory.max_models is None:
+            return
+        for kind, limit in inventory.max_models.items():
+            if limit is None or limit <= 0:
+                continue
+            pinned = [e for e in inventory.loaded.values() if e.alive and e.standard and e.type == kind and e.pinned]
+            missing = [(n, f) for n, f in cfg.model_roles().items()
+                       if any(x in _SLOT_ROLES for x in f) and inventory.live(n) is None and _type_of(n, inventory) == kind]
+            key = f"slots_{kind}"
+            if len(pinned) >= limit and missing:
+                name, fields = missing[0]
+                owner_alerts.emit(ALERT_KIND, key, f"🛑 Lemonade 會拒絕載入 {name}（{_labels(fields)}），因為 {kind} 的格子全被釘住："
+                                                   f"{'、'.join(e.name for e in pinned)}；到主控台「模型」取消勾選其中一顆。")
+                self._slot_alerts.add(key)
+            elif key in self._slot_alerts:
+                self._slot_alerts.discard(key)
+                owner_alerts.inform(ALERT_KIND, key, f"{kind} 的格子不再全被釘住，設定檔要用的載得進來了。")
+
+    async def _measure_seen(self, inventory: BackendInventory, state: dict) -> None:
+        """被動量佔用（見模組說明）；閘門有人拿著（這個行程或別的行程）時不量。"""
+        if gpu_gate.stream_busy() or gpu_gate.cross_process_status().get("other_process"):
+            return
+        seen = measure_seen(self._previous, inventory)
+        if seen is None:
+            return
+        name, delta = seen
+        cfg = self._config()
+        if cfg is None:
+            return
+        fingerprint = _fingerprint(cfg, name, inventory)
+        footprints = dict(state.get("footprints") or {})
+        old = footprints.get(name)
+        if footprint_valid(old, inventory, fingerprint):
+            if old.get("how") == "bot" or sum(delta.values()) - sum(old["gpus"].values()) <= self.settings.footprint_min_change_gb:
+                return
+        footprints[name] = {"gpus": delta, "gpu_set": sorted(g.id for g in inventory.gpus), "options": fingerprint,
+                            "version": inventory.version, "at": self._now().isoformat(), "how": "seen"}
+        await self._write(footprints=footprints)
+
+    # ---------- 查看、解除停用、狀態 ----------
+
+    async def look(self) -> RetestResult:
+        """「全部重測」用：讀一次後端、回報誰不在、誰沒釘、停用中寫原因；不清停用、不載、不補釘、不寫檔。"""
+        cfg = self._config()
+        if cfg is None:
+            return RetestResult(False, "設定檔讀不到", untested=True)
+        resident = cfg.resident_models()
+        if not resident and self.stopped() is None:
+            return RetestResult(True, "沒有勾常駐的模型")
+        inventory = await self._llm.backend_inventory()
+        if inventory is None:
+            return RetestResult(False, "查不到後端現況", untested=True)
+        missing = [n for n in resident if inventory.live(n) is None]
+        loose = [n for n in resident if inventory.live(n) is not None and not inventory.live(n).pinned]
+        parts = []
+        if missing:
+            parts.append(f"不在：{'、'.join(missing)}")
+        if loose:
+            parts.append(f"沒釘：{'、'.join(loose)}")
+        if self.stopped() is not None:
+            parts.append(f"自動載入停用中（{self._stopped.get('reason')}）")
+        text = "；".join(parts) or (f"常駐 {len(resident)} 顆都在、都釘著" if resident else "沒有勾常駐的模型")
+        return RetestResult(not parts, text)
+
+    async def retest(self, key: str) -> RetestResult:
+        """私訊上與狀態面板那一列的「重新偵測」：停用那一則（面板那一列沒有警報時是 `*`）解除停用；其他幾則（某顆先不載、格子全被
+        釘住…）只看現況：那幾則的原因跟停用無關，按了就解除會放掉還沒排除的停用。"""
+        if key in (STOPPED_KEY, "*"):
+            return await self.resume()
+        return await self.look()
+
+    async def resume(self) -> RetestResult:
+        """解除停用（只有三個明確的入口）：清檔裡的 `stopped`、`attempt`、記憶體那份、釘失敗、外面清空後的等待，解除這一種的
+        全部警報，讀一次後端回報。解除後不在的不用再等兩分鐘。"""
+        self._stopped = None
+        self._pin_failed.clear()
+        self._wipe_until = 0.0
+        self._wipe_at = None
+        await self._write(stopped=None, attempt=None)
+        for alert in owner_alerts.active(kind=ALERT_KIND):
+            owner_alerts.resolve(ALERT_KIND, alert.key)
+        cfg = self._config()
+        inventory = await self._llm.backend_inventory()
+        if cfg is None or inventory is None:
+            return RetestResult(False, "已解除停用；查不到後端現況，下一次檢查會再看", untested=True)
+        missing = [n for n in cfg.resident_models() if inventory.live(n) is None]
+        self._load_now.update(model_key(n) for n in missing)
+        if missing:
+            return RetestResult(False, f"已解除停用；{'、'.join(missing)} 還不在，下一次檢查會試著載回，結果會私訊你",
+                                untested=True)
+        return RetestResult(True, "已解除停用；常駐的都在")
+
+    def status(self) -> Status:
+        """狀態面板那一項（只讀記憶體與檔案、不打網路）。"""
+        if self.stopped() is not None:
+            return Status("alert", f"自動載入停用中：{self._stopped.get('reason')}")
+        if self.busy_with is not None and self.busy_with[0] != "每分鐘的常駐檢查":
+            label, at = self.busy_with
+            return Status("watch", f"正在{label}（{_now_text(at)} 開始）")
+        if self._last is None:
+            return Status("ok", "這個行程還沒查過")
+        at, level, text = self._last
+        return Status(level, f"{text}（{_now_text(at)} 查）")
+
+    def describe(self, model: Optional[str]) -> str:
+        """讀圖那一列接的一句：勾了沒、等什麼、停用中。"""
+        if not model:
+            return ""
+        if not is_resident(model, path=self._llm.settings.llm_runtime_model_path):
+            return "沒勾常駐（到主控台「模型」勾它）"
+        if self.stopped() is not None:
+            return f"勾了常駐，但自動載入停用中（{self._stopped.get('reason')}）"
+        waiting = self._waiting.get(model_key(model))
+        return f"勾了常駐：{waiting}" if waiting else "勾了常駐，不見了滿兩分鐘會自己載回"
