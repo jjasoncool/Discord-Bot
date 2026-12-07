@@ -164,6 +164,14 @@ def _parse(raw: str) -> Switches:
     return Switches(**values)
 
 
+def ambient_reasoning_effort(sw: Switches | None = None) -> str | None:
+    """插話的請求要帶的思考強度：開關 `ambient_reasoning_effort` 是 default 就不指定（照設定檔頂層的 `reasoning_effort`，
+    也沒設就是模型模板的預設），其他照原值。插話送請求與主控台換主模型時驗「插話的強度新模型收不收」都叫這裡，
+    規則改了兩邊一起變。"""
+    effort = (sw or current()).ambient_reasoning_effort
+    return None if effort == "default" else effort
+
+
 def current() -> Switches:
     """目前的開關（檔案改了才重新解析）；沒有檔案或讀不到時全部用預設。"""
     global _missing_warned

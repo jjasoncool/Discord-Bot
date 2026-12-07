@@ -6,6 +6,7 @@
 - 某一項的值寫錯：那一項用預設並記 warning，其他項照用；不認得的名稱記 warning；`_` 開頭的說明不算開關
 - 檔案不見或整份 JSON 寫壞：全部用預設、只記一次 warning，不會讓 bot 起不來（啟動測試刻意不驗線上手改的那份檔）
 - 夜間資料庫的本地補寫預設關、寫錯退回關
+- 插話的思考強度只在 `ambient_reasoning_effort()` 換算：default＝不指定，其他照原值（插話與換主模型的驗證共用）
 
 執行：
     cd src && python -m unittest test.test_switches -v
@@ -94,6 +95,12 @@ class SwitchesTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertLogs("sys_settings.switches", "WARNING"):
                 self.write({"ambient_reasoning_effort": bad})
                 self.assertEqual(switches.current().ambient_reasoning_effort, "default")
+
+    def test_chime_in_effort_turns_default_into_no_effort(self):
+        self.assertIsNone(switches.ambient_reasoning_effort(switches.Switches()))
+        self.assertEqual(switches.ambient_reasoning_effort(switches.Switches(ambient_reasoning_effort="low")), "low")
+        self.write({"ambient_reasoning_effort": "medium"})
+        self.assertEqual(switches.ambient_reasoning_effort(), "medium", "沒給就讀目前的開關")
 
     def test_defaults_are_safe(self):
         self.assertEqual(switches.Switches().telegram_filter_mode, "off")
