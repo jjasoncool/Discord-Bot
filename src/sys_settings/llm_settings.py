@@ -1131,6 +1131,9 @@ class ModelResidencySettings(BaseSettings):
     switch_speed_ratio: float = 0.5
     #: 量速度那題產生幾個 token
     speed_max_tokens: int = 128
+    #: 換角色之後盯換下來的那顆多久、多久看一次（秒）：換之前就排好的請求帶著舊名字會把它叫回來
+    retire_watch_seconds: float = 180.0
+    retire_watch_poll_seconds: float = 10.0
 
     model_config = SettingsConfigDict(extra="ignore", frozen=True)
 

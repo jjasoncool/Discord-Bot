@@ -16,6 +16,7 @@
 - 主控台：`screen()` → `ModelsScreen`（畫面資料）；`try_start(label)`／`run_op(label, op)`（操作鎖、背景跑一個操作、程式錯誤停用）；
   `apply_page(page_models, picked)`（選單送出：先取消再勾）、`check(name)`（勾＝閘門裡載入、確認、寫設定檔、重讀後才釘）、
   `uncheck(name)`（取消＝先寫設定檔、再解釘、卸載；角色模型擋下，讀字模型＝同一次清空 `ocr_model`），都回結果一句。
+- `watch_retired(old)`：換角色成功、放閘門之後盯換下來的那顆一陣子，又被叫回來就卸掉（換角色自己會開、新的換角色會取消上一次的）。
 - 換角色：`role_plan(role, new)` → `RolePlan`（確認畫面：改哪些鍵、提醒、擋下）、`switch_role(role, new, expect_old=)`
   （閘門裡驗過才寫設定檔、收尾重讀設定檔決定、不行就退回）；純函式 `config_changes_for(role, new, cfg)`、
   `switch_blocked_by_maintenance(now, settings)`、`digest(name)`（按鈕上的模型短碼）。
@@ -89,6 +90,7 @@ from utils.safe_write import JsonChange, JsonSet, NotWrittenError
 from sys_settings.paths import runtime_path
 from sys_settings.time_settings import APP_TZ, in_maintenance
 from utils import hot_files, owner_alerts, runtime_file
+from utils.background_tasks import spawn
 from utils.owner_alerts import RetestResult, Status
 
 if TYPE_CHECKING:
@@ -473,13 +475,17 @@ class ModelResidency:
     def __init__(self, llm: "LLMService", *, ocr_probe: Optional[OcrProbe] = None,
                  path: Optional[str] = None, settings: Optional[ModelResidencySettings] = None,
                  clock: Callable[[], float] = time.monotonic,
-                 now: Callable[[], datetime] = lambda: datetime.now(APP_TZ)) -> None:
+                 now: Callable[[], datetime] = lambda: datetime.now(APP_TZ),
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
         self._llm = llm
         self._ocr_probe = ocr_probe
         self.path = path or RESIDENCY_FILE
         self.settings = settings or ModelResidencySettings()
         self._clock = clock
         self._now = now
+        self._sleep = sleep
+        #: 換角色之後盯換下來的那顆的背景工作
+        self._watch_task: Optional[asyncio.Task] = None
         #: 正在做的操作（操作鎖）：(說明, 幾點開始)
         self.busy_with: Optional[tuple[str, datetime]] = None
         self._absent_since: dict[str, float] = {}
@@ -1407,10 +1413,63 @@ class ModelResidency:
         return line + "".join(f"\n{w}" for w in plan.warns if w.startswith("⚠️"))
 
     def on_switch_start(self) -> None:
-        """換角色開始前的掛勾（盯舊模型的工作在之後接上）。"""
+        """新的換角色開始：取消上一次還在盯的（它拿操作鎖才動手，取消時不會停在卸載中間）。"""
+        if self._watch_task is not None and not self._watch_task.done():
+            self._watch_task.cancel()
+        self._watch_task = None
 
     def on_switched(self, old: str) -> None:
-        """換角色成功、放閘門之後的掛勾（盯舊模型的工作在之後接上）。"""
+        """換角色成功、放閘門之後：盯換下來的那顆一陣子（保險；源頭是拿到閘門才決定送哪顆）。"""
+        self._watch_task = spawn(self.watch_retired(old), name=f"盯換下來的模型 {old}")
+
+    async def watch_retired(self, old: str) -> None:
+        """`retire_watch_seconds` 內每 `retire_watch_poll_seconds` 秒讀一次 health；換下來的那顆又出現了（多半是換之前就排好的請求、
+        整批先解析好名稱的長工作把它叫回來）：拿得到操作鎖才動手（拿不到這一輪略過）、等它閒下來、閘門裡重讀設定檔，又變回角色或
+        被勾了常駐就不卸（群主剛換回去），不然卸掉、私訊一行。同一次換角色最多卸一次，第二次再出現只記 ERROR。"""
+        rounds = max(1, int(self.settings.retire_watch_seconds // self.settings.retire_watch_poll_seconds))
+        started = self._clock()
+        unloaded = False
+        for _ in range(rounds):
+            await self._sleep(self.settings.retire_watch_poll_seconds)
+            inventory = await self._llm.backend_inventory()
+            entry = inventory.live(old) if inventory is not None else None
+            if entry is None:
+                continue
+            if unloaded:
+                logger.error("換下來的 %s 卸掉之後又出現了：有東西一直在叫它（行程 %s）", old, entry.pid)
+                return
+            if not self.try_start(f"卸掉換下來的 {old}"):
+                continue
+            try:
+                for _wait in range(6):
+                    if not entry.raw.get("is_busy"):
+                        break
+                    await self._sleep(self.settings.retire_watch_poll_seconds)
+                    inventory = await self._llm.backend_inventory()
+                    entry = inventory.live(old) if inventory is not None else None
+                    if entry is None:
+                        break
+                if entry is None:
+                    continue
+                async with self._llm.held_backend("models:watch", gate_seconds=self.settings.gate_seconds,
+                                                  settings=self.settings) as session:
+                    cfg = self._config(fresh=True)
+                    wanted = set(cfg.model_roles()) | {model_key(n) for n in cfg.resident_models()} if cfg is not None else None
+                    if wanted is None or model_key(old) in wanted:
+                        logger.info("換下來的 %s 又變回設定檔要用的，不卸、不盯了", old)
+                        return
+                    await session.unload(old)
+                unloaded = True
+                self._previous = None      # 下一輪不拿卸之前的現況比
+                owner_alerts.inform(ALERT_KIND, f"retired_{old}",
+                                    f"🧹 換下來的 {old} 在換完 {int(self._clock() - started)} 秒後又被叫回來"
+                                    "（多半是別的行程換之前就排好的請求），已卸掉。")
+            except GpuBusy:
+                continue
+            except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
+                logger.warning("換下來的 %s 卸不掉：%s", old, _reason(exc))
+            finally:
+                self.done()
 
     async def _switch_in_gate(self, session: "BackendSession", role: str, new: Optional[str],
                               expect_old: Optional[str]) -> str:

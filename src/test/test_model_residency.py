@@ -31,6 +31,8 @@
   （設定檔還沒寫、`ocr_model` 還是舊的也一樣），沒參數或沒標看圖擋下；重排用最小請求驗，換失敗退回時舊的重排也照類型驗
   （收不到對話請求）；確認畫面把舊的那顆佔的算回來（沒量過照檔案大小），第二張卡快滿不擋只用第一張的重排；
   新的那顆載著、參數不同先講；審核只改設定檔、換入清單換名、新的在載就卸
+- 盯換下來的模型：換完又被叫回來而它不是角色、沒勾常駐＝卸一次並私訊；盯的期間又換回去（閘門裡重讀設定檔）不卸；
+  操作鎖被拿著那一輪略過；新的換角色取消上一次的盯；第二次出現只記錯
 - 維護時段勾擋下、取消照做；選單送出只動選單上那幾顆；停用中照做、成功也不解除停用；操作中每分鐘的檢查略過；
   程式錯誤停用、發警報、例外照樣往外
 
@@ -1031,6 +1033,82 @@ class SwitchMainTests(ResidencyTestBase):
         line = await self.switch()
         self.assertIn("維護時段", line)
         await self.check_rolled_back(before)
+
+
+class RetiredWatchTests(ResidencyTestBase):
+    def setUp(self):
+        super().setUp()
+        self.resident("Main")
+        self.backend.add("Main", pinned=True)
+        self.backend.add("Emb")
+        self.backend.base = 0.0
+        self.polls = 0
+        self.on_poll = None
+
+        async def sleep(seconds):
+            self.polls += 1
+            self.t += seconds
+            if self.on_poll:
+                self.on_poll(self.polls)
+            await asyncio.sleep(0)
+        self.residency = self.make(sleep=sleep)
+
+    async def switched(self):
+        line = await self.residency.switch_role("main", "Gemma", expect_old="Main")
+        self.assertIn("✅", line)
+        return self.residency._watch_task
+
+    async def test_the_old_model_called_back_is_unloaded_once_and_told(self):
+        self.on_poll = lambda n: self.backend.add("Main") if n == 2 else None
+        await (await self.switched())
+        self.assertEqual(1, len([e for e in self.backend.of("unload") if e[1] == "Main" and e[2] == "models:watch"]))
+        self.assertNotIn("Main", self.backend.loaded)
+        self.assertTrue(any("又被叫回來" in a.text for a in self.sent("info")))
+
+    async def test_switched_back_while_watching_is_left_alone(self):
+        def poll(n):
+            if n == 2:
+                self.backend.add("Main")
+                data = json.loads(self.config_path.read_text(encoding="utf-8"))
+                data["model"] = data["ambient_model"] = data["personality_model"] = "Main"
+                self.write_config(data)
+        self.on_poll = poll
+        await (await self.switched())
+        self.assertIn("Main", self.backend.loaded, "閘門裡重讀設定檔：又是主模型了，不卸")
+        self.assertFalse([e for e in self.backend.of("unload") if e[2] == "models:watch"])
+
+    async def test_a_round_with_the_operation_lock_taken_is_skipped(self):
+        seen = {}
+
+        def poll(n):
+            if n == 1:
+                self.backend.add("Main")
+                self.residency.try_start("別的操作")
+            if n == 2:
+                seen["kept"] = "Main" in self.backend.loaded
+                seen["lock"] = self.residency.busy_with
+                self.residency.done()
+        self.on_poll = poll
+        await (await self.switched())
+        self.assertTrue(seen["kept"], "鎖被拿著那一輪不動手")
+        self.assertEqual("別的操作", seen["lock"][0], "也不能把別人的鎖放掉")
+        unloads = [e for e in self.backend.of("unload") if e[2] == "models:watch"]
+        self.assertEqual(1, len(unloads), "鎖放掉之後那一輪才卸")
+
+    async def test_a_new_switch_cancels_the_previous_watch(self):
+        task = await self.switched()
+        self.residency.on_switch_start()
+        await asyncio.sleep(0)
+        self.assertTrue(task.cancelled() or task.done())
+
+    async def test_a_second_appearance_is_only_logged(self):
+        def poll(n):
+            if n in (1, 3):
+                self.backend.add("Main")
+        self.on_poll = poll
+        with self.assertLogs("services.model_residency", "ERROR"):
+            await (await self.switched())
+        self.assertEqual(1, len([e for e in self.backend.of("unload") if e[2] == "models:watch"]))
 
 
 def _raise(exc):
