@@ -169,11 +169,13 @@ class ImageReadError(Exception):
 
 
 class _OcrFailed(Exception):
-    """讀字模型那一步出錯（和主模型整理出錯分開：後者不算讀字模型壞了）；`texts` 是出錯前已經讀到的那幾塊。"""
+    """讀字模型那一步出錯（和主模型整理出錯分開：後者不算讀字模型壞了）；`texts` 是出錯前已經讀到的那幾塊。
+    `retired`＝請求沒送出：讀字模型剛從設定檔換下來（`model_swap`），不是讀字模型壞了，不暫停、不私訊。"""
 
-    def __init__(self, message: str, texts: Optional[list[str]] = None) -> None:
+    def __init__(self, message: str, texts: Optional[list[str]] = None, *, retired: bool = False) -> None:
         super().__init__(message)
         self.texts = list(texts or [])
+        self.retired = retired
 
 
 class ImageReader:
@@ -455,7 +457,11 @@ class ImageReader:
                 text = await self._read_with_ocr(image, rules, data, ocr_model, trace, detail, deadline)
                 engine, model = OCR, ocr_model
             except _OcrFailed as failed:
-                self._ocr_failed(ocr_model, failed.__cause__ or failed)
+                if failed.retired:
+                    logger.info("讀字模型 %s 剛換下來、請求沒送出，這張由主模型看（%s）", ocr_model, trace)
+                    detail["ocr_retired"] = True
+                else:
+                    self._ocr_failed(ocr_model, failed.__cause__ or failed)
                 detail["ocr_error"] = type(failed.__cause__ or failed).__name__
                 if any(part.strip() for part in failed.texts):
                     # 前面幾塊已經讀到了：照用、標成沒讀完（下次整張重讀），不丟掉再請主模型從頭讀
@@ -528,6 +534,9 @@ class ImageReader:
             except _MODEL_ERRORS as exc:
                 if is_disconnected(exc):
                     raise           # 整個後端連不上：不是讀字模型的問題，不停用它；主模型一樣連不上，交給上層停手
+                if isinstance(exc, LlmAPIError) and exc.kind == "model_swap":
+                    # 排隊時選的讀字模型被設定檔換下來了（主控台清空或換了讀字模型）：請求沒送出，讀字模型沒壞
+                    raise _OcrFailed(str(exc), texts, retired=True) from exc
                 if isinstance(exc, LlmAPIError) and exc.kind == "length":
                     # 寫到長度上限、一個字都沒寫出來（輸出被後端整段當成思考、或只吐空白）：和結尾帶截斷註記的一樣，
                     # 是這一塊寫不完，不是讀字模型壞了；交給「分兩塊重讀、還是沒字就算這張的問題」

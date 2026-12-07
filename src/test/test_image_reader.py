@@ -15,6 +15,7 @@
   - 「通知過了」跟著警報走：警報被解除後再發現不在，重新登記、私訊一次；警報不在了，載回來時不說「載回來了」
   - 重測查不到載入狀態、等不到閘門算「沒測到」（untested），不是壞了
   - 讀字模型讀到一半出錯：前面讀到的塊照回、標成沒讀完，不請主模型從頭重讀；一塊都沒讀到、這張的時間也到了就不再讀
+  - 讀字請求被退回（讀字模型剛從設定檔換下來，種類 model_swap）：不算讀字模型出錯（不停用、不私訊），這張由主模型讀
   - 一張圖有自己的時間上限：時間到了停在那一塊，讀到的照回、標成只讀了前面一部分與沒讀完（上層下次整張重讀）
   - 有一塊寫到長度上限（讀字模型分兩塊後仍是、主模型自己讀時）要標出來
   - 重測：health 列著才真的讀一張小圖（不重試、不自癒）；沒設定、沒載入、查不到狀態都不送；成功才取消停用
@@ -462,6 +463,21 @@ class OcrFailureTest(ReaderTestBase):
                 self.assertEqual(llm.models_called(), [OCR_MODEL])
                 self.assertFalse(reader.ocr_paused())
                 self.assertEqual(self.alerts.emitted, [])
+
+    async def test_a_retired_ocr_model_is_not_a_broken_one(self):
+        """讀字模型剛從設定檔換下來（拿到閘門時發現、請求沒送出）：不暫停、不私訊，這張由主模型讀。"""
+        from services.llm_service import ModelRetired
+
+        def reply(model, nth):
+            return ModelRetired(f"{OCR_MODEL} 已經換下來") if model == OCR_MODEL else "主模型讀到的字"
+
+        llm = FakeLLM(reply)
+        reader = self.reader(llm)
+        reading = await reader.read(picture(800, 600), ocr_model=OCR_MODEL, trace="t")
+        self.assertEqual((reading.text, reading.engine, reading.model), ("主模型讀到的字", "vision", MAIN_MODEL))
+        self.assertTrue(reading.detail["ocr_retired"])
+        self.assertFalse(reader.ocr_paused())
+        self.assertEqual(self.alerts.emitted, [])
 
     async def test_ocr_model_timing_out_or_stuck_pauses_it(self):
         """等回應等到逾時、讀字模型的行程卡死：是讀字模型的問題，照樣停用、改由主模型讀。"""
