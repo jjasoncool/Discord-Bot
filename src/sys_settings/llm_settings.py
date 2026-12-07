@@ -513,6 +513,20 @@ class LLMRuntimeConfig(BaseModel):
                 roles.setdefault(key, []).append(field)
         return {name: tuple(fields) for name, fields in roles.items()}
 
+    def load_options_for(self, name: str | None) -> dict[str, Any] | None:
+        """這顆要用哪份載入參數（目前後端那份 profile）：`ocr_load_options` 有它就用那一份（有這筆就表示這顆要這樣載，不管它現在
+        是不是讀字模型）、其次 `model_load_options`；都沒有回 None（不帶參數、照後端存著的）。名稱照 `model_key` 比。
+        載入、量佔用的指紋、比對載著的參數都照這一條。"""
+        profile = self.backends.get(self.backend)
+        key = model_key(name)
+        if profile is None or not key:
+            return None
+        for table in (profile.ocr_load_options, profile.model_load_options):
+            for listed, options in table.items():
+                if model_key(listed) == key:
+                    return dict(options)
+        return None
+
     @model_validator(mode="after")
     def _claude_models_stay_out_of_local_fields(self) -> "LLMRuntimeConfig":
         """Claude 的模型填進本地模型的欄位（主模型、插話、讀字…、載入選項、換入清單）就是寫錯：bot 會拿它去叫本地後端，
@@ -1034,6 +1048,32 @@ class ModelSwapSettings(BaseSettings):
     #: 卸載、載入各等多久（秒）：載入是冷啟動，留實測的好幾倍；等太短是 bot 先放棄、後端照樣在載，收尾更難收
     unload_timeout_seconds: float = 60.0
     load_timeout_seconds: float = 180.0
+
+    model_config = SettingsConfigDict(extra="ignore", frozen=True)
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls: type[BaseSettings], init_settings: Any, env_settings: Any,
+                                   dotenv_settings: Any, file_secret_settings: Any) -> Tuple[Any, ...]:
+        """停用 env/dotenv，僅接受初始化參數與 class 預設值。"""
+        return (init_settings,)
+
+
+class ModelResidencySettings(BaseSettings):
+    """拿著顯示卡閘門改模型（主控台的勾選、換角色，每分鐘的常駐檢查）的細項。只吃 class 預設值，改了要重啟。"""
+
+    #: 拿到閘門之後整段最多多久（秒）：別的行程等鎖檔超過 15 分鐘就硬闖，硬闖時可能正好打在退回的中間
+    gate_hold_max_seconds: float = 600.0
+    #: 替收拾（卸新的、載回舊的與跟著不見的、驗舊的）留多久；前進的步驟只能用到「總時限－這段」
+    restore_reserve_seconds: float = 240.0
+    #: 送一次載入最多等多久（秒）；逾時不放閘門，每 `load_poll_seconds` 秒看一次它出現了沒，最多看到這段操作的期限
+    load_timeout_seconds: float = 180.0
+    load_poll_seconds: float = 5.0
+    #: 卸載最多等多久（秒）
+    unload_timeout_seconds: float = 60.0
+    #: 載完確認能算，每一題最多等多久（秒）
+    verify_timeout_seconds: float = 60.0
+    #: 等閘門最多等多久（秒）：等不到這次不做（主控台回「顯示卡忙」、每分鐘的檢查略過這一輪）
+    gate_seconds: float = 120.0
 
     model_config = SettingsConfigDict(extra="ignore", frozen=True)
 

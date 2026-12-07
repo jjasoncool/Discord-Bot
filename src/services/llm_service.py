@@ -16,7 +16,11 @@
   `pin_model(model)`（釘選）、`resolve_embed_model()`。
 - `LLMService.load_ocr_model(verify_messages=, require=, ...)` → `OcrLoadResult`：把讀字模型載回來（拿閘門、照設定檔
   `ocr_load_options`、讀一張小圖確認、釘選），只給每分鐘的檢查用；失敗不重試。
-- `model_swap_in_progress()`：bot 正拿著顯示卡換模型（/askai 排隊提示用）。
+- `model_swap_in_progress()`：bot 正拿著顯示卡換入審核模型、載入或換模型（/askai 排隊提示用）。
+- `LLMService.held_backend(owner, gate_seconds=)` → `BackendSession`：拿著閘門的後端會話（`inventory`、`load`、`unload`、`pin`、
+  `verify`、`reply`、`options_for`、`options_match`、`write_config`、`remaining`）；常駐與換角色只經它。
+  `backend_inventory(available=)`：閘門外唯讀的後端現況；`pin_model(model, pinned=)`：閘門外補釘、解釘。
+  `options_match(載著的, 要的)`／`options_fingerprint(選項, 存著的)`：載入選項是不是同一套、量佔用時的指紋。
 - `ModelSwapError`：換模型沒做成、請求沒送出。`ModelRetired`（它的子類）：排隊時選的模型被設定檔換下來了、不能轉給別顆。
 - `LLMService.gate_model(name)`：拿到閘門之後、送出之前決定實際送哪顆（主模型那幾欄換下來的轉給新主模型；
   其他換下來的、換入清單裡的丟 `ModelRetired`）。
@@ -41,6 +45,8 @@
 規則：
 - 對話請求一律拿 GPU 閘門（`stream_exclusive`）才送，確認載入（推載入選項）也在閘門裡；閘門不可重入，拿著閘門時不可再叫
   `chat_raw`／`generate_reply`。
+- 拿著閘門改模型（載入、卸載、釘選、寫設定檔的模型欄位）只經 `held_backend`：整段有總時限（`ModelResidencySettings`：
+  前進的步驟用到 `forward_deadline`、收拾用到 `deadline`），遠低於別的行程等鎖檔 15 分鐘就硬闖的上限。
 - 拿到閘門才決定送哪顆（`gate_model`）：送請求的名字在排隊前就選好了（呼叫端先解析、整批先解析好的長工作），換模型那幾分鐘
   排進來的請求帶著舊名字，照送會讓後端把舊模型載回來（新的沒釘就被擠掉、兩顆大模型同時在、或放不下清空全部）。拿著閘門送請求的
   地方都經它（守衛擋）；思考強度也照實際送的那顆換級數（`_chat_completion_checked` 在閘門裡才建請求的 extra_body）。
@@ -68,12 +74,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import hashlib
 import inspect
 import json
 import logging
+import shlex
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Iterable, Iterator, List, Optional
 
@@ -88,10 +96,12 @@ from llm.client.tool_calls import ToolRunner, assistant_message, call_name_and_a
 from llm.preprocess.vision_image import is_universal_image, to_png_first_frame
 from llm.prompt.prompt_builder import build_prompt_bundle, local_guardrails_text
 from llm.client.http_client import (
+    BackendInventory,
     LlmAPIError,
     LlmConnectionError,
     LlmHttpClient,
     LlmTimeoutError,
+    LoadedModel,
     backend_looks_broken,
     backend_message,
 )
@@ -99,8 +109,10 @@ from llm.client.http_client import (
 from sys_settings import switches
 from sys_settings.llm_settings import (
     ClaudeSettings,
+    ConfigWrite,
     LLMRuntimeConfig,
     LLMServiceSettings,
+    ModelResidencySettings,
     ModelSwapSettings,
     fit_reasoning_effort,
     is_claude_model,
@@ -108,8 +120,10 @@ from sys_settings.llm_settings import (
     load_llm_runtime_config,
     model_key,
     replaced_model,
+    update_llm_runtime_config,
 )
 from services.claude_usage import Charge, Notice
+from utils.safe_write import JsonChange
 from utils import owner_alerts
 from utils.background_tasks import spawn
 
@@ -129,6 +143,10 @@ _effort_changes_warned: set[tuple[str, str, Optional[tuple[str, ...]]]] = set()
 
 #: 換模型（設定檔 `swap_in_models`）時閘門持有者名稱的開頭：/askai 排隊時看到它，就告訴使用者在等什麼
 SWAP_OWNER_PREFIX = "swap:"
+#: 拿著閘門載入、卸載、換角色（模型常駐、主控台）時閘門持有者名稱的開頭；排隊提示一樣認得
+MODELS_OWNER_PREFIX = "models:"
+#: 拿著閘門改模型的時限；測試換成自己的一份
+_RESIDENCY = ModelResidencySettings()
 #: 換模型的細項（一輪上限、出事暫停多久、卸載與載入的時限）；測試換成自己的一份
 _SWAP = ModelSwapSettings()
 
@@ -341,9 +359,9 @@ _swap_sleep = asyncio.sleep
 
 
 def model_swap_in_progress() -> bool:
-    """bot 正拿著顯示卡換模型（一輪約一分鐘）：/askai 排隊時據此告訴使用者為什麼要等。"""
+    """bot 正拿著顯示卡換入審核模型、載入或換模型：/askai 排隊時據此告訴使用者為什麼要等。"""
     owner = current_owner()
-    return bool(owner and owner.startswith(SWAP_OWNER_PREFIX))
+    return bool(owner and owner.startswith((SWAP_OWNER_PREFIX, MODELS_OWNER_PREFIX)))
 
 
 def log_llm_usage(trace_label: str, model: str, completion: dict[str, Any]) -> None:
@@ -536,6 +554,177 @@ async def _run_to_end(func: Callable[..., Any], /, **kwargs: Any) -> Any:
         if not task.cancelled():
             task.exception()   # 做完的結果不管成敗，標成已讀，免得事後記「沒人取用的例外」
         raise
+
+
+def _arg_pairs(args: Any) -> set[tuple[str, Optional[str]]]:
+    """`llamacpp_args` 拆成（旗標, 值）：後端載著的那份多了它自己合併進來的旗標，比對時只看這邊要的每一對在不在。"""
+    try:
+        tokens = shlex.split(str(args or ""))
+    except ValueError:
+        tokens = str(args or "").split()
+    pairs: set[tuple[str, Optional[str]]] = set()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        value = None
+        if index + 1 < len(tokens) and not tokens[index + 1].startswith("-"):
+            value = tokens[index + 1]
+            index += 1
+        pairs.add((token, value))
+        index += 1
+    return pairs
+
+
+def options_match(loaded: Optional[dict[str, Any]], wanted: Optional[dict[str, Any]]) -> bool:
+    """載著的那筆（health 的 `recipe_options`）跟這份選項是不是同一套。`wanted` 是 None 或空的算一樣（不帶參數就是照後端存著的，
+    請求路徑也不會推）。後端比的是合併後的完整選項、載著的那份多了它自己加的旗標，這裡只看要的每一個鍵：`llamacpp_args`
+    看要的每一對旗標都在、`llamacpp_device` 不分大小寫、其他鍵要相等；釘不釘不算選項。"""
+    if not wanted:
+        return True
+    loaded = loaded or {}
+    for key, value in wanted.items():
+        if key == "pinned":
+            continue
+        if key == "llamacpp_args":
+            if not _arg_pairs(value) <= _arg_pairs(loaded.get(key)):
+                return False
+        elif key == "llamacpp_device":
+            if str(value).strip().lower() != str(loaded.get(key) or "").strip().lower():
+                return False
+        elif loaded.get(key) != value:
+            return False
+    return True
+
+
+def options_fingerprint(options: Optional[dict[str, Any]], saved: Optional[dict[str, Any]] = None) -> str:
+    """量佔用時那份載入選項的指紋：照鍵排序的 JSON 取 sha256 前 12 碼；不帶參數的（後端用存著的）取後端存著的那份。
+    量的時候與比的時候都照這一條算，選項改了就知道量過的數字不能用了。"""
+    chosen = options if options else (saved or {})
+    text = json.dumps({k: v for k, v in chosen.items() if k != "pinned"}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+@dataclass(frozen=True)
+class LoadSent:
+    """`BackendSession.load` 一次的結果。`outcome`：`loaded`＝後端回成功；`appeared_late`＝請求逾時、之後在 health 看到它出現；
+    `error`＝後端回錯；`timeout`＝逾時後等到期限都沒出現。不比對前後（有沒有清空到別顆由呼叫端比）。"""
+    outcome: str
+    seconds: float
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome in ("loaded", "appeared_late")
+
+
+class BackendSession:
+    """拿著 GPU 閘門的後端會話（`LLMService.held_backend` 給）：載入、卸載、釘選、確認、寫設定檔都要經它，離開閘門之後再叫任何
+    方法丟 `RuntimeError`。同步的管理 API 一律經 `_run_to_end`：被取消也等它做完才往外走，閘門不會在模型載到一半時放掉。
+
+    `deadline`＝拿到閘門的時刻＋`gate_hold_max_seconds`；`forward_deadline`＝再扣掉替收拾留的時間：前進的步驟（載入與逾時後的
+    等待、驗證）用到它為止，收拾用到 `deadline` 為止，每一步的時限取「自己的上限」與「到期剩下的」較小的。"""
+
+    def __init__(self, llm: "LLMService", admin: Any, *, owner: str, started: float,
+                 settings: ModelResidencySettings) -> None:
+        self._llm = llm
+        self._admin = admin
+        self.owner = owner
+        self.settings = settings
+        self.started = started
+        self.deadline = started + settings.gate_hold_max_seconds
+        self.forward_deadline = self.deadline - settings.restore_reserve_seconds
+        self._closed = False
+
+    def _check(self) -> None:
+        if self._closed:
+            raise RuntimeError("顯示卡閘門已經放掉了，不能再動模型")
+
+    def remaining(self, until: Optional[float] = None) -> float:
+        """到 `until`（沒給就是 `deadline`）還有幾秒，不會是負的。"""
+        return max(0.0, (self.deadline if until is None else until) - _swap_clock())
+
+    def config(self) -> Optional[LLMRuntimeConfig]:
+        return self._llm._load_runtime_config_cached()
+
+    def options_for(self, model: str) -> Optional[dict[str, Any]]:
+        """這顆要用哪份載入參數（照設定檔的 `load_options_for`）；都沒有回 None（不帶參數、照後端存著的）。"""
+        cfg = self.config()
+        return cfg.load_options_for(model) if cfg is not None else None
+
+    def options_match(self, entry: Optional[LoadedModel], model: str) -> bool:
+        return entry is not None and options_match(entry.options, self.options_for(model))
+
+    async def inventory(self, *, available: bool = False) -> Optional[BackendInventory]:
+        self._check()
+        return await _run_to_end(self._admin.inventory, available=available)
+
+    async def load(self, model: str, *, options: Optional[dict[str, Any]], until: float) -> LoadSent:
+        """送一次載入（不存進後端的設定、不帶釘選）。請求逾時不放閘門，每 `load_poll_seconds` 秒讀 health 等它出現，
+        最多等到 `until`（呼叫端給 `forward_deadline` 或收拾用的 `deadline`）。"""
+        self._check()
+        started = _swap_clock()
+        timeout = min(self.settings.load_timeout_seconds, self.remaining(until))
+        if timeout <= 0:
+            return LoadSent("timeout", 0.0, "時間到了，沒有送")
+        try:
+            await self._llm._admin_load(model, options, timeout)
+        except LlmTimeoutError:
+            while _swap_clock() < until:
+                await _swap_sleep(min(self.settings.load_poll_seconds, self.remaining(until)))
+                inventory = await self.inventory()
+                if inventory is not None and inventory.live(model) is not None:
+                    return LoadSent("appeared_late", _swap_clock() - started,
+                                    f"等了 {int(_swap_clock() - started)} 秒才載好")
+            return LoadSent("timeout", _swap_clock() - started, f"送出載入 {int(_swap_clock() - started)} 秒還沒載好")
+        except (LlmAPIError, LlmConnectionError) as exc:
+            return LoadSent("error", _swap_clock() - started, (backend_message(exc) or str(exc) or type(exc).__name__)[:200])
+        return LoadSent("loaded", _swap_clock() - started)
+
+    async def unload(self, model: str) -> bool:
+        """卸掉一顆；本來就不在回 False、不丟。"""
+        self._check()
+        timeout = max(1.0, min(self.settings.unload_timeout_seconds, self.remaining()))
+        return await self._llm._admin_unload(model, timeout)
+
+    async def pin(self, model: str, pinned: bool) -> None:
+        self._check()
+        await _run_to_end(self._admin.pin, model=model, pinned=pinned)
+
+    async def _require_loaded(self, model: str) -> None:
+        """送對話題之前先確認它載著、行程活著：送給沒載著的模型，後端會照它存的選項自己載進來。"""
+        inventory = await self.inventory()
+        if inventory is None or inventory.live(model) is None:
+            raise LLMAPIError(f"{model} 沒有載著，不送", kind="not_loaded")
+
+    async def verify(self, model: str, *, kind: str, messages: Optional[list[dict[str, object]]] = None,
+                     timeout: float) -> None:
+        """確認這顆能算（不自癒、不重試，失敗往外丟）：給了 `messages`（讀字模型的小圖）就送它；沒給照類型送最小請求。"""
+        self._check()
+        await self._require_loaded(model)
+        limit = max(1.0, min(timeout, self.remaining()))
+        if messages is not None or kind == "llm":
+            await self._llm._probe_chat(model, messages=messages or [{"role": "user", "content": "ping"}], max_tokens=8,
+                                        self_heal=False, runtime=self.config(), limit=limit)
+            return
+        await _run_to_end(self._admin.verify, model=model, kind=kind)
+
+    async def reply(self, model: str, *, messages: list[dict[str, object]], think: Optional[bool],
+                    reasoning_effort: Optional[str], max_tokens: int, timeout: float,
+                    tools: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+        """對指定的那顆送一題、回整份回應（含 `timings`）：思考強度照它收的換，不推載入選項、不自癒、不重試。"""
+        self._check()
+        await self._require_loaded(model)
+        limit = max(1.0, min(timeout, self.remaining()))
+        return await self._llm._probe_chat(model, messages=messages, max_tokens=max_tokens, self_heal=False,
+                                           runtime=self.config(), limit=limit, think=think,
+                                           reasoning_effort=reasoning_effort, tools=tools)
+
+    async def write_config(self, changes: list[JsonChange], *,
+                           expect: Optional[Callable[[LLMRuntimeConfig], Optional[str]]] = None) -> ConfigWrite:
+        """寫設定檔（bot 寫模型欄位只有這一條路：拿著閘門）；被取消也等它寫完才往外走。"""
+        self._check()
+        return await _run_to_end(update_llm_runtime_config, changes=list(changes),
+                                 path=self._llm.settings.llm_runtime_model_path, expect=expect)
 
 
 @dataclass(frozen=True)
@@ -744,12 +933,53 @@ class LLMService:
             return None
         return await asyncio.to_thread(check, window_seconds)
 
-    async def pin_model(self, model: str) -> None:
-        """釘住一顆載著的模型（格子滿了不被擠掉；只設旗標、不載入、不拿閘門）。後端不能釘丟 `LlmAPIError(kind="unsupported")`。"""
+    async def pin_model(self, model: str, *, pinned: bool = True) -> None:
+        """釘住（`pinned=False` 解除）一顆載著的模型（格子滿了不被擠掉；只設旗標、不載入、不拿閘門）。
+        後端不能釘丟 `LlmAPIError(kind="unsupported")`。"""
         pin = getattr(self._client.admin, "pin", None)
         if pin is None:
             raise LLMAPIError("這個後端不能釘選模型", kind="unsupported")
-        await asyncio.to_thread(pin, model=model)
+        await asyncio.to_thread(pin, model=model, pinned=pinned)
+
+    async def backend_inventory(self, *, available: bool = False) -> Optional[BackendInventory]:
+        """後端現況（載著哪些、每類幾格、每張卡用了多少；`available=True` 連可以載入的清單）：閘門外、唯讀。
+        後端沒有這種管理 API 時只回載著的清單、`residency_supported=False`；查不到回 None。"""
+        admin = self._client.admin
+        inventory = getattr(admin, "inventory", None)
+        if inventory is None:
+            loaded = await self.loaded_models()
+            if loaded is None:
+                return None
+            entries = {name: LoadedModel(name, str(entry.get("type") or ""), _entry_pid(entry), entry.get("pinned") is True,
+                                         True, True, {}, dict(entry)) for name, entry in loaded.items()}
+            return BackendInventory(loaded=entries, gpus_supported=False, residency_supported=False)
+        result = await asyncio.to_thread(inventory, available=available)
+        if result is not None and any(getattr(admin, name, None) is None for name in ("load", "unload", "pin")):
+            from dataclasses import replace
+            result = replace(result, residency_supported=False)
+        return result
+
+    @asynccontextmanager
+    async def held_backend(self, owner: str, *, gate_seconds: float,
+                           settings: Optional[ModelResidencySettings] = None):
+        """拿著 GPU 閘門的後端會話（`BackendSession`）：載入、卸載、換角色的步驟與退回在模型常駐那邊，這裡只給「拿著閘門才能叫」
+        的原語。進入時等閘門最多 `gate_seconds`（等不到丟 `GpuBusy`）、等這個行程的載入與自癒做完（最多等到前進的期限）、
+        先卸掉換入沒收乾淨的那顆；後端不能載入、卸載、釘選丟 `LlmAPIError(kind="unsupported")`。`owner` 以 `models:` 開頭。"""
+        admin = self._client.admin
+        if any(getattr(admin, name, None) is None for name in ("inventory", "load", "unload", "pin")):
+            raise LLMAPIError("這個後端不能由 bot 載入、卸載、釘選模型", kind="unsupported")
+        limits = settings or _RESIDENCY
+        async with wait_at_most(gpu_exclusive(owner), gate_seconds):
+            session = BackendSession(self, admin, owner=owner, started=_swap_clock(), settings=limits)
+            try:
+                if not await self._wait_backend_idle(until=session.forward_deadline):
+                    raise GpuBusy("後端一直在載入或重開別的模型")
+                runtime = self._load_runtime_config_cached()
+                profile = runtime.backends.get(runtime.backend) if runtime is not None else None
+                await self._clear_swap_leftovers(profile.swap_in_models if profile is not None else [])
+                yield session
+            finally:
+                session._closed = True
 
     async def load_ocr_model(self, *, verify_messages: list[dict[str, object]], require: Iterable[str] = (),
                              gate_seconds: float, load_timeout: float, verify_timeout: float) -> OcrLoadResult:
@@ -977,12 +1207,13 @@ class LLMService:
         _SWAP_FAILED_AT[model] = _swap_clock()
         self._swap_alert(model, f"{what}接下來 {int(_SWAP.pause_seconds // 60)} 分鐘審核改用主模型、不再換。", inform=True)
 
-    async def _wait_backend_idle(self) -> bool:
-        """等這個行程對後端的載入、重開做完（最多一次載入的時限）；後端的 admin 說不出來就不等。回有沒有等到。"""
+    async def _wait_backend_idle(self, *, until: Optional[float] = None) -> bool:
+        """等這個行程對後端的載入、重開做完（最多等到 `until`，沒給就是一次載入的時限）；後端的 admin 說不出來就不等。
+        回有沒有等到。"""
         busy = getattr(self._client.admin, "busy", None)
         if busy is None:
             return True
-        deadline = _swap_clock() + _SWAP.load_timeout_seconds
+        deadline = _swap_clock() + _SWAP.load_timeout_seconds if until is None else until
         while busy():
             if _swap_clock() >= deadline:
                 return False
@@ -1200,7 +1431,8 @@ class LLMService:
 
     async def _probe_chat(self, target: str, *, messages: list[dict[str, object]], max_tokens: int, self_heal: bool,
                           runtime: Optional[LLMRuntimeConfig], limit: float, think: Optional[bool] = False,
-                          reasoning_effort: Optional[str] = None) -> dict[str, Any]:
+                          reasoning_effort: Optional[str] = None,
+                          tools: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
         """送一次最小的對話請求（呼叫端拿著 GPU 閘門），回整份回應；沒有 choices 就丟。不推載入選項：要不要先確認載入由呼叫端決定
         （讀字模型不能推）。`self_heal=False`：後端壞了也不重開那顆模型。預設關著思考；`think=None` 照一般請求的頂層設定。
         不重試、短逾時：探測要的是「現在答不答得出來」，不是等它慢慢好。admin 自己建一個，關的時候才不會關到正式 client 的"""
@@ -1211,6 +1443,8 @@ class LLMService:
             extra_body = self._build_chat_extra_body(model=target, think=think, repeat_penalty=None, num_ctx=None,
                                                      keep_alive=None, reasoning_effort=reasoning_effort)
             extra_body["max_tokens"] = max_tokens
+            if tools:
+                extra_body["tools"] = tools
             completion = await client.chat_completion(
                 model=target, messages=_convert_messages_for_openai(messages), temperature=0.0, timeout=limit,
                 extra_body=extra_body, self_heal=self_heal,

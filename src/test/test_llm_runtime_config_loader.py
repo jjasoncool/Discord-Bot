@@ -8,6 +8,7 @@
   - Claude 的清單：「是不是 Claude」完全比對清單裡的名字（名稱帶 claude 的本地模型不算、大小寫不同不算），設定讀不到
     當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
   - 角色（`model_roles`）：每顆模型擔任哪些工作；人格萃取空著算主模型的、插話空著不算角色、`user.` 前綴不分兩顆
+  - 載入參數（`load_options_for`）：`ocr_load_options` 有的照那份、其次 `model_load_options`，名稱照比對鍵、回複本
   - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
   - 本地模型的名稱比對（`model_key`）：前後空白與 `user.` 前綴不算差別（設定檔寫帶 `user.` 的、後端回不帶的）；
     後端狀態的查詢（`find_loaded`、`is_loaded`）照它比
@@ -367,6 +368,20 @@ class ModelRolesTests(unittest.TestCase):
         roles = LLMRuntimeConfig.model_validate({**GOOD, "personality_model": "other"}).model_roles()
         self.assertEqual(roles["main-model"], ("model",))
         self.assertEqual(roles["other"], ("personality_model",))
+
+
+class LoadOptionsTests(unittest.TestCase):
+    def test_ocr_options_first_then_normal_ones_by_model_key(self):
+        cfg = LLMRuntimeConfig.model_validate({**GOOD, "ocr_model": "ocr", "backends": {"lemonade": {
+            "model_load_options": {"main-model": {"ctx_size": 65536}, "user.small": {"ctx_size": 4096}},
+            "ocr_load_options": {"ocr": {"ctx_size": 8192, "llamacpp_device": "vulkan1", "merge_args": False}}}}})
+        self.assertEqual("vulkan1", cfg.load_options_for("ocr")["llamacpp_device"])
+        self.assertEqual({"ctx_size": 4096}, cfg.load_options_for("small"), "名稱照比對鍵，不帶 user. 也找得到")
+        self.assertEqual({"ctx_size": 65536}, cfg.load_options_for(" main-model "))
+        self.assertIsNone(cfg.load_options_for("gemma"), "都沒有：照後端存著的")
+        self.assertIsNone(cfg.load_options_for(None))
+        cfg.load_options_for("ocr")["ctx_size"] = 1
+        self.assertEqual(8192, cfg.load_options_for("ocr")["ctx_size"], "回的是複本")
 
 
 class ClaudeListTests(unittest.TestCase):

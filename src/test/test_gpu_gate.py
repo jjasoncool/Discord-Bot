@@ -19,6 +19,12 @@
 5. **載回讀字模型（`load_ocr_model`）拿著閘門、只送一次。** 照設定檔的載入參數、不存進後端；先讀一張小圖確認（不自癒）
    再釘選；進閘門後它已經在、或該在的模型不在就不送；載入失敗不重試、列出跟著不見的模型；等不到閘門回 busy、不送。
 
+6. **拿著閘門的後端會話（`held_backend`）。** 進入要拿到閘門（持有者 `models:` 開頭，/askai 排隊提示認得）、等這個行程的載入
+   做完、先清換入殘留；等不到丟 GpuBusy；後端不能載入釘選丟 unsupported；離開閘門後再叫方法丟錯。載入不存、不帶釘選，
+   逾時後等到出現＝appeared_late、到期限沒出現＝timeout；卸載 404 不算錯；對話題送之前那顆不在就不送、帶工具、強度照那顆收的換；
+   載入參數有讀字的那份就用那份、其次一般的、都沒有回 None；被取消時等管理 API 與寫設定檔做完才放閘門；
+   最壞情況（載入逾時、等到前進的期限、收拾也等滿）拿著閘門不超過總時限。
+
 執行：
     cd src && python -m unittest test.test_gpu_gate -v
 """
@@ -1098,6 +1104,188 @@ class OcrLoadTests(_GateTestCase):
     def test_lemonade_admin_offers_what_the_ocr_load_looks_for(self):
         for name in ("load", "pin", "loaded_models", "recent_trouble", "busy"):
             self.assertTrue(callable(getattr(LemonadeAdmin, name, None)), name)
+
+
+class _HeldBackend(_SwapBackend):
+    """`_SwapBackend` 加上會話要的 inventory、pin、verify、busy；`load_seconds` 給了就讓載入在假時鐘上花那麼久再逾時。"""
+
+    def __init__(self, loaded=("main", "ocr"), **kwargs):
+        super().__init__(loaded, **kwargs)
+        self.clock = None
+        self.load_seconds = None
+        self.busy_until = 0.0
+        self.appear_after = None   # 載入逾時後，假時鐘到了這個時刻才在 health 出現
+
+    def inventory(self, *, available=False):
+        from llm.client.http_client import BackendInventory, LoadedModel
+        self.events.append(("inventory", gate.current_owner()))
+        now = self.clock.now() if self.clock else 0.0
+        names = set(self.loaded)
+        if self.appear_after is not None and now >= self.appear_after:
+            names.add(self.late)
+        return BackendInventory(loaded={n: LoadedModel(n, "llm", 1, False, True, True, {}, {"model_name": n}) for n in names})
+
+    def load(self, *, model_name, recipe_options, timeout, save_options=True):
+        self.events.append(("load", model_name, dict(recipe_options), save_options, gate.current_owner()))
+        if self.load_seconds is not None:
+            self.clock._now += min(timeout, self.load_seconds)
+            self.late = model_name
+            raise LlmTimeoutError("load timed out")
+        if model_name in self.fail_load:
+            raise LlmAPIError("HTTP 500", status=500)
+        self.loaded.add(model_name)
+
+    def pin(self, *, model, pinned=True, timeout=30.0):
+        self.events.append(("pin", model, pinned, gate.current_owner()))
+
+    def verify(self, *, model, kind):
+        self.events.append(("verify", model, kind))
+
+    def busy(self):
+        return self.clock is not None and self.clock.now() < self.busy_until
+
+
+def _held_config(**extra) -> LLMRuntimeConfig:
+    return LLMRuntimeConfig(
+        backend="lemonade", model="main", embed_model="emb", ocr_model="ocr", moderation_model="small",
+        reasoning_effort="xhigh", reasoning_efforts={"main": ["medium"]},
+        backends={"lemonade": BackendProfile(
+            model_load_options={"main": {"ctx_size": 65536}, "small": {"ctx_size": 4096}},
+            swap_in_models=["small"],
+            ocr_load_options={"ocr": {"ctx_size": 8192, "llamacpp_device": "vulkan1", "merge_args": False}})},
+        **extra)
+
+
+class HeldBackendTests(_GateTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.clock = FakeClock(1000.0)
+        for name, value in (("_swap_clock", self.clock.now), ("_swap_sleep", self.clock.sleep)):
+            patcher = mock.patch.object(llm_service, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.backend = _HeldBackend()
+        self.backend.clock = self.clock
+        self.svc = _swap_service(self.backend, _held_config())
+
+    async def test_enters_with_the_gate_waits_for_loading_and_clears_swap_leftovers_first(self):
+        self.backend.loaded.add("small")
+        self.backend.busy_until = 1010.0
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            self.assertEqual("models:test", gate.current_owner())
+            self.assertTrue(llm_service.model_swap_in_progress(), "排隊提示認得 models: 開頭")
+            self.assertGreaterEqual(self.clock.now(), 1010.0, "等這個行程的載入做完才動")
+            self.assertEqual([("unload", "small", "models:test")], self.backend.of("unload"), "先清換入殘留")
+            self.assertEqual(session.deadline - session.forward_deadline, llm_service._RESIDENCY.restore_reserve_seconds)
+        self.assertIsNone(gate.current_owner())
+        with self.assertRaises(RuntimeError):
+            await session.unload("main")
+
+    async def test_a_backend_busy_until_the_deadline_is_gpu_busy(self):
+        self.backend.busy_until = 10 ** 9
+        with self.assertRaises(gate.GpuBusy):
+            async with self.svc.held_backend("models:test", gate_seconds=5):
+                self.fail("不該進來")
+
+    async def test_a_backend_that_cannot_pin_is_unsupported(self):
+        self.backend.pin = None
+        with self.assertRaises(LlmAPIError) as caught:
+            async with self.svc.held_backend("models:test", gate_seconds=5):
+                pass
+        self.assertEqual("unsupported", caught.exception.kind)
+
+    async def test_load_does_not_save_or_pin_and_unload_404_is_fine(self):
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            sent = await session.load("gemma", options={"ctx_size": 1}, until=session.forward_deadline)
+            self.assertEqual("loaded", sent.outcome)
+            self.assertFalse(await session.unload("not-there"))
+        load = [e for e in self.backend.of("load") if e[1] == "gemma"][0]
+        self.assertEqual((load[2], load[3]), ({"ctx_size": 1}, False), "不存進後端、不帶釘選")
+
+    async def test_a_load_that_times_out_waits_for_it_to_appear_until_the_deadline(self):
+        self.backend.load_seconds = 180
+        self.backend.appear_after = 1000 + 180 + 30
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            sent = await session.load("gemma", options=None, until=session.forward_deadline)
+        self.assertEqual("appeared_late", sent.outcome)
+        self.backend.appear_after = None
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            sent = await session.load("gemma", options=None, until=session.forward_deadline)
+            self.assertEqual("timeout", sent.outcome)
+            self.assertLessEqual(self.clock.now(), session.forward_deadline + 0.001)
+
+    async def test_worst_case_holds_the_gate_no_longer_than_the_total_limit(self):
+        """載入逾時、等到前進的期限、收拾的載入也逾時等到最後：拿著閘門不超過總時限。"""
+        self.backend.load_seconds = 10 ** 6
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            started = session.started
+            await session.load("new", options=None, until=session.forward_deadline)
+            await session.load("old", options=None, until=session.deadline)
+            await session.load("other", options=None, until=session.deadline)
+            await session.unload("new")
+        self.assertLessEqual(self.clock.now() - started, llm_service._RESIDENCY.gate_hold_max_seconds + 0.001)
+
+    async def test_reply_is_not_sent_to_a_model_that_is_not_loaded(self):
+        sent = []
+
+        async def probe_chat(target, **kwargs):
+            sent.append((target, kwargs))
+            return {"choices": [{"message": {"content": "ok"}}]}
+        self.svc._probe_chat = probe_chat
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            with self.assertRaises(LlmAPIError) as caught:
+                await session.reply("gone", messages=[{"role": "user", "content": "x"}], think=None,
+                                    reasoning_effort=None, max_tokens=8, timeout=30)
+            self.assertEqual("not_loaded", caught.exception.kind)
+            tools = [{"type": "function", "function": {"name": "weather"}}]
+            await session.reply("main", messages=[{"role": "user", "content": "x"}], think=None, reasoning_effort="low",
+                                max_tokens=8, timeout=30, tools=tools)
+        self.assertEqual(["main"], [target for target, _ in sent])
+        self.assertEqual(tools, sent[0][1]["tools"])
+        self.assertFalse(sent[0][1]["self_heal"], "不自癒")
+
+    async def test_load_options_prefer_the_ocr_ones_then_the_normal_ones(self):
+        async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+            self.assertEqual("vulkan1", session.options_for("ocr")["llamacpp_device"])
+            self.assertEqual({"ctx_size": 65536}, session.options_for("main"))
+            self.assertEqual({"ctx_size": 4096}, session.options_for("user.small"))
+            self.assertIsNone(session.options_for("gemma"), "都沒有：照後端存著的")
+
+    def test_options_match_like_the_backend(self):
+        loaded = {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 6 -ts 55,45 --spec-type draft-mtp --parallel 1",
+                  "llamacpp_device": "Vulkan0,Vulkan1"}
+        self.assertTrue(llm_service.options_match(loaded, {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 6 -ts 55,45"}))
+        self.assertFalse(llm_service.options_match(loaded, {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 3"}))
+        self.assertFalse(llm_service.options_match(loaded, {"ctx_size": 4096}))
+        self.assertTrue(llm_service.options_match(loaded, {"llamacpp_device": "vulkan0,vulkan1"}))
+        self.assertTrue(llm_service.options_match(loaded, None), "不帶參數＝照後端存著的")
+        self.assertNotEqual(llm_service.options_fingerprint({"ctx_size": 1}), llm_service.options_fingerprint({"ctx_size": 2}))
+        self.assertEqual(llm_service.options_fingerprint(None, {"ctx_size": 3}), llm_service.options_fingerprint({"ctx_size": 3}))
+
+    async def test_a_cancelled_config_write_finishes_before_the_gate_is_released(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+
+        def slow_write(**kwargs):
+            started.set()
+            release.wait(5)
+            return "written"
+
+        async def hold():
+            async with self.svc.held_backend("models:test", gate_seconds=5) as session:
+                with mock.patch.object(llm_service, "update_llm_runtime_config", slow_write):
+                    await session.write_config([], expect=None)
+
+        task = asyncio.create_task(hold())
+        await asyncio.wait_for(asyncio.to_thread(started.wait, 5), timeout=10)
+        self.assertTrue(started.is_set(), "寫入的執行緒沒有開始")
+        task.cancel()
+        await asyncio.sleep(0.05)
+        self.assertEqual("models:test", gate.current_owner(), "寫到一半不放閘門")
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        self.assertIsNone(gate.current_owner())
 
 
 class SwapConfigTests(unittest.TestCase):
