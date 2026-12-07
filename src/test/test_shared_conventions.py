@@ -362,6 +362,18 @@ def _find_gated_sends_without_gate_model_in_tree(tree: ast.AST) -> list[int]:
     return hits
 
 
+def _find_model_changes_outside_residency(path: Path) -> list[int]:
+    return _find_model_changes_outside_residency_in_tree(_parse(path))
+
+
+def _find_model_changes_outside_residency_in_tree(tree: ast.AST) -> list[int]:
+    """叫 `.held_backend(`（拿著閘門載入、卸載、換角色、寫設定檔的模型欄位）或 `.pin_model(`（釘選、解除釘選）的那幾行：
+    各處自己載、自己釘會繞過維護時段、格子、停用、退回，釘了設定檔沒記的模型會讓設定檔要的那顆被拒絕載入。"""
+    return sorted({node.lineno for node in ast.walk(tree)
+                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr in ("held_backend", "pin_model")})
+
+
 def _find_raw_runtime_json_io(path: Path) -> list[int]:
     """自己 `open()`／`read_text()`／`write_text()` 一個 bot 寫的檔（`settings/runtime/` 底下、舊名 `*_runtime.json`、價格表）的那幾行。
 
@@ -2503,6 +2515,12 @@ RULES = [
         allowed={"llm/client/lemonade_admin.py"},
     ),
     Rule(
+        name="拿著閘門改模型（載入、卸載、釘選、換角色）不經模型常駐（會繞過維護時段、格子、停用、退回）",
+        finder=_find_model_changes_outside_residency,
+        canonical="services.model_residency.ModelResidency（每分鐘的常駐檢查、主控台「模型」的勾選與換角色）",
+        allowed={"services/model_residency.py", "services/llm_service.py"},
+    ),
+    Rule(
         name="拿著閘門送請求卻沒照 gate_model 決定送哪顆（排隊時選的舊名照送，後端會把換下來的模型載回來）",
         finder=_find_gated_sends_without_gate_model,
         canonical="services.llm_service.LLMService.gate_model（拿到閘門之後、送出之前叫）",
@@ -3136,6 +3154,18 @@ class InventoryEndpointFinderTests(unittest.TestCase):
     def test_docstrings_and_other_paths_pass(self):
         src = 'def f():\n    """讀 /api/v1/models 的那層在 lemonade_admin。"""\n    get("/api/v1/health")\n'
         self.assertEqual(_find_backend_inventory_endpoints_in_tree(ast.parse(src)), [])
+
+
+class ModelChangeFinderTests(unittest.TestCase):
+    """「拿著閘門改模型不經模型常駐」規則的偵測器。"""
+
+    def test_catches_holding_the_backend_and_pinning(self):
+        src = "async with llm.held_backend('x', gate_seconds=1) as s:\n    pass\nawait self._llm.pin_model('m', pinned=False)\n"
+        self.assertEqual(_find_model_changes_outside_residency_in_tree(ast.parse(src)), [1, 3])
+
+    def test_other_calls_and_the_word_in_strings_pass(self):
+        src = "x = 'held_backend('\nawait llm.backend_inventory()\nmodel.pin(1)\n"
+        self.assertEqual(_find_model_changes_outside_residency_in_tree(ast.parse(src)), [])
 
 
 class GatedSendFinderTests(unittest.TestCase):
