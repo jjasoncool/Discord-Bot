@@ -1086,6 +1086,18 @@ def _code_strings_in_tree(tree: ast.Module):
             yield node.lineno, node.value
 
 
+_INVENTORY_ENDPOINT = re.compile(r"/api/v1/(models|system-stats)\b")
+
+
+def _find_backend_inventory_endpoints(path: Path) -> list[int]:
+    return _find_backend_inventory_endpoints_in_tree(_parse(path))
+
+
+def _find_backend_inventory_endpoints_in_tree(tree: ast.Module) -> list[int]:
+    """程式字串裡寫了後端的模型清單、顯示卡用量端點（docstring 不算）：怎麼推類型、卡剩多少只有 `LemonadeAdmin.inventory` 一份。"""
+    return sorted({line for line, text in _code_strings_in_tree(tree) if _INVENTORY_ENDPOINT.search(text)})
+
+
 def _find_browser_user_agents(path: Path) -> list[int]:
     """自己寫的瀏覽器識別字串（字串裡有 `Mozilla/5.0`）或自己 import fake_useragent。
     抓圖、抓網頁要像瀏覽器的標頭只有 `utils.safe_fetch.browser_headers` 一份：轉發的圖、活動封面原本各寫一份，
@@ -2450,6 +2462,12 @@ RULES = [
         },
     ),
     Rule(
+        name="自己打後端的模型清單、顯示卡用量（第二份就會有第二套「類型怎麼推、卡剩多少」）",
+        finder=_find_backend_inventory_endpoints,
+        canonical="llm.client.lemonade_admin.LemonadeAdmin.inventory（經 LLMService.backend_inventory）",
+        allowed={"llm/client/lemonade_admin.py"},
+    ),
+    Rule(
         name="自己寫 LLM runtime 設定檔（整份重寫會把手寫的排版洗掉、蓋掉群主剛存的；沒驗證寫壞了整份不採用）",
         finder=_find_runtime_config_writes,
         canonical="sys_settings.llm_settings.update_llm_runtime_config（只改這次的鍵、保留排版、驗證、換名前比對、備份）",
@@ -3065,6 +3083,18 @@ class DirectModelLoadFinderTests(unittest.TestCase):
             "svc.release_model('m')\n"
         )
         self.assertEqual(self._scan(src), [])
+
+
+class InventoryEndpointFinderTests(unittest.TestCase):
+    """「自己打後端的模型清單、顯示卡用量」規則的偵測器。"""
+
+    def test_catches_the_endpoints_in_code_strings(self):
+        src = 'requests.get(host + "/api/v1/system-stats")\nurl = f"{host}/api/v1/models"\n'
+        self.assertEqual(_find_backend_inventory_endpoints_in_tree(ast.parse(src)), [1, 2])
+
+    def test_docstrings_and_other_paths_pass(self):
+        src = 'def f():\n    """讀 /api/v1/models 的那層在 lemonade_admin。"""\n    get("/api/v1/health")\n'
+        self.assertEqual(_find_backend_inventory_endpoints_in_tree(ast.parse(src)), [])
 
 
 class RuntimeConfigWriteFinderTests(unittest.TestCase):

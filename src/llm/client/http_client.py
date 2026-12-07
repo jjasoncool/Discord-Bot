@@ -13,6 +13,8 @@
   - backend_message(exc)：錯誤裡後端自己講的那句話（給人看的原因：自癒通知、探測結果）。
   - judge_failure／raise_verdict：送出失敗的分類與丟出，admin 的管理 API 也用同一份。
   - `admin`：建構時掛上的 `BackendAdmin`（`unwrap(data)` 拆後端特有的錯誤信封、`heal(model, reason)` 重載），可為 None。
+  - `GpuMemory`／`LoadedModel`／`AvailableModel`／`BackendInventory`：後端「載著哪些、可以載哪些、每類幾格、每張卡用了多少」的樣子，
+    由有這種能力的 admin 填（`inventory`）；放這裡是因為服務層不 import 各家的 admin 模組。
 
 規則：
   - 送出失敗怎麼辦只有 `judge_failure` 一份：重不重試看錯誤種類與剩幾次；重不重載只看後端是不是卡死或壞了，
@@ -34,8 +36,8 @@ import contextlib
 import json
 import logging
 import time
-from dataclasses import dataclass
-from typing import Any, Callable, NoReturn, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Callable, NoReturn, Optional, Protocol
 
 import httpx
 
@@ -49,6 +51,68 @@ _BACKEND_BROKEN_SIGNATURES = ("ErrorDeviceLost", "device lost", "decode() failed
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_BACKOFF_INITIAL_S = 1.0
 DEFAULT_BACKOFF_FACTOR = 2.0
+
+
+@dataclass(frozen=True)
+class GpuMemory:
+    """一張顯示卡的專用記憶體（GiB）。`id` 是後端給的卡號（Windows 上是 adapter LUID，只保證開機期間不變）。"""
+    id: str
+    name: str
+    used_gb: float
+    total_gb: float
+
+    @property
+    def free_gb(self) -> float:
+        return max(self.total_gb - self.used_gb, 0.0)
+
+
+@dataclass(frozen=True)
+class LoadedModel:
+    """後端現在載著的一顆。`name` 照比對鍵（不帶 `user.`）；`alive` 是行程還活著；`standard` 是佔一般格子的（不是常駐池這類）；
+    `options` 是這次實際用的載入選項（含後端自己合併進來的旗標）。"""
+    name: str
+    type: str
+    pid: Optional[int]
+    pinned: bool
+    alive: bool
+    standard: bool
+    options: dict = field(default_factory=dict, compare=False)
+    raw: dict = field(default_factory=dict, compare=False)
+
+
+@dataclass(frozen=True)
+class AvailableModel:
+    """後端清單上可以載入（已下載）的一顆。`size_gb` 是檔案大小（不知道是 None）；`saved_options` 是後端存著的載入選項。"""
+    name: str
+    type: str
+    labels: tuple[str, ...]
+    size_gb: Optional[float]
+    saved_options: dict = field(default_factory=dict, compare=False)
+
+
+@dataclass(frozen=True)
+class BackendInventory:
+    """一次讀到的後端現況。`gpus` 是 None＝這次讀不到（`gpus_supported` 是 False＝這版後端沒有這支端點）；`max_models` 是 None＝讀不到
+    每類幾格；`available` 是 None＝沒要或讀不到清單；`steady`＝前後兩次讀的載著清單（名稱與行程）一樣，中間沒有模型正在換。
+    `residency_supported` 是 False＝這個後端不能由 bot 載入、釘選（只有載著的清單）。"""
+    loaded: dict[str, LoadedModel]
+    max_models: Optional[dict[str, int]] = None
+    gpus: Optional[tuple[GpuMemory, ...]] = None
+    gpus_supported: bool = True
+    available: Optional[dict[str, AvailableModel]] = None
+    version: str = ""
+    steady: bool = True
+    residency_supported: bool = True
+
+    def live(self, name: Optional[str]) -> Optional[LoadedModel]:
+        """這顆載著而且行程活著的那一筆（名稱照比對鍵）；不在回 None。"""
+        # 比對鍵跟 `sys_settings.llm_settings.model_key` 同一條規則；這一層只依賴標準庫，不 import 設定層
+        entry = self.loaded.get((name or "").strip().removeprefix("user.").strip())
+        return entry if entry is not None and entry.alive else None
+
+    def loaded_map(self) -> dict[str, dict]:
+        """跟 `loaded_models()` 一樣的樣子：活著的那幾顆，名稱 → 後端回的那一筆。"""
+        return {name: entry.raw for name, entry in self.loaded.items() if entry.alive}
 
 
 class LlmAPIError(Exception):

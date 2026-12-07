@@ -6,7 +6,8 @@
   `probe_backend`（介面層每分鐘問放棄中的模型行程換了沒、重新偵測時單獨驗一顆）、`load_ocr_model`／`loaded_models`／
   `pin_model`／`backend_trouble`（每分鐘看讀字模型、把它載回並釘選）；介面層 `commands.owner_alert_commands`
   用 `allow_heal` 打開自癒、`reset_cache`／`release` 清紀錄。
-  下層：Lemonade 的 /api/v1/load、/api/v1/unload、/api/v1/health、/internal/pin，重開後驗證打的 OpenAI 相容端點；自癒放棄、重開失敗、
+  下層：Lemonade 的 /api/v1/load、/api/v1/unload、/api/v1/health、/api/v1/models、/api/v1/system-stats、/internal/pin，
+  重開後驗證打的 OpenAI 相容端點；自癒放棄、重開失敗、
   重開了還是壞經 `utils.owner_alerts.emit` 交給介面層（私訊群主＋「重新偵測」按鈕），救回來 `inform` 一行。
 
 介面：
@@ -19,7 +20,10 @@
 - `LemonadeAdmin.check(model)`：單獨驗一顆模型（照 health 或上次自癒記下的類型送最小請求），重新偵測測主模型以外的用。
 - `LemonadeAdmin.is_loaded(model)`：這顆模型是不是已經載入（只讀 health，不觸發載入）；查不到回 None。
   `loaded_models()`：一次拿全部載著的模型（名稱 → health 那一筆：pid、type、pinned…）；查不到回 None。
-- `LemonadeAdmin.pin(model=)`：釘住一顆載著的模型（格子滿了不被擠掉；只設旗標、不載入）。
+- `LemonadeAdmin.pin(model=, pinned=True)`：釘住（或解除釘選）一顆載著的模型（格子滿了不被擠掉；只設旗標、不載入）。
+- `LemonadeAdmin.inventory(available=False)` → `BackendInventory`：載著哪些（health）、每類幾格、每張卡用了多少（system-stats）、
+  可以載哪些（`available=True` 時讀已下載的清單，類型照 labels 推）；health 讀不到回 None。`/api/v1/models`、`/api/v1/system-stats`
+  只在這裡打（守衛擋別處）。`model_type(labels)`：照後端自己的規則把 labels 換成類型。
 - `LemonadeAdmin.recent_trouble(window_seconds)`：這台後端最近有沒有壞過（正在重開、放棄中、這段時間有請求回報壞了），
   有就回一句原因；只看行程內的紀錄。
 - `LemonadeAdmin.busy()`：這個行程正在載入或重開模型（換模型等它做完再動）。
@@ -68,6 +72,10 @@ from typing import Any, Callable, Iterable, Optional
 import httpx
 
 from llm.client.http_client import (
+    AvailableModel,
+    BackendInventory,
+    GpuMemory,
+    LoadedModel,
     LlmAPIError,
     LlmConnectionError,
     LlmTimeoutError,
@@ -206,6 +214,31 @@ def heal_summary() -> str:
              for (_, model), at in gave_up.items()]
     parts += [f"{key[1]} 這一小時重開 {len(ts)} 次" for key, ts in recent.items() if ts and key not in gave_up]
     return "；".join(parts) if parts else "這一小時沒有重開過"
+
+
+#: 只有這幾個 label 決定部署成哪一類（照後端自己的規則：有 chat 就是對話模型，其次依序看這張表；都沒有也算對話模型）。
+#: vision、tool-calling 這類只是能力，不決定類別：讀字模型的 labels 有 chat，跟主模型搶同一組格子
+_MODE_LABELS = (
+    (("embeddings", "embedding"), "embedding"), (("reranking",), "reranking"), (("transcription",), "transcription"),
+    (("image",), "image"), (("tts",), "tts"), (("audio-generation",), "audio-generation"),
+    (("classification", "classifier"), "classification"), (("3d",), "mesh"), (("video",), "video"),
+)
+
+
+def model_type(labels: Iterable[str]) -> str:
+    """後端清單上的 labels 換成類型（llm、embedding、reranking…），照後端判斷部署方式的規則。"""
+    labels = [str(label) for label in labels]
+    if "chat" in labels:
+        return "llm"
+    for label in labels:
+        for names, kind in _MODE_LABELS:
+            if label in names:
+                return kind
+    return "llm"
+
+
+def _number(value: Any) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def _pid(entry: Optional[dict[str, Any]]) -> Optional[int]:
@@ -444,18 +477,88 @@ class LemonadeAdmin:
                 replaced.append(model)
         return replaced
 
-    def _loaded_backends(self) -> Optional[dict[str, dict[str, Any]]]:
-        """/api/v1/health 的 all_models_loaded，照模型名稱；查不到回 None。"""
+    def _health(self) -> Optional[dict[str, Any]]:
+        """整份 /api/v1/health；查不到回 None。`loaded_models`、`is_loaded`、`inventory` 都是它的投影。"""
         try:
             resp = self._http.get(self._host + "/api/v1/health", timeout=_HEALTH_TIMEOUT_S)
             data = resp.json() if resp.is_success else None
         except (httpx.RequestError, ValueError) as exc:
             logger.info("Lemonade health 查不到：%s", exc)
             return None
-        if not isinstance(data, dict):
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _entries(health: Optional[dict[str, Any]]) -> Optional[dict[str, dict[str, Any]]]:
+        if health is None:
             return None
-        entries = data.get("all_models_loaded") or []
+        entries = health.get("all_models_loaded") or []
         return {e["model_name"]: e for e in entries if isinstance(e, dict) and isinstance(e.get("model_name"), str)}
+
+    def _loaded_backends(self) -> Optional[dict[str, dict[str, Any]]]:
+        """/api/v1/health 的 all_models_loaded，照模型名稱；查不到回 None。"""
+        return self._entries(self._health())
+
+    def _get_json(self, path: str) -> tuple[Optional[int], Any]:
+        """GET 一支唯讀端點：(狀態碼, JSON)；連不上回 (None, None)。"""
+        try:
+            resp = self._http.get(self._host + path, timeout=_HEALTH_TIMEOUT_S)
+        except httpx.RequestError as exc:
+            logger.info("Lemonade %s 查不到：%s", path, exc)
+            return None, None
+        try:
+            return resp.status_code, resp.json() if resp.is_success else None
+        except ValueError:
+            return resp.status_code, None
+
+    def inventory(self, *, available: bool = False) -> Optional[BackendInventory]:
+        """讀後端現況：health → system-stats → health（前後兩次載著的名稱與行程一樣才算 `steady`：中間沒有模型正在換，
+        兩次 GET 之間的卡用量才對得上那份清單）；`available=True` 時再讀已下載、可以載入的清單。health 讀不到回 None；
+        system-stats 回 404＝這版沒有這支（`gpus_supported=False`），其他讀不到＝`gpus=None`。只讀、不觸發載入。"""
+        first = self._health()
+        if first is None:
+            return None
+        status, stats = self._get_json("/api/v1/system-stats")
+        gpus: Optional[tuple[GpuMemory, ...]] = None
+        if isinstance(stats, dict) and isinstance(stats.get("gpus"), list):
+            gpus = tuple(
+                GpuMemory(str(g.get("id") or ""), str(g.get("name") or ""), _number(g.get("memory_used_gb")) or 0.0,
+                          _number(g.get("memory_total_gb")) or 0.0)
+                for g in stats["gpus"]
+                if isinstance(g, dict) and g.get("memory_type", "dedicated") == "dedicated" and _number(g.get("memory_total_gb")))
+        second = self._health()
+        entries = self._entries(second if second is not None else first) or {}
+
+        def pids(health: Optional[dict[str, Any]]) -> Optional[dict[str, Optional[int]]]:
+            got = self._entries(health)
+            return None if got is None else {name: _pid(entry) for name, entry in got.items()}
+
+        loaded = {}
+        for name, entry in entries.items():
+            pool = str(entry.get("slot_pool") or "")
+            standard = pool.startswith("standard") if pool else entry.get("residency_class", "standard") == "standard"
+            options = entry.get("recipe_options") if isinstance(entry.get("recipe_options"), dict) else {}
+            loaded[model_key(name)] = LoadedModel(
+                model_key(name), str(entry.get("type") or ""), _pid(entry), entry.get("pinned") is True,
+                entry.get("backend_alive") is not False, standard, dict(options), dict(entry))
+        max_models = first.get("max_models")
+        listed: Optional[dict[str, AvailableModel]] = None
+        if available:
+            _, models = self._get_json("/api/v1/models")
+            if isinstance(models, dict) and isinstance(models.get("data"), list):
+                listed = {}
+                for item in models["data"]:
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                        continue
+                    labels = tuple(str(label) for label in item.get("labels") or ())
+                    saved = item.get("recipe_options") if isinstance(item.get("recipe_options"), dict) else {}
+                    listed[model_key(item["id"])] = AvailableModel(model_key(item["id"]), model_type(labels), labels,
+                                                                   _number(item.get("size")), dict(saved))
+        return BackendInventory(
+            loaded=loaded,
+            max_models={str(k): int(v) for k, v in max_models.items() if isinstance(v, int)}
+            if isinstance(max_models, dict) else None,
+            gpus=gpus, gpus_supported=status != 404, available=listed, version=str(first.get("version") or ""),
+            steady=second is not None and pids(first) == pids(second))
 
     # ---------- 管理 API ----------
 
@@ -491,11 +594,12 @@ class LemonadeAdmin:
         body: dict[str, Any] = {"model_name": model_name, **dict(recipe_options), "save_options": save_options}
         self._post("/api/v1/load", body, timeout=timeout, label=f"load {model_name}")
 
-    def pin(self, *, model: str, timeout: float = 30.0) -> None:
-        """POST /internal/pin：釘住這顆模型，同類格子滿了時後端照最久沒用的規則擠模型會跳過它。只設旗標、不載入
-        （模型沒載入時後端回 400）。釘選跟著行程：行程換掉（自癒重開、被清空後重載）就沒了，要再釘。"""
-        self._post("/internal/pin", {"model_name": model, "pinned": True}, timeout=timeout, label=f"pin {model}")
-        logger.info("Lemonade model pinned: model=%s", model)
+    def pin(self, *, model: str, pinned: bool = True, timeout: float = 30.0) -> None:
+        """POST /internal/pin：釘住（`pinned=False` 解除）這顆模型，同類格子滿了時後端照最久沒用的規則擠模型會跳過它。只設旗標、
+        不載入（模型沒載入時後端回 400）。釘選跟著行程：行程換掉（自癒重開、被清空後重載）就沒了，要再釘。"""
+        self._post("/internal/pin", {"model_name": model, "pinned": bool(pinned)}, timeout=timeout,
+                   label=f"{'pin' if pinned else 'unpin'} {model}")
+        logger.info("Lemonade model %s: model=%s", "pinned" if pinned else "unpinned", model)
 
     def unload(self, *, model: str, timeout: float = 60.0) -> None:
         """POST /api/v1/unload：把 model 從 VRAM 卸下。卸載後不必載回去：下一個請求 Lemonade 會自動重新載入，持久化的選項不會丟。

@@ -25,7 +25,10 @@
   - 給人看的原因是後端自己講的那句話（`backend_message` 取最裡層的 message），不是只有「HTTP 500」
   - 四種結果各一行、帶模型與原因
   - 讀字模型自動載入要看的：`recent_trouble` 說得出後端最近壞過（有請求回報壞了、正在重開、放棄中），群主按重新偵測
-    也不清（顯示卡不會因為按了就穩）；`loaded_models` 一次給全部活著的模型（名稱去掉 user.）；`pin` 只送釘選旗標
+    也不清（顯示卡不會因為按了就穩）；`loaded_models` 一次給全部活著的模型（名稱去掉 user.）；`pin` 只送釘選旗標（解除也是）
+  - `inventory`：類型照 labels 推（有 chat 就是對話模型、embeddings 是向量、reranking 是重排、都沒有算對話模型）、名稱去 user.、
+    檔案大小與後端存著的選項、每類幾格、死掉的行程標出來、不是一般格子的標出來、兩張卡照卡號、system-stats 404＝不支援、
+    health 讀不到＝None、前後兩次 health 不一樣＝不穩（量佔用不能用）；`loaded_models` 跟它看同一份 health
 
 hermetic：假的 HTTP 回應、假的重開與 health；不碰網路。
 
@@ -582,6 +585,14 @@ class RestartAndVerifyTests(unittest.TestCase):
         with self.assertRaises(LlmAPIError):
             self.admin.pin(model="ocr")
 
+    def test_pin_false_unpins(self):
+        self.admin.pin(model="ocr", pinned=False)
+        self.assertEqual(self.posts, [("/internal/pin", {"model_name": "ocr", "pinned": False}, 30.0)])
+
+    def test_load_never_carries_pinned(self):
+        self.admin.load(model_name="ocr", recipe_options={"ctx_size": 1}, timeout=5, save_options=False)
+        self.assertNotIn("pinned", self.posts[0][1], "載入不帶釘選：設定檔寫好、重讀確認後才另外釘")
+
     def test_loaded_models_lists_live_processes_without_the_user_prefix(self):
         health = {"all_models_loaded": [{"model_name": "user.small", "pid": 1, "backend_alive": True},
                                          {"model_name": "ocr", "pid": 2, "pinned": False},
@@ -601,6 +612,89 @@ class RestartAndVerifyTests(unittest.TestCase):
         self.assertIsNone(self.admin.backend("chat"))
         self.admin._http.get = mock.Mock(side_effect=lemonade_admin.httpx.ConnectError("down"))
         self.assertIsNone(self.admin.backend("emb"), "health 查不到就當不知道，不丟例外")
+
+
+class InventoryTests(unittest.TestCase):
+    HEALTH = {"version": "2026.50.7", "max_models": {"llm": 2, "embedding": 2, "reranking": 2},
+              "all_models_loaded": [
+                  {"model_name": "user.small", "type": "llm", "pid": 1, "pinned": True, "backend_alive": True,
+                   "slot_pool": "standard/llm", "recipe_options": {"ctx_size": 4096}},
+                  {"model_name": "emb", "type": "embedding", "pid": 2, "backend_alive": False, "slot_pool": "standard/embedding"},
+                  {"model_name": "odd", "type": "llm", "pid": 3, "residency_class": "helper", "slot_pool": "helper/llm"}]}
+    STATS = {"gpus": [{"id": "amd:A", "name": "card", "memory_used_gb": 13.0, "memory_total_gb": 16.0, "memory_type": "dedicated"},
+                      {"id": "amd:B", "name": "card", "memory_used_gb": 12.5, "memory_total_gb": 16.0, "memory_type": "dedicated"}]}
+    MODELS = {"data": [
+        {"id": "GLM-OCR", "labels": ["chat", "custom", "vision", "mtp"], "size": 2.11, "recipe_options": {"ctx_size": 8192}},
+        {"id": "emb", "labels": ["embeddings"], "size": 0.6},
+        {"id": "rr", "labels": ["custom", "reranking"], "size": 0.6},
+        {"id": "both", "labels": ["embeddings", "chat"]},
+        {"id": "plain", "labels": []}]}
+
+    def setUp(self):
+        self.admin = LemonadeAdmin("http://backend.test")
+        self.healths = [self.HEALTH, self.HEALTH]
+        self.stats = (200, self.STATS)
+
+        def get(url, timeout=None):
+            path = url.removeprefix("http://backend.test")
+            if path == "/api/v1/health":
+                payload = self.healths.pop(0) if self.healths else self.HEALTH
+                return resp(200, payload=payload) if payload is not None else resp(500, "down")
+            if path == "/api/v1/system-stats":
+                return resp(self.stats[0], payload=self.stats[1])
+            if path == "/api/v1/models":
+                return resp(200, payload=self.MODELS)
+            raise AssertionError(path)
+        self.admin._http = SimpleNamespace(get=get, post=mock.Mock(), close=mock.Mock())
+
+    def test_reads_loaded_slots_cards_and_available(self):
+        inv = self.admin.inventory(available=True)
+        self.assertEqual(sorted(inv.loaded), ["emb", "odd", "small"], "名稱不帶 user.")
+        small = inv.loaded["small"]
+        self.assertEqual((small.type, small.pid, small.pinned, small.alive, small.standard), ("llm", 1, True, True, True))
+        self.assertFalse(inv.loaded["emb"].alive, "行程死了照列、標出來")
+        self.assertFalse(inv.loaded["odd"].standard, "不是一般格子")
+        self.assertEqual(inv.max_models, {"llm": 2, "embedding": 2, "reranking": 2})
+        self.assertEqual([(g.id, round(g.free_gb, 1)) for g in inv.gpus], [("amd:A", 3.0), ("amd:B", 3.5)])
+        self.assertEqual({name: m.type for name, m in inv.available.items()},
+                         {"GLM-OCR": "llm", "emb": "embedding", "rr": "reranking", "both": "llm", "plain": "llm"})
+        self.assertEqual(inv.available["GLM-OCR"].size_gb, 2.11)
+        self.assertIsNone(inv.available["both"].size_gb)
+        self.assertEqual(inv.version, "2026.50.7")
+        self.assertTrue(inv.steady)
+        self.assertEqual(sorted(inv.loaded_map()), ["odd", "small"], "跟 loaded_models 一樣只給活著的")
+        self.assertIsNone(inv.live("emb"))
+        self.assertEqual(inv.live("user.small").pid, 1)
+
+    def test_list_is_read_only_when_asked(self):
+        self.assertIsNone(self.admin.inventory().available)
+
+    def test_missing_stats_endpoint_and_unreadable_stats_differ(self):
+        self.stats = (404, None)
+        inv = self.admin.inventory()
+        self.assertFalse(inv.gpus_supported)
+        self.assertIsNone(inv.gpus)
+        self.stats = (500, None)
+        inv = self.admin.inventory()
+        self.assertTrue(inv.gpus_supported)
+        self.assertIsNone(inv.gpus, "讀不到不是沒有卡")
+
+    def test_unreadable_health_means_unknown(self):
+        self.healths = [None]
+        self.assertIsNone(self.admin.inventory())
+
+    def test_a_model_changing_between_the_two_health_reads_is_not_steady(self):
+        moved = dict(self.HEALTH, all_models_loaded=[dict(self.HEALTH["all_models_loaded"][0], pid=9)])
+        self.healths = [self.HEALTH, moved]
+        inv = self.admin.inventory()
+        self.assertFalse(inv.steady)
+        self.assertEqual(inv.loaded["small"].pid, 9, "清單照後讀的那次")
+
+    def test_model_type_follows_the_backend_rule(self):
+        self.assertEqual(lemonade_admin.model_type(["vision", "chat"]), "llm")
+        self.assertEqual(lemonade_admin.model_type(["embedding"]), "embedding")
+        self.assertEqual(lemonade_admin.model_type(["custom", "reranking"]), "reranking")
+        self.assertEqual(lemonade_admin.model_type(["vision"]), "llm", "能力不決定類別，都沒有算對話模型")
 
 
 class ReplacedSinceGiveUpTests(HealTestBase):
