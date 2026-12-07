@@ -922,6 +922,15 @@ class OrganizeTest(ReaderTestBase):
 
 
 
+class OcrProbeMessagesTest(unittest.TestCase):
+    def test_a_tiny_white_picture_with_the_ocr_prompt_without_building_a_reader(self):
+        settings = AskAIImageReadSettings()
+        [message] = reader_module.ocr_probe_messages(settings)
+        image, text = message["content"]
+        self.assertTrue(image["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(settings.ocr_prompt, text["text"])
+
+
 class OcrModelConfigTest(unittest.TestCase):
     """讀字模型寫進載入選項，bot 每次對它的請求都會先推一次載入（等於 bot 自己叫後端載入它）：設定檔驗證擋下。"""
 

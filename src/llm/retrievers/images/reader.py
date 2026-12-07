@@ -7,6 +7,7 @@
   （`ocr_watch`）。下層：`LLMService.chat_raw`（它自己排顯示卡閘門）、`loaded_models`／`load_ocr_model`／`pin_model`。
 
 介面：
+- `ocr_probe_messages(settings)`：讓讀字模型讀一張很小的白圖的請求（重測、模型常駐載回讀字模型後確認都用）。
 - `ImageReader(llm, settings)`。
 - `await reader.available_ocr()`：現在能用的讀字模型名稱；沒設定、沒載入、查不到載入狀態、剛出過錯都回 None。
   `await reader.ocr_still_loaded(model)`：讀每一張之前再問一次（一題讀好幾張的途中可能被卸掉）。
@@ -285,11 +286,7 @@ class ImageReader:
         return RetestResult(True, f"讀字模型 {model} 讀了一張小圖（{result.seconds:.1f} 秒）")
 
     async def _tiny_probe_messages(self) -> list[dict[str, Any]]:
-        """讓讀字模型讀一張很小的白圖的請求（重測、自己載回後確認都用）。"""
-        tiny = await asyncio.to_thread(_tiny_jpeg)
-        content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(tiny).decode("ascii")}},
-                   {"type": "text", "text": self.settings.ocr_prompt}]
-        return [{"role": "user", "content": content}]
+        return await asyncio.to_thread(ocr_probe_messages, self.settings)
 
     # ---------- 每分鐘的檢查 ----------
 
@@ -609,6 +606,15 @@ class ImageReader:
 def _rejected_request(exc: BaseException) -> bool:
     """後端回 4xx：這筆請求本身被拒（圖太大、格式不對），不是模型壞了。"""
     return isinstance(exc, LlmAPIError) and exc.status is not None and 400 <= exc.status < 500
+
+
+def ocr_probe_messages(settings: AskAIImageReadSettings) -> list[dict[str, Any]]:
+    """讓讀字模型讀一張很小的白圖的請求（重測、載回後確認都用）。模組層級：模型常駐載回讀字模型時要確認同一件事，
+    不必為了它建讀圖核心。同步（解碼小圖），async 呼叫端丟執行緒。"""
+    tiny = _tiny_jpeg()
+    content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(tiny).decode("ascii")}},
+               {"type": "text", "text": settings.ocr_prompt}]
+    return [{"role": "user", "content": content}]
 
 
 def _tiny_jpeg() -> bytes:
