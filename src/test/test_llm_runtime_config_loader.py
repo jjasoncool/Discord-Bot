@@ -7,6 +7,7 @@
   - 缺檔、或一開始就是壞的（從沒成功讀過）：拋錯，這些設定沒有合理的預設值
   - Claude 的清單：「是不是 Claude」完全比對清單裡的名字（名稱帶 claude 的本地模型不算、大小寫不同不算），設定讀不到
     當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
+  - 角色（`model_roles`）：每顆模型擔任哪些工作；人格萃取空著算主模型的、插話空著不算角色、`user.` 前綴不分兩顆
   - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
   - 本地模型的名稱比對（`model_key`）：前後空白與 `user.` 前綴不算差別（設定檔寫帶 `user.` 的、後端回不帶的）；
     後端狀態的查詢（`find_loaded`、`is_loaded`）照它比
@@ -94,6 +95,24 @@ class ModelKeyTests(unittest.TestCase):
         snapshot = {"Small-7B": {"pid": 1}}
         self.assertEqual(find_loaded(snapshot, " user.Small-7B")["pid"], 1)
         self.assertIsNone(find_loaded(snapshot, "Other"))
+
+
+class ModelRolesTests(unittest.TestCase):
+    def test_each_model_lists_the_jobs_it_does(self):
+        cfg = LLMRuntimeConfig.model_validate({**GOOD, "ambient_model": "main-model", "ocr_model": "ocr",
+                                               "rerank_model": "rr", "moderation_model": "user.small"})
+        roles = cfg.model_roles()
+        self.assertEqual(roles["main-model"], ("model", "ambient_model", "personality_model"))
+        self.assertEqual(roles["ocr"], ("ocr_model",))
+        self.assertEqual(roles["embed-model"], ("embed_model",))
+        self.assertEqual(roles["small"], ("moderation_model",), "名稱照比對鍵，不帶 user.")
+
+    def test_empty_personality_follows_main_and_empty_ambient_is_off(self):
+        roles = LLMRuntimeConfig.model_validate(GOOD).model_roles()
+        self.assertEqual(roles["main-model"], ("model", "personality_model"))
+        roles = LLMRuntimeConfig.model_validate({**GOOD, "personality_model": "other"}).model_roles()
+        self.assertEqual(roles["main-model"], ("model",))
+        self.assertEqual(roles["other"], ("personality_model",))
 
 
 class ClaudeListTests(unittest.TestCase):

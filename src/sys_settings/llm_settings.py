@@ -455,6 +455,17 @@ class ClaudeConfig(BaseModel):
     documents: ClaudeDocuments = Field(default_factory=ClaudeDocuments)
 
 
+#: 設定檔裡「這件工作用哪顆本地模型」的欄位，照給人看的順序；名稱 → 角色、主控台換角色、換下來的模型都照這一份
+MODEL_ROLE_FIELDS: tuple[str, ...] = (
+    "model", "ambient_model", "personality_model", "ocr_model", "embed_model", "rerank_model", "moderation_model",
+)
+#: 每個角色欄位給人看的名字
+MODEL_ROLE_LABELS: dict[str, str] = {
+    "model": "主模型", "ambient_model": "插話", "personality_model": "人格萃取", "ocr_model": "讀字",
+    "embed_model": "向量", "rerank_model": "重排", "moderation_model": "審核",
+}
+
+
 class LLMRuntimeConfig(BaseModel):
     """LLM 執行時可熱更新設定（後端不限）。
 
@@ -484,18 +495,29 @@ class LLMRuntimeConfig(BaseModel):
     #: 線上模型（Claude API）的模型清單與價格；跟本地後端無關，不是 `backend` 的一種
     claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
 
+    def model_roles(self) -> dict[str, tuple[str, ...]]:
+        """哪顆本地模型擔任哪些角色：名稱（`model_key`）→ 角色欄位（`MODEL_ROLE_FIELDS` 的順序）。人格萃取空著就是跟主模型，
+        算主模型那顆的角色；插話空著是插話關著，不算角色。欄位清單只有這一份：設定檔的驗證、主控台、換下來的模型都照它。"""
+        roles: dict[str, list[str]] = {}
+        for field in MODEL_ROLE_FIELDS:
+            name = getattr(self, field) or ""
+            if field == "personality_model" and not name.strip():
+                name = self.model
+            key = model_key(name)
+            if key:
+                roles.setdefault(key, []).append(field)
+        return {name: tuple(fields) for name, fields in roles.items()}
+
     @model_validator(mode="after")
     def _claude_models_stay_out_of_local_fields(self) -> "LLMRuntimeConfig":
         """Claude 的模型填進本地模型的欄位（主模型、插話、讀字…、載入選項、換入清單）就是寫錯：bot 會拿它去叫本地後端，
         Lemonade 載入失敗還會卸掉全部模型。整份不採用、沿用上次讀到的。"""
-        claude = set(self.claude.models)
-        local = {name for name in (self.model, self.embed_model, self.rerank_model, self.moderation_model, self.ocr_model,
-                                   self.personality_model, self.ambient_model) if name}
+        claude = {model_key(name) for name in self.claude.models}
+        local = set(self.model_roles())
         for profile in self.backends.values():
-            local.update(profile.model_load_options)
-            local.update(profile.swap_in_models)
-            local.update(profile.ocr_load_options)
-        wrong = sorted(claude.intersection(name.strip() for name in local))
+            for names in (profile.model_load_options, profile.swap_in_models, profile.ocr_load_options):
+                local.update(model_key(name) for name in names)
+        wrong = sorted(claude.intersection(local))
         if wrong:
             raise ValueError(f"Claude 的模型不可填進本地模型的欄位：{wrong}")
         return self
