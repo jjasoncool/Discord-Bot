@@ -702,7 +702,8 @@ class ClaudeOnlyViaHermesTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(ls, "stream_exclusive", mock.Mock(side_effect=AssertionError("拿了 GPU 閘門"))):
             with self.assertRaises(ClaudeUnavailable) as ctx:
                 await svc._chat_completion_checked(model="claude-x", messages=[{"role": "user", "content": "嗨"}],
-                                                   temperature=0.8, top_p=0.9, timeout=60, extra_body={}, trace_label="t")
+                                                   temperature=0.8, top_p=0.9, timeout=60, extra_body_for=lambda m: {},
+                                                   trace_label="t")
         self.assertEqual(("claude_unavailable", "not_via_hermes"), (ctx.exception.kind, ctx.exception.detail))
         svc._client.chat_completion.assert_not_awaited()
 

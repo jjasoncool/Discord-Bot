@@ -861,6 +861,19 @@ class ModelSwapTests(_GateTestCase):
             await asyncio.sleep(0.01)
         self.assertIsNone(gate.current_owner())
 
+    async def test_a_replaced_swap_in_model_round_sends_back_without_swapping(self):
+        """排進舊審核模型換入隊伍的請求：那顆在拿到閘門前被設定檔換掉了，這一輪不換、全部丟 ModelRetired（呼叫端改用主模型）。"""
+        from sys_settings.llm_settings import Replaced
+        backend = _SwapBackend()
+        retired = Replaced("small", None, ("moderation_model",), 0.0)
+        with mock.patch.object(llm_service, "replaced_model", lambda name, path=None: retired if name == "small" else None):
+            with self.assertRaises(llm_service.ModelRetired) as caught:
+                await asyncio.wait_for(_ask(_swap_service(backend), "small"), timeout=5)
+        self.assertEqual("model_swap", caught.exception.kind)
+        self.assertEqual([], backend.of("load"), "沒換：主模型沒卸、舊的沒載")
+        self.assertEqual([], backend.of("unload"))
+        self.assertEqual([], backend.of("chat"))
+
     async def test_tool_round_does_not_resend_after_a_swap_failure(self):
         backend = _SwapBackend()
         backend.fail_load = {"small"}

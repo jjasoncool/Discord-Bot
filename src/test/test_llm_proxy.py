@@ -154,8 +154,9 @@ class FakeUpstream:
             yield line
 
 
-def fake_llm(model=MODEL):
-    return SimpleNamespace(resolve_request_model=lambda: model, ensure_model_loaded=mock.AsyncMock())
+def fake_llm(model=MODEL, *, gate_model=None):
+    return SimpleNamespace(resolve_request_model=lambda: model, ensure_model_loaded=mock.AsyncMock(),
+                           gate_model=gate_model or (lambda name: name))
 
 
 SSE_LINES = [
@@ -225,7 +226,8 @@ class ModelAliasTests(ProxyTestBase):
 
     def switchable_llm(self):
         self.current = MODEL
-        return SimpleNamespace(resolve_request_model=lambda: self.current, ensure_model_loaded=mock.AsyncMock())
+        return SimpleNamespace(resolve_request_model=lambda: self.current, ensure_model_loaded=mock.AsyncMock(),
+                               gate_model=lambda name: name)
 
     async def ask(self, client, model, **extra):
         return await client.post("/v1/chat/completions", json={"model": model, "messages": [], **extra}, headers=AUTH)
@@ -268,6 +270,14 @@ class ModelAliasTests(ProxyTestBase):
         self.assertEqual(2, len(self.upstream.calls))
         listed = [m["id"] for m in (await (await client.get("/v1/models", headers=AUTH)).json())["data"]]
         self.assertEqual(sorted([MODEL_ALIAS, "new-main"]), listed)
+
+    async def test_a_main_model_switched_while_waiting_for_the_gate_sends_the_new_one(self):
+        """等閘門的期間主模型換了：拿到閘門才決定送哪顆，換下來的舊名不送（照送會讓後端把舊模型載回來）。"""
+        llm = fake_llm(gate_model=lambda name: "new-main" if name == MODEL else name)
+        client = await self.client_for(self.proxy(llm=llm))
+        self.assertEqual(200, (await self.ask(client, MODEL_ALIAS)).status)
+        self.assertEqual("new-main", self.upstream.calls[0][1]["model"])
+        llm.ensure_model_loaded.assert_awaited_once_with("new-main")
 
     async def test_an_empty_alias_setting_accepts_only_the_real_name(self):
         client = await self.client_for(self.proxy(proxy_model_alias=""))

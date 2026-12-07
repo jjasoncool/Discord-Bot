@@ -1162,10 +1162,11 @@ class SendDmTests(unittest.IsolatedAsyncioTestCase):
 class ProbeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.service = LLMService.__new__(LLMService)
-        self.service.settings = SimpleNamespace(gated_embed_timeout=5)
+        # 設定檔路徑給一個不存在的檔：拿到閘門才決定送哪顆（gate_model）時沒有換下來的紀錄，照原名送
+        self.service.settings = SimpleNamespace(gated_embed_timeout=5, llm_runtime_model_path="/nonexistent/llm.json")
         self.service.base_url = "http://backend.test"
         self.service._client = SimpleNamespace(admin="admin")
-        self.runtime = SimpleNamespace(embed_model="emb", model="chat", backend="lemonade")
+        self.runtime = SimpleNamespace(embed_model="emb", model="chat", backend="lemonade", backends={})
         self.service._load_runtime_config_cached = lambda: self.runtime
         self.service.resolve_request_model = lambda override=None: "chat"
         self.service._ensure_model_loaded = mock.AsyncMock()

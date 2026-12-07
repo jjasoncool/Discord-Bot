@@ -327,6 +327,41 @@ def _find_runtime_config_writes_in_tree(tree: ast.AST) -> list[int]:
     return hits
 
 
+_GATED_SEND_NAMES = {"chat_completion", "chat_completion_raw", "chat_completion_stream", "send", "_probe_chat", "_probe_once",
+                     "check", "get_text_embedding"}
+_GATED_SEND_FILES = {"services/llm_service.py", "services/llm_proxy.py"}
+
+
+def _find_gated_sends_without_gate_model(path: Path) -> list[int]:
+    rel = str(path.relative_to(SRC_DIR)) if path.is_absolute() else str(path)
+    if rel not in _GATED_SEND_FILES:
+        return []
+    return _find_gated_sends_without_gate_model_in_tree(_parse(path))
+
+
+def _find_gated_sends_without_gate_model_in_tree(tree: ast.AST) -> list[int]:
+    """拿閘門的區塊（`async with`／`with` 的 context 文字有 exclusive 或 wait_at_most，或區塊裡 `enter_async_context(` 進的是它）
+    裡叫了送請求的名字（`asyncio.to_thread(名字, …)`、`_run_to_end(名字, …)` 的第一個參數也算）卻沒有叫 `gate_model(`：
+    排隊時選的名字直接送，換模型那幾分鐘排進來的請求會讓後端把換下來的模型載回來。"""
+    def gated(text: str) -> bool:
+        return "exclusive" in text or "wait_at_most" in text
+
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.With, ast.AsyncWith)):
+            continue
+        calls = [n for stmt in node.body for n in ast.walk(stmt) if isinstance(n, ast.Call)]
+        entered = any(_call_name(c) == "enter_async_context" and c.args and gated(ast.unparse(c.args[0])) for c in calls)
+        if not (entered or any(gated(ast.unparse(item.context_expr)) for item in node.items)):
+            continue
+        names = {_call_name(c) for c in calls}
+        names |= {_call_name(ast.Call(func=c.args[0], args=[], keywords=[])) for c in calls
+                  if _call_name(c) in ("to_thread", "_run_to_end") and c.args}
+        if names & _GATED_SEND_NAMES and "gate_model" not in names:
+            hits.append(node.lineno)
+    return hits
+
+
 def _find_raw_runtime_json_io(path: Path) -> list[int]:
     """自己 `open()`／`read_text()`／`write_text()` 一個 bot 寫的檔（`settings/runtime/` 底下、舊名 `*_runtime.json`、價格表）的那幾行。
 
@@ -2468,6 +2503,12 @@ RULES = [
         allowed={"llm/client/lemonade_admin.py"},
     ),
     Rule(
+        name="拿著閘門送請求卻沒照 gate_model 決定送哪顆（排隊時選的舊名照送，後端會把換下來的模型載回來）",
+        finder=_find_gated_sends_without_gate_model,
+        canonical="services.llm_service.LLMService.gate_model（拿到閘門之後、送出之前叫）",
+        allowed=set(),
+    ),
+    Rule(
         name="自己寫 LLM runtime 設定檔（整份重寫會把手寫的排版洗掉、蓋掉群主剛存的；沒驗證寫壞了整份不採用）",
         finder=_find_runtime_config_writes,
         canonical="sys_settings.llm_settings.update_llm_runtime_config（只改這次的鍵、保留排版、驗證、換名前比對、備份）",
@@ -3095,6 +3136,43 @@ class InventoryEndpointFinderTests(unittest.TestCase):
     def test_docstrings_and_other_paths_pass(self):
         src = 'def f():\n    """讀 /api/v1/models 的那層在 lemonade_admin。"""\n    get("/api/v1/health")\n'
         self.assertEqual(_find_backend_inventory_endpoints_in_tree(ast.parse(src)), [])
+
+
+class GatedSendFinderTests(unittest.TestCase):
+    """「拿著閘門送請求卻沒經 gate_model」規則的偵測器。"""
+
+    def _scan(self, src):
+        return _find_gated_sends_without_gate_model_in_tree(ast.parse(textwrap.dedent(src)))
+
+    def test_catches_gated_sends_without_gate_model(self):
+        src = """
+        async def a(self):
+            async with stream_exclusive():
+                await self._client.chat_completion(model=m)
+        async def b(self):
+            async with wait_at_most(gpu_exclusive("probe"), 5):
+                await asyncio.to_thread(check, model)
+        async def c(self):
+            async with contextlib.AsyncExitStack() as stack:
+                lease = await stack.enter_async_context(wait_at_most(self._gate("hermes"), 5))
+                await self._client.chat_completion_raw(body)
+        """
+        self.assertEqual(self._scan(src), [3, 6, 9])
+
+    def test_gate_model_inside_or_no_send_passes(self):
+        src = """
+        async def a(self):
+            async with stream_exclusive():
+                live = self.gate_model(model)
+                await send(live)
+        async def b(self):
+            async with gpu_exclusive("swap:" + model):
+                await self._swap_round(model, jobs)
+        async def c(self):
+            async with lock:
+                await self._client.chat_completion(model=m)
+        """
+        self.assertEqual(self._scan(src), [])
 
 
 class RuntimeConfigWriteFinderTests(unittest.TestCase):
