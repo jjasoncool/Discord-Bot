@@ -14,7 +14,7 @@
     那段尺度是群聊用的，一對一、不限年齡的串不帶）。
   - `asker_profile_block(...)`：可信的發問者資料（<asker_profile>），/askai 與乾爹串同一個寫法。
   - `model_notes(model)`：這次用的模型的補丁；沒有就空字串。`shared_model_notes(models)`：每一顆都接得上的補丁
-    （同一份文字給好幾顆模型用時）。
+    （同一份文字給好幾顆模型用時）。`model_note_files(model)`：這顆會接上的補丁檔名（給人看，跟 `model_notes` 同一份規則）。
   - `LOCAL_GUARDRAILS_PATH`：只給本地模型的守則檔；`local_guardrails_text()` 讀它（送 Claude 前比對用）。
   - `build_prompt_bundle(...)`：system、聊天紀錄、人物卡、搜尋結果等組成送給模型的 messages 與可讀紀錄。
   - `today_label(now, with_time=)`：交給 `today=` 的今天日期（「2026-11-24（星期二）」），/askai 與乾爹串再接現在幾點；
@@ -126,6 +126,11 @@ def model_notes(model: Optional[str]) -> str:
     檔名以 `claude` 開頭的只在模型完全對得上 Claude 清單時接（`is_claude_model`）。
     """
     return "\n\n".join(text for _file, text in _attached_notes(model))
+
+
+def model_note_files(model: Optional[str]) -> tuple[str, ...]:
+    """這顆模型會接上哪幾個補丁檔（檔名，由粗到細）：主控台換主模型時給群主看新舊兩顆接的補丁一不一樣。跟 `model_notes` 同一份規則。"""
+    return tuple(file for file, _text in _attached_notes(model))
 
 
 def shared_model_notes(models: Iterable[str]) -> str:

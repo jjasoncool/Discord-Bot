@@ -49,7 +49,8 @@ from unittest import mock  # noqa: E402
 
 from llm.prompt import prompt_builder  # noqa: E402
 from llm.prompt.prompt_builder import (  # noqa: E402
-    asker_profile_block, build_prompt_bundle, model_notes, persona_system, shared_model_notes, today_label,
+    asker_profile_block, build_prompt_bundle, model_note_files, model_notes, persona_system, shared_model_notes,
+    today_label,
 )
 from utils import hot_files  # noqa: E402
 
@@ -351,6 +352,14 @@ class PersonaSystemTests(unittest.TestCase):
             self._file(f"models/{stem}.txt", text)
         self._file("models/abc.md", "不是補丁：只認 .txt")
         self.assertEqual("【整個家族】\n\n【這一代】\n\n【這一版】\n\n【這個大小】\n\n【只講大小】\n\n【只講量化】", model_notes(MODEL))
+
+    def test_the_file_names_are_the_same_files_the_notes_come_from(self):
+        """主控台換主模型時列出新舊兩顆接的補丁：跟真的接上的是同一批檔、同一個順序。"""
+        for stem, text in (("abc", "【整個家族】"), ("abc3.8", "【這一版】"), ("xyz", "【別顆】")):
+            self._file(f"models/{stem}.txt", text)
+        self.assertEqual(("abc.txt", "abc3.8.txt"), model_note_files(MODEL))
+        self.assertEqual("【整個家族】\n\n【這一版】", model_notes(MODEL))
+        self.assertEqual((), model_note_files(""))
 
     def test_notes_for_another_version_or_size_are_left_out(self):
         for stem in ("abc2.5", "abc2", "abc3.5", "abc35", "7b", "abc3.8-7b", "bc", "q8", "xyz",
