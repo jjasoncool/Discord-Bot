@@ -9,6 +9,7 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-07 14:xx 模型常駐與換角色：三份審查修完（顯示卡只看它用到的卡、主模型改成看速度才重載、退回照類型驗、讀字照載法讀圖、閘門裡再看維護時段、只有停用那一則的重新偵測解除停用），在副本重做成 26 個 commit、最後的 tree 跑過完整測試與啟動 gate；沒套進主目錄、沒 commit，等群主回 MR-Q10～Q14。見「模型常駐與換角色」那節。
 - 2026-12-06 23:1x 群主「兩件都做」：①`chat-pictures-done` 打在 814af72（看圖最後一批的合併 commit；說明寫四批、從哪讀、怎麼驗收，推特 GIF 轉檔連結要下一次重啟才上線、群主同意先打）。②Cline 做好沒套的兩批（Hermes 固定代稱、思考強度照模型檢查與插話失敗通知）交給 workflow `wf_10c21a3f-276`：在副本從 2ca2efc 套上、切 commit、補 AGENTS.md 三列、兩路審查、修正、完整測試；做完主 agent 再各合一批、套回主目錄，上線要群主重啟 discord-bot 再重啟 hermes。
 - 2026-12-06 22:5x 群主要看圖這條線替 Cline commit、自己完成的也 commit：master 7d659b4 → 2ca2efc。三批各一個合併 commit、不打 tag：`linked-pictures`（12 個，疊到新 master 後最後的 tree 等於測過的 b9c593a3）、`main-model-qwen4`（Cline 已在主目錄的兩處：設定檔換 Qwen4 與載入參數、`ambient_reasoning_effort` 改 default）、`tweet-gif-links`（7 個），最後一個交接檔 docs commit（discord-b7 的三處留在工作區）。合併前主目錄完整測試 4843 過。Cline 做好、還沒套進主目錄的兩批（Hermes 固定代稱、思考強度照模型檢查）沒動，在 `/home/jason/qwen4_switch_keep/`。`chat-pictures-done` 等群主實測過再打。
 - 2026-12-06 22:xx 群主對 MO-Q8 的四點說「好」（預設留 default、不收就往下降、沒登記的模型不帶、插話連續失敗 3 輪私訊）。在乾淨副本實作（接在代稱那批之後）：送出前照模型換強度、狀態面板多「AI 插話」一項；新測試 24 個、改壞 6 處都紅，副本的啟動 gate 與完整測試 4,780 項都過；另在「主目錄現況的複本＋兩批」上跑完整測試 4,874 項也都過（22:28）。主目錄沒動（另一個 session 有未 commit 的修改），成品在 `/home/jason/qwen4_switch_keep/effort/`；沒重啟、未 commit，等群主點頭套進主目錄。
@@ -196,7 +197,7 @@ history: dev/architecture/docs.md
 | 程式結構整理 | `llm/`、`services/` 分子資料夾與 `on_ready` 只剩登記都已上線；剩 P2 拆檔、P3 剩轉發自動啟動與 Telegram 組裝、N3 拆 `utils.py` 剩一半、N1 命名慣例沒寫進 AGENTS.md | [詳見](#程式結構整理) |
 | 情報搜尋（MCP）與 /askai 查詢工具 | search-mcp 常駐、/askai 情報＋網路工具已上線；剩 SearXNG 設定換新（W8 定案未套用）、放寬查詢輪數、工具說明、舊資料補向量、暱稱表、考卷擴充、評估報告記執行條件；固定證據的回答評分已有（12-03），待決 AE-Q1～Q5 | [詳見](#情報搜尋mcp官網公告官方-fbptt巴哈) |
 | 架構審視與滾動修正 | 分層、Discord 退出下層、背景任務、超大函式、路徑與狀態檔、錯誤邊界、gate 瘦身、notify 密鑰已上線；重複輪子已收 6 組＋第三輪的 X1、c4a、c9 第一步、B2、B6、先算向量再刪、B4，都已推送；剩 DW-Q2～Q4（下一批順序，建議候選 5 連 7）、20 組候選、M9 worker 設計、M6 完整版、X2、runtime 檔照意義拆 | [詳見](#架構審視與滾動修正) |
-| LLM 推論：KV cache 與 prompt 快取 | `llm_usage` 已上線、prompt 擺放規則已定（11-04 量過）、/askai 決策輪已拿掉；剩 `--parallel` 實驗 | [詳見](#llm-推論kv-cacheprompt-快取與-gpu) |
+| LLM 推論：KV cache 與 prompt 快取 | `llm_usage` 已上線、prompt 擺放規則已定（11-04 量過）、/askai 決策輪已拿掉；剩 `--parallel` 實驗；主控台「模型」（常駐與換角色）在副本做完、等群主 | [詳見](#llm-推論kv-cacheprompt-快取與-gpu)、[模型常駐](#模型常駐與換角色) |
 | Hermes 串接 | 11-30 設定上線；12-04 18:44 從 0.22.5 升到 0.23.6（升級用 `scripts/hermes_upgrade.py`）。預設＋chat 兩個 profile、設定在 `config/hermes/`、金鑰只在 `.env`（兩個 profile 都從 `/run/secrets` 讀）、`api.anthropic.com` 指到 bot 的轉送；11-30 起乾爹串與 /askai 高階經 Hermes 打 Claude，夜間工作 12-01 起；健康檢查與預設 profile 的工具組那一行已套用；技能定期審查（F2 待決，見乾爹區塊）與個人記憶（乙）待做，HM-Q7 待決 | [詳見](#hermes-串接) |
 | 線上模型與乾爹專屬功能 | 11-26 定案；`feature/claude-premium` 已併進 master、11-30 起上線（發問者權限過濾、送出前換字形、/askai 名字檢查（只記錄）、用量帳、Claude 一律經 Hermes、乾爹串、/askai 高階、夜間資料庫 12-03 起寫入）；結算日（7 號）與乾爹頻道 11-30 設好；做檔在乾爹串與 /askai 高階都開了；讀附檔還在 fileread 分支（bundle），12-06 定為讀檔第二段、等看圖收尾再開工；chat 設定守衛與收圖第一批 12-06 分兩次合進 master（tag `hermes-chat-guard-*`、`chat-pictures-*`，收圖另有 discord-37 還沒 commit 的收圖表），12-05 23:45 群主重建 bot 後上線；12-06 群主點頭的 5 件（A、C、D-甲、B3＋B8、K1）做完，12-06 03:00 重啟上線、07:49 合進 master（7d659b4，一批 17 個 commit），F2、F2-附、F1、HM-Q7 待決；剩 Spike A 剩下的檢查與 Spike B、每日備份排程還沒裝 | [詳見](#線上模型與乾爹專屬功能) |
 | Telegram 過濾＋隔離區 | 上線中（含別款遊戲名單、右鍵搬移、下載防壞檔）；11-20 奶龍／奶蛙：惡搞圖隔離已上線，「文字照送、圖只進隔離區」做好待重啟；剩送失敗重試、頻道 0 自動寫入、TM-Q1／Q3／Q4／Q7 待使用者 | [詳見](#telegram-訊息過濾隔離區) |
@@ -822,6 +823,53 @@ history: dev/ai/llm-backend.md
 - [ ] 審核模型在模型清單的 id 現在不帶 `user.`（帶 `user.` 的名字查得到同一顆；升級前是哪個沒記錄）：下次換入時看 health 列哪個名字，不帶前綴的話 bot 查「換入的那顆還載著嗎」會對不上。
 
 （經過見 [dev/ai/llm-backend.md](dev/ai/llm-backend.md)）
+
+### 模型常駐與換角色
+
+<!-- @meta
+id: model-residency
+type: STATE
+status: draft
+last_confirmed: 2026-12-07
+depends_on: llm-inference-kv
+affects: services/model_residency.py（新）、services/llm_service.py（held_backend、gate_model）、sys_settings/llm_settings.py（resident_models、寫設定檔、換下來的模型）、utils/safe_write.py（update_text、edit_json_text）、commands/admin_console.py（「模型」畫面）、commands/owner_alert_commands.py、llm/retrievers/images/reader.py、settings/switches.json（少 ocr_autoload_mode）、settings/runtime/model_residency.json（新）
+history: dev/ai/llm-backend.md
+-->
+
+（主控台「模型」。12-07 實作完、三份審查修完，在副本、未合進 master；等群主回 MR-Q10～Q14、說要不要合）
+
+**定案（12-07 群主）**
+- 主控台「模型」就是實際的載入、卸載，同步改 `llm_runtime_config.json`（群主的意圖：常駐清單 `backends.<後端>.resident_models`、角色欄位）；bot 的執行狀態放 `settings/runtime/model_residency.json`。換模型整段拿著 GPU 閘門。
+- MR-Q1 甲（新檔三個）、MR-Q2 甲（沒量過照檔案大小、放不下不載）、MR-Q4 乙（主控台能換角色：主模型三欄一起、讀字、重排、審核；向量不換）、MR-Q5 甲（取消角色模型擋下；讀字模型例外：卸載並清空 `ocr_model`）、MR-Q6 甲（載入參數這批不在主控台改）、MR-Q7 甲（換主模型照試、勾常駐／換讀字／換重排照大小或量到的佔用判斷，放不下才擋）、MR-Q8 甲（換主模型比速度，門檻 0.5、不到再量一次）、MR-Q9 甲（換讀字的新模型沒 `ocr_load_options` 就擋）、MP-Q2 甲、MP-Q3 甲、MP-Q4 維持現狀；設計 §9.1 的 D27、D29、D30 群主看過照做。
+- 最上位：不要隨意自動重載，模型掉了才做。bot 自己（每分鐘的檢查、放閘門後的盯、任何背景工作）只在模型不在時載它；載著的不因參數跟設定檔不同、量到的佔用作廢、釘選掉了（只補釘）、順序不理想而卸掉重載。
+- 「快滿了」門檻 `ModelResidencySettings.vram_tight_gb`＝1.0 GiB：不擋，只在確認畫面與結果標 ⚠️。顯示卡放不下才擋：量過的只看它用到的卡，沒量過、只放一張卡的有一張放得下就算（後端的裝置編號對不到卡號），預設不另留餘裕（MR-Q10）。
+- 主模型要不要重載看速度、不看剩多少（取代 TS-Q3 的「剩不到門檻就先卸主模型、最後載回」）：只在載回掉了的、主控台勾選、換讀字或重排（含換失敗退回時載回舊的）時，主模型本來就載著、估計載完它用到的卡剩不到門檻才考慮；同一段閘門裡載之前量一次主模型（固定一題）、載完那幾張卡真的很擠再量；掉超過 `main_slowdown_ratio`（15%）再量一次，兩次都掉才卸主模型、照設定檔載回、照原本的釘選補釘、再量一次。同一顆一小時最多一次（之後只載它）；重載主模型本身不觸發；重載後還是慢不再試、私訊一次（key `slow_<那顆>`）、不停用。剩很多、算不出來、量不到都不量。依據：讀字模型在主模型之後載，主模型 37.1→25.6 tok/s（那張卡剩約 0.08 GiB）；重排之後載 37.1→36.0（剩約 0.94）。
+- Cline 那條線 12-07 停用：並存規則照舊，當成「群主手改設定檔、或另外的一次性腳本拿閘門改」。
+
+**現況**
+- 26 個 commit 在副本做完（分支名 `model-residency`，合併訊息 `Merge model residency and role switching`）；每個 commit 的 tree 與訊息在 `/home/jason/.claude/projects/-home-jason-discord/01b975eb-9de4-421d-a74f-55bc55de8928/saved/residency2_commits_1207.md`。還沒套進主目錄、沒 commit。
+- 設計文件 `residency2/design.md`（scratchpad，會消失；要點已在本節與 AGENTS.md「模型常駐與換角色」那一列）。
+
+**規則與坑**
+- 會自己載入或卸載模型的地方（照最上位那條核對）：這批的每分鐘檢查（不在滿兩分鐘才載）、收拾（卸這次載的、載回跟著不見的，主模型最後）、主模型的速度重載、盯換下來的（換角色後三分鐘內舊的被叫回來才卸一次、只卸不載），補釘與解釘只動釘選——都照那條。主控台的勾選與換角色是群主按的：載著但參數跟設定檔不同的照設定檔重載（選單與確認畫面先講；MR-Q11）。既有、不完全照字面的三處列在 MR-Q12。
+- 主模型的速度基準是載之前量的：主模型在那之前就已經慢了（例如讀字模型早就在它之後載著）比不出來。
+- 設定檔的並存：bot 只在主控台的操作裡、拿著閘門寫（`BackendSession.write_config` → `update_llm_runtime_config`）：只改這次的鍵、保留排版、讀不懂或 `expect` 對不上或驗證不過就不寫、換名前再比一次全文。群主手改不經閘門，靠換名前的比對擋那幾毫秒；編輯器開著舊內容存檔會蓋掉 bot 寫的：每分鐘的檢查看得到、私訊一行，bot 釘過而設定檔不要的會解除釘選。
+- 勾了主模型常駐之後換主模型用主控台「換角色」（常駐清單跟著換名）；手改 `model` 的話，改完到「模型」取消勾舊的那顆（它已經不是角色），不然它釘著佔一格、新的主模型載不進來（bot 會私訊「格子全被釘住」，MR-Q13）。
+- 改了 `llm_settings` 的驗證要 discord-bot 與 search-mcp 一起重啟（兩個行程各讀這個檔；只重啟 bot 時 search-mcp 會用舊驗證判清空讀字模型後的設定檔不採用）。
+- 狀態面板多「模型常駐」一列、底排多一顆「模型」之後，展開時顯示卡閘門那一列的重測按鈕被擠成一行字（一則訊息最多 40 個元件）；要重測它從私訊、或收合時的面板按。
+
+**待決**
+- MR-Q10 顯示卡判斷要不要留餘裕（`vram_margin_gb`）：甲 0（現在：只擋放不下的；線上讀字模型那種剩 0.1 照樣載回）／乙 只對沒量過、照檔案大小估的留 0.5（讀字模型第一次載回會被擋，量過之前一直載不回）／丙 全部留 0.5（線上的讀字模型、第二張卡快滿時的重排都載不回）。建議甲：變不變慢交給主模型的速度比較。
+- MR-Q11 主控台勾一顆已經載著、參數跟設定檔不同的：甲 照設定檔重載（現在；選單那顆的說明、換角色的確認畫面都先講，重載失敗講明沒有照原本的參數載回）／乙 只釘選、結果寫「參數不同，沒有重載」。建議甲：群主手改參數後要在主控台套用只有這條路，而且是群主按的。
+- MR-Q12 既有的三處自動重載要不要動：(1) 請求路徑每個行程第一次用到主模型、向量、重排時推一次載入參數（參數跟載著的不同時後端重載）；(2) 換入審核那一輪每次卸主模型、送完載回；(3) 自癒在裝置掉了才卸載再載入（60 秒冷卻、一小時 3 次）。建議都不動、列為例外：(1) 參數一樣時後端不動作，不同是群主手改設定檔、要它生效；(2) 審核模型要用就得讓出格子；(3) 是模型已經壞了，算「掉了」。
+- MR-Q13 手改主模型而舊主模型勾著常駐、被釘著：甲 照現在（私訊「格子全被釘住」與「不是從主控台改的」，群主到「模型」取消勾舊的）／乙 bot 自動把舊的從常駐拿掉、解釘。建議甲：常駐清單是群主的意圖，bot 不自己改；文件寫明勾了主模型常駐之後換主模型用主控台。
+- MR-Q14 主控台勾選中途發生程式錯誤（非預期的例外）：甲 只停用並發警報（現在；換角色寫設定檔那一步照重讀的設定檔收尾）／乙 也重讀設定檔補釘。建議甲：停用後群主看得到、照私訊處理，補釘那段自己也可能出錯。
+
+**上線後要看**
+- [ ] 第一次在主控台勾常駐：設定檔多出 `resident_models`（git status 看得到）、Lemonade 那顆釘住、runtime 檔有 `pinned_by_bot`。
+- [ ] 讀字模型勾上後第一次自己載回：結果那行寫主模型前後的速度、有沒有重載主模型；兩張卡剩多少。主機重開後 system-stats 的卡號換了沒（換了量過的佔用整筆作廢、照檔案大小）。
+- [ ] 換主模型：確認畫面的速度、思考強度登記、補丁一不一樣；放閘門後三分鐘內舊的有沒有被叫回來（私訊會講）。
+- [ ] 勾了主模型常駐（它被釘住）之後第一次審核換入：換入成功（Lemonade 讓不讓 bot 卸掉釘住的主模型沒驗過）、主模型載回後下一分鐘補釘。
 
 ---
 
