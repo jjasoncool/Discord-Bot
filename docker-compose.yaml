@@ -35,7 +35,7 @@ services:
     # python 預設只接 SIGINT；送 SIGTERM 會被丟掉、等 10 秒後被強制砍掉，bot.close() 沒機會跑。
     # 啟動測試還在跑時 PID 1 是 bash，停止一樣要等 10 秒被強制結束。
     stop_signal: SIGINT
-    # 給 hermes 的 depends_on 用：5000 的 /health 回 200，有設 HERMES_TOOLS_KEY 時 5100 也要有回應（401 也算）。
+    # 給 hermes 的 depends_on 用：/health 要回 200；已啟用工具時，未帶金鑰的 /mcp 探測要回 401。
     # 兩個端點連上 Discord 後才開，起動期留長
     healthcheck:
       test:
@@ -53,7 +53,7 @@ services:
                   return None
           ok = answers("http://127.0.0.1:5000/health") == 200
           if ok and os.environ.get("HERMES_TOOLS_KEY"):
-              ok = answers("http://127.0.0.1:" + os.environ.get("HERMES_TOOLS_PORT", "5100") + "/mcp") is not None
+              ok = answers("http://127.0.0.1:" + os.environ.get("HERMES_TOOLS_PORT", "5100") + "/mcp") == 401
           sys.exit(0 if ok else 1)
       interval: 5m
       timeout: 10s
