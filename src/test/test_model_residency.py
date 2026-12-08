@@ -1,49 +1,17 @@
-"""模型常駐（services/model_residency.py）：群主勾的模型一直載著、釘選，不見了自己載回。
+"""模型常駐、主控台換角色與失敗復原測試。
 
 守的底線：
-- 沒勾就不載也不私訊；勾著、載著、沒釘的補釘（同一個行程釘失敗過不再試、行程換了再釘；停用中不補停用的那顆）
-- 不在沒滿兩分鐘不載；維護時段、後端最近壞過、外面剛清空只等不私訊；等閘門時進了維護時段也不載；一輪最多載一顆、照檔案大小由小到大
-- 載入不存進後端、不帶釘選；送出前 runtime 檔已記 attempt；載完重讀設定檔、還在常駐清單上才釘；記下佔用、清 attempt、一行通知
-- 載入失敗、回成功但別顆不見（清空）都整個停用：停用寫進檔、警報 key 是 stopped、之後不再載；跟著不見的照樣載回；
-  上次做到一半中斷（attempt 留著）新的一份讀到就停用、私訊一次
-- 格子：連設定檔要用、現在不在的角色一起算；不是角色的不能把一類釘滿；只算活著、一般格子的；-1 不看；
-  全被釘住而設定檔要用的不在發錯誤警報
-- 顯示卡：量過的只看它用到的卡（另一張卡快滿不擋它）；卡號、選項、版本對不上就當沒量過、照檔案大小（只放一張卡的有一張
-  放得下就算）；請求會叫回來的角色放不下只等、不私訊（量過的也一樣）；剩多少算不出來不算快滿。照線上的擺法（讀字模型載完
-  第二張卡只剩約 0.1 GiB）：讀字模型不見會載回、第二張卡快滿時第一張卡上的重排照樣載回
-- 確認能算：`ocr_load_options` 有它的讀一張小白圖（讀字模型清空了也照它），其他不讀圖
-- 收拾時主模型最後載回（讀不到檔案大小也一樣）
-- 被動量佔用：只有一顆出現才記，消失的方向不記；bot 量的不被看到的蓋掉
-- bot 釘過、設定檔已經不要的解除釘選並私訊一次；群主自己釘的不碰；設定檔被別處改了角色或常駐清單私訊一行、只講一次
-- 「全部重測」用的 look 不解除停用；resume 清停用、解除這一種的警報；「重新偵測」只有停用那一則解除停用
-- 主模型載著時再載別顆：估計那幾張卡剩很多不量速度；剩不到門檻才量主模型載之前、之後的速度，速度沒掉（重排那種 37→36）
-  不重載；掉三成（讀字模型那種 37→26）再量一次也一樣，才依序卸主模型、照設定檔載回、照原本的釘選補釘、再量一次；
-  一小時內同一顆第二次只載它、不量；重載後還是慢不再試、私訊一次、不停用；重載主模型沒成＝停用、那顆照留；
-  換讀字模型、換失敗退回時載回舊的讀字模型也一樣
-- 測試行程的 runtime 檔不是正式路徑
-- 主控台勾＝閘門裡載、確認、寫進設定檔（只動常駐清單那幾行）、重讀後才釘；放不下的非角色不寫、角色照寫並記下是 bot 寫的
-  （下一輪不當成手改），讀字模型講「每分鐘的檢查放得下時會載回」；已經載著但參數不同＝先卸再照設定檔載（失敗講沒有載回原本的）；
-  等閘門時進了維護時段不載；載入失敗設定檔不動、跟著不見的載回、收拾好了不停用，收拾不了停用、停用警報不被結果那行解除；
-  做完之後下一輪不拿操作前的現況比（一次取消兩顆不算外面清空）
-- 主控台取消＝先寫設定檔再解釘、卸載；寫不成什麼都沒卸；角色模型擋下、講角色；讀字模型＝清空 ocr_model 與拿掉清單同一次寫入，
-  之後再勾它照樣讀小白圖確認
-- 換主模型：三個欄位（等於舊的才改，插話空著不被打開）＋常駐換名寫進設定檔、新的釘選、舊的卸掉；舊的先量速度；
-  按之前主模型變了什麼都不動；驗證任一題不過（短題空、思考漏出、強度回錯、工具漏成文字、看圖失敗、速度兩次都不到一半）都退回：
-  卸新的、載回舊的、設定檔一字不動、後面的題不送；速度第一次不到第二次到算過；載入回成功但別顆不見＝退回並載回；
-  設定檔寫不成＝退回；寫完才出錯＝不退回、照新的釘；寫到一半被取消＝不再動後端、attempt 留著、新的沒釘，重建後停用；
-  設定檔變成第三個值＝不釘、停用；03:50 按擋下、閘門裡到了 04:00＝退回；讀字換新的照它的載入參數、用小白圖驗
-  （設定檔還沒寫、`ocr_model` 還是舊的也一樣），沒參數或沒標看圖擋下；重排用最小請求驗，換失敗退回時舊的重排也照類型驗
-  （收不到對話請求）；確認畫面把舊的那顆佔的算回來（沒量過照檔案大小），第二張卡快滿不擋只用第一張的重排；
-  新的那顆載著、參數不同先講；審核只改設定檔、換入清單換名、新的在載就卸
-- 盯換下來的模型：換完又被叫回來而它不是角色、沒勾常駐＝卸一次並私訊；盯的期間又換回去（閘門裡重讀設定檔）不卸；
-  操作鎖被拿著那一輪略過；新的換角色取消上一次的盯；第二次出現只記錯
-- 維護時段勾擋下、取消照做；選單送出只動選單上那幾顆；停用中照做、成功也不解除停用；操作中每分鐘的檢查略過；
-  程式錯誤停用、發警報、例外照樣往外
+- 載入前檢查維護時段、模型格子與顯示卡容量；驗證後才釘選。
+- 換角色先驗證再寫設定；失敗時復原，部分復原不得視為成功。
 
-hermetic：假的後端 admin（狀態在記憶體）、真的 LLMService.held_backend 與 GPU 閘門（每個測試自己的鎖檔）、暫存的設定檔與 runtime 檔。
+怎麼測：用記憶體後端替身與暫存設定，走實際 GPU 閘門及復原流程，核對載入順序、最後在線模型和 `restored`；不操作正式模型。
+故障注入與預期（`InGateTests`）：
+- 無故障：主模型最後載回，`restored=True`。
+- `fail_load` 讓 OCR 載入失敗，另用 `on_load` 模擬後端清空主模型：空間與時間足夠時補載主模型，只有它在線，`restored=False`。
+- 降低替身的顯示卡容量，或在 OCR 載入時將 `session.deadline` 設為已到期：只嘗試 OCR，不送主模型載入，`restored=False`。
+突變驗證：在隔離測試行程把 `ModelResidency._vram` 替換成一律阻擋的結果；容量足夠案例應因實際只嘗試 OCR、未補載主模型而失敗。
 
-執行：
-    cd src && python -m unittest test.test_model_residency -v
+執行：docker exec -w /app discord-bot python -m unittest test.test_model_residency
 """
 import asyncio
 import json
@@ -1422,6 +1390,51 @@ class InGateTests(ResidencyTestBase):
         reloads = [e[1] for e in self.backend.of("load")]
         self.assertEqual({"Main", "Emb", "OCR"}, set(reloads))
         self.assertEqual("Main", reloads[-1], reloads)
+
+    async def test_cleanup_rescues_main_only_when_capacity_allows(self):
+        for fits in (True, False):
+            with self.subTest(fits=fits):
+                self.backend.loaded.clear()
+                self.backend.events.clear()
+                self.backend.total = 20.0 if fits else 10.0
+                for name in ("Main", "OCR"):
+                    self.backend.add(name)
+                before = self.backend.inventory(available=True)
+                self.backend.loaded.clear()
+                self.backend.fail_load = {"OCR"}
+                async with self.svc.held_backend("models:test", gate_seconds=5, settings=self.residency.settings) as session:
+                    restored, after = await self.residency._restore(session, before, [])
+                self.assertFalse(restored)
+                self.assertEqual(["OCR", "Main"] if fits else ["OCR"], [e[1] for e in self.backend.of("load")])
+                self.assertEqual({"Main"} if fits else set(), set(after.loaded))
+
+    async def test_cleanup_rescues_main_if_ocr_failure_clears_it(self):
+        self.backend.total = 20.0
+        for name in ("Main", "OCR"):
+            self.backend.add(name)
+        before = self.backend.inventory(available=True)
+        del self.backend.loaded["OCR"]
+        self.backend.fail_load = {"OCR"}
+        self.backend.on_load = lambda name: self.backend.loaded.clear() if name == "OCR" else None
+        async with self.svc.held_backend("models:test", gate_seconds=5, settings=self.residency.settings) as session:
+            restored, after = await self.residency._restore(session, before, [])
+        self.assertFalse(restored)
+        self.assertEqual(["OCR", "Main"], [e[1] for e in self.backend.of("load")])
+        self.assertEqual({"Main"}, set(after.loaded))
+
+    async def test_cleanup_does_not_rescue_main_after_deadline(self):
+        self.backend.total = 20.0
+        for name in ("Main", "OCR"):
+            self.backend.add(name)
+        before = self.backend.inventory(available=True)
+        self.backend.loaded.clear()
+        self.backend.fail_load = {"OCR"}
+        async with self.svc.held_backend("models:test", gate_seconds=5, settings=self.residency.settings) as session:
+            self.backend.on_load = lambda name: setattr(session, "deadline", session.started)
+            restored, after = await self.residency._restore(session, before, [])
+        self.assertFalse(restored)
+        self.assertEqual(["OCR"], [e[1] for e in self.backend.of("load")])
+        self.assertEqual({}, after.loaded)
 
     async def test_the_ocr_model_is_checked_with_a_picture_by_its_load_options(self):
         """照 ocr_load_options 決定要不要讀小白圖（不照現在的 ocr_model）：讀字模型讀圖，別顆照類型送最小請求、不讀圖。"""

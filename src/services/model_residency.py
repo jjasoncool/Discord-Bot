@@ -82,7 +82,7 @@ import logging
 import secrets
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
@@ -135,6 +135,15 @@ OcrProbe = Callable[[], Awaitable[list[dict[str, Any]]]]
 
 
 # ---------- 純函式：格子、顯示卡、佔用、外面清空 ----------
+
+def _restore_line(names: tuple[str, ...], after: Optional[BackendInventory]) -> str:
+    if after is None:
+        return "；無法確認復原後的模型狀態"
+    online = [name for name in names if after.live(name) is not None]
+    missing = [name for name in names if after.live(name) is None]
+    return (f"；目前在線：{'、'.join(online)}" if online else "") + \
+        (f"；未載回：{'、'.join(missing)}" if missing else "")
+
 
 def _type_of(name: str, inventory: BackendInventory) -> Optional[str]:
     entry = inventory.loaded.get(model_key(name))
@@ -796,8 +805,7 @@ class ModelResidency:
                                 + (f"{_left_line(outcome.after)}" if outcome.after else ""))
             self._last = (self._now(), "ok", f"已載回 {name}")
         else:
-            vanished = f"；{'、'.join(outcome.vanished)} 跟著不見" + ("，已載回" if outcome.restored else "、沒載回來") \
-                if outcome.vanished else ""
+            vanished = _restore_line(outcome.vanished, outcome.after) if outcome.vanished or not outcome.restored else ""
             await self._stop(outcome.kind or "load", name, f"{_now_text(self._now())} 載 {name}：{outcome.detail}{vanished}",
                              vanished=outcome.vanished)
         return outcome
@@ -878,7 +886,7 @@ class ModelResidency:
     async def _restore(self, session: "BackendSession", before: BackendInventory,
                        loaded_by_us: list[str]) -> tuple[bool, Optional[BackendInventory]]:
         """收拾（用收拾留的時間）：卸掉這次載的；before 裡有、現在不見的照大小由小到大各載回一次、主模型最後（不重試，一顆失敗
-        就停）。收拾好了沒照做完再讀一次的現況判斷（名稱都在、行程活著），不看每一步回的是不是成功。"""
+        就停止順序載入）。附屬模型失敗時，重新盤點後可在原時限內補救主模型一次。最後照盤點判斷是否完整復原。"""
         for name in loaded_by_us:
             now = await session.inventory()
             if now is not None and now.live(name) is not None:
@@ -897,12 +905,30 @@ class ModelResidency:
         def order(n: str) -> tuple[bool, float]:
             # 主模型最後：讀不到清單（檔案大小都是 0）時也不會照 dict 的順序先載它
             return n == main, (listed[n].size_gb or 0.0) if n in listed else 0.0
+        failed = None
         for name in sorted(missing, key=order):
             sent = await session.load(name, options=session.options_for(name), until=session.deadline)
             if not sent.ok:
+                failed = name
                 logger.error("模型常駐：收拾時 %s 載不回來：%s", name, sent.detail)
                 break
         final = await session.inventory()
+        previous_main = before.live(main) if main else None
+        if (failed is not None and failed != main and previous_main is not None and cfg is not None
+                and final is not None and final.live(main) is None and session.remaining() > 0):
+            # 失敗可能清掉原本在線的模型，容量只看最新盤點；舊清單只用來估模型大小。
+            fresh = session.config()
+            if fresh is not None and model_key(fresh.model) == main and fresh.backend == cfg.backend:
+                capacity = replace(final, available=final.available or before.available)
+                block = slot_block(main, previous_main.type, capacity, fresh) or \
+                    self._vram(main, capacity, fresh, fresh.model_roles()).block
+                if block:
+                    logger.warning("模型常駐：收拾時不補載主模型 %s：%s", main, block)
+                elif session.remaining() > 0:
+                    sent = await session.load(main, options=fresh.load_options_for(main), until=session.deadline)
+                    if not sent.ok:
+                        logger.error("模型常駐：收拾時主模型 %s 載不回來：%s", main, sent.detail)
+                    final = await session.inventory()
         restored = final is not None and all(final.live(n) is not None for n, e in before.loaded.items() if e.alive)
         return restored, final
 
@@ -1309,11 +1335,10 @@ class ModelResidency:
     async def _console_failure(self, session: "BackendSession", outcome: LoadOutcome, name: str, head: str) -> str:
         """主控台操作載入失敗：`_load_one` 已經收拾；收拾好了不停用（群主在看結果），收拾不了才停用、私訊。"""
         await self._finish(session, outcome, name)
-        vanished = f"；跟著不見的 {'、'.join(outcome.vanished)} " + ("已載回" if outcome.restored else "沒載回來") \
-            if outcome.vanished else ""
+        vanished = _restore_line(outcome.vanished, outcome.after) if outcome.vanished or not outcome.restored else ""
         if not outcome.restored:
             self._console_stopped = True
-            await self._stop("console", name, f"{_now_text(self._now())} {head}：{outcome.detail}，收拾不了")
+            await self._stop("console", name, f"{_now_text(self._now())} {head}：{outcome.detail}{vanished}")
             return f"❌ {head}：{outcome.detail}{vanished}，自動載入已停用"
         return f"❌ {head}：{outcome.detail}{vanished}"
 
@@ -1782,9 +1807,10 @@ class ModelResidency:
                         restored = False
                         notes.append(checked.failure)
             if not restored:
-                await self._stop("console", new, f"{_now_text(self._now())} 換{word} {old} → {new}：{failure.removeprefix('❌ ')}，"
-                                                 "載不回原本的")
-                return f"{failure}；載不回原本的，自動載入已停用" + (f"（{'；'.join(notes)}）" if notes else "")
+                summary = _restore_line(tuple(n for n, e in before.loaded.items() if e.alive), after)
+                await self._stop("console", new, f"{_now_text(self._now())} 換{word} {old} → {new}：{failure.removeprefix('❌ ')}"
+                                                 f"{summary}")
+                return f"{failure}{summary}；復原未完成，自動載入已停用" + (f"（{'；'.join(notes)}）" if notes else "")
             await self._write(attempt=None)
             return f"{failure}；已載回 {old or '原本的'}，設定檔沒動" + (f"（{'；'.join(notes)}）" if notes else "")
         now = await session.inventory()
