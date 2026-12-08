@@ -476,11 +476,22 @@ MODEL_ROLE_LABELS: dict[str, str] = {
 }
 
 
+class ModelGenerationOptions(BaseModel):
+    """單次對話的模型預設，不影響後端載入選項。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    temperature: float | None = Field(None, ge=0, strict=True)
+    top_p: float | None = Field(None, ge=0, le=1, strict=True)
+    reasoning_effort: ReasoningEffort | None = None
+
+
 class LLMRuntimeConfig(BaseModel):
     """LLM 執行時可熱更新設定（後端不限）。
 
     切後端的單一控制點：搭配 `.env` 的 `LLM_BASE_URL` 兩邊一起改即可。
-    思考開關與強度只在頂層設（各家欄位名稱不同，送出前才翻）；`backends` 內各 profile 的 `extra_body` 只放那家獨有的欄位。
+    頂層設共用思考開關與強度；`model_generation_options` 可覆蓋個別模型的生成預設。
+    `backends` 內各 profile 的 `extra_body` 只放那家獨有的欄位。
     """
 
     backend: Literal["ollama", "lemonade", "vllm"] = "ollama"
@@ -502,8 +513,21 @@ class LLMRuntimeConfig(BaseModel):
     #: 每顆本地模型的模板收哪些思考強度（key 是模型名稱）。送出前照它把要的強度換成那顆收的（不收就往下找，
     #: 見 `fit_reasoning_effort`）；沒列的模型一律不帶強度。換模型時照那顆的模板補一筆
     reasoning_efforts: dict[str, list[ReasoningEffort]] = Field(default_factory=dict)
+    model_generation_options: dict[str, ModelGenerationOptions] = Field(default_factory=dict)
     #: 線上模型（Claude API）的模型清單與價格；跟本地後端無關，不是 `backend` 的一種
     claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
+
+    @model_validator(mode="after")
+    def _one_generation_profile_per_model(self) -> "LLMRuntimeConfig":
+        keys = [model_key(name) for name in self.model_generation_options]
+        if "" in keys or len(keys) != len(set(keys)):
+            raise ValueError("model_generation_options 的模型名稱不可空白或重複")
+        return self
+
+    def generation_options_for(self, name: str) -> ModelGenerationOptions | None:
+        key = model_key(name)
+        return next((options for listed, options in self.model_generation_options.items()
+                     if model_key(listed) == key), None)
 
     def model_roles(self) -> dict[str, tuple[str, ...]]:
         """哪顆本地模型擔任哪些角色：名稱（`model_key`）→ 角色欄位（`MODEL_ROLE_FIELDS` 的順序）。人格萃取空著就是跟主模型，

@@ -5,7 +5,8 @@
   1. 線上設定送出的 extra_body 與改之前一字不差（/askai、插話、人格萃取、探測都走這條路）。
   2. 思考開關：呼叫端指定的優先，否則照頂層 think；Lemonade、vLLM 寫成 chat_template_kwargs.enable_thinking，
      Ollama 不思考寫成 reasoning_effort=none。
-  3. 思考強度：呼叫端指定的優先，否則照頂層 reasoning_effort；都沒有就不送（用模型模板的預設）。
+  3. 思考強度：呼叫端指定優先，其次模型預設，再來頂層 reasoning_effort；都沒有就不送。
+     普通對話與工具輪的取樣參數也照實際送出的模型取預設，單次指定優先。
   4. extra_body 裡舊寫法的思考設定、那家收不到的欄位（Ollama 的 options）不會送出，記一次警告；設定檔的快取物件不會被改到。
   5. 那家收不到的參數不送（Lemonade 的 keep_alive、num_ctx；Ollama 的 num_ctx、repeat_penalty）。
   6. 思考強度照這顆模型收的送（設定檔 reasoning_efforts）：收就照用；不收就往下換成它收的第一級（不往上），往下沒有、
@@ -140,6 +141,19 @@ class ThinkTests(_Base):
 
 
 class EffortTests(_Base):
+    def test_generation_config_rejects_bad_fields_and_duplicate_model_names(self):
+        from pydantic import ValidationError
+
+        for profiles in (
+            {MODEL: {"top_p": 1.1}},
+            {MODEL: {"temperature": -0.1}},
+            {MODEL: {"reasoning_effort": "max"}},
+            {MODEL: {"temp": 0.6}},
+            {MODEL: {}, f"user.{MODEL}": {}},
+        ):
+            with self.subTest(profiles=profiles), self.assertRaises(ValidationError):
+                LLMRuntimeConfig(model=MODEL, embed_model="e", model_generation_options=profiles)
+
     def test_top_level_effort_is_used_when_the_caller_says_nothing(self):
         body = build(service_with("lemonade", LEMONADE_EXTRA, effort="low"))
         self.assertEqual(body["chat_template_kwargs"]["reasoning_effort"], "low")
@@ -336,6 +350,7 @@ class _GateClient:
 
     def __init__(self):
         self.sent = []
+        self.sampling = []
         self.ensured = []
         self.admin = self
 
@@ -353,6 +368,7 @@ class _GateClient:
 
     async def chat_completion(self, *, model, messages, extra_body=None, **kwargs):
         self.sent.append((model, extra_body))
+        self.sampling.append(tuple((extra_body or {}).get(key, kwargs.get(key)) for key in ("temperature", "top_p")))
         return {"choices": [{"message": {"content": f"from {model}"}, "finish_reason": "stop"}]}
 
 
@@ -408,6 +424,24 @@ class GateModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("medium", extra["chat_template_kwargs"]["reasoning_effort"], "強度照實際送的那顆換")
         self.assertEqual(["B"], self.client.ensured, "確認載入的是新的那顆")
         self.assertTrue(any("改送 B" in line for line in logs.output))
+
+    async def test_generation_profiles_follow_the_sent_model_and_allow_overrides(self):
+        self.changed(model="B", ambient_model="B", model_generation_options={
+            "A": {"temperature": 1.0, "top_p": 0.95, "reasoning_effort": "xhigh"},
+            "B": {"temperature": 0.6, "top_p": 0.8, "reasoning_effort": "low"},
+        }, lemonade={"extra_body": {"temperature": 0.9, "top_p": 0.9}})
+        messages = [{"role": "user", "content": "嗨"}]
+        await self.svc.chat_raw(model="A", messages=messages, max_tokens=42)
+        await self.svc.chat_with_tools(model="B", messages=messages, temperature=0.0,
+                                       reasoning_effort="medium", max_tokens=24)
+        await self.svc.chat_raw(model="B", messages=messages, think=False)
+        self.assertEqual([(0.6, 0.8), (0.0, 0.8), (0.6, 0.8)], self.client.sampling)
+        self.assertEqual(["B", "B", "B"], [model for model, _ in self.client.sent])
+        first, second, third = [body for _, body in self.client.sent]
+        self.assertEqual("low", first["chat_template_kwargs"]["reasoning_effort"])
+        self.assertEqual("medium", second["chat_template_kwargs"]["reasoning_effort"])
+        self.assertEqual({"enable_thinking": False}, third["chat_template_kwargs"])
+        self.assertEqual((42, 24), (first["max_tokens"], second["max_tokens"]))
 
     async def test_a_request_for_the_cleared_ocr_model_is_not_sent(self):
         self.changed(ocr_model=None)

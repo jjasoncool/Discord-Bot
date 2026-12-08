@@ -13,6 +13,18 @@
     "Qwen4-35B-A3B-GGUF-UD-Q4_K_XL": ["xhigh", "high", "low"],
     "Qwen3.8-27B-GGUF-UD-Q4_K_XL": ["xhigh", "medium", "low"]
   },
+  "model_generation_options": {
+    "Qwen4-35B-A3B-GGUF-UD-Q4_K_XL": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "reasoning_effort": "xhigh"
+    },
+    "Qwen3.8-27B-GGUF-UD-Q4_K_XL": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "reasoning_effort": "xhigh"
+    }
+  },
   "backends": {
     "ollama": {
       "extra_body": {

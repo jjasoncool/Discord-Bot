@@ -1381,7 +1381,7 @@ class LLMService:
         """組這次對話請求的 extra_body：設定檔裡這家後端的 `extra_body`（那家獨有的欄位）打底，思考開關、強度與每次請求的
         閒置卸載、上下文長度、重複懲罰交給 `backend_admin.chat_style_for` 翻成那家的寫法；那家收不到的記一行 debug。
 
-        思考開關沒指定照頂層 `think`；強度沒指定照頂層 `reasoning_effort`（也沒設就不送，用模型模板的預設），
+        思考開關沒指定照頂層 `think`；強度沒指定先照模型預設，再照頂層 `reasoning_effort`（也沒設就不送），
         再照 `model` 這顆收的換（`_effort_for`）。設定檔是共用的快取物件，先複製再改。
         """
         runtime_config = self._load_runtime_config_cached()
@@ -1397,7 +1397,8 @@ class LLMService:
                            "think／reasoning_effort 設，其他是這家後端收不到的欄位", backend, "、".join(stale))
 
         if reasoning_effort is None and runtime_config is not None:
-            reasoning_effort = runtime_config.reasoning_effort
+            options = runtime_config.generation_options_for(model)
+            reasoning_effort = (options.reasoning_effort if options else None) or runtime_config.reasoning_effort
         thinking = self.resolve_request_think(think)
         reasoning_effort = self._effort_for(model, reasoning_effort, thinking=thinking, runtime_config=runtime_config)
         ignored = style.apply(extra_body, think=thinking, reasoning_effort=reasoning_effort,
@@ -1475,11 +1476,6 @@ class LLMService:
             LLMAPIError: HTTP 非 2xx 或回應 content 為空（已重試用盡）
             LlmTimeoutError / LlmConnectionError: 連線失敗（已重試用盡）
         """
-        effective_temperature = (
-            temperature if temperature is not None
-            else self.settings.default_temperature
-        )
-        effective_top_p = top_p if top_p is not None else self.settings.default_top_p
         effective_timeout = timeout if timeout is not None else self.timeout
 
         def extra_body_for(live: str) -> dict[str, Any]:
@@ -1500,8 +1496,8 @@ class LLMService:
         choice, completion = await self._chat_completion_checked(
             model=model,
             messages=messages,
-            temperature=effective_temperature,
-            top_p=effective_top_p,
+            temperature=temperature,
+            top_p=top_p,
             timeout=effective_timeout,
             extra_body_for=extra_body_for,
             trace_label=trace_label,
@@ -1548,8 +1544,8 @@ class LLMService:
         *,
         model: str,
         messages: list[dict[str, object]],
-        temperature: float,
-        top_p: float,
+        temperature: float | None,
+        top_p: float | None,
         timeout: int,
         extra_body_for: Callable[[str], dict[str, Any]],
         trace_label: str,
@@ -1572,13 +1568,23 @@ class LLMService:
         openai_messages = _convert_messages_for_openai(messages)
 
         async def send(target: str, extra_body: dict[str, Any], heal: bool) -> dict[str, Any]:
+            config = self._load_runtime_config_cached()
+            options = config.generation_options_for(target) if config is not None else None
+            temp = temperature if temperature is not None else (options.temperature if options else None)
+            nucleus = top_p if top_p is not None else (options.top_p if options else None)
+            # HTTP 層會最後合併 extra_body，避免後端共用欄位蓋掉模型設定或單次指定。
+            body = dict(extra_body)
+            if temp is not None:
+                body.pop("temperature", None)
+            if nucleus is not None:
+                body.pop("top_p", None)
             return await self._client.chat_completion(
                 model=target,
                 messages=openai_messages,
-                temperature=temperature,
-                top_p=top_p,
+                temperature=temp if temp is not None else self.settings.default_temperature,
+                top_p=nucleus if nucleus is not None else self.settings.default_top_p,
                 timeout=float(timeout),
-                extra_body=extra_body,
+                extra_body=body,
                 self_heal=heal,
             )
 
@@ -1683,11 +1689,6 @@ class LLMService:
         Raises: 與 `chat_raw` 相同（LLMAPIError / LlmTimeoutError / LlmConnectionError），
         另外在 content 與 tool_calls 同時為空時拋 `empty_content`。
         """
-        effective_temperature = (
-            temperature if temperature is not None
-            else self.settings.default_temperature
-        )
-        effective_top_p = top_p if top_p is not None else self.settings.default_top_p
         effective_timeout = timeout if timeout is not None else self.timeout
 
         def extra_body_for(live: str) -> dict[str, Any]:
@@ -1711,8 +1712,8 @@ class LLMService:
         choice, completion = await self._chat_completion_checked(
             model=model,
             messages=messages,
-            temperature=effective_temperature,
-            top_p=effective_top_p,
+            temperature=temperature,
+            top_p=top_p,
             timeout=effective_timeout,
             extra_body_for=extra_body_for,
             trace_label=trace_label,
