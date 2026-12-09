@@ -1603,17 +1603,23 @@ async def _record_ambient_interaction(
         logger.debug("ambient 互動紀錄寫入略過 trace=%s：%s", trace_id, exc)
 
 
-_LINE_CHOICE_RE = re.compile(r"^#(\d{1,3})[ \t]*\r?\n?")
+# 選行的編號：`#N`，偶爾多一對方括號 `[#N]`
+_LINE_CHOICE = r"(?:#(\d{1,3})|\[#(\d{1,3})\])"
+_LINE_CHOICE_RE = re.compile(rf"^{_LINE_CHOICE}[ \t]*\r?\n?")
 # 開頭不是編號時，只認前幾個非空行裡「整行只有 `#N`」的那一行：句中的 `#1`、更後面的行多半是正文
-_LINE_CHOICE_ALONE_RE = re.compile(r"#(\d{1,3})")
+_LINE_CHOICE_ALONE_RE = re.compile(_LINE_CHOICE)
 _LINE_CHOICE_SEARCH_LINES = 3
+
+
+def _choice_number(m: re.Match) -> int:
+    return int(m.group(1) or m.group(2))
 
 
 def _split_line_choice(text: str) -> tuple[Optional[int], str, str]:
     """同 `_parse_line_choice`，多回編號前面被丟掉的那段旁白：(編號或 None, 旁白, 其餘內容)。"""
     m = _LINE_CHOICE_RE.match(text)
     if m:
-        return (int(m.group(1)), "", text[m.end():].strip())
+        return (_choice_number(m), "", text[m.end():].strip())
     offset = 0
     seen = 0
     for line in text.splitlines(keepends=True):
@@ -1623,7 +1629,7 @@ def _split_line_choice(text: str) -> tuple[Optional[int], str, str]:
                 break
             alone = _LINE_CHOICE_ALONE_RE.fullmatch(line.strip())
             if alone:
-                return (int(alone.group(1)), text[:offset].strip(), text[offset + len(line):].strip())
+                return (_choice_number(alone), text[:offset].strip(), text[offset + len(line):].strip())
         offset += len(line)
     return (None, "", text)
 
@@ -1631,8 +1637,8 @@ def _split_line_choice(text: str) -> tuple[Optional[int], str, str]:
 def _parse_line_choice(text: str) -> tuple[Optional[int], str]:
     """從模型輸出剝出開頭的 `#N`（它宣告要接的那一則），回 (編號或 None, 其餘內容)。
 
-    容錯 `#12`、`#12\\n內容`、`#12 內容` 三種寫法；開頭不是編號、但前 3 個非空行裡有一行
-    整行只有 `#N`（例：「掛在最新那則：\\n\\n#15\\n內容」）時照那行當選行，那行之前的字全部丟掉：
+    容錯 `#12`、`#12\\n內容`、`#12 內容` 三種寫法，編號多一對方括號（`[#12]`）也一樣；開頭不是編號、但前 3 個非空行
+    裡有一行整行只有 `#N`（例：「掛在最新那則：\\n\\n#15\\n內容」）時照那行當選行，那行之前的字全部丟掉：
     那是模型交代它要接哪則的旁白，貼出去就是把格式說明講給群友聽。沒給編號就回 (None, 原文)——
     模型偶爾會忘記格式，不該因此丟棄整則回覆，退回舊的裸送行為即可。
     """

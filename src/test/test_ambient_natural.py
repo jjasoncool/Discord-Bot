@@ -3,7 +3,7 @@
 覆蓋的新行為：
   1. chat_line 每行編號 + thread_map（模型要靠編號表態「我在接哪一條線」）；純圖訊息沒人回覆也成行 `(圖)`、
      其他沒有文字的訊息照舊跳過
-  2. `_parse_line_choice`：從模型輸出剝出 `#N` 錨點；編號前面夾了旁白時旁白丟掉、不貼出去
+  2. `_parse_line_choice`：從模型輸出剝出 `#N` 錨點（多一對方括號的 `[#N]` 也認）；編號前面夾了旁白時旁白丟掉、不貼出去
   3. `_passes_content_gate`：內容閘改看整段 burst 的單則判定
   4. ambient_hooks 結構鉤子：懸空問句／獨白／冷場／對話正熱／聊完停頓
      （**人數不當判準**——那是語意問題，留給模型的第一關）
@@ -386,6 +386,15 @@ class ParseLineChoiceTests(unittest.TestCase):
     def test_hash_inside_later_line_not_treated_as_choice(self):
         raw = "先講一句\n這款遊戲 #1 好玩"
         self.assertEqual((None, raw), _parse_line_choice(raw))
+
+    def test_number_in_brackets_counts_the_same(self):
+        # 模型偶爾把編號寫成 `[#21]`：不認的話整行原字貼出去、也不掛回覆
+        self.assertEqual((21, "內容"), _parse_line_choice("[#21]\n內容"))
+        self.assertEqual((21, "內容"), _parse_line_choice("[#21] 內容"))
+        self.assertEqual((5, "內容"), _parse_line_choice("旁白\n\n[#5]\n內容"))
+        for raw in ("這款遊戲 [#1] 好玩", "[#21 內容", "先講一句\n這款遊戲 [#1] 好玩"):
+            with self.subTest(raw=raw):
+                self.assertEqual((None, raw), _parse_line_choice(raw))
 
 
 class ImageMarkerTests(unittest.TestCase):
