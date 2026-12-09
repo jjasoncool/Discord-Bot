@@ -490,6 +490,8 @@ turtle_notgd = 震驚、嚇到 | think
 SCyes = 歪頭、疑惑 | think
 pepe_share = 難過、分離 | negative
 UN_BigSniffa = 低頭、難過 | negative
+catsmile = 尷尬賠笑 | neutral
+duck_07 = 吃驚、驚訝 | think
 
 # === 自動偵測 2026-11-20（待填寫） ===
 Brainwash =
