@@ -5,6 +5,8 @@
 - 類別 logger（article_monitor、llm_anomaly）不往 root 傳，不會重複寫進主 log
 - 會大量寫 log 的第三方套件（httpx 每次請求一筆）被壓到 WARNING
 - 測試模式下所有檔案輸出都改寫到測試 log，不碰正式 log，也不印到畫面（畫面就是 docker logs）
+- 怎麼跑測試都寫不進正式 log：測試模組沒經過 test 套件（`discover` 沒給 `-t .`、直接跑測試檔）、專案模組比
+  test 套件先 import、測試把環境變數清掉，都照樣寫測試 log（`started_for_tests`、`configure_logging`）
 - 設定檔裡寫的 logger 名稱都對得到東西：模組改名或打錯字時，設定不會悄悄失效
 
 執行：
@@ -15,21 +17,30 @@ import importlib.util
 import json
 import logging
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from test import not_in_gate  # noqa: E402
+from utils import logger_config  # noqa: E402
 from utils.logger_config import (  # noqa: E402
     ARTICLE_MONITOR_LOGGER,
     CONFIG_PATH,
     LLM_ANOMALY_LOGGER,
+    LOG_DIR,
     TEST_LOG_ENV,
+    TEST_LOG_NAME,
     build_config,
+    started_for_tests,
 )
 
 RAW = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -122,6 +133,131 @@ class AppliedConfigTests(unittest.TestCase):
         with self.assertLogs(level="INFO") as caught:
             logging.getLogger("services.some_module").info("hello")
         self.assertIn("hello", caught.output[0])
+
+
+def _main(spec=None, file=None):
+    """假的 `__main__`：`python -m X` 有 `__spec__`，直接跑檔案只有 `__file__`，`python -c` 兩個都沒有。"""
+    return SimpleNamespace(__spec__=SimpleNamespace(name=spec) if spec else None, __file__=file)
+
+
+class TestEntryPointTests(unittest.TestCase):
+    def test_test_runs_are_recognised_without_the_test_package(self):
+        for main in (_main("unittest.__main__", "/usr/lib/python3/unittest/__main__.py"), _main("pytest.__main__"),
+                     _main("test.gate"), _main("test.test_paths"), _main(file="test/test_paths.py"),
+                     _main(file="/tmp/copy/src/test/integration/it_probe.py")):
+            self.assertTrue(started_for_tests(main), vars(main))
+
+    def test_bot_and_tools_are_not_test_runs(self):
+        for main in (_main(file="discord_bot.py"), _main("llm.mcp_server"), _main("services.search.__main__"),
+                     _main()):
+            self.assertFalse(started_for_tests(main), vars(main))
+
+
+class ModeSwitchTests(unittest.TestCase):
+    """套用狀態換成乾淨的、dictConfig 只記下設定：不動這個測試行程真正的 log 設定。"""
+
+    def setUp(self):
+        for name, value in (("_configured", False), ("_applied_test_log", None), ("_test_log_name", None)):
+            patcher = mock.patch.object(logger_config, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(TEST_LOG_ENV, None)
+        self.applied = []
+        applied = mock.patch("logging.config.dictConfig", side_effect=self.applied.append)
+        applied.start()
+        self.addCleanup(applied.stop)
+        entry = mock.patch.object(logger_config, "started_for_tests", return_value=False)
+        self.entry = entry.start()
+        self.addCleanup(entry.stop)
+
+    def files(self):
+        return {h["filename"] for h in self.applied[-1]["handlers"].values() if "filename" in h}
+
+    def test_entering_test_mode_later_reapplies(self):
+        """腳本先 import 專案模組（照正式設定套用了）再 import 測試：test 套件那次不能因為「套用過」就跳過。"""
+        logger_config.configure_logging()
+        self.assertIn(os.path.join(LOG_DIR, "discord_bot.log"), self.files())
+        os.environ[TEST_LOG_ENV] = TEST_LOG_NAME
+        logger_config.configure_logging()
+        self.assertEqual({os.path.join(LOG_DIR, TEST_LOG_NAME)}, self.files())
+        logger_config.configure_logging()
+        self.assertEqual(2, len(self.applied), "模式沒變就不重新套用")
+
+    def test_test_mode_survives_a_cleared_environment(self):
+        os.environ[TEST_LOG_ENV] = TEST_LOG_NAME
+        logger_config.configure_logging()
+        del os.environ[TEST_LOG_ENV]
+        logger_config.configure_logging(force=True)
+        self.assertEqual({os.path.join(LOG_DIR, TEST_LOG_NAME)}, self.files())
+
+    def test_recognised_entry_point_needs_no_environment_and_passes_it_on(self):
+        self.entry.return_value = True
+        logger_config.configure_logging()
+        self.assertEqual({os.path.join(LOG_DIR, TEST_LOG_NAME)}, self.files())
+        self.assertEqual(TEST_LOG_NAME, os.environ.get(TEST_LOG_ENV), "測試開的子行程要跟著寫測試 log")
+
+    def test_bot_keeps_its_logs(self):
+        logger_config.configure_logging()
+        logger_config.configure_logging()
+        self.assertEqual(1, len(self.applied))
+        self.assertIn(os.path.join(LOG_DIR, "discord_bot.log"), self.files())
+        self.assertNotIn(TEST_LOG_ENV, os.environ)
+
+
+#: 照一般測試模組的開頭（自己把 src 加進路徑、import 專案模組）寫一行 log，但不 import test 套件
+PROBE_MODULE = """import logging
+import sys
+import unittest
+
+sys.path.insert(0, {src!r})
+import utils.logger_config  # noqa: E402,F401
+
+
+class Probe(unittest.TestCase):
+    def test_log(self):
+        logging.getLogger("services.probe").warning("PROBE-LINE")
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""
+
+
+@not_in_gate
+class RealRunTests(unittest.TestCase):
+    """真的開一個行程照會漏的跑法跑，看那行落在哪個檔；log 目錄換成暫存的，不碰正式的。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.probe = self.tmp / "probe" / "test_logprobe.py"
+        self.probe.parent.mkdir()
+        self.probe.write_text(PROBE_MODULE.format(src=SRC_DIR), encoding="utf-8")
+
+    def landed_in(self, *argv):
+        logs = self.tmp / f"logs{len(list(self.tmp.glob('logs*')))}"
+        logs.mkdir()
+        env = {key: value for key, value in os.environ.items() if key != TEST_LOG_ENV}
+        env.update(LOGS_DIR=str(logs), PYTHONDONTWRITEBYTECODE="1")
+        run = subprocess.run(argv, cwd=SRC_DIR, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, run.returncode, run.stderr[-2000:])
+        return {path.name for path in logs.iterdir() if "PROBE-LINE" in path.read_text(encoding="utf-8")}
+
+    def test_test_module_outside_the_test_package(self):
+        """`discover` 沒給 `-t .`、直接跑測試檔：test 套件沒載入，環境變數沒人設。"""
+        self.assertEqual({TEST_LOG_NAME}, self.landed_in(
+            sys.executable, "-m", "unittest", "discover", "-s", str(self.probe.parent), "-p", self.probe.name))
+        self.assertEqual({TEST_LOG_NAME}, self.landed_in(sys.executable, str(self.probe)))
+
+    def test_project_imported_before_the_test_package(self):
+        """腳本先 import 專案模組再 import 測試：log 已經照正式設定掛上，test 套件要換過去。"""
+        script = (f"import logging, sys; sys.path.insert(0, {SRC_DIR!r}); import utils.logger_config; import test; "
+                  "logging.getLogger('services.probe').warning('PROBE-LINE')")
+        self.assertEqual({TEST_LOG_NAME}, self.landed_in(sys.executable, "-c", script))
 
 
 if __name__ == "__main__":
