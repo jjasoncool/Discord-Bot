@@ -31,6 +31,7 @@ import re
 import sys
 import tokenize
 import unittest
+import warnings
 from unittest import mock
 from pathlib import Path
 
@@ -906,6 +907,77 @@ def _find_handwritten_person_anchors(path: Path) -> list[int]:
                 if _is_tail_slice(expr) or (isinstance(expr, ast.Name) and expr.id in sliced):
                     hits.append(node.lineno)
     return sorted(set(hits))
+
+
+#: 可以自己比對「#數字」錨點的地方：(檔, 函式名或模組層的變數名)。都只拿錨點來判斷，不改要送出去的字
+_ANCHOR_PATTERN_ALLOWED = {
+    # 叫人的判斷：先拿掉她照抄的尾碼再比名字
+    ("llm/ambient/ambient_reply.py", "_ANCHOR_TAIL"),
+    # 出網的查詢字含 #尾碼 就不送
+    ("llm/persona/member_names.py", "_IDENTIFIER"),
+    # 模型在聊天搜尋工具的參數裡寫「名字#尾碼」：拆成名字與尾碼找是誰
+    ("llm/retrievers/chat_search.py", "resolve_author"),
+}
+#: 試正規式的句子：比得到「#4455」整段、拿掉 # 就比不到的，就是在比錨點。後面沒字的那幾句給錨在句尾（`$`）的寫法
+_ANCHOR_PROBES = ("阿明#4455 你看", "阿明＃4455 你看", "阿明#4455", "阿明＃4455")
+_NO_ANCHOR_PROBES = ("阿明 4455 你看", "阿明 4455")
+
+
+def _covers_anchor_digits(pattern: re.Pattern, text: str) -> bool:
+    start = text.index("4455")
+    return any(m.start() <= start and m.end() >= start + 4 for m in pattern.finditer(text))
+
+
+def _is_anchor_pattern(text: str) -> bool:
+    """這段字當正規式時是不是在比「#數字」錨點。編不成正規式的不算；只比到三碼以內的（選行的 `#N`）、
+    前面要有固定字的（`db#12`、`<#頻道>`）、有沒有 # 都比得到的數字都不算。"""
+    if not (("#" in text or "＃" in text or "uff03" in text.lower()) and ("\\d" in text or "0-9" in text)):
+        return False
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            pattern = re.compile(text)
+        except (re.error, OverflowError, RecursionError):
+            return False
+    return (any(_covers_anchor_digits(pattern, probe) for probe in _ANCHOR_PROBES)
+            and not any(_covers_anchor_digits(pattern, probe) for probe in _NO_ANCHOR_PROBES))
+
+
+def _find_hand_rolled_anchor_patterns(path: Path) -> list[int]:
+    return _find_hand_rolled_anchor_patterns_in_tree(_parse(path), path.relative_to(SRC_DIR).as_posix())
+
+
+def _find_hand_rolled_anchor_patterns_in_tree(tree: ast.Module, rel: str) -> list[int]:
+    """自己寫比對「#數字」錨點的正規式（字串常數；f-string 裡的值當成 4 試，尾碼位數常寫成常數；docstring 不算）。
+    放行照 `_ANCHOR_PATTERN_ALLOWED`：字串在放行的函式裡，或是放行的模組層變數的值。"""
+    def text_of(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.JoinedStr):
+            return "".join(v.value if isinstance(v, ast.Constant) else "4" for v in node.values)
+        return None
+
+    docstrings = {id(n.body[0].value) for n in ast.walk(tree)
+                  if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body
+                  and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+    found = [node for node in ast.walk(tree)
+             if id(node) not in docstrings and (text := text_of(node)) is not None and _is_anchor_pattern(text)]
+    if not found:
+        return []  # 大部分的檔停在這裡：放行判斷要走一遍整棵樹
+    names = {name for file, name in _ANCHOR_PATTERN_ALLOWED if file == rel}
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def allowed(node: ast.AST) -> bool:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return node.name in names
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in node.targets):
+                return True
+        return False
+
+    # f-string 的固定部分也是字串常數：整段 f-string 算過了，不重複回同一行
+    return sorted({node.lineno for node in found if not allowed(node)})
 
 
 def _find_syndication_urls(path: Path) -> list[int]:
@@ -2018,6 +2090,15 @@ RULES = [
         name="prompt 裡認人的錨點（名字#尾碼）",
         finder=_find_handwritten_person_anchors,
         canonical="llm.preprocess.person_anchor.label() / suffix()",
+        allowed={"llm/preprocess/person_anchor.py"},
+    ),
+    Rule(
+        name="模型寫的文字送出前拿掉照抄的「名字#尾碼」只有一份：自己比對 #數字 的話，撞號加長的尾碼、名字要對到同一個人、"
+             "網址裡的 # 不動這幾條各寫各的，會把「工單#1234」當成人，或漏掉加長的尾碼",
+        finder=_find_hand_rolled_anchor_patterns,
+        canonical="llm.persona.member_names.strip_reply_anchors(text, guild, mention_ids=)"
+                  "（比對本身是 person_anchor.strip_anchors；有沒有像錨點的地方 person_anchor.has_anchor）",
+        # 叫人的判斷、出網查詢字的檢查、聊天搜尋工具認人在 finder 裡放行（只放行那個變數或函式）
         allowed={"llm/preprocess/person_anchor.py"},
     ),
     Rule(
@@ -3371,6 +3452,49 @@ class TweetGifLinkFinderTests(unittest.TestCase):
                "a = 'https://video.twimg.com/ext_tw_video/1/pu/vid/a.mp4'\n"
                "b = 'video.twimg.com'\n")
         self.assertEqual([], self._scan(src))
+
+
+class AnchorPatternFinderTests(unittest.TestCase):
+    """「送出前拿掉照抄的名字#尾碼只有一份」的偵測器：照正規式比不比得到「#4455」認，寫法不同（全形＃、`[0-9]`、
+    lookbehind、錨在句尾、f-string 的位數）都抓；選行的 `#N`、前面要有固定字的編號、頻道 `<#id>`、說明文字不抓；放行的只放那個
+    變數或函式。"""
+
+    def _scan(self, src, rel="llm/x.py"):
+        return _find_hand_rolled_anchor_patterns_in_tree(ast.parse(src), rel)
+
+    def test_catches_patterns_that_match_an_anchor(self):
+        src = (
+            "a = re.sub(r'[#＃]\\d{4,}', '', text)\n"
+            "B = re.compile(r'\\S+#\\d+')\n"
+            "c = re.compile(r'(?<=#)[0-9]{4}')\n"
+            "D = re.compile(rf'\\uff03[0-9]{{{N},}}')\n"
+            "def f(t):\n"
+            "    return re.search(r'(.*?)\\s*#(\\d{2,})', t)\n"
+            "g = re.sub(r'\\s*[#＃]\\d+$', '', name)\n"
+            "h = re.fullmatch(r'(.+)#(\\d+)$', name)\n"
+        )
+        self.assertEqual([1, 2, 3, 4, 6, 7, 8], self._scan(src))
+
+    def test_other_numbers_docstrings_and_comments_pass(self):
+        src = ('"""[#＃]\\\\d{4,}"""\n'
+               "# re.compile(r'#\\d{4,}')\n"
+               "a = re.compile(r'^(?:#(\\d{1,3})|\\[#(\\d{1,3})\\])')\n"
+               "b = re.compile(r'db#(\\d+)')\n"
+               "c = re.compile(r'<[@#]!?\\d+>')\n"
+               "d = re.compile(r'[#\\s]*(\\d+)')\n"
+               "d2 = re.compile(r'#?(\\d+)$')\n"
+               "e = f'#{n} [12:00]'\n")
+        self.assertEqual([], self._scan(src))
+
+    def test_only_the_allowed_variable_or_function_passes(self):
+        src = ("_ANCHOR_TAIL = re.compile(r'[#＃]\\d+')\n"
+               "OTHER = re.compile(r'[#＃]\\d+')\n"
+               "def _addressed(t):\n"
+               "    return re.sub(r'#\\d+', '', t)\n")
+        self.assertEqual([2, 4], self._scan(src, "llm/ambient/ambient_reply.py"))
+        self.assertEqual([1, 2, 4], self._scan(src, "llm/ambient/ambient_diary.py"))
+        src = "def resolve_author(t):\n    return re.fullmatch(r'(.*?)\\s*#(\\d{2,})', t)\n"
+        self.assertEqual([], self._scan(src, "llm/retrievers/chat_search.py"))
 
 
 class PictureEmbedCheckFinderTests(unittest.TestCase):
