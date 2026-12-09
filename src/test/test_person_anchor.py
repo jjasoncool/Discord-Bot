@@ -3,7 +3,8 @@
 守的底線：
 - 沒撞號的人一律 4 碼；撞號的人自動加長到分得開為止，其他人不受影響
 - 撞號的人有一人離開後，留下的人不縮回 4 碼（離開者的舊訊息還在聊天歷史裡）
-- 聊天行、人物卡、招牌梗用的是同一個錨點——撞號加長時三處一起變，模型才對得上是同一個人
+- 聊天行、人物卡、招牌梗用的是同一個錨點——撞號加長時三處一起變，模型才對得上是同一個人；名字也是同一個
+  （顯示名稱原樣，符號不清掉），模型照抄哪一處的「名字#尾碼」，送出前都拿得掉
 - 送出前拿掉模型照抄的「名字#尾碼」：尾碼（跟組 prompt 同一份算法，撞號加長的照算）與前面緊接的名字都對到
   同一個成員才換；點名的人換成 <@id>，其他人只留名字、前面的 @ 一起拿掉；不是任何人尾碼的編號、尾碼對得到
   但前面不是那個人的名字（記一行截短的 INFO）、尾碼後面還接數字的、同名同尾碼分不開的、網址裡的照原樣留著
@@ -12,10 +13,13 @@
     cd src && python -m unittest test.test_person_anchor -v
 """
 
+import asyncio
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
@@ -64,14 +68,22 @@ class SameAnchorEverywhereTests(AnchorTestBase):
     """撞號加長後，聊天行、人物卡、招牌梗那行都要一起變——只改一處，模型就對不上是同一個人。"""
 
     def test_chat_line_card_and_tag_line_agree(self):
+        from llm.ambient import ambient_memory
         from llm.preprocess.chat_line import name_with_anchor
         from llm.persona.persona_card_builder import persona_card_label
 
         person_anchor.refresh([A, B])
-        author = SimpleNamespace(display_name="糯糯", name="x", id=int(A))
-        self.assertEqual(name_with_anchor(author), "糯糯#10001")
-        self.assertEqual(persona_card_label({"alias": "糯糯", "person_id": A}), "糯糯#10001")
-        self.assertEqual(person_anchor.label("", A), "#10001", "招牌梗那行只掛錨點")
+        name = "糯糯～(小)"      # 暱稱常帶全形符號與括號：三處都照原樣寫
+        author = SimpleNamespace(display_name=name, name="x", id=int(A))
+        self.assertEqual(name_with_anchor(author), f"{name}#10001")
+        self.assertEqual(persona_card_label({"alias": name, "person_id": A}), f"{name}#10001")
+        row = {"author_id": A, "tag": "愛講幹話", "mention_count": "5", "sensitivity": "low",
+               "last_seen": datetime.now(timezone.utc).isoformat()}
+        store = SimpleNamespace(list_signature_tags=lambda **_kw: [row])
+        guild = SimpleNamespace(get_member=lambda uid: author if uid == int(A) else None)
+        with mock.patch.object(ambient_memory, "get_member_profile_store", lambda: store):
+            lines = asyncio.run(ambient_memory.recall_signature_tags(1, [int(A)], guild))
+        self.assertEqual([f"（{name}#10001 的招牌梗）愛講幹話"], lines)
 
 
 JIA = "380711801760901234"       # 甲#1234
