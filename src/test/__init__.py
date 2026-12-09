@@ -100,7 +100,10 @@ if _TEST_RUN:
 #: 這類測試會把幾十毫秒的誤差判成失敗，bot 就多等一輪 gate。能用 `test.fake_clock.FakeClock` 的就不要掛這個。
 import unittest  # noqa: E402
 
-timing_sensitive = unittest.skipIf(os.environ.get("APP_STARTUP_GATE") == "1", "靠真實時間，啟動 gate 不跑；手動與 CI 照跑")
+_IN_STARTUP_GATE = os.environ.get("APP_STARTUP_GATE") == "1"
+timing_sensitive = unittest.skipIf(_IN_STARTUP_GATE, "靠真實時間，啟動 gate 不跑；手動與 CI 照跑")
+#: gate 清單裡的模組夾帶的行為測試（開子行程這類）掛這個：gate 只為了擋「起不來」，這類交給完整測試。
+not_in_gate = unittest.skipIf(_IN_STARTUP_GATE, "行為測試，不是啟動守衛；啟動 gate 不跑，手動與 CI 照跑")
 
 
 def assert_only_in_debug(case, records, words, summary):

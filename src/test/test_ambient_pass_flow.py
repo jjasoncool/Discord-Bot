@@ -5,8 +5,11 @@
 本身是真的。
 被點名時回覆觸發那則送不出去，不論什麼錯都改發頻道；log 分得出是那則已刪還是別的送出錯誤。
 另守：查詢工具有就交給模型（一輪、插話的提醒、不退回不帶工具的呼叫），沒有就跟原本一樣；今天的日期一起送；
-被 @ 才有輸出上限；夾著工具呼叫原文的回答不送；回覆超過 Discord 上限只送第一段、回覆不 @ 任何人；
-用到 Claude 網搜備援的回覆最後附一行來源（太長先截話、留住來源），插話紀錄留原句；SearXNG 查到的不附；
+被 @ 才有輸出上限；夾著工具呼叫原文的回答不送；回覆不 @ 任何人；
+回覆超過 Discord 一則的上限就切成幾則（`_deliver`）：只有第一則掛回覆、其餘直接發在頻道，接話與插話紀錄照第一則、
+講完話的時刻照最後一則（送到一半進來的 @ 下一輪補抓得到她後面幾則），程式碼框與暴雷跨段照樣完整，後面幾則送不出去時
+已貼出的照樣算送出；放得進一則（含來源）就整則送、不切；
+用到 Claude 網搜備援的回覆最後附一行來源（切成幾則時只在最後一則），插話紀錄留原句；SearXNG 查到的不附；
 模型照抄的「名字#尾碼」送出前只留名字（認整個伺服器的成員加 bot 自己，不只這一輪講過話的），插話紀錄記的也是拿掉後的
 （參考句與日記從紀錄裡挑，留著會被學回去）；不是任何人尾碼的編號照留；
 最新這則 @ 的人要傳進人物卡檢索與回憶對象（給模型看的文字已把 @ 換成名字，從那裡抓不到）。
@@ -2173,16 +2176,142 @@ class PassFlowTests(unittest.TestCase):
         msg.channel.send.assert_not_awaited()
         self.assertEqual("pass", self.debug_writes[-1]["outcome"])
 
-    def test_an_overlong_reply_is_cut_to_one_message(self):
-        for label, text in (("純文字", "好長一句。" * 500), ("暴雷跨切點", "字" * 1995 + "||暴雷暴雷暴雷暴雷||" + "字" * 50)):
+    @staticmethod
+    def _number_sends(msg, first_id=9101):
+        """頻道每送一則回一個新的 id，才分得出記帳記的是哪一則。"""
+        ids = iter(range(first_id, first_id + 50))
+        msg.channel.send.side_effect = lambda *_a, **_k: SimpleNamespace(id=next(ids))
+
+    def _sent_calls(self, replied, msg):
+        """送出的幾則（照順序）：掛回覆的那則在前，其餘是直接發在頻道的。"""
+        return [*replied.reply.await_args_list, *msg.channel.send.await_args_list]
+
+    def _assert_parts_fit_and_ping_nobody(self, calls):
+        for call in calls:
+            part = call.args[0]
+            self.assertLessEqual(len(part), 2000, "切段補的暴雷標記、程式碼框也不能超過上限")
+            self.assertEqual(0, part.count("||") % 2, "暴雷標記每則都成對")
+            mentions = call.kwargs["allowed_mentions"]
+            self.assertFalse(mentions.everyone or mentions.users or mentions.roles or mentions.replied_user,
+                             "每一則都不 @ 任何人")
+
+    def test_an_overlong_directed_reply_goes_out_in_several_messages_only_the_first_as_a_reply(self):
+        cases = (("純文字", "好長一句。" * 500), ("暴雷跨切點", "字" * 1980 + "||" + "暴雷" * 10 + "||" + "字" * 50))
+        for label, text in cases:
             with self.subTest(label):
+                ambient_reply._PROC_STATE.clear()
                 self._model_says(text)
                 msg = _message()
+                self._number_sends(msg)
+                self._run(msg, directed=True)
+                msg.reply.assert_awaited_once()
+                self.assertFalse(msg.reply.await_args.kwargs["mention_author"])
+                calls = self._sent_calls(msg, msg)
+                self.assertGreater(len(calls), 1, "超過一則的上限要切成幾則，不是只送第一段")
+                self._assert_parts_fit_and_ping_nobody(calls)
+                self.assertEqual(text.replace("||", ""), "".join(c.args[0] for c in calls).replace("||", ""),
+                                 "內容一個字都不少")
+                self.assertEqual(9002, self.record_interaction.await_args.kwargs["sent_msg"].id, "插話紀錄記第一則")
+                self.assertEqual(text, self.record_interaction.await_args.kwargs["reply"])
+                self.assertEqual("9002", self._state()["last_reply_message_id"], "接話照第一則算")
+
+    def test_an_overlong_spontaneous_reply_hangs_only_the_first_message_on_the_chosen_line(self):
+        self.earlier = _message("前一句", author_id=EARLIER_AUTHOR, mid=6000)
+        text = "我也覺得。" * 500
+        self._model_says("#1\n" + text)
+        msg = _message()
+        self._number_sends(msg)
+        self._run(msg)
+        self.earlier.reply.assert_awaited_once()
+        msg.reply.assert_not_awaited()
+        calls = self._sent_calls(self.earlier, msg)
+        self.assertGreater(len(calls), 1)
+        self._assert_parts_fit_and_ping_nobody(calls)
+        self.assertEqual(text, "".join(c.args[0] for c in calls))
+        self.assertEqual(9002, self.record_interaction.await_args.kwargs["sent_msg"].id)
+        self.assertEqual(("9002", EARLIER_AUTHOR),
+                         (self._state()["last_reply_message_id"], self._state()["last_anchor_author_id"]))
+
+    def test_a_code_block_split_across_messages_stays_a_code_block_in_each(self):
+        text = "照這樣寫：\n```python\n" + "print('哈囉')\n" * 200 + "```\n就這樣"
+        self._model_says(text)
+        msg = _message()
+        self._number_sends(msg)
+        self._run(msg, directed=True)
+        parts = [c.args[0] for c in self._sent_calls(msg, msg)]
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            fences = [line for line in part.splitlines() if line.startswith("```")]
+            self.assertEqual(0, len(fences) % 2, f"每則的程式碼框都有開有關：{part[:30]}…{part[-30:]}")
+            self.assertLessEqual(len(part), 2000)
+        self.assertTrue(parts[1].startswith("```python\n"), "下一則用同一種語言重開")
+        self.assertEqual(200, sum(part.count("print('哈囉')") for part in parts), "程式一行都不少")
+
+    def test_when_the_trigger_is_gone_every_part_goes_to_the_channel_and_the_first_is_recorded(self):
+        self._model_says("好長一句。" * 500)
+        msg = _message()
+        msg.reply.side_effect = _http_error()
+        self._number_sends(msg)
+        self._run(msg, directed=True)
+        msg.reply.assert_awaited_once()   # 後面幾則不再試著回覆
+        self.assertGreater(msg.channel.send.await_count, 1)
+        self.assertEqual(9101, self.record_interaction.await_args.kwargs["sent_msg"].id)
+
+    def test_a_later_part_that_fails_still_counts_what_was_already_posted(self):
+        for label, error in (("Discord 回錯", _http_error("boom")), ("連線逾時", asyncio.TimeoutError())):
+            with self.subTest(label):
+                ambient_reply._PROC_STATE.clear()
+                self.tracker["hour_count"] = 0
+                self._model_says("好長一句。" * 500)
+                msg = _message()
+                msg.channel.send.side_effect = error
                 with self.assertLogs("llm.ambient.ambient_reply", level="WARNING"):
-                    self._run(msg, directed=True)
+                    self._run(msg, directed=True, followup=True)
+                msg.reply.assert_awaited_once()
+                self.assertEqual(9002, self.record_interaction.await_args.kwargs["sent_msg"].id, "第一則已經貼出去了")
+                self.assertEqual(1, self.tracker["hour_count"])
+                self.assertTrue(self._state()["followup_armed"])
+
+    def test_she_finished_speaking_at_the_last_part_so_a_mention_in_between_catches_up_her_later_parts(self):
+        """切成幾則時送到一半有人 @ 她：下一輪拿那則當觸發那則，她後面幾則在它之後，要補抓回來她才知道自己講過什麼。"""
+        now = datetime.now(timezone.utc)
+        self._model_says("好長一句。" * 500)
+        msg = _message()
+        msg.reply.return_value = SimpleNamespace(id=9002, created_at=now - timedelta(seconds=5))
+        ids = iter(range(9101, 9150))
+        msg.channel.send.side_effect = lambda *_a, **_k: SimpleNamespace(id=next(ids), created_at=now - timedelta(seconds=1))
+        self._run(msg, directed=True)
+        msg.channel.send.assert_awaited_once()
+        state = self._state()
+        self.assertEqual("9002", state["last_reply_message_id"], "接話照第一則")
+        self.assertEqual(now - timedelta(seconds=1), state["last_reply_at"], "講完話的時刻照最後一則")
+
+        mention = _message(f"<@{BOT_ID}> 你剛剛說什麼", author_id=BYSTANDER, mid=9050, created_at=now - timedelta(seconds=3))
+        mine = _message("好長一句。", mid=9101, created_at=now - timedelta(seconds=1))
+        mine.author = SimpleNamespace(id=BOT_ID, bot=True, display_name="琇紫", name="琇紫")
+
+        async def history(**_kwargs):
+            yield mine
+        mention.channel = SimpleNamespace(id=CHANNEL_ID, history=history)
+        lines = asyncio.run(ambient_reply._fetch_after(mention, {1: mention}, True))
+        self.assertTrue(lines and "(你自己)" in lines[-1], f"那則才 3 秒前，也要補抓她在那之後送出的：{lines}")
+
+    def test_a_reply_that_fits_in_one_message_goes_out_whole(self):
+        """放得進一則（含來源小字）就整則送：切段的預設上限留了補暴雷標記的餘裕，照它切 1991～2000 字會多出一則碎尾。"""
+        claude = [{"fallback_source": "claude", "fallback_urls": ["https://a.example/1"]}]
+        footer = "\n-# 來源：<https://a.example/1>"
+        for label, text, web_calls in (("剛好 2000 字", "好長一句。" * 400, None),
+                                       ("加上來源剛好 2000 字", "好" * (2000 - len(footer)), claude)):
+            with self.subTest(label):
+                ambient_reply._PROC_STATE.clear()
+                self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=web_calls) if web_calls else None
+                self._model_says(text)
+                msg = _message()
+                self._run(msg, directed=True)
+                msg.channel.send.assert_not_awaited()
                 (sent,), _kwargs = msg.reply.await_args
-                self.assertLessEqual(len(sent), 2000, "切段補的暴雷標記也不能超過上限")
-                self.assertTrue(sent.startswith(text[:5]))
+                self.assertEqual(text + (footer if web_calls else ""), sent)
+                self.assertEqual(2000, len(sent))
 
     def test_a_reply_that_used_the_claude_web_search_carries_its_sources(self):
         claude = {"fallback_source": "claude", "fallback_urls": ["https://a.example/1", "https://b.example/2"]}
@@ -2223,16 +2352,19 @@ class PassFlowTests(unittest.TestCase):
         (sent,), _kwargs = msg.reply.await_args
         self.assertEqual("今天會下雨喔", sent)
 
-    def test_an_overlong_reply_keeps_its_sources(self):
+    def test_an_overlong_reply_puts_its_sources_only_in_the_last_message(self):
         self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=[
             {"fallback_source": "claude", "fallback_urls": ["https://a.example/1"]}])
         self._model_says("好長一句。" * 500)
         msg = _message()
-        with self.assertLogs("llm.ambient.ambient_reply", level="WARNING"):
-            self._run(msg, directed=True)
-        (sent,), _kwargs = msg.reply.await_args
-        self.assertLessEqual(len(sent), 2000)
-        self.assertTrue(sent.endswith("\n-# 來源：<https://a.example/1>"), "先截話、留住來源")
+        self._number_sends(msg)
+        self._run(msg, directed=True)
+        parts = [c.args[0] for c in self._sent_calls(msg, msg)]
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(parts[-1].endswith("\n-# 來源：<https://a.example/1>"), parts[-1][-40:])
+        self.assertEqual("好長一句。" * 500 + "\n-# 來源：<https://a.example/1>", "".join(parts))
+        self.assertTrue(all("來源" not in part for part in parts[:-1]), "前面幾則不帶來源")
+        self.assertEqual("好長一句。" * 500, self.record_interaction.await_args.kwargs["reply"], "插話紀錄留原句")
 
     def test_a_reply_cut_by_the_length_cap_is_not_sent(self):
         self._model_says("半句話\n" + ambient_reply.TRUNCATED_NOTE)

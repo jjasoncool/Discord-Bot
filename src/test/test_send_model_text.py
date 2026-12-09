@@ -3,7 +3,7 @@
 守的底線：
   1. 模型寫的文字送出時不會通知任何人：@everyone、身分組、<@某人> 都擋掉；呼叫端指定的人（/askai 的發問者）
      只在第一段被 @，後面的段落一樣不 @。
-  2. 長文照 split_message 切段，每段都經同一份提及設定送出，回傳各段的訊息。
+  2. 長文照 split_message 切段，每段都經同一份提及設定送出，回傳各段的訊息；放得進一則的不切。
   3. /askai、插話、日記三條送出模型文字的路都走 send_model_text，不自己組 AllowedMentions；這三條加上乾爹串送出前
      都拿掉模型照抄的「名字#尾碼」（strip_reply_anchors）。
   4. Bot 的全域預設擋 @everyone 與身分組：沒指定提及設定的送出（轉貼外站內容）也通知不到全伺服器。
@@ -66,6 +66,16 @@ class SendModelTextTests(unittest.TestCase):
         self.assertFalse(self._mentions(first).everyone)
         self.assertIs(False, self._mentions(second).users)
         self.assertTrue(second.args[0].endswith("第二段"))
+
+    def test_text_that_fits_one_message_is_sent_whole(self):
+        # 切段留了補 || 的餘裕，但放得進一則的不該為了那個餘裕切出一則只剩幾個字的
+        for size in (DISCORD_MESSAGE_LIMIT - 5, DISCORD_MESSAGE_LIMIT):
+            with self.subTest(size=size):
+                self.send.reset_mock()
+                text = ("好長一句。" * DISCORD_MESSAGE_LIMIT)[:size]
+                sent = asyncio.run(send_model_text(self.send, text))
+                self.assertEqual(1, len(sent))
+                self.assertEqual(text, self.send.await_args.args[0])
 
     def test_parts_are_split_to_fit_discord(self):
         text = "\n".join("一行" * 100 for _ in range(30))

@@ -7,7 +7,8 @@
 
 介面：
 - `LLMService.generate_reply(...)`：組 prompt bundle、呼叫模型（可帶工具輪）、錯誤轉成 ⚠️ 字串與 `error_kind`。
-- `LLMService.chat_raw(...)`／`chat_with_tools(...)`：自組 messages 的一問一答／工具呼叫版，錯誤往外丟。
+- `LLMService.chat_raw(...)`／`chat_with_tools(...)`：自組 messages 的一問一答／工具呼叫版，錯誤往外丟；撞到長度上限時
+  那次的思考寫進 `cut_thought=`（`CutThought`）。
 - `LLMService.probe(...)`／`probe_backend(model)`：拿閘門真的算一次，看後端活不活。`probe_as_is(model, messages=)`：
   對不走一般確認載入的模型（讀字模型）送一次請求，不推載入選項、不自癒。`probe_reply(model, messages=, max_tokens=,
   reasoning_effort=)`：照一般請求的思考設定送一題，看這顆收不收這組設定、寫不寫得出字（插話的重測）。
@@ -492,11 +493,44 @@ TRUNCATED_NOTE = "（回答到長度上限被截斷）"
 THOUGHT_TOO_LONG_REPLY = "⚠️ 這題想太久，沒整理出答案。換個問法再問一次看看。"
 #: 回答裡只有工具呼叫漏成的文字（`has_tool_call_text`）時回給使用者的話：查到一半、沒寫出答案
 TOOL_TEXT_REPLY = "⚠️ 這題查到一半沒整理出答案，換個問法再問一次看看。"
-#: 撞到長度上限時記進 anomaly log 的思考結尾長度：看得出卡在哪就夠，整段會撐爆 log
+#: 撞到長度上限時思考留最後幾個字：記進 anomaly log（看得出卡在哪就夠，整段會撐爆 log）、關掉思考重答時帶進去
+#: （結論常落在尾段偏前，留太短會漏掉）
 REASONING_TAIL_CHARS = 1500
+#: 思考尾段從第一個換行之後起，往後最多找這麼遠；找不到就照字數切（整段沒換行的思考不能整段丟掉）
+_TAIL_ALIGN_CHARS = 300
 #: 查滿輪數還想查時提醒模型的話（/askai 的語氣：要它回答）。插話另給自己那句（`generate_reply` 的 `tool_nudge`）：
 #: 這句會把本該閉嘴的插話推向開口
 TOOL_ROUNDS_NUDGE = "（不能再查了。請就上面已經查到的資料，直接回答原本的問題。）"
+
+
+@dataclass
+class CutThought:
+    """撞到長度上限的那次回應裡的思考（`chat_raw`／`chat_with_tools` 的 `cut_thought=` 收）。`generate_reply` 關掉思考重答時
+    帶它的最後一段。每次撞到上限都蓋掉前一次，那次沒有思考就清成空字串：重答只該帶觸發它的那一次。"""
+
+    text: str = ""
+
+
+def _thought_tail(thought: str) -> str:
+    """思考的最後 `REASONING_TAIL_CHARS` 字；切在一行中間時從下一個換行之後起。"""
+    if len(thought) <= REASONING_TAIL_CHARS:
+        return thought.strip()
+    tail = thought[-REASONING_TAIL_CHARS:]
+    if thought[-REASONING_TAIL_CHARS - 1] != "\n":
+        cut = tail.find("\n")
+        if 0 <= cut < _TAIL_ALIGN_CHARS:
+            tail = tail[cut + 1:]
+    return tail.strip()
+
+
+def _cut_thought_note(tail: str, *, answer_started: bool) -> str:
+    """關掉思考重答時接在最後的 user 訊息：第一次的思考最後一段。不帶的話重答常推翻已經想好的結論（該回的改成不回、
+    認錯的改成嘴硬）。當成 assistant 的前文預填結果較差，而且有的後端不收、或把預填的字一起傳回來。
+    `answer_started`：思考寫完、回答寫到一半才被切（不是想到一半）。"""
+    opening = ("你剛才想完、回答寫到一半就被長度上限切斷了，下面是你想的最後一段" if answer_started
+               else "你剛才想到一半就被長度上限切斷了，下面是你想的最後一段，沒想完")
+    return (f"（系統：{opening}：\n<thinking>\n{tail}\n</thinking>\n"
+            "照這段已經想到的方向，直接寫出要送出的那則回答，格式照原本的規定；不要再分析，也不要提到你想過什麼。）")
 
 
 @dataclass(frozen=True)
@@ -1447,6 +1481,7 @@ class LLMService:
         reasoning_effort: Optional[str] = None,
         allow_empty: bool = False,
         self_heal: bool = True,
+        cut_thought: Optional[CutThought] = None,
     ) -> str:
         """底層 /v1/chat/completions：caller 自組 messages，回傳 assistant content。
 
@@ -1454,6 +1489,7 @@ class LLMService:
         一題寫不停時不會拿著顯示卡寫到逾時。
         `allow_empty`：什麼都沒寫算正常結果，回空字串、不記異常（讀圖時一塊圖上沒有字就是這樣）。
         `self_heal=False`：後端壞了也不重開這顆模型（由模型常駐載的讀字模型：重開＝卸載再載入，載入失敗會清空全部；重試照舊）。
+        `cut_thought`：撞到長度上限時，那次回應的思考寫進這裡（`generate_reply` 關掉思考重答時帶）。
 
         與 `generate_reply` 的分工：
         - `chat_raw` 只負責 HTTP、payload 組裝與錯誤分類（raise 例外）
@@ -1502,6 +1538,7 @@ class LLMService:
             extra_body_for=extra_body_for,
             trace_label=trace_label,
             self_heal=self_heal,
+            cut_thought=cut_thought,
         )
 
         message = choice.get("message") or {}
@@ -1550,6 +1587,7 @@ class LLMService:
         extra_body_for: Callable[[str], dict[str, Any]],
         trace_label: str,
         self_heal: bool = True,
+        cut_thought: Optional[CutThought] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """送出 chat completion 並做共用的失敗判讀，回傳 `(choice, completion)`。
 
@@ -1637,19 +1675,19 @@ class LLMService:
             )
 
         log_llm_usage(trace_label, live, completion)
+        thought = (choices[0].get("message") or {}).get("reasoning_content") or ""
         sink = _REASONING_SINK.get()
-        if sink is not None:
-            thought = (choices[0].get("message") or {}).get("reasoning_content") or ""
-            if thought:
-                sink.append(thought)
+        if sink is not None and thought:
+            sink.append(thought)
         if choices[0].get("finish_reason") == "length":
             logger.warning("LLM 回答撞到長度上限被截斷 trace=%s model=%s max_tokens=%s usage=%s",
                            trace_label, model, extra_body.get("max_tokens"), completion.get("usage"))
-            reasoning = (choices[0].get("message") or {}).get("reasoning_content") or ""
-            if reasoning:
+            if cut_thought is not None:
+                cut_thought.text = thought
+            if thought:
                 # 撞到上限多半是思考停不下來；思考內容其他地方都不記，留最後一段才看得出卡在哪
                 anomaly_logger.warning("length trace=%s model=%s reasoning_chars=%d reasoning_tail=%s",
-                                       trace_label, model, len(reasoning), reasoning[-REASONING_TAIL_CHARS:])
+                                       trace_label, model, len(thought), thought[-REASONING_TAIL_CHARS:])
         return choices[0], completion
 
     async def chat_with_tools(
@@ -1668,6 +1706,7 @@ class LLMService:
         trace_id: Optional[str] = None,
         max_tokens: Optional[int] = None,
         reasoning_effort: Optional[str] = None,
+        cut_thought: Optional[CutThought] = None,
     ) -> ChatMessageResult:
         """tool-calling 版的底層呼叫：回傳完整 assistant message 而非 content 字串。
 
@@ -1681,7 +1720,7 @@ class LLMService:
         `response_format.json_schema` strict 模式。
 
         `think` 走與 `chat_raw` 相同的轉接（`_build_chat_extra_body`），讓 agent 能在收集步驟關閉思考、
-        產出最終結果時再打開。
+        產出最終結果時再打開。`cut_thought` 同 `chat_raw`。
 
         兩者共用模型載入、串流互斥閘與重試——**agent 因此自動遵守「一次只做一件事」**，
         不會與 /askai、插話 搶 GPU。
@@ -1717,6 +1756,7 @@ class LLMService:
             timeout=effective_timeout,
             extra_body_for=extra_body_for,
             trace_label=trace_label,
+            cut_thought=cut_thought,
         )
 
         message = choice.get("message") or {}
@@ -1815,6 +1855,7 @@ class LLMService:
         separate_rounds: int = 0,
         after_limit_tools: frozenset[str] = frozenset(),
         after_limit_rounds: int = 0,
+        cut_thought: Optional[CutThought] = None,
     ) -> str:
         """讓模型自己決定要不要先用工具查，再回答。回傳回答；送出的 messages 與工具呼叫紀錄**邊做邊寫進**
         `progress`／`transcript`（呼叫端給的空 list）——中途失敗時，錯誤紀錄才看得到已經查了什麼。
@@ -1853,7 +1894,7 @@ class LLMService:
         nudged = False
         common = dict(model=model, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
                       keep_alive=keep_alive, trace_id=trace_id, max_tokens=max_tokens,
-                      reasoning_effort=reasoning_effort)
+                      reasoning_effort=reasoning_effort, cut_thought=cut_thought)
         while True:
             try:
                 result = await self.chat_with_tools(messages=messages, tools=runner.tools, think=think, **common)
@@ -1989,7 +2030,8 @@ class LLMService:
 
         呼叫端給了 `max_tokens`、而模型開著思考卻想到上限還沒寫出答案（或答案才開了頭就被切，結尾有
         `TRUNCATED_NOTE`）：關掉思考、不帶工具，用已經查到的資料（工具輪的 messages）再答一次——同樣的設定
-        重跑只會再想完一次。仍沒有答案才回「想太久」；重答仍被切就照截斷的回答。沒給上限的呼叫端不會走到這裡。
+        重跑只會再想完一次。那次的思考有寫東西，就把最後一段當成最後一則 user 訊息帶進去（`_cut_thought_note`）。
+        仍沒有答案才回「想太久」；重答仍被切就照截斷的回答。沒給上限的呼叫端不會走到這裡。
         """
         use_tools = tool_runner is not None and bool(tool_runner.tools)
         bundle = self.prompt_bundle(
@@ -2026,6 +2068,7 @@ class LLMService:
         # 工具輪邊做邊寫進來：失敗時錯誤紀錄也看得到已經查了什麼、模型實際收到哪些
         progress: list[dict[str, object]] = []
         transcript_so_far: list[str] = []
+        cut = CutThought()
 
         async def answer(messages: list[dict[str, object]]) -> tuple[str, list[dict[str, object]], list[str]]:
             if use_tools:
@@ -2036,7 +2079,7 @@ class LLMService:
                     keep_alive=keep_alive, trace_id=trace_id, max_tool_rounds=max_tool_rounds,
                     max_tokens=max_tokens, nudge=tool_nudge, plain_fallback=tools_plain_fallback,
                     reasoning_effort=reasoning_effort, separate_tools=separate_tools, separate_rounds=separate_rounds,
-                    after_limit_tools=after_limit_tools, after_limit_rounds=after_limit_rounds,
+                    after_limit_tools=after_limit_tools, after_limit_rounds=after_limit_rounds, cut_thought=cut,
                 )
                 return text, list(progress), list(transcript_so_far)
             text = await self.chat_raw(
@@ -2052,6 +2095,7 @@ class LLMService:
                 max_tokens=max_tokens,
                 trace_id=trace_id,
                 reasoning_effort=reasoning_effort,
+                cut_thought=cut,
             )
             return text, list(messages), []
 
@@ -2061,11 +2105,16 @@ class LLMService:
                 return bundle.prompt_record_log
             return bundle.prompt_record_log + "\n<tool_rounds>\n" + "\n".join(transcript) + "\n</tool_rounds>"
 
-        async def without_thinking(retry_messages: list[dict[str, object]]) -> str:
+        async def without_thinking(retry_messages: list[dict[str, object]], *, answer_started: bool) -> str:
             # 想太久的補救：關掉思考、不帶工具，用已經查到的資料再答一次（同樣的設定重跑只會再想完一次）。
             # 前面有工具輪時先講明不能再查：不講的話模型照著前面的工具輪接著寫「再讀一篇」，呼叫就漏成文字
             if any(message.get("role") == "tool" for message in retry_messages):
                 retry_messages = [*retry_messages, {"role": "user", "content": tool_nudge or TOOL_ROUNDS_NUDGE}]
+            tail = _thought_tail(cut.text)
+            if tail:
+                retry_messages = [*retry_messages,
+                                  {"role": "user", "content": _cut_thought_note(tail, answer_started=answer_started)}]
+                logger.info("LLM 關掉思考重答 trace=%s：帶上撞到上限那次思考的最後 %d 字", trace_label, len(tail))
             return await self.chat_raw(
                 model=target_model, messages=retry_messages, think=False, temperature=temperature,
                 top_p=top_p, repeat_penalty=repeat_penalty, num_ctx=num_ctx, timeout=timeout,
@@ -2088,7 +2137,7 @@ class LLMService:
                 logger.warning("LLM 回答被長度上限切斷 trace=%s：關掉思考再答一次", trace_label)
                 retry_messages = list(progress) or list(sent_messages)
                 try:
-                    reply = await without_thinking(retry_messages)
+                    reply = await without_thinking(retry_messages, answer_started=True)
                     final_messages = retry_messages
                 except (LLMAPIError, LlmTimeoutError, LlmConnectionError) as retry_exc:
                     logger.warning("LLM 關掉思考重答仍失敗 trace=%s：%s，照截斷的回答", trace_label, retry_exc)
@@ -2136,7 +2185,7 @@ class LLMService:
                 retry_messages = list(progress) or list(sent_messages)
                 if target_think and max_tokens is not None:
                     try:
-                        reply = await without_thinking(retry_messages)
+                        reply = await without_thinking(retry_messages, answer_started=False)
                         logger.info("LLM 關掉思考重答 trace=%s：有回答", trace_label)
                         return finished(reply, retry_messages, transcript_so_far)
                     except (LLMAPIError, LlmTimeoutError, LlmConnectionError) as retry_exc:

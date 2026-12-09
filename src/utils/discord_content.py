@@ -344,7 +344,7 @@ def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
 
     暴雷標記安全：切點不會落在一對 `||` 中間；切完再平衡每段的 `||`，
     若暴雷段跨越切點，前段補 `||` 收尾、下段補 `||` 開頭，避免標記破掉、暴雷外洩——這時一段最多會比
-    limit 多 4 個字（前後各補一組），呼叫端要留餘裕。
+    limit 多 4 個字（前後各補一組），呼叫端要留餘裕。程式碼裡的 `||`（`a || b`）不算、也不在程式碼裡補。
 
     程式碼區塊安全：區塊跨過切點時，前段補 ``` 收尾、下段用同一行開頭（含語言）重開，兩段都照程式碼顯示。
     有區塊時先少切一些（`_FENCE_ROOM`），補上的字才放得下。
@@ -370,20 +370,26 @@ def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
         remaining = remaining[cut:].lstrip()
     if remaining:
         chunks.append(remaining)
+    # 先補程式碼區塊：每段的區塊都收好了，暴雷標記才補得在區塊外面
+    return _balance_spoilers(_balance_code_fences(chunks) if fenced else chunks)
 
-    # 平衡暴雷標記：每段 || 數須成對；落單代表暴雷段跨越切點，補成對並接到下一段
+
+#: 程式碼（區塊與行內）：裡面的 || 是程式的「或」，Discord 也不照暴雷顯示
+_CODE_SPAN = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.DOTALL)
+
+
+def _balance_spoilers(chunks: list[str]) -> list[str]:
+    """每段程式碼以外的 || 要成對；落單代表暴雷段跨過切點，前段尾巴補收尾、下段開頭補開頭。"""
     balanced: list[str] = []
     carry_open = False
     for chunk in chunks:
         if carry_open:
             chunk = "||" + chunk
-        if chunk.count("||") % 2 == 1:
-            chunk = chunk + "||"
-            carry_open = True
-        else:
-            carry_open = False
+        carry_open = _CODE_SPAN.sub("", chunk).count("||") % 2 == 1
+        if carry_open:
+            chunk += "||"
         balanced.append(chunk)
-    return _balance_code_fences(balanced) if fenced else balanced
+    return balanced
 
 
 #: 有程式碼區塊時切段先少切幾個字：收尾的 ``` 與下段重開的那一行（含語言）
@@ -420,11 +426,12 @@ async def send_model_text(
     模型的輸出不可信：被聊天內容誘導寫出 @everyone、身分組或 <@某人> 時，送出去也不能真的通知到；
     要 @ 的人（例：/askai 的發問者）由呼叫端用 mention_users 指定，只放在第一段。reply 也不 @ 被回的人。
     send 是呼叫端的送出函式（channel.send、message.reply、interaction.followup.send），回到哪裡由它決定；
-    切段預設留 10 字餘裕，給暴雷標記跨切點時補 ||。回傳各段送出的訊息（照 send 的回傳值）。
+    整段放得進一則就不切；要切時才照 limit（預設留 10 字餘裕，給暴雷標記跨切點時補 ||）。回傳各段送出的訊息（照 send 的回傳值）。
     /askai、插話、日記都走這裡，新的送出路徑也一樣，擋提及的規則只有這一份。
     """
+    parts = [text] if len(text) <= DISCORD_MESSAGE_LIMIT else split_message(text, limit)
     sent: list[Any] = []
-    for index, part in enumerate(split_message(text, limit)):
+    for index, part in enumerate(parts):
         users: Any = list(mention_users) if index == 0 and mention_users else False
         mentions = discord.AllowedMentions(everyone=False, roles=False, users=users, replied_user=False)
         sent.append(await send(part, allowed_mentions=mentions))
