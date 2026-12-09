@@ -117,6 +117,7 @@ from llm.preprocess.chat_line import (
     unseen_line,
     unseen_note,
 )
+from llm.persona.member_names import strip_reply_anchors
 from llm.preprocess import person_anchor
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
@@ -1744,8 +1745,9 @@ async def _run_one_ambient_pass(
         return
     if outcome != "reply":
         return
-    # 送出與記進插話紀錄的都是換過字形的：參考句從紀錄裡挑，留簡體會被學回去
-    reply = model_text(reply, feature="ambient")
+    # 送出與記進插話紀錄的都是換過字形、拿掉照抄的「名字#尾碼」（只留名字）的：參考句與日記從紀錄裡挑，
+    # 留簡體、留錨點都會被學回去；錨點是給她認人的，貼出去群友看不懂
+    reply = strip_reply_anchors(model_text(reply, feature="ambient"), message.guild)
     # 用到 Claude 網搜的回答要附來源：只加在送出的那則，插話紀錄留原句（參考句從紀錄裡挑）
     sources = fallback_sources(getattr(inputs.search_tools, "web_calls", None))
     sent = await _deliver(message, directed, inputs, gate, line_choice, reply,

@@ -4,7 +4,8 @@
   1. 模型寫的文字送出時不會通知任何人：@everyone、身分組、<@某人> 都擋掉；呼叫端指定的人（/askai 的發問者）
      只在第一段被 @，後面的段落一樣不 @。
   2. 長文照 split_message 切段，每段都經同一份提及設定送出，回傳各段的訊息。
-  3. /askai、插話、日記三條送出模型文字的路都走 send_model_text，不自己組 AllowedMentions。
+  3. /askai、插話、日記三條送出模型文字的路都走 send_model_text，不自己組 AllowedMentions；這三條加上乾爹串送出前
+     都拿掉模型照抄的「名字#尾碼」（strip_reply_anchors）。
   4. Bot 的全域預設擋 @everyone 與身分組：沒指定提及設定的送出（轉貼外站內容）也通知不到全伺服器。
   5. 回覆一串回覆對象（ReplySender）：照順序回第一則還在的；Discord 說那則不在（兩種講法）就換下一則，之後的送出從
      上一次指到的那則接著找；都不在才不帶回覆。別的送出錯誤照樣往外丟、不換下一則；附件每試一次重做一份；
@@ -226,6 +227,12 @@ class ModelTextCallersTests(unittest.TestCase):
                              ("llm/ambient/ambient_diary.py", "diary")):
             self.assertIn(f'model_text(', _read(rel), rel)
             self.assertIn(f'feature="{feature}"', _read(rel), rel)
+
+    def test_every_model_text_path_strips_anchors_before_sending(self):
+        # 模型照抄 prompt 裡的「名字#尾碼」：四條送出模型文字的路都要在送出前拿掉，漏一條群友就看到尾碼
+        for rel in ("commands/llm_commands.py", "llm/ambient/ambient_reply.py", "llm/ambient/ambient_diary.py",
+                    "llm/sponsor/thread_chat.py"):
+            self.assertIn("strip_reply_anchors(", _read(rel), rel)
 
     def test_bot_default_blocks_everyone_and_roles(self):
         src = _read("discord_bot.py")

@@ -15,7 +15,7 @@
   - 一則訊息：bot 與別人的不理；開關關著貼一行小字暫停中（開了之後他再講一句就一起回）；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
     叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；人物卡跟 /askai 一樣分：
     本人的進發問者資料（不放會變的時間，隔幾分鐘再問也一字不差；日期與時間在 user 段），他 @ 的人進 target_profile
-    （沒卡的給提示、@ 琇紫不算），其他人的卡加名字對照；送出換字形、附小字
+    （沒卡的給提示、@ 琇紫不算），其他人的卡加名字對照；送出換字形、換完再把模型照抄的「名字#尾碼」只留名字（小字、錯誤與拒絕的那句不動）、附小字
     （本人的額度門檻、網搜來源），每段都回覆這一輪的最後一則、不 @ 被回的人；回完更新最後活動、封存多開的串；
     每段都要求被回的那則還在：回答途中被刪了改回覆這一輪還在的最新一則，都不在回覆讀到的最後一則回答，再退回這一輪讀到的
     bot 講過的那則（責任聲明；系統訊息不選），再不行才不帶回覆，後面幾段從前一段指的那則接著找；新串第一句回答途中被刪掉
@@ -129,7 +129,7 @@ from services.llm_service import GenerateReplyResult  # noqa: E402
 from sys_settings.llm_settings import is_claude_model  # noqa: E402
 from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
-from llm.preprocess import chat_line, vision_image  # noqa: E402
+from llm.preprocess import chat_line, person_anchor, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 16, 0, tzinfo=APP_TZ)
@@ -1254,6 +1254,25 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(self.engine.calls))
         self.assertEqual(["⚠️ 這題被擋下了"], self.sent_text)
         self.assertEqual([], tc.split_history(channel.history_msgs, owner_id=OWNER, bot_id=BOT)[1], "擋下照舊算回過")
+
+    async def test_copied_anchors_in_the_answer_keep_only_the_name(self):
+        """模型照抄的「名字#尾碼」（含 bot 自己的）只留名字；後面接的小字、錯誤與拒絕的那句不是她寫的回答，不動。"""
+        self.enterContext(mock.patch.object(person_anchor, "_extended", {}))   # 別的測試的撞號名單不帶進來
+        channel = self.channel(_msg(OWNER_M, "今天抽哪個池好", 5))
+        channel.guild.members = [OWNER_M, OTHER_M, _person(3333, "這位")]
+        # 這裡的換字形只換「这」：模型把繁體名字寫成簡體再照抄尾碼，先換字形才對得上名單裡的原名
+        self.engine.results = [GenerateReplyResult(reply="@乙#2222 跟琇紫#5555、这位#3333 都說抽限定", prompt_record_log="",
+                                                   messages_sent=[])]
+        self.engine.web_calls = [{"fallback_source": "claude", "fallback_urls": ["https://a.example/乙#2222"]}]
+        await self.say(channel=channel)
+        self.assertEqual(["乙 跟琇紫、這位 都說抽限定\n-# 來源：<https://a.example/乙#2222>"], self.sent_text)
+
+        self.engine.web_calls = []
+        self.engine.results = [GenerateReplyResult(reply="⚠️ 乙#2222 這題被擋下了", prompt_record_log="", messages_sent=[],
+                                                   error_kind="claude_refusal")]
+        channel.add(OWNER_M, "再問一次")
+        await self.say("再問一次", channel=channel)
+        self.assertEqual("⚠️ 乙#2222 這題被擋下了", self.sent_text[-1])
 
     async def test_the_owners_own_notices_and_the_sources_are_added(self):
         self.during_call = lambda kwargs: kwargs["claude"] and kwargs["claude"].notices.extend(

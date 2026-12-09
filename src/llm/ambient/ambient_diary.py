@@ -33,6 +33,7 @@ from llm.storage.ai_interactions_store import fetch_recent
 from llm.ambient.ambient_reply import _get_llm
 from llm.preprocess.chat_line import fetch_recent_lines
 from llm.logger_factory import get_or_create_file_logger
+from llm.persona.member_names import strip_reply_anchors
 from llm.prompt.prompt_builder import persona_system
 from sys_settings.llm_settings import DiaryReflectionSettings
 from sys_settings.time_settings import APP_TZ
@@ -220,7 +221,8 @@ async def run_daily_reflection(bot) -> Optional[str]:
         logger.info("日記生成為空 trace=%s，不發布", trace_id)
         return None
 
-    diary = model_text(diary[: _SETTINGS.max_diary_chars], feature="diary")
+    # 聊天逐字稿裡的人都掛著「名字#尾碼」，模型照抄的只留名字
+    diary = strip_reply_anchors(model_text(diary[: _SETTINGS.max_diary_chars], feature="diary"), guild)
     try:
         await send_model_text(diary_channel.send, diary)
     except discord.HTTPException as exc:

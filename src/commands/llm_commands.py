@@ -38,7 +38,8 @@ from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
 from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
-from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, query_names_member
+from llm.persona.member_names import (member_names_from_guild, name_map_lines, name_parts, query_names_member,
+                                      strip_reply_anchors)
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
 from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_description
@@ -648,16 +649,6 @@ def _resolve_mentions(question: str, guild) -> tuple[str, list[str], dict[str, s
     return mentions_to_names(question, guild), mentioned_user_ids, anchors
 
 
-def _anchors_to_mentions(reply: str, anchors: dict[str, str]) -> str:
-    """回答裡提到發問者點名的人（模型寫的是「名字#尾碼」，可能照問題的寫法帶 @；交給 Hermes 的題目在 @ 後面隔了一個
-    空白，照抄時也帶著）換回 <@id>，送出時真的 @ 到他；只認帶尾碼的錨點，光是名字不換。"""
-    for uid, label in sorted(anchors.items(), key=lambda item: -len(item[1])):
-        if "#" in label:
-            mention = f"<@{uid}>"
-            reply = reply.replace("@" + label, mention).replace("@ " + label, mention).replace(label, mention)
-    return reply
-
-
 def _channel_names(guild) -> dict[str, str]:
     """頻道與 thread 的 id → 名稱，給聊天搜尋工具標出處、解析模型給的頻道名。thread 只有快取裡的（封存的標成未知頻道）。"""
     channels = [*(getattr(guild, "channels", None) or []), *(getattr(guild, "threads", None) or [])]
@@ -1032,11 +1023,14 @@ async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", 
     准 @ 的人只有發問者和他在問題裡點名的人（原樣貼出的問題、回答裡換回的 <@id> 都會真的通知到）；
     這些人發問者本來就能自己 @，沒有新的被濫用面。模型寫的其他 @ 一律不通知。"""
     anchors = getattr(inputs, "mention_anchors", None) or {}
+    # 模型照抄的「名字#尾碼」：發問者點名的人換成真的 @（送出時通知到他），其他人只留名字。錯誤訊息也經過這裡：
+    # 只有名字與尾碼對到同一個成員才換，bot 自己寫的那句沒有這種字，原樣送出
+    public = strip_reply_anchors(reply, getattr(interaction, "guild", None), mention_ids=anchors.keys())
     premium = PREMIUM_MODELS.get(inputs.model or "")
     response_lines = [
         f"{interaction.user.mention}",
         f"❓ **問題：** {inputs.question}",
-        f"💬 **回答{f'（高階 {premium[0]}）' if premium else ''}：** {_anchors_to_mentions(reply, anchors)}",
+        f"💬 **回答{f'（高階 {premium[0]}）' if premium else ''}：** {public}",
     ]
     if image and image.url:
         response_lines.append(f"🖼️ **圖片：** {image.url}")

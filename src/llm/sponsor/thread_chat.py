@@ -100,7 +100,7 @@ from typing import Any, Callable, Optional, Protocol
 import discord
 
 from llm.ambient.ambient_knowledge import knowledge_lines
-from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts
+from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, strip_reply_anchors
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import (await_link_previews, bot_anchor, image_marker, mentions_to_names, name_with_anchor,
                                      picture_log, posted_by, said_clue, unseen_line, unseen_note)
@@ -774,7 +774,9 @@ class ThreadChat:
             tools.web.calls if tools.web is not None else [], also=claude.sources if claude is not None else ())
         if sources:
             notes.append(source_note(sources))
-        reply = result.reply if result.error_kind else model_text(result.reply, feature="sponsor_chat")
+        # 模型照抄的「名字#尾碼」只留名字（錨點是給它認人的）；跟換字形一樣只處理回答，錯誤、拒絕的那句與後面的小字不動
+        reply = result.reply if result.error_kind else strip_reply_anchors(
+            model_text(result.reply, feature="sponsor_chat"), channel.guild)
         # 回覆指向這一輪回的最後一則：回答途中他又講的，讀串時才分得出還沒回
         sent = await send_model_text(ReplySender(channel, targets, log=logger),
                                      reply + "".join(f"\n-# {note}" for note in notes))
