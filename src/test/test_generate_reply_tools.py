@@ -13,6 +13,8 @@
   - 給了長度上限、思考卻把上限用完還沒寫出答案：不用同樣的思考設定重跑（只會再想完一次），改成關掉思考、
     不帶工具、用已經查到的資料再答一次；仍沒答案才回「想太久」，不叫人把問題拆小。沒給上限的呼叫端不重答
   - 答案才開了頭就被上限切（結尾帶截斷註記，帶工具的路徑也會加）：一樣關掉思考再答一次；重答仍被切就照截斷的回答
+  - 這兩種重答都帶上撞到上限那次回應自己的思考最後一段（`_thought_tail`），當成最後一則 user 訊息、在不能再查的提醒之後；
+    別輪的思考不帶，那次沒有思考就不加
   - 查滿輪數的提醒文字由呼叫端給（沒給就用 /askai 那句）；呼叫端可以不要「改用不帶工具的呼叫」這條退路：
     第一次呼叫失敗照實回報、提醒後還要工具就回空字串（插話把空字串當沒話講）
   - 工具的使用規則只在有工具時接在系統提示詞後面；網路搜尋的指示知道這次有工具
@@ -39,7 +41,8 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm.client.http_client import LlmTimeoutError  # noqa: E402
-from services.llm_service import LLMAPIError, TOOL_ROUNDS_NUDGE, TRUNCATED_NOTE  # noqa: E402
+from services.llm_service import LLMAPIError, REASONING_TAIL_CHARS, TOOL_ROUNDS_NUDGE, TRUNCATED_NOTE  # noqa: E402
+from services.llm_service import CutThought, _thought_tail  # noqa: E402
 from llm.prompt.prompt_builder import PromptBundle  # noqa: E402
 from services.llm_service import CLAUDE_REPLIES, ChatMessageResult, ClaudeUnavailable, LLMService  # noqa: E402
 
@@ -560,6 +563,233 @@ class ThoughtTooLongTests(GenerateReplyToolTests):
 
         self.assertEqual("length", result.error_kind)
         self.svc.chat_raw.assert_awaited_once()
+
+
+#: 撞到上限的思考：一行一百字，開頭的分析不該帶、最後一段（含結論）要帶
+LONG_THOUGHT = ("開頭的分析不用帶\n" + "".join(f"第{n:02d}行" + "想" * 95 + "\n" for n in range(40))
+                + "要回，不 PASS\n結論：認錯，兩萬八是逐月的")
+
+
+def tail_in(note: str) -> str:
+    """重答那則裡 <thinking> 包著的字。"""
+    return note.split("<thinking>\n", 1)[1].split("\n</thinking>", 1)[0]
+
+
+class CutThoughtRetryTests(unittest.IsolatedAsyncioTestCase):
+    """關掉思考重答時帶上撞到上限那次思考的最後一段，重答才照著已經想到的結論寫。"""
+
+    def setUp(self):
+        GenerateReplyToolTests.setUp(self)
+
+    ask = GenerateReplyToolTests.ask
+
+    def hits_the_cap(self, outcome, thought=LONG_THOUGHT):
+        """模型呼叫的替身：照真的那樣把這次的思考寫進 `cut_thought`，再回 `outcome`（例外就丟）。"""
+        async def fake(**kwargs):
+            kwargs["cut_thought"].text = thought
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        return fake
+
+    def raw_then(self, first, then):
+        """`chat_raw` 的替身：第一次交給 `first`、之後回 `then`；送出的參數依序收進回傳的 list。"""
+        calls = []
+
+        async def chat_raw(**kwargs):
+            calls.append(kwargs)
+            return await first(**kwargs) if len(calls) == 1 else then
+
+        self.svc.chat_raw = chat_raw
+        return calls
+
+    async def test_a_plain_answer_that_ran_out_carries_the_end_of_the_thought(self):
+        raw_calls = self.raw_then(self.hits_the_cap(thought_too_long()), "照結論的回答")
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.svc.generate_reply(prompt="深塔多久重置？", system="你是 bot", max_tokens=3000)
+
+        self.assertEqual("照結論的回答", result.reply)
+        self.assertIsNone(result.error_kind)
+        retry = raw_calls[1]
+        self.assertTrue(raw_calls[0]["think"])
+        self.assertIs(retry["think"], False)
+        self.assertNotIn("tools", retry)
+        self.assertEqual(3000, retry["max_tokens"])
+        self.assertEqual(BUNDLE.messages, retry["messages"][:2], "原本的兩段不動")
+        note = retry["messages"][-1]
+        self.assertEqual("user", note["role"])
+        self.assertTrue(tail_in(note["content"]).endswith("結論：認錯，兩萬八是逐月的"))
+        self.assertNotIn("開頭的分析不用帶", note["content"])
+        self.assertIn("沒想完", note["content"])
+
+    async def test_only_the_last_stretch_is_carried_starting_at_a_line(self):
+        thought = LONG_THOUGHT
+        tail = _thought_tail(thought)
+
+        self.assertLessEqual(len(tail), REASONING_TAIL_CHARS)
+        self.assertGreater(len(tail), REASONING_TAIL_CHARS - 100)
+        self.assertTrue(thought.endswith(tail))
+        self.assertTrue(tail.startswith("第") and thought[-len(tail) - 1] == "\n", "從一行的開頭起，不從半行起")
+        short = "想得不長\n結論：回"
+        self.assertEqual(short, _thought_tail(short), "沒超過上限就整段帶")
+        no_breaks = "想" * 3000
+        self.assertEqual(REASONING_TAIL_CHARS, len(_thought_tail(no_breaks)), "沒有換行就照字數切")
+        far_break = "想" * 1200 + "\n" + "想" * 1099
+        self.assertEqual(REASONING_TAIL_CHARS, len(_thought_tail(far_break)), "換行離得遠就不為了切齊丟掉一大段")
+        at_a_line = "前面\n" + "想" * 100 + "\n" + "想" * (REASONING_TAIL_CHARS - 104) + "\n結論"
+        self.assertEqual(at_a_line[-REASONING_TAIL_CHARS:], _thought_tail(at_a_line), "剛好切在行首就不丟第一行")
+
+    async def test_after_searching_the_thought_follows_the_reminder(self):
+        calls = {"n": 0}
+        cap = self.hits_the_cap(thought_too_long())
+
+        async def chat_with_tools(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return wants(call("c1"))
+            return await cap(**kwargs)
+
+        self.svc.chat_with_tools = chat_with_tools
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.ask(FakeRunner(), max_tokens=4096)
+
+        self.assertEqual("一般回答", result.reply)
+        retry = self.svc.chat_raw.await_args.kwargs
+        self.assertIs(retry["think"], False)
+        self.assertNotIn("tools", retry)
+        roles = [message["role"] for message in retry["messages"][-3:]]
+        self.assertEqual(["tool", "user", "user"], roles)
+        self.assertIn("不能再查了", retry["messages"][-2]["content"], "先講不能再查")
+        self.assertIn("<thinking>", retry["messages"][-1]["content"], "思考接在提醒之後")
+
+    async def test_a_cut_off_answer_carries_the_finished_thought(self):
+        raw_calls = self.raw_then(self.hits_the_cap("半句\n" + TRUNCATED_NOTE), "完整的回答")
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.svc.generate_reply(prompt="深塔多久重置？", system="你是 bot", max_tokens=3000)
+
+        self.assertEqual("完整的回答", result.reply)
+        note = raw_calls[1]["messages"][-1]["content"]
+        self.assertTrue(tail_in(note).endswith("結論：認錯，兩萬八是逐月的"))
+        self.assertIn("回答寫到一半", note)
+        self.assertNotIn("沒想完", note, "思考已經寫完，不能說它沒想完")
+
+    async def test_a_cut_off_answer_after_searching_carries_the_thought_too(self):
+        self.replies = [wants(call("c1"))]
+        cap = self.hits_the_cap(says("半句", finish="length"))
+
+        async def chat_with_tools(**kwargs):
+            if self.replies:
+                return self.replies.pop(0)
+            return await cap(**kwargs)
+
+        self.svc.chat_with_tools = chat_with_tools
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            await self.ask(FakeRunner(), max_tokens=3000)
+
+        messages = self.svc.chat_raw.await_args.kwargs["messages"]
+        self.assertIn("不能再查了", messages[-2]["content"])
+        self.assertIn("回答寫到一半", messages[-1]["content"])
+
+    async def test_without_a_thought_nothing_is_added(self):
+        raw_calls = self.raw_then(self.hits_the_cap(thought_too_long(), thought=""), "回答")
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.svc.generate_reply(prompt="翻譯一下", max_tokens=4096)
+
+        self.assertEqual("回答", result.reply)
+        self.assertEqual(BUNDLE.messages, raw_calls[1]["messages"], "沒有思考就照原本的兩段重答")
+
+
+def make_service():
+    """真的 `chat_raw`／`chat_with_tools`／`generate_reply`，只換掉送出的那一層與設定。"""
+    from unittest.mock import AsyncMock, MagicMock
+
+    svc = LLMService.__new__(LLMService)
+    svc.settings = MagicMock(default_temperature=0.7, default_top_p=0.95, llm_timeout=300)
+    svc.timeout = 300
+    svc.model_default = "main-model"
+    svc.context_safety_rules = None
+    svc._client = MagicMock()
+    svc._client.chat_completion = AsyncMock()
+    svc._client.admin_get = AsyncMock(return_value={"status": 200, "body": {}})
+    svc._ensure_model_loaded = AsyncMock()
+    svc._build_chat_extra_body = MagicMock(return_value={})
+    svc._resolve_runtime_model = lambda model: "main-model"
+    svc.resolve_request_think = lambda think=None: True
+    runtime = MagicMock()
+    runtime.backend = "lemonade"
+    svc._load_runtime_config_cached = MagicMock(return_value=runtime)
+    return svc
+
+
+def completion(content="", *, thought="", finish="stop", tool_calls=None):
+    message = {"role": "assistant", "content": content}
+    if thought:
+        message["reasoning_content"] = thought
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return {"choices": [{"message": message, "finish_reason": finish}], "usage": {"completion_tokens": 10}}
+
+
+class CutThoughtFromTheResponseTests(unittest.IsolatedAsyncioTestCase):
+    """重答帶的思考是撞到上限那次回應自己的 `reasoning_content`，不是別輪的、也不是插話紀錄檔收的那份。"""
+
+    def setUp(self):
+        self.svc = make_service()
+        patcher = mock.patch("services.llm_service.build_prompt_bundle", return_value=BUNDLE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sent(self, index):
+        return self.svc._client.chat_completion.await_args_list[index].kwargs["messages"]
+
+    async def test_the_thought_comes_from_the_response_that_hit_the_cap(self):
+        self.svc._client.chat_completion.side_effect = [completion(thought=LONG_THOUGHT, finish="length"),
+                                                        completion("照結論的回答")]
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.svc.generate_reply(prompt="深塔多久重置？", max_tokens=3000)
+
+        self.assertEqual("照結論的回答", result.reply)
+        self.assertIs(False, self.svc._build_chat_extra_body.call_args_list[1].kwargs["think"])
+        self.assertTrue(tail_in(self.sent(1)[-1]["content"]).endswith("結論：認錯，兩萬八是逐月的"))
+
+    async def test_an_earlier_round_s_thought_is_not_carried(self):
+        self.svc._client.chat_completion.side_effect = [
+            completion(thought="第一輪想先查", finish="tool_calls", tool_calls=[call("c1")]),
+            completion(finish="length"),
+            completion("回答"),
+        ]
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.ask_with_tools()
+
+        self.assertEqual("回答", result.reply)
+        self.assertNotIn("第一輪想先查", str(self.sent(2)))
+        self.assertNotIn("<thinking>", str(self.sent(2)))
+
+    async def test_the_tool_round_that_hit_the_cap_hands_its_own_thought(self):
+        self.svc._client.chat_completion.side_effect = [
+            completion(thought="第一輪想先查", finish="tool_calls", tool_calls=[call("c1")]),
+            completion(thought=LONG_THOUGHT, finish="length"),
+            completion("回答"),
+        ]
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            await self.ask_with_tools()
+
+        note = self.sent(2)[-1]["content"]
+        self.assertTrue(tail_in(note).endswith("結論：認錯，兩萬八是逐月的"))
+        self.assertNotIn("第一輪想先查", note)
+
+    async def test_a_later_cap_without_a_thought_clears_the_earlier_one(self):
+        cut = CutThought("上一次的思考")
+        self.svc._client.chat_completion.return_value = completion("半句", finish="length")
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            await self.svc.chat_raw(model="main-model", messages=[], max_tokens=10, cut_thought=cut)
+        self.assertEqual("", cut.text)
+        self.svc._client.chat_completion.return_value = completion("寫完了", thought="沒撞到上限的思考")
+        await self.svc.chat_raw(model="main-model", messages=[], max_tokens=10, cut_thought=cut)
+        self.assertEqual("", cut.text, "沒撞到上限的那次不記")
+
+    async def ask_with_tools(self):
+        return await self.svc.generate_reply(prompt="深塔多久重置？", tool_runner=FakeRunner(), max_tokens=3000)
 
 
 class SharedPiecesTests(unittest.TestCase):
