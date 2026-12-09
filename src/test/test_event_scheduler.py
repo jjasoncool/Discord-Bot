@@ -18,6 +18,7 @@ if SRC_DIR not in sys.path:
 
 from datetime import datetime, timezone
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services.events.event_time_parser import parse_events, SERVER_TZ
 from services.events.event_scheduler import plan_events, is_umbrella_title
 

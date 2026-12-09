@@ -13,11 +13,12 @@ os.environ.setdefault("APP_TEST_LOG_FILE", "test_run.log")
 
 def _is_test_run(modules, argv) -> bool:
     """這次是不是在跑單元測試。手動與 discover 會先 import unittest 才 import 這個套件；啟動 gate
-    （`python -m test.gate`）與直接跑一個測試模組（`python -m test.test_xxx`）是先 import 這個套件、
-    模組本體才 import unittest，只能從命令列認出來。手動抽查腳本（`python -m test.integration.it_*`）不算。"""
+    （`python -m test.gate`）與直接跑一個測試模組（`python -m test.test_xxx`、`python test/test_xxx.py`）可能先
+    import 這個套件、模組本體才 import unittest，只能從命令列認出來。手動抽查腳本（`test.integration.it_*`）不算。"""
     if "unittest" in modules:
         return True
-    return any(arg.startswith("test.") and not arg.startswith("test.integration") for arg in argv)
+    return any((arg.startswith("test.") and not arg.startswith("test.integration"))
+               or (os.path.basename(arg).startswith("test_") and arg.endswith(".py")) for arg in argv)
 
 
 _TEST_RUN = _is_test_run(sys.modules, getattr(sys, "orig_argv", ()))

@@ -7,6 +7,7 @@
   有人改回看程式檔位置、或把檔搬到別的子目錄，啟動 gate 就擋下來，而不是上線後才發現。
 
 只比對位置、不要求檔案存在：這些多半是不進版控的執行期資料，乾淨的副本裡本來就沒有。
+另守：每個測試檔先 import test 套件再碰專案模組（`_test_package_first`），用什麼指令跑都套得上測試隔離。
 """
 
 import sys
@@ -17,6 +18,30 @@ HERE = Path(__file__).resolve().parent
 SRC_DIR = HERE.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
+
+import ast  # noqa: E402
+
+
+def _imported_roots(node):
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Import):
+            yield from (alias.name.split(".")[0] for alias in sub.names)
+        elif isinstance(sub, ast.ImportFrom) and sub.level == 0 and sub.module:
+            yield sub.module.split(".")[0]
+
+
+def _test_package_first(path, project_roots):
+    """這個測試檔在任何專案模組之前就 import 了 test 套件（只看模組層級，函式裡的 import 是跑到才載入）。"""
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        roots = set(_imported_roots(node))
+        if "test" in roots:
+            return True
+        if roots & project_roots:
+            return False
+    return False
 
 
 class DataFileLocationTests(unittest.TestCase):
@@ -36,6 +61,9 @@ class DataFileLocationTests(unittest.TestCase):
         self.assertTrue(test._is_test_run({}, ["python", "-m", "test.test_data_file_paths"]))
         self.assertTrue(test._is_test_run({"unittest": object()}, ["python", "-m", "unittest", "discover"]))
         self.assertFalse(test._is_test_run({}, ["python", "-m", "test.integration.it_ai_insults_sql"]))
+        # 直接跑測試檔：檔案可能先 import 這個套件、才 import unittest
+        self.assertTrue(test._is_test_run({}, ["python", "test/test_data_file_paths.py"]))
+        self.assertFalse(test._is_test_run({}, ["python", "test/integration/it_ai_insults_sql.py"]))
 
     def test_market_db(self):
         """商品市集的正本：搬到別處的話會默默開一個空的新檔，商品與交易全部「不見」。"""
@@ -115,6 +143,18 @@ class DataFileLocationTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertLocation(actual, "settings", "runtime", name)
+
+
+@test.not_in_gate
+class TestPackageFirstTests(unittest.TestCase):
+    """不經過 test 套件跑（直接跑檔、discover 少了 `-t .`）時，假資料庫、暫存檔、GPU 鎖都不會套上，測試會碰到正式資料。
+    啟動 gate 不跑：測試檔漏了這行不該擋 bot 起來，交給完整測試。"""
+
+    def test_every_test_module_imports_the_test_package_before_the_project(self):
+        project_roots = {p.stem if p.suffix == ".py" else p.name for p in SRC_DIR.iterdir()
+                         if (p.is_dir() and not p.name.startswith(("_", "."))) or p.suffix == ".py"} - {"test"}
+        missing = [path.name for path in sorted(HERE.glob("test_*.py")) if not _test_package_first(path, project_roots)]
+        self.assertEqual([], missing, "在專案模組的 import 之前加一行 `import test  # noqa: E402,F401`")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ if SRC_DIR not in sys.path:
 
 import discord
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services.relay.telegram_filter import Verdict
 from services.relay.telegram_relay_service import relay_post_pks
 from test.telegram_relay_fakes import CHANNEL, FakeBot, FakeFilter, FakeMessage, make_worker, media_of, run_queued

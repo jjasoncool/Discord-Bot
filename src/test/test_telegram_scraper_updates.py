@@ -33,6 +33,7 @@ from telegram_scraper_fakes import (  # noqa: E402
     CHANNEL, CHAT, REAL_TELETHON, FakeClient, FakeDB, FakeTelegramDatabase, FakeWatcher, fake_config, load_scraper, msg,
     photo_media,
 )
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 
 S = load_scraper()
 runner = S.runner

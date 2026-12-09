@@ -29,6 +29,7 @@ if SRC_DIR not in sys.path:
 
 from dataclasses import replace  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services.community import market_import  # noqa: E402
 from services.community.shop_listing import (  # noqa: E402
     Draft,

@@ -39,6 +39,7 @@ if SRC_DIR not in sys.path:
 
 import discord  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.ambient import ambient_insult, ambient_reply  # noqa: E402
 from llm.ambient.ambient_hooks import HookDecision  # noqa: E402
 from llm.storage import ai_interactions_store  # noqa: E402

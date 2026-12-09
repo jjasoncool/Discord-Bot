@@ -15,6 +15,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import community_lookup_commands as lookup  # noqa: E402
 
 TODAY = datetime(2026, 10, 4, 12, 0, tzinfo=timezone(timedelta(hours=8)))

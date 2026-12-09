@@ -25,6 +25,7 @@ SRC_DIR = HERE.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services import market_db  # noqa: E402
 from services.market_db import MarketDB  # noqa: E402
 

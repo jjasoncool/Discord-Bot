@@ -36,6 +36,7 @@ import httpx2  # noqa: E402
 from mcp.client.client import Client  # noqa: E402
 from mcp.client.streamable_http import streamable_http_client  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
 from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
 from services import hermes_tools as ht  # noqa: E402

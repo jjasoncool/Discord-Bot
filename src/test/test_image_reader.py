@@ -53,6 +53,7 @@ if SRC_DIR not in sys.path:
 
 from PIL import Image, ImageDraw  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 import llm.retrievers.images.reader as reader_module  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError  # noqa: E402
 from llm.preprocess.image_slices import SliceRules, decode, plan_slices  # noqa: E402

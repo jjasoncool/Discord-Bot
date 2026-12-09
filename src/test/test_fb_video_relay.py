@@ -22,6 +22,7 @@ from unittest import mock
 import aiohttp
 import discord
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands.article_commands import ArticleCommands
 from services.relay import fb_monitor as module
 from services.relay.fb_monitor import FBMonitor

@@ -27,6 +27,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from utils import chinese_text  # noqa: E402
 from utils.chinese_text import model_glyphs, model_text, model_text_stats, opencc_converter, traditional_glyphs  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402

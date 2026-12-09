@@ -22,6 +22,7 @@ import httpx
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.client.backend_admin import TemplateStyle, admin_for, chat_style_for, snapshot_probes  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmConnectionError  # noqa: E402
 from llm.client.lemonade_admin import LemonadeAdmin  # noqa: E402

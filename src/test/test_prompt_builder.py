@@ -47,6 +47,7 @@ import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.prompt import prompt_builder  # noqa: E402
 from llm.prompt.prompt_builder import (  # noqa: E402
     asker_profile_block, build_prompt_bundle, model_note_files, model_notes, persona_system, shared_model_notes,

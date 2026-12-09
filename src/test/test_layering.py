@@ -27,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 
 BASE, TECH, SERVICE, FEATURE, INTERFACE = 0, 1, 2, 3, 4
 NAMES = {BASE: "基礎", TECH: "技術", SERVICE: "服務", FEATURE: "功能", INTERFACE: "介面"}

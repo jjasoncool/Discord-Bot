@@ -57,6 +57,7 @@ if SRC_DIR not in sys.path:
 
 import discord  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import shop_commands  # noqa: E402
 from commands.shop_commands import DiscordShopViews  # noqa: E402
 from services.community import market_import, market_report, shop_service, shop_trade, trade_service  # noqa: E402

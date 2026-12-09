@@ -30,6 +30,7 @@ import discord
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import askai_documents as ad  # noqa: E402
 from services.claude_documents import DOCUMENT_FEATURE, REASONS, Delivery, DocFile, DocOrder  # noqa: E402
 from services.claude_usage import SPONSOR, Charge, Notice, notice_line  # noqa: E402

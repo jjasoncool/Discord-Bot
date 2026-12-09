@@ -82,6 +82,7 @@ from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services import claude_documents as cd  # noqa: E402
 from services import claude_usage as cu  # noqa: E402
 from services import llm_proxy  # noqa: E402
