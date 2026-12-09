@@ -33,7 +33,8 @@
   （system 段一變整份快取都可能重讀）。輸出夾著工具呼叫的原文一律當 [PASS]，不會貼進群裡。
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
 - 生成失敗那一輪就略過、不重試；連續失敗到 `failure_alert_after` 輪通知群主一次，成功一次就解除（逾時與撞長度上限不算）。
-- 回覆超過 Discord 上限只送第一段；用回覆送出時也不 @ 任何人。
+- 回覆超過 Discord 一則的上限就切成幾則接著發：只有第一則掛回覆，來源小字在最後一則；插話紀錄（按讚、接話）照第一則，
+  她講完話的時刻照最後一則（`_fetch_after` 才補抓得到送到一半進來的 @ 之後她講的）。用回覆送出時也不 @ 任何人。
 - 回 bot 的自動轉貼不算在叫它（那是群友對影片、對原貼者的反應）；內文真的打了 @ 它才算。
 - 這一輪的觸發那則可能是一陣子以前的（排隊等著回的 @、上一輪生成時進來的那則）：那則之後她又講過話、或那則已經
   過了一段時間，就再抓它之後的訊息接在聊天紀錄後面（`_fetch_after`），她才看得到自己剛說的話。
@@ -166,8 +167,8 @@ from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettin
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
 from utils.chinese_text import model_text
-from utils.discord_content import (DISCORD_IO_ERRORS, DISCORD_MESSAGE_LIMIT, message_by_id, referenced_message,
-                                   reply_target_gone, send_model_text, split_message)
+from utils.discord_content import (DISCORD_IO_ERRORS, message_by_id, referenced_message,
+                                   reply_target_gone, send_model_text)
 
 logger = logging.getLogger(__name__)
 
@@ -1794,11 +1795,11 @@ async def _run_one_ambient_pass(
                           footer=f"-# {source_note(sources)}" if sources else None)
     if sent is None:
         return
-    sent_msg, anchor = sent
-    _bookkeep(message, directed, followup, gate.tracker, inputs, line_choice, anchor, sent_msg)
+    parts, anchor = sent
+    _bookkeep(message, directed, followup, gate.tracker, inputs, line_choice, anchor, parts)
     await _record_ambient_interaction(
         message=message, directed=directed, stripped=stripped, has_image=has_image,
-        chat_context=inputs.chat_context, reply=reply, sent_msg=sent_msg, trace_id=inputs.trace_id,
+        chat_context=inputs.chat_context, reply=reply, sent_msg=parts[0], trace_id=inputs.trace_id,
         explore_sample=bool(inputs.hook is not None and inputs.hook.explore),
         followup=followup,
     )
@@ -2430,14 +2431,15 @@ async def _check_target(guild_id: Optional[int], anchor, line_choice: int, reply
 async def _deliver(
     message, directed: bool, inputs: _Inputs, gate: _Gate, line_choice: Optional[int], reply: str,
     footer: Optional[str] = None,
-) -> Optional[tuple[discord.Message, Optional[discord.Message]]]:
-    """把話送進頻道。回 (送出的訊息, 錨定的那則或 None)；沒送出回 None。`footer` 接在最後一行（來源），
-    太長要截時先截話、留住它。
+) -> Optional[tuple[list[discord.Message], Optional[discord.Message]]]:
+    """把話送進頻道。回 (送出的幾則，照順序, 錨定的那則或 None)；一則都沒送出回 None。`footer`（來源）接在最後一行。
 
     被點名：reply 回觸發訊息；原訊息已刪就直接發頻道。
     自發：錨定到模型宣告要接的那一則（`#N`）。生成要 ~120 秒，活躍頻道早已翻頁，
     裸送必然像亂入；用 reply 指出「我在回這句」，遲到兩分鐘也讀得懂——這正是真人在忙碌群裡的做法。
-    錨點失效（訊息被刪／沒給編號）就退回裸送；錨點是最近罵過它的人的話就整則不送。"""
+    錨點失效（訊息被刪／沒給編號）就退回裸送；錨點是最近罵過它的人的話就整則不送。
+    超過 Discord 一則的上限就切成幾則（`send_model_text`）：只有第一則掛回覆，其餘接著發在頻道；
+    後面幾則送不出去時，前面已經貼出去的照樣算送出。"""
     trace_id = inputs.trace_id
     anchor = None   # 自發時模型選的那則（reply 錨點）；directed 時維持 None
     if not directed and line_choice is not None:
@@ -2446,50 +2448,46 @@ async def _deliver(
         if anchor is not None and anchor.author.id in gate.cold_ids:
             _log_skip(message.channel.id, f"模型選了 #{line_choice}，是最近罵過它的人的話 → 不送")
             return None
-    limit = DISCORD_MESSAGE_LIMIT - (len(footer) + 1 if footer else 0)
-    if len(reply) > limit:
-        # 超過上限整則會被 Discord 拒絕，等於沒回；插話本來就該一兩句，只送第一段、記下來
-        logger.warning("ambient 回覆 %d 字超過 %d 字上限，只送第一段 trace=%s", len(reply), limit, trace_id)
-        reply = split_message(reply, limit - 10)[0]   # 留餘裕：暴雷標記跨切點時切段會補 ||
-    if footer:
-        reply = f"{reply}\n{footer}"
-    # 送出走 send_model_text（不 @ 任何人）；上面已截成一段，所以整則放得下、只會送一則
-    async def _send(send) -> discord.Message:
-        return (await send_model_text(send, reply, limit=DISCORD_MESSAGE_LIMIT))[0]
+    target = message if directed else anchor
+    sent: list = []
 
-    sent_msg = None
-    try:
-        if directed:
+    async def _send(content, **kwargs) -> discord.Message:
+        # 只有第一則試著回覆；回覆不了就改發頻道，後面幾則已經接在第一則之後，不再掛回覆
+        msg = None
+        if not sent and target is not None:
             try:
-                sent_msg = await _send(functools.partial(message.reply, mention_author=False))
+                msg = await target.reply(content, mention_author=False, **kwargs)
             except discord.HTTPException as reply_exc:
-                # 原訊息被刪（Discord 說回覆對象不在了）就直接發到頻道，照樣回得到、只是沒有 reply 串接；
-                # 其他原因一樣退回頻道，但分開記，才看得出不是訊息被刪
-                why = "原訊息已刪" if reply_target_gone(reply_exc) else f"送出失敗 {reply_exc}"
-                logger.info("ambient reply 失敗（%s）trace=%s → 改直接發頻道", why, trace_id)
-                sent_msg = await _send(message.channel.send)
-        else:
-            if anchor is not None:
-                try:
-                    sent_msg = await _send(functools.partial(anchor.reply, mention_author=False))
-                except discord.HTTPException as anchor_exc:
-                    logger.info(
-                        "ambient 錨定 #%s 失敗（原訊息可能已刪？）trace=%s：%s → 改直接發頻道",
-                        line_choice, trace_id, anchor_exc,
-                    )
-            if sent_msg is None:
-                sent_msg = await _send(message.channel.send)
-    except discord.HTTPException as exc:
-        logger.warning("ambient 送出回覆失敗 trace=%s：%s", trace_id, exc)
-        return None
-    return sent_msg, anchor
+                if directed:
+                    # 原訊息被刪（Discord 說回覆對象不在了）就直接發到頻道，照樣回得到、只是沒有 reply 串接；
+                    # 其他原因一樣退回頻道，但分開記，才看得出不是訊息被刪
+                    why = "原訊息已刪" if reply_target_gone(reply_exc) else f"送出失敗 {reply_exc}"
+                    logger.info("ambient reply 失敗（%s）trace=%s → 改直接發頻道", why, trace_id)
+                else:
+                    logger.info("ambient 錨定 #%s 失敗（原訊息可能已刪？）trace=%s：%s → 改直接發頻道",
+                                line_choice, trace_id, reply_exc)
+        if msg is None:
+            msg = await message.channel.send(content, **kwargs)
+        sent.append(msg)
+        return msg
+
+    text = f"{reply}\n{footer}" if footer else reply
+    try:
+        await send_model_text(_send, text)
+    except DISCORD_IO_ERRORS as exc:   # 連線斷、逾時也算：前面幾則已經貼出去了，照樣要記帳
+        logger.warning("ambient 送出回覆失敗（已送出 %d 則）trace=%s：%s", len(sent), trace_id, str(exc) or type(exc).__name__)
+        if not sent:
+            return None
+    if len(sent) > 1:
+        logger.info("ambient 回覆 %d 字，切成 %d 則送出 trace=%s", len(reply), len(sent), trace_id)
+    return sent, anchor
 
 
 def _bookkeep(
     message, directed: bool, followup: bool, tracker: dict, inputs: _Inputs,
-    line_choice: Optional[int], anchor, sent_msg,
+    line_choice: Optional[int], anchor, parts: list,
 ) -> None:
-    """送出後的記帳：冷卻與每小時額度、武裝「接續」、記一行 log。"""
+    """送出後的記帳：冷卻與每小時額度、武裝「接續」、記一行 log。`parts` 是送出的幾則，照順序。"""
     # 只有「自發插話」才計入冷卻/每小時額度；被 @ 是 user 主動要的，不該吃掉自發的額度（否則
     # 一直 @ 它測試就會把自發插話餓死、整個小時靜默）。
     if not directed:
@@ -2502,8 +2500,10 @@ def _bookkeep(
     state = _get_proc_state(message.channel.id)
     state["followup_armed"] = True
     state["last_reply_mono"] = time.monotonic()
-    state["last_reply_at"] = getattr(sent_msg, "created_at", None) or datetime.now(timezone.utc)
-    state["last_reply_message_id"] = str(sent_msg.id) if sent_msg is not None else None
+    # 講完話的時刻照最後一則：切成幾則時，送到一半進來的 @ 在第一則之後、最後一則之前，下一輪拿它當觸發那則時
+    # `_fetch_after` 要認得她在那之後還講過話，才補抓後面幾則給她看；接話與按讚照第一則（插話紀錄記的那則）
+    state["last_reply_at"] = getattr(parts[-1], "created_at", None) or datetime.now(timezone.utc)
+    state["last_reply_message_id"] = str(parts[0].id)
     state["last_anchor_author_id"] = (
         anchor.author.id if (not directed and anchor is not None) else message.author.id
     )
