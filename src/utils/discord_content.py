@@ -344,7 +344,7 @@ def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
 
     暴雷標記安全：切點不會落在一對 `||` 中間；切完再平衡每段的 `||`，
     若暴雷段跨越切點，前段補 `||` 收尾、下段補 `||` 開頭，避免標記破掉、暴雷外洩——這時一段最多會比
-    limit 多 4 個字（前後各補一組），呼叫端要留餘裕。
+    limit 多 4 個字（前後各補一組），呼叫端要留餘裕。程式碼裡的 `||`（`a || b`）不算、也不在程式碼裡補。
 
     程式碼區塊安全：區塊跨過切點時，前段補 ``` 收尾、下段用同一行開頭（含語言）重開，兩段都照程式碼顯示。
     有區塊時先少切一些（`_FENCE_ROOM`），補上的字才放得下。
@@ -370,20 +370,26 @@ def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
         remaining = remaining[cut:].lstrip()
     if remaining:
         chunks.append(remaining)
+    # 先補程式碼區塊：每段的區塊都收好了，暴雷標記才補得在區塊外面
+    return _balance_spoilers(_balance_code_fences(chunks) if fenced else chunks)
 
-    # 平衡暴雷標記：每段 || 數須成對；落單代表暴雷段跨越切點，補成對並接到下一段
+
+#: 程式碼（區塊與行內）：裡面的 || 是程式的「或」，Discord 也不照暴雷顯示
+_CODE_SPAN = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.DOTALL)
+
+
+def _balance_spoilers(chunks: list[str]) -> list[str]:
+    """每段程式碼以外的 || 要成對；落單代表暴雷段跨過切點，前段尾巴補收尾、下段開頭補開頭。"""
     balanced: list[str] = []
     carry_open = False
     for chunk in chunks:
         if carry_open:
             chunk = "||" + chunk
-        if chunk.count("||") % 2 == 1:
-            chunk = chunk + "||"
-            carry_open = True
-        else:
-            carry_open = False
+        carry_open = _CODE_SPAN.sub("", chunk).count("||") % 2 == 1
+        if carry_open:
+            chunk += "||"
         balanced.append(chunk)
-    return _balance_code_fences(balanced) if fenced else balanced
+    return balanced
 
 
 #: 有程式碼區塊時切段先少切幾個字：收尾的 ``` 與下段重開的那一行（含語言）

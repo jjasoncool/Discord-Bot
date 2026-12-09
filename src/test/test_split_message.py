@@ -3,7 +3,8 @@
 守的底線：
   - 放得下就不切；切了每段不超過上限，內容一個字都不丟（只去掉切點兩側的空白）
   - 優先在換行切，其次空白，都太靠前才硬切（不切出過短的碎段）
-  - 暴雷標記 `||` 不會被切壞：跨切點的暴雷段，前段補收尾、下段補開頭
+  - 暴雷標記 `||` 不會被切壞：跨切點的暴雷段，前段補收尾、下段補開頭；程式碼裡的 `||`（「或」）不算暴雷標記，
+    不會被補成對把程式改壞，補的標記也不會落在程式碼區塊裡
   - 程式碼區塊不會被切壞：跨切點的區塊，前段補 ``` 收尾、下段用原本那一行（含語言）重開；補上的字也放得下
   - 守衛：別處自己寫切段函式會被擋
 
@@ -12,6 +13,7 @@
 """
 
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -58,6 +60,34 @@ class SplitMessageTests(unittest.TestCase):
         for chunk in chunks:
             self.assertEqual(chunk.count("||") % 2, 0, chunk)
         self.assertTrue(chunks[1].startswith("||"))
+
+    def test_or_operators_in_a_code_block_are_not_spoiler_marks(self):
+        code = "if (a || b) { go(); }\n" * 3 + "x = 1;\n" * 60 + "if (c || d) { stop(); }\n" + "y = 2;\n" * 20
+        text = "照這樣：\n```js\n" + code + "```\n好了"
+        chunks = split_message(text, 400)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(text.count("||"), sum(chunk.count("||") for chunk in chunks), "程式碼裡沒有多補 ||")
+        restored = "\n".join(chunks).replace("\n```\n```js\n", "\n")
+        self.assertEqual(joined([text]), joined([restored]), "去掉補上的框就是原文")
+
+    def test_or_operators_in_inline_code_are_not_spoiler_marks(self):
+        text = "判斷寫成 `a || b` 就好\n" + "說明" * 150 + "\n" + "後面" * 150
+        chunks = split_message(text, 400)
+        self.assertEqual(2, len(chunks))
+        self.assertEqual(text.count("||"), sum(chunk.count("||") for chunk in chunks))
+        self.assertFalse(chunks[1].startswith("||"), "下一段不會整段被藏成暴雷")
+
+    def test_a_spoiler_around_a_code_block_is_closed_and_reopened_outside_the_block(self):
+        code = "\n".join(f"print({i})" for i in range(80))
+        chunks = split_message("||答案：\n```python\n" + code + "\n```||", 400)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(chunks[0].endswith("\n```||"), chunks[0][-20:])
+        for chunk in chunks[1:]:
+            self.assertTrue(chunk.startswith("||```python\n"), chunk[:20])
+            self.assertTrue(chunk.endswith("\n```||"), chunk[-20:])
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 400 + 4)
+            self.assertNotIn("||", "".join(re.findall(r"```.*?```", chunk, re.DOTALL)), "補的標記不在程式碼裡")
 
 
 class GuardTests(unittest.TestCase):
