@@ -17,6 +17,7 @@ if SCRAPER_DIR not in sys.path:
     sys.path.insert(0, SCRAPER_DIR)
 
 from message_lock import KeyedLock, message_lock_key
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 
 
 class KeyedLockTests(unittest.IsolatedAsyncioTestCase):

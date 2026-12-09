@@ -18,6 +18,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from utils.rank_fusion import fuse_rankings, fused_scores, rrf_score  # noqa: E402
 
 

@@ -16,6 +16,7 @@ from datetime import date, datetime, time, timedelta
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from utils.user_dates import parse_user_date, parse_user_datetime, time_words, word_range  # noqa: E402
 
 DAY = date(2026, 10, 20)

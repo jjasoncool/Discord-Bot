@@ -44,6 +44,7 @@ if SRC_DIR not in sys.path:
 
 from PIL import Image, ImageDraw
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services.relay import telegram_filter as tf
 from sys_settings.telegram_relay_settings import TelegramFilterSettings
 from utils import hot_files

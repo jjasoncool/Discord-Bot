@@ -117,6 +117,7 @@ from types import SimpleNamespace  # noqa: E402
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import sponsor_commands as sc  # noqa: E402
 from llm.sponsor import research as rs  # noqa: E402
 from services.hermes_jobs import HermesJob, JobResult  # noqa: E402

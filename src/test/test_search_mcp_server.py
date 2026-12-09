@@ -49,6 +49,7 @@ if SRC_DIR not in sys.path:
 
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm import mcp_server  # noqa: E402
 from services.search import SOURCES  # noqa: E402
 from services.search.text import html_to_text, normalize, page_text  # noqa: E402

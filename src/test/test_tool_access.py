@@ -48,6 +48,7 @@ if SRC_DIR not in sys.path:
 
 import yaml  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import llm_commands as lc  # noqa: E402
 from llm import mcp_server  # noqa: E402
 from llm.ambient import ambient_search  # noqa: E402

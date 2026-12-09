@@ -38,6 +38,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from sys_settings import llm_settings  # noqa: E402
 from sys_settings.llm_settings import (  # noqa: E402
     LLM_RUNTIME_CONFIG_PATH, ClaudeBudget, ClaudeSettings, LLMRuntimeConfig, is_claude_model, load_llm_runtime_config,

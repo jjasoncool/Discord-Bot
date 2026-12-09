@@ -25,6 +25,7 @@ import os
 import re
 import unittest
 from pathlib import Path
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 
 HERE = Path(__file__).resolve().parent
 SRC_DIR = HERE.parent

@@ -54,6 +54,7 @@ if SRC_DIR not in sys.path:
 import aiohttp
 import discord
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import admin_console, channel_panel, management_commands
 from sys_settings.llm_settings import ClaudeBudget
 from utils import discord_content, discord_members

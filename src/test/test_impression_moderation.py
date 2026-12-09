@@ -27,6 +27,7 @@ if SRC_DIR not in sys.path:
 
 import discord  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import management_commands as mc  # noqa: E402
 from services.community import impression_moderation_service as ims  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402

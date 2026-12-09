@@ -55,6 +55,7 @@ if SRC_DIR not in sys.path:
 
 import psycopg2  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services import claude_usage as cu  # noqa: E402
 from sys_settings.llm_settings import ClaudeBudget, ClaudeModelPrice  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402

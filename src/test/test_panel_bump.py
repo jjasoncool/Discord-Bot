@@ -45,6 +45,7 @@ if SRC_DIR not in sys.path:
 
 import discord
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from utils.discord_content import (MISSING_PERMISSION, READ_FAILED, READ_NO_HISTORY, READ_NO_VIEW, UNRECOGNIZED, Swept,
                                    delete_message, merge_read_failures, merge_swept, missing_read_permission,
                                    read_failure, sweep_bot_messages)

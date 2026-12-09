@@ -53,6 +53,7 @@ if SRC_DIR not in sys.path:
 
 import discord
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import admin_status
 from commands import owner_alert_commands as oac
 from services import llm_service

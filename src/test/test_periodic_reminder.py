@@ -27,6 +27,7 @@ if SRC_DIR not in sys.path:
 
 import discord
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services.events.event_time_parser import SERVER_TZ
 from services.events.periodic_reminder import (
     KIND_ENDING,

@@ -25,6 +25,7 @@ if SRC_DIR not in sys.path:
 
 from discord.ext import commands  # noqa: E402
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 import discord_bot  # noqa: E402
 from music import player as music_player  # noqa: E402
 

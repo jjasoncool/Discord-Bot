@@ -59,6 +59,7 @@ if SRC_DIR not in sys.path:
 
 import discord
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from commands import admin_status
 from llm.retrievers.images.reader import OcrWatch
 from settings import channel_registry

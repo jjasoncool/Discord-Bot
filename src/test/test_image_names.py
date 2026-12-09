@@ -21,6 +21,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.retrievers.images.names import OfficialNames  # noqa: E402
 
 # 「鷺、銜、傀、煞」各只出現一兩次（罕見）；「深、攻、擊、傷、害、加、成」用一長段一般敘述墊成常用字
