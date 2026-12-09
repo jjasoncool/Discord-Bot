@@ -9,6 +9,11 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-09 13:5x 群主：FO-Q4 a、b、c 照建議（認人要對 ID、確保不混淆）。工作流程 `wf_a4748d5f-be3` 做完全伺服器比對的拿掉尾碼（四條路），主 agent 自己在容器重跑完整測試 5,091 項過、略過 3。未 commit；暫存區有別人加的 `qwen4.txt`、`llm_commands.py`、`person_anchor.py`（後兩個是舊版）。群主另提看圖認錯人（群友甲貼的自己的年度統計卡被講成乙的，乙糾正兩次她還錯兩次）：唯讀調查 `wf_decfdd49-618` 做完，方案在對話裡等群主答。
+- 2026-12-09 12:1x 群主貼了別的 agent 的唯讀盤點（Qwen4 抄人名尾碼、qwen4.txt 範例跟規則矛盾）；那兩件另一個 session 11:39 已在工作區改了（未 commit）。主 agent 查插話紀錄另找到 3 筆格式跑掉、貼進頻道的回覆，群主定 FO-Q1 甲、FO-Q2 先觀察、FO-Q3 照建議、FO-Q4 要詳細策略（見 Qwen4 那節「輸出格式與錨點外洩」）。FO-Q1 子 agent 做完、完整測試 5,062 項過；FO-Q3 qwen4.txt 加一行、已生效。都沒 commit。
+- 2026-12-07 16:0x 群主看了「模型」畫面：載著的應該要勾著、模型應該放 AI 底下；問取消怎麼做、要最順暢的流程。主 agent 提「角色模型自動常駐、勾選只管角色以外的」，問 RS-Q1～Q3（見「模型常駐與換角色」那節）。
+- 2026-12-07 15:5x 群主 15:42:49 重啟 discord-bot 與 search-mcp（StartedAt 兩個都核對過），啟動 gate 222 項過、15:44:13 上線、沒有錯誤（search-mcp 只有停機時優雅關閉逾時那一則）；那次重啟把主 agent 在 /app 跑到一半的完整測試砍掉（exit 137），上線後補跑 5,052 項過。群主問有沒有打 tag：這批不打，tag 只標主功能的開工與完成（`model-residency-start`、`main-model-qwen4-start` 在本機，done 等實測與群主點頭）。下一步：群主在「模型」畫面勾讀字、重排、主模型常駐，照「上線後要看」實測。
+- 2026-12-07 15:4x commit 完（群主「其他按照你的建議」）：master 977c9c0 → 57eeaef。`7434bb6 Merge Qwen4 follow-ups: card split, model notes and 么`（6 個：換 Q4_K_XL、分卡 -ts 55,45 與 6 層、插話 xhigh、qwen.txt 改名 qwen3.8.txt、新的 qwen4.txt、么換字）→ `558cf7a` 貼圖字典 → `276fc78` 交接檔 → `57eeaef Merge model residency and role switching`（26 個，分支 model-residency；AGENTS.md 那列與交接檔手動三方合併、switches.json 自動合）。合併後的 tree 在副本完整測試 5,052 項、啟動 gate 222 項過，/app 再跑一次。主 agent 先做的那幾個 commit 一度把時間寫成未來（15:41～15:56），還沒推送、改回 15:20～15:35 重做（內容一樣）。下一步：群主在 04:00～07:30 以外重啟 discord-bot 與 search-mcp（`docker compose restart discord-bot search-mcp`，之後核對兩個的 StartedAt），再照「模型常駐與換角色」那節的「上線後要看」實測，過了打 `model-residency-done`。
 - 2026-12-07 15:4x 群主：MR-Q10、Q11、Q13、Q14 照建議，commit 照主 agent 列的順序做；MR-Q12 看不懂（另外解釋）。主 agent 自己在新副本跑最後那棵 tree 的完整測試：5,047 項過。開始 commit：Qwen4 的後續一批（分卡參數、插話 xhigh、補丁改名與 qwen4.txt、么換字）→ 貼圖字典 → 交接檔 → 主控台 26 個合進來（交接檔、AGENTS.md、switches.json 三方合併）。
 - 2026-12-07 15:3x 模型主控台審查與修正做完（`wf_47064dc5-109`）：三路審查共 36 條（must 10），修正者逐條處理，從 23 個 commit 變 26 個（拆出 has_thinking、preview 兩個，新增「載完量速度、掉了才重載主模型」一個），最後的 tree 7106b5c；完整測試 5,047 項、啟動 gate 222 項過；清單與訊息在 session 的 `saved/residency2_impl_report_1207.json`、`residency2_commits_1207.md`。重點修正：主模型最後載改成照群主的 B（量速度、15%、一小時一次、重載後還慢私訊一次）；顯示卡判斷只看用到的卡、餘裕預設 0（不然線上讀字模型那種剩 0.08 的擺法永遠載不回）；換重排失敗退回時照類型驗；拿到閘門後再看維護時段；只有停用那則的重新偵測會解除停用。主 agent 在新的容器副本自己再跑一次完整測試。問群主 MR-Q10～Q14 與 commit。
 - 2026-12-07 15:2x 群主覺得「是么、好么、干么」撞不到：改成前一個字多認「是好對对幹」、「么」後面接兒儿妹女子弟叔姑舅姨（當「最小的」）不換、「干么」整個換成「幹麼」（子 agent 做；「幹么」那個字主 agent 補）；`test_chinese_text` 17 項過、十種突變都紅，完整測試 4,889 項過（補「幹」之前跑的）。群主問么與麼的簡體是不是同一個字：是，簡體的「麼」寫成「么」，繁體的「么」是「幺」的異體（老么、么兒），所以 Big5 換字抓不到、也不能整個換。容器 /tmp 留著突變副本 mut_yao_*、mut_yao2_*。
@@ -805,7 +810,12 @@ history: dev/ai/llm-backend.md
 
 ### 主模型換 Qwen4（35B MoE）與專家權重放系統記憶體（12-06 20:35 已切換、設定檔未 commit、沒改程式）
 
+<!-- @meta id: per-model-generation type: STATE status: confirmed last_confirmed: 2026-12-08 -->
+
+- 調參待決：先維持三欄並用固定題組比較，或下一批先接 `top_k`／`min_p` 以對齊取樣；建議前者，對照時固定思考強度與輸出上限，記正確率、延遲與截斷。只有非思考請求需要獨立調校、常截斷或重複時，再分別考慮分模式設定、思考預算或懲罰；後端支援先驗證。現行 staged 設定兩顆的強度均是 `xhigh`。
+
 **現況**
+- 2026-12-08 每模型生成參數第一版已在 `7366c3f` 提交，未推送。兩顆均設 `temperature=1.0`、`top_p=0.95`、`reasoning_effort=xhigh`。普通對話與工具輪依實際送出的模型選設定，單次指定優先；關思考時不送強度，取樣值不分模式。功能輸出上限、Hermes 轉送與 GPU 載入不改。群主 14:53:08 重啟 Bot，啟動檢查 222 項通過；完整測試 5,054 項、3 項略過，無失敗。同容器攔截兩條對話路徑的 HTTP 請求，確認 Qwen4 三個值正確；未用正式推論確認 Lemonade 實際採用的值。需回復時只移除本次新增的 `model_generation_options`。
 - 主模型 12-06 20:35 起是 `Qwen4-35B-A3B-GGUF-UD-IQ4_XS`：`llm_runtime_config.json` 的 `model`、`personality_model`、`ambient_model` 三個欄位一起換，它的載入選項是 ctx 65536＋`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --n-cpu-moe 3`（20:35 先用 8 層，20:57 量過後改成 3；未 commit）。27B 的載入選項留在設定檔，沒載著。
 - 卸幾層專家的比較（12-06 20:55～20:57，同一份約 4,400 token 的題目各跑兩次取平均，另只載著向量模型）：8 層讀 prompt 657 tok/s、產生 32.6 tok/s、兩張卡用 11.24＋12.44 GiB；5 層 795、38.5、12.46＋12.44；3 層 955、40.1、13.28＋12.44。少卸的層全落在第一張卡（一層約 0.41 GiB），第二張不變。產生速度 5 層與 3 層的差在單次的波動裡（單次 35.7～41.5），讀 prompt 是 3 層穩定較快。3 層時第一張卡剩 2.59 GiB、第二張 3.43 GiB。
 - 換的時候量到（同一份約 4,400 token 的題目、不開思考、各一次）：27B 讀 prompt 823 tok/s、產生 23.5 tok/s；Qwen4 讀 559、產生 31.3。Qwen4 載入 40 秒。兩張卡 27B 時 13.81＋12.02 GiB，Qwen4 是 11.27＋12.44（各 15.87；當時只另載著向量模型）。後端 log：權重 Vulkan0 6,273 MiB、Vulkan1 9,621 MiB，KV 1,280＋320 MiB，engram 10,986 MiB 用到才從硬碟讀，卸到系統記憶體的專家約 3.6 GiB。開思考、叫工具、看圖各一題都正常。
@@ -846,6 +856,11 @@ history: dev/ai/llm-backend.md
   - MR-Q13 勾了主模型常駐之後又手改 model：甲 維持私訊（格子全釘住、不是從主控台改的），群主到「模型」取消勾舊的；乙 bot 自動把舊的從常駐拿掉。建議甲。
   - MR-Q14 主控台勾選做到一半出非預期的錯：甲 只停用、發警報；乙 也重讀設定檔補釘。建議甲。
   - 群主回（12-07 15:4x）：MR-Q10 甲、MR-Q11 甲、MR-Q13 甲、MR-Q14 甲（「其他按照你的建議」，連同 commit 的順序）；MR-Q12 說看不懂，主 agent 另外白話解釋（程式照建議＝三處都不改，現在的實作就是這樣，不影響 commit）。
+- 輸出格式與錨點外洩（12-09）：四份插話紀錄 120 筆回覆裡 3 筆格式跑掉、都貼進頻道——12-09 10:02「掛在最新那則：」＋`#15`＋正文（選行號不在開頭，解析落空、整段裸送）；12-09 02:28 整則 `[I PASS]`（思考最後寫 [PASS]，寬鬆比對認不得括號裡多一個字）；12-08 被點名時開頭「被點名了，那就接一下。」，正文還抄了 bot 自己的錨點 `@Violette#5848`（尾碼外洩只找到這一筆）。
+  - FO-Q1 甲（群主照建議）：前 3 個非空行裡有整行只有 `#N` 的就照它選行，前面的旁白丟掉，記一行 INFO「ambient 選行編號不在開頭」。子 agent 做完（`_split_line_choice`；test_ambient_natural 加 4 項，突變五種都紅；完整測試 5,062 項過、略過 3；主機沒有 make、ruff、pyright，lint 與型別檢查沒跑），未 commit。取捨：正文寫完才補 `#N`（「句一\n句二\n#3」）會把正文當旁白丟掉、整則變沉默；120 筆裡沒出現過，INFO 那行看得到。
+  - FO-Q2（群主：先觀察）：`[I PASS]` 這種括號裡多字的沉默記號不放寬，怕把真的回答整則吃掉。
+  - FO-Q3 照建議：qwen4.txt 加一行「你寫的字會原樣貼進群裡：直接寫要講的話，不先用一句話交代你打算怎麼回、要接哪一則…；要標接哪一則時，只照規定寫編號」（熱讀、已生效）。範例那句另一個 session 已改成「在活動頁領。公告沒寫領取期限。」。
+  - FO-Q4 尾碼送出前拿掉（12-09 群主：a、b、c 都照建議；認人要對 ID、對特徵，確保一致不混淆）：比對全伺服器成員（含 bot，`member_names.anchor_names_from_guild`：顯示名稱、伺服器暱稱、全域名稱、帳號名，另收 `model_glyphs` 換過字形的寫法），「#」或「＃」後 4 位以上數字等於某人現在的 `person_anchor.suffix`（撞號加長的照算）、而且前面緊接他的名字（取最長）才換；/askai 點名的人換 `<@id>`，其他只留名字、前面的 @ 一起拿掉；尾碼對得到、前面不是那人名字的不換、記 INFO；網址裡的不動；同名同尾碼分不開的不動。純函式 `person_anchor.strip_anchors`，呼叫端一律 `member_names.strip_reply_anchors(text, guild, mention_ids=)`，四條路都接在換字形之後：插話在 `_run_one_ambient_pass`（送出與插話紀錄同一份，參考句與日記才不會學回去）、/askai `_askai_send`、乾爹串（只處理回答本文，小字、錯誤、拒絕不動）、日記。招牌梗那行改用跟聊天行同一個 `name_with_anchor`（原本清符號、截 20 字，對不上名單）。另一個 session 的逐輪收名單版本（labels 版 `public_reply`、`participant_labels`、`_anchors_to_mentions`）收掉。守衛 `test_send_model_text` 核對四個檔都叫 `strip_reply_anchors`；AGENTS.md 錨點那列已補。工作流程 `wf_a4748d5f-be3`：實作 → 兩路審查 7 條（must 1：先換字形再比名字，簡體、日文字形的名字對不上）→ 修正 6 條；突變 25＋10 種都紅；完整測試 5,091 項過。照顧不到：已離開伺服器的人；交辦研究的報告（輸入目前不帶錨點，以後研究開聊天搜尋時要接）。未 commit；注意暫存區的 `llm_commands.py`、`person_anchor.py` 是另一個 session 的舊版，commit 前要重新 `git add`。
 - 這一輪合併成 QP-Q1～Q5（12-07 14:2x 問，取代 SP-Q1、SP-Q2；SP-Q3 MTP 深度照舊待答）：
   - QP-Q1 定稿 qwen4.txt 放上線（取代現在的舊規則複本，熱讀、一存就生效）：甲 放；乙 再改。建議甲。
   - QP-Q2 外文字：甲 插話維持 xhigh、/askai 不動，加送出前程式找「前後文沒出現過、也不是台灣常講英文」的字，先只記統計（像簡體換字統計那樣在主控台看得到），之後再決定要不要擋下重寫；乙 /askai 也改 xhigh（回答從約 5 秒變幾十秒）；丙 都不做。建議甲（程式看不到圖裡的字，先記統計看誤判）。
@@ -886,13 +901,15 @@ history: dev/ai/llm-backend.md
 id: model-residency
 type: STATE
 status: draft
-last_confirmed: 2026-12-07
+last_confirmed: 2026-12-08
 depends_on: llm-inference-kv
 affects: services/model_residency.py（新）、services/llm_service.py（held_backend、gate_model）、sys_settings/llm_settings.py（resident_models、寫設定檔、換下來的模型）、utils/safe_write.py（update_text、edit_json_text）、commands/admin_console.py（「模型」畫面）、commands/owner_alert_commands.py、llm/retrievers/images/reader.py、settings/switches.json（少 ocr_autoload_mode）、settings/runtime/model_residency.json（新）
 history: dev/ai/llm-backend.md
 -->
 
 （主控台「模型」。12-07 實作完、三份審查修完，15:40 合進 master（`Merge model residency and role switching`）；等群主在 04:00～07:30 以外重啟 discord-bot 與 search-mcp 後實測，打 `model-residency-done`）
+
+- 12-08 CI-001 修正已在工作區、待審：保留正常順序，附屬模型失敗後重查盤點及設定，在原時限與容量允許時只補載主模型一次，不額外卸模型。回報分列在線、未載回或無法確認；部分復原仍停用自動載入。容器常駐測試 88 項過，涵蓋容量、清空及截止；突變確認補救測試能抓到退化。全套已啟動，待結果；未操作正式 GPU、未重啟或提交。
 
 **定案（12-07 群主）**
 - 主控台「模型」就是實際的載入、卸載，同步改 `llm_runtime_config.json`（群主的意圖：常駐清單 `backends.<後端>.resident_models`、角色欄位）；bot 的執行狀態放 `settings/runtime/model_residency.json`。換模型整段拿著 GPU 閘門。
@@ -921,6 +938,19 @@ history: dev/ai/llm-backend.md
 - MR-Q13 手改主模型而舊主模型勾著常駐、被釘著：甲 照現在（私訊「格子全被釘住」與「不是從主控台改的」，群主到「模型」取消勾舊的）／乙 bot 自動把舊的從常駐拿掉、解釘。建議甲：常駐清單是群主的意圖，bot 不自己改；文件寫明勾了主模型常駐之後換主模型用主控台。
 - MR-Q14 主控台勾選中途發生程式錯誤（非預期的例外）：甲 只停用並發警報（現在；換角色寫設定檔那一步照重讀的設定檔收尾）／乙 也重讀設定檔補釘。建議甲：停用後群主看得到、照私訊處理，補釘那段自己也可能出錯。
 
+**上線後的回饋（12-07 16:0x 起，討論中，沒改程式）**
+- 群主：現在就載著的模型應該要被勾選（畫面上四顆都載著、一顆都沒勾，因為常駐清單還沒設過）；「模型」應該放在主選單「AI」底下，日記這些本來就是 AI 的分支。主 agent 先提「載著的預先勾好＋一顆『載著的都設成常駐』按鈕」，群主問那怎麼取消、要主 agent 給最順暢的流程。
+- 主 agent 的提案（RS-Q1）：角色模型自動常駐——設定檔裡在當角色的（主模型／插話／人格、讀字、向量、重排；審核是換入用的不算）不用勾就是常駐：釘住、掉了滿 2 分鐘自己載回；勾選清單只剩「角色以外、也要一直載著的」（很少用），勾＝載入並常駐、取消＝卸掉。要讓角色模型不再載著，就在「換角色」換掉或清空讀字。這正是最早要的「不用一天到晚說讀字、向量、重排掉了」，上線後不用按任何東西。
+  - RS-Q1 甲 角色模型自動常駐（建議）／乙 照現在全部靠勾、加預先勾好與一鍵按鈕。
+  - RS-Q2 角色模型能不能單獨設成「不常駐、用到才載」：甲 不行（建議，少一種狀態；要省顯示卡就換角色）／乙 可以，多一個切換。
+  - RS-Q3 主選單：甲 模型搬進 AI；乙 甲＋Claude 用量也搬進 AI（建議，主選單剩 9 項）；丙 不動。
+  - RS-Q3 乙（12-07 16:1x 群主）。RS-Q1、Q2 群主還不懂，要流程圖與配合範例的狀態圖（主 agent 做成網頁：https://claude.ai/code/artifact/817838f6-8792-4c90-be1b-586b00a4a951 ，流程圖、單顆模型的狀態圖、用現在四顆走的六個範例、兩種畫面）。
+  - RS-Q4 清空後收拾的順序（12-07 16:3x 群主問「主模型應該要優先吧」）：主 agent 讀 `_restore` 發現真的缺口——現在照大小由小到大載回、主模型最後，但「一顆失敗就停」（break），前面的（例如讀字）載不回來時主模型就不載了，只能等請求叫回來。順序本身保留（讀字在主模型之後載，主模型慢三成；收拾全程拿著閘門，請求本來就要等收拾做完，先載主模型也不會比較早能用）。提案：甲 順序不變、改成前面的載不回來就跳過並記下、主模型一定在最後載（建議）；乙 改成主模型先載（之後載讀字會讓它變慢，速度比較會再重載一次主模型）。這條等 resident-roles 那批做完另外一個 fix commit。
+  - 12-07 16:4x 群主說「先別改」，擔心前面都載完、主模型塞不進去。主 agent 補提案：順序不變（主模型最後），前面的載不回來就跳過；主模型載不進去（Lemonade 又全部清掉）時改成只載主模型、其他先不載並私訊，之後每分鐘的檢查只在估計放得下時才試其他幾顆。還沒定、不改。
+  - resident-roles 工作流程（`wf_497bed76-005`）停在第一個 commit 中途：實作者寫測試修改腳本的 Write 被拒（「The user doesn't want to take this action right now…」，跟群主說「先別改」同一段時間），它照規矩停下、沒有繞過。主目錄沒動；半成品在 scratchpad `residency3/repo`（tree 5a81305，服務層改好、測試沒改，test_model_residency 18 項會紅）。等群主說繼續才接著做。
+  - 實作者提出的兩題：RS-Q5 角色模型都釘住之後，「其他也要一直載著的」那一區照現有的格子規則（不是角色的不能讓一類格子全被釘住）幾乎勾不進任何一顆：對話類主模型＋讀字 2／2、向量與重排各釘一顆後再勾就 2／2 全釘。甲 照現在（建議：下半區本來就少用，手改設定檔時格子全被釘住、Lemonade 拒絕載入新模型的風險比較實際）／乙 向量與重排放寬、讓另外勾的佔最後一格／丙 下半區拿掉。RS-Q6（告知）：主模型掉了以前等請求叫回來，現在 bot 不在滿 2 分鐘就自己載回（放不下照舊只等），是 RS-Q1 甲直接帶來的，建議不另加開關。
+  - RS-Q1 甲、RS-Q2 甲（12-07 16:2x 群主「都按照建議」）：角色模型（主模型／插話／人格、讀字、向量、重排；審核不算）自動常駐，勾選清單只管角色以外的；角色模型不能單獨設成用到才載。
+  - 群主問顯示卡滿了又多勾一顆會怎樣（主 agent 照程式回答，`model_residency._check_in_gate`）：先看格子（Lemonade 每類 2 格，會擠掉別的或佔掉角色要用的就擋：「⚠️ 沒勾 X：…」，什麼都不載、設定檔不動；現在對話類已經是主模型＋讀字 2／2，再勾任何對話模型都在這關擋下），再看顯示卡（量過的照量到的、沒量過照檔案大小，放不下就擋，一樣不載不寫）；估計放得下但載完剩不到 1 GiB 的照載、標 ⚠️，載完量主模型速度、掉超過 15% 才重載主模型；真的載爆（Lemonade 載入失敗會清空全部）bot 照順序載回原本的（主模型最後），收拾得了不停用。擋不到的只有一種：估計放得下、其實溢到共用記憶體的那顆自己變慢（MR-Q10 甲不留餘裕的代價）。
 **上線後要看**
 - [ ] 群主要的實測（重排也要）：讀字、重排、主模型都勾常駐之後，逐一卸掉讀字模型、重排、主模型，看 bot 自己載回（不在滿 2 分鐘才載、一次一顆）、釘選補上、載回後主模型與讀字模型的速度沒掉。
 - [ ] 第一次在主控台勾常駐：設定檔多出 `resident_models`（git status 看得到）、Lemonade 那顆釘住、runtime 檔有 `pinned_by_bot`。
