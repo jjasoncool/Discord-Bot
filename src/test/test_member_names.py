@@ -5,6 +5,8 @@
 
 守的底線：
 - Discord 名字收顯示名稱、伺服器暱稱、全域名稱，不收帳號名（聊天畫面看不到）
+- 送出前拿掉錨點的名單：伺服器現在的成員加上 bot 自己，帳號名也收；回覆裡沒有像錨點的地方就不讀成員名單；
+  名字裡有簡體、日文字形的，回覆先經 model_text 換過字形還是認得出來（同一行有假名不換時也認得）
 - 主名字＝Discord 顯示名稱：人物卡標籤跟聊天行用同一個名字
 - 名字對照只列這次出現、而且有其他叫法的人；其他叫法來自 Discord、自介、印象；查不到自介
   印象時仍列 Discord 的名字
@@ -34,6 +36,9 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from llm.persona import member_names as mn  # noqa: E402
+from utils import chinese_text  # noqa: E402
+
+HAS_OPENCC = chinese_text.opencc_converter("s2t.json") is not None
 
 NUONUO = "100000000000001234"
 MEOW = "200000000000004635"
@@ -72,6 +77,60 @@ class DiscordNamesTests(unittest.TestCase):
         """實測顯示名稱「Biboolater-只剩我沒6命愛彌斯/緋雪/心了」被拆出「緋雪」「心了」。"""
         name = "Biboolater-只剩我沒6命愛彌斯/緋雪/心了"
         self.assertEqual(mn.merge_names([name, "Biboolater"]), [name, "Biboolater"])
+
+
+class AnchorRosterTests(unittest.TestCase):
+    """送出前拿掉錨點用的名單：從 bot 的成員快取讀，bot 自己也在裡面（模型會照抄它自己的錨點）。"""
+
+    def setUp(self):
+        from llm.preprocess import person_anchor
+        self.enterContext(mock.patch.object(person_anchor, "_extended", {}))   # 別的測試的撞號名單不帶進來
+
+    def test_roster_has_every_discord_name_and_the_bot_itself(self):
+        member = SimpleNamespace(id=int(NUONUO), display_name="糯糯 弗糯糯", nick="糯糯 弗糯糯",
+                                 global_name="一野shout死你", name="one_shout321")
+        me = SimpleNamespace(id=9999, display_name="琇紫", nick="琇紫", global_name=None, name="Violette", bot=True)
+        self.assertEqual({NUONUO: ["糯糯 弗糯糯", "一野shout死你", "one_shout321"], "9999": ["琇紫", "Violette"]},
+                         mn.anchor_names_from_guild(SimpleNamespace(members=[member], me=me)))
+        self.assertEqual({}, mn.anchor_names_from_guild(None), "沒有伺服器（私訊）就沒有名單")
+
+    def test_strip_reply_anchors_uses_the_guild_roster(self):
+        guild = SimpleNamespace(members=[SimpleNamespace(id=int(NUONUO), display_name="糯糯", name="nuo")],
+                                me=SimpleNamespace(id=int(MEOW), display_name="琇紫", name="Violette"))
+        self.assertEqual(f"糯糯 跟 <@{MEOW}>", mn.strip_reply_anchors("@糯糯#1234 跟 琇紫#4635", guild, mention_ids=[MEOW]))
+
+    @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
+    def test_the_roster_also_has_the_names_as_model_text_writes_them(self):
+        member = SimpleNamespace(id=int(NUONUO), display_name="小鸟", nick=None, global_name="桜ちゃん", name="bird")
+        self.assertEqual({NUONUO: ["小鸟", "桜ちゃん", "bird", "小鳥"]},
+                         mn.anchor_names_from_guild(SimpleNamespace(members=[member], me=None)),
+                         "有假名的名字 model_text 不換，不另收")
+
+    @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
+    def test_names_with_simplified_or_japanese_glyphs_are_still_recognized_after_model_text(self):
+        bird = SimpleNamespace(id=int(NUONUO), display_name="小鸟", name="bird")        # 尾碼 1234
+        sakura = SimpleNamespace(id=int(MEOW), display_name="桜", name="sakura")        # 尾碼 4635
+        crane = SimpleNamespace(id=int(SUPER), display_name="白鶴", name="crane")       # 尾碼 0212：名字本來就是繁體
+        guild = SimpleNamespace(members=[bird, sakura, crane], me=None)
+
+        def send(reply):
+            # 四條送出路都是這個順序：先換字形，再拿錨點
+            with mock.patch.object(chinese_text, "_record_model_text"):
+                return mn.strip_reply_anchors(chinese_text.model_text(reply, feature="test"), guild)
+
+        self.assertEqual("小鳥 今天好吵", send("小鸟#1234 今天好吵"), "名字的簡體字形在回覆裡已經被換掉")
+        self.assertEqual("櫻 好可愛", send("桜#4635 好可愛"))
+        self.assertEqual("桜 かわいい", send("桜#4635 かわいい"), "有假名的行不換字形，原樣的名字對得上")
+        self.assertEqual("白鶴 來了", send("白鹤#0212 來了"), "模型把繁體名字寫成簡體，換回來就是原名")
+
+    def test_no_anchor_means_the_member_list_is_not_read(self):
+        class Guild:
+            @property
+            def members(self):
+                raise AssertionError("沒有錨點不該讀成員名單")
+            me = None
+
+        self.assertEqual("#12 接這則，沒有錨點", mn.strip_reply_anchors("#12 接這則，沒有錨點", Guild()))
 
 
 class MatchMembersTests(unittest.TestCase):

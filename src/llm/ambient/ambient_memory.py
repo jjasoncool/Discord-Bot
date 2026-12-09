@@ -4,7 +4,7 @@
   - 上層（誰呼叫）：`llm.ambient.ambient_reply`——插話頻道每則真人訊息進來時 `enqueue_for_memory`，生成前
     `recall_lines`、`recall_signature_tags`；`discord_bot` 的 on_ready 用 `utils.background_tasks.periodic` 定期呼叫 `maybe_flush`。
   - 下層（呼叫誰）：`services.memory_service`、`services.llm_service`（抽取用的模型）、`llm.client.gpu_gate`（前景忙不忙）、
-    `llm.storage.member_profile_store`、`llm.preprocess.person_anchor`。
+    `llm.storage.member_profile_store`、`llm.preprocess.person_anchor`、`llm.preprocess.chat_line`（招牌梗那行的「名字#尾碼」）。
 
 介面：`enqueue_for_memory(message)`、`maybe_flush(force=)`、`recall_lines(guild_id, user_id, name=)`、
   `recall_signature_tags(...)`。
@@ -18,13 +18,13 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import re
 from datetime import datetime, timezone
 from typing import Optional
 
 import discord
 
 from llm.preprocess import person_anchor
+from llm.preprocess.chat_line import name_with_anchor
 from llm.storage.member_profile_store import get_member_profile_store
 from llm.client.gpu_gate import foreground_recently_active, stream_busy
 from services.llm_service import LLMService
@@ -124,9 +124,6 @@ async def recall_lines(guild_id: int, user_id: int, name: Optional[str] = None) 
         return None
 
 
-_ALIAS_SANITIZE_RE = re.compile(r"[<>\[\]{}()\n\r\t`|\\〈-〟＀-／：-＠［-｀｛-･]")
-
-
 def _tag_effective_strength(row: dict, now: datetime) -> float:
     """招牌梗即時衰減：mention_count × 0.5^(沉默天數/半衰期)。spicy 半衰期更短、淡得快。"""
     try:
@@ -192,17 +189,14 @@ async def recall_signature_tags(
         scored.sort(key=lambda x: x[0], reverse=True)
         lines: list[str] = []
         for _eff, r, member, aid in scored[: _SETTINGS.tag_recall_top_k]:
-            # 現名優先（成員可能改暱稱）；附 #後四碼錨點，與 chat_history / persona card 的
-            # 「顯示名#後四碼」對齊，避免兩個同名成員在場時把 A 的梗安到 B（張冠李戴）。
-            raw_name = (getattr(member, "display_name", None) if member else None) \
-                or r.get("alias") or "某人"
-            name = _ALIAS_SANITIZE_RE.sub("", raw_name)[:20] or "某人"
-            anchor = person_anchor.label("", aid) if aid else ""   # 「#尾碼」或空字串
+            # 跟聊天行、人物卡同一個「名字#尾碼」（現在的顯示名稱原樣）：同名的兩個人在場時靠尾碼分得開，
+            # 模型照抄這一行時送出前也才對得上是誰、拿得掉。沒有伺服器時退回寫入當時的名字
+            who = name_with_anchor(member) if member is not None else person_anchor.label(r.get("alias") or "某人", aid)
             note = (
                 "（敏感梗，僅當對方此刻自己又玩到才順勢回扣）"
                 if r.get("sensitivity") == "spicy" else ""
             )
-            lines.append(f"（{name}{anchor} 的招牌梗）{r.get('tag', '')}{note}")
+            lines.append(f"（{who} 的招牌梗）{r.get('tag', '')}{note}")
         return lines or None
     except Exception as exc:
         logger.debug("ambient 招牌梗召回失敗：%s", exc)

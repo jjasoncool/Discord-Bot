@@ -45,8 +45,9 @@
     呼叫端，後面幾段送出時出錯，已經貼出去的那幾則照樣拿得到；高階題這位乾爹自己額度的
     門檻與用完的原因另送一則只有本人看得到的，公開的回答不帶；
     准 @ 的只有發問者和他在問題裡點名的人，回答裡那些人的「名字#尾碼」換回真的 @（前面帶 @、@ 後面隔著空白的
-    也只換成一個 @），其他人不通知；
-    送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換），回答紀錄留模型的原文
+    也只換成一個 @），其他人不通知；伺服器其他成員（含 bot 自己）的「名字#尾碼」只留名字、前面的 @ 一起拿掉，
+    不是任何人尾碼的編號照留；
+    送出的回答先換掉簡體與日文字形（只換回答、錯誤訊息不換）再拿掉錨點，回答紀錄留模型的原文
   - 高階題的做檔：bot 與發問者在這個頻道都貼得了檔才開這一題的做檔單一輪（交在下指令的頻道、一人一把鍵、互動交給
     交檔處），本地題不開；開了單的回答（含本地接手的）講一聲哪幾種檔另外貼，交檔處已經拿去交了的（等回答等過了上限）
     不講；回答貼完放行、回覆對象從最後一段往前排，送到一半出錯放行已貼出的；一段都沒貼出去（按取消、送不出去）在背景
@@ -692,6 +693,19 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [("装備在这", "askai")], "只換回答，不換問題")
         self.assertIn("💬 **回答：** 裝備在這", h.sent[0])
         self.assertEqual(h.history[0]["reply"], "装備在这", "回答紀錄留模型的原文")
+
+    async def test_copied_anchors_are_taken_out_after_the_glyphs_are_fixed(self):
+        # 模型把繁體名字寫成簡體再照抄尾碼：先換字形，才對得上名單裡的原名；回答紀錄照舊留原文
+        from llm.preprocess import person_anchor
+        self.enterContext(mock.patch.object(person_anchor, "_extended", {}))
+        h = self._harness()
+        h.llm.result = GenerateReplyResult(reply="这位#3333 說好", prompt_record_log="LOG", messages_sent=[])
+        interaction = _interaction()
+        interaction.guild.members = [SimpleNamespace(id=3333, display_name="這位", name="zw")]
+        with mock.patch.object(lc, "model_text", lambda text, *, feature: text.replace("这", "這")):
+            await h.run(interaction=interaction)
+        self.assertIn("💬 **回答：** 這位 說好", h.sent[0])
+        self.assertEqual("这位#3333 說好", h.history[0]["reply"])
 
     async def test_failed_generation_is_still_sent_and_recorded_with_its_kind(self):
         h = self._harness()
@@ -2186,44 +2200,56 @@ if __name__ == "__main__":
 
 
 class AskaiMentionTests(unittest.IsolatedAsyncioTestCase):
-    """送出時只 @ 發問者與他在問題裡點名的人；回答裡那些人的錨點換回真的 @。"""
+    """送出時只 @ 發問者與他在問題裡點名的人；回答裡那些人的錨點換回真的 @，其他成員的錨點只留名字。"""
 
-    async def test_named_people_are_pinged_and_their_anchor_becomes_a_mention(self):
+    def setUp(self):
+        from llm.preprocess import person_anchor
+        self.enterContext(mock.patch.object(person_anchor, "_extended", {}))   # 別的測試的撞號名單不帶進來
+
+    @staticmethod
+    def _guild():
+        """發問者甲、被點名的乙與 someone、沒講話的丙、bot 自己（尾碼都是 id 的末 4 碼）。"""
+        people = [SimpleNamespace(id=uid, display_name=name, name=name)
+                  for uid, name in ((1111, "甲"), (2222, "乙"), (4444, "丙"), (6666, "someone"))]
+        return SimpleNamespace(members=people, me=SimpleNamespace(id=5555, display_name="琇紫", name="Violette"))
+
+    async def _send(self, reply, anchors, *, question="問晚餐吃什麼"):
         sent = []
 
         async def send(content, **kwargs):
             sent.append((content, kwargs["allowed_mentions"]))
 
         asker = SimpleNamespace(id=1111, mention="<@1111>")
-        interaction = SimpleNamespace(user=asker, followup=SimpleNamespace(send=send))
-        inputs = SimpleNamespace(question="問 <@2222> 晚餐吃什麼", mention_anchors={"2222": "乙#2222"}, model="主模型")
-        await lc._askai_send(interaction, inputs, "乙#2222 說吃滷肉飯；甲#1111 沒說。<@3333> 也沒說", None, None, None)
+        interaction = SimpleNamespace(user=asker, followup=SimpleNamespace(send=send), guild=self._guild())
+        inputs = SimpleNamespace(question=question, mention_anchors=anchors, model="主模型")
+        await lc._askai_send(interaction, inputs, reply, None, None, None)
+        return sent[0]
 
-        content, mentions = sent[0]
+    async def test_named_people_are_pinged_and_their_anchor_becomes_a_mention(self):
+        content, mentions = await self._send("乙#2222 說吃滷肉飯；甲#1111 沒說，@丙#4444 也沒說。<@3333> 也沒說",
+                                             {"2222": "乙#2222"}, question="問 <@2222> 晚餐吃什麼")
         self.assertIn("<@2222> 說吃滷肉飯", content, "點名的人換回真的 @")
-        self.assertIn("甲#1111 沒說", content, "沒點名的人照原樣")
+        self.assertIn("甲 沒說，丙 也沒說", content, "其他成員只留名字、@ 一起拿掉")
         self.assertEqual({1111, 2222}, {u.id for u in mentions.users}, "只 @ 發問者與他點名的人")
         self.assertFalse(mentions.everyone or mentions.roles)
 
-    def test_a_name_written_with_at_becomes_one_mention(self):
+    async def test_a_name_written_with_at_becomes_one_mention(self):
         # 問題裡的點名寫成 @名字#尾碼，模型照抄時帶著 @：換回真的 @ 後不能多一個 @
-        self.assertEqual("<@2222> 說吃滷肉飯", lc._anchors_to_mentions("@乙#2222 說吃滷肉飯", {"2222": "乙#2222"}))
+        content, _ = await self._send("@乙#2222 說吃滷肉飯", {"2222": "乙#2222"})
+        self.assertIn("：** <@2222> 說吃滷肉飯", content)
 
-    def test_a_name_copied_with_a_space_after_the_at_becomes_one_mention(self):
+    async def test_a_name_copied_with_a_space_after_the_at_becomes_one_mention(self):
         # 交給 Hermes 的題目在 @ 後面隔了一個空白，模型照抄時帶著：換回真的 @ 後不能留下落單的 @
-        self.assertEqual("<@2222> 說吃滷肉飯",
-                         lc._anchors_to_mentions("@ someone#2222 說吃滷肉飯", {"2222": "someone#2222"}))
+        content, _ = await self._send("@ someone#6666 說吃滷肉飯", {"6666": "someone#6666"})
+        self.assertIn("：** <@6666> 說吃滷肉飯", content)
+
+    async def test_the_bots_anchor_and_numbers_that_are_not_anchors(self):
+        content, _ = await self._send("琇紫#5555 覺得工單 #1234 跟 甲#11112 都不是人", {})
+        self.assertIn("琇紫 覺得工單 #1234 跟 甲#11112 都不是人", content)
 
     async def test_without_named_people_only_the_asker_is_pinged(self):
-        sent = []
-
-        async def send(content, **kwargs):
-            sent.append(kwargs["allowed_mentions"])
-
-        asker = SimpleNamespace(id=1111, mention="<@1111>")
-        interaction = SimpleNamespace(user=asker, followup=SimpleNamespace(send=send))
-        await lc._askai_send(interaction, SimpleNamespace(question="嗨", mention_anchors={}, model="主模型"), "<@3333> 嗨", None, None, None)
-        self.assertEqual([1111], [u.id for u in sent[0].users])
+        _content, mentions = await self._send("<@3333> 嗨", {}, question="嗨")
+        self.assertEqual([1111], [u.id for u in mentions.users])
 
 
 class AskaiMoneyRefusalTests(unittest.IsolatedAsyncioTestCase):

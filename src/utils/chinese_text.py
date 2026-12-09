@@ -2,7 +2,8 @@
 
 架構定位：基礎層（`utils`），依賴標準庫、選裝的 opencc（用到才載入）與記統計用的 `utils.runtime_file`；不認得遊戲名詞、不碰網路。
   上層：搜尋的正規化（`services.search.text`，整段簡轉繁）、讀圖（`llm.retrievers.images.reader`，只換錯的字形）、
-  模型回答送出前（/askai、插話、日記：`model_text`）、主控台 AI 畫面（`model_text_stats`）。
+  模型回答送出前（/askai、插話、乾爹串、日記：`model_text`）、送出前認回覆裡的群友名字（`llm.persona.member_names`：
+  `model_glyphs`）、主控台 AI 畫面（`model_text_stats`）。
 
 介面：
 - `opencc_converter(config)`：照設定檔名（例：`"s2t.json"`）回 OpenCC 轉換器；沒裝 opencc 回 None。同一個設定只載入一次。
@@ -10,6 +11,8 @@
 - `model_text(text, feature=)`：模型寫的回答送出前用。同 `traditional_glyphs`，再把當「麼」用的「么」換成「麼」
   （前一個字在 `MO_BEFORE_YAO`、後一個字不在 `YOUNGEST_AFTER_YAO`）、「干么」換成「幹麼」，並把這則換了幾個字記進
   當天的統計（`settings/runtime/model_text_stats.json`，留 `MODEL_TEXT_STATS_DAYS` 天）。
+- `model_glyphs(text)`：`model_text` 換字的那一步，不記統計。送出前認回覆裡的群友名字時，名單另收一份照它換過的寫法：
+  名字裡的簡體、日文字形在回覆裡已經被 `model_text` 換掉。
 - `model_text_stats(days)`：最近幾天（含今天）每個功能的統計：幾則回答、幾則有換字、共換幾個字。
 - `script_of(ch)`、`is_boundary(text, i)`：字界判斷（漢字與假名、韓文一類，其他文字與數字一類，符號另一類；頭尾、旁邊是
   符號、換了一類就是邊界）。群友名字比對（`llm.persona.member_names`）與夜間資料庫的詞比對共用這一份。
@@ -118,11 +121,15 @@ MODEL_TEXT_STATS_PATH = runtime_path("model_text_stats.json")
 MODEL_TEXT_STATS_DAYS = 30
 
 
+def model_glyphs(text: str) -> str:
+    """`model_text` 換字的那一步：Big5 以外的字形換成繁體、當「麼」用的「么」換成「麼」；不記統計。"""
+    fixed = traditional_glyphs(text)
+    return _yao_as_mo(fixed) if fixed else fixed
+
+
 def model_text(text: str, *, feature: str) -> str:
     """模型寫的回答送出前換掉 Big5 以外的字形與當「麼」用的「么」，並把這則換了幾個字記進當天、這個功能的統計。"""
-    fixed = traditional_glyphs(text)
-    if fixed:
-        fixed = _yao_as_mo(fixed)
+    fixed = model_glyphs(text)
     # 一個字只換成一個字，長度不變，逐字比就是換了幾個
     changed = sum(1 for before, after in zip(text or "", fixed or "") if before != after)
     try:

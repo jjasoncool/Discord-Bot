@@ -13,6 +13,19 @@ Discord 會推送、快取自動更新，不另存資料庫。帳號名在聊天
 （`url_names_member`）的名字檢查讀 bot 匯出的那份
 （`export_name_parts`／`exported_name_parts`，`settings/runtime/member_name_parts.json`，不進版控）。
 bot 啟動後、每小時、有人加入或離開時重新匯出，改暱稱、改自介最慢一小時跟上。
+
+**送出前拿掉錨點的名單**（`anchor_names_from_guild`）跟上面的不同：bot 自己也收（模型會照抄 bot 的錨點），帳號名也收
+（沒有顯示名稱時聊天行的錨點掛的是它），自介、印象的暱稱不收（prompt 裡現有成員的錨點都掛 Discord 名字原樣，查資料庫
+每則多一次）。每個名字另收一份 `model_glyphs` 換過的寫法：送出路都先 `model_text` 換字形才拿錨點，名字裡的簡體、日文字形
+在回覆裡已經換掉了；有假名的行不換，原樣那份照樣對得上。
+
+介面：
+  - `member_names_from_guild(guild)`：每個群友的 Discord 名字（不含 bot）；`display_names` 只取顯示名稱。
+  - `merge_names`／`name_parts`／`names_member`／`match_members`：合併名字、切成比對用的片段、判斷一個詞是不是在叫群友。
+  - `query_names_member(query, parts)`／`url_names_member(url, parts)`：出網的查詢字、網址有沒有夾帶群友。
+  - `name_map_lines(...)`：prompt 裡的「名字對照」。
+  - `export_name_parts`／`exported_name_parts`：給 search-mcp 的名字片段。
+  - `anchor_names_from_guild(guild)`／`strip_reply_anchors(text, guild, mention_ids=)`：送出前拿掉回覆裡的「名字#尾碼」。
 """
 from __future__ import annotations
 
@@ -23,7 +36,7 @@ from urllib.parse import unquote_plus
 from llm.preprocess import person_anchor
 from sys_settings.paths import runtime_path
 from utils import runtime_file
-from utils.chinese_text import is_boundary, script_of
+from utils.chinese_text import is_boundary, model_glyphs, script_of
 
 #: 給 search-mcp 的群友名字片段：bot 寫、search-mcp 讀
 MEMBER_NAME_PARTS_PATH = runtime_path("member_name_parts.json")
@@ -45,6 +58,30 @@ def member_names_from_guild(guild: Any) -> dict[str, list[str]]:
         names = [n for n in (m.display_name, m.nick, m.global_name) if n]
         out[str(m.id)] = list(dict.fromkeys(names))
     return out
+
+
+def anchor_names_from_guild(guild: Any) -> dict[str, list[str]]:
+    """認回覆裡的錨點用：伺服器現在每個成員（含 bot 自己）在 Discord 上的名字：user_id → [顯示名稱, 伺服器暱稱,
+    全域名稱, 帳號名，再接這幾個經 `model_glyphs` 換過、跟原樣不同的寫法]（去重、去空）。只讀 bot 的成員快取，
+    不查資料庫、不打 API；沒有伺服器回空的。"""
+    members = [*(getattr(guild, "members", None) or [])]
+    me = getattr(guild, "me", None)
+    if me is not None:
+        members.append(me)
+    out: dict[str, list[str]] = {}
+    for m in members:
+        names = [n for n in (getattr(m, key, None) for key in ("display_name", "nick", "global_name", "name"))
+                 if isinstance(n, str) and n]
+        out[str(m.id)] = list(dict.fromkeys([*names, *(model_glyphs(n) for n in names)]))
+    return out
+
+
+def strip_reply_anchors(text: str, guild: Any, *, mention_ids: Iterable[Any] = ()) -> str:
+    """送出前拿掉模型寫進回覆的「名字#尾碼」：名字與尾碼都對到伺服器現在的同一個成員才換，`mention_ids` 裡的人換成
+    真的 <@id>、其他人只留名字（規則見 `person_anchor.strip_anchors`）。回覆裡沒有像錨點的地方就不組名單：每則插話都走這裡。"""
+    if not person_anchor.has_anchor(text):
+        return text
+    return person_anchor.strip_anchors(text, anchor_names_from_guild(guild), mention_ids=mention_ids)
 
 
 def merge_names(discord_names: Iterable[str], listed: Iterable[str] = ()) -> list[str]:

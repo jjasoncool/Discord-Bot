@@ -10,6 +10,7 @@
   - model_text 另把當「麼」用的「么」換掉（那么、這么、什么、怎么、这么、是么、好么、對么、对么 → 麼）、
     「干么」換成「幹麼」，換的字算進統計；「么」當「最小的」用的不動（老么、他是么兒、是么妹、這么女、么儿）；
     traditional_glyphs 不換「么」；沒裝 opencc 時「这么」「对么」的么照換
+  - model_glyphs 換的字跟 model_text 一樣（送出前認群友名字要照它換過的寫法比），但不記統計
 
 執行：
     cd src && python -m unittest test.test_chinese_text -v
@@ -27,7 +28,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from utils import chinese_text  # noqa: E402
-from utils.chinese_text import model_text, model_text_stats, opencc_converter, traditional_glyphs  # noqa: E402
+from utils.chinese_text import model_glyphs, model_text, model_text_stats, opencc_converter, traditional_glyphs  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 HAS_OPENCC = opencc_converter("s2t.json") is not None
@@ -114,6 +115,14 @@ class ModelTextTest(unittest.TestCase):
         now = datetime(2026, 11, 26, 9, tzinfo=APP_TZ)
         self.assertEqual(list(model_text_stats(5, now=now)), ["2026-11-22", "2026-11-26"])
         self.assertEqual(model_text_stats(1, now=now)["2026-11-26"]["diary"], {"replies": 1, "fixed": 1, "chars": 1})
+
+    def test_model_glyphs_changes_the_same_characters_without_counting(self):
+        texts = ["那么強，你干么啦", "他是么兒", "沒問題"] + (["装備反撃", "小鸟"] if HAS_OPENCC else [])
+        with mock.patch.object(chinese_text, "_record_model_text") as record:
+            glyphs = [model_glyphs(text) for text in texts]
+            record.assert_not_called()
+        self.assertEqual([model_text(text, feature="askai") for text in texts], glyphs)
+        self.assertEqual("", model_glyphs(""))
 
     def test_a_stats_file_that_cannot_be_written_still_returns_the_fixed_text(self):
         with mock.patch.object(chinese_text.runtime_file, "save", side_effect=OSError("disk full")), \

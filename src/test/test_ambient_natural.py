@@ -3,7 +3,7 @@
 覆蓋的新行為：
   1. chat_line 每行編號 + thread_map（模型要靠編號表態「我在接哪一條線」）；純圖訊息沒人回覆也成行 `(圖)`、
      其他沒有文字的訊息照舊跳過
-  2. `_parse_line_choice`：從模型輸出剝出 `#N` 錨點
+  2. `_parse_line_choice`：從模型輸出剝出 `#N` 錨點；編號前面夾了旁白時旁白丟掉、不貼出去
   3. `_passes_content_gate`：內容閘改看整段 burst 的單則判定
   4. ambient_hooks 結構鉤子：懸空問句／獨白／冷場／對話正熱／聊完停頓
      （**人數不當判準**——那是語意問題，留給模型的第一關）
@@ -369,6 +369,23 @@ class ParseLineChoiceTests(unittest.TestCase):
 
     def test_hash_inside_text_not_treated_as_choice(self):
         self.assertEqual((None, "這款遊戲 #1 好玩"), _parse_line_choice("這款遊戲 #1 好玩"))
+
+    def test_narration_before_number_is_dropped(self):
+        # 模型先交代要接哪則、再另起一行給編號：旁白不能跟著貼出去
+        raw = "掛在最新那則：\n\n#15\n劇本都攤在檯面上了，剩下的當然只剩滑手機等上線啊。"
+        self.assertEqual((15, "劇本都攤在檯面上了，剩下的當然只剩滑手機等上線啊。"), _parse_line_choice(raw))
+
+    def test_blank_lines_do_not_count_toward_the_limit(self):
+        # 第 3 個非空行還算，空行不佔名額
+        self.assertEqual((5, "內容"), _parse_line_choice("旁白一\n\n旁白二\n\n#5\n內容"))
+
+    def test_number_alone_after_third_line_not_treated_as_choice(self):
+        raw = "第一句\n第二句\n\n第三句\n#4\n第四句"
+        self.assertEqual((None, raw), _parse_line_choice(raw))
+
+    def test_hash_inside_later_line_not_treated_as_choice(self):
+        raw = "先講一句\n這款遊戲 #1 好玩"
+        self.assertEqual((None, raw), _parse_line_choice(raw))
 
 
 class ImageMarkerTests(unittest.TestCase):

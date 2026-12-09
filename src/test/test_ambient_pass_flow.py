@@ -7,6 +7,8 @@
 另守：查詢工具有就交給模型（一輪、插話的提醒、不退回不帶工具的呼叫），沒有就跟原本一樣；今天的日期一起送；
 被 @ 才有輸出上限；夾著工具呼叫原文的回答不送；回覆超過 Discord 上限只送第一段、回覆不 @ 任何人；
 用到 Claude 網搜備援的回覆最後附一行來源（太長先截話、留住來源），插話紀錄留原句；SearXNG 查到的不附；
+模型照抄的「名字#尾碼」送出前只留名字（認整個伺服器的成員加 bot 自己，不只這一輪講過話的），插話紀錄記的也是拿掉後的
+（參考句與日記從紀錄裡挑，留著會被學回去）；不是任何人尾碼的編號照留；
 最新這則 @ 的人要傳進人物卡檢索與回憶對象（給模型看的文字已把 @ 換成名字，從那裡抓不到）。
 一輪最多給模型 3 張圖（動圖算一張、最多 1 張，那張照樣帶全部的幀），收滿或抓不到兩張就不再抓（手上已有的照收，沒去抓的照樣標沒抓到）：最新那則 → 被回覆那則 →
 回覆鏈再往前（只追一小時內、最多 6 則，近的優先）→ 這則打了 @ 的人一小時內貼的圖（被點名或在問圖才收；@ 她、@ 自己、
@@ -2087,6 +2089,27 @@ class PassFlowTests(unittest.TestCase):
         (sent,), _kwargs = msg.reply.await_args
         self.assertEqual("今天會下雨喔\n-# 來源：<https://a.example/1> <https://b.example/2>", sent)
         self.assertEqual("今天會下雨喔", self.record_interaction.await_args.kwargs["reply"], "插話紀錄留原句（參考句從那裡挑）")
+
+    def test_copied_anchors_are_stripped_from_what_is_sent_and_what_is_recorded(self):
+        self.enterContext(mock.patch.object(ambient_reply.person_anchor, "_extended", {}))
+        self._model_says("@琇紫#5848 在這；阿明#7777 沒講話也認得，工單 #1111 不動")
+        msg = _message()
+        msg.guild.members = [SimpleNamespace(id=123456789012347777, display_name="阿明", name="ming")]
+        self._run(msg, directed=True)
+        (sent,), _kwargs = msg.reply.await_args
+        self.assertEqual("琇紫 在這；阿明 沒講話也認得，工單 #1111 不動", sent)
+        self.assertEqual(sent, self.record_interaction.await_args.kwargs["reply"], "插話紀錄記的是拿掉錨點後的")
+
+    def test_anchors_are_taken_out_after_the_glyphs_are_fixed(self):
+        # 模型把繁體名字寫成簡體再照抄尾碼：先換字形，才對得上名單裡的原名
+        self.enterContext(mock.patch.object(ambient_reply.person_anchor, "_extended", {}))
+        self.enterContext(mock.patch.object(ambient_reply, "model_text", lambda text, *, feature: text.replace("这", "這")))
+        self._model_says("这位#3333 說得對")
+        msg = _message()
+        msg.guild.members = [SimpleNamespace(id=123456789012343333, display_name="這位", name="zw")]
+        self._run(msg, directed=True)
+        (sent,), _kwargs = msg.reply.await_args
+        self.assertEqual("這位 說得對", sent)
 
     def test_a_reply_from_searxng_results_has_no_source_line(self):
         self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=[{"result_urls": ["https://s.example"]}])
