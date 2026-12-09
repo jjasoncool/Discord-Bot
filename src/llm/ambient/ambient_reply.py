@@ -1569,18 +1569,40 @@ async def _record_ambient_interaction(
 
 
 _LINE_CHOICE_RE = re.compile(r"^#(\d{1,3})[ \t]*\r?\n?")
+# 開頭不是編號時，只認前幾個非空行裡「整行只有 `#N`」的那一行：句中的 `#1`、更後面的行多半是正文
+_LINE_CHOICE_ALONE_RE = re.compile(r"#(\d{1,3})")
+_LINE_CHOICE_SEARCH_LINES = 3
+
+
+def _split_line_choice(text: str) -> tuple[Optional[int], str, str]:
+    """同 `_parse_line_choice`，多回編號前面被丟掉的那段旁白：(編號或 None, 旁白, 其餘內容)。"""
+    m = _LINE_CHOICE_RE.match(text)
+    if m:
+        return (int(m.group(1)), "", text[m.end():].strip())
+    offset = 0
+    seen = 0
+    for line in text.splitlines(keepends=True):
+        if line.strip():
+            seen += 1
+            if seen > _LINE_CHOICE_SEARCH_LINES:
+                break
+            alone = _LINE_CHOICE_ALONE_RE.fullmatch(line.strip())
+            if alone:
+                return (int(alone.group(1)), text[:offset].strip(), text[offset + len(line):].strip())
+        offset += len(line)
+    return (None, "", text)
 
 
 def _parse_line_choice(text: str) -> tuple[Optional[int], str]:
     """從模型輸出剝出開頭的 `#N`（它宣告要接的那一則），回 (編號或 None, 其餘內容)。
 
-    容錯 `#12`、`#12\\n內容`、`#12 內容` 三種寫法；沒給編號就回 (None, 原文)——模型偶爾
-    會忘記格式，不該因此丟棄整則回覆，退回舊的裸送行為即可。
+    容錯 `#12`、`#12\\n內容`、`#12 內容` 三種寫法；開頭不是編號、但前 3 個非空行裡有一行
+    整行只有 `#N`（例：「掛在最新那則：\\n\\n#15\\n內容」）時照那行當選行，那行之前的字全部丟掉：
+    那是模型交代它要接哪則的旁白，貼出去就是把格式說明講給群友聽。沒給編號就回 (None, 原文)——
+    模型偶爾會忘記格式，不該因此丟棄整則回覆，退回舊的裸送行為即可。
     """
-    m = _LINE_CHOICE_RE.match(text)
-    if not m:
-        return (None, text)
-    return (int(m.group(1)), text[m.end():].strip())
+    choice, _preamble, rest = _split_line_choice(text)
+    return (choice, rest)
 
 
 # 沉默哨符的寬鬆比對：大小寫、全形括號、圓括號都吃。漏判一次的代價是把 [Pass] 當成
@@ -2076,7 +2098,11 @@ async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tupl
 
     # 模型第一行宣告「我在接第幾則」→ 剝出來當 reply 錨點，其餘才是要講的話
     raw_reply = (result.reply or "").strip()
-    line_choice, reply = _parse_line_choice(raw_reply)
+    line_choice, preamble, reply = _split_line_choice(raw_reply)
+    if preamble:
+        # 編號前面夾了旁白：已經丟掉，記下來看模型多常這樣寫
+        logger.info("ambient 選行編號不在開頭，丟掉前面的字 trace=%s #%s：%r",
+                    inputs.trace_id, line_choice, preamble[:80])
     if result.error_kind:
         outcome = f"error:{result.error_kind}"
     elif has_tool_call_text(raw_reply):
