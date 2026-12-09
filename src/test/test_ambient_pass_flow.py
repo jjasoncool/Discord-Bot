@@ -16,7 +16,8 @@
 他貼的圖才往前讀一次頻道，幾個人沒圖也只讀一次、只找沒圖的人、連聊天紀錄最多到觸發那則之前第 tagged_history_limit 則、
 剛好一小時前的也算，聊天紀錄裡的先收、收滿了不讀、讀不到照常回話，清單寫成更早的一則）→ 發話的人緊接在前面連著貼的圖
 （沒人回覆也收；中間換人講話、超過一小時就不算；bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖
-（近的優先；沒人回覆的不收）。
+（近的優先；沒人回覆的不收）→ 聊天紀錄裡的行回覆的、已經捲出聊天紀錄的圖（一小時內、發話的人有參與；
+只看 Discord 跟著回覆附上的那則，不另外讀；bot 的自動轉貼不算有人回覆）。
 被人回覆過的圖要發話的人有參與才收（他貼的、他回覆過、或回覆過別人對它的回覆）；被點名時，他這句話在問圖也算，
 只是叫它、講別的事不算；他剛貼的、他 @ 的人貼的有圖（沒抓到也算）就不算，他這則、他回覆的那則的圖沒抓到照樣算。
 自發插話的圖片清單：一張圖只拿來回貼它、回覆過它、沿著回覆接著講，或 @ 了貼它的人。
@@ -32,7 +33,8 @@
 真的抓網址的那一層（`vision_image.fetch`）預設換成記下來、回抓不到的假函式：哪個測試忘了換也不會連外網；要抓得到的測試自己換 `self.network`。
 被回覆那則、最新那則的圖（附件、連結預覽）抓不到時，在那則後面標「（這張圖沒抓到）」，模型才不會自己編看不到的理由；
 被回覆那則不在聊天紀錄裡、它貼的圖被名額擋下時，在它後面講沒看到（在聊天紀錄裡的照清單講、沒抓到的照「沒抓到」講，都不重複）；
-聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）抓不到時，在最新那則後面講是誰幾點貼的、怎麼找到的、那則寫什麼。
+聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的、聊天紀錄裡的行回覆的）抓不到時，在最新那則後面講是誰幾點貼的、
+怎麼找到的、聊天紀錄裡哪幾行回覆它、那則寫什麼。
 有附圖就給圖片清單：每張是誰、在哪一則貼的（發問的這則／聊天紀錄第幾行／更早的一則）、動圖是同一張的幾幀、
 預覽與貼文的圖不說成群友貼的、聊天紀錄裡哪幾行的圖沒附；沒附圖就沒有清單。
 被點名時才帶這個頻道最近被刪的訊息（查觸發那則所在的頻道；最新那句、被回覆那句、最近幾行聊天交去判斷有沒有人問），
@@ -877,6 +879,108 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message("這張在笑什麼"), directed=True)
         self.assertEqual(["THEIRS"], self._generate_kwargs()["images"])
         self.assertIn("att://6002/0", self.fetched)
+
+    # ── 聊天紀錄裡的行回覆的、已經捲出聊天紀錄的圖 ──
+    def _scrolled_out(self, mid, minutes_ago, *, author_id=SPEAKER, text=""):
+        return _message(text, author_id=author_id, mid=mid, attachments=[_att(mid)],
+                        created_at=NOW - timedelta(minutes=minutes_ago))
+
+    def _replying(self, target, text, *, mid, minutes_ago, author_id=BYSTANDER, resolved=True):
+        """聊天紀錄裡回覆 `target` 的一行；`resolved` 是 Discord 跟著回覆附上的那份（False＝沒附上）。"""
+        attached = target if resolved is True else (resolved or None)
+        return _message(text, mid=mid, author_id=author_id, created_at=NOW - timedelta(minutes=minutes_ago),
+                        reference=SimpleNamespace(message_id=target.id, resolved=attached))
+
+    def test_his_scrolled_out_picture_comes_along_with_the_one_he_replied_to(self):
+        # 實例：甲貼統計卡、乙回覆它「我很常語音啊」；乙自己那張已經捲出聊天紀錄，聊天紀錄裡另有兩行回覆它。
+        # 手上只有甲那張時，模型把甲卡上的數字講成乙的
+        his = self._scrolled_out(5990, 12)
+        theirs = self._said("", 6000, 4, image=True)
+        self.window = [self._replying(his, "你這也太多", mid=5995, minutes_ago=10),
+                       self._replying(his, "前 2%", mid=5996, minutes_ago=8), theirs]
+        self.images.update({5990: ["HIS"], 6000: ["THEIRS"]})
+        self.replied = theirs
+        self._run(_message("我很常語音啊", reference=SimpleNamespace(message_id=6000, resolved=theirs)))
+        self.assertEqual(["THEIRS", "HIS"], self._generate_kwargs()["images"], "他回覆的那張先，再來是捲出去的那張")
+        line = self._list()[2]
+        self.assertTrue(line.startswith("・第 2 張：更早的一則（不在上面的聊天紀錄裡），某人#"), line)
+        self.assertIn("#1、#2 回覆的就是這張", line)
+        self.assertEqual([], self.history_calls, "不讀頻道")
+
+    def test_scrolled_out_pictures_are_taken_nearest_first(self):
+        older, newer = self._scrolled_out(5980, 30), self._scrolled_out(5990, 20)
+        self.window = [self._replying(older, "第一張", mid=5995, minutes_ago=10),
+                       self._replying(newer, "第二張", mid=5996, minutes_ago=9)]
+        self.images.update({5980: ["OLDER"], 5990: ["NEWER"]})
+        self._run(_message("我很常語音啊"))
+        self.assertEqual(["NEWER", "OLDER"], self._generate_kwargs()["images"])
+
+    def test_a_scrolled_out_picture_he_replied_to_in_the_chat_comes_along(self):
+        old = self._scrolled_out(5990, 12, author_id=EARLIER_AUTHOR)
+        self.window = [self._replying(old, "這張好扯", mid=5995, minutes_ago=10, author_id=SPEAKER),
+                       self._said("換個話題", 5996, 5)]
+        self.images[5990] = ["OLD"]
+        self._run(_message("我還在想剛剛那張"))
+        self.assertEqual(["OLD"], self._generate_kwargs()["images"])
+
+    def test_scrolled_out_pictures_that_do_not_count_are_left_out(self):
+        # 他沒參與的、超過時限的、Discord 沒附上或已刪的都不收，也不另外讀
+        limit = ambient_reply._SETTINGS.reply_chain_image_max_age_seconds / 60
+        others = self._scrolled_out(5990, 12, author_id=EARLIER_AUTHOR)
+        too_old = self._scrolled_out(5990, limit + 1)
+        unattached = self._scrolled_out(5990, 12)
+        deleted = discord.DeletedReferencedMessage(discord.MessageReference(message_id=5990, channel_id=CHANNEL_ID))
+        cases = {"他沒參與": (others, True), "超過時限": (too_old, True), "沒附上": (unattached, False),
+                 "已刪": (unattached, deleted)}
+        for name, (target, resolved) in cases.items():
+            with self.subTest(name):
+                self.llm.generate_reply.reset_mock()
+                self.tracker.update(last_ts=0.0, hour_count=0)     # 自發插話的冷卻
+                self.fetched.clear()
+                self.looked_up.clear()
+                self.by_id[5990] = target
+                self.window = [self._replying(target, "你這也太多", mid=5995, minutes_ago=10, resolved=resolved)]
+                self.images[5990] = ["OLD"]
+                self._run(_message("我很常語音啊"))
+                self.assertIsNone(self._generate_kwargs()["images"])
+                self.assertNotIn("att://5990/0", self.fetched)
+                self.assertEqual([7001], self.looked_up, "只查觸發那則回覆的")
+                self.assertEqual([], self.history_calls)
+
+    def test_the_bots_link_repost_does_not_count_as_someone_replying_to_a_scrolled_out_picture(self):
+        # 他貼連結＋圖、bot 自動轉貼（用回覆送），原訊息已經捲出聊天紀錄：沒人在講它，不收
+        his = self._scrolled_out(5990, 12, text="https://x.com/a/status/1")
+        repost = _message("https://fixupx.com/a/status/1", author_id=BOT_ID, mid=5991,
+                          created_at=NOW - timedelta(minutes=12), reference=SimpleNamespace(message_id=5990, resolved=his))
+        repost.author.bot = True
+        self.window = [repost, self._said("晚餐吃什麼", 5996, 5)]
+        self.images[5990] = ["HIS"]
+        self._run(_message("我回來了"))
+        self.assertIsNone(self._generate_kwargs()["images"])
+        self.assertNotIn("att://5990/0", self.fetched)
+
+    def test_scrolled_out_pictures_come_after_the_ones_in_the_chat_and_share_the_limit(self):
+        his = self._scrolled_out(5980, 30)
+        self.window = [self._replying(his, "你這也太多", mid=5985, minutes_ago=25)]
+        for n in range(3):   # 聊天紀錄裡三張他回覆過的圖
+            picture = self._said("", 6000 + 2 * n, 20 - 2 * n, image=True)
+            self.images[picture.id] = [f"P{n}"]
+            self.window += [picture, self._replying(picture, "笑死", mid=6001 + 2 * n, minutes_ago=19 - 2 * n,
+                                                    author_id=SPEAKER)]
+        self.images[5980] = ["HIS"]
+        self._run(_message("你們在笑什麼"))
+        self.assertEqual(["P2", "P1", "P0"], self._generate_kwargs()["images"])
+        self.assertNotIn("att://5980/0", self.fetched)
+
+    def test_a_scrolled_out_picture_that_failed_to_download_is_named_after_the_latest_message(self):
+        his = self._scrolled_out(5990, 12, text="我的年度統計")      # 沒列在 images：抓不到
+        self.window = [self._replying(his, "你這也太多", mid=5995, minutes_ago=10)]
+        self._run(_message("我很常語音啊"))
+        kw = self._generate_kwargs()
+        self.assertIsNone(kw["images"])
+        self.assertIn("att://5990/0", self.fetched)
+        self.assertIn("（更早的一則（不在上面的聊天紀錄裡），某人#", kw["chat_context"][-1])
+        self.assertIn("貼的圖沒抓到，你沒看到：聊天紀錄 #1 回覆的就是這張；那則寫「我的年度統計」）", kw["chat_context"][-1])
 
     # ── 這則 @ 了人：被點名或在問圖時收那些人一小時內貼的圖 ──
     def _posted_by_mentioned(self, *, mid=6100, minutes_ago=10):

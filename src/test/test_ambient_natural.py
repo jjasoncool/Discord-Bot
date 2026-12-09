@@ -120,12 +120,12 @@ class LineNumberingTests(unittest.TestCase):
         self.assertTrue(lines[0].endswith(" ↩(較早)"), lines[0])
 
     def test_reply_to_outside_window_names_who_was_replied_to(self):
-        """被回的在視窗外：寫出是誰的、是不是圖。只寫「較早」時，模型容易把這句的「你」安到旁邊正在講話的人身上。"""
+        """被回的在視窗外：寫出是誰說的、回的是不是他貼的圖（寫「誰的圖」會讀成圖裡的東西是他的）。只寫「較早」時，模型容易把這句的「你」安到旁邊正在講話的人身上。"""
         earlier = _msg("", mid=999, author_name="阿明", author_id=111122223333444455, attachments=("a.png",))
         reply = _msg("這是你的嗎", mid=5, ref_id=999)
         reply.reference.resolved = earlier
         lines, _ = _fetch([reply])
-        self.assertTrue(lines[0].endswith(" ↩(較早：阿明#4455 的圖)"), lines[0])
+        self.assertTrue(lines[0].endswith(" ↩(較早：阿明#4455 貼的圖)"), lines[0])
 
     def test_reply_to_own_earlier_message_is_marked_as_self(self):
         earlier = _msg("我之前說的", mid=999, author_name="琇紫", author_id=9999)
@@ -156,7 +156,7 @@ class LineNumberingTests(unittest.TestCase):
         far = _msg("這是你的嗎", mid=6, ref_id=999)
         far.reference.resolved = _msg("", mid=999, author_name="阿明", author_id=111122223333444455,
                                       attachments=("a.png",))
-        self.assertEqual(" ↩(較早：阿明#4455 的圖)", reply_suffix(far, tmap))
+        self.assertEqual(" ↩(較早：阿明#4455 貼的圖)", reply_suffix(far, tmap))
         self.assertEqual("", reply_suffix(_msg("沒回誰", mid=7), tmap))
 
     def test_empty_message_skipped_and_does_not_consume_number(self):

@@ -51,15 +51,16 @@
 - 圖照收圖表的順序收（`gather_pictures`），收滿就停：最新那則 → 被回覆那則 → 回覆鏈再往前（時限與層數有上限；
   鏈上是它自己的話，先收它當時對著講的那一則）→ 這則打了 @ 別人（不算 bot、自己）、而且被點名或在問圖時，那些人
   時限內貼的圖（聊天紀錄裡、前面收到的都沒有他的圖，就再往前讀一次，則數有上限）→ 發話的人緊接在前面連著貼的圖
-  （bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖，都是近的優先；同一則裡群友自己貼的圖（附件與貼成網址的圖）
-  先、貼文表情與預覽上的圖後。
+  （bot 替他轉的連結不算換人）→ 聊天紀錄裡被人回覆過的圖 → 聊天紀錄裡的行回覆的、已經捲出聊天紀錄的圖（時限內；只看
+  Discord 跟著回覆附上的那則，不另外讀），都是近的優先；同一則裡群友自己貼的圖（附件與貼成網址的圖）先、貼文表情與
+  預覽上的圖後。捲出去的那張也收：幾個人拿各自的圖互相比時手上只有其中一張，模型會把那張安到回覆它的人頭上。
 - 聊天紀錄裡被人回覆過的圖只收發話的人有參與的（他貼的，或他用回覆接著講過）：別人在講、他沒參與的圖一旦在手上，
   回他的話就會混進那張圖的內容。被點名時多一種算數：他這句話在問圖（「上面那張是什麼」，常常沒用回覆功能），
   而且前面沒收到任何圖（他這則、他回覆的那則、回覆鏈上的；沒抓到也算沒有），他剛貼的、他 @ 的人在聊天紀錄裡貼的
-  也都沒有圖（這兩種看有沒有貼，沒抓到也算有）；往前讀到的他 @ 的人的圖不擋，抓到的話名額內兩張都附。一張都沒附、
-  聊天紀錄裡卻有圖時，在最新那則後面講明那些圖沒看到；聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）的圖
-  沒抓到也在那裡講。被回覆那則不在聊天紀錄裡、貼的圖這次沒附時，在它後面講明沒看到：那則的字在提示詞裡，不講的話
-  模型以為看過那張圖。
+  也都沒有圖（這兩種看有沒有貼，沒抓到也算有）；往前讀到的他 @ 的人的圖不擋，抓到的話名額內兩張都附。捲出聊天紀錄的
+  那幾張一律要他有參與。一張都沒附、聊天紀錄裡卻有圖時，在最新那則後面講明那些圖沒看到；聊天紀錄外那幾則（回覆鏈
+  再往前的、被 @ 的人更早貼的、聊天紀錄裡的行回覆的）的圖沒抓到也在那裡講。被回覆那則不在聊天紀錄裡、貼的圖這次
+  沒附時，在它後面講明沒看到：那則的字在提示詞裡，不講的話模型以為看過那張圖。
   一輪最多 `image_max_pictures` 張，動圖算一張、最多 `image_max_animated` 張；抓不到 `image_max_misses` 張就不再抓，
   之後沒去抓的也照沒抓到講。
 
@@ -800,7 +801,7 @@ _CHAIN = "chain"        # 回覆鏈再往前的
 _SEEN = "seen"          # 回覆鏈上它自己的話，當時是看了這則才講的
 _TAGGED = "tagged"      # 這則打了 @ 的人貼的
 _OWN = "own"            # 發話的人緊接在前面連著貼的（先貼圖、下一則才打字）
-_WINDOW = "window"      # 聊天紀錄視窗裡被人回覆過的
+_WINDOW = "window"      # 聊天紀錄視窗裡被人回覆過的，與聊天紀錄裡的行回覆的、在聊天紀錄之前的
 
 
 def _new_budget() -> PictureBudget:
@@ -881,8 +882,7 @@ def _picture_origin(
         what = f"{posted} 那則裡 X 貼文或表情貼圖的圖"
 
     clues: list[str] = [pic.clue] if pic.clue else []
-    replied_by = [f"#{no}" for no, m in sorted(thread_map.items())
-                  if getattr(getattr(m, "reference", None), "message_id", None) == source.id]
+    replied_by = _replied_by(source.id, thread_map)
     if directed and getattr(getattr(trigger, "reference", None), "message_id", None) == source.id:
         replied_by.append("發問的這則")
     if replied_by and pic.kind == ATTACHED:
@@ -900,6 +900,11 @@ def _picture_origin(
     return f"{where}，{what}" + (f"（{'；'.join(clues)}）" if clues else "")
 
 
+def _replied_by(message_id: int, thread_map: dict) -> list[str]:
+    """聊天紀錄裡用回覆指到這則的那幾行的編號（`#N`），舊到新。"""
+    return [f"#{no}" for no, m in sorted(thread_map.items()) if _reference_id(m) == message_id]
+
+
 def _found_by(role: str, directed: bool) -> str:
     """這張是怎麼找到的那句線索（回覆鏈、@ 的人、他剛貼的）；其他回空字串。"""
     if role == _CHAIN:
@@ -912,7 +917,8 @@ def _found_by(role: str, directed: bool) -> str:
 
 
 def _missed_earlier(got: Gathered, trigger: discord.Message, thread_map: dict, directed: bool) -> list[str]:
-    """聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的）有圖沒抓到時，接在最新那則後面的說明，一則一句。
+    """聊天紀錄外那幾則（回覆鏈再往前的、被 @ 的人更早貼的、聊天紀錄裡的行回覆的）有圖沒抓到時，接在最新那則後面的說明，
+    一則一句。
 
     那幾則不在提示詞裡，沒抓到又不講，模型不知道有這張圖，會把手上別的圖當成他問的那張，或自己編。最新那則、被回覆
     那則的沒抓到各自標在後面，聊天紀錄裡的照「這次沒附」講，這裡不重複。
@@ -923,7 +929,9 @@ def _missed_earlier(got: Gathered, trigger: discord.Message, thread_map: dict, d
     for source in got.sources:
         if not source.missed or source.role in (_TRIGGER, _REPLIED) or source.message.id in in_window:
             continue
+        replied_by = _replied_by(source.message.id, thread_map)
         clues = [clue for clue in (source.clue, _found_by(source.role, directed),
+                                   f"聊天紀錄 {'、'.join(replied_by)} 回覆的就是這張" if replied_by else "",
                                    said_clue(semantic_message_text(source.message))) if clue]
         count = "圖" if source.missed == 1 else f" {source.missed} 張圖"
         notes.append(f"（更早的一則（不在上面的聊天紀錄裡），{posted_by(source.message, APP_TZ, self_id)} 貼的{count}"
@@ -1155,8 +1163,10 @@ def _took_part(person_id: int, picture: discord.Message, trigger: discord.Messag
     return False
 
 
-def _discussed(trigger: discord.Message, thread_map: dict, got: Gathered, *, asking: bool) -> list[discord.Message]:
-    """聊天紀錄視窗裡被人回覆過的訊息，近的優先；收圖表上排在發話的人剛貼的那組後面，輪到才算。收過的、沒圖的由執行器跳過。
+def _discussed(trigger: discord.Message, thread_map: dict, got: Gathered, *, asking: bool,
+               since: datetime) -> list[discord.Message]:
+    """聊天紀錄視窗裡被人回覆過的訊息，近的優先，再接聊天紀錄裡的行回覆的、在聊天紀錄之前的那幾則
+    （`_replied_before_window`）；收圖表上排在發話的人剛貼的那組後面，輪到才算。收過的、沒圖的由執行器跳過。
 
     有人回覆代表大家正在講它；沒人理的圖不收，洗版的圖才不會佔掉名額。自發插話時，被回覆過的圖還要發話的人有參與
     才收（見 `_took_part`）：實例是甲貼圖、乙回覆它，五分鐘後丙自己貼了一張再講兩句，手上卻只有甲那張，
@@ -1166,6 +1176,7 @@ def _discussed(trigger: discord.Message, thread_map: dict, got: Gathered, *, ask
     別人在講的，回答反而可能把別人那張講成他問的那張；沒抓到的那幾行照「這次沒附」講。往前讀到的他 @ 的人的圖（抓到、
     沒抓到都一樣）不擋別人在講的：「上面那張」通常指聊天紀錄裡看得到的那張，往前找到的只是推測；抓到的話名額內兩張
     都附、清單寫明各是誰的、怎麼找到的，比猜錯一張好；沒抓到時別人在講的那張照收，照樣講更早那張沒看到。
+    聊天紀錄之前的那幾則排在聊天紀錄裡的後面、`asking` 也不放寬：「上面那張」指的是看得到的那張。
     """
     in_window = {m.id for m in thread_map.values()}
 
@@ -1176,8 +1187,31 @@ def _discussed(trigger: discord.Message, thread_map: dict, got: Gathered, *, ask
     sources = [source for source in got.sources if not found_earlier(source.role, source.message)]
     asking = asking and not pictures and not any(source.role in (_TAGGED, _OWN) for source in sources)
     replied_to = {_reference_id(m) for m in (*thread_map.values(), trigger)}
-    return [m for m in _thread_newest(thread_map)
-            if m.id in replied_to and (asking or _took_part(trigger.author.id, m, trigger, thread_map))]
+    in_view = [m for m in _thread_newest(thread_map)
+               if m.id in replied_to and (asking or _took_part(trigger.author.id, m, trigger, thread_map))]
+    return [*in_view, *_replied_before_window(trigger, thread_map, since)]
+
+
+def _replied_before_window(trigger: discord.Message, thread_map: dict, since: datetime) -> list[discord.Message]:
+    """聊天紀錄裡的行用回覆指到、在聊天紀錄之前的訊息，近的優先；只收 `since` 之後、發話的人有參與的（`_took_part`）。
+
+    實例：幾個人各貼自己的統計卡，一人回覆別人那張講自己，自己那張已經捲出聊天紀錄；手上只有別人那張時，模型把那張的
+    數字講成他的。兩張都在手上才比得出各是誰的。要他有參與，理由同 `_discussed`：別人在講的舊圖混進來比沒附糟。
+    只看 Discord 跟著回覆一起附上的那則（`reference.resolved`），不另外讀：沒附上的、已刪的（只剩 id）就不收。
+    bot 的自動轉貼也是用回覆送的，但不是有人在講那則，不算。
+    """
+    in_window = {m.id for m in thread_map.values()}
+    earlier: dict[int, discord.Message] = {}
+    for m in thread_map.values():
+        if is_link_repost(m):
+            continue
+        target = getattr(getattr(m, "reference", None), "resolved", None)
+        posted_at = getattr(target, "created_at", None)
+        if posted_at is None or posted_at < since or target.id in in_window:
+            continue
+        if _took_part(trigger.author.id, target, trigger, thread_map):
+            earlier[target.id] = target
+    return sorted(earlier.values(), key=lambda m: m.created_at, reverse=True)
 
 
 # per-channel 序列處理狀態：同頻道同時只有一個 ambient 在跑。生成期間進來的訊息不平行觸發，
@@ -1936,8 +1970,8 @@ async def _gather_inputs(
     latest_preview = PictureSource(message, _TRIGGER, PREVIEW, remote=latest_previews)
     # 先收最新那則的（貼的圖已經收了），再收被回覆那則的；同一則裡群友自己貼的圖先、貼文表情與預覽上的圖後。
     # 還有名額再補跟這則有關的圖：沿回覆鏈往前，再來是他 @ 的人貼的（聊天紀錄裡、前面都沒有就往前讀一次）、
-    # 發話的人剛貼的、聊天紀錄裡被人回覆過的。是哪一則的圖由圖片清單講。回覆鏈、他 @ 的人貼的、他剛貼的只看時限內的：
-    # 話題可能早就換了
+    # 發話的人剛貼的、聊天紀錄裡被人回覆過的、聊天紀錄裡的行回覆的舊圖。是哪一則的圖由圖片清單講。回覆鏈、他 @ 的人貼的、
+    # 他剛貼的、舊圖只看時限內的：話題可能早就換了
     since = message.created_at - timedelta(seconds=_SETTINGS.reply_chain_image_max_age_seconds)
     newest = _thread_newest(thread_map)
     # 等完才長出來的貼成網址的圖：前面沒收到就在這裡收（收過的照同一個鍵跳過）
@@ -1956,9 +1990,9 @@ async def _gather_inputs(
         # 照原貼者認人：bot 替他轉的連結不算有人插話
         PictureGroup(_OWN, own_run(newest, message.author.id, since=since)),
         # 被點名、字面在問圖、前面沒收到圖、他 @ 的人在聊天紀錄裡與他剛貼的也都沒有圖：他問的多半是聊天紀錄裡別人正在講的那張
-        # （見 `_discussed`）
+        # （見 `_discussed`）。聊天紀錄裡的行回覆的、已經捲出去的圖接在後面
         PictureGroup(_WINDOW, lambda so_far: _discussed(
-            message, thread_map, so_far, asking=directed and asks_about_a_picture(message.content or ""))),
+            message, thread_map, so_far, asking=directed and asks_about_a_picture(message.content or ""), since=since)),
     ])
     pics = got.pictures
 
