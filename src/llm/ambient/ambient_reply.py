@@ -33,8 +33,10 @@
   （system 段一變整份快取都可能重讀）。輸出夾著工具呼叫的原文一律當 [PASS]，不會貼進群裡。
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
 - 生成失敗那一輪就略過、不重試；連續失敗到 `failure_alert_after` 輪通知群主一次，成功一次就解除（逾時與撞長度上限不算）。
-- 回覆超過 Discord 一則的上限就切成幾則接著發：只有第一則掛回覆，來源小字在最後一則；插話紀錄（按讚、接話）照第一則，
-  她講完話的時刻照最後一則（`_fetch_after` 才補抓得到送到一半進來的 @ 之後她講的）。用回覆送出時也不 @ 任何人。
+- 回覆超過 Discord 一則的上限：被點名（含接續）切成幾則接著發，有人在等這個回答、長度已有輸出上限擋著；只有第一則
+  掛回覆，來源小字在最後一則；插話紀錄（按讚、接話）照第一則，她講完話的時刻照最後一則（`_fetch_after` 才補抓得到
+  送到一半進來的 @ 之後她講的）。自發插話只送第一段、來源小字接在後面：沒人問卻寫到超過一則，多半是模型在打轉，
+  連發會洗版；截在送出之前，插話紀錄記的就是貼出去的那段。用回覆送出時也不 @ 任何人。
 - 回 bot 的自動轉貼不算在叫它（那是群友對影片、對原貼者的反應）；內文真的打了 @ 它才算。
 - 這一輪的觸發那則可能是一陣子以前的（排隊等著回的 @、上一輪生成時進來的那則）：那則之後她又講過話、或那則已經
   過了一段時間，就再抓它之後的訊息接在聊天紀錄後面（`_fetch_after`），她才看得到自己剛說的話。
@@ -167,8 +169,8 @@ from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettin
 from utils.utils import ChannelConfig
 from utils.background_tasks import spawn
 from utils.chinese_text import model_text
-from utils.discord_content import (DISCORD_IO_ERRORS, message_by_id, referenced_message,
-                                   reply_target_gone, send_model_text)
+from utils.discord_content import (DISCORD_IO_ERRORS, DISCORD_MESSAGE_LIMIT, message_by_id, referenced_message,
+                                   reply_target_gone, send_model_text, split_message)
 
 logger = logging.getLogger(__name__)
 
@@ -1791,8 +1793,11 @@ async def _run_one_ambient_pass(
     reply = strip_reply_anchors(model_text(reply, feature="ambient"), message.guild)
     # 用到 Claude 網搜的回答要附來源：只加在送出的那則，插話紀錄留原句（參考句從紀錄裡挑）
     sources = fallback_sources(getattr(inputs.search_tools, "web_calls", None))
-    sent = await _deliver(message, directed, inputs, gate, line_choice, reply,
-                          footer=f"-# {source_note(sources)}" if sources else None)
+    footer = f"-# {source_note(sources)}" if sources else None
+    if not directed:
+        # 在送出之前截：插話紀錄（參考句從那裡挑）與掛錯人檢查都只看貼出去的那段
+        reply = _spontaneous_first_part(reply, footer, inputs.trace_id)
+    sent = await _deliver(message, directed, inputs, gate, line_choice, reply, footer=footer)
     if sent is None:
         return
     parts, anchor = sent
@@ -2428,6 +2433,15 @@ async def _check_target(guild_id: Optional[int], anchor, line_choice: int, reply
     return inputs.thread_map[better_no] if mode == "on" else anchor
 
 
+def _spontaneous_first_part(reply: str, footer: Optional[str], trace_id: str) -> str:
+    """自發插話連來源小字放不進一則時只留第一段、來源照樣接在後面：沒人問卻寫到超過一則，多半是模型在打轉，連發會洗版。"""
+    limit = DISCORD_MESSAGE_LIMIT - (len(footer) + 1 if footer else 0)
+    if len(reply) <= limit:
+        return reply
+    logger.warning("ambient 自發插話 %d 字超過 %d 字上限，只送第一段 trace=%s", len(reply), limit, trace_id)
+    return split_message(reply, limit - 10)[0]   # 留餘裕：暴雷標記跨切點時切段會補 ||
+
+
 async def _deliver(
     message, directed: bool, inputs: _Inputs, gate: _Gate, line_choice: Optional[int], reply: str,
     footer: Optional[str] = None,
@@ -2438,8 +2452,8 @@ async def _deliver(
     自發：錨定到模型宣告要接的那一則（`#N`）。生成要 ~120 秒，活躍頻道早已翻頁，
     裸送必然像亂入；用 reply 指出「我在回這句」，遲到兩分鐘也讀得懂——這正是真人在忙碌群裡的做法。
     錨點失效（訊息被刪／沒給編號）就退回裸送；錨點是最近罵過它的人的話就整則不送。
-    超過 Discord 一則的上限就切成幾則（`send_model_text`）：只有第一則掛回覆，其餘接著發在頻道；
-    後面幾則送不出去時，前面已經貼出去的照樣算送出。"""
+    超過 Discord 一則的上限就切成幾則（`send_model_text`）：只有第一則掛回覆，其餘接著發在頻道，
+    後面幾則送不出去時，前面已經貼出去的照樣算送出。自發的交進來前已截成放得進一則的（`_spontaneous_first_part`）。"""
     trace_id = inputs.trace_id
     anchor = None   # 自發時模型選的那則（reply 錨點）；directed 時維持 None
     if not directed and line_choice is not None:

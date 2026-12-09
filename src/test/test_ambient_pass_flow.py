@@ -6,9 +6,10 @@
 被點名時回覆觸發那則送不出去，不論什麼錯都改發頻道；log 分得出是那則已刪還是別的送出錯誤。
 另守：查詢工具有就交給模型（一輪、插話的提醒、不退回不帶工具的呼叫），沒有就跟原本一樣；今天的日期一起送；
 被 @ 才有輸出上限；夾著工具呼叫原文的回答不送；回覆不 @ 任何人；
-回覆超過 Discord 一則的上限就切成幾則（`_deliver`）：只有第一則掛回覆、其餘直接發在頻道，接話與插話紀錄照第一則、
+被點名的回覆超過 Discord 一則的上限就切成幾則（`_deliver`）：只有第一則掛回覆、其餘直接發在頻道，接話與插話紀錄照第一則、
 講完話的時刻照最後一則（送到一半進來的 @ 下一輪補抓得到她後面幾則），程式碼框與暴雷跨段照樣完整，後面幾則送不出去時
-已貼出的照樣算送出；放得進一則（含來源）就整則送、不切；
+已貼出的照樣算送出；放得進一則（含來源）就整則送、不切；自發的只送第一段，連來源整則放得進一則、暴雷照樣成對，
+插話紀錄與掛錯人檢查只看那一段；
 用到 Claude 網搜備援的回覆最後附一行來源（切成幾則時只在最後一則），插話紀錄留原句；SearXNG 查到的不附；
 模型照抄的「名字#尾碼」送出前只留名字（認整個伺服器的成員加 bot 自己，不只這一輪講過話的），插話紀錄記的也是拿掉後的
 （參考句與日記從紀錄裡挑，留著會被學回去）；不是任何人尾碼的編號照留；
@@ -2215,22 +2216,76 @@ class PassFlowTests(unittest.TestCase):
                 self.assertEqual(text, self.record_interaction.await_args.kwargs["reply"])
                 self.assertEqual("9002", self._state()["last_reply_message_id"], "接話照第一則算")
 
-    def test_an_overlong_spontaneous_reply_hangs_only_the_first_message_on_the_chosen_line(self):
+    def test_an_overlong_spontaneous_reply_sends_only_its_first_part_on_the_chosen_line(self):
+        """沒人問卻寫到超過一則多半是在打轉：只送第一段，不連發洗版。"""
         self.earlier = _message("前一句", author_id=EARLIER_AUTHOR, mid=6000)
         text = "我也覺得。" * 500
         self._model_says("#1\n" + text)
         msg = _message()
         self._number_sends(msg)
-        self._run(msg)
+        with self.assertLogs("llm.ambient.ambient_reply", level="WARNING") as logs:
+            self._run(msg)
+        self.assertTrue(any("自發" in line and "只送第一段" in line for line in logs.output), logs.output)
         self.earlier.reply.assert_awaited_once()
         msg.reply.assert_not_awaited()
+        msg.channel.send.assert_not_awaited()
         calls = self._sent_calls(self.earlier, msg)
-        self.assertGreater(len(calls), 1)
         self._assert_parts_fit_and_ping_nobody(calls)
-        self.assertEqual(text, "".join(c.args[0] for c in calls))
+        sent = calls[0].args[0]
+        self.assertTrue(text.startswith(sent) and len(sent) > 1900, f"送的是開頭的一整段：{len(sent)} 字")
+        self.assertEqual(sent, self.record_interaction.await_args.kwargs["reply"], "插話紀錄記貼出去的那段")
         self.assertEqual(9002, self.record_interaction.await_args.kwargs["sent_msg"].id)
         self.assertEqual(("9002", EARLIER_AUTHOR),
                          (self._state()["last_reply_message_id"], self._state()["last_anchor_author_id"]))
+
+    def test_an_overlong_spontaneous_reply_keeps_its_sources_in_its_only_message(self):
+        """自發的截成一段時先截話、留住來源；回覆本身放得進、加上來源才超過的也要截，剛好放得進的整則送。"""
+        footer = "\n-# 來源：<https://a.example/1>"
+        cases = (("回覆本身就太長", "好長一句。" * 500, False),
+                 ("加上來源才超過", "好" * (2001 - len(footer)), False),
+                 ("加上來源剛好 2000 字", "好" * (2000 - len(footer)), True))
+        for label, text, whole in cases:
+            with self.subTest(label):
+                ambient_reply._PROC_STATE.clear()
+                self.tracker.update(last_ts=0.0, hour_count=0)   # 自發的會吃冷卻，下一個子測試才不被擋
+                self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=[
+                    {"fallback_source": "claude", "fallback_urls": ["https://a.example/1"]}])
+                self._model_says(text)
+                msg = _message()
+                self._run(msg)
+                msg.channel.send.assert_awaited_once()
+                sent = msg.channel.send.await_args.args[0]
+                self.assertLessEqual(len(sent), 2000)
+                self.assertTrue(sent.endswith(footer), sent[-40:])
+                self.assertEqual(sent[:-len(footer)], self.record_interaction.await_args.kwargs["reply"],
+                                 "插話紀錄記貼出去的那段（不帶來源）")
+                if whole:
+                    self.assertEqual(text + footer, sent)
+                else:
+                    self.assertTrue(text.startswith(sent[:-len(footer)]), "來源前面是回覆的開頭一段")
+
+    def test_a_spoiler_across_the_cut_of_a_spontaneous_reply_stays_paired_in_one_message(self):
+        footer = "\n-# 來源：<https://a.example/1>"
+        spoiler = "||" + "暴雷" * 10 + "||"
+        claude = [{"fallback_source": "claude", "fallback_urls": ["https://a.example/1"]}]
+        cases = (("沒有來源", "字" * 1980 + spoiler + "字" * 50, None),
+                 ("有來源", "字" * (1980 - len(footer)) + spoiler + "字" * 50, claude))
+        for label, text, web_calls in cases:
+            with self.subTest(label):
+                ambient_reply._PROC_STATE.clear()
+                self.tracker.update(last_ts=0.0, hour_count=0)
+                self.search_tools = SimpleNamespace(mode="on", tools=[], web_calls=web_calls) if web_calls else None
+                self._model_says(text)
+                msg = _message()
+                self._run(msg)
+                msg.channel.send.assert_awaited_once()
+                self._assert_parts_fit_and_ping_nobody(msg.channel.send.await_args_list)
+                sent = msg.channel.send.await_args.args[0]
+                self.assertIn("||暴雷", sent, "切點落在暴雷裡")
+                if web_calls:
+                    self.assertTrue(sent.endswith(footer), sent[-40:])
+                    sent = sent[:-len(footer)]
+                self.assertEqual(sent, self.record_interaction.await_args.kwargs["reply"])
 
     def test_a_code_block_split_across_messages_stays_a_code_block_in_each(self):
         text = "照這樣寫：\n```python\n" + "print('哈囉')\n" * 200 + "```\n就這樣"
@@ -2514,6 +2569,13 @@ class PassFlowTests(unittest.TestCase):
         self.first.reply.assert_awaited_once()
         self.second.reply.assert_not_awaited()
         self.assertEqual(1, len(checked))
+
+    def test_an_overlong_spontaneous_reply_is_checked_on_the_part_that_goes_out(self):
+        """只送第一段時，句尾叫的人在沒送出的後半段：群友看不到那個名字，不照它改掛。"""
+        checked = self._check("on", "#2\n" + "好長一句。" * 500 + "對吧阿明")
+        self.second.reply.assert_awaited_once()
+        self.first.reply.assert_not_awaited()
+        self.assertEqual([], checked)
 
     def test_naming_the_person_she_replies_to_changes_nothing(self):
         checked = self._check("on", "#1\n阿明你這張圖哪來的")
