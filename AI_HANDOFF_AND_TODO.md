@@ -9,6 +9,7 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-10 01:3x 群主：OL-Q6 甲、測試開頭說明先不動。主 agent 用腳本做（不開工作流程）：143 個測試檔各補一行 `import test`、守衛、`_is_test_run` 認直接跑的檔、AGENTS.md 一條；錯的跑法實測套上隔離、對照組與三種突變都紅。群主還沒重啟：輸出上限那批與自發只送第一段都還沒上線（這批只動測試）。
 - 2026-12-10 01:1x 群主：OL-Q4 甲、OL-Q5 丙。Q4 工作流程 `wf_8597bbea-b3c` 做完（審查 1 條、已修：紀錄照貼出去的那段）。OL-Q6 群主問測試隔離有沒有意義：主 agent 在副本量了隔離實際接住的（見 Qwen4 那節「輸出上限與長回答」最後一條），OL-Q6 與「測試開頭說明只寫重點」等群主答。前兩批與 Q4 都還沒重啟上線。
 - 2026-12-09 23:3x 群主 21:08 重啟，前兩批已上線（重啟後插話正常送出，3 次自發插話逾時，跟這批無關）。群主：OL-Q2 好、其餘照建議。工作流程 `wf_b9ec96a0-709` 做完三件（插話切段、測試 log 隔離、重播後做重答帶思考），審查 7 條、修 4 條；主 agent 再把「放得進一則就不切」收進 `send_model_text`。見 Qwen4 那節「輸出上限與長回答」。未 commit、待重啟。
 - 2026-12-09 20:4x 群主看了重播結果改定案：IO-Q1、Q2（守則加「圖是誰的」、圖片清單收尾句）不做，IO-Q3、Q4 做，選行也認 `[#N]`，補拿掉錨點的守衛。工作流程 `wf_9c5760c0-00c` 做完（審查 7 條、修 5 條），完整測試 5,102 項過。這批與交接檔更正 commit 進 master；群主要重啟 discord-bot 才上線（今天兩批程式都還沒上線）。
@@ -872,6 +873,8 @@ history: dev/ai/llm-backend.md
   - OL-Q3（群主：照建議）：正式 `discord_bot.log` 裡有約 3 萬行測試寫的 log（`amb-4242`，11-24～12-09）。原因：只有經過 test 套件（`-t .`、`python -m unittest test.x`）才切到 `test_run.log`；`discover -s test` 沒給 `-t .`、直接跑測試檔、先 import 專案模組再 import 測試的腳本，都照正式設定寫。已修：`logger_config.started_for_tests` 從進入點認出測試，之後才進測試模式的會重新套用；啟動 gate 不跑開子行程的那組（`test.not_in_gate`）。舊的那 3 萬行沒刪（正式 log 不動）。
   - OL-Q4 甲（12-10 群主）：自發插話超過一則只送第一段（照切段前的做法，來源小字留住；截在送出之前，插話紀錄與掛錯人檢查只看貼出去的那段），被點名的才全切。理由：沒人問卻寫到超過一則多半是模型在重複打轉，連發會洗版；被點名的有輸出上限擋著（最多約 5 則）。
   - OL-Q5 丙（12-10 群主）：`[System: …]` 那種字串先觀察，不擋。
+  - OL-Q6 甲（12-10 群主）：每個測試檔在專案模組的 import 之前先 `import test`（143 個檔各補一行，腳本加的；本來就這樣的 8 個不動），守衛 `test_data_file_paths.TestPackageFirstTests`（啟動 gate 不跑，測試檔漏了不該擋 bot 起來）；`test._is_test_run` 也認直接跑的 `test_*.py`；AGENTS.md「測試」補一條單跑一個檔的指令。驗證：副本裡用兩種錯的跑法跑原本會碰正式資料的 4 個檔都套上隔離（資料庫指到連不上的位址、金鑰清空才跑），拿掉那一行的對照組會失敗。
+  - 測試檔開頭的長說明（12-10 群主）：先不動，專注一件事。現況：151 個測試檔有 118 個開頭說明超過 10 行、22 個超過 30 行；AGENTS.md「測試」只寫「開頭寫守的底線」沒說要短。
   - 另外查到（還沒處理）：12-09 17:48 一次自發插話，思考結論是 [PASS]，回答本文卻是 `[System: Empty message content sanitised to satisfy protocol]`，照樣貼進群裡；專案、Hermes、search-mcp 都找不到這串字。正式紀錄裡被點名、思考決定要回，重答卻寫 [PASS] 的有 2 筆。151 個測試模組有 118 個不 import test 套件：不經過 test 套件跑時，log 現在照樣進測試 log，但 GPU 鎖、資料庫擋板、刪金鑰都不會生效。12-10 在副本量（全套照正常跑法、記下隔離接住的）：4 個測試去連 Postgres（`test_claude_usage`、`test_knowledge_store`、`test_sponsor`、`test_shared_conventions`）、1 個走到改寫正式 `llm_runtime_config.json`（`test_llm_runtime_config_loader`），換字統計檔、10 份狀態檔與 1 份 LLM 設定檔的備份、GPU 鎖都被用到；這 5 個檔都在那 118 個裡。
 - 這一輪合併成 QP-Q1～Q5（12-07 14:2x 問，取代 SP-Q1、SP-Q2；SP-Q3 MTP 深度照舊待答）：
   - QP-Q1 定稿 qwen4.txt 放上線（取代現在的舊規則複本，熱讀、一存就生效）：甲 放；乙 再改。建議甲。

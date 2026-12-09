@@ -197,6 +197,7 @@ Python / asyncio / discord.py / Telethon / asyncpg；程式在 `src/`，跑在 d
 ## 測試
 
 - 單元測試放 `src/test/test_<功能>.py`（`scripts/` 底下腳本的測試放 `scripts/test/`、在主機跑，指令在「收工」），檔案開頭寫「守的底線」。斷言使用者看得到的約定（誰被 @、何時發、刪了哪則）；文案只比對關鍵資訊。
+- 測試隔離（假資料庫、暫存檔、GPU 鎖、拿掉 Claude 金鑰）在 `src/test/__init__.py`：每個測試檔在專案模組的 import 之前先 `import test`（守衛 `test_data_file_paths` 擋）。單跑一個檔在 `src/` 底下用 `python -m unittest test.test_x`；自己寫的錄製、比對腳本先 `import test` 再 import 專案模組，不碰測試的臨時 `python -c` 把 `LOGS_DIR` 指到暫存資料夾。
 - 需要真實服務的放 `src/test/integration/it_*.py`，不進啟動 gate，手動執行。
 - 容器裡的測試會自動把 log 寫到 `/logs/test_run.log`，正式 log 不受影響。
 - 靠時間的邏輯（租約到期、排隊上限、相簿安靜期）看時間、睡覺要經過可換的名字（`gpu_gate._clock`／`_async_sleep`、轉發 worker 的 `_clock`／`_sleep`），測試換成 `test.fake_clock.FakeClock`，不要真的 sleep。流程裡夾著真的執行緒 IO（aiosqlite、to_thread）換不成假時鐘的，掛 `@timing_sensitive`（`test/__init__.py`）：啟動 gate 設了 `APP_STARTUP_GATE=1` 會跳過、手動與 CI 照跑。容器啟動時負載高，靠真實時間的測試會把幾十毫秒的誤差判成失敗，bot 就多等一輪 gate。
