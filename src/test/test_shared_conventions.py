@@ -1,24 +1,13 @@
-"""跨模組共用慣例的守衛（收斂後防止再度分岔）。
+"""跨模組共用慣例的守衛：同一件事只有一個來源（`RULES`），收斂過的寫法不會再各寫一份。
 
-守的不是某個功能，而是「**同一件事只有一個來源**」這個結構性約定。
+守的底線：
+  - `RULES` 每條掃整個原始碼、不列舉模組，之後新增的檔也擋；新增共用元件時在 `RULES` 加一條
+  - 啟動 gate 會跑這個檔，誤判會讓 bot 起不來，所以偵測器寧可漏判
+  - 公告時區 `SERVER_TZ` 與本機時區 `APP_TZ` 同值也不可合併：本機時區一改，活動時間整批偏移、活動指紋全部失配
+  - 每個 Postgres 存放的表都建在分區裡，不寫分區會落到 public
+  - 訊息事件的入口沒先問是不是乾爹串就紅：乾爹串的內容不存、不外送
 
-為什麼用測試而不是寫在文件裡：這個專案大部分由 AI 協作，而文件會被略讀、慣例會被
-遺忘，但**紅掉的測試不會**。每條規則都是一次真實分岔的紀錄：
-
-  - 實體表名：四處各自拼 `f"data_{...}"`，其中兩處**沒有消毒**（SQL identifier 注入）
-  - 全站時區：八處各自寫死 UTC+8，四種命名；唯一可設定的來源只有一處在用
-    （2026-09-02 追加：regex 版守衛被 `timezone as _tz` 的 import 別名繞過，改走 AST）
-  - pgvector 連線：六處抄同樣的五個參數；要加 timeout 或換驅動得改六個地方
-  - 向量庫建立：三處各自 `PGVectorStore.from_params`，都沒有借出前檢查，資料庫關掉閒置連線後
-    第一次寫入必失敗，成員偏好因此丟過
-  - prompt 載入：三份一字不差的 mtime 快取實作
-  - Postgres 一般表的存放：五份各抄一套取連線、建表一次、例外轉換、測試擋正式庫，其中一份少了鎖、一份沒有測試的擋板；
-    新表要建在分區裡，不寫分區就會落到 public
-
-**新增共用元件時，順手在 `RULES` 加一條**，下一個人（或下一輪的 AI）就不會重造。
-
-執行：
-    cd src && python -m unittest test.test_shared_conventions -v
+同檔另有偵測器本身抓與不抓的寫法、用到沒定義的全大寫常數、共用元件本身的行為幾組。
 """
 
 import ast
@@ -1983,6 +1972,7 @@ RULES = [
             "test/",
         },
     ),
+    # 連線參數各抄一份的話，要加逾時或換驅動就得每一處都改
     Rule(
         name="pgvector 連線",
         pattern=r"psycopg2\.connect\(",
@@ -1995,6 +1985,7 @@ RULES = [
         canonical="utils.pg_store（PgStore、db_errors、describe）",
         allowed={"utils/pg_store.py"},
     ),
+    # 少了借出前檢查的那一處：資料庫關掉閒置太久的連線後，下一個拿到那條連線的操作就失敗
     Rule(
         name="LlamaIndex 向量庫（PGVectorStore）的建立：三處各自建，就會有一處漏掉借出前檢查",
         pattern=r"PGVectorStore\.from_params\(",
@@ -2104,7 +2095,7 @@ RULES = [
         name="群友的 Discord 名字（顯示名稱、伺服器暱稱、全域名稱）",
         pattern=r"\.global_name\b|\.nick\b",
         canonical="llm.persona.member_names.member_names_from_guild()",
-        # 名字要從同一處讀，④ 的名字表、⑤ 的擋名字、白天的名字對照與找人才會一致
+        # 名字要從同一處讀：04:00 維護發布精簡版時的名字表、收群內流行語時擋群友名字、白天的名字對照與找人，才會一致
         allowed={"llm/persona/member_names.py"},
     ),
     Rule(
@@ -3871,6 +3862,8 @@ class PromptCacheRuleTests(unittest.TestCase):
 
 
 class HermesHomePathFinderTests(unittest.TestCase):
+    """「Hermes 的設定目錄」規則的偵測器本身：掛載點 /hermes 底下的路徑抓，服務網址與名字像的字串不抓。"""
+
     def test_paths_under_the_mount_are_caught_but_the_service_url_is_not(self):
         src = ('a = "/hermes/config.yaml"\nb = "http://hermes:8642"\nc = f"/hermes/{name}"\nd = Path("/hermes")\n'
                'e = "hermes-net"\n')
@@ -4115,6 +4108,9 @@ class PgStoreTests(unittest.TestCase):
     """Postgres 一般表的共用元件：建表每個行程一次、分區先建、例外換成各存放的、測試碰不到正式庫；新表都在分區裡。"""
 
     class _Db:
+        """代替資料庫（跟 LLMServiceSettings 一樣有 pgvector_cursor，游標就是自己）：記下每句 SQL；
+        fail_first 讓第一句丟連不上的錯。"""
+
         def __init__(self, fail_first=False):
             self.statements, self.fail_first = [], fail_first
 

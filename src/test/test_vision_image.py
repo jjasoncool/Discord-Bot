@@ -1,48 +1,14 @@
-"""vision 圖片前處理測試：動圖拆關鍵幀 + 格式降級備援 + 抓網路上的圖。
+"""給 vision 模型的圖（`llm.preprocess.vision_image`，含它用的 `utils.safe_fetch`）：拆幀、抓圖、收圖、跟模型講。
 
-拆幀的重點不是「拆出幾張」，是**只留變化大的**——反應 gif 常常幾十幀都在原地抖，
-等距抽樣會拿到一疊幾乎一樣的圖，白白吃掉 context 額度（總上限 9 張）。
-影片挑幀預設只解關鍵畫格；要每一格都解時，只有一個關鍵畫格的短片也抽得出動作與最後一段。
-影片挑幀的每幀長邊不超過給的上限（直的、橫的都是），比上限小的不放大；被取消時暫存資料夾不留（剛好在建資料夾時取消也一樣）；
-指定了格式就照那個格式讀（ffprobe 與 ffmpeg 都是），偽裝成 mp4 的 concat 檔不會被跟著去讀別的檔。
-推特 GIF 的轉檔網址（gifconvert.vxtwitter.com 的 avif，`url=` 指著 video.twimg.com/tweet_video 底下的 mp4）：只認固定的
-轉檔主機、https、沒有帳號密碼、預設埠、`url=` 只有一個而且是推特 GIF 的 mp4（百分比編碼的也認），其他一律不認；認得的
-當動圖、只抓那支 mp4 一次（不抓代理與原檔、每一跳都只放推特 GIF 的 mp4、10 MB 上限），照 mp4 讀、每一格都解，拆成動圖的
-關鍵幀（PNG、長邊 512、最多照給的幀數），暫存的片拆完就刪（取消時也是）；太大、抓不到、拆不出來、拆的時候出任何錯都是
-沒抓到、不丟例外、太大另外標。
-貼的這種網址算這則貼的動圖（`(圖)` 照標、佔動圖名額、名額用完整張不收、算沒附）；bot 轉貼的預覽上有這種圖照預覽抓。
+守的底線：
+  - 抓外人寫的網址（safe_fetch）每一跳都比對名單、主機解析到內部位址就不連、邊讀邊算大小
+  - 推特 GIF 每一跳只放推特 GIF 的 mp4、照 mp4 讀：偽裝成 mp4 的 concat 檔不會讓 ffmpeg 去讀別的檔
+  - 暴雷不給模型看：整則有 `||` 的網址圖不算；/askai 收聊天紀錄的圖不收暴雷附件、`SPOILER_` 網址圖（回答公開）
+  - 一輪收圖有張數、動圖、總幀數三個上限；抓不到的不佔額度，但抓不到幾張就停（一張抓不到要等到逾時）
+  - 動圖只留變化大的幀：反應 GIF 常幾十幀原地抖，等距抽樣會拿到一疊一樣的圖、白吃額度
 
-抓圖守的底線：先抓 Discord 代理的縮小版、不行才抓原檔，兩邊上限都是 10 MB；代理的寬高照原圖比例、
-簽章參數原樣留著；動圖給最多 4 張 PNG 關鍵幀（長邊 512），靜態圖給一張 JPEG（長邊 1280）；
-兩邊都抓不到時什麼都不給、記一行 log、說得出是不是太大；解碼不在主流程上跑。
-抓外人寫的網址（`utils.safe_fetch`，讀圖、轉發、活動封面、連結預檢共用）：每一跳都比對名單、轉址全部共用一個時限、
-主機寫成內部 IP 的不連；只看開頭的可以只讀前一段；連線不帶識別字串（不送程式庫預設的、也不假裝是瀏覽器）；
-要像瀏覽器的（轉發抓圖、讀網頁、查證網頁）只有 `browser_headers` 一份，只挑桌機的識別字串、產生器只建一次，沒裝 fake_useragent 也給得出識別字串。
-下載來的檔案縮圖時只用限定的格式開。
-讀 Discord 的嵌入（連結預覽共用）：嵌入上的圖縮圖有網址就拿縮圖、沒有才拿大圖；X 貼文照嵌入的網址認；整則文字有 `||`
-就算有暴雷記號。
-一輪收哪些圖（插話、/askai、乾爹串共用）：張數、動圖、總幀數三個上限，動圖還有名額時每張照動圖抓、名額用完標了會動的
-不收；照順序收、收滿就停；抓不到的記在那個出處（太大另外標）、不佔額度，給了上限的抓不到幾張就停手（之後收得下的
-也記成沒抓到，動圖名額用完的不算）；已經在手上的
-一張算一張；要的話標成暴雷的附件不給；沒有要抓的不開連線、
-開了一定關；抓圖函式在叫的時候才找（測試換得到）。圖片清單照送出去的幀編號；那則貼的比附上的多要講；哪幾則有圖卻沒附
-只認貼的圖。
-貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖：嵌入種類 image、gifv）算這則貼的圖：群友貼的、整則沒有暴雷記號、
-不是 X 貼文、嵌入上拿得到一張圖、Discord 標的格式模型看得懂（沒標的照收），每一條都要成立；不比對訊息文字；附件在前、
-網址圖在後；不收暴雷時檔名 `SPOILER_` 開頭的網址圖也不收（但照樣算貼了圖）；跟預覽同一則時只收一次、算貼的圖。
-同一張貼成網址的圖（網址拿掉 Discord 簽章參數後相同）連貼幾則，一輪只抓一次（抓不到也不再抓），沒去抓的那幾則不算
-額度、不算沒抓到（抓不到的次數用完之後才再貼的也一樣），收到了的話也不列成沒附；不同網址各自抓（只拿掉簽章參數，
-其他參數不同的是不同網址）。GIF 面板的圖（gifv）算成貼的圖時當動圖要（縮圖會動卻沒標），
-動圖名額用完時整張不收、算沒附；縮圖標成 jpeg、png 的（imgur）照旗標，動圖名額用完照樣收一幀；預覽照旗標，不補。
-收圖表（`gather_pictures`）：表上的出處與組照順序收、None 跳過；組照種類把訊息包成出處（貼的圖照收不收暴雷、預覽照個數與
-跳不跳過 X，預覽那組沒給這兩個在建表時就出錯）、包好的出處保留自己的 role 與線索；同一則同一種圖只收一次（分兩次收也算），
-空的出處不記、不進 sources，也不擋後面收暴雷的那組；收滿就停：組裡之後的不再包、後面的函式不叫、往回讀的不再要下一則而且
-當場關掉；組的函式看得到前面收了什麼（清單、async 函式、async generator 都收）；抓不到幾張的上限跨組照算、但不擋後面的
-函式；一次最多開一個連線、出錯也關。剛貼的（`own_run`）碰到別人或比時限早就停、bot 替他轉的連結不切斷（沒附上原訊息的照
-bot 算）；這幾個人貼的（`posts_by`）照原貼者認；id 整數字串都比得上。
-
-執行：
-    cd src && python -m unittest test.test_vision_image -v
+同檔另有抓一張圖（`fetch_for_vision`）、貼成網址的圖、跟模型講圖、送圖時一張圖一則訊息幾組。
+抓圖與連線多半是假的；影片與推特 GIF 有案例真的跑 ffmpeg（沒裝就跳過）。
 """
 
 import asyncio
@@ -414,6 +380,7 @@ class FrameTempFolderTests(unittest.TestCase):
 
 # ── 抓網路上的圖：先代理的縮小版、不行才抓原檔 ──
 
+# ex、is、hm 是 Discord 的簽章參數
 PROXY = "https://media.discordapp.net/attachments/1/2/a.gif?ex=1&is=2&hm=3&"
 ORIGINAL = "https://cdn.discordapp.com/attachments/1/2/a.gif?ex=1&is=2&hm=3&"
 
@@ -838,6 +805,8 @@ def _fetch(session, image, **kwargs):
 
 
 class _Stream:
+    """回應的內容：一段一段吐，記下讀了多少（驗邊讀邊算大小、超過就停）。"""
+
     def __init__(self, body, chunk=64):
         self.body, self.chunk, self.read_bytes = body, chunk, 0
 
@@ -1124,6 +1093,8 @@ class _FakeFetching(unittest.TestCase):
 
 
 class CollectPicturesTests(_FakeFetching):
+    """出處直接放在收圖表上：照順序收、收滿就停、抓不到的記在出處。`PictureBudget` 照位置給是（張數, 動圖, 總幀數）。"""
+
     def collect(self, budget, sources):
         """出處直接放在收圖表上收 → 收到的圖。"""
         got = vision_image.Gathered(budget)
@@ -1150,6 +1121,7 @@ class CollectPicturesTests(_FakeFetching):
                    vision_image.PictureSource("甲", "own", vision_image.EMBEDDED, ready=["X", "Y", "Z"]),
                    vision_image.PictureSource("乙", "other", vision_image.ATTACHED, remote=[RemoteImage(None, "b")])]
         got = self.collect(vision_image.PictureBudget(3, 1, 9), sources)
+        # a 拆出 4 幀算一張動圖，手上的 X、Y 各一張，滿 3 張：Z 與乙都不收
         self.assertEqual([["A1", "A2", "A3", "A4"], ["X"], ["Y"]], [p.frames for p in got])
         self.assertEqual(["A1", "A2", "A3", "A4", "X", "Y"], vision_image.picture_frames(got))
         self.assertEqual([("a", 4)], self.fetched, "滿了之後的不抓")
@@ -1275,6 +1247,7 @@ class PictureTableTests(_FakeFetching):
         got = self.gather([vision_image.PictureGroup("preview", [spoiled], kind=vision_image.PREVIEW, previews=2,
                                                      skip_tweets=False)])
         self.assertEqual(([], []), (got.pictures, got.sources), "有暴雷的那則不給預覽")
+        # 預覽那組一定要給個數與跳不跳過 X；組只包貼的圖或預覽
         for options in ({"skip_tweets": False}, {"previews": 2}):
             with self.subTest(options), self.assertRaises(ValueError):
                 vision_image.PictureGroup("preview", [], kind=vision_image.PREVIEW, **options)
@@ -1413,6 +1386,7 @@ class PictureTableTests(_FakeFetching):
     def test_own_run_stops_at_someone_else_or_too_old(self):
         first, other, older, newer = _post(1, by=1, minute=1), _post(2, by=2, minute=2), \
             _post(3, by=1, minute=3), _post(5, by=1, minute=5)
+        # bot 替使用者 1 轉貼的連結：回覆指著他的第 3 則
         repost = _post(4, by=99, bot=True, minute=4, content="https://fixupx.com/a/status/1")
         repost.reference = SimpleNamespace(message_id=3, resolved=older)
         newest_first = [newer, repost, older, other, first]
@@ -1448,6 +1422,8 @@ class PictureTableTests(_FakeFetching):
 
 
 class PictureNotesTests(unittest.TestCase):
+    """哪些附件算圖，與跟模型講圖的字：清單編號、那則只附了幾張、哪幾則有圖沒附、沒抓到。"""
+
     def test_attachments_that_are_pictures(self):
         msg = _pic_msg(1, "a.PNG", "b.pdf", "c.gif")
         msg.attachments.append(SimpleNamespace(filename="d.jpg", url=None, proxy_url=None))

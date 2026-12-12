@@ -1,19 +1,12 @@
-"""點名服務（services.community.rollcall_service）與指令層（commands.rollcall_commands）的分工。
+"""點名服務（`services.community.rollcall_service`）與指令層（`commands.rollcall_commands`）的分工。
 
 守的底線：
-  1. 點名訊息會 @ 被點名的人，並附上「我是活人」按鈕；按鈕由指令層交進來的建立函式產生，
-     建立時帶入服務本身與被點名者的 id（按下後才對得回同一個人、同一個服務）。
-  2. 服務層不 import 指令層：按鈕屬於 Discord 介面（commands/），服務層只負責做事。
-     兩邊互相 import 會形成循環，以前只能靠函式內的延遲 import 撐著，有人把它移到檔案頂端就起不來。
-  3. 指令層（Cog，唯一的建立點）建立服務時，確實把按鈕類別交進去；漏交的話點名訊息就沒有按鈕。
-  4. 兩層接起來也要能用（真的 Cog＋真的按鈕）：點名訊息上有「我是活人」按鈕；被點名本人按下會交給
-     服務層處理，別人按只會收到「不是你的點名」提示、不會替本人解除點名。
-  5. 兩個排程迴圈被取消（停機、cog 卸載）時以「被取消」結束：吞掉的話 supervise 會當成迴圈自己結束、
-     每次停機都記 WARNING。
-  6. 一次只跑一場抽選：自動排程與手動、或兩個裝置各按一次手動撞在一起時，第二場略過（回空、記 INFO），
-     不會各抽一批、把兩倍的人叫起來。
+  - 點名訊息 @ 被點名的人、附「我是活人」按鈕（Cog 漏交按鈕類別就沒有）；本人按才解除，別人按只收到提示
+  - 服務層不 import 指令層，函式內的延遲 import 也擋：互相 import 一移到檔案頂端就起不來
+  - 一次只跑一場抽選：排程與手動撞在一起時第二場略過，不會把兩倍的人叫起來
+  - 排程迴圈被取消時以「被取消」結束：吞掉的話每次停機都記一筆 WARNING
 
-執行期狀態檔（settings/runtime/rollcall.json）一律以假物件取代，測試不讀也不寫它。
+同檔另有每天 14:00 自動抽選的判斷一組。執行期狀態檔（rollcall.json）換成假物件，不讀不寫。
 """
 
 import ast
@@ -42,6 +35,7 @@ def _make_service(view_factory):
 
 
 class RollCallMessageTests(unittest.TestCase):
+    """點名訊息的按鈕由指令層交進來的函式產生，帶入服務與被點名者 id：按下後才對得回同一個服務、同一個人。"""
 
     def test_message_mentions_member_and_attaches_button_from_factory(self):
         view_factory = mock.MagicMock(name="view_factory")
@@ -62,11 +56,12 @@ class RollCallMessageTests(unittest.TestCase):
 
 
 class LayeringTests(unittest.TestCase):
+    """按鈕屬於介面層：服務層不 import 指令層，按鈕類別由 Cog 交進服務。"""
 
     def test_service_does_not_import_command_layer(self):
         source = Path(rollcall_service.__file__).read_text(encoding="utf-8")
         imported = []
-        for node in ast.walk(ast.parse(source)):
+        for node in ast.walk(ast.parse(source)):   # 走遍整棵樹：函式裡的延遲 import 也算
             if isinstance(node, ast.Import):
                 imported += [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom) and node.module:
@@ -128,6 +123,8 @@ class CogAndServiceTogetherTests(unittest.TestCase):
 
 
 class LoopCancelTests(unittest.IsolatedAsyncioTestCase):
+    """兩個排程迴圈被取消（停機、cog 卸載）要以「被取消」結束：吞掉的話 supervise 當成迴圈自己結束、記 WARNING。"""
+
     async def test_both_loops_end_as_cancelled(self):
         service = _make_service(mock.MagicMock())
         service.bot.wait_until_ready = mock.AsyncMock()

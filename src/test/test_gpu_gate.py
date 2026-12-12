@@ -1,29 +1,13 @@
-"""GPU 互斥閘的租約機制 + `release_model()` 的後端分派（hermetic，不碰網路）。
+"""GPU 閘門（`llm.client.gpu_gate`）與拿著閘門動模型的 `LLMService`（換入模型、`held_backend`）。
 
-這組測試守兩件事：
+守的底線：
+  - 長工作（產圖）不續租就取消持有者、放閘門：產圖卡住時閘門不放，/askai、插話、日記會全部停住
+  - 跟別的行程照鎖檔排隊；bot 等到上限照常進（別的行程卡住不能讓 AI 整個停住），同步版給了上限就丟 GpuBusy
+  - 換入模型全程拿著閘門；換不進來請求不送、主模型照樣載回，暫停一段時間不再換
+  - 一般請求的確認載入也在閘門裡：在閘門外推載入，換模型時會把主模型載回來擠格子
+  - `held_backend` 被取消時等管理 API 與寫設定檔做完才放閘門；整段拿著閘門不超過總時限
 
-1. **既有 10 個 `stream_exclusive()` caller 不能被改壞。** 閘門從「一把裸鎖」擴成
-   「租約閘」時，短工作路徑必須一字不差地維持原行為（不開 watchdog、永不到期）。
-
-2. **租約真的會在卡死時放手。** 這是整個設計存在的理由：ComfyUI 卡住時若閘門
-   不放，/askai、插話、日記、人格萃取會全部靜默死掉。所以「到期會取消持有者並
-   釋放閘門」必須有測試釘住，不能只靠註解。
-
-3. **半夜的批次讓路給前景**（`yield_to_foreground`，人格 agent 與夜間資料庫的本地補寫共用）：閘門被拿著、或前景剛用過
-   就等，空出來就走；等到上限照常進行；不標記前景活動。
-
-4. **換模型（審核小模型）全程拿著閘門、做完一定換回主模型。** 確認載入在閘門裡（閘門外推載入會在換模型時
-   把主模型載回來擠格子）；換入的順序、同時段的請求共用一次、換不進來時請求不送且主模型照樣載回、
-   暫停期內不再換、排在後面的主模型請求等主模型載回才送。
-
-6. **拿著閘門的後端會話（`held_backend`）。** 進入要拿到閘門（持有者 `models:` 開頭，/askai 排隊提示認得）、等這個行程的載入
-   做完、先清換入殘留；等不到丟 GpuBusy；後端不能載入釘選丟 unsupported；離開閘門後再叫方法丟錯。載入不存、不帶釘選，
-   逾時後等到出現＝appeared_late、到期限沒出現＝timeout；卸載 404 不算錯；對話題送之前那顆不在就不送、帶工具、強度照那顆收的換；
-   載入參數有讀字的那份就用那份、其次一般的、都沒有回 None；被取消時等管理 API 與寫設定檔做完才放閘門；
-   最壞情況（載入逾時、等到前進的期限、收拾也等滿）拿著閘門不超過總時限。
-
-執行：
-    cd src && python -m unittest test.test_gpu_gate -v
+同檔另有短工作互斥、半夜批次讓路、`release_model`、換入設定檢查幾組。後端是假的，跨行程另開子行程拿鎖。
 """
 
 import asyncio
@@ -397,6 +381,8 @@ class LeaseTests(_GateTestCase):
 
 
 class YieldToForegroundTest(unittest.IsolatedAsyncioTestCase):
+    """半夜的批次（人格 agent、夜間資料庫的本地補寫）每一步開始前讓路給前景。"""
+
     async def test_waits_while_the_gate_or_foreground_is_busy_and_gives_up_at_the_limit(self):
         clock = FakeClock(start=1000.0)
         with mock.patch.object(gate, "_clock", clock.now), mock.patch.object(gate, "_async_sleep", clock.sleep), \
@@ -617,6 +603,7 @@ class ModelSwapTests(_GateTestCase):
         self.assertEqual(await _ask(_swap_service(backend), "small"), "answer from small")
         await _settled()
         owner = llm_service.SWAP_OWNER_PREFIX + "small"
+        # load 的 False＝不存進後端；chat 的 False＝不自癒：換進來的壞了不在這輪重開，交給呼叫端改用主模型
         self.assertEqual(backend.events, [
             ("unload", "main", owner),
             ("load", "small", {"ctx_size": 4096}, False, owner),
@@ -789,7 +776,7 @@ class ModelSwapTests(_GateTestCase):
     async def test_round_gives_up_when_the_backend_stays_busy(self):
         backend = _SwapBackend()
         backend.busy = lambda: True
-        clock = iter(range(0, 100000, 100))
+        clock = iter(range(0, 100000, 100))   # 每問一次時間就過 100 秒，很快等到上限
         with mock.patch.object(llm_service, "_swap_clock", lambda: next(clock)):
             with self.assertRaises(ModelSwapError):
                 await asyncio.wait_for(_ask(_swap_service(backend), "small"), timeout=5)
@@ -983,6 +970,8 @@ def _held_config(**extra) -> LLMRuntimeConfig:
 
 
 class HeldBackendTests(_GateTestCase):
+    """拿著閘門動後端的會話（`held_backend`，模型常駐與主控台換模型用）。"""
+
     def setUp(self) -> None:
         super().setUp()
         self.clock = FakeClock(1000.0)
@@ -1078,6 +1067,7 @@ class HeldBackendTests(_GateTestCase):
             self.assertIsNone(session.options_for("gemma"), "都沒有：照後端存著的")
 
     def test_options_match_like_the_backend(self):
+        # 後端存的那份多了它自己加的旗標：要的每一對旗標都在就算一樣，裝置名不分大小寫
         loaded = {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 6 -ts 55,45 --spec-type draft-mtp --parallel 1",
                   "llamacpp_device": "Vulkan0,Vulkan1"}
         self.assertTrue(llm_service.options_match(loaded, {"ctx_size": 65536, "llamacpp_args": "--n-cpu-moe 6 -ts 55,45"}))

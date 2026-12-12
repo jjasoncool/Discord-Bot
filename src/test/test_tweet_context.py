@@ -1,17 +1,13 @@
-"""X 貼文連結展開給模型看（llm/preprocess/tweet_context.py、utils/link_fix.py）。
-
-真實案例：群友回覆 bot 轉發的 fixupx 影片說「肛塞？」，模型只看得到網址，回「你怎麼從我發的那個
-連結，直接跳到肛塞了？」——其實是一支內文「Postmodern Cream Glazed Floor Vase」的花瓶影片。
+"""X 貼文連結展開給模型看（`llm/preprocess/tweet_context.py`、`utils/link_fix.py`）：
+不展開的話模型只看得到網址，不知道貼文在講什麼，接不上群友的話。
 
 守的底線：
-- 認得 x.com／twitter.com，也認得 bot 自己發的 fixupx.com 等改寫網址；個人首頁不算
-- 給模型看的說明有作者、內文（去掉 t.co 短網址）、影片秒數或圖片張數、敏感標記
-- 影片只附縮圖、圖片每篇最多 2 張；同一篇一小時內不重查；查不到就什麼都不加
-- 抽出共用查詢後，轉 fixupx 時判斷影片與否的結果跟以前一樣
-- 插話與 /askai 的接法照行為測：插話在 test_external_emoji 與 test_ambient_pass_flow、/askai 在 test_askai_flow
+  - 認得 x.com、twitter.com，也認得 bot 自己轉貼的 fixupx.com 這類改寫網址；個人首頁不算
+  - 給模型的說明有作者、內文、影片秒數或圖片張數、敏感標記；影片只附縮圖，圖片每篇最多 2 張
+  - 同一篇一小時內不重查；查不到就什麼都不加
+  - 查貼文要自己帶 User-Agent：共用的連線不帶，CDN 會回 400（轉 fixupx 前判斷是不是影片也用這個查詢）
 
-執行：
-    cd src && python -m unittest test.test_tweet_context -v
+插話與 /askai 的接法在 test_external_emoji、test_ambient_pass_flow、test_askai_flow 照行為測。查貼文是假的。
 """
 
 import asyncio
@@ -59,6 +55,8 @@ class _Resp:
 
 
 class _Session:
+    """假的連線：每次 get 都回同一個狀態碼與 JSON，記下這次帶的標頭。"""
+
     def __init__(self, status, data):
         self.status, self.data = status, data
 
@@ -124,6 +122,7 @@ class ExpandTests(unittest.TestCase):
 
     def expand(self, text, fetch_result=("ok", VIDEO)):
         fetch = mock.AsyncMock(return_value=fetch_result)
+        # 照真的 _download_images 一樣只取前 MAX_IMAGES_PER_TWEET 張
         download = mock.AsyncMock(side_effect=lambda session, urls: [f"img:{u}" for u in urls[:tc.MAX_IMAGES_PER_TWEET]])
         with mock.patch.object(tc, "fetch_tweet", fetch), mock.patch.object(tc, "_download_images", download):
             out = asyncio.run(tc.expand_tweets(text, session=object()))

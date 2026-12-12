@@ -1,21 +1,12 @@
 """重算聊天向量的工作（`llm.storage.chat_reembed`）。
 
 守的底線：
-  - 照 id 由新到舊分頁、每批寫回就 commit；中斷再跑從還是 NULL 的列接著做
-  - 送去算的字串就是 text 原樣；寫回的是 `%s::vector` 的字面
-  - GPU 忙（等不到閘門）就睡一陣再試同一批，不硬闖；後端連不上就停、不寫
-  - 一批裡某一則算不出來就逐筆，仍失敗的列沿用舊向量（不留 NULL）；向量維度不對或有 nan 也算失敗
-  - 整批逐筆都失敗、或最近幾批沿用舊向量太多就停、不寫；整批連不上先探一則，探得出來就逐筆
-  - 影子欄已存在就不下 ALTER；讀完就結束交易，等鎖、睡覺時不持著表
-  - 維護時段（04:00～07:30）不跑，等到結束；時段只有 `time_settings.in_maintenance` 一份（含頭不含尾、任何時區先換成本機時間）
-  - dry-run 不算也不寫；欄位名不合法就拒絕；--column embedding 沒配 --redo-copied 就拒絕
-  - 給了 min_id 就只看 id 大於它的列（count 與每批查詢都帶 `id > %s`）；沒給就不加條件
-  - `search_chat` 的評估用 embedding_column 進得了 SQL、不合法會被擋
+  - 每批寫回就 commit；中斷再跑從還是 NULL 的列接著做
+  - 算不出來的列沿用舊向量、不留 NULL；整批都失敗、沿用太多或後端連不上就停、不寫
+  - 不跟 bot 搶：GPU 忙就睡一陣再試同一批、維護時段不跑、等的時候不持著表
+  - `--column embedding` 沒配 `--redo-copied` 就拒絕：不然條件恆假，做了 0 列看起來像成功
 
-hermetic：假連線、假 embedding、假閘門、假時鐘與 sleep，不碰模型與資料庫。
-
-執行：
-    cd src && python -m unittest test.test_chat_reembed -v
+同檔另有 dry-run、欄位名檢查、`min_id`、`search_chat` 指向影子欄幾組。連線、embedding、閘門、時鐘都是假的。
 """
 
 import logging
@@ -40,6 +31,8 @@ LOG = logging.getLogger(__name__)
 
 
 class _Cursor:
+    """假 cursor：照 SQL 的開頭模擬重算工作會下的幾種查詢（數還剩幾列、影子欄在不在、讀一批、沿用舊向量）。"""
+
     def __init__(self, db):
         self.db = db
         self._rows = []
@@ -113,6 +106,9 @@ def _fake_execute_values(db):
 
 
 class _Model:
+    """假 embedding：可以指定哪幾句算不出來、整批丟錯、回 nan、少回幾個。
+    算出的向量第二維是那句的字數，看得出送去算的是不是 text 原樣。"""
+
     def __init__(self, fail_texts=(), error=None, batch_error=None, bad_vectors=(), short_by=0):
         self.fail_texts, self.error, self.batch_error = set(fail_texts), error, batch_error
         self.bad_vectors, self.short_by, self.batches, self.singles = set(bad_vectors), short_by, [], []
@@ -141,6 +137,8 @@ class _Model:
 
 
 class _Gate:
+    """假 GPU 閘門：前 busy_times 次進入丟 GpuBusy，模擬 bot 正在用顯示卡。"""
+
     def __init__(self, busy_times=0):
         self.busy_times, self.calls = busy_times, 0
 
@@ -209,7 +207,7 @@ class ReembedRunTests(unittest.TestCase):
         self.db = _Db(rows)
         self.ev.stop(); self.ev = mock.patch.object(cre, "execute_values", _fake_execute_values(self.db)); self.ev.start()
         bad = {f"句子{i}" for i in range(100, 100 + 120) if i % 2 == 0}   # 每批 4 則壞 2 則：比例 50%，超過 5%
-        with mock.patch.object(cre, "COPY_LIMIT_MIN", 10):
+        with mock.patch.object(cre, "COPY_LIMIT_MIN", 10):   # 預設的下限比這組資料最近幾批湊得到的沿用列數還多，不調小停不下來
             report = self._run(model=_Model(fail_texts=bad), batch=4)
         self.assertTrue(report.stopped)
         self.assertLess(report.scanned, 120)
@@ -235,6 +233,7 @@ class ReembedRunTests(unittest.TestCase):
         self.assertEqual(self.db.vectors[13], "[0.5,2.0]")
 
     def test_waits_out_the_maintenance_window(self):
+        # 前兩次看時間還在維護時段裡（每次等一分鐘再看），之後已經過了
         times = iter([datetime(2026, 10, 27, 5, 0, tzinfo=APP_TZ)] * 2 + [datetime(2026, 10, 27, 7, 31, tzinfo=APP_TZ)] * 20)
         report = cre.run(connect=lambda: self.db, embedder=lambda b: _Model(), gate=_Gate(), sleep=self.sleeps.append,
                          now=lambda: next(times), batch=4, pause=0.0)
@@ -266,7 +265,7 @@ class ReembedRunTests(unittest.TestCase):
             self._run(column="embedding_v2; drop table x")
 
     def test_min_id_keeps_the_redo_to_the_newest_rows(self):
-        """切換後補尾巴的比對（值等於 embedding_v1）要讀兩欄的向量，沒有 id 範圍就是掃整張表。"""
+        """--redo-copied 的比對（值等於 embedding_v1）要讀兩欄的向量，沒有 id 範圍就是掃整張表。"""
         report = self._run(column="embedding", redo_copied=True, min_id=11)
         self.assertEqual(report.scanned, 2)
         self.assertEqual(sorted(self.db.vectors), [12, 13])

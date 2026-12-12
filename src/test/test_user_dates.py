@@ -3,7 +3,8 @@
 守的底線：
   1. 寫法寬鬆：`/` `-` `.`、年月日、八碼數字、全形字、一位數的月日時都讀得懂。
   2. 年份一定要四位數；不存在的日期（2/30）與時間（25:00）讀不懂。
-  3. 只要日期的欄位多寫了時間算讀不懂；日期＋時間的欄位只寫日期時，用呼叫端給的預設時間，沒給就讀不懂。
+  3. 只要日期的欄位多寫了時間算讀不懂（免得使用者以為時間有作用）；日期＋時間的欄位只寫日期時，
+     用呼叫端給的預設時間，沒給就讀不懂。
   4. 句子裡的時間詞（夜間資料庫的時間軸、交辦研究的題目共用）：「上周」「本週」這類寫法認成同一個詞、具體的詞優先；
      一週從週一算起、「這週」到今天為止（週一、週日兩頭也對）；「最近」幾天照呼叫端給的；不認得的詞丟 ValueError。
 """
@@ -72,6 +73,7 @@ class TimeWordTests(unittest.TestCase):
         today = self.THURSDAY
         self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), word_range("上週", today, recent_days=14))
         self.assertEqual((date(2026, 11, 23), today), word_range("這週", today, recent_days=14))
+        # 前幾天固定 7 天，不看 recent_days
         self.assertEqual((date(2026, 11, 19), today), word_range("前幾天", today, recent_days=14))
         self.assertEqual((date(2026, 11, 12), today), word_range("最近", today, recent_days=14))
         self.assertEqual((date(2026, 10, 27), today), word_range("最近", today, recent_days=30), "最近幾天照呼叫端給的")

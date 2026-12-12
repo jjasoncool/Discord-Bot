@@ -1,28 +1,13 @@
-"""網路搜尋做成給模型的工具（`llm/retrievers/web/tools.py` 的 `WebSearchTools`）：/askai 的 `askai_web_search_mode=tool`。
+"""網路搜尋給模型用的工具（`llm/retrievers/web/tools.py` 的 `WebSearchTools`）：/askai 網路搜尋的工具模式。
 
 守的底線：
-  - 宣告一個 web_search 工具，query 必填、kind（題目類型）選填；使用規則讀 `askai_web_rules.txt`（正式環境的預設路徑讀得到，
-    只在有這個工具時才給模型）
-  - 說明與規則不把《鳴潮》寫死排除：情報工具不在時（開關關著、search-mcp 連不上）只剩這個工具，遊戲問題也要能查
-  - 規則要模型的 query 只放最關鍵的 2～3 個詞、不寫整句（詞越多引擎越常查不到）
-  - 題目類型由模型選，不用關鍵字分類（關鍵字過濾分不準）：一般搜尋不限時間；新聞也不限時間（結果照日期新到舊排，排法在 search）；
-    天氣、匯率指定專用引擎（天氣用英文語系）；查詢字沒有中文時用英文語系；沒給 kind 就是一般；不認得的 kind 回錯誤
-  - 天氣、匯率的查詢字先整理成引擎認得的樣子（天氣只留英文地名、匯率整理成「1000 USD to TWD」）
-  - 天氣、匯率的引擎有跑卻沒答案時回寫法提示（note）；引擎這次沒回應時照實回錯誤，不叫模型改寫
-  - 查詢字只去掉「幫我查」這類贅字，不套用關鍵字模式的新聞剝字（會切壞專有名詞、把中文查詢誤判成英文）
-  - 結果只給回答用得到的欄位（標題、網址、摘要、日期取到日）；經過記在 `calls`（查了什麼、走哪條路由、幾筆、補查）
-  - 直接答案（匯率、天氣、維基摘要）排在網頁結果前面；只有直接答案時就算 SearXNG 回報錯誤也照給
-  - 任何失敗（參數錯、空查詢、不認得的工具、SearXNG 出錯、意外例外）都回 `{"error": ...}`，不往外丟；意外例外的
-    WARNING 只記種類，例外本身（可能帶查詢字或網址）只記在 DEBUG
-  - 給了備援（Claude 網搜）：SearXNG 壞了（查不到不算）才改用備援、用同一個查詢字，結果照網搜的格式給；備援回 None
-    照原本的錯誤；備援回錯誤（今天的次數用完）把那句交給模型；經過記在 calls。Claude 給的網頁與回答附的來源
-    同一頁只留一筆（換個寫法的網址也算，和 SearXNG 那路一樣用 `url_key`）
-  - 給了查詢字檢查（/askai 的 screen）：送出去的查詢字（整理過的那個）檢查出原因時記進 calls 的 name_check；
-    設定 record 照查，block 回錯誤、不查；沒給檢查（插話自己在外層檢查）就不檢查；記下的那行 log 只有原因，
-    查詢字只記在 DEBUG（search-mcp 替 Hermes 查的字也從這裡過）
+  - SearXNG 壞了（查不到不算）才改用花錢的 Claude 網搜；用到的那次記下網址，回答要附來源（官方的使用條件）
+  - 給了名字檢查時，查詢字像在指群友：block 不送出去、record 照送但記下；log 只留原因，查詢字只進 DEBUG
+  - 題目類型由模型選，不用關鍵字分類（分不準）；查詢字只去掉「幫我查」，新聞剝字會切壞專有名詞
+  - 說明與規則不把《鳴潮》排除：情報工具不在時只剩這個工具，遊戲問題也要查得到
+  - 任何失敗都回 `{"error": ...}` 給模型、不往外丟；備援次數用完這類原因照實交給模型
 
-執行：
-    cd src && python -m unittest test.test_web_tools -v
+同檔另有 Claude 網搜的回應換成搜尋結果（`ClaudeWebOutcomeTests`）。`search_web` 與備援都是假的。
 """
 
 import asyncio
@@ -54,6 +39,8 @@ def hits(*dates):
 
 
 class WebSearchToolsTests(unittest.TestCase):
+    """從模型給的參數到回給模型的 JSON。假的 `search_web` 回 `self.outcome`，換成例外就丟出來。"""
+
     def setUp(self):
         self.searches = []
         self.outcome = WebRetrievalOutcome(results=hits("2026-10-09T08:00:00", None), meta={"error": None})
@@ -167,6 +154,7 @@ class WebSearchToolsTests(unittest.TestCase):
         self.assertEqual(runner.calls[1]["name_check"], "識別碼")
 
     def test_without_a_screen_nothing_is_checked(self):
+        """沒給檢查就算設定是 block 也不檢查：插話在外層自己檢查，不給 screen。"""
         runner = WebSearchTools(settings=SETTINGS.model_copy(update={"name_check": "block"}), instructions="")
         self.run_tool(runner, {"query": "小乙 生日"})
         self.assertEqual(len(self.searches), 1)
@@ -239,6 +227,7 @@ class WebSearchToolsTests(unittest.TestCase):
         self.assertEqual(runner.calls[0]["kind"], "general")
 
     def test_news_is_not_limited_in_time_and_keeps_the_model_keywords(self):
+        """新聞不限時間：新的排前面由 `search_web` 照日期排。"""
         runner = self.tools()
 
         self.run_tool(runner, '{"query": "nasdaq tech stocks", "kind": "news"}')
@@ -246,7 +235,7 @@ class WebSearchToolsTests(unittest.TestCase):
 
         english, chinese = self.searches
         self.assertEqual(self.route(english), ("news", None, "en", None))          # 沒有中文：英文語系；不限時間
-        self.assertEqual(chinese["query"], "iPhone 17 新聞")                       # 不剝字
+        self.assertEqual(chinese["query"], "iPhone 17 新聞")                       # 不剝字：剝掉「新聞」只剩英文，會被當成英文查詢
         self.assertEqual(self.route(chinese), ("news", None, None, None))          # 有中文就用中文語系
 
     def test_weather_and_currency_use_their_own_engines(self):
@@ -304,7 +293,7 @@ class WebSearchToolsTests(unittest.TestCase):
         reply = self.run_tool(runner, '{"query": "颱風 動態"}')
 
         self.assertEqual(reply["results"][0], {"title": "t0", "url": "https://n.example/0", "snippet": "s0",
-                                               "published_date": "2026-10-09"})
+                                               "published_date": "2026-10-09"})     # setUp 給的時刻只取到日
         self.assertNotIn("published_date", reply["results"][1])
         (call,) = runner.calls
         self.assertEqual((call["tool"], call["query"], call["result_count"]), ("web_search", "颱風 動態", 2))
@@ -363,6 +352,7 @@ class ClaudeWebOutcomeTests(unittest.TestCase):
 
         blocks = [
             {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+            # 先寫程式篩過結果的那版網搜：區塊帶 caller，網頁照樣是搜尋結果區塊
             {"type": "web_search_tool_result", "tool_use_id": "s1", "caller": {"type": "code_execution_20260120"},
              "content": [{"type": "web_search_result", "title": "標題", "url": "https://n.example/1", "page_age": "2026-11-25",
                           "encrypted_content": "x"},

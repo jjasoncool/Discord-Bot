@@ -1,29 +1,13 @@
-"""LLM runtime 設定的載入（sys_settings.llm_settings.load_llm_runtime_config）。
+"""LLM runtime 設定檔的熱讀與寫入（`sys_settings/llm_settings.py`）。
 
 守的底線：
-  - 檔案沒變就不重讀重驗：十幾個地方每次用到都呼叫它，拿到的是同一份解析結果
-  - 改檔即生效：改了模型名稱，下一次呼叫就是新的
-  - 改壞了沿用上次的好內容，不讓 bot 失去模型名稱
-  - 缺檔、或一開始就是壞的（從沒成功讀過）：拋錯，這些設定沒有合理的預設值
-  - Claude 的清單：「是不是 Claude」完全比對清單裡的名字（名稱帶 claude 的本地模型不算、大小寫不同不算），設定讀不到
-    當成不是；Claude 的模型填進本地模型的任何欄位（主模型、插話、讀字…、載入選項、換入清單）整份不採用
-  - 角色（`model_roles`）：每顆模型擔任哪些工作；人格萃取空著算主模型的、插話空著不算角色、`user.` 前綴不分兩顆
-  - 載入參數（`load_options_for`）：`ocr_load_options` 有的照那份、其次 `model_load_options`，名稱照比對鍵、回複本；
-    `ocr_load_options` 有它的照讀字模型的載法（`loads_as_ocr`）
-  - 預覽一次改法（`preview_llm_runtime_config`）：回驗證器那一句、過了回 None，不寫檔
-  - 正式的設定檔：乾爹功能用的 Sonnet 5.5、Opus 5.5 與它們擋下時換手的 Sonnet 5、Opus 5 都在清單裡、有價格
-  - 本地模型的名稱比對（`model_key`）：前後空白與 `user.` 前綴不算差別（設定檔寫帶 `user.` 的、後端回不帶的）；
-    後端狀態的查詢（`find_loaded`、`is_loaded`）照它比
-  - JSON 原地改（`edit_json_text`）：只動改到的那幾行；巢狀同名鍵（`claude.documents.model`）不受影響；行內陣列照行內、
-    多行照多行；插在指定的兄弟後面、縮排與逗號對；刪鍵；說明用的 `"_…"` 鍵與中文保留；意思對不上就丟錯、不回結果
-  - 寫設定檔（`update_llm_runtime_config`）：寫成、熱讀拿到新的；現在讀不懂、改完驗證不過、`expect` 對不上都確定沒寫、原檔不動；
-    換名之後被改回只標 `overwritten`、不算沒寫；測試行程寫正式路徑直接丟錯；測試行程的備份目錄不在正式的 /logs
-  - 換下來的模型（`replaced_model`）：主模型那幾欄換下來的轉給新主模型（照著鏈找到最後一顆、繞圈不卡住、不設期限），
-    讀字清空、審核換掉記墓碑（不送）；又變回角色或進了換入清單就刪紀錄；兩個路徑各記各的
-  - 常駐清單（`resident_models`）：跟換入清單重疊（`user.` 前綴不同也算）整份不採用；同一顆兩份載入參數不採用；
-    Claude 的模型進常駐不採用；`resident_models()` 照目前後端、去重
-  - 額度分配（`claude.budget`）：沒寫照預設；負的、無限大、每人上限或兩份起點比總額大、門檻不在 0～1 或沒排好整份不採用；
-    不認得的欄位不採用、記警告，其他欄位照常生效；`claude` 段多了舊版不認得的欄位照樣讀得進來；環境變數只放兩把金鑰
+  - 改檔下一次呼叫就生效；改壞了沿用上次的好內容；缺檔或從沒讀成功才拋錯（這些設定沒有合理的預設值）
+  - 「是不是 Claude」只完全比對清單上的名字；Claude 的模型填進任何本地模型的欄位，整份不採用
+  - 寫設定檔（`update_llm_runtime_config`）：讀不懂、驗證不過、`expect` 對不上都確定沒寫；測試行程寫不到正式檔
+  - Claude 額度（`claude.budget`）的數字不合理（負的、每人上限比總額大），整份不採用
+  - 換下來的模型：主模型那幾欄的轉給新的主模型；清空的讀字模型、換掉的審核模型不再送
+
+同檔另有 JSON 原地改（`edit_json_text`）、常駐清單、角色、載入參數、`model_key` 幾組。
 """
 import json
 import os
@@ -67,6 +51,7 @@ class RuntimeConfigLoaderTests(unittest.TestCase):
         hot_files.forget(self.path)
 
     def test_unchanged_file_is_parsed_once(self):
+        """bot 裡幾十個地方每次用到都呼叫它，每次都重讀重驗太浪費。"""
         first = load_llm_runtime_config(self.path)
         second = load_llm_runtime_config(str(self.path))
         self.assertEqual("main-model", first.model)
@@ -140,6 +125,8 @@ def changed_lines(before: str, after: str) -> list[str]:
 
 
 class EditJsonTextTests(unittest.TestCase):
+    """主控台改設定檔時只動改到的那幾行：這個檔群主也手改，他的排版、說明、中文都要留著。"""
+
     def test_top_level_string_changes_only_its_line(self):
         after = edit_json_text(FIXTURE, [JsonSet(("model",), "new-model")])
         self.assertEqual(changed_lines(FIXTURE, after), ['-   "model": "main-model",', '+   "model": "new-model",'])
@@ -267,6 +254,8 @@ class UpdateRuntimeConfigTests(unittest.TestCase):
 
 
 class ReplacedModelTests(unittest.TestCase):
+    """設定檔換掉一顆模型之後，還帶著舊名字的請求改送哪顆（`replaced_model`）。"""
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
@@ -303,6 +292,7 @@ class ReplacedModelTests(unittest.TestCase):
         self.assertIsNone(llm_settings.replaced_model("B", path=self.path))
 
     def test_following_the_chain_and_no_expiry(self):
+        """會帶著舊名的只有排隊中的請求與先解析好名稱的長工作，都該送新的：所以不設期限。"""
         self.main_to("B")
         self.main_to("C")
         self.now += 3 * 3600
@@ -366,6 +356,8 @@ class ResidentModelsConfigTests(unittest.TestCase):
 
 
 class ModelKeyTests(unittest.TestCase):
+    """本地模型的名稱比對：設定檔寫帶 `user.` 的、後端回的不帶，前綴與前後空白不算差別。"""
+
     def test_prefix_and_spaces_do_not_make_two_names_different(self):
         self.assertEqual(model_key(" user.Small-7B "), "Small-7B")
         self.assertEqual(model_key("Small-7B"), model_key("user.Small-7B"))

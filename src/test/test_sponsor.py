@@ -1,96 +1,14 @@
-"""乾爹串的登記與判斷（`llm/storage/sponsor_store.py`）、串裡一則訊息怎麼處理（`llm/sponsor/thread_chat.py`）。
+"""乾爹串的登記、一輪對話、面板、交辦研究（`sponsor_store`、`thread_chat`、`sponsor_commands`、`research`）。
 
 守的底線：
-  - 是不是乾爹串：id 在記憶體的集合裡，或上層頻道是 config.json 綁的乾爹頻道；乾爹頻道沒綁（缺 key 或佔位符）時
-    只看集合；頻道 id 不是數字當成不是
-  - 啟動時從資料庫載回集合；讀不到記一筆警告、回 False、集合不動
-  - 登記一串（`add`）、刪一串（`delete`）同時更新集合；資料庫的例外換成 SponsorStoreError，表在第一次用到時才建
-  - 查一串、更新最後活動時間與模型；擁有者的串照最後活動時間新到舊、可分頁，另有總數（別人的不算）
-  - 乾爹可選的模型都在 Claude 清單上、第一個是 Sonnet；閒置封存時間是 Discord 收的值
-  - 讀串：只留擁有者的一般訊息與 bot 的回答（提示、別人的話、系統訊息不留——bot 改串名的那則也不算回答；回答最後的
-    小字去掉）；回答回覆它回的最後一則，那則與更早的算回了，回答途中他又講的下一輪回、已回的不重答；沒回覆的回答算回了
-    之前全部；回答帶自動連結預覽照樣是回答（rich 的預覽也是：嵌入不看）；暫停中、加成後才能繼續、沒回成、排隊中、鎖起來
-    都是小字提示，不算回答過前面的話；整則小字而有回覆指向的（答不出來、請他換個問法）照指向算回過，那行去掉小字記號
-    當成她的一句進前文；回答切段後只剩小字的最後一段照指向算回過、不進前文
-  - 一則訊息：bot 與別人的不理；開關關著貼一行小字暫停中（開了之後他再講一句就一起回）；沒在加成就鎖起來（貼一行小字，鎖不起來或鎖著還講得了話才回「加成後才能繼續」）；照這串的模型、帶 /askai 同一套工具
-    叫模型（帳記在這位乾爹、這一串，思考 low、上限 16K，查詢字不進 log），人設用乾爹串規則；人物卡跟 /askai 一樣分：
-    本人的進發問者資料（不放會變的時間，隔幾分鐘再問也一字不差；日期與時間在 user 段），他 @ 的人進 target_profile
-    （沒卡的給提示、@ 琇紫不算），其他人的卡加名字對照；送出換字形、換完再把模型照抄的「名字#尾碼」只留名字（小字、錯誤與拒絕的那句不動）、附小字
-    （本人的額度門檻、網搜來源），每段都回覆這一輪的最後一則、不 @ 被回的人；回完更新最後活動、封存多開的串；
-    每段都要求被回的那則還在：回答途中被刪了改回覆這一輪還在的最新一則，都不在回覆讀到的最後一則回答，再退回這一輪讀到的
-    bot 講過的那則（責任聲明；系統訊息不選），再不行才不帶回覆，後面幾段從前一段指的那則接著找；新串第一句回答途中被刪掉
-    重打，重打的那句下一輪回；Discord 說回覆的那則不在（表單錯誤落在 message_reference、10008）才換，別的送出錯誤不換
-  - Claude 沒答改由本地接手（人設不帶只給本地的守則，最後說明一句；Claude 那次新跨過的本人門檻照樣講）；被 Claude 擋下照拒絕、算回過；跑的時候進來的下一輪回
-    （跑完一輪停得下來：改壞時逾時轉紅、不卡住；每則訊息的處理都有時限）；
-    錯誤訊息不當她的回答送。暫時的失敗（沒有結果、逾時、連不上、換模型沒做成、5xx、限流、逾時與設定問題的 4xx（401、403、
-    404、408）、狀態碼不明、回應格式異常、未預期的錯誤，本地接手也暫時失敗的講原因）貼一整則小字、不帶回覆，那題他再講
-    一句時一起回；這題本身造成的（想太久、工具呼叫漏成文字、400／413／422）貼一則請他換個問法的小字、回覆那題，他再講
-    一句時題目只有新的那句；
-    一輪途中丟例外（工具輪、讀串、送出）記 ERROR、貼一行沒回成（不帶回覆）、那題留到下一輪；回答整個送出後才出錯不再貼，
-    上一輪送出過不算（第一輪答完、第二輪出錯照樣貼）；
-    那行貼不出去只記 log
-  - 取消加成：串鎖起來、重新加成解開（成員更新只看這個伺服器的加成；封存沒鎖的不動；解開封存的串要先解封、再封存回去）；
-    啟動時補做錯過的（鎖著的看 Discord 列的封存串、開著的看快取；查不到擁有者的那串不動，查到不在伺服器才鎖）；交給 Hermes 時位子都滿了串裡貼排隊中、開始就刪（比這一輪結束還晚送到的也刪）
-  - 多開的串：最近的幾串留著，其餘還沒閒置到自動封存的封存；已封存、閒置夠久的不動；封存失敗記警告
-  - 新串叫「新的對話」，擁有者講第一句後改成那句的前 20 字；乾爹串的訊息由 `hand_to_sponsor` 交給乾爹功能（沒載入就不理）
-  - 面板（`commands/sponsor_commands.py`）：載入時清掉 Hermes 對話上次留下的 session；三顆按鈕；面板上按的回一則新的、過往對話裡按的改那一則；開串要開關開著、
-    個人額度（照今天的上限，最後幾天放寬）與這期總額都還有，私人討論串、關邀請、閒置封存、第一則是責任聲明與模型選單、開完封存多開的，登記不進去就刪串；
-    過往對話一頁 10 串、每串花費與連結、翻頁；刪除要確認、只有開串的人刪得掉、Discord 沒刪成就不刪登記；
-    額度算還能聊幾則、問幾題（總額剩得比個人少照總額）與重置日，不給乾爹看共用的總額度；模型選單只有開串的人能改；綁乾爹頻道時發面板、置頂說明（舊的刪掉），說明講到的按鈕跟面板上的對得上、不講重置日與「這期」；
-    置頂後 Discord 貼的這則的釘選通知刪掉，找不到、讀不到或刪不掉記警告、請群主到頻道手動刪；置頂失敗是缺權限才講要「釘選訊息」權限，
-    其他錯（連線斷）講晚點再綁、不往外丟；說明發不出去講說明沒發出去（不說成面板發送失敗），舊說明刪掉了就清紀錄，再綁一次補發；
-    以前的說明留下的釘選通知（bot 貼的；bot 在這個頻道只釘說明）綁定（舊頻道與新頻道，新頻道以前綁過留下的也算）與解除時都刪，
-    群友釘的通知（指向說明或別則）、bot 的一般訊息不動，讀不到或刪不掉照實講；刪不掉的講到哪個頻道刪（綁同一個頻道講「這個頻道」、
-    換頻道講「原本的頻道」、兩邊都有兩邊都講）；
-    讀頻道讀不到（缺「檢視頻道」、缺「讀取訊息歷史」（Discord 回空清單，要先看權限）或 Discord 出錯）跟刪不掉分開：
-    只講沒辦法確認有沒有舊的（哪幾種），缺權限才叫人補權限、講缺哪個；
-    解除時已經刪掉的，再綁時不說成沒刪掉；
-    以前的說明留下的釘選通知前後夾了超過 5 則別的訊息也翻得到；
-    換到別的頻道綁，舊頻道的面板與說明都刪掉，刪不掉的照實講是哪個（沒有紀錄時的殘留面板也算）；解除綁定刪掉面板與說明、清掉紀錄（再綁一次照常發），刪不掉的照實講、紀錄留著，
-    分開講刪掉了（釘選通知講幾則、沒有就不提）、本來就不在（面板從來沒發成功、說明被人刪了，不講「已刪掉」）、刪不掉、讀不到；
-    這次刪掉了、還有殘留刪不掉時兩個都講；沒釘上的說明不講「置頂的」；照 id 刪完，綁的頻道、面板與說明所在的頻道都再翻一次，
-    舊程式漏刪的殘留面板與 bot 釘的舊說明一起清掉；
-    釘選裡找到的說明刪不掉算沒刪掉；翻最近的訊息回找不到算頻道不在（不叫群主去那裡刪），其他讀不到講沒辦法確認、不往外丟；
-    沒有成員快取時認不出哪些是 bot 貼的，殘留面板、說明與舊通知講沒辦法確認（不說成沒刪掉）；排在解除或換頻道後面的重發不發；
-    綁定失敗講要哪些權限（含檢視頻道、讀取訊息歷史）；
-    說明刪不掉時記下它在哪個頻道（下次換頻道綁也找得到；舊格式的紀錄換頻道、舊說明刪不掉、新說明又發不出去時也一樣）；
-    直接再綁（不先解除）也照 id 刪完再翻釘選與最近的訊息，舊說明與殘留面板一起清掉；照 id 刪不掉的面板與說明翻的時候
-    不再刪一次（解除時不會說「已刪掉面板…還有面板」）；換頻道時讀不到原本的頻道，請人去原本的頻道看（再綁不會回去翻）；
-    照 id 刪掉了說明、翻釘選回找不到不說頻道不在；
-    說明照自己記的頻道找（面板紀錄清掉也找得到）、綁的頻道不在了照紀錄到面板所在的頻道刪、紀錄在 A 而綁的是 B 時刪 A 的，
-    舊格式只記說明 id 的到綁的頻道刪、只有面板兩欄與說明 id 的舊紀錄照面板的頻道找說明、紀錄不見時到釘選裡認 bot 自己釘的說明（新舊版），
-    讀不到釘選講沒辦法確認說明還在不在、釘選回找不到算頻道不在；頻道都已經不在只清紀錄、講頻道不在（不講「已刪掉」），
-    功能沒載入或出錯時講面板與說明沒刪；發面板與收面板同時來時排隊做（不多留一則說明）；頻道登記的 key 跟 sponsor_store 同一個
-  - 交辦研究（`llm/sponsor/research.py`）：開關、Claude 停用時不收單；只在自己的串；今天的個人上限扣掉這期已用與自己
-    排著、跑著的研究的預算，這期總額扣掉全部已用、所有研究的預留與夜間正在跑那批還沒花完的預算（照夜間工作區讀），不夠最低就不收；預算＝min(單件上限, 剩的)、模型照這一串；報價寫一般花費、上限、前面幾件；確認
-    只有下單的人、只一次、過期取消；取消只能還沒開始的；跑完照結果寫表、清掉題目、報告貼回那一串（做完的照原樣加標題，
-    沒做完的說原因與已花多少，附本人門檻與來源；結算沒寫完改讀用量帳；Hermes 遇錯自己收尾的回答不算報告，照轉送端點
-    記的原因講；報告組不出來時那件照記好的結果、報告照原樣貼、附本人門檻與用到的來源（附不上的那行略過、照樣貼）；題目組不出來的標失敗、說一句，不卡在排著）；重啟時跑到一半的標中斷、收 Hermes、告知已花多少，
-    排著的照排；工作者交辦研究先跑；`/research` 的報價貼在串裡、按鈕換成結果
-  - 做檔（服務本身在 test_claude_documents）：開了單的那一輪，回答最後多一行小字說哪幾種檔、大約幾分鐘；不論這一輪怎麼
-    結束（回答、答不出來、沒回成、本地接手、途中出錯）都放行交檔，回答的最後一段（答不出來的那行）接在回覆對象最後；
-    交檔那則回覆這一輪的回覆對象（他問的那則被刪了改下一個，都刪了才回覆回答那則；每次重送附件都是完整的）、
-    不 @ 人，附成品與原稿 .md，最後小字是這份的花費與本人新跨過的門檻（別人的與總額的不給）；沒做成一行一般字講原因、
-    照樣附原稿；交了但可能沒做完的一行講原因；太大一行說明、不附那個檔；bot 重新啟動做到一半的講中斷與照上限記多少、不再另列花費；串不在了不貼；
-    貼不出去回 False 不往外丟；交完記最後活動。讀串：交檔那則當她的一句帶進前文，之後他講的不算回過；最近一份原稿
-    接在前文最後（超過上限只附前面一段、開頭照實說後面沒附；太大的檔不讀、只接一句說沒附上；做檔關著不讀），之後的回答沒附原稿也照樣帶最近那份；面板說明有做檔那一行、
-    刪串時停掉那串的做檔、連上 Discord 後只開一次重啟收尾與每小時清殘檔、卸載時停掉清殘檔
-  - 圖：只從這一輪還沒回的那幾則拿（前一輪回過的那則的圖不再送），近的優先、最多 3 張、動圖 1 張（帶它的幾幀）、
-    總幀數有上限；抓不到的不送、在給模型的題目裡那則後面講明（查情報、人物卡用的不帶），抓不到兩張就不再抓（沒去抓的照樣講明）；貼了圖的那則接 `(圖)`／`(圖×N)`
-    （跟聊天紀錄同一個標記），只貼圖的也算一題；有附圖就給圖片清單（每張是他幾點哪一則貼的、那則只附了幾張、額度外
-    沒附的別則，最後請她先帶到圖的重點），本地接手照帶；沒圖沒有清單；還有名額時再收這一輪他用回覆指到的那則的圖
-    （排在這一輪的後面、清單講明是他回覆的那則、寫成那則在聊天紀錄裡的行首；Discord 一起附上的、在前文裡的不另外讀，
-    都沒有才照回覆讀一次，讀不到照樣回答；指到別的頻道不讀；收滿了不讀；同一則被回覆幾次、回覆這一輪自己那則都只收一次）；
-    前幾輪貼的圖這次沒附：講是哪幾行、她前面的回答是當時看得到的圖寫的、講到那些圖只照那些回答講（一張都沒附時接在
-    題目最後，有附時寫進清單）；貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）算他貼的圖：收、標 `(圖)`，他回覆
-    指到的那則也收；bot 回答上的嵌入不算
-  - 等預覽：他剛貼的連結 Discord 還沒長出預覽時，讀串前等它長出來（讀回來的串之後不會再變），純文字、已經有預覽的不等；
-    等的時候他又講的一起等、共用一個時限（照設定）；回答途中講的下一輪讀串前等；別人的話、暫停中與沒在加成時他講的不等
-  - 入口接線（訊息、編輯、刪除、表情、關鍵字監控一開頭就問）由 test_shared_conventions 的守衛看
-  - 測試模式：沒注入資料庫的登記表直接丟錯（啟動時的載入也一樣，記警告、不碰正式的表）
+  - 算不算回過照回答的回覆指向：途中他又講的留到下一輪；暫停、鎖串、排隊中、沒回成的小字不算回答
+  - 只回這串的擁有者，帳記在他與這一串；照抄的「名字#尾碼」只留名字，回覆不 @ 人
+  - 暫時的失敗那題下一輪一起回；這題本身造成的（想太久、400／413／422）請他換個問法、算回過
+  - 失去加成就鎖串、恢復後解開，啟動時補做；啟動時查不到他還在不在加成的那串先不動
+  - 交辦研究的預算扣掉還沒確認的報價、排著跑著的研究與夜間正在跑那批還沒花完的；確認時重查額度
 
-執行：
-    cd src && python -m unittest test.test_sponsor -v
+同檔另有圖與等預覽、排隊中、面板按鈕與綁定（不刪群友的釘選通知）、做檔交檔幾組。
+模型、Discord、用量帳、Hermes 都是假的；登記表注入假資料庫，不碰正式的表。
 """
 import collections
 import contextlib
@@ -137,7 +55,10 @@ NOW = datetime(2026, 11, 26, 16, 0, tzinfo=APP_TZ)
 
 
 class FakeDb:
+    """登記表的假資料庫：`_Cursor` 照 `sponsor_store` 的 SQL 常數認是哪一句，在記憶體裡做。"""
+
     def __init__(self):
+        # thread_id → 一列，欄位順序跟表一樣：(thread_id, guild_id, owner_id, model, created_at, last_active_at)
         self.rows: dict[int, tuple] = {}
         self.statements: list[str] = []
         self.fail = False
@@ -193,6 +114,8 @@ class _Cursor:
 
 
 class SponsorThreadTests(unittest.TestCase):
+    """乾爹串的登記表（`sponsor_store`）與「這是不是乾爹串」的判斷。"""
+
     def setUp(self):
         self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
         self.config = {}
@@ -328,6 +251,8 @@ REAL_SEND_MODEL_TEXT = tc.send_model_text
 
 
 class SplitHistoryTests(unittest.TestCase):
+    """讀串時哪些話算回過、哪些留到這一輪回（`split_history`）。"""
+
     def test_only_the_owner_and_the_bots_answers_and_the_unanswered_tail(self):
         history = [
             _msg(BOT_M, "責任聲明", 0, components=["模型選單"]),
@@ -559,6 +484,8 @@ class _Channel:
 
 
 class _Engine:
+    """`LLMCommands` 的替身（`askai_tools`／`tool_reply`）：照 results 依序回答，記下每次叫的參數。"""
+
     def __init__(self, test):
         self.test = test
         self.results = []
@@ -773,7 +700,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
                          f"（那則寫「動起來」；那則貼了 2 張，這次只附 1 張）\n{tc.PICTURE_RULE}", call["image_note"])
 
     async def test_the_frames_have_a_total_cap(self):
-        self.chat.settings = SponsorSettings(image_max_count=2)
+        self.chat.settings = SponsorSettings(image_max_count=2)   # 所有圖加起來的幀數上限；靜態圖一張算一幀
         self.pictures({f"p://{name}": [name.upper()] for name in ("a", "b", "c")})
         channel = self.channel(_msg(OWNER_M, "三張", 5, attachments=[_pic("a"), _pic("b"), _pic("c")]))
         await self.say("三張", channel=channel)
@@ -999,6 +926,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         reads = self.rest_reads(channel)
         self.on_sleep = {2: lambda: setattr(pasted, "embeds", [gif])}
         await self.handle(pasted, channel)
+        # 每 0.5 秒看一次長出預覽沒；第 2 次睡完才長出來
         self.assertEqual(([0.5, 0.5], [2]), (self.slept, reads), "長出預覽才讀串")
         call = self.engine.calls[0]
         self.assertEqual((["C1"], ["p://cat"]), (call["images"], fetched))
@@ -1257,7 +1185,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], tc.split_history(channel.history_msgs, owner_id=OWNER, bot_id=BOT)[1], "擋下照舊算回過")
 
     async def test_copied_anchors_in_the_answer_keep_only_the_name(self):
-        """模型照抄的「名字#尾碼」（含 bot 自己的）只留名字；後面接的小字、錯誤與拒絕的那句不是她寫的回答，不動。"""
+        """模型照抄的「名字#尾碼」（含 bot 自己的）只留名字；來源網址與拒絕訊息故意放同樣的尾碼，那兩處不動。"""
         self.enterContext(mock.patch.object(person_anchor, "_extended", {}))   # 別的測試的撞號名單不帶進來
         channel = self.channel(_msg(OWNER_M, "今天抽哪個池好", 5))
         channel.guild.members = [OWNER_M, OTHER_M, _person(3333, "這位")]
@@ -1280,6 +1208,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
             [Notice(f"user:{OWNER}", 0.8, 8.0, 10.0), Notice("pool", 0.8, 80.0, 100.0)])
         self.engine.web_calls = [{"fallback_source": "claude", "fallback_urls": ["https://a.example"]}]
         await self.say()
+        # 只附本人的門檻：這期總額（pool）的不給乾爹看
         self.assertEqual(["好喔\n-# 你這期的乾爹額度已用到 80%（$8.00／$10）。\n-# 來源：<https://a.example>"], self.sent_text)
 
     async def test_the_claude_attempts_own_notices_stay_when_the_local_model_answers(self):
@@ -1649,7 +1578,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(draft.startswith(tc.DRAFT_LEAD))
         self.assertIn("共 1200 字", draft)
         channel, att = self.delivered("# 原稿")
-        att.size = 4001
+        att.size = 4001                                     # 比 1000 字 × 4 bytes 大：不讀
         channel.add(OWNER_M, "改一下")
         await self.say("改一下", channel=channel)
         self.assertEqual(tc.DRAFT_TOO_BIG, self.engine.calls[-1]["chat_context"][-1], "太大不讀：說有上一份、沒附上")
@@ -1708,6 +1637,7 @@ class ThreadDocumentDeskTests(unittest.IsolatedAsyncioTestCase):
     async def test_files_draft_and_cost_reply_to_the_question_without_pinging(self):
         notices = [Notice(f"user:{OWNER}", 0.8, 8.0, 10.0), Notice(f"user:{OTHER}", 0.8, 8.0, 10.0),
                    Notice("pool", 0.8, 80.0, 100.0)]
+        # 上傳上限照伺服器的，離上限留 512 KB
         self.assertEqual(10 * 1024 * 1024 - 512 * 1024, await self.desk.upload_limit(self.order))
         self.assertTrue(await self.desk.deliver(self.order, self.delivery(notices=notices)))
         kwargs = self.channel.send_kwargs[-1]
@@ -1937,6 +1867,8 @@ def _today(*, total=200.0, spent=130.0, person=10.0, relaxed=False, last_day=Fal
 
 
 class _Ledger:
+    """用量帳的替身：`used` 是 aspent 回的這期已用（鍵是 user_id，None 是整個工作區），`today` 是今天的額度。"""
+
     def __init__(self):
         self.used = {None: 30.0, str(OWNER): 2.5}
         self.today = _today()
@@ -2096,6 +2028,7 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_quota_counts_what_is_left(self):
         text = await self.cog.quota(OWNER)
         self.assertIn("你用了 $2.50／$10.00", text)
+        # 剩 $7.50，照 SponsorSettings 估的每則 $0.08、每題 $0.10 算
         self.assertIn("大約還能聊 93 則，或問 75 題 /askai 高階", text)
         self.assertIn("12/01 重置。", text)
         self.assertNotIn("總額度", text, "不給乾爹看共用的總額度")
@@ -2172,6 +2105,7 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("之後用 Opus 5.5 回答。",), calls[0][1])
 
     async def test_panel_buttons_reply_anew_and_history_buttons_edit_in_place(self):
+        """照按鈕所在那則分：過往對話那則只有本人看得到，就地改；公開的面板上按的另回一則。"""
         interaction, _made, calls = self._interaction(ephemeral=False)
         await self.cog.press(interaction, "quota", None)
         self.assertEqual(["defer", "followup"], [c[0] for c in calls])
@@ -2383,6 +2317,7 @@ class SponsorPanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         return sc.panel_bump.load_runtime(self.path)
 
     def record(self) -> tuple:
+        """（面板頻道, 面板 id, 說明頻道, 說明 id）；說明 id 存在 privacy_message_id 那個鍵。"""
         runtime = self.runtime()
         return tuple(runtime.get(k) for k in ("panel_channel_id", "panel_message_id", "note_channel_id",
                                               "privacy_message_id"))
@@ -3071,6 +3006,9 @@ class _Runner:
 
 
 class _ResearchLedger:
+    """用量帳的替身：`used` 是這位乾爹這期已用、`pool` 是這期總額已用（總額 `total`、個人上限 `person`），
+    `refs` 照工作編號記花費。"""
+
     def __init__(self):
         self.used, self.pool, self.refs = 2.0, 30.0, {}
         self.total, self.person = 100.0, 10.0
@@ -3407,6 +3345,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_worker_runs_research_first_and_waits_while_claude_is_blocked(self):
         self.jobs.add(HermesJob(job_id="nightly-1", kind="nightly", workspace="nightly", user_id=None, thread_id=None,
                                 model="m", status="queued", topic="夜間", budget_usd=1, max_seconds=60, created_at=NOW))
+        # 研究比夜間那件晚排進來，照樣排在前面
         self.clock[0] = NOW + timedelta(minutes=1)
         job_id = await self.queued()
         self.assertEqual(job_id, self.jobs.next_queued().job_id)
@@ -3442,6 +3381,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([job_id], [spec.job_id for spec in self.runner.specs])
 
     def test_relative_dates_are_spelled_out_for_hermes(self):
+        """Hermes 不知道今天幾號：題目前面加日期，「最近」「上週」換成日期範圍。"""
         text = rs.dated_topic("最近和上週的卡池", NOW)
         self.assertIn("今天是 2026-11-26", text)
         self.assertIn("「最近」指 2026-11-12～2026-11-26。", text)
@@ -3478,6 +3418,7 @@ class ResearchCommandTests(unittest.IsolatedAsyncioTestCase):
             followup=SimpleNamespace(send=lambda *a, **kw: record("followup", *a, **kw)))
 
     async def test_a_quote_is_posted_in_the_thread_with_its_buttons(self):
+        # 工作編號照真的長相（job-<uuid>），按鈕 custom_id 的範本才認得
         job_id = "job-" + "0" * 8 + "-0000-0000-0000-" + "0" * 12
         self.cog.research.order = mock.AsyncMock(return_value=rs.Quote(job_id=job_id, text="報價"))
         await sc.SponsorCommands.research_cmd.callback(self.cog, self.interaction(), "題目")

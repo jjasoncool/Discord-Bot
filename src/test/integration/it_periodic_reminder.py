@@ -1,19 +1,14 @@
-"""週期活動提醒：手動發一則提醒到指定頻道，實測 @ 身份組與靜音（需要 live Discord）。
+"""週期活動提醒實測：手動發一則提醒到 Discord，看 @ 身份組與靜音對不對（會真的發訊息）。
 
-**為什麼放 integration/**：會真的發訊息到 Discord。`docker-compose.yaml` 的啟動 gate
-只跑 `test_*.py`，`it_*.py` 自動排除。
+守的底線：
+  - `reset` 講最近一次重置、靜音 @；`ending` 是下一次重置的結束前提醒、正常 @（會跳通知）
+  - 文案與靜不靜音跟正式排程共用 `services.events.periodic_reminder`，@ 誰由這支自己組
+  - 不寫 StateDB、不置底面板：不影響正式排程的去重
+  - 身份組 id 從 runtime 檔讀，要先在 /server_manager 綁定「週期提醒頻道」（綁定時會建身份組）
 
-用法（在 discord-bot 容器內，DISCORD_TOKEN 已注入）：
-    python -m test.integration.it_periodic_reminder reset sea            # 發到綁定的提醒頻道
+執行（discord-bot 容器內，DISCORD_TOKEN 已注入；`--no-ping` 照樣發文案、不讓 @ 生效）：
+    python -m test.integration.it_periodic_reminder reset sea              # 發到綁定的提醒頻道
     python -m test.integration.it_periodic_reminder ending tower <頻道id>  # 發到指定頻道
-    加 --no-ping：照樣發文案，但不讓 @ 生效（只看排版）
-
-- `reset`：講「最近一次」重置（例：9/28 海墟已重置、到 10/26），**靜音 @**
-- `ending`：講「下一次」重置的結束前提醒，**正常 @**（會跳通知）
-
-文案與發送參數跟正式排程共用 `services.events.periodic_reminder`；這支不寫 StateDB、不置底面板，
-所以不會影響正式排程的去重。身份組 id 取自 runtime 檔，要先在 /server_manager 綁定
-「週期提醒頻道」（綁定時會自動建立身份組）。
 """
 
 import asyncio

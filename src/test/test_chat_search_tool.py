@@ -1,35 +1,14 @@
-"""聊天紀錄搜尋做成給模型的工具（`llm/retrievers/chat_search.py` 的 `ChatSearchTools`）：/askai 的 `askai_chat_search_mode=on`。
+"""聊天紀錄搜尋做成給模型的工具（`llm/retrievers/chat_search.py` 的 `ChatSearchTools`）。
 
 守的底線：
-  - 宣告一個 chat_search 工具，query 必填、mode（phrase／topic）、author、channel 選填；使用規則讀 `askai_chat_search_rules.txt`
-    （正式環境的預設路徑讀得到）
-  - phrase：ILIKE 子字串（% 與 _ 會跳脫）、一次掃描同時算計數與最近幾則、有逾時上限、按人與頻道計數、每人附最近幾則原文；人標「名字#尾碼」、頻道標名稱、
-    時間換成本地時間；bot 自己的訊息不算；一筆都沒有就改走 topic 並註明不是一字不差
-  - topic：走 `search_chat` 全庫（不限頻道、折疊、過品質閘），回最像的幾則例句，加上「最像的 N 句裡誰說了幾句」的統計：
-    距離超過上限的不算、同一句重複講的算次數、bot 自己的不算
-  - contains 把兩種模式的範圍鎖在含某個詞的句子（phrase 多一個 ILIKE、topic 交給 search_chat 的 text_contains）
-  - since（本地日期）把兩種模式都鎖在那天本地 00:00 起：換成向量庫的 UTC 寫法，phrase 多一個時間條件、topic 交給
-    search_chat 的 since_timestamp，字面改照意思找時也帶著；讀不懂、晚於今天回錯誤、不查；沒給就不加條件。
-    兩種宣告（全伺服器、鎖一個頻道）都有這個參數
-  - author／channel 用模型看到的名字對：對到一個就過濾；對不到或對到好幾個回錯誤（列出候選）；名字前面帶 `@`、
-    `@` 後面隔著空白的（交給 Hermes 的題目是那個寫法，模型照抄）一樣對得到
-  - 任何失敗（參數錯、不認得的工具、DB 壞）都回 `{"error": ...}`，不往外丟；經過記在 `calls`
-  - 給了固定頻道（插話用）：宣告裡沒有 channel 參數、說明不講其他頻道，兩種模式都只查那個頻道，模型填別的頻道也不看；
-    原本那份全伺服器的宣告不受影響
-  - 群友已經刪掉的訊息不給模型看原文（照原始訊息表的軟刪記號）：topic 對撈回來的查一次、濾掉；phrase 只查要附的例句
-    （每人多留幾則備用，刪掉的由下一則補上），掃描的 SQL 不碰原始訊息表、計數不扣
-  - topic 帶查詢的時間上限；查詢失敗回錯誤給模型，不回「0 句」
-  - phrase 要找的話不到設定的字數（空白不算）就不掃描、改照意思找並註明；預設不擋
-  - 給了白名單（/askai 交發問者看得到的頻道）：兩種模式都只回名單裡的頻道（在 Python 端濾，SQL 不加頻道條件）、
-    名單外的頻道名稱對不到；語意模式沒指定頻道時多撈一倍再濾；沒給白名單照舊全部
+  - 群友已刪的訊息不給模型看原文，剛刪、資料庫還不知道的也濾掉
+  - 給了白名單（發問者看得到的頻道）只回名單裡的，名單外的頻道名稱也對不到
+  - 插話用的固定頻道：宣告裡沒有 channel 參數，模型填別的頻道也只查那一個
+  - 查詢失敗回錯誤、不回「0 句」：不然模型會講成沒人說過；任何失敗都不往外丟
+  - 字面找不到就改照意思找，並註明不是一字不差
 
-  - 夜間資料庫查「群裡第一次出現」（`earliest_mention`）：跟字面模式同一種比對（% 與 _ 跳脫）、有時間上限、每個頻道回最早
-    那則，頻道不放進 SQL
-
-hermetic：假的連線、假的 search_chat，不碰模型與資料庫。
-
-執行：
-    cd src && python -m unittest test.test_chat_search_tool -v
+同檔另有 contains、since、名字對人、太短的字面改照意思找、夜間資料庫的 `earliest_mention` 幾組。
+連線與 `search_chat` 是假的。
 """
 
 import asyncio
@@ -51,6 +30,7 @@ MING, HUA, GE, BOT = "100000000000000111", "100000000000000222", "10000000000000
 MEMBERS = {MING: ["小明", "ming"], HUA: ["小華"], GE: ["明哥"]}
 CHANNELS = {"77": "閒聊", "88": "鳴潮"}
 T = "2026-10-20T13:03:00+00:00"          # 本地（+08:00）21:03
+# 字面掃描回的兩種列：GROUPS 是（作者, 頻道, 則數, 最後一次），RECENT 是最近幾則（作者, 頻道, 時間, 原文, 訊息 id）
 GROUPS = [(MING, "77", 80, T), (MING, "88", 17, "2026-10-01T00:00:00+00:00"),
           (HUA, "77", 3, "2026-09-01T00:00:00+00:00"), (BOT, "77", 5, T)]
 RECENT = [(MING, "77", T, "好了啦  又在裝", "901"), (MING, "77", "2026-10-19T01:00:00+00:00", "好了啦！", "902"),
@@ -64,6 +44,8 @@ def combined(groups, recent):
 
 
 class _Cursor:
+    """假 cursor：對聊天表的查詢照 queue 依序回；問原始訊息表「這幾則有沒有被刪」的另外記，照 deleted 回。"""
+
     def __init__(self, rows):
         self.queue = [list(rows)]
         self.executed: list[tuple[str, tuple]] = []      # 對聊天表下的查詢（連同它前面設的時間上限）
@@ -195,6 +177,7 @@ class ChatSearchToolsTests(unittest.TestCase):
         self.assertEqual(runner.calls[0]["channel_id"], "88")
 
     def test_a_name_copied_with_a_space_after_the_at_still_finds_the_member(self):
+        """交給 Hermes 的題目裡 `@` 後面隔著空白，模型會照抄，也要對得到。"""
         runner = self.tools()
         for author in ("@ming#0111", "@ ming#0111", "@ming", "@ ming", " @  ming "):
             with self.subTest(author=author):
@@ -438,7 +421,10 @@ class ChatSearchToolsTests(unittest.TestCase):
 
 
 class EarliestMentionTests(unittest.TestCase):
+    """夜間資料庫查一個詞在群裡第一次出現：每個頻道最早那則的時間。"""
+
     def test_one_scan_with_a_time_limit_gives_the_first_time_per_channel(self):
+        # 最後一列沒有頻道：不回
         cursor = _Cursor([("77", "2026-11-20T03:00:00+00:00"), ("88", "2026-10-01T01:00:00+00:00"), (None, "x")])
         with mock.patch.object(cs, "_connect", lambda: _Conn(cursor)):
             first = cs.earliest_mention("100%_梗", timeout_seconds=4)
@@ -447,7 +433,7 @@ class EarliestMentionTests(unittest.TestCase):
         self.assertEqual((4000,), limit[1], "先設時間上限（毫秒）")
         self.assertIn("ILIKE %s ESCAPE", sql)
         self.assertIn("GROUP BY 1", sql)
-        self.assertNotIn("channel_id' =", sql, "頻道不放進 SQL")
+        self.assertNotIn("channel_id' =", sql, "頻道不放進 SQL")   # 理由同白名單：加了規劃器會改走全表掃描
         self.assertEqual(("%100\\%\\_梗%",), params, "% 與 _ 照字面比")
         self.assertEqual({}, cs.earliest_mention("  ", timeout_seconds=4), "空的不查")
 

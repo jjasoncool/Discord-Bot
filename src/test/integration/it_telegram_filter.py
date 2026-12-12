@@ -1,21 +1,18 @@
-"""手動抽查：用真的模型判斷 Telegram 歷史樣本，看過濾準不準（只讀資料庫、只印結果，不送任何東西）。
+"""Telegram 過濾準不準的抽查：用真的模型判斷歷史樣本（`services.relay.telegram_filter.judge`），
+只讀資料庫、只印結果，不送任何東西。
 
-上線門檻：期望放行（P）的被隔離要是 0 則；期望隔離（Q）漏掉的是「漏放」，只影響效果。
-E＝兩邊都算對、不計分：罵人但圖有遊戲資訊（照「任一邊有資訊就放行」該放行）、互相矛盾的一對。
-10-06 使用者看過第一輪結果：「我覺得他過濾得不錯，不用太改」——模型隔離的 6 則（11557、12285、13381、13387、
-13461、13481）與放行的 1474 都照模型的判斷改期望值。
-**樣本原文不能放進 prompt 當例句**，否則這裡的分數會虛高、看不出新訊息準不準。
-樣本與期望值見 AI_HANDOFF_AND_TODO.md 的 telegram-llm-filter-quarantine 區塊。
+守的底線：
+  - 上線門檻：期望放行（P）的被隔離要是 0 則；期望隔離（Q）漏掉的是漏放，只影響效果
+  - 樣本裡沒有該拿掉圖的：「文字照送、圖不送」也要是 0 則
+  - E 兩邊都算對、不計分：罵人但圖有遊戲資訊、互相矛盾的一對
+  - 樣本原文不能放進 prompt 當例句，不然分數虛高、看不出新訊息準不準
 
-會佔用主模型，不要在 04:00～07:30 維護時段跑。這支腳本是另一個行程，靠 `gpu_gate` 的跨行程鎖檔跟 bot
-的插話、/askai 一起排隊；判斷本身也是排到為止、不設時限（10-08 起），這裡只量準不準，速度要在 bot 裡量。
-執行（容器內）：
-    docker exec -w /app discord-bot python -m test.integration.it_telegram_filter            # 全部樣本
-    docker exec -w /app discord-bot python -m test.integration.it_telegram_filter 13649 14090 # 指定幾則
-    docker exec -w /app discord-bot python -m test.integration.it_telegram_filter --days 7   # 最近 7 天全部
-加 --save 會把送給模型的圖存到 /tmp/telegram_filter_check/ 方便對照。
-`--days N`：最近 N 天的每個發送單位（相簿算一個）都判一次，列出會被隔離的、會被拿掉圖的（文字照送、圖不送）；
-跟轉發端一樣，有圖標示但圖沒下載到的不判（轉發端也不會判，照常送）。
+`--save` 把送給模型的圖存到 `/tmp/telegram_filter_check/` 方便對照。
+
+執行（容器內；佔用主模型、跟 bot 排同一把顯示卡的鎖，只量準不準、不量速度；避開 04:00～07:30 維護時段）：
+    docker exec -w /app discord-bot python -m test.integration.it_telegram_filter              # 全部樣本
+    docker exec -w /app discord-bot python -m test.integration.it_telegram_filter 13649 14090  # 指定幾則
+    docker exec -w /app discord-bot python -m test.integration.it_telegram_filter --days 7     # 最近 7 天；圖沒下載到的略過，同轉發端
 """
 import asyncio
 import sys
@@ -30,6 +27,7 @@ APP_ROOT = Path("/app")
 SAVE_DIR = Path("/tmp/telegram_filter_check")
 
 # (telegram_messages.id, 期望 Q／P／E, 類別)
+# 11557、12285、13381、13387、13461、13481（期望隔離）與 1474（期望放行）的期望值照模型的判斷定：人看過覺得判得合理
 SAMPLES = [
     (13371, "Q", "灌水"), (13404, "Q", "灌水+無關圖"), (13430, "Q", "灌水"), (13431, "Q", "灌水"),
     (13447, "Q", "灌水"), (13451, "Q", "灌水"), (13474, "Q", "灌水"), (13643, "Q", "灌水+別款遊戲影片"),

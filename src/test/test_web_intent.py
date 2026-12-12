@@ -1,14 +1,12 @@
-"""web 意圖偵測（should_search / classify_route）單元測試。
+"""網路搜尋要不要搜、走哪組引擎、新聞問句怎麼剝成關鍵字（`llm.retrievers.web.intent`）。
 
-涵蓋：① 體育賽事報導主題群（HARD 觸發 + news/week 路由）
-② 體育即時數據（賽程 / 賽果 / 比分 / 場次 → general/day，回歸實際 bug）
-③ 戰績留 news/week（生涯/累計語意）、場次只進路由不進 HARD（避免誤觸）
-④ 周/週 異體字容錯（SOFT 觸發）；並含既有行為回歸測試。
+守的底線：
+  - 單獨的「比賽」「場次」不觸發搜尋：遊戲機制的問句、「停車場次數」這類會誤觸
+  - 賽程、賽果、比分走通用引擎＋當日，帶著體育主題字也一樣：新聞引擎撈不到比分站、賽程頁
+  - 新聞路由一律不用當日、「今天新聞」也走一週：新聞引擎帶當日會回 0 筆；掃整張路由表，新加的規則也擋得到
+  - 新聞問句剝成主題字：新聞引擎比對標題字面，整句撈不到；剝完沒主題換「台灣 新聞」
 
-執行：
-    cd src && python -m pytest test/test_web_intent.py -v
-或：
-    cd src && python -m unittest test.test_web_intent -v
+都是純函式，不連網。
 """
 
 import os

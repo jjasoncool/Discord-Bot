@@ -47,6 +47,8 @@ async def _no_names():
 
 
 class PickTests(unittest.TestCase):
+    """每次抽 3 句：學到 30 句才放一句學到的，100 句以上只留一句預設（數字在 seed_lines_* 設定）。"""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -108,6 +110,7 @@ class PickTests(unittest.TestCase):
         self.fetch.assert_not_called()
 
     def test_lines_that_would_not_travel_are_not_reused(self):
+        # 41 字超過 seed_lines_learned_max_chars（40）：太長的多半在講當時的事
         for bad in ("180 抽全沒了", "這個 AI 很煩", "奶很大", "看 https://x.com", "太" * 41):
             self.assertFalse(ambient_style_lines._reusable(bad), bad)
         self.assertTrue(ambient_style_lines._reusable("錢包有托夢嗎？"))

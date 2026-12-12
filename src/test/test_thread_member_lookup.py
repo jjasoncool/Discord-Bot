@@ -1,19 +1,13 @@
-"""取 thread 與取成員只有一份：utils.discord_threads.fetch_thread、utils.discord_members.resolve_member；
-某人看得到哪些頻道：utils.discord_members.visible_channel_ids。
+"""取 thread、取成員、某人看得到哪些頻道、認乾爹（`utils.discord_threads`、`utils.discord_members`）。
 
 守的底線：
-  1. fetch_thread：快取有就不打 API；封存的（不在快取）用 fetch 拿得到；不存在回 None；不是 thread 回 None。
-     預設拿不到就回 None（顯示用途）；raise_errors=True 時沒權限與 5xx 往外丟——「找不到就清紀錄重建」的呼叫端
-     （巴哈增量更新、社群查詢）要用它，Discord 抖一下才不會把紀錄清掉重開一串。
-  2. resolve_member：快取有就不打 API；快取沒有再問 API；API 說不存在、沒權限、5xx 都回 None 不丟。
-     resolve_user 也先走它（快取優先），不再先問 API。
-  3. 巴哈、社群查詢用 raise_errors=True；PTT 改用 fetch_thread（封存串的新推文送得到）。
-  4. reopen_thread：手上這份看起來沒封存就不送請求；force=True 一律送一次解封（剛在別處封存回去的 thread，
-     手上那份看不出來）；unlock=True 解鎖跟解封一起送（封存的 thread 改不了）。
-  6. is_sponsor：正在加成（premium_since）或身上有 Discord 管理的加成身分組才算，群主一律算；同名的一般身分組不算、
-     不是成員物件不算。require_access(sponsor_only=True) 不是乾爹就回固定那句、回 False。
-  5. visible_channel_ids：頻道照 view_channel 權限、分類不算；討論串要看得到上層頻道，私人討論串另外要是開串的人
-     或能管理討論串；不是成員物件回空集合。
+  - `fetch_thread(raise_errors=True)` 時 5xx 往外丟：巴哈、社群查詢才不會因 Discord 抖一下就清紀錄重開一串
+  - 封存的 thread 也拿得到；`reopen_thread(force=True)` 一律送解封：剛在別處封存回去的，手上那份看不出來
+  - resolve_member 快取沒有再問 API；不存在、沒權限、5xx 都回 None，不往外丟
+  - 某人看得到的頻道（/askai 搜聊天只搜發問者看得到的）：私人討論串要是開串的人或能管理討論串
+  - 認乾爹照加成或 Discord 管理的加成身分組，群主一律算；手動發的同名身分組不算
+
+同檔另有呼叫端核對（只看原始碼字串）一組。Discord 物件都是假的。
 """
 
 import asyncio
@@ -169,6 +163,7 @@ class VisibleChannelIdsTests(unittest.TestCase):
                      self._thread(14, open_parent, private=True, owner_id=5),
                      self._thread(15, manager_parent, private=True, owner_id=99),
                      self._thread(16, None)])
+        # 12 上層看不到、13 是別人開的私人串、16 沒有上層：都不算
         self.assertEqual(discord_members.visible_channel_ids(guild, self._member(5)), {"1", "3", "11", "14", "15"})
 
     def test_no_member_object_sees_nothing(self):
@@ -228,6 +223,7 @@ class CallersTests(unittest.TestCase):
             self.assertIn("raise_errors=True", self._read(rel), rel)
 
     def test_ptt_fetches_archived_threads(self):
+        # 封存的串不在快取，只看快取的話封存串的新推文送不出去
         self.assertIn("await fetch_thread(self.bot, thread_id)", self._read("services/relay/ptt_monitor.py"))
 
 

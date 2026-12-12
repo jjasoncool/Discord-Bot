@@ -1,27 +1,14 @@
-"""Agent 評估的算分（`services/search/eval/agent_eval.py`）：正式模型跑完 /askai 工具輪之後，從每題的經過算分數；
+"""Agent 評估的算分（`services/search/eval/agent_eval.py`）：正式模型跑完 /askai 工具輪後，從每題的經過算分數；
 跑題目那支腳本（`test/integration/it_askai_agent_eval.py`）印的摘要也在這裡看。
 
 守的底線：
-  - 工具呼叫從模型實際收到的對話整理：第幾輪、名稱、模型自己寫的參數、對上的那一份結果；參數壞掉也留著
-  - 名次看模型實際看到的結果；「第一次 search」與「任一次 search 裡最好的」分開算
   - 該查卻沒查的題目算沒找到（分母是全部題目）；只查網路不算查了遊戲情報
-  - Hit／MRR 的算法和搜尋評估（`evaluate.py`）是同一份
-  - 回答的連結：附到正確答案那一篇才算；工具結果的網址欄位與內文都沒出現過的連結要列出來（內文裡有的不算
-    模型自己生的）；`<…>`、Markdown 括號只取網址本身
-  - 用 fetch 讀到正確答案的全文要記到
-  - 工具回錯誤的呼叫每題都記下來，照呼叫順序、同一個工具失敗兩次記兩次；算不算錯誤只看結果是不是物件而且有
-    `error` 這個 key（值是空的、旁邊有別的欄位都算；讀不懂的結果、內文提到 error 的結果不算）
-  - 工具回錯誤不改計分：回錯誤的那次 search 算有查、沒找到，查詢字照記；同一題別次 search 查到的照算
-  - 報告與印出來的摘要要講出幾題、哪幾題有工具呼叫失敗；有任何一次 search 回錯誤的題另外列（別的工具先失敗的
-    也算），題號照傳進來的順序；印出來那一行，兩邊的題數與題號不能印到對方那邊
-  - 不該查的閒聊叫了工具要被數到
-  - 報告裡的 `queries` 可以直接當搜尋評估的關鍵字檔（沒查的題目是空字串）；報告不含回答全文
-  - 沒有經過紀錄的題目不算進題數與分數，但報告與印出來的摘要要講應測幾題、缺哪幾題（照考卷順序）、完不完整；
-    一題紀錄都沒有也要講；完不完整看考卷上每一題有沒有紀錄，不是比筆數；印出來先講應測、再講有結果
-  - 試跑只測考卷前幾題（`--limit`）要記在報告的設定裡，沒給是空的；從命令列一路到寫出來的報告檔都要對
+  - 工具回錯誤不改計分：那次 search 算有查、沒找到，同一題別次 search 查到的照算
+  - 回答的連結附到正確答案那篇才算；工具結果裡沒出現過的連結要列出來（模型自己生的）
+  - 缺紀錄的題目不算分，但報告與摘要要講應測幾題、缺哪幾題、完不完整
+  - 報告不含回答全文（要能公開）；報告的 queries 可以直接當搜尋評估的關鍵字檔
 
-執行：
-    cd src && python -m unittest test.test_search_agent_eval -v
+同檔另有工具呼叫的整理、印出的摘要、`--limit` 記進報告幾組。不跑模型，只拿寫好的經過算分。
 """
 
 import contextlib
@@ -87,6 +74,8 @@ def printed(report):
 
 
 class ToolCallsFromMessagesTests(unittest.TestCase):
+    """工具呼叫從模型實際收到的對話整理：第幾輪、名稱、模型自己寫的參數、對上的那一份結果。"""
+
     def test_rounds_names_arguments_and_matching_outputs(self):
         first, second, third = (call("c1", "search", '{"query": "深塔 重置"}'),
                                 call("c2", "web_search", '{"query": "tower", "kind": "general"}'),
@@ -122,6 +111,8 @@ class ToolCallsFromMessagesTests(unittest.TestCase):
 
 
 class ScoreQuestionTests(unittest.TestCase):
+    """單題算分（`score_question`）：名次照模型實際看到的結果、工具失敗怎麼記、回答附的連結。"""
+
     def test_first_and_best_rank_are_separate(self):
         r = score_question(QUESTION, record(search("fb:1", "fb:2", "ptt:9"),
                                             search("article:7", "fb:3", query="深淵 重置 時間", round_no=2)))
@@ -259,6 +250,8 @@ class UrlTests(unittest.TestCase):
 
 
 class SummaryTests(unittest.TestCase):
+    """整份的摘要與報告（`summarize_agent`、`build_report`）：分母是全部題目，缺紀錄的題目要講出來。"""
+
     def setUp(self):
         self.questions = [dict(QUESTION, qid=f"q{i:02d}") for i in range(1, 5)]
         self.records = [
@@ -368,6 +361,7 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(report["summary"]["failed_search_qids"], ["q01"])
 
     def test_controls_that_used_tools_are_reported(self):
+        """對照題是不該查的閒聊：叫了工具要被數到。"""
         quiet = {"qid": "c01", "question": "晚安", "tool_calls": []}
         noisy = {"qid": "c02", "question": "講個笑話", "tool_calls": [
             {"round": 1, "name": "web_search", "arguments": {"query": "笑話"}, "output": {"results": []}}]}

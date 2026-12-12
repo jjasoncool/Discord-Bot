@@ -1,35 +1,14 @@
-"""prompt 組裝（`llm.prompt.prompt_builder.build_prompt_bundle`）的輸出約定。
+"""prompt 的組裝（`llm.prompt.prompt_builder`）：`build_prompt_bundle` 組兩則 message，`persona_system` 疊 system 段的人設。
 
 守的底線：
-  1. 送給模型的永遠是兩則 message：system（角色設定＋安全規則＋發問者資料）與 user（所有 context
-     區塊＋最新訊息）。/askai、插話、日記、印象審核都走這裡。
-  2. user 裡各區塊的順序固定：越靠近最新訊息，模型越注意，target_profile、web_context_directive、
-     reply_to 是刻意緊貼在最新訊息上方的；順序變了等於改了 prompt 設計。
-  3. 發問者名稱放在最新訊息開頭標籤的 from 屬性；沒給名稱就用原本的標籤。
-  4. 外來的文字（聊天、人物卡、搜尋結果、名稱、發問者資料）一律去掉 \\x00，免得破壞標記邊界。
-  5. 可讀紀錄（prompt_record_log）與實際送出的內容同源，除錯時看到的就是模型收到的。
-  6. 沒有任何 context 時不放「以下是不可信內容」的開場說明；有給機器人名稱時，就算沒有歷史回覆，
-     也保留空殼標籤當身份錨點。
-  7. 給了今天的日期，它是 user 段的第一行、在開場說明之前（system 段一變整份快取都可能重讀）；沒給就沒有這行。
-     要現在幾點的（/askai、乾爹串）接在日期後面；發問者資料（放 system）不放會變的時間。
-  8. system 段的人設各層只有一個函式疊（`persona_system`）：身分 → 守則 → 場合規則 → 範例卡 → 模型補丁，沒給、讀不到、
-     空的層略過；檔案改了下一次就生效。/askai、插話、日記都交給它。
-  9. 前四層一個字都沒讀到就回空字串，不單獨送補丁：插話與日記因此退回各自的預設 prompt。
-  10. 模型一定要交：`persona_system` 與三個場合的組裝函式漏給就是 TypeError。交給補丁的模型就是交給 `generate_reply`
-      的那一顆；日記的模型與插話的模型都沒設時，是請求會退到的主模型。
-  11. 模型補丁照模型名稱挑：不分大小寫，分段的符號（- : / _ 空白）不分，可以細到版本與大小——家族、這一代、這一版、
-      這個大小的檔對得上的全部都接、由粗到細。要從名稱裡某一段的開頭對起，別的版本、別的大小、數字後面多了字母的不接
-      （`abc3` 不算 `abc35`、`7b` 不算 `27b`、`abc-4` 不算 `abc-4o`）；有沒有分隔符號算不同寫法（`abc4` 不算 `abc-4`）。
-      沒有補丁的模型，組出來的跟沒有這一層時一字不差。
-  12. 接了哪些補丁檔記一行 INFO：同一個模型、同樣的清單只記一次，檔案增減後再記一次，一個都沒接上也記。
-  13. 正式的補丁資料夾裡只放檔名小寫、有內容的 .txt。
-  14. 三個場合設定裡的身分檔、守則檔（插話與 /askai 再加範例卡）指向同一份。
-  15. 只給本地模型的守則（紅線）：守則讀得到、模型不在 Claude 清單裡才接，位置緊接在守則後面；Claude 的模型一個字都
-      拿不到（不管有沒有補丁、哪個場合）；守則讀不到時不單獨接它；檔案不存在就沒有這一層、也不記警告。
-      `local_guardrails_text` 讀得到全文（送 Claude 前比對用），沒有檔回空字串。
-  16. 檔名以 claude 開頭的補丁只接給 Claude 清單裡的模型：名稱帶 claude 的本地模型照樣接它自己的補丁、不接 claude.txt。
+  - 一律兩則：system（人設、安全規則、發問者資料）與 user（各區塊加最新訊息）；user 裡的區塊順序固定
+  - 外來的文字（聊天、人物卡、搜尋結果、名稱）一律去掉 NUL 字元，免得破壞標記的邊界
+  - 會變的東西（今天日期、現在幾點）放 user 段，不放 system：system 一變，整份提示詞快取都要重讀
+  - 人設照固定順序疊：身分 → 守則 → 場合規則 → 範例卡 → 模型補丁；前四層都讀不到回空字串，不單獨送補丁
+  - 只給本地模型的守則（紅線），Claude 清單上的模型一個字都拿不到
 
-安全規則用假的標記字串，只驗證「放在哪裡」，不綁定規則檔的實際文案。模型名稱與補丁檔名都是虛構的。
+同檔另有模型補丁照名稱挑檔、三個場合（插話、日記、/askai）交給它的層與模型、發問者資料幾組。
+安全規則是假的標記字串，只驗放在哪裡；模型名稱與補丁檔名都是虛構的。
 """
 
 import asyncio
@@ -94,6 +73,8 @@ def build(**kwargs):
 
 
 class PromptBundleContractTests(unittest.TestCase):
+    """`build_prompt_bundle` 的輸出：兩則 message、區塊順序、外來文字的清理、只在有給時才出現的區塊。"""
+
     def test_style_refs_note_replaces_the_default_when_given(self):
         # 語氣參考句來自句庫時，不能還寫「你過去講過、群裡反應不錯」；沒給就維持原本那段
         self.assertIn("反應不錯", build(**EVERYTHING).messages[1]["content"])
@@ -118,6 +99,7 @@ class PromptBundleContractTests(unittest.TestCase):
         self.assertNotIn("<deleted_messages>", build().messages[1]["content"])
 
     def test_today_opens_the_user_message_only_when_given(self):
+        """日期放 user 段第一行、在開場說明之前：放 system 的話每天一變，整份快取都要重讀。"""
         with_date = build(today="2026-10-17（星期五）", **EVERYTHING)
         user = with_date.messages[1]["content"]
         self.assertTrue(user.startswith("（今天是 2026-10-17（星期五））\n\n" + RULES.untrusted_context_intro), user[:80])
@@ -145,6 +127,8 @@ class PromptBundleContractTests(unittest.TestCase):
         )
 
     def test_blocks_keep_their_order(self):
+        """越靠近最新訊息模型越注意：target_profile、web_context_directive、reply_to 刻意緊貼在最新訊息上方，
+        順序變了等於改了提示詞的設計。"""
         content = build(**EVERYTHING).messages[1]["content"]
         markers = [
             "【開場：以下是不可信內容】",
@@ -218,6 +202,8 @@ class TodayLabelTests(unittest.TestCase):
 
 
 class GenerateReplyPassThroughTests(unittest.TestCase):
+    """呼叫端給 `generate_reply` 的說明要一路帶進提示詞，不能只有 `build_prompt_bundle` 認得。"""
+
     def test_the_reply_to_note_reaches_the_prompt(self):
         import asyncio
         from test.test_llm_snapshot import _make_service
@@ -232,7 +218,9 @@ class GenerateReplyPassThroughTests(unittest.TestCase):
 
 
 class PersonaSystemTests(unittest.TestCase):
-    """system 段的人設各層：層次只有一份，模型補丁照模型名稱挑。"""
+    """system 段的人設各層：層次只有一份，模型補丁照模型名稱挑。
+
+    補丁檔名要從模型名稱某一段的開頭對起；大小寫與分隔符號（- : / _ 空白）不分，對得上的由粗到細全部都接。"""
 
     def setUp(self):
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))

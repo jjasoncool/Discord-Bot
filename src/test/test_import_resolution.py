@@ -1,23 +1,13 @@
-"""所有指向本專案模組的 import 與模組字串，都必須找得到對象。
+"""所有指向本專案模組的 import 與模組字串，都必須找得到對象（只讀原始碼，不實際 import）。
 
 守的底線：
-  1. 每一行 import 都指向存在的模組——包括寫在函式裡、要等執行到那段才載入的延遲 import。
-     搬檔或改名時漏改一處，要在啟動 gate 就擋下，而不是等到 04:00 維護或某個指令被按下才
-     ImportError（啟動時只會載入頂層 import，函式內的不會）。
-  2. `from 模組 import 名稱` 的名稱必須真的存在：是子模組，或在該模組頂層有定義／匯入
-     （只寫在 `if TYPE_CHECKING:` 裡的不算，執行時並不存在）。
-  3. 以字串指定模組的地方（`mock.patch` 目標、`__import__`、`COMMAND_MODULES` 這類清單）
-     也必須指向存在的模組與屬性；字串不會被一般 import 檢查到，搬檔時最容易漏。
-  4. 透過模組別名讀屬性（`import llm` 後的 `llm.某名稱`、`llm.retrievers.web.某名稱`）也要存在：
-     它不是 import，漏掉轉出也不會在 import 當下報錯。
+  - 函式裡的延遲 import 也要指得到：啟動只載入頂層，漏改的要在啟動 gate 擋下，不等到執行那段才出錯
+  - `from 模組 import 名稱` 的名稱要真的存在；只寫在 `if TYPE_CHECKING:` 裡的不算
+  - 字串寫的模組（`mock.patch` 目標、`COMMAND_MODULES`）與經模組別名讀的屬性也要存在：搬檔時最容易漏
+  - 跑在啟動 gate 裡，誤判會讓 bot 起不來：寧可少抓、不可誤判；第三方套件與爬蟲容器的內部不掃
+  - 像模組路徑卻不是模組的字串，加進 `_NOT_MODULE_STRINGS` 並寫理由
 
-這個測試跑在啟動 gate 裡，誤判會讓 bot 起不來，所以規則寧可少抓、不可誤判：
-  - 只看 src/ 底下的專案模組，第三方套件不管。scraper/、telegram_scraper/ 在自己的 container
-    以自己的資料夾為根執行，裡面的檔案不掃描（但 bot 端 import 它們時，目標仍要存在）。
-  - 屬性檢查只看模組頂層 import 的別名，而且在同名變數被重新賦值的範圍內不檢查。
-  - 字串只檢查整串是「a.b.c」形狀、開頭是專案套件、結尾不是副檔名的。
-  - 全程只讀原始碼（AST），不實際 import，不會觸發任何模組的副作用。
-  - 真的長得像模組路徑、卻不是模組的字串，加進 `_NOT_MODULE_STRINGS` 並寫理由。
+同檔另有檢查器自己的測試（`CheckerSelfTests`）。
 """
 
 import ast
@@ -285,7 +275,7 @@ def check_file(path: Path, resolver: _Resolver) -> list[str]:
         base = package[: len(package) - (node.level - 1)] if node.level > 1 else package
         return ".".join(base + ([node.module] if node.module else []))
 
-    # ---- 1～3：import 陳述與模組字串 ----
+    # ---- import 陳述與模組字串 ----
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -316,7 +306,7 @@ def check_file(path: Path, resolver: _Resolver) -> list[str]:
             if reason:
                 problems.append(f"{rel}:{node.lineno}: 字串 \"{text}\" → {reason}")
 
-    # ---- 4：模組別名的屬性讀取 ----
+    # ---- 模組別名的屬性讀取 ----
     # 只收模組頂層 import 的別名；頂層又被賦值成別的東西的名稱不算（分不清是哪個）
     aliases: dict[str, str] = {}
 

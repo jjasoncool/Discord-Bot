@@ -1,19 +1,13 @@
-"""語音斷線後的重連（music/player.py 的 ensure_voice 與 _play_next）。
+"""語音斷線後的重連與接著播（`music/player.py` 的 `ensure_voice`、`_play_next`）。
 
 守的底線：
-  - 語音連線還登記在 discord.py、只是斷了（它正在自己重連）：播放器不動手，等它接回來就沿用同一條連線，
-    不對它 disconnect、也不另建連線（另建會留下舊連線的背景工作，30 秒後把新連線踢出頻道）
-  - 過了寬限期（discord.py 自己一次重連的上限再加一點）還沒接回：在同一個連線物件上重連，不另建新連線
-  - discord.py 自己放棄、把連線從登記表拿掉：不再白等，直接建新連線
-  - 同一物件重連失敗（discord.py 會把它取消登記）：退回建新連線
-  - 正在播的歌被斷線中止：重連後從斷掉的地方接著播同一首，不算播完、不跳下一首、不重複記入已播；
-    同一首連續被打斷太多次才放棄
-  - 歌正常播完（連線還在）：照常換下一首
-  - 被斷線中止的播放，discord.py 不會把它從連線上清掉（is_playing 一直是 True）：同一條連線接回後下一輪就要播得出來，
-    不能卡在「還在播」一直重試
-  - 上一輪出錯、沒等到播完就跳出，那首真的還在播：不打斷它，等它播完才播下一首
+  - discord.py 還在自己重連時不動手、接回沿用同一條連線：另建的話，舊連線的背景工作 30 秒後會把新連線踢出頻道
+  - 過了寬限期在同一個連線物件上重連；discord.py 放棄或同物件重連失敗才建新連線
+  - 被斷線中止的歌重連後從斷掉的地方接著播，不跳下一首；同一首被打斷太多次才放棄
+  - 斷線中止的播放 discord.py 不會清掉（`is_playing` 一直是 True），接回後下一輪不能卡在「還在播」
+  - 上一輪出錯跳出、那首其實還在播：不打斷它，播完才換下一首
 
-不連 Discord：語音連線、頻道、伺服器、ffmpeg 音源都是假物件；時間用 test.fake_clock.FakeClock，不真的等。
+語音連線、頻道、ffmpeg 音源都是假的；時間用 `FakeClock`，不真的等。
 """
 import asyncio
 import os
@@ -116,6 +110,8 @@ class FakeVoiceClient:
 
 
 class FakeSource:
+    """ffmpeg 音源的替身：只記路徑與參數，看從哪首、哪一秒開始播。"""
+
     def __init__(self, path, *, before_options="", options=""):
         self.path = path
         self.before_options = before_options
@@ -135,7 +131,7 @@ class VoiceReconnectTestCase(unittest.IsolatedAsyncioTestCase):
         self.clock = FakeClock()
         self.enterContext(mock.patch.object(music_player, "_clock", self.clock.now))
         self.enterContext(mock.patch.object(music_player, "_sleep", self.clock.sleep))
-        self.enterContext(mock.patch.object(music_player.discord, "VoiceChannel", FakeChannel))
+        self.enterContext(mock.patch.object(music_player.discord, "VoiceChannel", FakeChannel))   # 播放器用 isinstance 認語音頻道
         self.guild = FakeGuild()
         self.channel = FakeChannel(self.guild)
         bot = SimpleNamespace(get_channel=lambda channel_id: self.channel, loop=asyncio.get_running_loop())

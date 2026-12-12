@@ -1,20 +1,11 @@
-"""分層方向的守衛：每個模組屬於哪一層寫在這裡，import 只能指向同層或更下層。
+"""分層方向的守衛：import 只能指向同層或更下層（基礎 → 技術 → 服務 → 功能 → 介面）；分類表 `LAYERS` 就是文件。
 
 守的底線：
-  - 層級由下往上：基礎（utils、sys_settings、settings、constants）→ 技術 → 服務 → 功能 → 介面（commands、discord_bot、music）
-  - `llm/` 與 `services/` 兩個資料夾各自橫跨三層（定義：services＝服務、llm＝LLM 相關技術且 AI 功能也在裡面），
-    所以分類寫到子資料夾／模組，不以頂層資料夾為準
-  - 往上 import 一律紅，不分檔案開頭或函式內（函式內的延遲 import 多半是為了繞循環，正是這裡要抓的）
-  - `if TYPE_CHECKING:` 裡的 import 不算（執行時不存在）
-  - 每個模組都要分得到層；新資料夾沒登記就紅，逼人想清楚它是哪一層
-  - 跨容器 import（`scraper`、`telegram_scraper` 各自是獨立容器）也算違規；現有的列在例外並寫理由，整理套件撞名時清掉
-  - 技術層與服務層不可 import discord（`TYPE_CHECKING` 裡的不算）：它們要能離開 Discord 測試、重用；
-    功能層與介面層就是 Discord 應用本身，可以；基礎層只有列在 `DISCORD_HELPERS_IN_BASE` 的 Discord 工具可以
-
-分類表（`LAYERS`）就是文件：改分類＝改這張表，連同理由。
-
-執行：
-    cd src && python -m unittest test.test_layering -v
+  - 往上 import 一律紅，函式內的延遲 import 也算：它多半是為了繞循環，正是要抓的；`if TYPE_CHECKING:` 裡的不算
+  - 每個模組都要分得到層：新資料夾沒登記就紅，逼人想清楚它是哪一層
+  - `llm/` 與 `services/` 各自橫跨三層，分類寫到子資料夾或模組，不以頂層資料夾為準
+  - 技術層與服務層不可 import discord：要能離開 Discord 測試、重用；基礎層只有 `DISCORD_HELPERS_IN_BASE` 可以
+  - 跨容器 import（`scraper`、`telegram_scraper`）也算違規，例外要列進 `CROSS_CONTAINER_ALLOWED` 並寫理由
 """
 
 import ast
@@ -177,6 +168,8 @@ def discord_importers():
 
 
 class LayeringTests(unittest.TestCase):
+    """掃 bot 行程會載入的每個模組，照分類表檢查真的程式；下一組才是測守衛本身。"""
+
     def test_every_module_has_a_layer(self):
         unclassified, _, _, _ = violations()
         self.assertEqual(unclassified, [], "新模組要先在 LAYERS 登記屬於哪一層（並寫理由）：\n  " + "\n  ".join(unclassified))
@@ -221,6 +214,7 @@ class LayerTableTests(unittest.TestCase):
         self.assertIsNone(layer_of("somewhere.else"))
 
     def test_type_checking_imports_are_ignored(self):
+        """`if TYPE_CHECKING:` 裡的 import 執行時不存在，只給型別註解用，不算依賴。"""
         # 範例用真的模組名：import 解析守衛會檢查字串裡長得像模組路徑的東西
         tree = ast.parse("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import commands.llm_commands\nimport utils.hot_files\n")
         self.assertEqual([t for _, t in imports_in(tree)], ["typing", "utils.hot_files"])

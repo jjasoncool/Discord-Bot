@@ -1,15 +1,12 @@
 """search-mcp 的背景工作（`services/search/background.py`）：定期同步索引、每天補算新文章的向量。
 
 守的底線：
-  - 定期同步：每次同步完排下一次（固定間隔），同步本身丟到別的執行緒做；常駐模式一開就同時跑定期同步與每日維護
-  - 定期同步一直失敗：同樣的錯誤只完整記一次、間隔逐次拉長（有上限），恢復時記一行
-  - 每天 03:00～04:00 之間做一次；同一天不重做（出錯也不在同一個時段裡反覆重試、一直佔 GPU）
-  - 04:00 之後（含 04:00～07:30 維護時段）才啟動的話不補做，等明天 03:00；03:00 前啟動就等到 03:00
-  - 向量開關關著只同步、不算向量；開著就同步並補算
-  - 工作在別的執行緒做，不卡住排程自己的 event loop
+  - 每天 03:00～04:00 做一次、同一天不重做：出錯也不在同一個時段裡反覆重試、一直佔顯示卡
+  - 04:00 之後才啟動（含 04:00～07:30 維護時段）不補做，等明天 03:00
+  - 定期同步一直失敗：同樣的錯誤只完整記一次、間隔逐次拉長（有上限）
+  - 同步與算向量丟到別的執行緒，不卡住 search-mcp 的 event loop；向量開關關著只同步
 
-執行：
-    cd src && python -m unittest test.test_search_background -v
+同檔另有常駐模式同時開兩件工作一組。索引與算向量都是假的。
 """
 
 import asyncio
@@ -38,6 +35,8 @@ def at(day: int, hour: int, minute: int = 0) -> datetime:
 
 
 class NightlyScheduleTests(unittest.TestCase):
+    """每天 03:00～04:00 的維護（`NightlyJob`）：tick 做該做的事，回傳下次醒來的時刻。"""
+
     def setUp(self):
         self.runs = []
         self.job = background.NightlyJob(lambda: self.runs.append(threading.current_thread().name))
@@ -139,6 +138,8 @@ class PeriodicSyncTests(unittest.TestCase):
 
 
 class RunOnceTests(unittest.TestCase):
+    """每日維護那一次（`run_once`）做哪些事。"""
+
     def run_with(self, mode: str):
         index = mock.Mock(vector_store=object())
         index.sync.return_value = SyncReport(1, 0, 0)

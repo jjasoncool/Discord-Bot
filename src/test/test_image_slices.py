@@ -1,18 +1,13 @@
 """切圖給讀字模型的規則（`llm.preprocess.image_slices`）。
+放大是讓讀字模型看清小字（原尺寸會把名稱讀成亂字）；刀落在沒字的地方，一行字才不會被切成兩半。
 
 守的底線：
-  - 一個畫面大小的圖放大再給：放大後還放得下就整張，放不下就分格；格子蓋滿整張圖、每格放大後不超過上限
-  - 分格的刀落在欄與欄、行與行之間沒有字的地方；躲不開字的刀標成不乾淨、兩邊多帶重疊
-  - 不放大（倍率 1）時一個畫面大小的圖整張給、不切也不縮；橫的高解析度畫面只縮不切
-  - 長圖的刀只落在整列沒有字的空白帶；一列上只有一個小標籤也算有字
-  - 找不到空白帶才硬切，硬切的兩塊要重疊、而且標成不乾淨
+  - 一個畫面大小的圖放大再給，放不下就分格：格子蓋滿整張圖、每格放大後不超過上限
+  - 刀只落在沒有字的地方（欄行之間、長圖整列的空白帶）；躲不開字就硬切，兩邊重疊、標成不乾淨
   - 塊數有上限，超過的標成沒讀完
-  - 透明底的圖鋪白；解不出來的分清楚：網頁與亂碼是不是圖、沒下載完是不完整、動圖、像素太多（只看檔頭就擋，
-    解完照實際尺寸再比一次，Pillow 自己判定的超大圖也接住，不往外丟）
-  - 只用 JPEG、PNG、GIF、WebP 的解析器開，其他格式算不是圖；解的時候丟任何例外都算圖檔壞了，不往外丟
+  - 下載來的圖：像素太多只看檔頭就擋，只用 JPEG、PNG、GIF、WebP 的解析器開，解的時候丟任何例外都算壞檔
 
-執行：
-    cd src && python -m unittest test.test_image_slices -v
+同檔另有不放大時整張給、透明底鋪白、上下兩半重讀、解不開的分類幾組。
 """
 import os
 import struct
@@ -175,6 +170,8 @@ class ScreenGridTest(unittest.TestCase):
 
 
 class BlankBandTest(unittest.TestCase):
+    """長圖：刀只落在整列沒有字的空白帶，找不到才硬切。"""
+
     def _tall(self):
         """1000×4000，五段字、段與段之間留 40 列空白。"""
         canvas = _canvas(1000, 4000)
@@ -235,6 +232,8 @@ class BlankBandTest(unittest.TestCase):
 
 
 class HalvesTest(unittest.TestCase):
+    """只有一塊的圖讓讀字模型寫到長度上限時，改切成上下兩半重讀（`plan_halves`）。"""
+
     def test_halves_keep_the_scale_of_the_piece_they_replace(self):
         canvas = _canvas(1000, 1200)
         _write(canvas, 0, 1200)
@@ -303,6 +302,7 @@ class DecodeTest(unittest.TestCase):
                 self.assertEqual(decode(data, max_pixels=10_000), Decoded(None, "not_image"))
 
     def test_cut_off_download_is_broken_not_not_an_image(self):
+        # 位元組數剛好是 200×200×3（RGB 每像素 3 個）
         noise = Image.frombytes("RGB", (200, 200), bytes(range(256)) * 468 + bytes(range(192)))
         data = self.encoded(noise)
         self.assertEqual(decode(data[: len(data) // 2], max_pixels=10**6).problem, "broken")

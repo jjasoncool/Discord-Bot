@@ -1,14 +1,11 @@
-"""搜尋評估（`services/search/eval/evaluate.py`）：Hit Rate@k 與 MRR@10 的算法。
+"""搜尋評估的算分（`services/search/eval/evaluate.py`）：Hit Rate@k 與 MRR@10。
 
 守的底線：
-  - 名次是「第一篇正確答案」的位置；考卷裡任何一篇正確答案都算，「只答一半」的不算
-  - Hit@k＝前 k 名有正確答案的題目比例；MRR@10＝名次倒數的平均，前 10 名以外與沒找到都算 0
-  - 排名看搜尋實際回傳的那一串（含來源上限），查詢字是群友原句
-  - 關鍵字模式也把原句交給重新排序（模擬 MCP 客戶端拆關鍵字時附上使用者原句）
-  - 只考使用者確認過的題目
+  - 名次是第一篇正確答案的位置，只答一半的不算正確答案；MRR@10 裡前 10 名以外與沒找到都算 0
+  - 查詢字是群友原句；關鍵字模式也把原句交給重排（跟 MCP 客戶端拆關鍵字時附上原句一樣）
+  - 只考確認過的題目；考卷固定拆成 A、B 兩半：A 上選參數、B 上驗，避免對同一份題目過度擬合
 
-執行：
-    cd src && python -m unittest test.test_search_eval -v
+同檔另有召回率與 nDCG 一組。搜尋用暫存資料夾裡的小索引，用到重排的那個案例換成替身。
 """
 
 import json
@@ -80,6 +77,8 @@ class MetricTests(unittest.TestCase):
 
 
 class SplitTests(unittest.TestCase):
+    """考卷固定拆成 A、B 兩半：每個分類各自交錯分，兩半的題型比例才接近。"""
+
     def test_halves_are_disjoint_cover_everything_and_keep_category_balance(self):
         questions = ([{"qid": f"q{i:02d}", "category": "情報"} for i in range(1, 11)]
                      + [{"qid": f"q{i:02d}", "category": "攻略-配隊"} for i in range(11, 15)])
@@ -106,6 +105,7 @@ class EvaluateTests(SearchIndexTestBase):
 
         self.assertIsNotNone(results["q01"].rank)
         self.assertIn("ptt:M.1.A.002", results["q01"].returned)
+        # 名次照搜尋實際回傳的那一串算（已套每種來源的上限），跟模型拿到的是同一套排法
         self.assertEqual(results["q01"].returned.index("ptt:M.1.A.002") + 1, results["q01"].rank)
         self.assertIsNone(results["q02"].rank)
 
@@ -135,6 +135,7 @@ class EvaluateTests(SearchIndexTestBase):
         self.assertEqual(stub.queries, [normalize("家主當主C的話聲骸要穿哪套")])
 
     def test_marks_whether_the_answer_has_vectors(self):
+        """報告照「正確答案算過向量沒有」分組看分數；沒給已算向量的清單（沒開向量）就不標。"""
         self.db.ptt("M.1.A.001", "[鳴潮] 文", "深塔海墟每兩週重置")
         index = self.make_index()
         questions = [{"qid": "q01", "question": "深塔海墟", "relevant": ["ptt:M.1.A.001"]},

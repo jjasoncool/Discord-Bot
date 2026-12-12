@@ -1,17 +1,15 @@
-"""模型常駐、主控台換角色與失敗復原測試。
+"""模型常駐與換角色（`services/model_residency.py`）：群主勾的模型一直載著、不見了自己載回；
+換角色先驗證再寫設定檔。
 
 守的底線：
-- 載入前檢查維護時段、模型格子與顯示卡容量；驗證後才釘選。
-- 換角色先驗證再寫設定；失敗時復原，部分復原不得視為成功。
+  - 勾著的模型不在滿兩分鐘才載回；維護時段、後端最近壞過、外面剛清空時只等
+  - 載入失敗、別顆被清空、上次做到一半都整個停用（重啟也一樣），群主解除才恢復：載入失敗會清空全部模型
+  - 確認算得出來、重讀設定檔還在清單上才釘；bot 釘過而設定檔不要的解除，群主自己釘的不碰
+  - 換角色任一題驗證不過就退回：卸新的、載回舊的，設定檔一字不動
+  - 收拾時主模型最後載回：卡快滿時先載的會被擠到共用記憶體，後端不回錯、只是變慢
 
-怎麼測：用記憶體後端替身與暫存設定，走實際 GPU 閘門及復原流程，核對載入順序、最後在線模型和 `restored`；不操作正式模型。
-故障注入與預期（`InGateTests`）：
-- 無故障：主模型最後載回，`restored=True`。
-- `fail_load` 讓 OCR 載入失敗，另用 `on_load` 模擬後端清空主模型：空間與時間足夠時補載主模型，只有它在線，`restored=False`。
-- 降低替身的顯示卡容量，或在 OCR 載入時將 `session.deadline` 設為已到期：只嘗試 OCR，不送主模型載入，`restored=False`。
-突變驗證：在隔離測試行程把 `ModelResidency._vram` 替換成一律阻擋的結果；容量足夠案例應因實際只嘗試 OCR、未補載主模型而失敗。
-
-執行：docker exec -w /app discord-bot python -m unittest test.test_model_residency
+同檔另有格子與顯示卡、主控台勾選與取消、主模型速度、盯換下來的那顆幾組。
+後端是假的；`held_backend` 與 GPU 閘門是真的，設定檔用暫存檔。
 """
 import asyncio
 import json
@@ -90,8 +88,8 @@ class FakeLemonade:
         self.test = test
         self.loaded: dict[str, dict] = {}
         self.events: list[tuple] = []
-        self.base = 1.0
-        self.total = 15.87
+        self.base = 1.0            # 每張卡沒載模型時已經用掉的量（GiB）；測試調它來改卡上還剩多少
+        self.total = 15.87         # 每張卡的總量（GiB）
         self.pid = 100
         self.fail_load: set[str] = set()
         self.wipe_on: set[str] = set()
@@ -173,6 +171,8 @@ class FakeLemonade:
 
 
 class ResidencyTestBase(unittest.IsolatedAsyncioTestCase):
+    """每個測試自己的 GPU 鎖檔、暫存設定檔與狀態檔；`self.t`（計時的時鐘）與 `self.now`（判斷維護時段的時刻）由測試直接撥。"""
+
     def setUp(self):
         gpu_gate._GPU_LOCK = asyncio.Lock()
         gpu_gate._holder = None
@@ -213,6 +213,7 @@ class ResidencyTestBase(unittest.IsolatedAsyncioTestCase):
         svc._client = SimpleNamespace(admin=self.backend)
         svc.base_url = "http://backend.test"
 
+        # 驗證與量速度送的對話請求都到這裡：預設回 ok、每秒 40 tok，reply_hook 換掉回應
         async def probe_chat(target, **kwargs):
             self.replies.append((target, kwargs))
             self.backend.events.append(("reply", target))
@@ -224,7 +225,7 @@ class ResidencyTestBase(unittest.IsolatedAsyncioTestCase):
 
     def write_config(self, data):
         self.config_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.stamp += 2
+        self.stamp += 2       # 每次寫入都讓 mtime 往後走：熱讀照 mtime 認檔案換了沒
         os.utime(self.config_path, (self.stamp, self.stamp))
         hot_files.forget(self.config_path)
         self.addCleanup(hot_files.forget, self.config_path)
@@ -395,6 +396,7 @@ class SlotAndVramTests(ResidencyTestBase):
         self.backend.add("OCR", pinned=True)
         self.backend.loaded["Main"]["pinned"] = False
         inv = self.backend.inventory(available=True)
+        # 對話模型兩格：讀字模型釘著、主模型沒釘，再載一顆會把主模型擠掉
         self.assertIn("擠掉", model_residency.slot_block("Gemma", "llm", inv, cfg))
         del self.backend.loaded["Main"]
         inv = self.backend.inventory(available=True)
@@ -509,6 +511,8 @@ class SlotAndVramTests(ResidencyTestBase):
 
 
 class SeenAndWipeTests(ResidencyTestBase):
+    """不是 bot 動的變化：別人載進來的照前後差記下佔用；兩顆同時不見當成外面清空，等十分鐘再載。"""
+
     async def test_a_model_that_appears_is_measured_and_a_vanishing_one_is_not(self):
         self.resident("OCR")
         self.backend.add("OCR")
@@ -540,6 +544,8 @@ class SeenAndWipeTests(ResidencyTestBase):
 
 
 class OwnershipTests(ResidencyTestBase):
+    """誰動的：bot 只解除自己釘過的；設定檔的角色或常駐清單不是 bot 寫的那樣，私訊一次。"""
+
     async def test_bot_pins_the_config_no_longer_wants_are_released_owner_pins_untouched(self):
         self.backend.add("Gemma", pinned=True)
         self.backend.add("Tiny", pinned=True)
@@ -640,6 +646,7 @@ class ConsoleCheckTests(ResidencyTestBase):
         self.backend.add("Main")
         self.backend.wipe_on.add("RRsmall")
         self.backend.fail_load.add("Main")
+        # 照主控台（owner_alert_commands）的接法：拿操作鎖跑，結果那一行用 inform 私訊
         cog_line = await self.residency.run_op("改常駐模型", lambda: self.residency.check("RRsmall")) \
             if self.residency.try_start("改常駐模型") else None
         owner_alerts.inform(model_residency.ALERT_KIND, model_residency.CONSOLE_KEY, cog_line)
@@ -662,6 +669,7 @@ class ConsoleCheckTests(ResidencyTestBase):
         self.assertFalse([a for a in self.sent("info") if "不是從主控台改的" in a.text])
 
     async def test_a_gate_reached_in_maintenance_checks_nothing(self):
+        """按下時 03:59:50、拿到閘門時已過 04:00：閘門裡再看一次維護時段，不載也不寫設定檔。"""
         self.backend.on_busy = lambda: setattr(self, "now", datetime(2026, 12, 7, 4, 0, 30, tzinfo=APP_TZ))
         self.now = datetime(2026, 12, 7, 3, 59, 50, tzinfo=APP_TZ)
         line = await self.residency.check("RRsmall")
@@ -868,6 +876,8 @@ class SwitchMainTests(ResidencyTestBase):
         self.assertTrue(self.backend.loaded["Main"]["pinned"], "照設定檔釘回")
 
     async def test_each_failed_check_rolls_back_and_stops_asking(self):
+        # hook 收（模型, 請求參數, 第幾個請求）。每一題照參數認：思考那題 think 是 None、工具題帶 tools、
+        # 看圖題 content 是清單、量速度那題 max_tokens=128
         cases = {
             "短題空的": lambda n, k, i: reply("") if n == "Gemma" else reply(),
             "思考漏出": lambda n, k, i: reply(think_leak=True) if n == "Gemma" and k.get("think") is None else reply(),
@@ -879,7 +889,7 @@ class SwitchMainTests(ResidencyTestBase):
         }
         for label, hook in cases.items():
             with self.subTest(label):
-                self.setUp()
+                self.setUp()          # 每種情況從頭來：新的後端、設定檔與狀態檔
                 before = self.config_path.read_text(encoding="utf-8")
                 counter = {"n": 0}
 
@@ -1010,6 +1020,8 @@ class SwitchMainTests(ResidencyTestBase):
 
 
 class RetiredWatchTests(ResidencyTestBase):
+    """換角色之後盯換下來的那顆幾分鐘：它不是角色、沒勾常駐，被請求叫回來就卸掉並私訊。"""
+
     def setUp(self):
         super().setUp()
         self.resident("Main")
@@ -1019,6 +1031,7 @@ class RetiredWatchTests(ResidencyTestBase):
         self.polls = 0
         self.on_poll = None
 
+        # 盯的每一輪之間的等待換成假的：時鐘往前撥，第幾輪由 on_poll 改後端
         async def sleep(seconds):
             self.polls += 1
             self.t += seconds
@@ -1368,6 +1381,8 @@ class MainSpeedTests(ResidencyTestBase):
 
 
 class InGateTests(ResidencyTestBase):
+    """拿到閘門之後：閘門裡再看一次維護時段、收拾（`_restore`）照什麼順序載回、載完怎麼確認。"""
+
     async def test_the_gate_reached_after_four_does_not_load(self):
         """03:59:50 守門都過、等閘門等到 04:00 之後：閘門裡再看一次，不載（人格萃取已經開始用主模型）。"""
         self.resident("OCR")
@@ -1394,10 +1409,12 @@ class InGateTests(ResidencyTestBase):
         self.assertEqual("Main", reloads[-1], reloads)
 
     async def test_cleanup_rescues_main_only_when_capacity_allows(self):
+        """讀字模型載不回、順序載入停下時主模型還沒輪到：放得下才補載主模型一次；補回來也不算完整復原。"""
         for fits in (True, False):
             with self.subTest(fits=fits):
                 self.backend.loaded.clear()
                 self.backend.events.clear()
+                # 主模型沒量過、照檔案大小 32.5 GB 算：每張卡 20 時兩張合計放得下，10 時放不下
                 self.backend.total = 20.0 if fits else 10.0
                 for name in ("Main", "OCR"):
                     self.backend.add(name)
@@ -1417,6 +1434,7 @@ class InGateTests(ResidencyTestBase):
         before = self.backend.inventory(available=True)
         del self.backend.loaded["OCR"]
         self.backend.fail_load = {"OCR"}
+        # 讀字模型載入失敗時連主模型一起清掉（後端載入失敗會清空全部模型）
         self.backend.on_load = lambda name: self.backend.loaded.clear() if name == "OCR" else None
         async with self.svc.held_backend("models:test", gate_seconds=5, settings=self.residency.settings) as session:
             restored, after = await self.residency._restore(session, before, [])
@@ -1432,7 +1450,7 @@ class InGateTests(ResidencyTestBase):
         self.backend.loaded.clear()
         self.backend.fail_load = {"OCR"}
         async with self.svc.held_backend("models:test", gate_seconds=5, settings=self.residency.settings) as session:
-            self.backend.on_load = lambda name: setattr(session, "deadline", session.started)
+            self.backend.on_load = lambda name: setattr(session, "deadline", session.started)   # 載讀字模型那一刻時限就到了
             restored, after = await self.residency._restore(session, before, [])
         self.assertFalse(restored)
         self.assertEqual(["OCR"], [e[1] for e in self.backend.of("load")])

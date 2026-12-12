@@ -1,13 +1,13 @@
-"""驗證層：把 LLM 輸出當成不可信輸入（hermetic，不碰 DB）。
+"""persona agent 驗證層（`llm.persona.agent.validation.validate_diff`）：模型交出的 diff 當成不可信的輸入。
 
-每條測試都對應一次真實觀察到的失敗：
+守的底線：
+  - 證據逐筆反查：查無此 id、屬於別人的只退那一項，其他照收；反查本身失敗時放行，不冤枉
+  - 不寫版本：user_id 不符、全部被退、只剩刪除、confidence=low（不算失敗）；標 high 也照樣驗
+  - 引號比對、上一版編號對帳都只記錄不擋：引號對不上的約一半是冤枉的，拿來退件會砍掉正確的描述
+  - 同一編號只採一筆（revise 勝 keep、keep 勝 drop），不然新版會有兩條幾乎一樣的描述
+  - 指到上一版真實項目的 keep 不必附證據（逼它附只會湊沾邊的）；add、revise 照舊要證據
 
-  - 26 個證據裡有 1 個是編的，夾在兩個真的中間、格式完全合理、前 10 位數字都對
-  - `confidence: high` 的那次執行，正是編造 ID 的那次
-  - strict schema 完全放行 `text=""` + `evidence=[]` 的 add 項
-
-執行：
-    cd src && python -m unittest test.test_persona_agent_validation -v
+同檔另有空殼（text、證據為空）、刪除幾組。證據反查用假的 fetch，不碰資料庫。
 """
 
 import os
@@ -34,7 +34,7 @@ def fetch_only(known, texts=None):
     """
     texts = texts or {}
     def _fetch(sql, params):
-        wanted = params[1]
+        wanted = params[1]   # 參數是（作者 id, 要反查的 id）；known 以外的當成查無此 id 或屬於別人
         return [(i, texts.get(i, "")) for i in wanted if i in known]
     return _fetch
 
@@ -54,6 +54,8 @@ def diff(changes, *, confidence="high", user_id=ALICE):
 
 
 class EvidenceTests(unittest.TestCase):
+    """證據逐筆反查：編出來的 id 格式完全合理（實測夾在兩個真的中間、前 10 位數字都對），看格式分不出來。"""
+
     def test_only_the_poisoned_item_is_rejected(self):
         """逐項處理——整筆丟棄等於為了一顆老鼠屎倒掉一鍋粥。"""
         good = change(trait="好的", evidence_msg_ids=["m1", "m2"])
@@ -117,6 +119,8 @@ class ShapeTests(unittest.TestCase):
 
 
 class SkipTests(unittest.TestCase):
+    """整筆不寫版本的情況：模型自認資料不足、user_id 對不上；自己標 high 也照樣驗。"""
+
     def test_low_confidence_does_not_write_a_version(self):
         r = validation.validate_diff(
             diff([change()], confidence="low"), user_id=ALICE, fetch=fetch_only(REAL)

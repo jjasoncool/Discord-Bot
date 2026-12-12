@@ -1,9 +1,10 @@
 """LLM 客戶端的逾時處理（llm/client/http_client.LlmHttpClient）。
 
 守的底線：
-  - 對話請求（/chat/completions）逾時不重試：逾時代表模型還在寫或後端卡住，再送只會讓同一題拿著顯示卡寫三遍
+  - 對話請求（/chat/completions）等回應逾時（ReadTimeout）不重試：逾時代表模型還在寫或後端卡住，
+    再送只會讓同一題拿著顯示卡寫三遍
   - 其他 POST（例如 embedding）逾時照原本重試到用盡
-  - 連線錯誤照樣重試（那才是連線抖動）
+  - 連線錯誤、連線階段的逾時（ConnectTimeout）照樣重試，對話請求也是（那才是連線抖動）
 
 不打後端：把 httpx 的 post 換成會丟逾時的假物件、退避的 sleep 換成不等。
 """

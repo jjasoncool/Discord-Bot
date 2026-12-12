@@ -1,21 +1,13 @@
 """bot 給 Hermes 叫的工具端點（`services/hermes_tools.py`）：聊天搜尋、讀圖、做檔經 MCP 交給 Hermes 的對話工作。
 
 守的底線：
-  - 沒帶或帶錯 Bearer 金鑰回 401；Host 不在名單上的擋掉；工具清單照交進來的宣告
-  - 認人：照工具名與參數認是哪件工作，只執行那件自己的那組工具；對不上回一句、通知群主；兩件送一樣的呼叫回一句請它
-    換寫法（讀圖換不了寫法，請它再叫一次同一篇），兩件都記一筆、什麼都不拿掉；這件沒開的工具、已經沒時間的不跑
-  - 時間：每次最多跑 bot 的上限，而且要在 Hermes 那邊的逾時（從轉送端點記下那筆算起）扣掉回程之前回去，也不跑過
-    那件工作被叫停的時刻
-  - 回給 Hermes 的都是一般文字（不標錯誤）：認不到、分不出、沒開、沒時間、逾時、工具出錯都一樣
-  - 乾爹串的工作（`log_queries=False`）log 不記參數的值；對不上時也只記參數的鍵
-  - 做檔：照號碼牌認領、跑那件自己的做檔工具；比對只拿宣告裡型別是字串的參數，Hermes 把 formats 從字串改成陣列（或
-    沒改）都認得到；6 萬字的中文內容經 MCP 送得進來（本文上限）；兩件交了一樣的內容請它換標題；對不上、收單太久回「晚點
-    再請你做」，不是「就手上的資料回答」（那樣它會把整份內容貼進回答）；內容不進 log（那件記查詢字也一樣）
-  - 每次呼叫記進那件工作的 `tool_calls`
-  - 開關：沒設金鑰不開；開了聽設定的 port，停掉後 port 放出來；不接停止訊號（SIGINT 留給 bot 收尾）、不改 log 設定
+  - 沒帶或帶錯金鑰回 401；Host 不在名單上的擋掉
+  - 照號碼牌認是哪件工作、只跑那件自己的工具；認不到回一句、通知群主；兩件送一樣的呼叫請它換寫法、都不跑
+  - 每次都在 Hermes 那邊逾時之前回去，也不跑過那件工作被叫停的時刻
+  - 回給 Hermes 的一律是一般文字、不標錯誤：標成錯誤 Hermes 連幾次就停用整個條目
+  - 乾爹串的查詢字、做檔的內容不進 log
 
-執行：
-    cd src && python -m unittest test.test_hermes_tools -v
+同檔另有做檔、啟停幾組。
 """
 import asyncio
 import json
@@ -92,6 +84,8 @@ class HermesToolsBase(unittest.IsolatedAsyncioTestCase):
 
 
 class CallTests(HermesToolsBase):
+    """一次工具呼叫：照號碼牌認是哪件工作、只跑那件自己的工具；認不到、分不出、沒開、沒時間、出錯都回一句一般文字。"""
+
     async def test_a_ticketed_call_runs_only_that_jobs_tools(self):
         mine, other = _Runner("甲的結果"), _Runner("乙的結果")
         a, b = self.job("chat-a", runner=mine), self.job("chat-b", runner=other)
@@ -147,6 +141,7 @@ class CallTests(HermesToolsBase):
         self.assertEqual([], job.tools.ran)
 
     async def test_the_time_left_shrinks_with_how_long_the_call_waited(self):
+        """Hermes 從轉送端點記下那筆就開始計時：這邊要扣掉已經等的，再留回程，趕在它逾時前回去。"""
         job = self.job()
         self.assertEqual(1.0, self.tools._deadline("chat_search", 0.0), "沒等多久：照 bot 的上限")
         self.tools.settings = HermesSettings(tools_key=KEY, tools_call_caps={"chat_search": 60.0},
@@ -185,6 +180,7 @@ class CallTests(HermesToolsBase):
                                                     [c["outcome"] for c in broken.tool_calls]))
 
     async def test_sponsor_jobs_never_log_the_query(self):
+        """乾爹串的工作（log_queries=False）查詢字不進 log：那是乾爹私下問的。"""
         for log_queries, shown in ((True, True), (False, False)):
             with self.subTest(log_queries=log_queries):
                 job = self.job(f"chat-{int(log_queries)}", log_queries=log_queries)
@@ -347,6 +343,8 @@ class HttpTests(HermesToolsBase):
 
 
 class StartStopTests(unittest.IsolatedAsyncioTestCase):
+    """端點的開與關：內嵌在 bot 行程裡，不能搶 bot 的停止訊號、不能改 log 設定。"""
+
     def free_port(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))

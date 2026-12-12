@@ -21,6 +21,7 @@ from llm.prompt.prompt_builder import today_label
 from sys_settings.llm_settings import AskAIIntelSettings, load_llm_runtime_config, LLMServiceSettings
 from sys_settings.time_settings import APP_TZ
 
+# 照抄插話自發那一輪的提示（`ambient_reply._frame_latest`）：正式的改了，這裡要跟著改
 SPONTANEOUS_PROMPT = (
     "（以上是你在群裡旁觀到的最新對話。最新一則是群友彼此在講話、不一定是對你說的——"
     "先判斷適不適合插話；要插就接整段對話裡的具體一點，否則只輸出 [PASS]。）"

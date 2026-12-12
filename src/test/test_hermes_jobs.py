@@ -1,38 +1,13 @@
 """交給 Hermes 的長工作（`services/hermes_jobs.py`），對著本機一個假的 Hermes API server。
 
 守的底線：
-  - 工作編號就是 Hermes 的 session id：只收英數小寫與連字號；轉送標頭可能帶的兩種值（子代理的 session id、主回合的
-    `gwk_` 雜湊，照 Hermes 0.22.5 的算法，釘一組已知的值）都登記成同一件工作，結束後全部取消登記；這是平常認工作的路
-  - 每件工作登記時帶題目的指紋（Hermes 換了算法、標頭的值對不上時，轉送端點照內容認）：文字的題目照去掉頭尾空白後
-    的字算，照 Hermes 實際送出的文字找得到在跑的那件；帶圖的訊息清單取文字那一段、標成有圖；指紋算不出來的題目
-    （落單的代理字元、沒有文字）不擋工作：照樣跑完
-  - 開 run：帶 Bearer 金鑰、session_id、model、照工作區的 provider、input、instructions，不帶 `Idempotency-Key`（帶了
-    Hermes 會把報告留 24 小時）；429／503 照 Retry-After 再試，送出後斷線不重送，`admission_queued` 與其他錯誤＝沒開成；沒設金鑰不開、不登記；開成時叫 on_started(run id)；
-    同一個工作編號還在跑就不開
-  - 登記到轉送端點的工具：對話工作帶 bot 的工具組、放行名單，照授權表擋（`enforce`）；交辦研究、夜間（預設 profile）
-    帶放行名單，也照授權表擋（`enforce_default`）
-  - 等結束：輪詢到 completed／failed／cancelled；時間或花費到八成先 steer 一次請它收尾（running 才送）；超過時間叫停、
-    等它停下回 timeout（被叫停的 run 沒有報告）；問不到狀態太多次回 lost 並叫停；Hermes 重開後回 unknown 就送
-    resolve-unknown、回 lost、不叫停；開 run 後把會被叫停的時刻記在轉送端點的那件（工具端點不跑過它）
-  - 收尾：等轉送都送完、結算寫完才讀花費與門檻（等不到標成花費可能少算）；讀完報告才刪 session（還有回合在跑就等一下
-    再刪）；來源、門檻、花費交回；被取消時盡力叫停、刪 session、取消登記再往外丟；cleanup 叫停加刪 session
-  - Hermes 回的本文解不開（不是 JSON、巢狀太深）：當成空的、照狀態碼處理，不往外丟
-  - steer／stop 只對進行中的工作送，Hermes 拒絕回 False
-  - 狀態面板的重測（`probe_chat`）：用對話 profile 的金鑰列一次 `/p/chat/v1/models`；200 才算通，被拒、連不上算失敗，
-    沒設金鑰標「沒設」、呼叫端說一定要有時（有 Claude 金鑰）才算失敗
-  - 轉送端點的工作表：別名認得到同一件；`only()` 照工作算（不照別名算）；結束的工作一小時內認得是「剛結束」
-  - 題目裡會被 Hermes 當成引用展開的 `@`（`@diff`、`@staged`、`@file:`、`@folder:`、`@git:`、`@url:`、別的 `@字:值`；
-    在最前面、換行後、中文字後、括號後的都算）送到 Hermes 時後面多一個空白；`@` 後面是中文的名字、電子郵件、
-    `…/@名字` 的網址、接在英數後面的 `@`、落單的 `@` 原樣送到；補過的字再送一次不變。訊息清單只改每則的文字內容與
-    每個文字段（一則裡有幾段就改幾段），圖片、其他的段、文字不是字串的段原樣，呼叫端手上那份不被改；`instructions`
-    與請它收尾的話照原樣送。登記的指紋是補過之後的字：照 Hermes 收到的字找得到那件，照原本的字找不到；有限件數的
-    執行器（對話工作走的）送出與登記的也是補過的那一份。照 Hermes 0.22.5 的兩條引用規則產生的幾萬個寫法（`@` 前面
-    放每一個 ASCII 字元與幾種不是 ASCII 的字），補過之後一個都對不上
-  - 訊息清單裡的圖片只收 `data:` 網址、裡面不能有引用的寫法（哪一則都一樣）：遠端的網址、帶著引用寫法的、不是字串的
-    都丟 ValueError，什麼都不送、不登記
-  - 單件收尾（`run_recorded`，交辦研究與夜間共用）：開成時記 run id；花費照 Hermes 那件記的，結算沒寫完時以用量帳為準；
-    比對還是跑中才改成做完或失敗、清題目；Hermes 那一步出錯時收掉 Hermes 那邊、照用量帳記花費、標失敗，照參數往外丟
-    或記一筆 ERROR；工作表寫不進去只記警告
+  - 轉送標頭可能帶的兩種值都登記成同一件工作、結束後全部取消登記：轉送端點靠這個認工作、記帳
+  - 開 run 不帶 `Idempotency-Key`（帶了報告會留在 Hermes 24 小時）；送出後斷線不重送：重送可能開出第二件
+  - 時間或花費到八成先請它收尾，超過時間叫停；等轉送與結算寫完才讀花費，等不到標成可能少算
+  - 被取消、出錯也叫停、刪 session、取消登記；對話工作收完才放位子
+  - 題目裡會被當成引用的 `@`（`@file:` 這類）補空白、圖片只收 `data:` 網址：不然群友一句話就讓 Hermes 讀檔
+
+同檔另有對話 profile 與排隊、題目指紋、單件收尾（`run_recorded`）、工作表、身分檔幾組。
 """
 import asyncio
 import copy
@@ -82,6 +57,8 @@ DEEP = "[" * 200_000 + "]" * 200_000
 
 
 class FakeHermes:
+    """本機的假 Hermes API：記下收到的請求；回什麼照測試填的欄位與佇列（statuses、start_replies、delete_replies…）。"""
+
     def __init__(self):
         self.runs_posted = []
         self.statuses = []          # 每次 GET 依序回的 status；用完停在最後一個
@@ -166,6 +143,8 @@ class FakeHermes:
 
 
 class HermesTestBase(unittest.IsolatedAsyncioTestCase):
+    """sleep 不真的睡：只把 `self.now` 往前推、記進 `self.slept`，時間上限與輪詢都照這個鐘算。"""
+
     async def asyncSetUp(self):
         self.hermes = FakeHermes()
         self.server = TestServer(self.hermes.app())
@@ -193,8 +172,11 @@ class HermesTestBase(unittest.IsolatedAsyncioTestCase):
 
 
 class HermesJobsTests(HermesTestBase):
+    """一件工作從開 run 到收尾：開不開得成、請它收尾、叫停、讀花費、刪 session、取消登記。"""
+
     def test_job_ids_and_the_keys_hermes_sends(self):
         self.assertEqual((JOB, JOB_GWK), hj.affinity_keys(JOB))
+        # 工作編號直接當 Hermes 的 session id：只收英數小寫與連字號
         for bad in ("", "Research-1", "a/b", "a..b", "cron_20261126_010101", "x" * 65, "a:b"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 hj.check_job_id(bad)
@@ -398,6 +380,7 @@ class HermesJobsTests(HermesTestBase):
         with self.assertLogs(hj.logger, "WARNING"):
             result = await self.runner.run(self.spec(max_seconds=10))
         self.assertEqual("timeout", result.status)
+        # 上限 10 秒＋叫停後的寬限 30 秒（asyncSetUp 設的），最後 10 秒是輪詢間隔的餘裕
         self.assertLessEqual(self.now[0], 10 + 30 + 10, "叫停後最多再等 grace")
 
     async def test_losing_hermes_gives_up_and_stops(self):
@@ -476,7 +459,7 @@ class HermesJobsTests(HermesTestBase):
         self.assertTrue(await results["steer"])
         self.assertIn(("steer", {"input": "多查一點"}), self.hermes.controls)
         self.hermes.control_status = 409
-        self.runner._runs[JOB] = ("run_abc", None)
+        self.runner._runs[JOB] = ("run_abc", None)   # 給一個 run id，stop 才送得出去（這次 Hermes 回 409）
         with self.assertLogs(hj.logger, "WARNING"):
             self.assertFalse(await self.runner.stop(JOB))
 
@@ -1147,6 +1130,8 @@ class _RecordedJobs:
 
 
 class _RecordedRunner:
+    """假的 HermesJobs：開成時叫 on_started("run-7")，再交回結果或丟例外；cleanup 記下收掉哪件。"""
+
     def __init__(self, result=None, error=None):
         self.result, self.error, self.cleaned = result, error, []
 
@@ -1231,6 +1216,8 @@ class RunRecordedTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AnsweredTests(unittest.TestCase):
+    """能不能當回答：Hermes 出錯也會自己收尾成一般的回答，只看狀態與有沒有字會把錯誤說明當成回答。"""
+
     def test_only_a_clean_finished_output_counts(self):
         cases = {
             ("completed", "報告", None, None): True,

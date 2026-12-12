@@ -1,19 +1,14 @@
-"""Persona agent 執行迴圈的單元測試（hermetic：假 LLM、假 DB）。
+"""人格 agent 的執行迴圈（`llm/persona/agent/agent.py`）。
+agent 是黑箱，它回的狀態是除錯與算失敗率唯一的依據。
 
-驗證迴圈在各種模型行為下都收斂到明確狀態——agent 是黑箱，這些狀態就是之後
-（寫進 runs 表後）唯一能拿來除錯與統計失敗率的東西：
+守的底線：
+  - 各種模型行為都收斂成明確的狀態（ok、max_steps、rejected_schema、context_exceeded、error）
+  - 例外也收斂成狀態、不往外拋：批次裡一個人失敗不能波及其他人
+  - 工具結果用 `role:"tool"`＋正確的 `tool_call_id` 回填，不然模型接不上
+  - 收集階段一律不思考：選下一個工具是機械決策，選項已被 schema 限死
+  - 群友暱稱表附在指示後面、跟共用規則檔講同一張表：不然模型會把叫人的暱稱寫成某人的口頭禪
 
-  ok / max_steps / rejected_schema / context_exceeded / error
-
-以及三件錯了很難察覺的事：
-  ① 工具結果要以 `role:"tool"` + 正確的 `tool_call_id` 回填，否則模型接不上
-  ② 收集階段 thinking 必須關；產出階段跟著 `FINAL_STEP_THINKING`（預設關）
-  ③ 任何例外都要收斂成 status，不能往外拋（批次執行時單人失敗不該波及其他人）
-  ④ 群友暱稱表要附在給模型的指示後面，且跟共用規則檔講的是同一張表——不然模型會把
-     叫人的「阿喵」寫成某人的語尾口頭禪
-
-執行：
-    cd src && python -m unittest test.test_persona_agent_loop -v
+同檔另有沿用舊描述（keep）與佐證、思考與 token 預算、工具分派幾組。模型與資料庫都是假的。
 """
 
 import asyncio
@@ -67,7 +62,7 @@ class FakeService:
         # messages 是傳參考、迴圈會持續 append，直接存會拿到最終狀態而非「當下送出的內容」
         self.calls.append({**kwargs, "messages": [dict(m) for m in kwargs["messages"]]})
         if not self.script:
-            return says(VALID_DIFF)
+            return says(VALID_DIFF)      # 排好的回應用完就一直回合法的 diff，迴圈多走幾步也收得了尾
         nxt = self.script.pop(0)
         if isinstance(nxt, Exception):
             raise nxt
@@ -148,6 +143,8 @@ class HappyPathTests(unittest.TestCase):
 
 
 class GuardrailTests(unittest.TestCase):
+    """收手與出錯：步數或 token 預算用完照樣產出 diff；輸出不是 JSON、模型出錯收斂成狀態，不往外丟。"""
+
     def test_max_steps_still_produces_diff_but_flags_status(self):
         svc = FakeService(
             [says(tool_calls=[tool_call("get_messages", '{"user_id": "1001"}')])] * 3
@@ -747,7 +744,7 @@ class InheritKeepEvidenceTests(unittest.TestCase):
         """造出 2026 年某天（UTC 中午）的 Discord snowflake id。"""
         from datetime import datetime, timezone
         ms = int(datetime(2026, month, day, 12, tzinfo=timezone.utc).timestamp() * 1000)
-        return str(((ms - 1420070400000) << 22) + seq)
+        return str(((ms - 1420070400000) << 22) + seq)   # 1420070400000：Discord id 計時的起點（2015 年初，毫秒）
 
     def test_cap_keeps_the_newest_by_message_time_not_position(self):
         """真實案例（550519819263541258 第 3 項，歷史 17 則）。
@@ -862,6 +859,7 @@ class KeepEndToEndTests(unittest.TestCase):
             return write_result
 
         from llm.persona.agent import store
+        # 證據反查：數字 id 都當成本人真的說過的訊息（原文空白），其他的查不到
         ctx = tools.ToolContext.build(
             guild_id=1, allowed_ids=[ALICE],
             fetch=lambda sql, params: [(i, "") for i in params[1] if i.isdigit()],

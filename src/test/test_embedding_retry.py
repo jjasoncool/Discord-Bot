@@ -1,19 +1,12 @@
 """轉向量（`llm/client/embedding_client.py` 的 `SafeLLMEmbedding`）遇到錯誤時怎麼重試。
-
-聊天記憶寫入、/askai 的 RAG、情報搜尋算向量都走這裡；聊天記憶寫入還拿著 GPU 閘門，重試多久插話與 /askai 就卡多久。
+聊天記憶寫入拿著 GPU 閘門，重試多久插話與 /askai 就卡多久。
 
 守的底線：
-  - 某段文字讓後端出錯（`LlmAPIError` 4xx）：照舊加空白重試、整批失敗改逐筆（舊版 Ollama 特定文字會當掉）
-  - 後端回 5xx（`is_backend_fault`）：和連不上一樣直接往外丟——後端自己壞了（顯示卡裝置掉了）不是文字的問題，逐筆只會每則各吃一次 5xx
-  - 連不上或逾時（`is_unreachable`）：直接往外丟、不重試、不改逐筆——後端整個卡住，重試只會每次各等一次逾時
-    （2026-10-09 一則訊息被拖到四次逾時，bot 的 AI 全卡一個多小時）
-  - async 路徑一樣：逾時不再改走 sync 重試
-  - 「拿著 GPU 閘門」模式（`make_safe_llm_embedding(holding_gpu_gate=True)`，聊天記憶寫入與情報搜尋算向量用）：
-    單次請求、排隊等 embedding 名額、載入模型各最多 `gated_embed_timeout` 秒，傳輸層不重試；
-    等名額等太久當成逾時往外丟。沒指定時照模型呼叫的逾時與重試
+  - 只有文字讓後端出錯（4xx）才加空白重試、整批改逐筆：有的後端遇到特定文字會當掉，加空白就過
+  - 5xx、連不上、逾時直接往外丟，不重試、不改逐筆：後端自己壞了，逐筆只會每則各等一次
+  - 拿著 GPU 閘門時，單次請求、排隊、載入模型都用較短的上限，傳輸層不重試
 
-執行：
-    cd src && python -m unittest test.test_embedding_retry -v
+同檔另有 async 路徑逾時不改走同步重試一組。後端的 HTTP 是假的。
 """
 
 import asyncio

@@ -1,20 +1,14 @@
-"""插話上網查（`llm.ambient.ambient_search`）：琇紫判斷要不要插話的同一次生成裡，可以先查一次。
+"""插話時先查一次（`llm.ambient.ambient_search`）：遊戲情報、網路、這個頻道的聊天紀錄，
+跟判斷要不要插話在同一次生成裡。
 
 守的底線：
-  - 開關 off → 不給工具；dry_run（記錄模式）→ 工具照宣告（情報只有 search、沒有 fetch，加 web_search），
-    規則讀插話自己的規則檔（不是 /askai 要附網址那份）；on → 宣告與規則和記錄模式一字不差（提示詞快取不失效）
-  - 同一次插話只執行第一個呼叫，第二個回「只能查一次」
-  - 每天額度：用完當天不宣告工具；每次有查的插話扣一次（記錄模式也扣，成本在多出來的那一輪）
-  - web_search 的查詢字含群友名字或識別碼就擋下，不碰內層工具；情報查詢只到本機、不檢查
-  - 記錄模式：不呼叫內層工具、回固定說明、記下查詢字與判定
-  - 準備情報工具逾時 → 只剩網路搜尋；工具失敗回錯誤給模型、不往外丟
-  - 名字檢查的名單：全伺服器 Discord 名字加在場的人的自介、印象暱稱；查不到暱稱只用 Discord 名字
-  - 聊天紀錄搜尋（chat_search）：`ambient_chat_search_mode` 開著、呼叫端也交了建它的函式才宣告，用的是沒有 channel 參數
-    的那份宣告（不隨頻道與觸發的人變）；它的規則是同一份規則檔的最後一段，只在這時給；真的要查才建工具；查詢字不做名字檢查
-    （只查本機，本來就要填群友的名字）；和另外兩個工具共用「一次插話只查一次」與每天的額度；記錄模式一樣只記不查
+  - 網路搜尋的查詢字含群友名字就擋下、不送出網；情報與聊天紀錄只查本機，不檢查名字
+  - 一次插話只執行第一個呼叫（三種工具共用）；每天額度用完不宣告工具，記錄模式也扣（成本在多出來的那一輪）
+  - 記錄模式只記查詢字、不真的查；on 與記錄模式的宣告和規則一字不差，切換時提示詞快取不失效
+  - 聊天紀錄的宣告沒有 channel 參數：她在公開頻道回話，只查所在的頻道、不讓模型選
+  - 網路搜尋改用 Claude 備援時，花費記在夜間工作區
 
-執行：
-    cd src && python -m unittest test.test_ambient_search -v
+同檔另有工具失敗與逾時、名字檢查名單的來源幾組。情報、網路、聊天紀錄的工具都是假的。
 """
 
 import asyncio
@@ -81,6 +75,8 @@ def _switch(chat):
 
 
 class PrepareTests(unittest.IsolatedAsyncioTestCase):
+    """準備這次插話：宣告哪幾個工具、帶哪段規則；開關、額度、情報逾時怎麼影響。"""
+
     def setUp(self):
         ambient_search._QUOTA.reset()
         self.addCleanup(ambient_search._QUOTA.reset)
@@ -181,6 +177,8 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ExecuteTests(unittest.IsolatedAsyncioTestCase):
+    """模型真的呼叫工具時：只執行第一個、扣額度、出網的才做名字檢查、記錄模式只記不查。"""
+
     def setUp(self):
         ambient_search._QUOTA.reset()
         self.addCleanup(ambient_search._QUOTA.reset)
@@ -252,6 +250,7 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, ambient_search._QUOTA.used(NOON))
 
     async def test_a_query_naming_a_member_is_blocked_before_leaving(self):
+        # 這裡只驗名字；#尾碼、長數字這類識別碼的擋法在 test_member_names 驗
         tools = self.tools(mode="on")
         payload = await self.call(tools, "web_search", {"query": "糯糯 生日"})
         self.assertIn("群友的名字", payload["error"])
@@ -278,6 +277,7 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("ok", tools.records[0]["verdict"])
 
     async def test_the_web_calls_are_handed_on_for_the_source_line(self):
+        """用到 Claude 網搜備援時，送出的插話照這份呼叫紀錄附來源。"""
         self.web.calls = [{"query": "q", "fallback_source": "claude", "fallback_urls": ["https://a.example"]}]
         self.assertEqual(self.web.calls, self.tools(mode="on").web_calls)
         del self.web.calls
@@ -308,6 +308,8 @@ class ExecuteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NamePartsTests(unittest.IsolatedAsyncioTestCase):
+    """名字檢查的名單：全伺服器的 Discord 名字，加上在場的人的自介、印象暱稱；bot 不算。"""
+
     @staticmethod
     def guild(*members):
         return SimpleNamespace(id=1, members=list(members))

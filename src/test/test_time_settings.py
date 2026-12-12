@@ -1,9 +1,13 @@
 """全站時區設定裡問時段的函式（`sys_settings/time_settings.py` 的 `busy_hours`）。只算時間，不碰任何服務。
 
 守的底線：
-  - 時段：在夜間工作兩輪、每日維護裡回那個時段的名字（時間照設定寫），之外回 None，幾秒內就到的也算、剛結束的不算
+  - 時段：在夜間工作兩輪、每日維護裡回那個時段的名字（時間照設定寫），之外回 None；給了 `lead_seconds` 時
+    那麼多秒內就到的也算（沒給只看現在）、剛結束的不算
   - 夜間工作的兩個時段照它的設定（`KnowledgeJobSettings`），每日維護問共用的 `in_maintenance`
   - 給的時間先換成本機時區再比
+
+主機的 Hermes 升版腳本進 bot 容器照這個函式名、`lead_seconds` 與回的時段名稱判斷要不要等：
+改了要等 bot 重啟後在主機跑 `scripts/test`。
 """
 import os
 import sys
@@ -56,6 +60,7 @@ class BusyHoursTests(unittest.TestCase):
             self.assertIn("每日維護", busy_hours(self.at(12, 0)), "維護時段問共用的那一份")
 
     def test_the_time_is_read_in_the_local_zone(self):
+        # UTC 17:30＝本機（UTC+8）隔天 01:30
         self.assertIn("晚上那輪", busy_hours(datetime(2026, 12, 3, 17, 30, tzinfo=timezone.utc)))
 
 

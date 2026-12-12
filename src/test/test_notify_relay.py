@@ -1,14 +1,12 @@
-"""notify_server 共用來源模組（_process_relay / _RELAY_SOURCES）守門測試。
+"""轉發的接線、送出鎖與抓外人網址（notify_server 的 _RELAY_SOURCES、services/relay 的監看器、活動封面）。
 
-守的是「fb / article / it_article 收斂成單一 _process_relay」這次重構，避免改壞現役
-FB / IT 推送，並確認巴哈維持自有 handler（不被併進泛用表）。
-另守：推送和 30 分鐘一次的保險輪詢同時找到同一篇公告時只送一份（兩條路各建各的監看物件、
-已送紀錄要送完才寫，靠的是跨物件的送出鎖；曾經同一篇連圖貼了兩次）。
-另守：轉發與活動排程抓外人寫的網址（文章裡的圖、PTT 內文的連結、巴哈的附圖、FB 影片、活動封面）都走
-`utils.safe_fetch`：每一跳都檢查、內部網路位址不連、邊讀邊算大小；暫時的失敗才重試。假的連線借讀圖測試那一套。
-
-執行：
-    cd src && python -m unittest test.test_notify_relay -v
+守的底線：
+  - fb、article、it_article 登記在 _RELAY_SOURCES、各有可呼叫的 handler；巴哈不在表裡，用自己的 _process_bahamut
+  - FB 與官網公告用同一個頻道設定（活動偵測靠這個），IT 發到硬體新聞頻道
+  - 推送和保險輪詢同時找到同一篇公告只送一份：兩邊各建各的監看物件、已送紀錄送完才寫，靠跨物件的送出鎖
+  - 文章的圖、PTT 內文的連結、巴哈的附圖、活動封面都走 utils.safe_fetch（假的連線借讀圖測試那一套）：
+    內部網路位址不連、轉址照跟、邊讀邊算大小（網頁只讀開頭）、帶 User-Agent
+  - 暫時的失敗（例如 5xx）才重試、404 不再試；一個網址壞了、活動封面抓到的不是圖，都只略過那一個
 """
 
 import asyncio
@@ -88,7 +86,7 @@ class PushAndPollTests(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.db = StateDB(Path(self._tmp.name) / "state.db")
         await self.db.connect()
-        base_monitor._send_locks.clear()
+        base_monitor._send_locks.clear()   # 送出鎖是模組層級的一份，別的測試留下的先清掉
 
     async def asyncTearDown(self):
         await self.db.close()
@@ -211,6 +209,7 @@ class RelayDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got, ["https://i.imgur.com/d.png"])
 
     async def test_bahamut_images_without_declared_size_are_sent_and_failures_skipped(self):
+        """沒宣告大小的圖（`_page` 沒給 content_length）照樣送；沒列的網址假連線回 404，跟內網的一樣只略過那一張。"""
         sent = []
         thread = SimpleNamespace(send=mock.AsyncMock(side_effect=lambda **kw: sent.append(kw)))
         site = self._site({"https://b.example/2.gif": _page(body=b"gif", content_type="image/gif"),

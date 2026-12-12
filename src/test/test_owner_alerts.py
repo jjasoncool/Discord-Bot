@@ -1,38 +1,14 @@
-"""要群主介入的狀況：`utils/owner_alerts.py` 的警報匯流排、`commands/owner_alert_commands.py` 的私訊＋「重新偵測」與
-「機器人狀態」、`utils/discord_members.require_access(allow_dm=)`、`utils/dm_notifier.send_dm(view=, files=)`、`LLMService.probe`。
+"""要群主介入的狀況：警報匯流排（`utils/owner_alerts.py`）、私訊與「重新偵測」
+（`commands/owner_alert_commands.py`）、被拉進別人的伺服器。
 
 守的底線：
-- 下層任何執行緒 `emit` 一把警報，群主收到一則私訊、底下一顆「重新偵測」；同一把一小時內只送一次，嚴重度升高照送，
-  解除後再壞會再送
-- listener 還沒接上時發的警報不會丟，接上就補送（一直沒接上的行程只留最近幾則）；接的人出錯不影響發警報的那條請求
-- 按鈕只有群主能按（私訊裡也是）；按了跑那種狀況登記的重測，結果補在同一則訊息底下：成功就解除警報、按鈕變「已恢復」停用，
-  失敗按鈕留著（那則還記著，之後後端自己好了要回寫）；重測函式出錯也要把按鈕還回去；同一次重測順便解除的其他警報，
-  它們的私訊也標成已恢復；從「機器人狀態」面板按的，結果寫在面板上、整個面板重畫（重新整理與各項目的按鈕都還在）
-- 通知一則一則依序送：同一把先「壞了」後「好了」，「好了」回寫得到「壞了」那則
-- 自癒成功那種一行通知沒有按鈕，順便把放棄那則標成已恢復
-- 「那一把還在不在」（`is_active`）、「這一種還有哪幾把」（`active(kind=)`）只查不改，key 照清理後的樣子比；解除後回 False
-- 「機器人狀態」是主控台的一個畫面（`admin_status`，那邊自己的測試守）；從面板按重測，結果寫在面板最上面、整個面板重畫
-- 私訊裡傳文字不會叫出任何選單（主控台只由 /server_manager 進）
-- Lemonade 的重測：清自癒紀錄、向量與聊天模型各真的算一次，各自照結果解除自己的警報；按的那一把照它那顆的結果回報；
-  向量模型好了才回填向量、聊天模型好了才叫醒 Telegram 補判
-- 自癒放棄中的模型行程換了（群主重啟 Lemonade）：自動重新偵測；好了一行通知、舊警報標已恢復；還是壞就重發一則警報
-- 讀字模型在不在吃模型常駐那一輪的快照（交給 /askai 的讀圖核心）：只在讀圖開關開著、/askai 的元件在時；不另開一條輪詢
-- 模型常駐每分鐘一輪（cog 卸下時停）、登記「模型常駐」那一項；「全部重測」碰到它只看、不解除停用
-- `LLMService.probe` 真的算一次：拿著閘門、不重試；碰到後端壞掉的 5xx（叫過重開）再探一次；失敗回報原因（帶後端講的那句話）
-- `LLMService.probe_as_is`（讀字模型的重測）：拿閘門、不先推載入、不自癒、不重試，壞了回報
-- `LLMService.probe_reply`（照一般請求的思考設定送一題）：拿閘門（等有上限）、先確認載入、不自癒、不重試，思考開關照頂層、
-  強度照給的；沒寫出字算失敗，撞長度上限、逾時、後端回錯誤碼各自標出種類；用時才換進來的模型不換、算沒測到
-  不往外丟；等不到閘門也回報；用完就丟的連線池會關掉
-- `OWNER_ID` 沒設：不送、不炸
-- 私訊的 `view`、`file`、`files` 有給才帶；私訊的單檔上限跟沒加成的伺服器一樣，比加成過的伺服器小（私訊用不到加成）
-- 別人把 bot 拉進他的伺服器（擁有者不是群主）：私訊群主那個伺服器的樣子（人數、擁有者、誰什麼時候拉的、給了哪些權限、
-  裡面的主伺服器群友）與「留著」「退出」，只有群主按得了；開機時還沒決定的每個行程提醒一次，按過留著就不再提醒；
-  退出後紀錄拿掉，再被拉進去會重新私訊。主控台與狀態面板看的清單只有別人的伺服器、還沒決定的排前面；剛退出的不列、
-  不會再退一次、開機的提醒也不送，退出失敗照樣列著。對方取的伺服器名稱與帳號名稱在私訊與結果那一行都跳脫 markdown。那邊來的事件在總入口就丟掉、斜線指令與 require_access 都擋（在自己伺服器是
-  管理員不等於是我們的管理員）；私訊裡認主伺服器、每天的維護都只看群主擁有的伺服器
+  - 同一把警報一小時只私訊一次，嚴重度升高照送、解除後再壞再送；任何執行緒都能發
+  - 只有群主按得了「重新偵測」；重測成功才解除，顯示卡被佔沒測到不寫成壞
+  - 「全部重測」對模型後端與模型常駐只探測、只看：不清自癒紀錄、不解除停用
+  - 別人的伺服器：私訊群主「留著」「退出」，只有群主按得了；群主自己的伺服器不退
+  - 那邊來的事件與斜線指令都擋：在他的伺服器是管理員，不等於是我們的管理員
 
-執行：
-    cd src && python -m unittest test.test_owner_alerts -v
+同檔另有 Lemonade 重測、模型探測（`LLMService.probe`、`probe_as_is`、`probe_reply`）、`send_dm` 幾組。
 """
 import asyncio
 import contextlib
@@ -66,6 +42,8 @@ OWNER = 42
 
 
 class BusTests(unittest.TestCase):
+    """警報匯流排本身（`utils/owner_alerts.py`）：去重、待送、查詢、重測登記；不經 Discord。"""
+
     def setUp(self):
         owner_alerts.reset()
         self.addCleanup(owner_alerts.reset)
@@ -217,6 +195,8 @@ def button_of(view):
 
 
 class CogTests(unittest.IsolatedAsyncioTestCase):
+    """私訊與「重新偵測」（`OwnerAlertCommands`）：警報變私訊、按鈕重測與回寫、Lemonade 與模型常駐的重測。"""
+
     def setUp(self):
         owner_alerts.reset()
         self.addCleanup(owner_alerts.reset)
@@ -681,6 +661,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([a.key for a in owner_alerts.active()], ["rr"])
 
     async def test_the_residency_tick_feeds_the_reader_only_while_image_reading_is_on(self):
+        """讀字模型在不在吃模型常駐這一輪的快照：讀圖開著、而且 /askai 的元件（LLMCommands）在時才交出去。"""
         from services.model_residency import ResidencyTick
         observed, resumed, wanted = [], [], []
         reader = SimpleNamespace(observe_ocr=observed.append, resume_ocr=lambda: resumed.append(1))
@@ -721,6 +702,8 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AccessTests(unittest.IsolatedAsyncioTestCase):
+    """誰能按、哪個伺服器算數（`discord_members`）：私訊裡只放群主、只服務群主擁有的伺服器、剛連上的空殼先不算。"""
+
     async def test_owner_passes_in_dm_only_with_allow_dm(self):
         with mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}):
             owner = make_interaction()
@@ -747,6 +730,7 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[guild]))), guild)
             self.assertIs(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[foreign, guild]))),
                           guild, "別人把 bot 拉進去的伺服器不算：私訊裡照樣認得出主伺服器")
+            # 群主的伺服器不只一個：分不出私訊指的是哪個
             self.assertIsNone(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[guild, guild]))))
             self.assertIsNone(discord_members.home_guild(SimpleNamespace(guild=None, client=SimpleNamespace(guilds=[]))))
 
@@ -879,6 +863,7 @@ class ForeignGuildTests(unittest.IsolatedAsyncioTestCase):
                                 created_at=datetime(2026, 11, 20, 3, 12, 50, tzinfo=timezone.utc))
 
         async def audit_logs(**kwargs):
+            # 第一筆是別的目標：要找到 target 是 bot 的那筆才知道誰拉的
             yield SimpleNamespace(target=SimpleNamespace(id=1234), user=None, created_at=None)
             yield entry
         guild = SimpleNamespace(
@@ -896,6 +881,7 @@ class ForeignGuildTests(unittest.IsolatedAsyncioTestCase):
     async def test_join_sends_the_owner_a_dm_with_keep_and_leave(self):
         await self.cog.on_guild_join(self.foreign)
         [message] = self.sent
+        # 斷言裡的 11:12 是假資料的 03:12（UTC）換成本地時間
         for part in ("別人的伺服器（900）", "真人 3、機器人 1", "the\\_owner（7）", "對方在主伺服器的暱稱",
                      "11-20 11:12", "系統管理員", "檢視稽核紀錄", "主伺服器的阿明"):
             self.assertIn(part, message.content)

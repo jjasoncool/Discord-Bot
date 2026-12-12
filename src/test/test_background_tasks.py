@@ -1,20 +1,13 @@
-"""背景任務的統一入口（`utils/background_tasks.py`）：建任務、留參照、結束時看得到結果，該一直跑的掛了就重啟。
+"""背景任務的統一入口（`utils/background_tasks.py`）：`spawn`、`supervise`、`periodic` 與關機時的取消。
 
 守的底線：
-  - `spawn` 留著參照到做完為止（做完就放掉，不會越積越多）
-  - `spawn` 的任務拋例外要記 ERROR，而且記得出是哪一個（名稱）；做完沒事不記；被取消不算失敗
-  - `supervise` 的迴圈拋例外：記 ERROR、等一下重新呼叫 factory；間隔每次加倍、有上限；跑得夠久再掛的間隔重算
-  - `supervise` 的迴圈自己結束：記 WARNING、不重啟
-  - `supervise` 被取消：停下來、不重啟、不記 ERROR
-  - `supervise` 第一次呼叫 factory 是當場呼叫：factory 本身寫錯會在呼叫端立刻炸，不會躲進背景一直重試
-  - `periodic` 每隔固定秒數做一次、做失敗記 WARNING（含名稱）繼續、被取消就停；`first_after` 讓第一次提早、之後照間隔
-  - `cancel_all` 取消所有還在跑的
-  - `cancel_other_tasks`（關機用）取消目前這個以外的所有 task（不只 spawn 建的）、等它們收尾才回來、不取消自己；
-    把取消吞掉停不下來的不會讓它一直等
-  - 守衛：結果被丟掉的 `asyncio.create_task(...)` 要被 `test_shared_conventions` 抓到（那條規則在那個檔測）
+  - `spawn` 留參照到做完（event loop 只留弱參照，會被回收），做完就放掉；拋例外記 ERROR 帶名稱，取消不算失敗
+  - `supervise` 的迴圈掛了記 ERROR、間隔加倍（有上限）重啟；自己結束記 WARNING 不重啟；取消才停
+  - `supervise` 第一次當場呼叫 factory：寫錯在呼叫端立刻炸，不會躲進背景一直重試
+  - `periodic` 失敗記 WARNING、照間隔繼續，被取消就停
+  - 關機用的 `cancel_other_tasks` 取消自己以外的所有 task、等它們收尾；吞掉取消的不會讓關機一直等
 
-執行：
-    cd src && python -m unittest test.test_background_tasks -v
+結果被丟掉的 `asyncio.create_task(...)` 由 test_shared_conventions 擋，那條規則在那個檔測。
 """
 
 import asyncio

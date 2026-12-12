@@ -5,7 +5,8 @@
   - 同一篇多段只留距離最近的那段，順序照最近的距離
   - 門檻：距離超過的段落不算；沒設門檻全部照收
   - 查詢前面加任務說明，文件本身不加
-  - 算向量時拿著跨行程 GPU 鎖檔，embedding 用戶端用「拿著閘門」模式（短逾時、不重試；10-09 bot 的 AI 全卡事故）
+  - 算向量時拿著跨行程 GPU 鎖檔，embedding 用戶端用「拿著閘門」模式（短逾時、不重試）：拿著鎖時後端卡住要早點放，
+    不然 bot 的插話與 /askai 都跟著卡
 
 執行：
     cd src && python -m unittest test.test_search_vectors -v
@@ -43,6 +44,8 @@ class FakeCursor:
 
 
 class FakeConnection:
+    """假的資料庫連線：記下執行過的 SQL（空白壓成一格）與參數，fetchall 回預先給的列。"""
+
     def __init__(self, rows):
         self.rows, self.executed = rows, []
 
@@ -78,6 +81,7 @@ class PgVectorStoreTests(unittest.TestCase):
         self.assertIn("source = ANY(%s)", sql)
         self.assertIn("ORDER BY distance LIMIT %s", sql)
         self.assertEqual(params[1:], (["ptt", "bahamut"], "2026-01-01", "2026-04-01", 60))
+        # 搜尋寬度＝要的筆數兩倍（至少 100、最多 1000）：HNSW 每次最多只回這麼多筆
         self.assertIn(("SET LOCAL hnsw.ef_search = %s", (120,)), self.con.executed)
 
     def test_search_passes_the_wait_limit_to_the_query_embedding(self):

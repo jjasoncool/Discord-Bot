@@ -2,7 +2,7 @@
 同一瞬間寫兩次（修改時間一樣）讀到的也是後一次的。
 
 「照最新內容改寫」（`safe_write.update_text`，config.json、字典、狀態檔、LLM 設定檔都走它）：寫成就備份、丟熱讀快取；
-檔案不在就拒絕（說好可以缺的當空的）；transform 出錯或說不用改就不寫；讀完到換名之間被別人改了照最新的重算一次、
+檔案不在就拒絕（給了 missing_ok 當空檔）；transform 出錯或說不用改就不寫；讀完到換名之間被別人改了照最新的重算一次、
 別人改的留著，連兩次被改就不寫；換名失敗原檔不動；換名之後馬上被改只標出來、不算沒寫；兩個執行緒同時寫同一個檔都留下。"""
 import json
 import os
@@ -32,6 +32,7 @@ class RuntimeFileTests(unittest.TestCase):
 
     def _write(self, text):
         self.path.write_text(text, encoding="utf-8")
+        # 修改時間往後推：熱讀快取只看修改時間，連寫兩次可能落在同一個時刻、被當成沒改
         os.utime(self.path, ns=(os.stat(self.path).st_mtime_ns + 1_000_000,) * 2)
 
     def test_missing_or_broken_file_reads_empty(self):
@@ -147,7 +148,7 @@ class UpdateTextTests(unittest.TestCase):
         calls = {"n": 0}
 
         def read(path, missing_ok):
-            calls["n"] += 1
+            calls["n"] += 1   # 每一輪讀兩次（開頭、換名前）：偶數次是換名前那次
             if calls["n"] % 2 == 0 and edits:
                 path.write_text(path.read_text(encoding="utf-8") + edits.pop(0), encoding="utf-8")
             return real(path, missing_ok)

@@ -1,22 +1,14 @@
-"""「自然插話」重構的單元測試（2026-08-09）。
+"""自然插話怎麼讀聊天、判斷開口時機、選要接的那一則（`ambient_reply`、`ambient_hooks`、`chat_line`）。
 
-覆蓋的新行為：
-  1. chat_line 每行編號 + thread_map（模型要靠編號表態「我在接哪一條線」）；純圖訊息沒人回覆也成行 `(圖)`、
-     其他沒有文字的訊息照舊跳過
-  2. `_parse_line_choice`：從模型輸出剝出 `#N` 錨點（多一對方括號的 `[#N]` 也認）；編號前面夾了旁白時旁白丟掉、不貼出去
-  3. `_passes_content_gate`：內容閘改看整段 burst 的單則判定
-  4. ambient_hooks 結構鉤子：懸空問句／獨白／冷場／對話正熱／聊完停頓
-     （**人數不當判準**——那是語意問題，留給模型的第一關）
-  5. 靜默期依對話節奏切換：慢節奏等人講完、熱聊只等一下就開講
-  6. L4-b 接續（armed 用完即熄、window、chain 上限）
-  7. 最新這則給模型看的文字：只回貼圖不會被當成「被 @ 卻沒說話」、自訂表情換成意思（2026-10-02）
-  8. 鉤子 k-NN 相對整體接話率：一般情境 0 分、比一般好才加分；整體接話率會重查、查不到用預設值、不拋例外
-  9. 預設門檻：多數單一鉤子能開口，只有「聊完停頓」要再疊一個
+守的底線：
+  - 控制符不漏進頻道：沉默哨符 [PASS] 大小寫、全形括號都認；模型寫在編號前的旁白丟掉、不貼出去
+  - 每行都有編號，不只被回覆過的：多數人不按回覆，模型要靠編號才指得出接哪一則
+  - 回覆後的接續只認它剛回的那個人、只接一次、連續有上限：不然群裡每句都會被當成在接它的話
+  - 只回貼圖不算「被點名卻沒說話」（不然她會回「點我卻不說話」），自訂表情換成意思
+  - 鉤子不拿人數當判準（那是語意，留給模型）；鉤子壞了照樣放行，k-NN 查壞了當沒訊號，都不拋例外
 
-全部 hermetic：不碰 DB、不碰模型、不連網（k-NN 特徵在測試中被替換掉）。
-
-執行：
-    cd src && python -m unittest test.test_ambient_natural -v
+同檔另有內容閘、靜默期、名字#尾碼與撞號警告、計分門檻、persona 卡截斷幾組。
+不碰資料庫、模型、網路，k-NN 特徵換成假的。
 """
 
 import asyncio
@@ -350,7 +342,8 @@ class AnchorCollisionTests(unittest.TestCase):
 
 
 class ParseLineChoiceTests(unittest.TestCase):
-    """模型第一行宣告接哪一則 → 剝成 (編號, 內容)。"""
+    """模型第一行宣告接哪一則 → 剝成 (編號, 內容)。
+    開頭不是編號時只在前三個非空行找單獨一行的編號：句中、更後面出現的多半是正文。"""
 
     def test_number_on_own_line(self):
         self.assertEqual((12, "這王判定看心情吧"), _parse_line_choice("#12\n這王判定看心情吧"))
@@ -389,7 +382,7 @@ class ParseLineChoiceTests(unittest.TestCase):
         self.assertEqual((None, raw), _parse_line_choice(raw))
 
     def test_number_in_brackets_counts_the_same(self):
-        # 模型偶爾把編號寫成 `[#21]`：不認的話整行原字貼出去、也不掛回覆
+        # 模型偶爾把編號寫成 `[#21]`：不認的話整行原字貼出去、也掛不了回覆（這裡只驗解析結果）
         self.assertEqual((21, "內容"), _parse_line_choice("[#21]\n內容"))
         self.assertEqual((21, "內容"), _parse_line_choice("[#21] 內容"))
         self.assertEqual((5, "內容"), _parse_line_choice("旁白\n\n[#5]\n內容"))
@@ -497,6 +490,7 @@ class ContentGateTests(unittest.TestCase):
 
     def test_burst_any_semantics(self):
         # 整段裡只要有一則有料就該放行——收尾剛好是貼圖不該把整段刷掉
+        # 這裡只示範單則的判定；主流程真的對整段取 any，在 test_ambient_pass_flow 驗
         burst = [_msg("這王判定根本看心情"), _msg("哦"), _msg("", attachments=())]
         self.assertTrue(any(_passes_content_gate(m) for m in burst))
 
@@ -517,6 +511,8 @@ class MemoryLineTests(unittest.TestCase):
 
 
 class AliasCandidateTests(unittest.TestCase):
+    """問句裡可能是群友名字的片段（拿來找人物卡）。"""
+
     def test_all_candidates_can_be_asked_for(self):
         from llm.persona.persona_card_builder import expand_alias_candidates
         question = "一個人在那邊說今天要去打副本結果阿明又放鳥了"
@@ -745,6 +741,8 @@ class SituationSignalTests(unittest.TestCase):
 
 
 class TextHookTests(unittest.TestCase):
+    """內容鉤子：只放最有把握的幾條字串比對（叫她名字、問有沒有人知道）。"""
+
     def test_named_without_mention(self):
         self.assertEqual(1.0, _text_features([_msg("琇紫你覺得呢")])["named"])
 

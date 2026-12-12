@@ -1,18 +1,14 @@
-"""從 raw 備份補寫聊天向量庫漏掉的訊息（llm/storage/chat_index_backfill.py，寫入交給 store_chat）。
+"""從 raw 備份補寫聊天向量庫漏掉的訊息（`llm/storage/chat_index_backfill.py`，寫入交給 `store_chat`）。
+停機前還在記憶體裡的訊息沒寫進去，不補的話 /askai、插話回憶、人格萃取就永遠看不到。
 
 守的底線：
-  聊天向量庫是 /askai、插話回憶、人格萃取共用的資料；停機前還在記憶體裡的訊息沒寫進去，這些地方就永遠看不到。
-  1. 即時寫入的文字長這樣：內文（自訂表情換描述）＋「[貼圖：…]」＋「[預覽：標題 - 描述前 100 字]」；補寫組出來的和它
-     一模一樣，欄位也一樣：討論串裡的訊息記討論串本身、時間是 UTC 的 isoformat（資料庫回來的時區可能是 +08:00）。
-  2. 組出來太短、即時寫入本來就不寫的不排；而且之後的查詢跳過它們，不會一直佔住每輪的名額。
-  3. 排進聊天記憶 buffer 的前端（較舊的先寫）；已寫過、已在 buffer 裡的不重複排，也回報出來讓之後跳過；
-     buffer 快滿時只用剩下的空間，不擠掉即時的訊息。
-  4. 查詢範圍：往回 WINDOW_DAYS 天；這個行程啟動後建立的、最近 SETTLE_MINUTES 分鐘內的不查（可能還在緩衝裡），
-     啟動前建立的不必等（停機前那幾分鐘，第一輪就補得到）。
-  5. 開關：off 不查資料庫；dry_run 只記 log（會排幾則、跳過幾則、太短幾則）、不排；on 才排，排過、跳過的之後不再查。
+  - 補寫組出來的文字與欄位跟即時寫入一模一樣（討論串記討論串本身、時間是 UTC）
+  - 已寫過、已在 buffer 裡的不重複排；buffer 快滿時只用剩下的空間，不擠掉即時的訊息
+  - 太短、即時寫入本來就不寫的不排，之後的查詢也跳過，不會一直佔住每輪的名額
+  - 這個行程啟動後的、最近幾分鐘的先不查（可能還在緩衝）；啟動前的不必等，第一輪就補得到
 
-不連資料庫：查詢函式換成假的；store_chat 的 buffer 每個測試前後清空、已寫入集合換成測試自己的。
-真的資料庫上的查詢見 test/integration/it_chat_index_backfill.py（手動執行）。
+同檔另有開關（off／dry_run／on）一組。查詢函式是假的；
+真的資料庫上的查詢在 `integration/it_chat_index_backfill.py`（手動執行）。
 """
 
 import os
@@ -32,7 +28,7 @@ from llm.storage import chat_index_backfill as backfill  # noqa: E402
 from llm.storage import store_chat  # noqa: E402
 from sys_settings.switches import Switches  # noqa: E402
 
-TAIPEI = timezone(timedelta(hours=8))
+TAIPEI = timezone(timedelta(hours=8))   # 資料庫回來的時間可能帶 +08:00，補寫要轉回 UTC 才跟即時寫入一樣
 TENOR_URL = "https://tenor.com/view/dance-12345"
 LONG_DESCRIPTION = "很長的描述" * 40
 
@@ -56,6 +52,8 @@ def live_message(content):
 
 
 class StoreChatStateMixin:
+    """store_chat 的 buffer 與「已寫過」名單是模組層級的狀態：每個測試前後清空，已寫過的換成測試自己的集合。"""
+
     def setUp(self):
         store_chat._buffer.clear()
         store_chat._edit_buffer.clear()
@@ -70,6 +68,8 @@ class StoreChatStateMixin:
 
 
 class BuildItemsTests(unittest.TestCase):
+    """raw 表的一列組成要補寫的那筆：文字與欄位要跟即時寫入的一模一樣。"""
+
     def test_live_text_is_pinned(self):
         """兩條路徑共用同一個組字函式：只比兩邊一不一樣的話，共用的地方改壞了兩邊一起變，看不出來。"""
         with mock.patch.object(store_chat, "replace_custom_emoji_with_description",
@@ -117,6 +117,7 @@ class EnqueueBackfillTests(StoreChatStateMixin, unittest.TestCase):
                  "timestamp": "2026-10-15T05:05:01+00:00"} for i in ids]
 
     def test_goes_to_the_front_and_skips_what_is_written_or_queued(self):
+        """補寫的都比 buffer 裡即時進來的舊，排在前面先寫。"""
         store_chat._buffer.extend(self._items("9"))   # 即時進來、還沒寫的
         self.persisted.add("2")                        # 已寫過的（或這個行程記成寫過的）
 
@@ -136,10 +137,12 @@ class EnqueueBackfillTests(StoreChatStateMixin, unittest.TestCase):
 
 
 class RunOnceTests(StoreChatStateMixin, unittest.IsolatedAsyncioTestCase):
+    """一輪補寫：開關決定查不查、排不排；查詢的時間範圍；處理過的下一輪不再查。"""
+
     def setUp(self):
         super().setUp()
         self.fetch_calls: list[dict] = []
-        self.rows = [raw_row("1", content="嗯"), raw_row("2"), raw_row("3")]
+        self.rows = [raw_row("1", content="嗯"), raw_row("2"), raw_row("3")]   # 1 太短、即時寫入本來就不寫
 
         def fake_fetch(since, until, limit, skip):
             self.fetch_calls.append({"since": since, "until": until, "limit": limit, "skip": list(skip)})
@@ -148,6 +151,7 @@ class RunOnceTests(StoreChatStateMixin, unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.object(backfill, "_fetch_missing", fake_fetch)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # 當成行程早就啟動了：查詢只到「現在減 SETTLE_MINUTES」
         long_ago = mock.patch.object(backfill, "_STARTED_AT", datetime(2000, 1, 1, tzinfo=timezone.utc))
         long_ago.start()
         self.addCleanup(long_ago.stop)

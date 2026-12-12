@@ -1,17 +1,12 @@
-"""telegram-scraper 的 log 設定（telegram_scraper/log_config.py）。
+"""telegram-scraper 的 log 設定（`telegram_scraper/log_config.py`）。
 
 守的底線：
-- 入口設定後，scraper 的紀錄寫進 telegram_scraper.log（帶等級與模組名）；重建容器後 docker logs
-  就沒了，查漏訊息要靠這個檔
-- 失敗類訊息是 WARNING：runtime_config.json 壞掉時，log 檔看得到「沿用舊快照」的警告
-- Telethon 的斷線重連訊息要留（查漏訊息用），逐檔下載的訊息不進檔
-- log 檔開不了時 scraper 照樣啟動，只剩 console
-- import scraper 模組不動全域 logging：bot 也會 import tg_config，不能洗掉 bot 的 log 設定
+  - 紀錄寫進 telegram_scraper.log：重建容器後 docker logs 就沒了，查漏訊息要靠這個檔
+  - 查漏訊息要看的留在檔裡（設定檔壞掉、沿用舊快照的 WARNING，Telethon 的斷線重連）；逐檔下載的不進檔
+  - log 檔開不了時 scraper 照樣啟動，只剩 console
+  - import scraper 的模組不動全域 logging：bot 也會 import tg_config，不能洗掉 bot 的 log 設定
 
-runner／handlers 需要 Telethon，bot 容器沒裝，不在這裡 import。
-
-執行：
-    cd src && python -m unittest test.test_telegram_scraper_logging -v
+runner、handlers 要 Telethon，bot 容器沒裝，所以不在這裡 import。
 """
 
 import io
@@ -98,6 +93,7 @@ class LogFileTests(ConfiguredLoggingTestBase):
         self.assertNotIn("Starting direct file download", logged)
 
     def test_unwritable_log_file_still_starts_with_console(self):
+        # 拿一個檔案當資料夾，log 檔就開不了
         blocker = self.tmp / "not_a_dir"
         blocker.write_text("", encoding="utf-8")
         configure_logging(str(blocker / "telegram_scraper.log"))  # 不能拋例外
@@ -119,6 +115,7 @@ class ImportSideEffectTests(unittest.TestCase):
         )
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
+        # 沒有 handler、等級是 Python 預設的 WARNING＝沒人動過全域 logging
         self.assertEqual(result.stdout.split(), ["0", "WARNING"])
 
 

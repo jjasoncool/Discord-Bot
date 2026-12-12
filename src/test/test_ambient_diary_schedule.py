@@ -87,6 +87,7 @@ class DiaryTextTests(unittest.IsolatedAsyncioTestCase):
                               ("model_text", lambda text, *, feature: text.replace("这", "這"))):
             self.enterContext(mock.patch.object(diary, target, value))
         bot = SimpleNamespace(user=None, get_channel=lambda cid: channel if cid == 123 else None)
+        # 尾碼是 id 的末四碼；「工單 #2222」對不到任何人，要原樣留著
         result = await diary.run_daily_reflection(bot)
         self.assertEqual(["今天阿明 一直講話，琇紫 只好陪他，這位 跟工單 #2222 沒人管"], posted)
         self.assertEqual(posted[0], result, "回傳的是發出去的那份")

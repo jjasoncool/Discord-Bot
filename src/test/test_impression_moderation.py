@@ -1,17 +1,10 @@
-"""他人印象的審核與送出流程。
+"""他人印象的審核（`services/community/impression_moderation_service.py`）與送出流程（`management_commands`）。
 
 守的底線：
-- 審核每次送出時才讀設定，用審核模型、不思考、有輸出上限。
-- 審核模型換不進來（請求沒送出）時改用主模型審，群友不必重送；其他錯誤回「審核暫時無法使用、內容沒問題」，
-  不說成內容有問題。
-- 分數是 NaN 不能讓注入、灌水那幾道關卡放行。
-- 送出表單後先回一則只有本人看得到的「審核中」，結果出來換掉它：沒通過換成原因與重填按鈕；通過就收掉它、在頻道發。
-- 舊的印象訊息等新的審核通過才刪：沒通過、審核出錯時原本那則留著。
-- 審核丟例外時群友照樣收到一句，舊訊息不動、不發新的。
-- 審核等太久（快到互動期限）就回「等太久、沒送出」，不刪舊的；審核通過之後發文出錯也回一句（貼出前、貼出後說法不同）。
-
-執行：
-    cd src && python -m unittest test.test_impression_moderation -v
+  - 審核模型換不進來時改用主模型審，群友不必重送；其他錯誤講審核暫時不能用，不說成內容有問題
+  - 分數是 NaN 時當成最不利的值：注入那道照樣擋下
+  - 舊的印象訊息等新的審核通過才刪：沒通過、審核出錯、等太久都留著舊的
+  - 群友一定收到一句：先回只有本人看得到的「審核中」，審核出錯、快過互動期限、發文出錯都換成一句告訴他
 """
 
 import os
@@ -62,6 +55,8 @@ def _service(llm: _FakeLLM, moderation_model="small") -> ims.ImpressionModeratio
 
 
 class ModerateTests(unittest.IsolatedAsyncioTestCase):
+    """審核服務本身：用哪顆模型、模型出錯怎麼回、分數讀壞怎麼算。"""
+
     def tearDown(self) -> None:
         mock.patch.stopall()
 
@@ -85,7 +80,7 @@ class ModerateTests(unittest.IsolatedAsyncioTestCase):
         llm = _FakeLLM(_result("⚠️ 暫時換不到這個模型", "model_swap"), _result(PASS_JSON))
         result = await _service(llm).moderate(target_display="某人(1)", text=TEXT)
         self.assertTrue(result.approved)
-        self.assertEqual([c["model"] for c in llm.calls], ["small", None])
+        self.assertEqual([c["model"] for c in llm.calls], ["small", None])   # None＝用主模型
 
     async def test_model_error_is_not_blamed_on_the_content(self):
         llm = _FakeLLM(_result("⚠️ 無法連線到 LLM 服務。", "timeout"))
@@ -170,6 +165,7 @@ class SubmitFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._first_reply_text(), mc.IMPRESSION_REVIEWING_TEXT)
         self.assertEqual(self.order[:3], ["first_reply", "moderate", "delete_old"])
         self.assertIn("channel_send", self.order)
+        # 發文出錯時還要改這則「審核中」告訴他，所以等頻道發完才收
         self.assertEqual(self.order[-1], "delete_reply", "頻道有成功訊息後，收掉只有本人看得到的「審核中」")
         self.assertTrue(self.interaction.response.send_message.call_args.kwargs.get("ephemeral"))
 
@@ -215,7 +211,7 @@ class SubmitFlowTests(unittest.IsolatedAsyncioTestCase):
 
         self.moderate.side_effect = stuck
         with mock.patch.object(mc, "IMPRESSION_REVIEW_MAX_SECONDS", 0):
-            with mock.patch.object(mc, "_review_time_left", lambda _i: 0.05):
+            with mock.patch.object(mc, "_review_time_left", lambda _i: 0.05):   # 只剩 0.05 秒：快到互動期限
                 # 有上限：沒有總上限時表單會一直等，測試要紅、不能卡住
                 await asyncio.wait_for(self.modal.on_submit(self.interaction), timeout=5)
         self.assertEqual(self.interaction.edit_original_response.call_args.kwargs["content"],

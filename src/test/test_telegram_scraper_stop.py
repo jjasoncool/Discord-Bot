@@ -1,18 +1,11 @@
 """telegram-scraper 的停止流程（`telegram_scraper/main.py` 的 `run_until_stopped`）。
 
 守的底線：
-  - 容器收到 SIGTERM（`docker stop`）走正常的取消路徑：主要工作被取消、它的收尾（Telethon 斷線、關 DB）跑完、
-    行程乾淨結束，不是等 10 秒被 SIGKILL
-  - SIGINT（Ctrl+C，首次登入的互動模式）同樣處理
-  - 不是訊號造成的取消照樣往外丟，不會被吞掉
-  - 結束後不留訊號 handler
-  - 收尾不能卡住：runner 停止時要歸還掛 LISTEN 的那條 pool 連線（pool.close() 會等它），
-    連線池關閉有時間上限、逾時就強制切斷——不然 10 秒寬限一到就是 SIGKILL
+  - `docker stop` 的 SIGTERM 走正常取消：Telethon 斷線、關資料庫的收尾跑完，不是等 10 秒被 SIGKILL
+  - SIGINT（首次登入時按 Ctrl+C）一樣處理；不是訊號造成的取消照樣往外丟，不吞掉
+  - 收尾不能卡住：先歸還掛 LISTEN 的那條連線（不然 pool.close() 會一直等它），關連線池逾時就強制切斷
 
-bot 容器沒有 Telethon（用 telegram_scraper_fakes 的假模組）；在爬蟲容器跑的方式見該檔開頭。
-
-執行：
-    cd src && python -m unittest test.test_telegram_scraper_stop -v
+bot 容器沒有 Telethon，用 `telegram_scraper_fakes` 的假模組。
 """
 import asyncio
 import importlib.util

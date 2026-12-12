@@ -1,4 +1,4 @@
-"""守的底線：/askai 與插話撈人物卡（`retrieve_rag_context_sync`）從查詢到卡片的行為不因拆段而改變。
+"""守的底線：/askai 與插話撈人物卡（`retrieve_rag_context_sync`）從查詢到卡片，照目前的行為釘住。
 
 斷言呼叫端看得到的事：哪些情況不查、三路 SQL 各在什麼條件下查、查的參數、一路失敗其他照常、
 語意檢索只收本伺服器、同一份文件只留一筆且留精度高的來源、卡片數受上限、meta 的計數。
@@ -28,6 +28,7 @@ LOG = logging.getLogger("rag-flow-test")
 
 
 def _doc(row_id, kind, person, alias="", text=None, guild=GUILD):
+    """造一筆人物文件，形狀跟 SQL 撈回來的列一樣：（id、內文、metadata）。"""
     md = {"doc_type": "member_profile", "profile_kind": kind, "guild_id": str(guild),
           "ref_doc_id": f"{kind}:{person}:{row_id}"}
     if kind == "impression":
@@ -40,6 +41,8 @@ def _doc(row_id, kind, person, alias="", text=None, guild=GUILD):
 
 
 class _Cursor:
+    """照 SQL 認是哪一路：別名那一路也有 ANY(%s)，所以先認 ILIKE ANY。"""
+
     def __init__(self, harness):
         self.h = harness
         self.rows = []
@@ -173,6 +176,7 @@ class ProfileRetrievalTests(unittest.TestCase):
         self.assertEqual(["alias"], self._routes())
         _r, sql, params = self.queries[0]
         self.assertIn("%米拉%", params)
+        # params[-3] 是名字或 @ 對到的成員 id 清單
         self.assertEqual(["0"], params[-3], "沒有對到 id 時用不會中的 0")
         self.queries.clear()
         self._run("<@2002> 嗨", requester=None, mentioned=[str(MIRA)])

@@ -50,6 +50,7 @@ async def main(limit: int):
     async with af._session() as session:
         for name, url, content in recent_targets(limit):
             target = af.Target("emoji", f"emoji:{name}", name, url)
+            # 假的 Discord 訊息：只帶 _context_lines 會讀的幾個欄位
             context = af._context_lines(SimpleNamespace(content=content, stickers=[], mentions=[], guild=None,
                                                         reference=None))
             images = await af.download_images(session, [url], limit=1)

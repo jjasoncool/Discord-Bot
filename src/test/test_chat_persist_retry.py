@@ -1,22 +1,14 @@
-"""聊天訊息寫進 pgvector 時，後端連不上不能讓訊息消失。
+"""聊天訊息寫進 pgvector 時，後端出問題不能讓訊息消失（`llm/storage/store_chat.py`）。
+聊天表是 /askai、插話回憶、人格萃取共用的資料，漏寫的訊息這些地方全都看不到。
 
 守的底線：
-  聊天表是 /askai RAG、插話回憶、04:00 人格萃取與 persona agent 共用的資料來源，
-  漏寫的訊息這些地方全都看不到。
-  1. embedding 後端（Lemonade）或 pgvector 連不上：沒寫成的訊息放回 buffer、維持原本順序，
-     恢復後下一輪補寫；而且遇到第一則連不上就停，不逐則硬試（硬試會長時間佔住 GPU 閘門）。
-  2. 跟連線無關的錯誤（某則訊息本身有問題）照舊略過，不能讓一則壞訊息永遠重試。
-  3. buffer 有上限，超過丟最舊的、保留最新的，並記一行 log 說丟了幾則。
-  4. 失敗後不會「每來一則新訊息就再開一次 flush」：同一時間只跑一個 flush，
-     失敗後暫停滿門檻觸發，只靠定期 flush 重試；恢復後滿門檻觸發也跟著恢復。
-  5. 編輯過的訊息：先刪舊向量後才連不上的，也要放回去補寫，不能從聊天表消失；
-     flush 期間又被編輯的，以較新的文字為準。
-  6. 拿著 GPU 閘門的時間有上限：一次 flush 寫超過 FLUSH_GPU_BUDGET_SECONDS 就停、放鎖，剩下的（新增與編輯）
-     放回 buffer 下一輪寫，不會丟；embedding 用「拿著閘門」模式（短逾時、不重試、等名額也有上限）。
-     2026-10-09 Lemonade 卡住時，這裡拿著閘門一個多小時，插話與 /askai 全卡。
-  7. 新寫的節點 metadata 帶 guild_id（沒給的寫空白；舊列不回填，空白＝目前唯一的伺服器），且不進向量。
-  8. embedding 後端回 5xx（它活著但壞了，例如顯示卡裝置掉了）：和連不上一樣放回 buffer、停這一輪、記 ERROR，
-     不略過任何一則（2026-10-27 這樣丟了四小時共 639 則）。
+  - 後端連不上或回 5xx：沒寫成的放回 buffer、照原順序下一輪補寫，不略過任何一則
+  - 遇到第一則連不上就停、不逐則硬試；拿著 GPU 閘門有時間上限，剩的放回 buffer：不然插話與 /askai 全卡
+  - 跟連線無關的錯誤（那則訊息本身壞了）照舊略過，不讓一則壞訊息永遠重試
+  - buffer 有上限，超過丟最舊的並記 log；失敗後只靠定期 flush 重試，不每來一則就再開一次
+  - 編輯過的訊息先刪了舊向量才連不上的也要補寫，不能從聊天表消失
+
+同檔另有一則訊息一個節點、新節點帶 guild_id、聊天索引的逾時幾組。向量庫與 embedding 是假的。
 """
 
 import asyncio
@@ -93,6 +85,7 @@ class FakeIndex:
 
 
 class ChatPersistRetryTests(unittest.IsolatedAsyncioTestCase):
+    """一次 flush 寫失敗時：哪些放回 buffer 下一輪補、哪些略過，以及失敗不拖垮插話與 /askai。"""
 
     def setUp(self) -> None:
         store_chat._buffer.clear()
@@ -146,7 +139,7 @@ class ChatPersistRetryTests(unittest.IsolatedAsyncioTestCase):
             OperationalError("INSERT", {}, Exception("pgvector down")),
         ):
             with self.subTest(error=type(exc).__name__):
-                self.setUp()
+                self.setUp()   # 每種錯誤從空的 buffer 與新的假向量庫開始
                 for mid in range(1, 6):
                     store_chat.enqueue_message(_msg(mid))
                 self.index.fail = {"3": exc}
@@ -191,7 +184,7 @@ class ChatPersistRetryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.index.ids(), ["1", "3"])
         self.assertEqual(store_chat._buffer, [])
-        self.assertEqual(store_chat._threshold_paused_until, 0.0)
+        self.assertEqual(store_chat._threshold_paused_until, 0.0)   # 壞的是那則訊息、不是後端：不暫停滿門檻觸發
 
     # ---- 3. 上限：丟最舊、留最新、記 log ----
 
@@ -248,7 +241,7 @@ class ChatPersistRetryTests(unittest.IsolatedAsyncioTestCase):
         store_chat.enqueue_message(_msg(1))
         entered, release = threading.Event(), threading.Event()
 
-        def block(_doc):
+        def block(_doc):   # 寫入在執行緒裡跑：讓第一個 flush 卡在寫入中，等第二個試完才放行
             entered.set()
             release.wait(5)
         self.index.on_insert = block
@@ -325,7 +318,7 @@ class ChatPersistRetryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs(store_chat.logger, "WARNING") as logs:
                 written = await store_chat.flush_buffer()
 
-        self.assertEqual(written, 1)
+        self.assertEqual(written, 1)                                        # 第一則寫完就超過 0.2 秒的預算
         self.assertEqual(self.buffer_ids(), ["2", "3", "4", "5"])           # 剩下的照順序放回
         self.assertTrue(any("先停" in line for line in logs.output))
 
@@ -407,7 +400,10 @@ class SingleNodeTests(unittest.TestCase):
 
 
 class ChatIndexTimeoutTests(unittest.TestCase):
+    """聊天向量庫怎麼建：embedding 用拿著閘門的模式，連線借出前先確認還活著。"""
+
     def test_chat_memory_embeds_in_gpu_gate_mode(self):
+        """寫入時拿著 GPU 閘門：embedding 要短逾時、不重試，不然後端卡住時插話與 /askai 全卡。"""
         saved = store_chat._chat_index_cache
         store_chat._chat_index_cache = None
         self.addCleanup(setattr, store_chat, "_chat_index_cache", saved)

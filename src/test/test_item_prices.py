@@ -1,4 +1,4 @@
-"""守的底線：賣家價格表只有一個讀寫點；改檔即生效、換一位賣家的價格不動到別人、壞檔不炸。"""
+"""守的底線（`services.community.item_prices`）：改檔即生效、換一位賣家的價格不動到別人、壞檔不炸（當成空表）。只能經這裡讀寫由 test_shared_conventions 守。"""
 import json
 import os
 import sys

@@ -1,7 +1,7 @@
 """Telegram relay media group（相簿）收集與補圖的單元測試（假 repository / publisher，不需 DB、Discord）。
 
-背景：scraper 逐則寫入相簿組員（先寫訊息列、下載完才寫媒體列），舊版 relay 只要 0.5 秒
-數量沒變就合併送出，晚到的組員被當成「交由首則處理」丟掉 → 相簿只發出前 1~2 張。
+背景：scraper 逐則寫入相簿組員（先寫訊息列、下載完才寫媒體列），組員數一陣子沒變不代表到齊；
+晚到的組員也不能丟，不然相簿只發出前 1~2 張。
 
 也守「發文太久的不送」：爬蟲補掃替發文少的頻道補進幾個月前的訊息時，單則、相簿都不送進頻道，
 記成頻道 0 讓重啟的補償不再撿回來；人指定的重送照送。
@@ -38,6 +38,7 @@ class ScraperAgreementTests(unittest.TestCase):
 
 
 class MediaGroupCollectTests(unittest.IsolatedAsyncioTestCase):
+    """相簿等組員的列與媒體都寫好才整組送（等太久先送到齊的）；送出後才到的以「（補圖）」補送，過了補圖時效才不發。"""
 
     async def test_members_written_one_by_one_are_sent_together(self):
         # 重現 GameData #3223：8 張逐則進來，每張「列先到、媒體後到」，間隔短於安靜期。
@@ -150,10 +151,10 @@ class MediaGroupCollectTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_followup_is_skipped_without_waiting(self):
         # 重啟時 reconcile 會排入舊相簿沒標記的組員：過了補圖時效就不發，也不空等安靜期
         worker, repo, _, publisher = make_worker()
-        worker._GROUP_QUIET_SEC = 5.0
+        worker._GROUP_QUIET_SEC = 5.0   # 安靜期拉長：要是空等，下面 0.5 秒的上限就會逾時
         repo.add_ready(1, 100)
         repo.add_ready(2, 101)
-        repo.mark(1, datetime.now(timezone.utc) - timedelta(hours=13))
+        repo.mark(1, datetime.now(timezone.utc) - timedelta(hours=13))   # 補圖時效 12 小時，13 小時前送的已過期
 
         await asyncio.wait_for(worker._process_one(2), timeout=0.5)
 

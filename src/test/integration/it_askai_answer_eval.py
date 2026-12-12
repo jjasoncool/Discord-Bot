@@ -1,80 +1,18 @@
-"""固定證據回答評分的跑題目腳本：一題一題把問題與凍結的證據交給正式模型，要它照固定的 JSON 格式回答，再交給
-`services/search/eval/answer_eval.py` 用寫死的規則逐欄判對錯。
+"""固定證據的回答評分：把問題與凍結的證據交給正式模型、要它照固定 JSON 回答，
+再由 `services/search/eval/answer_eval.py` 照寫死的規則逐欄判對錯。量的是照證據取事實、守格式、
+該拒答時拒答，不等於 /askai 平常的回答品質（這裡沒有人設、工具、聊天紀錄）。
 
-這是結構化測試模式：量的是模型照證據取事實、守格式、該拒答時拒答，不等於 /askai 平常自由文字回答的品質
-（這裡沒有人設、工具、聊天紀錄，提示也不是 /askai 的那一份）。
+守的底線：
+  - 先驗評分器：對照答案自動判的要和人工標的一樣，有一筆不一樣或一筆都沒有就停、不問模型也不寫檔
+  - 每題只問一次；逾時或出錯只記在那一題，算進分母、不算通過
+  - 同名的經過檔或報告已經在就停、不覆寫，而且在問模型之前擋
+  - 報告不放證據與問題原文，但模型的答案出自證據：進版控之前要看過 results 的 parsed 與 reason
 
-會呼叫主模型（和 bot 排同一把顯示卡的鎖），不要在 04:00～07:30 維護時段跑。
+單元測試 `test_search_answer_eval.py` 把問模型的類別換成替身、走完整的 `main`。
 
-執行（容器內）：
+執行（容器內；會叫主模型、排顯示卡的鎖，避開 04:00～07:30 維護時段）：
     docker exec -w /app discord-bot python -m test.integration.it_askai_answer_eval --label 名稱
-    … --limit 2 --label 試跑          # 只問題目檔的前幾題
-    … --think off --label 不思考      # on／off／default（不指定：照設定檔，開跑前取一次）
-    … --question-timeout 60           # 一題最多等幾秒（含排顯示卡的時間），超過就中止這一題、記成逾時
-    … --score-only services/search/eval/private/<檔名>-回答經過.jsonl   # 不問模型，拿既有的經過檔重新評分
-題目檔（`--cases`，預設 `services/search/eval/private/answer_cases.json`，不進 git）：`{"cases": [...]}`，
-每題的格式見 answer_eval.py 的說明。
-
-架構定位
-  層級：手動跑的腳本（test/integration：不在分層表、不進啟動 gate，完整測試也不會跑它）。
-  上層（誰呼叫）：
-    - 人在容器裡手動執行（上面的指令）
-    - 單元測試 test/test_search_answer_eval.py：問模型的那個類別換成替身，走完整的 main
-  下層（呼叫誰）：
-    - services.llm_service.LLMService：resolve_request_model、resolve_request_think、chat_raw
-    - services.search.eval.answer_eval：check_grader（驗評分器）、build_messages（組提示）、
-      build_answer_report（評分與報告）
-    - sys_settings：runtime 設定的思考強度、本機時區、程式根目錄
-
-介面
-  main(argv=None)                         命令列入口，回結束碼
-  EXIT_OK、EXIT_GRADER、EXIT_FILES        0 寫出報告；1 評分器沒過驗證；2 輸入或輸出的檔有問題（題目檔、經過檔
-                                          讀不懂，同名的檔已經在，報告寫不成標準的 JSON）
-  TEMPERATURE                             固定的低溫，記進報告
-  PRIVATE_DIR、REPORT_DIR、DEFAULT_CASES  經過檔與報告的資料夾、預設的題目檔
-  load_cases(path)                        題目檔 →（題目, 檔案的 sha256）
-  load_trace(path)                        經過檔 →（第一行記的怎麼問的, 每題的紀錄）
-  verify_grader()                         開跑前驗評分器 → 摘要；沒過就印出來、回 None
-  ask_one(service, case, asking, limit)   問一題 → 那一題的紀錄
-  ask_all(cases, trace_path, run, …)      照順序問完每一題、邊問邊寫經過檔
-
-輸出（同名的檔已經在就停、不覆寫，而且在問模型之前擋）
-  - 經過：`services/search/eval/private/<時間>-<名稱>-回答經過.jsonl`（含模型輸出的原文，不進 git）。第一行
-    `{"run": …}` 記這次怎麼問的，之後一題一行 `{"case_id", "status", "output", "elapsed_s", "error"}`，
-    問完一題就寫一行，中斷了也留得住。
-  - 報告：`services/search/eval/reports/<時間>-<名稱>-回答.json`；`--score-only` 寫 `<時間>-<名稱>-回答-重算.json`
-    （時間與名稱跟著經過檔），原本的報告與經過檔不動。
-      settings  這些回答怎麼問出來的：model、think（命令列給的）、think_used（實際送的）、reasoning_effort、
-                top_p、temperature、timeout、limit、cases_file、cases_sha256、prompt_sha256、started、finished。
-                重算時從經過檔第一行讀回來，那裡沒記的（結束時間、手寫的經過檔）是 null，不拿這一次的值頂替
-      grading   這次怎麼評的：when、cases_file、cases_sha256、cases_changed（和問的時候是不是同一份題目檔；
-                不知道是 null）、limit、answer_eval_sha256、git_commit、grader_check（驗評分器的摘要，含
-                label_by：對照答案的標記是誰給的各幾筆）
-      另有 label、mode（run／rescore）、note、trace_file，與 answer_eval.build_answer_report 的
-      grader_version、summary、results
-
-規則
-  1. 先驗評分器：標好的對照答案（`labelled_answers.json`）逐筆評分，自動判的要和人工標的一樣。有一筆不一樣、
-     或一筆都沒有，就印出來、停下來、不問模型也不寫檔；`--score-only` 一樣先驗。評分器自己會判錯時，後面的數字
-     不能信。對照答案裡還沒有人確認的標記有幾筆，印出來也記進報告。
-  2. 腳本每題只呼叫一次模型服務，不重問；暫時性的連線錯誤由服務內部重送，都算在這一題的時限裡。模型、思考開關
-     與強度、top_p 在開跑前取一次、每題送同一組；低溫固定（`TEMPERATURE`）；後端壞了不重開模型。
-  3. 逾時或出錯只記在那一題（`status` 是 timeout／error），後面的題照問；那一題算進分母、不算通過。
-     組不出提示的題（沒有問題、證據讀不出來）不問模型，記成 error；評分那邊判成題目的問題。
-  4. 報告不放證據、問題、輸出的原文；模型的答案（解出來的四個欄位，字串截短）會在裡面，而答案出自證據：
-     報告進版控之前要看過 results 的 parsed 與 reason。
-  5. 報告先整份組好、確認寫得成標準的 JSON 才開檔：寫到一半失敗會留下半個檔，擋住之後的重算。
-
-例外與決策
-  - 沒記下來的：模型在後端載入時的選項。回答的長度沒有另外設上限，寫不停的題靠一題的時限中止。
-  - 設定檔沒設思考強度時不送（由模型的模板決定），這個「不送」沒辦法每題固定：跑到一半才設上去的話後面的題會
-    跟著變，報告記的是開跑時的值（null）。
-  - 評分程式與對照答案的指紋、git_commit 都在問模型之前取：問完才取的話，其間檔案被改，記的就不是拿來評分的
-    那一份。git_commit 只有看得到 .git 的地方才有（容器裡只掛了 src，是 null），而且只是 HEAD 指到哪裡，不代表
-    沒有未提交的修改——程式的版本看 answer_eval_sha256 與 prompt_sha256。
-  - 模型輸出裡落單的代理字元（寫壞的 \\u 跳脫）存檔時寫成跳脫的樣子：照原樣寫不進 UTF-8 的檔，一題的怪字不該
-    讓經過檔或報告寫不出來。
-  - 重算的檔名跟著經過檔、不帶重算的時間：同一份經過檔再重算一次，要先把上一份重算移開。
+    docker exec -w /app discord-bot python -m test.integration.it_askai_answer_eval --score-only services/search/eval/private/<檔名>-回答經過.jsonl
 """
 import argparse
 import asyncio
@@ -428,6 +366,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if check is None:
         return EXIT_GRADER
     # 評分程式是哪一份也在問模型之前取：問完才取的話，其間檔案被改，記的就不是拿來評分的那一份
+    # git_commit 只是 HEAD、不含沒提交的修改（容器裡看不到 .git 是 null）；程式的版本看 answer_eval_sha256 與 prompt_sha256
     grader = {"answer_eval_sha256": _sha256(Path(answer_eval.__file__)), "git_commit": _git_commit(),
               "grader_check": check}
     if Path(args.label).name != args.label or args.label in ("", ".", ".."):

@@ -1,17 +1,13 @@
-"""Persona agent 四支唯讀工具的單元測試（hermetic，不碰 DB）。
+"""persona agent 給模型的四支唯讀工具（`llm.persona.agent.tools`）。
 
-工具的 `fetch` 是可注入的 callable，這裡塞假的執行器，驗證三件在 handoff 被列為
-硬性要求、且錯了很難察覺的事：
+守的底線：
+  - 樣本清單外的 user_id 一律擋下，而且一句查詢都不送
+  - 人格查詢一定帶 guild_id：漏了會撈到舊格式殘留當 diff 基準
+  - 讀自己的版本出錯就回錯誤、不改讀正式版：正式版只剩精簡版挑過的幾條，當基準會弄丟其他條目
+  - 旁人的訊息不帶 id：被擋下的證據 id 近四成是別人的真訊息，警告過也照犯，沒有 id 才抄不到
+  - 天數、筆數、對話視窗超過上限就夾住、不報錯；查詢出錯回 `{"error": ...}` 給模型，不中斷 agent
 
-  ① 上限夾取     —— days ≤ 90 / limit ≤ 200 / 搜尋 ≤ 50 / 視窗 ≤ 30，夾住而非報錯
-  ② 白名單拒絕   —— 樣本清單外的 user_id 一律擋下，且**不得**發出任何查詢
-  ③ guild_id 必帶 —— 人格查詢漏帶 guild_id 會撈到舊格式殘留當 diff 基準（2026-08-18
-                     清掉的 12 筆殭屍列就是實例），正確性不能靠資料剛好乾淨
-
-外加：例外要變成 `{"error": ...}` 回給模型，不能拋出去中斷 agent loop。
-
-執行：
-    cd src && python -m unittest test.test_persona_agent_tools -v
+同檔另有排序、LIKE 跳脫、清理文字、diff schema 幾組。查詢換成假的執行器，不碰資料庫。
 """
 
 import json
@@ -67,7 +63,7 @@ def iso_param(params):
 
 
 class ClampTests(unittest.TestCase):
-    """① 上限夾取：超過就夾住並在回傳註明，不報錯。"""
+    """上限夾取：超過就夾住並在回傳註明，不報錯。"""
 
     def test_get_messages_clamps_days_and_limit(self):
         fetch = FakeFetch()
@@ -123,7 +119,7 @@ class ClampTests(unittest.TestCase):
         self.assertTrue(payload["clamped"]["limit"])
 
     def test_get_conversation_clamps_window(self):
-        fetch = FakeFetch(results=[
+        fetch = FakeFetch(results=[   # 依查詢順序：錨點那則、前面幾則、後面幾則
             [row("m5", "c1", "2026-08-01T10:00:00+08:00", ALICE, "你開他")],
             [],
             [],
@@ -137,7 +133,7 @@ class ClampTests(unittest.TestCase):
 
 
 class WhitelistTests(unittest.TestCase):
-    """② 白名單：清單外一律拒絕，而且不能送出任何查詢。"""
+    """白名單：清單外一律拒絕，而且不能送出任何查詢。"""
 
     def test_get_messages_rejects_outsider_without_querying(self):
         fetch = FakeFetch()
@@ -172,7 +168,7 @@ class WhitelistTests(unittest.TestCase):
 
 
 class GuildScopeTests(unittest.TestCase):
-    """③ guild_id 必帶：漏掉會撈到殭屍列當 diff 基準。"""
+    """guild_id 必帶：漏掉會撈到殭屍列當 diff 基準。"""
 
     def test_get_current_persona_filters_guild(self):
         """沒有自己的版本時退回 production，且兩段查詢都要帶 guild_id。"""

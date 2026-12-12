@@ -4,8 +4,8 @@
   - 巴哈讀那一樓自己的圖片清單、官網公告讀內文的 `<img>`；FB 與 PTT 回空清單
   - 只回已知圖床上的圖：貼文裡寫的其他主機（含內部服務的名稱）不回；名單是固定的主機名稱，
     同網域的其他主機、帳號密碼夾帶、改連接埠、結尾多一個點這類偽裝都擋；只收 https
-  - 被刪的樓層、壞掉的 JSON、找不到的文件都回空清單，不往外丟
-  - 文件編號怎麼拆只有一份；公告的相對路徑補成官方媒體站的完整網址
+  - 被刪的樓層、壞掉的 JSON、找不到的文件都回空清單，不往外丟；scraper 的資料庫檔不在才丟 FileNotFoundError
+  - split_doc_id 只認登記過的來源；公告的相對路徑補成完整網址（/ 開頭和不帶斜線的補官方媒體站，// 開頭的補 https:）
   - 讀完 scraper 的資料庫不留下任何寫入
 
 執行：
@@ -58,6 +58,8 @@ class SourceImagesTest(unittest.TestCase):
                                '<img src="https://evil.kurogame.com/d.png">', "2026-11-01 00:00:02"))
             con.execute("INSERT INTO article_details (article_id, article_title, article_content, updated_at) VALUES (?,?,?,?)",
                         (4931, "沒有圖的公告", "<p>只有文字</p>", "2026-11-01 00:00:05"))
+            # 巴哈樓層各一種情況：149044 正常（夾重複、內部服務、名單外主機、不是字串）、149045 已刪、
+            # 149046 壞 JSON、149047 沒有圖片清單、149048 沒有一張收得下
             rows = [
                 ("149044", json.dumps([BAHA + "1.JPG", BAHA + "2.JPG", "https://i.imgur.com/x.png", BAHA + "1.JPG",
                                        "http://pgvector:5432/", "https://unknown-host.example/y.png", 7]), 0),
@@ -114,6 +116,7 @@ class SourceImagesTest(unittest.TestCase):
             self.assertIsNone(split_doc_id(bad), bad)
 
     def test_official_texts_and_version(self):
+        """官網公告的純文字，與判斷公告有沒有變的記號（篇數, 最後修改時間）。"""
         source = ArticleSource()
         with closing(open_scraper_db(self.path)) as con:
             self.assertEqual(source.official_version(con), (2, "2026-11-01 00:00:05"))

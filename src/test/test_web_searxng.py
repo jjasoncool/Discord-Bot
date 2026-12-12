@@ -1,26 +1,13 @@
-"""SearXNG 用戶端（`llm/retrievers/web/searxng.py` 的 `fetch_web_results`）：用一個假的 SearXNG（本機 aiohttp）測。
+"""SearXNG 用戶端（`llm/retrievers/web/searxng.py` 的 `fetch_web_results`）：用本機的假 SearXNG（aiohttp）測。
 
 守的底線：
   - 每次查詢都帶成人內容過濾（`safesearch`）
-  - 回應裡的 `unresponsive_engines` 記進 meta；被擋的（真人驗證、限流、拒絕存取，含 SearXNG 因此暫停的
-    「Suspended: CAPTCHA」）記一行 WARNING，接下來一段時間不再問它（10-09 duckduckgo 被真人驗證擋了幾個小時，
-    bot 只記「0 results」看不出來）
-  - 只是一時沒回應（逾時；SearXNG 因逾時暫停幾秒的「Suspended: timeout」也是）不暫避
-  - 全部引擎都在暫避時照原樣問，不會一個都不送
-  - 暫避時間過了就恢復
-  - 直接答案（匯率、天氣引擎的 `answers`）整理成文字放進 `answers`，不再丟掉；最多 3 則；
-    關鍵字模式的 <web_context> 排在最前面標「[答]」；SearXNG 外掛的答案（self_info 會回主機 IP）不收
-  - 天氣整理成地點（國別）、現在、往後最多 3 天的高低溫與天氣狀況：日期換成當地時間再分天；
-    第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
-  - Yahoo 的結果（含別的引擎併進來的同一頁）沒有日期時，摘要開頭的「Nov 20, 2026 · 」「5 days ago · 」讀成結果的日期、
-    摘要拿掉那一段；相對時間照現在往回算。SearXNG 給了日期、不是 Yahoo 的摘要、讀不懂的開頭都照原樣；
-    大到算不出日期的數字（「200000 weeks ago」）也只是那筆照原樣，不丟例外、不影響其他結果
-  - 查詢字只記在 DEBUG：查到、HTTP 錯誤、逾時、連不上、回的不是 JSON、轉址繞圈、轉址到壞網址、送請求失敗、其他意外的錯，INFO、
-    WARNING 那行都只留結果與原因；出錯時只記例外的種類，例外本身（字串常帶整個網址、含 q=）只進 DEBUG
-    （search-mcp 替 Hermes 查的字也從這裡過，乾爹串的內容不進正式的 log）
+  - 被擋的引擎（真人驗證、限流、拒絕存取）記 WARNING、暫避一陣子，不然 log 只看到 0 筆；逾時不算被擋
+  - 查詢字只進 DEBUG，出錯時只記例外種類（例外常帶含 q= 的網址）：乾爹串、/askai 高階查的字不能進正式 log
+  - 直接答案不收 SearXNG 外掛產生的：查詢以 ip 開頭時 self_info 會回主機 IP
+  - 天氣第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
 
-執行：
-    cd src && python -m unittest test.test_web_searxng -v
+同檔另有 Yahoo 摘要開頭的日期（`YahooDateTests`）、同一頁去重（`DuplicateUrlTests`）、其他直接答案幾組。
 """
 
 import asyncio
@@ -107,7 +94,7 @@ class _FakeSearxngTestCase(unittest.IsolatedAsyncioTestCase):
         app.router.add_get("/search", self.fake.handle)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
-        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)      # 埠給 0 讓系統挑空的，下面再讀出實際的埠
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
         self.settings = AskAIWebSettings(searxng_url=f"http://127.0.0.1:{port}/search",
@@ -123,6 +110,8 @@ class _FakeSearxngTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class FetchWebResultsTests(_FakeSearxngTestCase):
+    """查詢帶的參數，與被擋的引擎先不問、暫避時間過了再問。"""
+
     async def test_every_query_asks_for_safe_search(self):
         await self.fetch()
         self.assertEqual(self.fake.requests[0]["safesearch"], "1")
@@ -151,6 +140,8 @@ class FetchWebResultsTests(_FakeSearxngTestCase):
                 self.assertEqual(self.fake.requests[-1]["engines"], "bing")
 
     async def test_a_timeout_is_not_a_block(self):
+        """SearXNG 遇到逾時、HTTP 錯誤也會自己暫停引擎幾秒、寫成「Suspended: …」：
+        要看原因本身，不能看到 Suspended 就算被擋。"""
         for reason in ("timeout", "Suspended: timeout", "Suspended: HTTP error"):
             with self.subTest(reason=reason):
                 searxng._blocked_until.clear()
@@ -254,6 +245,7 @@ class YahooDateTests(_FakeSearxngTestCase):
     NOW = datetime(2026, 11, 28, 22, 30, tzinfo=APP_TZ)
 
     def result(self, content, *, engines=("yahoo",), published=None):
+        # 每筆給不同的網址：網址一樣會被當成同一頁併掉
         item = {"url": f"https://y.example/{abs(hash(content))}", "title": "t", "content": content,
                 "engine": engines[0], "engines": list(engines)}
         if len(engines) == 1:
@@ -338,6 +330,7 @@ class DuplicateUrlTests(_FakeSearxngTestCase):
 
 
 class DirectAnswerTests(_FakeSearxngTestCase):
+    """匯率、天氣引擎的答案在回應的 `answers`、不在 `results`：整理成一行行文字。"""
 
     async def test_currency_answer_is_kept(self):
         self.fake.extra = {"answers": [{"engine": "currency", "url": "https://duckduckgo.com/?q=USD+to+TWD",
@@ -347,6 +340,7 @@ class DirectAnswerTests(_FakeSearxngTestCase):
         self.assertEqual(result.meta["answer_count"], 1)
 
     async def test_weather_names_the_country_and_marks_a_partial_today(self):
+        # 地名查座標只取同名的第一筆：「Zhongshan」可能是廣東中山，帶國別模型才看得出查錯地方
         weather = {**WEATHER, "current": {**WEATHER["current"],
                                           "location": {"name": "Zhongshan", "country_code": "CN"}},
                    "forecasts": [forecast("2026-10-09T15:00:00", 27.0, "clear sky"),
@@ -387,6 +381,7 @@ class DirectAnswerTests(_FakeSearxngTestCase):
 
     async def test_plugin_answers_and_infoboxes_are_left_out(self):
         self.fake.extra = {"answers": [{"engine": "plugin: self_info", "answer": "Your IP is: 1.2.3.4"}],
+                           # 維基摘要只有 wikipedia 引擎給，指定的引擎裡沒有它
                            "infoboxes": [{"infobox": "台積電", "content": "晶圓代工公司"}]}
         result = await self.fetch()
         self.assertEqual(result.answers, [])

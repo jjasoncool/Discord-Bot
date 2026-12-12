@@ -1,31 +1,13 @@
-"""Telegram 轉發端接上 LLM 過濾與隔離區（services/relay/telegram_relay_service.py、telegram_quarantine.py）。
+"""Telegram 轉發端接上過濾與隔離區（`services/relay/telegram_relay_service.py`、`telegram_quarantine.py`）。
 
 守的底線：
-- 判成垃圾的（正式模式）送進主頻道底下的「垃圾訊息」thread，最上面一行「判定：標籤｜理由」，主頻道沒有；
-  發送紀錄記 thread 的 id。放行的照常送主頻道。只記錄模式、沒開過濾都照常送主頻道
-- 每個發送單位判一次：相簿整本判一次、整本一起去同一處
-- 晚到的圖跟著同一本的去向（隔離的進同一個 thread、放行的進主頻道），以「（補圖）」送出、不再判
-- 被隔離的再被排進來（爬蟲通知、輪詢、重啟補償）不重判、不重貼；thread 被刪重建後，舊紀錄仍認得出來
-- 沒看到完整內容不判、照常送：相簿等待逾時只到齊一部分、單則的圖等太久還沒到（只看一部分會錯關情報）；
-  文字點名別款遊戲例外，那不用看圖：進隔離區、晚到的圖也跟進去；只記錄模式照常送主頻道
-- 單則有圖標示、圖還沒下載到：先不送、不判、不記成處理過，等爬蟲補到圖的通知；有文字的滿 30 分鐘先送文字，
-  沒文字的等到補圖時限。先送了文字的，圖補到後以「（補圖）」只送圖、跟著文字的去向（隔離的進 thread、
-  放回過的進主頻道），不判、不重貼文字、送出時間不動；重複通知或重啟後都不再補。爬蟲補到圖只通知一次：
-  bot 停機或 LISTEN 重連時錯過了，啟動與每小時的補償輪詢照欠圖的紀錄撿回來補
-- 隔離 thread 開在主頻道底下、7 天才封存，之後一直用同一個（重啟也是）；封存的先解封；開不了就這次不送、
-  不寫紀錄（之後重試），主頻道也不送
-- 一次性搬移腳本（只走 HTTP、沒有 thread 快取）也找得到開著的那個；腳本與 bot 各自記 thread 時不互相蓋掉
-- 要補判（每則訊息都要被檢查過）：正式模式下模型沒判到（沒回應、出錯、看不懂）照常送主頻道，
-  紀錄記成要補判（`needs_recheck`）；補判判成垃圾就搬進隔離區（主頻道原貼文刪掉）、判成情報就清掉；還是判不到的留著、不一則一則
-  再問；看不了的檔案、只記錄模式不記；相簿過了補圖時效才搬；模型一回應就叫醒補判；判成垃圾卻搬不動的清掉並記 log
-- 開了過濾一次只處理一則（模型一次只能判一則，並行只會打亂順序）；排隊或處理中又收到的通知，處理完再排一次
-- 文字有情報、附的圖全是梗圖（正式模式）：主頻道那則只有文字、沒有圖；圖另外貼進「垃圾訊息」thread，那則只有圖、
-  沒有文字，最上面一行寫判定；發送紀錄只記主頻道（相簿的每個組員都記），重排進來不重判、不重貼。
-  只記錄模式、沒接隔離區、隔離 thread 取不到或出錯時不拿圖、整則照送；圖貼進 thread 失敗不影響主頻道那則。
-  只有新訊息會問圖要不要拿掉，補判與搬移不問。相簿送出之後才到的組員沒被模型看過，照補圖的規則進主頻道
+  - 正式模式判成垃圾的送進主頻道底下的「垃圾訊息」thread、主頻道沒有；只記錄模式、沒開過濾照常送主頻道
+  - 每個發送單位只判一次（相簿整本一起）；晚到的圖以「（補圖）」跟著同一本的去向；重排進來的不重判、不重貼
+  - 沒看到完整內容不判、照常送（只看一部分會錯關情報）；文字點名別款遊戲例外，直接進隔離區
+  - 圖還沒下載到的先不送、不記成處理過；錯過爬蟲通知的由啟動與每小時的補償輪詢撿回來
+  - 模型沒判到照常送主頻道、記成要補判；補判判成垃圾才搬進隔離區，每則訊息都要被檢查過
 
-執行：
-    cd src && python -m unittest test.test_telegram_relay_filter -v
+同檔另有梗圖拿掉、隔離 thread 的沿用與解封、一次只處理一則幾組。Discord、爬蟲資料庫、過濾判定都是假的。
 """
 import asyncio
 import json
@@ -100,7 +82,7 @@ class SingleMessageTests(FilterTestBase):
     async def test_dry_run_and_off_send_to_main(self):
         for mode in ("dry_run", "off"):
             with self.subTest(mode=mode):
-                self.setUp()
+                self.setUp()   # 每種模式各用一套新的 worker 與假資料
                 self.filter.mode = mode
                 self.repo.add_row(9, 200, grouped_id=None, text="今日首水", has_media=False)
                 self.filter.quarantine(9)
@@ -632,6 +614,7 @@ class ProcessLoopTests(FilterTestBase):
             await asyncio.gather(loop_task, return_exceptions=True)
 
     async def test_one_at_a_time_when_filtering(self):
+        """開了過濾一次只處理一則：模型一次只能判一則，並行只會打亂送出的順序。"""
         for pk in (9, 10, 11):
             self.repo.add_row(pk, 200 + pk, grouped_id=None, text=f"情報 {pk}", has_media=False)
         self.filter.delay = 0.05

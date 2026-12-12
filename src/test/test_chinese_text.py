@@ -1,19 +1,13 @@
 """簡繁字形（`utils.chinese_text`）。
 
 守的底線：
-  - 只換錯的字形：簡體與日文字形換成繁體（装→裝、撃→擊）
-  - 繁體裡本來就有的字一個都不動，就算另一種寫法也是繁體（回路不變迴路、凶不變兇、里、么、着）
-  - 有假名的行整行不動；不是漢字的字不動
-  - 沒裝 opencc 時原文照回；同一個設定的轉換器只載入一次
-  - model_text：回換好的字，當天、這個功能記一則回答、有換字的記一則與換了幾個字；超過保留天數的日子刪掉；
-    統計寫不進去照樣回換好的字；model_text_stats 只回要的那幾天
-  - model_text 另把當「麼」用的「么」換掉（那么、這么、什么、怎么、这么、是么、好么、對么、对么 → 麼）、
-    「干么」換成「幹麼」，換的字算進統計；「么」當「最小的」用的不動（老么、他是么兒、是么妹、這么女、么儿）；
-    traditional_glyphs 不換「么」；沒裝 opencc 時「这么」「对么」的么照換
-  - model_glyphs 換的字跟 model_text 一樣（送出前認群友名字要照它換過的寫法比），但不記統計
+  - 只把簡體與日文字形換成繁體；繁體裡本來就有的字一個都不動（回路不變迴路、凶不變兇）
+  - 有假名的行整行不動
+  - `model_text` 把當「麼」用的「么」換掉；當「最小的」用的不動（老么、么妹）
+  - `model_glyphs` 換的字跟 `model_text` 一樣：送出前認群友名字要照換過的寫法比
+  - 統計寫不進去照樣回換好的字；沒裝 opencc 時字形不換，「么」照換
 
-執行：
-    cd src && python -m unittest test.test_chinese_text -v
+同檔另有統計的保留天數、字界判斷幾組。統計檔是暫存檔。
 """
 import os
 import sys
@@ -42,10 +36,12 @@ class GlyphTest(unittest.TestCase):
         self.assertEqual(traditional_glyphs("邮件领取有效期；夢魇·嗚咔咔；最多叠加2層"), "郵件領取有效期；夢魘·嗚咔咔；最多疊加2層")
 
     def test_traditional_text_is_left_exactly_as_it_is(self):
+        """繁體照樣在用的寫法（回路、凶、里、么、着）與名詞裡的罕用字都不動：只換編不進 Big5、又轉得出一個 Big5 字的字。"""
         text = "共鳴回路10 > 共鳴解放10；無常凶鷺；三公里；什么；穿着；瑝瓏；綴星紡宙之綞；台北"
         self.assertEqual(traditional_glyphs(text), text)
 
     def test_lines_with_kana_and_non_han_text_are_untouched(self):
+        """日文的漢字很多也編不進 Big5，有假名的那行換了會把日文改壞。"""
         text = "気になる戦い\nLv.90 ATK 2200+\n装備"
         self.assertEqual(traditional_glyphs(text), "気になる戦い\nLv.90 ATK 2200+\n裝備")
 
@@ -133,6 +129,7 @@ class ModelTextTest(unittest.TestCase):
 
 class MissingOpenCCTest(unittest.TestCase):
     def setUp(self):
+        # 每個字的換法有快取：清掉，換成沒有 opencc 的情況才算數
         chinese_text._traditional.cache_clear()
         self.addCleanup(chinese_text._traditional.cache_clear)
 

@@ -1,7 +1,8 @@
 """聊天向量庫補寫：在真的資料庫上跑補寫查詢（`llm/storage/chat_index_backfill.py` 的 `_fetch_missing`），只讀不寫。
 
 驗的事：查詢在現在的表結構上跑得動（欄位、型別、跳過清單的寫法）；查回來的每一則真的不在聊天向量庫、也沒被刪除；
-組出來的項目欄位齊全、時間是 UTC；帶跳過清單再查，候選數剛好少掉那幾則。不印訊息內容，只印則數與時間範圍。
+組出來的項目欄位齊全、時間是 UTC；帶跳過清單再查，候選數剛好少掉那幾則。沒有缺的就只驗到查詢跑得動。
+不印訊息內容，只印則數與時間範圍。
 
 執行（容器內，pgvector 要在）：
     docker exec -w /app discord-bot python -m test.integration.it_chat_index_backfill

@@ -1,16 +1,11 @@
-"""log 設定（utils/logger_config.py ＋ settings/logging.json）。
+"""log 設定（`utils/logger_config.py`＋`settings/logging.json`）。
 
 守的底線：
-- 設定檔載得起來，而且 root 有畫面與主 log 檔兩個輸出（模組 logger 才有地方去）
-- 類別 logger（article_monitor、llm_anomaly）不往 root 傳，不會重複寫進主 log
-- 會大量寫 log 的第三方套件（httpx 每次請求一筆）被壓到 WARNING
-- 測試模式下所有檔案輸出都改寫到測試 log，不碰正式 log，也不印到畫面（畫面就是 docker logs）
-- 怎麼跑測試都寫不進正式 log：測試模組沒經過 test 套件（`discover` 沒給 `-t .`、直接跑測試檔）、專案模組比
-  test 套件先 import、測試把環境變數清掉，都照樣寫測試 log（`started_for_tests`、`configure_logging`）
-- 設定檔裡寫的 logger 名稱都對得到東西：模組改名或打錯字時，設定不會悄悄失效
-
-執行：
-    cd src && python -m unittest test.test_logger_config -v
+  - 類別 logger 不往 root 傳、不重複寫進主 log；httpx 這類大量寫 log 的套件壓到 WARNING
+  - 測試怎麼跑都寫不進正式 log、也不印到畫面（畫面就是 docker logs）
+  - bot 與工具不會被認成測試，照舊寫正式 log
+  - 同容器另開的行程（MCP server）寫自己的檔：跟 bot 寫同一個輪替檔會互相蓋掉
+  - 設定檔裡的 logger 名稱都對得到模組：改名或打錯字時設定不會悄悄失效
 """
 
 import importlib.util
@@ -88,6 +83,7 @@ class BuildConfigTests(unittest.TestCase):
 
 class SettingsFileTests(unittest.TestCase):
     def test_root_has_console_and_main_file(self):
+        """模組 logger 都往 root 送：root 有畫面與主 log 檔，模組的 log 才有地方去。"""
         self.assertEqual(set(RAW["root"]["handlers"]), {"console", "main_file"})
 
     def test_category_loggers_do_not_propagate(self):
@@ -141,6 +137,8 @@ def _main(spec=None, file=None):
 
 
 class TestEntryPointTests(unittest.TestCase):
+    """`started_for_tests`：照 `__main__` 認出測試的跑法，沒經過 test 套件也認得，log 才不會寫進正式檔。"""
+
     def test_test_runs_are_recognised_without_the_test_package(self):
         for main in (_main("unittest.__main__", "/usr/lib/python3/unittest/__main__.py"), _main("pytest.__main__"),
                      _main("test.gate"), _main("test.test_paths"), _main(file="test/test_paths.py"),

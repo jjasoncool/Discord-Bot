@@ -1,28 +1,14 @@
-"""Telegram 過濾的判斷（services/relay/telegram_filter.py）。
+"""Telegram 過濾的判斷（`services/relay/telegram_filter.py`）：這則要不要隔離。
 
 守的底線：
-- 只有模型明確回「隔離」才隔離；回「放行」、看不懂、只寫了理由都放行（拿不準放行）
-- 模型忙就排隊、不放行（不能 90 秒沒回應就放行）：產圖佔著 GPU 時等它做完才叫模型
-  （不然會把 LLM 載回去搶 VRAM）；模型逾時、連不上就隔一陣子再排
-- 排滿 30 分鐘還判不到才放行，並認定模型掛了：之後每則只問一次、失敗就放行（不再每則等滿）；問到一次就恢復排隊
-- 判不了的放行、不擋轉發：模型回錯誤、讀不到 prompt
-- 一定要看圖：該看的圖或影片有任何一個沒看到（檔案讀不到、抽幀失敗）就放行、不叫模型——只憑其他部分判
-  會把「水」配角色設計稿那種情報錯關（13649）；附語音、壓縮檔（模型看不了）的也放行（語音爆料常常沒有文字）
-- 回答不合格式就放行：只寫「隔離」沒有標籤、好幾行結論互相矛盾、思考區塊沒收尾
-- 影片：只有一個關鍵畫格的短片也要抽得到畫面；最後一段要看得到；同一張不送兩次
-- 透明背景的圖鋪白底（不能整張變黑）
-- 每個發送單位最多給模型 `max_images` 張：前幾個媒體各一張，媒體不夠時剩下的名額給動圖多抽幾格；
-  音訊、壓縮檔不看；圖縮到長邊上限並轉 JPEG；模型真的拿到圖、而且關掉思考
-- 隔離時帶標籤（灌水、閒聊、罵人、無關圖片，模型寫別的記「其他」）與理由，給隔離那則最上面一行用
-- 文字點名別款遊戲就隔離、不問模型，連附語音的也是；英文比完整單字（content 不算 NTE）；同一則也提到鳴潮、
-  聯動與參照其他作品的鳴潮情報、沒點名的素材都照常問模型；名單改了下一則生效，寫壞了沿用上次、從沒讀到就全交給模型，
-  有空名字算壞檔（空字串會比中每一則）
-- 圖不送（文字有資訊、附的圖全是梗圖角色）：整則放行之後，只拿圖、不帶文字，用另一份問題問一次
-  「是不是全是梗圖角色」，最後一行回「是」才算；回「否」、看不懂、問不到、等太久都當一般放行、不用補判。
-  呼叫端沒要求、沒有文字、沒有圖、媒體比模型看得到的多（後面幾個沒看過）、整則隔離、問題檔不在時不多問這一次
+  - 拿不準就放行：只有模型明確回「隔離」才隔離；看不懂、不合格式、模型回錯誤、讀不到 prompt 都放行
+  - 該看的圖或影片有一個沒看到就放行、不叫模型（只憑文字會把配了角色設計稿的情報錯關）；語音、壓縮檔也放行
+  - 模型忙就排隊（產圖佔著 GPU 時等它做完，不然 LLM 載回去搶顯示卡）；排滿 30 分鐘放行，之後每則只問一次
+  - 文字點名別款遊戲就隔離、不問模型；英文比完整單字，同一則也提到鳴潮的照常問模型
+  - 圖要不要拿掉另問一次「是不是全是梗圖角色」，最後一行回「是」才拿；其他回答、問不到、等太久都照一般放行
 
-執行：
-    cd src && python -m unittest test.test_telegram_filter -v
+同檔另有影片抽幀、透明背景鋪白底、每單位給幾張圖、別款遊戲名單熱讀幾組。
+模型是假的，圖與影片在暫存資料夾現做。
 """
 import asyncio
 import base64
@@ -67,6 +53,7 @@ def _gif(colours, size=(64, 64)) -> bytes:
     return buf.getvalue()
 
 
+# 六個差很多的顏色：比一次最多給模型的 4 張（max_images 預設）多兩個，看得出送了哪幾張、照什麼順序
 FOUR_COLOURS = [(220, 20, 20), (20, 220, 20), (20, 20, 220), (220, 220, 20), (20, 220, 220), (220, 20, 220)]
 
 
@@ -122,6 +109,7 @@ class FilterTestBase(unittest.IsolatedAsyncioTestCase):
         busy = mock.patch.object(tf.gpu_gate, "imagegen_busy", return_value=False)
         self.imagegen_busy = busy.start()
         self.addCleanup(busy.stop)
+        # 「模型掛了」是模組層級的狀態：每個測試從沒掛開始，測試裡直接改的也會還原
         down = mock.patch.object(tf, "_model_down", False)
         down.start()
         self.addCleanup(down.stop)
@@ -169,6 +157,7 @@ class VerdictTests(FilterTestBase):
     def test_parse_handles_copied_prefix_and_bars(self):
         self.assertEqual(tf.parse_verdict("圖是奶龍。\n第二行：隔離｜無關圖片｜奶龍梗圖"), (True, "無關圖片", "奶龍梗圖"))
         self.assertEqual(tf.parse_verdict("<think>嗯</think>\n隔離 | 罵人 | 互嗆"), (True, "罵人", "互嗆"))
+        # 標籤不是 prompt 列的那幾個（灌水、閒聊、罵人、無關圖片）就記「其他」，模型寫的標籤留在理由裡
         self.assertEqual(tf.parse_verdict("隔離｜廣告｜賣東西"), (True, "其他", "廣告｜賣東西"))
         self.assertEqual(tf.parse_verdict("放行"), (False, "", ""))
         self.assertIsNone(tf.parse_verdict("看到梗圖。\n隔離"), "只寫隔離沒有標籤＝不合格式")
@@ -589,6 +578,7 @@ class OtherGameNameTests(FilterTestBase):
 
     async def test_broken_file_keeps_the_last_good_list(self):
         await self.assert_quarantined("NTE 1.5", "異環")
+        # 有空名字、別名清單是空的也算壞檔：空字串會比中每一則
         for broken in ("{不是 JSON", {"games": [{"name": "異環", "aliases": [""]}], "this_game": ["鸣潮"]},
                        {"games": [{"name": "異環", "aliases": ["  "]}], "this_game": ["鸣潮"]},
                        {"games": [{"name": "異環", "aliases": []}], "this_game": ["鸣潮"]},

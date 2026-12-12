@@ -2,8 +2,9 @@
 
 守的底線：
   - 每段都帶標題（巴哈回覆樓層、公告中後段常沒提主題，靠標題補上）
-  - 短文（巴哈一樓多半如此）就是一段；長文照段落切，每段不超過上限太多
-  - 相鄰兩段有重疊，跨在切點上的句子至少在一段裡是完整的；內文一個字都不能漏
+  - 短文（巴哈一樓多半如此）就是一段；長文照段落切，每段不超過上限太多；一個段落本身就超過上限
+    （巴哈常整樓不換行）才改用固定長度的滑動視窗
+  - 相鄰兩段重疊一截（下一段開頭接上前一段結尾）；內文一個字都不能漏
   - 段落編號與內容 hash 固定，內容沒變就不必重算向量
 
 執行：
@@ -38,6 +39,7 @@ class ChunkingTests(unittest.TestCase):
         self.assertGreater(len(pieces), 2)
         for piece in pieces:
             self.assertTrue(piece.startswith("3.7 版本說明\n"))
+            # 上限再加：前一段帶過來的重疊、接縫的換行、標題那一行
             self.assertLessEqual(len(piece), 300 + 40 + len("3.7 版本說明\n") + 1)
         for para in paragraphs:
             self.assertTrue(any(para in piece for piece in pieces), para[:6])

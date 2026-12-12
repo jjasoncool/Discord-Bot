@@ -5,6 +5,7 @@
 - articles.db 是 WAL 模式、爬蟲一直在寫：還沒合併回主檔的新公告也要讀得到（不能用 immutable 開檔）
 - 讀取失敗時保留上一次的結果，不把已知的版本洗掉
 - 版本更新開始時刻＝官方維護時間，或下半卡池結束日隔天 04:00；官方時間優先，只看時間不看版本號
+  （版本號只用來認公告，下一版可能直接跳號）
 
 執行：
     cd src && python -m unittest test.test_version_date_resolver -v
@@ -109,9 +110,11 @@ class UpdateStartsTests(DbTestBase):
     def test_official_and_banner_derived(self):
         self.write([MAINT_37, BANNER_36, BANNER_37,
                     ("伺服器停機維護公告", "更新維護時間：2026年10月15日04:00 ~ 06:00")])
+        # 3.6 卡池推算的 9/30 與 3.7 官方維護同一刻，只列一次；一般停機不算；3.7 卡池 11/11 結束 → 11/12
         self.assertEqual(VersionDateResolver(db_path=self.path).update_starts(), [T(9, 30, 4), T(11, 12, 4)])
 
     def test_official_notice_wins_over_banner(self):
+        # 3.7 卡池推算是 11/12；官方的維護延到 11/13，版本號還跳到 4.0：只看時間，照官方
         delayed = ("《鳴潮》4.0版本更新維護預告", "更新維護時間：2026年11月13日04:00 ~ 2026年11月13日11:00")
         self.write([MAINT_37, BANNER_37, delayed])
         self.assertEqual(VersionDateResolver(db_path=self.path).update_starts(), [T(9, 30, 4), T(11, 13, 4)])

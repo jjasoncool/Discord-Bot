@@ -14,6 +14,7 @@ import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔
 
 
 def _load(env_root, logs=None):
+    """照給的環境變數重新載入 paths：路徑在 import 時就算好了，換環境變數要重新載入才生效。"""
     env = {k: v for k, v in os.environ.items() if k not in ("APP_ROOT", "LOGS_DIR")}
     if env_root is not None:
         env["APP_ROOT"] = env_root

@@ -1,15 +1,13 @@
-"""送出模型文字 utils.discord_content.send_model_text、回覆還在的那則（ReplySender）與 Bot 的提及預設。
+"""送出模型文字（`utils.discord_content.send_model_text`）、回覆還在的那則（`ReplySender`）與呼叫端的原始碼守衛。
 
 守的底線：
-  1. 模型寫的文字送出時不會通知任何人：@everyone、身分組、<@某人> 都擋掉；呼叫端指定的人（/askai 的發問者）
-     只在第一段被 @，後面的段落一樣不 @。
-  2. 長文照 split_message 切段，每段都經同一份提及設定送出，回傳各段的訊息；放得進一則的不切。
-  3. /askai、插話、日記三條送出模型文字的路都走 send_model_text，不自己組 AllowedMentions；這三條加上乾爹串送出前
-     都拿掉模型照抄的「名字#尾碼」（strip_reply_anchors）。
-  4. Bot 的全域預設擋 @everyone 與身分組：沒指定提及設定的送出（轉貼外站內容）也通知不到全伺服器。
-  5. 回覆一串回覆對象（ReplySender）：照順序回第一則還在的；Discord 說那則不在（兩種講法）就換下一則，之後的送出從
-     上一次指到的那則接著找；都不在才不帶回覆。別的送出錯誤照樣往外丟、不換下一則；附件每試一次重做一份；
-     換下一則與不帶回覆都記在呼叫端給的 logger。
+  - 模型照抄 @everyone、身分組或 <@某人> 都通知不到；只有呼叫端指定的人會被 @，而且只在第一段
+  - Bot 建構時的預設擋 @everyone 與身分組：沒指定提及設定的送出（轉貼外站內容）也通知不到全伺服器
+  - ReplySender 只在 Discord 說那則不在時換下一則，都不在才不帶回覆（乾爹串靠回覆指向分辨哪些話已答）
+  - 附件每試一次重做一份：第一次已把檔案讀到底，沿用同一份重送的是空檔
+  - /askai、插話、日記都走 send_model_text、都換字形，加上乾爹串都拿掉照抄的「名字#尾碼」（只查字樣）
+
+送出函式與頻道是假的（照 Discord 的規則拒絕回覆不在的訊息），不連 Discord。
 """
 
 import asyncio
@@ -55,6 +53,7 @@ class SendModelTextTests(unittest.TestCase):
         self.assertFalse(mentions.roles)
         self.assertFalse(mentions.users)
         self.assertFalse(mentions.replied_user)
+        # 字照原樣送：靠提及設定讓它通知不到，不是改掉文字
         self.assertEqual(text, self.send.await_args.args[0])
 
     def test_only_the_first_part_pings_the_users_the_caller_names(self):
@@ -225,7 +224,7 @@ class ReplySenderTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ModelTextCallersTests(unittest.TestCase):
-    """三條送出路徑都走 send_model_text；Bot 的全域預設擋 everyone 與身分組。"""
+    """呼叫端原始碼的字樣守衛（不執行送出路徑）：共用送出、換字形、拿掉尾碼，以及 Bot 的全域預設擋 everyone 與身分組。"""
 
     def test_askai_ambient_and_diary_use_the_shared_sender(self):
         for rel in ("commands/llm_commands.py", "llm/ambient/ambient_reply.py", "llm/ambient/ambient_diary.py"):
@@ -240,7 +239,7 @@ class ModelTextCallersTests(unittest.TestCase):
             self.assertIn(f'feature="{feature}"', _read(rel), rel)
 
     def test_every_model_text_path_strips_anchors_before_sending(self):
-        # 模型照抄 prompt 裡的「名字#尾碼」：四條送出模型文字的路都要在送出前拿掉，漏一條群友就看到尾碼
+        # 模型照抄 prompt 裡的「名字#尾碼」，漏一條群友就看到尾碼；這裡只查四條路都有叫，送出前真的拿掉由各路徑的行為測試驗
         for rel in ("commands/llm_commands.py", "llm/ambient/ambient_reply.py", "llm/ambient/ambient_diary.py",
                     "llm/sponsor/thread_chat.py"):
             self.assertIn("strip_reply_anchors(", _read(rel), rel)

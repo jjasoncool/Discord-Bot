@@ -1,39 +1,14 @@
-"""商品上架與商品交易（shop_service、shop_trade、market_import ＋ commands.shop_commands ＋ 交易模組），正本在市集資料庫。
-
-用真的交易模組、真的 Discord 元件與暫存的資料庫，只把 Discord 本身換成假的伺服器（沿用 test_trade_flow 的 World）。
+"""商品上架與交易的整條流程（`services/community` 的 shop_*、market_*、交易模組，`commands.shop_commands`）。
 
 守的底線：
-  1. 上架：只有觀星者；bot 代發商品貼文（標題、說明、供應方暱稱、商品圖換固定檔名並由 embed 引用第一張），
-     資料庫記下這篇（交付方式預設實體）；幣別有數字、太長、不是圖、圖太大、論壇沒綁都在發文前擋下並說明；
-     寫資料庫失敗就把貼文刪掉。商品圖照使用者選的順序（第一張當大圖）。上架與編輯視窗的欄位順序是
-     標題、幣別、交付方式、商品圖、說明。
-  2. 管理：只有供應方或管理員（含群主）；購買選單的選項只帶品項編號；論壇標籤跟著現在能不能買（買得到的預購或
-     收定金掛「預購中」、買得到的立即購買掛「現貨」，下架、供應方不能賣、付款方式還在設定都不掛，別人掛的標籤不動，
-     連著建兩個標籤不互相蓋掉，查不到供應方是一時出錯時標籤不動）；商品貼文的供應方連到他的個人檔案、帶頭像；最多 25 個；
-     品項編號不重用；編輯時數量是「剩餘數量」；定金品項不能和一次付清的放同一篇；交易中的品項不能改類型、
-     改價格只影響之後的新訂單（回覆說已下單的照原金額）；有人下單後截止時間鎖住；有交易時不能改交付方式、
-     不能刪那個品項；還有定金或預購的交易沒做完不能下架；下架後選單與按鈕停用、標題【已下架】、鎖定。
-  3. 下單：不能買自己的；一次最多 5 種；賣完、截止、停收定金、超過剩餘都擋下；確認畫面之後價格改了就擋下重新確認；
-     開出只有需求方與供應方的交易對話，資料庫記下這次下單的品項與下單當時的金額；訂單明細不 @ 人（加購 @ 供應方一次）；
-     交易進度卡列出每個品項的狀態與這一步能按的按鈕；同一位需求方加購沿用對話、作廢原本的領收通知、
-     上一張交易進度的按鈕收起來；另一位需求方各開一個；已取消的對話不再收訂單；開不起來就什麼都不留。
-  4. 交易進度：錢只由供應方確認，需求方「我已付」只 @ 供應方；每個品項的錢收齊才能交付；數位全部交付後自動發領收通知，
-     實體寄出後需求方每個品項按已收到、全部收到就完成；按錯人、重複按都不記兩次；「通知需求方領收」＝剩下的一起交付，
-     錢沒收齊照擋；需求方還沒領收後，供應方再按一次就重新通知。
-  5. 定金＋尾款：確認定金後等貨；開始收尾款停收定金、照每筆下單時的尾款在每個對話請款（定金還沒確認的請供應方先確認）；
-     做到一半重啟，排程補發沒發出去的；取消時有已收的款先確認，取消訊息與私訊提醒「定金已付」，
-     沒交付、沒寄出的數量還回商品，已寄出的不還。
-  6. 截止：一次付清的預購截止時在每個對話 @ 雙方可以開始交貨，只通知一次（重啟也不重複，一個對話發不出去不影響別人）；
-     定金截止只停收定金、不 @ 人；「開始交貨」提早截止；延期只能往後：還沒截止就延長收單，已截止只設預計交貨日，@ 需求方。
-  7. 等待提醒：需求方沒付款 3 天後在對話裡 @ 他、記在資料庫不重發；上線前的舊交易不提醒。
-  8. 上線匯入：舊商品貼文與還開著的交易一次搬進資料庫（交付方式一律實體），已下單數量不變，貼文改畫成新格式；
-     商品的舊交易接上新流程、補發交易進度（不 @ 人、舊的領收通知作廢），【定金】商品的等整篇改成定金＋尾款才接，
-     自由市場的照舊流程；匯入完才開放按鈕；重跑不重複；失敗時按鈕維持擋住。改成定金＋尾款的表單品項不多時每個品項一格、
-     格子底下寫出定金；填錯的整張不存；改好之前不能拿掉標題開頭的【定金】。
-  9. 置頂上架說明：綁定時發一篇並置頂、建好「預購中」「現貨」標籤；說明或按鈕改過時重綁會更新；橫幅圖換了才重傳。
- 10. 名字一律是伺服器暱稱；給群友看的字是品項、供應方、需求方，不說 thread、上架者、買家。
- 11. 分層與元件：商品模組不 import 指令層；按鈕與選單的 custom_id 解析得回同一個動作（舊貼文的管理按鈕也認得）；
-     表單都在 Discord 的上限內；管理面板最多 5 列，延期、開始收尾款或開始交貨只在用得到時出現。
+  - 資料庫是正本：Discord 發失敗、重啟、同時按時資料庫都對，排程照它補畫、補發，不會少一則就完成或卡住
+  - 錢只由供應方確認、收齊才能交付；下單記下當時的金額，確認畫面之後改了價格或幣別就擋下
+  - 取消已付定金的交易先跳確認、寫出金額，取消後提醒雙方；沒交付的數量還回商品，已寄出的不還
+  - 截止、延期的通知先記事件再發：一個對話出錯不影響別人、也不重發（免得每次醒來又 @ 一次）
+  - 上線匯入把舊貼文與開著的交易一次搬進資料庫：重跑不重複，失敗時按鈕維持擋住
+
+同檔另有上架、管理、論壇標籤、等待提醒、置頂說明、週報與看板、用字與分層幾組。
+交易模組與暫存的市集資料庫是真的，Discord 伺服器、發文、私訊是假的；「重啟」＝同一個資料庫配新的服務實例。
 """
 
 import ast
@@ -79,7 +54,7 @@ SHOP_ID = 400
 SELLER = SUPPLIER          # 供應方（Trader）
 BUYER = REQUESTER
 BUYER_B = OUTSIDER
-TRADERS = {SUPPLIER.id, SUPPLIER_B.id}
+TRADERS = {SUPPLIER.id, SUPPLIER_B.id}   # 有觀星者身分組（Trader）的人；測試從這裡拿掉＝被拿掉身分組
 
 
 class ShopForum:
@@ -178,6 +153,9 @@ class FakeAttachment:
 
 
 class ShopTestCase(MarketTestMixin, unittest.TestCase):
+    """假伺服器沿用 test_trade_flow 的 World；頻道綁定、觀星者身分組判斷、發文、只給本人看的回覆、
+    私訊、備份資料夾也換成假的。"""
+
     def setUp(self):
         self.world = World()
         self.start_market()
@@ -262,6 +240,8 @@ class ShopTestCase(MarketTestMixin, unittest.TestCase):
                                                   unit=unit, delivery=delivery, attachments=attachments))
 
     def add(self, thread, *lines, actor=SELLER):
+        """一行一個品項，照批次新增的寫法「名稱｜價格｜數量｜截止」：數量空白＝不限量、填了截止是預購、
+        價格寫「定金/尾款」是定金＋尾款。"""
         drafts, errors = parse_batch("\n".join(lines), now=self.world.now)
         assert not errors, errors
         return self.call(self.shop.add_variants(thread.id, actor, drafts))
@@ -349,9 +329,10 @@ class ListingCreateTests(ShopTestCase):
         self.assertEqual([f.filename for f in message.files], ["item_1.png", "item_2.jpg"])
         self.assertEqual(message.embed.image.url, "attachment://item_1.png")
         row = self.call(self.db.get_listing(thread.id))
+        # 幣別沒填是 NT$、交付方式沒選是實體
         self.assertEqual((row.owner_id, row.unit, row.delivery, row.image), (SELLER.id, "NT$", "physical", "item_1.png"))
         self.assertEqual([c.custom_id for c in message.components[0].children], ["shop:manage"])  # 只有管理按鈕
-        self.assertEqual(thread.auto_archive_duration, 10080)
+        self.assertEqual(thread.auto_archive_duration, 10080)   # 7 天（以分鐘計），設定的預設值
 
     def test_rejections_explain_why(self):
         cases = {
@@ -444,6 +425,7 @@ class UploadOrderTests(unittest.TestCase):
 
 
 class ManageTests(ShopTestCase):
+    """供應方管理商品：誰能改、品項的增刪改、改名與下架；有交易時哪些不能動。"""
 
     def setUp(self):
         super().setUp()
@@ -612,7 +594,7 @@ class ManageTests(ShopTestCase):
         self.assertEqual(self.thread.name, "第三個標題")
 
     def test_a_close_cut_short_by_a_restart_is_finished_later(self):
-        # 下架後背景改名撞到限速、還沒改好就重啟：排程照資料庫補改名與鎖定
+        # 下架後背景改名還沒做完就重啟（實際多半是撞到限速在等；這裡用 503 讓改名失敗）：排程照資料庫補改名與鎖定
         real_edit = type(self.thread).edit
 
         async def server_error(thread, **kwargs):
@@ -880,7 +862,7 @@ class OrderTests(ShopTestCase):
 
     def test_unavailable_choices_are_refused(self):
         self.order(self.thread, BUYER, {2: 1})
-        for picks in ({2: 1}, {1: 11}, {9: 1}):
+        for picks in ({2: 1}, {1: 11}, {9: 1}):   # 賣完的、超過剩餘的、沒有這個品項
             with self.subTest(picks), self.assertRaises(ShopError):
                 self.order(self.thread, BUYER_B, picks)
 
@@ -1423,6 +1405,7 @@ class CutoffTests(ShopTestCase):
         self.assertTrue(self.call(self.db.get_variant(self.thread.id, 1)).cutoff_noticed)
 
     def test_one_failed_notice_does_not_block_or_repeat(self):
+        """送出時出錯的那則不補（免得每次醒來又 @ 一次）；一時取不到對話的才會下一輪補。"""
         self.world.advance(hours=2)
         self.first.fail_send = True
         with self.assertLogs(shop_trade.logger, level="ERROR"):
@@ -1677,6 +1660,7 @@ class RecoveryTests(ShopTestCase):
         self.assertIn("我已付款", [c.label for row in card.components for c in row.children])
 
     def test_a_long_partial_delivery_still_fits_with_its_card(self):
+        # 品項開到上限 25 個、每個名稱 79 字（上限 80）
         thread = self.list_item()
         self.add(thread, *[f"{'很長的品項名稱' * 11}{n:02d}｜30｜｜" for n in range(25)])
         trade_thread = self.order(thread, BUYER, {n: 1 for n in range(1, 26)})
@@ -1924,6 +1908,7 @@ class RecoveryTests(ShopTestCase):
 
     def test_a_listing_post_left_half_made_is_removed(self):
         self.call(self.db.db.execute("DELETE FROM listings"))   # 從空的開始
+        # 上線匯入一天前就做完：之後發的商品貼文沒有紀錄，就是上架到一半中斷的
         self.trade.orphans_after = self.world.now - timedelta(days=1)
         orphan = ForumThread(self.world, discord.utils.time_snowflake(self.world.now), "沒上架成功", self.forum,
                              owner_id=BOT.id)
@@ -2017,7 +2002,7 @@ class RecoveryTests(ShopTestCase):
 
         async def submit():
             modal = shop_commands.QuantityModal(thread.id, variants)
-            modal.inputs[0][2]._value = "²"
+            modal.inputs[0][2]._value = "²"   # 上標的 2：str.isdigit() 認它是數字，int() 卻讀不了
             interaction = SimpleNamespace(client=SimpleNamespace(get_cog=lambda name: SimpleNamespace(shop=self.shop)),
                                           user=BUYER, response=SimpleNamespace(defer=mock.AsyncMock()))
             with mock.patch.object(shop_commands, "_reply", mock.AsyncMock()) as reply:
@@ -2110,7 +2095,7 @@ class WaitingReminderTests(ShopTestCase):
         self.add(thread, "60 月相｜30｜｜")
         trade_thread = self.order(thread, BUYER, {1: 1})
 
-        self.world.advance(days=3, minutes=1)
+        self.world.advance(days=3, minutes=1)   # 第一次提醒在下單滿 3 天
         self.call(self.shop.trades.run_waiting_reminders(self.world.now))
 
         reminder = trade_thread.last()
@@ -2168,6 +2153,7 @@ class ImportTests(ShopTestCase):
         embed = discord.Embed(title="月相代儲", description="說明")
         embed.set_image(url="attachment://item_1.png")
         starter = FakeMessage(self.world, self.post.id, BOT, "", embed=embed, thread=self.post)
+        # 舊格式把資料放在元件上：選項的值是「編號:價格:上限:已下單:截止:已截止」，管理按鈕帶供應方、下一個編號、幣別
         starter.components = [SimpleNamespace(children=[
             SimpleNamespace(custom_id=f"shop:buy:{self.post.id}", options=[
                 SimpleNamespace(label="60 月相", value="1:30:10:5::0"),
@@ -2604,7 +2590,7 @@ class ImportTests(ShopTestCase):
         self.assertEqual(len(self.call(self.db.trades())), 2)
 
     def test_failure_keeps_the_buttons_closed_and_can_be_rerun(self):
-        self.forum.fail_archived = True
+        self.forum.fail_archived = True   # 讀封存的商品貼文時 Discord 回 500：匯入中途失敗
         with self.assertRaises(discord.HTTPException):
             self.call(market_import.run_import(self.shop))
         self.assertFalse(self.trade.ready.is_set())
@@ -2676,6 +2662,7 @@ class ImportTests(ShopTestCase):
         self.assertTrue(self.call(self.db.get_variant(self.post.id, 1)).cutoff_noticed)
 
     def test_quantity_warnings_reach_the_log_and_the_export(self):
+        # 舊貼文只記已下單 1，進行中的交易卻有 2 份：上線前賣掉的份數算出負的
         self.post.messages[0].components[0].children[0].options[0] = SimpleNamespace(label="60 月相", value="1:30:10:1::0")
         with self.assertLogs(market_import.logger, level="WARNING") as logs:
             self.call(market_import.run_import(self.shop))
@@ -2808,6 +2795,7 @@ class ImportTests(ShopTestCase):
 
 
 class GuideTests(ShopTestCase):
+    """商品論壇置頂的上架說明：綁定時發一篇並置頂、建好標籤；說明、按鈕、橫幅圖改過才更新。"""
 
     def setUp(self):
         super().setUp()
@@ -2933,6 +2921,7 @@ class ServerNicknameTests(ShopTestCase):
 
 
 class PanelTests(ShopTestCase):
+    """管理面板、購買選單與表單的互動：版面、送出後重畫、選單回到未選取。"""
 
     def setUp(self):
         super().setUp()
@@ -2966,6 +2955,7 @@ class PanelTests(ShopTestCase):
         rows = {}
         for child in view.children:
             rows.setdefault(child.item.row, []).append(child.item.custom_id.split(":")[2])
+        # 都是立即購買：延期、開始收尾款、開始交貨那一列（row 1）用不到就不出現
         self.assertEqual(rows, {0: ["add", "batch", "info"], 2: ["close"], 3: ["edit"], 4: ["delete"]})
 
         deposit = self.list_item(title="座姿玩偶", delivery="physical")
@@ -2975,7 +2965,7 @@ class PanelTests(ShopTestCase):
         self.assertEqual([c.item.custom_id.split(":")[2] for c in view.children if c.item.row == 1],
                          ["delay", "balance"])
         self.assertIn("下單 2｜已確認定金 0｜已付尾款 0", embed.description)
-        self.assertLessEqual(max(c.item.row for c in view.children), 4)
+        self.assertLessEqual(max(c.item.row for c in view.children), 4)   # Discord 一則訊息最多 5 列
 
         preorder = self.list_item(title="吊飾")
         self.add(preorder, f"吊飾C｜300｜｜{self.cutoff_text(days=3)}")
@@ -3362,6 +3352,7 @@ class ReportTests(ShopTestCase):
 
 
 class LayeringTests(unittest.TestCase):
+    """不用跑整條流程的檢查：分層、custom_id 與表單的格式、cog 的接線與排程。"""
 
     def test_shop_modules_do_not_import_commands(self):
         for module in (shop_service, shop_trade, market_import, sys.modules["services.community.shop_listing"]):
@@ -3492,6 +3483,7 @@ class LayeringTests(unittest.TestCase):
     def test_remaining_quantity_default_fits_its_field(self):
         variant = shop_listing_module.Variant(key=1, name="玩偶A", price=500, limit=1_000_004, taken=0)
         modal = shop_commands.VariantModal(1, variant)
+        # 已有 5 份下單時把剩餘填到 999999、之後那 5 份取消，剩的就是 1000004，超過欄位的 6 位：預填照上限寫
         self.assertEqual(modal.limit.default, "999999")
 
     def test_the_buy_menu_redraws_under_the_listing_lock(self):

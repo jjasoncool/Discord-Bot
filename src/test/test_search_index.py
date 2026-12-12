@@ -1,25 +1,14 @@
-"""情報搜尋（官網公告、官方 FB、PTT、巴哈）的索引、搜尋與讀全文。
+"""情報搜尋（官網公告、官方 FB、PTT、巴哈）的索引、搜尋與讀全文（`services.search`）。
 
 守的底線：
-  - 四種來源都搜得到，每筆結果的 id 與連結固定（巴哈以「樓層」為單位，用 sn；串號＋樓層會重複）
-  - 公告存的是 HTML，要當純文字搜；兩個字的角色名也要搜得到；回覆樓層靠討論串標題也找得到
-  - 每種來源有筆數上限，論壇的量不能把官方公告擠掉；含全部關鍵字的排前面
-  - 版本號「4.0」與「4.X」互通（查哪一種都找得到另一種）；「4.05」「1.4.0」這類不算
-  - 巴哈同一個討論串只留排最前面的幾樓（預設兩樓）在前段，其餘移到最後（別篇不夠時照樣補上）；標題一樣但不同串的
-    不合併，PTT 的 Re: 也不合併
-  - 歷年的舊文把候選名額佔滿時，最近幾天的文章照樣進得了重排：放進重排範圍的最後幾格，其他文章的名次不動
-    （不替新文章加分）；這份「近期」名單也守呼叫端給的日期範圍
-  - 新文章、改過的、刪掉的，下一次搜尋前都會跟上；只被「看過」（時間戳變了、內容沒變）的不重建
-  - **絕不寫 scraper 的資料庫**（articles.db 是使用者資料，只能唯讀開）
-  - 讀全文時帶上 PTT 推文、巴哈留言，並分頁；照預設的每頁字數，約五千字的官方公告一頁就回完（模型幾乎不翻第二頁）；
-    記得內文到第幾頁為止：在那之前每頁都有內文，之後的頁只有推文、留言（翻頁提示照它講後面是哪一種）
-  - 一次搜尋超過門檻秒數，就把每一步（同步、向量、關鍵字、重排）花的時間寫進 log；快的不寫。查詢字只記在另一行 DEBUG
-    （乾爹串經 Hermes 查的字也從這裡過，不能進正式的 log）
-  - 索引檔是好幾個行程共用的：索引裡有這個行程不認得的來源就略過；搜尋不排在同一行程正在跑的同步後面，
-    別的行程握著寫入鎖時照樣用現有的資料搜尋
+  - 絕不寫 scraper 的資料庫（articles.db 是使用者資料，只能唯讀開）
+  - 新文章、改過的、刪掉的，下一次搜尋前都會跟上
+  - 每種來源有筆數上限，論壇的量不能把官方公告擠掉
+  - 查詢字只記在 DEBUG：乾爹串經 Hermes 查的字也從這裡過，不能進正式的 log
+  - 索引檔是好幾個行程共用的：不認得的來源略過，別的行程握著寫入鎖時照樣用現有資料搜
 
-執行：
-    cd src && python -m unittest test.test_search_index -v
+同檔另有版本號互通、巴哈同串只留前幾樓、近期文章、篩選、讀全文分頁、混合檢索幾組。
+scraper 的資料庫是暫存資料夾裡照它的欄位建的小庫，向量那一路是假的。
 """
 
 import hashlib
@@ -131,6 +120,7 @@ class SearchIndexTestBase(unittest.TestCase):
         self._tmp.cleanup()
 
     def make_index(self, **overrides) -> SearchIndex:
+        # 同步間隔設 0（正式是 60 秒）：測試改完 scraper 的資料馬上搜，每次都要跟上
         options = dict(per_source_limit=5, max_limit=20, fetch_page_chars=4000, sync_min_interval_seconds=0)
         options.update(overrides)
         return SearchIndex(index_path=self.index_path, articles_db_path=self.db.path, **options)
@@ -140,6 +130,8 @@ class SearchIndexTestBase(unittest.TestCase):
 
 
 class EverySourceTests(SearchIndexTestBase):
+    """四種來源都搜得到、id 與連結固定，以及中文沒有空格時各種查法（兩字詞、單字、整句）都找得到。"""
+
     def test_every_source_is_searchable_with_stable_ids_and_links(self):
         self.db.article(4930, "巡迴演唱會台北站", "<p>演出場館在桃園會展中心</p>")
         fb_id = self.db.fb("悠遊卡預購開始，獨家商品甲")
@@ -153,7 +145,7 @@ class EverySourceTests(SearchIndexTestBase):
         self.assertIn("article:4930", found)
         self.assertIn(f"fb:{fb_id}", found)
         self.assertIn("ptt:M.1.A.AAA", found)
-        self.assertIn("bahamut:136939", found)  # 樓層用 sn，不是 8166#465
+        self.assertIn("bahamut:136939", found)  # 樓層用 sn，不是 8166#465：串號＋樓層在資料庫裡有重複
         self.assertEqual(found["article:4930"].url,
                          "https://wutheringwaves.kurogames.com/zh-tw/main/news/detail/4930")
         self.assertEqual(found[f"fb:{fb_id}"].url, "https://fb.example/p/1")
@@ -309,7 +301,7 @@ class ThreadCapTests(SearchIndexTestBase):
         for post_id, sn in (("30001", "160000"), ("30002", "160001")):
             self.db.floor(post_id, 1, sn, "尤諾的圖", title="【繪圖】尤諾")
         self.db.ptt("M.4.A.001", "[鳴潮] 尤諾好強", "尤諾心得")
-        self.db.ptt("M.4.A.002", "Re: [鳴潮] 尤諾好強", "尤諾回文")
+        self.db.ptt("M.4.A.002", "Re: [鳴潮] 尤諾好強", "尤諾回文")   # PTT 的 Re: 回文也不當成同一串
         ids = self.ids(self.make_index().search("尤諾"))
 
         self.assertEqual({"bahamut:160000", "bahamut:160001", "ptt:M.4.A.001", "ptt:M.4.A.002"}, set(ids))
@@ -474,12 +466,12 @@ class SharedIndexTests(SearchIndexTestBase):
 
         def quick_timeout():
             con = open_index()
-            con.execute("PRAGMA busy_timeout = 200")
+            con.execute("PRAGMA busy_timeout = 200")   # 正式等鎖上限 60 秒，測試縮短
             return con
 
         index._open_index = quick_timeout
         other = sqlite3.connect(self.index_path, isolation_level=None)
-        other.execute("BEGIN IMMEDIATE")
+        other.execute("BEGIN IMMEDIATE")   # 模擬別的行程正在同步、握著寫入鎖
         try:
             with self.assertLogs("services.search.index", level="WARNING"):
                 self.assertTrue(index.search("今汐 配隊"))
@@ -644,6 +636,7 @@ class FetchTests(SearchIndexTestBase):
         self.assertEqual(first.url, "https://www.ptt.cc/bbs/C_Chat/M.1.A.001.html")
 
     def test_body_pages_is_where_the_body_ends(self):
+        """記下內文到第幾頁為止：翻頁提示照它講後面還沒讀的是內文還是推文、留言。"""
         # 內文只有「甲」、推文與留言只有「乙」：內文最後一頁之前每頁都看得到甲，之後的頁一個甲都沒有
         pushes = [{"tag": "推", "user": "乙", "content": "乙" * 40, "time": "10/08"} for _ in range(6)]
         self.db.ptt("M.1.A.101", "內文停在頁中間", "甲" * 250, comments=pushes)
@@ -692,6 +685,7 @@ class FetchTests(SearchIndexTestBase):
         # 模型幾乎不翻第二頁：約五千字的官方公告照預設的每頁字數要一次回完，放在最後的那段也在
         paragraphs = [f"<p>第{i:03d}段，卡池說明與活動規則的補充內容寫在這裡。</p>" for i in range(1, 191)]
         self.db.article(1, "卡池公告", "<div>" + "".join(paragraphs) + "<p>第三把武器寫在公告最後</p></div>")
+        # 不經 make_index（它把每頁字數設成 4000）：要驗的是正式的預設
         index = SearchIndex(index_path=self.index_path, articles_db_path=self.db.path, sync_min_interval_seconds=0)
 
         doc = index.fetch("article:1")

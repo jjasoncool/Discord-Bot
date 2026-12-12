@@ -1,43 +1,14 @@
-"""機器人狀態面板（commands/admin_status.py）與 `utils.owner_alerts` 的燈號（`Status`／`status_of`）。
+"""機器人狀態面板（`commands/admin_status.py`）與警報的燈號（`utils.owner_alerts` 的 `Status`／`status_of`）。
 
 守的底線：
-- 燈號：error 警報＝紅、warning 警報至少黃、狀態函式只回字串＝綠、回 `Status` 照它說的；狀態函式出錯是黃不是炸
-- 面板是新版版面、是主控台的一個畫面：全部展開時元件不超過 40（每項都帶按鈕放不下時，正常的改成一行字）；正常的預設收成一行、按「展開」逐項列；每一項右邊一顆重測、
-  custom_id 帶種類、key 與展開狀態；底下有全部重測、重新整理、展開／收合、看詳細、跑今天的 04:00 維護、回主控台
-- 每個操作都改面板這一則：看詳細是分頁的子畫面（有上一頁／下一頁與回上一層）、補跑維護先換成確認畫面（確定跑／取消）；
-  不另發訊息
-- 面板整體顏色跟最壞的那項走；標題下寫幾項要處理、幾項觀察、幾項正常
-- 全部重測：每一項各重測一次（模型後端排最後）、結果寫在面板最上面、整個面板重畫；一項出錯不中斷
-- Claude API：沒金鑰＝綠（不用 Claude）、上次失敗比上次成功晚＝要人處理的紅、其他黃、剛重測失敗＝紅；重測不花錢，打真的
-  會用到的兩段（兩把工作區金鑰到 Anthropic、bot 的對話金鑰到 Hermes），兩段都通才算好；有 Claude 金鑰而對話金鑰
-  沒設也算不通；Hermes 對話的請求少了授權的工具：剛少只列出來、同一個工具連著少超過 10 分鐘才黃，帶齊了解除
-  Claude 預算：讀最近一次算到的這期總額已用與今天的額度（不查資料庫），用到第一個提醒門檻（照設定檔）黃、用完紅，
-  個人用完不算；結算日沒設時至少黃、第一句請群主去主控台設，重測也不算好；重測查一次總覽
-- 九項各自的判準：爬蟲公告超過 45 分鐘沒推送＝紅、其他來源 3 小時＝黃；網路搜尋有引擎暫避＝黃、開關 off＝綠；
-  顯示卡閘門等滿 15 分鐘硬闖中＝紅、別的行程拿著＝黃、bot 自己用＝綠；資料庫原始備份連續失敗 3 次＝紅；
-  Telegram worker 沒在跑＝紅；設定缺 OWNER_ID＝紅、活動排程 dry_run＝黃、工具授權表一律不給工具（含一個功能的列都沒有）＝紅、沿用上一次或缺了某幾個功能的列＝黃；Discord 權限缺「發送訊息」＝紅、缺「附加檔案」＝黃；
-  乾爹頻道另外要私人討論串、管理討論串、「釘選訊息」（只有「管理訊息」釘不了）與讀取訊息歷史，缺了紅；
-  夜間資料庫：狀態只看開關與記憶體裡的發布清單（讀不到＝黃、退回後照樣報上次讀的），重測才讀最近一輪與各狀態數量
-  （上一輪失敗或讀不到＝紅、跑中超過 2 小時＝黃），開關都關著不讀、不建表
-- Claude 轉送與做檔（轉送端點與做檔服務的警報那一項，排在 Claude API 後面）：狀態只讀做檔的開關、乾爹串與 /askai 高階
-  各自正在做幾張、/askai 高階開放的格式或擋在哪一道（沒有開放的格式、設定檔讀不到、授權表沒給、開關關著；其他讀設定的錯
-  照樣丟出）；重測：
-  做檔設定照開單前同一份檢查重查、用量帳與做檔單的表各讀一次，壞了照實講；預設 profile 那兩把等下一件請求自己解除
-  （「沒測到」，不寫成還是壞）；工作標頭算不出來的三種提醒按了就解除、講明每次啟動只發一次（不說再發生會再通知）；
-  其他轉送端點的沒辦法主動測，按了就解除
-- 備份：只讀主機的備份腳本寫的狀態檔；30 小時內成功過＝綠，最後一次失敗之後還沒成功、超過 30 小時沒成功、檔壞了＝紅，
-  沒有檔＝黃（主機上還沒跑過備份）；重測只重讀檔。定期檢查：紅了私訊群主一次（還紅著不再送）、回到綠解除並補一行恢復，黃不動
-- 讀圖（讀字模型）那一列照每分鐘的檢查記下的樣子標燈（不打網路）：在＝綠（帶行程、有沒有釘選）、不在＝黃（從幾點起、自動載入關著或在等什麼）、查不到後端狀態＝黃、自己載回失敗停用中＝紅（人工載回來了但還停著＝黃）
-- AI 插話：生成沒有連續失敗＝綠；有失敗還沒到通知門檻＝黃（寫幾輪、原因、多久前）；到門檻發了警報＝紅；插話沒在運作照實寫、
-  綠；重測照插話的設定送一題，沒測到（顯示卡被佔著、太慢）照實回、不寫成還是壞
-- 全部重測：會拿顯示卡的（讀圖、AI 插話、模型後端）排最後，模型後端最後一個
-- 別人的伺服器：有還沒決定的黃、都留著或一個都沒有綠；說明（看詳細）列名稱與處置（名稱跳脫 markdown），名字多時只列前幾個加「等 N 個」；
-  沒有重測按鈕（處置在主控台）；通知元件沒載入時黃、照實講
-- 只有群主能按；私訊裡也能用
-- 補跑 04:00 維護要先確認；確認後背景跑 `daily_maintenance.run_once`、面板最上面寫一行、做完一行通知；已經有一輪在跑就只講這件事
+  - 燈號：error 警報紅、warning 警報至少黃；狀態函式自己出錯算黃，不讓整個面板炸掉
+  - 面板只有一則：元件不超過 40、文字不超過 4000（超過 Discord 整則退件），放不下時正常的收成一行
+  - 狀態只讀記下的現況，查資料庫、連線只在重測；Claude 重測不花錢，沒測到就講沒測到，不寫成還是壞
+  - 只有群主按得了；補跑 04:00 維護先確認，已經有一輪在跑就不再開
+  - 備份紅了私訊群主一次（還紅著不再送），回到綠解除
 
-執行：
-    cd src && python -m unittest test.test_admin_status -v
+同檔另有各項的判準：Discord 權限、爬蟲、Claude API 與預算、轉送與做檔、AI 插話、夜間資料庫、別人的伺服器。
+bot、各項的現況與給群主的私訊都是假的。
 """
 import json
 import os
@@ -110,6 +81,8 @@ def assert_unique_ids(testcase, view):
 
 
 class StatusLevelTests(unittest.IsolatedAsyncioTestCase):
+    """`owner_alerts.status_of` 的燈號：警報、狀態函式回的字串或 Status、狀態函式出錯，各算什麼燈。"""
+
     def setUp(self):
         owner_alerts.reset()
         self.addCleanup(owner_alerts.reset)
@@ -141,6 +114,8 @@ class StatusLevelTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RenderTests(unittest.IsolatedAsyncioTestCase):
+    """面板怎麼畫：收合與展開、元件與文字上限、只有群主按得了、全部重測、看詳細、補跑 04:00 維護。"""
+
     def setUp(self):
         owner_alerts.reset()
         self.addCleanup(owner_alerts.reset)
@@ -335,6 +310,7 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
 
         run_once = mock.AsyncMock(return_value=True)
         informed = []
+        # 背景跑的換成直接排進事件迴圈：下面讓出一次（sleep(0)）就跑完，才測得到做完的那行通知
         with mock.patch("llm.persona.daily_maintenance.run_once", run_once), \
                 mock.patch("llm.persona.daily_maintenance.is_running", return_value=False), \
                 mock.patch.object(admin_status.owner_alerts, "inform", lambda *a: informed.append(a)), \
@@ -503,6 +479,7 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("夜間不讀", status.text, "清單類不算沒綁")
 
     def test_scraper_quiet_thresholds(self):
+        # 門檻：公告 45 分鐘、其他來源 3 小時；下面各取超過一點的 1 小時、4 小時
         now = time.time()
         with mock.patch.object(admin_status.notify_server, "last_notify_at",
                                return_value={"article": now - 60, "bahamut": now - 4 * 3600}), \
@@ -529,6 +506,7 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("duckduckgo 暫避到", status.text)
 
     def test_gpu_lock_levels(self):
+        # 沒人拿、bot 自己用＝綠；別的行程拿著、產圖佔著＝黃；別的行程佔滿 15 分鐘、bot 改成不等直接打（skip_remaining_s）＝紅
         cases = [
             ({"holder": None, "locked_here": False, "other_process": False, "skip_remaining_s": 0.0}, "ok"),
             ({"holder": "llm", "locked_here": True, "other_process": None, "skip_remaining_s": 0.0}, "ok"),
@@ -753,6 +731,8 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(checks, [1])
 
 class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
+    """「Claude API」與「Claude 預算」兩項：燈號怎麼判、重測打哪幾段。"""
+
     def setUp(self):
         self.state = {"keys": ["sponsor"]}
         self.gaps = admin_status.llm_proxy.ChatToolGaps(clock=lambda: self.wall)
@@ -799,6 +779,7 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
 
     def test_api_levels(self):
         now = time.time()
+        # 沒金鑰＝不用 Claude＝綠；最近一次失敗比成功晚：發了警報紅、沒發黃
         self.state["keys"] = []
         self.assertEqual(admin_status.claude_api_status(None).level, "ok")
         self.state.update(keys=["sponsor"], ok_at=now - 60, error_kind="credit", error_at=now - 10, alert=True)
@@ -862,6 +843,7 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("還沒算過", admin_status.claude_budget_status(None).text)
             ledger.last_used = {"pool": (100.0, 200.0), "user:7": (10.0, 10.0)}
             self.assertEqual(admin_status.claude_budget_status(None).level, "ok", "個人用完不算整體預算")
+            # 用到 85%，過了第一個提醒門檻 0.8
             ledger.last_used["pool"] = (170.0, 200.0)
             self.assertEqual(admin_status.claude_budget_status(None).level, "watch")
             ledger.budget_config = lambda: SimpleNamespace(notice_ratios=(0.9, 1.0))
@@ -911,6 +893,8 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ClaudeRelayKindTests(unittest.IsolatedAsyncioTestCase):
+    """「Claude 轉送與做檔」那一項：狀態只讀開關、兩個功能各自正在做幾張、/askai 高階擋在哪一道；重測重查做檔設定、用量帳與做檔單的表。"""
+
     def setUp(self):
         owner_alerts.reset()
         self.addCleanup(owner_alerts.reset)
@@ -1130,6 +1114,7 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
         now = datetime.now(APP_TZ)
         store = SimpleNamespace(sense_counts=lambda: {"trusted": 4, "pending": 2}, count_runs=lambda *a, **k: 0,
                                 runs_since=lambda *a, **k: [])
+        # 跑中超過 2 小時算可能中途停掉：30 分鐘的照常、3 小時的黃
         cases = [
             (None, "ok", "上一輪 還沒跑過"),
             (dict(kind="evening", status="done", started_at=now - timedelta(hours=1), candidates=12, checked=8,

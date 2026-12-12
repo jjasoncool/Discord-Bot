@@ -1,15 +1,11 @@
-"""錯誤邊界：技術層與服務層（`llm/`、`services/` 裡不是功能的模組）不該接所有例外。
+"""錯誤邊界：技術層與服務層（`llm/`、`services/` 裡不是功能的模組）不准新增「接所有例外」。
 
 守的底線：
-  - 內層模組裡「接所有例外」的地方（`except:`、`except Exception`、`except BaseException`、含它們的 tuple）只准減不准增：
-    每個檔的數量記在 BASELINE，多出來就紅；少了也紅，提醒把基準往下調，基準才不會虛胖
-  - 真的是邊界（排程的一次 tick、每則訊息、每個工具呼叫、對外的一次請求）才接所有例外，而且要在那一行註明
-    `# 邊界：原因`——有註明的不計入
-  - 功能層與介面層（插話、轉發、指令、音樂）是 Discord 應用本身，邊界本來就在那裡，不在此規則內
+  - 每個檔接所有例外（`except Exception` 這類）的數量記在 BASELINE，只准減不准增；少了也紅，要把基準調低
+  - 真的是邊界（排程的一次 tick、每則訊息、每個工具呼叫）才接，那一行註明 `# 邊界：原因` 的不計
+  - 功能層與介面層不在此規則內：它們本身就是邊界
 
-為什麼：接所有例外的地方有六百多處，多數是「不讓一個失敗拖垮全部」的合理用法，但每個呼叫點自己決定吞不吞，
-錯誤就在內層被吃掉、外層看不到原因。先把現況凍住、擋新的，再逐步清。
-
+為什麼：每個呼叫點自己決定吞不吞，錯誤就在內層被吃掉、外層看不到原因；先凍住現況、擋新的，再逐步清。
 重算基準：`cd src && python -m test.test_error_boundaries --baseline`（印出來貼回 BASELINE）。
 """
 import ast
@@ -114,6 +110,7 @@ class ErrorBoundaryTests(unittest.TestCase):
                     f"內層讓例外往外走、交給邊界處理；真的是邊界就在那一行註明 `# {BOUNDARY_MARK}：原因`"
                 )
             elif count < baseline:
+                # 少了也要調低：不然清掉一處後，同一檔再新增一處也不會紅
                 problems.append(f"{rel}：剩 {count} 個（基準 {baseline}），請把 BASELINE 降到 {count}，基準只准往下調")
         for rel in BASELINE:
             if rel not in counts:
@@ -135,6 +132,7 @@ class ErrorBoundaryTests(unittest.TestCase):
             encoding="utf-8",
         )
         try:
+            # 第 4 行標了邊界、第 16 行只接 ValueError，都不算；第 8 行是含 Exception 的 tuple、第 12 行是裸 except
             self.assertEqual([8, 12], broad_except_lines(path))
         finally:
             path.unlink()
