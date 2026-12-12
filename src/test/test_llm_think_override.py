@@ -43,10 +43,10 @@ from sys_settings.llm_settings import (  # noqa: E402
     load_llm_runtime_config,
 )
 
-# 線上 llm_runtime_config.json 搬之前的寫法：思考開關還寫在各家的 extra_body
+# 舊寫法：思考開關寫在各家的 extra_body（這樣寫的設定檔照樣要送出一樣的內容）
 LEMONADE_EXTRA_OLD = {"chat_template_kwargs": {"enable_thinking": True}, "cache_prompt": True}
 OLLAMA_EXTRA_OLD = {"think": True, "keep_alive": "10m", "options": {"num_ctx": 16384, "repeat_penalty": 1.15}}
-# 搬之後：extra_body 只留那家獨有的
+# 現在的寫法：extra_body 只留那家獨有的
 LEMONADE_EXTRA = {"cache_prompt": True}
 OLLAMA_EXTRA = {"keep_alive": "10m"}
 
@@ -86,7 +86,7 @@ class _Base(unittest.TestCase):
 
 
 class LiveConfigTests(_Base):
-    """現在線上是 Lemonade、頂層沒寫 think／reasoning_effort：各功能送出的內容不能變。"""
+    """設定檔的 extra_body 還留著舊寫法時，各功能送出的內容不能變。"""
 
     def test_default_request_is_unchanged(self):
         self.assertEqual(build(service_with("lemonade", LEMONADE_EXTRA_OLD)), LEMONADE_EXTRA_OLD)
@@ -116,7 +116,7 @@ class ThinkTests(_Base):
         self.assertIs(body["chat_template_kwargs"]["enable_thinking"], True)
 
     def test_vllm_uses_the_same_template_switch(self):
-        # 以前 vLLM 收不到思考開關：關掉思考的功能（人格萃取的收集步驟、探測）在 vLLM 上照樣思考
+        # vLLM 也要收到思考開關：不然關掉思考的功能（人格萃取的收集步驟、探測）在 vLLM 上照樣思考
         body = build(service_with("vllm", {}), think=False)
         self.assertEqual(body, {"chat_template_kwargs": {"enable_thinking": False}})
 

@@ -98,8 +98,8 @@ class TargetTests(FilesTestBase):
 
 
     def test_this_servers_own_even_before_the_cache_is_loaded(self):
-        """10-03 實例：重啟後連上 Discord（03:31:49）到貼圖快取載完（03:31:52）之間，有人貼了本伺服器的
-        IDEA，被當成別的伺服器的寫進貼圖字典。今天新增、04:00 還沒登記進字典的本伺服器表情也是同一類。
+        """重啟後連上 Discord 到貼圖快取載完之間的幾秒，本伺服器的貼圖會被當成別的伺服器的、寫進貼圖字典；
+        今天新增、04:00 還沒登記進字典的本伺服器表情也是同一類。
         → 看訊息所屬伺服器自己的清單（連上 Discord 就有），不只靠預載的快取。"""
         guild = SimpleNamespace(stickers=[SimpleNamespace(id=20)], emojis=[SimpleNamespace(id=21, name="brand_new")])
         m = msg("<:brand_new:21> <:other_server:22>", [sticker(20, "IDEA"), sticker(23, "別人的")], guild=guild)

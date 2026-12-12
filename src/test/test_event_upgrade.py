@@ -278,7 +278,7 @@ class CreateTests(SchedulerCaseBase):
         await self.run_post(POST_WITH_BODY)
         self.assertEqual(len(self.guild.created), 1)
         desc = self.guild.created[0]["description"]
-        self.assertIn("這是一場針對能力多樣性的開放式測試", desc)      # 方案3：活動段落片段
+        self.assertIn("這是一場針對能力多樣性的開放式測試", desc)      # 描述帶活動段落的片段
         self.assertIn("公告出處：https://discord.com/x/y/z", desc)
         self.assertIn("官方原文：https://official/detail/1", desc)    # 站內訊息只有前段，全文在官網
 
@@ -317,7 +317,7 @@ class UpgradeTests(SchedulerCaseBase):
         self.assertEqual(row["source"], "fb")
 
     async def test_better_source_upgrades_cover_and_description_together(self):
-        """後到的來源同時有圖又有更完整的片段 → 封面與描述一起補（使用者要的「都更新」）。"""
+        """後到的來源同時有圖又有更完整的片段 → 封面與描述一起補。"""
         await self.run_post(POST_NO_BODY, source="article", source_id="5340")
         event_id = list(self.db.rows.values())[0]["discord_event_id"]
         await self.run_post(POST_LONG_BODY, source="fb", source_id="807", image=b"cover")
@@ -658,7 +658,10 @@ class FingerprintMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已結束", "\n".join(caught.output))
 
     async def test_failed_migration_is_retried_and_blocks_creation(self):
-        """遷移沒跑成功就不可以往下建活動 —— 拿新指紋去比對未遷移的舊列 = 舊活動整批重建。"""
+        """遷移失敗要往外丟、不標成做過，下次才會重試。
+
+        呼叫端接到例外就整輪不建活動（這裡沒驗）：拿新指紋比對沒遷移的舊列＝舊活動整批重建。
+        """
         class Broken(FakeStateDB):
             async def list_created_events(self):
                 raise RuntimeError("db locked")

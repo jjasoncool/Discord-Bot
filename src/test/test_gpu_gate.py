@@ -82,7 +82,7 @@ class CrossProcessQueueTests(_GateTestCase):
             [sys.executable, "-c",
              "import fcntl, sys, time\n"
              f"f = open({gate.CROSS_PROCESS_LOCK_PATH!r}, 'a')\n"
-             # 最多等 5 秒：鎖沒被放掉時讓測試直接失敗，不要卡住啟動檢查
+             # 最多等 5 秒：鎖沒被放掉時讓測試直接失敗，不要卡住整個測試
              "deadline = time.monotonic() + 5\n"
              "while True:\n"
              "    try:\n"
@@ -266,7 +266,7 @@ class SyncGateTests(_GateTestCase):
 
 
 class UnittestLockPathTests(unittest.TestCase):
-    """跑單元測試（啟動 gate）不能用正式鎖檔：容器的環境變數指向和 search-mcp 共用的那一個，
+    """在容器裡跑單元測試不能用正式鎖檔：容器的環境變數指向和 search-mcp 共用的那一個，
     測試去搶它就會跟執行中的 bot、search-mcp 互相等。"""
 
     def test_unittest_replaces_the_lock_path_from_the_container_env(self):
@@ -284,7 +284,7 @@ class UnittestLockPathTests(unittest.TestCase):
 
 
 class StreamExclusiveRegressionTests(_GateTestCase):
-    """短工作路徑（chat / batch embedding）行為不變。"""
+    """短工作（對話、批次 embedding）：一次只進一個、持有者是 llm，不開 watchdog。"""
 
     async def test_is_mutually_exclusive(self):
         order = []
@@ -759,7 +759,7 @@ class ModelSwapTests(_GateTestCase):
         self.assertEqual(backend.of("chat"), [])
 
     async def test_leftover_swap_model_is_cleared_before_main_is_loaded(self):
-        """上一個行程換到一半被重啟、7B 還佔著一格：這個行程第一次送對話請求時（拿著閘門）先卸掉它。"""
+        """上一個行程換到一半被重啟、換入的模型還佔著一格：這個行程第一次送對話請求時（拿著閘門）先卸掉它。"""
         backend = _SwapBackend(loaded=("ocr", "small"))
         self.assertEqual(await _ask(_swap_service(backend), "main"), "answer from main")
         names = [(e[0], e[1]) for e in backend.events]

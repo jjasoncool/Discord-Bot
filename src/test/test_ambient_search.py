@@ -151,7 +151,7 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
         declared = tools.tools[-1]["function"]
         self.assertNotIn("channel", declared["parameters"]["properties"], "插話只查所在的頻道，不讓模型選")
         self.assertIn("插話時的查詢規則", tools.instructions)
-        self.assertIn("查這個頻道的聊天紀錄", tools.instructions)     # 兩份規則檔在正式路徑都讀得到
+        self.assertIn("查這個頻道的聊天紀錄", tools.instructions)     # 同一份規則檔的兩段在正式路徑都讀得到
         self.assertLess(tools.instructions.index("插話時的查詢規則"), tools.instructions.index("查這個頻道的聊天紀錄"))
         self.assertEqual([], built, "宣告時不建工具：建它要掃整個伺服器的成員名單")
 

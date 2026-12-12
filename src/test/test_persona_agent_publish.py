@@ -406,7 +406,7 @@ class AutoPersonalityMetadataTests(unittest.TestCase):
         self.assertNotIn("written_by", captured["metadata"])
 
     def test_agent_write_is_tagged_and_timestamped(self):
-        """萃取時間記當下——啟動補跑看它，發布後沿用舊時間會讓每次重啟都補跑。"""
+        """標上來源與版本，也要帶萃取時間 last_extracted_at（啟動補跑看它）。"""
         _, captured = self._write({"written_by": "persona_agent", "agent_version": "13"})
         md = captured["metadata"]
         self.assertEqual((md["written_by"], md["agent_version"]), ("persona_agent", "13"))
@@ -517,7 +517,7 @@ class MemberNicknamesTests(unittest.TestCase):
 
 class MemberNameClaimTests(unittest.TestCase):
     """真實案例：雞蛋飛被寫成「『糯糯』是他的口頭禪」、Ἡράκλειος「『阿狗』是他的固定口頭禪」——
-    那是在叫群友。④ 只重跑有新發言的人，舊條目要靠發布這關擋。"""
+    那是在叫群友。persona agent 只重跑有新發言的人，舊條目只能靠發布這關擋。"""
 
     PARTS = name_parts(["糯糯 弗糯糯", "一野shout死你", "❤️柔柔喵❤️-時渺", "阿喵", "喵董",
                         "Biboolater-只剩我沒6命愛彌斯/緋雪/心了", "棒槌 or 不是棒槌", "我們之間沒有愛"])
@@ -537,7 +537,7 @@ class MemberNameClaimTests(unittest.TestCase):
         self.assertIsNone(self.withheld("「緋雪」是他的口頭禪"), "名字裡用符號隔開的一段（遊戲角色）不算名字")
 
     def test_partial_words_are_not_names(self):
-        """複查指出：自介別名「棒槌 or 不是棒槌」切出「or」，「sorry」就被當成名字；
+        """沒看邊界時，自介別名「棒槌 or 不是棒槌」切出「or」，「sorry」就被當成名字；
         「我們之間沒有愛」讓「我們」被當成名字。英文要整個字、開頭要到詞的邊界才算。"""
         self.assertIsNone(self.withheld("口頭禪「sorry」，道歉也像在敷衍"))
         self.assertIsNone(self.withheld("「我們」是他的口頭禪"))
@@ -559,7 +559,7 @@ class MemberNameClaimTests(unittest.TestCase):
 
 
 class BuildPlansGroupSlangTests(unittest.TestCase):
-    """⑤ 實際跑的路徑：流行語跨所有人算一次，暱稱從自介與印象排除。"""
+    """build_plans（發布實際跑的路徑）：流行語跨所有人算一次，暱稱從自介與印象排除。"""
 
     def test_slang_and_member_names_are_withheld_for_different_reasons(self):
         versions = {

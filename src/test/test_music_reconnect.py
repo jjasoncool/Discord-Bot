@@ -215,6 +215,7 @@ class EnsureVoiceTests(VoiceReconnectTestCase):
         self.assertEqual([], self.channel.connects)
 
     async def test_play_loop_backs_off_when_voice_is_unavailable(self):
+        """播放迴圈跟 Discord 心跳共用同一個 event loop：連不上語音時不睡一下就空轉，整個 bot 跟著卡住。"""
         calls: list[float] = []
 
         async def no_voice():

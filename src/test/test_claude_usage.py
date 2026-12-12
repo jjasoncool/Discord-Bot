@@ -503,7 +503,7 @@ class LedgerTests(unittest.TestCase):
             self.ledger.reserve(self.a, 0.5)
         with self.assertRaises(cu.QuotaExceeded) as ctx:
             self.ledger.reserve(self.a, 0.5)
-        self.assertEqual("pool", ctx.exception.scope, "上限是 10 − 2 = 8、已用 7：擋人的是這期總額，不是縮掉的上限")
+        self.assertEqual("pool", ctx.exception.scope, "上限約 7.7（10 − 乾爹以外的 2 − 替夜間留的）、已用 7：擋人的是這期總額，不是縮掉的上限")
         self.assertAlmostEqual(10.0, self.ledger.budget_today().spent_usd)
 
     def test_budget_today_accepts_a_naive_time_as_local(self):

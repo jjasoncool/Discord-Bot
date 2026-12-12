@@ -114,7 +114,7 @@ MIN_ROUND_SECONDS = 180
 MAX_TOKENS = 40_000
 #: `--max-tokens` 最多能調到多少：官方對長的工具回合建議從這個數起跳，預設不用是為了預扣不要太大
 MAX_TOKENS_CEILING = 64_000
-#: 這次實測累計最多花幾美元（開工前講好的是一到兩美元）
+#: 這次實測累計最多花幾美元；`--max-usd` 只能往下調
 MAX_USD = 2.0
 #: 伺服器那邊一次請求最多自己跑幾輪（到了就回 pause_turn）；每輪都把整段內容重讀一次
 SERVER_LOOP_ITERATIONS = 10

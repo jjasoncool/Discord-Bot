@@ -240,7 +240,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         for p in (mock.patch.object(oac, "send_dm", fake_send_dm),
                   mock.patch.object(oac, "resolve_user", mock.AsyncMock(return_value=self.owner_user)),
                   mock.patch("llm.storage.ai_interactions_store.backfill_embeddings", self.backfill),
-                  # 其餘八項的狀態函式會去讀設定檔、算權限：這裡只測通知與 Lemonade 那項，不登記它們
+                  # 其餘各項的狀態函式會去讀設定檔、算權限：這裡只測通知與 Lemonade 那項，不登記它們
                   mock.patch.object(oac.admin_status, "register_kinds", mock.Mock()),
                   mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)})):
             p.start()
@@ -1363,7 +1363,7 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("沒測到", result.detail)
 
     async def test_probe_as_is_sends_once_without_loading_or_healing(self):
-        """讀字模型的重測：拿閘門、不先推載入、不自癒、不重試、只寫幾個字；壞了回報、閘門等不到算沒測到。"""
+        """讀字模型的重測：拿閘門、不先推載入、不自癒、不重試、只寫幾個字；壞了回報。"""
         created = []
 
         class FakeClient:

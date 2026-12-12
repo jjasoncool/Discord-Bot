@@ -85,7 +85,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(r.skip_reason, "沒有任何一項通過驗證")
 
     def test_lookup_failure_does_not_condemn_everything(self):
-        """反查掛掉時寧可放行也不要冤枉——但要留 log。"""
+        """反查掛掉時寧可放行也不要冤枉。"""
         def boom(sql, params):
             raise RuntimeError("db down")
         r = validation.validate_diff(
@@ -183,8 +183,8 @@ class QuoteMatchTests(unittest.TestCase):
     def test_split_actually_checks_each_part(self):
         """切分規則要真的比對每一段——用 >2 字的段落才驗得到。
 
-        原本這條寫的是 `「拒絕/不要」` vs `:不要、拒絕:`，看起來像在驗「順序顛倒
-        也能命中」，其實兩段都只有 2 字、被短詞規則整個跳過，刪掉切分規則照樣通過。
+        像 `「拒絕/不要」` 對 `:不要、拒絕:` 這種兩段都只有 2 字的，會被短詞規則整個跳過，
+        刪掉切分規則照樣通過。
         **順序顛倒目前並沒有被處理**，那屬於 quote_unmatched 已知的雜訊。
         """
         # 「知道了」3 字，會實際比對；語料無關 → 要算一次沒命中
@@ -282,7 +282,7 @@ class DropTests(unittest.TestCase):
 class RefAccountingTests(unittest.TestCase):
     """上一版每個編號都要恰好交代一次——**只記錄不擋**。
 
-    實測米拉 v7→v8 從 51 項只帶過來 31 項，20 項無聲消失；09-22 有一版兩個 keep
+    實測米拉 v7→v8 從 51 項只帶過來 31 項，20 項無聲消失；有一版兩個 keep
     指到同一項，那一項被複製了一次。
     """
 
@@ -370,7 +370,7 @@ class DropEvidenceTests(unittest.TestCase):
 class OneChangePerRefTests(unittest.TestCase):
     """上一版的每一項只採用一筆變更——兩筆都寫進去，新版本就有兩條幾乎一樣的描述。
 
-    09-25 真實案例：同一人對第 6 項同時下了 keep 和 revise，兩筆都通過驗證。
+    真實案例：同一人對第 6 項同時下了 keep 和 revise，兩筆都通過驗證。
     """
 
     KEEP6 = {"type": "keep", "ref": 6, "trait": "AI 接梗",
@@ -425,7 +425,7 @@ class OneChangePerRefTests(unittest.TestCase):
         self.assertEqual(r.quote_misses, [], "併進來的證據撐得住引號")
 
     def test_duplicate_keeps_merge_their_evidence(self):
-        """真實案例：第 9 項下了兩次 keep，第二筆附了 09-20 的新發言當補充證據。
+        """真實案例：第 9 項下了兩次 keep，第二筆附了新的發言當補充證據。
         兩筆說的是同一句話——丟掉第二筆的話，那則新證據跟著不見、last_seen 停在舊日期。"""
         first = dict(self.KEEP6, evidence_msg_ids=["m1"])
         second = dict(self.KEEP6, reason="作為補充證據", evidence_msg_ids=["m2", "m1"])
@@ -466,9 +466,9 @@ class OneChangePerRefTests(unittest.TestCase):
 class AnchoredKeepTests(unittest.TestCase):
     """指到上一版真實項目的 keep：文字、trait、證據都由程式沿用，不再逼模型重附證據。
 
-    舊規則逼模型二選一，兩條路都錯：老實留空 → 被退件、項目無聲消失；
+    逼 keep 附證據的話，模型只有兩條路、都錯：老實留空 → 被退件、項目無聲消失；
     從本週訊息湊幾則沾邊的 → 過關，但證據撐不住描述，看起來像幻覺。
-    下面的 reason 是 09-24 真實被退掉的 keep 原文。
+    下面的 reason 是真實被退掉的 keep 原文。
     """
 
     HONEST = {

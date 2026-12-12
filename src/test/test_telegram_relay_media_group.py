@@ -117,7 +117,7 @@ class MediaGroupCollectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn((3, CHANNEL), repo.delivered)
 
     async def test_late_member_after_group_sent_is_followup_not_dropped(self):
-        # 舊版在這裡走「交由首則處理」直接丟棄
+        # 相簿已經送過，晚到的組員不能丟，要以補圖送
         worker, repo, _, publisher = make_worker()
         repo.add_ready(1, 100)
         repo.add_ready(2, 101)

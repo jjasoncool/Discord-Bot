@@ -59,7 +59,7 @@ class AnchorTests(AnchorTestBase):
         self.assertEqual(person_anchor.suffix(A), "110001", "A 與 C 末五碼相同，要加到六碼")
 
     def test_stays_longer_after_the_other_one_leaves(self):
-        """複查指出：B 離開後 A 縮回 4 碼，B 還在聊天歷史裡的舊訊息也是 4 碼——兩人又變成同一個錨點。"""
+        """B 離開後 A 不縮回 4 碼：縮回的話，B 還在聊天歷史裡的舊訊息也是 4 碼——兩人又變成同一個錨點。"""
         person_anchor.refresh([A, B])
         person_anchor.refresh([A])
         self.assertEqual((person_anchor.suffix(A), person_anchor.suffix(B)), ("10001", "20001"))

@@ -557,7 +557,7 @@ class ThreadTests(FilterTestBase):
         saved = json.loads(Path(self.runtime).read_text(encoding="utf-8"))
         self.assertEqual(saved["threads"][str(CHANNEL)], thread.id)
 
-        thread.archived = True          # 一天沒人講話就封存
+        thread.archived = True          # 一週沒人講話就封存
         self.restart()
         await self.worker._process_one(10)
         self.assertEqual(len(self.bot.main.created), 1, "重啟後用同一個，不重開")

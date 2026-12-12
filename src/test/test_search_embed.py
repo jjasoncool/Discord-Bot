@@ -110,7 +110,7 @@ class EmbedTests(SearchIndexTestBase):
         self.assertEqual(list(store.rows), ["ptt:M.1.A.001#0"])
 
     def test_cutting_only_the_ending_still_removes_the_extra_chunk(self):
-        # 三段各約 240 字切成 3 段；刪掉最後一段後切成 2 段，而且這 2 段和原本的前兩段一字不差
+        # 四個段落各 240 字，切成 3 段；拿掉最後一個段落後切成 2 段，而且這 2 段和原本的前兩段一字不差
         paragraphs = ["".join(chr(0x4E00 + i * 300 + j) for j in range(240)) for i in range(4)]
         self.db.ptt("M.1.A.001", "[鳴潮] 長文", "\n".join(paragraphs), published="2026-03-01 10:00:00.000000")
         index = self.build()

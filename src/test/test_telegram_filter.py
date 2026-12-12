@@ -298,7 +298,7 @@ class ModelUnavailableTests(FilterTestBase):
         self.assertEqual(calls_while_busy[:3], [0, 0, 0], "產圖中叫模型會把 LLM 載回去搶 VRAM")
 
     async def test_slow_model_is_waited_for(self):
-        # 原本 90 秒就放行：插話一次佔模型好幾分鐘時，垃圾就漏進主頻道（14106）
+        # 模型慢也要等它判完：插話一次佔模型好幾分鐘，只等一兩分鐘就放行的話垃圾會漏進主頻道
         self.llm.answer = "文字是「今日首水」。\n隔離｜灌水｜每日打卡"
         self.llm.delay = 0.3
         v = await self.judge("今日首水")

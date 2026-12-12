@@ -35,7 +35,7 @@ if _TEST_RUN:
     _lock_dir = tempfile.mkdtemp(prefix="gpu_lock_")
     atexit.register(shutil.rmtree, _lock_dir, True)
     os.environ["LEMONADE_GPU_LOCK_PATH"] = os.path.join(_lock_dir, "gpu.lock")
-    # 狀態檔（*_runtime.json、價格表）改寫前的備份也換到暫存目錄：測試用假路徑寫檔，備份不該進正式的 /logs
+    # 狀態檔（settings/runtime/*.json）改寫前的備份也換到暫存目錄：測試用假路徑寫檔，備份不該進正式的 /logs
     os.environ["RUNTIME_BACKUP_DIR"] = os.path.join(_lock_dir, "runtime_backup")
     # Hermes 的身分檔也換到暫存目錄：容器裡 /hermes 掛的是正式的 Hermes 設定目錄，測試開預設 profile 的工作會寫它
     os.environ["HERMES_SOUL_PATH"] = os.path.join(_lock_dir, "hermes", "SOUL.md")

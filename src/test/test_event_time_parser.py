@@ -177,7 +177,7 @@ class HtmlStripTests(unittest.TestCase):
 class TitleHintTests(unittest.TestCase):
     """活動名擷取：章節標題行優先，別抓到 UP 池列舉句裡的 4 星名。
 
-    真實事故（2026-07-29，article #5221）：抓到「燈燈」「悖論噴流」兩個 4 星名當活動名。
+    卡池公告的列舉句裡有 4 星名（#5221 的燈燈、悖論噴流），容易被誤抓成活動名。
     """
 
     # article #5221 實際內文（節錄；兩個卡池各一段，標題行在列舉句上方）

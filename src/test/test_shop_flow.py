@@ -585,7 +585,7 @@ class ManageTests(ShopTestCase):
         self.assertTrue(self.thread.locked and self.thread.archived)
 
     def test_unchanged_title_is_not_renamed(self):
-        # 改名每 10 分鐘只能 2 次：標題沒改（只是清理後的寫法不同）就不送
+        # 改名每 10 分鐘只能 2 次：只改說明、標題沒變就不送改名
         self.call(self.shop.edit_info(self.thread.id, SELLER, title="月相代儲", description="新說明", unit="NT$"))
         self.assertFalse([kw for kind, kw in self.thread.events if kind == "edit" and "name" in kw])
 
@@ -1950,7 +1950,7 @@ class RecoveryTests(ShopTestCase):
         self.assertNotIn("錢收齊的品項可以先按", reply)
 
     def test_notifying_after_some_items_are_delivered_does_not_point_at_a_missing_button(self):
-        # 玩偶A 已經交付、加購的還沒付：卡片上沒有「已交付」可以按，不能叫他先按它
+        # 60 月相已經交付、加購的寰宇電台還沒付：卡片上沒有「已交付」可以按，不能叫他先按它
         thread = self.digital("60 月相｜30｜｜", "寰宇電台｜20｜｜")
         trade_thread = self.delivered(thread)
         self.order(thread, BUYER, {2: 1})
@@ -3555,7 +3555,7 @@ class LayeringTests(unittest.TestCase):
 
 
 class WordingTests(unittest.TestCase):
-    """給群友看的字：品項、供應方、需求方；不說 thread、上架者、買家（程式欄位名不算，只看字串）。"""
+    """給群友看的字：品項、供應方、需求方；不說 thread、上架者、買家（程式欄位名和 docstring 不算，只看其他字串）。"""
 
     def test_source_strings(self):
         from commands import forum_monitor

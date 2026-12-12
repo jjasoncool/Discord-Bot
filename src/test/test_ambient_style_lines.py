@@ -113,7 +113,7 @@ class PickTests(unittest.TestCase):
         self.assertTrue(ambient_style_lines._reusable("錢包有托夢嗎？"))
 
     def test_unusable_lines_never_reach_the_prompt_or_count_as_learned(self):
-        # 數字、AI 自我話題、性話題的句子再多，也不算學到
+        # 含數字、AI 自我話題的句子再多，也不算學到
         self.fetch.return_value = [f"{i} 抽全沒了" for i in range(200)] + [f"這個 AI 第{chr(0x4e00 + i)}次" for i in range(200)]
         lines = self._pick()
         self.assertEqual([], self._learned(lines))
@@ -159,7 +159,7 @@ class PickTests(unittest.TestCase):
 
 
 class RepoSeedFileTests(unittest.TestCase):
-    """進版控的那份句庫：換人格那天才填 learned_since，填了就開始把新句子算進來。"""
+    """進版控的那份句庫本身：每種語氣夠多、不重複、沒有罐頭骨架；learned_since 的作用在 PickTests 驗。"""
 
     @classmethod
     def setUpClass(cls):

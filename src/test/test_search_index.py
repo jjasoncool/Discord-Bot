@@ -724,7 +724,7 @@ class StubVectorStore:
 
 
 class HybridSearchTests(SearchIndexTestBase):
-    """P3：關鍵字的名次和向量的名次用 RRF 合併。"""
+    """關鍵字的名次和向量的名次用 RRF 合併。"""
 
     def test_document_only_found_by_meaning_is_returned(self):
         # 問「冰棒口味」，文章只寫「阿奇儂合作」：關鍵字找不到，向量找得到

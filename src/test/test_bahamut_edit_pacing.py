@@ -583,7 +583,7 @@ class ContinuationTests(_Base):
 
 
 class ThreadOpenedButNotFinishedTests(_Base):
-    """開串之後補圖、留言格出錯：這串已經記下，不會再開一串。"""
+    """開串之後補圖、留言格、續文送到一半出錯：這串已經記下，不會再開一串，下一輪補上缺的。"""
 
     async def test_failure_after_the_thread_opened_does_not_open_another(self):
         data = _thread_data("1", _post("1", content=_long_content(), comments=[_comment("1")]), [])

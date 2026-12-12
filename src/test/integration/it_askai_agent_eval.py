@@ -60,7 +60,7 @@ async def ask_one(service: LLMService, qid: str, question: str, kind: str, limit
     started = time.monotonic()
     record: dict = {"qid": qid, "kind": kind, "question": question}
     try:
-        # 一題的時間上限：模型偶爾會寫個不停（2026-10-12 有一題的最後一次回答跑了 14 分鐘還沒停），那段時間
+        # 一題的時間上限：模型偶爾會寫個不停（跑過十幾分鐘還沒停的），那段時間
         # 顯示卡被這個行程佔著，bot 自己的工作只能等。超過就中止這一題（連線一斷後端就停），記成逾時
         result, meta, web = await asyncio.wait_for(
             answer(service, question, trace_id=f"agent-eval-{qid}", extra_rules=extra_rules), limit)

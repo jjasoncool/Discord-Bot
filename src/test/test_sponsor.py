@@ -698,7 +698,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["好喔"], channel.sent, "只貼回答，沒有別的提示")
 
     async def test_the_answer_replies_to_the_last_message_it_answers_without_pinging(self):
-        """每段回答都回覆這一輪回的最後一則（他講了兩句就回覆第二句）；被回的人不 @，那則被刪了也照常送。"""
+        """每段回答都回覆這一輪回的最後一則（他講了兩句就回覆第二句），並要求那則還在；被回的人不 @。"""
         self.enterContext(mock.patch.object(tc, "send_model_text", REAL_SEND_MODEL_TEXT))
         self.engine.results = [GenerateReplyResult(reply="長" * 2500, prompt_record_log="", messages_sent=[])]
         channel = self.channel(_msg(OWNER_M, "第一句", 5), _msg(OWNER_M, "第二句", 6))
@@ -1593,7 +1593,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(1, len(self.orders), "本地接手那次不給做檔")
 
     async def test_the_local_answer_after_an_order_still_says_the_file_follows(self):
-        """Claude 叫了做檔之後才沒答（例：時間到），本地接手回答：檔照樣會貼，小字照樣講。"""
+        """Claude 叫了做檔之後才沒答（例：額度用完），本地接手回答：檔照樣會貼，小字照樣講。"""
         self.engine.results = [_failed("claude_quota", "user"),
                                GenerateReplyResult(reply="本地的回答", prompt_record_log="", messages_sent=[])]
         self.model_orders()

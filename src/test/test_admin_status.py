@@ -225,7 +225,7 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("owner:status:collapse", ids_of(kwargs["view"]))
 
     async def test_a_tenth_kind_keeps_the_buttons_that_matter(self):
-        """十項全部展開時每項都帶按鈕放不下：正常的那幾項改成一行字，有事的那項照樣有自己的重測按鈕。"""
+        """登記表再多一項（market），全部展開時每項都帶按鈕放不下：正常的那幾項改成一行字，有事的那項照樣有自己的重測按鈕。"""
         owner_alerts.register("market", title="MARKET", status=lambda: Status("watch", "匯入還沒做完"),
                               retest=mock.AsyncMock())
         view = await admin_status.render_status(expanded=True)
@@ -1082,7 +1082,8 @@ class AmbientStatusTests(unittest.IsolatedAsyncioTestCase):
 
 
 class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
-    """夜間資料庫那一項：狀態只看開關與記憶體裡的發布清單；重測才讀上一輪與各狀態數量。"""
+    """夜間資料庫那一項：狀態不查資料庫，看開關、記憶體裡的發布清單與這個行程裡早晚、本地補寫各自最近一輪；
+    重測才讀資料庫的上一輪與各狀態數量。"""
 
     def setUp(self):
         admin_status._LAST_PROBE.pop("knowledge", None)

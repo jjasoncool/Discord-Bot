@@ -44,7 +44,7 @@ GUILD = SimpleNamespace(id=9, emojis=[])
 
 
 class _Steps:
-    """把五個步驟換成假函式，記下呼叫順序與參數；`fail` 指定哪幾步要炸；`gate` 讓 ③ 卡住等放行。"""
+    """把六個步驟換成假函式，記下呼叫順序與參數；`fail` 指定哪幾步要炸；`gate` 讓 ③ 卡住等放行。"""
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
@@ -127,7 +127,7 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
         self.steps.fail = {"①", "②", "③", "④", "⑤"}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
             await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"], "④ 發布失敗、或發布關掉，候選照樣收")
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"], "④ 發布失敗，候選照樣收")
         self.assertEqual(len([line for line in logs.output if "失敗" in line]), 5, "⑤ 失敗也不影響 ⑥")
 
     async def test_agent_disabled_skips_the_batch_only(self):

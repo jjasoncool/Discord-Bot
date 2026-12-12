@@ -45,7 +45,7 @@ class ArticleEmbedTests(unittest.TestCase):
     # ── 長度 ──
 
     def test_long_article_is_not_cut_to_300(self):
-        """迴歸：舊行為是無條件切 300 字，活動段落（多在第 1300 字之後）整段消失。"""
+        """無條件切 300 字的話，活動段落（多在第 1300 字之後）整段消失。"""
         desc = self._embed(LONG_BODY).description
         self.assertGreater(len(desc), 1000, "長公告不該再被切成 300 字")
 
@@ -69,7 +69,7 @@ class ArticleEmbedTests(unittest.TestCase):
     # ── 連結出口 ──
 
     def test_embed_title_links_to_official_article(self):
-        """對齊 fb_monitor 的 embed url=；原本只有 article 這邊漏掉，訊息變成死路。"""
+        """對齊 fb_monitor 的 embed url=；漏掉的話訊息連不回原文、變成死路。"""
         self.assertEqual(self._embed(SHORT_BODY).url,
                          "https://wutheringwaves.kurogames.com/zh-tw/main/news/detail/5340")
 
@@ -83,10 +83,10 @@ class ArticleEmbedTests(unittest.TestCase):
         for bad in (None, "", "unknown"):
             self.assertIsNone(official_article_url(bad))
 
-    # ── 已移除的反向欄位 ──
+    # ── 不放的反向欄位 ──
 
     def test_no_content_preview_field(self):
-        """舊的「📝 內容預覽」條件是 <=1000 字，等於文章越長看到越少，方向是反的。"""
+        """「📝 內容預覽」只在 <=1000 字時放的話，等於文章越長看到越少，方向是反的。"""
         for body in (SHORT_BODY, LONG_BODY):
             names = [f.name for f in self._embed(body).fields]
             self.assertNotIn("📝 內容預覽", names)

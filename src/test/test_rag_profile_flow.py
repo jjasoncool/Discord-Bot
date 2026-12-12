@@ -200,7 +200,8 @@ class ProfileRetrievalTests(unittest.TestCase):
         _ctx, meta = self._run("米拉最近在幹嘛", participants=[NUO])
         self.assertEqual(["identity", "participant", "alias"], self._routes())
         self.assertEqual((1, 2, 1), (meta["sql_identity_hits"], meta["sql_participant_hits"], meta["sql_alias_hits"]))
-        # 排序只認 identity → alias → vector；在場者那一路沒有名次，排在最後（現況，拆段不改）
+        # 排序只認 identity → alias → vector；在場者那一路沒有名次，排在最後
+        # （目前的行為：卡片產生器自己照來源加分，候選順序不影響卡片順序）
         self.assertEqual(["sql_identity", "sql_alias", "sql_participant", "sql_participant"],
                          [d["source"] for d in self.captured["docs"]])
 

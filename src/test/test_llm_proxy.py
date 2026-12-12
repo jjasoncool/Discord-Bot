@@ -2387,7 +2387,7 @@ WEB_MESSAGE = {
 
 class WebSearchRelayTests(RelayTestBase):
     """search-mcp 打 Claude 網搜的轉送：只認 search-mcp 專用的金鑰、看開關與每天次數、只收網搜的樣子而且照 bot 這份
-    重新組、算誰的照號碼牌或正在跑的那件工作。"""
+    重新組、算誰的照號碼牌、search-mcp 帶的搜尋參數或正在跑的那件工作。"""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()

@@ -933,7 +933,7 @@ class FetchForVisionTests(unittest.TestCase):
     def test_the_limit_is_10mb_for_both(self):
         self.assertEqual(MAX_FETCH_BYTES, 10 * 1024 * 1024)
         got = _fetch(_Session(proxy=_Resp(content_length=6 * 1024 * 1024, body=_png())), _image())
-        self.assertEqual(len(got.frames), 1, "原本 5 MB 的上限會擋掉這張")
+        self.assertEqual(len(got.frames), 1, "6 MB 在上限以內，要抓得到")
 
     def test_nothing_when_both_fail_with_a_log_line_and_whether_it_was_too_big(self):
         session = _Session(proxy=_Resp(404), original=_Resp(content_length=11 * 1024 * 1024))

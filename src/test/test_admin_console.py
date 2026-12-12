@@ -599,7 +599,7 @@ class ScreenTests(ConsoleTestBase):
         self.assertIn("📌 已發面板與置頂的說明。", layout_text(self.view(interaction)))
         self.assertEqual([self.channels[0].id], posted)
 
-        # 連線斷、逾時、Discord 出錯都照實講在畫面上，不變成整個畫面的「操作失敗」；缺權限才講權限
+        # 連線斷、逾時照實講在畫面上，不變成整個畫面的「操作失敗」；403 缺權限才講權限
         for error, expected in ((aiohttp.ClientConnectionError("reset"), "⚠️ 面板發送失敗，晚點再重發一次"),
                                 (asyncio.TimeoutError(), "⚠️ 面板發送失敗，晚點再重發一次"),
                                 (discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no"), "「發送訊息」的權限")):
@@ -730,7 +730,7 @@ class ScreenTests(ConsoleTestBase):
         self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"], "沒有退回鈕")
 
     async def test_switch_on_but_still_guarded_shows_the_dry_run_results(self):
-        """開關是 on、開寫入的守門還在照跑不寫（晚數不夠、備份沒成功）：這週沒有新升的，改列最近照跑不寫記下會升的，
+        """開關是 on、開寫入的守門還在照跑不寫（照跑不寫的晚數還不夠）：這週沒有新升的，改列最近照跑不寫記下會升的，
         畫面說明也是照跑不寫。最近一輪已經寫入了，就照資料庫列（這週沒升就說沒有）。"""
         from datetime import datetime, timedelta
         from commands import personality_commands

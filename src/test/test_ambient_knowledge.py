@@ -1995,7 +1995,8 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3 個詞沒寫", store.finished["note"])
 
     async def test_one_round_a_day_even_when_maintenance_is_run_again(self):
-        """群主按「補跑 04:00 維護」時第 ⑥ 步會再跑：今天已經補寫完一輪就不再寫，一晚最多 local_draft_max 個。"""
+        """群主按「補跑 04:00 維護」時第 ⑥ 步會再跑：今天已經補寫完一輪就不再寫（一晚才不會超過 local_draft_max 個），
+        做壞的那輪不算。"""
         store = self.store()
         self.assertEqual(1, await self.draft(store, self.llm(GOOD_ITEM)))
         again, llm = self.store(), self.llm(GOOD_ITEM)

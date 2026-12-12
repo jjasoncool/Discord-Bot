@@ -654,7 +654,7 @@ class BackoffTests(unittest.TestCase):
 
 
 class WiredInTests(unittest.TestCase):
-    """on_message 丟背景跑新的轉貼流程；插話的被回覆那則、最新那則都有接上預覽；乾爹串讀串前等預覽。"""
+    """on_message 把轉貼（repost_fixed_links）丟背景跑；插話的被回覆那則、最新那則都有接上預覽；乾爹串讀串前等預覽。"""
 
     def test_on_message_and_ambient_use_it(self):
         import inspect

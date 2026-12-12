@@ -187,7 +187,7 @@ class FormatChatLineTests(unittest.TestCase):
         self.assertEqual(line, "[23:30] 老哥#1234: 短")
 
     def test_compact_false_preserves_whitespace(self):
-        # compact=False（ambient/日記既有行為）：保留換行與多空白
+        # compact=False（ambient/日記走這條）：保留換行與多空白
         line = format_chat_line(_msg("第一行\n第二行   有空白"), TZ8, time_only=True, compact=False)
         self.assertEqual(line, "[23:30] 老哥#1234: 第一行\n第二行   有空白")
 
@@ -299,7 +299,7 @@ class FetchRecentLinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lines[0].endswith("一二三…"))
 
     async def test_preserves_whitespace_strict_equivalence(self):
-        # fetch_recent_lines 走 compact=False，保留 ambient/日記原本不壓縮的行為
+        # fetch_recent_lines 走 compact=False，ambient/日記拿到的內容不壓縮空白、換行照留
         ch = _FakeChannel([self._m(10, "a\nb  c", uid=600000000000000001)])
         lines, _ = await fetch_recent_lines(ch, tz=TZ8, limit=10)
         self.assertTrue(lines[0].endswith(": a\nb  c"))

@@ -151,7 +151,7 @@ class MatchMembersTests(unittest.TestCase):
         self.assertEqual(mn.match_members(names, ["柔柔喵"]), [MEOW])
 
     def test_prefix_counts_only_at_a_word_boundary(self):
-        """獨立複查拿 3,408 則真實訊息試，沒看邊界時大多是誤中：「沒有」→「阿夢 - 沒有傘的孩子」、
+        """拿真實訊息試過，沒看邊界時大多是誤中：「沒有」→「阿夢 - 沒有傘的孩子」、
         「丹瑾」（遊戲角色）→「丹瑾偶遇全息…」、「su」「mon」→ super、Just Monika。"""
         names = {"1": ["阿夢 - 沒有傘的孩子"], "2": ["丹瑾偶遇全息辛吉勒姆"], "3": ["super"], "4": ["Just Monika"]}
         self.assertEqual(mn.match_members(names, ["沒有", "丹瑾", "su", "mon", "mo"]), [])
@@ -242,7 +242,8 @@ class NameMapTests(unittest.TestCase):
 
 
 class CardLabelTests(unittest.TestCase):
-    """人物卡標籤跟聊天行用同一個名字：以前標籤是自介別名（「柔喵, 阿喵#4635」），聊天行是顯示名稱。"""
+    """人物卡標籤跟聊天行用同一個名字（Discord 顯示名稱）：標籤是自介別名（「柔喵, 阿喵#4635」）時，模型對不到聊天行裡
+    用顯示名稱的那個人；沒有 Discord 名字時才用自介別名。"""
 
     @staticmethod
     def cards(display_names=None, hints=()):

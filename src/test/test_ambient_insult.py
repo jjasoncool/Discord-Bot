@@ -173,7 +173,7 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(self.pass_mock.await_args.args[3])
 
     def test_talking_to_others_after_insulting_it_is_not_taking_up_its_words(self):
-        # 10-06 09:30 實例：它接了 NNN 的話 → NNN 用回覆罵它 → NNN 接著跟別人聊「416婚紗」
+        # 情境：它接了某人的話 → 那人用回覆罵它 → 接著跟別人聊「416婚紗」
         self._armed_after_interjecting_on(INSULTER)
         self._send(_entry_message("媽的 腦殘AI 閉嘴拉", reply_to_bot=True, mid=1),
                    _entry_message("416婚紗", mid=2))

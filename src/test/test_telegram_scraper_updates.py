@@ -138,7 +138,7 @@ class HistoryScanLockTests(RunnerTestBase):
 
 @unittest.skipUnless(REAL_TELETHON, "要真的 Telethon：在爬蟲容器用 docker exec 跑")
 class RealTelethonDialogPrimingTests(unittest.IsolatedAsyncioTestCase):
-    """S1 成立的前提：讀對話清單時 Telethon 會設好頻道的更新起點，已有的不覆蓋。
+    """「啟動時先讀對話清單」成立的前提：讀對話清單時 Telethon 會設好頻道的更新起點，已有的不覆蓋。
     用不連線的 client（StringSession、只覆寫送請求的那一層），不碰爬蟲的 session、不連 Telegram。"""
 
     async def test_reading_dialogs_sets_channel_pts(self):

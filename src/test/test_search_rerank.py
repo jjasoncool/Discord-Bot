@@ -197,7 +197,7 @@ class RerankRecencyTests(SearchIndexTestBase):
 
 
 class GpuBudgetTests(SearchIndexTestBase):
-    """問句向量與重排共用一次搜尋的等 GPU 額度（10-08 實測：bot 插話時兩步各等 10 秒，白等 20 秒）。"""
+    """問句向量與重排共用一次搜尋的等 GPU 額度（不共用的話，bot 插話時兩步各等 10 秒，白等 20 秒）。"""
 
     def setUp(self):
         super().setUp()

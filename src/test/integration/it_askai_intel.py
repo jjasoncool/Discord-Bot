@@ -30,7 +30,8 @@ DEFAULT_QUESTIONS = [
 
 class _WithExtraRules:
     """原本那組工具照舊，只在使用規則最後再接一段文字：試驗一段新規則（例如某類題目的查法）有沒有用時，
-    不必改正式的規則檔（改了群友的 /askai 也會跟著變）。接在最後，和寫進 askai_intel_rules.txt 尾端的位置相同。"""
+    不必改正式的規則檔（改了群友的 /askai 也會跟著變）。接在整份工具規則最後（情報規則、網路規則之後），
+    等於寫進 askai_web_rules.txt 的尾端。"""
 
     def __init__(self, runner, extra: str):
         self._runner = runner

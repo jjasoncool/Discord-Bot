@@ -78,7 +78,7 @@ class MediaTestBase(unittest.IsolatedAsyncioTestCase):
         )
 
 
-# ── S2：下載出錯、卡住 ──────────────────────────────────────────────────────
+# ── 下載出錯、卡住 ──────────────────────────────────────────────────────
 
 async def boom(*args):
     raise RuntimeError("連線被重設")
@@ -532,7 +532,7 @@ class HistoryScanResilienceTests(MediaTestBase):
         self.assertIn(db.pk_of(11), db.notified)
 
 
-# ── S3：圖後來才到，要再通知轉發端 ──────────────────────────────────────────
+# ── 圖後來才到，要再通知轉發端 ──────────────────────────────────────────
 
 class LateMediaNotifyTests(MediaTestBase):
     async def test_late_media_on_existing_row_notifies_once(self):
@@ -633,7 +633,7 @@ class HoldReleaseTests(MediaTestBase):
         self.assertEqual(self.db.notified, [])
 
 
-# ── S4：怎樣才算「有圖」 ────────────────────────────────────────────────────
+# ── 怎樣才算「有圖」 ────────────────────────────────────────────────────
 
 class DownloadableMediaTests(MediaTestBase):
     async def test_link_preview_without_photo_is_text_only(self):

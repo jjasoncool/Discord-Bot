@@ -129,9 +129,9 @@ class RecordRunContractTests(unittest.TestCase):
         cur = FakeCursor()
         _record(cur, rejected=None, quote_unmatched=None, quote_misses=None)
         self.assertNotIn("null", [p for p in cur.params if isinstance(p, str)])
-        # trace 有給值，所以字串型參數裡應該只剩 trace 那一個 jsonb
+        # 以「[」開頭的 jsonb 只剩 trace（它有給值；ref_accounting 是物件、以「{」開頭，不在這次比對內）
         jsonb_params = [p for p in cur.params if isinstance(p, str) and p.startswith("[")]
-        self.assertEqual(len(jsonb_params), 1, "只有 trace 該被序列化")
+        self.assertEqual(len(jsonb_params), 1, "清單型的 jsonb 只剩 trace")
 
 
 class SkippedChangesTests(unittest.TestCase):
@@ -139,7 +139,7 @@ class SkippedChangesTests(unittest.TestCase):
 
     `confidence=low` 的執行會產出正確的觀察卻不寫版本（模型自認資料不足）。
     只記 `accepted_changes=5` 的話，「那五項寫了什麼」就永遠查不到——而低量使用者
-    到底寫不寫得出東西，正是評比階段要判斷的。實測 09-02 有 6 個人這樣，19 項零幻覺的
+    到底寫不寫得出東西，正是評比階段要判斷的。實測一晚有 6 個人這樣，19 項零幻覺的
     觀察全部消失。
     """
 
@@ -152,7 +152,7 @@ class SkippedChangesTests(unittest.TestCase):
         )
 
     def test_none_when_the_version_was_written(self):
-        """有寫成版本時不必重複存——內容在 persona_agent_versions 裡。"""
+        """有寫成版本時呼叫端傳 None（內容在 persona_agent_versions 裡，不必重複存），這時照樣寫得出去。"""
         cur = FakeCursor()
         _record(cur, skipped_changes=None)
         self.assertIn("skipped_changes", cur.sql)

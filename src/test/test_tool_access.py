@@ -66,7 +66,7 @@ from test.test_ambient_search import NAMES, NOON, FakeIntel, FakeWeb  # noqa: E4
 from test.test_askai_flow import _Harness, _interaction  # noqa: E402
 
 TOOLS = tool_access.TOOLS
-#: 收斂前各功能實際拿到的工具（只列各功能真的會用到的對象）：插話不分人、/askai 誰都一樣、高階與乾爹串只有乾爹（群主也算）
+#: 授權表之前各功能實際拿到的工具（只列各功能真的會用到的對象）：插話不分人、/askai 誰都一樣、高階與乾爹串只有乾爹（群主也算）
 #: 進得去、交辦研究與夜間是 Hermes 預設 profile 上的 search-mcp 四個工具
 _LOCAL_ASKAI = {"search", "fetch", "chat_search", "read_images", "internet_search"}
 _DEFAULT_PROFILE = {"search", "fetch", "internet_search", "read_webpage"}
@@ -77,7 +77,7 @@ BEFORE = {
     **{("research", who): _DEFAULT_PROFILE for who in ("owner", "sponsor")},
     ("nightly", "system"): _DEFAULT_PROFILE,
 }
-#: 收斂前轉送端點放行對話工作的名單（`HermesSettings.chat_tools`）
+#: 授權表之前轉送端點放行對話工作的名單
 BEFORE_CHAT_WIRE = {"mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
                     "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"}
 #: Hermes 對話 profile 的功能（`HermesSettings.chat_profile` 上跑的）
@@ -277,7 +277,7 @@ class TableProblemTests(unittest.TestCase):
 
 
 class CurrentBehaviorTests(unittest.TestCase):
-    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁與做檔。"""
+    """正式的授權表：每個功能 × 對象拿到的跟 `BEFORE` 一樣，只有乾爹串與 /askai 高階多了讀網頁與做檔。"""
 
     def test_each_feature_and_audience_gets_what_it_got_before_plus_read_webpage_for_the_chat_profile(self):
         for (feature, who), before in BEFORE.items():
@@ -508,7 +508,7 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
 
     def test_the_sponsor_thread_gets_the_same_document_rules_as_before_they_were_split(self):
-        """做檔規則拆成共用與乾爹串才有的之後，乾爹串組出來的字一個字都不變（期望值是拆開前那段原樣貼過來）。"""
+        """乾爹串組出來的做檔規則跟期望值那整段一字不差：共用的前兩條與最後一條，中間接乾爹串才有的那條（改上一份）。"""
         before_the_split = (
             "【做檔】\n"
             "1. 乾爹明講要檔（Word、PDF、簡報、文件、檔案）才用 make_document，不要主動做；沒講格式就做 Word。現在能做：Word；"

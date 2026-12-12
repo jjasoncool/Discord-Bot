@@ -50,7 +50,7 @@ class Rule:
     """一條「這件事只能有一個來源」的規則。
 
     偵測方式二選一：
-      - `pattern`：逐行 regex（遮掉註解與字串後比對）。形狀單純的用這個就夠。
+      - `pattern`：逐行 regex（遮掉註解與一般字串後比對；f-string 的固定部分看得到）。形狀單純的用這個就夠。
       - `finder`：吃檔案路徑、回傳行號 list。**會被 import 別名或寫法變形繞過的
         用這個走 AST**——見 `_find_hardcoded_utc_offsets`。
     """
@@ -278,7 +278,7 @@ def _find_hand_rolled_rewrites(path: Path) -> list[int]:
 
 def _find_hand_rolled_rewrites_in_tree(tree: ast.AST) -> list[int]:
     """同一個函式裡讀一個檔（`X.read_text(`、`open(X)`）又對同一個 X 叫 `replace_text(`：自己寫「讀最新、改、寫回」。
-    原本四處各寫一套，有的缺檔照寫、有的 OSError 沒轉、有的沒有鎖；換名前再比一次、照路徑排隊只在 `update_text`。
+    各寫一套就會有的缺檔照寫、有的 OSError 沒轉、有的沒有鎖；換名前再比一次、照路徑排隊只在 `update_text`。
     看的是參數文字一不一樣：先存成別的名字再寫繞得過，審查時要留意。"""
     hits: set[int] = set()
     for fn in ast.walk(tree):
@@ -379,7 +379,7 @@ def _find_model_changes_outside_residency_in_tree(tree: ast.AST) -> list[int]:
 def _find_raw_runtime_json_io(path: Path) -> list[int]:
     """自己 `open()`／`read_text()`／`write_text()` 一個 bot 寫的檔（`settings/runtime/` 底下、舊名 `*_runtime.json`、價格表）的那幾行。
 
-    看的是開檔那一行的參數文字：直接寫檔名、或變數名帶 RUNTIME／runtime／PRICES。這些是程式自己寫的
+    看的是開檔那一行的參數文字：直接寫檔名、或變數名帶 RUNTIME／runtime／PRICES／STATE。這些是程式自己寫的
     狀態檔；各寫一套讀寫，就會有的直接覆寫、有的自己快取、有的相對路徑。機制只有 `utils.runtime_file`
     一份（面板置底的 `load_runtime`／`update_runtime` 轉呼叫它；價格表的 `item_prices` 也建在它上面）。
     人手改的 `settings/article_relay.json` 走熱讀檔（`hot_files`），不在這條規則的對象裡。
@@ -403,13 +403,13 @@ def _find_raw_runtime_json_io(path: Path) -> list[int]:
 def _find_hardcoded_article_urls(path: Path) -> list[int]:
     """找寫死的官方公告網址。
 
-    為什麼這條要走 AST 而不是 regex：`_code_lines` 會把**字串內容整段遮掉**
-    （否則 docstring 裡提到被禁的寫法就會誤判），而網址正好只活在字串裡，
+    為什麼這條要走 AST 而不是 regex：`_code_lines` 會把**一般字串整段遮掉**
+    （否則 docstring 裡提到被禁的寫法就會誤判），而網址多半寫在一般字串裡，
     regex 規則對它是全盲的。f-string 也吃得到——JoinedStr 底下的常數片段
     `"…/news/detail/"` 一樣是 ast.Constant。
 
-    起因：官方原文網址原本 article_monitor（轉發 embed）與 event_scheduler
-    （活動描述）各寫一份，改網址時只會改到其中一邊。
+    article_monitor（轉發 embed）與 event_scheduler（活動描述）都要給官方原文網址，
+    各寫一份的話，改網址時只會改到其中一邊。
     """
     hits = []
     for node in ast.walk(_parse(path)):
@@ -423,8 +423,8 @@ def _find_img_tag_lookups(path: Path) -> list[int]:
     """找自己從 HTML 撈 `<img>` 的地方（`find_all("img")`、`select("img")`、`find("img")`）。走 AST 的理由同
     `_find_hardcoded_article_urls`：標籤名只活在字串裡。
 
-    起因：官網公告取圖片網址原本公告轉發與活動排程各寫一份，相對路徑補官方媒體站的規則只有一邊有；
-    讀圖也要同一份。
+    公告轉發、活動排程、讀圖都要從官網公告取圖片網址：各寫一份就會有一邊漏掉相對路徑補官方媒體站
+    這類規則。
     """
     hits = []
     for node in ast.walk(_parse(path)):
@@ -773,7 +773,7 @@ def _tool_name_constants() -> frozenset[str]:
 
 def _find_tool_name_lists(path: Path) -> list[int]:
     """自己列一份工具名單：tuple、list、set 裡直接寫兩個以上的工具名，或任何一個 Hermes 那邊的工具名。誰能用哪些工具
-    只寫在授權表（`sys_settings.tool_access`），各處各列一份就會跟它對不上（收斂前散在七處）。字串常數在 regex 前會被
+    只寫在授權表（`sys_settings.tool_access`），各處各列一份就會跟它對不上。字串常數在 regex 前會被
     遮掉，所以走 AST；set()、frozenset() 包著的也是裡面那個字面值。"""
     return _find_tool_name_lists_in_tree(_parse(path))
 
@@ -810,7 +810,7 @@ def _find_tool_call_text_checks_in_tree(tree: ast.AST) -> list[int]:
 def _find_hardcoded_bahamut_floor_urls(path: Path) -> list[int]:
     """找寫死的巴哈「單一樓層」網址（`Co.php`）。走 AST 的理由同 `_find_hardcoded_article_urls`。
 
-    起因：社群稽查的兩處各自用 f-string 組，情報搜尋也要給樓層連結（2026-10-08 收成一份）。
+    社群稽查與情報搜尋都要給樓層連結，各自用 f-string 組就會分岔。
     """
     hits = []
     for node in ast.walk(_parse(path)):
@@ -823,7 +823,7 @@ def _find_hardcoded_bahamut_floor_urls(path: Path) -> list[int]:
 def _find_hand_built_discord_urls(path: Path) -> list[int]:
     """找自己拼的 Discord 網址（`discord.com/channels`、舊網域 `discordapp.com`；說明文字不算）。網址只活在字串裡，走 AST。
 
-    起因：巴哈轉發、社群查詢各自用 f-string 拼了八處，市集週報又要一處；收成 `channel_url` 一份，
+    巴哈轉發、社群查詢、市集週報都要給 Discord 連結，各自用 f-string 拼就會分岔；網址只由 `channel_url` 組，
     要給人點的連結時也順便看到旁邊的 `masked_link` 與「私訊裡、封存的 thread 不要用 `<#id>`」的規則。
     """
     return _find_hand_built_discord_urls_in_tree(_parse(path))
@@ -842,8 +842,8 @@ _CONTENT_LIKE = re.compile(r"\b(?:article_content|article_title|content|title|te
 def _find_content_keyword_search(path: Path) -> list[int]:
     """找直接對文章內容或標題下 `LIKE` 的 SQL（自己做一份關鍵字搜尋）。走 AST 的理由同上：SQL 只活在字串裡。
 
-    起因：公告、FB、論壇原本完全沒有搜尋，2026-10-08 做了 `services.search`（全文索引、短詞退路、
-    來源上限、簡轉繁）。再各自 `LIKE '%…%'` 會少掉這些處理，也會在十萬列的表上全表掃描。
+    搜尋一律走 `services.search`：各自 `LIKE '%…%'` 會少掉全文索引、短詞退路、來源上限、簡轉繁，
+    也會在十萬列的表上全表掃描。
     """
     hits = []
     for node in ast.walk(_parse(path)):
@@ -1069,7 +1069,7 @@ def _find_thread_unarchive(path: Path) -> list[int]:
 def _find_config_json_writes(path: Path) -> list[int]:
     """自己寫 config.json：`open(...config.json..., "w")` 或舊的整份覆寫 `save_config`。一律走
     `ChannelConfig.update_config`：寫入前重讀最新內容、只改這次的 key、安全寫入加備份（
-    以前整份寫回快取，手改的內容會被蓋掉，檔案壞掉時會被寫成只剩一個 key）。"""
+    整份寫回快取的話，手改的內容會被蓋掉，檔案壞掉時會被寫成只剩一個 key）。"""
     hits = set()
     for node in ast.walk(_parse(path)):
         if not isinstance(node, ast.Call):
@@ -1087,7 +1087,7 @@ def _find_config_json_writes(path: Path) -> list[int]:
     return sorted(hits)
 
 
-# 2026-10-06 開關集中到 settings/switches.json 時已有的開關欄位：之後改到哪個功能就搬過去、從這裡移除（
+# 開關集中到 settings/switches.json 之前就有的欄位：之後改到哪個功能就搬過去、從這裡移除（
 # 有改到才搬）。改了要重啟或重建容器才生效，是它們該搬的原因。
 _LEGACY_SWITCH_FIELDS = {
     "sys_settings/llm_settings.py:AmbientChatSettings.enabled",
@@ -1134,7 +1134,7 @@ def _find_switch_fields(path: Path) -> list[int]:
 
 def _find_hand_rolled_daily_quotas(path: Path) -> list[int]:
     """`_quota = ["", 0]` 這種自己用（日期, 次數）記每天額度的寫法。每天幾次的計數一律用 `utils.daily_quota.DailyQuota`
-    （看圖補字典原本自己寫一份，插話查詢要第二份時抽出來）。寫法是個 list 字面值，所以走 AST。"""
+    （看圖補字典、插話查詢都用它）。寫法是個 list 字面值，所以走 AST。"""
     hits: list[int] = []
     for node in ast.walk(_parse(path)):
         if isinstance(node, ast.Assign):
@@ -1178,7 +1178,7 @@ def _find_hand_rolled_link_only_checks(path: Path) -> list[int]:
     """`all(t.startswith("http://") or t.startswith("https://") for t in text.split())` 這種自己判斷「整則只有連結」
     的寫法（單一字串或 tuple 都抓）。一律用 `llm.preprocess.emoji_text_utils.is_link_only`（純表情、純貼圖是同模組的
     `is_emoji_or_symbol_only`），插話的內容閘、插話回憶、/askai 的相關名額才會用同一套標準。
-    只抓「每個片段都是網址」這個形狀：單獨的 `url.startswith("https://")` 是在驗網址，不是在判斷整則，不抓。
+    all(...)／any(...) 的生成式裡有 startswith(http) 就抓；單獨的 `url.startswith("https://")` 是在驗網址，不抓。
     網址寫在字串裡，regex 規則看不到（字串會被遮掉），所以走 AST。"""
     return _find_link_only_checks_in_tree(_parse(path))
 
@@ -1220,8 +1220,8 @@ def _find_backend_inventory_endpoints_in_tree(tree: ast.Module) -> list[int]:
 
 def _find_browser_user_agents(path: Path) -> list[int]:
     """自己寫的瀏覽器識別字串（字串裡有 `Mozilla/5.0`）或自己 import fake_useragent。
-    抓圖、抓網頁要像瀏覽器的標頭只有 `utils.safe_fetch.browser_headers` 一份：轉發的圖、活動封面原本各寫一份，
-    識別字串過時被擋時只改到其中一處。"""
+    抓圖、抓網頁要像瀏覽器的標頭只有 `utils.safe_fetch.browser_headers` 一份：轉發的圖、活動封面各寫一份的話，
+    識別字串過時被擋時只會改到其中一處。"""
     return _find_browser_user_agents_in_tree(_parse(path))
 
 
@@ -1325,7 +1325,7 @@ def _find_market_db_opens(path: Path) -> list[int]:
 
 def _find_user_date_parsing(path: Path) -> list[int]:
     """指令層（接使用者輸入的地方）自己用 strptime／fromisoformat 解析日期。使用者在視窗打的日期一律走
-    `utils.user_dates`，全形、各種分隔符號、只寫日期這些寬鬆規則才只有一份（2026-10-04 社群稽查與預購截止合併）。
+    `utils.user_dates`，全形、各種分隔符號、只寫日期這些寬鬆規則才只有一份。
     只看 commands/：別處的 fromisoformat 多半是讀自己存的 ISO 字串，不是人打的字。"""
     if Path(path).relative_to(SRC_DIR).parts[0] != "commands":
         return []
@@ -1336,7 +1336,7 @@ def _find_user_date_parsing(path: Path) -> list[int]:
     })
 
 
-# 每種送出／寫紀錄各自只准哪些函式呼叫（審查 10-07：共用一份白名單時，搬移那段直接送出或寫主頻道紀錄也擋不到）
+# 每種送出／寫紀錄各自只准哪些函式呼叫（共用一份白名單時，搬移那段直接送出或寫主頻道紀錄也擋不到）
 _RELAY_SENDERS = {
     "publish_to_channel": {"_send_unit", "resend_telegram_by_id"},
     "mark_message_published": {"_send_unit"},
@@ -1347,8 +1347,8 @@ _RELAY_SENDERS = {
 
 def _find_relay_sends_outside_helper(path: Path) -> list[int]:
     """Telegram 轉發端在共用的 `_send_unit` 以外送出或寫發送紀錄。送出前要過濾、紀錄要記實際送到的頻道
-    （主頻道或隔離 thread），各寫一份就會有一條路繞過過濾，或把隔離的記成主頻道（2026-10-06 接上 LLM 過濾）。
-    - `resend_telegram_by_id` 是 /resend_article：使用者定案不過濾、也不寫紀錄，所以只准它送、不准寫紀錄。
+    （主頻道或隔離 thread），各寫一份就會有一條路繞過過濾，或把隔離的記成主頻道。
+    - `resend_telegram_by_id` 是 /resend_article：指定要強制再送的那一則，不過濾、也不寫發送紀錄，所以只准它送、不准寫紀錄。
     - 搬移（把已在主頻道的移進隔離區）經 `_send_unit` 送；改紀錄（`moving_deliveries`）只准 `_move_unit` 與
       原貼文全刪後重試的 `_record_after_deleted`。
     - 頻道 0（停止追蹤、不算送出）只准發文太久不送的 `_skip_if_stale` 記。"""
@@ -1376,7 +1376,7 @@ _TRADE_THREAD_READERS = {"read_trade_thread", "transcript"}
 
 def _find_trade_thread_reads(path: Path) -> list[int]:
     """交易與商品模組自己翻交易 thread 的歷史。讀交易 thread 一律走 `TradeService.read`（`TradeThreadLog`）：
-    讀多少則、哪些訊息算通知或按鈕只在一處（2026-10-04 架構檢視 B，以前七處各讀各的、讀太少就漏）。
+    讀多少則、哪些訊息算通知或按鈕只在一處（各處各讀各的時，讀太少就會漏）。
     `transcript` 讀的是自由市場的需求貼文，不是交易 thread。"""
     if Path(path).relative_to(SRC_DIR).as_posix() not in (
             "services/community/trade_service.py", "services/community/shop_service.py"):
@@ -1415,12 +1415,12 @@ def _string_mentions(filename: str):
     return finder
 
 
-#: 字典一律走各自的讀寫模組：以前三個讀取者各自解析、各自快取，使用者手改字典要等 04:00
+#: 字典一律走各自的讀寫模組：讀取者各自解析、各自快取的話，使用者手改字典要等 04:00
 #: 偵測到新表情才會全部生效；AI 補描述也只能經過「不覆寫人寫的描述」那一關。
 _find_emoji_dictionary_paths = _string_mentions("emoji_dictionary.txt")
 _find_sticker_dictionary_paths = _string_mentions("sticker_dictionary.txt")
-#: 人物卡的表頭標記：讀到它的就是在自己拆檢索回來的人物卡。/askai 與乾爹串曾經各拆一份，
-#: 乾爹串那份只認本人，同一題在兩個場合拿到的卡就不一樣。
+#: 人物卡的表頭標記：讀到它的就是在自己拆檢索回來的人物卡。/askai 與乾爹串各拆一份就會分岔
+#: （例如一份只認本人），同一題在兩個場合拿到的卡就不一樣。
 _find_persona_card_header_reads = _string_mentions("persona_card_header")
 #: Anthropic 的 Files API：做檔的成品留在那邊，內容是乾爹串的。下載前要看上傳上限、交完不論成敗都要刪，
 #: 別處自己打就可能下載放不上 Discord 的檔，或漏刪一直留在 Anthropic。
@@ -1460,8 +1460,7 @@ def _find_sleep_until_in_tree(tree: ast.Module) -> list[int]:
 
 def _find_tool_call_messages(path: Path) -> list[int]:
     """自己組工具呼叫訊息（`{"role": "tool", ...}` 或帶 `tool_call_id` 的 dict）的地方。格式一律走
-    `llm.client.tool_calls`：每個 tool_call_id 都要回、id 要對上，少一則後端就拒絕（2026-10-09 /askai 接上
-    情報搜尋，成為第二個工具迴圈時抽出）。"""
+    `llm.client.tool_calls`：每個 tool_call_id 都要回、id 要對上，少一則後端就拒絕。"""
     found = []
     for node in ast.walk(_parse(path)):
         if not isinstance(node, ast.Dict):
@@ -1478,7 +1477,7 @@ _SPLITTER_NAME = re.compile(r"^_?split\w*(text|content|message)", re.IGNORECASE)
 
 def _find_message_splitters(path: Path) -> list[int]:
     """自己寫「把長文切成 Discord 放得下的多段」的函式。一律走 `utils.discord_content.split_message`：不丟內容、
-    優先在換行與空白切、不把暴雷標記 `||` 切壞（2026-10-09 /askai 長回答要切段時，從 Telegram 轉發抽出）。"""
+    優先在換行與空白切、不把暴雷標記 `||` 切壞。"""
     return sorted(
         node.lineno for node in ast.walk(_parse(path))
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _SPLITTER_NAME.match(node.name)
@@ -1487,8 +1486,7 @@ def _find_message_splitters(path: Path) -> list[int]:
 
 def _find_direct_searxng_queries(path: Path) -> list[int]:
     """直接呼叫 `fetch_web_results` 打 SearXNG 的地方。一律走 `llm.retrievers.web.search_web`：哪類題目用哪組引擎、
-    結果太少時換通用引擎補查，都是實測出來的規則，只能有一份（2026-10-09 網路搜尋改成模型用的工具、成為第二個
-    呼叫端時，從 /askai 抽出）。"""
+    結果太少時換通用引擎補查，都是實測出來的規則，只能有一份。"""
     found = []
     for node in ast.walk(_parse(path)):
         if isinstance(node, ast.Call):
@@ -2144,7 +2142,7 @@ RULES = [
         pattern=r"(?<![\w.])print\(",
         canonical="logging.getLogger(__name__)",
         # scraper 是獨立容器；scripts 是手動執行的 CLI 工具。
-        # telegram_scraper 也是獨立容器，但已改用 logger（log_config.py 由入口設定）
+        # telegram_scraper 也是獨立容器，但它用 logger（log_config.py 由入口設定）
         allowed={"scraper/", "scripts/"},
     ),
     Rule(
@@ -2353,7 +2351,7 @@ RULES = [
         name="解除 thread 封存",
         finder=_find_thread_unarchive,
         canonical="utils.discord_threads.reopen_thread（取得 thread 用 fetch_thread）",
-        # 2026-10-06 抽出時已有這五份，之後改到哪個檔就順手換掉、從這裡移除
+        # 收成 reopen_thread 之前就有的寫法：改到哪個檔就換掉、從這裡移除
         allowed={
             "utils/discord_threads.py",
             "commands/community_lookup_commands.py",
@@ -2421,7 +2419,7 @@ RULES = [
         name="頻道沒綁定的判斷（比對 ChannelConfig.DEFAULT_ID）",
         pattern=r"[!=]=\s*ChannelConfig\.DEFAULT_ID",
         canonical="ChannelConfig.get_configured_id()／同步版 configured_id()（沒綁定回 None）",
-        # 2026-10-03 收成 get_configured_id 時已有這六份，之後改到哪個檔就順手換掉、從這裡移除
+        # 收成 get_configured_id 之前就有的寫法：改到哪個檔就換掉、從這裡移除
         allowed={
             "utils/utils.py",
             "services/community/member_welcome.py",
@@ -2446,7 +2444,7 @@ RULES = [
             "utils/discord_content.py",
             # 搜尋索引的切段是給向量用的（有重疊、每段帶標題），不是切訊息
             "services/search/chunking.py",
-            # 巴哈轉發的 embed 切段（第一段放標題、首段與後續段上限不同），2026-10-09 抽出共用版時已存在，改到再搬
+            # 巴哈轉發的 embed 切段（第一段放標題、首段與後續段上限不同）：共用版之前就有的，改到再搬
             "services/relay/bahamut_monitor.py",
         },
     ),
@@ -2656,13 +2654,14 @@ def _source_files():
 
 @functools.cache
 def _code_lines(path: Path) -> list[tuple[int, str]]:
-    """回傳 (行號, 只剩程式碼的該行)——註解與字串內容都遮成空白。
+    """回傳 (行號, 只剩程式碼的該行)——註解與一般字串遮成空白。f-string 的固定部分照樣看得到：
+    Python 3.12 起 f-string 拆成 FSTRING_* token、不算 STRING，「實體表名」那條 pattern 靠這點才比得到。
 
     用 `tokenize` 而不是「開頭是不是 #」：說明文字裡本來就會提到被禁的樣式
-    （例如 docstring 寫「原本六處各自 psycopg2.connect(...)」），用行首判斷會誤判，
+    （例如 docstring 寫「不要自己 psycopg2.connect(...)」），用行首判斷會誤判，
     而**誤判會讓容器啟動 gate 紅掉**，比漏判更難收拾。
 
-    快取理由同 `_parse`：4 條 regex 規則會各掃一遍同一批檔，而 tokenize 是重工。
+    快取理由同 `_parse`：每條 regex 規則都會各掃一遍同一批檔，而 tokenize 是重工。
     **回傳的 list 不可以被 caller 就地修改**（現在都只讀著跑 regex），否則會污染快取。
     """
     src = path.read_text(encoding="utf-8")
@@ -2714,10 +2713,10 @@ class NoReinventedWheelsTests(unittest.TestCase):
 class TimezoneGuardTests(unittest.TestCase):
     """守衛自己的守衛：證明「換個 import 別名」躲不掉。
 
-    2026-09-02 的真實漏網：`discord_bot.py` 的日記排程寫成 `_tz(_td(hours=8))`
+    真實漏網：`discord_bot.py` 的日記排程寫成 `_tz(_td(hours=8))`
     （`timezone as _tz` / `timedelta as _td`），regex 版守衛完全沒反應，違規就這樣
-    綠燈躺著。改用 AST 之後補這一組——**沒有它，哪天有人把 finder「簡化」回 regex，
-    一樣不會有任何測試變紅**，等於白修一次。
+    綠燈躺著。這一組釘住 AST 版——**沒有它，哪天有人把 finder「簡化」回 regex，
+    一樣不會有任何測試變紅**，漏網的寫法又會溜過去。
     """
 
     def test_catches_plain_form(self):
@@ -2747,7 +2746,7 @@ class TimezoneGuardTests(unittest.TestCase):
 
 
 class LinkOnlyFinderTests(unittest.TestCase):
-    """「整則只有連結」規則的偵測器本身：抓 all(...) 裡的 startswith(http)（單一字串與 tuple），不抓單純驗網址的 startswith。"""
+    """「整則只有連結」規則的偵測器本身：抓 all(...)／any(...) 裡的 startswith(http)（單一字串與 tuple），不抓單純驗網址的 startswith。"""
 
     def _scan(self, src):
         return _find_link_only_checks_in_tree(ast.parse(src))
@@ -2793,7 +2792,7 @@ class SharedResourceFinderTests(unittest.TestCase):
 
 
 class MarketDBFinderTests(unittest.TestCase):
-    """「市集資料庫只經一個模組」規則的偵測器：名字、import、檔名字串都抓，說明文字裡提到不算。"""
+    """「市集資料庫只經一個模組」規則的偵測器：名字、import、結尾是 market.db 的字串都抓；句子中間提到檔名的說明文字不抓。"""
 
     def _scan(self, src):
         return _find_market_db_opens_in_tree(ast.parse(src))
@@ -3996,7 +3995,8 @@ class AnnouncementTimezoneTests(unittest.TestCase):
         self.assertEqual(SERVER_TZ.utcoffset(None).total_seconds() / 3600, 8)
 
     def test_fingerprint_is_stable_regardless_of_app_tz(self):
-        """指紋若跟著本機時區跑，去重表會整批失效。"""
+        """同一時刻換個時區寫法，指紋要一樣（指紋先換到公告時區再算）。改成照本機時區換的話，本機時區還是
+        UTC+8 時這裡測不出來。"""
         from datetime import datetime, timedelta, timezone
 
         from services.events.event_time_parser import SERVER_TZ, event_fingerprint
@@ -4086,7 +4086,7 @@ class CanonicalHelperTests(unittest.TestCase):
         self.assertEqual(APP_TZ.utcoffset(None).total_seconds() / 3600, 8)
 
     def test_askai_no_longer_owns_the_timezone(self):
-        """舊的 askai 專屬欄位已移除——留著會變成第二個真相來源。"""
+        """askai 不留自己的時區欄位——留著會變成第二個真相來源。"""
         from sys_settings.llm_settings import AskAICommandSettings
 
         self.assertNotIn("taipei_utc_offset_hours", AskAICommandSettings.model_fields)

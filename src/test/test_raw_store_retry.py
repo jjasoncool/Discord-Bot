@@ -361,7 +361,7 @@ class RowIsolationTests(unittest.TestCase):
         self.assertIn("u1", db.rows["m-react"]["reaction_breakdown"]["reactors"])
 
     def test_a_bad_row_only_skips_itself(self):
-        for with_delete in (True, False):   # 有刪除時以前是整批 ERROR，沒有刪除時是 INFO 寫著有寫入、其實全回滾
+        for with_delete in (True, False):   # 有沒有刪除各跑一次：壞的那筆都不能讓整批回滾或記 ERROR
             with self.subTest(with_delete=with_delete):
                 db = PgDatabase(rows=EXISTING, bad_ids={"n-bad"})
                 with self.assertLogs(raw.logger, "WARNING") as logs:

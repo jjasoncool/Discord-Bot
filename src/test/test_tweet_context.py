@@ -75,7 +75,8 @@ class LinkRecognitionTests(unittest.TestCase):
 
 
 class ClassifyStillWorksTests(unittest.TestCase):
-    """抽出 fetch_tweet 之後，轉 fixupx 的判斷不能變。"""
+    """轉 fixupx 前的影片判斷（_classify_tweet）跟展開給模型看共用 fetch_tweet：
+    判斷要分得對，查貼文要自己帶 User-Agent。"""
 
     def classify(self, status, data):
         return asyncio.run(link_fix._classify_tweet(_Session(status, data), "1"))

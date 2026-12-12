@@ -434,8 +434,9 @@ class SlotAndVramTests(ResidencyTestBase):
                          "剩多少算不出來不算快滿")
 
     def test_only_the_cards_a_model_uses_count(self):
-        """照線上的擺法：第一張卡剩 0.9、第二張剩 0.08。量過只佔第一張的重排放得下；讀字模型不在時第二張剩 2.57，量過要 2.47
-        的讀字模型放得下（剩約 0.1，快滿）；沒量過、只放一張卡的照檔案大小也放得下（不知道是哪一張，有一張放得下就算）。"""
+        """照線上的擺法。重排：第一張卡剩 2.48、第二張剩 0.08，量過只佔第一張的重排放得下；讀字模型不在時第一張剩 0.9、
+        第二張剩 2.57，量過要 2.47 的讀字模型放得下（剩約 0.1，快滿）；沒量過、只放一張卡的照檔案大小也放得下
+        （不知道是哪一張，有一張放得下就算）。"""
         def inventory(free_a, free_b):
             gpus = (GpuMemory("amd:A", "card", 15.87 - free_a, 15.87), GpuMemory("amd:B", "card", 15.87 - free_b, 15.87))
             return BackendInventory(loaded={}, gpus=gpus, version="2026.50.7")
