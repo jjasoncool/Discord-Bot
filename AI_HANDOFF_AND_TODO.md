@@ -9,6 +9,13 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-13 10:2x 群主同意提交：測試註解照目的切兩個 commit（修正寫錯的註解 906c84b、檔頭摘要＋拿掉的重點搬進測試 d8f0b73），`test-comment-summaries` 分支合回 master（2855d55），兩個版本各在容器副本跑完整測試 5134 項過；`scripts/test/test_compose_healthcheck.py` 的 Cline 檔頭核對過一起提交；補打 `test-comments-start`（3d26b18）。另一個 session 的 5 個測試檔等它提交後再做一批。
+- 2026-12-13 03:3x 內文註解：檔頭拿掉、程式裡看不出來的事放回驗它的區塊，沒說明的測試組補一行（11 組各寫稿、複查、修稿，555 項、132 檔，只加不刪）；完整測試過。未 commit。
+- 2026-12-13 群主糾正測試檔頭：要摘要，不要一大陀。108 個長檔頭重寫成一句＋3～5 條（各組寫稿、複查、修稿），完整測試 5148 項過；內文註解等他看過 test_lemonade_heal 範例再動。未 commit。
+- 2026-12-13 01:4x 群主：TC-Q1～Q4 都照建議（甲）。10 組各「改稿、複查、修稿」三棒，再補掃一輪規範問題；352 項、118 檔，照階段套進工作目錄並各存一份樹，完整測試 5148 項過。未 commit；另一個 session 改過的 6 個測試檔等它 commit 後補做。見 Qwen4 那節「測試註解」。
+- 2026-12-12 22:4x src/test 註解全面審查（唯讀）：照 Cline 紀錄裡群主的五項與 jason-playbook 評分表，4 個工作流程、14 位審查＋16 位複查，170 檔評完，報告頁與 TC-Q1～Q4 見 Qwen4 那節「測試註解全面審查」。沒改檔；等群主答四題。
+- 2026-12-10 15:25 依清查修正單測隔離的共用註解、Compose 健康探針與 Scraper／ComfyUI 手動腳本說明；只改註解與 docstring。12-13 照審查定案併進測試註解那批提交（ComfyUI 腳本不進版控）。
+- 2026-12-10 10:35 依測試註解評分重審原候選與共用守衛；只改有具體問題的六檔。12-13 照審查定案併進測試註解那批提交。
 - 2026-12-10 01:3x 群主：OL-Q6 甲、測試開頭說明先不動。主 agent 用腳本做（不開工作流程）：143 個測試檔各補一行 `import test`、守衛、`_is_test_run` 認直接跑的檔、AGENTS.md 一條；錯的跑法實測套上隔離、對照組與三種突變都紅。群主還沒重啟：輸出上限那批與自發只送第一段都還沒上線（這批只動測試）。
 - 2026-12-10 01:1x 群主：OL-Q4 甲、OL-Q5 丙。Q4 工作流程 `wf_8597bbea-b3c` 做完（審查 1 條、已修：紀錄照貼出去的那段）。OL-Q6 群主問測試隔離有沒有意義：主 agent 在副本量了隔離實際接住的（見 Qwen4 那節「輸出上限與長回答」最後一條），OL-Q6 與「測試開頭說明只寫重點」等群主答。前兩批與 Q4 都還沒重啟上線。
 - 2026-12-09 23:3x 群主 21:08 重啟，前兩批已上線（重啟後插話正常送出，3 次自發插話逾時，跟這批無關）。群主：OL-Q2 好、其餘照建議。工作流程 `wf_b9ec96a0-709` 做完三件（插話切段、測試 log 隔離、重播後做重答帶思考），審查 7 條、修 4 條；主 agent 再把「放得進一則就不切」收進 `send_model_text`。見 Qwen4 那節「輸出上限與長回答」。未 commit、待重啟。
@@ -788,7 +795,7 @@ history: dev/architecture/review.md
 id: llm-inference-kv
 type: STATE
 status: draft
-last_confirmed: 2026-12-06
+last_confirmed: 2026-12-13
 affects: Lemonade（Windows 主機）、services/llm_service.py（llm_usage log）、插話與 /askai 的 prompt 順序、sys_settings/llm_runtime_config.json（model_load_options）
 history: dev/ai/llm-backend.md
 -->
@@ -874,7 +881,21 @@ history: dev/ai/llm-backend.md
   - OL-Q4 甲（12-10 群主）：自發插話超過一則只送第一段（照切段前的做法，來源小字留住；截在送出之前，插話紀錄與掛錯人檢查只看貼出去的那段），被點名的才全切。理由：沒人問卻寫到超過一則多半是模型在重複打轉，連發會洗版；被點名的有輸出上限擋著（最多約 5 則）。
   - OL-Q5 丙（12-10 群主）：`[System: …]` 那種字串先觀察，不擋。
   - OL-Q6 甲（12-10 群主）：每個測試檔在專案模組的 import 之前先 `import test`（143 個檔各補一行，腳本加的；本來就這樣的 8 個不動），守衛 `test_data_file_paths.TestPackageFirstTests`（啟動 gate 不跑，測試檔漏了不該擋 bot 起來）；`test._is_test_run` 也認直接跑的 `test_*.py`；AGENTS.md「測試」補一條單跑一個檔的指令。驗證：副本裡用兩種錯的跑法跑原本會碰正式資料的 4 個檔都套上隔離（資料庫指到連不上的位址、金鑰清空才跑），拿掉那一行的對照組會失敗。
-  - 測試檔開頭的長說明（12-10 群主）：先不動，專注一件事。現況：151 個測試檔有 118 個開頭說明超過 10 行、22 個超過 30 行；AGENTS.md「測試」只寫「開頭寫守的底線」沒說要短。
+  - 測試註解的標準（12-13 群主）：註解寫目的、預期、怎麼達成，簡短、第一句就是重點；檔頭是總摘要（一句測什麼、看哪個模組，加 3～5 條重要的，各一行），程式裡的註解逐區塊幫忙、只寫看程式看不出來的；檔頭拿掉的事搬到驗它的區塊，不能直接刪。先只管測試，之後再延伸到一般程式。個人 skill `~/skills/jason-playbook`（不進版控）的評分表還是舊的七項、寫著「沒有硬性行數」，群主同意內容後照這個標準改寫。
+  - 測試註解全面審查（12-12，唯讀）：src/test 170 個檔逐檔七項評分，每條要改的判斷都經複查員核對（推翻 20 條）。報告頁 https://claude.ai/artifact/2Rc513BBrKxpm6igWBdDmV（細節在頁面，這裡只放結論）。檔頭保留 27、只補充 64、局部修正 57、局部重整 22；寫錯 116 處（72 檔，含檔頭有說錯句子的 60 個）、違反註解規範 54 處（30 檔）；沒有忠實 −1。`import test` 那行原句是對的（143 檔都先 import unittest，任何跑法都套得上隔離），Cline 改稿只是拿掉了隔離包含什麼。
+  - 定案（12-13 群主：都照建議，TC-Q1～Q4 全選甲）：
+    - TC-Q1：import 那行與 `__init__` docstring 還原 HEAD；test_person_anchor 那一行採用 Cline 現稿；其他 6 檔（乾爹串、/askai、插話流程、自然插話、共用文字送出、Scraper 連線腳本）合併：留現稿短句，補回原文被刪的情景，原文寫錯的（乾爹串「思考 low」實為 medium、模型名稱）不帶回。
+    - TC-Q2：寫錯與違反規範的全修，只改那幾句，用複查後的改法。
+    - TC-Q3：檔頭「只補充」的只補缺的理由一句，情景不補（各有具名案例）；內文的缺項同一條規則。
+    - TC-Q4：讀不懂的長檔頭這批一起重整成閱讀地圖（一句測哪個函式、照情景分組、一句一件事、有斷言的底線不刪），單獨一個 commit。
+    - 狀態（12-13 01:4x）：已改進工作目錄。352 項、118 個檔；對 HEAD 的語法樹只差 docstring，外加 4 個檔改了寫錯的斷言訊息（test_claude_usage、test_daily_maintenance、test_persona_agent_store、test_vision_image）；完整測試 5148 項過（skipped 3）。本機與容器都沒裝 ruff，沒跑 lint；語法樹與 noqa 標記都沒變，結果不會變。另外補掃了審查漏掉的規範問題：用字詞規則掃 185 行，逐條判斷，真的違規約 50 處，改成現在式的理由。不算違規的有：測資日期、「那次」、原值、程式還在處理的舊資料（「舊版留下的殘檔」「07-25 以前的舊格式」）、不帶日期的「真實案例：」。
+    - 提交（12-13 群主同意）：照目的切兩個 commit，`test-comment-summaries` 分支、`--no-ff` 合回 master（2855d55）：906c84b 修正檔頭以外寫錯、違反規範的句子（53 檔，含 4 個斷言訊息）→ d8f0b73 檔頭改成摘要、拿掉的重點搬到驗它的測試旁（156 檔，加上 scripts/test 的 compose 健康探針測試檔頭）。原本照工作階段排 6 個：後面的階段整段重寫前面改過的檔頭，讀的人會看到改一句又被整段換掉，所以改照目的。兩個版本各在容器副本跑完整測試 5134 項過（skipped 3），主機 scripts 測試 155 項過。主功能標籤 `test-comments-start` 補打在開工前的 3d26b18；剩下的 5 檔做完、群主點頭才打 done。
+    - 還沒做：另一個 session 改過、未 commit 的 5 檔（test_generate_reply_tools、test_ambient_pass_flow、test_askai_flow、test_context_retriever_channel、test_llm_usage_log；test_prompt_builder 它沒改，已經做完）。這幾檔照樣帶著 Cline 改的 import test 那行；/askai、插話流程兩個 Cline 合併檔也還沒合；test_llm_usage_log 有 1 項（拿掉「KV cache 管理，2026-10-08」）先留著。等它 commit 後補做一小批，審查依據的行號已經移位，要重新對。
+    - 12-13 群主糾正（很生氣）：閱讀地圖版還是十幾條、一大陀，只有 AI 讀得下去。原因是我把自己寫進 TC-Q4 的「有斷言撐著的底線一條都不刪」當成第一原則，「局部修正」的長檔頭（例 test_lemonade_heal 37 行 17 條）又只改錯句。標準改成：檔頭是摘要＝一句測什麼、看哪個模組，加 3～5 條重要的（出錯會傷人、資料、錢的，或不看程式猜不到的理由），每條一行、本文 12 行內，細節留給測試名稱與案例 docstring；integration 的 it_ 腳本可以留 1～3 行執行指令。超過的 108 個檔頭照這個標準重寫（10 組各寫稿、複查、修稿，複查判 57 個要修、修稿全收），test_lemonade_heal 是主 agent 寫的範例。套用後完整測試再跑一次。
+    - 內文註解（12-13 群主追問「程式碼內有沒有下註解」「不要為了刪除而刪除」）：檔頭縮成摘要時拿掉的事，原本沒有搬進程式，等於直接丟掉，這是錯的。現在 161 個檔分 11 組，每組「寫稿、複查、修稿」：把檔頭拿掉、但重要又不看程式猜不到的規則或理由，放到驗它的那個區塊（類別或案例的 docstring、一行註解）；沒有說明、看名稱也看不出在測什麼的測試組，補一行；新手看得懂的不寫；這輪只加不刪。範例是 test_hermes_tools、test_lemonade_heal（主 agent 補的）。套用前先在主機核對：語法樹與 noqa 標記不變。各檔頭原文可以拿 HEAD 對照，上一版閱讀地圖在 restructure 樹 `2231fdc`。12-13 02:40 機器每週自動重開，scratchpad 清空；各階段的樹都還在 .git，檢查腳本已經重建。
+  - [ ] 審查順帶查到測試本身的缺口（不在註解範圍，等排）：`test_shared_conventions` 的 `deleted_by` 守衛與「救援畫面」規則走 `_code_lines`，一般字串被遮掉，寫在 SQL 或 `row["deleted_by"]` 的抓不到，AGENTS.md 說的守備範圍比實際大；`test_switches` 沒有「一項值寫錯、另一項合法」的案例；`test_split_message` 只有程式碼區塊的那段斷言比檔頭說的鬆；幾個測試名稱說的比驗到的多（例：`test_fingerprint_is_stable_regardless_of_app_tz` 沒改本機時區、`test_preserves_whitespace_strict_equivalence`）。12-13 改註解時又查到：`it_ai_insults_sql.py:59` 要求正式庫沒有 `public.ai_insults`，可是 bot 啟動會照不帶分區的名字建這張表，所以這項在正式庫上一定印失敗；gpu_gate 的 `held_backend.reply` 換強度沒測（`_probe_chat` 是替身）；image_reader 的重測不解除常駐停用、`probe_as_is` 不重試不自癒沒測；event_upgrade 遷移失敗時整輪不建活動沒測（event_scheduler.py:517-522）；claude_documents 的 `min_start_usd` 那一邊沒測。
+  - [ ] 內文註解那輪順帶查到的測試程式問題（只改註解，沒動）：`test_persona_agent_tools.py` 的 `MaskOtherAuthorsTests` 寫在 `if __name__ == "__main__"` 後面、`test_llm_think_override.py` 的 `unittest.main()` 寫在 `GateModelTests` 前面，直接執行這兩個檔時那幾組不會跑（discover 不受影響）；`it_ai_insults_sql.py` 的「被罵的插話不當範例」什麼都驗不到（插入的兩列 embedding 是 NULL，`fetch_similar_positive` 只撈有向量的，出錯也回空清單）；`test_telegram_filter.py` 的常數 `FOUR_COLOURS` 其實是 6 色。
+  - [ ] 正式程式的註解也有同類問題（這批只改測試，沒動）：歷史口吻在 `llm/preprocess/chat_line.py:390-392、626`、`llm/ambient/ambient_hooks.py:149-150、201`、`llm/persona/agent/tools.py:532-535`、`validation.py:177-182`；`docker-compose.yaml:22-23` 還寫「一千五百多項、約兩分鐘」。待群主確認：`llm/retrievers/web/intent.py:176-178` 的 ⚠ 註解與 test_web_intent 148-154、224 都說新聞引擎帶 day 會「全滅、0 筆」，但現在 `search.py:131-132` 對新聞引擎一律不帶時間範圍、預設只剩 duckduckgo news，這個理由可能已經過時。另外：test_member_names、persona agent 幾個測試檔的 docstring 與測資有群友暱稱，`test_persona_agent_loop.py:753` 有一個群友的 Discord user id，repo 有公開鏡像，要不要換成化名由群主決定。
   - 另外查到（還沒處理）：12-09 17:48 一次自發插話，思考結論是 [PASS]，回答本文卻是 `[System: Empty message content sanitised to satisfy protocol]`，照樣貼進群裡；專案、Hermes、search-mcp 都找不到這串字。正式紀錄裡被點名、思考決定要回，重答卻寫 [PASS] 的有 2 筆。151 個測試模組有 118 個不 import test 套件：不經過 test 套件跑時，log 現在照樣進測試 log，但 GPU 鎖、資料庫擋板、刪金鑰都不會生效。12-10 在副本量（全套照正常跑法、記下隔離接住的）：4 個測試去連 Postgres（`test_claude_usage`、`test_knowledge_store`、`test_sponsor`、`test_shared_conventions`）、1 個走到改寫正式 `llm_runtime_config.json`（`test_llm_runtime_config_loader`），換字統計檔、10 份狀態檔與 1 份 LLM 設定檔的備份、GPU 鎖都被用到；這 5 個檔都在那 118 個裡。
 - 這一輪合併成 QP-Q1～Q5（12-07 14:2x 問，取代 SP-Q1、SP-Q2；SP-Q3 MTP 深度照舊待答）：
   - QP-Q1 定稿 qwen4.txt 放上線（取代現在的舊規則複本，熱讀、一存就生效）：甲 放；乙 再改。建議甲。
