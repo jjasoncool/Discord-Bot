@@ -1,17 +1,13 @@
-"""Persona agent 四支唯讀工具的單元測試（hermetic，不碰 DB）。
+"""persona agent 給模型的四支唯讀工具（`llm.persona.agent.tools`）。
 
-工具的 `fetch` 是可注入的 callable，這裡塞假的執行器，驗證三件在 handoff 被列為
-硬性要求、且錯了很難察覺的事：
+守的底線：
+  - 樣本清單外的 user_id 一律擋下，而且一句查詢都不送
+  - 人格查詢一定帶 guild_id：漏了會撈到舊格式殘留當 diff 基準
+  - 讀自己的版本出錯就回錯誤、不改讀正式版：正式版只剩精簡版挑過的幾條，當基準會弄丟其他條目
+  - 旁人的訊息不帶 id：被擋下的證據 id 近四成是別人的真訊息，警告過也照犯，沒有 id 才抄不到
+  - 天數、筆數、對話視窗超過上限就夾住、不報錯；查詢出錯回 `{"error": ...}` 給模型，不中斷 agent
 
-  ① 上限夾取     —— days ≤ 90 / limit ≤ 200 / 搜尋 ≤ 50 / 視窗 ≤ 30，夾住而非報錯
-  ② 白名單拒絕   —— 樣本清單外的 user_id 一律擋下，且**不得**發出任何查詢
-  ③ guild_id 必帶 —— 人格查詢漏帶 guild_id 會撈到舊格式殘留當 diff 基準（2026-08-18
-                     清掉的 12 筆殭屍列就是實例），正確性不能靠資料剛好乾淨
-
-外加：例外要變成 `{"error": ...}` 回給模型，不能拋出去中斷 agent loop。
-
-執行：
-    cd src && python -m unittest test.test_persona_agent_tools -v
+同檔另有排序、LIKE 跳脫、清理文字、diff schema 幾組。查詢換成假的執行器，不碰資料庫。
 """
 
 import json
@@ -67,7 +63,7 @@ def iso_param(params):
 
 
 class ClampTests(unittest.TestCase):
-    """① 上限夾取：超過就夾住並在回傳註明，不報錯。"""
+    """上限夾取：超過就夾住並在回傳註明，不報錯。"""
 
     def test_get_messages_clamps_days_and_limit(self):
         fetch = FakeFetch()
@@ -123,7 +119,7 @@ class ClampTests(unittest.TestCase):
         self.assertTrue(payload["clamped"]["limit"])
 
     def test_get_conversation_clamps_window(self):
-        fetch = FakeFetch(results=[
+        fetch = FakeFetch(results=[   # 依查詢順序：錨點那則、前面幾則、後面幾則
             [row("m5", "c1", "2026-08-01T10:00:00+08:00", ALICE, "你開他")],
             [],
             [],
@@ -137,7 +133,7 @@ class ClampTests(unittest.TestCase):
 
 
 class WhitelistTests(unittest.TestCase):
-    """② 白名單：清單外一律拒絕，而且不能送出任何查詢。"""
+    """白名單：清單外一律拒絕，而且不能送出任何查詢。"""
 
     def test_get_messages_rejects_outsider_without_querying(self):
         fetch = FakeFetch()
@@ -172,7 +168,7 @@ class WhitelistTests(unittest.TestCase):
 
 
 class GuildScopeTests(unittest.TestCase):
-    """③ guild_id 必帶：漏掉會撈到殭屍列當 diff 基準。"""
+    """guild_id 必帶：漏掉會撈到殭屍列當 diff 基準。"""
 
     def test_get_current_persona_filters_guild(self):
         """沒有自己的版本時退回 production，且兩段查詢都要帶 guild_id。"""
@@ -229,7 +225,7 @@ class GuildScopeTests(unittest.TestCase):
         self.assertEqual([i["n"] for i in items], [1, 3], "編號沿用原始位置，不重新編")
 
     def test_items_carry_last_seen_from_their_evidence(self):
-        """keep 不再被逼著每晚重附證據——模型要改看「最後一次有佐證」判斷是否過時。
+        """keep 不必每晚重附證據，模型看「最後一次有佐證」判斷是否過時。
 
         日期直接從訊息 id（Discord snowflake）解出，不多查 DB：有自己的版本時
         仍然只有一次查詢。兩個 id 是「糯糯」那項的真實證據（09-01、09-09）。
@@ -253,7 +249,7 @@ class GuildScopeTests(unittest.TestCase):
             self.assertIsNone(tools._snowflake_time(bad), repr(bad))
 
     def test_out_of_range_ids_do_not_crash(self):
-        """審查重現：`1` 接 22 個 0 會讓 fromtimestamp 丟 ValueError，整個人那晚失敗。"""
+        """`1` 接 22 個 0 會讓 fromtimestamp 丟 ValueError，整個人那晚失敗。"""
         from datetime import datetime, timezone
         now = datetime(2026, 9, 24, tzinfo=timezone.utc)
         for bad in ("1" + "0" * 22, str(2**63), str(2**64), "9" * 26):
@@ -311,10 +307,9 @@ class BehaviourTests(unittest.TestCase):
     def test_conversation_distinguishes_speakers_without_citable_ids(self):
         """現場要分得出誰是誰，但旁人不可以帶 `id`。
 
-        原本這條驗的是「保留 author_id」，理由是作者會變、是判讀互動的關鍵。
-        那個意圖仍然成立，只是換了載體：本人留 `id`（可引用）、旁人留 `by` 代號
-        （可辨識但引用不到）。改結構的原因見 `tools._mask_other_authors`——
-        51 個假 id 裡 19 個是「真訊息但作者是別人」，prompt 警告過仍然會犯。
+        本人留 `id`（可引用）、旁人只留 `by` 代號（可辨識但引用不到），同一人同一個代號。
+        旁人帶 id 的話，模型會抄別人那句的 id 當本人的證據，prompt 警告過仍然會犯
+        （見 `tools._mask_other_authors`）。
         """
         fetch = FakeFetch(results=[
             [row("m2", "c1", "2026-08-01T22:10:00+08:00", ALICE, "你也太廢")],
@@ -337,6 +332,7 @@ class BehaviourTests(unittest.TestCase):
         prompt 整段在教「`:xxx:` 是自訂表情、不可逐字引用」；若這裡回傳原始文字，
         模型看到的是 `<:name:123>`，那段規則就成了對模型說謊。URL 同理——萃取刻意
         整段移除，一條網址還要吃掉五十幾個字元的 context。
+        這裡只用網址與 mention 驗是同一份前處理，自訂表情的轉換沒有測資。
         """
         fetch = FakeFetch(results=[[
             row("m1", "c1", "2026-08-01T14:00:00+00:00", ALICE,
@@ -461,7 +457,7 @@ class MaskOtherAuthorsTests(unittest.TestCase):
 
     `final_prompt` 當時就警告過「引用不屬於這位使用者的 id，整筆結果都會被丟棄」，
     但實測 51 個被擋下的假 id 裡有 **19 個（37%）是真訊息、只是作者是別人**。
-    指令下過還是會犯 → 改結構：沒有 id 欄位就抄不到。
+    指令下過還是會犯，所以從結構上擋：沒有 id 欄位就抄不到。
     """
 
     def _ctx(self):

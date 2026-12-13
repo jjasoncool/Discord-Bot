@@ -37,6 +37,7 @@ class MusicStateTests(unittest.TestCase):
     def _write_playlists(self, extra=None):
         music = {"playlist_url": [PLAYLIST_A, PLAYLIST_B], "audio_mode": "opus", **(extra or {})}
         self.playlists.write_text(json.dumps({"music": music}, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 歌單檔是熱讀的（照 mtime 認有沒有換）：寫完把 mtime 往後推，免得讀到快取的舊內容
         os.utime(self.playlists, ns=(os.stat(self.playlists).st_mtime_ns + 1_000_000,) * 2)
 
     def test_state_fields_left_in_the_playlist_file_are_ignored(self):

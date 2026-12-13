@@ -1,32 +1,13 @@
-"""聊天檢索的重複折疊、品質閘與 /askai 相關訊息的重排。
+"""聊天檢索（`llm.retrievers.context_retriever`）的重複折疊、品質閘與 /askai 相關訊息的重排。
 
 守的底線：
-  - `search_chat`：同一人同一句（空白、標點不計）只回一則（名次與距離取最近那筆、代表取最新那則）並記 repeat_count；
-    不同人的同一句各自保留；純標點不折；`min_chars` 擋在 SQL；折疊前多撈、折疊後才裁到 limit
-  - /askai 視窗：同一人同一句只留最新的一則，關鍵字與向量兩路都吃折好的清單（兩路投同一則）
-  - /askai 相關名額：純貼圖／純表情描述／純連結不佔名額、不同人說的同一句只留一則；保底的最近幾則不受影響
-  - /askai 最近幾則：只貼圖、只貼貼圖的也算一則；只有別種附件、空的不算；bot 的自動轉貼留在聊天紀錄（標「(你自己)」與
-    轉的是誰的連結）、不進它自己那一段
-  - 有 reranker 時在 bot 的 GPU 閘門裡重排、照它的分數挑相關訊息、低於門檻的不進；閘門等不到、reranker 壞掉或回錯筆數
-    就照融合名次
-  - /askai 的 bot 自己那一段（最多 3 句，多的照關鍵字挑）舊的在前；前文每則帶著那則訊息（呼叫端收圖用），保底最近那段
-    標 latest_window、從較早挑進來的相關訊息不標（/askai 照它認發問者剛貼的）
-  - 品質閘認得寫進向量庫的格式（`:描述:`、`[貼圖：…]`）
-  - 查詢前設 HNSW 的 ef_search 與 iterative_scan（索引建好才有作用，沒索引時無害）；全庫搜尋把 ef_search 開到上限 1000，窗內重排不用
-  - 專用的聊天表不帶 doc_type 篩選（沒統計的 JSON 欄位會讓規劃器放著 HNSW 走全表掃描）；只有和別的來源共用一張表時才篩
-  - 距離表達式與查詢向量照開關 `chat_vector_index` 的索引形狀（full＝整欄；halfvec512＝前 512 維正規化、16 位元），和建索引的表達式同一份
-  - 插話回憶把 min_chars 交給 search_chat，注入行尾標「同一人說過 N 次」
-  - 問句向量可以由呼叫端先算好交進來（評估程式一次算完再逐題查，不再找 embedding 模型）；回傳的列帶 channel_id
-  - text_contains 把語意搜尋鎖在內文含某段字的列（ILIKE、% 與 _ 跳脫）
-  - since_timestamp 只取不早於那個時刻的列（`>=`，和 before_timestamp 同一種字串比較）；沒給不加條件
-  - 給了 timeout_seconds 就在同一個交易裡設查詢的時間上限（在查詢之前）；沒給不設
-  - raise_errors：查詢失敗、問句向量算不出來時往外丟；預設照舊回空 list
-  - 插話回憶的查詢帶時間上限（設定 `callback_search_timeout_seconds`）
+  - 同一人同一句只回一則（記 repeat_count），不同人的同一句各自保留；折疊前多撈、折疊後才裁到 limit
+  - 專用的聊天表不帶 doc_type 篩選、距離表達式照 `chat_vector_index` 跟建索引同一份：不然規劃器不走索引
+  - 查詢可限時（資料不在快取時一次讀上萬頁，會卡住呼叫端）；失敗可往外丟，模型才不會把沒查成當成沒有
+  - /askai 相關名額：純貼圖、純表情、純連結不佔名額，不同人說的同一句只留一則
+  - 重排在 bot 的 GPU 閘門裡；閘門等不到、租約到期、reranker 壞掉或回錯筆數就照融合名次
 
-hermetic：假的連線、假的 embedding、假的 reranker，不碰模型與資料庫。
-
-執行：
-    cd src && python -m unittest test.test_rag_collapse -v
+同檔另有最近幾則、bot 自己那一段、插話回憶、指令層幾組。連線、embedding、reranker、GPU 閘門都是假的。
 """
 
 import asyncio
@@ -62,6 +43,8 @@ class DedupKeyTests(unittest.TestCase):
 
 
 class QualityGateTests(unittest.TestCase):
+    """品質閘：哪些訊息算沒內容（純表情、純貼圖、純連結），不佔 /askai 的相關名額。"""
+
     def test_stored_emoji_and_sticker_formats_count_as_symbol_only(self):
         self.assertTrue(etu.is_emoji_or_symbol_only(":安可瘋狂:"))
         self.assertTrue(etu.is_emoji_or_symbol_only("????????"))
@@ -125,6 +108,9 @@ class _Conn:
 
 
 class SearchChatCollapseTests(unittest.TestCase):
+    """`search_chat` 送出的 SQL（索引表達式、篩選、ef_search、時限）與撈回來之後的折疊。"""
+
+    # （訊息 id、內文、作者、距離、時間、頻道）：A 講三次「吃瓜看戲」（兩次表情、一次打字，算同一句）、B 一次、A 另一句
     ROWS = [
         ("1", ":吃瓜看戲:", "A", 0.01, "t1", "c1"),
         ("2", ":吃瓜看戲:", "A", 0.02, "t2", "c1"),
@@ -318,6 +304,8 @@ def _msg(mid, content, author_id=1, bot=False):
 
 
 class WindowCollapseTests(unittest.TestCase):
+    """/askai 前文的視窗折疊（`_collapse_window`），以及向量那路怎麼把名次換到代表那則。"""
+
     def test_same_author_same_line_keeps_only_the_latest_in_order(self):
         messages = [_msg(1, "維護到幾點", 7), _msg(2, "維護到幾點！", 7), _msg(3, "維護到幾點", 8),
                     _msg(4, "晚餐吃什麼", 7), _msg(5, "????", 7), _msg(6, "......", 7), _msg(7, "  ", 7)]
@@ -389,6 +377,8 @@ class _Gate:
 
 
 class RelevantSelectionTests(unittest.TestCase):
+    """/askai 前文（`retrieve_discord_context`）：挑相關訊息、reranker 與它壞掉時的退路、最近幾則、bot 自己那一段。"""
+
     MESSAGES = [
         _msg(1, "維護到晚上十一點", 1),
         _msg(2, "[貼圖：卜靈比讚]", 2),
@@ -399,6 +389,7 @@ class RelevantSelectionTests(unittest.TestCase):
         _msg(7, "笑死", 3),
         _msg(8, "好喔", 1),
     ]
+    # 向量那路的名次：故意讓貼圖（2）、別人的同一句（1）、連結（4）排在前面，看它們會不會佔掉名額
     VECTOR_RANK = {"2": 1, "3": 2, "1": 3, "4": 4, "5": 5, "6": 6}
 
     def _run(self, *, max_relevant=3, messages=None, bm25=None, gate=None, recent=2, **kwargs):
@@ -563,6 +554,8 @@ class RelevantSelectionTests(unittest.TestCase):
 
 
 class CallbackLinesTests(unittest.TestCase):
+    """插話回憶（`ambient_reply._build_chat_callback_context`）交給 search_chat 的條件與注入那幾行。"""
+
     def test_min_chars_goes_to_sql_and_repeats_are_marked(self):
         from llm.ambient import ambient_reply as ar
 
@@ -598,6 +591,8 @@ class CallbackLinesTests(unittest.TestCase):
 
 
 class CommandWiringTests(unittest.TestCase):
+    """/askai 指令層怎麼把 reranker 交給檢索（`llm_commands._askai_reranker`）。"""
+
     def test_reranker_is_handed_in_only_when_the_switch_is_on(self):
         from commands import llm_commands as lc
 

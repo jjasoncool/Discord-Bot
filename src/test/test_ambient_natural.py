@@ -1,22 +1,14 @@
-"""「自然插話」重構的單元測試（2026-08-09）。
+"""自然插話怎麼讀聊天、判斷開口時機、選要接的那一則（`ambient_reply`、`ambient_hooks`、`chat_line`）。
 
-覆蓋的新行為：
-  1. chat_line 每行編號 + thread_map（模型要靠編號表態「我在接哪一條線」）；純圖訊息沒人回覆也成行 `(圖)`、
-     其他沒有文字的訊息照舊跳過
-  2. `_parse_line_choice`：從模型輸出剝出 `#N` 錨點（多一對方括號的 `[#N]` 也認）；編號前面夾了旁白時旁白丟掉、不貼出去
-  3. `_passes_content_gate`：內容閘改看整段 burst 的單則判定
-  4. ambient_hooks 結構鉤子：懸空問句／獨白／冷場／對話正熱／聊完停頓
-     （**人數不當判準**——那是語意問題，留給模型的第一關）
-  5. 靜默期依對話節奏切換：慢節奏等人講完、熱聊只等一下就開講
-  6. L4-b 接續（armed 用完即熄、window、chain 上限）
-  7. 最新這則給模型看的文字：只回貼圖不會被當成「被 @ 卻沒說話」、自訂表情換成意思（2026-10-02）
-  8. 鉤子 k-NN 相對整體接話率：一般情境 0 分、比一般好才加分；整體接話率會重查、查不到用預設值、不拋例外
-  9. 預設門檻：多數單一鉤子能開口，只有「聊完停頓」要再疊一個
+守的底線：
+  - 控制符不漏進頻道：沉默哨符 [PASS] 大小寫、全形括號都認；模型寫在編號前的旁白丟掉、不貼出去
+  - 每行都有編號，不只被回覆過的：多數人不按回覆，模型要靠編號才指得出接哪一則
+  - 回覆後的接續只認它剛回的那個人、只接一次、連續有上限：不然群裡每句都會被當成在接它的話
+  - 只回貼圖不算「被點名卻沒說話」（不然她會回「點我卻不說話」），自訂表情換成意思
+  - 鉤子不拿人數當判準（那是語意，留給模型）；鉤子壞了照樣放行，k-NN 查壞了當沒訊號，都不拋例外
 
-全部 hermetic：不碰 DB、不碰模型、不連網（k-NN 特徵在測試中被替換掉）。
-
-執行：
-    cd src && python -m unittest test.test_ambient_natural -v
+同檔另有內容閘、靜默期、名字#尾碼與撞號警告、計分門檻、persona 卡截斷幾組。
+不碰資料庫、模型、網路，k-NN 特徵換成假的。
 """
 
 import asyncio
@@ -94,7 +86,7 @@ def _fetch(msgs_oldest_first, thread_map=None, **kwargs):
 
 
 class LineNumberingTests(unittest.TestCase):
-    """每一行都要有編號——舊版只編「被回覆過」的，多數人不按 reply → 大半行無錨可指。"""
+    """每一行都要有編號——只編「被回覆過」的話，多數人不按 reply → 大半行無錨可指。"""
 
     def test_every_line_gets_sequential_number(self):
         msgs = [_msg("第一句", mid=1), _msg("第二句", mid=2), _msg("第三句", mid=3)]
@@ -273,7 +265,7 @@ class MentionResolutionTests(unittest.TestCase):
 
 class MessageTextTests(unittest.TestCase):
     """最新這則給模型看的文字。真實案例：只回貼圖時 content 是空的，被 @／reply 的模型以為
-    「被點名卻沒說話」，回「怎麼突然點我名」「點我卻不說話」（6/22 起 16 次，全是伺服器貼圖）。"""
+    「被點名卻沒說話」，回「怎麼突然點我名」「點我卻不說話」（16 次，全是伺服器貼圖）。"""
 
     @staticmethod
     def _text(content="", stickers=(), descriptions=None, known=()):
@@ -300,7 +292,7 @@ class MessageTextTests(unittest.TestCase):
         self.assertNotIn("<:", text)
 
     def test_other_server_emoji_keeps_its_name(self):
-        """別的伺服器的表情字典沒有，至少留名稱（2026-10-02 起）。"""
+        """別的伺服器的表情字典沒有，至少留名稱。"""
         self.assertEqual(self._text("<:other_server:123456789012345678>"), ":other_server:")
 
     def test_undescribed_emoji_still_says_something_was_sent(self):
@@ -350,7 +342,8 @@ class AnchorCollisionTests(unittest.TestCase):
 
 
 class ParseLineChoiceTests(unittest.TestCase):
-    """模型第一行宣告接哪一則 → 剝成 (編號, 內容)。"""
+    """模型第一行宣告接哪一則 → 剝成 (編號, 內容)。
+    開頭不是編號時只在前三個非空行找單獨一行的編號：句中、更後面出現的多半是正文。"""
 
     def test_number_on_own_line(self):
         self.assertEqual((12, "這王判定看心情吧"), _parse_line_choice("#12\n這王判定看心情吧"))
@@ -389,7 +382,7 @@ class ParseLineChoiceTests(unittest.TestCase):
         self.assertEqual((None, raw), _parse_line_choice(raw))
 
     def test_number_in_brackets_counts_the_same(self):
-        # 模型偶爾把編號寫成 `[#21]`：不認的話整行原字貼出去、也不掛回覆
+        # 模型偶爾把編號寫成 `[#21]`：不認的話整行原字貼出去、也掛不了回覆（這裡只驗解析結果）
         self.assertEqual((21, "內容"), _parse_line_choice("[#21]\n內容"))
         self.assertEqual((21, "內容"), _parse_line_choice("[#21] 內容"))
         self.assertEqual((5, "內容"), _parse_line_choice("旁白\n\n[#5]\n內容"))
@@ -497,6 +490,7 @@ class ContentGateTests(unittest.TestCase):
 
     def test_burst_any_semantics(self):
         # 整段裡只要有一則有料就該放行——收尾剛好是貼圖不該把整段刷掉
+        # 這裡只示範單則的判定；主流程真的對整段取 any，在 test_ambient_pass_flow 驗
         burst = [_msg("這王判定根本看心情"), _msg("哦"), _msg("", attachments=())]
         self.assertTrue(any(_passes_content_gate(m) for m in burst))
 
@@ -517,6 +511,8 @@ class MemoryLineTests(unittest.TestCase):
 
 
 class AliasCandidateTests(unittest.TestCase):
+    """問句裡可能是群友名字的片段（拿來找人物卡）。"""
+
     def test_all_candidates_can_be_asked_for(self):
         from llm.persona.persona_card_builder import expand_alias_candidates
         question = "一個人在那邊說今天要去打副本結果阿明又放鳥了"
@@ -535,8 +531,8 @@ class StructuralHookTests(unittest.TestCase):
         return self._at(sec).timestamp()
 
     def test_participant_count_is_never_a_gate(self):
-        # 迴歸：曾有一條「兩人 + 間隔短 → 直接否決」的負鉤子，實測小頻道 12 分鐘內 6/7 次判定
-        # 全被擋、幾乎全時間靜音。人數不是判準——prompt 第一關的判準是「話題封不封閉」，那是
+        # 拿人數當否決條件（例：「兩人 + 間隔短 → 直接否決」）的話，實測小頻道 12 分鐘內 7 次判定有 6 次
+        # 被擋、幾乎全時間靜音。人數不是判準——prompt 第一關的判準是「話題封不封閉」，那是
         # 語意問題，結構規則模仿不來。這裡驗證：不管幾個人、多密集，鉤子都不否決。
         for label, authors, gap in (
             ("兩人密集", (1, 2), 10),
@@ -615,13 +611,13 @@ class StructuralHookTests(unittest.TestCase):
         self.assertEqual(0.0, feats["dangling_question"])
 
     def test_time_gates_track_quiet_seconds(self):
-        # 迴歸：這兩個門檻曾寫死 30s/60s，而靜默期只等 ~15s 就評估 → 熱聊後停頓永遠不命中。
+        # 這兩個門檻寫死（例：30s/60s）的話，靜默期只等 ~15s 就評估 → 熱聊後停頓永遠不命中。
         # 門檻必須跟著 quiet_seconds 走，否則鉤子接在 debounce 後面時形同虛設。
         msgs = [
             _msg(f"熱聊{i}？", mid=i, author_id=(i % 3) + 1, created=self._at(i * 10))
             for i in range(1, 8)
         ]
-        now = self._now(7 * 10 + 20)  # 最後一則後 20 秒：大於預設 quiet(15)、小於舊的 60
+        now = self._now(7 * 10 + 20)  # 最後一則後 20 秒：大於預設 quiet(15)、小於寫死時的 60
         feats, _veto = _structural_features(msgs, now)
         self.assertEqual(1.0, feats["lull_after_burst"])
 
@@ -643,7 +639,7 @@ class StructuralHookTests(unittest.TestCase):
         self.assertEqual(1.0, feats["monologue"])
 
     def test_long_silence_then_one_message_is_not_a_hook(self):
-        # 迴歸：曾有 cold_start＝「冷場 10 分鐘後有人開口就接」，語意上正是「沒人聊天也硬回」。
+        # 「冷場 10 分鐘後有人開口就接」當成鉤子的話，語意上正是「沒人聊天也硬回」。
         # 死寂之後冒一句，不該構成任何開口理由——除非那句本身有訊號（問句/叫名字/徵詢）。
         msgs = [
             _msg("昨天的事", mid=1, author_id=1, created=self._at(0)),
@@ -722,7 +718,7 @@ class SituationSignalTests(unittest.TestCase):
         self.assertTrue(any("連續講了 4 則" in ln for ln in lines), lines)
 
     def test_two_person_is_stated_as_fact_not_a_veto(self):
-        # 人數不再否決，但「誰跟誰在來回」這個事實仍量測下來交給模型判斷
+        # 人數不當否決條件，但「誰跟誰在來回」這個事實仍量測下來交給模型判斷
         msgs = [
             _msg(f"來回{i}", mid=i, author_id=(i % 2) + 1,
                  author_name=("阿明" if i % 2 else "阿華"), created=self._at(i * 10))
@@ -745,6 +741,8 @@ class SituationSignalTests(unittest.TestCase):
 
 
 class TextHookTests(unittest.TestCase):
+    """內容鉤子：只放最有把握的幾條字串比對（叫她名字、問有沒有人知道）。"""
+
     def test_named_without_mention(self):
         self.assertEqual(1.0, _text_features([_msg("琇紫你覺得呢")])["named"])
 
@@ -911,7 +909,7 @@ class EvaluateTests(unittest.TestCase):
         self.assertTrue(self._decide_with("active_chat"))
 
     def test_explore_requires_the_channel_to_have_people(self):
-        # 迴歸：探索原本不管有沒有人在，於是死寂的頻道也會被硬放行——實測「無任何特徵卻被
+        # 探索不管有沒有人在的話，死寂的頻道也會被硬放行——實測「無任何特徵卻被
         # 探索放行」正是「沒人聊天也硬回」的來源。沒人在時探索也學不到東西（標籤必然沒人接）。
         self._override(hook_explore_rate=1.0)   # 探索開到必中，仍不該放行
         base = datetime.now(timezone.utc)
@@ -1022,7 +1020,7 @@ class QuietPeriodTests(unittest.TestCase):
 
 
 class FollowupTests(unittest.TestCase):
-    """L4-b：只認「它剛才回的那個人、在 window 內、發言後的第一則」，且有 chain 上限。"""
+    """回覆後的接續：只認它剛才回的那個人、時間窗內、它發言後的第一則，且有連續接話上限。"""
 
     TALKED_TO = 5150  # 它剛才回的那個人
 

@@ -1,39 +1,14 @@
-"""管理主控台（commands/admin_console.py）、各 cog 配合主控台的畫面（角色管理、伺服器資訊、文章、AI）、共用的畫面工具。
+"""管理主控台（`commands/admin_console.py`）、各 cog 畫在主控台上的畫面、共用的畫面工具。
 
 守的底線：
-- 主控台是一則訊息、幾個畫面：主選單列十組（機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、幽靈點名、AI、Claude 用量、交易看板、別人的伺服器），每組一顆按鈕，
-  custom_id `console:<畫面>[:<動作>[:<頁碼>]]` 重啟後解析得回；是新版版面、元件不超過 40
-- 每個操作都改主控台這一則（沒有 send_message、沒有 followup）：子畫面有「回主控台」或「回上一層」、結果寫在標題下那一行、
-  要等的先切「處理中」（按鈕全灰）；做壞了換回主選單並標錯誤
-- 入口 `send_console`：伺服器裡只有本人看得到、私訊裡一般訊息並刪掉私訊裡上一則主控台（只刪 bot 自己發、上面有主控台或其子畫面
-  按鈕的；點名面板、警報私訊、別人的不動）；每個畫面的 custom_id 不重複（`screen_view` 擋）；
-  只有群主能用（選單、每顆按鈕、每個表單都擋）；私訊裡用 bot 唯一的伺服器，不只一個就請到伺服器裡操作
-- 機器人狀態、頻道設定直接畫在主控台那一則上；角色管理交給 ManagementCommands 畫在同一則上；模組沒載入要講
-- 主控台照名字找的 AI cog 要對得上真的類別，定義它的模組要登記在 bot 的 `COMMAND_MODULES`
-- 伺服器資訊：列出頻道、列出身份組是分頁畫面（一頁一頁翻、每頁都放得下、一個不漏不重、分組標題跟著頁走），不連發訊息
-- 文章轉發：監控狀態寫在畫面上；測 API 先選哪個、處理中、結果換成一頁文字；重送一篇用表單、結果寫回畫面；巴哈同步結果寫回畫面
-- AI：本週新升的知識一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁、退回後重列回第一頁，開關關著不讀資料庫；
-  照跑不寫時（開關是 dry_run，或開關是 on 但守門還在照跑不寫）列會升的、沒有退回鈕、說明寫照跑不寫；
-  立即寫日記在背景跑、畫面立刻講「開始寫了」、結果私訊一行（等模型可能超過互動 token 的 15 分鐘）；人格測試用表單找成員
-  （名稱或 ID，撞名要講）、主控台只講「開始跑了」；指定的模型已經從設定檔換下來就不跑、講明；畫面上有模型回答換字的統計：昨天、到昨天為止的 7 個整天（今天不算），
-  照功能列「幾則有幾則換字、共幾字」，讀不到統計照樣畫得出畫面
-- Claude 用量：這期起訖與結算日、兩個工作區已用與上限、各功能（有中文名的照中文名，含 Claude 做檔）、花最多的乾爹、今天的網搜次數；帳讀不到照實說、
-  畫面照樣出來；設定結算日用表單，只收 1～31，不對就不改；重發乾爹面板發不出去（Discord 出錯、連線斷、逾時）照實講在畫面上，
-  不變成「操作失敗」，缺權限才講權限
-- 幽靈點名面板另發到群主私訊（刪舊發新），主控台只在自己畫面上回連結
-- 別人的伺服器：只列別人的（群主自己的不列）、名稱、擁有者、人數、處置，還沒決定的排前面，超過一頁才翻頁、一個不漏不重；
-  每個一排「留著」「退出」，和私訊上的按鈕寫同一份處置紀錄；按了先切「處理中」、結果寫在標題下那一行；留著的「留著」灰掉、
-  退出照樣能按；退出後馬上不列；群主自己的伺服器按退出也不退；只有群主按得了；一個都沒有時講沒有；名稱在清單、
-  「處理中」與結果那一行都跳脫 markdown；說明跟私訊同一份
-- 角色管理：主畫面列 Trader、Moderator 目前對應的身份組，新增／移除進勾選畫面（bot 自己列、分頁、多選），寫 config.json 的 role_mapping；
-  舊設定的 [0] 當沒設
-- 舊版選單（伺服器管理三顆、伺服器資訊兩顆、角色管理三顆）的按鈕按了把那則換成主控台；舊的文章／AI 子選單 custom_id 也接得回
-- `/server_manager`、`/server_info` 允許在私訊裡用；私訊裡傳文字不會叫出選單
-- 幽靈點名面板只在群主私訊、而且只有一則訊息（見 RollCallPanelInDmTests）
-- 共用工具：`paginate` 夾頁碼、身份組清單的幾支、`message_custom_ids` 走進新版版面、`edit_screen` 看回應過沒、`guarded_screen` 救回畫面
+  - 只有群主能用：選單、每顆按鈕、每個表單都擋；私訊裡只認 bot 唯一的伺服器，不只一個就請到伺服器裡操作
+  - 每個操作都改主控台這一則、不另發訊息；做壞了換回主選單並標錯誤，不會停在按鈕全灰的「處理中」
+  - 按鈕的 custom_id 重啟後解析得回；同一則的 custom_id 不重複（重複的話 Discord 整則退件）
+  - 私訊裡只留最新一則主控台：只刪 bot 自己的主控台，點名面板、警報私訊、別人的訊息不動
+  - 別人的伺服器：處置跟私訊上的按鈕寫同一份紀錄；群主自己的伺服器按退出也不退
 
-執行：
-    cd src && python -m unittest test.test_admin_console -v
+同檔另有伺服器資訊、文章轉發、AI、Claude 用量、模型、角色管理各畫面，幽靈點名的私訊面板，
+共用工具（`paginate`、`edit_screen`、`guarded_screen`）幾組。Discord 物件、config.json、資料庫都是假的。
 """
 import asyncio
 import logging
@@ -123,6 +98,8 @@ class FakeConfig:
 
 
 class ConsoleTestBase(unittest.IsolatedAsyncioTestCase):
+    """共用的假伺服器、群主私訊與互動；兩個成員都叫「米拉」，給撞名的案例用。"""
+
     def setUp(self):
         self.members = [member(1, "阿狗", "dog"), member(2, "米拉"), member(3, "米拉", "mira2")]
         category = guild_channel(discord.CategoryChannel, 100, "公告區")
@@ -202,6 +179,8 @@ class ConsoleTestBase(unittest.IsolatedAsyncioTestCase):
 
 
 class MenuTests(ConsoleTestBase):
+    """主選單與入口：每組一顆按鈕、custom_id 重啟後還原得回、只有群主開得了、私訊裡只留最新一則主控台。"""
+
     def test_menu_lists_every_group_with_a_button(self):
         view = admin_console.render_console()
         self.assertIsInstance(view, discord.ui.LayoutView)
@@ -210,6 +189,7 @@ class MenuTests(ConsoleTestBase):
         for _, title, _, _ in admin_console.ACTIONS:
             self.assertIn(f"**{title}**", text)
         self.assertEqual([i for i in ids_of(view) if i], [f"console:{screen}" for screen, *_ in admin_console.ACTIONS])
+        # Discord 一則訊息最多 40 個元件
         self.assertLessEqual(view._total_children, 40)
         assert_unique_ids(self, view)
         self.assertNotIn("⏳", text)
@@ -290,6 +270,8 @@ class MenuTests(ConsoleTestBase):
 
 
 class ScreenTests(ConsoleTestBase):
+    """主選單點進去的各畫面與畫面叫的 cog 方法：畫面一律改主控台這一則、不另發訊息，做壞了換回主選單。"""
+
     async def test_status_and_channels_are_drawn_on_the_console_message(self):
         status_view = discord.ui.LayoutView(timeout=None)
         status_view.add_item(discord.ui.TextDisplay("## 機器人狀態"))
@@ -382,6 +364,7 @@ class ScreenTests(ConsoleTestBase):
         self.assertIn("第 4／4 頁", texts[3])
         self.assertEqual(texts[3], layout_text(clamped), "超過的頁碼夾回最後一頁")
         for view in pages:
+            # 新版版面一則訊息的文字合計最多 4000 字
             self.assertLessEqual(view.content_length(), 4000)
         joined = "\n".join(texts)
         self.assertIn("**📁 類別（1）**\n公告區（ID: 100）", texts[0])
@@ -444,6 +427,7 @@ class ScreenTests(ConsoleTestBase):
         interaction = await self.press("console:articles:resend")
         modal = interaction.response.send_modal.await_args.args[0]
         self.assertIsInstance(modal, admin_console.ResendModal)
+        # 模擬群主在表單裡選、填的值（discord.py 把輸入放在這兩個欄位）
         modal.kind._values = ["fb"]
         modal.ident._value = " 123 "
         submit = self.interaction()
@@ -599,7 +583,7 @@ class ScreenTests(ConsoleTestBase):
         self.assertIn("📌 已發面板與置頂的說明。", layout_text(self.view(interaction)))
         self.assertEqual([self.channels[0].id], posted)
 
-        # 連線斷、逾時、Discord 出錯都照實講在畫面上，不變成整個畫面的「操作失敗」；缺權限才講權限
+        # 連線斷、逾時照實講在畫面上，不變成整個畫面的「操作失敗」；403 缺權限才講權限
         for error, expected in ((aiohttp.ClientConnectionError("reset"), "⚠️ 面板發送失敗，晚點再重發一次"),
                                 (asyncio.TimeoutError(), "⚠️ 面板發送失敗，晚點再重發一次"),
                                 (discord.Forbidden(SimpleNamespace(status=403, reason="x"), "no"), "「發送訊息」的權限")):
@@ -730,7 +714,7 @@ class ScreenTests(ConsoleTestBase):
         self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"], "沒有退回鈕")
 
     async def test_switch_on_but_still_guarded_shows_the_dry_run_results(self):
-        """開關是 on、開寫入的守門還在照跑不寫（晚數不夠、備份沒成功）：這週沒有新升的，改列最近照跑不寫記下會升的，
+        """開關是 on、開寫入的守門還在照跑不寫（照跑不寫的晚數還不夠）：這週沒有新升的，改列最近照跑不寫記下會升的，
         畫面說明也是照跑不寫。最近一輪已經寫入了，就照資料庫列（這週沒升就說沒有）。"""
         from datetime import datetime, timedelta
         from commands import personality_commands
@@ -925,6 +909,7 @@ class GuildsScreenTests(ConsoleTestBase):
         target.leave.assert_not_awaited()
         self.assertIn("📌 留著", layout_text(view))
         self.assertTrue(buttons_of(view)["console:guilds:keep:900"].disabled)
+        # 重啟後不再私訊問這個伺服器：主控台寫的處置就是私訊那邊讀的那份
         restarted = self.oac.OwnerAlertCommands(self.bot)
         with mock.patch.object(restarted, "notify_foreign_guild", mock.AsyncMock()) as notify:
             await restarted.on_ready()
@@ -1027,6 +1012,7 @@ class ModelsScreenTests(ConsoleTestBase):
         from llm.client.http_client import AvailableModel, BackendInventory, GpuMemory, LoadedModel
         from services.model_residency import ModelsScreen
         from sys_settings.llm_settings import LLMRuntimeConfig
+        # 假的後端：Main、OCR 載著（OCR 釘了）；Gone 勾了常駐、清單上已經沒有；Small 是換入用的；Voice 是認不得的類型
         cfg = LLMRuntimeConfig.model_validate({
             "backend": "lemonade", "model": "Main", "ambient_model": "Main", "embed_model": "Emb", "ocr_model": "OCR",
             "moderation_model": "user.Small", "rerank_model": "RR",
@@ -1094,6 +1080,7 @@ class ModelsScreenTests(ConsoleTestBase):
         cfg.backends["lemonade"].model_load_options["Gemma"] = {"ctx_size": 8192}
         inventory = self.data.inventory
         loaded = dict(inventory.loaded, Gemma=LoadedModel("Gemma", "llm", 13, False, True, True, {"ctx_size": 4096}))
+        # ModelsScreen 是凍結的：複製一份、換掉這兩欄
         self.data = self.data.__class__(**{**self.data.__dict__, "config": cfg,
                                            "inventory": inventory.__class__(**{**inventory.__dict__, "loaded": loaded})})
         view = self.view(await self.press("console:models"))
@@ -1261,6 +1248,7 @@ class RolesScreenTests(ConsoleTestBase):
         view = self.view(interaction)
         self.assertEqual([o.label for o in select_of(view).options], ["身分組04", "身分組03", "身分組02", "身分組01", "身分組00", "旅人"])
         chooser = dynamic_select_of(view)
+        # 模擬群主在選單勾了這兩個
         chooser.item._values = ["6", "10"]
         chosen = self.interaction()
         await chooser.callback(chosen)
@@ -1338,11 +1326,14 @@ class RolesScreenTests(ConsoleTestBase):
 
 
 class ModelTextLinesTests(unittest.TestCase):
+    """AI 畫面上「回答裡換掉的字」那段：昨天、到昨天為止的 7 個整天，照功能列幾則換字、共幾字。"""
+
     NOW = datetime(2026, 11, 26, 9, tzinfo=admin_console.APP_TZ)
 
     def lines(self, stats):
         with mock.patch.object(admin_console, "model_text_stats", return_value=stats) as fake:
             text = admin_console.model_text_lines(now=self.NOW)
+        # 讀 8 天＝今天加前 7 天；今天還沒過完，不算進去
         fake.assert_called_once_with(8, now=self.NOW)
         return text
 

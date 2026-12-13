@@ -1,4 +1,5 @@
 """telegram_scraper 單則訊息鎖（KeyedLock）單元測試（純 asyncio，不需 Telethon / DB）。
+用完的 key 要馬上回收：爬蟲長時間跑，不回收的話鎖表會一直變大。
 
 執行：
     cd src && python -m unittest test.test_telegram_message_lock -v

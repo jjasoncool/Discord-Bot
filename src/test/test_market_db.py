@@ -1,15 +1,13 @@
-"""商品市集資料庫（services.market_db）：商品、品項、交易、交易品項、事件、週報紀錄的存取。
+"""商品市集資料庫（`services/market_db.py`，商品與交易的正本）的存取與每日備份。
 
 守的底線：
-  1. 寫入只能在 transaction() 裡；區段裡出錯整段撤回；區段不能巢狀。
-  2. 同一條連線上兩個協程同時寫會排隊：一段做完另一段才開始，讀的人也看不到寫到一半的資料。
-  3. 品項編號只增不減：刪掉的不重用；上線匯入時指定的編號會把下一個編號往後推。
-  4. 已下單份數＝上線前賣掉的＋交易品項，取消時還回去的不算。
-  5. 事件的品項份數（{編號: 份數}）存進去讀得回來；補訊息 id 只填空的，不改已經有的。
-  6. 可改的欄位有白名單（欄位名會拼進 SQL）；交付方式、品項類型、交易狀態只收認得的值。
-  7. 資料庫的結構版本比程式新（退回舊版程式）就拒絕連線，免得照舊認知寫壞新欄位。
-  8. snapshot 複製出來的是完整、可以直接開的資料庫。
-  9. 共用連線關掉之後不再開新的（停機時不留沒人關的連線）。
+  - 寫入只能在 `transaction()` 裡，出錯整段撤回、不能巢狀；兩段寫入排隊，讀的人看不到寫到一半的
+  - 品項編號只增不減，刪掉的不重用；上線匯入指定的編號會把下一個編號往後推
+  - 已下單份數＝上線前賣掉的＋交易品項，取消時還回去的不算
+  - 結構版本比程式新（退回舊版程式）就拒絕連線，免得照舊認知寫壞新欄位
+  - 每日備份一天一份、只留最新 14 份；沒過完整性檢查或做到一半壞掉的不留
+
+同檔另有可改欄位的白名單、事件的品項份數、週報紀錄、共用連線幾組。
 """
 
 import asyncio
@@ -162,6 +160,7 @@ class ListingAndVariantTests(MarketDBTestCase):
         self.assertEqual(self.run_db(body), (8, 9))
 
     def test_updates_only_known_fields_and_values(self):
+        """可改的欄位有白名單（欄位名會拼進 SQL）；交付方式、品項種類只收認得的值。"""
         async def body(db):
             await self.add_listing(db)
             async with db.transaction():
@@ -210,7 +209,7 @@ class ListingAndVariantTests(MarketDBTestCase):
                     order = await db.add_event(9001, "order", items={a: qty}, now=NOW)
                     await db.insert_items(9001, order, [dict(variant_key=a, name="玩偶A", kind="instant", qty=qty,
                                                              unit_price=500)])
-                await db.return_items(9001, {a: 3})
+                await db.return_items(9001, {a: 3})   # 先還後加購的 2 份，剩下 1 份從前一筆還
                 first = [item.returned for item in await db.items(9001)]
                 await db.return_items(9001, {a: 10})
             return first, [item.returned for item in await db.items(9001)], await db.taken(500)
@@ -366,6 +365,7 @@ class DailyBackupTests(MarketDBTestCase):
 class SharedConnectionTests(unittest.TestCase):
 
     def test_no_new_connection_after_close(self):
+        """停機時關掉共用連線之後不再開新的：不留沒人關的連線。"""
         async def main():
             with tempfile.TemporaryDirectory() as folder:
                 original = market_db.MARKET_DB

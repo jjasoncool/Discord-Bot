@@ -103,6 +103,7 @@ class CombineRunnersTests(unittest.TestCase):
         self.assertIsNone(combine_runners())
         self.assertIsNone(combine_runners(None, FakeTools([], "【沒工具的規則】")))
         self.assertIs(combine_runners(None, web), web)
+        # 第一組的規則只有空白，也算沒有規則
         combined = combine_runners(FakeTools(["search"], "  "), FakeTools([], "【沒工具的規則】"), web)
         self.assertEqual(combined.instructions, "【網路規則】")
 
@@ -117,11 +118,14 @@ class GuardTests(unittest.TestCase):
             path = Path(tmp) / "sample.py"
             path.write_text('a = {"role": "tool", "content": "x"}\nb = {"tool_call_id": "1"}\nc = {"role": "user"}\n',
                             encoding="utf-8")
+            # 回的是行號：第 1、2 行該擋，一般的 role: user 不算
             self.assertEqual(_find_tool_call_messages(path), [1, 2])
 
 
 
 class ToolCallTextTest(unittest.TestCase):
+    """模型把工具呼叫寫成文字漏進回答時要認得出來：那不是回答，貼出去群友只會看到一段標記。"""
+
     def test_tool_calls_written_as_text_are_recognised(self):
         for text in ("<tool_call>\n<function=fetch>\n<parameter=id>\nptt:1\n</parameter>\n</function>\n</tool_call>",
                      "我再查一下 <function=search>", "</tool_call>"):

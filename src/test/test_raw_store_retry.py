@@ -1,29 +1,14 @@
-"""raw 備份的批次寫入（llm/storage/raw_message_store._sync_flush）：連線重試，以及壞的那筆只影響自己。
+"""聊天原文備份（`llm/storage/raw_message_store`）：批次寫入的重試與逐筆隔離、誰刪的、刪改前的原文。
 
 守的底線：
-  - 連線池給到已斷的連線（寫入時丟連線層的錯誤）：那條連線丟掉、換一條再寫一次，整批不丟
-  - 第二條還是連線錯誤：往外丟（呼叫端記 ERROR），不會一直重試
-  - 逸出逐筆邊界的資料錯誤不換連線重試：rollback 後往外丟，連線照常放回池子
-  - 寫成功的連線放回池子，壞掉的不放回
-  - 一批裡有一筆資料在資料庫端寫不進去（jsonb 的 \\u0000 這類）：只略過那一筆，同一批的新增、編輯、刪除、反應照常提交；
-    有沒有刪除的批次都一樣；那筆只在一行 WARNING 出現一次、不帶訊息內容，沒有 ERROR；統計只算真的寫進去的，另記略過幾筆
-  - 壞的那筆在編輯或反應時，同樣只影響它自己；內文含 NUL（送出前就失敗）同樣只略過那筆；違反限制（23 類）、
-    超過上限（54000，psycopg2 歸在 OperationalError）也只略過那筆，不當成連線壞了去換連線
-  - 反應的讀改寫鎖住那一列（FOR UPDATE），照 message_id 排序處理：兩個 flush 重疊時不會互相蓋掉、也不會互相卡死
-  - commit 時沒有沒收掉的保存點
-  - 寫到一半斷線：不當成單筆失敗略過，換一條連線把整批重寫一次，每筆只寫一次
-  - 權限不足、表不見這類每筆都會失敗的錯誤：整批往外丟、不逐筆略過、不重試
-  - flush_raw_buffer 的回傳與 INFO 帶出略過的筆數
-  - 還沒寫進去就被刪的訊息照樣寫入、標成已刪，內容留著（發出後馬上刪的也查得到）；刪除時間是收到事件的時刻，
-    不是寫入那一批的時刻；同一則收到兩次刪除事件，記先到的那次
-  - 編輯留下第一次改之前的原文：再改不覆蓋、文字沒變的編輯事件不算；還沒寫進去就被改的（10 秒內修錯字）也留得下
-  - 正式表還沒加後來的欄位：那幾欄不寫、其餘照常寫進去，ERROR 只記一次；之後欄位加上了，不必重啟就開始寫
-  - 誰刪的：審核日誌裡同頻道、同作者的刪除紀錄多了一則＝別人刪的、記那人的 id；沒有多＝作者自己刪的、記作者 id；
-    同一筆紀錄多兩則時兩次刪除各認領一則；判斷不了（基準還沒記好、讀審核日誌失敗、表裡沒有這則）記 NULL
-  - 讀：頻道與討論串拆成 channel_id／thread_id 的方式和寫入同一份；查被刪的訊息前先把緩衝寫進去；前後文照時間排；
-    編輯前的原文連還在緩衝裡的改動也算（寫入緩衝帶著原文、排隊中的編輯拿表裡現在的內容當原文）
+  - 一批裡壞的那筆（jsonb 寫不進的字、違反限制、超過上限）只略過自己，其他照常提交；log 不帶訊息內容
+  - 連線斷了換一條、整批重寫一次（每筆只寫一次），第二條也斷就往外丟；權限不足這類整批錯誤不逐筆略過
+  - 反應的讀改寫鎖住那一列、照 message_id 排序：兩次寫入重疊時不互相蓋掉、不卡死
+  - 還沒寫進去就被刪、被改的照樣留下：刪除標記與時間、第一次改之前的原文
+  - 誰刪的：審核日誌裡同頻道、同作者的紀錄多一則＝別人刪的；判斷不了記 NULL，不猜
 
-不連資料庫：連線池與連線都是假物件；逐筆寫入的測試用照 PostgreSQL 交易規則行為的假連線。
+同檔另有缺欄位照寫、讀取（`recent_deletions`、`rows_around`）幾組。連線池與連線是假的，
+逐筆寫入用照 PostgreSQL 交易規則行為的假連線。
 """
 import asyncio
 import copy
@@ -58,6 +43,8 @@ def setUpModule():
 
 
 class FakeConn:
+    """假連線：給了 fail 就在開游標時丟出，模擬連線池給到已斷的連線。"""
+
     def __init__(self, fail: Exception | None = None):
         self.fail = fail
         self.committed = False
@@ -78,6 +65,8 @@ class FakeConn:
 
 
 class FakePool:
+    """假連線池：照順序發連線，記下發過哪幾條、放回時有沒有要求關掉（壞的不放回）。"""
+
     def __init__(self, conns):
         self.conns = list(conns)
         self.handed_out = []
@@ -93,6 +82,8 @@ class FakePool:
 
 
 class RawStoreRetryTests(unittest.TestCase):
+    """連線層的錯誤換一條連線重寫一次，第二條也壞就往外丟。寫入本身換成一定成功，這組只看重試。"""
+
     def setUp(self):
         self.enterContext(mock.patch.object(raw, "_write_inserts", lambda cur, batch, **_: (len(batch), 0)))
 
@@ -126,6 +117,7 @@ class RawStoreRetryTests(unittest.TestCase):
         self.assertEqual([(dead1, True), (dead2, True)], pool.returned)
 
     def test_data_errors_are_not_retried(self):
+        """逃出逐筆邊界的資料錯誤（這裡讓整個寫入函式直接丟）：rollback 後往外丟，不換連線。"""
         bad_data = FakeConn()
         pool = FakePool([bad_data, FakeConn()])
 
@@ -199,6 +191,8 @@ class PgConn:
 
 
 class PgCursor:
+    """照 SQL 開頭認是哪一句，在連線的交易副本上照做；不認得的句子直接讓測試失敗。"""
+
     def __init__(self, conn: PgConn):
         self.conn = conn
         self.rowcount = -1
@@ -361,7 +355,7 @@ class RowIsolationTests(unittest.TestCase):
         self.assertIn("u1", db.rows["m-react"]["reaction_breakdown"]["reactors"])
 
     def test_a_bad_row_only_skips_itself(self):
-        for with_delete in (True, False):   # 有刪除時以前是整批 ERROR，沒有刪除時是 INFO 寫著有寫入、其實全回滾
+        for with_delete in (True, False):   # 有沒有刪除各跑一次：壞的那筆都不能讓整批回滾或記 ERROR
             with self.subTest(with_delete=with_delete):
                 db = PgDatabase(rows=EXISTING, bad_ids={"n-bad"})
                 with self.assertLogs(raw.logger, "WARNING") as logs:
@@ -391,6 +385,7 @@ class RowIsolationTests(unittest.TestCase):
                 self.assertEqual(1, stats["failed"])
 
     def test_constraint_and_limit_errors_only_skip_that_message(self):
+        """違反限制（23 類）、超過上限（54000）只略過那筆。54000 在 psycopg2 歸在 OperationalError、跟斷線同一類，不能因此換連線。"""
         for error in (psycopg2.errors.NotNullViolation, psycopg2.errors.ProgramLimitExceeded):
             with self.subTest(error=error.__name__):
                 db = PgDatabase(rows=EXISTING, bad_ids={"n-bad": error})
@@ -472,6 +467,7 @@ class RowIsolationTests(unittest.TestCase):
         with self.assertLogs(raw.logger, "ERROR"):
             self.flush(db, edits=[_edit("m-edit", "改過")])
         db.columns = raw.ADDED_COLUMNS
+        # 上次查欄位的時刻往前推過重查間隔：下一批就會重查
         self.enterContext(mock.patch.object(raw, "_added_columns_checked_at",
                                             raw._added_columns_checked_at - raw._ADDED_COLUMNS_RECHECK_SECONDS - 1))
         self.flush(db, edits=[_edit("m-edit", "再改")])
@@ -501,7 +497,10 @@ class RowIsolationTests(unittest.TestCase):
 
 
 class FlushReportTests(unittest.TestCase):
+    """從緩衝寫進去（`flush_raw_buffer`）：回報略過幾筆、還在緩衝裡就被改或被刪的訊息。"""
+
     def test_an_edit_before_the_batch_is_written_keeps_the_original(self):
+        """剛發就修錯字很常見，那時訊息多半還在緩衝裡：原文要留最早那份。"""
         db = PgDatabase()
         pool = FakePool([PgConn(db)])
         raw._insert_buffer.append(_new("n1", "打措字"))
@@ -582,7 +581,7 @@ class DeleterClaimTests(unittest.TestCase):
     """審核日誌對上這次刪除的規則（純函式）。"""
 
     def test_a_new_record_in_this_channel_for_this_author_is_someone_else(self):
-        claimed = {}
+        claimed = {}   # 審核紀錄 id → 已經認領到第幾則，呼叫之間保留
         entries = [_audit(500, 1)]
         self.assertEqual("99", raw._claim_deleter(claimed, entries, 10, "3"))
         self.assertEqual(raw.DELETED_BY_AUTHOR, raw._claim_deleter(claimed, entries, 10, "3"), "同一則不認領兩次")
@@ -621,6 +620,7 @@ class RecordDeletionTests(unittest.IsolatedAsyncioTestCase):
         async def no_wait(seconds):
             self.waits.append(seconds)
         self.enterContext(mock.patch.object(raw, "_sleep", no_wait))
+        # 表裡這則的作者，跟 _audit 預設刪的對象同一人
         self.enterContext(mock.patch.object(raw, "_author_in_db", lambda mid: "3"))
         for buffer in (raw._insert_buffer, raw._delete_buffer):
             self.addCleanup(buffer.clear)
@@ -725,6 +725,7 @@ class RawReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(20, params[-1])
 
     async def test_rows_around_come_back_in_time_order(self):
+        # 前文照 SQL 新到舊回來（b2 在前），後文舊到新
         self.results = [[{"message_id": "b2"}, {"message_id": "b1"}], [{"message_id": "a1"}, {"message_id": "a2"}]]
         earlier, later = await raw.rows_around("4", None, datetime(2026, 11, 11, tzinfo=timezone.utc),
                                                 before=5, after=20)

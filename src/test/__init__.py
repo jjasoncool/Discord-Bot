@@ -3,6 +3,8 @@
 import 這個套件時就進入「測試模式」：所有 log 檔（含 prompt 除錯檔）改寫到
 `/logs/test_run.log`（見 `utils.logger_config.TEST_LOG_ENV`），啟動 gate 與手動跑測試
 都不會把假紀錄混進正式 log。整合測試（`test/integration/it_*.py`）也在這個套件底下，一併適用。
+跑單元測試時（`_is_test_run`）另外把會碰正式資料的東西換成這次專用的暫存檔或直接擋下、拿掉 Claude 金鑰，
+理由寫在下面各段；整合測試不套這些。每個測試檔要在專案模組之前 `import test`，用什麼指令跑都套得上。
 """
 import os
 import sys
@@ -35,7 +37,7 @@ if _TEST_RUN:
     _lock_dir = tempfile.mkdtemp(prefix="gpu_lock_")
     atexit.register(shutil.rmtree, _lock_dir, True)
     os.environ["LEMONADE_GPU_LOCK_PATH"] = os.path.join(_lock_dir, "gpu.lock")
-    # 狀態檔（*_runtime.json、價格表）改寫前的備份也換到暫存目錄：測試用假路徑寫檔，備份不該進正式的 /logs
+    # 狀態檔（settings/runtime/*.json）改寫前的備份也換到暫存目錄：測試用假路徑寫檔，備份不該進正式的 /logs
     os.environ["RUNTIME_BACKUP_DIR"] = os.path.join(_lock_dir, "runtime_backup")
     # Hermes 的身分檔也換到暫存目錄：容器裡 /hermes 掛的是正式的 Hermes 設定目錄，測試開預設 profile 的工作會寫它
     os.environ["HERMES_SOUL_PATH"] = os.path.join(_lock_dir, "hermes", "SOUL.md")
@@ -84,6 +86,7 @@ if _TEST_RUN:
 
     _model_residency.RESIDENCY_FILE = str(Path(_lock_dir) / "model_residency.json")
 
+    # Claude 帳的結算日（群主在主控台設的）也換到暫存檔：測試設結算日不會改到正式的那天
     from services import claude_usage as _claude_usage  # noqa: E402
 
     _claude_usage.BILLING_PATH = str(Path(_lock_dir) / "claude_billing.json")

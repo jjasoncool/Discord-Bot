@@ -1,18 +1,13 @@
-"""chat_line 共用格式化層單元測試。
+"""聊天行的格式（`llm.preprocess.chat_line`），/askai、插話、日記共用。
 
-覆蓋 askai / ambient / 日記三條路徑共用的組行邏輯：名字錨點、時間戳（完整 vs time_only）、
-單行空白壓縮、max_len 截斷、自訂 emoji 不殘留 raw 代碼。
-發話者標籤：bot 自己的加「(你自己)」；誰幾點貼的；圖的 log 寫每張的出處（不是哪一則訊息的寫 -）；
-「標 (圖) 卻沒附」的兩句說明沒有那幾行時不給、一張都沒附那句最後要她怎麼做可以換；行首「[時間] 名字#尾碼」單獨拿得到、跟組好的行一字不差；
-「在問某張圖」要有指著某張圖的寫法（地圖、圖鑑、這張卡不算，提及與表情記號裡的字不算）；
-bot 的自動轉貼認得出是替誰轉的、轉的是哪一則（Discord 一起附上原訊息時；原訊息已刪時只附上 id，兩個都認不出）。
-`(圖)` 標記數貼的圖：附件與貼成網址的圖（Discord 把貼上的網址直接顯示成那張圖）一起數；網址照原樣留、標記接在後面、
-GIF 的標題照樣當預覽接在最後；格式模型看不懂的網址圖不標，推特 GIF 的轉檔網址（avif，抓得到裡面那支 mp4）照標。
+守的底線：
+  - 一行是「[時間] 名字#尾碼: 內容」，尾碼預設是 id 末 4 碼；預設壓成一行，換行會拆壞行的結構
+  - bot 自己的行加「(你自己)」；自動轉貼認得出是替誰轉的
+  - `line_label` 跟組好的行首一字不差：/askai 的聊天紀錄沒有編號，靠它指出哪一行
+  - `(圖)` 標記數附件加上貼成網址的圖；模型看不懂格式的網址圖不標
+  - 在問某張圖要有指著圖的寫法，地圖、圖鑑、這張卡不算：寧可沒附，也不把別人的圖混進回答
 
-執行：
-    cd src && python -m pytest test/test_chat_line.py -v
-或：
-    cd src && python -m unittest test.test_chat_line -v
+同檔另有 `fetch_recent_lines`、`picture_log`、「標 (圖) 卻沒附」的說明幾組。訊息與頻道都是假的。
 """
 
 import os
@@ -88,6 +83,8 @@ class NameAnchorTests(unittest.TestCase):
 
 
 class SpeakerAndPictureNoteTests(unittest.TestCase):
+    """給模型認人與認圖的字：誰講的、誰幾點貼的、圖的出處與沒附的說明、自動轉貼替誰轉、在不在問某張圖。"""
+
     def test_the_bot_itself_is_marked(self):
         bot = SimpleNamespace(display_name="琇紫", name="琇紫", id=555512345678)
         self.assertEqual("琇紫#5678(你自己)", speaker_label(bot, 555512345678))
@@ -102,7 +99,7 @@ class SpeakerAndPictureNoteTests(unittest.TestCase):
     def test_picture_log_names_each_source(self):
         msg = _msg("看", author_name="甲", author_id=11111111)
         pics = [SimpleNamespace(role="trigger", kind="attached", source=msg, frames=["a", "b"]),
-                SimpleNamespace(role="question", kind="embedded", source=None, frames=["c"])]
+                SimpleNamespace(role="question", kind="embedded", source=None, frames=["c"])]   # 不是哪一則訊息的圖
         self.assertEqual("trigger/attached 甲#1111 23:30×2；question/embedded -×1", picture_log(pics, TZ8))
 
     def test_the_line_label_is_the_head_of_the_line(self):
@@ -152,6 +149,8 @@ class SpeakerAndPictureNoteTests(unittest.TestCase):
 
 
 class SemanticTextTests(unittest.TestCase):
+    """一則訊息給模型讀的文字（`semantic_message_text`）：純文字原樣，自訂表情不留原始代碼。"""
+
     def test_plain_text_passthrough(self):
         # 純文字走 emoji fast-path，不動內容（壓縮交給 format_chat_line）
         self.assertEqual(semantic_message_text(_msg("今天天氣不錯")), "今天天氣不錯")
@@ -187,7 +186,7 @@ class FormatChatLineTests(unittest.TestCase):
         self.assertEqual(line, "[23:30] 老哥#1234: 短")
 
     def test_compact_false_preserves_whitespace(self):
-        # compact=False（ambient/日記既有行為）：保留換行與多空白
+        # compact=False（ambient/日記走這條）：保留換行與多空白
         line = format_chat_line(_msg("第一行\n第二行   有空白"), TZ8, time_only=True, compact=False)
         self.assertEqual(line, "[23:30] 老哥#1234: 第一行\n第二行   有空白")
 
@@ -299,7 +298,7 @@ class FetchRecentLinesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lines[0].endswith("一二三…"))
 
     async def test_preserves_whitespace_strict_equivalence(self):
-        # fetch_recent_lines 走 compact=False，保留 ambient/日記原本不壓縮的行為
+        # fetch_recent_lines 走 compact=False，ambient/日記拿到的內容不壓縮空白、換行照留
         ch = _FakeChannel([self._m(10, "a\nb  c", uid=600000000000000001)])
         lines, _ = await fetch_recent_lines(ch, tz=TZ8, limit=10)
         self.assertTrue(lines[0].endswith(": a\nb  c"))

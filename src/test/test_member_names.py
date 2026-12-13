@@ -1,25 +1,14 @@
-"""群友的名字與 prompt 裡的「名字對照」（llm/persona/member_names.py 與白天的人物卡）。
-
-真實案例：糯糯的伺服器暱稱「糯糯 弗糯糯」、全域名稱「一野shout死你」，群裡叫他一野；柔柔喵的
-「阿喵」只在自介與印象裡有。名字只看一處，模型就對不到「一野」是誰。
+"""群友的名字與 prompt 裡的「名字對照」（`llm/persona/member_names.py`）。
+叫法散在暱稱、全域名稱、自介、印象裡，只看一處模型就認不出人。
 
 守的底線：
-- Discord 名字收顯示名稱、伺服器暱稱、全域名稱，不收帳號名（聊天畫面看不到）
-- 送出前拿掉錨點的名單：伺服器現在的成員加上 bot 自己，帳號名也收；回覆裡沒有像錨點的地方就不讀成員名單；
-  名字裡有簡體、日文字形的，回覆先經 model_text 換過字形還是認得出來（同一行有假名不換時也認得）
-- 主名字＝Discord 顯示名稱：人物卡標籤跟聊天行用同一個名字
-- 名字對照只列這次出現、而且有其他叫法的人；其他叫法來自 Discord、自介、印象；查不到自介
-  印象時仍列 Discord 的名字
-- 問句裡的「一野」對得到糯糯（名字的一段或一段的開頭；不分大小寫），常見詞不會對到名字裡
-  剛好含它的人
-- /askai 與插話的找人查詢會帶上 Discord 名字對到的人
-- 要送出網的查詢字：有識別碼（#尾碼、<@…>、長數字、email）或含群友的名字就擋下來（中文名字在任何位置都算、
-  英文名字要整個字；純英數短於 3 字的片段不算）；正常的查詢不擋
-- 要讀的網址：百分比編碼（編兩次的也算）與 + 解開後，有群友的名字、<@…>、email 就擋；文章編號、日期、時間戳、
-  頁內錨點、套件版本號這類長數字與 `#數字` 不算
+  - 收顯示名稱、伺服器暱稱、全域名稱，不收帳號名（聊天畫面看不到）；人物卡跟聊天行用同一個主名字
+  - 問句裡的叫法對得到人；常見詞不會對到名字裡剛好含它的人
+  - 要送出網的查詢字有識別碼（#尾碼、<@…>、長數字、email）或群友的名字就擋下來
+  - 要讀的網址解開編碼後有群友的名字、<@…>、email 就擋；文章編號、日期這類長數字不算
+  - 送出前拿掉錨點的名單含 bot 自己（模型會照抄它自己的錨點），換過字形的名字也認得
 
-執行：
-    cd src && python -m unittest test.test_member_names -v
+同檔另有名字對照（`name_map_lines`）、找人查詢、匯出名字片段幾組。
 """
 
 import contextlib
@@ -52,6 +41,8 @@ NAMES = {
 
 
 class FakeStore:
+    """人物資料庫的替身：只給自介、印象裡記的暱稱；fail=True 模擬資料庫連不上。"""
+
     def __init__(self, aliases=None, fail=False):
         self.aliases, self.fail = aliases or {}, fail
 
@@ -62,6 +53,8 @@ class FakeStore:
 
 
 class DiscordNamesTests(unittest.TestCase):
+    """Discord 上的名字收哪些、怎麼併上自介與印象的暱稱：暱稱欄拆成一個個，Discord 名字整個留著。"""
+
     def test_names_from_guild_skip_the_username(self):
         member = SimpleNamespace(id=int(NUONUO), display_name="糯糯 弗糯糯", nick="糯糯 弗糯糯",
                                  global_name="一野shout死你", name="one_shout321")
@@ -125,6 +118,8 @@ class AnchorRosterTests(unittest.TestCase):
         self.assertEqual("白鶴 來了", send("白鹤#0212 來了"), "模型把繁體名字寫成簡體，換回來就是原名")
 
     def test_no_anchor_means_the_member_list_is_not_read(self):
+        """每則插話都經過這裡：沒有像錨點的地方就不該去組整個伺服器的名單。"""
+
         class Guild:
             @property
             def members(self):
@@ -135,7 +130,10 @@ class AnchorRosterTests(unittest.TestCase):
 
 
 class MatchMembersTests(unittest.TestCase):
+    """問句切出來的詞對到哪些群友（撈人物卡時找人用）：名字的一段，或一段的開頭而且到那裡剛好是一個詞。"""
+
     def test_nickname_from_the_global_name_finds_the_person(self):
+        """全域名稱「一野shout死你」：「一野」後面換成英文，到那裡剛好是一個詞，算名字的開頭。"""
         self.assertEqual(mn.match_members(NAMES, ["一野", "最近", "幹嘛"]), [NUONUO])
 
     def test_case_does_not_matter(self):
@@ -151,7 +149,7 @@ class MatchMembersTests(unittest.TestCase):
         self.assertEqual(mn.match_members(names, ["柔柔喵"]), [MEOW])
 
     def test_prefix_counts_only_at_a_word_boundary(self):
-        """獨立複查拿 3,408 則真實訊息試，沒看邊界時大多是誤中：「沒有」→「阿夢 - 沒有傘的孩子」、
+        """拿真實訊息試過，沒看邊界時大多是誤中：「沒有」→「阿夢 - 沒有傘的孩子」、
         「丹瑾」（遊戲角色）→「丹瑾偶遇全息…」、「su」「mon」→ super、Just Monika。"""
         names = {"1": ["阿夢 - 沒有傘的孩子"], "2": ["丹瑾偶遇全息辛吉勒姆"], "3": ["super"], "4": ["Just Monika"]}
         self.assertEqual(mn.match_members(names, ["沒有", "丹瑾", "su", "mon", "mo"]), [])
@@ -242,7 +240,8 @@ class NameMapTests(unittest.TestCase):
 
 
 class CardLabelTests(unittest.TestCase):
-    """人物卡標籤跟聊天行用同一個名字：以前標籤是自介別名（「柔喵, 阿喵#4635」），聊天行是顯示名稱。"""
+    """人物卡標籤跟聊天行用同一個名字（Discord 顯示名稱）：標籤是自介別名（「柔喵, 阿喵#4635」）時，模型對不到聊天行裡
+    用顯示名稱的那個人；沒有 Discord 名字時才用自介別名。"""
 
     @staticmethod
     def cards(display_names=None, hints=()):
@@ -261,10 +260,12 @@ class CardLabelTests(unittest.TestCase):
         """標籤換成顯示名稱後，問「阿喵」的加分不能掉。"""
         with_hint = self.cards({MEOW: "❤️柔柔喵❤️-時渺"}, hints=["阿喵"])[0]["score"]
         without = self.cards({MEOW: "❤️柔柔喵❤️-時渺"})[0]["score"]
-        self.assertEqual(with_hint - without, 20)
+        self.assertEqual(with_hint - without, 20)   # 問句講到他其中一個名字的加分
 
 
 class _RecordingCursor:
+    """撈人物卡時送出的 SQL 與參數都記下來；查詢一律回空的，只看送了什麼。"""
+
     def __init__(self, log):
         self.log = log
 

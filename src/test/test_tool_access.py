@@ -1,33 +1,14 @@
 """工具類別與授權（`sys_settings.tool_access`）：模型叫得到的工具各屬哪一類、各功能給各種對象哪幾個。
 
 守的底線：
-  - 工具表：search-mcp 的工具、bot 工具端點的工具、本地工具輪的工具都登記了（漏登記就紅）；類別只有三種；Hermes 那邊的
-    條目名稱跟 bot 的設定一樣
-  - 授權表：正式那份讀得進來；寫壞了（不是 JSON、功能／對象／類別／工具名打錯、少了 categories、多了欄位）整份不收、
-    沿用上一次的好內容、同一份壞檔只記一次 warning；bot 啟動後還沒讀成功過、或檔案不見，一律不給工具；`_` 開頭的是說明
-  - 狀態面板讀的問題（`table_problem`）：一律不給的兩種、讀得進來卻一個功能的列都沒有標成全擋，沿用上一次與缺了某幾個
-    功能的列不算全擋，都說得出是哪裡；改好了、或故意寫空的 categories 就不報
-  - 每個功能 × 對象拿到的工具跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁與 Claude 做檔；做檔（外部付費模型）只有
-    乾爹串與 /askai 高階拿得到，插話、本地 /askai、交辦研究、夜間誰都拿不到
-  - 做檔工具只在交給 Hermes、給了這一輪的做檔單、這個功能的授權表有給、開關（claude_mode、claude_document_mode、
-    功能自己的 sponsor_chat_mode／askai_premium_mode）開著、設定有開放的格式時才建；設定檔讀不到就不建、照常回答；
-    建了就交給 Hermes（放行名單、bot 工具端點、規則都有），記在發問的人與這一串（/askai 高階是這一題的 trace_id）；
-    /askai 高階的規則中間換成它自己的（公開回覆在回答底下、不能改上一份）
-  - 做檔規則：前兩條與最後一條共用、中間幾條照交檔的地方換，依序編號；乾爹串那份跟拆開之前一字不差
-  - 對象：群主照群主那列、沒有就照乾爹、再沒有就照所有人；夜間（system）不往下找；/askai 怎麼判斷群主與乾爹；
-    交辦研究下單的是群主時照群主那列
-  - 開關關掉拿不到、授權表沒給的開關開著也拿不到（/askai、高階交給 Hermes、乾爹串、插話）；關鍵字模式的網搜也照授權表
-  - 情報客戶端只給 bot 自己也叫同名、而且授權表有給的（網路搜尋、讀網頁不給本地模型）
-  - Hermes 對話 profile 設定的 include 聯集＝授權表給乾爹串、/askai 高階（任何對象）的聯集；`platform_toolsets.api_server`
-    列的正好是 mcp_servers 的每個條目（明寫的空清單是一個工具都不給，少列的條目整組工具都沒有）。discord-bot 容器把
-    `config/hermes` 唯讀掛在 /config/hermes（重建容器後才有）；找不到檔案時略過：設 `HERMES_CHAT_CONFIG` 指到那個檔，
-    或在看得到 repo 根目錄的地方跑。啟動 gate 只跑 api_server 那項：include 那項連著群主熱改的授權表，對不上不擋啟動。
-    執行時轉送端點另外照請求核對少了哪些（`test_llm_proxy` 的 `RelayChatToolGapTests`）
-  - 轉送端點照表放行與拒絕、只記不擋在 `test_llm_proxy`（`RelayChatToolTests`、`RelayRecordToolTests`）；交辦研究、夜間
-    登記的放行名單在 `test_sponsor`、`test_ambient_knowledge`
+  - 授權表寫壞了整份不收、沿用上一次的；啟動後還沒讀成功過或檔案不見，一律不給工具
+  - 拿到的＝授權表給的 ∩ 功能自己的開關開著的：哪一邊不給都拿不到
+  - 做檔（花錢的外部模型）只給乾爹串與 /askai 高階，還要交給 Hermes、開關都開、設定有開放的格式
+  - 對象照群主 → 乾爹 → 所有人往下找；夜間不往下找
+  - Hermes 對話設定的工具要跟授權表對得上；`api_server` 要列每個 MCP 條目，少列的那組工具整個沒有
 
-執行：
-    cd src && python -m unittest test.test_tool_access -v
+同檔另有工具表的登記、狀態面板讀的問題（`table_problem`）、做檔規則幾組；轉送端點照表把關在 `test_llm_proxy`。
+Hermes 設定那組找不到 `config/hermes` 就略過（容器重建後才掛得到）。
 """
 
 import asyncio
@@ -66,7 +47,7 @@ from test.test_ambient_search import NAMES, NOON, FakeIntel, FakeWeb  # noqa: E4
 from test.test_askai_flow import _Harness, _interaction  # noqa: E402
 
 TOOLS = tool_access.TOOLS
-#: 收斂前各功能實際拿到的工具（只列各功能真的會用到的對象）：插話不分人、/askai 誰都一樣、高階與乾爹串只有乾爹（群主也算）
+#: 授權表之前各功能實際拿到的工具（只列各功能真的會用到的對象）：插話不分人、/askai 誰都一樣、高階與乾爹串只有乾爹（群主也算）
 #: 進得去、交辦研究與夜間是 Hermes 預設 profile 上的 search-mcp 四個工具
 _LOCAL_ASKAI = {"search", "fetch", "chat_search", "read_images", "internet_search"}
 _DEFAULT_PROFILE = {"search", "fetch", "internet_search", "read_webpage"}
@@ -77,7 +58,7 @@ BEFORE = {
     **{("research", who): _DEFAULT_PROFILE for who in ("owner", "sponsor")},
     ("nightly", "system"): _DEFAULT_PROFILE,
 }
-#: 收斂前轉送端點放行對話工作的名單（`HermesSettings.chat_tools`）
+#: 授權表之前轉送端點放行對話工作的名單
 BEFORE_CHAT_WIRE = {"mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
                     "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"}
 #: Hermes 對話 profile 的功能（`HermesSettings.chat_profile` 上跑的）
@@ -109,6 +90,8 @@ def _row(*categories, exclude=()):
 
 
 class ToolTableTests(unittest.IsolatedAsyncioTestCase):
+    """工具表（`TOOLS`）：模型叫得到的工具都要登記類別，沒登記的授權表給不出去。"""
+
     def test_every_tool_has_one_of_the_three_categories_and_a_label(self):
         self.assertEqual(("local", "network", "paid_model"), tool_access.CATEGORIES)
         for name, tool in TOOLS.items():
@@ -277,7 +260,7 @@ class TableProblemTests(unittest.TestCase):
 
 
 class CurrentBehaviorTests(unittest.TestCase):
-    """正式的授權表：每個功能 × 對象拿到的跟收斂前一樣，只有乾爹串與 /askai 高階多了讀網頁與做檔。"""
+    """正式的授權表：每個功能 × 對象拿到的跟 `BEFORE` 一樣，只有乾爹串與 /askai 高階多了讀網頁與做檔。"""
 
     def test_each_feature_and_audience_gets_what_it_got_before_plus_read_webpage_for_the_chat_profile(self):
         for (feature, who), before in BEFORE.items():
@@ -309,6 +292,7 @@ class CurrentBehaviorTests(unittest.TestCase):
 class AudienceTests(unittest.TestCase):
     def setUp(self):
         self.table = _TableFile(self)
+        # 故意缺列：askai 沒有乾爹那列、research 沒有所有人那列、nightly 只寫了所有人那列，看缺列時往哪裡找
         self.table.write({
             "askai": {"everyone": _row("local"), "owner": _row("local", "network")},
             "research": {"sponsor": _row("local"), "owner": _row("local", "network", exclude=["read_webpage"])},
@@ -341,6 +325,7 @@ class AudienceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"OWNER_ID": "42"}):
             self.assertEqual({"mcp__intel__search", "mcp__intel__fetch", "mcp__intel__internet_search",
                               "mcp__bot_chat__chat_search", "mcp__bot_images__read_images"}, research.research_tools("42"))
+            # 不是群主的照乾爹那列：能下單就已經確認是乾爹
             self.assertEqual(tool_access.wire_names({"search", "fetch", "chat_search", "read_images"}),
                              research.research_tools("7"))
 
@@ -356,6 +341,7 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(patch)
         self.addCleanup(stack.close)
 
+        # 讀圖每題會問讀字模型在不在；換成回 None＝沒有，不用連後端
         async def available_ocr():
             return None
         h.cog._document_images = SimpleNamespace(reader=SimpleNamespace(available_ocr=available_ocr))
@@ -508,7 +494,7 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
 
     def test_the_sponsor_thread_gets_the_same_document_rules_as_before_they_were_split(self):
-        """做檔規則拆成共用與乾爹串才有的之後，乾爹串組出來的字一個字都不變（期望值是拆開前那段原樣貼過來）。"""
+        """乾爹串組出來的做檔規則跟期望值那整段一字不差：共用的前兩條與最後一條，中間接乾爹串才有的那條（改上一份）。"""
         before_the_split = (
             "【做檔】\n"
             "1. 乾爹明講要檔（Word、PDF、簡報、文件、檔案）才用 make_document，不要主動做；沒講格式就做 Word。現在能做：Word；"
@@ -548,6 +534,7 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
             denied = lc._start_web_search("台北天氣", allowed=False)
             granted = lc._start_web_search("台北天氣", allowed=True)
             await asyncio.gather(*(task for task in (denied[3], granted[3]) if task is not None))
+        # 回的是 (模式, 關鍵字判斷, 要不要先查, 背景查詢的 task)
         self.assertEqual(("off", False, None), (denied[0], denied[2], denied[3]))
         self.assertEqual(("keyword", True), (granted[0], granted[2]), "授權表有給就照開關")
 

@@ -1,19 +1,13 @@
-"""商品與品項的模型、解析、畫面（services.community.shop_listing），以及舊格式的解析（上線匯入用）。
+"""商品與品項的模型、解析、畫面（`services.community.shop_listing`），以及上線匯入讀的舊格式。
 
 守的底線：
-  1. 價格欄：一個數字＝全額；「定金/尾款」（全形斜線也可以）＝定金＋尾款。類型與價格要對得上：
-     定金＋尾款要填兩個數字、一次付清只能填一個；預購與定金一定要有截止時間，要寫年份、要在未來、不能太遠。
-     批次新增不用選類型：價格有斜線就是定金＋尾款，填了截止就是預購；錯的行標出行號；一行寫出去再讀回來不走樣。
-     截止欄鎖住時（有人下單、已截止）沿用原本的時間，不再檢查是不是過了。
-  2. 資料庫的列轉成模型：已下單份數照算好的值、被刪的品項不出現、開始收尾款就算停收定金。
-  3. 下單檢查：已下架、品項被刪、已售完、預購截止、停收定金、數量超過剩餘都擋下並說明理由。
-  4. 下單明細：現在要付（定金、全額）與到貨後再付（尾款）分開算；價格指紋在金額或份數改了就變、順序不影響。
-  5. 顯示：給群友看的字是「品項」「供應方」「需求方」；狀態寫出定金、尾款、截止、預計交貨、延期次數；
-     不能買的價格劃掉、接灰底標籤；選單的 value 只有品項編號；全部都不能買時選單寫出原因。
-     供應方的名字連到他的 Discord 個人檔案。
-  6. 舊格式（上線前的商品貼文、訂單按鈕）讀得回同一份資料；訂單文字讀得出單價，份數對不上就不信。
-  7. 論壇標籤：買得到的預購或定金掛「預購中」、買得到的立即購買掛「現貨」（截止、開始收尾款、賣完都算買不到，
-     截止時間到了但排程還沒處理也算）；下架或整篇不接單都不掛。
+  - 價格要跟類型對得上：定金＋尾款填兩個數字、一次付清填一個；預購與定金要有截止，在未來、不能太遠
+  - 下單時買不到（被刪、售完、截止、停收定金、已下架）或超過剩餘數量都擋下，並說明理由
+  - 現在要付（定金、全額）與到貨後再付（尾款）分開算；價格指紋在金額或份數改了就變，確認時對不上就是改過價
+  - 舊格式（上線前的商品貼文、訂單按鈕）讀得回同一份資料；訂單文字的份數對不上就不信
+  - 論壇標籤只掛買得到的：截止時間到了但排程還沒處理也算買不到
+
+同檔另有價格欄與批次新增的解析、資料庫列轉模型、狀態文字與選單幾組。
 """
 
 import os
@@ -100,19 +94,21 @@ class PriceAndDraftTests(unittest.TestCase):
                 parse_draft("玩偶A", case["price"], "", case["cutoff"], kind=case["kind"], now=NOW)
 
     def test_locked_cutoff_keeps_the_original(self):
+        """有人下單或已截止後截止欄鎖住：沿用已經定好的截止時間，填的值與過期了沒都不看。"""
         past = NOW - timedelta(days=1)
         draft = parse_draft("玩偶A", "600/1300", "3", "2026/01/01", kind="deposit", now=NOW, min_limit=0,
                             keep_cutoff=past)
         self.assertEqual(draft.cutoff, past)
 
     def test_batch_infers_the_kind(self):
+        """批次新增不選類型：價格寫「定金/尾款」就是定金＋尾款，填了截止就是預購，都沒有是立即購買。"""
         drafts, errors = parse_batch(
             "60 月相｜30｜10｜\n\n玩偶A｜500/1300｜10｜2026/11/30\n6480 月相 | 3000 | 3 | 2026/10/20 23:59\n"
             "壞掉的行\n玩偶B｜500/1300｜｜", now=NOW)
         self.assertEqual([(d.name, d.kind) for d in drafts],
                          [("60 月相", "instant"), ("玩偶A", "deposit"), ("6480 月相", "preorder")])
         self.assertEqual(len(errors), 2)
-        self.assertTrue(errors[0].startswith("第 5 行"))
+        self.assertTrue(errors[0].startswith("第 5 行"))   # 行號照輸入框裡的算，空行也算一行
         self.assertTrue(errors[1].startswith("第 6 行"))   # 定金沒填截止
 
     def test_batch_line_round_trip(self):
@@ -126,6 +122,7 @@ class PriceAndDraftTests(unittest.TestCase):
 
 
 class ModelTests(unittest.TestCase):
+    """資料庫列轉模型，以及給群友看的狀態文字、貼文、論壇標籤、選單與用詞。"""
 
     def test_rows_become_the_model(self):
         row = ListingRow(id=500, owner_id=21, title="座姿玩偶", description="", unit="NT$", delivery="physical",
@@ -138,6 +135,7 @@ class ModelTests(unittest.TestCase):
             fields.update(overrides)
             return VariantRow(**fields)
 
+        # 最後一個參數是資料庫算好的已下單份數（品項編號 → 份數），taken 照它
         model = listing_from_rows(row, [variant_row(1, balance_started_at=NOW.isoformat()),
                                         variant_row(2, deleted=True), variant_row(3)], {1: 4, 3: 1})
         self.assertEqual([v.key for v in model.variants], [1, 3])
@@ -154,7 +152,7 @@ class ModelTests(unittest.TestCase):
         delayed = doll(cutoff=NOW - timedelta(days=1), cutoff_done=True, expected_at=LATER, delays=1)
         self.assertTrue(delayed.status(unit, NOW).startswith("已停收定金｜"))
         self.assertIn(f"預計 {LATER:%Y/%m/%d} 到貨（已延期 1 次）", delayed.status(unit, NOW))
-        rich = delayed.status(unit, NOW, rich=True)
+        rich = delayed.status(unit, NOW, rich=True)   # 貼文用的版本：買不到的劃掉，原因放灰底標籤
         self.assertTrue(rich.startswith("~~") and rich.endswith("`已停收定金`"))
         preorder = doll(kind="preorder", balance=None, cutoff=NOW - timedelta(hours=1))
         self.assertTrue(preorder.status(unit, NOW).startswith("預購已截止｜NT$500"))
@@ -201,6 +199,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(unavailable_text(mixed, NOW), "目前沒有可購買的品項")
 
     def test_wording(self):
+        """給群友看的字講「品項」「供應方」，不講「上架者」「買家」，也不把品項叫「商品」。"""
         model = listing(doll(1))
         said = [render_embed(model, "x", NOW).footer.text, render_embed(listing(), "x", NOW).fields[0].value]
         with self.assertRaises(ShopError) as caught:
@@ -265,11 +264,13 @@ class LegacyFormatTests(unittest.TestCase):
 
     def test_old_listing_post(self):
         cutoff = int(LATER.timestamp())
+        # 舊選項的 value：編號:價格:上限:已下單:截止(epoch):已截止
         options = [SimpleNamespace(label="60 月相", value="1:30:10:4::0"),
                    SimpleNamespace(label="6480 月相", value=f"3:3000::1:{cutoff}:1"),
                    SimpleNamespace(label="讀不懂", value="壞掉")]
         embed = SimpleNamespace(title="月相代儲", description="說明",
                                 image=SimpleNamespace(url="https://cdn.discordapp.com/x/item_1.png?ex=1"))
+        # 管理按鈕的 custom_id 帶供應方、下一個編號、幣別（網址編碼）；按鈕停用＝已下架
         message = self.message([SimpleNamespace(custom_id="shop:buy:500", options=options),
                                 SimpleNamespace(custom_id="shop:manage:21:4:NT%24", disabled=True)], embed=embed)
 

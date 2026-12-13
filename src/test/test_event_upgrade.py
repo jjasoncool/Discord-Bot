@@ -1,15 +1,12 @@
-"""活動排程副作用層：建立 / 升級 / 指紋遷移 的行為測試。
+"""活動排程的建立、升級、指紋遷移（`services.events.event_scheduler`）：同一活動不重複發，後到的好來源能補完整。
 
-守的是「確保活動不會重複發，且後到的更好來源能把既有活動補完整」這件事：
-  - 同一活動被不同來源二度報導 → 升級既有活動，不再建第二個
-  - 匯總帖先到（無圖）、FB 專屬貼文後到（有圖）→ 封面與描述都補上（實測相隔 7~28 天）
-  - 後到的來源內容比較差 → 不准把既有內容洗掉
-  - 官方改期（同活動名、區間重疊）→ 改既有活動的時間，不新建
-  - 不同檔期（同活動名、區間不重疊）→ 各自建，不可誤併
-  - 活動已被使用者從 Discord 刪掉 → 不重建
+守的底線：
+  - 同一活動被別的來源再報導、官方改期（同名、區間重疊）都改既有活動，不新建；不同檔期（區間不重疊）各自建
+  - 後到的來源能補封面與更完整的描述；比較差的不准洗掉既有內容，已有的封面不換
+  - 從 Discord 刪掉的活動不重建（只有 `/resend_article` 能重建）；已結束的不重建也不改
+  - 抓活動暫時失敗不當成被刪；寫紀錄失敗不刪已建的活動、不往外丟
 
-執行：
-    cd src && python -m unittest test.test_event_upgrade -v
+同檔另有指紋遷移、描述長度上限幾組。Discord 與狀態資料庫是假的。
 """
 
 import os
@@ -98,6 +95,8 @@ class FakeScheduledEvent:
 
 
 class _FakeResponse:
+    """discord 的 HTTPException／NotFound 建構時要讀回應的 status 與 reason。"""
+
     status = 404
     reason = "Not Found"
 
@@ -227,6 +226,8 @@ class FakeStateDB:
 
 
 class _StubResolver:
+    """換掉讀 articles.db 的版本更新時刻：這檔的公告都寫絕對時間，一律回查不到。"""
+
     def refresh(self):
         pass
 
@@ -242,6 +243,7 @@ class SchedulerCaseBase(unittest.IsolatedAsyncioTestCase):
         self.guild = FakeGuild()
         self.bot = FakeBot(self.guild)
         self.db = FakeStateDB()
+        # 指紋遷移一個行程只跑一次（模組層級的旗標）：每個測試重來，才會對這次的假資料庫跑
         ES._fp_migration_done = False
 
     async def run_post(self, text, *, source="article", source_id="1",
@@ -278,7 +280,7 @@ class CreateTests(SchedulerCaseBase):
         await self.run_post(POST_WITH_BODY)
         self.assertEqual(len(self.guild.created), 1)
         desc = self.guild.created[0]["description"]
-        self.assertIn("這是一場針對能力多樣性的開放式測試", desc)      # 方案3：活動段落片段
+        self.assertIn("這是一場針對能力多樣性的開放式測試", desc)      # 描述帶活動段落的片段
         self.assertIn("公告出處：https://discord.com/x/y/z", desc)
         self.assertIn("官方原文：https://official/detail/1", desc)    # 站內訊息只有前段，全文在官網
 
@@ -317,7 +319,7 @@ class UpgradeTests(SchedulerCaseBase):
         self.assertEqual(row["source"], "fb")
 
     async def test_better_source_upgrades_cover_and_description_together(self):
-        """後到的來源同時有圖又有更完整的片段 → 封面與描述一起補（使用者要的「都更新」）。"""
+        """後到的來源同時有圖又有更完整的片段 → 封面與描述一起補。"""
         await self.run_post(POST_NO_BODY, source="article", source_id="5340")
         event_id = list(self.db.rows.values())[0]["discord_event_id"]
         await self.run_post(POST_LONG_BODY, source="fb", source_id="807", image=b"cover")
@@ -609,6 +611,7 @@ class FingerprintMigrationTests(unittest.IsolatedAsyncioTestCase):
                          "群聲共振模擬域")
 
     async def test_collision_keeps_both_rows_and_reports(self):
+        # 正式公告與預告帖各留了一列；預告帖那列遷移後算出的指紋跟正式公告那列一樣
         self._add("群聲共振模擬域|202608221000|202609291159", "[群聲共振模擬域]戰鬥活動",
                   "2026-08-22 10:00", "2026-09-29 11:59", 111)
         self._add("活動預告<群聲共振模擬域>戰鬥活動即將開啟|202608221000|202609291159",
@@ -658,7 +661,10 @@ class FingerprintMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已結束", "\n".join(caught.output))
 
     async def test_failed_migration_is_retried_and_blocks_creation(self):
-        """遷移沒跑成功就不可以往下建活動 —— 拿新指紋去比對未遷移的舊列 = 舊活動整批重建。"""
+        """遷移失敗要往外丟、不標成做過，下次才會重試。
+
+        呼叫端接到例外就整輪不建活動（這裡沒驗）：拿新指紋比對沒遷移的舊列＝舊活動整批重建。
+        """
         class Broken(FakeStateDB):
             async def list_created_events(self):
                 raise RuntimeError("db locked")

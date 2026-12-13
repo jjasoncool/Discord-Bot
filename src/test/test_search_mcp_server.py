@@ -1,36 +1,14 @@
-"""MCP server（`llm/mcp_server.py`）：情報搜尋包給 LLM 客戶端的那一層。
+"""MCP server（`llm/mcp_server.py`）：情報搜尋、網路搜尋、讀網頁包給 LLM 客戶端的那一層。
 
 守的底線：
-  - 情報只開兩個工具：`search` 與 `fetch`（工具少，模型才選得準；加來源不加工具）；另有給 Hermes 的網路搜尋
-    （`internet_search`）與讀網頁（`read_webpage`），/askai 與插話讀清單時濾掉（工具表上 bot 自己的工具輪沒有同名的）
-  - 讀網頁：只收公開網路上的 http、https 網址（不合格的連問都不問），抓取只走 `safe_fetch.fetch`＋`public_only_session`
-    （每一跳照預設的 `public_url` 檢查、大小上限、截斷）、帶跟夜間查證網頁佐證同一份的瀏覽器標頭（`browser_headers`）；只讀網頁與純文字；回標題、
-    轉址後的網址、內文，截到 `webpage_max_chars` 並標 truncated；抓不到、不是網頁都回可讀的原因；網址裡的群友名字
-    照讀網頁自己的 `webpage_name_check` 記下或擋（/askai 的 `name_check` 管不到），文章編號、日期這類長數字不算；
-    解析在別的執行緒（大網頁要算一兩秒，不能卡住 search-mcp 的其他查詢）
-  - 網頁轉文字：拿掉腳本、表單的按鈕與選項、導覽列、頁首頁尾；包在 <form> 裡的內容照留（ASP.NET 的網頁整頁包在
-    裡面）；編碼照 Content-Type 或 meta，截斷時半個字拿掉、不把整頁猜成別的編碼；同一層有上萬個區塊（PTT 熱門文的
-    推文）也只花線性的時間（公告轉文字走同一套）
-  - 網路搜尋：走 /askai 同一份網搜工具（路由、結果格式一樣）；查詢字有群友名字照 `name_check` 記下或擋，
-    bot 還沒匯出名字片段時也當成有問題；說明裡要求 query 只放 2～3 個詞（Hermes 讀不到 /askai 的規則檔）
-  - Claude 網搜備援：SearXNG 壞了才經 bot 的網搜轉送打（金鑰是 search-mcp 專用的 `search_relay_key`，只有通知的共用
-    密鑰不算；金鑰或網址沒設就不用）；bot 回 402 的那句
-    交給模型、其他錯誤照 SearXNG 原本的錯誤；bot 帶號碼牌來（MCP `_meta`）時不查 SearXNG、號碼牌放進轉送的標頭、
-    結果原樣交回 bot
-  - `sources` 能選的值由來源登記表產生，跟 `services.search.SOURCES` 永遠一致
-  - 每筆結果都標明來源、是否官方、連結，模型才能分開講官方與玩家說法並附連結
-  - 參數錯（不認得的來源、沒有的 id）要把**可讀的原因**送回模型，讓它改參數重試
-  - 讀全文還有下一頁時（`page_note`）講後面還沒讀的是內文（還有幾頁、下一頁的 page）還是只剩推文、留言，排在 text
-    前面（客戶端照欄位順序交給模型）；最後一頁、只有一頁的不講
-  - 模型給了使用者的原句（`question`），重新排序要讀到原句，不是拆過的關鍵字
-  - 搜尋的查詢字與原句、讀網頁的網址只記在 DEBUG，INFO 只留筆數、耗時、原因那行摘要（乾爹串、/askai 高階經 Hermes
-    查的字也從這裡過，串的內容不進正式的 log）
-  - 常駐模式（`--http`）：聽設定的 port、開背景工作（定期同步、每日維護）；只接受本機與 docker 服務名稱的 Host
-    （防 DNS rebinding）；收到停止訊號後還開著的連線最多等 `mcp_shutdown_grace_seconds`（Claude Code 的 MCP 客戶端
-    一直連著，沒有上限會等到 Docker 10 秒後 SIGKILL）；stdio 模式不開背景工作
+  - 情報只開 `search`、`fetch` 兩個工具：工具少模型才選得準，加來源不加工具
+  - 讀網頁只抓公開網路的網址、只走 `safe_fetch`；搜尋的查詢字、讀網頁的網址有群友名字照設定記下或擋
+  - Claude 網搜備援只在 SearXNG 壞了才經 bot 的轉送打，只認 search-mcp 專用的金鑰（通知的共用密鑰不算）
+  - 查詢字、原句、網址只記在 DEBUG：乾爹串經 Hermes 查的字也從這裡過，不進正式的 log
+  - 常駐模式只接受本機與 docker 服務名稱的 Host（防 DNS rebinding）
 
-執行：
-    cd src && python -m unittest test.test_search_mcp_server -v
+同檔另有參數錯回可讀的原因、讀全文分頁提示、網頁轉文字、停機等待幾組。
+網路與 Claude 是假的，索引建在暫存資料夾。
 """
 
 import contextlib
@@ -80,6 +58,8 @@ def _find_enums(schema) -> list[list]:
 
 
 class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
+    """經 MCP 叫各個工具：工具清單、情報搜尋與讀全文、網路搜尋與它的 Claude 備援。"""
+
     def setUp(self):
         super().setUp()
         self.db.article(4930, "巡迴演唱會台北站", "<p>演出場館在桃園會展中心</p>")
@@ -199,6 +179,7 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         self.assertIn(list(SOURCES), _find_enums(schema["properties"]["sources"]))
 
     async def test_search_results_are_labeled_with_source_and_link(self):
+        """每筆標來源、是否官方、連結：模型才分得開官方與玩家的說法，也附得出連結。"""
         result = await mcp_server.server.call_tool("search", {"query": "桃園會展中心"})
 
         results = {r["id"]: r for r in result.structured_content["results"]}
@@ -260,6 +241,7 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("推文", notice, "公告沒有推文就不提")
 
     async def test_bad_arguments_come_back_as_readable_reasons(self):
+        """原因要送回模型：看得懂哪裡錯，它才會改參數重試。"""
         for name, args, reason in (
             ("fetch", {"id": "telegram:1"}, "沒有這份文件"),
             ("fetch", {"id": "ptt:M.1.A.001", "page": 9}, "頁數超出範圍"),
@@ -304,6 +286,7 @@ class HttpModeTests(unittest.TestCase):
         options.pop("host")
         headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
         port = SEARCH_SETTINGS.mcp_port
+        # 最後一個開頭像本機位址、其實是外面的網域：不能只比前綴
         for host, ok in ((f"127.0.0.1:{port}", True), (f"localhost:{port}", True), (f"search-mcp:{port}", True),
                          (f"evil.example:{port}", False), (f"127.0.0.1.evil.example:{port}", False)):
             with self.subTest(host=host):
@@ -322,6 +305,7 @@ class HttpModeTests(unittest.TestCase):
         config = Server.call_args.args[0]
         self.assertEqual(config.port, SEARCH_SETTINGS.mcp_port)
         self.assertEqual(config.host, "0.0.0.0")   # 容器裡要聽所有介面，compose 才轉得進來
+        # 停機時還開著的連線最多等這麼久：MCP 客戶端一直連著，沒上限會等到 Docker 10 秒後強制砍掉
         self.assertEqual(config.timeout_graceful_shutdown, SEARCH_SETTINGS.mcp_shutdown_grace_seconds)
         self.assertGreater(SEARCH_SETTINGS.mcp_shutdown_grace_seconds, 0)
 
@@ -336,6 +320,7 @@ class HttpModeTests(unittest.TestCase):
 
 
 
+# 一般網頁的樣子：內文在 <main> 裡，外面有選單、導覽、廣告、頁尾，裡面夾著表單按鈕與側欄
 PAGE = """<html><head><meta charset="utf-8"><title>鳴潮 3.8 版本  前瞻</title><style>.a{color:red}</style>
 <script>alert("x")</script></head><body>
 <header>網站選單 首頁 論壇</header><nav>導覽 上一頁</nav><div class="ad">熱門推薦 廣告</div>
@@ -346,6 +331,8 @@ PAGE = """<html><head><meta charset="utf-8"><title>鳴潮 3.8 版本  前瞻</ti
 
 
 class FakeSession:
+    """代替 public_only_session 開的連線：只要能 async with，抓取由假的 fetch 接手。"""
+
     async def __aenter__(self):
         return self
 
@@ -378,7 +365,7 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reads_the_main_text_through_the_safe_fetch(self):
         with self.assertLogs(mcp_server.logger, "INFO"):
-            page = await self.read("https://gamer.com.tw/r")
+            page = await self.read("https://gamer.com.tw/r")   # 會轉址：回的網址要是 setUp 裡的 final_url
         self.assertEqual((page["url"], page["title"], page["truncated"]),
                          ("https://forum.gamer.com.tw/C.php?bsn=74934&snA=1", "鳴潮 3.8 版本 前瞻", False))
         self.assertEqual(page["text"], "3.8 版本前瞻\n2026-11-20\n新角色 莉莉 登場\n卡池\n11/20")
@@ -421,6 +408,7 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
                  (Fetched(b"\x89PNG", status=200, content_type="image/png"), "不是網頁"))
         for reply, reason in cases:
             self.reply = reply
+            # 抓不到的（沒有 data）才記一行 INFO；拿到了卻不是網頁的不記
             with self.subTest(reason=reason), self.assertRaises(ToolError) as ctx, \
                     self.assertLogs(mcp_server.logger, "INFO") if reply.data is None else contextlib.nullcontext():
                 await self.read()

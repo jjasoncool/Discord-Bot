@@ -1,67 +1,19 @@
-"""Claude 做檔實測：用官方的 pptx、docx、pdf 技能加程式執行，把一份寫死的範例報告做成檔案，量做一份要送幾次、
-花多少、多久、成品長怎樣，以及下載、刪除 Anthropic 那份的流程對不對。
+"""Claude 做檔實測：用官方的 pptx、docx、pdf 技能加程式執行，把寫死的範例報告做成檔案，
+量一份要送幾次、花多少、多久、成品長怎樣，以及下載、刪除 Anthropic 那份的流程對不對。
 
-架構定位：手動執行的整合測試（`test/integration`，不進啟動 gate）。下層：`services.llm_proxy.ClaudeRelay`（上游網址、
-  挑工作區金鑰、連線：bot 轉送打 Anthropic 用的同一份）、`services.claude_usage`（預扣、結算、計價）、
-  `services.llm_service.claude_input_tokens`（預扣的輸入估計）、`sys_settings.llm_settings`（Claude 清單與單價）、
-  `sys_settings.paths.LOGS_DIR`（產出放哪）。送原始 HTTP、不 import anthropic（全專案只有 `llm.client.anthropic_client` 可以）。
+守的底線：
+  - 預設只印請求、不連網；`--send` 才送，`claude_mode` 每次送出前都再查一次，中途關掉就不再送
+  - 花費記進正式的用量帳（乾爹工作區、群主名下），用掉的是這期的 Claude 總額；中途斷掉的照偏高估計記
+  - 累計花費加這次的估計超過 `--max-usd` 就不送，串流中途照估計超過也關連線；伺服器已開始的那一步擋不掉
+  - 下載完或失敗都立刻刪掉 Anthropic 那份；例外、Ctrl-C 也先刪完才結束，KILL 不會清檔
+  - 程式執行容器的時間費不進用量帳：每月有免費時數，用完才照時間計價
 
-執行（容器內）：
-    docker exec -w /app discord-bot python -m test.integration.it_claude_document            # 只印要送的請求，不連網
-    docker exec -w /app discord-bot python -m test.integration.it_claude_document --send     # 真的送，會花錢
-  `--pdf` 多做一份 PDF；`--only pptx|docx|pdf` 只做一份；`--effort low|medium|high` 指定思考強度（不給＝模型預設）；
-  `--max-tokens` 預設 `MAX_TOKENS`、最多 `MAX_TOKENS_CEILING`；`--max-usd` 只能往下調；`--no-cache` 不開自動快取；
-  `--tool-version`、`--api-version` 換程式執行工具與 API 的版本，`--beta` 加 anthropic-beta 標頭（第一次送回 400 時照錯誤
-  訊息換另一個官方版本或加標頭試）。
-  真的送時一份檔最多跑 `DOC_SECONDS` 秒，兩三份加下載可能超過半小時：放背景跑，不要在前景等到被砍。docker exec 沒帶 -t
-  不轉送訊號，中斷 docker exec 不會停掉容器裡的行程；開始時會印出行程編號與停止指令（`docker exec discord-bot sh -c
-  'kill -INT <行程編號>'`）。INT、TERM、HUP 都會停止送出、刪掉 Anthropic 上的檔、寫完摘要才結束，只送一次就好（清檔途中
-  再收到 INT 會直接中斷清檔）；KILL 不會清檔，Anthropic 上做到一半的檔與那一輪的預扣都會留著。
+產出在 `LOGS_DIR/claude_document_test/<時間>/`，不覆寫已有的檔、不寫金鑰與標頭。
 
-介面：
-- `main(argv)`：照參數印出請求（預設）或真的送，回結束碼。
-- `build_body(kind, ...)`：一份檔第一次送出的請求本文（模型、技能、工具、提示都在這裡定）。
-- `StreamedMessage`：把串流事件接回一則完整的回應（續跑時要原樣送回）。
-- `inspect_file(path)`：成品的粗略檢查（頁數、檔案裡指定的中文字型、有沒有混進 Big5 以外的字）。
-- `--no-self-check`：題目最後加一段「做完直接存檔交出、不轉圖或渲染檢查」（三種檔都加；題目裡提到轉圖的句子拿掉）；
-  它還是要把圖讀進來時（`render_hit`），在那個工具呼叫跑之前就關連線、記 `aborted="render_guard"`、不續跑。
-- `--max-steps N`：一份檔最多讓伺服器跑幾步工具（數串流裡 `server_tool_use` 區塊的開頭，續跑接著算），第 N+1 步一開始就關連線、不續跑。
-- `--max-usd`：送出前照最壞情況擋；串流中每收完一個區塊再照 `interrupted_usage` 估到目前為止的花費，加上已花的超過就關連線、
-  記 `aborted="usd_cap"`、不續跑。
-
-規則：
-- 預設只印、不連網、不碰用量帳；真的送要帶 `--send`，而且總開關 `claude_mode` 要是 on、要有群主 id 與乾爹工作區的金鑰。
-  `claude_mode` 每次送出前都再查一次，中途關掉就不再送。
-- 每份檔續跑最多 `MAX_ROUNDS` 輪、最多 `DOC_SECONDS` 秒，剩不到 `MIN_ROUND_SECONDS` 秒就不開新的一輪；每次送出前照正常路徑
-  預扣（乾爹工作區、群主名下、功能 `FEATURE`），累計花費加上這次的估計超過 `--max-usd`（最多 `MAX_USD`）就不送；串流中途
-  照估計超過也關連線。關掉之前伺服器已經開始的那一步擋不掉，實際仍可能超過。用量帳寫不進去就不再送。
-- 回應裡出現的檔案編號都記下；下載完（或下載失敗）立刻刪掉 Anthropic 那份，刪完再查一次確認不在了。任何例外、Ctrl-C
-  都在結束前把還沒刪的刪掉，刪不掉的編號印出來；最後列一次這個工作區在這次開始之後建的檔案，只列、不刪（可能是別處建的）。
-- 產出寫在 `LOGS_DIR/claude_document_test/<時間>/`：資料夾 700、檔案 600、不覆寫已有的檔；不寫金鑰與標頭。
-
-例外與決策：
-- 用串流：伺服器那邊一次請求會自己跑好幾輪程式，非串流的連線可能好幾分鐘沒有資料，會撞到轉送連線「等下一塊資料」的
-  上限；串流中間有 ping。代價是要自己把事件接回完整的回應，接不起來的事件記在那一輪的 `stream_problems`。
-- 預設不帶 beta 標頭：官方程式執行頁寫三個工具版本都不用，技能、Files API 也已正式；但內建的 API 說明仍寫要帶
-  `code-execution-2025-08-25`，兩邊說法不同，所以留 `--beta` 當備案、不必改程式。
-- 輸出上限用完（`max_tokens`）不續跑：這顆模型不收結尾是 assistant 的請求（預填），截斷的區塊（沒有簽章的思考、參數沒寫完的
-  工具呼叫）也不能原樣送回，刪掉又算改了歷史；只記下來、印出提示，照提示加大上限或降低思考強度再跑。
-- 預扣照最壞情況估：伺服器那邊一次請求最多自己跑 `SERVER_LOOP_ITERATIONS` 輪，每輪都把整段內容重讀一次；開快取時第一輪
-  照全價、其餘照快取讀的價，關快取全部照全價；再加每輪新長的內容 `LOOP_INPUT_ALLOWANCE`，而且不低於上一輪實際花的
-  （內容只會越來越長）。工具結果裡的圖（標了圖片格式的區塊）照一張圖算，不把 base64 當文字。
-- 預扣、結算跟轉送端點同一套：HTTP 錯誤、連線斷掉又沒收到用量都撤銷；收到最後的用量照收到的結算；回應結束了卻沒有用量
-  （含送出後被 Ctrl-C）照輸入的估計結算。
-- `--no-self-check` 時工具呼叫一收齊參數就照 `render_hit` 比對，不等結果回來：貴的是把圖讀進模型（看圖那一步的快取寫入
-  一次約 1～2 美元，之後每一步重讀），結果回來時伺服器可能已經在讀了，再擋就晚了。只擋把圖讀進來的寫法，轉檔本身（soffice
-  轉 PDF、montage 拼圖）不擋：不花錢，交件那一步常跟轉檔寫在同一個指令裡，擋了就沒有成品。
-- 串流中途也照花費擋，不只靠步數：它不聽話自己去看圖時，一張圖的結果就是幾十萬字元的 base64，之後每一步都重讀，幾步內就能
-  花掉好幾美元。看圖的結果收到時伺服器可能已經在跑下一步，那一步的讀取擋不掉，估計裡照讀過一次算。
-- 只收到開頭的用量、沒收到最後的（`--max-steps`、`--max-usd` 關掉連線、中途斷線、Ctrl-C）照 `interrupted_usage` 的偏高估計
-  結算，那一輪標 `cost_estimated`：開頭的用量只算到伺服器跑的第一步，照它結算會少記好幾步。輸出照上限算，因為思考不串回來
-  （只有簽章），看得到的字估不出輸出；串回來的內容每個字元算一個 token，因為看圖的結果是整段 base64，計費約一個字元一個
-  token。連線關掉後伺服器那邊是不是立刻停、停在哪，以 Anthropic 後台為準。
-- 程式執行容器的時間費不進用量帳（帳裡沒有這一欄）：每個組織每月有免費時數，用完才照時間計價；summary 另列用完時的上限。
-- 開自動快取（請求頂層 `cache_control`）：續跑時整段歷史重送，伺服器那邊每一輪也會重讀前面的內容。
+執行（容器內；`--send` 會花錢、一份最多 `DOC_SECONDS` 秒，放背景跑；中斷 docker exec 停不掉，用第三行停）：
+    docker exec -w /app discord-bot python -m test.integration.it_claude_document           # 只印要送的請求
+    docker exec -w /app discord-bot python -m test.integration.it_claude_document --send    # 真的送
+    docker exec discord-bot sh -c 'kill -INT <行程編號>'   # 只送一次；編號開始時會印
 """
 from __future__ import annotations
 
@@ -114,7 +66,7 @@ MIN_ROUND_SECONDS = 180
 MAX_TOKENS = 40_000
 #: `--max-tokens` 最多能調到多少：官方對長的工具回合建議從這個數起跳，預設不用是為了預扣不要太大
 MAX_TOKENS_CEILING = 64_000
-#: 這次實測累計最多花幾美元（開工前講好的是一到兩美元）
+#: 這次實測累計最多花幾美元；`--max-usd` 只能往下調
 MAX_USD = 2.0
 #: 伺服器那邊一次請求最多自己跑幾輪（到了就回 pause_turn）；每輪都把整段內容重讀一次
 SERVER_LOOP_ITERATIONS = 10
@@ -244,8 +196,10 @@ def build_body(kind: str, *, model: str, tool_version: str, max_tokens: int, eff
         "messages": [{"role": "user", "content": [{"type": "text", "text": task_prompt(kind, self_check=self_check)}]}],
         "tools": [{"type": tool_version, "name": "code_execution"}],
         "container": {"skills": [skill_ref(kind)]},
+        # 用串流：伺服器一次請求會自己跑好幾輪程式，不串流的連線可能好幾分鐘沒資料、撞到等下一塊資料的時限；串流中間有 ping
         "stream": True,
     }
+    # 自動快取：續跑時整段歷史重送，伺服器那邊每一輪也會重讀前面的內容
     if cache:
         body["cache_control"] = {"type": "ephemeral"}
     if effort:
@@ -381,11 +335,13 @@ class StreamedMessage:
         elif kind == "content_block_stop" and isinstance(data.get("index"), int):
             self._close(data["index"])
             block = self.blocks.get(data["index"]) or {}
+            # 參數一收齊就比對、不等結果：貴的是把圖讀進模型，結果回來時伺服器可能已經在讀了
             if self.render_guard and block.get("type") == "server_tool_use":
                 self.render_reason = render_hit(block)
                 if self.render_reason:
                     self.aborted = "render_guard"
                     return
+            # 不只靠步數擋：模型自己去看圖時，一張圖的結果就是幾十萬字元的 base64，之後每一步都重讀，幾步就能花掉好幾美元
             if self._cost_so_far is not None and self.usd_left is not None and self.start_usage:
                 self.estimate_usd = self._cost_so_far(self)
                 if self.estimate_usd > self.usd_left:
@@ -482,6 +438,7 @@ def final_text(content: list[Mapping[str, Any]]) -> str:
 
 #: `--no-self-check` 時擋下「把圖讀進模型」的工具呼叫：text_editor 看這些副檔名的檔，或 bash 指令的同一段裡同時有印出檔案內容的
 #: 指令和這些副檔名（不分大小寫、子字串比對）
+#: 轉檔本身（soffice 轉 PDF、montage 拼圖）不擋：不花錢，交件那一步常跟轉檔寫在同一個指令裡，擋了就沒有成品
 IMAGE_READ_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".pdf")
 IMAGE_DUMP_WORDS = ("base64", "xxd", "od ", "cat ")
 #: 「同一段」照換行、;、&&、||、| 切：整個指令一起比會把 `cat > build.py <<'EOF'` 寫腳本、另一行轉出 .pdf 的組檔步驟也擋掉
@@ -524,12 +481,14 @@ def interrupted_usage(stream: StreamedMessage, body: Mapping[str, Any], model: s
         reads = sum(1 for position in results if position >= index)
         if not reads:
             continue
+        # 看圖的結果是整段 base64，計費約一個字元一個 token
         chars = len(json.dumps(block, ensure_ascii=False))
         if cache:
             written += chars
             reread += chars * (reads - 1)
         else:
             uncached += chars * reads
+    # 輸出照上限算：思考不串回來（只有簽章），看得到的字估不出輸出
     output = max(int(body["max_tokens"]), start.output_tokens)
     part = UsagePart(model, input_tokens=start.input_tokens * steps + uncached,
                      cache_read_tokens=start.cache_read_tokens * steps + reread,
@@ -845,6 +804,7 @@ async def make_document(run: Run, doc: dict[str, Any], *, model: str, tool_versi
             if stream is None or not record.get("ok"):
                 doc["stop"] = record.get("error_kind") or "incomplete"
                 break
+            # 不續跑：截斷的區塊（沒簽章的思考、沒寫完的工具參數）不能原樣送回，刪掉又算改歷史；結尾不是完整的工具呼叫，接回去就是預填，模型也不收
             if stream.stop_reason == "max_tokens":
                 doc["stop"] = "max_tokens"
                 doc["hint"] = (f"輸出上限 {max_tokens} 用完、沒有續跑：沒拿到成品就加大 --max-tokens"
@@ -1091,6 +1051,7 @@ def _parse(argv: Optional[list[str]]) -> argparse.Namespace:
                         help="一份檔最多讓伺服器跑幾個工具呼叫（續跑接著算），第 N+1 個開始時關連線；不給＝不限")
     parser.add_argument("--tool-version", choices=TOOL_VERSIONS, default=TOOL_VERSIONS[0])
     parser.add_argument("--api-version", default=API_VERSION)
+    # 備案：官方說明對要不要帶 beta 標頭說法不一，第一次送回 400 時照錯誤訊息加，不必改程式
     parser.add_argument("--beta", action="append", default=[], metavar="NAME",
                         help="加一個 anthropic-beta 標頭值（可重複）；預設不帶")
     args = parser.parse_args(argv)

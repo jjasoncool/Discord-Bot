@@ -1,15 +1,12 @@
 """照官網公告校正圖上讀出來的名稱（`llm.retrievers.images.names`）。
 
 守的底線：
-  - 只差一個字、補回的字很罕見、官網用括號標過的名稱才改；改完回報改了哪些
-  - 意思不同的常用詞不能被改掉（補回的字是常用字就不改）
-  - 公告裡出現過的詞、被數字切開的片段、候選不只一個的都不動
+  - 只差一個字、補回的字罕見、官網用括號標過的名稱才改：補回常用字會把意思不同的詞改掉
+  - 公告裡出現過的詞、候選不只一個的不動
   - 讀不到官網公告時原文照回，不往外丟
-  - 官網公告沒變就不重讀；隔一段時間才再看一次
-  - 圖上寫滿幾千個詞也不會每個詞都掃一遍公告全文（只掃最後剩下的候選）
+  - 圖上寫滿幾千個詞也只拿剩下的候選去掃公告全文
 
-執行：
-    cd src && python -m unittest test.test_image_names -v
+同檔另有公告多久重讀一次一組。
 """
 import os
 import sqlite3
@@ -45,6 +42,7 @@ def make(corpus=CORPUS, **kwargs):
     calls = []
 
     def load(previous):
+        # 照上次讀到的版本問：還是 v1 回 None（沒變，沿用名稱表），不然回（版本, 公告全文）
         calls.append(previous)
         return None if previous == "v1" else ("v1", corpus)
 

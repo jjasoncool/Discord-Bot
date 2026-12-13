@@ -1,18 +1,12 @@
 """網路搜尋的評估程式（`llm/retrievers/web/eval/evaluate.py`）與它用來比對網址的 `searxng.url_key`。
 
 守的底線：
-  - 考卷每題要有工具認得的題目類型、查詢字、對題條件（hosts、terms 或 expect_answer），缺了讀考卷時就報錯
-  - 對題：網域落在 hosts（子網域也算、別的網域結尾剛好一樣不算），或標題加摘要含 terms 的每一個詞（全形半形、大小寫不分）；
-    名次從 1 開始；新的只算日期在 fresh_days 內而且對題的；同一頁（url_key 相同）第二次出現算一筆重複
-  - 每題走 `WebSearchTools`（和 /askai、插話、search-mcp 同一條路），不接 Claude 備援；題與題之間至少停 3 秒，
-    給更小的也照 3 秒；第一題前不停
-  - 總表是題數：對題@k 只算看網頁的題、網站@5 只算給了 hosts 的題、答案只算天氣匯率、有新的只算給了 fresh_days 的題
-  - url_key：http／https、www.、結尾斜線、錨點、追蹤參數、百分比編碼不算不同；論壇文章編號這類查詢參數算不同
+  - 每題走 `WebSearchTools`（和 /askai 同一條路），不接 Claude 備援：不花錢，量到的也才是 SearXNG 本身
+  - 題與題之間至少停 3 秒，給更小的也一樣：引擎看到連發會要真人驗證或限流
+  - 對題只看字面：網域落在考卷給的網站，或標題加摘要含每個指定的詞
+  - `url_key`：同一頁換個寫法算同一個；論壇文章編號這類查詢參數算不同頁
 
-hermetic：假的網路搜尋，不打 SearXNG。
-
-執行：
-    cd src && python -m unittest test.test_web_search_exam -v
+同檔另有讀考卷的格式檢查、總表的計數。網路搜尋是假的，不打 SearXNG。
 """
 import json
 import os
@@ -82,8 +76,8 @@ class JudgeTests(unittest.TestCase):
     def test_relevance_by_host_or_by_every_term(self):
         question = {"qid": "g01", "kind": "general", "query": "q", "hosts": ["gamer.com.tw"], "terms": ["莉莉", "配隊"]}
         payload = {"results": [item("https://notgamer.com.tw/1", title="莉莉"),             # 網域結尾一樣但不是
-                               item("https://x.example/2", title="ＬＩＬＩ 莉莉", snippet="配隊推薦"),
-                               item("https://forum.gamer.com.tw/3")]}
+                               item("https://x.example/2", title="ＬＩＬＩ 莉莉", snippet="配隊推薦"),   # 兩個詞分在標題與摘要
+                               item("https://forum.gamer.com.tw/3")]}                                    # 子網域也算
         result = ev.judge(question, payload, now=NOW, elapsed_ms=12.0)
         self.assertEqual((result.rank, result.host_rank, result.host_checked), (2, 3, True))
         self.assertEqual([r["relevant"] for r in result.returned], [False, True, True])
@@ -156,6 +150,8 @@ class RunExamTests(unittest.IsolatedAsyncioTestCase):
                    result("w1", "weather", answered=True),
                    result("c1", "currency", answered=False, error="沒回應")]
         s = ev.summarize(results)
+        # 每項只算自己那種題：看網頁的 g1、g2、n1，給了網站的 g1、g2，答案題 w1、c1，有新的只有 n1
+        # dated_share：15 筆結果裡 6 筆有日期
         self.assertEqual((s["n"], s["pages_n"], s["hit@1"], s["hit@5"]), (5, 3, 1, 2))
         self.assertEqual((s["hosts_n"], s["host@5"], s["answers_n"], s["answered"]), (2, 1, 2, 1))
         self.assertEqual((s["fresh_n"], s["fresh"], s["dated_share"], s["duplicates"], s["errors"]), (1, 0, 0.4, 2, 1))

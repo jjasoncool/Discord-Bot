@@ -32,6 +32,7 @@ class PostToChannelTests(unittest.TestCase):
     def setUp(self):
         self.quiet = discord.AllowedMentions.none()
         self.view = object()
+        # 補送附件時每批之間停半秒，測試不真的等
         sleep = mock.patch.object(discord_content.asyncio, "sleep", new=mock.AsyncMock())
         sleep.start()
         self.addCleanup(sleep.stop)

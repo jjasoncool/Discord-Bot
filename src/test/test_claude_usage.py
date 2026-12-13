@@ -1,41 +1,14 @@
 """Claude 的用量帳與額度（`services/claude_usage.py`）。
 
 守的底線：
-  - API 的 usage 轉成一段用量：快取寫入有分 5 分鐘、1 小時就照分，沒分全算 5 分鐘；細項加起來比總數少時差額照補
-    （只有 1 小時有數字補 1 小時，其他補 5 分鐘），比總數多照細項；網搜次數；缺的欄位當 0
-  - 計價照每段實際跑的模型（官方換手時一次呼叫有好幾段）：輸入、快取讀、快取寫（5 分鐘、1 小時）、輸出各照各的價，
-    網搜每次 0.01 美元；價目表沒有那顆模型就丟錯，不當成 0。預扣的估計輸入照沒有快取算、輸出照上限算
-  - 一期從結算日 00:00 起算：結算日還沒到算上一期；小月沒有那一天用月底；跨年接得上；結算日沒設或寫錯當成 1 號；
-    設結算日只收 1～31 的整數
-  - 總覽：兩個工作區各自加總、各功能多的在前、花最多的乾爹只列乾爹的、今天的網搜次數、今天的額度
-  - 預扣前查的上限：乾爹（有給人）先查個人；每一筆都查這期總額（乾爹與夜間共用：一邊用掉的另一邊就沒有）；夜間工作
-    （晚上、早上兩輪，與夜間工作區裡工作編號開頭的網搜備援）再查今天夜間能花的，夜間工作區的其他請求只查總額；
-    估計加已用超過就丟 QuotaExceeded，帶哪一個、還剩多少、一句話，而且不留預扣；兩個工作區的預扣與結算都在同一把鎖裡
-  - 今天的額度：還能用幾天是到期前幾天減一（最後一天不算）、至少 1；替乾爹留的照最近幾天乾爹每天平均×天數×倍數，
-    最少保底（只剩今天能用時不套）、最多乾爹那份減乾爹已用、不小於 0；夜間今天能花＝（總額−到今天 00:00 的已用−替乾爹留的）÷天數，
-    扣掉夜間工作今天花的、不超過這期還沒用的、不小於 0，昨天沒花完的分到後面幾天；每人上限在最後幾天放寬成乾爹這期能用的（先替夜間留後面幾天的基本份，總額扣掉
-    乾爹以外到今天 00:00 已用的）÷用過的乾爹人數（不少於原本的），乾爹自己花了不會讓上限縮，一位乾爹用得到這期
-    總額擋下為止、兩位各用到一半；網搜次數錢多時放寬、最多三倍、不比基本次數少；額度分配每次都重讀
-  - 預扣照估計算進已用；結算照實際；撤銷後不算、也不能再結算；結算不到那一筆丟 LedgerError
-  - 照剩的預扣（做檔）：預扣想要的數，但不超過個人上限、這期總額還剩的（查的上限跟一般預扣同一份）再扣掉替同一輪留的
-    `keep`；扣掉後剩不到最少的那麼多丟 QuotaExceeded（最緊的那個範圍，估計是最少的加上留的）、不留預扣；留下來的那筆
-    同一輪接著送的請求預扣得到
-  - 重啟後照預扣額結算：還在預扣中的照預扣額記成結算（門檻照算、期間照預扣那一刻）；結算過的回那筆的花費、不再結；
-    撤銷過的或找不到的回 None
-  - 用到 8 成、10 成各提醒一次（門檻照設定檔）：看這期總額與每位乾爹的上限；同一期同一個對象同一個門檻只回一次，
-    一次跨過兩個門檻兩個都回
-  - 這期總額的門檻（async 結算時）通知群主：8 成是提醒、用完是警報；個人的不通知群主，交回呼叫端，
-    挑得出某位乾爹自己的、有一句給他看的話（幾成、用完了要等下一期）
-  - 資料庫的例外換成 LedgerError；async 版本在帳自己的執行緒上跑
-  - 今天的網搜次數只算結算過（網搜備援還在預扣中的每筆先算一次）、今天 00:00（本機時區）以後的，白天與夜間工作分開數
-  - 自我檢查：結算日沒設時這個行程第一次預扣私訊群主一次（警告），設了就解除；Anthropic 說額度不足時帳上還沒用到
-    這期總額就私訊群主（警告），用到了不發，帳讀不到只記一行
-  - 測試模式：沒注入資料庫的帳直接丟錯（寫不到正式的帳），環境裡沒有 Claude 與 Anthropic 的金鑰
+  - 計價照每段實際跑的模型（官方換手時一次有好幾段）；價目表沒有那顆模型就丟錯，不當成 0
+  - 預扣前查個人上限、這期總額（乾爹與夜間共用），夜間工作再查今天能花的；超過就丟錯、不留預扣
+  - 預扣算進已用、結算照實際；撤銷的不算也不能再結；重啟後照預扣額結算、不結第二次
+  - 一期從結算日 00:00 起算（小月用月底、跨年接得上）
+  - 8 成、10 成各提醒一次：這期總額通知群主，個人的不通知群主、交回給本人看
 
-資料庫用記憶體裡的假表（照這個模組的幾條語句的意思做）；語句本身在 Postgres 的暫存表上另外實跑過。
-
-執行：
-    cd src && python -m unittest test.test_claude_usage -v
+同檔另有今天的額度（`budget_today`）、網搜次數、總覽、給群主的自我檢查幾組。
+資料庫是記憶體裡的假表；沒注入假表的帳直接丟錯，寫不到正式的帳。
 """
 import asyncio
 import contextlib
@@ -91,6 +64,8 @@ class FakeDb:
 
 
 class _Cursor:
+    """照模組裡的 SQL 常數一條條認，算出 Postgres 會回的結果；不認得的語句直接讓測試失敗。"""
+
     def __init__(self, db: FakeDb):
         self.db = db
         self.result = None
@@ -208,7 +183,7 @@ class CostTests(unittest.TestCase):
         parts = [cu.UsagePart("m-a", input_tokens=1_000_000, cache_read_tokens=1_000_000, cache_write_5m_tokens=1_000_000,
                               cache_write_1h_tokens=1_000_000, output_tokens=1_000_000, web_searches=2),
                  cu.UsagePart("m-b", output_tokens=500_000)]
-        self.assertAlmostEqual(cu.cost_usd(parts, PRICES), 2 + 0.1 + 2.5 + 4 + 10 + 0.02 + 10)
+        self.assertAlmostEqual(cu.cost_usd(parts, PRICES), 2 + 0.1 + 2.5 + 4 + 10 + 0.02 + 10)   # 網搜每次 0.01 美元
 
     def test_usage_from_the_api_becomes_a_part(self):
         split = cu.part_from_usage("m-a", {"input_tokens": 10, "cache_read_input_tokens": 20, "output_tokens": 5,
@@ -392,6 +367,8 @@ class PlanTests(unittest.TestCase):
 
 
 class LedgerTests(unittest.TestCase):
+    """帳本身：預扣、結算、撤銷、門檻提醒、總覽。沒另外設時額度照 `budget()` 的預設（這期總額 1.5、每人 1）。"""
+
     def setUp(self):
         self.clock = [NOW]
         self.db = FakeDb(lambda: self.clock[0])
@@ -399,6 +376,7 @@ class LedgerTests(unittest.TestCase):
         self.ledger = cu.ClaudeLedger(db=self.db, budget=lambda: self.budget, prices=lambda: PRICES,
                                       now=lambda: self.clock[0])
         self.enterContext(mock.patch.object(cu, "billing_day", lambda: 1))
+        # 當成結算日沒設的私訊已經發過：只有專門那個測試看這件事
         self.enterContext(mock.patch.object(cu, "_billing_day_warned", True))
         self.a = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t1")
 
@@ -503,7 +481,7 @@ class LedgerTests(unittest.TestCase):
             self.ledger.reserve(self.a, 0.5)
         with self.assertRaises(cu.QuotaExceeded) as ctx:
             self.ledger.reserve(self.a, 0.5)
-        self.assertEqual("pool", ctx.exception.scope, "上限是 10 − 2 = 8、已用 7：擋人的是這期總額，不是縮掉的上限")
+        self.assertEqual("pool", ctx.exception.scope, "上限約 7.7（10 − 乾爹以外的 2 − 替夜間留的）、已用 7：擋人的是這期總額，不是縮掉的上限")
         self.assertAlmostEqual(10.0, self.ledger.budget_today().spent_usd)
 
     def test_budget_today_accepts_a_naive_time_as_local(self):

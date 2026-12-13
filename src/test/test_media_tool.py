@@ -2,8 +2,10 @@
 
 守的底線：
   1. 逾時就砍掉行程、回 timed_out=True，不丟例外；做完回 returncode 與 stdout／stderr，ok 只在 rc=0 時為真。
-  2. probe_duration 照舊：讀到數字回秒數、逾時或讀不到回 0；指定了格式就照它讀（`-f` 在輸入檔前面），沒指定不加。
-  3. Telegram 影片壓縮、影片抽幀、點歌音量量測都走 run_media_tool（守衛擋自己 create_subprocess_exec）。
+  2. probe_duration：讀到數字回秒數、逾時或讀不到回 0；指定了格式就照它讀（`-f` 在輸入檔前面：別人給的檔不能讓
+     ffprobe 照內容猜，猜成播放清單就會去讀別的檔），沒指定不加。
+  3. Telegram 影片壓縮、影片抽幀、點歌音量量測都有叫 run_media_tool（這裡只看原始碼字串；擋自己開子行程的是
+     test_shared_conventions）。
 
 不真的開行程：把建行程與等待換成假的。
 """
@@ -48,6 +50,7 @@ class RunMediaToolTests(unittest.TestCase):
 
         async def wait_for(coro, timeout_):
             if times_out:
+                # 模擬逾時：沒跑的協程先關掉，不然會留下「從沒 await」的警告
                 coro.close()
                 raise asyncio.TimeoutError
             return await coro

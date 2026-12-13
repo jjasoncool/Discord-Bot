@@ -1,16 +1,11 @@
-"""prompt 裡認人的錨點「名字#尾碼」（llm/preprocess/person_anchor.py）。
+"""prompt 裡認人的錨點「名字#尾碼」（`llm/preprocess/person_anchor.py`）。
 
 守的底線：
-- 沒撞號的人一律 4 碼；撞號的人自動加長到分得開為止，其他人不受影響
-- 撞號的人有一人離開後，留下的人不縮回 4 碼（離開者的舊訊息還在聊天歷史裡）
-- 聊天行、人物卡、招牌梗用的是同一個錨點——撞號加長時三處一起變，模型才對得上是同一個人；名字也是同一個
-  （顯示名稱原樣，符號不清掉），模型照抄哪一處的「名字#尾碼」，送出前都拿得掉
-- 送出前拿掉模型照抄的「名字#尾碼」：尾碼（跟組 prompt 同一份算法，撞號加長的照算）與前面緊接的名字都對到
-  同一個成員才換；點名的人換成 <@id>，其他人只留名字、前面的 @ 一起拿掉；不是任何人尾碼的編號、尾碼對得到
-  但前面不是那個人的名字（記一行截短的 INFO）、尾碼後面還接數字的、同名同尾碼分不開的、網址裡的照原樣留著
-
-執行：
-    cd src && python -m unittest test.test_person_anchor -v
+  - 沒撞號的人一律 4 碼；撞號的人加長到分得開為止，其他人不受影響
+  - 撞號的人有一人離開後不縮回 4 碼：離開者的舊訊息還在聊天歷史裡
+  - 聊天行、人物卡、招牌梗用同一個錨點，模型照抄哪一處都對得上同一個人
+  - 送出前拿掉照抄的錨點：尾碼與前面緊接的名字都對到同一個成員才換，點名的換成 <@id>、其他人只留名字
+  - 對不上同一個成員的照原樣留著；網址裡的不動：「#數字」是網頁錨點，拿掉連結就壞了
 """
 
 import asyncio
@@ -32,7 +27,7 @@ from llm.preprocess import person_anchor  # noqa: E402
 NORMAL = "380711801760907274"
 A = "111111111111110001"
 B = "222222222222220001"   # 跟 A 末四碼相同、末五碼不同
-C = "333333333333310001"   # 跟 A、B 末五碼也相同（…10001 vs …20001 vs …10001）
+C = "333333333333310001"   # 三人末四碼都相同，只有 A 和 C 末五碼仍撞號，需要加到六碼
 
 
 class AnchorTestBase(unittest.TestCase):
@@ -59,7 +54,7 @@ class AnchorTests(AnchorTestBase):
         self.assertEqual(person_anchor.suffix(A), "110001", "A 與 C 末五碼相同，要加到六碼")
 
     def test_stays_longer_after_the_other_one_leaves(self):
-        """複查指出：B 離開後 A 縮回 4 碼，B 還在聊天歷史裡的舊訊息也是 4 碼——兩人又變成同一個錨點。"""
+        """B 離開後 A 不縮回 4 碼：縮回的話，B 還在聊天歷史裡的舊訊息也是 4 碼——兩人又變成同一個錨點。"""
         person_anchor.refresh([A, B])
         person_anchor.refresh([A])
         self.assertEqual((person_anchor.suffix(A), person_anchor.suffix(B)), ("10001", "20001"))
@@ -137,7 +132,7 @@ class StripAnchorsTests(AnchorTestBase):
                 self.assertEqual(text, self.strip(text))
 
     def test_more_digits_after_the_suffix_is_not_an_anchor(self):
-        self.assertEqual("甲#12345、甲#1234５", self.strip("甲#12345、甲#1234５"))
+        self.assertEqual("甲#12345、甲#1234５", self.strip("甲#12345、甲#1234５"))   # 第二個接的是全形的 5
 
     def test_a_fullwidth_hash_counts(self):
         self.assertEqual("甲 說好", self.strip("甲＃1234 說好"))

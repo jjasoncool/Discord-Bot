@@ -1,25 +1,14 @@
 """bot 端的情報搜尋客戶端（`llm/retrievers/intel/client.py`）：/askai 透過 MCP 用 search-mcp 的 search／fetch。
 
 守的底線：
-  - 工具清單照 search-mcp 給的（名稱、說明、參數），轉成模型看得懂的 OpenAI 格式；只給 Hermes 的網路搜尋與讀網頁濾掉
-  - search 結果只給模型回答用得到的欄位；模型漏帶原句時補上使用者的原句（重新排序才準）；筆數有上限
-  - fetch 的全文有長度上限；search-mcp 每頁字數不超過這個上限（被截掉的一定能翻頁讀到）
-  - 讀全文的翻頁提示（後面還有內文、或只剩推文留言）不被精簡掉，排在全文與讀圖附上的字前面；最後一頁沒有
-  - 參數錯、工具不存在、搜尋端錯誤都回 `{"error": ...}` 給模型，不往外丟；每次呼叫都記下來
-  - **搜尋到一半連線斷掉（服務重啟）也只是回 `{"error": ...}`**：不能變成「取消」整個 /askai
-  - 服務連不上就給 None（呼叫端照原本的方式回答）；工具的使用規則跟著工具一起給（只有真的有工具時才有）
-  - `run_with_intel`：開關關著不連線；開著就把工具交給回答流程，並記下有沒有連上、呼叫了哪些工具；
-    其他工具（網路搜尋）和情報工具合成一組給模型，情報關著或連不上時照樣給
-  - /askai 的接線：照開關決定、經過寫進回應紀錄、長回答切成多則、貼出去的那幾則交回呼叫端
-  - 讀全文回來後可以由呼叫端再加工那一篇（/askai 讀文章裡的圖）；搜尋不經過它
-  - /askai 讀圖：開關關著不建、準備失敗照原本的方式回答；有讀圖工具時多給輪數、讀全文交給它加工
-  - 只跟著情報給的工具（讀圖工具）：情報關著或連不上時不給，輪數也不多給（模型白叫一輪）
-  - 讀圖的元件組得起來（讀圖核心、存放、名稱校正），存放在第一次讀圖前不碰資料庫
+  - search 的原句一律換成使用者問的那句（模型漏帶就補、自己寫了也蓋掉）：重新排序要讀問句才準
+  - 全文有長度上限，search-mcp 每頁不超過它：被截掉的一定能翻頁讀到
+  - 工具出錯、連線中途斷掉（服務重啟）都回 `{"error": ...}` 給模型，不能變成取消整個 /askai
+  - 服務連不上或開關關著就不給情報工具、照沒有情報的方式回答；網路搜尋這類其他工具照樣給
+  - 讀圖工具只跟著情報工具給：沒有情報就沒有文章 id 可讀，給了只會讓模型白叫一輪
 
-測試直接連同一個行程裡的 MCP server（`llm.mcp_server.server`），索引換成假資料，不碰網路。
-
-執行：
-    cd src && python -m unittest test.test_intel_search_client -v
+同檔另有工具清單格式、翻頁提示、/askai 接線（只有第一則 @ 發問者）、讀圖元件組裝幾組。
+直接連同一個行程裡的 MCP server（`llm.mcp_server.server`），索引是假資料，不碰網路。
 """
 
 import asyncio
@@ -55,6 +44,7 @@ class _IntelServerBase(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         super().setUp()
         self.db.article(4930, "巡迴演唱會台北站", "<p>演出場館在桃園會展中心</p>")
+        # 夠長：讀全文會被截斷、要翻頁
         self.db.ptt("M.1.A.001", "[鳴潮] 演唱會心得", "第一次來桃園會展中心看表演。" + "心得很長。" * 600)
         self.reranker = StubReranker()
         index = self.make_index(reranker=self.reranker)
@@ -73,6 +63,7 @@ class _IntelServerBase(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
 
 
 class IntelSessionTests(_IntelServerBase):
+    """情報工具本身（`prepare_intel_session`）：清單格式、search 與 fetch 的結果、出錯回給模型、連不上給 None。"""
 
     async def test_tools_come_from_the_server_in_openai_format(self):
         session = await self.prepare()
@@ -109,7 +100,7 @@ class IntelSessionTests(_IntelServerBase):
         out = json.loads(await session.execute("fetch", '{"id": "ptt:M.1.A.001"}'))
 
         self.assertTrue(out["text"].startswith("第一次來桃園會展中心看表演"))
-        self.assertLess(len(out["text"]), 140)
+        self.assertLess(len(out["text"]), 140)   # 100 字加上後段沒附上的那句說明
         self.assertIn("沒有附上", out["text"])
         self.assertEqual(out["source_label"], "PTT")
         self.assertFalse(out["official"])
@@ -154,6 +145,7 @@ class IntelSessionTests(_IntelServerBase):
                     raise httpx2.ConnectError("服務重啟中", request=request)
                 return await self.inner.handle_async_request(request)
 
+        # 請求經 ASGITransport 直接交給同一個行程裡的 app，下面的網址只是佔位
         def connect(target, settings):
             http = httpx2.AsyncClient(transport=DropToolCalls(httpx2.ASGITransport(app=app)))
             return intel_client.Client(streamable_http_client("http://127.0.0.1:8765/mcp", http_client=http))
@@ -169,6 +161,7 @@ class IntelSessionTests(_IntelServerBase):
 
     async def test_unreachable_service_gives_none(self):
         with self.assertLogs("llm.retrievers.intel.client", level="WARNING"):
+            # 9 號埠沒有服務，一連就被拒：當成 search-mcp 停掉
             session = await prepare_intel_session(question="x",
                                                   settings=AskAIIntelSettings(mcp_url="http://127.0.0.1:9/mcp"))
         self.assertIsNone(session)
@@ -194,6 +187,8 @@ class IntelRulesTests(unittest.TestCase):
 
 
 class AfterFetchTests(_IntelServerBase):
+    """讀全文回來後交給呼叫端加工（/askai 附上圖上的字）：加工的規則、加上的欄位與翻頁提示的順序。"""
+
     async def test_fetched_article_goes_through_after_fetch_and_search_does_not(self):
         seen = []
 
@@ -237,7 +232,8 @@ class AfterFetchTests(_IntelServerBase):
         self.assertNotIn("【讀全文】", alone.instructions)      # 沒有加工就不講
 
     async def test_the_page_note_stays_ahead_of_the_text_and_the_picture_text(self):
-        index = self.make_index(fetch_page_chars=1000)
+        """模型照順序讀，翻頁提示排在長內文後面容易被略過。"""
+        index = self.make_index(fetch_page_chars=1000)   # 那篇心得三千多字，切成 4 頁
         mcp_server.index_provider = lambda: index
 
         async def attach(doc):
@@ -309,6 +305,8 @@ class RunWithIntelTests(_IntelServerBase):
 
 
 class FakeWebTools:
+    """替身：跟情報一起交給模型的另一組工具（網路搜尋這類）。"""
+
     instructions = "【網路搜尋規則】"
     tools = [{"type": "function", "function": {"name": "web_search", "description": "搜網路", "parameters": {}}}]
 
@@ -351,6 +349,8 @@ class RunWithOtherToolsTests(_IntelServerBase):
 
 
 class WithIntelToolsTests(_IntelServerBase):
+    """只跟著情報給的工具（讀圖）：情報關著或連不上就不給，輪數也不多給。"""
+
     async def test_tools_that_need_intel_only_come_with_it(self):
         reader_tool = FakeWebTools()
         reader_tool.tools = [{"type": "function", "function": {"name": "read_images", "description": "讀圖", "parameters": {}}}]

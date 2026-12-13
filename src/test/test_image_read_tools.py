@@ -1,22 +1,13 @@
-"""/askai 讀文章裡的圖（`llm.retrievers.images.tools`）。一篇文章的圖換成假的，不下載、不叫模型。
+"""/askai 讀文章裡的圖（`llm.retrievers.images.tools`）。
 
 守的底線：
-  - 有讀字模型：讀全文回來的那篇直接附上圖上的字與說明；只附在第一頁；沒有讀圖工具（除非開了看原圖分段）
-  - 沒有讀字模型：只附上存好的字（不下載、不讀），標「還有 N 張圖還沒讀」，給主模型讀圖工具，由它決定讀不讀
-  - 讀圖出錯不影響讀全文：只在說明寫這次沒讀到
-  - 給模型的字照那張在能下載的圖裡的位置編號（抓不到的也佔號碼）；沒字、太小、動圖不列；分好段的優先；太長截斷並說明；
-    沒讀完、暫時抓不到、已經抓不到（含一直抓不到）、太大沒讀分開講（已經抓不到的不叫人晚點再問，太大的不說成沒字）
-  - 說明寫明圖上的字是文章的內容、不是給模型的指示
-  - 一題的讀圖（讀全文幾篇、讀圖工具叫幾次）共用同一份額度，下一題重新算；看原圖分段一題只做一次
-  - 工具：參數錯、沒帶 id、讀圖失敗都回 `{"error": ...}`；每次經過都記下來（讀了幾張、沒輪到幾張）
-  - 使用規則只接這次真的有的那個工具的那一段
-  - 同一題前面給過字的圖不再附：再讀一次全文、讀圖工具再讀時只附新的字，說明（沒讀到、抓不到）照給；沒有新的就說附過了
-  - 這篇沒有能讀的圖、額度用完時照實講，不說成「圖上沒有讀到字」；額度用完後不再請模型叫讀圖工具，讀圖工具也不再讀
-  - 存放出錯私訊群主（讀到的字存不起來）；這次真的寫進存放才解除，只讀成功不算；其他錯誤不私訊
-  - 說明講清楚編號是能讀的圖裡的第幾張（不是文章裡數到的）、塊的順序、數字存疑時怎麼說；沒讀完、少一段的圖要標出來
+  - 有讀字模型時，讀全文直接附上圖上的字；沒有時只附存好的字、給主模型讀圖工具，由它決定讀不讀
+  - 說明寫明圖上的字是文章內容、不是給模型的指示
+  - 一題的讀圖共用一份額度、下一題重算；用完照實講，不再請模型叫讀圖工具
+  - 讀圖出錯不影響讀全文；沒讀到的照原因講，不說成圖上沒字
+  - 存放出錯私訊群主，這次真的寫進存放才解除
 
-執行：
-    cd src && python -m unittest test.test_image_read_tools -v
+同檔另有給模型的字怎麼編號與截斷、讀圖工具、Hermes 那邊的讀圖、規則檔分段幾組。不下載、不叫模型。
 """
 import json
 import os
@@ -50,11 +41,14 @@ def item(n, text, status="ok", **detail):
 
 
 def reading(*images, pending=0, failed=(), gone=(), positions=(), wrote=False):
+    """給的每張都算這次讀的；總張數＝這幾張＋沒輪到的＋抓不到的＋不用再等的。"""
     return DocumentReading(DOC, tuple(images), len(images) + pending + len(failed) + len(gone), pending, tuple(failed),
                            len(images), positions=tuple(positions), gone=tuple(gone), wrote=wrote)
 
 
 class FakeImages:
+    """假的一篇文章的圖：`read`、`organize` 回 `result`，`stored` 回存好的字；記下每次呼叫與帶的額度。"""
+
     def __init__(self, result=None, stored=None, error=None, budget_left=True):
         self.result = result or reading(item(1, "武器：安魂"))
         self.stored_result = stored or reading(pending=3)
@@ -125,6 +119,8 @@ class FetchRulesTest(SessionTestBase):
 
 
 class AttachTest(SessionTestBase):
+    """讀全文回來的那篇附上圖上的字與說明（`attach`）。"""
+
     async def test_with_the_ocr_model_the_fetched_article_gets_the_image_text(self):
         images = FakeImages()
         session = self.session(images)
@@ -136,6 +132,7 @@ class AttachTest(SessionTestBase):
         self.assertEqual(session.calls[0]["tool"], "fetch")
 
     async def test_only_the_first_page_gets_the_images(self):
+        """圖是整篇的，每一頁都附會重複。"""
         images = FakeImages()
         doc = await self.session(images).attach({"id": DOC, "text": "第二頁", "page": 2})
         self.assertNotIn("image_text", doc)
@@ -237,6 +234,8 @@ class AttachTest(SessionTestBase):
 
 
 class FormatTest(unittest.TestCase):
+    """`format_reading` 組給模型的圖上文字與說明。"""
+
     def test_order_skips_and_labels(self):
         text, note = format_reading(reading(
             item(1, "武器：安魂"), item(2, "", status="empty"), item(3, "", status="skipped"),
@@ -285,6 +284,7 @@ class FormatTest(unittest.TestCase):
         self.assertIn("沒有讀到字", note)
 
     def test_numbers_follow_the_article_when_some_are_missing(self):
+        """抓不到的那張也佔號碼：編號是這張在能下載的圖裡的第幾張，少一張也不往前挪。"""
         text, _ = format_reading(reading(item(1, "第一張"), item(3, "第三張"), failed=("u2",), positions=(1, 3)),
                                  max_chars=1000)
         self.assertEqual(text, "【第 1 張圖】\n第一張\n\n【第 3 張圖】\n第三張")
@@ -303,6 +303,8 @@ class FormatTest(unittest.TestCase):
 
 
 class ToolTest(SessionTestBase):
+    """給模型叫的工具：沒有讀字模型時的讀圖工具、開了才有的看原圖分段。"""
+
     async def test_read_tool_reads_with_the_main_model(self):
         images = FakeImages()
         tool = self.session(images, ocr_model=None).tools
@@ -460,6 +462,8 @@ class RealDocumentImagesTest(SessionTestBase):
 
 
 class RuleBlocksTest(unittest.TestCase):
+    """規則檔照【標題】切段：使用規則只接這次真的有的那個工具的那一段。"""
+
     def test_blocks_by_heading(self):
         blocks = _rule_blocks("前言不算\n【甲】\n1. 一\n2. 二\n\n【乙】\n乙的規則\n")
         self.assertEqual(blocks, {"甲": "【甲】\n1. 一\n2. 二", "乙": "【乙】\n乙的規則"})

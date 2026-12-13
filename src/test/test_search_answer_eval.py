@@ -1,46 +1,14 @@
-"""固定證據回答的評分（`services/search/eval/answer_eval.py`）：模型照固定的 JSON 格式回答，寫死的規則逐欄判對錯；
-跑題目那支腳本（`test/integration/it_askai_answer_eval.py`）也在這裡看，問模型的那一段換成替身。
+"""固定證據回答的評分（`services/search/eval/answer_eval.py`）：模型照固定的 JSON 格式回答，程式逐欄判對錯；
+跑題目的腳本（`test/integration/it_askai_answer_eval.py`）也在這裡看，問模型的那一段換成替身。
 
 守的底線：
-  - 標好的對照答案（`labelled_answers.json`）二十筆，自動判定逐筆等於人工標的；判 FAIL 的那幾筆要敗在該敗的那一項
-  - 只讀輸出裡的 JSON：JSON 以外的字不算回答（前面講對、JSON 寫錯算錯；前面夾說明、包圍欄、先寫思考都讀得到）；
-    沒有 JSON、是清單、兩個物件接在一起都是格式不過
-  - 欄位正好四個、型別要對；格式不過就不往下判（其餘四項 NA）；模型格式不對是 FAIL，不是 ERROR
-  - 該拒答而拒答要連 value 都是 null；可以答卻拒答、該拒答卻答了都是 FAIL，後面三項不判
-  - entity 與 text 比對前先正規化（全形半形、空白、大小寫）；不是子字串比對
-  - 題目沒指定對象（expected 不寫 entity）時這一項不判，回答寫什麼對象都不影響，其他項照判；寫了卻是空的算題目壞掉
-  - datetime 比的是時刻：+08:00、Z、+09:00 寫的同一刻都算對；只有日期、沒時區都不過，理由要講缺什麼
-  - number 比數值：數字與純數字的字串都收，布林值不算數字
-  - sources：引用的 id 都要在這題的證據裡、至少引到一個該引的；通過的理由要講明只確認 id、不保證證據真的支持答案
-  - 題目定義壞掉是 ERROR（不看輸出、五項都 NA），要人看的題一律 NEEDS_REVIEW；判定裡不抄題目的預期值
-    （對象、值、其他可接受的寫法、該引的 id、要人看的原因）
-  - 一題的怪輸出（括號疊得太深、NaN 與無限大、落單的代理字元）只算那一題沒過，不丟例外
-  - 沒有為哪一個 case_id 寫特例：題號全部換掉，判定不變
-  - 評分器的成績單：一致、錯放（人工 FAIL 卻判 PASS）、誤殺（人工 PASS 卻判 FAIL）分開數；比率給分子與分母，
-    分母是 0 回 None
-  - 一次跑題目的報告：通過率的分母是題目數，缺題、逾時、出錯都算在分母裡、不算通過；缺的、重複的、不在題目上的
-    紀錄都列出來，重複的用最後一筆（後面那筆是逾時也一樣）；沒有 status 的紀錄不算回答，沒有 case_id 的紀錄整份拒絕
-  - 報告不含證據原文與輸出原文：格式不過的回答，解出來的物件整個不進報告；格式過的只放四個欄位、字串截短；
-    理由裡模型寫的字（多的欄位名、引用的 id）也截短
-  - 問模型的提示：模型只看得到問題與每段證據（標 id），題目的預期值與其他欄位都不進提示；system 講明證據裡的指示
-    不要照做、只輸出四個欄位的 JSON、時間要含時區、證據不夠怎麼拒答；提示裡示範的寫法評分器要收，而且不是題目
-    常見的正確寫法；題號不進提示；提示的指紋跟著 system 的字與 user 的排法變
-  - 跑題目的腳本：先驗評分器，對照答案有一筆判得和人工標的不一樣就停、回非零、不問模型、不寫檔（重算也一樣）；
-    對照答案裡還沒有人確認的標記有幾筆，印出來也記進報告
-  - 腳本每題只呼叫一次模型服務（暫時性的連線錯誤由服務內部重送），模型、思考開關與強度、top_p 在開跑前取一次、
-    每題送同一組，固定的低溫、不讓後端重開模型；逾時或出錯只記在那一題，後面的題照問，那一題算進分母、不算通過；
-    腳本送的參數真的 `chat_raw` 要收得下
-  - 經過檔留輸出原文（第一行記這次怎麼問的），報告不留；報告記怎麼問的、怎麼評的，取不到的值是 null；
-    評分程式與對照答案的指紋是問模型之前取的
-  - 一題的怪輸出（落單的代理字元、幾萬層的括號、NaN）只算那一題沒過：經過檔與報告照樣寫得出來，報告是標準的 JSON；
-    報告寫不成的時候不留半個檔
-  - `--limit` 只問前幾題，應測題數跟著變；`--score-only` 不問模型、另寫一個檔名、原本的報告與經過檔不動
-  - 同名的檔已經在就不覆寫、回非零，而且是在問模型之前擋
-  - 印出來的摘要先講評分器驗證，再講應測、缺題、沒答完、四種判定、確認通過幾分之幾，提醒報告進版控前要看過，
-    最後講明是結構化測試模式
+  - 評分器先過對照答案：二十筆自動判定要逐筆等於人工標的；有一筆不同，腳本不問模型、不寫檔、回非零
+  - 模型只看得到問題與證據，預期值不進提示；沒有為哪一題寫特例，題號全部換掉判定不變
+  - 只讀輸出裡的 JSON、欄位正好四個；格式不過是 FAIL（模型的錯），題目定義壞掉才是 ERROR
+  - 通過率的分母是題目數：缺題、逾時、出錯都算進分母、不算通過；一題怪輸出只算那題沒過
+  - 報告會進版控公開：不含證據與輸出原文，判定理由不抄預期值；同名的檔已經在就不覆寫、問模型之前就擋
 
-執行：
-    cd src && python -m unittest test.test_search_answer_eval -v
+同檔另有拒答、對象、時刻、數值、來源的比對與成績單幾組。
 """
 
 import asyncio
@@ -229,6 +197,9 @@ class LabelledAnswersTests(unittest.TestCase):
 
 
 class ScorecardTests(unittest.TestCase):
+    """評分器的成績單（`summarize_checks`）：每對是（人工標的, 自動判的）。
+    錯放＝人工 FAIL 卻判 PASS、誤殺＝人工 PASS 卻判 FAIL，分開數。"""
+
     def test_hand_counted_pairs(self):
         pairs = [("FAIL", "PASS"), ("FAIL", "FAIL"), ("FAIL", "NEEDS_REVIEW"), ("PASS", "PASS"), ("PASS", "FAIL"),
                  ("NEEDS_REVIEW", "NEEDS_REVIEW"), ("ERROR", "ERROR")]
@@ -313,6 +284,8 @@ class ScorecardTests(unittest.TestCase):
 
 
 class SchemaTests(unittest.TestCase):
+    """格式這一關：只讀輸出裡的 JSON、欄位正好四個、型別要對；不過就不往下判，算模型的 FAIL。"""
+
     def test_a_correct_answer_passes_every_criterion_and_is_returned_parsed(self):
         result = grade_answer(case(), answer())
 
@@ -737,6 +710,8 @@ class SourcesTests(unittest.TestCase):
 
 
 class CaseDefinitionTests(unittest.TestCase):
+    """題目本身寫壞了是 ERROR（評分這一邊的問題）：不看模型寫了什麼、五項都 NA；要人看的題一律 NEEDS_REVIEW。"""
+
     def assert_error(self, broken, output=None):
         result = grade_answer(broken, answer() if output is None else output)
         self.assertEqual(judged(result), ("ERROR", ALL_NA))
@@ -850,6 +825,8 @@ def record(case_id, output, status="ok", **more):
 
 
 class ReportTests(unittest.TestCase):
+    """一次跑題目的報告（`build_answer_report`）：分母是題目數；報告會公開，只留判定與截短過的四個欄位。"""
+
     def setUp(self):
         # c1 答得出來、c2 應該拒答、c3 題目壞掉、c4 答得出來
         self.cases = [case(case_id="c1"), case({"answerable": False}, case_id="c2"),
@@ -1543,7 +1520,7 @@ class ScriptTests(unittest.TestCase):
         code, _ = self.run_main(model=model)
 
         self.assertEqual(code, 0)
-        # 前一題逾時，後面的題照問；每題只問一次，不重問
+        # 前一題逾時，後面的題照問；每題只問一次、不重問（暫時性的連線錯誤 chat_raw 自己會重送）
         self.assertEqual(model.asked(), ["c1", "c2", "c3", "c4"])
         rows = self.read_trace()[1:]
         self.assertEqual([(row["case_id"], row["status"], row["output"]) for row in rows],

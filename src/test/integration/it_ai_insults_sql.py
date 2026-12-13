@@ -80,6 +80,7 @@ def main() -> int:
             insults = store.recent_insults("1", 7)
             ok &= _check("名單只算 7 天內、次數去重", set(insults) == {"99"} and insults["99"][1] == 2)
             ok &= _check("名單分伺服器", store.recent_insults("9", 7) == {})
+            # 1024＝embedding 欄的維度（vector(1024)）
             with mock.patch.object(store, "_embed_text", lambda t: [0.01] * 1024):
                 ok &= _check("被罵的插話不當範例", store.fetch_similar_positive("x", min_positive=0, max_distance=2.0) == [])
     finally:

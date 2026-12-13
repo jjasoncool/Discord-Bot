@@ -27,7 +27,7 @@ T0 = datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc)
 
 
 class _Stop(Exception):
-    pass
+    """假的 sleep 睡夠指定次數就丟它，讓不會自己結束的迴圈停下來。"""
 
 
 def _run(results, *, max_sleep=3600, retry_after=300, rounds=None, wait_ready=None):
@@ -111,7 +111,7 @@ class WakeTests(unittest.TestCase):
                 ticked.set()
                 return T0 + timedelta(days=1)  # 下一個時刻還很遠
 
-            async def forever(seconds):
+            async def forever(seconds):   # 睡了就不會自己醒：再 tick 只可能是被叫醒
                 await asyncio.Event().wait()
 
             task = asyncio.create_task(run_due_loop("測試", tick, now=lambda: T0, sleep=forever, wake=wake))

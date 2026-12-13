@@ -1,16 +1,12 @@
 """聊天檢索的評估程式（`llm/retrievers/eval/evaluate.py`）。
 
 守的底線：
-  - 考卷兩種答案寫法都認：relevant（`chat:<message_id>`，有沒有 chat: 前綴都行）比 message_id；口頭禪題 author＋phrase
-    比「同一個作者、句子包含那句話」，標點與空白不計；兩種都沒給的題目讀考卷時就報錯
-  - 每題一次 `search_chat`：全庫（不限頻道）、return_meta、預設不折疊、用先算好的問句向量（不再逐題找模型）
-  - Hit@k 是題數不是比例；名次中位數只算進了前 25 名的題；分類別各算一份，表格最後一列是 all
-  - 報告寫 reports/<時間>-<名稱>.json，帶設定、總表、分類別、每題名次與回傳的 message_id
+  - 答案照訊息 id 比（有沒有 `chat:` 前綴都行）；口頭禪題比同一個作者、句子包含那句話，標點空白不計
+  - 兩種答案都沒給的題，讀考卷時就報錯
+  - 每題一次全庫 `search_chat`（不限頻道、不折疊），用先算好的問句向量
+  - Hit@k 是題數不是比例；名次中位數只算進了前 25 名的題
 
-hermetic：假的 search_chat，不碰模型與資料庫。
-
-執行：
-    cd src && python -m unittest test.test_chat_retrieval_eval -v
+`search_chat` 是假的。
 """
 import json
 import os
@@ -78,7 +74,7 @@ class EvaluateTests(unittest.TestCase):
     def _run(self, **kwargs):
         calls = []
 
-        def fake_search(**kw):
+        def fake_search(**kw):   # 每題都回這兩則：a01、c01 的答案都在第 2 則，c02 找不到
             calls.append(kw)
             return [row("1", "我幾乎不喝水", "B", 0.2), row("2", "好了啦", "A", 0.3)]
 

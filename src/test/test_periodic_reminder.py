@@ -1,15 +1,14 @@
-"""週期活動提醒（深塔／海墟）：日期推算、發送時機、文案、發送與訂閱行為。
+"""週期活動提醒（深塔、海墟、終焉矩陣）：日期推算、發送時機、文案、訂閱
+（`services/events/periodic_reminder.py`、`commands/periodic_reminder_commands.py`）。
 
 守的底線：
-- 推算出的重置日要對得上使用者的手記（標準答案，見 ManualNotesTests）
-- 結束前提醒正常 @、重置提醒靜音 @；只允許 @ 訂閱身份組
-- 錯過的提醒只在補發時限內補，已發過的不重發
-- 身份組建立時不可被一般成員 @、沒有任何權限，名稱以設定為準
-- 終焉矩陣跟著版本走：開放日要對得上巴哈各階段隊伍分享串的時程；不知道下一次更新時不發結束提醒
-- 排程迴圈被取消（停機、cog 卸載）時以「被取消」結束：吞掉的話 supervise 會當成迴圈自己結束、每次停機都記 WARNING
+  - 推算出的重置日要對得上手記（標準答案在 `ManualNotesTests`）
+  - 結束前提醒正常 @、重置提醒靜音 @；只 @ 訂閱的身分組
+  - 錯過的提醒只在補發時限內補，已發過的不重發
+  - 身分組建立時一般成員不能 @、沒有任何權限
+  - 終焉矩陣跟著版本走：不知道下一次更新時不發結束提醒
 
-執行：
-    cd src && python -m unittest test.test_periodic_reminder -v
+同檔另有面板、訂閱、排程迴圈幾組。
 """
 
 import asyncio
@@ -495,6 +494,7 @@ class PanelRefreshTests(CogTestBase):
 
 class ScheduleLoopCancelTests(CogTestBase):
     async def test_cancel_ends_the_loop_as_cancelled(self):
+        """停機、卸下 cog 時要以「被取消」結束：吞掉的話 supervise 當成迴圈自己結束，每次停機都記一筆 WARNING。"""
         self.bot.wait_until_ready = AsyncMock()
         self.cog._refresh_update_starts = AsyncMock()
         self.cog.reminder_channel = MagicMock(return_value=None)

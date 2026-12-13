@@ -1,15 +1,11 @@
-"""批次執行：挑人、輪替、到點收手（hermetic，不碰 DB 也不碰 LLM）。
+"""人格 agent 每晚的批次（`llm/persona/agent/batch.py`）：挑人、輪替、到點收手。不碰資料庫也不叫模型。
 
-每條測試都對應一個實測得出的設計決定：
-
-  - 活躍使用者約 4.4 分／人、符合門檻 67 人 → 全跑要 4.5 小時，會跑到早上
-  - production 的 14 天／10 則門檻把 12 個安靜使用者排除在外，而那是 agent
-    唯一明確贏的族群（7 天 1 則、90 天 91 則那個案例）
-  - 單人失敗不影響其他人：失敗率是調參的唯一依據，中斷整批等於失去資料
-  - 群友名字表整批讀一次、每個人跑時把自己那行標成本人；讀不到就不附，不擋整批
-
-執行：
-    cd src && python -m unittest test.test_persona_agent_batch -v
+守的底線：
+  - 預設只挑 sample_size 人：全跑一晚跑不完，會拖進早上有人聊天的時段
+  - 從沒跑過的排前面；過了收手時刻就停，沒跑到的明晚排前面
+  - 納入門檻比一般人格萃取寬：被擋在外面的安靜群友，正是 agent 唯一明確贏的族群
+  - 一個人失敗不停整批、照樣算進統計：失敗率是調參的唯一依據
+  - 工具的白名單一次只放正在跑的那一人：agent 不能自己擴大去查別人
 """
 
 import asyncio
@@ -141,7 +137,7 @@ class RunBatchTests(unittest.TestCase):
         seen = []
 
         async def side(**kw):
-            seen.append(kw["ctx"].nickname_note.splitlines()[1])
+            seen.append(kw["ctx"].nickname_note.splitlines()[1])   # 第 0 行是表頭，本人那行排第一
             return mock.MagicMock(status="ok"), mock.MagicMock(skip_reason=None)
 
         self._run(PersonaAgentSettings(enabled=True), ["a", "b"], side)

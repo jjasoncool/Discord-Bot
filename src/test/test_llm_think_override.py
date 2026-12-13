@@ -1,24 +1,13 @@
-"""思考開關與強度只在設定檔頂層設，送出前依後端翻成那家的寫法（`LLMService._build_chat_extra_body`
-＋ `llm.client.backend_admin.chat_style_for`；hermetic，不碰檔案或網路）。
+"""思考開關與強度送出前怎麼寫（`LLMService._build_chat_extra_body`＋`backend_admin.chat_style_for`）。
 
 守的底線：
-  1. 線上設定送出的 extra_body 與改之前一字不差（/askai、插話、人格萃取、探測都走這條路）。
-  2. 思考開關：呼叫端指定的優先，否則照頂層 think；Lemonade、vLLM 寫成 chat_template_kwargs.enable_thinking，
-     Ollama 不思考寫成 reasoning_effort=none。
-  3. 思考強度：呼叫端指定優先，其次模型預設，再來頂層 reasoning_effort；都沒有就不送。
-     普通對話與工具輪的取樣參數也照實際送出的模型取預設，單次指定優先。
-  4. extra_body 裡舊寫法的思考設定、那家收不到的欄位（Ollama 的 options）不會送出，記一次警告；設定檔的快取物件不會被改到。
-  5. 那家收不到的參數不送（Lemonade 的 keep_alive、num_ctx；Ollama 的 num_ctx、repeat_penalty）。
-  6. 思考強度照這顆模型收的送（設定檔 reasoning_efforts）：收就照用；不收就往下換成它收的第一級（不往上），往下沒有、
-     或模型沒登記就不帶；換了或沒帶記一行警告，同一種情況只記一次。關著思考時一律不帶強度、也不記警告
-     （模板收到「思考關＋強度」會讓整個請求失敗）。正式設定檔裡主模型、插話模型、人格模型都有登記。
-     夜間資料庫交給線上模型的強度不跟著放寬。
-  7. 拿到閘門才決定送哪顆（`gate_model`）：設定檔主模型 A→B 之後，排隊時帶 A 的請求送的是 B、強度照 B 收的換、確認載入的是 B；
-     讀字模型清空後排隊中的讀字請求沒送出（`ModelRetired`，種類 model_swap）；審核模型換掉後走一般路徑的舊審核請求沒送出；
-     換入清單裡的名字到了一般路徑不送；探測也經它（清空後的讀字模型不會被探測送出去）；`generate_reply` 回 model_swap。
+  - 只看設定檔頂層，呼叫端指定的優先；extra_body 裡舊寫法的思考設定不生效、記一次警告
+  - 照後端翻寫法：Lemonade、vLLM 用 `chat_template_kwargs`，Ollama 用頂層 `reasoning_effort`；收不到的欄位不送
+  - 強度只送這顆模型收的，不收往下換、不往上，沒有就不帶：模板收到不認得的強度，整個請求失敗
+  - 關著思考一律不帶強度：模板收到「思考關＋強度」，整個請求失敗
+  - 拿到閘門才決定送哪顆：排隊時主模型換了送新的、強度照新的；清空的讀字、換掉的審核模型不送
 
-執行：
-    cd src && python -m unittest test.test_llm_think_override -v
+用暫存設定檔、不碰網路；只有「正式設定檔的主模型、插話、人格模型都登記了強度」那案讀正式檔。
 """
 
 import json
@@ -43,10 +32,10 @@ from sys_settings.llm_settings import (  # noqa: E402
     load_llm_runtime_config,
 )
 
-# 線上 llm_runtime_config.json 搬之前的寫法：思考開關還寫在各家的 extra_body
+# 舊寫法：思考開關寫在各家的 extra_body（這樣寫的設定檔照樣要送出一樣的內容）
 LEMONADE_EXTRA_OLD = {"chat_template_kwargs": {"enable_thinking": True}, "cache_prompt": True}
 OLLAMA_EXTRA_OLD = {"think": True, "keep_alive": "10m", "options": {"num_ctx": 16384, "repeat_penalty": 1.15}}
-# 搬之後：extra_body 只留那家獨有的
+# 現在的寫法：extra_body 只留那家獨有的
 LEMONADE_EXTRA = {"cache_prompt": True}
 OLLAMA_EXTRA = {"keep_alive": "10m"}
 
@@ -80,13 +69,15 @@ def build(svc, **kwargs):
 
 
 class _Base(unittest.TestCase):
+    """同一種情況的警告一個行程只記一次：每個測試前清掉「記過了」的紀錄，前一個測試才不會吃掉後面要等的警告。"""
+
     def setUp(self):
         llm_service_module._stale_think_keys_warned.clear()
         llm_service_module._effort_changes_warned.clear()
 
 
 class LiveConfigTests(_Base):
-    """現在線上是 Lemonade、頂層沒寫 think／reasoning_effort：各功能送出的內容不能變。"""
+    """設定檔的 extra_body 還留著舊寫法時，各功能送出的內容不能變。"""
 
     def test_default_request_is_unchanged(self):
         self.assertEqual(build(service_with("lemonade", LEMONADE_EXTRA_OLD)), LEMONADE_EXTRA_OLD)
@@ -116,7 +107,7 @@ class ThinkTests(_Base):
         self.assertIs(body["chat_template_kwargs"]["enable_thinking"], True)
 
     def test_vllm_uses_the_same_template_switch(self):
-        # 以前 vLLM 收不到思考開關：關掉思考的功能（人格萃取的收集步驟、探測）在 vLLM 上照樣思考
+        # vLLM 也要收到思考開關：不然關掉思考的功能（人格萃取的收集步驟、探測）在 vLLM 上照樣思考
         body = build(service_with("vllm", {}), think=False)
         self.assertEqual(body, {"chat_template_kwargs": {"enable_thinking": False}})
 
@@ -142,6 +133,8 @@ class ThinkTests(_Base):
 
 
 class EffortTests(_Base):
+    """思考強度從哪來（呼叫端指定的優先，再來頂層）、各家後端寫在哪裡。"""
+
     def test_generation_config_rejects_bad_fields_and_duplicate_model_names(self):
         from pydantic import ValidationError
 
@@ -322,6 +315,8 @@ class StaleProfileKeyTests(_Base):
 
 
 class UnreachableKnobsTests(_Base):
+    """那家後端收不到的參數不送：Lemonade 不收 Ollama 的那幾個，Ollama 的 OpenAI 相容端點沒有 options。"""
+
     def test_lemonade_does_not_get_ollama_knobs(self):
         body = build(service_with("lemonade", LEMONADE_EXTRA), keep_alive="30m", num_ctx=32768, repeat_penalty=1.05)
         for name in ("keep_alive", "options", "num_ctx", "repeat_penalty"):
@@ -337,6 +332,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+# 主模型 A、讀字 X、審核是換入清單裡的那顆；A 只收 xhigh、B 只收 medium 與 low，改送 B 時看得出強度跟著換
 GATE_CONFIG = {
     "backend": "lemonade", "model": "A", "ambient_model": "A", "embed_model": "emb", "ocr_model": "X",
     "moderation_model": "user.M1", "think": True, "reasoning_effort": "xhigh",
@@ -374,6 +370,8 @@ class _GateClient:
 
 
 class GateModelTests(unittest.IsolatedAsyncioTestCase):
+    """拿到閘門才決定送哪顆（`gate_model`）：排隊時主模型換了送新的；換下來的讀字、審核模型不送。"""
+
     def setUp(self):
         from sys_settings import llm_settings
         from utils import hot_files
@@ -427,6 +425,7 @@ class GateModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("改送 B" in line for line in logs.output))
 
     async def test_generation_profiles_follow_the_sent_model_and_allow_overrides(self):
+        """取樣參數與強度照實際送的那顆（B）的預設，單次指定的優先；後端 extra_body 的共用溫度蓋不過它們。"""
         self.changed(model="B", ambient_model="B", model_generation_options={
             "A": {"temperature": 1.0, "top_p": 0.95, "reasoning_effort": "xhigh"},
             "B": {"temperature": 0.6, "top_p": 0.8, "reasoning_effort": "low"},

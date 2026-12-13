@@ -1,66 +1,14 @@
-"""Claude 做檔（`services/claude_documents.py`）。
+"""Claude 做檔（`services/claude_documents.py`）：乾爹串與 /askai 高階請她做 Word、PDF、簡報。
 
 守的底線：
-  - 設定（`llm_runtime_config.json` 的 `claude.documents`）：沒寫照預設（三種格式都有上限）；拼錯的欄位只記警告、不採用；
-    上限是 0 或負的整份不採用；正式的設定檔讀得到三種格式的上限，做檔的模型在 Claude 清單上；/askai 高階預設不開放任何
-    格式，各功能只看自己那一欄開放的格式，正式設定檔填了的都有上限（填不填不管）
-  - 給不給做檔工具（`document_offer`，建工具與狀態面板共用）：授權表、三個開關（只看那個功能自己的）、設定讀不讀得到、
-    開放的格式，依序看、每一道擋下時說是哪一道；開放的格式要有上限才算
-  - 請求本文：模型固定是設定的那顆、system 是規則檔、只帶程式執行工具、技能只有那一種格式、容器裡的檔名是英數、
-    開自動快取、思考強度照設定（沒設不送）；不帶思考、網搜、MCP、官方換手、取樣參數；標頭帶乾爹工作區的金鑰與設定的版本
-  - 開單把關：三個開關任一不是 on 回「做檔暫停中」、帳上沒有任何一列（乾爹串、/askai 高階各看自己的開關，關一個不擋
-    另一個）；同一串第二張回「正在做另一份」；同時在做的滿了回「做檔的人多」（各功能的位子各算各的）；剩的錢不到最少的
-    （`min_start_usd` 與第一次請求送得出去要的取大的）回「額度不夠」、不留預扣、不送；開成時帳上正好一筆預扣，金額是
-    上限合計與剩的（扣掉替這一輪留的）取小的；預扣之後這一輪的對話請求照樣預扣得到；兩個開單同時進來（預扣那步讓出
-    執行權），同一串只開得成一張；一次一張照開單給的鍵、不照交檔的地方（同一把鍵交到別的頻道也回「正在做另一份」、
-    同一個地方別的鍵照開），沒給鍵的照交檔的串；交檔處要的東西（/askai 的互動）原樣放在單上、不寫表
-  - 串流守門：偏高的估計超過這次能花的就關上游、記「超過上限」（被乾爹剩的額度夾住時記「額度不夠」）、整張單只結算一次、
-    記的不超過預扣；要把圖讀回來的工具呼叫在它的結果之前關上游；工具呼叫超過步數上限時關上游；之後每一步重讀第一步的
-    內容照快取讀算
-  - 送出前的估法跟守門對齊：伺服器的提示詞讓第一步比本文大好幾千 token 時，照剩的錢夾過的請求照樣做得完
-  - pause_turn：續跑帶同一個容器、前一次的回應原樣接在後面；到了次數上限就停；兩次請求的單在帳上只有一筆、結算一次、金額
-    是兩次用量的合計
-  - 輸出上限照剩的錢往下夾（先扣第一步與替之後幾步留的）；夾到比最小輸出還小就不送、記「超過上限」或「額度不夠」、
-    撤銷預扣
-  - 上游回錯：沒有用量就撤銷預扣；帳號類的錯通知群主；額度不足請帳核對
-  - 挑檔：同一種格式交了兩份時交建立時間晚的那份；副檔名不對的不交；全部照樣刪；交出檔之後又開始改、改到一半停下來的
-    照樣交、講可能沒做完（想轉圖檢查的那次不算）；重啟後收的單照表上的原因講
-  - 下載：比上傳上限大的不下載、記「太大」、照樣刪；交檔的地方不在了不下載、照樣刪、記沒交成
-  - 刪除：不論交成沒有都刪每個編號；404 算刪掉；刪不掉的留在表上，每小時清理時再刪、刪掉的從表上拿掉
-  - 交檔時機：開單那一輪的回答還沒貼完不交（檔做好了也等），貼完才交、回覆對象接上回答那則；等太久照樣交。出了意外的錯、
-    只講沒做成的那次也一樣等；等的途中那一輪取消了就不講、記取消，取消一輪回的停在交檔之前的單裡有它；等的途中 bot
-    停機就不收尾（表上留著做檔中），重啟後收尾照結過的花費講一次中斷、帳上不再結一次；「沒做成」那句已經交給交檔處、
-    還在送時停機就照樣收完（記沒交成、刪檔），重啟後不再講
-  - 交檔內容：檔名用標題（拿掉不能用的字、最多 40 字）、附原稿 .md（就是交進來的內容）、花費與新跨過的門檻；交完內容不留
-  - 交檔那則的字（各功能共用）：做好了、可能沒做完、沒做成、太大各一行，太大那行接上交檔處給的結尾；什麼都沒有寫「這份
-    沒有交出檔案」，重啟中斷的不寫（中斷那句由交檔處加）；跟錢有關的原因（每個講額度、上限的）可以不寫，拿掉的那幾句另外
-    拿得到；回答後面那行小字的分鐘數照開單時的設定加總、至少 1
-  - 表：開單寫的那一列沒有內容與標題；檔案編號一出現就寫表
-  - 重啟：表上做到一半的照預扣額結算、刪檔、交「中斷」、記中斷；做好還沒交的照表上的編號挑檔、交、刪；這個行程開過的單
-    不動（還在做的、剛收完但讀到的表還是舊的）；這個行程收完、最後那次寫表沒寫進去的，下一次收尾時補寫，不當成沒交、
-    不再交一次；回答貼好、檔還在做時重啟，放行那時就寫進表的回答那幾則，交「中斷」時照樣回覆得到
-  - 刪串：關上游、照已收的用量結算、刪檔、不交檔、記取消；停機時的取消不收尾（表上留著做檔中、預扣留著）；取消剛好撞上
-    結算或撤銷時等它做完，不結第二次、不誤報、預扣不會一直掛著；開成的同一刻就刪串（背景那件還沒跑第一步）也一樣
-    撤銷預扣、記取消、不再佔著這串；停一張單回的「這次停在交檔之前」只在還沒交給交檔的地方時是真；已經交給交檔的地方
-    的不打斷、等它交完收完（表上記收完、檔刪掉，重啟後不再交一次）
-  - 群主警報：設定、帳、表恢復的下一張單把那一把解除；上游回錯的警報寫的是做檔的請求；沒有單時查設定，乾爹串與 /askai
-    高階開放的格式都查
-  - 工具：參數驗證（太長、不認得的格式、沒開放的格式、formats 給字串也收、沒給是 Word）；開成時這一輪多一張單；回的是
-    一般文字；出了意外的錯也回一句；一輪結束時每張單接上回答那幾則、放行交檔；這一輪的鍵與交檔處要的東西交給開單；
-    宣告與開成時的回話不講「串」（同一份給每個功能的工作）
-  - 一輪結束、取消之後才開成的單（工具呼叫不會因為對話工作被叫停而中斷）：結束之後才開成的馬上放行、回覆對象接上那時的
-    回答（不等上限）；取消一輪時做到一半的停下、照已收的用量結算、不交檔、記取消，回傳停在交檔之前的那幾張（已經交過的
-    不在裡面）；取消之後工具不再開單；開單途中、或開成的同一刻這一輪取消了，那張單撤銷預扣、記取消、不送出，工具回
-    「這一輪取消了」
-  - 對話那件工作（轉送端點登記的 RelayJob）的失敗、擋下、花費、結算中都不會被做檔碰到
-  - 開單時跟錢有關的拒絕（剩的不夠、含替這一輪留的）分得出是錢的原因，暫停、正在做另一份不算；一輪開了 `private_money`
-    （回答公開的功能）時模型只拿到「這次做不了、原因已另外告訴他」（沒有數字、不寫額度），原句留在 `private_notes`；
-    不是錢的原因、沒開的那一輪照舊；功能層拿走之後、這一輪結束之後才來的那句交給 `on_private_note`
+  - 整張單預扣一筆、只結算一次、記的不超過預扣；串流中估計超過能花的就關上游；剩的不夠就不開、不留預扣
+  - 回答公開的那一輪，跟錢有關的拒絕模型只拿到做不了，原句只給本人
+  - 等那一輪的回答貼完才交檔、回覆在回答底下；等太久照樣交
+  - 交成沒有都刪 Anthropic 上的檔，刪不掉的每小時再刪；表上不存內容與標題
+  - 重啟後做到一半的照預扣額結算、講中斷；不重複交、不重複結算
 
-上游是本機的假 Anthropic（aiohttp），帳是 `ClaudeLedger` 接記憶體裡的假表，做檔單的表是記憶體裡的假表；時間用假時鐘。
-
-執行：
-    cd src && python -m unittest test.test_claude_documents -v
+同檔另有設定、給不給工具（`document_offer`）、請求本文、pause_turn、刪串與取消、群主警報幾組。
+Anthropic 是本機的假伺服器，帳與單的表在記憶體裡，時間是假時鐘。
 """
 import asyncio
 import contextlib
@@ -307,6 +255,8 @@ class MemoryStore:
 
 
 class FakeDesk:
+    """假的交檔處（照 `DocumentDesk` 的介面）：記下每次交了什麼；上傳上限、交不交得成可以調。"""
+
     def __init__(self) -> None:
         self.limit = 25 * 1024 * 1024
         self.result = True
@@ -321,6 +271,8 @@ class FakeDesk:
 
 
 class DocTestBase(unittest.IsolatedAsyncioTestCase):
+    """各組共用的場景，做檔用到的開關都開；每位乾爹這期上限 10 美元，`spend` 之後剩多少照它算。"""
+
     async def asyncSetUp(self):
         self.upstream = FakeAnthropic()
         self.client = TestClient(TestServer(self.upstream.app))
@@ -478,6 +430,8 @@ class RequestBodyTests(unittest.TestCase):
 # ── 開單 ──
 
 class EstimateTests(unittest.TestCase):
+    """花費怎麼估：中斷的請求照估計記帳、估多了夾到能花的、送出前的估法跟串流中守門用同一套。"""
+
     def test_later_steps_reread_the_first_step_at_the_cache_read_price(self):
         """第一步寫進快取的那段，之後每一步照快取讀算（Anthropic 就是這樣計費），不是每一步都照快取寫；沒進快取的照輸入。"""
         stream = cd.StreamedMessage()
@@ -710,6 +664,7 @@ class OpeningTests(DocTestBase):
             await gate.wait()
             return await real(*args, **kwargs)
 
+        # 預扣那步讓出執行權：第二張在第一張還在預扣時進來
         self.enterContext(mock.patch.object(self.ledger, "areserve_up_to", slow))
         self.upstream.scripts.append(made("file_1"))
         self.upstream.add_file("file_1", "document.docx")
@@ -966,7 +921,7 @@ class DeliveryTests(DocTestBase):
         self.upstream.scripts.append(made("file_new", "file_old", "file_png"))
         self.upstream.add_file("file_new", "document.pptx", b"NEW", created="2026-11-26T07:00:05.5Z")
         self.upstream.add_file("file_old", "/tmp/outputs/document.pptx", b"OLD", created="2026-11-26T07:00:01Z")
-        self.upstream.add_file("file_png", "preview.png", b"PNG")
+        self.upstream.add_file("file_png", "preview.png", b"PNG")   # 副檔名不是單上的格式：不交、照樣刪
         await self.make(formats=("pptx",))
         self.assertEqual([("pptx", b"NEW")], [(f.fmt, f.data) for f in self.delivery().files])
         self.assertEqual(["file_new"], self.upstream.content_gets, "只下載挑中的")
@@ -1037,7 +992,7 @@ class DeliveryTests(DocTestBase):
 
     async def test_files_are_deleted_whether_or_not_posting_worked_and_leftovers_are_swept(self):
         self.desk.result = False
-        self.upstream.scripts.append(made("file_ok", "file_stuck", "file_gone"))
+        self.upstream.scripts.append(made("file_ok", "file_stuck", "file_gone"))   # file_gone 上游沒有：刪的時候回 404
         self.upstream.add_file("file_ok", "document.docx")
         self.upstream.add_file("file_stuck", "draft.docx", created="2026-11-26T06:00:00Z")
         self.upstream.delete_status["file_stuck"] = 500
@@ -1060,7 +1015,7 @@ class DeliveryTests(DocTestBase):
         async def wait_forever(seconds):
             await never.wait()
 
-        self.sleep = wait_forever
+        self.sleep = wait_forever   # 等回答的上限永遠不到：交得出去只因為回答貼完了
         self.upstream.scripts.append(made("file_1"))
         self.upstream.add_file("file_1", "document.docx")
         order = await self.open(targets=(11, 12))
@@ -1084,13 +1039,13 @@ class DeliveryTests(DocTestBase):
         self.assertGreaterEqual(self.clock.now(), 1000.0 + self.cfg.hold_max_seconds)
 
     async def test_what_is_delivered(self):
-        self.spend(7.9)
+        self.spend(7.9)   # 這份花 0.152，加上去跨過 10 美元的八成
         markdown = "# 標題\n\n| 欄 | 值 |\n|---|---|\n| a | 1 |"
         self.upstream.scripts.append(made("file_1", usage={"input_tokens": 1000, "output_tokens": 15_000}))
         self.upstream.add_file("file_1", "document.docx", b"WORD")
         order = await self.make(title='週報/第3週:草稿?' + "長" * 50, markdown=markdown)
         delivery = self.delivery()
-        name = "週報第3週草稿" + "長" * 33
+        name = "週報第3週草稿" + "長" * 33   # 拿掉不能用的字，最多 40 字
         self.assertEqual([("docx", f"{name}.docx", b"WORD")], [(f.fmt, f.name, f.data) for f in delivery.files])
         self.assertEqual(("md", f"{name}.md", markdown.encode("utf-8")),
                          (delivery.draft.fmt, delivery.draft.name, delivery.draft.data))
@@ -1186,6 +1141,8 @@ class _RecordingCursor:
 
 
 class _RecordingDb:
+    """記下 SQL 與參數、讀的時候回 `rows` 的假資料庫：看 `DocumentStore` 真正下了什麼、讀回來怎麼拆。"""
+
     def __init__(self):
         self.executed = []
         self.rows = []
@@ -1551,6 +1508,8 @@ class CancelTests(DocTestBase):
 # ── 給模型叫的工具 ──
 
 class ToolTests(unittest.IsolatedAsyncioTestCase):
+    """模型叫的做檔工具與那一輪（`DocumentRound`）：開單處是假的（預設回暫停中），看參數怎麼驗、交什麼去開單、回模型什麼。"""
+
     def setUp(self):
         self.round = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
         self.opened = mock.AsyncMock(return_value="做不了：做檔暫停中")
@@ -2015,6 +1974,8 @@ class AlertTests(DocTestBase):
 
 
 class ChatJobUntouchedTests(DocTestBase):
+    """做檔自己打 Anthropic、不經轉送端點：那一輪登記在轉送端點的對話工作，失敗、擋下、花費都不能被做檔改到。"""
+
     async def test_the_chat_job_in_the_relay_is_not_touched(self):
         job = llm_proxy.RelayJob(charge=cu.Charge(cu.SPONSOR, "sponsor_chat", user_id=SPONSOR_ID, ref=str(THREAD)),
                                  model=MODEL, budget_usd=1.0, max_output_tokens=16000)

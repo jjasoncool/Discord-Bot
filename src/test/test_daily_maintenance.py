@@ -1,18 +1,11 @@
-"""每日 04:00 維護的編排（`llm/persona/daily_maintenance.py`）：六步順序、失敗隔離、不重疊、補跑判斷。
+"""每日 04:00 維護的編排（`llm/persona/daily_maintenance.py`）。
 
 守的底線：
-  - ① emoji 字典 → ② 招牌梗衰減 → ③ persona agent → ④ 發布精簡版 → ⑤ 群內流行語 → ⑥ 夜間資料庫的本地補寫，照這個順序跑；
-    ⑥ 拿得到 guild、當天的截止時刻與排程用的模型
-  - 每一步失敗都不拖累後面；agent 關掉時 ③ 不跑、④ 照跑
-  - 同一時間只跑一輪：已經在跑時再呼叫只記 INFO、不重跑
-  - 補跑判斷：沒有寫入紀錄、或上次寫入早於上一個該跑的 04:00 → 補跑；否則跳過
-  - 上一個／下一個 04:00 的計算跨日正確
-  - 沒有 guild 時什麼都不做
+  - 六步照順序跑（表情字典、梗衰減、persona agent、發布精簡版、流行語、夜間資料庫補寫），一步失敗不拖累後面
+  - 同一時間只跑一輪：已經在跑時再叫不重跑
+  - 重啟後補跑：上一個該跑的 04:00 之後沒跑過（沒有紀錄或紀錄更早）才補
 
-hermetic：各步驟都換成會記錯順序的假函式，不碰資料庫與模型。
-
-執行：
-    cd src && python -m unittest test.test_daily_maintenance -v
+同檔另有 agent 關掉、04:00 跨日計算、每天到點只跑一次幾組。各步驟都是假的。
 """
 
 import asyncio
@@ -44,7 +37,7 @@ GUILD = SimpleNamespace(id=9, emojis=[])
 
 
 class _Steps:
-    """把五個步驟換成假函式，記下呼叫順序與參數；`fail` 指定哪幾步要炸；`gate` 讓 ③ 卡住等放行。"""
+    """把六個步驟換成假函式，記下呼叫順序與參數；`fail` 指定哪幾步要炸；`gate` 讓 ③ 卡住等放行。"""
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
@@ -92,6 +85,7 @@ class _Steps:
             mock.patch.object(agent_publish, "effective_publish_mode", lambda: "on"),
             mock.patch.object(member_names, "member_names_from_guild", lambda guild: {"1": ["甲"]}),
             mock.patch.object(llm_settings, "PersonaAgentSettings", lambda: SimpleNamespace(enabled=steps.agent_enabled)),
+            # 沒設人格萃取專用的模型：③ 與 ⑥ 照主模型
             mock.patch.object(dm, "load_llm_runtime_config", lambda path: SimpleNamespace(personality_model=None, model="主模型")),
         ]
 
@@ -103,6 +97,8 @@ class _Steps:
 
 
 class RunOnceTests(unittest.IsolatedAsyncioTestCase):
+    """一輪維護：六步的順序與拿到的參數、一步失敗不拖累後面、不跟還在跑的那輪重疊。"""
+
     def setUp(self):
         self.steps = _Steps()
         stack = contextlib.ExitStack()
@@ -114,7 +110,7 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
         await dm.run_once(GUILD)
         drafts = self.steps.kwargs_of("⑥")
         self.assertEqual((GUILD, "主模型"), (drafts["guild"], drafts["model"]))
-        self.assertEqual((7, 20), (drafts["deadline"].hour, drafts["deadline"].minute))
+        self.assertEqual((7, 20), (drafts["deadline"].hour, drafts["deadline"].minute))   # 要在 07:30 維護時段結束前收掉
         self.assertEqual(APP_TZ, drafts["deadline"].tzinfo)
         self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"])
         self.assertEqual(self.steps.kwargs_of("⑤"), {"guild": GUILD, "member_names": {"1": ["甲"]}})
@@ -127,7 +123,7 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
         self.steps.fail = {"①", "②", "③", "④", "⑤"}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
             await dm.run_once(GUILD)
-        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"], "④ 發布失敗、或發布關掉，候選照樣收")
+        self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"], "④ 發布失敗，候選照樣收")
         self.assertEqual(len([line for line in logs.output if "失敗" in line]), 5, "⑤ 失敗也不影響 ⑥")
 
     async def test_agent_disabled_skips_the_batch_only(self):

@@ -1,4 +1,4 @@
-"""批次算向量（`services/search/embed.py`）：哪些文件要算、怎麼增量、怎麼讓路給 bot。
+"""批次算向量（`services/search/embed.py`）：哪些文件要算、怎麼增量、補算前先同步。
 
 守的底線：
   - 只做指定日期之後的文件、新的先做；巴哈只做攻略、心得、情報、問題四類（回覆樓層照討論串標題判斷）
@@ -26,6 +26,8 @@ from test.test_search_index import SearchIndexTestBase  # noqa: E402
 
 
 class FakeStore:
+    """假的向量存放：只記每段屬於哪篇、內容 hash，夠判斷要不要重算與刪了哪幾段。"""
+
     def __init__(self):
         self.rows = {}           # chunk_id → (doc_id, text_hash)
         self.deleted = []
@@ -57,6 +59,8 @@ class FakeEmbedder:
 
 
 class EmbedTests(SearchIndexTestBase):
+    """真的索引（建在暫存資料夾裡現做的 scraper 資料庫上）規劃要算哪些、增量算向量；存放與 embedding 是假的。"""
+
     def build(self):
         index = self.make_index()
         index.sync()
@@ -72,6 +76,7 @@ class EmbedTests(SearchIndexTestBase):
 
         planned = plan(index.index_path, since="2026-01-01")
 
+        # 新的在前；去年那篇、閒聊那串不做
         self.assertEqual([d.doc_id for d in planned], ["bahamut:501", "bahamut:500", "ptt:M.1.A.001"])
         # 回覆樓層的段落帶討論串標題（索引裡的標題已正規化，全形括號會變半形）
         self.assertTrue(planned[0].chunks[0].text.startswith("【攻略】景燃養成"))
@@ -110,7 +115,7 @@ class EmbedTests(SearchIndexTestBase):
         self.assertEqual(list(store.rows), ["ptt:M.1.A.001#0"])
 
     def test_cutting_only_the_ending_still_removes_the_extra_chunk(self):
-        # 三段各約 240 字切成 3 段；刪掉最後一段後切成 2 段，而且這 2 段和原本的前兩段一字不差
+        # 四個段落各 240 字，切成 3 段；拿掉最後一個段落後切成 2 段，而且這 2 段和原本的前兩段一字不差
         paragraphs = ["".join(chr(0x4E00 + i * 300 + j) for j in range(240)) for i in range(4)]
         self.db.ptt("M.1.A.001", "[鳴潮] 長文", "\n".join(paragraphs), published="2026-03-01 10:00:00.000000")
         index = self.build()

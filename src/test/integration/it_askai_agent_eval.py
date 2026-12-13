@@ -1,30 +1,16 @@
-"""Agent 評估：拿搜尋考卷（42 題）加幾題不該查的閒聊，用真的模型跑完整的 /askai 工具輪，量「模型實際用起來」的結果。
+"""/askai 工具輪的評估：拿搜尋考卷加幾題閒聊，用正式模型跑完整工具輪（`it_askai_intel.answer`），
+量該查的有沒有查、附的連結對不對、閒聊有沒有亂查；分數在 `services/search/eval/agent_eval.py` 算。
+報告的 `queries`（模型自己寫的查詢字）可以交給 `services.search.eval.evaluate` 重放，量搜尋本身。
 
-和 `python -m services.search.eval.evaluate` 的差別：那邊的查詢字是群友原句或外部 agent 改寫的關鍵字，量的是搜尋本身；
-這裡的查詢字是正式模型自己寫的，還會量該查的有沒有查、回答附的連結對不對、閒聊有沒有亂查。
-走的路和 `it_askai_intel` 同一條（`answer`）：/askai 工具模式，沒有聊天紀錄與人物卡；每題只跑一次。
+守的底線：
+  - 一題超過時限（預設 10 分鐘）就中止、記成逾時：模型寫個不停時顯示卡被佔著，bot 的工作只能等
+  - 沒有經過紀錄的題目不算分，報告寫缺哪幾題、完不完整；`--limit` 也記進報告，試跑的不會被當成整份考卷
+  - 經過檔（`services/search/eval/private/`）含論壇原文、不進 git；一題跑完寫一行，中斷用 `--resume` 接著跑
+  - 回答內容對不對要人看（對照考卷的證據句），這支不判
 
-會呼叫主模型（每題約 1～2 分鐘，全部約 1 小時，排同一把 GPU 鎖），不要在 04:00～07:30 維護時段跑。
-
-執行（容器內）：
+執行（容器內；會叫主模型、排顯示卡的鎖，全部約 1 小時，避開 04:00～07:30 維護時段）：
     docker exec -w /app discord-bot python -m test.integration.it_askai_agent_eval --label Agent評估
     docker exec -w /app discord-bot python -m test.integration.it_askai_agent_eval --limit 2 --label 試跑
-    … --resume services/search/eval/private/<檔名>-經過.jsonl     # 中斷後接著跑（跑過的題目跳過）
-    … --score-only services/search/eval/private/<檔名>-經過.jsonl # 不跑模型，只重算分數
-    … --extra-rules /tmp/試驗規則.txt --label 加規則                # 規則最後多接一段試驗文字，和不加的比
-
-輸出：
-  - 每題的經過（回答全文、模型看到的工具結果）：`services/search/eval/private/<時間>-<名稱>-經過.jsonl`
-    ——含論壇原文，不進 git；一題跑完就寫一行，中斷不會白跑
-  - 報告（分數、模型寫的查詢字、文件 id）：`services/search/eval/reports/<時間>-<名稱>.json`
-    報告裡的 `queries` 可以直接交給搜尋評估重放，和外部 agent 改寫的那一份用同一把尺比：
-        docker exec -w /app search-mcp python -m services.search.eval.evaluate --mode 關鍵字 --rerank on \\
-            --keywords services/search/eval/reports/<報告檔> --label Agent-模型自己寫的查詢
-    工具回錯誤的呼叫不改分數（回錯誤的那次 search 算有查、沒找到，同一題別次 search 查到的照算）；報告的
-    `summary` 另外列幾題、哪幾題（`failed_tool_qids`、`failed_search_qids`），印出來的摘要也有一行
-    沒有經過紀錄的題目不算分：`summary` 寫應測幾題（`expected`）、缺哪幾題（`missing`）、完不完整（`complete`），
-    印出來的摘要也講；`--limit` 記在 `settings.limit`，試跑的報告才不會被當成整份考卷
-回答內容對不對要人看（對照 `services/search/eval/private/questions_with_evidence.json` 的證據句），這支腳本不判。
 """
 import argparse
 import asyncio
@@ -60,7 +46,7 @@ async def ask_one(service: LLMService, qid: str, question: str, kind: str, limit
     started = time.monotonic()
     record: dict = {"qid": qid, "kind": kind, "question": question}
     try:
-        # 一題的時間上限：模型偶爾會寫個不停（2026-10-12 有一題的最後一次回答跑了 14 分鐘還沒停），那段時間
+        # 一題的時間上限：模型偶爾會寫個不停（跑過十幾分鐘還沒停的），那段時間
         # 顯示卡被這個行程佔著，bot 自己的工作只能等。超過就中止這一題（連線一斷後端就停），記成逾時
         result, meta, web = await asyncio.wait_for(
             answer(service, question, trace_id=f"agent-eval-{qid}", extra_rules=extra_rules), limit)

@@ -1,18 +1,13 @@
-"""FB 貼文發到 Discord：影片、重發、已送紀錄（services.relay.fb_monitor、commands.article_commands）。
+"""FB 貼文發到 Discord：影片、重發、已送紀錄（`services.relay.fb_monitor`、`commands.article_commands`）。
 
 守的底線：
-  1. 影片貼文傳影片；回覆主文，不 @ 人；檔名是 .mp4，才會被當影片播。沒有圖片的影片貼文，主文不帶附件也不帶
-     embed 圖（封面由爬蟲端濾掉，這裡只看 bot 收到沒有圖時的行為）。
-  2. 高畫質超過上限、被 Discord 退回或上傳時連線中斷，就改標準畫質，都不行才給文章連結；連結用 pfbid，不用 url 欄。
-  3. 主文一送出就記已送；之後的圖片、影片不管怎麼壞，這篇都算送過，不能讓主文每小時多發一次。
-     圖片壞掉不能擋影片，一支影片壞掉不能擋下一支，也不能少了連結。主文本身沒送出去才不算。
-     這裡把 post_to_channel 換成替身，所以它退純文字後補送失敗那條路不在這裡守，缺口寫在 fb_monitor 開頭。
-  4. 影片網址沒有存：影片貼文第一次發文請爬蟲重開一次，多頻道共用；照片貼文不重開。
-  5. /resend_article 一定先重開拿新網址；重開失敗沿用舊的圖並告訴操作者；少了什麼要回給操作者，
-     頁面表示的格數（影片也佔一格）比重開拿到的多也要講，全部拿到就不講。
-  6. 影片下載超過上限就中止，不整支讀完；403 或連線錯誤回 None，不丟例外。
+  - 主文一送出就記已送，之後圖片、影片怎麼壞都算送過，不然主文每小時多發一次；圖壞不擋影片、一支壞不擋下一支
+  - 影片回覆主文、不 @ 人、檔名 .mp4 才會被當影片播；高畫質不行改標準畫質，都不行給文章連結
+  - 影片網址沒存：影片貼文第一次發文先請爬蟲重開一次；/resend_article 一定先重開拿新網址，少了什麼告訴操作者
+  - 影片下載超過上限就中止、不整支讀完；不連內部網路位址
 
-不連網、不碰資料庫：發文、下載、已送紀錄、活動都換掉（活動走真的 StateDB，不換會寫正式資料庫）。
+發文、下載、已送紀錄、建活動都是假的（建活動不換會寫正式資料庫）。
+`post_to_channel` 退純文字後補送失敗那條路不在這裡守。
 """
 import io
 import unittest
@@ -40,6 +35,8 @@ def http_error(status=413):
 
 
 class FakeChannel:
+    """記下送出的每一則；`fail` 裡的例外照順序丟給接下來幾次 send（None＝那次照常送）。"""
+
     def __init__(self, events, fail=()):
         self.events = events
         self.guild = GUILD
@@ -65,6 +62,8 @@ def post(**over):
 
 
 class Base(unittest.IsolatedAsyncioTestCase):
+    """主文、記已送、頻道上送出的每一則都依序記進 `self.events`，測試照順序比對。"""
+
     def setUp(self):
         self.events = []
         self.channel = FakeChannel(self.events)
@@ -110,6 +109,7 @@ class VideoPostTest(Base):
         self.assertIs(sent["mention_author"], False)
 
     async def test_main_post_has_no_attachment_without_images(self):
+        """影片封面在爬蟲的 API 就拿掉了（可能只是一張白圖）；這裡只看 bot 收到沒有圖的影片貼文時怎麼發。"""
         await self.send(post(has_video=True))
         self.assertFalse(self.main_kwargs.get("files"))
         self.assertIsNone(self.main_kwargs["embed"].image.url)
@@ -217,6 +217,7 @@ class VideoPostTest(Base):
         self.monitor.refresh_media = mock.AsyncMock(return_value={"images": ["https://a/1.jpg"], "videos": [VIDEO], "expected_images": 14})
         with self.assertLogs(module.logger, "WARNING") as logs:
             self.assertTrue(await self.send(post(has_video=True)))
+        # 頁面表示 14 格，拿到 1 張圖、1 支影片（影片也佔一格）：少 12 張
         self.assertTrue(any("少了 12 張" in line for line in logs.output))
         self.assertEqual(self.monitor.mark_content_as_sent.await_count, 1)
 
@@ -233,6 +234,8 @@ class VideoPostTest(Base):
 
 
 class SentRecordTest(Base):
+    """主文送出後的失敗：照樣算送過（主文不重發），少了什麼寫進 notes（重發時回給操作者）。"""
+
     async def test_unexpected_video_error_still_counts_as_sent(self):
         """沒列到的例外也一樣：這裡漏接的話，主文會每小時重發。"""
         self.monitor._upload_video = mock.AsyncMock(side_effect=KeyError("id"))
@@ -417,6 +420,8 @@ class ResendTest(Base):
 
 
 class FakeContent:
+    """一塊塊交出內容；`seen` 記下交出的每一塊，測試看讀到哪裡就停了。"""
+
     def __init__(self, chunks, seen):
         self.chunks = chunks
         self.seen = seen
@@ -556,6 +561,8 @@ class RefreshMediaTest(unittest.IsolatedAsyncioTestCase):
 
 
 class UploadLimitTest(unittest.TestCase):
+    """上傳上限＝伺服器的上限減 512 KB 餘裕（Discord 算的是整個請求，不只檔案）；拿不到伺服器時從 25 MB 減。"""
+
     def test_channel_uses_its_guild(self):
         self.assertEqual(upload_limit(SimpleNamespace(guild=GUILD)), GUILD.filesize_limit - 512 * 1024)
 

@@ -2,7 +2,7 @@
 
 用法（compose 的 command）：`APP_STARTUP_GATE=1 python -m test.gate`；手動：`cd src && python -m test.gate`。
 
-為什麼不跑全部：完整套件一千五百多項要 90～120 秒，每次重啟都付；而重啟時最該擋的是「起不來」那類問題
+為什麼不跑全部：完整套件有幾千項，每次重啟都跑一遍太久；而重啟時最該擋的是「起不來」那類問題
 （import 斷了、設定檔壞了、分層或共用元件被繞過），功能邏輯的回歸由收工前的完整測試與 CI 負責。
 新的守衛加進 GATE_MODULES；功能測試不要加，gate 才會一直很快。清單裡的模組夾帶的行為測試（開子行程這類）
 掛 `test.not_in_gate`，gate 跑到時略過。

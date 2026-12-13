@@ -1,16 +1,12 @@
-"""交易進度（services.community.trade_progress）：品項走到哪一步、等誰、能不能按、等待提醒何時發。
+"""交易進度（`services.community.trade_progress`）：每個品項走到哪一步、等誰、能不能按、何時提醒。
 
 守的底線：
-  1. 定金＋尾款：待付定金 →（已收到定金）已付定金・等貨 →（開始收尾款）待付尾款 →（已收到尾款）待交付／待寄出。
-     一次付清：待付款 →（已收到款項）待交付／待寄出。數位：已交付；實體：已寄出 →（需求方）已收到。
-  2. 加購的份數另外從頭走；取消還回的份數不算。
-  3. 錢沒收齊不能交付（單一品項或剩下的一起交付都一樣），理由列出哪些品項還沒收齊；沒東西可確認時說清楚。
-  4. 需求方按了「我已付」就改等供應方；同一筆不能一直按；之後又請了一筆尾款，就可以再按（講的是新的那筆）。
-     重複按已交付的品項，理由說「已經交付了」，不是說錢沒收齊。
-  5. 等待提醒：沒付錢 3、10、17 天各一次、之後不再催；按了我已付 3 天後提醒供應方一次；錢收齊沒交付 3 天後一次
-     （預購從可以交貨那一刻算）；數位商品需求方按「還沒領收」3 天後提醒供應方一次（被加購作廢的不算）；
-     實體寄出 7 天起每 3 天；等貨中不提醒；22:00～10:00 順延到 10:00；同一個對話一天最多一則。
-  6. 交易進度卡過期的判斷：只看會改變卡片的事件，提醒、通知不算。
+  - 錢沒收齊不能交付（單一品項或剩下的一起交付都一樣），並說出哪幾項還沒收齊
+  - 需求方按了「我已付」就改等供應方，同一筆不能一直按；之後又請了一筆尾款才能再按
+  - 加購的份數另外從頭走，取消還回的份數不算
+  - 提醒不能變成騷擾：沒付錢只在 3、10、17 天各催一次；22:00～10:00 順延到 10:00；同一個對話一天最多一則
+
+各種付款方式走過的狀態、各種等待提醒的天數在各案例。都是純函式，事件清單照時間順序手組。
 """
 
 import sys
@@ -30,6 +26,7 @@ from sys_settings.time_settings import APP_TZ  # noqa: E402
 T0 = datetime(2026, 11, 10, 12, 0, tzinfo=APP_TZ)
 
 
+# kind：deposit＝定金＋尾款、instant＝一次付清、preorder＝預購（可以交貨的時刻另外給）
 def item(key, qty, kind="deposit", name=None, price=500, balance=1300, returned=0):
     return dict(variant_key=key, name=name or f"玩偶{key}", kind=kind, qty=qty, unit_price=price,
                 unit_balance=balance if kind == "deposit" else None, returned=returned)
@@ -91,6 +88,7 @@ class StateTests(unittest.TestCase):
         log = Log().add(tp.ORDER, T0, {1: 1, 2: 1}).add(tp.DEPOSIT_RECEIVED, T0, {1: 1}, 500)
         log.add(tp.ORDER, T0 + timedelta(hours=1), {1: 1})
         prog = tp.progress(items, log.events, delivery="digital")
+        # 玩偶1 兩份併成一行；玩偶2 全退了不列；玩偶3 退一份剩 2
         self.assertEqual([(line.key, line.qty) for line in prog.lines], [(1, 2), (3, 2)])
         self.assertEqual(prog.line(1).state("digital"), tp.AWAIT_DEPOSIT)
         self.assertEqual(tp.pending_for(prog, tp.CONFIRM_DEPOSIT), {1: 1})
@@ -138,6 +136,7 @@ class StateTests(unittest.TestCase):
     def test_card_staleness_ignores_notices(self):
         log = Log().add(tp.ORDER, T0, {1: 1}).add(tp.REMINDER, T0, reference="pay:1:1:1")
         log.add(tp.PAID_CLAIM, T0, reference="full").add(tp.CUTOFF_NOTICE, T0, reference="1")
+        # 提醒、截止通知、我已付都不在改卡片的事件裡：最新的還是第 1 筆下單
         self.assertEqual(tp.latest_state_event(log.events), 1)
         self.assertIsNone(tp.latest_state_event([]))
 
@@ -276,6 +275,7 @@ class ReminderTests(unittest.TestCase):
         self.assertEqual([(r.to, r.reason) for r in due], [(tp.SUPPLIER, "redeliver")])
         self.send(log, due, T0 + timedelta(days=3, hours=2))
         self.assertEqual(self.remind(items, log, T0 + timedelta(days=30)), ([], None))
+        # 通知被加購這類事作廢時也記成同一種事件（reference＝superseded），那不是需求方按的，不提醒
         superseded = Log().add(tp.ORDER, T0, {1: 1}).add(tp.FULL_RECEIVED, T0, {1: 1}, 500).add(tp.DELIVERED, T0, {1: 1})
         superseded.add(tp.RECEIPT_REQUESTED, T0).add(tp.RECEIPT_HELD, T0, reference="superseded")
         self.assertEqual(self.remind(items, superseded, T0 + timedelta(days=5))[0], [])

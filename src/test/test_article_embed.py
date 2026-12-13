@@ -1,11 +1,8 @@
-"""官方公告轉發 embed：內文長度與原文連結。
+"""官方公告轉發的 embed（`ArticleMonitor.format_article_embed`）：內文放多長、怎麼連回原文。
 
-守的是 2026-09-22 修掉的那個洞：`article_desc` 全庫 532 篇皆為空字串，
-於是「沒有摘要時取前 300 字當預覽」的 fallback 變成唯一路徑 —— 一篇 8000 字的
-版本說明帖只發出前 300 字，導致自動建的活動連回來時，訊息裡一個字都沒提到那個活動。
-
-執行：
-    cd src && python -m unittest test.test_article_embed -v
+守的底線：
+  - 長公告不能只放前 300 字：官方的 article_desc 一律是空字串，內文就是唯一的預覽；版本說明的活動段落多在
+    1300 字之後，切太短會讓自動建的活動連回來時，訊息裡沒提到那個活動
 """
 
 import os
@@ -45,7 +42,7 @@ class ArticleEmbedTests(unittest.TestCase):
     # ── 長度 ──
 
     def test_long_article_is_not_cut_to_300(self):
-        """迴歸：舊行為是無條件切 300 字，活動段落（多在第 1300 字之後）整段消失。"""
+        """無條件切 300 字的話，活動段落（多在第 1300 字之後）整段消失。"""
         desc = self._embed(LONG_BODY).description
         self.assertGreater(len(desc), 1000, "長公告不該再被切成 300 字")
 
@@ -69,7 +66,7 @@ class ArticleEmbedTests(unittest.TestCase):
     # ── 連結出口 ──
 
     def test_embed_title_links_to_official_article(self):
-        """對齊 fb_monitor 的 embed url=；原本只有 article 這邊漏掉，訊息變成死路。"""
+        """對齊 fb_monitor 的 embed url=；漏掉的話訊息連不回原文、變成死路。"""
         self.assertEqual(self._embed(SHORT_BODY).url,
                          "https://wutheringwaves.kurogames.com/zh-tw/main/news/detail/5340")
 
@@ -83,10 +80,10 @@ class ArticleEmbedTests(unittest.TestCase):
         for bad in (None, "", "unknown"):
             self.assertIsNone(official_article_url(bad))
 
-    # ── 已移除的反向欄位 ──
+    # ── 不放的反向欄位 ──
 
     def test_no_content_preview_field(self):
-        """舊的「📝 內容預覽」條件是 <=1000 字，等於文章越長看到越少，方向是反的。"""
+        """「📝 內容預覽」只在 <=1000 字時放的話，等於文章越長看到越少，方向是反的。"""
         for body in (SHORT_BODY, LONG_BODY):
             names = [f.name for f in self._embed(body).fields]
             self.assertNotIn("📝 內容預覽", names)

@@ -1,16 +1,12 @@
-"""看到沒描述的表情或貼圖時讓模型看圖補字典（llm/preprocess/emoji_autofill.py）。
+"""看到沒描述的表情或貼圖時讓模型看圖補字典（`llm/preprocess/emoji_autofill.py`）。
 
 守的底線：
-- **使用者寫過的描述一律不動**：只寫空白、只有類別字的行，或檔裡沒有的（別的伺服器的）；
-  就地補時保留使用者選的類別，其他行一個字都不變
-- 別的伺服器的表情集中寫在檔尾 AI 專區；別的伺服器的貼圖寫 `sticker_dictionary.txt`（用 ID 當鍵）
-- 每個只看一次：寫進字典就不再是對象；看不出來、失敗、試跑看過的，隔一段時間才再看；同一個表情連發只看一次
-- 試跑（dry_run）只寫 log、不寫檔；每天有上限；04:00 維護時段不跑；任何錯誤都不往外丟（不能打斷 on_message）
-- 每天第一次改寫字典前備份；寫進去的描述馬上被讀到（不用重啟）；讀完到換名之間被手改了，照最新的重算、手改的留著
-- 本伺服器的貼圖有增刪改時，描述快取跟著更新；別的伺服器的貼圖查得到 AI 補的描述
+  - 使用者寫過的描述一律不動：只補空白的行、只有類別字的行（保留他選的類別）或檔裡沒有的
+  - 每個只看一次，看不出來的隔一段時間才再看；每天有上限
+  - 試跑只寫 log、不寫檔；04:00 維護時段不跑；任何錯誤都不往外丟（不能打斷 on_message）
+  - 寫字典前每天備份一次；寫的途中被手改了，照最新的重算、手改的留著
 
-執行：
-    cd src && python -m unittest test.test_emoji_autofill -v
+同檔另有別的伺服器的表情與貼圖寫在哪、本伺服器貼圖描述快取幾組。
 """
 
 import asyncio
@@ -38,6 +34,7 @@ from utils import hot_files  # noqa: E402
 from sys_settings.llm_settings import EmojiAutofillSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
+# 假字典：寫過描述的、只有類別字的、空白待填的各一行，另有一段自動偵測區
 DICT = """# 註解
 frog_angry = 生氣 | negative
 let_me_see_see = think
@@ -61,6 +58,8 @@ def msg(content="", stickers=(), bot=False, guild=None):
 
 
 class FilesTestBase(unittest.TestCase):
+    """表情與貼圖字典換成暫存檔，熱讀快取先清掉，讀到的才是這份。"""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -82,6 +81,8 @@ class FilesTestBase(unittest.TestCase):
 
 
 class TargetTests(FilesTestBase):
+    """一則訊息裡哪些表情、貼圖要看圖補字典。"""
+
     def test_what_needs_a_picture(self):
         m = msg("<:frog_angry:1> <:let_me_see_see:2> <:pending:3> <a:worryWDYM:4> <:worryWDYM:4>",
                 [sticker(10, "本伺服器"), sticker(11, "已補過"), sticker(12, "動態", "lottie"), sticker(13, "NanaSussy")])
@@ -98,8 +99,8 @@ class TargetTests(FilesTestBase):
 
 
     def test_this_servers_own_even_before_the_cache_is_loaded(self):
-        """10-03 實例：重啟後連上 Discord（03:31:49）到貼圖快取載完（03:31:52）之間，有人貼了本伺服器的
-        IDEA，被當成別的伺服器的寫進貼圖字典。今天新增、04:00 還沒登記進字典的本伺服器表情也是同一類。
+        """重啟後連上 Discord 到貼圖快取載完之間的幾秒，本伺服器的貼圖會被當成別的伺服器的、寫進貼圖字典；
+        今天新增、04:00 還沒登記進字典的本伺服器表情也是同一類。
         → 看訊息所屬伺服器自己的清單（連上 Discord 就有），不只靠預載的快取。"""
         guild = SimpleNamespace(stickers=[SimpleNamespace(id=20)], emojis=[SimpleNamespace(id=21, name="brand_new")])
         m = msg("<:brand_new:21> <:other_server:22>", [sticker(20, "IDEA"), sticker(23, "別人的")], guild=guild)
@@ -131,6 +132,8 @@ class ParseAnswerTests(unittest.TestCase):
 
 
 class FillTests(FilesTestBase):
+    """把一個表情的描述寫進字典：使用者寫過的不動，其他行一個字都不變。"""
+
     def fill(self, name, desc, cat):
         return ed.fill(name, desc, cat, backup_dir=str(self.backup_dir))
 
@@ -249,6 +252,8 @@ class StickerCacheUpdateTests(unittest.TestCase):
 
 
 class _Session:
+    """假的下載連線：下載函式也換掉了，只要 async with 得起來。"""
+
     async def __aenter__(self):
         return self
 
@@ -257,6 +262,8 @@ class _Session:
 
 
 class ObserveTests(FilesTestBase):
+    """看到一則訊息時的整段流程：問模型是假的、每天上限設 3、時間停在中午。"""
+
     def setUp(self):
         super().setUp()
         af._in_flight.clear()
@@ -347,7 +354,7 @@ class ObserveTests(FilesTestBase):
     def test_human_written_description_wins(self):
         """使用者手動補了描述（不用重啟）→ 不看、不寫。"""
         self.emoji_path.write_text(DICT.replace("pending =", "pending = 使用者寫的"), encoding="utf-8")
-        os.utime(self.emoji_path, (NOON.timestamp() + 99, NOON.timestamp() + 99))
+        os.utime(self.emoji_path, (NOON.timestamp() + 99, NOON.timestamp() + 99))   # 熱讀照修改時間判斷檔案換了沒
         self.run_observe(msg("<:pending:3>"))
         self.ask.assert_not_awaited()
         self.assertEqual(ed.entries()["pending"].description, "使用者寫的")
@@ -360,6 +367,8 @@ class ObserveTests(FilesTestBase):
 
 
 class WiredInTests(unittest.TestCase):
+    """bot 真的接上了：收到訊息叫它、貼圖更新事件更新快取、問模型時附上那張圖。"""
+
     def test_discord_bot_hooks(self):
         with open(os.path.join(SRC_DIR, "discord_bot.py"), encoding="utf-8") as f:
             src = f.read()

@@ -1,25 +1,14 @@
 """一次網路搜尋（`llm/retrievers/web/search.py` 的 `search_web`）：/askai 的關鍵字模式與工具模式共用。
 
 守的底線：
-  - 新聞路由改送引擎、不送 categories（同送時 SearXNG 取聯集，會把停用的引擎叫來陪跑）；新聞引擎不限時間、一般引擎
-    （Yahoo）限最近一個月，兩路同時送；合起來照日期新到舊排（一般引擎讀得出日期的一起排），沒日期的排在後面；
-    只有一邊出錯不算整次失敗；不再問 bing news；呼叫端指定時間範圍時新聞引擎照樣不帶（它不支援、帶了會被跳過），
-    抓回來濾掉早於那段時間的，一般引擎照指定的查
-  - 窄路由（限類別或限時間，任一個就算）結果太少：換通用引擎、不限類別與時間再查一次，合併去重、窄路由的排前面、不超過 top_k；
-    經過記在 meta.fallback
-  - 去重看的是同一頁（`url_key`）：http／https、www.、結尾斜線、追蹤參數不同的只留一筆，新聞兩路與補查都是
-  - 補查也沒結果：留著主搜的結果，meta 記下補查過
-  - 不補查：主搜出錯（SearXNG 本身異常，重試無益）、結果夠多、本來就是通用不限時的
-  - 同一個查詢（同字串、同路由）短時間內直接用上次的結果，少打引擎；出錯、0 筆、有引擎沒回應（結果不完整）的不記
-  - 補查合併後，主搜的引擎狀況另外留在 meta，答案數照合併後的算
-  - 直接答案（匯率、天氣、維基摘要）在快取與補查之後都留著；只有直接答案、沒有網頁也算有結果
-  - SearXNG 這次壞了而且可能是一時的（逾時、連不上、5xx、有引擎只是慢）就等一下、同一條路由重查一次，第一次的原因記在
-    meta.retried_after；回 4xx、引擎全被擋、查不到、有結果都不重查
-  - 重查、補查的那行 log 只留原因與筆數，查詢字只記在 DEBUG（search-mcp 替 Hermes 查的字也從這裡過）
-  - 守衛：別處直接呼叫 `fetch_web_results` 會被擋
+  - 新聞送 engines、不送 categories：兩個一起送時 SearXNG 取聯集，停用的引擎也會被叫來
+  - 新聞引擎一律不帶時間範圍：它不支援，帶了會整個被跳過；要限時間就抓回來再照日期濾
+  - 窄路由（限類別或限時間）結果太少就換通用引擎補查；同一頁換個寫法只留一筆（`url_key`）
+  - SearXNG 一時壞掉（逾時、連不上、5xx）同一條路由重查一次；4xx、引擎全被擋、查不到不重查
+  - 查詢字只記 DEBUG：Hermes 替乾爹串、/askai 高階查的字也從這裡過，不能進正式 log
 
-執行：
-    cd src && python -m unittest test.test_web_search -v
+同檔另有短時間內的快取、SearXNG 算不算壞了（`ServiceBrokenTests`）、擋直接呼叫 `fetch_web_results` 的守衛。
+`fetch_web_results` 是假的，不打 SearXNG。
 """
 
 import asyncio
@@ -57,6 +46,9 @@ def outcome(results, error=None, answers=()):
 
 
 class SearchWebTests(unittest.IsolatedAsyncioTestCase):
+    """`search_web` 的新聞兩路、補查、重查與快取。假的 `fetch_web_results` 照呼叫順序回 `self.replies`：
+    新聞先是新聞引擎（有日期的）那路、再來一般引擎那路，之後才是補查。"""
+
     def setUp(self):
         self.calls = []
         self.replies = []
@@ -125,6 +117,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("fallback", result.meta, "合起來夠多就不補查")
 
     async def test_the_same_page_written_differently_is_kept_once(self):
+        # 和 hit() 同一頁，只差 http、www.、結尾斜線與追蹤參數
         def written_differently(n, prefix="a", **kwargs):
             return WebResult(title=f"dup{n}", url=f"http://www.{prefix}.example/{n}/?utm_source=x", snippet="s",
                              engine="yahoo", **kwargs)
@@ -175,7 +168,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         dated_timeout = side("duckduckgo news", error="timeout")
         recent_silent = side("yahoo", silent=[("yahoo", "Suspended: timeout")])
-        self.replies = [dated_timeout, recent_silent, outcome([], error="timeout"),
+        self.replies = [dated_timeout, recent_silent, outcome([], error="timeout"),     # 第一次：兩路都沒查成，補查也逾時
                         side("duckduckgo news"), outcome([hit(1, "b")]), outcome([])]   # 重查：結果少，照樣補查
         with mock.patch("llm.retrievers.web.search.asyncio.sleep", new=mock.AsyncMock()):
             result = await search_web("颱風", settings=SETTINGS, categories="news")
@@ -232,6 +225,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_fallback_when_it_would_not_help(self):
         cases = {
+            # SearXNG 本身壞了：換引擎補查也一樣
             "主搜出錯（重查一次也出錯）": ([outcome([], error="timeout")] * 2, {"time_range": "day"}),
             "結果夠多": ([outcome([hit(i) for i in range(3)])], {"time_range": "day"}),
             "本來就是通用不限時": ([outcome([hit(1)])], {}),
@@ -299,6 +293,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.calls), len(first) + 1)
 
     async def test_direct_answers_survive_the_cache_and_the_top_up(self):
+        # 只有直接答案、沒有網頁也算有結果，照樣記進快取（網頁和答案都沒有才不記）
         self.replies = [outcome([], answers=["1.0 USD = 31.96 TWD"])]
         await search_web("1 USD to TWD", settings=SETTINGS)
         again = await search_web("1 USD to TWD", settings=SETTINGS)
@@ -330,6 +325,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 2)
 
     async def test_the_top_up_keeps_what_the_first_search_saw(self):
+        """補查合併後 meta 的其他欄位是補查那次的：主搜的沒回應引擎要另外留，答案數照合併後的答案重算。"""
         primary = WebRetrievalOutcome(results=[hit(1)], answers=["颱風警報"],
                                       meta={"error": None, "unresponsive_engines": [["duckduckgo", "CAPTCHA"]]})
         self.replies = [primary, outcome([hit(2, "b"), hit(3, "b")])]
@@ -391,7 +387,7 @@ class DirectSearxngGuardTests(unittest.TestCase):
                 "    b = await web.search_web(q, settings=s)\n",
                 encoding="utf-8",
             )
-            self.assertEqual(_find_direct_searxng_queries(path), [3])
+            self.assertEqual(_find_direct_searxng_queries(path), [3])     # 第 3 行直接叫；第 4 行經 search_web，不算
 
 
 if __name__ == "__main__":

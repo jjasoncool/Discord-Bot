@@ -1,68 +1,15 @@
-"""Hermes 的模型端點（`services/llm_proxy.py`，掛在通知伺服器的 /v1）。
+"""bot 掛在通知伺服器上的三個端點（`services/llm_proxy.py`）：Hermes 用本地模型的 /v1（`LlmProxy`）、
+Hermes 打 Claude 的轉送（`ClaudeRelay`）、search-mcp 打 Claude 網搜的轉送（`WebSearchRelay`）。
 
 守的底線：
-  - 只認 Bearer HERMES_API_KEY：沒帶、帶錯、或帶通知密鑰都回 401；沒設金鑰就根本不掛路由
-  - 模型名不是 bot 正在用的那個（或它的固定代稱）回 400，而且不碰閘門、不打後端
-  - 固定代稱（Hermes 的設定寫的名字）：送給後端、推載入、記用量的都是當下主模型的真名（串流也是）；換了主模型，
-    下一個請求就照新的，換下來的舊真名不再放行；代稱設成空字串就不認代稱
-  - 整段回應都拿著 GPU 閘門（持有者標 hermes），結束才放；串流每寫一塊就續租
-  - 請求原樣送出：只夾 max_tokens 上限、串流補 include_usage；後端的回應（JSON 或 SSE 每一行）原樣交回去
-  - 每次請求記一行 llm_usage feature=hermes（串流從最後一塊取）
-  - 等閘門超過上限回 503＋Retry-After；正在產圖直接 503；後端非 2xx 的狀態碼與本文原樣交回；
-    後端連不上或逾時回 503；串流途中出錯在串流裡回報、閘門照放
-  - 通知伺服器掛路由時放大本文上限、開 handler_cancellation（對方斷線就取消、放鎖）
-  - Claude 網搜轉送（`/websearch`）：只認 search-mcp 專用的轉送金鑰（`search_relay_key`；x-api-key 或 Authorization: Bearer，
-    新版套件送後者），Hermes 的轉送權杖、放在通知的 X-Notify-Secret 標頭都回 401；總開關或網搜備援關著 403、只記錄時記查詢字回 403；
-    只收網搜的樣子（指定模型、一個網搜工具、一句查詢字），送出時照 bot 這份重新組；每天次數用完回 402（訊息給模型轉告）、
-    次數白天與夜間工作（夜間工作區裡 Hermes 工作叫的）分開數、上限照今天的額度；讀不到次數不查、用到最後一次通知群主；算誰的：號碼牌優先、其次正好一件在跑的工作（預算用完 402；花費、門檻、
-    來源算進那件）、否則夜間；號碼牌不對 403 不扣額度；串流也照樣記帳、讀來源。bot 自己的備援用完號碼牌就收回
-  - Claude 轉送端點：只認轉送權杖（x-api-key 或 Authorization: Bearer，Hermes 的套件升級後送後者）；工作編號認不得或工作區不對就拒絕、通知群主、不扣額度；只放行那件工作
-    的模型；沒設金鑰的工作區拒絕；工作預算、額度用完或帳寫不進去回 402 billing_error、不重試、不送出。
-    送出時換成 bot 的金鑰、拿掉取樣參數與快速模式、拿掉伺服器端工具、強制叫工具改 auto、adaptive 補思考區塊綁定與它的
-    beta；回應原樣交回（只帶重試要的標頭），串流一個位元組都不改；照上游回的用量結算（輸入與快取讀 message_start、
-    輸出讀最後一個 message_delta），提醒門檻交給工作；上游回錯撤銷預扣；對方中途斷線照收到的用量記帳；
-    Claude 回了思考區塊的那則送回來少了思考區塊才通知（一件工作一次），本來就沒思考就叫工具的不算，歷史裡叫工具區塊的
-    id 不是字串的不看、請求照送；沒設轉送權杖就不掛路由
-    對話工作帶的附圖（Hermes 直接放進主請求）原樣送上游、工具照樣把關。
-    標頭帶的是登記的別名時，log 與群主的除錯檔寫的還是 bot 自己的工作編號；本文不是 JSON（巢狀太深、解不開的
-    也算）或太大：認不得的工作回 403、通知群主，認得的回 400／413 並記在那件上，總開關關著時先照總開關擋；總開關
-    關著時認不得的工作不通知群主。
-    Claude 回應裡每個叫工具區塊的 id 記在那件工作上：那一塊轉回給 Hermes 之前就記好，串流與整份回應都記、參數讀不懂的
-    也記，只留最新的幾個（滿了丟最舊的）；Claude 網搜備援的回應不記到工作上。
-    標頭的值不是登記的（Hermes 換了算法、沒帶標頭）：照請求的第一則 user 訊息認同一個工作區裡題目一字不差的那一件
-    （字串或一個文字區塊、頭尾空白不算；帶圖的題目另外放行後面的圖片提示行，要有圖片區塊、是登記時有圖的工作；多了別的字、
-    只是包含題目、字數一樣內容不同都不算；提示行要緊接在空白後面、是 Hermes 的那個樣子、行數與長度有上限；一字不差的
-    優先於只多了提示行的），照常送出、預扣記在那件上。幾件題目一樣時只認對話裡帶著自己叫過的工具的那一件，分不出來拒絕。
-    題目對得上、對話裡叫工具的 id 卻都不是那件的：拒絕（值是剛結束的工作記下的就安靜地拒絕），值是這件自己記下的不看
-    （記給別件的值不算）。叫工具的 id 只從 Claude 的回應記，請求的歷史帶來的不算這件叫過的。
-    記下的值只當佐證：題目對不上時要對話裡有這件叫過的工具，或是壓縮對話的那種請求（一則 user、不帶工具）而且這件
-    已經收過 Claude 叫工具的回應、登記中的其他工作（兩個工作區都算）都認到了，才算那件（還沒叫過工具的工作收到那種
-    請求：拒絕、通知群主、不扣額度，別件叫過工具也不算）；單獨一個記下的值一律拒絕，什麼都不記到那件上（預扣、工具呼叫、群主的除錯檔）。
-    記下的值帶著別件的題目來：算別件的，這個值從此不認（帶著它的請求照內容認、不再當成剛結束那件的
-    收尾）。結束的工作記下的值只留一小時，過了跟沒看過的值一樣。登記的值永遠優先：內容對得上別件也照標頭算，
-    打到另一個工作區的網址一律拒絕（內容對得上那邊的工作也一樣）；剛結束的工作登記的值一小時內安靜地拒絕、不看內容，
-    過了才照內容認。沒帶標頭：每次照內容認、什麼都不記。
-    給群主的提醒每個行程各一次（記下新的值、沒帶標頭、值不只一件在用），寫值的樣子不寫整個值；沒帶標頭、值不只一件
-    在用的 log 一件工作最多一行，早就記給這件的值不再記；認不出來而拒絕的照原因講（幾件題目一樣、對話裡的工具呼叫
-    不是那件的）、計數加一，安靜拒絕的不算。每件工作的第一個請求照標頭認到時順便用內容比一次，對不上記一行（一件
-    最多一行）、不影響算誰的；題目一樣的有兩件算對不上，本文讀不懂的那次、照內容認到的不比。怎麼認到的在總開關
-    擋下之前就記在工作上；總開關關著時剛結束的工作也先照總開關擋。這條路的 log、給群主的話、工作的 repr 都沒有
-    題目與請求的文字。
-    對話工作叫 bot 的工具：號碼牌的鍵只算工具宣告裡型別是字串的參數（做檔的 formats 被 Hermes 從字串改成陣列照樣認得）；
-    讀不懂的工具參數 log 只記長度、不記內容；/askai 高階的請求帶了做檔工具（這一題沒給做檔）轉送前拿掉、不拒絕
-    對話工作的請求少了這件授權的工具：照送、不擋，每個工具記從什麼時候開始少（給狀態面板），新少的記一行 WARNING、
-    還少著不再記，帶回來就解除；交辦研究不看；不帶工具的請求只在對話裡還沒叫過工具時算（輪數用完要它總結的那次不看）
-    交辦研究、夜間（Hermes 預設 profile）：授權表沒給的 MCP 工具與 Hermes 自動加的通用工具拿掉、照送；技能與待辦以外的
-    內建工具整件拒絕、通知群主、不扣額度、不送出；請求裡有工具搜尋的橋接工具時那件改成只記不擋、全部照送，同一個
-    轉送端點只通知群主一次；下一件沒帶橋接工具的解除那把（之後又帶就再通知一次），下一件沒帶不該有的內建工具的解除
-    內建工具那把
-  - 狀態面板的重測（`ClaudeRelay.probe_keys`）：兩把工作區金鑰各列一次 Anthropic 的模型（跟轉送同一個上游、同樣挑金鑰），
-    沒設的標「沒設」不算失敗；被拒、連不上算失敗；不通知群主、不記進 Claude 狀態
+  - /v1 只放行主模型與固定代稱（換主模型後舊真名不放行）；後端回 401 改 502，不然 Hermes 以為是自己的金鑰錯
+  - Claude 轉送：認不得的工作、別的模型、總開關關著都不送不扣錢；預算用完回 402（回 429 Hermes 會一直重送）
+  - 照上游回的用量結算、上游出錯撤銷預扣、中途斷線照收到的記帳；輸出上限夾到剩的錢付得起的量
+  - 標頭認不出是哪件時照題目一字不差認，分不出來就拒絕：錢不能記到別件上
+  - 對話工作的工具照授權表把關：工具表以外的整件拒絕，表上有但這件沒授權的轉送前拿掉
 
-後端、閘門、LLMService 都換成假的；aiohttp 用測試用的本機伺服器（隨機 port、只在本機）。
-
-執行：
-    cd src && python -m unittest test.test_llm_proxy -v
+同檔另有網搜轉送（每天次數白天夜間分開、算誰的）、交辦研究與夜間的工具、號碼牌、除錯檔、`probe_keys` 幾組。
+後端、閘門、LLMService、Anthropic API、用量帳都是假的；aiohttp 用本機的測試伺服器。
 """
 import asyncio
 import contextlib
@@ -169,6 +116,8 @@ SSE_LINES = [
 
 
 class ProxyTestBase(unittest.IsolatedAsyncioTestCase):
+    """/v1（`LlmProxy`）的底座：假的閘門、後端與主模型接上本機的測試伺服器；等閘門 0.05 秒就放棄。"""
+
     def settings(self, **overrides):
         values = {"api_key": KEY, "proxy_max_wait_seconds": 0.05, "proxy_retry_after_seconds": 7, "proxy_max_tokens": 256}
         values.update(overrides)
@@ -300,6 +249,8 @@ class ModelAliasTests(ProxyTestBase):
 
 
 class ForwardingTests(ProxyTestBase):
+    """/v1 拿到請求之後：原樣轉給後端（只夾輸出上限）、原樣交回，出錯時回哪個狀態碼、閘門照放。"""
+
     async def test_non_stream_passes_body_through_and_logs_usage(self):
         client = await self.client_for(self.proxy())
         body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "temperature": 0.3,
@@ -444,6 +395,8 @@ class RawCompletionEnvelopeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NotifyServerWiringTests(unittest.IsolatedAsyncioTestCase):
+    """通知伺服器怎麼掛 /v1。開 handler_cancellation 是為了對方斷線時取消請求、放掉閘門。"""
+
     def server(self, api_key):
         return notify_server.NotifyServer(SimpleNamespace(), settings=NotifyServerSettings(shared_secret="n"),
                                           hermes_settings=HermesSettings(api_key=api_key, proxy_max_body_bytes=12345))
@@ -585,6 +538,8 @@ class FakeLedger:
 
 
 class RelayTestBase(unittest.IsolatedAsyncioTestCase):
+    """Claude 轉送的底座：假的 Anthropic 與假的帳，登記一件乾爹工作區的工作 JOB（預算 2 美元）；只設了乾爹工作區的金鑰。"""
+
     async def asyncSetUp(self):
         self.upstream = FakeAnthropic()
         app = web.Application()
@@ -633,6 +588,8 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
 
 
 class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
+    """狀態面板「Claude API」的重測（`probe_keys`）：兩把工作區金鑰各向 Anthropic 列一次模型。"""
+
     async def asyncSetUp(self):
         self.seen = []
         self.status = {"real-sponsor-key": 200, "real-nightly-key": 200}
@@ -684,6 +641,8 @@ class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RelayAccessTests(RelayTestBase):
+    """不送出、不扣錢就擋下的請求：轉送權杖、工作與工作區、總開關、模型、本文、工作區金鑰、預算與額度。"""
+
     async def test_only_the_relay_key_gets_in(self):
         bearer = {key: value for key, value in RELAY_HEADERS.items() if key != "x-api-key"}
         for headers in ({**RELAY_HEADERS, "x-api-key": "wrong"}, {**bearer, "Authorization": "Bearer wrong"},
@@ -932,6 +891,7 @@ class RelayToolTicketTests(RelayTestBase):
         await response.read()
 
     async def test_only_this_jobs_bot_tools_from_the_response_count(self):
+        # 依序：search-mcp 的工具、bot 的條目但這件沒有的工具、別的條目的同名工具、這件的讀圖
         await self.run_stream(self.stream(_tool_use_events("mcp__intel__search", ['{"query":"x"}']),
                                           _tool_use_events("mcp__bot_chat__other", ['{}'], 2),
                                           _tool_use_events("mcp__evil__chat_search", ['{}'], 3),
@@ -1556,6 +1516,8 @@ class RelayRecognitionOrderTests(RelayContentTestBase):
 
 
 class RelayContentHelperTests(unittest.TestCase):
+    """照內容認工作用到的小函式：對話裡叫工具的 id 是不是這件的、第一則 user 的文字、題目標記、標頭值的樣子、壓縮對話的樣子。"""
+
     def setUp(self):
         self.job = llm_proxy.RelayJob(charge=claude_usage.Charge(claude_usage.SPONSOR, "research", ref=JOB),
                                       model=CLAUDE_MODEL, budget_usd=1.0, max_output_tokens=16000)
@@ -2010,6 +1972,8 @@ class RelayRecordToolTests(DefaultProfileToolBase):
 
 
 class RelayToolClaimTests(unittest.TestCase):
+    """工具端點拿號碼牌認是哪件工作：照工具名與參數認領最舊的那筆；太舊的、工作已結束的不算。"""
+
     def setUp(self):
         self.now = [100.0]
         self.jobs = llm_proxy.RelayJobs(clock=lambda: self.now[0])
@@ -2097,6 +2061,8 @@ class RelayOutputCapTests(RelayTestBase):
 
 
 class RelayForwardingTests(RelayTestBase):
+    """放行之後：換成 bot 的金鑰、刪改請求再送，回應原樣交回、照上游的用量結算；Hermes 拿掉 Claude 寫的思考區塊時通知群主。"""
+
     async def test_a_reply_is_forwarded_with_the_real_key_and_settled_at_the_real_cost(self):
         self.settling_seen = []
         self.ledger.on_settle = lambda: self.settling_seen.append(self.job.settling)
@@ -2331,6 +2297,8 @@ class RelayPromptLogTests(RelayTestBase):
 
 
 class RelayBodyTests(unittest.TestCase):
+    """`prepare_relay_body`／`relay_betas`：送上游前怎麼改請求本文與 beta 標頭。"""
+
     def test_between_tools_is_left_alone_and_only_server_tools_means_no_tools(self):
         body, changed = llm_proxy.prepare_relay_body(
             {"model": "m", "thinking": {"type": "between_tools"}, "tools": [{"type": "web_fetch_20260209", "name": "f"}],
@@ -2387,14 +2355,14 @@ WEB_MESSAGE = {
 
 class WebSearchRelayTests(RelayTestBase):
     """search-mcp 打 Claude 網搜的轉送：只認 search-mcp 專用的金鑰、看開關與每天次數、只收網搜的樣子而且照 bot 這份
-    重新組、算誰的照號碼牌或正在跑的那件工作。"""
+    重新組、算誰的照號碼牌、search-mcp 帶的搜尋參數或正在跑的那件工作。"""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.switch.claude_web_fallback_mode = "on"
         self.upstream.message = WEB_MESSAGE
         self.used_today = claude_usage.WebSearches()
-        self.web_limits = (10, 40)
+        self.web_limits = (10, 40)   # 今天的上限：白天 10 次、夜間工作 40 次
 
         async def searches_today():
             if isinstance(self.used_today, Exception):

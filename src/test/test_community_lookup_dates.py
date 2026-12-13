@@ -2,7 +2,7 @@
 
 守的底線：
   1. 日期寫法跟商品的預購截止一樣寬鬆（共用 utils.user_dates）：`2026-04-20`、`2026/04/20`、全形都收。
-  2. 讀不懂就說是哪一欄、附範例；起始日在未來就擋。
+  2. 讀不懂就說是哪一欄；起始日在未來就擋。
   3. 結束日超過今天自動改成今天；起訖顛倒自動互換；區間最多 180 天。
 """
 
@@ -34,6 +34,7 @@ class DateRangeTests(unittest.TestCase):
                 self.assertEqual(lookup._validate_date_range(start, end), ("2026-09-01", "2026-09-30", None))
 
     def test_unreadable_says_which_field(self):
+        # 沒寫年份、2 月沒有 30 號：都算讀不懂
         self.assertIn("起始日", lookup._validate_date_range("9/1", "2026-09-30")[2])
         self.assertIn("結束日", lookup._validate_date_range("2026-09-01", "2026/02/30")[2])
 

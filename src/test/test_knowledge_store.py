@@ -1,20 +1,13 @@
 """夜間資料庫的存取（`llm/storage/knowledge_store.py`）：程式這一層的檢查。
 
 守的底線：
-  - 不認得的來源、狀態、種類、模式不寫；本地補寫的草稿不能直接可信，也不能升；夜間的詞義不能直接寫成可信
-    （先寫待確認、寫佐證，再照升級那條改，升級時間才記得上）；執行紀錄只收認得的欄位，做完一批只記進度
-  - 候選：不認得的來源不寫；空的詞略過；詞的小寫存進 term_key（同一個詞不同大小寫歸在一起）、引文與查詢字截短、
-    查到的結果存成 JSON；回新寫進幾筆（重複的由資料庫略過）
-  - 本地草稿重查：還是草稿才改寫、寫佐證，通過才照升級那條升（記成夜間寫的）；已經不是草稿就什麼都不寫
-  - 晚上的候選照模式與「多久以前查過的不算」查；本地補寫也是一種執行紀錄；照跑不寫做完幾晚只收認得的種類與模式
-  - 資料庫的例外換成 KnowledgeStoreError；表在第一次用到時才建（一次）
-  - 測試模式：沒注入資料庫的直接丟錯，碰不到正式的表
+  - 只有群主手寫的能直接寫成可信；夜間的詞義先寫待確認與佐證，再照升級那條改，升級時間才記得上
+  - 本地補寫的草稿不能直接可信、也不能升；重查時還是草稿才改寫，已經不是草稿就什麼都不寫
+  - 不認得的來源、狀態、種類、模式，在碰資料庫之前就擋下
+  - 資料庫的例外換成 KnowledgeStoreError
+  - 沒注入假資料庫的直接丟錯，測試碰不到正式的表
 
-語句本身（手寫的不覆蓋、升級與退回、發布清單、候選、事件、人物、執行紀錄）在真的 Postgres 暫存表上跑：
-    docker exec -w /app discord-bot python -m test.integration.it_knowledge_sql
-
-執行：
-    cd src && python -m unittest test.test_knowledge_store -v
+SQL 語句本身（手寫的不覆蓋、升級與退回、候選、事件）在真的 Postgres 上跑：`integration/it_knowledge_sql.py`。
 """
 import contextlib
 import os
@@ -33,6 +26,8 @@ from llm.storage import knowledge_store as ks  # noqa: E402
 
 
 class FakeDb:
+    """替身：記下送出的 SQL 與參數；fetchone 一律回 7（新列的 id、計數都是它）、預設改到 1 列，fail 時一連就丟錯。"""
+
     def __init__(self):
         self.statements = []
         self.fail = False
@@ -132,7 +127,7 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertEqual(1, self.store.add_sightings(rows), "空的詞略過")
         insert = [p for sql, p in zip(self.db.statements, self.db.params) if "INSERT INTO knowledge.sightings" in sql]
         (params,) = insert
-        self.assertEqual(("MyGO", "mygo", "asked"), params[:3])
+        self.assertEqual(("MyGO", "mygo", "asked"), params[:3])   # term_key 存小寫：同一個詞不同大小寫歸在一起
         self.assertEqual((ks.SIGHTING_TEXT_CHARS, ks.SIGHTING_TEXT_CHARS), (len(params[3]), len(params[5])))
         self.assertIn('"url": "https://a.example"', params[4])
         self.assertIn("標題", params[4], "JSON 不轉成 \\u 跳脫，人讀得懂")
@@ -145,12 +140,13 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertEqual([ks._SQL_CONFIRM_DRAFT, ks._SQL_ADD_EVIDENCE, ks._SQL_SENSE_STATUS], self.db.statements[-3:])
         self.assertEqual(("trusted", "trusted", "trusted", 9, "nightly"), self.db.params[-1])
         self.db.statements.clear()
-        self.db.rowcount = 0
+        self.db.rowcount = 0   # 改寫沒改到任何一列：這筆已經不是草稿
         self.assertFalse(self.store.confirm_draft(9, sense, evidence, promote=True))
         self.assertEqual([ks._SQL_CONFIRM_DRAFT], self.db.statements, "已經不是草稿：佐證與升級都不寫")
 
     def test_candidates_runs_and_counts(self):
         when = ks.datetime(2026, 11, 20, 1, 0)
+        # recheck_before：那之前查過、之後沒有新紀錄的詞也再拿出來查
         self.store.candidate_keys(since=ks.date(2026, 11, 1), mode="on", limit=5, recheck_before=when)
         self.assertEqual(when, self.db.params[-1]["recheck_before"])
         self.assertEqual(7, self.store.start_run("local", mode="dry_run"), "本地補寫也記一輪")
@@ -158,6 +154,7 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertIn(", detail FROM knowledge.runs", self.db.statements[-1])
         self.store.runs_since(when)
         self.assertNotIn("detail", self.db.statements[-1])
+        # count_runs：開寫入前要數照跑不寫做完幾晚
         self.assertEqual(7, self.store.count_runs("evening", mode="dry_run"))
         self.assertEqual(("evening", "dry_run", "done", 0), self.db.params[-1])
         self.store.count_runs("evening", mode="dry_run", min_checked=1)

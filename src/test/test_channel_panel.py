@@ -1,28 +1,13 @@
-"""頻道綁定面板（commands/channel_panel.py）與登記表的寫入點（settings/channel_registry.py 的 apply／unbind／清單類的切換）。
+"""頻道綁定面板（`commands/channel_panel.py`）與登記表的寫入（`settings/channel_registry.py`）。
 
 守的底線：
-- 面板是新版版面（LayoutView）：標題下一行頁碼與統計，列出登記表的每一項：依頻道型別分組（論壇、文字、語音，表單類最後）、
-  每一項一行顯示目前綁的頻道（沒綁顯示「未綁定」）與說明、表單類顯示自己描述的現況；登記表多一筆，面板就多一列，不用改程式
-- 超過每頁數量才分頁：第 1 頁「上一頁」不能按、最後一頁「下一頁」不能按；選單只列本頁的項目；頁碼超出範圍夾回來
-- 每個操作都改面板這一則訊息（不另發訊息）：選了一項，面板換成「選頻道」的畫面，只列那一項允許的頻道型別（超過 25 個分頁）、
-  有回上一層；選了頻道先切「處理中」（按鈕全灰）再寫進 config.json 的那個 key、跑綁定後動作，再換回面板、結果寫在標題下那一行；
-  綁定後動作出錯要講、不能停在「處理中」；面板上有回主控台
-- 表單類（Telegram 路由）：選了先開表單輸入來源；送出後面板換成選目標頻道（輸入正規化後帶在 custom_id、不可為空、不能太長或含冒號），
-  選了交給登記的寫入函式、結果寫在面板上；同一個來源再設一次就多一個頻道、不重複；表單取消時私訊裡的面板用 bot 的身分重畫
-- 每頁最多 25 項（一個選單的上限），設定超過也夾回來
-- 解除綁定：換成只列本頁已綁項目的畫面，選了就刪 key、面板重畫；沒登記解除後動作的照講「已發出去的面板訊息不會刪」；
-  登記了的（乾爹頻道）本來有綁才跑、拿到原本的頻道與伺服器，它回的那句取代「不會刪」，解除畫面的說明也標出它例外
-- 清單類（夜間不讀的頻道）：面板那一行列出清單（頻道用提及、分類用名稱、已刪的標「已不在」；空清單「沒有，夜間會讀全部」、
-  缺 key「還沒設」）；選了不開表單、直接換成選頻道的畫面，列文字、公告、論壇、語音、舞台頻道與分類，已在清單的標出來；
-  選一個加進、再選一次拿掉（在寫檔的那一份上重讀清單），拿到空也留下空清單；做完停在選頻道的畫面同一頁、結果寫在標題下；
-  不能選的種類擋掉、已不在的 id 只能拿掉；解除某一項不列它
-- 夜間不讀的判斷：頻道本身、它的分類、討論串的上層頻道或上層的分類在清單裡就不讀；找不到的頻道當成不讀；
-  缺 key 回 None、空清單回空 set
-- 只有群主能操作；私訊裡也能用（bot 只在一個伺服器時）；只有本人看得到的面板 bot 不主動重畫
-- 按鈕與選單的 custom_id 重啟後解析得回動作、頁碼、哪一項與表單輸入；做壞了換回面板並標錯誤
+  - 只有群主能操作；私訊裡也能用
+  - 先切「處理中」再寫檔；出錯要講，畫面不能停在「處理中」；重啟後按鈕照樣按得動
+  - 夜間不讀：頻道本身、它的分類、討論串的上層在清單裡就不讀；私人討論串與找不到的頻道一律不讀
+  - 夜間不讀的清單在寫檔的那一份上重讀再加減，別處剛加的不會被蓋掉
+  - 清到空也留下空清單（全部都讀），跟「還沒設」分開：還沒設時夜間資料庫不收也不跑
 
-執行：
-    cd src && python -m unittest test.test_channel_panel -v
+同檔另有面板畫面與分頁、表單類（Telegram 路由）、解除綁定、登記表寫入幾組。config.json 與 Discord 都是假的。
 """
 import copy
 import os
@@ -103,6 +88,7 @@ class PanelTestBase(unittest.IsolatedAsyncioTestCase):
         self._patchers = [
             mock.patch.object(channel_registry, "_REGISTRY", self.registry),
             mock.patch.object(channel_registry, "ChannelConfig", self.config),
+            # 每頁 4 項：上面 7 項分成兩頁，翻頁的測試才有第二頁
             mock.patch.object(channel_panel, "ADMIN_CONSOLE_SETTINGS", SimpleNamespace(bindings_page_size=4)),
             mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)}),
         ]
@@ -409,6 +395,7 @@ class FlowTests(PanelTestBase):
             self.assertEqual(self.select_of(submit.response.edit_message.await_args.kwargs["view"]).custom_id, "chpanel:pick:1", "退回面板")
 
     async def test_ephemeral_panel_is_not_redrawn_by_the_bot(self):
+        """只有本人看得到的那種訊息，bot 用自己的身分改不了：開表單時不去重畫。"""
         interaction = self.interaction(dm=False, ephemeral=True)
         select = self.pick_select(1, self.registry[4:])
         select.item._values = ["Telegram 路由設定"]
@@ -524,7 +511,7 @@ class FlowTests(PanelTestBase):
 
 
 class ListItemTests(PanelTestBase):
-    """清單類（夜間不讀的頻道）：登記進已經換成替身的登記表，其他項目與 setUp 的斷言不動。"""
+    """清單類（夜間不讀的頻道）：只在這個類別多登記這一項，其他類別看到的登記表與項目數（共 7 項）不變。"""
 
     def setUp(self):
         super().setUp()
@@ -703,6 +690,7 @@ class ListItemTests(PanelTestBase):
         self.assertEqual(self.config.data[LIST_KEY], [201])
 
     def test_custom_ids_with_this_label_round_trip(self):
+        # 項目名稱寫在 custom_id 裡，Discord 的 custom_id 上限 100 字
         chooser = channel_panel.ChannelSelect(3, LIST_LABEL, 2)
         m = channel_panel.ChannelSelect.__discord_ui_compiled_template__.fullmatch(chooser.item.custom_id)
         self.assertEqual((m["page"], m["label"], m["sub"], m["text"]), ("3", LIST_LABEL, "2", None))
@@ -713,6 +701,8 @@ class ListItemTests(PanelTestBase):
 
 
 class RegistryWriteTests(PanelTestBase):
+    """登記表那一層（channel_registry）：apply／unbind、Telegram 路由、夜間不讀的清單與判斷。"""
+
     async def test_apply_refuses_custom_items(self):
         with self.assertRaises(ValueError):
             await channel_registry.apply(self.registry[3], bot=self.bot, guild=self.guild, channel=self.channels[2])
@@ -805,6 +795,7 @@ class RegistryWriteTests(PanelTestBase):
                                      ch(805, discord.ChannelType.private_thread, parent_id=403))}
         guild = SimpleNamespace(get_channel=channels.get, get_channel_or_thread=lambda cid: channels.get(cid) or threads.get(cid))
         excluded = channel_registry.knowledge_channel_excluded
+        # 清單是頻道 402 與分類 900；401 在 900 底下。討論串：801 上層 402、802 上層 401、803 上層找不到、804 上層 403
         ids = {402, 900}
         cases = {402: True, 401: True, 403: False, 900: True, 950: False, 801: True, 802: True, 803: True, 804: False,
                  999: True, "403": False, "401": True}

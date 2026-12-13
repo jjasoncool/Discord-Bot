@@ -1,10 +1,10 @@
-"""chat_raw 失敗路徑 anomaly snapshot 行為（不打真正的 LLM backend）。
+"""chat_raw 失敗時抓後端狀態快照、寫進異常 log（不打真正的後端）。
 
-驗證重點：
-  1. 三條失敗路徑（no_choices / empty_content / connection / timeout）都會觸發 snapshot
-  2. backend dispatch：依 runtime.backend 從 backend_admin.snapshot_probes 挑要打哪些 endpoints
-  3. 未註冊的 backend 安全跳過（不打 admin_get、不影響原本 raise）
-  4. snapshot 自身爆炸時要走 warning + 仍 raise 原本錯（次要診斷不能蓋主錯）
+守的底線：
+  1. 四種失敗（no_choices / empty_content / connection / timeout）都會抓快照
+  2. 打哪些端點照設定檔的後端（runtime.backend）從 backend_admin.snapshot_probes 挑
+  3. 不認得的後端不抓（不打 admin_get），照樣丟原本的錯
+  4. 抓快照自己出錯只記 warning，照樣丟原本的錯（次要的診斷不能蓋掉主錯）
   5. `self_heal=False`（出錯不讓後端重開這顆模型）一路交到送出的那一層
 
 執行：

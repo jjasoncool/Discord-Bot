@@ -41,6 +41,7 @@ class RuntimeConfigCacheTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def write(self, data, mtime_ns):
+        # 熱讀只比修改時間：兩次寫入可能落在同一刻，指定不同的時刻才看得出檔案改了
         self.path.write_text(json.dumps(data) if isinstance(data, dict) else data, encoding="utf-8")
         os.utime(self.path, ns=(mtime_ns, mtime_ns))
 

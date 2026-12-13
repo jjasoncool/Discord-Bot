@@ -1,13 +1,13 @@
-"""驗證層：把 LLM 輸出當成不可信輸入（hermetic，不碰 DB）。
+"""persona agent 驗證層（`llm.persona.agent.validation.validate_diff`）：模型交出的 diff 當成不可信的輸入。
 
-每條測試都對應一次真實觀察到的失敗：
+守的底線：
+  - 證據逐筆反查：查無此 id、屬於別人的只退那一項，其他照收；反查本身失敗時放行，不冤枉
+  - 不寫版本：user_id 不符、全部被退、只剩刪除、confidence=low（不算失敗）；標 high 也照樣驗
+  - 引號比對、上一版編號對帳都只記錄不擋：引號對不上的約一半是冤枉的，拿來退件會砍掉正確的描述
+  - 同一編號只採一筆（revise 勝 keep、keep 勝 drop），不然新版會有兩條幾乎一樣的描述
+  - 指到上一版真實項目的 keep 不必附證據（逼它附只會湊沾邊的）；add、revise 照舊要證據
 
-  - 26 個證據裡有 1 個是編的，夾在兩個真的中間、格式完全合理、前 10 位數字都對
-  - `confidence: high` 的那次執行，正是編造 ID 的那次
-  - strict schema 完全放行 `text=""` + `evidence=[]` 的 add 項
-
-執行：
-    cd src && python -m unittest test.test_persona_agent_validation -v
+同檔另有空殼（text、證據為空）、刪除幾組。證據反查用假的 fetch，不碰資料庫。
 """
 
 import os
@@ -34,7 +34,7 @@ def fetch_only(known, texts=None):
     """
     texts = texts or {}
     def _fetch(sql, params):
-        wanted = params[1]
+        wanted = params[1]   # 參數是（作者 id, 要反查的 id）；known 以外的當成查無此 id 或屬於別人
         return [(i, texts.get(i, "")) for i in wanted if i in known]
     return _fetch
 
@@ -54,6 +54,8 @@ def diff(changes, *, confidence="high", user_id=ALICE):
 
 
 class EvidenceTests(unittest.TestCase):
+    """證據逐筆反查：編出來的 id 格式完全合理（實測夾在兩個真的中間、前 10 位數字都對），看格式分不出來。"""
+
     def test_only_the_poisoned_item_is_rejected(self):
         """逐項處理——整筆丟棄等於為了一顆老鼠屎倒掉一鍋粥。"""
         good = change(trait="好的", evidence_msg_ids=["m1", "m2"])
@@ -85,7 +87,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(r.skip_reason, "沒有任何一項通過驗證")
 
     def test_lookup_failure_does_not_condemn_everything(self):
-        """反查掛掉時寧可放行也不要冤枉——但要留 log。"""
+        """反查掛掉時寧可放行也不要冤枉。"""
         def boom(sql, params):
             raise RuntimeError("db down")
         r = validation.validate_diff(
@@ -117,6 +119,8 @@ class ShapeTests(unittest.TestCase):
 
 
 class SkipTests(unittest.TestCase):
+    """整筆不寫版本的情況：模型自認資料不足、user_id 對不上；自己標 high 也照樣驗。"""
+
     def test_low_confidence_does_not_write_a_version(self):
         r = validation.validate_diff(
             diff([change()], confidence="low"), user_id=ALICE, fetch=fetch_only(REAL)
@@ -183,8 +187,8 @@ class QuoteMatchTests(unittest.TestCase):
     def test_split_actually_checks_each_part(self):
         """切分規則要真的比對每一段——用 >2 字的段落才驗得到。
 
-        原本這條寫的是 `「拒絕/不要」` vs `:不要、拒絕:`，看起來像在驗「順序顛倒
-        也能命中」，其實兩段都只有 2 字、被短詞規則整個跳過，刪掉切分規則照樣通過。
+        像 `「拒絕/不要」` 對 `:不要、拒絕:` 這種兩段都只有 2 字的，會被短詞規則整個跳過，
+        刪掉切分規則照樣通過。
         **順序顛倒目前並沒有被處理**，那屬於 quote_unmatched 已知的雜訊。
         """
         # 「知道了」3 字，會實際比對；語料無關 → 要算一次沒命中
@@ -282,7 +286,7 @@ class DropTests(unittest.TestCase):
 class RefAccountingTests(unittest.TestCase):
     """上一版每個編號都要恰好交代一次——**只記錄不擋**。
 
-    實測米拉 v7→v8 從 51 項只帶過來 31 項，20 項無聲消失；09-22 有一版兩個 keep
+    實測米拉 v7→v8 從 51 項只帶過來 31 項，20 項無聲消失；有一版兩個 keep
     指到同一項，那一項被複製了一次。
     """
 
@@ -370,7 +374,7 @@ class DropEvidenceTests(unittest.TestCase):
 class OneChangePerRefTests(unittest.TestCase):
     """上一版的每一項只採用一筆變更——兩筆都寫進去，新版本就有兩條幾乎一樣的描述。
 
-    09-25 真實案例：同一人對第 6 項同時下了 keep 和 revise，兩筆都通過驗證。
+    真實案例：同一人對第 6 項同時下了 keep 和 revise，兩筆都通過驗證。
     """
 
     KEEP6 = {"type": "keep", "ref": 6, "trait": "AI 接梗",
@@ -425,7 +429,7 @@ class OneChangePerRefTests(unittest.TestCase):
         self.assertEqual(r.quote_misses, [], "併進來的證據撐得住引號")
 
     def test_duplicate_keeps_merge_their_evidence(self):
-        """真實案例：第 9 項下了兩次 keep，第二筆附了 09-20 的新發言當補充證據。
+        """真實案例：第 9 項下了兩次 keep，第二筆附了新的發言當補充證據。
         兩筆說的是同一句話——丟掉第二筆的話，那則新證據跟著不見、last_seen 停在舊日期。"""
         first = dict(self.KEEP6, evidence_msg_ids=["m1"])
         second = dict(self.KEEP6, reason="作為補充證據", evidence_msg_ids=["m2", "m1"])
@@ -466,9 +470,9 @@ class OneChangePerRefTests(unittest.TestCase):
 class AnchoredKeepTests(unittest.TestCase):
     """指到上一版真實項目的 keep：文字、trait、證據都由程式沿用，不再逼模型重附證據。
 
-    舊規則逼模型二選一，兩條路都錯：老實留空 → 被退件、項目無聲消失；
+    逼 keep 附證據的話，模型只有兩條路、都錯：老實留空 → 被退件、項目無聲消失；
     從本週訊息湊幾則沾邊的 → 過關，但證據撐不住描述，看起來像幻覺。
-    下面的 reason 是 09-24 真實被退掉的 keep 原文。
+    下面的 reason 是真實被退掉的 keep 原文。
     """
 
     HONEST = {

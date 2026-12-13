@@ -1,16 +1,13 @@
-"""IT快訊：內頁晚到時，把先前只帶摘要的訊息就地更新成完整內文（services.relay.it_article_monitor）。
+"""IT快訊：內頁晚到時，把先前只帶摘要的訊息就地補成完整內文（`services.relay.it_article_monitor`）。
 
 守的底線：
-  1. HKEPC 內頁被擋時照樣先發摘要；scraper 之後補到內文，下一次通知就把「同一則」訊息改成完整內文，
-     標題連結不變、不另發新訊息，也不用刪舊訊息。站方改了標題（網址裡的標題變了）也對得上。
-  2. 只改真的是「摘要版」的那則：內文還沒到的、已經是完整內文的、排版對不上的、別人發的、
-     其他文章的訊息都不動（寧可漏補，也不誤改）。
-  3. 讀頻道從最新的讀起：剛發出、最需要補的那幾則不能因為讀取上限被擠掉。
-  4. 圖片：原本沒圖、內文帶圖時補上第一張，訊息原有的附件保留；帶圖更新失敗時退回只換文字；
-     原本就有圖時沿用，並改用附件引用（讀回來的圖片網址會過期）。
-  5. 每次通知都會檢查（就算這次沒有新文章），而且新文先發、再補舊訊息，補內文不拖慢新文。
+  - 內頁被擋照樣先發摘要；補到內文就改「同一則」，不另發、不刪；站方改了標題也對得上
+  - 只改真的是摘要版的那則，別人發的、排版對不上的、別篇的都不動：寧可漏補，不誤改
+  - 讀頻道從最新的讀起：剛發、最需要補的那幾則不能被讀取上限擠掉
+  - 訊息上已經有圖的改用附件引用（讀回來的圖片網址會過期）；帶圖更新失敗就退回只換文字
+  - 每次通知都檢查，新文先發、再補舊訊息，補內文不拖慢新文
 
-Discord 與 scraper API 都以假物件取代；不讀寫任何資料檔。
+Discord 與 scraper API 都是假的；不讀寫資料檔。
 """
 
 import asyncio
@@ -96,6 +93,7 @@ def _refresh(monitor, items):
 
 
 class RefreshIntroOnlyTests(unittest.TestCase):
+    """哪一則算這篇的摘要版、可以補：作者、文章、排版都要對上。"""
 
     def test_intro_only_message_is_edited_in_place_with_full_content(self):
         channel = _Channel([])
@@ -162,7 +160,7 @@ class RefreshIntroOnlyTests(unittest.TestCase):
     def test_reads_the_newest_messages_first(self):
         channel = _Channel([])
         monitor = _monitor(channel)
-        monitor.REFRESH_HISTORY_LIMIT = 1
+        monitor.REFRESH_HISTORY_LIMIT = 1   # 只讀得到一則：由舊到新讀就只會讀到 older
         older = _message(monitor, _intro_only(_item(hkepc_id=1, url="https://www.hkepc.com/1/x")), msg_id=1)
         newest = _message(monitor, _intro_only(_item()), msg_id=2)
         channel.messages.extend([older, newest])
@@ -218,6 +216,7 @@ class RefreshImageTests(unittest.TestCase):
     def test_existing_image_is_referenced_by_attachment_not_expiring_url(self):
         att = SimpleNamespace(filename="pic.jpg")
         monitor, msg = self._setup(attachments=[att])
+        # 從 Discord 讀回來的附件網址帶到期時間（ex=），過期就看不到
         msg.embeds[0].set_image(url="https://cdn.discordapp.com/attachments/1/2/pic.jpg?ex=abc&is=def&hm=123")
 
         _refresh(monitor, [_item()])
@@ -253,6 +252,7 @@ class NotifyFlowTests(unittest.TestCase):
             log.append("send")
             return True
 
+        # is_content_sent：只有 26839 還沒發過
         with mock.patch.object(monitor, "fetch_recent_it_articles", new=mock.AsyncMock(return_value=[_item(), new_item])), \
              mock.patch.object(monitor, "is_content_sent", new=mock.AsyncMock(side_effect=lambda t, i: i != 26839)), \
              mock.patch.object(monitor, "send_to_channel", new=mock.AsyncMock(side_effect=fake_send)):

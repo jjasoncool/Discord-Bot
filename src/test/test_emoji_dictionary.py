@@ -1,12 +1,12 @@
 """自訂表情字典（llm/preprocess/emoji_dictionary.py）與表情轉文字、反應分類。
 
 守的底線：
-- 使用者手改字典，**不用重啟**就生效（以前只有 04:00 偵測到新表情時才重載）
+- 使用者手改字典，**不用重啟**就生效
 - 三個讀取者（表情轉文字、反應分類、新表情偵測）讀的是同一份解析；類別不合法時整段當描述
 - 本伺服器的表情：有描述換成描述；字典有登錄但還沒填描述的照舊拿掉（管理員維護）
 - 別的伺服器的表情（字典沒登錄）：保留 `:名稱:`，不然模型不知道對方回了什麼
 - 只寫一個類別字的行（`wfrog_stock_decline = agree`，使用者習慣這樣填）＝類別、描述待填：
-  按反應照使用者的類別算（以前被當成描述，類別推斷成 neutral），聊天文字裡先拿掉
+  按反應照使用者的類別算（不能當成描述、推斷成 neutral），聊天文字裡先拿掉
 
 執行：
     cd src && python -m unittest test.test_emoji_dictionary -v
@@ -70,6 +70,8 @@ class ParseTests(DictionaryFileTestBase):
 
 
 class EmojiTextTests(DictionaryFileTestBase):
+    """讀這份字典的三處（表情轉文字、反應分類、新表情偵測）都照同一份解析。"""
+
     def test_this_server_and_other_servers(self):
         text = emoji_text_utils.replace_custom_emoji_with_description(
             "<:frog_angry:1> <:pending:2> <:stock_down:4> <a:other_server:3> 好")

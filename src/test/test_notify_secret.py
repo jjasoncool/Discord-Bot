@@ -2,7 +2,7 @@
 
 守的底線：
   - 有設密鑰：沒帶或帶錯的通知回 401、不會排進處理；帶對的照常受理
-  - 沒設密鑰：照常受理（升級順序不受限），但啟動時警告一次
+  - 沒設密鑰：照常受理（bot 與爬蟲誰先升級都收得到），但啟動時警告一次
   - 健康檢查不需要密鑰
   - Claude 網搜轉送（search-mcp 在 SearXNG 壞掉時打）：只認 search-mcp 自己那把（`search_relay_key`），沒設就不掛；
     只設了通知的共用密鑰也不掛、共用密鑰不會被當成轉送金鑰（檢查與記帳的細節在 test_llm_proxy）
@@ -36,7 +36,7 @@ class NotifySecretTests(unittest.IsolatedAsyncioTestCase):
         self.spawned = []
 
         def fake_spawn(coro, name=None):
-            coro.close()
+            coro.close()        # 不真的跑處理：關掉免得出現「從沒 await」的警告，只記排了幾件
             self.spawned.append(name)
 
         self.enterContext(mock.patch.object(notify_server, "spawn", fake_spawn))

@@ -1,15 +1,12 @@
 """Discord 長訊息切段（`utils.discord_content.split_message`）：Telegram 轉發的長貼文、/askai 的長回答共用。
 
 守的底線：
-  - 放得下就不切；切了每段不超過上限，內容一個字都不丟（只去掉切點兩側的空白）
-  - 優先在換行切，其次空白，都太靠前才硬切（不切出過短的碎段）
-  - 暴雷標記 `||` 不會被切壞：跨切點的暴雷段，前段補收尾、下段補開頭；程式碼裡的 `||`（「或」）不算暴雷標記，
-    不會被補成對把程式改壞，補的標記也不會落在程式碼區塊裡
-  - 程式碼區塊不會被切壞：跨切點的區塊，前段補 ``` 收尾、下段用原本那一行（含語言）重開；補上的字也放得下
-  - 守衛：別處自己寫切段函式會被擋
+  - 內容一個字都不丟（只去掉切點兩側的空白），放得下就不切
+  - 每段不超過上限；暴雷跨切點補標記時一段最多多 4 個字，呼叫端要留餘裕
+  - 暴雷 `||` 跨切點時前段補收尾、下段補開頭；程式碼裡的 `||`（「或」）不算暴雷，不補成對把程式改壞
+  - 程式碼區塊跨切點時前段補 ``` 收尾、下段照開頭那一行（含語言）重開
 
-執行：
-    cd src && python -m unittest test.test_split_message -v
+同檔另有切點的偏好（先找換行、再找空白）與擋別處自己寫切段函式的守衛。
 """
 
 import os
@@ -28,6 +25,7 @@ from test.test_shared_conventions import _find_message_splitters  # noqa: E402
 from utils.discord_content import DISCORD_MESSAGE_LIMIT, split_message  # noqa: E402
 
 
+# 切點兩側的空白會被去掉：比內容有沒有少時不看換行與空白
 def joined(chunks):
     return "".join(chunks).replace("\n", "").replace(" ", "")
 
@@ -91,6 +89,8 @@ class SplitMessageTests(unittest.TestCase):
 
 
 class GuardTests(unittest.TestCase):
+    """程式碼區塊跨切點時的補框，與擋別處自己寫切段函式的守衛。"""
+
     def test_code_blocks_are_closed_and_reopened_across_the_cut(self):
         code = "\n".join(f"print({i})  # 第 {i} 行" for i in range(60))
         text = "前言一句\n```python\n" + code + "\n```\n結尾一句"
@@ -113,6 +113,7 @@ class GuardTests(unittest.TestCase):
             path = Path(tmp) / "sample.py"
             path.write_text("def _split_text(t, n):\n    pass\n\ndef split_reply_message(t):\n    pass\n\n"
                             "def splitter():\n    pass\n", encoding="utf-8")
+            # 照函式名認（開頭是 split 或 _split，後面帶 text／content／message）：第 1、4 行算，splitter 不算
             self.assertEqual(_find_message_splitters(path), [1, 4])
 
 

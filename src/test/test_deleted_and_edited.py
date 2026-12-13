@@ -1,15 +1,12 @@
-"""說出群友刪了什麼、改過什麼（llm.storage.deleted_and_edited）。
+"""說出群友刪了什麼、改過什麼（`llm.storage.deleted_and_edited`）。
 
 守的底線：
-  - 只給作者自己刪的：管理員或 bot 刪的、不知道誰刪的，被刪的那則和前後文裡都不給
-  - 被刪的那則標【已刪，發出後幾秒刪掉】，前後文照時間排、帶名字#尾碼；重疊的併成一段、不重疊的空一行分開；最多 3 則
-  - 含電話、email、一長串數字的被刪訊息，內容換成不給看；只有附件的寫 (附件)
-  - 有人問到才帶（最新那句、被回覆的那句、最近幾行聊天裡有「刪、收回、剛剛說了什麼」這類字）；沒問到不帶也不查
-  - 開關關著不查；資料庫出錯不帶、記 WARNING
-  - 改過的訊息附「（改過，原本打：…）」：只差空白標點不附、bot 的不附、沒改過的不查；原文的 @ 換成名字、太長截斷
-  - 插話整理近況時把附註函式交給 fetch_recent_lines
+  - 只給作者自己刪的：管理員、bot 刪的或不知道誰刪的，被刪的那則和前後文都不給
+  - 被刪訊息裡的電話、email、一長串數字換成不給看
+  - 有人問到（刪、收回、剛剛說了什麼這類字）才帶、才查，最多 3 則
+  - 資料庫出錯就不帶、記 WARNING，不往外丟
 
-不連資料庫：原始訊息表的讀取換成假的。
+同檔另有改過的訊息附原文、插話整理近況時帶上附註幾組。原始訊息表的讀取是假的。
 """
 import os
 import sys
@@ -94,7 +91,7 @@ class DeletedContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_messages_someone_else_deleted_are_never_shown(self):
         self.deleted = [_gone("mod", A, "洗版", at=30, by=B), _gone("who", A, "不知道誰刪的", at=20, by=""),
                         _gone("d1", A, "打錯了", at=10)]
-        self.deleted[1]["deleted_by"] = None
+        self.deleted[1]["deleted_by"] = None   # 不知道誰刪的；_gone 沒給 by 會當成作者本人，只好事後改
         self.around["d1"] = ([], [_row("x", B, "接著講", at=15), _gone("mod2", B, "罵人", at=16, by=A)])
         lines = await self._context()
         self.assertEqual(["d1"], self.asked_around, "管理員刪的、不知道誰刪的不當成要講的那則")
@@ -140,6 +137,7 @@ class DeletedContextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await self._context(asked))
 
     async def test_asking_in_any_of_the_texts_brings_it(self):
+        """asked 是最新那句、它回覆的那句、最近幾行聊天：哪一段問到都算。"""
         self.deleted = [_gone("d1", A, "打錯了", at=10)]
         for asked in (("我剛剛說了什麼",), ("你有看到嗎", "他是不是把訊息收回了"), ("笑死", None, "#9 [20:01] 乙#0002: 誰又偷刪"),
                       ("剛才那則訊息是什麼",), ("他講了啥",), ("who DELETED it",)):
@@ -219,6 +217,8 @@ class EditNotesTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AmbientWiringTests(unittest.IsolatedAsyncioTestCase):
+    """插話整理近況時，把改過的附註函式交給 fetch_recent_lines。"""
+
     async def test_recent_lines_carry_the_edit_notes(self):
         fetch = mock.AsyncMock(return_value=([], []))
         message = SimpleNamespace(channel=object(), guild=None, author=SimpleNamespace(id=1))

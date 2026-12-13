@@ -1,5 +1,11 @@
-"""
-測試 Scraper API 連接
+"""手動檢查 Scraper 的 API 通不通：`/health`、`/api/articles/recent`、`/api/articles/discord`（官網轉發讀的那支）、
+`/api/debug/tables`（各表筆數）。
+
+需要真實的 Scraper 服務，在 discord-bot 容器裡跑（scraper 只在容器網路開 8000，主機上連不到）：
+    docker exec -w /app discord-bot python -m test.integration.it_api_connectivity
+只送 GET，會把幾篇文章的 id 與標題印到終端，不發 Discord。
+逐項看 HTTP 狀態、回應內容與錯誤訊息；錯誤都接住只印出，結束碼一律是 0，
+最後的「測試完成」只表示跑完，不代表全部通過。
 """
 import asyncio
 import aiohttp
@@ -7,11 +13,7 @@ import json
 import os
 
 async def test_api_connection():
-    """測試 API 連接"""
-    # 根據環境選擇 URL
-
-    # 如果在 Docker 環境中，使用容器名稱
-    # 如果在本地環境，使用 localhost
+    # 容器裡走服務名稱；其他情況試 localhost（scraper 沒對主機開埠，主機上連不到）
     if os.path.exists('/.dockerenv'):
         base_url = "http://scraper:8000"
         print("🐳 在 Docker 環境中，使用容器網路")
@@ -46,7 +48,6 @@ async def test_api_connection():
                     if data.get('success'):
                         print(f"✅ 文章 API 成功，取得 {len(data['articles'])} 篇文章")
 
-                        # 顯示前3篇文章
                         for i, article in enumerate(data['articles'][:3]):
                             print(f"  {i+1}. ID: {article['article_id']} - {article['article_title'][:50]}...")
                     else:
@@ -70,7 +71,6 @@ async def test_api_connection():
                     if data.get('success'):
                         print(f"✅ Discord API 成功，取得 {len(data['articles'])} 篇有完整內容的文章")
 
-                        # 顯示前3篇文章的詳細資訊
                         for i, article in enumerate(data['articles'][:3]):
                             print(f"  {i+1}. ID: {article['article_id']} - {article['article_title'][:50]}...")
                             if article.get('article_content_full'):

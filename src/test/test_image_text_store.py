@@ -1,18 +1,13 @@
-"""圖上讀出來的文字的存放（`llm.storage.image_text_store`）。全程用假的資料庫連線，不碰真的 Postgres。
+"""圖上讀出來的文字的存放（`llm.storage.image_text_store`）。
 
 守的底線：
-  - 鍵是圖片網址：同一個網址換了文件、重讀一次，都還是同一列
-  - 寫入要包在會 commit 的交易裡（沒有 commit 的寫入連線一關就不見了）
-  - 表只在第一次用到時建一次；沒有網址要查就不連資料庫
-  - 讀回來的細節不管資料庫給的是物件還是字串都還原成 dict
-  - 同一個檔案貼在別的網址：用內容雜湊查得到；沒有雜湊不查
-  - 記一次抓不到：已經有那一列（含讀好的字）只改失敗紀錄，字、狀態、讀法都不動；沒有就新增一列狀態 failed
-  - 之後讀到了、照常存一筆：失敗紀錄跟著清掉
-  - 連不上、SQL 出錯換成 ImageStoreError（只留第一行），上層不必認得資料庫套件的例外
-  - 試寫一列（群主重測存放）借的是不提交的連線：真的送一個寫入，表裡不留下那一列
+  - 鍵是圖片網址：同一個網址換了文件、重讀一次，都還是同一列；同一個檔案貼在別的網址用內容雜湊查得到
+  - 寫入包在會 commit 的交易裡：沒有 commit 的寫入，連線一關就不見了
+  - 記一次抓不到：已經有那一列（含讀好的字）只改失敗紀錄，字不動；之後讀到了，失敗紀錄跟著清掉
+  - 連不上、SQL 出錯換成 ImageStoreError，上層不必認得資料庫套件的例外
+  - 群主重測存放時真的送一個寫入，但借不提交的連線，表裡不留那一列
 
-執行：
-    cd src && python -m unittest test.test_image_text_store -v
+資料庫連線是假的，不碰真的 Postgres。
 """
 import json
 import os
@@ -47,6 +42,9 @@ class FakeDb:
 
 
 class _Cursor:
+    """照 SQL 開頭認是哪種查詢。一列的欄位順序：網址、文件、字、引擎、模型、狀態、細節、雜湊、讀法、整理後的字，
+    再四欄失敗紀錄。"""
+
     def __init__(self, db: FakeDb, commit: bool):
         self.db, self.commit, self._result = db, commit, []
 
@@ -101,6 +99,7 @@ class ImageTextStoreTest(unittest.TestCase):
         self.store.put(self.item(doc_id="bahamut:200000", text="重讀的結果", engine="vision"))
         self.assertEqual(len(self.db.rows), 1)
         self.assertEqual(self.store.get_many([URL])[URL].text, "重讀的結果")
+        # 最後一句是 get_many 的 SELECT，前一句才是第二次寫入
         self.assertIn("ON CONFLICT (image_key) DO UPDATE", self.db.statements[-2])
 
     def test_table_is_created_once(self):
@@ -198,7 +197,7 @@ class ImageTextStoreTest(unittest.TestCase):
     def test_key_depends_only_on_the_url(self):
         self.assertEqual(image_key(URL), image_key(URL))
         self.assertNotEqual(image_key(URL), image_key(URL + "?v=2"))
-        self.assertEqual(len(image_key(URL)), 40)
+        self.assertEqual(len(image_key(URL)), 40)   # sha1 的十六進位
 
 
 if __name__ == "__main__":

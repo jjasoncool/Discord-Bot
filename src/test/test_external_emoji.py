@@ -30,6 +30,7 @@ from llm.preprocess import emoji_dictionary as ed  # noqa: E402
 from llm.preprocess import external_emoji as xe  # noqa: E402
 from llm.preprocess import vision_image  # noqa: E402
 
+# 字典登錄過的就是本伺服器的表情，描述待填的（pending）也算
 KNOWN = {"frog_angry": ed.EmojiEntry("frog_angry", "生氣", "negative"),
          "pending": ed.EmojiEntry("pending", "", None)}
 
@@ -40,6 +41,8 @@ def sticker(sid, name, fmt="png"):
 
 
 class TargetTests(unittest.TestCase):
+    """從一則訊息挑出要附圖的表情與貼圖：只挑別的伺服器的。"""
+
     def targets(self, text, stickers=(), known_stickers=()):
         with mock.patch.object(ed, "entries", return_value=KNOWN), \
              mock.patch.object(xe.sticker_cache, "is_known", side_effect=lambda sid, guild=None: sid in known_stickers):
@@ -68,6 +71,8 @@ class TargetTests(unittest.TestCase):
 
 
 class ContextTests(unittest.TestCase):
+    """`external_emoji_context` 組給模型的說明與圖。"""
+
     def run_context(self, text, stickers=(), download=None):
         download = download or mock.AsyncMock(side_effect=lambda session, urls, limit: [f"img:{urls[0]}"])
         with mock.patch.object(ed, "entries", return_value=KNOWN), \
@@ -101,6 +106,8 @@ class ContextTests(unittest.TestCase):
 
 
 class _Resp:
+    """假的 aiohttp 回應：safe_fetch 看狀態與標頭，再從 content.iter_chunked 一塊塊讀（content 就是自己）。"""
+
     def __init__(self, status, body):
         self.status, self.body = status, body
         self.headers, self.content_length = {}, None

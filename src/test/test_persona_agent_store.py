@@ -1,19 +1,13 @@
-"""`llm.persona.agent.store` 的寫入層（hermetic，不碰 DB）。
+"""persona agent 存放的讀寫（`llm.persona.agent.store`），主要守呼叫端與 `record_run` 之間的契約：
+隔離路徑要連續失敗 3 次才會走、平常跑不到，加必填參數時漏改，其他測試都抓不到。
 
-**為什麼需要這個檔**：`record_run` 原本零測試覆蓋，於是一次加必填參數時，
-第二個呼叫端（`agent.run_and_persist` 的隔離路徑，連續失敗 3 次才會走）漏掉沒改，
-324 個測試全綠、`py_compile` 也過——因為那個分支從沒被執行過。同一類的坑這個
-專案踩過兩次（另一次是 `ESTIMATE_SCALE_RANGE` 沒被寫進檔案卻被引用）。
-
-所以這裡守的不是 SQL 語意，是**呼叫端與簽章之間的契約**：
-  - 欄位數／佔位符數／參數數三者必須一致（少一個就整列寫不進去）
-  - 每一個真實呼叫端都要能跑得起來（包含平常不會執行的隔離路徑）
-  - 序列化失敗只能丟掉那個欄位，不能賠掉整列 run 記錄
+守的底線：
+  - 欄位、佔位符、參數三者數量一致；隔離路徑叫 `record_run` 時必填參數一個不漏
+  - 序列化失敗只丟那個欄位，不賠掉整列（整列沒寫，連續失敗數不到、隔離永遠不觸發）
   - 連續失敗只數真的跑過的（隔離那列不算），隔離滿幾天自動再試一次
-  - 空描述不寫進版本表
+  - 讀上一版失敗要往外丟（當成沒有舊版本會寫出殘缺版本）；空描述不寫進版本表（下一晚會以空白為基準）
 
-執行：
-    cd src && python -m unittest test.test_persona_agent_store -v
+同檔另有沒寫成版本的內容、證據歷史幾組。資料庫換成只記下 SQL 與參數的假游標。
 """
 
 import asyncio
@@ -129,9 +123,9 @@ class RecordRunContractTests(unittest.TestCase):
         cur = FakeCursor()
         _record(cur, rejected=None, quote_unmatched=None, quote_misses=None)
         self.assertNotIn("null", [p for p in cur.params if isinstance(p, str)])
-        # trace 有給值，所以字串型參數裡應該只剩 trace 那一個 jsonb
+        # 以「[」開頭的 jsonb 只剩 trace（它有給值；ref_accounting 是物件、以「{」開頭，不在這次比對內）
         jsonb_params = [p for p in cur.params if isinstance(p, str) and p.startswith("[")]
-        self.assertEqual(len(jsonb_params), 1, "只有 trace 該被序列化")
+        self.assertEqual(len(jsonb_params), 1, "清單型的 jsonb 只剩 trace")
 
 
 class SkippedChangesTests(unittest.TestCase):
@@ -139,7 +133,7 @@ class SkippedChangesTests(unittest.TestCase):
 
     `confidence=low` 的執行會產出正確的觀察卻不寫版本（模型自認資料不足）。
     只記 `accepted_changes=5` 的話，「那五項寫了什麼」就永遠查不到——而低量使用者
-    到底寫不寫得出東西，正是評比階段要判斷的。實測 09-02 有 6 個人這樣，19 項零幻覺的
+    到底寫不寫得出東西，正是評比階段要判斷的。實測一晚有 6 個人這樣，19 項零幻覺的
     觀察全部消失。
     """
 
@@ -152,7 +146,7 @@ class SkippedChangesTests(unittest.TestCase):
         )
 
     def test_none_when_the_version_was_written(self):
-        """有寫成版本時不必重複存——內容在 persona_agent_versions 裡。"""
+        """有寫成版本時呼叫端傳 None（內容在 persona_agent_versions 裡，不必重複存），這時照樣寫得出去。"""
         cur = FakeCursor()
         _record(cur, skipped_changes=None)
         self.assertIn("skipped_changes", cur.sql)
@@ -205,7 +199,7 @@ class EvidenceHistoryTests(unittest.TestCase):
 
     def _history(self, rows):
         cur = FakeCursor()
-        cur.rows = rows
+        cur.rows = rows   # 每列是一個版本的 changes 欄位（單欄），依版本先後
         with _patch_cursor(cur):
             return store.evidence_history(GUILD, ALICE), cur
 
@@ -254,6 +248,7 @@ class CallSiteTests(unittest.TestCase):
             seen.update(kw)
             return True
 
+        # 失敗次數遠超過門檻、最後一次剛發生：一定走隔離那條路
         recent = store.FailureStreak(99, datetime.now(timezone.utc) - timedelta(hours=1))
         with mock.patch.object(store, "failure_streak", return_value=recent), \
              mock.patch.object(store, "record_run", side_effect=fake_record_run):
@@ -279,7 +274,7 @@ class FailureStreakTests(unittest.TestCase):
 
     def _streak(self, rows):
         cur = FakeCursor()
-        cur.rows = rows
+        cur.rows = rows   # 每列（狀態、略過原因、時間），新的在前，跟 SQL 撈出來的一樣
         with _patch_cursor(cur):
             return store.failure_streak(GUILD, ALICE), cur
 
@@ -295,6 +290,7 @@ class FailureStreakTests(unittest.TestCase):
         self.assertEqual(streak, store.FailureStreak(3, self.NOW - timedelta(days=10)))
 
     def test_success_ends_the_streak(self):
+        """模型自認資料不足（confidence=low）沒寫版本也算成功：算成失敗會讓話少的人預算越降越低、最後被隔離。"""
         rows = [("max_steps", None, self.NOW),
                 ("ok", "confidence=low（模型自認資料不足，不寫入新版本）", self.NOW - timedelta(days=1)),
                 ("error", None, self.NOW - timedelta(days=2))]

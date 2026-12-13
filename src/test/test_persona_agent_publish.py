@@ -1,19 +1,12 @@
-"""精簡版：挑哪幾條、預算多少、怎麼寫進 auto_personality（hermetic，不碰 DB／LLM）。
+"""persona agent 的精簡版發布（`llm.persona.agent.publish`）：挑哪幾條、預算多少、怎麼寫進 auto_personality。
 
-守的幾件事：
-  - 只挑證據跨 ≥2 次對話的條目（擋「一次當成習慣」），整條挑、不切半句
-  - 基本個性（證據跨度長）先挑、最多一半預算；其餘條目依對話次數填滿，用不完的互讓
-  - 預算扣掉標籤、自介與印象，發布當下插話那一行不超過上限——用 bot 讀取時的同一套函式驗
-  - 寫入時標上來源與版本；寫入失敗算失敗，不能算成功
-  - 精簡版是空的人不寫、維持原描述（2026-10-13 起已沒有 production 萃取補寫他們）
-  - 群內流行語不當成個人特色：同一個詞在 ≥2 人的描述裡都被寫成口頭禪，那幾條都不發；
-    講貼圖的條目不算；擋下的不佔預算
-  - 把別的群友的名字寫成口頭禪的條目不發（本人的名字不算、單字不算）
-  - 串接後不出現「。；」
-  - 群友名字來自 Discord（顯示名稱、伺服器暱稱、全域名稱）、自介與印象
+守的底線：
+  - 只挑證據跨兩次以上對話的條目（一次不算習慣），整條挑、不切半句
+  - 發布後插話那一行不超過上限：用 bot 讀取時的同一套函式驗
+  - 群內流行語（同一個詞在兩人以上的描述裡都寫成口頭禪）、把別的群友名字寫成口頭禪的條目都不發
+  - dry_run 不寫；寫入失敗不算成功；精簡版是空的人不寫、維持原描述（沒有別的流程會補寫）
 
-執行：
-    cd src && python -m unittest test.test_persona_agent_publish -v
+同檔另有挑選順序與預算分配、標籤、標點幾組。資料庫是假的，不叫模型。
 """
 
 import asyncio
@@ -34,7 +27,7 @@ from llm.persona.agent import publish  # noqa: E402
 from llm.persona.member_names import name_parts  # noqa: E402
 
 NOW = datetime(2026, 9, 25, 12, tzinfo=timezone.utc)
-_EPOCH_MS = 1420070400000
+_EPOCH_MS = 1420070400000   # Discord snowflake 的起算時刻（2015-01-01 UTC）
 
 
 def sf(when: datetime) -> str:
@@ -52,6 +45,7 @@ def item(text, *times, type_="keep"):
 
 
 class SelectLiteTests(unittest.TestCase):
+    """挑哪幾條進精簡版：證據跨度夠長的算基本個性、先挑且最多一半預算，其餘照對話次數排，用不完的互讓。"""
 
     def test_single_conversation_is_not_eligible(self):
         """真實案例：「北側」全部發言只出現 1 次卻寫成「會用…」——一次當習慣不能給 bot。"""
@@ -210,6 +204,7 @@ class LineBudgetTests(unittest.TestCase):
 
 
 class PlanForTests(unittest.TestCase):
+    """一個人的發布計畫（`plan_for`）：別名用哪個；bot 撈到任何印象組合、任何順序時，那一行都不能超過上限。"""
 
     ROW = {"version": 13, "changes": [item("常用低能貶稱", ago(1), ago(3))]}
 
@@ -385,6 +380,7 @@ class AutoPersonalityMetadataTests(unittest.TestCase):
 
     def _write(self, extra, *, ready=True, fail=False):
         from llm.storage.member_profile_store import PgVectorMemberProfileStore
+        # 不跑建構：只測寫入函式，它的相依（向量化、寫資料庫）下面換成假的
         store = object.__new__(PgVectorMemberProfileStore)
         captured = {}
 
@@ -406,7 +402,7 @@ class AutoPersonalityMetadataTests(unittest.TestCase):
         self.assertNotIn("written_by", captured["metadata"])
 
     def test_agent_write_is_tagged_and_timestamped(self):
-        """萃取時間記當下——啟動補跑看它，發布後沿用舊時間會讓每次重啟都補跑。"""
+        """標上來源與版本，也要帶萃取時間 last_extracted_at（啟動補跑看它）。"""
         _, captured = self._write({"written_by": "persona_agent", "agent_version": "13"})
         md = captured["metadata"]
         self.assertEqual((md["written_by"], md["agent_version"]), ("persona_agent", "13"))
@@ -517,7 +513,7 @@ class MemberNicknamesTests(unittest.TestCase):
 
 class MemberNameClaimTests(unittest.TestCase):
     """真實案例：雞蛋飛被寫成「『糯糯』是他的口頭禪」、Ἡράκλειος「『阿狗』是他的固定口頭禪」——
-    那是在叫群友。④ 只重跑有新發言的人，舊條目要靠發布這關擋。"""
+    那是在叫群友。persona agent 只重跑有新發言的人，舊條目只能靠發布這關擋。"""
 
     PARTS = name_parts(["糯糯 弗糯糯", "一野shout死你", "❤️柔柔喵❤️-時渺", "阿喵", "喵董",
                         "Biboolater-只剩我沒6命愛彌斯/緋雪/心了", "棒槌 or 不是棒槌", "我們之間沒有愛"])
@@ -537,7 +533,7 @@ class MemberNameClaimTests(unittest.TestCase):
         self.assertIsNone(self.withheld("「緋雪」是他的口頭禪"), "名字裡用符號隔開的一段（遊戲角色）不算名字")
 
     def test_partial_words_are_not_names(self):
-        """複查指出：自介別名「棒槌 or 不是棒槌」切出「or」，「sorry」就被當成名字；
+        """沒看邊界時，自介別名「棒槌 or 不是棒槌」切出「or」，「sorry」就被當成名字；
         「我們之間沒有愛」讓「我們」被當成名字。英文要整個字、開頭要到詞的邊界才算。"""
         self.assertIsNone(self.withheld("口頭禪「sorry」，道歉也像在敷衍"))
         self.assertIsNone(self.withheld("「我們」是他的口頭禪"))
@@ -559,7 +555,7 @@ class MemberNameClaimTests(unittest.TestCase):
 
 
 class BuildPlansGroupSlangTests(unittest.TestCase):
-    """⑤ 實際跑的路徑：流行語跨所有人算一次，暱稱從自介與印象排除。"""
+    """build_plans（發布實際跑的路徑）：流行語跨所有人算一次，暱稱從自介與印象排除。"""
 
     def test_slang_and_member_names_are_withheld_for_different_reasons(self):
         versions = {

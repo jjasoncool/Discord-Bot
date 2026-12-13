@@ -1,53 +1,14 @@
-"""夜間資料庫的白天這一半（`llm/ambient/ambient_knowledge.py`）：比對、挑詞義、組那幾行、時間軸。
+"""夜間資料庫（`llm/ambient/ambient_knowledge.py`）：白天比對與收候選，晚上、早上交給 Hermes 查再由程式驗證。
 
 守的底線：
-  - 只比本文：長的中文詞出現就算；中文兩字以下的短詞、英數的詞、設了完整比對的詞要前後都是字界，短詞或同一個詞的別的
-    寫法也出現在這句就算（只差大小寫的算同一個寫法）；撞到群友名字的寫法不算；同一個詞只帶一次、照出現的位置排、最多 5 條
-  - 詞義照日期挑：落在活躍期的優先，都不在就用最近的；每行有詞、類別、日期，太長截斷
-  - 發布清單有快取：過期才重讀，讀不到留著舊的、記下原因給狀態面板
-  - 退回馬上生效：退回的詞義先從手上的清單拿掉；退回時剛好在讀、或重讀失敗，都不會把它帶回來；退回之後才開始讀的那次
-    讀成功，就照資料庫（群主把它改回可信，會再出現）
-  - 開關 knowledge_inject_mode 關著不比對
-  - 時間詞換成日期範圍（上週、這週、前幾天、最近、昨天、今天；上周、本週這類寫法也認，一句裡有好幾個時照具體的）；時間軸＝那段時間的事件加問句提到的人物最近的事件，
-    去重、照日期排、最多 8 件；讀不到就不帶
-  - 群友問「X 是什麼」抽出那個詞：句型在子句結尾才算、指示詞代名詞時間詞開頭或含「的」疑問詞的不收、引號裡的照收、
-    泛用名詞笑聲 bot 名字不收、引用行與暴雷與提及拿掉、一則裡同一個詞只收一次
-  - 接線：<knowledge> 區塊放 user 段、自帶「對不上就不用」；插話、/askai（連時間軸）、乾爹串都把那幾行交給 generate_reply
-  - 白天收候選：開關 knowledge_mode 是 dry_run 或 on、夜間不讀的頻道清單設過、不是清單裡的頻道或私人討論串、不是 bot 或
-    webhook、詞不是群友的名字，才收；一般訊息記發問的人與訊息，/askai 記指令的 id；討論串存上層頻道與串本身；收候選出錯
-    不往外丟；on_message 與 /askai 都有接上
-  - 插話查過的詞：只收問意思、問梗的查詢（查事實的不收），去掉記號與版本號後最長一段在她看到的群友訊息裡原樣出現才收
-    （大小寫不分、英數要字界），出處是那一則、連查詢字與前幾筆結果；詞裡有群友名字（含暱稱、名字加別的字）、bot 的訊息、
-    不能讀的頻道不收；生成完就收
-  - 群內流行語：佐證要是那個人講的、沒被刪、原樣有這個詞、在能讀的頻道（私人討論串、排除的頻道不算），核對完還有 ≥2 人
-    才收，每則佐證一列；開關關著、清單沒設不收
-  - 夜間交回來的 JSON：整段拿出來（圍欄、前後夾說明都照收）再一項一項驗，壞的那一項丟掉、其他照收；代號不在這一批、
-    類別不認得、字數寫不停的丟掉；早上的事件來源要是這一包的代號；三份工作說明都寫了每個欄位、都寫了「標籤裡是資料」
-  - 程式驗證（不看是哪顆模型寫的）：訊息佐證要是這個詞這一批的代號、現在還在、沒被刪、在主伺服器、有這個詞、引文對得上
-    （引文裡 `@` 後面多一個空白的照樣對得上、照抄也照樣抓得到：交給 Hermes 的題目是那個寫法）；
-    網頁佐證要抓得到（跟讀網頁工具同一份標頭、上限、時限、解碼與抽內文；網址有群友名字的照讀網頁工具的設定記下或不抓，
-    網址只進 DEBUG、INFO 那行不帶網址）、有內文、有這個詞、引文照「…」切段後夠長的每段都在頁面裡；群友自己貼的
-    連結（換個寫法的同一頁也算）照樣核對但不算；群裡這週才講而佐證全是兩年前的叫時間對不上；寫進去的字不能超過字數、有網址提及格式符號、有群友
-    名字、照抄群友訊息、別名撞到別的詞
-  - 升級規則：公開名詞要兩個不同網站（照網域數，子網域、手機版算同一個）的網頁通過、群內用語要兩則訊息來自兩個人、兩者都有的兩樣都要，時間對不上或內容不過都不升
-  - 晚上那輪：開關關著、清單沒設完全不碰資料庫；總開關是群主關的不寫紀錄；金鑰不齊記一輪失敗並私訊；送出前每則重讀原文
-    （被刪的、別的伺服器的、排除的頻道、快取裡找不到的討論串不送，數量記下來；改過的用現在的內容；提及與 Discord id 不送）；
-    樣本被濾光的候選不送、不標查過；照跑不寫只記執行紀錄（會升的也記），寫入模式才寫詞義、佐證、升級、退回快取、刷熱度，
-    手寫的詞不動；用量帳認得這件和它叫的網搜備援是夜間工作（早上那件也是）；本地草稿重查通過走重查那條、沒過退役；每批的錢照用量帳現在剩的分（扣掉交辦研究答應出去還沒花的）、不到門檻就停並私訊；一批沒答好不標
-    查過、收尾時還沒查完的（unchecked）不標查過也不退役草稿、這期總額滿或 Hermes 沒回應整輪停、今天夜間的錢在途中用完跟開頭就不夠一樣（做完、留到下一晚、不算失敗）；工作表那一列從跑中到做完、題目清掉；on 也先照跑不寫，直到照跑不寫做完 3 晚（真的核對過詞的晚上才算），
-    不看每日備份；品質階梯照每個詞分到的錢依序打開；錢不夠時不排到期重查，重查通過刷新驗證時間、加新佐證，沒過不動
-  - 早上那輪：新聞搜尋之間有等待、網址重複的只留一則；來源代號不在包裡、類別不認得、內容檢查不過、日期對不上來源的事件
-    不收；人物的名字或別名撞到群友名字的拿掉；同網址併進舊事件；照跑不寫不寫事件與人物、前幾天早上記下的事件帶進工作包；
-    沒有任何來源時不叫 Hermes
-  - 排程：啟動時夜間跑到一半的工作標中斷、收掉 Hermes 那邊（開關關著也收，交辦研究的不碰）；開關 off 時一次 tick 不碰夜間
-    資料庫；時段裡今天還沒跑就跑、跑過不再跑、被重啟打斷的接一次、第二次不接；時段外、時段剩不到一批時不跑；第一次 tick
-    把上次跑中的標失敗；早上、晚上不會同時跑；bot 啟動時有掛上
-  - 本地補寫：開關關、knowledge_mode 關、線上模型的總開關關、晚上那輪做完或是別的原因失敗（Hermes 回 429）、過了截止、
-    不是主伺服器、今天已經補寫完一輪（補跑維護時）都不做；寫成待確認的本地草稿（不升），照跑不寫一列都不寫；被刪的樣本不交給本地模型；每個詞之間讓路給
-    前景、到截止就停；一個詞出錯只記那個詞、下一個照做，本地模型整個連不上才停；本地模型的輸出格式跟晚上那份同一組欄位
+  - 群友名字不會變成詞：比對、收候選、寫進去的字、早上事件的人物都擋（含暱稱）
+  - 排除的頻道、私人討論串不收；送出前重讀原文，已刪的、別的伺服器的不送，也不帶提及與 Discord id
+  - 可不可信只看程式驗證（佐證還在、引文對得上）；公開名詞要兩個網站、群內用語要兩個人才升級
+  - 錢照用量帳現在剩的分批，扣掉交辦研究答應的；今天的錢中途用完算做完、沒查的詞留到下一晚，不算失敗
+  - 照跑不寫做完 3 晚才開寫入，之前只記執行紀錄；手寫的詞不動，群主退回馬上生效
 
-執行：
-    cd src && python -m unittest test.test_ambient_knowledge -v
+同檔另有時間軸、JSON 取法、早上那輪、排程、本地補寫幾組。
+資料庫、Hermes、用量帳、網頁都是替身，工作說明讀 repo 裡那份。
 """
 import asyncio
 import json
@@ -82,6 +43,8 @@ def entry(term_id, term, *, aliases=(), full_match=False, sense_id=None, meaning
 
 
 class MatchTests(unittest.TestCase):
+    """白天比對：群友這句提到哪幾個詞、每個詞帶哪一條詞義、那一行怎麼寫。"""
+
     def test_long_chinese_terms_match_anywhere(self):
         index = ak.KnowledgeIndex([entry(1, "何意味兒")])
         self.assertEqual(["何意味兒"], [m.term for m in index.match("這波是標準的何意味兒吧", on=TODAY)])
@@ -148,6 +111,8 @@ class MatchTests(unittest.TestCase):
 
 
 class _Store:
+    """假的 KnowledgeStore：fail 時讀發布清單、讀那段日期的事件都丟錯；asked 記下時間軸查了哪段日期、哪些人物。"""
+
     def __init__(self):
         self.published = [entry(1, "何意味兒", usage="吐槽")]
         self.entity_list = [(5, "黃仁勳", ("Jensen",))]
@@ -178,6 +143,8 @@ class _Store:
 
 
 class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
+    """發布清單的快取（過期重讀、讀不到留舊的、退回馬上生效）、開關，以及時間軸與時間詞。"""
+
     def setUp(self):
         self.now = [0.0]
         self.store = _Store()
@@ -237,7 +204,7 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0.01)
         self.assertTrue(reading.is_set(), "重讀有開始")
-        self.cache.drop([10])
+        self.cache.drop([10])                                # 10 是「何意味兒」那條詞義（entry 預設 term_id×10）
         release.set()
         self.assertIsNone(await pending, "讀到一半退回的也不帶")
         self.assertIsNone(await ak.knowledge_lines("何意味兒", now=NOW, cache=self.cache), "快取裡也沒有")
@@ -294,6 +261,7 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await ak.timeline_lines("沒有時間詞也沒有人", now=NOW, cache=ak.KnowledgeCache(_Store())))
 
     def test_time_words_become_date_ranges(self):
+        # NOW 是週四；一週從週一算，「前幾天」往回 7 天、「最近」往回 _RECENT_DAYS（14）天
         self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), ak.date_range("上週的卡池", NOW))
         self.assertEqual((date(2026, 11, 23), TODAY), ak.date_range("這週", NOW))
         self.assertEqual((date(2026, 11, 19), TODAY), ak.date_range("前幾天", NOW))
@@ -309,6 +277,8 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WiringTests(unittest.TestCase):
+    """<knowledge> 那幾行放進 prompt 的 user 段，插話、/askai、乾爹串都有交給 generate_reply。"""
+
     def test_the_knowledge_block_sits_in_the_user_part_with_its_rule(self):
         from llm.prompt.prompt_builder import build_prompt_bundle
         bundle = build_prompt_bundle(safety_rules=SimpleNamespace(system_safety_prompt="安全", untrusted_context_intro="引言"),
@@ -729,6 +699,8 @@ class JsonValueTests(unittest.TestCase):
 
 
 class NightJsonTests(unittest.TestCase):
+    """晚上、早上交回來的 JSON 一項一項驗，壞的那項丟掉、其他照收；三份工作說明寫了每個欄位。"""
+
     ITEM = {"ref": "c1", "decision": "write", "kind": "public", "category": "meme", "meaning": "原意",
             "web_evidence": [{"url": "https://a.example/1", "quote": "照抄的原文", "page_date": "2026-11-20"}],
             "message_evidence": [{"ref": "m1", "quote": "群友說的"}]}
@@ -797,11 +769,14 @@ def _night_item(**fields):
 
 
 class VerifyTests(unittest.TestCase):
+    """程式核對夜間交回的東西：訊息與網頁佐證、寫進去的字、時間對不對、夠不夠升級。"""
+
     def setUp(self):
         from sys_settings.llm_settings import KnowledgeJobSettings
         self.settings = KnowledgeJobSettings()
         self.own = {"m1": ak.PackMessage("m1", 101, 7, 1, TODAY, "何意味啦這個太好笑", frozenset()),
                     "m2": ak.PackMessage("m2", 102, 8, 1, TODAY, "x", frozenset())}
+        # 資料庫裡的原文帶提及、送出去的那份沒有：核對時提及當雜訊拿掉，照送出去那份寫的引文也對得上
         self.rows = {"101": {"guild_id": "1", "content": "何意味啦 <@123> 這個太好笑", "is_deleted": False},
                      "102": {"guild_id": "1", "content": "何意味", "is_deleted": False}}
 
@@ -975,6 +950,7 @@ class VerifyTests(unittest.TestCase):
         assert_only_in_debug(self, records, [url, "x.example"], summary="不抓")
 
     def test_time_mismatch_edges(self):
+        """時間對不上＝群裡 fresh_days 天內才開始講，有日期的網頁佐證卻都超過 stale_days 天：多半是撞名的舊東西。"""
         old, recent = TODAY.replace(year=TODAY.year - 3), TODAY.replace(month=1)
         kw = dict(fresh_days=7, stale_days=730)
         self.assertTrue(ak.time_mismatch(TODAY, TODAY, [old], **kw))
@@ -1132,6 +1108,8 @@ class _Jobs:
 
 
 class _Runner:
+    """假的 HermesJobs：run 照順序交回排好的結果，排的是例外就丟出來。"""
+
     def __init__(self, *results):
         self.results = list(results)
         self.specs = []
@@ -1204,6 +1182,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
                      "102": {"guild_id": "1", "content": "笑死何意味啦這梗也太好笑", "author_id": "8", "is_deleted": False},
                      "103": {"guild_id": "1", "content": "何意味被刪掉的", "author_id": "9", "is_deleted": True},
                      "104": {"guild_id": "1", "content": "何意味在排除的頻道", "author_id": "9", "is_deleted": False}}
+        # 103 被刪、104 在排除的頻道、105 在快取裡找不到的討論串、106 在別的伺服器：送出前都要濾掉
         self.samples = [_sample(1, 101), _sample(2, 102, origin="lookup", author=8, query="何意味 是什麼意思",
                                                    results=({"title": "何意味", "url": "https://x.example", "snippet": "摘要"},)),
                         _sample(3, 103), _sample(4, 104, channel=11), _sample(5, 105, channel=10, thread=12),
@@ -1236,6 +1215,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         ak._OUTCOMES.clear()
 
     async def _budget(self):
+        # 每問一次用量帳拿掉一個，剩最後一個就一直回它
         value = self.spendable.pop(0) if len(self.spendable) > 1 else self.spendable[0]
         return SimpleNamespace(nightly_usd=value, total_usd=200.0, spent_usd=self.pool_spent)
 
@@ -1421,6 +1401,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         outcome, _ = await self.run_evening(store, runner)
         self.assertEqual(1, len(runner.specs), "第二批的錢不到門檻就停")
         first = runner.specs[0]
+        # 8 是一批的詞數（terms_per_batch），10 個詞分兩批
         self.assertAlmostEqual((1.4 - self.settings.morning_usd) * 8 / 10, first.budget_usd, places=3,
                                msg="照用量帳現在剩的（先替早上留一份）照詞數分")
         self.assertEqual("money", outcome.failure)
@@ -1554,6 +1535,8 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _Outcome:
+    """網路搜尋回的結果，早上那輪只讀 results。"""
+
     def __init__(self, results):
         self.results = results
 
@@ -1596,6 +1579,7 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
     async def search(self, query, **kwargs):
         self.searched.append((query, kwargs))
         if query == self.settings.news_queries[0]:
+            # 第二筆是同一頁換個寫法（www、結尾斜線），要被當成同一個網址
             return _Outcome([_web("新顯卡發表", "https://n.example/gpu", "某公司發表新顯卡", "2026-11-26T08:00:00+08:00"),
                              _web("新顯卡發表（轉載）", "https://www.n.example/gpu/")])
         return _Outcome([])
@@ -1752,6 +1736,7 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         store.runs_since = lambda since, kinds: []
         await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
         self.assertEqual([("evening", at.replace(hour=2, minute=20))], self.ran)
+        # 行程第一次 tick 把上次跑到一半的紀錄標成被重啟打斷；之後的 tick 不再標
         store.fail_stale_runs.assert_called_once_with(ak.RESTART_NOTE)
         await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
         store.fail_stale_runs.assert_called_once()
@@ -1773,6 +1758,7 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def test_outside_or_near_the_end_of_a_window_nothing_runs(self):
         store = _NightStore()
         store.runs_since = lambda since, kinds: []
+        # 時段：晚上 01:00～02:20、早上 08:00～09:30；02:18 離結束不到 window_tail_seconds（5 分鐘），不開新的一批
         for at in (NOW.replace(hour=3, minute=0), NOW.replace(hour=2, minute=18), NOW.replace(hour=7, minute=59)):
             await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
         self.assertEqual([], self.ran)
@@ -1957,6 +1943,7 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(0, await self.draft(store, self.llm(GOOD_ITEM)), label)
             self.assertEqual([], store.mock_calls, label)
         self.switch = SimpleNamespace(knowledge_local_draft_mode="on", knowledge_mode="on", claude_mode="on")
+        # 只有晚上那輪因連不上、額度或錢不夠沒做完才補寫；"none"＝晚上那輪沒跑過
         for failure in ("none", None, "hermes_busy", "no_nightly_key"):
             store, llm = self.store(evening_failure=failure), self.llm(GOOD_ITEM)
             self.assertEqual(0, await self.draft(store, llm), failure)
@@ -1995,7 +1982,8 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3 個詞沒寫", store.finished["note"])
 
     async def test_one_round_a_day_even_when_maintenance_is_run_again(self):
-        """群主按「補跑 04:00 維護」時第 ⑥ 步會再跑：今天已經補寫完一輪就不再寫，一晚最多 local_draft_max 個。"""
+        """群主按「補跑 04:00 維護」時第 ⑥ 步會再跑：今天已經補寫完一輪就不再寫（一晚才不會超過 local_draft_max 個），
+        做壞的那輪不算。"""
         store = self.store()
         self.assertEqual(1, await self.draft(store, self.llm(GOOD_ITEM)))
         again, llm = self.store(), self.llm(GOOD_ITEM)

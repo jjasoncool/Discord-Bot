@@ -23,7 +23,7 @@ from services.relay.telegram_filter import OTHER_GAME_LABEL, Verdict
 from services.relay.telegram_quarantine import QuarantineThreads
 from services.relay.telegram_relay_service import MessageRelayWorker, TelegramMediaRecord, TelegramMessageRecord
 
-# 刻意用不存在的假 id：logger 會寫進正式 log，用真實 id 會和線上相簿的合併紀錄混在一起
+# 刻意用不存在的假 id
 CHAT = -1009990000001
 GID = 990000000000001
 CHANNEL = 990000000000002
@@ -488,7 +488,7 @@ def make_worker(*, content_filter=None, quarantine: bool = False, bot: FakeBot |
         content_filter=content_filter,
         quarantine=registry,
     )
-    # 測試用縮短等待；比例與正式值一致（輪詢 < 安靜期 < 上限）
+    # 測試用縮短等待；大小順序跟正式值一樣（輪詢 < 安靜期 < 上限）
     worker._GROUP_QUIET_SEC = 0.1
     worker._GROUP_POLL_INTERVAL = 0.01
     worker._GROUP_MAX_WAIT_SEC = 1.0

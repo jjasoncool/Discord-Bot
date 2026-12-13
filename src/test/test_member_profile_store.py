@@ -1,19 +1,13 @@
-"""成員資料的寫入（llm/storage/member_profile_store：先算向量、同一個交易刪舊寫新）。
+"""成員資料寫進向量庫（`llm/storage/member_profile_store.py`）：先算向量，再在同一個交易裡刪舊寫新。
 
 守的底線：
-  1. 先算向量再碰資料庫：embedding 後端出錯（5xx、連不上）時連交易都不開、舊列不刪；index_* 回失敗、ERROR 寫明舊資料保留。
-  2. 刪舊與寫新在同一個交易、同一個 cursor，順序是 算向量 → 開交易 → DELETE → INSERT → commit；
-     INSERT 帶的向量就是算出來的那個，DELETE 用的就是這份資料的 doc_id。
-  3. INSERT 失敗時整段 rollback、不 commit，index_* 回失敗。
-  4. 一份資料一列：表單上限的長自介（600＋300 字）也只寫一列、只算一次向量（切成兩段會撞唯一索引、整筆寫不進去）。
-  5. 列的格式和 LlamaIndex 自己寫的一樣：寫進成員資料那張表的 text、metadata_、node_id、embedding 四欄，metadata 的
-     ref_doc_id／doc_id／document_id 都是 doc_id、_node_content 裡不重複存內文，用 LlamaIndex 還原得回來；
-     DELETE 也只刪成員資料那張表裡這份資料的列；向量輸入是 metadata 加內文（和既有的列同一種算法）。
-  6. 第一次寫入前先建表（空的 add）並補索引，之後的寫入不再重來。
-  7. 招牌梗的 suppressed／blacklisted 寫回時沿用資料庫裡現在的值：本人在算向量的期間用 /forget_tag 封鎖，
-     寫回不能把它蓋回 0；讀的那句鎖住舊列（FOR UPDATE），在 DELETE 之前、同一個交易裡；其他種類不鎖不讀。
+  - 先算向量再碰資料庫：embedding 後端出錯時連交易都不開，舊資料留著
+  - 刪舊與寫新在同一個交易；寫新失敗整段撤回
+  - 一份資料一列：長自介也只寫一列、只算一次向量（切成兩段會撞唯一索引，整筆寫不進去）
+  - 列的格式跟 LlamaIndex 自己寫的一樣，用 LlamaIndex 讀得回來
+  - 招牌梗的封鎖旗標沿用資料庫現在的值：算向量期間本人用 /forget_tag 封鎖的，寫回時不能被蓋掉
 
-不連資料庫、不打 embedding：向量庫、embedding 模型、pgvector 交易都是假物件。
+同檔另有用叫法找人的比對一組。向量庫、embedding 模型、pgvector 交易都是假的。
 """
 import asyncio
 import json
@@ -76,6 +70,8 @@ class FakeCursor:
 
 
 class FakeVectorStore:
+    """LlamaIndex 的向量庫：store 只拿它空的 add 建表（寫入是手寫 SQL），這裡記下叫了幾次。"""
+
     flat_metadata = False
 
     def __init__(self, events):
@@ -88,6 +84,8 @@ class FakeVectorStore:
 
 @unittest.skipIf(mps.TextNode is None or metadata_dict_to_node is None, "需要 llama_index")
 class MemberProfileWriteTests(unittest.TestCase):
+    """`events` 照先後記下建表（`create_table`、`schema`）、算向量、開交易、每句 SQL、commit 或 rollback，好比對先後。"""
+
     def store(self, *, embed_fail=None, insert_fail=None, stored=None):
         # 設定整個換成假的：不讀環境變數、不碰資料庫
         with mock.patch.object(mps, "LLMServiceSettings", SimpleNamespace):
@@ -179,7 +177,7 @@ class MemberProfileWriteTests(unittest.TestCase):
 
     def test_long_intro_is_one_row_and_one_embedding(self):
         store = self.store()
-        bio, message = "我" * 600, "嗨" * 300
+        bio, message = "我" * 600, "嗨" * 300      # 自介表單兩欄的上限
         asyncio.run(store.index_intro_profile(guild_id=9, channel_id=5, author_id=1, alias="米拉",
                                               wuwa_uid="800000001", bio=bio, message_to_all=message))
         text, _metadata, _node_id, _embedding = self.insert_params()
@@ -237,6 +235,7 @@ class MemberProfileWriteTests(unittest.TestCase):
         self.assertEqual(("0", "0"), (metadata["suppressed"], metadata["blacklisted"]))
 
     def test_table_is_created_once_before_the_first_write(self):
+        """第一次寫入前用空的 add 讓 LlamaIndex 建表、再補索引（schema），之後的寫入不再重來。"""
         store = self.store()
         self.write_preference(store)
         self.write_preference(store)

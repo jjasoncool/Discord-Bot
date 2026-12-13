@@ -4,6 +4,7 @@
 （遊戲問題查情報、時事查網路）、不該查的有沒有亂查、回答有沒有分開講官方與玩家說法、有沒有附對的網址」。
 走的是 /askai 工具模式同一條路（`run_with_intel(also=[WebSearchTools])` → `generate_reply` 的工具輪，含查滿後讀全文的那一輪），
 沒有聊天紀錄、人物卡與讀圖（那些和查不查無關；讀圖的實測另外跑）。
+網路搜尋不做群友名字檢查、不接 Claude 備援：不花錢，SearXNG 壞了就是查不到。
 會呼叫主模型（每題幾十秒，排同一把 GPU 鎖），不要在 04:00～07:30 維護時段跑。
 
 執行（容器內）：
@@ -30,7 +31,8 @@ DEFAULT_QUESTIONS = [
 
 class _WithExtraRules:
     """原本那組工具照舊，只在使用規則最後再接一段文字：試驗一段新規則（例如某類題目的查法）有沒有用時，
-    不必改正式的規則檔（改了群友的 /askai 也會跟著變）。接在最後，和寫進 askai_intel_rules.txt 尾端的位置相同。"""
+    不必改正式的規則檔（改了群友的 /askai 也會跟著變）。接在整份工具規則最後（情報規則、網路規則之後），
+    等於寫進 askai_web_rules.txt 的尾端。"""
 
     def __init__(self, runner, extra: str):
         self._runner = runner

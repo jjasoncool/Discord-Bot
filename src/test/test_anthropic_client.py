@@ -1,20 +1,13 @@
-"""Claude 的客戶端（`llm/client/anthropic_client.py`；search-mcp 的網搜備援用它，bot 的轉送端點借錯誤分類）。
+"""Claude 的客戶端（`llm/client/anthropic_client.py`；search-mcp 的網搜備援用它，bot 的轉送端點借它的錯誤分類）。
 
 守的底線：
-  - 圖一律轉成 JPEG 或 PNG 的 data URL（交給 Hermes 的圖），別的格式先轉成 PNG
-  - 回應：文字只收文字區塊；工具呼叫轉成 OpenAI 格式；要送回的區塊原封保留；拒答帶類別；有官方換手區塊時，
-    它前面的思考與工具呼叫不送回、那顆寫到一半的文字不算回答，工具呼叫只取換手之後的
-  - 錯誤分類：工作區、組織上限與預付額度用完（都是 400，看訊息開頭）、月上限（429 加 error_code）、一般限流、529、
-    5xx、401／403、其他 400、逾時、連不上；哪些改用本地、哪些通知群主
-  - 送出：不送 temperature／top_p；思考 adaptive、深淺照 effort；system 最後一塊下快取點；官方換手預設開（beta 與
-    fallbacks）；不改呼叫端交進來的東西；金鑰明確給、同一個工作區只建一次客戶端；沒金鑰丟 no_key；映像沒裝套件丟
-    no_sdk（網搜備援照一般的失敗處理）；套件丟的錯換成 ClaudeCallError
+  - 錯誤分清上限與預付額度用完（400 看訊息開頭）、月上限（429 帶 error_code）；都改用本地，只差通不通知群主
+  - 金鑰與網址一律明確給：讓套件自己讀環境變數會繞過工作區分流
+  - 不送 temperature／top_p（新模型收到就回 400）
+  - 官方換手時，換手前那顆的思考與工具呼叫不送回（接手的讀不了），它寫到一半的文字不算回答
+  - 沒金鑰、映像沒裝套件、套件丟的錯都換成 ClaudeCallError，呼叫端照一般失敗處理
 
-anthropic 套件換成假的（形狀照套件：`beta.messages.stream(...)` 的 async context manager、`get_final_message()`、
-`to_dict()`），不碰網路。
-
-執行：
-    cd src && python -m unittest test.test_anthropic_client -v
+同檔另有圖的格式、回應的轉換幾組。anthropic 套件換成假的（形狀照套件），不碰網路。
 """
 import base64
 import contextlib
@@ -52,6 +45,8 @@ class ImageTests(unittest.TestCase):
 
 
 class ReplyTests(unittest.TestCase):
+    """Claude 的回應轉成 ClaudeReply：文字、OpenAI 格式的工具呼叫、要送回的區塊、拒答、官方換手。"""
+
     def test_text_calls_and_blocks(self):
         reply = ac.from_claude_message({"model": "claude-x", "stop_reason": "tool_use", "usage": {"input_tokens": 3},
                                         "content": [THINKING, {"type": "text", "text": "好，"},
@@ -79,6 +74,7 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual(reply.blocks[2]["signature"], "sig-2")
 
 
+# 分類只看屬性與類別名稱、不 import 套件：狀態錯誤照欄位認；逾時、連不上的假例外類別名稱要跟套件一樣
 class FakeStatusError(Exception):
     def __init__(self, status, message, error_code=None):
         super().__init__(message)

@@ -1,30 +1,13 @@
-"""面板置底共用元件（utils/panel_bump.py）與它刪舊訊息用的 `utils.discord_content` 機制（`delete_message`、
-`sweep_bot_messages`、`Swept`／`merge_swept`）。
+"""面板置底（`utils/panel_bump.py` 的 `PanelBumper`）與刪舊訊息的機制（`utils/discord_content.py`）。
 
 守的底線：
-- 有紀錄：只刪紀錄那一則（一次 API），發新面板後把頻道＋訊息 id 寫回 runtime 檔
-- 寫 runtime 檔時不動檔案裡的其他欄位（週期提醒的 role_id 跟面板位置放同一個檔）
-- 沒有完整紀錄：翻最近訊息，只刪「bot 自己發、custom_id 精確屬於這個面板」的殘留面板；
-  沒有成員快取（只走 HTTP 的一次性腳本）時不清、照樣發，殘留算沒辦法確認（不能當成本來就不在，也不算刪不掉）；
-  殘留面板刪不掉要講出來（`old_left`、`remove` 的 `left`），翻到之後、刪之前已經被刪掉的（找不到）不算刪不掉
-- 連發合併：一口氣來很多次置底請求，最多只會一次在跑、一次排隊
-- 拿掉面板（解除綁定）：有紀錄刪紀錄那一則（紀錄的頻道可以跟傳進來的不同）、清掉紀錄、其他欄位不動；不論有沒有紀錄，
-  傳進來的每個頻道都再翻一次清殘留（舊程式可能漏刪），紀錄那一則照 id 刪不掉時翻殘留不再刪一次；回刪掉幾則、刪不掉、
-  沒辦法確認（全否＝本來就不在）；紀錄那一則刪不掉時紀錄留著（下次置底再刪），只有殘留刪不掉或讀不到時紀錄清掉；
-  頻道都已經不在只清紀錄、回頻道不在；紀錄的頻道 `recorded_channel_id` 讀得到
-- 另外翻一個頻道清殘留（`sweep`，綁定時用）：現在的面板（紀錄那一則）不動、紀錄不動
-- 翻殘留時頻道回找不到：算頻道已經不在、沒有殘留；其他讀不到的錯誤（403、Discord 回錯、連線斷）：回在 `unread`
-  （403 是缺「檢視頻道」），不算刪不掉，不往外丟，置底照樣發新的；幾次合起來時缺權限優先（缺「檢視頻道」最先）、
-  其次讀不到、最後認不出
-- 讀之前先看權限：缺「讀取訊息歷史」時 Discord 回空清單、不報錯，不能當成本來就沒有殘留，要回在 `unread`（缺「檢視
-  頻道」也一樣先看）；私訊、沒有 `permissions_for` 的頻道照舊翻；給的是使用者（`client.user`）時照伺服器裡的自己算
-- 幾次清理合起來（`merge_swept`）：刪掉的加總、有一次刪不掉就算刪不掉、每次都是頻道不在才算頻道不在
-- 置底時舊面板刪不掉：`bump_report` 講出來（`old_left`），`bump` 的回傳照舊是 (新面板, 有沒有刪到舊的)
-- 照 id 刪一則（`delete_message`）：刪掉了、本來就不在（找不到、頻道或 id 沒有）、刪不掉（Discord 回錯、連線斷、逾時；
-  記警告在呼叫端給的 logger）三種分得出來，都不往外丟
+  - 有紀錄只照 id 刪那一則；沒有完整紀錄才翻最近訊息，只刪 bot 自己發、custom_id 屬於這個面板的殘留
+  - 舊面板或殘留刪不掉要回報（`bump_report` 的 `old_left`）；讀不到只算沒辦法確認；都照樣發新面板
+  - 缺「讀取訊息歷史」時 Discord 回空清單不報錯，所以讀之前先看權限，不然會當成本來就沒有
+  - 寫回 runtime 檔只改面板的頻道與訊息 id，其他欄位不動（週期提醒的 role_id 放同一個檔）
+  - 解除綁定（`remove`）時那一則刪不掉，紀錄留著、下次置底再刪
 
-執行：
-    cd src && python -m unittest test.test_panel_bump -v
+同檔另有 `sweep`、`delete_message`、`merge_swept`、連發合併幾組。頻道與訊息都是假的。
 """
 
 import asyncio
@@ -324,6 +307,8 @@ class ReadPermissionTests(BumperTestBase):
 
 
 class RemoveTests(BumperTestBase):
+    """拿掉面板：解除綁定的 `remove` 照紀錄刪那一則、給的頻道再翻一次清殘留；綁定時的 `sweep` 只清殘留，紀錄那一則不動。"""
+
     async def test_deletes_the_recorded_panel_and_clears_the_record(self):
         update_runtime(self.path, role_id=42, panel_channel_id=400, panel_message_id=111)
         old_channel = _channel(400)

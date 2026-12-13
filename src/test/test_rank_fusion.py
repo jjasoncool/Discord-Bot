@@ -2,7 +2,7 @@
 
 守的底線：
   - 第 r 名得 weight / (k + r) 分；只看名次，不看各自的原始分數
-  - 兩份名單都排前面的，贏過只在一份排第一的
+  - 兩份名單都排前面的，排在只出現在一份的前面
   - 權重調得動某一份名單的影響力；同分照第一次出現的順序，結果穩定
 
 執行：
@@ -24,7 +24,7 @@ from utils.rank_fusion import fuse_rankings, fused_scores, rrf_score  # noqa: E4
 
 class RankFusionTests(unittest.TestCase):
     def test_score_depends_only_on_rank(self):
-        self.assertAlmostEqual(rrf_score(1), 1 / 61)
+        self.assertAlmostEqual(rrf_score(1), 1 / 61)   # 預設 k=60
         self.assertAlmostEqual(rrf_score(2, weight=0.5, k=10), 0.5 / 12)
 
     def test_item_ranked_well_in_both_lists_wins(self):

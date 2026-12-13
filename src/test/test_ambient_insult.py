@@ -1,25 +1,14 @@
-"""被點名罵時的應對（llm.ambient.ambient_insult，與 ambient_reply 的入口、單輪插話）。
+"""被點名罵時的應對（`llm.ambient.ambient_insult`，與插話的入口、單輪插話）。是不是在罵由模型判斷，不用關鍵字。
 
-守的底線（是不是在罵它由模型判斷，不用關鍵字）：
-- 插話 prompt 告訴模型的標記，就是程式認得的那個（「被惡意辱罵就整則輸出 [INSULT]」）
-- 被點名、模型輸出 [INSULT]、開關 on：不回文字、不寫互動紀錄，在那則訊息按嘲諷表情（本伺服器的設定表情，
-  沒有就 🙄），記下是誰罵的；對方回覆的是它的哪則話，那則記成被罵
-- [INSULT] 在任何情況都不會被當成文字送出去（含大小寫、各種括號）；開關 off、自發插話、接續時冒出來也不按表情、
-  不記名單；標記夾在其他文字裡＝拿不定主意 → 不送，也不按表情、不記仇（保護機制門檻要高）
-- 開關 off：記仇的效果全停（照常主動接話、點名不帶心情、讚照算）
-- 被點名就用掉「接話」判定：對方用回覆罵完、下一句跟別人聊，不能被當成在接它的話
-- 用回覆功能回它的話算「有人接」，標在被回的那則；只 @ 它、回別人都不算
-- 最近罵過它的人：最新一則是他的就不主動插話、模型選了他那則來接也不送；他點名照樣回
-- 記仇中的人點名：system prompt 帶上【你的心情】（幾天前、幾次），不帶他罵的原話與名字（那是可信區）；
-  別人點名不帶
-- 群主罵它：表情照按，但不記仇——不進名單、不標被罵的那則（群主和它的關係不一樣）
-- 罵它的人按的讚不算進「被讚的插話」；名單查不到時照常計入
-- 被罵的插話在資料庫記成「沒人接」、之後不會被翻回「有人接」，也不當範例
+守的底線：
+  - [INSULT] 不管大小寫、括號都不會當文字送出；夾在別的字裡算拿不定主意：不送、不按表情、不記仇
+  - 開關 on、被點名、模型輸出 [INSULT]：不回話，在那則按嘲諷表情、記下是誰罵的；群主罵的照按但不記仇
+  - 對記仇中的人不主動接話；他點名照樣回，system 段只帶心情（幾天前、幾次），不帶他罵的原話與名字
+  - 開關 off 記仇效果全停；罵它的人按的讚不算，被罵的插話記成沒人接、不當範例
+  - 插話 prompt 寫給模型的標記，要跟程式認得的是同一個
 
-全部 hermetic：不碰 DB、不碰模型、不連 Discord（規則檔讀的是 repo 裡那份）。
-
-執行：
-    cd src && python -m unittest test.test_ambient_insult -v
+同檔另有入口的接話判定、讚的計數、被罵插話的 SQL、啟動建表幾組。
+資料庫、模型、Discord 都是假的，規則檔讀 repo 裡那份。
 """
 
 import asyncio
@@ -67,6 +56,8 @@ def _guild(*, emojis=True):
 
 
 class MarkerTests(unittest.TestCase):
+    """認 [INSULT] 標記：整則只有標記才算判定；插話 prompt 叫模型寫的要是程式認得的那個。"""
+
     def test_marker_variants(self):
         for text in ("[INSULT]", "［INSULT］", "(insult)", "[ Insult ]", "【INSULT】", "INSULT", "[INSULT]。"):
             with self.subTest(text=text):
@@ -101,7 +92,7 @@ NOW = datetime(2026, 10, 7, 12, 0, tzinfo=timezone.utc)
 
 
 class MoodNoteTests(unittest.TestCase):
-    """記仇的心情：講幾天前、幾次；不講他罵的原話、不講名字。"""
+    """記仇的心情：講幾天前、幾次；不講他罵的原話、不講名字（心情放在 system 段，那裡是可信區）。"""
 
     def _note(self, days_ago, times=1):
         return ambient_insult.mood_note(
@@ -170,10 +161,10 @@ class EntryTests(unittest.TestCase):
         msg = _entry_message("閉嘴拉 腦殘AI", reply_to_bot=True)
         self._send(msg)
         self.assertIs(msg, self.pass_mock.await_args.args[1])
-        self.assertTrue(self.pass_mock.await_args.args[3])
+        self.assertTrue(self.pass_mock.await_args.args[3])   # 第 4 個參數是 directed：當成被點名
 
     def test_talking_to_others_after_insulting_it_is_not_taking_up_its_words(self):
-        # 10-06 09:30 實例：它接了 NNN 的話 → NNN 用回覆罵它 → NNN 接著跟別人聊「416婚紗」
+        # 情境：它接了某人的話 → 那人用回覆罵它 → 接著跟別人聊「416婚紗」
         self._armed_after_interjecting_on(INSULTER)
         self._send(_entry_message("媽的 腦殘AI 閉嘴拉", reply_to_bot=True, mid=1),
                    _entry_message("416婚紗", mid=2))
@@ -241,6 +232,8 @@ class PassTests(unittest.TestCase):
         """跑一次 `_run_one_ambient_pass`，模型回 reply。
 
         earlier＝脈絡裡第 1 則（自發時模型可能選它來接）；replied＝這則用回覆功能回的那則訊息。
+        自發時 reply 開頭的 #n 是模型選來接的那行：給了 earlier 時 #1 是它、觸發的這則是 #2，沒給時觸發的這則是 #1；
+        被點名時不看 #n，一律回觸發的這則。
         """
         self.llm = SimpleNamespace(generate_reply=mock.AsyncMock(
             return_value=SimpleNamespace(reply=reply, error_kind=None, prompt_record_log="")))
@@ -324,6 +317,7 @@ class PassTests(unittest.TestCase):
         self.assertIsNone(self.record_insult.call_args.kwargs["replied_to_message_id"])
 
     def test_marker_mixed_with_words_sends_nothing_and_holds_no_grudge(self):
+        """標記夾在別的字裡算模型拿不定主意：記仇是保護機制、門檻要高，寧可不記。"""
         msg = self._message("你很煩欸", author_id=OTHER)
         self._run(msg, directed=True, reply="[INSULT]\n你自己查", replied=self._its_message())
         msg.reply.assert_not_awaited()
@@ -403,7 +397,7 @@ class PassTests(unittest.TestCase):
         msg.reply.assert_awaited_once()
         system = self.llm.generate_reply.await_args.kwargs["system"]
         self.assertIn("【你的心情】", system)
-        self.assertIn("一共 2 次", system)
+        self.assertIn("一共 2 次", system)   # _run 給的名單每人都記 2 次
 
     def test_others_calling_it_get_no_mood(self):
         msg = self._message("琇紫 這張圖是什麼", author_id=OTHER)
@@ -461,6 +455,8 @@ class _FakeConn:
 
 
 class ReactionTests(unittest.TestCase):
+    """插話被按的讚：罵它的人按的不算；查名單失敗照常算。"""
+
     def setUp(self):
         _switch(self, "on")
 
@@ -568,6 +564,7 @@ class StartupDdlTests(unittest.TestCase):
         self.assertNotIn("ADD COLUMN", ddl)
         self.assertIn("CREATE TABLE IF NOT EXISTS ai_interactions", ddl)
         self.assertIn("CREATE INDEX IF NOT EXISTS idx_ai_interactions_embedding", ddl)
+        # 基本建表與 embedding 欄那兩段各設一次等鎖上限
         self.assertEqual(cur.sql.count(f"SET LOCAL lock_timeout = '{ai_interactions_store._DDL_LOCK_TIMEOUT}'"), 2)
         with self.assertLogs(ai_interactions_store.logger, "INFO"):
             cur = self._run([c for c in everything if c not in ("insulted", "embedding")])

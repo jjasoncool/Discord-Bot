@@ -1,39 +1,12 @@
-"""模型後端壞掉時的自癒與通知：`llm/client/lemonade_admin.py` 的 `LemonadeAdmin.heal`／`restart`／`verify`／
-`replaced_since_give_up`／`admin_for`、`http_client` 的 `is_backend_fault`、`backend_message` 與薄迴圈叫 admin 重開的規則；
-通知經 `utils/owner_alerts.py` 交給介面層。
+"""模型後端壞掉時的自癒與給群主的通知（`llm/client/lemonade_admin.py` 的 `LemonadeAdmin`）。
 
 守的底線：
-  - 5xx 的內容帶後端壞掉的訊號（ErrorDeviceLost、decode() failed、vk::、CUDA error）：重開那顆模型一次再重送原請求，
-    sync 與 async 都一樣；看不懂的 5xx 照一般重試、不重開
-  - 重開＝先 unload（帶 model_name）再 load（save_options=False、沿用原本的選項）：只送 load 對還活著的模型是空操作；
-    模型已經不在（unload 404）照樣載；其他 unload 錯誤算重開失敗
-  - 救回來＝行程換了而且真的算得出來：重開後 pid 沒換、或最小請求還是失敗，都算還是壞——不通知「已恢復」、不解除警報、回 False；
-    驗證的類型照 health，查不到就用呼叫端交的請求種類，都不知道也不算救回
-  - 只有開了自癒的行程（bot，介面層 `allow_heal(True)`）才重開；重開中別人進來不再重開，冷卻從重開結束算
-  - 第 3 次重開失敗也放棄；失敗原因帶後端講的那句話；群主按重新偵測（reset_cache）時正在跑的那次做完不把放棄寫回去
-  - `release` 只放指定的模型；`check` 單獨驗一顆（類型照 health、沒有就照上次自癒記下的）
-  - 重開不看還剩幾次重試：不重試的呼叫端（拿著 GPU 閘門的 embedding、替 Hermes 轉送的 raw 與串流）後端壞了照樣重開，
-    只是重開完不重送、照原錯誤丟出；重開等多久照客戶端的 heal_load_timeout（拿著閘門時是短的那個）
-  - 每個模型 60 秒冷卻；一小時最多 3 次，第 3 次重開還是壞、或用完之後又壞，就放棄：記一次 ERROR、通知一次；
-    放棄後不再自動重開（過了一小時也一樣），直到 reset_cache（群主按重新偵測）
-  - 放棄中的模型行程換了（重啟 Lemonade、手動重載、被卸載）會被 `replaced_since_give_up` 找出來、同一個行程只報一次；
-    沒有放棄中的模型不打 health
-  - 重開失敗、還是壞、放棄經 `owner_alerts.emit` 交給介面層（私訊＋重新偵測按鈕）、救回 `inform` 一行；接的人出錯不影響原本的請求
-  - 重開是後端專屬的事：只有 Lemonade 有 admin（`admin_for`），沒有 admin 的後端（Ollama）遇到同樣的 5xx 只照一般重試收尾
-  - 呼叫端說這筆不重開（`self_heal=False`，由模型常駐載的讀字模型）：裝置掉了也只照一般重試
-  - 失敗分類分得出整個後端連不上（連線錯誤、連線階段逾時）和那顆模型的問題（等回應逾時、上游卡死）
-  - 給人看的原因是後端自己講的那句話（`backend_message` 取最裡層的 message），不是只有「HTTP 500」
-  - 四種結果各一行、帶模型與原因
-  - 讀字模型自動載入要看的：`recent_trouble` 說得出後端最近壞過（有請求回報壞了、正在重開、放棄中），群主按重新偵測
-    也不清（顯示卡不會因為按了就穩）；`loaded_models` 一次給全部活著的模型（名稱去掉 user.）；`pin` 只送釘選旗標（解除也是）
-  - `inventory`：類型照 labels 推（有 chat 就是對話模型、embeddings 是向量、reranking 是重排、都沒有算對話模型）、名稱去 user.、
-    檔案大小與後端存著的選項、每類幾格、死掉的行程標出來、不是一般格子的標出來、兩張卡照卡號、system-stats 404＝不支援、
-    health 讀不到＝None、前後兩次 health 不一樣＝不穩（量佔用不能用）；`loaded_models` 跟它看同一份 health
+  - 5xx 帶「顯示卡裝置掉了」的訊號才重開那顆模型；重開要先卸再載，只送載入對還活著的模型沒作用
+  - 重開後真的算得出結果才算救回，不然不解除警報
+  - 每顆 60 秒冷卻、一小時最多 3 次；用完就放棄、通知群主一次，直到群主按「重新偵測」
+  - 只有 bot 行程、只有 Lemonade 會重開
 
-hermetic：假的 HTTP 回應、假的重開與 health；不碰網路。
-
-執行：
-    cd src && python -m unittest test.test_lemonade_heal -v
+同檔另有後端現況（`inventory`）、最近壞過（`recent_trouble`）、通知文字幾組。HTTP、health、重開都是假的。
 """
 
 import asyncio
@@ -65,6 +38,7 @@ from llm.client.backend_admin import admin_for  # noqa: E402
 from llm.client.lemonade_admin import LemonadeAdmin  # noqa: E402
 from utils import owner_alerts  # noqa: E402
 
+# 顯示卡裝置掉了時後端回的 5xx 內容
 BROKEN = '{"error":{"message":"decode() failed: vk::Queue::submit: ErrorDeviceLost","type":"server_error"}}'
 # Lemonade 實際的樣子：llama-server 的錯誤包在 details.response 裡
 WRAPPED = ('{"error":{"code":500,"details":{"backend":"llama-server","response":{"error":{"code":500,'
@@ -127,6 +101,8 @@ class HealTestBase(unittest.TestCase):
 
 
 class HealOnBackendErrorTests(HealTestBase):
+    """請求撞到 5xx：要不要重開、重開後怎麼算救回、冷卻與放棄、給群主的通知。"""
+
     def test_signatures(self):
         self.assertTrue(backend_looks_broken(LlmAPIError("HTTP 500", status=500, detail=BROKEN)))
         self.assertTrue(backend_looks_broken(LlmAPIError("HTTP 503", status=503, detail="CUDA error: device-side assert")))
@@ -317,6 +293,7 @@ class HealOnBackendErrorTests(HealTestBase):
         self.assertEqual(self.outcomes()[-1], "gave_up")
 
     def test_releasing_a_model_mid_restart_does_not_write_back(self):
+        """第 3 次重開途中這顆模型被放掉（換角色、取消常駐）：做完不把放棄寫回去。"""
         admin = fake_admin()
         admin.verify.side_effect = LlmAPIError("HTTP 500", status=500, detail=BROKEN)
         with self.assertLogs("llm.client.lemonade_admin", "WARNING"):
@@ -470,7 +447,7 @@ class HealOnBackendErrorTests(HealTestBase):
         self.assertEqual(plain.embedding(model="emb", input="x"), [[0.3]])
 
     def test_listener_errors_do_not_break_the_request(self):
-        owner_alerts.set_listener(lambda alert: (_ for _ in ()).throw(RuntimeError("dm broke")))
+        owner_alerts.set_listener(lambda alert: (_ for _ in ()).throw(RuntimeError("dm broke")))   # 收通知的那邊一叫就丟例外
         client = self.client(resp(500, BROKEN), resp(200, payload={"data": [{"embedding": [0.1]}]}))
         with self.assertLogs("utils.owner_alerts", "WARNING"):
             self.assertEqual(client.embedding(model="emb", input="x"), [[0.1]])

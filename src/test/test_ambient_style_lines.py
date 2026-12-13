@@ -47,6 +47,8 @@ async def _no_names():
 
 
 class PickTests(unittest.TestCase):
+    """每次抽 3 句：學到 30 句才放一句學到的，100 句以上只留一句預設（數字在 seed_lines_* 設定）。"""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -108,12 +110,13 @@ class PickTests(unittest.TestCase):
         self.fetch.assert_not_called()
 
     def test_lines_that_would_not_travel_are_not_reused(self):
+        # 41 字超過 seed_lines_learned_max_chars（40）：太長的多半在講當時的事
         for bad in ("180 抽全沒了", "這個 AI 很煩", "奶很大", "看 https://x.com", "太" * 41):
             self.assertFalse(ambient_style_lines._reusable(bad), bad)
         self.assertTrue(ambient_style_lines._reusable("錢包有托夢嗎？"))
 
     def test_unusable_lines_never_reach_the_prompt_or_count_as_learned(self):
-        # 數字、AI 自我話題、性話題的句子再多，也不算學到
+        # 含數字、AI 自我話題的句子再多，也不算學到
         self.fetch.return_value = [f"{i} 抽全沒了" for i in range(200)] + [f"這個 AI 第{chr(0x4e00 + i)}次" for i in range(200)]
         lines = self._pick()
         self.assertEqual([], self._learned(lines))
@@ -159,7 +162,7 @@ class PickTests(unittest.TestCase):
 
 
 class RepoSeedFileTests(unittest.TestCase):
-    """進版控的那份句庫：換人格那天才填 learned_since，填了就開始把新句子算進來。"""
+    """進版控的那份句庫本身：每種語氣夠多、不重複、沒有罐頭骨架；learned_since 的作用在 PickTests 驗。"""
 
     @classmethod
     def setUpClass(cls):

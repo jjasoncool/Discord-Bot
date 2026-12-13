@@ -1,20 +1,14 @@
-"""重新排序（`services/search/rerank.py` 與 `SearchIndex._rerank`）：reranker 把前幾十篇重新排過。
+"""搜尋結果的重新排序（`services/search/rerank.py` 與 `SearchIndex._rerank`）：reranker 把前幾十篇重排過。
 
 守的底線：
-  - 前 N 篇照 reranker 的分數重排，第 N 篇之後照原本的名次接在後面；同分照原本的名次
-  - 問「這次、最新、現在」時，分數差不多的新的在前（歷年的兌換碼文章分數都在 0.99 以上）；明顯比較相關的舊文照樣在前；
-    沒這麼問（問過去某件事）就照分數排，不偏向新文
+  - reranker 壞掉、等 GPU 太久、回傳筆數不對、開關關著：都照重排前的名次，搜尋不能失敗
+  - 問「這次、最新、現在」時分數差不多的新文在前（歷年的兌換碼文章分數都在 0.99 以上）；問過去的事不偏向新文
   - 重排在「每種來源最多幾筆」之前：先決定誰最相關，再套上限
-  - reranker 壞掉、GPU 等太久、回傳筆數不對、開關關著：都照原本的名次，搜尋不能失敗
-  - 每篇送給 reranker 的是標題＋和問題最相關的那一段，不是整篇
-  - 呼叫端給了使用者的原句，reranker 讀原句（它是拿自然語言問句訓練的）；挑段落還是看查詢字
-  - 打 reranker 要排 GPU 的隊，而且有等待上限；沒設定模型時不打
-  - 一次搜尋共用一個等 GPU 的額度：向量那步等不到 GPU，重排就不再等（不呼叫 reranker）；
-    向量那步花掉的時間從額度扣；向量是別的原因壞掉（pgvector 連不上）不影響重排
-  - 後端回的分數依 index 放回原位（後端回傳的是依分數排好的）
+  - 問句向量與重排共用一次搜尋的等 GPU 額度：向量那步等不到或用完，重排就不再等（不然插話要白等兩次）
+  - reranker 讀使用者的原句（它是拿自然語言問句訓練的），挑段落還是看查詢字
 
-執行：
-    cd src && python -m unittest test.test_search_rerank -v
+同檔另有只重排前 N 篇、送的段落（標題＋最相關的一段）、拿到閘門才讀模型名、分數放回原位幾組。
+reranker、向量庫、GPU 閘門、後端 HTTP 都是假的。
 """
 
 import os
@@ -103,6 +97,7 @@ class RerankInSearchTests(SearchIndexTestBase):
 
         passage = next(p for p in stub.calls[0] if p.startswith("3.7 版本說明"))
         self.assertIn("深塔海墟每兩週重置一次", passage)
+        # 段落上限 500 字（設定 rerank_passage_chars 的預設），再加上標題那一行
         self.assertLessEqual(len(passage), 500 + len("3.7 版本說明\n"))
 
 
@@ -197,7 +192,7 @@ class RerankRecencyTests(SearchIndexTestBase):
 
 
 class GpuBudgetTests(SearchIndexTestBase):
-    """問句向量與重排共用一次搜尋的等 GPU 額度（10-08 實測：bot 插話時兩步各等 10 秒，白等 20 秒）。"""
+    """問句向量與重排共用一次搜尋的等 GPU 額度（不共用的話，bot 插話時兩步各等 10 秒，白等 20 秒）。"""
 
     def setUp(self):
         super().setUp()
@@ -221,7 +216,7 @@ class GpuBudgetTests(SearchIndexTestBase):
 
         self.assertEqual(index.vector_store.calls[0]["max_wait_seconds"], 1.0)
         self.assertGreater(stub.waits[0], 0)
-        self.assertLess(stub.waits[0], 0.75)
+        self.assertLess(stub.waits[0], 0.75)   # 額度 1 秒、向量花了 0.3 秒：重排最多等剩下的 0.7 秒
 
     def test_budget_used_up_by_vectors_skips_rerank(self):
         stub = StubReranker("每兩週")
@@ -323,7 +318,7 @@ class HttpClientRerankTests(unittest.TestCase):
         self.assertEqual(scores[2], 0.9)
         self.assertEqual(scores[1], float("-inf"))
         self.assertEqual(post.call_args[0][0], "/rerank")
-        self.assertEqual(post.call_args[0][1]["top_n"], 3)
+        self.assertEqual(post.call_args[0][1]["top_n"], 3)   # 要每篇文件的分數，不是只要前幾名
         client.close()
 
 

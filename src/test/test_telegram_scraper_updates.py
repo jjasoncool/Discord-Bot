@@ -1,20 +1,12 @@
-"""Telegram 爬蟲：啟動時對好各頻道的「更新起點」，相簿才不會缺開頭（telegram_scraper/runner.py）。
+"""Telegram 爬蟲啟動時對好各頻道的「更新起點」，相簿才不會缺開頭（`telegram_scraper/runner.py`）。
 
 守的底線：
-- 啟動時先讀一次對話清單（`get_dialogs`），**在歷史掃描之前**：Telethon 要有各頻道的起點才看得出
-  中間少了訊息、自己補回來；沒有起點時，起點會落在「啟動後第一則推送」，比它早的相簿開頭被當成
-  已處理而略過（2026-10-05 根因分析：啟動後各頻道第一則即時漏收 53%）
-- 監聽的頻道不在對話清單裡要記 WARNING（Telegram 不會即時推送它，只能靠補掃）
-- 讀對話清單失敗不能擋住啟動，退回現況
-- 每輪補掃前再對一次（起點被 Telethon 無聲刪掉時，最晚一輪補回）
-- 啟動的歷史掃描也要上單則鎖：起點對好後 Telethon 會在掃描期間主動補抓並派發，會撞到同一則
-- 讀對話清單要在連上之後（start 之後）：沒連線時讀不到，起點就沒對好
-- 真 Telethon（只在爬蟲容器跑）：讀對話清單確實會設好頻道起點，已有的起點不被覆蓋——S1 成立的前提
+  - 連上之後、掃歷史之前先讀一次對話清單；沒有起點時，比啟動後第一則推送早的相簿開頭會被當成已處理略過
+  - 讀對話清單失敗不擋啟動，照常掃歷史，漏的靠補掃
+  - 每輪補掃前再對一次：起點被 Telethon 無聲刪掉時，最晚一輪補回
+  - 啟動的歷史掃描也要上單則鎖：起點對好後 Telethon 會在掃描期間自己補抓，撞到同一則
 
-bot 容器沒有 Telethon（用 telegram_scraper_fakes 的假模組）；爬蟲容器有真的，見該檔的執行方式。
-
-執行：
-    cd src && python -m unittest test.test_telegram_scraper_updates -v
+bot 容器用 `telegram_scraper_fakes` 的假模組；真 Telethon 的那組（讀對話清單確實會設好起點）只在爬蟲容器跑。
 """
 import asyncio
 import os
@@ -74,6 +66,7 @@ class StartupPrimingTests(RunnerTestBase):
                         "要在歷史掃描之前：起點之前的由歷史掃描補，之後的由 Telethon 補，中間不留空窗")
 
     async def test_warns_when_listen_channel_missing_from_dialogs(self):
+        """不在對話清單裡的頻道 Telegram 不會即時推送、只能靠補掃，要留 WARNING 讓人看得到。"""
         client = FakeClient(history={CHANNEL: []}, dialogs=[SimpleNamespace(id=-100777, name="別的頻道")])
         with self.assertLogs("runner", "WARNING") as logs:
             await self.run_scraper(client)
@@ -101,6 +94,7 @@ class CatchUpLoopTests(RunnerTestBase):
         """補掃迴圈每輪都要走 _catch_up_round（它會先再對一次起點），不能直接逐頻道補掃。"""
         sleeps = []
 
+        # 補掃迴圈不會自己停：第二次睡就丟取消，剛好跑完一輪
         async def fake_sleep(seconds):
             sleeps.append(seconds)
             if len(sleeps) > 1:
@@ -138,7 +132,7 @@ class HistoryScanLockTests(RunnerTestBase):
 
 @unittest.skipUnless(REAL_TELETHON, "要真的 Telethon：在爬蟲容器用 docker exec 跑")
 class RealTelethonDialogPrimingTests(unittest.IsolatedAsyncioTestCase):
-    """S1 成立的前提：讀對話清單時 Telethon 會設好頻道的更新起點，已有的不覆蓋。
+    """「啟動時先讀對話清單」成立的前提：讀對話清單時 Telethon 會設好頻道的更新起點，已有的不覆蓋。
     用不連線的 client（StringSession、只覆寫送請求的那一層），不碰爬蟲的 session、不連 Telegram。"""
 
     async def test_reading_dialogs_sets_channel_pts(self):

@@ -1,7 +1,7 @@
 """活動排程規劃層（event_scheduler.plan_events / is_umbrella_title）單元測試。
 
 只測純邏輯：總表公告收斂、指紋基準、描述連結。不碰 discord / db
-（event_scheduler 的 discord 相依只在 maybe_schedule_events 內 lazy import）。
+（event_scheduler 只在跟 Discord 打交道的函式裡才 import discord：排程入口、查、建、改活動）。
 
 執行：
     cd src && python -m unittest test.test_event_scheduler -v
@@ -65,7 +65,7 @@ class UmbrellaTitleTests(unittest.TestCase):
         for t in ("[飛星自春天啟航]角色活動喚取",
                   "「永遠的啟明星」武器活動喚取",
                   "[浮聲沉兵]武器活動喚取——「不屈命定之冠」機率UP",
-                  "[週年角色活動喚取・第二期]",
+                  "[週年角色活動喚取・第二期]",          # 有「第二期」但只有角色池，不是總表
                   "[聲弦滌蕩]聲骸材料限時雙倍活動"):
             self.assertFalse(is_umbrella_title(t), t)
 

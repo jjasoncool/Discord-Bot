@@ -1,28 +1,14 @@
-"""把已經貼在主頻道的 Telegram 轉發移進隔離區（轉發端 relay_posts／move_to_quarantine）。
+"""把已經貼在主頻道的 Telegram 轉發移進隔離區（轉發端 `relay_posts`／`move_to_quarantine`）。
 
-守的底線（判成垃圾的搬到 thread、原本頻道的貼文刪除，搬過去的要能用面板放回）：
-- 搬＝在隔離 thread 照正常流程重貼一份（最上面「判定：標籤｜理由」）＋刪主頻道原貼文；一則的所有部分都刪
-  （相簿分批的圖、補圖），別的貼文、群友的訊息不動
-- 發送紀錄只改頻道（主頻道 → thread），送出時間不動；相簿每張都改
-- 搬過去的：面板列得出來、放回後跟新判的一樣；轉發重啟後不會再貼回主頻道
-- 原貼文一則都沒刪掉（刪不掉、資料庫一開始就失敗）：紀錄不改、thread 那份收回，跟沒搬一樣
-- 刪了一部分才失敗：thread 那份留著（不能讓內容兩邊都沒有），紀錄不改；本文那則最後刪，重跑認得出來、補得完
-- 全部刪完才失敗（寫入資料庫時）：再試一次改紀錄；還是失敗就在 log 留要手動執行的 SQL（重跑已找不到原貼文）
-- 不搬、不貼：主頻道找不到原貼文、認不出本文那則（07-25 以前的舊格式沒有 db#）、已經在隔離區的、
-  放回過的（管理員看過）、第一次送出未滿 12 小時的相簿（晚到的圖還可能被線上 bot 補進主頻道）
-- 預覽（apply=False）做同樣的檢查，什麼都不動
-- 搬之前的判斷：相簿整本一起判、不看開關（開關是給新訊息的）；圖還沒到齊的不判、放行
-- 管理員右鍵手動搬：先預覽（文字、會刪幾則，什麼都不動）；相簿或長文點哪一則都算整個發送單位；判定那行寫操作的人；
-  搬過去的能放回；不是 bot 的訊息、沒有 db# 的舊貼文、thread 裡的、放回過的都不搬並說原因；連按第二次什麼都不做；
-  找原貼文只掃送出的前後，影片壓縮很久才寫紀錄也找得到本文
-- 手動搬相簿不用等補圖時效：搬的途中與之後晚到的圖都跟進 thread、不會留在主頻道；正在處理中的相簿請他稍後再試；
-  只有腳本（另一個行程，擋不住補圖）要等，並講幾點之後可以搬
-- 單則先送文字、圖幾小時後才以補圖貼出：點哪一則都兩則一起搬；搬之後才到的圖補進 thread，
-  搬之前就到的（thread 那份已經帶圖）不再補。搬移途中補到的圖等搬完才送、跟進 thread；補圖讀完紀錄後
-  剛好被搬走的照搬完的紀錄走；補圖送出途中按搬移請他稍後再試。主頻道都不會留下圖
+守的底線：
+  - 搬＝在隔離 thread 照正常流程重貼一份、刪主頻道原貼文的所有部分（相簿分批、補圖），群友的訊息不動
+  - 失敗時內容不能兩邊都沒有、紀錄不改：一則都沒刪就收回 thread 那份，刪了一部分就留著它、重跑補得完
+  - 全部刪完才寫不進資料庫：再試一次，還是失敗就在 log 留要手動執行的 SQL（重跑已找不到原貼文）
+  - 放回過的不再搬（管理員看過了）；認不出本文那則的舊貼文（沒有 db#）不搬
+  - 補圖不留在主頻道：搬的途中與之後晚到的圖都跟進 thread；腳本擋不住補圖，相簿要等補圖時效過了才搬
 
-執行：
-    cd src && python -m unittest test.test_telegram_quarantine_move -v
+同檔另有管理員右鍵手動搬（先預覽、連按只搬一次）、搬之前的判斷、腳本的清單檔幾組。
+Discord、爬蟲資料庫、過濾都是假的（`telegram_relay_fakes`）。
 """
 import asyncio
 import importlib.util
@@ -63,6 +49,7 @@ class MoveTestBase(unittest.IsolatedAsyncioTestCase):
             quarantine=True, bot=self.bot, runtime_path=self.runtime,
         )
         self.worker._running = True
+        # 照真的分則送：相簿第 2 張起另一則，才測得到一則的每個部分都刪
         self.publisher.split_media = True
 
     def main_messages(self):
@@ -148,6 +135,7 @@ class ManualMoveTests(MoveTestBase):
         self.assertEqual({ch for pk in (1, 2, 3) for ch in self.repo.channels_of(pk)}, {self.thread().id})
 
     async def test_album_moves_right_away(self):
+        """手動搬在負責補圖的這個行程裡做、先擋住補圖，所以不用等補圖時效（腳本才要等）。"""
         await self.post_album([1, 2, 3])
         parts = self.main_messages()
         item, note = await self.worker.preview_manual_move(self.post_of(1))
@@ -378,6 +366,8 @@ class ManualMoveTests(MoveTestBase):
 
 
 class MoveTests(MoveTestBase):
+    """`move_to_quarantine` 本身（腳本與手動搬都走它）：重貼進 thread、刪原貼文、改發送紀錄。"""
+
     async def test_move_single(self):
         await self.post_single(9)
         [original] = self.main_messages()
@@ -520,6 +510,7 @@ class MoveFailureTests(MoveTestBase):
         self.assertEqual(self.repo.channels_of(9), {CHANNEL}, "紀錄沒改")
 
     async def test_partly_deleted_keeps_thread_copy_and_rerun_completes(self):
+        """本文那則（帶 db#）最後刪：中途失敗時它還在，重跑才認得出是哪一則、補刪得完。"""
         await self.post_album([1, 2])
         self.age(1, 2)
         body, more_images = self.main_messages()
@@ -602,7 +593,7 @@ class MoveFailureTests(MoveTestBase):
 class JudgeExistingTests(MoveTestBase):
     async def test_album_is_judged_as_one_regardless_of_switch(self):
         await self.post_album([1, 2, 3])
-        self.worker._filter = FakeFilter("off")
+        self.worker._filter = FakeFilter("off")   # 開關關著也判：開關管的是新進來的訊息，這裡是搬移前的判斷
         self.worker._filter.quarantine(1, "無關圖片", "奶龍")
 
         verdict = await self.worker.judge_existing(1)
@@ -614,7 +605,7 @@ class JudgeExistingTests(MoveTestBase):
     async def test_incomplete_unit_is_not_judged(self):
         self.repo.add_ready(1, 501, grouped_id=77, text="說明")
         self.repo.add_row(2, 502, grouped_id=77)          # 第 2 張一直沒下載到
-        self.repo.add_row(9, 209, grouped_id=None, text="水", has_media=True)
+        self.repo.add_row(9, 209, grouped_id=None, text="水", has_media=True)   # 單則有圖標示、圖一直沒下載到
         self.worker._filter = FakeFilter("on")
         for pk in (1, 9):
             verdict = await self.worker.judge_existing(pk)
@@ -665,6 +656,7 @@ class RelayPostPksTests(unittest.TestCase):
         self.assertEqual(relay_post_pks(self.message(files=["SPOILER_tg_14078_1.jpg"])), {14078}, "有雷的圖")
 
     def test_other_messages(self):
+        # 檔名要從頭就是 tg_<pk>_<n>（有雷的才在前面多 SPOILER_）：前面多了別的字、pk 不是數字都不算
         self.assertEqual(relay_post_pks(self.message(files=["photo_tg_1_1.jpg", "tg_x_1.jpg"])), set())
         self.assertEqual(relay_post_pks(SimpleNamespace()), set())
 

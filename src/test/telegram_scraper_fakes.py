@@ -1,19 +1,17 @@
-"""telegram_scraper 測試共用的假物件（檔名不是 test_ 開頭，discover 不會把它當測試收）。
+"""telegram_scraper 測試共用的假物件（檔名不是 test_ 開頭，discover 不會收）。
 
-- bot 容器沒裝 Telethon，但 runner、filters 一 import 就要它：**沒裝時才**注入最小的假模組。
-  爬蟲容器有真 Telethon，用 `docker exec` 在那邊跑時就是真的。
-- 假的 TelegramClient 一建構就拋例外：測試絕不可能連上 Telegram、動到爬蟲的 session。
-- 要判斷有沒有真 Telethon，一律用這裡的 `REAL_TELETHON`，不要自己 `find_spec("telethon")`：假模組注入後
-  find_spec 會找到假的（假模組都標了 `__fake__ = True`）。
-- FakeDB 是記憶體版的 TelegramDatabase，只實作測試用得到的方法；FakeClient 記下每次呼叫，
-  用來斷言「先做什麼、後做什麼」。
+守的底線：
+  - 假的 TelegramClient 一建構就拋例外：測試絕不可能連上 Telegram、動到爬蟲的 session
+  - bot 容器沒裝 Telethon，沒裝時才注入最小的假模組；爬蟲容器裡用的是真的
+  - 判斷有沒有真 Telethon 一律用 `REAL_TELETHON`：假模組注入後 `find_spec` 會找到假的
 
-在爬蟲容器跑（真 Telethon；爬蟲容器沒有 bot 的 utils，複本的 test/__init__.py 要換成只有 timing_sensitive）：
+`FakeDB` 是記憶體版的 TelegramDatabase；`FakeClient` 記下每次呼叫，用來斷言先後順序。
+
+執行（爬蟲容器，真 Telethon；那邊沒有 bot 的 utils，複本的 test/__init__.py 換成只有 timing_sensitive）：
     docker exec telegram-scraper mkdir -p /tmp/scraper_tests/test
     docker cp src/test/. telegram-scraper:/tmp/scraper_tests/test/
-    docker exec telegram-scraper sh -c 'printf "def timing_sensitive(test):\\n    return test\\n" > /tmp/scraper_tests/test/__init__.py'
-    docker exec -w /tmp/scraper_tests -e PYTHONPATH=/app:/opt/pylib -e PYTHONDONTWRITEBYTECODE=1 telegram-scraper \\
-        python -m unittest test.test_telegram_scraper_media test.test_telegram_scraper_updates -v
+    docker exec telegram-scraper sh -c 'echo "def timing_sensitive(test): return test" > /tmp/scraper_tests/test/__init__.py'
+    docker exec -w /tmp/scraper_tests -e PYTHONPATH=/app:/opt/pylib -e PYTHONDONTWRITEBYTECODE=1 telegram-scraper python -m unittest test.test_telegram_scraper_media test.test_telegram_scraper_updates -v
 """
 import importlib.machinery
 import importlib.util
@@ -37,6 +35,7 @@ CHANNEL = "Seele_WW_leak"
 
 
 def _install_fake_telethon() -> None:
+    """爬蟲的 runner、filters 一 import 就要 telethon：bot 容器沒裝，注入只有測試用得到那幾個名字的假模組。"""
     def mod(name: str) -> types.ModuleType:
         module = types.ModuleType(name)
         # test_logger_config 會對已載入的模組 find_spec；__spec__ 是 None 會拋 ValueError
@@ -151,6 +150,8 @@ def hours_ago(hours: float) -> datetime:
 # ── 設定 ───────────────────────────────────────────────────────────────────
 
 class FakeWatcher:
+    """代替爬蟲的設定監看（TelegramRuntimeConfigWatcher）：設定固定不變，refresh 也回同一份。"""
+
     def __init__(self, media_dir: str, *, download_media: bool = True, catchup_interval_min: int = 15):
         self.snapshot = SimpleNamespace(
             history_hours=168, catchup_interval_min=catchup_interval_min, skip_forwards=True,

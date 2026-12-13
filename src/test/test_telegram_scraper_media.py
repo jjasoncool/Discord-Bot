@@ -1,34 +1,14 @@
-"""Telegram 爬蟲：圖片下載的收尾（telegram_scraper/handlers.py、media_download.py、runner.py 補掃）。
+"""Telegram 爬蟲的圖片下載收尾（`telegram_scraper/handlers.py`、`media_download.py`、`runner.py` 的補掃）。
 
 守的底線：
-- 下載出錯要攔下來、不往外拋：訊息照樣入庫；啟動的歷史掃描不能因為一張圖下載失敗就讓整個爬蟲當掉
-  （容器 restart: always 會陷入重啟迴圈）
-- 新訊息的圖第一次沒下載到：**先不通知轉發端**，補掃補到圖才通知（文字和圖一起送成一則，使用者要完整）；
-  **有文字的單則**發文滿 30 分鐘還沒補到才通知一次讓文字先送，只放行一次；沒文字的單則和相簿組員不放行
-  （轉發端會把沒文字的當空訊息略過、相簿只送有圖的組員，放行只有害處）。轉發端的單則不等圖，下載失敗就
-  通知的話文字會先送、之後補到的圖再也送不出去。補掃關掉、下載功能關掉、/resend_article 的重抓、或發文
-  早就超過 30 分鐘（漏收後才補進來）的不壓；這些在沒圖時就已通知過的，之後重試失敗不再重複通知
-- 下載卡住要偵測：一段時間沒有進度就取消（照片曾經卡 1～1.6 小時、整輪補掃跟著卡住）；
-  大檔只要持續有進度就不能被誤殺；關機（外層被取消）照常往外拋、下載也一併取消；
-  Telethon 斷線時取消下載要當成下載失敗，不能當成關機（補掃迴圈會跟著結束）
-- 下載失敗的，補掃要在「發文後 12 小時內」每輪重試；超過 12 小時、或圖已經有了就不再下載。
-  重試只涵蓋補掃回看的最近 300 則（`CATCHUP_GAP_WINDOW`），12 小時和 300 則先到者為準；
-  歷史上 12 小時內最多約 265 則，夠用，範圍外的留給爬蟲重啟時的歷史掃描
-- 圖後來才補下載成功，要再通知轉發端一次（以前只在訊息第一次寫入時通知，轉發端不知道圖到了）；
-  但重掃一則本來就完整的訊息不通知、超過 12 小時的不通知、/resend_article 的重抓不通知（它自己會送，
-  爬蟲再通知會重複貼文）、重試又失敗的不通知
-- 「有圖」只算真的下載得到的，照 Telethon 依外層型別分派：沒附圖的網頁預覽、過期照片、只有空尺寸的照片、
-  網頁預覽附空殼文件、帳單、投票等不算（以前標成有圖卻永遠下載不到，轉發端的相簿因此空等）；
-  看不懂的媒體型別記 WARNING 並帶上型別名
-- 爬蟲存媒體一律經過 `media_download.fetch_media_file`（守衛擋直接呼叫 download_media、download_with_stall_guard）
-- 同一個 Telegram 檔案已完整在硬碟就不重新下載，照樣寫媒體列、照樣通知；大小不符（舊版留下的殘檔）才重下；
-  照片沒有大小可比，非空就算
-- 下載中斷、卡住、關機都不能傷到已存在的檔；任何情況都不留暫存檔，被強制結束留下的由下次啟動清掉
+  - 下載出錯或卡住只算這張圖失敗：訊息照樣入庫、補掃不跟著卡、爬蟲不當掉（當掉會陷入重啟迴圈）
+  - 新訊息的圖沒下載到先不通知轉發端，補到圖才文字和圖一起送；有文字的單則滿 30 分鐘才先放行文字一次
+  - 補掃在發文後 12 小時內每輪重試，補到圖再通知一次；/resend_article 的重抓不通知（它自己會送，會重複貼文）
+  - 「有圖」只算下載得到的：沒附圖的網頁預覽、過期照片這類不算，不然轉發端的相簿會空等
+  - 中斷、卡住、關機都不傷已在硬碟的檔、不留暫存檔；已經完整的檔不重下
 
-bot 容器沒有 Telethon（用假模組）；`RealTelethonTypesTests` 只在爬蟲容器跑，見 telegram_scraper_fakes。
-
-執行：
-    cd src && python -m unittest test.test_telegram_scraper_media -v
+同檔另有卡住偵測一組。bot 容器沒有 Telethon，用假模組；`RealTelethonTypesTests` 只在爬蟲容器跑
+（跑法在 `telegram_scraper_fakes` 開頭）。
 """
 import asyncio
 import os
@@ -61,6 +41,7 @@ class MediaTestBase(unittest.IsolatedAsyncioTestCase):
         self.watcher = FakeWatcher(self.config.media_dir)
         self.db = FakeDB()
         self.client = FakeClient()
+        # 模組層級的快取與「已放行」紀錄會跨測試留著；補掃的頻道 → chat id 先填好，不用經假 client 解析
         handlers._chat_title_cache.clear()
         handlers._hold_released.clear()
         runner._catchup_chat_id_cache.clear()
@@ -72,13 +53,14 @@ class MediaTestBase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     async def process(self, message, *, prefix="Telegram"):
+        # prefix 不只是 log 標籤：Refetch（/resend_article 的重抓）不壓著等圖，補到圖或滿 30 分鐘也不另外通知
         return await handlers._process_message(
             message=message, chat_id=message.chat_id, raw_text=message.message, client=self.client,
             config=self.config, runtime_watcher=self.watcher, db=self.db, log_prefix=prefix,
         )
 
 
-# ── S2：下載出錯、卡住 ──────────────────────────────────────────────────────
+# ── 下載出錯、卡住 ──────────────────────────────────────────────────────
 
 async def boom(*args):
     raise RuntimeError("連線被重設")
@@ -134,6 +116,7 @@ class DownloadFailureTests(MediaTestBase):
         async def hang(target, file, progress_callback):
             await asyncio.Event().wait()
         self.client.download_impl = hang
+        # 門檻拉回很長：要測的是關機的取消，不能先被判成卡住
         with mock.patch.object(media_download, "MEDIA_STALL_TIMEOUT_SEC", 30):
             task = asyncio.ensure_future(self.process(msg(10, media_obj=photo_media())))
             await asyncio.sleep(0.05)
@@ -460,6 +443,7 @@ class ExistingFileTests(MediaTestBase):
         client = FakeClient(history={CHANNEL: [msg(10, media_obj=video_media())]})
         client.download_impl = record
         db = FakeTelegramDatabase()
+        # runner 會建實例、也會叫類別上的 ensure_database_exists，兩個都要換成假的
         db_class = mock.Mock(return_value=db)
         db_class.ensure_database_exists = FakeTelegramDatabase.ensure_database_exists
         with mock.patch.object(runner, "TelegramClient", lambda *a, **k: client), \
@@ -532,7 +516,7 @@ class HistoryScanResilienceTests(MediaTestBase):
         self.assertIn(db.pk_of(11), db.notified)
 
 
-# ── S3：圖後來才到，要再通知轉發端 ──────────────────────────────────────────
+# ── 圖後來才到，要再通知轉發端 ──────────────────────────────────────────
 
 class LateMediaNotifyTests(MediaTestBase):
     async def test_late_media_on_existing_row_notifies_once(self):
@@ -569,6 +553,8 @@ class LateMediaNotifyTests(MediaTestBase):
 
 
 class HoldReleaseTests(MediaTestBase):
+    """圖沒下載到的新訊息先不通知：轉發端的單則不等圖，一通知文字就先送、圖只能之後另貼一則。"""
+
     async def test_held_message_notifies_once_media_lands(self):
         self.client.download_impl = boom
         await self.process(msg(10, text="爆料", media_obj=photo_media()))
@@ -633,7 +619,7 @@ class HoldReleaseTests(MediaTestBase):
         self.assertEqual(self.db.notified, [])
 
 
-# ── S4：怎樣才算「有圖」 ────────────────────────────────────────────────────
+# ── 怎樣才算「有圖」 ────────────────────────────────────────────────────
 
 class DownloadableMediaTests(MediaTestBase):
     async def test_link_preview_without_photo_is_text_only(self):

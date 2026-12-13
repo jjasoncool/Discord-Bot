@@ -1,36 +1,14 @@
-"""交易流程（services.community.trade_service ＋ commands.forum_monitor），交易的正本在市集資料庫。
+"""交易流程（`services.community.trade_service`、`commands.forum_monitor`、`trade_commands`），正本在市集資料庫。
 
 守的底線：
-  1. 接單：供應方（Trader）對自由市場貼文本身按接單表情，就在購物車開私人對話（不可邀請），
-     只加入需求方與這位供應方，開單訊息 @ 雙方，資料庫記下這筆交易與開單訊息。需求方是誰：自己發的貼文是作者，
-     /select_item 由 bot 代發的是內文被 @ 的人。開單做到一半失敗不留下對話、也不留下資料庫的紀錄。
-  2. 不開單：沒有 Trader 身份組、對貼文裡的回覆按、別的論壇、不是接單表情、bot 自己、
-     供應方對自己的需求按、需求方是別的 bot、上線匯入還沒做完。
-  3. 同一篇需求，每位供應方各開一個對話；同一位再按不重開，只在原對話提醒他——對話被自動封存了也一樣（查資料庫）。
-  4. 按鈕各有其人，身分照資料庫、不照按鈕上寫的：只有供應方能通知領收；供應方與群主能取消；
-     只有需求方能按已領收；別人按不改變任何狀態。沒有交易紀錄的對話、匯入還沒做完時按，都回一句說明。
-  5. 完成：資料庫先記完成，再發完成訊息、收按鈕、鎖定（反過來對話會被重新打開）；對話裡不 @ 人，改私訊雙方
-     並附交易對話的連結；需求貼文的對話封存後刪除原貼文（封存失敗就保留、刪除失敗要說；不在自由市場的貼文絕不刪）；
-     同一篇的其他供應方對話結束（資料庫也記）並私訊。結束後再通知不會把對話打開。
-     封存格式：放得下 2000 字就整段寫在貼文裡；放不下時貼文放摘要、完整對話放附檔；@ 換成名字，發封存不通知任何人。
-  6. 取消：資料庫記取消；標題【已取消】並鎖定；需求貼文保留；只清掉這位供應方的接單表情（需求貼文
-     已被自動封存也清得掉）；群主取消時私訊寫的是群主。
-  7. 領收期限：通知後滿 24 小時沒確認就自動完成；期限從資料庫裡的通知時間算，重啟後照樣補做，
-     停機期間對話被自動封存也一樣。按「還沒領收」就暫停（按到舊通知上的不算），等供應方再通知才重新計時；
-     新通知讓舊通知失效；到期前 @ 需求方提醒一次，提醒過記在資料庫，重啟也不重複。
-     有爭議時雙方都能請群主進對話，只會請一次。一筆交易壞了不影響其他交易這一輪的檢查。
-  8. 只 @ 下一步要動手的人：通知領收只 @ 需求方、還沒領收只 @ 供應方、提醒只 @ 需求方。
-  9. 改版前的舊交易對話：舊文字讀得回交易身分（上線匯入用），舊按鈕走同一套流程。
- 10. 分層：交易模組不 import 指令層；介面層的按鈕 custom_id 解析得回同一個動作。
- 11. 名字一律是伺服器暱稱：成員快取拿不到人時向 Discord API 查。查不到要留 log。
- 12. 給群友看的訊息不寫程式用語：交易 thread 一律說「對話」。
- 13. 讀交易對話只在 TradeThreadLog（上線匯入、收按鈕）：一律讀完整串；最新那則通知才算數；只認 bot 的訊息；
-     收按鈕時連商品的交易進度一起收，訂單紀錄不算交易按鈕。
- 14. /select_item：伺服器裡的群友都能用（不用 Trader），私訊與別人的伺服器擋下並說明；確定購買後 bot 在自由市場代發
-     需求貼文，內文 @ 下單的人（供應方接單時他就是需求方）、掛「代儲」標籤（論壇上沒有就建，建不了照樣發、不掛）；
-     沒綁論壇（缺 key、佔位符、空值都算）說尚未設定、找不到時說明，都不發文；選數量時或最終確認時取消都不發文；
-     按過確定或取消，按鈕收起來。
- 15. /set_item_prices：按「取消」收起按鈕、只讓本人看到一句已取消，價格不動。
+  - 接單只開給需求方與這位供應方的私人對話；開到一半失敗不留對話、也不留資料庫紀錄
+  - 按鈕的身分照資料庫、不照按鈕上寫的：通知領收只有供應方、已領收只有需求方、取消是供應方與群主
+  - 完成先寫資料庫再動 Discord，被重啟打斷的照資料庫補完；需求貼文封存成功才刪，不在自由市場的絕不刪
+  - 通知領收後滿 24 小時自動完成，時間照資料庫算、重啟照樣補；按「還沒領收」就暫停
+  - 只 @ 下一步要動手的人
+
+同檔另有取消、`TradeThreadLog`、改版前的舊交易、/select_item、/set_item_prices、用語、分層幾組。
+Discord 是假的，資料庫是暫存的真檔。
 """
 
 import ast
@@ -510,7 +488,7 @@ class OpenTradeTests(TradeFlowTestCase):
         self.assertEqual(self.world.cart.threads, [thread])
         self.assertEqual(thread.type, discord.ChannelType.private_thread)
         self.assertFalse(thread.invitable)
-        self.assertEqual(thread.auto_archive_duration, 10080)
+        self.assertEqual(thread.auto_archive_duration, 10080)   # 分鐘＝7 天，Discord 能設的最長
         self.assertEqual(sorted(thread.members), sorted([REQUESTER.id, SUPPLIER.id]))
         self.assertTrue(thread.name.startswith("【交易中】"))
         self.assertTrue(thread.name.endswith(f" - {post.id}"))
@@ -685,6 +663,7 @@ class CompleteTests(TradeFlowTestCase):
         self.press(self.thread, REQUESTER, RECEIVE, message=request)
 
         # 完成訊息在鎖定之前，最後狀態是鎖定且封存
+        # 反過來的話，對封存的對話發訊息會把它重新打開
         kinds = [kind for kind, _ in self.thread.events]
         self.assertEqual(kinds[-2:], ["send", "edit"])
         done = self.thread.last()
@@ -953,6 +932,7 @@ class CompleteTests(TradeFlowTestCase):
         self.assertFalse(self.trade_row(self.thread).wrapped_up)   # 下一輪再來，不能記成做完
 
     def test_half_opened_conversations_are_closed(self):
+        # 匯入之後開、卻沒有資料庫紀錄的對話＝開到一半中斷；開串時刻從 thread id（snowflake）讀
         self.service.orphans_after = self.world.now - timedelta(days=1)
         orphan = FakeThread(self.world, discord.utils.time_snowflake(self.world.now), "【交易中】誰 與 誰 - 1",
                             parent_id=CART_ID, type_=discord.ChannelType.private_thread)
@@ -1322,6 +1302,7 @@ class ReceiptDeadlineTests(TradeFlowTestCase):
 
 
 class ReceiptProtectionTests(TradeFlowTestCase):
+    """通知領收之後、自動完成之前：按「還沒領收」暫停、新通知取代舊的、到期前提醒需求方、雙方都能請群主進對話。"""
 
     def setUp(self):
         super().setUp()
@@ -1373,6 +1354,7 @@ class ReceiptProtectionTests(TradeFlowTestCase):
     def test_requester_is_reminded_once_before_auto_receipt(self):
         due = self.request.created_at + timedelta(hours=24)
         self.world.advance(hours=1)
+        # 提醒排在到期前 6 小時（設定 receipt_reminder_hours_before）
         self.assertEqual(self.scan(), due - timedelta(hours=6))
 
         self.world.advance(hours=18)
@@ -1499,6 +1481,7 @@ class LegacyTradeTests(TradeFlowTestCase):
                                            requester_id=REQUESTER.id, supplier_id=SUPPLIER.id,
                                            now=self.world.now.isoformat(), legacy=True)
         self.call(imported())
+        # 跳過 __init__，只借它把舊按鈕轉交給交易服務的那段（_forward）
         view = forum_monitor.LegacyTransactionView.__new__(forum_monitor.LegacyTransactionView)
         view.cog = SimpleNamespace(trade=self.service)
         self.call(view._forward(self.interaction(SUPPLIER, legacy, message), NOTIFY))
@@ -1741,6 +1724,7 @@ class SetItemPricesTests(TradeCommandsTestCase):
 
 
 class NamingTests(unittest.TestCase):
+    """按鈕 custom_id 與對話標題的組法：Discord 兩者都限 100 字。"""
 
     def test_custom_id_round_trip(self):
         ref = TradeRef(1466085282771239230, 430244604688990212, 770544230685999124)
@@ -1806,6 +1790,7 @@ class LayeringTests(unittest.TestCase):
         buttons = [child for child in view.children]
         self.assertEqual(len(buttons), len(actions))
         for button, action in zip(buttons, actions):
+            # 照 discord.py 收到點擊時的走法：用 DynamicItem 的樣板比對 custom_id，再還原成按鈕
             match = forum_monitor.TradeButton.__discord_ui_compiled_template__.fullmatch(button.custom_id)
             restored = asyncio.run(forum_monitor.TradeButton.from_custom_id(None, None, match))
             self.assertEqual((restored.action, restored.ref), (action, ref))

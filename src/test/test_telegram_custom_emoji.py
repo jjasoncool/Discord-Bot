@@ -1,4 +1,5 @@
 """apply_message_entities 自訂表情替換單元測試（純函式，不需 DB / Discord 連線）。
+後半 `RelayTablesTests` 測轉發的建表（`ensure_relay_tables`，用假的連線池）。
 
 執行：
     cd src && python -m unittest test.test_telegram_custom_emoji -v
@@ -91,6 +92,8 @@ class RelayTablesTests(unittest.IsolatedAsyncioTestCase):
     真的要補時每一欄都等鎖最多 5 秒。"""
 
     class _Conn:
+        """只記下送了哪些 SQL；`fetchval` 是查欄位在不在的那句，照 has_column 回有或沒有。"""
+
         def __init__(self, has_column):
             self.sql, self.has_column = [], has_column
 

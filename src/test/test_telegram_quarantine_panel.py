@@ -1,23 +1,13 @@
-"""Telegram 隔離區的面板與放回（commands/telegram_quarantine_commands.py、轉發端 quarantine_items／restore）。
+"""Telegram 隔離區的面板與放回（`telegram_quarantine_commands`、轉發端的 `quarantine_items`／`restore`）。
 
 守的底線：
-- 選單只列被隔離、還沒放回的；相簿算一項；依發文時間排；有文字顯示文字開頭，沒文字顯示「圖片 ×N」「影片」
-- 日期新的在前、最多 25 天；標示「MM/DD（N 則）」
-- 放回：照正常流程送回主頻道（相簿連同補圖合成一則、不重判、沒有判定那行）、寫主頻道的發送紀錄；
-  隔離那則（含補圖）加上「已由 X 放回主頻道」；放回後不再出現在選單；同一則只會送一次（兩人同時按也是）
-- 放回失敗（主頻道送不出去）：隔離那則不改、選單裡還選得到
-- 放回過的相簿，之後晚到的圖跟著主頻道走
-- 只有「管理訊息」權限的人能操作；沒權限按了只回「沒有權限」，什麼都不送
-- 選了訊息不會馬上送：先跳只有自己看得到的確認（附隔離那則的連結），按「放回主頻道」才送；
-  按下後先拿掉按鈕避免連按
-- 選日期後面板重畫成沒選取（不然再選同一天 Discord 不會通知 bot）
-- 有新的隔離訊息或放回時，面板置底（刪舊發新）並更新日期
-- 面板、訊息選單、確認按鈕的 custom_id 重啟後解析得回原本的日期與訊息
-- 主頻道右鍵「移到垃圾訊息」：先跳只有自己看得到的確認（文字開頭、會刪幾則），按了才搬；按下後先拿掉按鈕；
-  不能搬的只說原因、不給按鈕；沒權限什麼都不動；出錯不停在「移動中」；指令只給有「管理訊息」的人、私訊裡不出現
+  - 放回照正常流程送回主頻道（相簿連同補圖合成一則、不重判）並寫發送紀錄；同一則只送一次，兩人同時按也是
+  - 放回失敗（主頻道送不出去）：隔離那則不改、選單裡還選得到
+  - 只有「管理訊息」權限的人與群主能操作；其他人按了只回一句，什麼都不送
+  - 選了不馬上送：先跳只有自己看得到的確認，按下後先拿掉按鈕避免連按；右鍵「移到垃圾訊息」也一樣
+  - 選日期後面板重畫成沒選取，不然再選同一天 Discord 不會通知 bot
 
-執行：
-    cd src && python -m unittest test.test_telegram_quarantine_panel -v
+同檔另有選單列什麼與日期標籤、面板置底、custom_id 重啟後解析得回幾組。Discord、爬蟲資料庫、過濾都是假的。
 """
 import asyncio
 import os
@@ -253,12 +243,13 @@ class LabelTests(unittest.TestCase):
         both = tqc.item_option(QuarantineItem(2, at(6, 9), "說明\n第二行", image_count=1, video_count=2))
         self.assertEqual((both.label, both.description), ("09:00 說明 第二行", "附圖片、影片 ×2"))
         long = tqc.item_option(QuarantineItem(3, at(6, 9), "字" * 300))
-        self.assertLessEqual(len(long.label), 100)
+        self.assertLessEqual(len(long.label), 100)   # Discord 選單一項的標籤最多 100 字
 
     def test_dates_newest_first_with_counts_max_25(self):
         items = [QuarantineItem(1, at(5, 9), "a"), QuarantineItem(2, at(6, 9), "b"), QuarantineItem(3, at(6, 23), "c")]
         options = tqc.date_options(items)
         self.assertEqual([(o.label, o.value) for o in options], [("10/06（2 則）", "20261006"), ("10/05（1 則）", "20261005")])
+        # Discord 一個選單最多 25 項：日期只列最近 25 天
         many = [QuarantineItem(n, datetime(2026, 1, 1, tzinfo=TZ8) + timedelta(days=n), "x") for n in range(40)]
         self.assertEqual(len(tqc.date_options(many)), 25)
 
@@ -369,6 +360,7 @@ class PanelFlowTests(QuarantineTestBase):
 
     async def test_right_click_without_permission_nothing_happens(self):
         post = await self.post_to_main(9)
+        # 群主設成別人：群主沒有「管理訊息」也會放行，按的人不能剛好是群主
         with mock.patch.dict(os.environ, {"OWNER_ID": "1"}):
             denied = self.on_main(can_manage=False)
             await self.cog.handle_move_menu(denied, post)

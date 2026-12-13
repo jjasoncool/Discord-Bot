@@ -1,16 +1,10 @@
 """會被手改的檔案的讀取器（`utils/hot_files.py`）：prompt、字典、開關、config.json、LLM runtime 設定共用這一份。
 
 守的底線：
-  - 檔案修改時間沒變就不重新解析（parse 只跑一次）
-  - 檔案改了（修改時間變了）下一次讀就拿到新內容，不用重啟
-  - 缺檔回 None；`missing_ok` 時不記警告，否則記
-  - 檔案壞掉（解析失敗）沿用上次讀到的好內容並記 WARNING；從來沒讀成功過才回 None
-  - 給了 `on_error` 就由呼叫端記 log，這裡不記
-  - `forget` 之後下一次一定重讀
-  - `read_text` 缺檔回空字串、`read_json` 不是物件回 None（舊介面不變）
+  - 檔案改了，下一次讀就拿到新內容、不用重啟；修改時間沒變就不重新解析
+  - 檔案寫壞了沿用上次讀到的好內容、記 WARNING；從來沒讀成功過才回 None
 
-執行：
-    cd src && python -m unittest test.test_hot_files -v
+同檔另有缺檔、`on_error`、`forget`、舊的 `read_text`／`read_json` 幾組。
 """
 
 import json
@@ -42,6 +36,7 @@ class HotFilesTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def write(self, text, mtime_ns):
+        # 修改時間自己指定：連著寫兩次可能落在同一個時間刻度，讀取器就看不出檔案改了
         self.path.write_text(text, encoding="utf-8")
         os.utime(self.path, ns=(mtime_ns, mtime_ns))
 

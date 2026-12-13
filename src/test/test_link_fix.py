@@ -1,31 +1,13 @@
-"""影片連結轉貼（utils/link_fix.py、services/relay/link_repost.py）與給模型看的連結預覽（chat_line、插話）。
-
-真實案例：11-04 一支 X 影片 bot 轉了 fixupx，Discord 卻沒長出預覽，原預覽又在轉貼前就被壓掉，群組那則什麼都看不到；
-11-08 群友回覆 vxbilibili 連結問「你看到了哪些摘要」，模型拿到的只有網址，回「連結我打不開」；
-回覆 bot 轉貼的 8 次都被當成在叫它、一定回，有一次還回成像是它自己貼的連結。
+"""影片連結轉貼（`utils/link_fix.py`、`services/relay/link_repost.py`）與給模型看的連結預覽（chat_line、插話）。
 
 守的底線：
-- 平台的差異都在 `RULES`：加一條規則就能轉，認自動轉貼的網域跟著規則表走；X 的替代網址 `tweet_context` 認得
-- bilibili 只轉 bilibili.com/video/BV…（www.、m.、語言路徑都認），b23.tv 與已經是 vx 的不轉；只留 p、t 參數
-- X 只轉影片；fixupx 做不出預覽換 vxtwitter，都做不出來就不轉；圖片貼文不轉也不預檢
-- 預檢照 Discord 的讀法：頁面標籤（vxtwitter 用 name=）或 fixupx 的 Mastodon 相容 API 有影片或圖片才算
-- 原連結在暴雷裡，轉貼也包 `||`
-- 轉貼用回覆送出、不 @ 原貼者；轉貼長出影片或圖片預覽才壓原訊息的預覽，等不到就刪掉轉貼、原預覽留著
-- 聊天行：群友打的字一字不改，預覽用 `[預覽：…]` 接在後面；bot 的自動轉貼標「（自動轉貼 #N 的連結）」、不加 ↩；
-  bot 自己組的 embed、暴雷的連結不給預覽；fixupx 描述裡的 markdown 連結只留文字
-- 存進向量庫的文字跟以前一字不差
-- 插話：回 bot 的自動轉貼不算在叫它（內文真的打 @ 才算）；被回覆的轉貼標出原貼者；原訊息的預覽被壓掉時拿轉貼上的；
-  降溫閘不把影片標題當成群友在嫌它吵
-- 等預覽（`chat_line.await_link_previews`）：有 X 以外的連結、還沒長出預覽的才等，長出來就停；純文字、只有 X、暴雷、
-  已經有預覽、已經轉貼、按掉預覽、`<網址>` 包起來的不等；幾則一起等時共用一個時限、回等了幾秒；插話在讀聊天紀錄
-  之前等（讀回來的那份不會再變；先貼再 @ 的那則守在 test_ambient_pass_flow）、乾爹串在讀串之前等（守在 test_sponsor）
-- 預覽的圖：一則最多看 2 個預覽（算預覽、不算張數）；代理與原檔網址都交給收圖的那邊，讀預覽時不下載
-  （動圖的幾幀全帶上、抓不到要標，守在 test_ambient_pass_flow）；預覽就是那張圖本身的（貼成網址的圖）不給、不佔個數，
-  bot 的自動轉貼的預覽照給、不算貼的圖
-- 標記的意思寫在共用的 system_safety_prompt（`(圖)` 標記也是：有附的照圖片清單、沒講到的就是沒附）
+  - 轉貼長出影片或圖片預覽才壓原訊息的預覽；等不到就刪掉轉貼、原預覽留著，不然那則什麼都看不到
+  - 轉貼用回覆送出、不 @ 原貼者；原連結在暴雷裡轉貼也包 `||`，暴雷的連結不給模型看預覽
+  - X 只轉影片；照 Discord 的讀法預檢，替代網址都做不出預覽就不轉
+  - 給模型看的聊天行把預覽接成 `[預覽：…]`、群友打的字一字不改：只給網址，模型會回「連結打不開」
+  - 插話：回覆 bot 的自動轉貼不算在叫它，內文真的打 @ 才算，不然群友回覆轉貼的影片，她每則都回
 
-執行：
-    cd src && python -m unittest test.test_link_fix -v
+同檔另有挑網址（平台差異只寫在 `RULES`）、預檢、等預覽（`await_link_previews`）、預覽的圖、降溫閘幾組。
 """
 
 import asyncio
@@ -67,6 +49,7 @@ TITLE_ONLY_PAGE = '<meta property="og:title" content="WuWa News (@WutheringNews)
 FX_PAGE = (TITLE_ONLY_PAGE + "<link href='https://fixupx.com/users/WutheringNews/statuses/6608666766' "
            "rel='alternate' type='application/activity+json'>")
 FX_API = "https://fixupx.com/api/v1/statuses/6608666766"
+# syndication 回的 X 貼文：只看媒體是影片還是圖片
 VIDEO_TWEET = {"__typename": "Tweet", "id_str": "1", "mediaDetails": [{"type": "video"}]}
 PHOTO_TWEET = {"__typename": "Tweet", "id_str": "1", "mediaDetails": [{"type": "photo"}]}
 
@@ -192,6 +175,8 @@ class FindLinksTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    """預檢：照 Discord 讀預覽的方式，看替代網址做不做得出影片或圖片預覽。"""
+
     def test_media_tags_in_either_attribute_style(self):
         self.assertTrue(link_fix.has_media_meta(VIDEO_PAGE))
         self.assertTrue(link_fix.has_media_meta(VX_PAGE), "vxtwitter 用 name= 與 twitter:player:stream")
@@ -241,6 +226,8 @@ class ProbeTests(unittest.TestCase):
 
 
 class SelectTests(unittest.TestCase):
+    """每個連結照順序試替代網址，挑第一個預檢過的；都不過就不轉。"""
+
     URL = "https://x.com/WutheringNews/status/2117883410727547031"
     FIXUPX = "https://fixupx.com/WutheringNews/status/2117883410727547031"
     VX = "https://vxtwitter.com/WutheringNews/status/2117883410727547031"
@@ -293,6 +280,8 @@ def _embed(*, video=None, image=None, thumbnail=None, title=None, description=No
 
 
 class _Repost:
+    """替身：bot 送出的那則轉貼。`embeds` 是送出當下就有的預覽，`fetched_embeds` 是等不到更新事件時向 API 重讀到的。"""
+
     def __init__(self, embeds=(), fetched_embeds=()):
         self.id = 555
         self.embeds = list(embeds)
@@ -308,6 +297,7 @@ class RepostFlowTests(unittest.TestCase):
                                   edit=mock.AsyncMock(side_effect=suppress_error))
         checks = []
 
+        # 假的 bot.wait_for：給了 event 又符合條件就當預覽長出來了，否則當等到逾時
         async def wait_for(name, check=None, timeout=None):
             checks.append((name, check, timeout))
             if event is not None and check(event):
@@ -436,6 +426,7 @@ class ChatLineTests(unittest.TestCase):
         proxied = SimpleNamespace(title="t", description=None, url="https://youtu.be/x", video=None, image=None,
                                   thumbnail=SimpleNamespace(url="https://i.ytimg/a.jpg", proxy_url="https://media.discordapp.net/a.jpg",
                                                             width=1280, height=720))
+        # X 的另外用 tweet_context 查、內容比預覽完整，預覽的圖不重複給
         tweet = _embed(image="https://pbs.twimg.com/a.jpg", url="https://twitter.com/a/status/2")
         msg = _msg(1, "https://youtu.be/x https://x.com/a/status/2", A, embeds=[tweet, proxied])
         got = chat_line.preview_images(msg, limit=2)
@@ -511,6 +502,8 @@ class _Msg(discord.Message):
 
 
 class DirectedTests(unittest.TestCase):
+    """插話判斷這則是不是在叫她。Discord 回覆預設會把被回覆的人放進 mentions，所以回轉貼時只看內文有沒有真的打 @。"""
+
     def setUp(self):
         self.bot = _bot()
         self.me = self.bot.user
@@ -603,7 +596,7 @@ class AwaitLinkPreviewsTests(unittest.TestCase):
     def test_waits_for_a_late_preview_but_not_for_plain_text_or_x(self):
         late = _Msg(6, "這是什麼 https://youtu.be/x", A)
         self.grow = {2: [late]}
-        self.assertEqual(self._wait([late]), 1.0)
+        self.assertEqual(self._wait([late]), 1.0)   # 每 0.5 秒看一次，睡兩次＝1 秒
         self.assertEqual(len(self.sleeps), 2)
         for content in ("今天抽卡又歪了", "https://x.com/a/status/2", "||https://youtu.be/x||"):
             self.sleeps.clear()
@@ -646,6 +639,8 @@ class AwaitLinkPreviewsTests(unittest.TestCase):
 
 
 class BackoffTests(unittest.TestCase):
+    """降溫閘（近期有人嫌插話吵就收手）：預覽是網頁上的標題，不是群友說的話。"""
+
     def test_video_titles_are_not_members_telling_it_to_shut_up(self):
         msg = SimpleNamespace(content="笑死")
         ctx = ["#1 [12:00] 群友A#1234: https://youtu.be/x [預覽：叫你閉嘴你聽不懂 - 精華]"]
@@ -654,7 +649,7 @@ class BackoffTests(unittest.TestCase):
 
 
 class WiredInTests(unittest.TestCase):
-    """on_message 丟背景跑新的轉貼流程；插話的被回覆那則、最新那則都有接上預覽；乾爹串讀串前等預覽。"""
+    """on_message 把轉貼（repost_fixed_links）丟背景跑；插話的被回覆那則、最新那則都有接上預覽；乾爹串讀串前等預覽。"""
 
     def test_on_message_and_ambient_use_it(self):
         import inspect

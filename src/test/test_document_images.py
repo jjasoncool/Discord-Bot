@@ -1,36 +1,14 @@
-"""一篇文章圖上的字（`llm.retrievers.images.document_images`）。讀圖、下載、存放、時鐘都換成假的。
+"""一篇文章圖上的字怎麼讀、存、限量（`llm.retrievers.images.document_images`）。
 
 守的底線：
-  - 讀過的圖不再下載、不再讀；結果照文章裡的順序，編號是那張在能下載的圖裡是第幾張（抓不到的也佔號碼）
-  - 一題最多讀設定的張數或秒數，同一題讀好幾篇也共用；沒讀到的算「下次再讀」，下次只讀剩下的。
-    張數只算真的叫了模型的（模型回錯的也算）
-  - 沒有讀字模型、改由主模型讀時，一題只讀幾張；讀字模型讀到一半出錯、改由主模型讀的也一樣；這一題讀到一半讀字模型
-    停用了，主模型讀過的照用、不再重讀
-  - 下載一律帶上圖床名單（每一跳都比對）、連線時限與轉址次數；預設的連線不連內部網路位址
-  - 抓不到的記下來、隔一段時間才再試：暫時的間隔加倍、最多一天，連續好幾次後跟模型說不用等（照樣照間隔再試、
-    再多次也不溢位）；對方說沒有的第一次先存疑、第二次才算已經不在
-  - 下載到的不是圖（網頁）不存成讀過、照「對方說沒有」再確認；沒下載完的很快再試；檔案太大記成跳過、記下當時的上限
-  - 同一個檔案貼在別的網址：沿用存好的字，不再讀、不算張數；沿用的是沒字或小圖、這張原本有字時不蓋
-  - 每讀一張之前標記前景（插話讓路）；一張讀的時候模型回錯、出了意料外的例外都只影響那一張；後端本身出問題就停手、
-    剩下的下次再讀，出事的是這筆請求（等回應逾時、5xx）時那張記一次暫時的失敗，連不上、卡死、裝置掉了不記
-  - 沒有圖、不認得的文件不碰存放
-  - 存好的字是舊讀法讀的：有讀字模型時重讀（算張數）；重讀不成（抓不到、沒輪到）時先給舊的字；
-    重讀結果比原本差（原本不少字、這次沒字）不蓋；沒有讀字模型時照用；動圖不重讀，太小、太大的門檻放寬了才重讀
-  - 名稱在拿出來時才照官網校正，存起來的是校正前的字
-  - 看原圖分段：只整理讀字模型讀出字、還沒分段的圖，一次最多設定的張數；分好的存起來、下次不再整理；做不到的照用原文；
-    原圖抓不到的記下失敗、不佔名額；網址上的圖和讀字時不是同一張的不分段
-  - 只拿存好的字：不下載、不讀、不管當初的讀法；沒讀過的算「下次再讀」，還在等再試的照失敗種類算；
-    已經不在、一直抓不到的過了再試的時間也不算還沒讀
-  - 這張讓模型讀不了（讀字模型不收、寫到上限卻沒字）：記成這張的暫時失敗、算一張，其他張照讀
-  - 用讀字模型讀每一張之前再問一次它還載入著；途中被卸掉，剩下的照沒有讀字模型處理（主模型的張數上限）
-  - 當初沒讀完的（時間到、讀字模型讀到一半出錯）：有讀字模型時整張重讀一次；還是沒讀完就留字多的那份、不再重讀
-  - 這次每一張是哪個引擎讀的、讀到一半不再用讀字模型，都交給上層記
-  - 同一篇讀到一半讀字模型出錯停用了：後面存著讀字模型的字的圖照用，不讓主模型重讀、蓋掉，也不佔主模型的名額
-  - 存著讀完的字（舊讀法），這次整張重讀沒讀完、字還比較少：不蓋，原本的字照給、記一次暫時失敗，下次再重讀
-  - 這次有沒有真的寫進存放（存了字或失敗紀錄）交給上層；只讀存好的不算
+  - 讀過的不再下載、不再讀；同一個檔案貼在別的網址也沿用存好的字
+  - 一題的張數與秒數讀好幾篇也共用；沒讀到的算「下次再讀」
+  - 下載每一跳都比對圖床名單，不連內部網路位址
+  - 一張讀壞只記在那張、其他張照讀；後端本身出問題就停手，剩下的下次讀
+  - 存好的字不被比較差的蓋掉：重讀變差、沒讀完又比較少、途中改由主模型讀的，都留著舊的字
 
-執行：
-    cd src && python -m unittest test.test_document_images -v
+同檔另有抓不到時的再試間隔、舊讀法重讀、看原圖分段、只拿存好的字、名稱校正幾組。
+讀圖、下載、存放、時鐘都是假的。
 """
 import hashlib
 import inspect
@@ -110,6 +88,8 @@ class FakeReader:
 
 
 class FakeStore:
+    """記憶體裡的圖字存放；記失敗時沿用那張圖已有的那一列，已經有字的只改失敗欄位。"""
+
     def __init__(self, rows=None):
         self.rows: dict[str, ImageText] = dict(rows or {})
         self.lookups = 0
@@ -134,6 +114,8 @@ class FakeStore:
 
 
 class Clock:
+    """一題讀了幾秒用的時鐘（秒數）。"""
+
     def __init__(self):
         self.now = 0.0
 
@@ -142,6 +124,8 @@ class Clock:
 
 
 class WallClock:
+    """抓不到的圖什麼時候再試用的牆上時間。"""
+
     def __init__(self):
         self.now = datetime(2026, 11, 23, 4, 0, tzinfo=timezone.utc)
 
@@ -153,6 +137,8 @@ class WallClock:
 
 
 class Http:
+    """假的連線：下載函式也是假的，只要 async with 得起來。"""
+
     async def __aenter__(self):
         return self
 
@@ -161,6 +147,8 @@ class Http:
 
 
 class Names:
+    """假的官網名稱校正：只認一個錯字。"""
+
     def correct(self, text):
         return text.replace("無常凶鷲", "無常凶鷺"), ([("無常凶鷲", "無常凶鷺")] if "無常凶鷲" in text else [])
 
@@ -193,6 +181,8 @@ def stale(n, text="舊讀法的字", **over):
 
 
 class ReadingTest(unittest.IsolatedAsyncioTestCase):
+    """讀圖的基本：讀過的沿用、照文章順序、一題的張數與秒數、讀字模型與主模型各讀幾張。"""
+
     async def test_known_images_are_reused_and_the_rest_read_in_order(self):
         old = ImageText(url(2), DOC, "存過的字", "ocr", "讀字模型", "ok", {}, "x" * 64, FRESH)
         store = FakeStore({url(2): old})
@@ -203,7 +193,7 @@ class ReadingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.positions, (1, 2, 3))
         self.assertEqual(downloads, [url(1), url(3)])
         self.assertEqual((result.read_now, result.pending, result.total), (2, 0, 3))
-        self.assertEqual(len(foreground), 2)
+        self.assertEqual(len(foreground), 2)   # 真的讀的兩張各標一次前景、讓插話讓路：讀一篇要一兩分鐘，不標的話每一塊都排在插話後面
         self.assertEqual(store.rows[url(3)].doc_id, DOC)
         self.assertEqual(len(store.rows[url(3)].content_hash), 64)
         self.assertEqual(store.rows[url(3)].method, FRESH)
@@ -225,7 +215,7 @@ class ReadingTest(unittest.IsolatedAsyncioTestCase):
         store, reader = FakeStore(), FakeReader()
         images, _, _ = make(urls, store=store, reader=reader)
         first = await images.read(DOC, ocr_model="讀字模型", trace="t")
-        self.assertEqual((first.read_now, first.pending, len(first.images)), (12, 3, 12))
+        self.assertEqual((first.read_now, first.pending, len(first.images)), (12, 3, 12))   # 讀字模型一題最多 12 張（設定的預設）
         second = await images.read(DOC, ocr_model="讀字模型", trace="t")
         self.assertEqual((second.read_now, second.pending, len(second.images)), (3, 0, 15))
         self.assertEqual(len(reader.calls), 15)
@@ -327,6 +317,8 @@ class ReadingTest(unittest.IsolatedAsyncioTestCase):
 
 
 class OcrComesAndGoesTest(unittest.IsolatedAsyncioTestCase):
+    """讀字模型途中被卸掉或停用、沒讀完的重讀、這次有沒有寫進存放：存好的字不被比較差的蓋掉。"""
+
     async def test_ocr_model_unloaded_midway_hands_the_rest_to_the_main_model(self):
         reader = FakeReader()
         reader.still_loaded = [True, False]
@@ -717,6 +709,8 @@ class OldReadingTest(unittest.IsolatedAsyncioTestCase):
 
 
 class OrganizeTest(unittest.IsolatedAsyncioTestCase):
+    """看原圖分段：只整理讀字模型讀出字、還沒分段的圖，分好的存起來。"""
+
     def ocr_row(self, n, text, **over):
         return ImageText(url(n), DOC, text, "ocr", "讀字模型", "ok", {}, hashlib.sha256(f"{n:02d}".encode()).hexdigest(),
                          FRESH, **over)
@@ -780,6 +774,8 @@ class OrganizeTest(unittest.IsolatedAsyncioTestCase):
 
 
 class StoredOnlyTest(unittest.IsolatedAsyncioTestCase):
+    """只拿存好的字（不下載、不讀）；另有從爬蟲資料庫列出文章圖片網址的幾個。"""
+
     async def test_stored_gives_what_was_read_without_downloading_or_reading(self):
         """沒有讀字模型時先附上存好的字：不下載、不讀；不管當初的讀法；沒讀過的算 pending。"""
         old = ImageText(url(2), DOC, "舊讀法的字", "ocr", "舊的讀字模型", "ok", {}, "x" * 64, "ocr:舊的讀字模型:v0")

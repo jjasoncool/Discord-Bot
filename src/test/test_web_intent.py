@@ -1,14 +1,12 @@
-"""web 意圖偵測（should_search / classify_route）單元測試。
+"""網路搜尋要不要搜、走哪組引擎、新聞問句怎麼剝成關鍵字（`llm.retrievers.web.intent`）。
 
-涵蓋：① 體育賽事報導主題群（HARD 觸發 + news/week 路由）
-② 體育即時數據（賽程 / 賽果 / 比分 / 場次 → general/day，回歸實際 bug）
-③ 戰績留 news/week（生涯/累計語意）、場次只進路由不進 HARD（避免誤觸）
-④ 周/週 異體字容錯（SOFT 觸發）；並含既有行為回歸測試。
+守的底線：
+  - 單獨的「比賽」「場次」不觸發搜尋：遊戲機制的問句、「停車場次數」這類會誤觸
+  - 賽程、賽果、比分走通用引擎＋當日，帶著體育主題字也一樣：新聞引擎撈不到比分站、賽程頁
+  - 新聞路由一律不用當日、「今天新聞」也走一週：新聞引擎帶當日會回 0 筆；掃整張路由表，新加的規則也擋得到
+  - 新聞問句剝成主題字：新聞引擎比對標題字面，整句撈不到；剝完沒主題換「台灣 新聞」
 
-執行：
-    cd src && python -m pytest test/test_web_intent.py -v
-或：
-    cd src && python -m unittest test.test_web_intent -v
+都是純函式，不連網。
 """
 
 import os
@@ -31,11 +29,10 @@ from llm.retrievers.web.intent import (
 
 
 class SportsTriggerTests(unittest.TestCase):
-    """新增的體育賽事主題群：HARD 觸發 + news/week 路由。"""
+    """體育賽事主題群：HARD 觸發 + news/week 路由。"""
 
     def test_world_cup_football_briefing_triggers(self):
-        # 回歸實際 bug：此題原本 triggered=False / reason=default（沒去搜尋），
-        # 加了體育主題群後應 hard 觸發並走 news + week。
+        # 實際回報過、沒去搜尋的那句：要 hard 觸發並走 news + week。
         result = should_search("請告訴我這周的世界足球賽比賽簡報")
         self.assertTrue(result.triggered)
         self.assertEqual(result.reason, "hard")
@@ -65,9 +62,8 @@ class SportsTriggerTests(unittest.TestCase):
 class SportsLiveDataTests(unittest.TestCase):
     """體育即時數據（賽程 / 賽果 / 比分 / 場次）→ general + 當日。
 
-    回歸實際 bug：「查詢今天世足賽最新場次」原本被「世足」帶去 news + 一週，
-    news engines 撈不到比分站 / 賽程頁，只回花絮特稿（隊醫最忙、最幸福的球迷⋯），
-    答非所問。改為偵測即時數據字、優先走 general 引擎 + 當日。
+    即時數據字優先走 general 引擎 + 當日：news engines 撈不到比分站 / 賽程頁，
+    只回花絮特稿（隊醫最忙、最幸福的球迷⋯），答非所問。
 
     刻意排除：① 戰績——多指生涯 / 累計戰績，留 news + 一週（見 NonLiveSportsTests）；
     ② 場次只進路由不進 HARD——避免「現場 / 停車場 / 工作場 + 次X」誤觸（見
@@ -115,7 +111,7 @@ class NonLiveSportsTests(unittest.TestCase):
                 self.assertEqual(classify_route(q), ("news", "week", None))
 
     def test_record_word_still_triggers(self):
-        # 路由改了但 HARD 觸發不變（戰績仍在 _TOPIC_SPORTS）。
+        # 戰績照樣觸發搜尋（還在 _TOPIC_SPORTS 裡）。
         self.assertTrue(should_search("NBA季後賽戰績").triggered)
 
 
@@ -143,9 +139,9 @@ class SessionWordTriggerTests(unittest.TestCase):
 
 
 class NewsTimeRangeTests(unittest.TestCase):
-    """新聞時序錨字一律 news/week——**news 路由不得使用 day**（2026-08-15 修）。
+    """新聞時序錨字一律 news/week——**news 路由不得使用 day**。
 
-    原本「今天 / 今日 / 本日」另走 day，看起來合理但實測直接回 0 筆：
+    「今天 / 今日 / 本日」走 day 實測直接回 0 筆：
     bing news 在 day 濾鏡下拿到空 body（lxml ParserError），duckduckgo news 的
     duckduckgo_extra engine 沒宣告 time_range_support、被 SearXNG 整個跳過。
     """
@@ -175,7 +171,7 @@ class WeekVariantTests(unittest.TestCase):
     """周/週 異體字容錯（SOFT 觸發）。"""
 
     def test_soft_trigger_with_variant_zhou(self):
-        # 「周」(異體) + 動作詞，修正前對不上 SOFT 的「這週」，修正後應觸發。
+        # 「這周」（周的寫法）配動作詞，也要對上 SOFT 的「這週」。
         self.assertTrue(should_search("這周發生了什麼新的大事").triggered)
 
     def test_soft_trigger_with_standard_zhou(self):
@@ -189,10 +185,10 @@ class WeekVariantTests(unittest.TestCase):
 
 
 class RegressionTests(unittest.TestCase):
-    """既有行為不受本輪改動影響。"""
+    """財經走新聞＋一週；閒聊、只有時間詞沒配動作詞的句子不觸發。"""
 
     def test_finance_routes_news_week(self):
-        # 原本斷言 day，實測 台股 day=0 / week=10、美股 day=1 / week=10 → 改 week。
+        # 帶「今天」也走 week：實測台股 day 0 筆、week 10 筆，美股 day 1 筆、week 10 筆。
         cat, tr, _lang = classify_route("台積電今天股價")
         self.assertEqual((cat, tr), ("news", "week"))
 
@@ -273,7 +269,7 @@ class NewsQueryFocusTests(unittest.TestCase):
         )
 
     def test_keywords_stay_apart(self):
-        # 空白與標點換成一個空白，不黏在一起：英文黏字新聞引擎與通用引擎都查不到（10-09 審查實測 0 筆）
+        # 空白與標點換成一個空白，不黏在一起：英文黏字新聞引擎與通用引擎都查不到（實測 0 筆）
         self.assertEqual(focus_news_query("NBA Lakers playoffs 最新", "news"), "NBA Lakers playoffs")
         self.assertEqual(focus_news_query("台積電，營收 最新消息", "news"), "台積電 營收")
 

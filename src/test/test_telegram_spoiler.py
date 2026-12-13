@@ -1,4 +1,5 @@
 """apply_message_entities 的 spoiler 行為單元測試（純函式，不需 DB）。
+Telegram 的 offset／length 是 UTF-16 單位（BMP 外的 emoji 佔 2），算錯 `||` 會包歪。
 
 執行：
     cd src && python -m pytest test/test_telegram_spoiler.py -v

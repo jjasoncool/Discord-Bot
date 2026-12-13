@@ -1,19 +1,14 @@
-"""Persona agent 執行迴圈的單元測試（hermetic：假 LLM、假 DB）。
+"""人格 agent 的執行迴圈（`llm/persona/agent/agent.py`）。
+agent 是黑箱，它回的狀態是除錯與算失敗率唯一的依據。
 
-驗證迴圈在各種模型行為下都收斂到明確狀態——agent 是黑箱，這些狀態就是之後
-（寫進 runs 表後）唯一能拿來除錯與統計失敗率的東西：
+守的底線：
+  - 各種模型行為都收斂成明確的狀態（ok、max_steps、rejected_schema、context_exceeded、error）
+  - 例外也收斂成狀態、不往外拋：批次裡一個人失敗不能波及其他人
+  - 工具結果用 `role:"tool"`＋正確的 `tool_call_id` 回填，不然模型接不上
+  - 收集階段一律不思考：選下一個工具是機械決策，選項已被 schema 限死
+  - 群友暱稱表附在指示後面、跟共用規則檔講同一張表：不然模型會把叫人的暱稱寫成某人的口頭禪
 
-  ok / max_steps / rejected_schema / context_exceeded / error
-
-以及三件錯了很難察覺的事：
-  ① 工具結果要以 `role:"tool"` + 正確的 `tool_call_id` 回填，否則模型接不上
-  ② 收集階段 thinking 必須關；產出階段跟著 `FINAL_STEP_THINKING`（預設關）
-  ③ 任何例外都要收斂成 status，不能往外拋（批次執行時單人失敗不該波及其他人）
-  ④ 群友暱稱表要附在給模型的指示後面，且跟共用規則檔講的是同一張表——不然模型會把
-     叫人的「阿喵」寫成某人的語尾口頭禪
-
-執行：
-    cd src && python -m unittest test.test_persona_agent_loop -v
+同檔另有沿用舊描述（keep）與佐證、思考與 token 預算、工具分派幾組。模型與資料庫都是假的。
 """
 
 import asyncio
@@ -67,7 +62,7 @@ class FakeService:
         # messages 是傳參考、迴圈會持續 append，直接存會拿到最終狀態而非「當下送出的內容」
         self.calls.append({**kwargs, "messages": [dict(m) for m in kwargs["messages"]]})
         if not self.script:
-            return says(VALID_DIFF)
+            return says(VALID_DIFF)      # 排好的回應用完就一直回合法的 diff，迴圈多走幾步也收得了尾
         nxt = self.script.pop(0)
         if isinstance(nxt, Exception):
             raise nxt
@@ -148,6 +143,8 @@ class HappyPathTests(unittest.TestCase):
 
 
 class GuardrailTests(unittest.TestCase):
+    """收手與出錯：步數或 token 預算用完照樣產出 diff；輸出不是 JSON、模型出錯收斂成狀態，不往外丟。"""
+
     def test_max_steps_still_produces_diff_but_flags_status(self):
         svc = FakeService(
             [says(tool_calls=[tool_call("get_messages", '{"user_id": "1001"}')])] * 3
@@ -192,7 +189,7 @@ class GuardrailTests(unittest.TestCase):
 class ContextExceededTests(unittest.TestCase):
     """context 不足時直接放棄，不產出降級結果。
 
-    第一版會裁掉舊的工具結果再重試，實測模型只剩空殼、卻回報一個格式正確、理由充分、
+    裁掉舊的工具結果再重試的話，模型手上只剩空殼，卻會回一個格式正確、理由充分、
     confidence 標 low 的「資料不足」——假陰性，不看 trace 分不出來。批次任務明晚會重跑，
     沒有理由接受被削過的輸入。
     """
@@ -227,8 +224,8 @@ class ContextExceededTests(unittest.TestCase):
 class PromptLayeringTests(unittest.TestCase):
     """prompt 是三層疊加，不是自己複製一份。
 
-    原本 agent 的 prompt 把角色設定、繁中限制、不編造、表情規則、描述品質規則全部
-    重寫一遍，13 條核心規則與 production 萃取完全重疊——日後調整其中一邊會靜默分岔。
+    agent 的 prompt 若自己抄一份角色設定、繁中限制、不編造、表情規則、描述品質規則，
+    日後調整其中一邊就會靜默分岔。
     這些測試守住「共用的是檔案」這個結構。
     """
 
@@ -313,14 +310,14 @@ class ThinkingBudgetTests(unittest.TestCase):
 
     實測一次：prompt 22,379 + 推理 10,387 ＝ 32,766，`finish_reason=length`、
     `content` 全空——不是失敗，是「想太久，還沒開始寫答案就沒紙了」。
-    純估算擋不住（當時估 14,501、實際 22,379），所以預算改以伺服器回報的
+    純估算擋不住（當時估 14,501、實際 22,379），所以預算以伺服器回報的
     `usage.prompt_tokens` 為準。
     """
 
     def test_budget_follows_server_reported_tokens(self):
         """伺服器回報的實際值要覆蓋估算，否則低估 1.5 倍還不自知。
 
-        估算說「才幾十個 token」，伺服器說「已經 13,900」——以伺服器為準才會停手。
+        估算說「才幾十個 token」，伺服器說「已經 14,200」（預算 14,000）——以伺服器為準才會停手。
         """
         svc = FakeService([
             ChatMessageResult(
@@ -385,10 +382,9 @@ class ThinkingBudgetTests(unittest.TestCase):
 class EstimateCalibrationTests(unittest.TestCase):
     """估算的自我校正。
 
-    **這組測試存在的原因**：校正那段程式碼曾經引用一個沒被定義的常數，
-    `py_compile` 抓不到（Python 執行期才解析名字）、300 個測試也全過——因為
-    校正分支的條件（上一輪有 pending、伺服器回報有成長）在假資料裡從沒成立。
-    真正執行時才 `NameError`。**沒被執行過的分支等於沒測。**
+    **這組測試存在的原因**：校正分支只在上一輪有待估的增量（pending）、伺服器回報又有成長時
+    才走得到，假資料不刻意造就永遠沒執行過；裡面名字打錯也只有執行時才會 `NameError`
+    （`py_compile` 抓不到）。這組確保它真的跑到。**沒被執行過的分支等於沒測。**
     """
 
     def _svc(self, usages):
@@ -507,12 +503,12 @@ class BlockingCallTests(unittest.TestCase):
     而 `select_targets` 那句實測就要 1 秒。
     掃 AST 而不是靠人記得——這種錯誤不會報錯，只會讓 bot 間歇性卡頓。
 
-    **掃描對象是清單而不是單一函式**：原本只掃 `run_and_persist`，於是後來批次新增的
-    `run_batch`（第二個 async 進入點）裸呼叫 `select_targets` 完全沒被擋下來。
-    日後再多一個 async 進入點，加進 `ASYNC_ENTRYPOINTS` 即可。
+    **掃描對象是清單而不是單一函式**：每個 async 進入點都要列，只掃一支的話，另一支
+    （例如 `run_batch`）裸呼叫 `select_targets` 不會被擋。
+    新的 async 進入點要同時加進 `ASYNC_ENTRYPOINTS` 與 `modules`；它用到、不帶模組名的同步 DB 函式加進 `bare_names`。
     """
 
-    #: (顯示名稱, 函式, 這支不可以裸呼叫的同步模組／函式名)
+    #: (顯示名稱, 函式名, 不可以直接 模組.xxx() 呼叫的同步模組)
     ASYNC_ENTRYPOINTS = [
         ("agent.run_and_persist", "run_and_persist", {"store", "validation"}),
         ("batch.run_batch", "run_batch", {"store", "validation"}),
@@ -599,9 +595,8 @@ class ToolDefinitionTests(unittest.TestCase):
 class ResolveKeepsTests(unittest.TestCase):
     """`keep` 要真的是 keep——文字沿用上一版原文，不採用模型重寫的版本。
 
-    改這個之前 `keep` 是個謊言：schema 要求每一項都寫 `text`，所以標成「維持不變」
-    的項目還是得自己重寫一遍，實測 43.7% 的 keep 文字其實變了。下面兩組資料是
-    2026-09-22 從 `persona_agent_versions` 撈出來的真實案例。
+    模型標 keep 時可能連文字一起改寫（實測 43.7% 的 keep 文字變了），所以 keep 一律換回
+    上一版原文，想改就得標 revise。下面兩組資料是從 `persona_agent_versions` 撈出來的真實案例。
     """
 
     BASE = [
@@ -647,7 +642,7 @@ class ResolveKeepsTests(unittest.TestCase):
         self.assertEqual(out[0]["text"], "模型寫的", "上一版沒有 changes 時保留原樣")
 
     def test_keep_restores_the_original_trait(self):
-        """09-22 有 17 個 keep 因為 trait 留空被退件，項目跟著消失。"""
+        """真實案例：一晚 17 個 keep 因為 trait 留空被退件，項目跟著消失。"""
         out = agent.resolve_keeps([{"type": "keep", "ref": 1, "trait": ""}], self.BASE)
         self.assertEqual(out[0]["trait"], "口頭禪")
 
@@ -660,8 +655,8 @@ class ResolveKeepsTests(unittest.TestCase):
 class InheritKeepEvidenceTests(unittest.TestCase):
     """keep 沿用上一版的證據——這句話和它的依據要一直綁在一起。
 
-    「糯糯」那項的真實經過：09-01 寫下時證據是「這個糯糯不是 此糯糯」（撐住「糾正」），
-    之後每晚 keep 都從最近 7 天重挑證據，到 09-24 只剩「我是肥糯糯..剛入坑的新手」
+    「糯糯」那項的真實經過：寫下時證據是「這個糯糯不是 此糯糯」（撐住「糾正」），
+    之後每晚 keep 都從最近 7 天重挑證據，三週後只剩「我是肥糯糯..剛入坑的新手」
     這類——文字一字沒改，評審卻只看得到撐住其中一句的證據，判成「部分成立」。
     """
 
@@ -749,10 +744,10 @@ class InheritKeepEvidenceTests(unittest.TestCase):
         """造出 2026 年某天（UTC 中午）的 Discord snowflake id。"""
         from datetime import datetime, timezone
         ms = int(datetime(2026, month, day, 12, tzinfo=timezone.utc).timestamp() * 1000)
-        return str(((ms - 1420070400000) << 22) + seq)
+        return str(((ms - 1420070400000) << 22) + seq)   # 1420070400000：Discord id 計時的起點（2015 年初，毫秒）
 
     def test_cap_keeps_the_newest_by_message_time_not_position(self):
-        """審查抓到的真實案例（550519819263541258 第 3 項，歷史 17 則）。
+        """真實案例（550519819263541258 第 3 項，歷史 17 則）。
 
         上一版兩則 09-20 的證據，在歷史裡排第 9、10 位（第一次被引用得早），
         依位置取「最後 4 則」會把它們和 09-21 那則一起裁掉，last_seen 倒退成 09-19。
@@ -798,7 +793,7 @@ class InheritKeepEvidenceTests(unittest.TestCase):
         self.assertIn(sf(9, 20), out)
 
     def test_old_ids_attached_tonight_do_not_push_out_the_newest(self):
-        """審查找到的情境：模型用 search_messages 找到一批舊訊息附上來。
+        """情境：模型用 search_messages 找到一批舊訊息附上來。
 
         若「今晚附的一律保留」，最新的名額會被擠光——附 4 則 07-01 的舊訊息，
         last_seen 就從 09-20 倒退成 09-01；附 13 則連最早的依據都被清空。
@@ -833,8 +828,8 @@ class InheritKeepEvidenceTests(unittest.TestCase):
 class KeepEndToEndTests(unittest.TestCase):
     """走一次真實的 `run_and_persist`：解析 keep → 驗證 → 沿用證據 → 寫入。
 
-    資料是 09-24 那晚真實消失的項目：模型標 keep、證據留空、reason 寫「保守保留」，
-    舊規則下 5 項全被退件，那個人從 14 項掉到 9 項。
+    資料取自真實消失過的項目：模型標 keep、證據留空、reason 寫「保守保留」。
+    要求 keep 附本週證據的話，這種項目會全被退件：實測一個人 5 項這樣沒了，從 14 項掉到 9 項。
     """
 
     PREV = [
@@ -864,6 +859,7 @@ class KeepEndToEndTests(unittest.TestCase):
             return write_result
 
         from llm.persona.agent import store
+        # 證據反查：數字 id 都當成本人真的說過的訊息（原文空白），其他的查不到
         ctx = tools.ToolContext.build(
             guild_id=1, allowed_ids=[ALICE],
             fetch=lambda sql, params: [(i, "") for i in params[1] if i.isdigit()],
@@ -912,7 +908,7 @@ class KeepEndToEndTests(unittest.TestCase):
     def test_unreadable_previous_version_writes_nothing(self):
         """讀上一版失敗時不可以寫入：每個 keep 都會被退件，只剩 add 被寫成新版本。
 
-        審查後重現：10 項 keep＋1 項 add，讀取失敗時寫出了只有 1 項的版本，
+        重現過：10 項 keep＋1 項 add，讀取失敗時寫出了只有 1 項的版本，
         而且 ref_accounting 是 None、lost 也記不到。
         """
         from llm.persona.agent import store
@@ -1040,7 +1036,7 @@ if __name__ == "__main__":
 
 
 class PromptFileLoaderTests(unittest.TestCase):
-    """共用的 prompt 載入器（收斂掉三份一字不差的 mtime 快取實作）。"""
+    """`utils.hot_files` 讀檔：缺檔不炸、改檔即生效。"""
 
     def test_missing_file_is_not_fatal_for_text(self):
         from utils import hot_files
