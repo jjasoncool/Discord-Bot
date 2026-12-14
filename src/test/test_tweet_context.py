@@ -6,6 +6,7 @@
   - 給模型的說明有作者、內文、影片秒數或圖片張數、敏感標記；影片只附縮圖，圖片每篇最多 2 張
   - 同一篇一小時內不重查；查不到就什麼都不加
   - 查貼文要自己帶 User-Agent：共用的連線不帶，CDN 會回 400（轉 fixupx 前判斷是不是影片也用這個查詢）
+  - 限制級（空的 tombstone）跟刪掉的、不存在的分開：限制級還要交給預檢判斷轉不轉
 
 插話與 /askai 的接法在 test_external_emoji、test_ambient_pass_flow、test_askai_flow 照行為測。查貼文是假的。
 """
@@ -87,6 +88,16 @@ class ClassifyStillWorksTests(unittest.TestCase):
         self.assertEqual(self.classify(404, None), "not_found")
         self.assertEqual(self.classify(200, {}), "unknown")
         self.assertEqual(self.classify(503, None), "unknown")
+
+    def test_restricted_posts_are_told_apart_from_deleted_ones(self):
+        """限制級的 tombstone 是空的，刪掉的帶說明文字，不存在的回 404。"""
+        restricted = {"__typename": "TweetTombstone", "tombstone": {}}
+        deleted = {"__typename": "TweetTombstone",
+                   "tombstone": {"text": {"text": "This post was deleted by the post author. Learn more", "entities": []}}}
+        self.assertEqual(asyncio.run(link_fix.fetch_tweet(_Session(200, restricted), "1")), ("restricted", None))
+        self.assertEqual(self.classify(200, restricted), "restricted")
+        self.assertEqual(self.classify(200, deleted), "not_found")
+        self.assertEqual(self.classify(404, None), "not_found")
 
     def test_lookup_sends_a_user_agent(self):
         """查貼文共用的連線（`public_only_session`）不帶識別字串，syndication CDN 對不帶的回 400，所以這一支自己帶。"""

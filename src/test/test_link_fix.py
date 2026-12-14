@@ -3,7 +3,7 @@
 守的底線：
   - 轉貼長出影片或圖片預覽才壓原訊息的預覽；等不到就刪掉轉貼、原預覽留著，不然那則什麼都看不到
   - 轉貼用回覆送出、不 @ 原貼者；原連結在暴雷裡轉貼也包 `||`，暴雷的連結不給模型看預覽
-  - X 只轉影片；照 Discord 的讀法預檢，替代網址都做不出預覽就不轉
+  - X 只轉影片與限制級（圖也轉，一般頻道包暴雷）；照 Discord 的讀法預檢，做不出預覽就不轉，限制級的另回一句、不 @、一則一句
   - 給模型看的聊天行把預覽接成 `[預覽：…]`、群友打的字一字不改：只給網址，模型會回「連結打不開」
   - 插話：回覆 bot 的自動轉貼不算在叫它，內文真的打 @ 才算，不然群友回覆轉貼的影片，她每則都回
 
@@ -16,9 +16,11 @@ import os
 import re
 import sys
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
@@ -52,6 +54,11 @@ FX_API = "https://fixupx.com/api/v1/statuses/6608666766"
 # syndication 回的 X 貼文：只看媒體是影片還是圖片
 VIDEO_TWEET = {"__typename": "Tweet", "id_str": "1", "mediaDetails": [{"type": "video"}]}
 PHOTO_TWEET = {"__typename": "Tweet", "id_str": "1", "mediaDetails": [{"type": "photo"}]}
+# 限制級：X 不給沒登入的人看，tombstone 是空的；作者刪掉的帶說明文字
+RESTRICTED_TWEET = {"__typename": "TweetTombstone", "tombstone": {}}
+DELETED_TWEET = {"__typename": "TweetTombstone",
+                 "tombstone": {"text": {"text": "This post was deleted by the post author. Learn more", "entities": []}}}
+PHOTO_PAGE = '<meta property="og:title" content="t"><meta property="og:image" content="https://pbs.example/a.jpg">'
 
 
 # ── 假的 HTTP ──
@@ -81,11 +88,12 @@ class _Resp:
 
 
 class _Session:
-    """依網址回假頁面；syndication 回貼文 JSON。記下打過哪些網址。"""
+    """依網址回假頁面；syndication 回貼文 JSON（`tweets` 照 id 給，沒列的回 `tweet`）。記下打過哪些網址。"""
 
-    def __init__(self, pages=None, tweet=None):
+    def __init__(self, pages=None, tweet=None, tweets=None):
         self.pages = pages or {}
         self.tweet = tweet
+        self.tweets = tweets or {}
         self.urls: list[str] = []
         self.agents: dict[str, str] = {}
 
@@ -93,13 +101,18 @@ class _Session:
         self.urls.append(url)
         self.agents[url] = (headers or {}).get("User-Agent", "")
         if "syndication" in url:
-            return _Resp(200, data=self.tweet)
+            tweet_id = parse_qs(urlsplit(url).query)["id"][0]
+            return _Resp(200, data=self.tweets.get(tweet_id, self.tweet))
         status, body, *data = self.pages.get(url, (404, ""))
         return _Resp(status, body, data[0] if data else None)
 
 
-def _select(content, session):
+def _selection(content, session):
     return asyncio.run(link_fix.select_fixed_links(content, session=session))
+
+
+def _select(content, session):
+    return list(_selection(content, session).fixed)
 
 
 class FindLinksTests(unittest.TestCase):
@@ -250,12 +263,44 @@ class SelectTests(unittest.TestCase):
 
     def test_nothing_is_reposted_when_no_service_has_a_preview(self):
         session = _Session({self.FIXUPX: (200, TITLE_ONLY_PAGE), self.VX: (500, "")}, tweet=VIDEO_TWEET)
-        self.assertEqual(_select(self.URL, session), [])
+        self.assertEqual(_selection(self.URL, session), link_fix.LinkSelection(), "一般貼文轉不成不用跟群友講")
 
     def test_photo_tweets_are_not_probed(self):
         session = _Session({self.FIXUPX: (200, VIDEO_PAGE)}, tweet=PHOTO_TWEET)
         self.assertEqual(_select(self.URL, session), [])
         self.assertFalse([u for u in session.urls if "syndication" not in u], "圖片貼文不該去抓替代網址")
+
+    def test_restricted_post_is_probed_and_marked(self):
+        """限制級查不到內容：照「判斷不出來」交給預檢，第一個做得出預覽的才用，轉貼標成限制級。"""
+        session = _Session({self.FIXUPX: (200, TITLE_ONLY_PAGE), self.VX: (200, VX_PAGE)}, tweet=RESTRICTED_TWEET)
+        got = _selection(self.URL, session)
+        self.assertEqual(got.fixed, (FixedLink(self.VX, False, restricted=True),))
+        self.assertEqual(got.restricted_unavailable, ())
+
+    def test_restricted_photo_post_is_reposted_too(self):
+        """限制級只有圖也轉：原生預覽只有一行「需要登入」，跟一般的圖片貼文不同。"""
+        session = _Session({self.FIXUPX: (200, PHOTO_PAGE)}, tweet=RESTRICTED_TWEET)
+        self.assertEqual(_select(self.URL, session), [FixedLink(self.FIXUPX, False, restricted=True)])
+
+    def test_restricted_post_no_service_can_show_is_handed_back(self):
+        session = _Session({self.FIXUPX: (200, TITLE_ONLY_PAGE), self.VX: (500, "")}, tweet=RESTRICTED_TWEET)
+        got = _selection(self.URL + "?s=20", session)
+        self.assertEqual(got.fixed, ())
+        self.assertEqual(got.restricted_unavailable, (self.URL + "?s=20",))
+
+    def test_deleted_post_is_neither_probed_nor_handed_back(self):
+        session = _Session({self.FIXUPX: (200, VIDEO_PAGE)}, tweet=DELETED_TWEET)
+        self.assertEqual(_selection(self.URL, session), link_fix.LinkSelection())
+        self.assertFalse([u for u in session.urls if "syndication" not in u], "刪掉的貼文不該去抓替代網址")
+
+    def test_ordinary_video_beside_an_unavailable_restricted_post(self):
+        """同一則有一般影片與拿不到的限制級：影片照轉、不標限制級，限制級的原網址另外交回。"""
+        other = "https://x.com/someone/status/42"
+        session = _Session({self.FIXUPX: (200, VIDEO_PAGE)},
+                           tweets={"2117883410727547031": VIDEO_TWEET, "42": RESTRICTED_TWEET})
+        got = _selection(f"{self.URL} {other}", session)
+        self.assertEqual(got.fixed, (FixedLink(self.FIXUPX, False),))
+        self.assertEqual(got.restricted_unavailable, (other,))
 
     def test_bilibili_only_needs_the_probe(self):
         vx = "https://www.vxbilibili.com/video/BV1qq4p68EmR"
@@ -266,7 +311,7 @@ class SelectTests(unittest.TestCase):
 
     def test_plain_chat_never_opens_a_session(self):
         with mock.patch("aiohttp.ClientSession") as factory:
-            self.assertEqual(asyncio.run(link_fix.select_fixed_links("今天抽卡又歪了")), [])
+            self.assertEqual(asyncio.run(link_fix.select_fixed_links("今天抽卡又歪了")), link_fix.LinkSelection())
         factory.assert_not_called()
 
 
@@ -290,10 +335,18 @@ class _Repost:
         self.delete = mock.AsyncMock()
 
 
+BILI_FIXED = FixedLink("https://www.vxbilibili.com/video/BV1", False)
+X_RESTRICTED = FixedLink("https://fixupx.com/a/status/2", False, restricted=True)
+VIDEO_EVENT = SimpleNamespace(message_id=555, data={"embeds": [{"type": "video", "video": {"url": "https://v"}}]})
+
+
 class RepostFlowTests(unittest.TestCase):
-    def _run(self, repost, *, fixed=(FixedLink("https://www.vxbilibili.com/video/BV1", False),),
-             event=None, suppress_error=None):
-        message = SimpleNamespace(content="https://www.bilibili.com/video/BV1", reply=mock.AsyncMock(return_value=repost),
+    def _run(self, repost, *, fixed=(BILI_FIXED,), unavailable=(), nsfw=False,
+             event=None, suppress_error=None, reply_effect=None):
+        """`nsfw` 是 None 時頻道沒有限制級設定（私訊這類）；`reply_effect` 給了就照它回每次 reply。"""
+        channel = SimpleNamespace() if nsfw is None else SimpleNamespace(is_nsfw=lambda: nsfw)
+        reply = mock.AsyncMock(side_effect=reply_effect) if reply_effect else mock.AsyncMock(return_value=repost)
+        message = SimpleNamespace(content="https://www.bilibili.com/video/BV1", channel=channel, reply=reply,
                                   edit=mock.AsyncMock(side_effect=suppress_error))
         checks = []
 
@@ -305,9 +358,15 @@ class RepostFlowTests(unittest.TestCase):
             raise asyncio.TimeoutError
 
         bot = SimpleNamespace(wait_for=wait_for)
-        with mock.patch.object(link_repost, "select_fixed_links", mock.AsyncMock(return_value=list(fixed))):
+        selection = link_fix.LinkSelection(tuple(fixed), tuple(unavailable))
+        with mock.patch.object(link_repost, "select_fixed_links", mock.AsyncMock(return_value=selection)):
             asyncio.run(link_repost.repost_fixed_links(bot, message))
         return message, checks
+
+    @staticmethod
+    def _replies(message):
+        """bot 回原訊息的每一則：(內文, 有沒有 @ 原貼者)。"""
+        return [(call.args[0], call.kwargs.get("mention_author", True)) for call in message.reply.await_args_list]
 
     def test_reply_without_ping_and_suppress_after_the_preview_arrives(self):
         repost = _Repost()
@@ -338,6 +397,7 @@ class RepostFlowTests(unittest.TestCase):
         message, _ = self._run(repost)
         message.edit.assert_not_awaited()
         repost.delete.assert_awaited_once()
+        message.reply.assert_awaited_once()      # 一般貼文的原預覽還在，收回時不另外講話
 
     def test_preview_already_there_skips_waiting(self):
         repost = _Repost(embeds=[_embed(video="https://v")])
@@ -348,6 +408,60 @@ class RepostFlowTests(unittest.TestCase):
     def test_nothing_to_fix_sends_nothing(self):
         message, _ = self._run(_Repost(), fixed=())
         message.reply.assert_not_awaited()
+
+    def test_restricted_reposts_are_spoilered_outside_nsfw_channels(self):
+        """一般頻道、沒有限制級設定的頻道型別都只把限制級的包暴雷；預覽照樣長、照樣壓原預覽。"""
+        for nsfw in (False, None):
+            with self.subTest(nsfw=nsfw):
+                message, _ = self._run(_Repost(), fixed=[BILI_FIXED, X_RESTRICTED], nsfw=nsfw, event=VIDEO_EVENT)
+                self.assertEqual(self._replies(message),
+                                 [("https://www.vxbilibili.com/video/BV1\n||https://fixupx.com/a/status/2||", False)])
+                message.edit.assert_awaited_once_with(suppress=True)
+
+    def test_restricted_reposts_are_plain_in_nsfw_channels(self):
+        message, _ = self._run(_Repost(), fixed=[X_RESTRICTED], nsfw=True, event=VIDEO_EVENT)
+        self.assertEqual(self._replies(message), [("https://fixupx.com/a/status/2", False)])
+        # 原連結本來就在暴雷裡的照舊包
+        message, _ = self._run(_Repost(), fixed=[replace(X_RESTRICTED, spoiler=True)], nsfw=True, event=VIDEO_EVENT)
+        self.assertEqual(self._replies(message), [("||https://fixupx.com/a/status/2||", False)])
+
+    def test_unavailable_restricted_links_get_one_line_without_ping(self):
+        message, _ = self._run(_Repost(), fixed=(),
+                               unavailable=("https://x.com/a/status/2", "https://x.com/b/status/3"))
+        replies = self._replies(message)
+        self.assertEqual(len(replies), 1, "幾個拿不到都只回一句")
+        self.assertIn("限制級", replies[0][0])
+        self.assertFalse(replies[0][1], "不 @ 原貼者")
+
+    def test_restricted_repost_taken_back_says_so_once(self):
+        """限制級的原預覽只有「需要登入」，轉貼收回就什麼都看不到，要講一句；同一則又有拿不到的也只講一句。"""
+        for unavailable in ((), ("https://x.com/b/status/3",)):
+            with self.subTest(unavailable=unavailable):
+                repost = _Repost(fetched_embeds=[_embed(title="需要登入")])
+                message, _ = self._run(repost, fixed=[X_RESTRICTED], unavailable=unavailable)
+                repost.delete.assert_awaited_once()
+                replies = self._replies(message)
+                self.assertEqual(len(replies), 2, replies)
+                self.assertEqual(replies[0], ("||https://fixupx.com/a/status/2||", False))
+                self.assertIn("限制級", replies[1][0])
+                self.assertFalse(replies[1][1])
+
+    def test_video_repost_and_the_restricted_line_go_out_separately(self):
+        """轉貼內文只能有替代網址（程式靠這個認出自動轉貼），拿不到的限制級那句另外回。"""
+        message, _ = self._run(_Repost(), unavailable=("https://x.com/b/status/3",), event=VIDEO_EVENT)
+        replies = self._replies(message)
+        self.assertEqual(len(replies), 2, replies)
+        self.assertTrue(link_fix.is_repost_text(replies[0][0]), replies[0][0])
+        self.assertIn("限制級", replies[1][0])
+        self.assertFalse(replies[1][1])
+        message.edit.assert_awaited_once_with(suppress=True)
+
+    def test_a_line_that_cannot_be_sent_is_only_logged(self):
+        failed = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "boom")
+        with self.assertLogs(link_repost.logger, "WARNING"):
+            message, _ = self._run(_Repost(), fixed=(), unavailable=("https://x.com/b/status/3",),
+                                   reply_effect=failed)
+        message.reply.assert_awaited_once()
 
     def test_missing_permission_to_suppress_is_only_logged(self):
         repost = _Repost(embeds=[_embed(video="https://v")])
