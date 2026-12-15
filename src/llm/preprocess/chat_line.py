@@ -24,6 +24,9 @@
   聊天紀錄後面再編幾則。
 - `is_link_repost(msg)`、`repost_poster(msg)`、`repost_original(msg)`、`repost_note(target)`：bot 的自動轉貼、它替誰轉的、
   它轉的那則原訊息、它的標記。
+- `askai_asker(msg)`、`interaction_id(msg)`：bot 貼的 /askai 回答第一段是回誰的（貼的樣子 `ASKAI_QUESTION_LINE`／
+  `ASKAI_ANSWER_LINE`）、訊息是哪一次互動貼的（同一題切成幾則的回答湊在一起用）。
+- `askai_exchange_text(text)`：/askai 回答的問題、回答兩行開頭換成「問：」「答：」（放進前文時用，免得被照抄）。
 - `link_previews(msg, skip_tweets=)`、`preview_images(msg, …)`：Discord 抓到的連結預覽文字與預覽上的圖。
 - `await_link_previews(messages, seconds=, reposted=)`：剛貼的連結 Discord 還沒長出預覽時，等它長出來（回等了幾秒）。
 
@@ -244,6 +247,45 @@ def repost_poster(msg):
 def repost_note(target: Optional[str] = None) -> str:
     """自動轉貼那行的標記；`target` 是原訊息的編號（`#15`）或原貼者（`名字#尾碼`），不知道就不寫。"""
     return f"（自動轉貼 {target} 的連結）" if target else "（自動轉貼的連結）"
+
+
+#: /askai 回答第一段裡問題、回答兩行的開頭：`commands.llm_commands._askai_send` 照這兩個貼，`askai_asker` 照這兩個認
+ASKAI_QUESTION_LINE = "❓ **問題：**"
+ASKAI_ANSWER_LINE = "💬 **回答"
+
+
+def askai_asker(msg) -> Optional[int]:
+    """bot 貼的這則是 /askai 回答的第一段時，回發問者的 id；不是回 None。
+
+    是不是 /askai 看內容有沒有問題、回答兩行（別的斜線指令的回覆沒有）。發問者先看 Discord 附在訊息上的互動資料
+    （`interaction_metadata.user`：回答是那次互動的後續訊息），沒有才看開頭 @ 的那個人。回答超過一則時後面幾段沒有
+    這兩行，跟第一段湊成一題看 `interaction_id`。"""
+    if not getattr(getattr(msg, "author", None), "bot", False):
+        return None
+    content = getattr(msg, "content", "") or ""
+    if ASKAI_QUESTION_LINE not in content or ASKAI_ANSWER_LINE not in content:
+        return None
+    user = getattr(getattr(msg, "interaction_metadata", None), "user", None)
+    if user is not None:
+        return user.id
+    match = _MENTION_RE.match(content)
+    return int(match.group(1)) if match else None
+
+
+#: 回答那行從開頭到「：**」（高階題中間夾著模型名稱）
+_ASKAI_ANSWER_HEAD_RE = re.compile(re.escape(ASKAI_ANSWER_LINE) + r"[^：\n]*：\*\*")
+
+
+def askai_exchange_text(text: str) -> str:
+    """/askai 回答裡問題、回答兩行的開頭換成「問：」「答：」。原樣的表情符號與粗體標頭放進模型看的前文時，她會照抄進
+    自己的回答（貼出去又被 `_askai_send` 包一層，變成兩層標頭）。不是 /askai 回答的字原樣回傳。"""
+    return _ASKAI_ANSWER_HEAD_RE.sub("答：", text.replace(ASKAI_QUESTION_LINE, "問："))
+
+
+def interaction_id(msg) -> Optional[int]:
+    """這則是哪一次互動（斜線指令、按鈕）貼的：Discord 附在訊息上的互動 id；不是互動貼的回 None。
+    同一次 /askai 切成幾則的回答都帶同一個 id。"""
+    return getattr(getattr(msg, "interaction_metadata", None), "id", None)
 
 
 def _preview_source_ok(msg) -> bool:

@@ -405,10 +405,29 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         return h
 
     async def test_answer_length_cap_is_sent_with_the_request(self):
-        """一題寫不停會拿著顯示卡寫到逾時：/askai 每次請求都帶回答長度上限（設定值）。"""
+        """一題寫不停會拿著顯示卡寫到逾時：/askai 每次請求都帶回答長度上限（設定值）；寫滿上限比全域的逾時久，
+        所以也帶 /askai 自己的逾時。"""
         h = await self._harness().run(question="深塔多久重置", cancel_event=asyncio.Event())
         self.assertGreater(lc.ASKAI_SETTINGS.answer_max_tokens, 0)
         self.assertEqual(lc.ASKAI_SETTINGS.answer_max_tokens, h.prompt["max_tokens"])
+        self.assertEqual(lc.ASKAI_SETTINGS.answer_timeout_seconds, h.prompt["timeout"])
+
+    async def test_the_next_question_recognizes_this_answer_as_the_askers(self):
+        """下一題要把他前幾題的問答全帶進 bot 自己那段：檢索收到這題的發問者，貼出去的回答也認得出是回他的
+        （先看 Discord 附的互動資料，沒有才看開頭 @ 的人）。"""
+        from llm.preprocess.chat_line import askai_asker
+        h = await self._harness().run(question="深塔多久重置", cancel_event=asyncio.Event())
+        own = h.discord_kwargs["own_exchanges"]
+        self.assertEqual(1111, own.asker_id)
+        self.assertEqual(lc.ASKAI_SETTINGS.own_exchange_hours * 3600, own.window_seconds)
+        self.assertEqual(lc.ASKAI_SETTINGS.own_exchange_max_chars, own.max_chars)
+        bot = SimpleNamespace(id=5555, bot=True)
+        posted = SimpleNamespace(author=bot, content=h.sent[0], interaction_metadata=None)
+        self.assertEqual(1111, askai_asker(posted), "沒有互動資料時照開頭 @ 的人")
+        posted.interaction_metadata = SimpleNamespace(id=1, user=SimpleNamespace(id=2222))
+        self.assertEqual(2222, askai_asker(posted), "有互動資料時照互動的人")
+        self.assertIsNone(askai_asker(SimpleNamespace(author=bot, content="<@1111> 好喔", interaction_metadata=None)),
+                         "不是 /askai 的樣子就不算")
 
     async def test_prompt_is_assembled_from_the_three_contexts(self):
         h = await self._harness().run(question="<@2222> 是誰", cancel_event=asyncio.Event())

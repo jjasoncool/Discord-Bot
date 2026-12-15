@@ -15,7 +15,7 @@ from discord.ext import commands
 
 from llm.logger_factory import build_askai_prompt_log, get_or_create_file_logger
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
-from llm.retrievers.context_retriever import retrieve_discord_context, retrieve_rag_context_sync
+from llm.retrievers.context_retriever import OwnExchanges, retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
 from llm.retrievers.intel import FETCH_TOOL, run_with_intel
 from llm.retrievers.intel.client import intel_rules
@@ -46,8 +46,8 @@ from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_descriptio
 from llm.preprocess.external_emoji import external_emoji_context
 from llm.preprocess.tweet_context import expand_tweets
 from llm.preprocess.chat_line import (
-    asks_about_a_picture, bot_anchor, line_label, mentions_to_names, name_with_anchor, picture_log, repost_original,
-    said_clue, semantic_message_text, unseen_line, unseen_note,
+    ASKAI_ANSWER_LINE, ASKAI_QUESTION_LINE, asks_about_a_picture, bot_anchor, line_label, mentions_to_names,
+    name_with_anchor, picture_log, repost_original, said_clue, semantic_message_text, unseen_line, unseen_note,
 )
 from llm.preprocess.vision_image import (
     ATTACHED,
@@ -1027,10 +1027,11 @@ async def _askai_send(interaction: discord.Interaction, inputs: "_AskaiInputs", 
     # 只有名字與尾碼對到同一個成員才換，bot 自己寫的那句沒有這種字，原樣送出
     public = strip_reply_anchors(reply, getattr(interaction, "guild", None), mention_ids=anchors.keys())
     premium = PREMIUM_MODELS.get(inputs.model or "")
+    # 問題、回答兩行的開頭是下一題認「這則是回他的 /askai」的備援（`chat_line.askai_asker`），改樣子要一起改
     response_lines = [
         f"{interaction.user.mention}",
-        f"❓ **問題：** {inputs.question}",
-        f"💬 **回答{f'（高階 {premium[0]}）' if premium else ''}：** {public}",
+        f"{ASKAI_QUESTION_LINE} {inputs.question}",
+        f"{ASKAI_ANSWER_LINE}{f'（高階 {premium[0]}）' if premium else ''}：** {public}",
     ]
     if image and image.url:
         response_lines.append(f"🖼️ **圖片：** {image.url}")
@@ -1373,6 +1374,10 @@ class LLMCommands(commands.Cog):
             rerank_min_score=ASKAI_SETTINGS.rerank_min_score,
             rerank_gpu_wait_seconds=ASKAI_SETTINGS.rerank_gpu_wait_seconds,
             rerank_lease_seconds=ASKAI_SETTINGS.rerank_lease_seconds,
+            # 他接著問前幾題（「你第一題怎麼說」）時照問句的字挑不到：他最近問的照時間全帶
+            own_exchanges=OwnExchanges(asker_id=interaction.user.id,
+                                       window_seconds=ASKAI_SETTINGS.own_exchange_hours * 3600,
+                                       max_chars=ASKAI_SETTINGS.own_exchange_max_chars),
         )
         bot_id = getattr(getattr(interaction.client, "user", None), "id", None)
         participant_user_ids = _participant_ids(discord_context, skip=bot_id)
@@ -1554,6 +1559,8 @@ class LLMCommands(commands.Cog):
             today=today_label(datetime.now(APP_TZ), with_time=True),
             # Claude 的上限連思考一起算，至少要留 16K（ClaudeCall 的預設）
             max_tokens=inputs.claude.max_tokens if inputs.claude is not None else ASKAI_SETTINGS.answer_max_tokens,
+            # 本地模型寫滿上限要比全域的逾時久；交給 Hermes 的不看這個值
+            timeout=ASKAI_SETTINGS.answer_timeout_seconds,
         )
         if llm_result is None:
             return None

@@ -13,8 +13,9 @@
   - 給了長度上限、思考卻把上限用完還沒寫出答案：不用同樣的思考設定重跑（只會再想完一次），改成關掉思考、
     不帶工具、用已經查到的資料再答一次；仍沒答案才回「想太久」，不叫人把問題拆小。沒給上限的呼叫端不重答
   - 答案才開了頭就被上限切（結尾帶截斷註記，帶工具的路徑也會加）：一樣關掉思考再答一次；重答仍被切就照截斷的回答
-  - 這兩種重答都帶上撞到上限那次回應自己的思考最後一段（`_thought_tail`），當成最後一則 user 訊息、在不能再查的提醒之後；
-    別輪的思考不帶，那次沒有思考就不加
+  - 這兩種重答都帶上撞到上限那次回應自己的思考（`_thought_excerpt`），當成最後一則 user 訊息、在不能再查的提醒之後；
+    不太長就整段帶（前段已經想好的結論不能丟），太長留頭尾兩段、中間標略過；別輪的思考不帶，那次沒有思考就不加
+  - 呼叫端給的逾時交到每一次模型呼叫：工具輪的每一輪、關掉思考的重答
   - 查滿輪數的提醒文字由呼叫端給（沒給就用 /askai 那句）；呼叫端可以不要「改用不帶工具的呼叫」這條退路：
     第一次呼叫失敗照實回報、提醒後還要工具就回空字串（插話把空字串當沒話講）
   - 工具的使用規則只在有工具時接在系統提示詞後面；網路搜尋的指示知道這次有工具
@@ -42,8 +43,9 @@ if SRC_DIR not in sys.path:
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.client.http_client import LlmTimeoutError  # noqa: E402
-from services.llm_service import LLMAPIError, REASONING_TAIL_CHARS, TOOL_ROUNDS_NUDGE, TRUNCATED_NOTE  # noqa: E402
-from services.llm_service import CutThought, _thought_tail  # noqa: E402
+from services.llm_service import LLMAPIError, TOOL_ROUNDS_NUDGE, TRUNCATED_NOTE  # noqa: E402
+from services.llm_service import REASONING_NOTE_CHARS, REASONING_NOTE_HEAD_CHARS, THOUGHT_GAP_MARK  # noqa: E402
+from services.llm_service import CutThought, _thought_excerpt  # noqa: E402
 from llm.prompt.prompt_builder import PromptBundle  # noqa: E402
 from services.llm_service import CLAUDE_REPLIES, ChatMessageResult, ClaudeUnavailable, LLMService  # noqa: E402
 
@@ -566,9 +568,17 @@ class ThoughtTooLongTests(GenerateReplyToolTests):
         self.svc.chat_raw.assert_awaited_once()
 
 
-#: 撞到上限的思考：一行一百字，開頭的分析不該帶、最後一段（含結論）要帶
-LONG_THOUGHT = ("開頭的分析不用帶\n" + "".join(f"第{n:02d}行" + "想" * 95 + "\n" for n in range(40))
-                + "要回，不 PASS\n結論：認錯，兩萬八是逐月的")
+#: 前段就想好的結論
+EARLY_CONCLUSION = "結論：認錯，兩萬八是逐月的"
+#: 撞到上限的思考（沒超過整段帶的上限）：結論在前段，後段一直在想要不要查（一行一百字），尾段沒有結論
+LONG_THOUGHT = ("先算一次\n" + EARLY_CONCLUSION + "\n"
+                + "".join(f"第{n:02d}行要不要再查" + "想" * 91 + "\n" for n in range(130))
+                + "那就先查官方公告")
+
+
+def lines_thought(lines: int) -> str:
+    """一行一百字、共 `lines` 行的思考：第一行是結論，最後一行是收尾，中間每行標行號。"""
+    return EARLY_CONCLUSION + "\n" + "".join(f"第{n:03d}行" + "想" * 95 + "\n" for n in range(lines)) + "收尾：先查官方公告"
 
 
 def tail_in(note: str) -> str:
@@ -619,26 +629,58 @@ class CutThoughtRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(BUNDLE.messages, retry["messages"][:2], "原本的兩段不動")
         note = retry["messages"][-1]
         self.assertEqual("user", note["role"])
-        self.assertTrue(tail_in(note["content"]).endswith("結論：認錯，兩萬八是逐月的"))
-        self.assertNotIn("開頭的分析不用帶", note["content"])
+        self.assertIn(EARLY_CONCLUSION, tail_in(note["content"]), "前段想好的結論要帶到：只帶尾段時重答會推翻它")
+        self.assertEqual(LONG_THOUGHT, tail_in(note["content"]), "沒超過上限就整段帶")
+        self.assertNotIn(THOUGHT_GAP_MARK, note["content"])
         self.assertIn("沒想完", note["content"])
 
-    async def test_only_the_last_stretch_is_carried_starting_at_a_line(self):
-        thought = LONG_THOUGHT
-        tail = _thought_tail(thought)
+    async def test_a_thought_over_the_limit_keeps_the_head_and_the_tail(self):
+        raw_calls = self.raw_then(self.hits_the_cap(thought_too_long(), thought=lines_thought(200)), "照結論的回答")
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            await self.svc.generate_reply(prompt="深塔多久重置？", system="你是 bot", max_tokens=8192)
 
-        self.assertLessEqual(len(tail), REASONING_TAIL_CHARS)
-        self.assertGreater(len(tail), REASONING_TAIL_CHARS - 100)
-        self.assertTrue(thought.endswith(tail))
-        self.assertTrue(tail.startswith("第") and thought[-len(tail) - 1] == "\n", "從一行的開頭起，不從半行起")
+        carried = tail_in(raw_calls[1]["messages"][-1]["content"])
+        head, tail = carried.split(f"\n{THOUGHT_GAP_MARK}\n")
+        self.assertTrue(head.startswith(EARLY_CONCLUSION), "頭段從開頭起")
+        self.assertTrue(tail.endswith("收尾：先查官方公告"), "尾段到最後")
+        self.assertNotIn("第120行", carried, "中間略過")
+        self.assertLessEqual(len(head) + len(tail), REASONING_NOTE_CHARS)
+        self.assertGreater(len(head), len(tail), "頭段多留：結論通常在前段成形")
+
+    async def test_the_excerpt_cuts_at_line_breaks(self):
+        thought = lines_thought(200)
+        head, tail = _thought_excerpt(thought).split(f"\n{THOUGHT_GAP_MARK}\n")
+        self.assertTrue(thought.startswith(head + "\n"), "頭段停在一行的結尾，不停在半行")
+        self.assertTrue(tail.startswith("第") and thought.endswith("\n" + tail), "尾段從一行的開頭起，不從半行起")
+        self.assertGreater(len(head), REASONING_NOTE_HEAD_CHARS - 110)
         short = "想得不長\n結論：回"
-        self.assertEqual(short, _thought_tail(short), "沒超過上限就整段帶")
-        no_breaks = "想" * 3000
-        self.assertEqual(REASONING_TAIL_CHARS, len(_thought_tail(no_breaks)), "沒有換行就照字數切")
-        far_break = "想" * 1200 + "\n" + "想" * 1099
-        self.assertEqual(REASONING_TAIL_CHARS, len(_thought_tail(far_break)), "換行離得遠就不為了切齊丟掉一大段")
-        at_a_line = "前面\n" + "想" * 100 + "\n" + "想" * (REASONING_TAIL_CHARS - 104) + "\n結論"
-        self.assertEqual(at_a_line[-REASONING_TAIL_CHARS:], _thought_tail(at_a_line), "剛好切在行首就不丟第一行")
+        self.assertEqual(short, _thought_excerpt(short), "沒超過上限就整段帶")
+        no_breaks = "想" * (REASONING_NOTE_CHARS + 1)
+        head, tail = _thought_excerpt(no_breaks).split(f"\n{THOUGHT_GAP_MARK}\n")
+        self.assertEqual((REASONING_NOTE_HEAD_CHARS, REASONING_NOTE_CHARS - REASONING_NOTE_HEAD_CHARS),
+                         (len(head), len(tail)), "沒有換行就照字數切")
+        far = "想" * 5000 + "\n" + "想" * (REASONING_NOTE_CHARS - 5000)
+        head, tail = _thought_excerpt(far).split(f"\n{THOUGHT_GAP_MARK}\n")
+        self.assertEqual(REASONING_NOTE_HEAD_CHARS, len(head), "換行離得遠就不為了切齊丟掉一大段")
+
+    async def test_the_timeout_reaches_every_model_call_and_the_retry(self):
+        calls = {"n": 0}
+        seen = []
+        cap = self.hits_the_cap(thought_too_long())
+
+        async def chat_with_tools(**kwargs):
+            seen.append(kwargs.get("timeout"))
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return wants(call("c1"))
+            return await cap(**kwargs)
+
+        self.svc.chat_with_tools = chat_with_tools
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            await self.ask(FakeRunner(), max_tokens=8192, timeout=420)
+
+        self.assertEqual([420, 420], seen, "工具輪的每一輪")
+        self.assertEqual(420, self.svc.chat_raw.await_args.kwargs["timeout"], "關掉思考的重答")
 
     async def test_after_searching_the_thought_follows_the_reminder(self):
         calls = {"n": 0}
@@ -670,7 +712,7 @@ class CutThoughtRetryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual("完整的回答", result.reply)
         note = raw_calls[1]["messages"][-1]["content"]
-        self.assertTrue(tail_in(note).endswith("結論：認錯，兩萬八是逐月的"))
+        self.assertIn(EARLY_CONCLUSION, tail_in(note))
         self.assertIn("回答寫到一半", note)
         self.assertNotIn("沒想完", note, "思考已經寫完，不能說它沒想完")
 
@@ -751,7 +793,7 @@ class CutThoughtFromTheResponseTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual("照結論的回答", result.reply)
         self.assertIs(False, self.svc._build_chat_extra_body.call_args_list[1].kwargs["think"])
-        self.assertTrue(tail_in(self.sent(1)[-1]["content"]).endswith("結論：認錯，兩萬八是逐月的"))
+        self.assertEqual(LONG_THOUGHT, tail_in(self.sent(1)[-1]["content"]))
 
     async def test_an_earlier_round_s_thought_is_not_carried(self):
         self.svc._client.chat_completion.side_effect = [
@@ -776,7 +818,7 @@ class CutThoughtFromTheResponseTests(unittest.IsolatedAsyncioTestCase):
             await self.ask_with_tools()
 
         note = self.sent(2)[-1]["content"]
-        self.assertTrue(tail_in(note).endswith("結論：認錯，兩萬八是逐月的"))
+        self.assertEqual(LONG_THOUGHT, tail_in(note))
         self.assertNotIn("第一輪想先查", note)
 
     async def test_a_later_cap_without_a_thought_clears_the_earlier_one(self):

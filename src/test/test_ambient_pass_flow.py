@@ -2538,6 +2538,100 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message())
         self.assertEqual(["她在想甲還是乙"], self.debug_writes[-1]["reasoning"])
 
+    def test_a_round_without_thinking_is_marked_in_the_debug_log(self):
+        written = []
+        with mock.patch.object(ambient_reply, "_SETTINGS", ambient_reply._SETTINGS.model_copy(update={"debug_log": True})), \
+                mock.patch.object(ambient_reply, "get_or_create_file_logger",
+                                  lambda **_kw: SimpleNamespace(info=written.append)):
+            for reasoning in (["先想甲", ""], [""]):
+                ambient_reply._write_ambient_debug(trace_id="amb-1", prompt_record_log="P", outcome="reply",
+                                                   reply="好", reasoning=reasoning)
+        self.assertIn("先想甲\n---- (下一輪) ----\n(這一輪沒有思考)", written[0])
+        self.assertIn("---- thinking ----\n(無)\n", written[1])
+
+    # ── 思考想好不開口、輸出卻寫了話：照思考不送 ──
+    def _model_thinks(self, *thoughts, reply="我也覺得"):
+        """每次回應的思考依序收進 `collect_reasoning`（跟真的一樣，沒有思考的那次收空字串），最後回 `reply`。"""
+        async def think_then_answer(**_kwargs):
+            llm_service._REASONING_SINK.get().extend(thoughts)
+            return SimpleNamespace(reply=reply, error_kind=None, prompt_record_log="PROMPT")
+
+        self.llm.generate_reply = mock.AsyncMock(side_effect=think_then_answer)
+
+    def _fresh_round(self):
+        ambient_reply._PROC_STATE.clear()                  # 同一個測試跑好幾輪：每輪從沒插過話開始
+        self.tracker.update(last_ts=0.0, hour_count=0)
+
+    @staticmethod
+    def _sent(msg):
+        return msg.channel.send.await_count + msg.reply.await_count
+
+    def test_a_thought_that_settles_on_pass_keeps_her_quiet(self):
+        for thought in ("I already spoke and they moved on to their own topic.\n\nOutput: [PASS]",
+                        "No concrete hook, not my business → [PASS].",
+                        "照規則「對不上就別接」— [PASS]",
+                        "Final answer: [PASS]\n\nIt's between the two of them and I have nothing specific to add."):
+            with self.subTest(thought=thought[:30]):
+                self._fresh_round()
+                self._model_thinks(thought, reply="[I'll follow these instructions.]")
+                msg = _message()
+                with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                    self._run(msg)
+                self.assertEqual(0, self._sent(msg))
+                self.assertEqual("pass", self.debug_writes[-1]["outcome"])
+                self.assertTrue(any("思考的結論是不開口" in line and "trace=amb-" in line for line in logs.output))
+        self.record_interaction.assert_not_awaited()
+
+    def test_a_thought_that_hedged_or_changed_its_mind_still_speaks(self):
+        # 想過不開口，後面接著打草稿、檢查用字才定稿：記號離結尾太遠
+        drafting = ("Rule 4 says hold back → [PASS].\n"
+                    + "Still, there is a hook in #1, drafting the line and checking each word for tone. " * 5
+                    + "\n\nOutput the line.")
+        for thought in (drafting,
+                        "It's a question to the whole room, so I should respond, not [PASS].",
+                        "I'll reply instead of [PASS].",
+                        "這題大家都在問，不要 [PASS]。",
+                        "Should I just [PASS]?",
+                        "Final answer: [PASS]. Wait, actually he asked everyone. I'll answer."):
+            with self.subTest(thought=thought[:30]):
+                self._fresh_round()
+                self._model_thinks(thought)
+                msg = _message()
+                self._run(msg)
+                self.assertEqual(1, self._sent(msg))
+                self.assertEqual("reply", self.debug_writes[-1]["outcome"])
+
+    def test_only_the_thought_behind_the_answer_counts(self):
+        # 工具輪那次想著不開口、查完寫回答的那次決定要講：照講
+        self._model_thinks("Output: [PASS]", "Found it. Reply to the latest line.")
+        msg = _message()
+        self._run(msg)
+        self.assertEqual(1, self._sent(msg))
+        # 反過來：查之前想講、查完想好不開口
+        self._fresh_round()
+        self._model_thinks("Let me search first, then reply.", "Nothing relevant came back.\n\nFinal answer: [PASS]")
+        msg = _message()
+        self._run(msg)
+        self.assertEqual(0, self._sent(msg))
+
+    def test_an_answer_rewritten_without_thinking_is_sent(self):
+        # 想到上限被切、關掉思考重答：重答那次沒有思考，被切的那段沒想完，不拿來擋
+        self._model_thinks("He went back to his own topic.\n\nFinal answer: [PASS]", "")
+        msg = _message()
+        self._run(msg, directed=True, followup=True)
+        self.assertEqual(1, self._sent(msg))
+
+    def test_being_called_is_answered_even_if_she_thought_of_passing(self):
+        self._model_thinks("He is only teasing.\n\nFinal answer: [PASS]", reply="在啦。")
+        msg = _message()
+        self._run(msg, directed=True)
+        msg.reply.assert_awaited_once()
+        # 接續是她自己起的頭，不開口本來就可以：照思考不送
+        self._fresh_round()
+        msg = _message()
+        self._run(msg, directed=True, followup=True)
+        self.assertEqual(0, self._sent(msg))
+
     # ── 掛錯人檢查：她叫的人跟要掛的那則的發話者不同 ──
 
     def _named(self, mid, name, author_id):
