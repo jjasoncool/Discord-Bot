@@ -96,7 +96,9 @@ async def run_one(name: str, spec: dict, model: str) -> dict:
         max_tool_rounds=ambient_search.max_tool_rounds(),
         tool_nudge=ambient_search.NUDGE,
         tools_plain_fallback=False,
-        max_tokens=ambient_reply._SETTINGS.directed_max_tokens if spec["directed"] else None,
+        max_tokens=(ambient_reply._SETTINGS.directed_max_tokens if spec["directed"]
+                    else ambient_reply._SETTINGS.spontaneous_max_tokens),
+        retry_without_thinking=spec["directed"],
         reasoning_effort=switches.ambient_reasoning_effort(),
         reasoning_budget=None if spec["directed"] else switches.ambient_reasoning_budget(),
     )

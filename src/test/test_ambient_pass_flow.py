@@ -2149,9 +2149,7 @@ class PassFlowTests(unittest.TestCase):
     # ── 查詢工具、日期、長度上限 ──
     def test_without_search_tools_the_model_gets_no_tool_runner(self):
         self._run(_message())
-        kw = self._generate_kwargs()
-        self.assertIsNone(kw["tool_runner"])
-        self.assertIsNone(kw["max_tokens"], "自發插話不設輸出上限")
+        self.assertIsNone(self._generate_kwargs()["tool_runner"])
 
     def test_search_tools_are_handed_over_with_one_round_the_ambient_nudge_and_no_plain_fallback(self):
         self.search_tools = SimpleNamespace(mode="dry_run", tools=[{"function": {"name": "web_search"}}], instructions="規則")
@@ -2166,9 +2164,19 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message(), directed=True)
         self.assertRegex(self._generate_kwargs()["today"], r"^\d{4}-\d{2}-\d{2}（星期.）$")
 
-    def test_only_directed_replies_get_the_length_cap(self):
-        self._run(_message(), directed=True)
-        self.assertEqual(ambient_reply._SETTINGS.directed_max_tokens, self._generate_kwargs()["max_tokens"])
+    def _cap_sent(self, **how):
+        self.llm.generate_reply.reset_mock()
+        self._fresh_round()
+        self._run(_message(), **how)
+        kwargs = self._generate_kwargs()
+        return kwargs["max_tokens"], kwargs["retry_without_thinking"]
+
+    def test_called_replies_retry_without_thinking_and_spontaneous_ones_do_not(self):
+        settings = ambient_reply._SETTINGS
+        self.assertEqual((settings.directed_max_tokens, True), self._cap_sent(directed=True))
+        self.assertEqual((settings.directed_max_tokens, True), self._cap_sent(directed=True, followup=True))
+        self.assertEqual((settings.spontaneous_max_tokens, False), self._cap_sent())
+        self.assertGreater(settings.spontaneous_max_tokens, settings.directed_max_tokens)
 
     def _budget_sent(self, value, **how):
         self.llm.generate_reply.reset_mock()
@@ -2182,6 +2190,30 @@ class PassFlowTests(unittest.TestCase):
         self.assertIsNone(self._budget_sent(4000, directed=True))
         self.assertIsNone(self._budget_sent(4000, directed=True, followup=True))
         self.assertIsNone(self._budget_sent("off"))
+
+    def test_a_spontaneous_round_that_hits_the_cap_is_slow_and_keeps_its_thinking(self):
+        sent = []
+        owner_alerts.set_listener(sent.append)
+        thought = "Let me weigh #3 again. " * 50 + "Still undecided about the tone"
+
+        async def think_until_the_cap(**_kwargs):
+            llm_service._REASONING_SINK.get().append(thought)
+            return SimpleNamespace(reply=llm_service.THOUGHT_TOO_LONG_REPLY, error_kind="length",
+                                   error_detail="#2\n喔 你這個", prompt_record_log="PROMPT")
+
+        self.llm.generate_reply = mock.AsyncMock(side_effect=think_until_the_cap)
+        for _ in range(ambient_reply._SETTINGS.failure_alert_after + 1):
+            self._fresh_round()
+            msg = _message()
+            with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                self._run(msg)
+            self.assertEqual(0, self._sent(msg))
+        self.assertEqual("error:length", self.debug_writes[-1]["outcome"])
+        self.assertEqual([thought], self.debug_writes[-1]["reasoning"], "撞到上限那次的思考寫進紀錄檔")
+        self.assertIn("#2\n喔 你這個", self.debug_writes[-1]["reply"], "寫到一半的回答也記")
+        self.assertTrue(any("撞到輸出上限" in line for line in logs.output))
+        self.assertEqual(0, ambient_reply.failure_status()[0], "太慢不算失敗")
+        self.assertEqual([], sent, "不通知群主")
 
     def test_a_leaked_tool_call_is_never_sent(self):
         self._model_says('<tool_call>{"name": "web_search"}</tool_call>')

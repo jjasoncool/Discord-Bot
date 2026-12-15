@@ -557,7 +557,8 @@ class GenerateReplyResult:
     error_kind: Optional[str] = None
     #: 錯誤的細節。Claude 額度不夠時是哪個上限：`user` 那位乾爹這期的、`user_today` 放寬期間今天的、`pool` 這期總額、
     #: `nightly` 今天夜間工作的。
-    #: API 失敗時是錯誤種類，拒答時是類別。`http_error` 是後端回的狀態碼：4xx 是這個請求本身不被收，再送一樣失敗
+    #: API 失敗時是錯誤種類，拒答時是類別。`http_error` 是後端回的狀態碼：4xx 是這個請求本身不被收，再送一樣失敗。
+    #: `length` 而呼叫端不重答（`retry_without_thinking=False`）時是寫到一半被切的回答，什麼都沒寫出來是 None
     error_detail: Optional[str] = None
 
     def __iter__(self):
@@ -1977,6 +1978,7 @@ class LLMService:
         today: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         reasoning_budget: Optional[int] = None,
+        retry_without_thinking: bool = True,
     ) -> "GenerateReplyResult":
         """組 prompt、呼叫模型（可帶工具輪），錯誤換成給人看的 ⚠️ 字串與 `error_kind`；/askai、插話、日記、印象審核都走這裡。
         回傳的前兩個欄位可以直接拆（`reply, log = await generate_reply(...)`）。
@@ -1999,7 +2001,10 @@ class LLMService:
 
         想太久的補救：呼叫端給了 `max_tokens`、模型開著思考卻想到上限還沒答（或回答寫到一半被切），就關掉思考、不帶工具、
         用已經查到的資料再答一次，同樣的設定重跑只會再想完一次。那次的思考有寫東西就一起帶進去（`_cut_thought_note`）。
-        仍沒有答案才回「想太久」，重答仍被切就照截斷的回答。沒給上限的呼叫端不會走到這裡。"""
+        仍沒有答案才回「想太久」，重答仍被切就照截斷的回答。沒給上限的呼叫端不會走到這裡。
+        `retry_without_thinking=False`：不重答，兩種撞到上限都回「想太久」（`length`），寫到一半被切的回答放 `error_detail`。
+        撞到上限那次的思考照樣收進 `collect_reasoning`、尾段記進 anomaly log。插話的自發輪這樣用：沒人在等這句，重答只是
+        多佔顯示卡。"""
         use_tools = tool_runner is not None and bool(tool_runner.tools)
         bundle = self.prompt_bundle(
             prompt,
@@ -2100,8 +2105,18 @@ class LLMService:
             return GenerateReplyResult(reply=reply, prompt_record_log=record_log(transcript), messages_sent=messages,
                                        error_kind=None)
 
+        def thought_too_long(messages: list[dict[str, object]], transcript: list[str],
+                             written: Optional[str] = None) -> GenerateReplyResult:
+            return GenerateReplyResult(reply=THOUGHT_TOO_LONG_REPLY, prompt_record_log=record_log(transcript),
+                                       messages_sent=messages, error_kind="length", error_detail=written)
+
         try:
             reply, final_messages, transcript = await answer(sent_messages)
+            if reply.endswith(TRUNCATED_NOTE) and target_think and max_tokens is not None and not retry_without_thinking:
+                written = reply.removesuffix(TRUNCATED_NOTE).strip()
+                logger.warning("LLM 回答被長度上限切斷 trace=%s：呼叫端不重答，當想太久（切在：%r）",
+                               trace_label, written[-120:])
+                return thought_too_long(final_messages, transcript, written)
             if reply.endswith(TRUNCATED_NOTE) and target_think and max_tokens is not None:
                 # 想到快用完上限才開始寫、答案被切到一半：和「什麼都沒寫出來」用同一個補救
                 logger.warning("LLM 回答被長度上限切斷 trace=%s：關掉思考再答一次", trace_label)
@@ -2152,19 +2167,14 @@ class LLMService:
             if exc.kind == "length":
                 logger.warning("LLM 回答超過長度上限且沒有內容 trace=%s detail=%s", trace_label, exc.detail)
                 retry_messages = list(progress) or list(sent_messages)
-                if target_think and max_tokens is not None:
+                if target_think and max_tokens is not None and retry_without_thinking:
                     try:
                         reply = await without_thinking(retry_messages, answer_started=False)
                         logger.info("LLM 關掉思考重答 trace=%s：有回答", trace_label)
                         return finished(reply, retry_messages, transcript_so_far)
                     except (LLMAPIError, LlmTimeoutError, LlmConnectionError) as retry_exc:
                         logger.warning("LLM 關掉思考重答仍失敗 trace=%s：%s", trace_label, retry_exc)
-                return GenerateReplyResult(
-                    reply=THOUGHT_TOO_LONG_REPLY,
-                    prompt_record_log=record_log(transcript_so_far),
-                    messages_sent=retry_messages,
-                    error_kind="length",
-                )
+                return thought_too_long(retry_messages, transcript_so_far)
             # 丟的地方都帶 kind，沒帶時退回 unknown_format，留個安全網
             kind = exc.kind or "unknown_format"
             logger.error("LLM 回應格式異常 trace=%s kind=%s detail=%s", trace_label, kind, exc.detail)

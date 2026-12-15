@@ -33,8 +33,9 @@
   （system 段一變整份快取都可能重讀）。輸出夾著工具呼叫的原文一律當 [PASS]，不會貼進群裡。
 - 自發與接續時，寫出回答的那次思考想好的是不開口、輸出卻寫了話，照思考當 [PASS]（`_thought_settles_on_pass`）；
   被 @／reply 不套用（規則要她一定回），被思考預算切掉的思考也不套用（沒想完）。
-- 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
-  自發插話可帶思考預算（開關 `ambient_reasoning_budget`），被點名不帶。
+- 被 @、接續時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）。自發插話的上限較寬，撞到或逾時就
+  略過這輪、不重答（沒人在等）；撞到上限那次的思考照樣寫進紀錄檔。自發插話可帶思考預算（開關 `ambient_reasoning_budget`），
+  被點名不帶。
 - 生成失敗那一輪就略過、不重試；連續失敗到 `failure_alert_after` 輪通知群主一次，成功一次就解除（逾時與撞長度上限不算）。
 - 回覆超過 Discord 一則的上限：被點名（含接續）切成幾則接著發，有人在等這個回答、長度已有輸出上限擋著；只有第一則
   掛回覆，來源小字在最後一則；插話紀錄（按讚、接話）照第一則，她講完話的時刻照最後一則（`_fetch_after` 才補抓得到
@@ -2244,11 +2245,16 @@ async def _generate(
 
     # 把完整 prompt（含三層 context）寫進 ambient_prompt.txt，reply/pass/error 都記，方便 debug
     # （reply 記模型原樣輸出＝含 `#N`，才看得出它到底選了哪一條線、選得對不對；思考內容看得出它把誰當成誰）
+    # 自發輪撞到上限不重答時，寫到一半的回答也記：看得出她是在打草稿還是在繞圈
+    written = getattr(result, "error_detail", None) if result.error_kind == "length" and not directed else None
     _write_ambient_debug(
-        trace_id=inputs.trace_id, prompt_record_log=result.prompt_record_log,
-        outcome=outcome, reply=raw_reply, reasoning=thoughts,
+        trace_id=inputs.trace_id, prompt_record_log=result.prompt_record_log, outcome=outcome,
+        reply=f"{raw_reply}\n---- 寫到一半被切的回答 ----\n{written}" if written else raw_reply, reasoning=thoughts,
     )
-    if result.error_kind:
+    if result.error_kind == "length" and not directed:
+        logger.info("ambient 自發插話撞到輸出上限 %d，這輪略過、不重答 trace=%s 思考 %d 字（全文在 ambient_prompt.txt）",
+                    _SETTINGS.spontaneous_max_tokens, inputs.trace_id, len(thought))
+    elif result.error_kind:
         logger.info("ambient 生成失敗 kind=%s trace=%s，略過", result.error_kind, inputs.trace_id)
     _note_generation(result.error_kind, getattr(result, "error_detail", None), ambient_model)
     return outcome, line_choice, reply
@@ -2384,8 +2390,9 @@ async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
         max_tool_rounds=ambient_search.max_tool_rounds(),
         tool_nudge=ambient_search.NUDGE,
         tools_plain_fallback=False,
-        # 被 @ 時給輸出上限：想太久撞到就關掉思考再答一次，點名的人一定收得到回覆
-        max_tokens=_SETTINGS.directed_max_tokens if directed else None,
+        # 被點名（含接續）撞到上限就關掉思考再答一次，點名的人一定收得到回覆；自發的上限較寬，撞到就略過這輪
+        max_tokens=_SETTINGS.directed_max_tokens if directed else _SETTINGS.spontaneous_max_tokens,
+        retry_without_thinking=directed,
         reasoning_budget=None if directed else switches.ambient_reasoning_budget(),
     )
 
