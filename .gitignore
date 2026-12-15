@@ -38,3 +38,6 @@ src/llm/retrievers/eval/reports/
 # 網路搜尋評估：考卷取自群友實際問過的查詢，報告含搜到的網址與摘要，兩個資料夾都不進版控
 src/llm/retrievers/web/eval/private/
 src/llm/retrievers/web/eval/reports/
+# /askai 多輪評估：劇本、標準答案、頻道快照有群友的名字與聊天，輸出含整段 prompt 與回答，兩個資料夾都不進版控
+src/scripts/askai_eval/private/
+src/scripts/askai_eval/reports/

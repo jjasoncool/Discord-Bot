@@ -2262,7 +2262,8 @@ RULES = [
         name="嵌入算不算貼成網址的圖只認一次：預覽那邊讓出來、收圖那邊卻認不得，就會收兩次或漏收",
         finder=_find_picture_embed_checks,
         canonical="llm.preprocess.vision_image.is_linked_picture(msg, embed)",
-        allowed={"llm/preprocess/vision_image.py"},
+        # /askai 評估腳本照快照造假的 Tenor 嵌入（種類 gifv），不是在認種類
+        allowed={"llm/preprocess/vision_image.py", "scripts/askai_eval/harness.py"},
     ),
     Rule(
         name="推特 GIF 的轉檔網址怎麼認、抓那支 mp4 時每一跳放哪些網址只有一份（轉檔網址是群友寫的，各認各的就可能有一份"
