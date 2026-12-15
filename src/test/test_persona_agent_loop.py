@@ -2,7 +2,8 @@
 agent 是黑箱，它回的狀態是除錯與算失敗率唯一的依據。
 
 守的底線：
-  - 各種模型行為都收斂成明確的狀態（ok、max_steps、rejected_schema、context_exceeded、error）
+  - 各種模型行為都收斂成明確的狀態（ok、max_steps、no_tools、rejected_schema、context_exceeded、timeout、error）
+  - 收集步與產出步都帶輸出上限；第 1 步不叫工具重叫一次，再不叫就不進產出
   - 例外也收斂成狀態、不往外拋：批次裡一個人失敗不能波及其他人
   - 工具結果用 `role:"tool"`＋正確的 `tool_call_id` 回填，不然模型接不上
   - 收集階段一律不思考：選下一個工具是機械決策，選項已被 schema 限死
@@ -24,7 +25,8 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
-from llm.persona.agent import agent, tools  # noqa: E402
+from llm.client.http_client import LlmTimeoutError  # noqa: E402
+from llm.persona.agent import agent, store, tools  # noqa: E402
 from services.llm_service import ChatMessageResult  # noqa: E402
 
 ALICE = "1001"
@@ -49,6 +51,11 @@ def says(content="", tool_calls=None):
         content=content, tool_calls=tool_calls or [],
         finish_reason="tool_calls" if tool_calls else "stop", usage={},
     )
+
+
+def reads():
+    """收集的一步：叫一次工具。第 1 步沒叫工具會被重叫、再不叫就收掉，要進產出的腳本從這步開始。"""
+    return says(tool_calls=[tool_call("get_messages", '{"user_id": "1001"}')])
 
 
 class FakeService:
@@ -115,7 +122,7 @@ class HappyPathTests(unittest.TestCase):
 
     def test_final_step_gets_a_longer_timeout(self):
         """產出步驟若開 thinking 會吐數千推理 token，300 秒預設不夠。"""
-        svc = FakeService([says("夠了"), says(VALID_DIFF)])
+        svc = FakeService([reads(), says("夠了"), says(VALID_DIFF)])
         run(svc)
         self.assertEqual(svc.calls[-1]["timeout"], agent.FINAL_TIMEOUT_SECONDS)
         self.assertNotIn("timeout", svc.calls[0])
@@ -172,11 +179,12 @@ class GuardrailTests(unittest.TestCase):
         self.assertIn("已達上限", svc.calls[-1]["messages"][-1]["content"])
 
     def test_unparsable_final_output_is_rejected(self):
-        svc = FakeService([says("夠了"), says("這不是 JSON")])
+        svc = FakeService([reads(), says("夠了"), says("這不是 JSON")])
         result = run(svc)
         self.assertEqual(result.status, "rejected_schema")
         self.assertIsNone(result.diff)
         self.assertIn("JSON", result.error)
+        self.assertNotIn("輸出上限", result.error, "沒撞上限的不能標成被截斷")
 
     def test_llm_failure_becomes_status_not_exception(self):
         svc = FakeService([RuntimeError("backend wedged")])
@@ -184,6 +192,75 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(result.status, "error")
         self.assertIn("RuntimeError", result.error)
         self.assertGreaterEqual(result.duration_ms, 0)
+
+
+class OutputCapTests(unittest.TestCase):
+    """兩種步驟都帶輸出上限：沒有上限時，寫個不停的那次要跑到逾時才放棄、白佔顯示卡。"""
+
+    def test_each_step_sends_its_cap(self):
+        svc = FakeService([reads(), says("夠了"), says(VALID_DIFF)])
+        run(svc)
+        self.assertEqual([c["max_tokens"] for c in svc.calls[:-1]], [agent.COLLECT_MAX_TOKENS] * 2)
+        self.assertEqual(svc.calls[-1]["max_tokens"], agent.FINAL_MAX_TOKENS)
+
+    def test_output_cut_at_the_cap_is_rejected_without_a_retry(self):
+        """寫到上限的 JSON 被截斷：記成解析失敗、不重答；log 要留結尾，才看得出在哪裡打轉。"""
+        cut = ChatMessageResult(
+            content='{"user_id": "1001", "changes": [' + '{"note": "又說一次"},' * 400 + '{"note": "寫到這裡被切',
+            tool_calls=[], finish_reason="length", usage={},
+        )
+        svc = FakeService([reads(), says("夠了"), cut])
+        with self.assertLogs(agent.logger, "ERROR") as logs:
+            result = run(svc)
+        self.assertEqual(result.status, "rejected_schema")
+        self.assertIsNone(result.diff)
+        self.assertIn("輸出上限", result.error)
+        self.assertEqual(len(svc.calls), 3, "撞到上限不重答")
+        line = next(m for m in logs.output if "解析失敗" in m)
+        self.assertIn('"changes": [', line, "開頭")
+        self.assertIn("寫到這裡被切", line, "結尾")
+
+
+class FirstStepWithoutToolsTests(unittest.TestCase):
+    """第 1 步就不叫工具：手上沒有任何資料，進產出也寫不出版本，只是白跑一次最長的那步。"""
+
+    def test_first_step_is_asked_once_more(self):
+        svc = FakeService([says("我直接回答"), reads(), says("夠了"), says(VALID_DIFF)])
+        result = run(svc)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(svc.calls[1]["messages"], svc.calls[0]["messages"],
+                         "重叫的是同一步，沒叫工具的那次回答不接上去")
+
+    def test_still_no_tools_stops_before_producing(self):
+        svc = FakeService([says("我直接回答"), says("還是直接回答")])
+        result = run(svc)
+        self.assertEqual(result.status, "no_tools")
+        self.assertIsNone(result.diff)
+        self.assertEqual(len(svc.calls), 2)
+        self.assertFalse(any("response_format" in c for c in svc.calls), "不進產出")
+        self.assertTrue(store._is_failure(result.status, None), "算失敗：一直這樣的人才會被隔離、浮出來")
+
+    def test_later_steps_are_not_asked_again(self):
+        svc = FakeService([reads(), says("夠了"), says(VALID_DIFF)])
+        result = run(svc)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(len(svc.calls), 3, "第 2 步之後不叫工具就是看夠了，直接產出")
+
+
+class TimeoutTests(unittest.TestCase):
+    """逾時自成一種狀態（連續失敗不算它，見 store 的測試），是預期中的失敗、不印 traceback。"""
+
+    def test_timeout_in_either_phase(self):
+        timed_out = LlmTimeoutError("POST /chat/completions timed out")
+        for phase, script in (("收集", [timed_out]), ("產出", [reads(), says("夠了"), timed_out])):
+            with self.subTest(phase=phase):
+                with self.assertLogs(agent.logger, "INFO") as logs:
+                    result = run(FakeService(script))
+                self.assertEqual(result.status, store.TIMEOUT)
+                self.assertIn("LlmTimeoutError", result.error)
+                self.assertIsNone(result.diff)
+                self.assertFalse(any(r.exc_info for r in logs.records), "不印 traceback")
 
 
 class ContextExceededTests(unittest.TestCase):
@@ -198,7 +275,7 @@ class ContextExceededTests(unittest.TestCase):
         detail = '{"error": {"message": "Context size has been exceeded."}}'
 
     def test_context_error_becomes_its_own_status(self):
-        svc = FakeService([says("夠了"), self.ContextError("HTTP 500")])
+        svc = FakeService([reads(), says("夠了"), self.ContextError("HTTP 500")])
         result = run(svc)
         self.assertEqual(result.status, "context_exceeded")
         self.assertIsNone(result.diff, "不得產出降級結果")
@@ -215,7 +292,7 @@ class ContextExceededTests(unittest.TestCase):
 
     def test_fixed_overhead_counted_in_budget(self):
         """工具宣告每次呼叫都重送，不計入會系統性低估約 1,500 token。"""
-        svc = FakeService([says("夠了"), says(VALID_DIFF)])
+        svc = FakeService([reads(), says("夠了"), says(VALID_DIFF)])
         result = run(svc)
         self.assertGreater(result.estimated_tokens, 800,
                            "起始預算至少要含 system prompt + 工具宣告")
@@ -345,24 +422,29 @@ class ThinkingBudgetTests(unittest.TestCase):
         """
         from services.llm_service import LLMAPIError
 
-        svc = FakeService([
-            says("夠了"),
-            LLMAPIError("空 content 且無 tool_calls", kind="empty_content"),
-            says(VALID_DIFF),
-        ])
-        with mock.patch.object(agent, "FINAL_STEP_THINKING", True):
-            result = run(svc)
-        self.assertEqual(result.status, "ok")
-        self.assertTrue(result.thinking_exhausted, "必須標記，評測時要分開看")
-        self.assertIsNotNone(result.diff)
-        self.assertIs(svc.calls[-1]["think"], False, "重試要關掉 thinking")
-        self.assertIs(svc.calls[-2]["think"], True, "第一次仍要開 thinking")
+        # 想光的是 context 時服務層回 empty_content，想光的是輸出上限時回 length
+        for kind in ("empty_content", "length"):
+            with self.subTest(kind=kind):
+                svc = FakeService([
+                    reads(),
+                    says("夠了"),
+                    LLMAPIError("沒有產出內容", kind=kind),
+                    says(VALID_DIFF),
+                ])
+                with mock.patch.object(agent, "FINAL_STEP_THINKING", True):
+                    result = run(svc)
+                self.assertEqual(result.status, "ok")
+                self.assertTrue(result.thinking_exhausted, "必須標記，評測時要分開看")
+                self.assertIsNotNone(result.diff)
+                self.assertIs(svc.calls[-1]["think"], False, "重試要關掉 thinking")
+                self.assertIs(svc.calls[-2]["think"], True, "第一次仍要開 thinking")
 
     def test_empty_content_is_a_real_error_when_thinking_is_off(self):
         """thinking 本來就關著還空 content → 是真的異常，不該吞掉當成「想太久」。"""
         from services.llm_service import LLMAPIError
 
         svc = FakeService([
+            reads(),
             says("夠了"),
             LLMAPIError("空 content 且無 tool_calls", kind="empty_content"),
         ])
@@ -373,7 +455,7 @@ class ThinkingBudgetTests(unittest.TestCase):
     def test_other_api_errors_are_not_retried(self):
         from services.llm_service import LLMAPIError
 
-        svc = FakeService([says("夠了"), LLMAPIError("無 choices", kind="no_choices")])
+        svc = FakeService([reads(), says("夠了"), LLMAPIError("無 choices", kind="no_choices")])
         result = run(svc)
         self.assertEqual(result.status, "error")
         self.assertFalse(result.thinking_exhausted)

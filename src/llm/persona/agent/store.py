@@ -164,9 +164,20 @@ _NON_FAILURE_SKIPS = ("confidence=low",)
 #: 最近幾筆永遠是它、隔離解不開；算成成功又等於隔天就放行。
 QUARANTINED = "quarantined"
 
+#: 叫模型逾時的那列。也不算失敗、不打斷連續失敗：兩步都有輸出上限，寫個不停的先撞上限、記成
+#: rejected_schema 照算；還會逾時的多半是後端慢或卡住，跟這個人的資料無關，降預算救不了。
+#: 算成功又會把之前真的失敗歸零。
+TIMEOUT = "timeout"
+#: 逾時還記成 error 的舊紀錄，錯誤欄以例外名稱開頭；一樣不算
+_OLD_TIMEOUT_ERROR = "LlmTimeoutError%"
+
 
 def _is_failure(status: str, skip_reason: Optional[str]) -> bool:
-    """這一次執行算不算失敗（用於連續失敗計數；隔離那列不經過這裡，見 `failure_streak`）。"""
+    """這一次執行算不算失敗（用於連續失敗計數；隔離與逾時那列不經過這裡，見 `failure_streak`）。
+
+    狀態不是 ok 就算，寫成了版本也一樣（用滿步數照樣產出、寫入，仍算）；ok 但沒寫成版本的，
+    原因不是資料不足（`_NON_FAILURE_SKIPS`）才算。
+    """
     if status != "ok":
         return True
     if not skip_reason:
@@ -176,30 +187,32 @@ def _is_failure(status: str, skip_reason: Optional[str]) -> bool:
 
 @dataclass(frozen=True)
 class FailureStreak:
-    """最近連續幾次真的跑了卻沒寫成版本，與其中最近那次的時間（沒有連續失敗時是 None）。"""
+    """最近連續幾次算失敗的執行（`_is_failure`），與其中最近那次的時間（沒有連續失敗時是 None）。"""
 
     count: int = 0
     last_failed_at: Optional[datetime] = None
 
 
 def failure_streak(guild_id: int, author_id: str, *, look_back: int = 5) -> FailureStreak:
-    """數最近連續幾次沒有成功寫入版本，只看真的跑過的（隔離那列在 SQL 就排除）。
+    """數最近連續幾次算失敗（`_is_failure`），隔離與逾時那列在 SQL 就排除。
 
     給「漸進降級 + 隔離」用：連續失敗越多次就把預算調得越保守，超過門檻就跳過並
     列進維運報告。**重點不是省 GPU（一人一晚約 3 分鐘），是避免沉默失敗**——
     某個人永遠跑不成而沒人知道，才是真正的損害。最近那次失敗的時間給呼叫端算隔離到哪天。
 
-    隔離那列要在 SQL 排除、不能讀出來再跳過：`LIMIT` 會被它佔滿，隔離幾晚之後
-    最近幾筆全是它，數出來變成 0。
+    隔離與逾時那列要在 SQL 排除、不能讀出來再跳過：`LIMIT` 會被它們佔滿，隔離幾晚之後
+    最近幾筆全是隔離那列，數出來變成 0。
     """
     sql = f"""
         SELECT status, skip_reason, created_at FROM {RUNS_TABLE}
-        WHERE guild_id = %s AND author_id = %s AND status <> %s
+        WHERE guild_id = %s AND author_id = %s AND status NOT IN %s
+          AND NOT (status = 'error' AND coalesce(error, '') LIKE %s)
         ORDER BY created_at DESC LIMIT %s
     """
     try:
         with LLMServiceSettings().pgvector_cursor() as cur:
-            cur.execute(sql, (str(guild_id), str(author_id), QUARANTINED, look_back))
+            cur.execute(sql, (str(guild_id), str(author_id), (QUARANTINED, TIMEOUT),
+                              _OLD_TIMEOUT_ERROR, look_back))
             rows = cur.fetchall()
     except Exception as exc:
         logger.warning("讀取連續失敗次數失敗（視為 0）：%s", exc)

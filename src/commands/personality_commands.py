@@ -235,7 +235,7 @@ class PersonalityCommands(commands.Cog):
                 f"```\n{tool_lines[:1200]}\n```"
             )
             if run.thinking_exhausted:
-                summary += "\n⚠️ thinking 把 context 用光，本次未經深思（品質要打折看）"
+                summary += "\n⚠️ thinking 把 context 或輸出上限想光，本次未經深思（品質要打折看）"
             details = ""
             if validated is not None:
                 summary += (

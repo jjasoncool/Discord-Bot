@@ -4,7 +4,7 @@
 守的底線：
   - 欄位、佔位符、參數三者數量一致；隔離路徑叫 `record_run` 時必填參數一個不漏
   - 序列化失敗只丟那個欄位，不賠掉整列（整列沒寫，連續失敗數不到、隔離永遠不觸發）
-  - 連續失敗只數真的跑過的（隔離那列不算），隔離滿幾天自動再試一次
+  - 連續失敗只數真的跑過的（隔離那列不算），逾時也不算，隔離滿幾天自動再試一次
   - 讀上一版失敗要往外丟（當成沒有舊版本會寫出殘缺版本）；空描述不寫進版本表（下一晚會以空白為基準）
 
 同檔另有沒寫成版本的內容、證據歷史幾組。資料庫換成只記下 SQL 與參數的假游標。
@@ -278,11 +278,25 @@ class FailureStreakTests(unittest.TestCase):
         with _patch_cursor(cur):
             return store.failure_streak(GUILD, ALICE), cur
 
-    def test_quarantine_rows_are_left_out_of_the_query(self):
-        """要在 SQL 排除：讀出來再跳過的話 LIMIT 會被隔離那幾列佔滿。"""
+    def test_quarantine_and_timeout_rows_are_left_out_of_the_query(self):
+        """要在 SQL 排除：讀出來再跳過的話 LIMIT 會被那幾列佔滿。
+        逾時不算：多半是後端慢或卡住，跟這個人的資料無關，降預算救不了。"""
         _, cur = self._streak([])
-        self.assertIn(store.QUARANTINED, cur.params)
-        self.assertIn("status <>", cur.sql)
+        self.assertIn((store.QUARANTINED, store.TIMEOUT), cur.params)
+        self.assertIn("status NOT IN", cur.sql)
+
+    def test_timeouts_recorded_as_error_are_left_out_too(self):
+        """舊紀錄的逾時記成 error、錯誤欄以例外名稱開頭：照錯誤欄認出來，一樣不算。"""
+        _, cur = self._streak([])
+        self.assertIn("LlmTimeoutError%", cur.params)
+        self.assertRegex(cur.sql, r"NOT \(status = 'error' AND coalesce\(error, ''\) LIKE %s\)")
+
+    def test_placeholders_line_up_with_params(self):
+        """參數順序錯了，正式庫的查詢會出錯、被吞成 0：降預算與隔離整個悄悄失效。"""
+        _, cur = self._streak([])
+        self.assertEqual(cur.sql.count("%s"), len(cur.params))
+        self.assertEqual(cur.params,
+                         (str(GUILD), ALICE, (store.QUARANTINED, store.TIMEOUT), "LlmTimeoutError%", 5))
 
     def test_streak_carries_the_newest_failure_time(self):
         rows = [("error", None, self.NOW - timedelta(days=d)) for d in (10, 11, 12)]
