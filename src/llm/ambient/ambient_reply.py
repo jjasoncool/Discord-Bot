@@ -31,6 +31,8 @@
 - 模型判定被惡意辱罵：不回文字、按表情、記仇；標記夾在文字裡則整則不送。
 - 查詢工具（`ambient_search`）三種來源都給同一份宣告與規則，提示詞快取才穩；今天的日期放 user 段、不放 system 段
   （system 段一變整份快取都可能重讀）。輸出夾著工具呼叫的原文一律當 [PASS]，不會貼進群裡。
+- 自發與接續時，寫出回答的那次思考想好的是不開口、輸出卻寫了話，照思考當 [PASS]（`_thought_settles_on_pass`）；
+  被 @／reply 不套用（規則要她一定回）。
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
 - 生成失敗那一輪就略過、不重試；連續失敗到 `failure_alert_after` 輪通知群主一次，成功一次就解除（逾時與撞長度上限不算）。
 - 回覆超過 Discord 一則的上限：被點名（含接續）切成幾則接著發，有人在等這個回答、長度已有輸出上限擋著；只有第一則
@@ -285,7 +287,9 @@ def _write_ambient_debug(
             backup_count=_SETTINGS.debug_log_backup_count,
         )
         line = "=" * 24
-        thinking = "\n---- (下一輪) ----\n".join(reasoning or []) or "(無)"
+        rounds = reasoning or []
+        thinking = ("\n---- (下一輪) ----\n".join(t or "(這一輪沒有思考)" for t in rounds)
+                    if any(rounds) else "(無)")
         dbg.info(
             f"\n{line} AMBIENT trace={trace_id} outcome={outcome} {line}\n"
             f"{prompt_record_log}\n"
@@ -1664,6 +1668,44 @@ def _is_silence(reply: str, sentinel: str) -> bool:
     return reply.strip().strip("。．.!！?？ ").lower() == "pass"
 
 
+#: 思考最後一個 [PASS] 之後不超過這麼多字，才算想好的結論是不開口：想完的多半停在記號上（「Output: [PASS]」）或再補一兩句
+#: 理由；想過不開口、後來改成要講的，後面都接著打草稿、檢查用字，離結尾上千字
+_THOUGHT_PASS_TAIL_CHARS = 300
+#: 記號那一句往前看這麼多字找否定與條件
+_THOUGHT_PASS_LOOKBACK = 40
+#: 句子的邊界；箭頭與破折號也算：「no hook → [PASS]」「…就別接 — [PASS]」前面是理由，裡面的 no、別不是在否定 [PASS]
+_THOUGHT_CLAUSE_END = re.compile(r"[.!?。！？;；\n—–]|→|->|⇒")
+#: 記號同一句裡出現就不算結論：否定、條件、二選一（「not [PASS]」「instead of [PASS]」「否則 [PASS]」「[PASS] or reply」）
+_THOUGHT_PASS_HEDGE = re.compile(
+    r"\b(?:not|no|never|cannot|instead\s+of|rather\s+than|without|if|unless|otherwise|else|whether|or|avoid)\b|n't\b"
+    r"|不要|不用|不必|別|别|而不是|而非|與其|如果|若是|否則|要不然|或",
+    re.IGNORECASE)
+#: 記號後面出現就是又改了主意（「[PASS]. Wait, actually…」）
+_THOUGHT_CHANGED_MIND = re.compile(r"\b(?:wait|actually|but|however|reconsider|instead|hmm)\b|等等|不過|但是|其實|改成|改口",
+                                   re.IGNORECASE)
+
+
+def _thought_settles_on_pass(thought: str) -> bool:
+    """這次回應的思考，最後想好的是不是不開口（[PASS]）。
+
+    模型偶爾在思考裡想好不開口，輸出卻寫了一句話（照抄規則的「[I'll follow these instructions.]」、或想到一半的草稿），
+    只看輸出就會貼進群裡。判斷刻意保守，只認想完的結論：最後一個記號（同 `_PASS_SENTINEL_RE`）要離結尾
+    `_THOUGHT_PASS_TAIL_CHARS` 字內、那一句不是問句、同一句裡沒有否定或條件、記號後面沒有改主意的字。"""
+    marks = list(_PASS_SENTINEL_RE.finditer(thought or ""))
+    if not marks:
+        return False
+    mark = marks[-1]
+    after = thought[mark.end():]
+    if len(after.strip()) > _THOUGHT_PASS_TAIL_CHARS or _THOUGHT_CHANGED_MIND.search(after):
+        return False
+    before = _THOUGHT_CLAUSE_END.split(thought[max(0, mark.start() - _THOUGHT_PASS_LOOKBACK):mark.start()])[-1]
+    end = _THOUGHT_CLAUSE_END.search(after)
+    rest = after[:end.start()] if end else after
+    if end is not None and end.group() in "?？":
+        return False
+    return not (_THOUGHT_PASS_HEDGE.search(before) or _THOUGHT_PASS_HEDGE.search(rest))
+
+
 def _message_text(message: discord.Message) -> str:
     """最新這則訊息給模型看的文字：貼圖、自訂表情、@ 都轉成看得懂的字。
 
@@ -1779,7 +1821,7 @@ async def _run_one_ambient_pass(
     inputs = await _gather_inputs(bot, message, directed, followup, gate, stripped, has_image, ambient_model)
     if inputs is None:
         return
-    outcome, line_choice, reply = await _generate(inputs, ambient_model, directed)
+    outcome, line_choice, reply = await _generate(inputs, ambient_model, directed, followup=followup)
     # 夜間資料庫的候選：這次查過、而且在她看到的訊息裡原樣出現的詞（不管最後有沒有開口：查了就代表群裡在講）
     ambient_knowledge.collect_lookups(ambient_search.looked_up(getattr(inputs.search_tools, "records", None)),
                                       _newest_first(message, inputs.thread_map), guild=message.guild)
@@ -2124,9 +2166,16 @@ def _frame_latest(
     return prompt_text, chat_context, None
 
 
-async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tuple[str, Optional[int], str]:
+async def _generate(
+    inputs: _Inputs, ambient_model: str, directed: bool, *, followup: bool = False,
+) -> tuple[str, Optional[int], str]:
     """叫模型，判讀它說了什麼。回 (outcome, 它宣告要接的行號, 要講的話)；
-    outcome ∈ reply／pass／insult／error:<kind>，prompt 與原樣輸出一律寫進 debug 檔。"""
+    outcome ∈ reply／pass／insult／error:<kind>，prompt 與原樣輸出一律寫進 debug 檔。
+
+    自發與接續時，寫出這則回答的那次回應（不看前面的工具輪）思考的結論是不開口（`_thought_settles_on_pass`），就當成
+    [PASS]：兩種都是她自己起的頭，不開口本來就可以。被 @／reply 不套用：規則要她一定回，思考想著不開口、輸出照規則回了，
+    回出去才對。關掉思考重答的那次沒有思考（`collect_reasoning` 收空字串），不套用：被切掉的那段沒想完、結尾不是結論，
+    而且那段已經交給重答照著寫了。"""
     hook = inputs.hook
     # debug 摘要（discord_bot.log）：一眼看出各層 context 各抓到幾筆 + 有沒有圖 + 有沒有接到被回覆訊息
     tools = inputs.search_tools
@@ -2166,6 +2215,9 @@ async def _generate(inputs: _Inputs, ambient_model: str, directed: bool) -> tupl
     elif ambient_insult.mentions_marker(reply):
         outcome = "pass"   # 標記夾在文字裡：拿不定主意 → 不送、不按表情、不記仇
         logger.info("ambient 回答夾著 [INSULT] 標記，整則不送 trace=%s", inputs.trace_id)
+    elif (not directed or followup) and _thought_settles_on_pass(thoughts[-1] if thoughts else ""):
+        outcome = "pass"
+        logger.info("ambient 思考的結論是不開口、回答卻寫了話，整則不送 trace=%s：%r", inputs.trace_id, reply[:80])
     else:
         outcome = "reply"
 

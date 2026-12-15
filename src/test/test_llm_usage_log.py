@@ -85,6 +85,24 @@ class ReasoningCollectionTests(unittest.TestCase):
         self.assertEqual(["先想甲", "先想甲"], asyncio.run(run()))
         self.assertIsNone(llm_service_module._REASONING_SINK.get(), "出了那段就不再收")
 
+    def test_reply_without_reasoning_is_collected_as_empty(self):
+        # 插話照最後一段判斷想好的是不是不開口：沒思考的那次（關掉思考重答）不收的話，最後一段會是前一次的思考
+        svc = _make_service("lemonade")
+        svc._client.chat_completion.side_effect = [
+            {"choices": [{"message": {"role": "assistant", "content": "[PASS]", "reasoning_content": "想好了 [PASS]"}}],
+             "usage": {}},
+            {"choices": [{"message": {"role": "assistant", "content": "回答"}}], "usage": {}},
+        ]
+        messages = [{"role": "user", "content": "問"}]
+
+        async def run():
+            with llm_service_module.collect_reasoning() as thoughts:
+                await svc.chat_raw(model="m", messages=messages, trace_id="amb-1-2")
+                await svc.chat_raw(model="m", messages=messages, trace_id="amb-1-3", think=False)
+            return thoughts
+
+        self.assertEqual(["想好了 [PASS]", ""], asyncio.run(run()))
+
 
 if __name__ == "__main__":
     unittest.main()

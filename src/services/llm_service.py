@@ -24,7 +24,7 @@
 - `LLMService.gate_model(name)`：拿到閘門之後、送出之前決定實際送哪顆（主模型那幾欄換下來的轉給新主模型；
   其他換下來的、換入清單裡的丟 `ModelRetired`）。
 - `log_llm_usage(trace, model, completion)`：每個請求一行用量紀錄。
-- `collect_reasoning()`：一段期間裡模型回應的思考內容（插話的紀錄檔用）。
+- `collect_reasoning()`：一段期間裡模型每次回應的思考內容（插話的紀錄檔、判斷想好的是不是不開口用）。
 - `ClaudeCall`：交給 Hermes 的一題算誰的、思考深淺、輸出上限；花費、新跨過的門檻、網搜來源、查了什麼收回這裡。
 - `claude_input_tokens(system, messages, tools=)`：預扣用的輸入估計（轉送端點用；圖一張照上限算，其餘照
   UTF-8 位元組 ÷ `CLAUDE_BYTES_PER_TOKEN`）。
@@ -155,7 +155,8 @@ _REASONING_SINK: ContextVar[Optional[list[str]]] = ContextVar("reasoning_sink", 
 
 @contextmanager
 def collect_reasoning() -> Iterator[list[str]]:
-    """這段期間（同一個 task 裡）每次模型回應的思考內容依序收進回傳的 list；工具輪每一輪各一段。
+    """這段期間（同一個 task 裡）每次模型回應的思考內容依序收進回傳的 list；工具輪每一輪各一段，沒有思考的那次（關掉思考
+    重答）收空字串：最後一段才一定是最後那次回應的，插話照它判斷想好的是不是不開口。
 
     後端每次都回思考內容，平常不記：插話要查「為什麼回錯人」時沒有它只能猜，所以插話的紀錄檔要它。"""
     sink: list[str] = []
@@ -1693,7 +1694,7 @@ class LLMService:
         log_llm_usage(trace_label, live, completion)
         thought = (choices[0].get("message") or {}).get("reasoning_content") or ""
         sink = _REASONING_SINK.get()
-        if sink is not None and thought:
+        if sink is not None:
             sink.append(thought)
         if choices[0].get("finish_reason") == "length":
             logger.warning("LLM 回答撞到長度上限被截斷 trace=%s model=%s max_tokens=%s usage=%s",
