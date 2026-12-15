@@ -493,10 +493,17 @@ TRUNCATED_NOTE = "（回答到長度上限被截斷）"
 THOUGHT_TOO_LONG_REPLY = "⚠️ 這題想太久，沒整理出答案。換個問法再問一次看看。"
 #: 回答裡只有工具呼叫漏成的文字（`has_tool_call_text`）時回給使用者的話：查到一半、沒寫出答案
 TOOL_TEXT_REPLY = "⚠️ 這題查到一半沒整理出答案，換個問法再問一次看看。"
-#: 撞到長度上限時思考留最後幾個字：記進 anomaly log（看得出卡在哪就夠，整段會撐爆 log）、關掉思考重答時帶進去
-#: （結論常落在尾段偏前，留太短會漏掉）
+#: 撞到長度上限時記進 anomaly log 的思考最後幾個字：看得出卡在哪就夠，整段會撐爆 log
 REASONING_TAIL_CHARS = 1500
-#: 思考尾段從第一個換行之後起，往後最多找這麼遠；找不到就照字數切（整段沒換行的思考不能整段丟掉）
+#: 關掉思考重答時帶進去的思考不超過這麼多字就整段帶。結論常在前段就想好，後段多半在反覆確認、規劃要不要查：只帶
+#: 尾段時，重答會照著尾段推翻已經想好的結論。多帶的只是重讀的時間：重答關了思考，提示詞快取本來就接不上
+REASONING_NOTE_CHARS = 16000
+#: 超過上面的字數時留頭段這麼多字、其餘給尾段，中間換成 `THOUGHT_GAP_MARK`：頭段多留，結論通常在前段成形；
+#: 尾段也留，回答寫到一半才被切時，想完的結論在尾段
+REASONING_NOTE_HEAD_CHARS = 10000
+#: 思考中間略過的地方
+THOUGHT_GAP_MARK = "（中間略）"
+#: 切思考時往切點前後找換行最多找這麼遠，找不到就照字數切（整段沒換行的思考不能整段丟掉）
 _TAIL_ALIGN_CHARS = 300
 #: 查滿輪數還想查時提醒模型的話（/askai 的語氣：要它回答）。插話另給自己那句（`generate_reply` 的 `tool_nudge`）：
 #: 這句會把本該閉嘴的插話推向開口
@@ -506,31 +513,40 @@ TOOL_ROUNDS_NUDGE = "（不能再查了。請就上面已經查到的資料，�
 @dataclass
 class CutThought:
     """撞到長度上限的那次回應裡的思考（`chat_raw`／`chat_with_tools` 的 `cut_thought=` 收）。`generate_reply` 關掉思考重答時
-    帶它的最後一段。每次撞到上限都蓋掉前一次，那次沒有思考就清成空字串：重答只該帶觸發它的那一次。"""
+    帶它（太長時頭尾兩段，`_thought_excerpt`）。每次撞到上限都蓋掉前一次，那次沒有思考就清成空字串：重答只該帶觸發它的那一次。"""
 
     text: str = ""
 
 
-def _thought_tail(thought: str) -> str:
-    """思考的最後 `REASONING_TAIL_CHARS` 字；切在一行中間時從下一個換行之後起。"""
-    if len(thought) <= REASONING_TAIL_CHARS:
-        return thought.strip()
-    tail = thought[-REASONING_TAIL_CHARS:]
-    if thought[-REASONING_TAIL_CHARS - 1] != "\n":
+def _thought_excerpt(thought: str) -> str:
+    """關掉思考重答時帶的思考：不超過 `REASONING_NOTE_CHARS` 字整段帶；超過時留頭 `REASONING_NOTE_HEAD_CHARS` 字與
+    尾段，中間換成 `THOUGHT_GAP_MARK`。切點盡量落在換行（頭段停在換行之前、尾段從換行之後起），換行離得遠就照字數切。"""
+    thought = thought.strip()
+    if len(thought) <= REASONING_NOTE_CHARS:
+        return thought
+    head = thought[:REASONING_NOTE_HEAD_CHARS]
+    if thought[REASONING_NOTE_HEAD_CHARS] != "\n":
+        cut = head.rfind("\n")
+        if cut > len(head) - _TAIL_ALIGN_CHARS:
+            head = head[:cut]
+    tail_chars = REASONING_NOTE_CHARS - REASONING_NOTE_HEAD_CHARS
+    tail = thought[-tail_chars:]
+    if thought[-tail_chars - 1] != "\n":
         cut = tail.find("\n")
         if 0 <= cut < _TAIL_ALIGN_CHARS:
             tail = tail[cut + 1:]
-    return tail.strip()
+    return f"{head.rstrip()}\n{THOUGHT_GAP_MARK}\n{tail.strip()}"
 
 
-def _cut_thought_note(tail: str, *, answer_started: bool) -> str:
-    """關掉思考重答時接在最後的 user 訊息：第一次的思考最後一段。不帶的話重答常推翻已經想好的結論（該回的改成不回、
-    認錯的改成嘴硬）。當成 assistant 的前文預填結果較差，而且有的後端不收、或把預填的字一起傳回來。
+def _cut_thought_note(excerpt: str, *, answer_started: bool) -> str:
+    """關掉思考重答時接在最後的 user 訊息：第一次的思考（`_thought_excerpt`）。不帶的話重答常推翻已經想好的結論（該回的
+    改成不回、認錯的改成嘴硬）。當成 assistant 的前文預填結果較差，而且有的後端不收、或把預填的字一起傳回來。
     `answer_started`：思考寫完、回答寫到一半才被切（不是想到一半）。"""
-    opening = ("你剛才想完、回答寫到一半就被長度上限切斷了，下面是你想的最後一段" if answer_started
-               else "你剛才想到一半就被長度上限切斷了，下面是你想的最後一段，沒想完")
-    return (f"（系統：{opening}：\n<thinking>\n{tail}\n</thinking>\n"
-            "照這段已經想到的方向，直接寫出要送出的那則回答，格式照原本的規定；不要再分析，也不要提到你想過什麼。）")
+    opening = ("你剛才想完、回答寫到一半就被長度上限切斷了，下面是你想的內容（太長時中間略過）" if answer_started
+               else "你剛才想到一半就被長度上限切斷了，下面是你想的內容（沒想完；太長時中間略過）")
+    return (f"（系統：{opening}：\n<thinking>\n{excerpt}\n</thinking>\n"
+            "照你在裡面已經想出的結論（後面改過想法的照改過的），直接寫出要送出的那則回答，格式照原本的規定；"
+            "不要再分析，也不要提到你想過什麼。）")
 
 
 @dataclass(frozen=True)
@@ -2030,7 +2046,8 @@ class LLMService:
 
         呼叫端給了 `max_tokens`、而模型開著思考卻想到上限還沒寫出答案（或答案才開了頭就被切，結尾有
         `TRUNCATED_NOTE`）：關掉思考、不帶工具，用已經查到的資料（工具輪的 messages）再答一次——同樣的設定
-        重跑只會再想完一次。那次的思考有寫東西，就把最後一段當成最後一則 user 訊息帶進去（`_cut_thought_note`）。
+        重跑只會再想完一次。那次的思考有寫東西，就把它（太長時留頭尾兩段，`_thought_excerpt`）當成最後一則 user 訊息帶進去
+        （`_cut_thought_note`）。
         仍沒有答案才回「想太久」；重答仍被切就照截斷的回答。沒給上限的呼叫端不會走到這裡。
         """
         use_tools = tool_runner is not None and bool(tool_runner.tools)
@@ -2110,11 +2127,12 @@ class LLMService:
             # 前面有工具輪時先講明不能再查：不講的話模型照著前面的工具輪接著寫「再讀一篇」，呼叫就漏成文字
             if any(message.get("role") == "tool" for message in retry_messages):
                 retry_messages = [*retry_messages, {"role": "user", "content": tool_nudge or TOOL_ROUNDS_NUDGE}]
-            tail = _thought_tail(cut.text)
-            if tail:
+            excerpt = _thought_excerpt(cut.text)
+            if excerpt:
                 retry_messages = [*retry_messages,
-                                  {"role": "user", "content": _cut_thought_note(tail, answer_started=answer_started)}]
-                logger.info("LLM 關掉思考重答 trace=%s：帶上撞到上限那次思考的最後 %d 字", trace_label, len(tail))
+                                  {"role": "user", "content": _cut_thought_note(excerpt, answer_started=answer_started)}]
+                logger.info("LLM 關掉思考重答 trace=%s：帶上撞到上限那次的思考 %d 字（原本 %d 字）",
+                            trace_label, len(excerpt), len(cut.text))
             return await self.chat_raw(
                 model=target_model, messages=retry_messages, think=False, temperature=temperature,
                 top_p=top_p, repeat_penalty=repeat_penalty, num_ctx=num_ctx, timeout=timeout,

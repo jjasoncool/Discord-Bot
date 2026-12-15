@@ -822,6 +822,7 @@ class ThreadChat:
             asker_display_name=name_with_anchor(owner), bot_display_name=bot_anchor(guild, None),
             today=today_label(now, with_time=True),
             max_tokens=claude.max_tokens if claude is not None else _ASKAI.answer_max_tokens,
+            timeout=_ASKAI.answer_timeout_seconds,
         )
         return result, tools
 

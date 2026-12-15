@@ -1554,6 +1554,8 @@ class LLMCommands(commands.Cog):
             today=today_label(datetime.now(APP_TZ), with_time=True),
             # Claude 的上限連思考一起算，至少要留 16K（ClaudeCall 的預設）
             max_tokens=inputs.claude.max_tokens if inputs.claude is not None else ASKAI_SETTINGS.answer_max_tokens,
+            # 本地模型寫滿上限要比全域的逾時久；交給 Hermes 的不看這個值
+            timeout=ASKAI_SETTINGS.answer_timeout_seconds,
         )
         if llm_result is None:
             return None

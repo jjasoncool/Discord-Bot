@@ -670,9 +670,14 @@ class AskAICommandSettings(BaseSettings):
     max_context_to_send: int = 50
     min_recent_context: int = 25
     max_relevant_context: int = 25
-    #: 一題回答最多產出幾個 token（含思考）。沒上限時一題寫不停會拿著顯示卡寫到逾時（實測 6,000～8,600 個 token 沒寫完）；
-    #: 以常見的生成速度，這個值能在逾時前寫完
-    answer_max_tokens: int = 4096
+    #: 一題回答最多產出幾個 token（含思考）。沒上限時一題寫不停會拿著顯示卡寫到逾時；太小時常想到一半就被切、改成
+    #: 關掉思考重答，重答容易答錯（推理題的思考常寫到 4,000 個 token 以上，結論早就想好、後面還在確認）。乾爹串由本地
+    #: 模型回答時也用這個值
+    answer_max_tokens: int = 8192
+    #: /askai 與乾爹串由本地模型回答時，一次模型請求最多等幾秒（拿到 GPU 閘門後才起算；工具輪的每一次、關掉思考的重答
+    #: 各自算）。全域的逾時寫不完上面的上限：以較慢的每秒 25 個 token 寫滿約 330 秒，再加上重讀提示詞（關掉思考重答時
+    #: 快取接不上，兩萬個 token 約 25～50 秒）；留一點餘裕，仍遠低於別的行程等 GPU 鎖檔硬闖的上限
+    answer_timeout_seconds: int = 420
     #: 相關訊息的重排（開關 askai_rerank_mode）：融合名次前幾則送 reranker 連問題一起讀、重新打分
     rerank_candidates: int = 30
     #: 重排前最多等 GPU 幾秒（插話正在長回答時等不到就照融合名次）；拿到閘門後的租約秒數：reranker 是同步呼叫、途中
