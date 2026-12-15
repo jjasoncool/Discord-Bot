@@ -8,6 +8,9 @@
 介面：
 - `retrieve_discord_context(interaction, question, ...)`：頻道近期訊息 → 最近幾則＋關鍵字與向量混合挑出的相關幾則，
   bot 自己的回覆另一段；回 (context, bot_context, meta)。每則的 dict 帶著那則訊息（`message`），呼叫端收它的圖用。
+  bot 自己那段：給了 `own_exchanges=OwnExchanges(...)` 就把發問者最近問 bot 的 /askai 問答照時間全帶（認法在
+  `chat_line.askai_asker`／`interaction_id`），其餘照關鍵字挑幾則；/askai 回答的問題、回答兩行開頭換成「問：」「答：」
+  （`chat_line.askai_exchange_text`）。
   保底最近幾則那段標 `latest_window`（讀的當下頻道最新、連著的一段，只少了 bot 不是轉貼的話與沒成行的訊息；/askai
   照它認發問者剛貼的）。
   bot 的自動轉貼留在聊天紀錄裡（標「(你自己)」與轉的是誰的連結）：連結預覽在轉貼那行，拿掉就看不到群友貼的影片是什麼。
@@ -46,14 +49,15 @@ import re
 import threading
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # 只給型別註解；服務層不認 discord，Discord 物件由指令層傳進來（守衛 test_layering）
     import discord
 
 from llm.client.gpu_gate import gpu_exclusive, wait_at_most
-from llm.preprocess.chat_line import format_chat_line, image_marker, is_link_repost, name_with_anchor, repost_poster
+from llm.preprocess.chat_line import (askai_asker, askai_exchange_text, format_chat_line, image_marker,
+                                      interaction_id, is_link_repost, name_with_anchor, repost_poster)
 from llm.preprocess.emoji_text_utils import is_emoji_or_symbol_only, is_link_only
 from llm.preprocess.tokenization import dedup_key, tokenize_for_retrieval, tokens_for_debug
 from llm.persona.member_names import display_names, match_members
@@ -682,6 +686,66 @@ async def _rerank_relevant(
     return kept, debug_rows
 
 
+@dataclass(frozen=True)
+class OwnExchanges:
+    """發問者最近跟 bot 的 /askai 問答，照時間全帶進 bot 自己那段（`retrieve_discord_context(own_exchanges=)`）：
+    `asker_id` 是這題的發問者，`window_seconds` 內問的才算，合計超過 `max_chars` 字時從最舊的那題起不帶。"""
+
+    asker_id: int
+    window_seconds: float
+    max_chars: int
+
+
+#: 認不出是哪一次互動時（訊息上沒有互動資料），緊接在 /askai 第一段之後、這麼多秒內的 bot 訊息算同一題的後幾段：
+#: 切段的回答是一段送完接著送下一段
+_CONTINUATION_SECONDS = 10.0
+
+
+def _own_exchanges(ordered: list[discord.Message], bot_user_id: int, own: OwnExchanges,
+                   now: datetime) -> list[discord.Message]:
+    """`ordered`（舊 -> 新）裡這位發問者 `own.window_seconds` 內問 bot 的 /askai 問答，每題連同切出去的後幾段，
+    照時間排；合計超過 `own.max_chars` 字時從最舊的那題起不帶。
+
+    第一段照 `askai_asker` 認是回誰的；後幾段先照 Discord 附的互動 id（`interaction_id`）跟第一段湊，中間夾著別人
+    的話也湊得到；訊息上沒有互動資料時，緊接在後、`_CONTINUATION_SECONDS` 內的 bot 訊息才算。"""
+    since = now - timedelta(seconds=own.window_seconds)
+    exchanges: list[list[discord.Message]] = []
+    by_interaction: dict[int, list[discord.Message]] = {}
+    adjacent: list[discord.Message] | None = None   # 沒有互動資料的那一題：後幾段要緊接在後
+    for msg in ordered:
+        if msg.author.id != bot_user_id or not (msg.content or "").strip() or is_link_repost(msg):
+            adjacent = None
+            continue
+        key = interaction_id(msg)
+        asker = askai_asker(msg)
+        if asker is not None:
+            adjacent = None
+            if asker != own.asker_id or msg.created_at < since:
+                continue
+            exchange = [msg]
+            exchanges.append(exchange)
+            if key is not None:
+                by_interaction[key] = exchange
+            else:
+                adjacent = exchange
+        elif key is not None and key in by_interaction:
+            by_interaction[key].append(msg)
+        elif (key is None and adjacent is not None
+              and (msg.created_at - adjacent[-1].created_at).total_seconds() <= _CONTINUATION_SECONDS):
+            adjacent.append(msg)
+        else:
+            adjacent = None
+    kept: list[discord.Message] = []
+    total = 0
+    for exchange in reversed(exchanges):     # 從最新的那題往回放
+        size = sum(len(msg.content or "") for msg in exchange)
+        if total + size > own.max_chars:
+            break
+        total += size
+        kept[:0] = exchange
+    return kept
+
+
 async def retrieve_discord_context(
     interaction: discord.Interaction,
     question: str,
@@ -697,12 +761,15 @@ async def retrieve_discord_context(
     rerank_min_score: float | None = None,
     rerank_gpu_wait_seconds: float = 10.0,
     rerank_lease_seconds: float = 240.0,
+    own_exchanges: OwnExchanges | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """從 Discord 歷史訊息檢索上下文：近期保底 + Hybrid 關聯檢索。
 
     `reranker`（有 `rerank(query, passages) -> list[float]` 的物件，例如情報搜尋的 `HttpReranker`，建立時要讓它自己不拿鎖）
     給了就把融合名次前 `rerank_candidates` 則（None＝和相關名額一樣多）交給它連問題一起讀、重新打分，分數低於
     `rerank_min_score` 的不進 prompt（None＝不設門檻）；GPU 閘門在這裡拿，最多等 `rerank_gpu_wait_seconds`。
+    bot 自己的話另一段（bot_context）：`own_exchanges` 給了，發問者最近問 bot 的 /askai 問答照時間全帶（`_own_exchanges`，
+    時間從互動送出算起）；其餘 bot 的話從最近 10 則用 BM25 挑 3 則，兩邊不重複、合起來舊的在前。
     回傳 (chat_context, bot_context, meta)。
     """
     # === 核心流程導讀（學習/除錯用） ===
@@ -728,6 +795,7 @@ async def retrieve_discord_context(
         "trimmed_count": 0,
         "sent_count": 0,
         "bot_history_count": 0,
+        "own_exchange_count": 0,
         "relevant_skipped_noise": 0,
         "relevant_skipped_repeat": 0,
         "reranked_count": 0,
@@ -754,20 +822,28 @@ async def retrieve_discord_context(
         ]
         # bot 的話只留自動轉貼（預覽在那行），其他的另一段
         history_messages = [msg for msg in all_messages if not msg.author.bot or is_link_repost(msg)]
-        # 自己的回覆：從最近 10 則中用 BM25 挑最相關的 3 則
+        # 自己的回覆：發問者最近問的 /askai 照時間全帶；其餘從最近 10 則中用 BM25 挑最相關的 3 則
+        own_messages: list = []
+        if own_exchanges is not None and bot_user_id:
+            asked_at = getattr(interaction, "created_at", None) or datetime.now(timezone.utc)
+            own_messages = _own_exchanges(list(reversed(all_messages)), bot_user_id, own_exchanges, asked_at)
+            meta["own_exchange_count"] = sum(askai_asker(msg) is not None for msg in own_messages)
+        own_ids = {msg.id for msg in own_messages}
         bot_candidates = [
             msg for msg in all_messages
             if msg.author.id == bot_user_id and msg.content and msg.content.strip() and not is_link_repost(msg)
+            and msg.id not in own_ids
         ][:10] if bot_user_id else []
         if bot_candidates and len(bot_candidates) > 3:
             bot_ordered = list(reversed(bot_candidates))  # 舊 -> 新
             bot_bm25 = _build_bm25_rank(question=question, messages=bot_ordered)
             # 取 BM25 rank 最小（最相關）的 3 個 message_id
             top_bot_ids = set(sorted(bot_bm25, key=bot_bm25.get)[:3])
-            # 保持時序輸出
-            bot_messages = [msg for msg in bot_ordered if str(msg.id) in top_bot_ids]
+            picked_bot = {msg.id for msg in bot_ordered if str(msg.id) in top_bot_ids}
         else:
-            bot_messages = list(reversed(bot_candidates)) if bot_candidates else []
+            picked_bot = {msg.id for msg in bot_candidates}
+        # 兩邊合起來照頻道裡的順序（舊 -> 新）
+        bot_messages = [msg for msg in reversed(all_messages) if msg.id in own_ids or msg.id in picked_bot]
         meta["fetched_count"] = len(history_messages)
         ordered_messages = list(reversed(history_messages))  # 舊 -> 新
         # 同一人同一句只留最新的一則：BM25 吃折好的清單，向量路拿全部 id 去查、查到的換成代表；
@@ -937,16 +1013,20 @@ async def retrieve_discord_context(
         meta["sent_count"] = len(context)
         logger.info(
             "/askai discord context stats: fetched=%s recent=%s relevant=%s selected=%s trimmed=%s sent=%s "
-            "bm25_hits=%s vector_hits=%s fused_hits=%s noise_skipped=%s repeat_skipped=%s reranked=%s",
+            "bm25_hits=%s vector_hits=%s fused_hits=%s noise_skipped=%s repeat_skipped=%s reranked=%s own_exchanges=%s",
             meta["fetched_count"], meta["recent_selected_count"],
             meta["relevant_selected_count"], meta["selected_count_before_trim"],
             meta["trimmed_count"], meta["sent_count"],
             len(bm25_rank), len(vector_rank), len(fused_scores),
             meta["relevant_skipped_noise"], meta["relevant_skipped_repeat"], meta["reranked_count"],
+            meta["own_exchange_count"],
         )
         # Bot 自身回覆（獨立於 chat_history 額度外）；bot_messages 上面已經排成舊 -> 新
         if bot_messages:
-            bot_context.extend(_build_discord_context_item(msg, taipei_tz) for msg in bot_messages)
+            for msg in bot_messages:
+                item = _build_discord_context_item(msg, taipei_tz)
+                item["content"] = askai_exchange_text(item["content"])
+                bot_context.append(item)
             meta["bot_history_count"] = len(bot_context)
 
     except Exception as exc:
