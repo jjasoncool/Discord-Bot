@@ -798,6 +798,12 @@ class UpgradeTests(TreeCase):
         self.assertWarnsAboutPlainUp()
         self.assertWarnsAboutPlainUp(note)
 
+    def test_a_backup_that_cannot_be_made_still_puts_the_umask_back(self):
+        """每個出口都要放回 umask，不是只有做完那條路。"""
+        self.docker.exits["pack"] = 2
+        self.assertEqual(self.upgrade(), 2)
+        self.assertEqual(oct(os.umask(0o022)), "0o22", "沒做完也把 umask 放回去")
+
     def test_an_archive_without_the_database_is_not_a_backup(self):
         os.rename(self.data / "state.db", self.data / "state.db.moved")
         self.assertEqual(self.upgrade(), 2)
@@ -916,6 +922,13 @@ class UpgradeTests(TreeCase):
         def ctrl_c():
             raise KeyboardInterrupt
         self.interrupt_during_pack(ctrl_c)
+
+    def test_ctrl_c_during_the_backup_still_puts_the_umask_back(self):
+        """中斷是另一個出口：例外從半路跳出來，不是照常回來。"""
+        def ctrl_c():
+            raise KeyboardInterrupt
+        self.interrupt_during_pack(ctrl_c)
+        self.assertEqual(oct(os.umask(0o022)), "0o22", "中斷了也把 umask 放回去")
 
     def signal_during_pack(self, number) -> None:
         leaked = []
@@ -1153,6 +1166,24 @@ class RollbackTests(TreeCase):
         text = (self.folder / "ROLLBACK.txt").read_text(encoding="utf-8")
         for word in ("sudo chown -R 1234:5678 data/hermes", "Hermes 0.22.5", STAMP, f"docker tag {OLD_TAG} "):
             self.assertIn(word, text)
+
+    def test_a_deployment_with_another_service_name_rolls_back_that_service(self):
+        """預設的服務名稱就叫 hermes，退回指令把它寫死也看不出來：換一個名稱才驗得到。"""
+        self.cfg.service = "agent"
+        docker = self.docker
+
+        def as_hermes(args, **options):
+            # 假的 docker 只認 hermes：服務與容器名稱換回去再交給它
+            return docker(["hermes" if arg == "agent" else arg for arg in args], **options)
+        self.cfg.run = as_hermes
+        self.assertEqual(self.upgrade(), 0, self.text)
+        # 只比對 compose 那兩行：路徑 data/hermes 裡也有 hermes
+        wanted = ["docker compose stop -t 30 agent", "docker compose up -d --no-deps agent"]
+        written = (self.folder / "ROLLBACK.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line for line in written if line.startswith("docker compose")], wanted)
+        shown = self.text[self.text.index("要退回舊版"):].splitlines()
+        self.assertEqual([line.strip() for line in shown if line.startswith("    docker compose")], wanted,
+                         "畫面上印的退回指令也是這個服務")
 
     def test_following_the_lines_restores_the_data_in_place(self):
         before = snapshot(self.data)
