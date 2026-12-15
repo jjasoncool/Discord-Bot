@@ -132,7 +132,9 @@ class EvaluateTests(SearchIndexTestBase):
 
         evaluate(self.make_index(reranker=stub), questions, {"q01": "坎特蕾拉 聲骸"})
 
-        self.assertEqual(stub.queries, [normalize("家主當主C的話聲骸要穿哪套")])
+        # 搜尋端另外接查詢字，見 test_search_rerank
+        self.assertEqual(len(stub.queries), 1)
+        self.assertTrue(stub.queries[0].startswith(normalize("家主當主C的話聲骸要穿哪套")))
 
     def test_marks_whether_the_answer_has_vectors(self):
         """報告照「正確答案算過向量沒有」分組看分數；沒給已算向量的清單（沒開向量）就不標。"""
