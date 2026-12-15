@@ -68,6 +68,20 @@ def tables(path: Path) -> list[str]:
         conn.close()
 
 
+def make_damaged_db(path: Path) -> None:
+    """單檔模式、打得開，但索引跟資料對不上：integrity_check 回錯誤（quick_check 不查索引內容，看不出來）。"""
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE t(n INTEGER, s TEXT)")
+    conn.execute("CREATE INDEX t_n ON t(n)")
+    conn.executemany("INSERT INTO t VALUES (?, ?)", [(i, str(i)) for i in range(50)])
+    conn.commit()
+    # 只改索引的定義、不重建：存著的索引項目還是 n 的值，對不上新的定義
+    conn.execute("PRAGMA writable_schema=ON")
+    conn.execute("UPDATE sqlite_master SET sql='CREATE INDEX t_n ON t(s)' WHERE name='t_n'")
+    conn.commit()
+    conn.close()
+
+
 class FakeTools:
     """假的 docker 與 git：照指令回應、記下每一次呼叫。匯出的內容是 PGDMP 開頭的假資料，pg_restore 讀到的要跟寫出的整份一樣才算讀得完。"""
 
@@ -80,6 +94,8 @@ class FakeTools:
         self.truncate: set[str] = set()
         self.not_custom: set[str] = set()
         self.written: dict[str, bytes] = {}
+        #: git bundle 的哪一步（create、verify）回什麼結束碼；沒列的回 0
+        self.git_exit: dict[str, int] = {}
 
     def __call__(self, args, *, stdin=None, stdout=None, timeout):
         args = list(args)
@@ -87,9 +103,10 @@ class FakeTools:
         if args == ["git", "--version"]:
             return bd.Result(0, b"git version 2.56.0\n")
         if args[0] == "git":
-            if args[3:5] == ["bundle", "create"]:
+            code = self.git_exit.get(args[4], 0) if args[3:4] == ["bundle"] else 0
+            if args[3:5] == ["bundle", "create"] and code == 0:
                 Path(args[5]).write_bytes(b"# v2 git bundle\n")
-            return bd.Result(0)
+            return bd.Result(code, b"", b"fatal: bad object HEAD" if code else b"")
         if args[-2:] == ["pg_dump", "--version"]:
             return bd.Result(0, b"pg_dump (PostgreSQL) 18.6 (Debian 18.6-1.pgdg13+2)\n")
         if args[:5] == ["docker", "exec", "pgvector", "sh", "-c"]:
@@ -217,6 +234,28 @@ class FullRunTests(RepoCase):
             self.assertEqual(listed[rel], (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_size), rel)
         self.assertEqual(list(listed), sorted(listed), "照路徑排")
 
+    def test_the_git_bundle_is_verified_after_it_is_made(self):
+        self.assertEqual(self.run_backup(), 0)
+        bundle = str(self.root / f".tmp-{TODAY}" / "repo.bundle")
+        bundle_calls = [call for call in self.tools.calls if call[:1] == ["git"] and "bundle" in call]
+        self.assertEqual(bundle_calls, [
+            ["git", "-C", str(self.repo), "bundle", "create", bundle, "--all"],
+            ["git", "-C", str(self.repo), "bundle", "verify", "--quiet", bundle],
+        ], "先做（所有分支與標籤）、再驗同一個檔")
+
+    def test_secret_named_files_in_doc_stay_out_of_its_archive(self):
+        doc = self.repo / "doc"
+        for folder in ("interview", "credentials"):
+            (doc / folder).mkdir()
+        (doc / "interview" / "plan.md").write_text("# 計畫")
+        for rel in (".env", ".env.local", "prod.env", "auth.json", "api_key.txt", "server.key", "bot.session",
+                    "interview/client_secret.json", "credentials/readme.md"):
+            (doc / rel).write_text("SECRET=1")
+        self.assertEqual(self.run_backup(), 0)
+        with tarfile.open(self.root / TODAY / "doc.tar.gz") as tar:
+            self.assertEqual(tar.getnames(), ["doc/interview", "doc/interview/plan.md", "doc/notes.md"],
+                             "名字像密鑰的檔與資料夾（連裡面的）都不收，一般的照收")
+
     def test_second_run_the_same_day_does_nothing(self):
         self.run_backup()
         before = self.cfg.status_file.read_text(encoding="utf-8")
@@ -313,6 +352,17 @@ class FailureTests(RepoCase):
         with mock.patch.object(bd, "backup_repo", side_effect=PermissionError("沒權限")):
             self.assertFailed("沒權限")
 
+    def test_a_git_bundle_step_that_exits_non_zero_fails(self):
+        for step, what in (("create", "做 git bundle失敗"), ("verify", "驗 git bundle失敗")):
+            with self.subTest(step=step):
+                self.tools.git_exit = {step: 128}
+                self.assertFailed(what, "exit 128", "fatal: bad object HEAD")
+
+    def test_a_damaged_market_copy_from_the_bot_fails_the_run_instead_of_backing_up_the_live_one(self):
+        """bot 今天那份在、旁邊沒有 -wal，但沒過完整性檢查：不能當成今天的市集備份；照「任何一步失敗」整輪失敗，不改拿正本。"""
+        make_damaged_db(self.cfg.market_backup_dir / f"market_{TODAY}.db")
+        self.assertFailed("market.db 的副本沒過 integrity_check", "missing from index")
+
 
 class DiskGuardTests(RepoCase):
     """開始前的剩餘空間檢查：剩餘空間設在門檻兩側各跑一輪。"""
@@ -335,6 +385,15 @@ class DiskGuardTests(RepoCase):
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["2026-11-25", "2026-11-26"])
         self.free = 12 * GB + 1024          # 最新那份還多一個 MANIFEST
         self.assertEqual(self.run_backup(), 0)
+
+    def test_the_newest_backup_sets_the_threshold_even_when_an_older_one_is_bigger(self):
+        self.make_backup("2026-11-25", 3 * GB)
+        self.make_backup("2026-11-26", 1 * GB)
+        self.free = 11 * GB - 1
+        self.assertEqual(self.run_backup(), 1)
+        self.assertIn("最新一份 2026-11-26 1.0 GB", self.status()["error"])
+        self.free = 12 * GB                 # 照最新一份要 11 GB 多一點；照最大那份要 13 GB 多一點
+        self.assertEqual(self.run_backup(), 0, self.status()["error"])
 
     def test_the_first_backup_assumes_five_gb(self):
         self.free = 15 * GB - 1
