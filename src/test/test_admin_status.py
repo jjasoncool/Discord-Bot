@@ -1051,6 +1051,14 @@ class AmbientStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("還沒綁插話頻道", status.text)
         self.assertNotIn("生成正常", status.text, "沒在運作就沒有生成可說正常")
 
+    def test_a_pause_is_yellow_so_it_is_not_forgotten(self):
+        """暫停是騰顯示卡的臨時做法：忘了開回來，被 @ 也不回。"""
+        with mock.patch.object(admin_status.ambient_reply, "not_running", lambda: admin_status.ambient_reply.PAUSED), \
+                self.failures(0):
+            status = admin_status.ambient_status(None)
+        self.assertEqual("watch", status.level)
+        self.assertIn("ambient_reply_mode", status.text)
+
     async def test_an_active_alert_turns_the_row_red(self):
         admin_status.register_kinds(SimpleNamespace())
         owner_alerts.emit(admin_status.ambient_reply.ALERT_KIND, "generate", "插話連續 3 輪生成失敗")

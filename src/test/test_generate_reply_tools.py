@@ -13,6 +13,8 @@
   - 給了長度上限、思考卻把上限用完還沒寫出答案：不用同樣的思考設定重跑（只會再想完一次），改成關掉思考、
     不帶工具、用已經查到的資料再答一次；仍沒答案才回「想太久」，不叫人把問題拆小。沒給上限的呼叫端不重答
   - 答案才開了頭就被上限切（結尾帶截斷註記，帶工具的路徑也會加）：一樣關掉思考再答一次；重答仍被切就照截斷的回答
+  - 呼叫端可以不要這兩種重答（插話的自發輪：沒人在等）：撞到上限只呼叫一次、回「想太久」（`length`）
+  - 思考預算帶到每一次開著思考的呼叫（工具輪每一輪、一般呼叫），關掉思考的重答不帶
   - 這兩種重答都帶上撞到上限那次回應自己的思考（`_thought_excerpt`），當成最後一則 user 訊息、在不能再查的提醒之後；
     不太長就整段帶（前段已經想好的結論不能丟），太長留頭尾兩段、中間標略過；別輪的思考不帶，那次沒有思考就不加
   - 呼叫端給的逾時交到每一次模型呼叫：工具輪的每一輪、關掉思考的重答
@@ -566,6 +568,65 @@ class ThoughtTooLongTests(GenerateReplyToolTests):
 
         self.assertEqual("length", result.error_kind)
         self.svc.chat_raw.assert_awaited_once()
+
+
+class NoRetryTests(GenerateReplyToolTests):
+    """呼叫端不要關掉思考重答（`retry_without_thinking=False`）：撞到上限就是這輪想太久，不多佔一次顯示卡。"""
+
+    async def test_running_out_on_a_plain_answer_is_not_retried(self):
+        self.svc.chat_raw = mock.AsyncMock(side_effect=thought_too_long())
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.svc.generate_reply(prompt="插話", max_tokens=9000, retry_without_thinking=False)
+        self.assertEqual("length", result.error_kind)
+        self.assertIsNone(result.error_detail, "什麼都沒寫出來")
+        self.svc.chat_raw.assert_awaited_once()
+
+    async def test_running_out_in_a_tool_round_is_not_retried(self):
+        async def chat_with_tools(**kwargs):
+            self.model_calls.append(kwargs)
+            raise thought_too_long()
+
+        self.svc.chat_with_tools = chat_with_tools
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            result = await self.ask(FakeRunner(), max_tokens=9000, retry_without_thinking=False)
+        self.assertEqual("length", result.error_kind)
+        self.assertEqual(1, len(self.model_calls))
+        self.svc.chat_raw.assert_not_awaited()
+
+    async def test_a_cut_off_answer_is_too_long_not_half_sent(self):
+        for tools in (False, True):
+            with self.subTest(tools=tools):
+                self.svc.chat_raw = mock.AsyncMock(return_value="半句\n" + TRUNCATED_NOTE)
+                self.replies = [says("半句", finish="length")]
+                with self.assertLogs("services.llm_service", level="WARNING"):
+                    if tools:
+                        result = await self.ask(FakeRunner(), max_tokens=9000, retry_without_thinking=False)
+                    else:
+                        result = await self.svc.generate_reply(prompt="插話", max_tokens=9000,
+                                                               retry_without_thinking=False)
+                self.assertEqual("length", result.error_kind)
+                self.assertNotIn("半句", result.reply)
+                self.assertEqual("半句", result.error_detail, "寫到一半的回答交給呼叫端記下來，不當回答")
+                self.assertEqual(0 if tools else 1, self.svc.chat_raw.await_count, "不關掉思考重答")
+
+
+class ReasoningBudgetTests(GenerateReplyToolTests):
+    """思考預算交到每一次開著思考的呼叫；關掉思考的重答沒有思考可切，不帶。"""
+
+    async def test_every_thinking_call_carries_the_budget(self):
+        self.replies = [wants(call("c1")), says("查完了")]
+        await self.ask(FakeRunner(), reasoning_budget=4000)
+        self.assertEqual([4000, 4000], [c["reasoning_budget"] for c in self.model_calls])
+        await self.svc.generate_reply(prompt="沒有工具", reasoning_budget=4000)
+        self.assertEqual(4000, self.svc.chat_raw.await_args.kwargs["reasoning_budget"])
+
+    async def test_the_retry_without_thinking_carries_none(self):
+        self.svc.chat_raw = mock.AsyncMock(side_effect=[thought_too_long(), "不思考的回答"])
+        with self.assertLogs("services.llm_service", level="WARNING"):
+            await self.svc.generate_reply(prompt="翻譯一下", max_tokens=4096, reasoning_budget=4000)
+        first, retry = [c.kwargs for c in self.svc.chat_raw.await_args_list]
+        self.assertEqual(4000, first["reasoning_budget"])
+        self.assertIsNone(retry.get("reasoning_budget"))
 
 
 #: 前段就想好的結論

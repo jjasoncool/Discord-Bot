@@ -5,6 +5,8 @@
   - 照後端翻寫法：Lemonade、vLLM 用 `chat_template_kwargs`，Ollama 用頂層 `reasoning_effort`；收不到的欄位不送
   - 強度只送這顆模型收的，不收往下換、不往上，沒有就不帶：模板收到不認得的強度，整個請求失敗
   - 關著思考一律不帶強度：模板收到「思考關＋強度」，整個請求失敗
+  - 思考預算只送 llama.cpp 的後端（Lemonade）、只在開著思考時帶，連同收尾那句；vLLM、Ollama 不帶，沒給預算也不帶；
+    設定檔 extra_body 寫了預算欄位不送、記警告
   - 拿到閘門才決定送哪顆：排隊時主模型換了送新的、強度照新的；清空的讀字、換掉的審核模型不送
 
 用暫存設定檔、不碰網路；只有「正式設定檔的主模型、插話、人格模型都登記了強度」那案讀正式檔。
@@ -314,6 +316,52 @@ class StaleProfileKeyTests(_Base):
         self.assertEqual(svc._load_runtime_config_cached().backends["lemonade"].extra_body, LEMONADE_EXTRA_OLD)
 
 
+class ReasoningBudgetTests(_Base):
+    """思考預算：只有 llama.cpp 的 server 收這兩個欄位；別家收到不認得的欄位可能整個請求失敗，關著思考也沒東西可切。"""
+
+    def budget_body(self, backend, extra, **kwargs):
+        svc = service_with(backend, extra)
+        svc.settings = llm_service_module.LLM_SERVICE_SETTINGS
+        return build(svc, **kwargs)
+
+    def test_lemonade_gets_the_budget_and_the_closing_line(self):
+        body = self.budget_body("lemonade", LEMONADE_EXTRA, reasoning_budget=4000)
+        self.assertEqual(4000, body["reasoning_budget_tokens"])
+        self.assertEqual(llm_service_module.LLM_SERVICE_SETTINGS.reasoning_budget_message, body["reasoning_budget_message"])
+        self.assertIs(True, body["chat_template_kwargs"]["enable_thinking"], "模板變數照舊")
+
+    def test_no_budget_sends_neither_field(self):
+        body = self.budget_body("lemonade", LEMONADE_EXTRA)
+        self.assertNotIn("reasoning_budget_tokens", body)
+        self.assertNotIn("reasoning_budget_message", body)
+
+    def test_thinking_off_carries_no_budget(self):
+        body = self.budget_body("lemonade", LEMONADE_EXTRA, think=False, reasoning_budget=4000)
+        self.assertNotIn("reasoning_budget_tokens", body)
+        self.assertNotIn("reasoning_budget_message", body)
+
+    def test_vllm_and_ollama_get_no_budget(self):
+        for backend, extra in (("vllm", {}), ("ollama", OLLAMA_EXTRA)):
+            with self.subTest(backend=backend):
+                body = self.budget_body(backend, extra, reasoning_budget=4000)
+                self.assertFalse([key for key in body if "budget" in key], body)
+
+    def test_a_budget_written_in_the_profile_is_dropped_with_a_warning(self):
+        # 寫在設定檔的話，每個開著思考的請求（/askai、被點名、人格 agent）都會被切，不只呼叫端要的那幾個
+        written = {"reasoning_budget_tokens": 50, "thinking_budget_tokens": 50, "reasoning_budget_message": "停"}
+        for backend in ("lemonade", "vllm"):
+            with self.subTest(backend=backend):
+                llm_service_module._stale_think_keys_warned.clear()
+                with self.assertLogs(llm_service_module.logger, "WARNING") as logs:
+                    body = self.budget_body(backend, {**LEMONADE_EXTRA, **written})
+                self.assertFalse([key for key in body if "budget" in key], body)
+                self.assertIn("reasoning_budget_tokens", logs.output[0])
+        body = self.budget_body("lemonade", {**LEMONADE_EXTRA, **written}, reasoning_budget=4000)
+        self.assertEqual(4000, body["reasoning_budget_tokens"], "呼叫端給的照送")
+        self.assertEqual(llm_service_module.LLM_SERVICE_SETTINGS.reasoning_budget_message, body["reasoning_budget_message"])
+        self.assertNotIn("thinking_budget_tokens", body)
+
+
 class UnreachableKnobsTests(_Base):
     """那家後端收不到的參數不送：Lemonade 不收 Ollama 的那幾個，Ollama 的 OpenAI 相容端點沒有 options。"""
 
@@ -442,6 +490,13 @@ class GateModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("medium", second["chat_template_kwargs"]["reasoning_effort"])
         self.assertEqual({"enable_thinking": False}, third["chat_template_kwargs"])
         self.assertEqual((42, 24), (first["max_tokens"], second["max_tokens"]))
+
+    async def test_the_budget_reaches_the_request_from_both_send_paths(self):
+        messages = [{"role": "user", "content": "嗨"}]
+        await self.svc.chat_raw(model="A", messages=messages, reasoning_budget=300)
+        await self.svc.chat_with_tools(model="A", messages=messages, reasoning_budget=200)
+        await self.svc.chat_raw(model="A", messages=messages)
+        self.assertEqual([300, 200, None], [body.get("reasoning_budget_tokens") for _, body in self.client.sent])
 
     async def test_a_request_for_the_cleared_ocr_model_is_not_sent(self):
         self.changed(ocr_model=None)

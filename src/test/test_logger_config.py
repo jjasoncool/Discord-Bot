@@ -4,7 +4,7 @@
   - 類別 logger 不往 root 傳、不重複寫進主 log；httpx 這類大量寫 log 的套件壓到 WARNING
   - 測試怎麼跑都寫不進正式 log、也不印到畫面（畫面就是 docker logs）
   - bot 與工具不會被認成測試，照舊寫正式 log
-  - 同容器另開的行程（MCP server）寫自己的檔：跟 bot 寫同一個輪替檔會互相蓋掉
+  - 同容器另開的行程（MCP server、手動跑的工具）寫自己的檔，類別 logger 的檔也是：跟 bot 寫同一個輪替檔會互相蓋掉
   - 設定檔裡的 logger 名稱都對得到模組：改名或打錯字時設定不會悄悄失效
 """
 
@@ -79,6 +79,19 @@ class BuildConfigTests(unittest.TestCase):
         self.assertNotEqual(config["handlers"]["mcp_file"]["filename"],
                             config["handlers"]["main_file"]["filename"])
         self.assertEqual(build_config(RAW)["root"]["handlers"], RAW["root"]["handlers"])  # bot 照舊
+
+    def test_another_process_does_not_write_the_bots_category_files_either(self):
+        """類別 logger 不往 root 傳、自己掛著 bot 的檔：另開的行程只換 root 的話，llm_anomaly.log 照樣兩個行程一起寫。"""
+        bot_files = {name for name, h in RAW["handlers"].items() if "filename" in h} - {"mcp_file"}
+        for root in (["console"], ["mcp_file"], ["console", "mcp_file"]):
+            with self.subTest(root=root):
+                config = build_config(RAW, root_handlers=root)
+                for name in (ARTICLE_MONITOR_LOGGER, LLM_ANOMALY_LOGGER):
+                    handlers = config["loggers"][name]["handlers"]
+                    self.assertFalse(bot_files & set(handlers), (name, handlers))
+                    self.assertTrue(set(root) <= set(handlers), "照樣有地方寫")
+                    self.assertEqual(len(handlers), len(set(handlers)), "同一個去向不重複掛")
+        self.assertEqual(build_config(RAW)["loggers"][LLM_ANOMALY_LOGGER]["handlers"], ["anomaly_file"])  # bot 照舊
 
 
 class SettingsFileTests(unittest.TestCase):

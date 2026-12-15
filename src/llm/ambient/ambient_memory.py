@@ -10,6 +10,7 @@
   `recall_signature_tags(...)`。
 
 規則：抽取只在緩衝夠量、而且前景（/askai、串流）閒置時才真的跑模型，避免換模型；排程每 `memory_flush_interval_seconds` 秒檢查一次。
+  插話暫停（`switches.ambient_paused`）時排程不抽取，緩衝照收。
   政策：只記本人講自己的中性偏好，敏感類一律不存——記下來的會被召回進 prompt、說出口，記別人講的或敏感事等於替人公開。
 """
 
@@ -29,6 +30,7 @@ from llm.storage.member_profile_store import get_member_profile_store
 from llm.client.gpu_gate import foreground_recently_active, stream_busy
 from services.llm_service import LLMService
 from services.memory_service import get_memory_service
+from sys_settings import switches
 from sys_settings.llm_settings import AmbientChatSettings
 
 logger = logging.getLogger(__name__)
@@ -81,6 +83,8 @@ async def maybe_flush(*, force: bool = False) -> dict:
         return {"flushed": 0, "reason": "below_threshold"}
     if not force and (stream_busy() or foreground_recently_active(_SETTINGS.askai_grace_seconds)):
         return {"flushed": 0, "reason": "foreground_busy"}
+    if not force and switches.ambient_paused():
+        return {"flushed": 0, "reason": "paused"}
 
     model = _get_llm().resolve_ambient_model()
     if not model:

@@ -122,6 +122,16 @@
     "強度不只影響想多久，也會影響她開不開口：要換之前先拿真的插話紀錄比過。改了第一次要整段重讀提示詞"
   ],
   "ambient_reasoning_effort": "xhigh",
+  "_ambient_reasoning_budget 可以填": [
+    "off：自發插話不設思考預算（想到撞上輸出上限就略過這輪）",
+    "正整數（例：5000）：自發插話的思考寫到這麼多個 token 時，後端插一句「時間到了」結束思考、接著寫回答；被 @、接續不帶。重播插話紀錄驗過：被切的輪次比較常硬開口、夾簡體字與英文，所以先關著；帶圖的插話還常逾時再考慮開"
+  ],
+  "ambient_reasoning_budget": "off",
+  "_ambient_reply_mode 可以填": [
+    "on：插話照常",
+    "off：暫停插話——被 @、自發都不叫模型，插話記憶也不抽取（訊息照樣收），不算失敗、不通知群主，狀態面板標黃；要把顯示卡空給實測、評估時關"
+  ],
+  "ambient_reply_mode": "on",
   "_chat_vector_index 可以填": [
     "full：聊天向量用整欄 1024 維、32 位元的索引（discord_messages_idx_hnsw，約 2.2 GB）",
     "halfvec512：用前 512 維、16 位元的索引（discord_messages_idx_hnsw_h512，約 0.5 GB）；要先把那個索引建好再切，對不上只會變慢、不會錯"

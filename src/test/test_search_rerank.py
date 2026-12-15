@@ -5,7 +5,7 @@
   - 問「這次、最新、現在」時分數差不多的新文在前（歷年的兌換碼文章分數都在 0.99 以上）；問過去的事不偏向新文
   - 重排在「每種來源最多幾筆」之前：先決定誰最相關，再套上限
   - 問句向量與重排共用一次搜尋的等 GPU 額度：向量那步等不到或用完，重排就不再等（不然插話要白等兩次）
-  - reranker 讀使用者的原句（它是拿自然語言問句訓練的），挑段落還是看查詢字
+  - reranker 讀使用者的原句（它是拿自然語言問句訓練的）加上查詢字裡原句沒有的詞，挑段落還是看查詢字
 
 同檔另有只重排前 N 篇、送的段落（標題＋最相關的一段）、拿到閘門才讀模型名、分數放回原位幾組。
 reranker、向量庫、GPU 閘門、後端 HTTP 都是假的。
@@ -110,9 +110,32 @@ class RerankInSearchTests(SearchIndexTestBase):
         question = "請問多久一次？版本更新的其他說明裡有寫嗎"
         self.make_index(reranker=stub).search("深塔海墟 重置", question=question)
 
-        self.assertEqual(stub.queries, [normalize(question)])
+        self.assertEqual(stub.queries, [normalize(question) + " 深塔海墟 重置"])
         passage = next(p for p in stub.calls[0] if p.startswith("3.7 版本說明"))
         self.assertIn("深塔海墟每兩週重置一次", passage)
+
+    def test_reranker_also_reads_query_words_the_question_lacks(self):
+        # 原句沒提到要找的那隻，只讀原句時 reranker 不知道這次在找誰
+        self.db.ptt("M.1.A.004", "[情報] 穗穗", "穗穗 屬性 衍射")
+        self.db.ptt("M.1.A.005", "[閒聊] 今汐", "今汐 屬性 跟穗穗一樣嗎")
+        question = "現在開著的角色活動喚取裡，有哪一隻跟今汐同屬性？"
+        for query, tail in (("穗穗 屬性", " 穗穗"),           # 「屬性」原句有了，不再接一次
+                            ("穗穗、屬性 穗穗", " 穗穗"),     # 標點也切開、重複的只接一次
+                            ("今汐 屬性", ""),                # 都在原句裡：跟只讀原句一樣
+                            (question, "")):                  # 查詢字就是原句（考卷的原句模式）
+            with self.subTest(query):
+                stub = StubReranker()
+                self.make_index(reranker=stub).search(query, question=question)
+                self.assertEqual(stub.queries, [normalize(question) + tail])
+
+    def test_case_is_ignored_when_matching_but_kept_when_adding(self):
+        # 沒有原句時 reranker 讀的是查詢字原本的寫法，接上去的詞也照原本的寫法
+        for query, question, tail in (("up 深塔海墟", "這期 UP 是誰？", " 深塔海墟"),
+                                      ("UP 深塔海墟 up", "這期是誰？", " UP 深塔海墟")):
+            with self.subTest(query):
+                stub = StubReranker()
+                self.make_index(reranker=stub).search(query, question=question)
+                self.assertEqual(stub.queries, [normalize(question) + tail])
 
     def test_blank_question_falls_back_to_the_query(self):
         stub = StubReranker()

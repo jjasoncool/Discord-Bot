@@ -2,6 +2,7 @@
 
 守的底線：
   - 只把簡體與日文字形換成繁體；繁體裡本來就有的字一個都不動（回路不變迴路、凶不變兇）
+  - 簡轉繁、日文字形都給不出 Big5 字時才照台灣用字換（为众启伪着 → 為眾啟偽著），`model_text` 也一樣
   - 有假名的行整行不動
   - `model_text` 把當「麼」用的「么」換掉；當「最小的」用的不動（老么、么妹）
   - `model_glyphs` 換的字跟 `model_text` 一樣：送出前認群友名字要照換過的寫法比
@@ -36,9 +37,17 @@ class GlyphTest(unittest.TestCase):
         self.assertEqual(traditional_glyphs("邮件领取有效期；夢魇·嗚咔咔；最多叠加2層"), "郵件領取有效期；夢魘·嗚咔咔；最多疊加2層")
 
     def test_traditional_text_is_left_exactly_as_it_is(self):
-        """繁體照樣在用的寫法（回路、凶、里、么、着）與名詞裡的罕用字都不動：只換編不進 Big5、又轉得出一個 Big5 字的字。"""
-        text = "共鳴回路10 > 共鳴解放10；無常凶鷺；三公里；什么；穿着；瑝瓏；綴星紡宙之綞；台北"
+        """繁體照樣在用的寫法（回路、凶、里）、Big5 裡有的簡體字（么、种）與名詞裡的罕用字都不動：只換編不進 Big5、又轉得出一個 Big5 字的字。"""
+        text = "共鳴回路10 > 共鳴解放10；無常凶鷺；三公里；什么；种子；瑝瓏；綴星紡宙之綞；台北"
         self.assertEqual(traditional_glyphs(text), text)
+
+    def test_simplified_forms_outside_big5_after_s2t_use_taiwan_forms(self):
+        """簡轉繁給「爲衆啓僞着」，都不在 Big5：改用台灣用字。簡轉繁、日文字形給得出 Big5 字的照它們，
+        台灣用字會改用字（腭→齶不是顎；相容區的「里」→里不是裡）。"""
+        self.assertEqual(traditional_glyphs("为众启伪着"), "為眾啟偽著")
+        self.assertEqual(traditional_glyphs("大家为了这个穿着"), "大家為了這個穿著")
+        self.assertEqual(traditional_glyphs("上腭"), "上齶")
+        self.assertEqual(traditional_glyphs("三公\uf9e9"), "三公里")
 
     def test_lines_with_kana_and_non_han_text_are_untouched(self):
         """日文的漢字很多也編不進 Big5，有假名的那行換了會把日文改壞。"""
@@ -82,6 +91,11 @@ class ModelTextTest(unittest.TestCase):
         self.assertEqual(model_text("幹么這樣", feature="askai"), "幹麼這樣", "已經是繁體的幹，只換么")
         self.assertEqual(model_text_stats(1)[self.today()]["askai"], {"replies": 3, "fixed": 3, "chars": 8},
                          "第一則 5 個么；干么的干與么各算一個；幹么只算么")
+
+    @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
+    def test_taiwan_forms_are_used_and_counted(self):
+        self.assertEqual(model_text("为众启伪着", feature="askai"), "為眾啟偽著")
+        self.assertEqual(model_text_stats(1)[self.today()]["askai"], {"replies": 1, "fixed": 1, "chars": 5})
 
     @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
     def test_simplified_zhe_and_dui_before_yao(self):

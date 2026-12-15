@@ -81,19 +81,23 @@ class IntelSessionTests(_IntelServerBase):
         ids = [hit["id"] for hit in out["results"]]
         self.assertIn("article:4930", ids)
         self.assertTrue(all(set(hit) <= set(_SEARCH_FIELDS) for hit in out["results"]))
-        self.assertEqual(self.reranker.queries, [normalize("演唱會在哪裡辦？")])   # 模型沒帶原句，補上
+        # 模型沒帶原句，補上（搜尋端另外接查詢字，見 test_search_rerank）
+        self.assertEqual(len(self.reranker.queries), 1)
+        self.assertTrue(self.reranker.queries[0].startswith(normalize("演唱會在哪裡辦？")))
         self.assertEqual(session.calls[0]["tool"], "search")
         self.assertEqual(session.calls[0]["result_ids"], ids)
         self.assertEqual(session.calls[0]["query"], "桃園會展中心", "紀錄留模型寫的查詢字（夜間候選看它查了什麼）")
 
     async def test_the_askers_question_replaces_the_models_and_the_limit_is_capped(self):
-        """模型會連原句一起改寫（不認得的新角色名換成別的角色）：重新排序一律讀使用者真正問的那句。"""
+        """模型會連原句一起改寫（不認得的新角色名換成別的角色）：重新排序讀的原句一律是使用者真正問的那句。"""
         session = await self.prepare(search_limit=1)
         out = json.loads(await session.execute(
             "search", {"query": "桃園會展中心", "question": "場館在哪", "limit": 20}))
 
         self.assertEqual(len(out["results"]), 1)
-        self.assertEqual(self.reranker.queries, [normalize("演唱會在哪裡辦？")])
+        self.assertEqual(len(self.reranker.queries), 1)
+        self.assertTrue(self.reranker.queries[0].startswith(normalize("演唱會在哪裡辦？")))
+        self.assertNotIn("場館在哪", self.reranker.queries[0])
 
     async def test_fetch_text_is_capped(self):
         session = await self.prepare(fetch_max_chars=100)

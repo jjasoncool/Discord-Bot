@@ -28,7 +28,8 @@
     1. 召回：全詞（三字組索引，含全部長關鍵字）、兩字組 BM25（整句或關鍵字切成兩字一組）、
        一個字的關鍵字（走 LIKE）三路各撈一批，再照「含了幾個關鍵字」、兩字組那一路的 BM25 名次、新的在前排好
     2. 合併：關鍵字的名次和向量（語意）的名次用 RRF 合併
-    3. 重排：合併後的前幾十篇讓 reranker 逐篇讀過、重新排序；呼叫端給了使用者的原句（`question`）就用原句判斷
+    3. 重排：合併後的前幾十篇讓 reranker 逐篇讀過、重新排序；呼叫端給了使用者的原句（`question`）就讀原句，
+       後面接查詢字裡原句沒有的詞
     4. 同一串只留幾樓：巴哈同一個討論串的樓層只留排最前面的 `thread_floors_kept` 樓在原位，其餘移到最後。每一樓都帶著
        討論串標題，標題對得上時一串的樓層會把前段佔滿（連只有兩則留言的樓層也排在前面），別篇擠不進模型看得到的那幾筆。
        留兩樓不留一樓：reranker 有時把回覆排在主文前面，只留一樓會丟掉真正的答案（考卷量過，記在交接檔 `mcp-search-tools`）。
@@ -198,6 +199,21 @@ def _any_phrase(term: str) -> str:
 
 def _like_pattern(term: str) -> str:
     return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _rerank_query(query: str, question: Optional[str]) -> str:
+    """reranker 讀的那句：原句，後面接查詢字裡原句沒有的詞；沒有原句就是查詢字。
+    比對不分大小寫，接上的詞照查詢字原本的寫法：沒有原句時 reranker 讀的也是原本的寫法。"""
+    asked = normalize((question or "").strip())
+    if not asked:
+        return normalize(query)
+    lowered = asked.lower()
+    added: dict[str, str] = {}
+    for term in _TERM_SPLIT.split(normalize(query)):
+        key = term.lower()
+        if term and key not in lowered and key not in added:
+            added[key] = term
+    return " ".join([asked, *added.values()])
 
 
 def _age_years(published_at: str, today: date) -> float:
@@ -438,6 +454,8 @@ class SearchIndex:
 
         為什麼分開：關鍵字適合找（全詞、BM25），reranker 是拿自然語言的問句訓練的，拿「卜靈 身分」這種
         斷片去判斷哪篇在回答，反而排不準（2026-10-08 評估：關鍵字模式加上重排，MRR 0.559 → 0.483）。
+        原句後面接查詢字裡原句沒有的詞：模型查的常是原句沒提到的名字（問「哪隻跟今汐同屬性」、查「穗穗 屬性」），
+        只讀原句時 reranker 不知道這次在找誰，答案排不上；原句照樣留著，模型把名字改寫錯時還有原句的寫法。
 
         超過 `slow_search_seconds` 就把每一步花的時間寫進 log：慢可能是冷快取（硬碟讀取）或等 GPU，要分得出來。"""
         timings: dict[str, float] = {}
@@ -642,7 +660,8 @@ class SearchIndex:
     def _rerank(self, query: str, rows: list, *, question: Optional[str] = None,
                 max_wait_seconds: Optional[float] = None, head_size: Optional[int] = None) -> list:
         """前 `head_size` 篇（預設 `rerank_candidates`，近期名單補進來的另外加）照 reranker 的分數重排，其餘照舊接在後面。
-        有原句就讓 reranker 讀原句；每篇挑哪一段還是看查詢字（關鍵字就是要找的詞，原句多了「是什麼」這類虛字）。
+        有原句就讓 reranker 讀原句加上查詢字裡原句沒有的詞（`_rerank_query`）；每篇挑哪一段還是看查詢字
+        （關鍵字就是要找的詞，原句多了「是什麼」這類虛字）。
         `max_wait_seconds` 是這次搜尋剩下的等 GPU 額度，用完（≤ 0）就不重排。
         reranker 壞掉、GPU 等太久、回傳筆數不對，都照原本的名次（搜尋本身不能因此失敗）。"""
         if self.reranker is None or len(rows) < 2 or not self.rerank_enabled():
@@ -654,8 +673,7 @@ class SearchIndex:
         head, tail = rows[:size], rows[size:]
         passages = [best_passage(query, row["search_text"], self.rerank_passage_chars) for row in head]
         try:
-            scores = self.reranker.rerank(normalize((question or "").strip() or query), passages,
-                                          max_wait_seconds=max_wait_seconds)
+            scores = self.reranker.rerank(_rerank_query(query, question), passages, max_wait_seconds=max_wait_seconds)
         except Exception as exc:
             logger.warning("重新排序失敗，這次照原本的名次：%s", exc)
             return rows

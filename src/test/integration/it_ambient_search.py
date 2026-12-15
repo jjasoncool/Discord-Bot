@@ -18,6 +18,7 @@ from datetime import datetime
 from llm.ambient import ambient_reply, ambient_search
 from llm.ambient.ambient_reply import _load_ambient_prompt
 from llm.prompt.prompt_builder import today_label
+from sys_settings import switches
 from sys_settings.llm_settings import AskAIIntelSettings, load_llm_runtime_config, LLMServiceSettings
 from sys_settings.time_settings import APP_TZ
 
@@ -95,7 +96,11 @@ async def run_one(name: str, spec: dict, model: str) -> dict:
         max_tool_rounds=ambient_search.max_tool_rounds(),
         tool_nudge=ambient_search.NUDGE,
         tools_plain_fallback=False,
-        max_tokens=ambient_reply._SETTINGS.directed_max_tokens if spec["directed"] else None,
+        max_tokens=(ambient_reply._SETTINGS.directed_max_tokens if spec["directed"]
+                    else ambient_reply._SETTINGS.spontaneous_max_tokens),
+        retry_without_thinking=spec["directed"],
+        reasoning_effort=switches.ambient_reasoning_effort(),
+        reasoning_budget=None if spec["directed"] else switches.ambient_reasoning_budget(),
     )
     elapsed = time.perf_counter() - started
     raw = (result.reply or "").strip()

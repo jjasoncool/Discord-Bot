@@ -213,6 +213,7 @@ class PassFlowTests(unittest.TestCase):
         self.deleted_calls = []
         self.aliases = {}          # user_id 字串 → 自介、印象登記的暱稱
         self.alias_lookups = []    # 查過哪些人的暱稱（伺服器, 哪些人）
+        self.paused = False        # 開關 ambient_reply_mode 是 off（不換的話會讀正式的開關檔）
 
     @staticmethod
     def _reset_failures():
@@ -324,6 +325,7 @@ class PassFlowTests(unittest.TestCase):
             _record_ambient_interaction=self.record_interaction,
             _get_llm=lambda: self.llm,
             _aliases_of=self._lookup_aliases,
+            _paused=lambda: self.paused,
         )
         if self.rest_window is not None:
             del stubs["_fetch_recent"]
@@ -2149,9 +2151,7 @@ class PassFlowTests(unittest.TestCase):
     # ── 查詢工具、日期、長度上限 ──
     def test_without_search_tools_the_model_gets_no_tool_runner(self):
         self._run(_message())
-        kw = self._generate_kwargs()
-        self.assertIsNone(kw["tool_runner"])
-        self.assertIsNone(kw["max_tokens"], "自發插話不設輸出上限")
+        self.assertIsNone(self._generate_kwargs()["tool_runner"])
 
     def test_search_tools_are_handed_over_with_one_round_the_ambient_nudge_and_no_plain_fallback(self):
         self.search_tools = SimpleNamespace(mode="dry_run", tools=[{"function": {"name": "web_search"}}], instructions="規則")
@@ -2166,9 +2166,67 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message(), directed=True)
         self.assertRegex(self._generate_kwargs()["today"], r"^\d{4}-\d{2}-\d{2}（星期.）$")
 
-    def test_only_directed_replies_get_the_length_cap(self):
-        self._run(_message(), directed=True)
-        self.assertEqual(ambient_reply._SETTINGS.directed_max_tokens, self._generate_kwargs()["max_tokens"])
+    def _cap_sent(self, **how):
+        self.llm.generate_reply.reset_mock()
+        self._fresh_round()
+        self._run(_message(), **how)
+        kwargs = self._generate_kwargs()
+        return kwargs["max_tokens"], kwargs["retry_without_thinking"]
+
+    def test_called_replies_retry_without_thinking_and_spontaneous_ones_do_not(self):
+        settings = ambient_reply._SETTINGS
+        self.assertEqual((settings.directed_max_tokens, True), self._cap_sent(directed=True))
+        self.assertEqual((settings.directed_max_tokens, True), self._cap_sent(directed=True, followup=True))
+        self.assertEqual((settings.spontaneous_max_tokens, False), self._cap_sent())
+        self.assertGreater(settings.spontaneous_max_tokens, settings.directed_max_tokens)
+
+    def _budget_sent(self, value, **how):
+        self.llm.generate_reply.reset_mock()
+        self._fresh_round()
+        with mock.patch.object(switches, "current", lambda: Switches(ambient_reasoning_budget=value)):
+            self._run(_message(), **how)
+        return self._generate_kwargs()["reasoning_budget"]
+
+    def test_the_thinking_budget_goes_only_to_spontaneous_rounds(self):
+        self.assertEqual(4000, self._budget_sent(4000))
+        self.assertIsNone(self._budget_sent(4000, directed=True))
+        self.assertIsNone(self._budget_sent(4000, directed=True, followup=True))
+        self.assertIsNone(self._budget_sent("off"))
+
+    def test_a_spontaneous_round_that_hits_the_cap_is_slow_and_keeps_its_thinking(self):
+        sent = []
+        owner_alerts.set_listener(sent.append)
+        thought = "Let me weigh #3 again. " * 50 + "Still undecided about the tone"
+
+        async def think_until_the_cap(**_kwargs):
+            llm_service._REASONING_SINK.get().append(thought)
+            return SimpleNamespace(reply=llm_service.THOUGHT_TOO_LONG_REPLY, error_kind="length",
+                                   error_detail="#2\n喔 你這個", prompt_record_log="PROMPT")
+
+        self.llm.generate_reply = mock.AsyncMock(side_effect=think_until_the_cap)
+        for _ in range(ambient_reply._SETTINGS.failure_alert_after + 1):
+            self._fresh_round()
+            msg = _message()
+            with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                self._run(msg)
+            self.assertEqual(0, self._sent(msg))
+        self.assertEqual("error:length", self.debug_writes[-1]["outcome"])
+        self.assertEqual([thought], self.debug_writes[-1]["reasoning"], "撞到上限那次的思考寫進紀錄檔")
+        self.assertIn("#2\n喔 你這個", self.debug_writes[-1]["reply"], "寫到一半的回答也記")
+        self.assertTrue(any("撞到輸出上限" in line for line in logs.output))
+        self.assertEqual(0, ambient_reply.failure_status()[0], "太慢不算失敗")
+        self.assertEqual([], sent, "不通知群主")
+
+    # ── 暫停：開關 ambient_reply_mode 是 off ──
+    def test_a_paused_round_never_calls_the_model(self):
+        self.paused = True
+        for how in ({}, {"directed": True}, {"directed": True, "followup": True}):
+            with self.subTest(**how):
+                msg = _message()
+                self._run(msg, **how)
+                self.llm.generate_reply.assert_not_awaited()
+                self.assertEqual(0, self._sent(msg))
+        self.assertEqual(0, ambient_reply.failure_status()[0], "暫停不算失敗")
 
     def test_a_leaked_tool_call_is_never_sent(self):
         self._model_says('<tool_call>{"name": "web_search"}</tool_call>')
@@ -2614,6 +2672,22 @@ class PassFlowTests(unittest.TestCase):
         self._run(msg)
         self.assertEqual(0, self._sent(msg))
 
+    def test_a_thought_cut_by_the_budget_is_not_read_as_a_decision(self):
+        # 預算把思考切在半路，切點前剛好列過 [PASS] 這個選項：不是想好的結論，她照收尾那句寫出來的話照送
+        thought = "Options: 1) tease #3 about the build 2) [PASS]"
+        self._model_thinks(thought + llm_service.LLM_SERVICE_SETTINGS.reasoning_budget_message)
+        msg = _message()
+        with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+            self._run(msg)
+        self.assertEqual(1, self._sent(msg))
+        self.assertTrue(any("思考被預算切掉" in line for line in logs.output))
+        # 同一段思考沒被切就照思考不送：放行的是預算那句
+        self._fresh_round()
+        self._model_thinks(thought)
+        msg = _message()
+        self._run(msg)
+        self.assertEqual(0, self._sent(msg))
+
     def test_an_answer_rewritten_without_thinking_is_sent(self):
         # 想到上限被切、關掉思考重答：重答那次沒有思考，被切的那段沒想完，不拿來擋
         self._model_thinks("He went back to his own topic.\n\nFinal answer: [PASS]", "")
@@ -2725,6 +2799,72 @@ class PassFlowTests(unittest.TestCase):
         self.assertEqual([], checked)
 
 
+class PauseTests(unittest.TestCase):
+    """開關 ambient_reply_mode 是 off：入口不排任何一輪、記憶不抽取、狀態面板與重測講暫停中；log 一段暫停只記一次。"""
+
+    def setUp(self):
+        ambient_reply._PROC_STATE.clear()
+        self.addCleanup(ambient_reply._PROC_STATE.clear)
+        self.mode = "off"
+        self.enterContext(mock.patch.object(switches, "current", lambda: Switches(ambient_reply_mode=self.mode)))
+        self.enterContext(mock.patch.object(ambient_reply, "_pause_noted", False))
+        self.remembered = []
+        self.passes = mock.AsyncMock()
+        llm = SimpleNamespace(resolve_ambient_model=lambda: "m", probe_reply=mock.AsyncMock())
+        self.llm = llm
+        for name, value in (("_get_llm", lambda: llm), ("_resolve_target_channel_id", lambda: CHANNEL_ID),
+                            ("enqueue_for_memory", self.remembered.append), ("_wait_for_quiet", mock.AsyncMock()),
+                            ("_run_one_ambient_pass", self.passes)):
+            self.enterContext(mock.patch.object(ambient_reply, name, value))
+        self.bot = SimpleNamespace(user=BOT_USER, ambient_tracker={})
+
+    def _send(self, message):
+        asyncio.run(ambient_reply.maybe_ambient_reply(self.bot, message))
+
+    def test_nothing_is_queued_but_the_message_is_still_remembered(self):
+        msg = _message("琇紫 你覺得呢")
+        msg.mentions = [BOT_USER]
+        self._send(msg)
+        self.passes.assert_not_awaited()
+        self.assertEqual([msg], self.remembered, "記憶緩衝照收")
+        self.mode = "on"
+        self._send(_message("恢復之後"))
+        self.passes.assert_awaited_once()
+
+    def test_the_pause_is_logged_once_and_so_is_the_resume(self):
+        with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+            for mid in (1, 2, 3):
+                self._send(_message("聊天", mid=mid))
+            self.mode = "on"
+            self._send(_message("恢復", mid=4))
+            self._send(_message("又一則", mid=5))
+        lines = [line for line in logs.output if "插話暫停中" in line or "插話恢復" in line]
+        self.assertEqual(2, len(lines), lines)
+        self.assertIn("插話暫停中", lines[0])
+        self.assertIn("插話恢復", lines[1])
+
+    def test_the_status_and_the_retest_say_it_is_paused(self):
+        self.assertEqual(ambient_reply.PAUSED, ambient_reply.not_running(), "狀態面板認這句標黃")
+        result = asyncio.run(ambient_reply.probe_generation())
+        self.assertEqual((False, True), (result.ok, result.untested))
+        self.assertIn("暫停", result.text)
+        self.llm.probe_reply.assert_not_awaited()
+
+    def test_memory_is_not_extracted_while_paused(self):
+        from llm.ambient import ambient_memory
+        observe = mock.AsyncMock(return_value={})
+        with mock.patch.object(ambient_memory, "_BUFFER", [{"guild_id": 1, "author_id": 2, "alias": "a", "text": "我喜歡貓"}] * 50), \
+                mock.patch.object(ambient_memory, "stream_busy", lambda: False), \
+                mock.patch.object(ambient_memory, "foreground_recently_active", lambda *_a: False), \
+                mock.patch.object(ambient_memory, "_get_llm", lambda: self.llm), \
+                mock.patch.object(ambient_memory, "get_memory_service", lambda: SimpleNamespace(observe=observe)):
+            self.assertEqual("paused", asyncio.run(ambient_memory.maybe_flush())["reason"])
+            observe.assert_not_awaited()
+            self.mode = "on"
+            self.assertEqual(50, asyncio.run(ambient_memory.maybe_flush())["flushed"])
+        observe.assert_awaited()
+
+
 class GenerationProbeTests(unittest.IsolatedAsyncioTestCase):
     """狀態面板「AI 插話」的重測：照插話實際的模型與思考強度送一題短的，才測得出「設定這顆模型不收」這種壞法。
     拿顯示卡等有上限（交給 `LLMService.probe_reply`）；判成敗的標準跟真的插話輪一樣：太慢不算壞。"""
@@ -2737,6 +2877,7 @@ class GenerationProbeTests(unittest.IsolatedAsyncioTestCase):
                                    probe_reply=mock.AsyncMock(return_value=self._result(True)))
         self.enterContext(mock.patch.object(ambient_reply, "_get_llm", lambda: self.llm))
         self.enterContext(mock.patch.object(ambient_reply, "_resolve_target_channel_id", lambda: CHANNEL_ID))
+        self.enterContext(mock.patch.object(switches, "current", lambda: Switches()))   # 不讀正式的開關檔（可能暫停中）
 
     @staticmethod
     def _result(ok, *, kind="", busy=False, detail=""):

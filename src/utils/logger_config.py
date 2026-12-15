@@ -70,8 +70,9 @@ def build_config(raw: dict, *, log_dir: str = LOG_DIR, test_log_name=None, level
                  root_handlers=None) -> dict:
     """把設定檔內容轉成可直接交給 dictConfig 的 dict（不碰全域狀態，方便測試）。
 
-    `root_handlers`：換掉 root 的去向。給同一個容器裡另開的行程用（例如 MCP server）：
-    兩個行程寫同一個輪替檔，輪替時會互相蓋掉，所以那個行程的 root 改寫自己的檔。
+    `root_handlers`：換掉 root 的去向。給同一個容器裡另開的行程用（例如 MCP server、手動跑的工具）：
+    兩個行程寫同一個輪替檔，輪替時會互相蓋掉，所以那個行程的 root 改寫自己的檔。類別 logger 不往 root 傳、自己掛著
+    bot 的檔（`llm_anomaly.log` 這類），那幾個檔也換成同一組去向。
     """
     config = copy.deepcopy(raw)
     for handler in config.get("handlers", {}).values():
@@ -88,6 +89,12 @@ def build_config(raw: dict, *, log_dir: str = LOG_DIR, test_log_name=None, level
         config.setdefault("root", {})["level"] = level
     if root_handlers is not None:
         config.setdefault("root", {})["handlers"] = list(root_handlers)
+        files = {name for name, handler in config.get("handlers", {}).items() if "filename" in handler}
+        for section in config.get("loggers", {}).values():
+            if files & set(section.get("handlers", [])):
+                swapped = [target for name in section["handlers"]
+                           for target in (root_handlers if name in files else [name])]
+                section["handlers"] = list(dict.fromkeys(swapped))
     return config
 
 

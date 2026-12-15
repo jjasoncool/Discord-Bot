@@ -2,11 +2,14 @@
 
 一輪的形狀：
 
-    收集階段（thinking 關閉，最多 MAX_STEPS 步）
+    收集階段（thinking 關閉，最多 MAX_STEPS 步，每步輸出上限 COLLECT_MAX_TOKENS）
         每步前禮讓前景 → chat_with_tools(tools=...) → 有 tool_calls 就執行、回填
         沒有 tool_calls 或 token 預算用盡 → 跳出
-    產出階段（thinking 依 FINAL_STEP_THINKING，預設關閉）
+        第 1 步就沒有 tool_calls → 重叫一次，還是沒有就收掉（no_tools），不進產出
+    產出階段（thinking 依 FINAL_STEP_THINKING，預設關閉；輸出上限 FINAL_MAX_TOKENS）
         chat_with_tools(response_format=diff schema) → 解析成 dict
+
+逾時一律收成 `timeout` 狀態，不算進連續失敗（`store.failure_streak`）。
 
 收集階段一律不開 thinking：「下一步呼叫哪個工具」是機械決策（schema 已把選項限死，
 實測關閉思考時 4.4 秒就正確產出）。產出階段原本開著，實測沒有可量到的品質差異、
@@ -27,10 +30,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
 
 from llm.client.gpu_gate import yield_to_foreground
+from llm.client.http_client import LlmTimeoutError
 from llm.client.tool_calls import assistant_message, call_name_and_arguments, tool_message
-from services.llm_service import LLMAPIError
+from llm.persona.agent import store
 from llm.persona.agent import tools as agent_tools
 from llm.persona.agent.schema import build_response_format
+from services.llm_service import LLMAPIError
 from sys_settings.llm_settings import AmbientChatSettings
 from sys_settings.paths import prompt_file
 from sys_settings.time_settings import APP_TZ
@@ -78,6 +83,15 @@ YIELD_MAX_WAIT_SECONDS = 600.0
 # 產出步驟的 timeout。收集步驟走預設即可；產出步驟若打開 thinking 會吐數千個推理
 # token（33 tok/s），300 秒的預設不夠用 → 比照人格萃取拉到 600 秒。
 FINAL_TIMEOUT_SECONDS = 600
+#: 產出步的輸出上限：正常的產出實測最多約 9 千 token，多留一半以上。超過的是在原地打轉，
+#: 寫到上限的 JSON 被截斷、記成 rejected_schema，不重答；沒有上限時要跑滿 FINAL_TIMEOUT_SECONDS 才放棄。
+FINAL_MAX_TOKENS = 14000
+#: 收集步的輸出上限：一步只寫工具呼叫，實測最多約 900 token。寫到上限還沒寫完工具呼叫的，
+#: 當成不再呼叫工具、拿手上的資料去產出。
+COLLECT_MAX_TOKENS = 2000
+#: JSON 解析失敗時 log 留下的開頭與結尾字數：結尾看得出卡在哪裡打轉
+_RAW_HEAD_CHARS = 300
+_RAW_TAIL_CHARS = 600
 
 _PROMPT_PATH = prompt_file("persona_agent_prompt.json")
 _DESCRIPTION_RULES_PATH = prompt_file("persona_description_rules.txt")
@@ -210,13 +224,13 @@ class AgentRun:
     """一位使用者的執行結果。"""
 
     user_id: str
-    status: str  # ok / rejected_schema / max_steps / context_exceeded / error / quarantined
+    status: str  # ok / rejected_schema / max_steps / no_tools / context_exceeded / timeout / error / quarantined
     diff: Optional[dict[str, Any]] = None
     steps: int = 0
     trace: list[StepTrace] = field(default_factory=list)
     duration_ms: int = 0
     estimated_tokens: int = 0
-    #: True 代表最終步的 thinking 把 context 想光（finish_reason=length、content 全空），
+    #: True 代表最終步的 thinking 把 context 或輸出上限想光（content 全空），
     #: 改以關閉 thinking 重跑產出。輸入沒被動過，只是少了深思——評測時要分開看。
     thinking_exhausted: bool = False
     error: Optional[str] = None
@@ -271,10 +285,9 @@ async def run_for_user(
         loop = asyncio.get_running_loop()
 
         # ── 收集階段（thinking 關閉）─────────────────────────────────
-        budget_exhausted = False
-        for step in range(1, max_steps + 1):
+        async def collect() -> Any:
             await _yield_to_foreground(trace)
-            result = await _call_model(
+            return await _call_model(
                 service,
                 messages=messages,
                 trace=trace,
@@ -282,8 +295,16 @@ async def run_for_user(
                 tools=agent_tools.TOOL_DEFINITIONS,
                 think=False,
                 temperature=0.3,
+                max_tokens=COLLECT_MAX_TOKENS,
                 trace_id=trace,
             )
+
+        budget_exhausted = False
+        for step in range(1, max_steps + 1):
+            result = await collect()
+            if step == 1 and not result.wants_tool_call:
+                logger.info("persona agent trace=%s 第 1 步沒呼叫工具，重叫一次", trace)
+                result = await collect()
             run.steps = step
             # 伺服器算的精確值，取代上一輪的估算（含 chat template 標記等我們看不到的部分）
             actual = (result.usage or {}).get("prompt_tokens")
@@ -301,8 +322,17 @@ async def run_for_user(
                 pending_tokens = 0
 
             if not result.wants_tool_call:
+                if step == 1:
+                    # 手上沒有任何資料：有上一版的人進產出一定寫不出版本（模型沒看到上一版），其他人也沒有
+                    # 證據可引，只是白跑一次最長的那步。記成失敗（狀態不是 ok），一直這樣的人才會被隔離、浮出來
+                    run.status = "no_tools"
+                    run.error = "第 1 步重叫一次仍沒呼叫工具，沒進產出"
+                    run.estimated_tokens = used_tokens
+                    logger.warning("persona agent trace=%s %s", trace, run.error)
+                    return run
                 logger.info(
-                    "persona agent trace=%s 第 %d 步不再呼叫工具，進入產出階段", trace, step
+                    "persona agent trace=%s 第 %d 步不再呼叫工具（finish_reason=%s），進入產出階段",
+                    trace, step, result.finish_reason,
                 )
                 break
 
@@ -395,6 +425,7 @@ async def run_for_user(
             response_format=build_response_format(),
             temperature=0.3,
             timeout=final_timeout,
+            max_tokens=FINAL_MAX_TOKENS,
             trace_id=trace,
         )
         try:
@@ -403,15 +434,15 @@ async def run_for_user(
                 think=FINAL_STEP_THINKING, **final_kwargs
             )
         except LLMAPIError as exc:
-            # thinking 把 context 想光：finish_reason=length、content 全空、推理塞滿 context。
+            # thinking 把 context 或輸出上限想光：content 全空（撞到上限時服務層回 length）。
             # 關掉 thinking 重跑一次——**輸入完全沒動**，只是少了深思，這跟「裁掉資料再問」
             # 是兩回事：那個會產出假陰性，這個只是品質降一級，而且有旗標標記得出來。
-            if getattr(exc, "kind", None) != "empty_content" or not FINAL_STEP_THINKING:
+            if getattr(exc, "kind", None) not in ("empty_content", "length") or not FINAL_STEP_THINKING:
                 # thinking 本來就關著還空 content → 是真的異常，不該吞掉當成「想太久」
                 raise
             run.thinking_exhausted = True
             logger.warning(
-                "persona agent trace=%s thinking 用光 context，改以關閉 thinking 重試", trace
+                "persona agent trace=%s thinking 把 context 或輸出上限想光，改以關閉 thinking 重試", trace
             )
             await _yield_to_foreground(trace)
             final = await _call_model(
@@ -422,10 +453,13 @@ async def run_for_user(
             diff = json.loads(final.content)
         except json.JSONDecodeError as exc:
             run.status = "rejected_schema"
-            run.error = f"最終輸出不是合法 JSON：{exc}"
+            cut = final.finish_reason == "length"
+            run.error = f"最終輸出不是合法 JSON：{exc}" + ("（寫到輸出上限被截斷）" if cut else "")
+            raw = final.content
             logger.error(
-                "persona agent trace=%s 最終輸出解析失敗：%s | raw=%s",
-                trace, exc, final.content[:300],
+                "persona agent trace=%s 最終輸出解析失敗：%s finish_reason=%s 長度=%d | 開頭=%s | 結尾=%s",
+                trace, exc, final.finish_reason, len(raw), raw[:_RAW_HEAD_CHARS],
+                raw[_RAW_HEAD_CHARS:][-_RAW_TAIL_CHARS:],
             )
             return run
 
@@ -441,6 +475,12 @@ async def run_for_user(
         run.error = str(exc)
         logger.warning("persona agent trace=%s context 不足，本次放棄：%s", trace, exc)
         return run
+    except LlmTimeoutError as exc:
+        # 自成一種狀態，連續失敗才分得出來、不算它。是預期中的失敗，不印 traceback
+        run.status = store.TIMEOUT
+        run.error = f"{type(exc).__name__}: {exc}"
+        logger.warning("persona agent trace=%s 逾時，本次放棄：%s", trace, exc)
+        return run
     except Exception as exc:  # 單人失敗不影響其他人
         run.status = "error"
         run.error = f"{type(exc).__name__}: {exc}"
@@ -455,7 +495,7 @@ async def run_for_user(
         )
         if run.thinking_exhausted:
             logger.warning(
-                "persona agent trace=%s 本次未經 thinking 產出（推理把 context 用光），"
+                "persona agent trace=%s 本次未經 thinking 產出（推理把 context 或輸出上限想光），"
                 "評測時需與正常結果分開看", trace,
             )
 
@@ -648,7 +688,7 @@ async def run_and_persist(
     版本沒寫成（資料庫錯誤）也算這次失敗：照記 ok 的話連續失敗會歸零、這個人要等
     下次講話才重跑，通過驗證的內容也只剩記憶體裡這一份。
     """
-    from llm.persona.agent import store, validation
+    from llm.persona.agent import validation
 
     streak = await run_db(store.failure_streak, guild_id, user_id) if save else None
     failures = streak.count if streak else 0

@@ -6,7 +6,8 @@
 
   - 模型：`llm_runtime_config.json` 的 `rerank_model`（後端載入；和主模型、embedding 各佔一個位置）
   - 送什麼：標題＋文件裡和問題最相關的那一段（切段規則同向量；挑和問題重疊的兩字組最多的那段）
-  - 問題用哪個：呼叫端給了使用者的原句就用原句（reranker 是拿自然語言問句訓練的），沒給才用查詢字
+  - 問題用哪個：呼叫端給了使用者的原句就讀原句（reranker 是拿自然語言問句訓練的），後面接查詢字裡原句沒有的詞
+    （組法在 `index._rerank_query`）；沒給才用查詢字
   - 排 GPU 的隊（`gpu_gate.gpu_exclusive_sync`），最多等這次搜尋剩下的等待額度（`max_wait_seconds`，
     沒給就用 `query_gpu_wait_seconds`）；等不到或出錯就丟例外，搜尋照原本的名次（見 `index.SearchIndex._rerank`）
   - 模型名稱與載入選項在拿到閘門之後才讀：search-mcp 是另一個行程，bot 記下的「換下來的模型」管不到它，等閘門的期間

@@ -265,7 +265,10 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         await mcp_server.server.call_tool("search", {"query": "桃園會展中心", "question": "演唱會在哪裡辦？"})
         await mcp_server.server.call_tool("search", {"query": "桃園會展中心"})
 
-        self.assertEqual(stub.queries, [normalize("演唱會在哪裡辦？"), normalize("桃園會展中心")])
+        # 搜尋端另外接查詢字，見 test_search_rerank
+        self.assertEqual(len(stub.queries), 2)
+        self.assertTrue(stub.queries[0].startswith(normalize("演唱會在哪裡辦？")))
+        self.assertEqual(stub.queries[1], normalize("桃園會展中心"))
 
     async def test_the_query_and_question_are_only_in_the_debug_line(self):
         with self.assertLogs(mcp_server.logger, "DEBUG") as logs:
