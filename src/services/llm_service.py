@@ -26,6 +26,7 @@
 - `ModelSwapError`／`ModelRetired`：換模型沒做成／排隊時選的模型被換下來，請求都沒送出（審核、讀圖照種類改用主模型）。
 - `LLMAPIError`：`LlmAPIError` 的別名，模型請求的錯誤（人格 agent 接它）。
 - `collect_reasoning`：收一段期間模型每次的思考內容（插話的紀錄檔）。
+- `thought_cut_by_budget`：一段思考是不是被思考預算切掉的（插話判讀、預算的探測與重播工具）。
 - `log_llm_usage`：每個請求一行用量紀錄（Hermes 的模型端點也用）。
 - `GenerateReplyResult`／`ChatMessageResult`：`generate_reply`、`chat_with_tools` 的結果。
 - `TRUNCATED_NOTE`：回答被長度上限截斷時接在結尾的說明（讀圖、插話認它）。
@@ -155,6 +156,13 @@ def collect_reasoning() -> Iterator[list[str]]:
         yield sink
     finally:
         _REASONING_SINK.reset(token)
+
+
+def thought_cut_by_budget(thought: str) -> bool:
+    """這段思考是不是被思考預算切掉的：預算用完時後端把 `reasoning_budget_message` 接在思考最後才收尾。
+    被切的思考沒想完，切點前碰巧提過的結論不能當成想好的。那句設成空字串時認不出來，回 False。"""
+    marker = LLM_SERVICE_SETTINGS.reasoning_budget_message.strip()
+    return bool(marker) and marker in (thought or "")
 
 
 
@@ -1417,12 +1425,14 @@ class LLMService:
         num_ctx: Optional[int],
         keep_alive: Optional[str],
         reasoning_effort: Optional[str] = None,
+        reasoning_budget: Optional[int] = None,
     ) -> dict[str, Any]:
-        """組這次對話請求的 extra_body：設定檔裡這家後端的 `extra_body`（那家獨有的欄位）打底，思考開關、強度與每次請求的
-        參數交給 `backend_admin.chat_style_for` 翻成那家的寫法。切後端不用改程式。
+        """組這次對話請求的 extra_body：設定檔裡這家後端的 `extra_body`（那家獨有的欄位）打底，思考開關、強度、思考預算與
+        每次請求的參數交給 `backend_admin.chat_style_for` 翻成那家的寫法。切後端不用改程式。
 
         `model`：實際送的那顆，強度照它收的換（`_effort_for`）。
         強度沒指定時依序照這顆的預設、頂層 `reasoning_effort`，都沒設就不送。
+        `reasoning_budget`：思考最多幾個 token，到了插 `reasoning_budget_message` 收尾、接著寫回答；收不收看後端，關著思考不帶。
         設定檔是共用的快取物件，先複製再改。"""
         runtime_config = self._load_runtime_config_cached()
         backend = runtime_config.backend if runtime_config is not None else None
@@ -1434,15 +1444,18 @@ class LLMService:
         if stale and (str(backend), stale) not in _stale_think_keys_warned:
             _stale_think_keys_warned.add((str(backend), stale))
             logger.warning("llm_runtime_config.json 的 backends.%s.extra_body 寫了 %s，不會送出：思考開關與強度改在頂層的 "
-                           "think／reasoning_effort 設，其他是這家後端收不到的欄位", backend, "、".join(stale))
+                           "think／reasoning_effort 設，思考預算由呼叫端每個請求給，其他是這家後端收不到的欄位",
+                           backend, "、".join(stale))
 
         if reasoning_effort is None and runtime_config is not None:
             options = runtime_config.generation_options_for(model)
             reasoning_effort = (options.reasoning_effort if options else None) or runtime_config.reasoning_effort
         thinking = self.resolve_request_think(think)
         reasoning_effort = self._effort_for(model, reasoning_effort, thinking=thinking, runtime_config=runtime_config)
+        budget_message = self.settings.reasoning_budget_message if reasoning_budget is not None else ""
         ignored = style.apply(extra_body, think=thinking, reasoning_effort=reasoning_effort,
-                              keep_alive=keep_alive, repeat_penalty=repeat_penalty, num_ctx=num_ctx)
+                              keep_alive=keep_alive, repeat_penalty=repeat_penalty, num_ctx=num_ctx,
+                              reasoning_budget=reasoning_budget, budget_message=budget_message)
         if ignored:
             logger.debug("chat_raw: backend=%s 收不到這些參數，不送：%s", backend, ignored)
         return extra_body
@@ -1487,6 +1500,7 @@ class LLMService:
         allow_empty: bool = False,
         self_heal: bool = True,
         cut_thought: Optional[CutThought] = None,
+        reasoning_budget: Optional[int] = None,
     ) -> str:
         """自組 messages 的一問一答，回 assistant 的文字、錯誤往外丟（人格萃取、讀圖、Telegram 過濾這類自己處理錯誤的呼叫端）。
         要組 prompt、把錯誤換成給人看的字串，用 `generate_reply`（它底下也叫這裡）。
@@ -1496,6 +1510,7 @@ class LLMService:
         `allow_empty`：什麼都沒寫算正常，回空字串、不記異常（讀圖時一塊圖上沒有字）。
         `self_heal=False`：後端壞了也不重開這顆（由模型常駐載的讀字模型：重開是卸載再載入，載入失敗會清空全部）；重試照舊。
         `cut_thought`：撞到長度上限時，那次回應的思考寫進這裡。
+        `reasoning_budget`：思考最多幾個 token（`_build_chat_extra_body`），沒給不限。
         `timeout`：沒給用 `settings.llm_timeout`，長任務（人格萃取）給大一點。
 
         暫時性錯誤（連線、5xx、rate limit）由 `LlmHttpClient` 退避重試；4xx 與空回應不重試。
@@ -1512,6 +1527,7 @@ class LLMService:
                 num_ctx=num_ctx,
                 keep_alive=keep_alive,
                 reasoning_effort=reasoning_effort,
+                reasoning_budget=reasoning_budget,
             )
             if max_tokens is not None:
                 body["max_tokens"] = max_tokens
@@ -1691,13 +1707,14 @@ class LLMService:
         max_tokens: Optional[int] = None,
         reasoning_effort: Optional[str] = None,
         cut_thought: Optional[CutThought] = None,
+        reasoning_budget: Optional[int] = None,
     ) -> ChatMessageResult:
         """工具呼叫版的一問一答，回完整的 assistant message（`ChatMessageResult`）；工具輪、人格 agent、夜間資料庫的本地補寫用。
 
         空 content 是正常的（模型把輸出放進 `tool_calls`）。content 與 tool_calls 都空才算錯：撞到長度上限丟 `length`，
         其他丟 `empty_content`。其他錯同 `chat_raw`。
         `tools`、`response_format` 直接放進請求本文頂層；Lemonade（llama.cpp）實測支援工具呼叫往返與 `json_schema` 的 strict 模式。
-        `think`、`cut_thought` 同 `chat_raw`：agent 可以在收集步驟關思考、產出結果時再開。
+        `think`、`cut_thought`、`reasoning_budget` 同 `chat_raw`：agent 可以在收集步驟關思考、產出結果時再開。
         跟 `chat_raw` 共用閘門與重試，所以 agent 不會跟 /askai、插話搶顯示卡。"""
         effective_timeout = timeout if timeout is not None else self.timeout
 
@@ -1709,6 +1726,7 @@ class LLMService:
                 num_ctx=num_ctx,
                 keep_alive=keep_alive,
                 reasoning_effort=reasoning_effort,
+                reasoning_budget=reasoning_budget,
             )
             if tools:
                 body["tools"] = tools
@@ -1821,6 +1839,7 @@ class LLMService:
         after_limit_tools: frozenset[str] = frozenset(),
         after_limit_rounds: int = 0,
         cut_thought: Optional[CutThought] = None,
+        reasoning_budget: Optional[int] = None,
     ) -> str:
         """工具輪：讓模型自己決定要不要先用工具查、再回答，回傳回答。
         輪數與退路的參數說明在 `generate_reply`（`nudge`、`plain_fallback` 是那邊的 `tool_nudge`、`tools_plain_fallback`）。
@@ -1846,7 +1865,7 @@ class LLMService:
         nudged = False
         common = dict(model=model, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
                       keep_alive=keep_alive, trace_id=trace_id, max_tokens=max_tokens,
-                      reasoning_effort=reasoning_effort, cut_thought=cut_thought)
+                      reasoning_effort=reasoning_effort, cut_thought=cut_thought, reasoning_budget=reasoning_budget)
         while True:
             try:
                 result = await self.chat_with_tools(messages=messages, tools=runner.tools, think=think, **common)
@@ -1957,6 +1976,7 @@ class LLMService:
         tools_plain_fallback: bool = True,
         today: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        reasoning_budget: Optional[int] = None,
     ) -> "GenerateReplyResult":
         """組 prompt、呼叫模型（可帶工具輪），錯誤換成給人看的 ⚠️ 字串與 `error_kind`；/askai、插話、日記、印象審核都走這裡。
         回傳的前兩個欄位可以直接拆（`reply, log = await generate_reply(...)`）。
@@ -1974,6 +1994,8 @@ class LLMService:
         `tool_nudge`：查滿輪數還想查時提醒模型的話，沒給用 `TOOL_ROUNDS_NUDGE`（插話換成自己那句）。
         `tools_plain_fallback=False`：不走「改用不帶工具的呼叫」這條退路，第一次呼叫失敗照實丟、提醒後還要工具就回空字串。
           插話這樣用：它把空字串當沒話講，每次只該查一次，退路會讓本該閉嘴的那次多跑一整輪、整段重讀。
+
+        `reasoning_budget`：每次開著思考的呼叫，思考最多幾個 token（到了後端強制收尾、接著寫回答）；沒給不限。
 
         想太久的補救：呼叫端給了 `max_tokens`、模型開著思考卻想到上限還沒答（或回答寫到一半被切），就關掉思考、不帶工具、
         用已經查到的資料再答一次，同樣的設定重跑只會再想完一次。那次的思考有寫東西就一起帶進去（`_cut_thought_note`）。
@@ -2025,6 +2047,7 @@ class LLMService:
                     max_tokens=max_tokens, nudge=tool_nudge, plain_fallback=tools_plain_fallback,
                     reasoning_effort=reasoning_effort, separate_tools=separate_tools, separate_rounds=separate_rounds,
                     after_limit_tools=after_limit_tools, after_limit_rounds=after_limit_rounds, cut_thought=cut,
+                    reasoning_budget=reasoning_budget,
                 )
                 return text, list(progress), list(transcript_so_far)
             text = await self.chat_raw(
@@ -2041,6 +2064,7 @@ class LLMService:
                 trace_id=trace_id,
                 reasoning_effort=reasoning_effort,
                 cut_thought=cut,
+                reasoning_budget=reasoning_budget,
             )
             return text, list(messages), []
 

@@ -32,8 +32,9 @@
 - 查詢工具（`ambient_search`）三種來源都給同一份宣告與規則，提示詞快取才穩；今天的日期放 user 段、不放 system 段
   （system 段一變整份快取都可能重讀）。輸出夾著工具呼叫的原文一律當 [PASS]，不會貼進群裡。
 - 自發與接續時，寫出回答的那次思考想好的是不開口、輸出卻寫了話，照思考當 [PASS]（`_thought_settles_on_pass`）；
-  被 @／reply 不套用（規則要她一定回）。
+  被 @／reply 不套用（規則要她一定回），被思考預算切掉的思考也不套用（沒想完）。
 - 被 @ 時給輸出上限，想太久撞到就關掉思考再答一次（點名的人一定收得到回覆）；自發插話逾時就略過。
+  自發插話可帶思考預算（開關 `ambient_reasoning_budget`），被點名不帶。
 - 生成失敗那一輪就略過、不重試；連續失敗到 `failure_alert_after` 輪通知群主一次，成功一次就解除（逾時與撞長度上限不算）。
 - 回覆超過 Discord 一則的上限：被點名（含接續）切成幾則接著發，有人在等這個回答、長度已有輸出上限擋著；只有第一則
   掛回覆，來源小字在最後一則；插話紀錄（按讚、接話）照第一則，她講完話的時刻照最後一則（`_fetch_after` 才補抓得到
@@ -165,7 +166,7 @@ from llm.logger_factory import get_or_create_file_logger
 from llm.prompt.prompt_builder import persona_system, today_label
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import fallback_sources, source_note
-from services.llm_service import LLMService, TRUNCATED_NOTE, collect_reasoning
+from services.llm_service import LLMService, TRUNCATED_NOTE, collect_reasoning, thought_cut_by_budget
 from utils import owner_alerts
 from sys_settings.llm_settings import AmbientChatSettings, AskAIChatSearchSettings
 from utils.utils import ChannelConfig
@@ -2166,16 +2167,48 @@ def _frame_latest(
     return prompt_text, chat_context, None
 
 
+#: `_judge` 判成不送的原因 → log 那一行的說法。沒有原因的 pass 是她自己寫了 [PASS]，不記
+_QUIET_REASONS = {
+    "tool_text": "回答夾著工具呼叫的原文，整則不送",
+    "truncated": "回答被長度上限切斷，整則不送",
+    "insult_mention": "回答夾著 [INSULT] 標記，整則不送",
+    "thought": "思考的結論是不開口、回答卻寫了話，整則不送",
+}
+
+
+def _judge(raw_reply: str, reply: str, thought: str, *, error_kind: Optional[str], directed: bool,
+           followup: bool) -> tuple[str, str]:
+    """這輪的輸出算什麼：回 (outcome, 不送的原因)；outcome ∈ reply／pass／insult／error:<kind>，原因是 `_QUIET_REASONS`
+    的鍵、沒有是空字串。`raw_reply` 是原樣輸出、`reply` 是剝掉行號的那段話、`thought` 是寫出這則回答的那次回應的思考。
+    重播工具（`scripts.replay_ambient_rounds`）也照這份判。
+
+    自發與接續時，思考的結論是不開口（`_thought_settles_on_pass`），就當成 [PASS]：兩種都是她自己起的頭，不開口本來就
+    可以。被 @／reply 不套用：規則要她一定回，思考想著不開口、輸出照規則回了，回出去才對。不套用的思考還有兩種，都是
+    沒想完、結尾不是結論：關掉思考重答的那次沒有思考（`collect_reasoning` 收空字串），被切掉的那段已經交給重答照著寫；
+    被思考預算切掉的（`thought_cut_by_budget`），預算那句已經叫她照想到的寫，輸出寫什麼就是她的決定。"""
+    if error_kind:
+        return f"error:{error_kind}", ""
+    if has_tool_call_text(raw_reply):
+        # 工具呼叫漏成文字：不能貼進群裡（`generate_reply` 在工具輪之後也會擋，這裡擋沒帶工具的那幾次）
+        return "pass", "tool_text"
+    if raw_reply.endswith(TRUNCATED_NOTE):
+        return "pass", "truncated"   # 關掉思考重答後仍被上限切斷：半句話與那行註記都不能貼進群裡
+    if _is_silence(reply, _SETTINGS.silence_sentinel):
+        return "pass", ""
+    if ambient_insult.is_marker(reply):
+        return "insult", ""
+    if ambient_insult.mentions_marker(reply):
+        return "pass", "insult_mention"   # 標記夾在文字裡：拿不定主意 → 不送、不按表情、不記仇
+    if (not directed or followup) and not thought_cut_by_budget(thought) and _thought_settles_on_pass(thought):
+        return "pass", "thought"
+    return "reply", ""
+
+
 async def _generate(
     inputs: _Inputs, ambient_model: str, directed: bool, *, followup: bool = False,
 ) -> tuple[str, Optional[int], str]:
-    """叫模型，判讀它說了什麼。回 (outcome, 它宣告要接的行號, 要講的話)；
-    outcome ∈ reply／pass／insult／error:<kind>，prompt 與原樣輸出一律寫進 debug 檔。
-
-    自發與接續時，寫出這則回答的那次回應（不看前面的工具輪）思考的結論是不開口（`_thought_settles_on_pass`），就當成
-    [PASS]：兩種都是她自己起的頭，不開口本來就可以。被 @／reply 不套用：規則要她一定回，思考想著不開口、輸出照規則回了，
-    回出去才對。關掉思考重答的那次沒有思考（`collect_reasoning` 收空字串），不套用：被切掉的那段沒想完、結尾不是結論，
-    而且那段已經交給重答照著寫了。"""
+    """叫模型，判讀它說了什麼（`_judge`）。回 (outcome, 它宣告要接的行號, 要講的話)；
+    outcome ∈ reply／pass／insult／error:<kind>，prompt 與原樣輸出一律寫進 debug 檔。"""
     hook = inputs.hook
     # debug 摘要（discord_bot.log）：一眼看出各層 context 各抓到幾筆 + 有沒有圖 + 有沒有接到被回覆訊息
     tools = inputs.search_tools
@@ -2200,26 +2233,14 @@ async def _generate(
         # 編號前面夾了旁白：已經丟掉，記下來看模型多常這樣寫
         logger.info("ambient 選行編號不在開頭，丟掉前面的字 trace=%s #%s：%r",
                     inputs.trace_id, line_choice, preamble[:80])
-    if result.error_kind:
-        outcome = f"error:{result.error_kind}"
-    elif has_tool_call_text(raw_reply):
-        outcome = "pass"   # 工具呼叫漏成文字：不能貼進群裡（`generate_reply` 在工具輪之後也會擋，這裡擋沒帶工具的那幾次）
-        logger.info("ambient 回答夾著工具呼叫的原文，整則不送 trace=%s", inputs.trace_id)
-    elif raw_reply.endswith(TRUNCATED_NOTE):
-        outcome = "pass"   # 關掉思考重答後仍被上限切斷：半句話與那行註記都不能貼進群裡
-        logger.info("ambient 回答被長度上限切斷，整則不送 trace=%s", inputs.trace_id)
-    elif _is_silence(reply, _SETTINGS.silence_sentinel):
-        outcome = "pass"
-    elif ambient_insult.is_marker(reply):
-        outcome = "insult"
-    elif ambient_insult.mentions_marker(reply):
-        outcome = "pass"   # 標記夾在文字裡：拿不定主意 → 不送、不按表情、不記仇
-        logger.info("ambient 回答夾著 [INSULT] 標記，整則不送 trace=%s", inputs.trace_id)
-    elif (not directed or followup) and _thought_settles_on_pass(thoughts[-1] if thoughts else ""):
-        outcome = "pass"
-        logger.info("ambient 思考的結論是不開口、回答卻寫了話，整則不送 trace=%s：%r", inputs.trace_id, reply[:80])
-    else:
-        outcome = "reply"
+    thought = thoughts[-1] if thoughts else ""
+    outcome, quiet = _judge(raw_reply, reply, thought, error_kind=result.error_kind, directed=directed,
+                            followup=followup)
+    if quiet:
+        logger.info("ambient %s trace=%s：%r", _QUIET_REASONS[quiet], inputs.trace_id, reply[:80])
+    if thought_cut_by_budget(thought):
+        # 開了預算之後看正式插話多常被切
+        logger.info("ambient 思考被預算切掉 trace=%s 思考 %d 字，照輸出判讀：%s", inputs.trace_id, len(thought), outcome)
 
     # 把完整 prompt（含三層 context）寫進 ambient_prompt.txt，reply/pass/error 都記，方便 debug
     # （reply 記模型原樣輸出＝含 `#N`，才看得出它到底選了哪一條線、選得對不對；思考內容看得出它把誰當成誰）
@@ -2365,6 +2386,7 @@ async def _call_model(inputs: _Inputs, ambient_model: str, directed: bool):
         tools_plain_fallback=False,
         # 被 @ 時給輸出上限：想太久撞到就關掉思考再答一次，點名的人一定收得到回覆
         max_tokens=_SETTINGS.directed_max_tokens if directed else None,
+        reasoning_budget=None if directed else switches.ambient_reasoning_budget(),
     )
 
 

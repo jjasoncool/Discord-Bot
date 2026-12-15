@@ -4,8 +4,8 @@
   1. `admin_for`：lemonade → LemonadeAdmin、ollama → OllamaAdmin、其他（vLLM、None）→ None；通用流程靠這個 None 不做後端專屬的事。
   2. OllamaAdmin：卸載是空的 /api/generate 帶 keep_alive=0（不走對話端點）；非 2xx 丟 LlmAPIError、連不上丟 LlmConnectionError；
      沒有載入與重載 API：ensure_loaded 不打任何東西、heal 回 False、unwrap 原樣回。
-  3. `chat_style_for`：Ollama 用自己的寫法；Lemonade、vLLM、不認得的都用模板變數（同一個物件，不各寫一份）。
-     寫法本身（各家欄位）在 test_llm_think_override 守。
+  3. `chat_style_for`：Ollama 用自己的寫法；vLLM、不認得的都用模板變數（同一個物件，不各寫一份）；Lemonade 是模板變數
+     再加思考預算（繼承，不複製）。寫法本身（各家欄位）在 test_llm_think_override 守。
   4. `snapshot_probes`：每家打自己的唯讀端點，不認得的後端不打。
 
 不打網路：把 httpx 的 post 換成假的。
@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
-from llm.client.backend_admin import TemplateStyle, admin_for, chat_style_for, snapshot_probes  # noqa: E402
+from llm.client.backend_admin import LlamaCppStyle, TemplateStyle, admin_for, chat_style_for, snapshot_probes  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmConnectionError  # noqa: E402
 from llm.client.lemonade_admin import LemonadeAdmin  # noqa: E402
 from llm.client.ollama_admin import OllamaAdmin, OllamaChatStyle  # noqa: E402
@@ -71,9 +71,15 @@ class ChatStyleForTests(unittest.TestCase):
         self.assertIsInstance(chat_style_for("ollama"), OllamaChatStyle)
 
     def test_template_backends_share_one_style(self):
-        styles = [chat_style_for(name) for name in ("lemonade", "vllm", None, "something-new")]
-        self.assertTrue(all(isinstance(style, TemplateStyle) for style in styles))
+        styles = [chat_style_for(name) for name in ("vllm", None, "something-new")]
+        self.assertTrue(all(type(style) is TemplateStyle for style in styles))
         self.assertTrue(all(style is styles[0] for style in styles), "寫法一字不差就共用，不各建一份")
+
+    def test_lemonade_adds_the_budget_on_top_of_the_template_style(self):
+        # 只有 llama.cpp 的 server 收思考預算；模板變數那一半照舊共用
+        style = chat_style_for("lemonade")
+        self.assertIsInstance(style, LlamaCppStyle)
+        self.assertIsInstance(style, TemplateStyle)
 
 
 class SnapshotProbesTests(unittest.TestCase):

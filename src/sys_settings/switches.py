@@ -19,9 +19,9 @@ from pathlib import Path
 
 from sys_settings.llm_settings import ReasoningEffort
 from sys_settings.paths import SETTINGS_DIR
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,11 @@ class Switches(BaseModel):
     #: `reasoning_efforts` 換成那顆收的，不收就往下找（`llm_settings.fit_reasoning_effort`），所以填了這顆不收的值不會讓
     #: 插話失敗。只影響插話。改了第一次要整段重讀提示詞
     ambient_reasoning_effort: Literal["default"] | ReasoningEffort = "default"
+    #: 自發插話的思考預算（llm.ambient.ambient_reply）：思考寫到這麼多個 token 時，後端插一句「時間到了」並結束思考，
+    #: 在同一個請求裡接著寫回答，不會想到撞上輸出上限或逾時。off＝不設；正整數＝token 數。被 @、接續不帶；
+    #: 關著思考、後端不是 llama.cpp（Lemonade）時也不帶。被切的那段思考沒想完：重播插話紀錄時，被切的輪次比較常開口、
+    #: 回答比較常夾簡體字與英文，所以預設關著；上限與時限已經擋住逾時，帶圖的輪次還常逾時再考慮開
+    ambient_reasoning_budget: Literal["off"] | Annotated[StrictInt, Field(gt=0)] = "off"
     #: 自發插話送出前，看她句首、句尾叫的群友是不是她要掛的那則的發話者（llm.ambient.ambient_reply._check_target）：
     #: on＝不是就改掛那個人在聊天紀錄裡最新的一則；dry_run＝只在 log 記「會改掛到哪」；off＝不看
     ambient_target_check_mode: Literal["off", "dry_run", "on"] = "dry_run"
@@ -166,6 +171,12 @@ def ambient_reasoning_effort(sw: Switches | None = None) -> str | None:
     規則改了兩邊一起變。"""
     effort = (sw or current()).ambient_reasoning_effort
     return None if effort == "default" else effort
+
+
+def ambient_reasoning_budget(sw: Switches | None = None) -> int | None:
+    """自發插話的請求要帶的思考預算：off＝不帶（None），其他照原值。"""
+    budget = (sw or current()).ambient_reasoning_budget
+    return None if budget == "off" else budget
 
 
 def current() -> Switches:

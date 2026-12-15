@@ -6,6 +6,7 @@
   - 檔案不見或整份 JSON 寫壞：全部用預設、只記一次 warning，bot 照常起來（啟動 gate 不驗手改的那份檔）
   - 某一項的值寫錯只那一項退回預設並記 warning，其他項照用
   - 插話的思考強度只在 `ambient_reasoning_effort()` 換算：default＝不指定（插話與換主模型的驗證共用）
+  - 插話的思考預算只收 off 或正整數（true、0、字串都退回 off）
 
 同檔另有不認得的名稱、`_` 開頭的說明鍵一組。switches.json 是暫存檔。
 """
@@ -100,6 +101,16 @@ class SwitchesTests(unittest.TestCase):
         self.assertEqual(switches.ambient_reasoning_effort(switches.Switches(ambient_reasoning_effort="low")), "low")
         self.write({"ambient_reasoning_effort": "medium"})
         self.assertEqual(switches.ambient_reasoning_effort(), "medium", "沒給就讀目前的開關")
+
+    def test_the_thinking_budget_takes_off_or_a_positive_whole_number(self):
+        self.assertIsNone(switches.ambient_reasoning_budget(switches.Switches()), "預設不帶")
+        self.write({"ambient_reasoning_budget": 4000})
+        self.assertEqual(4000, switches.ambient_reasoning_budget())
+        # true 會被當成 1：思考一開始就被切掉；字串的數字多半是想填別的
+        for bad in (True, 0, -5, "4000", "on", 2.5):
+            with self.subTest(bad=bad), self.assertLogs("sys_settings.switches", "WARNING"):
+                self.write({"ambient_reasoning_budget": bad})
+                self.assertIsNone(switches.ambient_reasoning_budget())
 
     def test_defaults_are_safe(self):
         self.assertEqual(switches.Switches().telegram_filter_mode, "off")

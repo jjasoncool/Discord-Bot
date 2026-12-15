@@ -225,7 +225,7 @@ def _find_hardcoded_app_root(path: Path) -> list[int]:
 #: 模型後端的名字（`LLMRuntimeConfig.backend` 可以填的值）
 _BACKEND_NAMES = {"lemonade", "ollama", "vllm"}
 #: 各家的 admin 與請求寫法：別處拿來 isinstance 判斷，就等於照廠商分支
-_BACKEND_CLASSES = {"LemonadeAdmin", "OllamaAdmin", "OllamaChatStyle", "TemplateStyle"}
+_BACKEND_CLASSES = {"LemonadeAdmin", "OllamaAdmin", "OllamaChatStyle", "TemplateStyle", "LlamaCppStyle"}
 
 
 def _find_backend_branching(path: Path) -> list[int]:

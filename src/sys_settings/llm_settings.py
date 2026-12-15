@@ -106,6 +106,11 @@ class LLMServiceSettings(BaseSettings):
 
     default_temperature: float = 0.85
     default_top_p: float = 0.9
+    #: 請求帶思考預算時，預算用完、後端強制收尾前插在思考最後的一句。寫中文：主模型思考多用英文，被切時常還沒在思考裡
+    #: 打好中文稿，最後一句是英文的話回答容易跟著夾英文字。拿不定時要它選最保守的：插話重播量過，叫它「寫出要送出的
+    #: 內容」時被切的輪次多半硬開口，改成這句才拉回一些（插話最保守的是 [PASS]）
+    reasoning_budget_message: str = (
+        "\n\n時間到了，不再想了：照目前想到的下決定，用規定的格式寫出結果；還拿不定的，就選規定裡最保守的那個。\n")
 
     context_open_tag: str = "<context_json>"
     context_close_tag: str = "</context_json>"

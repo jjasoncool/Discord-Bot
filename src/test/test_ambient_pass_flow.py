@@ -2170,6 +2170,19 @@ class PassFlowTests(unittest.TestCase):
         self._run(_message(), directed=True)
         self.assertEqual(ambient_reply._SETTINGS.directed_max_tokens, self._generate_kwargs()["max_tokens"])
 
+    def _budget_sent(self, value, **how):
+        self.llm.generate_reply.reset_mock()
+        self._fresh_round()
+        with mock.patch.object(switches, "current", lambda: Switches(ambient_reasoning_budget=value)):
+            self._run(_message(), **how)
+        return self._generate_kwargs()["reasoning_budget"]
+
+    def test_the_thinking_budget_goes_only_to_spontaneous_rounds(self):
+        self.assertEqual(4000, self._budget_sent(4000))
+        self.assertIsNone(self._budget_sent(4000, directed=True))
+        self.assertIsNone(self._budget_sent(4000, directed=True, followup=True))
+        self.assertIsNone(self._budget_sent("off"))
+
     def test_a_leaked_tool_call_is_never_sent(self):
         self._model_says('<tool_call>{"name": "web_search"}</tool_call>')
         msg = _message()
@@ -2610,6 +2623,22 @@ class PassFlowTests(unittest.TestCase):
         # 反過來：查之前想講、查完想好不開口
         self._fresh_round()
         self._model_thinks("Let me search first, then reply.", "Nothing relevant came back.\n\nFinal answer: [PASS]")
+        msg = _message()
+        self._run(msg)
+        self.assertEqual(0, self._sent(msg))
+
+    def test_a_thought_cut_by_the_budget_is_not_read_as_a_decision(self):
+        # 預算把思考切在半路，切點前剛好列過 [PASS] 這個選項：不是想好的結論，她照收尾那句寫出來的話照送
+        thought = "Options: 1) tease #3 about the build 2) [PASS]"
+        self._model_thinks(thought + llm_service.LLM_SERVICE_SETTINGS.reasoning_budget_message)
+        msg = _message()
+        with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+            self._run(msg)
+        self.assertEqual(1, self._sent(msg))
+        self.assertTrue(any("思考被預算切掉" in line for line in logs.output))
+        # 同一段思考沒被切就照思考不送：放行的是預算那句
+        self._fresh_round()
+        self._model_thinks(thought)
         msg = _message()
         self._run(msg)
         self.assertEqual(0, self._sent(msg))

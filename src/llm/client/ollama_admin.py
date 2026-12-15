@@ -8,7 +8,7 @@
 - `OllamaAdmin(host)`：`unwrap` 原樣回（Ollama 的錯誤走 HTTP 狀態碼，沒有信封）、`heal` 回 False（沒有重載 API，要救只能在主機端重啟）、
   `ensure_loaded` 不做（沒有載入 API）、`unload(model=)`：送一個空的 /api/generate 帶 keep_alive=0，把模型從 VRAM 帶下去。
 - `OllamaChatStyle`：思考開關與強度寫成頂層 `reasoning_effort`（不思考＝`none`），閒置卸載寫成 `keep_alive`；
-  設定檔 extra_body 裡的 `think`、`options` 拿掉不送。
+  設定檔 extra_body 裡的 `think`、`options` 拿掉不送；思考預算不送。
 
 規則：
 - 卸載走原生 /api/generate、不走對話端點：呼叫端拿著 GPU 閘門時不能再走會回頭要閘門的對話路徑。
@@ -67,7 +67,8 @@ class OllamaChatStyle:
     _KEYS = ("think", "reasoning_effort", "reasoning", "options")
 
     def apply(self, body: dict[str, Any], *, think: bool, reasoning_effort: str | None,
-              keep_alive: str | None, repeat_penalty: float | None, num_ctx: int | None) -> list[str]:
+              keep_alive: str | None, repeat_penalty: float | None, num_ctx: int | None,
+              reasoning_budget: int | None = None, budget_message: str = "") -> list[str]:
         for key in self._KEYS:
             body.pop(key, None)
         if not think:
@@ -76,7 +77,10 @@ class OllamaChatStyle:
             body["reasoning_effort"] = reasoning_effort
         if keep_alive is not None:
             body["keep_alive"] = keep_alive
-        return [name for name, value in (("repeat_penalty", repeat_penalty), ("num_ctx", num_ctx)) if value is not None]
+        # 這個端點沒有思考預算的欄位
+        budget = reasoning_budget if think else None
+        return [name for name, value in (("repeat_penalty", repeat_penalty), ("num_ctx", num_ctx),
+                                         ("reasoning_budget", budget)) if value is not None]
 
     def dropped(self, extra_body: dict[str, Any]) -> list[str]:
         return [key for key in self._KEYS if key in extra_body]
