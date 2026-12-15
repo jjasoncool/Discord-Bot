@@ -1,21 +1,14 @@
-"""主機上的每日備份腳本（scripts/backup_daily.py）：暫存目錄、假的 docker／git，不碰正式資料。
+"""主機上的每日備份腳本（scripts/backup_daily.py）：跑一輪 `run_backup` 留下什麼、各來源怎麼備份、怎麼清舊的。
 
 守的底線：
-- 一天一份：當天的資料夾有 MANIFEST 就什麼都不做；沒有 MANIFEST 的當天資料夾刪掉重做；另一輪鎖著就不動
-- 開頭清掉 `.tmp-<日期>/`，別的名字不碰；失敗時暫存資料夾刪掉、狀態檔寫 ok=false，上次成功的那幾欄照留
-- 剩餘空間不到「最新一份完整備份（沒有就 5 GB）＋ 10 GB」就不開始，一個指令都不跑
-- Postgres：帳號在容器裡展開（"$POSTGRES_USER"）、名稱不合 ^[a-z_][a-z0-9_]*$ 就不放進指令；docker exec 不帶 -t；
-  pg_dump 失敗、不是 -Fc 格式、整份讀不完（截斷）都算失敗
-- SQLite：別的連線一直在寫時照樣複製出完整的一份，副本是單檔模式（不帶 -wal）、檢查過
-- 市集資料庫：有 bot 今天做的那份（沒有 -wal 跟著）就複製它，否則線上備份正本
-- Hermes 與雜項：.env、名字像密鑰的、socket、鎖、pid、WAL、暫存、logs／backups／快取、venv 都不收；.db 走備份 API、
-  相對位置照原樣；讀之前不見的、讀的時候被改短的檔都不讓整輪失敗
-- MANIFEST 最後寫：列出其他每個檔的 sha256、大小、相對路徑
-- 清舊的：只留最新 3 份有 MANIFEST 的日期資料夾；名字不是日期的、不是資料夾的、符號連結都不碰
-- 位置：往上數到的是 repo 根目錄；狀態面板與私訊叫群主補跑的指令、模組說明裡 crontab 那兩行，寫的都是這支腳本現在的路徑
-- 入口：不帶參數跑一輪備份、不先跑測試；`test` 只跑自己的測試、不備份；打錯參數不備份也不跑測試
-- `test`：用現在的 python 開子行程、不寫 __pycache__、輸出上畫面；過了回 0，沒過、找不到、一個都沒有、沒跑完回 1；
-  在測試的資料夾裡跑，下指令所在的資料夾不進 import 路徑；在它開的子行程裡又被叫到時回 1、不再往下跑
+- 失敗時不留半份：暫存資料夾刪掉、狀態檔記 ok=false，上次成功的日期、時刻、大小照留（狀態面板看這幾欄）
+- 剩餘空間不到「最新一份完整備份（沒有就估 5 GB）＋ 10 GB」就一個指令都不跑：Postgres 也在這顆磁碟上，塞滿會掛掉
+- Postgres 的匯出要整份串給 pg_restore 讀完才算數；pg_dump 失敗、被截斷、不是 pg_dump 的格式都算失敗
+- .env 與名字像密鑰的檔（auth、token、session…）不進備份
+- 清舊的只刪名字是日期的資料夾、留最新 3 份有 MANIFEST 的；手動放的檔、符號連結指到的資料夾都不碰
+
+同檔另有 SQLite、市集、Hermes 各來源，腳本位置，入口與 `test` 子指令幾組。
+docker、git、時鐘、剩餘空間是假的；SQLite、tar、sh、子行程是真的，都在暫存目錄裡；位置與入口兩組只讀真的 repo、不跑備份。
 
 執行（主機上、repo 根目錄；系統的 python3，只用標準庫）：
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/test -v     （scripts/ 底下全部的測試）
@@ -76,7 +69,7 @@ def tables(path: Path) -> list[str]:
 
 
 class FakeTools:
-    """假的 docker 與 git：照指令回應、記下每一次呼叫。匯出的內容是 PGDMP 開頭的假資料，pg_restore 讀到的要跟寫出的一樣長才算讀得完。"""
+    """假的 docker 與 git：照指令回應、記下每一次呼叫。匯出的內容是 PGDMP 開頭的假資料，pg_restore 讀到的要跟寫出的整份一樣才算讀得完。"""
 
     def __init__(self, databases=("discord_data", "search_index")):
         self.databases = list(databases)
@@ -181,6 +174,8 @@ class RepoCase(unittest.TestCase):
 
 
 class FullRunTests(RepoCase):
+    """整輪跑一次：產出的日期資料夾與狀態檔，以及一天只做一份、上次留下的暫存、另一輪鎖著時怎麼處理。"""
+
     def test_a_run_writes_a_complete_dated_folder_and_status(self):
         self.assertEqual(self.run_backup(), 0)
         final = self.root / TODAY
@@ -263,6 +258,8 @@ class FullRunTests(RepoCase):
 
 
 class FailureTests(RepoCase):
+    """一步失敗時整輪的結果：`assertFailed` 核對 exit 1、備份資料夾裡什麼都沒留、狀態檔記 ok=false 與原因。"""
+
     def assertFailed(self, *words):
         with self.assertLogs(bd.logger, "INFO") as logs:
             code = bd.run_backup(self.cfg)
@@ -300,6 +297,7 @@ class FailureTests(RepoCase):
         self.assertFailed("一個資料庫都沒列到")
 
     def test_bad_database_names_never_reach_a_command(self):
+        """名稱要拼進容器裡的 shell 指令：列到一個不合規則的（只收小寫英數與底線、不以數字開頭）就一個都不匯出。"""
         self.tools.list_stdout = b"discord_data\nx; rm -rf /\n"
         self.assertFailed("資料庫名稱不合規則")
         self.assertEqual(self.tools.dumps(), [], "一個都不匯出")
@@ -317,6 +315,8 @@ class FailureTests(RepoCase):
 
 
 class DiskGuardTests(RepoCase):
+    """開始前的剩餘空間檢查：剩餘空間設在門檻兩側各跑一輪。"""
+
     def make_backup(self, name: str, size: int) -> None:
         folder = self.root / name
         folder.mkdir()
@@ -379,6 +379,8 @@ class ShellQuotingTests(unittest.TestCase):
 
 
 class SQLiteTests(unittest.TestCase):
+    """別的行程一直在寫的 SQLite：線上備份 API 從唯讀連線複製，副本改成單檔模式（不帶 -wal）再檢查。"""
+
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="backup_sqlite_"))
         self.addCleanup(shutil.rmtree, self.base, True)
@@ -417,6 +419,7 @@ class SQLiteTests(unittest.TestCase):
         self.assertFalse(Path(f"{dest}-wal").exists())
 
     def test_the_source_is_opened_read_only(self):
+        """唯讀但不用 immutable：immutable 看不到還在 WAL 裡的寫入。"""
         self.assertIn("mode=ro", bd.readonly_uri(self.base / "a b.db"))
         self.assertNotIn("immutable", bd.readonly_uri(self.base / "a b.db"))
         self.assertIn("a%20b.db", bd.readonly_uri(self.base / "a b.db"))
@@ -434,6 +437,7 @@ class SQLiteTests(unittest.TestCase):
         self.assertEqual(opened[0], (bd.readonly_uri(source), True), "來源用唯讀連線開")
 
     def test_big_files_get_the_quick_check(self):
+        """大檔只做 quick_check：integrity_check 在大檔上要很久。"""
         source = self.base / "s.db"
         make_db(source, "t")
         for limit, full in ((1 << 30, True), (0, False)):
@@ -466,6 +470,8 @@ class _FakeCheck:
 
 
 class MarketTests(RepoCase):
+    """市集資料庫：bot 今天做的那份在、旁邊沒有 -wal 才直接複製，否則線上備份正本；有 -wal 代表還有寫入沒併進那個檔。"""
+
     def test_prefers_the_copy_the_bot_made_today(self):
         daily = self.cfg.market_backup_dir / f"market_{TODAY}.db"
         make_db(daily, "from_bot_copy")
@@ -498,6 +504,8 @@ class MarketTests(RepoCase):
 
 
 class HermesTests(RepoCase):
+    """Hermes 資料夾：.db 走備份 API、照原本的相對位置放在 hermes/ 底下，其他要收的進 hermes.tar.gz。"""
+
     def test_secrets_sockets_runtime_files_and_logs_are_left_out(self):
         selection = bd.collect_tree(self.hermes, skip_top=bd.HERMES_SKIP_TOP)
         rel = lambda paths: sorted(p.relative_to(self.hermes).as_posix() for p in paths)  # noqa: E731
@@ -536,6 +544,7 @@ class HermesTests(RepoCase):
             self.assertFalse(bd.is_secret_name(name), name)
 
     def test_a_file_that_vanishes_or_shrinks_while_archiving_does_not_break_the_run(self):
+        """Hermes 一直在寫：讀之前不見的略過、記警告，讀到一半被改短的照讀到的長度寫；`write_archive` 不丟例外。"""
         folder = self.base / "tree"
         folder.mkdir()
         (folder / "keep.txt").write_text("keep")
@@ -580,7 +589,10 @@ class LocationTests(unittest.TestCase):
 
 
 class EntryTests(unittest.TestCase):
+    """命令列入口：`main` 照參數只做備份或只跑測試（兩者都換成假的，只看叫了哪個）。"""
+
     def test_no_argument_runs_one_backup_without_running_the_tests_first(self):
+        """排程時沒人看著：不能因為測試沒過就少一天備份。"""
         with mock.patch.object(bd, "run_backup", return_value=0) as backup, \
                 mock.patch.object(bd, "run_own_tests") as own, \
                 mock.patch.object(bd.os, "nice"), mock.patch.object(bd.logging, "basicConfig"):
@@ -608,6 +620,7 @@ class EntryTests(unittest.TestCase):
                 own.assert_not_called()
 
     def test_the_file_runs_by_itself_from_any_folder(self):
+        """crontab 與照貼的指令不會先 cd 到 repo：換到別的資料夾也要跑得起來。"""
         done = subprocess.run([sys.executable, str(_SCRIPT), "--help"], cwd=tempfile.gettempdir(), capture_output=True,
                               timeout=60, check=False)
         self.assertEqual(done.returncode, 0, done.stderr.decode())
@@ -618,7 +631,7 @@ class EntryTests(unittest.TestCase):
 
 
 class OwnTestsTests(unittest.TestCase):
-    """真的跑測試的那隻，跑的是這裡寫的小測試檔。它的輸出直接寫到 fd 1、2，這裡接進暫存檔再讀回來。"""
+    """`run_own_tests`（`test` 子指令）真的開子行程，跑的是這裡寫的小測試檔。它的輸出直接寫到 fd 1、2，這裡接進暫存檔再讀回來。"""
 
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp(prefix="backup_own_tests_"))
@@ -656,6 +669,7 @@ class OwnTestsTests(unittest.TestCase):
             return code, screen.read().decode("utf-8", "replace")
 
     def test_a_passing_file_returns_zero_and_shows_the_run(self):
+        """子行程裡核對：跟這裡同一個 python、測試資料夾裡的模組 import 得到、設了防遞迴的環境變數。"""
         self.write("helper_for_sample.py", "VALUE = 1\n")
         tests = self.write("test_sample.py", f"""
             import os, sys, unittest
@@ -726,6 +740,7 @@ class OwnTestsTests(unittest.TestCase):
         self.assertEqual(code, 0, shown)
 
     def test_called_again_inside_its_own_run_it_does_not_go_deeper(self):
+        """測試忘了把它換成假的時，不會一層層開子行程下去。"""
         marker = self.folder / "ran"
         tests = self.write("test_sample.py", f"""
             import unittest
@@ -743,6 +758,8 @@ class OwnTestsTests(unittest.TestCase):
 
 
 class PruneTests(unittest.TestCase):
+    """清舊的（`prune`）：七天的日期資料夾夾著一個沒做完的，旁邊放手動的檔、名字像日期的檔、符號連結與格式不對的資料夾。"""
+
     def test_keeps_the_newest_three_complete_and_never_touches_other_names(self):
         root = Path(tempfile.mkdtemp(prefix="backup_prune_"))
         self.addCleanup(shutil.rmtree, root, True)

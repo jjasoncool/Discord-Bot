@@ -1,55 +1,18 @@
-"""主機上的 Hermes 升版腳本（scripts/hermes_upgrade.py）：暫存目錄、假的 docker，不改正式的容器與資料；tar 是真的，只打包暫存目錄；
-跟 bot 的約定那兩項唯讀地進正在跑的 bot 容器問一次。
+"""Hermes 升版腳本（`scripts/hermes_upgrade.py`）：檢查、升級、退回的指令，與它開頭先跑的自己的測試。
 
 守的底線：
-- `check` 只查不改：跑的指令只有查詢，不建任何檔；問時段用的指令一字不差；它沒有 `--force`，要強制才過得了的一樣算沒過
-- 擋下而且 `--force` 也不放行：查不到 hermes 容器、沒有資料夾、bot 不是 healthy、search-mcp 沒在跑、剩餘空間不到 15 GB
-- 擋下、`--force` 才放行：bot 說現在是夜間或維護時段、問不到 bot、有工作在跑、讀不到有沒有工作在跑、每日備份正在跑；
-  hermes 容器停著時不讀工作數（那是上次留下的）
-- 提醒不擋：compose 有還沒套用的變更、之前拉過還沒換上的映像、之前升級留下的資料夾與舊映像標籤會列出來；
-  問不到答案的那一項不提醒，留下的資料夾列不出來也不算檢查失敗
-- 沒做完的那次升級：`check` 與 `upgrade`（檢查擋下時也一樣）指到它資料夾裡的下一步；那次的資料夾與舊映像不列進可以刪的，
-  沒有備份的資料夾不說裡面有金鑰
-- 映像沒拉成、映像沒變（這段時間別的情況變了也一樣）、拉下來的映像讀不到、資料夾的擁有者讀不到：Hermes 沒被停過，
-  沒有標籤、沒有資料夾
-- 新映像拉好、容器還是舊的就停下的每一種情況（第二次檢查沒過、標籤或資料夾沒做成、備份沒做成、沒做完而容器還是舊的、
-  之前拉過還沒換上）：都講這時候跑一般的 docker compose up -d 會直接換上新版、不會先備份；沒有這種映像時不講
-- 拉完映像再檢查一次：這段時間 bot 壞了、有工作開始跑、容器被重建過（或讀不到它用哪個映像），就停在停 Hermes 之前；
-  不能強制的，加了 `--force` 也一樣停
-- 停 Hermes 之前按 Ctrl-C：講還沒動到 Hermes，結束碼 1，不是一段堆疊；`check`、`test` 裡按也一樣，講什麼都沒動
-- 順序：拉映像 → 舊映像打標籤 → 停 → 打包 → 檢查壓縮檔 → 起新版；資料夾 700、壓縮檔 600、裡面有 state.db 與 .env；
-  ROLLBACK.txt 在壓縮檔檢查過之後才有；資料夾本身一個位元組都不改；標籤、資料夾、ROLLBACK.txt 是同一個時間
-- 備份沒做成：檔名改成 .FAILED、把舊容器開回來、不起新版；沒通過檢查的壓縮檔不會被說成能用
-- Hermes 停下之後不管怎麼失敗（沒停成、新版沒開成、Ctrl-C、被要求結束、終端機斷線、程式自己出錯）：畫面上與備份資料夾裡
-  都有備份資料夾在哪、備份能不能用、下一步；容器還是舊的就說開回來，換成新的或不見了才給退回的指令；
-  講下一步時再來一個訊號，那幾行照樣講完
-- 起新版之後，一直在重啟的容器不算起來；連兩次都在跑、重啟次數沒變、問得到版本才算；等多久照設定；新版沒開成就不等
-- 起來的容器用的不是剛拉的映像：不算升好、不印做完的那幾行；讀不到它用哪個映像時，做完那幾行不說是哪個
-- 資料夾的擁有者被新版改掉時，提醒退回前要先改回來
-- 退回的指令（升級寫下的 ROLLBACK.txt 也是）寫的是這一次的資料夾、標籤、擁有者、舊版本與這個部署的服務名稱；
-  照著做，data/hermes 這個資料夾本身還在（bot 掛著它），內容與檔案權限回到升級前，新版留下的東西搬進備份資料夾；
-  那幾行寫明只做一次（做第二次會蓋掉第一次搬開的東西）
-- 做完的最後幾行：備份在哪、裡面有金鑰與還沒刪的對話、7 天內刪、不要 prune、怎麼退回、升級完自己看的四樣
-  （Hermes 的 log、機器人狀態的重測、在乾爹串問一題、私訊的通知；版本有沒有變都印同樣幾行）；問一題之後看的是
-  bot log 記的少了授權的工具與又帶回來的（兩句一起印、看先後）、對話 profile 的 agent.log 有沒有 mcp__ 工具的紀錄，
-  並講明 bot log 的「工具=[…]」不能拿來判斷
-- `--dry-run` 只跑 `check` 也跑的查詢、不建任何東西，印出會做的每一步；印的指令就是真的會跑的那幾個
-- 每個指令都有時限、都在 repo 底下跑、不等鍵盤；停容器的時限比給 Hermes 收尾的秒數長、拉映像至少一刻鐘；
-  docker 與 tar 自己的進度上畫面，資料夾裡的檔案內容與查詢的錯誤輸出不上畫面；剩餘空間量的是 data/ 那顆磁碟
-- 只用標準庫；在別的資料夾直接用 python 跑這個檔也可以
-- 打錯指令的結束碼是 1：2 只留給「Hermes 停下之後才失敗」；打錯時印出三個指令怎麼下
-- `check`、`upgrade`（含 `--dry-run`）在任何 docker 指令之前先跑自己的測試，印過了幾個、花多久、略過的與原因；
-  沒過、沒跑成、一個都沒跑到：印沒過的名稱與「什麼都沒動」、回 1、一個 docker 指令都不跑，`--force` 也一樣；
-  `test` 子指令只跑測試、回 0／1；經 `Config.for_repo` 才拿到真的那隻，直接建的 Config 一律算沒過
-- 真的那隻：用現在的 python 開子行程、不寫 __pycache__、有時限；名字列出失敗、出錯、import 不起來的測試與略過的原因；
-  找不到檔、沒跑完、子行程半路死掉、一個測試都沒有都算沒跑成；在它開的子行程裡再被叫到時不再往下跑
-- 腳本寫死的服務、容器名稱與 compose 檔一致；做完那幾行叫群主 grep 的那兩句，bot 的原始碼裡還有
-- 跟 bot 的約定：照腳本自己組的指令真的進 bot 容器問一次（只讀），時段印 free 或認得的時段名稱、版本照版本號的樣子；
-  docker 不能用、bot 不是 healthy（版本那項：Hermes 沒在跑）時略過並寫原因
+- 停 Hermes 之前就沒做成（檢查沒過、拉映像失敗、Ctrl-C…）：回 1，Hermes 沒被停過
+- Hermes 停下之後不管怎麼失敗（含 Ctrl-C、終端機斷線、腳本自己出錯）：回 2，畫面上與備份資料夾裡都寫明備份在哪、下一步
+- 照退回的指令做，data/hermes 原地回到升級前（bot 掛著這個資料夾，不能換掉），新版留下的搬開、不刪
+- 備份裡有金鑰：資料夾 700、檔 600，金鑰不上畫面
+- 自己的測試在任何 docker 指令之前跑；沒過或沒跑成就什麼都不動，`--force` 也跳不過
 
-執行（主機上、repo 根目錄；系統的 python3，只用標準庫）：
+docker 是假的（`FakeDocker` 照指令回應、記下每一次），repo 在暫存目錄，tar 與子行程是真的；看記下的指令、畫面上的字與留下的檔。
+`BotContractTests` 唯讀地進正在跑的 bot 容器問一次，bot 不健康就略過。
+
+執行（主機的 repo 根目錄，系統的 python3）：
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/test -v     （scripts/ 底下全部的測試）
-    PYTHONDONTWRITEBYTECODE=1 python3 scripts/test/test_hermes_upgrade.py         （只跑這一份，輸出完整）
+    PYTHONDONTWRITEBYTECODE=1 python3 scripts/test/test_hermes_upgrade.py         （只跑這一份）
     python3 scripts/hermes_upgrade.py test                                        （升級指令自己跑的就是這一份，只印結果）
 """
 import dataclasses
@@ -340,7 +303,10 @@ class TreeCase(unittest.TestCase):
         return found[0]
 
     def plain_up_warnings(self, text: str) -> list[str]:
-        """講「這時候跑一般的 up -d 會直接換上新版、沒有備份」的那幾行。"""
+        """講「這時候跑一般的 up -d 會直接換上新版、沒有備份」的那幾行。
+
+        新映像拉好、容器還是舊的就停下時都要講：不然群主一個 up -d，Hermes 就沒備份地換成新版。
+        """
         return [line for line in text.splitlines() if "不要跑" in line and "docker compose up -d" in line and "備份" in line]
 
     def assertWarnsAboutPlainUp(self, text=None):
@@ -381,6 +347,12 @@ class TreeCase(unittest.TestCase):
 
 
 class CheckTests(TreeCase):
+    """升級前的檢查與提醒：`check` 子指令只查不改，`upgrade` 照同一份檢查擋下。
+
+    擋下分兩種（`assertBlocks`）：查不到 hermes 容器或資料夾、bot 不是 healthy、search-mcp 沒在跑、剩餘空間不夠，
+    `--force` 也不放行；夜間或維護時段、有工作在跑、每日備份在跑，或這幾樣查不到，`--force` 才放行。提醒只印、不擋。
+    """
+
     def test_check_only_asks_and_creates_nothing(self):
         before = snapshot(self.repo)
         self.assertEqual(self.run_check(), 0)
@@ -586,6 +558,13 @@ class CheckTests(TreeCase):
 
 
 class BeforeHermesIsTouchedTests(TreeCase):
+    """停 Hermes 之前的那一段：拉映像、拉完再檢查一次、打標籤、建資料夾、Ctrl-C，以及 `--dry-run` 與之前拉過的映像。
+
+    - 在這裡停下的，Hermes 都沒被停過；沒做成的回 1，映像沒變回 0
+    - 拉映像要好幾分鐘，所以拉完再檢查一次：bot 壞了、有工作開始跑、容器被重建過都停在這裡
+    - 新映像拉好、容器還是舊的就停下時，提醒一般的 up -d 會不備份就換上新版（`plain_up_warnings`）
+    """
+
     def test_a_failed_pull_touches_nothing(self):
         self.docker.exits["pull"] = 1
         self.assertEqual(self.upgrade(), 1)
@@ -747,6 +726,13 @@ class BeforeHermesIsTouchedTests(TreeCase):
 
 
 class UpgradeTests(TreeCase):
+    """停 Hermes 之後的那一段：停、打包、起新版、等它站穩，以及每一個沒做完的出口。
+
+    - 備份沒做成（打包失敗、沒有 state.db、壓縮檔被截斷）：把舊容器開回來、不起新版
+    - 沒做完、容器還是舊的：叫人開回來（`assertStartLine`）；換成新的或不見了：給退回的指令（`assertRollbackLines`），
+      備份還沒做好時只換回舊映像
+    """
+
     def test_the_order_the_private_backup_and_when_the_rollback_file_appears(self):
         before = snapshot(self.data)
         seen = {}
@@ -851,12 +837,14 @@ class UpgradeTests(TreeCase):
         return block
 
     def assertStartLine(self, usable: str):
+        """沒做完、容器還是舊的：資料沒動過，叫人把它開回來，不叫人換回備份；也提醒一般的 up -d。"""
         block = self.assertFailureBlock(usable)
         self.assertIn(f"cd {self.repo} && docker compose start hermes", block)
         self.assertNotIn("failed-data", block, "容器還是舊的、資料沒動過：不叫人把資料換回備份")
         self.assertWarnsAboutPlainUp(block)
 
     def assertRollbackLines(self):
+        """沒做完、容器已經不是舊的：ROLLBACK.txt 的每一行都印出來，不叫人開回舊容器。"""
         block = self.assertFailureBlock("已經做好、檢查過")
         self.assertIn(str(self.folder / "ROLLBACK.txt"), block)
         for line in (self.folder / "ROLLBACK.txt").read_text(encoding="utf-8").splitlines():
@@ -1136,6 +1124,11 @@ class UpgradeTests(TreeCase):
 
 
 class RollbackTests(TreeCase):
+    """退回的指令：寫的是這一次的資料夾、標籤、擁有者與舊版本，照著做能原地還原。
+
+    照著做的那一項用 sh 真的跑 docker 以外的那幾行（搬檔、解壓），在暫存目錄裡比對前後。
+    """
+
     def test_the_lines_name_this_run_and_this_deployment(self):
         lines = hu.rollback_lines(self.cfg, STAMP, "0.22.5", (1000, 1000))
         commands = [line for line in lines if not line.startswith("#")]
@@ -1186,6 +1179,8 @@ class RollbackTests(TreeCase):
 
 
 class EntryTests(TreeCase):
+    """入口：命令列怎麼下、打錯回什麼、真的設定指到這個 repo、只用標準庫。"""
+
     def test_the_real_configuration_points_at_this_repository(self):
         cfg = hu.Config.for_repo(hu.REPO_ROOT)
         self.assertEqual(hu.REPO_ROOT, _SCRIPT.parents[1])
@@ -1244,6 +1239,11 @@ class EntryTests(TreeCase):
 
 
 class OwnTestsTests(TreeCase):
+    """升級指令開頭先跑自己的測試：`Config.self_test` 換成假的，看它在 docker 指令之前跑、沒過時擋下什麼。
+
+    腳本是在容器重啟、不齊全時用的，動 Hermes 之前先確認它自己與跟 bot 的約定都還對。
+    """
+
     COMMANDS = (["check"], ["upgrade"], ["upgrade", "--dry-run"], ["upgrade", "--force"],
                 ["upgrade", "--force", "--dry-run"])
 
