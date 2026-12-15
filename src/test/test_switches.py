@@ -6,7 +6,7 @@
   - 檔案不見或整份 JSON 寫壞：全部用預設、只記一次 warning，bot 照常起來（啟動 gate 不驗手改的那份檔）
   - 某一項的值寫錯只那一項退回預設並記 warning，其他項照用
   - 插話的思考強度只在 `ambient_reasoning_effort()` 換算：default＝不指定（插話與換主模型的驗證共用）
-  - 插話的思考預算只收 off 或正整數（true、0、字串都退回 off）
+  - 插話的思考預算只收 off 或正整數（true、0、字串都退回 off）；插話暫停的開關預設 on
 
 同檔另有不認得的名稱、`_` 開頭的說明鍵一組。switches.json 是暫存檔。
 """
@@ -111,6 +111,14 @@ class SwitchesTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertLogs("sys_settings.switches", "WARNING"):
                 self.write({"ambient_reasoning_budget": bad})
                 self.assertIsNone(switches.ambient_reasoning_budget())
+
+    def test_pausing_interjections(self):
+        self.assertFalse(switches.ambient_paused(switches.Switches()), "預設照常插話")
+        self.write({"ambient_reply_mode": "off"})
+        self.assertTrue(switches.ambient_paused(), "沒給就讀目前的開關")
+        with self.assertLogs("sys_settings.switches", "WARNING"):
+            self.write({"ambient_reply_mode": "dry_run"})
+            self.assertFalse(switches.ambient_paused())
 
     def test_defaults_are_safe(self):
         self.assertEqual(switches.Switches().telegram_filter_mode, "off")

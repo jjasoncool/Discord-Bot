@@ -737,8 +737,11 @@ def _outcome_note(level: str) -> tuple[str, list[str]]:
 
 def ambient_status(bot) -> Status:
     """插話的生成最近成不成功：連續失敗到通知門檻是紅（警報那邊標），還沒到門檻的失敗先標黃；只讀這個行程記的現況。
-    插話沒在運作（功能關著、沒設模型、沒綁頻道）照實寫、標綠：那是設定，頻道與開關在「設定」那一項。"""
+    插話沒在運作（功能關著、沒設模型、沒綁頻道）照實寫、標綠：那是設定，頻道與開關在「設定」那一項。
+    開關暫停標黃：暫停是騰顯示卡的臨時做法，忘了開回來被 @ 也不回。"""
     off = ambient_reply.not_running()
+    if off == ambient_reply.PAUSED:
+        return Status("watch", f"{off}：被 @ 也不回；騰完顯示卡記得改回 on")
     if off is not None:
         return Status("ok", f"插話沒在運作（{off}），沒有生成可看")
     streak, reason, seconds = ambient_reply.failure_status()

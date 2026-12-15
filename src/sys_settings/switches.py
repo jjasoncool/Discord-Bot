@@ -122,6 +122,9 @@ class Switches(BaseModel):
     #: 關著思考、後端不是 llama.cpp（Lemonade）時也不帶。被切的那段思考沒想完：重播插話紀錄時，被切的輪次比較常開口、
     #: 回答比較常夾簡體字與英文，所以預設關著；上限與時限已經擋住逾時，帶圖的輪次還常逾時再考慮開
     ambient_reasoning_budget: Literal["off"] | Annotated[StrictInt, Field(gt=0)] = "off"
+    #: 插話（llm.ambient.ambient_reply、插話記憶的抽取）：off＝暫停，不叫模型：被 @、自發都不回，插話記憶不抽取
+    #: （訊息照樣收進記憶緩衝），不算失敗、不通知群主，狀態面板標黃；on＝照常。要把顯示卡空給別的工作（實測、評估）時關
+    ambient_reply_mode: Literal["off", "on"] = "on"
     #: 自發插話送出前，看她句首、句尾叫的群友是不是她要掛的那則的發話者（llm.ambient.ambient_reply._check_target）：
     #: on＝不是就改掛那個人在聊天紀錄裡最新的一則；dry_run＝只在 log 記「會改掛到哪」；off＝不看
     ambient_target_check_mode: Literal["off", "dry_run", "on"] = "dry_run"
@@ -171,6 +174,11 @@ def ambient_reasoning_effort(sw: Switches | None = None) -> str | None:
     規則改了兩邊一起變。"""
     effort = (sw or current()).ambient_reasoning_effort
     return None if effort == "default" else effort
+
+
+def ambient_paused(sw: Switches | None = None) -> bool:
+    """插話暫停中（`ambient_reply_mode` 是 off）：插話的回覆、狀態與插話記憶的抽取都照這裡。"""
+    return (sw or current()).ambient_reply_mode == "off"
 
 
 def ambient_reasoning_budget(sw: Switches | None = None) -> int | None:

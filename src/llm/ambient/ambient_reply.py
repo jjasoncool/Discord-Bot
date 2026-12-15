@@ -11,12 +11,13 @@
 `utils.owner_alerts`（生成連續失敗時通知群主）。
 
 介面：
-- `maybe_ambient_reply(bot, message)`：入口。硬過濾、靜默期合併 burst、判斷被點名／接續，然後交給單次評估。
+- `maybe_ambient_reply(bot, message)`：入口。硬過濾、暫停、靜默期合併 burst、判斷被點名／接續，然後交給單次評估。
 - `note_typing(channel_id, user_id)`：有人在打字，靜默期據此等一下。
-- `ALERT_KIND`、`failure_status()`、`not_running()`、`probe_generation()`：生成連續失敗時通知群主用的種類、狀態面板讀的現況
-  （連續幾輪、最近一次的原因、幾秒前；插話沒在運作的原因）、重測（照插話的模型與思考強度送一題短的，回 `RetestResult`）。
+- `ALERT_KIND`、`failure_status()`、`not_running()`、`PAUSED`、`probe_generation()`：生成連續失敗時通知群主用的種類、
+  狀態面板讀的現況（連續幾輪、最近一次的原因、幾秒前；插話沒在運作的原因，暫停時回 `PAUSED`）、重測（照插話的模型與
+  思考強度送一題短的，回 `RetestResult`）。
 - `_run_one_ambient_pass(bot, message, model, directed, burst, followup)`：單次評估，依序六段，任一段回 None 就不開口：
-  `_pass_gates`（內容、冷卻、每小時上限、讓位、記仇）→ `_gather_inputs`（等剛貼的預覽、近期脈絡、降溫硬閘、鉤子閘、
+  `_pass_gates`（暫停、內容、冷卻、每小時上限、讓位、記仇）→ `_gather_inputs`（等剛貼的預覽、近期脈絡、降溫硬閘、鉤子閘、
   圖、被回覆的訊息、召回；最新一則怎麼包見 `_frame_latest`）→ `_generate`（叫模型、判讀 reply／pass／insult／error）→
   `_react_to_insult` 或 `_deliver`（被點名 reply 回去、自發錨定模型選的那一則、失效就裸送）→ `_bookkeep`
   （冷卻與額度、武裝接續）→ `_record_ambient_interaction`。
@@ -37,6 +38,8 @@
   略過這輪、不重答（沒人在等）；撞到上限那次的思考照樣寫進紀錄檔。自發插話可帶思考預算（開關 `ambient_reasoning_budget`），
   被點名不帶。
 - 生成失敗那一輪就略過、不重試；連續失敗到 `failure_alert_after` 輪通知群主一次，成功一次就解除（逾時與撞長度上限不算）。
+- 開關 `ambient_reply_mode` 是 off 時暫停（`switches.ambient_paused`）：被 @、自發都不叫模型、不回，不算失敗；
+  同一段暫停只記一行 log。
 - 回覆超過 Discord 一則的上限：被點名（含接續）切成幾則接著發，有人在等這個回答、長度已有輸出上限擋著；只有第一則
   掛回覆，來源小字在最後一則；插話紀錄（按讚、接話）照第一則，她講完話的時刻照最後一則（`_fetch_after` 才補抓得到
   送到一半進來的 @ 之後她講的）。自發插話只送第一段、來源小字接在後面：沒人問卻寫到超過一則，多半是模型在打轉，
@@ -1343,6 +1346,21 @@ async def _wait_for_quiet(state: dict) -> None:
         await asyncio.sleep(0.5)
 
 
+#: 暫停中記過 log 了沒：同一段暫停只記一次，恢復時記一次
+_pause_noted = False
+
+
+def _paused() -> bool:
+    """暫停中（`switches.ambient_paused`）：這次不叫模型。進入暫停與恢復時各記一行 log。"""
+    global _pause_noted
+    paused = switches.ambient_paused()
+    if paused != _pause_noted:
+        _pause_noted = paused
+        logger.info("插話暫停中（開關 ambient_reply_mode 是 off）：被點名、自發都不叫模型" if paused
+                    else "插話恢復（開關 ambient_reply_mode 是 on）")
+    return paused
+
+
 async def maybe_ambient_reply(bot, message: discord.Message) -> None:
     """on_message 背景進入點：硬過濾 + 記憶沉澱 + per-channel 序列協調。整段包 try 防炸 event loop。"""
     try:
@@ -1362,6 +1380,8 @@ async def maybe_ambient_reply(bot, message: discord.Message) -> None:
         stripped = (message.content or "").strip()
         if stripped and not _is_command_like(stripped):
             enqueue_for_memory(message)
+        if _paused():
+            return
 
         # ── per-channel 序列協調（以下到設旗標之間無 await → 原子）──
         state = _get_proc_state(message.channel.id)
@@ -1862,8 +1882,10 @@ def _roll_hour(tracker: dict, now: float) -> None:
 
 
 async def _pass_gates(bot, message, directed: bool, followup: bool, burst: Optional[list]) -> Optional[_Gate]:
-    """零成本的閘門：內容、冷卻、每小時上限、讓位、記仇。擋下就記 log（方便查「為什麼沒插話」）回 None。"""
+    """零成本的閘門：暫停、內容、冷卻、每小時上限、讓位、記仇。擋下就記 log（方便查「為什麼沒插話」）回 None。"""
     cid = message.channel.id
+    if _paused():
+        return None   # 暫停前就排進來的那輪
     tracker = _get_tracker(bot, cid)
     if not directed:
         # 內容閘看「整段 burst」：靜默期會把一串訊息合併成一次評估，若只看最後一則，
@@ -2263,6 +2285,8 @@ async def _generate(
 #: 群主通知的種類與 key（狀態面板「AI 插話」那一項）
 ALERT_KIND = "ambient"
 _FAILURE_KEY = "generate"
+#: `not_running` 回的暫停原因：狀態面板認這句標黃（暫停是臨時的，忘了開回來被 @ 也不回）
+PAUSED = "插話暫停中（switches.json 的 ambient_reply_mode 是 off）"
 #: 不算進「連續失敗」的結果：逾時是太慢、撞長度上限是想太久，都不是請求送不成
 _SLOW_KINDS = frozenset({"timeout", "length"})
 #: 警報裡照失敗的種類補的一句：去哪裡看原因
@@ -2311,10 +2335,12 @@ def failure_status() -> tuple[int, Optional[str], Optional[float]]:
 
 
 def not_running() -> Optional[str]:
-    """插話現在沒在運作的原因（功能關著、設定檔沒有 ambient_model、沒綁插話頻道）；在運作回 None。
+    """插話現在沒在運作的原因（功能關著、開關暫停、設定檔沒有 ambient_model、沒綁插話頻道）；在運作回 None。
     只讀設定（都有快取），不打網路。"""
     if not _SETTINGS.enabled:
         return "插話功能關著"
+    if switches.ambient_paused():
+        return PAUSED
     if not _get_llm().resolve_ambient_model():
         return "設定檔沒有 ambient_model"
     if _resolve_target_channel_id() is None:

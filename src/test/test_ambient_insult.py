@@ -140,6 +140,7 @@ class EntryTests(unittest.TestCase):
             ("_wait_for_quiet", mock.AsyncMock()),
             ("_run_one_ambient_pass", self.pass_mock),
             ("mark_got_reply", self.mark_got_reply),
+            ("_paused", lambda: False),   # 不讀正式的開關檔（測試時可能暫停中）
         ):
             patcher = mock.patch.object(ambient_reply, attr, value)
             patcher.start()
@@ -270,6 +271,7 @@ class PassTests(unittest.TestCase):
             format_chat_line=lambda *a, **k: "#2 [12:01] 某人: 最新",
             _message_text=lambda m: m.content,
             semantic_message_text=lambda m: m.content,
+            _paused=lambda: False,
         )
         bot = SimpleNamespace(user=BOT_USER, ambient_tracker={})
         # 資料庫的 author_id 是字串；只換掉查詢，記仇名單的開關與轉型走真的 grudges()

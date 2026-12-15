@@ -213,6 +213,7 @@ class PassFlowTests(unittest.TestCase):
         self.deleted_calls = []
         self.aliases = {}          # user_id 字串 → 自介、印象登記的暱稱
         self.alias_lookups = []    # 查過哪些人的暱稱（伺服器, 哪些人）
+        self.paused = False        # 開關 ambient_reply_mode 是 off（不換的話會讀正式的開關檔）
 
     @staticmethod
     def _reset_failures():
@@ -324,6 +325,7 @@ class PassFlowTests(unittest.TestCase):
             _record_ambient_interaction=self.record_interaction,
             _get_llm=lambda: self.llm,
             _aliases_of=self._lookup_aliases,
+            _paused=lambda: self.paused,
         )
         if self.rest_window is not None:
             del stubs["_fetch_recent"]
@@ -2215,6 +2217,17 @@ class PassFlowTests(unittest.TestCase):
         self.assertEqual(0, ambient_reply.failure_status()[0], "太慢不算失敗")
         self.assertEqual([], sent, "不通知群主")
 
+    # ── 暫停：開關 ambient_reply_mode 是 off ──
+    def test_a_paused_round_never_calls_the_model(self):
+        self.paused = True
+        for how in ({}, {"directed": True}, {"directed": True, "followup": True}):
+            with self.subTest(**how):
+                msg = _message()
+                self._run(msg, **how)
+                self.llm.generate_reply.assert_not_awaited()
+                self.assertEqual(0, self._sent(msg))
+        self.assertEqual(0, ambient_reply.failure_status()[0], "暫停不算失敗")
+
     def test_a_leaked_tool_call_is_never_sent(self):
         self._model_says('<tool_call>{"name": "web_search"}</tool_call>')
         msg = _message()
@@ -2786,6 +2799,72 @@ class PassFlowTests(unittest.TestCase):
         self.assertEqual([], checked)
 
 
+class PauseTests(unittest.TestCase):
+    """開關 ambient_reply_mode 是 off：入口不排任何一輪、記憶不抽取、狀態面板與重測講暫停中；log 一段暫停只記一次。"""
+
+    def setUp(self):
+        ambient_reply._PROC_STATE.clear()
+        self.addCleanup(ambient_reply._PROC_STATE.clear)
+        self.mode = "off"
+        self.enterContext(mock.patch.object(switches, "current", lambda: Switches(ambient_reply_mode=self.mode)))
+        self.enterContext(mock.patch.object(ambient_reply, "_pause_noted", False))
+        self.remembered = []
+        self.passes = mock.AsyncMock()
+        llm = SimpleNamespace(resolve_ambient_model=lambda: "m", probe_reply=mock.AsyncMock())
+        self.llm = llm
+        for name, value in (("_get_llm", lambda: llm), ("_resolve_target_channel_id", lambda: CHANNEL_ID),
+                            ("enqueue_for_memory", self.remembered.append), ("_wait_for_quiet", mock.AsyncMock()),
+                            ("_run_one_ambient_pass", self.passes)):
+            self.enterContext(mock.patch.object(ambient_reply, name, value))
+        self.bot = SimpleNamespace(user=BOT_USER, ambient_tracker={})
+
+    def _send(self, message):
+        asyncio.run(ambient_reply.maybe_ambient_reply(self.bot, message))
+
+    def test_nothing_is_queued_but_the_message_is_still_remembered(self):
+        msg = _message("琇紫 你覺得呢")
+        msg.mentions = [BOT_USER]
+        self._send(msg)
+        self.passes.assert_not_awaited()
+        self.assertEqual([msg], self.remembered, "記憶緩衝照收")
+        self.mode = "on"
+        self._send(_message("恢復之後"))
+        self.passes.assert_awaited_once()
+
+    def test_the_pause_is_logged_once_and_so_is_the_resume(self):
+        with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+            for mid in (1, 2, 3):
+                self._send(_message("聊天", mid=mid))
+            self.mode = "on"
+            self._send(_message("恢復", mid=4))
+            self._send(_message("又一則", mid=5))
+        lines = [line for line in logs.output if "插話暫停中" in line or "插話恢復" in line]
+        self.assertEqual(2, len(lines), lines)
+        self.assertIn("插話暫停中", lines[0])
+        self.assertIn("插話恢復", lines[1])
+
+    def test_the_status_and_the_retest_say_it_is_paused(self):
+        self.assertEqual(ambient_reply.PAUSED, ambient_reply.not_running(), "狀態面板認這句標黃")
+        result = asyncio.run(ambient_reply.probe_generation())
+        self.assertEqual((False, True), (result.ok, result.untested))
+        self.assertIn("暫停", result.text)
+        self.llm.probe_reply.assert_not_awaited()
+
+    def test_memory_is_not_extracted_while_paused(self):
+        from llm.ambient import ambient_memory
+        observe = mock.AsyncMock(return_value={})
+        with mock.patch.object(ambient_memory, "_BUFFER", [{"guild_id": 1, "author_id": 2, "alias": "a", "text": "我喜歡貓"}] * 50), \
+                mock.patch.object(ambient_memory, "stream_busy", lambda: False), \
+                mock.patch.object(ambient_memory, "foreground_recently_active", lambda *_a: False), \
+                mock.patch.object(ambient_memory, "_get_llm", lambda: self.llm), \
+                mock.patch.object(ambient_memory, "get_memory_service", lambda: SimpleNamespace(observe=observe)):
+            self.assertEqual("paused", asyncio.run(ambient_memory.maybe_flush())["reason"])
+            observe.assert_not_awaited()
+            self.mode = "on"
+            self.assertEqual(50, asyncio.run(ambient_memory.maybe_flush())["flushed"])
+        observe.assert_awaited()
+
+
 class GenerationProbeTests(unittest.IsolatedAsyncioTestCase):
     """狀態面板「AI 插話」的重測：照插話實際的模型與思考強度送一題短的，才測得出「設定這顆模型不收」這種壞法。
     拿顯示卡等有上限（交給 `LLMService.probe_reply`）；判成敗的標準跟真的插話輪一樣：太慢不算壞。"""
@@ -2798,6 +2877,7 @@ class GenerationProbeTests(unittest.IsolatedAsyncioTestCase):
                                    probe_reply=mock.AsyncMock(return_value=self._result(True)))
         self.enterContext(mock.patch.object(ambient_reply, "_get_llm", lambda: self.llm))
         self.enterContext(mock.patch.object(ambient_reply, "_resolve_target_channel_id", lambda: CHANNEL_ID))
+        self.enterContext(mock.patch.object(switches, "current", lambda: Switches()))   # 不讀正式的開關檔（可能暫停中）
 
     @staticmethod
     def _result(ok, *, kind="", busy=False, detail=""):
