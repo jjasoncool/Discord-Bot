@@ -8,9 +8,10 @@
   - 下層（呼叫誰）：X 的 syndication CDN（查貼文類型）、替代網址本身（預檢）。
 
 介面：
-- `RULES`：每個平台一條 `LinkRule`（認哪種網址、換成哪些替代網址、轉之前要不要再判斷）。
+- `RULES`：每個平台一條 `LinkRule`（認哪種網址、換成哪些替代網址、轉之前的判斷 `Verdict`：不轉、轉、限制級）。
 - `find_fixable_links(content)`：訊息裡可以轉的連結與它們的替代網址（純字串，不連網）。
-- `select_fixed_links(content, session=None)`：真的要轉貼的替代網址（X 只留影片；每個都預檢過）。
+- `select_fixed_links(content, session=None)` → `LinkSelection`：真的要轉貼的替代網址（X 只留影片與限制級；每個都預檢過），
+  以及替代網址都做不出預覽的限制級原網址。
 - `repost_text(fixed)`：轉貼訊息的內文（原連結在暴雷裡就照包 `||`）。
 - `is_repost_text(text)`：這段文字是不是只有替代網址（認出 bot 的自動轉貼）。
 - `probe_preview(session, url)`：用 Discord 爬蟲的身分抓一次，做不做得出影片或圖片預覽（頁面標籤或 Mastodon 相容 API）。
@@ -20,7 +21,10 @@
 - 流程不分平台：認網址、組替代網址、轉之前的判斷、預檢、認自動轉貼都照 `RULES` 跑。加一個平台＝加一條 `LinkRule`
   （加測試）；認自動轉貼的網域清單從各條規則的替代網址組出來，不另外維護。
 - X 只轉 `/status/<id>` 的貼文，而且確定是影片（含 GIF）或查詢服務問不到時才轉；圖片貼文 Discord 原生預覽就正常，
-  轉了還會把原生預覽一起壓掉。確定不存在（404、tombstone）不轉。
+  轉了還會把原生預覽一起壓掉。確定不存在（404、有說明文字的 tombstone）不轉。
+- X 的限制級貼文（tombstone 是空的）不論影片或圖都交給預檢：Discord 原生預覽只有一行「需要登入」。轉貼標
+  `FixedLink.restricted`、做不出預覽的放進 `LinkSelection.restricted_unavailable`；這一層不知道頻道，包不包暴雷、
+  要不要跟群友講由呼叫端決定。
 - bilibili 只轉 `bilibili.com/video/BV…`（www.、m.、/en/ 這類語言路徑都認）；短網址 b23.tv 不轉。保留分 P（`p`）與
   時間點（`t`），其他追蹤參數拿掉；不加語言前綴（vxbilibili 已經把標題轉成繁體）。
 - 已經是替代網域的連結不轉（各條規則的正規式要求 `https://` 後面直接接原網域）。
@@ -48,7 +52,8 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from enum import Enum
+from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from utils.safe_fetch import fetch, public_only_session
@@ -106,6 +111,14 @@ _ATTR_RE = re.compile(r"""([a-zA-Z:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
+class Verdict(Enum):
+    """`LinkRule.should_fix` 的判斷：不轉、轉、限制級（轉，但呼叫端要另外處理）。"""
+
+    SKIP = "skip"
+    FIX = "fix"
+    RESTRICTED = "restricted"
+
+
 @dataclass(frozen=True)
 class LinkRule:
     """一個平台的轉址規則。平台之間只差這幾樣，流程照 `RULES` 跑。
@@ -113,14 +126,14 @@ class LinkRule:
     - `pattern`：認原網址的正規式（命名群組給 `targets` 用）。
     - `targets`：替代網址的範本（`str.format`），依序預檢、第一個做得出預覽的才用。
     - `fields`：範本要的值；不給就用正規式的命名群組（沒對到的當空字串）。
-    - `should_fix`：轉之前的額外判斷（會連網）；不給就是都轉。
+    - `should_fix`：轉之前的額外判斷（會連網），回 `Verdict`；不給就是都轉。
     """
 
     name: str
     pattern: re.Pattern[str]
     targets: tuple[str, ...]
     fields: Callable[[re.Match[str]], dict[str, str]] | None = None
-    should_fix: Callable[[Any, re.Match[str]], Awaitable[bool]] | None = None
+    should_fix: Callable[[Any, re.Match[str]], Awaitable[Verdict]] | None = None
 
     def candidates(self, match: re.Match[str]) -> tuple[str, ...]:
         values = self.fields(match) if self.fields else {k: v or "" for k, v in match.groupdict().items()}
@@ -147,6 +160,15 @@ class FixedLink:
 
     url: str
     spoiler: bool
+    restricted: bool = False      # 限制級貼文：呼叫端照頻道決定包不包暴雷
+
+
+@dataclass(frozen=True)
+class LinkSelection:
+    """`select_fixed_links` 的結果：要轉貼的，與替代網址都做不出預覽的限制級原網址（群友什麼都看不到，要跟他講）。"""
+
+    fixed: tuple[FixedLink, ...] = ()
+    restricted_unavailable: tuple[str, ...] = ()
 
 
 def get_token(tweet_id: str) -> str:
@@ -192,15 +214,19 @@ def _bilibili_fields(match: re.Match[str]) -> dict[str, str]:
     return {"bv": match.group("bv"), "query": f"?{urlencode(kept)}" if kept else ""}
 
 
-async def _is_video_tweet(session, match: re.Match[str]) -> bool:
-    """X 只在「確定有影片」或「服務掛掉問不到」時才轉；圖片、純文字、確定不存在都放生。"""
-    return await _classify_tweet(session, match.group("id")) in ("video", "unknown")
+async def _judge_tweet(session, match: re.Match[str]) -> Verdict:
+    """X 只在「確定有影片」或「服務掛掉問不到」時才轉；圖片、純文字、確定不存在都放生。
+    限制級查不到內容，影片或圖都交給預檢。"""
+    kind = await _classify_tweet(session, match.group("id"))
+    if kind == "restricted":
+        return Verdict.RESTRICTED
+    return Verdict.FIX if kind in ("video", "unknown") else Verdict.SKIP
 
 
 RULES: tuple[LinkRule, ...] = (
     # 範本只用 path：追蹤用的 query string 拿掉，連結比較乾淨，也不影響預覽
     LinkRule("x", TWITTER_STATUS_RE, ("https://fixupx.com/{path}", "https://vxtwitter.com/{path}"),
-             should_fix=_is_video_tweet),
+             should_fix=_judge_tweet),
     LinkRule("bilibili", BILIBILI_VIDEO_RE, ("https://www.vxbilibili.com/video/{bv}{query}",),
              fields=_bilibili_fields),
 )
@@ -238,7 +264,7 @@ def find_fixable_links(content: str) -> list[FixableLink]:
     return out
 
 
-def repost_text(fixed: list[FixedLink]) -> str:
+def repost_text(fixed: Iterable[FixedLink]) -> str:
     """轉貼訊息的內文：一行一個網址；原連結在暴雷裡就照包 `||`，不然會把群友遮起來的東西直接秀出來。"""
     return "\n".join(f"||{f.url}||" if f.spoiler else f.url for f in fixed)
 
@@ -320,9 +346,10 @@ def tweet_ids(text: str) -> list[str]:
 async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
     """查 syndication CDN 取單則貼文。回傳 `(狀態, 資料)`，狀態是：
 
-        "ok"        → 有貼文主體，資料是 CDN 回的 dict（內文、作者、mediaDetails…）
-        "not_found" → 服務明確回 404 / tombstone（確定不存在）
-        "unknown"   → 逾時 / 5xx / 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
+        "ok"         → 有貼文主體，資料是 CDN 回的 dict（內文、作者、mediaDetails…）
+        "restricted" → 限制級：tombstone 是空的（X 不給沒登入的人看），存在但查不到內容
+        "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（作者刪了這類，確定不存在）
+        "unknown"    → 逾時 / 5xx / 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
 
     判斷要不要轉（`_classify_tweet`）與給 AI 看的貼文內容（`llm.preprocess.tweet_context`）共用這支。
     """
@@ -348,8 +375,10 @@ async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
             if not isinstance(data, dict) or not data:
                 return "unknown", None
 
-            # tombstone / 已刪 → 確定不存在。
             if data.get("__typename") == "TweetTombstone" or "tombstone" in data:
+                # 限制級的 tombstone 是空的；刪掉的會帶一段說明文字
+                if data.get("tombstone") == {}:
+                    return "restricted", None
                 return "not_found", None
 
             # 沒有任何貼文主體欄位（例如限流回 {}）→ 視為服務問題，fail-open。
@@ -369,10 +398,11 @@ async def _classify_tweet(session, tweet_id: str) -> str:
     """查 syndication CDN 判斷單則貼文類型。
 
     回傳：
-        "video"     → 推文存在且含影片（含 Twitter GIF，本質也是影片，Discord 同樣播不了）
-        "non_video" → 推文存在但無影片（純圖片 / 純文字）
-        "not_found" → 服務明確回 404 / tombstone / 沒有貼文主體（確定不存在）
-        "unknown"   → 逾時 / 5xx / 內容無法解析（服務問題，無法判斷）
+        "video"      → 推文存在且含影片（含 Twitter GIF，本質也是影片，Discord 同樣播不了）
+        "non_video"  → 推文存在但無影片（純圖片 / 純文字）
+        "restricted" → 限制級，查不到內容（見 `fetch_tweet`）
+        "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（確定不存在）
+        "unknown"    → 逾時 / 5xx / 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
     """
     status, data = await fetch_tweet(session, tweet_id)
     if status != "ok":
@@ -385,33 +415,38 @@ async def _classify_tweet(session, tweet_id: str) -> str:
     return "video" if has_video else "non_video"
 
 
-async def select_fixed_links(content: str, session=None) -> list[FixedLink]:
+async def select_fixed_links(content: str, session=None) -> LinkSelection:
     """挑出真的要轉貼的替代網址。
 
     先用 regex 擋格式（本地、免網路），沒有可轉的連結就直接回空、不開 session（多數訊息走這條）；
-    規則有 `should_fix` 的再判斷一次（X 只留影片或問不到的）；最後每個連結的替代網址依序預檢，第一個做得出預覽的才用。
+    規則有 `should_fix` 的再判斷一次（X 只留影片、限制級或問不到的）；最後每個連結的替代網址依序預檢，第一個做得出預覽的才用。
 
     session 可由呼叫端注入（方便測試、共用連線池）；不給就自開自關（`public_only_session`）。
     """
     links = find_fixable_links(content)
     if not links:
-        return []
+        return LinkSelection()
 
     own_session = session is None
     if own_session:
         session = public_only_session()
     try:
         fixed: list[FixedLink] = []
+        unavailable: list[str] = []
         for link in links:
-            if link.rule.should_fix is not None and not await link.rule.should_fix(session, link.match):
+            verdict = Verdict.FIX if link.rule.should_fix is None else await link.rule.should_fix(session, link.match)
+            if verdict is Verdict.SKIP:
                 continue
+            restricted = verdict is Verdict.RESTRICTED
             for url in link.candidates:
                 if await probe_preview(session, url):
-                    fixed.append(FixedLink(url, link.spoiler))
+                    fixed.append(FixedLink(url, link.spoiler, restricted))
                     break
             else:
                 logger.warning("替代網址都做不出預覽，不轉：%s", ", ".join(link.candidates))
+                if restricted:
+                    unavailable.append(link.match.group(0))
     finally:
         if own_session:
             await session.close()
-    return fixed
+    return LinkSelection(tuple(fixed), tuple(unavailable))
