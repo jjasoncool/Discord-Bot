@@ -1343,7 +1343,7 @@ class ModelTextLinesTests(unittest.TestCase):
             "2026-11-25": {"askai": {"replies": 2, "fixed": 1, "chars": 1}, "ambient": {"replies": 4, "fixed": 0, "chars": 0}},
             "2026-11-26": {"askai": {"replies": 9, "fixed": 9, "chars": 90}},
         })
-        self.assertIn("Big5 以外", text)
+        self.assertIn("只換詞表裡的詞", text, "說明講清楚 Big5 裡也有的簡體字只數得到詞表換掉的")
         self.assertIn("昨天：/askai 2 則有 1 則換字、共 1 字；插話 4 則都沒有", text)
         self.assertIn("近 7 天：/askai 7 則有 2 則換字、共 4 字；插話 4 則都沒有", text, "今天還沒過完，不算進去")
 

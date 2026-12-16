@@ -3,8 +3,9 @@
 守的底線：
   - 只把簡體與日文字形換成繁體；繁體裡本來就有的字一個都不動（回路不變迴路、凶不變兇）
   - 簡轉繁、日文字形都給不出 Big5 字時才照台灣用字換（为众启伪着 → 為眾啟偽著），`model_text` 也一樣
-  - 有假名的行整行不動
+  - 有假名的行整行不動；片假名中點「・」不算假名（秧秧・玄翎那行照換）
   - `model_text` 把當「麼」用的「么」換掉；當「最小的」用的不動（老么、么妹）
+  - `model_text` 把 Big5 裡也有的簡體字照詞換（这种、几乎、之后、蘿卜、坏）；單字另有用法的不動（茶几、皇后、占卜、种姓）
   - `model_glyphs` 換的字跟 `model_text` 一樣：送出前認群友名字要照換過的寫法比
   - 統計寫不進去照樣回換好的字；沒裝 opencc 時字形不換，「么」照換
 
@@ -53,6 +54,11 @@ class GlyphTest(unittest.TestCase):
         """日文的漢字很多也編不進 Big5，有假名的那行換了會把日文改壞。"""
         text = "気になる戦い\nLv.90 ATK 2200+\n装備"
         self.assertEqual(traditional_glyphs(text), "気になる戦い\nLv.90 ATK 2200+\n裝備")
+
+    def test_katakana_middle_dot_is_not_kana(self):
+        """官方角色名用「・」分隔，那行的簡體字照換；真的有假名的行照舊不動。"""
+        self.assertEqual(traditional_glyphs("下半：秧秧・玄翎，我这边"), "下半：秧秧・玄翎，我這邊")
+        self.assertEqual(traditional_glyphs("「ジョン・ドウ」这边"), "「ジョン・ドウ」这边")
 
     def test_empty_text(self):
         self.assertEqual(traditional_glyphs(""), "")
@@ -104,6 +110,26 @@ class ModelTextTest(unittest.TestCase):
         self.assertEqual(model_text_stats(1)[self.today()]["ambient"], {"replies": 2, "fixed": 2, "chars": 4},
                          "这么、对么各兩個字；儿前面的么不換")
 
+    def test_simplified_words_also_in_big5_are_fixed_and_counted(self):
+        """這幾個簡體字 Big5 裡也有，字形轉換不換，只認整個詞。"""
+        self.assertEqual(model_text("那种事几乎赶上，之后蘿卜糕坏了", feature="askai"), "那種事幾乎趕上，之後蘿蔔糕壞了")
+        self.assertEqual(model_text_stats(1)[self.today()]["askai"], {"replies": 1, "fixed": 1, "chars": 6},
+                         "种、几、赶、后、卜、坏各一個字")
+        self.assertEqual(model_glyphs("那种"), "那種", "送出前認群友名字照同一份換法")
+
+    @unittest.skipUnless(HAS_OPENCC, "容器裡沒有 opencc")
+    def test_words_are_fixed_whether_the_rest_was_simplified_or_not(self):
+        """查表在換字形之後：这种、這种都換得到，后来的来也換成來。"""
+        for text, want in (("这种", "這種"), ("這种", "這種"), ("几个", "幾個"), ("赶紧", "趕緊"),
+                           ("然后来看", "然後來看"), ("萝卜", "蘿蔔"), ("秧秧・玄翎我这种", "秧秧・玄翎我這種")):
+            self.assertEqual(model_text(text, feature="askai"), want, text)
+
+    def test_single_characters_with_their_own_meaning_are_left_alone(self):
+        """茶几、皇后先認，跟它重疊的「几位」「后來」不換；占卜、种姓、只不在詞表。"""
+        text = "茶几位置；皇后來了；占卜；种姓；只是"
+        self.assertEqual(model_text(text, feature="diary"), text)
+        self.assertEqual(model_text_stats(1)[self.today()]["diary"], {"replies": 1, "fixed": 0, "chars": 0})
+
     def test_yao_meaning_youngest_is_left_alone(self):
         text = "她是家裡的么妹，我是老么，么兒最小；他是么兒，是么妹，這么女，若干么妹"
         self.assertEqual(model_text(text, feature="diary"), text)
@@ -128,7 +154,7 @@ class ModelTextTest(unittest.TestCase):
         self.assertEqual(model_text_stats(1, now=now)["2026-11-26"]["diary"], {"replies": 1, "fixed": 1, "chars": 1})
 
     def test_model_glyphs_changes_the_same_characters_without_counting(self):
-        texts = ["那么強，你干么啦", "他是么兒", "沒問題"] + (["装備反撃", "小鸟"] if HAS_OPENCC else [])
+        texts = ["那么強，你干么啦", "他是么兒", "沒問題", "那种几乎之后"] + (["装備反撃", "小鸟", "这种"] if HAS_OPENCC else [])
         with mock.patch.object(chinese_text, "_record_model_text") as record:
             glyphs = [model_glyphs(text) for text in texts]
             record.assert_not_called()

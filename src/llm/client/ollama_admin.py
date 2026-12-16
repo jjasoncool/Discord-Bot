@@ -8,7 +8,7 @@
 - `OllamaAdmin(host)`：`unwrap` 原樣回（Ollama 的錯誤走 HTTP 狀態碼，沒有信封）、`heal` 回 False（沒有重載 API，要救只能在主機端重啟）、
   `ensure_loaded` 不做（沒有載入 API）、`unload(model=)`：送一個空的 /api/generate 帶 keep_alive=0，把模型從 VRAM 帶下去。
 - `OllamaChatStyle`：思考開關與強度寫成頂層 `reasoning_effort`（不思考＝`none`），閒置卸載寫成 `keep_alive`；
-  設定檔 extra_body 裡的 `think`、`options` 拿掉不送；思考預算不送。
+  設定檔 extra_body 裡的 `think`、`options` 拿掉不送；思考預算不送。回應與送回去的 assistant 訊息，思考都在 `reasoning`。
 
 規則：
 - 卸載走原生 /api/generate、不走對話端點：呼叫端拿著 GPU 閘門時不能再走會回頭要閘門的對話路徑。
@@ -16,6 +16,7 @@
 例外與決策：
 - 對話走 OpenAI 相容端點，它的請求格式（原始碼 `openai/openai.go` 的 `ChatCompletionRequest`）沒有 `think`、`options`：
   思考只能用 `reasoning_effort`／`reasoning.effort`，上下文長度與重複懲罰送了也收不到（要在 Modelfile 設）。
+  訊息的思考是 `Message.Reasoning`（鍵 `reasoning`）：回應照它給，送進來的 assistant 訊息照它轉成模型的思考。
 - 沒在真的 Ollama 上實測過（目前後端是 Lemonade）；行為若不符，要改的只有這個檔。
 """
 from __future__ import annotations
@@ -65,6 +66,7 @@ class OllamaChatStyle:
     #: 這個端點讀思考設定的欄位（`reasoning` 優先於 `reasoning_effort`，都由頂層設定決定），加上它沒有、送了也收不到的
     #: `think`、`options`
     _KEYS = ("think", "reasoning_effort", "reasoning", "options")
+    reasoning_key = "reasoning"
 
     def apply(self, body: dict[str, Any], *, think: bool, reasoning_effort: str | None,
               keep_alive: str | None, repeat_penalty: float | None, num_ctx: int | None,

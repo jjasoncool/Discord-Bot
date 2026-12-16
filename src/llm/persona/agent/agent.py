@@ -336,7 +336,8 @@ async def run_for_user(
                 )
                 break
 
-            messages.append(assistant_message(result.content, result.tool_calls))
+            messages.append(assistant_message(result.content, result.tool_calls, reasoning=result.reasoning,
+                                              reasoning_key=result.reasoning_key))
 
             # 這一步有沒有真的執行到工具。全部被擋（只回佔位字串）就沒有繼續的理由——
             # 否則批量被擋之後 pending 不再成長，迴圈會一路空轉到 max_steps。

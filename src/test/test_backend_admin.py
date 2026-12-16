@@ -6,6 +6,7 @@
      沒有載入與重載 API：ensure_loaded 不打任何東西、heal 回 False、unwrap 原樣回。
   3. `chat_style_for`：Ollama 用自己的寫法；vLLM、不認得的都用模板變數（同一個物件，不各寫一份）；Lemonade 是模板變數
      再加思考預算（繼承，不複製）。寫法本身（各家欄位）在 test_llm_think_override 守。
+     思考的鍵：Ollama 的 OpenAI 相容端點是 `reasoning`，Lemonade（llama.cpp）是 `reasoning_content`；讀回應、放回工具輪都照它。
   4. `snapshot_probes`：每家打自己的唯讀端點，不認得的後端不打。
 
 不打網路：把 httpx 的 post 換成假的。
@@ -80,6 +81,11 @@ class ChatStyleForTests(unittest.TestCase):
         style = chat_style_for("lemonade")
         self.assertIsInstance(style, LlamaCppStyle)
         self.assertIsInstance(style, TemplateStyle)
+
+    def test_each_style_names_where_the_thought_goes(self):
+        # 鍵錯了，讀回應拿不到思考、放回去後端也不交給模板，兩邊都不報錯
+        self.assertEqual("reasoning", chat_style_for("ollama").reasoning_key)
+        self.assertEqual("reasoning_content", chat_style_for("lemonade").reasoning_key)
 
 
 class SnapshotProbesTests(unittest.TestCase):

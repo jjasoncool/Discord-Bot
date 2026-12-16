@@ -5,7 +5,7 @@ agent 是黑箱，它回的狀態是除錯與算失敗率唯一的依據。
   - 各種模型行為都收斂成明確的狀態（ok、max_steps、no_tools、rejected_schema、context_exceeded、timeout、error）
   - 收集步與產出步都帶輸出上限；第 1 步不叫工具重叫一次，再不叫就不進產出
   - 例外也收斂成狀態、不往外拋：批次裡一個人失敗不能波及其他人
-  - 工具結果用 `role:"tool"`＋正確的 `tool_call_id` 回填，不然模型接不上
+  - 工具結果用 `role:"tool"`＋正確的 `tool_call_id` 回填，不然模型接不上；那一步有思考就跟著放回
   - 收集階段一律不思考：選下一個工具是機械決策，選項已被 schema 限死
   - 群友暱稱表附在指示後面、跟共用規則檔講同一張表：不然模型會把叫人的暱稱寫成某人的口頭禪
 
@@ -119,6 +119,15 @@ class HappyPathTests(unittest.TestCase):
         self.assertEqual(tool_msg["role"], "tool")
         self.assertEqual(tool_msg["tool_call_id"], "abc123")
         self.assertEqual(tool_msg["name"], "get_messages")
+
+    def test_a_collect_step_s_thought_goes_back_with_its_call(self):
+        # 收集步關著思考，平常沒得帶；後端照樣回了思考時要跟著放回，不然下一步看不到自己前面想過的
+        thought = ChatMessageResult(content="", tool_calls=[tool_call("get_messages", '{"user_id": "1001"}')],
+                                    finish_reason="tool_calls", usage={}, reasoning="先看最近七天",
+                                    reasoning_key="reasoning_content")
+        svc = FakeService([thought, says("夠了"), says(VALID_DIFF)])
+        run(svc)
+        self.assertEqual("先看最近七天", svc.calls[1]["messages"][-2].get("reasoning_content"))
 
     def test_final_step_gets_a_longer_timeout(self):
         """產出步驟若開 thinking 會吐數千推理 token，300 秒預設不夠。"""

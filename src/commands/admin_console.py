@@ -306,7 +306,7 @@ def model_text_lines(*, now: Optional[datetime] = None) -> str:
         return "**回答裡換掉的字**：統計讀不到"
     yesterday = (today - timedelta(days=1)).isoformat()
     week = {day: v for day, v in stats.items() if day < today.isoformat()}
-    return ("**回答裡換掉的字**（Big5 以外的簡體、日文字形，送出前已換成繁體；Big5 裡有的簡體字換不到也數不到）\n"
+    return ("**回答裡換掉的字**（簡體、日文字形，送出前已換成繁體；Big5 裡也有的簡體字只換詞表裡的詞，其他換不到也數不到）\n"
             f"昨天：{_model_text_summary({k: v for k, v in stats.items() if k == yesterday})}\n"
             f"近 7 天：{_model_text_summary(week)}")
 
