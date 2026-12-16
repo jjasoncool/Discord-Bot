@@ -75,6 +75,7 @@ from llm.storage import ai_interactions_store, deleted_and_edited  # noqa: E402
 from llm.ambient.ambient_hooks import HookDecision  # noqa: E402
 from llm.preprocess import chat_line, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
+from llm.prompt.answer_line import has_redraft  # noqa: E402
 from services import llm_service  # noqa: E402
 from utils.safe_fetch import Fetched  # noqa: E402
 from sys_settings import switches  # noqa: E402
@@ -92,6 +93,13 @@ CHANNEL_ID = 4242
 NOW = datetime(2026, 10, 7, 12, 0, tzinfo=timezone.utc)
 #: 真的 `fetch_for_vision`：推特 GIF 的轉檔網址走真的抓法（網路與拆幀在那個測試裡換成假的）
 _REAL_FETCH_FOR_VISION = vision_image.fetch_for_vision
+#: 真的貼進群裡過的一則：在回答裡更正用字，再附「（重寫）」與第二版
+REDRAFTED = ("#21\n"
+             "PTT 跟巴哈已經有人在寫簡評了，地圖、劇情、演出都在稱，被嫌最多的是戰鬥。注死還早，"
+             "这款比較像吵得熱熱鬧鬧然後自己慢慢涼——嗯，繁體，这款改成這款。\n\n"
+             "（重寫）\n"
+             "PTT 跟巴哈已經有人在寫簡評了，地圖、劇情、演出都在稱，被嫌最多的是戰鬥。注死還早，"
+             "這款比較像吵得熱熱鬧鬧，然後自己慢慢涼。")
 
 
 def _http_error(text="Unknown message"):
@@ -2488,6 +2496,31 @@ class PassFlowTests(unittest.TestCase):
         msg.channel.send.assert_not_awaited()
         self.assertEqual("pass", self.debug_writes[-1]["outcome"])
 
+    # ── 回答連改稿過程寫了兩版：整則不送 ──
+    def test_a_reply_written_twice_is_not_sent(self):
+        for how in ({}, {"directed": True}):
+            with self.subTest(**how):
+                self._fresh_round()
+                self._model_says(REDRAFTED)
+                msg = _message()
+                with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                    self._run(msg, **how)
+                self.assertEqual(0, self._sent(msg))
+                self.assertEqual("pass", self.debug_writes[-1]["outcome"])
+                self.assertTrue(any("寫了兩版" in line and "trace=amb-" in line for line in logs.output))
+        self.record_interaction.assert_not_awaited()
+
+    def test_two_different_lines_or_an_action_line_are_sent(self):
+        for reply in ("#1\n這版本地圖做得很漂亮，跑圖很舒服\n但戰鬥手感還要再調一下比較好",
+                      "#1\n（輕笑）\n你們這樣吵下去版本都要結束了啦"):
+            with self.subTest(reply=reply[3:15]):
+                self._fresh_round()
+                self._model_says(reply)
+                msg = _message()
+                self._run(msg)
+                self.assertEqual(1, self._sent(msg))
+                self.assertEqual("reply", self.debug_writes[-1]["outcome"])
+
     def test_people_mentioned_are_on_the_name_check_list(self):
         msg = _message(f"<@{EARLIER_AUTHOR}> 生日幾號")
         with mock.patch.object(ambient_search, "prepare", mock.AsyncMock(return_value=None)) as prepare:
@@ -3206,6 +3239,33 @@ class TriggerOfItsReplyTests(unittest.TestCase):
         with mock.patch.object(ai_interactions_store, "_get_conn", side_effect=psycopg2.OperationalError("連不上")), \
                 self.assertLogs(ai_interactions_store.logger, "WARNING"):
             self.assertIsNone(ai_interactions_store.trigger_message_id("6003"))
+
+
+class RedraftTests(unittest.TestCase):
+    """`llm.prompt.answer_line.has_redraft`：改稿標記行與開頭相同的兩行算寫了兩版，動作描述與短句不算。"""
+
+    def test_a_redraft_is_caught(self):
+        for text in (REDRAFTED,
+                     "（重寫）", "【修正版】", "[改寫]：", "( 第二版 )", "**（修正後）**",
+                     "今天的卡池真的很難抽到想要的角色\n今天的卡池真的很難抽到想要的角色啦，我先撤",
+                     # 第二版改了標點與空白：只比字詞
+                     "注死還早，這款比較像吵得熱熱鬧鬧\n注死還早 這款比較像吵得熱熱鬧鬧，然後自己慢慢涼",
+                     "一二三四五六七八九十一二\n一二三四五六七八九十一二！"):
+            with self.subTest(text=text[:20]):
+                self.assertTrue(has_redraft(text))
+
+    def test_ordinary_replies_are_not(self):
+        for text in ("這版本地圖做得很漂亮",
+                     "這版本地圖做得很漂亮，跑圖很舒服\n但戰鬥手感還要再調一下比較好",
+                     "（輕笑）\n你們這樣吵下去版本都要結束了啦",
+                     "（歪頭）",
+                     "（重寫這段劇情的人應該被扣薪水）",
+                     "",
+                     # 開頭相同但不到 12 個字：短句撞到的機會大，不比
+                     "一二三四五六七八九十一\n一二三四五六七八九十一！",
+                     "笑死我了真的\n笑死我了真的是"):
+            with self.subTest(text=text[:20]):
+                self.assertFalse(has_redraft(text))
 
 
 if __name__ == "__main__":

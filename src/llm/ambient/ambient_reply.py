@@ -30,6 +30,7 @@
 - 生成走 `LLMService.generate_reply(model=ambient_model)`，與 /askai 共用 `stream_exclusive` 序列化；/askai 活躍
   窗口內背景插話讓位，避免換模型 ping-pong。
 - 模型判定被惡意辱罵：不回文字、按表情、記仇；標記夾在文字裡則整則不送。
+- 回答連改稿過程寫了兩版（`has_redraft`）整則不送，被 @ 也一樣：不能把草稿貼進群裡。
 - 查詢工具（`ambient_search`）三種來源都給同一份宣告與規則，提示詞快取才穩；今天的日期放 user 段、不放 system 段
   （system 段一變整份快取都可能重讀）。輸出夾著工具呼叫的原文一律當 [PASS]，不會貼進群裡。
 - 自發與接續時，寫出回答的那次思考想好的是不開口、輸出卻寫了話，照思考當 [PASS]（`_thought_settles_on_pass`）；
@@ -167,6 +168,7 @@ from llm.preprocess.vision_image import (
     vision_attachments,
 )
 from llm.logger_factory import get_or_create_file_logger
+from llm.prompt.answer_line import has_redraft
 from llm.prompt.prompt_builder import persona_system, today_label
 from llm.retrievers.chat_search import ChatSearchTools
 from llm.retrievers.web import fallback_sources, source_note
@@ -2194,6 +2196,7 @@ def _frame_latest(
 _QUIET_REASONS = {
     "tool_text": "回答夾著工具呼叫的原文，整則不送",
     "truncated": "回答被長度上限切斷，整則不送",
+    "redraft": "回答寫了兩版（改稿過程一起寫出來），整則不送",
     "insult_mention": "回答夾著 [INSULT] 標記，整則不送",
     "thought": "思考的結論是不開口、回答卻寫了話，整則不送",
 }
@@ -2216,6 +2219,8 @@ def _judge(raw_reply: str, reply: str, thought: str, *, error_kind: Optional[str
         return "pass", "tool_text"
     if raw_reply.endswith(TRUNCATED_NOTE):
         return "pass", "truncated"   # 關掉思考重答後仍被上限切斷：半句話與那行註記都不能貼進群裡
+    if has_redraft(reply):
+        return "pass", "redraft"     # 草稿、更正過程連第二版一起寫出來：被點名也一樣，那段字不能貼進群裡
     if _is_silence(reply, _SETTINGS.silence_sentinel):
         return "pass", ""
     if ambient_insult.is_marker(reply):

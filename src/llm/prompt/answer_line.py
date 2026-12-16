@@ -1,4 +1,5 @@
-"""模型回答的取法：「最後一行結論」（`final_line`、`answer_lines`）、回答裡的 JSON（`json_value`）、有沒有思考漏進回答（`has_thinking`）。
+"""模型回答的取法：「最後一行結論」（`final_line`、`answer_lines`）、回答裡的 JSON（`json_value`）、有沒有思考漏進回答（`has_thinking`）、
+有沒有連改稿過程寫了兩版（`has_redraft`）。
 
 最後一行結論：prompt 要模型先寫一行看到什麼、最後一行才寫結論時，程式只取最後一行。
 
@@ -17,6 +18,8 @@ import json
 import re
 from typing import Any, Optional
 
+from llm.preprocess.tokenization import dedup_key
+
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
 # 沒收尾的思考區塊（回答被截斷、或模型沒寫完）：從 <think> 到結尾都是思考，不是結論
 _OPEN_THINK = re.compile(r"<think>.*\Z", re.S)
@@ -31,6 +34,24 @@ def has_thinking(text: str) -> bool:
     （主控台換主模型時驗這個）。"""
     text = text or ""
     return bool(_THINK_BLOCK.search(text) or _OPEN_THINK.search(text) or _CLOSE_THINK in text)
+
+
+# 整行只有括號包著的改稿標記：「（重寫）」「【修正版】」「[改寫]」。詞表固定：「（輕笑）」「（歪頭）」這種動作描述自成一行是正常回答
+_REDRAFT_MARKER = re.compile(
+    r"[（(【\[［〔]\s*(?:重寫|改寫|修正|修改|更正|訂正|修訂|改稿|第二版|重寫版|改寫版|修正版|修改版|更正版)(?:後)?\s*[）)】\]］〕]"
+    r"\s*[：:]?")
+# 兩行正規化後開頭這麼多字相同，就是同一句寫了兩版；短句開頭撞到的機會大，兩行都要有這麼長才比
+_REDRAFT_PREFIX_CHARS = 12
+
+
+def has_redraft(text: str) -> bool:
+    """回答裡有沒有改稿過程：模型在回答裡更正自己、再附上第二版，整則連草稿一起貼出去就是把打草稿給人看。
+    訊號是一行只有改稿標記，或兩行開頭一大截相同（照 `dedup_key` 只比字詞，標點與空白不算）。"""
+    lines = [line.strip().strip("*`").strip() for line in (text or "").splitlines()]
+    if any(_REDRAFT_MARKER.fullmatch(line) for line in lines if line):
+        return True
+    heads = [key[:_REDRAFT_PREFIX_CHARS] for key in map(dedup_key, lines) if len(key) >= _REDRAFT_PREFIX_CHARS]
+    return len(heads) != len(set(heads))
 
 
 def answer_lines(text: str) -> list[str]:
