@@ -26,7 +26,9 @@
   - 本地補寫的草稿：`pending_drafts(limit=)` → `Draft`（還待確認的本地草稿，晚上交給線上模型重查）、
     `confirm_draft(sense_id, sense, evidence, promote=)`（重查後改寫那一條、寫佐證，通過就升可信；不是待確認的本地草稿就不動）。
   - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=, retry_days=, hot_people=, hot_days=, steady=)` → `DueSense`
-    （夜間寫的可信詞義、照類別的天數到期要重查；熱門的提早（`steady` 的類別不提早）、已經結束的不排、重查沒過的隔幾天）、`mark_rechecked(sense_id)`
+    （夜間寫的可信詞義、照類別的天數到期要重查；熱門的提早（`steady` 的類別不提早）、已經結束的不排、重查沒過的隔幾天）、
+    `senses_asked_about(categories, now=, retry_days=, after_days=, origins=, rows=)` → `DueSense`（這幾個類別裡上次驗證或
+    重查之後白天有人問過的，`questions` 附那幾筆候選紀錄：最多 `rows` 筆，一般訊息的問句在前）、`mark_rechecked(sense_id)`
     （重查沒過：詞義不動、記下重查過了）、`supersede_sense(old_id, sense, evidence, ends_on=)` → 新詞義的 id 或 None（意思變了：
     舊的記結束日、還是可信，新的照升級那條寫，同一個交易）、`refresh_heat(since=, events_since=, guild_id=, readable=,
     timeout_seconds=)`（詞義的熱度＝這段時間一般聊天裡講到的人數，事件的＝候選紀錄裡講到的人數）。
@@ -41,7 +43,8 @@
     本地補寫各最近一輪，狀態面板）、`runs_since(since, kinds=, detail=)`（`detail=True` 連 JSON 一起回）、
     `count_runs(kind, mode=, status=, min_checked=)`（照跑不寫做完幾晚）、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
   - `sense_counts()`：各狀態的詞義數（狀態面板）。
-- 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`、`CHECK_OUTCOMES`；
+- 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`、`ASKED_ORIGINS`、
+  `CHECK_OUTCOMES`；
   `KnowledgeStoreError`：連不上資料庫、SQL 出錯。
 
 規則：
@@ -86,6 +89,8 @@ RUN_MODES = ("dry_run", "on")
 TERM_KINDS = ("public", "group", "both")
 #: 候選從哪來：訊息裡問「X 是什麼」、/askai 問、插話時琇紫查過、人格 agent 算出來的群內流行語
 SIGHTING_ORIGINS = ("asked", "askai", "lookup", "slang")
+#: 群友問過「X 是誰／是什麼」的那兩種（/askai 的另外也記這題查過的詞，哪幾筆是問句由呼叫端照原句判斷）
+ASKED_ORIGINS = ("asked", "askai")
 #: 晚上查過一個候選的結果：寫了（照跑不寫時是會升）、判定不用寫（一般詞、大家都知道的、指某位群友）、查不到或佐證沒過。
 #: 後兩種在各自的天數內不再當候選（`candidate_keys`）
 CHECK_OUTCOMES = ("written", "not_worth", "not_found")
@@ -343,6 +348,38 @@ WHERE s.status = 'trusted' AND s.source <> 'manual'
         ELSE COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s) END)
 GROUP BY s.id, t.id ORDER BY COALESCE(s.verified_at, s.created_at), s.id LIMIT %(limit)s
 """
+# 群友問過的：這幾個類別（`categories`）的可信夜間詞義，上次驗證或重查（取晚的；都沒有用建立時間）之後白天有人問過
+# 這個詞或別名（來源 `origins` 的候選紀錄），而且離上次驗證或重查已經 `after_days` 天。結束了的、重查沒過還在 `retry_days`
+# 天內的跟到期那句一樣不排。每條附上那幾筆紀錄（最多 `rows` 筆：一般訊息的問句在前、再照新到舊），哪幾筆真的在問這個詞
+# 由呼叫端判斷。一般訊息的問句排前面：/askai 的紀錄也記「這題查過的詞」，多了會把更早的真問句擠出這幾筆
+_SQL_SENSES_ASKED = """
+WITH checked AS (
+  SELECT s.id, s.term_id, COALESCE(GREATEST(s.verified_at, s.rechecked_at), s.created_at) AS at
+  FROM knowledge.senses s
+  WHERE s.status = 'trusted' AND s.source <> 'manual' AND s.category = ANY(%(categories)s)
+    AND (s.active_to IS NULL OR s.active_to >= %(today)s)
+    AND (s.rechecked_at IS NULL OR s.rechecked_at < %(now)s - make_interval(days => %(retry_days)s))
+    AND COALESCE(GREATEST(s.verified_at, s.rechecked_at), s.created_at) < %(now)s - make_interval(days => %(after_days)s)
+),
+asked AS (
+  SELECT c.id AS sense_id,
+         jsonb_agg(jsonb_build_array(q.origin, q.term, q.quote) ORDER BY (q.origin = 'asked') DESC, q.id DESC) AS questions
+  FROM checked c JOIN knowledge.terms t ON t.id = c.term_id
+  CROSS JOIN LATERAL (
+    SELECT si.id, si.origin, si.term, si.quote FROM knowledge.sightings si
+    WHERE si.origin = ANY(%(origins)s) AND si.created_at > c.at
+      AND (si.term_key = lower(t.term)
+           OR si.term_key IN (SELECT lower(a.alias) FROM knowledge.aliases a WHERE a.term_id = t.id))
+    ORDER BY (si.origin = 'asked') DESC, si.id DESC LIMIT %(rows)s
+  ) q
+  GROUP BY c.id
+)
+SELECT s.id, t.id, t.term, t.kind, s.meaning, s.group_usage, s.category, s.verified_at,
+       COALESCE(array_agg(DISTINCT a.alias) FILTER (WHERE a.alias IS NOT NULL), '{}'), q.questions
+FROM asked q JOIN knowledge.senses s ON s.id = q.sense_id JOIN knowledge.terms t ON t.id = s.term_id
+LEFT JOIN knowledge.aliases a ON a.term_id = t.id
+GROUP BY s.id, t.id, q.questions ORDER BY COALESCE(s.verified_at, s.created_at), s.id
+"""
 # 到期重查沒過（查不到、拿不準、佐證沒過）：詞義不動，只記這次重查過了
 _SQL_MARK_RECHECKED = ("UPDATE knowledge.senses SET rechecked_at = now(), updated_at = now()"
                        " WHERE id = %s AND source <> 'manual'")
@@ -488,7 +525,8 @@ class Draft:
 
 @dataclass(frozen=True)
 class DueSense:
-    """一條到期要重查的可信詞義（夜間寫的）。"""
+    """一條到期要重查的可信詞義（夜間寫的）。`questions`：照「群友問過」排進來的（`senses_asked_about`）才有，上次驗證之後
+    問過這個詞的候選紀錄（來源、寫法、原句）。"""
     sense_id: int
     term_id: int
     term: str
@@ -498,6 +536,13 @@ class DueSense:
     category: str
     verified_at: Optional[datetime] = None
     aliases: tuple[str, ...] = ()
+    questions: tuple[tuple[str, str, str], ...] = ()
+
+
+def _due_sense(r, **extra) -> DueSense:
+    return DueSense(sense_id=int(r[0]), term_id=int(r[1]), term=str(r[2]), kind=str(r[3]), meaning=str(r[4]),
+                    group_usage=str(r[5]), category=str(r[6]), verified_at=r[7],
+                    aliases=tuple(sorted(str(a) for a in (r[8] or []))), **extra)
 
 
 class KnowledgeStoreError(RuntimeError):
@@ -771,9 +816,22 @@ class KnowledgeStore(PgStore):
                                           "limit": limit, "retry_days": int(retry_days), "hot_people": float(hot_people),
                                           "hot_days": int(hot_days), "steady": list(steady)})
             rows = cur.fetchall()
-        return [DueSense(sense_id=int(r[0]), term_id=int(r[1]), term=str(r[2]), kind=str(r[3]), meaning=str(r[4]),
-                         group_usage=str(r[5]), category=str(r[6]), verified_at=r[7],
-                         aliases=tuple(sorted(str(a) for a in (r[8] or [])))) for r in rows]
+        return [_due_sense(r) for r in rows]
+
+    @_db_errors
+    def senses_asked_about(self, categories: tuple[str, ...], *, now: datetime, retry_days: int, after_days: int,
+                           origins: tuple[str, ...] = ASKED_ORIGINS, rows: int = 20) -> list[DueSense]:
+        """`categories` 的可信詞義（夜間寫的），上次驗證或重查之後白天有人問過這個詞（來源 `origins` 的候選紀錄）、離上次
+        驗證或重查已經 `after_days` 天的，最久沒驗證的在前；`DueSense.questions` 是那幾筆紀錄（來源、寫法、原句；最多
+        `rows` 筆，一般訊息的問句在前、再照新到舊）。已經結束的、重查沒過還在 `retry_days` 天內的不排（同 `senses_due`）。"""
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_SENSES_ASKED, {"now": now, "today": now.date(), "categories": list(categories),
+                                            "retry_days": int(retry_days), "after_days": int(after_days),
+                                            "origins": list(origins), "rows": int(rows)})
+            found = cur.fetchall()
+        return [_due_sense(r, questions=tuple((str(o), str(t), str(q or "")) for o, t, q in (r[9] or [])))
+                for r in found]
 
     @_db_errors
     def mark_rechecked(self, sense_id: int) -> bool:

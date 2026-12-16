@@ -58,8 +58,9 @@
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；
-  `check_outcome(verdict)`（查過的候選記成寫了、不用寫、查不到哪一種）；`readable_ids(guild, excluded)`（夜間讀得到的
-  頻道與討論串，熱度用）；`failure_kind(result)`；
+  `check_outcome(verdict)`（查過的候選記成寫了、不用寫、查不到哪一種）；`senses_to_recheck(store, settings, now)`（今晚
+  要重查的可信詞義：群友問過的專有名詞在前、再來到期的）與 `asked_about(due)`（那幾筆候選紀錄裡有沒有真的在問這個詞）；
+  `readable_ids(guild, excluded)`（夜間讀得到的頻道與討論串，熱度用）；`failure_kind(result)`；
   `last_outcomes()`（這個行程裡各種最近一輪）；`round_running()`（早晚或本地補寫正有一輪在跑，唯讀）；
   `job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
@@ -127,7 +128,10 @@
 - 到期重查（v）：意思沒變（`changed` 是 same、舊格式沒寫）刷新驗證時間、加新佐證，文字不動；意思變了（changed）寫一條
   新的（今天起、升可信），舊的那條記到昨天結束、不退役（`KnowledgeStore.supersede_sense`，同一個交易）；沒過（skip、
   佐證或內容沒過）詞義不動、記下重查過了，`recheck_skipped_days` 天內不再排到期。手寫的詞不動。
-- 專有名詞（`proper_noun_categories`：角色、地名、作品名、常駐玩法）照類別天數一年才到期、熱門也不提早。
+- 專有名詞（`proper_noun_categories`：角色、地名、作品名、常駐玩法）照類別天數一年才到期、熱門也不提早；改成上次驗證或
+  重查之後有群友問過「X 是誰／是什麼」（一般訊息與 /askai 的問句，`asked_about`）就提早排進重查，查有沒有別的作品裡
+  同名的東西（工作說明：有就 changed、兩個並列寫）。離上次驗證不到 `asked_recheck_after_days` 天的不排；重查之後舊的
+  問句早於新的驗證時間，不會再排；每晚的上限、錢多才排重查跟到期的一樣。
 - 熱度（寫入模式晚上那輪最後算）：近 `heat_days` 天一般聊天（原始訊息表）裡講到這個可信詞或別名的人數，只算主伺服器、
   讀得到的頻道（`readable_ids`）、沒被刪的；英數照字界、中文照子字串。熱度到 `hot_people` 的到期天數最多 `hot_ttl_days`。
   事件的熱度照舊看候選紀錄。
@@ -141,6 +145,10 @@
   新的從今天起，白天照日期挑時同一天只有一條有效。結束了的不再到期重查（是歷史，不會再變）。
 - 熱度交給資料庫的是「讀得到」的頻道清單、不是排除清單：私人討論串、封存的討論串（快取裡找不到）在原始訊息表裡看不出來，
   只列讀得到的，它們自然不算，跟送出前重讀原文的判斷一樣。熱度算不成（逾時）只記警告，這一輪查好的照算。
+- 問句是不是在問這個詞，沿用收候選時的 `asked_terms`：一般訊息的候選本來就是它抽出來的；/askai 的同一個來源也記這題
+  查過的詞，照存下的原句再抽一次。不另寫一套問句比對，也不為了分兩種多開一個來源（同一題的問句與查詢記在同一列）。
+  /askai 的問句常用空白接別的要求（「某某是誰 列出他的事蹟」），`asked_terms` 要句型在子句結尾、抽不出來：重查這邊
+  整句之外把空白切開的每一段也各抽一次；收候選照舊只抽整句（寧可漏）。
 - 讀不到的頁改用搜尋摘要核對：百度百科、知乎這類常擋機器（403、429），線上模型多半是照搜尋摘要寫的，只認讀得到
   全文的頁，公開的詞常湊不到兩個網站（維基、萌娘、Fandom 由 `read_page` 改讀 API，多半讀得到；萌娘沒有表格與資訊框）。摘要會變（搜尋引擎重抓、改排名、頁面改了），所以佐證表自己留一份當時的摘要。
 - 到期重查沒過的間隔（`recheck_skipped_days`）跟候選的 `skip_not_found_days` 分開：重查的是白天在帶的可信條目，數量少、
@@ -2052,6 +2060,36 @@ async def verify_items(deps: NightDeps, terms: dict[str, PackTerm], items: list[
     return verdicts
 
 
+def asked_about(due: DueSense) -> bool:
+    """這條詞義的候選紀錄（`DueSense.questions`）裡有沒有群友真的在問這個詞（「X 是誰／是什麼」）。一般訊息的（asked）
+    收的時候就是 `asked_terms` 從問句抽出來的；/askai 的（askai）同一個來源也記這題查過、問句裡有的詞（不一定在問它是什麼），
+    照原句再跑一次同一個 `asked_terms`，抽得出這個寫法才算。/askai 的問句常用空白接別的要求（「某某是誰 列出他的事蹟」），
+    句型不在子句結尾、整句抽不出來：空白切開的每一段也各抽一次，任一段抽得出就算。"""
+    for origin, term, quote in due.questions:
+        if origin == "asked":
+            return True
+        if origin == "askai" and any(found.term.lower() == term.lower()
+                                     for piece in dict.fromkeys((quote, *quote.split())) for found in asked_terms(piece)):
+            return True
+    return False
+
+
+def senses_to_recheck(store, settings, now: datetime) -> list[DueSense]:
+    """今晚要重查的可信詞義，最多 `recheck_per_night` 條：專有名詞有群友在上次驗證之後問過「X 是誰／是什麼」的排前面（常是
+    撞到別的作品裡同名的東西，`asked_about`），再來照類別天數到期的（專有名詞不照熱度提早）。重查之後舊的問句早於新的
+    驗證時間，不會再排進來；離上次驗證不到 `asked_recheck_after_days` 天的也不排（熱門角色天天有人問）。同步。"""
+    s = settings
+    asked = [d for d in store.senses_asked_about(s.proper_noun_categories, now=now, retry_days=s.recheck_skipped_days,
+                                                 after_days=s.asked_recheck_after_days) if asked_about(d)]
+    due = store.senses_due(s.ttl_days_by_category, default_days=s.default_ttl_days, now=now, limit=s.recheck_per_night,
+                           retry_days=s.recheck_skipped_days, hot_people=s.hot_people, hot_days=s.hot_ttl_days,
+                           steady=s.proper_noun_categories)
+    picked: dict[int, DueSense] = {}
+    for sense in (*asked, *due):
+        picked.setdefault(sense.sense_id, sense)
+    return list(picked.values())[:s.recheck_per_night]
+
+
 def check_outcome(verdict: Verdict) -> str:
     """查過的候選記成哪一種（`KnowledgeStore.mark_checked`）：寫了（照跑不寫是會升）、判定不用寫、其他（查不到、拿不準、
     想寫但佐證或內容沒過）。後兩種在各自的天數內不再當候選。"""
@@ -2194,10 +2232,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         base = await _candidates(deps, mode=mode, days=quality.candidate_days, limit=s.rich_terms_per_night,
                                  samples=s.rich_samples_per_term)
         if mode == "on":
-            due = await asyncio.to_thread(store.senses_due, s.ttl_days_by_category, default_days=s.default_ttl_days,
-                                          now=now, limit=s.recheck_per_night, retry_days=s.recheck_skipped_days,
-                                          hot_people=s.hot_people, hot_days=s.hot_ttl_days,
-                                          steady=s.proper_noun_categories)
+            due = await asyncio.to_thread(senses_to_recheck, store, s, now)
     drafts = drafts[:quality.max_terms]
     chosen = base[:max(0, quality.max_terms - len(drafts))]
     detail["quality"] = asdict(quality)

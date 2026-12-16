@@ -1583,7 +1583,7 @@ class KnowledgeJobSettings(BaseSettings):
     每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（`BudgetToday.nightly_usd`：乾爹與夜間共用這期的總額，
     替乾爹留了、照剩幾天平均；插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用）。這裡的錢都是「從那個數裡怎麼分」。
     其餘是查證的門檻（幾個網站、幾個人、讀不到的頁改用搜尋摘要搜幾次）、查過沒寫的詞多久不再查、到期重查的天數（熱門的
-    提早；專有名詞不照熱度）、熱度怎麼算。
+    提早；專有名詞不照熱度，改看上次驗證之後有沒有人問過）、熱度怎麼算。
     只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
@@ -1692,8 +1692,10 @@ class KnowledgeJobSettings(BaseSettings):
     #: `proper_noun_categories` 的不照熱度提早：角色、作品熱起來多半是新卡池、新一季，意思沒變
     hot_people: int = 5
     hot_ttl_days: int = 14
-    #: 專有名詞的類別：熱門不提早重查
+    #: 專有名詞的類別：熱門不提早重查；改成群友在上次驗證（或重查）之後問過「X 是誰／是什麼」才提早（常是撞到別的作品
+    #: 裡同名的東西），但離上次驗證至少 `asked_recheck_after_days` 天：熱門角色天天有人問，不設間隔就每晚重查
     proper_noun_categories: tuple[str, ...] = ("name",)
+    asked_recheck_after_days: int = 7
     #: 一晚最多重查幾條到期的；重查沒過（查不到、拿不準、佐證沒過）的那條過幾天才再排（不然每晚都到期、每晚花錢）。
     #: 跟候選的 `skip_not_found_days` 分開：重查的是已經可信、白天在帶的條目，晚一點確認比候選急
     recheck_per_night: int = 5

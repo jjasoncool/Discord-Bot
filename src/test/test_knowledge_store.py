@@ -180,6 +180,25 @@ class KnowledgeStoreTests(unittest.TestCase):
                                                                "steady")),
                          "結束日照本機的日期比，不交給資料庫的時區換")
 
+    def test_senses_asked_about_come_back_with_the_questions(self):
+        when = ks.datetime(2026, 11, 20, 1, 0)
+        self.db.fetchall = lambda: [(5, 2, "某角色", "public", "原意", "", "name", None, ["別名"],
+                                     [["asked", "某角色", "某角色是誰"], ["askai", "某角色", None]])]
+        (due,) = self.store.senses_asked_about(("name",), now=when, retry_days=7, after_days=3)
+        self.assertEqual((5, "name", ("別名",), (("asked", "某角色", "某角色是誰"), ("askai", "某角色", ""))),
+                         (due.sense_id, due.category, due.aliases, due.questions))
+        params = self.db.params[-1]
+        self.assertEqual((["name"], list(ks.ASKED_ORIGINS), 7, 3, when.date()),
+                         tuple(params[k] for k in ("categories", "origins", "retry_days", "after_days", "today")))
+        self.assertIn(ks._SQL_SENSES_ASKED, self.db.statements)
+        # 只排還有效的可信夜間詞義：結束了的（被新意思取代的舊意思）還是可信、驗證時間沒動，少了結束日那條每晚都再排、
+        # 每排一次就可能再取代一次
+        for condition in ("s.status = 'trusted'", "s.source <> 'manual'",
+                          "(s.active_to IS NULL OR s.active_to >= %(today)s)"):
+            self.assertIn(condition, ks._SQL_SENSES_ASKED)
+        self.assertIn("ORDER BY (si.origin = 'asked') DESC, si.id DESC LIMIT %(rows)s", ks._SQL_SENSES_ASKED,
+                      "只留幾筆時一般訊息的問句先留：/askai 查詢型的紀錄不會把它擠掉")
+
     def test_a_changed_meaning_ends_the_old_sense_and_writes_the_new_one_in_one_go(self):
         sense = ks.Sense(term_id=1, category="meme", meaning="現在的意思", active_from=ks.date(2026, 11, 26))
         evidence = [ks.Evidence(sense_id=0, quote="引文", url="https://a.example", verified=True)]

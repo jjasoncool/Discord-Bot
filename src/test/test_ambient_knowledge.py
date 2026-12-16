@@ -883,6 +883,13 @@ class NightJsonTests(unittest.TestCase):
             self.assertEqual([], missing, f"{path.name} 沒寫到這些欄位")
         self.assertEqual(set(ak._CATEGORY_LABELS), set(ak.Category.__args__), "類別跟中文對照同一組")
 
+    def test_a_name_already_written_side_by_side_is_not_changed_again(self):
+        """專有名詞的重查：<current> 已經並列寫了同名的、這次沒查到別的，要它填 same（不然每次重查都再取代一次）。"""
+        rule = next(line for line in ak.NIGHT_JOB_PATH.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("- v 開頭、類別是 name 的"))
+        self.assertIn("<current> 已經把同名的並列寫進去", rule)
+        self.assertTrue(rule.endswith('算意思沒變，changed 填 "same"。'), rule[-40:])
+
     def test_proper_nouns_are_a_category_rechecked_yearly(self):
         from sys_settings.llm_settings import KnowledgeJobSettings
 
@@ -1263,15 +1270,54 @@ class VerifyTests(unittest.TestCase):
 
 
 
+class RecheckChoiceTests(unittest.TestCase):
+    """今晚重查哪幾條（`senses_to_recheck`）：群友問過的專有名詞在前、到期的接著，同一條只排一次，總數照每晚的上限。"""
+
+    @staticmethod
+    def due(sense_id, term="某角色", questions=(), category="name"):
+        from llm.storage.knowledge_store import DueSense
+        return DueSense(sense_id=sense_id, term_id=sense_id, term=term, kind="public", meaning="某遊戲的角色",
+                        group_usage="", category=category, questions=tuple(questions))
+
+    def test_only_questions_about_the_term_itself_count(self):
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("asked", "某角色", "某角色是誰")])))
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "請問某角色是什麼")])))
+        # /askai 同一個來源也記這題查過、問句裡有的詞：問的是別的事就不算
+        self.assertFalse(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色強不強，要不要抽")])))
+        self.assertFalse(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某武器是什麼")])))
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色強不強"),
+                                                              ("asked", "某角色", "某角色是誰")])))
+        self.assertFalse(ak.asked_about(self.due(1)))
+        # /askai 的問句常用空白接別的要求：切開的每一段也各看一次
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色是誰 列出他的事蹟 拍過什麼影片")])))
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "幫我查一下 某角色是誰")])))
+        self.assertFalse(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色強不強 某武器是什麼")])),
+                         "切開的那段問的是別的詞")
+
+    def test_asked_ones_first_then_due_ones_up_to_the_nightly_limit(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        s = KnowledgeJobSettings()
+        asked = self.due(1, questions=[("asked", "某角色", "某角色是誰")])
+        lookup_only = self.due(2, questions=[("askai", "某角色", "某角色強不強")])
+        due = [self.due(10 + i, category="meme") for i in range(s.recheck_per_night)]
+        store = _NightStore(due=[*due[:2], asked, *due[2:]], asked=[lookup_only, asked])
+        picked = ak.senses_to_recheck(store, s, NOW)
+        self.assertEqual([1, *[d.sense_id for d in due]][:s.recheck_per_night], [d.sense_id for d in picked],
+                         "問過的在前、兩邊都有的只排一次、只查過沒問的不排")
+        (call,) = [k for n, _a, k in store.calls if n == "senses_due"]
+        self.assertEqual(s.recheck_per_night, call["limit"])
+
+
 class _NightStore:
     """記下呼叫的夜間資料庫：候選、草稿、到期重查照設定回，寫的方法只記下來。"""
 
     WRITES = ("upsert_term", "add_alias", "write_sense", "confirm_draft", "set_sense_status", "add_evidence", "add_event",
               "upsert_entity", "add_event_sources", "refresh_heat", "supersede_sense", "mark_rechecked")
 
-    def __init__(self, *, candidates=(), drafts=(), due=(), dry_runs=5, empty_dry_runs=0, manual=()):
+    def __init__(self, *, candidates=(), drafts=(), due=(), asked=(), dry_runs=5, empty_dry_runs=0, manual=()):
         self.calls = []
-        self.candidates, self.drafts, self.due = list(candidates), list(drafts), list(due)
+        self.candidates, self.drafts, self.due, self.asked = list(candidates), list(drafts), list(due), list(asked)
         # 照跑不寫做完的晚上那輪各核對了幾項：dry_runs 晚各一項、empty_dry_runs 晚什麼都沒送
         self.dry_nights = [1] * dry_runs + [0] * empty_dry_runs
         self.manual = set(manual)
@@ -1308,6 +1354,10 @@ class _NightStore:
     def senses_due(self, *args, **kwargs):
         self.calls.append(("senses_due", args, kwargs))
         return list(self.due)
+
+    def senses_asked_about(self, *args, **kwargs):
+        self.calls.append(("senses_asked_about", args, kwargs))
+        return list(self.asked)
 
     def samples_for(self, keys, *, limit):
         return {}
@@ -1902,6 +1952,42 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s.recheck_skipped_days, s.hot_people, s.hot_ttl_days, s.proper_noun_categories),
                          (due["retry_days"], due["hot_people"], due["hot_days"], due["steady"]),
                          "專有名詞不照熱度提早")
+
+    async def test_a_proper_noun_someone_asked_about_is_rechecked_on_a_rich_night(self):
+        from llm.storage.knowledge_store import DueSense
+        self.mode = "on"
+        self.spendable = [10.0]
+        asked = DueSense(sense_id=45, term_id=5, term="某角色", kind="public", meaning="某遊戲的角色", group_usage="",
+                         category="name", questions=(("asked", "某角色", "某角色是誰"),))
+        store = _NightStore(asked=[asked])
+        runner = _Runner(_result(_answer({"ref": "v1", "decision": "skip", "skip_reason": "查不到"})))
+        await self.run_evening(store, runner)
+        self.assertIn("<current>原意：某遊戲的角色", runner.specs[0].input)
+        self.assertIn("類別：name", runner.specs[0].input, "工作說明照類別決定要不要查同名的")
+        (call,) = [c for c in store.calls if c[0] == "senses_asked_about"]
+        s = self.settings
+        self.assertEqual(((s.proper_noun_categories,), s.recheck_skipped_days, s.asked_recheck_after_days),
+                         (call[1], call[2]["retry_days"], call[2]["after_days"]))
+
+    async def test_a_dry_run_night_never_rechecks_trusted_senses_however_rich(self):
+        """照跑不寫不重查可信詞義：不寫就記不到驗證與重查的時間，同一批每晚原樣再送、每晚花錢。"""
+        from llm.storage.knowledge_store import DueSense
+        due = DueSense(sense_id=44, term_id=4, term="何意味", kind="public", meaning="舊的解釋", group_usage="",
+                       category="meme")
+        asked = DueSense(sense_id=45, term_id=5, term="某角色", kind="public", meaning="某遊戲的角色", group_usage="",
+                         category="name", questions=(("asked", "某角色", "某角色是誰"),))
+        store = _NightStore(candidates=[_candidate(samples=self.samples)], due=[due], asked=[asked])
+        self.spendable = [10.0]
+        runner = _Runner(_result(_answer()))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual("dry_run", outcome.mode)
+        self.assertTrue(store.finished["detail"]["quality"]["recheck_due"], "錢夠到排重查的那一級")
+        self.assertNotIn("senses_due", store.names())
+        self.assertNotIn("senses_asked_about", store.names())
+        (spec,) = runner.specs
+        self.assertIn('<candidate ref="c1">', spec.input)
+        self.assertNotIn('ref="v', spec.input, "工作包沒有重查項")
+        self.assertNotIn("<current>", spec.input)
 
 
 
