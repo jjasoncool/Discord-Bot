@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from llm.client.gpu_gate import GpuBusy
-from services.search.sources import SOURCES, Doc, Source, open_scraper_db, split_doc_id
+from services.search.sources import SOURCES, Doc, Source, full_text, open_scraper_db, split_doc_id
 from services.search.text import bigram_tokens, normalize, normalizer_id
 from services.search.rerank import Reranker, best_passage
 from services.search.vectors import VectorSearcher
@@ -738,7 +738,7 @@ class SearchIndex:
         if not loaded:
             raise DocumentNotFound(f"沒有這份文件：{doc_id}")
         doc, extras = loaded
-        full = doc.body + (f"\n\n{extras}" if extras else "")
+        full = full_text(doc, extras)
         size = self.fetch_page_chars
         pages = [full[i:i + size] for i in range(0, len(full), size)] or [""]
         if not 1 <= page <= len(pages):

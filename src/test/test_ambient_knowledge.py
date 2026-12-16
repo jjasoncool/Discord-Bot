@@ -991,6 +991,29 @@ class VerifyTests(unittest.TestCase):
                 self.assertEqual("", page.text)
                 self.assertIn(note, page.note)
 
+    def test_a_stored_copy_is_compared_however_short_it_is(self):
+        """scraper 存的那份是完整的文件：只有圖的公告（內文空的、只剩標題）、一兩句的樓層也拿來比，引文在裡面就過；
+        上網讀到的短頁照舊當成沒有內文。"""
+        from services.search.text import WebPage
+
+        floor_text = "何意味就是看不懂的意思啦，最近大家都在講"
+        self.assertLess(len(ak._squash(floor_text)), ak._MIN_PAGE_CHARS)
+        read = {"https://o.example/news/1": WebPage("https://o.example/news/1", "何意味聯動活動開跑公告", "", stored=True),
+                "https://f.example/Co.php?sn=2": WebPage("https://f.example/Co.php?sn=2", "", floor_text, stored=True),
+                "https://w.example/short": WebPage("https://w.example/short", "何意味聯動活動開跑公告", floor_text)}
+        pages = {url: ak.page_from_web(page) for url, page in read.items()}
+        item = _night_item(web_evidence=[{"url": "https://o.example/news/1", "quote": "何意味聯動活動開跑"},
+                                         {"url": "https://f.example/Co.php?sn=2", "quote": "何意味就是看不懂的意思啦"},
+                                         {"url": "https://w.example/short", "quote": "何意味就是看不懂的意思啦"}])
+        notice, floor, online = ak.check_web(item, needles=["何意味"], pages=pages, member_urls=set(), min_chars=8)
+        self.assertTrue(notice.ok, notice.note)
+        self.assertTrue(floor.ok, floor.note)
+        self.assertEqual((False, "頁面沒有內文（可能要跑程式才看得到）"), (online.ok, online.note))
+        self.assertTrue(pages["https://w.example/short"].unreadable, "上網讀到的空殼照舊可以改用搜尋摘要")
+        self.assertIn("何意味聯動活動開跑公告", pages["https://o.example/news/1"].readable)
+        empty = ak.page_from_web(WebPage("https://o.example/news/2", "", " \n", stored=True))
+        self.assertEqual(("", "存的那份沒有文字"), (empty.text, empty.note))
+
     def test_web_evidence(self):
         text = ak._squash("何意味是網路用語，意思是「什麼意思」，最早出自某部動畫的台詞，後來變成迷因。")
         pages = {"https://a.example/1": ak.Page(text, "", "https://a.example/1"),

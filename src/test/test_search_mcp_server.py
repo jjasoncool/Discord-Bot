@@ -8,7 +8,8 @@
   - 查詢字、原句、網址只記在 DEBUG：乾爹串經 Hermes 查的字也從這裡過，不進正式的 log
   - 常駐模式只接受本機與 docker 服務名稱的 Host（防 DNS rebinding）
 
-同檔另有參數錯回可讀的原因、讀全文分頁提示、網頁轉文字、API 回應截斷時留下讀到的那段、停機等待幾組。
+同檔另有參數錯回可讀的原因、讀全文分頁提示、網頁轉文字、API 回應截斷時留下讀到的那段、四種來源的網址讀存的那份、
+停機等待幾組。
 網路與 Claude 是假的，索引建在暫存資料夾。
 """
 
@@ -20,6 +21,7 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import closing
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -32,7 +34,7 @@ from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError  # no
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm import mcp_server  # noqa: E402
-from services.search import SOURCES  # noqa: E402
+from services.search import SOURCES, DocumentNotFound  # noqa: E402
 from services.search.text import html_to_text, normalize, page_text  # noqa: E402
 from llm.retrievers.web import WebResult, WebRetrievalOutcome  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
@@ -359,8 +361,11 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
             self.fetched.append((session, url, kwargs))
             return self.reply
 
+        from services.search import sources as sources_module
         from services.search import text as text_module
+        # 巴哈的網址會先讀 scraper 資料庫存的那份（另一組測）：這組測上網讀，不碰正式的資料庫
         for patcher in (mock.patch.object(text_module, "fetch", side_effect=fake_fetch),
+                        mock.patch.object(sources_module, "stored_page", return_value=None),
                         mock.patch.object(mcp_server, "public_only_session", lambda: self.session),
                         mock.patch.object(mcp_server, "exported_name_parts", lambda: ["小乙"])):
             patcher.start()
@@ -628,9 +633,9 @@ class WikiApiTests(unittest.IsolatedAsyncioTestCase):
         self.reply = api_reply({"batchcomplete": True, "query": {
             "pages": [{"pageid": 1, "ns": 0, "title": "鸣潮", "extract": extract}]}})
         page = await self.read("https://zh.moegirl.org.cn/zh-tw/鳴潮")
-        self.assertEqual((page.url, page.kind, page.title, page.text),
+        self.assertEqual((page.url, page.kind, page.title, page.text, page.stored),
                          ("https://zh.moegirl.org.cn/zh-tw/鳴潮", "", "鸣潮",
-                          "《鳴潮》是由庫洛遊戲開發的一款開放世界動作遊戲。\n角色\n漂泊者"))
+                          "《鳴潮》是由庫洛遊戲開發的一款開放世界動作遊戲。\n角色\n漂泊者", False))
         self.reply = api_reply({"batchcomplete": True, "query": {"pages": [{"ns": 0, "title": "X", "missing": True}]}})
         self.assertEqual((await self.read("https://zh.moegirl.org.cn/X")).kind, "gone")
 
@@ -707,6 +712,305 @@ class WikiApiTests(unittest.IsolatedAsyncioTestCase):
             pages = await reading
         self.assertEqual(peak, {"wikipedia": 2, "fandom": 1})
         self.assertEqual([p.kind for p in pages], [""] * 5)
+
+
+class StoredPageTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
+    """官網公告、官方 FB、PTT、巴哈的網址先讀 scraper 資料庫存的那份（`read_page` → `sources.stored_page`）：跟情報搜尋的
+    讀全文一字不差、回原本的網址、標成存的那份；別的語言版、別的看板、沒存的、資料庫讀不到的才上網。
+    網址是外人寫的：數字寫得怪的不丟例外、safe_fetch 不收的不讀存的、巴哈整串只有第 1 頁讀存的；別種網址不丟執行緒。
+    官方 FB 同一篇存了幾列時，照哪一種網址讀都只讀最後更新的那一列。"""
+
+    def setUp(self):
+        super().setUp()
+        from services.search import text as text_module
+
+        self.text = text_module
+        self.fetched = []
+
+        async def fake_fetch(session, url, **kwargs):
+            self.fetched.append(url)
+            return Fetched(PAGE.encode("utf-8"), status=200, content_type="text/html; charset=utf-8", final_url=url)
+
+        patcher = mock.patch.object(text_module, "fetch", side_effect=fake_fetch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.settings = SearchSettings(articles_db_path=self.db.path)
+
+    async def read(self, url, settings=None):
+        return await self.text.read_page(object(), url, settings=settings or self.settings)
+
+    def stock(self):
+        """四種來源各一篇（巴哈那樓有留言、PTT 有推文），回 FB 那篇的編號。"""
+        self.db.article(4930, "角色活動喚取", "<p>活動期間</p><p>5星角色「某角色」機率提升</p>")
+        fb_id = self.db.fb("某活動\n戰鬥活動開啟，參與即可獲得獎勵", pfbid_url="https://www.facebook.com/Page.ZH/posts/pfbid0abc",
+                           url="https://www.facebook.com/Page.ZH/posts/%E6%A8%99%E9%A1%8C-20/1088029867592019")
+        self.db.ptt("M.1.A.AAA", "[鳴潮] 某活動是何意味", "這個活動到底要幹嘛",
+                    comments=[{"tag": "推", "user": "u1", "content": "打就對了", "time": "12/01 10:00"}])
+        row = self.db.floor("8166", 1, "136900", "兌換碼分享串的主文", title="【情報】兌換碼分享串")
+        self.db.comment(row, "136900", "路人", "感謝分享")
+        return fb_id
+
+    async def test_each_source_reads_the_stored_copy_word_for_word(self):
+        from services.source_urls import official_article_url
+
+        fb_id = self.stock()
+        index = self.make_index(fetch_page_chars=100_000)
+        cases = {official_article_url(4930): "article:4930",
+                 "https://www.facebook.com/Page.ZH/posts/pfbid0abc": f"fb:{fb_id}",
+                 "https://www.ptt.cc/bbs/C_Chat/M.1.A.AAA.html": "ptt:M.1.A.AAA",
+                 "https://forum.gamer.com.tw/Co.php?bsn=74934&sn=136900": "bahamut:136900"}
+        for url, doc_id in cases.items():
+            with self.subTest(url=url):
+                page = await self.read(url)
+                doc = index.fetch(doc_id)
+                # 引文照情報搜尋讀到的抄，核對時讀到的要是同一份字
+                self.assertEqual((page.url, page.kind, page.title, page.text), (url, "", doc.title, doc.text))
+                # 存的那份再短也是完整的：呼叫端靠這個標記不把它當成要跑程式才看得到的空殼
+                self.assertTrue(page.stored)
+        self.assertIn("5星角色「某角色」機率提升", (await self.read(official_article_url(4930))).text)
+        self.assertIn("打就對了", (await self.read("https://www.ptt.cc/bbs/C_Chat/M.1.A.AAA.html")).text, "附推文")
+        self.assertEqual([], self.fetched, "存了的不上網")
+
+    async def test_other_forms_of_a_stored_page_and_pages_that_go_to_the_web(self):
+        from services.source_urls import official_article_url
+
+        self.stock()
+        stored = [official_article_url(4930) + "/?utm_source=x#top",
+                  official_article_url(4930).replace("/zh-tw/", "/m/zh-tw/"),          # 官網手機版，編號同一個
+                  "https://m.facebook.com/Page.ZH/posts/pfbid0abc/?mibextid=1",
+                  "https://www.facebook.com/Page.ZH/posts/1088029867592019",            # 數字的寫法，存的是另一種
+                  "https://www.facebook.com/permalink.php?story_fbid=pfbid0abc&id=1",
+                  "https://ptt.cc/bbs/C_Chat/M.1.A.AAA.html",
+                  "https://m.gamer.com.tw/forum/Co.php?bsn=74934&sn=136900",
+                  "https://m.gamer.com.tw/forum/Co.php?bsn=74934&snB=136900"]            # 巴哈手機版的單樓實際用 snB
+        web = [official_article_url(4930).replace("/zh-tw/", "/en/"),                 # 別的語言版是別種語言寫的
+               official_article_url(4931),                                             # 沒存
+               "https://www.facebook.com/Page.ZH/posts/pfbid0zzz",
+               "https://www.ptt.cc/bbs/Gossiping/M.1.A.AAA.html",                      # 別的看板
+               "https://forum.gamer.com.tw/Co.php?bsn=99999&sn=136900",
+               "https://forum.gamer.com.tw/B.php?bsn=74934",
+               "https://example.com/bbs/C_Chat/M.1.A.AAA.html"]
+        for url in stored:
+            with self.subTest(url=url):
+                page = await self.read(url)
+                self.assertEqual((page.url, page.kind), (url, ""))
+                self.assertNotIn("新角色 莉莉", page.text, "不是網頁上那份")
+        self.assertEqual([], self.fetched)
+        for url in web:
+            with self.subTest(url=url):
+                page = await self.read(url)
+                self.assertIn("新角色 莉莉", page.text)
+                self.assertFalse(page.stored)
+        self.assertEqual(web, self.fetched)
+
+    async def test_an_edited_fb_post_reads_only_the_row_updated_last(self):
+        # 貼文改過之後爬蟲另存一列（同一個網址）：幾版接在一起會把改掉的字也當成現在的內容
+        url = "https://www.facebook.com/Page.ZH/posts/pfbid0abc"
+        other = "https://www.facebook.com/Page.ZH/posts/pfbid0xyz"
+        first = self.db.fb("活動公告\n活動到一月五日為止", pfbid_url=url)
+        second = self.db.fb("活動公告更正\n活動延長到一月十二日", pfbid_url=url)
+        self.db.fb("另一篇\n只存了一列的貼文", pfbid_url=other)          # 全表最後更新的是別篇：只在同一篇的幾列裡挑
+        stored = {first: ("活動公告", "活動公告\n活動到一月五日為止"),
+                  second: ("活動公告更正", "活動公告更正\n活動延長到一月十二日")}
+
+        def set_updated(row_id, updated_at):
+            self.db.update("UPDATE fb_posts SET updated_at = ? WHERE id = ?", updated_at, row_id)
+
+        async def assert_reads(row_id, why):
+            page = await self.read(url)
+            self.assertEqual((True, *stored[row_id]), (page.stored, page.title, page.text), why)
+
+        await assert_reads(second, "只有最後更新那一列的字，另一列的不接在後面")
+        set_updated(first, self.db.tick())
+        await assert_reads(first, "照更新時間挑、不照 id：先存的那列後來才更新")
+        same = self.db.tick()
+        set_updated(first, same)
+        set_updated(second, same)
+        await assert_reads(second, "更新時間一樣時挑 id 大的")
+        set_updated(second, None)
+        await assert_reads(first, "更新時間是空的當成最舊")
+        self.assertEqual("另一篇\n只存了一列的貼文", (await self.read(other)).text, "只有一列的照舊讀得到")
+        self.assertEqual([], self.fetched)
+
+    async def test_an_edited_fb_post_is_found_through_either_kind_of_url(self):
+        # 另存的那一列可能只留一種網址：照只有舊列才有的那種網址讀，也要順著舊列找到它
+        numeric = "https://www.facebook.com/Page.ZH/posts/%E6%A8%99%E9%A1%8C-20/1088029867592019"
+        pfbid = "https://www.facebook.com/Page.ZH/posts/pfbid0abc"
+        later_pfbid = "https://www.facebook.com/Page.ZH/posts/pfbid0def"
+
+        async def assert_all_read(text, urls, why):
+            for url in urls:
+                with self.subTest(why=why, url=url):
+                    page = await self.read(url)
+                    self.assertEqual((True, text), (page.stored, page.text), why)
+
+        old = self.db.fb("活動公告\n活動到一月五日為止", url=numeric, pfbid_url=pfbid)
+        self.db.fb("活動公告更正\n活動延長到一月十二日", pfbid_url=pfbid)
+        self.db.fb("另一篇\n只存了一列的貼文", pfbid_url="https://www.facebook.com/Page.ZH/posts/pfbid0xyz")    # 別篇不算進來
+        await assert_all_read("活動公告更正\n活動延長到一月十二日", (numeric, pfbid), "新的那列只有 pfbid 網址")
+
+        self.db.fb("活動公告再更正\n活動延長到一月十九日", url=numeric, pfbid_url=None)
+        await assert_all_read("活動公告再更正\n活動延長到一月十九日", (numeric, pfbid), "最新的那列只有數字網址")
+
+        # 識別碼一個接一個串起來：最新的那列只帶第三個識別碼，照最早的 pfbid 網址要順著兩列才找得到
+        self.db.fb("活動公告三版\n活動延長到一月二十六日", url=numeric, pfbid_url=later_pfbid)
+        final = self.db.fb("活動公告定稿\n活動延長到二月二日", pfbid_url=later_pfbid)
+        await assert_all_read("活動公告定稿\n活動延長到二月二日", (numeric, pfbid, later_pfbid), "隔了兩列才連得上")
+        # 連不連得上跟各列更新的先後無關：舊列後來又被更新（比中間那幾列晚），定稿那列還是最後更新的
+        for row_id in (old, final):
+            self.db.update("UPDATE fb_posts SET updated_at = ? WHERE id = ?", self.db.tick(), row_id)
+        await assert_all_read("活動公告定稿\n活動延長到二月二日", (numeric, pfbid, later_pfbid), "舊列比中間那幾列晚更新也一樣")
+        self.assertEqual([], self.fetched)
+
+    async def test_a_thread_url_reads_only_the_first_page_from_the_store(self):
+        from services.search.sources import BAHAMUT_FLOORS_PER_PAGE as per_page
+
+        for position in range(1, per_page + 3):
+            self.db.floor("8166", position, str(136900 + position), f"第{position}樓的內容",
+                          title="【情報】兌換碼分享串" if position == 1 else "")
+        self.db.update("UPDATE bahamut_posts SET is_deleted = 1 WHERE sn = ?", str(136900 + 3))
+        thread = "https://forum.gamer.com.tw/C.php?bsn=74934&snA=8166"
+        floors = [f"第{p}樓的內容" for p in range(1, per_page + 1) if p != 3]
+        # page 缺、空、1 都是第 1 頁；手機版的網址範本帶空的 page 與 last
+        for url in (f"{thread}&tnum=22", f"{thread}&page=1", f"{thread}&page=",
+                    "https://m.gamer.com.tw/forum/C.php?bsn=74934&page=&snA=8166&last="):
+            with self.subTest(url=url):
+                first = await self.read(url)
+                self.assertEqual("【情報】兌換碼分享串", first.title)
+                self.assertEqual("\n\n".join(floors), first.text, "第 1 頁的樓照順序接起來，刪掉的不算")
+        self.assertEqual([], self.fetched)
+        # 存的樓層順序跟網頁的頁次越後面差越多；跳到最後一頁、跳到某一樓、只看某人的網址顯示的也不是從頭數的那一頁
+        elsewhere = [f"{thread}&page=2", f"{thread}&page=1&page=2", f"{thread}&tnum=22&last=1#down", f"{thread}&to=15",
+                     f"{thread}&page=1&s_author=someone"]
+        for url in elsewhere:
+            with self.subTest(url=url):
+                page = await self.read(url)
+                self.assertIn("新角色 莉莉", page.text, "存的那份對不上這個網址顯示的樓：上網讀")
+        self.assertEqual(elsewhere, self.fetched)
+
+    async def test_odd_numbers_in_a_url_go_to_the_web_instead_of_raising(self):
+        # 夜間核對一次讀一批網址：一個丟例外，整批已經花錢查完的結果都拿不到
+        from services import source_urls
+        from services.search.sources import open_scraper_db
+
+        self.stock()
+        thread = "https://forum.gamer.com.tw/C.php?bsn=74934&snA=8166"
+        floor = "https://forum.gamer.com.tw/Co.php?bsn=74934"
+        official = source_urls.OFFICIAL_ARTICLE_URL.format(article_id="")
+        huge = "9" * 5000                                                       # 超過 int() 收的位數
+        cases = [(source_urls.bahamut_page, f"{thread}&page=%C2%B2"),            # 上標 ²：isdigit() 收、int() 不收
+                 (source_urls.bahamut_page, f"{thread}&page=①"),
+                 (source_urls.bahamut_page, f"{thread}&page={huge}"),
+                 (source_urls.bahamut_page, f"{thread}&page=99999999999999999999"),
+                 (source_urls.bahamut_page, f"{floor}&sn=１３６９００"),             # 全形
+                 (source_urls.bahamut_page, f"{floor}&sn={huge}"),
+                 (source_urls.bahamut_page, f"{floor}&sn=136900".replace("74934", "７４９３４")),
+                 (source_urls.official_article_id, official + "9223372036854775808"),     # 比資料庫的整數欄位大 1
+                 (source_urls.official_article_id, official + huge),
+                 (source_urls.official_article_id, official + "４９３０"),            # int() 會把全形轉成存著的那篇
+                 (source_urls.ptt_article, "https://www.ptt.cc/bbs/C_Chat/M.١.A.AAA.html"),    # 阿拉伯文數字
+                 (source_urls.facebook_post_id, "https://www.facebook.com/Page.ZH/posts/pfbid0abc" + "a" * 300)]
+        for recognise, url in cases:
+            with self.subTest(url=url[:90]):
+                self.assertIsNone(recognise(url))
+                page = await self.read(url)
+                self.assertEqual((page.stored, page.kind), (False, ""))
+        self.assertEqual([url for _, url in cases], self.fetched)
+        # 情報搜尋的讀全文、讀圖用的文件編號走同一個轉整數：也只是沒有這份文件
+        index = self.make_index()
+        for doc_id in ("article:9223372036854775808", "fb:9223372036854775808", "article:²", "fb:①",
+                       "article:４９３０", f"article:{huge}"):
+            with self.subTest(doc_id=doc_id[:40]), self.assertRaises(DocumentNotFound):
+                index.fetch(doc_id)
+        with closing(open_scraper_db(self.db.path)) as con:
+            for key in ("9223372036854775808", "²", huge):
+                self.assertEqual(([], {}), tuple(SOURCES["article"].image_urls(con, key)))
+
+    async def test_a_lookup_that_raises_falls_back_to_the_web(self):
+        # 第二層：認網址那一層漏掉的數字讓查詢丟例外時，只是這一頁改上網讀；例外的字可能帶網址的一段，不進 log
+        from services.search import sources as sources_module
+        from services.source_urls import official_article_url
+
+        self.stock()
+        url = official_article_url(4930)
+        for error in (ValueError("invalid literal for int() with base 10: 'secret-part'"),
+                      OverflowError("Python int too large to convert to SQLite INTEGER")):
+            self.fetched.clear()
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(sources_module, "stored_page", side_effect=error):
+                with self.assertLogs(self.text.logger, "WARNING") as logs:
+                    page = await self.read(url)
+                self.assertIn("新角色 莉莉", page.text)
+                self.assertEqual(([url], False), (self.fetched, page.stored))
+                self.assertNotIn("secret-part", "".join(logs.output))
+
+    async def test_urls_the_safe_fetch_refuses_read_neither_the_store_nor_the_api(self):
+        # 帶帳密、非預設埠、主機前有反斜線：照主機名稱認得出是官方來源，瀏覽器開的卻可能是別的網站
+        from services.source_urls import official_article_id, official_article_url
+
+        self.stock()
+        official = official_article_url(4930)
+        refused = [official.replace("https://", "https://evil.example\\@"),
+                   official.replace("https://", "https://user:pw@"),
+                   official.replace(".com/", ".com:8443/"),
+                   "https://evil.example\\@www.ptt.cc/bbs/C_Chat/M.1.A.AAA.html",
+                   "https://user:pw@www.facebook.com/Page.ZH/posts/pfbid0abc",
+                   "https://forum.gamer.com.tw:8443/Co.php?bsn=74934&sn=136900",
+                   "https://evil.example\\@zh.wikipedia.org/wiki/A", "https://zh.wikipedia.org:8443/wiki/A"]
+        self.assertEqual("4930", official_article_id(refused[0]), "認網址只看主機與路徑：擋在讀之前")
+        for url in refused:
+            with self.subTest(url=url):
+                self.assertFalse((await self.read(url)).stored)
+        # 原樣交給 safe_fetch（它每一跳都檢查，會回 refused）：不是存的那份，也不是替它打 api.php
+        self.assertEqual(refused, self.fetched)
+
+    async def test_other_urls_reach_the_connection_without_waiting_for_a_thread(self):
+        # 每個網址都先等一趟執行緒的話，同時讀好幾頁時誰先走到連線要看執行緒回來的先後
+        from services.search import sources as sources_module
+
+        async def waiting_fetch(session, url, **kwargs):
+            self.fetched.append(url)
+            await asyncio.Event().wait()
+
+        with mock.patch.object(self.text, "fetch", waiting_fetch), \
+                mock.patch.object(sources_module, "stored_page") as stored_page:
+            for url in ("https://zh.wikipedia.org/wiki/鳴潮", "https://example.com/a",
+                        "https://forum.gamer.com.tw/B.php?bsn=74934", "https://forum.gamer.com.tw/C.php?bsn=74934&snA=1&page=2"):
+                self.fetched.clear()
+                reading = self.read(url)
+                try:
+                    reading.send(None)                  # 跑到第一個要等的地方就停
+                    with self.subTest(url=url):
+                        self.assertEqual(1, len(self.fetched), "第一個等的就是連線，前面沒有等執行緒")
+                finally:
+                    reading.close()
+        stored_page.assert_not_called()
+
+    async def test_an_unreadable_store_falls_back_to_the_web(self):
+        from services.source_urls import official_article_url
+
+        missing = SearchSettings(articles_db_path=self.db.path.with_name("nowhere.db"))
+        with self.assertLogs(self.text.logger, "WARNING"):
+            page = await self.read(official_article_url(4930), missing)
+        self.assertIn("新角色 莉莉", page.text)
+        self.assertEqual([official_article_url(4930)], self.fetched)
+
+    async def test_the_store_is_read_off_the_event_loop(self):
+        from services.search import sources as sources_module
+        from services.source_urls import official_article_url
+
+        self.stock()
+        threads = []
+        real = sources_module.stored_page
+
+        def stored_page(*args):
+            threads.append(threading.get_ident())
+            return real(*args)
+
+        with mock.patch.object(sources_module, "stored_page", stored_page):
+            await self.read(official_article_url(4930))
+        self.assertEqual(1, len(threads))
+        self.assertNotEqual(threading.get_ident(), threads[0], "同步的 sqlite 讀取不在 event loop 上做")
 
 
 class PageTextTests(unittest.TestCase):

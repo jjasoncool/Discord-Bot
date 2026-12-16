@@ -111,7 +111,9 @@
 - 群內用語的佐證只算主伺服器（群主擁有的那個）的訊息。可不可信只看程式驗證（佐證要真的在原文裡、時間對得上、寫進去的字
   沒有網址提及群友名字也沒照抄），不看是哪顆模型寫的。手寫的詞永遠不動；本地草稿一律待確認，等線上模型重查才升。
   升級要的數字（幾個不同網站、幾則幾個人的訊息）寫在晚上工作包的開頭，照設定。
-- 網頁佐證先打開那一頁核對；去抓了卻讀不到（被擋、不在了、不是網頁、要跑程式才看得到）的，晚上那輪重搜這個詞
+- 網頁佐證先打開那一頁核對（官網公告、官方 FB、PTT、巴哈由 `read_page` 讀 scraper 存的那份，跟 Hermes 用情報搜尋讀到的
+  一字不差；存的那份再短也照比，只有圖的公告只剩標題、樓層常只有一兩句，標題加內文都沒有字才不能用）；上網讀的頁轉成
+  文字不到 `_MIN_PAGE_CHARS` 字當成沒有內文。去抓了卻讀不到（被擋、不在了、不是網頁、要跑程式才看得到）的，晚上那輪重搜這個詞
   （bot 自己的 SearXNG，不接 Claude 網搜備援；每個詞最多 `snippet_searches_per_term` 次、搜尋之間隔
   `news_query_gap_seconds`），拿同一頁（`url_key`）的標題與摘要照同一套比對法核對；過了的佐證記成照摘要核對、哪天、
   存下那段摘要（`Evidence.checked_via`／`snippet`），執行紀錄標 `via`。頁面讀到了、引文對不上的不改用摘要；自己決定不抓的
@@ -1201,7 +1203,7 @@ class Page(NamedTuple):
     unreadable: bool = False
 
 
-#: 網頁轉成文字後少於這麼多字就當成沒有內文（多半要跑程式才看得到）
+#: 上網讀的網頁轉成文字後少於這麼多字就當成沒有內文（多半要跑程式才看得到）；scraper 存的那份不套這個數
 _MIN_PAGE_CHARS = 40
 #: 留給本地模型讀的那份最多幾個字
 _READABLE_CHARS = 20_000
@@ -1217,17 +1219,22 @@ async def fetch_page(session, url: str) -> Page:
 
 
 def page_from_web(page) -> Page:
-    """讀回來的一頁（`WebPage`）→ 比對用的全文與給本地模型讀的那份。同步、吃 CPU，呼叫端丟執行緒。"""
+    """讀回來的一頁（`WebPage`）→ 比對用的全文與給本地模型讀的那份。同步、吃 CPU，呼叫端丟執行緒。
+    上網讀的頁內文太短當成沒有內文（多半是要跑程式才看得到的空殼）；scraper 存的那份（`page.stored`）是完整的文件，
+    短的也照比：只有圖的公告內文是空的、只剩標題，樓層常只有一兩句，Hermes 用情報搜尋讀到的就是這些字。"""
     if page.kind == "not_page":
         return Page("", f"不是網頁（{page.reason}）", page.url, unreadable=True)
     if page.kind:
         return Page("", f"抓不到（{page.kind}：{page.reason}）", page.url, unreadable=True)
-    body = _squash(page.text)
-    if len(body) < _MIN_PAGE_CHARS:
+    # 標題與內文分開正規化再接起來（去空白之後跟整段一起算一樣），整頁只算一次
+    title, body = _squash(page.title), _squash(page.text)
+    if page.stored:
+        if not title + body:
+            return Page("", "存的那份沒有文字", page.url, unreadable=True)
+    elif len(body) < _MIN_PAGE_CHARS:
         return Page("", "頁面沒有內文（可能要跑程式才看得到）", page.url, unreadable=True)
     plain = "\n".join(part for part in (page.title, page.text) if part)
-    # 標題與內文分開正規化再接起來（去空白之後跟整段一起算一樣），整頁只算一次
-    return Page(_squash(page.title) + body, "", page.url, _WHITESPACE.sub(" ", plain).strip()[:_READABLE_CHARS])
+    return Page(title + body, "", page.url, _WHITESPACE.sub(" ", plain).strip()[:_READABLE_CHARS])
 
 
 def check_web(item: NightItem, *, needles: Iterable[str], pages: dict[str, Page], member_urls: set[str],
