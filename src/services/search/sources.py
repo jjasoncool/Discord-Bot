@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
@@ -73,6 +74,15 @@ def _hash(*parts) -> str:
 
 def _ts(value) -> str:
     return str(value or "")[:19]
+
+
+_INT_KEY = re.compile(r"[0-9]{1,18}")
+
+
+def _int_key(native_key: str) -> Optional[int]:
+    """整數欄位的原生編號（公告編號、FB 的列 id）→ 整數；不是 ASCII 數字、超過 18 位的回 None（沒有這份文件）。
+    編號是模型或網址給的：`str.isdigit()` 連上標、圈號數字都收而 `int()` 不收，19 位以上綁進 SQL 會溢位。"""
+    return int(native_key) if _INT_KEY.fullmatch(native_key) else None
 
 
 #: 讀圖只下載這幾台主機上的圖。圖片網址是群友貼文裡寫的，不限主機的話等於讓任何人指定 bot 去連哪一台主機（包含
@@ -203,17 +213,19 @@ class ArticleSource(Source):
                          lambda row=row: self._doc(row))
 
     def load(self, con, native_key):
-        if not native_key.isdigit():
+        article_id = _int_key(native_key)
+        if article_id is None:
             return None
         row = con.execute("SELECT article_id, article_title, article_content, start_time FROM article_details"
-                          " WHERE article_id = ?", (int(native_key),)).fetchone()
+                          " WHERE article_id = ?", (article_id,)).fetchone()
         return (self._doc(row), "") if row else None
 
     def image_urls(self, con, native_key):
-        if not native_key.isdigit():
+        article_id = _int_key(native_key)
+        if article_id is None:
             return ImageUrls([], {})
         row = con.execute("SELECT article_content FROM article_details WHERE article_id = ?",
-                          (int(native_key),)).fetchone()
+                          (article_id,)).fetchone()
         return _downloadable(official_image_urls(row["article_content"])) if row else ImageUrls([], {})
 
     def official_version(self, con: sqlite3.Connection) -> tuple[int, str]:
@@ -248,10 +260,11 @@ class FacebookSource(Source):
                          lambda row=row: self._doc(row))
 
     def load(self, con, native_key):
-        if not native_key.isdigit():
+        row_id = _int_key(native_key)
+        if row_id is None:
             return None
         row = con.execute("SELECT id AS _row_id, text, url, pfbid_url, timestamp FROM fb_posts WHERE id = ?",
-                          (int(native_key),)).fetchone()
+                          (row_id,)).fetchone()
         return (self._doc(row), "") if row else None
 
 

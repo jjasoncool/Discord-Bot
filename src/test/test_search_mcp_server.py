@@ -551,6 +551,11 @@ class WikiApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({k: params.get(k) for k in expected}, expected)
                 self.assertEqual(api.field, "text")
 
+    def test_a_title_that_cannot_be_encoded_is_not_an_article_instead_of_raising(self):
+        """模型交的 JSON 裡沒配對的代理字元會變成編不出來的標題：算認不出是哪個條目（照一般網頁讀），不往外丟例外。"""
+        self.assertIsNone(self.text.wiki_api("https://zh.wikipedia.org/wiki/\ud83d"))
+        self.assertIsNone(self.text.wiki_api("https://wutheringwaves.fandom.com/wiki/Rover\udc00"))
+
     def test_moegirl_reads_text_extracts_with_title_conversion(self):
         # 萌娘不給未登入的程式用 action=parse；繁體寫的標題要找得到簡體存的條目
         moe = "zh.moegirl.org.cn/api.php"

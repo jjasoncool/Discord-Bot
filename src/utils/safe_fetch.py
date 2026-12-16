@@ -133,7 +133,7 @@ def public_url(url: str) -> bool:
         parsed = URL(url)
         host = parsed.raw_host or ""        # aiohttp 連的就是這個（正規化過、IDNA 編碼過）
         port = parsed.explicit_port
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, IndexError):     # IndexError：主機那段有方括號又以 @ 結尾（`https://[]@/x`）時解析器丟的
         return False
     if parsed.scheme not in _DEFAULT_PORTS or not host or parsed.raw_user or parsed.raw_password:
         return False

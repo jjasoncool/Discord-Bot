@@ -20,6 +20,9 @@
   解碼與抽內文），兩邊各寫一份的話，一邊讀得到的引文另一邊會對不上。網址的群友名字檢查留給呼叫端（兩邊拿到的名字不同）。
 - 走 API 的頁面回的 `WebPage.url` 是原本的頁面網址（不是 api.php）：夜間核對照它數幾個不同網站、搜尋摘要的備援照它對網址。
   API 讀不到就照實回種類，不退回瀏覽器標頭再試一次。同一個行程對每個站最多同時 `SearchSettings.wiki_max_connections` 個連線。
+- 改讀 API 這條路不經 `safe_fetch` 的每一跳檢查，所以網址先過同一個 `public_url`：不過的（帶帳密、非預設埠、
+  主機前有反斜線：照主機名稱認得出是哪一站，瀏覽器開的卻可能是別的網站）不改讀 API，交給 `safe_fetch` 回 refused。
+- `read_page` 不因為網址寫得怪而丟例外：夜間核對一次讀一批，一頁丟例外整批的結果都拿不到。
 
 例外與決策：
 - 這三個站用瀏覽器標頭讀一定被擋（維基照識別字串回 429、萌娘與 Fandom 的頁面在 Cloudflare 的驗證後面回 403），API
@@ -49,7 +52,7 @@ from bs4.dammit import EncodingDetector
 
 from sys_settings.search_settings import SEARCH_SETTINGS
 from utils.chinese_text import opencc_converter
-from utils.safe_fetch import PAGE_ACCEPT, browser_headers, fetch
+from utils.safe_fetch import PAGE_ACCEPT, browser_headers, fetch, public_url
 
 logger = logging.getLogger(__name__)
 
@@ -171,11 +174,13 @@ async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -
     """讀一頁外人寫的網址：瀏覽器標頭、只讀前 `webpage_max_bytes`（網頁的內文多半在前面）、整次與兩段資料之間的時限
     （`SearchSettings`），再照 `page_text` 抽內文（解析丟執行緒：大網頁要算一兩秒）。`session` 用
     `safe_fetch.public_only_session()` 開：只連公開網路、每一跳都檢查。維基百科、萌娘百科、Fandom 的條目改讀 API
-    （`wiki_api`），上限、時限、抽內文同一套。"""
+    （`wiki_api`），上限、時限、抽內文同一套；只給過了 `public_url` 的網址走。"""
     settings = settings or SEARCH_SETTINGS
-    api = wiki_api(url)
-    if api is not None:
-        return await _read_wiki(session, url, api, settings)
+    # API 是照主機名稱認的、不經 safe_fetch 的檢查：它不收的網址不改讀 API，往下由它回 refused
+    if public_url(url):
+        api = wiki_api(url)
+        if api is not None:
+            return await _read_wiki(session, url, api, settings)
     got = await fetch(session, url, max_bytes=settings.webpage_max_bytes, timeout=settings.webpage_timeout_seconds,
                       read_timeout=settings.webpage_read_timeout_seconds, headers=browser_headers(accept=PAGE_ACCEPT),
                       truncate=True)
@@ -283,7 +288,10 @@ def wiki_api(url: str) -> Optional[WikiApi]:
                       else {"page": title, "redirects": "1"})
     if chinese:
         params["variant"] = variant if variant in _ZH_VARIANTS else _DEFAULT_VARIANT
-    return WikiApi(site, f"{api}?{urlencode(params)}", field)
+    try:
+        return WikiApi(site, f"{api}?{urlencode(params)}", field)
+    except ValueError:      # 標題裡有編不出來的字（模型交的 JSON 裡沒配對的代理字元）：不是讀得到的條目
+        return None
 
 
 @lru_cache(maxsize=1)

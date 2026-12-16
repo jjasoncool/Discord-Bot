@@ -737,7 +737,9 @@ class DownloadImageTest(unittest.TestCase):
                     "http://１２７.０.０.１/", "http://①②⑦.0.0.1/", "http://127。0。0。1/", "http://１７２.１８.０.５/",
                     # IPv6 裡包著內部 IPv4
                     "http://[::ffff:127.0.0.1]/", "http://[64:ff9b::a00:5]/", "http://[2002:c0a8:302::]/",
-                    "http://[bad/", None):
+                    "http://[bad/", None,
+                    # 主機那段有方括號又以 @ 結尾：解析器丟的不是 ValueError，也要算不收、不往外丟
+                    "https://[]@/x", "https://a[b]@/"):
             with self.subTest(url=url):
                 self.assertFalse(safe_fetch.public_url(url))
 
