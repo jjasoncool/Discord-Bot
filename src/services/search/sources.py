@@ -8,6 +8,12 @@
 - `SOURCES`：來源登記表（key → `Source`）；順序就是搜尋結果裡同分時的來源順序。
 - `Source.scan`／`load`／`doc_id`：掃變動、讀一份完整文件、算文件編號。
 - `Source.thread_keys(con, docs)`：同一個討論串的文件給同一個鍵（搜尋結果同一串只留一篇在前段；只有巴哈有）。
+- `Source.page_ref(url)`／`page_keys(con, ref)`：原站上的網址是不是這個來源的文件頁（不碰資料庫）、那一頁上是哪幾份文件
+  （原生編號，照頁面上的順序）。
+- `full_text(doc, extras)`：讀全文給人看的那份（正文接推文、留言）。
+- `page_refs(url)`：哪幾個來源認得這個原站網址（只拆字串、不碰資料庫，可以在 event loop 上問）。
+- `stored_page(url, path)` →（標題, 內文）或 None：原站網址的那一頁在資料庫裡存的那份（`services.search.text.read_page`
+  先讀它，官網公告要跑程式才看得到內文）。
 - `Source.image_urls(con, native_key)` → `ImageUrls`：這份文件裡能下載的圖片網址（照出現順序），和名單外各主機有幾張。
 - `split_doc_id(doc_id)`：把「來源:編號」拆成（來源, 原生編號）；不認得回 None。
 - `allowed_image_url(url)`：讀圖能不能去下載這個網址（主機在 `IMAGE_HOSTS`）；下載時每一次轉址都要再問一次。
@@ -19,8 +25,17 @@
   結果的來源標籤都由這張表產生）。哪個來源的資料在哪個欄位只寫在這裡。
 - 文件的定義：可以直接給人一個連結的那一篇。巴哈以「樓層」為單位，編號用 `sn`（樓層唯一編號）；
   `post_id#position` 在資料庫裡有重複，不能當 id。
+- 原站網址讀存的那份（`stored_page`）跟讀全文是同一套轉文字（`load` ＋ `full_text`）：Hermes 用情報搜尋讀到的字、
+  用讀網頁工具讀同一個網址讀到的字、夜間核對引文時讀到的字，三邊一字不差（官方 FB 改過的貼文例外，見下）。
+  網址怎麼認寫在 `services.source_urls`，認出來的編號對到哪幾份文件寫在各來源的 `page_keys`。
 
 例外與決策：
+- 巴哈整串的網址（C.php）讀第 1 頁的樓層（前 `BAHAMUT_FLOORS_PER_PAGE` 樓，照 `position`），不是只讀第一樓：
+  搜尋摘要與讀網頁工具看到的是那一頁好幾樓的字。只讀第 1 頁：`position` 是 scraper 照抓到的樓連續編的（刪掉的樓不佔號、
+  同一樓會重複），第 1 頁跟網頁最多差幾樓，越後面的頁次差越多（長串差到幾百樓）、讀到的不是網頁上那一頁，所以第 2 頁起與
+  跳到某一樓的網址 `bahamut_page` 不認、照舊上網讀。PTT 的推文以存的那份為準，可能比網頁上少幾則最新的。
+- 官方 FB 的貼文改過之後爬蟲另存一列（網址相同，新的那列可能只留其中一種）：照哪一種網址讀都只給最後更新的那一列，
+  幾版接在一起會把改掉的字也當成現在的內容。索引裡每一列仍各是一份文件，所以照舊版那份引的句子，核對時對不上。
 - FB 與 PTT 的 `image_urls` 回空清單：FB 的圖片網址幾天就過期，要新的得請爬蟲重開貼文（要等幾分鐘）；
   PTT 的圖只是內文裡的連結，有的要連過去才知道是不是圖。兩者都不是查資料庫就能給出一份可用的清單。
 - 巴哈的圖片清單不算進文件的內容 hash：圖換了文件不算變動，所以圖片文字的快取要用圖片網址當鍵。
@@ -34,16 +49,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
-from typing import Callable, Iterator, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from services.search.text import html_to_text
-from services.source_urls import OFFICIAL_MEDIA_HOSTS, bahamut_floor_url, official_article_url, official_image_urls
+from services.source_urls import (
+    OFFICIAL_MEDIA_HOSTS, bahamut_floor_url, bahamut_page, facebook_post_id, official_article_id, official_article_url,
+    official_image_urls, ptt_article,
+)
 from sys_settings.paths import ARTICLES_DB, sqlite_readonly_uri
 
 
@@ -73,6 +93,15 @@ def _hash(*parts) -> str:
 
 def _ts(value) -> str:
     return str(value or "")[:19]
+
+
+_INT_KEY = re.compile(r"[0-9]{1,18}")
+
+
+def _int_key(native_key: str) -> Optional[int]:
+    """整數欄位的原生編號（公告編號、FB 的列 id）→ 整數；不是 ASCII 數字、超過 18 位的回 None（沒有這份文件）。
+    編號是模型或網址給的：`str.isdigit()` 連上標、圈號數字都收而 `int()` 不收，19 位以上綁進 SQL 會溢位。"""
+    return int(native_key) if _INT_KEY.fullmatch(native_key) else None
 
 
 #: 讀圖只下載這幾台主機上的圖。圖片網址是群友貼文裡寫的，不限主機的話等於讓任何人指定 bot 去連哪一台主機（包含
@@ -169,6 +198,14 @@ class Source:
         （各自算一串）。"""
         return {}
 
+    def page_ref(self, url: str) -> Any:
+        """原站上的這個網址是不是這個來源的文件頁：是就回認出來的編號（交給 `page_keys`），不是回 None。不碰資料庫。"""
+        return None
+
+    def page_keys(self, con: sqlite3.Connection, ref: Any) -> list[str]:
+        """`page_ref` 認出來的那一頁上有哪幾份文件（原生編號，照頁面上的順序）；資料庫裡沒有回空。"""
+        return [str(ref)]
+
     def _changed_rows(self, con, cursor, columns: str):
         updated, row_id = cursor
         # updated_at 可能相同（同一輪寫入），所以游標帶列 id 才不會漏也不會重複。
@@ -203,18 +240,23 @@ class ArticleSource(Source):
                          lambda row=row: self._doc(row))
 
     def load(self, con, native_key):
-        if not native_key.isdigit():
+        article_id = _int_key(native_key)
+        if article_id is None:
             return None
         row = con.execute("SELECT article_id, article_title, article_content, start_time FROM article_details"
-                          " WHERE article_id = ?", (int(native_key),)).fetchone()
+                          " WHERE article_id = ?", (article_id,)).fetchone()
         return (self._doc(row), "") if row else None
 
     def image_urls(self, con, native_key):
-        if not native_key.isdigit():
+        article_id = _int_key(native_key)
+        if article_id is None:
             return ImageUrls([], {})
         row = con.execute("SELECT article_content FROM article_details WHERE article_id = ?",
-                          (int(native_key),)).fetchone()
+                          (article_id,)).fetchone()
         return _downloadable(official_image_urls(row["article_content"])) if row else ImageUrls([], {})
+
+    def page_ref(self, url):
+        return official_article_id(url)
 
     def official_version(self, con: sqlite3.Connection) -> tuple[int, str]:
         """公告有沒有新增或修改過的記號（篇數, 最後修改時間）：一樣就不必重讀全部內文。"""
@@ -248,11 +290,29 @@ class FacebookSource(Source):
                          lambda row=row: self._doc(row))
 
     def load(self, con, native_key):
-        if not native_key.isdigit():
+        row_id = _int_key(native_key)
+        if row_id is None:
             return None
         row = con.execute("SELECT id AS _row_id, text, url, pfbid_url, timestamp FROM fb_posts WHERE id = ?",
-                          (int(native_key),)).fetchone()
+                          (row_id,)).fetchone()
         return (self._doc(row), "") if row else None
+
+    def page_ref(self, url):
+        return facebook_post_id(url)
+
+    def page_keys(self, con, ref):
+        # 同一篇存了兩種網址（`url`、`pfbid_url`），識別碼照哪一種都對得上；一年才千來篇，全表讀一次、每一列的識別碼
+        # 算一次（網址裡有編碼過的標題，不好用 SQL 比）
+        rows = [(row["id"], {post_id for link in (row["url"], row["pfbid_url"]) if (post_id := facebook_post_id(link))})
+                for row in con.execute("SELECT id, url, pfbid_url FROM fb_posts ORDER BY updated_at, id")]
+        # 貼文改過之後爬蟲另存一列，新的那列可能只留一種網址：識別碼有一個相同就是同一篇、那一列的另一個識別碼也算進來，
+        # 重複到不再增加，照只有舊列才有的那種網址讀也找得到新的那列
+        same_post = {ref}
+        while (grown := same_post.union(*(ids for _row_id, ids in rows if ids & same_post))) != same_post:
+            same_post = grown
+        # 只回最後更新的那一列（一樣時 id 大的；空值 SQLite 排最前，當成最舊）：幾版接在一起會把改掉的字也當成現在的內容
+        versions = [row_id for row_id, ids in rows if ids & same_post]
+        return [str(versions[-1])] if versions else []
 
 
 class PttSource(Source):
@@ -280,6 +340,16 @@ class PttSource(Source):
         if not row:
             return None
         return self._doc(row), _format_ptt_pushes(row["comments_json"])
+
+    def page_ref(self, url):
+        return ptt_article(url)
+
+    def page_keys(self, con, ref):
+        # 讀全文只照文章編號查；看板也要對，別的看板同一個編號不是這篇
+        board, article_id = ref
+        row = con.execute("SELECT article_id FROM ptt_posts WHERE board = ? AND article_id = ?",
+                          (board, article_id)).fetchone()
+        return [str(row["article_id"])] if row else []
 
 
 def _format_ptt_pushes(raw: Optional[str]) -> str:
@@ -349,6 +419,21 @@ class BahamutSource(Source):
         extras = ("【留言】\n" + "\n".join(lines)) if lines else ""
         return self._doc(row, thread_title), extras
 
+    def page_ref(self, url):
+        return bahamut_page(url)
+
+    def page_keys(self, con, ref):
+        # 帶看板查：唯一索引是 (board_id, sn)
+        if ref.sn is not None:
+            rows = con.execute("SELECT sn FROM bahamut_posts WHERE board_id = ? AND sn = ? AND COALESCE(is_deleted, 0) = 0",
+                               (ref.board_id, ref.sn)).fetchall()
+        else:
+            # 整串的網址只認得第 1 頁（`bahamut_page`）：讀開頭的那幾樓
+            rows = con.execute("SELECT sn FROM bahamut_posts WHERE board_id = ? AND post_id = ? AND position BETWEEN 1 AND ?"
+                               " AND COALESCE(is_deleted, 0) = 0 ORDER BY position, CAST(sn AS INTEGER)",
+                               (ref.board_id, ref.thread_id, BAHAMUT_FLOORS_PER_PAGE)).fetchall()
+        return [str(row["sn"]) for row in rows]
+
     def thread_keys(self, con, docs):
         # 唯一索引是 (board_id, sn)，只用 sn 查要掃整張表：看板從樓層網址（`bahamut_floor_url`）讀
         by_board: dict[str, list[str]] = {}
@@ -378,8 +463,38 @@ class BahamutSource(Source):
         return _downloadable(urls if isinstance(urls, list) else [])
 
 
+#: 巴哈的討論串一頁幾樓（整串的網址讀第 1 頁的樓）
+BAHAMUT_FLOORS_PER_PAGE = 20
+
 #: 來源登記表。順序就是搜尋結果裡同分時的來源順序（官方在前）。
 SOURCES: dict[str, Source] = {s.key: s for s in (ArticleSource(), FacebookSource(), PttSource(), BahamutSource())}
+
+
+def full_text(doc: Doc, extras: str) -> str:
+    """讀全文給人看的那份：正文接推文、留言。情報搜尋的讀全文與原站網址讀存的那份都用它，兩邊才一字不差。"""
+    return doc.body + (f"\n\n{extras}" if extras else "")
+
+
+def page_refs(url: str) -> list[tuple[Source, Any]]:
+    """認得這個原站網址的來源與各自認出來的編號（`Source.page_ref`）；都不認得回空的。只拆字串、不碰資料庫：呼叫端先在
+    event loop 上問，認得才丟執行緒讀 `stored_page`（別種網址不必多一趟執行緒來回）。"""
+    return [(source, ref) for source in SOURCES.values() if (ref := source.page_ref(url)) is not None]
+
+
+def stored_page(url: str, path: Path = ARTICLES_DB) -> Optional[tuple[str, str]]:
+    """原站上的網址（官網公告、官方 FB、PTT、巴哈）在資料庫裡存的那份 →（標題, 內文）：那一頁上的每份文件照
+    `full_text` 轉、照順序接起來，標題用第一份的。不是這幾種網址（`page_refs` 是空的）、資料庫裡沒有回 None；不是這幾種
+    網址時不開資料庫。同步，呼叫端丟執行緒；資料庫不在丟 FileNotFoundError、讀壞了丟 sqlite3.Error。網址不檢查
+    （帶帳密、非預設埠的也照認），呼叫端先過 `utils.safe_fetch.public_url`。"""
+    wanted = page_refs(url)
+    if not wanted:
+        return None
+    with closing(open_scraper_db(path)) as con:
+        for source, ref in wanted:
+            docs = [loaded for key in source.page_keys(con, ref) if (loaded := source.load(con, key))]
+            if docs:
+                return docs[0][0].title, "\n\n".join(full_text(doc, extras) for doc, extras in docs)
+    return None
 
 
 def split_doc_id(doc_id: Optional[str], sources: Optional[dict[str, Source]] = None) -> Optional[tuple[Source, str]]:

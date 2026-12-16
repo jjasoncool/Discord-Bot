@@ -883,6 +883,62 @@ class NightJsonTests(unittest.TestCase):
             self.assertEqual([], missing, f"{path.name} 沒寫到這些欄位")
         self.assertEqual(set(ak._CATEGORY_LABELS), set(ak.Category.__args__), "類別跟中文對照同一組")
 
+    def test_every_kind_keeps_its_group_usage(self):
+        # 公開的詞群裡也常有自己的用法（語氣、放在句子哪裡），要不要寫由工作說明管，讀進來不清
+        usage = "群裡多半拿來自嘲"
+        items = [dict(self.ITEM, ref=f"c{i}", kind=kind, group_usage=usage)
+                 for i, kind in enumerate(("public", "group", "both"), start=1)]
+        items.append({"ref": "c4", "decision": "write", "category": "meme", "meaning": "原意", "group_usage": usage})
+        parsed = ak.parse_night_items(json.dumps({"items": items}, ensure_ascii=False), {"c1", "c2", "c3", "c4"})
+        self.assertEqual({"c1": usage, "c2": usage, "c3": usage, "c4": usage},
+                         {item.ref: item.group_usage for item in parsed.items}, "沒寫 kind 的（當 public）也照收")
+
+    def test_the_work_packages_cap_the_web_evidence_per_term(self):
+        """程式每項只核對前幾則網頁佐證：這個數寫在兩種工作包的開頭，晚上的工作說明列舉開頭有什麼時也提到。"""
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        s = KnowledgeJobSettings()
+        night = ak.night_package([], now=NOW, quality=ak.quality_for(0.0, s), settings=s, events=[])
+        term = ak.PackTerm(ref="c1", key="何意味", term="何意味", spellings=("何意味",))
+        local = ak.local_package(term, now=NOW, settings=s, results=[], pages={})
+        for package in (night, local):
+            head = package.split("\n\n", 1)[0]
+            self.assertIn(f"每個詞最多交 {ak._WEB_PER_ITEM} 則網頁佐證", head)
+            self.assertIn("最有把握的放前面", head)
+        opening = next(line for line in ak.NIGHT_JOB_PATH.read_text(encoding="utf-8").splitlines()
+                       if line.startswith("- 開頭："))
+        self.assertIn("最多交幾則網頁佐證", opening)
+
+    def test_a_name_already_written_side_by_side_is_not_changed_again(self):
+        """專有名詞的重查：<current> 已經並列寫了同名的、這次沒查到別的，要它填 same（不然每次重查都再取代一次）。"""
+        rule = next(line for line in ak.NIGHT_JOB_PATH.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("- v 開頭、類別是 name 的"))
+        self.assertIn("<current> 已經把同名的並列寫進去", rule)
+        self.assertTrue(rule.endswith('算意思沒變，changed 填 "same"。'), rule[-40:])
+
+    def test_one_character_aliases_are_dropped_and_the_item_kept(self):
+        """一個字的別名白天不單獨算、留著只會撞到別的詞：丟掉那個別名，這一項照樣收。"""
+        item = dict(self.ITEM, aliases=["4", " ", "四八四", " A ", "何意味？"])
+        parsed = ak.parse_night_items(json.dumps({"items": [item]}, ensure_ascii=False), {"c1"})
+        self.assertEqual([["四八四", "何意味？"]], [i.aliases for i in parsed.items])
+        self.assertEqual(0, parsed.dropped)
+
+    def test_proper_nouns_are_a_category_rechecked_yearly(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        s = KnowledgeJobSettings()
+        self.assertIn("name", ak.Category.__args__)
+        self.assertEqual("專有名詞", ak.category_label("name"))
+        self.assertIn("name", ak.LOCAL_DRAFT_FORMAT["json_schema"]["schema"]["properties"]["items"]["items"]
+                      ["properties"]["category"]["enum"], "本地模型的輸出格式也收")
+        self.assertEqual(365, s.ttl_days_by_category["name"])
+        self.assertLessEqual(set(s.proper_noun_categories), set(ak.Category.__args__))
+        self.assertLessEqual(set(s.ttl_days_by_category), set(ak.Category.__args__), "設定裡的類別都是認得的")
+        for path in (ak.NIGHT_JOB_PATH, ak.LOCAL_DRAFT_PATH):
+            text = path.read_text(encoding="utf-8")
+            listed = text.split("category 只能填其中一個：", 1)[1].split("\n", 1)[0]
+            self.assertEqual([], [c for c in ak.Category.__args__ if c not in listed], f"{path.name} 的類別清單少了")
+
 
 
 def _night_item(**fields):
@@ -991,6 +1047,29 @@ class VerifyTests(unittest.TestCase):
                 self.assertEqual("", page.text)
                 self.assertIn(note, page.note)
 
+    def test_a_stored_copy_is_compared_however_short_it_is(self):
+        """scraper 存的那份是完整的文件：只有圖的公告（內文空的、只剩標題）、一兩句的樓層也拿來比，引文在裡面就過；
+        上網讀到的短頁照舊當成沒有內文。"""
+        from services.search.text import WebPage
+
+        floor_text = "何意味就是看不懂的意思啦，最近大家都在講"
+        self.assertLess(len(ak._squash(floor_text)), ak._MIN_PAGE_CHARS)
+        read = {"https://o.example/news/1": WebPage("https://o.example/news/1", "何意味聯動活動開跑公告", "", stored=True),
+                "https://f.example/Co.php?sn=2": WebPage("https://f.example/Co.php?sn=2", "", floor_text, stored=True),
+                "https://w.example/short": WebPage("https://w.example/short", "何意味聯動活動開跑公告", floor_text)}
+        pages = {url: ak.page_from_web(page) for url, page in read.items()}
+        item = _night_item(web_evidence=[{"url": "https://o.example/news/1", "quote": "何意味聯動活動開跑"},
+                                         {"url": "https://f.example/Co.php?sn=2", "quote": "何意味就是看不懂的意思啦"},
+                                         {"url": "https://w.example/short", "quote": "何意味就是看不懂的意思啦"}])
+        notice, floor, online = ak.check_web(item, needles=["何意味"], pages=pages, member_urls=set(), min_chars=8)
+        self.assertTrue(notice.ok, notice.note)
+        self.assertTrue(floor.ok, floor.note)
+        self.assertEqual((False, "頁面沒有內文（可能要跑程式才看得到）"), (online.ok, online.note))
+        self.assertTrue(pages["https://w.example/short"].unreadable, "上網讀到的空殼照舊可以改用搜尋摘要")
+        self.assertIn("何意味聯動活動開跑公告", pages["https://o.example/news/1"].readable)
+        empty = ak.page_from_web(WebPage("https://o.example/news/2", "", " \n", stored=True))
+        self.assertEqual(("", "存的那份沒有文字"), (empty.text, empty.note))
+
     def test_web_evidence(self):
         text = ak._squash("何意味是網路用語，意思是「什麼意思」，最早出自某部動畫的台詞，後來變成迷因。")
         pages = {"https://a.example/1": ak.Page(text, "", "https://a.example/1"),
@@ -1090,6 +1169,37 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(["https://y.example/ok"], fetched, "擋的模式下網址有群友名字的不抓")
         self.assertIn("群友的名字", cache["https://x.example/q?name=%E7%B3%AF%E7%B3%AF"].note)
 
+    def test_one_page_that_raises_only_costs_that_page(self):
+        """網址是模型寫的：讀其中一頁時丟例外，只有那頁算讀不到（可以改用搜尋摘要），同一批別的頁照樣拿得到。
+        往外丟的話，這一批已經付錢查好的結論都不會寫。"""
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        bad, good = "https://bad.example/secret-path", "https://good.example/ok"
+
+        async def fake_fetch(session, url):
+            if url == bad:
+                raise OverflowError("Python int too large")
+            return ak.Page("x" * 50, "", url)
+
+        async def run():
+            cache = {}
+            with mock.patch.object(ak, "fetch_page", fake_fetch), self.assertLogs(ak.logger, "DEBUG") as logs:
+                await ak._fetch_pages(ak.NightDeps(session_factory=Session), [bad, good], cache, member_parts=[])
+            return cache, logs.records
+
+        cache, records = asyncio.run(run())
+        self.assertEqual("x" * 50, cache[good].text, "別的頁照樣讀到")
+        self.assertEqual("", cache[bad].text)
+        self.assertTrue(cache[bad].unreadable, "算去抓了但讀不到：晚上那輪可以改用搜尋摘要")
+        self.assertIn("OverflowError", cache[bad].note)
+        self.assertEqual(1, len([r for r in records if r.levelno == logging.WARNING]))
+        assert_only_in_debug(self, records, [bad, "bad.example"], summary="當成讀不到")
+
     def test_evidence_urls_with_member_names_stay_out_of_info_logs(self):
         from sys_settings.search_settings import SearchSettings
 
@@ -1141,7 +1251,8 @@ class VerifyTests(unittest.TestCase):
         self.assertTrue(any("網址" in p for p in problems(meaning="問 <@123> 就知道")))
         self.assertTrue(any("網址" in p for p in problems(meaning="寫成 `code`")))
         self.assertTrue(any("名字" in p for p in problems(meaning="糯糯常說的話")))
-        self.assertTrue(any("照抄" in p for p in problems(group_usage="群裡常說今天又是何意味的一天大家都在說這個梗真的很好笑")))
+        self.assertTrue(any("照抄" in p for p in problems(kind="group",
+                                                        group_usage="群裡常說今天又是何意味的一天大家都在說這個梗真的很好笑")))
         self.assertTrue(any("超過" in p for p in problems(meaning="字" * (self.settings.meaning_max_chars + 1))))
         self.assertTrue(any("沒有解釋" in p for p in problems(meaning="")))
         clash = ak.content_problems(_night_item(aliases=["老黃"]), settings=self.settings, member_parts=parts,
@@ -1193,15 +1304,54 @@ class VerifyTests(unittest.TestCase):
 
 
 
+class RecheckChoiceTests(unittest.TestCase):
+    """今晚重查哪幾條（`senses_to_recheck`）：群友問過的專有名詞在前、到期的接著，同一條只排一次，總數照每晚的上限。"""
+
+    @staticmethod
+    def due(sense_id, term="某角色", questions=(), category="name"):
+        from llm.storage.knowledge_store import DueSense
+        return DueSense(sense_id=sense_id, term_id=sense_id, term=term, kind="public", meaning="某遊戲的角色",
+                        group_usage="", category=category, questions=tuple(questions))
+
+    def test_only_questions_about_the_term_itself_count(self):
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("asked", "某角色", "某角色是誰")])))
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "請問某角色是什麼")])))
+        # /askai 同一個來源也記這題查過、問句裡有的詞：問的是別的事就不算
+        self.assertFalse(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色強不強，要不要抽")])))
+        self.assertFalse(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某武器是什麼")])))
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色強不強"),
+                                                              ("asked", "某角色", "某角色是誰")])))
+        self.assertFalse(ak.asked_about(self.due(1)))
+        # /askai 的問句常用空白接別的要求：切開的每一段也各看一次
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色是誰 列出他的事蹟 拍過什麼影片")])))
+        self.assertTrue(ak.asked_about(self.due(1, questions=[("askai", "某角色", "幫我查一下 某角色是誰")])))
+        self.assertFalse(ak.asked_about(self.due(1, questions=[("askai", "某角色", "某角色強不強 某武器是什麼")])),
+                         "切開的那段問的是別的詞")
+
+    def test_asked_ones_first_then_due_ones_up_to_the_nightly_limit(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        s = KnowledgeJobSettings()
+        asked = self.due(1, questions=[("asked", "某角色", "某角色是誰")])
+        lookup_only = self.due(2, questions=[("askai", "某角色", "某角色強不強")])
+        due = [self.due(10 + i, category="meme") for i in range(s.recheck_per_night)]
+        store = _NightStore(due=[*due[:2], asked, *due[2:]], asked=[lookup_only, asked])
+        picked = ak.senses_to_recheck(store, s, NOW)
+        self.assertEqual([1, *[d.sense_id for d in due]][:s.recheck_per_night], [d.sense_id for d in picked],
+                         "問過的在前、兩邊都有的只排一次、只查過沒問的不排")
+        (call,) = [k for n, _a, k in store.calls if n == "senses_due"]
+        self.assertEqual(s.recheck_per_night, call["limit"])
+
+
 class _NightStore:
     """記下呼叫的夜間資料庫：候選、草稿、到期重查照設定回，寫的方法只記下來。"""
 
     WRITES = ("upsert_term", "add_alias", "write_sense", "confirm_draft", "set_sense_status", "add_evidence", "add_event",
               "upsert_entity", "add_event_sources", "refresh_heat", "supersede_sense", "mark_rechecked")
 
-    def __init__(self, *, candidates=(), drafts=(), due=(), dry_runs=5, empty_dry_runs=0, manual=()):
+    def __init__(self, *, candidates=(), drafts=(), due=(), asked=(), dry_runs=5, empty_dry_runs=0, manual=()):
         self.calls = []
-        self.candidates, self.drafts, self.due = list(candidates), list(drafts), list(due)
+        self.candidates, self.drafts, self.due, self.asked = list(candidates), list(drafts), list(due), list(asked)
         # 照跑不寫做完的晚上那輪各核對了幾項：dry_runs 晚各一項、empty_dry_runs 晚什麼都沒送
         self.dry_nights = [1] * dry_runs + [0] * empty_dry_runs
         self.manual = set(manual)
@@ -1238,6 +1388,10 @@ class _NightStore:
     def senses_due(self, *args, **kwargs):
         self.calls.append(("senses_due", args, kwargs))
         return list(self.due)
+
+    def senses_asked_about(self, *args, **kwargs):
+        self.calls.append(("senses_asked_about", args, kwargs))
+        return list(self.asked)
 
     def samples_for(self, keys, *, limit):
         return {}
@@ -1796,6 +1950,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"要 {s.web_min_sites} 個不同網站", head)
         self.assertIn("同一個網站的不同頁只算一個", head)
         self.assertIn(f"{s.group_min_messages} 則群友訊息、來自 {s.group_min_people} 個", head)
+        self.assertIn(f"每個詞最多交 {ak._WEB_PER_ITEM} 則網頁佐證", head)
 
     async def test_heat_counts_readable_channels_and_a_failure_does_not_fail_the_round(self):
         self.mode = "on"
@@ -1829,8 +1984,68 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((NOW, s.skip_not_worth_days, s.skip_not_found_days),
                              (call["now"], call["not_worth_days"], call["not_found_days"]), "查過沒寫的間隔照設定")
         (due,) = [k for n, _a, k in store.calls if n == "senses_due"]
-        self.assertEqual((s.recheck_skipped_days, s.hot_people, s.hot_ttl_days),
-                         (due["retry_days"], due["hot_people"], due["hot_days"]))
+        self.assertEqual((s.recheck_skipped_days, s.hot_people, s.hot_ttl_days, s.proper_noun_categories),
+                         (due["retry_days"], due["hot_people"], due["hot_days"], due["steady"]),
+                         "專有名詞不照熱度提早")
+
+    async def test_a_public_terms_group_usage_is_written_and_recorded(self):
+        self.mode = "on"
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, group_usage="群裡多半拿來自嘲")))))
+        (write,) = [c for c in store.calls if c[0] == "write_sense"]
+        self.assertEqual("群裡多半拿來自嘲", write[1][0].group_usage)
+        self.assertEqual("群裡多半拿來自嘲", store.finished["detail"]["items"][0]["usage"], "執行紀錄記的跟寫進去的一樣")
+
+    async def test_a_proper_noun_someone_asked_about_is_rechecked_on_a_rich_night(self):
+        from llm.storage.knowledge_store import DueSense
+        self.mode = "on"
+        self.spendable = [10.0]
+        asked = DueSense(sense_id=45, term_id=5, term="某角色", kind="public", meaning="某遊戲的角色", group_usage="",
+                         category="name", questions=(("asked", "某角色", "某角色是誰"),))
+        store = _NightStore(asked=[asked])
+        runner = _Runner(_result(_answer({"ref": "v1", "decision": "skip", "skip_reason": "查不到"})))
+        await self.run_evening(store, runner)
+        self.assertIn("<current>原意：某遊戲的角色", runner.specs[0].input)
+        self.assertIn("類別：name", runner.specs[0].input, "工作說明照類別決定要不要查同名的")
+        (call,) = [c for c in store.calls if c[0] == "senses_asked_about"]
+        s = self.settings
+        self.assertEqual(((s.proper_noun_categories,), s.recheck_skipped_days, s.asked_recheck_after_days),
+                         (call[1], call[2]["retry_days"], call[2]["after_days"]))
+
+    async def test_a_dry_run_night_never_rechecks_trusted_senses_however_rich(self):
+        """照跑不寫不重查可信詞義：不寫就記不到驗證與重查的時間，同一批每晚原樣再送、每晚花錢。"""
+        from llm.storage.knowledge_store import DueSense
+        due = DueSense(sense_id=44, term_id=4, term="何意味", kind="public", meaning="舊的解釋", group_usage="",
+                       category="meme")
+        asked = DueSense(sense_id=45, term_id=5, term="某角色", kind="public", meaning="某遊戲的角色", group_usage="",
+                         category="name", questions=(("asked", "某角色", "某角色是誰"),))
+        store = _NightStore(candidates=[_candidate(samples=self.samples)], due=[due], asked=[asked])
+        self.spendable = [10.0]
+        runner = _Runner(_result(_answer()))
+        outcome, _ = await self.run_evening(store, runner)
+        self.assertEqual("dry_run", outcome.mode)
+        self.assertTrue(store.finished["detail"]["quality"]["recheck_due"], "錢夠到排重查的那一級")
+        self.assertNotIn("senses_due", store.names())
+        self.assertNotIn("senses_asked_about", store.names())
+        (spec,) = runner.specs
+        self.assertIn('<candidate ref="c1">', spec.input)
+        self.assertNotIn('ref="v', spec.input, "工作包沒有重查項")
+        self.assertNotIn("<current>", spec.input)
+
+    async def test_a_one_character_alias_is_left_out_and_the_term_is_still_written(self):
+        """一個字的別名撞到別的詞也不讓整項不過：那個別名不寫，其他照寫。"""
+        from llm.storage.knowledge_store import Term
+        self.mode = "on"
+
+        class Clash(_NightStore):
+            def find_term(self, text):
+                return Term(77, "484", "public", False, "nightly") if text == "4" else None
+
+        store = Clash(candidates=[_candidate(samples=self.samples)])
+        await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, aliases=["4", "何意味？"])))))
+        self.assertIn("write_sense", store.names())
+        self.assertEqual([("add_alias", (50, "何意味？"), {})], [c for c in store.calls if c[0] == "add_alias"])
+        self.assertEqual(["何意味？"], store.finished["detail"]["items"][0]["aliases"], "執行紀錄記的跟寫進去的一樣")
 
 
 
@@ -2222,6 +2437,13 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, written)
         self.assertEqual("on", store.calls[[n for n, *_ in store.calls].index("start_run")][2]["mode"])
         self.assertEqual(1, len([c for c in store.calls if c[0] == "write_sense"]))
+
+    async def test_a_public_draft_keeps_its_group_usage(self):
+        store = self.store()
+        self.assertEqual(1, await self.draft(store, self.llm(dict(GOOD_ITEM, group_usage="群裡多半拿來自嘲"))))
+        (write,) = [c for c in store.calls if c[0] == "write_sense"]
+        self.assertEqual("群裡多半拿來自嘲", write[1][0].group_usage)
+        self.assertEqual("群裡多半拿來自嘲", store.finished["detail"]["items"][0]["usage"])
 
     async def test_dry_run_writes_no_draft(self):
         self.switch.knowledge_mode = "dry_run"

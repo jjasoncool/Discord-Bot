@@ -6,6 +6,8 @@
   - 退回只改狀態、不刪列；發布清單只有可信的詞義
   - 晚上的候選：排除有結論的與手寫的；同一種模式查過的不再出現，有新紀錄才再上來；判定不用寫、查不到的各自隔幾天
   - 意思變了：新的一條可信、舊的記結束日也還可信；結束了的、重查沒過的、不熱門的不提早到期
+  - 專有名詞熱門也不提早，上次驗證或重查之後有人問過「X 是誰」才排（別名也算，插話查過的不算；結束了的、手寫的、
+    退回的不排；只留幾筆紀錄時一般訊息的問句先留）
   - 熱度：一般聊天裡讀得到的頻道講到的人數，英數照字界、已刪與別的伺服器不算
   - 白天的候選：同一個來源、同一則、同一個詞只記一次（沒有訊息的也一樣）
   - 照跑不寫做完幾晚只算核對過夠多項的（開寫入前的守門靠它）；重啟時跑中的那輪改成失敗
@@ -324,6 +326,77 @@ def main() -> int:
             check("結束了的舊意思不再到期重查", written not in due_ids({"anime": 1}, now=when + timedelta(days=400)))
             check("舊的已經不是可信的：新的不寫", store.supersede_sense(
                 mine, ks.Sense(term_id=manual, category="news", meaning="x"), [], ends_on=when.date()) is None)
+
+            # 專有名詞：熱門不提早到期；上次驗證或重查之後有人問過才提早
+            hero = store.upsert_term("某角色")
+            store.add_alias(hero, "某角")
+            named = store.write_sense(ks.Sense(term_id=hero, category="name", meaning="某遊戲的角色"), [], promote=True)
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET verified_at = now() - interval '200 days', heat = 9 WHERE id = %s",
+                            (named,))
+            check("專有名詞熱門也不提早到期", named not in due_ids({"name": 365}, steady=("name",))
+                  and named in due_ids({"name": 365}))
+
+            def asked(categories=("name",), **kw):
+                args = dict(now=when, retry_days=7, after_days=7)
+                return {d.sense_id: d.questions for d in store.senses_asked_about(categories, **dict(args, **kw))}
+
+            check("沒人問過的不排", named not in asked())
+            store.add_sightings([
+                ks.Sighting(term="某角", origin="asked", seen_on=today, message_id=60, author_id=21, quote="某角是誰"),
+                ks.Sighting(term="某角色", origin="askai", seen_on=today, message_id=61, author_id=22, quote="某角色強不強"),
+                ks.Sighting(term="某角色", origin="lookup", seen_on=today, message_id=62, author_id=23)])
+            got = asked()
+            check("上次驗證之後問過（別名也算）：附上那幾筆，插話查過的不算",
+                  sorted(q[:2] for q in got.get(named, ())) == [("askai", "某角色"), ("asked", "某角")])
+            check("別的類別不排", named not in asked(("meme",)))
+            check("離上次驗證不到幾天的不排", named not in asked(after_days=300))
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.sightings SET created_at = now() - interval '201 days'"
+                            " WHERE message_id IN (60, 61, 62)")
+            check("驗證之前問的不算", named not in asked())
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.sightings SET created_at = now() WHERE message_id IN (60, 61, 62)")
+            store.mark_rechecked(named)
+            check("重查過之後，之前的問句不再排", named not in asked(now=when + timedelta(days=30)))
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET rechecked_at = NULL WHERE id = %s", (named,))
+            check("拿掉重查紀錄又排得進來（上一條擋的是重查的時間）", named in asked())
+
+            # 只留幾筆紀錄時，一般訊息的問句不被之後 /askai 查過這個詞的紀錄擠掉
+            store.add_sightings([ks.Sighting(term="某角色", origin="askai", seen_on=today, message_id=63 + n, author_id=22,
+                                             quote="某角色配隊") for n in range(3)])
+            kept = asked(rows=2).get(named, ())
+            check("只留兩筆：一般訊息的問句在前、再照新到舊",
+                  [q[0] for q in kept] == ["asked", "askai"] and kept[0][2] == "某角是誰")
+
+            # 結束了的（被新意思取代的舊意思）、手寫的、退回的專有名詞：驗證之後有人問過也不排
+            ended_term = store.upsert_term("舊角色")
+            ended = store.write_sense(ks.Sense(term_id=ended_term, category="name", meaning="某遊戲的角色"), [], promote=True)
+            hand_term = store.upsert_term("手寫角色", source="manual")
+            hand = store.add_sense(ks.Sense(term_id=hand_term, category="name", meaning="某遊戲的角色", status="trusted",
+                                            source="manual"))
+            gone_term = store.upsert_term("退回角色")
+            gone = store.write_sense(ks.Sense(term_id=gone_term, category="name", meaning="某遊戲的角色"), [], promote=True)
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET verified_at = now() - interval '200 days', created_at = now() - interval"
+                            " '200 days' WHERE id IN (%s, %s, %s)", (ended, hand, gone))
+            store.add_sightings([
+                ks.Sighting(term="舊角色", origin="asked", seen_on=today, message_id=70, author_id=21, quote="舊角色是誰"),
+                ks.Sighting(term="手寫角色", origin="asked", seen_on=today, message_id=71, author_id=21, quote="手寫角色是誰"),
+                ks.Sighting(term="退回角色", origin="asked", seen_on=today, message_id=72, author_id=21, quote="退回角色是誰")])
+            check("對照：三條都還有效、是夜間寫的時候，問過就排（手寫的本來就不排）",
+                  {ended, gone} <= set(asked()) and hand not in asked())
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET active_to = %s WHERE id = %s", (when.date() - timedelta(days=1), ended))
+            store.set_sense_status(gone, "reverted", actor="manual")
+            got = asked()
+            check("記了結束日的不排", ended not in got)
+            check("手寫的不排", hand not in got)
+            check("退回的不排", gone not in got)
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET active_to = %s WHERE id = %s", (when.date(), ended))
+            check("今天才結束的還排（結束日當天還有效）", ended in asked())
 
             store.add_sightings([ks.Sighting(term="老黃", origin="asked", seen_on=today, message_id=52, author_id=13)])
             store.add_alias(mygo, "買狗")

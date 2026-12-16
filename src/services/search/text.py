@@ -1,6 +1,7 @@
 """搜尋用的文字處理：公告 HTML 與外部網頁轉純文字，以及建索引與查詢**共用**的正規化。
 
-架構定位：服務層（`services/search`），只依賴 BeautifulSoup 與基礎層（讀網頁走 `utils.safe_fetch`）。上層：搜尋索引
+架構定位：服務層（`services/search`），只依賴 BeautifulSoup、基礎層（讀網頁走 `utils.safe_fetch`）與同一層的來源登記表
+（`sources.page_refs`／`stored_page`：讀網頁時才 import，`sources` 在 import 時就要用這個模組）。上層：搜尋索引
 （`sources` 公告轉文字、`index`／`rerank` 正規化與切詞、評估）、search-mcp 的讀網頁工具（`llm.mcp_server.read_webpage`）、
 夜間資料庫核對網頁佐證與本地補寫讀網頁（`llm.ambient.ambient_knowledge.fetch_page`）。
 
@@ -9,8 +10,9 @@
 - `page_text(data, content_type, cut=)`：抓回來的網頁（位元組）→（標題, 內文）；去掉腳本、導覽列、側欄、頁首頁尾這類
   不是內文的部分。
 - `read_page(session, url, settings=)` → `WebPage`：讀一頁外人寫的網址（標頭、大小上限、時限、解碼都是這一份）；
-  `READABLE_TYPES` 收的內容類型。維基百科、萌娘百科、Fandom 的條目改讀它們的 MediaWiki API（`wiki_api(url)` → `WikiApi`
-  或 None：打哪個 api.php、帶什麼參數；`wiki_headers(settings)`：表明身分的識別字串）。
+  `READABLE_TYPES` 收的內容類型。官網公告、官方 FB、PTT、巴哈的網址先讀 scraper 資料庫存的那份（`settings.articles_db_path`，
+  唯讀；回的 `WebPage.stored` 是 True），沒存才上網。維基百科、萌娘百科、Fandom 的條目改讀它們的 MediaWiki API
+  （`wiki_api(url)` → `WikiApi` 或 None：打哪個 api.php、帶什麼參數；`wiki_headers(settings)`：表明身分的識別字串）。
 - `normalize(text)`／`bigram_tokens(text)`／`normalizer_id()`／`has_chinese_converter()`：索引與查詢共用的正規化與切詞。
 
 規則：
@@ -18,10 +20,19 @@
 - `html_to_text` 的輸出會進索引（內容雜湊跟著它算），改它等於整份公告重建；外部網頁要多拿掉的部分加在 `page_text`。
 - 讀網頁只有 `read_page` 一份：Hermes 用讀網頁工具讀到的頁面，夜間程式核對引文時要拿到同一份內文（同樣的標頭、上限、
   解碼與抽內文），兩邊各寫一份的話，一邊讀得到的引文另一邊會對不上。網址的群友名字檢查留給呼叫端（兩邊拿到的名字不同）。
-- 走 API 的頁面回的 `WebPage.url` 是原本的頁面網址（不是 api.php）：夜間核對照它數幾個不同網站、搜尋摘要的備援照它對網址。
+- 走 API 的頁面、讀存的那份的頁面回的 `WebPage.url` 都是原本的頁面網址（不是 api.php）：夜間核對照它數幾個不同網站、
+  搜尋摘要的備援照它對網址。
   API 讀不到就照實回種類，不退回瀏覽器標頭再試一次。同一個行程對每個站最多同時 `SearchSettings.wiki_max_connections` 個連線。
+- 讀存的那份、改讀 API 這兩條路不經 `safe_fetch` 的每一跳檢查，所以網址先過同一個 `public_url`：不過的（帶帳密、
+  非預設埠、主機前有反斜線：照主機名稱認得出是哪一站，瀏覽器開的卻可能是別的網站）兩條都不走，交給 `safe_fetch` 回 refused。
+- `read_page` 不因為網址寫得怪而丟例外：夜間核對一次讀一批，一頁丟例外整批的結果都拿不到。
 
 例外與決策：
+- 四種來源先讀存的那份：官網公告頁要跑程式才看得到內文，上網讀只拿到空殼；Hermes 用情報搜尋（`search`／`fetch`）看到的
+  就是存的那份，引了那個網址，核對時也要讀同一份才對得上（轉文字跟讀全文同一套，見 `sources.stored_page`）。存的
+  資料庫讀不到（檔案不在、讀壞了）、照網址認出來的編號查的時候出錯，都記一行、照舊上網讀。
+- 不是這四種來源的網址在 event loop 上就答完（`sources.page_refs` 只拆字串），認得才丟執行緒讀資料庫：每個網址都多一趟
+  執行緒來回的話，同時讀好幾頁時誰先走到連線要看執行緒回來的先後。
 - 這三個站用瀏覽器標頭讀一定被擋（維基照識別字串回 429、萌娘與 Fandom 的頁面在 Cloudflare 的驗證後面回 403），API
   對表明身分的自動程式開放；假裝瀏覽器去打 API 反而被維基擋。維基與 Fandom 讀 `action=parse`（整頁 HTML）；萌娘不給
   未登入的程式用它，改讀 TextExtracts 的 `prop=extracts`（表格、資訊框會被它拿掉）。認不出是哪個條目的網址（首頁、特殊頁、
@@ -36,6 +47,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import unicodedata
 import weakref
 from dataclasses import dataclass
@@ -49,7 +61,7 @@ from bs4.dammit import EncodingDetector
 
 from sys_settings.search_settings import SEARCH_SETTINGS
 from utils.chinese_text import opencc_converter
-from utils.safe_fetch import PAGE_ACCEPT, browser_headers, fetch
+from utils.safe_fetch import PAGE_ACCEPT, browser_headers, fetch, public_url
 
 logger = logging.getLogger(__name__)
 
@@ -159,23 +171,31 @@ READABLE_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
 @dataclass(frozen=True)
 class WebPage:
     """讀回來的一頁：轉址後的網址、標題、全文（沒截字）。讀不到或不是網頁時 `kind` 寫種類（`safe_fetch` 的
-    gone／retry／refused／too_big，或 not_page）、`reason` 寫原因，`title` 與 `text` 是空的。"""
+    gone／retry／refused／too_big，或 not_page）、`reason` 寫原因，`title` 與 `text` 是空的。`stored`：內文是 scraper
+    資料庫存的那份、不是上網讀的（短文件也是完整的，呼叫端不能照「字太少＝要跑程式才看得到」判成沒內文）。"""
     url: str
     title: str = ""
     text: str = ""
     kind: str = ""
     reason: str = ""
+    stored: bool = False
 
 
 async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -> WebPage:
     """讀一頁外人寫的網址：瀏覽器標頭、只讀前 `webpage_max_bytes`（網頁的內文多半在前面）、整次與兩段資料之間的時限
     （`SearchSettings`），再照 `page_text` 抽內文（解析丟執行緒：大網頁要算一兩秒）。`session` 用
-    `safe_fetch.public_only_session()` 開：只連公開網路、每一跳都檢查。維基百科、萌娘百科、Fandom 的條目改讀 API
-    （`wiki_api`），上限、時限、抽內文同一套。"""
+    `safe_fetch.public_only_session()` 開：只連公開網路、每一跳都檢查。官網公告、官方 FB、PTT、巴哈先讀 scraper 資料庫存的
+    那份（`_stored_page`，回原本的網址、`stored` 是 True）；維基百科、萌娘百科、Fandom 的條目改讀 API（`wiki_api`），上限、
+    時限、抽內文同一套。這兩條路只給過了 `public_url` 的網址走。"""
     settings = settings or SEARCH_SETTINGS
-    api = wiki_api(url)
-    if api is not None:
-        return await _read_wiki(session, url, api, settings)
+    # 存的那份與 API 都是照主機名稱認的、不經 safe_fetch 的檢查：它不收的網址兩條都不走，往下由它回 refused
+    if public_url(url):
+        stored = await _stored_page(url, settings.articles_db_path)
+        if stored is not None:
+            return WebPage(url, *stored, stored=True)
+        api = wiki_api(url)
+        if api is not None:
+            return await _read_wiki(session, url, api, settings)
     got = await fetch(session, url, max_bytes=settings.webpage_max_bytes, timeout=settings.webpage_timeout_seconds,
                       read_timeout=settings.webpage_read_timeout_seconds, headers=browser_headers(accept=PAGE_ACCEPT),
                       truncate=True)
@@ -188,6 +208,23 @@ async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -
     title, text = await asyncio.to_thread(page_text, got.data, got.content_type,
                                           cut=len(got.data) >= settings.webpage_max_bytes)
     return WebPage(final, title, text)
+
+
+async def _stored_page(url: str, path: Any) -> Optional[tuple[str, str]]:
+    """官網公告、官方 FB、PTT、巴哈的網址在 scraper 資料庫裡存的那份（標題, 內文）；不是這幾種、沒存、資料庫讀不到回 None。
+    不是這幾種網址時不讓出 event loop（不丟執行緒）。"""
+    from services.search.sources import page_refs, stored_page     # sources 在 import 時就要用這個模組
+
+    try:
+        if not page_refs(url):
+            return None
+        return await asyncio.to_thread(stored_page, url, path)
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("讀網頁：scraper 資料庫讀不到，改上網讀：%s", exc)
+    except (ValueError, OverflowError) as exc:
+        # 第二層：認網址時該擋掉的編號（不是數字、大到資料庫放不下）漏了進來。例外的字裡可能有網址的一段，只記種類
+        logger.warning("讀網頁：照網址認出來的編號查不了存的那份（%s），改上網讀", type(exc).__name__)
+    return None
 
 
 # ---------- 維基百科、萌娘百科、Fandom：讀 MediaWiki API ----------
@@ -283,7 +320,10 @@ def wiki_api(url: str) -> Optional[WikiApi]:
                       else {"page": title, "redirects": "1"})
     if chinese:
         params["variant"] = variant if variant in _ZH_VARIANTS else _DEFAULT_VARIANT
-    return WikiApi(site, f"{api}?{urlencode(params)}", field)
+    try:
+        return WikiApi(site, f"{api}?{urlencode(params)}", field)
+    except ValueError:      # 標題裡有編不出來的字（模型交的 JSON 裡沒配對的代理字元）：不是讀得到的條目
+        return None
 
 
 @lru_cache(maxsize=1)
