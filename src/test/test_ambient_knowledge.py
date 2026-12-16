@@ -893,12 +893,35 @@ class NightJsonTests(unittest.TestCase):
         self.assertEqual({"c1": usage, "c2": usage, "c3": usage, "c4": usage},
                          {item.ref: item.group_usage for item in parsed.items}, "沒寫 kind 的（當 public）也照收")
 
+    def test_the_work_packages_cap_the_web_evidence_per_term(self):
+        """程式每項只核對前幾則網頁佐證：這個數寫在兩種工作包的開頭，晚上的工作說明列舉開頭有什麼時也提到。"""
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        s = KnowledgeJobSettings()
+        night = ak.night_package([], now=NOW, quality=ak.quality_for(0.0, s), settings=s, events=[])
+        term = ak.PackTerm(ref="c1", key="何意味", term="何意味", spellings=("何意味",))
+        local = ak.local_package(term, now=NOW, settings=s, results=[], pages={})
+        for package in (night, local):
+            head = package.split("\n\n", 1)[0]
+            self.assertIn(f"每個詞最多交 {ak._WEB_PER_ITEM} 則網頁佐證", head)
+            self.assertIn("最有把握的放前面", head)
+        opening = next(line for line in ak.NIGHT_JOB_PATH.read_text(encoding="utf-8").splitlines()
+                       if line.startswith("- 開頭："))
+        self.assertIn("最多交幾則網頁佐證", opening)
+
     def test_a_name_already_written_side_by_side_is_not_changed_again(self):
         """專有名詞的重查：<current> 已經並列寫了同名的、這次沒查到別的，要它填 same（不然每次重查都再取代一次）。"""
         rule = next(line for line in ak.NIGHT_JOB_PATH.read_text(encoding="utf-8").splitlines()
                     if line.startswith("- v 開頭、類別是 name 的"))
         self.assertIn("<current> 已經把同名的並列寫進去", rule)
         self.assertTrue(rule.endswith('算意思沒變，changed 填 "same"。'), rule[-40:])
+
+    def test_one_character_aliases_are_dropped_and_the_item_kept(self):
+        """一個字的別名白天不單獨算、留著只會撞到別的詞：丟掉那個別名，這一項照樣收。"""
+        item = dict(self.ITEM, aliases=["4", " ", "四八四", " A ", "何意味？"])
+        parsed = ak.parse_night_items(json.dumps({"items": [item]}, ensure_ascii=False), {"c1"})
+        self.assertEqual([["四八四", "何意味？"]], [i.aliases for i in parsed.items])
+        self.assertEqual(0, parsed.dropped)
 
     def test_proper_nouns_are_a_category_rechecked_yearly(self):
         from sys_settings.llm_settings import KnowledgeJobSettings
@@ -1927,6 +1950,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"要 {s.web_min_sites} 個不同網站", head)
         self.assertIn("同一個網站的不同頁只算一個", head)
         self.assertIn(f"{s.group_min_messages} 則群友訊息、來自 {s.group_min_people} 個", head)
+        self.assertIn(f"每個詞最多交 {ak._WEB_PER_ITEM} 則網頁佐證", head)
 
     async def test_heat_counts_readable_channels_and_a_failure_does_not_fail_the_round(self):
         self.mode = "on"
@@ -2007,6 +2031,21 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<candidate ref="c1">', spec.input)
         self.assertNotIn('ref="v', spec.input, "工作包沒有重查項")
         self.assertNotIn("<current>", spec.input)
+
+    async def test_a_one_character_alias_is_left_out_and_the_term_is_still_written(self):
+        """一個字的別名撞到別的詞也不讓整項不過：那個別名不寫，其他照寫。"""
+        from llm.storage.knowledge_store import Term
+        self.mode = "on"
+
+        class Clash(_NightStore):
+            def find_term(self, text):
+                return Term(77, "484", "public", False, "nightly") if text == "4" else None
+
+        store = Clash(candidates=[_candidate(samples=self.samples)])
+        await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, aliases=["4", "何意味？"])))))
+        self.assertIn("write_sense", store.names())
+        self.assertEqual([("add_alias", (50, "何意味？"), {})], [c for c in store.calls if c[0] == "add_alias"])
+        self.assertEqual(["何意味？"], store.finished["detail"]["items"][0]["aliases"], "執行紀錄記的跟寫進去的一樣")
 
 
 
