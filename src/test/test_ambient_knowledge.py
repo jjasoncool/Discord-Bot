@@ -7,7 +7,7 @@
   - 錢照用量帳現在剩的分批，扣掉交辦研究答應的；今天的錢中途用完算做完、沒查的詞留到下一晚，不算失敗
   - 照跑不寫做完 3 晚才開寫入，之前只記執行紀錄；手寫的詞不動，群主退回馬上生效
 
-同檔另有時間軸、JSON 取法、早上那輪、排程、本地補寫幾組。
+同檔另有白天比對的字界（一個字的寫法、直接問的那個詞）、帶條目的預算與排序、時間軸、JSON 取法、早上那輪、排程、本地補寫幾組。
 資料庫、Hermes、用量帳、網頁都是替身，工作說明讀 repo 裡那份。
 """
 import asyncio
@@ -84,10 +84,37 @@ class MatchTests(unittest.TestCase):
                          "群友叫老黃：那個寫法不算")
         self.assertEqual(["老黃"], [m.term for m in index.match("黃仁勳又漲", on=TODAY, member_parts=["老黃"])])
 
-    def test_one_line_per_term_in_order_and_at_most_five(self):
+    def test_a_one_character_spelling_does_not_count_on_its_own(self):
+        """別名只有一個字（諧音數字裡的一個數字）到處都會碰到：自己不算，詞本身或別的寫法也在這句才算。"""
+        index = ak.KnowledgeIndex([entry(1, "484", aliases=("4",))])
+        for text in ("現在4點", "抽到4星", "我抽了 4 次", "1/4"):
+            self.assertEqual([], index.match(text, on=TODAY), text)
+        self.assertEqual([], index.match("我花了 14840 元", on=TODAY),
+                         "「4」包在「484」裡：長的出現時它一定跟著出現，不算兩種寫法都在")
+        self.assertEqual(["484"], [m.term for m in index.match("484 啦", on=TODAY)], "詞本身照舊")
+        pair = ak.KnowledgeIndex([entry(2, "老黃", aliases=("黃", "仁勳"))])
+        self.assertEqual([], pair.match("老黃牛跟黃", on=TODAY), "「黃」包在「老黃」裡")
+        self.assertEqual(["老黃"], [m.term for m in pair.match("仁勳哥也叫黃", on=TODAY)],
+                         "不相干的兩種寫法都在這句：照舊算")
+
+    def test_the_spelling_being_asked_about_needs_no_boundary(self):
+        """`asked` 是這句在問的詞：寫法正好是它就算碰到；只是開頭一樣的不算，群友名字的寫法照舊先濾掉。"""
+        index = ak.KnowledgeIndex([entry(1, "翻模"), entry(2, "老黃", aliases=("黃仁勳",)),
+                                   entry(3, "MyGO大全", full_match=True)])
+        self.assertEqual([], index.match("翻模是什麼", on=TODAY), "沒說在問它：兩個字照字界")
+        self.assertEqual(["翻模"], [m.term for m in index.match("翻模是什麼", on=TODAY, asked=["翻模"])])
+        self.assertEqual([], index.match("mygo大全是什麼", on=TODAY), "要完整比對的詞後面緊接別的字")
+        self.assertEqual(["MyGO大全"], [m.term for m in index.match("mygo大全是什麼", on=TODAY, asked=["MYGO大全"])],
+                         "不分大小寫；要完整比對的詞被問到也算")
+        self.assertEqual([], index.match("老黃牛是什麼", on=TODAY, asked=["老黃牛"]), "問的是別的詞")
+        self.assertEqual([], index.match("老黃是誰", on=TODAY, asked=["老黃"], member_parts=["老黃"]),
+                         "群友叫老黃：被問到也不算")
+
+    def test_one_match_per_term_in_order_of_appearance(self):
+        # 不限條數：帶幾條由 `knowledge_lines` 的總字數決定
         index = ak.KnowledgeIndex([entry(i, f"梗詞{i}號") for i in range(1, 8)])
         text = "".join(f"梗詞{i}號 " for i in (7, 3, 1, 5, 2, 6, 4)) + "梗詞3號"
-        self.assertEqual(["梗詞7號", "梗詞3號", "梗詞1號", "梗詞5號", "梗詞2號"], [m.term for m in index.match(text, on=TODAY)])
+        self.assertEqual([f"梗詞{i}號" for i in (7, 3, 1, 5, 2, 6, 4)], [m.term for m in index.match(text, on=TODAY)])
 
     def test_the_sense_is_picked_by_date(self):
         old = entry(1, "深塔", sense_id=11, meaning="舊版", active_from=date(2026, 1, 1), active_to=date(2026, 6, 30))
@@ -317,10 +344,13 @@ class WiringTests(unittest.TestCase):
         from llm.ambient import ambient_reply
         from llm.sponsor import thread_chat
         self.assertIn("knowledge_context=inputs.knowledge,", inspect.getsource(ambient_reply._call_model))
-        self.assertIn("knowledge = await _knowledge_for(message, stripped)", inspect.getsource(ambient_reply._gather_inputs))
+        self.assertIn("knowledge = await _knowledge_for(message, stripped, replied_msg, newest)",
+                      inspect.getsource(ambient_reply._gather_inputs))
         self.assertIn("knowledge_context=inputs.knowledge,", inspect.getsource(llm_commands.LLMCommands._askai_generate))
-        self.assertIn("knowledge_context=await self._knowledge(guild, question, now),",
-                      inspect.getsource(thread_chat.ThreadChat._reply))
+        self.assertIn("knowledge = await _askai_knowledge(resolved_question, guild, member_names, raw=question)",
+                      inspect.getsource(llm_commands.LLMCommands._askai_gather), "換 @ 之前的問題也交進去")
+        self.assertIn("knowledge_context=knowledge,", inspect.getsource(thread_chat.ThreadChat._reply))
+        self.assertIn("knowledge=knowledge", inspect.getsource(thread_chat.ThreadChat._round))
 
     def test_only_askai_asks_for_the_old_meanings(self):
         """/askai 附舊的意思、照問題的時間挑；插話與乾爹串只帶現在有效的那句，不多帶舊的。"""
@@ -395,20 +425,257 @@ class SenseHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((TODAY, False), ak.asked_when("最近的翻模", NOW), "範圍包含今天的不算以前")
 
 
+class BudgetTests(unittest.IsolatedAsyncioTestCase):
+    """一則訊息的條目照總字數放：照 P0～P3 排好的順序一條條試，放不下的跳過、接著試後面的；每則記一行每個詞的去留
+    （不記訊息原文）。插話另外比回覆的那則與之前兩則，同一個詞只帶一次、算在最前面那處。"""
+
+    def setUp(self):
+        self.store = _Store()
+        # 每條「梗詞N號（梗）：」8 個字＋解釋 10 個字＝18 個字
+        self.store.published = [entry(i, f"梗詞{i}號", meaning="意" * 10) for i in range(1, 6)]
+        self.cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: 0.0)
+        switch = SimpleNamespace(knowledge_inject_mode="on", knowledge_mode="off")
+        self.enterContext(mock.patch.object(ak, "switches", SimpleNamespace(current=lambda: switch)))
+
+    @staticmethod
+    def settings(budget, line=None):
+        # 每條上限沒給就用總數的一半：設定檔驗證要求兩條一定放得下
+        from sys_settings.llm_settings import KnowledgeJobSettings
+        return KnowledgeJobSettings(inject_budget_chars=budget, inject_line_chars=line or budget // 2)
+
+    async def lines(self, text, budget, **kwargs):
+        return await ak.knowledge_lines(text, now=NOW, cache=self.cache, settings=self.settings(budget), **kwargs)
+
+    async def test_a_line_that_does_not_fit_is_skipped_and_shorter_ones_still_go_in(self):
+        self.store.published[2] = entry(3, "梗詞3號", meaning="長" * 30)        # 超過每條上限，截到 22 個字
+        self.store.published[3] = entry(4, "梗詞4號", meaning="短")             # 9 個字
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            got = await self.lines("梗詞1號 梗詞2號 不能進 log 的話 梗詞3號 梗詞4號", 45, feature="插話")
+        self.assertEqual(["梗詞1號（梗）：" + "意" * 10, "梗詞2號（梗）：" + "意" * 10, "梗詞4號（梗）：短"], got,
+                         "第三條放不下就跳過，後面較短的照樣放")
+        (line,) = logs.output
+        self.assertIn("（插話）：預算 45 字用了 45 字", line)
+        self.assertIn("梗詞1號（P1，問題，帶了，18 字）", line)
+        self.assertIn("梗詞3號（P1，問題，沒帶：預算，22 字）", line)
+        self.assertIn("梗詞4號（P1，問題，帶了，9 字）", line)
+        self.assertNotIn("不能進 log 的話", line, "不記訊息原文")
+
+    async def test_every_message_with_a_term_logs_one_line_and_others_none(self):
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            self.assertEqual(2, len(await self.lines("梗詞1號 梗詞2號", 36)))
+        self.assertEqual(1, len(logs.output), "全部放得下也記")
+        with self.assertNoLogs(ak.logger, "INFO"):
+            self.assertIsNone(await self.lines("沒有詞的一句話", 36))
+
+    async def test_the_term_being_asked_about_comes_first(self):
+        """P0：觸發那則（問題）在問的那個詞，別名對得上也算；預算放不下全部時先留它。"""
+        self.store.published[2] = entry(3, "梗詞3號", aliases=("三號詞",), meaning="意" * 10)
+        first, second, third = (f"梗詞{i}號（梗）：" + "意" * 10 for i in (1, 2, 3))
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            got = await self.lines("梗詞1號好笑，梗詞2號也是，梗詞3號是什麼", 36)
+        self.assertEqual([third, first], got, "只放得下兩條：在問的排最前面")
+        self.assertIn("梗詞3號（P0，問題，帶了", logs.output[0])
+        self.assertIn("梗詞2號（P1，問題，沒帶：預算", logs.output[0])
+        got = await self.lines("梗詞1號好笑，梗詞2號也是，三號詞是什麼", 36)
+        self.assertEqual([third, first], got, "問的是別名")
+        scans = [ak.Scan(ak.FROM_TRIGGER, "觸發那則 10", "梗詞1號 梗詞2號 梗詞3號好笑"),
+                 ak.Scan(ak.FROM_REPLIED, "回覆的那則 20", "梗詞3號是什麼")]
+        self.assertEqual([first, second], await self.lines(scans, 36), "回覆的那則在問的不算 P0：只看觸發那則")
+        scans = [ak.Scan(ak.FROM_TRIGGER, "觸發那則 10", "梗詞3號是什麼"), ak.Scan(ak.FROM_REPLIED, "回覆的那則 20", "梗詞3號")]
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            await self.lines(scans, 36)
+        self.assertIn("梗詞3號（P2，回覆的那則 20，沒帶：重複）", logs.output[0], "別處碰到同一個詞照它自己的來源分層")
+
+    async def test_the_defaults_are_the_starting_budget(self):
+        s = ak._day_settings()
+        self.assertEqual((600, 160), (s.inject_budget_chars, s.inject_line_chars))
+        self.store.published = [entry(i, f"梗詞{i}號", meaning="意" * 200) for i in range(1, 6)]
+        got = await ak.knowledge_lines("梗詞1號 梗詞2號 梗詞3號 梗詞4號 梗詞5號", now=NOW, cache=self.cache)
+        self.assertEqual([160] * 3, [len(line) for line in got], "每條截到 160 字，600 字放得下 3 條")
+
+    async def test_the_askai_history_line_counts_with_its_main_line(self):
+        self.store.published = [SenseHistoryTests.OLD, SenseHistoryTests.NEW, entry(2, "梗詞2號", meaning="意" * 10),
+                                entry(3, "梗詞3號", meaning="意" * 10)]
+        second, third = (f"梗詞{i}號（梗）：" + "意" * 10 for i in (2, 3))
+        both = ["翻模（梗）：抄襲別人的設計", "翻模 以前（～2026-11）：照著別人的作品做"]
+        budget = len(second) + sum(len(line) for line in both)
+        self.assertEqual([second, *both], await self.lines("梗詞2號 翻模 梗詞3號", budget, with_history=True))
+        self.assertEqual([second, third], await self.lines("梗詞2號 翻模 梗詞3號", budget - 1, with_history=True),
+                         "主行與附的那行一起帶或一起不帶：放不下就整組跳過、試下一個")
+
+    def test_a_line_limit_the_budget_cannot_hold_twice_is_refused(self):
+        """每條上限的兩倍不超過總數才建得出設定：/askai 一個詞最多帶兩條，總數調小之後連在問的那個詞都會帶不到。"""
+        from pydantic import ValidationError
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        for budget, line in ((319, 160), (160, 160), (600, 0), (600, -5)):
+            with self.subTest(budget=budget, line=line), self.assertRaises(ValidationError):
+                KnowledgeJobSettings(inject_budget_chars=budget, inject_line_chars=line)
+        self.assertEqual(160, KnowledgeJobSettings(inject_budget_chars=320, inject_line_chars=160).inject_line_chars)
+
+    async def test_the_asked_term_fits_even_with_its_other_meaning_at_the_tightest_budget(self):
+        from dataclasses import replace
+        self.store.published = [entry(2, "梗詞2號", meaning="意" * 300),
+                                replace(SenseHistoryTests.OLD, meaning="舊" * 300),
+                                replace(SenseHistoryTests.NEW, meaning="新" * 300)]
+        got = await ak.knowledge_lines("梗詞2號好笑，翻模是什麼", now=NOW, cache=self.cache, with_history=True,
+                                       settings=self.settings(320, 160))
+        self.assertEqual([160, 160], [len(line) for line in got], "兩條都寫滿也放得下")
+        self.assertTrue(got[0].startswith("翻模（梗）：新") and got[1].startswith("翻模 以前"), got)
+
+    async def test_the_trigger_comes_first_then_the_replied_message_then_earlier_ones(self):
+        scans = [ak.Scan(ak.FROM_EARLIER, "前 1 則 30", "梗詞1號"),
+                 ak.Scan(ak.FROM_REPLIED, "回覆的那則 20", "梗詞4號 梗詞3號"),
+                 ak.Scan(ak.FROM_TRIGGER, "觸發那則 10", "梗詞3號 梗詞2號")]
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            got = await self.lines(scans, 18 * 3)
+        self.assertEqual(["梗詞3號", "梗詞2號", "梗詞4號"], [line.split("（")[0] for line in got])
+        self.assertIn("梗詞3號（P1，觸發那則 10，帶了", logs.output[0], "兩處都有的詞算在排前面的那處")
+        self.assertIn("梗詞3號（P2，回覆的那則 20，沒帶：重複）", logs.output[0])
+        self.assertIn("梗詞1號（P3，前 1 則 30，沒帶：預算", logs.output[0])
+
+    def test_within_a_source_the_order_follows_the_scans_and_the_text(self):
+        from dataclasses import replace
+
+        def hit(term, origin, order, at):
+            return ak.Hit(ak.Match(term, term, entry(1, term)), order, ak.Scan(origin, "", ""), at)
+
+        hits = [hit("d", ak.FROM_EARLIER, 3, 0), hit("c", ak.FROM_EARLIER, 2, 9), hit("b", ak.FROM_TRIGGER, 0, 5),
+                hit("a", ak.FROM_TRIGGER, 0, 1), replace(hit("問", ak.FROM_TRIGGER, 0, 30), asked=True)]
+        self.assertEqual(["問", "a", "b", "c", "d"], [h.match.term for h in ak.rank_matches(hits)])
+        self.assertEqual([0, 1, 1, 3, 3], [ak.hit_layer(h) for h in ak.rank_matches(hits)])
+
+
+class AskedTermInjectTests(unittest.IsolatedAsyncioTestCase):
+    """群友直接問「X 是什麼」的那個詞：兩個字的也帶得到；在問哪個詞照 Discord 原文認，問的是群友名字不算。"""
+
+    def setUp(self):
+        self.store = _Store()
+        self.store.published = [entry(1, "翻模", meaning="意"), entry(2, "夢野", meaning="意"),
+                                entry(3, "黃仁勳", aliases=("老黃",), meaning="意")]
+        self.cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: 0.0)
+        switch = SimpleNamespace(knowledge_inject_mode="on", knowledge_mode="off")
+        self.enterContext(mock.patch.object(ak, "switches", SimpleNamespace(current=lambda: switch)))
+
+    async def layer(self, text, **kwargs):
+        """帶了哪幾個詞、各在哪一層（照那行 log）；沒碰到詞回空的。"""
+        import re
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            ak.logger.info("（墊一行：沒碰到詞時不記 log）")
+            got = await ak.knowledge_lines(text, now=NOW, cache=self.cache, **kwargs)
+        layers = dict(re.findall(r"([^\s；：（]+)（(P\d)，[^）]*帶了", logs.output[-1]))
+        self.assertEqual(len(got or []), len(layers))
+        return layers
+
+    async def test_a_two_character_term_asked_about_directly_is_carried(self):
+        for question, term in (("翻模是什麼", "翻模"), ("什麼是翻模", "翻模"), ("請問夢野是啥", "夢野"),
+                               ("翻模是什麼意思", "翻模"), ("欸翻模是什麼梗啊", "翻模")):
+            with self.subTest(question):
+                self.assertEqual({term: "P0"}, await self.layer(question))
+        self.assertEqual({}, await self.layer("我翻模型翻了一晚"), "只是夾在別的字裡：照舊不算")
+        self.assertEqual({}, await self.layer("翻模型是什麼"), "問的是別的詞")
+
+    async def test_the_question_is_read_from_the_discord_original(self):
+        """給模型看的寫法把 @ 換成名字與尾碼、貼圖接 (圖)、表情換成描述：照它抽不出在問哪個詞，要照原文。"""
+        cases = [("@琇紫#4455 翻模是什麼", "<@999> 翻模是什麼"),
+                 ("翻模是什麼 (圖)", "翻模是什麼"),
+                 ("翻模是什麼 :笑臉:", "翻模是什麼 <:smile:123456>")]
+        for shown, original in cases:
+            with self.subTest(shown):
+                self.assertEqual({}, await self.layer(shown), "只照給模型看的寫法：認不出在問它")
+                self.assertEqual({"翻模": "P0"}, await self.layer(shown, raw=original))
+                scans = [ak.Scan(ak.FROM_TRIGGER, "觸發那則 10", shown, original)]
+                self.assertEqual({"翻模": "P0"}, await self.layer(scans), "插話把原文放在那一段上")
+
+    async def test_each_line_is_read_on_its_own(self):
+        """幾則接成一段：一行太長（複製文）只是那一行不看，別行的問句照認。"""
+        pasted = "複" * (ak.ASK_MAX_CHARS + 1)
+        self.assertEqual({"翻模": "P0"}, await self.layer(f"{pasted}\n翻模是什麼"))
+        self.assertEqual({"翻模": "P0"}, await self.layer("第一句 (圖)\n翻模是什麼 (圖)", raw=f"{pasted}\n翻模是什麼"))
+        self.assertEqual({}, await self.layer(f"{pasted}翻模是什麼"), "同一行太長：照舊不看")
+
+    async def test_asking_about_a_members_name_is_not_asking_about_the_term(self):
+        """別名是群友的名字、群友問的正是那個名字：靠別的寫法碰到的那個詞不算被問到。"""
+        self.assertEqual({"黃仁勳": "P1"}, await self.layer("黃仁勳又漲，老黃是誰", member_parts=["老黃"]))
+        self.assertEqual({"黃仁勳": "P0"}, await self.layer("黃仁勳又漲，老黃是誰"), "沒有叫老黃的群友：就是在問它")
+
+
+class AmbientKnowledgeScanTests(unittest.IsolatedAsyncioTestCase):
+    """插話比對哪幾則：觸發那則、它回覆的那則、之前兩則（她自己的不算），都用手上已經讀到的訊息。"""
+
+    BOT = 999
+
+    def setUp(self):
+        from llm.ambient import ambient_reply
+        self.ar = ambient_reply
+        self.guild = SimpleNamespace(me=SimpleNamespace(id=self.BOT), members=[
+            SimpleNamespace(id=7, bot=False, display_name="老黃", nick=None, global_name=None)])
+        self.store = _Store()
+        self.store.published = [entry(i, f"梗詞{i}號", meaning="意") for i in range(1, 7)]
+        self.store.published.append(entry(9, "老黃", aliases=("黃仁勳",), meaning="意"))
+        cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: 0.0)
+        switch = SimpleNamespace(knowledge_inject_mode="on", knowledge_mode="off")
+        self.enterContext(mock.patch.object(ak, "switches", SimpleNamespace(current=lambda: switch)))
+        self.enterContext(mock.patch.object(ak, "_CACHE", cache))
+
+    def msg(self, mid, content, author=7):
+        # 沒有頻道物件：要是為了比對去讀 Discord 就會壞
+        return SimpleNamespace(id=mid, content=content, stickers=[], mentions=[], guild=self.guild,
+                               author=SimpleNamespace(id=author))
+
+    async def test_trigger_replied_and_two_earlier_messages_without_her_own(self):
+        trigger = self.msg(10, "梗詞1號")
+        replied = self.msg(5, "梗詞2號 老黃，好帥")
+        earlier = [self.msg(9, "梗詞3號", author=self.BOT), self.msg(8, "梗詞4號 梗詞1號"), replied,
+                   self.msg(4, "梗詞6號")]
+        scans = self.ar._knowledge_scans(trigger, "梗詞1號", replied, earlier)
+        self.assertEqual([(ak.FROM_TRIGGER, 10), (ak.FROM_REPLIED, 5), (ak.FROM_EARLIER, 8)],
+                         [(scan.origin, int(scan.label.rsplit(" ", 1)[1])) for scan in scans],
+                         "她自己那則不算；之前兩則裡回覆的那則已經比過；再往前的不比")
+        got = await self.ar._knowledge_for(trigger, "梗詞1號", replied, earlier)
+        self.assertEqual(["梗詞1號", "梗詞2號", "梗詞4號"], [line.split("（")[0] for line in got],
+                         "同一個詞只帶一次；群友的名字不算詞")
+
+    async def test_a_trigger_without_words_still_checks_the_others(self):
+        replied = self.msg(5, "梗詞2號")
+        got = await self.ar._knowledge_for(self.msg(10, ""), "", replied, [])
+        self.assertEqual(["梗詞2號"], [line.split("（")[0] for line in got])
+
+    async def test_the_ambient_log_names_the_feature(self):
+        with mock.patch.object(ak, "knowledge_lines", mock.AsyncMock(return_value=None)) as lines:
+            await self.ar._knowledge_for(self.msg(10, "x"), "x", None, [])
+        self.assertEqual("插話", lines.call_args.kwargs["feature"])
+
+    async def test_a_question_that_tags_her_still_counts_as_asking_about_the_term(self):
+        """被 @ 時觸發那則給模型看的寫法是「@名字#尾碼 …」：在問哪個詞照訊息原文認，被問的那個詞排最前面（P0）。"""
+        trigger = self.msg(10, f"<@{self.BOT}> 梗詞1號是什麼")
+        shown = "@琇紫#4455 梗詞1號是什麼"
+        (scan,) = self.ar._knowledge_scans(trigger, shown, None, [])
+        self.assertEqual((shown, trigger.content), (scan.text, scan.raw))
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            await self.ar._knowledge_for(trigger, shown, None, [])
+        self.assertIn("梗詞1號（P0，觸發那則 10，帶了", logs.output[0])
+
+
 class AskaiKnowledgeTests(unittest.IsolatedAsyncioTestCase):
     async def test_terms_then_the_timeline(self):
         from commands import llm_commands as lc
 
-        async def lines(text, **kwargs):
-            return ["何意味（梗）：吐槽"]
-
         async def timeline(text, **kwargs):
             return ["[2026-11-18] 輝達財報：摘要"]
 
+        seen = {}
+
+        async def lines(text, **kwargs):
+            seen.update(text=text, raw=kwargs.get("raw"))
+            return ["何意味（梗）：吐槽"]
+
         with mock.patch.object(lc.ambient_knowledge, "knowledge_lines", lines), \
                 mock.patch.object(lc.ambient_knowledge, "timeline_lines", timeline):
-            got = await lc._askai_knowledge("何意味 上週", None, {"1": ["甲"]})
+            got = await lc._askai_knowledge("@乙#2222 何意味 上週", None, {"1": ["甲"]}, raw="<@2222> 何意味 上週")
         self.assertEqual(["何意味（梗）：吐槽", "時間軸：", "[2026-11-18] 輝達財報：摘要"], got)
+        self.assertEqual({"text": "@乙#2222 何意味 上週", "raw": "<@2222> 何意味 上週"}, seen,
+                         "比對照換過 @ 的問題，在問哪個詞照他打的原樣認")
 
         async def broken(text, **kwargs):
             raise KnowledgeStoreError("down")

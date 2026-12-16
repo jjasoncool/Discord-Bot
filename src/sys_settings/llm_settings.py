@@ -1682,8 +1682,11 @@ class KnowledgeJobSettings(BaseSettings):
     #: 早上的事件：標題、摘要的字數上限
     title_max_chars: int = 40
     summary_max_chars: int = 160
-    #: 白天帶進對話（插話、/askai、乾爹串的 <knowledge>）：每條最多幾個字，連開頭的「詞（類別，日期）：」一起算，
-    #: 超過的截掉
+    #: 白天帶進對話（插話、/askai、乾爹串的 <knowledge>）：一則訊息的條目合起來最多幾個字、每條最多幾個字。每條連開頭的
+    #: 「詞（類別，日期）：」一起算，/askai 附的另一個意思也算進總數；照排好的順序一條條試，放不下的跳過、接著試後面的。
+    #: 每條上限的兩倍不能超過總數（下面的驗證擋）：/askai 的主行與另一個意思一起帶或一起不帶，最多是兩條的字數，
+    #: 排第一的（在問的那個詞）才一定放得下。兩個都是起始值，看每則記的那行 log 再調
+    inject_budget_chars: int = 600
     inject_line_chars: int = 160
 
     #: 可信詞義過幾天要重查（照類別；沒列到的用 `default_ttl_days`）。專有名詞（角色、地名、作品名、常駐玩法）的意思
@@ -1719,6 +1722,17 @@ class KnowledgeJobSettings(BaseSettings):
     local_draft_timeout: int = 300
 
     model_config = SettingsConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _first_entry_always_fits(self) -> "KnowledgeJobSettings":
+        """白天帶條目的兩個字數對不上（每條上限不是正數、兩條就超過總數）就建不出來：改數字的人當場看到，不是等某一則的
+        log 才發現在問的那個詞沒帶。"""
+        if self.inject_line_chars <= 0 or 2 * self.inject_line_chars > self.inject_budget_chars:
+            raise ValueError(
+                "inject_line_chars 要大於 0，而且兩倍不能超過 inject_budget_chars"
+                f"（現在 {self.inject_line_chars}／{self.inject_budget_chars}）：/askai 一個詞最多帶兩條，"
+                "超過的話連在問的那個詞都放不下")
+        return self
 
     @classmethod
     def settings_customise_sources(

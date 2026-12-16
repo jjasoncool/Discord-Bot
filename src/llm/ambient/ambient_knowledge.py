@@ -1,8 +1,9 @@
 """夜間資料庫：白天把可信的解釋帶進對話、收候選詞；晚上與早上把候選與新聞交給 Hermes 查證、程式驗證後寫回；線上模型用不了
 時由本地模型補寫草稿；早晚兩個時段的排程。
 
-白天這一半：聊天訊息的本文裡出現資料庫的詞或別名時，挑出可信的解釋帶進那一則的對話內容；/askai 另外帶時間軸（問句裡的詞與
-人物、「上週」這類時間詞換成日期範圍的事件）。比對不用模型、不叫工具、不扣查詢額度。
+白天這一半：聊天訊息的本文裡出現資料庫的詞或別名時，挑出可信的解釋帶進那一則的對話內容（插話另外比對觸發那則回覆的
+那則與之前兩則）；/askai 另外帶時間軸（問句裡的詞與人物、「上週」這類時間詞換成日期範圍的事件）。比對不用模型、不叫工具、
+不扣查詢額度。
 
 架構定位：AI 功能（`llm.ambient`）。依賴 `llm.storage.knowledge_store`（夜間資料庫的表）、`llm.persona.member_names`
   （詞是不是撞到群友的名字）、`utils.chinese_text`（字界判斷，跟群友名字比對同一份）、`sys_settings.switches`、
@@ -13,15 +14,16 @@
   `llm.retrievers.chat_search`（群裡第一次出現）、`services.search.text`（網頁轉文字與比對用的正規化）、`utils.safe_fetch`
   （抓網頁佐證）、`utils.user_dates`（時間詞的日期範圍）、`services.relay` 的各監看（早上讀爬蟲）、`llm.client.gpu_gate`
   （本地補寫讓路給前景）、`utils.owner_alerts`、`settings.channel_registry`（夜間不讀的頻道）。
-  上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
+  上層：插話（`llm.ambient.ambient_reply`）、/askai（`commands.llm_commands`）與乾爹串（`llm.sponsor.thread_chat`）
   把回傳的幾行交給 `generate_reply(knowledge_context=)`；主控台（`commands.personality_commands.PersonalityCommands`）退回叫
   `invalidate`、清單用 `category_label` 與 `gist`、手動跑晚上那輪叫 `run_evening`（先問 `round_running`）；狀態面板
   （`commands.admin_status`）讀 `snapshot`、`last_outcomes`，兩邊都先問 `switched_off`；`discord_bot` 掛 `schedule_loop`；
   04:00 維護（`llm.persona.daily_maintenance`）第 ⑤ 步叫 `collect_slang`、第 ⑥ 步叫 `local_drafts`。
 
 介面：
-- `KnowledgeIndex(published, entities=)`：記憶體裡的比對表；`match(text, on=, member_parts=, limit=, past=)` → `Match` 清單
-  （詞、碰到的字、照日期挑的詞義、同一個詞的其他詞義）；`entities_in(text, member_parts=)` → 問句裡提到的人物 id。
+- `KnowledgeIndex(published, entities=)`：記憶體裡的比對表；`match(text, on=, member_parts=, past=, asked=)` → `Match` 清單
+  （詞、碰到的字、照日期挑的詞義、同一個詞的其他詞義；照在句子裡出現的先後；`asked` 是這句在問的詞，寫法正好是它就
+  不看字界）；`entities_in(text, member_parts=)` → 問句裡提到的人物 id。
 - `KnowledgeCache(store=, ttl_seconds=, clock=)`：從資料庫讀發布清單與人物，過期才重讀（讀不到留著舊的）；`index()`、
   `drop(sense_ids)`（退回的詞義馬上從手上的清單拿掉，下一則重讀）、`state()` → `CacheState`。
 - `category_label(category)`：類別代號 → 中文（新聞、梗…；主控台的清單也用）。
@@ -29,8 +31,11 @@
   狀態面板重測這時不讀資料庫、不建表）。
 - `invalidate(sense_ids=())`：群主退回條目後叫，等於共用那份的 `drop`；`snapshot()` → `CacheState`（幾個詞、上次讀成功的
   時刻、上次讀失敗的原因與時刻），狀態面板讀、不碰資料庫。
-- `knowledge_lines(text, *, now, member_parts=, cache=, with_history=)`：開關 `knowledge_inject_mode` 開著才比對，回要放進
-  對話內容的幾行（最多 `MAX_LINES` 個詞）或 None；`with_history`（/askai）照問題的時間挑、每個詞多附一行另一個意思。
+- `knowledge_lines(text, *, now, member_parts=, cache=, with_history=, settings=, feature=, raw=)`：開關
+  `knowledge_inject_mode` 開著才比對，回要放進對話內容的幾行（總字數照預算）或 None；`text` 是一段字（問題；`raw` 給它的
+  Discord 原文）或幾段 `Scan`（插話：來源 `FROM_TRIGGER`／`FROM_REPLIED`／`FROM_EARLIER`、log 裡的稱呼、本文、觸發那則的
+  Discord 原文）；`with_history`（/askai）照問題的時間挑、每個詞多附一行另一個意思。`rank_matches(hits)`：碰到的詞
+  （`Hit`）照什麼順序試著放進預算；`hit_layer(hit)`：那個詞在 P0～P3 哪一層。
   `line_for(match, today=, limit=)`：一個詞的那一行；`history_line(match, today=, limit=)`：/askai 附的那一行（舊的或現在的
   意思）；`gist(meaning, group_usage, past=)`：一條詞義的內文（解釋在前、用法在後；主控台的清單也用）；
   `asked_when(text, now)` →（問的是哪天, 是不是泛指以前）。
@@ -71,8 +76,11 @@
 
 規則：
 - 只比訊息本文，不比顯示名稱（很多暱稱就是角色名）。英數的詞要前後都是字界；中文兩個字以下的詞要前後都是字界
-  （標點、頭尾、換一類文字），或同一個詞的別的寫法也出現在這句（只差大小寫的算同一個寫法）；設了「要完整比對」的詞
-  不管長短都要前後是字界。
+  （標點、頭尾、換一類文字），或同一個詞的別的寫法也出現在這句（只差大小寫的算同一個寫法；整個包在另一個寫法裡的
+  不另算：「484」出現時別名「4」一定跟著出現）；設了「要完整比對」的詞不管長短都要前後是字界。只有一個字的寫法自己
+  碰到不算（「現在4點」不是在講別名是「4」的那個詞），要同一個詞別的寫法也在這句。
+- 這句在問的詞（`asked_terms` 抽出來的）正好是某個寫法時不看字界：「翻模是什麼」的「翻模」後面緊接「是」，照字界會
+  帶不到，而候選本來就是從這種問句收來的。
 - 碰到的字是群友的名字（新聞人物的別名撞到群友暱稱）就不算。
 - 一個詞有好幾個詞義：日期落在活躍期的那個優先，都不在就用還沒結束的裡最近的那個；全都結束了（`active_to` 在今天以前）
   才用最晚結束的，那一行標期間、寫「以前指」，不能讀成現在的意思。帶日期，她才知道是哪時候的事。只帶可信的（發布清單
@@ -81,7 +89,16 @@
   時主行挑那段最後一天有效的，「以前」這類沒有日期的挑最晚結束的。插話不附網址。
 - 每條是解釋在前、群裡的用法（有的話）接在後面，連開頭的「詞（類別，日期）：」最多 `inject_line_chars` 字，超過就截：
   用法寫歪時解釋還在。結束了的那條（「以前指」、/askai 附的「以前」）用法標成「當時群裡的用法」：句號後面那句沒有時間
-  標記會被讀成現在的用法。最多 `MAX_LINES` 條；同一個詞只帶一次。
+  標記會被讀成現在的用法。一則的條目合起來最多 `inject_budget_chars` 字（`KnowledgeJobSettings`；/askai 附的那行跟主行
+  一起算、一起帶或一起不帶），照 `rank_matches` 的順序一條條試：放不下的跳過、接著試後面較短的，試完為止。時間軸的事件
+  不算在這份預算裡，最多 `MAX_EVENTS` 件。
+- 排序分四層（`hit_layer`）：P0 是觸發那則（/askai、乾爹串是問題）在問的那個詞（`asked_terms` 抽出來的、詞或別名
+  對得上），P1 觸發那則（問題）裡其他的詞，P2 它回覆的那則，P3 它之前的訊息。同一個詞只帶一次，算在排最前面的那處。
+  插話依序比對觸發那則、它回覆的那則、它之前兩則（她自己的不算），都是插話手上已經讀到的訊息；/askai 與乾爹串只比問題本身。
+- 在問哪個詞照 Discord 原文抽、一行一行抽：給模型看的寫法把提及換成「@名字#尾碼」、貼圖接「(圖)」、表情換成描述，
+  `asked_terms` 認不得；幾則接成一段時，一行太長（複製文）只是那一行不看。抽到的是群友的名字不算。
+- 有碰到詞的每一則記一行 INFO：功能名、預算與用掉的字數，每個詞在哪一層、來自哪一則（訊息 id）、帶了沒、沒帶是預算
+  還是重複；不記訊息原文，沒碰到詞不記。
 - 「X 是什麼」只收得很保守：句型要在子句結尾（後面只接語助詞）；X 是指示詞、代名詞、時間詞開頭，或含「的」、
   疑問詞、指示詞加量詞，或是泛用名詞、笑聲、bot 的名字，都不收（「這是什麼」「你是什麼意思」「兌換碼是什麼」
   「鳴潮的抽卡機制是什麼」）。加了引號的只看引號裡的字，其他檢查跳過。寧可漏：同一個詞還會從別的地方再收到。
@@ -118,7 +135,7 @@
   沒有網址提及群友名字也沒照抄），不看是哪顆模型寫的。手寫的詞永遠不動；本地草稿一律待確認，等線上模型重查才升。
   升級要的數字（幾個不同網站、幾則幾個人的訊息）寫在晚上工作包的開頭，照設定。
 - 每個詞只核對前 `_WEB_PER_ITEM` 則網頁佐證（交太多的整項讀不進來）：這個數寫在晚上與本地補寫工作包的開頭，叫它把
-  不同網站、最有把握的放前面。交回來的別名不到兩個字的丟掉、那一項照樣收：留著只會撞到別的詞。
+  不同網站、最有把握的放前面。交回來的別名不到兩個字的丟掉、那一項照樣收：一個字的寫法白天不單獨算，留著只會撞到別的詞。
 - 網頁佐證先打開那一頁核對（官網公告、官方 FB、PTT、巴哈由 `read_page` 讀 scraper 存的那份，跟 Hermes 用情報搜尋讀到的
   一字不差；存的那份再短也照比，只有圖的公告只剩標題、樓層常只有一兩句，標題加內文都沒有字才不能用）；上網讀的頁轉成
   文字不到 `_MIN_PAGE_CHARS` 字當成沒有內文。去抓了卻讀不到（被擋、不在了、不是網頁、要跑程式才看得到）的，晚上那輪重搜這個詞
@@ -148,6 +165,10 @@
 
 例外與決策：
 - 夜間的程式都放在這一檔（白天比對、收候選、早晚兩輪、驗證、排程、本地補寫），不另開模組。
+- 白天帶條目的做法照 lorebook 類工具的慣例：關鍵字觸發、總預算、放不下就不帶並記下來、往回掃幾則。分層照對話需求：
+  在問的那個詞最要緊，再來是直接提到的；同一層裡怎麼排還在評估，暫時照出現的先後，換的時候只改 `rank_matches`。
+  放不下的跳過、接著試後面的（不在第一條放不下就停）：一條長的不該擋掉後面幾條短的。排第一的一定放得下：每條上限的
+  兩倍不超過總預算（/askai 主行加另一個意思是兩條的字數），`KnowledgeJobSettings` 建的時候就擋。
 - 意思變了時舊的那條不退役、記結束日：幾年前的意思跟現在不同時還查得到、/askai 講得出「以前指什麼」。結束日記昨天、
   新的從今天起，白天照日期挑時同一天只有一條有效。結束了的不再到期重查（是歷史，不會再變）。
 - 熱度交給資料庫的是「讀得到」的頻道清單、不是排除清單：私人討論串、封存的討論串（快取裡找不到）在原始訊息表裡看不出來，
@@ -209,11 +230,9 @@ logger = logging.getLogger(__name__)
 #: /askai 網路搜尋的工具名（紀錄的 `tool` 欄）
 WEB_TOOL_NAME = WEB_SEARCH_TOOL["function"]["name"]
 
-#: 一則最多帶幾條（上線前用插話紀錄重播再調）
-MAX_LINES = 5
 #: 中文詞多短算「短詞」（要字界或同詞的別的寫法也出現）
 SHORT_CJK = 2
-#: 時間軸最多帶幾件事件、每件的摘要截到幾個字
+#: 時間軸最多帶幾件事件、每件的摘要截到幾個字（不算在條目的預算裡）
 MAX_EVENTS = 8
 EVENT_CHARS = 80
 #: 「最近」往回算幾天
@@ -247,6 +266,13 @@ def _found(text: str, needle: str, *, strict: bool) -> bool:
 
 def _strict(needle: str, full_match: bool) -> bool:
     return full_match or needle.isascii() or len(needle) <= SHORT_CJK
+
+
+def _spellings(hits: Iterable[str]) -> set[str]:
+    """這句裡出現的寫法有幾種（小寫）：只差大小寫的是同一種；整個包在另一個寫法裡的不另算，長的那個出現時它一定跟著
+    出現（詞「484」、別名「4」，「14840」裡不是兩種寫法都出現）。"""
+    lowered = {hit.lower() for hit in hits}
+    return {hit for hit in lowered if not any(hit != other and hit in other for other in lowered)}
 
 
 def _covers(entry: Published, on: date) -> bool:
@@ -289,10 +315,13 @@ class KnowledgeIndex:
             return max(live, key=lambda e: (_recency(e), e.sense_id))
         return max(ended, key=latest_end)
 
-    def match(self, text: str, *, on: date, member_parts: Iterable[str] = (), limit: int = MAX_LINES,
-              past: bool = False) -> list[Match]:
+    def match(self, text: str, *, on: date, member_parts: Iterable[str] = (), past: bool = False,
+              asked: Iterable[str] = ()) -> list[Match]:
+        """`text` 碰到的詞。`asked`：這句在問的詞（`asked_terms` 抽出來的）；寫法正好是它（不分大小寫）就算碰到、不看
+        字界，群友名字的那個寫法照樣先濾掉。"""
         lowered = (text or "").lower()
         parts = list(member_parts)
+        asking = {word.lower() for word in asked}
         found: list[Match] = []
         for entries in self._by_term.values():
             first = entries[0]
@@ -300,17 +329,21 @@ class KnowledgeIndex:
             hits = [n for n in needles if n.lower() in lowered]
             if not hits:
                 continue
-            ok = [n for n in hits if _found(lowered, n.lower(), strict=_strict(n, first.full_match))]
+            # 在問的就是這個寫法：問句已經把它切出來，「翻模是什麼」的「翻模」後面緊接「是」也算。其他的照字界；
+            # 只有一個字的寫法（數字、單字）到處都是，自己碰到不算
+            ok = [n for n in hits if n.lower() in asking
+                  or (len(n) > 1 and _found(lowered, n.lower(), strict=_strict(n, first.full_match)))]
             # 短詞沒有字界：同一個詞的別的寫法也出現在這句才算（設了完整比對的不放寬）。只差大小寫的是同一個寫法：
-            # 比對本來就不分大小寫，「PY」「py」兩個別名在 python 裡會一起中，不能當成兩種寫法都出現
-            if not ok and not first.full_match and len({h.lower() for h in hits}) >= 2:
+            # 比對本來就不分大小寫，「PY」「py」兩個別名在 python 裡會一起中，不能當成兩種寫法都出現；互相包含的
+            # 寫法也一樣（`_spellings`）
+            if not ok and not first.full_match and len(_spellings(hits)) >= 2:
                 ok = hits
             if ok:
                 picked = self._pick(entries, on, past=past)
                 found.append(Match(term=first.term, needle=ok[0], entry=picked,
                                    others=tuple(e for e in entries if e.sense_id != picked.sense_id)))
         found.sort(key=lambda m: lowered.find(m.needle.lower()))
-        return found[:limit]
+        return found
 
     def entities_in(self, text: str, *, member_parts: Iterable[str] = ()) -> list[int]:
         lowered = (text or "").lower()
@@ -402,6 +435,62 @@ def history_line(match: Match, *, today: date, limit: Optional[int] = None) -> O
     return _fit(f"{match.term} 以前（{_until(latest)}）：", gist(latest.meaning, latest.group_usage, past=True), limit)
 
 
+#: 一段比對的文字從哪裡來：觸發那則（/askai、乾爹串是問題）、它回覆的那則、它之前的訊息。排序先看這個
+FROM_TRIGGER = "trigger"
+FROM_REPLIED = "replied"
+FROM_EARLIER = "earlier"
+_ORIGIN_RANK = {FROM_TRIGGER: 0, FROM_REPLIED: 1, FROM_EARLIER: 2}
+
+
+class Scan(NamedTuple):
+    """要比對的一段：來源（`FROM_*`）、log 裡怎麼稱呼這一則（種類與訊息 id，不放原文）、本文（給模型看的寫法）。
+    `raw`：這一段的 Discord 原文，觸發那則（問題）才用得到：在問哪個詞照它抽，沒給用本文。"""
+    origin: str
+    label: str
+    text: str
+    raw: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Hit:
+    """一個詞在某一段碰到：比對結果、那一段是交進來的第幾段、那一段、在那段的第幾個字、是不是問句在問的那個詞。"""
+    match: Match
+    order: int
+    scan: Scan
+    at: int
+    asked: bool = False
+
+
+def hit_layer(hit: Hit) -> int:
+    """這個詞排在哪一層：P0 是問句在問的那個詞（「X 是什麼／是誰」），P1 觸發那則（/askai、乾爹串是問題），P2 它回覆的
+    那則，P3 之前的訊息。"""
+    if hit.asked:
+        return 0
+    return 1 + _ORIGIN_RANK.get(hit.scan.origin, len(_ORIGIN_RANK))
+
+
+def rank_matches(hits: list[Hit]) -> list[Hit]:
+    """碰到的詞照什麼順序試著放進預算：排前面的先試；同一個詞在幾處都碰到，只算排最前面的那處。
+
+    分層（`hit_layer`，P0～P3）是定案的：先是在問的那個詞，再照來源（觸發那則 → 它回覆的那則 → 之前的訊息），直接提到的
+    優先。同一層裡照交進來的順序（之前的訊息新的在前）、同一段裡照出現的先後：這是暫定的排法，之後要改照別的（類別、
+    熱度、新舊）只換這個函式。"""
+    return sorted(hits, key=lambda h: (hit_layer(h), h.order, h.at))
+
+
+def _asked_keys(scans: list[Scan], member_parts: list[str]) -> set[str]:
+    """觸發那則（或問題）裡在問的詞：沿用收候選的 `asked_terms`，不另寫一套問句比對。小寫，比對詞與別名用。
+    照 Discord 原文抽（`Scan.raw`，沒給才用本文）：`asked_terms` 只認原文的寫法，本文裡提及已經換成名字與尾碼、貼圖接了
+    標記、表情換成描述。一行一行抽：幾則接成一段時，太長不看的只是那一行。問的是群友的名字不算（那個寫法比對時也濾掉）。"""
+    keys: set[str] = set()
+    for scan in scans:
+        if scan.origin != FROM_TRIGGER:
+            continue
+        for line in (scan.raw or scan.text).splitlines():
+            keys.update(found.term.lower() for found in asked_terms(line) if not names_member(found.term, member_parts))
+    return keys
+
+
 class CacheState(NamedTuple):
     """狀態面板看的：手上的清單幾個詞、上次讀成功的時刻、上次讀失敗的原因與時刻（之後讀成功就清掉）。時刻是 `clock()` 的值。"""
     count: int
@@ -486,21 +575,60 @@ def _cache(cache: Optional[KnowledgeCache]) -> KnowledgeCache:
     return _CACHE
 
 
-async def knowledge_lines(text: str, *, now: datetime, member_parts: Iterable[str] = (),
-                          cache: Optional[KnowledgeCache] = None, with_history: bool = False) -> Optional[list[str]]:
-    """每個碰到的詞一行，挑今天有效的那條（只剩結束了的才用舊的、標期間）。`with_history`（/askai）：問題講到以前時挑
-    那時有效的那條，並在主行後面附另一條（`history_line`）；插話、乾爹串不給，不多帶舊的意思。"""
-    if switches.current().knowledge_inject_mode != "on" or not (text or "").strip():
+async def knowledge_lines(text: str | list[Scan], *, now: datetime, member_parts: Iterable[str] = (),
+                          cache: Optional[KnowledgeCache] = None, with_history: bool = False, settings=None,
+                          feature: str = "", raw: Optional[str] = None) -> Optional[list[str]]:
+    """每個碰到的詞一行，挑今天有效的那條（只剩結束了的才用舊的、標期間），照 `rank_matches` 的順序一條條試著放進總預算：
+    放不下的跳過、接著試後面較短的。
+
+    `text` 是一段字（/askai、乾爹串的問題；`raw` 給它的 Discord 原文，幾則接起來的一則一行）或幾段 `Scan`（插話，原文放
+    `Scan.raw`）；同一個詞在幾段都碰到只帶一次。原文只拿來認在問哪個詞（`_asked_keys`），比對照本文。`with_history`
+    （/askai）：問題講到以前時挑那時有效的那條，並在主行後面附另一條（`history_line`），兩行一起算、一起帶或一起不帶；
+    插話、乾爹串不給，不多帶舊的意思。有碰到詞就記一行 INFO：每個詞在哪一層、來自哪一則、帶了沒、沒帶是預算還是重複
+    （不記原文）。`settings` 給字數（沒給照 `KnowledgeJobSettings`）；`feature` 是 log 裡的功能名。"""
+    if switches.current().knowledge_inject_mode != "on":
         return None
+    scans = [Scan(FROM_TRIGGER, "問題", text, raw)] if isinstance(text, str) else list(text)
+    scans = [scan for scan in scans if (scan.text or "").strip()]
+    if not scans:
+        return None
+    s = settings or _day_settings()
     index = await _cache(cache).index()
     today = now.date()
-    on, past = asked_when(text, now) if with_history else (today, False)
-    lines = []
-    for m in index.match(text, on=on, member_parts=member_parts, past=past):
-        lines.append(line_for(m, today=today))
-        extra = history_line(m, today=today) if with_history else None
+    parts = list(member_parts)
+    asked = _asked_keys(scans, parts)
+    hits = []
+    for order, scan in enumerate(scans):
+        on, past = asked_when(scan.text, now) if with_history else (today, False)
+        lowered = scan.text.lower()
+        asking = asked if scan.origin == FROM_TRIGGER else set()      # 在問的詞只在觸發那則（問題）算
+        hits += [Hit(m, order, scan, lowered.find(m.needle.lower()),
+                     asked=any(n.lower() in asking for n in _needles(m.entry)))
+                 for m in index.match(scan.text, on=on, member_parts=parts, past=past, asked=asking)]
+    lines: list[str] = []
+    decisions: list[str] = []
+    seen: set[int] = set()
+    used = 0
+    for hit in rank_matches(hits):
+        where = f"{hit.match.term}（P{hit_layer(hit)}，{hit.scan.label}，"
+        if hit.match.entry.term_id in seen:
+            decisions.append(where + "沒帶：重複）")
+            continue
+        seen.add(hit.match.entry.term_id)
+        own = [line_for(hit.match, today=today, limit=s.inject_line_chars)]
+        extra = history_line(hit.match, today=today, limit=s.inject_line_chars) if with_history else None
         if extra:
-            lines.append(extra)
+            own.append(extra)
+        cost = sum(len(line) for line in own)
+        if used + cost > s.inject_budget_chars:
+            decisions.append(where + f"沒帶：預算，{cost} 字）")
+            continue
+        used += cost
+        lines += own
+        decisions.append(where + f"帶了，{cost} 字）")
+    if decisions:
+        logger.info("夜間資料庫%s：預算 %d 字用了 %d 字；%s", f"（{feature}）" if feature else "", s.inject_budget_chars,
+                    used, "；".join(decisions))
     return lines or None
 
 
@@ -1013,7 +1141,7 @@ class NightItem(BaseModel):
     `skip_kind`：skip 的是判定不用寫（not_worth：一般詞、大家都知道的、指某位群友、政治）還是查不到、拿不準（not_found）；
     沒寫的當 not_found（再查的間隔比較短）。`changed`：只對到期重查（v）有意義，意思沒變（same）或變了、多了新用法
     （changed）；沒寫的當 same。`group_usage` 不分 kind 都照收：寫什麼、什麼時候留空由工作說明管，白天解釋排在它前面。
-    `aliases` 裡不到兩個字的丟掉、這一項照樣收：留著只會在別名檢查撞到別的詞。"""
+    `aliases` 裡不到兩個字的丟掉、這一項照樣收：一個字的寫法白天不單獨算，留著只會在別名檢查撞到別的詞。"""
     model_config = ConfigDict(extra="ignore")
     ref: str = Field(pattern=r"^[cdv]\d{1,3}$")
     decision: Literal["write", "skip", "unchecked"]

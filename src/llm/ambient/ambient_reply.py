@@ -1797,7 +1797,7 @@ class _Inputs:
     today: str = ""
     # 被點名時：這個頻道最近群友自己刪掉的訊息與前後文（有人問才講）
     deleted_messages: Optional[list] = None
-    knowledge: Optional[list] = None          # 夜間資料庫：訊息本文碰到的詞的可信解釋
+    knowledge: Optional[list] = None          # 夜間資料庫：觸發那則、它回覆的、之前兩則碰到的詞的可信解釋
     # 觸發那則之後補抓的訊息（含前面那行說明）；送給模型時接在 chat_context 後面
     later_lines: Optional[list] = None
     # 只給 debug 摘要用的計數
@@ -1805,14 +1805,37 @@ class _Inputs:
     memory_count: int = 0
 
 
-async def _knowledge_for(message: discord.Message, text: str) -> Optional[list[str]]:
-    """觸發那則的本文碰到夜間資料庫的詞：回可信解釋的幾行（開關關著、沒碰到回 None）。群友的名字不算詞。"""
-    if not text:
-        return None
+#: 夜間資料庫的條目除了觸發那則與它回覆的那則，再往前比對幾則（她自己的不算）
+_KNOWLEDGE_EARLIER = 2
+
+
+def _knowledge_scans(message: discord.Message, text: str, replied: Optional[discord.Message],
+                     earlier: list[discord.Message]) -> list:
+    """要比對夜間資料庫的幾段，照順序：觸發那則、它回覆的那則、它之前 `_KNOWLEDGE_EARLIER` 則（`earlier` 是讀到的聊天紀錄，
+    新的在前；她自己的不算，回覆的那則已經比過就不再比）。都是手上已經有的訊息，不為了這個再讀 Discord。觸發那則另附
+    Discord 原文：`text` 裡 @ 已經換成名字與尾碼、表情換成描述，在問哪個詞要照原文認。"""
+    ak = ambient_knowledge
+    scans = [ak.Scan(ak.FROM_TRIGGER, f"觸發那則 {message.id}", text, message.content)]
+    seen = {message.id}
+    if replied is not None:
+        scans.append(ak.Scan(ak.FROM_REPLIED, f"回覆的那則 {replied.id}", semantic_message_text(replied)))
+        seen.add(replied.id)
+    self_id = _self_id(message.guild)
+    before = [m for m in earlier if m.id != message.id and m.author.id != self_id][:_KNOWLEDGE_EARLIER]
+    scans += [ak.Scan(ak.FROM_EARLIER, f"前 {i} 則 {m.id}", semantic_message_text(m))
+              for i, m in enumerate(before, start=1) if m.id not in seen]
+    return scans
+
+
+async def _knowledge_for(message: discord.Message, text: str, replied: Optional[discord.Message],
+                         earlier: list[discord.Message]) -> Optional[list[str]]:
+    """觸發那則、它回覆的那則、之前幾則碰到夜間資料庫的詞：回可信解釋的幾行（開關關著、沒碰到回 None）。比哪幾則見
+    `_knowledge_scans`；同一個詞只帶一次、排序與總字數在 `ambient_knowledge`。群友的名字不算詞。"""
     from llm.persona.member_names import member_names_from_guild, name_parts
     try:
         parts = name_parts(name for names in member_names_from_guild(message.guild).values() for name in names)
-        return await ambient_knowledge.knowledge_lines(text, now=datetime.now(APP_TZ), member_parts=parts)
+        return await ambient_knowledge.knowledge_lines(_knowledge_scans(message, text, replied, list(earlier)),
+                                                       now=datetime.now(APP_TZ), member_parts=parts, feature="插話")
     except Exception as exc:  # 邊界：資料庫的事不擋插話
         logger.warning("ambient 夜間資料庫比對失敗：%s", exc)
         return None
@@ -2128,8 +2151,9 @@ async def _gather_inputs(
         message.guild, message.channel, tz=APP_TZ,
         asked=[stripped, replied_to_text, *(chat_context or [])[-_DELETED_ASK_LINES:]],
     ) if directed else None)
-    # 夜間資料庫：只比觸發那則的本文（不比名字）；碰到群友名字的詞不算
-    knowledge = await _knowledge_for(message, stripped)
+    # 夜間資料庫：比觸發那則、它回覆的那則、之前兩則的本文（不比名字）；碰到群友名字的詞不算。`newest` 是觸發那則
+    # 之前的聊天紀錄（補抓的與觸發那則本身是之後才加進 thread_map 的）
+    knowledge = await _knowledge_for(message, stripped, replied_msg, newest)
 
     return _Inputs(
         trace_id=trace_id, system_prompt=system_prompt, prompt_text=prompt_text,
