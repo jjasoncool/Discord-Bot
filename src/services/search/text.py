@@ -9,7 +9,8 @@
 - `page_text(data, content_type, cut=)`：抓回來的網頁（位元組）→（標題, 內文）；去掉腳本、導覽列、側欄、頁首頁尾這類
   不是內文的部分。
 - `read_page(session, url, settings=)` → `WebPage`：讀一頁外人寫的網址（標頭、大小上限、時限、解碼都是這一份）；
-  `READABLE_TYPES` 收的內容類型。
+  `READABLE_TYPES` 收的內容類型。維基百科、萌娘百科、Fandom 的條目改讀它們的 MediaWiki API（`wiki_api(url)` → `WikiApi`
+  或 None：打哪個 api.php、帶什麼參數；`wiki_headers(settings)`：表明身分的識別字串）。
 - `normalize(text)`／`bigram_tokens(text)`／`normalizer_id()`／`has_chinese_converter()`：索引與查詢共用的正規化與切詞。
 
 規則：
@@ -17,16 +18,31 @@
 - `html_to_text` 的輸出會進索引（內容雜湊跟著它算），改它等於整份公告重建；外部網頁要多拿掉的部分加在 `page_text`。
 - 讀網頁只有 `read_page` 一份：Hermes 用讀網頁工具讀到的頁面，夜間程式核對引文時要拿到同一份內文（同樣的標頭、上限、
   解碼與抽內文），兩邊各寫一份的話，一邊讀得到的引文另一邊會對不上。網址的群友名字檢查留給呼叫端（兩邊拿到的名字不同）。
+- 走 API 的頁面回的 `WebPage.url` 是原本的頁面網址（不是 api.php）：夜間核對照它數幾個不同網站、搜尋摘要的備援照它對網址。
+  API 讀不到就照實回種類，不退回瀏覽器標頭再試一次。同一個行程對每個站最多同時 `SearchSettings.wiki_max_connections` 個連線。
+
+例外與決策：
+- 這三個站用瀏覽器標頭讀一定被擋（維基照識別字串回 429、萌娘與 Fandom 的頁面在 Cloudflare 的驗證後面回 403），API
+  對表明身分的自動程式開放；假裝瀏覽器去打 API 反而被維基擋。維基與 Fandom 讀 `action=parse`（整頁 HTML）；萌娘不給
+  未登入的程式用它，改讀 TextExtracts 的 `prop=extracts`（表格、資訊框會被它拿掉）。認不出是哪個條目的網址（首頁、特殊頁、
+  差異、編輯、歷史）照一般網頁讀。
+- 中文站照網址指定的字形變體讀，沒指定讀台灣正體：給模型讀的是繁體；引文比對兩邊都先 `normalize` 簡轉繁，不受變體影響。
+- API 的回應是 JSON，讀到大小上限被截斷時整份解析不了：只取條目 HTML 讀到的那段（`_salvage`），跟一般網頁只讀前段
+  同一個道理，長條目的內文在前面。
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import unicodedata
+import weakref
 from dataclasses import dataclass
 from functools import lru_cache
+from html import escape
 from typing import Any, Collection, Optional
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
 from bs4.dammit import EncodingDetector
@@ -154,8 +170,12 @@ class WebPage:
 async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -> WebPage:
     """讀一頁外人寫的網址：瀏覽器標頭、只讀前 `webpage_max_bytes`（網頁的內文多半在前面）、整次與兩段資料之間的時限
     （`SearchSettings`），再照 `page_text` 抽內文（解析丟執行緒：大網頁要算一兩秒）。`session` 用
-    `safe_fetch.public_only_session()` 開：只連公開網路、每一跳都檢查。"""
+    `safe_fetch.public_only_session()` 開：只連公開網路、每一跳都檢查。維基百科、萌娘百科、Fandom 的條目改讀 API
+    （`wiki_api`），上限、時限、抽內文同一套。"""
     settings = settings or SEARCH_SETTINGS
+    api = wiki_api(url)
+    if api is not None:
+        return await _read_wiki(session, url, api, settings)
     got = await fetch(session, url, max_bytes=settings.webpage_max_bytes, timeout=settings.webpage_timeout_seconds,
                       read_timeout=settings.webpage_read_timeout_seconds, headers=browser_headers(accept=PAGE_ACCEPT),
                       truncate=True)
@@ -168,6 +188,203 @@ async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -
     title, text = await asyncio.to_thread(page_text, got.data, got.content_type,
                                           cut=len(got.data) >= settings.webpage_max_bytes)
     return WebPage(final, title, text)
+
+
+# ---------- 維基百科、萌娘百科、Fandom：讀 MediaWiki API ----------
+
+_WIKIPEDIA_HOST = re.compile(r"([a-z][a-z0-9-]*)\.(?:m\.)?wikipedia\.org")
+_MOEGIRL_HOSTS = frozenset({"zh.moegirl.org.cn", "mzh.moegirl.org.cn"})
+_FANDOM_HOST = re.compile(r"([a-z0-9][a-z0-9-]*)\.fandom\.com")
+#: 主機名稱的第一段是這些的不是哪個語言或哪個 wiki（入口網站、Fandom 的公司網站）
+_NOT_A_WIKI = frozenset({"www", "m"})
+#: Fandom 非英文版的網址前面多一段語言（`/zh/wiki/標題`、`/pt-br/index.php`），API 也在那一段底下
+_FANDOM_LANGUAGE = re.compile(r"/([a-z]{2,3}(?:-[a-z0-9]+)?)(/(?:wiki/.*|index\.php))", re.DOTALL)
+#: 中文站的字形變體：網址開頭（`/zh-tw/標題`）或 `?variant=`
+_ZH_VARIANTS = frozenset({"zh", "zh-hans", "zh-hant", "zh-cn", "zh-hk", "zh-mo", "zh-my", "zh-sg", "zh-tw"})
+_VARIANT_PATH = re.compile(r"/(zh(?:-[a-z]+)?)/(.+)", re.DOTALL)
+_DEFAULT_VARIANT = "zh-tw"
+#: 特殊頁（搜尋、最近更改這類程式產生的頁）沒有條目可讀，API 也不給
+_SPECIAL_NAMESPACES = frozenset({"special", "特殊", "特別", "spezial", "spécial", "especial", "media", "媒體", "媒体"})
+_WIKI_CLIENT = "DiscordBotWebReader/1.0"
+#: API 回這些錯誤＝這一頁不存在
+_WIKI_GONE = frozenset({"missingtitle", "nosuchpageid", "nosuchrevid", "invalidtitle", "pagecannotexist"})
+#: 這些是暫時的：請求太多、資料庫同步落後、維護中
+_WIKI_RETRY = frozenset({"ratelimited", "maxlag", "readonly"})
+
+
+@dataclass(frozen=True)
+class WikiApi:
+    """一頁條目改讀 API：`site` 是限制同時連線數用的站名，`url` 是 api.php 加上參數，`field` 是回應裡放條目 HTML 的
+    欄位（`text`：`action=parse`；`extract`：TextExtracts 的 `prop=extracts`）。"""
+    site: str
+    url: str
+    field: str = "text"
+
+
+def wiki_api(url: str) -> Optional[WikiApi]:
+    """維基百科、萌娘百科、Fandom 的條目網址 → 讀它的 MediaWiki API。
+    收 `/wiki/標題`、變體路徑 `/zh-tw/標題`、`index.php?title=`、`?curid=`（頁面 id）、`?oldid=`（某一版）、手機版主機；
+    百分比編碼解開、`#` 後面不看、`_` 當空白。其他網址與認不出是哪個條目的（首頁、特殊頁、差異、編輯、歷史）回 None。
+    萌娘百科不給未登入的程式用 `action=parse`（回 action-notallowed），條目內文只開放 TextExtracts，改讀 `prop=extracts`
+    （表格、資訊框這類它會拿掉）；`converttitles` 讓繁體寫的標題也找得到簡體存的條目。"""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    query = parse_qs(parts.query)
+    if "diff" in query or query.get("action", ["view"])[-1] != "view":
+        return None
+    path = unquote(parts.path)
+    wikipedia, fandom = _WIKIPEDIA_HOST.fullmatch(host), _FANDOM_HOST.fullmatch(host)
+    if wikipedia and wikipedia.group(1) not in _NOT_A_WIKI:
+        lang = wikipedia.group(1)
+        site, api, article, index, chinese = ("wikipedia", f"https://{lang}.wikipedia.org/w/api.php", "/wiki/",
+                                              "/w/index.php", lang == "zh")
+    elif host in _MOEGIRL_HOSTS:
+        site, api, article, index, chinese = "moegirl", "https://zh.moegirl.org.cn/api.php", "/", "/index.php", True
+    elif fandom and fandom.group(1) not in _NOT_A_WIKI:
+        language = _FANDOM_LANGUAGE.fullmatch(path)
+        lang = language.group(1) if language else ""
+        path = language.group(2) if language else path
+        base = f"https://{host}" + (f"/{lang}" if lang else "")
+        site, api, article, index, chinese = "fandom", f"{base}/api.php", "/wiki/", "/index.php", lang[:2] == "zh"
+    else:
+        return None
+    variant = (query.get("variant") or [""])[-1].lower()
+    curid, oldid, title = (query.get("curid") or [""])[-1], (query.get("oldid") or [""])[-1], ""
+    if not oldid.isdigit() and not curid.isdigit():
+        variant_path = _VARIANT_PATH.fullmatch(path) if chinese else None
+        if path == index:
+            title = (query.get("title") or [""])[-1]
+        elif variant_path and variant_path.group(1) in _ZH_VARIANTS:
+            variant, title = variant or variant_path.group(1), variant_path.group(2)
+        elif path.startswith(article):
+            title = path[len(article):]
+        else:
+            return None
+        title = title.replace("_", " ").strip()
+        namespace = title.split(":", 1)[0].strip().lower() if ":" in title else ""
+        if not title or namespace in _SPECIAL_NAMESPACES or title.split("/", 1)[0].endswith(".php"):
+            return None
+    if site == "moegirl":
+        field = "extract"
+        params = {"action": "query", "format": "json", "formatversion": "2", "prop": "extracts", "redirects": "1",
+                  "converttitles": "1"}
+        params.update({"revids": oldid} if oldid.isdigit() else {"pageids": curid} if curid.isdigit()
+                      else {"titles": title})
+    else:
+        field = "text"
+        params = {"action": "parse", "format": "json", "formatversion": "2", "prop": "text|displaytitle",
+                  "disableeditsection": "1", "disabletoc": "1", "disablelimitreport": "1"}
+        params.update({"oldid": oldid} if oldid.isdigit() else {"pageid": curid, "redirects": "1"} if curid.isdigit()
+                      else {"page": title, "redirects": "1"})
+    if chinese:
+        params["variant"] = variant if variant in _ZH_VARIANTS else _DEFAULT_VARIANT
+    return WikiApi(site, f"{api}?{urlencode(params)}", field)
+
+
+@lru_cache(maxsize=1)
+def _aiohttp_version() -> str:
+    from importlib.metadata import version
+    return version("aiohttp")
+
+
+def wiki_headers(settings: Optional[Any] = None) -> dict[str, str]:
+    """打這幾個站的 API 用的標頭：老實寫是自動程式、留聯絡網址與程式庫（Wikimedia 的識別字串規定）。"""
+    settings = settings or SEARCH_SETTINGS
+    agent = (f"{_WIKI_CLIENT} ({settings.webpage_contact_url}; personal hobby bot, low volume) "
+             f"aiohttp/{_aiohttp_version()}")
+    return {"User-Agent": agent, "Accept": "application/json"}
+
+
+#: 每個 event loop 一組、每個站一個（測試每個用例各有自己的 loop，綁在別的 loop 上的號誌不能用）
+_wiki_slots: "weakref.WeakKeyDictionary[Any, dict[str, asyncio.Semaphore]]" = weakref.WeakKeyDictionary()
+
+
+def _wiki_slot(site: str, limit: int) -> asyncio.Semaphore:
+    slots = _wiki_slots.setdefault(asyncio.get_running_loop(), {})
+    if site not in slots:
+        slots[site] = asyncio.Semaphore(max(1, limit))
+    return slots[site]
+
+
+async def _read_wiki(session: Any, url: str, api: WikiApi, settings: Any) -> WebPage:
+    """打 API 讀一頁條目；回的網址是原本的頁面網址。讀不到照實回，不退回瀏覽器標頭：那條路一定被擋，多打一次只更像惡意程式。"""
+    async with _wiki_slot(api.site, settings.wiki_max_connections):
+        got = await fetch(session, api.url, max_bytes=settings.webpage_max_bytes,
+                          timeout=settings.webpage_timeout_seconds, read_timeout=settings.webpage_read_timeout_seconds,
+                          headers=wiki_headers(settings), truncate=True)
+    if got.data is None:
+        return WebPage(url, kind=got.kind or "retry", reason=f"API {got.reason}")
+    return await asyncio.to_thread(_wiki_page, url, got.data, api.field,
+                                   len(got.data) >= settings.webpage_max_bytes)
+
+
+def _wiki_page(url: str, data: bytes, field: str, cut: bool) -> WebPage:
+    """API 的回應 → `WebPage`：條目的 HTML 包成一頁交給 `page_text`，跟一般網頁同一套抽內文。"""
+    try:
+        body = json.loads(data)
+    except ValueError:
+        salvaged = _salvage(data, field) if cut else None
+        # 沒截斷卻不是 JSON：多半是擋自動程式的驗證頁
+        heading, content, kind, reason = salvaged or ("", "", "too_big" if cut else "refused", "API 回的不是 JSON")
+    else:
+        heading, content, kind, reason = _wiki_content(body, field)
+    if kind:
+        return WebPage(url, kind=kind, reason=reason)
+    document = (f"<html><head><title>{escape(heading)}</title></head>"
+                f"<body><main>{content}</main></body></html>")
+    title, text = page_text(document.encode("utf-8", errors="replace"), "text/html; charset=utf-8")
+    return WebPage(url, title, text)
+
+
+def _wiki_content(body: Any, field: str) -> tuple[str, str, str, str]:
+    """解析過的 API 回應 →（標題, 條目 HTML, 讀不到的種類, 原因）；讀得到時種類是空的。"""
+    if not isinstance(body, dict):
+        return "", "", "refused", "API 回的不是條目內容"
+    error = body.get("error")
+    if isinstance(error, dict):
+        code = str(error.get("code") or "")
+        kind = ("gone" if code in _WIKI_GONE
+                else "retry" if code in _WIKI_RETRY or code.startswith("internal_api_error") else "refused")
+        return "", "", kind, f"API {code}"
+    heading = ""
+    if field == "text":
+        found = body.get("parse")
+        if isinstance(found, dict):
+            # displaytitle 是 HTML、照變體轉過字形；title 是存的寫法（中文站可能是簡體）
+            heading = BeautifulSoup(str(found.get("displaytitle") or ""), "html.parser").get_text()
+    else:
+        pages = body.get("query", {}).get("pages") if isinstance(body.get("query"), dict) else None
+        found = pages[0] if isinstance(pages, list) and pages and isinstance(pages[0], dict) else None
+        if found is not None and (found.get("missing") or found.get("invalid")):
+            return "", "", "gone", "API missing"
+    if not isinstance(found, dict) or not isinstance(found.get(field), str):
+        return "", "", "refused", "API 沒回條目內容"
+    return heading or str(found.get("title") or ""), found[field], "", ""
+
+
+def _salvage(data: bytes, field: str) -> Optional[tuple[str, str, str, str]]:
+    """讀到大小上限被截斷、整份解析不了的 API 回應 → 標題與條目 HTML 讀到的那段（同 `_wiki_content` 的形狀）；找不到
+    那個欄位回 None。字串裡的引號都跳脫過，`"欄位":"` 只會是欄位名稱。截在跳脫字元中間（`\\`、`\\u00`）的往前退幾個字再解。"""
+    key = f'"{field}":"'.encode()
+    start = data.find(key)
+    if start < 0:
+        return None
+    raw = _drop_partial_tail(data[start + len(key):]).decode("utf-8", errors="ignore")
+    decoder = json.JSONDecoder()
+    # 第一個：條目 HTML 已經讀完、截在後面的欄位；其餘：截在條目 HTML 裡，補上結尾的引號
+    for candidate in ['"' + raw] + ['"' + raw[:len(raw) - back] + '"' for back in range(6)]:
+        try:
+            content, _ = decoder.raw_decode(candidate)
+        except ValueError:
+            continue
+        titles = re.findall(r'"title":("(?:[^"\\]|\\.)*")', data[:start].decode("utf-8", errors="ignore"))
+        return (json.loads(titles[-1]) if titles else ""), content, "", ""
+    return None
 
 
 def _drop_partial_tail(data: bytes) -> bytes:

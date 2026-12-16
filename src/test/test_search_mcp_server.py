@@ -3,14 +3,16 @@
 守的底線：
   - 情報只開 `search`、`fetch` 兩個工具：工具少模型才選得準，加來源不加工具
   - 讀網頁只抓公開網路的網址、只走 `safe_fetch`；搜尋的查詢字、讀網頁的網址有群友名字照設定記下或擋
+  - 維基、萌娘、Fandom 的條目改讀 API：表明身分的識別字串、回原本的頁面網址、讀不到不退回瀏覽器標頭、每站限同時連線數
   - Claude 網搜備援只在 SearXNG 壞了才經 bot 的轉送打，只認 search-mcp 專用的金鑰（通知的共用密鑰不算）
   - 查詢字、原句、網址只記在 DEBUG：乾爹串經 Hermes 查的字也從這裡過，不進正式的 log
   - 常駐模式只接受本機與 docker 服務名稱的 Host（防 DNS rebinding）
 
-同檔另有參數錯回可讀的原因、讀全文分頁提示、網頁轉文字、停機等待幾組。
+同檔另有參數錯回可讀的原因、讀全文分頁提示、網頁轉文字、API 回應截斷時留下讀到的那段、停機等待幾組。
 網路與 Claude 是假的，索引建在暫存資料夾。
 """
 
+import asyncio
 import contextlib
 import json
 import os
@@ -19,6 +21,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
@@ -468,6 +471,237 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(mcp_server.logger, "DEBUG") as logs, self.assertRaises(ToolError):
             await self.read("https://secret.example/gone")
         assert_only_in_debug(self, logs.records, ["secret.example"], summary="讀不到")
+
+
+#: 維基的 `action=parse` 回的條目 HTML：樣式要拿掉、資訊框的格子各一行
+ARTICLE = ('<div class="mw-content-ltr mw-parser-output" lang="zh-Hant-TW"><style>.infobox{color:red}</style>'
+           '<table class="infobox"><tr><th>開發商</th><td>庫洛遊戲</td></tr></table>\n'
+           '<p><b>鳴潮</b>是一款開放世界動作遊戲。</p>\n<h2>角色</h2><p>漂泊者是主角。</p></div>')
+ARTICLE_TEXT = "開發商\n庫洛遊戲\n鳴潮是一款開放世界動作遊戲。\n角色\n漂泊者是主角。"
+CONTACT = "https://github.com/jjasoncool/"
+
+
+def parse_reply(html=ARTICLE, title="鸣潮", displaytitle='<span class="mw-page-title-main">鳴潮</span>') -> bytes:
+    """照真的回應的欄位順序（title、pageid、redirects、text、displaytitle）與緊湊寫法組一份 `action=parse` 的回應。"""
+    return json.dumps({"parse": {"title": title, "pageid": 8310627, "redirects": [], "text": html,
+                                 "displaytitle": displaytitle}}, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def api_reply(body) -> Fetched:
+    data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    return Fetched(data, status=200, content_type="application/json; charset=utf-8",
+                   final_url="https://zh.wikipedia.org/w/api.php?action=parse")
+
+
+def api_query(url: str) -> tuple[str, dict]:
+    """api.php 的網址 →（主機與路徑, 參數）。"""
+    parts = urlsplit(url)
+    return parts.netloc + parts.path, {k: v[-1] for k, v in parse_qs(parts.query).items()}
+
+
+class WikiApiTests(unittest.IsolatedAsyncioTestCase):
+    """維基百科、萌娘百科、Fandom 的條目改讀 MediaWiki API（`services.search.text.wiki_api`／`read_page`）。"""
+
+    def setUp(self):
+        from services.search import text as text_module
+
+        self.text = text_module
+        self.fetched = []
+        self.reply = api_reply(parse_reply())
+
+        async def fake_fetch(session, url, **kwargs):
+            self.fetched.append((url, kwargs))
+            return self.reply
+
+        for patcher in (mock.patch.object(text_module, "fetch", side_effect=fake_fetch),
+                        mock.patch.object(mcp_server, "public_only_session", FakeSession),
+                        mock.patch.object(mcp_server, "exported_name_parts", lambda: [])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def read(self, url, settings=None):
+        return await self.text.read_page(object(), url, settings=settings)
+
+    def test_article_urls_map_to_their_sites_api(self):
+        wiki = "zh.wikipedia.org/w/api.php"
+        cases = {
+            # 百分比編碼解開、# 後面不看；沒指定變體讀台灣正體
+            "https://zh.wikipedia.org/wiki/%E9%B3%B4%E6%BD%AE#角色": (wiki, {"page": "鳴潮", "variant": "zh-tw"}),
+            # 手機版改打一般版的 API；變體照網址；_ 當空白
+            "https://zh.m.wikipedia.org/zh-hant/鳴潮_(遊戲)": (wiki, {"page": "鳴潮 (遊戲)", "variant": "zh-hant"}),
+            "https://zh.wikipedia.org/w/index.php?title=鳴潮&variant=zh-hk": (wiki, {"page": "鳴潮", "variant": "zh-hk"}),
+            "https://zh.wikipedia.org/w/index.php?curid=8310627": (wiki, {"pageid": "8310627"}),
+            "https://zh.wikipedia.org/w/index.php?title=鳴潮&oldid=55": (wiki, {"oldid": "55"}),
+            # 路徑裡的 + 是字（查詢字串裡的才是空白）；英文版不帶變體
+            "https://en.wikipedia.org/wiki/C%2B%2B": ("en.wikipedia.org/w/api.php", {"page": "C++", "variant": None}),
+            "https://wutheringwaves.fandom.com/wiki/Rover": ("wutheringwaves.fandom.com/api.php",
+                                                             {"page": "Rover", "variant": None}),
+            "https://wutheringwaves.fandom.com/zh/wiki/漂泊者": ("wutheringwaves.fandom.com/zh/api.php",
+                                                             {"page": "漂泊者", "variant": "zh-tw"}),
+            "https://genshin.fandom.com/pt-br/index.php?title=Paimon": ("genshin.fandom.com/pt-br/api.php",
+                                                                        {"page": "Paimon"}),
+        }
+        for url, (endpoint, expected) in cases.items():
+            with self.subTest(url=url):
+                api = self.text.wiki_api(url)
+                self.assertIsNotNone(api)
+                where, params = api_query(api.url)
+                self.assertEqual(where, endpoint)
+                self.assertEqual((params["action"], params["format"], params["formatversion"]), ("parse", "json", "2"))
+                self.assertEqual({k: params.get(k) for k in expected}, expected)
+                self.assertEqual(api.field, "text")
+
+    def test_moegirl_reads_text_extracts_with_title_conversion(self):
+        # 萌娘不給未登入的程式用 action=parse；繁體寫的標題要找得到簡體存的條目
+        moe = "zh.moegirl.org.cn/api.php"
+        cases = {"https://zh.moegirl.org.cn/鸣潮": {"titles": "鸣潮", "variant": "zh-tw"},
+                 "https://mzh.moegirl.org.cn/zh-tw/鳴潮": {"titles": "鳴潮", "variant": "zh-tw"},
+                 "https://zh.moegirl.org.cn/index.php?title=初音未来&variant=zh-hk": {"titles": "初音未来", "variant": "zh-hk"},
+                 "https://zh.moegirl.org.cn/index.php?curid=42": {"pageids": "42"}}
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                api = self.text.wiki_api(url)
+                where, params = api_query(api.url)
+                self.assertEqual((where, api.site, api.field), (moe, "moegirl", "extract"))
+                self.assertEqual((params["action"], params["prop"], params["converttitles"]), ("query", "extracts", "1"))
+                self.assertEqual({k: params.get(k) for k in expected}, expected)
+
+    async def test_urls_that_are_not_articles_are_read_as_ordinary_pages(self):
+        others = ("https://zh.wikipedia.org/wiki/Special:Search?search=x", "https://zh.wikipedia.org/wiki/特殊:最近更改",
+                  "https://zh.wikipedia.org/w/index.php?title=X&action=edit",
+                  "https://zh.wikipedia.org/w/index.php?title=X&action=history",
+                  "https://zh.wikipedia.org/w/index.php?title=X&diff=1&oldid=2", "https://www.wikipedia.org/",
+                  "https://zh.wikipedia.org/", "https://zh.moegirl.org.cn/", "https://zh.moegirl.org.cn/api.php",
+                  "https://www.fandom.com/wiki/X", "https://wutheringwaves.fandom.com/f/p/123",
+                  "https://example.com/wiki/X", "https://zh.wikipedia.org.example.com/wiki/X")
+        for url in others:
+            with self.subTest(url=url):
+                self.assertIsNone(self.text.wiki_api(url))
+        self.reply = Fetched(PAGE.encode("utf-8"), status=200, content_type="text/html; charset=utf-8",
+                             final_url="https://zh.wikipedia.org/wiki/Special:Search?search=x")
+        await self.read(others[0])
+        ((url, kwargs),) = self.fetched
+        self.assertEqual(url, others[0])
+        self.assertIn("Mozilla/5.0", kwargs["headers"]["User-Agent"], "照一般網頁讀（瀏覽器標頭）")
+
+    async def test_the_api_is_read_with_an_honest_agent_and_the_page_url_is_kept(self):
+        url = "https://zh.m.wikipedia.org/wiki/%E9%B3%B4%E6%BD%AE#角色"
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            page = (await mcp_server.server.call_tool(READ_WEBPAGE_TOOL, {"url": url})).structured_content
+        # 夜間核對照這個網址數幾個網站、搜尋摘要的備援照它對網址：不能是 api.php
+        self.assertEqual((page["url"], page["title"], page["text"]), (url, "鳴潮", ARTICLE_TEXT))
+        ((api, kwargs),) = self.fetched
+        self.assertEqual(api_query(api)[0], "zh.wikipedia.org/w/api.php")
+        agent = kwargs["headers"]["User-Agent"]
+        self.assertNotIn("Mozilla", agent, "假裝瀏覽器的識別字串會被維基擋")
+        self.assertIn(CONTACT, agent)
+        self.assertIn("bot", agent.lower())
+        self.assertEqual(kwargs["headers"]["Accept"], "application/json")
+        self.assertEqual(SEARCH_SETTINGS.webpage_contact_url, CONTACT)
+        self.assertEqual((kwargs["max_bytes"], kwargs["timeout"], kwargs["read_timeout"], kwargs["truncate"]),
+                         (SEARCH_SETTINGS.webpage_max_bytes, SEARCH_SETTINGS.webpage_timeout_seconds,
+                          SEARCH_SETTINGS.webpage_read_timeout_seconds, True), "上限與時限跟一般網頁同一份")
+        self.assertNotIn("allowed", kwargs, "每一跳照預設的 public_url 檢查")
+
+    async def test_the_article_goes_through_page_text_off_the_event_loop(self):
+        # 夜間核對與讀網頁工具都經 read_page，抽內文要跟一般網頁同一套
+        calls, real = [], self.text.page_text
+
+        def record(data, *args, **kwargs):
+            calls.append((data, threading.get_ident()))
+            return real(data, *args, **kwargs)
+
+        with mock.patch.object(self.text, "page_text", record):
+            page = await self.read("https://zh.wikipedia.org/wiki/鳴潮")
+        self.assertEqual(page.text, ARTICLE_TEXT)
+        ((data, thread),) = calls
+        self.assertIn(ARTICLE.encode("utf-8"), data)
+        self.assertNotEqual(thread, threading.get_ident())
+
+    async def test_moegirl_extracts_are_read_and_missing_pages_are_gone(self):
+        extract = "<p>《鳴潮》是由庫洛遊戲開發的一款開放世界動作遊戲。</p>\n<h2>角色</h2><p>漂泊者</p>"
+        self.reply = api_reply({"batchcomplete": True, "query": {
+            "pages": [{"pageid": 1, "ns": 0, "title": "鸣潮", "extract": extract}]}})
+        page = await self.read("https://zh.moegirl.org.cn/zh-tw/鳴潮")
+        self.assertEqual((page.url, page.kind, page.title, page.text),
+                         ("https://zh.moegirl.org.cn/zh-tw/鳴潮", "", "鸣潮",
+                          "《鳴潮》是由庫洛遊戲開發的一款開放世界動作遊戲。\n角色\n漂泊者"))
+        self.reply = api_reply({"batchcomplete": True, "query": {"pages": [{"ns": 0, "title": "X", "missing": True}]}})
+        self.assertEqual((await self.read("https://zh.moegirl.org.cn/X")).kind, "gone")
+
+    async def test_failures_map_to_kinds_without_falling_back_to_browser_headers(self):
+        def error(code):
+            return api_reply({"error": {"code": code, "info": "…"}, "servedby": "mw1"})
+
+        cases = (
+            (error("missingtitle"), "gone"), (error("nosuchpageid"), "gone"), (error("invalidtitle"), "gone"),
+            (error("ratelimited"), "retry"), (error("maxlag"), "retry"),
+            (error("internal_api_error_DBQueryError"), "retry"),
+            (Fetched(None, "HTTP 429", "retry", 429), "retry"), (Fetched(None, "HTTP 503", "retry", 503), "retry"),
+            (Fetched(None, "TimeoutError", "retry"), "retry"),
+            # 不給未登入的程式用、回驗證頁：再試也一樣
+            (error("action-notallowed"), "refused"),
+            (Fetched(b"<html>Just a moment...</html>", status=200, content_type="text/html"), "refused"),
+            (api_reply({"batchcomplete": True}), "refused"),
+        )
+        url = "https://zh.wikipedia.org/wiki/鳴潮"
+        for reply, kind in cases:
+            self.reply, self.fetched[:] = reply, []
+            with self.subTest(reason=reply.reason or reply.data[:40]):
+                page = await self.read(url)
+                self.assertEqual((page.url, page.kind, page.text), (url, kind, ""))
+                self.assertTrue(page.reason.startswith("API "), page.reason)
+                # 瀏覽器標頭那條一定被擋，多打一次只更像惡意程式
+                ((api, kwargs),) = self.fetched
+                self.assertIn("api.php", api)
+                self.assertNotIn("Mozilla", kwargs["headers"]["User-Agent"])
+
+    async def test_a_reply_cut_at_the_size_limit_keeps_what_was_read(self):
+        # 截在跳脫字元（\"、\\、\n）中間、中文字的半個位元組裡都要解得出前面那段
+        html = "\n".join(f'<p>第{i}段 "引號" 與 \\ 反斜線</p>' for i in range(200))
+        data = parse_reply(html)
+        start = data.index(b'"text":"') + len(b'"text":"')
+        url = "https://zh.wikipedia.org/wiki/鳴潮"
+        for cut in range(start + 200, start + 260):
+            self.reply = api_reply(data[:cut])
+            with self.subTest(cut=cut):
+                page = await self.read(url, SearchSettings(webpage_max_bytes=cut))
+                self.assertEqual((page.url, page.kind, page.title), (url, "", "鸣潮"), page.reason)
+                self.assertTrue(page.text.startswith('第0段 "引號" 與 \\ 反斜線\n第1段'), page.text[:40])
+                self.assertNotIn("第199段", page.text)
+        cut = data.index(b'"displaytitle"') + 5                 # 條目 HTML 已經讀完
+        self.reply = api_reply(data[:cut])
+        page = await self.read(url, SearchSettings(webpage_max_bytes=cut))
+        self.assertIn('第199段 "引號" 與 \\ 反斜線', page.text)
+        self.reply = api_reply(data[:start - 3])               # 連條目 HTML 都沒讀到
+        page = await self.read(url, SearchSettings(webpage_max_bytes=start - 3))
+        self.assertEqual(page.kind, "too_big")
+
+    async def test_each_site_gets_at_most_the_set_number_of_connections(self):
+        settings = SearchSettings(wiki_max_connections=2)
+        release = asyncio.Event()
+        active = {"wikipedia": 0, "fandom": 0}
+        peak = dict(active)
+
+        async def slow_fetch(session, url, **kwargs):
+            site = "fandom" if "fandom.com" in url else "wikipedia"
+            active[site] += 1
+            peak[site] = max(peak[site], active[site])
+            await release.wait()
+            active[site] -= 1
+            return api_reply(parse_reply())
+
+        with mock.patch.object(self.text, "fetch", slow_fetch):
+            # 不同語言的維基算同一個站
+            urls = [f"https://{lang}.wikipedia.org/wiki/A{i}" for i, lang in enumerate(("zh", "en", "zh", "ja"))]
+            reading = asyncio.gather(*(self.read(url, settings) for url in urls + ["https://x.fandom.com/wiki/A"]))
+            for _ in range(20):
+                await asyncio.sleep(0)
+            self.assertEqual(active, {"wikipedia": 2, "fandom": 1}, "滿了的站要等；別的站不受影響")
+            release.set()
+            pages = await reading
+        self.assertEqual(peak, {"wikipedia": 2, "fandom": 1})
+        self.assertEqual([p.kind for p in pages], [""] * 5)
 
 
 class PageTextTests(unittest.TestCase):
