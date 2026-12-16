@@ -729,6 +729,8 @@ class ThreadChat:
             prompt += f"\n{unseen_note(earlier, then=EARLIER_SEEN)}"
         images = picture_frames(pictures)
         image_note = _picture_note(pictures, pending, missed, earlier)
+        # 這一輪只比對一次：Claude 沒答、改由本地接手時兩次用同一份，決策紀錄也只記一行
+        knowledge = await self._knowledge(guild, question, now, raw="\n".join(m.content or "" for m in pending))
         queue = _QueueNotice(channel)
         async with channel.typing():
             claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
@@ -737,7 +739,7 @@ class ThreadChat:
                 result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude,
                                                   question=question, prompt=prompt, context=context, profile=profile,
                                                   cards=cards, images=images, image_note=image_note, trace=trace,
-                                                  now=now, queue=queue, documents=docs)
+                                                  now=now, knowledge=knowledge, queue=queue, documents=docs)
             finally:
                 await queue.hide()      # 沒開成、被取消時「開始」不會來
             notes: list[str] = []
@@ -752,7 +754,7 @@ class ThreadChat:
                 result, tools = await self._reply(channel, owner, thread, model=self.engine.llm_service.resolve_request_model(),
                                                   claude=None, question=question, prompt=prompt, context=context,
                                                   profile=profile, cards=cards, images=images, image_note=image_note,
-                                                  trace=trace, now=now)
+                                                  trace=trace, now=now, knowledge=knowledge)
         if result is not None and _content_failure(result):
             # 這題本身答不出來：請他換個問法，回覆那題讓它算回過（不然之後每一句都帶著它、跟著失敗）
             logger.warning("乾爹串這題答不出來 trace=%s thread=%s kind=%s detail=%s", trace, thread.thread_id,
@@ -800,11 +802,12 @@ class ThreadChat:
 
     async def _reply(self, channel, owner, thread: SponsorThread, *, model: str, claude: Optional[ClaudeCall],
                      question: str, prompt: str, context: list[str], profile: str, cards: _Cards, images: list[str],
-                     image_note: Optional[str], trace: str, now: datetime, queue: Optional[_QueueNotice] = None,
-                     documents: Optional[DocumentRound] = None):
+                     image_note: Optional[str], trace: str, now: datetime, knowledge: Optional[list[str]] = None,
+                     queue: Optional[_QueueNotice] = None, documents: Optional[DocumentRound] = None):
         """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`question` 是他打的
-        （查情報、夜間資料庫用），`prompt` 是給模型的題目，`image_note` 是圖片清單。`queue`：交給 Hermes 時位子都滿了就貼
-        排隊中、開始就刪。`documents`：這一輪的做檔單（給了才可能有做檔工具；本地接手不給）。"""
+        （查情報用），`prompt` 是給模型的題目，`image_note` 是圖片清單，`knowledge` 是這一輪比對好的夜間資料庫條目
+        （`_round` 算一次，接手的那次用同一份）。`queue`：交給 Hermes 時位子都滿了就貼排隊中、開始就刪。`documents`：
+        這一輪的做檔單（給了才可能有做檔工具；本地接手不給）。"""
         guild = channel.guild
         system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
                                 rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
@@ -817,7 +820,7 @@ class ThreadChat:
             prompt=prompt, system=system, chat_context=context or None, images=images or None, image_note=image_note,
             model=model,
             target_profiles=cards.targets, persona_context=cards.others,
-            knowledge_context=await self._knowledge(guild, question, now),
+            knowledge_context=knowledge,
             think=self.engine.llm_service.resolve_request_think(), asker_profile=profile,
             asker_display_name=name_with_anchor(owner), bot_display_name=bot_anchor(guild, None),
             today=today_label(now, with_time=True),
@@ -852,11 +855,12 @@ class ThreadChat:
             return f"{DRAFT_PARTIAL_LEAD.format(total=len(text), limit=limit)}\n{text[:limit]}"
         return f"{DRAFT_LEAD}\n{text}"
 
-    async def _knowledge(self, guild, question: str, now: datetime) -> Optional[list[str]]:
-        """命中的可信條目（夜間資料庫；開關關著、沒碰到回 None）。群友的名字不算詞。"""
+    async def _knowledge(self, guild, question: str, now: datetime, *, raw: Optional[str] = None) -> Optional[list[str]]:
+        """命中的可信條目（夜間資料庫；開關關著、沒碰到回 None）。群友的名字不算詞。`raw` 是這一輪他每則訊息的原文
+        （一則一行）：在問哪個詞照原文認，`question` 裡 @ 已經換成名字、貼圖接了 (圖)。"""
         try:
             parts = name_parts(name for names in member_names_from_guild(guild).values() for name in names)
-            return await knowledge_lines(question, now=now, member_parts=parts)
+            return await knowledge_lines(question, now=now, member_parts=parts, feature="乾爹串", raw=raw)
         except Exception as exc:  # 邊界：資料庫的事不擋回答
             logger.warning("乾爹串：夜間資料庫比對失敗：%s", exc)
             return None

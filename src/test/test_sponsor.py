@@ -735,6 +735,29 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((["A"], claude["image_note"], claude["prompt"]), (local["images"], local["image_note"], local["prompt"]))
         self.assertIsNotNone(local["image_note"])
 
+    async def test_the_knowledge_entries_are_matched_once_a_round_from_what_he_typed(self):
+        """夜間資料庫的條目一輪只比對一次：Claude 沒答、本地接手的那次用同一份，決策紀錄只記一行。在問哪個詞照他打的
+        原文認：題目裡貼圖的那則後面接了 (圖)，照它認不出問句。"""
+        from llm.ambient import ambient_knowledge as ak
+        from llm.storage.knowledge_store import Published
+
+        entry = Published(term_id=1, term="翻模", full_match=False, aliases=(), sense_id=10, meaning="抄襲別人的設計",
+                          group_usage="", category="meme")
+        store = SimpleNamespace(trusted_published=lambda: [entry], entities=lambda: [])
+        self.enterContext(mock.patch.object(ak, "_CACHE", ak.KnowledgeCache(store)))
+        self.enterContext(mock.patch.object(
+            ak, "switches", SimpleNamespace(current=lambda: SimpleNamespace(knowledge_inject_mode="on"))))
+        self.pictures({"p://a": ["A"]})
+        self.engine.results = [_failed("claude_quota", "user", reply="")]
+        with self.assertLogs(ak.logger, "INFO") as logs:
+            await self.say("翻模是什麼", channel=self.channel(_msg(OWNER_M, "翻模是什麼", 5, attachments=[_pic("a")])))
+        claude, local = self.engine.calls
+        self.assertEqual("翻模是什麼 (圖)", claude["question"])
+        self.assertEqual((["翻模（梗）：抄襲別人的設計"],) * 2, (claude["knowledge_context"], local["knowledge_context"]))
+        (line,) = [text for text in logs.output if "夜間資料庫" in text]
+        self.assertIn("（乾爹串）", line)
+        self.assertIn("翻模（P0，問題，帶了", line, "直接問的那個詞")
+
     async def test_no_pictures_means_no_list(self):
         await self.say("嗨")
         self.assertEqual((None, None), (self.engine.calls[0]["images"], self.engine.calls[0]["image_note"]))

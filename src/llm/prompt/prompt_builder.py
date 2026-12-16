@@ -390,6 +390,7 @@ def build_prompt_bundle(
         composed_user_prompt += "<knowledge>\n"
         composed_user_prompt += (
             "（以下是這段對話裡出現的詞的解釋，查證過、附日期。跟這則對話對不上（同名不同義、時間對不上）就不用；"
+            "詞的意思與群裡的用法以這裡為準；現在的事實（版本、活動日期、數字）以這次搜尋或工具查到的為準；"
             "用的時候用自己的話講，不要提資料庫。）\n"
         )
         for line in knowledge_context:

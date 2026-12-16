@@ -663,13 +663,15 @@ def _offers(tool_runner, tools) -> bool:
     return any(tool["function"]["name"] in offered for tool in tools.tools)
 
 
-async def _askai_knowledge(question: str, guild, member_names) -> list[str] | None:
+async def _askai_knowledge(question: str, guild, member_names, *, raw: str | None = None) -> list[str] | None:
     """夜間資料庫：問句碰到的詞的可信解釋（意思變過的附另一條：問的是以前時主行是那時的意思），加上時間軸（時間詞換成
-    日期範圍的事件、提到的人物最近的事件）。開關關著、沒碰到回 None；資料庫的事不擋回答。群友的名字不算詞。"""
+    日期範圍的事件、提到的人物最近的事件）。開關關著、沒碰到回 None；資料庫的事不擋回答。群友的名字不算詞。
+    `question` 是 @ 換成名字的問題；`raw` 是他打的原樣：在問哪個詞照原樣認（@ 換成名字與尾碼之後問句抽不出詞）。"""
     parts = name_parts(name for names in (member_names or {}).values() for name in names)
     now = datetime.now(APP_TZ)
     try:
-        lines = await ambient_knowledge.knowledge_lines(question, now=now, member_parts=parts, with_history=True) or []
+        lines = await ambient_knowledge.knowledge_lines(question, now=now, member_parts=parts, with_history=True,
+                                                        feature="/askai", raw=raw) or []
         timeline = await ambient_knowledge.timeline_lines(question, now=now, member_parts=parts) or []
     except Exception as exc:  # 邊界：資料庫的事不擋回答
         logger.warning("askai 夜間資料庫比對失敗：%s", exc)
@@ -1464,7 +1466,7 @@ class LLMCommands(commands.Cog):
         # 這個頻道最近被刪的訊息：問到才帶（看問題裡的字眼），講不講由模型看前後文判斷；送 Claude 的不帶
         deleted_messages = None if online else await deleted_and_edited.deleted_context(
             guild, interaction.channel, tz=APP_TZ, asked=[question])
-        knowledge = await _askai_knowledge(resolved_question, guild, member_names)
+        knowledge = await _askai_knowledge(resolved_question, guild, member_names, raw=question)
 
         image_meta = None
         if pictures:

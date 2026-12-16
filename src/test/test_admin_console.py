@@ -493,18 +493,18 @@ class ScreenTests(ConsoleTestBase):
         self.assertEqual(llm.start_persona_test.await_count, 1)
 
     async def test_ai_screen_starts_the_evening_round_and_shows_the_cog_reply(self):
-        """「立即跑晚上那輪」：叫 cog 開跑（背景跑、結果私訊由 cog 做），cog 回的那句（開始了或為什麼不跑）寫在標題下，
+        """「立即查證新詞」：叫 cog 開跑（背景跑、結果私訊由 cog 做），cog 回的那句（開始了或為什麼不跑）寫在標題下，
         畫面留在 AI、按鈕照樣能按。"""
-        llm = SimpleNamespace(start_knowledge_evening=mock.AsyncMock(return_value="🌙 晚上那輪開始跑了，做完會私訊你一行。"))
+        llm = SimpleNamespace(start_knowledge_evening=mock.AsyncMock(return_value="🔎 新詞查證開始了，做完會私訊你一行。"))
         self.cogs[admin_console.AI_COG] = llm
         self.assertEqual(buttons_of(self.view(await self.press("console:ai")))["console:ai:evening"].label,
-                         "🌙 立即跑晚上那輪")
+                         "🔎 立即查證新詞")
         interaction = await self.press("console:ai:evening")
         llm.start_knowledge_evening.assert_awaited_once_with()
         view = self.view(interaction)
         text = layout_text(view)
         self.assertIn("## AI", text)
-        self.assertIn("🌙 晚上那輪開始跑了", text.split("\n")[2], "結果寫在標題下那一行")
+        self.assertIn("🔎 新詞查證開始了", text.split("\n")[2], "結果寫在標題下那一行")
         self.assertFalse(buttons_of(view)["console:ai:evening"].disabled, "不留在「處理中」")
         self.assertNoNewMessages(interaction)
         self.assertTrue(all(b.disabled for b in buttons_of(admin_console.render_ai(busy=True)).values()), "處理中全灰")
@@ -661,7 +661,8 @@ class ScreenTests(ConsoleTestBase):
         self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"])
 
     async def test_the_ai_cog_lists_and_reverts_through_the_store(self):
-        """主控台叫的兩個方法：照近 7 天撈、整理成一行；退回只改狀態（群主手動）、改到才叫白天比對重讀。"""
+        """主控台叫的兩個方法：照近 7 天撈、整理成一行（跟白天帶進對話的同一個順序：解釋在前、群裡的用法在後）；
+        退回只改狀態（群主手動）、改到才叫白天比對重讀。"""
         from datetime import datetime, timedelta, timezone
         from commands import personality_commands
         from llm.storage.knowledge_store import KnowledgeStoreError
@@ -672,8 +673,10 @@ class ScreenTests(ConsoleTestBase):
 
         def promoted_since(since):
             seen["since"] = since
-            return [dict(sense_id=7, term="何意味", meaning="原意", group_usage="群裡拿來" + "很" * 80, category="meme",
-                         author="claude", promoted_at=datetime(2026, 11, 25, 7, 10, tzinfo=timezone.utc))]
+            return [dict(sense_id=7, term="何意味", meaning="原意", group_usage="群裡拿來" + "很" * 300, category="meme",
+                         author="claude", promoted_at=datetime(2026, 11, 25, 7, 10, tzinfo=timezone.utc)),
+                    dict(sense_id=8, term="某角色", meaning="解" * 120, group_usage="用" * 120, category="name",
+                         author="claude", promoted_at=datetime(2026, 11, 25, 7, 5, tzinfo=timezone.utc))]
 
         reverts = []
         store = SimpleNamespace(promoted_since=promoted_since,
@@ -683,9 +686,14 @@ class ScreenTests(ConsoleTestBase):
         self.enterContext(mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=False))
         entries = await cog.knowledge_promoted(now=now)
         self.assertEqual(seen["since"], now - timedelta(days=7))
-        self.assertEqual([(e.sense_id, e.term) for e in entries], [(7, "何意味")])
-        self.assertTrue(entries[0].line.startswith("何意味（梗，11/25 15:10 升）：群裡拿來很"), "資料庫回的時刻換成台灣時間")
-        self.assertTrue(entries[0].line.endswith("…"), "長的截掉")
+        self.assertEqual([(e.sense_id, e.term) for e in entries], [(7, "何意味"), (8, "某角色")])
+        head = "何意味（梗，11/25 15:10 升）："
+        self.assertTrue(entries[0].line.startswith(head + "原意。群裡的用法：群裡拿來很"),
+                        "資料庫回的時刻換成台灣時間；白天排最前面的解釋在前、用法接在後")
+        whole = "原意。群裡的用法：群裡拿來" + "很" * 300
+        self.assertEqual(whole[:personality_commands.KNOWLEDGE_LINE_CHARS] + "…", entries[0].line[len(head):], "長的截掉")
+        self.assertTrue(entries[1].line.endswith("解" * 120 + "。群裡的用法：" + "用" * 120),
+                        "解釋與用法都寫到各自的上限也看得完")
 
         with mock.patch.object(personality_commands.ambient_knowledge, "invalidate") as invalidate:
             self.assertIn("退回了", await cog.revert_knowledge(7))
@@ -704,6 +712,26 @@ class ScreenTests(ConsoleTestBase):
             self.assertEqual("⚠️ 夜間資料庫讀不到（看 log）。", await cog.knowledge_promoted(now=now))
             self.assertIn("退回失敗", await cog.revert_knowledge(7))
 
+    async def test_a_full_page_of_the_longest_entries_fits_one_message(self):
+        """一頁十條、每條都長到被截、詞也很長：整則還在新版版面 4000 字以內，清單沒有被主控台再截一次。"""
+        from datetime import datetime, timezone
+        from commands import personality_commands
+        from commands.admin_console import KNOWLEDGE_PAGE_SIZE, render_knowledge
+        from sys_settings.time_settings import APP_TZ
+
+        rows = [dict(sense_id=n, term=f"{n:02d}" + "詞" * 28, meaning="解" * 600, group_usage="用" * 600, category="name",
+                     author="claude", promoted_at=datetime(2026, 11, 25, 7, 10, tzinfo=timezone.utc))
+                for n in range(1, KNOWLEDGE_PAGE_SIZE + 3)]
+        cog = personality_commands.PersonalityCommands(bot=None)
+        cog.knowledge_store = SimpleNamespace(promoted_since=lambda since: rows)
+        self.enterContext(mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=False))
+        entries = await cog.knowledge_promoted(now=datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ))
+        self.assertTrue(all(e.line.endswith("解…") for e in entries), "每條都截在上限")
+        text = layout_text(render_knowledge(entries, notice="↩️ 退回了，下一則訊息起不會再帶這條解釋。"))
+        self.assertNotIn("太長", text)
+        self.assertIn(f"{KNOWLEDGE_PAGE_SIZE}. {KNOWLEDGE_PAGE_SIZE:02d}詞", text, "這一頁的十條都在")
+        self.assertLessEqual(len(text), 4000)
+
     async def test_dry_run_lists_what_would_be_promoted_without_revert_buttons(self):
         from datetime import datetime, timedelta
         from commands import personality_commands
@@ -711,7 +739,8 @@ class ScreenTests(ConsoleTestBase):
 
         now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
         items = [{"term": "何意味", "category": "meme", "meaning": "原意", "usage": "", "promote": True},
-                 {"term": "沒過的", "category": "meme", "meaning": "x", "usage": "", "promote": False}]
+                 {"term": "沒過的", "category": "meme", "meaning": "x", "usage": "", "promote": False},
+                 {"term": "有用法的", "category": "meme", "meaning": "原意", "usage": "群裡拿來自嘲", "promote": True}]
         runs = [{"mode": "dry_run", "started_at": now - timedelta(days=1), "detail": {"items": items}},
                 {"mode": "on", "started_at": now, "detail": {"items": [dict(items[0], term="寫入模式的")]}}]
         store = SimpleNamespace(runs_since=lambda since, **kw: runs,
@@ -723,7 +752,8 @@ class ScreenTests(ConsoleTestBase):
                                             return_value=SimpleNamespace(knowledge_mode="dry_run")))
         text = await cog.knowledge_promoted(now=now)
         self.assertIsInstance(text, str)
-        self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意", text)
+        self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意\n", text)
+        self.assertIn("2. 有用法的（梗，11/25 照跑不寫）：原意。群裡的用法：群裡拿來自嘲", text, "解釋在前、用法在後")
         self.assertNotIn("沒過的", text)
         self.assertNotIn("寫入模式的", text)
         from commands.admin_console import render_knowledge
@@ -863,7 +893,7 @@ class PersonaTestReplacedModelTests(unittest.IsolatedAsyncioTestCase):
 
 
 class KnowledgeEveningTests(unittest.IsolatedAsyncioTestCase):
-    """主控台「立即跑晚上那輪」的 cog 本體：開關、總開關、排除清單、已有一輪在跑時直接回原因、不開跑；開跑時背景跑
+    """主控台「立即查證新詞」的 cog 本體：開關、總開關、排除清單、已有一輪在跑時直接回原因、不開跑；開跑時背景跑
     `run_evening`（不給時段結束）、做完私訊一行。`run_evening` 一律是替身（放在 setUp：改壞的程式也碰不到真的那輪）。"""
 
     def setUp(self):
@@ -931,21 +961,21 @@ class KnowledgeEveningTests(unittest.IsolatedAsyncioTestCase):
             await gate.wait()
             return self.outcome
         self.run_evening.side_effect = slow
-        self.assertIn("開始跑了", await self.cog.start_knowledge_evening())
+        self.assertIn("開始了", await self.cog.start_knowledge_evening())
         self.assertIn("已經有一輪在跑", await self.cog.start_knowledge_evening())
         self.assertEqual(1, len(self.spawned), "連按兩次只跑一輪")
         gate.set()
         await self.finish()
-        self.assertIn("開始跑了", await self.cog.start_knowledge_evening(), "做完之後可以再跑")
+        self.assertIn("開始了", await self.cog.start_knowledge_evening(), "做完之後可以再跑")
         await asyncio.gather(*self.spawned)
 
     async def test_it_runs_the_scheduled_round_in_the_background_and_reports_one_line(self):
         reply = await self.cog.start_knowledge_evening()
-        self.assertIn("開始跑了", reply)
+        self.assertIn("開始了", reply)
         self.assertIn("今天夜間的額度", reply)
         line = await self.finish()
         self.run_evening.assert_awaited_once_with(self.cog.bot)   # 不給 deadline：手動跑由它自己從現在起算
-        self.assertEqual("🌙 夜間資料庫晚上那輪（手動）做完：寫入、挑了 5 個詞、查完 4 個、寫成可信 3 個、留到下一晚 2 個、"
+        self.assertEqual("🔎 新詞查證（手動）做完：寫入、挑了 5 個詞、查完 4 個、寫成可信 3 個、留到下一晚 2 個、"
                          "花 $0.12", line, "數字讀那一輪自己那一列")
         since, kinds, detail = self.since[-1]
         self.assertLessEqual(since, self.at, "照那一輪開始的時刻往前找")
@@ -966,14 +996,14 @@ class KnowledgeEveningTests(unittest.IsolatedAsyncioTestCase):
         from llm.storage.knowledge_store import KnowledgeStoreError
         self.outcome = self.ak.RoundOutcome("evening", "skipped", self.at, note="線上模型的總開關關著")
         await self.cog.start_knowledge_evening()
-        self.assertEqual("🌙 夜間資料庫晚上那輪（手動）沒跑：線上模型的總開關關著", await self.finish())
+        self.assertEqual("🔎 新詞查證（手動）沒跑：線上模型的總開關關著", await self.finish())
 
         self.informed.clear()
         self.outcome = self.ak.RoundOutcome("evening", "failed", self.at, mode="on", failure="hermes_down",
                                             note="1／1 批失敗（hermes_down）", usd=0.5, left_over=3, run_id=7)
         await self.cog.start_knowledge_evening()
         line = await self.finish()
-        self.assertTrue(line.startswith("⚠️ 夜間資料庫晚上那輪（手動）失敗（hermes_down）：1／1 批失敗（hermes_down）｜"), line)
+        self.assertTrue(line.startswith("⚠️ 新詞查證（手動）失敗（hermes_down）：1／1 批失敗（hermes_down）｜"), line)
         self.assertIn("留到下一晚 3 個、花 $0.50", line)
 
         self.informed.clear()

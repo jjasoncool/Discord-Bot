@@ -1583,7 +1583,8 @@ class KnowledgeJobSettings(BaseSettings):
     每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（`BudgetToday.nightly_usd`：乾爹與夜間共用這期的總額，
     替乾爹留了、照剩幾天平均；插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用）。這裡的錢都是「從那個數裡怎麼分」。
     其餘是查證的門檻（幾個網站、幾個人、讀不到的頁改用搜尋摘要搜幾次）、查過沒寫的詞多久不再查、到期重查的天數（熱門的
-    提早；專有名詞不照熱度，改看上次驗證之後有沒有人問過）、熱度怎麼算。
+    提早；專有名詞不照熱度，改看上次驗證之後有沒有人問過）、熱度怎麼算；白天帶條目的字數（`inject_*`）也在這裡：
+    夜間寫的字要照它排，工作包開頭寫給模型的是同一個數。
     只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
@@ -1681,6 +1682,12 @@ class KnowledgeJobSettings(BaseSettings):
     #: 早上的事件：標題、摘要的字數上限
     title_max_chars: int = 40
     summary_max_chars: int = 160
+    #: 白天帶進對話（插話、/askai、乾爹串的 <knowledge>）：一則訊息的條目合起來最多幾個字、每條最多幾個字。每條連開頭的
+    #: 「詞（類別，日期）：」一起算，/askai 附的另一個意思也算進總數；照排好的順序一條條試，放不下的跳過、接著試後面的。
+    #: 每條上限的兩倍不能超過總數（下面的驗證擋）：/askai 的主行與另一個意思一起帶或一起不帶，最多是兩條的字數，
+    #: 排第一的（在問的那個詞）才一定放得下。兩個都是起始值，看每則記的那行 log 再調
+    inject_budget_chars: int = 600
+    inject_line_chars: int = 160
 
     #: 可信詞義過幾天要重查（照類別；沒列到的用 `default_ttl_days`）。專有名詞（角色、地名、作品名、常駐玩法）的意思
     #: 幾乎不會變，一年才重查
@@ -1715,6 +1722,17 @@ class KnowledgeJobSettings(BaseSettings):
     local_draft_timeout: int = 300
 
     model_config = SettingsConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _first_entry_always_fits(self) -> "KnowledgeJobSettings":
+        """白天帶條目的兩個字數對不上（每條上限不是正數、兩條就超過總數）就建不出來：改數字的人當場看到，不是等某一則的
+        log 才發現在問的那個詞沒帶。"""
+        if self.inject_line_chars <= 0 or 2 * self.inject_line_chars > self.inject_budget_chars:
+            raise ValueError(
+                "inject_line_chars 要大於 0，而且兩倍不能超過 inject_budget_chars"
+                f"（現在 {self.inject_line_chars}／{self.inject_budget_chars}）：/askai 一個詞最多帶兩條，"
+                "超過的話連在問的那個詞都放不下")
+        return self
 
     @classmethod
     def settings_customise_sources(
