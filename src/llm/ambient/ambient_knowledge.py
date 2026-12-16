@@ -15,9 +15,9 @@
   （本地補寫讓路給前景）、`utils.owner_alerts`、`settings.channel_registry`（夜間不讀的頻道）。
   上層：插話（`llm.ambient.ambient_reply`）與 /askai（`commands.llm_commands`）
   把回傳的幾行交給 `generate_reply(knowledge_context=)`；主控台（`commands.personality_commands.PersonalityCommands`）退回叫
-  `invalidate`、清單用 `category_label`；狀態面板（`commands.admin_status`）讀 `snapshot`、`last_outcomes`，兩邊都先問
-  `switched_off`；`discord_bot` 掛 `schedule_loop`；04:00 維護（`llm.persona.daily_maintenance`）
-  第 ⑤ 步叫 `collect_slang`、第 ⑥ 步叫 `local_drafts`。
+  `invalidate`、清單用 `category_label`、手動跑晚上那輪叫 `run_evening`（先問 `round_running`）；狀態面板
+  （`commands.admin_status`）讀 `snapshot`、`last_outcomes`，兩邊都先問 `switched_off`；`discord_bot` 掛 `schedule_loop`；
+  04:00 維護（`llm.persona.daily_maintenance`）第 ⑤ 步叫 `collect_slang`、第 ⑥ 步叫 `local_drafts`。
 
 介面：
 - `KnowledgeIndex(published, entities=)`：記憶體裡的比對表；`match(text, on=, member_parts=, limit=)` → `Match` 清單
@@ -54,7 +54,8 @@
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；`failure_kind(result)`；
-  `last_outcomes()`（這個行程裡各種最近一輪）；`job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
+  `last_outcomes()`（這個行程裡各種最近一輪）；`round_running()`（早晚或本地補寫正有一輪在跑，唯讀）；
+  `job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
   常數 `FEATURE_EVENING`、`FEATURE_MORNING`（用量帳定義的夜間功能代號，這裡沿用）、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
 - 排程：`schedule_loop(bot)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
@@ -1207,6 +1208,11 @@ _OUTCOMES: dict[str, RoundOutcome] = {}
 def last_outcomes() -> dict[str, RoundOutcome]:
     """這個行程裡早上、晚上、本地補寫各自最近一輪（重啟後是空的，面板改按重測讀資料庫）。"""
     return dict(_OUTCOMES)
+
+
+def round_running() -> bool:
+    """早晚或本地補寫正有一輪在跑（同一把鎖）。主控台手動觸發前問：在跑的話新的那輪會排在後面等，群主看不出為什麼沒動。"""
+    return _ROUND_LOCK.locked()
 
 
 @dataclass(frozen=True)

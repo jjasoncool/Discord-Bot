@@ -451,7 +451,8 @@ class ScreenTests(ConsoleTestBase):
         self.cogs[admin_console.AI_COG] = llm
         interaction = await self.press("console:ai")
         self.assertEqual([i for i in ids_of(self.view(interaction)) if i],
-                         ["console:ai:diary", "console:ai:persona", "console:ai:knowledge", "console:home"])
+                         ["console:ai:diary", "console:ai:persona", "console:ai:knowledge", "console:ai:evening",
+                          "console:home"])
 
         informed = []
         started = asyncio.Event()
@@ -490,6 +491,23 @@ class ScreenTests(ConsoleTestBase):
         await modal.on_submit(submit)
         self.assertIn("好幾個人叫這個名字", layout_text(self.view(submit)))
         self.assertEqual(llm.start_persona_test.await_count, 1)
+
+    async def test_ai_screen_starts_the_evening_round_and_shows_the_cog_reply(self):
+        """「立即跑晚上那輪」：叫 cog 開跑（背景跑、結果私訊由 cog 做），cog 回的那句（開始了或為什麼不跑）寫在標題下，
+        畫面留在 AI、按鈕照樣能按。"""
+        llm = SimpleNamespace(start_knowledge_evening=mock.AsyncMock(return_value="🌙 晚上那輪開始跑了，做完會私訊你一行。"))
+        self.cogs[admin_console.AI_COG] = llm
+        self.assertEqual(buttons_of(self.view(await self.press("console:ai")))["console:ai:evening"].label,
+                         "🌙 立即跑晚上那輪")
+        interaction = await self.press("console:ai:evening")
+        llm.start_knowledge_evening.assert_awaited_once_with()
+        view = self.view(interaction)
+        text = layout_text(view)
+        self.assertIn("## AI", text)
+        self.assertIn("🌙 晚上那輪開始跑了", text.split("\n")[2], "結果寫在標題下那一行")
+        self.assertFalse(buttons_of(view)["console:ai:evening"].disabled, "不留在「處理中」")
+        self.assertNoNewMessages(interaction)
+        self.assertTrue(all(b.disabled for b in buttons_of(admin_console.render_ai(busy=True)).values()), "處理中全灰")
 
     async def test_the_console_in_dms_while_the_server_is_still_loading_asks_to_wait(self):
         # 剛連上、伺服器資料還沒到：私訊裡找不到服務的伺服器，不是「bot 不只在一個伺服器」
@@ -760,7 +778,7 @@ class ScreenTests(ConsoleTestBase):
         cog = personality_commands.PersonalityCommands
         self.assertEqual(admin_console.AI_COG, cog.__cog_name__)
         for name in ("write_diary_now", "start_persona_test", "run_diary", "run_persona_test", "knowledge_promoted",
-                     "revert_knowledge"):
+                     "revert_knowledge", "start_knowledge_evening"):
             self.assertTrue(hasattr(cog, name), name)
         self.assertFalse(hasattr(llm_commands.LLMCommands, "write_diary_now"))
 
@@ -842,6 +860,139 @@ class PersonaTestReplacedModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("會被轉給 new-main", reply)
         create_task.assert_not_called()
         cog._track_task.assert_not_called()
+
+
+class KnowledgeEveningTests(unittest.IsolatedAsyncioTestCase):
+    """主控台「立即跑晚上那輪」的 cog 本體：開關、總開關、排除清單、已有一輪在跑時直接回原因、不開跑；開跑時背景跑
+    `run_evening`（不給時段結束）、做完私訊一行。`run_evening` 一律是替身（放在 setUp：改壞的程式也碰不到真的那輪）。"""
+
+    def setUp(self):
+        from commands import personality_commands
+        from llm.ambient import ambient_knowledge
+        from sys_settings.time_settings import APP_TZ
+        self.pc, self.ak = personality_commands, ambient_knowledge
+        self.at = datetime(2026, 12, 16, 15, 0, tzinfo=APP_TZ)
+        self.outcome = ambient_knowledge.RoundOutcome("evening", "done", self.at, mode="on", usd=0.1234, left_over=2,
+                                                      run_id=7)
+        self.run_evening = self.enterContext(mock.patch.object(ambient_knowledge, "run_evening",
+                                                               mock.AsyncMock(side_effect=lambda bot: self.outcome)))
+        self.mode = SimpleNamespace(knowledge_mode="on")
+        self.enterContext(mock.patch.object(personality_commands.switches, "current", side_effect=lambda: self.mode))
+        self.ready = self.enterContext(mock.patch.object(personality_commands.llm_service, "claude_ready_kind",
+                                                         return_value=None))
+        self.collecting = self.enterContext(mock.patch.object(ambient_knowledge, "collecting", return_value=set()))
+        self.informed = []
+        self.enterContext(mock.patch.object(personality_commands.owner_alerts, "inform",
+                                            side_effect=lambda *a: self.informed.append(a)))
+        self.spawned = []
+
+        def fake_spawn(coro, *, name):
+            task = asyncio.ensure_future(coro)
+            self.spawned.append(task)
+            return task
+        self.enterContext(mock.patch.object(personality_commands, "spawn", fake_spawn))
+        self.rows = [{"id": 6, "candidates": 99, "checked": 99, "written": 99, "detail": {}},
+                     {"id": 7, "candidates": 5, "checked": 4, "written": 3, "detail": {"mode_note": None, "items": []}}]
+        self.since = []
+
+        def runs_since(since, *, kinds, detail):
+            self.since.append((since, kinds, detail))
+            return self.rows
+        self.cog = personality_commands.PersonalityCommands(bot=SimpleNamespace(name="bot"))
+        self.cog.knowledge_store = SimpleNamespace(runs_since=runs_since)
+
+    async def finish(self) -> str:
+        """等背景那輪跑完，回私訊的那一行（種類與 key 一起核對）。"""
+        await asyncio.gather(*self.spawned)
+        self.assertEqual(1, len(self.informed), "做完私訊一行")
+        kind, key, line = self.informed[-1]
+        self.assertEqual((kind, key), (self.ak.ALERT_KIND, "manual_evening"), "跟晚上那輪失敗的警報（evening）分開")
+        return line
+
+    async def test_switches_and_missing_exclusions_refuse_without_starting(self):
+        for setup, expected in ((lambda: setattr(self.mode, "knowledge_mode", "off"), "knowledge_mode 關著"),
+                                (lambda: setattr(self.ready, "return_value", "claude_off"), "claude_mode 關著"),
+                                (lambda: setattr(self.collecting, "return_value", None), "還沒設夜間不讀的頻道")):
+            self.mode.knowledge_mode, self.ready.return_value, self.collecting.return_value = "dry_run", None, set()
+            setup()
+            self.assertIn(expected, await self.cog.start_knowledge_evening())
+        self.assertEqual([], self.spawned, "擋下的都沒開跑")
+        self.run_evening.assert_not_awaited()
+
+    async def test_a_running_round_or_a_second_press_is_refused(self):
+        """排程那輪（或早上、本地補寫）正在跑：不排隊；自己剛開跑的那輪還沒做完，再按一次也一樣。"""
+        async with self.ak._ROUND_LOCK:
+            self.assertIn("已經有一輪在跑", await self.cog.start_knowledge_evening())
+        self.assertEqual([], self.spawned)
+
+        gate = asyncio.Event()
+
+        async def slow(bot):
+            await gate.wait()
+            return self.outcome
+        self.run_evening.side_effect = slow
+        self.assertIn("開始跑了", await self.cog.start_knowledge_evening())
+        self.assertIn("已經有一輪在跑", await self.cog.start_knowledge_evening())
+        self.assertEqual(1, len(self.spawned), "連按兩次只跑一輪")
+        gate.set()
+        await self.finish()
+        self.assertIn("開始跑了", await self.cog.start_knowledge_evening(), "做完之後可以再跑")
+        await asyncio.gather(*self.spawned)
+
+    async def test_it_runs_the_scheduled_round_in_the_background_and_reports_one_line(self):
+        reply = await self.cog.start_knowledge_evening()
+        self.assertIn("開始跑了", reply)
+        self.assertIn("今天夜間的額度", reply)
+        line = await self.finish()
+        self.run_evening.assert_awaited_once_with(self.cog.bot)   # 不給 deadline：手動跑由它自己從現在起算
+        self.assertEqual("🌙 夜間資料庫晚上那輪（手動）做完：寫入、挑了 5 個詞、查完 4 個、寫成可信 3 個、留到下一晚 2 個、"
+                         "花 $0.12", line, "數字讀那一輪自己那一列")
+        since, kinds, detail = self.since[-1]
+        self.assertLessEqual(since, self.at, "照那一輪開始的時刻往前找")
+        self.assertEqual((kinds, detail), (("evening",), True))
+
+        self.informed.clear()
+        self.outcome.mode, self.outcome.note = "dry_run", "時段快結束了，2 個詞留到下一晚"
+        self.rows[1]["detail"] = {"mode_note": "照跑不寫才做完 1 晚（要 3 晚才寫入）",
+                                  "items": [{"promote": True}, {"promote": False}, {"promote": True}]}
+        await self.cog.start_knowledge_evening()
+        line = await self.finish()
+        self.assertIn("照跑不寫（照跑不寫才做完 1 晚（要 3 晚才寫入））", line)
+        self.assertIn("會升 2 個（沒寫進資料庫）", line)
+        self.assertNotIn("寫成可信", line, "照跑不寫沒寫進資料庫")
+        self.assertTrue(line.endswith("｜時段快結束了，2 個詞留到下一晚"), line)
+
+    async def test_skipped_failed_and_broken_rounds_say_why(self):
+        from llm.storage.knowledge_store import KnowledgeStoreError
+        self.outcome = self.ak.RoundOutcome("evening", "skipped", self.at, note="線上模型的總開關關著")
+        await self.cog.start_knowledge_evening()
+        self.assertEqual("🌙 夜間資料庫晚上那輪（手動）沒跑：線上模型的總開關關著", await self.finish())
+
+        self.informed.clear()
+        self.outcome = self.ak.RoundOutcome("evening", "failed", self.at, mode="on", failure="hermes_down",
+                                            note="1／1 批失敗（hermes_down）", usd=0.5, left_over=3, run_id=7)
+        await self.cog.start_knowledge_evening()
+        line = await self.finish()
+        self.assertTrue(line.startswith("⚠️ 夜間資料庫晚上那輪（手動）失敗（hermes_down）：1／1 批失敗（hermes_down）｜"), line)
+        self.assertIn("留到下一晚 3 個、花 $0.50", line)
+
+        self.informed.clear()
+
+        def unreadable(*a, **k):
+            raise KnowledgeStoreError("連不上")
+        self.cog.knowledge_store.runs_since = unreadable
+        with self.assertLogs(self.pc.logger, "WARNING"):
+            await self.cog.start_knowledge_evening()
+            line = await self.finish()
+        self.assertIn("查了幾個詞讀不到", line, "執行紀錄讀不到：結果照講，只是少了數字")
+        self.assertIn("花 $0.50", line)
+
+        self.informed.clear()
+        self.run_evening.side_effect = RuntimeError("寫不進執行紀錄")
+        with self.assertLogs(self.pc.logger, "ERROR"):
+            await self.cog.start_knowledge_evening()
+            line = await self.finish()
+        self.assertIn("出錯：RuntimeError", line, "開跑前就壞了也要私訊一行")
 
 
 class GuildsScreenTests(ConsoleTestBase):
