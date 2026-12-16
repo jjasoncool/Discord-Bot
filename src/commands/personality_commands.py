@@ -15,7 +15,7 @@
   照跑不寫時回 `WouldPromote`，開關都關著或讀不到回一句。
 - `PersonalityCommands.revert_knowledge(sense_id) -> str`：群主退回一條，回結果一句。
 - `PersonalityCommands.start_knowledge_evening() -> str`：在背景跑一次夜間資料庫晚上那輪（跟 01:00 排程同一個
-  `ambient_knowledge.run_evening`），回「開始跑了」或不跑的原因一句；做完私訊群主一行結果。
+  `ambient_knowledge.run_evening`），回「開始了」或不跑的原因一句；做完私訊群主一行結果。
 
 規則：
 - 權限由呼叫端先查（指令入口要管理員，主控台只放群主）；人格測試的結果送出前再查一次。
@@ -402,25 +402,25 @@ class PersonalityCommands(commands.Cog):
         return "↩️ 退回了，下一則訊息起不會再帶這條解釋。"
 
     async def start_knowledge_evening(self) -> str:
-        """主控台「立即跑晚上那輪」：不跑的話回原因；要跑就在背景跑 `run_evening`（不給時段結束，它自己從現在起算兩小時），
-        回「開始跑了」那句，做完私訊群主一行。"""
+        """主控台「立即查證新詞」：不跑的話回原因；要跑就在背景跑 `run_evening`（不給時段結束，它自己從現在起算兩小時），
+        回「開始了」那句，做完私訊群主一行。"""
         if switches.current().knowledge_mode not in ("dry_run", "on"):
-            return "⚠️ 夜間資料庫的開關 knowledge_mode 關著，晚上那輪不會跑。"
+            return "⚠️ 夜間資料庫的開關 knowledge_mode 關著，新詞查證不會跑。"
         if llm_service.claude_ready_kind() == "claude_off":
-            return "⚠️ 線上模型的總開關 claude_mode 關著，晚上那輪不會跑。"
+            return "⚠️ 線上模型的總開關 claude_mode 關著，新詞查證不會跑。"
         if ambient_knowledge.collecting() is None:
-            return "⚠️ 還沒設夜間不讀的頻道（主控台「頻道設定」），晚上那輪不會跑。"
+            return "⚠️ 還沒設夜間不讀的頻道（主控台「頻道設定」），新詞查證不會跑。"
         if ambient_knowledge.round_running() or (self._evening_task is not None and not self._evening_task.done()):
-            return "⏳ 夜間資料庫已經有一輪在跑（晚上、早上或本地補寫），等它做完再按。"
+            return "⏳ 夜間資料庫已經有一輪在跑（新詞查證、早上的新聞整理或本地補寫），等它做完再按。"
         self._evening_task = spawn(self._run_evening_and_tell(), name="主控台手動晚上那輪")
-        return "🌙 晚上那輪開始跑了（要花線上模型的錢，從今天夜間的額度扣；一輪幾分鐘到幾十分鐘），做完會私訊你一行。"
+        return "🔎 新詞查證開始了（要花線上模型的錢，從今天夜間的額度扣；一輪幾分鐘到幾十分鐘），做完會私訊你一行。"
 
     async def _run_evening_and_tell(self) -> None:
         try:
             outcome = await ambient_knowledge.run_evening(self.bot)
         except Exception as exc:  # 邊界：手動觸發的一輪；開跑前寫執行紀錄就失敗這類會往外丟，群主還是要收到那一行
             logger.error("主控台：手動晚上那輪出錯：%s", exc, exc_info=True)
-            line = f"⚠️ 夜間資料庫晚上那輪（手動）出錯：{type(exc).__name__}（看 log）。"
+            line = f"⚠️ 新詞查證（手動）出錯：{type(exc).__name__}（看 log）。"
         else:
             line = await self._evening_line(outcome)
         owner_alerts.inform(ambient_knowledge.ALERT_KIND, KNOWLEDGE_EVENING_KEY, line)
@@ -429,7 +429,7 @@ class PersonalityCommands(commands.Cog):
         """晚上那輪的結果一行：模式、挑了幾個詞、查完幾個、寫成可信（照跑不寫是會升）幾個、留到下一晚幾個、花多少；沒跑、
         失敗講原因。查完幾個、寫了幾個只在執行紀錄那一列（`RoundOutcome` 沒有），讀不到就不寫這幾個數。"""
         if outcome.status == "skipped":
-            return f"🌙 夜間資料庫晚上那輪（手動）沒跑：{outcome.note}"
+            return f"🔎 新詞查證（手動）沒跑：{outcome.note}"
         row = await self._evening_run_row(outcome)
         detail = (row or {}).get("detail") or {}
         mode = _MODE_WORD.get(outcome.mode, outcome.mode)
@@ -448,8 +448,8 @@ class PersonalityCommands(commands.Cog):
         parts += [f"留到下一晚 {outcome.left_over} 個", f"花 ${outcome.usd:.2f}"]
         summary = "、".join(parts)
         if outcome.status == "failed":
-            return f"⚠️ 夜間資料庫晚上那輪（手動）失敗（{outcome.failure}）：{outcome.note}｜{summary}"
-        return f"🌙 夜間資料庫晚上那輪（手動）做完：{summary}" + (f"｜{outcome.note}" if outcome.note else "")
+            return f"⚠️ 新詞查證（手動）失敗（{outcome.failure}）：{outcome.note}｜{summary}"
+        return f"🔎 新詞查證（手動）做完：{summary}" + (f"｜{outcome.note}" if outcome.note else "")
 
     async def _evening_run_row(self, outcome) -> dict | None:
         """那一輪在執行紀錄裡的那一列（連 detail）；沒有編號、讀不到、找不到回 None。"""
