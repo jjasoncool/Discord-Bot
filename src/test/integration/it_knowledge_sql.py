@@ -4,7 +4,7 @@
 守的底線：
   - 手寫的詞與詞義夜間改不動、群主改得動；本地草稿不能直接變可信
   - 退回只改狀態、不刪列；發布清單只有可信的詞義
-  - 晚上的候選：排除有結論的與手寫的；同一種模式查過的不再出現，有新紀錄或到期才再上來
+  - 晚上的候選：排除有結論的與手寫的；同一種模式查過的不再出現，有新紀錄才再上來；判定不用寫、查不到的各自隔幾天
   - 白天的候選：同一個來源、同一則、同一個詞只記一次（沒有訊息的也一樣）
   - 照跑不寫做完幾晚只算核對過夠多項的（開寫入前的守門靠它）；重啟時跑中的那輪改成失敗
 
@@ -195,7 +195,8 @@ def main() -> int:
                                  ks.Sighting(term="老黃", origin="asked", seen_on=day, message_id=31, author_id=5),
                                  ks.Sighting(term="舊梗", origin="asked", seen_on=day - timedelta(days=40), message_id=32, author_id=5)])
             since = day - timedelta(days=14)
-            found = store.candidate_keys(since=since, mode="dry_run", limit=10, samples=2)
+            quiet = {"now": datetime.now(APP_TZ), "not_worth_days": 90, "not_found_days": 30}
+            found = store.candidate_keys(since=since, mode="dry_run", limit=10, samples=2, **quiet)
             check("候選照人數排、排除有可信或被退回詞義的（不分大小寫）與手寫的、太舊的不算",
                   [c.term_key for c in found] == ["新詞", "群內梗"])
             new_word = found[0]
@@ -203,35 +204,58 @@ def main() -> int:
                   == (3, 3, ("新詞",), ("asked", "lookup")) and len(new_word.samples) == 2
                   and new_word.samples[0].message_id == 22 and new_word.samples[1].query == "新詞 意思")
             check2 = store.start_run("evening", mode="dry_run")
-            store.mark_checked(["新詞"], check2, up_to_id=new_word.last_id)
+            store.mark_checked(["新詞"], check2, up_to_id=new_word.last_id, outcome="written")
             check("照跑不寫查過的，同一種模式不再出現",
-                  "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)])
+                  "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10, **quiet)])
             check("開寫入之後還會再查一次",
-                  "新詞" in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
+                  "新詞" in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10, **quiet)])
             store.add_sightings([ks.Sighting(term="新詞", origin="asked", seen_on=day, message_id=23, author_id=8)])
             check("有新的出現紀錄就再上來",
-                  "新詞" in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)])
+                  "新詞" in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10, **quiet)])
             written_run = store.start_run("evening", mode="on")
-            latest = store.candidate_keys(since=since, mode="on", limit=10)
-            store.mark_checked(["新詞"], written_run, up_to_id=next(c.last_id for c in latest if c.term_key == "新詞"))
+            latest = store.candidate_keys(since=since, mode="on", limit=10, **quiet)
+            store.mark_checked(["新詞"], written_run, up_to_id=next(c.last_id for c in latest if c.term_key == "新詞"),
+                               outcome="written")
             check("寫入模式查過的，照跑不寫也不再查（開關切來切去不重查）",
-                  "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10)]
-                  and "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
-            check("到期再查：那之前查過的不算查過",
-                  "新詞" in [c.term_key for c in store.candidate_keys(
-                      since=since, mode="on", limit=10, recheck_before=datetime.now(APP_TZ) + timedelta(minutes=1))])
+                  "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="dry_run", limit=10, **quiet)]
+                  and "新詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10, **quiet)])
+            later = dict(quiet, now=datetime.now(APP_TZ) + timedelta(days=95))
+            store.add_sightings([ks.Sighting(term="一般詞", origin="lookup", seen_on=day, message_id=60, author_id=5),
+                                 ks.Sighting(term="查不到詞", origin="lookup", seen_on=day, message_id=61, author_id=5)])
+            pick = {c.term_key: c for c in store.candidate_keys(since=since, mode="on", limit=20, **quiet)}
+            judged = store.start_run("evening", mode="on")
+            store.mark_checked(["一般詞"], judged, up_to_id=pick["一般詞"].last_id, outcome="not_worth")
+            store.mark_checked(["查不到詞"], judged, up_to_id=pick["查不到詞"].last_id, outcome="not_found")
+            store.add_sightings([ks.Sighting(term="一般詞", origin="asked", seen_on=day, message_id=62, author_id=6),
+                                 ks.Sighting(term="查不到詞", origin="asked", seen_on=day, message_id=63, author_id=6)])
+
+            def keys_at(now, mode="on"):
+                return [c.term_key for c in store.candidate_keys(since=since, mode=mode, limit=20, **dict(quiet, now=now))]
+
+            now = datetime.now(APP_TZ)
+            check("判定不用寫的：有新紀錄也要過 90 天", "一般詞" not in keys_at(now)
+                  and "一般詞" not in keys_at(now + timedelta(days=89)) and "一般詞" in keys_at(now + timedelta(days=91)))
+            check("查不到的：有新紀錄也要過 30 天", "查不到詞" not in keys_at(now + timedelta(days=29))
+                  and "查不到詞" in keys_at(now + timedelta(days=31)))
+            check("過了間隔、沒有新紀錄的照舊不出現", "新詞" not in keys_at(later["now"]))
+            dry_judged = store.start_run("evening", mode="dry_run")
+            store.add_sightings([ks.Sighting(term="照跑詞", origin="asked", seen_on=day, message_id=64, author_id=5)])
+            dry_pick = {c.term_key: c for c in store.candidate_keys(since=since, mode="dry_run", limit=20, **quiet)}
+            store.mark_checked(["照跑詞"], dry_judged, up_to_id=dry_pick["照跑詞"].last_id, outcome="not_worth")
+            store.add_sightings([ks.Sighting(term="照跑詞", origin="asked", seen_on=day, message_id=65, author_id=6)])
+            check("照跑不寫判定的不擋寫入模式", "照跑詞" not in keys_at(now, "dry_run") and "照跑詞" in keys_at(now))
             store.add_sightings([ks.Sighting(term="本地詞", origin="asked", seen_on=day, message_id=45, author_id=5)])
             local_run = store.start_run("local", mode="on")
-            local_key = next(c for c in store.candidate_keys(since=since, mode="on", limit=10) if c.term_key == "本地詞")
-            store.mark_checked(["本地詞"], local_run, up_to_id=local_key.last_id)
+            local_key = next(c for c in store.candidate_keys(since=since, mode="on", limit=10, **quiet) if c.term_key == "本地詞")
+            store.mark_checked(["本地詞"], local_run, up_to_id=local_key.last_id, outcome="not_worth")
             check("本地補寫的那一輪標過的不算晚上查過",
-                  "本地詞" in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
+                  "本地詞" in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10, **quiet)])
 
             draft_term = store.upsert_term("草稿詞", kind="public")
             draft = store.add_sense(ks.Sense(term_id=draft_term, category="tech", meaning="本地寫的", source="local"))
             store.add_sightings([ks.Sighting(term="草稿詞", origin="asked", seen_on=day, message_id=40, author_id=5)])
             check("有本地草稿等重查的詞不當一般候選",
-                  "草稿詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10)])
+                  "草稿詞" not in [c.term_key for c in store.candidate_keys(since=since, mode="on", limit=10, **quiet)])
             drafts = store.pending_drafts(limit=5)
             check("列出本地草稿（連最新一筆候選紀錄）", [(d.sense_id, d.term) for d in drafts] == [(draft, "草稿詞")]
                   and drafts[0].last_id is not None)

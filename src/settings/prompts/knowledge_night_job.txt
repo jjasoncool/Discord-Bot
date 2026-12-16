@@ -17,9 +17,11 @@
 - quote 照抄原文，一字不差；中間要省略就用「…」隔開，每一段的字數至少要到開頭寫的數字。page_date 是那一頁寫的日期，看得到才填。
 - 群友自己貼的連結也可以查，但不算數：程式會另外要求別的網站的頁面。
 - kind：一般人也查得到意思的寫 public；意思只在這個群裡通（梗、口頭禪、群裡自己的叫法）寫 group，用群友的訊息當佐證（message_evidence 的 ref 填 m 代號），group_usage 寫它在群裡怎麼用；兩種都有寫 both。
-- 查不到、只查到無關的同名東西、拿不準：decision 填 skip，skip_reason 寫原因。
-- 指的是某一位群友（綁在某個人身上的梗、群友的外號）：skip。
-- 政治人物、政黨、選舉、政治議題：skip。
+- 查不到、只查到無關的同名東西、拿不準：decision 填 skip，skip_kind 填 "not_found"，skip_reason 寫原因。
+- 指的是某一位群友（綁在某個人身上的梗、群友的外號）：skip，skip_kind 填 "not_worth"。
+- 政治人物、政黨、選舉、政治議題：skip，skip_kind 填 "not_worth"。
+- 字典就查得到、沒有特別指什麼的一般詞（讀取、召喚、柱子這類）：skip，skip_kind 填 "not_worth"；群友拿它指某個特定的東西（某款遊戲裡的機制、群裡自己的叫法）才寫。出了好幾年、大家都知道的名字（知名遊戲、公司、影音平台）也 skip、填 "not_worth"；近一年才出的新遊戲、新角色、新作品照寫。
+- skip_kind 決定多久以後再查：not_worth 很久以後才會再交給你，not_found 隔一段時間就會再查。分不出來就填 "not_found"。
 
 【寫的字】
 - meaning：這個詞本來的意思，一兩句，字數照開頭的上限。
@@ -31,13 +33,14 @@
 - event_date：這個詞指的是某天發生的事時填那天；active_from、active_to：有明確的期間（活動期間、版本期間）才填。日期寫成 YYYY-MM-DD，不知道就填 null。
 
 【交出來的格式】
-只能交出一段 JSON，前後不要有別的字。工作包裡每個 ref 交一項；skip 的那項只要 ref、decision、skip_reason。skip 只用在查過、決定不寫的；被請收尾時還沒查完的，decision 填 unchecked，只要 ref 與 decision（下一晚會再交給你）：
+只能交出一段 JSON，前後不要有別的字。工作包裡每個 ref 交一項；skip 的那項只要 ref、decision、skip_kind、skip_reason。skip 只用在查過、決定不寫的；被請收尾時還沒查完的，decision 填 unchecked，只要 ref 與 decision（下一晚會再交給你）：
 {"items": [
   {"ref": "c1", "decision": "write", "skip_reason": "", "kind": "public", "category": "meme",
    "aliases": [], "meaning": "…", "group_usage": "", "event_date": null, "active_from": null, "active_to": null,
    "event_ref": null,
    "web_evidence": [{"url": "https://…", "quote": "照抄的原文", "page_date": "2026-11-20"}],
    "message_evidence": [{"ref": "m1", "quote": "照抄的訊息原文"}]},
-  {"ref": "c2", "decision": "skip", "skip_reason": "查不到"},
-  {"ref": "c3", "decision": "unchecked"}
+  {"ref": "c2", "decision": "skip", "skip_kind": "not_found", "skip_reason": "查不到"},
+  {"ref": "c3", "decision": "skip", "skip_kind": "not_worth", "skip_reason": "字典查得到的一般詞"},
+  {"ref": "c4", "decision": "unchecked"}
 ]}

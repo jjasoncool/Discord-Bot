@@ -27,22 +27,23 @@
   - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=)` → `DueSense`（夜間寫的可信詞義、照類別的天數到期要重查）、
     `refresh_heat(since=, events_since=)`（詞義與事件的熱度＝這段時間候選紀錄裡講到的人數）。
   - 候選：`add_sightings(sightings)` → 新寫進幾筆（`Sighting`：白天看到一次候選詞一列；同一個來源、同一則訊息、同一個詞
-    只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, samples=)` → `Candidate`
-    （晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的、還有本地草稿等重查的，以及同一種模式或寫入模式查過、之後
-    沒有新紀錄的（給了 `recheck_before` 時，那之前查過的不算），各帶最近幾筆紀錄 `CandidateSample`）；
-    `samples_for(keys, limit=)`（這幾個詞最近幾筆紀錄）；`mark_checked(keys, run_id, up_to_id=)`。
+    只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, now=, not_worth_days=,
+    not_found_days=, samples=)` → `Candidate`（晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的、還有本地草稿等重查的、
+    同一種模式或寫入模式查過之後沒有新紀錄的，以及最近一次判定不用寫、查不到而還在各自天數內的，各帶最近幾筆紀錄
+    `CandidateSample`）；`samples_for(keys, limit=)`（這幾個詞最近幾筆紀錄）；`mark_checked(keys, run_id, up_to_id=, outcome=)`
+    （結果是 `CHECK_OUTCOMES` 之一，跟查過的那一輪記在同一列）。
   - 執行紀錄：`start_run(kind, mode=)` → id（種類 `RUN_KINDS`、模式 `RUN_MODES`）、`progress_run(run_id, **欄位)`（做完一批
     記進度）、`finish_run(run_id, status=, **欄位)`（狀態只收 `RUN_STATUSES`；`detail` 存成 JSON）、`last_runs()`（早上、晚上、
     本地補寫各最近一輪，狀態面板）、`runs_since(since, kinds=, detail=)`（`detail=True` 連 JSON 一起回）、
     `count_runs(kind, mode=, status=, min_checked=)`（照跑不寫做完幾晚）、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
   - `sense_counts()`：各狀態的詞義數（狀態面板）。
-- 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`；
+- 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`、`CHECK_OUTCOMES`；
   `KnowledgeStoreError`：連不上資料庫、SQL 出錯。
 
 規則：
 - 只增不刪：退役、退回、過期都只改狀態（群裡隔幾個月又講起來還撈得到、附日期）。之後加欄位要另寫
-  `ALTER TABLE … ADD COLUMN IF NOT EXISTS`（`runs.mode`、`runs.detail`、`sightings.checked_run` 是正式庫還沒建這些表時
-  直接加進建表語句的）。
+  `ALTER TABLE … ADD COLUMN IF NOT EXISTS`（`sightings.checked_outcome` 是這樣加的；`runs.mode`、`runs.detail`、
+  `sightings.checked_run` 是正式庫還沒建這些表時直接加進建表語句的）。
 - 手寫的永遠不覆蓋：`source='manual'` 的詞與詞義，夜間的寫入（`actor='nightly'`）不改；群主自己改不受限。
 - 可不可信看佐證有沒有通過程式驗證、不看是哪顆模型寫的；這一層只存結果（`Evidence.verified`），驗證在
   `ambient_knowledge`。本地補寫的草稿（`source='local'`）一律待確認，等 Claude 重查才升。夜間要升可信一律先寫待確認再改
@@ -80,6 +81,9 @@ RUN_MODES = ("dry_run", "on")
 TERM_KINDS = ("public", "group", "both")
 #: 候選從哪來：訊息裡問「X 是什麼」、/askai 問、插話時琇紫查過、人格 agent 算出來的群內流行語
 SIGHTING_ORIGINS = ("asked", "askai", "lookup", "slang")
+#: 晚上查過一個候選的結果：寫了（照跑不寫時是會升）、判定不用寫（一般詞、大家都知道的、指某位群友）、查不到或佐證沒過。
+#: 後兩種在各自的天數內不再當候選（`candidate_keys`）
+CHECK_OUTCOMES = ("written", "not_worth", "not_found")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS knowledge.terms (
@@ -172,6 +176,7 @@ CREATE TABLE IF NOT EXISTS knowledge.sightings (
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_sightings_once_idx
   ON knowledge.sightings (origin, message_id, term_key) NULLS NOT DISTINCT;
 CREATE INDEX IF NOT EXISTS knowledge_sightings_term_idx ON knowledge.sightings (term_key, seen_on);
+ALTER TABLE knowledge.sightings ADD COLUMN IF NOT EXISTS checked_outcome TEXT;
 CREATE TABLE IF NOT EXISTS knowledge.runs (
   id             BIGSERIAL PRIMARY KEY,
   kind           TEXT NOT NULL,
@@ -214,8 +219,9 @@ _SQL_FULL_MATCH = "UPDATE knowledge.terms SET full_match = %s, updated_at = now(
 # 晚上要查的候選：這段時間的出現紀錄照小寫的寫法歸在一起，排除已經有結論的（有可信或被退回的詞義、群主手寫的詞，
 # 詞與別名都比小寫），也排除查過、之後沒有新紀錄的（最新那筆被那一輪標過）：同一種模式查過的、或寫入模式查過的
 # （照跑不寫查過的開寫入後再查一次；寫入模式查過的不用照跑不寫再查，不然開關切來切去會一直重查、重複花錢）。
-# 照幾個人、幾次、最近哪天排。有本地草稿等重查的詞不在這裡（晚上照 `pending_drafts` 另外交出去）；
-# `recheck_before` 給了，那之前查過的就不算查過（沒結論的詞隔一段時間再查一次）
+# 照幾個人、幾次、最近哪天排。有本地草稿等重查的詞不在這裡（晚上照 `pending_drafts` 另外交出去）。
+# 最近一次查的結果是「不用寫」（`not_worth`）或「查不到、沒過」（`not_found`）的，在各自的天數內有新紀錄也不再上來：
+# 「笑死」這種每天都有人講、每次都卡在同一個地方的詞，不然每晚重查。標記時整個詞的舊紀錄都改成這一輪，所以任一列就是最近一次
 _SQL_CANDIDATE_KEYS = """
 WITH recent AS (
   SELECT term_key, count(*) AS times, count(DISTINCT author_id) AS people, min(seen_on) AS first_seen,
@@ -233,7 +239,12 @@ WHERE NOT EXISTS (
 AND NOT EXISTS (
   SELECT 1 FROM knowledge.sightings c JOIN knowledge.runs ru ON ru.id = c.checked_run
   WHERE c.id = r.last_id AND ru.kind = 'evening' AND (ru.mode = %(mode)s OR ru.mode = 'on')
-    AND (%(recheck_before)s::timestamptz IS NULL OR ru.started_at >= %(recheck_before)s::timestamptz))
+)
+AND NOT EXISTS (
+  SELECT 1 FROM knowledge.sightings c JOIN knowledge.runs ru ON ru.id = c.checked_run
+  WHERE c.term_key = r.term_key AND ru.kind = 'evening' AND (ru.mode = %(mode)s OR ru.mode = 'on')
+    AND ((c.checked_outcome = 'not_worth' AND ru.started_at >= %(now)s - make_interval(days => %(not_worth_days)s))
+      OR (c.checked_outcome = 'not_found' AND ru.started_at >= %(now)s - make_interval(days => %(not_found_days)s))))
 AND NOT EXISTS (
   SELECT 1 FROM knowledge.terms t LEFT JOIN knowledge.aliases a ON a.term_id = t.id
   JOIN knowledge.senses se ON se.term_id = t.id AND se.status = 'pending' AND se.source = 'local'
@@ -248,7 +259,8 @@ FROM (SELECT *, row_number() OVER (PARTITION BY term_key ORDER BY id DESC) AS ra
       FROM knowledge.sightings WHERE term_key = ANY(%s)) ranked
 WHERE rank <= %s ORDER BY term_key, id DESC
 """
-_SQL_MARK_CHECKED = "UPDATE knowledge.sightings SET checked_run = %s WHERE term_key = ANY(%s) AND id <= %s"
+_SQL_MARK_CHECKED = ("UPDATE knowledge.sightings SET checked_run = %s, checked_outcome = %s"
+                     " WHERE term_key = ANY(%s) AND id <= %s")
 _SENSE_COLUMNS = ("term_id", "meaning", "group_usage", "category", "status", "source", "author", "first_seen",
                   "event_date", "active_from", "active_to", "event_id", "heat")
 _SQL_ADD_SENSE = (f"INSERT INTO knowledge.senses ({', '.join(_SENSE_COLUMNS)}) VALUES ({', '.join(['%s'] * len(_SENSE_COLUMNS))})"
@@ -566,17 +578,17 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_FULL_MATCH, (bool(on), term_id))
 
     @_db_errors
-    def candidate_keys(self, *, since: date, mode: str, limit: int, samples: int = 3,
-                       recheck_before: Optional[datetime] = None) -> list[Candidate]:
+    def candidate_keys(self, *, since: date, mode: str, limit: int, now: datetime, not_worth_days: int,
+                       not_found_days: int, samples: int = 3) -> list[Candidate]:
         """晚上要查的候選（`since` 之後白天收到的出現紀錄，見 `_SQL_CANDIDATE_KEYS` 的排除與先後），每個帶最近
-        `samples` 筆紀錄。`mode` 是這一輪的模式：照跑不寫查過的，開寫入之後還會再出現一次。`recheck_before` 給了，
-        那之前查過、之後沒有新紀錄的也再出現一次。"""
+        `samples` 筆紀錄。`mode` 是這一輪的模式：照跑不寫查過的，開寫入之後還會再出現一次。最近一次查的結果是不用寫的，
+        `now` 往前 `not_worth_days` 天內不再出現；查不到、佐證沒過的是 `not_found_days` 天；過了之後還要有新紀錄才出現。"""
         if mode not in RUN_MODES:
             raise ValueError(f"不認得的模式：{mode}")
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_CANDIDATE_KEYS, {"since": since, "mode": mode, "limit": limit,
-                                              "recheck_before": recheck_before})
+            cur.execute(_SQL_CANDIDATE_KEYS, {"since": since, "mode": mode, "limit": limit, "now": now,
+                                              "not_worth_days": int(not_worth_days), "not_found_days": int(not_found_days)})
             rows = cur.fetchall()
             keys = [str(r[0]) for r in rows]
             found = self._samples(cur, keys, samples)
@@ -609,13 +621,16 @@ class KnowledgeStore(PgStore):
             return self._samples(cur, keys, limit)
 
     @_db_errors
-    def mark_checked(self, term_keys: list[str], run_id: int, *, up_to_id: int) -> None:
-        """這幾個候選在這一輪查過：`up_to_id` 以前的紀錄都標上（之後新收到的照樣會再讓它上來）。"""
+    def mark_checked(self, term_keys: list[str], run_id: int, *, up_to_id: int, outcome: str) -> None:
+        """這幾個候選在這一輪查過、結果是 `outcome`（`CHECK_OUTCOMES`）：`up_to_id` 以前的紀錄都標上（之後新收到的照樣
+        會再讓它上來，判定不用寫、查不到的要先過了各自的天數）。"""
+        if outcome not in CHECK_OUTCOMES:
+            raise ValueError(f"不認得的查詢結果：{outcome}")
         if not term_keys:
             return
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_MARK_CHECKED, (run_id, list(term_keys), up_to_id))
+            cur.execute(_SQL_MARK_CHECKED, (run_id, outcome, list(term_keys), up_to_id))
 
     # ── 詞義與佐證 ──
     @_db_errors

@@ -1107,6 +1107,7 @@ class _NightStore:
         self.finished = {}
         self.progress = []
         self.marked = []
+        self.outcomes = []
 
     def __getattr__(self, name):
         def record(*args, **kwargs):
@@ -1139,8 +1140,9 @@ class _NightStore:
     def samples_for(self, keys, *, limit):
         return {}
 
-    def mark_checked(self, keys, run_id, *, up_to_id):
+    def mark_checked(self, keys, run_id, *, up_to_id, outcome):
         self.marked.append((tuple(keys), up_to_id))
+        self.outcomes.append(outcome)
 
     def progress_run(self, run_id, **fields):
         self.progress.append(fields)
@@ -1589,14 +1591,34 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("set_sense_status", store.names(), "沒過：狀態先不動")
         self.assertEqual([], store.marked, "到期重查不是候選，不標")
 
-    async def test_rich_nights_recheck_old_skips_and_due_senses(self):
+    async def test_what_each_check_found_is_recorded_on_the_candidate(self):
+        """查過的候選記結果：判定不用寫、查不到（沒寫 skip_kind 的舊格式也算）、想寫但沒過、寫了、寫法是群友名字。"""
+        cases = [({"ref": "c1", "decision": "skip", "skip_reason": "一般詞", "skip_kind": "not_worth"}, "not_worth"),
+                 ({"ref": "c1", "decision": "skip", "skip_reason": "查不到"}, "not_found"),
+                 (dict(GOOD_ITEM, web_evidence=[]), "not_found"),
+                 (GOOD_ITEM, "written")]
+        for item, expected in cases:
+            with self.subTest(expected=expected, item=item.get("skip_kind")):
+                store = _NightStore(candidates=[_candidate(samples=self.samples)])
+                await self.run_evening(store, _Runner(_result(_answer(item))))
+                self.assertEqual([expected], store.outcomes)
+                self.assertEqual(expected, store.finished["detail"]["items"][0]["outcome"])
+        named = _NightStore(candidates=[_candidate(key="糯糯", samples=self.samples)])
+        await self.run_evening(named, _Runner())
+        self.assertEqual(["not_worth"], named.outcomes, "寫法是群友名字：跟指某位群友一樣算不用寫")
+
+    async def test_rich_nights_look_back_longer_and_recheck_due_senses(self):
+        s = self.settings
         self.mode = "on"
         store = _NightStore(candidates=[_candidate(samples=self.samples)])
         self.spendable = [10.0]
         await self.run_evening(store, _Runner(_result(_answer())))
         calls = [k for n, _a, k in store.calls if n == "candidate_keys"]
-        self.assertEqual(2, len(calls))
-        self.assertIsNotNone(calls[1]["recheck_before"])
+        self.assertEqual([TODAY - timedelta(days=s.candidate_days), TODAY - timedelta(days=s.rich_candidate_days)],
+                         [c["since"] for c in calls])
+        for call in calls:
+            self.assertEqual((NOW, s.skip_not_worth_days, s.skip_not_found_days),
+                             (call["now"], call["not_worth_days"], call["not_found_days"]), "查過沒寫的間隔照設定")
         self.assertIn("senses_due", store.names())
 
 

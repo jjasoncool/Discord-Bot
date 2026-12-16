@@ -1579,6 +1579,7 @@ class KnowledgeJobSettings(BaseSettings):
 
     每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（`BudgetToday.nightly_usd`：乾爹與夜間共用這期的總額，
     替乾爹留了、照剩幾天平均；插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用）。這裡的錢都是「從那個數裡怎麼分」。
+    其餘是查證的門檻（幾個網站、幾個人）、查過沒寫的詞多久不再查。
     只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
@@ -1609,10 +1610,13 @@ class KnowledgeJobSettings(BaseSettings):
     #: 時段剩不到這麼多秒就不開新的一批（一批做不完會被叫停，錢白花）
     window_tail_seconds: int = 300
 
-    #: 候選回看幾天；錢多時（第 6 級）回看 `rich_candidate_days`，查過沒結論的詞過 `recheck_skipped_days` 天再查一次
+    #: 候選回看幾天；錢多時（第 6 級）回看 `rich_candidate_days`
     candidate_days: int = 14
     rich_candidate_days: int = 30
-    recheck_skipped_days: int = 7
+    #: 查過沒寫的詞多久內不再當候選（過了之後還要有新的出現紀錄才再查）：判定不用寫的（一般詞、大家都知道的、指某位群友、
+    #: 政治）`skip_not_worth_days`；查不到、拿不準、想寫但佐證或內容沒過的 `skip_not_found_days`（之後可能查得到，間隔短一點）
+    skip_not_worth_days: int = 90
+    skip_not_found_days: int = 30
     #: 每個詞送幾則群友訊息當上下文（第 3 級放寬）；每則截到幾個字
     samples_per_term: int = 3
     rich_samples_per_term: int = 6
@@ -1635,7 +1639,7 @@ class KnowledgeJobSettings(BaseSettings):
     ladder_effort_usd: float = 0.12
     #: ⑤ 一晚多查幾個詞
     ladder_more_terms_usd: float = 0.15
-    #: ⑥ 候選回看更久、沒結論的詞到期再查、到期的可信詞義重查
+    #: ⑥ 候選回看更久、到期的可信詞義重查
     ladder_more_candidates_usd: float = 0.2
     #: ⑦ 換大一級的模型（最貴，最後才開）
     ladder_larger_model_usd: float = 0.4

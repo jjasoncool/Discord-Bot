@@ -86,7 +86,10 @@ class KnowledgeStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.start_run(kind, mode=mode)
         with self.assertRaises(ValueError):
-            self.store.candidate_keys(since=ks.date(2026, 11, 1), mode="off", limit=5)
+            self.store.candidate_keys(since=ks.date(2026, 11, 1), mode="off", limit=5, now=ks.datetime(2026, 11, 20),
+                                      not_worth_days=90, not_found_days=30)
+        with self.assertRaises(ValueError):
+            self.store.mark_checked(["詞"], 3, up_to_id=9, outcome="maybe")
         self.assertEqual([], self.db.statements, "擋下的都沒有碰資料庫")
 
     def test_only_the_owner_writes_trusted_directly_and_the_night_promotes_through_the_status_update(self):
@@ -146,9 +149,12 @@ class KnowledgeStoreTests(unittest.TestCase):
 
     def test_candidates_runs_and_counts(self):
         when = ks.datetime(2026, 11, 20, 1, 0)
-        # recheck_before：那之前查過、之後沒有新紀錄的詞也再拿出來查
-        self.store.candidate_keys(since=ks.date(2026, 11, 1), mode="on", limit=5, recheck_before=when)
-        self.assertEqual(when, self.db.params[-1]["recheck_before"])
+        # 查過沒寫的：判定不用寫、查不到各自隔幾天才再當候選
+        self.store.candidate_keys(since=ks.date(2026, 11, 1), mode="on", limit=5, now=when, not_worth_days=90,
+                                  not_found_days=30)
+        self.assertEqual((when, 90, 30), tuple(self.db.params[-1][k] for k in ("now", "not_worth_days", "not_found_days")))
+        self.store.mark_checked(["詞"], 3, up_to_id=9, outcome="not_worth")
+        self.assertEqual((3, "not_worth", ["詞"], 9), self.db.params[-1], "結果跟查過的那一輪記在同一列")
         self.assertEqual(7, self.store.start_run("local", mode="dry_run"), "本地補寫也記一輪")
         self.store.runs_since(when, kinds=("evening",), detail=True)
         self.assertIn(", detail FROM knowledge.runs", self.db.statements[-1])

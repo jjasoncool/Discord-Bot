@@ -54,7 +54,8 @@
 - 早晚兩輪與本地補寫：`run_evening(bot, deps=, deadline=)`、`run_morning(bot, deps=, deadline=, search=, crawlers=)`、
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
-  `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；`failure_kind(result)`；
+  `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；
+  `check_outcome(verdict)`（查過的候選記成寫了、不用寫、查不到哪一種）；`failure_kind(result)`；
   `last_outcomes()`（這個行程裡各種最近一輪）；`round_running()`（早晚或本地補寫正有一輪在跑，唯讀）；
   `job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
@@ -104,6 +105,10 @@
   沒有網址提及群友名字也沒照抄），不看是哪顆模型寫的。手寫的詞永遠不動；本地草稿一律待確認，等線上模型重查才升。
 - 一批沒答好（Hermes 自己收尾的錯誤也算）交回來的照樣核對；沒交回來的詞、收尾時還沒查完的（unchecked）不標查過、
   本地草稿不退役，下一晚再送；額度滿、Hermes 沒回應整輪停。
+- 查過的候選記下結果（`check_outcome`）：寫了、判定不用寫（skip 且 `skip_kind` 是 not_worth；寫法是群友名字的也算）、
+  其他（查不到、拿不準、想寫但佐證或內容沒過；舊格式沒有 `skip_kind` 的也算這種）。判定不用寫的 `skip_not_worth_days`、
+  其他的 `skip_not_found_days` 天內有新紀錄也不再當候選，過了還要有新紀錄才再查。晚上那輪與本地補寫挑候選都經
+  `_candidates`。
 - 早晚與本地補寫同一時間只跑一輪；叫 Hermes 時不拿顯示卡的閘門（Hermes 會回頭打 bot 的端點）。log 只記數量與編號，
   不記引文與題目；網頁佐證的網址只記在 DEBUG（模型寫的網址可能帶群友的名字）。
 - 新聞搜尋與本地補寫的搜尋一次一個、中間隔開：連打會讓搜尋引擎把這台擋掉，白天插話與 /askai 也跟著查不到。
@@ -857,11 +862,14 @@ class MessageEvidenceItem(BaseModel):
 
 class NightItem(BaseModel):
     """晚上（與本地補寫）交回來的一項：一個詞（c）、一條本地草稿（d）或一條到期重查（v）的結論與佐證。`decision` 是
-    write（照格式寫）、skip（查過、決定不寫）或 unchecked（收尾時還沒查完：跟沒交回來一樣，不核對、不標查過）。"""
+    write（照格式寫）、skip（查過、決定不寫）或 unchecked（收尾時還沒查完：跟沒交回來一樣，不核對、不標查過）。
+    `skip_kind`：skip 的是判定不用寫（not_worth：一般詞、大家都知道的、指某位群友、政治）還是查不到、拿不準（not_found）；
+    沒寫的當 not_found（再查的間隔比較短）。"""
     model_config = ConfigDict(extra="ignore")
     ref: str = Field(pattern=r"^[cdv]\d{1,3}$")
     decision: Literal["write", "skip", "unchecked"]
     skip_reason: str = Field(default="", max_length=_HARD_TEXT)
+    skip_kind: Literal["not_worth", "not_found"] = "not_found"
     kind: Literal["public", "group", "both"] = "public"
     category: Category = "meme"
     aliases: list[str] = Field(default_factory=list, max_length=12)
@@ -1280,13 +1288,12 @@ class Quality:
     effort: str
     max_terms: int
     candidate_days: int
-    recheck_days: Optional[int]
     recheck_due: bool
     model: str
 
 
 def quality_for(per_term_usd: float, settings) -> Quality:
-    """每個詞分到的錢 → 今晚打開到第幾級：讀全文 → 多查幾次 → 多送訊息 → 思考調中 → 多查幾個詞 → 回看更久與到期重查 →
+    """每個詞分到的錢 → 今晚打開到第幾級：讀全文 → 多查幾次 → 多送訊息 → 思考調中 → 多查幾個詞 → 候選回看更久與到期重查 →
     大一級的模型。一級沒到，後面的都不開（門檻寫錯順序也不會跳級）。"""
     s = settings
     steps = (s.ladder_read_page_usd, s.ladder_more_searches_usd, s.ladder_more_messages_usd, s.ladder_effort_usd,
@@ -1302,7 +1309,6 @@ def quality_for(per_term_usd: float, settings) -> Quality:
                    effort=s.rich_reasoning_effort if level >= 4 else s.reasoning_effort,
                    max_terms=s.rich_terms_per_night if level >= 5 else s.max_terms_per_night,
                    candidate_days=s.rich_candidate_days if level >= 6 else s.candidate_days,
-                   recheck_days=s.recheck_skipped_days if level >= 6 else None,
                    recheck_due=level >= 6,
                    model=s.larger_model if level >= 7 else s.model)
 
@@ -1859,6 +1865,15 @@ async def verify_items(deps: NightDeps, terms: dict[str, PackTerm], items: list[
     return verdicts
 
 
+def check_outcome(verdict: Verdict) -> str:
+    """查過的候選記成哪一種（`KnowledgeStore.mark_checked`）：寫了（照跑不寫是會升）、判定不用寫、其他（查不到、拿不準、
+    想寫但佐證或內容沒過）。後兩種在各自的天數內不再當候選。"""
+    item = verdict.item
+    if item.decision == "write" and verdict.promote:
+        return "written"
+    return "not_worth" if item.decision == "skip" and item.skip_kind == "not_worth" else "not_found"
+
+
 def write_verdict(store, verdict: Verdict, *, model: str, event_ids: dict[str, Optional[int]]) -> str:
     """寫入模式：通過的照升級那條升（先寫待確認、寫佐證再改可信，升級時間才記得上）；本地草稿重查通過走 `confirm_draft`、
     沒過就退役；到期重查通過刷新驗證時間、加新佐證，沒過不動。手寫的詞永遠不動。回這一項做了什麼（給紀錄）。同步。"""
@@ -1965,18 +1980,16 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         outcome.status, outcome.failure, outcome.note = "failed", "no_main_guild", "找不到群主的伺服器（OWNER_ID）"
         return await _finish(deps, outcome, detail)
     mode = outcome.mode
-    base = await asyncio.to_thread(store.candidate_keys, since=today - timedelta(days=s.candidate_days), mode=mode,
-                                   limit=s.rich_terms_per_night, samples=s.rich_samples_per_term)
+    base = await _candidates(deps, mode=mode, days=s.candidate_days, limit=s.rich_terms_per_night,
+                             samples=s.rich_samples_per_term)
     drafts = await asyncio.to_thread(store.pending_drafts, limit=s.rich_terms_per_night) if mode == "on" else []
     # 早上那輪還沒跑：它的那份先留著
     money = max(0.0, await _spendable() - s.morning_usd)
     quality = quality_for(money / max(1, len(base) + len(drafts)), s)
     due: list[DueSense] = []
     if quality.recheck_due:
-        base = await asyncio.to_thread(
-            store.candidate_keys, since=today - timedelta(days=quality.candidate_days), mode=mode,
-            limit=s.rich_terms_per_night, samples=s.rich_samples_per_term,
-            recheck_before=now - timedelta(days=quality.recheck_days or 0))
+        base = await _candidates(deps, mode=mode, days=quality.candidate_days, limit=s.rich_terms_per_night,
+                                 samples=s.rich_samples_per_term)
         if mode == "on":
             due = await asyncio.to_thread(store.senses_due, s.ttl_days_by_category, default_days=s.default_ttl_days,
                                           now=now, limit=s.recheck_per_night)
@@ -2001,7 +2014,9 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
     pack = await build_pack(entries, samples, guild=guild, excluded=excluded, member_parts=parts, per_term=quality.samples)
     detail["drops"], detail["emptied"] = pack.drops, pack.emptied
     for named in pack.named:
-        await asyncio.to_thread(store.mark_checked, [named.term_key], outcome.run_id, up_to_id=named.last_id)
+        # 寫法是群友的名字：跟「指某一位群友」一樣算不用寫
+        await asyncio.to_thread(store.mark_checked, [named.term_key], outcome.run_id, up_to_id=named.last_id,
+                                outcome="not_worth")
     if not pack.terms:
         outcome.status, outcome.note = "done", f"樣本都濾掉了（{pack.emptied} 個詞這一晚不送）"
         return await _finish(deps, outcome, detail, candidates=len(entries), model=quality.model)
@@ -2053,7 +2068,9 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                 written += summary["written"] in ("promoted", "refreshed")
             detail["items"].append(summary)
             if verdict.term.ref[0] in "cd" and verdict.term.last_id is not None:
-                await asyncio.to_thread(store.mark_checked, [verdict.term.key], outcome.run_id, up_to_id=verdict.term.last_id)
+                summary["outcome"] = check_outcome(verdict)
+                await asyncio.to_thread(store.mark_checked, [verdict.term.key], outcome.run_id, up_to_id=verdict.term.last_id,
+                                        outcome=summary["outcome"])
         if written:
             invalidate()
         totals["checked"] += len(verdicts)
@@ -2095,6 +2112,14 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                 outcome.run_id, mode, len(pack.terms), batch_no, totals["checked"], totals["written"], outcome.left_over,
                 outcome.usd)
     return await _finish(deps, outcome, detail, candidates=len(entries), model=quality.model, **totals)
+
+
+async def _candidates(deps: NightDeps, *, mode: str, days: int, limit: int, samples: int) -> list[Candidate]:
+    """晚上要查的候選（晚上那輪與本地補寫共用）：回看 `days` 天，判定不用寫、查不到的各自隔多久才再當候選照設定。"""
+    s, now = deps.settings, deps.now()
+    return await asyncio.to_thread(deps.store.candidate_keys, since=now.date() - timedelta(days=days), mode=mode,
+                                   limit=limit, samples=samples, now=now, not_worth_days=s.skip_not_worth_days,
+                                   not_found_days=s.skip_not_found_days)
 
 
 def _budget_alert(outcome: RoundOutcome) -> None:
@@ -2469,7 +2494,8 @@ _DRAFT_ITEM_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "ref": {"type": "string"}, "decision": {"type": "string", "enum": ["write", "skip"]},
-        "skip_reason": {"type": "string"}, "kind": {"type": "string", "enum": ["public", "group", "both"]},
+        "skip_reason": {"type": "string"}, "skip_kind": {"type": "string", "enum": ["not_worth", "not_found"]},
+        "kind": {"type": "string", "enum": ["public", "group", "both"]},
         "category": {"type": "string", "enum": list(_CATEGORY_LABELS)},
         "aliases": {"type": "array", "items": {"type": "string"}}, "meaning": {"type": "string"},
         "group_usage": {"type": "string"}, "event_date": {"type": ["string", "null"]},
@@ -2628,8 +2654,8 @@ async def _local_body(guild, deps: NightDeps, outcome: RoundOutcome, detail: dic
         llm = LLMService()
     s, store = deps.settings, deps.store
     today = deps.now().date()
-    candidates = await asyncio.to_thread(store.candidate_keys, since=today - timedelta(days=s.candidate_days),
-                                         mode=outcome.mode, limit=s.local_draft_max, samples=s.samples_per_term)
+    candidates = await _candidates(deps, mode=outcome.mode, days=s.candidate_days, limit=s.local_draft_max,
+                                   samples=s.samples_per_term)
     parts = await asyncio.to_thread(_member_parts, guild)
     pack = await build_pack([("c", c) for c in candidates], {c.term_key: list(c.samples) for c in candidates},
                             guild=guild, excluded=excluded, member_parts=parts, per_term=s.samples_per_term)
