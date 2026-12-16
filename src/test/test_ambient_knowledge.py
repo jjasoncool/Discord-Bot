@@ -482,26 +482,67 @@ class LookupSightingsTests(CollectSightingsTests):
 
     def test_the_term_is_the_part_of_the_query_that_was_said(self):
         cases = {
-            ("何意味 梗 意思", ("何意味是什麼梗啊",)): ("何意味", 0),
-            ("MyGO 是什麼", ("今天好累", "樓上 mygo 好看")): ("MyGO", 1),
-            ("何意味是什麼梗", ("何意味 好好笑",)): ("何意味", 0),
-            ("484 意思", ("這也 484",)): ("484", 0),
-            ("鎖暝 意思", ("3.7 的鎖暝好強",)): ("鎖暝", 0),
-            ("the rizz meaning", ("the rizz is real",)): ("rizz", 0),
-            ("Blue Archive 是什麼", ("blue archive 好玩嗎",)): ("Blue Archive", 0),
+            ("何意味 梗 意思", ("何意味是什麼梗啊",)): [("何意味", 0)],
+            ("MyGO 是什麼", ("今天好累", "樓上 mygo 好看")): [("MyGO", 1)],
+            ("何意味是什麼梗", ("何意味 好好笑",)): [("何意味", 0)],
+            ("484 意思", ("這也 484",)): [("484", 0)],
+            ("鎖暝 意思", ("3.7 的鎖暝好強",)): [("鎖暝", 0)],
+            ("the rizz meaning", ("the rizz is real",)): [("rizz", 0)],
+            ("Blue Archive 是什麼", ("blue archive 好玩嗎",)): [("Blue Archive", 0)],
             # 對話裡沒有原樣出現
-            ("割韭菜 意思", ("又在割 韭菜",)): None,
-            # 不是在問意思：查事實，字雖然是群友剛講的也不收
-            ("鎖暝 強不強", ("鎖暝強不強啊",)): None,
-            ("RTX 5090 規格", ("5090 規格多少",)): None,
-            ("台北 天氣", ("台北今天好熱",)): None,
-            ("USD TWD 匯率", ("美金 匯率 多少",)): None,
+            ("割韭菜 意思", ("又在割 韭菜",)): [],
             # 版本號不是詞
-            ("3.7 意思", ("3.7 更新了",)): None,
+            ("3.7 意思", ("3.7 更新了",)): [],
         }
         for (query, texts), expected in cases.items():
             with self.subTest(query=query):
-                self.assertEqual(ak.lookup_term(query, list(texts)), expected)
+                self.assertEqual(ak.lookup_terms(query, list(texts)), expected)
+
+    def test_a_fact_lookup_collects_the_unknown_word_not_what_she_already_knows(self):
+        cases = {
+            # 沒有記號的查事實也收；遊戲本身的名字不算詞，也不跟後面的字連成一段
+            ("鳴潮 白銀", ("但白銀要回本應該要一段時間",)): [("白銀", 0)],
+            ("鳴潮 白銀", ("鳴潮好玩", "鳴潮白銀都在抽")): [("白銀", 1)],
+            ("WUTHERING WAVES Lucielle", ("wuthering waves 的 lucielle 好看",)): [("Lucielle", 0)],
+            ("WuWa 庫洛 白銀", ("wuwa 庫洛 白銀",)): [("白銀", 0)],
+            # 泛用字拿掉，挑剩下的詞，不收整串
+            ("白銀 角色 卡池 攻略", ("白銀角色卡池攻略在哪",)): [("白銀", 0)],
+            ("鎖暝 強不強", ("鎖暝強不強啊",)): [("鎖暝", 0)],
+            # 只剩她本來就知道的字：不收
+            ("鳴潮 攻略 版本", ("鳴潮攻略 版本更新了",)): [],
+            ("Wuthering Waves", ("wuthering waves 好玩",)): [],
+            ("RTX 5090 規格", ("5090 規格多少",)): [],
+            ("AI 新聞", ("AI 又上新聞",)): [],
+            ("12月11日 TGA", ("TGA 12月11日 頒獎",)): [("TGA", 0)],
+            # 天氣、匯率：剩下的是地名、幣別
+            ("台北 天氣", ("台北今天好熱",)): [],
+            ("USD TWD 匯率", ("美金 匯率 多少",)): [],
+            # 只在網址裡出現的不算群友講的
+            ("Drunken Goddess", ("https://klipy.com/gifs/drunken-goddess-reflux",)): [],
+            ("Drunken Goddess", ("drunken goddess 好好笑 https://klipy.com/gifs/x",)): [("Drunken Goddess", 0)],
+        }
+        for (query, texts), expected in cases.items():
+            with self.subTest(query=query, texts=texts):
+                self.assertEqual(ak.lookup_terms(query, list(texts)), expected)
+
+    def test_every_part_of_one_query_that_was_said_is_collected(self):
+        cases = {
+            # 長的先、同長從左到右；各自的出處是第一則對上的訊息
+            ("新聯邦 婭婭", ("婭婭好可愛", "新聯邦那邊的劇情")): [("新聯邦", 1), ("婭婭", 0)],
+            ("奇波 自動搬運 作物", ("奇波會自動搬運作物嗎",)): [("自動搬運作物", 0), ("奇波", 0)],
+            # 收了長的那段，它用到的查詢字不再拿去組別段
+            ("白銀 之城", ("白銀之城開了",)): [("白銀之城", 0)],
+            # 只差大小寫的只收一次
+            ("MyGO mygo", ("樓上 mygo 好看",)): [("MyGO", 0)],
+        }
+        for (query, texts), expected in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(ak.lookup_terms(query, list(texts)), expected)
+
+    def test_one_query_collects_at_most_the_cap(self):
+        words = ["奇波", "磨坊", "耕田", "茶壺", "骰子", "路障"][:ak.LOOKUP_MAX_TERMS + 1]
+        self.assertEqual(ak.lookup_terms(" ".join(words), ["、".join(words)]),
+                         [(w, 0) for w in words[:ak.LOOKUP_MAX_TERMS]], "長度一樣時留左邊的")
 
     def test_a_lookup_found_in_the_chat_is_collected_with_its_results(self):
         top = ({"title": "何意味", "url": "https://a.example", "snippet": "網路用語"},)
@@ -514,6 +555,7 @@ class LookupSightingsTests(CollectSightingsTests):
     def test_lookups_that_should_not_be_collected(self):
         said = self.message("小明 又來了 何意味")
         self.assertEqual(ak.lookup_sightings([("小明 是誰", ())], [said], guild=self.guild), [], "群友的名字")
+        self.assertEqual(ak.lookup_sightings([("小明 鳴潮 角色", ())], [said], guild=self.guild), [], "查事實的也擋群友的名字")
         self.assertEqual(ak.lookup_sightings([("小明哥 意思", ())], [self.message("小明哥好帥")], guild=self.guild), [],
                          "群友的名字加別的字")
         self.assertEqual(ak.lookup_sightings([("何意味 意思", ())], [self.message("何意味", channel=500)], guild=self.guild),
@@ -523,6 +565,20 @@ class LookupSightingsTests(CollectSightingsTests):
         self.assertEqual(len(ak.lookup_sightings([("何意味 意思", ())], [said], guild=self.guild)), 1)
         self.switch.knowledge_mode = "off"
         self.assertEqual(ak.lookup_sightings([("何意味 意思", ())], [said], guild=self.guild), [], "開關關著")
+
+    def test_each_term_of_one_query_is_its_own_sighting_and_checked_on_its_own(self):
+        top = ({"url": "https://a.example"},)
+        cute = SimpleNamespace(**{**vars(self.message("婭婭好可愛")), "id": 9002})
+        rows = ak.lookup_sightings([("新聯邦 婭婭", top)], [cute, self.message("新聯邦那邊的劇情")], guild=self.guild)
+        self.assertEqual([(r.term, r.message_id, r.quote, r.query, r.results) for r in rows],
+                         [("新聯邦", 9001, "新聯邦那邊的劇情", "新聯邦 婭婭", top), ("婭婭", 9002, "婭婭好可愛", "新聯邦 婭婭", top)])
+        said = self.message("小明 又來了 何意味")
+        self.assertEqual([r.term for r in ak.lookup_sightings([("小明 何意味 意思", ())], [said], guild=self.guild)],
+                         ["何意味"], "群友的名字只擋那個詞，同一次查詢的別的詞照收")
+        hidden = self.message("婭婭好可愛", channel=500)
+        self.assertEqual([r.term for r in ak.lookup_sightings([("新聯邦 婭婭", ())],
+                                                              [hidden, self.message("新聯邦那邊的劇情")], guild=self.guild)],
+                         ["新聯邦"], "出處在清單裡的頻道的那個詞不收")
 
     def test_only_real_web_and_intel_lookups_count(self):
         from llm.ambient import ambient_search
@@ -550,7 +606,7 @@ class LookupSightingsTests(CollectSightingsTests):
 
 
 class AskaiLookupSightingsTests(CollectSightingsTests):
-    """/askai 這題查過的詞（沿用上面那組頻道、開關、清單）：問意思、而且詞在問句裡原樣出現才收。"""
+    """/askai 這題查過的詞（沿用上面那組頻道、開關、清單）：詞在問句裡原樣出現才收，問意思與查事實都算。"""
 
     def sightings(self, looked, question, channel=100):
         return ak.askai_lookup_sightings(looked, question, guild=self.guild,
@@ -564,9 +620,20 @@ class AskaiLookupSightingsTests(CollectSightingsTests):
                          ("何意味", "askai", "何意味 梗 意思", top, 4242, 7, TODAY))
         self.assertEqual(row.quote, "群組裡一直有人講何意味，那是什麼")
 
+    def test_a_fact_lookup_said_in_the_question_is_collected_too(self):
+        (row,) = self.sightings([("鳴潮 白銀 評價", ())], "白銀好玩嗎")
+        self.assertEqual((row.term, row.origin, row.query), ("白銀", "askai", "鳴潮 白銀 評價"))
+
+    def test_every_term_of_a_query_said_in_the_question_is_collected(self):
+        rows = self.sightings([("新聯邦 婭婭 劇情", ()), ("婭婭 意思", ())], "新聯邦的婭婭是誰")
+        self.assertEqual([(r.term, r.query, r.message_id) for r in rows],
+                         [("新聯邦", "新聯邦 婭婭 劇情", 4242), ("婭婭", "新聯邦 婭婭 劇情", 4242), ("婭婭", "婭婭 意思", 4242)],
+                         "每個詞一筆；兩次查詢收到同一個詞由寫入那邊去重")
+
     def test_askai_lookups_that_should_not_be_collected(self):
         cases = {
-            "查事實不是問意思": ([("鎖暝 強不強", ())], "鎖暝強不強"),
+            "只剩遊戲名字與泛用字": ([("鳴潮 攻略 版本", ())], "鳴潮攻略版本"),
+            "查事實的群友名字": ([("小明 鳴潮", ())], "小明玩鳴潮嗎"),
             "問句裡沒有這個詞": ([("割韭菜 意思", ())], "最近大家在講什麼梗"),
             "群友的名字": ([("小明 是誰", ())], "小明是誰啊"),
             "群友的名字加別的字": ([("小明哥 意思", ())], "小明哥是什麼意思"),

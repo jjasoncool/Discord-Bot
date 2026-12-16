@@ -42,9 +42,10 @@
   /askai 的問題；`askai_looked_up(web_calls, intel_calls)`／`askai_lookup_sightings(...)`／
   `collect_askai_lookups(question, interaction, *, web_calls, intel_calls)`：/askai 這題查過、而且在問句裡原樣出現的詞；
   `lookup_sightings(looked, messages, *, guild)`／`collect_lookups(...)`：插話時琇紫查過的詞（`looked` 是
-  `ambient_search.looked_up` 的結果，`messages` 是她這次看到的訊息、新的在前）；`lookup_term(query, texts)`：查詢字裡哪一段
-  是對話裡原樣出現的詞；`slang_sightings(evidence, rows, *, guild)`／`collect_slang(guild, member_names)`：人格 agent 算出的
-  群內流行語（每天 04:00 維護、人格發布之後叫）。
+  `ambient_search.looked_up` 的結果，`messages` 是她這次看到的訊息、新的在前）；`lookup_terms(query, texts)`：查詢字裡在對話裡
+  原樣出現的每一段 →（詞, 第幾則）清單，最多 `LOOKUP_MAX_TERMS` 個（問意思與查事實都算）；
+  `slang_sightings(evidence, rows, *, guild)`／`collect_slang(guild, member_names)`：人格 agent 算出的群內流行語（每天 04:00
+  維護、人格發布之後叫）。
 - 夜間交回來的 JSON：`NightItem`（晚上與本地補寫的一項）、`MorningEvent`（早上的一件事）、`parse_night_items(text, refs)`／
   `parse_morning_events(text, sources, events)` → `Parsed`（壞的那一項丟掉、其他照收）；`LOCAL_DRAFT_FORMAT`（本地模型的輸出
   格式）；三份工作說明 `NIGHT_JOB_PATH`、`MORNING_JOB_PATH`、`LOCAL_DRAFT_PATH`。
@@ -75,11 +76,16 @@
 - 收候選的前提：開關 `knowledge_mode` 是 dry_run 或 on、群主設過夜間不讀的頻道清單（還沒設就一個都不收）、不是清單裡的頻道、
   不是私人討論串（`channel_registry.knowledge_channel_excluded`；乾爹串在 `on_message` 開頭就交出去了）。詞裡有群友名字的不收
   （跟查詢字出網前同一套檢查：名字在詞裡任何位置都算，名字含自介、印象裡的暱稱）：「某某是誰」問的常是群友，候選晚上會送去查。寫不進資料庫只記一行警告，不重試：同一個詞還會再被問到。
-- 插話查過的詞只收「問意思、問梗」的查詢（查詢字有「意思」「梗」「是什麼」「meaning」這類記號）：沒有記號的是查事實
-  （規格、天氣、新聞、遊戲資料），查詢字裡的字多半也是群友剛講的，收了會把「規格」「匯率」當成詞。去掉記號後，挑最長的一段
-  在她看到的某一則群友訊息裡原樣出現，那則就是出處；對不上（她改寫了、翻成英文）就不收。英數的詞要前後是字界
-  （「su」不算出現在 super 裡）；中文的詞照原樣出現就算，不像比對條目那樣要求兩字以下的有字界：這個詞是她看了對話才寫進
-  查詢的，「3.7 的鎖暝好強」裡的「鎖暝」就是她查的那個。版本號、數字不算詞。不管最後有沒有開口都收：查了就代表群裡在講。
+- 插話與 /askai 查過的詞：問意思的（查詢字有「意思」「梗」「是什麼」「meaning」這類記號）與查事實的都收：她不認得群友
+  在講的新東西時，常直接查事實（「鳴潮 白銀」），不會加記號。查詢字先拿掉記號、雜字與她本來就知道的字：這款遊戲與開發商的
+  名字（大小寫不分）、查事實常帶的泛用字（攻略、版本、角色、新聞、規格…）、正反問（強不強）、版本號；查事實的再拿掉數字
+  開頭的（年份、數量、日期）與兩個字母以下的英數縮寫，查天氣、匯率、股價的整個不收（剩下的是地名、幣別、公司）。之後從最長的
+  一段往短的找（同長從左到右），每一段在她看到的某一則群友訊息（/askai 是問句）裡原樣出現的都收、每個詞一筆，出處是那個詞
+  對上的第一則；收了的那段用到的查詢字不再拿去組別段（收了「白銀之城」不另收「白銀」），只差大小寫的只收一次，一次查詢最多
+  `LOOKUP_MAX_TERMS` 個；群友名字、夜間不讀的頻道每個詞各自判斷。對不上（她改寫了、翻成英文）就不收，訊息裡的網址不算。
+  英數的詞要前後是字界（「su」不算出現在 super 裡）；中文的詞照原樣出現就算，不像比對條目那樣要求兩字以下的有字界：
+  這個詞是她看了對話才寫進查詢的，「3.7 的鎖暝好強」裡的「鎖暝」就是她查的那個。不管最後有沒有開口都收：查了就代表群裡在講。
+  查事實收到的會混進一般詞（「讀取」「召喚」）：泛用字清單只擋每次都會先被挑中的那些，其他的照收，晚上查的時候決定寫不寫。
 - 群內流行語的佐證要一則一則核對：是那個人自己講的、沒被刪、原樣有這個詞（描述是模型寫的，佐證不一定真的有這個詞）、
   在能讀的頻道（人格 agent 讀全部頻道，包括排除的與私人討論串）；核對完還有 ≥2 個人講過才收，每則佐證一列。同一個詞
   每晚都會再算出來，靠「同一則、同一個詞、同一個來源只記一次」不重複多記。
@@ -104,6 +110,10 @@
 
 例外與決策：
 - 夜間的程式都放在這一檔（白天比對、收候選、早晚兩輪、驗證、排程、本地補寫），不另開模組。
+- 一次查詢裡對得上的段都收，不只收最長的一段：她查事實時常把群裡剛講的新詞和幾個描述字放在同一次查詢，只收一段常挑到
+  描述字黏成的片段、漏掉真正的新詞（「奇波 磨坊 耕田 遊戲 自動搬運 作物」只收到「自動搬運作物」）。多收的多半是一般詞，
+  晚上那輪查的時候會再擋，收詞這一步寧可多收。上限 `LOOKUP_MAX_TERMS`：新詞多半排在查詢字前面，用過去兩個月的插話查詢
+  量過，第三段偶爾還是新詞，第四段以後只多收一般詞。
 - 封存的討論串在快取裡找不到時照現有規則當成不讀（不改看上層頻道：那會放寬私人串的保護），丟掉幾則記在 detail。
 - 訊息佐證的引文下限：訊息本來就比下限短時整則照抄也算（短的梗常常整則就那幾個字；訊息本身已經用編號查過原文）。
 - 本地補寫的觸發：連不上線上模型或 Hermes、額度滿、今天的錢不夠一批；Hermes 回 429（件數設太小）與群主關掉線上模型都不補。
@@ -588,16 +598,37 @@ def collect_askai(question: str, interaction) -> None:
         logger.warning("收 /askai 的夜間候選失敗：%s", exc, exc_info=True)
 
 
-#: 查詢字在問「這是什麼意思、什麼梗」的記號（模型照查詢規則查不懂的詞時會加）；沒有這類記號的是查事實（規格、天氣、
-#: 新聞、遊戲資料），不收
+#: 查詢字在問「這是什麼意思、什麼梗」的記號（模型照查詢規則查不懂的詞時會加）：拿掉，詞後面黏著的也拿掉
 _MEANING_MARKERS = ("是什麼意思", "是什麼梗", "是啥意思", "是啥梗", "什麼意思", "啥意思", "什麼梗", "是什麼", "是啥", "是誰",
                     "意思", "梗", "由來", "出處")
 _MEANING_WORDS = frozenset({"meaning", "meme", "mean", "means", "slang"})
 #: 去掉記號後，查詢字裡還會有的不是詞本身的字
 _LOOKUP_NOISE = frozenset({"什麼", "啥", "誰", "來源", "中文", "翻譯", "網路用語", "用語", "what", "is", "does", "the", "a", "an",
                            "of", "origin"})
-#: 版本號、日期不算詞（「3.7」「11/27」）；純數字的諧音（「484」）照收
+#: 這款遊戲與開發商的名字：群裡天天講、她本來就知道，查事實時又常拿它當範圍（「鳴潮 白銀」），不拿掉每次都會收到它
+_GAME_NAME = re.compile(r"(?<![a-z0-9])(?:wuthering\s*waves|wuwa|kuro\s*games?)(?![a-z0-9])|鳴潮|鸣潮|庫洛|库洛",
+                        re.IGNORECASE)
+#: 查事實常帶的泛用字（遊戲資料、新聞、查詢範圍）：查詢字裡的字多半是群友剛講的，這些留著會先被當成詞收
+_FACT_WORDS = frozenset({
+    "遊戲", "游戏", "手遊", "手游", "新遊戲", "角色", "新角色", "五星", "四星", "武器", "卡池", "角色池", "武器池", "抽卡", "保底",
+    "劇情", "剧情", "主線", "活動", "活动", "關卡", "副本", "玩法", "技能", "天賦", "配隊", "配队", "隊伍", "傷害", "攻擊", "輔助",
+    "強度", "專武", "聲骸", "敵人", "新怪", "造型", "外觀", "外观", "試玩", "實機", "攻略", "一圖流", "版本", "更新", "改版", "前瞻",
+    "直播", "連動", "联动", "情報", "新情報", "官方", "官網", "公告", "宣布", "發表", "公測", "上線", "預約", "下載", "下载", "容量",
+    "日期", "宣傳圖", "廣告", "評價", "评价", "討論", "討論度", "心得", "介紹", "教學", "推薦", "懶人包", "新聞", "新闻", "頭條",
+    "焦點", "實況主", "崩潰", "崩溃", "閃退", "闪退", "黑屏", "顯卡", "显卡", "規格", "规格", "價格", "价格", "巴哈", "巴哈姆特",
+    "ptt", "fb", "臉書",
+    "game", "games", "character", "characters", "banner", "gacha", "update", "version", "patch", "release", "date",
+    "news", "price", "review", "guide", "build", "official", "download", "trailer", "dlc", "expansion"})
+#: 查天氣、匯率、股價的查詢整個不收：裡面剩下的是地名、幣別、公司，不是群裡的詞
+_LIFE_INFO = frozenset({"天氣", "天气", "氣溫", "气温", "下雨", "颱風", "台风", "匯率", "汇率", "股價", "股价", "weather",
+                        "forecast"})
+#: 「強不強」「有沒有」這類正反問：是在問事，不是詞
+_EITHER_OR = re.compile(r"(.)[不沒没]\1")
+#: 版本號、日期不算詞（「3.7」「11/27」）；純數字的諧音（「484」）問意思時照收。查事實時數字開頭的是年份、數量、日期、
+#: 型號，兩個字母以下的英數是大家都知道的縮寫（AI、PS），也不算
 _NUMBERISH = re.compile(r"^\d+(?:[.\-/:]\d+)+$")
+#: 一次查詢最多收幾個詞：新詞多半排在查詢字前面，後面幾段多是描述字（理由見模組說明「例外與決策」）
+LOOKUP_MAX_TERMS = 3
 
 
 def _strip_marker(token: str) -> str:
@@ -611,35 +642,61 @@ def _strip_marker(token: str) -> str:
     return token
 
 
-def lookup_term(query: str, texts: list[str]) -> Optional[tuple[str, int]]:
-    """查詢字是在問某個詞的意思、而且那個詞在對話裡原樣出現 →（詞, 第幾則）；不是問意思、或都對不上回 None。
-    去掉記號與雜字後從最長的一段往短的找；中文那段在對話裡常是連著寫的，空白隔開的幾個詞也試連起來的寫法。"""
+def _not_a_term(word: str, *, asks_meaning: bool) -> bool:
+    lowered = word.lower()
+    return (lowered in _LOOKUP_NOISE or lowered in _FACT_WORDS or bool(_NUMBERISH.match(word))
+            or bool(_EITHER_OR.search(word))
+            or (not asks_meaning and (word[0].isdigit() or (word.isascii() and len(word) < 3))))
+
+
+def lookup_terms(query: str, texts: list[str]) -> list[tuple[str, int]]:
+    """查詢字裡每一段在對話裡原樣出現的詞 →（詞, 第幾則）的清單，最多 `LOOKUP_MAX_TERMS` 個；都對不上回空清單。
+    問意思的記號、雜字、這款遊戲的名字、查事實常帶的泛用字、正反問、版本號拿掉後，從最長的一段往短的找、同長從左到右；
+    中文那段在對話裡常是連著寫的，空白隔開的幾個詞也試連起來的寫法。收了的那段用到的查詢字不再拿去組別段，只差大小寫的
+    只收一次。訊息裡的網址不算：連結的網址常帶標題，查那個連結時字會跟網址對上，但那不是群友講的。"""
     words = query.split()
-    if not any(m in query for m in _MEANING_MARKERS) and not any(w.lower() in _MEANING_WORDS for w in words):
-        return None
+    asks_meaning = any(m in query for m in _MEANING_MARKERS) or any(w.lower() in _MEANING_WORDS for w in words)
+    if not asks_meaning and any(w in query.lower() for w in _LIFE_INFO):
+        return []
     tokens = []
-    for word in words:
+    for word in _GAME_NAME.sub(" ", query).split():
         if word.lower() in _MEANING_WORDS or word in _MEANING_MARKERS:
             continue
         word = _strip_marker(word)
-        if word and word.lower() not in _LOOKUP_NOISE and not _NUMBERISH.match(word):
+        if word and not _not_a_term(word, asks_meaning=asks_meaning):
             tokens.append(word)
-    lowered = [text.lower() for text in texts]
+    lowered = [_URL_IN_TEXT.sub(" ", text).lower() for text in texts]
+    used = [False] * len(tokens)
+    found: dict[str, tuple[str, int]] = {}
     for size in range(len(tokens), 0, -1):
         for start in range(len(tokens) - size + 1):
+            if any(used[start:start + size]):
+                continue
             run = tokens[start:start + size]
-            for term in dict.fromkeys((" ".join(run), "".join(run))):
-                if _NUMBERISH.match(term) or not _plausible(term, quoted=False):
-                    continue
-                needle = term.lower()
-                for index, text in enumerate(lowered):
-                    if _found(text, needle, strict=term.isascii()):
-                        return term, index
+            hit = _said(run, lowered, asks_meaning=asks_meaning)
+            if hit is None:
+                continue
+            used[start:start + size] = [True] * size
+            found.setdefault(hit[0].lower(), hit)
+            if len(found) >= LOOKUP_MAX_TERMS:
+                return list(found.values())
+    return list(found.values())
+
+
+def _said(run: list[str], lowered: list[str], *, asks_meaning: bool) -> Optional[tuple[str, int]]:
+    """這一段（空白隔開或連起來的寫法）在哪一則訊息裡原樣出現 →（詞, 第幾則）；不算詞或都沒出現回 None。"""
+    for term in dict.fromkeys((" ".join(run), "".join(run))):
+        if _not_a_term(term, asks_meaning=asks_meaning) or not _plausible(term, quoted=False):
+            continue
+        needle = term.lower()
+        for index, text in enumerate(lowered):
+            if _found(text, needle, strict=term.isascii()):
+                return term, index
     return None
 
 
 def lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], messages: list, *, guild) -> list[Sighting]:
-    """插話時琇紫查過的詞：查詢字裡有一段在她看到的群友訊息裡原樣出現，才收，出處是那一則。"""
+    """插話時琇紫查過的詞：查詢字裡每一段在她看到的群友訊息裡原樣出現的都收，各一筆，出處是那個詞對上的那一則。"""
     if guild is None or not looked:
         return []
     humans = [m for m in messages if m is not None and not getattr(m.author, "bot", False) and getattr(m, "content", "")]
@@ -648,17 +705,14 @@ def lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], messa
     parts = _member_parts(guild)
     rows: list[Sighting] = []
     for query, top in looked:
-        found = lookup_term(query, [m.content for m in humans])
-        if found is None or _names_member(found[0], parts):
-            continue
-        term, index = found
-        source = humans[index]
-        if not _readable(guild, source.channel.id):
-            continue
-        channel_id, thread_id = _channel_ids(source.channel)
-        rows.append(Sighting(term=term, origin="lookup", seen_on=source.created_at.astimezone(APP_TZ).date(),
-                             guild_id=guild.id, channel_id=channel_id, thread_id=thread_id, message_id=source.id,
-                             author_id=source.author.id, quote=source.content, query=query, results=top))
+        for term, index in lookup_terms(query, [m.content for m in humans]):
+            source = humans[index]
+            if _names_member(term, parts) or not _readable(guild, source.channel.id):
+                continue
+            channel_id, thread_id = _channel_ids(source.channel)
+            rows.append(Sighting(term=term, origin="lookup", seen_on=source.created_at.astimezone(APP_TZ).date(),
+                                 guild_id=guild.id, channel_id=channel_id, thread_id=thread_id, message_id=source.id,
+                                 author_id=source.author.id, quote=source.content, query=query, results=top))
     return rows
 
 
@@ -683,12 +737,12 @@ def askai_looked_up(web_calls: Iterable[dict], intel_calls: Iterable[dict]) -> l
 
 def askai_lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], question: str, *, guild, channel,
                            interaction_id: int, user_id: int, at: datetime) -> list[Sighting]:
-    """/askai 這題查過的詞：查詢字在問某個詞的意思、那個詞在問句裡原樣出現才收（`lookup_term`）。前提、頻道與名字的
-    檢查跟問句那份一樣；查詢字裡有群友名字的也不收（交給 Hermes 的那題，搜尋在 search-mcp 那邊跑，紀錄裡沒有它名字
-    檢查的結果，這裡用同一份名字片段再查一次）；`message_id` 存指令的 id。"""
+    """/askai 這題查過的詞：查詢字裡每一段在問句裡原樣出現的都收、每個詞一筆，問意思與查事實都算（`lookup_terms`）。
+    前提、頻道與名字的檢查跟問句那份一樣；查詢字裡有群友名字的也不收（交給 Hermes 的那題，搜尋在 search-mcp 那邊跑，
+    紀錄裡沒有它名字檢查的結果，這裡用同一份名字片段再查一次）；`message_id` 存指令的 id。"""
     if guild is None or channel is None or not looked or not question:
         return []
-    found = [(query, top, hit[0]) for query, top in looked if (hit := lookup_term(query, [question])) is not None]
+    found = [(query, top, term) for query, top in looked for term, _ in lookup_terms(query, [question])]
     if not found or not _readable(guild, channel.id):
         return []
     parts = _member_parts(guild)
