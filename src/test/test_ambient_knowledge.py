@@ -104,10 +104,11 @@ class MatchTests(unittest.TestCase):
     def test_lines_have_the_category_date_and_are_cut(self):
         news = ak.Match("輝達財報", "輝達財報", entry(1, "輝達財報", category="news", event_date=date(2026, 11, 25),
                                                      meaning="說" * 120))
-        self.assertEqual("輝達財報（新聞，2026-11-25）：" + "說" * ak.LINE_CHARS + "…", ak.line_for(news))
+        self.assertEqual("輝達財報（新聞，2026-11-25）：" + "說" * ak.LINE_CHARS + "…", ak.line_for(news, today=TODAY))
         meme = ak.Match("何意味", "何意味", entry(1, "何意味", category="meme", first_seen=date(2026, 11, 20),
                                                usage="群裡拿來吐槽看不懂的操作", meaning="原意"))
-        self.assertEqual("何意味（梗，群裡 2026-11 起）：群裡拿來吐槽看不懂的操作", ak.line_for(meme), "群裡的用法優先")
+        self.assertEqual("何意味（梗，群裡 2026-11 起）：群裡拿來吐槽看不懂的操作", ak.line_for(meme, today=TODAY),
+                         "群裡的用法優先")
 
 
 class _Store:
@@ -303,6 +304,60 @@ class WiringTests(unittest.TestCase):
         self.assertIn("knowledge_context=inputs.knowledge,", inspect.getsource(llm_commands.LLMCommands._askai_generate))
         self.assertIn("knowledge_context=await self._knowledge(guild, question, now),",
                       inspect.getsource(thread_chat.ThreadChat._reply))
+
+    def test_only_askai_asks_for_the_old_meanings(self):
+        """/askai 附舊的意思、照問題的時間挑；插話與乾爹串只帶現在有效的那句，不多帶舊的。"""
+        import inspect
+        from commands import llm_commands
+        from llm.ambient import ambient_reply
+        from llm.sponsor import thread_chat
+        self.assertIn("with_history=True", inspect.getsource(llm_commands._askai_knowledge))
+        self.assertNotIn("with_history", inspect.getsource(ambient_reply._knowledge_for))
+        self.assertNotIn("with_history", inspect.getsource(thread_chat.ThreadChat._knowledge))
+
+
+class SenseHistoryTests(unittest.IsolatedAsyncioTestCase):
+    """意思變過的詞：舊的那條記到哪天結束、還是可信。白天帶今天有效的；只剩舊的要標期間；/askai 附另一條、照問題的時間挑。"""
+
+    OLD = entry(1, "翻模", sense_id=11, usage="照著別人的作品做", active_to=date(2026, 11, 25))
+    NEW = entry(1, "翻模", sense_id=12, usage="抄襲別人的設計", active_from=date(2026, 11, 26))
+
+    def setUp(self):
+        self.store = _Store()
+        self.store.published = [self.OLD, self.NEW]
+        self.cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: 0.0)
+        switch = SimpleNamespace(knowledge_inject_mode="on", knowledge_mode="off")
+        self.enterContext(mock.patch.object(ak, "switches", SimpleNamespace(current=lambda: switch)))
+
+    async def lines(self, text, **kwargs):
+        return await ak.knowledge_lines(text, now=NOW, cache=self.cache, **kwargs)
+
+    async def test_ambient_and_sponsor_carry_only_the_meaning_of_today(self):
+        self.assertEqual(["翻模（梗）：抄襲別人的設計"], await self.lines("翻模，笑死"))
+        self.assertEqual(["翻模（梗）：抄襲別人的設計"], await self.lines("去年的「翻模」"), "沒要歷史就不看問題的時間")
+
+    async def test_an_ended_meaning_alone_is_labelled_with_its_period(self):
+        self.store.published = [self.OLD]
+        self.assertEqual(["翻模（梗，～2026-11）以前指：照著別人的作品做"], await self.lines("翻模，笑死"))
+        since = entry(1, "翻模", sense_id=11, usage="照著別人的作品做", first_seen=date(2025, 3, 2), active_to=date(2026, 11, 25))
+        self.assertEqual("翻模（梗，2025-03～2026-11）以前指：照著別人的作品做",
+                         ak.line_for(ak.Match("翻模", "翻模", since), today=TODAY), "知道從哪時開始就寫起訖")
+
+    async def test_askai_adds_the_old_meaning_after_the_current_one(self):
+        self.assertEqual(["翻模（梗）：抄襲別人的設計", "翻模 以前（～2026-11）：照著別人的作品做"],
+                         await self.lines("翻模，是什麼意思", with_history=True))
+        self.store.published = [self.NEW]
+        self.cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: 0.0)
+        self.assertEqual(["翻模（梗）：抄襲別人的設計"], await self.lines("翻模，是什麼意思", with_history=True),
+                         "沒有舊的就只有一行")
+
+    async def test_askai_about_the_past_leads_with_the_meaning_of_then(self):
+        expected = ["翻模（梗，～2026-11）以前指：照著別人的作品做", "翻模 現在：抄襲別人的設計"]
+        self.assertEqual(expected, await self.lines("去年大家講「翻模」是什麼意思", with_history=True), "去年那時有效的")
+        self.assertEqual(expected, await self.lines("「翻模」以前是什麼意思", with_history=True), "泛指以前：最晚結束的那條")
+        self.assertEqual((date(2025, 12, 31), False), ak.asked_when("去年的翻模", NOW))
+        self.assertEqual((TODAY, True), ak.asked_when("以前的翻模", NOW))
+        self.assertEqual((TODAY, False), ak.asked_when("最近的翻模", NOW), "範圍包含今天的不算以前")
 
 
 class AskaiKnowledgeTests(unittest.IsolatedAsyncioTestCase):
@@ -1096,7 +1151,7 @@ class _NightStore:
     """記下呼叫的夜間資料庫：候選、草稿、到期重查照設定回，寫的方法只記下來。"""
 
     WRITES = ("upsert_term", "add_alias", "write_sense", "confirm_draft", "set_sense_status", "add_evidence", "add_event",
-              "upsert_entity", "add_event_sources", "refresh_heat")
+              "upsert_entity", "add_event_sources", "refresh_heat", "supersede_sense", "mark_rechecked")
 
     def __init__(self, *, candidates=(), drafts=(), due=(), dry_runs=5, empty_dry_runs=0, manual=()):
         self.calls = []
@@ -1113,7 +1168,8 @@ class _NightStore:
         def record(*args, **kwargs):
             self.calls.append((name, args, kwargs))
             return {"upsert_term": 50, "write_sense": 60, "confirm_draft": True, "set_sense_status": True,
-                    "refresh_heat": (1, 0), "add_event": 70, "upsert_entity": 80}.get(name)
+                    "refresh_heat": (1, 0), "add_event": 70, "upsert_entity": 80, "supersede_sense": 61,
+                    "mark_rechecked": True}.get(name)
         return record
 
     def names(self):
@@ -1586,10 +1642,42 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<current>原意：舊的解釋", runner.specs[0].input)
         self.assertIn(("set_sense_status", (44, "trusted"), {"actor": "nightly"}), store.calls)
         self.assertEqual(2, len([c for c in store.calls if c[0] == "add_evidence"]), "通過的佐證接在原本那條")
+        self.assertNotIn("supersede_sense", store.names(), "舊格式沒有 changed：當成意思沒變")
         store = _NightStore(due=[due])
-        await self.run_evening(store, _Runner(_result(_answer({"ref": "v1", "decision": "skip", "skip_reason": "不對了"}))))
+        await self.run_evening(store, _Runner(_result(_answer({"ref": "v1", "decision": "skip", "skip_reason": "查不到"}))))
         self.assertNotIn("set_sense_status", store.names(), "沒過：狀態先不動")
+        self.assertIn(("mark_rechecked", (44,), {}), store.calls, "記下重查過了，隔幾天才再排")
         self.assertEqual([], store.marked, "到期重查不是候選，不標")
+        store = _NightStore(due=[due])
+        await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, ref="v1", web_evidence=[])))))
+        self.assertIn(("mark_rechecked", (44,), {}), store.calls, "想寫但佐證沒過也一樣")
+        self.assertNotIn("set_sense_status", store.names())
+
+    async def test_a_changed_meaning_is_written_as_a_new_sense_and_the_old_one_kept_as_history(self):
+        from llm.storage.knowledge_store import DueSense
+        self.mode = "on"
+        self.spendable = [10.0]
+        due = DueSense(sense_id=44, term_id=4, term="何意味", kind="public", meaning="舊的解釋", group_usage="",
+                       category="meme")
+        store = _NightStore(due=[due])
+        changed = dict(GOOD_ITEM, ref="v1", changed="changed", meaning="現在的意思", aliases=["何意味？"])
+        await self.run_evening(store, _Runner(_result(_answer(changed))))
+        (call,) = [c for c in store.calls if c[0] == "supersede_sense"]
+        (old_id, sense, evidence), kwargs = call[1], call[2]
+        self.assertEqual((44, 4, "現在的意思", TODAY, "nightly", "pending"),
+                         (old_id, sense.term_id, sense.meaning, sense.active_from, sense.source, sense.status))
+        self.assertEqual(TODAY - timedelta(days=1), kwargs["ends_on"], "舊的記到昨天：同一天只有一條有效")
+        self.assertEqual(2, sum(e.verified for e in evidence))
+        self.assertNotIn("set_sense_status", store.names(), "舊的不退役、不改狀態")
+        self.assertNotIn("mark_rechecked", store.names())
+        self.assertIn(("add_alias", (4, "何意味？"), {}), store.calls)
+        self.assertEqual("changed", store.finished["detail"]["items"][0]["written"])
+        self.assertEqual(1, store.finished["written"])
+        ak.invalidate.assert_called()
+        manual = _NightStore(due=[due], manual={"何意味"})
+        await self.run_evening(manual, _Runner(_result(_answer(changed))))
+        self.assertNotIn("supersede_sense", manual.names(), "手寫的詞不動")
+        self.assertEqual("manual", manual.finished["detail"]["items"][0]["written"])
 
     async def test_what_each_check_found_is_recorded_on_the_candidate(self):
         """查過的候選記結果：判定不用寫、查不到（沒寫 skip_kind 的舊格式也算）、想寫但沒過、寫了、寫法是群友名字。"""
@@ -1619,7 +1707,8 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         for call in calls:
             self.assertEqual((NOW, s.skip_not_worth_days, s.skip_not_found_days),
                              (call["now"], call["not_worth_days"], call["not_found_days"]), "查過沒寫的間隔照設定")
-        self.assertIn("senses_due", store.names())
+        (due,) = [k for n, _a, k in store.calls if n == "senses_due"]
+        self.assertEqual(s.recheck_skipped_days, due["retry_days"])
 
 
 

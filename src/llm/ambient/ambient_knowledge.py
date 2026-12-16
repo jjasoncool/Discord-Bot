@@ -20,8 +20,8 @@
   04:00 維護（`llm.persona.daily_maintenance`）第 ⑤ 步叫 `collect_slang`、第 ⑥ 步叫 `local_drafts`。
 
 介面：
-- `KnowledgeIndex(published, entities=)`：記憶體裡的比對表；`match(text, on=, member_parts=, limit=)` → `Match` 清單
-  （詞、碰到的字、照日期挑的詞義）；`entities_in(text, member_parts=)` → 問句裡提到的人物 id。
+- `KnowledgeIndex(published, entities=)`：記憶體裡的比對表；`match(text, on=, member_parts=, limit=, past=)` → `Match` 清單
+  （詞、碰到的字、照日期挑的詞義、同一個詞的其他詞義）；`entities_in(text, member_parts=)` → 問句裡提到的人物 id。
 - `KnowledgeCache(store=, ttl_seconds=, clock=)`：從資料庫讀發布清單與人物，過期才重讀（讀不到留著舊的）；`index()`、
   `drop(sense_ids)`（退回的詞義馬上從手上的清單拿掉，下一則重讀）、`state()` → `CacheState`。
 - `category_label(category)`：類別代號 → 中文（新聞、梗…；主控台的清單也用）。
@@ -29,11 +29,13 @@
   狀態面板重測這時不讀資料庫、不建表）。
 - `invalidate(sense_ids=())`：群主退回條目後叫，等於共用那份的 `drop`；`snapshot()` → `CacheState`（幾個詞、上次讀成功的
   時刻、上次讀失敗的原因與時刻），狀態面板讀、不碰資料庫。
-- `knowledge_lines(text, *, now, member_parts=, cache=)`：開關 `knowledge_inject_mode` 開著才比對，回要放進對話內容的
-  幾行（最多 `MAX_LINES` 條）或 None。
+- `knowledge_lines(text, *, now, member_parts=, cache=, with_history=)`：開關 `knowledge_inject_mode` 開著才比對，回要放進
+  對話內容的幾行（最多 `MAX_LINES` 個詞）或 None；`with_history`（/askai）照問題的時間挑、每個詞多附一行另一個意思。
+  `line_for(match, today=)`：一個詞的那一行；`history_line(match, today=)`：/askai 附的那一行（舊的或現在的意思）；
+  `asked_when(text, now)` →（問的是哪天, 是不是泛指以前）。
 - `timeline_lines(question, *, now, member_parts=, cache=)`：/askai 的時間軸：問句裡的時間詞換成日期範圍的事件、提到的
   人物最近的事件；開關關著或沒有就回 None。
-- `date_range(text, now)`：「今天」「昨天」「前幾天」「上週」「這週」「最近」→（起, 訖）；沒有時間詞回 None。
+- `date_range(text, now)`：「去年」「前年」「上週」「這週」「前幾天」「最近」「昨天」「今天」→（起, 訖）；沒有時間詞回 None。
 - `asked_terms(text)`：群友問「X 是什麼」「X 是什麼意思」「X 這個梗是什麼」「什麼是 X」「X 是誰」時的那個詞 → `AskedTerm`
   清單（詞、句型、有沒有加引號）；純文字比對，不叫模型。夜間資料庫的候選之一。
 - 白天收候選（寫進 `knowledge.sightings`，晚上照它挑要查的詞）：`collecting()` → 現在收不收（收的話回夜間不讀的頻道清單）；
@@ -68,8 +70,11 @@
   （標點、頭尾、換一類文字），或同一個詞的別的寫法也出現在這句（只差大小寫的算同一個寫法）；設了「要完整比對」的詞
   不管長短都要前後是字界。
 - 碰到的字是群友的名字（新聞人物的別名撞到群友暱稱）就不算。
-- 一個詞有好幾個詞義：日期落在活躍期的那個優先，都不在就用最近的那個；帶日期，她才知道是哪時候的事。只帶可信的
-  （發布清單本來就只有可信的）。插話不附網址。
+- 一個詞有好幾個詞義：日期落在活躍期的那個優先，都不在就用還沒結束的裡最近的那個；全都結束了（`active_to` 在今天以前）
+  才用最晚結束的，那一行標期間、寫「以前指」，不能讀成現在的意思。帶日期，她才知道是哪時候的事。只帶可信的（發布清單
+  本來就只有可信的；意思變了時舊的那條也還是可信、記了結束日）。插話、乾爹串只帶這一行；/askai 另附一行另一個意思
+  （主行是現在的就附最晚結束的舊意思，問的是以前就附現在的），問題講到過去的時間（「去年」這類整段在今天以前的時間詞）
+  時主行挑那段最後一天有效的，「以前」這類沒有日期的挑最晚結束的。插話不附網址。
 - 每條一兩句（`LINE_CHARS` 字內）、最多 `MAX_LINES` 條；同一個詞只帶一次。
 - 「X 是什麼」只收得很保守：句型要在子句結尾（後面只接語助詞）；X 是指示詞、代名詞、時間詞開頭，或含「的」、
   疑問詞、指示詞加量詞，或是泛用名詞、笑聲、bot 的名字，都不收（「這是什麼」「你是什麼意思」「兌換碼是什麼」
@@ -109,12 +114,19 @@
   其他（查不到、拿不準、想寫但佐證或內容沒過；舊格式沒有 `skip_kind` 的也算這種）。判定不用寫的 `skip_not_worth_days`、
   其他的 `skip_not_found_days` 天內有新紀錄也不再當候選，過了還要有新紀錄才再查。晚上那輪與本地補寫挑候選都經
   `_candidates`。
+- 到期重查（v）：意思沒變（`changed` 是 same、舊格式沒寫）刷新驗證時間、加新佐證，文字不動；意思變了（changed）寫一條
+  新的（今天起、升可信），舊的那條記到昨天結束、不退役（`KnowledgeStore.supersede_sense`，同一個交易）；沒過（skip、
+  佐證或內容沒過）詞義不動、記下重查過了，`recheck_skipped_days` 天內不再排到期。手寫的詞不動。
 - 早晚與本地補寫同一時間只跑一輪；叫 Hermes 時不拿顯示卡的閘門（Hermes 會回頭打 bot 的端點）。log 只記數量與編號，
   不記引文與題目；網頁佐證的網址只記在 DEBUG（模型寫的網址可能帶群友的名字）。
 - 新聞搜尋與本地補寫的搜尋一次一個、中間隔開：連打會讓搜尋引擎把這台擋掉，白天插話與 /askai 也跟著查不到。
 
 例外與決策：
 - 夜間的程式都放在這一檔（白天比對、收候選、早晚兩輪、驗證、排程、本地補寫），不另開模組。
+- 意思變了時舊的那條不退役、記結束日：幾年前的意思跟現在不同時還查得到、/askai 講得出「以前指什麼」。結束日記昨天、
+  新的從今天起，白天照日期挑時同一天只有一條有效。結束了的不再到期重查（是歷史，不會再變）。
+- 到期重查沒過的間隔（`recheck_skipped_days`）跟候選的 `skip_not_found_days` 分開：重查的是白天在帶的可信條目，數量少、
+  只在錢多的晚上排，早一點再確認比省錢重要。
 - 一次查詢裡對得上的段都收，不只收最長的一段：她查事實時常把群裡剛講的新詞和幾個描述字放在同一次查詢，只收一段常挑到
   描述字黏成的片段、漏掉真正的新詞（「奇波 磨坊 耕田 遊戲 自動搬運 作物」只收到「自動搬運作物」）。多收的多半是一般詞，
   晚上那輪查的時候會再擋，收詞這一步寧可多收。上限 `LOOKUP_MAX_TERMS`：新詞多半排在查詢字前面，用過去兩個月的插話查詢
@@ -179,9 +191,11 @@ _CATEGORY_LABELS = {"news": "新聞", "version": "版本", "meme": "梗", "group
 
 @dataclass(frozen=True)
 class Match:
+    """一個詞：碰到的字、挑中的那條詞義（`entry`）、同一個詞的其他詞義（`others`：/askai 附舊意思用）。"""
     term: str
     needle: str
     entry: Published
+    others: tuple[Published, ...] = ()
 
 
 def _needles(entry: Published) -> list[str]:
@@ -210,6 +224,10 @@ def _recency(entry: Published) -> date:
     return entry.event_date or entry.active_from or entry.first_seen or date.min
 
 
+def _ended(entry: Published, on: date) -> bool:
+    return entry.active_to is not None and entry.active_to < on
+
+
 class KnowledgeIndex:
     def __init__(self, published: Iterable[Published], entities: Iterable[tuple[int, str, tuple[str, ...]]] = ()):
         self._published = list(published)
@@ -225,11 +243,21 @@ class KnowledgeIndex:
         gone = set(sense_ids)
         return KnowledgeIndex([e for e in self._published if e.sense_id not in gone], self._entities)
 
-    def _pick(self, entries: list[Published], on: date) -> Published:
+    def _pick(self, entries: list[Published], on: date, *, past: bool = False) -> Published:
+        """`on` 那天有效的那條；沒有就挑還沒結束的（還沒開始的活動），都結束了才用最晚結束的。`past`（問的是以前）
+        時先挑最晚結束的那條，沒有結束過的才照一般的挑。"""
+        ended = [e for e in entries if _ended(e, on)]
+        latest_end = (lambda e: (e.active_to, e.sense_id))
+        if past and ended:
+            return max(ended, key=latest_end)
         covering = [e for e in entries if _covers(e, on)]
-        return max(covering or entries, key=lambda e: (_recency(e), e.sense_id))
+        live = covering or [e for e in entries if not _ended(e, on)]
+        if live:
+            return max(live, key=lambda e: (_recency(e), e.sense_id))
+        return max(ended, key=latest_end)
 
-    def match(self, text: str, *, on: date, member_parts: Iterable[str] = (), limit: int = MAX_LINES) -> list[Match]:
+    def match(self, text: str, *, on: date, member_parts: Iterable[str] = (), limit: int = MAX_LINES,
+              past: bool = False) -> list[Match]:
         lowered = (text or "").lower()
         parts = list(member_parts)
         found: list[Match] = []
@@ -245,7 +273,9 @@ class KnowledgeIndex:
             if not ok and not first.full_match and len({h.lower() for h in hits}) >= 2:
                 ok = hits
             if ok:
-                found.append(Match(term=first.term, needle=ok[0], entry=self._pick(entries, on)))
+                picked = self._pick(entries, on, past=past)
+                found.append(Match(term=first.term, needle=ok[0], entry=picked,
+                                   others=tuple(e for e in entries if e.sense_id != picked.sense_id)))
         found.sort(key=lambda m: lowered.find(m.needle.lower()))
         return found[:limit]
 
@@ -266,16 +296,43 @@ def category_label(category: str) -> str:
     return _CATEGORY_LABELS.get(category, category)
 
 
-def line_for(match: Match) -> str:
+def _gist(entry: Published) -> str:
+    text = (entry.group_usage or entry.meaning or "").strip().replace("\n", " ")
+    return text if len(text) <= LINE_CHARS else text[:LINE_CHARS].rstrip() + "…"
+
+
+def _until(entry: Published) -> str:
+    """結束了的那條的期間：「2025-03～2026-12」（知道從哪時開始）或「～2026-12」。"""
+    start = entry.active_from or entry.first_seen
+    return f"{start:%Y-%m}～{entry.active_to:%Y-%m}" if start else f"～{entry.active_to:%Y-%m}"
+
+
+def line_for(match: Match, *, today: date) -> str:
+    """一個詞帶進對話的那一行。挑中的那條在今天以前就結束了（只剩舊的意思）時標期間、寫「以前指」，不能讀成現在的意思。"""
     entry = match.entry
     label = category_label(entry.category)
+    if _ended(entry, today):
+        when = (f"{entry.event_date:%Y-%m-%d}，" if entry.event_date else "") + _until(entry)
+        return f"{match.term}（{label}，{when}）以前指：{_gist(entry)}"
     when = (f"{entry.event_date:%Y-%m-%d}" if entry.event_date
             else f"群裡 {entry.first_seen:%Y-%m} 起" if entry.first_seen else "")
-    text = (entry.group_usage or entry.meaning or "").strip().replace("\n", " ")
-    if len(text) > LINE_CHARS:
-        text = text[:LINE_CHARS].rstrip() + "…"
     head = f"{match.term}（{label}{'，' + when if when else ''}）"
-    return f"{head}：{text}"
+    return f"{head}：{_gist(entry)}"
+
+
+def history_line(match: Match, *, today: date) -> Optional[str]:
+    """/askai 附在主行後面的一行：主行是現在的意思時附最晚結束的舊意思（「以前（～年月）」）；主行是舊的意思（問的是以前）
+    時附現在的意思。沒有另一條就回 None。"""
+    if _ended(match.entry, today):
+        current = [e for e in match.others if not _ended(e, today)]
+        if not current:
+            return None
+        return f"{match.term} 現在：{_gist(max(current, key=lambda e: (_recency(e), e.sense_id)))}"
+    old = [e for e in match.others if _ended(e, today)]
+    if not old:
+        return None
+    latest = max(old, key=lambda e: (e.active_to, e.sense_id))
+    return f"{match.term} 以前（{_until(latest)}）：{_gist(latest)}"
 
 
 class CacheState(NamedTuple):
@@ -363,12 +420,35 @@ def _cache(cache: Optional[KnowledgeCache]) -> KnowledgeCache:
 
 
 async def knowledge_lines(text: str, *, now: datetime, member_parts: Iterable[str] = (),
-                          cache: Optional[KnowledgeCache] = None) -> Optional[list[str]]:
+                          cache: Optional[KnowledgeCache] = None, with_history: bool = False) -> Optional[list[str]]:
+    """每個碰到的詞一行，挑今天有效的那條（只剩結束了的才用舊的、標期間）。`with_history`（/askai）：問題講到以前時挑
+    那時有效的那條，並在主行後面附另一條（`history_line`）；插話、乾爹串不給，不多帶舊的意思。"""
     if switches.current().knowledge_inject_mode != "on" or not (text or "").strip():
         return None
     index = await _cache(cache).index()
-    lines = [line_for(m) for m in index.match(text, on=now.date(), member_parts=member_parts)]
+    today = now.date()
+    on, past = asked_when(text, now) if with_history else (today, False)
+    lines = []
+    for m in index.match(text, on=on, member_parts=member_parts, past=past):
+        lines.append(line_for(m, today=today))
+        extra = history_line(m, today=today) if with_history else None
+        if extra:
+            lines.append(extra)
     return lines or None
+
+
+#: 問的是以前（沒有確切日期）：有結束過的意思就拿最晚結束的那條當主行。「之前」「本來」常是在講剛才、原本想做的事，不算
+_PAST_HINTS = ("以前", "以往", "從前", "當初", "早期")
+
+
+def asked_when(text: str, now: datetime) -> tuple[date, bool]:
+    """/askai 的問題問的是哪一天的意思 →（那天, 是不是泛指以前）。時間詞的日期範圍整段在今天以前（「去年」「上週」）
+    用那段的最後一天；「以前」這類沒有日期的是泛指以前；都沒有就是今天。"""
+    today = now.date()
+    span = date_range(text, now)
+    if span is not None and span[1] < today:
+        return span[1], False
+    return today, any(hint in (text or "") for hint in _PAST_HINTS)
 
 
 def date_range(text: str, now: datetime) -> Optional[tuple[date, date]]:
@@ -864,12 +944,14 @@ class NightItem(BaseModel):
     """晚上（與本地補寫）交回來的一項：一個詞（c）、一條本地草稿（d）或一條到期重查（v）的結論與佐證。`decision` 是
     write（照格式寫）、skip（查過、決定不寫）或 unchecked（收尾時還沒查完：跟沒交回來一樣，不核對、不標查過）。
     `skip_kind`：skip 的是判定不用寫（not_worth：一般詞、大家都知道的、指某位群友、政治）還是查不到、拿不準（not_found）；
-    沒寫的當 not_found（再查的間隔比較短）。"""
+    沒寫的當 not_found（再查的間隔比較短）。`changed`：只對到期重查（v）有意義，意思沒變（same）或變了、多了新用法
+    （changed）；沒寫的當 same。"""
     model_config = ConfigDict(extra="ignore")
     ref: str = Field(pattern=r"^[cdv]\d{1,3}$")
     decision: Literal["write", "skip", "unchecked"]
     skip_reason: str = Field(default="", max_length=_HARD_TEXT)
     skip_kind: Literal["not_worth", "not_found"] = "not_found"
+    changed: Literal["same", "changed"] = "same"
     kind: Literal["public", "group", "both"] = "public"
     category: Category = "meme"
     aliases: list[str] = Field(default_factory=list, max_length=12)
@@ -1874,9 +1956,11 @@ def check_outcome(verdict: Verdict) -> str:
     return "not_worth" if item.decision == "skip" and item.skip_kind == "not_worth" else "not_found"
 
 
-def write_verdict(store, verdict: Verdict, *, model: str, event_ids: dict[str, Optional[int]]) -> str:
+def write_verdict(store, verdict: Verdict, *, model: str, event_ids: dict[str, Optional[int]], today: date) -> str:
     """寫入模式：通過的照升級那條升（先寫待確認、寫佐證再改可信，升級時間才記得上）；本地草稿重查通過走 `confirm_draft`、
-    沒過就退役；到期重查通過刷新驗證時間、加新佐證，沒過不動。手寫的詞永遠不動。回這一項做了什麼（給紀錄）。同步。"""
+    沒過就退役。到期重查：意思沒變的刷新驗證時間、加新佐證；意思變了的寫一條新的（今天起），舊的那條記到昨天結束、
+    還是可信（`supersede_sense`，當歷史）；沒過的詞義不動、記下重查過了（隔幾天才再排）。手寫的詞永遠不動。回這一項
+    做了什麼（給紀錄）。同步。"""
     item, term = verdict.item, verdict.term
     evidence = [c.evidence() for c in (*verdict.web, *verdict.messages)]
     sense = Sense(term_id=0, category=item.category, meaning=item.meaning.strip(), group_usage=item.group_usage.strip(),
@@ -1894,8 +1978,22 @@ def write_verdict(store, verdict: Verdict, *, model: str, event_ids: dict[str, O
             store.add_alias(draft.term_id, alias)
         return "promoted"
     if term.due is not None:
+        due = term.due
         if not ok:
+            store.mark_rechecked(due.sense_id)
             return "kept"
+        if item.changed == "changed":
+            existing = store.find_term(due.term)
+            if existing is not None and existing.source == "manual":
+                return "manual"
+            # 舊的記到昨天：白天照日期挑，同一天只會有一條有效
+            new_id = store.supersede_sense(due.sense_id, replace(sense, term_id=due.term_id, active_from=today), evidence,
+                                           ends_on=today - timedelta(days=1))
+            if new_id is None:
+                return "gone"
+            for alias in item.aliases:
+                store.add_alias(due.term_id, alias)
+            return "changed"
         for check in (*verdict.web, *verdict.messages):
             if check.ok:
                 store.add_evidence(check.evidence(term.due.sense_id))
@@ -1992,7 +2090,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                                  samples=s.rich_samples_per_term)
         if mode == "on":
             due = await asyncio.to_thread(store.senses_due, s.ttl_days_by_category, default_days=s.default_ttl_days,
-                                          now=now, limit=s.recheck_per_night)
+                                          now=now, limit=s.recheck_per_night, retry_days=s.recheck_skipped_days)
     drafts = drafts[:quality.max_terms]
     chosen = base[:max(0, quality.max_terms - len(drafts))]
     detail["quality"] = asdict(quality)
@@ -2064,8 +2162,8 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
             summary = verdict.summary()
             if mode == "on":
                 summary["written"] = await asyncio.to_thread(write_verdict, store, verdict, model=quality.model,
-                                                             event_ids=event_ids)
-                written += summary["written"] in ("promoted", "refreshed")
+                                                             event_ids=event_ids, today=today)
+                written += summary["written"] in ("promoted", "refreshed", "changed")
             detail["items"].append(summary)
             if verdict.term.ref[0] in "cd" and verdict.term.last_id is not None:
                 summary["outcome"] = check_outcome(verdict)
@@ -2495,6 +2593,7 @@ _DRAFT_ITEM_SCHEMA = {
     "properties": {
         "ref": {"type": "string"}, "decision": {"type": "string", "enum": ["write", "skip"]},
         "skip_reason": {"type": "string"}, "skip_kind": {"type": "string", "enum": ["not_worth", "not_found"]},
+        "changed": {"type": "string", "enum": ["same", "changed"]},
         "kind": {"type": "string", "enum": ["public", "group", "both"]},
         "category": {"type": "string", "enum": list(_CATEGORY_LABELS)},
         "aliases": {"type": "array", "items": {"type": "string"}}, "meaning": {"type": "string"},

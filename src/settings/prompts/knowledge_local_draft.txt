@@ -9,7 +9,7 @@
 - kind：一般人也查得到意思的寫 public；意思只在這個群裡通寫 group（用群友的訊息當佐證，group_usage 寫它在群裡怎麼用）；兩種都有寫 both。
 - 頁面裡找不到、只有無關的同名東西、拿不準：decision 填 skip，skip_kind 填 not_found，skip_reason 寫原因。
 - 指的是某一位群友（綁在某個人身上的梗、群友的外號）、或是政治人物、政黨、選舉、政治議題：skip，skip_kind 填 not_worth。
-- 寫的那項 skip_kind 填 not_found。
+- 寫的那項 skip_kind 填 not_found；changed 一律填 same。
 - meaning：本來的意思，一兩句；group_usage：群裡怎麼用，一兩句，沒有就空字串；字數照開頭的上限。用自己的話寫，不要照抄群友的訊息。
 - 粗話、髒話、諧音梗照寫出原本的字（諧音梗要寫出它諧音成的那幾個字），不要用「粗俗說法」「不雅的諧音」帶過。白天只帶一欄、前 80 字：group_usage 有寫就只帶它，沒有才帶 meaning，所以最重要的意思與原字放在會被帶的那一欄的開頭。
 - 不寫網址、不寫任何群友的名字或暱稱、不寫 @、不用 markdown。
@@ -20,7 +20,7 @@
 【交出來的格式】
 只能交出一段 JSON，前後不要有別的字：
 {"items": [
-  {"ref": "c1", "decision": "write", "skip_reason": "", "skip_kind": "not_found", "kind": "public", "category": "meme",
+  {"ref": "c1", "decision": "write", "skip_reason": "", "skip_kind": "not_found", "changed": "same", "kind": "public", "category": "meme",
    "aliases": [], "meaning": "…", "group_usage": "", "event_date": null, "active_from": null, "active_to": null,
    "event_ref": null,
    "web_evidence": [{"url": "https://…", "quote": "照抄的原文", "page_date": null}],

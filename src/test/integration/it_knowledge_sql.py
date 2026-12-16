@@ -5,6 +5,7 @@
   - 手寫的詞與詞義夜間改不動、群主改得動；本地草稿不能直接變可信
   - 退回只改狀態、不刪列；發布清單只有可信的詞義
   - 晚上的候選：排除有結論的與手寫的；同一種模式查過的不再出現，有新紀錄才再上來；判定不用寫、查不到的各自隔幾天
+  - 意思變了：新的一條可信、舊的記結束日也還可信；結束了的、重查沒過的不排進到期重查
   - 白天的候選：同一個來源、同一則、同一個詞只記一次（沒有訊息的也一樣）
   - 照跑不寫做完幾晚只算核對過夠多項的（開寫入前的守門靠它）；重啟時跑中的那輪改成失敗
 
@@ -284,9 +285,35 @@ def main() -> int:
 
             with real, real.cursor() as cur:
                 cur.execute("UPDATE pg_temp.senses SET verified_at = now() - interval '200 days' WHERE id = %s", (written,))
-            due = store.senses_due({"anime": 180}, default_days=90, now=datetime.now(APP_TZ), limit=5)
-            check("到期要重查的：照類別天數、手寫的不算", [d.sense_id for d in due] == [written]
-                  and store.senses_due({"anime": 365}, default_days=90, now=datetime.now(APP_TZ), limit=5) == [])
+            when = datetime.now(APP_TZ)
+
+            def due_ids(ttl, **kw):
+                args = dict(default_days=90, now=when, limit=5, retry_days=7)
+                return [d.sense_id for d in store.senses_due(ttl, **dict(args, **kw))]
+
+            check("到期要重查的：照類別天數、手寫的不算", due_ids({"anime": 180}) == [written] and due_ids({"anime": 365}) == [])
+            check("重查沒過：記下來", store.mark_rechecked(written) and due_ids({"anime": 180}) == []
+                  and due_ids({"anime": 180}, now=when + timedelta(days=8)) == [written])
+            check("手寫的記不了重查", store.mark_rechecked(mine) is False)
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET rechecked_at = NULL WHERE id = %s", (written,))
+
+            new_sense = store.supersede_sense(written, ks.Sense(term_id=mygo, category="anime", meaning="新意思",
+                                                                active_from=when.date()),
+                                              [ks.Evidence(sense_id=0, quote="引文", url="https://m2.example", verified=True)],
+                                              ends_on=when.date() - timedelta(days=1))
+            with real.cursor() as cur:
+                cur.execute("SELECT id, status, active_from, active_to, promoted_at IS NOT NULL FROM pg_temp.senses"
+                            " WHERE term_id = %s ORDER BY id", (mygo,))
+                rows = cur.fetchall()
+            check("意思變了：舊的記到昨天、還是可信，新的從今天起、升可信",
+                  rows == [(written, "trusted", None, when.date() - timedelta(days=1), True),
+                           (new_sense, "trusted", when.date(), None, True)])
+            check("兩條都在發布清單上（白天照日期挑）",
+                  {p.sense_id for p in store.trusted_published() if p.term == "MyGO"} == {written, new_sense})
+            check("結束了的舊意思不再到期重查", written not in due_ids({"anime": 1}, now=when + timedelta(days=400)))
+            check("舊的已經不是可信的：新的不寫", store.supersede_sense(
+                mine, ks.Sense(term_id=manual, category="news", meaning="x"), [], ends_on=when.date()) is None)
 
             store.add_sightings([ks.Sighting(term="mygo", origin="asked", seen_on=today, message_id=50, author_id=11),
                                  ks.Sighting(term="MyGO", origin="asked", seen_on=today, message_id=51, author_id=12),

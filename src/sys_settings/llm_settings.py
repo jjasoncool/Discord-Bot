@@ -1579,7 +1579,7 @@ class KnowledgeJobSettings(BaseSettings):
 
     每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（`BudgetToday.nightly_usd`：乾爹與夜間共用這期的總額，
     替乾爹留了、照剩幾天平均；插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用）。這裡的錢都是「從那個數裡怎麼分」。
-    其餘是查證的門檻（幾個網站、幾個人）、查過沒寫的詞多久不再查。
+    其餘是查證的門檻（幾個網站、幾個人）、查過沒寫的詞多久不再查、到期重查的天數。
     只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
@@ -1678,8 +1678,10 @@ class KnowledgeJobSettings(BaseSettings):
     ttl_days_by_category: dict[str, int] = {"news": 14, "event": 30, "version": 42, "tech": 90, "game": 90, "acg": 90,
                                             "meme": 180, "group": 180}
     default_ttl_days: int = 90
-    #: 一晚最多重查幾條到期的
+    #: 一晚最多重查幾條到期的；重查沒過（查不到、拿不準、佐證沒過）的那條過幾天才再排（不然每晚都到期、每晚花錢）。
+    #: 跟候選的 `skip_not_found_days` 分開：重查的是已經可信、白天在帶的條目，晚一點確認比候選急
     recheck_per_night: int = 5
+    recheck_skipped_days: int = 7
     #: 熱度看近幾天的候選紀錄
     heat_days: int = 14
 

@@ -90,6 +90,9 @@ class KnowledgeStoreTests(unittest.TestCase):
                                       not_worth_days=90, not_found_days=30)
         with self.assertRaises(ValueError):
             self.store.mark_checked(["詞"], 3, up_to_id=9, outcome="maybe")
+        with self.assertRaises(ValueError):
+            self.store.supersede_sense(1, ks.Sense(term_id=1, category="meme", source="local"), [],
+                                       ends_on=ks.date(2026, 11, 25))
         self.assertEqual([], self.db.statements, "擋下的都沒有碰資料庫")
 
     def test_only_the_owner_writes_trusted_directly_and_the_night_promotes_through_the_status_update(self):
@@ -170,8 +173,26 @@ class KnowledgeStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.count_runs(kind, mode=mode, status=status)
         self.assertEqual({}, self.store.samples_for([]))
-        self.store.senses_due({"news": 14}, default_days=90, now=when, limit=3)
-        self.assertEqual('{"news": 14}', self.db.params[-1]["ttl"])
+        self.store.senses_due({"news": 14}, default_days=90, now=when, limit=3, retry_days=7)
+        self.assertEqual(('{"news": 14}', 7, when.date()),
+                         tuple(self.db.params[-1][k] for k in ("ttl", "retry_days", "today")),
+                         "結束日照本機的日期比，不交給資料庫的時區換")
+
+    def test_a_changed_meaning_ends_the_old_sense_and_writes_the_new_one_in_one_go(self):
+        sense = ks.Sense(term_id=1, category="meme", meaning="現在的意思", active_from=ks.date(2026, 11, 26))
+        evidence = [ks.Evidence(sense_id=0, quote="引文", url="https://a.example", verified=True)]
+        self.assertEqual(7, self.store.supersede_sense(4, sense, evidence, ends_on=ks.date(2026, 11, 25)))
+        self.assertEqual([ks._SQL_END_SENSE, ks._SQL_ADD_SENSE, ks._SQL_ADD_EVIDENCE, ks._SQL_SENSE_STATUS],
+                         self.db.statements[-4:], "舊的記結束日、新的照升級那條寫，同一個交易")
+        self.assertEqual((ks.date(2026, 11, 25), 4), self.db.params[-4])
+        self.assertIn("status = 'trusted'", ks._SQL_END_SENSE, "舊的不退役，只記結束日；已經不是可信的不動")
+        self.assertIn("source <> 'manual'", ks._SQL_END_SENSE, "手寫的不動")
+        self.db.statements.clear()
+        self.db.rowcount = 0   # 舊的那條已經被群主退回、或是手寫的
+        self.assertIsNone(self.store.supersede_sense(4, sense, evidence, ends_on=ks.date(2026, 11, 25)))
+        self.assertEqual([ks._SQL_END_SENSE], self.db.statements, "舊的沒改到：新的也不寫")
+        self.assertFalse(self.store.mark_rechecked(4))
+        self.assertIn("source <> 'manual'", ks._SQL_MARK_RECHECKED)
 
     def test_database_errors_become_store_errors(self):
         self.db.fail = True

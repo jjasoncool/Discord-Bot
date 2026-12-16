@@ -664,12 +664,12 @@ def _offers(tool_runner, tools) -> bool:
 
 
 async def _askai_knowledge(question: str, guild, member_names) -> list[str] | None:
-    """夜間資料庫：問句碰到的詞的可信解釋，加上時間軸（時間詞換成日期範圍的事件、提到的人物最近的事件）。開關關著、
-    沒碰到回 None；資料庫的事不擋回答。群友的名字不算詞。"""
+    """夜間資料庫：問句碰到的詞的可信解釋（意思變過的附另一條：問的是以前時主行是那時的意思），加上時間軸（時間詞換成
+    日期範圍的事件、提到的人物最近的事件）。開關關著、沒碰到回 None；資料庫的事不擋回答。群友的名字不算詞。"""
     parts = name_parts(name for names in (member_names or {}).values() for name in names)
     now = datetime.now(APP_TZ)
     try:
-        lines = await ambient_knowledge.knowledge_lines(question, now=now, member_parts=parts) or []
+        lines = await ambient_knowledge.knowledge_lines(question, now=now, member_parts=parts, with_history=True) or []
         timeline = await ambient_knowledge.timeline_lines(question, now=now, member_parts=parts) or []
     except Exception as exc:  # 邊界：資料庫的事不擋回答
         logger.warning("askai 夜間資料庫比對失敗：%s", exc)

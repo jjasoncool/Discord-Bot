@@ -64,6 +64,7 @@ class TimeWordTests(unittest.TestCase):
         self.assertEqual(["上週", "最近"], time_words("最近和上周的卡池"), "照優先序、上周也算上週")
         self.assertEqual(["上週", "這週", "前幾天", "最近", "昨天", "今天"], time_words("今天昨天最近前幾天這週上週"),
                          "具體的在前")
+        self.assertEqual(["去年", "最近"], time_words("最近大家講的跟去年不一樣"), "整年的比最近具體")
         self.assertEqual(["這週"], time_words("本週的活動"))
         self.assertEqual(["這週"], time_words("這周呢"))
         self.assertEqual([], time_words("卡池"))
@@ -79,8 +80,10 @@ class TimeWordTests(unittest.TestCase):
         self.assertEqual((date(2026, 10, 27), today), word_range("最近", today, recent_days=30), "最近幾天照呼叫端給的")
         self.assertEqual((date(2026, 11, 25), date(2026, 11, 25)), word_range("昨天", today, recent_days=14))
         self.assertEqual((today, today), word_range("今天", today, recent_days=14))
+        self.assertEqual((date(2025, 1, 1), date(2025, 12, 31)), word_range("去年", today, recent_days=14), "整個日曆年")
+        self.assertEqual((date(2024, 1, 1), date(2024, 12, 31)), word_range("前年", today, recent_days=14))
         with self.assertRaises(ValueError):
-            word_range("去年", today, recent_days=14)
+            word_range("明年", today, recent_days=14)
 
     def test_week_edges(self):
         monday, sunday = date(2026, 11, 23), date(2026, 11, 29)
