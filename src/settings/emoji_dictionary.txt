@@ -502,6 +502,12 @@ dog = 無辜可憐 | neutral
 UN_Noob = 可憐、委屈 | negative
 PH_crymad = 哭到不行 | negative
 dog_joker = 小丑、搞笑 | laugh
+dog_19 = 崩潰大驚 | negative
+UsedToIt = 習慣了、見怪不怪 | neutral
+Chihuahua8 = 嘿嘿偷笑 | laugh
+cathehehe = 嘿嘿偷笑 | laugh
+frogepat = 好想看、渴望 | think
+Hmm = 嗯、思考中 | think
 
 # === 自動偵測 2026-11-20（待填寫） ===
 Brainwash =
