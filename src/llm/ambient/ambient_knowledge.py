@@ -127,6 +127,7 @@
 - 到期重查（v）：意思沒變（`changed` 是 same、舊格式沒寫）刷新驗證時間、加新佐證，文字不動；意思變了（changed）寫一條
   新的（今天起、升可信），舊的那條記到昨天結束、不退役（`KnowledgeStore.supersede_sense`，同一個交易）；沒過（skip、
   佐證或內容沒過）詞義不動、記下重查過了，`recheck_skipped_days` 天內不再排到期。手寫的詞不動。
+- 專有名詞（`proper_noun_categories`：角色、地名、作品名、常駐玩法）照類別天數一年才到期、熱門也不提早。
 - 熱度（寫入模式晚上那輪最後算）：近 `heat_days` 天一般聊天（原始訊息表）裡講到這個可信詞或別名的人數，只算主伺服器、
   讀得到的頻道（`readable_ids`）、沒被刪的；英數照字界、中文照子字串。熱度到 `hot_people` 的到期天數最多 `hot_ttl_days`。
   事件的熱度照舊看候選紀錄。
@@ -202,8 +203,8 @@ SHORT_CJK = 2
 MAX_EVENTS = 8
 #: 「最近」往回算幾天
 _RECENT_DAYS = 14
-_CATEGORY_LABELS = {"news": "新聞", "version": "版本", "meme": "梗", "group": "群內用語", "tech": "科技", "game": "遊戲",
-                    "acg": "動漫", "event": "大事"}
+_CATEGORY_LABELS = {"news": "新聞", "version": "版本", "name": "專有名詞", "meme": "梗", "group": "群內用語", "tech": "科技",
+                    "game": "遊戲", "acg": "動漫", "event": "大事"}
 
 
 @dataclass(frozen=True)
@@ -940,7 +941,7 @@ MORNING_WRAP_UP = "快到時間或預算上限了：用已經整理好的照格�
 _HARD_TEXT = 600
 _HARD_QUOTE = 600
 _HARD_URL = 1000
-Category = Literal["news", "version", "meme", "group", "tech", "game", "acg", "event"]
+Category = Literal["news", "version", "name", "meme", "group", "tech", "game", "acg", "event"]
 EventCategory = Literal["tech", "game", "acg", "event"]
 
 
@@ -2195,7 +2196,8 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         if mode == "on":
             due = await asyncio.to_thread(store.senses_due, s.ttl_days_by_category, default_days=s.default_ttl_days,
                                           now=now, limit=s.recheck_per_night, retry_days=s.recheck_skipped_days,
-                                          hot_people=s.hot_people, hot_days=s.hot_ttl_days)
+                                          hot_people=s.hot_people, hot_days=s.hot_ttl_days,
+                                          steady=s.proper_noun_categories)
     drafts = drafts[:quality.max_terms]
     chosen = base[:max(0, quality.max_terms - len(drafts))]
     detail["quality"] = asdict(quality)

@@ -883,6 +883,22 @@ class NightJsonTests(unittest.TestCase):
             self.assertEqual([], missing, f"{path.name} 沒寫到這些欄位")
         self.assertEqual(set(ak._CATEGORY_LABELS), set(ak.Category.__args__), "類別跟中文對照同一組")
 
+    def test_proper_nouns_are_a_category_rechecked_yearly(self):
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        s = KnowledgeJobSettings()
+        self.assertIn("name", ak.Category.__args__)
+        self.assertEqual("專有名詞", ak.category_label("name"))
+        self.assertIn("name", ak.LOCAL_DRAFT_FORMAT["json_schema"]["schema"]["properties"]["items"]["items"]
+                      ["properties"]["category"]["enum"], "本地模型的輸出格式也收")
+        self.assertEqual(365, s.ttl_days_by_category["name"])
+        self.assertLessEqual(set(s.proper_noun_categories), set(ak.Category.__args__))
+        self.assertLessEqual(set(s.ttl_days_by_category), set(ak.Category.__args__), "設定裡的類別都是認得的")
+        for path in (ak.NIGHT_JOB_PATH, ak.LOCAL_DRAFT_PATH):
+            text = path.read_text(encoding="utf-8")
+            listed = text.split("category 只能填其中一個：", 1)[1].split("\n", 1)[0]
+            self.assertEqual([], [c for c in ak.Category.__args__ if c not in listed], f"{path.name} 的類別清單少了")
+
 
 
 def _night_item(**fields):
@@ -1883,8 +1899,9 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((NOW, s.skip_not_worth_days, s.skip_not_found_days),
                              (call["now"], call["not_worth_days"], call["not_found_days"]), "查過沒寫的間隔照設定")
         (due,) = [k for n, _a, k in store.calls if n == "senses_due"]
-        self.assertEqual((s.recheck_skipped_days, s.hot_people, s.hot_ttl_days),
-                         (due["retry_days"], due["hot_people"], due["hot_days"]))
+        self.assertEqual((s.recheck_skipped_days, s.hot_people, s.hot_ttl_days, s.proper_noun_categories),
+                         (due["retry_days"], due["hot_people"], due["hot_days"], due["steady"]),
+                         "專有名詞不照熱度提早")
 
 
 

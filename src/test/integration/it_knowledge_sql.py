@@ -6,6 +6,7 @@
   - 退回只改狀態、不刪列；發布清單只有可信的詞義
   - 晚上的候選：排除有結論的與手寫的；同一種模式查過的不再出現，有新紀錄才再上來；判定不用寫、查不到的各自隔幾天
   - 意思變了：新的一條可信、舊的記結束日也還可信；結束了的、重查沒過的、不熱門的不提早到期
+  - 專有名詞熱門也不提早
   - 熱度：一般聊天裡讀得到的頻道講到的人數，英數照字界、已刪與別的伺服器不算
   - 白天的候選：同一個來源、同一則、同一個詞只記一次（沒有訊息的也一樣）
   - 照跑不寫做完幾晚只算核對過夠多項的（開寫入前的守門靠它）；重啟時跑中的那輪改成失敗
@@ -324,6 +325,16 @@ def main() -> int:
             check("結束了的舊意思不再到期重查", written not in due_ids({"anime": 1}, now=when + timedelta(days=400)))
             check("舊的已經不是可信的：新的不寫", store.supersede_sense(
                 mine, ks.Sense(term_id=manual, category="news", meaning="x"), [], ends_on=when.date()) is None)
+
+            # 專有名詞：熱門不提早到期
+            hero = store.upsert_term("某角色")
+            store.add_alias(hero, "某角")
+            named = store.write_sense(ks.Sense(term_id=hero, category="name", meaning="某遊戲的角色"), [], promote=True)
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET verified_at = now() - interval '200 days', heat = 9 WHERE id = %s",
+                            (named,))
+            check("專有名詞熱門也不提早到期", named not in due_ids({"name": 365}, steady=("name",))
+                  and named in due_ids({"name": 365}))
 
             store.add_sightings([ks.Sighting(term="老黃", origin="asked", seen_on=today, message_id=52, author_id=13)])
             store.add_alias(mygo, "買狗")

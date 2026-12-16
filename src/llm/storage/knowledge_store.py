@@ -25,8 +25,8 @@
     `add_event_sources(event_id, urls, entity_ids=)`（併進去的來源與人物）。
   - 本地補寫的草稿：`pending_drafts(limit=)` → `Draft`（還待確認的本地草稿，晚上交給線上模型重查）、
     `confirm_draft(sense_id, sense, evidence, promote=)`（重查後改寫那一條、寫佐證，通過就升可信；不是待確認的本地草稿就不動）。
-  - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=, retry_days=, hot_people=, hot_days=)` → `DueSense`
-    （夜間寫的可信詞義、照類別的天數到期要重查；熱門的提早、已經結束的不排、重查沒過的隔幾天）、`mark_rechecked(sense_id)`
+  - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=, retry_days=, hot_people=, hot_days=, steady=)` → `DueSense`
+    （夜間寫的可信詞義、照類別的天數到期要重查；熱門的提早（`steady` 的類別不提早）、已經結束的不排、重查沒過的隔幾天）、`mark_rechecked(sense_id)`
     （重查沒過：詞義不動、記下重查過了）、`supersede_sense(old_id, sense, evidence, ends_on=)` → 新詞義的 id 或 None（意思變了：
     舊的記結束日、還是可信，新的照升級那條寫，同一個交易）、`refresh_heat(since=, events_since=, guild_id=, readable=,
     timeout_seconds=)`（詞義的熱度＝這段時間一般聊天裡講到的人數，事件的＝候選紀錄裡講到的人數）。
@@ -326,9 +326,9 @@ _SQL_CONFIRM_DRAFT = ("UPDATE knowledge.senses SET meaning = %s, group_usage = %
                       " first_seen = %s, event_date = %s, active_from = %s, active_to = %s, event_id = %s,"
                       " source = 'nightly', updated_at = now()"
                       " WHERE id = %s AND status = 'pending' AND source = 'local'")
-# 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數（熱門的取類別天數與 `hot_days` 小的那個）；
-# 已經結束的（`active_to` 在今天以前：被新意思取代的舊意思、過了期間的活動）是歷史，不重查；重查沒過的隔 `retry_days` 天
-# 才再排。從最久沒驗證的開始
+# 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數（熱門的取類別天數與 `hot_days` 小的那個，
+# `steady` 的類別不照熱度提早）；已經結束的（`active_to` 在今天以前：被新意思取代的舊意思、過了期間的活動）是歷史，不重查；
+# 重查沒過的隔 `retry_days` 天才再排。從最久沒驗證的開始
 _SQL_SENSES_DUE = """
 SELECT s.id, t.id, t.term, t.kind, s.meaning, s.group_usage, s.category, s.verified_at,
        COALESCE(array_agg(DISTINCT a.alias) FILTER (WHERE a.alias IS NOT NULL), '{}')
@@ -338,7 +338,7 @@ WHERE s.status = 'trusted' AND s.source <> 'manual'
   AND (s.active_to IS NULL OR s.active_to >= %(today)s)
   AND (s.rechecked_at IS NULL OR s.rechecked_at < %(now)s - make_interval(days => %(retry_days)s))
   AND COALESCE(s.verified_at, s.created_at) < %(now)s - make_interval(days => CASE
-        WHEN s.heat >= %(hot_people)s
+        WHEN s.heat >= %(hot_people)s AND NOT s.category = ANY(%(steady)s)
           THEN LEAST(COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s), %(hot_days)s)
         ELSE COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s) END)
 GROUP BY s.id, t.id ORDER BY COALESCE(s.verified_at, s.created_at), s.id LIMIT %(limit)s
@@ -757,9 +757,10 @@ class KnowledgeStore(PgStore):
 
     @_db_errors
     def senses_due(self, ttl_days: dict[str, int], *, default_days: int, now: datetime, limit: int, retry_days: int,
-                   hot_people: int, hot_days: int) -> list[DueSense]:
+                   hot_people: int, hot_days: int, steady: tuple[str, ...] = ()) -> list[DueSense]:
         """到期要重查的可信詞義（夜間寫的；`ttl_days` 是類別 → 天數，沒列到的用 `default_days`；熱度到 `hot_people` 人的
-        最多 `hot_days` 天），最久沒驗證的在前。已經結束的不排；重查沒過的（`mark_rechecked`）`retry_days` 天內不排。"""
+        最多 `hot_days` 天，`steady` 的類別不照熱度提早），最久沒驗證的在前。已經結束的不排；重查沒過的（`mark_rechecked`）
+        `retry_days` 天內不排。"""
         import json
 
         self._ensure_tables()
@@ -768,7 +769,7 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_SENSES_DUE, {"now": now, "today": now.date(), "ttl": json.dumps(dict(ttl_days)),
                                           "default_days": int(default_days),
                                           "limit": limit, "retry_days": int(retry_days), "hot_people": float(hot_people),
-                                          "hot_days": int(hot_days)})
+                                          "hot_days": int(hot_days), "steady": list(steady)})
             rows = cur.fetchall()
         return [DueSense(sense_id=int(r[0]), term_id=int(r[1]), term=str(r[2]), kind=str(r[3]), meaning=str(r[4]),
                          group_usage=str(r[5]), category=str(r[6]), verified_at=r[7],

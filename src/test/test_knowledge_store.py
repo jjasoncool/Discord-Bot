@@ -173,9 +173,11 @@ class KnowledgeStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.count_runs(kind, mode=mode, status=status)
         self.assertEqual({}, self.store.samples_for([]))
-        self.store.senses_due({"news": 14}, default_days=90, now=when, limit=3, retry_days=7, hot_people=5, hot_days=14)
-        self.assertEqual(('{"news": 14}', 7, 5, 14, when.date()),
-                         tuple(self.db.params[-1][k] for k in ("ttl", "retry_days", "hot_people", "hot_days", "today")),
+        self.store.senses_due({"news": 14}, default_days=90, now=when, limit=3, retry_days=7, hot_people=5, hot_days=14,
+                              steady=("name",))
+        self.assertEqual(('{"news": 14}', 7, 5, 14, when.date(), ["name"]),
+                         tuple(self.db.params[-1][k] for k in ("ttl", "retry_days", "hot_people", "hot_days", "today",
+                                                               "steady")),
                          "結束日照本機的日期比，不交給資料庫的時區換")
 
     def test_a_changed_meaning_ends_the_old_sense_and_writes_the_new_one_in_one_go(self):
