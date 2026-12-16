@@ -194,6 +194,15 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertFalse(self.store.mark_rechecked(4))
         self.assertIn("source <> 'manual'", ks._SQL_MARK_RECHECKED)
 
+    def test_evidence_keeps_how_it_was_checked_and_the_snippet(self):
+        item = ks.Evidence(sense_id=0, quote="引文", url="https://a.example", verified=True,
+                           verify_note="照搜尋摘要核對（2026-11-26）", checked_via="snippet", snippet="當時的摘要")
+        self.store.write_sense(ks.Sense(term_id=1, category="meme"), [item], promote=False)
+        params = dict(zip(ks._EVIDENCE_COLUMNS, self.db.params[-1]))
+        self.assertEqual((7, "snippet", "當時的摘要", "照搜尋摘要核對（2026-11-26）"),
+                         (params["sense_id"], params["checked_via"], params["snippet"], params["verify_note"]))
+        self.assertIn("checked_via", ks._SQL_ADD_EVIDENCE)
+
     def test_heat_reads_the_chat_with_a_time_limit(self):
         self.store.refresh_heat(since=ks.date(2026, 11, 12), events_since=ks.date(2026, 9, 1), guild_id=1,
                                 readable=[10, 12], timeout_seconds=2.5)

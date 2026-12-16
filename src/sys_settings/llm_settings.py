@@ -1579,7 +1579,8 @@ class KnowledgeJobSettings(BaseSettings):
 
     每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（`BudgetToday.nightly_usd`：乾爹與夜間共用這期的總額，
     替乾爹留了、照剩幾天平均；插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用）。這裡的錢都是「從那個數裡怎麼分」。
-    其餘是查證的門檻（幾個網站、幾個人）、查過沒寫的詞多久不再查、到期重查的天數（熱門的提早）、熱度怎麼算。
+    其餘是查證的門檻（幾個網站、幾個人、讀不到的頁改用搜尋摘要搜幾次）、查過沒寫的詞多久不再查、到期重查的天數（熱門的
+    提早）、熱度怎麼算。
     只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
@@ -1624,6 +1625,9 @@ class KnowledgeJobSettings(BaseSettings):
     #: 每個詞叫它最多查幾次（第 2 級放寬）：寫在工作說明裡，Hermes 那邊數不到
     searches_per_term: int = 2
     rich_searches_per_term: int = 4
+    #: 核對時網頁佐證讀不到（被擋、要跑程式才看得到）：bot 自己重搜這個詞、拿同一頁的搜尋摘要核對，每個詞最多搜幾次
+    #: （SearXNG、不花錢；搜尋之間照 `news_query_gap_seconds` 隔開）
+    snippet_searches_per_term: int = 2
     #: 工作包附近幾天的事件（晚上對時間、早上併同一件事）
     evening_event_days: int = 7
     morning_event_days: int = 3
@@ -1646,7 +1650,8 @@ class KnowledgeJobSettings(BaseSettings):
 
     #: 早上的新聞搜尋（SearXNG 的新聞類，只收科技、遊戲、動漫流行文化、重大事件；不放政治字眼）
     news_queries: tuple[str, ...] = ("科技新聞", "AI 人工智慧", "顯示卡", "手機遊戲", "遊戲 新作", "動漫 新番", "地震", "颱風")
-    #: 每條新聞搜尋之間隔幾秒：連打會讓搜尋引擎把這台擋掉（擋了要冷卻半小時，白天插話與 /askai 也查不到新聞）
+    #: 夜間每次搜尋之間隔幾秒（早上的新聞搜尋、本地補寫、核對時重搜摘要）：連打會讓搜尋引擎把這台擋掉（擋了要冷卻半小時，
+    #: 白天插話與 /askai 也查不到）
     news_query_gap_seconds: float = 30.0
     #: 每個來源（一條新聞搜尋、一個爬蟲）最多取幾則
     per_source_items: int = 15

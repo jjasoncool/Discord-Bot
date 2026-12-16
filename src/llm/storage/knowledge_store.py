@@ -9,7 +9,8 @@
 
 介面：
 - 資料：`Term`（詞：種類、要不要完整比對、來源、狀態）、`Sense`（詞義：原意、群裡的用法、類別、狀態、日期、誰寫的、熱度）、
-  `Evidence`（佐證）、`Event`（事件）、`Entity`（人物或組織）、`Published`（發布給白天比對用的一條：詞、別名、詞義、日期）。
+  `Evidence`（佐證：網址或訊息、引文、核對結果與怎麼核對的、照搜尋摘要核對時那段摘要）、`Event`（事件）、`Entity`（人物或
+  組織）、`Published`（發布給白天比對用的一條：詞、別名、詞義、日期）。
 - `KnowledgeStore(db=)`，都是同步的，呼叫端丟執行緒：
   - 詞：`upsert_term(term, kind=, source=)` → 詞的 id（不分大小寫；手寫的詞夜間不改）、`add_alias(term_id, alias, kind=)`
     （跟詞本身或已有的別名只差大小寫的不寫）、
@@ -45,8 +46,9 @@
 
 規則：
 - 只增不刪：退役、退回、過期都只改狀態（群裡隔幾個月又講起來還撈得到、附日期）；意思變了也不退役舊的那條，只記結束日。
-  之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`（`senses.rechecked_at`、`sightings.checked_outcome` 是這樣
-  加的；`runs.mode`、`runs.detail`、`sightings.checked_run` 是正式庫還沒建這些表時直接加進建表語句的）。
+  之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`（`senses.rechecked_at`、`sightings.checked_outcome`、
+  `evidence.checked_via`、`evidence.snippet` 是這樣加的；`runs.mode`、`runs.detail`、`sightings.checked_run` 是正式庫還沒建
+  這些表時直接加進建表語句的）。
 - 手寫的永遠不覆蓋：`source='manual'` 的詞與詞義，夜間的寫入（`actor='nightly'`）不改；群主自己改不受限。
 - 可不可信看佐證有沒有通過程式驗證、不看是哪顆模型寫的；這一層只存結果（`Evidence.verified`），驗證在
   `ambient_knowledge`。本地補寫的草稿（`source='local'`）一律待確認，等 Claude 重查才升。夜間要升可信一律先寫待確認再改
@@ -154,6 +156,8 @@ CREATE TABLE IF NOT EXISTS knowledge.evidence (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS knowledge_evidence_sense_idx ON knowledge.evidence (sense_id);
+ALTER TABLE knowledge.evidence ADD COLUMN IF NOT EXISTS checked_via TEXT NOT NULL DEFAULT '';
+ALTER TABLE knowledge.evidence ADD COLUMN IF NOT EXISTS snippet TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS knowledge.entities (
   id          BIGSERIAL PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
@@ -269,8 +273,10 @@ _SENSE_COLUMNS = ("term_id", "meaning", "group_usage", "category", "status", "so
                   "event_date", "active_from", "active_to", "event_id", "heat")
 _SQL_ADD_SENSE = (f"INSERT INTO knowledge.senses ({', '.join(_SENSE_COLUMNS)}) VALUES ({', '.join(['%s'] * len(_SENSE_COLUMNS))})"
                   " RETURNING id")
-_SQL_ADD_EVIDENCE = ("INSERT INTO knowledge.evidence (sense_id, url, message_id, quote, page_date, verified, verify_note)"
-                     " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id")
+_EVIDENCE_COLUMNS = ("sense_id", "url", "message_id", "quote", "page_date", "verified", "verify_note", "checked_via",
+                     "snippet")
+_SQL_ADD_EVIDENCE = (f"INSERT INTO knowledge.evidence ({', '.join(_EVIDENCE_COLUMNS)})"
+                     f" VALUES ({', '.join(['%s'] * len(_EVIDENCE_COLUMNS))}) RETURNING id")
 # 改詞義的狀態：夜間不改手寫的；升成可信時記升級時間（主控台列本週新升的）
 _SQL_SENSE_STATUS = ("UPDATE knowledge.senses SET status = %s, updated_at = now(),"
                      " promoted_at = CASE WHEN %s = 'trusted' AND status <> 'trusted' THEN now() ELSE promoted_at END,"
@@ -526,6 +532,8 @@ class Sense:
 
 @dataclass(frozen=True)
 class Evidence:
+    """一則佐證：網頁（`url`）或群友訊息（`message_id`）。`checked_via` 是怎麼核對的（讀了整頁 `page`、頁面讀不到改用搜尋
+    摘要 `snippet`、群友訊息 `message`；舊的列是空的），照摘要核對的 `snippet` 存當時那段摘要（之後搜尋結果會變）。"""
     sense_id: int
     quote: str
     url: Optional[str] = None
@@ -533,6 +541,12 @@ class Evidence:
     page_date: Optional[date] = None
     verified: bool = False
     verify_note: str = ""
+    checked_via: str = ""
+    snippet: str = ""
+
+
+def _evidence_row(item: Evidence, sense_id: int) -> tuple:
+    return tuple(sense_id if column == "sense_id" else getattr(item, column) for column in _EVIDENCE_COLUMNS)
 
 
 @dataclass(frozen=True)
@@ -690,8 +704,7 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
             sense_id = int(cur.fetchone()[0])
             for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, (sense_id, item.url, item.message_id, item.quote, item.page_date,
-                                                item.verified, item.verify_note))
+                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
             if promote:
                 cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, sense.source))
         return sense_id
@@ -700,8 +713,7 @@ class KnowledgeStore(PgStore):
     def add_evidence(self, evidence: Evidence) -> int:
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_ADD_EVIDENCE, (evidence.sense_id, evidence.url, evidence.message_id, evidence.quote,
-                                            evidence.page_date, evidence.verified, evidence.verify_note))
+            cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(evidence, evidence.sense_id))
             return int(cur.fetchone()[0])
 
     @_db_errors
@@ -738,8 +750,7 @@ class KnowledgeStore(PgStore):
             if cur.rowcount <= 0:
                 return False
             for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, (sense_id, item.url, item.message_id, item.quote, item.page_date,
-                                                item.verified, item.verify_note))
+                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
             if promote:
                 cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, "nightly"))
         return True
@@ -786,8 +797,7 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
             sense_id = int(cur.fetchone()[0])
             for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, (sense_id, item.url, item.message_id, item.quote, item.page_date,
-                                                item.verified, item.verify_note))
+                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
             cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, sense.source))
         return sense_id
 

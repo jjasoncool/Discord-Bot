@@ -1014,6 +1014,52 @@ class VerifyTests(unittest.TestCase):
                        members=ak.message_urls("看這個 http://www.a.example/1?utm_source=line 。"))
         self.assertTrue(shared.member_link, "群友貼的是 http、帶追蹤參數的寫法也算同一頁")
 
+    def test_pages_that_cannot_be_read_are_checked_against_the_search_snippet(self):
+        """打不開的頁（被擋、要跑程式才看得到）改用搜尋結果裡同一頁的摘要核對；讀到了卻對不上的不改用摘要。"""
+        from dataclasses import replace
+
+        from llm.retrievers.web.searxng import WebResult
+        snippet = "笑死是網路用語，表示某件事好笑到極點，常見於社群留言"
+        pages = {"https://zh.wikipedia.org/wiki/笑死": ak.Page("", "抓不到（retry：HTTP 429）", "", unreadable=True),
+                 "https://short.example/r": ak.Page("", "抓不到（refused：HTTP 403）", "https://moved.example/real",
+                                                    unreadable=True),
+                 "https://empty.example/a": ak.Page("", "頁面沒有內文（可能要跑程式才看得到）", "https://empty.example/a",
+                                                    unreadable=True),
+                 "https://read.example/b": ak.Page(ak._squash("這頁讀到了，笑死是一種感嘆詞"), "", "https://read.example/b"),
+                 "https://named.example/c": ak.Page("", "網址裡有群友的名字或帳號（名字），不抓", "https://named.example/c")}
+        results = [WebResult("笑死 - 維基百科", "http://zh.wikipedia.org/wiki/笑死/?utm_source=x", snippet, "bing"),
+                   WebResult("笑死", "https://empty.example/a", "跟引文無關的摘要：笑死", "bing"),
+                   WebResult("笑死", "https://read.example/b", snippet, "bing"),
+                   WebResult("笑死", "https://named.example/c", snippet, "bing"),
+                   WebResult("笑死", "https://moved.example/real", snippet, "bing")]
+
+        def check(url, quote):
+            item = _night_item(web_evidence=[{"url": url, "quote": quote}])
+            web = ak.check_web(item, needles=["笑死"], pages=pages, member_urls=set(), min_chars=8)
+            (result,) = ak.check_snippets(web, needles=["笑死"], pages=pages, results=results, min_chars=8, today=TODAY)
+            return result
+
+        passed = check("https://zh.wikipedia.org/wiki/笑死", "表示某件事好笑到極點")
+        self.assertTrue(passed.ok, "網址照 url_key 比：http、結尾斜線、追蹤參數不同的也是同一頁")
+        self.assertEqual(("snippet", "照搜尋摘要核對（2026-11-26）"), (passed.via, passed.note))
+        self.assertIn(snippet, passed.snippet, "存下當時那段摘要")
+        evidence = passed.evidence(9)
+        self.assertEqual(("snippet", True), (evidence.checked_via, evidence.verified))
+        self.assertIn(snippet, evidence.snippet)
+        self.assertEqual("snippet", passed.summary()["via"], "執行紀錄也看得出是照摘要核對的")
+        self.assertNotIn(snippet, json.dumps(passed.summary(), ensure_ascii=False), "紀錄不存摘要原文")
+        self.assertTrue(check("https://short.example/r", "表示某件事好笑到極點").ok, "轉址後的網址對上也算同一頁")
+        self.assertFalse(check("https://empty.example/a", "表示某件事好笑到極點").ok, "摘要裡沒有這段引文")
+        self.assertIn("引文對不上搜尋摘要", check("https://empty.example/a", "表示某件事好笑到極點").note)
+        read = check("https://read.example/b", "表示某件事好笑到極點")
+        self.assertEqual((False, "引文對不上頁面", "page"), (read.ok, read.note, read.via), "讀到了卻對不上：不改用摘要")
+        self.assertFalse(check("https://named.example/c", "表示某件事好笑到極點").ok, "自己決定不抓的不改用摘要")
+        pages["https://zh.wikipedia.org/wiki/別的頁"] = ak.Page("", "抓不到（retry：HTTP 429）", "", unreadable=True)
+        self.assertIn("搜尋結果裡也沒有這一頁", check("https://zh.wikipedia.org/wiki/別的頁", "表示某件事好笑到極點").note)
+        two = [passed, replace(passed, url="https://zh.m.wikipedia.org/wiki/笑死", site="wikipedia.org")]
+        self.assertFalse(ak.promotable("public", two, [], problems=[], mismatch=False, settings=self.settings)[0],
+                         "照摘要通過的同一個網站兩頁也只算一個")
+
     def test_evidence_urls_with_member_names_are_screened_like_the_read_webpage_tool(self):
         from sys_settings.search_settings import SearchSettings
 
@@ -1333,8 +1379,12 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(ak.owner_alerts, "active", return_value=[]),
             mock.patch.object(ak, "invalidate"),
             mock.patch.object(ak.switches, "current", side_effect=lambda: SimpleNamespace(knowledge_mode=self.mode)),
+            mock.patch.object(ak, "_search_web", side_effect=self._search),
+            mock.patch.object(ak, "_sleep", new_callable=mock.AsyncMock),
         ]
         self.mode = "dry_run"
+        self.searched = []
+        self.search_results = []
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1351,7 +1401,13 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
     async def _page(self, session, url, **kwargs):
         if "a.example" in url or "b.example" in url:
             return ak.Page(ak._squash(PAGE), "", url)
+        if "blocked.example" in url:
+            return ak.Page("", "抓不到（refused：HTTP 403）", url, unreadable=True)
         return ak.Page("", "抓不到（gone：HTTP 404）", url)
+
+    async def _search(self, query):
+        self.searched.append(query)
+        return SimpleNamespace(results=list(self.search_results), meta={})
 
     def deps(self, store, runner):
         return ak.NightDeps(store=store, jobs=_Jobs(), runner=runner, settings=self.settings, now=lambda: NOW,
@@ -1695,6 +1751,51 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         named = _NightStore(candidates=[_candidate(key="糯糯", samples=self.samples)])
         await self.run_evening(named, _Runner())
         self.assertEqual(["not_worth"], named.outcomes, "寫法是群友名字：跟指某位群友一樣算不用寫")
+
+    async def test_a_blocked_page_is_checked_against_the_search_snippet_and_recorded_as_such(self):
+        from llm.retrievers.web.searxng import WebResult
+        self.mode = "on"
+        blocked = {"url": "https://blocked.example/p", "quote": "何意味是網路用語，表示看不懂"}
+        item = dict(GOOD_ITEM, web_evidence=[GOOD_ITEM["web_evidence"][0], blocked])
+        self.search_results = [WebResult("何意味", "https://blocked.example/p/", "何意味是網路用語，表示看不懂對方在說什麼",
+                                         "bing")]
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        await self.run_evening(store, _Runner(_result(_answer(item))))
+        self.assertEqual(["何意味"], self.searched, "搜到那一頁就不再搜")
+        (write,) = [c for c in store.calls if c[0] == "write_sense"]
+        evidence = {e.url: e for e in write[1][1]}
+        snippet = evidence["https://blocked.example/p"]
+        self.assertEqual((True, "snippet"), (snippet.verified, snippet.checked_via), "被擋的那頁照摘要過了，兩個網站夠升")
+        self.assertIn("表示看不懂對方在說什麼", snippet.snippet)
+        self.assertIn("照搜尋摘要核對", snippet.verify_note)
+        self.assertEqual("page", evidence["https://a.example/1"].checked_via)
+        webs = store.finished["detail"]["items"][0]["web"]
+        self.assertEqual(["page", "snippet"], [w["via"] for w in webs])
+
+    async def test_snippet_searches_are_capped_per_term_and_spaced(self):
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(2)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        items = [dict(GOOD_ITEM, ref=f"c{i + 1}", web_evidence=[{"url": "https://blocked.example/q", "quote": "引文" * 5}])
+                 for i in range(2)]
+        store = _NightStore(candidates=many)
+        await self.run_evening(store, _Runner(_result(_answer(*items))))
+        # 兩個詞最近一筆紀錄的寫法都是「何意味」（樣本照共用的那份）：搜的是這個詞的寫法
+        self.assertEqual(["何意味", "何意味 意思"] * 2, self.searched,
+                         f"一個詞最多 {self.settings.snippet_searches_per_term} 次，搜不到那一頁就到上限為止")
+        self.assertEqual([mock.call(self.settings.news_query_gap_seconds)] * 3, ak._sleep.await_args_list,
+                         "搜尋之間都隔開")
+        self.assertTrue(all("搜尋結果裡也沒有這一頁" in w["note"] for i in store.finished["detail"]["items"] for w in i["web"]))
+
+    async def test_the_package_states_how_much_evidence_is_needed(self):
+        s = self.settings
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        runner = _Runner(_result(_answer()))
+        await self.run_evening(store, runner)
+        head = runner.specs[0].input.split("\n\n")[0]
+        self.assertIn(f"要 {s.web_min_sites} 個不同網站", head)
+        self.assertIn("同一個網站的不同頁只算一個", head)
+        self.assertIn(f"{s.group_min_messages} 則群友訊息、來自 {s.group_min_people} 個", head)
 
     async def test_heat_counts_readable_channels_and_a_failure_does_not_fail_the_round(self):
         self.mode = "on"

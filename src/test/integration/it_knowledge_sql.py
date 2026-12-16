@@ -126,12 +126,15 @@ def main() -> int:
             except ValueError:
                 check("本地草稿不能直接可信", True)
             written = store.write_sense(ks.Sense(term_id=mygo, category="anime", meaning="樂團"),
-                                        [ks.Evidence(sense_id=0, quote="引文", url="https://m.example", verified=True)],
+                                        [ks.Evidence(sense_id=0, quote="引文", url="https://m.example", verified=True,
+                                                     checked_via="snippet", snippet="當時的摘要")],
                                         promote=True)
             with real.cursor() as cur:
-                cur.execute("SELECT s.status, s.promoted_at IS NOT NULL, count(e.id) FROM pg_temp.senses s"
-                            " LEFT JOIN pg_temp.evidence e ON e.sense_id = s.id WHERE s.id = %s GROUP BY s.id", (written,))
-                check("夜間寫詞義：佐證接上、升可信、升級時間記上", cur.fetchone() == ("trusted", True, 1))
+                cur.execute("SELECT s.status, s.promoted_at IS NOT NULL, count(e.id), max(e.checked_via), max(e.snippet)"
+                            " FROM pg_temp.senses s LEFT JOIN pg_temp.evidence e ON e.sense_id = s.id WHERE s.id = %s"
+                            " GROUP BY s.id", (written,))
+                check("夜間寫詞義：佐證接上（記怎麼核對的、當時的摘要）、升可信、升級時間記上",
+                      cur.fetchone() == ("trusted", True, 1, "snippet", "當時的摘要"))
 
             jensen = store.upsert_entity("黃仁勳", ("老黃",))
             check("人物別名合併", store.upsert_entity("黃仁勳", ("Jensen",)) == jensen)
