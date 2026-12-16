@@ -11,7 +11,8 @@
 - `--history-from 份`：這份輸出沒有的輪從那份拿（自己已有的優先）。`--history-only-from 份`：每輪的前文都只從那份拿，
   這次跑出來的也不接給後面幾輪（A/B 一輪一輪補跑用）。「份」是標籤或 jsonl 的絕對路徑，不存在或沒有任何一輪就停。
   只有寫進頻道的回答才進前文（出錯、逾時的輪不算）；用了哪份記在每輪的 `variant`。
-- `--carry-thinking`：工具輪要叫工具的 assistant 訊息帶上那一步的思考（`reasoning_content`）。
+- `--drop-thinking`：工具輪要叫工具的 assistant 訊息不帶那一步的思考（對照組；正式的工具輪會帶）。帶了的輪在 `variant`
+  記 `carry_thinking`，沒帶的不記（跟舊紀錄同一個意思）。
 - `--system-file`／`--extra-system`／`--evidence-file`（路徑，變體的檔放 `private/`）／`--no-tools`／`--max-tokens`：
   換提示詞、加佐證、拿掉工具、換輸出上限。
 - `--dry-run`：不叫主模型、不算向量與重排（相關訊息只剩 BM25），只看組出來的提示詞；`--snapshot`、`--round-timeout`（一輪的上限）。
@@ -708,8 +709,8 @@ async def main() -> None:
                          help="前幾輪的回答從這份拿（標籤或 jsonl 的絕對路徑），這份輸出自己已有的優先")
     history.add_argument("--history-only-from", default=None,
                          help="每輪的前文都只從這份拿，這次跑出來的不接給後面幾輪（A/B 一輪一輪補跑用）")
-    ap.add_argument("--carry-thinking", action="store_true",
-                    help="工具輪要叫工具的 assistant 訊息帶上那一步的思考")
+    ap.add_argument("--drop-thinking", action="store_true",
+                    help="工具輪要叫工具的 assistant 訊息不帶那一步的思考（對照組；正式的做法是帶）")
     ap.add_argument("--system-file", default=None, help="整份換掉系統提示詞（工具規則、安全規則、發問者資料照樣接在後面）")
     ap.add_argument("--extra-system", default=None, help="接在系統提示詞（人設那幾層）最後")
     ap.add_argument("--evidence-file", default=None, help='JSON {"輪號": ["行", ...]}：放進那一輪 user 段的 <knowledge>')
@@ -745,7 +746,7 @@ async def main() -> None:
 
     overrides: dict = {"system_file": args.system_file, "extra_system": args.extra_system,
                        "evidence_file": args.evidence_file, "no_tools": args.no_tools, "max_tokens": args.max_tokens,
-                       "carry_thinking": args.carry_thinking, "history_from": args.history_from,
+                       "carry_thinking": not args.drop_thinking, "history_from": args.history_from,
                        "history_only_from": args.history_only_from}
     if args.system_file:
         overrides["system_text"] = Path(args.system_file).read_text(encoding="utf-8")
@@ -770,8 +771,8 @@ async def main() -> None:
     missing = [rid for rid in range(1, min(todo or [1])) if rid not in answers]
     if missing:
         print(f"注意：第 {missing} 輪沒有回答可以放進頻道歷史", flush=True)
-    carry = common.carry_thinking() if args.carry_thinking else contextlib.nullcontext()
-    with open(out, "a", encoding="utf-8") as fh, carry:
+    thinking = common.drop_thinking() if args.drop_thinking else contextlib.nullcontext()
+    with open(out, "a", encoding="utf-8") as fh, thinking:
         for rid in todo:
             if rid in done:
                 print(f"r{rid} 已有，跳過", flush=True)

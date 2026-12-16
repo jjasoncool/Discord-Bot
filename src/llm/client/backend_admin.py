@@ -7,7 +7,7 @@
 - `admin_for(backend, host, *, heal_load_timeout)`：回那家後端的 `BackendAdmin`；沒有專屬功能的後端（vLLM、不認得的名字）回 None，
   `LlmHttpClient` 就不拆信封、不重載，服務層也不載入、不卸載。
 - `chat_style_for(backend)`：回那家的 `ChatStyle`，把思考開關、強度、思考預算與每次請求的閒置卸載、上下文長度、重複懲罰
-  翻成那家認得的欄位。
+  翻成那家認得的欄位；`reasoning_key` 是回應裡思考放的鍵，工具輪把思考放回 assistant 訊息也用同一個鍵。
 - `snapshot_probes(backend)`：對話失敗時抓狀態快照要打的唯讀端點 (log 裡的標籤, 路徑)；沒登記的後端回空。
 
 規則：
@@ -27,6 +27,8 @@
 - 寫法不掛在 admin 上：vLLM 沒有 admin，None 代表「沒有管理 API」（不拆信封、不載入、不卸載）；為了寫法給它一個 admin，
   卸載會回報成功卻沒卸，產圖以為顯示卡空了。
 - 不認得的後端（含讀不到設定檔）用模板變數的寫法：llama.cpp、vLLM 都認得，其他伺服器多半略過不認得的欄位。
+- 思考的鍵 `reasoning_content` 是 llama.cpp 的。vLLM 新版的回應只給 `reasoning`（送進去的兩個鍵都收）、舊版只給
+  `reasoning_content`，部署哪一版還不知道，先跟著模板變數的寫法；換成 vLLM 前先核對那一版，新版要給它自己的寫法。
 """
 from __future__ import annotations
 
@@ -47,6 +49,9 @@ def admin_for(backend: str | None, host: str, *, heal_load_timeout: float = 120.
 
 class ChatStyle(Protocol):
     """一種對話請求的寫法。"""
+
+    #: 回應的 message 裡思考放在哪個鍵；送回去時 assistant 訊息的思考也放這個鍵，那家才會交給模板
+    reasoning_key: str
 
     def apply(self, body: dict[str, Any], *, think: bool, reasoning_effort: str | None,
               keep_alive: str | None, repeat_penalty: float | None, num_ctx: int | None,
@@ -69,6 +74,7 @@ class TemplateStyle:
     """模型模板變數：思考開關與強度放進 `chat_template_kwargs`，伺服器原樣交給模板。"""
 
     _KEYS = ("enable_thinking", "reasoning_effort")
+    reasoning_key = "reasoning_content"
 
     def apply(self, body: dict[str, Any], *, think: bool, reasoning_effort: str | None,
               keep_alive: str | None, repeat_penalty: float | None, num_ctx: int | None,

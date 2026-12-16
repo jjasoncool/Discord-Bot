@@ -1,16 +1,17 @@
-"""/askai 多輪評估腳本的共用函式（`scripts/askai_eval/common.py`）：前文從哪來、帶回思考、重放最後一步的兩組 messages。
+"""/askai 多輪評估腳本的共用函式（`scripts/askai_eval/common.py`）：前文從哪來、不帶思考的對照組、重放最後一步的兩組 messages。
 
 守的底線：
   - 前文：指定只從某一份拿時，同一份輸出已有的、這次剛跑出來的都不接給後面的輪；那份不存在就停；沒寫進頻道的回答不進前文
-  - 帶回思考：工具輪要叫工具的 assistant 訊息帶上那一步自己的思考，接在真的工具輪（`generate_reply`）上也帶得到，離開就換回
-  - 重放：兩組只差 `reasoning_content`，思考照 messages 的順序配（提醒配被擋下的那次）；最後一步不是帶工具的那次、帶圖、
-    兩組一樣都拒絕
+  - 不帶思考的對照組：真的工具輪（`generate_reply`）預設帶每一步自己的思考，`drop_thinking()` 期間不帶，離開就換回
+  - 重放：`carry`（正式的做法）與 `plain`（對照組）只差思考，思考照 messages 的順序配（提醒配被擋下的那次）；
+    最後一步不是帶工具的那次、帶圖、兩組一樣都拒絕；dry-run 照後端的鍵核對，設定跟紀錄不同時也一樣
   - 路徑：相對路徑不收，重放的輸出跟 harness 的分開；專案模組載入後不准再換 log 位置
 
 同檔另有設定跟紀錄比、維護時段、讀輸出檔、重放的輸出上限幾組。模型與資料庫都是假的；工具輪是
 `LLMService.generate_reply` 本身，只換掉送給模型的那一步。
 """
 import asyncio
+import importlib
 import json
 import os
 import sys
@@ -30,9 +31,13 @@ import test  # noqa: E402,F401  先載入單測隔離設定，避免專案模組
 from llm.prompt.prompt_builder import PromptBundle  # noqa: E402
 from scripts.askai_eval import common  # noqa: E402
 from services import llm_service  # noqa: E402
-from services.llm_service import ChatMessageResult, LLMService, collect_reasoning  # noqa: E402
+from services.llm_service import ChatMessageResult, LLMService  # noqa: E402
 from sys_settings import paths  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
+
+
+#: 放思考的鍵：重放照後端給，這裡用 llama.cpp 那家的
+KEY = "reasoning_content"
 
 
 def call(call_id, name="search"):
@@ -41,6 +46,11 @@ def call(call_id, name="search"):
 
 def asks(*ids):
     return {"role": "assistant", "content": "", "tool_calls": [call(i) for i in ids]}
+
+
+def asking(call_id, thought):
+    """模型這一步要叫工具、回應帶著這一步的思考。"""
+    return ChatMessageResult("", [call(call_id)], "tool_calls", {}, thought, KEY)
 
 
 def result(call_id, text="結果"):
@@ -117,15 +127,10 @@ class HistoryTests(unittest.TestCase):
                 common.starting_history({}, history_from=str(dry))
 
 
-class CarryThinkingTests(unittest.IsolatedAsyncioTestCase):
-    def test_the_last_thought_goes_on_the_message(self):
-        message = asks("c1")
-        self.assertEqual("這一步", common.with_reasoning(message, ["上一步", "這一步"])["reasoning_content"])
-        self.assertNotIn("reasoning_content", message, "原本那則不能被改到")
-        self.assertNotIn("reasoning_content", common.with_reasoning(message, ["上一步", ""]), "這一步沒思考就不帶")
-        self.assertNotIn("reasoning_content", common.with_reasoning(message, None))
+class DropThinkingTests(unittest.IsolatedAsyncioTestCase):
+    """真的工具輪（`generate_reply`）預設帶每一步自己的思考；`drop_thinking()` 期間不帶（對照組），離開就換回。"""
 
-    async def test_the_real_tool_loop_carries_each_steps_own_thought(self):
+    async def run_loop(self):
         bundle = PromptBundle(messages=SENT[:2], prompt_record_log="PROMPT")
         svc = LLMService.__new__(LLMService)
         svc.context_safety_rules = None
@@ -133,49 +138,50 @@ class CarryThinkingTests(unittest.IsolatedAsyncioTestCase):
         svc._resolve_runtime_model = lambda model: "main-model"
         svc.resolve_request_think = lambda think=None: True
         sent = []
-        replies = [("先查深塔", ChatMessageResult("", [call("c1")], "tool_calls", {})),
-                   ("再查公告", ChatMessageResult("", [call("c2")], "tool_calls", {})),
-                   ("整理回答", ChatMessageResult("每兩週重置", [], "stop", {}))]
+        replies = [asking("c1", "先查深塔"), asking("c2", "再查公告"),
+                   ChatMessageResult("每兩週重置", [], "stop", {}, "整理回答", "reasoning_content")]
 
         async def chat_with_tools(**kwargs):
-            # 跟真的一樣：拿到回應時把這次的思考收進 collect_reasoning 的清單
             sent.append([dict(m) for m in kwargs["messages"]])
-            thought, reply = replies.pop(0)
-            llm_service._REASONING_SINK.get().append(thought)
-            return reply
+            return replies.pop(0)
 
         svc.chat_with_tools = chat_with_tools
         runner = SimpleNamespace(tools=[{"type": "function", "function": {"name": "search"}}], instructions="",
                                  execute=mock.AsyncMock(return_value="結果"))
-        original = llm_service.assistant_message
         with mock.patch("services.llm_service.build_prompt_bundle", return_value=bundle):
-            with collect_reasoning(), common.carry_thinking():
-                await svc.generate_reply(prompt="深塔多久重置？", system="你是 bot", tool_runner=runner)
+            await svc.generate_reply(prompt="深塔多久重置？", system="你是 bot", tool_runner=runner)
+        return [m for m in sent[-1] if m.get("tool_calls")]
 
-        last = sent[-1]
-        steps = [m for m in last if m.get("tool_calls")]
+    async def test_the_real_tool_loop_carries_each_steps_own_thought(self):
+        steps = await self.run_loop()
         self.assertEqual(["先查深塔", "再查公告"], [m.get("reasoning_content") for m in steps])
+
+    async def test_drop_thinking_sends_the_steps_bare_and_restores(self):
+        original = llm_service.assistant_message
+        with common.drop_thinking():
+            steps = await self.run_loop()
+        self.assertEqual([None, None], [m.get("reasoning_content") for m in steps])
         self.assertIs(original, llm_service.assistant_message, "離開後要換回原本的")
 
 
 class ReplayGroupTests(unittest.TestCase):
     def test_each_tool_step_gets_its_own_thought_and_nothing_else_changes(self):
-        groups = common.replay_groups(SENT, THOUGHTS)
+        groups = common.replay_groups(SENT, THOUGHTS, key=KEY)
         plain, carry = groups["plain"], groups["carry"]
         self.assertEqual(SENT, plain)
         self.assertEqual("先查深塔", carry[2]["reasoning_content"])
         self.assertEqual("再查公告", carry[4]["reasoning_content"])
         self.assertEqual(2, sum("reasoning_content" in m for m in carry), "提醒與最後回答的思考用不到")
-        self.assertTrue(common.only_reasoning_differs(plain, carry))
+        self.assertTrue(common.only_reasoning_differs(plain, carry, key=KEY))
 
     def test_a_carried_source_is_stripped_for_the_plain_group(self):
         carried = [*SENT[:2], {**asks("c1"), "reasoning_content": "舊的"}, *SENT[3:]]
-        groups = common.replay_groups(carried, THOUGHTS)
+        groups = common.replay_groups(carried, THOUGHTS, key=KEY)
         self.assertFalse(any("reasoning_content" in m for m in groups["plain"]))
         self.assertEqual("先查深塔", groups["carry"][2]["reasoning_content"])
 
     def test_a_step_without_thought_stays_bare(self):
-        groups = common.replay_groups(SENT, ["", "再查公告", "還想查", "答"])
+        groups = common.replay_groups(SENT, ["", "再查公告", "還想查", "答"], key=KEY)
         self.assertNotIn("reasoning_content", groups["carry"][2])
         self.assertEqual("再查公告", groups["carry"][4]["reasoning_content"])
 
@@ -183,47 +189,72 @@ class ReplayGroupTests(unittest.TestCase):
         # 查滿兩輪還想搜（被擋、換來提醒），接著讀全文被放行：讀全文那步配它自己的思考，不是被擋那次的
         sent = [*SENT[:-1], NUDGE, asks("c3"), result("c3")]
         thoughts = ["先查深塔", "再查公告", "還想搜", "讀全文", "整理回答"]
-        carry = common.replay_groups(sent, thoughts)["carry"]
+        carry = common.replay_groups(sent, thoughts, key=KEY)["carry"]
         self.assertEqual(["先查深塔", "再查公告", "讀全文"],
                          [m["reasoning_content"] for m in carry if "reasoning_content" in m])
 
     def test_an_empty_first_reply_before_the_tools_is_skipped(self):
         sent = [*SENT[:2], NUDGE, asks("c1"), result("c1")]
-        carry = common.replay_groups(sent, ["", "先查深塔", "整理回答"])["carry"]
+        carry = common.replay_groups(sent, ["", "先查深塔", "整理回答"], key=KEY)["carry"]
         self.assertEqual("先查深塔", carry[3]["reasoning_content"])
 
     def test_rounds_whose_last_step_was_not_the_tool_call_are_refused(self):
         with self.assertRaises(ValueError, msg="想太久、關掉思考重答：多一段思考、最後一步不帶工具"):
-            common.replay_groups(SENT[:4], ["先查深塔", "想到上限", ""])
+            common.replay_groups(SENT[:4], ["先查深塔", "想到上限", ""], key=KEY)
         with self.assertRaises(ValueError, msg="提醒後還要工具、改用不帶工具的呼叫"):
-            common.replay_groups(SENT, [*THOUGHTS[:3], "還是想查", "答"])
+            common.replay_groups(SENT, [*THOUGHTS[:3], "還是想查", "答"], key=KEY)
 
     def test_rounds_that_cannot_be_replayed_are_refused(self):
         with self.assertRaises(ValueError, msg="存檔時圖換成張數"):
-            common.replay_groups([SENT[0], {**SENT[1], "images": "<1 images>"}, *SENT[2:]], THOUGHTS)
+            common.replay_groups([SENT[0], {**SENT[1], "images": "<1 images>"}, *SENT[2:]], THOUGHTS, key=KEY)
         with self.assertRaises(ValueError, msg="思考比工具輪少：不是同一次"):
-            common.replay_groups(SENT, ["先查深塔"])
+            common.replay_groups(SENT, ["先查深塔"], key=KEY)
         with self.assertRaises(ValueError, msg="沒有工具輪，兩組一樣"):
-            common.replay_groups(SENT[:2], ["答"])
+            common.replay_groups(SENT[:2], ["答"], key=KEY)
         with self.assertRaises(ValueError, msg="工具輪都沒思考，兩組一樣"):
-            common.replay_groups(SENT, ["", "", "還想查", "答"])
+            common.replay_groups(SENT, ["", "", "還想查", "答"], key=KEY)
         # 下面兩種的段數故意湊得剛好：擋下它們的是形狀，不是段數
         with self.assertRaises(ValueError, msg="工具輪不會寫出沒叫工具的 assistant 訊息"):
-            common.replay_groups([*SENT[:4], {"role": "assistant", "content": "答"}, *SENT[4:]], [*THOUGHTS, "多"])
+            common.replay_groups([*SENT[:4], {"role": "assistant", "content": "答"}, *SENT[4:]], [*THOUGHTS, "多"],
+                                 key=KEY)
         with self.assertRaises(ValueError, msg="工具結果前面一定是叫工具的那則"):
-            common.replay_groups([*SENT[:2], result("c0"), *SENT[2:]], THOUGHTS)
+            common.replay_groups([*SENT[:2], result("c0"), *SENT[2:]], THOUGHTS, key=KEY)
         with self.assertRaises(ValueError, msg="提醒只有一次"):
-            common.replay_groups([*SENT, NUDGE], [*THOUGHTS[:3], "又擋", "答"])
+            common.replay_groups([*SENT, NUDGE], [*THOUGHTS[:3], "又擋", "答"], key=KEY)
 
     def test_other_differences_are_not_hidden(self):
         changed = [*SENT[:-1], {"role": "user", "content": "別的提醒"}]
-        self.assertFalse(common.only_reasoning_differs(SENT, changed))
+        self.assertFalse(common.only_reasoning_differs(SENT, changed, key=KEY))
 
     def test_max_tokens_follow_the_round(self):
         self.assertEqual(9000, common.replay_max_tokens({"max_tokens": 9000, "variant": {"max_tokens": 5}}, 8192))
         self.assertEqual(5000, common.replay_max_tokens({"variant": {"max_tokens": 5000}}, 8192), "舊紀錄記在 variant")
         self.assertEqual(8192, common.replay_max_tokens({"variant": {}}, 8192))
 
+
+
+class ReplayDryRunTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_check_uses_the_thought_key_even_when_settings_drift(self):
+        """`replay --dry-run` 照後端放思考的鍵核對兩組。設定跟紀錄不同時也一樣：那正是要先核對、再決定照不照跑的時候。
+        來源檔在暫存資料夾，`LLMService` 換成只回設定的假物件，不叫模型。"""
+        # replay 一 import 就換 log 位置；這個測試行程已載入專案模組，換了會讓後面的 log 都寫錯地方
+        with mock.patch.object(common, "redirect_logs"):
+            replay = importlib.import_module("scripts.askai_eval.replay")
+        llm = SimpleNamespace(reasoning_key=lambda: KEY, _resolve_runtime_model=lambda model: "main-model",
+                              resolve_request_think=lambda: True, _load_runtime_config_cached=lambda: None)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "src.jsonl"
+            write_records(source, [{"id": 10, "model": "old-model", "think": True, "reasoning": THOUGHTS}])
+            (Path(tmp) / "src-r10-messages.json").write_text(json.dumps(SENT, ensure_ascii=False), encoding="utf-8")
+            argv = ["replay", "--source", str(source), "--round", "10", "--label", "rp", "--dry-run"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(common, "REPLAY_DIR", Path(tmp) / "replay"), \
+                    mock.patch("services.llm_service.LLMService", return_value=llm), \
+                    mock.patch("builtins.print") as printed:
+                await replay.main()
+        lines = [str(c.args[0]) for c in printed.call_args_list if c.args]
+
+        self.assertTrue(any(line.startswith("跟紀錄不同：model") for line in lines), "前提：設定跟紀錄不同")
+        self.assertIn(f"兩組只差 {KEY}：True", lines)
 
 
 class FilesTests(unittest.TestCase):

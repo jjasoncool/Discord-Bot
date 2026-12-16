@@ -29,6 +29,7 @@
 - `thought_cut_by_budget`：一段思考是不是被思考預算切掉的（插話判讀、預算的探測與重播工具）。
 - `log_llm_usage`：每個請求一行用量紀錄（Hermes 的模型端點也用）。
 - `GenerateReplyResult`／`ChatMessageResult`：`generate_reply`、`chat_with_tools` 的結果。
+- `LLMService.reasoning_key`：這家後端放思考的鍵（工具輪放回思考、評估腳本組 messages）。
 - `TRUNCATED_NOTE`：回答被長度上限截斷時接在結尾的說明（讀圖、插話認它）。
 - `ClaudeCall`：交給 Hermes 的一題算誰的錢、怎麼送，結算結果收回這裡（乾爹串、/askai 高階）。
 - `ClaudeUnavailable`／`check_claude_request`／`claude_failure_result`：Claude 沒送出或沒答、送之前的檢查、沒答時的結果
@@ -468,12 +469,15 @@ def _downgrade_images(messages: list[dict[str, object]]) -> Optional[list[dict[s
 @dataclass(frozen=True)
 class ChatMessageResult:
     """`chat_with_tools` 的回傳：assistant message 的重點欄位，工具輪要看 `tool_calls` 與 `finish_reason` 決定下一步。
-    叫工具時 `content` 本來就是空字串，所以空 content 不算錯（跟 `chat_raw` 不同）。"""
+    叫工具時 `content` 本來就是空字串，所以空 content 不算錯（跟 `chat_raw` 不同）。
+    `reasoning` 是這一步的思考、`reasoning_key` 是這家後端放思考的鍵：工具輪放回 messages 時兩個一起交給 `assistant_message`。"""
 
     content: str
     tool_calls: list[dict[str, Any]]
     finish_reason: str
     usage: dict[str, Any]
+    reasoning: str = ""
+    reasoning_key: str = ""
 
     @property
     def wants_tool_call(self) -> bool:
@@ -1676,7 +1680,7 @@ class LLMService:
             )
 
         log_llm_usage(trace_label, live, completion)
-        thought = (choices[0].get("message") or {}).get("reasoning_content") or ""
+        thought = (choices[0].get("message") or {}).get(self.reasoning_key()) or ""
         sink = _REASONING_SINK.get()
         if sink is not None:
             sink.append(thought)
@@ -1752,6 +1756,7 @@ class LLMService:
         message = choice.get("message") or {}
         tool_calls = message.get("tool_calls") or []
         content = message.get("content") or ""
+        reasoning_key = self.reasoning_key()
 
         if not content and not tool_calls:
             if choice.get("finish_reason") == "length":
@@ -1784,7 +1789,14 @@ class LLMService:
             tool_calls=list(tool_calls),
             finish_reason=str(choice.get("finish_reason") or ""),
             usage=completion.get("usage") or {},
+            reasoning=str(message.get(reasoning_key) or ""),
+            reasoning_key=reasoning_key,
         )
+
+    def reasoning_key(self) -> str:
+        """這家後端在回應與 assistant 訊息裡放思考的鍵（`backend_admin.chat_style_for` 的 `reasoning_key`）。"""
+        runtime = self._load_runtime_config_cached()
+        return chat_style_for(runtime.backend if runtime is not None else None).reasoning_key
 
     async def _snapshot_backend_state(
         self,
@@ -1851,6 +1863,8 @@ class LLMService:
           不先用一輪關思考、限長度的短呼叫決定查不查：思考開關是模板參數、可能寫在 prompt 最前面，工具宣告也排在前段，
           一換整份提示詞快取就接不上（每題多重讀 15～48 秒）；開著思考決定要查之前也只寫幾十到兩百多個 token，省不到什麼。
         - 工具在兩次模型呼叫之間執行，不拿著 GPU 閘門：搜尋端算向量、重排也要排同一把。
+        - 要叫工具的那則 assistant 訊息放回 messages 時帶那一步的思考（鍵照後端）：模板會把它渲染回提示詞，
+          查完回來那一步才接得上前面想過的。實測帶回答得較好，代價是最後一步多讀幾百個 token。
         - 查滿輪數還想查（順手寫了一句「讓我再查一下」也算）：提醒一次不能再查；還是只給工具呼叫，就改用不帶工具的呼叫，保證有文字。
         - 第一次呼叫就被後端拒絕（例如不支援工具）或沒產出：改用不帶工具的呼叫，不能因為多了工具反而答不出來。
           模型回過話之後才失敗，照實往外丟。
@@ -1892,7 +1906,8 @@ class LLMService:
                 else:
                     general_rounds += 1
                 rounds += 1
-                messages.append(assistant_message(result.content, result.tool_calls))
+                messages.append(assistant_message(result.content, result.tool_calls, reasoning=result.reasoning,
+                                                  reasoning_key=result.reasoning_key))
                 for call in result.tool_calls:
                     name, arguments = call_name_and_arguments(call)
                     payload = await runner.execute(name, arguments)
@@ -2001,6 +2016,7 @@ class LLMService:
 
         想太久的補救：呼叫端給了 `max_tokens`、模型開著思考卻想到上限還沒答（或回答寫到一半被切），就關掉思考、不帶工具、
         用已經查到的資料再答一次，同樣的設定重跑只會再想完一次。那次的思考有寫東西就一起帶進去（`_cut_thought_note`）。
+        前面工具輪各步的思考照樣留在它們的 assistant 訊息裡，重答看到的前文跟前面一樣；附的節錄只取撞到上限的那次。
         仍沒有答案才回「想太久」，重答仍被切就照截斷的回答。沒給上限的呼叫端不會走到這裡。
         `retry_without_thinking=False`：不重答，兩種撞到上限都回「想太久」（`length`），寫到一半被切的回答放 `error_detail`。
         撞到上限那次的思考照樣收進 `collect_reasoning`、尾段記進 anomaly log。插話的自發輪這樣用：沒人在等這句，重答只是

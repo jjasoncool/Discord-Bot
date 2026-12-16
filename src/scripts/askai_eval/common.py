@@ -1,4 +1,4 @@
-"""/askai 多輪評估的共用：資料夾位置、評估行程的 log 與後端設定、前文從哪來、帶回思考、重放最後一步的兩組 messages。
+"""/askai 多輪評估的共用：資料夾位置、評估行程的 log 與後端設定、前文從哪來、不帶思考的對照組、重放最後一步的兩組 messages。
 
 架構定位：容器裡手動跑的工具（`src/scripts/`），不在 bot 行程裡、不在分層守衛裡。上層：同資料夾的 `harness`
 （照劇本跑多輪）、`replay`（重放某一輪的最後一步）、測試 `test_askai_eval`。下層：`sys_settings.paths`；
@@ -12,11 +12,11 @@
 - `redirect_logs()`：這個行程的 log 改寫到 `reports/logs/`，回正式 log 的位置；`loaded_too_early(modules)` 是它的檢查。
 - `keep_backend_options()`：這個行程叫後端載入模型時不存選項。
 - `maintenance_left(now)`／`refuse_maintenance()`／`wait_out_maintenance(label)`：避開每天的維護時段。
-- `carry_thinking()`：期間工具輪要叫工具的 assistant 訊息帶上那一步的思考（`with_reasoning`）。
+- `drop_thinking()`：期間工具輪要叫工具的 assistant 訊息不帶那一步的思考（對照組；正式的工具輪會帶）。
 - `load_records(path)`：讀一份輸出，每輪留最後一筆不是 dry-run 的。
 - `starting_history(own, history_from=, history_only_from=)`／`pick_history`／`remembers`：後面幾輪的頻道歷史放哪幾輪的回答。
 - `generation(llm, model)`／`setting_drift(recorded, current)`：送出時的模型設定、跟紀錄比哪裡不同。
-- `replay_groups(messages, reasoning)`／`only_reasoning_differs(a, b)`／`replay_max_tokens(record, default)`：重放用。
+- `replay_groups(messages, reasoning, key=)`／`only_reasoning_differs(a, b, key=)`／`replay_max_tokens(record, default)`：重放用。
 
 規則：
 - `private/`、`reports/` 不進版控：劇本與快照有群友的名字與聊天，輸出有整段 prompt 與回答，repo 有公開鏡像。
@@ -28,8 +28,10 @@
 - 資料夾從 `APP_ROOT` 找，不從程式檔位置往上推，理由同 `sys_settings.paths`。
 - 評估行程第一次叫一顆模型時，跟 bot 一樣推一次載入選項（已載入、選項相同的後端不重載），但不存進後端的設定檔：
   後端存的設定是 bot 的，評估不該改。
-- 帶回思考只換 `services.llm_service` 裡的 `assistant_message` 這個名字，不改 repo 其他程式；換不到（工具輪改了寫法）
+- 不帶思考只換 `services.llm_service` 裡的 `assistant_message` 這個名字，不改 repo 其他程式；換不到（工具輪改了寫法）
   測試會紅。
+- 重放的兩組：`carry` 是正式的做法（工具輪的 assistant 訊息帶那一步的思考），`plain` 是拿掉思考的對照組。
+  harness 存下的 messages 本來就帶著思考，`plain` 照 `key` 拿掉、`carry` 照紀錄的思考重配，兩組只差思考。
 - 重放的思考照 messages 的順序配：工具輪每次回應記一段思考，但被擋下的那次（查滿輪數還想查、沒寫出東西）沒有 assistant
   訊息、只換來一則提醒；對不上的（關掉思考重答、提醒後改用不帶工具的呼叫：最後一步不是帶工具的那次）一律拒絕。
 """
@@ -149,25 +151,17 @@ async def wait_out_maintenance(label: str) -> None:
         await asyncio.sleep(left + 5)
 
 
-def with_reasoning(message: dict, thoughts: Optional[list[str]]) -> dict:
-    """要叫工具的 assistant 訊息加上這一步的思考。`thoughts` 是 `collect_reasoning` 收的清單：
-    工具輪拿到回應後才組這則訊息，所以最後一段就是這一步的；沒有思考就原樣回。"""
-    if thoughts and thoughts[-1]:
-        return {**message, "reasoning_content": thoughts[-1]}
-    return message
-
-
 @contextmanager
-def carry_thinking() -> Iterator[None]:
-    """期間工具輪的 assistant 訊息帶上那一步的思考；離開時換回原本的。要在 `collect_reasoning()` 裡用才收得到思考。"""
+def drop_thinking() -> Iterator[None]:
+    """期間工具輪的 assistant 訊息不帶那一步的思考（量「不帶」的對照組）；離開時換回原本的。"""
     from services import llm_service
 
     original = llm_service.assistant_message
 
-    def carry(content, tool_calls):
-        return with_reasoning(original(content, tool_calls), llm_service._REASONING_SINK.get())
+    def without_thought(content, tool_calls, **_reasoning):
+        return original(content, tool_calls)
 
-    llm_service.assistant_message = carry
+    llm_service.assistant_message = without_thought
     try:
         yield
     finally:
@@ -281,24 +275,25 @@ def _tool_steps(messages: list[dict], reasoning: list[str]) -> dict[int, str]:
     return steps
 
 
-def replay_groups(messages: list[dict], reasoning: list[str]) -> dict[str, list[dict]]:
-    """重放最後一步的兩組 messages：`plain` 每則都不帶思考，`carry` 叫工具的 assistant 訊息帶那一步的思考。
+def replay_groups(messages: list[dict], reasoning: list[str], *, key: str) -> dict[str, list[dict]]:
+    """重放最後一步的兩組 messages：`carry` 叫工具的 assistant 訊息帶那一步的思考（正式的做法），`plain` 每則都不帶
+    （對照組）。`key` 是這家後端放思考的鍵（`LLMService.reasoning_key()`）。
     思考怎麼配、哪些輪拒絕見 `_tool_steps`；帶圖、兩組會一模一樣（沒有工具輪或工具輪都沒思考）也丟 ValueError。"""
     _refuse_images(messages)
-    plain = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
+    plain = [{k: v for k, v in m.items() if k != key} for m in messages]
     carry = list(plain)
     for i, thought in _tool_steps(plain, reasoning).items():
         if thought:
-            carry[i] = {**plain[i], "reasoning_content": thought}
+            carry[i] = {**plain[i], key: thought}
     if carry == plain:
         raise ValueError("這輪沒有工具輪，或工具輪都沒有思考：兩組會一模一樣")
     return {"plain": plain, "carry": carry}
 
 
-def only_reasoning_differs(a: list[dict], b: list[dict]) -> bool:
-    """兩組 messages 拿掉 `reasoning_content` 後完全一樣。"""
+def only_reasoning_differs(a: list[dict], b: list[dict], *, key: str) -> bool:
+    """兩組 messages 拿掉思考（`key`）後完全一樣。"""
     def bare(messages):
-        return [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
+        return [{k: v for k, v in m.items() if k != key} for m in messages]
 
     return bare(a) == bare(b)
 

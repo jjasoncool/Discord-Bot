@@ -16,7 +16,7 @@
   - 呼叫端可以不要這兩種重答（插話的自發輪：沒人在等）：撞到上限只呼叫一次、回「想太久」（`length`）
   - 思考預算帶到每一次開著思考的呼叫（工具輪每一輪、一般呼叫），關掉思考的重答不帶
   - 這兩種重答都帶上撞到上限那次回應自己的思考（`_thought_excerpt`），當成最後一則 user 訊息、在不能再查的提醒之後；
-    不太長就整段帶（前段已經想好的結論不能丟），太長留頭尾兩段、中間標略過；別輪的思考不帶，那次沒有思考就不加
+    不太長就整段帶（前段已經想好的結論不能丟），太長留頭尾兩段、中間標略過；節錄不拿別輪的思考來補，那次沒有思考就不加
   - 呼叫端給的逾時交到每一次模型呼叫：工具輪的每一輪、關掉思考的重答
   - 查滿輪數的提醒文字由呼叫端給（沒給就用 /askai 那句）；呼叫端可以不要「改用不帶工具的呼叫」這條退路：
     第一次呼叫失敗照實回報、提醒後還要工具就回空字串（插話把空字串當沒話講）
@@ -47,7 +47,7 @@ import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔
 from llm.client.http_client import LlmTimeoutError  # noqa: E402
 from services.llm_service import LLMAPIError, TOOL_ROUNDS_NUDGE, TRUNCATED_NOTE  # noqa: E402
 from services.llm_service import REASONING_NOTE_CHARS, REASONING_NOTE_HEAD_CHARS, THOUGHT_GAP_MARK  # noqa: E402
-from services.llm_service import CutThought, _thought_excerpt  # noqa: E402
+from services.llm_service import CutThought, _thought_excerpt, collect_reasoning  # noqa: E402
 from llm.prompt.prompt_builder import PromptBundle  # noqa: E402
 from services.llm_service import CLAUDE_REPLIES, ChatMessageResult, ClaudeUnavailable, LLMService  # noqa: E402
 
@@ -835,7 +835,7 @@ def completion(content="", *, thought="", finish="stop", tool_calls=None):
 
 
 class CutThoughtFromTheResponseTests(unittest.IsolatedAsyncioTestCase):
-    """重答帶的思考是撞到上限那次回應自己的 `reasoning_content`，不是別輪的、也不是插話紀錄檔收的那份。"""
+    """重答帶的思考是撞到上限那次回應自己的思考（鍵照後端），不是別輪的、也不是插話紀錄檔收的那份。"""
 
     def setUp(self):
         self.svc = make_service()
@@ -856,7 +856,21 @@ class CutThoughtFromTheResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(False, self.svc._build_chat_extra_body.call_args_list[1].kwargs["think"])
         self.assertEqual(LONG_THOUGHT, tail_in(self.sent(1)[-1]["content"]))
 
-    async def test_an_earlier_round_s_thought_is_not_carried(self):
+    async def test_ollama_s_cut_thought_is_read_under_its_own_key(self):
+        # Ollama 的思考在 `reasoning`：照 `reasoning_content` 讀，重答與插話收的思考都會默默變空
+        self.svc._load_runtime_config_cached.return_value.backend = "ollama"
+        capped = completion(finish="length")
+        capped["choices"][0]["message"]["reasoning"] = LONG_THOUGHT
+        self.svc._client.chat_completion.side_effect = [capped, completion("照結論的回答")]
+        with collect_reasoning() as thoughts, self.assertLogs("services.llm_service", level="WARNING"):
+            await self.svc.generate_reply(prompt="深塔多久重置？", max_tokens=3000)
+
+        self.assertEqual(LONG_THOUGHT, tail_in(self.sent(1)[-1]["content"]))
+        self.assertEqual(LONG_THOUGHT, thoughts[0])
+
+    async def test_an_earlier_round_s_thought_stays_in_its_own_message_not_the_note(self):
+        # 撞到上限那次沒思考：不拿別輪的來補節錄。前一輪的思考只在它自己那則 assistant 訊息裡（工具輪本來就帶），
+        # 重答看到的前文跟前面一樣
         self.svc._client.chat_completion.side_effect = [
             completion(thought="第一輪想先查", finish="tool_calls", tool_calls=[call("c1")]),
             completion(finish="length"),
@@ -866,8 +880,11 @@ class CutThoughtFromTheResponseTests(unittest.IsolatedAsyncioTestCase):
             result = await self.ask_with_tools()
 
         self.assertEqual("回答", result.reply)
-        self.assertNotIn("第一輪想先查", str(self.sent(2)))
-        self.assertNotIn("<thinking>", str(self.sent(2)))
+        retry = self.sent(2)
+        self.assertNotIn("<thinking>", str(retry), "撞到上限那次沒思考就不附節錄")
+        asked = [m for m in retry if m.get("tool_calls")]
+        self.assertEqual(["第一輪想先查"], [m.get("reasoning_content") for m in asked])
+        self.assertEqual(1, str(retry).count("第一輪想先查"), "只在它自己那則，不另外出現")
 
     async def test_the_tool_round_that_hit_the_cap_hands_its_own_thought(self):
         self.svc._client.chat_completion.side_effect = [
@@ -894,6 +911,44 @@ class CutThoughtFromTheResponseTests(unittest.IsolatedAsyncioTestCase):
 
     async def ask_with_tools(self):
         return await self.svc.generate_reply(prompt="深塔多久重置？", tool_runner=FakeRunner(), max_tokens=3000)
+
+
+class ToolRoundThoughtTests(unittest.IsolatedAsyncioTestCase):
+    """工具輪放回的 assistant 訊息帶那一步的思考：模板把它渲染回提示詞，查完回來那一步才接得上前面想過的。
+    真的 `chat_with_tools`，只換掉送出的那一層；看的是第二次送出的 messages。"""
+
+    def setUp(self):
+        self.svc = make_service()
+        patcher = mock.patch("services.llm_service.build_prompt_bundle", return_value=BUNDLE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def asked_in_second_call(self):
+        sent = self.svc._client.chat_completion.await_args_list[1].kwargs["messages"]
+        return [m for m in sent if m.get("tool_calls")]
+
+    async def ask(self, first):
+        self.svc._client.chat_completion.side_effect = [first, completion("兩週重置")]
+        result = await self.svc.generate_reply(prompt="深塔多久重置？", tool_runner=FakeRunner())
+        self.assertEqual("兩週重置", result.reply)
+
+    async def test_the_thought_of_the_step_that_asked_goes_back(self):
+        await self.ask(completion(thought="先查深塔的公告", finish="tool_calls", tool_calls=[call("c1")]))
+        self.assertEqual([{"role": "assistant", "content": "", "tool_calls": [call("c1")],
+                           "reasoning_content": "先查深塔的公告"}], self.asked_in_second_call())
+
+    async def test_no_thought_adds_no_key(self):
+        await self.ask(completion(finish="tool_calls", tool_calls=[call("c1")]))
+        self.assertEqual([{"role": "assistant", "content": "", "tool_calls": [call("c1")]}], self.asked_in_second_call())
+
+    async def test_ollama_reads_and_returns_the_thought_under_its_own_key(self):
+        # Ollama 的 OpenAI 相容端點，思考在 `reasoning`：讀回應與放回去都照它，不然兩邊都默默變空
+        self.svc._load_runtime_config_cached.return_value.backend = "ollama"
+        first = completion(finish="tool_calls", tool_calls=[call("c1")])
+        first["choices"][0]["message"]["reasoning"] = "先查深塔的公告"
+        await self.ask(first)
+        self.assertEqual([{"role": "assistant", "content": "", "tool_calls": [call("c1")],
+                           "reasoning": "先查深塔的公告"}], self.asked_in_second_call())
 
 
 class SharedPiecesTests(unittest.TestCase):

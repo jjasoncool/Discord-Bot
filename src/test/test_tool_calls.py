@@ -2,6 +2,7 @@
 
 守的底線：
   - 模型要呼叫工具的那則 assistant 訊息原樣放回（含 tool_calls），工具結果用 `role: tool` 對上同一個 tool_call_id
+  - 那一步有思考就放在呼叫端給的鍵（照後端）、沒有就不加鍵；有思考卻沒給鍵直接報錯，不默默丟掉
   - 參數不是合法 JSON object 時丟 `ToolArgumentError`，訊息可以原文回給模型修正；有的後端直接給 dict 也收
   - 幾組工具合成一組（`combine_runners`）：宣告照順序接、規則依序接（空的略過）、呼叫交給宣告它的那一組；
     沒有工具的那組連規則一起略過；都沒有回 None、只剩一組回它本身；名稱重複直接報錯
@@ -44,6 +45,19 @@ class ToolCallMessageTests(unittest.TestCase):
         self.assertEqual(assistant_message("", [CALL]), {"role": "assistant", "content": "", "tool_calls": [CALL]})
         self.assertEqual(tool_message(CALL, '{"results": []}'),
                          {"role": "tool", "tool_call_id": "call_1", "name": "search", "content": '{"results": []}'})
+
+    def test_the_step_s_thought_goes_under_the_backend_s_key(self):
+        # 模板把 assistant 訊息的思考渲染回提示詞：查完回來那一步要看得到自己前面想過的
+        for key in ("reasoning_content", "reasoning"):
+            with self.subTest(key=key):
+                self.assertEqual(assistant_message("", [CALL], reasoning="先查深塔", reasoning_key=key),
+                                 {"role": "assistant", "content": "", "tool_calls": [CALL], key: "先查深塔"})
+        self.assertEqual(assistant_message("", [CALL], reasoning="", reasoning_key="reasoning_content"),
+                         {"role": "assistant", "content": "", "tool_calls": [CALL]}, "沒思考就不加思考的鍵")
+
+    def test_a_thought_without_a_key_is_a_programming_error(self):
+        with self.assertRaises(ValueError):
+            assistant_message("", [CALL], reasoning="先查深塔")
 
     def test_name_and_arguments(self):
         self.assertEqual(call_name_and_arguments(CALL), ("search", '{"query": "深塔"}'))

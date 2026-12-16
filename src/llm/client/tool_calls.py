@@ -6,6 +6,7 @@ tool_calls），再對**每個** tool_call_id 各回一則 `role: tool`——少
 這份格式只寫一次：人格萃取的 agent 與 /askai 的情報搜尋都用這裡；迴圈怎麼跑、預算怎麼算、工具怎麼執行，
 留給各自的呼叫端。幾組工具要一起交給同一個工具輪時用 `combine_runners`（/askai 的遊戲情報＋網路搜尋）。
 模型把工具呼叫寫成文字（不帶工具的呼叫、後端沒解析出來）時，用 `has_tool_call_text` 認，那種回答不能貼給人看。
+放回的 assistant 訊息帶那一步的思考；放在哪個鍵照後端，這裡不認後端，由呼叫端交進來。
 """
 from __future__ import annotations
 
@@ -74,9 +75,19 @@ class ToolArgumentError(ValueError):
     """模型給的參數不是 JSON object。訊息是寫給模型看的，呼叫端照原文放進 `{"error": ...}` 回給它修正。"""
 
 
-def assistant_message(content: str, tool_calls: list[dict[str, Any]]) -> dict[str, object]:
-    """模型這一步要呼叫工具：原樣放回 messages，下一輪它才看得到自己要了什麼。"""
-    return {"role": "assistant", "content": content, "tool_calls": tool_calls}
+def assistant_message(content: str, tool_calls: list[dict[str, Any]], *, reasoning: str = "",
+                      reasoning_key: str = "") -> dict[str, object]:
+    """模型這一步要呼叫工具：原樣放回 messages，下一輪它才看得到自己要了什麼。
+
+    `reasoning`：這一步的思考，放在 `reasoning_key`（照後端，由呼叫端從回應那邊一起拿來）。模板會把它渲染回提示詞，
+    查完回來那一步才接得上自己前面想過的；不帶的話那段是空的。沒有思考就不加鍵。
+    有思考卻沒給鍵是寫程式的錯，丟 ValueError：默默丟掉思考看不出來。"""
+    message: dict[str, object] = {"role": "assistant", "content": content, "tool_calls": tool_calls}
+    if reasoning:
+        if not reasoning_key:
+            raise ValueError("帶了思考卻沒給放思考的鍵（照後端，`ChatMessageResult.reasoning_key`）")
+        message[reasoning_key] = reasoning
+    return message
 
 
 def call_name_and_arguments(call: dict[str, Any]) -> tuple[str, Any]:

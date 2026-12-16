@@ -1,4 +1,5 @@
 """重放 /askai 評估某一輪的最後一步：工具結果固定不動，只比工具輪的 assistant 訊息帶不帶那一步的思考。
+兩組：`carry` 帶（正式的工具輪就是這樣送的）、`plain` 不帶（對照組，不是正式的做法）。
 
 架構定位：容器裡手動跑的工具（`src/scripts/`），在 discord-bot 容器跑。上層：沒有程式呼叫，群主或 agent 手動跑。
 下層：`LLMService.chat_with_tools`（跟工具輪同一個呼叫，排同一把顯示卡閘門）、同資料夾的 `common`（兩組 messages 怎麼組）。
@@ -11,7 +12,7 @@
 - `--tools`：工具宣告換一份（路徑）。舊的輸出沒存 `-tools.json`：先用 `harness --dry-run --only <輪>` 另一個標籤跑同一輪產生一份。
 - `--max-tokens`：換輸出上限（沒給照那一輪的）。`--call-timeout`：一次呼叫的時限（沒給跟正式的 /askai 一樣）。
 - `--allow-drift`：現在的模型、思考開關、取樣、思考強度跟那一輪的紀錄不同時照跑（預設停下）。
-- `--dry-run`：不叫模型，只印兩組的差別、核對兩組只差 `reasoning_content`，兩組 messages 寫成檔給人比對。
+- `--dry-run`：不叫模型，只印兩組的差別、核對兩組只差思考（鍵照後端），兩組 messages 寫成檔給人比對。
 輸出（都在 `reports/replay/`，跟 harness 的輸出分開）：`<標籤>.jsonl` 每次呼叫一行（組別、第幾次、秒數、回答、要叫的工具、
 結束原因、usage、這次的思考與字數）；dry-run 寫 `<標籤>-plain-messages.json`、`<標籤>-carry-messages.json`；
 這個行程的 log 在 `reports/logs/`。
@@ -109,7 +110,12 @@ async def main() -> None:
     if record is None:
         raise SystemExit(f"{source} 沒有第 {args.round} 輪（dry-run 的不算）")
     messages = json.loads(_round_file(source, args.round, "messages.json").read_text(encoding="utf-8"))
-    groups = common.replay_groups(messages, record.get("reasoning") or [])
+
+    from services.llm_service import LLMService
+
+    llm = LLMService()
+    thought_key = llm.reasoning_key()
+    groups = common.replay_groups(messages, record.get("reasoning") or [], key=thought_key)
     tools_path = Path(args.tools) if args.tools else _round_file(source, args.round, "tools.json")
     tools = json.loads(tools_path.read_text(encoding="utf-8")) if tools_path.exists() else None
     model, think = record["model"], record.get("think")
@@ -118,23 +124,20 @@ async def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     stem = out.name.removesuffix(".jsonl")
 
-    carried = [(i, len(m["reasoning_content"])) for i, m in enumerate(groups["carry"]) if "reasoning_content" in m]
+    carried = [(i, len(m[thought_key])) for i, m in enumerate(groups["carry"]) if thought_key in m]
     print(f"第 {args.round} 輪：messages {len(messages)} 則、帶思考的工具輪（第幾則, 字數）{carried}、"
           f"工具宣告 {len(tools) if tools is not None else '沒有'}（{tools_path}）、model={model} think={think} "
           f"max_tokens={max_tokens} timeout={timeout}", flush=True)
 
-    from services.llm_service import LLMService
-
-    llm = LLMService()
     current_model = llm._resolve_runtime_model(None)
     current = {"model": current_model, "think": llm.resolve_request_think(), **common.generation(llm, current_model)}
     recorded = {"model": model, "think": think, **(record.get("generation") or {})}
     drift = common.setting_drift(recorded, current)
-    for key, then, now in drift:
-        print(f"跟紀錄不同：{key} 紀錄 {then!r}、現在 {now!r}", flush=True)
+    for item, then, now in drift:
+        print(f"跟紀錄不同：{item} 紀錄 {then!r}、現在 {now!r}", flush=True)
     if args.dry_run:
-        same = common.only_reasoning_differs(groups["plain"], groups["carry"])
-        print(f"兩組只差 reasoning_content：{same}", flush=True)
+        same = common.only_reasoning_differs(groups["plain"], groups["carry"], key=thought_key)
+        print(f"兩組只差 {thought_key}：{same}", flush=True)
         for group in GROUPS:
             path = out.parent / f"{stem}-{group}-messages.json"
             path.write_text(json.dumps(groups[group], ensure_ascii=False, indent=1), encoding="utf-8")
@@ -148,7 +151,7 @@ async def main() -> None:
     common.keep_backend_options()
     rows: dict[str, list[dict]] = {group: [] for group in GROUPS}
     base = {"source": str(source), "round": args.round, "model": model, "think": think, "max_tokens": max_tokens,
-            "timeout": timeout, "generation": current, "drift": [key for key, _, _ in drift]}
+            "timeout": timeout, "generation": current, "drift": [item for item, _, _ in drift]}
     with out.open("a", encoding="utf-8") as fh:
         for n in range(1, args.repeat + 1):
             for group in (GROUPS if n % 2 else GROUPS[::-1]):
