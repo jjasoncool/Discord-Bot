@@ -1982,7 +1982,12 @@ async def _fetch_pages(deps: NightDeps, urls: list[str], cache: dict[str, Page],
 
     async def one(session, url: str) -> None:
         async with gate:
-            cache[url] = await fetch_page(session, url)
+            try:
+                cache[url] = await fetch_page(session, url)
+            except Exception as exc:  # 邊界：網址是模型寫的，一頁讀壞只算那頁讀不到；往外丟會讓這一批查好的結論都不寫
+                logger.warning("夜間資料庫：讀網頁佐證時出錯（%s），這一頁當成讀不到", type(exc).__name__)
+                logger.debug("夜間資料庫：讀網頁佐證出錯 url=%r", url[:200], exc_info=True)
+                cache[url] = Page("", f"讀的時候出錯（{type(exc).__name__}）", url, unreadable=True)
 
     async with deps.session_factory() as session:
         await asyncio.gather(*(one(session, url) for url in fetch_now))

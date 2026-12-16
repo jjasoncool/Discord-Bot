@@ -1113,6 +1113,37 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(["https://y.example/ok"], fetched, "擋的模式下網址有群友名字的不抓")
         self.assertIn("群友的名字", cache["https://x.example/q?name=%E7%B3%AF%E7%B3%AF"].note)
 
+    def test_one_page_that_raises_only_costs_that_page(self):
+        """網址是模型寫的：讀其中一頁時丟例外，只有那頁算讀不到（可以改用搜尋摘要），同一批別的頁照樣拿得到。
+        往外丟的話，這一批已經付錢查好的結論都不會寫。"""
+        class Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        bad, good = "https://bad.example/secret-path", "https://good.example/ok"
+
+        async def fake_fetch(session, url):
+            if url == bad:
+                raise OverflowError("Python int too large")
+            return ak.Page("x" * 50, "", url)
+
+        async def run():
+            cache = {}
+            with mock.patch.object(ak, "fetch_page", fake_fetch), self.assertLogs(ak.logger, "DEBUG") as logs:
+                await ak._fetch_pages(ak.NightDeps(session_factory=Session), [bad, good], cache, member_parts=[])
+            return cache, logs.records
+
+        cache, records = asyncio.run(run())
+        self.assertEqual("x" * 50, cache[good].text, "別的頁照樣讀到")
+        self.assertEqual("", cache[bad].text)
+        self.assertTrue(cache[bad].unreadable, "算去抓了但讀不到：晚上那輪可以改用搜尋摘要")
+        self.assertIn("OverflowError", cache[bad].note)
+        self.assertEqual(1, len([r for r in records if r.levelno == logging.WARNING]))
+        assert_only_in_debug(self, records, [bad, "bad.example"], summary="當成讀不到")
+
     def test_evidence_urls_with_member_names_stay_out_of_info_logs(self):
         from sys_settings.search_settings import SearchSettings
 
