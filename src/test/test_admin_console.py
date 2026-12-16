@@ -661,7 +661,8 @@ class ScreenTests(ConsoleTestBase):
         self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"])
 
     async def test_the_ai_cog_lists_and_reverts_through_the_store(self):
-        """主控台叫的兩個方法：照近 7 天撈、整理成一行；退回只改狀態（群主手動）、改到才叫白天比對重讀。"""
+        """主控台叫的兩個方法：照近 7 天撈、整理成一行（跟白天帶進對話的同一個順序：解釋在前、群裡的用法在後）；
+        退回只改狀態（群主手動）、改到才叫白天比對重讀。"""
         from datetime import datetime, timedelta, timezone
         from commands import personality_commands
         from llm.storage.knowledge_store import KnowledgeStoreError
@@ -672,8 +673,10 @@ class ScreenTests(ConsoleTestBase):
 
         def promoted_since(since):
             seen["since"] = since
-            return [dict(sense_id=7, term="何意味", meaning="原意", group_usage="群裡拿來" + "很" * 80, category="meme",
-                         author="claude", promoted_at=datetime(2026, 11, 25, 7, 10, tzinfo=timezone.utc))]
+            return [dict(sense_id=7, term="何意味", meaning="原意", group_usage="群裡拿來" + "很" * 300, category="meme",
+                         author="claude", promoted_at=datetime(2026, 11, 25, 7, 10, tzinfo=timezone.utc)),
+                    dict(sense_id=8, term="某角色", meaning="解" * 120, group_usage="用" * 120, category="name",
+                         author="claude", promoted_at=datetime(2026, 11, 25, 7, 5, tzinfo=timezone.utc))]
 
         reverts = []
         store = SimpleNamespace(promoted_since=promoted_since,
@@ -683,9 +686,14 @@ class ScreenTests(ConsoleTestBase):
         self.enterContext(mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=False))
         entries = await cog.knowledge_promoted(now=now)
         self.assertEqual(seen["since"], now - timedelta(days=7))
-        self.assertEqual([(e.sense_id, e.term) for e in entries], [(7, "何意味")])
-        self.assertTrue(entries[0].line.startswith("何意味（梗，11/25 15:10 升）：群裡拿來很"), "資料庫回的時刻換成台灣時間")
-        self.assertTrue(entries[0].line.endswith("…"), "長的截掉")
+        self.assertEqual([(e.sense_id, e.term) for e in entries], [(7, "何意味"), (8, "某角色")])
+        head = "何意味（梗，11/25 15:10 升）："
+        self.assertTrue(entries[0].line.startswith(head + "原意。群裡的用法：群裡拿來很"),
+                        "資料庫回的時刻換成台灣時間；白天排最前面的解釋在前、用法接在後")
+        whole = "原意。群裡的用法：群裡拿來" + "很" * 300
+        self.assertEqual(whole[:personality_commands.KNOWLEDGE_LINE_CHARS] + "…", entries[0].line[len(head):], "長的截掉")
+        self.assertTrue(entries[1].line.endswith("解" * 120 + "。群裡的用法：" + "用" * 120),
+                        "解釋與用法都寫到各自的上限也看得完")
 
         with mock.patch.object(personality_commands.ambient_knowledge, "invalidate") as invalidate:
             self.assertIn("退回了", await cog.revert_knowledge(7))
@@ -704,6 +712,26 @@ class ScreenTests(ConsoleTestBase):
             self.assertEqual("⚠️ 夜間資料庫讀不到（看 log）。", await cog.knowledge_promoted(now=now))
             self.assertIn("退回失敗", await cog.revert_knowledge(7))
 
+    async def test_a_full_page_of_the_longest_entries_fits_one_message(self):
+        """一頁十條、每條都長到被截、詞也很長：整則還在新版版面 4000 字以內，清單沒有被主控台再截一次。"""
+        from datetime import datetime, timezone
+        from commands import personality_commands
+        from commands.admin_console import KNOWLEDGE_PAGE_SIZE, render_knowledge
+        from sys_settings.time_settings import APP_TZ
+
+        rows = [dict(sense_id=n, term=f"{n:02d}" + "詞" * 28, meaning="解" * 600, group_usage="用" * 600, category="name",
+                     author="claude", promoted_at=datetime(2026, 11, 25, 7, 10, tzinfo=timezone.utc))
+                for n in range(1, KNOWLEDGE_PAGE_SIZE + 3)]
+        cog = personality_commands.PersonalityCommands(bot=None)
+        cog.knowledge_store = SimpleNamespace(promoted_since=lambda since: rows)
+        self.enterContext(mock.patch.object(personality_commands.ambient_knowledge, "switched_off", return_value=False))
+        entries = await cog.knowledge_promoted(now=datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ))
+        self.assertTrue(all(e.line.endswith("解…") for e in entries), "每條都截在上限")
+        text = layout_text(render_knowledge(entries, notice="↩️ 退回了，下一則訊息起不會再帶這條解釋。"))
+        self.assertNotIn("太長", text)
+        self.assertIn(f"{KNOWLEDGE_PAGE_SIZE}. {KNOWLEDGE_PAGE_SIZE:02d}詞", text, "這一頁的十條都在")
+        self.assertLessEqual(len(text), 4000)
+
     async def test_dry_run_lists_what_would_be_promoted_without_revert_buttons(self):
         from datetime import datetime, timedelta
         from commands import personality_commands
@@ -711,7 +739,8 @@ class ScreenTests(ConsoleTestBase):
 
         now = datetime(2026, 11, 26, 9, 0, tzinfo=APP_TZ)
         items = [{"term": "何意味", "category": "meme", "meaning": "原意", "usage": "", "promote": True},
-                 {"term": "沒過的", "category": "meme", "meaning": "x", "usage": "", "promote": False}]
+                 {"term": "沒過的", "category": "meme", "meaning": "x", "usage": "", "promote": False},
+                 {"term": "有用法的", "category": "meme", "meaning": "原意", "usage": "群裡拿來自嘲", "promote": True}]
         runs = [{"mode": "dry_run", "started_at": now - timedelta(days=1), "detail": {"items": items}},
                 {"mode": "on", "started_at": now, "detail": {"items": [dict(items[0], term="寫入模式的")]}}]
         store = SimpleNamespace(runs_since=lambda since, **kw: runs,
@@ -723,7 +752,8 @@ class ScreenTests(ConsoleTestBase):
                                             return_value=SimpleNamespace(knowledge_mode="dry_run")))
         text = await cog.knowledge_promoted(now=now)
         self.assertIsInstance(text, str)
-        self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意", text)
+        self.assertIn("1. 何意味（梗，11/25 照跑不寫）：原意\n", text)
+        self.assertIn("2. 有用法的（梗，11/25 照跑不寫）：原意。群裡的用法：群裡拿來自嘲", text, "解釋在前、用法在後")
         self.assertNotIn("沒過的", text)
         self.assertNotIn("寫入模式的", text)
         from commands.admin_console import render_knowledge

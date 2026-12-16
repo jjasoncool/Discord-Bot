@@ -101,21 +101,38 @@ class MatchTests(unittest.TestCase):
                                         active_to=date(2026, 6, 1))])
         self.assertEqual("今年", gone.match("深塔", on=TODAY)[0].entry.meaning, "都不在活躍期：用最近的")
 
-    def test_lines_have_the_category_date_and_are_cut(self):
+    def test_lines_have_the_category_date_and_are_cut_with_the_head_counted(self):
         news = ak.Match("輝達財報", "輝達財報", entry(1, "輝達財報", category="news", event_date=date(2026, 11, 25),
-                                                     meaning="說" * 120))
-        self.assertEqual("輝達財報（新聞，2026-11-25）：" + "說" * ak.LINE_CHARS + "…", ak.line_for(news, today=TODAY))
+                                                     meaning="說" * 300))
+        head = "輝達財報（新聞，2026-11-25）："
+        line = ak.line_for(news, today=TODAY, limit=40)
+        self.assertEqual(head + "說" * (40 - len(head) - 1) + "…", line)
+        self.assertEqual(40, len(line), "上限連開頭一起算")
+        self.assertEqual(ak._day_settings().inject_line_chars, len(ak.line_for(news, today=TODAY)), "沒給照設定")
+
+    def test_the_meaning_comes_first_and_the_group_usage_follows(self):
+        """用法寫歪（某一次聊天的事）時解釋也不會被蓋掉；字數不夠時截的是後面的用法。"""
         meme = ak.Match("何意味", "何意味", entry(1, "何意味", category="meme", first_seen=date(2026, 11, 20),
-                                               usage="群裡拿來吐槽看不懂的操作", meaning="原意"))
-        self.assertEqual("何意味（梗，群裡 2026-11 起）：群裡拿來吐槽看不懂的操作", ak.line_for(meme, today=TODAY),
-                         "群裡的用法優先")
+                                               usage="拿來吐槽看不懂的操作", meaning="網路用語，表示看不懂"))
+        self.assertEqual("何意味（梗，群裡 2026-11 起）：網路用語，表示看不懂。群裡的用法：拿來吐槽看不懂的操作",
+                         ak.line_for(meme, today=TODAY))
+        short = ak.line_for(meme, today=TODAY, limit=33)
+        self.assertTrue(short.startswith("何意味（梗，群裡 2026-11 起）：網路用語，表示看不懂"), short)
+        self.assertNotIn("吐槽", short)
+        only_usage = ak.Match("何意味", "何意味", entry(1, "何意味", usage="拿來吐槽", meaning=""))
+        self.assertEqual("何意味（梗）：群裡的用法：拿來吐槽", ak.line_for(only_usage, today=TODAY))
+        # 解釋自己有收尾的標點就不再補句號
+        self.assertEqual("沒有句號。群裡的用法：用法", ak.gist("沒有句號", "用法"))
+        self.assertEqual("meaning ends.群裡的用法：usage", ak.gist("meaning ends.", "usage"))
+        self.assertEqual("結尾…群裡的用法：用法", ak.gist("結尾…", " 用法\n"))
+        self.assertEqual("只有解釋", ak.gist("只有解釋", ""))
 
 
 class _Store:
     """假的 KnowledgeStore：fail 時讀發布清單、讀那段日期的事件都丟錯；asked 記下時間軸查了哪段日期、哪些人物。"""
 
     def __init__(self):
-        self.published = [entry(1, "何意味兒", usage="吐槽")]
+        self.published = [entry(1, "何意味兒", meaning="吐槽")]
         self.entity_list = [(5, "黃仁勳", ("Jensen",))]
         self.reads = 0
         self.fail = False
@@ -254,7 +271,7 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
         lines = await ak.timeline_lines("上週 Jensen 說了什麼", now=NOW, cache=self.cache)
         self.assertEqual(("between", date(2026, 11, 16), date(2026, 11, 22)), self.store.asked[0])
         self.assertEqual(("people", (5,)), self.store.asked[1])
-        self.assertEqual("[2026-11-10] 新卡發表：" + ("摘要二" * 40)[:ak.LINE_CHARS] + "…", lines[0])
+        self.assertEqual("[2026-11-10] 新卡發表：" + ("摘要二" * 40)[:ak.EVENT_CHARS] + "…", lines[0])
         self.assertEqual(["[2026-11-18] 輝達財報：摘要一"], lines[1:], "去重、照日期排")
         self.store.fail = True
         with self.assertLogs(ak.logger, "WARNING"):
@@ -319,8 +336,8 @@ class WiringTests(unittest.TestCase):
 class SenseHistoryTests(unittest.IsolatedAsyncioTestCase):
     """意思變過的詞：舊的那條記到哪天結束、還是可信。白天帶今天有效的；只剩舊的要標期間；/askai 附另一條、照問題的時間挑。"""
 
-    OLD = entry(1, "翻模", sense_id=11, usage="照著別人的作品做", active_to=date(2026, 11, 25))
-    NEW = entry(1, "翻模", sense_id=12, usage="抄襲別人的設計", active_from=date(2026, 11, 26))
+    OLD = entry(1, "翻模", sense_id=11, meaning="照著別人的作品做", active_to=date(2026, 11, 25))
+    NEW = entry(1, "翻模", sense_id=12, meaning="抄襲別人的設計", active_from=date(2026, 11, 26))
 
     def setUp(self):
         self.store = _Store()
@@ -339,9 +356,27 @@ class SenseHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_an_ended_meaning_alone_is_labelled_with_its_period(self):
         self.store.published = [self.OLD]
         self.assertEqual(["翻模（梗，～2026-11）以前指：照著別人的作品做"], await self.lines("翻模，笑死"))
-        since = entry(1, "翻模", sense_id=11, usage="照著別人的作品做", first_seen=date(2025, 3, 2), active_to=date(2026, 11, 25))
+        since = entry(1, "翻模", sense_id=11, meaning="照著別人的作品做", first_seen=date(2025, 3, 2),
+                      active_to=date(2026, 11, 25))
         self.assertEqual("翻模（梗，2025-03～2026-11）以前指：照著別人的作品做",
                          ak.line_for(ak.Match("翻模", "翻模", since), today=TODAY), "知道從哪時開始就寫起訖")
+
+    async def test_the_group_usage_of_an_ended_meaning_is_marked_as_of_then(self):
+        """結束了的那條後面接的用法也是當時的：不標的話句號後面那句會被讀成現在群裡的用法。"""
+        from dataclasses import replace
+        old = replace(self.OLD, group_usage="拿來稱讚手工好")
+        new = replace(self.NEW, group_usage="拿來笑人抄襲")
+        self.store.published = [old]
+        self.assertEqual(["翻模（梗，～2026-11）以前指：照著別人的作品做。當時群裡的用法：拿來稱讚手工好"],
+                         await self.lines("翻模，笑死"))
+        self.store.published = [old, new]
+        self.cache = ak.KnowledgeCache(self.store, ttl_seconds=900, clock=lambda: 0.0)
+        self.assertEqual(["翻模（梗）：抄襲別人的設計。群裡的用法：拿來笑人抄襲",
+                          "翻模 以前（～2026-11）：照著別人的作品做。當時群裡的用法：拿來稱讚手工好"],
+                         await self.lines("翻模，是什麼意思", with_history=True))
+        self.assertEqual(["翻模（梗，～2026-11）以前指：照著別人的作品做。當時群裡的用法：拿來稱讚手工好",
+                          "翻模 現在：抄襲別人的設計。群裡的用法：拿來笑人抄襲"],
+                         await self.lines("「翻模」以前是什麼意思", with_history=True), "現在的那條照舊")
 
     async def test_askai_adds_the_old_meaning_after_the_current_one(self):
         self.assertEqual(["翻模（梗）：抄襲別人的設計", "翻模 以前（～2026-11）：照著別人的作品做"],
@@ -892,6 +927,33 @@ class NightJsonTests(unittest.TestCase):
         parsed = ak.parse_night_items(json.dumps({"items": items}, ensure_ascii=False), {"c1", "c2", "c3", "c4"})
         self.assertEqual({"c1": usage, "c2": usage, "c3": usage, "c4": usage},
                          {item.ref: item.group_usage for item in parsed.items}, "沒寫 kind 的（當 public）也照收")
+
+    def test_the_work_packages_say_how_long_a_daytime_line_is(self):
+        """工作說明叫它把最重要的放在解釋開頭；字數寫在工作包開頭，跟白天截的是同一個設定。"""
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        s = KnowledgeJobSettings(inject_line_chars=123)
+        night = ak.night_package([], now=NOW, quality=ak.quality_for(0.0, s), settings=s, events=[])
+        term = ak.PackTerm(ref="c1", key="何意味", term="何意味", spellings=("何意味",))
+        local = ak.local_package(term, now=NOW, settings=s, results=[], pages={})
+        for package in (night, local):
+            head = package.split("\n\n", 1)[0]
+            self.assertIn("最多 123 字", head)
+            # 一行實際的樣子：開頭有日期、解釋與用法之間有接句，這些字也算在上限裡
+            self.assertIn("「詞（類別，日期）：解釋。群裡的用法：用法」", head)
+            self.assertIn(f"約佔 {ak._DAY_HEAD_CHARS} 字", head)
+            self.assertIn(f"大約 {123 - ak._DAY_HEAD_CHARS} 字以內", head)
+
+    def test_an_entry_written_to_the_stated_room_is_not_cut(self):
+        """開頭講的「解釋加用法大約幾個字以內」照著排，白天那一行不會被截：開頭與接句佔的字沒有少算。"""
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        room = KnowledgeJobSettings().inject_line_chars - ak._DAY_HEAD_CHARS
+        term = "深塔挑戰聲骸系統"           # 中文的候選詞最長八個字，類別挑字最多的
+        full = entry(1, term, category="name", first_seen=date(2026, 11, 20), meaning="解" * (room // 2),
+                     usage="用" * (room - room // 2))
+        line = ak.line_for(ak.Match(term, term, full), today=TODAY)
+        self.assertTrue(line.endswith("用" * 5), line[-12:])
 
     def test_the_work_packages_cap_the_web_evidence_per_term(self):
         """程式每項只核對前幾則網頁佐證：這個數寫在兩種工作包的開頭，晚上的工作說明列舉開頭有什麼時也提到。"""

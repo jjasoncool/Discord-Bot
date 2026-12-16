@@ -56,9 +56,11 @@ from utils.dm_notifier import send_dm
 logger = logging.getLogger(__name__)
 
 
-#: 主控台「本週新升的知識」往回看幾天、每條解釋截幾個字
+#: 主控台「本週新升的知識」往回看幾天、每條的內文（解釋接群裡的用法）截幾個字。250 字放得下兩欄各自的上限加接句的字：
+#: 群主要看得完才判斷得了退不退回。一頁 10 條、每條連開頭最長約 310 字，合起來約 3100 字，在主控台一段文字的上限
+#: （3600 字，新版版面一則 4000 字）以內
 KNOWLEDGE_RECENT_DAYS = 7
-KNOWLEDGE_LINE_CHARS = 60
+KNOWLEDGE_LINE_CHARS = 250
 KNOWLEDGE_OFF = "夜間資料庫的開關都關著，還沒有會升級的條目。"
 #: 手動晚上那輪的結果私訊那一行的 key（夜間資料庫那一種；晚上那輪失敗的警報是 evening）
 KNOWLEDGE_EVENING_KEY = "manual_evening"
@@ -68,10 +70,17 @@ _MODE_WORD = {"on": "寫入", "dry_run": "照跑不寫"}
 
 
 class PromotedSense(NamedTuple):
-    """主控台清單的一條：詞義 id（退回用）、詞、一行說明（類別、幾點升的、解釋）。"""
+    """主控台清單的一條：詞義 id（退回用）、詞、一行說明（類別、幾點升的、解釋與群裡的用法）。"""
     sense_id: int
     term: str
     line: str
+
+
+def _knowledge_text(meaning: str, group_usage: str) -> str:
+    """清單上一條的內文：跟白天帶進對話的同一個組法（`ambient_knowledge.gist`：解釋在前、群裡的用法在後），群主看到的
+    就是模型先讀到的那段；超過 `KNOWLEDGE_LINE_CHARS` 字截掉。"""
+    text = ambient_knowledge.gist(meaning, group_usage)
+    return text if len(text) <= KNOWLEDGE_LINE_CHARS else text[:KNOWLEDGE_LINE_CHARS].rstrip() + "…"
 
 
 class WouldPromote(str):
@@ -344,13 +353,11 @@ class PersonalityCommands(commands.Cog):
             return self._would_promote_text(runs)
         entries = []
         for row in rows:
-            text = (row["group_usage"] or row["meaning"] or "").strip().replace("\n", " ")
-            if len(text) > KNOWLEDGE_LINE_CHARS:
-                text = text[:KNOWLEDGE_LINE_CHARS].rstrip() + "…"
             when = row["promoted_at"].astimezone(APP_TZ)
             label = ambient_knowledge.category_label(row["category"])
             entries.append(PromotedSense(int(row["sense_id"]), str(row["term"]),
-                                         f"{row['term']}（{label}，{when:%m/%d %H:%M} 升）：{text}"))
+                                         f"{row['term']}（{label}，{when:%m/%d %H:%M} 升）："
+                                         f"{_knowledge_text(row['meaning'], row['group_usage'])}"))
         return entries
 
     async def _would_promote(self, since: datetime) -> str:
@@ -372,9 +379,7 @@ class PersonalityCommands(commands.Cog):
             for item in (run.get("detail") or {}).get("items") or []:
                 if not isinstance(item, dict) or not item.get("promote"):
                     continue
-                text = str(item.get("usage") or item.get("meaning") or "").strip().replace("\n", " ")
-                if len(text) > KNOWLEDGE_LINE_CHARS:
-                    text = text[:KNOWLEDGE_LINE_CHARS].rstrip() + "…"
+                text = _knowledge_text(str(item.get("meaning") or ""), str(item.get("usage") or ""))
                 label = ambient_knowledge.category_label(str(item.get("category") or ""))
                 lines.append(f"{len(lines) + 1}. {item.get('term')}（{label}，{when:%m/%d} 照跑不寫）：{text}")
         if not lines:
