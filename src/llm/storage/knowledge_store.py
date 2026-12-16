@@ -9,7 +9,8 @@
 
 介面：
 - 資料：`Term`（詞：種類、要不要完整比對、來源、狀態）、`Sense`（詞義：原意、群裡的用法、類別、狀態、日期、誰寫的、熱度）、
-  `Evidence`（佐證）、`Event`（事件）、`Entity`（人物或組織）、`Published`（發布給白天比對用的一條：詞、別名、詞義、日期）。
+  `Evidence`（佐證：網址或訊息、引文、核對結果與怎麼核對的、照搜尋摘要核對時那段摘要）、`Event`（事件）、`Entity`（人物或
+  組織）、`Published`（發布給白天比對用的一條：詞、別名、詞義、日期）。
 - `KnowledgeStore(db=)`，都是同步的，呼叫端丟執行緒：
   - 詞：`upsert_term(term, kind=, source=)` → 詞的 id（不分大小寫；手寫的詞夜間不改）、`add_alias(term_id, alias, kind=)`
     （跟詞本身或已有的別名只差大小寫的不寫）、
@@ -24,25 +25,30 @@
     `add_event_sources(event_id, urls, entity_ids=)`（併進去的來源與人物）。
   - 本地補寫的草稿：`pending_drafts(limit=)` → `Draft`（還待確認的本地草稿，晚上交給線上模型重查）、
     `confirm_draft(sense_id, sense, evidence, promote=)`（重查後改寫那一條、寫佐證，通過就升可信；不是待確認的本地草稿就不動）。
-  - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=)` → `DueSense`（夜間寫的可信詞義、照類別的天數到期要重查）、
-    `refresh_heat(since=, events_since=)`（詞義與事件的熱度＝這段時間候選紀錄裡講到的人數）。
+  - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=, retry_days=, hot_people=, hot_days=)` → `DueSense`
+    （夜間寫的可信詞義、照類別的天數到期要重查；熱門的提早、已經結束的不排、重查沒過的隔幾天）、`mark_rechecked(sense_id)`
+    （重查沒過：詞義不動、記下重查過了）、`supersede_sense(old_id, sense, evidence, ends_on=)` → 新詞義的 id 或 None（意思變了：
+    舊的記結束日、還是可信，新的照升級那條寫，同一個交易）、`refresh_heat(since=, events_since=, guild_id=, readable=,
+    timeout_seconds=)`（詞義的熱度＝這段時間一般聊天裡講到的人數，事件的＝候選紀錄裡講到的人數）。
   - 候選：`add_sightings(sightings)` → 新寫進幾筆（`Sighting`：白天看到一次候選詞一列；同一個來源、同一則訊息、同一個詞
-    只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, samples=)` → `Candidate`
-    （晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的、還有本地草稿等重查的，以及同一種模式或寫入模式查過、之後
-    沒有新紀錄的（給了 `recheck_before` 時，那之前查過的不算），各帶最近幾筆紀錄 `CandidateSample`）；
-    `samples_for(keys, limit=)`（這幾個詞最近幾筆紀錄）；`mark_checked(keys, run_id, up_to_id=)`。
+    只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, now=, not_worth_days=,
+    not_found_days=, samples=)` → `Candidate`（晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的、還有本地草稿等重查的、
+    同一種模式或寫入模式查過之後沒有新紀錄的，以及最近一次判定不用寫、查不到而還在各自天數內的，各帶最近幾筆紀錄
+    `CandidateSample`）；`samples_for(keys, limit=)`（這幾個詞最近幾筆紀錄）；`mark_checked(keys, run_id, up_to_id=, outcome=)`
+    （結果是 `CHECK_OUTCOMES` 之一，跟查過的那一輪記在同一列）。
   - 執行紀錄：`start_run(kind, mode=)` → id（種類 `RUN_KINDS`、模式 `RUN_MODES`）、`progress_run(run_id, **欄位)`（做完一批
     記進度）、`finish_run(run_id, status=, **欄位)`（狀態只收 `RUN_STATUSES`；`detail` 存成 JSON）、`last_runs()`（早上、晚上、
     本地補寫各最近一輪，狀態面板）、`runs_since(since, kinds=, detail=)`（`detail=True` 連 JSON 一起回）、
     `count_runs(kind, mode=, status=, min_checked=)`（照跑不寫做完幾晚）、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
   - `sense_counts()`：各狀態的詞義數（狀態面板）。
-- 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`；
+- 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`、`CHECK_OUTCOMES`；
   `KnowledgeStoreError`：連不上資料庫、SQL 出錯。
 
 規則：
-- 只增不刪：退役、退回、過期都只改狀態（群裡隔幾個月又講起來還撈得到、附日期）。之後加欄位要另寫
-  `ALTER TABLE … ADD COLUMN IF NOT EXISTS`（`runs.mode`、`runs.detail`、`sightings.checked_run` 是正式庫還沒建這些表時
-  直接加進建表語句的）。
+- 只增不刪：退役、退回、過期都只改狀態（群裡隔幾個月又講起來還撈得到、附日期）；意思變了也不退役舊的那條，只記結束日。
+  之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`（`senses.rechecked_at`、`sightings.checked_outcome`、
+  `evidence.checked_via`、`evidence.snippet` 是這樣加的；`runs.mode`、`runs.detail`、`sightings.checked_run` 是正式庫還沒建
+  這些表時直接加進建表語句的）。
 - 手寫的永遠不覆蓋：`source='manual'` 的詞與詞義，夜間的寫入（`actor='nightly'`）不改；群主自己改不受限。
 - 可不可信看佐證有沒有通過程式驗證、不看是哪顆模型寫的；這一層只存結果（`Evidence.verified`），驗證在
   `ambient_knowledge`。本地補寫的草稿（`source='local'`）一律待確認，等 Claude 重查才升。夜間要升可信一律先寫待確認再改
@@ -80,6 +86,9 @@ RUN_MODES = ("dry_run", "on")
 TERM_KINDS = ("public", "group", "both")
 #: 候選從哪來：訊息裡問「X 是什麼」、/askai 問、插話時琇紫查過、人格 agent 算出來的群內流行語
 SIGHTING_ORIGINS = ("asked", "askai", "lookup", "slang")
+#: 晚上查過一個候選的結果：寫了（照跑不寫時是會升）、判定不用寫（一般詞、大家都知道的、指某位群友）、查不到或佐證沒過。
+#: 後兩種在各自的天數內不再當候選（`candidate_keys`）
+CHECK_OUTCOMES = ("written", "not_worth", "not_found")
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS knowledge.terms (
@@ -134,6 +143,7 @@ CREATE TABLE IF NOT EXISTS knowledge.senses (
   updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS knowledge_senses_term_idx ON knowledge.senses (term_id, status);
+ALTER TABLE knowledge.senses ADD COLUMN IF NOT EXISTS rechecked_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS knowledge.evidence (
   id          BIGSERIAL PRIMARY KEY,
   sense_id    BIGINT NOT NULL REFERENCES knowledge.senses(id),
@@ -146,6 +156,8 @@ CREATE TABLE IF NOT EXISTS knowledge.evidence (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS knowledge_evidence_sense_idx ON knowledge.evidence (sense_id);
+ALTER TABLE knowledge.evidence ADD COLUMN IF NOT EXISTS checked_via TEXT NOT NULL DEFAULT '';
+ALTER TABLE knowledge.evidence ADD COLUMN IF NOT EXISTS snippet TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS knowledge.entities (
   id          BIGSERIAL PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
@@ -172,6 +184,7 @@ CREATE TABLE IF NOT EXISTS knowledge.sightings (
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_sightings_once_idx
   ON knowledge.sightings (origin, message_id, term_key) NULLS NOT DISTINCT;
 CREATE INDEX IF NOT EXISTS knowledge_sightings_term_idx ON knowledge.sightings (term_key, seen_on);
+ALTER TABLE knowledge.sightings ADD COLUMN IF NOT EXISTS checked_outcome TEXT;
 CREATE TABLE IF NOT EXISTS knowledge.runs (
   id             BIGSERIAL PRIMARY KEY,
   kind           TEXT NOT NULL,
@@ -214,8 +227,9 @@ _SQL_FULL_MATCH = "UPDATE knowledge.terms SET full_match = %s, updated_at = now(
 # 晚上要查的候選：這段時間的出現紀錄照小寫的寫法歸在一起，排除已經有結論的（有可信或被退回的詞義、群主手寫的詞，
 # 詞與別名都比小寫），也排除查過、之後沒有新紀錄的（最新那筆被那一輪標過）：同一種模式查過的、或寫入模式查過的
 # （照跑不寫查過的開寫入後再查一次；寫入模式查過的不用照跑不寫再查，不然開關切來切去會一直重查、重複花錢）。
-# 照幾個人、幾次、最近哪天排。有本地草稿等重查的詞不在這裡（晚上照 `pending_drafts` 另外交出去）；
-# `recheck_before` 給了，那之前查過的就不算查過（沒結論的詞隔一段時間再查一次）
+# 照幾個人、幾次、最近哪天排。有本地草稿等重查的詞不在這裡（晚上照 `pending_drafts` 另外交出去）。
+# 最近一次查的結果是「不用寫」（`not_worth`）或「查不到、沒過」（`not_found`）的，在各自的天數內有新紀錄也不再上來：
+# 「笑死」這種每天都有人講、每次都卡在同一個地方的詞，不然每晚重查。標記時整個詞的舊紀錄都改成這一輪，所以任一列就是最近一次
 _SQL_CANDIDATE_KEYS = """
 WITH recent AS (
   SELECT term_key, count(*) AS times, count(DISTINCT author_id) AS people, min(seen_on) AS first_seen,
@@ -233,7 +247,12 @@ WHERE NOT EXISTS (
 AND NOT EXISTS (
   SELECT 1 FROM knowledge.sightings c JOIN knowledge.runs ru ON ru.id = c.checked_run
   WHERE c.id = r.last_id AND ru.kind = 'evening' AND (ru.mode = %(mode)s OR ru.mode = 'on')
-    AND (%(recheck_before)s::timestamptz IS NULL OR ru.started_at >= %(recheck_before)s::timestamptz))
+)
+AND NOT EXISTS (
+  SELECT 1 FROM knowledge.sightings c JOIN knowledge.runs ru ON ru.id = c.checked_run
+  WHERE c.term_key = r.term_key AND ru.kind = 'evening' AND (ru.mode = %(mode)s OR ru.mode = 'on')
+    AND ((c.checked_outcome = 'not_worth' AND ru.started_at >= %(now)s - make_interval(days => %(not_worth_days)s))
+      OR (c.checked_outcome = 'not_found' AND ru.started_at >= %(now)s - make_interval(days => %(not_found_days)s))))
 AND NOT EXISTS (
   SELECT 1 FROM knowledge.terms t LEFT JOIN knowledge.aliases a ON a.term_id = t.id
   JOIN knowledge.senses se ON se.term_id = t.id AND se.status = 'pending' AND se.source = 'local'
@@ -248,13 +267,16 @@ FROM (SELECT *, row_number() OVER (PARTITION BY term_key ORDER BY id DESC) AS ra
       FROM knowledge.sightings WHERE term_key = ANY(%s)) ranked
 WHERE rank <= %s ORDER BY term_key, id DESC
 """
-_SQL_MARK_CHECKED = "UPDATE knowledge.sightings SET checked_run = %s WHERE term_key = ANY(%s) AND id <= %s"
+_SQL_MARK_CHECKED = ("UPDATE knowledge.sightings SET checked_run = %s, checked_outcome = %s"
+                     " WHERE term_key = ANY(%s) AND id <= %s")
 _SENSE_COLUMNS = ("term_id", "meaning", "group_usage", "category", "status", "source", "author", "first_seen",
                   "event_date", "active_from", "active_to", "event_id", "heat")
 _SQL_ADD_SENSE = (f"INSERT INTO knowledge.senses ({', '.join(_SENSE_COLUMNS)}) VALUES ({', '.join(['%s'] * len(_SENSE_COLUMNS))})"
                   " RETURNING id")
-_SQL_ADD_EVIDENCE = ("INSERT INTO knowledge.evidence (sense_id, url, message_id, quote, page_date, verified, verify_note)"
-                     " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id")
+_EVIDENCE_COLUMNS = ("sense_id", "url", "message_id", "quote", "page_date", "verified", "verify_note", "checked_via",
+                     "snippet")
+_SQL_ADD_EVIDENCE = (f"INSERT INTO knowledge.evidence ({', '.join(_EVIDENCE_COLUMNS)})"
+                     f" VALUES ({', '.join(['%s'] * len(_EVIDENCE_COLUMNS))}) RETURNING id")
 # 改詞義的狀態：夜間不改手寫的；升成可信時記升級時間（主控台列本週新升的）
 _SQL_SENSE_STATUS = ("UPDATE knowledge.senses SET status = %s, updated_at = now(),"
                      " promoted_at = CASE WHEN %s = 'trusted' AND status <> 'trusted' THEN now() ELSE promoted_at END,"
@@ -304,31 +326,58 @@ _SQL_CONFIRM_DRAFT = ("UPDATE knowledge.senses SET meaning = %s, group_usage = %
                       " first_seen = %s, event_date = %s, active_from = %s, active_to = %s, event_id = %s,"
                       " source = 'nightly', updated_at = now()"
                       " WHERE id = %s AND status = 'pending' AND source = 'local'")
-# 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數；從最久沒驗證的開始
+# 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數（熱門的取類別天數與 `hot_days` 小的那個）；
+# 已經結束的（`active_to` 在今天以前：被新意思取代的舊意思、過了期間的活動）是歷史，不重查；重查沒過的隔 `retry_days` 天
+# 才再排。從最久沒驗證的開始
 _SQL_SENSES_DUE = """
 SELECT s.id, t.id, t.term, t.kind, s.meaning, s.group_usage, s.category, s.verified_at,
        COALESCE(array_agg(DISTINCT a.alias) FILTER (WHERE a.alias IS NOT NULL), '{}')
 FROM knowledge.senses s JOIN knowledge.terms t ON t.id = s.term_id
 LEFT JOIN knowledge.aliases a ON a.term_id = t.id
 WHERE s.status = 'trusted' AND s.source <> 'manual'
-  AND COALESCE(s.verified_at, s.created_at)
-      < %(now)s - make_interval(days => COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s))
+  AND (s.active_to IS NULL OR s.active_to >= %(today)s)
+  AND (s.rechecked_at IS NULL OR s.rechecked_at < %(now)s - make_interval(days => %(retry_days)s))
+  AND COALESCE(s.verified_at, s.created_at) < %(now)s - make_interval(days => CASE
+        WHEN s.heat >= %(hot_people)s
+          THEN LEAST(COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s), %(hot_days)s)
+        ELSE COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s) END)
 GROUP BY s.id, t.id ORDER BY COALESCE(s.verified_at, s.created_at), s.id LIMIT %(limit)s
 """
-# 熱度＝這段時間候選紀錄裡講到的人數。詞義：詞或別名；事件：它的人物（名字、別名）或連到它的可信詞
-_SQL_SENSE_HEAT = """
-UPDATE knowledge.senses s SET heat = h.people
-FROM (
-  SELECT se.id, count(DISTINCT si.author_id) AS people
+# 到期重查沒過（查不到、拿不準、佐證沒過）：詞義不動，只記這次重查過了
+_SQL_MARK_RECHECKED = ("UPDATE knowledge.senses SET rechecked_at = now(), updated_at = now()"
+                       " WHERE id = %s AND source <> 'manual'")
+# 意思變了：舊的那條記結束的日期（還是可信，當歷史）；只動還是可信的夜間詞義（重查途中被群主退回的、手寫的不動）
+_SQL_END_SENSE = ("UPDATE knowledge.senses SET active_to = %s, updated_at = now()"
+                  " WHERE id = %s AND status = 'trusted' AND source <> 'manual'")
+# 詞義的熱度＝這段時間一般聊天（原始訊息表）裡講到這個詞或別名的人數：只算主伺服器、讀得到的頻道（`readable`：頻道或
+# 討論串本身的 id，呼叫端照夜間不讀的清單算好）、沒被刪的。英數的寫法前後要是字界（不然「TES」連 test 都算），其他照
+# 子字串。先用 strpos 篩，只有篩到的才跑正規式；一句掃完這段時間的訊息，不是一個詞一句
+_SQL_SENSE_HEAT = r"""
+WITH words AS (
+  SELECT DISTINCT se.id AS sense_id, lower(w.word) AS word,
+         CASE WHEN w.word ~ '^[ -~]+$'
+              THEN '(^|[^a-z0-9])' || regexp_replace(lower(w.word), '([^a-z0-9 ])', '\\\1', 'g') || '($|[^a-z0-9])'
+         END AS pattern
   FROM knowledge.senses se JOIN knowledge.terms t ON t.id = se.term_id
-  LEFT JOIN knowledge.aliases a ON a.term_id = t.id
-  LEFT JOIN knowledge.sightings si ON si.seen_on >= %(since)s
-    AND (si.term_key = lower(t.term) OR si.term_key = lower(a.alias))
-  WHERE se.status = 'trusted'
-  GROUP BY se.id
-) h
+  CROSS JOIN LATERAL (SELECT t.term UNION SELECT a.alias FROM knowledge.aliases a WHERE a.term_id = t.id) AS w(word)
+  WHERE se.status = 'trusted' AND w.word <> ''
+),
+said AS (
+  SELECT m.author_id, lower(m.content) AS content FROM discord_messages_raw m
+  WHERE m.created_at >= %(since)s AND m.guild_id = %(guild_id)s AND NOT COALESCE(m.is_deleted, false) AND m.content <> ''
+    AND COALESCE(m.thread_id, m.channel_id) = ANY(%(readable)s)
+),
+people AS (
+  SELECT w.sense_id, count(DISTINCT s.author_id) AS people
+  FROM words w JOIN said s ON strpos(s.content, w.word) > 0 AND (w.pattern IS NULL OR s.content ~ w.pattern)
+  GROUP BY w.sense_id
+)
+UPDATE knowledge.senses s SET heat = h.people
+FROM (SELECT x.id, COALESCE(p.people, 0) AS people FROM knowledge.senses x LEFT JOIN people p ON p.sense_id = x.id
+      WHERE x.status = 'trusted') h
 WHERE s.id = h.id AND s.heat IS DISTINCT FROM h.people::double precision
 """
+# 事件的熱度＝這段時間候選紀錄裡講到的人數：它的人物（名字、別名）或連到它的可信詞
 _SQL_EVENT_HEAT = """
 UPDATE knowledge.events e SET heat = h.people
 FROM (
@@ -483,6 +532,8 @@ class Sense:
 
 @dataclass(frozen=True)
 class Evidence:
+    """一則佐證：網頁（`url`）或群友訊息（`message_id`）。`checked_via` 是怎麼核對的（讀了整頁 `page`、頁面讀不到改用搜尋
+    摘要 `snippet`、群友訊息 `message`；舊的列是空的），照摘要核對的 `snippet` 存當時那段摘要（之後搜尋結果會變）。"""
     sense_id: int
     quote: str
     url: Optional[str] = None
@@ -490,6 +541,12 @@ class Evidence:
     page_date: Optional[date] = None
     verified: bool = False
     verify_note: str = ""
+    checked_via: str = ""
+    snippet: str = ""
+
+
+def _evidence_row(item: Evidence, sense_id: int) -> tuple:
+    return tuple(sense_id if column == "sense_id" else getattr(item, column) for column in _EVIDENCE_COLUMNS)
 
 
 @dataclass(frozen=True)
@@ -566,17 +623,17 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_FULL_MATCH, (bool(on), term_id))
 
     @_db_errors
-    def candidate_keys(self, *, since: date, mode: str, limit: int, samples: int = 3,
-                       recheck_before: Optional[datetime] = None) -> list[Candidate]:
+    def candidate_keys(self, *, since: date, mode: str, limit: int, now: datetime, not_worth_days: int,
+                       not_found_days: int, samples: int = 3) -> list[Candidate]:
         """晚上要查的候選（`since` 之後白天收到的出現紀錄，見 `_SQL_CANDIDATE_KEYS` 的排除與先後），每個帶最近
-        `samples` 筆紀錄。`mode` 是這一輪的模式：照跑不寫查過的，開寫入之後還會再出現一次。`recheck_before` 給了，
-        那之前查過、之後沒有新紀錄的也再出現一次。"""
+        `samples` 筆紀錄。`mode` 是這一輪的模式：照跑不寫查過的，開寫入之後還會再出現一次。最近一次查的結果是不用寫的，
+        `now` 往前 `not_worth_days` 天內不再出現；查不到、佐證沒過的是 `not_found_days` 天；過了之後還要有新紀錄才出現。"""
         if mode not in RUN_MODES:
             raise ValueError(f"不認得的模式：{mode}")
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_CANDIDATE_KEYS, {"since": since, "mode": mode, "limit": limit,
-                                              "recheck_before": recheck_before})
+            cur.execute(_SQL_CANDIDATE_KEYS, {"since": since, "mode": mode, "limit": limit, "now": now,
+                                              "not_worth_days": int(not_worth_days), "not_found_days": int(not_found_days)})
             rows = cur.fetchall()
             keys = [str(r[0]) for r in rows]
             found = self._samples(cur, keys, samples)
@@ -609,13 +666,16 @@ class KnowledgeStore(PgStore):
             return self._samples(cur, keys, limit)
 
     @_db_errors
-    def mark_checked(self, term_keys: list[str], run_id: int, *, up_to_id: int) -> None:
-        """這幾個候選在這一輪查過：`up_to_id` 以前的紀錄都標上（之後新收到的照樣會再讓它上來）。"""
+    def mark_checked(self, term_keys: list[str], run_id: int, *, up_to_id: int, outcome: str) -> None:
+        """這幾個候選在這一輪查過、結果是 `outcome`（`CHECK_OUTCOMES`）：`up_to_id` 以前的紀錄都標上（之後新收到的照樣
+        會再讓它上來，判定不用寫、查不到的要先過了各自的天數）。"""
+        if outcome not in CHECK_OUTCOMES:
+            raise ValueError(f"不認得的查詢結果：{outcome}")
         if not term_keys:
             return
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_MARK_CHECKED, (run_id, list(term_keys), up_to_id))
+            cur.execute(_SQL_MARK_CHECKED, (run_id, outcome, list(term_keys), up_to_id))
 
     # ── 詞義與佐證 ──
     @_db_errors
@@ -644,8 +704,7 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
             sense_id = int(cur.fetchone()[0])
             for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, (sense_id, item.url, item.message_id, item.quote, item.page_date,
-                                                item.verified, item.verify_note))
+                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
             if promote:
                 cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, sense.source))
         return sense_id
@@ -654,8 +713,7 @@ class KnowledgeStore(PgStore):
     def add_evidence(self, evidence: Evidence) -> int:
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_ADD_EVIDENCE, (evidence.sense_id, evidence.url, evidence.message_id, evidence.quote,
-                                            evidence.page_date, evidence.verified, evidence.verify_note))
+            cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(evidence, evidence.sense_id))
             return int(cur.fetchone()[0])
 
     @_db_errors
@@ -692,32 +750,68 @@ class KnowledgeStore(PgStore):
             if cur.rowcount <= 0:
                 return False
             for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, (sense_id, item.url, item.message_id, item.quote, item.page_date,
-                                                item.verified, item.verify_note))
+                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
             if promote:
                 cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, "nightly"))
         return True
 
     @_db_errors
-    def senses_due(self, ttl_days: dict[str, int], *, default_days: int, now: datetime, limit: int) -> list[DueSense]:
-        """到期要重查的可信詞義（夜間寫的；`ttl_days` 是類別 → 天數，沒列到的用 `default_days`），最久沒驗證的在前。"""
+    def senses_due(self, ttl_days: dict[str, int], *, default_days: int, now: datetime, limit: int, retry_days: int,
+                   hot_people: int, hot_days: int) -> list[DueSense]:
+        """到期要重查的可信詞義（夜間寫的；`ttl_days` 是類別 → 天數，沒列到的用 `default_days`；熱度到 `hot_people` 人的
+        最多 `hot_days` 天），最久沒驗證的在前。已經結束的不排；重查沒過的（`mark_rechecked`）`retry_days` 天內不排。"""
         import json
 
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_SENSES_DUE, {"now": now, "ttl": json.dumps(dict(ttl_days)), "default_days": int(default_days),
-                                          "limit": limit})
+            # 結束日是本機的日期：照 `now` 的時區換，不讓資料庫照它自己的時區換（凌晨跑時會差一天）
+            cur.execute(_SQL_SENSES_DUE, {"now": now, "today": now.date(), "ttl": json.dumps(dict(ttl_days)),
+                                          "default_days": int(default_days),
+                                          "limit": limit, "retry_days": int(retry_days), "hot_people": float(hot_people),
+                                          "hot_days": int(hot_days)})
             rows = cur.fetchall()
         return [DueSense(sense_id=int(r[0]), term_id=int(r[1]), term=str(r[2]), kind=str(r[3]), meaning=str(r[4]),
                          group_usage=str(r[5]), category=str(r[6]), verified_at=r[7],
                          aliases=tuple(sorted(str(a) for a in (r[8] or [])))) for r in rows]
 
     @_db_errors
-    def refresh_heat(self, *, since: date, events_since: date) -> tuple[int, int]:
-        """重算熱度（只改有變的列），回（改了幾條詞義, 幾件事件）。`events_since` 之前的事件不算（舊事件本來就沒人講）。"""
+    def mark_rechecked(self, sense_id: int) -> bool:
+        """到期重查沒過：詞義不動，記下這次重查過了（`senses_due` 隔幾天才再排）。夜間碰不到手寫的。回有沒有改到。"""
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_SENSE_HEAT, {"since": since})
+            cur.execute(_SQL_MARK_RECHECKED, (sense_id,))
+            return cur.rowcount > 0
+
+    @_db_errors
+    def supersede_sense(self, old_id: int, sense: Sense, evidence: list[Evidence], *, ends_on: date) -> Optional[int]:
+        """到期重查發現意思變了：同一個交易裡把舊的那條的 `active_to` 記成 `ends_on`（舊的不退役、還是可信，當歷史），
+        再照 `write_sense` 那條寫新的一條並升可信（升級時間記得上）。舊的那條已經不是可信的夜間詞義（重查途中被群主退回、
+        手寫的）就什麼都不寫，回 None；不然回新詞義的 id。"""
+        if sense.status != "pending" or sense.source != "nightly":
+            raise ValueError("新的詞義一律是夜間寫的、先寫成待確認")
+        self._ensure_tables()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_END_SENSE, (ends_on, old_id))
+            if cur.rowcount <= 0:
+                return None
+            cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
+            sense_id = int(cur.fetchone()[0])
+            for item in evidence:
+                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
+            cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, sense.source))
+        return sense_id
+
+    @_db_errors
+    def refresh_heat(self, *, since: date, events_since: date, guild_id: int, readable: list[int],
+                     timeout_seconds: float) -> tuple[int, int]:
+        """重算熱度（只改有變的列），回（改了幾條詞義, 幾件事件）。詞義看 `since` 以後主伺服器 `guild_id` 讀得到的頻道
+        （`readable`：頻道或討論串本身的 id）裡講到的人數；事件照舊看候選紀錄，`events_since` 之前的事件不算（舊事件本來就
+        沒人講）。兩句共用 `timeout_seconds` 的時間上限，逾時丟 `KnowledgeStoreError`、什麼都沒改。"""
+        self._ensure_tables()
+        with self._cursor(commit=True) as cur:
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout_seconds * 1000),))
+            cur.execute(_SQL_SENSE_HEAT, {"since": since, "guild_id": str(guild_id),
+                                          "readable": [str(int(i)) for i in readable]})
             senses = max(cur.rowcount, 0)
             cur.execute(_SQL_EVENT_HEAT, {"since": since, "events_since": events_since})
             return senses, max(cur.rowcount, 0)

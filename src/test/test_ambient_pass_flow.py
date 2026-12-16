@@ -325,6 +325,8 @@ class PassFlowTests(unittest.TestCase):
             recall_lines=mock.AsyncMock(return_value=self.memory_lines),
             recall_signature_tags=mock.AsyncMock(return_value=self.tag_lines),
             _build_chat_callback_context=mock.AsyncMock(return_value=None),
+            # 夜間資料庫的條目：不換的話照正式開關檔決定要不要讀資料庫，開著時測試會去碰正式的表
+            _knowledge_for=mock.AsyncMock(return_value=None),
             _build_style_refs=self.style_refs,
             _build_style_lines=self.style_lines,
             _prepare_search_tools=mock.AsyncMock(side_effect=lambda *a, **k: self.search_tools),

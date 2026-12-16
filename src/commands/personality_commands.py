@@ -4,7 +4,8 @@
   上層：`discord_bot` 的 COMMAND_MODULES 載入；主控台 `commands.admin_console` 照 cog 名字（`AI_COG`）用 `get_cog` 取來叫，
   不 import 這裡。
   下層：persona agent（`llm.persona.agent`）、日記（`llm.ambient.ambient_diary`）、夜間資料庫（`llm.storage.knowledge_store`、
-  `llm.ambient.ambient_knowledge`）、`utils.discord_members`（權限、私訊裡找伺服器）、`utils.dm_notifier`（人格測試的結果）。
+  `llm.ambient.ambient_knowledge`）、`services.llm_service`（線上模型的總開關）、`utils.discord_members`（權限、私訊裡找伺服器）、
+  `utils.dm_notifier`（人格測試的結果）、`utils.owner_alerts`（手動晚上那輪的結果）、`utils.background_tasks`。
 
 介面：
 - `PersonalityCommands.start_persona_test(interaction, target, model=, save=) -> str`：在背景對一位成員跑 persona agent、
@@ -13,6 +14,8 @@
 - `PersonalityCommands.knowledge_promoted(now=)`：近 `KNOWLEDGE_RECENT_DAYS` 天自動升的詞義（`PromotedSense` 清單）；
   照跑不寫時回 `WouldPromote`，開關都關著或讀不到回一句。
 - `PersonalityCommands.revert_knowledge(sense_id) -> str`：群主退回一條，回結果一句。
+- `PersonalityCommands.start_knowledge_evening() -> str`：在背景跑一次夜間資料庫晚上那輪（跟 01:00 排程同一個
+  `ambient_knowledge.run_evening`），回「開始跑了」或不跑的原因一句；做完私訊群主一行結果。
 
 規則：
 - 權限由呼叫端先查（指令入口要管理員，主控台只放群主）；人格測試的結果送出前再查一次。
@@ -23,6 +26,11 @@
 - 人格測試一定跑在 bot 的行程裡：agent 和 /askai、插話靠行程內的鎖輪流，另開行程跑時鎖各自一份，禮讓就失效。
 - 人格測試的結果用私訊送：它會禮讓前景、常跑超過互動 token 的 15 分鐘。
 - 人格測試指定的模型是從設定檔換下來的就不跑、講明：請求拿到閘門時會被轉給新的主模型，測到的不是指定的那顆。
+- 手動跑晚上那輪只能在 bot 的行程裡：它經 Hermes 打線上模型，bot 的轉送端點只認這個行程登記過的工作，另開行程跑會被擋。
+  `run_evening` 碰到開關關著、線上模型的總開關關著、夜間不讀的頻道沒設會自己不跑，這裡先擋下、在主控台直接講原因；
+  已經有一輪在跑時也不排隊：排在後面的那輪要等幾十分鐘才動，群主看不出為什麼。
+- 手動晚上那輪的結果私訊用夜間資料庫那一種（`ambient_knowledge.ALERT_KIND`）、另一把 key：跟晚上那輪失敗的警報同一把的話，
+  結果那一行會把還沒處理的失敗警報解除。
 """
 import asyncio
 import io
@@ -37,8 +45,11 @@ from discord.ext import commands
 
 from llm.ambient import ambient_knowledge
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
+from services import llm_service
 from sys_settings import switches
 from sys_settings.time_settings import APP_TZ
+from utils import owner_alerts
+from utils.background_tasks import spawn
 from utils.discord_members import home_guild, no_home_guild_reason, require_access
 from utils.dm_notifier import send_dm
 
@@ -49,6 +60,11 @@ logger = logging.getLogger(__name__)
 KNOWLEDGE_RECENT_DAYS = 7
 KNOWLEDGE_LINE_CHARS = 60
 KNOWLEDGE_OFF = "夜間資料庫的開關都關著，還沒有會升級的條目。"
+#: 手動晚上那輪的結果私訊那一行的 key（夜間資料庫那一種；晚上那輪失敗的警報是 evening）
+KNOWLEDGE_EVENING_KEY = "manual_evening"
+#: 執行紀錄的開始時刻是資料庫的時鐘、`RoundOutcome.at` 是 bot 的：往前多抓一點才不會因為兩邊差幾秒找不到那一列
+_RUN_LOOKBACK = timedelta(minutes=5)
+_MODE_WORD = {"on": "寫入", "dry_run": "照跑不寫"}
 
 
 class PromotedSense(NamedTuple):
@@ -69,6 +85,7 @@ class PersonalityCommands(commands.Cog):
         self.bot = bot
         self._extract_tasks: set[asyncio.Task] = set()
         self.knowledge_store: KnowledgeStore | None = None   # 第一次用到才建；測試換成替身
+        self._evening_task: asyncio.Task | None = None       # 手動晚上那輪：連按兩次時第二次看得到第一次還在跑
 
     def _track_task(self, task: asyncio.Task) -> None:
         self._extract_tasks.add(task)
@@ -378,6 +395,68 @@ class PersonalityCommands(commands.Cog):
         ambient_knowledge.invalidate([sense_id])
         logger.info("主控台：群主退回知識 #%s", sense_id)
         return "↩️ 退回了，下一則訊息起不會再帶這條解釋。"
+
+    async def start_knowledge_evening(self) -> str:
+        """主控台「立即跑晚上那輪」：不跑的話回原因；要跑就在背景跑 `run_evening`（不給時段結束，它自己從現在起算兩小時），
+        回「開始跑了」那句，做完私訊群主一行。"""
+        if switches.current().knowledge_mode not in ("dry_run", "on"):
+            return "⚠️ 夜間資料庫的開關 knowledge_mode 關著，晚上那輪不會跑。"
+        if llm_service.claude_ready_kind() == "claude_off":
+            return "⚠️ 線上模型的總開關 claude_mode 關著，晚上那輪不會跑。"
+        if ambient_knowledge.collecting() is None:
+            return "⚠️ 還沒設夜間不讀的頻道（主控台「頻道設定」），晚上那輪不會跑。"
+        if ambient_knowledge.round_running() or (self._evening_task is not None and not self._evening_task.done()):
+            return "⏳ 夜間資料庫已經有一輪在跑（晚上、早上或本地補寫），等它做完再按。"
+        self._evening_task = spawn(self._run_evening_and_tell(), name="主控台手動晚上那輪")
+        return "🌙 晚上那輪開始跑了（要花線上模型的錢，從今天夜間的額度扣；一輪幾分鐘到幾十分鐘），做完會私訊你一行。"
+
+    async def _run_evening_and_tell(self) -> None:
+        try:
+            outcome = await ambient_knowledge.run_evening(self.bot)
+        except Exception as exc:  # 邊界：手動觸發的一輪；開跑前寫執行紀錄就失敗這類會往外丟，群主還是要收到那一行
+            logger.error("主控台：手動晚上那輪出錯：%s", exc, exc_info=True)
+            line = f"⚠️ 夜間資料庫晚上那輪（手動）出錯：{type(exc).__name__}（看 log）。"
+        else:
+            line = await self._evening_line(outcome)
+        owner_alerts.inform(ambient_knowledge.ALERT_KIND, KNOWLEDGE_EVENING_KEY, line)
+
+    async def _evening_line(self, outcome) -> str:
+        """晚上那輪的結果一行：模式、挑了幾個詞、查完幾個、寫成可信（照跑不寫是會升）幾個、留到下一晚幾個、花多少；沒跑、
+        失敗講原因。查完幾個、寫了幾個只在執行紀錄那一列（`RoundOutcome` 沒有），讀不到就不寫這幾個數。"""
+        if outcome.status == "skipped":
+            return f"🌙 夜間資料庫晚上那輪（手動）沒跑：{outcome.note}"
+        row = await self._evening_run_row(outcome)
+        detail = (row or {}).get("detail") or {}
+        mode = _MODE_WORD.get(outcome.mode, outcome.mode)
+        if detail.get("mode_note"):
+            mode += f"（{detail['mode_note']}）"
+        parts = [mode]
+        if row is None:
+            parts.append("查了幾個詞讀不到")
+        else:
+            parts.append(f"挑了 {row['candidates']} 個詞、查完 {row['checked']} 個")
+            if outcome.mode == "on":
+                parts.append(f"寫成可信 {row['written']} 個")
+            else:
+                would = sum(1 for item in detail.get("items") or [] if isinstance(item, dict) and item.get("promote"))
+                parts.append(f"會升 {would} 個（沒寫進資料庫）")
+        parts += [f"留到下一晚 {outcome.left_over} 個", f"花 ${outcome.usd:.2f}"]
+        summary = "、".join(parts)
+        if outcome.status == "failed":
+            return f"⚠️ 夜間資料庫晚上那輪（手動）失敗（{outcome.failure}）：{outcome.note}｜{summary}"
+        return f"🌙 夜間資料庫晚上那輪（手動）做完：{summary}" + (f"｜{outcome.note}" if outcome.note else "")
+
+    async def _evening_run_row(self, outcome) -> dict | None:
+        """那一輪在執行紀錄裡的那一列（連 detail）；沒有編號、讀不到、找不到回 None。"""
+        if outcome.run_id is None:
+            return None
+        try:
+            rows = await asyncio.to_thread(self._knowledge().runs_since, outcome.at - _RUN_LOOKBACK,
+                                           kinds=("evening",), detail=True)
+        except KnowledgeStoreError as exc:
+            logger.warning("主控台：手動晚上那輪的執行紀錄讀不到：%s", exc)
+            return None
+        return next((row for row in rows if row.get("id") == outcome.run_id), None)
 
 
 async def setup(bot):

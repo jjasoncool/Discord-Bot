@@ -7,8 +7,8 @@
   是它們 import 這裡；這裡要畫它們時才載入，模組層不互相 import）、各功能的 cog（用 `interaction.client.get_cog` 取，不 import：
   `ManagementCommands.open_roles`、`ArticleCommands` 的 `monitor_status_text`／`api_test_report`／`resend_result`／`baha_sync_result`、
   `RollCallCommands.deliver_admin_panel`、`PersonalityCommands` 的 `write_diary_now`／`start_persona_test`／
-  `knowledge_promoted`／`revert_knowledge`、`OwnerAlertCommands` 的 `foreign_guilds`／`decide_guild_access`／
-  `residency_screen`／`start_residency_op`／`resume_residency`）、
+  `knowledge_promoted`／`revert_knowledge`／`start_knowledge_evening`、`OwnerAlertCommands` 的 `foreign_guilds`／
+  `decide_guild_access`／`residency_screen`／`start_residency_op`／`resume_residency`）、
   `utils.discord_content`（換畫面、錯誤邊界、訊息上的 custom_id、翻私訊清舊主控台）、`utils.discord_members`（群主檢查、私訊裡找伺服器、取成員）。
 
 介面：
@@ -45,8 +45,8 @@
 - 測 API 的 JSON 檔只有 /article_manager 那條路會附；主控台畫面放文字摘要與截短的預覽（一則新版版面放不下三個檔）。
 - 「本週新升的知識」一顆按鈕退回一條、不再確認：退回只改狀態、列還在，按錯了把狀態改回可信就好；
   退回後畫面重列、回第一頁（頁碼欄位放的是詞義 id）。
-- 人格 agent 測試、立即寫日記、模型的載入與卸載都在背景跑、結果私訊一行（等模型可能超過互動 token 的 15 分鐘，畫面不能停在
-  「處理中」），主控台只講「開始了」；模型的操作中控制項灰著，再按回「還在做」。
+- 人格 agent 測試、立即寫日記、立即跑夜間資料庫晚上那輪、模型的載入與卸載都在背景跑、結果私訊一行（等模型可能超過互動
+  token 的 15 分鐘，畫面不能停在「處理中」），主控台只講「開始了」；模型的操作中控制項灰著，再按回「還在做」。
 - 「模型」的選單是勾選式（預設勾起、整頁換掉）：常駐只有幾顆，群主要一眼看到勾了哪些；這一頁有哪幾顆只認送出那則訊息上的
   選單選項，畫面開到送出之間清單位移時，沒看到的那顆不會被當成取消。
 - 別人的伺服器：「留著」「退出」與那則私訊上的按鈕是同一份處置（`OwnerAlertCommands.decide_guild_access`），這裡只畫畫面；
@@ -102,7 +102,7 @@ ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("info", "伺服器資訊", "列出頻道與身份組的 ID（一頁一頁翻）", "開啟"),
     ("articles", "文章轉發", "監控狀態、測 API、重送一篇、同步巴哈最近 3 天", "開啟"),
     ("rollcall", "幽靈點名", "管理面板私訊給你：開關、手動點名、身份組、點名範圍", "私訊面板"),
-    ("ai", "AI", "立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識", "開啟"),
+    ("ai", "AI", "立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識、立即跑夜間資料庫晚上那輪", "開啟"),
     ("claude", "Claude 用量", "這期花了多少、各功能與誰用得多、今天的 Claude 網搜、設定結算日", "開啟"),
     ("market", "交易看板", "還沒結束的交易、每位觀星者要處理幾筆、週報沒送到的", "開啟"),
     ("guilds", "別人的伺服器", "別人把機器人拉進去的伺服器：誰的、幾個人、留著或退出", "開啟"),
@@ -312,16 +312,19 @@ def model_text_lines(*, now: Optional[datetime] = None) -> str:
 
 
 def render_ai(*, notice: Optional[str] = None, busy: bool = False) -> discord.ui.LayoutView:
-    box = screen_box("## AI\n-# 立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識", notice=notice,
-                     colour=discord.Color.purple())
+    box = screen_box("## AI\n-# 立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識、立即跑夜間資料庫晚上那輪",
+                     notice=notice, colour=discord.Color.purple())
     box.add_item(discord.ui.TextDisplay("「立即寫日記」在背景產生並發到日記頻道（要等模型，幾十秒到幾分鐘），做完私訊你一行。\n"
                                         "「人格 agent 測試」對一個成員跑一次，預設不寫入資料庫，結果私訊給你。\n"
-                                        "「本週新升的知識」列出近 7 天夜間查證後自動升成可信的解釋，可以一條一條退回。"))
+                                        "「本週新升的知識」列出近 7 天夜間查證後自動升成可信的解釋，可以一條一條退回。\n"
+                                        "「立即跑晚上那輪」手動跑一次夜間資料庫晚上那輪（查證還沒查過的候選詞，要花線上模型的錢，"
+                                        "從今天夜間的額度扣），做完私訊你結果。"))
     box.add_item(discord.ui.TextDisplay(model_text_lines()))
     return screen_view(box, [
         ConsoleButton("ai", "diary", label="🖊️ 立即寫日記", style=discord.ButtonStyle.primary, disabled=busy),
         ConsoleButton("ai", "persona", label="🔬 人格 agent 測試", disabled=busy),
         ConsoleButton("ai", "knowledge", label="📚 本週新升的知識", disabled=busy),
+        ConsoleButton("ai", "evening", label="🌙 立即跑晚上那輪", disabled=busy),
         back_button(disabled=busy),
     ])
 
@@ -622,6 +625,9 @@ async def _open_ai(interaction, guild, action, page) -> None:
         await edit_screen(interaction, view=render_ai(notice="🖊️ 開始寫今天的日記了（要等模型，幾十秒到幾分鐘），做完會私訊你一行。"))
     elif action == "persona":
         await interaction.response.send_modal(PersonaTestModal())
+    elif action == "evening":
+        # 一輪要跑幾分鐘到幾十分鐘：cog 在背景跑、做完私訊一行，這裡只講開始了或為什麼不跑
+        await edit_screen(interaction, view=render_ai(notice=await cog.start_knowledge_evening()))
     elif action in ("knowledge", "revert"):
         # 退回的按鈕頁碼欄位放的是詞義 id；退回後重列、回第一頁
         notice = await cog.revert_knowledge(page) if action == "revert" else None

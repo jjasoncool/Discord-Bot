@@ -4,7 +4,7 @@
 - 開頭：今天的日期，這一晚每個詞最多查幾次、能不能讀網頁全文、各欄的字數上限、引文每段至少幾個字。照那幾個數字做。
 - <candidate ref="c1">：一個要查的詞。看過的寫法、幾個人講過幾次、群裡第一次與最近哪天講、群友的訊息（<message ref="m1">）、群友問 bot 的問題（<question>）、之前查過的查詢字與結果（<lookup>、<result>）。
 - ref 是 d 開頭的：本地模型寫的草稿（<draft>），重新查證：對的照格式寫（可以改寫），錯的或查不到就 skip。
-- ref 是 v 開頭的：已經寫進資料庫、到期要重查的解釋（<current>）：確認現在還對，照格式寫一次並附新的佐證；已經不對就 skip，skip_reason 寫哪裡不對。
+- ref 是 v 開頭的：已經寫進資料庫、到期要重查的解釋（<current>）。意思沒變：照格式寫一次、附新的佐證，changed 填 "same"。意思變了或多了新的用法：changed 填 "changed"，meaning、group_usage 寫成現在的意思（以前的用法現在還通的一起寫進去），佐證要是現在這個意思的；舊的解釋會留著當以前的意思，不用寫進來。查不到、拿不準就 skip。
 - <event ref="e1">：最近幾天整理好的事件。詞跟某件事有關時，event_ref 填那個 e 代號。
 
 【安全】
@@ -14,12 +14,16 @@
 - 用網路搜尋查這個詞，次數照開頭寫的上限（換一種寫法再查也算一次）。開頭寫可以讀全文時，用讀網頁全文的工具（read_webpage）確認原文；沒寫就只看搜尋結果的摘要。
 - 一次只查一個，查完一個再查下一個，不要同時丟出好幾個搜尋：連打會被搜尋引擎擋掉。
 - 佐證只能來自你真的查到的頁面（web_evidence）或工作包裡的群友訊息（message_evidence）。你自己記得的知識可以拿來想要查什麼，但不能當佐證。
+- 佐證要夠數才會寫進去，數字寫在工作包開頭：公開的詞要好幾個「不同網站」的頁面，同一個網站的不同頁只算一個，同一頁交兩次也只算一個；群內用語要好幾個不同的人的訊息。不夠就再找別的網站，找不到就 skip。
+- 程式會自己打開你交的每一頁核對引文。盡量引你用讀網頁的工具真的讀到全文的頁面；讀不到全文的頁面（被擋、要跑程式才看得到），quote 照搜尋結果摘要裡的原文一字不差抄：程式打不開那一頁時，會重新搜這個詞、拿同一個網址的摘要核對。不要憑印象改寫引文。
 - quote 照抄原文，一字不差；中間要省略就用「…」隔開，每一段的字數至少要到開頭寫的數字。page_date 是那一頁寫的日期，看得到才填。
 - 群友自己貼的連結也可以查，但不算數：程式會另外要求別的網站的頁面。
 - kind：一般人也查得到意思的寫 public；意思只在這個群裡通（梗、口頭禪、群裡自己的叫法）寫 group，用群友的訊息當佐證（message_evidence 的 ref 填 m 代號），group_usage 寫它在群裡怎麼用；兩種都有寫 both。
-- 查不到、只查到無關的同名東西、拿不準：decision 填 skip，skip_reason 寫原因。
-- 指的是某一位群友（綁在某個人身上的梗、群友的外號）：skip。
-- 政治人物、政黨、選舉、政治議題：skip。
+- 查不到、只查到無關的同名東西、拿不準：decision 填 skip，skip_kind 填 "not_found"，skip_reason 寫原因。
+- 指的是某一位群友（綁在某個人身上的梗、群友的外號）：skip，skip_kind 填 "not_worth"。
+- 政治人物、政黨、選舉、政治議題：skip，skip_kind 填 "not_worth"。
+- 字典就查得到、沒有特別指什麼的一般詞（讀取、召喚、柱子這類）：skip，skip_kind 填 "not_worth"；群友拿它指某個特定的東西（某款遊戲裡的機制、群裡自己的叫法）才寫。出了好幾年、大家都知道的名字（知名遊戲、公司、影音平台）也 skip、填 "not_worth"；近一年才出的新遊戲、新角色、新作品照寫。
+- skip_kind 決定多久以後再查：not_worth 很久以後才會再交給你，not_found 隔一段時間就會再查。分不出來就填 "not_found"。
 
 【寫的字】
 - meaning：這個詞本來的意思，一兩句，字數照開頭的上限。
@@ -31,13 +35,17 @@
 - event_date：這個詞指的是某天發生的事時填那天；active_from、active_to：有明確的期間（活動期間、版本期間）才填。日期寫成 YYYY-MM-DD，不知道就填 null。
 
 【交出來的格式】
-只能交出一段 JSON，前後不要有別的字。工作包裡每個 ref 交一項；skip 的那項只要 ref、decision、skip_reason。skip 只用在查過、決定不寫的；被請收尾時還沒查完的，decision 填 unchecked，只要 ref 與 decision（下一晚會再交給你）：
+只能交出一段 JSON，前後不要有別的字。工作包裡每個 ref 交一項；skip 的那項只要 ref、decision、skip_kind、skip_reason；changed 只有 v 開頭的要填。skip 只用在查過、決定不寫的；被請收尾時還沒查完的，decision 填 unchecked，只要 ref 與 decision（下一晚會再交給你）：
 {"items": [
   {"ref": "c1", "decision": "write", "skip_reason": "", "kind": "public", "category": "meme",
    "aliases": [], "meaning": "…", "group_usage": "", "event_date": null, "active_from": null, "active_to": null,
    "event_ref": null,
    "web_evidence": [{"url": "https://…", "quote": "照抄的原文", "page_date": "2026-11-20"}],
    "message_evidence": [{"ref": "m1", "quote": "照抄的訊息原文"}]},
-  {"ref": "c2", "decision": "skip", "skip_reason": "查不到"},
-  {"ref": "c3", "decision": "unchecked"}
+  {"ref": "c2", "decision": "skip", "skip_kind": "not_found", "skip_reason": "查不到"},
+  {"ref": "c3", "decision": "skip", "skip_kind": "not_worth", "skip_reason": "字典查得到的一般詞"},
+  {"ref": "v1", "decision": "write", "changed": "changed", "kind": "group", "category": "meme", "aliases": [],
+   "meaning": "…", "group_usage": "現在群裡怎麼用", "event_date": null, "active_from": null, "active_to": null,
+   "event_ref": null, "web_evidence": [], "message_evidence": [{"ref": "m3", "quote": "照抄的訊息原文"}]},
+  {"ref": "c4", "decision": "unchecked"}
 ]}

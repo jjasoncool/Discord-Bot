@@ -1579,6 +1579,8 @@ class KnowledgeJobSettings(BaseSettings):
 
     每天能花多少不在這裡：每輪開始前問用量帳今天夜間還能花多少（`BudgetToday.nightly_usd`：乾爹與夜間共用這期的總額，
     替乾爹留了、照剩幾天平均；插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用）。這裡的錢都是「從那個數裡怎麼分」。
+    其餘是查證的門檻（幾個網站、幾個人、讀不到的頁改用搜尋摘要搜幾次）、查過沒寫的詞多久不再查、到期重查的天數（熱門的
+    提早）、熱度怎麼算。
     只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
@@ -1609,10 +1611,13 @@ class KnowledgeJobSettings(BaseSettings):
     #: 時段剩不到這麼多秒就不開新的一批（一批做不完會被叫停，錢白花）
     window_tail_seconds: int = 300
 
-    #: 候選回看幾天；錢多時（第 6 級）回看 `rich_candidate_days`，查過沒結論的詞過 `recheck_skipped_days` 天再查一次
+    #: 候選回看幾天；錢多時（第 6 級）回看 `rich_candidate_days`
     candidate_days: int = 14
     rich_candidate_days: int = 30
-    recheck_skipped_days: int = 7
+    #: 查過沒寫的詞多久內不再當候選（過了之後還要有新的出現紀錄才再查）：判定不用寫的（一般詞、大家都知道的、指某位群友、
+    #: 政治）`skip_not_worth_days`；查不到、拿不準、想寫但佐證或內容沒過的 `skip_not_found_days`（之後可能查得到，間隔短一點）
+    skip_not_worth_days: int = 90
+    skip_not_found_days: int = 30
     #: 每個詞送幾則群友訊息當上下文（第 3 級放寬）；每則截到幾個字
     samples_per_term: int = 3
     rich_samples_per_term: int = 6
@@ -1620,6 +1625,9 @@ class KnowledgeJobSettings(BaseSettings):
     #: 每個詞叫它最多查幾次（第 2 級放寬）：寫在工作說明裡，Hermes 那邊數不到
     searches_per_term: int = 2
     rich_searches_per_term: int = 4
+    #: 核對時網頁佐證讀不到（被擋、要跑程式才看得到）：bot 自己重搜這個詞、拿同一頁的搜尋摘要核對，每個詞最多搜幾次
+    #: （SearXNG、不花錢；搜尋之間照 `news_query_gap_seconds` 隔開）
+    snippet_searches_per_term: int = 2
     #: 工作包附近幾天的事件（晚上對時間、早上併同一件事）
     evening_event_days: int = 7
     morning_event_days: int = 3
@@ -1635,14 +1643,15 @@ class KnowledgeJobSettings(BaseSettings):
     ladder_effort_usd: float = 0.12
     #: ⑤ 一晚多查幾個詞
     ladder_more_terms_usd: float = 0.15
-    #: ⑥ 候選回看更久、沒結論的詞到期再查、到期的可信詞義重查
+    #: ⑥ 候選回看更久、到期的可信詞義重查
     ladder_more_candidates_usd: float = 0.2
     #: ⑦ 換大一級的模型（最貴，最後才開）
     ladder_larger_model_usd: float = 0.4
 
     #: 早上的新聞搜尋（SearXNG 的新聞類，只收科技、遊戲、動漫流行文化、重大事件；不放政治字眼）
     news_queries: tuple[str, ...] = ("科技新聞", "AI 人工智慧", "顯示卡", "手機遊戲", "遊戲 新作", "動漫 新番", "地震", "颱風")
-    #: 每條新聞搜尋之間隔幾秒：連打會讓搜尋引擎把這台擋掉（擋了要冷卻半小時，白天插話與 /askai 也查不到新聞）
+    #: 夜間每次搜尋之間隔幾秒（早上的新聞搜尋、本地補寫、核對時重搜摘要）：連打會讓搜尋引擎把這台擋掉（擋了要冷卻半小時，
+    #: 白天插話與 /askai 也查不到）
     news_query_gap_seconds: float = 30.0
     #: 每個來源（一條新聞搜尋、一個爬蟲）最多取幾則
     per_source_items: int = 15
@@ -1674,10 +1683,17 @@ class KnowledgeJobSettings(BaseSettings):
     ttl_days_by_category: dict[str, int] = {"news": 14, "event": 30, "version": 42, "tech": 90, "game": 90, "acg": 90,
                                             "meme": 180, "group": 180}
     default_ttl_days: int = 90
-    #: 一晚最多重查幾條到期的
+    #: 熱門的可信詞義提早重查：近 `heat_days` 天一般聊天裡講到的人數到 `hot_people`，到期天數取類別天數與
+    #: `hot_ttl_days` 小的那個（突然熱起來的詞常是意思變了）。兩個都是起始值，看幾週熱度的分布再調
+    hot_people: int = 5
+    hot_ttl_days: int = 14
+    #: 一晚最多重查幾條到期的；重查沒過（查不到、拿不準、佐證沒過）的那條過幾天才再排（不然每晚都到期、每晚花錢）。
+    #: 跟候選的 `skip_not_found_days` 分開：重查的是已經可信、白天在帶的條目，晚一點確認比候選急
     recheck_per_night: int = 5
-    #: 熱度看近幾天的候選紀錄
+    recheck_skipped_days: int = 7
+    #: 熱度看近幾天的一般聊天（原始訊息表）；那一句的時間上限（秒），逾時只記警告、這一輪照算完
     heat_days: int = 14
+    heat_timeout_seconds: float = 30.0
 
     #: 開寫入（knowledge_mode=on）前至少要照跑不寫做完幾晚，不到之前照樣只記不寫
     dry_run_nights_before_on: int = 3
