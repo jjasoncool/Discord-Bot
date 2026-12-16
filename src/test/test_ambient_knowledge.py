@@ -333,6 +333,8 @@ class WiringTests(unittest.TestCase):
         self.assertNotIn("何意味", system, "固定的人設部分不動")
         self.assertIn("<knowledge>", user)
         self.assertIn("對不上", user)
+        self.assertIn("詞的意思與群裡的用法以這裡為準", user, "跟搜尋、工具查到的不一樣時怎麼取捨，三個場合共用這一句")
+        self.assertIn("現在的事實（版本、活動日期、數字）以這次搜尋或工具查到的為準", user)
         self.assertIn("何意味（梗）：吐槽", user)
         plain = build_prompt_bundle(safety_rules=SimpleNamespace(system_safety_prompt="安全", untrusted_context_intro="引言"),
                                     latest_open_tag="<q>", latest_close_tag="</q>", system="人設", user_query_text="嗨")
