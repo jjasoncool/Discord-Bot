@@ -5,6 +5,7 @@
   - 新聞引擎一律不帶時間範圍：它不支援，帶了會整個被跳過；要限時間就抓回來再照日期濾
   - 窄路由（限類別或限時間）結果太少就換通用引擎補查；同一頁換個寫法只留一筆（`url_key`）
   - SearXNG 一時壞掉（逾時、連不上、5xx）同一條路由重查一次；4xx、引擎全被擋、查不到不重查
+  - 只認條目名稱的維基不算數：其他引擎全沒回應時只拿到它的一筆也算壞了（重查、Claude 備援才接得上）
   - 查詢字只記 DEBUG：Hermes 替乾爹串、/askai 高階查的字也從這裡過，不能進正式 log
 
 同檔另有短時間內的快取、SearXNG 算不算壞了（`ServiceBrokenTests`）、擋直接呼叫 `fetch_web_results` 的守衛。
@@ -156,6 +157,12 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         engines = AskAIWebSettings().default_engines.split(",")
         self.assertNotIn("bing", engines)
         self.assertIn("yahoo", engines)
+
+    async def test_only_the_general_engines_ask_wikipedia(self):
+        settings = AskAIWebSettings()
+        self.assertIn("wikipedia", settings.default_engines.split(","))
+        for name in ("news_engines", "news_recent_engines", "weather_engines", "currency_engines"):
+            self.assertNotIn("wikipedia", getattr(settings, name), name)
 
     async def test_news_where_neither_side_answered_counts_as_broken(self):
         """有日期那一路逾時、沒日期那一路的引擎沒回應：兩路都沒查成，要看得出壞了（重查、Claude 備援才會接手）；
@@ -361,6 +368,20 @@ class ServiceBrokenTests(unittest.TestCase):
         self.assertIsNone(service_broken(self.outcome(error=None, engines="yahoo")), "查不到不算壞")
         self.assertIsNone(service_broken(self.outcome([hit], error="http_500")), "有結果就不算壞")
         self.assertIsNone(service_broken(self.outcome(answers=["1 USD = 32 TWD"], error="timeout")))
+
+    def test_a_wiki_card_alone_does_not_make_the_search_work(self):
+        from llm.retrievers.web.searxng import service_broken, worth_retry
+        card = WebResult(title="鳴潮", url="https://zh.wikipedia.org/wiki/x", snippet="s", engine="wikipedia")
+        engines = "yahoo,duckduckgo,wikipedia"
+        silent = self.outcome([card], engines=engines, unresponsive_engines=[["yahoo", "timeout"], ["duckduckgo", "CAPTCHA"]])
+        self.assertEqual(service_broken(silent), "引擎全沒回應", "其他引擎全沒回應：只有維基那筆也算壞")
+        self.assertTrue(worth_retry(silent))
+        self.assertIsNone(service_broken(self.outcome([card], engines=engines)), "其他引擎有回、只是查不到")
+        blocked = self.outcome(engines=engines, unresponsive_engines=[
+            ["yahoo", "CAPTCHA"], ["duckduckgo", "CAPTCHA"], ["wikipedia", "timeout"]])
+        self.assertEqual(service_broken(blocked), "引擎全沒回應")
+        self.assertFalse(worth_retry(blocked), "其他引擎全被擋：維基只是慢也不值得重查")
+        self.assertIsNone(service_broken(self.outcome([card], engines="wikipedia")), "只指定維基時看它自己")
 
     def test_worth_retry_only_when_it_may_pass(self):
         from llm.retrievers.web.searxng import worth_retry

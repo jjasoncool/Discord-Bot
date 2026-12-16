@@ -219,7 +219,7 @@ class WebSearchTools:
             if silent:
                 return {"error": f"{route['label']}服務這次沒回應（{silent[0]}），請就手上的資料回答"}
             return {"answers": [], "results": results, "note": route["hint"]}
-        # 直接答案（匯率、天氣、維基摘要）排在前面：數字型問題先看它，比網頁摘要準
+        # 直接答案（匯率、天氣）排在前面：數字型問題先看它，比網頁摘要準（維基摘要是 results 的第一筆，不在這裡）
         return {"answers": list(outcome.answers), "results": results} if outcome.answers else {"results": results}
 
 

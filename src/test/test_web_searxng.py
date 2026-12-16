@@ -6,6 +6,7 @@
   - 查詢字只進 DEBUG，出錯時只記例外種類（例外常帶含 q= 的網址）：乾爹串、/askai 高階查的字不能進正式 log
   - 直接答案不收 SearXNG 外掛產生的：查詢以 ip 開頭時 self_info 會回主機 IP
   - 天氣第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
+  - 維基摘要（`infoboxes`）收成第一筆結果；別的引擎回同一頁時留下的是摘要那筆
 
 同檔另有 Yahoo 摘要開頭的日期（`YahooDateTests`）、同一頁去重（`DuplicateUrlTests`）、其他直接答案幾組。
 """
@@ -160,6 +161,19 @@ class FetchWebResultsTests(_FakeSearxngTestCase):
         result = await self.fetch()
 
         self.assertEqual(self.fake.requests[1]["engines"], "bing,duckduckgo")
+        self.assertEqual(result.meta["skipped_engines"], [])
+
+    async def test_the_wiki_engine_alone_does_not_count_as_something_left_to_ask(self):
+        # 只送維基的話它一回應就算查得成，SearXNG 壞了也輪不到備援
+        wiki = AskAIWebSettings(searxng_url=self.settings.searxng_url, default_engines="bing,duckduckgo,wikipedia",
+                                blocked_engine_cooldown_seconds=60, timeout_seconds=5)
+        self.fake.unresponsive = [["bing", "CAPTCHA"], ["duckduckgo", "CAPTCHA"]]
+        with self.assertLogs("llm.retrievers.web.searxng", "WARNING"):
+            await self.fetch(wiki)
+
+        result = await self.fetch(wiki)
+
+        self.assertEqual(self.fake.requests[1]["engines"], "bing,duckduckgo,wikipedia")
         self.assertEqual(result.meta["skipped_engines"], [])
 
     @timing_sensitive
@@ -379,10 +393,8 @@ class DirectAnswerTests(_FakeSearxngTestCase):
         self.assertIn("10-12", line)
         self.assertNotIn("10-13", line)                       # 最多 3 天
 
-    async def test_plugin_answers_and_infoboxes_are_left_out(self):
-        self.fake.extra = {"answers": [{"engine": "plugin: self_info", "answer": "Your IP is: 1.2.3.4"}],
-                           # 維基摘要只有 wikipedia 引擎給，指定的引擎裡沒有它
-                           "infoboxes": [{"infobox": "台積電", "content": "晶圓代工公司"}]}
+    async def test_plugin_answers_are_left_out(self):
+        self.fake.extra = {"answers": [{"engine": "plugin: self_info", "answer": "Your IP is: 1.2.3.4"}]}
         result = await self.fetch()
         self.assertEqual(result.answers, [])
 
@@ -397,6 +409,67 @@ class DirectAnswerTests(_FakeSearxngTestCase):
         self.assertEqual(format_web_context_lines([hit], ["1.0 USD = 31.96 TWD"]),
                          ["[答] 1.0 USD = 31.96 TWD", "[1] 標題 — 摘要 <https://n.example/1>"])
         self.assertEqual(format_web_context_lines([hit]), ["[1] 標題 — 摘要 <https://n.example/1>"])
+
+
+
+def wiki_card(title, path, content, **extra):
+    """SearXNG 回的維基摘要，欄位照實測的樣子（`url` 是空的，網址在 `id` 與 `urls`）。"""
+    url = f"https://zh.wikipedia.org/wiki/{quote(path)}"
+    return {"infobox": title, "id": url, "content": content, "urls": [{"title": "Wikipedia", "url": url}],
+            "engine": "wikipedia", "engines": ["wikipedia"], "url": None, "publishedDate": None, **extra}
+
+
+class InfoboxTests(_FakeSearxngTestCase):
+    """維基摘要在回應的 `infoboxes`：每張收成一筆結果、排在最前面；別的引擎回的同一頁併進它。"""
+
+    async def test_a_wiki_card_becomes_the_first_result(self):
+        self.fake.extra = {"infoboxes": [wiki_card("鳴潮", "鳴潮", "《鳴潮》是開放世界動作遊戲。")]}
+
+        result = await self.fetch()
+
+        self.assertEqual([(r.title, r.url, r.snippet, r.engine) for r in result.results], [
+            ("鳴潮", "https://zh.wikipedia.org/wiki/%E9%B3%B4%E6%BD%AE", "《鳴潮》是開放世界動作遊戲。", "wikipedia"),
+            ("標題", "https://n.example/1", "摘要", "bing")])
+        self.assertEqual(result.answers, [], "是一筆結果，不是直接答案")
+
+    async def test_the_same_page_from_another_engine_keeps_the_card(self):
+        card = wiki_card("白銀之城", "白銀之城", "《白銀之城》是偵探開放世界動作遊戲。" * 40)
+        same_page = {"url": "http://zh.wikipedia.org/wiki/白銀之城/", "title": "白銀之城 - 维基百科", "content": "截短的摘要",
+                     "engine": "yahoo", "publishedDate": "2026-12-16T08:00:00"}
+        other = {"url": "https://forum.example/b", "title": "討論板", "content": "b", "engine": "yahoo"}
+        self.fake.extra = {"results": [same_page, other], "infoboxes": [card]}
+
+        result = await self.fetch()
+
+        self.assertEqual([r.url for r in result.results],
+                         ["https://zh.wikipedia.org/wiki/%E7%99%BD%E9%8A%80%E4%B9%8B%E5%9F%8E", "https://forum.example/b"])
+        first = result.results[0]
+        self.assertEqual((first.title, first.engine), ("白銀之城", "wikipedia"))
+        self.assertTrue(first.snippet.startswith("《白銀之城》"), "留摘要的開頭一段，不換成那個引擎截短的")
+        self.assertEqual(len(first.snippet), 400, "跟其他結果截一樣長")
+        self.assertEqual(first.published_date, "2026-12-16T08:00:00", "缺的日期照樣從同一頁補")
+
+    async def test_the_card_takes_a_place_in_the_top_k(self):
+        self.fake.extra = {"infoboxes": [wiki_card("台積電", "台積電", "晶圓代工公司")]}
+
+        result = await self.fetch(limit=1)
+
+        self.assertEqual([r.engine for r in result.results], ["wikipedia"])
+
+    async def test_cards_without_a_page_are_skipped(self):
+        no_id = {**wiki_card("水星", "水星", "太陽系的行星"), "id": None}
+        self.fake.extra = {"infoboxes": [
+            {**wiki_card("無網址", "x", "內容"), "id": "無網址", "urls": []},
+            {**wiki_card("", "空的", ""), "infobox": "", "content": ""},
+            no_id,
+            "不是物件",
+        ]}
+
+        result = await self.fetch()
+
+        self.assertEqual([r.url for r in result.results],
+                         ["https://zh.wikipedia.org/wiki/%E6%B0%B4%E6%98%9F", "https://n.example/1"],
+                         "沒有 id 時拿 urls 的網址；沒網址的、沒名稱也沒內容的不收")
 
 
 if __name__ == "__main__":
