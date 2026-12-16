@@ -24,10 +24,11 @@
     `add_event_sources(event_id, urls, entity_ids=)`（併進去的來源與人物）。
   - 本地補寫的草稿：`pending_drafts(limit=)` → `Draft`（還待確認的本地草稿，晚上交給線上模型重查）、
     `confirm_draft(sense_id, sense, evidence, promote=)`（重查後改寫那一條、寫佐證，通過就升可信；不是待確認的本地草稿就不動）。
-  - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=, retry_days=)` → `DueSense`（夜間寫的可信詞義、照類別的
-    天數到期要重查；已經結束的不排、重查沒過的隔幾天）、`mark_rechecked(sense_id)`（重查沒過：詞義不動、記下重查過了）、
-    `supersede_sense(old_id, sense, evidence, ends_on=)` → 新詞義的 id 或 None（意思變了：舊的記結束日、還是可信，新的照
-    升級那條寫，同一個交易）、`refresh_heat(since=, events_since=)`（詞義與事件的熱度＝這段時間候選紀錄裡講到的人數）。
+  - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=, retry_days=, hot_people=, hot_days=)` → `DueSense`
+    （夜間寫的可信詞義、照類別的天數到期要重查；熱門的提早、已經結束的不排、重查沒過的隔幾天）、`mark_rechecked(sense_id)`
+    （重查沒過：詞義不動、記下重查過了）、`supersede_sense(old_id, sense, evidence, ends_on=)` → 新詞義的 id 或 None（意思變了：
+    舊的記結束日、還是可信，新的照升級那條寫，同一個交易）、`refresh_heat(since=, events_since=, guild_id=, readable=,
+    timeout_seconds=)`（詞義的熱度＝這段時間一般聊天裡講到的人數，事件的＝候選紀錄裡講到的人數）。
   - 候選：`add_sightings(sightings)` → 新寫進幾筆（`Sighting`：白天看到一次候選詞一列；同一個來源、同一則訊息、同一個詞
     只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, now=, not_worth_days=,
     not_found_days=, samples=)` → `Candidate`（晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的、還有本地草稿等重查的、
@@ -319,8 +320,9 @@ _SQL_CONFIRM_DRAFT = ("UPDATE knowledge.senses SET meaning = %s, group_usage = %
                       " first_seen = %s, event_date = %s, active_from = %s, active_to = %s, event_id = %s,"
                       " source = 'nightly', updated_at = now()"
                       " WHERE id = %s AND status = 'pending' AND source = 'local'")
-# 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數；已經結束的（`active_to` 在今天以前：
-# 被新意思取代的舊意思、過了期間的活動）是歷史，不重查；重查沒過的隔 `retry_days` 天才再排。從最久沒驗證的開始
+# 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數（熱門的取類別天數與 `hot_days` 小的那個）；
+# 已經結束的（`active_to` 在今天以前：被新意思取代的舊意思、過了期間的活動）是歷史，不重查；重查沒過的隔 `retry_days` 天
+# 才再排。從最久沒驗證的開始
 _SQL_SENSES_DUE = """
 SELECT s.id, t.id, t.term, t.kind, s.meaning, s.group_usage, s.category, s.verified_at,
        COALESCE(array_agg(DISTINCT a.alias) FILTER (WHERE a.alias IS NOT NULL), '{}')
@@ -329,8 +331,10 @@ LEFT JOIN knowledge.aliases a ON a.term_id = t.id
 WHERE s.status = 'trusted' AND s.source <> 'manual'
   AND (s.active_to IS NULL OR s.active_to >= %(today)s)
   AND (s.rechecked_at IS NULL OR s.rechecked_at < %(now)s - make_interval(days => %(retry_days)s))
-  AND COALESCE(s.verified_at, s.created_at)
-      < %(now)s - make_interval(days => COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s))
+  AND COALESCE(s.verified_at, s.created_at) < %(now)s - make_interval(days => CASE
+        WHEN s.heat >= %(hot_people)s
+          THEN LEAST(COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s), %(hot_days)s)
+        ELSE COALESCE((%(ttl)s::jsonb ->> s.category)::int, %(default_days)s) END)
 GROUP BY s.id, t.id ORDER BY COALESCE(s.verified_at, s.created_at), s.id LIMIT %(limit)s
 """
 # 到期重查沒過（查不到、拿不準、佐證沒過）：詞義不動，只記這次重查過了
@@ -339,20 +343,35 @@ _SQL_MARK_RECHECKED = ("UPDATE knowledge.senses SET rechecked_at = now(), update
 # 意思變了：舊的那條記結束的日期（還是可信，當歷史）；只動還是可信的夜間詞義（重查途中被群主退回的、手寫的不動）
 _SQL_END_SENSE = ("UPDATE knowledge.senses SET active_to = %s, updated_at = now()"
                   " WHERE id = %s AND status = 'trusted' AND source <> 'manual'")
-# 熱度＝這段時間候選紀錄裡講到的人數。詞義：詞或別名；事件：它的人物（名字、別名）或連到它的可信詞
-_SQL_SENSE_HEAT = """
-UPDATE knowledge.senses s SET heat = h.people
-FROM (
-  SELECT se.id, count(DISTINCT si.author_id) AS people
+# 詞義的熱度＝這段時間一般聊天（原始訊息表）裡講到這個詞或別名的人數：只算主伺服器、讀得到的頻道（`readable`：頻道或
+# 討論串本身的 id，呼叫端照夜間不讀的清單算好）、沒被刪的。英數的寫法前後要是字界（不然「TES」連 test 都算），其他照
+# 子字串。先用 strpos 篩，只有篩到的才跑正規式；一句掃完這段時間的訊息，不是一個詞一句
+_SQL_SENSE_HEAT = r"""
+WITH words AS (
+  SELECT DISTINCT se.id AS sense_id, lower(w.word) AS word,
+         CASE WHEN w.word ~ '^[ -~]+$'
+              THEN '(^|[^a-z0-9])' || regexp_replace(lower(w.word), '([^a-z0-9 ])', '\\\1', 'g') || '($|[^a-z0-9])'
+         END AS pattern
   FROM knowledge.senses se JOIN knowledge.terms t ON t.id = se.term_id
-  LEFT JOIN knowledge.aliases a ON a.term_id = t.id
-  LEFT JOIN knowledge.sightings si ON si.seen_on >= %(since)s
-    AND (si.term_key = lower(t.term) OR si.term_key = lower(a.alias))
-  WHERE se.status = 'trusted'
-  GROUP BY se.id
-) h
+  CROSS JOIN LATERAL (SELECT t.term UNION SELECT a.alias FROM knowledge.aliases a WHERE a.term_id = t.id) AS w(word)
+  WHERE se.status = 'trusted' AND w.word <> ''
+),
+said AS (
+  SELECT m.author_id, lower(m.content) AS content FROM discord_messages_raw m
+  WHERE m.created_at >= %(since)s AND m.guild_id = %(guild_id)s AND NOT COALESCE(m.is_deleted, false) AND m.content <> ''
+    AND COALESCE(m.thread_id, m.channel_id) = ANY(%(readable)s)
+),
+people AS (
+  SELECT w.sense_id, count(DISTINCT s.author_id) AS people
+  FROM words w JOIN said s ON strpos(s.content, w.word) > 0 AND (w.pattern IS NULL OR s.content ~ w.pattern)
+  GROUP BY w.sense_id
+)
+UPDATE knowledge.senses s SET heat = h.people
+FROM (SELECT x.id, COALESCE(p.people, 0) AS people FROM knowledge.senses x LEFT JOIN people p ON p.sense_id = x.id
+      WHERE x.status = 'trusted') h
 WHERE s.id = h.id AND s.heat IS DISTINCT FROM h.people::double precision
 """
+# 事件的熱度＝這段時間候選紀錄裡講到的人數：它的人物（名字、別名）或連到它的可信詞
 _SQL_EVENT_HEAT = """
 UPDATE knowledge.events e SET heat = h.people
 FROM (
@@ -726,10 +745,10 @@ class KnowledgeStore(PgStore):
         return True
 
     @_db_errors
-    def senses_due(self, ttl_days: dict[str, int], *, default_days: int, now: datetime, limit: int,
-                   retry_days: int) -> list[DueSense]:
-        """到期要重查的可信詞義（夜間寫的；`ttl_days` 是類別 → 天數，沒列到的用 `default_days`），最久沒驗證的在前。
-        已經結束的不排；重查沒過的（`mark_rechecked`）`retry_days` 天內不排。"""
+    def senses_due(self, ttl_days: dict[str, int], *, default_days: int, now: datetime, limit: int, retry_days: int,
+                   hot_people: int, hot_days: int) -> list[DueSense]:
+        """到期要重查的可信詞義（夜間寫的；`ttl_days` 是類別 → 天數，沒列到的用 `default_days`；熱度到 `hot_people` 人的
+        最多 `hot_days` 天），最久沒驗證的在前。已經結束的不排；重查沒過的（`mark_rechecked`）`retry_days` 天內不排。"""
         import json
 
         self._ensure_tables()
@@ -737,7 +756,8 @@ class KnowledgeStore(PgStore):
             # 結束日是本機的日期：照 `now` 的時區換，不讓資料庫照它自己的時區換（凌晨跑時會差一天）
             cur.execute(_SQL_SENSES_DUE, {"now": now, "today": now.date(), "ttl": json.dumps(dict(ttl_days)),
                                           "default_days": int(default_days),
-                                          "limit": limit, "retry_days": int(retry_days)})
+                                          "limit": limit, "retry_days": int(retry_days), "hot_people": float(hot_people),
+                                          "hot_days": int(hot_days)})
             rows = cur.fetchall()
         return [DueSense(sense_id=int(r[0]), term_id=int(r[1]), term=str(r[2]), kind=str(r[3]), meaning=str(r[4]),
                          group_usage=str(r[5]), category=str(r[6]), verified_at=r[7],
@@ -772,11 +792,16 @@ class KnowledgeStore(PgStore):
         return sense_id
 
     @_db_errors
-    def refresh_heat(self, *, since: date, events_since: date) -> tuple[int, int]:
-        """重算熱度（只改有變的列），回（改了幾條詞義, 幾件事件）。`events_since` 之前的事件不算（舊事件本來就沒人講）。"""
+    def refresh_heat(self, *, since: date, events_since: date, guild_id: int, readable: list[int],
+                     timeout_seconds: float) -> tuple[int, int]:
+        """重算熱度（只改有變的列），回（改了幾條詞義, 幾件事件）。詞義看 `since` 以後主伺服器 `guild_id` 讀得到的頻道
+        （`readable`：頻道或討論串本身的 id）裡講到的人數；事件照舊看候選紀錄，`events_since` 之前的事件不算（舊事件本來就
+        沒人講）。兩句共用 `timeout_seconds` 的時間上限，逾時丟 `KnowledgeStoreError`、什麼都沒改。"""
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_SENSE_HEAT, {"since": since})
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout_seconds * 1000),))
+            cur.execute(_SQL_SENSE_HEAT, {"since": since, "guild_id": str(guild_id),
+                                          "readable": [str(int(i)) for i in readable]})
             senses = max(cur.rowcount, 0)
             cur.execute(_SQL_EVENT_HEAT, {"since": since, "events_since": events_since})
             return senses, max(cur.rowcount, 0)

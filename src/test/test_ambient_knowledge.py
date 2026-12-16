@@ -1298,9 +1298,10 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         from sys_settings.llm_settings import KnowledgeJobSettings
 
         self.settings = KnowledgeJobSettings()
-        channels = {10: SimpleNamespace(type="text", parent_id=None, category_id=None),
-                    11: SimpleNamespace(type="text", parent_id=None, category_id=None)}
-        guild = SimpleNamespace(id=GUILD_ID, owner_id=OWNER, get_channel_or_thread=channels.get, get_channel=channels.get)
+        channels = {10: SimpleNamespace(id=10, type="text", parent_id=None, category_id=None),
+                    11: SimpleNamespace(id=11, type="text", parent_id=None, category_id=None)}
+        guild = SimpleNamespace(id=GUILD_ID, owner_id=OWNER, get_channel_or_thread=channels.get, get_channel=channels.get,
+                                channels=list(channels.values()), threads=[])
         other = SimpleNamespace(id=2, owner_id=5, get_channel_or_thread=channels.get, get_channel=channels.get)
         self.bot = SimpleNamespace(guilds=[other, guild])
         self.rows = {"101": {"guild_id": "1", "content": "何意味 <@555> 這是改過的內容", "author_id": "7", "is_deleted": False},
@@ -1695,6 +1696,25 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         await self.run_evening(named, _Runner())
         self.assertEqual(["not_worth"], named.outcomes, "寫法是群友名字：跟指某位群友一樣算不用寫")
 
+    async def test_heat_counts_readable_channels_and_a_failure_does_not_fail_the_round(self):
+        self.mode = "on"
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        await self.run_evening(store, _Runner(_result(_answer(GOOD_ITEM))))
+        (call,) = [k for n, _a, k in store.calls if n == "refresh_heat"]
+        self.assertEqual((TODAY - timedelta(days=self.settings.heat_days), GUILD_ID, self.settings.heat_timeout_seconds),
+                         (call["since"], call["guild_id"], call["timeout_seconds"]))
+        self.assertEqual([10], call["readable"], "排除的頻道（11）不算")
+
+        class Broken(_NightStore):
+            def refresh_heat(self, **kwargs):
+                raise KnowledgeStoreError("canceling statement due to statement timeout")
+
+        broken = Broken(candidates=[_candidate(samples=self.samples)])
+        with self.assertLogs(ak.logger, "WARNING"):
+            outcome, _ = await self.run_evening(broken, _Runner(_result(_answer(GOOD_ITEM))))
+        self.assertEqual("done", outcome.status, "熱度算不成不讓這一輪失敗")
+        self.assertIn("失敗", broken.finished["detail"]["heat"])
+
     async def test_rich_nights_look_back_longer_and_recheck_due_senses(self):
         s = self.settings
         self.mode = "on"
@@ -1708,7 +1728,8 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((NOW, s.skip_not_worth_days, s.skip_not_found_days),
                              (call["now"], call["not_worth_days"], call["not_found_days"]), "查過沒寫的間隔照設定")
         (due,) = [k for n, _a, k in store.calls if n == "senses_due"]
-        self.assertEqual(s.recheck_skipped_days, due["retry_days"])
+        self.assertEqual((s.recheck_skipped_days, s.hot_people, s.hot_ttl_days),
+                         (due["retry_days"], due["hot_people"], due["hot_days"]))
 
 
 

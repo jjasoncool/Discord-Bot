@@ -57,7 +57,8 @@
   `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；
-  `check_outcome(verdict)`（查過的候選記成寫了、不用寫、查不到哪一種）；`failure_kind(result)`；
+  `check_outcome(verdict)`（查過的候選記成寫了、不用寫、查不到哪一種）；`readable_ids(guild, excluded)`（夜間讀得到的
+  頻道與討論串，熱度用）；`failure_kind(result)`；
   `last_outcomes()`（這個行程裡各種最近一輪）；`round_running()`（早晚或本地補寫正有一輪在跑，唯讀）；
   `job_id_for(kind, run_id, batch=)`（夜間工作的編號）；
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
@@ -117,6 +118,9 @@
 - 到期重查（v）：意思沒變（`changed` 是 same、舊格式沒寫）刷新驗證時間、加新佐證，文字不動；意思變了（changed）寫一條
   新的（今天起、升可信），舊的那條記到昨天結束、不退役（`KnowledgeStore.supersede_sense`，同一個交易）；沒過（skip、
   佐證或內容沒過）詞義不動、記下重查過了，`recheck_skipped_days` 天內不再排到期。手寫的詞不動。
+- 熱度（寫入模式晚上那輪最後算）：近 `heat_days` 天一般聊天（原始訊息表）裡講到這個可信詞或別名的人數，只算主伺服器、
+  讀得到的頻道（`readable_ids`）、沒被刪的；英數照字界、中文照子字串。熱度到 `hot_people` 的到期天數最多 `hot_ttl_days`。
+  事件的熱度照舊看候選紀錄。
 - 早晚與本地補寫同一時間只跑一輪；叫 Hermes 時不拿顯示卡的閘門（Hermes 會回頭打 bot 的端點）。log 只記數量與編號，
   不記引文與題目；網頁佐證的網址只記在 DEBUG（模型寫的網址可能帶群友的名字）。
 - 新聞搜尋與本地補寫的搜尋一次一個、中間隔開：連打會讓搜尋引擎把這台擋掉，白天插話與 /askai 也跟著查不到。
@@ -125,6 +129,8 @@
 - 夜間的程式都放在這一檔（白天比對、收候選、早晚兩輪、驗證、排程、本地補寫），不另開模組。
 - 意思變了時舊的那條不退役、記結束日：幾年前的意思跟現在不同時還查得到、/askai 講得出「以前指什麼」。結束日記昨天、
   新的從今天起，白天照日期挑時同一天只有一條有效。結束了的不再到期重查（是歷史，不會再變）。
+- 熱度交給資料庫的是「讀得到」的頻道清單、不是排除清單：私人討論串、封存的討論串（快取裡找不到）在原始訊息表裡看不出來，
+  只列讀得到的，它們自然不算，跟送出前重讀原文的判斷一樣。熱度算不成（逾時）只記警告，這一輪查好的照算。
 - 到期重查沒過的間隔（`recheck_skipped_days`）跟候選的 `skip_not_found_days` 分開：重查的是白天在帶的可信條目，數量少、
   只在錢多的晚上排，早一點再確認比省錢重要。
 - 一次查詢裡對得上的段都收，不只收最長的一段：她查事實時常把群裡剛講的新詞和幾個描述字放在同一次查詢，只收一段常挑到
@@ -2090,7 +2096,8 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                                  samples=s.rich_samples_per_term)
         if mode == "on":
             due = await asyncio.to_thread(store.senses_due, s.ttl_days_by_category, default_days=s.default_ttl_days,
-                                          now=now, limit=s.recheck_per_night, retry_days=s.recheck_skipped_days)
+                                          now=now, limit=s.recheck_per_night, retry_days=s.recheck_skipped_days,
+                                          hot_people=s.hot_people, hot_days=s.hot_ttl_days)
     drafts = drafts[:quality.max_terms]
     chosen = base[:max(0, quality.max_terms - len(drafts))]
     detail["quality"] = asdict(quality)
@@ -2193,9 +2200,14 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                 break
         remaining = remaining_after
     if mode == "on":
-        heat = await asyncio.to_thread(store.refresh_heat, since=today - timedelta(days=s.heat_days),
-                                       events_since=today - timedelta(days=s.heat_days * 4))
-        detail["heat"] = list(heat)
+        try:
+            heat = await asyncio.to_thread(store.refresh_heat, since=today - timedelta(days=s.heat_days),
+                                           events_since=today - timedelta(days=s.heat_days * 4), guild_id=guild.id,
+                                           readable=readable_ids(guild, excluded), timeout_seconds=s.heat_timeout_seconds)
+            detail["heat"] = list(heat)
+        except KnowledgeStoreError as exc:      # 熱度算不成只影響熱門的提早重查，這一輪查好的照算
+            logger.warning("夜間資料庫：熱度算不成：%s", exc)
+            detail["heat"] = f"失敗：{exc}"[:200]
     if fatal or (failures and len(failures) == batch_no):
         outcome.status = "failed"
         outcome.failure = fatal or failures[-1]
@@ -2218,6 +2230,15 @@ async def _candidates(deps: NightDeps, *, mode: str, days: int, limit: int, samp
     return await asyncio.to_thread(deps.store.candidate_keys, since=now.date() - timedelta(days=days), mode=mode,
                                    limit=limit, samples=samples, now=now, not_worth_days=s.skip_not_worth_days,
                                    not_found_days=s.skip_not_found_days)
+
+
+def readable_ids(guild, excluded: set[int]) -> list[int]:
+    """主伺服器裡夜間讀得到的頻道與討論串 id（`knowledge_channel_excluded` 判斷）。交給資料庫的是「可以讀的」清單、不是
+    排除清單：私人討論串、快取裡找不到的討論串（封存的）在原始訊息表裡看不出來，只列可以讀的，它們自然不算。"""
+    from settings.channel_registry import knowledge_channel_excluded
+
+    ids = {int(c.id) for c in (*getattr(guild, "channels", ()), *getattr(guild, "threads", ()))}
+    return sorted(i for i in ids if not knowledge_channel_excluded(guild, i, excluded))
 
 
 def _budget_alert(outcome: RoundOutcome) -> None:

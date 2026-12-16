@@ -173,9 +173,9 @@ class KnowledgeStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.count_runs(kind, mode=mode, status=status)
         self.assertEqual({}, self.store.samples_for([]))
-        self.store.senses_due({"news": 14}, default_days=90, now=when, limit=3, retry_days=7)
-        self.assertEqual(('{"news": 14}', 7, when.date()),
-                         tuple(self.db.params[-1][k] for k in ("ttl", "retry_days", "today")),
+        self.store.senses_due({"news": 14}, default_days=90, now=when, limit=3, retry_days=7, hot_people=5, hot_days=14)
+        self.assertEqual(('{"news": 14}', 7, 5, 14, when.date()),
+                         tuple(self.db.params[-1][k] for k in ("ttl", "retry_days", "hot_people", "hot_days", "today")),
                          "結束日照本機的日期比，不交給資料庫的時區換")
 
     def test_a_changed_meaning_ends_the_old_sense_and_writes_the_new_one_in_one_go(self):
@@ -193,6 +193,15 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertEqual([ks._SQL_END_SENSE], self.db.statements, "舊的沒改到：新的也不寫")
         self.assertFalse(self.store.mark_rechecked(4))
         self.assertIn("source <> 'manual'", ks._SQL_MARK_RECHECKED)
+
+    def test_heat_reads_the_chat_with_a_time_limit(self):
+        self.store.refresh_heat(since=ks.date(2026, 11, 12), events_since=ks.date(2026, 9, 1), guild_id=1,
+                                readable=[10, 12], timeout_seconds=2.5)
+        statements = self.db.statements[-3:]
+        self.assertEqual(["SET LOCAL statement_timeout = %s", ks._SQL_SENSE_HEAT, ks._SQL_EVENT_HEAT], statements)
+        self.assertEqual((2500,), self.db.params[-3])
+        self.assertEqual({"since": ks.date(2026, 11, 12), "guild_id": "1", "readable": ["10", "12"]}, self.db.params[-2],
+                         "原始訊息表的 id 是字串")
 
     def test_database_errors_become_store_errors(self):
         self.db.fail = True

@@ -5,7 +5,8 @@
   - 手寫的詞與詞義夜間改不動、群主改得動；本地草稿不能直接變可信
   - 退回只改狀態、不刪列；發布清單只有可信的詞義
   - 晚上的候選：排除有結論的與手寫的；同一種模式查過的不再出現，有新紀錄才再上來；判定不用寫、查不到的各自隔幾天
-  - 意思變了：新的一條可信、舊的記結束日也還可信；結束了的、重查沒過的不排進到期重查
+  - 意思變了：新的一條可信、舊的記結束日也還可信；結束了的、重查沒過的、不熱門的不提早到期
+  - 熱度：一般聊天裡讀得到的頻道講到的人數，英數照字界、已刪與別的伺服器不算
   - 白天的候選：同一個來源、同一則、同一個詞只記一次（沒有訊息的也一樣）
   - 照跑不寫做完幾晚只算核對過夠多項的（開寫入前的守門靠它）；重啟時跑中的那輪改成失敗
 
@@ -288,10 +289,16 @@ def main() -> int:
             when = datetime.now(APP_TZ)
 
             def due_ids(ttl, **kw):
-                args = dict(default_days=90, now=when, limit=5, retry_days=7)
+                args = dict(default_days=90, now=when, limit=5, retry_days=7, hot_people=5, hot_days=14)
                 return [d.sense_id for d in store.senses_due(ttl, **dict(args, **kw))]
 
             check("到期要重查的：照類別天數、手寫的不算", due_ids({"anime": 180}) == [written] and due_ids({"anime": 365}) == [])
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET heat = 6 WHERE id = %s", (written,))
+            check("熱門的到期天數取小的", due_ids({"anime": 365}) == [written]
+                  and due_ids({"anime": 365}, hot_people=7) == [])
+            with real, real.cursor() as cur:
+                cur.execute("UPDATE pg_temp.senses SET heat = 0 WHERE id = %s", (written,))
             check("重查沒過：記下來", store.mark_rechecked(written) and due_ids({"anime": 180}) == []
                   and due_ids({"anime": 180}, now=when + timedelta(days=8)) == [written])
             check("手寫的記不了重查", store.mark_rechecked(mine) is False)
@@ -315,18 +322,41 @@ def main() -> int:
             check("舊的已經不是可信的：新的不寫", store.supersede_sense(
                 mine, ks.Sense(term_id=manual, category="news", meaning="x"), [], ends_on=when.date()) is None)
 
-            store.add_sightings([ks.Sighting(term="mygo", origin="asked", seen_on=today, message_id=50, author_id=11),
-                                 ks.Sighting(term="MyGO", origin="asked", seen_on=today, message_id=51, author_id=12),
-                                 ks.Sighting(term="老黃", origin="asked", seen_on=today, message_id=52, author_id=13)])
+            store.add_sightings([ks.Sighting(term="老黃", origin="asked", seen_on=today, message_id=52, author_id=13)])
+            store.add_alias(mygo, "買狗")
+            with real, real.cursor() as cur:
+                # 原始訊息表換成這條連線的暫存表（暫存的分區排在最前面，SQL 不寫分區時讀到的是它）
+                cur.execute("CREATE TEMP TABLE discord_messages_raw (message_id TEXT, guild_id TEXT, channel_id TEXT,"
+                            " thread_id TEXT, author_id TEXT, content TEXT, created_at TIMESTAMPTZ, is_deleted BOOLEAN)")
+                cur.execute("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+                            " WHERE c.oid = 'discord_messages_raw'::regclass")
+                check("熱度讀的是暫存的原始訊息表", cur.fetchone()[0].startswith("pg_temp"))
+                fresh = datetime.combine(today, datetime.min.time(), tzinfo=APP_TZ) + timedelta(hours=12)
+                rows = [("100", None, "21", "MyGO 好聽", fresh, False),
+                        ("100", "200", "22", "超愛mygo", fresh, False),            # 討論串、中文接英數也是字界
+                        ("100", None, "21", "mygo again", fresh, False),          # 同一個人只算一次
+                        ("100", None, "23", "這叫 买狗 還是 買狗", fresh, False),   # 別名
+                        ("100", None, "24", "mygoat 不算", fresh, False),          # 英數要字界
+                        ("300", None, "25", "MyGO", fresh, False),               # 讀不到的頻道
+                        ("100", None, "26", "MyGO", fresh, True),                # 已刪
+                        ("100", None, "27", "MyGO", fresh - timedelta(days=30), False),   # 太舊
+                        ("100", None, "28", "草稿詞也有", fresh, False)]
+                for n, row in enumerate(rows, start=1):
+                    cur.execute("INSERT INTO discord_messages_raw VALUES (%s, '1', %s, %s, %s, %s, %s, %s)", (str(n), *row))
+                cur.execute("INSERT INTO discord_messages_raw VALUES ('10', '2', '100', NULL, '29', 'MyGO', %s, false)",
+                            (fresh,))                                                       # 別的伺服器
             senses_changed, events_changed = store.refresh_heat(since=today - timedelta(days=14),
-                                                                events_since=today - timedelta(days=60))
+                                                                events_since=today - timedelta(days=60), guild_id=1,
+                                                                readable=[100, 200], timeout_seconds=10)
             with real.cursor() as cur:
-                cur.execute("SELECT heat FROM pg_temp.senses WHERE id = %s", (written,))
-                sense_heat = cur.fetchone()[0]
+                cur.execute("SELECT id, heat FROM pg_temp.senses WHERE status = 'trusted' ORDER BY id")
+                heats = dict(cur.fetchall())
                 cur.execute("SELECT heat FROM pg_temp.events WHERE title = '輝達財報'")
                 event_heat = cur.fetchone()[0]
-            check("熱度：講到的人數（詞義看詞與別名、事件看人物的名字與別名）", senses_changed >= 1 and sense_heat >= 2
-                  and event_heat >= 1 and events_changed >= 1)
+            check("熱度：一般聊天裡講到的人數（詞與別名、英數照字界、讀不到的頻道、已刪、太舊、別的伺服器不算）",
+                  heats[written] == 3 and heats[new_sense] == 3 and senses_changed >= 1)
+            check("中文照子字串", heats[draft] == 1)
+            check("事件的熱度照舊看候選紀錄", event_heat >= 1 and events_changed >= 1)
             check("照跑不寫做完幾晚（核對過幾項以上的才算）", store.count_runs("evening", mode="dry_run") == 1
                   and store.count_runs("evening", mode="dry_run", min_checked=8) == 1
                   and store.count_runs("evening", mode="dry_run", min_checked=9) == 0
