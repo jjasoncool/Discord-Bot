@@ -883,6 +883,16 @@ class NightJsonTests(unittest.TestCase):
             self.assertEqual([], missing, f"{path.name} 沒寫到這些欄位")
         self.assertEqual(set(ak._CATEGORY_LABELS), set(ak.Category.__args__), "類別跟中文對照同一組")
 
+    def test_every_kind_keeps_its_group_usage(self):
+        # 公開的詞群裡也常有自己的用法（語氣、放在句子哪裡），要不要寫由工作說明管，讀進來不清
+        usage = "群裡多半拿來自嘲"
+        items = [dict(self.ITEM, ref=f"c{i}", kind=kind, group_usage=usage)
+                 for i, kind in enumerate(("public", "group", "both"), start=1)]
+        items.append({"ref": "c4", "decision": "write", "category": "meme", "meaning": "原意", "group_usage": usage})
+        parsed = ak.parse_night_items(json.dumps({"items": items}, ensure_ascii=False), {"c1", "c2", "c3", "c4"})
+        self.assertEqual({"c1": usage, "c2": usage, "c3": usage, "c4": usage},
+                         {item.ref: item.group_usage for item in parsed.items}, "沒寫 kind 的（當 public）也照收")
+
     def test_a_name_already_written_side_by_side_is_not_changed_again(self):
         """專有名詞的重查：<current> 已經並列寫了同名的、這次沒查到別的，要它填 same（不然每次重查都再取代一次）。"""
         rule = next(line for line in ak.NIGHT_JOB_PATH.read_text(encoding="utf-8").splitlines()
@@ -1218,7 +1228,8 @@ class VerifyTests(unittest.TestCase):
         self.assertTrue(any("網址" in p for p in problems(meaning="問 <@123> 就知道")))
         self.assertTrue(any("網址" in p for p in problems(meaning="寫成 `code`")))
         self.assertTrue(any("名字" in p for p in problems(meaning="糯糯常說的話")))
-        self.assertTrue(any("照抄" in p for p in problems(group_usage="群裡常說今天又是何意味的一天大家都在說這個梗真的很好笑")))
+        self.assertTrue(any("照抄" in p for p in problems(kind="group",
+                                                        group_usage="群裡常說今天又是何意味的一天大家都在說這個梗真的很好笑")))
         self.assertTrue(any("超過" in p for p in problems(meaning="字" * (self.settings.meaning_max_chars + 1))))
         self.assertTrue(any("沒有解釋" in p for p in problems(meaning="")))
         clash = ak.content_problems(_night_item(aliases=["老黃"]), settings=self.settings, member_parts=parts,
@@ -1953,6 +1964,14 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
                          (due["retry_days"], due["hot_people"], due["hot_days"], due["steady"]),
                          "專有名詞不照熱度提早")
 
+    async def test_a_public_terms_group_usage_is_written_and_recorded(self):
+        self.mode = "on"
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, group_usage="群裡多半拿來自嘲")))))
+        (write,) = [c for c in store.calls if c[0] == "write_sense"]
+        self.assertEqual("群裡多半拿來自嘲", write[1][0].group_usage)
+        self.assertEqual("群裡多半拿來自嘲", store.finished["detail"]["items"][0]["usage"], "執行紀錄記的跟寫進去的一樣")
+
     async def test_a_proper_noun_someone_asked_about_is_rechecked_on_a_rich_night(self):
         from llm.storage.knowledge_store import DueSense
         self.mode = "on"
@@ -2379,6 +2398,13 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, written)
         self.assertEqual("on", store.calls[[n for n, *_ in store.calls].index("start_run")][2]["mode"])
         self.assertEqual(1, len([c for c in store.calls if c[0] == "write_sense"]))
+
+    async def test_a_public_draft_keeps_its_group_usage(self):
+        store = self.store()
+        self.assertEqual(1, await self.draft(store, self.llm(dict(GOOD_ITEM, group_usage="群裡多半拿來自嘲"))))
+        (write,) = [c for c in store.calls if c[0] == "write_sense"]
+        self.assertEqual("群裡多半拿來自嘲", write[1][0].group_usage)
+        self.assertEqual("群裡多半拿來自嘲", store.finished["detail"]["items"][0]["usage"])
 
     async def test_dry_run_writes_no_draft(self):
         self.switch.knowledge_mode = "dry_run"
