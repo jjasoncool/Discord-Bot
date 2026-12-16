@@ -18,6 +18,8 @@
 規則：
 - 服務壞掉（`service_broken`）只有這一份判斷：連不上、逾時、回錯，或這次要用的引擎全都沒回應（被擋的引擎全擋時照樣送，
   所以也落在這裡）；有結果或直接答案就不算，引擎都回了卻查不到也不算。Claude 網搜備援只在這種時候用。
+  只認條目名稱的引擎（`_TITLE_ONLY_ENGINES`：維基）不算數：其他引擎全沒回應時只拿到它的一筆也算壞了，
+  其他引擎全被擋時也不會只送它。
 - 壞的原因看起來是一時的（`worth_retry`：逾時、連不上、5xx、有引擎只是慢）時由 `search.search_web` 隔幾秒重查一次：
   逾時的引擎會被 SearXNG 暫停幾秒，馬上重查一定又沒回應（秒數見 `AskAIWebSettings.retry_delay_seconds`）。
 - 網路搜尋（這個資料夾）的 log：INFO、WARNING 只記筆數、耗時、引擎狀態、原因，查詢字另記一行 DEBUG；出錯時只記例外的
@@ -31,8 +33,11 @@
   「對方擋了我們」的記一行 WARNING，接下來 `blocked_engine_cooldown_seconds` 先不問它：只記 0 筆的話，引擎被擋幾個小時
   都看不出來；逾時這類一時的不暫避。
 - 直接答案：匯率、天氣引擎的答案在回應的 `answers`、不在 `results`，整理成一行行文字放 `WebRetrievalOutcome.answers`。
-  SearXNG 外掛產生的答案不收（查詢以 ip 開頭時 self_info 會回主機 IP）。`infoboxes`（維基摘要）只有 wikipedia 引擎給，
-  我們指定的引擎裡沒有它，不讀。
+  SearXNG 外掛產生的答案不收（查詢以 ip 開頭時 self_info 會回主機 IP）。
+- 維基摘要：wikipedia 引擎把整串查詢字當條目名稱讀那個條目的開頭一段，放在回應的 `infoboxes`、不在 `results`。
+  每張換成一筆結果（條目網址、條目名稱、開頭一段）排在最前面：名稱對上才有，最直接回答「這是什麼」；排前面，別的引擎
+  回的同一頁（`url_key` 相同）併進來時留下的是這段較完整的開頭。維基的 `/wiki/`、`/zh-tw/`、手機版網址 `url_key` 不當成
+  同一頁，會各佔一筆。名稱對上的不一定是聊天裡講的意思（流行語可能對到字面意思的條目），交給模型跟其他結果一起看。
 - Yahoo 的日期：Yahoo 不給日期欄，日期寫在摘要開頭（「Nov 20, 2026 · …」「5 days ago · …」）。有 Yahoo 參與、
   SearXNG 又沒給日期的結果，從摘要開頭讀出日期當結果的日期、摘要拿掉那一段；相對時間照現在的時刻往回算。
   讀不懂的照原樣、當成沒有日期。
@@ -68,6 +73,8 @@ _blocked_until: dict[str, float] = {}
 #: 這些原因代表對方擋了我們，不是一時連不上（逾時、連線錯誤照常重試）。SearXNG 自己暫停的會寫「Suspended: 原因」
 #: ——逾時、HTTP 錯誤也會被它暫停幾秒（Suspended: timeout），所以看原因本身，不能看到 Suspended 就算被擋
 _BLOCK_MARKERS = ("captcha", "too many requests", "access denied")
+#: 只在查詢字剛好是條目名稱時才回東西的引擎：不是全文搜尋，它回了不代表這次查得成
+_TITLE_ONLY_ENGINES = frozenset({"wikipedia"})
 
 
 def _error_kind(exc: BaseException) -> str:
@@ -82,12 +89,13 @@ def _error_kind(exc: BaseException) -> str:
 
 
 def _usable_engines(engines: str) -> tuple[str, list[str]]:
-    """拿掉還在暫避的引擎，回傳 (要送的 engines, 這次略過的)。全被擋時照原樣送：總比不查好，也讓 SearXNG 回報最新狀況。"""
+    """拿掉還在暫避的引擎，回傳 (要送的 engines, 這次略過的)。全被擋時照原樣送：總比不查好，也讓 SearXNG 回報最新狀況。
+    只剩只認條目名稱的引擎也算全被擋：只送它的話，它一回應就算查得成、輪不到備援。"""
     names = [name.strip() for name in engines.split(",") if name.strip()]
     now = time.monotonic()
     skipped = [name for name in names if _blocked_until.get(name, 0.0) > now]
     usable = [name for name in names if name not in skipped]
-    if not usable:
+    if not set(usable) - _TITLE_ONLY_ENGINES:
         return engines, []
     return ",".join(usable), skipped
 
@@ -113,29 +121,34 @@ def _note_unresponsive(items: Any, settings: Any, log: logging.Logger) -> list[l
 
 
 def service_broken(outcome: "WebRetrievalOutcome") -> str | None:
-    """SearXNG 這次是不是壞了（不是查不到）：回原因，沒壞回 None。"""
-    if outcome.results or outcome.answers:
+    """SearXNG 這次是不是壞了（不是查不到）：回原因，沒壞回 None。只認條目名稱的引擎（`_TITLE_ONLY_ENGINES`）給的結果
+    與它有沒有回應都不算數，只指定了它的時候才看它。"""
+    if outcome.answers or any(result.engine not in _TITLE_ONLY_ENGINES for result in outcome.results):
         return None
     meta = outcome.meta or {}
     if meta.get("error"):
         return str(meta["error"])
     engines = {name.strip() for name in str(meta.get("engines") or "").split(",") if name.strip()}
     silent = {str(item[0]) for item in meta.get("unresponsive_engines") or [] if item}
-    if engines and engines <= silent:
+    counted = engines - _TITLE_ONLY_ENGINES or engines
+    if counted and counted <= silent:
         return "引擎全沒回應"
     return None
 
 
 def worth_retry(outcome: "WebRetrievalOutcome") -> bool:
     """壞了（`service_broken`）而且可能是一時的：逾時、連不上、SearXNG 回 5xx，或沒回應的引擎裡有不是被擋的。
-    SearXNG 回 4xx、要用的引擎全被擋（真人驗證、限流、拒絕存取）時再問一次也一樣，不重試。"""
+    SearXNG 回 4xx、要用的引擎全被擋（真人驗證、限流、拒絕存取）時再問一次也一樣，不重試；只認條目名稱的引擎
+    只是慢也不算（重查時其他引擎還是被擋）。"""
     if service_broken(outcome) is None:
         return False
     meta = outcome.meta or {}
     error = str(meta.get("error") or "")
     if error:
         return not error.startswith("http_4")
-    reasons = [str(item[1]).lower() if len(item) > 1 else "" for item in meta.get("unresponsive_engines") or [] if item]
+    silent = [item for item in meta.get("unresponsive_engines") or [] if item]
+    counted = [item for item in silent if str(item[0]) not in _TITLE_ONLY_ENGINES] or silent
+    reasons = [str(item[1]).lower() if len(item) > 1 else "" for item in counted]
     return any(not any(marker in reason for marker in _BLOCK_MARKERS) for reason in reasons)
 
 
@@ -237,6 +250,30 @@ def _engines_of(item: dict[str, Any]) -> set[str]:
     found = {str(name) for name in names} if isinstance(names, list) else set()
     if item.get("engine"):
         found.add(str(item["engine"]))
+    return found
+
+
+#: 每筆結果的標題、摘要最多幾個字（一般結果與維基摘要同一套）
+_TITLE_CHARS = 160
+_SNIPPET_CHARS = 400
+
+
+def _infobox_results(data: dict[str, Any]) -> list[WebResult]:
+    """`infoboxes`（維基摘要）→ 每張一筆結果：網址是條目網址（`id`，沒有就拿 `urls` 的第一個）、標題是條目名稱、
+    摘要是條目開頭一段。沒有網址，或名稱與內容都沒有的跳過。"""
+    found: list[WebResult] = []
+    for box in data.get("infoboxes") or []:
+        if not isinstance(box, dict):
+            continue
+        links = [box.get("id"), *(link.get("url") for link in box.get("urls") or [] if isinstance(link, dict))]
+        url = next((link.strip() for link in links
+                    if isinstance(link, str) and link.strip().startswith(("https://", "http://"))), "")
+        title = str(box.get("infobox") or "").strip()
+        snippet = str(box.get("content") or "").strip()
+        if not url or not (title or snippet):
+            continue
+        found.append(WebResult(title=title[:_TITLE_CHARS], url=url, snippet=snippet[:_SNIPPET_CHARS],
+                               engine=str(box.get("engine") or "").strip()))
     return found
 
 
@@ -428,7 +465,8 @@ async def fetch_web_results(
     answers = _render_answers(data) if isinstance(data, dict) else []
     meta["answer_count"] = len(answers)
     raw_results = data.get("results", []) if isinstance(data, dict) else []
-    candidates: list[WebResult] = []
+    # 維基摘要排最前面（理由見模組說明）
+    candidates: list[WebResult] = _infobox_results(data) if isinstance(data, dict) else []
 
     now = _now()
     for item in raw_results:
@@ -447,9 +485,9 @@ async def fetch_web_results(
             continue
         candidates.append(
             WebResult(
-                title=title[:160],
+                title=title[:_TITLE_CHARS],
                 url=url,
-                snippet=snippet[:400],
+                snippet=snippet[:_SNIPPET_CHARS],
                 engine=engine,
                 published_date=published,
             )

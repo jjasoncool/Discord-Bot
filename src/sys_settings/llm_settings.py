@@ -786,8 +786,11 @@ class AskAIWebSettings(BaseSettings):
     )
     # 明確指定 engines 會繞過 SearXNG 的 disabled 設定，死掉的引擎要在這裡拿掉才有效。
     # 名單依 24 小時穩定度測試收斂：yahoo 72 次全查得到、全對題；duckduckgo 97%（偶爾真人驗證）。
-    # bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；yandex 查得到但也回過成人網站
-    default_engines: str = "yahoo,duckduckgo"
+    # bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；yandex 查得到但也回過成人網站。
+    # wikipedia 只在整串查詢字剛好是條目名稱時回那個條目的開頭一段（排在結果最前面），多個詞、沒有條目的詞都不回東西，
+    # 不會混進一堆無關結果；它不是全文搜尋，SearXNG 算不算壞了只看另外兩個。要 config/searxng/settings.yml 填了聯絡網址
+    # 才載得進來。新聞、天氣、匯率的引擎不加（新聞結果太少時換這組補查，那時會一起問到它）
+    default_engines: str = "yahoo,duckduckgo,wikipedia"
     # 新聞兩路同時查（怎麼合併見 search._search_news）：新聞引擎不限時間（duckduckgo news 全附日期、七成是一週內的）；
     # 一般引擎限最近一個月，補新聞引擎查不到或逾時的題目，Yahoo 的日期從摘要開頭讀，合起來照日期新到舊排。
     # bing news 不給日期、常解析失敗（一個月內 4 次），reuters 升級後回 401，都拿掉；空字串＝只查新聞引擎

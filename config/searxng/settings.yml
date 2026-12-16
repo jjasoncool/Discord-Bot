@@ -7,6 +7,11 @@
 # 改了要重啟 searxng 才生效。
 use_default_settings: true
 
+general:
+  # 維基百科、Wikidata、OpenStreetMap 的引擎要填聯絡網址才會載入：Wikimedia 要求自動程式表明身分、留聯絡方式。
+  # 填公開的 GitHub 個人頁，不填 email
+  contact_url: "https://github.com/jjasoncool/"
+
 search:
   # 瀏覽器介面不自動補字：補字會去問 duckduckgo，同一個出口連發容易被它要真人驗證，bot 的查詢跟著被擋
   autocomplete: ""

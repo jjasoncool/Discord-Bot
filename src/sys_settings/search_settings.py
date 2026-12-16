@@ -56,6 +56,11 @@ class SearchSettings(BaseSettings):
     #: 網址裡有群友名字或識別碼時（`member_names.url_names_member`）：record＝照讀、記一行 log（先看一陣子會擋掉哪些網址）；
     #: block＝不讀。和 /askai 查詢字的 `AskAIWebSettings.name_check` 分開：網址和查詢字誤中的樣子不同，各自決定
     webpage_name_check: Literal["record", "block"] = "record"
+    #: 維基百科、萌娘百科、Fandom 改讀它們的 API 時，識別字串裡的聯絡網址：Wikimedia 要自動程式表明身分、留聯絡方式。
+    #: SearXNG 的 `config/searxng/settings.yml`（`general.contact_url`）另有一份，換的話兩邊一起換
+    webpage_contact_url: str = "https://github.com/jjasoncool/"
+    #: 同一個行程對這幾個站各自最多同時開幾個連線（Wikimedia 要自動程式別同時連太多；bot 與 search-mcp 各算各的）
+    wiki_max_connections: int = 2
 
     # ---------- 向量（語意）搜尋：P3 ----------
     # 開關在 settings/switches.json 的 search_vector_mode（改了就生效）；這裡只放細項參數

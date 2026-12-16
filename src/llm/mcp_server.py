@@ -286,7 +286,7 @@ async def internet_search(query: str, kind: str = "general", ctx: Optional[Conte
 
 #: 抓不到時給模型的話（`safe_fetch.Fetched.kind` → 原因）
 _UNREADABLE = {
-    "refused": "這個網址不讀（不是公開網路上的 http、https 網址，或轉址到不能連的地方、轉址太多次）",
+    "refused": "這個網址不讀（不是公開網路上的 http、https 網址、轉址到不能連的地方或轉址太多次，或網站拒絕給內容）",
     "gone": "對方說沒有這一頁或不給看",
     "retry": "這次讀不到（逾時、連不上或對方忙），可以晚點再試一次",
     "too_big": "網頁太大",
