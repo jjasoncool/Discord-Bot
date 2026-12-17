@@ -2523,6 +2523,57 @@ class PassFlowTests(unittest.TestCase):
                 self.assertEqual(1, self._sent(msg))
                 self.assertEqual("reply", self.debug_writes[-1]["outcome"])
 
+    # ── 回答只是一個括號標記：不送 ──
+    def test_a_bracketed_pass_with_more_words_is_keeping_quiet(self):
+        for reply in ("[PASS]", "[I PASS]", "[pass this round]", "#1\n[I PASS]"):
+            for how in ({}, {"directed": True}):
+                with self.subTest(reply=reply, **how):
+                    self._fresh_round()
+                    self._model_says(reply)
+                    msg = _message()
+                    with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                        self._run(msg, **how)
+                    self.assertEqual(0, self._sent(msg))
+                    self.assertEqual("pass", self.debug_writes[-1]["outcome"])
+                    self.assertFalse(any("整則不送" in line for line in logs.output), "她自己不開口，不記不送的原因")
+        self.record_interaction.assert_not_awaited()
+
+    def test_a_reply_that_is_only_a_bracketed_note_is_not_sent(self):
+        for reply in ("[System: Empty message content sanitised to satisfy protocol]",
+                      "[I'll follow these instructions.]", "#1\n［系統提示］"):
+            for how in ({}, {"directed": True}):
+                with self.subTest(reply=reply[:20], **how):
+                    self._fresh_round()
+                    self._model_says(reply)
+                    msg = _message()
+                    with self.assertLogs(ambient_reply.logger, "INFO") as logs:
+                        self._run(msg, **how)
+                    self.assertEqual(0, self._sent(msg))
+                    self.assertEqual("pass", self.debug_writes[-1]["outcome"])
+                    self.assertTrue(any("只是一個括號標記" in line and "trace=amb-" in line for line in logs.output))
+        self.record_interaction.assert_not_awaited()
+
+    def test_the_insult_marker_is_still_an_insult(self):
+        react = mock.AsyncMock()
+        self._model_says("[INSULT]")
+        msg = _message()
+        with mock.patch.object(ambient_reply, "_react_to_insult", react):
+            self._run(msg, directed=True)
+        react.assert_awaited_once()
+        self.assertEqual("insult", self.debug_writes[-1]["outcome"])
+        self.assertEqual(0, self._sent(msg))
+
+    def test_brackets_with_something_to_say_are_sent(self):
+        for reply in ("[#1]\n這關我直接 pass 掉，打不過", "這關我直接 pass 掉", "（輕笑）", "這招可以 (bypass) 判定",
+                      "[笑] 好啦我認輸 [攤手]", "[小聲]\n其實我也想抽"):
+            with self.subTest(reply=reply):
+                self._fresh_round()
+                self._model_says(reply)
+                msg = _message()
+                self._run(msg)
+                self.assertEqual(1, self._sent(msg))
+                self.assertEqual("reply", self.debug_writes[-1]["outcome"])
+
     def test_people_mentioned_are_on_the_name_check_list(self):
         msg = _message(f"<@{EARLIER_AUTHOR}> 生日幾號")
         with mock.patch.object(ambient_search, "prepare", mock.AsyncMock(return_value=None)) as prepare:
@@ -2685,7 +2736,8 @@ class PassFlowTests(unittest.TestCase):
                         "I'll reply instead of [PASS].",
                         "這題大家都在問，不要 [PASS]。",
                         "Should I just [PASS]?",
-                        "Final answer: [PASS]. Wait, actually he asked everyone. I'll answer."):
+                        "Final answer: [PASS]. Wait, actually he asked everyone. I'll answer.",
+                        "He asked me directly, so I answer him (not pass)."):
             with self.subTest(thought=thought[:30]):
                 self._fresh_round()
                 self._model_thinks(thought)

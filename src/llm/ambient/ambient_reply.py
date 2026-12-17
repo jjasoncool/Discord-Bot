@@ -1677,9 +1677,14 @@ def _parse_line_choice(text: str) -> tuple[Optional[int], str]:
     return (choice, rest)
 
 
-# 沉默哨符的寬鬆比對：大小寫、全形括號、圓括號都吃。漏判一次的代價是把 [Pass] 當成
-# 正常回覆送進頻道（2026-08-15 實際發生過：74 次 [PASS] 裡混進一次 [Pass]）。
-_PASS_SENTINEL_RE = re.compile(r"[\[\［(]\s*pass\s*[\]\］)]", re.IGNORECASE)
+# 沉默哨符的寬鬆比對：方括號、全形方括號、圓括號裡同一行 40 字內有 pass 這個字就算，大小寫不拘。
+# 漏判一次就是把標記當成回覆送進頻道（[Pass]、[I PASS] 都貼出去過）；前後緊接英文字母的（bypass、passive）不算，
+# 緊接中文的照算（[先pass]）。
+_PASS_SENTINEL_RE = re.compile(
+    r"[\[\［(](?=[^\[\]［］()\n]{0,40}[\]\］)])[^\[\]［］()\n]*?(?<![a-z])pass(?![a-z])[^\[\]［］()\n]*[\]\］)]",
+    re.IGNORECASE)
+# 思考裡只認括號裡就只有 pass 的記號：否定與條件是在記號外面找的，寬鬆版會把「(not pass)」整段吞成記號
+_THOUGHT_PASS_MARK_RE = re.compile(r"[\[\［(]\s*pass\s*[\]\］)]", re.IGNORECASE)
 
 
 def _is_silence(reply: str, sentinel: str) -> bool:
@@ -1713,9 +1718,9 @@ def _thought_settles_on_pass(thought: str) -> bool:
     """這次回應的思考，最後想好的是不是不開口（[PASS]）。
 
     模型偶爾在思考裡想好不開口，輸出卻寫了一句話（照抄規則的「[I'll follow these instructions.]」、或想到一半的草稿），
-    只看輸出就會貼進群裡。判斷刻意保守，只認想完的結論：最後一個記號（同 `_PASS_SENTINEL_RE`）要離結尾
+    只看輸出就會貼進群裡。判斷刻意保守，只認想完的結論：最後一個記號（`_THOUGHT_PASS_MARK_RE`）要離結尾
     `_THOUGHT_PASS_TAIL_CHARS` 字內、那一句不是問句、同一句裡沒有否定或條件、記號後面沒有改主意的字。"""
-    marks = list(_PASS_SENTINEL_RE.finditer(thought or ""))
+    marks = list(_THOUGHT_PASS_MARK_RE.finditer(thought or ""))
     if not marks:
         return False
     mark = marks[-1]
@@ -2223,7 +2228,12 @@ _QUIET_REASONS = {
     "redraft": "回答寫了兩版（改稿過程一起寫出來），整則不送",
     "insult_mention": "回答夾著 [INSULT] 標記，整則不送",
     "thought": "思考的結論是不開口、回答卻寫了話，整則不送",
+    "bracket_only": "回答整則只是一個括號標記，整則不送",
 }
+
+#: 整則一行、被一對方括號包住：是標記或後設的話（[System: …]、[I'll follow these instructions.]），不是要講的話。
+#: 整行全形圓括號是動作描述（「（輕笑）」），不算
+_BRACKET_ONLY_RE = re.compile(r"[\[［][^\[\]［］\n]*[\]］]")
 
 
 def _judge(raw_reply: str, reply: str, thought: str, *, error_kind: Optional[str], directed: bool,
@@ -2253,6 +2263,9 @@ def _judge(raw_reply: str, reply: str, thought: str, *, error_kind: Optional[str
         return "pass", "insult_mention"   # 標記夾在文字裡：拿不定主意 → 不送、不按表情、不記仇
     if (not directed or followup) and not thought_cut_by_budget(thought) and _thought_settles_on_pass(thought):
         return "pass", "thought"
+    if _BRACKET_ONLY_RE.fullmatch(reply.strip()):
+        # 排在 [INSULT] 之後：那個標記要照舊判成被罵；排在思考之後：兩條都中時記思考那條。被點名也不送，那段字不能貼進群裡
+        return "pass", "bracket_only"
     return "reply", ""
 
 

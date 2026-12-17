@@ -157,7 +157,7 @@ def chinese_draft(reply: str, thought: str) -> Optional[bool]:
 
 #: `ambient_reply._judge` 不送的原因 → 結果欄的寫法
 _QUIET = {"thought": "pass(照思考)", "tool_text": "pass(工具呼叫原文)", "truncated": "pass(被截斷)",
-          "redraft": "pass(寫了兩版)", "insult_mention": "pass(夾著 [INSULT])"}
+          "redraft": "pass(寫了兩版)", "insult_mention": "pass(夾著 [INSULT])", "bracket_only": "pass(只有括號標記)"}
 
 
 def judge(content: str, thought: str, *, spontaneous: bool) -> tuple[str, str]:
