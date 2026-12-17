@@ -28,7 +28,7 @@ SRC_DIR = os.path.dirname(HERE)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
+import test  # noqa: E402,F401  先載入單測隔離設定，避免專案模組先讀到正式路徑
 from llm.preprocess.chat_line import ASKAI_ANSWER_LINE, ASKAI_QUESTION_LINE  # noqa: E402
 from llm.retrievers import context_retriever as cr  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
