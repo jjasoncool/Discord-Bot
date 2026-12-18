@@ -148,8 +148,14 @@ services:
       - NOTIFY_BOT_URL=http://discord-bot:5000
       - NOTIFY_SEARCH_RELAY_KEY=${NOTIFY_SEARCH_RELAY_KEY:-}
     networks:
-      - discord-net
-      - hermes-net
+      # 希望預設路由與主機那端的 127.0.0.1:8765 都留在 discord-net（gw_priority 大的優先）。就算主機的流量改從
+      # browser-net 進來也不會被擋：那時容器看到的來源是 browser-net 的閘道位址，search-mcp 擋的是那段子網裡
+      # 閘道以外的位址（SearchSettings 的 mcp_blocked_subnets、mcp_allowed_gateways）
+      discord-net:
+        gw_priority: 1
+      hermes-net: {}
+      # 只為了叫得動 camofox（網搜的瀏覽器備援）
+      browser-net: {}
     depends_on:
       pgvector:
         condition: service_healthy
@@ -336,7 +342,8 @@ services:
     networks:
       - discord-net
 
-  # 無頭瀏覽器（Camofox，REST API）：網搜查不到時的瀏覽器備援要用的。程式還沒接上，現在只有主機連得到。
+  # 無頭瀏覽器（Camofox，REST API）：網搜查不到時的瀏覽器備援要用的，由 search-mcp 經 browser-net 叫它
+  # （llm/retrievers/web/browser_search.py；開關 web_browser_fallback_mode）。主機也連得到（測試用）。
   # 它會開外面的網頁，所以自己一張網路、不掛資料、不給任何金鑰；不是其他服務的啟動相依，停掉不影響 bot。
   camofox:
     image: ghcr.io/jo-inc/camofox-browser:1.19.0
@@ -373,10 +380,18 @@ services:
 networks:
   discord-net:
     driver: bridge
-  # 瀏覽器備援專用。瀏覽器要出外網，所以不是 internal；跟 discord-net、hermes-net 分開，開到的網頁碰不到 bot、
-  # 資料庫與 Hermes。宿主機上監聽 0.0.0.0 的服務（sshd 這類）它還連得到。
+  # 瀏覽器備援專用，成員為 camofox、search-mcp。瀏覽器要出外網，所以不是 internal；跟 discord-net、hermes-net 分開，
+  # 開到的網頁碰不到 bot、資料庫與 Hermes。宿主機上監聽 0.0.0.0 的服務（sshd 這類）它還連得到。
+  # 子網與閘道寫死（沿用原本分到的）：search-mcp 擋掉這段子網裡閘道以外的來源，網頁裡的程式叫不動它的工具；
+  # 閘道位址放行，是主機經發佈的 port 連進來時容器看到的來源。
+  # 要改的話 SearchSettings 的 mcp_blocked_subnets、mcp_allowed_gateways 要一起改（對不上時瀏覽器備援自己停用並在
+  # 狀態面板講原因；scripts/test 有一則測試核對兩邊）。
   browser-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+          gateway: 172.20.0.1
   # 只給 scraper 對外走 IPv6：FB 對這條線路的 IPv4 會導去登入頁，走主機的 IPv6 可以直接開。
   # 另開一張網路，discord-net 不用動、其他容器不用重建；IPv4 與容器間連線照舊走 discord-net。
   # 第一次建立前，主機要先跑 scripts/prepare_host_ipv6.sh，否則主機的 IPv6 出口之後會斷。
