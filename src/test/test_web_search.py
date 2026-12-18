@@ -1,7 +1,8 @@
 """一次網路搜尋（`llm/retrievers/web/search.py` 的 `search_web`）：/askai 的關鍵字模式與工具模式共用。
 
 守的底線：
-  - 新聞送 engines、不送 categories：兩個一起送時 SearXNG 取聯集，停用的引擎也會被叫來
+  - 新聞送 engines、不送 categories：兩個一起送時 SearXNG 取聯集，停用的引擎也會被叫來；哪一路沒設引擎就不查那一路，
+    不對空的引擎名單送請求（SearXNG 會改用它預設的整組引擎）
   - 新聞引擎一律不帶時間範圍：它不支援，帶了會整個被跳過；要限時間就抓回來再照日期濾
   - 窄路由（限類別或限時間）結果太少就換通用引擎補查；同一頁換個寫法只留一筆（`url_key`）
   - SearXNG 一時壞掉（逾時、連不上、5xx）同一條路由重查一次；4xx、引擎全被擋、查不到不重查
@@ -9,8 +10,9 @@
   - 補查那一趟自己壞了沒要留在結果裡：主搜的引擎全沒回應、補查正常回 0 筆，重查與備援照舊走，但這次算查過
   - 查詢字只記 DEBUG：Hermes 替乾爹串、/askai 高階查的字也從這裡過，不能進正式 log
 
-同檔另有短時間內的快取、SearXNG 算不算壞了（`ServiceBrokenTests`）、擋直接呼叫 `fetch_web_results` 與擋 bot 端在自己
-行程查（`search_web`、沒給 `search=` 的 `WebSearchTools`）的兩個守衛。
+同檔另有預設的引擎（一般與新聞都不問 DuckDuckGo 與 bing，新聞只走一般引擎限時間那一路；新聞兩路都空的設定建不起來）、短時間內的快取、SearXNG
+算不算壞了（`ServiceBrokenTests`，含全文引擎只剩 Yahoo 時）、擋直接呼叫 `fetch_web_results` 與擋 bot 端在自己行程查
+（`search_web`、沒給 `search=` 的 `WebSearchTools`）的兩個守衛。
 `fetch_web_results` 是假的，不打 SearXNG。
 """
 
@@ -19,6 +21,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -37,6 +40,10 @@ from test.test_shared_conventions import RULES, _find_direct_searxng_queries, _f
 
 # 容器的通用環境變數（TOP_K）會蓋預設值；重查不等
 SETTINGS = AskAIWebSettings(top_k=5, fallback_min_results=3, retry_delay_seconds=0)
+# 新聞的幾種設定都明確給引擎，不靠預設值：兩路（新聞引擎＋限時間的一般引擎）、只有一般引擎、只有新聞引擎
+TWO_WAY = SETTINGS.model_copy(update={"news_engines": "duckduckgo news", "news_recent_engines": "yahoo"})
+ONE_WAY = SETTINGS.model_copy(update={"news_engines": "", "news_recent_engines": "yahoo"})
+ONLY_NEWS = SETTINGS.model_copy(update={"news_engines": "duckduckgo news", "news_recent_engines": ""})
 
 
 def hit(n, prefix="a", date=None):
@@ -50,8 +57,8 @@ def outcome(results, error=None, answers=()):
 
 
 class SearchWebTests(unittest.IsolatedAsyncioTestCase):
-    """`search_web` 的新聞兩路、補查、重查與快取。假的 `fetch_web_results` 照呼叫順序回 `self.replies`：
-    新聞先是新聞引擎（有日期的）那路、再來一般引擎那路，之後才是補查。"""
+    """`search_web` 的新聞（兩路、只有一路、都沒設）、補查、重查與快取。假的 `fetch_web_results` 照呼叫順序回
+    `self.replies`：兩路的新聞先是新聞引擎（有日期的）那路、再來一般引擎那路，之後才是補查。"""
 
     def setUp(self):
         self.calls = []
@@ -70,16 +77,148 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
     async def test_news_goes_to_the_news_engines_without_categories(self):
         self.replies = [outcome([hit(i) for i in range(5)]), outcome([])]
 
-        await search_web("台股 收盤", settings=SETTINGS, categories="news")
+        await search_web("台股 收盤", settings=TWO_WAY, categories="news")
 
         news, recent = self.calls
         self.assertEqual((news["engines"], news["categories"], news["time_range"]),
-                         (SETTINGS.news_engines, None, None))                          # 新聞引擎不限時間
+                         ("duckduckgo news", None, None))                               # 新聞引擎不限時間
         self.assertEqual((recent["engines"], recent["categories"], recent["time_range"]),
-                         (SETTINGS.news_recent_engines, None, SETTINGS.news_recent_time_range))   # 一般引擎限最近一段
-        self.assertEqual((SETTINGS.news_recent_engines, SETTINGS.news_recent_time_range), ("yahoo", "month"))
-        self.assertNotIn("bing news", SETTINGS.news_engines + "," + SETTINGS.news_recent_engines,
-                         "bing news 不給日期、常解析失敗")
+                         ("yahoo", None, TWO_WAY.news_recent_time_range))               # 一般引擎限最近一段
+
+    async def test_the_defaults_ask_neither_duckduckgo_nor_bing(self):
+        settings = AskAIWebSettings()
+        self.assertEqual(settings.default_engines.split(","), ["yahoo", "wikipedia"], "全文引擎只有 yahoo")
+        self.assertEqual((settings.news_engines, settings.news_recent_engines, settings.news_recent_time_range),
+                         ("", "yahoo", "month"), "新聞不問新聞引擎，只走一般引擎限最近一個月那一路")
+        for name in ("default_engines", "news_engines", "news_recent_engines"):
+            for engine in ("duckduckgo", "bing"):
+                self.assertNotIn(engine, getattr(settings, name), f"{name}: {engine}")
+        self.assertEqual((ONE_WAY.news_engines, ONE_WAY.news_recent_engines),
+                         (settings.news_engines, settings.news_recent_engines), "下面「只有一路」測的就是預設的樣子")
+
+    async def test_news_with_only_the_general_engine_sends_one_request(self):
+        import gc
+        import warnings
+
+        self.replies = [outcome([hit(i, "y") for i in range(5)])]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = await search_web("台股 收盤", settings=ONE_WAY, categories="news")
+            gc.collect()
+
+        (only,) = self.calls
+        self.assertEqual((only["engines"], only["categories"], only["time_range"], only["limit"]),
+                         ("yahoo", None, ONE_WAY.news_recent_time_range, ONE_WAY.top_k * 4),
+                         "只問一般引擎、限最近一段時間、多抓幾倍再排；沒有對空的新聞引擎送請求")
+        self.assertEqual(len(result.results), 5)
+        self.assertNotIn("fallback", result.meta, "夠多就不補查")
+        self.assertEqual(result.meta["recent"], {"engines": None, "time_range": "month", "result_count": 5, "error": None})
+        self.assertNotIn("dated", result.meta)
+        self.assertFalse([w for w in caught if "never awaited" in str(w.message)], "沒有建了卻沒等的請求")
+
+        self.calls.clear()
+        self.replies = [outcome([hit(i, "y") for i in range(5)])]
+        await search_web("台股 開盤", settings=ONE_WAY, categories="news", time_range="day")
+        self.assertEqual(self.calls[0]["time_range"], "day", "呼叫端指定了時間範圍就照它查")
+
+    async def test_one_way_news_is_newest_first_and_cut_after_sorting(self):
+        # 相關度排第 8 的最新那則要排第一：先多抓、排好再取前幾筆
+        dated = [hit(i, "y", date=f"2026-09-{10 + i:02d}") for i in range(1, 8)] + [hit(8, "y", date="2026-10-16"), hit(9, "y")]
+        self.replies = [outcome(dated)]
+
+        result = await search_web("鳴潮 改版", settings=ONE_WAY, categories="news")
+
+        self.assertEqual([r.title for r in result.results], ["y8", "y7", "y6", "y5", "y4"])
+        self.assertEqual(result.meta["result_count"], ONE_WAY.top_k)
+
+        self.calls.clear()
+        self.replies = [outcome([hit(1, "y", date="2026-10-10"), hit(2, "y"), hit(3, "y", date="2026-10-16")])]
+        result = await search_web("颱風", settings=ONE_WAY, categories="news")
+        self.assertEqual([r.title for r in result.results], ["y3", "y1", "y2"], "沒日期的接在後面")
+
+    async def test_one_way_news_that_is_thin_is_topped_up_from_general_engines(self):
+        self.replies = [outcome([hit(1, "y", date="2026-11-02")]), outcome([hit(1, "y"), hit(2, "b"), hit(3, "b")])]
+
+        result = await search_web("NBA 戰績", settings=ONE_WAY, categories="news", time_range="week")
+
+        primary, top_up = self.calls
+        self.assertEqual((primary["engines"], primary["time_range"]), ("yahoo", "week"))
+        self.assertEqual((top_up["engines"], top_up["categories"], top_up["time_range"]), (None, None, None),
+                         "結果太少：換通用引擎、不限時間補查")
+        self.assertEqual([r.title for r in result.results], ["y1", "b2", "b3"], "新聞那一路的在前、同一頁只留一筆")
+        self.assertTrue(result.meta["fallback"]["attempted"])
+
+    async def test_one_way_news_that_did_not_answer_counts_as_broken(self):
+        """只有一路時，那一路出錯或它的引擎沒回應就是這次壞了：重查一次，不拿通用引擎補查蓋過去。"""
+        from llm.retrievers.web.searxng import service_broken
+
+        def side(error=None, silent=()):
+            return WebRetrievalOutcome(results=[], meta={"error": error, "engines": "yahoo",
+                                                         "unresponsive_engines": [list(item) for item in silent]})
+
+        silent = side(silent=[("yahoo", "Suspended: timeout")])
+        cases = {  # 出錯不補查：兩次都是新聞那一趟；引擎沒回應（沒出錯、0 筆）會補查：新聞、補查、重查的新聞、補查
+            "逾時": ([side(error="timeout")] * 2, "timeout"),
+            "Yahoo 這次沒回應": ([silent, outcome([]), silent, outcome([])], "引擎全沒回應"),
+        }
+        for label, (replies, reason) in cases.items():
+            with self.subTest(label):
+                self.calls.clear()
+                web_search_module._cache.clear()
+                self.replies = list(replies)
+                with mock.patch("llm.retrievers.web.search.asyncio.sleep", new=mock.AsyncMock()):
+                    result = await search_web(f"颱風 {label}", settings=ONE_WAY, categories="news")
+                self.assertEqual(result.meta["retried_after"], reason, "壞了：同一條路由重查一次")
+                self.assertEqual(service_broken(result), reason, "重查還是一樣就是沒查成")
+                self.assertEqual([call["engines"] for call in self.calls if call["engines"]], ["yahoo", "yahoo"])
+
+        self.calls.clear()
+        self.replies = [side(), outcome([])]
+        result = await search_web("颱風 查不到", settings=ONE_WAY, categories="news")
+        self.assertIsNone(service_broken(result), "Yahoo 有回、只是查不到：不算壞")
+        self.assertNotIn("retried_after", result.meta)
+
+    async def test_news_with_only_the_news_engine_filters_by_date_itself(self):
+        from datetime import datetime, timedelta
+        from sys_settings.time_settings import APP_TZ
+        today = datetime.now(APP_TZ).date()
+        fresh, old = today.isoformat(), (today - timedelta(days=3)).isoformat()
+        self.replies = [outcome([hit(1, date=old), hit(2, date=fresh), hit(3), hit(4, date=fresh)])]
+
+        result = await search_web("新顯卡", settings=ONLY_NEWS, categories="news", time_range="day")
+
+        (only,) = self.calls
+        self.assertEqual((only["engines"], only["time_range"]), ("duckduckgo news", None), "新聞引擎不帶時間範圍")
+        self.assertEqual([r.title for r in result.results], ["a2", "a4", "a3"], "三天前的抓回來再濾掉")
+
+    async def test_news_needs_at_least_one_engine(self):
+        """新聞兩路的引擎都空的設定建不起來：主搜沒有東西可問的話，結果分不出是查過了沒有還是根本沒查。只設其中
+        一路各自建得起來。繞過驗證的設定走到查新聞那一步直接丟錯，不送請求。"""
+        from pydantic import ValidationError
+
+        for news, recent in (("", ""), ("  ", ""), ("", " \t"), ("  ", "  ")):
+            with self.assertRaises(ValidationError, msg=repr((news, recent))) as caught:
+                AskAIWebSettings(news_engines=news, news_recent_engines=recent)
+            self.assertIn("news_recent_engines", str(caught.exception), "訊息講得出要設哪一個")
+        self.assertEqual(AskAIWebSettings(news_engines="", news_recent_engines="yahoo").news_recent_engines, "yahoo")
+        self.assertEqual(AskAIWebSettings(news_engines="duckduckgo news", news_recent_engines="").news_engines,
+                         "duckduckgo news")
+        self.assertEqual(AskAIWebSettings().news_recent_engines, "yahoo", "預設值自己過得了")
+
+        bypassed = SETTINGS.model_copy(update={"news_engines": "", "news_recent_engines": " "})      # model_copy 不跑驗證
+        with self.assertRaises(ValueError):
+            await search_web("颱風", settings=bypassed, categories="news")
+        self.assertEqual(self.calls, [], "沒有對空的引擎名單送請求，也沒有拿通用引擎補查頂替")
+
+    async def test_a_blank_engine_list_counts_as_not_set(self):
+        blank_news = AskAIWebSettings(top_k=5, fallback_min_results=3, retry_delay_seconds=0, news_engines="  ",
+                                      news_recent_engines=" yahoo ")
+        self.replies = [outcome([hit(i, "y") for i in range(5)])]
+
+        await search_web("台股 收盤", settings=blank_news, categories="news")
+
+        self.assertEqual([call["engines"] for call in self.calls], ["yahoo"],
+                         "只有空白的那一路當成沒設、不送；名稱前後的空白也不送出去")
 
     async def test_a_time_range_never_reaches_the_news_engine_but_still_filters_its_results(self):
         from datetime import datetime, timedelta
@@ -88,7 +227,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         fresh, old = today.isoformat(), (today - timedelta(days=3)).isoformat()
         self.replies = [outcome([hit(1, date=fresh), hit(2, date=old), hit(3)]), outcome([hit(4, "y")]), outcome([])]
 
-        result = await search_web("新顯卡", settings=SETTINGS, categories="news", time_range="day")
+        result = await search_web("新顯卡", settings=TWO_WAY, categories="news", time_range="day")
 
         news, recent = self.calls[:2]
         self.assertIsNone(news["time_range"], "新聞引擎不支援時間範圍：帶了 SearXNG 會整個跳過它")
@@ -107,15 +246,15 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
             return outcome([hit(len(started), kwargs["engines"][0]), hit(9, kwargs["engines"][0])])
 
         with mock.patch("llm.retrievers.web.search.fetch_web_results", side_effect=slow_fetch):
-            result = await search_web("颱風", settings=SETTINGS, categories="news")
-        self.assertEqual(started, [SETTINGS.news_engines, SETTINGS.news_recent_engines])
+            result = await search_web("颱風", settings=TWO_WAY, categories="news")
+        self.assertEqual(started, ["duckduckgo news", "yahoo"])
         self.assertEqual(len(result.results), 4)
 
     async def test_news_is_newest_first_with_undated_results_last(self):
         self.replies = [outcome([hit(1, date="2026-10-10"), hit(2, date="2026-10-16"), hit(3), hit(4, date="2026-10-14")]),
                         outcome([hit(9, "b"), hit(2, date="2026-10-16")])]           # 同一個網址兩邊都有：只留一份
 
-        result = await search_web("颱風", settings=SETTINGS, categories="news")
+        result = await search_web("颱風", settings=TWO_WAY, categories="news")
 
         self.assertEqual([r.title for r in result.results], ["a2", "a4", "a1", "a3", "b9"])
         self.assertNotIn("fallback", result.meta, "合起來夠多就不補查")
@@ -128,7 +267,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         self.replies = [outcome([hit(1, date="2026-11-01"), hit(2, date="2026-11-02")]),
                         outcome([written_differently(1), hit(3, "y", date="2026-11-03")])]
-        news = await search_web("颱風", settings=SETTINGS, categories="news")
+        news = await search_web("颱風", settings=TWO_WAY, categories="news")
         self.assertEqual([r.title for r in news.results], ["y3", "a2", "a1"], "新聞兩路的同一頁只留一筆")
 
         self.calls.clear()
@@ -140,7 +279,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.replies = [outcome([hit(1, date="2026-11-01"), hit(2, date="2026-11-20")]),
                         outcome([hit(7, "y"), hit(8, "y", date="2026-11-25T08:00:00+08:00"), hit(9, "y", date="2026-11-10")])]
 
-        result = await search_web("台積電 營收", settings=SETTINGS, categories="news")
+        result = await search_web("台積電 營收", settings=TWO_WAY, categories="news")
 
         self.assertEqual([r.title for r in result.results], ["y8", "a2", "y9", "a1", "y7"])
 
@@ -149,7 +288,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         dated = [hit(i, date=f"2026-09-{10 + i:02d}") for i in range(1, 8)] + [hit(8, date="2026-10-16")]
         self.replies = [outcome(dated), outcome([])]
 
-        result = await search_web("鳴潮 改版", settings=SETTINGS, categories="news")
+        result = await search_web("鳴潮 改版", settings=TWO_WAY, categories="news")
 
         self.assertEqual(SETTINGS.top_k * 4, self.calls[0]["limit"], "有日期的那次多抓幾倍")
         self.assertEqual("a8", result.results[0].title, "最新的排第一，就算相關度排在第 8")
@@ -159,6 +298,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         # 24 小時穩定度測試：bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）
         engines = AskAIWebSettings().default_engines.split(",")
         self.assertNotIn("bing", engines)
+        self.assertNotIn("duckduckgo", engines, "三成的查詢沒回應、常被要求驗證：留著只是多等")
         self.assertIn("yahoo", engines)
 
     async def test_only_the_general_engines_ask_wikipedia(self):
@@ -181,21 +321,21 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
         self.replies = [dated_timeout, recent_silent, outcome([], error="timeout"),     # 第一次：兩路都沒查成，補查也逾時
                         side("duckduckgo news"), outcome([hit(1, "b")]), outcome([])]   # 重查：結果少，照樣補查
         with mock.patch("llm.retrievers.web.search.asyncio.sleep", new=mock.AsyncMock()):
-            result = await search_web("颱風", settings=SETTINGS, categories="news")
+            result = await search_web("颱風", settings=TWO_WAY, categories="news")
         self.assertEqual(result.meta["retried_after"], "引擎全沒回應", "兩路都沒查成：重查一次")
         self.assertEqual([r.title for r in result.results], ["b1"])
 
         self.calls.clear()
         web_search_module._cache.clear()
         self.replies = [dated_timeout, side("yahoo"), outcome([], error="timeout")]
-        result = await search_web("颱風 2", settings=SETTINGS, categories="news")
+        result = await search_web("颱風 2", settings=TWO_WAY, categories="news")
         self.assertIsNone(service_broken(result), "一般引擎那一路有回應、只是查不到：不算壞")
         self.assertNotIn("retried_after", result.meta)
 
     async def test_news_with_one_side_failing_is_not_a_failed_search(self):
         self.replies = [outcome([], error="timeout"), outcome([hit(i, "b") for i in range(3)])]
 
-        result = await search_web("颱風", settings=SETTINGS, categories="news")
+        result = await search_web("颱風", settings=TWO_WAY, categories="news")
 
         self.assertIsNone(result.meta["error"])
         self.assertEqual(len(result.results), 3)
@@ -228,7 +368,7 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_fallback_keeps_the_primary_results(self):
         self.replies = [outcome([hit(1)]), outcome([]), outcome([])]      # 有日期的、沒日期的、補查
 
-        result = await search_web("NBA 戰績", settings=SETTINGS, categories="news", time_range="week")
+        result = await search_web("NBA 戰績", settings=TWO_WAY, categories="news", time_range="week")
 
         self.assertEqual([r.title for r in result.results], ["a1"])
         self.assertTrue(result.meta["fallback"]["attempted"])
@@ -417,6 +557,29 @@ class ServiceBrokenTests(unittest.TestCase):
         self.assertEqual(service_broken(blocked), "引擎全沒回應")
         self.assertFalse(worth_retry(blocked), "其他引擎全被擋：維基只是慢也不值得重查")
         self.assertIsNone(service_broken(self.outcome([card], engines="wikipedia")), "只指定維基時看它自己")
+
+    def test_with_yahoo_as_the_only_full_text_engine(self):
+        """預設的一般搜尋只剩 Yahoo 一個全文引擎（維基只認條目名稱、不算數）：它沒回應就是壞了。"""
+        from llm.retrievers.web import searxng
+        from llm.retrievers.web.searxng import service_broken, worth_retry
+        engines = AskAIWebSettings().default_engines
+        self.assertEqual(engines, "yahoo,wikipedia")
+        card = WebResult(title="鳴潮", url="https://zh.wikipedia.org/wiki/x", snippet="s", engine="wikipedia")
+        slow = self.outcome([card], engines=engines, unresponsive_engines=[["yahoo", "timeout"]])
+        self.assertEqual(service_broken(slow), "引擎全沒回應", "Yahoo 沒回應：就算拿到維基那一筆也算壞")
+        self.assertTrue(worth_retry(slow), "只是慢：值得重查")
+        blocked = self.outcome(engines=engines, unresponsive_engines=[["yahoo", "CAPTCHA"]])
+        self.assertEqual(service_broken(blocked), "引擎全沒回應")
+        self.assertFalse(worth_retry(blocked), "被擋：再問一次也一樣，交給備援")
+        self.assertIsNone(service_broken(self.outcome(engines=engines)), "Yahoo 回了、查不到：不算壞")
+        self.assertIsNone(service_broken(self.outcome(engines=engines, unresponsive_engines=[["wikipedia", "timeout"]])),
+                          "維基沒回應不算數")
+        self.assertIsNone(service_broken(self.outcome([card], engines=engines)), "Yahoo 回 0 筆、維基有條目：查過了")
+
+        self.addCleanup(searxng._blocked_until.clear)
+        searxng._blocked_until["yahoo"] = time.monotonic() + 600
+        self.assertEqual(searxng._usable_engines(engines), (engines, []),
+                         "暫避中也照樣送：略過它就只剩維基，等於沒查")
 
     def test_worth_retry_only_when_it_may_pass(self):
         from llm.retrievers.web.searxng import worth_retry

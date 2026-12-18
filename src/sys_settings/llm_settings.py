@@ -785,16 +785,20 @@ class AskAIWebSettings(BaseSettings):
         validation_alias="SEARXNG_URL",
     )
     # 明確指定 engines 會繞過 SearXNG 的 disabled 設定，死掉的引擎要在這裡拿掉才有效。
-    # 名單依 24 小時穩定度測試收斂：yahoo 72 次全查得到、全對題；duckduckgo 97%（偶爾真人驗證）。
-    # bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；yandex 查得到但也回過成人網站。
+    # 一般搜尋的全文引擎只留 yahoo：穩定度測試裡每次都查得到、都對題，實際的一般搜尋也幾乎都是它回的。
+    # duckduckgo 不放：被問到的查詢約三成沒回應，被要求真人驗證之後又有很多次因為暫避直接跳過它，留著只是多等、
+    # 多撞一次驗證。bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；
+    # yandex 查得到但也回過成人網站。
     # wikipedia 只在整串查詢字剛好是條目名稱時回那個條目的開頭一段（排在結果最前面），多個詞、沒有條目的詞都不回東西，
-    # 不會混進一堆無關結果；它不是全文搜尋，SearXNG 算不算壞了只看另外兩個。要 config/searxng/settings.yml 填了聯絡網址
+    # 不會混進一堆無關結果；它不是全文搜尋，SearXNG 算不算壞了只看 yahoo。要 config/searxng/settings.yml 填了聯絡網址
     # 才載得進來。新聞、天氣、匯率的引擎不加（新聞結果太少時換這組補查，那時會一起問到它）
-    default_engines: str = "yahoo,duckduckgo,wikipedia"
-    # 新聞兩路同時查（怎麼合併見 search._search_news）：新聞引擎不限時間（duckduckgo news 全附日期、七成是一週內的）；
-    # 一般引擎限最近一個月，補新聞引擎查不到或逾時的題目，Yahoo 的日期從摘要開頭讀，合起來照日期新到舊排。
-    # bing news 不給日期、常解析失敗（一個月內 4 次），reuters 升級後回 401，都拿掉；空字串＝只查新聞引擎
-    news_engines: str = "duckduckgo news"
+    default_engines: str = "yahoo,wikipedia"
+    # 新聞有兩路可以查（怎麼查、怎麼合併見 search._search_news）：新聞引擎（`news_engines`，不限時間）與限最近一段
+    # 時間的一般引擎（`news_recent_engines`）；哪個是空字串就不查那一路，兩個都設才同時查、合起來照日期新到舊排。
+    # 現在不問新聞引擎、只走一般引擎那一路：duckduckgo news 約七成的查詢沒有結果，bing news 不給日期、常解析失敗，
+    # reuters 回 401，沒有一個值得每次多等一趟。一般引擎限最近一個月，Yahoo 的日期從摘要開頭讀。
+    # 兩個不能都空：至少要設一路，不然這份設定建不起來（`_news_needs_an_engine`）
+    news_engines: str = ""
     news_recent_engines: str = "yahoo"
     news_recent_time_range: str = "month"
     # 工具模式的天氣、匯率類型用 SearXNG 內建的專用引擎，答案在回應的 answers（不用註冊、不用授權碼）。
@@ -806,8 +810,9 @@ class AskAIWebSettings(BaseSettings):
     # 這裡要比上限多一點：剛好相等時，同一次查詢混進慢引擎，連已經回來的結果都一起丟掉
     timeout_seconds: float = 5.0
     top_k: int = 5
-    # 引擎回報被擋（真人驗證、限流、拒絕存取）後，這段時間先不問它。SearXNG 對 duckduckgo 的真人驗證不會自己停用
-    # （停用秒數寫死 0），每次都重打、每次都 0 筆；不問它也比較有機會讓封鎖自己解除（10-09 實測）
+    # 引擎回報被擋（真人驗證、限流、拒絕存取）後，這段時間先不問它。SearXNG 對有些引擎的真人驗證不會自己停用
+    # （duckduckgo 的停用秒數寫死 0），每次都重打、每次都 0 筆；不問它也比較有機會讓封鎖自己解除（10-09 實測）。
+    # 能問的全文引擎只剩一個時不會略過它（略過就沒得查了，見 searxng._usable_engines），這段時間只是記著、給狀態面板看
     blocked_engine_cooldown_seconds: float = 1800.0
     # 同一個查詢（同字串、同路由）這段時間內直接用上次的結果：少打引擎，降低被擋的機會
     cache_seconds: float = 300.0
@@ -833,6 +838,16 @@ class AskAIWebSettings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
     )
+
+    @model_validator(mode="after")
+    def _news_needs_an_engine(self) -> "AskAIWebSettings":
+        """新聞至少要設一路的引擎，兩個都空（或只有空白）就建不出來：那樣新聞的主搜沒有東西可問，查詢的結果分不出
+        是「查過了、沒有」還是根本沒查；空的引擎名單送出去，SearXNG 還會改用它預設的整組引擎。"""
+        if not self.news_engines.strip() and not self.news_recent_engines.strip():
+            raise ValueError(
+                "新聞至少要設一路的引擎：news_recent_engines（限最近一段時間的一般引擎，預設 yahoo）或 news_engines"
+                "（新聞引擎）不能兩個都是空的")
+        return self
 
     @classmethod
     def settings_customise_sources(

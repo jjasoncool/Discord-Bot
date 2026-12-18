@@ -173,11 +173,12 @@ def focus_news_query(cleaned: str, categories: str | None) -> str:
 
 # 路由規則（順序敏感：愈特定愈前）
 #
-# ⚠ news 路由不可用 time_range="day"（實測直接回 0 筆，勿改回去）：bing news 會送
+# ⚠ news 路由不可用 time_range="day"（勿改回去）：SearXNG 的新聞引擎帶 day 都查不到——bing news 會送
 # `qft=interval="4"`，Bing 對此回空 body → 引擎拋 ParserError；duckduckgo news 沒宣告
-# time_range_support → SearXNG 帶任何 time_range 就整個跳過它。兩根柱子同時倒。
-# general 也不全然支援：bing（一般）沒宣告 time_range_support，帶了時間範圍就整個被跳過（10-09 查 /config 與
-# SearXNG 原始碼），所以天氣、遊戲改版、體育即時這幾條 general+時間範圍 實際只剩 duckduckgo 在跑。
+# time_range_support → SearXNG 帶任何 time_range 就整個跳過它。現在新聞不問新聞引擎（`news_engines` 是空的，
+# 只走限最近一段時間的一般引擎，見 search._search_news），這條限制留著：換回新聞引擎時一樣不能用 day。
+# general 也不全然支援：沒宣告 time_range_support 的引擎帶了時間範圍就整個被跳過（bing、wikipedia；10-09 查 /config 與
+# SearXNG 原始碼），所以天氣、遊戲改版、體育即時這幾條 general+時間範圍 實際只有 yahoo 在跑。
 # 這張表只給關鍵字模式（保留下來當退回用，帶著這個已知問題）；工具模式由模型選類型、一般搜尋不限時間，見 tools._KINDS。
 #
 # 為什麼遊戲改版類走通用 engines 而不是 news：
