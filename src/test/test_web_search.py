@@ -9,7 +9,8 @@
   - 補查那一趟自己壞了沒要留在結果裡：主搜的引擎全沒回應、補查正常回 0 筆，重查與備援照舊走，但這次算查過
   - 查詢字只記 DEBUG：Hermes 替乾爹串、/askai 高階查的字也從這裡過，不能進正式 log
 
-同檔另有短時間內的快取、SearXNG 算不算壞了（`ServiceBrokenTests`）、擋直接呼叫 `fetch_web_results` 的守衛。
+同檔另有短時間內的快取、SearXNG 算不算壞了（`ServiceBrokenTests`）、擋直接呼叫 `fetch_web_results` 與擋 bot 端在自己
+行程查（`search_web`、沒給 `search=` 的 `WebSearchTools`）的兩個守衛。
 `fetch_web_results` 是假的，不打 SearXNG。
 """
 
@@ -32,7 +33,7 @@ from llm.retrievers.web import WebResult, WebRetrievalOutcome, search_web  # noq
 from llm.retrievers.web import search as web_search_module  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
 from test import assert_only_in_debug  # noqa: E402
-from test.test_shared_conventions import _find_direct_searxng_queries  # noqa: E402
+from test.test_shared_conventions import RULES, _find_direct_searxng_queries, _find_local_web_searches  # noqa: E402
 
 # 容器的通用環境變數（TOP_K）會蓋預設值；重查不等
 SETTINGS = AskAIWebSettings(top_k=5, fallback_min_results=3, retry_delay_seconds=0)
@@ -443,6 +444,29 @@ class DirectSearxngGuardTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(_find_direct_searxng_queries(path), [3])     # 第 3 行直接叫；第 4 行經 search_web，不算
+
+    def test_guard_flags_searching_in_the_bots_own_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.py"
+            path.write_text(
+                "from llm.retrievers.web import search_web as search\n"
+                "from llm.retrievers import web\n"
+                "async def f(q, s, remote, extra):\n"
+                "    a = await web.search_web(q, settings=s)\n"
+                "    b = web.WebSearchTools(settings=s, instructions='')\n"
+                "    c = web.WebSearchTools(settings=s, search=remote)\n"
+                "    d = web.WebSearchTools(**extra)\n"
+                "    return await remote(q)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_find_local_web_searches(path), [1, 4, 5], "import、直接叫、沒給 search= 的工具；給了的不算")
+
+    def test_only_search_mcp_and_the_web_package_may_search_here(self):
+        (rule,) = [rule for rule in RULES if rule.finder is _find_local_web_searches]
+        self.assertTrue(rule.allows("llm/mcp_server.py") and rule.allows("llm/retrievers/web/eval/evaluate.py"))
+        for bot_side in ("commands/llm_commands.py", "llm/ambient/ambient_search.py", "llm/ambient/ambient_knowledge.py",
+                         "commands/admin_status.py", "scripts/askai_eval/harness.py"):
+            self.assertFalse(rule.allows(bot_side), bot_side)
 
 
 if __name__ == "__main__":

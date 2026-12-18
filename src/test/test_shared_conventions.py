@@ -1486,6 +1486,23 @@ def _find_direct_searxng_queries(path: Path) -> list[int]:
     return sorted(found)
 
 
+def _find_local_web_searches(path: Path) -> list[int]:
+    """在這個行程直接查 SearXNG 的寫法：import 或呼叫 `search_web`，或建沒有給 `search=` 的 `WebSearchTools`（沒給就在
+    這個行程查）。查 SearXNG 的只有 search-mcp：bot 的網搜一律請它查，引擎暫避、快取、被擋的紀錄才只有一份。"""
+    found = []
+    for node in ast.walk(_parse(path)):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "search_web" for alias in node.names):
+            found.append(node.lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name == "search_web":
+                found.append(node.lineno)
+            elif name == "WebSearchTools" and not any(kw.arg in ("search", None) for kw in node.keywords):
+                found.append(node.lineno)       # `**kwargs` 看不出有沒有給，當成有（寧可漏判）
+    return sorted(found)
+
+
 def _url_name(node: ast.AST) -> bool:
     """`url`、`result.url`、`hit_url` 這類名字裡有 url 的變數或屬性。"""
     name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
@@ -2445,6 +2462,14 @@ RULES = [
         finder=_find_direct_searxng_queries,
         canonical="llm.retrievers.web.search_web",
         allowed={"llm/retrievers/web/"},
+    ),
+    Rule(
+        name="bot 的網路搜尋（查 SearXNG 的只有 search-mcp 那個行程）",
+        finder=_find_local_web_searches,
+        canonical="llm.retrievers.intel.client.remote_search_web（工具用 WebSearchTools(search="
+                  "services.llm_proxy.remote_web_search(charge))）",
+        # search-mcp 的 internet_search 與網搜評估（量引擎品質，直接打 SearXNG）在這個行程查
+        allowed={"llm/retrievers/web/", "llm/mcp_server.py"},
     ),
     Rule(
         name="網路搜尋的結果：同一頁只留一筆（換個寫法的網址也是同一頁）",
