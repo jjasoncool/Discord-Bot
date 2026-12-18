@@ -9,6 +9,7 @@
 介面：
 - `WebSearchTools(settings=, instructions=, screen=, fallback=)`：`tools`／`execute(name, arguments)`／`instructions`／`calls`
   （`llm.client.tool_calls.ToolRunner`）；宣告是 `WEB_SEARCH_TOOL`，查答案（天氣、匯率）的題目類型是 `ANSWER_KINDS`。
+- `await WebSearchTools.execute_payload(name, arguments)`：同一工具流程，直接回字典供 MCP 使用。
 - `await screen_query(query, screen, settings)` →（原因或 None, 要不要擋）：查詢字送出前的檢查；`screen` 的型別 `QueryScreen`。
 - `await with_fallback(outcome, query, kind, fallback, record=)`：SearXNG 這次壞了就改用備援；備援的型別 `WebFallback`。
 - `fallback_sources(records, also=)`／`source_note(urls)`：用到 Claude 網搜的回答最後附的來源。
@@ -153,11 +154,15 @@ class WebSearchTools:
 
     async def execute(self, name: str, arguments: Any) -> str:
         """執行一個工具呼叫，回傳給模型的 JSON 字串；失敗也回 `{"error": ...}`，不往外丟。"""
+        return json.dumps(await self.execute_payload(name, arguments), ensure_ascii=False)
+
+    async def execute_payload(self, name: str, arguments: Any) -> dict[str, Any]:
+        """共用工具執行與紀錄；序列化由需要字串的呼叫端處理。"""
         started = time.perf_counter()
         record: dict[str, Any] = {"tool": name, "arguments": str(arguments)[:300]}
         try:
             payload = await self._execute(name, arguments, record)
-        except Exception as exc:
+        except Exception as exc:  # 邊界：單次網搜工具呼叫失敗不應中斷回答
             logger.warning("網路搜尋工具失敗 tool=%s：%s", name, type(exc).__name__)
             logger.debug("網路搜尋工具失敗 tool=%s arguments=%s：%s", name, str(arguments)[:300], exc)
             payload = {"error": f"這次查不到（{type(exc).__name__}），請就手上的資料回答"}
@@ -165,7 +170,7 @@ class WebSearchTools:
         if "error" in payload:
             record["error"] = str(payload["error"])[:200]
         self.calls.append(record)
-        return json.dumps(payload, ensure_ascii=False)
+        return payload
 
     async def _execute(self, name: str, arguments: Any, record: dict[str, Any]) -> dict[str, Any]:
         if name != WEB_SEARCH_TOOL["function"]["name"]:

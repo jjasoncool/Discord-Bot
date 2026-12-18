@@ -277,7 +277,7 @@ async def internet_search(query: str, kind: str = "general", ctx: Optional[Conte
         return outcome_payload(outcome)
     tools = WebSearchTools(settings=AskAIWebSettings(), instructions="", screen=_member_name_screen,
                            fallback=relay_web_fallback(NotifyServerSettings(), search_args={"query": query, "kind": kind}))
-    payload = json.loads(await tools.execute("web_search", {"query": query, "kind": kind}))
+    payload = await tools.execute_payload("web_search", {"query": query, "kind": kind})
     call = tools.calls[-1] if tools.calls else {}
     logger.info("internet_search kind=%s 結果=%s 名字檢查=%s 錯誤=%s", kind, call.get("result_count"),
                 call.get("name_check", "-"), call.get("error", "-"))

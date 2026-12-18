@@ -40,7 +40,6 @@ BASELINE: dict[str, int] = {
     "llm/retrievers/context_retriever.py": 11,
     "llm/retrievers/intel/client.py": 2,
     "llm/retrievers/web/searxng.py": 2,
-    "llm/retrievers/web/tools.py": 1,
     "llm/storage/ai_interactions_store.py": 14,
     "llm/storage/member_profile_store.py": 15,
     "services/llm_service.py": 4,
