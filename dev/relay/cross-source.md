@@ -8,7 +8,7 @@
 3. 同一輪更新上半部，並把下面的「整理到」改成新段的日期。
 不要改：原文正文、既有的段落標題（README 和其他檔用標題當錨點）。
 找細節用搜尋，不必整份讀。改完跑 python3 dev/check.py。完整規則：AI_HANDOFF_AND_TODO.md「本檔維護規則」的「歸檔放哪」。
-整理到：2026-10-28
+整理到：2026-12-02
 -->
 
 > 現況、待決與待做以交接檔為準：[跨來源整合](../../AI_HANDOFF_AND_TODO.md#跨來源整合)。
@@ -22,14 +22,16 @@
 - **04-07 規劃**：六步計畫（`SourceFetchPort`、無損事件模型、`MessageRouteResolver`、`DiscordMessagePublisher`、`MessageRelayWorker`、設定統一）。格式保留的原則是發文端只照 `RenderPlan` 執行，內容與版型留在各來源的 Adapter。FB 改成爬蟲推送、不再輪詢。
 - **到 10-02 實際做到的**：Telegram 自成一套分層；Article、FB、PTT、IT 與活動發文共用 `post_to_channel`；Telegram 路由可在 `/server_manager` 設定。3 月規劃剩下的，照 09-29 起「沿用現有架構、最小修改」的原則，要做之前重新評估值不值得。
 - **10-28**：提議 Telegram 的 Discord 端設定改成「以服務為單位」：Discord 端只記 Telegram 送到哪個頻道，要聽哪些 Telegram 頻道是爬蟲自己的設定，兩個容器只透過資料庫溝通。TG-Q1～Q5 已答，TG-Q6～Q7 待答。
+- **12-02**：`base_monitor.send_embed_to_channels` 全專案沒人呼叫，刪掉（`b0ef839`）。
 
-**歸檔時（10-28）的狀態**
+**歸檔時（12-02）的狀態**
 
 - [x] Telegram 轉發的分層（Repository、RouteResolver、RenderAdapter、Publisher、Worker）
 - [x] Article、FB、PTT、IT 與活動發文共用 `utils.discord_content.post_to_channel`
 - [x] FB 改成爬蟲推送模式
+- [x] 刪掉沒人呼叫的 `base_monitor.send_embed_to_channels`（12-02，`b0ef839`）
 - [ ] 讀資料整合、統一事件模型、其他來源的路由與 worker（3 月規劃剩下的）
-- [ ] 設定讀寫統一到 `ChannelConfig`：10-02 盤點還有 7 處直接 `open(config.json)`
+- [ ] 設定讀寫統一到 `ChannelConfig`：寫入已全走 `update_config`，讀還剩 2 處自己 `open(config.json)`（12-18 查證）
 - [ ] Telegram 設定改以服務為單位：TG-Q6（開關切 off 時暫停或跳過）、TG-Q7（整段重送放哪）待答，還沒實作
 
 最新狀況看交接檔。
@@ -43,6 +45,7 @@
 | 09-29 | 原則改成「沿用現有架構、先指出不合理處再最小修改」 | 3 月規劃剩下的項目要重新評估 |
 | 10-02 | 改寫交接檔區塊並盤點 | 還有 7 處直接 `open(config.json)` |
 | 10-28 | 提議 Telegram 設定改以服務為單位，出 TG-Q1～Q7 | Q1～Q5 已答；Q6、Q7 待答 |
+| 12-02 | 確認 `base_monitor.send_embed_to_channels` 全專案沒人呼叫 | 刪掉（`b0ef839`） |
 
 ## 定案與理由
 
@@ -74,8 +77,26 @@
 
 | 日期 | 段落 | 摘要 |
 |---|---|---|
+| 2026-12-02 | [刪掉沒人用的 send_embed_to_channels](#刪掉沒人呼叫的-send_embed_to_channels歸檔-2026-12-18原至-2026-12-02) | `base_monitor.send_embed_to_channels` 沒人呼叫，12-02 刪掉（`b0ef839`）。 |
 | 2026-10-28 | [規劃剩餘項目與 Telegram 設定](#跨來源整合3-月規劃剩餘項目與-telegram-設定改以服務為單位的討論2026-03-2510-28歸檔-2026-11-07原至-2026-10-02) | 發文已共用 post_to_channel，其餘要重新評估；10-28 提議 Telegram 設定以服務為單位。 |
 | 2026-04-07 | [跨來源整合原規劃（04-07）](#跨來源整合專區改寫前原文歸檔-2026-10-02原-2026-04-07) | 03-25 共識的整合順序與六步計畫、RenderPlan 格式保留策略、各來源入口分流與 P0～P2 待辦。 |
+
+## 刪掉沒人呼叫的 send_embed_to_channels（歸檔 2026-12-18，原至 2026-12-02）
+
+> `base_monitor.send_embed_to_channels` 全專案沒人呼叫，12-02 確認後刪掉（`b0ef839`）。
+>
+> 關鍵字：base_monitor、send_embed_to_channels、post_to_channel、b0ef839
+
+<details>
+<summary>展開原文（約 78 字）</summary>
+
+> 從 `AI_HANDOFF_AND_TODO.md`「跨來源整合」區塊（`cross-source-integration`）搬出的已完成事項；交接檔只留現況、規則與坑、未定案、待做。
+
+### 原「待做」
+
+- [x] `base_monitor.send_embed_to_channels` 全專案沒人呼叫，可以刪。（12-02 確認後已刪，未 commit）
+
+</details>
 
 ## 跨來源整合：3 月規劃剩餘項目與 Telegram 設定改以服務為單位的討論（2026-03-25～10-28）（歸檔 2026-11-07，原至 2026-10-02）
 

@@ -8,7 +8,7 @@
 3. 同一輪更新上半部，並把下面的「整理到」改成新段的日期。
 不要改：原文正文、既有的段落標題（README 和其他檔用標題當錨點）。
 找細節用搜尋，不必整份讀。改完跑 python3 dev/check.py。完整規則：AI_HANDOFF_AND_TODO.md「本檔維護規則」的「歸檔放哪」。
-整理到：2026-10-01
+整理到：2026-11-23
 -->
 
 > 現況、待決與待做以交接檔為準：[ComfyUI 產圖與 GPU 仲裁](../../AI_HANDOFF_AND_TODO.md#comfyui-產圖與-gpu-仲裁)。
@@ -23,13 +23,14 @@
 - **09-03**：租約鎖與卸載 helper 完成（`e13343d`）。
 - **09-28 查證**：鎖有漏洞，聊天在排隊等鎖之前就先送 load，產圖期間會把主模型載回；ComfyUI 連不上。討論暫停，留下六個待決問題。
 - **09-29～10-01**：`llm/` 依角色分子資料夾，四個檔名正名完成；Lemonade 升到 2026.40.0，重啟後設定保留。
+- **11-23 鎖漏洞修好**：做「用時才換進來的模型」時，`LLMService._chat_completion_checked` 的確認載入（`_ensure_model_loaded`）移進 `stream_exclusive()`（`daa51f8`）；Hermes 的模型端點也是拿到閘門才載入。產圖期間的對話請求會排在閘門後面，不會先把主模型載回。產圖本身仍未開工。交接檔原本的「鎖漏洞還在，接產圖前必修」從這天起不成立。
 
-**歸檔時（10-01）的狀態**
+**歸檔時（12-18）的狀態**
 
 - [x] Lemonade 卸載與自動載回實測（09-02）
 - [x] 租約鎖＋卸載 helper（09-03，`e13343d`）
 - [x] `llm/` 四個檔名正名（09-29）
-- [ ] 修鎖漏洞，把載入移進鎖內（產圖接進 bot 前必修）
+- [x] 修鎖漏洞，把載入移進鎖內（11-23，`daa51f8`）
 - [ ] ComfyUI client、接 03:00 排程與發圖
 - [ ] 六個待決問題：每天幾張誰挑、尺度、長相一致性、心情從哪來、產圖期間被 @ 怎麼回、ComfyUI 是否常駐與用哪張卡
 - [ ] Lemonade 新版的「卸載後自動重載」與 `POST /free` 重測
@@ -47,6 +48,7 @@
 | 09-28 | 查證狀態 | 發現鎖漏洞；ComfyUI 連不上（TCP 通、HTTP 被 reset）；討論暫停 |
 | 09-29 | `llm/` 依角色分子資料夾 | 四個檔名正名完成；GPU 獨佔寫進 `AGENTS.md` 共用元件 |
 | 10-01 | Lemonade 升到 2026.40.0 | 重啟後設定保留、收到請求自動載入；卸載後自動重載與 `POST /free` 還沒重測 |
+| 11-23 | 做「用時才換進來的模型」時把確認載入移進 GPU 閘門 | 鎖漏洞修好（`daa51f8`）；產圖期間的對話請求排在閘門後面 |
 
 ## 定案與理由
 
@@ -69,7 +71,7 @@
 
 ## 踩過的坑
 
-- **鎖有漏洞**：`_chat_completion_checked` 先 `_ensure_model_loaded` 才進 `stream_exclusive()`，產圖期間任何聊天都會在排隊前送 load，把主模型載回 VRAM。要把載入移進鎖內。
+- **鎖有漏洞**：`_chat_completion_checked` 先 `_ensure_model_loaded` 才進 `stream_exclusive()`，產圖期間任何聊天都會在排隊前送 load，把主模型載回 VRAM。11-23 已把載入移進鎖內（`daa51f8`）。
 - **ComfyUI 看不到 Lemonade 佔的 VRAM**：Lemonade 走 Vulkan、ComfyUI 走 HIP，主模型在不在，`/system_stats` 都回報 free 15.78 GiB。
 - **會自動載回，所以更怕漏網的請求**：一個背景插話就會把主模型拉回 VRAM 跟 ComfyUI 搶，實作時要確認沒有路徑繞過鎖直接打 LLM。
 - **別名繞過 regex 守衛**：`DIARY_TZ = _tz(_td(hours=8))` 用 import 別名溜過；改成 AST 時也要注意 `timedelta(hours=8)` 當時間長度是合法的，不能誤判。
@@ -83,8 +85,30 @@
 
 | 日期 | 段落 | 摘要 |
 |---|---|---|
+| 2026-11-23 | [鎖漏洞修好](#comfyui-鎖漏洞修好確認載入移進-gpu-閘門歸檔-2026-12-18原至-2026-11-23) | 對話請求先確認載入、才拿閘門的漏洞 11-23 修好：確認載入移進 `stream_exclusive()`（`daa51f8`）；產圖仍未開工。 |
 | 2026-09-29 | [已完成的待辦與檔名正名](#comfyui-區塊已完成的待辦與正名歸檔-2026-10-02原-2026-09-022026-09-29) | 圖發到日記頻道、修好別名繞過時區守衛（守衛改 AST），以及 llm/ 四個檔名正名。 |
 | 2026-10-01 | [產圖與 GPU 仲裁設計](#comfyui-產圖與-gpu-仲裁09-02-實測租約加心跳設計keep_alive-取捨與-09-28-待決歸檔-2026-11-07原至-2026-09-02) | 09-02 實測卸載會自動載回、定案租約加心跳與規則產 prompt；09-28 查出鎖漏洞，六題待決。 |
+
+## ComfyUI 鎖漏洞修好：確認載入移進 GPU 閘門（歸檔 2026-12-18，原至 2026-11-23）
+
+> 09-28 查出的鎖漏洞（對話請求先確認載入、之後才排隊拿 GPU 閘門）11-23 修好：做「用時才換進來的模型」時把 `_ensure_model_loaded` 移進 `stream_exclusive()`，產圖期間的對話請求不會再先把主模型載回。產圖本身仍未開工。
+>
+> 關鍵字：鎖漏洞、gpu_gate、stream_exclusive、_ensure_model_loaded、_chat_completion_checked、llm_proxy、ensure_model_loaded、daa51f8
+
+<details>
+<summary>展開原文（約 214 字）</summary>
+
+> 從 `AI_HANDOFF_AND_TODO.md`「ComfyUI 產圖與 GPU 仲裁」區塊（`comfyui-gpu-arbitration`）搬出的已完成事項；交接檔只留現況、規則與坑、未定案、待做。
+
+### 原「仍有效的規則與坑」
+
+- **鎖漏洞還在，接產圖前必修**：`LLMService._chat_completion_checked` 先 `_ensure_model_loaded`（快取被 unload 清掉後會打 `/api/v1/load`），之後才進 `stream_exclusive()`。產圖期間任何對話請求（插話沒擋）都會在排隊前把 27B 載回 VRAM。修法：會讓 Lemonade 載入的呼叫都先拿閘門。
+
+### 原「待做」
+
+- [ ] 修鎖漏洞。
+
+</details>
 
 ## ComfyUI 區塊已完成的待辦與正名（歸檔 2026-10-02，原 2026-09-02／2026-09-29）
 
