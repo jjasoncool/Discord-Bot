@@ -4,7 +4,7 @@
   上層：`commands.owner_alert_commands`（`cog_load` 呼叫 `register_kinds`、登記這裡的 DynamicItem；按鈕的重測交回它的
   `handle_retest`）、`commands.admin_console`（主控台的「機器人狀態」）。
   下層：`utils.owner_alerts`（登記表、燈號）、各功能自己暴露的現況：`services.notify_server.last_notify_at`、
-  `llm.retrievers.web.searxng.blocked_engines`、`llm.client.gpu_gate.cross_process_status`、
+  `llm.retrievers.intel.client.last_blocked_engines`（search-mcp 回報的引擎暫避）、`llm.client.gpu_gate.cross_process_status`、
   `llm.storage.raw_message_store.flush_health`、`llm.storage.store_chat.buffer_status`、Telegram worker 的 `status()`
   與 repository 的 `latest_message_time()`、`llm.retrievers.intel.prepare_intel_session`、`settings.channel_registry`、
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
@@ -63,7 +63,7 @@ from llm.ambient import ambient_knowledge, ambient_reply
 from llm.client import gpu_gate, lemonade_admin
 from llm.retrievers.images import reader as image_reader
 from llm.retrievers.intel import prepare_intel_session
-from llm.retrievers.web import search_web, searxng
+from llm.retrievers.intel.client import NOT_SEARCHED, last_blocked_engines, remote_search_web, search_failure
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
@@ -76,7 +76,7 @@ from services.relay.telegram_filter import other_games_problem
 from settings import channel_registry
 from sys_settings import switches, tool_access
 from sys_settings.hermes_settings import HermesSettings
-from sys_settings.llm_settings import AskAIWebSettings, LLMServiceSettings
+from sys_settings.llm_settings import LLMServiceSettings
 from sys_settings.paths import LOGS_DIR
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
@@ -305,27 +305,35 @@ def web_search_status(bot) -> Status:
     mode = switches.current().askai_web_search_mode
     if mode == "off":
         return Status("ok", "開關 off：/askai 不查網路")
-    blocked = searxng.blocked_engines()
+    # 查 SearXNG 的是 search-mcp，暫避表在它那個行程：這裡讀最近一次查詢時它回報的那份（狀態函式不連線）
+    seen = last_blocked_engines()
+    now = time.time()
+    blocked = {name: until for name, until in (seen[1] if seen else {}).items() if until > now}
     probe = _probe_level("web_search")
     if probe == "alert":
         return Status("alert", probe_note("web_search"))
-    if blocked:
-        detail = "、".join(f"{name} 暫避到 {_stamp(time.time() + left)}" for name, left in sorted(blocked.items()))
-        return Status("watch", f"{detail}（到點自動恢復）。{probe_note('web_search')}")
-    return Status("ok", f"沒有引擎在暫避（模式 {mode}）。{probe_note('web_search')}")
+    if blocked and seen is not None:
+        detail = "、".join(f"{name} 暫避到 {_stamp(until)}" for name, until in sorted(blocked.items()))
+        return Status("watch", f"{detail}（{_stamp(seen[0])} 看到的，到點自動恢復）。{probe_note('web_search')}")
+    quiet = "啟動後還沒查過網路" if seen is None else f"沒有引擎在暫避（{_stamp(seen[0])} 看到的）"
+    return Status("ok", f"{quiet}（模式 {mode}）。{probe_note('web_search')}")
 
 
 async def web_search_retest(bot, key: str) -> RetestResult:
-    cleared = searxng.reset_blocked()
+    """請 search-mcp 先清引擎的暫避表再查一次（不帶號碼牌，不接 Claude 網搜備援）。查成沒有照 `search_failure`：
+    search-mcp 那一趟沒走完（金鑰沒設、連不上…）與它回了但 SearXNG 壞了（出錯、要用的引擎全沒回應）都是壞的。"""
     try:
-        outcome = await search_web(f"鳴潮 {int(time.time())}", settings=AskAIWebSettings())
+        outcome = await remote_search_web(f"鳴潮 {int(time.time())}", reset_blocked=True)
     except Exception as exc:  # 邊界：面板的一次探測，任何錯都要回報成「壞」而不是炸掉面板
         status = _remember("web_search", Status("alert", f"查詢出錯：{type(exc).__name__}: {exc}"[:200]))
         return RetestResult(False, status.text)
-    error = (outcome.meta or {}).get("error") if isinstance(getattr(outcome, "meta", None), dict) else None
-    if error:
-        status = _remember("web_search", Status("alert", f"SearXNG 回錯誤：{error}"))
+    failure = search_failure(outcome)
+    if failure and (outcome.meta or {}).get(NOT_SEARCHED):
+        status = _remember("web_search", Status("alert", f"search-mcp 沒查成：{failure}"))
+    elif failure:
+        status = _remember("web_search", Status("alert", f"SearXNG 這次壞了：{failure}"))
     else:
+        cleared = (outcome.meta or {}).get("cleared_engines") or []
         unresponsive = (outcome.meta or {}).get("unresponsive_engines") or []
         note = f"查到 {len(outcome.results)} 筆" + (f"，{len(unresponsive)} 個引擎沒回應" if unresponsive else "")
         if cleared:
