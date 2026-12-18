@@ -12,7 +12,8 @@
   （一次查詢裡、新聞的兩路、補查合併、Claude 網搜備援的結果都用它；只有網址時用 `url_key`，守衛擋自己比網址字串）。
 - `snippet_date(snippet, now)`：Yahoo 摘要開頭的日期 →（ISO 日期, 拿掉日期的摘要）。
 - `service_broken(outcome)`／`worth_retry(outcome)`：這次是不是壞了、值不值得過幾秒重查。
-- `blocked_engines()`／`reset_blocked()`：暫避中的引擎（狀態面板）、清掉暫避表。
+- `blocked_engines()`／`reset_blocked()`：暫避中的引擎、清掉暫避表（這個行程的那份；查 SearXNG 的是 search-mcp，
+  bot 的狀態面板經它回報的快照看、重測時請它清）。
 - `format_web_context_lines(results, answers)`：關鍵字模式塞進 prompt 的那幾行。
 
 規則：

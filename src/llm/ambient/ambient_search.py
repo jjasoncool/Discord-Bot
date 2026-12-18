@@ -1,7 +1,8 @@
 """插話時先查一次：琇紫判斷要不要插話的同一次生成裡，可以先查一次遊戲情報、網路或這個頻道的聊天紀錄，再決定要不要開口、講什麼。
 
 架構定位：功能層（`llm/ambient`）。上層：`ambient_reply._gather_inputs`（準備工具）、`_generate`（交給模型）。
-下層：`llm.retrievers.intel`（遊戲情報工具，連 search-mcp）、`llm.retrievers.web`（網路搜尋工具）、
+下層：`llm.retrievers.intel`（遊戲情報工具，連 search-mcp）、`llm.retrievers.web`（網路搜尋工具；去查那一步是
+`services.llm_proxy.remote_web_search`，請 search-mcp 查）、
 `llm.retrievers.chat_search`（聊天紀錄搜尋的宣告；工具本身由 `ambient_reply` 建好交進來，這一層不認 Discord）、
 `llm.persona.member_names`（名字檢查）、`llm.storage.member_profile_store`（自介與印象裡的暱稱）、
 `utils.daily_quota`、`utils.hot_files`、`sys_settings.switches`、`sys_settings.tool_access`（授權表）。
@@ -57,7 +58,7 @@ from llm.retrievers.web import WebSearchTools
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ONE_CHANNEL_TOOL
 from llm.retrievers.web.tools import ANSWER_KINDS, WEB_SEARCH_TOOL
 from services.claude_usage import NIGHTLY, Charge
-from services.llm_proxy import claude_web_fallback
+from services.llm_proxy import remote_web_search
 from sys_settings import switches, tool_access
 from sys_settings.llm_settings import AmbientSearchSettings, AskAIIntelSettings, AskAIWebSettings
 from sys_settings.search_settings import INTERNET_SEARCH_TOOL
@@ -266,9 +267,9 @@ async def prepare(question: str, *, now: Callable[[], datetime], names: NamesPro
         except asyncio.TimeoutError:
             logger.warning("ambient 查詢：準備情報工具超過 %.0f 秒，這次只給網路搜尋 trace=%s",
                            settings.intel_prepare_seconds, trace_id)
-    # SearXNG 壞掉時改用 Claude 網搜（開關 claude_web_fallback_mode），花費記在夜間工作區
+    # 請 search-mcp 查；SearXNG 壞掉時改用 Claude 網搜（開關 claude_web_fallback_mode），花費記在夜間工作區
     web = WebSearchTools(settings=_WEB_SETTINGS, instructions="",
-                         fallback=claude_web_fallback(Charge(NIGHTLY, "web_fallback", ref="ambient")),
+                         search=remote_web_search(Charge(NIGHTLY, "web_fallback", ref="ambient")),
                          ) if INTERNET_SEARCH_TOOL in granted else None
     if switches.current().ambient_chat_search_mode != "on":
         chat = None

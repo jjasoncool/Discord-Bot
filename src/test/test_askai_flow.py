@@ -196,6 +196,8 @@ class _Harness:
         self.deleted = None          # 這個頻道最近被刪的訊息（deleted_context 的回傳）
         self.deleted_calls = []
         self.fallback_charges = []   # Claude 網搜備援記在誰（高階題才會新建）
+        self.local_search = self._remote_web_search("夜間")   # 本地題的網搜（模組載入時就建好的那個）的替身
+        self.fallback_charges.clear()
         self.foreground = 0          # 標記前景（本地大模型）活動幾次
         # 做檔給不給照功能自己的開關（/askai 高階、乾爹串各一把）：少了欄位會被當成關著，所以都寫出來
         self.switch = SimpleNamespace(askai_web_search_mode=web_mode, askai_intel_search_mode=intel_mode,
@@ -231,9 +233,16 @@ class _Harness:
         self.web_tool_kwargs = kwargs
         return SimpleNamespace(calls=self.web_tool_calls, instructions="【網搜規則】")
 
-    async def _search_web(self, query, **kwargs):
-        self.web_calls.append((query, kwargs))
-        return self.web_outcome
+    def _remote_web_search(self, charge=None):
+        """假的 `remote_web_search`：記下備援算誰的；回的函式記下查了什麼、回 `self.web_outcome`。"""
+        self.fallback_charges.append(charge)
+
+        async def search(query, kind, route, record=None):
+            self.web_calls.append((query, {"kind": kind, **route}))
+            return self.web_outcome
+
+        search.label = f"網搜:{getattr(charge, 'workspace', charge)}"
+        return search
 
     async def _run_with_intel(self, generate, *, question, enabled, meta, settings, also=(), with_intel=(), after_fetch=None,
                               after_fetch_rules="", allowed=None):
@@ -279,10 +288,6 @@ class _Harness:
         self.system_models = [*getattr(self, "system_models", []), model]
         return f"SYSTEM:{model}" if lc.is_claude_model(model) else "SYSTEM"
 
-    def _claude_web_fallback(self, charge):
-        self.fallback_charges.append(charge)
-        return f"備援:{charge.workspace}"
-
     def _note_foreground(self):
         self.foreground += 1
 
@@ -295,7 +300,8 @@ class _Harness:
         return [
             mock.patch.object(lc, "load_system_prompt", self._system_prompt),
             mock.patch.object(lc, "note_foreground_activity", self._note_foreground),
-            mock.patch.object(lc, "claude_web_fallback", self._claude_web_fallback),
+            mock.patch.object(lc, "remote_web_search", self._remote_web_search),
+            mock.patch.object(lc, "_LOCAL_WEB_SEARCH", self.local_search),
             mock.patch.object(lc, "retrieve_discord_context", self._discord),
             mock.patch.object(lc, "retrieve_rag_context_sync", self._rag),
             mock.patch.object(lc, "member_names_from_guild", lambda guild: {"1111": ["甲"], "2222": ["乙", "小乙"]}),
@@ -306,7 +312,6 @@ class _Harness:
             mock.patch.object(lc, "_tool_audience", lambda user: self.audience),
             mock.patch.object(lc.switches, "current", lambda: self.switch),
             mock.patch.object(lc, "should_search", lambda q: self.intent),
-            mock.patch.object(lc, "search_web", self._search_web),
             mock.patch.object(lc, "format_web_context_lines", lambda results, answers: [f"[網] {r.title} {r.url}" for r in results]),
             mock.patch.object(lc, "WebSearchTools", self._web_tools),
             mock.patch.object(lc, "name_parts_for", self._name_parts),
@@ -491,11 +496,27 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
         h = await self._harness(web_mode="keyword", web_triggered=True).run(question="台北明天天氣")
         self.assertEqual(len(h.web_calls), 1)
         self.assertEqual(h.web_calls[0][0], "台北 天氣", "送 SearXNG 的是改寫過的關鍵字")
+        self.assertEqual(h.web_calls[0][1], {"kind": "general", "categories": ["general"], "time_range": "day",
+                                             "language": "zh-TW", "engines": None}, "請 search-mcp 查，路由照關鍵字判斷的")
         self.assertEqual(h.prompt["web_context"], ["[網] 天氣預報 https://w/1"])
         web_meta = h.history[0]["web_meta"]
         self.assertEqual((web_meta["mode"], web_meta["triggered"], web_meta["engines"]), ("keyword", True, ["bing"]))
         self.assertEqual(web_meta["results_preview"][0]["url"], "https://w/1")
         self.assertEqual(h.intel_calls[0]["also"], [], "keyword 模式不把網搜當工具")
+
+    async def test_keyword_search_keeps_what_the_fallback_did_and_tells_it_the_news_kind(self):
+        asked = []
+
+        async def search(query, kind, route, record):
+            asked.append((query, kind))
+            record.update(fallback_source="claude", fallback_urls=["https://c.example/3"])
+            return SimpleNamespace(results=[], answers=[], meta={"error": None})
+
+        intent = SimpleNamespace(categories="news", time_range=None, language=None)
+        outcome = await lc._keyword_web_search("輝達 財報", intent, None, search)
+        self.assertEqual(asked, [("輝達 財報", "news")], "新聞路由告訴備援是新聞")
+        self.assertEqual((outcome.meta["fallback_source"], outcome.meta["fallback_urls"]),
+                         ("claude", ["https://c.example/3"]), "備援的經過留在 meta，回答才附得上來源")
 
     async def test_keyword_search_with_a_member_name_is_recorded_but_still_sent(self):
         h = self._harness(web_mode="keyword", web_triggered=True)
@@ -516,7 +537,8 @@ class AskaiFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_mode_hands_the_name_screen_to_the_web_tool(self):
         h = await self._harness(web_mode="tool", intel_mode="on").run(question="<@2222> 這是什麼")
-        self.assertIs(h.web_tool_kwargs["fallback"], lc._LOCAL_WEB_FALLBACK, "SearXNG 壞掉時的 Claude 網搜備援，記在夜間工作區")
+        self.assertIs(h.web_tool_kwargs["search"], h.local_search, "請 search-mcp 查；Claude 網搜備援記在夜間工作區的那個")
+        self.assertNotIn("fallback", h.web_tool_kwargs, "bot 這邊不自己接備援")
         screen = h.web_tool_kwargs["screen"]
         self.assertEqual(await screen("小乙 生日"), "群友名字")
         self.assertIsNone(await screen("鳴潮 版本"))
@@ -724,7 +746,7 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(spec.max_output_tokens, 16000, "Claude 的上限連思考一起算，不能用本地的回答上限")
         self.assertEqual({(SPONSOR, "1111")}, {(c.workspace, c.user_id) for c in h.fallback_charges},
                          "網搜備援記在發問的乾爹")
-        self.assertEqual("備援:sponsor", h.web_tool_kwargs["fallback"])
+        self.assertEqual("網搜:sponsor", h.web_tool_kwargs["search"].label)
         self.assertEqual(0, h.foreground, "高階不用顯示卡，背景插話不必讓位")
         self.assertIn("💬 **回答（高階 Sonnet 5.5）：** Hermes 的回答", h.sent[0])
         self.assertEqual(SONNET, h.history[0]["model"])
@@ -733,20 +755,13 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         h = await self._harness(web_mode="tool").run(question="今汐怎麼配隊")
         self.assertEqual([], h.jobs.specs, "本地題不交給 Hermes")
         self.assertEqual([], h.fallback_charges, "本地題的網搜備援記在夜間工作區（模組載入時就建好）")
-        self.assertIs(lc._LOCAL_WEB_FALLBACK, h.web_tool_kwargs["fallback"])
+        self.assertIs(h.local_search, h.web_tool_kwargs["search"])
         self.assertEqual(1, h.foreground, "本地題開始時標記前景活動（結束那次在排隊工作者裡）")
         self.assertIn("💬 **回答：** 回答在這", h.sent[0])
 
     async def test_keyword_search_fallback_is_billed_to_the_asker_too(self):
-        given = []
-
-        async def with_fallback(outcome, query, kind, fallback, note):
-            given.append(fallback)
-            return outcome
-
-        with mock.patch.object(lc, "with_fallback", with_fallback):
-            h = await self._harness(web_mode="keyword", web_triggered=True).run(question="今天台北天氣", model=SONNET)
-        self.assertEqual(["備援:sponsor"], given)
+        h = await self._harness(web_mode="keyword", web_triggered=True).run(question="今天台北天氣", model=SONNET)
+        self.assertEqual(1, len(h.web_calls), "關鍵字模式也請 search-mcp 查")
         self.assertEqual({(SPONSOR, "1111")}, {(c.workspace, c.user_id) for c in h.fallback_charges})
 
     async def test_claude_gets_the_cards_but_not_the_deleted_messages(self):

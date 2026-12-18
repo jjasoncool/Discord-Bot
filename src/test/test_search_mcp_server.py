@@ -5,6 +5,9 @@
   - 讀網頁只抓公開網路的網址、只走 `safe_fetch`；搜尋的查詢字、讀網頁的網址有群友名字照設定記下或擋
   - 維基、萌娘、Fandom 的條目改讀 API：表明身分的識別字串、回原本的頁面網址、讀不到不退回瀏覽器標頭、每站限同時連線數
   - Claude 網搜備援只在 SearXNG 壞了才經 bot 的轉送打，只認 search-mcp 專用的金鑰（通知的共用密鑰不算）
+  - bot 自己的網搜（`_meta` 帶標記）要先過金鑰驗證（比的是用共用金鑰算的憑證，金鑰本身不出現在請求與 log）：沒過就
+    什麼都不做。過了才照它給的路由查、不再做名字檢查、回完整的結果；有號碼牌才備援、照牌記帳，沒有就不備援
+  - 標記沒過驗證、帶的是另一版 bot 的號碼牌欄位，都回錯：不能落到 Hermes 那條照原始參數認工作的記帳
   - 查詢字、原句、網址只記在 DEBUG：乾爹串經 Hermes 查的字也從這裡過，不進正式的 log
   - 常駐模式只接受本機與 docker 服務名稱的 Host（防 DNS rebinding）
 
@@ -16,6 +19,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -37,15 +41,25 @@ from llm import mcp_server  # noqa: E402
 from services.search import SOURCES, DocumentNotFound  # noqa: E402
 from services.search.text import html_to_text, normalize, page_text  # noqa: E402
 from llm.retrievers.web import WebResult, WebRetrievalOutcome  # noqa: E402
-from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
+from llm.retrievers.intel import client as intel_client  # noqa: E402
+from llm.retrievers.web import searxng  # noqa: E402
+from llm.retrievers.web.tools import web_call  # noqa: E402
+from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings  # noqa: E402
 from sys_settings import tool_access  # noqa: E402
+from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
 from sys_settings.search_settings import (  # noqa: E402
-    INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, SearchSettings,
+    INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, WEB_CALL_META, WEB_TICKET_META, SearchSettings,
 )
 from utils.safe_fetch import Fetched  # noqa: E402
 from test import assert_only_in_debug, timing_sensitive  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
 from test.test_search_rerank import StubReranker  # noqa: E402
+
+
+#: bot 與 search-mcp 之間的金鑰（假的；正式的那把測試隔離已經從環境變數拿掉）
+KEY = "fake-relay-key-7f3a9c"
+#: 兩邊的時鐘（假的，unix 秒）
+NOW = 1797000000
 
 
 def _find_enums(schema) -> list[list]:
@@ -150,33 +164,229 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"query": "輝達 財報", "kind": "news"}, seen["search_args"], "帶原始參數，bot 照它認是哪件工作")
         self.assertEqual("https://claude.example/1", result.structured_content["results"][0]["url"])
 
-    async def test_the_bots_ticket_goes_straight_to_claude_and_back(self):
-        """bot 自己的網搜壞了才帶號碼牌來：不再查 SearXNG，號碼牌交給轉送，結果原樣交回 bot。"""
-        from llm.retrievers.intel.client import ask_web_fallback
+    @contextlib.contextmanager
+    def _bot_side(self, *, broken=False, claude=None, bot_key=KEY, mcp_key=KEY, bot_now=NOW, mcp_now=NOW):
+        """bot 與 search-mcp 兩邊各拿一把（假的）金鑰、各看一個（假的）時鐘；SearXNG、Claude 轉送、群友名單都是替身。
+        交出（SearXNG 收到的查詢與路由, 轉送被要了幾次、各帶什麼）。金鑰給空字串＝那一邊沒設。"""
+        searched, relays = [], []
 
-        seen = []
+        async def search(q, **kw):
+            searched.append((q, {key: kw.get(key) for key in ("categories", "time_range", "language", "engines")}))
+            if broken:
+                return WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+            return WebRetrievalOutcome(results=[WebResult(title="t", url="https://n.example/1", snippet="摘要",
+                                                          engine="yahoo", published_date="2026-12-01")],
+                                       meta={"error": None})
 
-        def fallback_for(settings, ticket=""):
-            async def fallback(query, kind):
-                seen.append((query, kind, ticket))
-                return WebRetrievalOutcome(results=[WebResult(title="c", url="https://claude.example/1", snippet="",
-                                                              engine="claude", published_date="2026-11-26")],
-                                           answers=["重點"], meta={"source": "claude", "error": None})
-            return fallback
+        def relay_for(settings, ticket="", search_args=None):
+            relays.append({"ticket": ticket, "search_args": search_args})
+            return claude
 
-        searxng = mock.AsyncMock()
-        with mock.patch("llm.retrievers.web.tools.search_web", searxng), \
-                mock.patch.object(mcp_server, "relay_web_fallback", fallback_for):
-            outcome = await ask_web_fallback("輝達 財報", "news", "t-123", server=mcp_server.server)
-        searxng.assert_not_called()
-        self.assertEqual([("輝達 財報", "news", "t-123")], seen)
+        def settings_with(key):
+            return lambda: NotifyServerSettings(search_relay_key=key, bot_url="http://bot:5000")
+
+        self.addCleanup(intel_client._blocked_seen.clear)
+        with mock.patch("llm.retrievers.web.tools.search_web", side_effect=search), \
+                mock.patch.object(mcp_server, "relay_web_fallback", relay_for), \
+                mock.patch.object(mcp_server, "exported_name_parts", lambda: None), \
+                mock.patch.object(intel_client, "NotifyServerSettings", settings_with(bot_key)), \
+                mock.patch.object(mcp_server, "NotifyServerSettings", settings_with(mcp_key)), \
+                mock.patch.object(intel_client, "_clock", lambda: bot_now), \
+                mock.patch.object(mcp_server, "_clock", lambda: mcp_now):
+            yield searched, relays
+
+    async def _bot_search(self, query="輝達 財報", *, broken=False, claude=None, bot_key=KEY, mcp_key=KEY, bot_now=NOW,
+                          mcp_now=NOW, **kwargs):
+        """bot 那一頭（`remote_search_web`）連這個行程裡的 server。回（結果, SearXNG 收到的, 轉送收到的）。"""
+        with self._bot_side(broken=broken, claude=claude, bot_key=bot_key, mcp_key=mcp_key, bot_now=bot_now,
+                            mcp_now=mcp_now) as (searched, relays):
+            outcome = await intel_client.remote_search_web(query, server=mcp_server.server, **kwargs)
+        return outcome, searched, relays
+
+    async def _call_with(self, meta, query="輝達 財報", kind="general"):
+        """直接帶這份 `_meta` 叫 `internet_search`（要先進 `_bot_side`）；回 MCP 的結果。"""
+        async with intel_client._connect(mcp_server.server, AskAIIntelSettings()) as client:
+            return await client.call_tool(INTERNET_SEARCH_TOOL, {"query": query, "kind": kind}, meta=meta)
+
+    async def test_the_bots_search_follows_its_route_and_is_not_screened_again(self):
+        blocking = AskAIWebSettings().model_copy(update={"name_check": "block"})
+        with mock.patch.object(mcp_server, "AskAIWebSettings", lambda: blocking):
+            outcome, searched, relays = await self._bot_search("小乙 生日", categories="news", time_range="day",
+                                                               language="zh-TW")
+        self.assertEqual(searched, [("小乙 生日", {"categories": "news", "time_range": "day", "language": "zh-TW",
+                                                 "engines": None})], "名字片段沒匯出、設定是擋，Hermes 的請求會被擋；bot 的照查")
+        self.assertEqual([(hit.url, hit.snippet, hit.published_date) for hit in outcome.results],
+                         [("https://n.example/1", "摘要", "2026-12-01")], "回完整的結果")
+        self.assertTrue(intel_client.searched(outcome))
+        self.assertEqual(relays, [], "沒有號碼牌：不備援")
+
+    async def test_the_bots_search_without_a_ticket_never_falls_back(self):
+        outcome, searched, relays = await self._bot_search(broken=True)
+        self.assertEqual(len(searched), 1)
+        self.assertEqual(relays, [], "沒帶號碼牌的（夜間重搜、狀態面板、備援關著）不照 Hermes 的方式記帳")
+        self.assertEqual(outcome.meta["error"], "timeout")
+        self.assertNotIn(intel_client.NOT_SEARCHED, outcome.meta, "search-mcp 本身有回")
+        self.assertEqual(intel_client.search_failure(outcome), "timeout", "但 SearXNG 壞了，一樣算沒查成")
+
+    async def test_the_bots_ticket_bills_the_claude_fallback_only_when_searxng_is_broken(self):
+        asked = []
+
+        async def claude(query, kind):
+            asked.append((query, kind))
+            return WebRetrievalOutcome(results=[WebResult(title="c", url="https://claude.example/1", snippet="",
+                                                          engine="claude", published_date="2026-11-26")],
+                                       answers=["重點"], meta={"source": "claude", "error": None})
+
+        record = {}
+        outcome, searched, relays = await self._bot_search(broken=True, claude=claude, kind="news", ticket="t-123",
+                                                           record=record)
+        self.assertEqual(len(searched), 1, "先查 SearXNG，壞了才備援")
+        self.assertEqual(relays, [{"ticket": "t-123", "search_args": None}], "照號碼牌記帳，不帶 Hermes 認工作用的原始參數")
+        self.assertEqual(asked, [("輝達 財報", "news")])
         self.assertEqual((["https://claude.example/1"], ["重點"], "claude"),
                          ([hit.url for hit in outcome.results], outcome.answers, outcome.meta["source"]))
-        with mock.patch.object(mcp_server, "relay_web_fallback", lambda settings, ticket="": None):
-            self.assertIsNone(await ask_web_fallback("q", "general", "t-1", server=mcp_server.server), "沒設網址或密鑰")
-        with self.assertLogs("llm.retrievers.intel.client", "WARNING"):
-            self.assertIsNone(await ask_web_fallback("q", "general", "t-1", server="http://127.0.0.1:9/mcp"),
-                              "search-mcp 連不上：照 SearXNG 原本的錯誤，不讓插話或 /askai 出錯")
+        self.assertEqual(record, {"fallback_reason": "timeout", "fallback_used": True, "fallback_source": "claude",
+                                  "fallback_urls": ["https://claude.example/1"]}, "備援的經過交回 bot 的呼叫紀錄")
+        asked.clear()
+        outcome, _searched, _relays = await self._bot_search(claude=claude, ticket="t-123")
+        self.assertEqual((asked, outcome.results[0].url), ([], "https://n.example/1"), "SearXNG 查得到就不用備援")
+        no_fallback = web_call("輝達 財報", "general", {}, key=KEY, at=NOW, ticket="t-123", fallback=False)
+        with self._bot_side(broken=True, claude=claude) as (_searched, relays):
+            reply = (await self._call_with({WEB_CALL_META: no_fallback})).structured_content
+        self.assertEqual((asked, relays, reply["meta"]["error"]), ([], [], "timeout"), "標記說不要備援：有號碼牌也不接")
+
+    async def test_a_mark_that_fails_the_key_check_does_nothing_at_all(self):
+        """標記沒過驗證：不查、不清暫避表、不落到 Hermes 那條；bot 那一頭看到的是沒查成。"""
+        route = {"categories": "news", "time_range": None, "language": None, "engines": None}
+        good = web_call("輝達 財報", "general", route, key=KEY, at=NOW, reset_blocked=True)
+        cases = {
+            "search-mcp 這邊沒設金鑰": (dict(mcp_key=""), good),
+            "兩邊都沒設金鑰（憑證是拿空的金鑰算的）": (dict(mcp_key=""), web_call("輝達 財報", "general", route, key="", at=NOW,
+                                                                    reset_blocked=True)),
+            "沒帶送出的時刻": ({}, {name: value for name, value in good.items() if name != "at"}),
+            "送出的時刻被改掉（憑證是原本那個時刻的）": ({}, dict(good, at=NOW + 30)),
+            "送出的時刻太舊（憑證是對的）": (dict(mcp_now=NOW + 61), good),
+            "兩邊的金鑰不一樣": (dict(mcp_key="另一把假的金鑰"), good),
+            "沒帶憑證": ({}, {name: value for name, value in good.items() if name != "proof"}),
+            "憑證不是字串": ({}, dict(good, proof=123)),
+            "憑證是別的內容的（改了路由）": ({}, dict(good, route=dict(route, engines="yahoo"))),
+            "憑證是別的內容的（加了號碼牌）": ({}, dict(good, ticket="t-9", fallback=True)),
+            "整個標記不是字典": ({}, "t-123"),
+            "內容讀不懂（號碼牌不是字串）": ({}, dict(good, ticket=5)),
+        }
+        self.addCleanup(searxng._blocked_until.clear)
+        for label, (keys, mark) in cases.items():
+            searxng._blocked_until["duckduckgo"] = time.monotonic() + 600
+            with self.subTest(label), self._bot_side(**keys) as (searched, relays), \
+                    self.assertLogs(mcp_server.logger, "WARNING") as logs:
+                result = await self._call_with({WEB_CALL_META: mark})
+                self.assertTrue(result.is_error)
+                self.assertEqual((searched, relays), ([], []), "沒查，也沒落到 Hermes 那條（它會照原始參數準備備援）")
+                self.assertIn("duckduckgo", searxng.blocked_engines(), "要求清暫避表也不照做")
+                said = "".join(logs.output) + "".join(getattr(part, "text", "") for part in result.content or [])
+                self.assertNotIn(KEY, said)
+                self.assertNotIn(good["proof"], said, "金鑰與憑證都不進 log 與回給對方的錯誤")
+        with self.assertLogs("llm.retrievers.intel.client", "WARNING"), self.assertLogs(mcp_server.logger, "WARNING"):
+            outcome, searched, _relays = await self._bot_search(mcp_key="另一把假的金鑰")
+        self.assertEqual(searched, [])
+        self.assertIn(intel_client.NOT_SEARCHED, outcome.meta, "bot 那一頭看到的是沒查成")
+
+    async def test_a_mark_is_only_good_around_the_moment_it_was_sent(self):
+        """憑證對了還要看送出的時刻：跟 search-mcp 的時鐘差太多就不收，被看到的請求隔一陣子重送不了。"""
+        from sys_settings.search_settings import WEB_CALL_MAX_AGE_SECONDS as limit
+
+        refused = {"過期（送出後才到）": dict(mcp_now=NOW + limit + 1), "來自太遠的未來": dict(mcp_now=NOW - limit - 1)}
+        for label, clocks in refused.items():
+            with self.subTest(label), self.assertLogs("llm.retrievers.intel.client", "WARNING"), \
+                    self.assertLogs(mcp_server.logger, "WARNING") as logs:
+                outcome, searched, _relays = await self._bot_search(**clocks)
+                self.assertEqual(searched, [])
+                self.assertIn(intel_client.NOT_SEARCHED, outcome.meta)
+                self.assertIn(f"差 {limit + 1} 秒", "".join(logs.output), "原因另列一種，看得出是時刻、不是金鑰")
+        accepted = {"剛好在容許值（晚到）": dict(mcp_now=NOW + limit), "剛好在容許值（bot 的鐘快一點）": dict(mcp_now=NOW - limit),
+                    "bot 的鐘帶小數": dict(bot_now=NOW + 0.9, mcp_now=NOW + 0.2)}
+        for label, clocks in accepted.items():
+            with self.subTest(label):
+                outcome, searched, _relays = await self._bot_search(**clocks)
+                self.assertEqual(len(searched), 1)
+                self.assertTrue(intel_client.searched(outcome))
+
+    async def test_the_shared_key_itself_never_leaves_the_bot_or_reaches_any_log(self):
+        """送出去的是用金鑰算的憑證。MCP 套件在 DEBUG 會把整個請求寫進 log，所以把每個 logger 開到 DEBUG 看。"""
+        import httpx2
+        from mcp.client.streamable_http import streamable_http_client
+
+        seen: list[str] = []
+
+        class Keep(logging.Handler):
+            def emit(self, record):
+                seen.append(record.getMessage())
+
+        keep = Keep(level=logging.DEBUG)
+        names = [name for name in logging.root.manager.loggerDict if name.split(".")[0] in ("mcp", "httpx2", "llm")]
+        for name in ("", *names):
+            target = logging.getLogger(name)
+            self.addCleanup(target.setLevel, target.level)
+            self.addCleanup(target.removeHandler, keep)
+            target.setLevel(logging.DEBUG)
+            target.addHandler(keep)
+
+        app = mcp_server.server.streamable_http_app(**{k: v for k, v in mcp_server.http_options().items()
+                                                         if k != "host"})
+
+        def connect(target, settings, *, timeout=None):
+            http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
+            return intel_client.Client(streamable_http_client("http://127.0.0.1:8765/mcp", http_client=http))
+
+        record = {}
+        async with app.router.lifespan_context(app):
+            with mock.patch.object(intel_client, "_connect", connect):
+                outcome, searched, _relays = await self._bot_search("颱風", categories="news", ticket="t-1", record=record)
+        self.assertEqual(len(searched), 1, "經串流 HTTP 的傳輸也驗得過")
+        self.assertTrue(any("tools/call" in line for line in seen), "真的記到了請求的內容，這個檢查才有意義")
+        self.assertNotIn(KEY, "".join(seen))
+        self.assertNotIn(KEY, repr((outcome, record)), "也不在回傳與呼叫紀錄裡")
+
+    async def test_a_ticket_in_the_other_bot_versions_field_is_refused(self):
+        """兩邊的程式版本不一樣（bot 還帶著另一種號碼牌欄位）：回錯、請重啟 bot，不當成 Hermes 的請求重查與記帳。"""
+        with self._bot_side(broken=True) as (searched, relays), self.assertLogs(mcp_server.logger, "WARNING"):
+            result = await self._call_with({WEB_TICKET_META: "t-123"})
+        self.assertTrue(result.is_error)
+        self.assertIn("重啟 discord-bot", "".join(getattr(part, "text", "") for part in result.content or []))
+        self.assertEqual((searched, relays), ([], []), "不查 SearXNG，也不照 Hermes 的方式準備備援")
+
+    async def test_the_bots_mark_survives_the_http_transport(self):
+        # 其他幾則直接連同一個行程裡的 server；這一則經串流 HTTP 的傳輸（標記是 `_meta` 裡的一個字典，要序列化得過去）
+        import httpx2
+        from mcp.client.streamable_http import streamable_http_client
+
+        app = mcp_server.server.streamable_http_app(**{k: v for k, v in mcp_server.http_options().items()
+                                                         if k != "host"})
+
+        def connect(target, settings, *, timeout=None):
+            http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app))
+            return intel_client.Client(streamable_http_client("http://127.0.0.1:8765/mcp", http_client=http))
+
+        async with app.router.lifespan_context(app):
+            with mock.patch.object(intel_client, "_connect", connect):
+                outcome, searched, relays = await self._bot_search("颱風", categories="news", time_range="day")
+        self.assertEqual(searched, [("颱風", {"categories": "news", "time_range": "day", "language": None,
+                                             "engines": None})])
+        self.assertEqual((outcome.results[0].url, relays), ("https://n.example/1", []))
+
+    async def test_the_bot_sees_and_clears_the_blocked_engines_of_this_process(self):
+        self.addCleanup(searxng._blocked_until.clear)
+        searxng._blocked_until["duckduckgo"] = time.monotonic() + 600
+        started = time.time()
+        outcome, _searched, _relays = await self._bot_search()
+        seen_at, until = intel_client.last_blocked_engines()
+        self.assertNotIn("cleared_engines", outcome.meta)
+        self.assertGreaterEqual(seen_at, started)
+        self.assertAlmostEqual(until["duckduckgo"], started + 600, delta=30)
+        outcome, _searched, _relays = await self._bot_search(reset_blocked=True)
+        self.assertEqual(outcome.meta["cleared_engines"], ["duckduckgo"])
+        self.assertEqual(searxng.blocked_engines(), {}, "清的是 search-mcp 這個行程的那份")
+        self.assertEqual(intel_client.last_blocked_engines()[1], {})
 
     async def test_source_choices_come_from_the_registry(self):
         tools = {t.name: t for t in await mcp_server.server.list_tools()}

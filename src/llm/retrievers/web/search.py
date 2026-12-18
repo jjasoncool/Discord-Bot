@@ -1,8 +1,9 @@
 """一次網路搜尋：依路由挑引擎 → 查 SearXNG → 窄路由結果太少就換通用引擎補；這次壞了而且可能是一時的就重查一次。
 
-架構定位：LLM 技術層（`llm/retrievers/web`）。上層：`tools.WebSearchTools`（工具模式：/askai、插話、search-mcp 的
-`internet_search`）、/askai 的關鍵字模式（`commands.llm_commands`）、狀態面板的網路搜尋重測（`commands.admin_status`）。
-下層：`searxng.fetch_web_results`（只有這裡叫它）。
+架構定位：LLM 技術層（`llm/retrievers/web`）。只在 search-mcp 那個行程跑（引擎暫避、快取只有一份）：上層是
+`tools.search_with_fallback`（search-mcp 的 `internet_search`：Hermes 的請求經 `WebSearchTools`，bot 自己的網搜照它給的
+路由直接叫）與網搜評估。bot 行程裡的呼叫端（/askai 工具模式與關鍵字模式、插話、夜間資料庫、狀態面板重測）不直接叫，
+走 `llm.retrievers.intel.client.remote_search_web`（守衛擋）。下層：`searxng.fetch_web_results`（只有這裡叫它）。
 
 介面：
 - `await search_web(query, *, settings, categories=, time_range=, language=, engines=, logger_override=)` →
@@ -16,6 +17,10 @@
 - 查詢字只記 DEBUG，INFO 只記原因與筆數（記在哪個 logger 見 `searxng` 的模組說明，怎麼臨時開 DEBUG 見 `llm.mcp_server` 的）。
 
 例外與決策：
+- 補查那一趟的結果記在 `meta["fallback"]`（`attempted`、`result_count`、`error`、`broken`：它自己壞了沒，照
+  `service_broken` 判）。補查回 0 筆時交回去的其他 meta 是主搜的，`service_broken` 看到的也是主搜的引擎狀態：主搜的
+  引擎全沒回應就算壞，重查與 Claude 網搜備援照它走（再試一次、換來源是對的）；「這次算不算查過」是另一個問題，
+  由 `llm.retrievers.intel.client.search_failure` 連 `broken` 一起看。
 - 新聞（`_search_news`）兩路同時送：新聞引擎有日期、一律不帶時間範圍（它不支援，帶了 SearXNG 直接跳過它、也不算
   沒回應，最準的新聞整個不見）；呼叫端指定了時間範圍時，抓回來再照日期濾掉早於那段時間的（沒日期的留著、排在後面）。
   一般引擎限最近 `news_recent_time_range`（呼叫端指定了就用它），補新聞引擎漏掉的題目或逾時的那幾次，日期從摘要開頭讀
@@ -213,6 +218,9 @@ async def _search(query: str, *, settings: Any, categories: str | None, time_ran
         "attempted": True,
         "result_count": len(fallback.results),
         "error": fallback.meta.get("error"),
+        # 補查這一趟自己壞了沒（原因，沒壞是 None）。補查回 0 筆時，下面交回去的引擎狀態是主搜的：主搜的引擎全沒回應、
+        # 補查正常查完的那種，光看主搜的狀態分不出這次到底查過沒有
+        "broken": service_broken(fallback),
     }
     if not fallback.results:
         return WebRetrievalOutcome(results=outcome.results, meta={**outcome.meta, "fallback": fallback_meta},

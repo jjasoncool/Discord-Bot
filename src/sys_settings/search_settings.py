@@ -13,13 +13,24 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sys_settings.paths import ARTICLES_DB
 
 
-#: search-mcp 給 Hermes 的網路搜尋工具名稱。不叫 web_search：/askai 自己有一個 web_search，讀 search-mcp 的工具清單時
-#: 照這個名字濾掉，兩個同名會撞
+#: search-mcp 的網路搜尋工具名稱：宣告給 Hermes 的模型；bot 自己的網搜（本地模型看到的是 bot 宣告的 web_search）去查那
+#: 一步也叫它。不叫 web_search：讀 search-mcp 的工具清單時照這個名字濾掉，兩個同名會撞
 INTERNET_SEARCH_TOOL = "internet_search"
 #: search-mcp 給 Hermes 的讀網頁工具名稱（交辦研究、夜間工作讀搜到的網頁全文）
 READ_WEBPAGE_TOOL = "read_webpage"
-#: bot 呼叫 `internet_search` 時放在 MCP `_meta` 裡的號碼牌欄位：有它代表 bot 自己的 SearXNG 已經壞了，search-mcp
-#: 不再查 SearXNG、直接打 Claude 網搜，號碼牌原樣交給 bot 的轉送端點記帳。放 `_meta` 是因為模型看不到、Hermes 也帶不了
+#: bot 呼叫 `internet_search` 時放在 MCP `_meta` 裡的標記：bot 自己的網搜（插話、/askai、夜間、狀態面板）帶它，
+#: search-mcp 驗過上面的憑證才照路由查、不做名字檢查（bot 送出前做過）、回完整的結果。值是字典：`route`
+#: （categories、time_range、language、engines）、`ticket`（SearXNG 壞掉時 Claude 網搜備援記帳用的號碼牌，沒有就
+#: 不備援）、`fallback`、`reset_blocked`（先清引擎的暫避表）、`at`（送出的時刻，unix 秒）、`proof`（用 bot 與
+#: search-mcp 共用的 `NOTIFY_SEARCH_RELAY_KEY` 對查詢字與上面幾欄算的 HMAC）。認不認這個標記只看憑證與時刻：
+#: `_meta` 是任何連得到 search-mcp 的客戶端都帶得了的，不是邊界
+WEB_CALL_META = "discord-bot/web-search"
+#: 標記上送出的時刻跟 search-mcp 的時鐘最多差幾秒，超過就不收：看得到完整請求的人（例：把 MCP 套件的 logger 開到
+#: DEBUG 的 log）沒辦法隔一陣子再原樣重送。bot 與 search-mcp 在同一台主機、共用時鐘，請求從組好到被驗只隔連線的
+#: 時間（毫秒）；留一分鐘是給機器很忙、連線排隊時的餘裕
+WEB_CALL_MAX_AGE_SECONDS = 60
+#: 另一種 bot 的號碼牌欄位（值是一個字串）：兩邊的程式版本不一樣、bot 還帶著它時，search-mcp 認得出來並回錯。
+#: 不認的話那個請求會被當成 Hermes 的：重查一次 SearXNG、備援照 Hermes 的方式認工作記帳
 WEB_TICKET_META = "discord-bot/web-ticket"
 
 

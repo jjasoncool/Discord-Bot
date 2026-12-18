@@ -89,7 +89,7 @@ TOOLS: Mapping[str, Tool] = MappingProxyType({tool.name: tool for tool in (
     Tool("chat_search", "local", "聊天紀錄搜尋", "bot_chat", ("chat_search",)),
     # 本地模型有讀字模型時改給「看原圖分段」，同一個工具的另一種做法
     Tool("read_images", "local", "讀圖", "bot_images", ("read_images", "view_original_images")),
-    # 本地模型用 bot 自己的網路搜尋（web_search）：search-mcp 那個同功能的只給 Hermes
+    # 宣告給模型的只有 Hermes；本地模型看到的是 bot 宣告的 web_search（輪數、額度、名字檢查在 bot），去查那一步也叫它
     Tool(INTERNET_SEARCH_TOOL, "network", "網路搜尋", "intel", ("web_search",)),
     Tool(READ_WEBPAGE_TOOL, "network", "讀網頁", "intel"),
     # 收單就回、檔在 bot 背景做（services.claude_documents）；本地模型沒有

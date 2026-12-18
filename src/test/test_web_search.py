@@ -6,6 +6,7 @@
   - 窄路由（限類別或限時間）結果太少就換通用引擎補查；同一頁換個寫法只留一筆（`url_key`）
   - SearXNG 一時壞掉（逾時、連不上、5xx）同一條路由重查一次；4xx、引擎全被擋、查不到不重查
   - 只認條目名稱的維基不算數：其他引擎全沒回應時只拿到它的一筆也算壞了（重查、Claude 備援才接得上）
+  - 補查那一趟自己壞了沒要留在結果裡：主搜的引擎全沒回應、補查正常回 0 筆，重查與備援照舊走，但這次算查過
   - 查詢字只記 DEBUG：Hermes 替乾爹串、/askai 高階查的字也從這裡過，不能進正式 log
 
 同檔另有短時間內的快取、SearXNG 算不算壞了（`ServiceBrokenTests`）、擋直接呼叫 `fetch_web_results` 的守衛。
@@ -13,6 +14,7 @@
 """
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -229,6 +231,38 @@ class SearchWebTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([r.title for r in result.results], ["a1"])
         self.assertTrue(result.meta["fallback"]["attempted"])
+
+    async def test_the_top_up_says_whether_it_broke_so_a_clean_one_counts_as_searched(self):
+        # 走真的 `_search`，只換 `fetch_web_results`：主搜要用的引擎全沒回應（沒出錯、0 筆）才會補查
+        from llm.retrievers.intel.client import search_failure
+        from llm.retrievers.web.searxng import service_broken, worth_retry
+        from llm.retrievers.web.tools import outcome_from_payload, outcome_payload
+
+        def reply(*, engines, error=None, silent=()):
+            return WebRetrievalOutcome(results=[], meta={"result_count": 0, "error": error, "engines": engines,
+                                                         "unresponsive_engines": [list(item) for item in silent]})
+
+        primary = reply(engines="yahoo", silent=[("yahoo", "timeout")])
+        cases = {
+            "補查正常回 0 筆": (reply(engines="duckduckgo"), None, None),
+            "補查逾時": (reply(engines="duckduckgo", error="timeout"), "timeout", "引擎全沒回應"),
+            "補查出錯（5xx）": (reply(engines="duckduckgo", error="http_502"), "http_502", "引擎全沒回應"),
+            "補查的引擎也全沒回應": (reply(engines="duckduckgo", silent=[("duckduckgo", "CAPTCHA")]),
+                             "引擎全沒回應", "引擎全沒回應"),
+        }
+        for label, (top_up, broken, failure) in cases.items():
+            with self.subTest(label):
+                self.calls.clear()
+                self.replies = [primary, top_up]
+                result = await web_search_module._search("颱風 動態", settings=SETTINGS, categories=None, time_range="day",
+                                                         language=None, engines=None, log=web_search_module.logger)
+                self.assertEqual(len(self.calls), 2, "主搜沒出錯、結果太少：有補查")
+                self.assertEqual(result.meta["fallback"]["broken"], broken)
+                self.assertEqual((service_broken(result), worth_retry(result)), ("引擎全沒回應", True),
+                                 "要不要重查、要不要接備援照舊看主搜：語意不變")
+                back = outcome_from_payload(json.loads(json.dumps(outcome_payload(result), ensure_ascii=False)))
+                self.assertEqual(back.meta["fallback"], result.meta["fallback"], "經 search-mcp 回給 bot 之後還在")
+                self.assertEqual(search_failure(back), failure, "補查正常做完就是查過了；補查也壞了才算沒查成")
 
     async def test_no_fallback_when_it_would_not_help(self):
         cases = {

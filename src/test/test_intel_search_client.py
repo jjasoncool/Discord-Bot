@@ -6,6 +6,8 @@
   - 工具出錯、連線中途斷掉（服務重啟）都回 `{"error": ...}` 給模型，不能變成取消整個 /askai
   - 服務連不上或開關關著就不給情報工具、照沒有情報的方式回答；網路搜尋這類其他工具照樣給
   - 讀圖工具只跟著情報工具給：沒有情報就沒有文章 id 可讀，給了只會讓模型白叫一輪
+  - bot 的網路搜尋請 search-mcp 查（`remote_search_web`）：金鑰沒設不送出；連不上、逾時、回錯、另一版的格式都是
+    「沒查成」，search-mcp 回了但 SearXNG 壞了也是（`search_failure`），不能變成查過了、沒有結果；取消不重送
 
 同檔另有工具清單格式、翻頁提示、/askai 接線（只有第一則 @ 發問者）、讀圖元件組裝幾組。
 直接連同一個行程裡的 MCP server（`llm.mcp_server.server`），索引是假資料，不碰網路。
@@ -32,8 +34,11 @@ from llm.retrievers.intel import FETCH_TOOL, prepare_intel_session, run_with_int
 from llm.retrievers.intel import client as intel_client  # noqa: E402
 from llm.retrievers.intel.client import _SEARCH_FIELDS  # noqa: E402
 from services.search.text import normalize  # noqa: E402
-from sys_settings.llm_settings import AskAIIntelSettings  # noqa: E402
-from sys_settings.search_settings import SEARCH_SETTINGS  # noqa: E402
+from llm.retrievers.web import WebResult, WebRetrievalOutcome, WebSearchTools  # noqa: E402
+from llm.retrievers.web.tools import web_call  # noqa: E402
+from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings  # noqa: E402
+from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS, WEB_CALL_META  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
 from test.test_search_rerank import StubReranker  # noqa: E402
 
@@ -386,6 +391,174 @@ class WithIntelToolsTests(_IntelServerBase):
         self.assertFalse(_offers(web, None))
         both = intel_client.combine_runners(web, image_tool)
         self.assertTrue(_offers(both, image_tool))
+
+
+class RemoteWebSearchTests(unittest.IsolatedAsyncioTestCase):
+    """bot 的網路搜尋請 search-mcp 查（`remote_search_web`）。MCP 連線是假的：`self.reply` 是 search-mcp 的回覆，
+    換成例外就丟出來、給了 `self.gate` 就停在途中；送出去的參數記在 `self.sent`。金鑰是假的。"""
+
+    KEY = "fake-relay-key-7f3a9c"
+    NOW = 1797000000
+    FOUND = {"results": [{"title": "t", "url": "https://n.example/1", "snippet": "s", "engine": "yahoo",
+                          "published_date": None}], "answers": [], "meta": {"error": None},
+             "record": {}, "blocked_engines": {}}
+
+    def setUp(self):
+        self.sent = []
+        self.gate = None
+        self.reply = SimpleNamespace(is_error=False, structured_content=dict(self.FOUND), content=[])
+
+        async def call_tool(name, arguments, **kwargs):
+            self.sent.append({"name": name, "arguments": arguments, **kwargs})
+            if self.gate is not None:
+                await self.gate.wait()
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+        @contextlib.asynccontextmanager
+        async def connect(target, settings, *, timeout=None):
+            yield SimpleNamespace(call_tool=call_tool)
+
+        self.fake_connection = mock.patch.object(intel_client, "_connect", connect)
+        self.fake_connection.start()
+        self.addCleanup(self.fake_connection.stop)
+        self.addCleanup(intel_client._blocked_seen.clear)
+        # 這組不該在這個行程查 SearXNG：程式改壞走到那裡時讓它出錯，不真的打出去
+        for patcher in (mock.patch("llm.retrievers.web.tools.search_web",
+                                   side_effect=AssertionError("不該在這個行程查 SearXNG")),
+                        mock.patch.object(intel_client, "NotifyServerSettings", self.settings_with(self.KEY)),
+                        mock.patch.object(intel_client, "_clock", lambda: self.NOW + 0.7)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def settings_with(key):
+        return lambda: NotifyServerSettings(search_relay_key=key, bot_url="http://bot:5000")
+
+    async def test_the_route_goes_in_the_mark_and_the_wait_follows_the_caller(self):
+        settings = AskAIWebSettings(timeout_seconds=5, retry_delay_seconds=6)
+        outcome = await intel_client.remote_search_web("颱風", settings=settings, categories="news", time_range="day")
+        self.assertEqual([hit.url for hit in outcome.results], ["https://n.example/1"])
+        sent = self.sent[0]
+        self.assertEqual((sent["name"], sent["arguments"]), (INTERNET_SEARCH_TOOL, {"query": "颱風", "kind": "news"}))
+        route = {"categories": "news", "time_range": "day", "language": None, "engines": None}
+        self.assertEqual(sent["meta"], {WEB_CALL_META: web_call("颱風", "news", route, key=self.KEY, at=self.NOW)},
+                         "沒給號碼牌：標記裡不備援；憑證照送出去的查詢字、題目類型與送出的時刻算")
+        self.assertNotIn(self.KEY, repr(sent), "金鑰本身不放進請求")
+        self.assertEqual(sent["read_timeout_seconds"], 4 * 5 + 6 + intel_client._WEB_SEARCH_SLACK_SECONDS,
+                         "不帶備援：照 SearXNG 的時限、補查、重查算，不套備援的 150 秒")
+        await intel_client.remote_search_web("颱風", settings=settings, ticket="t-1")
+        self.assertEqual(self.sent[1]["read_timeout_seconds"], intel_client._WEB_FALLBACK_SECONDS)
+        self.assertEqual(self.sent[1]["meta"][WEB_CALL_META]["ticket"], "t-1")
+
+    async def test_without_the_shared_key_nothing_is_sent_and_the_reason_says_so(self):
+        with mock.patch.object(intel_client, "NotifyServerSettings", self.settings_with("")), \
+                self.assertLogs("llm.retrievers.intel.client", "WARNING"):
+            outcome = await intel_client.remote_search_web("颱風")
+        self.assertEqual(self.sent, [], "search-mcp 不會認沒有憑證的請求，送了只會被當成別人的")
+        self.assertIn(intel_client.NOT_SEARCHED, outcome.meta)
+        self.assertIn("NOTIFY_SEARCH_RELAY_KEY", intel_client.search_failure(outcome), "原因講得出是金鑰沒設")
+
+    async def test_a_search_mcp_that_did_not_answer_is_not_a_search_with_no_results(self):
+        def answered(content):
+            return SimpleNamespace(is_error=False, structured_content=content, content=[])
+
+        refused = SimpleNamespace(is_error=True, structured_content=None, content=[SimpleNamespace(text="標記不對")])
+        # 最後兩種是 search-mcp 還沒重啟到同一版：它把請求當成一般搜尋查了，回的是給模型的那種格式
+        cases = (("逾時", TimeoutError()), ("連線中途斷掉", ConnectionError("q=颱風")), ("search-mcp 回錯", refused),
+                 ("另一版的格式、0 筆", answered({"results": []})),
+                 ("另一版的格式、有結果", answered({"results": [{"title": "t", "url": "https://n.example/1", "snippet": "s"}]})))
+        for label, reply in cases:
+            self.reply = reply
+            self.sent.clear()
+            with self.subTest(label), self.assertLogs("llm.retrievers.intel.client", "WARNING") as logs:
+                outcome = await intel_client.remote_search_web("颱風", ticket="t-1")
+                self.assertEqual(1, len(self.sent), "沒查成不自動重送（帶號碼牌的重送會多跑一次備援）")
+                self.assertFalse(intel_client.searched(outcome))
+                self.assertIn(intel_client.NOT_SEARCHED, outcome.meta)
+                self.assertEqual((outcome.results, outcome.answers), ([], []), "那份結果不交給呼叫端")
+                self.assertTrue(outcome.meta["error"])
+                self.assertNotIn("颱風", "".join(logs.output), "查詢字不進 WARNING")
+        self.reply = answered(dict(self.FOUND, results=[]))
+        self.assertTrue(intel_client.searched(await intel_client.remote_search_web("颱風")), "查了、0 筆是另一回事")
+
+    def test_whether_a_search_was_done_is_one_judgement(self):
+        def outcome(results=(), *, answers=(), error=None, engines="yahoo,duckduckgo", silent=(), **meta):
+            hits = [WebResult(title="t", url=f"https://n.example/{n}", snippet="s", engine=engine)
+                    for n, engine in enumerate(results)]
+            return WebRetrievalOutcome(results=hits, answers=list(answers),
+                                       meta={"error": error, "engines": engines,
+                                             "unresponsive_engines": [list(item) for item in silent], **meta})
+
+        def topped_up(broken):
+            # 補查（`search._search` 換通用引擎再查的那一趟）記在 meta 的樣子
+            return {"attempted": True, "result_count": 0, "error": broken if broken == "timeout" else None,
+                    "broken": broken}
+
+        blocked, slow = ("duckduckgo", "CAPTCHA"), ("yahoo", "timeout")
+        not_done = {
+            "search-mcp 那一趟沒走完": (outcome(error="搜尋服務連不上或逾時（ConnectError）", not_searched=True), "連不上"),
+            "沒走完、也沒寫原因": (outcome(engines="", not_searched=True), "搜尋服務沒回應"),
+            "SearXNG 逾時": (outcome(error="timeout"), "timeout"),
+            "SearXNG 回 5xx": (outcome(error="http_502"), "http_502"),
+            "要用的引擎全沒回應": (outcome(silent=[blocked, slow]), "引擎全沒回應"),
+            "其他引擎全沒回應、只拿到維基的一筆": (outcome(["wikipedia"], engines="yahoo,duckduckgo,wikipedia",
+                                                silent=[blocked, slow]), "引擎全沒回應"),
+            "主搜與補查都沒查成（補查逾時）": (outcome(silent=[blocked, slow], fallback=topped_up("timeout")), "引擎全沒回應"),
+            "主搜與補查都沒查成（補查的引擎全沒回應）": (outcome(silent=[blocked, slow], fallback=topped_up("引擎全沒回應")),
+                                         "引擎全沒回應"),
+            "主搜沒查成、補查壞了沒沒記下來": (outcome(silent=[blocked, slow],
+                                           fallback={"attempted": True, "result_count": 0, "error": None}), "引擎全沒回應"),
+        }
+        for label, (found, reason) in not_done.items():
+            with self.subTest(label):
+                self.assertIn(reason, intel_client.search_failure(found))
+                self.assertFalse(intel_client.searched(found))
+        done = {
+            "有結果": outcome(["yahoo"]),
+            "一部分引擎沒回應、其他的有結果": outcome(["yahoo"], silent=[blocked]),
+            "引擎都回了、0 筆": outcome(),
+            "一個引擎回 0 筆、另一個被擋": outcome(silent=[blocked]),
+            "只有直接答案": outcome(answers=["1 USD = 32 TWD"], engines="currency"),
+            "主搜的引擎全沒回應、補查正常回 0 筆": outcome(silent=[blocked, slow], fallback=topped_up(None)),
+        }
+        for label, found in done.items():
+            with self.subTest(label):
+                self.assertIsNone(intel_client.search_failure(found))
+                self.assertTrue(intel_client.searched(found))
+
+    async def test_the_model_is_told_the_search_failed_not_that_nothing_was_found(self):
+        async def remote(query, kind, route, record):
+            return await intel_client.remote_search_web(query, kind=kind, record=record, **route)
+
+        self.reply = ConnectionError()
+        tools = WebSearchTools(settings=AskAIWebSettings(), instructions="", search=remote)
+        with self.assertLogs("llm.retrievers.intel.client", "WARNING"):
+            payload = await tools.execute_payload("web_search", {"query": "颱風 動態"})
+        self.assertIn("網路搜尋這次失敗", payload["error"])
+        self.assertNotIn("results", payload)
+        self.assertIn("error", tools.calls[0])
+
+    async def test_cancelling_stops_the_search_and_it_is_not_sent_again(self):
+        self.gate = asyncio.Event()
+        task = asyncio.create_task(intel_client.remote_search_web("颱風", ticket="t-1"))
+        while not self.sent:
+            await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.gate.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(1, len(self.sent), "取消就停：不當成沒查成吞掉，也不重送（帶號碼牌的重送會多跑一次備援）")
+
+    async def test_an_unreachable_address_also_comes_back_as_not_searched(self):
+        self.fake_connection.stop()        # 這一則走真的連線，連一個沒人聽的 port
+        with self.assertLogs("llm.retrievers.intel.client", "WARNING"):
+            outcome = await intel_client.remote_search_web("q", server="http://127.0.0.1:9/mcp")
+        self.assertFalse(intel_client.searched(outcome))
+        self.assertIn(intel_client.NOT_SEARCHED, outcome.meta)
 
 
 class AskaiWiringTests(unittest.TestCase):

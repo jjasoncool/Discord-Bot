@@ -18,6 +18,7 @@ import time
 from commands.llm_commands import INTEL_SETTINGS, WEB_SETTINGS, load_system_prompt
 from llm.retrievers.intel import FETCH_TOOL, run_with_intel
 from llm.retrievers.web import WebSearchTools
+from services.llm_proxy import remote_web_search
 from services.llm_service import LLMService
 
 #: 情報題、攻略題各一，一題該查網路的時事，加一題不該查的閒聊
@@ -62,7 +63,7 @@ async def answer(service: LLMService, question: str, *, trace_id: str, extra_rul
             trace_id=trace_id,
         )
 
-    web = WebSearchTools(settings=WEB_SETTINGS)
+    web = WebSearchTools(settings=WEB_SETTINGS, search=remote_web_search())    # 跟 /askai 一樣請 search-mcp 查
     result = await run_with_intel(generate, question=question, enabled=True, meta=meta, settings=INTEL_SETTINGS,
                                   also=[web])
     return result, meta, web

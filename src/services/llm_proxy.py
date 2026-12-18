@@ -3,10 +3,10 @@
 一律經這裡，金鑰、記帳、預算都在 bot。
 
 架構定位：服務層（`services`），不 import discord。上層：`services.notify_server`（把路由掛到它的 aiohttp app）；
-插話、/askai（`claude_web_fallback`）；狀態面板（`probe_keys`）；bot 的工具端點（`services.hermes_tools`：`RELAY_JOBS`、
+插話、/askai（`remote_web_search`）；狀態面板（`probe_keys`）；bot 的工具端點（`services.hermes_tools`：`RELAY_JOBS`、
 比對鍵）；做檔（`services.claude_documents`：`note_upstream_error`）。
 下層：`services.llm_service`（模型名稱、推 ctx）、`llm.client.http_client`（原樣送出）、
-`llm.client.gpu_gate`（閘門）、`llm.retrievers.intel`（請 search-mcp 打 Claude 網搜）、`llm.retrievers.web.tools`（網搜請求的樣子）。
+`llm.client.gpu_gate`（閘門）、`llm.retrievers.intel`（請 search-mcp 查網路）、`llm.retrievers.web.tools`（網搜請求的樣子）。
 
 介面：
 - `LlmProxy(settings, llm=, client=, gate=)`：`add_routes(app)` 掛兩條路由；`handle_models`、`handle_chat` 是 aiohttp 處理函式。
@@ -37,8 +37,8 @@
 - `tool_args_key(args, keys=)`、`string_params(declarations)`：比對鍵只拿工具宣告裡型別是字串、值也是字串的參數。
 - `WebSearchRelay(settings, secret, tickets=, ...)`：`add_routes(app)` 掛 `/websearch/v1/messages`，search-mcp 打 Claude
   網搜的轉送（開關、每天次數、算誰的見類別說明）；`web_query(body)`、`web_search_body(query, stream=)`：收什麼、送什麼。
-- `claude_web_fallback(charge)`：bot 自己的網搜在 SearXNG 壞掉時的備援，請 search-mcp 打 Claude 網搜、花費記在 `charge`；
-  `WEB_TICKETS`：這種請求登記的號碼牌 → 算誰的。
+- `remote_web_search(charge)`：bot 自己的網搜「去查」那一步（給 `WebSearchTools(search=)`）：請 search-mcp 查，SearXNG
+  壞掉時的 Claude 網搜備援花費記在 `charge`；`WEB_TICKETS`：這種請求登記的號碼牌 → 算誰的。
 
 規則：
 - 只認 `Authorization: Bearer <HERMES_API_KEY>`；通知端點的 `X-Notify-Secret` 在這裡無效，反過來也一樣。
@@ -164,10 +164,11 @@ from llm.client.http_client import LlmAPIError, LlmHttpClient, is_unreachable
 from llm.client.tool_calls import ToolRunner
 from llm.client.gpu_gate import GpuBusy, gpu_exclusive, imagegen_busy, wait_at_most
 from llm.client.backend_admin import admin_for
-from llm.retrievers.intel.client import ask_web_fallback
+from llm.retrievers.intel.client import remote_search_web
 from llm.retrievers.web.searxng import WebRetrievalOutcome
 from llm.retrievers.web.tools import (
     CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED, WEB_SEARCH_TOOL,
+    WebSearch,
 )
 from services.claude_usage import (
     NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart,
@@ -1759,7 +1760,7 @@ class ClaudeRelay:
 
 # ── Claude 網搜備援的轉送端點 ──
 
-#: bot 自己的網搜請 search-mcp 代打 Claude 網搜時登記的號碼牌 → 算誰的（`claude_web_fallback`）
+#: bot 自己的網搜請 search-mcp 查時登記的號碼牌 → SearXNG 壞掉改用 Claude 網搜時算誰的（`remote_web_search`）
 WEB_TICKETS = RelayJobs()
 #: 預扣時另外加上的輸入估計（token）：搜到的網頁會整段算成輸入，只看請求本文會估太少
 _WEB_RESULT_TOKENS = 20_000
@@ -1820,7 +1821,7 @@ class WebSearchRelay(ClaudeRelay):
       交辦研究、認不出是哪件的）共用另一份；上限照今天的額度（`BudgetToday.web_night_limit`、`web_day_limit`，錢多時
       放寬）。用完回 402，訊息是給模型轉告的 `WEB_FALLBACK_EXHAUSTED`；用到最後一次時通知群主。串流中途斷掉、沒收到
       最後的用量時照估計的輸入加一次搜尋結算（搜尋多半已經做了）。
-    - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`claude_web_fallback`）就記那張牌；沒帶時
+    - 算誰的：請求帶號碼牌（`WEB_TICKET_HEADER`，bot 自己的網搜登記的，`remote_web_search`）就記那張牌；沒帶時
       （Hermes 叫的）照 search-mcp 帶的原始參數（`WEB_SEARCH_ARGS_HEADER`）認領轉送端點從那件的 Claude 回應記下的那筆
       （同一次搜尋重送時認同一件）；那件的預算用完就 402；花費、新跨過的門檻、搜到的網址算進那件（交報告時附上來源），
       帳記在那件的 ref 底下（對話是那一串或那一題）。
@@ -1980,20 +1981,23 @@ class WebSearchRelay(ClaudeRelay):
         return response
 
 
-def claude_web_fallback(charge: Charge, *, ask: Optional[Callable[..., Awaitable[Optional[WebRetrievalOutcome]]]] = None
-                        ) -> Callable[[str, str], Awaitable[Optional[WebRetrievalOutcome]]]:
-    """bot 自己的網搜（插話、/askai、乾爹串）在 SearXNG 壞掉時的備援（給 `WebSearchTools(fallback=)`、
-    `with_fallback`）：請 search-mcp 打 Claude 網搜，花費記在 `charge`。每次登記一張號碼牌（`WEB_TICKETS`），經 MCP
-    交給 search-mcp，它放進轉送請求的標頭、轉送端點照牌記帳；回來就收回。開關 `claude_web_fallback_mode` 是 off 時
-    直接回 None（不繞一圈）；record 照樣請 search-mcp，轉送端點記一行，接線對不對在開之前就看得到。
-    不用、沒查成回 None（照原本的錯誤處理）。`ask` 給測試換掉 MCP 那一段。"""
-    async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
-        if switches.current().claude_web_fallback_mode == "off":
-            return None
-        ticket = secrets.token_urlsafe(24)
-        WEB_TICKETS.register(ticket, RelayJob(charge, CLAUDE_WEB_MODEL, math.inf, CLAUDE_WEB_MAX_TOKENS))
+def remote_web_search(charge: Optional[Charge] = None, *,
+                      search: Optional[Callable[..., Awaitable[WebRetrievalOutcome]]] = None) -> WebSearch:
+    """bot 自己的網搜（插話、/askai、乾爹串本地接手）「去查」那一步（給 `WebSearchTools(search=)`、/askai 關鍵字模式）：
+    請 search-mcp 查，SearXNG 壞掉時的 Claude 網搜備援也在那一趟、花費記在 `charge`。每次查詢登記一張號碼牌
+    （`WEB_TICKETS`），整趟有效：送出前登記、經 MCP 交給 search-mcp，它要備援時放進轉送請求的標頭、轉送端點照牌記帳；
+    回來就收回（出錯、被取消也收）。沒給 `charge`、或開關 `claude_web_fallback_mode` 是 off：不登記、不帶號碼牌，
+    search-mcp 就不備援；record 照樣帶，轉送端點記一行，接線對不對在開之前就看得到。備援的經過記進這次的呼叫紀錄。
+    `search` 給測試換掉 MCP 那一段。"""
+    async def run(query: str, kind: str, route: dict[str, Optional[str]],
+                  record: Optional[dict[str, Any]] = None) -> WebRetrievalOutcome:
+        ticket = ""
+        if charge is not None and switches.current().claude_web_fallback_mode != "off":
+            ticket = secrets.token_urlsafe(24)
+            WEB_TICKETS.register(ticket, RelayJob(charge, CLAUDE_WEB_MODEL, math.inf, CLAUDE_WEB_MAX_TOKENS))
         try:
-            return await (ask or ask_web_fallback)(query, kind, ticket)
+            return await (search or remote_search_web)(query, kind=kind, ticket=ticket, record=record, **route)
         finally:
-            WEB_TICKETS.unregister(ticket)
-    return fallback
+            if ticket:
+                WEB_TICKETS.unregister(ticket)
+    return run
