@@ -400,9 +400,12 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
                                      me=SimpleNamespace(guild_permissions=SimpleNamespace(manage_events=True, kick_members=True)))
         self.bot = SimpleNamespace(guilds=[self.guild], get_cog=lambda name: None, _notify_server=object(),
                                    telegram_relay_worker=None, failed_extensions=[])
+        #: search-mcp 回報的瀏覽器備援現況（None＝這個行程還沒查過）；別的測試檔查過網路也不會帶進來
+        self.browser_layer = None
         for p in (mock.patch.object(channel_registry, "_REGISTRY", self.registry),
                   mock.patch.object(channel_registry, "ChannelConfig", self.config),
                   mock.patch.object(admin_status, "ChannelConfig", self.config),
+                  mock.patch.object(admin_status, "last_browser_status", lambda: self.browser_layer),
                   mock.patch.dict(os.environ, {"OWNER_ID": str(OWNER)})):
             p.start()
             self.addCleanup(p.stop)
@@ -497,13 +500,143 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(admin_status.scraper_status(self.bot).level, "alert")
 
     def test_web_search_levels(self):
+        # 暫避表在 search-mcp：面板顯示最近一次查詢時它回報的那份，不連線
+        now = time.time()
         with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_web_search_mode="off")):
             self.assertEqual(admin_status.web_search_status(self.bot).level, "ok")
-        with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_web_search_mode="tool")), \
-                mock.patch.object(admin_status.searxng, "blocked_engines", return_value={"duckduckgo": 600.0}):
+        tool = mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_web_search_mode="tool"))
+        with tool, mock.patch.object(admin_status, "last_blocked_engines",
+                                     return_value=(now - 60, {"duckduckgo": now + 600.0})):
             status = admin_status.web_search_status(self.bot)
         self.assertEqual(status.level, "watch")
         self.assertIn("duckduckgo 暫避到", status.text)
+        with tool, mock.patch.object(admin_status, "last_blocked_engines",
+                                     return_value=(now - 3600, {"duckduckgo": now - 10.0})):
+            status = admin_status.web_search_status(self.bot)
+        self.assertEqual(status.level, "ok", "到點的不算")
+        self.assertIn(f"{admin_status._stamp(now - 3600)} 看到的", status.text, "這是那個時候的快照，不是現況")
+        with tool, mock.patch.object(admin_status, "last_blocked_engines", return_value=None):
+            status = admin_status.web_search_status(self.bot)
+        self.assertEqual(status.level, "ok")
+        self.assertIn("還沒查過", status.text)
+
+    def test_web_search_shows_the_browser_fallback_and_turns_yellow_when_an_engine_rests(self):
+        now = time.time()
+        tool = mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_web_search_mode="tool"))
+        quiet = mock.patch.object(admin_status, "last_blocked_engines", return_value=(now - 60, {}))
+
+        def layer(**more):
+            engines = {"bing": {"label": "Bing", "used": 2, "limit": 25, "until": 0.0, "reason": "", "since": 0.0},
+                       "duckduckgo": {"label": "DuckDuckGo", "used": 5, "limit": 25, "until": 0.0, "reason": "", "since": 0.0}}
+            return {"at": now - 60, "mode": "on", "used": 7, "limit": 60, "problem": "", "engines": engines, **more}
+
+        with tool, quiet:
+            plain = admin_status.web_search_status(self.bot)
+            self.browser_layer = layer()
+            healthy = admin_status.web_search_status(self.bot)
+            self.browser_layer = layer(mode="off")
+            off = admin_status.web_search_status(self.bot)
+            rested = layer()
+            rested["engines"]["bing"].update(until=now + 3600, reason="blocked")
+            rested["engines"]["duckduckgo"].update(until=now - 5, reason="layout")
+            self.browser_layer = rested
+            resting = admin_status.web_search_status(self.bot)
+            self.browser_layer = layer(problem="瀏覽器服務連不上（ClientConnectorError）")
+            down = admin_status.web_search_status(self.bot)
+        self.assertNotIn("瀏覽器備援", plain.text, "還沒查過：不知道那一層的樣子，不寫")
+        self.assertEqual(healthy.level, "ok")
+        self.assertIn("瀏覽器備援今天開了 7/60 頁", healthy.text)
+        self.assertIn(f"{admin_status._stamp(now - 60)} 看到的", healthy.text)
+        self.assertEqual((off.level, "瀏覽器備援關著" in off.text), ("ok", True))
+        self.assertEqual(resting.level, "watch", "SearXNG 正常、備援有引擎停用：標黃")
+        self.assertIn(f"Bing 停用到 {admin_status._stamp(now + 3600)}（被要求驗證）", resting.text)
+        self.assertNotIn("DuckDuckGo 停用", resting.text, "到點的不算")
+        self.assertEqual(down.level, "watch")
+        self.assertIn("連不上", down.text)
+
+        self.browser_layer = rested
+        with tool, mock.patch.object(admin_status, "last_blocked_engines", return_value=(now - 60, {"yahoo": now + 600.0})):
+            self.assertEqual(admin_status.web_search_status(self.bot).level, "watch")
+        admin_status._remember("web_search", Status("alert", "SearXNG 這次壞了：timeout"))
+        with tool, quiet:
+            self.assertEqual(admin_status.web_search_status(self.bot).level, "alert", "SearXNG 那一段紅的照紅，不被蓋成黃")
+        self.assertIn(admin_status.WEB_ALERT_KIND, admin_status.KIND_ORDER, "引擎停用的警報發在面板上有的那一項")
+
+    @staticmethod
+    def _web_reply(results=0, *, error=None, silent=(), **meta):
+        from llm.retrievers.web import WebResult, WebRetrievalOutcome
+        hits = [WebResult(title="t", url=f"https://n.example/{n}", snippet="s", engine="yahoo") for n in range(results)]
+        return WebRetrievalOutcome(results=hits, answers=[],
+                                   meta={"error": error, "engines": "yahoo,duckduckgo",
+                                         "unresponsive_engines": [list(item) for item in silent], **meta})
+
+    async def test_web_search_retest_asks_search_mcp_to_clear_its_blocked_engines(self):
+        asked = []
+
+        async def remote(query, **kw):
+            asked.append(kw)
+            return self.web_reply
+
+        self.web_reply = self._web_reply(2, silent=[("duckduckgo", "CAPTCHA")], cleared_engines=["duckduckgo"])
+        with mock.patch.object(admin_status, "remote_search_web", remote):
+            result = await admin_status.web_search_retest(self.bot, "*")
+            self.assertEqual(asked, [{"reset_blocked": True, "browser": False}],
+                             "清的是 search-mcp 那份暫避表，不帶號碼牌；不走瀏覽器備援（查到了會把 SearXNG 壞掉蓋過去）")
+            self.assertTrue(result.ok, "一部分引擎沒回應但查得到：算好的")
+            self.assertIn("已清掉 duckduckgo 的暫避", result.text)
+            self.assertIn("1 個引擎沒回應", result.text)
+            self.assertNotIn("瀏覽器備援", result.text)
+            self.browser_layer = {"at": time.time(), "mode": "on", "used": 3, "limit": 60, "problem": "", "engines": {
+                "bing": {"label": "Bing", "used": 3, "limit": 25, "until": time.time() + 600, "reason": "layout", "since": 1.0}}}
+            result = await admin_status.web_search_retest(self.bot, "browser_bing")
+            self.assertTrue(result.ok, "重測看的是 SearXNG")
+            self.assertIn("Bing 停用到", result.text, "那一層還停用著的引擎接在後面講")
+            self.assertIn("可能改版", result.text)
+            self.browser_layer = None
+            self.web_reply = self._web_reply(error="搜尋服務連不上或逾時（ConnectError）", not_searched=True)
+            result = await admin_status.web_search_retest(self.bot, "*")
+        self.assertFalse(result.ok)
+        self.assertIn("search-mcp 沒查成", result.text)
+        with mock.patch.object(admin_status.switches, "current", return_value=SimpleNamespace(askai_web_search_mode="tool")):
+            self.assertEqual(admin_status.web_search_status(self.bot).level, "alert", "剛探測失敗，狀態列也紅")
+
+    async def test_web_search_retest_is_red_when_search_mcp_answers_but_searxng_did_not_search(self):
+        broken = {
+            "SearXNG 逾時": (self._web_reply(error="timeout"), "timeout"),
+            "SearXNG 回 5xx": (self._web_reply(error="http_502"), "http_502"),
+            "要用的引擎全沒回應（沒有錯誤碼、0 筆）": (
+                self._web_reply(silent=[("yahoo", "timeout"), ("duckduckgo", "CAPTCHA")]), "引擎全沒回應"),
+            "主搜的引擎全沒回應、補查也逾時": (
+                self._web_reply(silent=[("yahoo", "timeout"), ("duckduckgo", "CAPTCHA")],
+                                fallback={"attempted": True, "result_count": 0, "error": "timeout", "broken": "timeout"}),
+                "引擎全沒回應"),
+        }
+        for label, (reply, reason) in broken.items():
+            with self.subTest(label), mock.patch.object(admin_status, "remote_search_web",
+                                                        mock.AsyncMock(return_value=reply)):
+                result = await admin_status.web_search_retest(self.bot, "*")
+                self.assertFalse(result.ok)
+                self.assertIn("SearXNG 這次壞了", result.text)
+                self.assertIn(reason, result.text)
+        fine = {"引擎都回了、0 筆": self._web_reply(), "一個引擎回 0 筆、另一個被擋": self._web_reply(silent=[("duckduckgo", "CAPTCHA")]),
+                "主搜的引擎全沒回應、補查正常回 0 筆": self._web_reply(
+                    silent=[("yahoo", "timeout"), ("duckduckgo", "CAPTCHA")],
+                    fallback={"attempted": True, "result_count": 0, "error": None, "broken": None})}
+        for label, reply in fine.items():
+            with self.subTest(label), mock.patch.object(admin_status, "remote_search_web",
+                                                        mock.AsyncMock(return_value=reply)):
+                self.assertTrue((await admin_status.web_search_retest(self.bot, "*")).ok)
+
+    async def test_web_search_retest_says_when_the_shared_key_is_not_set(self):
+        from llm.retrievers.intel import client as intel_client
+        from sys_settings.notify_settings import NotifyServerSettings
+
+        no_key = mock.patch.object(intel_client, "NotifyServerSettings", lambda: NotifyServerSettings(search_relay_key=""))
+        sent = mock.patch.object(intel_client, "_connect", side_effect=AssertionError("金鑰沒設不該送出"))
+        with no_key, sent, self.assertLogs("llm.retrievers.intel.client", "WARNING"):
+            result = await admin_status.web_search_retest(self.bot, "*")
+        self.assertFalse(result.ok)
+        self.assertIn("NOTIFY_SEARCH_RELAY_KEY", result.text, "群主看得出是金鑰沒設")
 
     def test_gpu_lock_levels(self):
         # 沒人拿、bot 自己用＝綠；別的行程拿著、產圖佔著＝黃；別的行程佔滿 15 分鐘、bot 改成不等直接打（skip_remaining_s）＝紅

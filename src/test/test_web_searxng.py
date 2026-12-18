@@ -8,7 +8,8 @@
   - 天氣第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
   - 維基摘要（`infoboxes`）收成第一筆結果；別的引擎回同一頁時留下的是摘要那筆
 
-同檔另有 Yahoo 摘要開頭的日期（`YahooDateTests`）、同一頁去重（`DuplicateUrlTests`）、其他直接答案幾組。
+同檔另有 Yahoo 摘要開頭的日期（`YahooDateTests`）、結果頁上標的時間換成日期（`TextDateTests`：中英文的相對時間，
+認不出來的不給日期）、同一頁去重（`DuplicateUrlTests`）、其他直接答案幾組。
 """
 
 import asyncio
@@ -315,6 +316,40 @@ class YahooDateTests(_FakeSearxngTestCase):
             (None, "200000 weeks ago · 早於西元 1 年"),
             (None, "1000000000 days ago · 超過時間長度的上限"),
             ("2026-11-25T22:30:00+08:00", "正常的那筆")])
+
+
+class TextDateTests(unittest.TestCase):
+    """結果頁上標的一小段時間 → 日期（`text_date`；瀏覽器備援讀新聞的時間用）：整段是日期或相對時間才認，不猜。"""
+
+    NOW = datetime(2026, 12, 18, 16, 0, tzinfo=APP_TZ)
+
+    def date(self, text):
+        return searxng.text_date(text, self.NOW)
+
+    def test_relative_times_in_chinese_and_english_count_back_from_now(self):
+        for text, expected in (
+                ("44 分鐘前", "2026-12-18T15:16:00+08:00"), ("8 小時前", "2026-12-18T08:00:00+08:00"),
+                ("3 天前", "2026-12-15T16:00:00+08:00"), ("1 週前", "2026-12-11T16:00:00+08:00"),
+                ("2小时前", "2026-12-18T14:00:00+08:00"), ("30 minutes ago", "2026-12-18T15:30:00+08:00"),
+                ("1 hour ago", "2026-12-18T15:00:00+08:00"), ("5 hours ago", "2026-12-18T11:00:00+08:00"),
+                ("2 days ago", "2026-12-16T16:00:00+08:00"), ("2 Weeks Ago", "2026-12-04T16:00:00+08:00"),
+                (" 5 mins ago ", "2026-12-18T15:55:00+08:00")):
+            self.assertEqual(self.date(text), expected, text)
+
+    def test_whole_dates_are_read_as_dates(self):
+        for text, expected in (("2024年9月12日", "2024-09-12"), ("2026/12/1", "2026-12-01"), ("2026-11-20", "2026-11-20"),
+                               ("Nov 20, 2026", "2026-11-20"), ("September 3, 2026", "2026-09-03")):
+            self.assertEqual(self.date(text), expected, text)
+
+    def test_anything_else_gets_no_date(self):
+        for text in ("", "上個月", "昨天", "3 個月前", "2 年前", "8 小時", "hours ago", "about 5 hours ago", "5 hours ago · 內文",
+                     "8 小時前更新", "last week", "2 months ago", "2026年13月40日", "Foo 3, 2026", "20000 天前",
+                     "200000 weeks ago"):
+            self.assertIsNone(self.date(text), text)
+
+    def test_it_counts_the_same_way_as_the_date_at_the_start_of_a_snippet(self):
+        for text in ("5 days ago", "14 hours ago", "Nov 20, 2026"):
+            self.assertEqual(self.date(text), searxng.snippet_date(f"{text} · 內文", self.NOW)[0], text)
 
 
 class DuplicateUrlTests(_FakeSearxngTestCase):

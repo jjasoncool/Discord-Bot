@@ -1,8 +1,11 @@
-"""bot 端的情報搜尋客戶端：透過 MCP 連常駐的 search-mcp，把它的 search／fetch 交給模型當工具用。
+"""bot 端的 search-mcp 客戶端：透過 MCP 連常駐的 search-mcp，把它的 search／fetch 交給模型當工具用，bot 自己的網路搜尋
+也請它查。
 
 架構定位：LLM 技術層（`llm.retrievers.intel`），依賴 MCP 客戶端套件、`llm.client.tool_calls`（工具的訊息格式與合併）、
   `utils.hot_files`（規則檔熱讀）、`sys_settings.tool_access`（給哪幾個工具）；不 import discord。
-  上層：/askai（`commands.llm_commands` 用 `run_with_intel` 把情報工具交給回答流程）。下層：search-mcp（`llm.mcp_server --http`）。
+  上層：/askai（`commands.llm_commands` 用 `run_with_intel` 把情報工具交給回答流程）、bot 行程裡每一處網路搜尋
+  （`services.llm_proxy.remote_web_search` 包給 /askai 與插話的工具、夜間資料庫、狀態面板）。下層：search-mcp
+  （`llm.mcp_server --http`）。
 
 介面：
 - `await run_with_intel(generate, question=, enabled=, meta=, settings=, also=, with_intel=, after_fetch=, after_fetch_rules=,
@@ -13,8 +16,12 @@
   `execute` 回給模型的 JSON 字串；讀全文還有下一頁時帶翻頁提示 `page_note`。
 - `FETCH_TOOL`：讀全文那個工具的名稱（呼叫端要對它另算輪數時用）。
 - `intel_rules(settings, after_fetch_rules=)`：怎麼用情報工具的規則（交給 Hermes 的對話也用這一份）。
-- `await ask_web_fallback(query, kind, ticket, settings=, server=)` → `WebRetrievalOutcome` 或 None：bot 自己的網搜在
-  SearXNG 壞掉時請 search-mcp 打 Claude 網搜（號碼牌放在 MCP `_meta`；誰登記、怎麼記帳見 `services.llm_proxy.claude_web_fallback`）。
+- `await remote_search_web(query, settings=, categories=, time_range=, language=, engines=, kind=, ticket=,
+  reset_blocked=, browser=, record=)` → `WebRetrievalOutcome`：bot 的網路搜尋，請 search-mcp 查（參數與回傳照
+  `search_web`，不丟例外）。`search_failure(outcome)`：這次沒查成的原因（查成了回 None）、`searched(outcome)`：有沒有查成；
+  `NOT_SEARCHED` 是 search-mcp 那一趟沒走完時 meta 裡的記號。
+- `last_blocked_engines()`：最近一次從 search-mcp 看到的引擎暫避（狀態面板讀現況用，不連線）。
+- `last_browser_status()`：最近一次從 search-mcp 看到的瀏覽器備援現況（同上）；`WEB_ALERT_KIND` 是它發警報用的種類。
 
 規則：
 - **每次工具呼叫各開一條短連線**（列工具清單也是）：search-mcp 是 stateless HTTP，多一次握手只要幾毫秒。
@@ -34,6 +41,22 @@
 - search 的原句一律換成使用者真正問的那句：搜尋端的重新排序要讀自然語言的問句才準，模型自己填的會跟著它改寫的
   查詢字一起變（不認得的新角色名被換成別的角色），排序就照錯的名字排
 - 任何失敗（參數錯、工具不存在、逾時、搜尋端錯誤）都轉成 `{"error": ...}` 回給模型，不讓整個回答中斷
+- bot 的網路搜尋只經 `remote_search_web`（守衛擋 bot 端直接叫 `search_web`）：標記放在 MCP `_meta`（`WEB_CALL_META`），
+  上面有送出的時刻，與用 bot 與 search-mcp 共用的金鑰（`NOTIFY_SEARCH_RELAY_KEY`）算的憑證（`web.tools.call_proof`），
+  search-mcp 算得出同一個值、時刻又夠近才照路由查、回完整的結果。金鑰沒設就不送出、回沒查成並講明是金鑰；金鑰
+  本身不放進請求（MCP 套件在 DEBUG 會記整個請求）、不記 log、不放進呼叫紀錄與回傳。沒有另一條直連 SearXNG 的路
+- 沒查成有兩種，判定只有 `search_failure` 一份：search-mcp 那一趟沒走完（金鑰沒設、連不上、逾時、它回錯、回的格式
+  不對：標 `NOT_SEARCHED`），或它回了但 SearXNG 這次壞了（`searxng.service_broken`：出錯，或要用的引擎全沒回應）。
+  有結果或直接答案、或有引擎正常回 0 筆都算查過；主搜的引擎全沒回應、但補查（換通用引擎再查一次）正常做完的也算
+  查過（`meta["fallback"]["broken"]` 是 None）。不經模型的呼叫端（夜間重搜、早上新聞、本地補寫、狀態面板重測）
+  照它分，不能把沒查成當成查過了、沒有；/askai 與插話的工具把錯誤那句交給模型
+- 等多久照呼叫端：帶號碼牌的可能接 Claude 網搜備援，等 `_WEB_FALLBACK_SECONDS`；不帶的照 SearXNG 的時限算（`search_seconds`）；
+  這次會走瀏覽器備援的路由（`browser_search.kind_of`）、開關 `web_browser_fallback_mode` 又開著，再加它整層的時限
+- 瀏覽器備援（SearXNG 查不到或壞了時 search-mcp 請無頭瀏覽器開搜尋引擎的結果頁，不花錢）預設要走，標記上的 `browser`
+  簽進憑證；只想知道 SearXNG 本身好不好的呼叫端（狀態面板重測）給 `browser=False`。search-mcp 每次回的查詢都帶那一層
+  的現況（`_note_browser` 記下來給狀態面板）：有引擎因為被要求驗證、或連續拆不出結果而停用，就用 `owner_alerts`
+  通知群主，同一次停用只講一次（認停用的那一刻），恢復了把那一把解除。search-mcp 那個行程沒有接通知，Hermes 的
+  請求觸發的停用也是等 bot 下一次查詢看到才講
 
 例外與決策：
 - 走 MCP、不直接 import `services.search`：搜尋索引只掛在 search-mcp 容器（discord-bot 沒掛 `/search_data`），
@@ -44,17 +67,21 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Collection, Optional, Sequence, TypeVar
 
 from mcp.client.client import Client
 
 from llm.client.tool_calls import ToolArgumentError, ToolRunner, combine_runners, parse_arguments
-from llm.retrievers.web.searxng import WebRetrievalOutcome
-from llm.retrievers.web.tools import outcome_from_payload
-from utils import hot_files
-from sys_settings.llm_settings import AskAIIntelSettings
-from sys_settings import tool_access
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL, WEB_TICKET_META
+from llm.retrievers.web.browser_search import REASON_BLOCKED, REASON_LAYOUT, kind_of
+from llm.retrievers.web.searxng import WebRetrievalOutcome, service_broken
+from llm.retrievers.web.tools import outcome_from_payload, web_call
+from utils import hot_files, owner_alerts
+from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings
+from sys_settings.notify_settings import NotifyServerSettings
+from sys_settings import switches, tool_access
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, WEB_CALL_META, BrowserSearchSettings
+from sys_settings.time_settings import APP_TZ
 
 logger = logging.getLogger(__name__)
 
@@ -165,29 +192,187 @@ def _connect(target: Any, settings: AskAIIntelSettings, *, timeout: Optional[flo
     return Client(target, read_timeout_seconds=timeout or settings.call_timeout_seconds)
 
 
-#: 請 search-mcp 打 Claude 網搜最多等幾秒：它那邊一次最多等 60 秒、重試一次
+#: 帶號碼牌（SearXNG 壞了會接 Claude 網搜備援）時最多等幾秒：search-mcp 那邊備援一次最多等 60 秒、重試一次
 _WEB_FALLBACK_SECONDS = 150.0
+#: 不帶備援時，在 SearXNG 自己的時限之外多等幾秒（連線、search-mcp 整理結果）
+_WEB_SEARCH_SLACK_SECONDS = 10.0
+#: search-mcp 那一趟沒走完（金鑰沒設、連不上、逾時、它回錯）時結果 meta 裡的記號：這次沒查，不是查了沒有結果
+NOT_SEARCHED = "not_searched"
+#: 最近一次 search-mcp 回報的引擎暫避：`at` 是看到的時刻、`until` 是引擎 → 暫避到的時刻（都是 `time.time()`）
+_blocked_seen: dict[str, Any] = {}
+#: 標記上「送出的時刻」用的時鐘（測試換掉）
+_clock = time.time
+#: 狀態面板「網路搜尋」那一項的種類（`commands.admin_status` 用它登記）；瀏覽器備援的引擎停用時警報發在它底下
+WEB_ALERT_KIND = "web_search"
+#: 最近一次 search-mcp 回報的瀏覽器備援現況：`at` 看到的時刻、`mode` 開關、`used`／`limit` 今天整層開了幾頁、`problem`
+#: 整層用不了的原因、`engines`（引擎 → `label`、`used`、`limit`、`until` 停用到的時刻、`reason`）
+_browser_seen: dict[str, Any] = {}
+#: 引擎 → 已經通知過群主的那一次停用（它停用的那一刻）
+_browser_told: dict[str, float] = {}
+#: 要通知群主的停用原因 → 那句話
+_BROWSER_ALERTS = {
+    REASON_BLOCKED: "🧭 網搜的瀏覽器備援：{label} 要求驗證或擋下了查詢，停用到 {until}，到點自動恢復；其他引擎照常。",
+    REASON_LAYOUT: ("🧭 網搜的瀏覽器備援：{label} 的結果頁連續拆不出任何一筆，可能改版了，停用到 {until}；"
+                    "要對照新的頁面改取出的寫法（llm/retrievers/web/browser_search.py 的引擎表）。"),
+}
 
 
-async def ask_web_fallback(query: str, kind: str, ticket: str, *, settings: Optional[AskAIIntelSettings] = None,
-                           server: Any = None) -> Optional[WebRetrievalOutcome]:
-    """bot 自己的網搜在 SearXNG 壞掉時，請 search-mcp 打 Claude 網搜：叫它的 `internet_search`，號碼牌放在 MCP 的
-    `_meta`（`WEB_TICKET_META`；模型看不到、Hermes 也帶不了），search-mcp 看到號碼牌就不再查 SearXNG、直接走 Claude，
-    結果照 `outcome_payload` 的樣子交回。連不上、出錯、沒查成都回 None（照原本的錯誤處理）。
+def search_seconds(settings: Any) -> float:
+    """不帶備援的一次查詢最多等幾秒：主搜與補查各一次（各 `timeout_seconds`）、等 `retry_delay_seconds` 後整個重來一次，
+    再加一點餘裕。`settings` 是 AskAIWebSettings。"""
+    return 4 * settings.timeout_seconds + settings.retry_delay_seconds + _WEB_SEARCH_SLACK_SECONDS
+
+
+def search_failure(outcome: WebRetrievalOutcome) -> Optional[str]:
+    """這次沒查成的原因；查成了（含正常查到 0 筆）回 None。沒查成＝search-mcp 那一趟沒走完（`NOT_SEARCHED`），或它回了
+    但 SearXNG 這次壞了（`searxng.service_broken`：出錯，或要用的引擎全沒回應）。有結果或直接答案、有引擎正常回
+    0 筆都算查過：只有一部分引擎沒回應不算壞。
+
+    跟 `service_broken` 問的不是同一件事。它問「值不值得過幾秒再試、要不要換備援」：主搜的引擎全沒回應就算壞，
+    補查有沒有做完不管。這裡問「能不能下『查過了、沒有』的結論」：主搜沒查成，但補查（`search._search` 換通用引擎
+    再查的那一趟，狀況記在 `meta["fallback"]`）正常做完、它自己沒壞，就是查過了。補查也壞了、或沒記下它壞了沒，
+    照 `service_broken` 的原因算沒查成。"""
+    meta = outcome.meta or {}
+    if meta.get(NOT_SEARCHED):
+        return str(meta.get("error") or "搜尋服務沒回應")
+    reason = service_broken(outcome)
+    if reason is None:
+        return None
+    fallback = meta.get("fallback")
+    if isinstance(fallback, dict) and fallback.get("attempted") and fallback.get("broken", reason) is None:
+        return None
+    return reason
+
+
+def searched(outcome: WebRetrievalOutcome) -> bool:
+    """這次有沒有查成（`search_failure` 是 None）。沒查成的不能當成查過了、沒有結果。"""
+    return search_failure(outcome) is None
+
+
+def last_blocked_engines() -> Optional[tuple[float, dict[str, float]]]:
+    """最近一次從 search-mcp 看到的引擎暫避：（看到的時刻, 引擎 → 暫避到的時刻）；這個行程還沒查過回 None。"""
+    if not _blocked_seen:
+        return None
+    return _blocked_seen["at"], dict(_blocked_seen["until"])
+
+
+def last_browser_status() -> Optional[dict[str, Any]]:
+    """最近一次從 search-mcp 看到的瀏覽器備援現況（欄位見 `_browser_seen`）；這個行程還沒查過回 None。"""
+    return {**_browser_seen, "engines": {name: dict(info) for name, info in _browser_seen["engines"].items()}} \
+        if _browser_seen else None
+
+
+def _number(value: Any) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def _note_browser(status: Any) -> None:
+    """記下 search-mcp 回報的瀏覽器備援現況。有引擎因為被要求驗證或拆不出結果而停用、這一次停用還沒講過，就通知群主
+    （同一次停用只講一次）；先前講過、現在沒在停用的，把那一把警報解除。格式不對的整份不記。"""
+    engines = status.get("engines") if isinstance(status, dict) else None
+    if not isinstance(engines, dict):
+        return
+    now = time.time()
+    seen: dict[str, dict[str, Any]] = {}
+    for name, info in engines.items():
+        if not isinstance(info, dict):
+            continue
+        left = _number(info.get("disabled_for"))
+        seen[str(name)] = {"label": str(info.get("label") or name), "used": int(_number(info.get("used"))),
+                           "limit": int(_number(info.get("limit"))), "until": now + left if left > 0 else 0.0,
+                           "reason": str(info.get("reason") or "") if left > 0 else "",
+                           "since": _number(info.get("since"))}
+    _browser_seen.clear()
+    _browser_seen.update(at=now, mode=str(status.get("mode") or "off"), used=int(_number(status.get("used"))),
+                         limit=int(_number(status.get("limit"))), problem=str(status.get("problem") or ""), engines=seen)
+    for name, info in seen.items():
+        key = f"browser_{name}"
+        text = _BROWSER_ALERTS.get(info["reason"])
+        if text is not None:
+            if _browser_told.get(name) != info["since"]:
+                _browser_told[name] = info["since"]
+                until = datetime.fromtimestamp(info["until"], APP_TZ).strftime("%m-%d %H:%M")
+                owner_alerts.emit(WEB_ALERT_KIND, key, text.format(label=info["label"], until=until), severity="warning")
+        elif name in _browser_told:
+            del _browser_told[name]
+            owner_alerts.resolve(WEB_ALERT_KIND, key)
+
+
+def _relay_key() -> str:
+    """bot 與 search-mcp 共用的金鑰（`NOTIFY_SEARCH_RELAY_KEY`）：標記上的憑證用它算，search-mcp 算得出同一個值才認
+    這是 bot 的請求。"""
+    return NotifyServerSettings().search_relay_key or ""
+
+
+def _not_searched(reason: str) -> WebRetrievalOutcome:
+    return WebRetrievalOutcome(results=[], answers=[], meta={"error": reason, NOT_SEARCHED: True})
+
+
+async def remote_search_web(query: str, *, settings: Any = None, categories: Optional[str] = None,
+                            time_range: Optional[str] = None, language: Optional[str] = None,
+                            engines: Optional[str] = None, kind: Optional[str] = None, ticket: str = "",
+                            reset_blocked: bool = False, browser: bool = True,
+                            record: Optional[dict[str, Any]] = None,
+                            logger_override: Optional[logging.Logger] = None,
+                            intel_settings: Optional[AskAIIntelSettings] = None, server: Any = None,
+                            ) -> WebRetrievalOutcome:
+    """bot 的網路搜尋：請 search-mcp 照這個路由查（它叫 `search_web`：補查、重查、快取、引擎暫避都在那邊），回同樣形狀的
+    結果，不往外丟例外。`settings`（AskAIWebSettings，沒給用預設）只拿來算等多久，查的時候用的是 search-mcp 那邊的
+    同一份設定。
+
+    - `ticket`：Claude 網搜備援記帳用的號碼牌（`services.llm_proxy.remote_web_search` 登記）；沒給就不備援。
+    - `kind`：題目類型，備援照它寫查詢；沒給時新聞路由當 news、其他當 general。
+    - `reset_blocked`：查之前先清 search-mcp 的引擎暫避表，清掉了哪些放在 `meta["cleared_engines"]`。
+    - `browser`：SearXNG 查不到（0 筆）或壞了時要不要走瀏覽器備援（不花錢，跟號碼牌無關；走不走得成還要看那邊的
+      開關、路由、停用與每天上限）。只想知道 SearXNG 本身好不好的給 False。
+    - `record`：給了就把備援的經過（`fallback_reason`、`fallback_used`、`fallback_source`、`fallback_urls`）記進去。
+    金鑰沒設（不送出）、search-mcp 連不上、逾時、回錯、回的格式不對：回空結果，`meta["error"]` 是原因、
+    `meta[NOT_SEARCHED]` 是 True。
     `server` 給單元測試用（同一個行程裡的 `MCPServer`）。"""
-    settings = settings or AskAIIntelSettings()
-    target = server if server is not None else settings.mcp_url
+    log = logger_override or logger
+    intel = intel_settings or AskAIIntelSettings()
+    target = server if server is not None else intel.mcp_url
+    route = {"categories": categories, "time_range": time_range, "language": language, "engines": engines}
+    seconds = _WEB_FALLBACK_SECONDS if ticket else search_seconds(settings or AskAIWebSettings())
+    if browser and kind_of(route) is not None and switches.current().web_browser_fallback_mode == "on":
+        # 瀏覽器備援排在 Claude 網搜前面，整層有自己的時限。開關關著時那一層馬上回沒有，不多等（bot 與 search-mcp
+        # 讀同一份開關檔）
+        seconds += BrowserSearchSettings().total_seconds
+    key = _relay_key()
+    if not key:
+        log.warning("bot 的網路搜尋沒送出：NOTIFY_SEARCH_RELAY_KEY 沒設，search-mcp 不會認這個請求")
+        return _not_searched("金鑰 NOTIFY_SEARCH_RELAY_KEY 沒設，沒送出")
+    kind = kind or ("news" if categories == "news" else "general")
+    mark = web_call(query, kind, route, key=key, at=int(_clock()), ticket=ticket, reset_blocked=reset_blocked,
+                    browser=browser)
     try:
-        async with _connect(target, settings, timeout=_WEB_FALLBACK_SECONDS) as client:
+        async with _connect(target, intel, timeout=seconds) as client:
             result = await client.call_tool(INTERNET_SEARCH_TOOL, {"query": query, "kind": kind},
-                                            read_timeout_seconds=_WEB_FALLBACK_SECONDS, meta={WEB_TICKET_META: ticket})
-    except Exception as exc:   # 邊界：備援做不成就照 SearXNG 原本的錯誤回模型
-        logger.warning("請 search-mcp 打 Claude 網搜失敗：%s: %s", type(exc).__name__, exc)
-        return None
+                                            read_timeout_seconds=seconds, meta={WEB_CALL_META: mark})
+    except Exception as exc:   # 邊界：search-mcp 連不上或逾時就回「沒查成」，照搜尋失敗交給呼叫端
+        log.warning("請 search-mcp 查網路沒查成：%s", type(exc).__name__)
+        log.debug("請 search-mcp 查網路沒查成：%s", exc)      # 例外的字串可能帶查詢字，只進 DEBUG
+        return _not_searched(f"搜尋服務連不上或逾時（{type(exc).__name__}）")
     if result.is_error:
-        logger.warning("請 search-mcp 打 Claude 網搜失敗：%s", "".join(getattr(p, "text", "") for p in result.content or [])[:200])
-        return None
-    return outcome_from_payload(result.structured_content)
+        log.warning("請 search-mcp 查網路，它回錯誤")
+        log.debug("search-mcp 回的錯誤：%s", "".join(getattr(part, "text", "") for part in result.content or [])[:200])
+        return _not_searched("搜尋服務回錯誤")
+    payload = result.structured_content
+    outcome = outcome_from_payload(payload)
+    if outcome is None or not isinstance(payload, dict):
+        log.warning("search-mcp 回的不是搜尋結果（兩邊的程式版本可能不一樣，要一起重啟）")
+        return _not_searched("搜尋服務回的格式不對")
+    blocked = payload.get("blocked_engines")
+    if isinstance(blocked, dict):
+        now = time.time()
+        _blocked_seen.update(at=now, until={str(name): now + float(left) for name, left in blocked.items()
+                                            if isinstance(left, (int, float))})
+    _note_browser(payload.get("browser"))
+    if isinstance(payload.get("cleared_engines"), list):
+        outcome.meta["cleared_engines"] = [str(name) for name in payload["cleared_engines"]]
+    if record is not None and isinstance(payload.get("record"), dict):
+        record.update(payload["record"])
+    return outcome
 
 
 def intel_rules(settings: AskAIIntelSettings, after_fetch_rules: str = "") -> str:

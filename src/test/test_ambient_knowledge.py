@@ -6,6 +6,8 @@
   - 可不可信只看程式驗證（佐證還在、引文對得上）；公開名詞要兩個網站、群內用語要兩個人才升級
   - 錢照用量帳現在剩的分批，扣掉交辦研究答應的；今天的錢中途用完算做完、沒查的詞留到下一晚，不算失敗
   - 照跑不寫做完 3 晚才開寫入，之前只記執行紀錄；手寫的詞不動，群主退回馬上生效
+  - 夜間的搜尋（重搜摘要、早上的新聞、本地補寫）請 search-mcp 查、不帶號碼牌；這次沒查成（search-mcp 沒回，或它回了
+    但 SearXNG 壞了）不能當成查過了、沒有：那一項不寫、不標查過。只有一部分引擎沒回應、或正常查到 0 筆算查過
 
 同檔另有白天比對的字界（一個字的寫法、直接問的那個詞）、帶條目的預算與排序、時間軸、JSON 取法、早上那輪、排程、本地補寫幾組。
 資料庫、Hermes、用量帳、網頁都是替身，工作說明讀 repo 裡那份。
@@ -323,6 +325,11 @@ class CacheAndSwitchTests(unittest.IsolatedAsyncioTestCase):
 
 class WiringTests(unittest.TestCase):
     """<knowledge> 那幾行放進 prompt 的 user 段，插話、/askai、乾爹串都有交給 generate_reply。"""
+
+    def test_the_snippet_search_asks_search_mcp_without_a_ticket(self):
+        with mock.patch("llm.retrievers.intel.client.remote_search_web", mock.AsyncMock(return_value="結果")) as remote:
+            self.assertEqual("結果", asyncio.run(ak._search_web("何意味")))
+        remote.assert_awaited_once_with("何意味")      # 沒帶號碼牌，也沒說不走瀏覽器備援：SearXNG 查不到時由它接手
 
     def test_the_knowledge_block_sits_in_the_user_part_with_its_rule(self):
         from llm.prompt.prompt_builder import build_prompt_bundle
@@ -1797,6 +1804,35 @@ GUILD_ID, OWNER = 1, 999
 PAGE = ("何意味是網路用語，意思是「這是什麼意思」，常見於社群平台的留言區，用來表示看不懂對方在說什麼。" * 2)
 
 
+def _found(results=(), *, error=None, engines="yahoo,duckduckgo", silent=(), down=False, top_up=...):
+    """搜尋回的結果（真的 `WebRetrievalOutcome`，沒查成的判定要看它的 meta）。`silent` 是沒回應的引擎（名稱, 原因）；
+    `down` 是 search-mcp 那一趟沒走完；`top_up` 是補查那一趟自己壞了沒（原因或 None，給了才有補查的紀錄）。"""
+    from llm.retrievers.web.searxng import WebRetrievalOutcome
+    meta = {"error": error, "engines": engines, "unresponsive_engines": [list(item) for item in silent]}
+    if down:
+        meta.update(error="搜尋服務連不上或逾時（ConnectError）", not_searched=True)
+    if top_up is not ...:
+        meta["fallback"] = {"attempted": True, "result_count": 0, "error": None, "broken": top_up}
+    return WebRetrievalOutcome(results=list(results), answers=[], meta=meta)
+
+
+_ALL_SILENT = [("yahoo", "timeout"), ("duckduckgo", "CAPTCHA")]
+#: 這次沒查成的幾種樣子（search-mcp 不通、SearXNG 逾時、回 5xx、要用的引擎全沒回應、主搜與補查都沒查成）
+NOT_SEARCHED_CASES = {
+    "search-mcp 不通": dict(down=True),
+    "SearXNG 逾時": dict(error="timeout"),
+    "SearXNG 回 5xx": dict(error="http_502"),
+    "要用的引擎全沒回應": dict(silent=_ALL_SILENT),
+    "主搜的引擎全沒回應、補查也逾時": dict(silent=_ALL_SILENT, top_up="timeout"),
+}
+#: 查過了、沒有結果的幾種樣子（引擎都回了；一個回 0 筆、另一個被擋；主搜的引擎全沒回應但補查正常回 0 筆）
+SEARCHED_EMPTY_CASES = {
+    "引擎都回了、0 筆": dict(),
+    "一個引擎回 0 筆、另一個被擋": dict(silent=[("duckduckgo", "CAPTCHA")]),
+    "主搜的引擎全沒回應、補查正常回 0 筆": dict(silent=_ALL_SILENT, top_up=None),
+}
+
+
 def _sample(sid, mid, *, origin="asked", channel=10, thread=None, guild=GUILD_ID, author=7, quote="", query="", results=()):
     from llm.storage.knowledge_store import CandidateSample
     return CandidateSample(id=sid, term="何意味", origin=origin, seen_on=TODAY, guild_id=guild, channel_id=channel,
@@ -1870,6 +1906,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.mode = "dry_run"
         self.searched = []
         self.search_results = []
+        self.search_reply = None        # 給了就照這組參數回（`_found` 的參數），沒給回 `self.search_results`
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1892,7 +1929,9 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
 
     async def _search(self, query):
         self.searched.append(query)
-        return SimpleNamespace(results=list(self.search_results), meta={})
+        if self.search_reply is not None:
+            return _found(**self.search_reply)
+        return _found(self.search_results)
 
     def deps(self, store, runner):
         return ak.NightDeps(store=store, jobs=_Jobs(), runner=runner, settings=self.settings, now=lambda: NOW,
@@ -2257,6 +2296,58 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         webs = store.finished["detail"]["items"][0]["web"]
         self.assertEqual(["page", "snippet"], [w["via"] for w in webs])
 
+    async def _two_blocked_terms(self):
+        """兩個詞各只有一則讀不到的網頁佐證（要重搜摘要才過得了）：跑一輪，回假資料庫。"""
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(2)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        items = [dict(GOOD_ITEM, ref=f"c{i + 1}", web_evidence=[{"url": "https://blocked.example/q", "quote": "引文" * 5}])
+                 for i in range(2)]
+        store = _NightStore(candidates=many)
+        await self.run_evening(store, _Runner(_result(_answer(*items))))
+        return store
+
+    async def test_a_snippet_search_that_was_not_done_leaves_the_terms_for_the_next_night(self):
+        self.mode = "on"
+        for label, reply in NOT_SEARCHED_CASES.items():
+            self.searched.clear()
+            self.search_reply = reply
+            with self.subTest(label), self.assertLogs(ak.logger, "WARNING"):
+                store = await self._two_blocked_terms()
+                self.assertEqual(["何意味"], self.searched, "沒查成之後，這一批後面的詞不再搜")
+                self.assertEqual(([], []), (store.outcomes, store.marked), "沒有結論：不標查過，下一晚再送")
+                self.assertEqual([], [n for n in store.names() if n in _NightStore.WRITES and n != "refresh_heat"], "也不寫")
+                done = store.finished["detail"]["items"]
+                self.assertEqual(["重搜摘要沒查成"] * 2, [item.get("unchecked") for item in done])
+                self.assertEqual(0, store.progress[-1]["checked"], "沒查成的不算核對過（開寫入前數的是真的核對過的晚上）")
+
+    async def test_a_snippet_search_that_found_nothing_is_a_term_that_was_checked(self):
+        self.mode = "on"
+        other_page = [_web("別的頁", "https://other.example/1", "何意味")]
+        cases = dict(SEARCHED_EMPTY_CASES, **{"一部分引擎沒回應、其他的有結果（但沒有那一頁）":
+                                             dict(results=other_page, silent=[("duckduckgo", "CAPTCHA")])})
+        for label, reply in cases.items():
+            self.searched.clear()
+            self.search_reply = reply
+            with self.subTest(label):
+                store = await self._two_blocked_terms()
+                self.assertEqual(["何意味", "何意味 意思"] * 2, self.searched, "照常搜到每個詞的上限")
+                self.assertEqual(["not_found"] * 2, store.outcomes, "查過了、佐證沒過：標查過")
+                self.assertTrue(all("unchecked" not in item for item in store.finished["detail"]["items"]))
+                self.assertEqual(2, store.progress[-1]["checked"])
+
+    async def test_a_term_with_enough_other_evidence_is_written_even_when_the_snippet_search_was_not_done(self):
+        self.mode = "on"
+        self.search_reply = NOT_SEARCHED_CASES["search-mcp 不通"]
+        blocked = {"url": "https://blocked.example/p", "quote": "何意味是網路用語，表示看不懂"}
+        item = dict(GOOD_ITEM, web_evidence=[*GOOD_ITEM["web_evidence"], blocked])
+        store = _NightStore(candidates=[_candidate(samples=self.samples)])
+        with self.assertLogs(ak.logger, "WARNING"):
+            await self.run_evening(store, _Runner(_result(_answer(item))))
+        self.assertEqual(1, len([c for c in store.calls if c[0] == "write_sense"]), "另外兩個網站就夠升，照寫")
+        self.assertEqual(["written"], store.outcomes)
+        self.assertNotIn("unchecked", store.finished["detail"]["items"][0])
+
     async def test_snippet_searches_are_capped_per_term_and_spaced(self):
         many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(2)]
         for c in many:
@@ -2380,15 +2471,14 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-class _Outcome:
-    """網路搜尋回的結果，早上那輪只讀 results。"""
-
-    def __init__(self, results):
-        self.results = results
+def _Outcome(results):
+    """網路搜尋回的結果（查成了的）。"""
+    return _found(results)
 
 
 def _web(title, url, snippet="摘要", published=None):
-    return SimpleNamespace(title=title, url=url, snippet=snippet, published_date=published)
+    from llm.retrievers.web.searxng import WebResult
+    return WebResult(title=title, url=url, snippet=snippet, engine="yahoo", published_date=published)
 
 
 class MorningTests(unittest.IsolatedAsyncioTestCase):
@@ -2453,6 +2543,54 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
 
     def answer(self, *events):
         return _result(json.dumps({"events": list(events)}, ensure_ascii=False))
+
+    async def test_the_news_search_asks_search_mcp_and_stops_when_it_was_not_done(self):
+        asked = []
+        reply = {}
+
+        async def remote(query, **kwargs):
+            asked.append((query, {k: v for k, v in kwargs.items() if k != "settings"}))
+            return _found(**reply)
+
+        queries = self.settings.news_queries
+        for label, case in NOT_SEARCHED_CASES.items():
+            asked.clear()
+            reply.clear()
+            reply.update(case)
+            with self.subTest(label), mock.patch("llm.retrievers.intel.client.remote_search_web", remote), \
+                    self.assertLogs(ak.logger, "WARNING"):
+                items, counts = await ak.collect_news(self.bot, settings=self.settings, crawlers=[])
+                self.assertEqual(asked, [(queries[0], {"categories": "news", "time_range": "day"})],
+                                 "不帶號碼牌（不接 Claude 網搜備援）、沒說不走瀏覽器備援；沒查成就不再查剩下的")
+                self.assertEqual((items, counts), ([], {ak.NEWS_NOT_SEARCHED: len(queries)}))
+        store = _NightStore()
+        with mock.patch("llm.retrievers.intel.client.remote_search_web", remote), self.assertLogs(ak.logger, "WARNING"):
+            outcome = await ak.run_morning(self.bot, deps=self.deps(store, _Runner()),
+                                           deadline=NOW + timedelta(hours=1), crawlers=[])
+        self.assertIn("新聞搜尋沒查成", outcome.note, "不寫成單純的今天沒新聞")
+
+    async def test_a_news_search_that_found_nothing_goes_on_to_the_next_query(self):
+        asked = []
+        reply = {}
+
+        async def remote(query, **kwargs):
+            asked.append(query)
+            return _found(**reply)
+
+        queries = self.settings.news_queries
+        news = [_web("新顯卡發表", "https://n.example/gpu", "某公司發表新顯卡")]
+        cases = dict(SEARCHED_EMPTY_CASES, **{"一部分引擎沒回應、其他的有結果":
+                                             dict(results=news, silent=[("duckduckgo news", "access denied")],
+                                                  engines="duckduckgo news,yahoo")})
+        for label, case in cases.items():
+            asked.clear()
+            reply.clear()
+            reply.update(case)
+            with self.subTest(label), mock.patch("llm.retrievers.intel.client.remote_search_web", remote):
+                items, counts = await ak.collect_news(self.bot, settings=self.settings, crawlers=[])
+                self.assertEqual(asked, list(queries), "查過了：每一條都照查")
+                self.assertNotIn(ak.NEWS_NOT_SEARCHED, counts)
+                self.assertEqual(len(items), 1 if case.get("results") else 0, "同一個網址只留一則")
 
     async def test_news_queries_are_spaced_and_duplicates_dropped(self):
         store = _NightStore()
@@ -2690,6 +2828,8 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.rows = {"101": {"guild_id": "1", "content": "何意味這個詞是什麼", "author_id": "7", "is_deleted": False},
                      "103": {"guild_id": "1", "content": "何意味被刪掉的", "author_id": "9", "is_deleted": True}}
         self.yielded = []
+        self.searched = []
+        self.search_reply = None        # 給了就照這組參數回（`_found` 的參數），沒給回兩筆找得到的
         self.clock = [NOW.replace(hour=6, minute=0)]
         patches = [
             mock.patch.object(ak, "collecting", return_value=set()),
@@ -2717,8 +2857,11 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         return ak.Page(ak._squash(plain), "", url, plain)
 
     async def search(self, query, **kwargs):
-        return SimpleNamespace(results=[_web("何意味", "https://a.example/1", "何意味是網路用語"),
-                                        _web("何意味２", "https://b.example/2", "常見於社群")])
+        self.searched.append(query)
+        if self.search_reply is not None:
+            return _found(**self.search_reply)
+        return _found([_web("何意味", "https://a.example/1", "何意味是網路用語"),
+                       _web("何意味２", "https://b.example/2", "常見於社群")])
 
     def store(self, *, evening_failure="claude_down", candidates=None):
         store = _NightStore(candidates=candidates if candidates is not None else [
@@ -2754,6 +2897,49 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("本地模型", call.kwargs["model"])
         self.assertEqual("local", store.calls[[n for n, *_ in store.calls].index("start_run")][1][0])
         self.assertEqual([], store.marked, "本地補寫不標查過：晚上照樣要交給線上模型")
+
+    async def test_a_search_that_was_not_done_writes_no_draft_and_stops_the_round(self):
+        two = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(2)]
+        self.rows["101"]["content"] += " 詞0 詞1"
+        for label, reply in NOT_SEARCHED_CASES.items():
+            self.searched.clear()
+            self.search_reply = reply
+            store, llm = self.store(candidates=two), self.llm(GOOD_ITEM)
+            with self.subTest(label), self.assertLogs(ak.logger, "WARNING"):
+                self.assertEqual(0, await self.draft(store, llm))
+                llm.chat_with_tools.assert_not_awaited()
+                self.assertEqual(1, len(self.searched), "第一個詞沒查成，後面的詞這一輪不再搜")
+                self.assertEqual([], [n for n in store.names() if n in _NightStore.WRITES], "不寫草稿")
+                self.assertEqual([], store.marked, "也不標查過：下一輪照樣是候選")
+                (item,) = store.finished["detail"]["items"]
+                self.assertEqual("search", item["error"])
+                self.assertTrue(item["reason"], "執行紀錄裡有沒查成的原因")
+                self.assertIn("搜尋沒查成，2 個詞沒寫", store.finished["note"])
+
+    async def test_a_search_that_found_nothing_still_lets_the_model_draft(self):
+        for label, reply in SEARCHED_EMPTY_CASES.items():
+            self.searched.clear()
+            self.search_reply = reply
+            store, llm = self.store(), self.llm(GOOD_ITEM)
+            with self.subTest(label):
+                await self.draft(store, llm)
+                llm.chat_with_tools.assert_awaited_once()
+                self.assertTrue(all(item.get("error") != "search" for item in store.finished["detail"]["items"]))
+
+    async def test_without_a_search_handed_in_the_draft_asks_search_mcp(self):
+        asked = []
+
+        async def remote(query, **kwargs):
+            asked.append((query, {k: v for k, v in kwargs.items() if k != "settings"}))
+            return await self.search(query)
+
+        store = self.store()
+        deps = ak.NightDeps(store=store, jobs=_Jobs(), runner=_Runner(), settings=self.settings,
+                            now=lambda: self.clock[0], session_factory=_Session)
+        with mock.patch("llm.retrievers.intel.client.remote_search_web", remote):
+            await ak.local_drafts(self.guild, deadline=NOW.replace(hour=7, minute=20), model="本地模型", deps=deps,
+                                  llm=self.llm(GOOD_ITEM))
+        self.assertEqual(asked, [("何意味 是什麼意思", {})], "不帶號碼牌：不接 Claude 網搜備援；沒說不走瀏覽器備援")
 
     async def test_from_maintenance_without_deps_writes_once_enough_nights(self):
         """04:00 維護叫本地補寫時不帶 deps（正式的存放、設定由 `_deps` 補上）：照跑不寫做滿了一樣寫入。開寫入的守門

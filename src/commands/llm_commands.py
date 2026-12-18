@@ -30,8 +30,8 @@ from llm.sponsor.thread_chat import (
 )
 from llm.retrievers.chat_search import CHAT_SEARCH_TOOL, ChatSearchTools
 from llm.retrievers.web import (
-    WebRetrievalOutcome, WebSearchTools, fallback_sources, format_web_context_lines, screen_query, search_web, should_search,
-    source_note, with_fallback,
+    WebRetrievalOutcome, WebSearchTools, fallback_sources, format_web_context_lines, screen_query, should_search,
+    source_note,
 )
 from llm.retrievers.web.tools import WEB_SEARCH_TOOL
 from llm.ambient.ambient_search import name_parts_for
@@ -77,7 +77,7 @@ from services.claude_documents import (
     get_document_orders,
 )
 from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_lines
-from services.llm_proxy import claude_web_fallback
+from services.llm_proxy import remote_web_search
 from services.hermes_jobs import HermesJobs, JobResult, JobSpec
 from services.llm_service import (
     PROMPT_FIELDS, ClaudeCall, ClaudeUnavailable, GenerateReplyResult, LLMService, check_claude_request,
@@ -213,11 +213,12 @@ def _premium_fallback_note(result) -> str | None:
     return f"{reason}，這次用本地模型回答。" if reason else None
 
 
-def _web_fallback(model: str | None, user_id, trace_id: str):
-    """SearXNG 壞掉時的 Claude 網搜備援算誰的：高階題記在發問的乾爹，本地題記在夜間工作區。"""
+def _web_search(model: str | None, user_id, trace_id: str):
+    """網搜「去查」那一步（請 search-mcp 查）。SearXNG 壞掉時的 Claude 網搜備援算誰的：高階題記在發問的乾爹，本地題記在
+    夜間工作區。"""
     if is_claude_model(model):
-        return claude_web_fallback(Charge(SPONSOR, "web_fallback", user_id=str(user_id), ref=trace_id))
-    return _LOCAL_WEB_FALLBACK
+        return remote_web_search(Charge(SPONSOR, "web_fallback", user_id=str(user_id), ref=trace_id))
+    return _LOCAL_WEB_SEARCH
 
 
 def _format_log_block(*, title: str, body: str) -> str:
@@ -697,33 +698,32 @@ def _member_name_screen(guild, user_ids):
     return screen
 
 
-#: 本地 /askai 的 Claude 網搜備援記在夜間工作區（乾爹的高階題記在那位乾爹）
-_LOCAL_WEB_FALLBACK = claude_web_fallback(Charge(NIGHTLY, "web_fallback", ref="askai"))
+#: 本地 /askai 的網搜：請 search-mcp 查，Claude 網搜備援記在夜間工作區（乾爹的高階題記在那位乾爹）
+_LOCAL_WEB_SEARCH = remote_web_search(Charge(NIGHTLY, "web_fallback", ref="askai"))
 
 
-async def _keyword_web_search(query: str, intent, screen, fallback=_LOCAL_WEB_FALLBACK) -> WebRetrievalOutcome:
+async def _keyword_web_search(query: str, intent, screen, search=_LOCAL_WEB_SEARCH) -> WebRetrievalOutcome:
     """關鍵字模式的那一次查詢。送出前跟工具模式一樣檢查群友名字（設定 name_check 決定只記還是擋），結果記在 meta；
-    SearXNG 壞了就改用 Claude 網搜備援（開關 claude_web_fallback_mode；`fallback` 決定花費記在誰）。"""
+    查詢請 search-mcp 做（`search`：窄路由結果太少時換通用引擎補查、SearXNG 壞了改用 Claude 網搜備援都在那一趟，
+    開關 claude_web_fallback_mode；花費記在誰由 `search` 決定）。"""
     reason, block = await screen_query(query, screen, WEB_SETTINGS)
     if block:
         return WebRetrievalOutcome(results=[], meta={"name_check": reason, "error": "查詢字有群友的名字或帳號，不上網查"})
-    # 窄路由結果太少時由 search_web 換通用引擎補查
-    outcome = await search_web(query, settings=WEB_SETTINGS, categories=intent.categories, time_range=intent.time_range,
-                               language=intent.language, logger_override=logger)
     note: dict = {}
     # 新聞題的查詢字剝掉了「最近、新聞」這類字：照路由告訴備援是新聞，Claude 才知道要查最新的
     kind = "news" if intent.categories == "news" else "general"
-    outcome = await with_fallback(outcome, query, kind, fallback, note)
+    outcome = await search(query, kind, {"categories": intent.categories, "time_range": intent.time_range,
+                                         "language": intent.language, "engines": None}, note)
     outcome.meta.update(note)
     if reason:
         outcome.meta["name_check"] = reason
     return outcome
 
 
-def _start_web_search(resolved_question: str, screen=None, fallback=_LOCAL_WEB_FALLBACK, *, allowed: bool):
+def _start_web_search(resolved_question: str, screen=None, search=_LOCAL_WEB_SEARCH, *, allowed: bool):
     """網路搜尋（開關 askai_web_search_mode）：keyword＝關鍵字判斷要不要查、背景先查好塞進 prompt（與 discord / rag
     檢索並行）；tool＝做成工具，由模型和遊戲情報一起決定查哪邊（兩邊不會同時塞資料，見 run_with_intel）；off＝不查。
-    `screen` 是查詢字的名字檢查（`_member_name_screen`），keyword 送出前檢查；`fallback` 是 SearXNG 壞掉時的備援。
+    `screen` 是查詢字的名字檢查（`_member_name_screen`），keyword 送出前檢查；`search` 是「去查」那一步（`_web_search`）。
     `allowed`：授權表有沒有給這一題網路搜尋；沒給就當 off（關鍵字模式先查好也是送查詢字出網）。
 
     回傳 (web_mode, intent, run_web, 背景查詢的 task 或 None)。
@@ -736,7 +736,7 @@ def _start_web_search(resolved_question: str, screen=None, fallback=_LOCAL_WEB_F
     if run_web:
         # 送給 SearXNG 的 query 用 cleaned_query（已剝除贅字／改寫成關鍵字）；引擎、類別、時間範圍照 intent 的路由
         web_task = asyncio.create_task(_keyword_web_search(intent.cleaned_query or resolved_question, intent, screen,
-                                                           fallback))
+                                                           search))
     return web_mode, intent, run_web, web_task
 
 
@@ -1359,7 +1359,7 @@ class LLMCommands(commands.Cog):
         granted = tool_access.allowed_tools("askai_premium" if online else "askai", _tool_audience(interaction.user))
         web_mode, intent, run_web, web_task = _start_web_search(
             resolved_question, _member_name_screen(guild, [interaction.user.id, *mentioned_user_ids]),
-            _web_fallback(model, interaction.user.id, trace_id), allowed=INTERNET_SEARCH_TOOL in granted)
+            _web_search(model, interaction.user.id, trace_id), allowed=INTERNET_SEARCH_TOOL in granted)
 
         limits = _context_limits(has_image=image is not None)
         discord_context, bot_history_context, discord_meta = await retrieve_discord_context(
@@ -1603,7 +1603,7 @@ class LLMCommands(commands.Cog):
             settings=WEB_SETTINGS,
             # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
             screen=_member_name_screen(guild, [user.id, *mention_ids]),
-            fallback=_web_fallback(model, user.id, ref or trace_id),
+            search=_web_search(model, user.id, ref or trace_id),
         ) if web_mode == "tool" and INTERNET_SEARCH_TOOL in allowed else None
         # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
         # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述

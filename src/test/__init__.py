@@ -3,8 +3,8 @@
 import 這個套件時就進入「測試模式」：所有 log 檔（含 prompt 除錯檔）改寫到
 `/logs/test_run.log`（見 `utils.logger_config.TEST_LOG_ENV`），啟動 gate 與手動跑測試
 都不會把假紀錄混進正式 log。整合測試（`test/integration/it_*.py`）也在這個套件底下，一併適用。
-跑單元測試時（`_is_test_run`）另外把會碰正式資料的東西換成這次專用的暫存檔或直接擋下、拿掉 Claude 金鑰，
-理由寫在下面各段；整合測試不套這些。每個測試檔要在專案模組之前 `import test`，用什麼指令跑都套得上。
+跑單元測試時（`_is_test_run`）另外把會碰正式資料的東西換成這次專用的暫存檔或直接擋下、拿掉 Claude 金鑰與 bot 打
+search-mcp 的金鑰，理由寫在下面各段；整合測試不套這些。每個測試檔要在專案模組之前 `import test`，用什麼指令跑都套得上。
 """
 import os
 import sys
@@ -98,6 +98,11 @@ if _TEST_RUN:
     # 測試不拿真的 Claude 金鑰：容器的環境變數有正式的金鑰，漏了替身的測試打不到 API、扣不到錢
     for _key in [key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_"))]:
         del os.environ[_key]
+    # bot 與 search-mcp 之間的金鑰也拿掉：bot 的網路搜尋沒有金鑰就不送出，漏了替身的測試打不到正式的 search-mcp
+    # （它會真的去查 SearXNG）；要測這條路的測試自己給假的金鑰
+    os.environ.pop("NOTIFY_SEARCH_RELAY_KEY", None)
+    # 瀏覽器備援的瀏覽器服務指到連不上的位址：漏了替身的測試不會真的請瀏覽器去開搜尋引擎的頁面
+    os.environ["WEB_BROWSER_CAMOFOX_URL"] = "http://127.0.0.1:9"
 
 #: 靠真實時間、又換不成假時鐘的測試（流程裡夾著真的執行緒 IO，假時鐘沒辦法知道該什麼時候撥時間）掛這個：
 #: 啟動 gate（compose 設 APP_STARTUP_GATE=1）跳過，手動跑與 CI 照跑。容器啟動時其他服務在搶 CPU，

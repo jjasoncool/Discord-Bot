@@ -76,6 +76,7 @@ from llm.retrievers.intel import FETCH_TOOL, run_with_intel  # noqa: E402
 from llm.retrievers.web import WebSearchTools  # noqa: E402
 from llm.storage.deleted_and_edited import asks_about_deleted  # noqa: E402
 from llm.storage.raw_message_store import pending_deleted_ids  # noqa: E402
+from services.llm_proxy import remote_web_search  # noqa: E402
 from services.llm_service import GenerateReplyResult, LLMService, collect_reasoning  # noqa: E402
 from sys_settings import switches, tool_access  # noqa: E402
 from sys_settings.llm_settings import LLMServiceSettings  # noqa: E402
@@ -580,7 +581,9 @@ async def run_round(args, world: World, cog: LLMCommands, rnd: dict, answers: di
         if intel_mode == "on" and _READ_IMAGES in allowed:
             image_session, image_note = await stored_only_images(cog, trace_id)
         if switches.current().askai_web_search_mode == "tool" and INTERNET_SEARCH_TOOL in allowed:
-            web_tools = WebSearchTools(settings=WEB_SETTINGS, screen=_screen(world.guild, [asker.id]), fallback=None)
+            # 跟正式的 /askai 同一條路：請 search-mcp 查；不給記帳對象，SearXNG 壞了也不接 Claude 網搜備援
+            web_tools = WebSearchTools(settings=WEB_SETTINGS, screen=_screen(world.guild, [asker.id]),
+                                       search=remote_web_search())
         if switches.current().askai_chat_search_mode == "on" and _CHAT_SEARCH in allowed:
             chat_tools = ChatSearchTools(
                 settings=CHAT_SEARCH_SETTINGS, member_names=member_names_from_guild(world.guild),

@@ -1486,6 +1486,39 @@ def _find_direct_searxng_queries(path: Path) -> list[int]:
     return sorted(found)
 
 
+def _find_direct_browser_opens(path: Path) -> list[int]:
+    """自己叫瀏覽器服務開頁的寫法：呼叫 `camofox_open`／`_open_page`，或讀設定的 `camofox_url`（要自己連它）。
+    開哪個網址、多久開一次、每天幾次、哪個引擎停用中都在 `browser_search` 管，繞過去就沒有節流，網址也不再只由
+    程式用查詢字組。"""
+    found = []
+    for node in ast.walk(_parse(path)):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name in ("camofox_open", "_open_page"):
+                found.append(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr == "camofox_url":
+            found.append(node.lineno)
+    return sorted(set(found))
+
+
+def _find_local_web_searches(path: Path) -> list[int]:
+    """在這個行程直接查 SearXNG 的寫法：import 或呼叫 `search_web`，或建沒有給 `search=` 的 `WebSearchTools`（沒給就在
+    這個行程查）。查 SearXNG 的只有 search-mcp：bot 的網搜一律請它查，引擎暫避、快取、被擋的紀錄才只有一份。"""
+    found = []
+    for node in ast.walk(_parse(path)):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "search_web" for alias in node.names):
+            found.append(node.lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name == "search_web":
+                found.append(node.lineno)
+            elif name == "WebSearchTools" and not any(kw.arg in ("search", None) for kw in node.keywords):
+                found.append(node.lineno)       # `**kwargs` 看不出有沒有給，當成有（寧可漏判）
+    return sorted(found)
+
+
 def _url_name(node: ast.AST) -> bool:
     """`url`、`result.url`、`hit_url` 這類名字裡有 url 的變數或屬性。"""
     name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
@@ -1903,10 +1936,12 @@ RULES = [
         name="抓外人寫的網址：每一跳都檢查、只連公開網路、邊讀邊算大小（aiohttp 自己跟轉址就能被帶進內網）",
         finder=_find_unchecked_outbound_fetches,
         canonical="utils.safe_fetch.fetch(session, url, …)，連線用 utils.safe_fetch.public_only_session()",
-        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉；做檔與 Files API）、SearXNG。
+        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉；做檔與 Files API）、SearXNG、
+        # 瀏覽器備援的瀏覽器服務（連的是它的控制介面；外面的網頁是瀏覽器在開，不是這個行程）。
         # 爬蟲是另一個容器，本來就是去抓外面的網頁。search-mcp（llm/mcp_server.py）不在這裡：它的讀網頁工具抓的是模型寫的網址
         allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py",
-                 "services/claude_documents.py", "llm/retrievers/web/searxng.py", "scraper/", "telegram_scraper/"},
+                 "services/claude_documents.py", "llm/retrievers/web/searxng.py",
+                 "llm/retrievers/web/browser_search.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(
         name="讀文章裡的圖：解開下載來的檔案",
@@ -2445,6 +2480,20 @@ RULES = [
         finder=_find_direct_searxng_queries,
         canonical="llm.retrievers.web.search_web",
         allowed={"llm/retrievers/web/"},
+    ),
+    Rule(
+        name="請無頭瀏覽器開頁（網搜的瀏覽器備援；節流、停用、網址怎麼組只有一份）",
+        finder=_find_direct_browser_opens,
+        canonical="llm.retrievers.web.browser_search.search（交給 tools.search_with_fallback(browser=)）",
+        allowed={"llm/retrievers/web/browser_search.py"},
+    ),
+    Rule(
+        name="bot 的網路搜尋（查 SearXNG 的只有 search-mcp 那個行程）",
+        finder=_find_local_web_searches,
+        canonical="llm.retrievers.intel.client.remote_search_web（工具用 WebSearchTools(search="
+                  "services.llm_proxy.remote_web_search(charge))）",
+        # search-mcp 的 internet_search 與網搜評估（量引擎品質，直接打 SearXNG）在這個行程查
+        allowed={"llm/retrievers/web/", "llm/mcp_server.py"},
     ),
     Rule(
         name="網路搜尋的結果：同一頁只留一筆（換個寫法的網址也是同一頁）",

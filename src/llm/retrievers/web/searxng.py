@@ -11,8 +11,11 @@
 - `url_key(url)`：比對「是不是同一頁」用的鍵；`merge_results(*groups)`：幾份結果合成一份，同一頁只留一筆
   （一次查詢裡、新聞的兩路、補查合併、Claude 網搜備援的結果都用它；只有網址時用 `url_key`，守衛擋自己比網址字串）。
 - `snippet_date(snippet, now)`：Yahoo 摘要開頭的日期 →（ISO 日期, 拿掉日期的摘要）。
+- `text_date(text, now)`：整段是日期或相對時間的一小段字（結果頁上標的「8 小時前」「5 hours ago」）→ ISO 日期；
+  讀不懂回 None。瀏覽器備援（`browser_search`）讀結果頁上的時間用它，往回算與組日期跟 `snippet_date` 同一份。
 - `service_broken(outcome)`／`worth_retry(outcome)`：這次是不是壞了、值不值得過幾秒重查。
-- `blocked_engines()`／`reset_blocked()`：暫避中的引擎（狀態面板）、清掉暫避表。
+- `blocked_engines()`／`reset_blocked()`：暫避中的引擎、清掉暫避表（這個行程的那份；查 SearXNG 的是 search-mcp，
+  bot 的狀態面板經它回報的快照看、重測時請它清）。
 - `format_web_context_lines(results, answers)`：關鍵字模式塞進 prompt 的那幾行。
 
 規則：
@@ -224,6 +227,19 @@ _YAHOO_DATE = re.compile(
 _AGO = {"minute": timedelta(minutes=1), "hour": timedelta(hours=1), "day": timedelta(days=1), "week": timedelta(weeks=1)}
 
 
+def _ago_stamp(count: str, unit: str, now: datetime) -> str:
+    """相對時間（幾個 `_AGO` 的單位之前）照 `now` 往回算，回到秒的 ISO 格式。"""
+    return (now - int(count) * _AGO[unit]).replace(microsecond=0).isoformat()
+
+
+def _day_stamp(year: str, month: int | None, day: str) -> str | None:
+    """年月日 → YYYY-MM-DD；月份不認得、沒有這一天回 None。"""
+    try:
+        return date(int(year), month, int(day)).isoformat() if month else None
+    except ValueError:
+        return None
+
+
 def snippet_date(snippet: str, now: datetime) -> tuple[str | None, str]:
     """Yahoo 摘要開頭的日期 → （ISO 格式的日期，拿掉日期那段的摘要）；開頭不是日期回 (None, 原摘要)。
     絕對日期回 YYYY-MM-DD；相對時間照 `now` 往回算，回到秒。"""
@@ -231,17 +247,41 @@ def snippet_date(snippet: str, now: datetime) -> tuple[str | None, str]:
     if not match:
         return None, snippet
     if match["count"]:
-        moment = now - int(match["count"]) * _AGO[match["unit"]]
-        stamp = moment.replace(microsecond=0).isoformat()
+        stamp = _ago_stamp(match["count"], match["unit"], now)
     else:
-        month = _MONTHS.get(match["month"].lower())
-        try:
-            stamp = date(int(match["year"]), month, int(match["day"])).isoformat() if month else None
-        except ValueError:
-            stamp = None
+        stamp = _day_stamp(match["year"], _MONTHS.get(match["month"].lower()), match["day"])
     if stamp is None:
         return None, snippet
     return stamp, snippet[match.end():]
+
+
+#: 相對時間的中文單位 → `_AGO` 的鍵（英文的去掉複數 s、縮寫照 `_EN_UNIT` 換）
+_ZH_UNIT = {"分鐘": "minute", "分钟": "minute", "小時": "hour", "小时": "hour", "天": "day", "日": "day",
+            "週": "week", "周": "week"}
+_EN_UNIT = {"min": "minute", "hr": "hour"}
+#: 整段是日期或相對時間的三種寫法：「5 hours ago」「8 小時前」、「Nov 20, 2026」、「2026年11月20日」「2026/11/20」。
+#: 相對時間的數字最多 4 位，理由同 `_YAHOO_DATE`；「個月前」「年前」沒有對應的單位，不認（不猜是哪一天）
+_TEXT_DATE = re.compile(
+    r"\s*(?:(?P<count>\d{1,4})\s*(?P<unit>minute|min|hour|hr|day|week)s?\s+ago"
+    r"|(?P<zh_count>\d{1,4})\s*(?P<zh_unit>分鐘|分钟|小時|小时|天|日|週|周)前"
+    r"|(?P<month>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2}),\s*(?P<year>\d{4})"
+    r"|(?P<y>\d{4})\s*[年/.\-]\s*(?P<m>\d{1,2})\s*[月/.\-]\s*(?P<d>\d{1,2})\s*日?)\s*", re.IGNORECASE)
+
+
+def text_date(text: str, now: datetime) -> str | None:
+    """整段是日期或相對時間的一小段字 → ISO 格式；讀不懂回 None，不猜。相對時間（中英文）照 `now` 往回算、回到秒；
+    絕對日期回 YYYY-MM-DD。"""
+    match = _TEXT_DATE.fullmatch(text or "")
+    if not match:
+        return None
+    if match["count"]:
+        unit = match["unit"].lower()
+        return _ago_stamp(match["count"], _EN_UNIT.get(unit, unit), now)
+    if match["zh_count"]:
+        return _ago_stamp(match["zh_count"], _ZH_UNIT[match["zh_unit"]], now)
+    if match["month"]:
+        return _day_stamp(match["year"], _MONTHS.get(match["month"].lower()), match["day"])
+    return _day_stamp(match["y"], int(match["m"]), match["d"])
 
 
 def _engines_of(item: dict[str, Any]) -> set[str]:

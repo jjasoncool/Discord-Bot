@@ -2693,32 +2693,70 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual(["credit"], self.outcomes, "但不記成連不上：交辦研究記在乾爹工作區，不該跟著停收單")
 
 
-class ClaudeWebFallbackTests(unittest.IsolatedAsyncioTestCase):
-    """bot 自己的網搜的備援：登記一張號碼牌、請 search-mcp 打，回來就收回；開關關著不繞一圈。"""
+class RemoteWebSearchTests(unittest.IsolatedAsyncioTestCase):
+    """bot 自己的網搜請 search-mcp 查（`remote_web_search`）：號碼牌整趟有效、回來就收回；沒有記帳對象或備援開關關著
+    就不帶號碼牌。假的 `search` 記下收到的參數與當下那張牌算誰的。"""
 
-    async def test_a_ticket_lives_only_while_search_mcp_is_asked(self):
+    ROUTE = {"categories": "news", "time_range": None, "language": None, "engines": None}
+
+    def setUp(self):
+        self.seen = []
+        self.gate = None                # 給了就停在查詢途中，等測試放行
+        self.switch = SimpleNamespace(claude_web_fallback_mode="record")
+        for patcher in (mock.patch.object(llm_proxy, "switches", SimpleNamespace(current=lambda: self.switch)),
+                        mock.patch.object(llm_proxy, "WEB_TICKETS", llm_proxy.RelayJobs())):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def search(self, query, *, kind, ticket, record, **route):
+        job = llm_proxy.WEB_TICKETS.get(ticket) if ticket else None
+        self.seen.append({"query": query, "kind": kind, "route": route, "ticket": bool(ticket),
+                          "charge": job.charge if job else None, "max": job.max_output_tokens if job else None})
+        if self.gate is not None:
+            await self.gate.wait()
+        if query == "boom":
+            raise RuntimeError("boom")
+        if record is not None:
+            record["fallback_used"] = False
+        return "outcome"
+
+    async def test_a_ticket_lives_for_the_whole_search_and_is_taken_back(self):
         charge = claude_usage.Charge(claude_usage.NIGHTLY, "web_fallback", ref="ambient")
-        seen = []
+        run = llm_proxy.remote_web_search(charge, search=self.search)
+        record = {}
+        self.assertEqual("outcome", await run("輝達", "news", self.ROUTE, record))
+        self.assertEqual(self.seen, [{"query": "輝達", "kind": "news", "route": self.ROUTE, "ticket": True,
+                                      "charge": charge, "max": CLAUDE_WEB_MAX_TOKENS}], "送出前就登記好，路由原樣帶去")
+        self.assertEqual(record, {"fallback_used": False}, "備援的經過記進這次的呼叫紀錄")
+        with self.assertRaises(RuntimeError):
+            await run("boom", "general", self.ROUTE)
+        self.assertEqual({}, llm_proxy.WEB_TICKETS._jobs, "查完、出錯都收回")
 
-        async def ask(query, kind, ticket):
-            job = llm_proxy.WEB_TICKETS.get(ticket)
-            seen.append((query, kind, job.charge if job else None, job.max_output_tokens if job else None))
-            if query == "boom":
-                raise RuntimeError("boom")
-            return "outcome"
+    async def test_a_cancelled_search_takes_its_ticket_back(self):
+        self.gate = asyncio.Event()
+        run = llm_proxy.remote_web_search(claude_usage.Charge(claude_usage.NIGHTLY, "web_fallback", ref="askai"),
+                                          search=self.search)
+        task = asyncio.create_task(run("輝達", "news", self.ROUTE))
+        while not self.seen:
+            await asyncio.sleep(0)
+        self.assertEqual(1, len(llm_proxy.WEB_TICKETS._jobs), "查詢途中號碼牌還在")
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual({}, llm_proxy.WEB_TICKETS._jobs)
+        self.gate.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(1, len(self.seen), "取消之後不重送：不會再請 search-mcp 查一次、多跑一次備援")
 
-        switch = SimpleNamespace(claude_web_fallback_mode="record")
-        with mock.patch.object(llm_proxy, "switches", SimpleNamespace(current=lambda: switch)), \
-                mock.patch.object(llm_proxy, "WEB_TICKETS", llm_proxy.RelayJobs()):
-            fallback = llm_proxy.claude_web_fallback(charge, ask=ask)
-            self.assertEqual("outcome", await fallback("輝達", "news"))
-            with self.assertRaises(RuntimeError):
-                await fallback("boom", "general")
-            self.assertEqual(seen, [("輝達", "news", charge, CLAUDE_WEB_MAX_TOKENS), ("boom", "general", charge, CLAUDE_WEB_MAX_TOKENS)])
-            self.assertEqual({}, llm_proxy.WEB_TICKETS._jobs, "用完、出錯都收回")
-            switch.claude_web_fallback_mode = "off"
-            self.assertIsNone(await fallback("輝達", "news"))
-            self.assertEqual(2, len(seen), "關著就不請 search-mcp")
+    async def test_no_ticket_without_someone_to_bill_or_with_the_fallback_switched_off(self):
+        charge = claude_usage.Charge(claude_usage.NIGHTLY, "web_fallback", ref="ambient")
+        await llm_proxy.remote_web_search(search=self.search)("輝達", "news", self.ROUTE)
+        self.switch.claude_web_fallback_mode = "off"
+        await llm_proxy.remote_web_search(charge, search=self.search)("輝達", "news", self.ROUTE)
+        self.assertEqual([(call["ticket"], call["charge"]) for call in self.seen], [(False, None), (False, None)],
+                         "照樣請 search-mcp 查，只是不帶號碼牌：它就不備援")
+        self.assertEqual({}, llm_proxy.WEB_TICKETS._jobs)
 
 
 class RelayWiringTests(unittest.TestCase):
