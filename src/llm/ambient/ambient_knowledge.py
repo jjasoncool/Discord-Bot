@@ -8,7 +8,8 @@
 架構定位：AI 功能（`llm.ambient`）。依賴 `llm.storage.knowledge_store`（夜間資料庫的表）、`llm.persona.member_names`
   （詞是不是撞到群友的名字）、`utils.chinese_text`（字界判斷，跟群友名字比對同一份）、`sys_settings.switches`、
   `sys_settings.tool_access`（交給 Hermes 的工作放行哪些工具）、
-  `llm.retrievers.web`（/askai 網搜紀錄的工具名與題目類型、早上的新聞搜尋、本地補寫的搜尋）、`llm.prompt.answer_line`
+  `llm.retrievers.web`（/askai 網搜紀錄的工具名與題目類型）、`llm.retrievers.intel`（請 search-mcp 查網路：重搜摘要、
+  早上的新聞搜尋、本地補寫的搜尋）、`llm.prompt.answer_line`
   （交回來的 JSON）、`services.hermes_jobs`（交一件工作、工作表）、`services.claude_usage`（今天夜間還能花多少、每件花費）、
   `services.llm_service`（Claude 能不能送、本地補寫的模型）、`llm.storage.raw_message_store`（送出前重讀原文）、
   `llm.retrievers.chat_search`（群裡第一次出現）、`services.search.text`（網頁轉文字與比對用的正規化）、`utils.safe_fetch`
@@ -139,10 +140,15 @@
 - 網頁佐證先打開那一頁核對（官網公告、官方 FB、PTT、巴哈由 `read_page` 讀 scraper 存的那份，跟 Hermes 用情報搜尋讀到的
   一字不差；存的那份再短也照比，只有圖的公告只剩標題、樓層常只有一兩句，標題加內文都沒有字才不能用）；上網讀的頁轉成
   文字不到 `_MIN_PAGE_CHARS` 字當成沒有內文。去抓了卻讀不到（被擋、不在了、不是網頁、要跑程式才看得到）的，晚上那輪重搜這個詞
-  （bot 自己的 SearXNG，不接 Claude 網搜備援；每個詞最多 `snippet_searches_per_term` 次、搜尋之間隔
+  （請 search-mcp 查 SearXNG，不接 Claude 網搜備援；每個詞最多 `snippet_searches_per_term` 次、搜尋之間隔
   `news_query_gap_seconds`），拿同一頁（`url_key`）的標題與摘要照同一套比對法核對；過了的佐證記成照摘要核對、哪天、
   存下那段摘要（`Evidence.checked_via`／`snippet`），執行紀錄標 `via`。頁面讀到了、引文對不上的不改用摘要；自己決定不抓的
-  （網址有群友的名字、超過一批的上限）也不改用。本地補寫不搜（草稿一律待確認）。
+  （網址有群友的名字、超過一批的上限）也不改用。本地補寫不搜（草稿一律待確認）。重搜這一步沒查成而那一項因此沒過的
+  （`Verdict.search_failed`）跟沒交回來一樣：不寫、不標查過、草稿不退役，下一晚再送；同一批後面的詞不再試。
+- 夜間的三處搜尋（重搜摘要、早上的新聞、本地補寫查網路）都請 search-mcp 查、不帶號碼牌，有沒有查成只照
+  `llm.retrievers.intel.client.search_failure`：search-mcp 那一趟沒走完，或它回了但 SearXNG 壞了（出錯、要用的引擎全
+  沒回應）都算沒查成；有結果、或有引擎正常回 0 筆算查過。沒查成不能當成查過了、沒有：重搜的那一項留到下一晚，
+  早上的新聞不查剩下的（`NEWS_NOT_SEARCHED`），本地補寫這個詞不叫模型寫、這一輪剩下的也留到下一輪（`_SearchDown`）。
 - 一批沒答好（Hermes 自己收尾的錯誤也算）交回來的照樣核對；沒交回來的詞、收尾時還沒查完的（unchecked）不標查過、
   本地草稿不退役，下一晚再送；額度滿、Hermes 沒回應整輪停。
 - 查過的候選記下結果（`check_outcome`）：寫了、判定不用寫（skip 且 `skip_kind` 是 not_worth；寫法是群友名字的也算）、
@@ -1478,8 +1484,11 @@ def check_snippets(checks: list[Check], *, needles: Iterable[str], pages: dict[s
 async def _snippet_fallback(deps: NightDeps, term: PackTerm, checks: list[Check], *, pages: dict[str, Page], today: date,
                             searches: dict[str, int]) -> list[Check]:
     """讀不到的網頁佐證：重新搜這個詞（最多 `snippet_searches_per_term` 次，找到全部的頁就停），拿同一頁的摘要核對。
-    兩次搜尋之間隔 `news_query_gap_seconds`（`searches["done"]` 數這一批搜了幾次）：連打會被搜尋引擎擋。搜不成只是這幾則
-    沒過。"""
+    兩次搜尋之間隔 `news_query_gap_seconds`（`searches["done"]` 數這一批搜了幾次）：連打會被搜尋引擎擋。查過了、搜尋
+    結果裡沒有那一頁，是這幾則沒過；這次沒查成（`search_failure` 有原因：search-mcp 沒回，或 SearXNG 壞了）記進
+    `searches["failed"]`，這一批之後都不再搜，由 `verify_items` 把這一項標成沒查成。"""
+    from llm.retrievers.intel.client import search_failure
+
     s = deps.settings
     todo = [c for c in checks if not c.ok and c.url and (page := pages.get(c.url)) is not None and page.unreadable]
     if not todo:
@@ -1487,10 +1496,18 @@ async def _snippet_fallback(deps: NightDeps, term: PackTerm, checks: list[Check]
     wanted = {url_key(c.url) for c in todo}
     found: list[Any] = []
     for query in (term.term, f"{term.term} 意思")[:max(0, s.snippet_searches_per_term)]:
+        if searches.get("failed"):
+            searches["failed"] += 1
+            break
         if searches.get("done"):
             await _sleep(s.news_query_gap_seconds)
         searches["done"] = searches.get("done", 0) + 1
         outcome = await _search_web(query)
+        failure = search_failure(outcome)
+        if failure:
+            logger.warning("夜間資料庫：重搜摘要沒查成（%s），這一批不再搜", failure)
+            searches["failed"] = 1
+            break
         found += list(outcome.results)
         if wanted <= {url_key(r.url) for r in found if r.url}:
             break
@@ -1732,10 +1749,9 @@ def _messages_by_id(ids) -> dict[str, dict]:
 
 
 async def _search_web(query: str):
-    """夜間核對網頁佐證時重搜摘要：bot 自己的網路搜尋（SearXNG；不接 Claude 網搜備援、不花錢）。"""
-    from llm.retrievers.web import search_web
-    from sys_settings.llm_settings import AskAIWebSettings
-    return await search_web(query, settings=AskAIWebSettings())
+    """夜間核對網頁佐證時重搜摘要：請 search-mcp 查（SearXNG；不帶號碼牌，不接 Claude 網搜備援、不花錢）。"""
+    from llm.retrievers.intel.client import remote_search_web
+    return await remote_search_web(query)
 
 
 def _earliest_mention(term: str) -> dict[str, str]:
@@ -2125,6 +2141,13 @@ class Verdict:
     reasons: list[str] = field(default_factory=list)
     #: 內容檢查沒過的（寫進去的字有問題；佐證不夠不算在這裡）
     problems: list[str] = field(default_factory=list)
+    #: 讀不到的網頁佐證要重搜摘要，但搜尋服務這次沒查成：沒升的話不能當成查過了、佐證沒過
+    search_failed: bool = False
+
+    @property
+    def unchecked(self) -> bool:
+        """這一項沒有結論：重搜摘要沒查成、又沒升（升了代表別的佐證就夠，照常寫）。"""
+        return self.search_failed and not self.promote
 
     def summary(self) -> dict[str, Any]:
         """執行紀錄裡記的一項：詞、結論、解釋、核對結果、會不會升與理由（不記引文、不記群友訊息）。"""
@@ -2133,7 +2156,8 @@ class Verdict:
                 "category": item.category, "meaning": item.meaning, "usage": item.group_usage,
                 "aliases": list(item.aliases), "skip_reason": item.skip_reason, "promote": self.promote,
                 "reasons": self.reasons, "first_seen": str(self.first_seen) if self.first_seen else None,
-                "web": [c.summary() for c in self.web], "messages": [c.summary() for c in self.messages]}
+                "web": [c.summary() for c in self.web], "messages": [c.summary() for c in self.messages],
+                **({"search_failed": True} if self.search_failed else {})}
 
 
 async def _first_seen(term: PackTerm, *, guild, excluded: set[int]) -> Optional[date]:
@@ -2241,7 +2265,9 @@ async def verify_items(deps: NightDeps, terms: dict[str, PackTerm], items: list[
         verdict.web = check_web(limited, needles=term.needles, pages=pages, member_urls=member_urls,
                                 min_chars=s.quote_min_chars)
         if snippets:
+            failed_before = searches.get("failed", 0)
             verdict.web = await _snippet_fallback(deps, term, verdict.web, pages=pages, today=today, searches=searches)
+            verdict.search_failed = searches.get("failed", 0) > failed_before
         if term.ref.startswith("c"):
             verdict.first_seen = await _first_seen(term, guild=guild, excluded=excluded)
         mismatch = time_mismatch(verdict.first_seen, today, [c.page_date for c in verdict.web if c.ok],
@@ -2498,6 +2524,11 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         written = 0
         for verdict in verdicts:
             summary = verdict.summary()
+            if verdict.unchecked:
+                # 搜尋服務沒查成：這一項沒有結論，跟沒交回來一樣留到下一晚（不寫、不標查過、草稿不退役）
+                summary["unchecked"] = "重搜摘要沒查成"
+                detail["items"].append(summary)
+                continue
             if mode == "on":
                 summary["written"] = await asyncio.to_thread(write_verdict, store, verdict, model=quality.model,
                                                              event_ids=event_ids, today=today)
@@ -2509,7 +2540,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                                         outcome=summary["outcome"])
         if written:
             invalidate()
-        totals["checked"] += len(verdicts)
+        totals["checked"] += sum(not verdict.unchecked for verdict in verdicts)
         totals["written"] += written
         detail["batches"].append({"job": job_id, "status": result.status, "answered": result.answered, "failure": kind,
                                   "usd": round(spent, 4), "items": len(parsed.items), "dropped": parsed.dropped,
@@ -2647,14 +2678,24 @@ def _crawlers(bot, limit: int) -> list[tuple[str, Callable[[], Any]]]:
 
 #: 一個爬蟲來源最多等幾秒（爬蟲 API 卡住時不拖住整輪）
 _CRAWLER_SECONDS = 60.0
+#: 早上那輪的來源統計裡，搜尋沒查成而沒查的新聞搜尋條數記在這個鍵
+NEWS_NOT_SEARCHED = "新聞搜尋沒查成"
+
+
+class _SearchDown(Exception):
+    """本地補寫查網路時這次沒查成（原因是 `search_failure` 回的那句）：這個詞不寫，這一輪剩下的也不再試。"""
 
 
 async def collect_news(bot, *, settings, search=None, crawlers=None) -> tuple[list[NewsItem], dict[str, int]]:
-    """新聞搜尋（SearXNG 的新聞類，每條之間隔 `news_query_gap_seconds`：連打會讓搜尋引擎把這台擋掉、白天也查不到）加上
-    現有的爬蟲；每個來源最多 `per_source_items` 則、網址重複的只留第一則。回（新聞, 每個來源收到幾則）。"""
+    """新聞搜尋（請 search-mcp 查 SearXNG 的新聞類，不接 Claude 網搜備援；每條之間隔 `news_query_gap_seconds`：連打會讓
+    搜尋引擎把這台擋掉、白天也查不到）加上現有的爬蟲；每個來源最多 `per_source_items` 則、網址重複的只留第一則。
+    回（新聞, 每個來源收到幾則）。這次沒查成（`search_failure` 有原因：search-mcp 沒回，或 SearXNG 壞了）就不再查剩下的，
+    沒查的條數記在 `NEWS_NOT_SEARCHED`；查過了、0 則是那一條今天沒新聞，照樣查下一條。"""
+    from llm.retrievers.intel.client import search_failure
+
     s = settings
     if search is None:
-        from llm.retrievers.web import search_web as search
+        from llm.retrievers.intel.client import remote_search_web as search
     from sys_settings.llm_settings import AskAIWebSettings
 
     found: list[NewsItem] = []
@@ -2663,6 +2704,11 @@ async def collect_news(bot, *, settings, search=None, crawlers=None) -> tuple[li
         if n:
             await _sleep(s.news_query_gap_seconds)
         outcome = await search(query, settings=AskAIWebSettings(), categories="news", time_range="day")
+        failure = search_failure(outcome)
+        if failure:
+            logger.warning("夜間資料庫：早上的新聞搜尋沒查成（%s），剩下 %d 條不查", failure, len(s.news_queries) - n)
+            counts[NEWS_NOT_SEARCHED] = len(s.news_queries) - n
+            break
         kept = 0
         for result in list(outcome.results)[:s.per_source_items]:
             if result.url and result.title:
@@ -2790,7 +2836,8 @@ async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers
         items, counts = await collect_news(bot, settings=s, search=search, crawlers=crawlers)
         detail["sources"] = counts
         if not items:
-            outcome.status, outcome.note = "done", "沒有收到新聞"
+            outcome.status = "done"
+            outcome.note = "沒有收到新聞" + ("（新聞搜尋沒查成）" if counts.get(NEWS_NOT_SEARCHED) else "")
             return await _finish(deps, outcome, detail, candidates=0)
         budget = min(s.morning_usd, await _spendable())
         if budget < s.min_batch_usd:
@@ -3076,11 +3123,16 @@ async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm,
 
 async def _local_term(deps: NightDeps, term: PackTerm, *, guild, excluded: set[int], parts: list[str], today: date,
                       pages: dict[str, Page], instructions: str, model: str, run_id: Optional[int], llm, search) -> list[Verdict]:
-    """本地補寫一個詞：查網路、讀前幾頁、交給本地模型寫、照晚上那套核對。"""
+    """本地補寫一個詞：查網路、讀前幾頁、交給本地模型寫、照晚上那套核對。這次沒查成（不是查了 0 筆）丟 `_SearchDown`、
+    不叫模型：沒有網頁可看的草稿多半是猜的。"""
+    from llm.retrievers.intel.client import search_failure
     from sys_settings.llm_settings import AskAIWebSettings
 
     s = deps.settings
     found = await search(f"{term.term} 是什麼意思", settings=AskAIWebSettings())
+    failure = search_failure(found)
+    if failure:
+        raise _SearchDown(failure)
     results = [r for r in list(found.results) if r.url][:s.local_draft_pages]
     await _fetch_pages(deps, [r.url for r in results], pages, member_parts=parts)
     text = local_package(term, now=deps.now(), settings=s, results=results, pages=pages)
@@ -3101,7 +3153,7 @@ async def _local_body(guild, deps: NightDeps, outcome: RoundOutcome, detail: dic
     from sys_settings.llm_settings import AmbientChatSettings
 
     if search is None:
-        from llm.retrievers.web import search_web as search
+        from llm.retrievers.intel.client import remote_search_web as search
     if llm is None:
         from services.llm_service import LLMService
         llm = LLMService()
@@ -3139,6 +3191,13 @@ async def _local_body(guild, deps: NightDeps, outcome: RoundOutcome, detail: dic
                 elif usable:
                     written += 1
                 detail["items"].append(summary)
+        except _SearchDown as exc:
+            # 搜尋這次沒查成：後面的詞也一樣查不成，都留到下一輪（不寫、不標查過）
+            outcome.left_over = len(pack.terms) - n
+            outcome.note = f"搜尋沒查成，{outcome.left_over} 個詞沒寫"
+            logger.warning("夜間資料庫：本地補寫 %s 搜尋沒查成（%s），這一輪剩下的不做", term.ref, exc)
+            detail["items"].append({"ref": term.ref, "term": term.term, "error": "search", "reason": str(exc)[:200]})
+            break
         except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
             logger.warning("夜間資料庫：本地補寫 %s 沒寫成：%s", term.ref, type(exc).__name__)
             detail["items"].append({"ref": term.ref, "term": term.term, "error": type(exc).__name__})
