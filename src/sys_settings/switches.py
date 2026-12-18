@@ -66,6 +66,10 @@ class Switches(BaseModel):
     #: SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜：off＝不用；record＝只記一行、不花錢（先看一陣子
     #: 會用幾次）；on＝真的搜（每天的次數白天與夜間工作各一份，照 llm_runtime_config.json 的 claude.budget，要 claude_mode 也開著）
     claude_web_fallback_mode: Literal["off", "record", "on"] = "off"
+    #: 一般的網路搜尋在 SearXNG 查不到（0 筆）或壞掉時，改請無頭瀏覽器開搜尋引擎的結果頁（search-mcp 的
+    #: `llm.retrievers.web.browser_search`；不花錢，排在 Claude 網搜備援前面）：off＝不用；on＝用（次數、間隔、停用在
+    #: `BrowserSearchSettings`）
+    web_browser_fallback_mode: Literal["off", "on"] = "off"
     #: /askai 的「高階」選項（線上模型，乾爹專屬）：off＝選了也用本地模型回答、最後說一句暫停中；on＝乾爹選了就用 Claude，
     #: 花費記在那位乾爹（要 claude_mode 也開著）
     askai_premium_mode: Literal["off", "on"] = "off"

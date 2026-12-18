@@ -787,7 +787,8 @@ class AskAIWebSettings(BaseSettings):
     # 明確指定 engines 會繞過 SearXNG 的 disabled 設定，死掉的引擎要在這裡拿掉才有效。
     # 一般搜尋的全文引擎只留 yahoo：穩定度測試裡每次都查得到、都對題，實際的一般搜尋也幾乎都是它回的。
     # duckduckgo 不放：被問到的查詢約三成沒回應，被要求真人驗證之後又有很多次因為暫避直接跳過它，留著只是多等、
-    # 多撞一次驗證。bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；
+    # 多撞一次驗證；要它的結果時由瀏覽器備援開它的結果頁（`llm.retrievers.web.browser_search`，SearXNG 查不到才用）。
+    # bing 對題只七成、常回 0 筆，回垃圾時 SearXNG 不算錯誤、會直接混進結果（出過成人內容）；
     # yandex 查得到但也回過成人網站。
     # wikipedia 只在整串查詢字剛好是條目名稱時回那個條目的開頭一段（排在結果最前面），多個詞、沒有條目的詞都不回東西，
     # 不會混進一堆無關結果；它不是全文搜尋，SearXNG 算不算壞了只看 yahoo。要 config/searxng/settings.yml 填了聯絡網址

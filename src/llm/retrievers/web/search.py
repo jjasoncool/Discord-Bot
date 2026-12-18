@@ -8,6 +8,8 @@
 介面：
 - `await search_web(query, *, settings, categories=, time_range=, language=, engines=, logger_override=)` →
   `WebRetrievalOutcome`：失敗不丟例外，原因在 `meta["error"]`。
+- `newest_first(results)`／`within(results, time_range, now)`：新聞怎麼排（有日期的新到舊、沒日期的接在後面）、
+  怎麼照時間範圍濾。瀏覽器備援的新聞頁（`browser_search`）也用這一份。
 
 規則：
 - 兩種用法共用「怎麼查、結果太少怎麼補查、重查、快取」這一份；路由各自一張表：關鍵字模式由 `intent.should_search`
@@ -115,7 +117,7 @@ async def search_web(
     return outcome
 
 
-def _newest_first(results: list[WebResult]) -> list[WebResult]:
+def newest_first(results: list[WebResult]) -> list[WebResult]:
     """有日期的照日期新到舊排；沒日期的照原順序接在後面（沒日期的不能當成最新）。"""
     dated = [r for r in results if r.published_date]
     undated = [r for r in results if not r.published_date]
@@ -126,7 +128,7 @@ def _newest_first(results: list[WebResult]) -> list[WebResult]:
 _RANGE_DAYS = {"day": 1, "week": 7, "month": 31, "year": 366}
 
 
-def _within(results: list[WebResult], time_range: str | None, now: datetime) -> list[WebResult]:
+def within(results: list[WebResult], time_range: str | None, now: datetime) -> list[WebResult]:
     """濾掉日期早於這段時間的；沒日期的、不認得的時間範圍照留。"""
     days = _RANGE_DAYS.get(time_range or "")
     if days is None:
@@ -150,11 +152,11 @@ async def _search_news(query: str, *, settings: Any, time_range: str | None, lan
     common = dict(settings=settings, categories=None, limit=settings.top_k * 4, language=language, logger_override=log)
     if not recent_engines:
         dated = await fetch_web_results(query, engines=news_engines, time_range=None, **common)
-        return WebRetrievalOutcome(results=_newest_first(_within(dated.results, time_range, now))[: settings.top_k],
+        return WebRetrievalOutcome(results=newest_first(within(dated.results, time_range, now))[: settings.top_k],
                                    meta=dated.meta, answers=dated.answers)
     if not news_engines:
         recent = await fetch_web_results(query, engines=recent_engines, time_range=recent_range, **common)
-        results = _newest_first(recent.results)[: settings.top_k]
+        results = newest_first(recent.results)[: settings.top_k]
         return WebRetrievalOutcome(
             results=results, answers=recent.answers,
             meta={**recent.meta, "result_count": len(results),
@@ -164,7 +166,7 @@ async def _search_news(query: str, *, settings: Any, time_range: str | None, lan
         fetch_web_results(query, engines=news_engines, time_range=None, **common),
         fetch_web_results(query, engines=recent_engines, time_range=recent_range, **common),
     )
-    results = _newest_first(merge_results(_within(dated.results, time_range, now), recent.results))[: settings.top_k]
+    results = newest_first(merge_results(within(dated.results, time_range, now), recent.results))[: settings.top_k]
     both_failed = bool(dated.meta.get("error") and recent.meta.get("error"))
     meta = {
         **dated.meta,
