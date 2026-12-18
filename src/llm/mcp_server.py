@@ -14,6 +14,7 @@
 - `read_webpage(url)`（名稱 `READ_WEBPAGE_TOOL`）：讀一個外部網頁的標題、轉址後的網址、純文字內文（截到
   `SEARCH_SETTINGS.webpage_max_chars`）。
 - `relay_web_fallback(settings, ticket=, search_args=, client=)`：給 `WebSearchTools(fallback=)` 的 Claude 網搜備援。
+- `source_guard(app)`：常駐模式包在最外層，來源是瀏覽器那張網路上的容器的請求一律回 403。
 - `main(argv)`：`--http` 常駐（docker-compose 的 `search-mcp` 服務，聽 8765 port、主機那端只綁 127.0.0.1，順便在背景
   定期同步索引、每天補算向量，見 `services.search.background`）；不帶參數走 stdio（除錯或沒有常駐服務時，
   `docker exec -i search-mcp python -m llm.mcp_server`）。
@@ -62,6 +63,21 @@
   所以分開講「內文還有幾頁」和「後面只剩推文、留言」。排在 `text` 前面：客戶端照欄位順序把 JSON 交給模型，排在長內文
   後面容易被略過。
 - 常駐模式不用 token：只有本機與同一個 docker 網路連得到，另用 Host 白名單防 DNS rebinding（`http_options`）。
+- 瀏覽器備援（`llm.retrievers.web.browser_search`）：`internet_search` 在 SearXNG 查不到（0 筆）或壞了時先請無頭瀏覽器
+  開搜尋引擎的結果頁，有結果就不叫 Claude 網搜；Hermes 的請求一律可以走，bot 的請求照標記上的 `browser`（狀態面板的
+  重測不走）。開關、停用、每天上限都在那個模組；它這一層的現況（`browser_search.status()`）每次回 bot 的查詢都帶著，
+  引擎停用時這邊只記 WARNING、通知群主由 bot 看到現況時發（這個行程沒有接通知，Hermes 觸發的停用也是等 bot 下一次
+  查詢帶回去）。
+- 擋瀏覽器那張網路上的容器來的請求（`source_guard`）：為了叫得動瀏覽器，search-mcp 也接在它那張 docker 網路上，
+  瀏覽器開的網頁因此連得到這個 port。那張網路的子網與閘道寫死（`SearchSettings.mcp_blocked_subnets`、
+  `mcp_allowed_gateways`，跟 docker-compose 的 `browser-net` 一樣）：來源位址在那段子網裡、又不是閘道位址的請求，
+  與認不出來源位址的請求，都回 403、不進 MCP。閘道位址放行：主機經發佈的 port（127.0.0.1:8765）連進來時，容器看到的
+  來源是它所走那張網路的閘道，所以主機不管從哪張網路進來都通；那張網路上的容器連進來的來源是容器自己的位址，
+  發佈的 port 只綁主機的 127.0.0.1，容器繞不到閘道那邊再進來。看的是連線對方的位址：uvicorn 不讀轉送標頭
+  （`proxy_headers=False`），對方自己寫的 `X-Forwarded-For` 不算數。這兩個設定讀不懂時 `source_guard` 直接丟錯、
+  search-mcp 不啟動（讀不懂就每個來源都判不了、全部會被擋，不如一開始就起不來）；讀得懂但對不上（放行的位址不在
+  被擋的子網裡）時照常啟動、記一行 ERROR：那段子網照擋、放行的那個位址等於沒作用（主機從那張網路進來會被擋），
+  瀏覽器備援在修好之前自己不用、原因給狀態面板。
 """
 from __future__ import annotations
 
@@ -80,6 +96,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from llm.client.anthropic_client import ClaudeCallError, ClaudeClient
 from llm.persona.member_names import exported_name_parts, query_names_member, url_names_member
+from llm.retrievers.web import browser_search
 from llm.retrievers.web.searxng import WebRetrievalOutcome, blocked_engines, reset_blocked
 from llm.retrievers.web.tools import (
     CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WebFallback, WebSearchTools,
@@ -304,7 +321,7 @@ def _mark_problem(mark: Any, query: str, kind: str) -> Optional[str]:
 
 
 def _bot_call(meta: Mapping[str, Any], query: str, kind: str) -> Optional[dict[str, Any]]:
-    """bot 放在 MCP `_meta` 的標記（`WEB_CALL_META`）：路由、號碼牌、要不要備援、要不要清暫避表。沒帶回 None（Hermes
+    """bot 放在 MCP `_meta` 的標記（`WEB_CALL_META`）：路由、號碼牌、要不要備援、要不要清暫避表、要不要走瀏覽器備援。沒帶回 None（Hermes
     叫的）。帶了就先驗憑證，沒過就回錯：不查、不清暫避表，也不照 Hermes 的方式查與記帳。"""
     if WEB_CALL_META not in meta:
         return None
@@ -317,18 +334,20 @@ def _bot_call(meta: Mapping[str, Any], query: str, kind: str) -> Optional[dict[s
 
 
 async def _bot_search(query: str, kind: str, call: dict[str, Any]) -> dict[str, Any]:
-    """bot 自己的網搜：照它給的路由查，回完整的結果、備援的經過與這個行程的引擎暫避表。有號碼牌而且要備援才接 Claude
-    網搜、照牌記帳；沒有就不備援。查詢字的名字檢查 bot 送出前做過。"""
+    """bot 自己的網搜：照它給的路由查，回完整的結果、備援的經過、這個行程的引擎暫避表與瀏覽器備援的現況。標記上要走
+    瀏覽器備援才給那一層（不花錢，跟號碼牌無關）；有號碼牌而且要備援才接 Claude 網搜、照牌記帳，沒有就不接。
+    查詢字的名字檢查 bot 送出前做過。"""
     cleared = reset_blocked() if call["reset_blocked"] else None
     fallback = (relay_web_fallback(NotifyServerSettings(), ticket=call["ticket"])
                 if call["ticket"] and call["fallback"] else None)
     record: dict[str, Any] = {}
     outcome = await search_with_fallback(query, kind, call["route"], settings=AskAIWebSettings(), fallback=fallback,
-                                         record=record)
+                                         browser=browser_search.search if call["browser"] else None, record=record)
     logger.info("internet_search（bot）kind=%s 結果=%d 備援=%s 錯誤=%s", kind, len(outcome.results),
                 record.get("fallback_source") or ("沒查成" if record.get("fallback_reason") else "-"),
                 outcome.meta.get("error") or "-")
-    return search_reply(outcome, record=record, blocked=blocked_engines(), cleared=cleared)
+    return search_reply(outcome, record=record, blocked=blocked_engines(), cleared=cleared,
+                        browser=browser_search.status())
 
 
 @server.tool(name=INTERNET_SEARCH_TOOL, description=(
@@ -346,11 +365,12 @@ async def internet_search(query: str, kind: str = "general", ctx: Optional[Conte
     if call is not None:
         return await _bot_search(query, kind, call)
     tools = WebSearchTools(settings=AskAIWebSettings(), instructions="", screen=_member_name_screen,
-                           fallback=relay_web_fallback(NotifyServerSettings(), search_args={"query": query, "kind": kind}))
+                           fallback=relay_web_fallback(NotifyServerSettings(), search_args={"query": query, "kind": kind}),
+                           browser=browser_search.search)
     payload = await tools.execute_payload("web_search", {"query": query, "kind": kind})
     call = tools.calls[-1] if tools.calls else {}
-    logger.info("internet_search kind=%s 結果=%s 名字檢查=%s 錯誤=%s", kind, call.get("result_count"),
-                call.get("name_check", "-"), call.get("error", "-"))
+    logger.info("internet_search kind=%s 結果=%s 備援=%s 名字檢查=%s 錯誤=%s", kind, call.get("result_count"),
+                call.get("fallback_source") or "-", call.get("name_check", "-"), call.get("error", "-"))
     return payload
 
 
@@ -412,12 +432,66 @@ def http_options() -> dict[str, Any]:
     }
 
 
+#: 擋下瀏覽器那張網路來的請求時，同一個來源多久記一次 WARNING（秒）：網頁裡的程式可以一直打，不讓它洗 log
+_BLOCKED_LOG_SECONDS = 600.0
+_blocked_logged: dict[str, float] = {}
+
+
+def blocked_source(client: Any) -> Optional[str]:
+    """這個連線的來源（ASGI 的 `scope["client"]`）該不該擋：該擋回原因，不擋回 None。來源是瀏覽器那張網路上的容器
+    （`browser_search.from_browser_net`：在被擋的子網裡、又不是放行的閘道位址）的擋；認不出來源位址的也擋。"""
+    host = client[0] if isinstance(client, (tuple, list)) and client else None
+    if not isinstance(host, str) or not host:
+        return "認不出來源位址"
+    try:
+        return "來源是瀏覽器那張網路上的容器" if browser_search.from_browser_net(host) else None
+    except ValueError:
+        return "認不出來源位址"
+
+
+def source_guard(app: Any) -> Any:
+    """包在 HTTP 應用最外層：來源該擋（`blocked_source`）的請求回 403、不交給裡面的應用；其他照舊。啟動與停止的
+    事件（lifespan）原樣交進去。被擋的子網與放行的閘道位址這兩個設定讀不懂時丟 ValueError（每個來源都判不了）；
+    讀得懂但對不上（`browser_search.net_problem`）記一行 ERROR、照被擋的子網擋。"""
+    problem = browser_search.net_problem()
+    if problem:
+        logger.error("search-mcp 擋瀏覽器那張網路的設定對不上：%s。那段子網照擋，瀏覽器備援在修好之前不用", problem)
+
+    async def guarded(scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") not in ("http", "websocket"):
+            await app(scope, receive, send)
+            return
+        reason = blocked_source(scope.get("client"))
+        if reason is None:
+            await app(scope, receive, send)
+            return
+        client = scope.get("client")
+        who = str(client[0]) if isinstance(client, (tuple, list)) and client else "?"
+        now = time.monotonic()
+        if now - _blocked_logged.get(who, float("-inf")) >= _BLOCKED_LOG_SECONDS:
+            if len(_blocked_logged) >= 100:
+                _blocked_logged.clear()
+            _blocked_logged[who] = now
+            logger.warning("擋下一個請求（%s）：來源 %s", reason, who)
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = b"forbidden"
+        await send({"type": "http.response.start", "status": 403,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                                (b"content-length", str(len(body)).encode("ascii"))]})
+        await send({"type": "http.response.body", "body": body})
+
+    return guarded
+
+
 def uvicorn_config(app: Any) -> "uvicorn.Config":
     """常駐模式的 uvicorn 設定（`main` 與測試共用）。
 
     不用 MCP 套件自己的 `server.run("streamable-http")`：它建的 uvicorn 沒設 `timeout_graceful_shutdown`，
     收到停止訊號後會等所有連線關掉才結束，而 Claude Code 的 MCP 客戶端一直連著，結果每次都等到 Docker
-    10 秒後 SIGKILL（exit 137）。這裡只多設一個等待上限，其餘和套件相同。
+    10 秒後 SIGKILL（exit 137）。這裡多設一個等待上限；另外不讀轉送標頭（`proxy_headers=False`）：前面沒有反向代理，
+    `source_guard` 要看的是連線對方真正的位址，不是對方自己寫的 `X-Forwarded-For`。其餘和套件相同。
     """
     import uvicorn
 
@@ -427,6 +501,7 @@ def uvicorn_config(app: Any) -> "uvicorn.Config":
         port=SEARCH_SETTINGS.mcp_port,
         log_level=server.settings.log_level.lower(),
         timeout_graceful_shutdown=SEARCH_SETTINGS.mcp_shutdown_grace_seconds,
+        proxy_headers=False,
     )
 
 
@@ -452,7 +527,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     background.start_in_background()
     import uvicorn
 
-    uvicorn.Server(uvicorn_config(server.streamable_http_app(**http_options()))).run()
+    uvicorn.Server(uvicorn_config(source_guard(server.streamable_http_app(**http_options())))).run()
 
 
 if __name__ == "__main__":

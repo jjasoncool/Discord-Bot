@@ -8,6 +8,7 @@
   - 讀圖工具只跟著情報工具給：沒有情報就沒有文章 id 可讀，給了只會讓模型白叫一輪
   - bot 的網路搜尋請 search-mcp 查（`remote_search_web`）：金鑰沒設不送出；連不上、逾時、回錯、另一版的格式都是
     「沒查成」，search-mcp 回了但 SearXNG 壞了也是（`search_failure`），不能變成查過了、沒有結果；取消不重送
+  - 瀏覽器備援的引擎停用（被要求驗證、拆不出結果）要讓群主知道，同一次停用只講一次；恢復了把警報解除
 
 同檔另有工具清單格式、翻頁提示、/askai 接線（只有第一則 @ 發問者）、讀圖元件組裝幾組。
 直接連同一個行程裡的 MCP server（`llm.mcp_server.server`），索引是假資料，不碰網路。
@@ -19,6 +20,7 @@ import json
 import os
 import re
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -38,7 +40,10 @@ from llm.retrievers.web import WebResult, WebRetrievalOutcome, WebSearchTools  #
 from llm.retrievers.web.tools import web_call  # noqa: E402
 from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings  # noqa: E402
 from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL, SEARCH_SETTINGS, WEB_CALL_META  # noqa: E402
+from sys_settings.search_settings import (  # noqa: E402
+    INTERNET_SEARCH_TOOL, SEARCH_SETTINGS, WEB_CALL_META, BrowserSearchSettings,
+)
+from utils import owner_alerts  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
 from test.test_search_rerank import StubReranker  # noqa: E402
 
@@ -424,6 +429,19 @@ class RemoteWebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.fake_connection.start()
         self.addCleanup(self.fake_connection.stop)
         self.addCleanup(intel_client._blocked_seen.clear)
+        # 給群主的通知收在 `self.alerts`，不真的送；瀏覽器備援的現況與講過哪幾次每則測試重來
+        self.alerts = []
+        for clear in (self.forget_browser_alerts, intel_client._browser_seen.clear, intel_client._browser_told.clear):
+            clear()
+            self.addCleanup(clear)
+        self.addCleanup(owner_alerts.set_listener, owner_alerts._LISTENER)
+        owner_alerts.set_listener(self.alerts.append)
+        # 瀏覽器備援的開關（bot 照它決定要不要多等那一層的時限）；個別測試再改
+        self.browser_mode = "on"
+        switch = mock.patch.object(intel_client.switches, "current",
+                                   lambda: SimpleNamespace(web_browser_fallback_mode=self.browser_mode))
+        switch.start()
+        self.addCleanup(switch.stop)
         # 這組不該在這個行程查 SearXNG：程式改壞走到那裡時讓它出錯，不真的打出去
         for patcher in (mock.patch("llm.retrievers.web.tools.search_web",
                                    side_effect=AssertionError("不該在這個行程查 SearXNG")),
@@ -436,6 +454,11 @@ class RemoteWebSearchTests(unittest.IsolatedAsyncioTestCase):
     def settings_with(key):
         return lambda: NotifyServerSettings(search_relay_key=key, bot_url="http://bot:5000")
 
+    @staticmethod
+    def forget_browser_alerts():
+        for name in ("bing", "duckduckgo"):
+            owner_alerts.resolve(intel_client.WEB_ALERT_KIND, f"browser_{name}")
+
     async def test_the_route_goes_in_the_mark_and_the_wait_follows_the_caller(self):
         settings = AskAIWebSettings(timeout_seconds=5, retry_delay_seconds=6)
         outcome = await intel_client.remote_search_web("颱風", settings=settings, categories="news", time_range="day")
@@ -446,11 +469,104 @@ class RemoteWebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["meta"], {WEB_CALL_META: web_call("颱風", "news", route, key=self.KEY, at=self.NOW)},
                          "沒給號碼牌：標記裡不備援；憑證照送出去的查詢字、題目類型與送出的時刻算")
         self.assertNotIn(self.KEY, repr(sent), "金鑰本身不放進請求")
-        self.assertEqual(sent["read_timeout_seconds"], 4 * 5 + 6 + intel_client._WEB_SEARCH_SLACK_SECONDS,
-                         "不帶備援：照 SearXNG 的時限、補查、重查算，不套備援的 150 秒")
+        plain = 4 * 5 + 6 + intel_client._WEB_SEARCH_SLACK_SECONDS
+        browser = BrowserSearchSettings().total_seconds
+        self.assertEqual(sent["read_timeout_seconds"], plain + browser,
+                         "不帶備援：照 SearXNG 的時限、補查、重查算，不套備援的 150 秒；新聞會走瀏覽器備援，加上它整層的時限")
         await intel_client.remote_search_web("颱風", settings=settings, ticket="t-1")
-        self.assertEqual(self.sent[1]["read_timeout_seconds"], intel_client._WEB_FALLBACK_SECONDS)
+        self.assertEqual(self.sent[1]["read_timeout_seconds"], intel_client._WEB_FALLBACK_SECONDS + browser,
+                         "瀏覽器備援排在 Claude 網搜前面，兩段都要等得到")
         self.assertEqual(self.sent[1]["meta"][WEB_CALL_META]["ticket"], "t-1")
+
+    async def test_the_browser_wish_goes_in_the_mark_and_only_adds_wait_when_it_can_run(self):
+        settings = AskAIWebSettings(timeout_seconds=5, retry_delay_seconds=6)
+        plain = 4 * 5 + 6 + intel_client._WEB_SEARCH_SLACK_SECONDS
+        route = {"categories": None, "time_range": None, "language": None, "engines": None}
+
+        await intel_client.remote_search_web("輪椅角", settings=settings)
+        await intel_client.remote_search_web("輪椅角", settings=settings, browser=False)
+        await intel_client.remote_search_web("Taipei", settings=settings, engines="openmeteo", kind="weather")
+
+        marks = [sent["meta"][WEB_CALL_META] for sent in self.sent]
+        self.assertEqual([mark["browser"] for mark in marks], [True, False, True], "預設要走；只看 SearXNG 的呼叫端說不要")
+        self.assertEqual(marks[1], web_call("輪椅角", "general", route, key=self.KEY, at=self.NOW, browser=False),
+                         "要不要走簽進憑證")
+        self.assertNotEqual(marks[0]["proof"], marks[1]["proof"])
+        self.assertEqual([sent["read_timeout_seconds"] for sent in self.sent],
+                         [plain + BrowserSearchSettings().total_seconds, plain, plain],
+                         "說不要的、路由不走那一層的（天氣的專用引擎）不多等")
+
+        self.sent.clear()
+        self.browser_mode = "off"
+        await intel_client.remote_search_web("輪椅角", settings=settings)
+        await intel_client.remote_search_web("颱風", settings=settings, ticket="t-1")
+        self.assertEqual([sent["read_timeout_seconds"] for sent in self.sent],
+                         [plain, intel_client._WEB_FALLBACK_SECONDS], "開關關著：等的時間跟沒有這一層的時候一樣")
+        self.assertTrue(self.sent[0]["meta"][WEB_CALL_META]["browser"], "標記照帶；走不走由 search-mcp 那邊的開關決定")
+
+    @staticmethod
+    def layer(**engines):
+        """search-mcp 回報的瀏覽器備援現況；`engines` 是 引擎 →（停用還剩幾秒, 原因, 停用的那一刻）。"""
+        return {"mode": "on", "used": 7, "limit": 60, "problem": "",
+                "engines": {name: {"label": name.title(), "used": 3, "limit": 25, "disabled_for": left, "reason": reason,
+                                   "since": since} for name, (left, reason, since) in engines.items()}}
+
+    async def search_with_layer(self, layer):
+        self.reply = SimpleNamespace(is_error=False, structured_content={**self.FOUND, "browser": layer}, content=[])
+        return await intel_client.remote_search_web("颱風")
+
+    async def test_a_rested_browser_engine_is_told_to_the_owner_once(self):
+        kind = intel_client.WEB_ALERT_KIND
+        await self.search_with_layer(self.layer(bing=(21600.0, "blocked", 1797000100.0), duckduckgo=(0, "", 0)))
+
+        self.assertEqual([(a.kind, a.key, a.severity) for a in self.alerts], [(kind, "browser_bing", "warning")])
+        self.assertIn("Bing", self.alerts[0].text)
+        self.assertIn("驗證", self.alerts[0].text)
+        self.assertRegex(self.alerts[0].text, r"停用到 \d\d-\d\d \d\d:\d\d")
+
+        await self.search_with_layer(self.layer(bing=(20000.0, "blocked", 1797000100.0)))
+        owner_alerts.resolve(kind, "browser_bing")          # 群主按了重新偵測（查的是 SearXNG，會把這一把解除）
+        await self.search_with_layer(self.layer(bing=(19000.0, "blocked", 1797000100.0)))
+        self.assertEqual(len(self.alerts), 1, "同一次停用只講一次，之後每次查詢帶回來都不再講")
+
+        await self.search_with_layer(self.layer(bing=(86400.0, "layout", 1797050000.0)))
+        self.assertEqual(len(self.alerts), 2, "又停用一次（停用的那一刻不同）：再講")
+        self.assertIn("改版", self.alerts[1].text)
+        self.assertTrue(owner_alerts.is_active(kind, "browser_bing"))
+
+        await self.search_with_layer(self.layer(bing=(0, "", 0)))
+        self.assertFalse(owner_alerts.is_active(kind, "browser_bing"), "恢復了：那一把解除，面板不再標著")
+        await self.search_with_layer(self.layer(bing=(21600.0, "blocked", 1797090000.0)))
+        self.assertEqual(len(self.alerts), 3)
+
+    async def test_only_the_two_reasons_the_owner_should_know_are_told(self):
+        await self.search_with_layer(self.layer(bing=(300.0, "", 1797000100.0), duckduckgo=(300.0, "別的原因", 1.0)))
+        layer = self.layer()
+        layer["problem"] = "瀏覽器服務連不上（ClientConnectorError）"
+        await self.search_with_layer(layer)
+        self.assertEqual(self.alerts, [], "整層連不上、沒寫原因的停用只給狀態面板看")
+
+    async def test_the_layers_state_is_kept_for_the_status_panel(self):
+        self.assertIsNone(intel_client.last_browser_status(), "這個行程還沒查過")
+        started = time.time()
+        layer = self.layer(bing=(600.0, "blocked", 1797000100.0), duckduckgo=(0, "", 0))
+        layer["problem"] = "瀏覽器服務連不上"
+        await self.search_with_layer(layer)
+
+        seen = intel_client.last_browser_status()
+        self.assertEqual((seen["mode"], seen["used"], seen["limit"], seen["problem"]), ("on", 7, 60, "瀏覽器服務連不上"))
+        self.assertGreaterEqual(seen["at"], started)
+        self.assertAlmostEqual(seen["engines"]["bing"]["until"], started + 600, delta=30)
+        self.assertEqual((seen["engines"]["bing"]["reason"], seen["engines"]["bing"]["label"]), ("blocked", "Bing"))
+        self.assertEqual((seen["engines"]["duckduckgo"]["until"], seen["engines"]["duckduckgo"]["reason"]), (0.0, ""))
+
+        for odd in (None, "on", {"mode": "on"}, {"engines": [1]}):
+            await self.search_with_layer(odd)
+        self.assertEqual(intel_client.last_browser_status()["used"], 7, "讀不懂的那份不蓋掉上一份，也不出錯")
+        await self.search_with_layer({"mode": "off", "engines": {"bing": "x", "duckduckgo": {"disabled_for": "很久"}}})
+        seen = intel_client.last_browser_status()
+        self.assertEqual((seen["mode"], sorted(seen["engines"]), seen["engines"]["duckduckgo"]["until"]),
+                         ("off", ["duckduckgo"], 0.0))
 
     async def test_without_the_shared_key_nothing_is_sent_and_the_reason_says_so(self):
         with mock.patch.object(intel_client, "NotifyServerSettings", self.settings_with("")), \

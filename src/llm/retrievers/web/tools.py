@@ -4,20 +4,22 @@
 /askai 的開關 `askai_web_search_mode=tool`）、插話（`llm.ambient.ambient_search`）、夜間資料庫（`llm.ambient.ambient_knowledge`，
 認網搜的呼叫紀錄）、search-mcp 的 `internet_search`（`llm.mcp_server`）、bot 的情報客戶端（`llm.retrievers.intel.client`，
 把 search-mcp 回的結果換回來）、bot 的網搜轉送端點（`services.llm_proxy.WebSearchRelay`）、送出回答時附來源的地方、
-網路搜尋的評估。下層：`search.search_web`、`intent.clean_query`、`searxng`（結果格式、`service_broken`、`url_key`）。
+網路搜尋的評估。下層：`search.search_web`、`intent.clean_query`、`searxng`（結果格式、`service_broken`、`url_key`）；
+瀏覽器備援（`browser_search.search`）由 search-mcp 交進來，這裡不 import 它。
 
 介面：
-- `WebSearchTools(settings=, instructions=, screen=, fallback=, search=)`：`tools`／`execute(name, arguments)`／
+- `WebSearchTools(settings=, instructions=, screen=, fallback=, browser=, search=)`：`tools`／`execute(name, arguments)`／
   `instructions`／`calls`（`llm.client.tool_calls.ToolRunner`）；宣告是 `WEB_SEARCH_TOOL`，查答案（天氣、匯率）的題目
   類型是 `ANSWER_KINDS`。`search`（型別 `WebSearch`）是「去查」那一步，沒給就在這個行程查 SearXNG。
 - `await WebSearchTools.execute_payload(name, arguments)`：同一工具流程，直接回字典供 MCP 使用。
-- `web_call(query, kind, route, key=, at=, ticket=, fallback=, reset_blocked=)`／`read_web_call(value)`／
-  `call_proof(key, query, kind, call)`、`search_reply(outcome, record=, blocked=, cleared=)`：bot 請 search-mcp 查時
-  放在 MCP `_meta` 的標記內容（含送出的時刻）、標記上的憑證怎麼算，與 search-mcp 回給 bot 的樣子（兩邊照同一份）。
+- `web_call(query, kind, route, key=, at=, ticket=, fallback=, reset_blocked=, browser=)`／`read_web_call(value)`／
+  `call_proof(key, query, kind, call)`、`search_reply(outcome, record=, blocked=, cleared=, browser=)`：bot 請 search-mcp
+  查時放在 MCP `_meta` 的標記內容（含送出的時刻、查不到時要不要走瀏覽器備援）、標記上的憑證怎麼算，與 search-mcp
+  回給 bot 的樣子（兩邊照同一份）。
 - `await screen_query(query, screen, settings)` →（原因或 None, 要不要擋）：查詢字送出前的檢查；`screen` 的型別 `QueryScreen`。
-- `await search_with_fallback(query, kind, route, settings=, fallback=, record=)`：在這個行程查一次、壞了接備援
-  （search-mcp 用）；`await with_fallback(outcome, query, kind, fallback, record=)`：SearXNG 這次壞了就改用備援，備援的
-  型別 `WebFallback`。
+- `await search_with_fallback(query, kind, route, settings=, fallback=, browser=, record=)`：在這個行程查一次，查不到或
+  壞了先試瀏覽器備援（`browser`，型別 `WebBrowser`），它沒有結果、SearXNG 又是壞了才接 `fallback`（search-mcp 用）；
+  `await with_fallback(outcome, query, kind, fallback, record=)`：SearXNG 這次壞了就改用備援，備援的型別 `WebFallback`。
 - `fallback_sources(records, also=)`／`source_note(urls)`：用到 Claude 網搜的回答最後附的來源。
 - `CLAUDE_WEB_*`、`claude_web_query(query, kind)`、`claude_web_outcome(blocks, text)`、`outcome_payload(outcome)`／
   `outcome_from_payload(payload)`：Claude 網搜備援的請求、回應換成搜尋結果、在 search-mcp 與 bot 之間傳。
@@ -37,6 +39,12 @@
   就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型。
   備援真的查了（`source` 是 claude）就把它給的網址記進這次的呼叫紀錄（`fallback_urls`）：用到 Claude 網搜的回答要附來源
   （官方的使用條件），由送出回答的地方用 `fallback_sources`、`source_note` 加在最後
+- 給了 `browser`（瀏覽器備援，search-mcp 交進來）：SearXNG 這次查不到（0 筆、沒有直接答案）或壞了就先問它，它自己
+  決定這個路由走不走、現在能不能用（開關、停用、每天上限、間隔都在 `browser_search`）。它有結果就用它的、不再叫
+  Claude 網搜：呼叫紀錄的 `fallback_reason` 是 SearXNG 壞掉的原因或 `NO_RESULTS`、`fallback_source` 是它結果上的
+  `meta["source"]`（不是 claude，回答不附來源、也不記 `fallback_urls`）。它沒有結果就照沒有這一層的時候處理：
+  Claude 網搜備援的條件不變（只在 SearXNG 壞了時用）。這次算不算查過（`intel.client.search_failure`）因此是三種：
+  瀏覽器有結果＝查過了；SearXNG 正常回 0 筆、瀏覽器也沒有＝查過了、沒有；SearXNG 壞了、瀏覽器也沒有＝沒查成。
 - Claude 網搜備援的請求長什麼樣（`CLAUDE_WEB_*`：模型、工具、system、輸出上限；`claude_web_query` 照題目
   類型補上要查什麼）、回應怎麼換成搜尋結果（`claude_web_outcome`）、結果怎麼在 search-mcp 與 bot 之間傳
   （`outcome_payload`／`outcome_from_payload`）也在這裡：search-mcp 發請求、bot 的轉送端點檢查與記帳，兩邊照同一份
@@ -78,6 +86,10 @@ logger = logging.getLogger(__name__)
 QueryScreen = Callable[[str], Awaitable[Optional[str]]]
 #: SearXNG 壞掉時的備援：（查詢字, 題目類型）→ 和 SearXNG 同樣形狀的結果；不用或做不成回 None
 WebFallback = Callable[[str, str], Awaitable[Optional[WebRetrievalOutcome]]]
+#: SearXNG 查不到或壞掉時的瀏覽器備援：（查詢字, 路由）→ 和 SearXNG 同樣形狀的結果；這層沒有結果回 None
+WebBrowser = Callable[[str, dict[str, Optional[str]]], Awaitable[Optional[WebRetrievalOutcome]]]
+#: 呼叫紀錄 `fallback_reason` 的值：SearXNG 沒壞、只是查不到（0 筆），所以去問了瀏覽器備援
+NO_RESULTS = "no_results"
 #: 路由的四個參數（`search_web` 的 categories、time_range、language、engines）
 ROUTE_KEYS = ("categories", "time_range", "language", "engines")
 #: 「去查」那一步：（整理過的查詢字, 題目類型, 路由, 這次的呼叫紀錄）→ 結果；備援的經過由它記進呼叫紀錄
@@ -151,11 +163,12 @@ class WebSearchTools:
 
     def __init__(self, *, settings: Any, instructions: Optional[str] = None,
                  screen: Optional[QueryScreen] = None, fallback: Optional[WebFallback] = None,
-                 search: Optional[WebSearch] = None):
+                 browser: Optional[WebBrowser] = None, search: Optional[WebSearch] = None):
         # settings 是 AskAIWebSettings（以 Any 標記，和 searxng.py 一樣避免 circular import）
         self.settings = settings
         self._screen = screen
         self._fallback = fallback
+        self._browser = browser
         #: 沒給＝在這個行程查 SearXNG、壞了接 `fallback`；bot 給的是請 search-mcp 查的那個（備援也在那一趟）
         self._search = search
         #: 怎麼用這個工具（接在系統提示詞後面，見 `LLMService.generate_reply`）
@@ -222,7 +235,7 @@ class WebSearchTools:
             outcome = await self._search(query, kind, route_args, record)
         else:
             outcome = await search_with_fallback(query, kind, route_args, settings=self.settings,
-                                                 fallback=self._fallback, record=record)
+                                                 fallback=self._fallback, browser=self._browser, record=record)
         results = [
             {key: value for key, value in (
                 ("title", hit.title), ("url", hit.url), ("snippet", hit.snippet),
@@ -251,10 +264,18 @@ class WebSearchTools:
 
 
 async def search_with_fallback(query: str, kind: str, route: dict[str, Optional[str]], *, settings: Any,
-                               fallback: Optional[WebFallback] = None,
+                               fallback: Optional[WebFallback] = None, browser: Optional[WebBrowser] = None,
                                record: Optional[dict[str, Any]] = None) -> WebRetrievalOutcome:
-    """在這個行程查一次：`search_web` 照路由查，SearXNG 壞了又有備援就改用備援（`with_fallback`）。"""
+    """在這個行程查一次：`search_web` 照路由查；查不到（0 筆、沒有直接答案）或壞了、又給了 `browser` 就先問瀏覽器備援，
+    它有結果就用它的（經過記進 `record`）。它沒有結果時照舊：SearXNG 壞了又有 `fallback` 才改用備援（`with_fallback`）。"""
     outcome = await search_web(query, settings=settings, logger_override=logger, **route)
+    if browser is not None:
+        reason = service_broken(outcome) or (None if outcome.results or outcome.answers else NO_RESULTS)
+        found = await browser(query, route) if reason is not None else None
+        if found is not None:
+            if record is not None:
+                record.update(fallback_reason=reason, fallback_used=True, fallback_source=found.meta.get("source"))
+            return found
     return await with_fallback(outcome, query, kind, fallback, record)
 
 
@@ -368,24 +389,25 @@ def outcome_from_payload(payload: Any) -> Optional[WebRetrievalOutcome]:
 
 def call_proof(key: str, query: str, kind: str, call: dict[str, Any]) -> str:
     """標記上的憑證：用 bot 與 search-mcp 共用的金鑰，對這次的查詢字、題目類型與標記內容（路由、號碼牌、要不要備援、
-    要不要清暫避表、送出的時刻）算的 HMAC。送出去的是它、不是金鑰：MCP 套件在 DEBUG 會把整個請求（含 `_meta`）
+    要不要清暫避表、要不要走瀏覽器備援、送出的時刻）算的 HMAC。送出去的是它、不是金鑰：MCP 套件在 DEBUG 會把整個請求（含 `_meta`）
     寫進 log，金鑰本身不能出現在請求裡；憑證綁著內容與時刻，被看到也只對得上同一個請求，而且過了
     `search_settings.WEB_CALL_MAX_AGE_SECONDS` 就不收。"""
     body = json.dumps({"query": query, "kind": kind, "route": {name: call["route"].get(name) for name in ROUTE_KEYS},
                        "ticket": call["ticket"], "fallback": call["fallback"], "reset_blocked": call["reset_blocked"],
-                       "at": call["at"]},
+                       "browser": call["browser"], "at": call["at"]},
                       sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hmac.new(key.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def web_call(query: str, kind: str, route: dict[str, Optional[str]], *, key: str, at: int, ticket: str = "",
-             fallback: Optional[bool] = None, reset_blocked: bool = False) -> dict[str, Any]:
+             fallback: Optional[bool] = None, reset_blocked: bool = False, browser: bool = True) -> dict[str, Any]:
     """bot 請 search-mcp 查時放在 MCP `_meta` 的標記內容（鍵是 `search_settings.WEB_CALL_META`）：路由、Claude 網搜備援
-    記帳用的號碼牌（沒有就不備援）、要不要先清引擎的暫避表、送出的時刻 `at`（unix 秒），加上用 `key`（兩邊共用的
-    金鑰）算的憑證 `proof`：search-mcp 算出同一個值、時刻又夠近才認這是 bot 的請求。`fallback` 沒給＝有號碼牌才備援。"""
+    記帳用的號碼牌（沒有就不備援）、要不要先清引擎的暫避表、SearXNG 查不到時要不要走瀏覽器備援（`browser`，不花錢，
+    跟號碼牌無關）、送出的時刻 `at`（unix 秒），加上用 `key`（兩邊共用的金鑰）算的憑證 `proof`：search-mcp 算出
+    同一個值、時刻又夠近才認這是 bot 的請求。`fallback` 沒給＝有號碼牌才備援。"""
     call = {"route": {name: route.get(name) for name in ROUTE_KEYS}, "ticket": ticket,
             "fallback": bool(ticket) if fallback is None else bool(fallback), "reset_blocked": bool(reset_blocked),
-            "at": int(at)}
+            "browser": bool(browser), "at": int(at)}
     return {**call, "proof": call_proof(key, query, kind, call)}
 
 
@@ -400,16 +422,20 @@ def read_web_call(value: Any) -> Optional[dict[str, Any]]:
     if not isinstance(ticket, str) or not isinstance(at, int) or isinstance(at, bool):
         return None
     return {"route": {key: route.get(key) for key in ROUTE_KEYS}, "ticket": ticket,
-            "fallback": value.get("fallback") is True, "reset_blocked": value.get("reset_blocked") is True, "at": at}
+            "fallback": value.get("fallback") is True, "reset_blocked": value.get("reset_blocked") is True,
+            "browser": value.get("browser") is True, "at": at}
 
 
 def search_reply(outcome: WebRetrievalOutcome, *, record: dict[str, Any], blocked: dict[str, float],
-                 cleared: Optional[list[str]] = None) -> dict[str, Any]:
+                 cleared: Optional[list[str]] = None, browser: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """search-mcp 回給 bot 的一次查詢：結果（`outcome_payload`）、備援的經過（`with_fallback` 記的那幾欄）、那個行程裡
-    還在暫避的引擎（→ 剩幾秒）；清過暫避表時另有清掉了哪些。"""
+    還在暫避的引擎（→ 剩幾秒）；清過暫避表時另有清掉了哪些；`browser` 是瀏覽器備援那一層的現況
+    （`browser_search.status()`：開關、今天用了幾次、哪個引擎停用到什麼時候），這次有沒有走它都帶。"""
     reply = {**outcome_payload(outcome), "record": dict(record), "blocked_engines": dict(blocked)}
     if cleared is not None:
         reply["cleared_engines"] = list(cleared)
+    if browser is not None:
+        reply["browser"] = dict(browser)
     return reply
 
 

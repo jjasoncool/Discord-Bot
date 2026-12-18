@@ -329,7 +329,7 @@ class WiringTests(unittest.TestCase):
     def test_the_snippet_search_asks_search_mcp_without_a_ticket(self):
         with mock.patch("llm.retrievers.intel.client.remote_search_web", mock.AsyncMock(return_value="結果")) as remote:
             self.assertEqual("結果", asyncio.run(ak._search_web("何意味")))
-        remote.assert_awaited_once_with("何意味")
+        remote.assert_awaited_once_with("何意味")      # 沒帶號碼牌，也沒說不走瀏覽器備援：SearXNG 查不到時由它接手
 
     def test_the_knowledge_block_sits_in_the_user_part_with_its_rule(self):
         from llm.prompt.prompt_builder import build_prompt_bundle
@@ -2561,7 +2561,7 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
                     self.assertLogs(ak.logger, "WARNING"):
                 items, counts = await ak.collect_news(self.bot, settings=self.settings, crawlers=[])
                 self.assertEqual(asked, [(queries[0], {"categories": "news", "time_range": "day"})],
-                                 "不帶號碼牌（不接 Claude 網搜備援）；沒查成就不再查剩下的")
+                                 "不帶號碼牌（不接 Claude 網搜備援）、沒說不走瀏覽器備援；沒查成就不再查剩下的")
                 self.assertEqual((items, counts), ([], {ak.NEWS_NOT_SEARCHED: len(queries)}))
         store = _NightStore()
         with mock.patch("llm.retrievers.intel.client.remote_search_web", remote), self.assertLogs(ak.logger, "WARNING"):
@@ -2939,7 +2939,7 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("llm.retrievers.intel.client.remote_search_web", remote):
             await ak.local_drafts(self.guild, deadline=NOW.replace(hour=7, minute=20), model="本地模型", deps=deps,
                                   llm=self.llm(GOOD_ITEM))
-        self.assertEqual(asked, [("何意味 是什麼意思", {})], "不帶號碼牌：不接 Claude 網搜備援")
+        self.assertEqual(asked, [("何意味 是什麼意思", {})], "不帶號碼牌：不接 Claude 網搜備援；沒說不走瀏覽器備援")
 
     async def test_from_maintenance_without_deps_writes_once_enough_nights(self):
         """04:00 維護叫本地補寫時不帶 deps（正式的存放、設定由 `_deps` 補上）：照跑不寫做滿了一樣寫入。開寫入的守門

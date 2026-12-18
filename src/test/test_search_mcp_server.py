@@ -10,10 +10,13 @@
   - 標記沒過驗證、帶的是另一版 bot 的號碼牌欄位，都回錯：不能落到 Hermes 那條照原始參數認工作的記帳
   - 查詢字、原句、網址只記在 DEBUG：乾爹串經 Hermes 查的字也從這裡過，不進正式的 log
   - 常駐模式只接受本機與 docker 服務名稱的 Host（防 DNS rebinding）
+  - 瀏覽器備援排在 Claude 網搜前面：SearXNG 查不到或壞了先問它，有結果就不叫 Claude；bot 的標記說不走就不走
+  - 來源是瀏覽器那張網路上的容器的請求一律 403、進不到 MCP：瀏覽器開的網頁叫不動這裡的工具；那張網路的閘道位址
+    放行（主機經發佈的 port 連進來時看到的來源），主機不管從哪張網路進來都通
 
 同檔另有參數錯回可讀的原因、讀全文分頁提示、網頁轉文字、API 回應截斷時留下讀到的那段、四種來源的網址讀存的那份、
 停機等待幾組。
-網路與 Claude 是假的，索引建在暫存資料夾。
+網路、Claude、瀏覽器備援都是假的，索引建在暫存資料夾。
 """
 
 import asyncio
@@ -26,6 +29,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -58,6 +62,10 @@ from test.test_search_rerank import StubReranker  # noqa: E402
 
 #: bot 與 search-mcp 之間的金鑰（假的；正式的那把測試隔離已經從環境變數拿掉）
 KEY = "fake-relay-key-7f3a9c"
+#: 瀏覽器那張網路：擋這段子網裡的來源，閘道位址除外（跟預設值、docker-compose 的 browser-net 一樣）
+NET = SimpleNamespace(mcp_blocked_subnets=("172.20.0.0/16",), mcp_allowed_gateways=("172.20.0.1",))
+#: 真的瀏覽器備援入口（`McpServerTests` 的 setUp 會把它換成替身；要測開關關著時整條路的那一則再換回來）
+REAL_BROWSER_SEARCH = mcp_server.browser_search.search
 #: 兩邊的時鐘（假的，unix 秒）
 NOW = 1797000000
 
@@ -87,6 +95,22 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         index = self.make_index()
         self._original_provider = mcp_server.index_provider
         mcp_server.index_provider = lambda: index
+        # 瀏覽器備援是替身，這個檔不開任何頁面：`self.browser_found` 是它回的結果（None＝這一層沒有），
+        # `self.browser_layer` 是它回報的現況
+        self.browsed = []
+        self.browser_found = None
+        self.browser_layer = {"mode": "on", "used": 0, "limit": 60, "problem": "", "engines": {}}
+
+        async def browser(query, route, **_kwargs):
+            self.browsed.append((query, dict(route)))
+            return self.browser_found
+
+        for name, value in (("search", browser), ("status", lambda: dict(self.browser_layer))):
+            patcher = mock.patch.object(mcp_server.browser_search, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(intel_client._browser_seen.clear)
+        self.addCleanup(intel_client._browser_told.clear)
 
     def tearDown(self):
         mcp_server.index_provider = self._original_provider
@@ -165,15 +189,18 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual("https://claude.example/1", result.structured_content["results"][0]["url"])
 
     @contextlib.contextmanager
-    def _bot_side(self, *, broken=False, claude=None, bot_key=KEY, mcp_key=KEY, bot_now=NOW, mcp_now=NOW):
+    def _bot_side(self, *, broken=False, empty=False, claude=None, bot_key=KEY, mcp_key=KEY, bot_now=NOW, mcp_now=NOW):
         """bot 與 search-mcp 兩邊各拿一把（假的）金鑰、各看一個（假的）時鐘；SearXNG、Claude 轉送、群友名單都是替身。
-        交出（SearXNG 收到的查詢與路由, 轉送被要了幾次、各帶什麼）。金鑰給空字串＝那一邊沒設。"""
+        交出（SearXNG 收到的查詢與路由, 轉送被要了幾次、各帶什麼）。金鑰給空字串＝那一邊沒設。`broken`：SearXNG 逾時；
+        `empty`：它正常回 0 筆。"""
         searched, relays = [], []
 
         async def search(q, **kw):
             searched.append((q, {key: kw.get(key) for key in ("categories", "time_range", "language", "engines")}))
             if broken:
                 return WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+            if empty:
+                return WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo"})
             return WebRetrievalOutcome(results=[WebResult(title="t", url="https://n.example/1", snippet="摘要",
                                                           engine="yahoo", published_date="2026-12-01")],
                                        meta={"error": None})
@@ -195,10 +222,10 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(mcp_server, "_clock", lambda: mcp_now):
             yield searched, relays
 
-    async def _bot_search(self, query="輝達 財報", *, broken=False, claude=None, bot_key=KEY, mcp_key=KEY, bot_now=NOW,
-                          mcp_now=NOW, **kwargs):
+    async def _bot_search(self, query="輝達 財報", *, broken=False, empty=False, claude=None, bot_key=KEY, mcp_key=KEY,
+                          bot_now=NOW, mcp_now=NOW, **kwargs):
         """bot 那一頭（`remote_search_web`）連這個行程裡的 server。回（結果, SearXNG 收到的, 轉送收到的）。"""
-        with self._bot_side(broken=broken, claude=claude, bot_key=bot_key, mcp_key=mcp_key, bot_now=bot_now,
+        with self._bot_side(broken=broken, empty=empty, claude=claude, bot_key=bot_key, mcp_key=mcp_key, bot_now=bot_now,
                             mcp_now=mcp_now) as (searched, relays):
             outcome = await intel_client.remote_search_web(query, server=mcp_server.server, **kwargs)
         return outcome, searched, relays
@@ -255,6 +282,130 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
             reply = (await self._call_with({WEB_CALL_META: no_fallback})).structured_content
         self.assertEqual((asked, relays, reply["meta"]["error"]), ([], [], "timeout"), "標記說不要備援：有號碼牌也不接")
 
+    @staticmethod
+    def _from_the_browser():
+        return WebRetrievalOutcome(results=[WebResult(title="b", url="https://b.example/1", snippet="瀏覽器取到的",
+                                                      engine="duckduckgo", published_date=None)],
+                                   meta={"error": None, "source": "browser", "engine": "duckduckgo"})
+
+    async def test_the_bots_search_tries_the_browser_before_claude_and_brings_its_state_back(self):
+        asked = []
+
+        async def claude(query, kind):
+            asked.append((query, kind))
+            return WebRetrievalOutcome(results=[], answers=["重點"], meta={"source": "claude", "error": None})
+
+        self.browser_found = self._from_the_browser()
+        self.browser_layer = {"mode": "on", "used": 4, "limit": 60, "problem": "",
+                              "engines": {"bing": {"label": "Bing", "used": 1, "limit": 25, "disabled_for": 0,
+                                                   "reason": "", "since": 0}}}
+        record = {}
+        outcome, searched, _relays = await self._bot_search(broken=True, claude=claude, ticket="t-1", record=record)
+
+        route = {"categories": None, "time_range": None, "language": None, "engines": None}
+        self.assertEqual((len(searched), self.browsed), (1, [("輝達 財報", route)]), "先查 SearXNG，壞了問瀏覽器備援")
+        self.assertEqual(([hit.url for hit in outcome.results], asked), (["https://b.example/1"], []),
+                         "瀏覽器有結果就不叫 Claude 網搜（有號碼牌也一樣）")
+        self.assertEqual(record, {"fallback_reason": "timeout", "fallback_used": True, "fallback_source": "browser"},
+                         "呼叫紀錄標出是瀏覽器；沒有 Claude 的來源網址")
+        self.assertTrue(intel_client.searched(outcome), "查過了、有結果")
+        seen = intel_client.last_browser_status()
+        self.assertEqual((seen["mode"], seen["used"], seen["limit"], seen["engines"]["bing"]["label"]),
+                         ("on", 4, 60, "Bing"), "那一層的現況跟著回來，狀態面板讀它")
+
+        self.browsed.clear()
+        outcome, _searched, _relays = await self._bot_search(empty=True, categories="news", time_range="day")
+        self.assertEqual(self.browsed, [("輝達 財報", {**route, "categories": "news", "time_range": "day"})],
+                         "SearXNG 正常回 0 筆也問；不用號碼牌；路由原樣交過去")
+        self.assertEqual(outcome.results[0].url, "https://b.example/1")
+
+        self.browsed.clear()
+        outcome, _searched, _relays = await self._bot_search()
+        self.assertEqual((self.browsed, outcome.results[0].url), ([], "https://n.example/1"), "SearXNG 查得到就不問")
+
+        self.browser_found = None
+        outcome, _searched, _relays = await self._bot_search(broken=True, claude=claude, ticket="t-1")
+        self.assertEqual((asked, outcome.answers), ([("輝達 財報", "general")], ["重點"]), "瀏覽器沒有：照舊輪到 Claude 網搜")
+
+    async def test_a_search_counts_as_done_once_the_browser_found_something_and_not_before(self):
+        """不帶號碼牌的呼叫（夜間重搜、早上新聞）：SearXNG 沒查到就由瀏覽器接手，它有結果就是查過了；它也沒有時，
+        SearXNG 壞了的那次才算沒查成，SearXNG 正常回 0 筆的是查過了、沒有。"""
+        self.browser_found = self._from_the_browser()
+        for label, how in (("SearXNG 壞了", dict(broken=True)), ("SearXNG 回 0 筆", dict(empty=True)),
+                           ("早上的新聞、SearXNG 壞了", dict(broken=True, categories="news", time_range="day"))):
+            with self.subTest(label):
+                self.browsed.clear()
+                outcome, _searched, relays = await self._bot_search(**how)
+                self.assertEqual((len(self.browsed), relays), (1, []), "沒有號碼牌也走瀏覽器；不接 Claude 網搜")
+                self.assertIsNone(intel_client.search_failure(outcome), "瀏覽器有結果：查過了")
+                self.assertEqual(outcome.results[0].url, "https://b.example/1")
+
+        self.browser_found = None
+        self.browsed.clear()
+        outcome, _searched, _relays = await self._bot_search(broken=True)
+        self.assertEqual((len(self.browsed), intel_client.search_failure(outcome)), (1, "timeout"),
+                         "SearXNG 壞了、瀏覽器也沒有：才算沒查成")
+        outcome, _searched, _relays = await self._bot_search(empty=True)
+        self.assertEqual((len(self.browsed), intel_client.searched(outcome), outcome.results), (2, True, []),
+                         "SearXNG 正常回 0 筆、瀏覽器也沒有：查過了、沒有")
+
+    async def test_with_the_switch_off_a_search_goes_exactly_as_it_did_without_the_browser_layer(self):
+        """開關關著：search-mcp 交進去的是真的 `browser_search.search`，它不開任何頁面、回沒有；SearXNG 壞了還是沒查成、
+        回 0 筆還是查過了沒有、有號碼牌還是接 Claude 網搜。"""
+        opened, asked = [], []
+
+        async def open_page(url, script, settings):
+            opened.append(url)
+            return mcp_server.browser_search.OpenedPage(200, {"rows": [], "nothing": True})
+
+        async def resolve(host):        # 瀏覽器服務的位址在被擋的子網裡：開關要是沒擋住，就會走到開頁那一步
+            return ["172.20.0.5"]
+
+        async def claude(query, kind):
+            asked.append((query, kind))
+            return WebRetrievalOutcome(results=[], answers=["重點"], meta={"source": "claude", "error": None})
+
+        off = SimpleNamespace(web_browser_fallback_mode="off")
+        record = {}
+        mcp_server.browser_search.reset()
+        self.addCleanup(mcp_server.browser_search.reset)
+        with mock.patch.object(mcp_server.browser_search, "search", REAL_BROWSER_SEARCH), \
+                mock.patch.object(mcp_server.browser_search, "_open_page", open_page), \
+                mock.patch.object(mcp_server.browser_search, "_resolve", resolve), \
+                mock.patch.object(mcp_server.browser_search, "SEARCH_SETTINGS", NET), \
+                mock.patch.object(mcp_server.browser_search.switches, "current", lambda: off):
+            broken, _searched, _relays = await self._bot_search(broken=True)
+            empty, _searched, _relays = await self._bot_search(empty=True, categories="news", time_range="day")
+            paid, _searched, _relays = await self._bot_search(broken=True, claude=claude, ticket="t-1", record=record)
+
+        self.assertEqual(opened, [], "沒有請瀏覽器開任何頁面")
+        self.assertEqual(intel_client.search_failure(broken), "timeout", "SearXNG 壞了：沒查成")
+        self.assertEqual((intel_client.searched(empty), empty.results), (True, []), "正常回 0 筆：查過了、沒有")
+        self.assertEqual((asked, paid.answers), ([("輝達 財報", "general")], ["重點"]), "有號碼牌：照舊接 Claude 網搜")
+        self.assertEqual(record, {"fallback_reason": "timeout", "fallback_used": True, "fallback_source": "claude",
+                                  "fallback_urls": []}, "呼叫紀錄也跟沒有這一層時一樣")
+
+    async def test_a_bot_search_marked_no_browser_never_asks_it(self):
+        self.browser_found = self._from_the_browser()
+        outcome, _searched, _relays = await self._bot_search(broken=True, browser=False)
+        self.assertEqual(self.browsed, [], "狀態面板的重測：要看的是 SearXNG 本身")
+        self.assertEqual(intel_client.search_failure(outcome), "timeout")
+        self.assertIsNotNone(intel_client.last_browser_status(), "那一層的現況照樣帶回來")
+
+    async def test_hermes_searches_go_through_the_browser_too(self):
+        self.browser_found = self._from_the_browser()
+
+        async def nothing(q, **kwargs):
+            return WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo"})
+
+        with mock.patch("llm.retrievers.web.tools.search_web", side_effect=nothing), \
+                mock.patch.object(mcp_server, "exported_name_parts", lambda: []):
+            result = await mcp_server.server.call_tool(INTERNET_SEARCH_TOOL, {"query": "輪椅角 意思"})
+        self.assertEqual(self.browsed, [("輪椅角 意思", {"categories": None, "time_range": None, "language": None,
+                                                    "engines": None})])
+        self.assertEqual(result.structured_content["results"][0]["url"], "https://b.example/1")
+        self.assertNotIn("browser", result.structured_content, "給模型的那份不帶那一層的現況")
+
     async def test_a_mark_that_fails_the_key_check_does_nothing_at_all(self):
         """標記沒過驗證：不查、不清暫避表、不落到 Hermes 那條；bot 那一頭看到的是沒查成。"""
         route = {"categories": "news", "time_range": None, "language": None, "engines": None}
@@ -271,6 +422,9 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
             "憑證不是字串": ({}, dict(good, proof=123)),
             "憑證是別的內容的（改了路由）": ({}, dict(good, route=dict(route, engines="yahoo"))),
             "憑證是別的內容的（加了號碼牌）": ({}, dict(good, ticket="t-9", fallback=True)),
+            "憑證是別的內容的（改成不走瀏覽器備援）": ({}, dict(good, browser=False)),
+            "憑證是別的內容的（原本不走、改成要走）": ({}, dict(web_call("輝達 財報", "general", route, key=KEY, at=NOW,
+                                                               browser=False), browser=True)),
             "整個標記不是字典": ({}, "t-123"),
             "內容讀不懂（號碼牌不是字串）": ({}, dict(good, ticket=5)),
         }
@@ -282,6 +436,7 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
                 result = await self._call_with({WEB_CALL_META: mark})
                 self.assertTrue(result.is_error)
                 self.assertEqual((searched, relays), ([], []), "沒查，也沒落到 Hermes 那條（它會照原始參數準備備援）")
+                self.assertEqual(self.browsed, [], "也不問瀏覽器備援")
                 self.assertIn("duckduckgo", searxng.blocked_engines(), "要求清暫避表也不照做")
                 said = "".join(logs.output) + "".join(getattr(part, "text", "") for part in result.content or [])
                 self.assertNotIn(KEY, said)
@@ -526,6 +681,119 @@ class HttpModeTests(unittest.TestCase):
         # 停機時還開著的連線最多等這麼久：MCP 客戶端一直連著，沒上限會等到 Docker 10 秒後強制砍掉
         self.assertEqual(config.timeout_graceful_shutdown, SEARCH_SETTINGS.mcp_shutdown_grace_seconds)
         self.assertGreater(SEARCH_SETTINGS.mcp_shutdown_grace_seconds, 0)
+        self.assertFalse(config.proxy_headers, "來源位址看連線的對方，不讀對方自己寫的轉送標頭")
+        self.addCleanup(mcp_server._blocked_logged.clear)
+        with self.assertLogs(mcp_server.logger, "WARNING"):
+            sent = self._through(config.app, {"type": "http", "client": ("172.20.0.7", 40000), "headers": []})
+        self.assertEqual(sent[0]["status"], 403, "交給 uvicorn 的是包過擋板的應用")
+
+    @staticmethod
+    def _through(app, scope):
+        """把一個請求交給 ASGI 應用，回它送出的訊息。"""
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        asyncio.run(app(scope, receive, send))
+        return sent
+
+    def test_which_sources_are_refused(self):
+        with mock.patch.object(mcp_server.browser_search, "SEARCH_SETTINGS", NET):
+            for client in (("172.20.0.2", 51234), ("172.20.0.7", 51234), ["172.20.255.1", 1], ("::ffff:172.20.0.7", 1)):
+                self.assertEqual(mcp_server.blocked_source(client), "來源是瀏覽器那張網路上的容器", client)
+            for client in (None, (), ("", 1), ("camofox", 1), "172.18.0.4"):
+                self.assertEqual(mcp_server.blocked_source(client), "認不出來源位址", client)
+            for client in (("172.20.0.1", 40000), ("::ffff:172.20.0.1", 40000)):
+                self.assertIsNone(mcp_server.blocked_source(client),
+                                  f"{client}：那張網路的閘道位址，主機的流量從那一側進來時就是它，放行")
+            for client in (("172.18.0.4", 40000), ("172.18.0.1", 1), ("172.19.0.1", 1), ("127.0.0.1", 1), ("172.21.0.2", 1)):
+                self.assertIsNone(mcp_server.blocked_source(client), client)
+        defaults = SearchSettings()
+        self.assertEqual((defaults.mcp_blocked_subnets, defaults.mcp_allowed_gateways), (("172.20.0.0/16",), ("172.20.0.1",)),
+                         "跟 docker-compose 的 browser-net 是同一段子網、同一個閘道（改的時候兩邊一起改）")
+
+    def test_the_guard_on_settings_that_cannot_be_read_or_do_not_fit(self):
+        reached = []
+
+        async def app(scope, receive, send):
+            reached.append(scope["client"][0])
+
+        for label, settings in {
+                "子網讀不懂": SimpleNamespace(mcp_blocked_subnets=("不是子網",), mcp_allowed_gateways=("172.20.0.1",)),
+                "閘道讀不懂": SimpleNamespace(mcp_blocked_subnets=("172.20.0.0/16",), mcp_allowed_gateways=("閘道",)),
+                "子網讀不懂、沒放行任何位址": SimpleNamespace(mcp_blocked_subnets=("不是子網",), mcp_allowed_gateways=())}.items():
+            with self.subTest(label), mock.patch.object(mcp_server.browser_search, "SEARCH_SETTINGS", settings), \
+                    self.assertRaises(ValueError):
+                mcp_server.source_guard(app)        # 每個來源都判不了、會全部被擋：一開始就起不來
+
+        # 讀得懂但對不上（子網改了、放行的閘道沒跟著改）：照常啟動、講一聲，那段子網照擋，放行的位址沒作用
+        moved = SimpleNamespace(mcp_blocked_subnets=("172.22.0.0/16",), mcp_allowed_gateways=("172.20.0.1",))
+        self.addCleanup(mcp_server._blocked_logged.clear)
+        with mock.patch.object(mcp_server.browser_search, "SEARCH_SETTINGS", moved):
+            with self.assertLogs(mcp_server.logger, "ERROR") as logs:
+                guarded = mcp_server.source_guard(app)
+            self.assertIn("對不上", "".join(logs.output))
+            with self.assertLogs(mcp_server.logger, "WARNING"):
+                for source in ("172.22.0.2", "172.22.0.1"):
+                    self.assertEqual(self._through(guarded, {"type": "http", "client": (source, 1)})[0]["status"], 403)
+            self._through(guarded, {"type": "http", "client": ("172.18.0.4", 1)})
+        self.assertEqual(reached, ["172.18.0.4"])
+        with mock.patch.object(mcp_server.browser_search, "SEARCH_SETTINGS", NET), \
+                self.assertNoLogs(mcp_server.logger, "ERROR"):
+            mcp_server.source_guard(app)
+
+    def test_the_guard_answers_403_before_the_app_sees_the_request(self):
+        reached = []
+
+        async def app(scope, receive, send):
+            reached.append(scope["type"])
+
+        guarded = mcp_server.source_guard(app)
+        self.addCleanup(mcp_server._blocked_logged.clear)
+        mcp_server._blocked_logged.clear()
+        browser_page = {"type": "http", "client": ("172.20.0.7", 40000),
+                        "headers": [(b"x-forwarded-for", b"172.18.0.4"), (b"host", b"search-mcp:8765")]}
+        with self.assertLogs(mcp_server.logger, "WARNING") as logs:
+            sent = self._through(guarded, browser_page)
+        self.assertEqual(reached, [], "裡面的應用（MCP）沒看到這個請求")
+        self.assertEqual([(m["type"], m.get("status")) for m in sent],
+                         [("http.response.start", 403), ("http.response.body", None)])
+        self.assertIn("172.20.0.7", "".join(logs.output))
+        with self.assertNoLogs(mcp_server.logger, "WARNING"):
+            self._through(guarded, browser_page)
+        self.assertEqual(reached, [], "同一個來源一直打：照擋，log 不跟著洗")
+        self.assertEqual(self._through(guarded, {"type": "websocket", "client": ("172.20.0.7", 40001)}),
+                         [{"type": "websocket.close", "code": 1008}])
+        with self.assertLogs(mcp_server.logger, "WARNING"):
+            self._through(guarded, {"type": "http", "client": None})
+        self.assertEqual(reached, [], "認不出來源的也不收")
+
+        self._through(guarded, {"type": "http", "client": ("172.18.0.4", 40000)})
+        self._through(guarded, {"type": "http", "client": ("172.18.0.1", 40000)})
+        self._through(guarded, {"type": "http", "client": ("172.20.0.1", 40000)})
+        self._through(guarded, {"type": "lifespan"})
+        self.assertEqual(reached, ["http", "http", "http", "lifespan"],
+                         "bot、主機（不管從 discord-net 還是瀏覽器那張網路的閘道進來）照常；啟動與停止的事件原樣交進去")
+
+    def test_a_browser_page_cannot_reach_the_tools_over_http(self):
+        from starlette.testclient import TestClient
+
+        options = mcp_server.http_options()
+        options.pop("host")
+        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        port = SEARCH_SETTINGS.mcp_port
+        self.addCleanup(mcp_server._blocked_logged.clear)
+        # bot、主機走 discord-net 的閘道、主機走瀏覽器那張網路的閘道、瀏覽器容器
+        for source, ok in (("172.18.0.4", True), ("172.18.0.1", True), ("172.20.0.1", True), ("172.20.0.2", False)):
+            with self.subTest(source=source):
+                app = mcp_server.source_guard(mcp_server.server.streamable_http_app(**options))
+                with TestClient(app, base_url=f"http://search-mcp:{port}", client=(source, 50000)) as client:
+                    response = client.post("/mcp", json=_INITIALIZE, headers=headers)
+                self.assertEqual(response.status_code, 200 if ok else 403, response.text[:200])
 
     def test_stdio_mode_does_not_start_background_work(self):
         with mock.patch("utils.logger_config.configure_logging"), \

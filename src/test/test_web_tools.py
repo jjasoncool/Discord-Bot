@@ -7,6 +7,7 @@
   - 說明與規則不把《鳴潮》排除：情報工具不在時只剩這個工具，遊戲問題也要查得到
   - 任何失敗都回 `{"error": ...}` 給模型、不往外丟；備援次數用完這類原因照實交給模型
   - 給了 `search`（bot：請 search-mcp 查）就不在這個行程查；名字檢查、整理查詢字、結果格式、呼叫紀錄照舊
+  - 給了瀏覽器備援：SearXNG 查不到（0 筆）或壞了先問它，它有結果就不叫花錢的 Claude 網搜；它的結果不算 Claude 的來源
 
 同檔另有 Claude 網搜的回應換成搜尋結果、bot 與 search-mcp 之間的標記與回覆格式（`ClaudeWebOutcomeTests`）。
 `search_web` 與備援都是假的。
@@ -71,6 +72,75 @@ class WebSearchToolsTests(unittest.TestCase):
             return replacement
 
         return WebSearchTools(settings=SETTINGS, instructions="", fallback=fallback), used
+
+    def browser_tools(self, found, claude=None):
+        """有瀏覽器備援的工具：`found` 是它回的結果（None＝這層沒有）；另回它與 Claude 備援各被問了什麼。"""
+        asked, used = [], []
+
+        async def browser(query, route):
+            asked.append((query, route))
+            return found
+
+        async def fallback(query, kind):
+            used.append((query, kind))
+            return claude
+
+        return WebSearchTools(settings=SETTINGS, instructions="", fallback=fallback, browser=browser), asked, used
+
+    def test_the_browser_is_asked_when_searxng_found_nothing_and_its_results_are_used(self):
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo"})
+        found = WebRetrievalOutcome(results=hits(None, None), meta={"error": None, "source": "browser"})
+        runner, asked, used = self.browser_tools(found)
+
+        payload = self.run_tool(runner, {"query": "幫我查 輪椅角 意思"})
+
+        route = {"categories": None, "time_range": None, "language": None, "engines": None}
+        self.assertEqual(asked, [("輪椅角 意思", route)], "同一個整理過的查詢字與路由")
+        self.assertEqual([hit["url"] for hit in payload["results"]], ["https://n.example/0", "https://n.example/1"])
+        self.assertEqual(used, [], "瀏覽器有結果就不叫 Claude 網搜")
+        call = runner.calls[0]
+        self.assertEqual((call["fallback_reason"], call["fallback_used"], call["fallback_source"]),
+                         ("no_results", True, "browser"))
+        self.assertNotIn("fallback_urls", call)
+        self.assertEqual(fallback_sources(runner.calls), [], "回答附的來源只認 Claude 網搜的")
+
+    def test_the_browser_comes_before_claude_when_searxng_broke(self):
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+        found = WebRetrievalOutcome(results=hits(None), meta={"error": None, "source": "browser"})
+        runner, asked, used = self.browser_tools(found, claude=WebRetrievalOutcome(results=[], meta={"source": "claude"}))
+
+        payload = self.run_tool(runner, {"query": "輝達 財報", "kind": "news"})
+
+        self.assertEqual([route["categories"] for _query, route in asked], ["news"], "路由照題目類型，走不走由那一層決定")
+        self.assertEqual(used, [])
+        self.assertEqual(len(payload["results"]), 1)
+        self.assertEqual((runner.calls[0]["fallback_reason"], runner.calls[0]["fallback_source"]), ("timeout", "browser"))
+
+    def test_claude_is_asked_as_before_when_the_browser_has_nothing(self):
+        claude = WebRetrievalOutcome(results=hits("2026-11-01"), answers=["重點"], meta={"error": None, "source": "claude"})
+        runner, asked, used = self.browser_tools(None, claude=claude)
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo"})
+        self.run_tool(runner, {"query": "冷門的東西"})
+        self.assertEqual((len(asked), used), (1, []), "SearXNG 只是查不到：瀏覽器沒有也不叫 Claude（條件沒變）")
+        self.assertNotIn("fallback_reason", runner.calls[0])
+
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+        payload = self.run_tool(runner, {"query": "冷門的東西"})
+        self.assertEqual((len(asked), used), (2, [("冷門的東西", "general")]), "SearXNG 壞了、瀏覽器沒有：才輪到 Claude")
+        self.assertEqual(payload["answers"], ["重點"])
+        self.assertEqual((runner.calls[1]["fallback_reason"], runner.calls[1]["fallback_source"]), ("timeout", "claude"))
+
+    def test_the_browser_is_left_alone_when_searxng_answered_or_none_was_given(self):
+        runner, asked, _used = self.browser_tools(WebRetrievalOutcome(results=hits(None), meta={"source": "browser"}))
+        self.run_tool(runner, {"query": "鳴潮"})
+        self.outcome = WebRetrievalOutcome(results=[], answers=["1 USD = 32 TWD"], meta={"error": None})
+        self.run_tool(runner, {"query": "1 USD to TWD", "kind": "currency"})
+        self.assertEqual(asked, [], "有結果、有直接答案都不問")
+        self.assertNotIn("fallback_reason", runner.calls[0])
+
+        self.outcome = WebRetrievalOutcome(results=[], meta={"error": None, "engines": "yahoo"})
+        payload = self.run_tool(self.tools(), {"query": "冷門的東西"})
+        self.assertEqual(payload, {"results": []}, "沒給瀏覽器備援（網搜評估）照原本的")
 
     def test_a_broken_searxng_falls_back_with_the_same_query(self):
         self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
@@ -415,7 +485,9 @@ class ClaudeWebOutcomeTests(unittest.TestCase):
         sent = json.loads(json.dumps(web_call("颱風", "news", route, key="k", at=1797000000, ticket="t-1",
                                               reset_blocked=True)))
         self.assertEqual(read_web_call(sent), {"route": route, "ticket": "t-1", "fallback": True, "reset_blocked": True,
-                                               "at": 1797000000}, "讀出來的不含憑證")
+                                               "browser": True, "at": 1797000000}, "讀出來的不含憑證")
+        self.assertFalse(read_web_call(web_call("q", "general", route, key="k", at=1, browser=False))["browser"])
+        self.assertFalse(read_web_call({"route": route, "at": 1})["browser"], "沒寫要走瀏覽器備援就是不走")
         self.assertFalse(read_web_call(web_call("q", "general", route, key="k", at=1))["fallback"], "沒有號碼牌就不備援")
         self.assertFalse(read_web_call(web_call("q", "general", route, key="k", at=1, ticket="t-1",
                                                 fallback=False))["fallback"])
@@ -443,6 +515,7 @@ class ClaudeWebOutcomeTests(unittest.TestCase):
             "號碼牌不同": call_proof(key, "颱風", "news", dict(same, ticket="t-2")),
             "要不要備援不同": call_proof(key, "颱風", "news", dict(same, fallback=False)),
             "多了清暫避表": call_proof(key, "颱風", "news", dict(same, reset_blocked=True)),
+            "不走瀏覽器備援": call_proof(key, "颱風", "news", dict(same, browser=False)),
             "送出的時刻不同": call_proof(key, "颱風", "news", dict(same, at=1797000001)),
         }
         for label, other in others.items():
@@ -458,6 +531,10 @@ class ClaudeWebOutcomeTests(unittest.TestCase):
         self.assertEqual((reply["record"], reply["blocked_engines"], reply["cleared_engines"]),
                          ({"fallback_used": False}, {"duckduckgo": 600.0}, ["yahoo"]))
         self.assertNotIn("cleared_engines", search_reply(original, record={}, blocked={}), "沒清暫避表就不帶")
+        layer = {"mode": "on", "used": 3, "limit": 60, "problem": "", "engines": {"bing": {"disabled_for": 120.0}}}
+        self.assertEqual(json.loads(json.dumps(search_reply(original, record={}, blocked={}, browser=layer)))["browser"],
+                         layer, "瀏覽器備援那一層的現況跟著每次查詢回去")
+        self.assertNotIn("browser", search_reply(original, record={}, blocked={}))
 
 
 if __name__ == "__main__":
