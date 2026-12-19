@@ -14,6 +14,7 @@
 - 關鍵字搜尋自己加 `ytsearch:` 前綴：yt-dlp 的 `default_search` 寫在通用解析器裡，那個解析器沒載入。
 - 不指定 YouTube 用戶端（`player_client`）：哪幾種用戶端拿得到有下載網址的格式由 YouTube 決定、隨時會變，
   yt-dlp 每版跟著換預設；寫死的那組一被 YouTube 改成只給 SABR 串流，就只剩縮圖、每首新歌都抓不到。
+  映像要裝 deno（`yt-dlp[deno]`），yt-dlp 才解得開 YouTube 的 JS 檢查、用完整的預設用戶端。
 - 串流網址在 YouTube 的片頭廣告時間過了之前一律回 403，yt-dlp 把那個時刻記在格式的 `available_at`：
   它自己的下載器會先等，交給 ffmpeg 的網址要經 `extract_stream` 等過。
 - 同時只跑一個下載（`_download_semaphore`），下載限速，留頻寬給串流播放。
