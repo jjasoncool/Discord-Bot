@@ -5,18 +5,25 @@
 介面：
 - `YTDLSource.create_song(query)`：點歌的統一入口；網址走 `extract_single`（只取一首），其他當關鍵字搜尋（`search`）。
 - `extract_single(url)`／`search(query)`／`extract_playlist_title(url)` 與展開歌單、`download_to_cache(url)`、`get_cache_path(video_id)`。
+- `extract_stream(url)`：同 `extract_single`，但等到串流網址讀得到才回；要馬上交給 ffmpeg 播的用這個。
 - `YTDLSource.ONLY_YOUTUBE`：網址不是 YouTube 時回給點歌的人的話。
 
 規則：
 - 只載入 YouTube 的解析器（`ALLOWED_EXTRACTORS`）：點歌的網址是群友打的，通用解析器什麼網頁都去抓，內部網路的位址也會連；
   不是 YouTube 的網址一個位元組都不連，回 `ONLY_YOUTUBE`，不把連不上、404 這類原文回給點歌的人（拿來試得出內網開了什麼）。
 - 關鍵字搜尋自己加 `ytsearch:` 前綴：yt-dlp 的 `default_search` 寫在通用解析器裡，那個解析器沒載入。
+- 不指定 YouTube 用戶端（`player_client`）：哪幾種用戶端拿得到有下載網址的格式由 YouTube 決定、隨時會變，
+  yt-dlp 每版跟著換預設；寫死的那組一被 YouTube 改成只給 SABR 串流，就只剩縮圖、每首新歌都抓不到。
+  映像要裝 deno（`yt-dlp[deno]`），yt-dlp 才解得開 YouTube 的 JS 檢查、用完整的預設用戶端。
+- 串流網址在 YouTube 的片頭廣告時間過了之前一律回 403，yt-dlp 把那個時刻記在格式的 `available_at`：
+  它自己的下載器會先等，交給 ffmpeg 的網址要經 `extract_stream` 等過。
 - 同時只跑一個下載（`_download_semaphore`），下載限速，留頻寬給串流播放。
 """
 import os
 import re
 import glob
 import logging
+import time
 import yt_dlp
 import asyncio
 from sys_settings.paths import APP_ROOT
@@ -30,6 +37,13 @@ def _unsupported_url(exc: BaseException) -> bool:
     return isinstance(exc, yt_dlp.utils.DownloadError) and isinstance(inner[1], yt_dlp.utils.UnsupportedError)
 
 logger = logging.getLogger(__name__)
+
+# 看時間、睡覺經過這兩個名字，測試換成假時鐘
+_clock = time.time
+_sleep = asyncio.sleep
+
+# 等串流網址能讀最多等這麼久：片頭廣告通常幾秒，時刻離譜時不把播放卡住，等完照樣交給 ffmpeg（讀不到就跳過那首）
+MAX_STREAM_WAIT_SECONDS = 60
 
 CACHE_DIR = str(APP_ROOT / "music" / "cache")
 
@@ -46,36 +60,30 @@ class YTDLSource:
     #: 給點歌的人看的：網址不是 YouTube
     ONLY_YOUTUBE = "只能點 YouTube 的連結，或直接打歌名搜尋。"
 
-    YTDL_OPTIONS = {
+    # 每組共用：優先 opus（251），避免即時轉碼 AAC 的 CPU 開銷；只載入 YouTube 的解析器；不指定用戶端（見模組說明）
+    _COMMON_OPTIONS = {
         'format': '251/bestaudio/best',
-        'noplaylist': False,
+        'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'ignoreerrors': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
         'allowed_extractors': ALLOWED_EXTRACTORS,
+    }
+
+    # 展開歌單用
+    YTDL_OPTIONS = {
+        **_COMMON_OPTIONS,
+        'noplaylist': False,
+        'ignoreerrors': True,
         'sleep_interval': 2,
         'max_sleep_interval': 5,
     }
 
-    # 單首歌播放時用（優先 opus，避免即時轉碼 AAC 的 CPU 開銷）
-    SINGLE_OPTIONS = {
-        'format': '251/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-        'allowed_extractors': ALLOWED_EXTRACTORS,
-    }
+    # 單首歌播放時用
+    SINGLE_OPTIONS = dict(_COMMON_OPTIONS)
 
     # 下載到本地快取用（統一轉為 opus，限速避免搶頻寬）
     DOWNLOAD_OPTIONS = {
-        'format': '251/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-        'allowed_extractors': ALLOWED_EXTRACTORS,
+        **_COMMON_OPTIONS,
         'outtmpl': os.path.join(CACHE_DIR, '%(id)s.%(ext)s'),
         'ratelimit': 3145728,  # 限速 3MB/s，保留頻寬給串流播放
         'postprocessors': [{
@@ -85,14 +93,7 @@ class YTDLSource:
         }],
     }
 
-    SEARCH_OPTIONS = {
-        'format': '251/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-        'allowed_extractors': ALLOWED_EXTRACTORS,
-    }
+    SEARCH_OPTIONS = dict(_COMMON_OPTIONS)
 
     @staticmethod
     def _is_url(query: str) -> bool:
@@ -210,6 +211,18 @@ class YTDLSource:
             if _unsupported_url(e):
                 raise YTDLError(YTDLSource.ONLY_YOUTUBE) from e
             raise YTDLError(f"yt-dlp 單曲提取失敗: {e}") from e
+
+    @staticmethod
+    async def extract_stream(url: str) -> dict:
+        """取得單首歌的串流資訊，等到網址讀得到（`available_at`）才回"""
+        info = await YTDLSource.extract_single(url)
+        wait = (info.get('available_at') or 0) - _clock()
+        if wait > MAX_STREAM_WAIT_SECONDS:
+            logger.warning(f"[YTDLSource] 串流網址要等 {wait:.0f} 秒才能讀，只等 {MAX_STREAM_WAIT_SECONDS} 秒: {url}")
+            wait = MAX_STREAM_WAIT_SECONDS
+        if wait > 0:
+            await _sleep(wait)
+        return info
 
     @staticmethod
     async def search(query: str) -> Song:
