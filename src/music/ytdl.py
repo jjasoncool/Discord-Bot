@@ -11,6 +11,8 @@
 - 只載入 YouTube 的解析器（`ALLOWED_EXTRACTORS`）：點歌的網址是群友打的，通用解析器什麼網頁都去抓，內部網路的位址也會連；
   不是 YouTube 的網址一個位元組都不連，回 `ONLY_YOUTUBE`，不把連不上、404 這類原文回給點歌的人（拿來試得出內網開了什麼）。
 - 關鍵字搜尋自己加 `ytsearch:` 前綴：yt-dlp 的 `default_search` 寫在通用解析器裡，那個解析器沒載入。
+- 不指定 YouTube 用戶端（`player_client`）：哪幾種用戶端拿得到有下載網址的格式由 YouTube 決定、隨時會變，
+  yt-dlp 每版跟著換預設；寫死的那組一被 YouTube 改成只給 SABR 串流，就只剩縮圖、每首新歌都抓不到。
 - 同時只跑一個下載（`_download_semaphore`），下載限速，留頻寬給串流播放。
 """
 import os
@@ -46,36 +48,30 @@ class YTDLSource:
     #: 給點歌的人看的：網址不是 YouTube
     ONLY_YOUTUBE = "只能點 YouTube 的連結，或直接打歌名搜尋。"
 
-    YTDL_OPTIONS = {
+    # 每組共用：優先 opus（251），避免即時轉碼 AAC 的 CPU 開銷；只載入 YouTube 的解析器；不指定用戶端（見模組說明）
+    _COMMON_OPTIONS = {
         'format': '251/bestaudio/best',
-        'noplaylist': False,
+        'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'ignoreerrors': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
         'allowed_extractors': ALLOWED_EXTRACTORS,
+    }
+
+    # 展開歌單用
+    YTDL_OPTIONS = {
+        **_COMMON_OPTIONS,
+        'noplaylist': False,
+        'ignoreerrors': True,
         'sleep_interval': 2,
         'max_sleep_interval': 5,
     }
 
-    # 單首歌播放時用（優先 opus，避免即時轉碼 AAC 的 CPU 開銷）
-    SINGLE_OPTIONS = {
-        'format': '251/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-        'allowed_extractors': ALLOWED_EXTRACTORS,
-    }
+    # 單首歌播放時用
+    SINGLE_OPTIONS = dict(_COMMON_OPTIONS)
 
     # 下載到本地快取用（統一轉為 opus，限速避免搶頻寬）
     DOWNLOAD_OPTIONS = {
-        'format': '251/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-        'allowed_extractors': ALLOWED_EXTRACTORS,
+        **_COMMON_OPTIONS,
         'outtmpl': os.path.join(CACHE_DIR, '%(id)s.%(ext)s'),
         'ratelimit': 3145728,  # 限速 3MB/s，保留頻寬給串流播放
         'postprocessors': [{
@@ -85,14 +81,7 @@ class YTDLSource:
         }],
     }
 
-    SEARCH_OPTIONS = {
-        'format': '251/bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-        'allowed_extractors': ALLOWED_EXTRACTORS,
-    }
+    SEARCH_OPTIONS = dict(_COMMON_OPTIONS)
 
     @staticmethod
     def _is_url(query: str) -> bool:
