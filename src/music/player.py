@@ -404,9 +404,9 @@ class MusicPlayer:
                         options=pcm_opts,
                     )
             else:
-                # 無快取，串流播放
+                # 無快取，串流播放（網址要等 YouTube 的片頭廣告時間過了才讀得到，所以走 extract_stream）
                 try:
-                    info = await YTDLSource.extract_single(song.webpage_url)
+                    info = await YTDLSource.extract_stream(song.webpage_url)
                 except Exception as e:
                     error_msg = str(e)
                     if 'copyright' in error_msg.lower() or 'blocked' in error_msg.lower():
