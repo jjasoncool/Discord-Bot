@@ -9,6 +9,7 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-20 凌晨～07:4x 群主問點歌為什麼都失敗：12-06 起 YouTube 只給寫死的兩種用戶端 SABR 串流（沒有下載網址），每首新歌都抓不到。改成不指定用戶端、映像裝 deno、串流網址等過片頭廣告（`available_at`）才交給 ffmpeg；群主授權這次由 AI 重建映像、重啟、提交。新映像在臨時容器跑完整測試與實際點歌都過，07:32 重啟上線、正式容器再實測 14 項全過；`constraints.txt` 照新容器重記。分支 `ytdlp-client-fix` 合回 master（`9919c6b`），未推送；search-mcp 沒重建（不用 yt-dlp）。開播前空檔 MB-Q3 等群主。
 - 2026-12-18 14:0x～15:xx 群主要把交接檔已完成的事項搬到 `dev/`，並加一條規則：功能已被取代或棄用時，`dev/` 裡的過時內容可以清除（寫進「歸檔放哪」與 `dev/README.md`）。各區塊做完的經過、已勾的待做、結案題與被推翻的舊定案搬進各主題檔，查證後已完成的「待重啟／未 commit」一併搬走；交接檔約減一半。新開主題檔 `dev/ai/hermes.md`、`dev/ai/claude-premium.md`（KQ2 照乙）與每月重點 `dev/journal/2026-12.md`；舊的 193 筆盤點紀錄只留教訓，只寫在紀錄裡的未完成事項補回各區塊。`dev/` 既有內容哪些照新規則清除，列了候選等群主確認。未 commit。
 - 2026-12-18 群主定案：bot 的網搜全部改由 search-mcp 執行（第一階段，12-18 上線），SearXNG 回 0 筆或壞了時由 Camofox 開搜尋引擎的結果頁接手（第二階段，12-19 上線；同時 SearXNG 拿掉 DuckDuckGo），之後再接 CloakBrowser（第三階段，未開工）。程式 12-19 已提交（合併 `6ebb5ea`，分支 `web-search-fallback`，補打開工標籤 `web-search-fallback-start`；未推送）。分工是 Claude Code 實作、Cline 只審查；群主定審查以 MCP 與流程這一段為主，查不到的邊界不逐輪追。見「情報搜尋（MCP）」區塊現況最後一條「網搜統一與瀏覽器備援」。
 - 2026-12-17 16:40 本地與 MCP 網搜共用字典執行入口，保留各自名字檢查與 Claude 記帳；12-19 跟網搜統一那批一起提交、上線。讀頁接線不在這批。
@@ -18,8 +19,6 @@
 - 2026-12-15 17:1x 群主授權先提交提示詞與 X 限制級轉貼：分支 prompt-tone（40f0947 模型補丁、16617f0 語氣、7fce4a7 認錯與核對紀錄）合併 db7f09d，x-restricted-repost（e7ea02c）合併 bd69027，接在另一個 session 的 2039bb5 之後；暫存 index＋commit-tree，工作目錄沒動。每個 commit 與合併後的版本都在容器副本跑完整測試全過，X 新測試兩種突變都紅。提交前補掉插話規則漏掉的「照【…】認」。其餘第 1 類（推理品質）、文件還沒提交。
 - 2026-12-15 群主：scripts/test 也照測試註解的標準做，再補審查查到的測試缺口後提交。兩個子 agent 改註解（兩個長檔頭各改成一句＋5 條、拿掉的條目搬進各測試組），再兩個子 agent 補測試（升級 3 個、備份 5 個，每個都在副本改壞腳本確認會紅）；主 agent 核對語法樹、三個 commit 的版本各自跑過主機 scripts 測試。`host-script-tests` 分支 3 個 commit 合回 master。
 - 2026-12-15 16:2x 群主回 PS-Q12～Q16：Q13、Q14（毒留著、改成高貴美艷帶色氣、點破要好笑、不硬湊矛盾）、Q16（先看是不是自己錯）已改、熱讀生效；Q15 再觀察；Q12 群主問為什麼不收接話，查了只收按讚只剩 12 句、有讚的一樣毒，原建議收回、改提新選項。
-- 2026-12-15 16:1x 琇紫愛頂人調查完（插話 83 則頂人 23 則；主因語氣參考句餵她自己的虧人句、守則唱反調優先於風格、人設的毒與點破、12-13 加的「不改口」），矛盾表與改法寫進「AI 偶爾插話」未定案 PS-Q12～Q16，等群主。
-- 2026-12-15 15:5x 群主看完 EV-Q14 完整問答：「你說的對」不能全用、也不是招牌，只是不要每次說「我認」；守則 3～5 條改成自然講、不說「我認」（EV-Q17 結案）。群主另提：琇紫愛跟人吵架、想溫柔一點，並找出提示詞的矛盾（兩個子 agent：提示詞逐層對照、正式紀錄裡她吵架的例子）。
 ---
 ## 本檔維護規則（強制）
 
@@ -93,7 +92,7 @@ history: dev/architecture/docs.md
 | 使用者指令記憶（/remember） | 未開工；共享記憶層 `MemoryService` 已在（插話用），缺指令、直接 trusted 的寫法、/askai 召回；5 題待定 | [詳見](#使用者指令記憶remember) |
 | AI 私聊（功能一）＋三層記憶 | 第一階段（乾爹串）11-30 起上線；原規劃的專屬頻道與三層記憶未開工、06-20 起暫放；偏好層、看圖、開口判斷已由插話做出可共用的零件；場所（頻道或私訊）與敏感內容政策待定 | [詳見](#ai-私聊功能一三層記憶) |
 | AI 偶爾插話（琇紫） | 已上線；人設是 11-17 晚改定的成熟貓娘大姊姊，尺度照 PS-Q11（11-18 上線），12-15 照 PS-Q13、Q14、Q16 調溫柔、已 commit；插話思考強度 12-07 起 xhigh；抓圖先代理（AM-Q10）、圖片清單（AM-Q11）、偷刪與編輯紀錄（DE）、插話查本頻道聊天紀錄（AS-Q5）、認錯人修正（AM-Q12、Q14～Q17）、輸出端簡體轉繁、方括號雜訊擋下都已上線；待決 AM-Q13／Q18（掛錯人檢查）、PS-Q2／Q3／Q8／Q9、PS-Q11 再放寬、PS-Q15、PS-Q17（圖片描述存庫，已定做、待開工）、PS-Q13～Q16 的重播驗證、AS-Q2、讀錯主詞的資料卡補法、AM-Q2／Q6h、IN-Q1／Q2／Q4、RB-Q9、AL-Q1～Q5；待做 YouTube id 識別碼、C-4、觀測面板 | [詳見](#ai-偶爾插話閒聊琇紫) |
-| 點歌機器人 | 上線運作；11-30 聽眾聽不到聲音（davey 0.2.0 與 discord.py 2.7.1 不相容）已鎖 `davey<0.2.0`、重建後好了，MB-Q2 待決；斷點續播卡死 11-22 修好、11-26 線上驗過；剩重記 `constraints.txt`、體驗待做 5 項 | [詳見](#點歌機器人) |
+| 點歌機器人 | 上線運作；12-06 起新歌都抓不到（YouTube 改了寫死的用戶端），12-20 改成交給 yt-dlp 選、裝 deno、等過片頭廣告才播，重建上線；`davey<0.2.0` 照鎖（MB-Q2 待決）；開播前空檔 MB-Q3 待決；待做 6 項 | [詳見](#點歌機器人) |
 | 跨來源整合 | 發文已共用；Telegram 設定改成以服務為單位（TG-Q1～Q5 已答、沒動工），TG-Q6／Q7 待使用者；3 月規劃其餘未做 | [詳見](#跨來源整合) |
 | 產品能力 TODO | 2026-03 規劃大多未做；/askai 回應紀錄與 RAG 評估集已有，缺回饋按鈕、KPI、玩法、A/B、模型路由、SFT | [詳見](#產品能力-todo) |
 
@@ -1977,12 +1976,14 @@ type: STATE
 status: draft
 depends_on: []
 affects: []
-last_confirmed: 2026-12-18
+last_confirmed: 2026-12-20
 history: dev/community/music.md
 -->
 
 **現況**
 - `src/music/` 上線運作；歌單 `settings/music_playlists.json`（手改），面板 id 等狀態 `settings/runtime/music.json`。架構已歸檔（經過見 [dev/community/music.md](dev/community/music.md)）。
+- 12-06 15 點起每首新歌都抓不到（`Requested format is not available`，快取過的照常播）：`ytdl.py` 寫死 android、web 兩種用戶端，YouTube 改成只給它們 SABR 串流、沒有下載網址，yt-dlp 只剩縮圖。12-20 改成不指定用戶端、映像裝 deno、串流網址等過片頭廣告才交給 ffmpeg（三條規則在下面），重建映像（yt-dlp 2026.12.12），07:32 重啟上線，`constraints.txt` 照新容器重記。舊映像留成 `discord-discord-bot:before-ytdlp-fix`，要退回：`docker tag discord-discord-bot:before-ytdlp-fix discord-discord-bot:latest` 再 `docker compose up -d --no-deps --no-build discord-bot`。search-mcp 的映像沒重建（它不用 yt-dlp），兩個映像的套件版本暫時不同，下次重建 search-mcp 就對齊。
+- 沒快取的歌開播前多等約 5 秒（片頭廣告的時間），快取過的不受影響。
 - 斷線處理（`player.py` 的 `ensure_voice`，10-16 上線）：先等 discord.py 自己重連最多 35 秒，等不到在同一條連線 `connect()`，連線已不在登記表才建新的；被打斷的歌用 ffmpeg `-ss` 從斷點續播，同一首連續 3 次就換下一首。多數斷線 1～2 秒內由 discord.py 自己接回。
 
 **聽眾聽不到聲音：11-30 鎖版本、重建後已好**
@@ -1994,7 +1995,15 @@ history: dev/community/music.md
 - 成因（用真的 discord.py 2.7.1 播放執行緒重現過）：重連時 discord.py 先把狀態設成斷線、隔一下才叫醒等連線的播放執行緒，執行緒看到還沒連上就走「Aborting playback」直接結束；`after` 照樣呼叫，但 `VoiceClient._player` 沒清，`is_playing()` 從此一直 True、`stop()` 才清得掉。斷線後沿用同一條連線（discord.py 自己接回，或播放器在同一條連線重連成功）就必卡；換新連線不會，因為 disconnect 會 stop。
 - 修法（`player.py` 的 `_play_next`）：開播前 `is_playing()` 為 True 時，看最近一次 `play()` 的 `after` 回來了沒（`_playback_done`）。回來了＝殘留，`stop()` 清掉再播；還沒回來＝上一輪出錯提早跳出、那首真的還在播，照舊排回重試。沒有加重試次數上限：次數分不出長歌和殘留，而 `after` 沒回來的重試最多到那首播完。
 
+**開播前的空檔：MB-Q3 等群主**
+- `_play_next` 先把 `queue.current` 設成要播的歌，抓完串流資訊、等過片頭廣告（沒快取的歌多約 5 秒）才 `play()`；這段 `is_playing()` 是 False，跳過回「目前沒有在播放」、點歌者離開與換歌單都停不到那首（照樣播出），換歌單時那首播完還會被接到新歌單尾巴一直循環；重播回的是等待中那首。空檔原本就有（抓資訊的幾秒），這次變長。
+- 選項：甲、`play()` 前再確認 `queue.current` 還是這首，並讓跳過、移除在空檔裡記一個旗標，等完就不播；乙、不改，空檔只有幾秒。建議甲：只動 `player.py` 與跳過按鈕，換歌單把舊歌接進新歌單那種會一直留著。
+
 **仍有效的規則與坑**
+- 不寫死 YouTube 用戶端（`player_client`）：哪幾種拿得到有下載網址的格式由 YouTube 決定、會變，yt-dlp 每版跟著換預設（12-20 是有 JS 執行環境時 `tv_samsung, visionos`、沒有時只剩 `visionos`）。點歌抓不到時先在容器跑 `python -m yt_dlp -v --simulate <網址>`，看 `JS runtimes` 與哪個用戶端被跳過。
+- 映像要有 deno（requirements 的 `yt-dlp[default,deno]`）：沒有 JS 執行環境，yt-dlp 只剩一種用戶端，YouTube 一改那一種就全壞。yt-dlp 只在重建映像時更新。
+- 交給 ffmpeg 的串流網址要等到格式的 `available_at`（YouTube 的片頭廣告時間，約 5 秒；`YTDLSource.extract_stream`）：之前任何請求都回 403，ffmpeg 一開就結束、那首被跳過。yt-dlp 自己的下載器會等，所以下載快取不受影響，只有串流會壞。
+- 重建 discord-bot 映像會把所有套件升到最新：舊映像先 `docker tag` 留著退回，用新映像開臨時容器（程式掛載、不連網路）跑完整測試、另開一個連網的跑點歌實測，都過了才重啟。
 - 等 discord.py 重連的時限不可短於 30 秒（它自己的連線逾時），短了會互搶。
 - 不要 `disconnect(force=True)` 再 `channel.connect()`：舊連線的 `_poll_voice_ws` 不會被取消，30 秒後會把新連線踢出頻道並拔掉登記（一次斷線掉兩次、丟兩首）。同一條連線 `connect()` 會先取消它。不要碰私有的 `_runner`。
 - 斷線中止播放時 discord.py 不給錯誤，只能看 `after` 當下 `is_connected()` 分辨播完或被打斷。
@@ -2006,11 +2015,11 @@ history: dev/community/music.md
 - 卡住時不重啟的解法：面板按「跳過」（它會 `stop()`，清掉殘留）。修好後不該再需要。
 
 **待做**
-- [ ] 重新記一份 `docker/discord_bot/constraints.txt`（11-30 已重建 discord-bot 與 search-mcp，容器裡是 davey 0.1.7、聽得到；檔案還記著 0.1.6）。
 - [ ] discord.py 發布支援 davey 0.2 的版本後，拿掉 requirements 的上限。
 - [ ] `/pause`、`/resume` 按鈕。
 - [ ] 快取空間管理（LRU、磁碟用量監控）。
 - [ ] 歷史播放紀錄、點歌統計。
+- [ ] 歌單裡讀不到的影片每次播到都重抓一次（一部私人影片、一部被版權方封鎖，log 每天各幾行）：要不要記下來跳過，或請群主從 YouTube 歌單拿掉。建議群主直接從歌單拿掉，程式不改。
 - [ ] DAVE 加速：等 discord.py 後續版本。
 - [ ] 暫緩：面板改用 `PanelBumper`。面板訊息在記憶體、按鈕就地 edit、啟動時自己清理；要搬得先把面板 id 移出 `settings/runtime/music.json`，上線那次會留一則舊面板要手動刪。
 
