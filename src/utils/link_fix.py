@@ -1,11 +1,11 @@
 """把貼到 Discord 播不了的影片連結換成能播的網址（X、bilibili），並先確認替代網址真的做得出預覽。
 
-架構定位：基礎層（`utils`），只用標準庫、aiohttp 與 `utils.safe_fetch`，不碰 Discord。
+架構定位：基礎層（`utils`），只用標準庫、aiohttp、`utils.safe_fetch` 與 `utils.owner_alerts`，不碰 Discord。
   - 上層（誰呼叫）：轉貼流程 `services.relay.link_repost`（挑網址、組轉貼內文）；給模型看 X 貼文的
     `llm.preprocess.tweet_context`（`fetch_tweet`、`tweet_ids`）；收圖的 `llm.preprocess.vision_image`
     （`TWEET_LINK_RE` 認出 X 貼文的嵌入）；組聊天行的 `llm.preprocess.chat_line`（`is_repost_text` 認出自動轉貼、
-    `TWEET_LINK_RE` 在等預覽時跳過 X 連結）。
-  - 下層（呼叫誰）：X 的 syndication CDN（查貼文類型）、替代網址本身（預檢）。
+    `TWEET_LINK_RE` 在等預覽時跳過 X 連結）；狀態面板 `commands.admin_status`（`lookup_health`、`probe_lookup`）。
+  - 下層（呼叫誰）：X 的 syndication CDN（查貼文類型）、替代網址本身（預檢）、`utils.owner_alerts`（查詢連續問不到時通知群主）。
 
 介面：
 - `RULES`：每個平台一條 `LinkRule`（認哪種網址、換成哪些替代網址、轉之前的判斷 `Verdict`：不轉、轉、限制級）。
@@ -17,6 +17,9 @@
 - `probe_preview(session, url)`：用 Discord 爬蟲的身分抓一次，做不做得出影片或圖片預覽（頁面標籤或 Mastodon 相容 API）。
 - `fetch_tweet(session, tweet_id)`、`tweet_ids(text)`：查 X 貼文；查詢要帶的 `get_token(tweet_id)`、
   `tweet_signature(tweet_id)`。
+- `lookup_health()` → `LookupHealth`：查詢最近問不問得到（只讀記下的）；`probe_lookup()`：實際問一篇固定的公開貼文
+  （狀態面板的重測）；`ALERT_KIND`、`ALERT_KEY`、`LOOKUP_ALERT_AFTER`：通知群主的種類、key 與門檻；
+  `reset_lookup_health()`：清掉記下的現況（測試用）。
 
 規則：
 - 流程不分平台：認網址、組替代網址、轉之前的判斷、預檢、認自動轉貼都照 `RULES` 跑。加一個平台＝加一條 `LinkRule`
@@ -36,6 +39,9 @@
   查詢逾時、5xx、被拒（4xx）、怪回應照轉（fail-open），反正還有預檢把關。
 - 查詢照 X 官方嵌入頁的請求送：查詢參數帶 token 與照貼文編號算的簽章，標頭的來源寫嵌入頁的網域；不帶簽章回 403。
   這不是公開給程式用的介面，X 換規則時所有貼文會一起查不到；被拒記 WARNING。
+- 查詢整個壞掉時每一篇都照轉、不出錯，只記 log 沒人會發現：上一次問到確定答案（有內容、限制級、不存在）之後，
+  連續 `LOOKUP_ALERT_AFTER` 篇不同的貼文問不到就通知群主，再問到一篇就重算、講一行恢復了。同一篇重複問只算一篇
+  （插話每一輪都會再問），WARNING 也只記第一次。警報只在跨過門檻時發一次、不每小時重送：之後的現況看狀態面板。
 - fixupx 的頁面標籤只有標題，影片放在 Mastodon 相容的 API：頁面上的 `application/activity+json` 連結指出貼文 id，
   Discord 讀的是 `/api/v1/statuses/<id>` 的 `media_attachments`。預檢照 Discord 的讀法，標籤沒有就讀那份。
 - bilibili 自家 API 對伺服器回 412（風控），不能先查；`/video/BV…` 一定是影片，只靠預檢。
@@ -55,12 +61,14 @@ import json
 import logging
 import math
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+from utils import owner_alerts
 from utils.safe_fetch import fetch, public_only_session
 
 logger = logging.getLogger(__name__)
@@ -100,6 +108,18 @@ _SYNDICATION_TIMEOUT = 8  # 秒；查不到就走 fail-open，不要卡太久
 _EMBED_ORIGIN = "https://platform.twitter.com"
 #: 查詢被拒時 log 記回應開頭這麼多
 _REFUSAL_HEAD_BYTES = 200
+
+#: 查詢連續問不到時群主通知的種類與 key（狀態面板「X 貼文查詢」那一項）
+ALERT_KIND = "tweet_lookup"
+ALERT_KEY = "lookup"
+#: 連續幾篇不同的貼文問不到才通知群主：一兩篇可能是那幾篇自己的問題
+LOOKUP_ALERT_AFTER = 3
+#: 重測時問的那一篇：很早的公開貼文，一直都在
+PROBE_TWEET_ID = "20"
+#: 問不到的貼文最多記幾篇（只拿來認「這一篇問過了」；篇數另外算）
+_FAILED_KEEP = 200
+#: 記時刻用的時鐘（測試換掉）
+_now = time.time
 
 #: 預檢用的 UA：跟 Discord 抓預覽時一樣，替代服務才會回預覽頁
 DISCORDBOT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
@@ -455,16 +475,84 @@ def tweet_ids(text: str) -> list[str]:
     return list(dict.fromkeys(m.group("id") for m in TWEET_LINK_RE.finditer(text or "")))
 
 
-async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
-    """查 syndication CDN 取單則貼文。回傳 `(狀態, 資料)`，狀態是：
+class _Lookup(NamedTuple):
+    """問一次查詢服務的結果。`reason` 只在問不到（unknown）時有字，給群主看；`detail` 是多記進 log 的細節。"""
 
-        "ok"         → 有貼文主體，資料是 CDN 回的 dict（內文、作者、mediaDetails…）
-        "restricted" → 限制級：tombstone 是空的（X 不給沒登入的人看），存在但查不到內容
-        "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（作者刪了這類，確定不存在）
-        "unknown"    → 逾時 / 5xx / 被拒（4xx）/ 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
+    status: str
+    data: dict | None = None
+    reason: str = ""
+    detail: str = ""
 
-    判斷要不要轉（`_classify_tweet`）與給 AI 看的貼文內容（`llm.preprocess.tweet_context`）共用這支。
-    """
+
+@dataclass(frozen=True)
+class LookupHealth:
+    """查詢服務的現況：上一次問到確定答案之後，有幾篇問不到。"""
+
+    asked: bool = False                  # 這個行程問過貼文沒
+    failed: int = 0                      # 問不到的有幾篇（同一篇只算一次）
+    reason: str = ""                     # 最後一次問不到的原因
+    failed_since: float | None = None    # 這一串問不到從什麼時候開始
+    answered_at: float | None = None     # 最近一次問到確定答案的時刻
+
+
+_health = LookupHealth()
+#: 上一次問到確定答案之後問不到的貼文（認「這一篇問過了」）；只在 event loop 上讀寫
+_failed_ids: dict[str, None] = {}
+
+
+def lookup_health() -> LookupHealth:
+    """查詢服務的現況；只讀記下的，不連網。"""
+    return _health
+
+
+def reset_lookup_health() -> None:
+    """清掉記下的現況（測試用）。"""
+    global _health
+    _health = LookupHealth()
+    _failed_ids.clear()
+
+
+def _alert_text(health: LookupHealth) -> str:
+    # 明確被拒是簽章或來源不被接受；其他（逾時、5xx、被限流、怪回應）多半自己會好
+    refused = health.reason.startswith("HTTP 4") and health.reason != "HTTP 429"
+    cause = ("多半是 X 改了查詢的規則，要更新簽章的算法（utils/link_fix.py 的 tweet_signature）。" if refused
+             else "多半是網路或 X 那邊一時的問題，問得到之後會再通知。")
+    return (f"X 貼文查詢連續 {health.failed} 篇查不到，最後一次的原因：{health.reason}。"
+            "查不到的期間認不出限制級貼文，一般頻道的轉貼不會包暴雷；模型看不到貼文內容，只看到連結。" + cause)
+
+
+def _recovered_text(before: LookupHealth) -> str:
+    was = f"；之前連續 {before.failed} 篇查不到（最後一次：{before.reason}）" if before.failed else ""
+    return f"X 貼文查詢恢復了，剛剛有一篇問到了{was}。"
+
+
+def _note_lookup(tweet_id: str, result: _Lookup, *, announce: bool = True) -> None:
+    """記這一次問到沒：問不到的累計到門檻就通知群主，問到確定答案就重算、警報還在的話講一行恢復了
+    （`announce=False` 不講：重測的人自己看得到結果）。"""
+    global _health
+    if result.status != "unknown":
+        before = _health
+        _health = LookupHealth(asked=True, answered_at=_now())
+        _failed_ids.clear()
+        if announce and owner_alerts.is_active(ALERT_KIND, ALERT_KEY):
+            owner_alerts.inform(ALERT_KIND, ALERT_KEY, _recovered_text(before))
+        return
+    first = tweet_id not in _failed_ids
+    # 同一篇會被問很多次（插話每一輪）：只有第一次記 WARNING，壞掉的那幾天 log 才不會被洗掉
+    logger.log(logging.WARNING if first else logging.DEBUG, "查詢 tweet %s 問不到（%s）%s",
+               tweet_id, result.reason, f"：{result.detail}" if result.detail else "")
+    _failed_ids[tweet_id] = None
+    if len(_failed_ids) > _FAILED_KEEP:
+        del _failed_ids[next(iter(_failed_ids))]
+    _health = replace(_health, asked=True, failed=_health.failed + (1 if first else 0), reason=result.reason,
+                      failed_since=_health.failed_since if _health.failed_since is not None else _now())
+    # 警報還在就不再發：壞著的期間每小時重送一則沒有幫助
+    if _health.failed >= LOOKUP_ALERT_AFTER and not owner_alerts.is_active(ALERT_KIND, ALERT_KEY):
+        owner_alerts.emit(ALERT_KIND, ALERT_KEY, _alert_text(_health))
+
+
+async def _lookup_tweet(session, tweet_id: str) -> _Lookup:
+    """問一次查詢服務，不記現況。狀態的意思見 `fetch_tweet`。"""
     import aiohttp
 
     query = {"id": tweet_id, "lang": "en", "token": get_token(tweet_id), **tweet_signature(tweet_id)}
@@ -474,42 +562,71 @@ async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
         timeout = aiohttp.ClientTimeout(total=_SYNDICATION_TIMEOUT)
         async with session.get(url, timeout=timeout, headers=headers) as resp:
             if resp.status == 404:
-                return "not_found", None
+                return _Lookup("not_found")
             if resp.status >= 500:
-                return "unknown", None
+                return _Lookup("unknown", reason=f"HTTP {resp.status}")
             if resp.status != 200:
-                # 被拒：簽章或來源不對時每一篇都這樣，要在 log 看得到
+                # 被拒：簽章或來源不對時每一篇都這樣，回應開頭記進 log
                 head = (await resp.content.read(_REFUSAL_HEAD_BYTES)).decode("utf-8", errors="replace")
-                logger.warning("查詢 tweet %s 被拒（HTTP %s），視為服務問題（fail-open）：%s",
-                               tweet_id, resp.status, " ".join(head.split()))
-                return "unknown", None
+                return _Lookup("unknown", reason=f"HTTP {resp.status}", detail=" ".join(head.split()))
 
             try:
                 data = await resp.json(content_type=None)
             except Exception:
                 # 空 body / 非 JSON（常見於被限流）→ 當服務問題，fail-open。
-                return "unknown", None
+                return _Lookup("unknown", reason="回應不是 JSON")
 
             if not isinstance(data, dict) or not data:
-                return "unknown", None
+                return _Lookup("unknown", reason="回應沒有貼文內容")
 
             if data.get("__typename") == "TweetTombstone" or "tombstone" in data:
                 # 限制級的 tombstone 是空的；刪掉的會帶一段說明文字
                 if data.get("tombstone") == {}:
-                    return "restricted", None
-                return "not_found", None
+                    return _Lookup("restricted")
+                return _Lookup("not_found")
 
             # 沒有任何貼文主體欄位（例如限流回 {}）→ 視為服務問題，fail-open。
             if not any(k in data for k in ("mediaDetails", "text", "id_str")):
-                return "unknown", None
+                return _Lookup("unknown", reason="回應沒有貼文內容")
 
-            return "ok", data
+            return _Lookup("ok", data)
     except asyncio.TimeoutError:
-        logger.warning("查詢 tweet %s 逾時，視為服務問題（fail-open）", tweet_id)
-        return "unknown", None
+        return _Lookup("unknown", reason="逾時")
     except Exception as exc:
-        logger.warning("查詢 tweet %s 失敗，視為服務問題（fail-open）：%s", tweet_id, exc)
-        return "unknown", None
+        return _Lookup("unknown", reason=type(exc).__name__, detail=str(exc))
+
+
+async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
+    """查 syndication CDN 取單則貼文。回傳 `(狀態, 資料)`，狀態是：
+
+        "ok"         → 有貼文主體，資料是 CDN 回的 dict（內文、作者、mediaDetails…）
+        "restricted" → 限制級：tombstone 是空的（X 不給沒登入的人看），存在但查不到內容
+        "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（作者刪了這類，確定不存在）
+        "unknown"    → 逾時 / 5xx / 被拒（4xx）/ 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
+
+    判斷要不要轉（`_classify_tweet`）與給 AI 看的貼文內容（`llm.preprocess.tweet_context`）共用這支。
+    每次的結果記進現況（`lookup_health`），連續問不到會通知群主。
+    """
+    result = await _lookup_tweet(session, tweet_id)
+    _note_lookup(tweet_id, result)
+    return result.status, result.data
+
+
+async def probe_lookup(session=None) -> tuple[bool, str]:
+    """實際問一篇固定的公開貼文（狀態面板的重測），回 `(問到內容沒, 問不到的原因)`。結果照樣記進現況。"""
+    own_session = session is None
+    if own_session:
+        session = public_only_session()
+    try:
+        result = await _lookup_tweet(session, PROBE_TWEET_ID)
+    finally:
+        if own_session:
+            await session.close()
+    if result.status not in ("ok", "unknown"):
+        # 這一篇是公開的：被說成限制級或不存在，查詢服務的回答就不能信
+        result = _Lookup("unknown", reason=f"公開貼文被回成 {result.status}")
+    _note_lookup(PROBE_TWEET_ID, result, announce=False)
+    return result.status == "ok", result.reason
 
 
 async def _classify_tweet(session, tweet_id: str) -> str:

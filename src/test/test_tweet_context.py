@@ -7,6 +7,7 @@
   - 同一篇一小時內不重查；查不到就什麼都不加
   - 查貼文要自己帶 User-Agent：共用的連線不帶，CDN 會回 400（轉 fixupx 前判斷是不是影片也用這個查詢）
   - 查詢帶 token 與照編號算的簽章、來源寫官方嵌入頁；兩個算法的結果跟 JS 一字不差（錯一個字就被拒），被拒要記 log
+  - 連續 3 篇不同的貼文問不到就通知群主一次，問到一篇就重算、講一行恢復了；同一篇重複問只算一篇、log 只記第一次
   - 限制級（空的 tombstone）跟刪掉的、不存在的分開：限制級還要交給預檢判斷轉不轉
 
 插話與 /askai 的接法在 test_external_emoji、test_ambient_pass_flow、test_askai_flow 照行為測。查貼文是假的。
@@ -28,7 +29,7 @@ if SRC_DIR not in sys.path:
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.preprocess import tweet_context as tc  # noqa: E402
-from utils import link_fix  # noqa: E402
+from utils import link_fix, owner_alerts  # noqa: E402
 
 VIDEO = {
     "id_str": "2105701577407205513",
@@ -54,6 +55,8 @@ class _Resp:
         return self._body if n < 0 else self._body[:n]
 
     async def json(self, content_type=None):
+        if isinstance(self._data, Exception):
+            raise self._data
         return self._data
 
     async def __aenter__(self):
@@ -64,14 +67,29 @@ class _Resp:
 
 
 class _Session:
-    """假的連線：每次 get 都回同一個狀態碼與 JSON（`body` 是被拒時的回應原文），記下這次的網址與標頭。"""
+    """假的連線：每次 get 都回同一個狀態碼與 JSON（`data` 給例外就是讀 JSON 時丟它；`body` 是被拒時的回應原文；
+    `error` 給了就是連線時丟它），記下這次的網址與標頭。"""
 
-    def __init__(self, status, data, body=b""):
-        self.status, self.data, self.body = status, data, body
+    def __init__(self, status, data, body=b"", error=None):
+        self.status, self.data, self.body, self.error = status, data, body, error
+        self.close = mock.AsyncMock()
 
     def get(self, url, timeout=None, headers=None):
         self.url, self.headers = url, headers
+        if self.error is not None:
+            raise self.error
         return _Resp(self.status, self.data, self.body)
+
+
+REFUSED = dict(status=403, data={"error": "Forbidden."}, body=b'{"error":"Forbidden."}')
+RESTRICTED = {"__typename": "TweetTombstone", "tombstone": {}}
+
+
+def _isolate_lookup_state(case):
+    """查詢的現況與群主警報都記在行程裡：會餵問不到的測試前後清掉，不漏到別的測試。"""
+    for reset in (link_fix.reset_lookup_health, owner_alerts.reset):
+        reset()
+        case.addCleanup(reset)
 
 
 # node 跑 react-tweet 的 getToken、getSignature 算出來的：編號 → (token, 簽章參數照送出的順序)。
@@ -112,6 +130,9 @@ class ClassifyStillWorksTests(unittest.TestCase):
     """轉 fixupx 前的影片判斷（_classify_tweet）跟展開給模型看共用 fetch_tweet：
     判斷要分得對，查貼文要自己帶 User-Agent。"""
 
+    def setUp(self):
+        _isolate_lookup_state(self)
+
     def classify(self, status, data):
         return asyncio.run(link_fix._classify_tweet(_Session(status, data), "1"))
 
@@ -143,6 +164,9 @@ class ClassifyStillWorksTests(unittest.TestCase):
 
 class LookupRequestTests(unittest.TestCase):
     """查詢照 X 官方嵌入頁的請求送：token、簽章、來源。簽章與 token 要跟 JS 算的整串相同。"""
+
+    def setUp(self):
+        _isolate_lookup_state(self)
 
     def test_signature_and_token_match_the_js_output(self):
         for tweet_id, (token, signature) in JS_SAMPLES.items():
@@ -187,9 +211,157 @@ class LookupRequestTests(unittest.TestCase):
             with self.subTest(status=status):
                 session = _Session(status, {"error": "Forbidden."}, body=b'{"error":"Forbidden."}')
                 with self.assertLogs("utils.link_fix", level="WARNING") as logs:
-                    self.assertEqual(asyncio.run(link_fix.fetch_tweet(session, "20")), ("unknown", None))
+                    self.assertEqual(asyncio.run(link_fix.fetch_tweet(session, str(status))), ("unknown", None))
                 self.assertIn(str(status), logs.output[0])
                 self.assertIn("Forbidden.", logs.output[0])
+
+
+class LookupHealthTests(unittest.TestCase):
+    """查詢連續問不到要讓群主知道：整個壞掉時每一篇都照轉、不出錯，只記 log 沒人會發現。"""
+
+    def setUp(self):
+        _isolate_lookup_state(self)
+        self.sent = []
+        owner_alerts.set_listener(self.sent.append)
+
+    def ask(self, tweet_id, status=200, data=None, **more):
+        return asyncio.run(link_fix.fetch_tweet(_Session(status, data, **more), tweet_id))[0]
+
+    def refuse(self, *tweet_ids):
+        for tweet_id in tweet_ids:
+            self.assertEqual(self.ask(tweet_id, **REFUSED), "unknown")
+
+    def alerts(self):
+        return [alert for alert in self.sent if alert.severity != "info"]
+
+    def notices(self):
+        return [alert.text for alert in self.sent if alert.severity == "info"]
+
+    def test_three_different_posts_in_a_row_tell_the_owner_once(self):
+        self.refuse("1", "2")
+        self.assertEqual(self.alerts(), [])
+        self.assertEqual(link_fix.lookup_health().failed, 2)
+        self.refuse("3")
+        (alert,) = self.alerts()
+        self.assertEqual((alert.kind, alert.key), (link_fix.ALERT_KIND, link_fix.ALERT_KEY))
+        for word in ("3 篇", "HTTP 403", "限制級", "模型看不到貼文內容", "簽章"):
+            self.assertIn(word, alert.text)
+        # 過了群主通知「同一把一小時只送一次」的時間也一樣不重送
+        later = owner_alerts._clock() + 2 * owner_alerts.RESEND_SECONDS
+        with mock.patch.object(owner_alerts, "_clock", lambda: later):
+            self.refuse("4", "5")
+        self.assertEqual(len(self.alerts()), 1, "壞著的期間不重送，現況看狀態面板")
+        self.assertEqual(link_fix.lookup_health().failed, 5)
+
+    def test_the_same_post_asked_again_counts_once_and_warns_once(self):
+        """插話每一輪都會再問同一篇：算成好幾篇會誤報，每次都記 WARNING 會把 log 洗掉。"""
+        with self.assertLogs("utils.link_fix", level="DEBUG") as logs:
+            self.refuse("1", "1", "1")
+        self.assertEqual([record.levelname for record in logs.records], ["WARNING", "DEBUG", "DEBUG"])
+        self.assertEqual(link_fix.lookup_health().failed, 1)
+        self.refuse("2", "2")
+        self.assertEqual(self.alerts(), [])
+
+    def test_any_definite_answer_starts_the_count_over(self):
+        answers = {"有內容": dict(data=VIDEO), "限制級": dict(data=RESTRICTED), "不存在": dict(status=404)}
+        for label, answer in answers.items():
+            with self.subTest(answer=label):
+                link_fix.reset_lookup_health()
+                self.refuse("1", "2")
+                self.ask("9", **answer)
+                self.assertEqual(link_fix.lookup_health().failed, 0)
+                self.refuse("1", "3")
+                self.assertEqual(link_fix.lookup_health().failed, 2, "之前問不到的那一篇又問不到，也是重新算的一篇")
+                self.assertEqual(self.alerts(), [], "中間問到過，後面兩篇是重新算的")
+
+    def test_recovery_clears_the_alert_and_says_so(self):
+        self.refuse("1", "2", "3")
+        self.assertTrue(owner_alerts.is_active(link_fix.ALERT_KIND, link_fix.ALERT_KEY))
+        self.assertEqual(self.ask("9", data=VIDEO), "ok")
+        (notice,) = self.notices()
+        for word in ("恢復", "3 篇", "HTTP 403"):
+            self.assertIn(word, notice)
+        self.assertFalse(owner_alerts.is_active(link_fix.ALERT_KIND, link_fix.ALERT_KEY))
+        self.ask("10", data=VIDEO)
+        self.assertEqual(len(self.notices()), 1, "沒有警報時問到了不用講")
+        self.refuse("4", "5", "6")
+        self.assertEqual(len(self.alerts()), 2, "解除之後再壞要再講")
+
+    def test_reasons_are_words_the_owner_can_read(self):
+        cases = {
+            "HTTP 403": REFUSED,
+            "HTTP 503": dict(status=503),
+            "回應不是 JSON": dict(data=ValueError("Expecting value")),
+            "回應沒有貼文內容": dict(data={}),
+            "逾時": dict(error=asyncio.TimeoutError()),
+            "ConnectionResetError": dict(error=ConnectionResetError("reset by peer")),
+        }
+        for reason, answer in cases.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(self.ask("1", **answer), "unknown")
+                self.assertEqual(link_fix.lookup_health().reason, reason)
+
+    def test_the_alert_only_blames_the_signature_when_the_lookup_was_refused(self):
+        """逾時、被限流多半是一時的，不該叫群主去改算法。"""
+        passing = {"逾時": dict(error=asyncio.TimeoutError()), "HTTP 429": dict(status=429, data={}), "HTTP 503": dict(status=503)}
+        for reason, answer in passing.items():
+            with self.subTest(reason=reason):
+                _isolate_lookup_state(self)
+                owner_alerts.set_listener(self.sent.append)
+                self.sent.clear()
+                for tweet_id in ("1", "2", "3"):
+                    self.ask(tweet_id, **answer)
+                (alert,) = self.alerts()
+                self.assertIn(reason, alert.text)
+                self.assertNotIn("簽章", alert.text)
+                self.assertIn("一時", alert.text)
+
+    def test_health_remembers_when_the_failures_began_and_the_last_answer(self):
+        now = [1000.0]
+        with mock.patch.object(link_fix, "_now", lambda: now[0]):
+            self.assertEqual(link_fix.lookup_health(), link_fix.LookupHealth())
+            self.ask("9", data=VIDEO)
+            now[0] = 2000.0
+            self.refuse("1")
+            now[0] = 3000.0
+            self.refuse("2")
+            self.assertEqual(link_fix.lookup_health(), link_fix.LookupHealth(
+                asked=True, failed=2, reason="HTTP 403", failed_since=2000.0, answered_at=1000.0))
+            now[0] = 4000.0
+            self.ask("9", data=VIDEO)
+            self.assertEqual(link_fix.lookup_health(), link_fix.LookupHealth(asked=True, answered_at=4000.0))
+
+    def test_remembered_posts_are_capped_but_the_count_is_not(self):
+        """壞掉的期間問過的貼文只留最近幾篇（行程不重啟，不能一直長）；篇數照實累計。"""
+        with mock.patch.object(link_fix, "_FAILED_KEEP", 2):
+            self.refuse("1", "2", "3", "4")
+        self.assertEqual(list(link_fix._failed_ids), ["3", "4"])
+        self.assertEqual(link_fix.lookup_health().failed, 4)
+
+    def test_probe_asks_the_fixed_public_post(self):
+        session = _Session(200, VIDEO)
+        self.assertEqual(asyncio.run(link_fix.probe_lookup(session)), (True, ""))
+        self.assertIn(("id", link_fix.PROBE_TWEET_ID), parse_qsl(urlsplit(session.url).query))
+        self.assertEqual(asyncio.run(link_fix.probe_lookup(_Session(**REFUSED))), (False, "HTTP 403"))
+        self.assertEqual(link_fix.lookup_health().failed, 1, "重測問不到也記進現況")
+        ok, reason = asyncio.run(link_fix.probe_lookup(_Session(200, RESTRICTED)))
+        self.assertFalse(ok, "那一篇是公開的：被說成限制級不算問到")
+        self.assertIn("restricted", reason)
+
+    def test_probe_opens_and_closes_its_own_public_only_session(self):
+        for answer in (dict(status=200, data=VIDEO), REFUSED):
+            with self.subTest(status=answer["status"]):
+                session = _Session(**answer)
+                with mock.patch.object(link_fix, "public_only_session", return_value=session):
+                    asyncio.run(link_fix.probe_lookup())
+                session.close.assert_awaited_once()
+
+    def test_a_successful_probe_clears_the_count_without_a_second_notice(self):
+        """重測的人自己看得到結果；警報由重測那邊（`owner_alerts.retest`）解除。"""
+        self.refuse("1", "2", "3")
+        self.assertEqual(asyncio.run(link_fix.probe_lookup(_Session(200, VIDEO))), (True, ""))
+        self.assertEqual(link_fix.lookup_health().failed, 0)
+        self.assertEqual(self.notices(), [])
 
 
 class DescribeTests(unittest.TestCase):

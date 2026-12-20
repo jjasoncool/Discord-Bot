@@ -7,7 +7,7 @@
   - 只有群主按得了；補跑 04:00 維護先確認，已經有一輪在跑就不再開
   - 備份紅了私訊群主一次（還紅著不再送），回到綠解除
 
-同檔另有各項的判準：Discord 權限、爬蟲、Claude API 與預算、轉送與做檔、AI 插話、夜間資料庫、別人的伺服器。
+同檔另有各項的判準：Discord 權限、爬蟲、Claude API 與預算、轉送與做檔、AI 插話、X 貼文查詢、夜間資料庫、別人的伺服器。
 bot、各項的現況與給群主的私訊都是假的。
 """
 import json
@@ -35,7 +35,7 @@ from commands import admin_status
 from llm.retrievers.images.reader import OcrWatch
 from settings import channel_registry
 from settings.channel_registry import ChannelSetting
-from utils import owner_alerts
+from utils import link_fix, owner_alerts
 from utils.discord_content import layout_text
 from sys_settings.llm_settings import ClaudeDocuments
 from sys_settings.time_settings import APP_TZ
@@ -162,7 +162,7 @@ class RenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("owner:status:collapse", ids)
         for action in ("refresh1", "all1", "details1", "maintenance1"):
             self.assertIn(f"owner:status:{action}", ids, "按鈕記得面板是展開的")
-        self.assertIn("owner:panel:1:lemonade:*", ids, "放得下的前幾項帶重測按鈕、記得面板是展開的")
+        self.assertIn("owner:panel:1:web_search:*", ids, "放得下的前幾項帶重測按鈕、記得面板是展開的")
         self.assertEqual(view.children[0].accent_colour, discord.Color.green())
         components = view.to_components()
         self.assertLessEqual(view._total_children, 40)
@@ -1204,6 +1204,113 @@ class AmbientStatusTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(found=found), mock.patch.object(admin_status.ambient_reply, "probe_generation",
                                                               mock.AsyncMock(return_value=found)):
                 self.assertEqual(found, await admin_status.ambient_retest(None, "generate"), "沒測到要照實交回，不寫成還是壞")
+
+
+class TweetLookupStatusTests(unittest.IsolatedAsyncioTestCase):
+    """X 貼文查詢那一項：查詢整個壞掉時轉貼照轉、不出錯，要在面板上看得到；重測實際問一篇公開貼文。"""
+
+    KIND = link_fix.ALERT_KIND
+
+    def setUp(self):
+        for reset in (owner_alerts.reset, link_fix.reset_lookup_health):
+            reset()
+            self.addCleanup(reset)
+        self.sent = []
+        owner_alerts.set_listener(self.sent.append)
+
+    def recorded(self, **health):
+        return mock.patch.object(link_fix, "lookup_health", lambda: link_fix.LookupHealth(**health))
+
+    @staticmethod
+    def lookup(answer):
+        """`link_fix` 問查詢服務的那一步換成固定的結果（不連網）。"""
+        return mock.patch.object(link_fix, "_lookup_tweet", mock.AsyncMock(return_value=link_fix._Lookup(*answer)))
+
+    async def refuse(self, *tweet_ids):
+        with self.lookup(("unknown", None, "HTTP 403")):
+            for tweet_id in tweet_ids:
+                await link_fix.fetch_tweet(None, tweet_id)
+
+    def test_registered_with_a_retest_and_listed_on_the_panel(self):
+        self.assertIn(self.KIND, admin_status.KIND_ORDER)
+        admin_status.register_kinds(SimpleNamespace())
+        spec = {s.kind: s for s in owner_alerts.kinds()}[self.KIND]
+        self.assertEqual("X 貼文查詢", spec.title)
+        self.assertIsNotNone(spec.retest)
+
+    def test_nothing_asked_yet_and_a_recent_answer_are_green(self):
+        with self.recorded():
+            status = admin_status.tweet_lookup_status(None)
+        self.assertEqual("ok", status.level)
+        self.assertIn("還沒查過", status.text)
+        with self.recorded(asked=True, answered_at=time.time() - 300):
+            status = admin_status.tweet_lookup_status(None)
+        self.assertEqual("ok", status.level)
+        self.assertIn("5 分鐘前", status.text)
+
+    def test_failures_below_the_alert_threshold_are_yellow_with_the_reason(self):
+        with self.recorded(asked=True, failed=link_fix.LOOKUP_ALERT_AFTER - 1, reason="HTTP 403",
+                           failed_since=time.time() - 2.5 * 3600):
+            status = admin_status.tweet_lookup_status(None)
+        self.assertEqual("watch", status.level)
+        for word in ("2.5 小時前起", f"{link_fix.LOOKUP_ALERT_AFTER - 1} 篇", "HTTP 403", "限制級"):
+            self.assertIn(word, status.text)
+
+    def test_failures_at_the_threshold_are_red(self):
+        with self.recorded(asked=True, failed=link_fix.LOOKUP_ALERT_AFTER, reason="逾時", failed_since=time.time() - 60):
+            status = admin_status.tweet_lookup_status(None)
+        self.assertEqual("alert", status.level)
+        self.assertIn("逾時", status.text)
+
+    async def test_the_row_follows_what_the_lookups_recorded(self):
+        """不替換 `link_fix` 記的現況：查詢真的問不到幾篇，面板那一列就照著變。"""
+        admin_status.register_kinds(SimpleNamespace())
+        self.assertEqual("ok", (await owner_alerts.status_of(self.KIND)).level)
+        await self.refuse("1", "2")
+        status = await owner_alerts.status_of(self.KIND)
+        self.assertEqual("watch", status.level)
+        self.assertIn("2 篇", status.text)
+        await self.refuse("3")
+        self.assertEqual("alert", (await owner_alerts.status_of(self.KIND)).level)
+        with self.lookup(("ok", {"id_str": "9"})):
+            await link_fix.fetch_tweet(None, "9")
+        self.assertEqual("ok", (await owner_alerts.status_of(self.KIND)).level)
+
+    async def test_the_retest_reports_what_the_probe_found(self):
+        with mock.patch.object(link_fix, "probe_lookup", mock.AsyncMock(return_value=(True, ""))):
+            result = await admin_status.tweet_lookup_retest(None, "*")
+        self.assertTrue(result.ok)
+        self.assertIn(link_fix.PROBE_TWEET_ID, result.text)
+        with mock.patch.object(link_fix, "probe_lookup", mock.AsyncMock(return_value=(False, "HTTP 403"))):
+            result = await admin_status.tweet_lookup_retest(None, "*")
+        self.assertFalse(result.ok or result.untested)
+        self.assertIn("HTTP 403", result.text)
+
+    async def test_a_retest_that_gets_an_answer_clears_the_alert_without_another_message(self):
+        """重測成功：警報解除、那一列回到綠；結果由重測那邊顯示，不另外私訊一行恢復了。"""
+        admin_status.register_kinds(SimpleNamespace())
+        await self.refuse("1", "2", "3")
+        self.assertTrue(owner_alerts.is_active(self.KIND, link_fix.ALERT_KEY))
+        session = SimpleNamespace(close=mock.AsyncMock())
+        with self.lookup(("ok", {"id_str": "20"})) as asked, \
+                mock.patch.object(link_fix, "public_only_session", return_value=session):
+            result = await owner_alerts.retest(self.KIND, link_fix.ALERT_KEY)
+        self.assertTrue(result.ok)
+        asked.assert_awaited_once_with(session, link_fix.PROBE_TWEET_ID)
+        session.close.assert_awaited_once()
+        self.assertFalse(owner_alerts.is_active(self.KIND, link_fix.ALERT_KEY))
+        self.assertEqual("ok", (await owner_alerts.status_of(self.KIND)).level)
+        self.assertEqual([alert.severity for alert in self.sent], ["error"], "只有當初那一則警報，沒有多一行通知")
+
+    async def test_a_retest_that_still_fails_keeps_the_alert(self):
+        admin_status.register_kinds(SimpleNamespace())
+        await self.refuse("1", "2", "3")
+        session = SimpleNamespace(close=mock.AsyncMock())
+        with self.lookup(("unknown", None, "HTTP 403")), mock.patch.object(link_fix, "public_only_session", return_value=session):
+            result = await owner_alerts.retest(self.KIND, link_fix.ALERT_KEY)
+        self.assertFalse(result.ok)
+        self.assertTrue(owner_alerts.is_active(self.KIND, link_fix.ALERT_KEY))
+        self.assertEqual(len(self.sent), 1, "還壞著：不再送一則")
 
 
 class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
