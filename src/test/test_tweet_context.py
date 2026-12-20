@@ -6,16 +6,20 @@
   - 給模型的說明有作者、內文、影片秒數或圖片張數、敏感標記；影片只附縮圖，圖片每篇最多 2 張
   - 同一篇一小時內不重查；查不到就什麼都不加
   - 查貼文要自己帶 User-Agent：共用的連線不帶，CDN 會回 400（轉 fixupx 前判斷是不是影片也用這個查詢）
+  - 查詢帶 token 與照編號算的簽章、來源寫官方嵌入頁；兩個算法的結果跟 JS 一字不差（錯一個字就被拒），被拒要記 log
   - 限制級（空的 tombstone）跟刪掉的、不存在的分開：限制級還要交給預檢判斷轉不轉
 
 插話與 /askai 的接法在 test_external_emoji、test_ambient_pass_flow、test_askai_flow 照行為測。查貼文是假的。
 """
 
 import asyncio
+import math
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import parse_qsl, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(HERE)
@@ -42,8 +46,12 @@ PHOTOS = {
 
 
 class _Resp:
-    def __init__(self, status, data):
-        self.status, self._data = status, data
+    def __init__(self, status, data, body=b""):
+        self.status, self._data, self._body = status, data, body
+        self.content = SimpleNamespace(read=self._read)
+
+    async def _read(self, n=-1):
+        return self._body if n < 0 else self._body[:n]
 
     async def json(self, content_type=None):
         return self._data
@@ -56,14 +64,41 @@ class _Resp:
 
 
 class _Session:
-    """假的連線：每次 get 都回同一個狀態碼與 JSON，記下這次帶的標頭。"""
+    """假的連線：每次 get 都回同一個狀態碼與 JSON（`body` 是被拒時的回應原文），記下這次的網址與標頭。"""
 
-    def __init__(self, status, data):
-        self.status, self.data = status, data
+    def __init__(self, status, data, body=b""):
+        self.status, self.data, self.body = status, data, body
 
     def get(self, url, timeout=None, headers=None):
-        self.headers = headers
-        return _Resp(self.status, self.data)
+        self.url, self.headers = url, headers
+        return _Resp(self.status, self.data, self.body)
+
+
+# node 跑 react-tweet 的 getToken、getSignature 算出來的：編號 → (token, 簽章參數照送出的順序)。
+# 前三組實際送過、查詢服務有回答；其餘是邊界：名稱是整數的排最前面、乘出來用指數寫法、切下來全是 0 或帶小數點、乘到 0。
+JS_SAMPLES = {
+    "20": ("6dq1a2xwd93", (
+        ("ze8mfk", "k88uky2gg23"), ("j1ghe1", "l489jzjbkh2l"), ("pyx60j", "68a70akmheav"), ("cs3zr6", "p84s16ahxl7f"),
+        ("fakayn", "21k8d1xsh8oz"), ("04bfdv", "268jflo5t1gs"), ("vntql1", "2f8yq440qrk8"))),
+    "2134672674769297528": ("56a9si3kzur", (
+        ("u7iy57", "1sst81z1hfj8"), ("coi33m", "cgqob8deye2g"), ("at0ls9", "5i5i8clfrpzp"), ("zrbcer", "3t8o8eqxtrc2"),
+        ("mlm6ti", "144ce8uwxx1w"))),
+    "2131801632358945248": ("561931i9y8h", (
+        ("p72l9f", "13y8ukv970nz"), ("i2oi6i", "1308aibn1l0a"), ("gnt73u", "hzz6v8c2v0ct"), ("0po6on", "13ddx87g2uf5f"),
+        ("ncl1y9", "3n8y366145cd"), ("qsvoen", "opfjt88ponx"))),
+    "238": ("23xpf8delkv", (
+        ("639279", "c1a809r38eop"), ("e7t7fj", "4j6v85q3t85o"), ("xi2pbs", "4ez782k0ldfq"), ("2atuon", "fyd8ynujfcec"),
+        ("l1mh2n", "4j6v85q3t85o"), ("7ph59k", "25280y3nxqcw"), ("tiq2qg", "27h8zo7ryh4g"), ("tjtvq7", "20l8sze6bt1a"))),
+    "9223372036854775807": ("mcw2svce2ao", (
+        ("98dajx", "6781wsfc65lq"), ("3zlk8i", "tivj8uij7za"), ("0d3tws", "2cgoar8zack7"), ("71zbdr", "2eg4y8l4dxy9"),
+        ("n0lzk3", "k5v8rmxgpfvc"), ("98zy4n", "cq287wwsl3b6"))),
+    "10000000000000000000": ("o8nxcsgioad", (
+        ("neu1m4", "0"), ("85sd3i", "1280h76d6f94n"), ("c2zu6q", "0"), ("w1vz7f", "z86oug0apfad"),
+        ("jtf54j", "4m8tgv73zbwa"), ("ip5muc", "0"), ("qyo4gr", "7y8760rzuig"))),
+    "2175614302718133490": ("59uw6iabgd6", (
+        ("ji2wyg", "68a70akmheav"), ("8mzhu7", "6r9ph8x5uvc8"), ("7msk9b", "19t8c3n3dxus"), ("z73l46", "13uiywg8tukj"),
+        ("k9b878", "3aw0908jqfys"), ("fhhx91", "duu1py85akv6"), ("xzoifh", "0"), ("mm8p6m", "hz986xr5m35s"))),
+}
 
 
 class LinkRecognitionTests(unittest.TestCase):
@@ -104,6 +139,57 @@ class ClassifyStillWorksTests(unittest.TestCase):
         session = _Session(200, VIDEO)
         asyncio.run(link_fix.fetch_tweet(session, "1"))
         self.assertTrue((session.headers or {}).get("User-Agent"))
+
+
+class LookupRequestTests(unittest.TestCase):
+    """查詢照 X 官方嵌入頁的請求送：token、簽章、來源。簽章與 token 要跟 JS 算的整串相同。"""
+
+    def test_signature_and_token_match_the_js_output(self):
+        for tweet_id, (token, signature) in JS_SAMPLES.items():
+            with self.subTest(tweet_id=tweet_id):
+                self.assertEqual(tuple(link_fix.tweet_signature(tweet_id).items()), signature)
+                self.assertEqual(link_fix.get_token(tweet_id), token)
+
+    def test_numbers_are_written_the_way_js_writes_them(self):
+        """JS 把數字轉成字串的規則跟 Python 不同的幾處；預期值是 node 的輸出。"""
+        radix = link_fix._js_radix36
+        self.assertEqual(radix(974 * math.pi), "2cz.wsz105cg")           # 小數只算到能還原的位數
+        self.assertEqual(radix(1295.9999999999998), "zz.zzzzzzzzd")       # 最後一位進位
+        self.assertEqual(radix(35.99999999999999), "z.zzzzzzzzz")         # 進位碰到 z 就往前收
+        self.assertEqual((radix(0.5), radix(0.0), radix(math.nan)), ("0.i", "0", "NaN"))
+        self.assertEqual(radix(2.0 ** 60 + 2 ** 10), "8rc4kbdvssw0")      # 超過能精確表示的整數，尾巴補 0
+        text = link_fix._js_string
+        self.assertEqual(text(2134672674769297528 * 255.0), "544341532066170860000")   # 最短的有效數字、後面補 0
+        self.assertEqual(text(9223372036854775807 * 255.0), "2.3519598693979678e+21")  # 1e21 以上才用指數寫法
+        self.assertEqual((text(1e19 * 255), text(999999999999999900000.0)), ("2.55e+21", "999999999999999900000"))
+        self.assertEqual((text(0.0), text(140.0), text(math.nan)), ("0", "140", "NaN"))
+        fixed = link_fix._js_fixed2
+        self.assertEqual([fixed(v) for v in (4.0, 1.125, 2.675, 8.345)], ["4.00", "1.13", "2.67", "8.35"])  # 照精確值進位
+        number = link_fix._js_number
+        self.assertEqual([number(v) for v in ("", "4.", ".5", "007")], [0, 4, 0.5, 7])
+        for unreadable in ("1-", ".", "１２", "1_0", "nan", "inf"):
+            with self.subTest(unreadable=unreadable):
+                self.assertTrue(math.isnan(number(unreadable)))
+
+    def test_lookup_carries_token_signature_and_the_embed_origin(self):
+        session = _Session(200, VIDEO)
+        tweet_id = "2134672674769297528"
+        asyncio.run(link_fix.fetch_tweet(session, tweet_id))
+        token, signature = JS_SAMPLES[tweet_id]
+        self.assertEqual(session.url.split("?")[0], "https://cdn.syndication.twimg.com/tweet-result")
+        self.assertEqual(parse_qsl(urlsplit(session.url).query),
+                         [("id", tweet_id), ("lang", "en"), ("token", token), *signature])
+        self.assertEqual(session.headers.get("Origin"), "https://platform.twitter.com")
+
+    def test_refused_lookup_is_unknown_and_logged(self):
+        """被拒（簽章或來源不對時每一篇都這樣）照舊當成問不到，但要在 log 看得到狀態碼與回應開頭。"""
+        for status in (403, 401, 400, 429):
+            with self.subTest(status=status):
+                session = _Session(status, {"error": "Forbidden."}, body=b'{"error":"Forbidden."}')
+                with self.assertLogs("utils.link_fix", level="WARNING") as logs:
+                    self.assertEqual(asyncio.run(link_fix.fetch_tweet(session, "20")), ("unknown", None))
+                self.assertIn(str(status), logs.output[0])
+                self.assertIn("Forbidden.", logs.output[0])
 
 
 class DescribeTests(unittest.TestCase):

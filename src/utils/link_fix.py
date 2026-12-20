@@ -15,7 +15,8 @@
 - `repost_text(fixed)`：轉貼訊息的內文（原連結在暴雷裡就照包 `||`）。
 - `is_repost_text(text)`：這段文字是不是只有替代網址（認出 bot 的自動轉貼）。
 - `probe_preview(session, url)`：用 Discord 爬蟲的身分抓一次，做不做得出影片或圖片預覽（頁面標籤或 Mastodon 相容 API）。
-- `fetch_tweet(session, tweet_id)`、`tweet_ids(text)`、`get_token(tweet_id)`：查 X 貼文。
+- `fetch_tweet(session, tweet_id)`、`tweet_ids(text)`：查 X 貼文；查詢要帶的 `get_token(tweet_id)`、
+  `tweet_signature(tweet_id)`。
 
 規則：
 - 流程不分平台：認網址、組替代網址、轉之前的判斷、預檢、認自動轉貼都照 `RULES` 跑。加一個平台＝加一條 `LinkRule`
@@ -31,8 +32,10 @@
 - 替代網址依序預檢，第一個過的才用；全部不過就不轉，群友保留 Discord 原生的預覽。
 
 例外與決策：
-- 查類型走 X 自家的 syndication CDN（免金鑰，x.com 本身沒倒就不會消失）；顯示走 fixupx，預檢不過才換 vxtwitter。
-  查詢逾時、5xx、怪回應照轉（fail-open），反正還有預檢把關。
+- 查類型走 X 自家的 syndication CDN（免金鑰）；顯示走 fixupx，預檢不過才換 vxtwitter。
+  查詢逾時、5xx、被拒（4xx）、怪回應照轉（fail-open），反正還有預檢把關。
+- 查詢照 X 官方嵌入頁的請求送：查詢參數帶 token 與照貼文編號算的簽章，標頭的來源寫嵌入頁的網域；不帶簽章回 403。
+  這不是公開給程式用的介面，X 換規則時所有貼文會一起查不到；被拒記 WARNING。
 - fixupx 的頁面標籤只有標題，影片放在 Mastodon 相容的 API：頁面上的 `application/activity+json` 連結指出貼文 id，
   Discord 讀的是 `/api/v1/statuses/<id>` 的 `media_attachments`。預檢照 Discord 的讀法，標籤沒有就讀那份。
 - bilibili 自家 API 對伺服器回 412（風控），不能先查；`/video/BV…` 一定是影片，只靠預檢。
@@ -42,7 +45,8 @@
   每一跳都要重新檢查、只連公開網路。不給 session 時自開的也是 `public_only_session`。
 - 查 X 貼文要自己帶 UA：`public_only_session` 不帶，syndication CDN 對不帶 UA 的請求回 400。帶 aiohttp 預設的那串
   （syndication CDN 收這串）。
-- token 演算法移植自 vercel/react-tweet；實測只要非空就放行，照算是防之後收緊。
+- token 與簽章的演算法移植自 vercel/react-tweet，要跟 JS 算出來的整串相同，錯一個字就被拒。JS 把數字轉成字串的
+  規則跟 Python 不同，各寫成一個小函式（`_js_number`、`_js_string`、`_js_fixed2`、`_js_radix36`），不用內建的轉法。
 """
 
 import asyncio
@@ -52,6 +56,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -91,6 +96,10 @@ _SPOILER_RE = re.compile(r"\|\|(.+?)\|\|", re.DOTALL)
 # Twitter 自家 syndication CDN（查類型用，免金鑰）。
 _SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result"
 _SYNDICATION_TIMEOUT = 8  # 秒；查不到就走 fail-open，不要卡太久
+#: 查詢要帶的來源：X 官方嵌入頁的網域，查詢服務只收它
+_EMBED_ORIGIN = "https://platform.twitter.com"
+#: 查詢被拒時 log 記回應開頭這麼多
+_REFUSAL_HEAD_BYTES = 200
 
 #: 預檢用的 UA：跟 Discord 抓預覽時一樣，替代服務才會回預覽頁
 DISCORDBOT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
@@ -109,6 +118,11 @@ _STATUS_ID_RE = re.compile(r"/statuses/([A-Za-z0-9]+)")
 _ATTR_RE = re.compile(r"""([a-zA-Z:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+_U32 = 0xFFFFFFFF
+#: `_js_number` 收的寫法：不帶正負號與指數的十進位，小數點前後至少一邊有數字
+_JS_DECIMAL_RE = re.compile(r"[0-9]+\.?[0-9]*|\.[0-9]+")
+#: JS 物件裡算整數索引的鍵（列舉時排在最前面）
+_JS_INDEX_RE = re.compile(r"0|[1-9][0-9]*")
 
 
 class Verdict(Enum):
@@ -171,37 +185,135 @@ class LinkSelection:
     restricted_unavailable: tuple[str, ...] = ()
 
 
-def get_token(tweet_id: str) -> str:
-    """產生 syndication CDN 需要的 token。
+def _js_number(text: str) -> float:
+    """JS 的 `Number(字串)`。只收簽章會餵進來的寫法：空字串是 0、不帶正負號與指數的十進位，其他都是 NaN。"""
+    if text == "":
+        return 0.0
+    return float(text) if _JS_DECIMAL_RE.fullmatch(text) else math.nan
 
-    移植自 vercel/react-tweet 的 getToken：
-        ((id / 1e15) * π) 轉成 36 進位字串，再去掉所有 0 與小數點。
+
+def _js_string(value: float) -> str:
+    """JS 的 `String(數字)`：最短能還原的有效數字，1e21 以上（與小於 1e-6）才用指數寫法。"""
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    if value == 0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    # repr 給的就是最短能還原的有效數字；point 是小數點的位置（值＝0.digits × 10^point）
+    shortest = Decimal(repr(abs(value))).as_tuple()
+    digits = "".join(map(str, shortest.digits))
+    point = len(digits) + int(shortest.exponent)
+    digits = digits.rstrip("0")
+    if len(digits) <= point <= 21:
+        return sign + digits + "0" * (point - len(digits))
+    if 0 < point <= 21:
+        return f"{sign}{digits[:point]}.{digits[point:]}"
+    if -6 < point <= 0:
+        return f"{sign}0.{'0' * -point}{digits}"
+    exponent = point - 1
+    mantissa = digits[0] + (f".{digits[1:]}" if len(digits) > 1 else "")
+    return f"{sign}{mantissa}e{'+' if exponent >= 0 else '-'}{abs(exponent)}"
+
+
+def _js_fixed2(value: float) -> str:
+    """JS 的 `數字.toFixed(2)`：照浮點數的精確值四捨五入到小數兩位（不是照印出來的十進位）。"""
+    return format(Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+
+
+def _js_radix36(value: float) -> str:
+    """JS 的 `數字.toString(36)`，照 V8 的做法：小數只算到剛好能還原這個浮點數的位數，最後一位四捨五入、會往前進位。"""
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    if value == 0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+    integer = float(math.floor(value))
+    fraction = value - integer
+    # 離下一個浮點數的一半：小數算到比它小就停
+    delta = max(0.5 * (math.nextafter(value, math.inf) - value), math.nextafter(0.0, math.inf))
+    places: list[int] = []
+    if fraction >= delta:
+        while True:
+            fraction *= 36
+            delta *= 36
+            digit = int(fraction)
+            places.append(digit)
+            fraction -= digit
+            if (fraction > 0.5 or (fraction == 0.5 and digit & 1)) and fraction + delta > 1:
+                # 進位：最後一位加一；是 z 就拿掉、再進前一位，一路進到小數點就加到整數
+                while places:
+                    last = places.pop()
+                    if last + 1 < 36:
+                        places.append(last + 1)
+                        break
+                else:
+                    integer += 1
+                break
+            if fraction < delta:
+                break
+    whole = ""
+    # 除以 36 之後還超過浮點數能精確表示的整數（2**53）：那一位 V8 補 0
+    while integer >= 2 ** 53 * 36:
+        integer /= 36
+        whole = "0" + whole
+    while True:
+        remainder = math.fmod(integer, 36)
+        whole = _BASE36[int(remainder)] + whole
+        integer = (integer - remainder) / 36
+        if integer <= 0:
+            break
+    return sign + whole + ("." + "".join(_BASE36[d] for d in places) if places else "")
+
+
+def get_token(tweet_id: str) -> str:
+    """查詢要帶的 token，照 vercel/react-tweet 的 getToken：(id / 1e15 × π) 轉成 36 進位，再拿掉所有的 0 與小數點。
     純計算、免金鑰、同一個 id 永遠算出同一個 token。
     """
-    value = (int(tweet_id) / 1e15) * math.pi
-    integer = int(value)
-    frac = value - integer
+    return re.sub(r"(0+|\.)", "", _js_radix36(_js_number(tweet_id) / 1e15 * math.pi))
 
-    if integer == 0:
-        int_str = "0"
-    else:
-        int_str = ""
-        n = integer
-        while n > 0:
-            int_str = _BASE36[n % 36] + int_str
-            n //= 36
 
-    # 小數部分轉 36 進位（模仿 JS Number.toString(36)，取足夠位數）。
-    frac_str = ""
-    for _ in range(20):
-        if frac == 0:
-            break
-        frac *= 36
-        digit = int(frac)
-        frac_str += _BASE36[digit]
-        frac -= digit
+def tweet_signature(tweet_id: str) -> dict[str, str]:
+    """查詢要多帶的幾組參數（名稱 → 值），照貼文編號算；照 vercel/react-tweet 的 getSignature 逐步移植。
 
-    return re.sub(r"(0+|\.)", "", f"{int_str}.{frac_str}")
+    位元運算在 JS 是 32 位元的，這裡每一步取 2**32 的餘數；每叫一次 `rand` 用掉一個亂數，呼叫的順序不能換。
+    """
+    seed = 9
+    for char in tweet_id:
+        seed = ((seed ^ ord(char)) * 9 ** 9) & _U32
+    seed ^= seed >> 9
+
+    def rand() -> float:
+        nonlocal seed
+        seed = (seed + 0x6D2B79F5) & _U32
+        h = seed
+        h = ((h ^ (h >> 15)) * (h | 1)) & _U32
+        h ^= (h + (h ^ (h >> 7)) * (h | 61)) & _U32
+        return ((h ^ (h >> 14)) & _U32) / 2 ** 32
+
+    def byte() -> int:
+        return math.floor(rand() * 256)
+
+    def between(low: int, high: int) -> float:
+        return _js_number(_js_fixed2(byte() * (high - low) / 255 + low))
+
+    number = _js_number(tweet_id)
+    params: dict[str, str] = {}
+    index = 0
+    while index < between(4, 10):       # 每一圈都重算上限，各用掉一個亂數
+        name = _js_radix36(rand())[2:8]
+        product = _js_string(number * byte())
+        digits = product[-int(between(7, 15)):].split("e")[0] or "-1"
+        reversed_digits = digits[::-1].replace("0", "")
+        params[name] = _js_radix36(_js_number(reversed_digits) * math.pi).replace(".", "8", 1)
+        index += 1
+    # JS 物件列舉時整數索引的鍵先照數值排，其餘照寫入的順序；查詢參數照這個順序送
+    indexes = sorted((name for name in params if _JS_INDEX_RE.fullmatch(name)), key=int)
+    return {name: params[name] for name in (*indexes, *(name for name in params if name not in indexes))}
 
 
 def _spoiler_spans(content: str) -> list[tuple[int, int]]:
@@ -349,21 +461,27 @@ async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
         "ok"         → 有貼文主體，資料是 CDN 回的 dict（內文、作者、mediaDetails…）
         "restricted" → 限制級：tombstone 是空的（X 不給沒登入的人看），存在但查不到內容
         "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（作者刪了這類，確定不存在）
-        "unknown"    → 逾時 / 5xx / 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
+        "unknown"    → 逾時 / 5xx / 被拒（4xx）/ 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
 
     判斷要不要轉（`_classify_tweet`）與給 AI 看的貼文內容（`llm.preprocess.tweet_context`）共用這支。
     """
     import aiohttp
 
-    url = (
-        f"{_SYNDICATION_URL}?id={tweet_id}&lang=en&token={get_token(tweet_id)}"
-    )
+    query = {"id": tweet_id, "lang": "en", "token": get_token(tweet_id), **tweet_signature(tweet_id)}
+    url = f"{_SYNDICATION_URL}?{urlencode(query)}"
+    headers = {"User-Agent": aiohttp.http.SERVER_SOFTWARE, "Origin": _EMBED_ORIGIN}
     try:
         timeout = aiohttp.ClientTimeout(total=_SYNDICATION_TIMEOUT)
-        async with session.get(url, timeout=timeout, headers={"User-Agent": aiohttp.http.SERVER_SOFTWARE}) as resp:
+        async with session.get(url, timeout=timeout, headers=headers) as resp:
             if resp.status == 404:
                 return "not_found", None
             if resp.status >= 500:
+                return "unknown", None
+            if resp.status != 200:
+                # 被拒：簽章或來源不對時每一篇都這樣，要在 log 看得到
+                head = (await resp.content.read(_REFUSAL_HEAD_BYTES)).decode("utf-8", errors="replace")
+                logger.warning("查詢 tweet %s 被拒（HTTP %s），視為服務問題（fail-open）：%s",
+                               tweet_id, resp.status, " ".join(head.split()))
                 return "unknown", None
 
             try:
@@ -402,7 +520,7 @@ async def _classify_tweet(session, tweet_id: str) -> str:
         "non_video"  → 推文存在但無影片（純圖片 / 純文字）
         "restricted" → 限制級，查不到內容（見 `fetch_tweet`）
         "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（確定不存在）
-        "unknown"    → 逾時 / 5xx / 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
+        "unknown"    → 逾時 / 5xx / 被拒（4xx）/ 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
     """
     status, data = await fetch_tweet(session, tweet_id)
     if status != "ok":
