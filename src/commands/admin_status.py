@@ -18,10 +18,11 @@
   /askai 高階給不給做檔工具的 `document_offer`、重測時查設定、用量帳與做檔單的表）、`sys_settings.tool_access`
   （`table_problem` 工具授權表的問題、`allowed_tools` 授權表給不給 /askai 高階做檔）、
   主機上跑的每日備份（`scripts/backup_daily.py`）寫的狀態檔 `LOGS_DIR/backup_status.json`、
-  `OwnerAlertCommands.foreign_guilds`（別人的伺服器與處置；用 `get_cog` 取，它 import 這裡）。
+  `OwnerAlertCommands.foreign_guilds`（別人的伺服器與處置；用 `get_cog` 取，它 import 這裡）、
+  `utils.link_fix.lookup_health`（X 貼文查詢最近問不問得到）與重測才連的 `probe_lookup`。
 
 介面：
-- `register_kinds(bot)`：登記除了模型後端以外的十六項（模型後端由 owner_alert_commands 自己登記）。
+- `register_kinds(bot)`：登記除了模型後端以外的十七項（模型後端由 owner_alert_commands 自己登記）。
 - `check_backup()`：看一次備份狀態檔，紅了私訊群主一次、回到綠解除（`discord_bot` 用 `periodic` 每 `BACKUP_CHECK_SECONDS` 秒叫一次）。
 - `render_status(*, expanded, headline="") -> LayoutView`：面板本體（主控台的「機器人狀態」把它畫在主控台那一則上）；
   `render_details(*, expanded, page)`：每一項的完整說明、還沒解除的警報、最近的探測，分頁；`render_maintenance(*, expanded)`：補跑維護的確認畫面。
@@ -81,7 +82,7 @@ from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLMServiceSettings
 from sys_settings.paths import LOGS_DIR
 from sys_settings.time_settings import APP_TZ
-from utils import owner_alerts
+from utils import link_fix, owner_alerts
 from utils.background_tasks import spawn
 from utils.discord_members import bot_owner_id, home_guild, no_home_guild_reason, require_access, served_guilds
 from utils.owner_alerts import RetestResult, Status
@@ -100,7 +101,7 @@ _ACCESS = dict(owner_only=True, allow_dm=True)
 _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, model_residency.ALERT_KIND, "gpu_lock",
-              "pgvector", "telegram_scraper",
+              "pgvector", "telegram_scraper", link_fix.ALERT_KIND,
               "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget",
               ambient_reply.ALERT_KIND, "knowledge", "backup", "foreign_guilds", "settings")
 #: 全部重測時排在最後的幾項：它們的重測會拿顯示卡，排在前面的話其他項目都得等（模型後端最後）
@@ -494,6 +495,29 @@ async def telegram_retest(bot, key: str) -> RetestResult:
         else:
             status = _remember("telegram_scraper", Status("ok", f"爬蟲最後寫入 {when}（{_ago(age)}）"))
     return RetestResult(status.level != "alert", status.text, untested=False)
+
+
+# ---------- X 貼文查詢 ----------
+
+def tweet_lookup_status(bot) -> Status:
+    """連結轉貼與模型看貼文共用的那個查詢最近問不問得到；只讀 `link_fix` 記的現況。問不到的還沒到通知門檻先標黃。"""
+    health = link_fix.lookup_health()
+    if not health.asked:
+        return Status("ok", "啟動後還沒查過 X 貼文")
+    # 壞掉可能拖好幾天：寫「多久前」，只寫幾點幾分看不出是哪一天
+    now = time.time()
+    if not health.failed:
+        return Status("ok", f"正常，最近一次問到是 {_ago(now - (health.answered_at or now))}")
+    level = "alert" if health.failed >= link_fix.LOOKUP_ALERT_AFTER else "watch"
+    return Status(level, f"{_ago(now - (health.failed_since or now))}起連續 {health.failed} 篇查不到（最後一次：{health.reason}）；"
+                         "這段時間認不出限制級貼文、模型看不到貼文內容。按重測會實際問一篇公開貼文")
+
+
+async def tweet_lookup_retest(bot, key: str) -> RetestResult:
+    ok, reason = await link_fix.probe_lookup()
+    if ok:
+        return RetestResult(True, f"問得到公開貼文 {link_fix.PROBE_TWEET_ID} 的內容")
+    return RetestResult(False, f"問公開貼文 {link_fix.PROBE_TWEET_ID} 沒問到：{reason}")
 
 
 # ---------- ⑧ 情報搜尋 ----------
@@ -1054,7 +1078,7 @@ async def settings_retest(bot, key: str) -> RetestResult:
 # ---------- 登記 ----------
 
 def register_kinds(bot) -> None:
-    """登記模型後端以外的十六項；狀態函式與重測都綁在這個 bot 上（別人的伺服器只有狀態，沒有重測）。"""
+    """登記模型後端以外的十七項；狀態函式與重測都綁在這個 bot 上（別人的伺服器只有狀態，沒有重測）。"""
     def bind(fn: Callable[..., Any]):
         def status_fn():
             return fn(bot)
@@ -1071,6 +1095,8 @@ def register_kinds(bot) -> None:
     owner_alerts.register("gpu_lock", title="顯示卡閘門", status=bind(gpu_lock_status), retest=bind_retest(gpu_lock_retest))
     owner_alerts.register("pgvector", title="資料庫（pgvector）", status=bind(pgvector_status), retest=bind_retest(pgvector_retest))
     owner_alerts.register("telegram_scraper", title="telegram-scraper", status=bind(telegram_status), retest=bind_retest(telegram_retest))
+    owner_alerts.register(link_fix.ALERT_KIND, title="X 貼文查詢", status=bind(tweet_lookup_status),
+                          retest=bind_retest(tweet_lookup_retest))
     owner_alerts.register("intel", title="情報搜尋（search-mcp）", status=bind(intel_status), retest=bind_retest(intel_retest))
     owner_alerts.register(image_reader.ALERT_KIND, title="讀圖（讀字模型）", status=bind(image_read_status),
                           retest=bind_retest(image_read_retest))

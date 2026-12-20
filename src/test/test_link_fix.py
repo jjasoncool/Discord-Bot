@@ -245,6 +245,11 @@ class SelectTests(unittest.TestCase):
     FIXUPX = "https://fixupx.com/WutheringNews/status/2117883410727547031"
     VX = "https://vxtwitter.com/WutheringNews/status/2117883410727547031"
 
+    def setUp(self):
+        # 查詢問不到會記在行程裡、累計到門檻通知群主：前後清掉，不漏到別的測試
+        link_fix.reset_lookup_health()
+        self.addCleanup(link_fix.reset_lookup_health)
+
     def test_fixupx_video_is_read_from_its_mastodon_api_like_discord_does(self):
         session = _Session({self.FIXUPX: (200, FX_PAGE),
                             FX_API: (200, "", {"media_attachments": [{"type": "video", "url": "https://v.mp4"}]})},
