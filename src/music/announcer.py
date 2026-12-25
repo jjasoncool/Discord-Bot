@@ -13,6 +13,8 @@
 規則：
 - 點歌只給待在音樂語音頻道的人：按點歌、送出視窗、從清單選歌時各看一次，抓完那首、加進去之前再看一次
   （抓歌要幾秒，人在這段時間離開，離開時的移除比這首早跑完）。
+- 點歌失敗只回給本人看，所以每次都記一行 log（誰、打了什麼、哪種失敗、原始錯誤），群主才查得到：
+  只是人不在語音頻道記 INFO，搜尋或抓歌出錯、搜不到記 WARNING。
 - 一張清單只加得進一首：抓歌時又選的等前一次做完，加成功就收掉清單；選的那首放不了，清單留著讓他改選。
 - 加進去了一定發公開那則：改清單那則失敗只記 WARNING，不擋公開那則；排第幾在加進去那一刻讀，不等 Discord 回應之後才讀。
 
@@ -59,6 +61,16 @@ def _clock_text(seconds: int) -> str:
     hours, rest = divmod(int(seconds), 3600)
     minutes, secs = divmod(rest, 60)
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def _log_failure(level: int, user, query: str | None, kind: str, error: BaseException | None = None) -> None:
+    """點歌失敗記一行：失敗只回給本人看，群主只能從這行查是誰、打了什麼、為什麼。
+
+    不是 yt-dlp 的錯（程式本身的錯）多附 traceback。
+    """
+    detail = f"｜{str(error).replace(chr(10), ' ')}" if error is not None else ""
+    logger.log(level, "[點歌] %s：%s(%s) 輸入 %r%s", kind, user.display_name, user.id, query, detail,
+               exc_info=error if error is not None and not isinstance(error, YTDLError) else None)
 
 
 def _still_here(cog, user):
@@ -143,6 +155,7 @@ class MusicControlView(discord.ui.View):
     @discord.ui.button(label="點歌", style=discord.ButtonStyle.primary, custom_id="music_request", emoji="🎵", row=0)
     async def request_song(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not _is_in_music_channel(self.cog, interaction.user):
+            _log_failure(logging.INFO, interaction.user, None, "不在音樂語音頻道")
             await interaction.response.send_message(
                 "🎧 請先加入音樂語音頻道才能點歌喔！", ephemeral=True
             )
@@ -294,6 +307,7 @@ class SongRequestModal(discord.ui.Modal):
         await interaction.response.defer(ephemeral=True)
         query = self.query.value.strip()
         if not _is_in_music_channel(self.cog, interaction.user):
+            _log_failure(logging.INFO, interaction.user, query, "不在音樂語音頻道")
             await interaction.followup.send(LEFT_CHANNEL, ephemeral=True)
             return
         if YTDLSource.is_url(query):
@@ -305,10 +319,12 @@ class SongRequestModal(discord.ui.Modal):
         user = interaction.user
         try:
             song = await self.cog.player.request_song(url, user, still_here=_still_here(self.cog, user))
-        except Exception as e:  # 邊界：一次點歌的互動，抓不到只回本人一句原因
+        except Exception as e:  # 邊界：一次點歌的互動，抓不到只回本人一句原因、記 log
+            _log_failure(logging.WARNING, user, url, "抓歌失敗", e)
             await interaction.followup.send(f"❌ 點歌失敗：{unplayable_reason(e)}", ephemeral=True)
             return
         if song is None:
+            _log_failure(logging.INFO, user, url, "抓歌時離開了音樂語音頻道")
             await interaction.followup.send(LEFT_CHANNEL, ephemeral=True)
             return
         await _announce_request(interaction, song, len(self.cog.player.queue.interrupt_queue))
@@ -316,10 +332,12 @@ class SongRequestModal(discord.ui.Modal):
     async def _offer_results(self, interaction: discord.Interaction, query: str):
         try:
             results = await YTDLSource.search_videos(query)
-        except YTDLError:
+        except YTDLError as e:
+            _log_failure(logging.WARNING, interaction.user, query, "搜尋失敗", e)
             await interaction.followup.send("❌ 點歌失敗：搜尋失敗，晚點再試。", ephemeral=True)
             return
         if not results:
+            _log_failure(logging.WARNING, interaction.user, query, "搜不到")
             await interaction.followup.send(
                 f"❌ YouTube 沒搜到「{discord.utils.escape_markdown(query)}」。{CLARIFY_HINT}", ephemeral=True
             )
@@ -384,11 +402,13 @@ class SongPickView(discord.ui.View):
             result = self.results[index]
             if not _is_in_music_channel(self.cog, user):
                 self._finish()
+                _log_failure(logging.INFO, user, self.query, "選歌時已不在音樂語音頻道")
                 await self._show(interaction, LEFT_CHANNEL, None)
                 return
             try:
                 song = await self.cog.player.request_song(result.url, user, still_here=_still_here(self.cog, user))
-            except Exception as e:  # 邊界：一次選歌的互動，那首放不了就留著清單讓他改選
+            except Exception as e:  # 邊界：一次選歌的互動，那首放不了就留著清單讓他改選、記 log
+                _log_failure(logging.WARNING, user, self.query, f"抓歌失敗（第 {index + 1} 首 {result.url}）", e)
                 self._notice = f"❌ 第 {index + 1} 首放不了：{unplayable_reason(e)}。選別首試試。"
                 if self.is_finished():
                     # 抓歌的時候清單已經逾時，選單收不到了，不再擺出來
@@ -398,6 +418,7 @@ class SongPickView(discord.ui.View):
                 return
             self._finish()
             if song is None:
+                _log_failure(logging.INFO, user, self.query, f"抓歌時離開了音樂語音頻道（第 {index + 1} 首 {result.url}）")
                 await self._show(interaction, LEFT_CHANNEL, None)
                 return
             position = len(self.cog.player.queue.interrupt_queue)

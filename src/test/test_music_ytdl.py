@@ -6,6 +6,7 @@
   - 搜不到、清單上都不是時提醒把歌手講清楚或貼連結；選的那首放不了清單留著；貼網址照舊直接加
   - 人不在頻道就取消：選的時候、抓完那首要加進去之前各看一次
   - 加進去了就發公開那則、順位照加進去那一刻：改清單那則失敗、等 Discord 的時候佇列變了都不影響
+  - 點歌失敗只回本人，一定記一行 log（誰、打了什麼、原始錯誤）
   - 抓不到的原因只有 `unplayable_reason` 一份：點歌與播放器跳過講的一樣，年齡限制也講得出來
 
 yt-dlp 不連網：`YoutubeDL`、`extract_single`、`search_videos` 換成回固定資料；時間用 `FakeClock`，不真的等。
@@ -341,7 +342,8 @@ class SongRequestTests(unittest.IsolatedAsyncioTestCase):
     async def test_unplayable_pick_keeps_the_list(self):
         _, view = await self.listing()
         self.broken[watch("aaaaaaaaaaa")] = AGE_ERROR
-        interaction = await self.choose(view, 0)
+        with self.assertLogs(announcer.logger, "WARNING") as logs:
+            interaction = await self.choose(view, 0)
         content, kept = interaction.last_edit()
         lines = content.split("\n")
         self.assertEqual(f"❌ 第 1 首放不了：{AGE_REASON}。選別首試試。", lines[0])
@@ -349,6 +351,9 @@ class SongRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(view, kept, "選單留著讓他改選")
         self.assertEqual([], self.queued())
         self.assertEqual([], interaction.sent(), "放不了不發公開那則")
+        line = logs.output[0]
+        for part in ("小明", "7", "稻香", "Sign in to confirm your age"):
+            self.assertIn(part, line)
 
         await self.choose(view, 2)
         self.assertEqual([("稻香 鋼琴版", 7)], self.queued())
@@ -356,10 +361,12 @@ class SongRequestTests(unittest.IsolatedAsyncioTestCase):
     async def test_leaving_voice_before_picking_cancels(self):
         _, view = await self.listing()
         self.user.voice = None
-        interaction = await self.choose(view, 0)
+        with self.assertLogs(announcer.logger, "INFO") as logs:
+            interaction = await self.choose(view, 0)
         self.assertEqual((announcer.LEFT_CHANNEL, None), interaction.last_edit())
         self.assertEqual([], self.fetched)
         self.assertEqual([], self.queued())
+        self.assertEqual("INFO", logs.records[0].levelname, "人不在頻道不是錯，記 INFO")
 
     async def test_leaving_while_the_song_is_fetched_cancels(self):
         """抓歌比離開後的寬限久：離開時的移除早跑完了，這首不能晚一步加進去。"""
@@ -367,10 +374,12 @@ class SongRequestTests(unittest.IsolatedAsyncioTestCase):
             self.user.voice = None
         self.while_fetching = leave
         _, view = await self.listing()
-        picked = await self.choose(view, 0)
+        with self.assertLogs(announcer.logger, "INFO") as logs:
+            picked = await self.choose(view, 0)
         self.assertEqual([], self.queued())
         self.assertEqual((announcer.LEFT_CHANNEL, None), picked.last_edit())
         self.assertEqual([], picked.sent(), "沒加進去不發公開那則")
+        self.assertEqual("INFO", logs.records[0].levelname)
 
         self.user.voice = SimpleNamespace(channel=SimpleNamespace(id=42))
         self.while_fetching = leave
@@ -400,13 +409,18 @@ class SongRequestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_results_asks_for_the_singer_or_a_link(self):
         self.search.return_value = []
-        interaction = await self.submit("要愛愛")
+        with self.assertLogs(announcer.logger, "WARNING") as logs:
+            interaction = await self.submit("要愛愛")
         self.assertEqual([(f"❌ YouTube 沒搜到「要愛愛」。{announcer.CLARIFY_HINT}", True, None)], interaction.sent())
+        self.assertIn("要愛愛", logs.output[0])
+        self.assertIn("小明", logs.output[0])
 
-    async def test_search_failure_is_told(self):
+    async def test_search_failure_is_told_and_logged(self):
         self.search.side_effect = YTDLError("搜尋失敗: Unable to download API page")
-        interaction = await self.submit("稻香")
+        with self.assertLogs(announcer.logger, "WARNING") as logs:
+            interaction = await self.submit("稻香")
         self.assertEqual([("❌ 點歌失敗：搜尋失敗，晚點再試。", True, None)], interaction.sent())
+        self.assertIn("Unable to download API page", logs.output[0])
 
     async def test_url_is_added_without_a_list(self):
         interaction = await self.submit("https://youtu.be/zzzzzzzzzzz")
@@ -417,8 +431,10 @@ class SongRequestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_url_failure_tells_the_reason(self):
         self.broken["https://youtu.be/zzzzzzzzzzz"] = COPYRIGHT_ERROR
-        interaction = await self.submit("https://youtu.be/zzzzzzzzzzz")
+        with self.assertLogs(announcer.logger, "WARNING") as logs:
+            interaction = await self.submit("https://youtu.be/zzzzzzzzzzz")
         self.assertEqual([("❌ 點歌失敗：版權限制，已被權利方封鎖", True, None)], interaction.sent())
+        self.assertIn("copyright", logs.output[0])
 
     async def test_list_times_out(self):
         interaction = await self.submit("稻香")
