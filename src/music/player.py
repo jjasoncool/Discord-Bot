@@ -37,7 +37,7 @@ from discord.ext import commands
 logger = logging.getLogger(__name__)
 from utils.media_probe import run_media_tool
 from .queue import MusicQueue
-from .ytdl import YTDLSource
+from .ytdl import YTDLSource, unplayable_reason
 from .config import MusicConfig, playlist_key, read_state, save_state
 from .models import Song
 from .exceptions import QueueEmptyError
@@ -408,15 +408,7 @@ class MusicPlayer:
                 try:
                     info = await YTDLSource.extract_stream(song.webpage_url)
                 except Exception as e:
-                    error_msg = str(e)
-                    if 'copyright' in error_msg.lower() or 'blocked' in error_msg.lower():
-                        reason = "版權限制，已被權利方封鎖"
-                    elif 'private' in error_msg.lower():
-                        reason = "私人影片，無法存取"
-                    elif 'unavailable' in error_msg.lower() or 'not available' in error_msg.lower():
-                        reason = "影片已不存在或被移除"
-                    else:
-                        reason = "無法取得串流資訊"
+                    reason = unplayable_reason(e)
                     logger.warning(f"[MusicPlayer] 跳過無法播放的歌曲: {song.title} ({reason})")
                     self.queue.remove_song(song)
                     self.queue.current = None

@@ -6,6 +6,7 @@
 - `YTDLSource.create_song(query)`：點歌的統一入口；網址走 `extract_single`（只取一首），其他當關鍵字搜尋（`search`）。
 - `extract_single(url)`／`search(query)`／`extract_playlist_title(url)` 與展開歌單、`download_to_cache(url)`、`get_cache_path(video_id)`。
 - `extract_stream(url)`：同 `extract_single`，但等到串流網址讀得到才回；要馬上交給 ffmpeg 播的用這個。
+- `unplayable_reason(exc)`：抓不到一首歌的原因換成給群友看的一句（播放器跳過一首歌時用）。
 - `YTDLSource.ONLY_YOUTUBE`：網址不是 YouTube 時回給點歌的人的話。
 
 規則：
@@ -31,10 +32,34 @@ from .exceptions import YTDLError
 from .models import Song
 
 
-def _unsupported_url(exc: BaseException) -> bool:
+def _unsupported_url(exc: BaseException | None) -> bool:
     """yt-dlp 的錯誤是不是「沒有允許的解析器對得上這個網址」（`end` 那個丟的）。"""
     inner = getattr(exc, "exc_info", None) or (None, None, None)
     return isinstance(exc, yt_dlp.utils.DownloadError) and isinstance(inner[1], yt_dlp.utils.UnsupportedError)
+
+
+def unplayable_reason(exc: BaseException) -> str:
+    """抓不到一首歌的原因，換成給群友看的一句。
+
+    照 yt-dlp 錯誤訊息裡的英文認，順序有意義：年齡限制最具體、放最前面，只認它自己那句（私人影片的提示也有 Sign in）；
+    版權封鎖的訊息同時有 blocked 與 unavailable，要先認 blocked；拿不到格式（Requested format is not available）的影片還在、
+    只是這時拿不到能播的格式，要在認 not available 之前歸到「無法取得串流資訊」，不說成已下架。
+    """
+    if _unsupported_url(exc) or _unsupported_url(exc.__cause__):
+        return YTDLSource.ONLY_YOUTUBE
+    message = str(exc).lower()
+    if 'confirm your age' in message:
+        return "有年齡限制，YouTube 要登入才給看"
+    if 'copyright' in message or 'blocked' in message:
+        return "版權限制，已被權利方封鎖"
+    if 'private' in message:
+        return "私人影片，無法存取"
+    if 'requested format' in message:
+        return "無法取得串流資訊"
+    if 'unavailable' in message or 'not available' in message:
+        return "影片已不存在或被移除"
+    return "無法取得串流資訊"
+
 
 logger = logging.getLogger(__name__)
 
