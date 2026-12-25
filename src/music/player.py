@@ -31,6 +31,7 @@ import re
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 import discord
 from discord.ext import commands
 
@@ -695,9 +696,17 @@ class MusicPlayer:
         logger.warning(f"[MusicPlayer] 找不到上次播放的歌曲: {target_video_id}")
         return False
 
-    async def request_song(self, query: str, user: discord.User | discord.Member = None) -> Song:
-        """點歌：加入插播佇列排隊，不打斷當前歌曲"""
-        song = await YTDLSource.create_song(query)
+    async def request_song(self, url: str, user: discord.User | discord.Member = None, *,
+                           still_here: Callable[[], bool] | None = None) -> Song | None:
+        """點歌：照網址抓那一首、加入插播佇列排隊，不打斷當前歌曲。
+
+        打歌名的由面板先搜尋、讓點歌的人選好才把那首的網址交進來；抓不到丟 YTDLError。
+        `still_here` 在抓完、加進佇列前問一次點歌的人還在不在，不在就不加、回 None：
+        人離開時的移除（`drop_requests_by`）只動當下佇列裡的，抓得比那段寬限久的歌晚到，就沒人移除了。
+        """
+        song = await YTDLSource.create_song(url)
+        if still_here is not None and not still_here():
+            return None
         if user:
             song.requested_by = user.display_name
             song.requested_by_id = user.id

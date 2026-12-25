@@ -1,14 +1,15 @@
-"""點歌的 yt-dlp 設定與串流網址（`music/ytdl.py`）。
+"""點歌：yt-dlp 的設定與串流網址（`music/ytdl.py`）、打歌名的選歌清單（`music/announcer.py` 的 `SongRequestModal`）。
 
 守的底線：
-  - 不指定 YouTube 用戶端，交給 yt-dlp 的預設：寫死的用戶端被 YouTube 改成只給 SABR 串流時，每首新歌都抓不到
-  - 每組設定都只載入 YouTube 的解析器：群友貼的別的網址一個位元組都不連
-  - 交給 ffmpeg 的串流網址等到 `available_at` 才回：在那之前 YouTube 一律回 403，ffmpeg 一開就結束、那首被跳過
-  - 時刻離譜時最多等 `MAX_STREAM_WAIT_SECONDS`，不把播放卡住
-  - 抓不到的原因只有 `unplayable_reason` 一份：播放器跳過時照它講，年齡限制也講得出來
+  - 每組 yt-dlp 設定都只載入 YouTube 的解析器、不指定用戶端；交給 ffmpeg 的串流網址等到 `available_at` 才回（最多等一段）
+  - 打歌名不直接加：列前幾筆（不列直播與預告）只給本人看，選了才加那一首；一張清單只加得進一首
+  - 搜不到、清單上都不是時提醒把歌手講清楚或貼連結；選的那首放不了清單留著；貼網址照舊直接加
+  - 人不在頻道就取消：選的時候、抓完那首要加進去之前各看一次
+  - 加進去了就發公開那則、順位照加進去那一刻：改清單那則失敗、等 Discord 的時候佇列變了都不影響
+  - 抓不到的原因只有 `unplayable_reason` 一份：點歌與播放器跳過講的一樣，年齡限制也講得出來
 
-yt-dlp 不連網：`YoutubeDL`、`extract_single` 換成回固定資料；時間用 `FakeClock`，不真的等。
-播放器那段借 `test_music_reconnect` 的假語音連線與假 ffmpeg 音源。
+yt-dlp 不連網：`YoutubeDL`、`extract_single`、`search_videos` 換成回固定資料；時間用 `FakeClock`，不真的等。
+播放器那段借 `test_music_reconnect` 的假語音連線與假 ffmpeg 音源；Discord 的互動換成記下呼叫的假物件。
 """
 import asyncio
 import os
@@ -23,11 +24,14 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
+import discord  # noqa: E402
 import yt_dlp  # noqa: E402
+from music import announcer  # noqa: E402
 from music import player as music_player  # noqa: E402
 from music import ytdl  # noqa: E402
 from music.exceptions import YTDLError  # noqa: E402
 from music.models import Song  # noqa: E402
+from music.ytdl import SearchResult  # noqa: E402
 from test import test_music_reconnect as voice_fakes  # noqa: E402  只拿假連線，模組名不會被當成測試再跑一次
 from test.fake_clock import FakeClock  # noqa: E402
 
@@ -123,7 +127,7 @@ class PlayerStreamTests(voice_fakes.VoiceReconnectTestCase):
         await task
 
     async def test_age_restricted_song_is_skipped_with_the_shared_reason(self):
-        """播放器跳過那則講的原因照 `unplayable_reason`：年齡限制講得出來。"""
+        """播放器跳過那則的原因跟點歌講的同一句（`unplayable_reason`）。"""
         self.player.announcer = SimpleNamespace(send_skipped_notice=mock.AsyncMock())
         music_player.YTDLSource.extract_single.side_effect = YTDLError(AGE_ERROR)
         await self.player._play_next()
@@ -175,6 +179,34 @@ class FakeYtdlTestCase(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(ytdl.yt_dlp, "YoutubeDL", FakeYoutubeDL))
 
 
+class SearchTests(FakeYtdlTestCase):
+    async def test_lists_the_top_results_without_live_streams(self):
+        def entry(video_id, title, **extra):
+            return {"_type": "url", "ie_key": "Youtube", "id": video_id, "title": title, "channel": "頻道 ",
+                    "url": f"https://www.youtube.com/watch?v={video_id}", **extra}
+        FakeYoutubeDL.reply = {"_type": "playlist", "entries": [
+            entry("aaaaaaaaaaa", "稻香", duration=224.0, live_status=None),
+            entry("bbbbbbbbbbb", "稻香 直播中", live_status="is_live"),
+            entry("ccccccccccc", "稻香 首播預告", live_status="is_upcoming"),
+            entry("ddddddddddd", "稻香 鋼琴版", duration=None, live_status="was_live"),
+            entry("eeeeeeeeeee", "某個歌單", ie_key="YoutubeTab"),
+        ]}
+        results = await ytdl.YTDLSource.search_videos("稻香")
+
+        options, url = FakeYoutubeDL.calls[0]
+        self.assertEqual("ytsearch5:稻香", url)
+        self.assertEqual("in_playlist", options.get("extract_flat"), "要扁平搜尋：不抓每一筆的格式，一秒內回")
+        self.assertEqual([
+            SearchResult("aaaaaaaaaaa", "稻香", "頻道", 224, "https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+            SearchResult("ddddddddddd", "稻香 鋼琴版", "頻道", 0, "https://www.youtube.com/watch?v=ddddddddddd"),
+        ], results)
+
+    async def test_search_failure_raises_ytdl_error(self):
+        FakeYoutubeDL.reply = yt_dlp.utils.DownloadError("Unable to download API page")
+        with self.assertRaises(YTDLError):
+            await ytdl.YTDLSource.search_videos("稻香")
+
+
 class NonYouTubeUrlTests(FakeYtdlTestCase):
     async def test_non_youtube_url_says_only_youtube(self):
         unsupported = yt_dlp.utils.UnsupportedError("http://10.0.0.1/")
@@ -182,6 +214,217 @@ class NonYouTubeUrlTests(FakeYtdlTestCase):
         with self.assertRaises(YTDLError) as caught:
             await ytdl.YTDLSource.extract_single("http://10.0.0.1/")
         self.assertEqual(ytdl.YTDLSource.ONLY_YOUTUBE, ytdl.unplayable_reason(caught.exception))
+
+
+def watch(video_id):
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+RESULTS = [
+    SearchResult("aaaaaaaaaaa", "稻香", "周杰倫 Jay Chou", 224, watch("aaaaaaaaaaa")),
+    SearchResult("bbbbbbbbbbb", "稻香 *Live*", "", 3723, watch("bbbbbbbbbbb")),
+    SearchResult("ccccccccccc", "稻香 鋼琴版", "琴房", 0, watch("ccccccccccc")),
+]
+
+
+class FakeInteraction:
+    """Discord 互動的替身：回應、追加訊息、改原訊息都只記下來。"""
+
+    def __init__(self, user):
+        self.user = user
+        self.response = SimpleNamespace(defer=mock.AsyncMock(), send_message=mock.AsyncMock())
+        self.list_message = SimpleNamespace(edit=mock.AsyncMock())   # followup 送出的那則（選歌清單）
+        self.followup = SimpleNamespace(send=mock.AsyncMock(return_value=self.list_message))
+        self.edit_original_response = mock.AsyncMock()
+
+    def sent(self):
+        """追加送出的每一則：(文字, 是否只有本人看得到, view)。"""
+        return [(call.args[0], call.kwargs.get("ephemeral", False), call.kwargs.get("view"))
+                for call in self.followup.send.await_args_list]
+
+    def last_edit(self):
+        kwargs = self.edit_original_response.await_args.kwargs
+        return kwargs["content"], kwargs["view"]
+
+
+class SongRequestTests(unittest.IsolatedAsyncioTestCase):
+    """面板的點歌視窗：歌名 → 清單 → 選一首；網址 → 直接加。"""
+
+    async def asyncSetUp(self):
+        bot = SimpleNamespace(get_channel=lambda channel_id: None, loop=asyncio.get_running_loop())
+        self.player = music_player.MusicPlayer(bot, SimpleNamespace(voice_channel_id=42, audio_mode="pcm"))
+        self.cog = SimpleNamespace(config=SimpleNamespace(voice_channel_id=42), player=self.player)
+        self.user = SimpleNamespace(id=7, display_name="小明", voice=SimpleNamespace(channel=SimpleNamespace(id=42)))
+        self.search = mock.AsyncMock(return_value=list(RESULTS))
+        self.enterContext(mock.patch.object(ytdl.YTDLSource, "search_videos", self.search))
+        self.fetched: list[str] = []
+        self.broken: dict[str, str] = {}
+        self.gate: asyncio.Event | None = None
+        self.while_fetching = lambda: None   # 抓歌那幾秒裡發生的事
+
+        async def fake_extract(url):
+            self.fetched.append(url)
+            if self.gate is not None:
+                await self.gate.wait()
+            self.while_fetching()
+            if url in self.broken:
+                raise YTDLError(self.broken[url])
+            title = next((r.title for r in RESULTS if r.url == url), "貼的那首")
+            return {"url": f"https://stream/{url[-11:]}", "title": title, "webpage_url": url, "duration": 200}
+
+        self.enterContext(mock.patch.object(ytdl.YTDLSource, "extract_single", fake_extract))
+
+    async def submit(self, text):
+        modal = announcer.SongRequestModal(self.cog)
+        modal.query._value = text   # Discord 送來的輸入就放在這裡
+        interaction = FakeInteraction(self.user)
+        await modal.on_submit(interaction)
+        return interaction
+
+    async def listing(self, text="稻香"):
+        """打歌名、回選歌清單那則的文字與 view。"""
+        interaction = await self.submit(text)
+        [(content, ephemeral, view)] = interaction.sent()
+        self.assertTrue(ephemeral, "清單只給點歌的人看")
+        return content, view
+
+    async def choose(self, view, index, interaction=None):
+        """從清單的下拉選單選第 index 筆（從 0 起），走選單自己的 callback。"""
+        interaction = interaction or FakeInteraction(self.user)
+        select = view.children[0]
+        select._values = [str(index)]   # Discord 送來的選擇就放在這裡
+        await select.callback(interaction)
+        return interaction
+
+    def queued(self):
+        return [(song.title, song.requested_by_id) for song in self.player.queue.interrupt_queue]
+
+    async def test_song_name_lists_results_to_pick_from(self):
+        content, view = await self.listing()
+        self.search.assert_awaited_once_with("稻香")
+        self.assertEqual([
+            "🔎 搜尋「稻香」的前 3 筆，選一首加進點歌：",
+            "1. 稻香｜周杰倫 Jay Chou｜3:44",
+            "2. 稻香 \\*Live\\*｜1:02:03",
+            "3. 稻香 鋼琴版｜琴房",
+            f"都不是？{announcer.CLARIFY_HINT}",
+        ], content.split("\n"))
+        options = view.children[0].options
+        self.assertEqual(["1. 稻香", "2. 稻香 *Live*", "3. 稻香 鋼琴版"], [o.label for o in options])
+        self.assertEqual(["周杰倫 Jay Chou・3:44", "1:02:03", "琴房"], [o.description for o in options])
+        self.assertEqual([], self.fetched, "還沒選就不抓、不加")
+        self.assertEqual([], self.queued())
+
+    async def test_picking_adds_that_song(self):
+        _, view = await self.listing()
+        interaction = await self.choose(view, 1)
+        self.assertEqual([watch("bbbbbbbbbbb")], self.fetched)
+        self.assertEqual([("稻香 *Live*", 7)], self.queued())
+        self.assertEqual(("✅ 已加進點歌：**稻香 \\*Live\\***", None), interaction.last_edit(), "清單換成結果、拿掉選單")
+        self.assertEqual([("<@7> 點了 **稻香 \\*Live\\***（排隊第 1 順位）", False, None)], interaction.sent())
+
+    async def test_picking_twice_adds_one_song(self):
+        """抓歌要幾秒，這段時間又選了一次：只加得進一首。"""
+        _, view = await self.listing()
+        self.gate = asyncio.Event()
+        first = asyncio.create_task(self.choose(view, 0))
+        await voice_fakes.until(lambda: self.fetched)
+        second = asyncio.create_task(self.choose(view, 2))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.gate.set()
+        await asyncio.gather(first, second)
+        self.assertEqual([("稻香", 7)], self.queued())
+        self.assertEqual([watch("aaaaaaaaaaa")], self.fetched)
+        self.assertTrue(view.is_finished(), "加過一首就收掉清單")
+
+    async def test_unplayable_pick_keeps_the_list(self):
+        _, view = await self.listing()
+        self.broken[watch("aaaaaaaaaaa")] = AGE_ERROR
+        interaction = await self.choose(view, 0)
+        content, kept = interaction.last_edit()
+        lines = content.split("\n")
+        self.assertEqual(f"❌ 第 1 首放不了：{AGE_REASON}。選別首試試。", lines[0])
+        self.assertEqual("1. 稻香｜周杰倫 Jay Chou｜3:44", lines[2], "清單照樣列著")
+        self.assertIs(view, kept, "選單留著讓他改選")
+        self.assertEqual([], self.queued())
+        self.assertEqual([], interaction.sent(), "放不了不發公開那則")
+
+        await self.choose(view, 2)
+        self.assertEqual([("稻香 鋼琴版", 7)], self.queued())
+
+    async def test_leaving_voice_before_picking_cancels(self):
+        _, view = await self.listing()
+        self.user.voice = None
+        interaction = await self.choose(view, 0)
+        self.assertEqual((announcer.LEFT_CHANNEL, None), interaction.last_edit())
+        self.assertEqual([], self.fetched)
+        self.assertEqual([], self.queued())
+
+    async def test_leaving_while_the_song_is_fetched_cancels(self):
+        """抓歌比離開後的寬限久：離開時的移除早跑完了，這首不能晚一步加進去。"""
+        def leave():
+            self.user.voice = None
+        self.while_fetching = leave
+        _, view = await self.listing()
+        picked = await self.choose(view, 0)
+        self.assertEqual([], self.queued())
+        self.assertEqual((announcer.LEFT_CHANNEL, None), picked.last_edit())
+        self.assertEqual([], picked.sent(), "沒加進去不發公開那則")
+
+        self.user.voice = SimpleNamespace(channel=SimpleNamespace(id=42))
+        self.while_fetching = leave
+        posted = await self.submit("https://youtu.be/zzzzzzzzzzz")
+        self.assertEqual([], self.queued(), "貼網址的也一樣")
+        self.assertEqual([(announcer.LEFT_CHANNEL, True, None)], posted.sent())
+
+    async def test_list_edit_failure_still_announces(self):
+        """歌已經加進去，改清單那則碰上 Discord 出錯：公開那則照發，不然本人以為沒點到、再點一次就排兩首。"""
+        _, view = await self.listing()
+        interaction = FakeInteraction(self.user)
+        interaction.edit_original_response.side_effect = discord.DiscordServerError(
+            SimpleNamespace(status=503, reason="Service Unavailable"), "")
+        with self.assertLogs(announcer.logger, "WARNING") as logs:
+            await self.choose(view, 0, interaction)
+        self.assertEqual([("稻香", 7)], self.queued())
+        self.assertEqual([("<@7> 點了 **稻香**（排隊第 1 順位）", False, None)], interaction.sent())
+        self.assertIn("503", logs.output[0])
+
+    async def test_queue_position_is_taken_when_the_song_is_added(self):
+        """改清單那則要等 Discord 回應，這段時間播到這首、佇列空了：公開那則照樣寫加進去那一刻的順位。"""
+        _, view = await self.listing()
+        interaction = FakeInteraction(self.user)
+        interaction.edit_original_response.side_effect = lambda **kwargs: self.player.queue.get_next()
+        await self.choose(view, 0, interaction)
+        self.assertEqual([("<@7> 點了 **稻香**（排隊第 1 順位）", False, None)], interaction.sent())
+
+    async def test_no_results_asks_for_the_singer_or_a_link(self):
+        self.search.return_value = []
+        interaction = await self.submit("要愛愛")
+        self.assertEqual([(f"❌ YouTube 沒搜到「要愛愛」。{announcer.CLARIFY_HINT}", True, None)], interaction.sent())
+
+    async def test_search_failure_is_told(self):
+        self.search.side_effect = YTDLError("搜尋失敗: Unable to download API page")
+        interaction = await self.submit("稻香")
+        self.assertEqual([("❌ 點歌失敗：搜尋失敗，晚點再試。", True, None)], interaction.sent())
+
+    async def test_url_is_added_without_a_list(self):
+        interaction = await self.submit("https://youtu.be/zzzzzzzzzzz")
+        self.search.assert_not_awaited()
+        self.assertEqual(["https://youtu.be/zzzzzzzzzzz"], self.fetched)
+        self.assertEqual([("貼的那首", 7)], self.queued())
+        self.assertEqual([("<@7> 點了 **貼的那首**（排隊第 1 順位）", False, None)], interaction.sent())
+
+    async def test_url_failure_tells_the_reason(self):
+        self.broken["https://youtu.be/zzzzzzzzzzz"] = COPYRIGHT_ERROR
+        interaction = await self.submit("https://youtu.be/zzzzzzzzzzz")
+        self.assertEqual([("❌ 點歌失敗：版權限制，已被權利方封鎖", True, None)], interaction.sent())
+
+    async def test_list_times_out(self):
+        interaction = await self.submit("稻香")
+        [(_, _, view)] = interaction.sent()
+        await view.on_timeout()
+        interaction.list_message.edit.assert_awaited_once_with(content=announcer.PICK_TIMED_OUT, view=None)
 
 
 if __name__ == "__main__":
