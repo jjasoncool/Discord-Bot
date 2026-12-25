@@ -31,13 +31,14 @@ import re
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 import discord
 from discord.ext import commands
 
 logger = logging.getLogger(__name__)
 from utils.media_probe import run_media_tool
 from .queue import MusicQueue
-from .ytdl import YTDLSource
+from .ytdl import YTDLSource, unplayable_reason
 from .config import MusicConfig, playlist_key, read_state, save_state
 from .models import Song
 from .exceptions import QueueEmptyError
@@ -408,15 +409,7 @@ class MusicPlayer:
                 try:
                     info = await YTDLSource.extract_stream(song.webpage_url)
                 except Exception as e:
-                    error_msg = str(e)
-                    if 'copyright' in error_msg.lower() or 'blocked' in error_msg.lower():
-                        reason = "版權限制，已被權利方封鎖"
-                    elif 'private' in error_msg.lower():
-                        reason = "私人影片，無法存取"
-                    elif 'unavailable' in error_msg.lower() or 'not available' in error_msg.lower():
-                        reason = "影片已不存在或被移除"
-                    else:
-                        reason = "無法取得串流資訊"
+                    reason = unplayable_reason(e)
                     logger.warning(f"[MusicPlayer] 跳過無法播放的歌曲: {song.title} ({reason})")
                     self.queue.remove_song(song)
                     self.queue.current = None
@@ -703,9 +696,17 @@ class MusicPlayer:
         logger.warning(f"[MusicPlayer] 找不到上次播放的歌曲: {target_video_id}")
         return False
 
-    async def request_song(self, query: str, user: discord.User | discord.Member = None) -> Song:
-        """點歌：加入插播佇列排隊，不打斷當前歌曲"""
-        song = await YTDLSource.create_song(query)
+    async def request_song(self, url: str, user: discord.User | discord.Member = None, *,
+                           still_here: Callable[[], bool] | None = None) -> Song | None:
+        """點歌：照網址抓那一首、加入插播佇列排隊，不打斷當前歌曲。
+
+        打歌名的由面板先搜尋、讓點歌的人選好才把那首的網址交進來；抓不到丟 YTDLError。
+        `still_here` 在抓完、加進佇列前問一次點歌的人還在不在，不在就不加、回 None：
+        人離開時的移除（`drop_requests_by`）只動當下佇列裡的，抓得比那段寬限久的歌晚到，就沒人移除了。
+        """
+        song = await YTDLSource.create_song(url)
+        if still_here is not None and not still_here():
+            return None
         if user:
             song.requested_by = user.display_name
             song.requested_by_id = user.id
