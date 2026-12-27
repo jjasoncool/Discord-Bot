@@ -1,7 +1,7 @@
-"""Claude 的用量帳與額度：每次呼叫 Claude 記一列、照實際跑的模型計價；送出前先預扣，這期總額、每位乾爹的上限、
+"""線上模型的用量帳與額度：每次呼叫記一列、照實際跑的模型計價；送出前先預扣，這期總額、每位乾爹的上限、
 今天夜間工作能花多少都在這裡算、在這裡查。
 
-架構定位：服務層（`services`）。依賴 `sys_settings.llm_settings`（價格、額度分配 `claude.budget`，每次用到都重讀）、
+架構定位：服務層（`services`）。依賴 `sys_settings.llm_settings`（各家價格與額度分配，每次用到都重讀）、
   `sys_settings.time_settings`、`utils.runtime_file`（結算日）、`utils.pg_store`（帳的連線、建表、例外；表在分區
   `cloud_llm`）、`utils.owner_alerts`；不 import discord，也不 import anthropic：Claude 客戶端把回應的用量整理成
   `UsagePart` 交進來。上層：叫 Claude 的地方（乾爹串、/askai 高階、轉送給 Hermes 的端點、網搜備援的轉送、做檔）、乾爹面板、
@@ -16,7 +16,10 @@
   `fallback_message`；其他種類的不算），網搜次數算在最後一段；沒有 `iterations` 就是一段。
 - `cost_usd(parts, prices)`：照每段實際跑的模型計價；價目表沒有那顆模型丟 `UnknownModelPrice`。
 - `estimate_usd(model, prices, input_tokens=, max_tokens=)`：送出前預扣的估計：輸入全部照沒有快取算，輸出照上限算。
-- `Charge(workspace, feature, user_id=, ref=)`：這筆算誰的。`workspace` 是 `SPONSOR`（乾爹）或 `NIGHTLY`（夜間）。
+- `openai_part_from_usage(model, usage)`：Responses API 的快取讀寫已含在輸入總數裡，拆開才不會重複計價。
+- `Charge(workspace, feature, user_id=, ref=, provider=)`：這筆算誰的。`workspace` 是 `SPONSOR`（乾爹）或 `NIGHTLY`（夜間）。
+  `provider` 預設 claude，另一個是 openai。兩家的預付額度、結算日與價格各自獨立，乾爹共用一份基本額度，
+  照原本的結算日重置。期末放寬只適用 Claude。
 - `NIGHTLY_JOB_FEATURES`（`FEATURE_EVENING`、`FEATURE_MORNING`）：夜間工作（晚上、早上兩輪）記帳用的功能代號；`is_nightly_job(charge)`：這筆算不算夜間工作
   （那兩種功能，或夜間工作區裡 ref 是 Hermes 工作編號的，例如夜間工作叫的網搜備援）。
 - `billing_period(now, billing_day)`：這一期的起點（結算日 00:00，本機時區）與下一期的起點。
@@ -24,26 +27,28 @@
   網搜備援白天與夜間今天各幾次、是不是放寬中、是不是這期最後一天。
 - `relaxed_next(last_day, base_usd)`：放寬期間給乾爹看的「之後怎樣」那半句（明天照這期剩下的錢重算；這期最後一天是
   明天開始新的一期、上限回到原本的）：提醒、開串、額度、交辦研究都用這一句；`RELAXED_RULE`：放寬的上限怎麼算那半句。
-- `WebSearches(day, night)`：今天的 Claude 網搜次數，白天（夜間工作以外全部）與夜間工作分開數。
+- `WebSearches(day, night)`：一家供應商今天的網搜次數，白天（夜間工作以外全部）與夜間工作分開數。
 - `ClaudeLedger`：
   - `reserve(charge, estimate)` → `Reservation`：預扣；哪個上限不夠就丟 `QuotaExceeded`（哪一個、上限、已用多少）。
   - `reserve_up_to(charge, wanted, minimum, keep=)` → `Reservation`：預扣 `wanted`，但不超過這筆查的幾個上限還剩的、再
     扣掉 `keep`（做檔照格式的上限合計預扣，乾爹剩得不多時照剩的做；`keep` 留給同一輪接著要送的請求）；扣掉 `keep` 後
     剩不到 `minimum` 丟 `QuotaExceeded`（最緊的那個範圍，`estimate` 是 `minimum + keep`）。
-  - `settle(reservation, parts)` → `Settled`：照實際用量結算；回這筆花了多少、這次新跨過的提醒門檻（每期每個對象只回一次）。
+  - `settle(reservation, parts)` → `Settled`：照實際用量結算。OpenAI 轉送在送出前把驗過的單價放進
+    `reservation.openai_price`，串流期間改價或撤下模型不影響這筆。Claude 試答用這筆的 `claude_trial_price`，
+    正式工作只認價目表。回這筆花了多少、這次新跨過的提醒門檻。
   - `release(reservation)`：沒送出去（送出前就失敗）撤銷預扣。
   - `settle_reserved(reservation_id)` → （`Settled`, 這次結的）或 None：bot 重啟後收做到一半的單：那一筆還是預扣中就照
     預扣額結算（回 True 與新跨過的門檻）；已經結算過回那筆的花費與 False；找不到或已撤銷回 None。
-  - `spent(workspace, user_id=)`：本期那個工作區（或那位乾爹）已用多少（含還沒結算的預扣）；`period()`：本期起訖。
-  - `budget_today(now=None)` → `BudgetToday`：照帳算今天的額度（規則見下）；`budget_config()`：照的是哪一份額度分配
+  - `spent(workspace, user_id=)`：本期那個工作區（或那位乾爹）已用多少（含還沒結算的預扣）。給乾爹 id 合計兩家。
+  - `period(provider=)`：本期起訖。`budget_today(now=None, provider=)` → `BudgetToday`：照帳算今天的額度；`budget_config(provider=)`：照的是哪一份額度分配
     （設定檔現在的值）。
-  - `web_searches_today()` → `WebSearches`：今天（本機時區）Claude 網搜白天與夜間工作各用了幾次（網搜備援還沒結算的
-    每筆先算一次）。
-  - `summary(top=)` → `Summary`：本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數、今天的額度（主控台）。
+  - `web_searches_today(provider=)` → `WebSearches`：今天（本機時區）這家網搜白天與夜間工作各用了幾次。預設 Claude，
+    網搜備援還沒結算的每筆先算一次。轉送端點用預扣回傳的 `web_used_before`、`web_limit` 判斷是否要提醒群主。
+  - `summary(top=, provider=)` → `Summary`：該家本期起訖、兩個工作區已用、各功能花費、花最多的幾位乾爹、今天的網搜次數、今天的額度（主控台）。
   - `usage_by_refs(refs, *, workspace=SPONSOR)` → `RefUsage`：那個工作區裡這幾個 `ref`（乾爹串的 id、Hermes 的工作編號）
-    各花了多少美元與 token（不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串的花費）。
-  - `last_used`：最近一次結算或總覽算到的各對象（`pool`＝這期總額、`user:<id>`）→（已用, 上限）；`last_budget`：最近一次
-    算到的 `BudgetToday`。狀態面板讀這兩個，不必查資料庫。
+    各花了多少美元與 token（兩家合計、不分期）；`spent_by_refs(refs)`：乾爹工作區的美元那一欄（過往對話列每串的花費）。
+  - `last_used`：最近一次結算或總覽算到的各對象（`pool`、`openai_pool`、`user:<id>`）→（已用, 上限）；
+    `last_budget`：最近一次算到的 Claude 額度。狀態面板讀這兩個，不必查資料庫。
   - `areserve`、`areserve_up_to`、`asettle`、`asettle_reserved`、`arelease`、`aspent`、`abudget_today`、
     `aweb_searches_today`、`asummary`、`aspent_by_refs`、`ausage_by_refs`：同上，丟到這裡自己的單一執行緒跑。`asettle`、
     `asettle_reserved` 另外把這期總額新跨過的門檻通知群主（狀態面板「Claude 預算」那一項）；個人的門檻交回呼叫端轉告那位乾爹。
@@ -72,7 +77,7 @@
 - 預扣時查（兩個工作區共用一把 advisory lock，乾爹與夜間同時預扣也不會兩邊都看到「還夠」）：乾爹（有給人）先查個人
   上限（`user`）；每一筆都查這期已用（含還沒結算的預扣）加這次的估計不超過總額（`pool`）；夜間工作（`is_nightly_job`）
   再查今天夜間工作已花的加這次不超過今天能花的（`nightly`）。夜間工作區的其他請求（插話、本地 /askai 的網搜備援、
-  認不出是哪件的 Hermes 呼叫）只查總額。
+  認不出是哪件的 Hermes 呼叫）不扣夜間工作預算。網搜備援在同一把鎖裡另查次數，避免好幾件一起用掉最後一次。
 - 提醒門檻（`notice_ratios`）看這期總額與每位乾爹的上限；夜間今天能花多少每天都變，不提醒。每期每個門檻一次；放寬的
   那幾天每人的上限每天重算，個人的門檻改成每天各一次、用完講「今天的」（預扣擋下時範圍是 `user_today`），放寬前就用到
   原本上限的人：這一筆讓他這期到達或超過原本的上限、而現在的上限比原本高時，多一則 `raised`（這期一次；放寬前就被
@@ -81,7 +86,7 @@
   這期結束後才結算的那一筆（上一期最後一天預扣、過了 00:00 才結算）不發個人的提醒（放寬與否都一樣）：那一期已經結束；
   這期總額給群主的通知照舊。給乾爹看的提醒只給本人：/askai 高階的回答是公開的，
   呼叫端要另外用只有本人看得到的訊息送。
-- 網搜備援每天的次數：白天與夜間工作各一份，基本次數 `web_day_limit`、`web_night_limit`；今天這份錢（這期還沒用的扣掉
+- 網搜備援每天的次數：每家白天與夜間工作各一份，基本次數 `web_day_limit`、`web_night_limit`；今天這份錢（這期還沒用的扣掉
   替乾爹留的、平分到還能用的天數）夠付幾輪「基本次數 × 一次大約的花費」就放寬幾倍，最多三倍、不會比基本次數少。
 - 先預扣再送：一個請求花多少要結束才知道，好幾串同時進行時會一起超過上限。預扣與檢查在同一個交易裡。
 - 結算照實際跑的模型（`UsagePart.model`），不照請求指定的那顆：官方換手後價格不同。
@@ -90,6 +95,8 @@
 - 一期從結算日 00:00（本機時區）起算。結算日在 `settings/runtime/claude_billing.json` 的 `billing_day`（主控台設），
   沒設或寫錯當成每月 1 號；那個月沒有那一天（31 號遇到小月）就用那個月的最後一天。沒設時這個行程第一次預扣就私訊
   群主一次（設了就解除）：期間算錯，每天能花多少、哪天重置都跟著錯。
+- OpenAI 的結算日另讀 `openai.billing_day`。填 0 時只有一份總額，跨月不重置、夜間不分配預算。轉送端點確認付費
+  備援已開放後，白天仍有基本次數，含使用夜間金鑰的本地 /askai 和插話。
 - 兩個自我檢查都只通知、不擋：結算日沒設；Anthropic 說額度不足（`anote_credit_out`）但帳上這期還沒用到總額的 97%（別處也在用
   這份額度，或結算日設錯、帳的期間跟附送額度對不上）。
 - 表在第一次用到時才建（每個行程一次）；只新增與更新，不刪。乾爹的 Discord id 在表裡存整數，程式這邊（`Charge.user_id`）是字串。之後加欄位要另寫 `ALTER TABLE … ADD COLUMN IF NOT EXISTS`。
@@ -119,6 +126,7 @@ from sys_settings.llm_settings import (
     LLM_RUNTIME_CONFIG_PATH,
     ClaudeBudget,
     ClaudeModelPrice,
+    OpenAIConfig,
     load_llm_runtime_config,
 )
 from sys_settings.paths import runtime_path
@@ -131,9 +139,19 @@ T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 
-#: 工作區：乾爹專屬功能、夜間工作（各對應 Anthropic 後台的一個工作區與一把金鑰）
+#: 乾爹與夜間的工作區名稱沿用舊帳，表裡只給新供應商加前綴，重啟後能從預扣還原是哪一家。
 SPONSOR = "sponsor"
 NIGHTLY = "nightly"
+_WORKSPACES = {
+    "claude": {SPONSOR: SPONSOR, NIGHTLY: NIGHTLY},
+    "openai": {SPONSOR: "openai_sponsor", NIGHTLY: "openai_nightly"},
+}
+_BY_WORKSPACE = {name: (provider, workspace) for provider, names in _WORKSPACES.items()
+                 for workspace, name in names.items()}
+_POOL = {"claude": "pool", "openai": "openai_pool"}
+_POOL_NAMES = {"pool": "Claude", "openai_pool": "OpenAI"}
+#: 未指定結算日時，從第一筆使用起累計同一份總額，避免每月多放一份。
+_UNSET_PERIOD = (datetime.fromtimestamp(0, APP_TZ), datetime(9999, 12, 31, tzinfo=APP_TZ))
 #: 每次網搜的價格（官方每千次 10 美元）
 WEB_SEARCH_USD = 0.01
 #: 結算日（主控台設）：{"billing_day": 1～31}
@@ -150,6 +168,7 @@ _CREDIT_MATCH_RATIO = 0.97
 FEATURE_EVENING = "knowledge_evening"
 FEATURE_MORNING = "knowledge_morning"
 NIGHTLY_JOB_FEATURES = (FEATURE_EVENING, FEATURE_MORNING)
+FEATURE_MODEL_TRIAL = "model_trial"
 #: Hermes 工作編號的開頭：夜間工作區裡 ref 是工作編號的那幾筆是夜間工作叫的（例如它的 Claude 網搜備援，功能是 web_fallback）
 _JOB_REF_PREFIX = "job-"
 #: 網搜備援的次數跟著錢放寬：一次大約花多少美元（一般情況實算約 0.056）、最多放寬到基本次數的幾倍
@@ -205,26 +224,26 @@ RESERVED, SETTLED, RELEASED = "reserved", "settled", "released"
 
 #: 這一列是不是夜間工作的（同 `is_nightly_job`）；ref 是 NULL 時先換成空字串，整個條件才不會是 NULL（NOT 起來也一樣）
 _NIGHTLY_JOB_SQL = ("(feature IN (" + ", ".join(f"'{feature}'" for feature in NIGHTLY_JOB_FEATURES) + ")"
-                    f" OR (workspace = '{NIGHTLY}' AND left(COALESCE(ref, ''), {len(_JOB_REF_PREFIX)})"
+                    f" OR (workspace = %(nightly)s AND left(COALESCE(ref, ''), {len(_JOB_REF_PREFIX)})"
                     f" = '{_JOB_REF_PREFIX}'))")
 
 _SQL_LOCK = "SELECT pg_advisory_xact_lock(hashtext(%s))"
 _SQL_SUM = (f"SELECT COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
-            f" WHERE workspace = %s AND status <> '{RELEASED}' AND created_at >= %s AND created_at < %s")
+            f" WHERE workspace = ANY(%s) AND status <> '{RELEASED}' AND created_at >= %s AND created_at < %s")
 _SQL_SUM_USER = _SQL_SUM + " AND user_id = %s"
 #: 算今天的額度要的幾個數（含還沒結算的預扣）：這期全部已用、這期到今天 00:00 的已用、其中乾爹的、最近幾天
 #: （到今天 00:00）乾爹花的、夜間工作今天花的、這期用過的乾爹人數
 _SQL_BOOKS = (
     "SELECT COALESCE(SUM(cost_usd) FILTER (WHERE created_at >= %(start)s), 0),"
     " COALESCE(SUM(cost_usd) FILTER (WHERE created_at >= %(start)s AND created_at < %(midnight)s), 0),"
-    f" COALESCE(SUM(cost_usd) FILTER (WHERE workspace = '{SPONSOR}' AND created_at >= %(start)s"
+    " COALESCE(SUM(cost_usd) FILTER (WHERE workspace = %(sponsor)s AND created_at >= %(start)s"
     " AND created_at < %(midnight)s), 0),"
-    f" COALESCE(SUM(cost_usd) FILTER (WHERE workspace = '{SPONSOR}' AND created_at >= %(window)s"
+    " COALESCE(SUM(cost_usd) FILTER (WHERE workspace = %(sponsor)s AND created_at >= %(window)s"
     " AND created_at < %(midnight)s), 0),"
     f" COALESCE(SUM(cost_usd) FILTER (WHERE {_NIGHTLY_JOB_SQL} AND created_at >= %(midnight)s), 0),"
-    f" COUNT(DISTINCT user_id) FILTER (WHERE workspace = '{SPONSOR}' AND created_at >= %(start)s)"
+    " COUNT(DISTINCT user_id) FILTER (WHERE workspace = %(sponsor)s AND created_at >= %(start)s)"
     f" FROM {_USAGE} WHERE status <> '{RELEASED}' AND created_at >= LEAST(%(start)s, %(window)s)"
-    " AND created_at < %(end)s")
+    " AND created_at < %(end)s AND workspace IN (%(sponsor)s, %(nightly)s)")
 _SQL_RESERVE = (f"INSERT INTO {_USAGE} (workspace, feature, user_id, ref, status, estimate_usd, cost_usd)"
                 f" VALUES (%s, %s, %s, %s, '{RESERVED}', %s, %s) RETURNING id")
 _SQL_SETTLE = (f"UPDATE {_USAGE} SET status = '{SETTLED}', model = %s, input_tokens = %s, cache_read_tokens = %s,"
@@ -240,27 +259,37 @@ _SQL_SETTLE_RESERVED = (f"UPDATE {_USAGE} SET status = '{SETTLED}', parts = %s::
                         f" WHERE id = %s AND status = '{RESERVED}' RETURNING cost_usd")
 _SQL_NOTICE = (f"INSERT INTO {_NOTICES} (period_start, scope, level) VALUES (%s, %s, %s)"
                " ON CONFLICT DO NOTHING RETURNING level")
-#: 今天的 Claude 網搜次數，白天（夜間工作以外）與夜間工作分開：結算過的照實際；網搜備援還在預扣中（送出了、還沒
+#: 各家今天的網搜次數，白天（夜間工作以外）與夜間工作分開：結算過的照實際；網搜備援還在預扣中（送出了、還沒
 #: 結算）的每筆先算一次，同時打進來的幾個請求才不會都讀到同一個數字、一起超過每天的上限
 _WEB_COUNT = (f"CASE WHEN status = '{SETTLED}' THEN web_searches"
               f" WHEN status = '{RESERVED}' AND feature = 'web_fallback' THEN 1 ELSE 0 END")
 _SQL_WEB_TODAY = (f"SELECT COALESCE(SUM({_WEB_COUNT}) FILTER (WHERE NOT {_NIGHTLY_JOB_SQL}), 0),"
                   f" COALESCE(SUM({_WEB_COUNT}) FILTER (WHERE {_NIGHTLY_JOB_SQL}), 0)"
-                  f" FROM {_USAGE} WHERE created_at >= %s")
+                  f" FROM {_USAGE} WHERE created_at >= %(midnight)s AND workspace IN (%(sponsor)s, %(nightly)s)")
 _SQL_BY_FEATURE = (f"SELECT workspace, feature, COALESCE(SUM(cost_usd), 0) FROM {_USAGE}"
                    f" WHERE status <> '{RELEASED}' AND created_at >= %s AND created_at < %s"
-                   " GROUP BY workspace, feature ORDER BY 3 DESC")
+                   " AND workspace = ANY(%s) GROUP BY workspace, feature ORDER BY 3 DESC")
 #: 這幾個 ref 各花了多少與 token：輸入含讀快取與寫快取（讀快取另列，看有沒有吃到快取）；預扣中的照估計算進美元
 _SQL_BY_REFS = (f"SELECT ref, COALESCE(SUM(cost_usd), 0),"
                 " COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens), 0),"
                 f" COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM {_USAGE}"
-                f" WHERE workspace = %s AND status <> '{RELEASED}' AND ref = ANY(%s) GROUP BY ref")
+                f" WHERE workspace = ANY(%s) AND status <> '{RELEASED}' AND ref = ANY(%s) GROUP BY ref")
 _SQL_TOP_USERS = (f"SELECT user_id, SUM(cost_usd) FROM {_USAGE}"
-                  f" WHERE workspace = '{SPONSOR}' AND user_id IS NOT NULL AND status <> '{RELEASED}'"
+                  f" WHERE workspace = %s AND user_id IS NOT NULL AND status <> '{RELEASED}'"
                   " AND created_at >= %s AND created_at < %s GROUP BY user_id ORDER BY 2 DESC LIMIT %s")
 
 #: 帳的資料庫工作都在這條執行緒上跑（見規則）
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="claude-ledger")
+
+
+def _workspaces(provider: str) -> dict[str, str]:
+    if provider not in _WORKSPACES:
+        raise ValueError(f"不認得的線上模型供應商 {provider!r}")
+    return _WORKSPACES[provider]
+
+
+def _across_providers(workspace: str) -> list[str]:
+    return [names[workspace] for names in _WORKSPACES.values()]
 
 
 @dataclass(frozen=True)
@@ -279,20 +308,25 @@ class LedgerError(RuntimeError):
 
 
 class UnknownModelPrice(LedgerError):
-    """價目表（llm_runtime_config.json 的 claude.models）沒有這顆模型，算不出花了多少。"""
+    """這家供應商的價目表沒有這顆模型，算不出花了多少。"""
 
 
 #: `QuotaExceeded.scope` → 哪個額度（轉告 Hermes、寫 log 的話；給乾爹看的話在乾爹功能那邊）
-_SCOPE_WORDS = {"user": "這位乾爹這期的額度", "user_today": "這位乾爹今天的額度", "pool": "這期的 Claude 總額度",
-                "nightly": "今天夜間工作的額度"}
+_SCOPE_WORDS = {"user": "這位乾爹這期的額度", "user_today": "這位乾爹今天的額度",
+                "nightly": "今天夜間工作的額度", "web_day": "今天白天的網搜次數", "web_night": "今天夜間工作的網搜次數"}
 
 
 class QuotaExceeded(Exception):
     """這次的估計加上已用會超過某個上限：`scope` 是 `user`（那位乾爹這期的上限）、`pool`（這期總額，乾爹與夜間共用）
-    或 `nightly`（夜間工作今天能花的）。"""
+    或 `nightly`（夜間工作今天能花的）。`web_day`、`web_night` 表示網搜次數用完，單位為次。"""
 
-    def __init__(self, scope: str, limit: float, used: float, estimate: float) -> None:
-        super().__init__(f"{_SCOPE_WORDS.get(scope, scope)}不夠：上限 {limit:.2f} 美元、已用 {used:.4f}、這次估計 {estimate:.4f}")
+    def __init__(self, scope: str, limit: float, used: float, estimate: float, *, provider: str = "claude") -> None:
+        self._label = f"這期的 {_POOL_NAMES[_POOL[provider]]} 總額度" if scope == "pool" else _SCOPE_WORDS.get(scope, scope)
+        self._searches = scope in ("web_day", "web_night")
+        if self._searches:
+            super().__init__(f"{self._label}不夠：上限 {limit:g} 次、已用 {used:g} 次")
+        else:
+            super().__init__(f"{self._label}不夠：上限 {limit:.2f} 美元、已用 {used:.4f}、這次估計 {estimate:.4f}")
         self.scope, self.limit, self.used, self.estimate = scope, limit, used, estimate
 
     @property
@@ -301,12 +335,14 @@ class QuotaExceeded(Exception):
 
     def describe(self) -> str:
         """哪個額度不夠、還剩多少的一句話。"""
-        return f"{_SCOPE_WORDS.get(self.scope, self.scope)}不夠（剩 {self.remaining:.2f} 美元）"
+        if self._searches:
+            return f"{self._label}不夠（剩 {self.remaining:g} 次）"
+        return f"{self._label}不夠（剩 {self.remaining:.2f} 美元）"
 
 
 @dataclass(frozen=True)
 class UsagePart:
-    """一段用量：哪顆模型跑的、各種 token、網搜幾次。快取寫入分 5 分鐘與 1 小時兩種價格。"""
+    """一段用量。快取寫入短、長兩欄沿用 Claude 的欄名，OpenAI 分別記 30 分鐘與 12 小時。"""
 
     model: str
     input_tokens: int = 0
@@ -326,9 +362,10 @@ class Charge:
     feature: str
     user_id: Optional[str] = None
     ref: Optional[str] = None
+    provider: str = "claude"
 
     def __post_init__(self) -> None:
-        if self.workspace not in (SPONSOR, NIGHTLY):
+        if self.workspace not in _workspaces(self.provider):
             raise ValueError(f"不認得的工作區 {self.workspace!r}")
         if self.user_id not in (None, "") and not str(self.user_id).isdigit():
             raise ValueError(f"乾爹的 Discord id 要是數字：{self.user_id!r}")
@@ -351,6 +388,15 @@ class Reservation:
     estimate_usd: float
     period_start: datetime
     period_end: datetime
+    #: 個人額度重置日可能落在供應商這期中間，跨日結算仍照預扣那一期發提醒。
+    personal_period: Optional[tuple[datetime, datetime]] = None
+    #: OpenAI 送出時的模型與單價，只適用這一筆。保留模型名稱，避免拿別顆的價格結帳。
+    openai_price: Optional[Mapping[str, ClaudeModelPrice]] = None
+    #: 預扣前同一家同一時段的次數與上限。並行查詢可能讀到一樣的舊值，最後一次提醒要照鎖內的數字。
+    web_used_before: Optional[int] = None
+    web_limit: Optional[int] = None
+    #: Claude 新版尚未進價目表，試答結算只接受這筆預扣指定的候選價。
+    claude_trial_price: Optional[Mapping[str, ClaudeModelPrice]] = None
 
 
 @dataclass(frozen=True)
@@ -377,7 +423,7 @@ class Settled:
 
 @dataclass(frozen=True)
 class WebSearches:
-    """今天（本機時區 00:00 起）的 Claude 網搜次數：白天（夜間工作以外全部）、夜間工作。"""
+    """這家今天（本機時區 00:00 起）的網搜次數：白天（夜間工作以外全部）、夜間工作。"""
 
     day: int = 0
     night: int = 0
@@ -389,7 +435,7 @@ class BudgetToday:
 
     `total_usd`：這期總額；`spent_usd`：這期到現在全部已用；`days_left`：這期還能用幾天（含今天，最後一天不算）；
     `sponsor_reserve_usd`：替乾爹留的錢；`nightly_usd`：夜間工作今天還能花多少（已經扣掉今天花的，也不超過這期還沒用的）；
-    `person_usd`：每位乾爹這期的上限（最後幾天放寬後的）；`web_day_limit`、`web_night_limit`：今天 Claude 網搜備援
+    `person_usd`：每位乾爹這期的上限（最後幾天放寬後的）；`web_day_limit`、`web_night_limit`：這家今天網搜備援
     白天、夜間工作各最多幾次；`relaxed`：每人上限放寬中（在最後幾天、而且算出來比原本的多）；`last_day`：這期最後一天；
     `base_person_usd`：設定的每人上限（放寬前、下一期回到的那個數）。"""
 
@@ -436,16 +482,36 @@ class Summary:
     web_searches_today: WebSearches
     budget: BudgetToday
 
+    @property
+    def period_known(self) -> bool:
+        return self.period_end != _UNSET_PERIOD[1]
+
+
+def _count(value: Any) -> int:
+    return max(0, int(value)) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def openai_part_from_usage(model: str, usage: Mapping[str, Any]) -> UsagePart:
+    """Responses 的輸入總數含快取讀寫，輸出總數含思考。寫入缺少期限的部分照短效算。"""
+    details = usage.get("input_tokens_details")
+    details = details if isinstance(details, Mapping) else {}
+    split = details.get("cache_write_tokens_details")
+    split = split if isinstance(split, Mapping) else {}
+    cached = _count(details.get("cached_tokens"))
+    long = _count(split.get("ttl_12h_tokens"))
+    short = max(_count(split.get("ttl_30m_tokens")), _count(details.get("cache_write_tokens")) - long)
+    fresh = max(0, _count(usage.get("input_tokens")) - cached - short - long)
+    return UsagePart(model, input_tokens=fresh, cache_read_tokens=cached, cache_write_5m_tokens=short,
+                     cache_write_1h_tokens=long, output_tokens=_count(usage.get("output_tokens")))
+
 
 def part_from_usage(model: str, usage: Mapping[str, Any]) -> UsagePart:
     """API 回應的 `usage` → 一段用量。缺的欄位當 0（串流中斷時只拿得到一部分）。"""
-    def count(value: Any) -> int:
-        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
     split = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), Mapping) else {}
-    total_write = count(usage.get("cache_creation_input_tokens"))
+    total_write = _count(usage.get("cache_creation_input_tokens"))
     if "ephemeral_5m_input_tokens" in split or "ephemeral_1h_input_tokens" in split:
-        write_5m, write_1h = count(split.get("ephemeral_5m_input_tokens")), count(split.get("ephemeral_1h_input_tokens"))
+        write_5m, write_1h = _count(split.get("ephemeral_5m_input_tokens")), _count(split.get("ephemeral_1h_input_tokens"))
         # Claude 在 Anthropic 那邊連跑好幾步（伺服器端工具）時，細項只算到第一步、總數才是全部：
         # 差額照總數補上帳才跟帳單一致；只有 1 小時那格有數字時補進 1 小時，其他補進 5 分鐘
         shortfall = total_write - write_5m - write_1h
@@ -457,10 +523,10 @@ def part_from_usage(model: str, usage: Mapping[str, Any]) -> UsagePart:
     else:
         write_5m, write_1h = total_write, 0
     server = usage.get("server_tool_use") if isinstance(usage.get("server_tool_use"), Mapping) else {}
-    return UsagePart(model=model, input_tokens=count(usage.get("input_tokens")),
-                     cache_read_tokens=count(usage.get("cache_read_input_tokens")),
+    return UsagePart(model=model, input_tokens=_count(usage.get("input_tokens")),
+                     cache_read_tokens=_count(usage.get("cache_read_input_tokens")),
                      cache_write_5m_tokens=write_5m, cache_write_1h_tokens=write_1h,
-                     output_tokens=count(usage.get("output_tokens")), web_searches=count(server.get("web_search_requests")))
+                     output_tokens=_count(usage.get("output_tokens")), web_searches=_count(server.get("web_search_requests")))
 
 
 #: `usage.iterations` 裡算錢的那幾種：模型本身那一段、官方換手後接手的那一段
@@ -558,7 +624,7 @@ def _warn_if_billing_day_unset() -> None:
     _billing_day_warned = True
     owner_alerts.emit(ALERT_KIND, BILLING_DAY_ALERT,
                       "Claude 的結算日還沒設，帳先照每月 1 號算：這期起訖、每天能花多少、乾爹的重置日都會不準。"
-                      "到主控台「Claude 用量」按「設定結算日」，設成附送額度的帳單日（claude.ai 的 Billing 頁看得到）。",
+                      "到主控台「線上模型用量」按「設定結算日（Claude）」，設成附送額度的帳單日（claude.ai 的 Billing 頁看得到）。",
                       severity="warning")
 
 
@@ -568,6 +634,21 @@ def _real_prices() -> Mapping[str, ClaudeModelPrice]:
 
 def _real_budget() -> ClaudeBudget:
     return load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.budget
+
+
+def _openai_config() -> OpenAIConfig:
+    return load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).openai
+
+
+def _periods(now: datetime, provider: str) -> tuple[tuple[datetime, datetime], tuple[datetime, datetime]]:
+    """預扣那一刻的兩個週期。供應商重置時，乾爹用過的基本額度仍要等共同的結算日才重置。"""
+    _workspaces(provider)
+    personal = billing_period(now, billing_day())
+    if provider == "claude":
+        return personal, personal
+    day = _openai_config().billing_day
+    pool = billing_period(now, day) if day else _UNSET_PERIOD
+    return pool, personal
 
 
 def _web_limit(base: int, daily_usd: float) -> int:
@@ -581,6 +662,11 @@ def _web_limit(base: int, daily_usd: float) -> int:
 
 def _plan(books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetToday, float]:
     """照帳算今天的額度（規則見模組說明）：回（今天的額度, 夜間工作今天整天能花的，還沒扣掉今天已花的）。"""
+    if books.period_end == _UNSET_PERIOD[1]:
+        return BudgetToday(total_usd=budget.total_usd, spent_usd=round(books.total, 6), days_left=0,
+                           sponsor_reserve_usd=round(max(0.0, budget.total_usd - books.total), 6),
+                           nightly_usd=0.0, person_usd=budget.person_usd, base_person_usd=budget.person_usd,
+                           web_day_limit=budget.web_day_limit, web_night_limit=0), 0.0
     to_end = (books.period_end.date() - now.date()).days
     days_left = max(1, to_end - 1)
     period_days = max(1, (books.period_end.date() - books.period_start.date()).days)
@@ -591,7 +677,7 @@ def _plan(books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetTod
     reserve = min(room, max(floor, demand))
     daily = max(0.0, budget.total_usd - books.before_today - reserve) / days_left
     person = budget.person_usd
-    if to_end <= budget.relax_last_days:
+    if budget.relax_last_days and to_end <= budget.relax_last_days:
         # 拿剩下的錢分，乾爹每花一筆上限就跟著縮，錢還剩一半就擋人；前幾天放寬時多用的人隔天也會整個被擋
         others_before = books.before_today - books.sponsor_before_today
         # 先替夜間留後面幾天的基本份（夜間那份平分到這期每一天 × 還能用幾天）：乾爹放寬的第一天就用光的話，夜間後面幾天就停了
@@ -626,12 +712,19 @@ class ClaudeLedger(PgStore):
         self.last_used: dict[str, tuple[float, float]] = {}
         self.last_budget: Optional[BudgetToday] = None
 
-    def period(self) -> tuple[datetime, datetime]:
-        return billing_period(self._now(), billing_day())
+    def period(self, *, provider: str = "claude") -> tuple[datetime, datetime]:
+        return _periods(self._now(), provider)[0]
 
-    def budget_config(self) -> ClaudeBudget:
+    def budget_config(self, *, provider: str = "claude") -> ClaudeBudget:
         """這本帳照的額度分配（設定檔現在的值）：主控台顯示起點與基本次數用。"""
-        return self._budget()
+        _workspaces(provider)
+        base = self._budget()
+        if provider == "claude":
+            return base
+        # 基本額度只有一份。即使兩邊設定不同，也不能靠換供應商拿到第二份或挪用期末放寬的錢。
+        return _openai_config().budget.model_copy(update={
+            "person_usd": base.person_usd, "relax_last_days": 0,
+        })
 
     def _local(self, now: Optional[datetime]) -> datetime:
         if now is None:
@@ -641,106 +734,123 @@ class ClaudeLedger(PgStore):
     @staticmethod
     def _sum(cur, workspace: str, start: datetime, end: datetime, user_id: Optional[str]) -> float:
         if user_id is None:
-            cur.execute(_SQL_SUM, (workspace, start, end))
+            cur.execute(_SQL_SUM, ([workspace], start, end))
         else:
-            cur.execute(_SQL_SUM_USER, (workspace, start, end, _db_user(user_id)))
+            cur.execute(_SQL_SUM_USER, (_across_providers(workspace), start, end, _db_user(user_id)))
         return float(cur.fetchone()[0])
 
     @staticmethod
-    def _books(cur, now: datetime, start: datetime, end: datetime, window_days: int) -> _Books:
+    def _books(cur, now: datetime, start: datetime, end: datetime, window_days: int, provider: str) -> _Books:
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
         cur.execute(_SQL_BOOKS, {"start": start, "end": end, "midnight": midnight,
-                                 "window": midnight - timedelta(days=window_days)})
+                                 "window": midnight - timedelta(days=window_days), **_workspaces(provider)})
         total, before, sponsor_before, sponsor_window, nightly_today, sponsors = cur.fetchone()
         return _Books(period_start=start, period_end=end, total=float(total), before_today=float(before),
                       sponsor_before_today=float(sponsor_before), sponsor_window=float(sponsor_window),
                       nightly_jobs_today=float(nightly_today), sponsors=int(sponsors))
 
     @staticmethod
-    def _web_today(cur, now: datetime) -> WebSearches:
-        cur.execute(_SQL_WEB_TODAY, (now.replace(hour=0, minute=0, second=0, microsecond=0),))
+    def _web_today(cur, now: datetime, provider: str) -> WebSearches:
+        cur.execute(_SQL_WEB_TODAY, {"midnight": now.replace(hour=0, minute=0, second=0, microsecond=0),
+                                     **_workspaces(provider)})
         day, night = cur.fetchone()
         return WebSearches(day=int(day), night=int(night))
 
-    def _remember(self, books: _Books, budget: ClaudeBudget, now: datetime) -> tuple[BudgetToday, float]:
+    def _remember(self, books: _Books, budget: ClaudeBudget, now: datetime, provider: str) -> tuple[BudgetToday, float]:
         today, nightly_allowance = _plan(books, budget, now)
-        self.last_budget = today
-        self.last_used["pool"] = (books.total, budget.total_usd)
+        if provider == "claude":
+            self.last_budget = today
+        self.last_used[_POOL[provider]] = (books.total, budget.total_usd)
         return today, nightly_allowance
 
-    def _room(self, cur, charge: Charge, now: datetime, start: datetime, end: datetime,
-              budget: ClaudeBudget) -> list[tuple[str, float, float]]:
-        """這筆預扣要查的上限，照查的順序：（範圍, 上限, 已用）。乾爹（有給人）先查個人的；每一筆都查這期總額；
-        夜間工作再查今天夜間能花的。"""
-        books = self._books(cur, now, start, end, budget.reserve_window_days)
+    def _room(self, cur, charge: Charge, now: datetime, period: tuple[datetime, datetime],
+              personal: tuple[datetime, datetime]) -> tuple[list[tuple[str, float, float]], BudgetToday]:
+        """這筆預扣的金額限制（範圍, 上限, 已用），以及同一次算出的今日額度，給網搜備援查次數。"""
+        budget = self.budget_config(provider=charge.provider)
+        books = self._books(cur, now, *period, budget.reserve_window_days, charge.provider)
         today, nightly_allowance = _plan(books, budget, now)
         limits = []
         if charge.workspace == SPONSOR and charge.user_id:
-            used = self._sum(cur, SPONSOR, start, end, charge.user_id)
+            used = self._sum(cur, SPONSOR, *personal, charge.user_id)
             # 放寬期間的上限每天重算：跟乾爹說的是「今天的」用完了、明天再試，不是等下次結算日
             limits.append(("user_today" if today.relaxed else "user", today.person_usd, used))
         limits.append(("pool", budget.total_usd, books.total))
-        if is_nightly_job(charge):
+        # 結算日未知，夜間金鑰只供明確由本地 /askai 或插話發起的白天網搜。來源不明的也不放行。
+        local_web = charge.feature == "web_fallback" and charge.ref in ("askai", "ambient")
+        if is_nightly_job(charge) or (charge.workspace == NIGHTLY and period == _UNSET_PERIOD and not local_web):
             limits.append(("nightly", nightly_allowance, books.nightly_jobs_today))
-        return limits
+        return limits, today
 
-    def _insert_reservation(self, cur, charge: Charge, amount: float, start: datetime, end: datetime) -> Reservation:
-        cur.execute(_SQL_RESERVE, (charge.workspace, charge.feature, _db_user(charge.user_id), charge.ref, amount, amount))
+    def _insert_reservation(self, cur, charge: Charge, amount: float, period: tuple[datetime, datetime],
+                            personal: tuple[datetime, datetime], now: datetime, today: BudgetToday) -> Reservation:
+        used = limit = None
+        if charge.feature == "web_fallback":
+            # 轉送前的預查可能已經過時。每個請求最多搜一次，這筆寫入後下一個拿到鎖的就會算進去。
+            counts = self._web_today(cur, now, charge.provider)
+            night = is_nightly_job(charge)
+            used, limit = (counts.night, today.web_night_limit) if night else (counts.day, today.web_day_limit)
+            if used >= limit:
+                raise QuotaExceeded("web_night" if night else "web_day", limit, used, 1, provider=charge.provider)
+        workspace = _workspaces(charge.provider)[charge.workspace]
+        cur.execute(_SQL_RESERVE, (workspace, charge.feature, _db_user(charge.user_id), charge.ref, amount, amount))
         row_id = cur.fetchone()[0]
-        return Reservation(id=int(row_id), charge=charge, estimate_usd=amount, period_start=start, period_end=end)
+        return Reservation(id=int(row_id), charge=charge, estimate_usd=amount, period_start=period[0], period_end=period[1],
+                           personal_period=personal, web_used_before=used, web_limit=limit)
 
     @_db_errors
     def reserve(self, charge: Charge, estimate: float) -> Reservation:
         self._ensure_tables()
         now = self._now()
-        start, end = billing_period(now, billing_day())
-        budget = self._budget()
+        period, personal = _periods(now, charge.provider)
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_LOCK, (_LOCK_KEY,))
-            for scope, limit, used in self._room(cur, charge, now, start, end, budget):
-                if used + estimate > limit:
-                    raise QuotaExceeded(scope, limit, used, estimate)
-            return self._insert_reservation(cur, charge, estimate, start, end)
+            limits, today = self._room(cur, charge, now, period, personal)
+            for scope, limit, used in limits:
+                if limit <= 0 or used + estimate > limit:
+                    raise QuotaExceeded(scope, limit, used, estimate, provider=charge.provider)
+            return self._insert_reservation(cur, charge, estimate, period, personal, now, today)
 
     @_db_errors
     def reserve_up_to(self, charge: Charge, wanted: float, minimum: float, keep: float = 0.0) -> Reservation:
         self._ensure_tables()
         now = self._now()
-        start, end = billing_period(now, billing_day())
-        budget = self._budget()
+        period, personal = _periods(now, charge.provider)
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_LOCK, (_LOCK_KEY,))
-            limits = self._room(cur, charge, now, start, end, budget)
+            limits, today = self._room(cur, charge, now, period, personal)
             scope, limit, used = min(limits, key=lambda item: item[1] - item[2])
             # 同一輪還有請求要送（開單那一輪的回答）：整筆拿光的話，那則會被同一個上限擋下
             room = limit - used - keep
             if room < minimum:
-                raise QuotaExceeded(scope, limit, used, minimum + keep)
+                raise QuotaExceeded(scope, limit, used, minimum + keep, provider=charge.provider)
             # 往下取到小數第 6 位：四捨五入會比剩的多一點點，下一筆就以為還有
             amount = math.floor(min(wanted, room) * 1_000_000) / 1_000_000
-            return self._insert_reservation(cur, charge, amount, start, end)
+            return self._insert_reservation(cur, charge, amount, period, personal, now, today)
 
-    def _new_notices(self, cur, charge: Charge, start: datetime, end: datetime, now: datetime,
-                     budget: ClaudeBudget) -> list[Notice]:
-        """剛結算的這筆（期間 `start`～`end`）新跨過的提醒門檻；同時記下各對象的已用（`last_used`、`last_budget`）。"""
-        books = self._books(cur, now, start, end, budget.reserve_window_days)
-        today, _ = self._remember(books, budget, now)
-        scopes = [("pool", books.total, budget.total_usd)]
+    def _new_notices(self, cur, charge: Charge, now: datetime, period: tuple[datetime, datetime],
+                     personal: tuple[datetime, datetime]) -> list[Notice]:
+        """個人提醒兩家共用一份門檻和週期，總額各自通知。跨日結算只略過已結束那一期的個人提醒。"""
+        budget = self.budget_config(provider=charge.provider)
+        books = self._books(cur, now, *period, budget.reserve_window_days, charge.provider)
+        today, _ = self._remember(books, budget, now, charge.provider)
+        pool = _POOL[charge.provider]
+        scopes = [(pool, books.total, budget.total_usd, period, budget.notice_ratios)]
         if charge.workspace == SPONSOR and charge.user_id:
-            used = self._sum(cur, SPONSOR, start, end, charge.user_id)
-            scopes.insert(0, (f"user:{charge.user_id}", used, today.person_usd))
+            used = self._sum(cur, SPONSOR, *personal, charge.user_id)
+            ratios = budget.notice_ratios if charge.provider == "claude" else self._budget().notice_ratios
+            scopes.insert(0, (f"user:{charge.user_id}", used, today.person_usd, personal, ratios))
         notices = []
-        for scope, used, limit in scopes:
+        for scope, used, limit, (start, end), ratios in scopes:
             self.last_used[scope] = (used, limit)
-            relaxed = today.relaxed and scope != "pool"
-            if scope != "pool" and now >= end:
+            relaxed = today.relaxed and scope != pool
+            if scope != pool and now >= end:
                 # 上一期最後一天預扣、過了 00:00 才結算：那一期已經結束，個人的提醒（放寬與否）都不發；這期總額照舊通知群主
                 continue
             # 放寬期間每人的上限每天重算：門檻每天各算一次（鍵是今天、範圍加後綴），不然放寬前發過的那次會把之後的都擋掉；
             # 後綴讓它跟每期一次的鍵分開，結算日怎麼改都不會撞
             key = (now.date(), scope + _DAILY_SUFFIX) if relaxed else (start.date(), scope)
             words = dict(relaxed=relaxed, last_day=today.last_day, base_usd=budget.person_usd) if relaxed else {}
-            for ratio in budget.notice_ratios:
+            for ratio in ratios:
                 if used < ratio * limit:
                     continue
                 cur.execute(_SQL_NOTICE, (*key, ratio))
@@ -760,11 +870,16 @@ class ClaudeLedger(PgStore):
     def settle(self, reservation: Reservation, parts: list[UsagePart]) -> Settled:
         if not parts:
             raise LedgerError("結算沒有用量")
-        cost = cost_usd(parts, self._prices())
+        if reservation.charge.provider == "claude":
+            prices = self._prices()
+            if reservation.charge.feature == FEATURE_MODEL_TRIAL and reservation.claude_trial_price:
+                prices = {**prices, **reservation.claude_trial_price}
+        else:
+            prices = reservation.openai_price if reservation.openai_price is not None else _openai_config().models
+        cost = cost_usd(parts, prices)
         totals = {name: sum(getattr(part, name) for part in parts)
                   for name in ("input_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
                                "output_tokens", "web_searches")}
-        budget = self._budget()
         now = self._now()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_LOCK, (_LOCK_KEY,))
@@ -774,14 +889,13 @@ class ClaudeLedger(PgStore):
                                       json.dumps([asdict(part) for part in parts]), reservation.id))
             if cur.fetchone() is None:
                 raise LedgerError(f"第 {reservation.id} 筆預扣不在了或已經結算")
-            notices = self._new_notices(cur, reservation.charge, reservation.period_start, reservation.period_end,
-                                        now, budget)
+            period = (reservation.period_start, reservation.period_end)
+            notices = self._new_notices(cur, reservation.charge, now, period, reservation.personal_period or period)
         return Settled(cost_usd=cost, notices=notices)
 
     @_db_errors
     def settle_reserved(self, reservation_id: int) -> Optional[tuple[Settled, bool]]:
         self._ensure_tables()
-        budget = self._budget()
         now = self._now()
         with self._cursor(commit=True) as cur:
             cur.execute(_SQL_LOCK, (_LOCK_KEY,))
@@ -795,11 +909,14 @@ class ClaudeLedger(PgStore):
             cur.execute(_SQL_SETTLE_RESERVED, (json.dumps([{"interrupted": True}]), reservation_id))
             if cur.fetchone() is None:
                 raise LedgerError(f"第 {reservation_id} 筆預扣結算不了")
-            charge = Charge(str(workspace), str(feature), user_id=str(user_id) if user_id is not None else None,
-                            ref=ref)
+            if workspace not in _BY_WORKSPACE:
+                raise LedgerError(f"第 {reservation_id} 筆預扣的工作區不明")
+            provider, name = _BY_WORKSPACE[workspace]
+            charge = Charge(name, str(feature), user_id=str(user_id) if user_id is not None else None,
+                            ref=ref, provider=provider)
             # 期間照預扣那一刻算：跨過結算日才收的單算在它開單的那一期
-            start, end = billing_period(created_at.astimezone(APP_TZ), billing_day())
-            notices = self._new_notices(cur, charge, start, end, now, budget)
+            period, personal = _periods(created_at.astimezone(APP_TZ), provider)
+            notices = self._new_notices(cur, charge, now, period, personal)
         return Settled(cost_usd=float(cost), notices=notices), True
 
     @_db_errors
@@ -815,39 +932,40 @@ class ClaudeLedger(PgStore):
             return self._sum(cur, workspace, start, end, user_id)
 
     @_db_errors
-    def budget_today(self, now: Optional[datetime] = None) -> BudgetToday:
+    def budget_today(self, now: Optional[datetime] = None, *, provider: str = "claude") -> BudgetToday:
         """照帳算今天的額度；`now` 給要指定時刻的呼叫端（沒帶時區當成本機時區）。"""
         self._ensure_tables()
         now = self._local(now)
-        start, end = billing_period(now, billing_day())
-        budget = self._budget()
+        period, _ = _periods(now, provider)
+        budget = self.budget_config(provider=provider)
         with self._cursor() as cur:
-            books = self._books(cur, now, start, end, budget.reserve_window_days)
-        return self._remember(books, budget, now)[0]
+            books = self._books(cur, now, *period, budget.reserve_window_days, provider)
+        return self._remember(books, budget, now, provider)[0]
 
     @_db_errors
-    def web_searches_today(self) -> WebSearches:
+    def web_searches_today(self, *, provider: str = "claude") -> WebSearches:
         self._ensure_tables()
         with self._cursor() as cur:
-            return self._web_today(cur, self._now())
+            return self._web_today(cur, self._now(), provider)
 
     @_db_errors
-    def summary(self, top: int = 5) -> Summary:
+    def summary(self, top: int = 5, *, provider: str = "claude") -> Summary:
         self._ensure_tables()
         now = self._now()
-        start, end = billing_period(now, billing_day())
-        budget = self._budget()
+        (start, end), _ = _periods(now, provider)
+        budget = self.budget_config(provider=provider)
+        names = _workspaces(provider)
         with self._cursor() as cur:
-            cur.execute(_SQL_BY_FEATURE, (start, end))
-            by_feature = [(str(ws), str(feature), float(usd)) for ws, feature, usd in cur.fetchall()]
-            cur.execute(_SQL_TOP_USERS, (start, end, top))
+            cur.execute(_SQL_BY_FEATURE, (start, end, list(names.values())))
+            by_feature = [(_BY_WORKSPACE[ws][1], str(feature), float(usd)) for ws, feature, usd in cur.fetchall()]
+            cur.execute(_SQL_TOP_USERS, (names[SPONSOR], start, end, top))
             top_users = [(str(uid), float(usd)) for uid, usd in cur.fetchall()]
-            searches = self._web_today(cur, now)
-            books = self._books(cur, now, start, end, budget.reserve_window_days)
+            searches = self._web_today(cur, now, provider)
+            books = self._books(cur, now, start, end, budget.reserve_window_days, provider)
         totals = {SPONSOR: 0.0, NIGHTLY: 0.0}
         for workspace, _feature, usd in by_feature:
             totals[workspace] = totals.get(workspace, 0.0) + usd
-        today, _ = self._remember(books, budget, now)
+        today, _ = self._remember(books, budget, now, provider)
         return Summary(period_start=start, period_end=end, workspace_usd=totals, by_feature=by_feature,
                        top_users=top_users, web_searches_today=searches, budget=today)
 
@@ -860,7 +978,7 @@ class ClaudeLedger(PgStore):
             return {}
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_BY_REFS, (workspace, refs))
+            cur.execute(_SQL_BY_REFS, (_across_providers(workspace), refs))
             return {str(ref): RefUsage(usd=float(usd), input_tokens=int(tokens_in), cache_read_tokens=int(cached),
                                        output_tokens=int(tokens_out))
                     for ref, usd, tokens_in, cached, tokens_out in cur.fetchall()}
@@ -919,14 +1037,14 @@ class ClaudeLedger(PgStore):
     async def aspent(self, workspace: str, user_id: Optional[str] = None) -> float:
         return await self._run(self.spent, workspace, user_id)
 
-    async def abudget_today(self, now: Optional[datetime] = None) -> BudgetToday:
-        return await self._run(self.budget_today, now)
+    async def abudget_today(self, now: Optional[datetime] = None, *, provider: str = "claude") -> BudgetToday:
+        return await self._run(functools.partial(self.budget_today, provider=provider), now)
 
-    async def aweb_searches_today(self) -> WebSearches:
-        return await self._run(self.web_searches_today)
+    async def aweb_searches_today(self, *, provider: str = "claude") -> WebSearches:
+        return await self._run(functools.partial(self.web_searches_today, provider=provider))
 
-    async def asummary(self, top: int = 5) -> Summary:
-        return await self._run(self.summary, top)
+    async def asummary(self, top: int = 5, *, provider: str = "claude") -> Summary:
+        return await self._run(functools.partial(self.summary, provider=provider), top)
 
 
 _shared: Optional[ClaudeLedger] = None
@@ -935,10 +1053,11 @@ _shared: Optional[ClaudeLedger] = None
 def _alert_owner(notices: Iterable[Notice]) -> None:
     """這期總額的門檻通知群主（每期每個門檻只會進來一次）：還沒用完是提醒、用完是警報。個人的不在這裡發。"""
     for notice in notices:
-        if notice.scope != "pool":
+        name = _POOL_NAMES.get(notice.scope)
+        if name is None:
             continue
         state = "用完了" if notice.ratio >= 1.0 else f"用到 {notice.ratio:.0%}"
-        owner_alerts.emit(ALERT_KIND, notice.scope, f"Claude 這期的總額度{state}（${notice.used:.2f}／${notice.limit:g}）",
+        owner_alerts.emit(ALERT_KIND, notice.scope, f"{name} 這期的總額度{state}（${notice.used:.2f}／${notice.limit:g}）",
                           severity="error" if notice.ratio >= 1.0 else "warning")
 
 
@@ -967,7 +1086,7 @@ def notice_line(notice: Notice) -> str:
     if notice.ratio >= 1.0:
         if notice.relaxed:
             return f"你今天的乾爹額度用完了（{used}／{limit}），{relaxed_next(notice.last_day, notice.base_usd)}"
-        return f"你這期的乾爹額度用完了（{used}／{limit}），下次結算日之後才能再用高階模型。"
+        return f"你這期的乾爹基本額度用完了（{used}／{limit}），下次結算日重置。"
     when = "今天" if notice.relaxed else "這期"
     return f"你{when}的乾爹額度已用到 {notice.ratio:.0%}（{used}／{limit}）。"
 

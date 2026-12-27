@@ -1,10 +1,10 @@
-"""Claude 的用量帳與額度（`services/claude_usage.py`）。
+"""線上模型的用量帳與額度（`services/claude_usage.py`）。
 
 守的底線：
   - 計價照每段實際跑的模型（官方換手時一次有好幾段）；價目表沒有那顆模型就丟錯，不當成 0
-  - 預扣前查個人上限、這期總額（乾爹與夜間共用），夜間工作再查今天能花的；超過就丟錯、不留預扣
+  - 預扣前查個人上限、這期總額，夜間工作再查今天能花的，網搜另外查各家白天與夜間的次數。超過就不留預扣
   - 預扣算進已用、結算照實際；撤銷的不算也不能再結；重啟後照預扣額結算、不結第二次
-  - 一期從結算日 00:00 起算（小月用月底、跨年接得上）
+  - 兩家各照自己的結算日 00:00 重算總額，乾爹的基本額度合計，期末放寬只給 Claude
   - 8 成、10 成各提醒一次：這期總額通知群主，個人的不通知群主、交回給本人看
 
 同檔另有今天的額度（`budget_today`）、網搜次數、總覽、給群主的自我檢查幾組。
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest import mock
 
@@ -30,7 +31,7 @@ import psycopg2  # noqa: E402
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services import claude_usage as cu  # noqa: E402
-from sys_settings.llm_settings import ClaudeBudget, ClaudeModelPrice  # noqa: E402
+from sys_settings.llm_settings import ClaudeBudget, ClaudeModelPrice, OpenAIConfig  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 PRICES = {
@@ -48,6 +49,7 @@ class FakeDb:
         self.rows: list[dict] = []
         self.notices: set = set()
         self.locks: list = []
+        self.web_checks_locked: list[bool] = []
         self.fail = False
 
     @contextlib.contextmanager
@@ -70,6 +72,7 @@ class _Cursor:
         self.db = db
         self.result = None
         self.rows_out = []
+        self.locked = False
 
     def fetchone(self):
         return self.result
@@ -77,29 +80,30 @@ class _Cursor:
     def fetchall(self):
         return list(self.rows_out)
 
-    def _sum(self, workspace, start, end, user_id=None):
-        return sum(r["cost"] for r in self.db.rows if r["workspace"] == workspace and r["status"] != cu.RELEASED
+    def _sum(self, workspaces, start, end, user_id=None):
+        return sum(r["cost"] for r in self.db.rows if r["workspace"] in workspaces and r["status"] != cu.RELEASED
                    and start <= r["created_at"] < end and (user_id is None or r["user_id"] == user_id))
 
     @staticmethod
-    def _nightly_job(row):
+    def _nightly_job(row, nightly):
         return row["feature"] in ("knowledge_evening", "knowledge_morning") or (
-            row["workspace"] == cu.NIGHTLY and (row["ref"] or "").startswith("job-"))
+            row["workspace"] == nightly and (row["ref"] or "").startswith("job-"))
 
     def _books(self, p):
         live = [r for r in self.db.rows
-                if r["status"] != cu.RELEASED and min(p["start"], p["window"]) <= r["created_at"] < p["end"]]
+                if r["workspace"] in (p["sponsor"], p["nightly"]) and r["status"] != cu.RELEASED
+                and min(p["start"], p["window"]) <= r["created_at"] < p["end"]]
 
         def total(keep):
             return sum(r["cost"] for r in live if keep(r))
 
         return (total(lambda r: r["created_at"] >= p["start"]),
                 total(lambda r: p["start"] <= r["created_at"] < p["midnight"]),
-                total(lambda r: r["workspace"] == cu.SPONSOR and p["start"] <= r["created_at"] < p["midnight"]),
-                total(lambda r: r["workspace"] == cu.SPONSOR and p["window"] <= r["created_at"] < p["midnight"]),
-                total(lambda r: self._nightly_job(r) and r["created_at"] >= p["midnight"]),
+                total(lambda r: r["workspace"] == p["sponsor"] and p["start"] <= r["created_at"] < p["midnight"]),
+                total(lambda r: r["workspace"] == p["sponsor"] and p["window"] <= r["created_at"] < p["midnight"]),
+                total(lambda r: self._nightly_job(r, p["nightly"]) and r["created_at"] >= p["midnight"]),
                 len({r["user_id"] for r in live
-                     if r["workspace"] == cu.SPONSOR and r["user_id"] is not None and r["created_at"] >= p["start"]}))
+                     if r["workspace"] == p["sponsor"] and r["user_id"] is not None and r["created_at"] >= p["start"]}))
 
     def execute(self, sql, params=()):
         db = self.db
@@ -107,6 +111,7 @@ class _Cursor:
             self.result = None
         elif sql == cu._SQL_LOCK:
             db.locks.append(params[0])
+            self.locked = True
         elif sql == cu._SQL_SUM:
             self.result = (self._sum(*params),)
         elif sql == cu._SQL_SUM_USER:
@@ -146,39 +151,59 @@ class _Cursor:
         elif sql == cu._SQL_BY_FEATURE:
             totals = {}
             for r in db.rows:
-                if r["status"] != cu.RELEASED and params[0] <= r["created_at"] < params[1]:
+                if r["workspace"] in params[2] and r["status"] != cu.RELEASED and params[0] <= r["created_at"] < params[1]:
                     key = (r["workspace"], r["feature"])
                     totals[key] = totals.get(key, 0) + r["cost"]
             self.rows_out = sorted(((ws, f, usd) for (ws, f), usd in totals.items()), key=lambda t: -t[2])
         elif sql == cu._SQL_TOP_USERS:
             totals = {}
             for r in db.rows:
-                if (r["workspace"] == cu.SPONSOR and r["user_id"] and r["status"] != cu.RELEASED
-                        and params[0] <= r["created_at"] < params[1]):
+                if (r["workspace"] == params[0] and r["user_id"] and r["status"] != cu.RELEASED
+                        and params[1] <= r["created_at"] < params[2]):
                     totals[r["user_id"]] = totals.get(r["user_id"], 0) + r["cost"]
-            self.rows_out = sorted(totals.items(), key=lambda t: -t[1])[: params[2]]
+            self.rows_out = sorted(totals.items(), key=lambda t: -t[1])[: params[3]]
         elif sql == cu._SQL_BY_REFS:
             totals = {}
             for r in db.rows:
-                if r["workspace"] == params[0] and r["status"] != cu.RELEASED and r["ref"] in params[1]:
+                if r["workspace"] in params[0] and r["status"] != cu.RELEASED and r["ref"] in params[1]:
                     fresh, cached, write_5m, write_1h, out = r["tokens"]
                     usd, tokens_in, cache, tokens_out = totals.get(r["ref"], (0, 0, 0, 0))
                     totals[r["ref"]] = (usd + r["cost"], tokens_in + fresh + cached + write_5m + write_1h, cache + cached,
                                         tokens_out + out)
             self.rows_out = [(ref, *values) for ref, values in totals.items()]
         elif sql == cu._SQL_WEB_TODAY:
+            db.web_checks_locked.append(self.locked)
+
             def count(r):
                 return (r["web"] if r["status"] == cu.SETTLED
                         else 1 if r["status"] == cu.RESERVED and r["feature"] == "web_fallback" else 0)
 
-            today = [r for r in db.rows if r["created_at"] >= params[0]]
-            self.result = (sum(count(r) for r in today if not self._nightly_job(r)),
-                           sum(count(r) for r in today if self._nightly_job(r)))
+            today = [r for r in db.rows if r["created_at"] >= params["midnight"]
+                     and r["workspace"] in (params["sponsor"], params["nightly"])]
+            self.result = (sum(count(r) for r in today if not self._nightly_job(r, params["nightly"])),
+                           sum(count(r) for r in today if self._nightly_job(r, params["nightly"])))
         else:
             raise AssertionError(f"假表不認得這條語句：{sql[:60]}")
 
 
 class CostTests(unittest.TestCase):
+    def test_openai_counts_cached_reads_writes_and_reasoning_only_once(self):
+        usage = {"input_tokens": 100, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 30},
+                 "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 40,
+                                          "cache_write_tokens_details": {"ttl_30m_tokens": 10, "ttl_12h_tokens": 30}}}
+        part = cu.openai_part_from_usage("m-a", usage)
+        self.assertEqual(part, cu.UsagePart("m-a", 40, 20, 10, 30, 50))
+        self.assertAlmostEqual(cu.cost_usd([part], PRICES), (40 * 2 + 20 * 0.1 + 10 * 2.5 + 30 * 4 + 50 * 10) / 1_000_000)
+        for details, short, long in (
+            ({"cache_write_tokens": 40}, 40, 0),
+            ({"cache_write_tokens_details": {"ttl_30m_tokens": 10, "ttl_12h_tokens": 30}}, 10, 30),
+            ({"cache_write_tokens": 40, "cache_write_tokens_details": {"ttl_12h_tokens": 30}}, 10, 30),
+        ):
+            with self.subTest(details=details):
+                usage["input_tokens_details"] = details
+                self.assertEqual(cu.openai_part_from_usage("m-a", usage), cu.UsagePart("m-a", 60, 0, short, long, 50))
+        self.assertEqual(cu.openai_part_from_usage("m-a", {"input_tokens": 90}), cu.UsagePart("m-a", 90))
+
     def test_each_part_is_priced_by_the_model_that_ran(self):
         parts = [cu.UsagePart("m-a", input_tokens=1_000_000, cache_read_tokens=1_000_000, cache_write_5m_tokens=1_000_000,
                               cache_write_1h_tokens=1_000_000, output_tokens=1_000_000, web_searches=2),
@@ -705,7 +730,7 @@ class LedgerTests(unittest.TestCase):
         mine = cu.personal_notices(notices, 111)
         self.assertEqual([("user:111", 0.8), ("user:111", 1.0)], [(n.scope, n.ratio) for n in mine])
         self.assertEqual(["你這期的乾爹額度已用到 80%（$8.02／$10）。",
-                          "你這期的乾爹額度用完了（$10.04／$10），下次結算日之後才能再用高階模型。"],
+                          "你這期的乾爹基本額度用完了（$10.04／$10），下次結算日重置。"],
                          [cu.notice_line(n) for n in mine])
         relaxed = [cu.Notice("user:111", 0.8, 40.0, 48.5, relaxed=True), cu.Notice("user:111", 1.0, 48.6, 48.5, relaxed=True),
                    cu.Notice("user:111", 0.0, 10.2, 48.5, relaxed=True, kind="raised")]
@@ -718,9 +743,9 @@ class LedgerTests(unittest.TestCase):
         notices = [cu.Notice("user:111", 0.8, 8.02, 10.0), cu.Notice("pool", 0.8, 80.0, 100.0),
                    cu.Notice("user:222", 1.0, 10.3, 10.0), cu.Notice("user:111", 1.0, 10.04, 10.0)]
         self.assertEqual(["你這期的乾爹額度已用到 80%（$8.02／$10）。",
-                          "你這期的乾爹額度用完了（$10.04／$10），下次結算日之後才能再用高階模型。"],
+                          "你這期的乾爹基本額度用完了（$10.04／$10），下次結算日重置。"],
                          cu.notice_lines(notices, 111), "這期總額與別人的門檻不給他看")
-        self.assertEqual(["你這期的乾爹額度用完了（$10.30／$10），下次結算日之後才能再用高階模型。"],
+        self.assertEqual(["你這期的乾爹基本額度用完了（$10.30／$10），下次結算日重置。"],
                          cu.notice_lines(iter(notices), "222"), "id 是字串、門檻是一次性的迭代器也照算")
         self.assertEqual([], cu.notice_lines(notices, 333))
 
@@ -896,11 +921,244 @@ class LedgerTests(unittest.TestCase):
         self.assertAlmostEqual(self.ledger.spent(cu.SPONSOR, "111"), 0.01)
 
 
+class ProviderTests(unittest.TestCase):
+    """用兩個不同結算日和價目表，驗證換供應商不會多拿一份額度、也不會把另一家的錢扣掉。"""
+
+    def setUp(self):
+        self.now = NOW
+        self.db = FakeDb(lambda: self.now)
+        self.base = budget()
+        self.openai = OpenAIConfig(billing_day=15, models={"m-a": PRICES["m-b"]},
+                                   budget=budget(total_usd=2, person_usd=2, relax_last_days=30))
+        self.enterContext(mock.patch.object(cu, "_openai_config", lambda: self.openai))
+        self.enterContext(mock.patch.object(cu, "billing_day", lambda: 1))
+        self.enterContext(mock.patch.object(cu, "_billing_day_warned", True))
+        self.emit = self.enterContext(mock.patch.object(cu.owner_alerts, "emit"))
+        self.ledger = cu.ClaudeLedger(db=self.db, budget=lambda: self.base, prices=lambda: PRICES, now=lambda: self.now)
+        self.a = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t")
+        self.b = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t", provider="openai")
+
+    def test_openai_settles_at_the_sent_price_even_if_the_model_is_repriced_or_removed(self):
+        # 模擬轉送端點在送出時記下當時的單價。串流還沒結束就換價，下一筆才用新價。
+        def sent():
+            reservation = asyncio.run(self.ledger.areserve(self.b, 0.25))
+            return replace(reservation, openai_price={"m-a": self.openai.models["m-a"]})
+
+        parts = [cu.UsagePart("m-a", output_tokens=10_000)]
+        first = sent()
+        self.openai.models["m-a"] = PRICES["m-a"]
+        self.assertAlmostEqual(asyncio.run(self.ledger.asettle(first, parts)).cost_usd, 0.2)
+        second = sent()
+        del self.openai.models["m-a"]
+        self.assertAlmostEqual(asyncio.run(self.ledger.asettle(second, parts)).cost_usd, 0.1)
+        self.assertAlmostEqual(self.ledger.spent(cu.SPONSOR, "111"), 0.3)
+
+    def test_the_sent_price_never_pays_for_a_different_model(self):
+        reservation = replace(self.ledger.reserve(self.b, 0.25), openai_price={"m-b": PRICES["m-b"]})
+        with self.assertRaises(cu.UnknownModelPrice):
+            self.ledger.settle(reservation, [cu.UsagePart("m-a", output_tokens=10_000)])
+
+    def test_switching_does_not_refresh_the_sponsors_quota(self):
+        self.ledger.reserve(self.a, 0.6)
+        with self.assertRaises(cu.QuotaExceeded) as rejected:
+            self.ledger.reserve(self.b, 0.5)
+        self.assertEqual(("user", 1), (rejected.exception.scope, rejected.exception.limit))
+        r = self.ledger.reserve_up_to(self.b, 1, 0.2)
+        self.assertAlmostEqual(r.estimate_usd, 0.4)
+        with self.assertRaises(cu.QuotaExceeded):
+            self.ledger.reserve(self.a, 0.1)
+        self.assertEqual(["sponsor", "openai_sponsor"], [row["workspace"] for row in self.db.rows])
+        self.assertEqual(["claude_usage"] * 4, self.db.locks, "兩家同時預扣也要排同一把鎖")
+        self.ledger.release(r)
+        self.assertAlmostEqual(asyncio.run(self.ledger.aspent(cu.SPONSOR, "111")), 0.6)
+        with self.assertRaises(ValueError):
+            cu.Charge(cu.SPONSOR, "sponsor_chat", provider="other")
+
+    def test_only_claude_can_spend_beyond_the_shared_base(self):
+        self.base = budget(total_usd=10, nightly_share_usd=0, relax_last_days=7)
+        self.ledger.reserve(self.b, 1.0)
+        self.ledger.reserve(self.a, 2.0)
+        self.assertTrue(self.ledger.budget_today().relaxed)
+        api = asyncio.run(self.ledger.abudget_today(provider="openai"))
+        self.assertEqual((1, 1, 2, False), (api.person_usd, api.spent_usd, api.total_usd, api.relaxed))
+        with self.assertRaises(cu.QuotaExceeded) as rejected:
+            self.ledger.reserve(self.b, 0.1)
+        self.assertEqual("user", rejected.exception.scope)
+
+    def test_billing_days_reset_the_pool_and_the_sponsors_quota_independently(self):
+        self.now = NOW.replace(day=14)
+        old = self.ledger.reserve(self.b, 0.85)
+        self.now = NOW
+        self.assertEqual(15, self.ledger.period(provider="openai")[0].day)
+        self.assertEqual(0, self.ledger.budget_today(provider="openai").spent_usd, "這家的總額已重置")
+        with self.assertRaises(cu.QuotaExceeded):
+            self.ledger.reserve(self.b, 0.2)
+        settled = self.ledger.settle(old, [cu.UsagePart("m-a", output_tokens=42_500)])
+        self.assertEqual([("user:111", 0.8)], [(n.scope, n.ratio) for n in settled.notices], "乾爹仍在同一期")
+        fresh = self.ledger.reserve(self.b, 0.15)
+        self.now = NOW.replace(month=12, day=1)
+        self.assertEqual(0, self.ledger.spent(cu.SPONSOR, "111"))
+        self.assertEqual(0.15, self.ledger.budget_today(provider="openai").spent_usd, "這家要等十五號才重置")
+        previous = self.ledger.settle(fresh, [cu.UsagePart("m-a", output_tokens=7_500)])
+        self.assertFalse(previous.notices, "舊的個人週期已過，不補提醒")
+        self.ledger.reserve(self.b, 1.0)
+
+    def test_no_billing_day_keeps_one_pool_across_months_and_blocks_automatic_work(self):
+        self.openai = OpenAIConfig(billing_day=0, models=self.openai.models, budget=self.openai.budget)
+        self.ledger.reserve(self.b, 1.0)
+        self.now = NOW.replace(month=12)
+        self.ledger.reserve(self.b, 1.0)
+        self.now = NOW.replace(year=2027, month=1)
+        today = self.ledger.budget_today(provider="openai")
+        self.assertEqual((2, 0, 0), (today.spent_usd, today.nightly_usd, today.days_left))
+        self.assertEqual(0, self.ledger.spent(cu.SPONSOR, "111"), "乾爹基本額度仍照原本的結算日重置")
+        with self.assertRaises(cu.QuotaExceeded) as rejected:
+            self.ledger.reserve(self.b, 0.1)
+        self.assertEqual("pool", rejected.exception.scope)
+        self.openai.budget = budget(total_usd=10)
+        for feature, ref in (("knowledge_morning", None), ("knowledge_evening", "askai"), ("web_fallback", None),
+                             ("web_fallback", "hermes"), ("web_fallback", "job-1")):
+            with self.assertRaises(cu.QuotaExceeded) as blocked:
+                self.ledger.reserve(cu.Charge(cu.NIGHTLY, feature, ref=ref, provider="openai"), 0.01)
+            self.assertEqual("nightly", blocked.exception.scope)
+        self.openai.billing_day = 15
+        self.assertEqual(0, self.ledger.budget_today(provider="openai").spent_usd)
+        self.ledger.reserve(cu.Charge(cu.NIGHTLY, "knowledge_morning", provider="openai"), 0.01)
+
+    def test_before_the_billing_day_is_known_local_search_uses_only_the_basic_daytime_limit(self):
+        self.openai.billing_day = 0
+        self.openai.budget = budget(total_usd=200, web_day_limit=2, web_night_limit=3)
+        today = self.ledger.budget_today(provider="openai")
+        self.assertEqual((2, 0, 0), (today.web_day_limit, today.web_night_limit, today.nightly_usd))
+        askai = cu.Charge(cu.NIGHTLY, "web_fallback", ref="askai", provider="openai")
+        ambient = replace(askai, ref="ambient")
+        sponsor = replace(self.b, feature="web_fallback")
+        first = self.ledger.reserve(askai, 0.05)
+        self.assertEqual((0, 2), (first.web_used_before, first.web_limit))
+        paid = self.ledger.settle(first, [cu.UsagePart("m-a", output_tokens=1000, web_searches=1)])
+        self.assertAlmostEqual(paid.cost_usd, 0.03, "模型花 0.02 美元，網搜另收 0.01 美元")
+        second = self.ledger.reserve(ambient, 0.05)
+        self.assertEqual((1, 2), (second.web_used_before, second.web_limit))
+        with self.assertRaises(cu.QuotaExceeded) as full:
+            self.ledger.reserve(sponsor, 0.02)
+        self.assertEqual("web_day", full.exception.scope, "乾爹、插話和本地 /askai 共用這家白天的次數")
+        self.assertEqual(0, self.ledger.spent(cu.SPONSOR, "111"), "白天使用夜間金鑰不扣乾爹個人的錢")
+        self.ledger.release(second)
+        retried = self.ledger.reserve(sponsor, 0.03)
+        self.assertEqual(1, retried.web_used_before)
+        self.ledger.settle(retried, [cu.UsagePart("m-a", web_searches=0)])
+        self.assertEqual(cu.WebSearches(day=1), self.ledger.web_searches_today(provider="openai"))
+        self.now += timedelta(days=1)
+        self.assertEqual(cu.WebSearches(), self.ledger.web_searches_today(provider="openai"))
+        self.assertAlmostEqual(self.ledger.budget_today(provider="openai").spent_usd, 0.03)
+        self.openai.budget = budget(total_usd=1.5)
+        with self.assertRaises(cu.QuotaExceeded) as pool:
+            self.ledger.reserve(ambient, 1.48)
+        self.assertEqual("pool", pool.exception.scope, "白天次數重置仍要受未換期的總額限制")
+
+    def test_web_limits_separate_both_providers_and_nightly_jobs(self):
+        self.openai.budget = budget(total_usd=2, web_day_limit=2, web_night_limit=1)
+        today = self.ledger.budget_today(provider="openai")
+        self.assertEqual((2, 1), (today.web_day_limit, today.web_night_limit))
+        night = cu.Charge(cu.NIGHTLY, "web_fallback", ref="job-1", provider="openai")
+        reserved = self.ledger.reserve(night, 0.02)
+        self.assertEqual((0, 1), (reserved.web_used_before, reserved.web_limit))
+        with self.assertRaises(cu.QuotaExceeded) as full:
+            self.ledger.reserve_up_to(night, 0.02, 0.01)
+        self.assertEqual("web_night", full.exception.scope)
+        self.assertIn("剩 0 次", full.exception.describe())
+        self.assertNotIn("美元", str(full.exception))
+        self.ledger.settle(reserved, [cu.UsagePart("m-a", web_searches=1)])
+        self.ledger.reserve(replace(night, ref="askai"), 0.02)
+        self.ledger.reserve(replace(self.a, feature="web_fallback"), 0.02)
+        self.assertEqual(cu.WebSearches(day=1), asyncio.run(self.ledger.aweb_searches_today()))
+        expected = cu.WebSearches(day=1, night=1)
+        self.assertEqual(expected, asyncio.run(self.ledger.aweb_searches_today(provider="openai")))
+        self.assertEqual(expected, asyncio.run(self.ledger.asummary(provider="openai")).web_searches_today)
+        self.assertEqual(cu.WebSearches(day=1), self.ledger.summary().web_searches_today)
+        self.openai.budget = budget(web_day_limit=0)
+        self.now += timedelta(days=1)
+        with self.assertRaises(cu.QuotaExceeded) as disabled:
+            self.ledger.reserve(replace(night, ref="ambient"), 0.02)
+        self.assertEqual(("web_day", 0, 0), (disabled.exception.scope, disabled.exception.used, disabled.exception.limit))
+
+    def test_only_one_concurrent_search_can_reserve_the_last_slot(self):
+        # 兩件都在預查時看到還能搜。預扣要在同一把鎖裡重查，才不會一起送出、也不會漏發最後一次提醒。
+        self.openai.billing_day = 0
+        self.openai.budget = budget(web_day_limit=1)
+        web = cu.Charge(cu.NIGHTLY, "web_fallback", ref="askai", provider="openai")
+
+        async def race():
+            checks = await asyncio.gather(*(self.ledger.aweb_searches_today(provider="openai") for _ in range(2)))
+            self.assertEqual([cu.WebSearches()] * 2, checks)
+            return await asyncio.gather(*(self.ledger.areserve(web, 0.03) for _ in range(2)), return_exceptions=True)
+
+        results = asyncio.run(race())
+        self.assertCountEqual([cu.Reservation, cu.QuotaExceeded], map(type, results))
+        self.assertEqual(["claude_usage"] * 2, self.db.locks)
+        self.assertEqual([False, False, True, True], self.db.web_checks_locked, "兩件預查後都在預扣的交易內拿鎖重查")
+        self.assertEqual(1, len(self.db.rows))
+        self.assertEqual(cu.WebSearches(day=1), self.ledger.web_searches_today(provider="openai"))
+
+    def test_summaries_are_separate_but_a_threads_cost_and_tokens_are_combined(self):
+        self.ledger.settle(self.ledger.reserve(self.a, 0.2), [cu.UsagePart("m-a", output_tokens=20_000)])
+        saved = self.ledger.last_budget
+        paid = self.ledger.settle(self.ledger.reserve(self.b, 0.4), [cu.UsagePart("m-a", output_tokens=20_000)])
+        self.assertEqual(0.4, paid.cost_usd, "同一個模型名在兩家的單價不同")
+        nightly = cu.Charge(cu.NIGHTLY, "web_fallback", ref="t", provider="openai")
+        self.ledger.reserve(nightly, 0.1)
+        summary = asyncio.run(self.ledger.asummary(provider="openai"))
+        self.assertIs(saved, self.ledger.last_budget)
+        self.assertEqual((0.5, 2), self.ledger.last_used["openai_pool"])
+        self.assertEqual({cu.SPONSOR: 0.4, cu.NIGHTLY: 0.1}, summary.workspace_usd)
+        self.assertEqual([("111", 0.4)], summary.top_users)
+        self.assertEqual([(cu.SPONSOR, "sponsor_chat", 0.2)], self.ledger.summary().by_feature)
+        self.assertEqual(cu.WebSearches(), self.ledger.web_searches_today())
+        ref = self.ledger.usage_by_refs(["t"])["t"]
+        self.assertEqual(40_000, ref.output_tokens)
+        self.assertAlmostEqual(0.6, ref.usd)
+
+    def test_pool_notices_stay_separate_even_when_the_billing_days_match(self):
+        self.openai.billing_day = 1
+        self.openai.budget = budget()
+        for charge in (self.a, self.b):
+            r = self.ledger.reserve(cu.Charge(cu.SPONSOR, "research", provider=charge.provider), 1.3)
+            settled, changed = asyncio.run(self.ledger.asettle_reserved(r.id))
+            self.assertTrue(changed)
+            self.assertEqual([0.8], [n.ratio for n in settled.notices])
+            with self.assertRaises(cu.QuotaExceeded) as rejected:
+                self.ledger.reserve(charge, 0.3)
+            self.assertEqual("pool", rejected.exception.scope)
+            self.assertIn("OpenAI" if charge is self.b else "Claude", rejected.exception.describe())
+        self.assertEqual(["pool", "openai_pool"], [call.args[1] for call in self.emit.call_args_list])
+        self.assertIn("OpenAI", self.emit.call_args.args[2])
+
+    def test_personal_notices_do_not_repeat_when_switching_providers(self):
+        self.ledger.reserve(self.a, 0.4)
+        first = self.ledger.settle(self.ledger.reserve(self.b, 0.45), [cu.UsagePart("m-a", output_tokens=22_500)])
+        self.assertEqual([("user:111", 0.8)], [(n.scope, n.ratio) for n in first.notices])
+        again = self.ledger.settle(self.ledger.reserve(self.a, 0.1), [cu.UsagePart("m-a", output_tokens=10_000)])
+        self.assertFalse(again.notices)
+        self.emit.assert_not_called()
+
+    def test_zero_budget_and_unpriced_models_never_borrow_from_claude(self):
+        self.openai.budget = budget(total_usd=0, nightly_share_usd=0, sponsor_share_usd=0, person_usd=0)
+        with self.assertRaises(cu.QuotaExceeded) as rejected:
+            self.ledger.reserve(self.b, 0)
+        self.assertEqual("pool", rejected.exception.scope)
+        self.openai.budget = budget()
+        r = self.ledger.reserve(self.b, 0.3)
+        with self.assertRaises(cu.UnknownModelPrice):
+            self.ledger.settle(r, [cu.UsagePart("m-b", output_tokens=10_000)])
+        self.assertEqual(0.3, self.ledger.budget_today(provider="openai").spent_usd, "查不到單價仍保留預扣")
+        self.assertEqual(0, self.ledger.budget_today().spent_usd)
+
+
 class TestModeGuardTests(unittest.TestCase):
     def test_a_ledger_without_a_fake_db_refuses_and_no_keys_are_around(self):
         with self.assertRaises(RuntimeError):
             cu.ClaudeLedger(prices=lambda: PRICES).spent(cu.SPONSOR)
-        self.assertEqual([key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_"))], [])
+        self.assertEqual([key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_", "OPENAI_"))], [])
 
 
 if __name__ == "__main__":
