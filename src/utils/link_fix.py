@@ -14,6 +14,7 @@
   以及替代網址都做不出預覽的限制級原網址。
 - `repost_text(fixed)`：轉貼訊息的內文（原連結在暴雷裡就照包 `||`）。
 - `is_repost_text(text)`：這段文字是不是只有替代網址（認出 bot 的自動轉貼）。
+- `tweet_media(data)`：轉貼與模型共用的影片、動圖和照片清單。
 - `probe_preview(session, url)`：用 Discord 爬蟲的身分抓一次，做不做得出影片或圖片預覽（頁面標籤或 Mastodon 相容 API）。
 - `fetch_tweet(session, tweet_id)`、`tweet_ids(text)`：查 X 貼文；查詢要帶的 `get_token(tweet_id)`、
   `tweet_signature(tweet_id)`。
@@ -167,7 +168,7 @@ class LinkRule:
     pattern: re.Pattern[str]
     targets: tuple[str, ...]
     fields: Callable[[re.Match[str]], dict[str, str]] | None = None
-    should_fix: Callable[[Any, re.Match[str]], Awaitable[Verdict]] | None = None
+    should_fix: Callable[[Any, "FixableLink"], Awaitable[Verdict]] | None = None
 
     def candidates(self, match: re.Match[str]) -> tuple[str, ...]:
         values = self.fields(match) if self.fields else {k: v or "" for k, v in match.groupdict().items()}
@@ -346,13 +347,37 @@ def _bilibili_fields(match: re.Match[str]) -> dict[str, str]:
     return {"bv": match.group("bv"), "query": f"?{urlencode(kept)}" if kept else ""}
 
 
-async def _judge_tweet(session, match: re.Match[str]) -> Verdict:
-    """X 只在「確定有影片」或「服務掛掉問不到」時才轉；圖片、純文字、確定不存在都放生。
-    限制級查不到內容，影片或圖都交給預檢。"""
-    kind = await _classify_tweet(session, match.group("id"))
-    if kind == "restricted":
+class TweetMedia(NamedTuple):
+    video: dict | None
+    photo_urls: tuple[str, ...]
+    only_photos: bool
+
+
+def tweet_media(data: dict) -> TweetMedia:
+    """影片含動圖，混合貼文優先按影片處理。缺網址的照片保留位置，少一張也不能當成已經齊了。"""
+    media = data.get("mediaDetails") or []
+    if not isinstance(media, list):
+        media = []
+    items = [m for m in media if isinstance(m, dict)]
+    video = next((m for m in items if m.get("type") in ("video", "animated_gif")), None)
+    if video is None and data.get("video"):
+        video = {"type": "video"}
+    photos = tuple(url if isinstance(url, str) else "" for url in
+                   (m.get("media_url_https") for m in items if m.get("type") == "photo"))
+    return TweetMedia(video, photos, bool(photos) and len(photos) == len(media) and video is None)
+
+
+async def _judge_tweet(session, link: FixableLink) -> Verdict:
+    match = link.match
+    status, data = await fetch_tweet(session, match.group("id"))
+    if status == "restricted":
         return Verdict.RESTRICTED
-    return Verdict.FIX if kind in ("video", "unknown") else Verdict.SKIP
+    if not data:
+        return Verdict.FIX if status == "unknown" else Verdict.SKIP
+    media = tweet_media(data)
+    if media.video:
+        return Verdict.FIX
+    return Verdict.SKIP
 
 
 RULES: tuple[LinkRule, ...] = (
@@ -604,7 +629,7 @@ async def fetch_tweet(session, tweet_id: str) -> tuple[str, dict | None]:
         "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（作者刪了這類，確定不存在）
         "unknown"    → 逾時 / 5xx / 被拒（4xx）/ 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
 
-    判斷要不要轉（`_classify_tweet`）與給 AI 看的貼文內容（`llm.preprocess.tweet_context`）共用這支。
+    判斷要不要轉（`_judge_tweet`）與給 AI 看的貼文內容（`llm.preprocess.tweet_context`）共用這支。
     每次的結果記進現況（`lookup_health`），連續問不到會通知群主。
     """
     result = await _lookup_tweet(session, tweet_id)
@@ -629,27 +654,6 @@ async def probe_lookup(session=None) -> tuple[bool, str]:
     return result.status == "ok", result.reason
 
 
-async def _classify_tweet(session, tweet_id: str) -> str:
-    """查 syndication CDN 判斷單則貼文類型。
-
-    回傳：
-        "video"      → 推文存在且含影片（含 Twitter GIF，本質也是影片，Discord 同樣播不了）
-        "non_video"  → 推文存在但無影片（純圖片 / 純文字）
-        "restricted" → 限制級，查不到內容（見 `fetch_tweet`）
-        "not_found"  → 服務明確回 404 / 有說明文字的 tombstone（確定不存在）
-        "unknown"    → 逾時 / 5xx / 被拒（4xx）/ 內容無法解析 / 沒有貼文主體（服務問題，無法判斷）
-    """
-    status, data = await fetch_tweet(session, tweet_id)
-    if status != "ok":
-        return status
-    media = data.get("mediaDetails") or []
-    has_video = any(m.get("type") in ("video", "animated_gif") for m in media)
-    # 保險：頂層 video 欄位也算。
-    if not has_video and data.get("video"):
-        has_video = True
-    return "video" if has_video else "non_video"
-
-
 async def select_fixed_links(content: str, session=None) -> LinkSelection:
     """挑出真的要轉貼的替代網址。
 
@@ -669,7 +673,7 @@ async def select_fixed_links(content: str, session=None) -> LinkSelection:
         fixed: list[FixedLink] = []
         unavailable: list[str] = []
         for link in links:
-            verdict = Verdict.FIX if link.rule.should_fix is None else await link.rule.should_fix(session, link.match)
+            verdict = Verdict.FIX if link.rule.should_fix is None else await link.rule.should_fix(session, link)
             if verdict is Verdict.SKIP:
                 continue
             restricted = verdict is Verdict.RESTRICTED

@@ -979,6 +979,11 @@ def _find_syndication_urls(path: Path) -> list[int]:
     })
 
 
+def _find_tweet_media(path: Path) -> list[int]:
+    """轉貼與模型讀同一份媒體清單，避免一邊把動圖封面當照片。"""
+    return [line for line, text in _code_strings_in_tree(_parse(path)) if text == "mediaDetails"]
+
+
 def _find_preview_markers(path: Path) -> list[int]:
     """找自己寫的連結預覽標記 `[預覽：`（說明文字不算）。存進向量庫、給模型看的聊天行、判斷前拿掉都要同一個寫法：
     標記一變，`is_link_only` 認不出只貼網址的訊息、降溫閘會把影片標題當成群友在嫌它吵。字串裡的寫法 regex 看不到，走 AST。"""
@@ -2137,6 +2142,12 @@ RULES = [
         name="查 X 貼文（syndication CDN）",
         finder=_find_syndication_urls,
         canonical="utils.link_fix.fetch_tweet / llm.preprocess.tweet_context.expand_tweets",
+        allowed={"utils/link_fix.py"},
+    ),
+    Rule(
+        name="分辨 X 貼文的影片、動圖與照片",
+        finder=_find_tweet_media,
+        canonical="utils.link_fix.tweet_media",
         allowed={"utils/link_fix.py"},
     ),
     Rule(
