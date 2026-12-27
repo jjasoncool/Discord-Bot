@@ -20,7 +20,9 @@ Facebook 貼文抓取服務類別，支持模組調用和獨立執行
   5) 去重決策集中在 _save_fb_posts_to_json：先比網址，再比 content_hash。網址或發文時間也對得上才算同一篇，
      合併時僅「補空白欄位」、文字取較長、圖片取較多；文字相同但發文時間不同的，只補空白的網址。
   6) URL 欄位策略固定：`url` 儲存「傳統數字型」連結；`pfbid_url` 儲存 `/posts/pfbid...`。
-  7) collect_first_n_links 階段即正規化（www + 去 tracking）；同時 logs/fb_url_list.txt 持續累積、不重複。
+  7) collect_first_n_links 收連結時就正規化（www + 去 tracking）再比重複；每則貼文只收自己的連結
+     （extract_links_via_dom），第一眼收到 links_enough 個就不捲動，最多 max_links 個；
+     同時 logs/fb_url_list.txt 持續累積、不重複。
   8) JSON 做出 insert/update/noop 決策的同時，同步生成 DB ops 並一次性套用到 DB。先寫 DB，成功才寫 JSON：
      JSON 是判斷有沒有這篇的依據，先寫的話 DB 失敗後下一輪就當已存在，這篇再也進不了 DB，bot 也發不出去。
      代價：每次都會發生的 DB 錯誤，那一批每輪都會重試。
@@ -545,6 +547,7 @@ class FBScraperService:
         const anchorsAll = Array.from(document.querySelectorAll("a[href]"));
         const cand = [...anchorsInArticles, ...anchorsAll];
         const hrefs = [];
+        const hits = [];
         for (const a of cand) {
           const h = a.getAttribute('href') || '';
           if (!h) continue;
@@ -554,8 +557,19 @@ class FBScraperService:
             if (url.includes("comment_id=") || url.includes("reply_comment_id=") || url.includes("comment_tracking")) continue;
             if (url.includes("notif_id=") || url.includes("refid=")) continue;
             hrefs.push(url);
+            hits.push(a);
           }
         }
+        // 每則貼文（最外層的貼文區塊）只收自己的第一個連結：被分享那篇的、留言裡的、內文提到的別篇
+        // 都排在後面或在內層區塊裡，收進來會佔名額。自己沒有貼文連結的區塊（只連到 /reel/ 的）例外：
+        // 內文提到的別篇會是它的第一個。一個都沒有（版面改了）才用下面的整頁掃法
+        const own = [];
+        for (const art of document.querySelectorAll("[role='article']")) {
+          if (art.parentElement && art.parentElement.closest("[role='article']")) continue;
+          const i = hits.findIndex(a => a.closest("[role='article']") === art);
+          if (i >= 0 && !own.includes(hrefs[i])) own.push(hrefs[i]);
+        }
+        if (own.length) return own.slice(0, 20);
         const seen = new Set();
         const uniq = [];
         for (const u of hrefs) { if (!seen.has(u)) { seen.add(u); uniq.push(u); } }
@@ -589,34 +603,39 @@ class FBScraperService:
 
     def collect_first_n_links(self, driver, n=None, scroll_rounds=None):
         """
-        收集前 n 個貼文詳情連結（**收集完成後立即做 URL 正規化與落地 fb_url_list**）
+        收集最多 n 個貼文詳情連結（**收的時候就做 URL 正規化，收完落地 fb_url_list**）
+
+        收到 links_enough 個就結束、不捲動：捲動多半只會讓頁面縮成登入框，拿不到更多；不到才等一下、捲動、再試。
         """
         if n is None:
             n = self.config.get("max_links", 3)
         if scroll_rounds is None:
             scroll_rounds = self.config.get("scroll_rounds", 6)
+        enough = min(n, self.config.get("links_enough", 3))
 
         links, seen = [], set()
         for round_idx in range(1, scroll_rounds + 1):
-            if len(links) >= n:
+            if len(links) >= enough:
                 break
             self.logger.info(f"收集連結（第 {round_idx}/{scroll_rounds} 輪）...")
             self.close_login_wall(driver)
             hrefs = self.extract_links_via_dom(driver) or self.extract_links_via_pagesource(driver)
             for h in hrefs:
+                # 先正規化再比：同一篇只差追蹤參數時不佔兩個名額
+                h = self.normalize_fb_url_for_storage(h)
                 if h in seen:
                     continue
                 seen.add(h)
                 links.append(h)
                 if len(links) >= n:
                     break
-            if len(links) >= n:
+            if len(links) >= enough:
                 break
             self.human_sleep(1.5, 3.0)
             driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
             self.human_move_and_scroll(driver)
 
-        canon_links = [self.normalize_fb_url_for_storage(u) for u in links[:n]]
+        canon_links = links[:n]
         self._append_fb_url_list(canon_links)
 
         self.logger.info(f"取得貼文連結數量：{len(canon_links)}")
@@ -982,8 +1001,8 @@ class FBScraperService:
         if not out_candidates:
             return "", {}
 
-        # 保留你原本邏輯：取最長者
-        best_plain, best_map = max(out_candidates, key=lambda x: len(x[0]))
+        # 取第一個：分享貼文裡自己的字排在被分享那篇前面，取最長會讀成被分享那篇
+        best_plain, best_map = out_candidates[0]
         if len(best_plain) > self.TEXT_MAX_LEN:
             best_plain = best_plain[:self.TEXT_MAX_LEN]
         return best_plain, best_map

@@ -33,7 +33,8 @@ FEATURES = {
 # Facebook 抓取設定
 FACEBOOK_CONFIG = {
     "target_url": "https://www.facebook.com/WutheringWaves.ZH/",
-    "max_links": 3,
+    "max_links": 6,  # 每輪最多收幾個貼文連結
+    "links_enough": 3,  # 第一眼收到這麼多個就不捲動；不到才捲動再試（捲動多半只會跳出登入框，拿不到更多）
     "headless": True,
     "scroll_rounds": 6,
     "human_delay_min": (0.35, 0.9),  # 隨機延遲範圍
