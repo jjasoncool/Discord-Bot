@@ -26,7 +26,8 @@ Facebook 貼文抓取服務類別，支持模組調用和獨立執行
      同時 logs/fb_url_list.txt 持續累積、不重複。
   8) JSON 做出 insert/update/noop 決策的同時，同步生成 DB ops 並一次性套用到 DB。先寫 DB，成功才寫 JSON：
      JSON 是判斷有沒有這篇的依據，先寫的話 DB 失敗後下一輪就當已存在，這篇再也進不了 DB，bot 也發不出去。
-     代價：每次都會發生的 DB 錯誤，那一批每輪都會重試。
+     代價：每次都會發生的 DB 錯誤，那一批每輪都會重試。DB 被別的爬蟲鎖住時排隊等它寫完（_write_db_in_turn，
+     第一次被鎖住起一輪合計約 db_lock_wait_seconds），等到上限還寫不進去才放棄這一輪、回報「沒存成」讓排程補抓。
   9) debug_mode=True 時才落地 page_source_*.html、test_fb_results_*.json，以及關掉登入對話框後的截圖 fb_debug_*.png（每輪蓋寫）。
 
   10) **時間戳修正（本版）**：
@@ -290,7 +291,12 @@ class FBScraperService:
         self.config["image_limit"] = IMAGE_LIMIT
 
         # 由外部 scheduler 讀取的本輪狀態
-        self.last_empty_link_failure = False
+        #: 這輪要排補抓的原因：「0 URL」（粉專頁一個連結都沒拿到）、「出錯」（開頁丟例外）或「沒存成」（讀到了卻等不到資料庫）；空字串是不用補抓
+        self.last_retry_reason = ""
+        #: 最近一次存檔沒存成是不是因為資料庫被鎖住（是才值得排隊重試、排補抓）
+        self._db_write_locked = False
+        #: 這一輪排隊等資料庫最晚等到什麼時候；第一次被鎖住時才起算
+        self._db_wait_until: Optional[float] = None
         #: 這輪順利跑完時取得幾個連結；全部不用開貼文頁時結果是空的，要靠它分辨「跑完了」和「出錯」
         self.last_links_found = 0
 
@@ -2147,8 +2153,8 @@ class FBScraperService:
             List[Dict]: 抓取到的貼文列表
         """
         with FB_BROWSER_LOCK:
-            results, empty_link_failure = self._scrape_facebook_posts_once()
-        self.last_empty_link_failure = empty_link_failure
+            results, retry_reason = self._scrape_facebook_posts_once()
+        self.last_retry_reason = retry_reason
         return results
 
     def refetch_post(self, url: str, *, timestamp: Optional[str] = None, text: str = "") -> Optional[Dict]:
@@ -2186,8 +2192,8 @@ class FBScraperService:
             "expected_images": data.get("expected_images"),
         }
 
-    def _scrape_facebook_posts_once(self) -> Tuple[List[Dict], bool]:
-        """單輪抓取；回傳 (results, empty_link_failure)。"""
+    def _scrape_facebook_posts_once(self) -> Tuple[List[Dict], str]:
+        """單輪抓取；回傳 (results, retry_reason)：retry_reason 是這輪要排補抓的原因（0 URL、出錯、等不到資料庫的沒存成），空字串是不用補抓。"""
         driver = None
         try:
             driver = self.setup_driver()
@@ -2207,7 +2213,7 @@ class FBScraperService:
             if not links:
                 self.logger.error("未能取得任何貼文連結")
                 self._record_empty_links_page(driver)
-                return [], True
+                return [], "0 URL"
             self._take_debug_screenshot(driver, "fan_page", scroll_to='[role="article"]')
 
             confirmed = set(self._load_existing_json().get("confirmed_urls", []))
@@ -2235,16 +2241,19 @@ class FBScraperService:
                 self.ensure_only_main_tab(driver)
 
             # 集中決策：去重 + 合併 + 產生 DB ops + 寫 JSON + 套 DB
+            unsaved = False
             if results:
-                self._save_fb_posts_to_json(results, confirmed_urls=newly_confirmed)
+                # 等不到資料庫才補抓；資料本身寫不進去的，20 分鐘後重來也一樣
+                unsaved = not self._save_fb_posts_to_json(results, confirmed_urls=newly_confirmed) and self._db_write_locked
             self.last_links_found = len(links)
-            return results, False
+            # 讀到了卻等不到資料庫：排補抓，不等下一個整點
+            return results, ("沒存成" if unsaved else "")
 
         except Exception as e:
             self.logger.error(f"抓取過程發生錯誤: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
-            return [], False
+            return [], "出錯"
         finally:
             if driver:
                 try:
@@ -2348,14 +2357,15 @@ class FBScraperService:
 
         return changed
 
-    def _save_fb_posts_to_json(self, new_posts: List[Dict], confirmed_urls: Sequence[str] = ()) -> None:
+    def _save_fb_posts_to_json(self, new_posts: List[Dict], confirmed_urls: Sequence[str] = ()) -> bool:
         """
-        儲存 Facebook 貼文到 JSON 並以同決策同步資料庫。
+        儲存 Facebook 貼文到 JSON 並以同決策同步資料庫；回傳有沒有存成（沒存成的這一輪要補抓）。
         * 兩道去重關卡：
           1. 第一道：url 或 pfbid_url（如果找到相同 URL，檢查 content_hash）
           2. 第二道：content_hash（如果 content_hash 相同，合併；不同，新增新的）
         * 決策：insert / update / noop
         """
+        self._db_write_locked = False
         try:
             bundle = self._load_existing_json()
             existing_posts: List[Dict] = bundle.get("posts", [])
@@ -2519,9 +2529,9 @@ class FBScraperService:
 
             # 以相同決策同步 DB（DB 不做自行去重判斷）；失敗就不寫 JSON，下一輪照同樣的決策重來
             if db_available and ops:
-                if not self._sync_db_from_ops(ops):
-                    self.logger.warning("資料庫寫入失敗，這輪不更新 JSON，下一輪重來")
-                    return
+                if not self._write_db_in_turn(ops):
+                    self.logger.warning("資料庫寫入失敗，這輪不更新 JSON，下一次重來")
+                    return False
             elif db_available:
                 self.logger.info("資料庫：無需異動（全部為 noop）")
 
@@ -2531,13 +2541,39 @@ class FBScraperService:
                 json.dump(bundle, f, ensure_ascii=False, indent=2)
 
             self.logger.info(f"✅ FB 貼文 JSON 已更新：新增 {added_count}、更新 {updated_count}、無變動 {noop_count}；總計 {len(existing_posts)} 篇")
+            return True
 
         except Exception as e:
             self.logger.error(f"儲存 FB 貼文 JSON 失敗: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
+            return False
 
     # ---------- 以 JSON 決策同步到資料庫 ----------
+    def _write_db_in_turn(self, ops: List[Dict]) -> bool:
+        """寫資料庫；被別的爬蟲鎖住就排隊等它寫完，不丟掉這一輪讀到的結果。回傳有沒有寫成。
+
+        別的爬蟲整輪寫完才放鎖，一次幾分鐘，比單次等鎖的時限長；每次沒寫成都整筆撤回，重寫不會寫兩份。
+        不是鎖住的失敗重試也沒用，直接回沒寫成。上限是一輪合計：等待期間瀏覽器開著、別人也借不到，
+        圖文那次等到上限，影片那次就只試一次。
+        """
+        waited = False
+        while not self._sync_db_from_ops(ops):
+            if not self._db_write_locked:
+                return False
+            now = time.monotonic()
+            if self._db_wait_until is None:
+                self._db_wait_until = now + self.config.get("db_lock_wait_seconds", 300)
+            if now >= self._db_wait_until:
+                self.logger.error("資料庫一直被鎖住，排隊等到上限還是寫不進去")
+                return False
+            self.logger.warning("資料庫被別的爬蟲鎖住，排隊等它寫完再寫")
+            waited = True
+            time.sleep(2)
+        if waited:
+            self.logger.info("排隊等到資料庫，已寫入")
+        return True
+
     def _sync_db_from_ops(self, ops: List[Dict]) -> bool:
         """
         回傳有沒有寫成；資料庫模組不可用時沒有東西要寫，算寫成。
@@ -2566,6 +2602,7 @@ class FBScraperService:
             ops_for_db.append(op_copy)
 
         session = None
+        self._db_write_locked = False
         try:
             session = get_db_session()
             db_manager = DatabaseManager(session)
@@ -2577,17 +2614,21 @@ class FBScraperService:
             inserted = sum(1 for op in ops_for_db if op.get("action") == "insert")
             updated = sum(1 for op in ops_for_db if op.get("action") == "update")
 
-            # commit 失敗不丟例外、只回 False（只有更新的批次，資料庫鎖住就走到這裡），不看的話資料庫沒寫成也會寫 JSON
-            if not db_manager.commit():
-                self.logger.error("FB 貼文資料庫提交失敗")
-                return False
+            # 直接提交、不經 db_manager.commit()：它失敗只回 False、看不到原因，分不出是鎖住還是資料本身寫不進去。
+            # 只有更新的批次，資料庫鎖住是在這一步才丟出來
+            session.commit()
             self.logger.info(f"✅ FB 貼文資料庫已同步：新增 {inserted}、更新 {updated}")
             return True
 
         except Exception as e:
-            self.logger.error(f"同步 FB 貼文到資料庫失敗: {e}")
+            self._db_write_locked = "database is locked" in str(e)
             if session:
                 session.rollback()
+            if self._db_write_locked:
+                # 排隊重試期間每次都會走到這裡，只記一行
+                self.logger.warning(f"同步 FB 貼文到資料庫沒寫成（資料庫被鎖住）: {str(e).splitlines()[0]}")
+                return False
+            self.logger.error(f"同步 FB 貼文到資料庫失敗: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
             return False
