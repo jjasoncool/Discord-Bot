@@ -9,6 +9,11 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-28 阿紫的提示詞由 `az-chat-tone` 合回 master（`19d2d5f`），已熱讀，插話開關已復原。其他分支與共用暫存區未動（ambient-chat）。
+- 2026-12-28 01:55 婉拒改成說自己想維持的關係，採用第十版（ambient-chat）。
+- 2026-12-28 01:28 阿紫拒絕後就停，拿掉會讓她硬換話題的指示（ambient-chat）。
+- 2026-12-27 18:37 加入群友接梗、讓人回嘴和表達自己喜好的示範（ambient-chat）。
+- 2026-12-27 18:12 完成本地模型對答與語氣盲評，保留去識別的報告在本機（ambient-chat）。
 - 2026-12-27 上午 X 一般多圖改為逐張下載、整篇回覆，失敗改用 FixupX。分支 `x-photo-attachments` 已合回 master，待重啟 discord-bot、實測附件回覆。見 link-repost。
 - 2026-12-27 群主說 commit：12-23 的 FB 爬蟲修正連同寫資料庫排隊，照目的切成五個 commit（分享貼文與收連結、相對時間、去重、排隊與補抓、影片與 Reel）一批合回 master。容器的測試沒涵蓋爬蟲：五個中間版本各跑完整測試 5532 過，另查名字相依、子 agent 唯讀複查都能單獨運作。排隊那條 02:41 主機重開機後已載入，還沒有實際排隊的紀錄。commit 時 HEAD 在另一個 agent 剛切的 `x-photo-attachments`（還沒有自己的 commit、停在舊的 master）：這批只推進 master，那支分支接上 master 之前 `git status` 仍會把爬蟲三個檔列成未提交。`AGENTS.md`、`llm_runtime_config.json` 不是這批，沒提交。
 - 2026-12-27 群主問插話最近常講「三小」是哪來的：提示詞沒有這個詞，是 12-06 換上的主模型跟著群友的講法講（換之前只在引用群友的話時出現，/askai 沒有）。群主：不用特地學群友講話。`models/qwen4.txt` 加一條（講話用自己的字，不學群友的口頭禪、粗話、句尾），熱讀，完整測試 5532 過，已 commit。她講過的這類句子還在「你之前講過」的池子裡，照 12-15 的定案不過濾。見 context-prompt-optimization「規則與坑」。
@@ -100,7 +105,7 @@ history: dev/architecture/docs.md
 | Reaction 統計與社群玩法 | 資料已在收（`reaction_breakdown`）；每週金句、名人堂、招牌表情、/askai 與人格描述整合都還沒做 | [詳見](#reaction-統計與社群互動玩法) |
 | 使用者指令記憶（/remember） | 未開工；共享記憶層 `MemoryService` 已在（插話用），缺指令、直接 trusted 的寫法、/askai 召回；5 題待定 | [詳見](#使用者指令記憶remember) |
 | AI 私聊（功能一）＋三層記憶 | 第一階段（乾爹串）11-30 起上線；原規劃的專屬頻道與三層記憶未開工、06-20 起暫放；偏好層、看圖、開口判斷已由插話做出可共用的零件；場所（頻道或私訊）與敏感內容政策待定 | [詳見](#ai-私聊功能一三層記憶) |
-| AI 偶爾插話（琇紫） | 已上線；人設是 11-17 晚改定的成熟貓娘大姊姊，尺度照 PS-Q11（11-18 上線），12-15 照 PS-Q13、Q14、Q16 調溫柔、已 commit；插話思考強度 12-07 起 xhigh；抓圖先代理（AM-Q10）、圖片清單（AM-Q11）、偷刪與編輯紀錄（DE）、插話查本頻道聊天紀錄（AS-Q5）、認錯人修正（AM-Q12、Q14～Q17）、輸出端簡體轉繁、方括號雜訊擋下都已上線；待決 AM-Q13／Q18（掛錯人檢查）、PS-Q2／Q3／Q8／Q9、PS-Q11 再放寬、PS-Q15、PS-Q17（圖片描述存庫，已定做、待開工）、PS-Q13～Q16 的重播驗證、AS-Q2、讀錯主詞的資料卡補法、AM-Q2／Q6h、IN-Q1／Q2／Q4、RB-Q9、AL-Q1～Q5；待做 YouTube id 識別碼、C-4、觀測面板 | [詳見](#ai-偶爾插話閒聊琇紫) |
+| AI 偶爾插話（琇紫） | 12-28 本地對答語氣第十版已熱讀（`e084a03`）。人設是 11-17 晚改定的成熟貓娘大姊姊，尺度照 PS-Q11（11-18 上線），12-15 照 PS-Q13、Q14、Q16 調溫柔、已 commit；插話思考強度 12-07 起 xhigh；抓圖先代理（AM-Q10）、圖片清單（AM-Q11）、偷刪與編輯紀錄（DE）、插話查本頻道聊天紀錄（AS-Q5）、認錯人修正（AM-Q12、Q14～Q17）、輸出端簡體轉繁、方括號雜訊擋下都已上線；待決 AM-Q13／Q18（掛錯人檢查）、PS-Q2／Q3／Q8／Q9、PS-Q11 再放寬、PS-Q15、PS-Q17（圖片描述存庫，已定做、待開工）、PS-Q13～Q16 的重播驗證、AS-Q2、讀錯主詞的資料卡補法、AM-Q2／Q6h、IN-Q1／Q2／Q4、RB-Q9、AL-Q1～Q5；待做 YouTube id 識別碼、C-4、觀測面板 | [詳見](#ai-偶爾插話閒聊琇紫) |
 | 點歌機器人 | 上線運作；12-06 起新歌都抓不到（YouTube 改了寫死的用戶端），12-20 改成交給 yt-dlp 選、裝 deno、等過片頭廣告才播，重建上線；`davey<0.2.0` 照鎖（MB-Q2 待決）；打歌名改成列搜尋結果讓人選（12-23 重啟後上線）；開播前空檔 MB-Q3 待決；待做 6 項 | [詳見](#點歌機器人) |
 | 跨來源整合 | 發文已共用；Telegram 設定改成以服務為單位（TG-Q1～Q5 已答、沒動工），TG-Q6／Q7 待使用者；3 月規劃其餘未做 | [詳見](#跨來源整合) |
 | 產品能力 TODO | 2026-03 規劃大多未做；/askai 回應紀錄與 RAG 評估集已有，缺回饋按鈕、KPI、玩法、A/B、模型路由、SFT | [詳見](#產品能力-todo) |
@@ -1871,13 +1876,16 @@ type: TODO
 status: draft
 depends_on: [context-prompt-optimization]
 affects: [ai-chat-channel-memory, ambient-natural-rework]
-last_confirmed: 2026-12-18
+last_confirmed: 2026-12-28
 history: dev/ai/ambient-chat.md
 -->
 
 **目標**：白名單的一般聊天頻道裡，琇紫（舊稱柔喵）沒人叫也偶爾冒一句，被 @ 或被回覆一定回。寧可少講講得巧。
 
-**現況**（11-07 讀程式、`switches.json`、log 核對；開關與提示詞檔 12-18 再核對）
+**現況**（11-07 讀程式、`switches.json`、log 核對；相關開關與提示詞檔 12-28 再核對）
+- 12-28 群主覺得「不接」有 AI 感，接著希望阿紫委婉一點。第十版已熱讀（`e084a03`）。共用 `persona_examples.txt`、`persona_guardrails.txt` 和 `askai_system_prompt.txt` 統一成顧及對方面子、清楚婉拒就停，等對方有新話題再聊。原先一邊要她停、一邊要她換話題，實測會追問功課。未成年界線不放寬。第七版的十字短答太直接，改由 `models/qwen4.txt` 示範只想當朋友的兩種說法、要她扮未成年時另外一句。這次三個親近或交往情境都選了同一句，仍有重複感。
+- 12-27 群主補充，阿紫日常要像聊天室裡有趣、有女性氣息的群友。保留成熟大姊姊的親近感，氣氛到了再曖昧。第六版的群聊方向保留。共用 `settings/prompts/persona_identity.txt` 讓她也能起鬨、有自己的喜好，拿掉記帳示範。本地 `settings/prompts/models/qwen4.txt` 補上從自己的位置接話、依照群友的玩法控制長度、少猜動機，四組虛構示範與測試題分開。沿用守則、插話判斷、學習句庫和檢索。插話及 /askai 已核對實際組裝，日記、乾爹串與其他共用人設的模型也會讀人設，本次對答只測本地 Qwen4。
+- 本機 `src/scripts/askai_eval/reports/az-dialogue-20261227.md`（不進版控）保留原稿與盲評，群聊看「群聊補測與第六版」，婉拒的對照看「12 月 28 日再測，怎麼婉拒比較自然」。按模型回話追問，再固定前文換版本，使用虛構對話與指定舊訊息，不查工具、不發到 Discord。四字接龍能在答完就停；追問還會把一張照片講成兩張，討甜話仍會多叮嚀。未驗證真實群友滿意度，亦未取代 PS-Q13～Q16 原定的舊紀錄重播。
 - 入口 `llm/ambient/ambient_reply.py`；要不要想由鉤子 `ambient_hooks` 決定（`hook_threshold` 0.5，k-NN 對整體接話率置中）；被罵的應對 `ambient_insult`、看圖補字典、X 貼文、別的伺服器的表情都已上線。
 - 人格提示詞：`persona_identity`、`persona_guardrails`、`persona_examples`、`ambient_reply_prompt`、`askai_system_prompt`、`diary_reflection_prompt`、句庫 `ambient_seed_lines.json`（68 句，`learned_since` 2026-11-17T23:12）、查詢規則 `ambient_search_rules.txt`、模型補丁 `models/*.txt`（現有 `claude`、`qwen3.8`、`qwen4`）。身分與守則 /askai、日記共用，由 `prompt_builder.persona_system` 疊起來；提示詞熱讀。現行人設是 11-17 晚改定的成熟貓娘大姊姊（11-18 守則跟上、PS-Q11 尺度上線，12-15 照 PS-Q13、Q14、Q16 再調），都已 commit。
 - 開關現值：`ambient_reasoning_effort=xhigh`（12-06 換主模型 Qwen4 時那顆不收 medium、先改 default，12-07 改 xhigh：這個強度下夾外文字停了，逾時變多要看；見「主模型換 Qwen4」那節）、`ambient_reasoning_budget=off`、`ambient_reply_mode=on`（off＝暫停插話）、`ambient_seed_lines_mode=on`、`ambient_search_mode=on`、`ambient_chat_search_mode=on`、`ambient_insult_mode=on`、`deleted_messages_mode=on`、`edit_notes_mode=on`；`ambient_target_check_mode` 沒寫進檔、用預設 dry_run。開關熱讀、不用重啟。全域思考設定在 `llm_runtime_config.json` 頂層，各後端的寫法由 `backend_admin` 翻（PS-Q10）。
@@ -1948,6 +1956,7 @@ history: dev/ai/ambient-chat.md
 已否決，別重提：改名 SOUL.md、重排 system、大砍字數、拿真實句子當固定範例（`src/settings/prompts` 進公開鏡像）；切 `off` 當逾時實驗（使用者不採用）；隱藏的數值好感度分數（這群是互損型社交，分數會把反話誤標成敵意、記仇和人設衝突；改用透明的日記，要影響行為也得有地板、被 @ 一律照常回）。11-26 推翻並移出兩條：主動收新聞改成「收集主動、使用被動」進夜間資料庫（多了留紀錄、日後反查的目的）；Hermes 恢復串接。理由見「線上模型與乾爹專屬功能」。
 
 **未定案**
+- PS-Q18 接下來先看實際互動，或直接調整記憶排序。建議先看被點名與主動插話各十則，把笑著接下去、別人加入、糾正、喊停分開判讀。若近期說法常沒帶到，再處理檢索。等群主決定。
 - **琇紫愛頂人（PS-Q12～Q16，12-15 群主：「有點愛跟別人吵架，想溫柔一點」，並要找提示詞矛盾）**：兩個子 agent 唯讀調查（提示詞逐層對照、正式紀錄），主 agent 抽查 R31、R32 原文與學到句子的收錄條件。報告在當時 session scratchpad `tone_report.md`（例子與中間檔在 `tone/`，會消失）。
   - 數字：插話 83 則（12-13 13:33～12-15 13:48）頂人的看法或情緒 23 則（28%），糾正遊戲事實 3、輕虧 25、順著接 32；被頂最多的是群主。/askai 43 則頂或損發問者 5。被 @、被回覆的 386 則（11-16～12-12）約 25 則嫌她兇、叫閉嘴、說她搞錯，至少 10 則她回嘴。頂人字樣 12-07 換主模型後變多（粗估）。
   - 原因：(1) 語氣參考句：學到的超過 100 句後每輪 3 句有 2 句是她自己的話，收錄條件 `positive_reactions > 0 OR got_reply`，被回嗆也算，抽 40 句約 19 句在挑毛病回嘴；(2) 守則【有自己的看法】「不是應聲蟲、對不上就唱個反調」宣告優先於風格，觸發字就是發洩的話；(3) 人設「毒」「一針見血點破他」：思考裡頂人理由第一名是「抓矛盾」（23 則裡 12 則，其他 57 則 8 則），好幾次硬造矛盾；(4) 被 @ 不 PASS 被拿來繼續玩；(5) 老朋友回扣的範例被套到群主身上；(6) 12-13 主 agent 加的人設「他講錯了就不改口」（未 commit、已生效）與守則「不要順著認」；(7) 記仇 7 天、冷淡、可以酸一句。
