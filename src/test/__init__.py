@@ -14,13 +14,24 @@ os.environ.setdefault("APP_TEST_LOG_FILE", "test_run.log")
 
 
 def _is_test_run(modules, argv) -> bool:
-    """這次是不是在跑單元測試。手動與 discover 會先 import unittest 才 import 這個套件；啟動 gate
-    （`python -m test.gate`）與直接跑一個測試模組（`python -m test.test_xxx`、`python test/test_xxx.py`）可能先
-    import 這個套件、模組本體才 import unittest，只能從命令列認出來。手動抽查腳本（`test.integration.it_*`）不算。"""
+    """匯入測試套件預設隔離，只有明確執行整合腳本才保留正式環境。
+
+    臨時驗收腳本可能先載入 test 再載入 unittest。只看當下已載入的模組會讓測試寫入正式資料。
+    """
     if "unittest" in modules:
         return True
-    return any((arg.startswith("test.") and not arg.startswith("test.integration"))
-               or (os.path.basename(arg).startswith("test_") and arg.endswith(".py")) for arg in argv)
+    for index, arg in enumerate(argv[1:], start=1):
+        if arg == "-m":
+            module = argv[index + 1] if index + 1 < len(argv) else ""
+            package, _, name = module.rpartition(".")
+            return not (package == "test.integration" and name.startswith("it_"))
+        if arg in ("-c", "-"):
+            return True
+        if not arg.startswith("-"):
+            path = os.path.abspath(arg)
+            return not (os.path.dirname(path) == os.path.join(os.path.dirname(__file__), "integration")
+                        and os.path.basename(path).startswith("it_") and path.endswith(".py"))
+    return True
 
 
 _TEST_RUN = _is_test_run(sys.modules, getattr(sys, "orig_argv", ()))
@@ -96,7 +107,7 @@ if _TEST_RUN:
 
     _member_names.MEMBER_NAME_PARTS_PATH = str(Path(_lock_dir) / "member_name_parts.json")
     # 測試不拿真的 Claude 金鑰：容器的環境變數有正式的金鑰，漏了替身的測試打不到 API、扣不到錢
-    for _key in [key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_"))]:
+    for _key in [key for key in os.environ if key.startswith(("CLAUDE_", "ANTHROPIC_", "OPENAI_"))]:
         del os.environ[_key]
     # bot 與 search-mcp 之間的金鑰也拿掉：bot 的網路搜尋沒有金鑰就不送出，漏了替身的測試打不到正式的 search-mcp
     # （它會真的去查 SearXNG）；要測這條路的測試自己給假的金鑰
