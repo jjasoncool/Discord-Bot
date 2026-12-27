@@ -127,33 +127,30 @@ class LinkRecognitionTests(unittest.TestCase):
 
 
 class ClassifyStillWorksTests(unittest.TestCase):
-    """轉 fixupx 前的影片判斷（_classify_tweet）跟展開給模型看共用 fetch_tweet：
-    判斷要分得對，查貼文要自己帶 User-Agent。"""
+    """同一次 X 查詢要能分辨影片、敏感貼文與確定不存在的貼文，查不到時仍有連結備援。"""
 
     def setUp(self):
         _isolate_lookup_state(self)
 
     def classify(self, status, data):
-        return asyncio.run(link_fix._classify_tweet(_Session(status, data), "1"))
+        link, = link_fix.find_fixable_links("https://x.com/a/status/1")
+        return asyncio.run(link_fix._judge_tweet(_Session(status, data), link))
 
-    def test_same_answers_as_before(self):
-        self.assertEqual(self.classify(200, VIDEO), "video")
-        only_media = {k: v for k, v in VIDEO.items() if k != "video"}   # 沒有頂層 video 欄位也要認得
-        self.assertEqual(self.classify(200, only_media), "video")
-        self.assertEqual(self.classify(200, PHOTOS), "non_video")
-        self.assertEqual(self.classify(404, None), "not_found")
-        self.assertEqual(self.classify(200, {}), "unknown")
-        self.assertEqual(self.classify(503, None), "unknown")
+    def test_video_and_unknown_keep_link_fallback(self):
+        for data in (VIDEO, {k: v for k, v in VIDEO.items() if k != "video"}, {"video": VIDEO["video"], "text": "影片"}):
+            self.assertEqual(self.classify(200, data), link_fix.Verdict.FIX)
+        self.assertEqual(self.classify(200, {}), link_fix.Verdict.FIX)
+        self.assertEqual(self.classify(503, None), link_fix.Verdict.FIX)
+        self.assertEqual(self.classify(200, {"text": "文字"}), link_fix.Verdict.SKIP)
 
     def test_restricted_posts_are_told_apart_from_deleted_ones(self):
-        """限制級的 tombstone 是空的，刪掉的帶說明文字，不存在的回 404。"""
-        restricted = {"__typename": "TweetTombstone", "tombstone": {}}
-        deleted = {"__typename": "TweetTombstone",
-                   "tombstone": {"text": {"text": "This post was deleted by the post author. Learn more", "entities": []}}}
-        self.assertEqual(asyncio.run(link_fix.fetch_tweet(_Session(200, restricted), "1")), ("restricted", None))
-        self.assertEqual(self.classify(200, restricted), "restricted")
-        self.assertEqual(self.classify(200, deleted), "not_found")
-        self.assertEqual(self.classify(404, None), "not_found")
+        """限制級與標示敏感的多圖都走限制級預檢，不能直接上傳原圖。"""
+        deleted = {"__typename": "TweetTombstone", "tombstone": {"text": {"text": "This post was deleted."}}}
+        self.assertEqual(asyncio.run(link_fix.fetch_tweet(_Session(200, RESTRICTED), "1")), ("restricted", None))
+        self.assertEqual(self.classify(200, RESTRICTED), link_fix.Verdict.RESTRICTED)
+        self.assertEqual(self.classify(200, PHOTOS), link_fix.Verdict.RESTRICTED)
+        self.assertEqual(self.classify(200, deleted), link_fix.Verdict.SKIP)
+        self.assertEqual(self.classify(404, None), link_fix.Verdict.SKIP)
 
     def test_lookup_sends_a_user_agent(self):
         """查貼文共用的連線（`public_only_session`）不帶識別字串，syndication CDN 對不帶的回 400，所以這一支自己帶。"""

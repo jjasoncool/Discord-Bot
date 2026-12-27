@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from llm.preprocess.vision_image import download_images
-from utils.link_fix import fetch_tweet, tweet_ids
+from utils.link_fix import fetch_tweet, tweet_ids, tweet_media
 from utils.safe_fetch import public_only_session
 
 logger = logging.getLogger(__name__)
@@ -56,19 +56,17 @@ class TweetInfo:
 def parse_tweet(tweet_id: str, data: dict[str, Any]) -> TweetInfo:
     """CDN 回應 → 需要的欄位。影片與 GIF 的 `media_url_https` 就是縮圖。"""
     user = data.get("user") or {}
-    media = [m for m in data.get("mediaDetails") or [] if isinstance(m, dict)]
-    videos = [m for m in media if m.get("type") in ("video", "animated_gif")]
-    photos = [m for m in media if m.get("type") == "photo"]
-    if videos:
-        kind = "gif" if videos[0].get("type") == "animated_gif" else "video"
-        millis = (videos[0].get("video_info") or {}).get("duration_millis")
+    video, photos, _ = tweet_media(data)
+    if video:
+        kind = "gif" if video.get("type") == "animated_gif" else "video"
+        millis = (video.get("video_info") or {}).get("duration_millis")
         seconds = round(millis / 1000) if isinstance(millis, (int, float)) and millis else None
-        urls = [videos[0].get("media_url_https") or (data.get("video") or {}).get("poster")]
+        urls = (video.get("media_url_https") or (data.get("video") or {}).get("poster"),)
     elif photos:
         kind, seconds = "photo", None
-        urls = [m.get("media_url_https") for m in photos]
+        urls = photos
     else:
-        kind, seconds, urls = "text", None, []
+        kind, seconds, urls = "text", None, ()
     text = " ".join(_TCO.sub("", data.get("text") or "").split())
     if len(text) > _TEXT_MAX:
         text = text[:_TEXT_MAX] + "…"

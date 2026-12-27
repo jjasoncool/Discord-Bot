@@ -56,9 +56,10 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 from llm.preprocess import person_anchor
 from llm.preprocess.emoji_text_utils import preview_marker, preview_text, replace_custom_emoji_with_description
 from llm.preprocess.sticker_cache import get_sticker_text
-from llm.preprocess.vision_image import (RemoteImage, embed_media, has_spoiler_marks, is_linked_picture, is_tweet_embed,
-                                         posted_pictures, remote_image)
-from utils.link_fix import TWEET_LINK_RE, is_repost_text
+from llm.preprocess.vision_image import (RemoteImage, embed_media, has_spoiler_marks, is_linked_picture,
+                                         is_photo_repost, is_tweet_embed, photo_repost_previews, posted_pictures,
+                                         remote_image)
+from utils.link_fix import TWEET_LINK_RE, WRAPPED_URL_RE, is_repost_text
 
 if TYPE_CHECKING:  # 僅型別註解用；runtime 不依賴 discord（保持 leaf 輕量）
     import discord
@@ -225,7 +226,9 @@ _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(https?://[^)\s]*\)")
 
 
 def is_link_repost(msg) -> bool:
-    """bot 的自動轉貼：bot 發的、內文只有替代網址（fixupx、vxtwitter、vxbilibili）。"""
+    """bot 的自動轉貼，包含替代網址和附圖回覆的 X 貼文。"""
+    if is_photo_repost(msg):
+        return True
     author = getattr(msg, "author", None)
     return bool(getattr(author, "bot", False)) and is_repost_text(getattr(msg, "content", "") or "")
 
@@ -323,12 +326,15 @@ def link_previews(msg, *, skip_tweets: bool = False) -> list[str]:
 
 def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteImage]:
     """連結預覽上的圖，一個預覽取一張（縮圖優先，沒有才拿大圖），最多 `limit` 個預覽；X 預設跳過（理由同上）。
+    /askai 讀聊天紀錄時不另外查 X，圖片轉貼上的附件就當作 X 預覽。
     預覽就是那張圖本身的（`is_linked_picture`）不給、不佔個數：那是貼的圖，收圖那邊照貼的圖收。
 
     代理與原檔網址都交出去，先抓哪個由 `fetch_for_vision` 決定。
     """
     if not _preview_source_ok(msg):
         return []
+    if is_photo_repost(msg):
+        return [] if skip_tweets else photo_repost_previews(msg, limit=limit)
     images: list[RemoteImage] = []
     for embed in getattr(msg, "embeds", None) or []:
         if is_linked_picture(msg, embed) or (skip_tweets and is_tweet_embed(embed)):
@@ -342,8 +348,6 @@ def preview_images(msg, *, limit: int, skip_tweets: bool = True) -> list[RemoteI
 
 
 _URL_RE = re.compile(r"https?://\S+")
-#: 用 `<>` 包起來的網址：Discord 不替它長預覽
-_WRAPPED_URL_RE = re.compile(r"<https?://[^\s>]+>")
 #: 等連結長出預覽時多久看一次（訊息物件會被 Discord 的更新事件就地改掉，只要重看）
 _PREVIEW_POLL_SECONDS = 0.5
 _async_sleep = asyncio.sleep
@@ -356,7 +360,7 @@ def _waits_for_preview(msg, reposted: Optional[Callable[[object], bool]]) -> boo
     if (has_spoiler_marks(msg) or getattr(msg, "embeds", None)
             or getattr(getattr(msg, "flags", None), "suppress_embeds", False)):
         return False
-    urls = _URL_RE.findall(_WRAPPED_URL_RE.sub(" ", content))
+    urls = _URL_RE.findall(WRAPPED_URL_RE.sub(" ", content))
     if not urls or all(TWEET_LINK_RE.match(u) for u in urls):
         return False
     return not (reposted is not None and reposted(msg))

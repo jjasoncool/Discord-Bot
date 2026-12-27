@@ -25,6 +25,7 @@ Discord 的訊息、附件、預覽物件由呼叫端交進來、這裡只讀屬
 - `extract_key_frames`／`select_key_frames`／`video_key_frames`：動圖、影片挑關鍵幀；`fit_for_vision`：縮圖轉 JPEG。
 - `flatten(im)`：Pillow 圖轉 RGB，有透明度的先鋪白底。
 - `is_vision_image`、`VISION_IMAGE_EXTS`、`DEFAULT_MAX_FRAMES`、`MAX_FETCH_BYTES`：全專案唯一一份的格式、幀數、大小上限。
+- `is_photo_repost(msg)`：bot 回覆 X 貼文連結時附的圖只算連結預覽，由 `photo_repost_previews` 取用。
 - 一輪收哪些圖（插話、/askai、乾爹串共用）：`posted_pictures(msg)`：一則訊息貼了幾張模型看得懂的圖（附件裡的
   `vision_attachments`＋貼成網址的圖；`is_spoiler(att)`：標成暴雷的附件）。各入口寫一張收圖表交給
   `gather_pictures(Gathered(PictureBudget(張數, 動圖, 總幀數, misses=)), 表)`，表從上往下就是收的順序：一項是一個出處
@@ -110,7 +111,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from utils.link_fix import TWEET_LINK_RE
+from utils.link_fix import TWEET_LINK_RE, is_photo_repost_text
 from utils.media_probe import probe_duration, run_media_tool
 from utils.safe_fetch import fetch, public_only_session, public_url
 
@@ -634,9 +635,21 @@ PREVIEW = "preview"
 EMBEDDED = "embedded"
 
 
-def vision_attachments(msg) -> list:
-    """附件裡模型看得懂的圖（只看副檔名、還沒抓）。數一則貼了幾張用 `posted_pictures`（含貼成網址的圖）。"""
+def _image_attachments(msg) -> list:
     return [att for att in getattr(msg, "attachments", None) or [] if is_vision_image(getattr(att, "filename", "") or "")]
+
+
+def is_photo_repost(msg) -> bool:
+    """bot 回覆原訊息的 X 圖片轉貼。只看回覆編號，原訊息已刪也能認出轉貼。"""
+    return (bool(getattr(getattr(msg, "author", None), "bot", False))
+            and getattr(getattr(msg, "reference", None), "message_id", None) is not None
+            and is_photo_repost_text(getattr(msg, "content", "") or "")
+            and bool(_image_attachments(msg)))
+
+
+def vision_attachments(msg) -> list:
+    """附件裡模型看得懂的圖。X 轉貼跟著連結收，另收附件會重複佔名額，也會繞過貼文的暴雷判斷。"""
+    return [] if is_photo_repost(msg) else _image_attachments(msg)
 
 
 def _linked_pictures(msg) -> list:
@@ -681,11 +694,20 @@ def _linked_image(embed, image: RemoteImage) -> RemoteImage:
     return replace(image, same=_same_picture(getattr(embed, "url", None)), animated=image.animated or moving)
 
 
+def _remote_attachments(attachments, *, spoilers: bool) -> list[RemoteImage]:
+    return [image for att in attachments
+            if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
+
+
+def photo_repost_previews(msg, *, limit: int) -> list[RemoteImage]:
+    """X 圖片轉貼替代了原訊息的預覽。文字暴雷由聊天行擋，附件自己標的暴雷也要略過。"""
+    return _remote_attachments(_image_attachments(msg), spoilers=False)[:limit]
+
+
 def attached_images(msg, *, spoilers: bool = True) -> list[RemoteImage]:
     """這則訊息貼的圖換成 `RemoteImage`，還沒抓：附件在前（兩個網址都沒有的跳過），貼成網址的圖在後（從嵌入抓、帶
     認同一張的鍵、GIF 面板縮圖可能會動的當動圖）。`spoilers=False` 時標成暴雷的附件、檔名 `SPOILER_` 開頭的網址圖不給。"""
-    images = [image for att in vision_attachments(msg)
-              if (spoilers or not is_spoiler(att)) and (image := remote_image(att)) is not None]
+    images = _remote_attachments(vision_attachments(msg), spoilers=spoilers)
     images += [_linked_image(embed, image) for embed in _linked_pictures(msg)
                if (spoilers or not _spoiler_name(embed)) and (image := remote_image(embed_media(embed))) is not None]
     return images
