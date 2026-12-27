@@ -35,6 +35,7 @@ FACEBOOK_CONFIG = {
     "target_url": "https://www.facebook.com/WutheringWaves.ZH/",
     "max_links": 6,  # 每輪最多收幾個貼文連結
     "links_enough": 3,  # 第一眼收到這麼多個就不捲動；不到才捲動再試（捲動多半只會跳出登入框，拿不到更多）
+    "video_max_age_days": 3,  # 影片分頁只收發佈幾天內的影片與 Reel；0 是不開影片分頁
     "db_lock_wait_seconds": 300,  # 資料庫被別的爬蟲鎖住之後，一輪合計再排隊等多久才放棄（最後一次嘗試還會等完單次的時限）；別的爬蟲整輪寫完才放鎖，一次要幾分鐘
     "headless": True,
     "scroll_rounds": 6,

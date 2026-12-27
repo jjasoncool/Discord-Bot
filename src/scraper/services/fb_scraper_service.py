@@ -57,6 +57,11 @@ Facebook 貼文抓取服務類別，支持模組調用和獨立執行
   14) 圖片與影片的檔案網址約 4.4 天過期，文章網址不會。要重發或要影片時用 refetch_post 重開文章拿新網址，
       影片與新網址都不存，所以資料庫不用多放東西。影片封面照舊存成圖片，張數判斷不用為影片開特例；
       API 回傳時才拿掉（見 is_video_cover）。
+
+  15) 影片與 Reel 靠時間軸收不到（沒列出來，或只連到 /reel/、不是貼文連結）：每輪圖文存好後另開粉專「影片」分頁，
+      用 video_tab_posts 從內嵌資料讀清單，發佈 video_max_age_days 天內、網址與文字都還沒存過的組成貼文入庫
+      （url 是 posts/<貼文編號>，封面存成圖片，影片檔照第 14 點重開時才讀）。貼文網址落在影片頁時不當貼文頁讀：
+      那一頁第一個貼文區塊是別人的留言。
 """
 
 import os
@@ -66,6 +71,7 @@ import json
 import random
 import html as ihtml
 import hashlib
+import base64
 import copy  # 本版新增：為了不改動寫回 JSON 的內容，DB 同步時複製 ops
 import subprocess
 import threading
@@ -171,6 +177,8 @@ _VIDEO_COVER_PATH = "/t15.5256-"
 #: 短於這個長度的不算貼文影片：頁面上可能有 1 秒、沒聲音的小片段
 _MIN_VIDEO_MS = 3000
 _JSON_SCRIPT_RE = re.compile(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', re.S)
+#: 頁面自己的網址（canonical、og:url）所在的標籤
+_PAGE_URL_TAG_RE = re.compile(r'<(?:link[^>]*rel="canonical"|meta[^>]*property="og:url")[^>]*>')
 
 
 def is_video_cover(url: str) -> bool:
@@ -190,12 +198,18 @@ def _walk_json(node):
 
 
 def _main_story(html: str) -> Optional[Dict]:
-    """頁面內嵌資料裡，這篇貼文本身的內容；找不到回 None。"""
-    for match in _JSON_SCRIPT_RE.finditer(html or ""):
-        if '"node_v2"' not in match.group(1):
+    """頁面內嵌資料裡，這篇貼文本身的內容；找不到回 None。
+
+    貼文頁的掛在 node_v2 底下。影片頁、Reel 頁整頁沒有 node_v2，改回第一個掛在 video 底下、帶附件的貼文。
+    """
+    html = html or ""
+    video_page = '"node_v2"' not in html
+    for match in _JSON_SCRIPT_RE.finditer(html):
+        body = match.group(1)
+        if ('"videoDeliveryLegacyFields"' if video_page else '"node_v2"') not in body:
             continue
         try:
-            data = json.loads(match.group(1))
+            data = json.loads(body)
         except ValueError:
             continue
         for obj in _walk_json(data):
@@ -203,6 +217,11 @@ def _main_story(html: str) -> Optional[Dict]:
             if isinstance(node, dict) and node.get("__typename") == "Story":
                 story = ((node.get("comet_sections") or {}).get("content") or {}).get("story")
                 if story:
+                    return story
+            video = obj.get("video")
+            if video_page and isinstance(video, dict):
+                story = video.get("story") or video.get("creation_story")
+                if isinstance(story, dict) and (story.get("attachments") or story.get("short_form_video_context")):
                     return story
     return None
 
@@ -212,34 +231,89 @@ def extract_post_videos(html: str) -> List[Dict]:
 
     只讀這篇的附件與它分享的那篇的附件（分享貼文的影片在 attached_story 底下）。整頁搜尋網址不行：
     頁面內嵌資料還有留言與別篇貼文的影片，連沒有影片的貼文都找得到別人的影片網址。
+    影片頁、Reel 頁（整頁沒有 node_v2）讀到的，編號還要出現在頁面自己的網址裡才收：那裡第一個影片
+    不保證是這一頁的，寧可不回、讓呼叫端給連結，也不回別支影片。
     網址保持原樣，簽章參數改了就不能下載。直播只回連結，沒有可下載的檔案。
     """
     story = _main_story(html)
     if not story:
         return []
+    page_urls = None if '"node_v2"' in html else " ".join(_PAGE_URL_TAG_RE.findall(html))
     videos: List[Dict] = []
     seen = set()
     for holder in (story, story.get("attached_story") or {}):
+        # 影片頁才多看兩處：Reel 的影片掛在 short_form_video_context，影片頁的直接掛在附件的 media。
+        # 貼文頁附件直接掛的那份只是第一格的精簡版（沒有下載網址），不看
+        medias = [(holder.get("short_form_video_context") or {}).get("playback_video") or {}] if page_urls is not None else []
         for attachment in holder.get("attachments") or []:
             style = (attachment.get("styles") or {}).get("attachment") or {}
             subs = (style.get("all_subattachments") or {}).get("nodes") or []
-            for media in [style.get("media") or {}] + [sub.get("media") or {} for sub in subs]:
-                video_id = media.get("id")
-                if media.get("__typename") != "Video" or not video_id or video_id in seen:
-                    continue
-                duration = media.get("playable_duration_in_ms")
-                if duration is not None and duration < _MIN_VIDEO_MS:
-                    continue
-                seen.add(video_id)
-                legacy = {} if media.get("is_live_streaming") else (media.get("videoDeliveryLegacyFields") or {})
-                videos.append({
-                    "id": str(video_id),
-                    "hd_url": legacy.get("browser_native_hd_url"),
-                    "sd_url": legacy.get("browser_native_sd_url"),
-                    "duration_ms": duration,
-                    "permalink_url": media.get("permalink_url"),
-                })
+            medias += [style.get("media") or {}] + [sub.get("media") or {} for sub in subs]
+            if page_urls is not None:
+                medias.append(attachment.get("media") or {})
+        for media in medias:
+            video_id = media.get("id")
+            delivery = media.get("videoDeliveryLegacyFields")
+            if (media.get("__typename") != "Video" and not delivery) or not video_id or video_id in seen:
+                continue
+            if page_urls is not None and str(video_id) not in page_urls:
+                continue
+            duration = media.get("playable_duration_in_ms")
+            if duration is None and media.get("length_in_second") is not None:
+                duration = int(media["length_in_second"] * 1000)
+            if duration is not None and duration < _MIN_VIDEO_MS:
+                continue
+            seen.add(video_id)
+            legacy = {} if media.get("is_live_streaming") else (delivery or {})
+            videos.append({
+                "id": str(video_id),
+                "hd_url": legacy.get("browser_native_hd_url"),
+                "sd_url": legacy.get("browser_native_sd_url"),
+                "duration_ms": duration,
+                "permalink_url": media.get("permalink_url"),
+            })
     return videos
+
+
+def video_tab_posts(html: str) -> List[Dict]:
+    """粉專「影片」分頁列出的影片與 Reel，照分頁的順序（新到舊）：每支回傳 post_id（貼文編號）、video_id、
+    publish_time（epoch 秒）、text、cover（封面網址）。讀不懂的那一支跳過，整頁讀不懂回空清單。
+
+    清單在頁面內嵌資料的 all_videos 底下，不用捲動就有。貼文編號藏在 container_story 的 id 裡：
+    解 base64 後用冒號切的最後一段。
+    """
+    posts: List[Dict] = []
+    seen = set()
+    for match in _JSON_SCRIPT_RE.finditer(html or ""):
+        if '"all_videos"' not in match.group(1):
+            continue
+        try:
+            data = json.loads(match.group(1))
+        except ValueError:
+            continue
+        for obj in _walk_json(data):
+            listing = obj.get("all_videos")
+            edges = listing.get("edges") if isinstance(listing, dict) else None
+            for edge in edges if isinstance(edges, list) else []:
+                try:
+                    video = edge["node"]["channel_tab_thumbnail_renderer"]["video"]
+                    story_id = base64.b64decode(video["container_story"]["id"] + "==").decode("utf-8")
+                    post = {
+                        "post_id": story_id.rsplit(":", 1)[-1],
+                        "video_id": str(video["id"]),
+                        "publish_time": int(video["publish_time"]),
+                        "text": ((video.get("creation_story") or {}).get("message") or {}).get("text") or "",
+                        "cover": video["image"]["uri"],
+                    }
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+                # 文字與封面不是字串的算讀不懂；編號要是數字才組得出貼文網址；沒有封面的認不出是影片貼文；同一則貼文只收一次
+                if (not isinstance(post["text"], str) or not isinstance(post["cover"], str)
+                        or not post["post_id"].isdigit() or not post["cover"] or post["post_id"] in seen):
+                    continue
+                seen.add(post["post_id"])
+                posts.append(post)
+    return posts
 
 
 class FBScraperService:
@@ -1949,6 +2023,8 @@ class FBScraperService:
         """根據 URL 提取單篇貼文（文字 + 圖片）
 
         refetch=True 是重開已存的貼文拿新網址：不沿用已存的圖（那些可能已過期），回傳值多一個 videos。
+        落地在影片頁（影片與 Reel 的貼文網址會轉過去）時不當貼文頁讀：那一頁第一個貼文區塊是別人的留言。
+        不是重開就回空白資料，重開只讀影片與發文時間、不讀圖。
         """
         self.ensure_only_main_tab(driver)
 
@@ -1971,6 +2047,11 @@ class FBScraperService:
             self.human_sleep(0.6, 1.0)
             self.wait_page_loaded(driver)
             self.logger.info(f"貼文載入完成：{driver.current_url}")
+            landed_path = urlparse(driver.current_url or "").path
+            video_page = "/videos/" in landed_path or "/reel/" in landed_path
+            if video_page and not refetch:
+                self.logger.warning(f"落地在影片頁，不當貼文讀：{driver.current_url}")
+                return {"url": "", "pfbid_url": "", "text": "", "text_md": "", "images": [], "timestamp": None, "content_hash": None}
             # 開照片頁可能換掉頁面內容，影片要先讀
             videos = extract_post_videos(driver.page_source or "") if refetch else None
 
@@ -2030,7 +2111,11 @@ class FBScraperService:
             # 翻照片可能中途放棄，要比對才知道少了圖；只看多圖版面：其他版面數的是縮圖，可能含影片封面。
             # 「+N」數的是格子，影片也佔一格，呼叫端比對時要把影片算進去
             expected_images = self._overlay_image_count(root) if refetch else None
-            images = saved_images if saved_images is not None else self.extract_images_from_root(driver, root)
+            if video_page:
+                # 影片頁上的圖是留言與相關影片的，不是這篇的
+                images, expected_images = [], None
+            else:
+                images = saved_images if saved_images is not None else self.extract_images_from_root(driver, root)
 
             # ★ 偵測 FB 錯誤頁面，跳過不寫入
             _FB_ERROR_MARKERS = [
@@ -2246,6 +2331,55 @@ class FBScraperService:
                 # 等不到資料庫才補抓；資料本身寫不進去的，20 分鐘後重來也一樣
                 unsaved = not self._save_fb_posts_to_json(results, confirmed_urls=newly_confirmed) and self._db_write_locked
             self.last_links_found = len(links)
+
+            # 影片與 Reel 在時間軸上收不到貼文連結，另從「影片」分頁入庫
+            try:
+                max_age_days = self.config.get("video_max_age_days", 0)
+                if max_age_days > 0:
+                    page_url = self.config["target_url"].rstrip("/")
+                    self.ensure_only_main_tab(driver)
+                    listed = []
+                    if self.open_in_new_tab(driver, f"{page_url}/videos"):
+                        self.human_sleep(1.2, 2.0)
+                        self.wait_page_loaded(driver)
+                        listed = video_tab_posts(driver.page_source or "")
+                    self.ensure_only_main_tab(driver)
+
+                    saved_posts = self._load_existing_json().get("posts", [])
+                    saved_urls = {p.get("url") for p in saved_posts}
+                    saved_hashes = {p.get("content_hash") for p in saved_posts}
+                    now = time.time()
+                    fresh = []
+                    for video in listed:
+                        url = self.normalize_fb_url_for_storage(f"{page_url}/posts/{video['post_id']}")
+                        age = now - video["publish_time"]
+                        # 發佈時間在未來的是預約首播，還沒有影片；太舊的不補發
+                        if url in saved_urls or not 0 <= age <= max_age_days * 86400:
+                            continue
+                        text = self.clean_text(video["text"])
+                        images = [video["cover"]]
+                        content_hash = self._build_content_hash(text, images)
+                        if content_hash in saved_hashes:
+                            # 文字相同的存檔時不會新增、網址也記不下來：交去存的話天數內每一輪都整份重寫一次 JSON
+                            self.logger.warning(f"影片的文字跟已存的貼文相同（沒有文字、只有 hashtag 的也算），不入庫：{url}")
+                            continue
+                        if not is_video_cover(video["cover"]):
+                            # bot 靠封面的路徑認影片貼文
+                            self.logger.warning(f"影片的封面不是影片封面的路徑，bot 會當成圖文發、不傳影片：{url}")
+                        fresh.append({
+                            "url": url, "pfbid_url": "", "text": text, "text_md": text, "images": images,
+                            "timestamp": self._iso_utc_from_epoch(video["publish_time"]),
+                            "content_hash": content_hash,
+                            "post_id": f"fb_video_{video['post_id']}",
+                        })
+                    # 一支都讀不到多半是版面改了，或這次頁面沒給內容
+                    (self.logger.info if listed else self.logger.warning)(f"影片分頁 {len(listed)} 支、新的 {len(fresh)} 支")
+                    if fresh and not self._save_fb_posts_to_json(fresh) and self._db_write_locked:
+                        unsaved = True
+            except Exception as e:  # 邊界：影片分頁出任何錯都不能讓這輪已存好的圖文作廢
+                import traceback
+                self.logger.warning(f"影片分頁這輪沒做完: {type(e).__name__}: {e}")
+                self.logger.warning(traceback.format_exc())
             # 讀到了卻等不到資料庫：排補抓，不等下一個整點
             return results, ("沒存成" if unsaved else "")
 
