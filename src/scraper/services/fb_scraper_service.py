@@ -18,7 +18,8 @@ Facebook 貼文抓取服務類別，支持模組調用和獨立執行
 
   4) content_hash（唯一）：只看正規化後的文字（連 hashtag 都拿掉）做 SHA256，不含圖片。
   5) 去重決策集中在 _save_fb_posts_to_json：先比網址，再比 content_hash。網址或發文時間也對得上才算同一篇，
-     合併時僅「補空白欄位」、文字取較長、圖片取較多；文字相同但發文時間不同的，只補空白的網址。
+     合併時僅「補空白欄位」、文字取較長、圖片取較多；文字相同但發文時間不同的當成另一篇，已存那筆只記 last_seen、
+     其餘不動（補網址會把別篇的網址寫進去）。貼文頁沒讀到文字的不進去重：空字串的雜湊會撞到舊資料。
   6) URL 欄位策略固定：`url` 儲存「傳統數字型」連結；`pfbid_url` 儲存 `/posts/pfbid...`。
   7) collect_first_n_links 收連結時就正規化（www + 去 tracking）再比重複；每則貼文只收自己的連結
      （extract_links_via_dom），第一眼收到 links_enough 個就不捲動，最多 max_links 個；
@@ -2031,6 +2032,9 @@ class FBScraperService:
                 "Sorry, something went wrong",
                 "This content isn't available",
                 "This page isn't available",
+                "get it fixed as soon as we can",
+                "此頁面目前無法顯示",
+                "我們正努力修復",
             ]
             if text and any(marker in text for marker in _FB_ERROR_MARKERS):
                 self.logger.warning(f"偵測到 FB 錯誤頁面，跳過此貼文：{text[:100]}")
@@ -2218,6 +2222,11 @@ class FBScraperService:
                 self.ensure_only_main_tab(driver)
 
                 data = self.extract_post_by_url(driver, url, idx=i)
+                if not (data.get("text") or "").strip():
+                    # 開頁失敗、錯誤頁、影片頁回的都是空白資料：空字串的雜湊會撞到舊資料，
+                    # 網址對得上時還會把已存那篇的文字蓋成空白
+                    self.logger.warning(f"第 {i} 篇沒讀到文字，不存：{url}")
+                    continue
                 if data.pop("images_confirmed", False):
                     newly_confirmed.append(url)
                 data["post_id"] = f"fb_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{i}"
@@ -2471,18 +2480,12 @@ class FBScraperService:
                             # 同一篇的 pfbid 會隔一段時間換一個，換了就走到這裡；圖片也要合併，第一次沒抓齊的才補得回來
                             changed = self._merge_fields_for_duplicate(existing_by_hash, np)
                         else:
-                            # 文字相同但可能是另一篇：只補空白的網址，圖片和文字都不碰
+                            # 文字相同但可能是另一篇：已存那筆的網址、文字、圖都不碰（只記 last_seen），補網址會把別篇的網址寫進去
                             self.logger.info(
                                 f"內文相同但發文時間不同（已存 {existing_by_hash.get('timestamp')}、"
-                                f"這次 {np.get('timestamp')}），當成不同篇，只補空白的網址：{new_pfbid_url or new_url}"
+                                f"這次 {np.get('timestamp')}），當成不同篇：{new_pfbid_url or new_url}"
                             )
                             changed = False
-                            if not existing_by_hash.get("url") and new_url:
-                                existing_by_hash["url"] = new_url
-                                changed = True
-                            if not existing_by_hash.get("pfbid_url") and new_pfbid_url:
-                                existing_by_hash["pfbid_url"] = new_pfbid_url
-                                changed = True
 
                             # 更新 last_seen
                             existing_by_hash["last_seen"] = np["last_seen"]
