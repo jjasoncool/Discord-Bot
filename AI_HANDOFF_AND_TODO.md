@@ -9,6 +9,7 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-27 上午 X 一般多圖改為逐張下載、整篇回覆，失敗改用 FixupX。分支 `x-photo-attachments` 已合回 master，待重啟 discord-bot、實測附件回覆。見 link-repost。
 - 2026-12-27 群主說 commit：12-23 的 FB 爬蟲修正連同寫資料庫排隊，照目的切成五個 commit（分享貼文與收連結、相對時間、去重、排隊與補抓、影片與 Reel）一批合回 master。容器的測試沒涵蓋爬蟲：五個中間版本各跑完整測試 5532 過，另查名字相依、子 agent 唯讀複查都能單獨運作。排隊那條 02:41 主機重開機後已載入，還沒有實際排隊的紀錄。commit 時 HEAD 在另一個 agent 剛切的 `x-photo-attachments`（還沒有自己的 commit、停在舊的 master）：這批只推進 master，那支分支接上 master 之前 `git status` 仍會把爬蟲三個檔列成未提交。`AGENTS.md`、`llm_runtime_config.json` 不是這批，沒提交。
 - 2026-12-27 群主問插話最近常講「三小」是哪來的：提示詞沒有這個詞，是 12-06 換上的主模型跟著群友的講法講（換之前只在引用群友的話時出現，/askai 沒有）。群主：不用特地學群友講話。`models/qwen4.txt` 加一條（講話用自己的字，不學群友的口頭禪、粗話、句尾），熱讀，完整測試 5532 過，已 commit。她講過的這類句子還在「你之前講過」的池子裡，照 12-15 的定案不過濾。見 context-prompt-optimization「規則與坑」。
 - 2026-12-23 傍晚 群主回報 DC 出現兩則一樣的 FB 貼文（1040、1041）並提相似度去重：查出是官方的香港版與台灣版兩則、不是重讀；照他的門檻量歷史會誤擋 41 則、也擋不到這一組；另查到這兩則因資料庫被巴哈爬蟲鎖住晚約 4.5 小時入庫；1040 的發文時間存成 13:27:04（正確 12:45:01，退回相對時間算的，跟 1034 同一種）。群主回覆：台港兩版先不處理、寫資料庫改成排隊；去重規則還沒選。排隊已改好並套用到正式程式（12-27 02:41 主機重開機後載入，已 commit）。見 FB-Q20、FB-Q23、FB-Q24。
@@ -83,7 +84,7 @@ history: dev/architecture/docs.md
 | LLM 推論：KV cache 與 prompt 快取 | `llm_usage` 已上線、prompt 擺放規則已定（11-04 量過）、/askai 決策輪已拿掉；主模型 12-07 起 Qwen4-35B-A3B（Q4_K_XL，兩張卡＋專家卸 6 層），四顆模型一起載著，每模型生成參數與照模型送的思考強度已上線；主控台「模型」（常駐與換角色）12-07 上線，上線後實測、角色模型自動常駐（RS-Q1 甲）、「模型」搬進 AI（RS-Q3 乙）還沒做；剩 `--parallel` 實驗、MTP 深度量一次（SP-Q3）、換模型品質回歸（QR 已定、未開工） | [詳見](#llm-推論kv-cacheprompt-快取與-gpu)、[模型常駐](#模型常駐與換角色) |
 | Hermes 串接 | 11-30 設定上線；12-04 從 0.22.5 升到 0.23.6（`scripts/hermes_upgrade.py`；升版後 chat 拿不到工具，12-05～06 修好並加守衛）。預設＋chat 兩個 profile、設定在 `config/hermes/`、金鑰只在 `.env`（兩個 profile 都從 `/run/secrets` 讀）、`api.anthropic.com` 指到 bot 的轉送；11-30 起乾爹串與 /askai 高階經 Hermes 打 Claude，夜間工作 12-01 起；HM-Q7 12-06 結案；剩技能定期審查（12-06 F2 定技能照開，審查還沒設計）、個人記憶（乙）、AGENTS.md 欠的幾列待做，HU-Q8／Q9（升級後的功能測試、備份怎麼清）待決；區塊裡還放著讀附檔分支的現況與每日備份排程、Telegram 媒體保留的待決題 | [詳見](#hermes-串接) |
 | 線上模型與乾爹專屬功能 | 11-26 定案；11-30 起上線（發問者權限過濾、送出前換字形、/askai 名字檢查（只記錄）、用量帳、Claude 一律經 Hermes、乾爹串、/askai 高階）；夜間資料庫 12-03 起寫入、白天帶條目 12-16 開；結算日（7 號）與乾爹頻道 11-30 設好；做檔在乾爹串與 /askai 高階都開了（乾爹串的試做與換置頂說明等群主）；看圖 12-06 做完（`chat-pictures-done`）；讀附檔還在 fileread 分支，是讀檔第二段；F2、F1、HM-Q7 12-06 已定；剩 Spike A 剩下的檢查與 Spike B、交辦研究與本地補寫沒開、每日備份排程還沒裝、AP-Q3 與「之後幾輪再談」那幾題 | [詳見](#線上模型與乾爹專屬功能) |
-| X 與 bilibili 連結轉貼 | 限制級貼文（一般頻道包暴雷轉、拿不到回一句）12-14 上線；**12-19 起 X 的查詢服務全回 403，限制級認不出來、只有圖的也被轉、模型看不到貼文內容**；12-21 群主定案查詢帶簽章，修好的程式（查詢帶簽章、連續查不到通知群主、狀態面板多「X 貼文查詢」）12-21 06:07 重啟上線、提交在 `c0e82b0`；18 禁區有沒有轉出去等群主確認；查不到時只轉影片的那份（`doc/x_lookup_3_video_only.patch`）沒套、等群主；動圖轉貼被收回、直播、引用貼文的影片還沒談 | [詳見](#x-與-bilibili-連結轉貼) |
+| X 與 bilibili 連結轉貼 | **一般多圖已改成附件，待重啟 discord-bot**。限制級貼文（一般頻道包暴雷轉、拿不到回一句）12-14 上線；**12-19 起 X 的查詢服務全回 403，限制級認不出來、只有圖的也被轉、模型看不到貼文內容**；12-21 群主定案查詢帶簽章，修好的程式（查詢帶簽章、連續查不到通知群主、狀態面板多「X 貼文查詢」）12-21 06:07 重啟上線、提交在 `c0e82b0`；18 禁區有沒有轉出去等群主確認；查不到時只轉影片的那份（`doc/x_lookup_3_video_only.patch`）沒套、等群主；動圖轉貼被收回、直播、引用貼文的影片還沒談 | [詳見](#x-與-bilibili-連結轉貼) |
 | Telegram 過濾＋隔離區 | 上線中（含別款遊戲名單、右鍵搬移、下載防壞檔、奶龍／奶蛙惡搞圖隔離與「文字照送、圖只進隔離區」、先送文字的單則欠圖補送）；剩送失敗重試、頻道 0 自動寫入、TM-Q1／Q3／Q4／Q7 待使用者 | [詳見](#telegram-訊息過濾隔離區) |
 | 巴哈／PTT 轉發：刪文與亂改 | 編輯限速 10-02 修好後沒再出現巴哈的 429；刪文與亂改的防禦 DF-Q1～Q3 待使用者 | [詳見](#巴哈ptt-轉發刪文與亂改的防禦) |
 | scraper 抓網頁與 FB 爬蟲 | FB 走 IPv6、:05 排程、跳過已確認、影片轉發都已上線；12-23 上線：影片與 Reel 從影片分頁入庫、連結名額 6 且只收自己的、分享貼文讀自己的字、出錯也補抓；剩巴哈每輪超時、FB-Q3（已定案未做）、FB-Q5／Q7／Q8②／Q11／Q18～Q22 待使用者 | [詳見](#scraper-抓網頁機制與-fb-爬蟲) |
@@ -1135,13 +1136,14 @@ history: dev/ai/claude-premium.md
 id: link-repost
 type: STATE
 status: confirmed
-last_confirmed: 2026-12-21
-affects: utils/link_fix.py、services/relay/link_repost.py、llm/preprocess/tweet_context.py
+last_confirmed: 2026-12-27
+affects: utils/link_fix.py、utils/discord_content.py、services/relay/link_repost.py、llm/preprocess/tweet_context.py、llm/preprocess/chat_line.py、llm/preprocess/vision_image.py
 history: dev/relay/news-and-links.md
 -->
 
 **現況**
-- 群友貼 X 影片或動圖、bilibili 影片時，回覆轉貼 fixupx（不行換 vxtwitter）或 vxbilibili；轉貼長出預覽才壓原預覽，10 秒沒長出就收回。機制見 AGENTS.md 共用元件表「把播不了的影片連結換成能播的網址轉貼」那列。
+- 群友貼 X 影片或動圖、bilibili 影片時，回覆轉貼 fixupx（不行換 vxtwitter）或 vxbilibili；轉貼長出預覽才壓原預覽，10 秒沒長出就收回。機制見 AGENTS.md 共用元件表「轉貼 X 多圖、影片與 bilibili 影片」。
+- **12-27 一般多圖已合回 master，待重啟 discord-bot**。線上仍用舊流程，查到一般圖片時不轉。指定貼文實測可按順序抓到五張原尺寸 JPEG，組成同一則回覆。送附件這步用 Discord 替身驗證。先前實際在頻道發的是一則 FixupX 連結，從 Discord 讀回五個獨立的圖片預覽。
 - 限制級貼文（X 查詢服務回空的已移除標記）也交給預檢，影片與圖都轉；一般頻道的轉貼包暴雷、限制級頻道照常；替代網址都拿不到、或轉貼沒長出預覽被收回時，回原訊息一句固定的 `link_repost.RESTRICTED_NOTICE`（不 @、一則一句、不叫模型）。12-14 上線。
 - **12-19 起壞了一半**：X 的查詢服務對所有貼文回 403，`fetch_tweet` 一律回 `unknown`（照設計照轉、不記 log）。結果：限制級照一般影片轉、不包暴雷，拿不到時也不回那句；只有圖的貼文也被轉；插話與 /askai 的模型看不到貼文內文與縮圖（`tweet_context` 共用 `fetch_tweet`）。12-21 定案修法（見下方「已定案」），做成 `doc/x_lookup_*.patch` 三份、驗過了；前兩份 12-21 04:47 已套進主目錄（完整測試 5532 過），06:07 重啟上線、實測查得到，提交在 `c0e82b0`（查詢帶簽章、連續查不到通知群主兩個 commit）；第三份沒套。上線後會看到的文字在根目錄 `X連結轉貼交接.md`。
 - 12-21 06:26 群主在 18 禁區實測沒看到轉貼：第一則碰上 bot 跟 Discord 斷線（gateway 重連後過 36 秒才收到這則，要回覆時原訊息已刪，Discord 回找不到訊息）；後兩則（06:27:39 主聊天、06:27:55 18 禁區）log 沒有錯誤也沒有警告，照同一段文字重跑是「要轉、標成限制級」。bot 自己的訊息不進原始訊息表，轉出去沒有只能看頻道；**等群主確認那兩則有沒有轉貼**，沒有的話下一步是放 30 秒不刪、同時盯 log。群主要求先不改程式。
@@ -1152,7 +1154,13 @@ history: dev/relay/news-and-links.md
 - 別的來源都沒有限制級標記：fixupx 的貼文資料沒有敏感欄位，vxtwitter 公開 API 的 `possibly_sensitive` 連限制級都回 false；FxTwitter 公開 API 對限制級回 404（只看過兩篇）。兩個公開 API 都要帶識別字串才回。
 - 動圖在兩個替代服務上都不算影片（12-21 實測一篇）：fixupx 的貼文資料寫成 `type: image`、網址 `gif.fxtwitter.com/tweet_video/….webp`，vxtwitter 的頁面只有圖的標籤。要從預檢分出「影片」時動圖會漏掉。
 - 包在暴雷裡的連結，Discord 照樣長預覽、被模糊蓋住、點開能播（12-14 群主實測），等預覽的流程不受影響。
-- 轉貼內文只能有替代網址（`is_repost_text` 靠這個認出自動轉貼），限制級那句另外送。
+- 網址轉貼內文只放替代網址（`is_repost_text`），限制級那句另外送。附件轉貼放尖括號包住的 X 原文網址，避免再長一張合併圖。群友自己用尖括號關掉預覽也不展開成附件。原文有暴雷時來源和每張附件都遮住，AI 也跳過。
+- 12-27 用同一篇公開四圖貼文（`999016602942214144`）實測，X 網頁的預覽標籤只指向同一張圖，`fetch_tweet` 的 `mediaDetails` 卻有四個不同的 `media_url_https`，逐張下載得到四個 JPEG。FixupX 的 `media_attachments` 也有四張，網址帶 `/photo/1` 就只回第一張。[FixupX 多圖說明](https://docs.fxembed.com/guide/getting-started/)
+- X 可能改貼文查詢或圖床的存取條件，[服務條款](https://legal.x.com/assets/tos/en/2026-10-09/x-terms-of-service-2026-10-09.pdf#page=8) 限制未經書面同意的自動擷取。五圖樣本的 FixupX 預覽也指向 X 圖床，不能保證兩條路總有一條能通。既有群主警報只監看貼文查詢，圖片下載失敗記在 log。已上傳的 Discord 附件不隨 X 刪文自動撤回。
+
+**已定案（2026-12-27）**
+- XR-Q1 採方案 B。查到一般貼文只有照片且至少兩張時，依原順序逐張下載，原檔一次回覆，讓群友能逐張點開。單圖、指定 `/photo/N` 維持原樣，影片、動圖和限制級照舊。上傳後確認附件數量才壓原預覽，同則有其他未轉的連結也保留原預覽。
+- 缺圖、超限或 Discord 拒收附件就整篇改用 FixupX。預檢與 Discord 預覽都要湊齊原張數的不同圖片，缺圖就保留原預覽，已發的不完整轉貼收回。上傳回應逾時可能已送達，保留原預覽、不再補發。
 
 **已定案（2026-12-21）**
 - 查詢照 X 官方嵌入頁的請求送：帶簽章參數、來源標頭寫 `https://platform.twitter.com`。理由：實測會通、回的是原本那個最準的訊號（空的已移除標記）、只改 `fetch_tweet`。代價群主接受：等於冒充嵌入頁，X 隨時能再換算法。
