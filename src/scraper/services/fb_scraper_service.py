@@ -1738,16 +1738,18 @@ class FBScraperService:
         # 剛剛
         if t in ("剛剛", "刚刚"):
             return int(now.timestamp())
-        # X 分鐘 / 小時 / 天 / 週 / 月 / 年
-        m = re.match(r"(\d+)\s*(分鐘|分|小時|小时|天|週|周|週數|星期|月|年)", t)
+        # X 分鐘 / 小時 / 天 / 週 / 月 / 年。單位後面接數字的是日期：「12月4日下午7:00」不是 12 個月前。
+        # 只比開頭、不要求整串：留言時間的標籤是「3天，3天前，查看留言」
+        m = re.match(r"(\d+)\s*(分鐘|分钟|分|小時|小时|天|週|周|週數|星期|月|年)(?!\s*\d)", t)
         if not m:
             # 英文相對：min/hours/days/weeks/months/years ago
-            m2 = re.match(r"(\d+)\s*(min|mins|minutes|hour|hours|day|days|week|weeks|month|months|year|years)", t, flags=re.I)
+            m2 = re.match(r"(\d+)\s*(min|mins|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\b", t, flags=re.I)
             if m2:
                 num = int(m2.group(1))
                 unit = m2.group(2).lower()
                 delta = {
-                    "min": timedelta(minutes=num), "mins": timedelta(minutes=num), "minutes": timedelta(minutes=num),
+                    "min": timedelta(minutes=num), "mins": timedelta(minutes=num),
+                    "minute": timedelta(minutes=num), "minutes": timedelta(minutes=num),
                     "hour": timedelta(hours=num),  "hours": timedelta(hours=num),
                     "day": timedelta(days=num),    "days": timedelta(days=num),
                     "week": timedelta(weeks=num),  "weeks": timedelta(weeks=num),
@@ -1758,7 +1760,7 @@ class FBScraperService:
             return None
         num = int(m.group(1))
         unit = m.group(2)
-        if unit in ("分鐘", "分"):
+        if unit in ("分鐘", "分钟", "分"):
             delta = timedelta(minutes=num)
         elif unit in ("小時", "小时"):
             delta = timedelta(hours=num)
