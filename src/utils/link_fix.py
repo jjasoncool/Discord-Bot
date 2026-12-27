@@ -1,4 +1,4 @@
-"""把貼到 Discord 播不了的影片連結換成能播的網址（X、bilibili），並先確認替代網址真的做得出預覽。
+"""挑出要轉貼的 X 多圖、影片與 bilibili 影片，並先確認替代網址真的做得出預覽。
 
 架構定位：基礎層（`utils`），只用標準庫、aiohttp、`utils.safe_fetch` 與 `utils.owner_alerts`，不碰 Discord。
   - 上層（誰呼叫）：轉貼流程 `services.relay.link_repost`（挑網址、組轉貼內文）；給模型看 X 貼文的
@@ -10,10 +10,9 @@
 介面：
 - `RULES`：每個平台一條 `LinkRule`（認哪種網址、換成哪些替代網址、轉之前的判斷 `Verdict`：不轉、轉、限制級）。
 - `find_fixable_links(content)`：訊息裡可以轉的連結與它們的替代網址（純字串，不連網）。
-- `select_fixed_links(content, session=None)` → `LinkSelection`：真的要轉貼的替代網址（X 只留影片與限制級；每個都預檢過），
-  以及替代網址都做不出預覽的限制級原網址。
+- `select_fixed_links(content, session=None)` → `LinkSelection`：預檢過的替代網址、拿不到的限制級原網址、要逐張下載的多圖貼文。
 - `repost_text(fixed)`：轉貼訊息的內文（原連結在暴雷裡就照包 `||`）。
-- `is_repost_text(text)`：這段文字是不是只有替代網址（認出 bot 的自動轉貼）。
+- `is_repost_text(text)`、`is_photo_repost_text(text)`：認出替代網址與圖片附件回覆的來源文字。
 - `tweet_media(data)`：轉貼與模型共用的影片、動圖和照片清單。
 - `probe_preview(session, url)`：用 Discord 爬蟲的身分抓一次，做不做得出影片或圖片預覽（頁面標籤或 Mastodon 相容 API）。
 - `fetch_tweet(session, tweet_id)`、`tweet_ids(text)`：查 X 貼文；查詢要帶的 `get_token(tweet_id)`、
@@ -25,8 +24,8 @@
 規則：
 - 流程不分平台：認網址、組替代網址、轉之前的判斷、預檢、認自動轉貼都照 `RULES` 跑。加一個平台＝加一條 `LinkRule`
   （加測試）；認自動轉貼的網域清單從各條規則的替代網址組出來，不另外維護。
-- X 只轉 `/status/<id>` 的貼文，而且確定是影片（含 GIF）或查詢服務問不到時才轉；圖片貼文 Discord 原生預覽就正常，
-  轉了還會把原生預覽一起壓掉。確定不存在（404、有說明文字的 tombstone）不轉。
+- X 只轉 `/status/<id>` 的貼文，影片（含 GIF）或查詢服務問不到時用替代網址。一般純多圖用原圖附件，
+  單張與指定某一張的網址留原預覽。確定不存在（404、有說明文字的 tombstone）不轉。
 - X 的限制級貼文（tombstone 是空的）不論影片或圖都交給預檢：Discord 原生預覽只有一行「需要登入」。轉貼標
   `FixedLink.restricted`、做不出預覽的放進 `LinkSelection.restricted_unavailable`；這一層不知道頻道，包不包暴雷、
   要不要跟群友講由呼叫端決定。
@@ -77,7 +76,7 @@ logger = logging.getLogger(__name__)
 # 只比對貼文連結（含 /status/<id>），個人首頁、搜尋這類轉了也沒意義。涵蓋 x.com 與 twitter.com（含 www./mobile.）。
 TWITTER_STATUS_RE = re.compile(
     r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/"
-    r"(?P<path>(?P<user>[A-Za-z0-9_]+)/status/(?P<id>\d+)(?:/(?:photo|video)/\d+)?)"
+    r"(?P<path>(?P<user>[A-Za-z0-9_]+)/status/(?P<id>\d+)(?P<part>/(?:photo|video)/\d+)?)"
     r"(?P<query>\?[^\s|]*)?",
     re.IGNORECASE,
 )
@@ -100,6 +99,8 @@ TWEET_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: Discord 不替尖括號裡的網址長預覽。
+WRAPPED_URL_RE = re.compile(r"<https?://[^\s>]+>", re.IGNORECASE)
 _SPOILER_RE = re.compile(r"\|\|(.+?)\|\|", re.DOTALL)
 
 # Twitter 自家 syndication CDN（查類型用，免金鑰）。
@@ -146,6 +147,16 @@ _JS_DECIMAL_RE = re.compile(r"[0-9]+\.?[0-9]*|\.[0-9]+")
 _JS_INDEX_RE = re.compile(r"0|[1-9][0-9]*")
 
 
+@dataclass(frozen=True)
+class PhotoPost:
+    """一篇貼文的圖片要一起送，缺圖時整篇退回替代網址。"""
+
+    source: str
+    urls: tuple[str, ...]
+    spoiler: bool
+    fallback: str
+
+
 class Verdict(Enum):
     """`LinkRule.should_fix` 的判斷：不轉、轉、限制級（轉，但呼叫端要另外處理）。"""
 
@@ -161,14 +172,14 @@ class LinkRule:
     - `pattern`：認原網址的正規式（命名群組給 `targets` 用）。
     - `targets`：替代網址的範本（`str.format`），依序預檢、第一個做得出預覽的才用。
     - `fields`：範本要的值；不給就用正規式的命名群組（沒對到的當空字串）。
-    - `should_fix`：轉之前的額外判斷（會連網），回 `Verdict`；不給就是都轉。
+    - `should_fix`：轉之前的額外判斷（會連網），回 `Verdict` 或 `PhotoPost`；不給就是都轉。
     """
 
     name: str
     pattern: re.Pattern[str]
     targets: tuple[str, ...]
     fields: Callable[[re.Match[str]], dict[str, str]] | None = None
-    should_fix: Callable[[Any, "FixableLink"], Awaitable[Verdict]] | None = None
+    should_fix: Callable[[Any, "FixableLink"], Awaitable[Verdict | PhotoPost]] | None = None
 
     def candidates(self, match: re.Match[str]) -> tuple[str, ...]:
         values = self.fields(match) if self.fields else {k: v or "" for k, v in match.groupdict().items()}
@@ -187,6 +198,7 @@ class FixableLink:
     match: re.Match[str]
     candidates: tuple[str, ...]   # 依序預檢的替代網址
     spoiler: bool                 # 原連結在 `||…||` 裡
+    wrapped: bool = False         # 群友用尖括號關掉預覽
 
 
 @dataclass(frozen=True)
@@ -204,6 +216,8 @@ class LinkSelection:
 
     fixed: tuple[FixedLink, ...] = ()
     restricted_unavailable: tuple[str, ...] = ()
+    photos: tuple[PhotoPost, ...] = ()
+    keep_preview: bool = False
 
 
 def _js_number(text: str) -> float:
@@ -367,9 +381,29 @@ def tweet_media(data: dict) -> TweetMedia:
     return TweetMedia(video, photos, bool(photos) and len(photos) == len(media) and video is None)
 
 
-async def _judge_tweet(session, link: FixableLink) -> Verdict:
+_PHOTO_URL = re.compile(r"https://pbs\.twimg\.com/media/[\w-]+(?:\.\w+)?(?:\?[\w=&.-]+)?", re.ASCII)
+
+
+def is_photo_url(url: str) -> bool:
+    """只抓 X 的貼文圖，連同每次轉址都檢查完整網址。"""
+    return _PHOTO_URL.fullmatch(url) is not None
+
+
+def _original_photo(url: str) -> str:
+    """圖床預設會縮小，保留格式參數、指定原尺寸。網址陌生就交給整篇備援。"""
+    if not is_photo_url(url):
+        return ""
+    parts = urlsplit(url)
+    params = dict(parse_qsl(parts.query))
+    params["name"] = "orig"
+    return parts._replace(query=urlencode(params)).geturl()
+
+
+async def _judge_tweet(session, link: FixableLink) -> Verdict | PhotoPost:
     match = link.match
     status, data = await fetch_tweet(session, match.group("id"))
+    if status == "unknown" and (link.wrapped or (match.group("part") or "").lower().startswith("/photo/")):
+        return Verdict.SKIP
     if status == "restricted":
         return Verdict.RESTRICTED
     if not data:
@@ -377,7 +411,12 @@ async def _judge_tweet(session, link: FixableLink) -> Verdict:
     media = tweet_media(data)
     if media.video:
         return Verdict.FIX
-    return Verdict.SKIP
+    if not media.only_photos or len(media.photo_urls) < 2 or match.group("part") or link.wrapped:
+        return Verdict.SKIP
+    if data.get("possibly_sensitive"):
+        return Verdict.RESTRICTED
+    urls = tuple(_original_photo(url) for url in media.photo_urls)
+    return PhotoPost(f"https://x.com/{match.group('path')}", urls, link.spoiler, link.candidates[0])
 
 
 RULES: tuple[LinkRule, ...] = (
@@ -402,6 +441,7 @@ def find_fixable_links(content: str) -> list[FixableLink]:
     if not content:
         return []
     spans = _spoiler_spans(content)
+    wrapped = {m.start() + 1 for m in WRAPPED_URL_RE.finditer(content)}
 
     def in_spoiler(pos: int) -> bool:
         return any(start <= pos < end for start, end in spans)
@@ -409,16 +449,15 @@ def find_fixable_links(content: str) -> list[FixableLink]:
     found: list[tuple[int, FixableLink]] = []
     for rule in RULES:
         for m in rule.pattern.finditer(content):
-            found.append((m.start(), FixableLink(rule, m, rule.candidates(m), in_spoiler(m.start()))))
+            found.append((m.start(), FixableLink(rule, m, rule.candidates(m), in_spoiler(m.start()), m.start() in wrapped)))
 
-    out: list[FixableLink] = []
-    seen: set[str] = set()
+    out: dict[str, FixableLink] = {}
     for _pos, link in sorted(found, key=lambda item: item[0]):
-        if link.candidates[0] in seen:
-            continue
-        seen.add(link.candidates[0])
-        out.append(link)
-    return out
+        key = link.candidates[0]
+        # 同一篇還有一個沒包尖括號的網址，照那個網址的暴雷設定轉。
+        if key not in out or (out[key].wrapped and not link.wrapped):
+            out[key] = link
+    return list(out.values())
 
 
 def repost_text(fixed: Iterable[FixedLink]) -> str:
@@ -431,6 +470,16 @@ def is_repost_text(text: str) -> bool:
     tokens = (text or "").replace("||", " ").split()
     pattern = _repost_url_re(RULES)
     return bool(tokens) and all(pattern.fullmatch(t) for t in tokens)
+
+
+def is_photo_repost_text(text: str) -> bool:
+    """附件回覆只寫尖括號包住的 X 原文網址，避免 Discord 又嵌入一張合併圖。"""
+    if spoiler := _SPOILER_RE.fullmatch(text):
+        text = spoiler.group(1)
+    if not text.startswith("<https://x.com/") or not text.endswith(">"):
+        return False
+    match = TWITTER_STATUS_RE.fullmatch(text[1:-1])
+    return bool(match and not match.group("part") and not match.group("query"))
 
 
 def has_media_meta(html: str) -> bool:
@@ -460,7 +509,7 @@ def status_api_url(html: str) -> str | None:
     return None
 
 
-async def _status_has_media(session, api_url: str) -> bool:
+async def _status_has_media(session, api_url: str, *, photos: int = 0) -> bool:
     got = await fetch(session, api_url, max_bytes=_PROBE_MAX_BYTES, timeout=_PROBE_TIMEOUT, headers=_PROBE_HEADERS)
     if got.data is None:
         logger.info("預檢讀 %s 失敗：%s", api_url, got.reason)
@@ -472,10 +521,14 @@ async def _status_has_media(session, api_url: str) -> bool:
     attachments = data.get("media_attachments") if isinstance(data, dict) else None
     if not isinstance(attachments, list):   # 回應是對方給的：格式不對就當沒有
         return False
+    if photos:
+        urls = {a["url"] for a in attachments if isinstance(a, dict) and a.get("type") == "image"
+                and isinstance(a.get("url"), str) and a["url"]}
+        return len(urls) == photos
     return any(isinstance(a, dict) and a.get("url") for a in attachments)
 
 
-async def probe_preview(session, url: str) -> bool:
+async def probe_preview(session, url: str, *, photos: int = 0) -> bool:
     """用 Discord 爬蟲的身分抓一次替代網址，看做不做得出影片或圖片預覽。逾時、非 200、連不上都算做不出來。
 
     先看頁面標籤（vxtwitter、vxbilibili）；沒有就照頁面上的 activity+json 連結讀 Mastodon 相容 API（fixupx）。
@@ -486,18 +539,19 @@ async def probe_preview(session, url: str) -> bool:
         logger.info("預檢 %s 失敗，當成做不出預覽：%s", url, got.reason)
         return False
     html = got.data.decode("utf-8", errors="replace")
-    if has_media_meta(html):
+    if not photos and has_media_meta(html):
         return True
     api_url = status_api_url(html)
-    if api_url and await _status_has_media(session, api_url):
+    if api_url and await _status_has_media(session, api_url, photos=photos):
         return True
     logger.info("預檢 %s 沒有影片或圖片，當成做不出預覽", url)
     return False
 
 
 def tweet_ids(text: str) -> list[str]:
-    """文字裡出現的貼文 id（含 fixupx 等改寫網址），去重、照出現順序。"""
-    return list(dict.fromkeys(m.group("id") for m in TWEET_LINK_RE.finditer(text or "")))
+    """給模型展開的貼文 id，照順序去重。原文與自動轉貼裡被遮住的網址都不展開。"""
+    visible = _SPOILER_RE.sub(" ", text or "")
+    return list(dict.fromkeys(m.group("id") for m in TWEET_LINK_RE.finditer(visible)))
 
 
 class _Lookup(NamedTuple):
@@ -655,10 +709,10 @@ async def probe_lookup(session=None) -> tuple[bool, str]:
 
 
 async def select_fixed_links(content: str, session=None) -> LinkSelection:
-    """挑出真的要轉貼的替代網址。
+    """挑出要轉貼的替代網址與多圖貼文。
 
     先用 regex 擋格式（本地、免網路），沒有可轉的連結就直接回空、不開 session（多數訊息走這條）；
-    規則有 `should_fix` 的再判斷一次（X 只留影片、限制級或問不到的）；最後每個連結的替代網址依序預檢，第一個做得出預覽的才用。
+    多圖直接交給轉貼端下載，不先問替代服務。其餘需要轉的依序預檢，第一個做得出預覽的才用。
 
     session 可由呼叫端注入（方便測試、共用連線池）；不給就自開自關（`public_only_session`）。
     """
@@ -670,10 +724,14 @@ async def select_fixed_links(content: str, session=None) -> LinkSelection:
     if own_session:
         session = public_only_session()
     try:
+        photos: list[PhotoPost] = []
         fixed: list[FixedLink] = []
         unavailable: list[str] = []
         for link in links:
             verdict = Verdict.FIX if link.rule.should_fix is None else await link.rule.should_fix(session, link)
+            if isinstance(verdict, PhotoPost):
+                photos.append(verdict)
+                continue
             if verdict is Verdict.SKIP:
                 continue
             restricted = verdict is Verdict.RESTRICTED
@@ -688,4 +746,7 @@ async def select_fixed_links(content: str, session=None) -> LinkSelection:
     finally:
         if own_session:
             await session.close()
-    return LinkSelection(tuple(fixed), tuple(unavailable))
+    # Discord 只能整則關閉預覽，不能因為多圖送到了就一併藏掉旁邊沒轉的連結。
+    visible = WRAPPED_URL_RE.sub(" ", content)
+    keep = bool(photos) and len(re.findall(r"https?://", visible, re.IGNORECASE)) > len(fixed) + len(photos)
+    return LinkSelection(tuple(fixed), tuple(unavailable), tuple(photos), keep)

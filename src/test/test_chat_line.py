@@ -2,7 +2,7 @@
 
 守的底線：
   - 一行是「[時間] 名字#尾碼: 內容」，尾碼預設是 id 末 4 碼；預設壓成一行，換行會拆壞行的結構
-  - bot 自己的行加「(你自己)」；自動轉貼認得出是替誰轉的
+  - bot 自己的行加「(你自己)」，自動轉貼認得出是替誰轉的，X 轉貼的附件不重複算圖
   - `line_label` 跟組好的行首一字不差：/askai 的聊天紀錄沒有編號，靠它指出哪一行
   - `(圖)` 標記數附件加上貼成網址的圖；模型看不懂格式的網址圖不標
   - 在問某張圖要有指著圖的寫法，地圖、圖鑑、這張卡不算：寧可沒附，也不把別人的圖混進回答
@@ -23,14 +23,17 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
+from llm.preprocess import vision_image
 from llm.preprocess.chat_line import (
     asks_about_a_picture,
     fetch_recent_lines,
     format_chat_line,
+    is_link_repost,
     line_label,
     name_with_anchor,
     picture_log,
     posted_by,
+    preview_images,
     repost_original,
     repost_poster,
     semantic_message_text,
@@ -146,6 +149,74 @@ class SpeakerAndPictureNoteTests(unittest.TestCase):
         for text in ("嗨", "地圖在哪", "圖鑑有收嗎", "這張卡好用嗎", "<:這張:123> 早安", "<@1> 早", "", None):
             with self.subTest(text=text):
                 self.assertFalse(asks_about_a_picture(text))
+
+
+class PhotoRepostTests(unittest.TestCase):
+    """X 附圖轉貼只算連結預覽。插話會另查原文，/askai 讀聊天紀錄靠這份預覽看圖。"""
+
+    def setUp(self):
+        self.original = _msg("https://x.com/a/status/42")
+        self.repost = _msg(f"<{self.original.content}>", author_name="琇紫", author_id=5555, bot=True)
+        self.repost.reference = SimpleNamespace(message_id=1, resolved=self.original)
+        self.repost.attachments = [SimpleNamespace(filename=f"x_42_{i}.jpg", url=f"https://example.org/{i}.jpg")
+                                   for i in range(1, 6)]
+
+    def test_photos_are_attributed_to_the_poster_without_collecting_attachments_twice(self):
+        self.assertIs(repost_poster(self.repost), self.original.author)
+        self.assertEqual([], vision_image.attached_images(self.repost))
+        self.assertEqual("[23:30] 琇紫#5555: <https://x.com/a/status/42>（自動轉貼 #1 的連結）",
+                         format_chat_line(self.repost, TZ8, time_only=True, repost_target="#1"))
+
+    def test_reposted_images_are_only_available_as_x_previews_in_order(self):
+        first, second = self.repost.attachments[:2]
+        first.proxy_url = "https://example.org/proxy.jpg"
+        self.assertEqual([], preview_images(self.repost, limit=2))
+        self.assertEqual([], preview_images(self.repost, limit=0, skip_tweets=False))
+        images = preview_images(self.repost, limit=2, skip_tweets=False)
+        self.assertEqual([first.url, second.url], [image.url for image in images])
+        self.assertEqual(first.proxy_url, images[0].proxy_url)
+
+    def test_ineligible_attachments_do_not_take_a_preview_slot(self):
+        images = self.repost.attachments
+        images[0].flags = SimpleNamespace(spoiler=True)
+        images[1].filename = "SPOILER_photo.jpg"
+        images[2].filename = "a.txt"
+        images[3].url = None
+        previews = preview_images(self.repost, limit=1, skip_tweets=False)
+        self.assertEqual([images[4].url], [image.url for image in previews])
+        self.repost.content = f"||{self.repost.content}||"
+        self.assertEqual([], preview_images(self.repost, limit=1, skip_tweets=False))
+
+    def test_spoiler_repost_stays_hidden_even_when_the_original_was_deleted(self):
+        self.repost.content = f"||{self.repost.content}||"
+        self.repost.attachments = [SimpleNamespace(filename="SPOILER_photo.png", url="https://example.org/photo.png")]
+        for resolved in (SimpleNamespace(id=1), None):
+            with self.subTest(resolved=resolved):
+                self.repost.reference.resolved = resolved
+                self.assertTrue(is_link_repost(self.repost))
+                self.assertIsNone(repost_poster(self.repost))
+                self.assertEqual([], vision_image.attached_images(self.repost, spoilers=True))
+
+    def test_other_photos_and_replies_are_left_alone(self):
+        for change in (dict(author=self.original.author), dict(reference=None), dict(reference=SimpleNamespace(message_id=None)),
+                       dict(content=self.original.content),
+                       dict(content=f"分享 {self.repost.content}"), dict(attachments=[]),
+                       dict(attachments=[SimpleNamespace(filename="a.txt")])):
+            with self.subTest(change=change):
+                msg = SimpleNamespace(**(vars(self.repost) | change))
+                self.assertFalse(is_link_repost(msg))
+                if "attachments" not in change:
+                    self.assertEqual(self.repost.attachments, vision_image.vision_attachments(msg))
+
+    def test_replying_to_a_repost_only_calls_the_bot_with_an_explicit_mention(self):
+        from llm.ambient import ambient_reply
+
+        bot = SimpleNamespace(user=self.repost.author)
+        repost = unittest.mock.Mock(spec=ambient_reply.discord.Message, **vars(self.repost))
+        reply = SimpleNamespace(reference=SimpleNamespace(resolved=repost), mentions=[bot.user], content="有趣")
+        self.assertFalse(ambient_reply._is_directed(bot, reply))
+        reply.content = f"<@{bot.user.id}> 這是什麼？"
+        self.assertTrue(ambient_reply._is_directed(bot, reply))
 
 
 class SemanticTextTests(unittest.TestCase):

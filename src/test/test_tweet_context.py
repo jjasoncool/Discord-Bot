@@ -144,11 +144,11 @@ class ClassifyStillWorksTests(unittest.TestCase):
         self.assertEqual(self.classify(200, {"text": "文字"}), link_fix.Verdict.SKIP)
 
     def test_restricted_posts_are_told_apart_from_deleted_ones(self):
-        """限制級與刪除、一般純圖片分開判斷。"""
+        """限制級與標示敏感的多圖都走限制級預檢，不能直接上傳原圖。"""
         deleted = {"__typename": "TweetTombstone", "tombstone": {"text": {"text": "This post was deleted."}}}
         self.assertEqual(asyncio.run(link_fix.fetch_tweet(_Session(200, RESTRICTED), "1")), ("restricted", None))
         self.assertEqual(self.classify(200, RESTRICTED), link_fix.Verdict.RESTRICTED)
-        self.assertEqual(self.classify(200, PHOTOS), link_fix.Verdict.SKIP)
+        self.assertEqual(self.classify(200, PHOTOS), link_fix.Verdict.RESTRICTED)
         self.assertEqual(self.classify(200, deleted), link_fix.Verdict.SKIP)
         self.assertEqual(self.classify(404, None), link_fix.Verdict.SKIP)
 

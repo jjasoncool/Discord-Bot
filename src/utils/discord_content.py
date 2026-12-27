@@ -490,8 +490,9 @@ def content_hash(text: str) -> str:
 
 #: 離上傳上限留一點餘裕：Discord 算的是整個請求，不只檔案本身
 _UPLOAD_MARGIN = 512 * 1024
-#: 拿不到伺服器資訊時的上限（沿用 Telegram 轉發原本的值；實際發文都有伺服器資訊，走不到這裡）
-_FALLBACK_UPLOAD_LIMIT = 25 * 1024 * 1024 - _UPLOAD_MARGIN
+#: 一則訊息的附件總量另受整個請求的上限約束。拿不到伺服器資訊時也用這個值。
+MESSAGE_UPLOAD_LIMIT = 25 * 1024 * 1024 - _UPLOAD_MARGIN
+FILES_PER_MESSAGE = 10
 #: 私訊的單檔上限：私訊用不到伺服器的加成，照伺服器上限下載的檔放得進頻道不代表放得進私訊
 DM_UPLOAD_LIMIT = discord.utils.DEFAULT_FILE_SIZE_LIMIT_BYTES - _UPLOAD_MARGIN
 
@@ -503,10 +504,10 @@ def upload_limit(target) -> int:
     """
     guild = getattr(target, "guild", target)
     limit = getattr(guild, "filesize_limit", None)
-    return limit - _UPLOAD_MARGIN if limit else _FALLBACK_UPLOAD_LIMIT
+    return limit - _UPLOAD_MARGIN if limit else MESSAGE_UPLOAD_LIMIT
 
 
-def chunk_discord_files(files: List[discord.File], chunk_size: int = 10) -> List[List[discord.File]]:
+def chunk_discord_files(files: List[discord.File], chunk_size: int = FILES_PER_MESSAGE) -> List[List[discord.File]]:
     """將 Discord 附件依 Discord 限制切成多批。"""
     if not files:
         return []
@@ -566,7 +567,7 @@ async def post_to_channel(
     thread_title: Optional[str] = None,
     tags: Optional[List[discord.ForumTag]] = None,
     follow_up_label: Optional[str] = None,
-    files_per_message: int = 10,
+    files_per_message: int = FILES_PER_MESSAGE,
     view: Optional[discord.ui.View] = None,
     allowed_mentions: Optional[discord.AllowedMentions] = None,
 ) -> Optional[discord.Message]:

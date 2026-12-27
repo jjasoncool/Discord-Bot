@@ -1,9 +1,9 @@
-"""影片連結轉貼（`utils/link_fix.py`、`services/relay/link_repost.py`）與給模型看的連結預覽（chat_line、插話）。
+"""圖片與影片轉貼（`utils/link_fix.py`、`services/relay/link_repost.py`）與給模型看的連結預覽（chat_line、插話）。
 
 守的底線：
-  - 轉貼長出影片或圖片預覽才壓原訊息的預覽；等不到就刪掉轉貼、原預覽留著，不然那則什麼都看不到
+  - X 多圖按順序一起回覆，Discord 回的附件數量要齊才壓原預覽；含影片或動圖的貼文仍轉貼連結
+  - 轉貼連結長出影片或圖片預覽才壓原預覽；等不到就收回，限制級貼文拿不到內容另回一句
   - 轉貼用回覆送出、不 @ 原貼者；原連結在暴雷裡轉貼也包 `||`，暴雷的連結不給模型看預覽
-  - X 只轉影片與限制級（圖也轉，一般頻道包暴雷）；照 Discord 的讀法預檢，做不出預覽就不轉，限制級的另回一句、不 @、一則一句
   - 給模型看的聊天行把預覽接成 `[預覽：…]`、群友打的字一字不改：只給網址，模型會回「連結打不開」
   - 插話：回覆 bot 的自動轉貼不算在叫它，內文真的打 @ 才算，不然群友回覆轉貼的影片，她每則都回
 
@@ -18,6 +18,7 @@ import sys
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -28,6 +29,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import discord  # noqa: E402
+from PIL import Image  # noqa: E402
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.ambient import ambient_reply  # noqa: E402
@@ -37,6 +39,7 @@ from llm.preprocess import vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 from llm.storage import store_chat  # noqa: E402
 from services.relay import link_repost  # noqa: E402
+from test import test_vision_image as http_fakes  # noqa: E402
 from utils import link_fix  # noqa: E402
 from utils.link_fix import FixedLink  # noqa: E402
 
@@ -63,28 +66,16 @@ PHOTO_PAGE = '<meta property="og:title" content="t"><meta property="og:image" co
 
 # ── 假的 HTTP ──
 
-class _Resp:
+class _Resp(http_fakes._Page):
     """預檢讀的是 `safe_fetch.fetch` 分段讀的內容；有 `data` 又沒給內文的（API）內文就是那份 JSON。"""
 
     def __init__(self, status=200, body="", data=None):
-        self.status = status
-        self._body = (body or (json.dumps(data) if data is not None else "")).encode("utf-8")
+        raw = (body or (json.dumps(data) if data is not None else "")).encode("utf-8")
+        super().__init__(status, raw, content_type="text/html; charset=utf-8")
         self._data = data
-        self.headers, self.content_length = {"Content-Type": "text/html; charset=utf-8"}, None
-        self.content = SimpleNamespace(iter_chunked=self._chunks)
-
-    async def _chunks(self, n):
-        for start in range(0, len(self._body), n):
-            yield self._body[start:start + n]
 
     async def json(self, content_type=None):
         return self._data
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
 
 
 class _Session:
@@ -97,13 +88,25 @@ class _Session:
         self.urls: list[str] = []
         self.agents: dict[str, str] = {}
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.close()
+
+    async def close(self):
+        pass
+
     def get(self, url, headers=None, timeout=None, allow_redirects=True):
         self.urls.append(url)
         self.agents[url] = (headers or {}).get("User-Agent", "")
         if "syndication" in url:
             tweet_id = parse_qs(urlsplit(url).query)["id"][0]
             return _Resp(200, data=self.tweets.get(tweet_id, self.tweet))
-        status, body, *data = self.pages.get(url, (404, ""))
+        page = self.pages.get(url, (404, ""))
+        if isinstance(page, http_fakes._Page):
+            return page
+        status, body, *data = page
         return _Resp(status, body, data[0] if data else None)
 
 
@@ -270,10 +273,10 @@ class SelectTests(unittest.TestCase):
         session = _Session({self.FIXUPX: (200, TITLE_ONLY_PAGE), self.VX: (500, "")}, tweet=VIDEO_TWEET)
         self.assertEqual(_selection(self.URL, session), link_fix.LinkSelection(), "一般貼文轉不成不用跟群友講")
 
-    def test_photo_tweets_are_not_probed(self):
+    def test_single_photo_is_not_probed_during_selection(self):
         session = _Session({self.FIXUPX: (200, VIDEO_PAGE)}, tweet=PHOTO_TWEET)
         self.assertEqual(_select(self.URL, session), [])
-        self.assertFalse([u for u in session.urls if "syndication" not in u], "圖片貼文不該去抓替代網址")
+        self.assertFalse([u for u in session.urls if "syndication" not in u], "單圖貼文不必先抓替代網址")
 
     def test_restricted_post_is_probed_and_marked(self):
         """限制級查不到內容：照「判斷不出來」交給預檢，第一個做得出預覽的才用，轉貼標成限制級。"""
@@ -504,6 +507,244 @@ B = _author("群友B", 222200005678)
 BOT = _author("Violette", BOT_ID, bot=True)
 BILI = _embed(title="【鳴潮】小朋友走散了", description="因為看其他人做的二創人物都有糯糯的說話", thumbnail="https://i.hdslb/a.jpg",
               url="https://www.vxbilibili.com/video/BV1")
+
+
+class PhotoRepostTests(unittest.IsolatedAsyncioTestCase):
+    """從 X 查詢跑到回覆群友。HTTP 與 Discord 用替身，傳給 reply 的附件比對實際檔案內容。"""
+
+    URL = "https://x.com/a/status/1"
+    FX = "https://fixupx.com/a/status/1"
+
+    def setUp(self):
+        link_fix.reset_lookup_health()
+        self.addCleanup(link_fix.reset_lookup_health)
+        self.media = []
+        self.originals = {}
+        for i in range(1, 6):
+            url = f"https://pbs.twimg.com/media/p{i}.jpg"
+            self.media.append({"type": "photo", "media_url_https": url})
+            buf = BytesIO()
+            Image.new("RGB", (8, 8), (40 * i, 0, 0)).save(buf, "JPEG")
+            self.originals[url + "?name=orig"] = buf.getvalue()
+        self.first = next(iter(self.originals))
+        pages = {url: http_fakes._Page(body=data, content_type="image/jpeg") for url, data in self.originals.items()}
+        self.site = _Session(pages, tweet={**PHOTO_TWEET, "mediaDetails": self.media})
+        for module in (link_fix, link_repost):
+            self.enterContext(mock.patch.object(module, "public_only_session", return_value=self.site))
+        self.enterContext(mock.patch("aiohttp.ClientSession", side_effect=AssertionError("測試不可連外")))
+
+        self.bot = SimpleNamespace(wait_for=mock.AsyncMock(side_effect=asyncio.TimeoutError))
+        self.message = _msg(1, self.URL + "?s=20", A)
+        self.message.guild = SimpleNamespace(filesize_limit=10 * 1024 * 1024)
+        self.message.channel = SimpleNamespace(guild=self.message.guild)
+        self.message.edit = mock.AsyncMock()
+        self.message.reply = mock.AsyncMock(side_effect=self._reply)
+        self.repost = _Repost()
+        self.repost.author = BOT
+        self.repost.reference = SimpleNamespace(message_id=1, resolved=self.message)
+        self.received = len(self.media)
+
+    async def _reply(self, content=None, *, files=(), **kwargs):
+        self.message.edit.assert_not_awaited()
+        self.repost.content = content
+        self.upload = [f.fp.read() for f in files]
+        self.repost.attachments = [SimpleNamespace(filename=f.filename) for f in files[:self.received]]
+        return self.repost
+
+    async def test_five_originals_in_one_reply_follow_post_order(self):
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_awaited_once()
+        self.assertIs(self.message.reply.await_args.kwargs["mention_author"], False)
+        self.assertEqual(self.repost.content, f"<{self.URL}>")
+        self.assertEqual(self.upload, list(self.originals.values()))
+        self.assertEqual(len({a.filename for a in self.repost.attachments}), len(self.media))
+        self.assertTrue(all(not a.filename.startswith("SPOILER_") for a in self.repost.attachments))
+        self.assertEqual(sum("syndication" in u for u in self.site.urls), 1)
+        self.assertCountEqual([u for u in self.site.urls if "syndication" not in u], self.originals)
+        self.bot.wait_for.assert_not_awaited()
+        self.message.edit.assert_awaited_once_with(suppress=True)
+        self.assertIs(chat_line.repost_poster(self.repost), A)
+        self.repost.content = f"看這篇 <{self.URL}>"
+        self.assertFalse(chat_line.is_link_repost(self.repost))
+
+    async def test_spoiler_applies_to_every_file_and_to_source(self):
+        self.message.content = f"||{self.message.content}||"
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_awaited_once()
+        self.assertEqual(self.repost.content, f"||<{self.URL}>||")
+        self.assertEqual(len(self.repost.attachments), len(self.media))
+        self.assertTrue(all(a.filename.startswith("SPOILER_") for a in self.repost.attachments))
+        self.assertTrue(chat_line.is_link_repost(self.repost))
+        self.assertEqual(link_fix.tweet_ids(self.repost.content), [], "暴雷裡的來源也不能展開給模型看")
+
+    async def test_video_or_gif_among_photos_keeps_link_repost(self):
+        fx = "https://fixupx.com/a/status/1"
+        self.site.pages[fx] = (200, VIDEO_PAGE)
+        self.repost.embeds = [_embed(video="https://v")]
+        for kind in ("video", "animated_gif"):
+            with self.subTest(kind=kind):
+                self.site.tweet["mediaDetails"] = [*self.media, {"type": kind}]
+                self.message.reply.reset_mock()
+                self.message.edit.reset_mock()
+                await link_repost.repost_fixed_links(self.bot, self.message)
+                self.message.reply.assert_awaited_once_with(fx, mention_author=False)
+                self.message.edit.assert_awaited_once_with(suppress=True)
+                self.assertFalse(any("pbs.twimg.com" in u for u in self.site.urls))
+
+    async def _assert_no_upload(self):
+        """替代網址預檢也失敗，應保留原預覽。"""
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_not_awaited()
+        self.message.edit.assert_not_awaited()
+
+    async def test_last_photo_missing_never_sends_partial_set(self):
+        last = next(reversed(self.originals))
+        del self.site.pages[last]
+        await self._assert_no_upload()
+        self.assertIn(last, self.site.urls)
+
+    async def test_offsite_photo_rejected_before_request(self):
+        self.media[0]["media_url_https"] = "https://pbs.twimg.com.example/media/p1.jpg"
+        await self._assert_no_upload()
+        self.assertFalse(any("pbs.twimg.com.example" in u for u in self.site.urls))
+
+    async def test_offsite_redirect_rejected_before_request(self):
+        target = "https://other.example/media/p1.jpg"
+        self.site.pages[self.first] = http_fakes._Page(302, location=target)
+        await self._assert_no_upload()
+        self.assertIn(self.first, self.site.urls)
+        self.assertNotIn(target, self.site.urls)
+
+    async def test_oversized_photo_skipped_before_reading(self):
+        page = self.site.pages[self.first]
+        self.message.guild.filesize_limit = 1024 * 1024
+        page.content_length = 2 * 1024 * 1024
+        await self._assert_no_upload()
+        self.assertIn(self.first, self.site.urls)
+        self.assertEqual(page.content.read_bytes, 0)
+
+    async def test_discord_rejects_upload_keeps_original(self):
+        self.message.reply.side_effect = discord.HTTPException(SimpleNamespace(status=413, reason="Too Large"), "失敗")
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_awaited_once()
+        self.assertEqual(len(self.message.reply.await_args.kwargs["files"]), len(self.media))
+        self.message.edit.assert_not_awaited()
+
+    async def test_discord_returns_too_few_attachments_keeps_original(self):
+        self.received -= 1
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_awaited_once()
+        self.message.edit.assert_not_awaited()
+        self.repost.delete.assert_awaited_once()
+
+    async def test_link_to_one_photo_and_single_photo_stay_native(self):
+        self.message.content = self.URL + "/photo/2?s=20"
+        await self._assert_no_upload()
+        self.message.content = self.URL
+        self.site.tweet["mediaDetails"] = self.media[:1]
+        await self._assert_no_upload()
+        self.assertTrue(all("syndication" in url for url in self.site.urls))
+
+    async def test_selected_photo_stays_native_when_lookup_is_down(self):
+        self.message.content = self.URL + "/photo/2?s=20"
+        self.site.tweet = None
+        self.site.pages[self.FX + "/photo/2"] = (200, PHOTO_PAGE)
+        await self._assert_no_upload()
+        self.assertTrue(all("syndication" in url for url in self.site.urls))
+
+    async def test_two_photos_and_single_photo_keep_the_single_preview(self):
+        self.site.tweet["mediaDetails"] = self.media[:2]
+        self.site.tweets["2"] = PHOTO_TWEET
+        self.message.content += " https://x.com/a/status/2"
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_awaited_once()
+        self.assertEqual(self.upload, list(self.originals.values())[:2])
+        self.message.edit.assert_not_awaited()
+
+    async def test_wrapped_link_does_not_reveal_photos_or_hide_a_second_bare_link(self):
+        self.message.content = f"||<{self.URL}?s=20>||"
+        await self._assert_no_upload()
+        self.message.content += " " + self.URL
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.assertEqual(self.upload, list(self.originals.values()))
+        self.assertEqual(self.repost.content, f"<{self.URL}>")
+        self.message.edit.assert_awaited_once_with(suppress=True)
+
+    async def test_total_size_limit_includes_earlier_attachments(self):
+        with mock.patch.object(link_repost, "MESSAGE_UPLOAD_LIMIT", sum(map(len, self.originals.values())) - 1):
+            await self._assert_no_upload()
+
+    async def test_lost_upload_response_does_not_create_a_second_reply(self):
+        self._fallback()
+        self.message.reply.side_effect = asyncio.TimeoutError()
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_awaited_once()
+        self.message.edit.assert_not_awaited()
+        self.assertNotIn(self.FX, self.site.urls)
+
+    async def test_unrelated_links_keep_their_native_preview(self):
+        self.message.content += " https://example.com/news"
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.assertEqual(self.upload, list(self.originals.values()))
+        self.message.edit.assert_not_awaited()
+
+    def _fallback(self, count=5):
+        self.site.pages[self.FX] = (200, FX_PAGE)
+        rows = [{"type": "image", "url": url} for url in list(self.originals)[:count]]
+        self.site.pages[FX_API] = (200, "", {"media_attachments": rows})
+
+    async def test_missing_photo_url_still_counts_toward_required_preview_size(self):
+        self.media[2].pop("media_url_https")
+        self._fallback(count=4)
+        await self._assert_no_upload()
+        self.assertIn(FX_API, self.site.urls)
+
+    async def test_broken_image_uses_complete_spoilered_gallery(self):
+        self._fallback()
+        self.site.pages[self.first] = http_fakes._Page(body=b"error", content_type="image/jpeg")
+        self.message.content = f"||{self.URL}||"
+        embeds = [{"image": {"url": url}} for url in self.originals]
+
+        async def updated(name, *, check, timeout):
+            def event(rows):
+                return SimpleNamespace(message_id=self.repost.id, data={"embeds": rows})
+
+            self.assertFalse(check(event(embeds[:-1] + [embeds[0]])), "同張重複不能算齊")
+            self.assertTrue(check(event(embeds)))
+            return event(embeds)
+
+        self.bot.wait_for.side_effect = updated
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.message.reply.assert_awaited_once_with(f"||{self.FX}||", mention_author=False)
+        self.bot.wait_for.assert_awaited_once()
+        self.message.edit.assert_awaited_once_with(suppress=True)
+
+    async def test_discord_refused_files_falls_back_as_a_whole(self):
+        self._fallback()
+        refused = discord.HTTPException(SimpleNamespace(status=413, reason="Too Large"), "拒收")
+        gallery = _Repost(fetched_embeds=[_embed(image=url) for url in self.originals])
+        self.message.reply.side_effect = [refused, gallery]
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.assertEqual(self.message.reply.await_count, 2, "Discord 拒收附件後應整篇改用 FixupX")
+        first, second = self.message.reply.await_args_list
+        self.assertEqual(len(first.kwargs["files"]), 5)
+        self.assertEqual(second, mock.call(self.FX, mention_author=False))
+        self.message.edit.assert_awaited_once_with(suppress=True)
+
+    async def test_incomplete_discord_gallery_withdrawn_even_when_another_link_worked(self):
+        self._fallback()
+        self.site.pages[self.first] = (403, "")
+        self.message.content += " https://www.bilibili.com/video/BV1qq4p68EmR"
+        self.site.pages["https://www.vxbilibili.com/video/BV1qq4p68EmR"] = (200, VIDEO_PAGE)
+        partial = [_embed(image=url) for url in list(self.originals)[:-1]] + [_embed(thumbnail="avatar")]
+        gallery = _Repost(embeds=partial, fetched_embeds=partial)
+        video = _Repost(embeds=[_embed(video="https://v")])
+        self.message.reply.side_effect = [video, gallery]
+        await link_repost.repost_fixed_links(self.bot, self.message)
+        self.assertEqual(self.message.reply.await_args_list[-1], mock.call(self.FX, mention_author=False))
+        gallery.delete.assert_awaited_once()
+        video.delete.assert_not_awaited()
+        self.message.edit.assert_not_awaited()
 
 
 class ChatLineTests(unittest.TestCase):
