@@ -1,0 +1,65 @@
+"""守住共用的線上模型選擇與派工，測試不使用正式金鑰或連線。
+
+- 同一系列只給官方仍提供、且已核價的最新版。清單分工作區，換代不得改送其他供應商。
+- 線上模型不能走本地後端，供應商的開關、錯誤和金鑰也各自獨立。
+"""
+import unittest
+from unittest import mock
+
+import test  # noqa: F401
+
+from services import llm_service
+from sys_settings import sponsor_settings as catalog, switches
+from sys_settings.llm_settings import ClaudeSettings, OpenAISettings, load_llm_runtime_config, online_provider
+
+
+SOL = "gpt-6.2-sol"
+ASTRA = "gpt-6.3-astra"
+UPGRADE = "gpt-6.10-sol"
+
+
+class OnlineModelTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(catalog._CATALOG, clear=True))
+        self.current = switches.Switches(claude_mode="off", openai_mode="on", knowledge_provider="openai")
+        self.enterContext(mock.patch.object(switches, "current", return_value=self.current))
+        self.keys = OpenAISettings(sponsor_api_key="a", nightly_api_key="b")
+        self.enterContext(mock.patch.object(catalog, "OpenAISettings", return_value=self.keys))
+
+    def test_workspace_with_no_key_has_no_menu_and_switches_are_independent(self):
+        current = self.current.model_copy(update={"claude_mode": "on"})
+        with mock.patch.object(catalog, "ClaudeSettings", return_value=ClaudeSettings()):
+            self.assertEqual([SOL, ASTRA], list(catalog.available_models(current=current)))
+        with mock.patch.object(catalog, "OpenAISettings", return_value=OpenAISettings(nightly_api_key="test")):
+            self.assertEqual({}, catalog.available_models())
+            self.assertEqual((SOL, ASTRA), catalog.nightly_models("openai"))
+        self.assertEqual({}, catalog.available_models(current=switches.Switches()))
+
+    def test_newer_release_needs_price_and_never_switches_series_or_downgrades(self):
+        active = {SOL, ASTRA, UPGRADE, "gpt-6.12-sol-preview"}
+        self.assertEqual([UPGRADE], catalog.update_catalog("openai", "sponsor", active))
+        self.assertEqual([SOL, ASTRA], list(catalog.available_models()))
+        self.assertIsNone(catalog.resolve_model(UPGRADE))
+        self.assertIsNone(catalog.resolve_model("claude-sonnet-5-5"))
+        config = load_llm_runtime_config().model_copy(deep=True)
+        config.openai.models[UPGRADE] = config.openai.models[SOL]
+        with mock.patch.object(catalog, "load_llm_runtime_config", return_value=config):
+            self.assertEqual(UPGRADE, catalog.resolve_model(SOL))
+            self.assertEqual([UPGRADE, ASTRA], list(catalog.available_models()))
+            self.assertEqual(ASTRA, catalog.resolve_model(ASTRA))
+        catalog.update_catalog("openai", "nightly", {ASTRA})
+        self.assertIsNone(catalog.nightly_models("openai"))
+        self.assertEqual(SOL, catalog.resolve_model(SOL))
+
+    def test_cloud_guard_and_api_state_are_independent(self):
+        self.assertEqual("openai", online_provider(SOL))
+        self.assertIsNone(online_provider("local/" + SOL))
+        llm_service.check_claude_request([], SOL)
+        with mock.patch.object(switches, "current", return_value=switches.Switches(claude_mode="on")):
+            with self.assertRaises(llm_service.ClaudeUnavailable):
+                llm_service.check_claude_request([], SOL)
+        with mock.patch.dict(llm_service._openai_last, clear=True), mock.patch.dict(llm_service._claude_last, clear=True):
+            llm_service.note_openai_outcome("credit", alert=True)
+            llm_service.note_claude_outcome()
+            self.assertEqual("credit", llm_service.openai_status()["error_kind"])
+            self.assertNotIn("error_kind", llm_service.claude_status())

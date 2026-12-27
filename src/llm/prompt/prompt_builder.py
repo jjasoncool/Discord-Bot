@@ -53,7 +53,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Union
 
-from sys_settings.llm_settings import is_claude_model
+from sys_settings.llm_settings import is_claude_model, is_openai_model
 from sys_settings.paths import PROMPTS_DIR
 from utils import hot_files
 
@@ -190,7 +190,8 @@ def persona_system(
     # 跟著守則走：守則讀得到才接，免得守則檔壞掉時 system 只剩這一層。檔案不存在就沒有這一層（不交給 read_text：
     # 缺檔每次都記一筆警告）
     local = (read("只給本地模型的守則", LOCAL_GUARDRAILS_PATH)
-             if local_layer and rules_of_conduct and LOCAL_GUARDRAILS_PATH.is_file() and not is_claude_model(model) else "")
+             if local_layer and rules_of_conduct and LOCAL_GUARDRAILS_PATH.is_file()
+             and not is_claude_model(model) and not is_openai_model(model) else "")
     parts = [text for text in (read("身分", identity), rules_of_conduct, local, read("場合規則", rules), read("範例卡", examples))
              if text]
     if not parts:

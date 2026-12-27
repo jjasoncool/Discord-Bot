@@ -1089,11 +1089,12 @@ class ClaudeOnlyViaHermesTests(unittest.IsolatedAsyncioTestCase):
         svc._needs_swap = lambda model: False
         with mock.patch.object(ls, "is_claude_model", lambda model: model == "claude-x"), \
                 mock.patch.object(ls, "stream_exclusive", mock.Mock(side_effect=AssertionError("拿了 GPU 閘門"))):
-            with self.assertRaises(ClaudeUnavailable) as ctx:
-                await svc._chat_completion_checked(model="claude-x", messages=[{"role": "user", "content": "嗨"}],
-                                                   temperature=0.8, top_p=0.9, timeout=60, extra_body_for=lambda m: {},
-                                                   trace_label="t")
-        self.assertEqual(("claude_unavailable", "not_via_hermes"), (ctx.exception.kind, ctx.exception.detail))
+            for model in ("claude-x", "gpt-6.2-sol"):
+                with self.subTest(model=model), self.assertRaises(ClaudeUnavailable) as ctx:
+                    await svc._chat_completion_checked(model=model, messages=[{"role": "user", "content": "嗨"}],
+                                                       temperature=0.8, top_p=0.9, timeout=60, extra_body_for=lambda m: {},
+                                                       trace_label="t")
+                self.assertEqual(("claude_unavailable", "not_via_hermes"), (ctx.exception.kind, ctx.exception.detail))
         svc._client.chat_completion.assert_not_awaited()
 
     async def test_generate_reply_reports_it_without_any_fallback(self):
@@ -1108,7 +1109,7 @@ class ClaudeOnlyViaHermesTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs("services.llm_service", "WARNING"):
                     result = await self.ask(runner, max_tokens=4096, images=["aGVsbG8="])
                 self.assertEqual(("claude_unavailable", "not_via_hermes"), (result.error_kind, result.error_detail))
-                self.assertEqual("⚠️ Claude 暫時用不了，請稍後再試。", result.reply)
+                self.assertEqual("⚠️ 所選模型暫時用不了，請稍後再試。", result.reply)
                 self.assertEqual(0 if runner is not None else 1, self.svc.chat_raw.await_count,
                                  "帶工具的那次不改用不帶工具的呼叫；不帶工具的只送一次（不退成 PNG 重送）")
 

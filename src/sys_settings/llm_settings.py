@@ -292,13 +292,14 @@ _OCR_LOAD_RESERVED_KEYS = ("model_name", "save_options", "pinned")
 
 
 class ClaudeModelPrice(BaseModel):
-    """一顆 Claude 模型每百萬 token 的美元價格（照 Anthropic 官方模型表抄）。快取寫入分 5 分鐘與 1 小時兩種。"""
+    """每百萬 token 的美元價格。短、長快取沿用原欄位名，OpenAI 依序對應 30 分鐘與 12 小時。"""
 
-    input: float
-    output: float
-    cache_read: float
-    cache_write_5m: float
-    cache_write_1h: float
+    model_config = ConfigDict(allow_inf_nan=False)
+    input: float = Field(gt=0)
+    output: float = Field(gt=0)
+    cache_read: float = Field(ge=0)
+    cache_write_5m: float = Field(ge=0)
+    cache_write_1h: float = Field(ge=0)
 
 
 def _warn_unknown_fields(cls: type[BaseModel], data: Any, where: str) -> Any:
@@ -453,6 +454,19 @@ class ClaudeDocuments(BaseModel):
         return ()
 
 
+class OnlineUpdatePolicy(BaseModel):
+    """各家獨立。回復時保留新版的單價，讓已送出的工作仍能完成結算。"""
+
+    model_config = ConfigDict(extra="forbid")
+    strategy: Literal["smart", "auto", "manual"] = "smart"
+    deferred: list[str] = Field(default_factory=list)
+    previous: dict[str, str] = Field(default_factory=dict)
+    reverted: list[str] = Field(default_factory=list)
+    # 付費前就記下嘗試。中斷或失敗後只接受群主明確重試，避免每次重啟都花錢。
+    attempts: dict[str, str] = Field(default_factory=dict)
+    revision: int = Field(default=0, ge=0)
+
+
 class ClaudeConfig(BaseModel):
     """線上模型（Claude API）的模型清單、價格與額度分配。
 
@@ -468,6 +482,16 @@ class ClaudeConfig(BaseModel):
     models: dict[str, ClaudeModelPrice] = Field(default_factory=dict)
     budget: ClaudeBudget = Field(default_factory=ClaudeBudget)
     documents: ClaudeDocuments = Field(default_factory=ClaudeDocuments)
+
+
+class OpenAIConfig(BaseModel):
+    """OpenAI 的總額和結算日獨立，預設不開放付費請求，需另開啟總開關。"""
+
+    model_config = ConfigDict(extra="forbid")
+    models: dict[str, ClaudeModelPrice] = Field(default_factory=dict)
+    # 0 表示還沒確認贈額到期日，跨月不能再發一份。
+    billing_day: int = Field(0, ge=0, le=31)
+    budget: ClaudeBudget = Field(default_factory=lambda: ClaudeBudget(relax_last_days=0))
 
 
 #: 設定檔裡「這件工作用哪顆本地模型」的欄位，照給人看的順序；名稱 → 角色、主控台換角色、換下來的模型都照這一份
@@ -519,8 +543,15 @@ class LLMRuntimeConfig(BaseModel):
     #: 見 `fit_reasoning_effort`）；沒列的模型一律不帶強度。換模型時照那顆的模板補一筆
     reasoning_efforts: dict[str, list[ReasoningEffort]] = Field(default_factory=dict)
     model_generation_options: dict[str, ModelGenerationOptions] = Field(default_factory=dict)
-    #: 線上模型（Claude API）的模型清單與價格；跟本地後端無關，不是 `backend` 的一種
+    #: 線上供應商各自的模型清單、價格和預算；跟本地後端無關，不是 `backend` 的一種
     claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
+    openai: OpenAIConfig = Field(default_factory=OpenAIConfig)
+    online_updates: dict[Literal["claude", "openai"], OnlineUpdatePolicy] = Field(default_factory=dict)
+
+    def update_policy(self, provider: str) -> OnlineUpdatePolicy:
+        if provider not in ("claude", "openai"):
+            raise ValueError("不認得的線上供應商")
+        return self.online_updates.get(provider, OnlineUpdatePolicy())
 
     @model_validator(mode="after")
     def _one_generation_profile_per_model(self) -> "LLMRuntimeConfig":
@@ -602,17 +633,21 @@ class LLMRuntimeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _claude_models_stay_out_of_local_fields(self) -> "LLMRuntimeConfig":
-        """Claude 的模型填進本地模型的欄位（主模型、插話、讀字…、載入選項、換入清單）就是寫錯：bot 會拿它去叫本地後端，
+        """線上模型填進本地模型的欄位（主模型、插話、讀字…、載入選項、換入清單）就是寫錯：bot 會拿它去叫本地後端，
         Lemonade 載入失敗還會卸掉全部模型。整份不採用、沿用上次讀到的。"""
         claude = {model_key(name) for name in self.claude.models}
+        openai = {model_key(name) for name in self.openai.models}
+        if claude & openai or any(not key.startswith("gpt-") or key != key.strip() for key in self.openai.models):
+            raise ValueError("線上模型的名稱必須能唯一指定供應商，OpenAI 只接受 GPT 的完整模型名稱")
         local = set(self.model_roles())
         for profile in self.backends.values():
             for names in (profile.model_load_options, profile.swap_in_models, profile.ocr_load_options,
                           profile.resident_models):
                 local.update(model_key(name) for name in names)
-        wrong = sorted(claude.intersection(local))
+        wrong = sorted((claude | openai).intersection(local))
         if wrong:
-            raise ValueError(f"Claude 的模型不可填進本地模型的欄位：{wrong}")
+            provider = "OpenAI" if openai.intersection(wrong) else "Claude"
+            raise ValueError(f"{provider} 的模型不可填進本地模型的欄位：{wrong}")
         return self
 
     @model_validator(mode="after")
@@ -762,16 +797,29 @@ class AskAICommandSettings(BaseSettings):
         return (init_settings,)
 
 
-class ClaudeSettings(BaseSettings):
+class _WorkspaceKeys(BaseSettings):
+    """外部供應商的金鑰只由 bot 使用，設定物件寫進例外訊息時也不能顯示。"""
+
+    sponsor_api_key: str = Field("", repr=False)
+    nightly_api_key: str = Field("", repr=False)
+
+    def workspace_key(self, workspace: str) -> str:
+        return {"sponsor": self.sponsor_api_key, "nightly": self.nightly_api_key}.get(workspace, "")
+
+
+class OpenAISettings(_WorkspaceKeys):
+    """乾爹和夜間各自使用對應 OpenAI 專案的金鑰。"""
+
+    model_config = SettingsConfigDict(env_prefix="OPENAI_", extra="ignore", frozen=True)
+
+
+class ClaudeSettings(_WorkspaceKeys):
     """線上模型（Claude API）的兩把金鑰；模型清單、價格與額度分配在 llm_runtime_config.json 的 `claude`（熱讀）。
 
     兩把金鑰各屬 Anthropic 後台的一個工作區（後台的工作區上限只當防失控），環境變數 `CLAUDE_SPONSOR_API_KEY`、
     `CLAUDE_NIGHTLY_API_KEY`；留空＝那條線不用 Claude。額度（這期總額、每人上限、夜間每天能花多少）是 bot 自己的帳，
     數字在 `claude.budget`：改了不必重啟。其他 `CLAUDE_` 開頭的環境變數不再有作用。
     """
-
-    sponsor_api_key: str = ""
-    nightly_api_key: str = ""
 
     model_config = SettingsConfigDict(env_prefix="CLAUDE_", extra="ignore", frozen=True)
 
@@ -1604,7 +1652,7 @@ class KnowledgeJobSettings(BaseSettings):
     只吃 class 預設值，理由同 `PersonaAgentSettings`。
     """
 
-    #: 夜間工作用的線上模型（要在 llm_runtime_config.json 的 claude.models 上）；錢多到品質階梯最上一級才換 `larger_model`
+    #: 夜間設定初值。每輪從所選供應商挑基本款，錢多到品質階梯最上一級才換 `larger_model`
     model: str = "claude-sonnet-5-5"
     larger_model: str = "claude-opus-5-5"
 
@@ -1733,6 +1781,8 @@ class KnowledgeJobSettings(BaseSettings):
     #: 本地補寫：當天幾點前做完（04:00 維護的最後一步，要在 07:30 維護時段結束前收掉）、一晚最多幾個詞、每個詞讀幾頁搜尋結果
     local_draft_deadline: tuple[int, int] = (7, 20)
     local_draft_max: int = 5
+    #: 同題試跑累積幾組完整判定就停下等審閱。故障補寫仍照原條件運作。
+    local_compare_target: int = 30
     local_draft_pages: int = 3
     #: 本地補寫每次叫模型最多等幾秒
     local_draft_timeout: int = 300
@@ -1795,16 +1845,32 @@ def _parse_llm_runtime_config(raw: str) -> LLMRuntimeConfig:
     return LLMRuntimeConfig.model_validate(raw_data)
 
 
-def is_claude_model(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> bool:
-    """這顆是不是線上的 Claude：完全比對 llm_runtime_config.json 的 `claude.models`，不看名稱裡有沒有 claude。
-    設定讀不到時當成不是：Claude 的請求要查得到價格才送得出去，讀不到就不會有 Claude 的請求。"""
+def online_provider(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> str | None:
+    """只接受價目表上的完整名稱，避免把本地蒸餾模型當成線上請求。"""
     name = (model or "").strip()
     if not name:
-        return False
+        return None
     try:
-        return name in load_llm_runtime_config(path).claude.models
+        config = load_llm_runtime_config(path)
     except RuntimeError:
-        return False
+        return None
+    if name in config.claude.models:
+        return "claude"
+    if name in config.openai.models:
+        return "openai"
+    return None
+
+
+def is_claude_model(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> bool:
+    return online_provider(model, path=path) == "claude"
+
+
+def is_openai_model(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> bool:
+    return online_provider(model, path=path) == "openai"
+
+
+def is_online_model(model: str | None, *, path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> bool:
+    return online_provider(model, path=path) is not None
 
 
 # ---------- 寫設定檔：只改這次的鍵、保留排版、驗證、換名前比對 ----------
@@ -2002,7 +2068,7 @@ def _reset_replacements() -> None:
         _REPLACED.clear()
 
 
-def load_llm_runtime_config(path: str | Path) -> LLMRuntimeConfig:
+def load_llm_runtime_config(path: str | Path = LLM_RUNTIME_CONFIG_PATH) -> LLMRuntimeConfig:
     """讀取 LLM 執行時設定（哪個後端、哪個模型、embedding 模型）。
 
     走 `utils.hot_files` 的機制：檔案修改時間沒變就回上次解析的結果，改檔即生效；改壞了沿用上次的好內容（hot_files
