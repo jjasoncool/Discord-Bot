@@ -22,7 +22,7 @@ load_dotenv()
 logger = get_logger('main')
 
 
-#: 0 URL 時隔多久補抓（從上一次跑完算）
+#: 0 URL、開頁出錯、等不到資料庫沒存成時隔多久補抓（從上一次跑完算）
 FB_EMPTY_URL_RETRY_DELAY_MINUTES = 20
 #: 每輪最多補抓幾次。補抓會往後飄，靠時間湊到下一輪的話，第三次會排在排程之後幾分鐘、連打兩次，所以用次數擋
 FB_EMPTY_URL_MAX_RETRIES = 2
@@ -59,7 +59,7 @@ def article_scrape_task():
 
 
 def fb_scrape_task(is_retry: bool = False):
-    """Facebook 爬蟲任務；is_retry=True 是 0 URL 之後的補抓，其餘是新的一輪，補抓次數重算。"""
+    """Facebook 爬蟲任務；is_retry=True 是 0 URL、出錯或沒存成之後的補抓，其餘是新的一輪，補抓次數重算。"""
     global fb_retry_scheduled_at, fb_retries_done, fb_task_running
 
     if fb_task_running:
@@ -75,27 +75,30 @@ def fb_scrape_task(is_retry: bool = False):
         logger.info("開始執行 Facebook 爬蟲任務")
         fb_service = FBScraperService()
         results = fb_service.scrape_facebook_posts()
-        empty_link_failure = bool(getattr(fb_service, "last_empty_link_failure", False))
+        retry_reason = getattr(fb_service, "last_retry_reason", "")
 
         if fb_service.last_links_found:
             logger.info(
                 f"Facebook 爬蟲任務完成，取得 {fb_service.last_links_found} 個連結，開了 {len(results)} 篇貼文頁"
             )
             fb_retry_scheduled_at = None
-            # 全部不用開貼文頁也要通知：bot 只靠這個通知才會補送之前沒送成的貼文
+            # 全部不用開貼文頁也要通知：bot 只靠這個通知才會補送之前沒送成的貼文。
+            # 沒存成的那輪也通知：一輪存兩次（圖文、影片），先存成的那批不用等補抓
             _notify_discord_bot("fb", {"count": len(results)})
-        elif empty_link_failure:
+        if retry_reason:
+            # 0 URL、出錯、讀到了卻沒存成都補抓：多半是那一次載入沒給內容、瀏覽器卡住或資料庫一直被鎖住，隔一陣子再做常常就好
             if fb_retries_done >= FB_EMPTY_URL_MAX_RETRIES:
-                logger.warning("Facebook 已補抓 %s 次仍為 0 URL，等下一輪排程", fb_retries_done)
+                logger.warning("Facebook 已補抓 %s 次仍失敗（%s），等下一輪排程", fb_retries_done, retry_reason)
             else:
                 fb_retry_scheduled_at = datetime.now() + timedelta(minutes=FB_EMPTY_URL_RETRY_DELAY_MINUTES)
                 logger.warning(
-                    "Facebook 本輪為 0 URL，已排入 %s 分鐘後補抓（已補抓 %s 次）：scheduled_at=%s",
+                    "Facebook 本輪失敗（%s），已排入 %s 分鐘後補抓（已補抓 %s 次）：scheduled_at=%s",
+                    retry_reason,
                     FB_EMPTY_URL_RETRY_DELAY_MINUTES,
                     fb_retries_done,
                     fb_retry_scheduled_at.isoformat(),
                 )
-        else:
+        elif not fb_service.last_links_found:
             logger.warning("Facebook 爬蟲任務完成，但未抓取到貼文")
 
     except Exception as e:
@@ -105,7 +108,7 @@ def fb_scrape_task(is_retry: bool = False):
 
 
 def run_pending_fb_retry_if_needed():
-    """若先前 FB 首頁 0 URL，於指定時間補抓；僅由單一主迴圈呼叫。"""
+    """若先前那一輪 0 URL、出錯或沒存成，於指定時間補抓；僅由單一主迴圈呼叫。"""
     global fb_retry_scheduled_at, fb_retries_done, fb_task_running
 
     if fb_retry_scheduled_at is None:
@@ -121,7 +124,7 @@ def run_pending_fb_retry_if_needed():
     fb_retry_scheduled_at = None
     fb_retries_done += 1
     logger.info(
-        "開始執行 Facebook 0 URL 延後補抓任務：scheduled_at=%s now=%s",
+        "開始執行 Facebook 延後補抓任務：scheduled_at=%s now=%s",
         scheduled_at.isoformat(),
         now.isoformat(),
     )
