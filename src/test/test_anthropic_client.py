@@ -1,7 +1,7 @@
 """Claude 的客戶端（`llm/client/anthropic_client.py`；search-mcp 的網搜備援用它，bot 的轉送端點借它的錯誤分類）。
 
 守的底線：
-  - 錯誤分清上限與預付額度用完（400 看訊息開頭）、月上限（429 帶 error_code）；都改用本地，只差通不通知群主
+  - 分清上限與預付額度用完（400 看訊息開頭）、付款問題（402）、月上限（429 帶 error_code），都要通知群主
   - 金鑰與網址一律明確給：讓套件自己讀環境變數會繞過工作區分流
   - 不送 temperature／top_p（新模型收到就回 400）
   - 官方換手時，換手前那顆的思考與工具呼叫不送回（接手的讀不了），它寫到一半的文字不算回答
@@ -95,6 +95,7 @@ class ClassifyTests(unittest.TestCase):
             (FakeStatusError(400, "You have reached your specified workspace API usage limits."), "workspace_limit", True),
             (FakeStatusError(400, "You have reached your specified API usage limits."), "org_limit", True),
             (FakeStatusError(400, "Your credit balance is too low to access the API."), "credit", True),
+            (FakeStatusError(402, "Payment required"), "billing", True),
             (FakeStatusError(400, "messages.1: Invalid signature"), "bad_request", True),
             (FakeStatusError(429, "over", "enforced_spend_limit_reached"), "spend_limit", True),
             (FakeStatusError(429, "slow down", "ramp_limit_exceeded"), "rate_limit", False),

@@ -815,6 +815,16 @@ class RelayJobOutcomeTests(RelayTestBase):
         self.assertEqual(("claude_unavailable", "job_budget"), self.job.failure)
         self.assertEqual([], self.upstream.requests)
 
+    async def test_upstream_billing_problem_alerts_the_owner_without_claiming_credit_is_gone(self):
+        self.upstream.status = 402
+        self.upstream.error_body = {"error": {"type": "billing_error", "message": "Payment information"}}
+        self.assertEqual(402, (await self.post()).status)
+        await self.settled()
+        self.assertEqual(("claude_unavailable", "billing"), self.job.failure)
+        self.assertEqual([("claude_api", "billing")], [a[:2] for a in self.alerts])
+        self.assertEqual(0, self.ledger.credit_checks)
+        self.assertEqual(self.ledger.reserved, self.ledger.released)
+
     async def test_upstream_errors_and_a_later_success(self):
         for status, body, kind in ((429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}}, "rate_limit"),
                                    (529, None, "overloaded")):

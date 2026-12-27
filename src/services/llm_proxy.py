@@ -171,12 +171,14 @@ from llm.retrievers.web.tools import (
     WebSearch,
 )
 from services.claude_usage import (
-    NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded, Reservation, UsagePart,
-    estimate_usd, get_ledger, is_nightly_job, part_from_usage,
+    NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded,
+    Reservation, UsagePart, estimate_usd, get_ledger, is_nightly_job, openai_part_from_usage, part_from_usage,
 )
 from services.llm_service import (
     LLM_SERVICE_SETTINGS, LLMService, claude_input_tokens, log_llm_usage, note_claude_outcome,
+    note_openai_outcome,
 )
+from services.model_prices import STANDARD_INPUT_LIMIT as _STANDARD_INPUT_LIMIT
 from sys_settings import switches, tool_access
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, load_llm_runtime_config
@@ -1050,12 +1052,149 @@ def _missing_thinking(messages: Any, thought: set[str]) -> bool:
     return False
 
 
+_COUNT_FIELDS = ("model", "input", "instructions", "reasoning", "text", "tools", "tool_choice", "parallel_tool_calls")
+
+
+def _responses_history(body: Any) -> dict[str, Any]:
+    """只給工作認領與工具票比對用。Hermes 可能把 instructions 放在第一則 developer 裡，跳過才看得到題目。"""
+    if not isinstance(body, dict):
+        raise ValueError("缺少請求本文")
+    raw = body.get("input")
+    if isinstance(raw, str):
+        raw = [{"role": "user", "content": raw}]
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("缺少 input")
+    messages = []
+    results = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("input 格式不符")
+        kind = item.get("type", "message")
+        role = item.get("role")
+        if kind == "reasoning" and isinstance(item.get("encrypted_content"), str):
+            continue
+        if kind == "function_call":
+            messages.append({"role": "assistant", "content": [{"type": "tool_use", "id": item.get("call_id")}]})
+            continue
+        if kind == "function_call_output":
+            results.append({"type": "tool_result", "tool_use_id": item.get("call_id")})
+            content = item.get("output")
+        elif kind == "message" and role in ("user", "assistant", "system", "developer"):
+            content = item.get("content")
+        else:
+            raise ValueError("不接受代管的工具或歷史")
+        blocks = []
+        if isinstance(content, str):
+            blocks.append({"type": "text", "text": content})
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    raise ValueError("訊息格式不符")
+                if part.get("type") in ("input_text", "output_text") and isinstance(part.get("text"), str):
+                    blocks.append({"type": "text", "text": part["text"]})
+                elif (part.get("type") == "input_image" and "file_id" not in part
+                      and str(part.get("image_url")).startswith(("data:image/jpeg;base64,", "data:image/png;base64,"))):
+                    blocks.append({"type": "image"})
+                else:
+                    raise ValueError("只接受文字與隨訊息附上的圖")
+        else:
+            raise ValueError("缺少訊息內容")
+        if kind == "message" and role in ("user", "assistant"):
+            messages.append({"role": role, "content": blocks})
+    if results:
+        messages.append({"role": "user", "content": results})
+    return {"messages": messages, "tools": body.get("tools")}
+
+
+def _responses_body(raw: dict[str, Any]) -> dict[str, Any]:
+    """只轉需要的欄位。禁止遠端歷史與額外付費工具，避免繞過授權、預扣及標準費率。"""
+    if any(raw.get(key) is not None for key in ("conversation", "previous_response_id", "prompt", "background_mode")):
+        raise ValueError("不接受其他對話的歷史")
+    tools = raw.get("tools", [])
+    if not isinstance(tools, list) or any(not isinstance(tool, dict) or tool.get("type") != "function"
+                                          or not isinstance(tool.get("name"), str) for tool in tools):
+        raise ValueError("只接受 Hermes 函式工具")
+    if raw.get("tool_choice") not in (None, "none", "auto", "required"):
+        raise ValueError("不接受指定其他工具")
+    if raw.get("service_tier") not in (None, "default", "auto") or raw.get("background"):
+        raise ValueError("只接受標準費率")
+    reasoning = raw.get("reasoning") or {}
+    if (not isinstance(reasoning, dict) or reasoning.get("mode") not in (None, "standard")
+            or reasoning.get("experimental")):
+        raise ValueError("不接受其他推理模式")
+    body = {key: raw[key] for key in _COUNT_FIELDS if raw.get(key) is not None}
+    # Hermes 只有直連官方網址才會把舊的最低推理強度改成這兩款模型接受的 low。
+    if reasoning.get("effort") in ("none", "minimal"):
+        body["reasoning"] = {**reasoning, "effort": "low"}
+    # 斷點可以寫在工具或訊息的任一層，不能只清掉最外面的設定。
+    pending = [body]
+    while pending:
+        obj = pending.pop()
+        if isinstance(obj, dict):
+            if "prompt_cache_breakpoint" in obj:
+                raise ValueError("不接受另設的快取斷點")
+            pending.extend(obj.values())
+        elif isinstance(obj, list):
+            pending.extend(obj)
+    body.update(stream=raw.get("stream") is True, store=False, service_tier="default",
+                prompt_cache_options={"mode": "explicit"}, include=["reasoning.encrypted_content"])
+    return body
+
+
+def _openai_error_kind(status: int, error: Any) -> str:
+    """一般限流與付款問題的 HTTP 狀態可能相同，只有帳務類或設定錯誤才要人介入。"""
+    code = (error.get("code") or error.get("type")) if isinstance(error, dict) else None
+    if code in ("credit_balance_exhausted", "insufficient_quota"):
+        return "credit"
+    if code in ("billing_hard_limit_reached", "billing_not_active", "usage_limit_reached"):
+        return "billing"
+    if status in (401, 403) or code == "invalid_api_key":
+        return "auth"
+    if status == 402:
+        return "billing"
+    if status == 404 or code == "model_not_found":
+        return "model_not_found"
+    if status == 429 or code == "rate_limit_exceeded":
+        return "rate_limit"
+    return "server" if status >= 500 else "bad_request"
+
+
+def _openai_problem(kind: str, workspace: str) -> None:
+    # 錯誤本文可能包含 API 金鑰或使用者傳的資料，不轉給 Hermes、不寫入紀錄。
+    alert = kind in ("credit", "billing", "auth", "model_not_found", "usage", "no_key")
+    note_openai_outcome(kind, alert=alert)
+    if alert:
+        owner_alerts.emit("openai_api", f"{workspace}_{kind}", f"OpenAI 的 {workspace} 工作區發生錯誤（{kind}），請檢查設定與用量。")
+
+
+def _openai_error_body(status: int, data: bytes) -> str:
+    try:
+        parsed = json.loads(data)
+    except (ValueError, RecursionError):
+        parsed = None
+    return _openai_error_kind(status, parsed.get("error") if isinstance(parsed, dict) else None)
+
+
+def _openai_rejected(job: RelayJob, status: int, data: bytes, *, job_outcome: bool = True) -> web.Response:
+    kind = _openai_error_body(status, data)
+    _openai_problem(kind, job.charge.workspace)
+    response = _quota_error("OpenAI 帳務暫時無法使用") if kind in ("credit", "billing") else _error(
+        status if status >= 400 else 502, f"OpenAI 無法完成請求（{kind}）", code=kind)
+    if job_outcome:
+        return _failed(job, "claude_unavailable", kind, response)
+    if response.status == 402:
+        return response
+    return _anthropic_error(response.status, "api_error", "OpenAI 網搜暫時無法使用", retry=False)
+
+
 class _Meter:
     """從上游回應讀用量：串流讀 `message_start` 的輸入與快取、`message_delta` 的累計輸出；非串流讀整份的 `usage`。"""
 
     def __init__(self, model: str, on_tool_use: Optional[Callable[[str, Any, str], None]] = None,
                  on_tool_id: Optional[Callable[[str], None]] = None) -> None:
         self.model = model
+        #: 一般記帳缺少型號時沿用請求模型。試答必須有上游明確回報，不能用預設值。
+        self.reported_model: Optional[str] = None
         #: 回應裡每個叫工具的區塊讀完時叫一次（工具名, 參數, 那個區塊的 id）；給了才讀
         self._on_tool_use = on_tool_use
         #: 回應裡每個叫工具的區塊一出現就叫一次（那個區塊的 id）：不等參數收完，參數讀不懂的區塊 Hermes 一樣會送回來
@@ -1063,7 +1202,7 @@ class _Meter:
         self._tool_blocks: dict[int, tuple[str, list[str], str]] = {}
         self.usage: dict[str, Any] = {}
         self.transformations = 0
-        #: 回應裡網搜結果的網址（只有 Claude 網搜備援那條會有：Hermes 那條轉送前就拿掉了伺服器端工具）
+        #: 回應裡網搜結果的網址（只有 付費網搜備援那條會有：Hermes 那條轉送前就拿掉了伺服器端工具）
         self.urls: list[str] = []
         #: 收到最後的用量了沒（串流的 `message_delta`、非串流的整份）；沒收到時 `usage` 只有開頭的輸入
         self.finished = False
@@ -1081,7 +1220,7 @@ class _Meter:
 
     def feed_message(self, message: Mapping[str, Any]) -> None:
         if isinstance(message.get("model"), str):
-            self.model = message["model"]
+            self.model = self.reported_model = message["model"]
         if isinstance(message.get("usage"), Mapping):
             self.usage.update(message["usage"])
         if isinstance(message.get("input_transformations"), list):
@@ -1116,36 +1255,43 @@ class _Meter:
             if isinstance(url, str) and url and url not in self.urls:
                 self.urls.append(url)
 
-    def feed_sse(self, chunk: bytes) -> None:
-        self._buffer += chunk.replace(b"\r\n", b"\n")
-        while b"\n\n" in self._buffer:
-            event, self._buffer = self._buffer.split(b"\n\n", 1)
-            for line in event.split(b"\n"):
-                if not line.startswith(b"data:"):
-                    continue
-                try:
-                    data = json.loads(line[5:].strip())
-                except ValueError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                if data.get("type") == "message_start" and isinstance(data.get("message"), Mapping):
-                    self.feed_message(data["message"])
-                elif data.get("type") == "message_delta" and isinstance(data.get("usage"), Mapping):
-                    self.usage.update(data["usage"])
-                    self.finished = True
-                    if isinstance(data.get("delta"), Mapping):
-                        self._feed_stop(data["delta"])
-                elif data.get("type") == "content_block_start":
-                    self._feed_block(data.get("content_block"))   # 網搜結果整塊在開頭這一則裡
-                    self._start_tool(data)
-                elif data.get("type") == "content_block_delta" and self._on_tool_use is not None:
-                    delta = data.get("delta") if isinstance(data.get("delta"), Mapping) else {}
-                    block = self._tool_blocks.get(data.get("index"))
-                    if block is not None and delta.get("type") == "input_json_delta":
-                        block[1].append(str(delta.get("partial_json") or ""))
-                elif data.get("type") == "content_block_stop" and self._on_tool_use is not None:
-                    self._finish_tool(data.get("index"))
+    def feed_sse(self, chunk: bytes) -> bytes:
+        """先讀完整事件再交給 Hermes。跨區塊的工具票及錯誤也要在轉送之前處理好。"""
+        self._buffer += chunk
+        frames = []
+        while end := re.search(rb"\r?\n\r?\n", self._buffer):
+            frame, self._buffer = self._buffer[:end.end()], self._buffer[end.end():]
+            payload = b"\n".join(line[5:] for line in frame.splitlines() if line.startswith(b"data:"))
+            try:
+                data = json.loads(payload)
+            except (ValueError, RecursionError):
+                data = None
+            if isinstance(data, dict):
+                self._event(data)
+            frames.append(self._outgoing_frame(frame))
+        return b"".join(frames)
+
+    def _outgoing_frame(self, frame: bytes) -> bytes:
+        return frame
+
+    def _event(self, data: dict[str, Any]) -> None:
+        if data.get("type") == "message_start" and isinstance(data.get("message"), Mapping):
+            self.feed_message(data["message"])
+        elif data.get("type") == "message_delta" and isinstance(data.get("usage"), Mapping):
+            self.usage.update(data["usage"])
+            self.finished = True
+            if isinstance(data.get("delta"), Mapping):
+                self._feed_stop(data["delta"])
+        elif data.get("type") == "content_block_start":
+            self._feed_block(data.get("content_block"))   # 網搜結果整塊在開頭這一則裡
+            self._start_tool(data)
+        elif data.get("type") == "content_block_delta" and self._on_tool_use is not None:
+            delta = data.get("delta") if isinstance(data.get("delta"), Mapping) else {}
+            block = self._tool_blocks.get(data.get("index", -1))
+            if block is not None and delta.get("type") == "input_json_delta":
+                block[1].append(str(delta.get("partial_json") or ""))
+        elif data.get("type") == "content_block_stop" and self._on_tool_use is not None:
+            self._finish_tool(data.get("index"))
 
     def _start_tool(self, data: Mapping[str, Any]) -> None:
         block = data.get("content_block")
@@ -1170,10 +1316,94 @@ class _Meter:
         return [part_from_usage(self.model, self.usage)]
 
 
+class _ResponsesMeter(_Meter):
+    """Responses 的工具票在工具輸出完成時就要能認領。最後的回應還會列一次，按 call_id 去重。"""
+
+    def __init__(self, model: str, record: Optional[Callable[[str, Any, str], None]] = None,
+                 tools: Iterable[str] = (), on_tool_id: Optional[Callable[[str], None]] = None) -> None:
+        super().__init__(model, record, on_tool_id)
+        self._offered = frozenset(tools)
+        self._calls: set[str] = set()
+        self.problem: Optional[str] = None
+        self.rejected = False
+        self.completed = False
+
+    def _outgoing_frame(self, frame: bytes) -> bytes:
+        if self.rejected:
+            error = {"type": "error", "code": self.problem, "message": "OpenAI 無法完成請求"}
+            return b"event: error\ndata: " + json.dumps(error).encode() + b"\n\n"
+        return frame
+
+    def _item(self, item: Any) -> None:
+        if not isinstance(item, Mapping):
+            return
+        if item.get("type") == "message":
+            parts = item.get("content")
+            if isinstance(parts, list) and any(isinstance(p, dict) and p.get("type") == "refusal" for p in parts):
+                self.stop_reason = "refusal"
+            return
+        if item.get("type") != "function_call":
+            return
+        call_id, name = item.get("call_id"), item.get("name")
+        if not isinstance(call_id, str) or not call_id or call_id in self._calls:
+            return
+        self._calls.add(call_id)
+        if not isinstance(name, str) or name not in self._offered:
+            return
+        if self._on_tool_id:
+            self._on_tool_id(call_id)
+        try:
+            args = json.loads(item.get("arguments") or "{}")
+        except (ValueError, TypeError, RecursionError):
+            return
+        if isinstance(args, dict) and self._on_tool_use:
+            self._on_tool_use(name, args, call_id)
+
+    def feed_message(self, message: Mapping[str, Any]) -> None:
+        if isinstance(message.get("model"), str):
+            self.reported_model = message["model"]
+        self.completed = message.get("status") == "completed"
+        usage = message.get("usage")
+        if isinstance(usage, Mapping) and all(type(usage.get(key)) is int and usage[key] >= 0
+                                              for key in ("input_tokens", "output_tokens")):
+            self.usage.update(usage)
+        for item in message.get("output") if isinstance(message.get("output"), list) else []:
+            self._item(item)
+        if message.get("error") or message.get("status") == "failed":
+            self.rejected = True
+            self.problem = _openai_error_kind(500, message.get("error"))
+        elif message.get("status") == "incomplete":
+            reason = message.get("incomplete_details") or {}
+            if isinstance(reason, Mapping) and reason.get("reason") == "content_filter":
+                self.stop_reason = "refusal"
+            else:
+                self.problem = "incomplete"
+        if self.usage.get("input_tokens", 0) > _STANDARD_INPUT_LIMIT:
+            self.problem = "usage"
+        self.finished = True
+
+    def _event(self, data: dict[str, Any]) -> None:
+        event = data.get("type")
+        if event == "response.output_item.done":
+            self._item(data.get("item"))
+        elif event in ("response.refusal.delta", "response.refusal.done"):
+            self.stop_reason = "refusal"
+        elif event in ("response.completed", "response.failed", "response.incomplete"):
+            if isinstance(data.get("response"), dict):
+                self.feed_message({**data["response"], "status": event.removeprefix("response.")})
+        elif event == "error":
+            self.rejected = True
+            self.problem = _openai_error_kind(500, data.get("error") or data)
+            self.finished = True
+
+    def parts(self):
+        return [openai_part_from_usage(self.model, self.usage)]
+
+
 #: 上游回這幾種錯代表帳號那邊要人處理（工作區或組織的花費上限、預付額度、月上限、金鑰或權限）：通知群主
-_ACCOUNT_ERRORS = frozenset({"workspace_limit", "org_limit", "credit", "spend_limit", "auth"})
+_ACCOUNT_ERRORS = frozenset({"workspace_limit", "org_limit", "credit", "spend_limit", "auth", "billing"})
 #: 其中整個組織都用不了的（不分工作區）
-_ORG_ERRORS = frozenset({"org_limit", "credit", "spend_limit"})
+_ORG_ERRORS = frozenset({"org_limit", "credit", "spend_limit", "billing"})
 
 
 def _classify_upstream(status: int, data: bytes) -> ClaudeCallError:
