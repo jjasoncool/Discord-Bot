@@ -1107,6 +1107,28 @@ class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([mock.call("claude", "sponsor", set()), mock.call("openai", "nightly", set())],
                          update.call_args_list)
 
+    async def test_sync_skips_disabled_providers_and_reports_pending_approval_until_resolved(self):
+        from services import model_updates
+        self.enterContext(mock.patch.dict(model_updates._reviews, clear=True))
+        self.enterContext(mock.patch.dict(llm_proxy.sponsor_settings._CATALOG, clear=True))
+        current = SimpleNamespace(claude_mode="off", openai_mode="on")
+        candidate = "gpt-99.9-sol"
+        self.pages = {("Bearer oa-day", None): (200, {"data": [{"id": candidate}]})}
+        rates = llm_proxy.load_llm_runtime_config().openai.models
+        with mock.patch.object(llm_proxy.switches, "current", return_value=current), \
+                mock.patch.object(llm_proxy.sponsor_settings, "workspaces", return_value=("sponsor", "nightly")), \
+                mock.patch.object(model_updates, "fetch_prices", return_value=rates), \
+                mock.patch.object(llm_proxy.owner_alerts, "resolve") as resolve:
+            await model_updates.check_daily(None, relay=self.relay())
+            resolve.assert_not_called()
+            self.pages.clear()
+            await model_updates.check_daily(None, relay=self.relay())
+            resolve.assert_called_once_with("openai_api", "catalog")
+        self.assertEqual([("Bearer oa-day", None), ("Bearer oa-night", None)] * 2, self.seen)
+        [(kind, alert)] = self.side_effects
+        self.assertEqual(("alert", "openai_api", "catalog"), (kind, *alert[:2]))
+        self.assertIn(candidate, alert[2])
+
 
 class RelayAccessTests(RelayTestBase):
     """不送出、不扣錢就擋下的請求：轉送權杖、工作與工作區、總開關、模型、本文、工作區金鑰、預算與額度。"""

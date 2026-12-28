@@ -1906,6 +1906,12 @@ RULES = [
         allowed={"utils/discord_members.py", "commands/owner_alert_commands.py"},
     ),
     Rule(
+        name="在模型更新流程外自行試答或改線上模型價目（跳過候選核價、群主核准或防止重複付費）",
+        pattern=r"\b(?:trial_model|write_online_config)\s*\(",
+        canonical="services.model_updates.check_daily／execute（排程與管理面板共用的核價、試答、核准和回復）",
+        allowed={"services/model_updates.py", "services/hermes_jobs.py", "services/llm_service.py"},
+    ),
+    Rule(
         name="anthropic 套件（Claude 的官方 SDK）",
         pattern=r"^\s*(import\s+anthropic\b|from\s+anthropic\b)",
         canonical="llm.client.anthropic_client（ClaudeClient；轉換、錯誤分類、金鑰都在那裡，別處不要自己叫套件）",

@@ -70,7 +70,7 @@ from llm.retrievers.intel.client import (
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
-from services import claude_documents, claude_usage, llm_proxy, llm_service, model_residency, notify_server
+from services import claude_documents, claude_usage, llm_proxy, llm_service, model_residency, model_updates, notify_server
 from services.hermes_jobs import HermesJobs
 from services.llm_proxy import ClaudeRelay
 from services.events import event_scheduler
@@ -693,9 +693,12 @@ async def _api_retest(provider: str, key: str) -> RetestResult:
     chat_ok, chat_text = await HermesJobs(settings).probe_chat(required=bool(state["keys"]))
     ok = api_ok and chat_ok
     # 新版待驗收時舊版仍可用，不能顯示 API 斷線，也不能把待驗收的提醒解除。
-    level = "alert" if not ok else "watch" if pending else "ok"
+    issue = model_updates.pricing_problem(provider)
+    if issue:
+        api_text += f"；{issue}，請到模型更新重新核價"
+    level = "alert" if not ok else "watch" if pending or issue else "ok"
     status = _remember(f"{provider}_api", Status(level, f"{name}：{api_text}；Hermes 對話：{chat_text}"))
-    if ok and pending and key == "catalog":
+    if ok and (pending or issue) and key == "catalog":
         return RetestResult(False, status.text, untested=True)
     return RetestResult(ok, status.text)
 

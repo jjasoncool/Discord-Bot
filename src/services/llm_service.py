@@ -115,7 +115,7 @@ from sys_settings.llm_settings import (
     update_llm_runtime_config,
 )
 from services.claude_usage import Charge, Notice
-from utils.safe_write import JsonChange
+from utils.safe_write import JsonChange, JsonSet
 from utils import owner_alerts
 from utils.background_tasks import spawn
 
@@ -1009,6 +1009,25 @@ class LLMService:
             result = replace(result, residency_supported=False)
         return result
 
+    async def write_online_config(self, changes: list[JsonSet], *,
+                                  expect: Callable[[LLMRuntimeConfig], Optional[str]]) -> ConfigWrite:
+        """只在寫入價表和上架決定時短暫拿閘門，避免與切換本地模型同時改檔。"""
+        if any(c.path[:1] != ("online_updates",) and
+               (len(c.path) != 3 or c.path[:2] not in (("claude", "models"), ("openai", "models")))
+               for c in changes):
+            raise ValueError("只能修改線上模型價表或更新策略")
+        async with self._config_session("models:online", _RESIDENCY.gate_seconds, _RESIDENCY) as session:
+            return await session.write_config(list(changes), expect=expect)
+
+    @asynccontextmanager
+    async def _config_session(self, owner: str, gate_seconds: float, limits: ModelResidencySettings):
+        async with wait_at_most(gpu_exclusive(owner), gate_seconds):
+            session = BackendSession(self, self._client.admin, owner=owner, started=_swap_clock(), settings=limits)
+            try:
+                yield session
+            finally:
+                session._closed = True
+
     @asynccontextmanager
     async def held_backend(self, owner: str, *, gate_seconds: float,
                            settings: Optional[ModelResidencySettings] = None):
@@ -1021,17 +1040,13 @@ class LLMService:
         if any(getattr(admin, name, None) is None for name in ("inventory", "load", "unload", "pin")):
             raise LLMAPIError("這個後端不能由 bot 載入、卸載、釘選模型", kind="unsupported")
         limits = settings or _RESIDENCY
-        async with wait_at_most(gpu_exclusive(owner), gate_seconds):
-            session = BackendSession(self, admin, owner=owner, started=_swap_clock(), settings=limits)
-            try:
-                if not await self._wait_backend_idle(until=session.forward_deadline):
-                    raise GpuBusy("後端一直在載入或重開別的模型")
-                runtime = self._load_runtime_config_cached()
-                profile = runtime.backends.get(runtime.backend) if runtime is not None else None
-                await self._clear_swap_leftovers(profile.swap_in_models if profile is not None else [])
-                yield session
-            finally:
-                session._closed = True
+        async with self._config_session(owner, gate_seconds, limits) as session:
+            if not await self._wait_backend_idle(until=session.forward_deadline):
+                raise GpuBusy("後端一直在載入或重開別的模型")
+            runtime = self._load_runtime_config_cached()
+            profile = runtime.backends.get(runtime.backend) if runtime is not None else None
+            await self._clear_swap_leftovers(profile.swap_in_models if profile is not None else [])
+            yield session
 
     # ---------- 載入、卸載（拿著閘門的呼叫端用） ----------
 
