@@ -1,14 +1,17 @@
 """守住共用的線上模型選擇與派工，測試不使用正式金鑰或連線。
 
 - 同一系列只給官方仍提供、且已核價的最新版。清單分工作區，換代不得改送其他供應商。
+- 上游分頁全部成功才替換清單，撤下的版本和未核價的版本不出現在選單。
 - 線上模型不能走本地後端，供應商的開關、錯誤和金鑰也各自獨立。
 """
 import unittest
 from unittest import mock
 
 import test  # noqa: F401
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
-from services import claude_usage as usage, hermes_jobs as jobs, llm_service
+from services import claude_usage as usage, hermes_jobs as jobs, llm_proxy, llm_service
 from sys_settings import sponsor_settings as catalog, switches
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import ClaudeSettings, OpenAISettings, load_llm_runtime_config, online_provider
@@ -51,6 +54,36 @@ class OnlineModelTests(unittest.IsolatedAsyncioTestCase):
         catalog.update_catalog("openai", "nightly", {ASTRA})
         self.assertIsNone(catalog.nightly_models("openai"))
         self.assertEqual(SOL, catalog.resolve_model(SOL))
+
+    async def test_refresh_uses_all_pages_and_keeps_previous_complete_list_on_error(self):
+        seen = []
+        broken = False
+
+        async def models(request):
+            seen.append((request.headers.get("Authorization"), request.query.get("after")))
+            if request.query:
+                if broken:
+                    return web.Response(status=503)
+                return web.json_response({"data": [{"id": SOL}, {"id": UPGRADE}]})
+            return web.json_response({"data": [{"id": ASTRA, "shutdown_date": "2000-01-01"}], "has_more": True})
+
+        app = web.Application()
+        app.router.add_get("/v1/models", models)
+        async with TestServer(app) as server:
+            settings = HermesSettings(openai_upstream=str(server.make_url("/")))
+            relay = llm_proxy.ClaudeRelay(settings, openai_settings=self.keys)
+            pending = []
+            ok, note = await relay.probe_keys("openai", refresh=True, pending=pending)
+            self.assertTrue(ok, "有新版待驗收也能繼續使用目前的版本")
+            self.assertEqual([UPGRADE, UPGRADE], pending)
+            self.assertIn(UPGRADE, note)
+            self.assertEqual([("Bearer a", None), ("Bearer a", ASTRA), ("Bearer b", None), ("Bearer b", ASTRA)], seen)
+            self.assertEqual([SOL], list(catalog.available_models()))
+            broken = True
+            ok, note = await relay.probe_keys("openai", refresh=True)
+            self.assertFalse(ok)
+            self.assertIn("503", note)
+            self.assertEqual([SOL], list(catalog.available_models()))
 
     async def test_same_hermes_path_binds_workspace_and_ledger_before_dispatch(self):
         runner = jobs.HermesJobs(HermesSettings())

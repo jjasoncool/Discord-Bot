@@ -858,15 +858,22 @@ class ResponsesRelayTests(RelayTestBase):
 
 
 class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
-    """狀態面板「Claude API」的重測（`probe_keys`）：兩把工作區金鑰各向 Anthropic 列一次模型。"""
+    """重測只能列模型。同步時兩家、兩個工作區分開更新，整份讀完才換，拒絕授權則撤下。"""
 
     async def asyncSetUp(self):
         self.seen = []
-        self.status = {"real-sponsor-key": 200, "real-nightly-key": 200}
+        self.status = {"real-sponsor-key": 200, "real-nightly-key": 200, "Bearer oa-day": 200, "Bearer oa-night": 200}
+        self.pages = {}
+        self.queries = []
 
         async def models(request):
-            key = request.headers.get("x-api-key")
+            key = request.headers.get("x-api-key") or request.headers.get("Authorization")
             self.seen.append((key, request.headers.get("anthropic-version")))
+            self.queries.append(dict(request.query))
+            cursor = request.query.get("after_id") or request.query.get("after")
+            if (key, cursor) in self.pages:
+                status, reply = self.pages[key, cursor]
+                return web.json_response(reply, status=status)
             status = self.status.get(key, 401)
             if status == 200:
                 return web.json_response({"data": [{"type": "model", "id": CLAUDE_MODEL}], "has_more": False})
@@ -888,9 +895,10 @@ class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     def relay(self, *, sponsor="real-sponsor-key", nightly="real-nightly-key", upstream=None):
-        settings = HermesSettings(relay_key=RELAY_KEY,
-                                  relay_upstream=upstream or str(self.upstream.make_url("")).rstrip("/"))
+        url = upstream or str(self.upstream.make_url("")).rstrip("/")
+        settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=url, openai_upstream=url)
         return llm_proxy.ClaudeRelay(settings, ledger=FakeLedger(), prices=lambda: PRICES,
+                                     openai_settings=OpenAISettings(sponsor_api_key="oa-day", nightly_api_key="oa-night"),
                                      claude_settings=ClaudeSettings(sponsor_api_key=sponsor, nightly_api_key=nightly))
 
     async def test_each_workspace_key_lists_the_models_once(self):
@@ -903,11 +911,47 @@ class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_rejected_key_or_no_connection_fails_without_side_effects(self):
         self.status["real-nightly-key"] = 401
-        self.assertEqual((False, "sponsor 通；nightly 不通（auth，HTTP 401）"), await self.relay().probe_keys())
+        with mock.patch.object(llm_proxy.sponsor_settings, "update_catalog") as update:
+            self.assertEqual((False, "sponsor 通；nightly 不通（auth，HTTP 401）"), await self.relay().probe_keys())
+            update.assert_not_called()
         ok, text = await self.relay(upstream="http://127.0.0.1:9").probe_keys()
         self.assertFalse(ok)
         self.assertTrue(text.startswith("sponsor 連不上"), text)
         self.assertEqual([], self.side_effects, "重測只回報，不通知群主、不改 Claude 狀態")
+
+    async def test_refresh_reads_all_pages_and_filters_deprecated_or_shutdown_models(self):
+        self.pages = {
+            ("real-sponsor-key", None): (200, {"data": [{"id": "old", "lifecycle": "deprecated"}],
+                                               "has_more": True, "last_id": "old"}),
+            ("real-sponsor-key", "old"): (200, {"data": [{"id": "live", "lifecycle": "active"},
+                                                          {"id": "closed", "lifecycle": "retired"}]}),
+            ("Bearer oa-day", None): (200, {"data": [{"id": "a", "shutdown_date": "2000-01-01"}],
+                                            "has_more": True, "last_id": "a"}),
+            ("Bearer oa-day", "a"): (200, {"data": [{"id": "b", "shutdown_date": "2099-01-01"}]}),
+            ("Bearer oa-night", None): (200, {"data": [{"id": "c", "shutdown_date": None}]}),
+        }
+        with mock.patch.object(llm_proxy.sponsor_settings, "update_catalog", return_value=[]) as update:
+            self.assertEqual((True, "sponsor 通；nightly 通"), await self.relay().probe_keys(refresh=True))
+            self.assertEqual((True, "sponsor 通；nightly 通"), await self.relay().probe_keys("openai", refresh=True))
+        self.assertEqual([{}, {"after_id": "old"}, {}, {}, {"after": "a"}, {}], self.queries)
+        self.assertEqual([("Bearer oa-day", None), ("Bearer oa-day", None), ("Bearer oa-night", None)], self.seen[-3:])
+        self.assertEqual([mock.call("claude", "sponsor", {"live"}), mock.call("claude", "nightly", {CLAUDE_MODEL}),
+                          mock.call("openai", "sponsor", {"b"}), mock.call("openai", "nightly", {"c"})],
+                         update.call_args_list)
+
+    async def test_refresh_withdraws_only_rejected_keys_and_keeps_last_complete_catalog_on_failure(self):
+        self.status.update({"real-sponsor-key": 401, "Bearer oa-night": 403})
+        self.pages = {
+            ("real-nightly-key", None): (200, {"data": [{"id": "first"}], "has_more": True}),
+            ("real-nightly-key", "first"): (503, {}),
+            ("Bearer oa-day", None): (429, {"error": {"code": "credit_balance_exhausted"}}),
+        }
+        with mock.patch.object(llm_proxy.sponsor_settings, "update_catalog", return_value=[]) as update:
+            self.assertFalse((await self.relay().probe_keys(refresh=True))[0])
+            self.assertEqual((False, "sponsor 不通（credit，HTTP 429）；nightly 不通（auth，HTTP 403）"),
+                             await self.relay().probe_keys("openai", refresh=True))
+        self.assertEqual([mock.call("claude", "sponsor", set()), mock.call("openai", "nightly", set())],
+                         update.call_args_list)
 
 
 class RelayAccessTests(RelayTestBase):

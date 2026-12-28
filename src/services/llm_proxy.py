@@ -14,9 +14,10 @@
 - `allowed_models()`：目前放行的模型名稱（bot 正在用的主模型，加上固定代稱 `HermesSettings.proxy_model_alias`）；
   `backend_model(name)`：對方給的名字實際要送哪一顆（代稱與真名都是當下的主模型，其他回 None）。
 - `ClaudeRelay(settings, jobs=, ledger=, ...)`：`add_routes(app)` 掛 `/{sponsor|nightly}/v1/messages` 與 `/{…}/v1/models`
-  （Anthropic 格式；Hermes 兩個 provider 各用一個網址，網址決定算哪個工作區）；`probe_keys()`：兩把工作區金鑰各列一次
-  Anthropic 的模型（不花錢，狀態面板「Claude API」的重測用）。`owner_id=` 給了群主，群主自己的工作每次送出的請求
+  （Anthropic 格式，網址決定算哪個工作區）。`owner_id=` 給了群主，群主自己的工作每次送出的請求
   覆寫進 `relay_prompt_log_path`（`prompt_dump(body, job_id=)`：圖不貼 base64、工具只列名稱；別人的工作不寫）。
+- `probe_keys(provider, refresh=, pending=)` 用各工作區的金鑰列模型，不送對話。面板重測和每日同步都更新清單，
+  待驗收的新版記在 `pending`。認證被拒就暫停那個工作區，暫時連不上或清單沒讀完則保留上次的清單。
 - `/openai/{sponsor|nightly}/v1/responses` 只放行登記給 OpenAI 的工作。沿用驗證、工具票與帳務，先用同工作區的
   `/v1/responses/input_tokens` 算長度再預扣，超過標準費率、另收費的工具或外部歷史一律拒絕。串流在最後才有用量，
   沒有完整帳單就照預扣結算並通知群主。API 金鑰和錯誤原文都不傳回 Hermes。
@@ -183,7 +184,7 @@ from services.llm_service import (
     note_openai_outcome,
 )
 from services.model_prices import STANDARD_INPUT_LIMIT as _STANDARD_INPUT_LIMIT
-from sys_settings import switches, tool_access
+from sys_settings import sponsor_settings, switches, tool_access
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import (
     LLM_RUNTIME_CONFIG_PATH, ClaudeModelPrice, ClaudeSettings, OpenAISettings, load_llm_runtime_config,
@@ -1969,30 +1970,82 @@ class ClaudeRelay:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=self.settings.relay_read_timeout_seconds)
         return aiohttp.ClientSession(timeout=timeout)
 
-    async def probe_keys(self) -> tuple[bool, str]:
-        """兩個工作區的金鑰各列一次 Anthropic 的模型（`GET /v1/models`，不花錢；狀態面板的重測用）：上游網址、連線與金鑰
-        跟轉送同一份。沒設的那把標「沒設」、不算失敗；不通知群主、不記進 Claude 狀態。回（設了的都通, 一行說明）。"""
-        url = self.settings.relay_upstream.rstrip("/") + "/v1/models"
+    async def _list_models(self, session: aiohttp.ClientSession, provider: str, key: str, *,
+                           refresh_workspace: Optional[str] = None) -> tuple[set[str], str]:
+        """授權被拒時只停該工作區。其他錯誤不更新，避免清單第二頁逾時讓使用者選不到模型。"""
+        responses = provider == "openai"
+        url = (self.settings.openai_upstream if responses else self.settings.relay_upstream).rstrip("/") + "/v1/models"
+        headers = ({"Authorization": f"Bearer {key}"} if responses
+                   else {"x-api-key": key, "anthropic-version": _DEFAULT_API_VERSION})
+        active: set[str] = set()
+        params: dict[str, str] = {}
+        cursors = set()
+        today = datetime.now(APP_TZ).date().isoformat()
+        for _ in range(30):
+            async with session.get(url, headers=headers, params=params, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=_PROBE_SECONDS)) as upstream:
+                status, data = upstream.status, await upstream.read()
+            if status != 200:
+                if status in (401, 403) and refresh_workspace is not None:
+                    sponsor_settings.update_catalog(provider, refresh_workspace, set())
+                kind = _openai_error_body(status, data) if responses else _classify_upstream(status, data).kind
+                return set(), f"不通（{kind}，HTTP {status}）"
+            page = json.loads(data)
+            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                raise ValueError("沒有模型清單")
+            rows = page["data"]
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
+                    raise ValueError("模型欄位不是預期的格式")
+                # Anthropic 的 retires_at 是預告，是否已停用看 lifecycle。OpenAI 回的是停用日。
+                if responses:
+                    cutoff = row.get("shutdown_date")
+                    if cutoff and str(cutoff)[:10] <= today:
+                        continue
+                elif row.get("lifecycle") not in (None, "active"):
+                    continue
+                active.add(row["id"])
+            more = page.get("has_more", False)
+            if not isinstance(more, bool):
+                raise ValueError("分頁欄位不是預期的格式")
+            if not more:
+                return active, ""
+            cursor = page.get("last_id") or (rows[-1]["id"] if rows else None)
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                break
+            cursors.add(cursor)
+            params = {"after" if responses else "after_id": cursor}
+        raise ValueError("模型清單沒有讀完")
+
+    async def probe_keys(self, provider: str = "claude", *, refresh: bool = False,
+                         pending: Optional[list[str]] = None) -> tuple[bool, str]:
+        """重測和每日同步沿用同一條連線。只列模型，不送對話，不觸發生成。"""
+        if provider not in ("claude", "openai"):
+            raise ValueError("不認得的線上模型供應商")
+        settings = self.openai_settings if provider == "openai" else self.claude_settings
         notes, ok = [], True
         async with self._session() as session:
             for workspace in (SPONSOR, NIGHTLY):
-                key = self._workspace_key(workspace)
+                key = settings.workspace_key(workspace)
                 if not key:
                     notes.append(f"{workspace} 沒設")
                     continue
-                headers = {"x-api-key": key, "anthropic-version": _DEFAULT_API_VERSION}
                 try:
-                    async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=_PROBE_SECONDS)) as upstream:
-                        status, data = upstream.status, await upstream.read()
-                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    active, problem = await self._list_models(session, provider, key,
+                                                              refresh_workspace=workspace if refresh else None)
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError) as exc:
+                    problem = f"連不上或清單不完整（{type(exc).__name__}）"
+                if problem:
                     ok = False
-                    notes.append(f"{workspace} 連不上（{type(exc).__name__}）")
+                    notes.append(f"{workspace} {problem}")
                     continue
-                if status == 200:
-                    notes.append(f"{workspace} 通")
-                else:
-                    ok = False
-                    notes.append(f"{workspace} 不通（{_classify_upstream(status, data).kind}，HTTP {status}）")
+                notes.append(f"{workspace} 通")
+                if refresh:
+                    newer = sponsor_settings.update_catalog(provider, workspace, active)
+                    if newer:
+                        notes.append(f"{workspace} 新版待核價與驗收 {'、'.join(sorted(newer))}")
+                        if pending is not None:
+                            pending.extend(newer)
         return ok, "；".join(notes)
 
     @staticmethod
