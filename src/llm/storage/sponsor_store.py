@@ -8,7 +8,7 @@
 介面：
 - `SponsorThread`：一串（討論串 id、伺服器、開串的人、模型、開串時間、最後活動時間）。
 - `SponsorStore`：`add(thread)`、`delete(thread_id)`、`all_ids()`、`get(thread_id)`、`touch(thread_id, at)`（最後活動時間）、
-  `set_model(thread_id, model)`、`owner_threads(owner_id, limit=, offset=)`（最近動過的在前）、`owner_count(owner_id)`；
+  `set_model(thread_id, model, expected=)`、`owner_threads(owner_id, limit=, offset=)`（最近動過的在前）、`owner_count(owner_id)`；
   表在第一次用到時才建。都是同步的，呼叫端丟執行緒。
 - `load_thread_ids(store=)`：從資料庫載入乾爹串的 id 到記憶體（啟動時，丟到執行緒）；讀不到記一筆警告、回 False。
 - `remember_thread(thread_id)`／`forget_thread(thread_id)`：開串、刪串時更新記憶體裡的集合。
@@ -28,7 +28,7 @@ import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from utils.pg_store import PgStore, db_errors
@@ -59,6 +59,7 @@ _COLUMNS = "thread_id, guild_id, owner_id, model, created_at, last_active_at"
 _SQL_GET = f"SELECT {_COLUMNS} FROM {_TABLE} WHERE thread_id = %s"
 _SQL_TOUCH = f"UPDATE {_TABLE} SET last_active_at = %s WHERE thread_id = %s"
 _SQL_SET_MODEL = f"UPDATE {_TABLE} SET model = %s WHERE thread_id = %s"
+_SQL_REPLACE_MODEL = _SQL_SET_MODEL + " AND model = %s"
 _SQL_OWNER = (f"SELECT {_COLUMNS} FROM {_TABLE} WHERE owner_id = %s"
               " ORDER BY last_active_at DESC, thread_id DESC LIMIT %s OFFSET %s")
 _SQL_OWNER_COUNT = f"SELECT count(*) FROM {_TABLE} WHERE owner_id = %s"
@@ -77,7 +78,7 @@ class SponsorThread:
     thread_id: int
     guild_id: int
     owner_id: int
-    #: 這串用哪顆 Claude 模型（乾爹在第一則的選單選，之後不每句切換）
+    #: 這串用哪顆線上模型（乾爹在第一則的選單選，之後不每句切換）
     model: str
     created_at: datetime
     last_active_at: datetime
@@ -127,10 +128,15 @@ class SponsorStore(PgStore):
             cur.execute(_SQL_TOUCH, (at, int(thread_id)))
 
     @_db_errors
-    def set_model(self, thread_id: int, model: str) -> None:
+    def set_model(self, thread_id: int, model: str, *, expected: Optional[str] = None) -> bool:
+        """自動換代只改還在用舊版的串，避免蓋掉本人剛選的模型。回傳是否寫入。"""
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_SET_MODEL, (model, int(thread_id)))
+            if expected is None:
+                cur.execute(_SQL_SET_MODEL, (model, int(thread_id)))
+            else:
+                cur.execute(_SQL_REPLACE_MODEL, (model, int(thread_id), expected))
+            return cur.rowcount == 1
 
     @_db_errors
     def owner_threads(self, owner_id: int, *, limit: int, offset: int = 0) -> list[SponsorThread]:

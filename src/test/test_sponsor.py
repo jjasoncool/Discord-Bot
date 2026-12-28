@@ -7,7 +7,7 @@
   - 失去加成就鎖串、恢復後解開，啟動時補做；啟動時查不到他還在不在加成的那串先不動
   - 交辦研究的預算扣掉還沒確認的報價、排著跑著的研究與夜間正在跑那批還沒花完的；確認時重查額度
 
-同檔另有圖與等預覽、排隊中、面板按鈕與綁定（不刪群友的釘選通知）、做檔交檔幾組。
+同檔另有圖與等預覽、排隊中、面板按鈕與綁定、舊串選單自動更新、做檔交檔幾組。
 模型、Discord、用量帳、Hermes 都是假的；登記表注入假資料庫，不碰正式的表。
 """
 import collections
@@ -18,6 +18,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from unittest import mock
 
@@ -43,15 +44,24 @@ from llm.sponsor import thread_chat as tc  # noqa: E402
 from llm.storage import sponsor_store as ss  # noqa: E402
 from services.claude_documents import DOCUMENT_FEATURE, Delivery, DocFile, DocOrder, DocumentRound  # noqa: E402
 from services.claude_usage import SPONSOR, BudgetToday, Charge, Notice  # noqa: E402
-from sys_settings.llm_settings import ClaudeDocuments  # noqa: E402
+from sys_settings.llm_settings import ClaudeDocuments, ClaudeSettings, is_online_model  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
-from sys_settings.llm_settings import is_claude_model  # noqa: E402
-from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings  # noqa: E402
+from sys_settings import sponsor_settings  # noqa: E402
+from sys_settings.sponsor_settings import SponsorSettings, available_models  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 from llm.preprocess import chat_line, person_anchor, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 16, 0, tzinfo=APP_TZ)
+
+
+def setUpModule():
+    unittest.enterModuleContext(mock.patch.object(ClaudeSettings, "workspace_key", return_value="fake"))
+
+
+def _enable_gpt(case):
+    case.switch.openai_mode = "on"
+    case.enterContext(mock.patch.object(sponsor_settings.OpenAISettings, "workspace_key", return_value="fake"))
 
 
 class FakeDb:
@@ -92,11 +102,13 @@ class _Cursor:
             at, tid = params
             if tid in self.db.rows:
                 self.db.rows[tid] = (*self.db.rows[tid][:5], at)
-        elif sql == ss._SQL_SET_MODEL:
-            model, tid = params
-            if tid in self.db.rows:
+        elif sql in (ss._SQL_SET_MODEL, ss._SQL_REPLACE_MODEL):
+            model, tid, *expected = params
+            self.rowcount = 0
+            if tid in self.db.rows and (not expected or self.db.rows[tid][3] == expected[0]):
                 row = self.db.rows[tid]
                 self.db.rows[tid] = (*row[:3], model, *row[4:])
+                self.rowcount = 1
         elif sql == ss._SQL_OWNER:
             owner, limit, offset = params
             mine = sorted((r for r in self.db.rows.values() if r[2] == owner), key=lambda r: (r[5], r[0]), reverse=True)
@@ -173,6 +185,12 @@ class SponsorThreadTests(unittest.TestCase):
         self.assertEqual((501, 7, "claude-opus-5-5", NOW, later),
                          (got.thread_id, got.owner_id, got.model, got.created_at, got.last_active_at))
 
+    def test_an_upgrade_does_not_overwrite_a_manual_choice(self):
+        self.store.add(self.thread(501))
+        self.assertTrue(self.store.set_model(501, "gpt-6.2-sol"))
+        self.assertFalse(self.store.set_model(501, "claude-sonnet-6", expected="claude-sonnet-5-5"))
+        self.assertEqual("gpt-6.2-sol", self.store.get(501).model)
+
     def test_an_owners_threads_newest_activity_first_with_paging(self):
         for tid, hour in ((501, 10), (502, 12), (503, 11)):
             self.store.add(self.thread(tid))
@@ -183,9 +201,10 @@ class SponsorThreadTests(unittest.TestCase):
         self.assertEqual((3, 1, 0), (self.store.owner_count(7), self.store.owner_count(8), self.store.owner_count(9)))
 
     def test_the_models_and_settings_sponsors_get(self):
-        self.assertEqual("claude-sonnet-5-5", next(iter(SPONSOR_MODELS)), "第一個是預設")
-        for model in SPONSOR_MODELS:
-            self.assertTrue(is_claude_model(model), f"{model} 不在 Claude 清單上，會被送到本地後端")
+        models = available_models(current=SimpleNamespace(claude_mode="on", openai_mode="off"))
+        self.assertTrue(next(iter(models)).startswith("claude-sonnet-"), "第一個是預設")
+        for model in models:
+            self.assertTrue(is_online_model(model), f"{model} 不在價目表上，會被送到本地後端")
         settings = SponsorSettings()
         self.assertIn(settings.idle_archive_minutes, (60, 1440, 4320, 10080), "Discord 只收這幾個值")
         self.assertGreaterEqual(settings.max_tokens, 16000, "Claude 的上限連思考一起算")
@@ -486,8 +505,8 @@ class _Channel:
 class _Engine:
     """`LLMCommands` 的替身（`askai_tools`／`tool_reply`）：照 results 依序回答，記下每次叫的參數。"""
 
-    def __init__(self, test):
-        self.test = test
+    def __init__(self, case):
+        self.test = case
         self.results = []
         self.calls = []
         self.tools_asked = []
@@ -526,7 +545,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.store = ss.SponsorStore(db=FakeDb())
         self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
         self.store.add(ss.SponsorThread(THREAD, 9, OWNER, "claude-opus-5-5", NOW, NOW))
-        self.switch = SimpleNamespace(sponsor_chat_mode="on", claude_document_mode="off")
+        self.switch = SimpleNamespace(sponsor_chat_mode="on", claude_document_mode="off", claude_mode="on", openai_mode="off")
         self.sponsor = True
         self.sent_text = []
         self.systems = []
@@ -962,6 +981,20 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         await self.handle(plain, channel)
         self.assertEqual(([], [0]), (self.slept, reads))
 
+    async def test_a_switch_during_link_preview_applies_to_both_messages(self):
+        _enable_gpt(self)
+        first = _msg(OWNER_M, "https://a.example/1", 5)
+        channel = self.channel(first)
+
+        async def switch_then_post():
+            self.store.set_model(THREAD, "gpt-6.2-sol")
+            await self.handle(channel._append(_msg(OWNER_M, "換完再問", 6)), channel)
+
+        self.on_sleep = {1: switch_then_post}
+        await self.handle(first, channel)
+        self.assertEqual([("gpt-6.2-sol", "https://a.example/1\n換完再問")],
+                         [(call["model"], call["prompt"]) for call in self.engine.calls])
+
     async def test_what_he_posts_while_waiting_is_waited_for_too(self):
         """等預覽的時候他又貼了網址：一起等到也長出來才讀串，兩張都收。等的時間幾批共用一個時限（不是每批各等一次），
         時限到了還沒等完的那則這次照樣讀進來、下一輪不再等。"""
@@ -1189,6 +1222,61 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(tc.logger, "WARNING"):
             await self.say("嗨", channel=stuck)
         self.assertEqual([tc.NOT_BOOSTING], stuck.sent, "鎖不起來（權限不夠）就照舊回一句")
+
+    async def test_the_thread_switches_providers_only_when_asked_and_keeps_context(self):
+        _enable_gpt(self)
+        self.switch.claude_mode = "off"
+        self.switch.claude_document_mode = "on"
+        await self.say()
+        self.assertEqual(["本地模型"], [c["model"] for c in self.engine.calls])
+        self.assertIn("第一則", self.sent_text[0])
+        self.assertFalse(self.engine.tools_asked[0]["allow_paid_web"])
+        self.assertEqual("claude-opus-5-5", self.store.get(THREAD).model)
+
+        self.store.set_model(THREAD, "gpt-6.2-sol")
+        await self.say()
+        call, tools = self.engine.calls[-1], self.engine.tools_asked[-1]
+        self.assertEqual("gpt-6.2-sol", call["model"])
+        self.assertIn("上次的回答", str(call["chat_context"]))
+        self.assertEqual(str(OWNER), call["claude"].charge.user_id)
+        self.assertTrue(tools["hermes"])
+        self.assertIsNone(tools["documents"])
+
+    async def test_thread_web_fallback_charges_the_same_provider_owner_and_thread(self):
+        """串走真的工具授權與組裝，檢查給搜尋端的帳。另一家接手備援或本地接手回答都不能跨家扣錢。"""
+        from commands import llm_commands as lc
+        _enable_gpt(self)
+        self.store.set_model(THREAD, "gpt-6.3-astra")
+        self.switch.askai_web_search_mode, self.switch.askai_intel_search_mode = "tool", "off"
+        self.switch.askai_chat_search_mode = "off"
+        self.engine.askai_tools = lc.LLMCommands.__new__(lc.LLMCommands).askai_tools
+        self.enterContext(mock.patch.object(lc.switches, "current", return_value=self.switch))
+        self.enterContext(mock.patch.object(lc, "_tool_audience", return_value="sponsor"))
+        search = self.enterContext(mock.patch.object(lc, "remote_web_search"))
+        charge = Charge(SPONSOR, "web_fallback", user_id=str(OWNER), ref=str(THREAD), provider="openai")
+        for claude, fallback in (("off", "on"), ("off", "record"), ("off", "off"), ("on", "on")):
+            with self.subTest(claude=claude, fallback=fallback):
+                search.reset_mock()
+                self.switch.claude_mode, self.switch.claude_web_fallback_mode = claude, fallback
+                await self.say()
+                if claude == "off" and fallback != "off":
+                    search.assert_called_once_with(charge)
+                else:
+                    search.assert_called_once_with()
+        self.switch.claude_mode = "off"
+        search.reset_mock()
+        self.engine.results = [_failed("claude_unavailable", "credit")]
+        await self.say()
+        self.assertEqual([mock.call(charge), mock.call()], search.call_args_list)
+
+    async def test_the_same_model_series_upgrades_once_and_says_so(self):
+        self.store.set_model(THREAD, "claude-sonnet-5")
+        await self.say()
+        self.assertEqual("claude-sonnet-5-5", self.store.get(THREAD).model)
+        self.assertIn("Sonnet 5.5", self.sent_text[0])
+        await self.say()
+        self.assertEqual(["claude-sonnet-5-5"] * 2, [c["model"] for c in self.engine.calls])
+        self.assertEqual("好喔", self.sent_text[1])
 
     async def test_when_claude_cannot_answer_the_local_model_takes_over_without_the_local_only_layer(self):
         self.engine.results = [GenerateReplyResult(reply="", prompt_record_log="", messages_sent=[], error_kind="claude_quota",
@@ -1895,6 +1983,7 @@ class _Ledger:
     def __init__(self):
         self.used = {None: 30.0, str(OWNER): 2.5}
         self.today = _today()
+        self.openai = _today()
         self.costs = {}
         self.fail = False
 
@@ -1903,15 +1992,15 @@ class _Ledger:
             raise sc.LedgerError("down")
         return self.used.get(user_id, 0.0)
 
-    async def abudget_today(self, now=None):
+    async def abudget_today(self, now=None, *, provider="claude"):
         if self.fail:
             raise sc.LedgerError("down")
-        return self.today
+        return self.today if provider == "claude" else self.openai
 
     async def aspent_by_refs(self, refs):
         return {ref: self.costs[ref] for ref in refs if ref in self.costs}
 
-    def period(self):
+    def period(self, *, provider="claude"):
         return datetime(2026, 11, 1, tzinfo=APP_TZ), datetime(2026, 12, 1, tzinfo=APP_TZ)
 
 
@@ -1941,7 +2030,7 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(ss, "_thread_ids", set()))
         self.store = ss.SponsorStore(db=FakeDb())
         self.ledger = _Ledger()
-        self.switch = SimpleNamespace(sponsor_chat_mode="on")
+        self.switch = SimpleNamespace(sponsor_chat_mode="on", claude_mode="on", openai_mode="off")
         self.threads = {}
         self.archived = []
         bot = SimpleNamespace(add_dynamic_items=lambda *items: None, get_cog=lambda name: None)
@@ -1962,6 +2051,9 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.documents.cancel_thread, self.documents.recover, self.documents.sweep = cancel_thread, recover, sweep
         self.cog = sc.SponsorCommands(bot, store=self.store, documents=self.documents)
         self.cog.research.stop_for_thread = mock.AsyncMock()
+        bot.user = SimpleNamespace(id=999)
+        self.guild = SimpleNamespace(id=9, threads=[])
+        self.enterContext(mock.patch.object(sc, "served_guilds", return_value=[self.guild]))
 
     async def _fetch(self, client, tid, **kwargs):
         return self.threads.get(tid)
@@ -1983,12 +2075,14 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         async def record(name, *args, **kwargs):
             calls.append((name, args, kwargs))
 
-        response = SimpleNamespace(defer=lambda **kw: record("defer", **kw),
+        response = SimpleNamespace(is_done=lambda: any(name == "defer" for name, *_ in calls),
+                                   defer=lambda **kw: record("defer", **kw),
+                                   edit_message=lambda **kw: record("edit_message", **kw),
                                    send_message=lambda *a, **kw: record("send_message", *a, **kw))
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=user_id), guild=SimpleNamespace(id=9), channel=SimpleNamespace(create_thread=create_thread),
             message=SimpleNamespace(flags=SimpleNamespace(ephemeral=ephemeral)), response=response,
-            followup=SimpleNamespace(send=lambda **kw: record("followup", **kw)),
+            followup=SimpleNamespace(send=lambda *a, **kw: record("followup", *a, **kw)),
             edit_original_response=lambda **kw: record("edit", **kw))
         return interaction, made, calls
 
@@ -1999,8 +2093,177 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
     def test_the_first_message_offers_the_models_with_the_default_first(self):
         view = sc.first_message(777)
         select = next(c.item for c in view.walk_children() if getattr(getattr(c, "item", None), "custom_id", "") == "sponsor:model:777")
-        self.assertEqual(list(sc.SPONSOR_MODELS), [o.value for o in select.options])
+        self.assertEqual(list(available_models(current=self.switch)), [o.value for o in select.options])
         self.assertTrue(select.options[0].default)
+
+    def _old_menu(self, tid, *, model="claude-sonnet-5-5"):
+        self.store.add(ss.SponsorThread(tid, self.guild.id, OWNER, model, NOW, NOW))
+        thread = SimpleNamespace(id=tid, guild=self.guild, parent_id=None, archived=False, locked=False, reads=0)
+        self.guild.threads.append(thread)
+        message = SimpleNamespace(author=self.cog.bot.user, edit=mock.AsyncMock())
+
+        def render(*, view, **kwargs):
+            message.components = [discord.Container(row, None) if row["type"] == 17 else discord.ActionRow(row)
+                                  for row in view.to_components()]
+
+        render(view=sc.first_message(tid, selected=model, models=available_models(current=self.switch)))
+        message.components.pop()  # 舊版只有下拉選單
+        message.edit.side_effect = render
+        member = SimpleNamespace(author=SimpleNamespace(id=OWNER), components=message.components, edit=mock.AsyncMock())
+        other = SimpleNamespace(author=self.cog.bot.user, components=[], edit=mock.AsyncMock())
+
+        async def history(*, limit, oldest_first):
+            thread.reads += 1
+            self.assertTrue(oldest_first)
+            for item in [member, other, message][:limit]:
+                yield item
+
+        thread.history = history
+        self.addCleanup(member.edit.assert_not_awaited)
+        self.addCleanup(other.edit.assert_not_awaited)
+        return thread, message
+
+    async def test_old_menus_follow_the_switches_without_a_click_or_a_model_change(self):
+        thread, message = self._old_menu(601)
+        _enable_gpt(self)
+        await self.cog._sync_menus()
+        view = message.edit.await_args.kwargs["view"]
+        select = next(c.item for c in view.walk_children() if isinstance(c, sc.ModelSelect))
+        self.assertEqual(4, len(select.options))
+        self.assertTrue(select.options[0].default)
+        self.switch.claude_mode = "off"
+        await self.cog._sync_menus()
+        view = message.edit.await_args.kwargs["view"]
+        select = next(c.item for c in view.walk_children() if isinstance(c, sc.ModelSelect))
+        self.assertEqual(["gpt-6.2-sol", "gpt-6.3-astra"], [o.value for o in select.options])
+        self.assertFalse(any(o.default for o in select.options))
+        self.switch.openai_mode = "off"
+        await self.cog._sync_menus()
+        self.assertEqual(["sponsor:models:601"], _ids(message.edit.await_args.kwargs["view"]))
+        await self.cog._sync_menus()
+        self.assertEqual(3, thread.reads)
+        self.switch.claude_mode = "on"
+        await self.cog._sync_menus()
+        view = message.edit.await_args.kwargs["view"]
+        self.assertIn("目前使用 Sonnet", sc.layout_text(view))
+        self.assertEqual(4, message.edit.await_count)
+        self.assertEqual("claude-sonnet-5-5", self.store.get(601).model)
+
+    async def test_only_open_threads_are_checked_and_a_failed_edit_is_retried(self):
+        thread, message = self._old_menu(601)
+        other, another = self._old_menu(602)
+        thread.archived = other.locked = True
+        await self.cog._sync_menus()
+        self.assertEqual((0, 0), (thread.reads, other.reads))
+        thread.archived = other.locked = False
+        render = message.edit.side_effect
+        message.edit.side_effect = asyncio.TimeoutError()
+        with self.assertLogs(sc.logger, "WARNING"):
+            await self.cog._sync_menus()
+        another.edit.assert_awaited_once()
+        message.edit.side_effect = render
+        await self.cog._sync_menus()
+        self.assertEqual(2, message.edit.await_count)
+        self.assertEqual(1, other.reads)
+        thread.archived = True
+        await self.cog._sync_menus()
+        thread.archived = False
+        await self.cog._sync_menus()
+        self.assertEqual(3, thread.reads)
+        self.assertEqual(2, message.edit.await_count, "解封後確認選單還是新的就不用寫")
+
+    async def test_catalog_changes_show_the_same_series_upgrade_and_leave_missing_menus_alone(self):
+        _, message = self._old_menu(601)
+        missing, unrelated = self._old_menu(602)
+        unrelated.components = message.components  # 別串的控制項不能當成本串的選單
+        await self.cog._sync_menus()
+        models = {"claude-sonnet-5-6": ("Sonnet 5.6", "乾爹專屬")}
+        with mock.patch.object(sc, "available_models", return_value=models):
+            await self.cog._sync_menus()
+            await self.cog._sync_menus()
+        self.assertEqual(2, message.edit.await_count)
+        self.assertIn("目前使用 Sonnet 5.6", sc.layout_text(message.edit.await_args.kwargs["view"]))
+        self.assertEqual("claude-sonnet-5-5", self.store.get(601).model, "換代仍由對話送出前處理")
+        unrelated.edit.assert_not_awaited()
+        self.assertEqual(2, missing.reads)
+
+    async def test_the_owner_can_choose_during_a_background_edit_without_losing_the_new_selection(self):
+        _, message = self._old_menu(601)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def edit(**kwargs):
+            entered.set()
+            await release.wait()
+
+        message.edit.side_effect = edit
+        interaction, _, calls = self._interaction()
+        sync = asyncio.create_task(self.cog._sync_menus())
+        await asyncio.wait_for(entered.wait(), 2)
+        choose = asyncio.create_task(self.cog.choose_model(interaction, 601, "claude-opus-5-5"))
+        try:
+            await eventually(lambda: calls)
+            self.assertEqual(["defer"], [call[0] for call in calls])
+        finally:
+            release.set()
+            await asyncio.gather(sync, choose)
+        self.assertEqual("edit", calls[1][0])
+        self.assertIn("目前使用 Opus", sc.layout_text(calls[1][2]["view"]))
+        self.assertEqual("claude-opus-5-5", self.store.get(601).model)
+
+    async def test_a_stale_select_offers_fresh_choices_and_warns_before_switching(self):
+        _enable_gpt(self)
+        self.switch.claude_mode = "off"
+        self.store.add(ss.SponsorThread(601, 9, OWNER, "claude-sonnet-5-5", NOW, NOW))
+        interaction, _made, calls = self._interaction()
+        await self.cog.choose_model(interaction, 601, "claude-sonnet-5-5")
+        self.assertEqual("claude-sonnet-5-5", self.store.get(601).model)
+        view = calls[0][2]["view"]
+        text = "".join(i.content for i in view.walk_children() if isinstance(i, discord.ui.TextDisplay))
+        self.assertIn("最近 40 則", text)
+        self.assertIn("交給新供應商", text)
+        select = next(c.item for c in view.walk_children() if isinstance(c, sc.ModelSelect))
+        self.assertEqual(["gpt-6.2-sol", "gpt-6.3-astra"], [o.value for o in select.options])
+        self.assertFalse(any(o.default for o in select.options))
+        self.assertIn("sponsor:models:601", _ids(view))
+        self.assertTrue(calls[-1][2]["ephemeral"])
+        await self.cog.choose_model(interaction, 601, select.options[-1].value)
+        self.assertEqual("gpt-6.3-astra", self.store.get(601).model)
+        self.switch.openai_mode = "off"
+        await self.cog.choose_model(interaction, 601, None)
+        self.assertEqual(["sponsor:models:601"], _ids(calls[-2][2]["view"]))
+
+    async def test_a_new_thread_can_use_gpt_but_not_claudes_bonus_or_reset_date(self):
+        self.switch.claude_mode = "off"
+        interaction, made, _ = self._interaction()
+        self.assertIn("沒有可用", await self.cog.open_thread(interaction))
+        _enable_gpt(self)
+        self.ledger.today = _today(person=12.0, relaxed=True)
+        self.ledger.used[str(OWNER)] = 10.0
+        self.assertIn("12/01 重置", await self.cog.open_thread(interaction))
+        self.ledger.used[str(OWNER)] = 2.5
+        self.ledger.openai = replace(_today(spent=200.0), days_left=0)
+        message = await self.cog.open_thread(interaction)
+        self.assertIn("GPT 的總額度用完", message)
+        self.assertNotIn("重置", message)
+        self.assertEqual([], made)
+        self.ledger.openai = _today()
+        self.assertIn("開好了", await self.cog.open_thread(interaction))
+        self.assertEqual("gpt-6.2-sol", self.store.get(made[0][1].id).model)
+
+    async def test_quota_combines_pools_only_up_to_the_shared_personal_limit(self):
+        _enable_gpt(self)
+        text = await self.cog.quota(OWNER)
+        self.assertIn("大約還能聊 93 則", text)
+        self.assertIn("Claude 可用 · GPT 可用", text)
+        self.ledger.today = _today(person=15.0, relaxed=True)
+        self.ledger.used[str(OWNER)] = 11.0
+        self.assertIn("Claude 可用 · GPT 個人額度已用完", await self.cog.quota(OWNER))
+        self.ledger.used[str(OWNER)] = 2.5
+        self.ledger.today = _today(spent=200.0)
+        self.ledger.openai = _today(spent=199.0)
+        text = await self.cog.quota(OWNER)
+        self.assertIn("大約還能聊 12 則", text)
+        self.assertIn("Claude 服務額度已用完 · GPT 可用", text)
 
     async def test_opening_a_thread(self):
         interaction, made, _calls = self._interaction()
@@ -2009,7 +2272,8 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((discord.ChannelType.private_thread, False, 1440, tc.NEW_THREAD_NAME),
                          (kwargs["type"], kwargs["invitable"], kwargs["auto_archive_duration"], kwargs["name"]))
         self.assertEqual([OWNER], thread.added)
-        self.assertEqual((OWNER, sc.DEFAULT_MODEL), (self.store.get(thread.id).owner_id, self.store.get(thread.id).model))
+        self.assertEqual((OWNER, next(iter(available_models(current=self.switch)))),
+                         (self.store.get(thread.id).owner_id, self.store.get(thread.id).model))
         self.assertTrue(ss.is_sponsor_thread(thread.id))
         self.assertIn("sponsor:model:", "".join(_ids(thread.sent[0]["view"])), "第一則是責任聲明與模型選單")
         self.assertEqual([OWNER], self.archived)
@@ -2125,7 +2389,8 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
         interaction, _made, calls = self._interaction()
         await self.cog.choose_model(interaction, 601, "claude-opus-5-5")
         self.assertEqual("claude-opus-5-5", self.store.get(601).model)
-        self.assertEqual(("之後用 Opus 5.5 回答。",), calls[0][1])
+        self.assertEqual(("之後用 Opus 5.5 回答。",), calls[-1][1])
+        self.assertTrue(calls[-1][2]["ephemeral"])
 
     async def test_panel_buttons_reply_anew_and_history_buttons_edit_in_place(self):
         """照按鈕所在那則分：過往對話那則只有本人看得到，就地改；公開的面板上按的另回一則。"""
@@ -2169,9 +2434,10 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
             await self.cog.on_ready()          # 重新連線時 on_ready 會再觸發
             await eventually(lambda: self.documents.recovered)
         self.assertEqual(1, self.documents.recovered, "重啟收尾只做一次")
-        self.assertEqual([("Claude 做檔清殘檔", "periodic")], sweeps)
+        self.assertEqual([("Claude 做檔清殘檔", "periodic"), ("乾爹模型選單", "periodic")], sweeps)
         await self.cog.cog_unload()
         self.cog._doc_sweep.cancel.assert_called_once()
+        self.cog._menu_task.cancel.assert_called_once()
 
     async def test_a_boost_change_relocks_that_owners_threads(self):
         synced = []
@@ -3065,7 +3331,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.jobs, self.runner, self.ledger = FakeJobs(), _Runner(), _ResearchLedger()
         self.posted = []
         self.clock = [NOW]
-        self.switch = SimpleNamespace(sponsor_research_mode="on", claude_mode="on")
+        self.switch = SimpleNamespace(sponsor_research_mode="on", claude_mode="on", openai_mode="off")
         self.unreachable = False
         self.enterContext(mock.patch.object(rs, "switches", SimpleNamespace(current=lambda: self.switch)))
         from services import llm_service
@@ -3097,11 +3363,22 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         for words in ("0.3～0.6 美元", "最多 $2.00", "15 分鐘", "前面還有 0 件", "30 分鐘內有效"):
             self.assertIn(words, quote.text)
 
+    async def test_no_gpt_research_quote_or_execution(self):
+        _enable_gpt(self)
+        self.threads.set_model(THREAD, "gpt-6.2-sol")
+        self.assertIn("只支援 Claude", await self.research.order(OWNER, THREAD, "題目"))
+        self.assertEqual({}, self.jobs.rows)
+        job = replace(_research_job("job-gpt", user=str(OWNER), thread=THREAD), model="gpt-6.2-sol")
+        self.jobs.add(job)
+        await self.research.run_one(job)
+        self.assertEqual("cancelled", self.jobs.get(job.job_id).status)
+        self.assertEqual([], self.runner.specs)
+
     async def test_orders_are_refused_when_paused_elsewhere_or_unreachable(self):
         self.switch.sponsor_research_mode = "off"
         self.assertIn("暫停收單", await self.research.order(OWNER, THREAD, "題目"))
         self.switch.sponsor_research_mode, self.switch.claude_mode = "on", "off"
-        self.assertIn("線上模型暫停中", await self.research.order(OWNER, THREAD, "題目"))
+        self.assertIn("Claude 暫停中", await self.research.order(OWNER, THREAD, "題目"))
         self.switch.claude_mode, self.unreachable = "on", True
         self.assertIn("連不上", await self.research.order(OWNER, THREAD, "題目"))
         self.unreachable = False
@@ -3268,7 +3545,8 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_hermes_wrapping_up_after_an_error_is_not_a_report(self):
         cases = (
             (("claude_quota", "user"), None, "你這期的乾爹額度不夠"),
-            (("claude_quota", "pool"), None, "這期的 Claude 額度用完了"),
+            (("claude_quota", "pool"), None, "這期的 Claude 總額度不夠"),
+            (("claude_unavailable", "credit"), None, "Claude 的服務額度不足"),
             (("claude_unavailable", "job_budget"), None, "這件研究的預算用完了"),
             (("claude_unavailable", "connection"), None, "線上模型那邊出了錯"),
             (None, "cyber", "被 Claude 的安全規則擋下了"),

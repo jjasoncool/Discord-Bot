@@ -1,5 +1,5 @@
-"""乾爹串（AI 私聊第一階段）裡的一則訊息怎麼處理：只回開串的人、每則現查加成、讀這串最近幾則、組 Claude 版人設、
-帶 /askai 高階同一套工具叫模型、Claude 沒答就改由本地接手、送出、記最後活動、開著的串超過上限就封存最久沒動的。
+"""乾爹串只回開串的人，每則現查加成、讀這串最近幾則，帶 /askai 高階同一套工具叫他選的模型。
+線上模型沒答就改由本地接手。送出後記最後活動，開著的串超過上限就封存最久沒動的。
 
 架構定位：AI 功能（`llm.sponsor`）。依賴 discord（讀串、送出、封存、鎖）、`llm.storage.sponsor_store`（這串是誰的）、
   `services.claude_usage`（算誰的、門檻提醒）、`services.llm_service`（`ClaudeCall`）、`services.claude_documents`（這一輪
@@ -54,13 +54,13 @@
   這一輪與前幾輪哪幾則的圖沒附照圖片清單跟模型講（放 <image_instruction>；前幾輪的另外講她前面的回答是當時看得到的
   圖寫的、講到那些圖只照那些回答講，最後請她先帶到圖的重點：之後幾輪看不到圖），一張都沒附時前幾輪沒附的接在題目
   最後；沒抓到的在那則後面講，抓不到幾張就不再抓（之後沒去抓的也照沒抓到講）。
-- 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；送 Claude 不含只給本地的守則。擁有者本人的
+- 人設：身分＋守則＋乾爹串規則（`sponsor_chat_rules.txt`）＋模型補丁；不含只給本地的守則。擁有者本人的
   人物卡放發問者資料（system 最後）；他 @ 的人、問到的人的卡與名字對照跟 /askai 一樣放對話內容（`split_persona_cards`）；
   夜間資料庫命中的可信條目（開關 `knowledge_inject_mode`）、現在的日期時間也放對話內容；不帶群裡的回憶。
-- Claude 沒答（額度、斷線、總開關、帳寫不進去）改由本地琇紫接手、最後說明一句，而且不帶只給本地的那段尺度
-  （那是群聊用的，串是一對一、不限年齡）；被 Claude 擋下就照它的拒絕（算回過），不叫本地代答。
+- 舊串只跟著同系列換代，改用另一家要本人在選單上換。線上模型沒答（額度、斷線、開關、帳寫不進去）
+  改由本地琇紫接手、最後說明一句。遇到拒答就照原文回覆（算回過），不叫本地代答。
 - 沒回成時錯誤訊息不當她的回答送，照原因分兩種。暫時的（沒有結果、逾時、連不上、換模型沒做成、後端 5xx、限流與其他
-  4xx（金鑰、權限、端點這類設定問題）、回應格式異常、未預期的錯誤；Claude 沒答而本地接手也暫時失敗）：貼一整則小字
+  4xx（金鑰、權限、端點這類設定問題）、回應格式異常、未預期的錯誤；本地接手也暫時失敗）：貼一整則小字
   `FAILED`／`LOCAL_FAILED`、不帶回覆，那題留到下一輪。這題本身造成的（想太久、工具呼叫漏成文字、後端回 400／413／422
   （不收這個請求，例：解不了的圖、太大））：貼一整則小字 `CONTENT_FAILED` 請他換個問法、回覆那題，那題算回過；留著的話
   之後每一句都帶著它、跟著同一個原因失敗。
@@ -72,7 +72,7 @@
   最新一則（從新到舊），都不在就回覆讀到的最後一則回答，再退回這一輪讀串時已經在的任何一則 bot 的一般訊息或回覆
   （責任聲明這類擁有者刪不掉的；系統訊息不能回覆），再不行才不帶回覆；後面幾段從前一段指的那則接著找。
 - 回完更新最後活動時間；擁有者開著的串超過上限（照資料庫的最後活動時間算，不看 Discord 的 archived）就封存最久沒動的。
-- 做檔（交給 Hermes 時才有工具，`claude_document_mode`）：開單那一輪的回答後面加一行小字（`document_note`）；檔做好
+- 做檔（只開給 Claude，`claude_document_mode`）：開單那一輪的回答後面加一行小字（`document_note`）；檔做好
   回覆這一輪的回覆對象（最後才是回答那則：指到回答會把回答途中他又講的算成回過）另貼一則，附成品、原稿 .md、這份的
   花費與本人新跨過的門檻；沒做成照樣貼原因與原稿（一般字，下一輪模型看得到）。這一輪不論怎麼結束（回答、沒回成、
   本地接手、途中出錯）都放行交檔。下一輪把最近一份原稿（`draft_max_chars` 字內）接在對話內容最後，「改第三段」照它改；
@@ -115,8 +115,8 @@ from services.claude_documents import (Delivery, DocOrder, DocumentRound, delive
 from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_lines
 from services.llm_service import ClaudeCall
 from sys_settings import switches
-from sys_settings.llm_settings import AskAICommandSettings, is_openai_model
-from sys_settings.sponsor_settings import SponsorSettings
+from sys_settings.llm_settings import AskAICommandSettings, is_claude_model, is_openai_model
+from sys_settings.sponsor_settings import SponsorSettings, available_models, resolve_model
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
 from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, referenced_message, send_model_text, sent_ids,
@@ -219,7 +219,8 @@ class ReplyEngine(Protocol):
 
     async def askai_tools(self, *, guild, user, model: Optional[str], trace_id: str, mention_ids=(),
                           ref: Optional[str] = None, feature: Optional[str] = None,
-                          documents: Optional[DocumentRound] = None) -> Any: ...
+                          documents: Optional[DocumentRound] = None, hermes: bool = False,
+                          allow_paid_web: bool = True) -> Any: ...
 
     async def tool_reply(self, tools, *, question: str, claude: Optional[ClaudeCall], cancel_event, trace_id: str,
                          on_lost=None, log_queries: bool = True, on_queued=None, on_started=None,
@@ -705,9 +706,6 @@ class ThreadChat:
                 if getattr(m.author, "id", None) == bot_id and getattr(m, "type", None) in _SPOKEN]
         targets = list(dict.fromkeys([*(m.id for m in reversed(pending)),
                                       *([last_answer.id] if last_answer is not None else []), *said]))
-        draft = await self._draft(history, bot_id)
-        if draft:
-            context = [*context, draft]
         # 這一輪開的做檔單：檔做好後回覆這一輪的回覆對象另貼一則，回答那則接在最後。這一輪不論怎麼結束都放行交檔，
         # 不然要等到 hold_max_seconds 才交
         docs = DocumentRound(thread_id=thread.thread_id, reply_targets=list(targets))
@@ -743,32 +741,56 @@ class ThreadChat:
             prompt += f"\n{unseen_note(earlier, then=EARLIER_SEEN)}"
         images = picture_frames(pictures)
         image_note = _picture_note(pictures, pending, missed, earlier)
-        # 這一輪只比對一次：Claude 沒答、改由本地接手時兩次用同一份，決策紀錄也只記一行
+        # 本地接手時兩次用同一份，決策紀錄也只記一行。
         knowledge = await self._knowledge(guild, question, now, raw="\n".join(m.content or "" for m in pending))
         queue = _QueueNotice(channel)
+        # 等預覽時本人可能換了供應商又多問一句。等這一輪的問題收齊才決定交給哪家。
+        latest = await asyncio.to_thread(self.store.get, thread.thread_id)
+        if latest is None or latest.owner_id != owner.id:
+            return
+        thread = latest
+        model = resolve_model(thread.model, current=switches.current())
+        notes: list[str] = []
+        if model and model != thread.model:
+            changed = await asyncio.to_thread(self.store.set_model, thread.thread_id, model, expected=thread.model)
+            if changed:
+                label = available_models(current=switches.current()).get(model, (model, ""))[0]
+                notes.append(f"原本的模型已更新，這串改用 {label}。")
+            else:
+                # 本人也正在改模型，不能沿用舊的選擇把這句送錯家。
+                latest = await asyncio.to_thread(self.store.get, thread.thread_id)
+                if latest is None or latest.owner_id != owner.id:
+                    return
+                model = resolve_model(latest.model, current=switches.current())
+        documents = docs if is_claude_model(model) else None
+        if documents is not None:
+            draft = await self._draft(history, guild.me.id)
+            if draft:
+                context = [*context, draft]
+        reply_once = functools.partial(self._reply, channel, owner, thread, question=question, prompt=prompt,
+                                        context=context, profile=profile, cards=cards, images=images, image_note=image_note,
+                                        trace=trace, now=now, knowledge=knowledge)
         async with channel.typing():
-            claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
-                                effort=self.settings.effort, max_tokens=self.settings.max_tokens)
-            try:
-                result, tools = await self._reply(channel, owner, thread, model=thread.model, claude=claude,
-                                                  question=question, prompt=prompt, context=context, profile=profile,
-                                                  cards=cards, images=images, image_note=image_note, trace=trace,
-                                                  now=now, knowledge=knowledge, queue=queue, documents=docs)
-            finally:
-                await queue.hide()      # 沒開成、被取消時「開始」不會來
-            notes: list[str] = []
-            reason = local_reason(result) if result is not None else None
-            # 本地接手時 claude 換成 None，Claude 那次新跨過的本人門檻照這一份講
+            result = tools = None
+            claude = None
+            reason = f"{REASON_PAUSED}，可在這串第一則更新選單、另選模型"
+            if model is not None:
+                claude = ClaudeCall(charge=Charge(SPONSOR, "sponsor_chat", user_id=str(owner.id), ref=str(thread.thread_id)),
+                                    effort=self.settings.effort, max_tokens=self.settings.max_tokens)
+                try:
+                    result, tools = await reply_once(model=model, claude=claude, queue=queue, documents=documents)
+                finally:
+                    await queue.hide()      # 沒開成、被取消時「開始」不會來
+                reason = local_reason(result, model=model) if result is not None else None
+                if reason:
+                    logger.warning("乾爹串高階沒答 trace=%s kind=%s detail=%s，改由本地接手", trace, result.error_kind,
+                                   result.error_detail)
+            # 本地接手時保留線上那次的個人提醒。
             attempt = claude
             if reason:
-                logger.warning("乾爹串 Claude 沒答 trace=%s kind=%s detail=%s，改由本地接手", trace, result.error_kind,
-                               result.error_detail)
                 notes.append(f"{reason}，這次由本地的琇紫接手。")
                 claude = None
-                result, tools = await self._reply(channel, owner, thread, model=self.engine.llm_service.resolve_request_model(),
-                                                  claude=None, question=question, prompt=prompt, context=context,
-                                                  profile=profile, cards=cards, images=images, image_note=image_note,
-                                                  trace=trace, now=now, knowledge=knowledge)
+                result, tools = await reply_once(model=self.engine.llm_service.resolve_request_model(), claude=None)
         if result is not None and _content_failure(result):
             # 這題本身答不出來：請他換個問法，回覆那題讓它算回過（不然之後每一句都帶著它、跟著失敗）
             logger.warning("乾爹串這題答不出來 trace=%s thread=%s kind=%s detail=%s", trace, thread.thread_id,
@@ -784,10 +806,12 @@ class ThreadChat:
             await channel.send(LOCAL_FAILED.format(reason=reason) if reason else FAILED)
             return
         notes += [document_note(order) for order in docs.orders]
-        notes += notice_lines(attempt.notices, owner.id)
+        if attempt is not None:
+            notes += notice_lines(attempt.notices, owner.id)
         # 網搜來源：bot 自己的網搜記在呼叫紀錄，交給 Hermes 的記在 claude（本地接手時 claude 已經換成 None）
         sources = [] if result.error_kind else fallback_sources(
-            tools.web.calls if tools.web is not None else [], also=claude.sources if claude is not None else ())
+            tools.web.calls if tools is not None and tools.web is not None else [],
+            also=claude.sources if claude is not None else ())
         if sources:
             notes.append(source_note(sources))
         # 模型照抄的「名字#尾碼」只留名字（錨點是給它認人的）；跟換字形一樣只處理回答，錯誤、拒絕的那句與後面的小字不動
@@ -799,7 +823,7 @@ class ThreadChat:
         answered.extend(sent_ids(sent)[-1:])
         turn.sent = True
         logger.info("乾爹串回答 trace=%s thread=%s model=%s error=%s usd=%s", trace, thread.thread_id,
-                    thread.model if claude is not None else "local", result.error_kind,
+                    model if claude is not None else "local", result.error_kind,
                     f"{claude.spent_usd:.4f}" if claude is not None else "-")
         if getattr(channel, "name", None) == NEW_THREAD_NAME:
             title = _owner_text(pending[0]).splitlines()[0][: self.settings.title_chars] or NEW_THREAD_NAME
@@ -818,16 +842,17 @@ class ThreadChat:
                      question: str, prompt: str, context: list[str], profile: str, cards: _Cards, images: list[str],
                      image_note: Optional[str], trace: str, now: datetime, knowledge: Optional[list[str]] = None,
                      queue: Optional[_QueueNotice] = None, documents: Optional[DocumentRound] = None):
-        """帶 /askai 同一套工具叫模型一次；Claude 時用 Claude 版人設，本地接手時不帶只給本地的守則。`question` 是他打的
+        """帶 /askai 同一套工具叫模型一次。本地接手時不帶只給本地的守則。`question` 是他打的
         （查情報用），`prompt` 是給模型的題目，`image_note` 是圖片清單，`knowledge` 是這一輪比對好的夜間資料庫條目
         （`_round` 算一次，接手的那次用同一份）。`queue`：交給 Hermes 時位子都滿了就貼排隊中、開始就刪。`documents`：
         這一輪的做檔單（給了才可能有做檔工具；本地接手不給）。"""
         guild = channel.guild
         system = persona_system(identity=_ASKAI.identity_file_path, guardrails=_ASKAI.guardrails_file_path,
                                 rules=SPONSOR_RULES_PATH, model=model, local_layer=False)
-        # 工具照授權表的乾爹串那列（Claude 用不了、由本地接手時也是）
+        # 工具照授權表的乾爹串那列（本地接手時也是）
         tools = await self.engine.askai_tools(guild=guild, user=owner, model=model, trace_id=trace,
-                                              ref=str(thread.thread_id), feature="sponsor_chat", documents=documents)
+                                              ref=str(thread.thread_id), feature="sponsor_chat", documents=documents,
+                                              hermes=claude is not None, allow_paid_web=claude is not None)
         result = await self.engine.tool_reply(
             tools, question=question, claude=claude, cancel_event=None, trace_id=trace, log_queries=False,
             on_queued=queue.show if queue is not None else None, on_started=queue.hide if queue is not None else None,
