@@ -101,9 +101,14 @@
   "knowledge_provider": "claude",
   "_knowledge_local_draft_mode 可以填": [
     "off：晚上那輪連不上線上模型時就等下一晚",
-    "on：晚上那輪連不上線上模型或 Hermes、或今天的錢不夠一批時，04:00 維護最後由本地模型替幾個候選寫草稿（07:20 前、最多 5 個）；草稿一律待確認、不帶給琇紫，等線上模型重查通過才升。要 knowledge_mode 與 claude_mode 也開著"
+    "on：晚上那輪連不上線上模型或 Hermes、或今天的錢不夠一批時，04:00 維護最後由本地模型替幾個候選寫草稿（07:20 前、最多 5 個）；草稿一律待確認、不帶給琇紫，等線上模型重查通過才升。要 knowledge_mode 與所選供應商的開關也開著"
   ],
-  "knowledge_local_draft_mode": "off",
+  "knowledge_local_draft_mode": "on",
+  "_knowledge_local_compare_mode 可以填": [
+    "off：不做同題試跑，不影響故障時的本地補寫",
+    "on：線上完成查證後，04:00 維護尾段用本地模型獨立查同一批新詞，07:20 前每天最多 5 詞，累積 30 組就停。只記比較結果，不改正式知識。故障時優先補寫，手動停用夜間供應商就不跑"
+  ],
+  "knowledge_local_compare_mode": "on",
   "_askai_image_read_mode 可以填": [
     "off：/askai 不讀文章裡的圖",
     "on：/askai 讀官網公告、巴哈文章的全文時，把那篇圖上的字一起交給模型（攻略圖、只有圖的公告）；讀字模型在時由它讀，不在時由主模型決定要不要自己看圖（比較慢、一題最多兩張）。讀過的圖記住、不再讀；第一次讀圖時會在資料庫建一張表 image_texts。要先開 askai_intel_search_mode"

@@ -439,6 +439,17 @@ def main() -> int:
                   and store.count_runs("evening", mode="on", status="running") >= 1)
             with_detail = store.runs_since(datetime.now(APP_TZ) - timedelta(hours=1), kinds=("evening",), detail=True)
             check("連 detail 一起讀", with_detail and with_detail[0]["detail"] == {"terms": ["何意味"]})
+            # 同題試跑只讀當時的樣本，正式候選即使已標查過也不會消失或混進後來的訊息。
+            with real.cursor() as cur:
+                cur.execute("SELECT id, term_key FROM pg_temp.sightings ORDER BY id LIMIT 1")
+                sample_id, key = cur.fetchone()
+            same = store.samples_by_ids([sample_id])
+            check("只取原本那一筆樣本", list(same) == [key] and [s.id for s in same[key]] == [sample_id])
+            trial = store.start_run("local", mode="dry_run")
+            store.finish_run(trial, status="done", model="本地", detail={"reason": "compare", "items": []})
+            other = store.start_run("local", mode="dry_run")
+            store.finish_run(other, status="done", model="本地", detail={"reason": "money"})
+            check("比對紀錄不混入故障補寫", [(r["id"], r["model"]) for r in store.comparison_runs()] == [(trial, "本地")])
     finally:
         real.rollback()
         real.close()

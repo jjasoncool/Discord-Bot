@@ -98,6 +98,8 @@ class Switches(BaseModel):
     #: 替幾個候選寫草稿；off＝不補；on＝補（一律待確認，等線上模型重查、佐證通過才升；knowledge_mode 是 dry_run 時只記在
     #: 執行紀錄）。要 claude_mode 也開著：線上模型是群主關的就不補
     knowledge_local_draft_mode: Literal["off", "on"] = "off"
+    #: 線上完成新詞查證後，本地模型獨立試答同一批樣本。只存比較紀錄，故障補寫優先。
+    knowledge_local_compare_mode: Literal["off", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖

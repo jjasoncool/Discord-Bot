@@ -85,6 +85,7 @@ WITHHELD_SLANG = "群內流行語"
 WITHHELD_MEMBER_NAME = "把群友名字寫成口頭禪"
 
 Mode = Literal["off", "dry_run", "on"]
+SlangEvidence = dict[str, dict[str, list[str]]]
 
 Section = Literal["core", "recent"]
 
@@ -147,12 +148,12 @@ def withhold_reason(
     return None
 
 
-def group_slang_evidence(changes_by_author: Mapping[str, Any], nicknames: Iterable[str]) -> dict[str, dict[str, list[str]]]:
+def group_slang_evidence(changes_by_author: Mapping[str, Any], nicknames: Iterable[str]) -> SlangEvidence:
     """被 ≥`GROUP_SLANG_MIN_PEOPLE` 個人的描述寫成口頭禪的詞 → {那個人: 寫這條時附的佐證訊息 id}。看每人最新版本的
     全部條目（不只過門檻的）——流行語判斷要看「多少人被這樣寫」，跟這條會不會被挑中無關。
     群友的名字不算流行語（那是在叫人，另一條規則處理）。"""
     parts = name_parts(nicknames)
-    found: dict[str, dict[str, list[str]]] = {}
+    found: SlangEvidence = {}
     for author_id, changes in changes_by_author.items():
         for item in agent_tools._persona_items(changes):
             terms = [t for t in _catchphrase_terms(item["text"]) if not names_member(t, parts, allow_longer=True)]
@@ -168,12 +169,27 @@ def find_group_slang(changes_by_author: Mapping[str, Any], nicknames: Iterable[s
     return frozenset(group_slang_evidence(changes_by_author, nicknames))
 
 
-def guild_group_slang_evidence(guild_id: Any, member_names: Mapping[str, list[str]]) -> dict[str, dict[str, list[str]]]:
+@dataclass
+class SlangResult:
+    """一輪發布交給收詞的佐證。None 表示還沒算，空字典表示已經算過但沒有流行語。"""
+
+    evidence: SlangEvidence | None = field(default=None, repr=False)
+
+
+def _slang_context(versions, persons, member_names) -> tuple[dict[str, frozenset[str]], frozenset[str], SlangEvidence]:
+    """發布與單獨收詞都要排除同一批群友暱稱。"""
+    nicknames = member_nicknames(persons, member_names, people=versions)
+    own_parts = {pid: name_parts((label, *nicks)) for pid, (label, nicks) in nicknames.items()}
+    all_parts = frozenset().union(*own_parts.values())
+    evidence = group_slang_evidence({a: row["changes"] for a, row in versions.items()}, all_parts)
+    return own_parts, all_parts, evidence
+
+
+def guild_group_slang_evidence(guild_id: Any, member_names: Mapping[str, list[str]]) -> SlangEvidence:
     """整個伺服器現在的群內流行語與佐證（夜間資料庫收候選用）。同步（讀 DB），呼叫端丟 executor。名字表見 `build_plans`。"""
     versions, persons = load_guild_state(guild_id)
-    nicknames = member_nicknames(persons, member_names, people=versions)
-    parts = frozenset().union(*(name_parts((label, *nicks)) for label, nicks in nicknames.values()))
-    return group_slang_evidence({a: row["changes"] for a, row in versions.items()}, parts)
+    _, _, evidence = _slang_context(versions, persons, member_names)
+    return evidence
 
 
 def select_lite(
@@ -438,6 +454,7 @@ def build_plans(
     display_names: Optional[Mapping[str, str]] = None,
     member_names: Optional[Mapping[str, list[str]]] = None,
     now: Optional[datetime] = None,
+    slang_result: SlangResult | None = None,
 ) -> tuple[dict[str, PublishPlan], dict[str, Exception]]:
     """每個有 agent 版本的人要發布什麼。回傳 `(計畫, 算失敗的人與例外)`。
 
@@ -452,10 +469,10 @@ def build_plans(
     if member_names is None:
         member_names = {pid: [name] for pid, name in (display_names or {}).items() if name}
     names = {pid: ns[0] for pid, ns in member_names.items() if ns}
-    nicknames = member_nicknames(persons, member_names, people=versions)
-    own_parts = {pid: name_parts((label, *nicks)) for pid, (label, nicks) in nicknames.items()}
-    all_parts = frozenset().union(*own_parts.values())
-    group_slang = find_group_slang({a: row["changes"] for a, row in versions.items()}, all_parts)
+    own_parts, all_parts, evidence = _slang_context(versions, persons, member_names)
+    if slang_result is not None:
+        slang_result.evidence = evidence
+    group_slang = frozenset(evidence)
     plans: dict[str, PublishPlan] = {}
     failed: dict[str, Exception] = {}
     for author_id, row in versions.items():
@@ -491,6 +508,7 @@ async def run_publish(
     display_names: Optional[Mapping[str, str]] = None,
     profile_store: Any = None,
     member_names: Optional[Mapping[str, list[str]]] = None,
+    slang_result: SlangResult | None = None,
 ) -> dict[str, int]:
     """把每個有 agent 版本的人的精簡版寫進 `auto_personality`（或只試算）。
 
@@ -501,13 +519,16 @@ async def run_publish(
     不依賴當晚 ④ 有沒有跑：發布的是每個人**最新的**版本，當晚沒輪到的人也照樣發布。
     `display_names` 是 author_id → 當下的顯示名稱，用來更新別名；`member_names` 見
     `member_names.member_names_from_guild`，有給就以它為準（顯示名稱也從它取）。
+    給 `slang_result` 時另存這輪流行語的佐證，寫入精簡版失敗也能繼續收詞。
     """
+    if slang_result is not None:
+        slang_result.evidence = None
     if mode == "off":
         return {"skipped": 1}
     from llm.persona.agent.agent import run_db
 
     plans, failed = await run_db(build_plans, guild_id, display_names=display_names,
-                                 member_names=member_names)
+                                 member_names=member_names, slang_result=slang_result)
     stats = {"people": len(plans) + len(failed), "written": 0, "dry_run": 0, "empty": 0,
              "failed": len(failed)}
     for author_id, exc in failed.items():

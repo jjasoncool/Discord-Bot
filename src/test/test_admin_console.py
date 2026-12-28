@@ -453,7 +453,7 @@ class ScreenTests(ConsoleTestBase):
         interaction = await self.press("console:ai")
         self.assertEqual([i for i in ids_of(self.view(interaction)) if i],
                          ["console:ai:diary", "console:ai:persona", "console:ai:knowledge", "console:ai:evening",
-                          "console:home"])
+                          "console:ai:compare", "console:home"])
 
         informed = []
         started = asyncio.Event()
@@ -641,6 +641,67 @@ class ScreenTests(ConsoleTestBase):
             interaction = await self.press("console:claude")
         self.assertIn("用量帳讀不到：OperationalError", layout_text(self.view(interaction)))
 
+    async def test_knowledge_comparisons_show_the_same_terms_and_why_they_differ(self):
+        """先看決策不同的詞。用假紀錄按主控台翻頁，核對兩邊的解釋和原因，沒有退回鈕或另發訊息。"""
+        from commands import personality_commands as pc
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        cog = pc.PersonalityCommands(bot=None)
+        self.cogs[admin_console.AI_COG] = cog
+        online = dict(decision="write", model="線上甲", meaning="線上解釋", usage="群內用法", promote=True)
+        local = dict(online=online, elapsed_seconds=13.7, decision="write", promote=True,
+                     meaning="本地解釋", web=[dict(site="example.org", ok=True)])
+        pairs = [dict(local, term="舊詞", decision="skip", promote=False, meaning="", skip_reason="同名的東西"),
+                 dict(local, term="查不到", promote=False, reasons=["缺少佐證"]),
+                 dict(local, term="其他", online=dict(online, decision="skip", promote=False, skip_reason="一般詞")),
+                 dict(local, term="兩邊都過")]
+        self.enterContext(mock.patch.object(pc.ambient_knowledge, "switched_off", return_value=False))
+        records = mock.Mock(return_value=[dict(model="本地乙", detail=dict(items=pairs))])
+        cog.knowledge_store = SimpleNamespace(comparison_runs=records)
+        interaction = await self.press("console:ai:compare")
+        self.assertNoNewMessages(interaction)
+        view = self.view(interaction)
+        records.assert_called_once_with()
+        text = layout_text(view)
+        for part in (f"4/{KnowledgeJobSettings().local_compare_target}", "決策不同 3", "僅本地通過 1", "僅線上通過 2",
+                     "本地乙", "線上甲", "線上解釋", "群內用法", "本地解釋", "13.7 秒", "缺少佐證", "一般詞", "example.org"):
+            self.assertIn(part, text)
+        self.assertNotIn("兩邊都過", text)
+        self.assertEqual([i for i in ids_of(view) if i],
+                         ["console:ai:compare:0", "console:ai:compare:1", "console:ai", "console:home"])
+        next_page = layout_text(self.view(await self.press("console:ai:compare:1")))
+        self.assertIn("兩邊都過", next_page)
+        self.assertIn("同名的東西", next_page)
+        with mock.patch.object(admin_console, "KnowledgeJobSettings", return_value=SimpleNamespace(local_compare_target=4)):
+            self.assertIn("已達試跑上限", layout_text(self.view(await self.press("console:ai:compare"))))
+
+    async def test_knowledge_comparisons_handle_off_empty_error_and_long_results(self):
+        """沒有紀錄與讀不到要能分辨，過長的模型回答也要留位置給另一邊。"""
+        from commands import personality_commands as pc
+
+        cog = pc.PersonalityCommands(bot=None)
+        self.cogs[admin_console.AI_COG] = cog
+        records = mock.Mock(return_value=[])
+        cog.knowledge_store = SimpleNamespace(comparison_runs=records)
+        with mock.patch.object(pc.ambient_knowledge, "switched_off", return_value=True):
+            self.assertIn("關著", layout_text(self.view(await self.press("console:ai:compare"))))
+        records.assert_not_called()
+        self.enterContext(mock.patch.object(pc.ambient_knowledge, "switched_off", return_value=False))
+        with mock.patch.object(pc.switches, "current", return_value=SimpleNamespace(knowledge_local_compare_mode="on")):
+            view = self.view(await self.press("console:ai:compare"))
+        self.assertIn("還沒有完成比對", layout_text(view))
+        self.assertIn("0/", layout_text(view))
+        self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"])
+        answer = dict(decision="write", promote=False, meaning="**" * 1000, reasons=["@everyone " * 500])
+        items = [dict(answer, term=term, online=answer) for term in ("甲詞", "乙詞")]
+        records.return_value = [dict(model="本地", detail=dict(items=items))]
+        text = layout_text(self.view(await self.press("console:ai:compare")))
+        self.assertLessEqual(len(text), 4000)
+        self.assertNotIn("@everyone", text)
+        self.assertEqual(text.count("未通過核對"), 4)
+        records.side_effect = pc.KnowledgeStoreError("讀取失敗")
+        self.assertIn("讀不到", layout_text(self.view(await self.press("console:ai:compare"))))
+
     async def test_knowledge_screen_lists_this_weeks_promotions_and_reverts_one(self):
         """本週新升的：一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁；退回後重列、回第一頁、結果寫在標題下。"""
         entries = [(100 + n, f"詞{n}", f"詞{n}（梗，11/2{n % 10} 23:10 升）：說明{n}") for n in range(1, 13)]
@@ -827,7 +888,7 @@ class ScreenTests(ConsoleTestBase):
         cog = personality_commands.PersonalityCommands
         self.assertEqual(admin_console.AI_COG, cog.__cog_name__)
         for name in ("write_diary_now", "start_persona_test", "run_diary", "run_persona_test", "knowledge_promoted",
-                     "revert_knowledge", "start_knowledge_evening"):
+                     "knowledge_comparisons", "revert_knowledge", "start_knowledge_evening"):
             self.assertTrue(hasattr(cog, name), name)
         self.assertFalse(hasattr(llm_commands.LLMCommands, "write_diary_now"))
 
@@ -1058,7 +1119,7 @@ class KnowledgeEveningTests(unittest.IsolatedAsyncioTestCase):
                                                                mock.AsyncMock(side_effect=lambda bot: self.outcome)))
         self.mode = SimpleNamespace(knowledge_mode="on")
         self.enterContext(mock.patch.object(personality_commands.switches, "current", side_effect=lambda: self.mode))
-        self.ready = self.enterContext(mock.patch.object(personality_commands.llm_service, "claude_ready_kind",
+        self.ready = self.enterContext(mock.patch("services.llm_service.claude_ready_kind",
                                                          return_value=None))
         self.collecting = self.enterContext(mock.patch.object(ambient_knowledge, "collecting", return_value=set()))
         self.informed = []

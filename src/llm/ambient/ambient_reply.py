@@ -1836,14 +1836,9 @@ async def _knowledge_for(message: discord.Message, text: str, replied: Optional[
                          earlier: list[discord.Message]) -> Optional[list[str]]:
     """觸發那則、它回覆的那則、之前幾則碰到夜間資料庫的詞：回可信解釋的幾行（開關關著、沒碰到回 None）。比哪幾則見
     `_knowledge_scans`；同一個詞只帶一次、排序與總字數在 `ambient_knowledge`。群友的名字不算詞。"""
-    from llm.persona.member_names import member_names_from_guild, name_parts
-    try:
-        parts = name_parts(name for names in member_names_from_guild(message.guild).values() for name in names)
-        return await ambient_knowledge.knowledge_lines(_knowledge_scans(message, text, replied, list(earlier)),
-                                                       now=datetime.now(APP_TZ), member_parts=parts, feature="插話")
-    except Exception as exc:  # 邊界：資料庫的事不擋插話
-        logger.warning("ambient 夜間資料庫比對失敗：%s", exc)
-        return None
+    return await ambient_knowledge.knowledge_for_reply(
+        lambda: _knowledge_scans(message, text, replied, list(earlier)), guild=message.guild,
+        now=datetime.now(APP_TZ), feature="插話", log=logger)
 
 
 async def _run_one_ambient_pass(

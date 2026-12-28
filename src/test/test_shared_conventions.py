@@ -2694,6 +2694,12 @@ RULES = [
         allowed={"services/claude_usage.py"},
     ),
     Rule(
+        name="對話自行拼裝夜間知識（插話、乾爹串與 /askai 的名字排除、查詢失敗處理要一致）",
+        pattern=r"\b(?:knowledge_lines|timeline_lines)\s*\(",
+        canonical="llm.ambient.ambient_knowledge.knowledge_for_reply",
+        allowed={"llm/ambient/ambient_knowledge.py"},
+    ),
+    Rule(
         name="自己把「上週」「這週」換成日期範圍（研究與夜間資料庫各寫一份，週的算法、「上周」這類寫法要兩邊一起改）",
         finder=_find_hand_rolled_week_ranges,
         canonical="utils.user_dates.time_words／word_range（「最近」幾天由呼叫端給）",

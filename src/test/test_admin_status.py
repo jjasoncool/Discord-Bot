@@ -1341,7 +1341,7 @@ class TweetLookupStatusTests(unittest.IsolatedAsyncioTestCase):
 
 
 class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
-    """夜間資料庫那一項：狀態不查資料庫，看開關、記憶體裡的發布清單與這個行程裡早晚、本地補寫各自最近一輪；
+    """夜間資料庫那一項：狀態不查資料庫，看開關、記憶體裡的發布清單與這個行程裡早晚、本地各自最近一輪；
     重測才讀資料庫的上一輪與各狀態數量。"""
 
     def setUp(self):
@@ -1445,7 +1445,7 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
                                 runs_since=lambda *a, **k: week)
         with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
             result = await admin_status.knowledge_retest(None, "")
-        self.assertIn("本地補寫", result.text)
+        self.assertIn("本地補寫／試跑", result.text)
         self.assertIn("1 晚錢用到上限還留下詞", result.text)
         self.assertRegex(result.text, r"近 [23] 晚平均 \$")
 

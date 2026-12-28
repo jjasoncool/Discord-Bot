@@ -1,5 +1,5 @@
 """夜間資料庫：白天把可信的解釋帶進對話、收候選詞；晚上與早上把候選與新聞交給 Hermes 查證、程式驗證後寫回；線上模型用不了
-時由本地模型補寫草稿；早晚兩個時段的排程。
+時由本地模型補寫草稿，正常時可獨立試答同一批新詞。
 
 白天這一半：聊天訊息的本文裡出現資料庫的詞或別名時，挑出可信的解釋帶進那一則的對話內容（插話另外比對觸發那則回覆的
 那則與之前兩則）；/askai 另外帶時間軸（問句裡的詞與人物、「上週」這類時間詞換成日期範圍的事件）。比對不用模型、不叫工具、
@@ -32,6 +32,7 @@
   狀態面板重測這時不讀資料庫、不建表）。
 - `invalidate(sense_ids=())`：群主退回條目後叫，等於共用那份的 `drop`；`snapshot()` → `CacheState`（幾個詞、上次讀成功的
   時刻、上次讀失敗的原因與時刻），狀態面板讀、不碰資料庫。
+- 對話一律經 `knowledge_for_reply` 取用，保留各入口的比對範圍，只有 /askai 帶歷史和時間軸。
 - `knowledge_lines(text, *, now, member_parts=, cache=, with_history=, settings=, feature=, raw=)`：開關
   `knowledge_inject_mode` 開著才比對，回要放進對話內容的幾行（總字數照預算）或 None；`text` 是一段字（問題；`raw` 給它的
   Discord 原文）或幾段 `Scan`（插話：來源 `FROM_TRIGGER`／`FROM_REPLIED`／`FROM_EARLIER`、log 裡的稱呼、本文、觸發那則的
@@ -53,7 +54,7 @@
   `lookup_sightings(looked, messages, *, guild)`／`collect_lookups(...)`：插話時琇紫查過的詞（`looked` 是
   `ambient_search.looked_up` 的結果，`messages` 是她這次看到的訊息、新的在前）；`lookup_terms(query, texts)`：查詢字裡在對話裡
   原樣出現的每一段 →（詞, 第幾則）清單，最多 `LOOKUP_MAX_TERMS` 個（問意思與查事實都算）；
-  `slang_sightings(evidence, rows, *, guild)`／`collect_slang(guild, member_names)`：人格 agent 算出的群內流行語（每天 04:00
+  `slang_sightings(evidence, rows, *, guild)`／`collect_slang(guild, member_names, evidence=)`：人格 agent 算出的群內流行語（每天 04:00
   維護、人格發布之後叫）。
 - 夜間交回來的 JSON：`NightItem`（晚上與本地補寫的一項）、`MorningEvent`（早上的一件事）、`parse_night_items(text, refs)`／
   `parse_morning_events(text, sources, events)` → `Parsed`（壞的那一項丟掉、其他照收）；`LOCAL_DRAFT_FORMAT`（本地模型的輸出
@@ -61,8 +62,8 @@
 - 程式驗證：`check_messages`、`check_web`（佐證一則一則的 `Check`）、`check_snippets`（讀不到的頁改用搜尋摘要核對）、
   `fetch_page` → `Page`（跟讀網頁工具同一份 `read_page`；`page_from_web` 是丟執行緒的那段）、`quote_found`、
   `time_mismatch`、`text_problems`、`content_problems`、`promotable`；`site_of`、`message_urls`（同一頁照 `url_key` 認）。
-- 早晚兩輪與本地補寫：`run_evening(bot, deps=, deadline=)`、`run_morning(bot, deps=, deadline=, search=, crawlers=)`、
-  `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` → `RoundOutcome`（本地補寫回寫了幾個）；`NightDeps`（一輪用到的
+- 早晚兩輪與本地工作：`run_evening(bot, deps=, deadline=)`、`run_morning(bot, deps=, deadline=, search=, crawlers=)` → `RoundOutcome`。
+  `local_drafts(guild, deadline=, model=, deps=, llm=, search=)` 回草稿數，`comparison_pairs(store)` 讀取試跑配對。 `NightDeps`（一輪用到的
   東西，測試換成替身）；`quality_for(per_term_usd, settings)` → `Quality`（品質階梯）；`build_pack`／`night_package`／
   `morning_package`／`local_package`（工作包）；`verify_items`、`write_verdict`、`write_event`、`write_draft`；
   `check_outcome(verdict)`（查過的候選記成寫了、不用寫、查不到哪一種）；`senses_to_recheck(store, settings, now)`（今晚
@@ -195,13 +196,14 @@
 - 封存的討論串在快取裡找不到時照現有規則當成不讀（不改看上層頻道：那會放寬私人串的保護），丟掉幾則記在 detail。
 - 訊息佐證的引文下限：訊息本來就比下限短時整則照抄也算（短的梗常常整則就那幾個字；訊息本身已經用編號查過原文）。
 - 本地補寫的觸發：連不上線上模型或 Hermes、額度滿、今天的錢不夠一批；Hermes 回 429（件數設太小）與群主關掉線上模型都不補。
-  一天只補寫一輪（做完的那輪才算）：群主補跑 04:00 維護時不多寫，一晚最多 `local_draft_max` 個。
+  本地補寫和同題試跑共用每天一輪的限制，最多 `local_draft_max` 個。正常時試跑只記執行紀錄，達 `local_compare_target` 後停止試跑。
 - 重啟打斷的那一輪，同一個時段裡接一次：查過的已經標了、錢從用量帳算進今天，不會多花也不會漏詞。
 - 開寫入不看每日備份有沒有成功：備份不排程、手動跑，看它的話開成 on 也一直只記不寫。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import logging
 import re
@@ -583,6 +585,29 @@ def _cache(cache: Optional[KnowledgeCache]) -> KnowledgeCache:
     return _CACHE
 
 
+def _discord_name_parts(guild, member_names=None) -> frozenset[str]:
+    names = member_names_from_guild(guild) if member_names is None else member_names
+    return name_parts(name for labels in names.values() for name in labels)
+
+
+async def knowledge_for_reply(text: str | Callable[[], list[Scan]], *, guild, now: datetime, feature: str,
+                              member_names=None, raw: Optional[str] = None, with_history: bool = False,
+                              log: logging.Logger = logger) -> Optional[list[str]]:
+    """三種對話共用群友名字過濾和查詢。插話交進來的是取前文的函式，讀不到前文或知識都不影響回答。"""
+    try:
+        parts = _discord_name_parts(guild, member_names)
+        lines = await knowledge_lines(text() if callable(text) else text, now=now, member_parts=parts,
+                                      feature=feature, raw=raw, with_history=with_history)
+        if with_history and isinstance(text, str):
+            timeline = await timeline_lines(text, now=now, member_parts=parts)
+            if timeline:
+                return [*(lines or []), "時間軸：", *timeline]
+        return lines
+    except Exception as exc:  # 邊界：缺少補充知識仍可回答原問題
+        log.warning("%s 夜間資料庫比對失敗：%s", feature, exc)
+        return None
+
+
 async def knowledge_lines(text: str | list[Scan], *, now: datetime, member_parts: Iterable[str] = (),
                           cache: Optional[KnowledgeCache] = None, with_history: bool = False, settings=None,
                           feature: str = "", raw: Optional[str] = None) -> Optional[list[str]]:
@@ -795,17 +820,9 @@ def collecting() -> Optional[set[int]]:
     return knowledge_excluded_ids()
 
 
-def _readable(guild, channel_id: int) -> bool:
-    ids = collecting()
-    if ids is None:
-        return False
-    from settings.channel_registry import knowledge_channel_excluded
-    return not knowledge_channel_excluded(guild, channel_id, ids)
-
-
 def _member_parts(guild) -> list[str]:
     """名字檢查用的片段：Discord 上的名字，加 bot 匯出給 search-mcp 的那份（含自介、印象裡的暱稱）。"""
-    parts = set(name_parts(n for names in member_names_from_guild(guild).values() for n in names))
+    parts = _discord_name_parts(guild)
     return sorted(parts | set(exported_name_parts() or ()))
 
 
@@ -814,44 +831,67 @@ def _names_member(term: str, parts: list[str]) -> bool:
     return query_names_member(term, parts) is not None
 
 
-def _not_members(terms: list[AskedTerm], guild) -> list[AskedTerm]:
-    parts = _member_parts(guild)
-    return [t for t in terms if not _names_member(t.term, parts)]
-
-
 def _channel_ids(channel) -> tuple[Optional[int], Optional[int]]:
     from llm.storage.raw_message_store import channel_keys
     channel_id, thread_id = channel_keys(channel)
     return int(channel_id), (int(thread_id) if thread_id else None)
 
 
+class _Source(NamedTuple):
+    """同一個詞可以出現在多則對話裡，佐證要跟著實際命中那一則走。"""
+    text: str
+    channel: Any
+    message_id: int
+    author_id: int
+    at: datetime
+
+    @classmethod
+    def message(cls, message) -> _Source:
+        return cls(message.content, message.channel, message.id, message.author.id, message.created_at)
+
+
+def _sightings(guild, sources: list[_Source], *, origin: str,
+               looked: Optional[list[tuple[str, tuple[dict[str, str], ...]]]] = None) -> list[Sighting]:
+    """問句和實際查過的詞共用出處與排除規則。Hermes 查詢紀錄沒有名字檢查結果，/askai 連查詢字也要檢查。"""
+    if guild is None or not sources:
+        return []
+    if looked is None:
+        found = [(t.term, source, "", ()) for source in sources for t in asked_terms(source.text)]
+    else:
+        texts = [source.text for source in sources]
+        found = [(term, sources[index], query, top) for query, top in looked for term, index in lookup_terms(query, texts)]
+    if not found:
+        return []
+    excluded = collecting()
+    if excluded is None:
+        return []
+    from settings.channel_registry import knowledge_channel_excluded
+    parts = _member_parts(guild)
+    rows = []
+    for term, source, query, top in found:
+        if source.channel is None or knowledge_channel_excluded(guild, source.channel.id, excluded):
+            continue
+        if _names_member(term, parts) or (origin == "askai" and query and _names_member(query, parts)):
+            continue
+        channel_id, thread_id = _channel_ids(source.channel)
+        rows.append(Sighting(term=term, origin=origin, seen_on=source.at.astimezone(APP_TZ).date(), guild_id=guild.id,
+                             channel_id=channel_id, thread_id=thread_id, message_id=source.message_id,
+                             author_id=source.author_id, quote=source.text, query=query, results=top))
+    return rows
+
+
 def asked_sightings_in_message(message) -> list[Sighting]:
-    """一則群友訊息裡「X 是什麼」的候選；不收的情況回空（沒有問句、不收、不能讀的頻道、詞是群友名字、bot 或 webhook）。"""
+    """一般群友問的「X 是什麼」才收。"""
     guild = getattr(message, "guild", None)
     if guild is None or getattr(message.author, "bot", False) or getattr(message, "webhook_id", None):
         return []
-    asked = asked_terms(message.content)
-    if not asked or not _readable(guild, message.channel.id):
-        return []
-    channel_id, thread_id = _channel_ids(message.channel)
-    seen_on = message.created_at.astimezone(APP_TZ).date()
-    return [Sighting(term=t.term, origin="asked", seen_on=seen_on, guild_id=guild.id, channel_id=channel_id, thread_id=thread_id,
-                     message_id=message.id, author_id=message.author.id, quote=message.content)
-            for t in _not_members(asked, guild)]
+    return _sightings(guild, [_Source.message(message)], origin="asked")
 
 
 def asked_sightings_in_askai(question: str, *, guild, channel, interaction_id: int, user_id: int,
                              at: datetime) -> list[Sighting]:
-    """/askai 問題裡的「X 是什麼」：跟一般訊息一樣的條件；`message_id` 存那次指令的 id（/askai 沒有群友的訊息）。"""
-    if guild is None or channel is None:
-        return []
-    asked = asked_terms(question)
-    if not asked or not _readable(guild, channel.id):
-        return []
-    channel_id, thread_id = _channel_ids(channel)
-    return [Sighting(term=t.term, origin="askai", seen_on=at.astimezone(APP_TZ).date(), guild_id=guild.id,
-                     channel_id=channel_id, thread_id=thread_id, message_id=interaction_id, author_id=user_id, quote=question)
-            for t in _not_members(asked, guild)]
+    """指令沒有群友訊息，以指令 id 串起問句和後續的查詢結果。"""
+    return _sightings(guild, [_Source(question, channel, interaction_id, user_id, at)], origin="askai")
 
 
 def _write_sightings(sightings: list[Sighting]) -> None:
@@ -863,27 +903,27 @@ def _write_sightings(sightings: list[Sighting]) -> None:
     logger.info("夜間候選：%s（新寫 %d 筆）", "、".join(dict.fromkeys(s.term for s in sightings)), written)
 
 
-def _spawn_write(sightings: list[Sighting]) -> None:
-    if sightings:
-        spawn(asyncio.to_thread(_write_sightings, sightings), name="收夜間候選")
+def _collect(origin: str, read: Callable[[], list[Sighting]]) -> None:
+    """只有真的收到候選才開背景工作，收詞失敗也要讓原本的對話繼續。"""
+    try:
+        sightings = read()
+        if sightings:
+            spawn(asyncio.to_thread(_write_sightings, sightings), name="收夜間候選")
+    except Exception as exc:  # 邊界：一則訊息或指令的候選讀不到，略過這一則
+        logger.warning("收%s的夜間候選失敗：%s", origin, exc, exc_info=True)
 
 
 def collect_asked(message) -> None:
-    """`on_message` 叫：有候選才丟背景寫（絕大多數訊息在問句判斷就回，不開背景工作）。"""
-    try:
-        _spawn_write(asked_sightings_in_message(message))
-    except Exception as exc:  # 邊界：收候選出錯不能擋這則訊息後面的處理（插話、表情補字典）
-        logger.warning("收夜間候選失敗：%s", exc, exc_info=True)
+    _collect("一般訊息", lambda: asked_sightings_in_message(message))
+
+
+def _askai_source(interaction) -> dict:
+    return dict(guild=interaction.guild, channel=interaction.channel, interaction_id=interaction.id,
+                user_id=interaction.user.id, at=interaction.created_at)
 
 
 def collect_askai(question: str, interaction) -> None:
-    """/askai 收到問題時叫：從 interaction 拿伺服器、頻道、指令 id、發問者、時間。"""
-    try:
-        _spawn_write(asked_sightings_in_askai(
-            question, guild=interaction.guild, channel=interaction.channel, interaction_id=interaction.id,
-            user_id=interaction.user.id, at=interaction.created_at))
-    except Exception as exc:  # 邊界：收候選出錯不能擋這題回答
-        logger.warning("收 /askai 的夜間候選失敗：%s", exc, exc_info=True)
+    _collect("/askai", lambda: asked_sightings_in_askai(question, **_askai_source(interaction)))
 
 
 #: 查詢字在問「這是什麼意思、什麼梗」的記號（模型照查詢規則查不懂的詞時會加）：拿掉，詞後面黏著的也拿掉
@@ -987,21 +1027,9 @@ def lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]], messa
     """插話時琇紫查過的詞：查詢字裡每一段在她看到的群友訊息裡原樣出現的都收，各一筆，出處是那個詞對上的那一則。"""
     if guild is None or not looked:
         return []
-    humans = [m for m in messages if m is not None and not getattr(m.author, "bot", False) and getattr(m, "content", "")]
-    if not humans or collecting() is None:
-        return []
-    parts = _member_parts(guild)
-    rows: list[Sighting] = []
-    for query, top in looked:
-        for term, index in lookup_terms(query, [m.content for m in humans]):
-            source = humans[index]
-            if _names_member(term, parts) or not _readable(guild, source.channel.id):
-                continue
-            channel_id, thread_id = _channel_ids(source.channel)
-            rows.append(Sighting(term=term, origin="lookup", seen_on=source.created_at.astimezone(APP_TZ).date(),
-                                 guild_id=guild.id, channel_id=channel_id, thread_id=thread_id, message_id=source.id,
-                                 author_id=source.author.id, quote=source.content, query=query, results=top))
-    return rows
+    humans = [_Source.message(m) for m in messages if m is not None and not getattr(m.author, "bot", False)
+              and getattr(m, "content", "")]
+    return _sightings(guild, humans, origin="lookup", looked=looked)
 
 
 def askai_looked_up(web_calls: Iterable[dict], intel_calls: Iterable[dict]) -> list[tuple[str, tuple[dict[str, str], ...]]]:
@@ -1028,36 +1056,21 @@ def askai_lookup_sightings(looked: list[tuple[str, tuple[dict[str, str], ...]]],
     """/askai 這題查過的詞：查詢字裡每一段在問句裡原樣出現的都收、每個詞一筆，問意思與查事實都算（`lookup_terms`）。
     前提、頻道與名字的檢查跟問句那份一樣；查詢字裡有群友名字的也不收（交給 Hermes 的那題，搜尋在 search-mcp 那邊跑，
     紀錄裡沒有它名字檢查的結果，這裡用同一份名字片段再查一次）；`message_id` 存指令的 id。"""
-    if guild is None or channel is None or not looked or not question:
+    if not question or not looked:
         return []
-    found = [(query, top, term) for query, top in looked for term, _ in lookup_terms(query, [question])]
-    if not found or not _readable(guild, channel.id):
-        return []
-    parts = _member_parts(guild)
-    channel_id, thread_id = _channel_ids(channel)
-    return [Sighting(term=term, origin="askai", seen_on=at.astimezone(APP_TZ).date(), guild_id=guild.id,
-                     channel_id=channel_id, thread_id=thread_id, message_id=interaction_id, author_id=user_id,
-                     quote=question, query=query, results=top)
-            for query, top, term in found if not _names_member(term, parts) and not _names_member(query, parts)]
+    return _sightings(guild, [_Source(question, channel, interaction_id, user_id, at)], origin="askai", looked=looked)
 
 
 def collect_askai_lookups(question: str, interaction, *, web_calls, intel_calls) -> None:
     """/askai 生成完叫（高階沒答改用本地時兩次都叫，同一個詞只記一次）：有候選才丟背景寫。問句本身是「X 是什麼」時
     開頭已經記了一列，這筆把查詢字與前幾筆補進那列（`KnowledgeStore.add_sightings`）。"""
-    try:
-        _spawn_write(askai_lookup_sightings(
-            askai_looked_up(web_calls, intel_calls), question, guild=interaction.guild, channel=interaction.channel,
-            interaction_id=interaction.id, user_id=interaction.user.id, at=interaction.created_at))
-    except Exception as exc:  # 邊界：收候選出錯不能擋這題回答
-        logger.warning("收 /askai 查詢的夜間候選失敗：%s", exc, exc_info=True)
+    _collect("/askai 查詢", lambda: askai_lookup_sightings(
+        askai_looked_up(web_calls, intel_calls), question, **_askai_source(interaction)))
 
 
 def collect_lookups(looked, messages, *, guild) -> None:
-    """插話生成完叫（不管有沒有開口）：有候選才丟背景寫。"""
-    try:
-        _spawn_write(lookup_sightings(looked, messages, guild=guild))
-    except Exception as exc:  # 邊界：收候選出錯不能擋這次插話
-        logger.warning("收插話查詢的夜間候選失敗：%s", exc, exc_info=True)
+    """插話生成完叫（不管有沒有開口）。"""
+    _collect("插話查詢", lambda: lookup_sightings(looked, messages, guild=guild))
 
 
 def slang_sightings(evidence: dict[str, dict[str, list[str]]], rows: dict[str, dict], *, guild) -> list[Sighting]:
@@ -1093,14 +1106,15 @@ def slang_sightings(evidence: dict[str, dict[str, list[str]]], rows: dict[str, d
     return out
 
 
-def collect_slang(guild, member_names) -> int:
+def collect_slang(guild, member_names, evidence=None) -> int:
     """群內流行語寫成候選，回新寫進幾筆；不收（開關關著、清單沒設）回 0。同步、讀寫資料庫，呼叫端丟執行緒。"""
     if guild is None or collecting() is None:
         return 0
     from llm.persona.agent.publish import guild_group_slang_evidence
     from llm.storage.raw_message_store import messages_by_id
 
-    evidence = guild_group_slang_evidence(guild.id, member_names)
+    if evidence is None:  # 發布略過或未完成才補算，空的結果也要沿用
+        evidence = guild_group_slang_evidence(guild.id, member_names)
     if not evidence:
         return 0
     rows = messages_by_id({mid for who in evidence.values() for ids in who.values() for mid in ids})
@@ -1429,6 +1443,15 @@ def page_from_web(page) -> Page:
     return Page(title + body, "", page.url, _WHITESPACE.sub(" ", plain).strip()[:_READABLE_CHARS])
 
 
+def _quote_problem(text: str, needles: list[str], quote: str, min_chars: int, label: str) -> str:
+    """頁面和搜尋摘要都要同時含有詞與足夠長的引文。兩邊的文字都已去除空白。"""
+    if not any(_squash(n) in text for n in needles):
+        return f"{label}裡沒有這個詞"
+    if not quote_found(quote, text, min_chars):
+        return f"引文對不上{label}"
+    return ""
+
+
 def check_web(item: NightItem, *, needles: Iterable[str], pages: dict[str, Page], member_urls: set[str],
               min_chars: int) -> list[Check]:
     """網頁佐證：那一頁（`pages`，照網址先抓好）抓得到、有內文、有這個詞，引文夠長的每一段都在頁面裡。群友自己在工作包的
@@ -1442,12 +1465,9 @@ def check_web(item: NightItem, *, needles: Iterable[str], pages: dict[str, Page]
                     or (bool(page.final_url) and url_key(page.final_url) in member_urls), via="page")
         if not page.text:
             checks.append(Check(False, page.note or "抓不到", **base))
-        elif not any(_squash(n) in page.text for n in needles):     # 頁面已經去掉空白，不看字界
-            checks.append(Check(False, "頁面裡沒有這個詞", **base))
-        elif not quote_found(ev.quote, page.text, min_chars):
-            checks.append(Check(False, "引文對不上頁面", **base))
         else:
-            checks.append(Check(True, **base))
+            problem = _quote_problem(page.text, needles, ev.quote, min_chars, "頁面")
+            checks.append(Check(not problem, problem, **base))
     return checks
 
 
@@ -1472,10 +1492,9 @@ def check_snippets(checks: list[Check], *, needles: Iterable[str], pages: dict[s
             out.append(replace(check, note=f"{check.note}；搜尋結果裡也沒有這一頁"))
             continue
         text = _squash(hit.title or "") + _squash(hit.snippet or "")
-        if not any(_squash(n) in text for n in needles):
-            out.append(replace(check, note=f"{check.note}；搜尋摘要裡沒有這個詞"))
-        elif not quote_found(check.quote, text, min_chars):
-            out.append(replace(check, note=f"{check.note}；引文對不上搜尋摘要"))
+        problem = _quote_problem(text, needles, check.quote, min_chars, "搜尋摘要")
+        if problem:
+            out.append(replace(check, note=f"{check.note}；{problem}"))
         else:
             original = "\n".join(x for x in (hit.title, hit.snippet) if x)[:_HARD_QUOTE]
             out.append(replace(check, ok=True, note=f"照搜尋摘要核對（{today:%Y-%m-%d}）", via="snippet",
@@ -1489,8 +1508,6 @@ async def _snippet_fallback(deps: NightDeps, term: PackTerm, checks: list[Check]
     兩次搜尋之間隔 `news_query_gap_seconds`（`searches["done"]` 數這一批搜了幾次）：連打會被搜尋引擎擋。查過了、搜尋
     結果裡沒有那一頁，是這幾則沒過；這次沒查成（`search_failure` 有原因：search-mcp 沒回，或 SearXNG 壞了）記進
     `searches["failed"]`，這一批之後都不再搜，由 `verify_items` 把這一項標成沒查成。"""
-    from llm.retrievers.intel.client import search_failure
-
     s = deps.settings
     todo = [c for c in checks if not c.ok and c.url and (page := pages.get(c.url)) is not None and page.unreadable]
     if not todo:
@@ -1501,12 +1518,11 @@ async def _snippet_fallback(deps: NightDeps, term: PackTerm, checks: list[Check]
         if searches.get("failed"):
             searches["failed"] += 1
             break
-        if searches.get("done"):
-            await _sleep(s.news_query_gap_seconds)
+        await _search_gap(s, searches.get("done", 0))
         searches["done"] = searches.get("done", 0) + 1
-        outcome = await _search_web(query)
-        failure = search_failure(outcome)
-        if failure:
+        try:
+            outcome = await _search_web(query)
+        except _SearchDown as failure:
             logger.warning("夜間資料庫：重搜摘要沒查成（%s），這一批不再搜", failure)
             searches["failed"] = 1
             break
@@ -1631,6 +1647,7 @@ class RoundOutcome:
     usd: float = 0.0
     left_over: int = 0
     run_id: Optional[int] = None
+    written: int = 0
 
 
 _OUTCOMES: dict[str, RoundOutcome] = {}
@@ -1725,22 +1742,23 @@ async def _job_usage(job_id: str):
         return None
 
 
+def provider_enabled(provider: str) -> bool:
+    """手動查證、排程與本地補寫遵守同一個供應商開關。"""
+    if provider == "claude":
+        from services import llm_service
+        return llm_service.claude_ready_kind() is None
+    return provider == "openai" and switches.current().openai_mode == "on"
+
+
 def _not_ready(provider: str, model: str) -> Optional[str]:
     """晚上、早上開跑前：能不能送線上模型（總開關）、夜間工作區的金鑰、Hermes 的轉送與 API 金鑰。可以回 None。
     不看「最近連不連得上」：那份只有乾爹工作區會記，看它會讓夜間白停一晚；真的連不上時那一批會失敗、記下種類。"""
-    from services import llm_service
     from sys_settings.hermes_settings import HermesSettings
     from sys_settings.llm_settings import ClaudeSettings, OpenAISettings
 
-    if provider == "openai":
-        if switches.current().openai_mode != "on":
-            return "claude_off"
-        keys = OpenAISettings()
-    else:
-        kind = llm_service.claude_ready_kind()
-        if kind is not None:
-            return kind
-        keys = ClaudeSettings()
+    if not provider_enabled(provider):
+        return "provider_off"
+    keys = OpenAISettings() if provider == "openai" else ClaudeSettings()
     if not keys.nightly_api_key:
         return "no_nightly_key"
     if not model:
@@ -1758,10 +1776,23 @@ def _messages_by_id(ids) -> dict[str, dict]:
     return messages_by_id(ids)
 
 
-async def _search_web(query: str):
-    """夜間核對網頁佐證時重搜摘要：請 search-mcp 查（SearXNG；不帶號碼牌，不接 Claude 網搜備援、不花錢）。"""
-    from llm.retrievers.intel.client import remote_search_web
-    return await remote_search_web(query)
+class _SearchDown(Exception):
+    """搜尋服務沒有完成查詢，跟查過但沒有結果分開處理。"""
+
+
+async def _search_web(query: str, *, search=None, **route):
+    """新聞、佐證重搜和本地補寫都請 search-mcp 查，不帶付費備援的號碼牌。"""
+    from llm.retrievers.intel.client import remote_search_web, search_failure
+    result = await (search or remote_search_web)(query, **route)
+    failure = search_failure(result)
+    if failure:
+        raise _SearchDown(failure)
+    return result
+
+
+async def _search_gap(settings, previous: int) -> None:
+    if previous:
+        await _sleep(settings.news_query_gap_seconds)
 
 
 def _earliest_mention(term: str) -> dict[str, str]:
@@ -1840,6 +1871,7 @@ class PackTerm:
     lookups: list[tuple[str, tuple[dict, ...]]] = field(default_factory=list)
     draft: Optional[Draft] = None
     due: Optional[DueSense] = None
+    sample_ids: list[int] = field(default_factory=list)
 
     @property
     def needles(self) -> list[str]:
@@ -1930,6 +1962,7 @@ async def build_pack(entries: list[tuple[str, Any]], samples: dict[str, list[Can
                 text = _clean(sample.quote)
                 if _has_needle(text, needles):
                     term.questions.append((sample.seen_on, text))
+                    term.sample_ids.append(sample.id)
                 else:
                     pack.drop("no_term")
                 continue
@@ -1948,6 +1981,7 @@ async def build_pack(entries: list[tuple[str, Any]], samples: dict[str, list[Can
                 pack.drop("no_term")
                 continue
             counters["m"] += 1
+            term.sample_ids.append(sample.id)
             author = row.get("author_id")
             term.messages.append(PackMessage(ref=f"m{counters['m']}", message_id=int(sample.message_id),
                                              author_id=int(author) if author not in (None, "") else None,
@@ -2096,11 +2130,11 @@ def _skip(kind: str, now: datetime, note: str) -> RoundOutcome:
     """沒跑（開關或總開關是群主關的）：不寫執行紀錄，只記在記憶體。"""
     outcome = RoundOutcome(kind, "skipped", now, note=note)
     _OUTCOMES[kind] = outcome
-    logger.info("夜間資料庫：%s那輪沒跑：%s", _KIND_WORD.get(kind, kind), note)
+    logger.info("夜間資料庫：%s那輪沒跑：%s", RUN_LABELS.get(kind, kind), note)
     return outcome
 
 
-_KIND_WORD = {"evening": "晚上", "morning": "早上", "local": "本地補寫"}
+RUN_LABELS = {"evening": "晚上", "morning": "早上", "local": "本地補寫／試跑"}
 
 
 def _has_alert(key: str) -> bool:
@@ -2110,7 +2144,7 @@ def _has_alert(key: str) -> bool:
 def _report(outcome: RoundOutcome) -> None:
     """結果記在記憶體；失敗私訊群主（同一把一小時一次），之前失敗過、這次好了就補一行恢復。"""
     _OUTCOMES[outcome.kind] = outcome
-    word = _KIND_WORD.get(outcome.kind, outcome.kind)
+    word = RUN_LABELS.get(outcome.kind, outcome.kind)
     if outcome.status == "failed":
         owner_alerts.emit(ALERT_KIND, outcome.kind, f"📚 夜間資料庫{word}那輪失敗（{outcome.failure}）：{outcome.note}"[:500])
     elif _has_alert(outcome.kind):
@@ -2137,15 +2171,53 @@ async def write_mode(deps: NightDeps, mode: str) -> tuple[str, Optional[str]]:
 
 async def _finish(deps: NightDeps, outcome: RoundOutcome, detail: dict, **fields) -> RoundOutcome:
     """寫執行紀錄的結尾、記在記憶體、通知。執行紀錄寫不進去只記一行（記憶體那份照樣更新）。"""
+    outcome.written = fields.get("written", 0)
     detail["failure"] = outcome.failure
     detail["left_over"] = outcome.left_over
     try:
         await asyncio.to_thread(deps.store.finish_run, outcome.run_id, status=outcome.status, note=outcome.note[:500],
                                 usd=round(outcome.usd, 6), detail=detail, **fields)
     except KnowledgeStoreError as exc:
-        logger.warning("夜間資料庫：%s那輪的結果寫不進執行紀錄：%s", _KIND_WORD.get(outcome.kind), exc)
+        logger.warning("夜間資料庫：%s那輪的結果寫不進執行紀錄：%s", RUN_LABELS.get(outcome.kind), exc)
     _report(outcome)
     return outcome
+
+
+async def _recorded_round(kind: str, target, deps: NightDeps, body, detail: dict, **kwargs) -> RoundOutcome:
+    """三種工作都先確認本輪可否寫入。已開的紀錄在成功或失敗時收尾，取消留給重啟恢復。"""
+    now = deps.now()
+    current = switches.current()
+    if current.knowledge_mode not in ("dry_run", "on"):
+        return _skip(kind, now, "knowledge_mode 關著")
+    blocked = None if kind == "local" else _not_ready(deps.provider, deps.settings.model)
+    if blocked == "provider_off":
+        return _skip(kind, now, "線上模型的總開關關著")
+    if kind == "local" and detail.get("reason") == "compare":
+        mode, detail["mode_note"] = "dry_run", "同題試跑只記結果"
+    else:
+        mode, detail["mode_note"] = await write_mode(deps, current.knowledge_mode)
+    run_id = await asyncio.to_thread(deps.store.start_run, kind, mode=mode)
+    outcome = RoundOutcome(kind, "running", now, mode=mode, run_id=run_id)
+    try:
+        if blocked:
+            outcome.status, outcome.failure = "failed", blocked
+            outcome.note = f"線上模型或 Hermes 用不了（{blocked}）"
+            return await _finish(deps, outcome, detail)
+        return await body(target, deps, outcome, detail, **kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # 邊界：一輪失敗要留下原因、通知群主，後續排程仍可執行
+        logger.exception("夜間資料庫：%s出錯 run=%s", RUN_LABELS[kind], run_id)
+        outcome.status, outcome.failure, outcome.note = "failed", "error", f"出錯：{type(exc).__name__}: {exc}"[:300]
+        return await _finish(deps, outcome, detail)
+
+
+def _job_seconds(deps: NightDeps, deadline: datetime) -> float:
+    """早晚送 Hermes 前都留出收尾時間，收新聞或等候已用掉時段就不再開付費工作。"""
+    left = (deadline - deps.now()).total_seconds()
+    if left < deps.settings.window_tail_seconds:
+        return 0
+    return max(0, min(deps.settings.job_max_seconds, left - 30))
 
 
 # ── 晚上 ──
@@ -2169,6 +2241,15 @@ class Verdict:
     def unchecked(self) -> bool:
         """這一項沒有結論：重搜摘要沒查成、又沒升（升了代表別的佐證就夠，照常寫）。"""
         return self.search_failed and not self.promote
+
+    def sense(self, *, model: str, source: str, event_id: Optional[int] = None) -> Sense:
+        item = self.item
+        return Sense(term_id=0, category=item.category, meaning=item.meaning.strip(), group_usage=item.group_usage.strip(),
+                     source=source, author=model, first_seen=self.first_seen, event_date=item.event_date,
+                     active_from=item.active_from, active_to=item.active_to, event_id=event_id)
+
+    def evidence(self, *, verified_only: bool = False) -> list[Evidence]:
+        return [c.evidence() for c in (*self.web, *self.messages) if c.ok or not verified_only]
 
     def summary(self) -> dict[str, Any]:
         """執行紀錄裡記的一項：詞、結論、解釋、核對結果、會不會升與理由（不記引文、不記群友訊息）。"""
@@ -2342,26 +2423,39 @@ def check_outcome(verdict: Verdict) -> str:
     return "not_worth" if item.decision == "skip" and item.skip_kind == "not_worth" else "not_found"
 
 
+def _add_aliases(store, term_id: int, item: NightItem) -> None:
+    for alias in item.aliases:
+        store.add_alias(term_id, alias)
+
+
+def _write_new_term(store, verdict: Verdict, sense: Sense) -> str:
+    """本地和線上沿用同一份詞義與佐證格式。只有通過線上查證的新詞能升級。"""
+    term, item = verdict.term.term, verdict.item
+    existing = store.find_term(term)
+    if existing is not None and existing.source == "manual":
+        return "manual"
+    term_id = store.upsert_term(term, kind=item.kind, source=sense.source)
+    _add_aliases(store, term_id, item)
+    promote = sense.source == "nightly" and verdict.promote
+    store.write_sense(replace(sense, term_id=term_id), verdict.evidence(), promote=promote)
+    return "promoted" if promote else "drafted"
+
+
 def write_verdict(store, verdict: Verdict, *, model: str, event_ids: dict[str, Optional[int]], today: date) -> str:
     """寫入模式：通過的照升級那條升（先寫待確認、寫佐證再改可信，升級時間才記得上）；本地草稿重查通過走 `confirm_draft`、
     沒過就退役。到期重查：意思沒變的刷新驗證時間、加新佐證；意思變了的寫一條新的（今天起），舊的那條記到昨天結束、
     還是可信（`supersede_sense`，當歷史）；沒過的詞義不動、記下重查過了（隔幾天才再排）。手寫的詞永遠不動。回這一項
     做了什麼（給紀錄）。同步。"""
     item, term = verdict.item, verdict.term
-    evidence = [c.evidence() for c in (*verdict.web, *verdict.messages)]
-    sense = Sense(term_id=0, category=item.category, meaning=item.meaning.strip(), group_usage=item.group_usage.strip(),
-                  author=model, first_seen=verdict.first_seen, event_date=item.event_date, active_from=item.active_from,
-                  active_to=item.active_to, event_id=event_ids.get(item.event_ref or ""))
+    sense = verdict.sense(model=model, source="nightly", event_id=event_ids.get(item.event_ref or ""))
     ok = verdict.promote and item.decision == "write"
     if term.draft is not None:
         draft = term.draft
         if not ok:
-            store.set_sense_status(draft.sense_id, "retired", actor="nightly")
-            return "retired"
-        if not store.confirm_draft(draft.sense_id, replace(sense, term_id=draft.term_id), evidence, promote=True):
+            return "retired" if store.retire_draft(draft.sense_id) else "gone"
+        if not store.confirm_draft(draft.sense_id, replace(sense, term_id=draft.term_id), verdict.evidence(), promote=True):
             return "gone"
-        for alias in item.aliases:
-            store.add_alias(draft.term_id, alias)
+        _add_aliases(store, draft.term_id, item)
         return "promoted"
     if term.due is not None:
         due = term.due
@@ -2373,48 +2467,54 @@ def write_verdict(store, verdict: Verdict, *, model: str, event_ids: dict[str, O
             if existing is not None and existing.source == "manual":
                 return "manual"
             # 舊的記到昨天：白天照日期挑，同一天只會有一條有效
-            new_id = store.supersede_sense(due.sense_id, replace(sense, term_id=due.term_id, active_from=today), evidence,
-                                           ends_on=today - timedelta(days=1))
+            new_id = store.supersede_sense(due.sense_id, replace(sense, term_id=due.term_id, active_from=today),
+                                           verdict.evidence(), ends_on=today - timedelta(days=1))
             if new_id is None:
                 return "gone"
-            for alias in item.aliases:
-                store.add_alias(due.term_id, alias)
+            _add_aliases(store, due.term_id, item)
             return "changed"
-        for check in (*verdict.web, *verdict.messages):
-            if check.ok:
-                store.add_evidence(check.evidence(term.due.sense_id))
-        store.set_sense_status(term.due.sense_id, "trusted", actor="nightly")
-        return "refreshed"
-    if not ok:
-        return "not_written"
-    existing = store.find_term(term.term)
-    if existing is not None and existing.source == "manual":
-        return "manual"
-    term_id = store.upsert_term(term.term, kind=item.kind, source="nightly")
-    for alias in item.aliases:
-        store.add_alias(term_id, alias)
-    store.write_sense(replace(sense, term_id=term_id), evidence, promote=True)
-    return "promoted"
+        # 重查中可能已被退回，只有仍然可信的那一條才能補佐證與更新驗證時間。
+        return "refreshed" if store.refresh_sense(due.sense_id, verdict.evidence(verified_only=True)) else "gone"
+    return _write_new_term(store, verdict, sense) if ok else "not_written"
 
 
-async def _evening_events(deps: NightDeps, mode: str, today: date) -> tuple[list[tuple[str, dict]], dict[str, Optional[int]]]:
-    """近幾天的事件（e 代號）：寫入模式讀事件表；照跑不寫時事件沒寫進表，改用前幾天早上那輪記下的。"""
-    since = today - timedelta(days=deps.settings.evening_event_days)
-    found: list[dict] = []
-    ids: list[Optional[int]] = []
+def write_draft(store, verdict: Verdict, *, model: str) -> str:
+    """本地草稿保留核對結果，等下一晚重查才決定是否升級。"""
+    return _write_new_term(store, verdict, verdict.sense(model=model, source="local"))
+
+
+async def _recent_events(deps: NightDeps, mode: str, today: date, *,
+                         days: int) -> tuple[list[tuple[str, dict]], dict[str, Optional[int]]]:
+    """早上合併新聞、晚上連結詞義共用最近的事件。照跑不寫時沿用晨間紀錄，沒有正式事件編號。"""
+    since = today - timedelta(days=days)
+    rows: list[tuple[dict, Optional[int]]] = []
     if mode == "on":
         for event in await asyncio.to_thread(deps.store.events_between, since, today):
-            found.append({"date": str(event.event_date), "title": event.title, "summary": event.summary})
-            ids.append(event.id)
+            rows.append(({"date": str(event.event_date), "title": event.title, "summary": event.summary}, event.id))
     else:
         start = datetime.combine(since, datetime.min.time(), tzinfo=APP_TZ)
         for run in await asyncio.to_thread(deps.store.runs_since, start, kinds=("morning",), detail=True):
             for event in (run.get("detail") or {}).get("events") or []:
                 if isinstance(event, dict) and event.get("title"):
-                    found.append(event)
-                    ids.append(None)
-    refs = [(f"e{n}", event) for n, event in enumerate(found[-30:], start=1)]
-    return refs, {ref: ids[len(found) - len(refs) + n] for n, (ref, _event) in enumerate(refs)}
+                    rows.append((event, None))
+    events, ids = [], {}
+    for n, (data, event_id) in enumerate(rows[-30:], start=1):
+        ref = f"e{n}"
+        events.append((ref, data))
+        ids[ref] = event_id
+    return events, ids
+
+
+async def _term_pack(store, entries, *, guild, excluded: set[int], per_term: int, detail: dict) -> tuple[Pack, list[str]]:
+    """新詞自帶樣本，草稿與舊詞再回資料庫補樣本。兩種模型送出前都要重讀原文並排除群友名字。"""
+    samples = {entry.term_key: list(entry.samples)[:per_term] for prefix, entry in entries if prefix == "c"}
+    keys = [entry.term.lower() for prefix, entry in entries if prefix != "c"]
+    if keys:
+        samples.update(await asyncio.to_thread(store.samples_for, keys, limit=per_term))
+    parts = await asyncio.to_thread(_member_parts, guild)
+    pack = await build_pack(entries, samples, guild=guild, excluded=excluded, member_parts=parts, per_term=per_term)
+    detail["drops"], detail["emptied"] = pack.drops, pack.emptied
+    return pack, parts
 
 
 async def run_evening(bot, *, deps: Optional[NightDeps] = None, deadline: Optional[datetime] = None) -> RoundOutcome:
@@ -2425,37 +2525,18 @@ async def run_evening(bot, *, deps: Optional[NightDeps] = None, deadline: Option
 
 
 async def _evening(bot, deps: NightDeps, deadline: datetime) -> RoundOutcome:
-    s, store = deps.settings, deps.store
-    now = deps.now()
     excluded = collecting()
     if excluded is None:
-        return _skip("evening", now, "knowledge_mode 關著，或還沒設夜間不讀的頻道")
-    blocked = _not_ready(deps.provider, s.model)
-    if blocked == "claude_off":
-        return _skip("evening", now, "線上模型的總開關關著")
-    mode, mode_note = await write_mode(deps, switches.current().knowledge_mode)
-    run_id = await asyncio.to_thread(store.start_run, "evening", mode=mode)
-    outcome = RoundOutcome("evening", "running", now, mode=mode, run_id=run_id)
-    detail: dict[str, Any] = {"mode_note": mode_note, "items": [], "batches": []}
-    try:
-        return await _evening_body(bot, deps, outcome, detail, excluded=excluded, blocked=blocked, deadline=deadline)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # 邊界：一輪做壞了要記失敗、私訊群主，不讓這一輪一直標著跑中
-        logger.exception("夜間資料庫：晚上那輪出錯 run=%s", run_id)
-        outcome.status, outcome.failure, outcome.note = "failed", "error", f"出錯：{type(exc).__name__}: {exc}"[:300]
-        return await _finish(deps, outcome, detail)
+        return _skip("evening", deps.now(), "knowledge_mode 關著，或還沒設夜間不讀的頻道")
+    return await _recorded_round("evening", bot, deps, _evening_body, {"items": [], "batches": []},
+                                 excluded=excluded, deadline=deadline)
 
 
 async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dict, *, excluded: set[int],
-                        blocked: Optional[str], deadline: datetime) -> RoundOutcome:
+                        deadline: datetime) -> RoundOutcome:
     s, store = deps.settings, deps.store
-    now = deps.now()
+    now = outcome.at
     today = now.date()
-    if blocked:
-        outcome.status, outcome.failure = "failed", blocked
-        outcome.note = f"線上模型或 Hermes 用不了（{blocked}）"
-        return await _finish(deps, outcome, detail)
     from utils.discord_members import main_guild
 
     # 群內用語的佐證只算主伺服器的訊息：別的伺服器的梗不該帶進這裡的對話
@@ -2464,6 +2545,9 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         outcome.status, outcome.failure, outcome.note = "failed", "no_main_guild", "找不到群主的伺服器（OWNER_ID）"
         return await _finish(deps, outcome, detail)
     mode = outcome.mode
+    compare = getattr(switches.current(), "knowledge_local_compare_mode", "off") == "on"
+    if compare:
+        detail["provider"] = deps.provider
     base = await _candidates(deps, mode=mode, days=s.candidate_days, limit=s.rich_terms_per_night,
                              samples=s.rich_samples_per_term)
     drafts = await asyncio.to_thread(store.pending_drafts, limit=s.rich_terms_per_night) if mode == "on" else []
@@ -2489,13 +2573,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         outcome.note = f"今天的錢不夠一批（剩 ${money:.2f}），{len(entries)} 個詞留到下一晚"
         _budget_alert(outcome)
         return await _finish(deps, outcome, detail, candidates=len(entries), model=quality.model)
-    keys = [entry.term.lower() for prefix, entry in entries if prefix != "c"]
-    samples = {c.term_key: list(c.samples)[:quality.samples] for c in chosen}
-    if keys:
-        samples.update(await asyncio.to_thread(store.samples_for, keys, limit=quality.samples))
-    parts = await asyncio.to_thread(_member_parts, guild)
-    pack = await build_pack(entries, samples, guild=guild, excluded=excluded, member_parts=parts, per_term=quality.samples)
-    detail["drops"], detail["emptied"] = pack.drops, pack.emptied
+    pack, parts = await _term_pack(store, entries, guild=guild, excluded=excluded, per_term=quality.samples, detail=detail)
     for named in pack.named:
         # 寫法是群友的名字：跟「指某一位群友」一樣算不用寫
         await asyncio.to_thread(store.mark_checked, [named.term_key], outcome.run_id, up_to_id=named.last_id,
@@ -2503,7 +2581,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
     if not pack.terms:
         outcome.status, outcome.note = "done", f"樣本都濾掉了（{pack.emptied} 個詞這一晚不送）"
         return await _finish(deps, outcome, detail, candidates=len(entries), model=quality.model)
-    events, event_ids = await _evening_events(deps, mode, today)
+    events, event_ids = await _recent_events(deps, mode, today, days=s.evening_event_days)
     instructions = hot_files.read_text(NIGHT_JOB_PATH, label="夜間資料庫晚上的工作說明")
     totals = {"checked": 0, "written": 0, "input_tokens": 0, "output_tokens": 0}
     pages: dict[str, Page] = {}
@@ -2513,12 +2591,12 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
     failures: list[str] = []
     while remaining:
         batch, remaining_after = remaining[:s.terms_per_batch], remaining[s.terms_per_batch:]
-        left_seconds = (deadline - deps.now()).total_seconds()
-        if left_seconds < s.window_tail_seconds:
+        left = max(0.0, await _spendable(deps.provider) - s.morning_usd)
+        seconds = _job_seconds(deps, deadline)
+        if not seconds:
             outcome.left_over = len(remaining)
             outcome.note = f"時段快結束了，{len(remaining)} 個詞留到下一晚"
             break
-        left = max(0.0, await _spendable(deps.provider) - s.morning_usd)
         # 照詞數分到的不到一批的下限、但剩的還夠一批時給下限：不然詞一多，錢明明夠查一兩批，一批都不送
         budget = min(left, max(s.min_batch_usd, left * len(batch) / len(remaining)))
         if left < s.min_batch_usd:
@@ -2530,7 +2608,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
         job_id = job_id_for("nightly", outcome.run_id, batch_no)
         text = night_package(batch, now=deps.now(), quality=quality, settings=s, events=events)
         result, spent, usage = await run_job(deps, job_id=job_id, feature=FEATURE_EVENING, model=quality.model,
-                                             budget=round(budget, 4), max_seconds=min(s.job_max_seconds, left_seconds - 30),
+                                             budget=round(budget, 4), max_seconds=seconds,
                                              text=text, instructions=instructions, wrap_up=NIGHT_WRAP_UP,
                                              effort=quality.effort)
         outcome.usd += spent
@@ -2550,6 +2628,9 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                 summary["unchecked"] = "重搜摘要沒查成"
                 detail["items"].append(summary)
                 continue
+            if compare and verdict.term.ref.startswith("c"):
+                summary["comparison_input"] = _comparison_input(verdict.term)
+                summary["model"] = quality.model
             if mode == "on":
                 summary["written"] = await asyncio.to_thread(write_verdict, store, verdict, model=quality.model,
                                                              event_ids=event_ids, today=today)
@@ -2703,30 +2784,19 @@ _CRAWLER_SECONDS = 60.0
 NEWS_NOT_SEARCHED = "新聞搜尋沒查成"
 
 
-class _SearchDown(Exception):
-    """本地補寫查網路時這次沒查成（原因是 `search_failure` 回的那句）：這個詞不寫，這一輪剩下的也不再試。"""
-
-
 async def collect_news(bot, *, settings, search=None, crawlers=None) -> tuple[list[NewsItem], dict[str, int]]:
     """新聞搜尋（請 search-mcp 查 SearXNG 的新聞類，不接 Claude 網搜備援；每條之間隔 `news_query_gap_seconds`：連打會讓
     搜尋引擎把這台擋掉、白天也查不到）加上現有的爬蟲；每個來源最多 `per_source_items` 則、網址重複的只留第一則。
     回（新聞, 每個來源收到幾則）。這次沒查成（`search_failure` 有原因：search-mcp 沒回，或 SearXNG 壞了）就不再查剩下的，
     沒查的條數記在 `NEWS_NOT_SEARCHED`；查過了、0 則是那一條今天沒新聞，照樣查下一條。"""
-    from llm.retrievers.intel.client import search_failure
-
     s = settings
-    if search is None:
-        from llm.retrievers.intel.client import remote_search_web as search
-    from sys_settings.llm_settings import AskAIWebSettings
-
     found: list[NewsItem] = []
     counts: dict[str, int] = {}
     for n, query in enumerate(s.news_queries):
-        if n:
-            await _sleep(s.news_query_gap_seconds)
-        outcome = await search(query, settings=AskAIWebSettings(), categories="news", time_range="day")
-        failure = search_failure(outcome)
-        if failure:
+        await _search_gap(s, n)
+        try:
+            outcome = await _search_web(query, search=search, categories="news", time_range="day")
+        except _SearchDown as failure:
             logger.warning("夜間資料庫：早上的新聞搜尋沒查成（%s），剩下 %d 條不查", failure, len(s.news_queries) - n)
             counts[NEWS_NOT_SEARCHED] = len(s.news_queries) - n
             break
@@ -2815,21 +2885,6 @@ def write_event(store, event: MorningEvent, *, items: dict[str, NewsItem], entit
     return "added"
 
 
-async def _morning_events(deps: NightDeps, mode: str, today: date) -> tuple[list[tuple[str, dict]], dict[str, Optional[int]]]:
-    """近幾天的事件（給早上併同一件事）：寫入模式讀事件表；照跑不寫時用前幾天早上那輪記下的。"""
-    since = today - timedelta(days=deps.settings.morning_event_days)
-    if mode == "on":
-        events = await asyncio.to_thread(deps.store.events_between, since, today)
-        refs = [(f"e{n}", {"date": str(e.event_date), "title": e.title, "summary": e.summary})
-                for n, e in enumerate(events[-30:], start=1)]
-        return refs, {f"e{n}": e.id for n, e in enumerate(events[-30:], start=1)}
-    start = datetime.combine(since, datetime.min.time(), tzinfo=APP_TZ)
-    found = [event for run in await asyncio.to_thread(deps.store.runs_since, start, kinds=("morning",), detail=True)
-             for event in (run.get("detail") or {}).get("events") or [] if isinstance(event, dict) and event.get("title")]
-    refs = [(f"e{n}", event) for n, event in enumerate(found[-30:], start=1)]
-    return refs, {ref: None for ref, _event in refs}
-
-
 async def run_morning(bot, *, deps: Optional[NightDeps] = None, deadline: Optional[datetime] = None,
                       search=None, crawlers=None) -> RoundOutcome:
     """早上那輪：收新聞、交一件 Hermes 整理成事件、驗證、寫回或只記紀錄。開跑前檢查、錢、紀錄、鎖、通知都跟晚上同一套。"""
@@ -2838,88 +2893,79 @@ async def run_morning(bot, *, deps: Optional[NightDeps] = None, deadline: Option
         return await _morning(bot, deps, deadline or deps.now() + timedelta(hours=1), search=search, crawlers=crawlers)
 
 
-async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers) -> RoundOutcome:
-    store, s = deps.store, deps.settings
-    now = deps.now()
-    if switches.current().knowledge_mode not in ("dry_run", "on"):
-        return _skip("morning", now, "knowledge_mode 關著")
-    blocked = _not_ready(deps.provider, s.model)
-    if blocked == "claude_off":
-        return _skip("morning", now, "線上模型的總開關關著")
-    mode, mode_note = await write_mode(deps, switches.current().knowledge_mode)
-    run_id = await asyncio.to_thread(store.start_run, "morning", mode=mode)
-    outcome = RoundOutcome("morning", "running", now, mode=mode, run_id=run_id)
-    detail: dict[str, Any] = {"mode_note": mode_note, "events": [], "rejected": []}
-    try:
-        if blocked:
-            outcome.status, outcome.failure, outcome.note = "failed", blocked, f"線上模型或 Hermes 用不了（{blocked}）"
-            return await _finish(deps, outcome, detail)
-        items, counts = await collect_news(bot, settings=s, search=search, crawlers=crawlers)
-        detail["sources"] = counts
-        if not items:
-            outcome.status = "done"
-            outcome.note = "沒有收到新聞" + ("（新聞搜尋沒查成）" if counts.get(NEWS_NOT_SEARCHED) else "")
-            return await _finish(deps, outcome, detail, candidates=0)
-        budget = min(s.morning_usd, await _spendable(deps.provider))
-        if budget < s.min_batch_usd:
-            outcome.status, outcome.failure = "done", "money"
-            outcome.note = f"今天的錢不夠整理新聞（剩 ${budget:.2f}）"
-            _budget_alert(outcome)
-            return await _finish(deps, outcome, detail, candidates=len(items))
-        events, event_ids = await _morning_events(deps, mode, now.date())
-        text = morning_package(items, now=now, settings=s, events=events)
-        job_id = job_id_for("morning", run_id)
-        result, spent, usage = await run_job(
-            deps, job_id=job_id, feature=FEATURE_MORNING, model=s.model, budget=round(budget, 4),
-            max_seconds=max(60.0, min(s.job_max_seconds, (deadline - deps.now()).total_seconds() - 30)), text=text,
-            instructions=hot_files.read_text(MORNING_JOB_PATH, label="夜間資料庫早上的工作說明"), wrap_up=MORNING_WRAP_UP,
-            effort=s.reasoning_effort)
-        outcome.usd = spent
-        by_ref = {item.ref: item for item in items}
-        parsed = (parse_morning_events(result.output, by_ref, event_ids) if result.status == "completed"
-                  else Parsed([], 0, False))
-        from utils.discord_members import main_guild
+async def _morning(bot, deps: NightDeps, deadline: datetime, *, search=None, crawlers=None) -> RoundOutcome:
+    return await _recorded_round("morning", bot, deps, _morning_body, {"events": [], "rejected": []},
+                                 deadline=deadline, search=search, crawlers=crawlers)
 
-        guild = main_guild(bot)
-        parts = await asyncio.to_thread(_member_parts, guild) if guild is not None else list(exported_name_parts() or ())
-        written = 0
-        for event in parsed.items:
-            problems = event_problems(event, by_ref, today=now.date(), member_parts=parts, settings=s)
-            entities = _clean_entities(event, parts)
-            summary = {"date": str(event.event_date), "title": event.title, "summary": event.summary,
-                       "category": event.category, "sources": [by_ref[ref].url for ref in event.sources],
-                       "entities": [name for name, _aliases in entities], "same_as": event.same_as, "problems": problems}
-            if problems:
-                detail["rejected"].append(summary)
-                continue
-            if mode == "on":
-                summary["written"] = await asyncio.to_thread(write_event, store, event, items=by_ref, entities=entities,
-                                                             event_ids=event_ids, today=now.date())
-                written += 1
-            detail["events"].append(summary)
-        kind = failure_kind(result)
-        detail["batch"] = {"job": job_id, "status": result.status, "answered": result.answered, "failure": kind,
-                           "usd": round(spent, 4), "events": len(parsed.items), "dropped": parsed.dropped,
-                           "readable": parsed.readable}
-        if kind == "money":
-            # 錢在途中用完（用量帳照今天夜間能花的擋下）跟開頭就不夠一樣：記做完、整理到的照收、私訊一次（面板標黃）
-            outcome.status, outcome.failure = "done", "money"
-            outcome.note = f"今天夜間的錢在整理途中用完了：{len(items)} 則新聞只整理成 {len(detail['events'])} 件事"
-            _budget_alert(outcome)
-        else:
-            outcome.status, outcome.failure = ("failed", kind) if kind else ("done", None)
-            outcome.note = f"{len(items)} 則新聞整理成 {len(detail['events'])} 件事" + (f"（{kind}）" if kind else "")
-        tokens = {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens} if usage else {}
-        logger.info("夜間資料庫：早上那輪 run=%s 模式=%s 新聞 %d、事件 %d、寫入 %d、$%.4f", run_id, mode, len(items),
-                    len(detail["events"]), written, spent)
-        return await _finish(deps, outcome, detail, candidates=len(items), checked=len(parsed.items), written=written,
-                             model=s.model, **tokens)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # 邊界：一輪做壞了要記失敗、私訊群主，不讓這一輪一直標著跑中
-        logger.exception("夜間資料庫：早上那輪出錯 run=%s", run_id)
-        outcome.status, outcome.failure, outcome.note = "failed", "error", f"出錯：{type(exc).__name__}: {exc}"[:300]
-        return await _finish(deps, outcome, detail)
+
+async def _morning_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dict, *, deadline: datetime,
+                        search, crawlers) -> RoundOutcome:
+    store, s = deps.store, deps.settings
+    now, mode, run_id = outcome.at, outcome.mode, outcome.run_id
+    items, counts = await collect_news(bot, settings=s, search=search, crawlers=crawlers)
+    detail["sources"] = counts
+    if not items:
+        outcome.status = "done"
+        outcome.note = "沒有收到新聞" + ("（新聞搜尋沒查成）" if counts.get(NEWS_NOT_SEARCHED) else "")
+        return await _finish(deps, outcome, detail, candidates=0)
+    budget = min(s.morning_usd, await _spendable(deps.provider))
+    if budget < s.min_batch_usd:
+        outcome.status, outcome.failure = "done", "money"
+        outcome.note = f"今天的錢不夠整理新聞（剩 ${budget:.2f}）"
+        _budget_alert(outcome)
+        return await _finish(deps, outcome, detail, candidates=len(items))
+    events, event_ids = await _recent_events(deps, mode, now.date(), days=s.morning_event_days)
+    text = morning_package(items, now=now, settings=s, events=events)
+    seconds = _job_seconds(deps, deadline)
+    if not seconds:
+        outcome.status, outcome.note = "done", "時段快結束了，這輪不送新聞整理"
+        return await _finish(deps, outcome, detail, candidates=len(items))
+    job_id = job_id_for("morning", run_id)
+    result, spent, usage = await run_job(
+        deps, job_id=job_id, feature=FEATURE_MORNING, model=s.model, budget=round(budget, 4),
+        max_seconds=seconds, text=text,
+        instructions=hot_files.read_text(MORNING_JOB_PATH, label="夜間資料庫早上的工作說明"), wrap_up=MORNING_WRAP_UP,
+        effort=s.reasoning_effort)
+    outcome.usd = spent
+    by_ref = {item.ref: item for item in items}
+    parsed = (parse_morning_events(result.output, by_ref, event_ids) if result.status == "completed"
+              else Parsed([], 0, False))
+    from utils.discord_members import main_guild
+
+    guild = main_guild(bot)
+    parts = await asyncio.to_thread(_member_parts, guild) if guild is not None else list(exported_name_parts() or ())
+    written = 0
+    for event in parsed.items:
+        problems = event_problems(event, by_ref, today=now.date(), member_parts=parts, settings=s)
+        entities = _clean_entities(event, parts)
+        summary = {"date": str(event.event_date), "title": event.title, "summary": event.summary,
+                   "category": event.category, "sources": [by_ref[ref].url for ref in event.sources],
+                   "entities": [name for name, _aliases in entities], "same_as": event.same_as, "problems": problems}
+        if problems:
+            detail["rejected"].append(summary)
+            continue
+        if mode == "on":
+            summary["written"] = await asyncio.to_thread(write_event, store, event, items=by_ref, entities=entities,
+                                                         event_ids=event_ids, today=now.date())
+            written += 1
+        detail["events"].append(summary)
+    kind = failure_kind(result)
+    detail["batch"] = {"job": job_id, "status": result.status, "answered": result.answered, "failure": kind,
+                       "usd": round(spent, 4), "events": len(parsed.items), "dropped": parsed.dropped,
+                       "readable": parsed.readable}
+    if kind == "money":
+        # 錢在途中用完（用量帳照今天夜間能花的擋下）跟開頭就不夠一樣：記做完、整理到的照收、私訊一次（面板標黃）
+        outcome.status, outcome.failure = "done", "money"
+        outcome.note = f"今天夜間的錢在整理途中用完了：{len(items)} 則新聞只整理成 {len(detail['events'])} 件事"
+        _budget_alert(outcome)
+    else:
+        outcome.status, outcome.failure = ("failed", kind) if kind else ("done", None)
+        outcome.note = f"{len(items)} 則新聞整理成 {len(detail['events'])} 件事" + (f"（{kind}）" if kind else "")
+    tokens = {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens} if usage else {}
+    logger.info("夜間資料庫：早上那輪 run=%s 模式=%s 新聞 %d、事件 %d、寫入 %d、$%.4f", run_id, mode, len(items),
+                len(detail["events"]), written, spent)
+    return await _finish(deps, outcome, detail, candidates=len(items), checked=len(parsed.items), written=written,
+                         model=s.model, **tokens)
 
 
 # ══════════════ 排程：早晚兩個時段、重啟後收尾 ══════════════
@@ -2977,17 +3023,21 @@ async def tick(bot, now: datetime, *, deps: NightDeps) -> datetime:
     回下一個時段的開始。"""
     global _STALE_CLEARED
     s = deps.settings or _base_settings()
-    if switches.current().knowledge_mode in ("dry_run", "on"):
+    # 手動查證可能正要寫結果，等它結束再判斷有沒有舊工作要收、這個時段是否還要跑。
+    async with _ROUND_LOCK:
+        if switches.current().knowledge_mode not in ("dry_run", "on"):
+            return next_window_start(deps.now(), s)
         if not _STALE_CLEARED:
             stale = await asyncio.to_thread(deps.store.fail_stale_runs, RESTART_NOTE)
             _STALE_CLEARED = True
             if stale:
                 logger.info("夜間資料庫：上次跑到一半的 %s 標成中斷", stale)
-        for kind, window, run in (("evening", s.evening_window, run_evening), ("morning", s.morning_window, run_morning)):
+        for kind, window, run in (("evening", s.evening_window, _evening), ("morning", s.morning_window, _morning)):
+            now = max(now, deps.now())
             start, end = window_of(now, window)
-            if start <= now < end - timedelta(seconds=s.window_tail_seconds) and await _due(deps, kind, start):
-                await run(bot, deps=deps, deadline=end)
-                now = deps.now()
+            cutoff = end - timedelta(seconds=s.window_tail_seconds)
+            if start <= now < cutoff and await _due(deps, kind, start) and deps.now() < cutoff:
+                await run(bot, deps=_deps(deps), deadline=end)
     return next_window_start(deps.now(), s)
 
 
@@ -3033,20 +3083,83 @@ LOCAL_DRAFT_FORMAT = {"type": "json_schema", "json_schema": {"name": "knowledge_
 _PAGE_EXCERPT_CHARS = 1500
 
 
-async def local_draft_reason(store, now: datetime) -> Optional[str]:
-    """今天為什麼要本地補寫：晚上最近那一輪記的失敗種類在 `LOCAL_TRIGGERS`（連不上線上模型或 Hermes、額度滿、今天的錢
-    不夠一批）。晚上做完了、還沒跑、別的原因（Hermes 回 429、金鑰沒設），或今天已經補寫完一輪（群主按「補跑 04:00 維護」
-    時不再多寫一輪：一晚最多 `local_draft_max` 個）都回 None。"""
+def _comparison_input(term: PackTerm) -> dict:
+    """保留同一題的樣本範圍。訊息只存比對用的摘要值，重讀後若內容或可見範圍變了就不再比。"""
+    context = ([m.text for m in term.messages], term.questions, term.lookups)
+    return {"key": term.key, "ids": term.sample_ids, "spellings": list(term.spellings),
+            "people": term.people, "times": term.times, "first": str(term.first_seen), "last": str(term.last_seen),
+            "context": hashlib.sha256(repr(context).encode()).hexdigest()}
+
+
+async def comparison_pairs(store) -> list[dict]:
+    """主控台和試跑上限共用完成的配對。失敗、未交卷或補寫的詞不算。"""
+    runs = await asyncio.to_thread(store.comparison_runs)
+    return [{**item, "model": run["model"]} for run in runs for item in run["detail"].get("items", [])
+            if item.get("online") and item.get("decision") in ("write", "skip")]
+
+
+def _comparison_sample(evenings: list[dict], *, limit: int) -> list[dict]:
+    """只比今晚有結論的新詞，輪流取通過、提議寫但未通過、跳過。重跑同一詞只取最近一筆。"""
+    groups: list[list[dict]] = [[], [], []]
+    seen: set[str] = set()
+    for run in reversed(evenings):
+        if run["status"] != "done":
+            continue
+        detail = run["detail"]
+        for item in detail.get("items", []):
+            source = item.get("comparison_input")
+            if not source or source["key"] in seen:
+                continue
+            seen.add(source["key"])
+            group = 2 if item["decision"] == "skip" else (0 if item["promote"] else 1)
+            groups[group].append(dict(item, run_id=run["id"], provider=detail["provider"]))
+    return [group[i] for i in range(limit) for group in groups if i < len(group)][:limit]
+
+
+async def _comparison_pack(store, selected: list[dict], *, guild, excluded: set[int], detail: dict):
+    """重建當晚同一批候選，複用送出前的原文和排除檢查。線上答案留在工作包外。"""
+    ids = [sid for item in selected for sid in item["comparison_input"]["ids"]]
+    samples = await asyncio.to_thread(store.samples_by_ids, ids)
+    entries = []
+    inputs, answers = {}, {}
+    for record in selected:
+        answer = record.copy()
+        source = answer.pop("comparison_input")
+        key = source["key"]
+        rows = {sample.id: sample for sample in samples.get(key, ())}
+        if not source["ids"] or not all(sid in rows for sid in source["ids"]):
+            continue
+        inputs[key], answers[key] = source, answer
+        entries.append(("c", Candidate(term_key=key, spellings=tuple(source["spellings"]), origins=(),
+                                       people=source["people"], times=source["times"], last_id=max(source["ids"]),
+                                       first_seen=date.fromisoformat(source["first"]), last_seen=date.fromisoformat(source["last"]),
+                                       samples=tuple(rows[sid] for sid in source["ids"]))))
+    pack, parts = await _term_pack(store, entries, guild=guild, excluded=excluded, per_term=len(ids), detail=detail)
+    pack.terms = [term for term in pack.terms if _comparison_input(term) == inputs[term.key]]
+    detail["changed"] = len(selected) - len(pack.terms)
+    return pack, parts, answers
+
+
+async def _local_plan(deps: NightDeps, now: datetime, *, draft: bool, compare: bool) -> tuple[str, list[dict]] | None:
+    """一天只跑一輪。指定故障優先用原本的草稿流程，其餘只比已完成的題目。"""
+    store = deps.store
     start = datetime.combine(now.date(), datetime.min.time(), tzinfo=APP_TZ)
     runs = await asyncio.to_thread(store.runs_since, start, kinds=("evening", "local"), detail=True)
     if any(run.get("kind") == "local" and run.get("status") == "done" for run in runs):
-        logger.info("夜間資料庫：今天已經本地補寫過一輪，不再補")
         return None
     evenings = [run for run in runs if run.get("kind") == "evening"]
     if not evenings:
         return None
     failure = (evenings[-1].get("detail") or {}).get("failure")
-    return failure if failure in LOCAL_TRIGGERS else None
+    if draft and failure in LOCAL_TRIGGERS:
+        return failure, []
+    if not compare or failure or evenings[-1]["status"] != "done":
+        return None
+    remaining = deps.settings.local_compare_target - len(await comparison_pairs(store))
+    if remaining <= 0:
+        return None
+    selected = _comparison_sample(evenings, limit=min(remaining, deps.settings.local_draft_max))
+    return ("compare", selected) if selected else None
 
 
 def _page_excerpt(page: Page, needles: Iterable[str]) -> str:
@@ -3078,29 +3191,9 @@ def local_package(term: PackTerm, *, now: datetime, settings, results: list, pag
     return "\n".join(head) + "\n\n" + "\n".join(body)
 
 
-def write_draft(store, verdict: Verdict, *, model: str) -> str:
-    """寫入模式：寫成待確認的本地草稿（佐證連核對結果一起寫），等下一晚線上模型重查才升。手寫的詞不動。同步。"""
-    item, term = verdict.item, verdict.term
-    existing = store.find_term(term.term)
-    if existing is not None and existing.source == "manual":
-        return "manual"
-    term_id = store.upsert_term(term.term, kind=item.kind, source="local")
-    for alias in item.aliases:
-        store.add_alias(term_id, alias)
-    store.write_sense(Sense(term_id=term_id, category=item.category, meaning=item.meaning.strip(),
-                            group_usage=item.group_usage.strip(), source="local", author=model,
-                            first_seen=verdict.first_seen, event_date=item.event_date, active_from=item.active_from,
-                            active_to=item.active_to),
-                      [c.evidence() for c in (*verdict.web, *verdict.messages)], promote=False)
-    return "drafted"
-
-
 async def local_drafts(guild, *, deadline: datetime, model: str, deps: Optional[NightDeps] = None, llm=None,
                        search=None) -> int:
-    """04:00 維護的最後一步：全部成立才做——開關 `knowledge_local_draft_mode` 開著、`knowledge_mode` 是 dry_run 或 on、
-    線上模型的總開關開著（群主關的不補）、今天晚上那輪是因為連不上或錢不夠而沒查完、還沒過 `deadline`、`guild` 是主伺服器。
-    拿晚上沒查到的前 `local_draft_max` 個候選，一個一個（先讓路給前景）查網路、讀前幾頁、交給本地模型寫，佐證照晚上那套
-    核對；寫入模式寫成待確認的本地草稿，照跑不寫只記執行紀錄。回寫了（或照跑不寫時會寫）幾個。"""
+    """維護尾段只做一種本地工作。故障時補寫待確認的草稿，正常時同題試跑只記錄結果。回草稿數。"""
     async with _ROUND_LOCK:
         deps = _deps(deps)
         return await _local(guild, deps, deadline, model=model, llm=llm, search=search)
@@ -3109,12 +3202,13 @@ async def local_drafts(guild, *, deadline: datetime, model: str, deps: Optional[
 async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm, search) -> int:
     from utils.discord_members import guild_allowed
 
-    s, store = deps.settings, deps.store
     now = deps.now()
     current = switches.current()
-    if current.knowledge_local_draft_mode != "on" or current.knowledge_mode not in ("dry_run", "on"):
+    draft = current.knowledge_local_draft_mode == "on"
+    compare = getattr(current, "knowledge_local_compare_mode", "off") == "on"
+    if not (draft or compare) or current.knowledge_mode not in ("dry_run", "on"):
         return 0
-    if getattr(current, f"{deps.provider}_mode") != "on" or now >= deadline:
+    if not provider_enabled(deps.provider) or now >= deadline:
         return 0
     excluded = collecting()
     if excluded is None:
@@ -3123,43 +3217,34 @@ async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm,
         # 維護交進來的不是 bot 服務的伺服器：記一行，不然本地補寫停了也沒人知道
         logger.info("夜間資料庫：本地補寫跳過：交進來的不是主伺服器（%s）", getattr(guild, "id", None))
         return 0
-    reason = await local_draft_reason(store, now)
-    if reason is None:
+    plan = await _local_plan(deps, now, draft=draft, compare=compare)
+    if not plan:
         return 0
-    mode, mode_note = await write_mode(deps, current.knowledge_mode)
-    run_id = await asyncio.to_thread(store.start_run, "local", mode=mode)
-    outcome = RoundOutcome("local", "running", now, mode=mode, run_id=run_id)
-    detail: dict[str, Any] = {"reason": reason, "mode_note": mode_note, "items": []}
-    try:
-        return await _local_body(guild, deps, outcome, detail, excluded=excluded, deadline=deadline, model=model,
-                                 llm=llm, search=search)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # 邊界：一輪做壞了要記失敗、私訊群主，維護的其他步驟照舊
-        logger.exception("夜間資料庫：本地補寫出錯 run=%s", run_id)
-        outcome.status, outcome.failure, outcome.note = "failed", "error", f"出錯：{type(exc).__name__}: {exc}"[:300]
-        await _finish(deps, outcome, detail)
-        return 0
+    reason, selected = plan
+    result = await _recorded_round("local", guild, deps, _local_body, {"reason": reason, "items": []},
+                                   excluded=excluded, deadline=deadline, model=model, llm=llm, search=search,
+                                   selected=selected)
+    return result.written
 
 
 async def _local_term(deps: NightDeps, term: PackTerm, *, guild, excluded: set[int], parts: list[str], today: date,
-                      pages: dict[str, Page], instructions: str, model: str, run_id: Optional[int], llm, search) -> list[Verdict]:
-    """本地補寫一個詞：查網路、讀前幾頁、交給本地模型寫、照晚上那套核對。這次沒查成（不是查了 0 筆）丟 `_SearchDown`、
+                      pages: dict[str, Page], instructions: str, model: str, run_id: Optional[int], llm, search,
+                      deadline: datetime) -> Optional[list[Verdict]]:
+    """本地補寫一個詞：查網路、讀前幾頁、交給本地模型寫、照晚上那套核對。到截止時間回 None。這次沒查成（不是查了 0 筆）丟 `_SearchDown`、
     不叫模型：沒有網頁可看的草稿多半是猜的。"""
-    from llm.retrievers.intel.client import search_failure
-    from sys_settings.llm_settings import AskAIWebSettings
-
     s = deps.settings
-    found = await search(f"{term.term} 是什麼意思", settings=AskAIWebSettings())
-    failure = search_failure(found)
-    if failure:
-        raise _SearchDown(failure)
+    if deps.now() >= deadline:
+        return None
+    found = await _search_web(f"{term.term} 是什麼意思", search=search)
     results = [r for r in list(found.results) if r.url][:s.local_draft_pages]
     await _fetch_pages(deps, [r.url for r in results], pages, member_parts=parts)
+    remaining = (deadline - deps.now()).total_seconds()
+    if remaining <= 0:
+        return None
     text = local_package(term, now=deps.now(), settings=s, results=results, pages=pages)
     reply = await llm.chat_with_tools(model=model, messages=[{"role": "system", "content": instructions},
                                                              {"role": "user", "content": text}],
-                                      response_format=LOCAL_DRAFT_FORMAT, timeout=s.local_draft_timeout,
+                                      response_format=LOCAL_DRAFT_FORMAT, timeout=min(remaining, s.local_draft_timeout),
                                       trace_id=f"knowledge-local-{run_id}-{term.ref}")
     parsed = parse_night_items(reply.content, {term.ref})
     return await verify_items(deps, {term.ref: term}, parsed.items, guild=guild, excluded=excluded, member_parts=parts,
@@ -3167,43 +3252,59 @@ async def _local_term(deps: NightDeps, term: PackTerm, *, guild, excluded: set[i
 
 
 async def _local_body(guild, deps: NightDeps, outcome: RoundOutcome, detail: dict, *, excluded: set[int],
-                      deadline: datetime, model: str, llm, search) -> int:
+                      deadline: datetime, model: str, llm, search, selected: list[dict]) -> RoundOutcome:
     """一個詞出錯只記那個詞、接著做下一個；本地模型整個連不上才停（剩下的也一樣送不出去）。"""
     from llm.client.gpu_gate import yield_to_foreground
     from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError, is_disconnected
     from sys_settings.llm_settings import AmbientChatSettings
 
-    if search is None:
-        from llm.retrievers.intel.client import remote_search_web as search
     if llm is None:
         from services.llm_service import LLMService
         llm = LLMService()
     s, store = deps.settings, deps.store
     today = deps.now().date()
-    candidates = await _candidates(deps, mode=outcome.mode, days=s.candidate_days, limit=s.local_draft_max,
-                                   samples=s.samples_per_term)
-    parts = await asyncio.to_thread(_member_parts, guild)
-    pack = await build_pack([("c", c) for c in candidates], {c.term_key: list(c.samples) for c in candidates},
-                            guild=guild, excluded=excluded, member_parts=parts, per_term=s.samples_per_term)
-    detail["drops"], detail["emptied"] = pack.drops, pack.emptied
+    answers: dict[str, dict] = {}
+    if selected:
+        pack, parts, answers = await _comparison_pack(store, selected, guild=guild, excluded=excluded, detail=detail)
+    else:
+        candidates = await _candidates(deps, mode=outcome.mode, days=s.candidate_days, limit=s.local_draft_max,
+                                       samples=s.samples_per_term)
+        pack, parts = await _term_pack(store, [("c", c) for c in candidates], guild=guild, excluded=excluded,
+                                       per_term=s.samples_per_term, detail=detail)
     instructions = hot_files.read_text(LOCAL_DRAFT_PATH, label="夜間資料庫本地補寫的說明")
     pages: dict[str, Page] = {}
     written = checked = 0
+    task = "同題試跑" if selected else "本地補寫"
     for n, term in enumerate(pack.terms):
-        if deps.now() >= deadline:
+        if deps.now() < deadline:
+            await _search_gap(s, n)
+        if deps.now() < deadline:
+            await yield_to_foreground(f"夜間資料庫{task} {term.ref}",
+                                      grace_seconds=AmbientChatSettings().askai_grace_seconds)
+        current = switches.current()
+        enabled = current.knowledge_local_compare_mode if selected else current.knowledge_local_draft_mode
+        if enabled != "on" or current.knowledge_mode == "off" or not provider_enabled(deps.provider):
             outcome.left_over = len(pack.terms) - n
-            outcome.note = f"到截止時間，{outcome.left_over} 個詞沒寫"
+            outcome.note = f"已關閉，停止{task}"
             break
-        if n:
-            await _sleep(s.news_query_gap_seconds)      # 搜尋之間隔開：連打會讓搜尋引擎把這台擋掉
-        await yield_to_foreground(f"夜間資料庫本地補寫 {term.ref}", grace_seconds=AmbientChatSettings().askai_grace_seconds)
         try:
+            started = time.monotonic()
             verdicts = await _local_term(deps, term, guild=guild, excluded=excluded, parts=parts, today=today, pages=pages,
                                          instructions=instructions, model=model, run_id=outcome.run_id, llm=llm,
-                                         search=search)
+                                         search=search, deadline=deadline)
+            if verdicts is None:  # 等前景或讀頁面時超過維護期限
+                outcome.left_over = len(pack.terms) - n
+                outcome.note = f"到截止時間，{outcome.left_over} 個詞沒寫"
+                break
+            if not verdicts:
+                detail["items"].append({"ref": term.ref, "term": term.term, "error": "no_verdict"})
             for verdict in verdicts:
                 checked += 1
                 summary = verdict.summary()
+                if selected:
+                    summary.update(online=answers[term.key], elapsed_seconds=round(time.monotonic() - started, 2))
+                    detail["items"].append(summary)
+                    continue
                 usable = verdict.item.decision == "write" and not verdict.problems
                 summary["drafted"] = usable
                 if usable and outcome.mode == "on":
@@ -3216,21 +3317,22 @@ async def _local_body(guild, deps: NightDeps, outcome: RoundOutcome, detail: dic
             # 搜尋這次沒查成：後面的詞也一樣查不成，都留到下一輪（不寫、不標查過）
             outcome.left_over = len(pack.terms) - n
             outcome.note = f"搜尋沒查成，{outcome.left_over} 個詞沒寫"
-            logger.warning("夜間資料庫：本地補寫 %s 搜尋沒查成（%s），這一輪剩下的不做", term.ref, exc)
+            logger.warning("夜間資料庫：%s %s 搜尋沒查成（%s），這一輪剩下的不做", task, term.ref, exc)
             detail["items"].append({"ref": term.ref, "term": term.term, "error": "search", "reason": str(exc)[:200]})
             break
         except (LlmAPIError, LlmTimeoutError, LlmConnectionError) as exc:
-            logger.warning("夜間資料庫：本地補寫 %s 沒寫成：%s", term.ref, type(exc).__name__)
+            logger.warning("夜間資料庫：%s %s 沒寫成：%s", task, term.ref, type(exc).__name__)
             detail["items"].append({"ref": term.ref, "term": term.term, "error": type(exc).__name__})
             if is_disconnected(exc):
                 outcome.left_over = len(pack.terms) - n - 1
                 outcome.note = f"本地模型連不上，{outcome.left_over} 個詞沒寫"
                 break
         except Exception as exc:  # 邊界：一個詞做壞了（網頁轉文字、寫資料庫）只記那個詞，下一個照做
-            logger.warning("夜間資料庫：本地補寫 %s 出錯：%s", term.ref, type(exc).__name__, exc_info=True)
+            logger.warning("夜間資料庫：%s %s 出錯：%s", task, term.ref, type(exc).__name__, exc_info=True)
             detail["items"].append({"ref": term.ref, "term": term.term, "error": type(exc).__name__})
     outcome.status = "done"
-    outcome.note = (outcome.note + "；" if outcome.note else "") + f"{checked} 個詞查過、{written} 個寫成草稿"
-    logger.info("夜間資料庫：本地補寫 run=%s 模式=%s 詞 %d、草稿 %d", outcome.run_id, outcome.mode, checked, written)
-    await _finish(deps, outcome, detail, candidates=len(pack.terms), checked=checked, written=written, model=model)
-    return written
+    note = (f"同題試跑完成 {checked} 組，樣本有變略過 {detail['changed']} 組" if selected
+            else f"{checked} 個詞查過、{written} 個寫成草稿")
+    outcome.note = (outcome.note + "；" if outcome.note else "") + note
+    logger.info("夜間資料庫：本地 run=%s 模式=%s %s", outcome.run_id, outcome.mode, outcome.note)
+    return await _finish(deps, outcome, detail, candidates=len(pack.terms), checked=checked, written=written, model=model)

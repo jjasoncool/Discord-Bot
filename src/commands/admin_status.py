@@ -10,7 +10,7 @@
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
   `llm.ambient.ambient_reply.failure_status`（插話的生成連續失敗幾輪）、`not_running`（插話沒在運作的原因）與重測才送的
   `probe_generation`、
-  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
+  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚與本地的結果）、`llm.storage.knowledge_store`（重測才讀各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
   `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、`services.llm_proxy.CHAT_TOOL_GAPS`（Hermes 對話
   工作的請求少了哪些授權的工具）與 `HEADER_NOTICES`（工作標頭算不出來的那三種提醒）、
   重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
@@ -822,28 +822,27 @@ async def claude_budget_retest(bot, key: str) -> RetestResult:
 
 #: 執行紀錄的狀態 → 面板上的字
 _RUN_WORD = {"running": "跑中", "done": "完成", "failed": "失敗"}
-_RUN_KIND = {"morning": "早上", "evening": "晚上", "local": "本地補寫"}
 #: 一輪標著跑中超過這麼久就當中途停掉了（行程重啟不會回頭補記結束）
 _RUN_STUCK_S = 2 * 3600
 _SENSE_WORD = (("trusted", "可信"), ("pending", "待確認"), ("reverted", "退回"), ("retired", "退役"))
 
 
 def _outcome_note(level: str) -> tuple[str, list[str]]:
-    """這個行程裡早晚與本地補寫各自最近一輪（記憶體，不查資料庫）：失敗的紅、錢用到上限還留下詞的黃。"""
+    """這個行程裡早晚與本地各自最近一輪（記憶體，不查資料庫）：失敗的紅、錢用到上限還留下詞的黃。"""
     notes = []
-    for kind in ("evening", "morning", "local"):
+    for kind, label in ambient_knowledge.RUN_LABELS.items():
         outcome = ambient_knowledge.last_outcomes().get(kind)
         if outcome is None or outcome.status == "skipped":
             continue
         when = outcome.at.astimezone(APP_TZ)
         if outcome.status == "failed":
             level = "alert"
-            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 失敗（{outcome.failure}）：{outcome.note}")
+            notes.append(f"{label}那輪 {when:%m/%d %H:%M} 失敗（{outcome.failure}）：{outcome.note}")
         elif outcome.failure == "money" and outcome.left_over:
             level = "watch" if level == "ok" else level
-            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 錢用到上限，留下 {outcome.left_over} 個詞")
+            notes.append(f"{label}那輪 {when:%m/%d %H:%M} 錢用到上限，留下 {outcome.left_over} 個詞")
         else:
-            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 做完 ${outcome.usd:.2f}")
+            notes.append(f"{label}那輪 {when:%m/%d %H:%M} 做完 ${outcome.usd:.2f}")
     return level, notes
 
 
@@ -914,7 +913,7 @@ def _week_line(runs: list[dict[str, Any]]) -> str:
 
 
 async def knowledge_retest(bot, key: str) -> RetestResult:
-    """讀早上、晚上、本地補寫各自最近一輪與各狀態的詞義數；上一輪失敗或讀不到就紅、跑中太久黃；照跑不寫的標出第幾晚，
+    """讀早上、晚上、本地各自最近一輪與各狀態的詞義數；上一輪失敗或讀不到就紅、跑中太久黃；照跑不寫的標出第幾晚，
     另一行近 7 晚的平均花費。開關都關著不讀（不為了關著的功能建表）。"""
     if ambient_knowledge.switched_off():
         status = _remember("knowledge", Status("ok", "開關都關著，不用測"))
@@ -931,7 +930,7 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
         return RetestResult(False, status.text)
     tally = "、".join(f"{word} {counts.get(key_, 0)}" for key_, word in _SENSE_WORD)
     levels, runs = [], []
-    for kind in ("evening", "morning", "local"):   # 各看最近一輪：早上那輪不蓋掉晚上的失敗
+    for kind, label in ambient_knowledge.RUN_LABELS.items():   # 各看最近一輪：早上那輪不蓋掉晚上的失敗
         last = latest.get(kind)
         if last is None:
             continue
@@ -940,7 +939,7 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
         levels.append("alert" if last["status"] == "failed" else "watch" if stuck else "ok")
         word = "跑中太久，可能中途停掉了" if stuck else _RUN_WORD.get(last["status"], last["status"])
         mode = ("照跑不寫、" if kind != "evening" else f"照跑不寫（做完 {dry_nights} 晚）、") if last.get("mode") == "dry_run" else ""
-        runs.append(f"{_RUN_KIND.get(kind, kind)} {started:%m/%d %H:%M} {mode}{word}："
+        runs.append(f"{label} {started:%m/%d %H:%M} {mode}{word}："
                     f"候選 {last['candidates']}、查證 {last['checked']}、寫入 {last['written']}、${last['usd']:.2f}"
                     + (f"（{last['note']}）" if last["note"] else ""))
     level = "alert" if "alert" in levels else "watch" if "watch" in levels else "ok"

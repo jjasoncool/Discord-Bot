@@ -24,23 +24,26 @@
     `find_events_by_sources(urls, since=)`（早上併同一件事：這段時間內來源網址有重疊的事件）、
     `add_event_sources(event_id, urls, entity_ids=)`（併進去的來源與人物）。
   - 本地補寫的草稿：`pending_drafts(limit=)` → `Draft`（還待確認的本地草稿，晚上交給線上模型重查）、
-    `confirm_draft(sense_id, sense, evidence, promote=)`（重查後改寫那一條、寫佐證，通過就升可信；不是待確認的本地草稿就不動）。
+    `confirm_draft(sense_id, sense, evidence, promote=)`（重查後改寫那一條、寫佐證，通過就升可信）、
+    `retire_draft(sense_id)`（重查沒過就退役）。兩者都只改還在待確認的本地草稿。
   - 到期與熱度：`senses_due(ttl_days, default_days=, now=, limit=, retry_days=, hot_people=, hot_days=, steady=)` → `DueSense`
     （夜間寫的可信詞義、照類別的天數到期要重查；熱門的提早（`steady` 的類別不提早）、已經結束的不排、重查沒過的隔幾天）、
     `senses_asked_about(categories, now=, retry_days=, after_days=, origins=, rows=)` → `DueSense`（這幾個類別裡上次驗證或
     重查之後白天有人問過的，`questions` 附那幾筆候選紀錄：最多 `rows` 筆，一般訊息的問句在前）、`mark_rechecked(sense_id)`
-    （重查沒過：詞義不動、記下重查過了）、`supersede_sense(old_id, sense, evidence, ends_on=)` → 新詞義的 id 或 None（意思變了：
+    （重查沒過：詞義不動、記下重查過了）、`refresh_sense(sense_id, evidence)`（意思沒變，仍可信才更新驗證時間和補佐證）、
+    `supersede_sense(old_id, sense, evidence, ends_on=)` → 新詞義的 id 或 None（意思變了：
     舊的記結束日、還是可信，新的照升級那條寫，同一個交易）、`refresh_heat(since=, events_since=, guild_id=, readable=,
     timeout_seconds=)`（詞義的熱度＝這段時間一般聊天裡講到的人數，事件的＝候選紀錄裡講到的人數）。
   - 候選：`add_sightings(sightings)` → 新寫進幾筆（`Sighting`：白天看到一次候選詞一列；同一個來源、同一則訊息、同一個詞
     只記一次，那列沒有查詢字時補上後來那筆的查詢字與前幾筆）；`candidate_keys(since=, mode=, limit=, now=, not_worth_days=,
     not_found_days=, samples=)` → `Candidate`（晚上要查的：照幾個人、幾次、最近哪天排，排除已有結論的、還有本地草稿等重查的、
     同一種模式或寫入模式查過之後沒有新紀錄的，以及最近一次判定不用寫、查不到而還在各自天數內的，各帶最近幾筆紀錄
-    `CandidateSample`）；`samples_for(keys, limit=)`（這幾個詞最近幾筆紀錄）；`mark_checked(keys, run_id, up_to_id=, outcome=)`
-    （結果是 `CHECK_OUTCOMES` 之一，跟查過的那一輪記在同一列）。
+    `CandidateSample`）；`samples_for(keys, limit=)`（這幾個詞最近幾筆紀錄）、`samples_by_ids(sample_ids)`（比對時取同一批紀錄）；
+    `mark_checked(keys, run_id, up_to_id=, outcome=)`（結果是 `CHECK_OUTCOMES` 之一，跟查過的那一輪記在同一列）。
   - 執行紀錄：`start_run(kind, mode=)` → id（種類 `RUN_KINDS`、模式 `RUN_MODES`）、`progress_run(run_id, **欄位)`（做完一批
     記進度）、`finish_run(run_id, status=, **欄位)`（狀態只收 `RUN_STATUSES`；`detail` 存成 JSON）、`last_runs()`（早上、晚上、
-    本地補寫各最近一輪，狀態面板）、`runs_since(since, kinds=, detail=)`（`detail=True` 連 JSON 一起回）、
+    本地各最近一輪，狀態面板）、`runs_since(since, kinds=, detail=)`（`detail=True` 連 JSON 一起回）、
+    `comparison_runs()`（已完成的同題試跑，附模型與結果）、
     `count_runs(kind, mode=, status=, min_checked=)`（照跑不寫做完幾晚）、`fail_stale_runs(note)`（重啟時跑中的改成失敗）。
   - `sense_counts()`：各狀態的詞義數（狀態面板）。
 - 常數：`SENSE_STATUSES`、`SOURCES`、`RUN_STATUSES`、`RUN_KINDS`、`RUN_MODES`、`TERM_KINDS`、`SIGHTING_ORIGINS`、`ASKED_ORIGINS`、
@@ -68,7 +71,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from sys_settings.pgvector_settings import KNOWLEDGE
 from utils.pg_store import PgStore, db_errors
@@ -81,7 +84,7 @@ SENSE_STATUSES = ("pending", "trusted", "reverted", "retired")
 SOURCES = ("nightly", "local", "manual")
 #: 一輪的狀態：跑中、做完、失敗（狀態面板照這個標燈號，別的字面板認不得）
 RUN_STATUSES = ("running", "done", "failed")
-#: 一輪是哪一種：早上收新聞、晚上比對群聊、連不上線上模型時本地補寫（狀態面板照這三種各列一行）
+#: 一輪是哪一種：早上收新聞、晚上比對群聊、本地補寫或同題試跑（狀態面板照這三種各列一行）
 RUN_KINDS = ("morning", "evening", "local")
 #: 一輪照什麼模式跑：照跑不寫（只記執行紀錄）、寫入（查證通過的升可信）；跟開關 `knowledge_mode` 的值一樣
 RUN_MODES = ("dry_run", "on")
@@ -265,13 +268,16 @@ AND NOT EXISTS (
 ORDER BY r.people DESC, r.times DESC, r.last_seen DESC, r.term_key
 LIMIT %(limit)s
 """
-# 每個候選最近的幾筆出現紀錄（樣本）：引文不在這裡用，送出前另外重讀原始訊息
-_SQL_CANDIDATE_SAMPLES = """
-SELECT term_key, id, term, origin, query, results, guild_id, channel_id, thread_id, message_id, author_id, seen_on, quote
+# 一般查證取最近幾筆，同題試跑取當時那幾筆。兩者送出前都要重讀原始訊息。
+_SAMPLE_COLUMNS = ("term_key, id, term, origin, query, results, guild_id, channel_id, thread_id, message_id,"
+                   " author_id, seen_on, quote")
+_SQL_CANDIDATE_SAMPLES = f"""
+SELECT {_SAMPLE_COLUMNS}
 FROM (SELECT *, row_number() OVER (PARTITION BY term_key ORDER BY id DESC) AS rank
       FROM knowledge.sightings WHERE term_key = ANY(%s)) ranked
 WHERE rank <= %s ORDER BY term_key, id DESC
 """
+_SQL_SAMPLES_BY_IDS = f"SELECT {_SAMPLE_COLUMNS} FROM knowledge.sightings WHERE id = ANY(%s) ORDER BY term_key, id DESC"
 _SQL_MARK_CHECKED = ("UPDATE knowledge.sightings SET checked_run = %s, checked_outcome = %s"
                      " WHERE term_key = ANY(%s) AND id <= %s")
 _SENSE_COLUMNS = ("term_id", "meaning", "group_usage", "category", "status", "source", "author", "first_seen",
@@ -326,11 +332,12 @@ LEFT JOIN knowledge.aliases a ON a.term_id = t.id
 WHERE s.status = 'pending' AND s.source = 'local'
 GROUP BY s.id, t.id ORDER BY s.id LIMIT %s
 """
-# 線上模型重查過的本地草稿：改寫成它的版本、算夜間寫的；只動還待確認的本地草稿（重查途中被群主處理掉的不動）
+# 重查期間群主可能已經處理過草稿，改寫和退役都要在更新當下核對。
+_PENDING_LOCAL = " WHERE id = %s AND status = 'pending' AND source = 'local'"
 _SQL_CONFIRM_DRAFT = ("UPDATE knowledge.senses SET meaning = %s, group_usage = %s, category = %s, author = %s,"
                       " first_seen = %s, event_date = %s, active_from = %s, active_to = %s, event_id = %s,"
-                      " source = 'nightly', updated_at = now()"
-                      " WHERE id = %s AND status = 'pending' AND source = 'local'")
+                      " source = 'nightly', updated_at = now()" + _PENDING_LOCAL)
+_SQL_RETIRE_DRAFT = "UPDATE knowledge.senses SET status = 'retired', updated_at = now()" + _PENDING_LOCAL
 # 到期要重查的：夜間寫的可信詞義（手寫的不重查），上次驗證早於那個類別的天數（熱門的取類別天數與 `hot_days` 小的那個，
 # `steady` 的類別不照熱度提早）；已經結束的（`active_to` 在今天以前：被新意思取代的舊意思、過了期間的活動）是歷史，不重查；
 # 重查沒過的隔 `retry_days` 天才再排。從最久沒驗證的開始
@@ -383,9 +390,10 @@ GROUP BY s.id, t.id, q.questions ORDER BY COALESCE(s.verified_at, s.created_at),
 # 到期重查沒過（查不到、拿不準、佐證沒過）：詞義不動，只記這次重查過了
 _SQL_MARK_RECHECKED = ("UPDATE knowledge.senses SET rechecked_at = now(), updated_at = now()"
                        " WHERE id = %s AND source <> 'manual'")
-# 意思變了：舊的那條記結束的日期（還是可信，當歷史）；只動還是可信的夜間詞義（重查途中被群主退回的、手寫的不動）
-_SQL_END_SENSE = ("UPDATE knowledge.senses SET active_to = %s, updated_at = now()"
-                  " WHERE id = %s AND status = 'trusted' AND source <> 'manual'")
+# 已被退回或手寫的詞義不能因為重查又被發布。意思沒變只刷新驗證時間，有變則記結束日留作歷史。
+_TRUSTED_NON_MANUAL = " WHERE id = %s AND status = 'trusted' AND source <> 'manual'"
+_SQL_REFRESH_SENSE = "UPDATE knowledge.senses SET verified_at = now(), updated_at = now()" + _TRUSTED_NON_MANUAL
+_SQL_END_SENSE = "UPDATE knowledge.senses SET active_to = %s, updated_at = now()" + _TRUSTED_NON_MANUAL
 # 詞義的熱度＝這段時間一般聊天（原始訊息表）裡講到這個詞或別名的人數：只算主伺服器、讀得到的頻道（`readable`：頻道或
 # 討論串本身的 id，呼叫端照夜間不讀的清單算好）、沒被刪的。英數的寫法前後要是字界（不然「TES」連 test 都算），其他照
 # 子字串。先用 strpos 篩，只有篩到的才跑正規式；一句掃完這段時間的訊息，不是一個詞一句
@@ -446,6 +454,8 @@ _SQL_START_RUN = "INSERT INTO knowledge.runs (kind, mode) VALUES (%s, %s) RETURN
 _RUN_COLUMNS = ("id", "kind", "mode", "status", "started_at", "finished_at", "candidates", "checked", "written", "usd", "note")
 _SQL_LAST_RUNS = (f"SELECT DISTINCT ON (kind) {', '.join(_RUN_COLUMNS)} FROM knowledge.runs ORDER BY kind, id DESC")
 _SQL_RUNS_SINCE = "SELECT {columns} FROM knowledge.runs WHERE started_at >= %s AND kind = ANY(%s) ORDER BY id"
+_SQL_COMPARISON_RUNS = ("SELECT {columns} FROM knowledge.runs WHERE kind = 'local' AND mode = 'dry_run'"
+                        " AND status = 'done' AND detail->>'reason' = 'compare' ORDER BY id")
 _SQL_FAIL_STALE = ("UPDATE knowledge.runs SET status = 'failed', finished_at = now(), note = %s"
                    " WHERE status = 'running' RETURNING id")
 _SQL_SENSE_COUNTS = "SELECT status, count(*) FROM knowledge.senses GROUP BY status"
@@ -590,8 +600,24 @@ class Evidence:
     snippet: str = ""
 
 
-def _evidence_row(item: Evidence, sense_id: int) -> tuple:
-    return tuple(sense_id if column == "sense_id" else getattr(item, column) for column in _EVIDENCE_COLUMNS)
+def _set_sense_status(cur, sense_id: int, status: str, *, actor: str) -> None:
+    cur.execute(_SQL_SENSE_STATUS, (status, status, status, sense_id, actor))
+
+
+def _save_evidence(cur, sense_id: int, evidence: Iterable[Evidence], *, promote: bool = False) -> None:
+    """用同一筆交易的詞義編號寫佐證。夜間通過驗證的最後才升級，讓主控台能讀到升級時間。"""
+    for item in evidence:
+        row = tuple(sense_id if column == "sense_id" else getattr(item, column) for column in _EVIDENCE_COLUMNS)
+        cur.execute(_SQL_ADD_EVIDENCE, row)
+    if promote:
+        _set_sense_status(cur, sense_id, "trusted", actor="nightly")
+
+
+def _insert_sense(cur, sense: Sense, evidence: Iterable[Evidence] = (), *, promote: bool = False) -> int:
+    cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
+    sense_id = int(cur.fetchone()[0])
+    _save_evidence(cur, sense_id, evidence, promote=promote)
+    return sense_id
 
 
 @dataclass(frozen=True)
@@ -688,17 +714,22 @@ class KnowledgeStore(PgStore):
                 for r in rows]
 
     @staticmethod
-    def _samples(cur, keys: list[str], limit: int) -> dict[str, list[CandidateSample]]:
+    def _sample_rows(rows: Iterable[tuple], keys: Iterable[str] = ()) -> dict[str, list[CandidateSample]]:
         found: dict[str, list[CandidateSample]] = {key: [] for key in keys}
-        if keys and limit > 0:
-            cur.execute(_SQL_CANDIDATE_SAMPLES, (keys, limit))
-            for r in cur.fetchall():
-                found.setdefault(str(r[0]), []).append(CandidateSample(
-                    id=int(r[1]), term=str(r[2]), origin=str(r[3]), query=str(r[4] or ""),
-                    results=tuple(dict(item) for item in (r[5] or []) if isinstance(item, dict)),
-                    guild_id=r[6], channel_id=r[7], thread_id=r[8], message_id=r[9], author_id=r[10], seen_on=r[11],
-                    quote=str(r[12] or "")))
+        for r in rows:
+            found.setdefault(str(r[0]), []).append(CandidateSample(
+                id=int(r[1]), term=str(r[2]), origin=str(r[3]), query=str(r[4] or ""),
+                results=tuple(dict(item) for item in (r[5] or []) if isinstance(item, dict)),
+                guild_id=r[6], channel_id=r[7], thread_id=r[8], message_id=r[9], author_id=r[10], seen_on=r[11],
+                quote=str(r[12] or "")))
         return found
+
+    @classmethod
+    def _samples(cls, cur, keys: list[str], limit: int) -> dict[str, list[CandidateSample]]:
+        if not keys or limit <= 0:
+            return cls._sample_rows((), keys)
+        cur.execute(_SQL_CANDIDATE_SAMPLES, (keys, limit))
+        return cls._sample_rows(cur.fetchall(), keys)
 
     @_db_errors
     def samples_for(self, term_keys: list[str], *, limit: int = 3) -> dict[str, list[CandidateSample]]:
@@ -709,6 +740,16 @@ class KnowledgeStore(PgStore):
         self._ensure_tables()
         with self._cursor() as cur:
             return self._samples(cur, keys, limit)
+
+    @_db_errors
+    def samples_by_ids(self, sample_ids: list[int]) -> dict[str, list[CandidateSample]]:
+        """只取指定的出現紀錄，避免比對時混入線上查證後才收到的訊息。"""
+        if not sample_ids:
+            return {}
+        self._ensure_tables()
+        with self._cursor() as cur:
+            cur.execute(_SQL_SAMPLES_BY_IDS, (sample_ids,))
+            return self._sample_rows(cur.fetchall())
 
     @_db_errors
     def mark_checked(self, term_keys: list[str], run_id: int, *, up_to_id: int, outcome: str) -> None:
@@ -733,8 +774,7 @@ class KnowledgeStore(PgStore):
             raise ValueError("夜間的詞義不能直接寫成可信：用 write_sense 先寫待確認再升，升級時間才記得上")
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
-            return int(cur.fetchone()[0])
+            return _insert_sense(cur, sense)
 
     @_db_errors
     def write_sense(self, sense: Sense, evidence: list[Evidence], *, promote: bool) -> int:
@@ -746,19 +786,13 @@ class KnowledgeStore(PgStore):
             raise ValueError("本地補寫的草稿不能直接可信：要等 Claude 重查")
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
-            sense_id = int(cur.fetchone()[0])
-            for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
-            if promote:
-                cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, sense.source))
-        return sense_id
+            return _insert_sense(cur, sense, evidence, promote=promote)
 
     @_db_errors
     def add_evidence(self, evidence: Evidence) -> int:
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(evidence, evidence.sense_id))
+            _save_evidence(cur, evidence.sense_id, (evidence,))
             return int(cur.fetchone()[0])
 
     @_db_errors
@@ -770,7 +804,7 @@ class KnowledgeStore(PgStore):
             raise ValueError("本地補寫不能把詞義升成可信：要等 Claude 重查")
         self._ensure_tables()
         with self._cursor(commit=True) as cur:
-            cur.execute(_SQL_SENSE_STATUS, (status, status, status, sense_id, actor))
+            _set_sense_status(cur, sense_id, status, actor=actor)
             return cur.rowcount > 0
 
     @_db_errors
@@ -794,11 +828,16 @@ class KnowledgeStore(PgStore):
                                              sense.event_date, sense.active_from, sense.active_to, sense.event_id, sense_id))
             if cur.rowcount <= 0:
                 return False
-            for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
-            if promote:
-                cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, "nightly"))
+            _save_evidence(cur, sense_id, evidence, promote=promote)
         return True
+
+    @_db_errors
+    def retire_draft(self, sense_id: int) -> bool:
+        """只退役仍待確認的本地草稿。已經確認或退回就回 False。"""
+        self._ensure_tables()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_RETIRE_DRAFT, (sense_id,))
+            return cur.rowcount > 0
 
     @_db_errors
     def senses_due(self, ttl_days: dict[str, int], *, default_days: int, now: datetime, limit: int, retry_days: int,
@@ -842,6 +881,17 @@ class KnowledgeStore(PgStore):
             return cur.rowcount > 0
 
     @_db_errors
+    def refresh_sense(self, sense_id: int, evidence: list[Evidence]) -> bool:
+        """意思沒變的夜間詞義仍可信才補佐證。先更新並鎖住那一列，不動升級時間。"""
+        self._ensure_tables()
+        with self._cursor(commit=True) as cur:
+            cur.execute(_SQL_REFRESH_SENSE, (sense_id,))
+            if cur.rowcount <= 0:
+                return False
+            _save_evidence(cur, sense_id, evidence)
+        return True
+
+    @_db_errors
     def supersede_sense(self, old_id: int, sense: Sense, evidence: list[Evidence], *, ends_on: date) -> Optional[int]:
         """到期重查發現意思變了：同一個交易裡把舊的那條的 `active_to` 記成 `ends_on`（舊的不退役、還是可信，當歷史），
         再照 `write_sense` 那條寫新的一條並升可信（升級時間記得上）。舊的那條已經不是可信的夜間詞義（重查途中被群主退回、
@@ -853,12 +903,7 @@ class KnowledgeStore(PgStore):
             cur.execute(_SQL_END_SENSE, (ends_on, old_id))
             if cur.rowcount <= 0:
                 return None
-            cur.execute(_SQL_ADD_SENSE, tuple(getattr(sense, column) for column in _SENSE_COLUMNS))
-            sense_id = int(cur.fetchone()[0])
-            for item in evidence:
-                cur.execute(_SQL_ADD_EVIDENCE, _evidence_row(item, sense_id))
-            cur.execute(_SQL_SENSE_STATUS, ("trusted", "trusted", "trusted", sense_id, sense.source))
-        return sense_id
+            return _insert_sense(cur, sense, evidence, promote=True)
 
     @_db_errors
     def refresh_heat(self, *, since: date, events_since: date, guild_id: int, readable: list[int],
@@ -1000,7 +1045,7 @@ class KnowledgeStore(PgStore):
 
     @_db_errors
     def last_runs(self) -> dict[str, dict[str, Any]]:
-        """每種（早上、晚上、本地補寫）各最近一輪：種類 → 那一輪（狀態面板；不分種類的話早上那輪會蓋掉晚上的失敗）。"""
+        """每種（早上、晚上、本地）各最近一輪：種類 → 那一輪（狀態面板；不分種類的話早上那輪會蓋掉晚上的失敗）。"""
         self._ensure_tables()
         with self._cursor() as cur:
             cur.execute(_SQL_LAST_RUNS)
@@ -1011,9 +1056,17 @@ class KnowledgeStore(PgStore):
         """這個時間以後開始的幾輪（舊到新）：面板、主控台、本地補寫看晚上那輪為什麼失敗。`detail=True` 連那一輪的 JSON
         一起回（照跑不寫的結果、早上整理出來的事件）。花了多少錢以用量帳為準，不拿這裡的加總擋。"""
         columns = (*_RUN_COLUMNS, "detail") if detail else _RUN_COLUMNS
+        return self._read_runs(_SQL_RUNS_SINCE, columns, (since, list(kinds)))
+
+    @_db_errors
+    def comparison_runs(self) -> list[dict[str, Any]]:
+        """已完成的本地同題試跑，依序附上結果與模型，排除故障補寫。"""
+        return self._read_runs(_SQL_COMPARISON_RUNS, (*_RUN_COLUMNS, "detail", "model"))
+
+    def _read_runs(self, sql: str, columns: tuple[str, ...], params: tuple = ()) -> list[dict[str, Any]]:
         self._ensure_tables()
         with self._cursor() as cur:
-            cur.execute(_SQL_RUNS_SINCE.format(columns=", ".join(columns)), (since, list(kinds)))
+            cur.execute(sql.format(columns=", ".join(columns)), params)
             return [dict(zip(columns, row)) for row in cur.fetchall()]
 
     @_db_errors

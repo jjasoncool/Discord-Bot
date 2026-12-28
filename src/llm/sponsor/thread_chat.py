@@ -99,8 +99,8 @@ from typing import Any, Callable, Optional, Protocol
 
 import discord
 
-from llm.ambient.ambient_knowledge import knowledge_lines
-from llm.persona.member_names import member_names_from_guild, name_map_lines, name_parts, strip_reply_anchors
+from llm.ambient.ambient_knowledge import knowledge_for_reply
+from llm.persona.member_names import member_names_from_guild, name_map_lines, strip_reply_anchors
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import (await_link_previews, bot_anchor, image_marker, mentions_to_names, name_with_anchor,
                                      picture_log, posted_by, said_clue, unseen_line, unseen_note)
@@ -897,12 +897,7 @@ class ThreadChat:
     async def _knowledge(self, guild, question: str, now: datetime, *, raw: Optional[str] = None) -> Optional[list[str]]:
         """命中的可信條目（夜間資料庫；開關關著、沒碰到回 None）。群友的名字不算詞。`raw` 是這一輪他每則訊息的原文
         （一則一行）：在問哪個詞照原文認，`question` 裡 @ 已經換成名字、貼圖接了 (圖)。"""
-        try:
-            parts = name_parts(name for names in member_names_from_guild(guild).values() for name in names)
-            return await knowledge_lines(question, now=now, member_parts=parts, feature="乾爹串", raw=raw)
-        except Exception as exc:  # 邊界：資料庫的事不擋回答
-            logger.warning("乾爹串：夜間資料庫比對失敗：%s", exc)
-            return None
+        return await knowledge_for_reply(question, guild=guild, now=now, feature="乾爹串", raw=raw, log=logger)
 
     async def _cards(self, guild, owner, question: str, pending) -> tuple[Optional[str], _Cards]:
         """人物卡，分法跟 /askai 一樣：回（擁有者本人的卡, 他這一輪 @ 的人與問到的人的卡＋名字對照）。讀不到卡照樣回答。"""

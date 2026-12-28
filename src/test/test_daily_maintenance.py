@@ -43,6 +43,7 @@ class _Steps:
         self.calls: list[tuple[str, dict]] = []
         self.fail: set[str] = set()
         self.agent_enabled = True
+        self.evidence = {"484": {"1": ["11"], "2": ["22"]}}
         self.gate: asyncio.Event | None = None
 
     def _record(self, name, kwargs):
@@ -66,9 +67,11 @@ class _Steps:
 
         async def publish(**kwargs):
             steps._record("④", kwargs)
+            if kwargs["mode"] != "off":
+                kwargs["slang_result"].evidence = steps.evidence
 
-        def slang(guild, names):
-            steps._record("⑤", {"guild": guild, "member_names": names})
+        def slang(guild, names, evidence):
+            steps._record("⑤", {"guild": guild, "member_names": names, "evidence": evidence})
             return 0
 
         async def drafts(guild, **kwargs):
@@ -113,17 +116,38 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((7, 20), (drafts["deadline"].hour, drafts["deadline"].minute))   # 要在 07:30 維護時段結束前收掉
         self.assertEqual(APP_TZ, drafts["deadline"].tzinfo)
         self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"])
-        self.assertEqual(self.steps.kwargs_of("⑤"), {"guild": GUILD, "member_names": {"1": ["甲"]}})
+        self.assertEqual(self.steps.kwargs_of("⑤"), {"guild": GUILD, "member_names": {"1": ["甲"]},
+                                                     "evidence": self.steps.evidence})
         batch = self.steps.kwargs_of("③")
         self.assertEqual((batch["guild_id"], batch["model"], batch["member_names"]), (9, "主模型", {"1": ["甲"]}))
         publish = self.steps.kwargs_of("④")
         self.assertEqual((publish["guild_id"], publish["mode"], publish["member_names"]), (9, "on", {"1": ["甲"]}))
+
+    async def test_slang_shares_names_and_evidence_for_one_round_only(self):
+        """空結果也要沿用，下一輪改名與新的佐證才重新讀。"""
+        with mock.patch.object(member_names, "member_names_from_guild", side_effect=[{"1": ["甲"]}, {"1": ["乙"]}]) as names:
+            for label, evidence in (("甲", self.steps.evidence), ("乙", {})):
+                self.steps.calls.clear()
+                self.steps.evidence = evidence
+                await dm.run_once(GUILD)
+                collected = self.steps.kwargs_of("⑤")
+                self.assertEqual(collected["member_names"], {"1": [label]})
+                self.assertIs(collected["member_names"], self.steps.kwargs_of("④")["member_names"])
+                self.assertIs(collected["evidence"], evidence)
+        self.assertEqual(names.call_count, 2)
+
+    async def test_publish_off_still_collects_and_drafts(self):
+        with mock.patch.object(agent_publish, "effective_publish_mode", return_value="off"):
+            await dm.run_once(GUILD)
+        self.assertIsNone(self.steps.kwargs_of("⑤")["evidence"], "沒算過才讓收詞自己補算")
+        self.assertEqual(self.steps.names()[-2:], ["⑤", "⑥"])
 
     async def test_each_failure_is_logged_and_the_rest_still_runs(self):
         self.steps.fail = {"①", "②", "③", "④", "⑤"}
         with self.assertLogs(LOGGER, level="WARNING") as logs:
             await dm.run_once(GUILD)
         self.assertEqual(self.steps.names(), ["①", "②", "③", "④", "⑤", "⑥"], "④ 發布失敗，候選照樣收")
+        self.assertIsNone(self.steps.kwargs_of("⑤")["evidence"])
         self.assertEqual(len([line for line in logs.output if "失敗" in line]), 5, "⑤ 失敗也不影響 ⑥")
 
     async def test_agent_disabled_skips_the_batch_only(self):

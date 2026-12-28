@@ -38,7 +38,7 @@ from llm.ambient.ambient_search import name_parts_for
 from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
 from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
-from llm.persona.member_names import (member_names_from_guild, name_map_lines, name_parts, query_names_member,
+from llm.persona.member_names import (member_names_from_guild, name_map_lines, query_names_member,
                                       strip_reply_anchors)
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
@@ -678,16 +678,9 @@ async def _askai_knowledge(question: str, guild, member_names, *, raw: str | Non
     """夜間資料庫：問句碰到的詞的可信解釋（意思變過的附另一條：問的是以前時主行是那時的意思），加上時間軸（時間詞換成
     日期範圍的事件、提到的人物最近的事件）。開關關著、沒碰到回 None；資料庫的事不擋回答。群友的名字不算詞。
     `question` 是 @ 換成名字的問題；`raw` 是他打的原樣：在問哪個詞照原樣認（@ 換成名字與尾碼之後問句抽不出詞）。"""
-    parts = name_parts(name for names in (member_names or {}).values() for name in names)
-    now = datetime.now(APP_TZ)
-    try:
-        lines = await ambient_knowledge.knowledge_lines(question, now=now, member_parts=parts, with_history=True,
-                                                        feature="/askai", raw=raw) or []
-        timeline = await ambient_knowledge.timeline_lines(question, now=now, member_parts=parts) or []
-    except Exception as exc:  # 邊界：資料庫的事不擋回答
-        logger.warning("askai 夜間資料庫比對失敗：%s", exc)
-        return None
-    return [*lines, *(["時間軸："] + timeline if timeline else [])] or None
+    return await ambient_knowledge.knowledge_for_reply(question, guild=guild, member_names=member_names,
+                                                       now=datetime.now(APP_TZ), feature="/askai", raw=raw,
+                                                       with_history=True, log=logger)
 
 
 def _member_name_screen(guild, user_ids):

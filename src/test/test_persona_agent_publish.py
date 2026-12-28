@@ -342,6 +342,15 @@ class RunPublishTests(unittest.TestCase):
         self.assertEqual(stats, {"skipped": 1})
         store.index_auto_personality.assert_not_called()
 
+    def test_slang_result_keeps_empty_distinct_from_skipped(self):
+        result = publish.SlangResult()
+        with mock.patch.object(publish, "load_guild_state", return_value=({}, {})) as read:
+            asyncio.run(publish.run_publish(guild_id=9, mode="dry_run", slang_result=result))
+            self.assertEqual(result.evidence, {})
+            asyncio.run(publish.run_publish(guild_id=9, mode="off", slang_result=result))
+            self.assertIsNone(result.evidence)
+        read.assert_called_once_with(9)
+
     def test_dry_run_never_writes(self):
         stats, store = self._run("dry_run")
         store.index_auto_personality.assert_not_called()
@@ -565,8 +574,14 @@ class BuildPlansGroupSlangTests(unittest.TestCase):
             "4": {"version": 2, "changes": [item("口頭禪是「阿喵」", ago(1), ago(3))]},
         }
         persons = {"5": nickname_docs("5", intro_alias="柔喵, 阿喵")}
-        with mock.patch.object(publish, "load_guild_state", return_value=(versions, persons)):
-            plans, failed = publish.build_plans(9, now=NOW)
+        result = publish.SlangResult()
+        with mock.patch.object(publish, "load_guild_state", return_value=(versions, persons)) as read:
+            with mock.patch.object(publish, "group_slang_evidence", wraps=publish.group_slang_evidence) as calculate:
+                plans, failed = publish.build_plans(9, now=NOW, slang_result=result)
+            read.assert_called_once_with(9)
+            calculate.assert_called_once()
+            self.assertEqual(result.evidence, {"484": {"1": [sf(ago(1)), sf(ago(3))], "2": [sf(ago(2)), sf(ago(4))]}})
+            self.assertEqual(publish.guild_group_slang_evidence(9, {}), result.evidence, "跳過發布時補算也要排除暱稱")
         self.assertEqual(failed, {})
         self.assertEqual(plans["1"].lite.text, "吐槽擔當")
         self.assertEqual(plans["2"].lite.text, "")

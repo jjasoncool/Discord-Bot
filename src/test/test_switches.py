@@ -138,6 +138,15 @@ class SwitchesTests(unittest.TestCase):
         self.assertEqual(switches.Switches().telegram_filter_mode, "off")
         self.assertEqual(switches.Switches().ambient_search_mode, "off")
         self.assertEqual(switches.Switches().knowledge_local_draft_mode, "off")
+        self.assertEqual(switches.Switches().knowledge_local_compare_mode, "off")
+
+    def test_comparison_can_run_without_enabling_draft_writes(self):
+        self.write({"knowledge_local_compare_mode": "on"})
+        self.assertEqual(switches.current().knowledge_local_compare_mode, "on")
+        self.assertEqual(switches.current().knowledge_local_draft_mode, "off")
+        with self.assertLogs("sys_settings.switches", "WARNING"):
+            self.write({"knowledge_local_compare_mode": "invalid"})
+            self.assertEqual(switches.current().knowledge_local_compare_mode, "off")
 
     def test_local_drafts_switch_on_and_a_bad_value_falls_back_to_off(self):
         self.write({"knowledge_local_draft_mode": "on"})
