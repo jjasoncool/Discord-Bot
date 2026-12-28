@@ -8,8 +8,9 @@ from unittest import mock
 
 import test  # noqa: F401
 
-from services import llm_service
+from services import claude_usage as usage, hermes_jobs as jobs, llm_service
 from sys_settings import sponsor_settings as catalog, switches
+from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import ClaudeSettings, OpenAISettings, load_llm_runtime_config, online_provider
 
 
@@ -50,6 +51,18 @@ class OnlineModelTests(unittest.IsolatedAsyncioTestCase):
         catalog.update_catalog("openai", "nightly", {ASTRA})
         self.assertIsNone(catalog.nightly_models("openai"))
         self.assertEqual(SOL, catalog.resolve_model(SOL))
+
+    async def test_same_hermes_path_binds_workspace_and_ledger_before_dispatch(self):
+        runner = jobs.HermesJobs(HermesSettings())
+        for workspace in ("sponsor", "nightly"):
+            spec = jobs.JobSpec(job_id="check", charge=usage.Charge(workspace, "test"), model=SOL,
+                                input="測試", max_seconds=20, budget_usd=1.0)
+            with mock.patch.object(runner, "_run", new_callable=mock.AsyncMock) as start:
+                await runner.run(spec)
+            sent = start.await_args.args[0]
+            self.assertEqual("openai", sent.charge.provider)
+            self.assertEqual(f"openai-{workspace}", runner._provider(sent))
+            self.assertEqual(f"claude-{workspace}", runner._provider(spec))
 
     def test_cloud_guard_and_api_state_are_independent(self):
         self.assertEqual("openai", online_provider(SOL))

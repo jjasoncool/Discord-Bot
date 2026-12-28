@@ -1,6 +1,6 @@
-"""交給 Hermes 的長工作（交辦研究、夜間工作）：開一件 run、等它做完、拿報告、收尾。
+"""交給 Hermes 的工作（乾爹對話、高階問答、交辦研究、夜間工作）：開一件 run、等它做完、拿報告、收尾。
 
-架構定位：服務層（`services`）。依賴 `services.llm_proxy`（`RELAY_JOBS`：登記工作，Hermes 經轉送打 Claude 時才認得
+架構定位：服務層（`services`）。依賴 `services.llm_proxy`（`RELAY_JOBS`：登記工作，Hermes 經轉送呼叫線上模型時才認得
   是哪件、照它的預算擋；`input_mark`：題目的指紋）、`services.claude_usage`（`Charge`、`Notice`）、
   `sys_settings.hermes_settings`（Hermes 的網址、金鑰、provider 名稱、等多久）、
   `utils.pg_store`（工作表的連線、建表、例外；表在分區 `cloud_llm`）、
@@ -74,7 +74,7 @@
   （遠端的、格式它不收的）會被它原樣寫成一行提示接在題目的文字後面，再一起拿去展開；圖片段補不了空白，只能不收。
 - profile：`JobSpec.profile` 給了就走那個 profile（`/p/<名稱>` 底下、用它自己的金鑰，目前只認 `chat_profile`）；同一件工作
   的開 run、問狀態、steer、叫停、刪 session 都走同一個 profile，走錯會 404，刪 session 會以為刪掉了。
-- 開 run 帶 provider（照工作區：`job_provider_sponsor`／`job_provider_nightly`，兩個工作區的轉送網址不同；只送模型名稱
+- 開 run 依價目表確認供應商，照乾爹或夜間工作區選對應的 provider（只送模型名稱
   Hermes 會用全域預設的 provider）。滿了（429）、正在收尾（503 帶 Retry-After）照 Retry-After 再試幾次：這兩種是 Hermes
   還沒收下就回的，重送不會開出第二件；其他錯誤就是沒開成。
 - 不帶 `Idempotency-Key`：帶了 Hermes 會把報告全文留在 runs_idempotency.db 24 小時（每日備份也會收進去），和「報告不存」
@@ -121,7 +121,9 @@ from llm.prompt.prompt_builder import persona_system, shared_model_notes
 from services.claude_usage import SPONSOR, Charge, Notice
 from services.llm_proxy import RELAY_JOBS, RelayJob, RelayJobs, input_mark
 from sys_settings.hermes_settings import HermesSettings
-from sys_settings.llm_settings import LLM_RUNTIME_CONFIG_PATH, AskAICommandSettings, load_llm_runtime_config
+from sys_settings.llm_settings import (
+    LLM_RUNTIME_CONFIG_PATH, AskAICommandSettings, is_openai_model, load_llm_runtime_config,
+)
 from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from utils.pg_store import PgStore, db_errors
 from utils.runtime_file import default_backup_dir
@@ -327,7 +329,10 @@ def soul_text() -> str:
     if not persona:
         return ""
     try:
-        models = list(load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH).claude.models)
+        config = load_llm_runtime_config(LLM_RUNTIME_CONFIG_PATH)
+        models = list(config.claude.models)
+        if getattr(config, "openai", None):
+            models.extend(config.openai.models)
     except RuntimeError:
         models = []
     notes = shared_model_notes(models)
@@ -413,6 +418,9 @@ class HermesJobs:
         return str(error.get("code") or error.get("type") or "unknown")
 
     def _provider(self, spec: JobSpec) -> str:
+        if spec.charge.provider == "openai":
+            return (self.settings.job_provider_openai_sponsor if spec.charge.workspace == SPONSOR
+                    else self.settings.job_provider_openai_nightly)
         return self.settings.job_provider_sponsor if spec.charge.workspace == SPONSOR else self.settings.job_provider_nightly
 
     async def run(self, spec: JobSpec, on_started: Optional[OnStarted] = None,
@@ -421,6 +429,10 @@ class HermesJobs:
         位子拿到開 run 之前、放掉在刪完 session 之後（被取消時是收尾做完之後）：Hermes 要等 run 真的結束才空出位子。"""
         check_job_id(spec.job_id)
         _check_input(spec.input)
+        if is_openai_model(spec.model):
+            spec = replace(spec, charge=replace(spec.charge, provider="openai"))
+        elif spec.charge.provider != "claude":
+            raise ValueError("線上模型與記帳來源不符")
         # 之後登記的指紋、送給 Hermes 的本文都用這一份：兩邊是同一段字，轉送端點才照內容認得到
         spec = replace(spec, input=defuse_references(spec.input))
         if self._slots is None:

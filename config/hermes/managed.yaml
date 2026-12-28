@@ -17,6 +17,20 @@ providers:
     session_affinity_header: X-Bot-Job
     context_length: 200000
 
+  # Hermes 只持有轉送用的權杖，工作區的 API 金鑰由 bot 挑選。
+  openai-sponsor:
+    base_url: "http://discord-bot:5000/openai/sponsor/v1"
+    api_mode: codex_responses
+    key_env: HERMES_RELAY_KEY
+    session_affinity_header: X-Bot-Job
+    context_length: 200000
+  openai-nightly:
+    base_url: "http://discord-bot:5000/openai/nightly/v1"
+    api_mode: codex_responses
+    key_env: HERMES_RELAY_KEY
+    session_affinity_header: X-Bot-Job
+    context_length: 200000
+
 gateway:
   api_server:
     max_concurrent_runs: 6                # 全部 profile 共用；對話 4、研究 1、夜間 1 由 bot 分配
