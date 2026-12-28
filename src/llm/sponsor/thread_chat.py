@@ -20,7 +20,7 @@
 - `ThreadDocumentDesk(client, store, now=)`：乾爹串交檔的地方（`services.claude_documents.DocumentDesk`）；
   `delivery_text(order, delivery)` 是交檔那則的字。
 - `archive_extra_threads(client, store, owner_id, settings, *, now)`：擁有者開著的串超過上限，封存最久沒動的那幾串。
-- `local_reason(result)`：Claude 沒答、要改用本地時的原因（/askai 高階共用）；被擋下或有答回 None。
+- `local_reason(result, model=)`：線上模型沒答、要改用本地時的原因（/askai 高階共用）；被擋下或有答回 None。
 - `set_thread_lock(thread, locked)`：一串鎖起來或解開（已經是那樣就不動），回有沒有改。
   `sync_owner_locks(client, store, member)`：一位擁有者加成的狀態變了（成員更新），這個伺服器裡他的串照現在的狀態鎖或解。
   `reconcile_locks(store, channel)`：啟動時補做 bot 沒在線時錯過的加成變化（乾爹頻道裡鎖著與開著的串）。
@@ -115,7 +115,7 @@ from services.claude_documents import (Delivery, DocOrder, DocumentRound, delive
 from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_lines
 from services.llm_service import ClaudeCall
 from sys_settings import switches
-from sys_settings.llm_settings import AskAICommandSettings
+from sys_settings.llm_settings import AskAICommandSettings, is_openai_model
 from sys_settings.sponsor_settings import SponsorSettings
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
@@ -138,7 +138,7 @@ LOCKED = "-# 你現在沒有加成，這串先鎖起來（還看得到，不能�
 PAUSED = "AI 對話暫停中，晚點再來。"
 #: 這一輪暫時沒回成（沒有結果、逾時、連不上…，或途中出錯）、沒經過本地接手時貼的一行，那題留到下一輪
 FAILED = "-# ⚠️ 這次沒有順利回答，再講一句就會接著回。"
-#: Claude 沒答、本地接手也暫時沒回成時貼的一行；`reason` 是 `local_reason` 的原因
+#: 本地接手也暫時沒回成時貼的一行；`reason` 是 `local_reason` 的原因
 LOCAL_FAILED = "-# ⚠️ {reason}，本地的琇紫也沒回成，再講一句就會接著回。"
 #: 這題本身答不出來時貼的一行（回覆那題、那題算回過）：`who` 是「這題」或「原因，本地的琇紫」，`what` 是卡在哪裡
 CONTENT_FAILED = "-# ⚠️ {who}{what}，換個問法再問一次。"
@@ -169,33 +169,47 @@ SPONSOR_THREAD_LABEL = "乾爹串"
 SPONSOR_RULES_PATH = PROMPTS_DIR / "sponsor_chat_rules.txt"
 _ASKAI = AskAICommandSettings()
 
-#: Claude 沒答、改用本地時說明的原因（/askai 高階與乾爹串共用；個人上限、這期總額、今天夜間工作的分開講：
+#: 改用本地時說明的原因（/askai 高階與乾爹串共用；個人上限、這期總額、今天夜間工作的分開講：
 #: 總額是乾爹與夜間共用的一個池，不是乾爹自己的總池）
-REASON_PERSON_QUOTA = "你這期的乾爹額度用完了"
+REASON_PERSON_QUOTA = "你這期的乾爹額度不夠"
 #: 這期最後幾天放寬時，每人上限每天照帳重算：講「今天的」；隔天重算的上限可能更小、最後一天之後是新的一期，
 #: 所以只說明天會重新算，不承諾能再用
-REASON_PERSON_DAY_QUOTA = f"你今天的乾爹額度用完了（{RELAXED_RULE}，明天會重新算上限）"
-REASON_POOL_QUOTA = "這期的 Claude 總額度用完了"
+REASON_PERSON_DAY_QUOTA = f"你今天的乾爹額度不夠（{RELAXED_RULE}，明天會重新算上限）"
+REASON_POOL_QUOTA = "這期的 Claude 總額度不夠"
 REASON_NIGHTLY_QUOTA = "今天夜間工作的額度用完了"
-REASON_PAUSED = "高階模式暫停中"
+REASON_PAUSED = "你選的高階模型目前無法使用"
 REASON_UNAVAILABLE = "線上模型暫時用不了"
 _QUOTA_REASONS = {"user": REASON_PERSON_QUOTA, "user_today": REASON_PERSON_DAY_QUOTA, "nightly": REASON_NIGHTLY_QUOTA}
 #: 個人額度的原因（/askai 高階的回答是公開的，這幾種只給本人看）
 PERSONAL_QUOTA_SCOPES = frozenset({"user", "user_today"})
 
 
-def local_reason(result) -> Optional[str]:
-    """Claude 沒答（`generate_reply` 回 `claude_` 開頭的 error_kind）時要改用本地的原因；被 Claude 擋下照它的拒絕、
-    有答到都回 None。額度不夠時 `error_detail` 是哪個上限（`user` 個人、`user_today` 放寬期間個人今天的、`pool` 這期
-    總額、`nightly` 今天夜間工作的）。"""
+def local_reason(result, *, model: Optional[str] = None) -> Optional[str]:
+    """兩家沿用同一組錯誤代碼。模型拒答時保留原答覆，不交給本地代答。"""
     kind = result.error_kind or ""
     if not kind.startswith("claude_") or kind == "claude_refusal":
         return None
+    return failure_reason(kind, result.error_detail, model=model) or REASON_UNAVAILABLE
+
+
+def failure_reason(kind: str, detail: Optional[str], *, model: Optional[str] = None) -> Optional[str]:
+    """預扣不足與服務端沒錢分開講。前者可能還夠問短一點的題目。"""
+    provider = "GPT" if is_openai_model(model) else "Claude"
     if kind == "claude_quota":
-        return _QUOTA_REASONS.get(result.error_detail or "", REASON_POOL_QUOTA)
+        if detail == "openai_pool" or (detail == "pool" and provider == "GPT"):
+            return "GPT 總額度不夠"
+        return _QUOTA_REASONS.get(detail or "", REASON_POOL_QUOTA)
     if kind == "claude_off":
         return REASON_PAUSED
-    return REASON_UNAVAILABLE
+    if detail in {"credit", "org_limit", "workspace_limit", "spend_limit", "insufficient_quota"}:
+        return f"{provider} 的服務額度不足"
+    if detail == "billing":
+        return f"{provider} 的帳務異常，暫時不能用"
+    if detail in {"auth", "no_key"}:
+        return f"{provider} 的授權異常，暫時不能用"
+    if detail == "model_not_found":
+        return f"{provider} 目前不提供所選的模型"
+    return None
 
 
 class ReplyEngine(Protocol):

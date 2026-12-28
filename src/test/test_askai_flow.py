@@ -43,9 +43,13 @@ from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
 from services.hermes_jobs import JobResult  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 from llm.prompt.prompt_builder import build_prompt_bundle  # noqa: E402
-from sys_settings import tool_access  # noqa: E402
-from sys_settings.llm_settings import ClaudeDocuments  # noqa: E402
+from sys_settings import sponsor_settings, tool_access  # noqa: E402
+from sys_settings.llm_settings import ClaudeDocuments, ClaudeSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
+
+
+def setUpModule():
+    unittest.enterModuleContext(mock.patch.object(ClaudeSettings, "workspace_key", return_value="fake"))
 
 
 def _gone():
@@ -195,7 +199,7 @@ class _Harness:
         self.emoji_result = ([], [])
         self.deleted = None          # 這個頻道最近被刪的訊息（deleted_context 的回傳）
         self.deleted_calls = []
-        self.fallback_charges = []   # Claude 網搜備援記在誰（高階題才會新建）
+        self.fallback_charges = []   # 付費網搜備援記在誰（高階題才會新建）
         self.local_search = self._remote_web_search("夜間")   # 本地題的網搜（模組載入時就建好的那個）的替身
         self.fallback_charges.clear()
         self.foreground = 0          # 標記前景（本地大模型）活動幾次
@@ -203,6 +207,7 @@ class _Harness:
         self.switch = SimpleNamespace(askai_web_search_mode=web_mode, askai_intel_search_mode=intel_mode,
                                       askai_rerank_mode="off", askai_chat_search_mode=chat_mode,
                                       askai_image_read_mode=image_mode, claude_mode="off", claude_document_mode="off",
+                                      openai_mode="off", claude_web_fallback_mode="on",
                                       sponsor_chat_mode="on", askai_premium_mode="on")
         self.chat_tool_kwargs = None
         self.web_tool_kwargs = None
@@ -286,7 +291,7 @@ class _Harness:
     def _system_prompt(self, model):
         self.system_model = model
         self.system_models = [*getattr(self, "system_models", []), model]
-        return f"SYSTEM:{model}" if lc.is_claude_model(model) else "SYSTEM"
+        return f"SYSTEM:{model}" if lc.is_online_model(model) else "SYSTEM"
 
     def _note_foreground(self):
         self.foreground += 1
@@ -728,7 +733,7 @@ def _claude_failed(kind, detail=None):
 
 
 class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
-    """/askai 高階（Claude，經 Hermes）這一題怎麼收資料、怎麼送、沒答時怎麼改用本地。"""
+    """/askai 高階經 Hermes 怎麼收資料、怎麼送、沒答時怎麼改用本地。"""
 
     def _harness(self, **kwargs):
         return _premium_harness(self, **kwargs)
@@ -758,6 +763,84 @@ class AskaiPremiumFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(h.local_search, h.web_tool_kwargs["search"])
         self.assertEqual(1, h.foreground, "本地題開始時標記前景活動（結束那次在排隊工作者裡）")
         self.assertIn("💬 **回答：** 回答在這", h.sent[0])
+
+    async def test_openai_can_use_chat_and_search_but_never_claude_files_or_claude_search(self):
+        """Claude 的做檔開著也不能跨家開單。查交給 Hermes 的工具、送出的上下文與網搜備援的記帳對象。"""
+        self.enterContext(mock.patch.object(sponsor_settings.OpenAISettings, "workspace_key", return_value="fake"))
+        for model in ("gpt-6.2-sol", "gpt-6.3-astra"):
+            with self.subTest(model=model):
+                h = self._harness(web_mode="tool", chat_mode="on")
+                h.switch.openai_mode = "on"
+                h.doc_settings = ClaudeDocuments(askai_premium=("docx",))
+                await h.run(question="幫我查一下", model=model)
+                spec, = h.jobs.specs
+                self.assertEqual((model, "1111"), (spec.model, spec.charge.user_id))
+                self.assertEqual([], h.llm.calls)
+                self.assertEqual([], h.deleted_calls)
+                self.assertIn("mcp__intel__internet_search", spec.allowed_tools)
+                self.assertIn("mcp__bot_chat__chat_search", spec.allowed_tools)
+                self.assertNotIn("make_document", spec.tool_names)
+                self.assertNotIn("【做檔】", spec.instructions)
+                self.assertEqual({None}, set(h.fallback_charges))
+                self.assertIn("高階 GPT", h.sent[0])
+
+    async def test_openai_search_follows_the_provider_switch_and_bills_the_asker(self):
+        """關鍵字與工具兩條路都要認同一個付費對象。備援關著時仍可以查免費來源。"""
+        self.enterContext(mock.patch.object(sponsor_settings.OpenAISettings, "workspace_key", return_value="fake"))
+        for mode in ("keyword", "tool"):
+            for fallback in ("on", "record", "off"):
+                with self.subTest(mode=mode, fallback=fallback):
+                    h = self._harness(web_mode=mode, web_triggered=True)
+                    h.switch.claude_mode, h.switch.openai_mode = "off", "on"
+                    h.switch.claude_web_fallback_mode = fallback
+                    await h.run(question="今天台北天氣", model="gpt-6.2-sol")
+                    ref = h.jobs.specs[0].charge.ref
+                    charge = Charge(SPONSOR, "web_fallback", user_id="1111", ref=ref, provider="openai")
+                    expected = charge if fallback != "off" else None
+                    self.assertEqual([expected] * (2 if mode == "tool" else 1), h.fallback_charges)
+                    if mode == "keyword":
+                        self.assertEqual(1, len(h.web_calls))
+
+    async def test_openai_failures_never_bill_claude_or_blame_the_asker(self):
+        self.enterContext(mock.patch.object(sponsor_settings.OpenAISettings, "workspace_key", return_value="fake"))
+        for kind, detail, reason in (("claude_quota", "pool", "GPT 總額度不夠"),
+                                     ("claude_unavailable", "credit", "GPT 的服務額度不足"),
+                                     ("claude_unavailable", "billing", "GPT 的帳務異常"),
+                                     ("claude_unavailable", "auth", "GPT 的授權異常")):
+            with self.subTest(detail=detail):
+                h = self._harness(web_mode="tool")
+                h.switch.openai_mode, h.switch.claude_mode = "on", "off"
+                h.jobs.result = JobResult("j", "failed", failure=(kind, detail))
+                await h.run(model="gpt-6.2-sol")
+                self.assertEqual(["主模型"], [call["model"] for call in h.llm.calls])
+                self.assertEqual("網搜:None", h.web_tool_kwargs["search"].label, "本地接手後不再啟用付費網搜")
+                self.assertIn(reason, h.sent[0])
+                self.assertNotIn("乾爹額度", h.sent[0])
+
+    async def test_the_asker_gets_the_quota_notice_even_if_the_public_reply_fails(self):
+        h = self._harness()
+        h.jobs.result = JobResult("j", "failed", failure=("claude_quota", "user"))
+        h.fail_after = 0
+        with self.assertRaisesRegex(RuntimeError, "送不出去"):
+            await h.run(model=SONNET)
+        self.assertNotIn("乾爹額度", h.sent[0])
+        text, kwargs = h.interaction.followup.sent[-1]
+        self.assertIn("乾爹額度不夠", text)
+        self.assertTrue(kwargs["ephemeral"])
+
+    async def test_disabling_before_generation_never_sends_a_stale_model_or_bills_nightly(self):
+        for menu in ([{}], [{SONNET: ("Sonnet", "")}, {}]):
+            with self.subTest(menu=menu):
+                h = self._harness(web_mode="tool")
+                with mock.patch.object(lc, "_premium_menu", side_effect=menu):
+                    await h.run(model=SONNET)
+                self.assertEqual([], h.jobs.specs)
+                self.assertEqual(["主模型"], [call["model"] for call in h.llm.calls])
+                self.assertEqual("網搜:None", h.web_tool_kwargs["search"].label)
+                self.assertIn(lc.PREMIUM_PAUSED, h.sent[0])
+        with mock.patch.object(lc, "online_provider", return_value=None):
+            h = await self._harness(web_mode="tool").run(model=SONNET)
+            self.assertEqual([None, None], h.fallback_charges, "準備網搜時查不到供應商，兩段都只用免費來源")
 
     async def test_keyword_search_fallback_is_billed_to_the_asker_too(self):
         h = await self._harness(web_mode="keyword", web_triggered=True).run(question="今天台北天氣", model=SONNET)
@@ -949,7 +1032,7 @@ class _FakeOrders:
         return []
 
 
-def _premium_harness(test, **kwargs):
+def _premium_harness(case, **kwargs):
     """高階題的測試台：Claude 總開關與做檔開關開著，交給 Hermes 的對話工作（`h.jobs`）與做檔服務（`h.orders`）換成
     假的；做檔的設定是 `h.doc_settings`（預設 /askai 高階沒有開放的格式＝不給做檔工具，要做檔的測試自己給）。"""
     h = _Harness(**kwargs)
@@ -962,7 +1045,7 @@ def _premium_harness(test, **kwargs):
                   mock.patch.object(lc, "get_document_orders", lambda: h.orders),
                   mock.patch.object(askai_documents, "get_document_orders", lambda: h.orders)):
         stack.enter_context(patch)
-    test.addCleanup(stack.close)
+    case.addCleanup(stack.close)
     h.jobs = h.cog._hermes_chat = _FakeChatJobs()
     return h
 
@@ -1243,7 +1326,7 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
     """選了高階之後：誰能用、排哪條隊；乾爹串裡不能用 /askai。"""
 
     def setUp(self):
-        self.switch = SimpleNamespace(askai_premium_mode="on", claude_mode="on")
+        self.switch = SimpleNamespace(askai_premium_mode="on", claude_mode="on", openai_mode="off")
         self.sponsor = True
         self.enterContext(mock.patch.object(lc.switches, "current", lambda: self.switch))
         self.enterContext(mock.patch.object(lc, "is_sponsor", lambda user: self.sponsor))
@@ -1259,15 +1342,29 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
                 setattr(self.switch, switch, "off")
                 self.assertEqual((None, lc.PREMIUM_PAUSED), lc._premium_model(object(), SONNET))
                 setattr(self.switch, switch, "on")
-        with self.assertLogs(lc.logger, "WARNING"):
-            self.assertEqual((None, lc.PREMIUM_PAUSED), lc._premium_model(object(), "主模型"),
-                             "選項的模型不在 Claude 清單上就不送（送了會打到本地後端）")
+        self.assertEqual((None, lc.PREMIUM_PAUSED), lc._premium_model(object(), "主模型"),
+                         "手填選單外的名字一律不用")
 
-    def test_every_choice_is_on_the_claude_list(self):
-        self.assertEqual(["claude-sonnet-5-5", "claude-opus-5-5"], [c.value for c in lc.PREMIUM_CHOICES])
-        for choice in lc.PREMIUM_CHOICES:
-            self.assertTrue(lc.is_claude_model(choice.value), choice.value)
+    async def test_the_menu_and_the_submitted_value_are_checked_separately(self):
+        interaction = _interaction()
+        options = await lc._premium_choices(interaction, "")
+        self.assertEqual([SONNET, "claude-opus-5-5"], [c.value for c in options])
+        for choice in options:
+            self.assertTrue(lc.is_online_model(choice.value), choice.value)
             self.assertLessEqual(len(choice.name), 100, "Discord 選項名稱上限 100 字")
+        self.switch.claude_mode, self.switch.openai_mode = "off", "on"
+        with mock.patch.object(sponsor_settings.OpenAISettings, "workspace_key", return_value="fake"):
+            gpt = await lc._premium_choices(interaction, "gPt")
+            self.assertEqual(["gpt-6.2-sol", "gpt-6.3-astra"], [c.value for c in gpt])
+            self.assertEqual(gpt[:1], await lc._premium_choices(interaction, "Sol"))
+            self.assertEqual([], await lc._premium_choices(interaction, "Sonnet"))
+            queued, replies = await self._ask(premium=SONNET)
+            self.assertEqual([None], [i.model for i in queued["local"]], "選好後才停用，也不能自動換另一家")
+            self.assertIn(lc.PREMIUM_PAUSED, replies[0])
+            queued, _ = await self._ask(premium=gpt[-1].value)
+            self.assertEqual([gpt[-1].value], [i.model for i in queued["premium"]])
+            self.sponsor = False
+            self.assertEqual([], await lc._premium_choices(interaction, ""))
 
     async def _ask(self, *, premium=None, in_sponsor_thread=False, image=None):
         cog = lc.LLMCommands.__new__(lc.LLMCommands)
@@ -1299,14 +1396,14 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
         return queued, replies
 
     async def test_a_premium_question_takes_its_own_queue(self):
-        queued, replies = await self._ask(premium=lc.PREMIUM_CHOICES[1])
+        queued, replies = await self._ask(premium="claude-opus-5-5")
         self.assertEqual([], queued["local"])
         self.assertEqual([("claude-opus-5-5", None)], [(i.model, i.note) for i in queued["premium"]])
         self.assertIn("已加入高階排隊（前面 0 則）", replies[0], "產圖佔著顯示卡也不影響高階")
 
     async def test_a_premium_question_from_a_non_sponsor_queues_locally_with_a_note(self):
         self.sponsor = False
-        queued, replies = await self._ask(premium=lc.PREMIUM_CHOICES[0])
+        queued, replies = await self._ask(premium=SONNET)
         self.assertEqual([(None, lc.PREMIUM_NOT_SPONSOR)], [(i.model, i.note) for i in queued["local"]])
         self.assertEqual([], queued["premium"])
         self.assertIn("產圖", replies[0])
@@ -1322,7 +1419,7 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("目前僅支援", replies[0])
 
     async def test_askai_is_refused_in_a_sponsor_thread(self):
-        for premium in (None, lc.PREMIUM_CHOICES[0]):
+        for premium in (None, SONNET):
             with self.subTest(premium=premium):
                 queued, replies = await self._ask(premium=premium, in_sponsor_thread=True)
                 self.assertEqual({"local": [], "premium": []}, queued, "本地與高階都不排")

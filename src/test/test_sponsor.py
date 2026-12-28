@@ -1197,7 +1197,7 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["claude-opus-5-5", "本地模型"], [c["model"] for c in self.engine.calls])
         self.assertIsNone(self.engine.calls[1]["claude"])
         self.assertEqual([False, False], [s["local_layer"] for s in self.systems], "本地接手也不帶那段尺度")
-        self.assertEqual(["好喔\n-# 你這期的乾爹額度用完了，這次由本地的琇紫接手。"], self.sent_text)
+        self.assertEqual(["好喔\n-# 你這期的乾爹額度不夠，這次由本地的琇紫接手。"], self.sent_text)
 
     async def test_a_refusal_stands(self):
         self.engine.results = [GenerateReplyResult(reply="⚠️ 這題被擋下了", prompt_record_log="", messages_sent=[],
@@ -3267,7 +3267,7 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hermes_wrapping_up_after_an_error_is_not_a_report(self):
         cases = (
-            (("claude_quota", "user"), None, "你這期的乾爹額度用完了"),
+            (("claude_quota", "user"), None, "你這期的乾爹額度不夠"),
             (("claude_quota", "pool"), None, "這期的 Claude 額度用完了"),
             (("claude_unavailable", "job_budget"), None, "這件研究的預算用完了"),
             (("claude_unavailable", "connection"), None, "線上模型那邊出了錯"),
