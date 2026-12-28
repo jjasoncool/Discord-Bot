@@ -2,15 +2,18 @@
 
 - 同一系列只給官方仍提供、且已核價的最新版。清單分工作區，換代不得改送其他供應商。
 - 上游分頁全部成功才替換清單，撤下的版本和未核價的版本不出現在選單。
+- 夜間的供應商、額度與派工一致，不因乾爹工作區或另一家的設定而改變。
 - 線上模型不能走本地後端，供應商的開關、錯誤和金鑰也各自獨立。
 """
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import test  # noqa: F401
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from llm.ambient import ambient_knowledge as ak
 from services import claude_usage as usage, hermes_jobs as jobs, llm_proxy, llm_service
 from sys_settings import sponsor_settings as catalog, switches
 from sys_settings.hermes_settings import HermesSettings
@@ -84,6 +87,16 @@ class OnlineModelTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ok)
             self.assertIn("503", note)
             self.assertEqual([SOL], list(catalog.available_models()))
+
+    async def test_nightly_freezes_the_selection_and_does_not_subtract_another_providers_promises(self):
+        deps = ak._deps(ak.NightDeps(store=object(), jobs=object(), runner=object()))
+        self.assertEqual(("openai", SOL, ASTRA), (deps.provider, deps.settings.model, deps.settings.larger_model))
+        ledger = mock.AsyncMock()
+        ledger.abudget_today.return_value = SimpleNamespace(nightly_usd=1.25)
+        with mock.patch.object(usage, "get_ledger", return_value=ledger), mock.patch.object(ak, "_research_promised") as promised:
+            self.assertEqual(1.25, await ak._spendable(deps.provider))
+        ledger.abudget_today.assert_awaited_once_with(provider="openai")
+        promised.assert_not_called()
 
     async def test_same_hermes_path_binds_workspace_and_ledger_before_dispatch(self):
         runner = jobs.HermesJobs(HermesSettings())

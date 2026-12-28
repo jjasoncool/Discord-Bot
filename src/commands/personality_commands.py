@@ -406,7 +406,10 @@ class PersonalityCommands(commands.Cog):
         回「開始了」那句，做完私訊群主一行。"""
         if switches.current().knowledge_mode not in ("dry_run", "on"):
             return "⚠️ 夜間資料庫的開關 knowledge_mode 關著，新詞查證不會跑。"
-        if llm_service.claude_ready_kind() == "claude_off":
+        if getattr(switches.current(), "knowledge_provider", "claude") == "openai":
+            if switches.current().openai_mode != "on":
+                return "⚠️ OpenAI 的總開關 openai_mode 關著，新詞查證不會跑。"
+        elif llm_service.claude_ready_kind() == "claude_off":
             return "⚠️ 線上模型的總開關 claude_mode 關著，新詞查證不會跑。"
         if ambient_knowledge.collecting() is None:
             return "⚠️ 還沒設夜間不讀的頻道（主控台「頻道設定」），新詞查證不會跑。"

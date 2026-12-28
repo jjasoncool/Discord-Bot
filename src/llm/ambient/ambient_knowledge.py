@@ -73,7 +73,8 @@
   `dry_run_nights(store)`（照跑不寫做完、真的核對過詞的晚數，開寫入的守門與狀態面板共用）；
   常數 `FEATURE_EVENING`、`FEATURE_MORNING`（用量帳定義的夜間功能代號，這裡沿用）、`ALERT_KIND`、`LOCAL_TRIGGERS`、`RESTART_NOTE`。
 - 排程：`schedule_loop(bot)`（給 `supervise`）、`tick(bot, now, deps=)`、`recover_jobs(deps)`、`window_of`、
-  `next_window_start`。
+  `next_window_start`。早晚、手動與本地補寫取得同一把鎖後，才讀 `knowledge_provider` 和夜間工作區可用的已核價模型。
+  一輪內的預算和派工固定用這次選擇，本地補寫仍用維護流程交進來的本地模型。
 
 規則：
 - 只比訊息本文，不比顯示名稱（很多暱稱就是角色名）。英數的詞要前後都是字界；中文兩個字以下的詞要前後都是字界
@@ -121,7 +122,7 @@
   每晚都會再算出來，靠「同一則、同一個詞、同一個來源只記一次」不重複多記。
 - 退回要馬上生效：退回的詞義先從手上的清單拿掉，而且在「退回之後才開始讀」的那一次讀成功之前，讀回來的都再濾一次
   （退回時剛好有一次在讀，讀到的是退回前的資料；重讀失敗則留著舊清單，舊清單裡也已經拿掉了）。
-- 晚上、早上：開關 `knowledge_mode` 是 off 時不讀、不建夜間資料庫的表；總開關 `claude_mode` 是群主關的就不跑、不寫紀錄；
+- 晚上、早上：開關 `knowledge_mode` 是 off 時不讀、不建夜間資料庫的表；所選供應商的總開關是群主關的就不跑、不寫紀錄；
   線上模型或 Hermes 的金鑰不齊記一輪失敗並私訊群主。錢每輪問用量帳今天夜間還能花多少（`_budget_today` 是唯一叫它的地方），
   晚上先替還沒跑的早上留一份，剩的照詞數分給每一批（分到的不到 `min_batch_usd` 時給 `min_batch_usd`），剩的不到
   `min_batch_usd` 就不開新的一批並私訊一次。
@@ -225,6 +226,7 @@ from llm.storage.knowledge_store import (
 from services.claude_usage import FEATURE_EVENING, FEATURE_MORNING
 from sys_settings import switches, tool_access
 from sys_settings.paths import PROMPTS_DIR
+from sys_settings.sponsor_settings import nightly_models
 from sys_settings.time_settings import APP_TZ
 from utils import hot_files, owner_alerts
 from utils.background_tasks import spawn
@@ -392,16 +394,16 @@ def _fit(head: str, body: str, limit: int) -> str:
     return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
 
 
-_DAY_SETTINGS = None
+_BASE_SETTINGS = None
 
 
-def _day_settings():
-    """白天帶條目的字數（`KnowledgeJobSettings.inject_*`）；呼叫端沒給時用這份，建一次。"""
-    global _DAY_SETTINGS
-    if _DAY_SETTINGS is None:
+def _base_settings():
+    """白天帶條目的字數與排程時窗等固定設定。每輪另拷一份填入當時可用的模型。"""
+    global _BASE_SETTINGS
+    if _BASE_SETTINGS is None:
         from sys_settings.llm_settings import KnowledgeJobSettings
-        _DAY_SETTINGS = KnowledgeJobSettings()
-    return _DAY_SETTINGS
+        _BASE_SETTINGS = KnowledgeJobSettings()
+    return _BASE_SETTINGS
 
 
 def _until(entry: Published) -> str:
@@ -413,7 +415,7 @@ def _until(entry: Published) -> str:
 def line_for(match: Match, *, today: date, limit: Optional[int] = None) -> str:
     """一個詞帶進對話的那一行，連開頭最多 `limit` 字（沒給照設定）。挑中的那條在今天以前就結束了（只剩舊的意思）時標期間、
     寫「以前指」、用法標成當時的，不能讀成現在的意思。"""
-    limit = limit or _day_settings().inject_line_chars
+    limit = limit or _base_settings().inject_line_chars
     entry = match.entry
     label = category_label(entry.category)
     if _ended(entry, today):
@@ -427,7 +429,7 @@ def line_for(match: Match, *, today: date, limit: Optional[int] = None) -> str:
 def history_line(match: Match, *, today: date, limit: Optional[int] = None) -> Optional[str]:
     """/askai 附在主行後面的一行：主行是現在的意思時附最晚結束的舊意思（「以前（～年月）」）；主行是舊的意思（問的是以前）
     時附現在的意思。沒有另一條就回 None。字數上限同 `line_for`。"""
-    limit = limit or _day_settings().inject_line_chars
+    limit = limit or _base_settings().inject_line_chars
     if _ended(match.entry, today):
         current = [e for e in match.others if not _ended(e, today)]
         if not current:
@@ -598,7 +600,7 @@ async def knowledge_lines(text: str | list[Scan], *, now: datetime, member_parts
     scans = [scan for scan in scans if (scan.text or "").strip()]
     if not scans:
         return None
-    s = settings or _day_settings()
+    s = settings or _base_settings()
     index = await _cache(cache).index()
     today = now.date()
     parts = list(member_parts)
@@ -1682,19 +1684,19 @@ def quality_for(per_term_usd: float, settings) -> Quality:
 
 # ── 外面的東西：每一個都只在這裡叫，測試換掉這幾個名字 ──
 
-async def _budget_today():
+async def _budget_today(provider: str = "claude"):
     """用量帳算的「今天」：夜間工作今天還能花多少（`nightly_usd`：替乾爹留了、顧到這期剩幾天、不超過這期還沒用的）。
     插話與本地 /askai 記在夜間工作區的網搜備援只算進這期已用，不扣夜間今天的。"""
     from services.claude_usage import get_ledger
-    return await get_ledger().abudget_today()
+    return await get_ledger().abudget_today(provider=provider)
 
 
-async def _spendable() -> float:
+async def _spendable(provider: str = "claude") -> float:
     """今天夜間還能花多少：用量帳的 `nightly_usd`，再扣掉交辦研究已經答應、還沒花掉的（兩邊從同一個這期總額拿錢：不扣的話
     夜間可能把乾爹確認過的那件研究要用的錢花掉，研究跑到一半被這期總額擋下）。"""
-    today = await _budget_today()
+    today = await _budget_today(provider)
     left = float(today.nightly_usd)
-    promised = await _research_promised()
+    promised = await _research_promised() if provider == "claude" else 0.0
     if promised:
         left = min(left, float(today.total_usd) - float(today.spent_usd) - promised)
     return max(0.0, left)
@@ -1723,18 +1725,26 @@ async def _job_usage(job_id: str):
         return None
 
 
-def _not_ready() -> Optional[str]:
+def _not_ready(provider: str, model: str) -> Optional[str]:
     """晚上、早上開跑前：能不能送線上模型（總開關）、夜間工作區的金鑰、Hermes 的轉送與 API 金鑰。可以回 None。
     不看「最近連不連得上」：那份只有乾爹工作區會記，看它會讓夜間白停一晚；真的連不上時那一批會失敗、記下種類。"""
     from services import llm_service
     from sys_settings.hermes_settings import HermesSettings
-    from sys_settings.llm_settings import ClaudeSettings
+    from sys_settings.llm_settings import ClaudeSettings, OpenAISettings
 
-    kind = llm_service.claude_ready_kind()
-    if kind is not None:
-        return kind
-    if not ClaudeSettings().nightly_api_key:
+    if provider == "openai":
+        if switches.current().openai_mode != "on":
+            return "claude_off"
+        keys = OpenAISettings()
+    else:
+        kind = llm_service.claude_ready_kind()
+        if kind is not None:
+            return kind
+        keys = ClaudeSettings()
+    if not keys.nightly_api_key:
         return "no_nightly_key"
+    if not model:
+        return "no_nightly_model"
     hermes = HermesSettings()
     if not hermes.relay_key:
         return "no_relay_key"
@@ -1771,13 +1781,14 @@ class NightDeps:
     settings: Any = None
     now: Callable[[], datetime] = field(default=lambda: datetime.now(APP_TZ))
     session_factory: Optional[Callable[[], Any]] = None
+    provider: str = "claude"
 
 
 _RUNNER = None
 
 
-def _deps(deps: Optional[NightDeps]) -> NightDeps:
-    """沒給的補上正式的：Hermes 只用這個模組的一份（不限件數：夜間一次只跑一件）。"""
+def _resources(deps: Optional[NightDeps] = None) -> NightDeps:
+    """排程可跨輪共用的資料庫和 Hermes。啟動時先收尾，不在這裡決定下一輪用哪家。"""
     global _RUNNER
     deps = deps or NightDeps()
     if deps.store is None:
@@ -1790,13 +1801,23 @@ def _deps(deps: Optional[NightDeps]) -> NightDeps:
             from services.hermes_jobs import HermesJobs
             _RUNNER = HermesJobs()
         deps.runner = _RUNNER
-    if deps.settings is None:
-        from sys_settings.llm_settings import KnowledgeJobSettings
-        deps.settings = KnowledgeJobSettings()
     if deps.session_factory is None:
         from utils.safe_fetch import public_only_session
         deps.session_factory = public_only_session
     return deps
+
+
+def _deps(deps: Optional[NightDeps]) -> NightDeps:
+    """取得輪次鎖後才選模型，避免排隊時改設定卻扣到上一家。測試給定的模型與供應商照用。"""
+    shared = _resources(deps)
+    if shared.settings is not None:
+        return shared
+    current = switches.current()
+    provider = getattr(current, "knowledge_provider", "claude")
+    # 沒有基本款就讓開跑檢查擋下，不拿設定預設的 Claude 型號頂替。
+    base, larger = nightly_models(provider, current=current) or ("", "")
+    settings = _base_settings().model_copy(update={"model": base, "larger_model": larger})
+    return replace(shared, provider=provider, settings=settings)
 
 
 # ── 工作包 ──
@@ -2057,7 +2078,7 @@ async def run_job(deps: NightDeps, *, job_id: str, feature: str, model: str, bud
         job_id=job_id, kind="nightly", workspace=NIGHTLY, user_id=None, thread_id=None, model=model, status="running",
         topic=f"夜間資料庫 {job_id}", budget_usd=budget, max_seconds=int(max_seconds), created_at=started, started_at=started))
     # 放行的工具照授權表的夜間那列（早晚兩輪都是），登記給轉送端點
-    spec = JobSpec(job_id=job_id, charge=Charge(NIGHTLY, feature, ref=job_id), model=model, budget_usd=budget,
+    spec = JobSpec(job_id=job_id, charge=Charge(NIGHTLY, feature, ref=job_id, provider=deps.provider), model=model, budget_usd=budget,
                    max_seconds=max_seconds, input=text, instructions=instructions or None, wrap_up_text=wrap_up,
                    model_options={"reasoning_effort": effort} if effort else None,
                    allowed_tools=tool_access.wire_names(tool_access.allowed_tools("nightly", "system")))
@@ -2398,8 +2419,8 @@ async def _evening_events(deps: NightDeps, mode: str, today: date) -> tuple[list
 
 async def run_evening(bot, *, deps: Optional[NightDeps] = None, deadline: Optional[datetime] = None) -> RoundOutcome:
     """晚上那輪。`deadline` 是時段的結束（排程給；手動跑沒給就從現在起算兩小時）。早晚與本地補寫同時只跑一輪。"""
-    deps = _deps(deps)
     async with _ROUND_LOCK:
+        deps = _deps(deps)
         return await _evening(bot, deps, deadline or deps.now() + timedelta(hours=2))
 
 
@@ -2409,7 +2430,7 @@ async def _evening(bot, deps: NightDeps, deadline: datetime) -> RoundOutcome:
     excluded = collecting()
     if excluded is None:
         return _skip("evening", now, "knowledge_mode 關著，或還沒設夜間不讀的頻道")
-    blocked = _not_ready()
+    blocked = _not_ready(deps.provider, s.model)
     if blocked == "claude_off":
         return _skip("evening", now, "線上模型的總開關關著")
     mode, mode_note = await write_mode(deps, switches.current().knowledge_mode)
@@ -2447,7 +2468,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
                              samples=s.rich_samples_per_term)
     drafts = await asyncio.to_thread(store.pending_drafts, limit=s.rich_terms_per_night) if mode == "on" else []
     # 早上那輪還沒跑：它的那份先留著
-    money = max(0.0, await _spendable() - s.morning_usd)
+    money = max(0.0, await _spendable(deps.provider) - s.morning_usd)
     quality = quality_for(money / max(1, len(base) + len(drafts)), s)
     due: list[DueSense] = []
     if quality.recheck_due:
@@ -2497,7 +2518,7 @@ async def _evening_body(bot, deps: NightDeps, outcome: RoundOutcome, detail: dic
             outcome.left_over = len(remaining)
             outcome.note = f"時段快結束了，{len(remaining)} 個詞留到下一晚"
             break
-        left = max(0.0, await _spendable() - s.morning_usd)
+        left = max(0.0, await _spendable(deps.provider) - s.morning_usd)
         # 照詞數分到的不到一批的下限、但剩的還夠一批時給下限：不然詞一多，錢明明夠查一兩批，一批都不送
         budget = min(left, max(s.min_batch_usd, left * len(batch) / len(remaining)))
         if left < s.min_batch_usd:
@@ -2812,8 +2833,8 @@ async def _morning_events(deps: NightDeps, mode: str, today: date) -> tuple[list
 async def run_morning(bot, *, deps: Optional[NightDeps] = None, deadline: Optional[datetime] = None,
                       search=None, crawlers=None) -> RoundOutcome:
     """早上那輪：收新聞、交一件 Hermes 整理成事件、驗證、寫回或只記紀錄。開跑前檢查、錢、紀錄、鎖、通知都跟晚上同一套。"""
-    deps = _deps(deps)
     async with _ROUND_LOCK:
+        deps = _deps(deps)
         return await _morning(bot, deps, deadline or deps.now() + timedelta(hours=1), search=search, crawlers=crawlers)
 
 
@@ -2822,7 +2843,7 @@ async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers
     now = deps.now()
     if switches.current().knowledge_mode not in ("dry_run", "on"):
         return _skip("morning", now, "knowledge_mode 關著")
-    blocked = _not_ready()
+    blocked = _not_ready(deps.provider, s.model)
     if blocked == "claude_off":
         return _skip("morning", now, "線上模型的總開關關著")
     mode, mode_note = await write_mode(deps, switches.current().knowledge_mode)
@@ -2839,7 +2860,7 @@ async def _morning(bot, deps: NightDeps, deadline: datetime, *, search, crawlers
             outcome.status = "done"
             outcome.note = "沒有收到新聞" + ("（新聞搜尋沒查成）" if counts.get(NEWS_NOT_SEARCHED) else "")
             return await _finish(deps, outcome, detail, candidates=0)
-        budget = min(s.morning_usd, await _spendable())
+        budget = min(s.morning_usd, await _spendable(deps.provider))
         if budget < s.min_batch_usd:
             outcome.status, outcome.failure = "done", "money"
             outcome.note = f"今天的錢不夠整理新聞（剩 ${budget:.2f}）"
@@ -2955,7 +2976,7 @@ async def tick(bot, now: datetime, *, deps: NightDeps) -> datetime:
     """排程的一次：開關是 off 不讀、不建夜間資料庫的表；開著時，在時段裡（時段剩不到一批的時間就不開）而且該跑就跑那一輪。
     回下一個時段的開始。"""
     global _STALE_CLEARED
-    s = deps.settings
+    s = deps.settings or _base_settings()
     if switches.current().knowledge_mode in ("dry_run", "on"):
         if not _STALE_CLEARED:
             stale = await asyncio.to_thread(deps.store.fail_stale_runs, RESTART_NOTE)
@@ -2974,7 +2995,7 @@ async def schedule_loop(bot) -> None:
     """先收掉上次跑到一半的夜間工作，再照早晚兩個時段跑（`run_due_loop`，給 `supervise`）。"""
     from utils.due_loop import run_due_loop
 
-    deps = _deps(None)
+    deps = _resources()
     await recover_jobs(deps)
     await run_due_loop("夜間資料庫", lambda at: tick(bot, at, deps=deps), max_sleep=3600, retry_after=600,
                        now=lambda: datetime.now(APP_TZ))
@@ -3080,8 +3101,8 @@ async def local_drafts(guild, *, deadline: datetime, model: str, deps: Optional[
     線上模型的總開關開著（群主關的不補）、今天晚上那輪是因為連不上或錢不夠而沒查完、還沒過 `deadline`、`guild` 是主伺服器。
     拿晚上沒查到的前 `local_draft_max` 個候選，一個一個（先讓路給前景）查網路、讀前幾頁、交給本地模型寫，佐證照晚上那套
     核對；寫入模式寫成待確認的本地草稿，照跑不寫只記執行紀錄。回寫了（或照跑不寫時會寫）幾個。"""
-    deps = _deps(deps)
     async with _ROUND_LOCK:
+        deps = _deps(deps)
         return await _local(guild, deps, deadline, model=model, llm=llm, search=search)
 
 
@@ -3093,7 +3114,7 @@ async def _local(guild, deps: NightDeps, deadline: datetime, *, model: str, llm,
     current = switches.current()
     if current.knowledge_local_draft_mode != "on" or current.knowledge_mode not in ("dry_run", "on"):
         return 0
-    if current.claude_mode != "on" or now >= deadline:
+    if getattr(current, f"{deps.provider}_mode") != "on" or now >= deadline:
         return 0
     excluded = collecting()
     if excluded is None:

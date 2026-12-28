@@ -4,7 +4,7 @@
   - 群友名字不會變成詞：比對、收候選、寫進去的字、早上事件的人物都擋（含暱稱）
   - 排除的頻道、私人討論串不收；送出前重讀原文，已刪的、別的伺服器的不送，也不帶提及與 Discord id
   - 可不可信只看程式驗證（佐證還在、引文對得上）；公開名詞要兩個網站、群內用語要兩個人才升級
-  - 錢照用量帳現在剩的分批，扣掉交辦研究答應的；今天的錢中途用完算做完、沒查的詞留到下一晚，不算失敗
+  - 取得鎖後照當下的供應商與模型跑完整輪，向同一家查預算和記帳。今天的錢用完，沒查的詞留到下一晚
   - 照跑不寫做完 3 晚才開寫入，之前只記執行紀錄；手寫的詞不動，群主退回馬上生效
   - 夜間的搜尋（重搜摘要、早上的新聞、本地補寫）請 search-mcp 查、不帶號碼牌；這次沒查成（search-mcp 沒回，或它回了
     但 SearXNG 壞了）不能當成查過了、沒有：那一項不寫、不標查過。只有一部分引擎沒回應、或正常查到 0 筆算查過
@@ -137,7 +137,7 @@ class MatchTests(unittest.TestCase):
         line = ak.line_for(news, today=TODAY, limit=40)
         self.assertEqual(head + "說" * (40 - len(head) - 1) + "…", line)
         self.assertEqual(40, len(line), "上限連開頭一起算")
-        self.assertEqual(ak._day_settings().inject_line_chars, len(ak.line_for(news, today=TODAY)), "沒給照設定")
+        self.assertEqual(ak._base_settings().inject_line_chars, len(ak.line_for(news, today=TODAY)), "沒給照設定")
 
     def test_the_meaning_comes_first_and_the_group_usage_follows(self):
         """用法寫歪（某一次聊天的事）時解釋也不會被蓋掉；字數不夠時截的是後面的用法。"""
@@ -496,7 +496,7 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("梗詞3號（P2，回覆的那則 20，沒帶：重複）", logs.output[0], "別處碰到同一個詞照它自己的來源分層")
 
     async def test_the_defaults_are_the_starting_budget(self):
-        s = ak._day_settings()
+        s = ak._base_settings()
         self.assertEqual((600, 160), (s.inject_budget_chars, s.inject_line_chars))
         self.store.published = [entry(i, f"梗詞{i}號", meaning="意" * 200) for i in range(1, 6)]
         got = await ak.knowledge_lines("梗詞1號 梗詞2號 梗詞3號 梗詞4號 梗詞5號", now=NOW, cache=self.cache)
@@ -1912,7 +1912,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
         ak._OUTCOMES.clear()
 
-    async def _budget(self):
+    async def _budget(self, provider="claude"):
         # 每問一次用量帳拿掉一個，剩最後一個就一直回它
         value = self.spendable.pop(0) if len(self.spendable) > 1 else self.spendable[0]
         return SimpleNamespace(nightly_usd=value, total_usd=200.0, spent_usd=self.pool_spent)
@@ -2141,6 +2141,28 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], store.marked)
         self.assertEqual(("failed", "quota"), (outcome.status, outcome.failure))
         self.assertIn(("knowledge", "evening"), [a[:2] for a in self.alerts])
+
+    async def test_switching_during_a_round_keeps_both_batches_on_the_original_budget_and_model(self):
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(10)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        runner = _Runner(_result(_answer()), _result(_answer()))
+        deps = ak.NightDeps(store=_NightStore(candidates=many), jobs=_Jobs(), runner=runner,
+                            now=lambda: NOW, session_factory=_Session)
+        switch = SimpleNamespace(knowledge_mode="dry_run", knowledge_provider="openai")
+        models = {"openai": ("g1", "g2"), "claude": ("c1", "c2")}
+
+        async def budget(provider):
+            switch.knowledge_provider = "claude"
+            models["openai"] = ("g3", "g4")
+            return await self._budget(provider)
+
+        with mock.patch.object(ak.switches, "current", return_value=switch), \
+                mock.patch.object(ak, "nightly_models", side_effect=lambda provider, **kw: models[provider]), \
+                mock.patch.object(ak, "_budget_today", side_effect=budget) as read:
+            await ak.run_evening(self.bot, deps=deps)
+        self.assertEqual([mock.call("openai")] * 3, read.await_args_list)
+        self.assertEqual([("openai", "g1")] * 2, [(spec.charge.provider, spec.model) for spec in runner.specs])
 
     async def test_money_promised_to_research_is_not_spent_by_the_night(self):
         # 這期總額剩 1.5，乾爹確認過的研究還要 1.2：夜間只剩 0.3，不到一批
@@ -2786,6 +2808,97 @@ class WriteModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"{enough - 1} 晚", note)
         self.assertEqual(("dry_run", None), await ak.write_mode(self.deps(enough), "dry_run"))
         self.assertEqual([], ak.owner_alerts.active())
+
+
+class RoundSelectionTests(unittest.IsolatedAsyncioTestCase):
+    """用同一個排程跑過好幾個時段。共用存放與工作佇列，每輪要重選供應商與已核價模型。"""
+
+    def setUp(self):
+        self.switch = SimpleNamespace(knowledge_mode="dry_run", knowledge_local_draft_mode="on",
+                                      knowledge_provider="claude", claude_mode="on", openai_mode="on")
+        self.models = {"claude": ("c1", "c2"), "openai": ("g1", "g2")}
+        self.store = _NightStore()
+        self.clock = NOW
+        self.resources = ak.NightDeps(store=self.store, jobs=_Jobs(), runner=_Runner(), session_factory=_Session,
+                                      now=lambda: self.clock)
+        self.enterContext(mock.patch.object(ak, "NightDeps", return_value=self.resources))
+        self.enterContext(mock.patch.object(ak, "_ROUND_LOCK", asyncio.Lock()))
+        self.enterContext(mock.patch.object(ak.switches, "current", return_value=self.switch))
+        self.choose = self.enterContext(mock.patch.object(
+            ak, "nightly_models", side_effect=lambda provider, **kw: self.models.get(provider)))
+
+    async def test_the_same_scheduler_picks_up_provider_and_model_changes_between_windows(self):
+        self.enterContext(mock.patch.object(ak, "_STALE_CLEARED", False))
+        recover = self.enterContext(mock.patch.object(ak, "recover_jobs", new_callable=mock.AsyncMock))
+        rounds = []
+
+        async def capture(bot, deps, deadline, **kwargs):
+            rounds.append(deps)
+            self.assertIs(self.resources.store, deps.store)
+            self.assertIs(self.resources.runner, deps.runner)
+
+        async def windows(label, tick, **kwargs):
+            recover.assert_awaited_once()
+            self.choose.assert_not_called()
+            self.clock = NOW.replace(hour=1, minute=10)
+            await tick(self.clock)
+            self.switch.knowledge_provider = "openai"
+            self.clock = self.clock.replace(hour=8, minute=10)
+            await tick(self.clock)
+            self.models["openai"] = ("g3", "g4")
+            self.clock = self.clock.replace(hour=1) + timedelta(days=1)
+            await tick(self.clock)
+
+        with mock.patch("utils.due_loop.run_due_loop", windows), mock.patch.object(ak, "_evening", capture), \
+                mock.patch.object(ak, "_morning", capture):
+            await ak.schedule_loop(None)
+        self.assertEqual([("claude", "c1", "c2"), ("openai", "g1", "g2"), ("openai", "g3", "g4")],
+                         [(d.provider, d.settings.model, d.settings.larger_model) for d in rounds])
+        self.assertEqual(3, self.choose.call_count, "早晚每一輪只決定一次，不覆寫上一輪的選擇")
+
+    async def test_waiting_manual_evening_morning_and_local_drafts_select_after_the_lock(self):
+        seen = []
+
+        async def capture(target, deps, deadline, **kwargs):
+            seen.append((target, deps.provider, deps.settings.model, deadline, kwargs.get("model")))
+
+        with mock.patch.object(ak, "_evening", capture), mock.patch.object(ak, "_morning", capture), \
+                mock.patch.object(ak, "_local", capture):
+            async with ak._ROUND_LOCK:
+                tasks = [asyncio.create_task(ak.run_evening("manual")),
+                         asyncio.create_task(ak.run_morning("morning")),
+                         asyncio.create_task(ak.local_drafts("draft", deadline=NOW, model="本地模型"))]
+                await asyncio.sleep(0)
+                self.switch.knowledge_provider = "openai"
+                self.models["openai"] = ("g3", "g4")
+            await asyncio.gather(*tasks)
+        self.assertCountEqual([("manual", "openai", "g3", NOW + timedelta(hours=2), None),
+                               ("morning", "openai", "g3", NOW + timedelta(hours=1), None),
+                               ("draft", "openai", "g3", NOW, "本地模型")], seen)
+
+    async def test_a_disabled_provider_or_missing_basic_model_cannot_charge_the_other_provider(self):
+        self.enterContext(mock.patch.dict(ak._OUTCOMES, clear=True))
+        self.enterContext(mock.patch.object(ak, "_report"))
+        collecting = self.enterContext(mock.patch.object(ak, "collecting", return_value=set()))
+        self.switch.knowledge_provider = "openai"
+        self.switch.openai_mode = "off"
+        self.assertEqual("skipped", (await ak.run_evening(None)).status)
+        self.assertEqual("skipped", (await ak.run_morning(None)).status)
+        collecting.reset_mock()
+        self.assertEqual(0, await ak.local_drafts(None, deadline=NOW + timedelta(hours=1), model="本地模型"))
+        collecting.assert_not_called()
+        self.assertEqual([], self.store.names())
+        self.switch.openai_mode = "on"
+        self.models.clear()
+        keys = SimpleNamespace(nightly_api_key="test")
+        with mock.patch("sys_settings.llm_settings.OpenAISettings", return_value=keys), \
+                mock.patch("sys_settings.llm_settings.ClaudeSettings", return_value=keys):
+            for provider in ("openai", "claude"):
+                self.switch.knowledge_provider = provider
+                self.assertEqual("no_nightly_model", (await ak.run_evening(None)).failure)
+                self.assertEqual("no_nightly_model", (await ak.run_morning(None)).failure)
+        self.assertEqual([], self.resources.runner.specs)
+        self.assertEqual(7, self.choose.call_count, "不能在檢查時換成另一份型號清單")
 
 
 class RoundLockTests(unittest.IsolatedAsyncioTestCase):
