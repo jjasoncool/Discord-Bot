@@ -22,6 +22,7 @@
   `/v1/responses/input_tokens` 算長度再預扣，超過標準費率、另收費的工具或外部歷史一律拒絕。串流在最後才有用量，
   沒有完整帳單就照預扣結算並通知群主。API 金鑰和錯誤原文都不傳回 Hermes。
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
+  新模型試答把候選單價綁在單一工作，轉送只接受一次原題，驗收檢查回傳型號、用量與結算。其他工作仍查正式價目表。
   bot 送工作給 Hermes 前登記、結束後拿掉；轉送端點只放行登記過的。標頭帶的值（工作編號或登記的別名）查工作用
   `get(值)`，連 bot 自己的工作編號一起要用 `find(值)`。標頭的值不是登記的那幾個時照題目內容認：`all()`、
   `by_input(文字, 有沒有圖, 工作區, 供應商)`、`learn(工作編號, 值)`／`learned(值)`／`recently_learned(值)`（學到的值）；
@@ -176,11 +177,11 @@ from llm.retrievers.web.tools import (
     WebSearch, openai_web_blocks,
 )
 from services.claude_usage import (
-    NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded,
+    FEATURE_MODEL_TRIAL, NIGHTLY, SPONSOR, WEB_SEARCH_USD, Charge, ClaudeLedger, LedgerError, Notice, QuotaExceeded,
     Reservation, UsagePart, estimate_usd, get_ledger, is_nightly_job, openai_part_from_usage, part_from_usage,
 )
 from services.llm_service import (
-    LLM_SERVICE_SETTINGS, LLMService, claude_input_tokens, log_llm_usage, note_claude_outcome,
+    CLAUDE_BYTES_PER_TOKEN, LLM_SERVICE_SETTINGS, LLMService, claude_input_tokens, log_llm_usage, note_claude_outcome,
     note_openai_outcome,
 )
 from services.model_prices import STANDARD_INPUT_LIMIT as _STANDARD_INPUT_LIMIT
@@ -596,6 +597,23 @@ class RelayJob:
     ends_at: Optional[float] = None
     #: 保護同一件的餘額，前一輪 Responses 的結算寫完才預扣下一輪。
     response_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    #: 試答只准把這件工作自己的題目送出一次，避免 Hermes 的自動重試產生第二筆費用。
+    trial_price: Optional[ClaudeModelPrice] = None
+    trial_started: bool = False
+
+    def claim_trial(self, history: dict[str, Any]) -> bool:
+        """即使標頭認得到，也只接受一次完整原題；核對和占用之間不讓出執行權。"""
+        if (self.trial_started or self.charge.feature != FEATURE_MODEL_TRIAL or self.allowed_tools != frozenset()
+                or self.tool_check != "enforce" or self.input_mark is None or len(history["messages"]) != 1):
+            return False
+        seen = _first_user_text(history)
+        if not seen or seen[1] or self.input_mark.match(*seen) != "exact":
+            return False
+        content = history["messages"][0]["content"]
+        if isinstance(content, list) and len(content) != 1:
+            return False
+        self.trial_started = True
+        return True
 
     def saw_tool_use(self, use_id: str) -> None:
         """Claude 回給這件一個叫工具的區塊：記下它的 id，超過上限丟最舊的。"""
@@ -1329,6 +1347,17 @@ class _Meter:
     def parts(self):
         return [part_from_usage(self.model, self.usage)]
 
+    def trial_complete(self, model: str) -> bool:
+        if not self.finished or not all(type(self.usage.get(key)) is int and self.usage[key] > 0
+                                        for key in ("input_tokens", "output_tokens")):
+            return False
+        if isinstance(self, _ResponsesMeter):
+            # Responses 可能回報同款模型的日期版本，不能把其他系列或其他版號當成同一款。
+            return (self.completed and not self.problem and not self._calls
+                    and re.fullmatch(re.escape(model) + r"(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?",
+                                     self.reported_model or "") is not None)
+        return self.reported_model == model and self.stop_reason == "end_turn" and not self.tool_use_ids
+
 
 class _ResponsesMeter(_Meter):
     """Responses 的工具票在工具輸出完成時就要能認領。最後的回應還會列一次，按 call_id 去重。"""
@@ -1597,10 +1626,13 @@ class ClaudeRelay:
         if raw.get("model") != job.model:
             return _failed(job, "claude_unavailable", "bad_request", _anthropic_error(
                 400, "invalid_request_error", f"這件工作只放行 {job.model}，收到 {raw.get('model')!r}", retry=False))
-        price = (self._openai_prices if responses else self._prices)().get(job.model)
+        price = job.trial_price or (self._openai_prices if responses else self._prices)().get(job.model)
         if price is None:
             return _failed(job, "claude_unavailable", "bad_request",
                            _anthropic_error(400, "invalid_request_error", f"價目表沒有 {job.model}", retry=False))
+        if job.trial_price is not None and not job.claim_trial(history):
+            return _failed(job, "claude_unavailable", "trial_request",
+                           _anthropic_error(403, "permission_error", "試答只接受一次原題", retry=False))
 
         if responses:
             try:
@@ -1642,9 +1674,18 @@ class ClaudeRelay:
 
         # 跟直接打 Claude 同一份估法：圖照上限算，不把 base64 當成文字（同一題換條路，額度的結果才一樣）
         input_tokens = claude_input_tokens(body.get("system"), body.get("messages"), body.get("tools"))
+        if job.trial_price is not None:
+            # 試答只有一則短文字，保守地用每位元組一個 token 和最貴的快取寫入單價預扣。
+            input_tokens = (input_tokens + 1) * CLAUDE_BYTES_PER_TOKEN
+            price = price.model_copy(update={"input": max(price.input, price.cache_write_5m, price.cache_write_1h)})
         reservation = await self._reserve_turn(job, job_id, body, "max_tokens", price, input_tokens)
         if isinstance(reservation, web.Response):
             return reservation
+        if job.trial_price is not None:
+            if self.jobs.get(job_id) is not job or switches.current().claude_mode != "on":
+                await asyncio.shield(spawn(self.ledger.arelease(reservation), name="撤銷已停止的 Claude 試答預扣"))
+                return _failed(job, "claude_off", None, _error(403, "工作已停止", code="disabled"))
+            reservation = replace(reservation, claude_trial_price={job.model: job.trial_price})
 
         thinking = body.get("thinking")
         binding = isinstance(thinking, dict) and "block_binding" in thinking
@@ -1663,7 +1704,7 @@ class ClaudeRelay:
         """排隊、計數、預扣期間都可能停用或換價。每次等完都重查，已經預扣的要退回。"""
         def stopped() -> Optional[web.Response]:
             if (self.jobs.get(job_id) is not job or switches.current().openai_mode != "on"
-                    or self._openai_prices().get(job.model) != price):
+                    or (job.trial_price or self._openai_prices().get(job.model)) != price):
                 return _failed(job, "claude_off", "openai", _error(403, "工作已停止", code="disabled"))
             return None
 
@@ -2151,6 +2192,8 @@ class ClaudeRelay:
             if job_outcome and meter.finished:
                 job.failure = None
                 job.refusal = (meter.refusal_category or "refusal") if meter.stop_reason == "refusal" else None
+            if job.trial_price is not None and not (accepted and meter.trial_complete(job.model)):
+                job.failure = job.failure or ("claude_unavailable", "trial_response")
 
             # 呼叫端斷線時也要記帳。Responses 的用量只在最後一則，中途斷掉時照預扣算。
             if outcome == "release":
@@ -2182,6 +2225,8 @@ class ClaudeRelay:
             try:
                 settled = await self.ledger.asettle(reservation, parts)
             except LedgerError as exc:
+                if job.trial_price is not None:
+                    job.failure = ("claude_ledger", "trial_settlement")
                 if reservation.charge.provider == "openai":
                     # 這筆仍在帳上預扣中，下一輪不能再花一次。
                     job.spent_usd += reservation.estimate_usd
@@ -2361,6 +2406,8 @@ class WebSearchRelay(ClaudeRelay):
             return found
         if found is not None:
             job_id, job = found
+            if job.trial_price is not None:
+                return _anthropic_error(403, "permission_error", "試答不提供網搜", retry=False)
             if job.spent_usd >= job.budget_usd:
                 logger.info("付費網搜轉送：工作 %s 的預算用完了，不查", job_id)
                 return _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了")

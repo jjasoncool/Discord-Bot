@@ -8,6 +8,7 @@
   夜間工作）做。
 
 介面：
+- `trial_model(provider, model, price)`：用乾爹對話的路徑試答一次，傳回這次的結算金額。候選價不寫入正式價目表。
 - `JobSpec(job_id, charge, model, budget_usd, max_seconds, input, instructions=, max_output_tokens=, wrap_up_at=, wrap_up_text=,
   profile=, model_options=, poll_seconds=)`：一件工作；`charge.ref` 用工作編號，工作編號由呼叫端產生、每件唯一
   （建議 `job-<uuid4>`）。`input` 是文字或訊息清單（帶圖時；最後一則要是 user、圖片要是 `data:` 網址，不是就丟
@@ -110,6 +111,7 @@ import inspect
 import logging
 import re
 import time
+import uuid
 from pathlib import Path
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -118,11 +120,12 @@ from typing import Any, Awaitable, Callable, Iterable, Optional, Union
 import aiohttp
 
 from llm.prompt.prompt_builder import persona_system, shared_model_notes
-from services.claude_usage import SPONSOR, Charge, Notice
+from services.claude_usage import FEATURE_MODEL_TRIAL, SPONSOR, Charge, Notice
 from services.llm_proxy import RELAY_JOBS, RelayJob, RelayJobs, input_mark
+from sys_settings import sponsor_settings, switches
 from sys_settings.hermes_settings import HermesSettings
 from sys_settings.llm_settings import (
-    LLM_RUNTIME_CONFIG_PATH, AskAICommandSettings, is_openai_model, load_llm_runtime_config,
+    LLM_RUNTIME_CONFIG_PATH, AskAICommandSettings, ClaudeModelPrice, is_openai_model, load_llm_runtime_config,
 )
 from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from utils.pg_store import PgStore, db_errors
@@ -133,6 +136,8 @@ logger = logging.getLogger(__name__)
 
 #: Hermes 說這件做完了（成功、失敗、被叫停）的狀態
 TERMINAL = frozenset({"completed", "failed", "cancelled", "interrupted"})
+TRIAL_MAX_USD = 0.10
+_TRIAL_MAX_TOKENS = 256
 #: 工作編號（＝Hermes 的 session id）：英數小寫與連字號；不能有斜線、`..`、冒號，不能用 `cron_` 開頭（Hermes 會縮寫它）
 _JOB_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 #: 開 run 遇到 429／503 最多再試幾次
@@ -194,6 +199,8 @@ class JobSpec:
     tool_names: frozenset = frozenset()
     allowed_tools: Optional[frozenset] = None
     log_queries: bool = True
+    #: 新版驗收專用。只交給 bot 自己的轉送工作，Hermes 和其他工作都看不到候選單價。
+    trial_price: Optional[ClaudeModelPrice] = None
 
 
 @dataclass
@@ -361,6 +368,38 @@ def write_soul(path: str) -> bool:
     return True
 
 
+async def trial_model(provider: str, model: str, price: ClaudeModelPrice) -> float:
+    """試答只算供應商總額。即使 Hermes 回 completed，也要有正確答案、完整用量與成功的結算。"""
+    runner = HermesJobs()
+    settings = runner.settings
+    if not settings.chat_profile or not settings.chat_api_key or not settings.relay_key:
+        raise RuntimeError("缺少 Hermes 對話或轉送設定")
+    job_id = f"chat-{uuid.uuid4()}"
+    code = uuid.uuid4().hex[:12]
+    spec = JobSpec(
+        job_id=job_id, charge=Charge(SPONSOR, FEATURE_MODEL_TRIAL, ref=job_id, provider=provider), model=model,
+        input=f"請只回覆這組驗證碼，保留大小寫，不加其他文字或標點。\n{code}",
+        instructions="這是模型連線測試，不使用工具。", profile=settings.chat_profile,
+        model_options={"reasoning_effort": "low"}, max_output_tokens=_TRIAL_MAX_TOKENS,
+        budget_usd=min(TRIAL_MAX_USD, settings.chat_budget_usd), max_seconds=min(60, settings.chat_max_seconds),
+        poll_seconds=settings.chat_poll_seconds, wrap_up_at=None, allowed_tools=frozenset(), log_queries=False,
+        trial_price=price.model_copy())
+    result = await runner.run(spec)
+    if not result.answered:
+        reason = (result.failure[1] or result.failure[0]) if result.failure else result.refusal or result.status
+        message = {
+            "trial_request": "試答重送或題目不符", "trial_response": "回報的模型或用量不符",
+            "trial_settlement": "試答的用量結算失敗", "job_budget": "預估費用超出試答預算",
+            "start_failed": "無法建立 Hermes 對話", "timeout": "試答逾時",
+        }.get(reason, f"試答未完成（{reason}）")
+        raise RuntimeError(message)
+    if not result.cost_complete or not 0 < result.spent_usd <= spec.budget_usd:
+        raise RuntimeError("試答的用量結算未完成或超出預算")
+    if result.output.strip() != code or result.tool_calls or result.lookups:
+        raise RuntimeError("試答內容不符或呼叫了工具")
+    return result.spent_usd
+
+
 class HermesJobs:
     def __init__(self, settings: Optional[HermesSettings] = None, *, jobs: RelayJobs = RELAY_JOBS,
                  session_factory: Optional[Callable[[], aiohttp.ClientSession]] = None,
@@ -429,7 +468,18 @@ class HermesJobs:
         位子拿到開 run 之前、放掉在刪完 session 之後（被取消時是收尾做完之後）：Hermes 要等 run 真的結束才空出位子。"""
         check_job_id(spec.job_id)
         _check_input(spec.input)
-        if is_openai_model(spec.model):
+        if spec.trial_price is not None:
+            provider = spec.charge.provider
+            if (sponsor_settings.provider_for_series(spec.model) != provider
+                    or spec.charge != Charge(SPONSOR, FEATURE_MODEL_TRIAL, ref=spec.job_id, provider=provider)
+                    or not spec.profile or spec.profile != self.settings.chat_profile
+                    or spec.allowed_tools != frozenset() or spec.tools is not None
+                    or not 0 < spec.budget_usd <= TRIAL_MAX_USD
+                    or not 0 < (spec.max_output_tokens or 0) <= _TRIAL_MAX_TOKENS):
+                raise ValueError("試答的模型、工作區或限制不符")
+            if getattr(switches.current(), f"{provider}_mode") != "on":
+                raise RuntimeError("供應商已停用")
+        elif is_openai_model(spec.model):
             spec = replace(spec, charge=replace(spec.charge, provider="openai"))
         elif spec.charge.provider != "claude":
             raise ValueError("線上模型與記帳來源不符")
@@ -475,7 +525,7 @@ class HermesJobs:
         relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd,
                              max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens,
                              tools=spec.tools, tool_names=frozenset(spec.tool_names), allowed_tools=spec.allowed_tools,
-                             log_queries=spec.log_queries,
+                             log_queries=spec.log_queries, trial_price=spec.trial_price,
                              # 預設 profile（交辦研究、夜間）：MCP 工具照授權表在轉送前拿掉、內建工具只放行技能與待辦；
                              # 它還開著 Hermes 的工具搜尋時轉送端點擋不在前面，那件改成只記
                              tool_check="enforce" if spec.profile is not None else "enforce_default",

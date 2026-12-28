@@ -8,7 +8,7 @@ Hermes 打 Claude 與 OpenAI 的轉送（`ClaudeRelay`）、search-mcp 打付費
   - 標頭認不出是哪件時照題目一字不差認，分不出來就拒絕：錢不能記到別件上
   - 對話工作的工具照授權表把關：工具表以外的整件拒絕，表上有但這件沒授權的轉送前拿掉
 
-同檔另驗網搜轉送、交辦研究與夜間的工具、號碼牌、除錯檔、`probe_keys`。
+同檔另驗新版模型試答的單次授權與記帳、網搜轉送、交辦研究與夜間的工具、號碼牌、除錯檔、`probe_keys`。
 後端、閘門、LLMService、Anthropic 與 OpenAI API、用量帳都是假的；aiohttp 用本機的測試伺服器。
 """
 import asyncio
@@ -35,10 +35,11 @@ if SRC_DIR not in sys.path:
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.client import gpu_gate  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmTimeoutError  # noqa: E402
-from services import claude_usage, llm_proxy, llm_service, notify_server  # noqa: E402
+from services import claude_usage, hermes_jobs, llm_proxy, llm_service, notify_server  # noqa: E402
 from sys_settings.llm_settings import ClaudeModelPrice, ClaudeSettings, OpenAISettings  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
+from test.test_claude_usage import FakeDb, NOW, budget  # noqa: E402
 
 KEY = "test-key-0123456789"
 MODEL = "main-model"
@@ -603,6 +604,159 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
 
     async def settled(self):
         await asyncio.wait_for(self.ledger.done.wait(), timeout=2)
+
+
+class ModelTrialTests(RelayTestBase):
+    """讓假的 Hermes 從對話工作打回轉送端點。用量帳只替換資料庫，候選型號都不在正式價目表中。"""
+
+    models = {"claude": "claude-sonnet-99-1", "openai": "gpt-99.1-sol"}
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.switch.openai_mode = "on"
+        self.enterContext(mock.patch.object(hermes_jobs, "switches", llm_proxy.switches))
+        self.enterContext(mock.patch.object(llm_proxy, "note_openai_outcome"))
+        self.enterContext(mock.patch.object(claude_usage, "billing_day", return_value=1))
+        self.enterContext(mock.patch.object(claude_usage, "_billing_day_warned", True))
+        self.enterContext(mock.patch.object(claude_usage, "_openai_config",
+                                            return_value=claude_usage.OpenAIConfig(billing_day=1, budget=budget())))
+        self.db = FakeDb(lambda: NOW)
+        self.book = claude_usage.ClaudeLedger(db=self.db, prices=dict, budget=budget, now=lambda: NOW)
+        self.relay._ledger = self.book
+        self.relay._openai_prices = dict
+        self.relay.openai_settings = OpenAISettings(sponsor_api_key="oa-day", nightly_api_key="oa-night")
+        runner = hermes_jobs.HermesJobs(HermesSettings(relay_key=RELAY_KEY, chat_api_key="x" * 24),
+                                        jobs=self.jobs, sleep=lambda _: asyncio.sleep(0))
+        self.enterContext(mock.patch.object(hermes_jobs, "HermesJobs", return_value=runner))
+        self.enterContext(mock.patch.object(runner, "_request", self.hermes_request))
+        self.enterContext(mock.patch.object(self.book, "_run", self.in_memory))
+        self.reply_changes = {}
+        self.replay = self.wrong_answer = self.change_question = False
+        self.sent = []
+        self.http_status = []
+        self.deleted = []
+
+    async def in_memory(self, fn, *args):
+        return fn(*args)
+
+    async def hermes_request(self, method, path, *, profile, json=None):
+        self.assertEqual("chat", profile)
+        if method == "GET":
+            return 200, {"status": "completed", "output": "不符" if self.wrong_answer else self.code}, {}
+        if method == "DELETE":
+            self.deleted.append(path)
+            return 200, {}, {}
+        self.assertEqual(("POST", "/v1/runs"), (method, path))
+        self.sent.append(json)
+        model = json["model"]
+        self.code = json["input"].splitlines()[-1]
+        question = "另一題" if self.change_question else json["input"]
+        headers = {**RELAY_HEADERS, "X-Bot-Job": hermes_jobs.affinity_keys(json["session_id"], profile)[1]}
+        tool = {"name": "mcp__intel__search"}
+        if model == self.models["openai"]:
+            route = "/openai/sponsor/v1/responses"
+            body = {"model": model, "input": question, "tools": [dict(tool, type="function")]}
+            message = {"model": model + "-2026-01-01", "status": "completed", "output": []}
+        else:
+            route = "/sponsor/v1/messages"
+            body = self.body(model=model, messages=[{"role": "user", "content": question}], tools=[tool])
+            message = {**MESSAGE, "model": model}
+        self.upstream.message = {**message, "usage": {"input_tokens": 100, "output_tokens": 8}, **self.reply_changes}
+        for _ in range(2 if self.replay else 1):
+            async with self.client.post(route, headers=headers, json=body) as response:
+                self.http_status.append(response.status)
+        return 202, {"run_id": "trial"}, {}
+
+    async def trial(self, provider="claude"):
+        return await hermes_jobs.trial_model(provider, self.models[provider], PRICES[CLAUDE_MODEL])
+
+    async def test_both_providers_use_chat_and_candidate_rate_without_billing_a_member(self):
+        for provider, workspace in (("claude", "sponsor"), ("openai", "openai_sponsor")):
+            with self.subTest(provider=provider):
+                cost = await self.trial(provider)
+                self.assertAlmostEqual(0.00028, cost)
+                request = self.sent[-1]
+                self.assertEqual(provider + "-sponsor", request["provider"])
+                self.assertNotIn("trial_price", request)
+                self.assertIsNone(self.jobs.get(request["session_id"]))
+                self.assertEqual("/api/sessions/" + request["session_id"], self.deleted[-1])
+                body = self.upstream.requests[-1][1]
+                self.assertNotIn("tools", body)
+                self.assertLessEqual(body.get("max_tokens", body.get("max_output_tokens")), 256)
+                row = self.db.rows[-1]
+                self.assertEqual((workspace, "model_trial", None, request["session_id"], claude_usage.SETTLED, cost),
+                                 tuple(row[key] for key in ("workspace", "feature", "user_id", "ref", "status", "cost")))
+                self.assertEqual((self.models[provider], (100, 0, 0, 0, 8)), (row["model"], row["tokens"]))
+        self.assertEqual([200, 200], self.http_status)
+        self.assertEqual(1, len(self.count_requests))
+        # 別件工作拿同一型號仍然過不了價目表。
+        self.job.model = self.models["claude"]
+        self.assertEqual(400, (await self.post(self.body(model=self.job.model))).status)
+        self.assertEqual(2, len(self.db.rows))
+
+    async def test_hermes_replay_cannot_buy_a_second_turn(self):
+        self.replay = True
+        for provider in self.models:
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+        self.assertEqual([200, 403, 200, 403], self.http_status)
+        self.assertEqual((2, 2), (len(self.db.rows), len(self.upstream.requests)))
+
+    async def test_changed_question_off_switch_or_wrong_provider_never_spend(self):
+        self.change_question = True
+        for provider in self.models:
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+        self.switch.claude_mode = "off"
+        with self.assertRaises(RuntimeError):
+            await self.trial()
+        with self.assertRaises(ValueError):
+            await hermes_jobs.trial_model("openai", self.models["claude"], PRICES[CLAUDE_MODEL])
+        self.assertEqual([403, 403], self.http_status)
+        self.assertEqual(([], [], []), (self.db.rows, self.count_requests, self.upstream.requests))
+
+    async def test_turning_off_during_reservation_releases_it(self):
+        reserve = self.book.areserve
+
+        async def stop(charge, estimate):
+            reservation = await reserve(charge, estimate)
+            setattr(self.switch, charge.provider + "_mode", "off")
+            return reservation
+
+        with mock.patch.object(self.book, "areserve", stop):
+            for provider in self.models:
+                with self.assertRaises(RuntimeError):
+                    await self.trial(provider)
+        self.assertEqual([claude_usage.RELEASED] * 2, [row["status"] for row in self.db.rows])
+        self.assertEqual([], self.upstream.requests)
+
+    async def test_per_trial_cap_and_provider_pool_both_apply(self):
+        expensive = PRICES[CLAUDE_MODEL].model_copy(update={"output": 10_000})
+        for provider, model in self.models.items():
+            with self.assertRaisesRegex(RuntimeError, "試答預算"):
+                await hermes_jobs.trial_model(provider, model, expensive)
+            self.book.reserve(claude_usage.Charge("sponsor", "research", provider=provider), budget().total_usd)
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+        self.assertEqual([402] * 4, self.http_status)
+        self.assertEqual([], self.upstream.requests)
+        self.assertEqual(["research"] * 2, [row["feature"] for row in self.db.rows])
+
+    async def test_wrong_answer_wrong_model_missing_usage_or_failed_settlement_cannot_pass(self):
+        for provider in self.models:
+            self.wrong_answer = True
+            self.reply_changes = {}
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+            self.wrong_answer = False
+            for changes in ({"model": "other"}, {"model": None}, {"usage": {"input_tokens": 17}}):
+                self.reply_changes = changes
+                with self.subTest(provider=provider, changes=changes), self.assertRaises(RuntimeError):
+                    await self.trial(provider)
+            self.reply_changes = {}
+            with mock.patch.object(self.book, "asettle", side_effect=claude_usage.LedgerError("寫入失敗")):
+                with self.assertRaisesRegex(RuntimeError, "結算失敗"):
+                    await self.trial(provider)
 
 
 class ResponsesRelayTests(RelayTestBase):
