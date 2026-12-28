@@ -314,14 +314,19 @@ def _start_once(task_attr: str, name: str, factory, started_log: str) -> None:
 
 
 def _start_background_loops() -> None:
-    """九個該一直跑的迴圈：六個定期工作（三個定期寫入、從 raw 補寫聊天向量庫、給 search-mcp 匯出群友名字片段、
-    看主機每日備份的狀態檔）用 `periodic`，三個要算時刻的排程（每日維護、日記、夜間資料庫的早晚兩輪）在各自的模組。"""
+    """十個該一直跑的迴圈：七個定期工作（三個定期寫入、從 raw 補寫聊天向量庫、給 search-mcp 匯出群友名字片段、
+    更新線上模型、看主機每日備份的狀態檔）用 `periodic`，三個要算時刻的排程（每日維護、日記、夜間資料庫的早晚兩輪）在各自的模組。"""
     from commands import admin_status
     from llm.ambient import ambient_diary, ambient_knowledge, ambient_memory
     from llm.persona import daily_maintenance
     from llm.storage import chat_index_backfill, raw_message_store, store_chat
     from sys_settings.llm_settings import AmbientChatSettings
 
+    from services import model_updates
+
+    _start_once("_cloud_models_task", "線上模型清單",
+                lambda: periodic(86400, lambda: model_updates.check_daily(bot), name="線上模型清單", first_after=1),
+                "每日核對線上模型清單已啟動")
     chat_every = store_chat.FLUSH_INTERVAL_SECONDS
     raw_every = raw_message_store.RAW_FLUSH_INTERVAL_SECONDS
     memory_every = AmbientChatSettings().memory_flush_interval_seconds
