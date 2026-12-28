@@ -1,15 +1,15 @@
 """網路搜尋給模型用的工具（`llm/retrievers/web/tools.py` 的 `WebSearchTools`）：/askai 網路搜尋的工具模式。
 
 守的底線：
-  - SearXNG 壞了（查不到不算）才改用花錢的 Claude 網搜；用到的那次記下網址，回答要附來源（官方的使用條件）
+  - SearXNG 壞了（查不到不算）才改用付費網搜。兩家來源照同一份規則去重，OpenAI 要有完成搜尋及合法來源
   - 給了名字檢查時，查詢字像在指群友：block 不送出去、record 照送但記下；log 只留原因，查詢字只進 DEBUG
   - 題目類型由模型選，不用關鍵字分類（分不準）；查詢字只去掉「幫我查」，新聞剝字會切壞專有名詞
   - 說明與規則不把《鳴潮》排除：情報工具不在時只剩這個工具，遊戲問題也要查得到
   - 任何失敗都回 `{"error": ...}` 給模型、不往外丟；備援次數用完這類原因照實交給模型
   - 給了 `search`（bot：請 search-mcp 查）就不在這個行程查；名字檢查、整理查詢字、結果格式、呼叫紀錄照舊
-  - 給了瀏覽器備援：SearXNG 查不到（0 筆）或壞了先問它，它有結果就不叫花錢的 Claude 網搜；它的結果不算 Claude 的來源
+  - 給了瀏覽器備援：SearXNG 查不到（0 筆）或壞了先問它，它有結果就不叫付費網搜，來源分開記
 
-同檔另有 Claude 網搜的回應換成搜尋結果、bot 與 search-mcp 之間的標記與回覆格式（`ClaudeWebOutcomeTests`）。
+同檔另有兩家網搜的回應換成搜尋結果、bot 與 search-mcp 之間的標記與回覆格式。
 `search_web` 與備援都是假的。
 """
 
@@ -102,7 +102,7 @@ class WebSearchToolsTests(unittest.TestCase):
         self.assertEqual((call["fallback_reason"], call["fallback_used"], call["fallback_source"]),
                          ("no_results", True, "browser"))
         self.assertNotIn("fallback_urls", call)
-        self.assertEqual(fallback_sources(runner.calls), [], "回答附的來源只認 Claude 網搜的")
+        self.assertEqual(fallback_sources(runner.calls), [], "回答附的來源只認付費網搜的")
 
     def test_the_browser_comes_before_claude_when_searxng_broke(self):
         self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
@@ -156,15 +156,15 @@ class WebSearchToolsTests(unittest.TestCase):
                          (runner.calls[0]["fallback_source"], runner.calls[0]["fallback_urls"]),
                          "Claude 給的來源記進呼叫紀錄（回答要附）")
 
-    def test_sources_come_only_from_searches_the_claude_fallback_served(self):
+    def test_paid_search_sources_share_one_deduplication_and_display_limit(self):
         records = [{"fallback_source": "claude", "fallback_urls": ["u1", "u2"]},
                    {"fallback_used": False, "result_urls": ["searxng"]},
                    {"fallback_source": "other", "fallback_urls": ["別家的來源"]},
-                   {"fallback_source": "claude", "fallback_urls": ["u2", "u3", "u4", "u5", "u6"]},
+                   {"fallback_source": "openai", "fallback_urls": ["u2", "u3", "u4", "u5", "u6"]},
                    "不是紀錄"]
         self.assertEqual(["u1", "u2", "u3", "u4", "u5"], fallback_sources(records), "照順序去重、最多 5 個")
         spelled = [{"fallback_source": "claude", "fallback_urls": ["https://www.a.example/x/", "https://b.example/y"]},
-                   {"fallback_source": "claude", "fallback_urls": ["https://a.example/x?utm_source=z"]}]
+                   {"fallback_source": "openai", "fallback_urls": ["https://a.example/x?utm_source=z"]}]
         self.assertEqual(["https://www.a.example/x/", "https://b.example/y"], fallback_sources(spelled),
                          "同一頁換個寫法也算重複，留第一次的寫法")
         self.assertEqual([], fallback_sources(None))
@@ -184,7 +184,7 @@ class WebSearchToolsTests(unittest.TestCase):
         self.assertIn("http_502", payload["error"], "備援回 None 就照原本的錯誤")
         self.assertFalse(runner.calls[1]["fallback_used"])
 
-    def test_only_a_search_claude_served_is_recorded_as_needing_sources(self):
+    def test_unrelated_search_results_do_not_count_as_paid_search_sources(self):
         self.outcome = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
         runner, _ = self.fallback_tools(WebRetrievalOutcome(results=hits("2026-11-01"), meta={"error": None, "source": "other"}))
         self.run_tool(runner, {"query": "新聞"})
@@ -440,6 +440,59 @@ class WebSearchToolsTests(unittest.TestCase):
         with self.assertLogs("llm.retrievers.web.tools", "DEBUG") as logs:
             self.run_tool(self.tools(), '{"query": "颱風"}')
         assert_only_in_debug(self, logs.records, ["颱風", "n.example"], summary="網路搜尋工具失敗")
+
+
+class OpenAIWebBlocksTests(unittest.TestCase):
+    """轉送前只取實際搜尋過的結果。內文與引註最優先，工具另外讀過的網址補在後面。"""
+
+    def test_citations_come_first_and_inline_links_survive_the_messages_conversion(self):
+        from llm.client.anthropic_client import from_claude_message
+        from llm.retrievers.web.tools import openai_web_blocks
+
+        text = "重點 [來源](https://a.example/x)"
+        blocks = openai_web_blocks({"output": [
+            {"type": "web_search_call", "id": "s", "status": "completed", "action": {"type": "search", "sources": [
+                {"type": "url", "url": "http://b.example"}, {"type": "url", "url": "https://www.a.example/x/?utm_medium=1"},
+                {"type": "oai-weather", "url": "https://other.example"}]}},
+            {"type": "message", "content": [{"type": "output_text", "text": text, "annotations": [
+                {"type": "url_citation", "title": "官方說明", "url": "https://a.example/x"},
+                {"type": "file_citation", "url": "https://file.example"}]}]},
+            {"type": "message", "content": [{"type": "output_text", "text": "第二點"}]},
+            {"type": "web_search_call", "id": "ignored", "status": "failed",
+             "action": {"sources": [{"type": "url", "url": "https://failed.example"}]}}]})
+        self.assertEqual(["web_search_tool_result", "text"], [b["type"] for b in blocks])
+        self.assertEqual("s", blocks[0]["tool_use_id"])
+        self.assertEqual([("官方說明", "https://a.example/x"), ("", "http://b.example")],
+                         [(hit["title"], hit["url"]) for hit in blocks[0]["content"]])
+        self.assertEqual(text + "\n第二點", from_claude_message({"content": blocks}).text)
+
+    def test_message_text_and_annotations_alone_are_not_proof_of_a_search(self):
+        from llm.retrievers.web.tools import openai_web_blocks
+
+        message = {"type": "message", "content": [{"type": "output_text", "text": "沒查過的答案", "annotations": [
+            {"type": "url_citation", "url": "https://a.example"}]}]}
+        for call in ({}, {"type": "web_search_call", "status": "in_progress"},
+                     {"type": "function_call", "status": "completed"}):
+            with self.subTest(call=call):
+                self.assertEqual([], openai_web_blocks({"output": [call, message]}))
+
+    def test_bad_shapes_and_invalid_links_cannot_supply_sources(self):
+        from llm.retrievers.web.tools import openai_web_blocks
+
+        for malformed in (None, "output", {"output": "text"}, {"output": [None, 1]}, {"output": {"type": "message"}}):
+            self.assertEqual([], openai_web_blocks(malformed))
+        bad_links = ["javascript:alert(1)", "ftp://a.example", "https://", "http://127.0.0.1/", "https://a.example/>",
+                     "https://a.example/\n@someone", "https://user:pass@a.example", 2, {"url": "https://a.example"}]
+        output = [{"type": "web_search_call", "status": "completed", "action": {"sources": "https://a.example"}},
+                  {"type": "web_search_call", "status": "completed", "action": []},
+                  {"type": "message", "content": ["answer", None, {"type": "output_text", "text": 42, "annotations": [
+                      {"type": "url_citation", "url": u} for u in bad_links]}]}]
+        self.assertEqual([], openai_web_blocks({"output": output}))
+        output.append({"type": "web_search_call", "status": "completed", "action": {
+            "sources": [None, {"type": "url", "url": "https://ok.example"}]}})
+        result, text = openai_web_blocks({"output": output})
+        self.assertEqual(["https://ok.example"], [hit["url"] for hit in result["content"]])
+        self.assertEqual("", text["text"])
 
 
 class ClaudeWebOutcomeTests(unittest.TestCase):

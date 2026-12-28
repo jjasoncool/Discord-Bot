@@ -4,13 +4,13 @@
   - 情報只開 `search`、`fetch` 兩個工具：工具少模型才選得準，加來源不加工具
   - 讀網頁只抓公開網路的網址、只走 `safe_fetch`；搜尋的查詢字、讀網頁的網址有群友名字照設定記下或擋
   - 維基、萌娘、Fandom 的條目改讀 API：表明身分的識別字串、回原本的頁面網址、讀不到不退回瀏覽器標頭、每站限同時連線數
-  - Claude 網搜備援只在 SearXNG 壞了才經 bot 的轉送打，只認 search-mcp 專用的金鑰（通知的共用密鑰不算）
+  - 付費網搜備援只在 SearXNG 壞了才經 bot 的轉送打，只認 search-mcp 專用的金鑰，來源照回傳的模型判斷
   - bot 自己的網搜（`_meta` 帶標記）要先過金鑰驗證（比的是用共用金鑰算的憑證，金鑰本身不出現在請求與 log）：沒過就
     什麼都不做。過了才照它給的路由查、不再做名字檢查、回完整的結果；有號碼牌才備援、照牌記帳，沒有就不備援
   - 標記沒過驗證、帶的是另一版 bot 的號碼牌欄位，都回錯：不能落到 Hermes 那條照原始參數認工作的記帳
   - 查詢字、原句、網址只記在 DEBUG：乾爹串經 Hermes 查的字也從這裡過，不進正式的 log
   - 常駐模式只接受本機與 docker 服務名稱的 Host（防 DNS rebinding）
-  - 瀏覽器備援排在 Claude 網搜前面：SearXNG 查不到或壞了先問它，有結果就不叫 Claude；bot 的標記說不走就不走
+  - 瀏覽器備援排在付費網搜前面：SearXNG 查不到或壞了先問它，有結果就不另花錢。bot 的標記說不走就不走
   - 來源是瀏覽器那張網路上的容器的請求一律 403、進不到 MCP：瀏覽器開的網頁叫不動這裡的工具；那張網路的閘道位址
     放行（主機經發佈的 port 連進來時看到的來源），主機不管從哪張網路進來都通
 
@@ -1559,7 +1559,7 @@ class FakeClaude:
 
 
 class RelayWebFallbackTests(unittest.IsolatedAsyncioTestCase):
-    """search-mcp 經 bot 的網搜轉送打 Claude（`mcp_server.relay_web_fallback`）。"""
+    """search-mcp 經 bot 的網搜轉送做付費搜尋（`mcp_server.relay_web_fallback`）。"""
 
     def setUp(self):
         from sys_settings.notify_settings import NotifyServerSettings
@@ -1600,24 +1600,48 @@ class RelayWebFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["messages"], [{"role": "user", "content": [{"type": "text", "text": "輝達 財報 最新新聞"}]}],
                          "照題目類型補上要查什麼")
         self.assertEqual([("https://a.example", "2026-11-26")], [(h.url, h.published_date) for h in outcome.results])
-        self.assertEqual((["- 重點"], "claude"), (outcome.answers, outcome.meta["source"]))
+        self.assertEqual((["- 重點"], "claude", "claude"), (outcome.answers, outcome.meta["source"], outcome.results[0].engine))
         with self.assertLogs(mcp_server.logger, "INFO"):
             await mcp_server.relay_web_fallback(self.settings, search_args={"query": "台北", "kind": "weather"},
                                                 client=self.claude)("Taipei", "weather")
         self.assertEqual({"X-Web-Search-Args": '{"query": "\\u53f0\\u5317", "kind": "weather"}'},
                          self.claude.calls[-1]["extra_headers"], "Hermes 叫的不帶號碼牌、帶原始參數（標頭只放 ASCII）")
         self.assertEqual("Taipei 天氣預報", self.claude.calls[-1]["messages"][0]["content"][0]["text"],
-                         "送 SearXNG 時只剩英文地名，交給 Claude 要說是查天氣")
+                         "送 SearXNG 時只剩英文地名，備援時要說是查天氣")
+
+    async def test_relay_model_selects_the_engine_without_changing_the_internal_request(self):
+        from llm.client.anthropic_client import from_claude_message
+        from llm.retrievers.web.tools import CLAUDE_WEB_MODEL, fallback_sources, openai_web_blocks, with_fallback
+
+        fallback = mcp_server.relay_web_fallback(self.settings, ticket="t-1", client=self.claude)
+        blocks = openai_web_blocks({"output": [
+            {"type": "web_search_call", "status": "completed", "id": "ws_1"},
+            {"type": "message", "content": [{"type": "output_text", "text": "搜尋重點", "annotations": [
+                {"type": "url_citation", "url": "https://a.example", "title": "來源"}]}]}]})
+        for model in ("gpt-6.2-sol", "gpt-future"):
+            with self.subTest(model=model):
+                self.claude.reply = from_claude_message({"model": model, "content": blocks})
+                record = {}
+                failed = WebRetrievalOutcome(results=[], meta={"error": "timeout"})
+                outcome = await with_fallback(failed, "台北", "general", fallback, record)
+                self.assertEqual(CLAUDE_WEB_MODEL, self.claude.calls[-1]["model"])
+                self.assertEqual({"X-Web-Ticket": "t-1"}, self.claude.calls[-1]["extra_headers"])
+                self.assertEqual(("openai", "openai", "openai"),
+                                 (outcome.meta["source"], outcome.results[0].engine, record["fallback_source"]))
+                self.assertEqual(["搜尋重點"], outcome.answers)
+                self.assertEqual(["https://a.example"], fallback_sources([record]))
 
     async def test_a_402_is_told_to_the_model_and_other_errors_fall_back_to_the_original_error(self):
         from llm.client.anthropic_client import ClaudeCallError
+        from llm.retrievers.web.tools import WEB_FALLBACK_EXHAUSTED
 
         fallback = mcp_server.relay_web_fallback(self.settings, client=self.claude)
-        self.claude.error = ClaudeCallError("bad_request", "今天的 Claude 網搜備援次數用完了", status=402)
+        self.claude.error = ClaudeCallError("billing", WEB_FALLBACK_EXHAUSTED, status=402)
         with self.assertLogs(mcp_server.logger, "INFO"):
             exhausted = await fallback("q", "general")
-        self.assertEqual(([], "今天的 Claude 網搜備援次數用完了"), (exhausted.results, exhausted.meta["error"]))
-        self.assertNotEqual("claude", exhausted.meta["source"], "沒搜就沒有來源要附")
+        self.assertEqual(([], WEB_FALLBACK_EXHAUSTED), (exhausted.results, exhausted.meta["error"]))
+        self.assertNotRegex(exhausted.meta["error"], "Claude|OpenAI")
+        self.assertEqual("web_exhausted", exhausted.meta["source"], "沒搜就沒有來源要附")
         for error in (ClaudeCallError("auth", "Claude 網搜備援沒開", status=403), ClaudeCallError("connection", "refused"),
                       ClaudeCallError("no_sdk", "這個映像沒有 anthropic 套件")):
             self.claude.error = error
