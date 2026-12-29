@@ -74,6 +74,20 @@
       "extra_body": {}
     }
   },
+  "openai": {
+    "models": {
+      "gpt-6.2-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 5.0},
+      "gpt-6.3-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write_5m": 10.0, "cache_write_1h": 20.0}
+    },
+    "billing_day": 27,
+    "budget": {
+      "total_usd": 200.0,
+      "nightly_share_usd": 50.0,
+      "sponsor_share_usd": 150.0,
+      "person_usd": 10.0,
+      "relax_last_days": 0
+    }
+  },
   "claude": {
     "models": {
       "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4.0},
@@ -101,12 +115,19 @@
       "betas": [],
       "cache": true,
       "slots": 2,
-      "sponsor_chat": ["docx", "pdf", "pptx"],
-      "askai_premium": ["docx", "pdf", "pptx"],
+      "sponsor_chat": ["docx", "pdf", "pptx", "xlsx"],
+      "askai_premium": ["docx", "pdf", "pptx", "xlsx"],
       "formats": {
         "docx": {"cap_usd": 1.5, "max_seconds": 300, "max_tokens": 40000, "effort": null, "eta_minutes": 1},
         "pdf": {"cap_usd": 1.5, "max_seconds": 300, "max_tokens": 40000, "effort": null, "eta_minutes": 1},
-        "pptx": {"cap_usd": 3.0, "max_seconds": 420, "max_tokens": 40000, "effort": null, "eta_minutes": 2}
+        "pptx": {"cap_usd": 3.0, "max_seconds": 420, "max_tokens": 40000, "effort": null, "eta_minutes": 2},
+        "xlsx": {
+          "cap_usd": 1.5,
+          "max_seconds": 300,
+          "max_tokens": 40000,
+          "effort": null,
+          "eta_minutes": 1
+        }
       },
       "min_start_usd": 0.2,
       "min_output_tokens": 4096,

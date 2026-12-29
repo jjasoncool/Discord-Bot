@@ -65,6 +65,13 @@ class DataFileLocationTests(unittest.TestCase):
         self.assertTrue(test._is_test_run({}, ["python", "test/test_data_file_paths.py"]))
         self.assertFalse(test._is_test_run({}, ["python", "test/integration/it_ai_insults_sql.py"]))
 
+    def test_ad_hoc_runners_isolate_before_unittest_is_imported(self):
+        """載入順序不能讓單元測試寫入正式統計或讀取正式金鑰。"""
+        for argv in (["python", "-B", "-c", "import test; import unittest"],
+                     ["python", "-"], ["python", "/tmp/runner.py"], []):
+            with self.subTest(argv=argv):
+                self.assertTrue(test._is_test_run({}, argv))
+
     def test_market_db(self):
         """商品市集的正本：搬到別處的話會默默開一個空的新檔，商品與交易全部「不見」。"""
         import ast

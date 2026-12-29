@@ -1,4 +1,4 @@
-"""管理主控台：群主的管理操作都在一則訊息上輪流顯示幾個畫面（主選單、機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、AI、Claude 用量、交易看板、
+"""管理主控台：群主的管理操作都在一則訊息上輪流顯示幾個畫面（主選單、機器人狀態、頻道設定、角色管理、伺服器資訊、文章轉發、AI、線上模型用量、交易看板、
 別人的伺服器、模型），每個畫面都有「回主控台」，操作結果寫在畫面最上面一行；私訊與伺服器裡同一份，重啟後按鈕照樣能按。
 
 架構定位：介面層（commands）的 view 與流程，沒有自己的 cog。
@@ -7,7 +7,7 @@
   是它們 import 這裡；這裡要畫它們時才載入，模組層不互相 import）、各功能的 cog（用 `interaction.client.get_cog` 取，不 import：
   `ManagementCommands.open_roles`、`ArticleCommands` 的 `monitor_status_text`／`api_test_report`／`resend_result`／`baha_sync_result`、
   `RollCallCommands.deliver_admin_panel`、`PersonalityCommands` 的 `write_diary_now`／`start_persona_test`／
-  `knowledge_promoted`／`revert_knowledge`／`start_knowledge_evening`、`OwnerAlertCommands` 的 `foreign_guilds`／
+  `knowledge_promoted`／`knowledge_comparisons`／`revert_knowledge`／`start_knowledge_evening`、`OwnerAlertCommands` 的 `foreign_guilds`／
   `decide_guild_access`／`residency_screen`／`start_residency_op`／`resume_residency`）、
   `utils.discord_content`（換畫面、錯誤邊界、訊息上的 custom_id、翻私訊清舊主控台）、`utils.discord_members`（群主檢查、私訊裡找伺服器、取成員）。
 
@@ -15,11 +15,12 @@
 - `send_console(interaction, screen="home")`：回一則主控台（伺服器裡只有本人看得到；私訊裡一般訊息，並刪掉私訊裡上一則主控台）。
 - `screen_box(title, notice=, colour=)`／`screen_view(box, *rows)`：畫面的外框與按鈕列，別的模組的畫面也用；`back_button()`：回主控台。
 - `render_console(notice=, busy=)`：主選單；`render_info`／`render_info_list`／`render_articles`／`render_api_test`／`render_api_result`／
-  `render_ai`／`render_knowledge`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
-  `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, budget)`：
-  Claude 用量畫面（這期起訖與還能用幾天、總額已用與兩個工作區各用多少、起點、每人上限、替乾爹留的、夜間今天還能花的、
+  `render_ai`／`render_knowledge`／`render_comparisons`：各畫面（都回 LayoutView）；`channel_lines(guild)`／`role_lines(guild)`：伺服器資訊的清單內容；
+  `model_text_lines()`：AI 畫面上模型回答換字的統計（昨天、近 7 天）；`render_claude`／`claude_usage_lines(summary, budget, provider=)`：
+  線上模型用量畫面（這期起訖與還能用幾天、總額已用與兩個工作區各用多少、起點、每人上限、替乾爹留的、夜間今天還能花的、
   各功能、花最多的乾爹、今天的網搜），`BillingDayModal` 設結算日，
   「重發乾爹面板」在綁好的乾爹頻道重發面板與置頂說明（`SponsorCommands.post_panel`）；
+  `render_updates`：兩家共用的模型更新畫面。試答、回復和改策略先顯示確認畫面，按下後重查版本與價目；
   `render_guilds(entries, notice=, page=, busy=)`：別人的伺服器（名稱、擁有者、人數、處置，每個一排「留著」「退出」）；
   `render_models(data, notice=, busy=, page=)`／`model_rows(data)`：模型（角色、格子、顯示卡、每顆一行、多選選單 `ResidencySelect`）；
   `render_roles(data)`／`role_candidates(data, role)`：換角色（四個單選選單 `ModelRoleSelect`，向量只顯示）；
@@ -66,11 +67,14 @@ from typing import Awaitable, Callable, Optional, Sequence
 
 import discord
 
+from sys_settings import switches
 from sys_settings.admin_console_settings import ADMIN_CONSOLE_SETTINGS
+from sys_settings.llm_settings import KnowledgeJobSettings
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
+from llm.ambient.ambient_knowledge import gist
 from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY
-from services import claude_usage
+from services import claude_usage, model_updates as updates
 from utils.chinese_text import model_text_stats
 from utils.background_tasks import spawn
 from utils.discord_content import (DISCORD_IO_ERRORS, edit_screen, guarded_screen, message_custom_ids, split_message,
@@ -94,6 +98,7 @@ _NO_COG = "⚠️ 這個功能的模組沒有載入，請看 log。"
 _TEXT_LIMIT = 3600
 #: 私訊裡找上一則主控台要翻幾則
 _DM_SCAN_LIMIT = 25
+_AI_DESCRIPTION = "寫日記、測試人格、查證新詞、看本週新升的知識與同題比對"
 #: 選單上的每一組：畫面代號、名稱、說明、按鈕文字
 ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("status", "機器人狀態", "每一項紅黃綠：模型後端、資料庫、爬蟲、Discord 權限、商品市集…，每項可重測", "開啟"),
@@ -102,8 +107,8 @@ ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     ("info", "伺服器資訊", "列出頻道與身份組的 ID（一頁一頁翻）", "開啟"),
     ("articles", "文章轉發", "監控狀態、測 API、重送一篇、同步巴哈最近 3 天", "開啟"),
     ("rollcall", "幽靈點名", "管理面板私訊給你：開關、手動點名、身份組、點名範圍", "私訊面板"),
-    ("ai", "AI", "立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識、立即查證聊天裡收集到的新詞", "開啟"),
-    ("claude", "Claude 用量", "這期花了多少、各功能與誰用得多、今天的 Claude 網搜、設定結算日", "開啟"),
+    ("ai", "AI", _AI_DESCRIPTION, "開啟"),
+    ("claude", "線上模型用量", "查看 Claude 和 OpenAI 花費、網搜次數與帳期，管理模型更新和 Claude 結算日", "開啟"),
     ("market", "交易看板", "還沒結束的交易、每位觀星者要處理幾筆、週報沒送到的", "開啟"),
     ("guilds", "別人的伺服器", "別人把機器人拉進去的伺服器：誰的、幾個人、留著或退出", "開啟"),
     ("models", "模型", "哪幾顆一直載著；勾＝現在就載、取消＝現在就卸（設定檔跟著改）", "開啟"),
@@ -116,8 +121,11 @@ _RESEND_KINDS = (("article", "官網公告（文章 ID）"), ("fb", "FB 貼文�
 #  畫面：只看現況，回 LayoutView
 # ────────────────────────────────────────────
 
+_DEFAULT_COLOUR = discord.Color.blurple()
+
+
 def screen_box(title: str, *, notice: Optional[str] = None,
-               colour: discord.Color = discord.Color.blurple()) -> discord.ui.Container:
+               colour: discord.Color = _DEFAULT_COLOUR) -> discord.ui.Container:
     """每個畫面的外框：標題（結果那一行接在標題下）加一條分隔線；別的模組畫的畫面（狀態、頻道、角色）也用它。"""
     box = discord.ui.Container(accent_colour=colour)
     box.add_item(discord.ui.TextDisplay(title + (f"\n{notice[:500]}" if notice else "")))
@@ -312,19 +320,22 @@ def model_text_lines(*, now: Optional[datetime] = None) -> str:
 
 
 def render_ai(*, notice: Optional[str] = None, busy: bool = False) -> discord.ui.LayoutView:
-    box = screen_box("## AI\n-# 立即寫今天的日記、對一個人跑人格 agent、看本週新升的知識、立即查證聊天裡收集到的新詞",
+    box = screen_box(f"## AI\n-# {_AI_DESCRIPTION}",
                      notice=notice, colour=discord.Color.purple())
     box.add_item(discord.ui.TextDisplay("「立即寫日記」在背景產生並發到日記頻道（要等模型，幾十秒到幾分鐘），做完私訊你一行。\n"
                                         "「人格 agent 測試」對一個成員跑一次，預設不寫入資料庫，結果私訊給你。\n"
                                         "「本週新升的知識」列出近 7 天夜間查證後自動升成可信的解釋，可以一條一條退回。\n"
+                                        "「同題比對」查看本地和線上模型各自查到的解釋與佐證，查看不另計費。\n"
                                         "「立即查證新詞」把聊天裡收集到、還沒查過的詞交給線上模型上網查證（跟每天 01:00 自動跑的同一套；"
                                         "要花線上模型的錢，從今天夜間的額度扣），做完私訊你結果。"))
     box.add_item(discord.ui.TextDisplay(model_text_lines()))
     return screen_view(box, [
         ConsoleButton("ai", "diary", label="🖊️ 立即寫日記", style=discord.ButtonStyle.primary, disabled=busy),
         ConsoleButton("ai", "persona", label="🔬 人格 agent 測試", disabled=busy),
+    ], [
         ConsoleButton("ai", "knowledge", label="📚 本週新升的知識", disabled=busy),
         ConsoleButton("ai", "evening", label="🔎 立即查證新詞", disabled=busy),
+        ConsoleButton("ai", "compare", label="📊 同題比對", disabled=busy),
         back_button(disabled=busy),
     ])
 
@@ -354,55 +365,134 @@ def render_knowledge(entries, *, notice: Optional[str] = None, page: int = 0, dr
                              style=discord.ButtonStyle.danger)
                for n, (sense_id, term, _line) in enumerate(shown, start=1)]
     rows = [buttons[i:i + 5] for i in range(0, len(buttons), 5)]
+    return _knowledge_view(box, "knowledge", page, pages, rows)
+
+
+def _knowledge_view(box, action: str, page: int, pages: int, rows: list) -> discord.ui.LayoutView:
     if pages > 1:
-        rows.append([ConsoleButton("ai", "knowledge", max(page - 1, 0), label="◀ 上一頁", disabled=page == 0),
-                     ConsoleButton("ai", "knowledge", min(page + 1, pages - 1), label=f"下一頁 ▶（{page + 1}/{pages}）",
+        rows.append([ConsoleButton("ai", action, max(page - 1, 0), label="◀ 上一頁", disabled=page == 0),
+                     ConsoleButton("ai", action, min(page + 1, pages - 1), label=f"下一頁 ▶（{page + 1}/{pages}）",
                                    disabled=page == pages - 1)])
     rows.append([ConsoleButton("ai", label="↩️ 回 AI"), back_button()])
     return screen_view(box, *rows)
 
 
-# ── Claude 用量 ──
+def _comparison_text(value: str, limit: int) -> str:
+    # 未通過核對的回答可能夾帶提及與格式符號，兩邊各自限長才不會擠掉另一邊。
+    text = discord.utils.escape_markdown(discord.utils.escape_mentions(" ".join(value.split())))
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _comparison_decision(item: dict) -> str:
+    if item.get("decision") == "skip":
+        return "跳過"
+    return "通過核對" if item.get("promote") else "未通過核對"
+
+
+def _comparison_side(side: str, item: dict) -> str:
+    model = _comparison_text(item.get("model") or "未記錄型號", 70)
+    elapsed = item.get("elapsed_seconds")
+    duration = f" · {elapsed:.1f} 秒" if isinstance(elapsed, (float, int)) else ""
+    lines = [f"**{side} · {_comparison_decision(item)}** · {model}{duration}"]
+    if item.get("decision") == "skip":
+        lines.append(_comparison_text(item.get("skip_reason") or "未記錄原因", 220))
+    else:
+        lines.append(_comparison_text(gist(item.get("meaning", ""), item.get("usage", "")), 260))
+        if item.get("reasons"):
+            lines.append(_comparison_text("、".join(item["reasons"]), 200))
+        sites = sorted({c["site"] for c in item.get("web", []) if c.get("ok") and c.get("site") and not c.get("member_link")})
+        evidence = [_comparison_text("、".join(sites), 120)] if sites else []
+        messages = sum(1 for c in item.get("messages", []) if c.get("ok"))
+        if messages:
+            evidence.append(f"群內訊息 {messages} 則")
+        if evidence:
+            lines.append("-# 通過核對的佐證有 " + "、".join(evidence))
+    return "\n".join(lines)
+
+
+def render_comparisons(entries: list[dict] | str, page: int = 0) -> discord.ui.LayoutView:
+    """優先列出一邊通過或一邊跳過的詞，讓群主檢查誤收與漏收。"""
+    box = screen_box("## 同題比對\n-# 本地試跑只留紀錄。兩邊決策一致，仍要核對原文是否支持解釋。", colour=discord.Color.purple())
+    if isinstance(entries, str):
+        box.add_item(discord.ui.TextDisplay(entries))
+        return _knowledge_view(box, "compare", 0, 1, [])
+    results = [(entry, _comparison_decision(entry) != _comparison_decision(entry["online"])) for entry in reversed(entries)]
+    results.sort(key=lambda pair: not pair[1])
+    differences = sum(diff for _, diff in results)
+    local_only = sum(bool(item.get("promote")) and not item["online"].get("promote") for item in entries)
+    online_only = sum(bool(item["online"].get("promote")) and not item.get("promote") for item in entries)
+    target = KnowledgeJobSettings().local_compare_target
+    progress = (f"已比對 {len(entries)}/{target} 組 · 決策不同 {differences} 組\n"
+                f"僅本地通過 {local_only} 組 · 僅線上通過 {online_only} 組")
+    if len(entries) >= target:
+        progress += "\n已達試跑上限，等待檢視。正式知識仍由線上查證。"
+    elif switches.current().knowledge_local_compare_mode != "on":
+        progress += "\n同題試跑已關閉。"
+    elif not results:
+        progress += "\n還沒有完成比對的新詞。"
+    box.add_item(discord.ui.TextDisplay(progress))
+    shown, page, pages = paginate(results, page, 2)
+    for item, different in shown:
+        box.add_item(discord.ui.Separator())
+        label = "決策不同" if different else "決策相同"
+        box.add_item(discord.ui.TextDisplay(f"### {_comparison_text(item['term'], 70)} · {label}"))
+        box.add_item(discord.ui.TextDisplay(_comparison_side("線上", item["online"])))
+        box.add_item(discord.ui.TextDisplay(_comparison_side("本地", item)))
+    return _knowledge_view(box, "compare", page, pages, [])
+
+
+# ── 線上模型用量 ──
 
 #: 用量帳裡的功能代號 → 主控台上的叫法（沒列到的照代號顯示）
 _CLAUDE_FEATURES = {"sponsor_chat": "乾爹串", "askai_premium": "/askai 高階", "research": "交辦研究",
                     "nightly": "夜間工作", "knowledge_evening": "夜間資料庫（晚上）", "knowledge_morning": "夜間資料庫（早上）",
-                    "web_fallback": "Claude 網搜備援", "claude_document": "Claude 做檔"}
+                    "web_fallback": "付費網搜備援", "claude_document": "Claude 做檔", claude_usage.FEATURE_MODEL_TRIAL: "新版試答",
+                    claude_usage.FEATURE_OPENAI_IMAGE: "OpenAI 產圖", claude_usage.FEATURE_OPENAI_DOCUMENT: "OpenAI 做檔"}
 
 
-def claude_usage_lines(summary: claude_usage.Summary, budget) -> str:
-    """Claude 用量畫面的內容：這期起訖、總額已用（兩個工作區各多少）、起點、每人上限、替乾爹留的、夜間今天還能花的、
+def claude_usage_lines(summary: claude_usage.Summary, budget, *, provider: str = "claude") -> str:
+    """線上模型用量畫面的內容：這期起訖、總額已用（兩個工作區各多少）、起點、每人上限、替乾爹留的、夜間今天還能花的、
     各功能、花最多的乾爹、今天的網搜次數。`budget` 是設定檔的額度分配（`ClaudeBudget`：起點、基本的每人上限）。"""
     last_day = summary.period_end - timedelta(days=1)
     today = summary.budget
     relaxed = "（這期最後幾天，放寬了）" if today.relaxed else ""
-    lines = [f"這期：{summary.period_start:%m/%d}～{last_day:%m/%d}（結算日每月 {claude_usage.billing_day()} 號；"
-             f"最後一天不算，還能用 {today.days_left} 天）",
+    label = updates.PROVIDER_LABELS[provider]
+    if provider == "openai":
+        period = (f"這期：{summary.period_start:%m/%d}～{last_day:%m/%d}，下次重算 {summary.period_end:%m/%d}"
+                  if summary.period_known else "尚未設定結算日，跨月不重置，夜間自動工作暫停。")
+    else:
+        period = (f"這期：{summary.period_start:%m/%d}～{last_day:%m/%d}（結算日每月 {claude_usage.billing_day()} 號；"
+                  f"最後一天不算，還能用 {today.days_left} 天）")
+    lines = [f"### {label}", period,
              f"總額度：已用 ${today.spent_usd:.2f}／${today.total_usd:g}（乾爹 ${summary.workspace_usd.get(claude_usage.SPONSOR, 0.0):.2f}、"
-             f"夜間 ${summary.workspace_usd.get(claude_usage.NIGHTLY, 0.0):.2f}）",
+             f"夜間 ${summary.workspace_usd.get(claude_usage.NIGHTLY, 0.0):.2f}），剩餘 ${max(0.0, today.total_usd - today.spent_usd):.2f}",
              f"起點：乾爹 ${budget.sponsor_share_usd:g}、夜間 ${budget.nightly_share_usd:g}（不是上限，每天照帳重算）",
              f"乾爹：每人上限 ${today.person_usd:.2f}{relaxed}；替乾爹留著 ${today.sponsor_reserve_usd:.2f}",
              f"夜間工作今天還能花 ${today.nightly_usd:.2f}"]
     if summary.by_feature:
-        lines.append("各功能：" + "；".join(f"{_CLAUDE_FEATURES.get(feature, feature)} ${usd:.2f}"
-                                          for _ws, feature, usd in summary.by_feature))
+        # 一次試答可能不到一美分，顯示成零會誤以為這項免費。
+        amounts = []
+        for _ws, feature, usd in summary.by_feature:
+            amount = f"${usd:.6f}" if feature == claude_usage.FEATURE_MODEL_TRIAL else f"${usd:.2f}"
+            amounts.append(f"{_CLAUDE_FEATURES.get(feature, feature)} {amount}")
+        lines.append("各功能：" + "；".join(amounts))
     else:
         lines.append("各功能：這期還沒有用量")
     if summary.top_users:
         lines.append("花最多的乾爹：" + "；".join(f"<@{uid}> ${usd:.2f}" for uid, usd in summary.top_users))
     web = summary.web_searches_today
-    lines.append(f"今天 Claude 網搜：白天 {web.day}／{today.web_day_limit} 次、夜間工作 {web.night}／{today.web_night_limit} 次"
+    lines.append(f"今天 {label} 網搜：白天 {web.day}／{today.web_day_limit} 次、夜間工作 {web.night}／{today.web_night_limit} 次"
                  f"（基本 {budget.web_day_limit}、{budget.web_night_limit} 次，錢多時放寬）")
-    lines.append("-# 已用包含送出前先扣、還沒結算的那幾筆；金額照實際跑的模型計價")
     return "\n".join(lines)
 
 
 def render_claude(text: str, *, notice: Optional[str] = None) -> discord.ui.LayoutView:
-    box = screen_box("## Claude 用量\n-# 訂閱附送的 API 額度：乾爹與夜間共用這期的總額，每天照帳重算", notice=notice,
+    box = screen_box("## 線上模型用量\n-# 兩家分開計算，乾爹共用個人基本額度。金額含預扣，實際帳單請到各家平台核對。", notice=notice,
                      colour=discord.Color.orange())
     box.add_item(discord.ui.TextDisplay(_clip(text)))
     return screen_view(box, [
-        ConsoleButton("claude", "billing", label="📅 設定結算日"),
+        ConsoleButton("updates", label="模型更新", style=discord.ButtonStyle.primary),
+        ConsoleButton("claude", "billing", label="📅 設定結算日（Claude）"),
         ConsoleButton("claude", "panel", label="📌 重發乾爹面板"),
         ConsoleButton("claude", label="🔁 重新整理"),
         back_button(),
@@ -411,12 +501,155 @@ def render_claude(text: str, *, notice: Optional[str] = None) -> discord.ui.Layo
 
 async def _claude_text() -> str:
     """畫面內容；帳讀不到時照實說，不擋畫面。"""
-    try:
-        summary = await claude_usage.get_ledger().asummary()
-    except claude_usage.LedgerError as exc:
-        logger.warning("主控台：讀 Claude 用量帳失敗：%s", exc)
-        return f"⚠️ 用量帳讀不到：{exc}"
-    return claude_usage_lines(summary, claude_usage.get_ledger().budget_config())
+    ledger = claude_usage.get_ledger()
+    current = switches.current()
+    provider = switches.web_fallback_provider(current)
+    state = "只記錄，不扣款" if current.claude_web_fallback_mode == "record" else updates.PROVIDER_LABELS.get(provider or "", "關閉")
+    sections = [f"付費網搜備援目前為 **{state}**。免費搜尋優先。"]
+    for key, label in updates.PROVIDER_LABELS.items():
+        try:
+            summary = await ledger.asummary(provider=key)
+        except claude_usage.LedgerError as exc:
+            logger.warning("主控台：讀 %s 用量帳失敗：%s", label, exc)
+            sections.append(f"⚠️ {label} 用量帳讀不到：{exc}")
+            continue
+        sections.append(claude_usage_lines(summary, ledger.budget_config(provider=key), provider=key))
+    sections.append("[查看 OpenAI 贈額和到期日](https://platform.openai.com/settings/organization/billing/credit-grants)"
+                    " · [核對各專案用量](https://platform.openai.com/usage)")
+    return "\n".join(sections)
+
+
+# ── 線上模型更新 ──
+
+_UPDATE_MODES = {
+    "smart": ("智慧更新", "同價或降價自動試答，漲價需群主核准。"),
+    "auto": ("全自動", "漲價也會自動試答，任一單價漲至原價三倍以上仍需群主核准。"),
+    "manual": ("手動核准", "每次由群主確認才試答。"),
+}
+_NEED_CONFIRMATION = {"approve", "rollback", *_UPDATE_MODES}
+
+
+def _update_button(data: updates.Overview, op: str, label: str, index: int = 0, *,
+                   style: discord.ButtonStyle = discord.ButtonStyle.secondary, disabled: bool = False,
+                   confirmed: bool = False) -> ConsoleButton:
+    # 頁碼欄位借放列號，從 1 起算。0 留給整頁操作。列號只在同一份快照裡有效。
+    verb = f"ask{op}" if op in _NEED_CONFIRMATION and not confirmed else op
+    return ConsoleButton("updates", f"{data.provider}_{verb}_{data.token}", index, label=label, style=style,
+                         disabled=disabled or not data.enabled)
+
+
+def _model_actions(row: updates.Row) -> dict[str, str]:
+    """候選版本可以暫緩或恢復，核價通過才有付費試答。回復永遠針對現行版。"""
+    actions = {}
+    if row.candidate:
+        if row.deferred:
+            actions["resume"] = "恢復更新"
+        else:
+            if row.ready:
+                actions["approve"] = "試答並上線"
+            actions["defer"] = "暫緩"
+    if row.previous:
+        actions["rollback"] = f"回復至 {row.previous}"
+    return actions
+
+
+def _update_rows(data: updates.Overview, op: str, index: int) -> tuple[updates.Row, ...]:
+    """只准操作畫面上符合條件的列，尤其不能將過期的單筆核准當成整頁核准。"""
+    if index == 0 and op == "approve":
+        return tuple(row for row in data.rows if op in _model_actions(row))
+    if 1 <= index <= len(data.rows):
+        row = data.rows[index - 1]
+        if op in _model_actions(row):
+            return (row,)
+    return ()
+
+
+def render_updates(data: updates.Overview, *, notice: Optional[str] = None) -> discord.ui.LayoutView:
+    """每頁一家，工作區的勾表示有列出模型，實際可用性另看試答結果。"""
+    mode, detail = _UPDATE_MODES[data.mode]
+    caption = f"{mode} · {detail}試答通過才上線。" if data.enabled else "已停用，無法更新。"
+    box = screen_box(f"## 模型更新 · {updates.PROVIDER_LABELS[data.provider]}\n-# {caption}", notice=notice)
+    if data.note or not data.rows:
+        box.add_item(discord.ui.TextDisplay(data.note[:400] or "還沒有模型資料。"))
+    for i, row in enumerate(data.rows, 1):
+        version = f"`{row.current}`" + (f" → `{row.candidate}`" if row.candidate else "")
+        status = "候選版" if row.candidate else "現行版"
+        listed = f"乾爹 {'✅' if row.sponsor else '未確認'} · 夜間 {'✅' if row.nightly else '未確認'}"
+        lines = [f"**{version}**" + (" · 已暫緩" if row.deferred else ""), f"-# {status}清單　{listed}"]
+        if row.price:
+            lines.append(row.price[:500])
+        if row.result:
+            lines.append(row.result[:300])
+        elif row.automatic:
+            lines.append("已核價，排程會自動試答。")
+        box.add_item(discord.ui.TextDisplay("\n".join(lines)))
+        controls = discord.ui.ActionRow()
+        for op, label in _model_actions(row).items():
+            style = discord.ButtonStyle.primary if op == "approve" else discord.ButtonStyle.secondary
+            controls.add_item(_update_button(data, op, label, i, style=style))
+        if controls.children:
+            box.add_item(controls)
+    box.add_item(discord.ui.Separator())
+    box.add_item(discord.ui.TextDisplay(
+        f"-# 重新檢查免費。試答每款最多 US${updates.TRIAL_MAX_USD:.2f}，計入乾爹工作區，不扣個人額度。"))
+    actions = [_update_button(data, "refresh", "重新檢查")]
+    if len(_update_rows(data, "approve", 0)) > 1:
+        actions.append(_update_button(data, "approve", "全部試答並上線", style=discord.ButtonStyle.primary))
+    modes = [_update_button(data, key, name, disabled=key == data.mode) for key, (name, _) in _UPDATE_MODES.items()]
+    links = [ConsoleButton("updates", key, label=f"查看 {name}") for key, name in updates.PROVIDER_LABELS.items() if key != data.provider]
+    return screen_view(box, actions, modes, [*links, ConsoleButton("claude", label="回線上模型用量"), back_button()])
+
+
+def _confirm_update(data: updates.Overview, op: str, index: int, rows: tuple[updates.Row, ...]) -> discord.ui.LayoutView:
+    if op == "approve":
+        title = "確認付費試答並上線"
+        lines = [f"`{r.current}` → `{r.candidate}`\n{r.price}" for r in rows]
+        lines.append(f"共 {len(rows)} 款，試答最多 US${updates.TRIAL_MAX_USD * len(rows):.2f}。"
+                     "計入乾爹工作區，試答失敗也可能產生費用。每款通過才替換。")
+    elif op == "rollback":
+        title = "確認回復上一版"
+        lines = [f"`{rows[0].current}` → `{rows[0].previous}`", "回復後會自動暫緩剛退下的版本。"]
+    else:
+        mode, detail = _UPDATE_MODES[op]
+        title = f"確認改用{mode}"
+        lines = [f"{detail}從下次排程生效，試答通過才上線。", f"付費試答每款最多 US${updates.TRIAL_MAX_USD:.2f}。"]
+    box = screen_box(f"## {updates.PROVIDER_LABELS[data.provider]} · {title}", colour=discord.Color.orange())
+    box.add_item(discord.ui.TextDisplay(_clip("\n\n".join(lines))))
+    return screen_view(box, [_update_button(data, op, title, index, style=discord.ButtonStyle.danger, confirmed=True),
+                             ConsoleButton("updates", data.provider, label="取消")])
+
+
+async def _open_updates(interaction, guild, action, page) -> None:
+    provider, _, rest = (action or "claude").partition("_")
+    if provider not in updates.PROVIDER_LABELS:
+        await edit_screen(interaction, view=render_console(notice="⚠️ 找不到這家供應商。"))
+        return
+    data = updates.snapshot(provider)
+    if not rest:
+        if not action and not data.enabled:
+            data = updates.snapshot("openai")
+        await edit_screen(interaction, view=render_updates(data))
+        return
+    verb, _, token = rest.partition("_")
+    op = verb.removeprefix("ask")
+    rows = _update_rows(data, op, page)
+    valid = bool(rows) or (not page and (op == "refresh" or op in _UPDATE_MODES))
+    if verb.startswith("ask") and op not in _NEED_CONFIRMATION:
+        valid = False
+    if not data.enabled or token != data.token or not valid:
+        await edit_screen(interaction, view=render_updates(data, notice="⚠️ 畫面過期，請核對最新內容後再操作。"))
+        return
+    if verb.startswith("ask"):
+        await edit_screen(interaction, view=_confirm_update(data, op, page, rows))
+        return
+    model = ""
+    if page:
+        model = rows[0].current if op == "rollback" else rows[0].candidate
+    await interaction.response.defer()
+    box = screen_box(f"## 模型更新 · {updates.PROVIDER_LABELS[provider]}\n⏳ 處理中，請稍候…")
+    await edit_screen(interaction, view=screen_view(box, [back_button(disabled=True)]))
+    notice = await updates.execute(interaction.client, provider, op, token, model)
+    await edit_screen(interaction, view=render_updates(updates.snapshot(provider), notice=notice))
 
 
 async def _repost_sponsor_panel(bot, guild) -> str:
@@ -445,7 +678,7 @@ async def _open_claude(interaction, guild, action, page) -> None:
     await edit_screen(interaction, view=render_claude(await _claude_text(), notice=notice))
 
 
-class BillingDayModal(discord.ui.Modal, title="設定結算日"):
+class BillingDayModal(discord.ui.Modal, title="設定 Claude 結算日"):
     """結算日＝訂閱附送 API 額度的帳單日（claude.ai 網頁版 Settings → Billing 看得到）；每月這天 00:00 換新的一期。"""
 
     def __init__(self):
@@ -464,7 +697,7 @@ class BillingDayModal(discord.ui.Modal, title="設定結算日"):
                 notice = f"⚠️ 「{raw}」不是 1 到 31 的數字，結算日沒改。"
             else:
                 claude_usage.set_billing_day(int(raw))
-                notice = f"📅 結算日改成每月 {int(raw)} 號（那個月沒有這天就用月底）。"
+                notice = f"📅 Claude 結算日改成每月 {int(raw)} 號（那個月沒有這天就用月底）。兩家的個人額度同日重算，OpenAI 總額帳期不變。"
             await edit_screen(interaction, view=render_claude(await _claude_text(), notice=notice))
 
         await guarded_screen(interaction, "主控台：設定結算日", run, log=logger,
@@ -628,6 +861,8 @@ async def _open_ai(interaction, guild, action, page) -> None:
     elif action == "evening":
         # 一輪要跑幾分鐘到幾十分鐘：cog 在背景跑、做完私訊一行，這裡只講開始了或為什麼不跑
         await edit_screen(interaction, view=render_ai(notice=await cog.start_knowledge_evening()))
+    elif action == "compare":
+        await edit_screen(interaction, view=render_comparisons(await cog.knowledge_comparisons(), page))
     elif action in ("knowledge", "revert"):
         # 退回的按鈕頁碼欄位放的是詞義 id；退回後重列、回第一頁
         notice = await cog.revert_knowledge(page) if action == "revert" else None
@@ -1169,7 +1404,7 @@ class ResidencySelect(discord.ui.DynamicItem[discord.ui.Select], template=MODELS
 _SCREENS: dict[str, Callable[..., Awaitable[None]]] = {
     "home": _open_home, "status": _open_status, "channels": _open_channels, "roles": _open_roles, "info": _open_info,
     "articles": _open_articles, "rollcall": _open_rollcall, "ai": _open_ai, "market": _open_market,
-    "claude": _open_claude, "guilds": _open_guilds, "models": _open_models,
+    "claude": _open_claude, "updates": _open_updates, "guilds": _open_guilds, "models": _open_models,
 }
 
 

@@ -12,6 +12,7 @@ endpoint：
   沒設金鑰就不掛。兩組端點各驗各的鑰匙，互不通用。
 - POST /{sponsor|nightly}/v1/messages — Hermes 打 Claude 的轉送（`services.llm_proxy.ClaudeRelay`），只認 HERMES_RELAY_KEY；
   沒設就不掛。
+- POST /openai/{sponsor|nightly}/v1/responses — Hermes 使用 OpenAI，由同一個轉送端點驗工作與核帳。
 - POST /websearch/v1/messages — search-mcp 在 SearXNG 壞掉時打 Claude 網搜的轉送（`services.llm_proxy.WebSearchRelay`）；
   只認 search-mcp 專用的 NOTIFY_SEARCH_RELAY_KEY（放在 anthropic 套件帶金鑰的標頭：`Authorization: Bearer` 或
   `x-api-key`），沒設就不掛（會花錢）；通知的共用密鑰在這裡無效。開關、每天次數、算誰的都在那裡。

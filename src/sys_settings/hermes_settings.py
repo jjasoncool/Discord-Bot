@@ -1,4 +1,4 @@
-"""Hermes（bot 的附屬 agent）相關設定：bot 對它開的本地模型端點與 Claude 轉送端點，以及 bot 叫它開工作用的網址、
+"""Hermes（bot 的附屬 agent）相關設定：bot 對它開的本地模型端點與線上模型轉送端點，以及 bot 叫它開工作用的網址、
 provider 名稱、輪詢與收尾的時間。
 
 架構定位：基礎層（`sys_settings`），只依賴 `sys_settings.paths`（log 資料夾）。上層：`services.llm_proxy`、`services.notify_server`、`services.hermes_jobs`、
@@ -11,7 +11,7 @@ provider 名稱、輪詢與收尾的時間。
   對話的 profile 另一把 `HERMES_CHAT_API_KEY`（寫在那個 profile 自己的設定裡）。
 - 沒設金鑰就不開模型端點。和通知密鑰「沒設就放行」不同：模型端點會占用顯示卡，不能沒驗證就開。
 - Hermes 設定裡的本地模型名稱寫 `proxy_model_alias`（固定代稱），不寫主模型的真名：真名只在 bot 的 LLM runtime 設定檔。
-- Claude 轉送端點（Hermes 經它打 Claude）另用一把 `HERMES_RELAY_KEY`，沒設就不開。不和 `HERMES_API_KEY` 共用：那把已經同時
+- 線上模型轉送端點（Claude 與 OpenAI 共用）另用一把 `HERMES_RELAY_KEY`，沒設就不開。不和 `HERMES_API_KEY` 共用：那把已經同時
   用在 bot 叫 Hermes 與 Hermes 打本地模型兩個方向。格式用 hex（`openssl rand -hex 32`）：`sk-ant-` 開頭的權杖 Hermes 會
   當成 OAuth、改寫請求。
 
@@ -47,10 +47,11 @@ class HermesSettings(BaseSettings):
     #: 租約比 LLM 逾時再多幾秒：第一塊要等 prompt 讀完才來，64k 冷讀約 200 秒，所以 LLM_TIMEOUT 本身要比冷讀長
     #: （.env.template 用 300）；載入完成會續一次租，之後每一塊續一次
     proxy_lease_extra_seconds: float = 30.0
-    #: Claude 轉送端點的金鑰（Hermes 放在 x-api-key）；空字串＝不開轉送端點
+    #: 線上模型轉送端點的金鑰（只在 Hermes 與 bot 之間使用）；空字串＝不開轉送端點
     relay_key: str = ""
     #: 轉送給哪裡（Anthropic 官方 API；做檔也打這裡）
     relay_upstream: str = "https://api.anthropic.com"
+    openai_upstream: str = "https://api.openai.com"
     #: 等上游下一塊資料最多幾秒：Opus 長時間思考時中間沒有輸出，不設總時長上限，只看多久沒動靜
     relay_read_timeout_seconds: float = 300.0
     #: Hermes 帶工作編號的標頭（config.yaml 的 `session_affinity_header` 要設成同一個名字）
@@ -71,7 +72,9 @@ class HermesSettings(BaseSettings):
     #: 只送模型名稱 Hermes 會用全域預設的 provider
     job_provider_sponsor: str = "claude-sponsor"
     job_provider_nightly: str = "claude-nightly"
-    #: 長工作（交辦研究、夜間）每次叫 Claude 的輸出上限（token）。Hermes 一律要 128K，轉送端點夾到這件工作的上限，
+    job_provider_openai_sponsor: str = "openai-sponsor"
+    job_provider_openai_nightly: str = "openai-nightly"
+    #: 長工作（交辦研究、夜間）每次呼叫線上模型的輸出上限（token）。Hermes 一律要 128K，轉送端點夾到這件工作的上限，
     #: 預扣時把上限的輸出費用也算進去；工作自己有給就用工作的（對話用乾爹的 `max_tokens`）。不設更大：每次呼叫都先扣
     #: 「上限 × 這顆模型的輸出單價」，上限越大，研究越早被請去收尾
     job_max_output_tokens: int = 16000

@@ -30,7 +30,7 @@
   沒有套件時建客戶端丟 `ClaudeCallError("no_sdk")`：映像還沒重建時，網搜備援照一般的失敗處理（不用備援），不讓
   ImportError 打斷搜尋工具。
 - 錯誤分類只看狀態碼、錯誤種類、訊息開頭與 `error_code`：工作區或組織的花費上限、預付額度用完都是 400（訊息開頭分得出來），
-  月上限是 429 加 `enforced_spend_limit_reached`；這幾種與 401、403 要通知群主。
+  月上限是 429 加 `enforced_spend_limit_reached`。402 是帳務問題，不能推斷預付額度用完。這幾種與 401、403 要通知群主。
 """
 from __future__ import annotations
 
@@ -58,6 +58,7 @@ ERROR_KINDS: dict[str, tuple[bool, bool]] = {
     "workspace_limit": (True, True),  # 後台工作區的花費上限到了（400）
     "org_limit": (True, True),        # 組織的花費上限到了（400）
     "credit": (True, True),           # 預付額度用完（400）
+    "billing": (True, True),          # 付款資料或帳務問題（402）
     "spend_limit": (True, True),      # 月上限（429 enforced_spend_limit_reached）
     "rate_limit": (True, False),      # 一般限流（429，含 ramp limit）
     "overloaded": (True, False),      # 529
@@ -111,6 +112,8 @@ def classify_status(status: int, message: str, error_code: Optional[str] = None,
     lowered = message.strip().lower()
     if status == 400:
         kind = next((kind for kind, prefix in _LIMIT_MESSAGES if lowered.startswith(prefix)), "bad_request")
+    elif status == 402:
+        kind = "billing"
     elif status == 429:
         kind = "spend_limit" if error_code == "enforced_spend_limit_reached" else "rate_limit"
     elif status in (401, 403):

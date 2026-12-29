@@ -7,7 +7,7 @@
   - 私訊裡只留最新一則主控台：只刪 bot 自己的主控台，點名面板、警報私訊、別人的訊息不動
   - 別人的伺服器：處置跟私訊上的按鈕寫同一份紀錄；群主自己的伺服器按退出也不退
 
-同檔另有伺服器資訊、文章轉發、AI、Claude 用量、模型、角色管理各畫面，幽靈點名的私訊面板，
+同檔另有伺服器資訊、文章轉發、AI、線上模型用量與更新、模型、角色管理各畫面，幽靈點名的私訊面板，
 共用工具（`paginate`、`edit_screen`、`guarded_screen`）幾組。Discord 物件、config.json、資料庫都是假的。
 """
 import asyncio
@@ -17,6 +17,7 @@ import re
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from unittest import mock
@@ -452,7 +453,7 @@ class ScreenTests(ConsoleTestBase):
         interaction = await self.press("console:ai")
         self.assertEqual([i for i in ids_of(self.view(interaction)) if i],
                          ["console:ai:diary", "console:ai:persona", "console:ai:knowledge", "console:ai:evening",
-                          "console:home"])
+                          "console:ai:compare", "console:home"])
 
         informed = []
         started = asyncio.Event()
@@ -542,25 +543,25 @@ class ScreenTests(ConsoleTestBase):
             period_end=datetime(2026, 12, 15, tzinfo=admin_console.APP_TZ),
             workspace_usd={"sponsor": 3.5, "nightly": 1.25},
             by_feature=[("sponsor", "sponsor_chat", 2.0), ("sponsor", "askai_premium", 1.5), ("nightly", "nightly", 1.25),
-                        ("sponsor", "claude_document", 0.3)],
+                        ("sponsor", "claude_document", 0.3), ("sponsor", "model_trial", 0.000789)],
             top_users=[("111", 2.5)], web_searches_today=admin_console.claude_usage.WebSearches(day=3, night=1),
             budget=admin_console.claude_usage.BudgetToday(
                 total_usd=200, spent_usd=4.75, days_left=13, sponsor_reserve_usd=20, nightly_usd=13.4, person_usd=10,
                 web_day_limit=30, web_night_limit=120))
-        ledger = SimpleNamespace(asummary=mock.AsyncMock(return_value=summary), budget_config=ClaudeBudget)
+        ledger = SimpleNamespace(asummary=mock.AsyncMock(return_value=summary), budget_config=lambda **kw: ClaudeBudget())
         self.enterContext(mock.patch.object(admin_console.claude_usage, "get_ledger", lambda: ledger))
         interaction = await self.press("console:claude")
         view = self.view(interaction)
         text = layout_text(view)
         for expected in ("這期：11/15～12/14", "還能用 13 天", "總額度：已用 $4.75／$200（乾爹 $3.50、夜間 $1.25）",
                          "起點：乾爹 $150、夜間 $50（不是上限", "每人上限 $10.00；替乾爹留著 $20.00",
-                         "夜間工作今天還能花 $13.40",
-                         "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25；Claude 做檔 $0.30", "<@111> $2.50",
+                         "夜間工作今天還能花 $13.40", "剩餘 $195.25",
+                         "乾爹串 $2.00；/askai 高階 $1.50；夜間工作 $1.25；Claude 做檔 $0.30", "新版試答 $0.000789", "<@111> $2.50",
                          "今天 Claude 網搜：白天 3／30 次、夜間工作 1／120 次（基本 10、40 次"):
             self.assertIn(expected, text)
         self.assertNotIn("放寬了", text, "還沒到最後幾天，每人上限沒放寬")
         self.assertEqual([i for i in ids_of(view) if i],
-                         ["console:claude:billing", "console:claude:panel", "console:claude", "console:home"])
+                         ["console:updates", "console:claude:billing", "console:claude:panel", "console:claude", "console:home"])
         self.assertNoNewMessages(interaction)
 
         interaction = await self.press("console:claude:billing")
@@ -576,6 +577,24 @@ class ScreenTests(ConsoleTestBase):
         await modal.on_submit(submit)
         self.assertEqual(admin_console.claude_usage.billing_day(), 15, "不對就不改")
         self.assertIn("不是 1 到 31", layout_text(self.view(submit)))
+
+    async def test_paid_web_provider_and_unset_openai_period_are_visible_without_claude(self):
+        usage = admin_console.claude_usage
+        today = usage.BudgetToday(total_usd=200, spent_usd=1.5, days_left=0, sponsor_reserve_usd=198.5,
+                                  nightly_usd=0, person_usd=10, web_day_limit=10, web_night_limit=0)
+        summary = usage.Summary(*usage._UNSET_PERIOD, {"sponsor": 1.5}, [("sponsor", "web_fallback", 1.5)], [],
+                                usage.WebSearches(day=3), today)
+        ledger = SimpleNamespace(asummary=mock.AsyncMock(side_effect=[usage.LedgerError("offline"), summary]),
+                                 budget_config=lambda **kw: ClaudeBudget())
+        self.enterContext(mock.patch.object(usage, "get_ledger", lambda: ledger))
+        sw = admin_console.switches.Switches(claude_mode="off", openai_mode="on", claude_web_fallback_mode="on")
+        self.enterContext(mock.patch.object(admin_console.switches, "current", return_value=sw))
+        with self.assertLogs(admin_console.logger, "WARNING"):
+            text = layout_text(self.view(await self.press("console:claude")))
+        for line in ("備援目前為 **OpenAI**", "Claude 用量帳讀不到", "尚未設定結算日，跨月不重置",
+                     "付費網搜備援 $1.50", "今天 OpenAI 網搜：白天 3／10 次、夜間工作 0／0 次"):
+            self.assertIn(line, text)
+        self.assertEqual([mock.call(provider="claude"), mock.call(provider="openai")], ledger.asummary.await_args_list)
 
     async def test_reposting_the_sponsor_panel(self):
         ledger = SimpleNamespace(asummary=mock.AsyncMock(side_effect=admin_console.claude_usage.LedgerError("x")), settings=None)
@@ -613,7 +632,7 @@ class ScreenTests(ConsoleTestBase):
             self.assertNotIn("操作失敗", text, repr(error))
 
     async def test_claude_screen_still_opens_when_the_ledger_cannot_be_read(self):
-        def broken():
+        def broken(**kwargs):
             raise admin_console.claude_usage.LedgerError("OperationalError: could not connect")
 
         ledger = SimpleNamespace(asummary=mock.AsyncMock(side_effect=broken), settings=None)
@@ -621,6 +640,67 @@ class ScreenTests(ConsoleTestBase):
         with self.assertLogs(admin_console.logger, "WARNING"):
             interaction = await self.press("console:claude")
         self.assertIn("用量帳讀不到：OperationalError", layout_text(self.view(interaction)))
+
+    async def test_knowledge_comparisons_show_the_same_terms_and_why_they_differ(self):
+        """先看決策不同的詞。用假紀錄按主控台翻頁，核對兩邊的解釋和原因，沒有退回鈕或另發訊息。"""
+        from commands import personality_commands as pc
+        from sys_settings.llm_settings import KnowledgeJobSettings
+
+        cog = pc.PersonalityCommands(bot=None)
+        self.cogs[admin_console.AI_COG] = cog
+        online = dict(decision="write", model="線上甲", meaning="線上解釋", usage="群內用法", promote=True)
+        local = dict(online=online, elapsed_seconds=13.7, decision="write", promote=True,
+                     meaning="本地解釋", web=[dict(site="example.org", ok=True)])
+        pairs = [dict(local, term="舊詞", decision="skip", promote=False, meaning="", skip_reason="同名的東西"),
+                 dict(local, term="查不到", promote=False, reasons=["缺少佐證"]),
+                 dict(local, term="其他", online=dict(online, decision="skip", promote=False, skip_reason="一般詞")),
+                 dict(local, term="兩邊都過")]
+        self.enterContext(mock.patch.object(pc.ambient_knowledge, "switched_off", return_value=False))
+        records = mock.Mock(return_value=[dict(model="本地乙", detail=dict(items=pairs))])
+        cog.knowledge_store = SimpleNamespace(comparison_runs=records)
+        interaction = await self.press("console:ai:compare")
+        self.assertNoNewMessages(interaction)
+        view = self.view(interaction)
+        records.assert_called_once_with()
+        text = layout_text(view)
+        for part in (f"4/{KnowledgeJobSettings().local_compare_target}", "決策不同 3", "僅本地通過 1", "僅線上通過 2",
+                     "本地乙", "線上甲", "線上解釋", "群內用法", "本地解釋", "13.7 秒", "缺少佐證", "一般詞", "example.org"):
+            self.assertIn(part, text)
+        self.assertNotIn("兩邊都過", text)
+        self.assertEqual([i for i in ids_of(view) if i],
+                         ["console:ai:compare:0", "console:ai:compare:1", "console:ai", "console:home"])
+        next_page = layout_text(self.view(await self.press("console:ai:compare:1")))
+        self.assertIn("兩邊都過", next_page)
+        self.assertIn("同名的東西", next_page)
+        with mock.patch.object(admin_console, "KnowledgeJobSettings", return_value=SimpleNamespace(local_compare_target=4)):
+            self.assertIn("已達試跑上限", layout_text(self.view(await self.press("console:ai:compare"))))
+
+    async def test_knowledge_comparisons_handle_off_empty_error_and_long_results(self):
+        """沒有紀錄與讀不到要能分辨，過長的模型回答也要留位置給另一邊。"""
+        from commands import personality_commands as pc
+
+        cog = pc.PersonalityCommands(bot=None)
+        self.cogs[admin_console.AI_COG] = cog
+        records = mock.Mock(return_value=[])
+        cog.knowledge_store = SimpleNamespace(comparison_runs=records)
+        with mock.patch.object(pc.ambient_knowledge, "switched_off", return_value=True):
+            self.assertIn("關著", layout_text(self.view(await self.press("console:ai:compare"))))
+        records.assert_not_called()
+        self.enterContext(mock.patch.object(pc.ambient_knowledge, "switched_off", return_value=False))
+        with mock.patch.object(pc.switches, "current", return_value=SimpleNamespace(knowledge_local_compare_mode="on")):
+            view = self.view(await self.press("console:ai:compare"))
+        self.assertIn("還沒有完成比對", layout_text(view))
+        self.assertIn("0/", layout_text(view))
+        self.assertEqual([i for i in ids_of(view) if i], ["console:ai", "console:home"])
+        answer = dict(decision="write", promote=False, meaning="**" * 1000, reasons=["@everyone " * 500])
+        items = [dict(answer, term=term, online=answer) for term in ("甲詞", "乙詞")]
+        records.return_value = [dict(model="本地", detail=dict(items=items))]
+        text = layout_text(self.view(await self.press("console:ai:compare")))
+        self.assertLessEqual(len(text), 4000)
+        self.assertNotIn("@everyone", text)
+        self.assertEqual(text.count("未通過核對"), 4)
+        records.side_effect = pc.KnowledgeStoreError("讀取失敗")
+        self.assertIn("讀不到", layout_text(self.view(await self.press("console:ai:compare"))))
 
     async def test_knowledge_screen_lists_this_weeks_promotions_and_reverts_one(self):
         """本週新升的：一條一顆退回（custom_id 帶詞義 id）、超過一頁才翻頁；退回後重列、回第一頁、結果寫在標題下。"""
@@ -808,7 +888,7 @@ class ScreenTests(ConsoleTestBase):
         cog = personality_commands.PersonalityCommands
         self.assertEqual(admin_console.AI_COG, cog.__cog_name__)
         for name in ("write_diary_now", "start_persona_test", "run_diary", "run_persona_test", "knowledge_promoted",
-                     "revert_knowledge", "start_knowledge_evening"):
+                     "knowledge_comparisons", "revert_knowledge", "start_knowledge_evening"):
             self.assertTrue(hasattr(cog, name), name)
         self.assertFalse(hasattr(llm_commands.LLMCommands, "write_diary_now"))
 
@@ -873,6 +953,137 @@ class ScreenTests(ConsoleTestBase):
         self.assertIsNone(await admin_console.find_member(self.guild, ""))
 
 
+class ModelUpdatesTests(ConsoleTestBase):
+    """用假的版本清單和執行端，從群主看到的按鈕驗證送出的供應商、版本與已確認的價格快照。"""
+
+    def setUp(self):
+        super().setUp()
+        from services import model_updates as updates
+
+        self.rows = (
+            updates.Row("a-2", "a-3", previous="a-1", sponsor=True, nightly=True, price="輸入 +5%", ready=True),
+            updates.Row("b-2", "b-3", sponsor=True, nightly=True, price="持平", ready=True, automatic=True),
+        )
+        self.pages = {
+            "claude": updates.Overview("claude", "smart", "a" * 16, self.rows),
+            "openai": updates.Overview("openai", "manual", "b" * 16, (
+                updates.Row("c-1", "c-2", sponsor=True, result="等待夜間金鑰", deferred=True),
+            )),
+        }
+        self.snapshot = self.enterContext(mock.patch.object(updates, "snapshot", side_effect=self.pages.__getitem__))
+        self.execute = self.enterContext(mock.patch.object(updates, "execute", new_callable=mock.AsyncMock, return_value="已處理"))
+        self.enterContext(mock.patch.object(updates, "TRIAL_MAX_USD", 0.12))
+
+    def button(self, view, label, n=0):
+        return [cid for cid, btn in buttons_of(view).items() if btn.label == label and not btn.disabled][n]
+
+    async def test_paid_actions_show_exact_prices_and_limit_before_confirming(self):
+        view = self.view(await self.press("console:updates"))
+        text = layout_text(view)
+        for hint in ("Claude", "智慧更新", "乾爹 ✅", "夜間 ✅", "重新檢查免費", "US$0.12", "排程會自動試答"):
+            self.assertIn(hint, text)
+        for cid in buttons_of(view):
+            self.assertLessEqual(len(cid), 100)
+            self.assertRegex(cid, f"^{admin_console.CONSOLE_TEMPLATE}$")
+        for label, n, model, limit in (("試答並上線", 0, "a-3", "0.12"), ("試答並上線", 1, "b-3", "0.12"),
+                                       ("全部試答並上線", 0, "", "0.24")):
+            with self.subTest(model=model):
+                self.execute.reset_mock()
+                review = self.view(await self.press(self.button(view, label, n)))
+                text = layout_text(review)
+                self.assertEqual("輸入 +5%" in text, model != "b-3")
+                self.assertEqual("持平" in text, model != "a-3")
+                self.assertIn(f"US${limit}", text)
+                self.assertIn("也可能產生費用", text)
+                await self.press(self.button(review, "取消"))
+                self.execute.assert_not_awaited()
+                interaction = await self.press(self.button(review, "確認付費試答並上線"))
+                interaction.response.defer.assert_awaited_once()
+                self.assertNoNewMessages(interaction)
+                progress = interaction.edit_original_response.await_args_list[0].kwargs["view"]
+                self.assertTrue(all(btn.disabled for btn in buttons_of(progress).values()))
+                self.execute.assert_awaited_once_with(self.bot, "claude", "approve", "a" * 16, model)
+                self.assertIn("已處理", layout_text(self.view(interaction)))
+
+    async def test_foreign_stale_or_invalid_confirmation_never_starts_a_trial(self):
+        view = self.view(await self.press("console:updates"))
+        review = self.view(await self.press(self.button(view, "試答並上線")))
+        confirm = self.button(review, "確認付費試答並上線")
+        self.snapshot.reset_mock()
+        await self.press(confirm, self.interaction(user_id=34))
+        self.snapshot.assert_not_called()
+        self.assertIn("畫面過期", layout_text(self.view(await self.press(confirm.rpartition(":")[0] + ":9"))))
+        self.pages["claude"] = replace(self.pages["claude"], token="c" * 16, rows=self.rows[::-1])
+        result = self.view(await self.press(confirm))
+        self.assertIn("畫面過期", layout_text(result))
+        self.assertIn("c" * 16, self.button(result, "試答並上線"))
+        self.execute.assert_not_awaited()
+
+    async def test_switch_provider_check_for_free_or_resume_only_that_candidate(self):
+        view = self.view(await self.press("console:updates"))
+        other = self.view(await self.press(self.button(view, "查看 OpenAI")))
+        for hint in ("OpenAI", "已暫緩", "等待夜間金鑰", "夜間 未確認"):
+            self.assertIn(hint, layout_text(other))
+        self.assertFalse(any("試答" in b.label for b in buttons_of(other).values()))
+        self.execute.assert_not_awaited()
+        await self.press(self.button(other, "重新檢查"))
+        await self.press(self.button(other, "恢復更新"))
+        await self.press(self.button(view, "暫緩", 1))
+        self.assertEqual(self.execute.await_args_list, [
+            mock.call(self.bot, "openai", "refresh", "b" * 16, ""),
+            mock.call(self.bot, "openai", "resume", "b" * 16, "c-2"),
+            mock.call(self.bot, "claude", "defer", "a" * 16, "b-3"),
+        ])
+
+    async def test_rollback_uses_current_model_and_policy_changes_require_confirmation(self):
+        view = self.view(await self.press("console:updates"))
+        for label, title, op, model, hint in (
+            ("回復至 a-1", "確認回復上一版", "rollback", "a-2", "`a-2` → `a-1`"),
+            ("全自動", "確認改用全自動", "auto", "", "三倍以上仍需群主核准"),
+            ("手動核准", "確認改用手動核准", "manual", "", "下次排程"),
+        ):
+            with self.subTest(label=label):
+                self.execute.reset_mock()
+                review = self.view(await self.press(self.button(view, label)))
+                self.assertIn(hint, layout_text(review))
+                self.execute.assert_not_awaited()
+                await self.press(self.button(review, title))
+                self.execute.assert_awaited_once_with(self.bot, "claude", op, "a" * 16, model)
+
+    async def test_smart_policy_is_applied_to_the_selected_provider_and_the_display_is_refreshed(self):
+        view = self.view(await self.press("console:updates:openai"))
+        review = self.view(await self.press(self.button(view, "智慧更新")))
+        self.assertIn("漲價需群主核准", layout_text(review))
+        self.execute.assert_not_awaited()
+
+        async def save(*args):
+            self.pages["openai"] = replace(self.pages["openai"], mode="smart", token="d" * 16)
+            return "已儲存"
+
+        self.execute.side_effect = save
+        result = self.view(await self.press(self.button(review, "確認改用智慧更新")))
+        self.execute.assert_awaited_once_with(self.bot, "openai", "smart", "b" * 16, "")
+        self.assertIn("已儲存", layout_text(result))
+        self.assertIn("智慧更新", layout_text(result))
+        self.assertIn("d" * 16, self.button(result, "手動核准"))
+
+    async def test_disabled_provider_cannot_be_updated_even_from_an_old_button(self):
+        view = self.view(await self.press("console:updates"))
+        self.pages["claude"] = replace(self.pages["claude"], enabled=False)
+        result = self.view(await self.press(self.button(view, "暫緩")))
+        self.assertIn("已停用", layout_text(result))
+        self.assertTrue(all(b.disabled for cid, b in buttons_of(result).items() if "claude_" in cid))
+        self.assertIn("OpenAI", layout_text(self.view(await self.press("console:updates"))))
+        self.execute.assert_not_awaited()
+
+    def test_full_screen_fits_one_message(self):
+        rows = tuple(replace(r, price="價" * 1200, result="錯" * 1200, previous=f"{i}-1") for i, r in enumerate(self.rows))
+        view = admin_console.render_updates(replace(self.pages["claude"], rows=rows, note="字" * 1200), notice="字" * 1200)
+        self.assertLessEqual(len(layout_text(view)), 4000)
+        self.assertLessEqual(view._total_children, 40)
+        assert_unique_ids(self, view)
+
+
 class PersonaTestReplacedModelTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_replaced_model_is_not_tested(self):
         """指定的模型已經從設定檔換下來：不跑（跑了會被轉給新的主模型，測不到它），回一句講明。"""
@@ -908,7 +1119,7 @@ class KnowledgeEveningTests(unittest.IsolatedAsyncioTestCase):
                                                                mock.AsyncMock(side_effect=lambda bot: self.outcome)))
         self.mode = SimpleNamespace(knowledge_mode="on")
         self.enterContext(mock.patch.object(personality_commands.switches, "current", side_effect=lambda: self.mode))
-        self.ready = self.enterContext(mock.patch.object(personality_commands.llm_service, "claude_ready_kind",
+        self.ready = self.enterContext(mock.patch("services.llm_service.claude_ready_kind",
                                                          return_value=None))
         self.collecting = self.enterContext(mock.patch.object(ambient_knowledge, "collecting", return_value=set()))
         self.informed = []

@@ -1,4 +1,4 @@
-"""網路搜尋（SearXNG）做成給模型用的工具：模型自己決定要不要查、查什麼；另放 Claude 網搜備援的請求與結果格式。
+"""網路搜尋（SearXNG）做成給模型用的工具：模型自己決定要不要查、查什麼；另放付費網搜備援的請求與結果格式。
 
 架構定位：LLM 技術層（`llm/retrievers/web`），不 import discord。上層：/askai 與乾爹串的工具輪（`commands.llm_commands`，
 /askai 的開關 `askai_web_search_mode=tool`）、插話（`llm.ambient.ambient_search`）、夜間資料庫（`llm.ambient.ambient_knowledge`，
@@ -20,9 +20,10 @@
 - `await search_with_fallback(query, kind, route, settings=, fallback=, browser=, record=)`：在這個行程查一次，查不到或
   壞了先試瀏覽器備援（`browser`，型別 `WebBrowser`），它沒有結果、SearXNG 又是壞了才接 `fallback`（search-mcp 用）；
   `await with_fallback(outcome, query, kind, fallback, record=)`：SearXNG 這次壞了就改用備援，備援的型別 `WebFallback`。
-- `fallback_sources(records, also=)`／`source_note(urls)`：用到 Claude 網搜的回答最後附的來源。
-- `CLAUDE_WEB_*`、`claude_web_query(query, kind)`、`claude_web_outcome(blocks, text)`、`outcome_payload(outcome)`／
-  `outcome_from_payload(payload)`：Claude 網搜備援的請求、回應換成搜尋結果、在 search-mcp 與 bot 之間傳。
+- `fallback_sources(records, also=)`／`source_note(urls)`：用到付費網搜的回答最後附的來源。
+- `CLAUDE_WEB_*`、`claude_web_query(query, kind)`、`claude_web_outcome(blocks, text, source=)`、`outcome_payload(outcome)`／
+  `outcome_from_payload(payload)`：付費網搜備援在 search-mcp 與 bot 之間沿用 Messages 格式。
+- `openai_web_blocks(message)` 將 OpenAI 搜尋結果與引註轉成同一份內容區塊，沒有完成搜尋或找不到合法來源時回空清單。
 - `WEB_FALLBACK_EXHAUSTED`：備援今天的次數用完時，轉送端點回給模型轉告的那句。
 
 規則：
@@ -35,17 +36,17 @@
   沒給 `search` 才在這個行程查、壞了接 `fallback`（search-mcp 的 `internet_search`、網搜評估）。守衛擋 bot 端直接查
 - log 的 INFO、WARNING 不記查詢字，查詢字另記一行 DEBUG；工具出了意外的錯只記例外的種類，例外本身只進 DEBUG
   （字串可能帶查詢字或網址）。怎麼臨時開 DEBUG 見 `llm.mcp_server` 的模組說明
-- 給了 `fallback`（`WebFallback`：Claude 網搜備援，上層交進來）：SearXNG 這次壞了（`searxng.service_broken`，查不到不算）
+- 給了 `fallback`（`WebFallback`：付費網搜備援，上層交進來）：SearXNG 這次壞了（`searxng.service_broken`，查不到不算）
   就改用它查同一個查詢字（已經過名字檢查）；它回 None 照原本的錯誤處理，回了錯誤（例：今天的次數用完）就把那句交給模型。
-  備援真的查了（`source` 是 claude）就把它給的網址記進這次的呼叫紀錄（`fallback_urls`）：用到 Claude 網搜的回答要附來源
+  備援真的查了（`source` 是 claude 或 openai）就把它給的網址記進這次的呼叫紀錄（`fallback_urls`）：用到付費網搜的回答要附來源
   （官方的使用條件），由送出回答的地方用 `fallback_sources`、`source_note` 加在最後
 - 給了 `browser`（瀏覽器備援，search-mcp 交進來）：SearXNG 這次查不到（0 筆、沒有直接答案）或壞了就先問它，它自己
   決定這個路由走不走、現在能不能用（開關、停用、每天上限、間隔都在 `browser_search`）。它有結果就用它的、不再叫
-  Claude 網搜：呼叫紀錄的 `fallback_reason` 是 SearXNG 壞掉的原因或 `NO_RESULTS`、`fallback_source` 是它結果上的
-  `meta["source"]`（不是 claude，回答不附來源、也不記 `fallback_urls`）。它沒有結果就照沒有這一層的時候處理：
-  Claude 網搜備援的條件不變（只在 SearXNG 壞了時用）。這次算不算查過（`intel.client.search_failure`）因此是三種：
+  付費網搜。呼叫紀錄的 `fallback_reason` 是 SearXNG 壞掉的原因或 `NO_RESULTS`、`fallback_source` 是它結果上的
+  `meta["source"]`（瀏覽器的結果不記 `fallback_urls`）。它沒有結果就照沒有這一層的時候處理：
+  付費網搜備援的條件不變（只在 SearXNG 壞了時用）。這次算不算查過（`intel.client.search_failure`）因此是三種：
   瀏覽器有結果＝查過了；SearXNG 正常回 0 筆、瀏覽器也沒有＝查過了、沒有；SearXNG 壞了、瀏覽器也沒有＝沒查成。
-- Claude 網搜備援的請求長什麼樣（`CLAUDE_WEB_*`：模型、工具、system、輸出上限；`claude_web_query` 照題目
+- 付費網搜備援的內部請求長什麼樣（`CLAUDE_WEB_*`：模型、工具、system、輸出上限；`claude_web_query` 照題目
   類型補上要查什麼）、回應怎麼換成搜尋結果（`claude_web_outcome`）、結果怎麼在 search-mcp 與 bot 之間傳
   （`outcome_payload`／`outcome_from_payload`）也在這裡：search-mcp 發請求、bot 的轉送端點檢查與記帳，兩邊照同一份
 
@@ -71,10 +72,11 @@ import logging
 import re
 import time
 from dataclasses import asdict
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from llm.client.tool_calls import ToolArgumentError, parse_arguments
 from utils import hot_files
+from utils.safe_fetch import public_url
 
 from .intent import clean_query
 from .search import search_web
@@ -296,17 +298,17 @@ async def with_fallback(outcome: WebRetrievalOutcome, query: str, kind: str, fal
     return replaced if replaced is not None else outcome
 
 
-#: 回答最後附幾個 Claude 網搜的來源
+#: 回答最後附幾個付費網搜的來源
 SOURCE_LIMIT = 5
 
 
 def fallback_sources(records: Any, also: Any = ()) -> list[str]:
-    """這次回答用到的 Claude 網搜來源：呼叫紀錄（網搜工具的 `calls`、關鍵字模式的 meta）裡備援真的查了的網址，
+    """這次回答用到的付費網搜來源：呼叫紀錄（網搜工具的 `calls`、關鍵字模式的 meta）裡備援真的查了的網址，
     加上 `also`（別處記下的來源網址：交給 Hermes 的對話由轉送端點記），照出現順序去重（同一頁換個寫法也算重複）、
     最多 `SOURCE_LIMIT` 個。沒用到回空清單。"""
     urls: dict[str, str] = {}           # 同一頁（`url_key`）→ 第一次出現的寫法
     for record in records or []:
-        if not isinstance(record, dict) or record.get("fallback_source") != "claude":
+        if not isinstance(record, dict) or record.get("fallback_source") not in ("claude", "openai"):
             continue
         for url in record.get("fallback_urls") or []:
             urls.setdefault(url_key(url), url)
@@ -321,7 +323,7 @@ def source_note(urls: list[str]) -> str:
     return "來源：" + " ".join(f"<{url}>" for url in urls)
 
 
-# ── Claude 網搜備援 ──
+# ── 付費網搜備援 ──
 # search-mcp 發請求（`llm.mcp_server.relay_web_fallback`），bot 的轉送端點（`services.llm_proxy.WebSearchRelay`）
 # 補金鑰、記帳、數每天的次數；兩邊都照這一份。請求內容以轉送端點組的為準：模型、工具、system、輸出上限都由它重新填。
 # 每天幾次照用量帳的今天額度（`services.claude_usage.BudgetToday` 的 `web_day_limit`、`web_night_limit`），不在這裡。
@@ -339,33 +341,76 @@ CLAUDE_WEB_SYSTEM = ("你是搜尋助手：用 web_search 搜一次使用者給�
 #: 一次的輸出上限（token）
 CLAUDE_WEB_MAX_TOKENS = 2000
 #: 每天的次數用完時（第 N 次之後）給模型轉告的話
-WEB_FALLBACK_EXHAUSTED = "今天的 Claude 網搜備援次數用完了，已通知管理員；請就手上的資料回答，必要時請使用者通知管理員"
+WEB_FALLBACK_EXHAUSTED = "今天的付費網搜備援次數用完了，已通知管理員。請就手上的資料回答。"
 
 
-#: 題目類型 → 交給 Claude 的查詢怎麼寫：送 SearXNG 的查詢字為了專用引擎整理過（天氣只剩英文地名、匯率只剩
-#: 「1 USD to TWD」），原樣交給 Claude 它分不出要查什麼
-_CLAUDE_QUERY = {"weather": "{query} 天氣預報", "currency": "{query} 匯率", "news": "{query} 最新新聞"}
+#: 為專用引擎整理過的查詢字（只剩地名、幣別等）要補回搜尋目的。
+_FALLBACK_QUERY = {"weather": "{query} 天氣預報", "currency": "{query} 匯率", "news": "{query} 最新新聞"}
 
 
 def claude_web_query(query: str, kind: str) -> str:
-    """送給 Claude 網搜的那句：照題目類型補上要查的是什麼。"""
-    return _CLAUDE_QUERY.get(kind, "{query}").format(query=query)
+    """付費網搜共用的查詢句。"""
+    return _FALLBACK_QUERY.get(kind, "{query}").format(query=query)
 
 
-def claude_web_outcome(blocks: Any, text: str) -> WebRetrievalOutcome:
-    """Claude 網搜的回應（內容區塊、文字）→ 和 SearXNG 同樣形狀的結果：搜到的網頁（標題、網址、日期）加一則
-    Claude 整理的直接答案。`meta.source` 是 claude：`with_fallback` 照它記下來源網址、回答最後要附上。"""
+def openai_web_blocks(message: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """只取完成搜尋的回應。內文引註排在搜尋工具參考過的其他網頁之前，避免來源數量上限擠掉引註。"""
+    def objects(value: Any) -> list[Mapping[str, Any]]:
+        return [item for item in value if isinstance(item, Mapping)] if isinstance(value, list) else []
+
+    def result(item: Mapping[str, Any]) -> Optional[WebResult]:
+        url = item.get("url")
+        if not isinstance(url, str) or re.search(r"[\s<>\x00-\x1f\x7f]", url) or not public_url(url):
+            return None
+        title = item.get("title")
+        return WebResult(title=title if isinstance(title, str) else "", url=url, snippet="", engine="openai")
+
+    output = objects(message.get("output")) if isinstance(message, Mapping) else []
+    calls = [item for item in output if item.get("type") == "web_search_call" and item.get("status") == "completed"]
+    if not calls:
+        return []
+    texts: list[str] = []
+    found: list[WebResult] = []
+    for item in output:
+        if item.get("type") != "message":
+            continue
+        for part in objects(item.get("content")):
+            if part.get("type") != "output_text":
+                continue
+            text = part.get("text")
+            if isinstance(text, str) and text.strip():
+                texts.append(text)
+            for citation in objects(part.get("annotations")):
+                if citation.get("type") == "url_citation" and (hit := result(citation)):
+                    found.append(hit)
+    for call in calls:
+        action = call.get("action")
+        if isinstance(action, Mapping):
+            for source in objects(action.get("sources")):
+                if source.get("type") in (None, "url") and (hit := result(source)):
+                    found.append(hit)
+    if not found:
+        return []
+    content = [{"type": "web_search_result", "title": hit.title, "url": hit.url, "encrypted_content": ""}
+               for hit in merge_results(found)]
+    call_id = calls[0].get("id")
+    return [{"type": "web_search_tool_result", "tool_use_id": call_id if isinstance(call_id, str) else "web_search",
+             "content": content}, {"type": "text", "text": "\n".join(texts)}]
+
+
+def claude_web_outcome(blocks: Any, text: str, *, source: str = "claude") -> WebRetrievalOutcome:
+    """把轉送端點回的 Messages 區塊換成搜尋結果。兩家共用同一種格式，來源由呼叫端照回應的模型名稱判斷。"""
     found: list[WebResult] = []
     for block in blocks if isinstance(blocks, list) else []:
         content = block.get("content") if isinstance(block, dict) and block.get("type") == "web_search_tool_result" else None
         for item in content if isinstance(content, list) else []:   # 搜尋失敗時 content 是一個錯誤物件，不是清單
             url = str(item.get("url") or "") if isinstance(item, dict) and item.get("type") == "web_search_result" else ""
             if url:
-                found.append(WebResult(title=str(item.get("title") or ""), url=url, snippet="", engine="claude",
+                found.append(WebResult(title=str(item.get("title") or ""), url=url, snippet="", engine=source,
                                        published_date=item.get("page_age")))
     results = merge_results(found)      # 同一頁換個寫法（www.、結尾斜線、追蹤參數）只留一筆，和 SearXNG 那路一樣
     return WebRetrievalOutcome(results=results, answers=[text.strip()] if text.strip() else [],
-                               meta={"error": None, "source": "claude", "result_count": len(results)})
+                               meta={"error": None, "source": source, "result_count": len(results)})
 
 
 def outcome_payload(outcome: Optional[WebRetrievalOutcome]) -> dict[str, Any]:
@@ -401,7 +446,7 @@ def call_proof(key: str, query: str, kind: str, call: dict[str, Any]) -> str:
 
 def web_call(query: str, kind: str, route: dict[str, Optional[str]], *, key: str, at: int, ticket: str = "",
              fallback: Optional[bool] = None, reset_blocked: bool = False, browser: bool = True) -> dict[str, Any]:
-    """bot 請 search-mcp 查時放在 MCP `_meta` 的標記內容（鍵是 `search_settings.WEB_CALL_META`）：路由、Claude 網搜備援
+    """bot 請 search-mcp 查時放在 MCP `_meta` 的標記內容（鍵是 `search_settings.WEB_CALL_META`）：路由、付費網搜備援
     記帳用的號碼牌（沒有就不備援）、要不要先清引擎的暫避表、SearXNG 查不到時要不要走瀏覽器備援（`browser`，不花錢，
     跟號碼牌無關）、送出的時刻 `at`（unix 秒），加上用 `key`（兩邊共用的金鑰）算的憑證 `proof`：search-mcp 算出
     同一個值、時刻又夠近才認這是 bot 的請求。`fallback` 沒給＝有號碼牌才備援。"""

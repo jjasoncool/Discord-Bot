@@ -692,13 +692,33 @@ class AskaiWiringTests(unittest.TestCase):
                       self.askai)
 
     def test_web_search_mode_picks_keyword_or_tool_never_both(self):
-        self.assertIn("web_mode = switches.current().askai_web_search_mode", self.askai)
-        self.assertIn('run_web = web_mode == "keyword" and intent.triggered', self.askai)
-        self.assertRegex(self.askai, re.compile(
-            r'WebSearchTools\(\s*settings=WEB_SETTINGS,.*?\) if web_mode == "tool" and INTERNET_SEARCH_TOOL in allowed else None',
-            re.DOTALL))
-        # 授權表沒給網路搜尋時關鍵字模式也不查（先查好也是送查詢字出網）
-        self.assertIn('web_mode = switches.current().askai_web_search_mode if allowed else "off"', self.askai)
+        """同一題即使命中關鍵字，也只能預查或提供工具。沒有授權時兩條路都不能出網。"""
+        from commands import llm_commands as lc
+
+        async def check(mode, granted, triggered):
+            current = SimpleNamespace(askai_web_search_mode=mode, askai_intel_search_mode="off",
+                                      askai_chat_search_mode="off")
+            allowed = frozenset({lc.INTERNET_SEARCH_TOOL}) if granted else frozenset()
+            intent = SimpleNamespace(triggered=triggered, cleaned_query="台北天氣")
+            with (mock.patch.object(lc.switches, "current", return_value=current),
+                  mock.patch.object(lc.tool_access, "allowed_tools", return_value=allowed),
+                  mock.patch.object(lc, "_tool_audience", return_value="everyone"),
+                  mock.patch.object(lc, "should_search", return_value=intent),
+                  mock.patch.object(lc, "_keyword_web_search", new_callable=mock.AsyncMock) as keyword):
+                _, _, _, task = lc._start_web_search("台北天氣", allowed=granted)
+                if task is not None:
+                    await task
+                tools = await lc.LLMCommands.askai_tools(
+                    mock.Mock(), guild=None, user=SimpleNamespace(id=1), model=None, trace_id="t", hermes=False)
+                self.assertEqual(int(granted and mode == "keyword" and triggered), keyword.await_count)
+                self.assertEqual(granted and mode == "tool", tools.web is not None)
+                if tools.web is not None:
+                    self.assertIs(tools.web.settings, lc.WEB_SETTINGS)
+
+        for mode in ("off", "keyword", "tool"):
+            for granted, triggered in ((True, True), (True, False), (False, True)):
+                with self.subTest(mode=mode, granted=granted, triggered=triggered):
+                    asyncio.run(check(mode, granted, triggered))
         self.assertIn("also=[tools for tools in (web_tools, chat_tools) if tools is not None]", self.askai)
         self.assertIn('web_meta["calls"] = tools.web.calls', self.askai)
         # 關鍵字模式：只有直接答案（匯率、天氣）沒有網頁時，也要給模型

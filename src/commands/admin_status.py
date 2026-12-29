@@ -10,7 +10,7 @@
   `services.events.event_scheduler.schedule_flags`、`llm.persona.daily_maintenance.run_once`、
   `llm.ambient.ambient_reply.failure_status`（插話的生成連續失敗幾輪）、`not_running`（插話沒在運作的原因）與重測才送的
   `probe_generation`、
-  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚兩輪的結果）、`llm.storage.knowledge_store`（重測才讀早晚與本地補寫各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
+  `llm.ambient.ambient_knowledge.snapshot`（白天比對手上的發布清單）與 `last_outcomes`（這個行程裡早晚與本地的結果）、`llm.storage.knowledge_store`（重測才讀各自最近一輪、照跑不寫幾晚、近 7 晚花費、各狀態數量）、
   `services.llm_service.claude_status`（Claude 的金鑰與轉送端點記的上次結果）、`services.llm_proxy.CHAT_TOOL_GAPS`（Hermes 對話
   工作的請求少了哪些授權的工具）與 `HEADER_NOTICES`（工作標頭算不出來的那三種提醒）、
   重測才連的 `services.llm_proxy.ClaudeRelay.probe_keys`
@@ -70,7 +70,7 @@ from llm.retrievers.intel.client import (
 from llm.storage import raw_message_store, store_chat
 from llm.storage.image_text_store import ImageTextStore
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
-from services import claude_documents, claude_usage, llm_proxy, llm_service, model_residency, notify_server
+from services import claude_documents, claude_usage, llm_proxy, llm_service, model_residency, model_updates, notify_server
 from services.hermes_jobs import HermesJobs
 from services.llm_proxy import ClaudeRelay
 from services.events import event_scheduler
@@ -102,7 +102,7 @@ _NO_COG = "狀態功能目前沒有在運作，請看 log。"
 #: 面板上各項的順序（照草稿）；模型後端那項由 owner_alert_commands 登記
 KIND_ORDER = ("discord_perm", "scraper", "web_search", lemonade_admin.ALERT_KIND, model_residency.ALERT_KIND, "gpu_lock",
               "pgvector", "telegram_scraper", link_fix.ALERT_KIND,
-              "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget",
+              "intel", image_reader.ALERT_KIND, "claude_api", claude_documents.ALERT_KIND, "claude_budget", "openai_api",
               ambient_reply.ALERT_KIND, "knowledge", "backup", "foreign_guilds", "settings")
 #: 全部重測時排在最後的幾項：它們的重測會拿顯示卡，排在前面的話其他項目都得等（模型後端最後）
 _GPU_RETESTS = (image_reader.ALERT_KIND, ambient_reply.ALERT_KIND, lemonade_admin.ALERT_KIND)
@@ -641,10 +641,16 @@ def _tool_gap_note() -> tuple[bool, str]:
 
 def claude_api_status(bot) -> Status:
     """金鑰、總開關、上次成功與上次錯誤（轉送端點記的）、對話工作少了的工具、最近一次重測；不打網路（重測才連，不花錢）。"""
-    state = llm_service.claude_status()
-    mode = switches.current().claude_mode
+    return _api_status("claude_api", "Claude", llm_service.claude_status(), switches.current().claude_mode)
+
+
+def openai_api_status(bot) -> Status:
+    return _api_status("openai_api", "OpenAI", llm_service.openai_status(), switches.current().openai_mode)
+
+
+def _api_status(kind: str, name: str, state: dict, mode: str) -> Status:
     if not state["keys"]:
-        return Status("ok", f"沒設金鑰：不用 Claude（總開關 {mode}）")
+        return Status("ok", f"沒設金鑰：不用 {name}（總開關 {mode}）")
     keys = "、".join(state["keys"])
     if state.get("error_kind") and state.get("error_at", 0) > state.get("ok_at", 0):
         level = "alert" if state.get("alert") else "watch"
@@ -658,20 +664,42 @@ def claude_api_status(bot) -> Status:
         level = "watch"
     if gaps:
         text = f"{text}；{gaps}"
-    if _probe_level("claude_api") == "alert":
+    if _probe_level(kind) == "alert":
         level = "alert"
-    return Status(level, f"{text}；金鑰：{keys}；總開關 {mode}。{probe_note('claude_api')}"[:700])
+    elif level == "ok" and _probe_level(kind) == "watch":
+        level = "watch"
+    return Status(level, f"{text}；金鑰：{keys}；總開關 {mode}。{probe_note(kind)}"[:700])
 
 
 async def claude_api_retest(bot, key: str) -> RetestResult:
     """真的會用到的那條路各連一次、都不花錢：兩把工作區金鑰列 Anthropic 的模型（轉送端點那份連線與金鑰）、
     bot 用對話金鑰列 Hermes 對話 profile 的模型。"""
+    return await _api_retest("claude", key)
+
+
+async def openai_api_retest(bot, key: str) -> RetestResult:
+    return await _api_retest("openai", key)
+
+
+async def _api_retest(provider: str, key: str) -> RetestResult:
     settings = HermesSettings()
-    api_ok, api_text = await ClaudeRelay(settings).probe_keys()
-    # 有 Claude 金鑰就一定要有對話金鑰：Claude 只經 Hermes 打，沒有它乾爹串與 /askai 高階都用不了 Claude
-    chat_ok, chat_text = await HermesJobs(settings).probe_chat(required=bool(llm_service.claude_status()["keys"]))
+    relay = ClaudeRelay(settings)
+    if provider == "openai":
+        name, state = "OpenAI", llm_service.openai_status()
+    else:
+        name, state = "Anthropic", llm_service.claude_status()
+    pending: list[str] = []
+    api_ok, api_text = await relay.probe_keys(provider, refresh=True, pending=pending)
+    chat_ok, chat_text = await HermesJobs(settings).probe_chat(required=bool(state["keys"]))
     ok = api_ok and chat_ok
-    status = _remember("claude_api", Status("ok" if ok else "alert", f"Anthropic：{api_text}；Hermes 對話：{chat_text}"))
+    # 新版待驗收時舊版仍可用，不能顯示 API 斷線，也不能把待驗收的提醒解除。
+    issue = model_updates.pricing_problem(provider)
+    if issue:
+        api_text += f"；{issue}，請到模型更新重新核價"
+    level = "alert" if not ok else "watch" if pending or issue else "ok"
+    status = _remember(f"{provider}_api", Status(level, f"{name}：{api_text}；Hermes 對話：{chat_text}"))
+    if ok and (pending or issue) and key == "catalog":
+        return RetestResult(False, status.text, untested=True)
     return RetestResult(ok, status.text)
 
 
@@ -737,16 +765,23 @@ def _budget_line(ledger) -> tuple[str, str]:
             level = "alert"
         elif ratio >= (ratios[0] if ratios else 1.0):
             level = "watch"
-        parts.append(f"這期總額 ${used:.2f}／${limit:g}")
+        parts.append(f"Claude 這期總額 ${used:.2f}／${limit:g}")
+    if "openai_pool" in ledger.last_used:
+        used, limit = ledger.last_used["openai_pool"]
+        if used >= limit:
+            level = "alert"
+        elif level == "ok" and any(used >= threshold * limit for threshold in ledger.budget_config(provider="openai").notice_ratios):
+            level = "watch"
+        parts.append(f"OpenAI 這期總額 ${used:.2f}／${limit:g}")
     today = ledger.last_budget
     if today is not None:
-        parts.append(f"今天夜間還能花 ${today.nightly_usd:.2f}、替乾爹留 ${today.sponsor_reserve_usd:.2f}、"
+        parts.append(f"Claude 今天夜間還能花 ${today.nightly_usd:.2f}、替乾爹留 ${today.sponsor_reserve_usd:.2f}、"
                      f"還能用 {today.days_left} 天")
     return level, "；".join(parts)
 
 
 #: 結算日沒設時那一項的第一句（請群主去主控台設）
-NO_BILLING_DAY = "結算日還沒設（帳先照每月 1 號算）：到主控台「Claude 用量」按「設定結算日」，設成附送額度的帳單日"
+NO_BILLING_DAY = "結算日還沒設（帳先照每月 1 號算）：到主控台「線上模型用量」按「設定結算日（Claude）」，設成附送額度的帳單日"
 
 
 def _with_billing_day(level: str, text: str) -> tuple[str, str]:
@@ -763,13 +798,22 @@ def claude_budget_status(bot) -> Status:
 
 
 async def claude_budget_retest(bot, key: str) -> RetestResult:
+    ledger = claude_usage.get_ledger()
+    periods = []
     try:
-        summary = await claude_usage.get_ledger().asummary()
+        summaries = {"Claude": await ledger.asummary()}
+        if llm_service.openai_status()["keys"]:
+            summaries["OpenAI"] = await ledger.asummary(provider="openai")
     except claude_usage.LedgerError as exc:
         status = _remember("claude_budget", Status("alert", f"用量帳讀不到：{exc}"))
         return RetestResult(False, status.text)
-    level, line = _budget_line(claude_usage.get_ledger())
-    status = _remember("claude_budget", Status(*_with_billing_day(level, f"這期從 {summary.period_start:%m/%d} 起：{line}")))
+    for name, summary in summaries.items():
+        if summary.period_known:
+            periods.append(f"{name} {summary.period_start:%m/%d} 起，{summary.period_end:%m/%d} 重算")
+        else:
+            periods.append(f"{name} 尚未設定結算日")
+    level, line = _budget_line(ledger)
+    status = _remember("claude_budget", Status(*_with_billing_day(level, "。".join([*periods, line]))))
     # 結算日還沒設就不算好：「結算日沒設」那則通知要設了才解除
     return RetestResult(level != "alert" and claude_usage.billing_day_set(), status.text)
 
@@ -778,28 +822,27 @@ async def claude_budget_retest(bot, key: str) -> RetestResult:
 
 #: 執行紀錄的狀態 → 面板上的字
 _RUN_WORD = {"running": "跑中", "done": "完成", "failed": "失敗"}
-_RUN_KIND = {"morning": "早上", "evening": "晚上", "local": "本地補寫"}
 #: 一輪標著跑中超過這麼久就當中途停掉了（行程重啟不會回頭補記結束）
 _RUN_STUCK_S = 2 * 3600
 _SENSE_WORD = (("trusted", "可信"), ("pending", "待確認"), ("reverted", "退回"), ("retired", "退役"))
 
 
 def _outcome_note(level: str) -> tuple[str, list[str]]:
-    """這個行程裡早晚與本地補寫各自最近一輪（記憶體，不查資料庫）：失敗的紅、錢用到上限還留下詞的黃。"""
+    """這個行程裡早晚與本地各自最近一輪（記憶體，不查資料庫）：失敗的紅、錢用到上限還留下詞的黃。"""
     notes = []
-    for kind in ("evening", "morning", "local"):
+    for kind, label in ambient_knowledge.RUN_LABELS.items():
         outcome = ambient_knowledge.last_outcomes().get(kind)
         if outcome is None or outcome.status == "skipped":
             continue
         when = outcome.at.astimezone(APP_TZ)
         if outcome.status == "failed":
             level = "alert"
-            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 失敗（{outcome.failure}）：{outcome.note}")
+            notes.append(f"{label}那輪 {when:%m/%d %H:%M} 失敗（{outcome.failure}）：{outcome.note}")
         elif outcome.failure == "money" and outcome.left_over:
             level = "watch" if level == "ok" else level
-            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 錢用到上限，留下 {outcome.left_over} 個詞")
+            notes.append(f"{label}那輪 {when:%m/%d %H:%M} 錢用到上限，留下 {outcome.left_over} 個詞")
         else:
-            notes.append(f"{_RUN_KIND[kind]}那輪 {when:%m/%d %H:%M} 做完 ${outcome.usd:.2f}")
+            notes.append(f"{label}那輪 {when:%m/%d %H:%M} 做完 ${outcome.usd:.2f}")
     return level, notes
 
 
@@ -870,7 +913,7 @@ def _week_line(runs: list[dict[str, Any]]) -> str:
 
 
 async def knowledge_retest(bot, key: str) -> RetestResult:
-    """讀早上、晚上、本地補寫各自最近一輪與各狀態的詞義數；上一輪失敗或讀不到就紅、跑中太久黃；照跑不寫的標出第幾晚，
+    """讀早上、晚上、本地各自最近一輪與各狀態的詞義數；上一輪失敗或讀不到就紅、跑中太久黃；照跑不寫的標出第幾晚，
     另一行近 7 晚的平均花費。開關都關著不讀（不為了關著的功能建表）。"""
     if ambient_knowledge.switched_off():
         status = _remember("knowledge", Status("ok", "開關都關著，不用測"))
@@ -887,7 +930,7 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
         return RetestResult(False, status.text)
     tally = "、".join(f"{word} {counts.get(key_, 0)}" for key_, word in _SENSE_WORD)
     levels, runs = [], []
-    for kind in ("evening", "morning", "local"):   # 各看最近一輪：早上那輪不蓋掉晚上的失敗
+    for kind, label in ambient_knowledge.RUN_LABELS.items():   # 各看最近一輪：早上那輪不蓋掉晚上的失敗
         last = latest.get(kind)
         if last is None:
             continue
@@ -896,7 +939,7 @@ async def knowledge_retest(bot, key: str) -> RetestResult:
         levels.append("alert" if last["status"] == "failed" else "watch" if stuck else "ok")
         word = "跑中太久，可能中途停掉了" if stuck else _RUN_WORD.get(last["status"], last["status"])
         mode = ("照跑不寫、" if kind != "evening" else f"照跑不寫（做完 {dry_nights} 晚）、") if last.get("mode") == "dry_run" else ""
-        runs.append(f"{_RUN_KIND.get(kind, kind)} {started:%m/%d %H:%M} {mode}{word}："
+        runs.append(f"{label} {started:%m/%d %H:%M} {mode}{word}："
                     f"候選 {last['candidates']}、查證 {last['checked']}、寫入 {last['written']}、${last['usd']:.2f}"
                     + (f"（{last['note']}）" if last["note"] else ""))
     level = "alert" if "alert" in levels else "watch" if "watch" in levels else "ok"
@@ -1103,7 +1146,8 @@ def register_kinds(bot) -> None:
     owner_alerts.register("claude_api", title="Claude API", status=bind(claude_api_status), retest=bind_retest(claude_api_retest))
     owner_alerts.register(claude_documents.ALERT_KIND, title="Claude 轉送與做檔", status=bind(claude_relay_status),
                           retest=bind_retest(claude_relay_retest))
-    owner_alerts.register("claude_budget", title="Claude 預算", status=bind(claude_budget_status),
+    owner_alerts.register("openai_api", title="OpenAI API", status=bind(openai_api_status), retest=bind_retest(openai_api_retest))
+    owner_alerts.register("claude_budget", title="線上模型預算", status=bind(claude_budget_status),
                           retest=bind_retest(claude_budget_retest))
     owner_alerts.register(ambient_reply.ALERT_KIND, title="AI 插話", status=bind(ambient_status),
                           retest=bind_retest(ambient_retest))
@@ -1142,7 +1186,6 @@ async def render_status(*, expanded: bool = False, headline: str = "") -> discor
     counts = {level: sum(1 for _, s, _ in rows if s.level == level) for level in ("alert", "watch", "ok")}
     worst = "alert" if counts["alert"] else "watch" if counts["watch"] else "ok"
     colour = {"alert": discord.Color.red(), "watch": discord.Color.gold(), "ok": discord.Color.green()}[worst]
-    flag = "1" if expanded else "0"
 
     box = discord.ui.Container(accent_colour=colour)
     summary = f"{counts['alert']} 項要你處理、{counts['watch']} 項觀察中、{counts['ok']} 項正常"

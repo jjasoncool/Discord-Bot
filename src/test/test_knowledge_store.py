@@ -4,10 +4,10 @@
   - 只有群主手寫的能直接寫成可信；夜間的詞義先寫待確認與佐證，再照升級那條改，升級時間才記得上
   - 本地補寫的草稿不能直接可信、也不能升；重查時還是草稿才改寫，已經不是草稿就什麼都不寫
   - 不認得的來源、狀態、種類、模式，在碰資料庫之前就擋下
-  - 資料庫的例外換成 KnowledgeStoreError
+  - 重查時先確認詞義仍可信且非手寫，驗證時間與佐證一起寫。資料庫的例外換成 KnowledgeStoreError
   - 沒注入假資料庫的直接丟錯，測試碰不到正式的表
 
-SQL 語句本身（手寫的不覆蓋、升級與退回、候選、事件）在真的 Postgres 上跑：`integration/it_knowledge_sql.py`。
+這裡用假游標記錄參數與交易範圍。實際的 Postgres 語句測試另見 `integration/it_knowledge_sql.py`。
 """
 import contextlib
 import os
@@ -30,18 +30,25 @@ class FakeDb:
 
     def __init__(self):
         self.statements = []
+        self.params = []
+        self.commits = []
         self.fail = False
+        self.fail_on = None
 
     @contextlib.contextmanager
     def pgvector_cursor(self, *, commit=False):
         if self.fail:
             raise psycopg2.OperationalError("could not connect\nmore")
+        start = len(self.statements)
         yield self
+        if commit:
+            self.commits.append(self.statements[start:])
 
     def execute(self, sql, params=()):
         self.statements.append(sql)
-        self.params = getattr(self, "params", [])
         self.params.append(params)
+        if sql == self.fail_on:
+            raise psycopg2.OperationalError("write failed")
 
     def fetchone(self):
         return (7,)
@@ -106,6 +113,15 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertEqual(("trusted", "trusted", "trusted", 7, "nightly"), self.db.params[-1])
         self.assertEqual(7, self.db.params[1][0], "佐證接在剛寫的詞義上")
 
+    def test_standalone_evidence_keeps_its_sense_and_status_changes_keep_the_actor(self):
+        self.assertEqual(7, self.store.add_evidence(ks.Evidence(sense_id=13, quote="引文")))
+        self.assertEqual((ks._SQL_ADD_EVIDENCE, 13), (self.db.statements[-1], self.db.params[-1][0]))
+        self.assertTrue(self.store.set_sense_status(13, "reverted", actor="manual"))
+        self.assertEqual(("reverted", "reverted", "reverted", 13, "manual"), self.db.params[-1])
+        self.db.rowcount = 0
+        self.assertFalse(self.store.set_sense_status(13, "retired"))
+        self.assertEqual(("retired", "retired", "retired", 13, "nightly"), self.db.params[-1])
+
     def test_run_progress_and_finish(self):
         self.store.progress_run(3, checked=4, detail={"terms": ["何意味"]})
         self.store.finish_run(3, usd=0.2)
@@ -143,12 +159,23 @@ class KnowledgeStoreTests(unittest.TestCase):
         sense = ks.Sense(term_id=1, category="tech", meaning="線上重寫的")
         evidence = [ks.Evidence(sense_id=0, quote="引文", url="https://a.example", verified=True)]
         self.assertTrue(self.store.confirm_draft(9, sense, evidence, promote=True))
-        self.assertEqual([ks._SQL_CONFIRM_DRAFT, ks._SQL_ADD_EVIDENCE, ks._SQL_SENSE_STATUS], self.db.statements[-3:])
+        self.assertEqual([ks._SQL_CONFIRM_DRAFT, ks._SQL_ADD_EVIDENCE, ks._SQL_SENSE_STATUS], self.db.commits[-1])
+        self.assertEqual(9, self.db.params[-2][0], "沿用草稿的詞義編號")
         self.assertEqual(("trusted", "trusted", "trusted", 9, "nightly"), self.db.params[-1])
         self.db.statements.clear()
         self.db.rowcount = 0   # 改寫沒改到任何一列：這筆已經不是草稿
         self.assertFalse(self.store.confirm_draft(9, sense, evidence, promote=True))
         self.assertEqual([ks._SQL_CONFIRM_DRAFT], self.db.statements, "已經不是草稿：佐證與升級都不寫")
+
+    def test_retire_only_a_still_pending_local_draft(self):
+        self.assertTrue(self.store.retire_draft(9))
+        self.assertEqual([ks._SQL_RETIRE_DRAFT], self.db.commits[-1])
+        self.assertEqual((9,), self.db.params[-1])
+        update, _, guard = self.db.statements[-1].partition(" WHERE ")
+        self.assertIn("status = 'retired'", update)
+        self.assertEqual("id = %s AND status = 'pending' AND source = 'local'", guard)
+        self.db.rowcount = 0
+        self.assertFalse(self.store.retire_draft(9), "群主處理過的草稿不再退役")
 
     def test_candidates_runs_and_counts(self):
         when = ks.datetime(2026, 11, 20, 1, 0)
@@ -180,6 +207,40 @@ class KnowledgeStoreTests(unittest.TestCase):
                                                                "steady")),
                          "結束日照本機的日期比，不交給資料庫的時區換")
 
+    def test_comparison_uses_exact_sighting_ids_and_the_same_sample_fields(self):
+        """同題比對不能混入後來的對話。檢查查詢用的編號、排序及假游標回傳的樣本分組。"""
+        self.assertEqual({}, self.store.samples_by_ids([]))
+        self.assertEqual([], self.db.statements)
+        day = ks.date(2026, 11, 20)
+        results = [{"title": "標題"}]
+        self.db.fetchall = lambda: [
+            ("abc", 8, "ABC", "asked", "查詢", results, 1, 2, 3, 4, 5, day, "原文"),
+            ("abc", 5, "abc", "asked", None, None, 1, 2, None, 6, 7, day, None),
+            ("梗", 2, "梗", "askai", None, [], 1, 2, None, 8, 9, day, "問句"),
+        ]
+        found = self.store.samples_by_ids([5, 2, 8])
+        sql = self.db.statements[-1]
+        self.assertIn("FROM knowledge.sightings WHERE id = ANY(%s)", sql)
+        self.assertIn("ORDER BY term_key, id DESC", sql)
+        self.assertEqual(([5, 2, 8],), self.db.params[-1])
+        self.assertEqual({"abc": [8, 5], "梗": [2]}, {key: [s.id for s in rows] for key, rows in found.items()})
+        self.assertEqual(ks.CandidateSample(8, "ABC", "asked", day, 1, 2, 3, 4, 5, "查詢", tuple(results), "原文"),
+                         found["abc"][0])
+        self.assertEqual(found, self.store.samples_for(["abc", "梗"]))
+
+    def test_comparison_runs_only_reads_completed_local_comparisons_in_order(self):
+        """故障補寫和中斷的試跑不算進比對數，查詢只取完成的試跑並附上模型和結果。"""
+        detail = {"reason": "compare", "items": [{"term": "詞"}]}
+        self.db.fetchall = lambda: [(7, "local", "dry_run", "done", None, None, 1, 1, 0, 0, "", detail, "本地模型")]
+        (run,) = self.store.comparison_runs()
+        sql = self.db.statements[-1]
+        for condition in ("kind = 'local'", "mode = 'dry_run'", "status = 'done'", "detail->>'reason' = 'compare'"):
+            self.assertIn(condition, sql)
+        self.assertTrue(sql.strip().endswith("ORDER BY id"))
+        self.assertIn(", detail, model FROM knowledge.runs", sql)
+        self.assertEqual((7, "本地模型", detail), (run["id"], run["model"], run["detail"]))
+        self.assertEqual(set(ks._RUN_COLUMNS) | {"model", "detail"}, set(run))
+
     def test_senses_asked_about_come_back_with_the_questions(self):
         when = ks.datetime(2026, 11, 20, 1, 0)
         self.db.fetchall = lambda: [(5, 2, "某角色", "public", "原意", "", "name", None, ["別名"],
@@ -204,7 +265,7 @@ class KnowledgeStoreTests(unittest.TestCase):
         evidence = [ks.Evidence(sense_id=0, quote="引文", url="https://a.example", verified=True)]
         self.assertEqual(7, self.store.supersede_sense(4, sense, evidence, ends_on=ks.date(2026, 11, 25)))
         self.assertEqual([ks._SQL_END_SENSE, ks._SQL_ADD_SENSE, ks._SQL_ADD_EVIDENCE, ks._SQL_SENSE_STATUS],
-                         self.db.statements[-4:], "舊的記結束日、新的照升級那條寫，同一個交易")
+                         self.db.commits[-1], "舊的記結束日、新的照升級那條寫，同一個交易")
         self.assertEqual((ks.date(2026, 11, 25), 4), self.db.params[-4])
         self.assertIn("status = 'trusted'", ks._SQL_END_SENSE, "舊的不退役，只記結束日；已經不是可信的不動")
         self.assertIn("source <> 'manual'", ks._SQL_END_SENSE, "手寫的不動")
@@ -214,6 +275,29 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.assertEqual([ks._SQL_END_SENSE], self.db.statements, "舊的沒改到：新的也不寫")
         self.assertFalse(self.store.mark_rechecked(4))
         self.assertIn("source <> 'manual'", ks._SQL_MARK_RECHECKED)
+
+    def test_refresh_only_updates_dates_and_saves_all_evidence_in_one_transaction(self):
+        evidence = [ks.Evidence(sense_id=0, quote="網頁", verified=True), ks.Evidence(sense_id=99, quote="訊息", verified=True)]
+        self.assertTrue(self.store.refresh_sense(13, evidence))
+        self.assertEqual([ks._SQL_REFRESH_SENSE, ks._SQL_ADD_EVIDENCE, ks._SQL_ADD_EVIDENCE], self.db.commits[-1])
+        self.assertEqual((13,), self.db.params[-3])
+        self.assertEqual([(13, "網頁"), (13, "訊息")], [(p[0], p[3]) for p in self.db.params[-2:]])
+        update, _, guard = self.db.statements[-3].partition(" WHERE ")
+        self.assertEqual("UPDATE knowledge.senses SET verified_at = now(), updated_at = now()", update,
+                         "只更新驗證時間，不改狀態和升級時間")
+        self.assertEqual("id = %s AND status = 'trusted' AND source <> 'manual'", guard)
+
+    def test_refresh_does_not_attach_evidence_to_a_reverted_or_manual_sense(self):
+        self.db.rowcount = 0
+        self.assertFalse(self.store.refresh_sense(13, [ks.Evidence(sense_id=0, quote="引文", verified=True)]))
+        self.assertEqual([ks._SQL_REFRESH_SENSE], self.db.commits[-1], "重查途中被退回就停止，不再加佐證")
+
+    def test_failed_evidence_insert_does_not_commit_the_refresh(self):
+        self.db.fail_on = ks._SQL_ADD_EVIDENCE
+        with self.assertRaises(ks.KnowledgeStoreError):
+            self.store.refresh_sense(13, [ks.Evidence(sense_id=0, quote="引文", verified=True)])
+        self.assertEqual([ks._SQL_REFRESH_SENSE, ks._SQL_ADD_EVIDENCE], self.db.statements[-2:])
+        self.assertFalse(any(ks._SQL_REFRESH_SENSE in batch for batch in self.db.commits))
 
     def test_evidence_keeps_how_it_was_checked_and_the_snippet(self):
         item = ks.Evidence(sense_id=0, quote="引文", url="https://a.example", verified=True,

@@ -4,7 +4,7 @@
   上層：`discord_bot` 的 COMMAND_MODULES 載入；主控台 `commands.admin_console` 照 cog 名字（`AI_COG`）用 `get_cog` 取來叫，
   不 import 這裡。
   下層：persona agent（`llm.persona.agent`）、日記（`llm.ambient.ambient_diary`）、夜間資料庫（`llm.storage.knowledge_store`、
-  `llm.ambient.ambient_knowledge`）、`services.llm_service`（線上模型的總開關）、`utils.discord_members`（權限、私訊裡找伺服器）、
+  `llm.ambient.ambient_knowledge`）、`utils.discord_members`（權限、私訊裡找伺服器）、
   `utils.dm_notifier`（人格測試的結果）、`utils.owner_alerts`（手動晚上那輪的結果）、`utils.background_tasks`。
 
 介面：
@@ -13,6 +13,7 @@
 - `PersonalityCommands.write_diary_now() -> str`：立即寫今天的日記，回結果一句；`run_diary` 是 /ai_diary 那條路。
 - `PersonalityCommands.knowledge_promoted(now=)`：近 `KNOWLEDGE_RECENT_DAYS` 天自動升的詞義（`PromotedSense` 清單）；
   照跑不寫時回 `WouldPromote`，開關都關著或讀不到回一句。
+- `PersonalityCommands.knowledge_comparisons()`：讀取本地與線上同題試跑的成對紀錄。
 - `PersonalityCommands.revert_knowledge(sense_id) -> str`：群主退回一條，回結果一句。
 - `PersonalityCommands.start_knowledge_evening() -> str`：在背景跑一次夜間資料庫晚上那輪（跟 01:00 排程同一個
   `ambient_knowledge.run_evening`），回「開始了」或不跑的原因一句；做完私訊群主一行結果。
@@ -45,7 +46,6 @@ from discord.ext import commands
 
 from llm.ambient import ambient_knowledge
 from llm.storage.knowledge_store import KnowledgeStore, KnowledgeStoreError
-from services import llm_service
 from sys_settings import switches
 from sys_settings.time_settings import APP_TZ
 from utils import owner_alerts
@@ -331,6 +331,16 @@ class PersonalityCommands(commands.Cog):
             self.knowledge_store = KnowledgeStore()
         return self.knowledge_store
 
+    async def knowledge_comparisons(self) -> list[dict] | str:
+        """只讀兩邊都完成的試跑，查看與翻頁都不重新查證。"""
+        if ambient_knowledge.switched_off():
+            return "夜間資料庫的開關都關著，暫不讀取試跑結果。"
+        try:
+            return await ambient_knowledge.comparison_pairs(self._knowledge())
+        except KnowledgeStoreError as exc:
+            logger.warning("主控台：同題比對讀不到：%s", exc)
+            return "⚠️ 同題比對的執行紀錄讀不到，請稍後再試。"
+
     async def knowledge_promoted(self, *, now: datetime | None = None) -> list[PromotedSense] | str:
         """近 `KNOWLEDGE_RECENT_DAYS` 天夜間查證後自動升成可信的詞義，新的在前；主控台列給群主退回。
         開關都關著（不讀、不建表）或讀不到（原因在 log）時回要顯示的一句。照跑不寫時資料庫裡沒有新升的，改回 `WouldPromote`：
@@ -406,12 +416,14 @@ class PersonalityCommands(commands.Cog):
         回「開始了」那句，做完私訊群主一行。"""
         if switches.current().knowledge_mode not in ("dry_run", "on"):
             return "⚠️ 夜間資料庫的開關 knowledge_mode 關著，新詞查證不會跑。"
-        if llm_service.claude_ready_kind() == "claude_off":
-            return "⚠️ 線上模型的總開關 claude_mode 關著，新詞查證不會跑。"
+        provider = getattr(switches.current(), "knowledge_provider", "claude")
+        if not ambient_knowledge.provider_enabled(provider):
+            label = "OpenAI" if provider == "openai" else "Claude"
+            return f"⚠️ {label} 的總開關 {provider}_mode 關著，新詞查證不會跑。"
         if ambient_knowledge.collecting() is None:
             return "⚠️ 還沒設夜間不讀的頻道（主控台「頻道設定」），新詞查證不會跑。"
         if ambient_knowledge.round_running() or (self._evening_task is not None and not self._evening_task.done()):
-            return "⏳ 夜間資料庫已經有一輪在跑（新詞查證、早上的新聞整理或本地補寫），等它做完再按。"
+            return "⏳ 夜間資料庫已經有一輪在跑（新詞查證、新聞整理、本地補寫或同題試跑），等它做完再按。"
         self._evening_task = spawn(self._run_evening_and_tell(), name="主控台手動晚上那輪")
         return "🔎 新詞查證開始了（要花線上模型的錢，從今天夜間的額度扣；一輪幾分鐘到幾十分鐘），做完會私訊你一行。"
 

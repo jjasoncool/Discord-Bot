@@ -66,6 +66,20 @@ class SwitchesTests(unittest.TestCase):
         self.write({"telegram_filter_mode": "on"})
         self.assertEqual(switches.current().telegram_filter_mode, "on")
 
+    def test_only_an_explicit_switch_changes_the_paid_search_provider(self):
+        active = {"claude_web_fallback_mode": "on", "openai_mode": "on"}
+        self.write({**active, "claude_mode": "on"})
+        self.assertEqual("claude", switches.web_fallback_provider())
+        self.write({**active, "claude_mode": "off"})
+        self.assertEqual("openai", switches.web_fallback_provider())
+        self.write({**active, "claude_mode": "oops"})
+        with self.assertLogs("sys_settings.switches", "WARNING"):
+            self.assertIsNone(switches.web_fallback_provider())
+        self.write(active)
+        self.assertIsNone(switches.web_fallback_provider())
+        self.write({"claude_mode": "off", "openai_mode": "on", "claude_web_fallback_mode": "off"})
+        self.assertIsNone(switches.web_fallback_provider())
+
     def test_bad_value_falls_back_to_default(self):
         with self.assertLogs("sys_settings.switches", "WARNING") as logs:
             self.write({"telegram_filter_mode": "onn"})
@@ -124,6 +138,15 @@ class SwitchesTests(unittest.TestCase):
         self.assertEqual(switches.Switches().telegram_filter_mode, "off")
         self.assertEqual(switches.Switches().ambient_search_mode, "off")
         self.assertEqual(switches.Switches().knowledge_local_draft_mode, "off")
+        self.assertEqual(switches.Switches().knowledge_local_compare_mode, "off")
+
+    def test_comparison_can_run_without_enabling_draft_writes(self):
+        self.write({"knowledge_local_compare_mode": "on"})
+        self.assertEqual(switches.current().knowledge_local_compare_mode, "on")
+        self.assertEqual(switches.current().knowledge_local_draft_mode, "off")
+        with self.assertLogs("sys_settings.switches", "WARNING"):
+            self.write({"knowledge_local_compare_mode": "invalid"})
+            self.assertEqual(switches.current().knowledge_local_compare_mode, "off")
 
     def test_local_drafts_switch_on_and_a_bad_value_falls_back_to_off(self):
         self.write({"knowledge_local_draft_mode": "on"})

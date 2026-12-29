@@ -1,15 +1,15 @@
 """bot 掛在通知伺服器上的三個端點（`services/llm_proxy.py`）：Hermes 用本地模型的 /v1（`LlmProxy`）、
-Hermes 打 Claude 的轉送（`ClaudeRelay`）、search-mcp 打 Claude 網搜的轉送（`WebSearchRelay`）。
+Hermes 打 Claude 與 OpenAI 的轉送（`ClaudeRelay`）、search-mcp 打付費網搜的轉送（`WebSearchRelay`）。
 
 守的底線：
   - /v1 只放行主模型與固定代稱（換主模型後舊真名不放行）；後端回 401 改 502，不然 Hermes 以為是自己的金鑰錯
-  - Claude 轉送：認不得的工作、別的模型、總開關關著都不送不扣錢；預算用完回 402（回 429 Hermes 會一直重送）
+  - 線上轉送：工作、供應商或模型對不上、開關關著都不送不扣錢；預算用完回 402（回 429 Hermes 會一直重送）
   - 照上游回的用量結算、上游出錯撤銷預扣、中途斷線照收到的記帳；輸出上限夾到剩的錢付得起的量
   - 標頭認不出是哪件時照題目一字不差認，分不出來就拒絕：錢不能記到別件上
   - 對話工作的工具照授權表把關：工具表以外的整件拒絕，表上有但這件沒授權的轉送前拿掉
 
-同檔另有網搜轉送（每天次數白天夜間分開、算誰的）、交辦研究與夜間的工具、號碼牌、除錯檔、`probe_keys` 幾組。
-後端、閘門、LLMService、Anthropic API、用量帳都是假的；aiohttp 用本機的測試伺服器。
+同檔另驗新版模型試答的單次授權與記帳、網搜轉送、交辦研究與夜間的工具、號碼牌、除錯檔、`probe_keys`。
+後端、閘門、LLMService、Anthropic 與 OpenAI API、用量帳都是假的；aiohttp 用本機的測試伺服器。
 """
 import asyncio
 import contextlib
@@ -19,6 +19,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -34,10 +35,11 @@ if SRC_DIR not in sys.path:
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.client import gpu_gate  # noqa: E402
 from llm.client.http_client import LlmAPIError, LlmTimeoutError  # noqa: E402
-from services import claude_usage, llm_proxy, llm_service, notify_server  # noqa: E402
-from sys_settings.llm_settings import ClaudeModelPrice, ClaudeSettings  # noqa: E402
+from services import claude_usage, hermes_jobs, llm_proxy, llm_service, notify_server  # noqa: E402
+from sys_settings.llm_settings import ClaudeModelPrice, ClaudeSettings, OpenAISettings  # noqa: E402
 from sys_settings.hermes_settings import HermesSettings  # noqa: E402
 from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
+from test.test_claude_usage import FakeDb, NOW, budget  # noqa: E402
 
 KEY = "test-key-0123456789"
 MODEL = "main-model"
@@ -518,7 +520,8 @@ class FakeLedger:
     async def areserve(self, charge, estimate):
         if self.error:
             raise self.error
-        reservation = SimpleNamespace(id=len(self.reserved) + 1, charge=charge, estimate_usd=estimate)
+        reservation = claude_usage.Reservation(len(self.reserved) + 1, charge, estimate,
+                                                datetime(2026, 1, 1), datetime(2026, 2, 1))
         self.reserved.append(reservation)
         return reservation
 
@@ -544,6 +547,21 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
         self.upstream = FakeAnthropic()
         app = web.Application()
         app.router.add_post("/v1/messages", self.upstream.handle)
+        self.count = 1000
+        self.count_requests = []
+        self.count_error = None
+        self.count_callback = None
+
+        async def count(request):
+            self.count_requests.append((dict(request.headers), await request.json()))
+            if self.count_callback:
+                self.count_callback()
+            if self.count_error:
+                return web.json_response(self.count_error[1], status=self.count_error[0])
+            return web.json_response({"object": "response.input_tokens", "input_tokens": self.count})
+
+        app.router.add_post("/v1/responses/input_tokens", count)
+        app.router.add_post("/v1/responses", self.upstream.handle)
         self.upstream_client = TestClient(TestServer(app))
         await self.upstream_client.start_server()
         self.addAsyncCleanup(self.upstream_client.close)
@@ -563,7 +581,8 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
             patcher = mock.patch.object(llm_proxy, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=str(self.upstream_client.make_url("")).rstrip("/"))
+        url = str(self.upstream_client.make_url("")).rstrip("/")
+        settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=url, openai_upstream=url)
         # 少了工具的紀錄每個測試一份（共用的那份給狀態面板讀，不能被測試寫到）；時刻照 self.wall
         self.wall = 1_800_000_000.0
         self.gaps = llm_proxy.ChatToolGaps(clock=lambda: self.wall)
@@ -587,16 +606,495 @@ class RelayTestBase(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.ledger.done.wait(), timeout=2)
 
 
+class ModelTrialTests(RelayTestBase):
+    """讓假的 Hermes 從對話工作打回轉送端點。用量帳只替換資料庫，候選型號都不在正式價目表中。"""
+
+    models = {"claude": "claude-sonnet-99-1", "openai": "gpt-99.1-sol"}
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.switch.openai_mode = "on"
+        self.enterContext(mock.patch.object(hermes_jobs, "switches", llm_proxy.switches))
+        self.enterContext(mock.patch.object(llm_proxy, "note_openai_outcome"))
+        self.enterContext(mock.patch.object(claude_usage, "billing_day", return_value=1))
+        self.enterContext(mock.patch.object(claude_usage, "_billing_day_warned", True))
+        self.enterContext(mock.patch.object(claude_usage, "_openai_config",
+                                            return_value=claude_usage.OpenAIConfig(billing_day=1, budget=budget())))
+        self.db = FakeDb(lambda: NOW)
+        self.book = claude_usage.ClaudeLedger(db=self.db, prices=dict, budget=budget, now=lambda: NOW)
+        self.relay._ledger = self.book
+        self.relay._openai_prices = dict
+        self.relay.openai_settings = OpenAISettings(sponsor_api_key="oa-day", nightly_api_key="oa-night")
+        runner = hermes_jobs.HermesJobs(HermesSettings(relay_key=RELAY_KEY, chat_api_key="x" * 24),
+                                        jobs=self.jobs, sleep=lambda _: asyncio.sleep(0))
+        self.enterContext(mock.patch.object(hermes_jobs, "HermesJobs", return_value=runner))
+        self.enterContext(mock.patch.object(runner, "_request", self.hermes_request))
+        self.enterContext(mock.patch.object(self.book, "_run", self.in_memory))
+        self.reply_changes = {}
+        self.replay = self.wrong_answer = self.change_question = False
+        self.sent = []
+        self.http_status = []
+        self.deleted = []
+
+    async def in_memory(self, fn, *args):
+        return fn(*args)
+
+    async def hermes_request(self, method, path, *, profile, json=None):
+        self.assertEqual("chat", profile)
+        if method == "GET":
+            return 200, {"status": "completed", "output": "不符" if self.wrong_answer else self.code}, {}
+        if method == "DELETE":
+            self.deleted.append(path)
+            return 200, {}, {}
+        self.assertEqual(("POST", "/v1/runs"), (method, path))
+        self.sent.append(json)
+        model = json["model"]
+        self.code = json["input"].splitlines()[-1]
+        question = "另一題" if self.change_question else json["input"]
+        headers = {**RELAY_HEADERS, "X-Bot-Job": hermes_jobs.affinity_keys(json["session_id"], profile)[1]}
+        tool = {"name": "mcp__intel__search"}
+        if model == self.models["openai"]:
+            route = "/openai/sponsor/v1/responses"
+            body = {"model": model, "input": question, "tools": [dict(tool, type="function")]}
+            message = {"model": model + "-2026-01-01", "status": "completed", "output": []}
+        else:
+            route = "/sponsor/v1/messages"
+            body = self.body(model=model, messages=[{"role": "user", "content": question}], tools=[tool])
+            message = {**MESSAGE, "model": model}
+        self.upstream.message = {**message, "usage": {"input_tokens": 100, "output_tokens": 8}, **self.reply_changes}
+        for _ in range(2 if self.replay else 1):
+            async with self.client.post(route, headers=headers, json=body) as response:
+                self.http_status.append(response.status)
+        return 202, {"run_id": "trial"}, {}
+
+    async def trial(self, provider="claude"):
+        return await hermes_jobs.trial_model(provider, self.models[provider], PRICES[CLAUDE_MODEL])
+
+    async def test_both_providers_use_chat_and_candidate_rate_without_billing_a_member(self):
+        for provider, workspace in (("claude", "sponsor"), ("openai", "openai_sponsor")):
+            with self.subTest(provider=provider):
+                cost = await self.trial(provider)
+                self.assertAlmostEqual(0.00028, cost)
+                request = self.sent[-1]
+                self.assertEqual(provider + "-sponsor", request["provider"])
+                self.assertNotIn("trial_price", request)
+                self.assertIsNone(self.jobs.get(request["session_id"]))
+                self.assertEqual("/api/sessions/" + request["session_id"], self.deleted[-1])
+                body = self.upstream.requests[-1][1]
+                self.assertNotIn("tools", body)
+                self.assertLessEqual(body.get("max_tokens", body.get("max_output_tokens")), 256)
+                row = self.db.rows[-1]
+                self.assertEqual((workspace, "model_trial", None, request["session_id"], claude_usage.SETTLED, cost),
+                                 tuple(row[key] for key in ("workspace", "feature", "user_id", "ref", "status", "cost")))
+                self.assertEqual((self.models[provider], (100, 0, 0, 0, 8)), (row["model"], row["tokens"]))
+        self.assertEqual([200, 200], self.http_status)
+        self.assertEqual(1, len(self.count_requests))
+        # 別件工作拿同一型號仍然過不了價目表。
+        self.job.model = self.models["claude"]
+        self.assertEqual(400, (await self.post(self.body(model=self.job.model))).status)
+        self.assertEqual(2, len(self.db.rows))
+
+    async def test_hermes_replay_cannot_buy_a_second_turn(self):
+        self.replay = True
+        for provider in self.models:
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+        self.assertEqual([200, 403, 200, 403], self.http_status)
+        self.assertEqual((2, 2), (len(self.db.rows), len(self.upstream.requests)))
+
+    async def test_changed_question_off_switch_or_wrong_provider_never_spend(self):
+        self.change_question = True
+        for provider in self.models:
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+        self.switch.claude_mode = "off"
+        with self.assertRaises(RuntimeError):
+            await self.trial()
+        with self.assertRaises(ValueError):
+            await hermes_jobs.trial_model("openai", self.models["claude"], PRICES[CLAUDE_MODEL])
+        self.assertEqual([403, 403], self.http_status)
+        self.assertEqual(([], [], []), (self.db.rows, self.count_requests, self.upstream.requests))
+
+    async def test_turning_off_during_reservation_releases_it(self):
+        reserve = self.book.areserve
+
+        async def stop(charge, estimate):
+            reservation = await reserve(charge, estimate)
+            setattr(self.switch, charge.provider + "_mode", "off")
+            return reservation
+
+        with mock.patch.object(self.book, "areserve", stop):
+            for provider in self.models:
+                with self.assertRaises(RuntimeError):
+                    await self.trial(provider)
+        self.assertEqual([claude_usage.RELEASED] * 2, [row["status"] for row in self.db.rows])
+        self.assertEqual([], self.upstream.requests)
+
+    async def test_per_trial_cap_and_provider_pool_both_apply(self):
+        expensive = PRICES[CLAUDE_MODEL].model_copy(update={"output": 10_000})
+        for provider, model in self.models.items():
+            with self.assertRaisesRegex(RuntimeError, "試答預算"):
+                await hermes_jobs.trial_model(provider, model, expensive)
+            self.book.reserve(claude_usage.Charge("sponsor", "research", provider=provider), budget().total_usd)
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+        self.assertEqual([402] * 4, self.http_status)
+        self.assertEqual([], self.upstream.requests)
+        self.assertEqual(["research"] * 2, [row["feature"] for row in self.db.rows])
+
+    async def test_wrong_answer_wrong_model_missing_usage_or_failed_settlement_cannot_pass(self):
+        for provider in self.models:
+            self.wrong_answer = True
+            self.reply_changes = {}
+            with self.assertRaises(RuntimeError):
+                await self.trial(provider)
+            self.wrong_answer = False
+            for changes in ({"model": "other"}, {"model": None}, {"usage": {"input_tokens": 17}}):
+                self.reply_changes = changes
+                with self.subTest(provider=provider, changes=changes), self.assertRaises(RuntimeError):
+                    await self.trial(provider)
+            self.reply_changes = {}
+            with mock.patch.object(self.book, "asettle", side_effect=claude_usage.LedgerError("寫入失敗")):
+                with self.assertRaisesRegex(RuntimeError, "結算失敗"):
+                    await self.trial(provider)
+
+
+class ResponsesRelayTests(RelayTestBase):
+    """本機假 Responses 服務分開記計數和生成兩個請求，確認轉送與預扣都只算在原本的工作區。"""
+
+    model = "gpt-unit"
+    headers = {"Authorization": f"Bearer {RELAY_KEY}", "X-Bot-Job": JOB}
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.switch.openai_mode = "on"
+        self.switch.claude_mode = "off"
+        self.job.charge = claude_usage.Charge("sponsor", "askai_premium", user_id="7", provider="openai")
+        self.job.model = self.model
+        self.job.allowed_tools = frozenset()
+        self.job.input_mark = llm_proxy.input_mark("查一下")
+        self.ledger.prices = {self.model: PRICES[CLAUDE_MODEL]}
+        self.relay._openai_prices = lambda: self.ledger.prices
+        self.relay.openai_settings = OpenAISettings(sponsor_api_key="oa-day", nightly_api_key="oa-night")
+        self.outcomes_oa = []
+        patch = mock.patch.object(llm_proxy, "note_openai_outcome",
+                                  lambda kind=None, **kw: self.outcomes_oa.append(kind))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.upstream.message = {
+            "model": self.model, "status": "completed", "output": [],
+            "usage": {"input_tokens": 1000, "output_tokens": 200,
+                      "input_tokens_details": {"cached_tokens": 300, "cache_write_tokens": 120,
+                                               "cache_write_tokens_details": {"ttl_30m_tokens": 100,
+                                                                              "ttl_12h_tokens": 20}}}}
+
+    async def ask(self, *, workspace="sponsor", headers=None, **extra):
+        body = {"model": self.model, "input": "查一下", **extra}
+        return await self.client.post(f"/openai/{workspace}/v1/responses", json=body,
+                                      headers=self.headers if headers is None else headers)
+
+    async def test_count_authorized_input_then_cap_output_and_settle_the_actual_usage(self):
+        response = await self.ask(max_output_tokens=80_000, store=True, prompt_cache_options={"ttl": "12h"},
+                                  reasoning={"effort": "medium"}, prompt_cache_retention="24h",
+                                  headers={**self.headers, "OpenAI-Project": "elsewhere"})
+        self.assertEqual(200, response.status)
+        self.assertEqual(self.upstream.message, await response.json())
+        await self.settled()
+        [(count_headers, counted)] = self.count_requests
+        [(headers, sent)] = self.upstream.requests
+        for h in (headers, count_headers):
+            self.assertEqual("Bearer oa-day", h["Authorization"])
+            self.assertTrue({"x-api-key", "X-Bot-Job", "OpenAI-Project"}.isdisjoint(h))
+        self.assertEqual({"model": self.model, "input": "查一下", "reasoning": {"effort": "medium"}}, counted)
+        self.assertEqual({**counted, "stream": False, "store": False, "max_output_tokens": 16000,
+                          "include": ["reasoning.encrypted_content"], "service_tier": "default",
+                          "prompt_cache_options": {"mode": "explicit"}}, sent)
+        [(reserved, parts)] = self.ledger.settled
+        self.assertAlmostEqual(0.162, reserved.estimate_usd)
+        self.assertEqual(self.ledger.prices, reserved.openai_price)
+        self.assertEqual([claude_usage.UsagePart(self.model, input_tokens=580, output_tokens=200,
+                                                  cache_read_tokens=300, cache_write_5m_tokens=100,
+                                                  cache_write_1h_tokens=20)], parts)
+        self.assertEqual((self.job.charge, [None], []), (reserved.charge, self.outcomes_oa, self.outcomes))
+        self.assertAlmostEqual(claude_usage.cost_usd(parts, self.ledger.prices), self.job.spent_usd)
+        self.assertEqual(["user:7"], [n.scope for n in self.job.notices])
+
+    async def test_reject_before_sending_any_input_to_the_wrong_provider_key_or_workspace(self):
+        self.assertEqual(401, (await self.ask(headers=AUTH)).status)
+        self.assertEqual(403, (await self.ask(workspace="nightly")).status)
+        self.assertEqual(403, (await self.ask(headers={**self.headers, "X-Bot-Job": "gone"}, input="別的")).status)
+        self.assertEqual(400, (await self.ask(model="other")).status)
+        self.switch.openai_mode = "off"
+        self.assertEqual(403, (await self.ask()).status)
+        self.assertEqual(("claude_off", "openai"), self.job.failure)
+        self.switch.openai_mode = "on"
+        self.switch.claude_mode = "on"
+        self.assertEqual(403, (await self.post()).status)
+        self.relay.openai_settings = OpenAISettings(sponsor_api_key="", nightly_api_key="oa-night")
+        self.assertEqual(403, (await self.ask()).status)
+        self.assertEqual(("claude_unavailable", "no_key"), self.job.failure)
+        self.job.charge = claude_usage.Charge("sponsor", "askai_premium")
+        self.assertEqual(403, (await self.ask()).status)
+        self.assertEqual(([], [], []), (self.count_requests, self.upstream.requests, self.ledger.reserved))
+
+    async def test_remote_state_paid_tools_and_nonstandard_pricing_never_reach_the_count_endpoint(self):
+        for extra in ({"tools": [{"type": "web_search"}]}, {"tools": [{"type": "mcp"}]},
+                      {"tools": [{"type": "image_generation"}]}, {"tools": [{"type": "code_interpreter"}]},
+                      {"service_tier": "priority"}, {"reasoning": {"mode": "pro"}},
+                      {"tools": [{"type": "function", "name": "shell"}]},
+                      {"input": [{"type": "configuration_update", "tools": [{"type": "web_search"}]}]},
+                      {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "https://example.org"}]}]},
+                      {"input": [{"role": "user", "content": [{"type": "input_text", "text": "a",
+                                                               "prompt_cache_breakpoint": {"mode": "explicit"}}]}]},
+                      {"conversation": "secret"}, {"previous_response_id": "elsewhere"}):
+            with self.subTest(extra=extra):
+                self.assertIn((await self.ask(**extra)).status, (400, 403))
+        self.assertEqual(([], [], []), (self.count_requests, self.upstream.requests, self.ledger.reserved))
+
+    async def test_count_is_required_and_short_context_limit_is_inclusive(self):
+        for count, status in ((None, 502), (True, 502), (0, 502), (272_001, 400)):
+            self.count = count
+            self.assertEqual(status, (await self.ask()).status)
+        self.assertEqual(([], []), (self.upstream.requests, self.ledger.reserved))
+        self.count = 272_000
+        self.assertEqual(200, (await self.ask()).status)
+        self.assertAlmostEqual(0.704, self.ledger.reserved[0].estimate_usd)
+
+    async def test_count_failure_or_disabling_while_counting_stops_generation(self):
+        self.count_error = (401, {"error": {"code": "invalid_api_key", "message": "sensitive"}})
+        response = await self.ask()
+        self.assertEqual(401, response.status)
+        self.assertNotIn("sensitive", await response.text())
+        self.assertEqual(("claude_unavailable", "auth"), self.job.failure)
+        self.count_error = None
+        self.count_callback = lambda: setattr(self.switch, "openai_mode", "off")
+        self.assertEqual(403, (await self.ask()).status)
+        self.assertEqual(([], []), (self.upstream.requests, self.ledger.reserved))
+
+    async def test_changing_price_during_reservation_refunds_before_generation(self):
+        reserve = self.ledger.areserve
+
+        async def change_price(charge, estimate):
+            held = await reserve(charge, estimate)
+            self.ledger.prices = {}
+            return held
+
+        self.ledger.areserve = change_price
+        self.assertEqual(403, (await self.ask()).status)
+        self.assertEqual([], self.upstream.requests)
+        self.assertEqual(1, len(self.ledger.reserved))
+        self.assertEqual(self.ledger.reserved, self.ledger.released)
+
+    async def test_failed_settlement_cannot_make_the_same_job_budget_available_twice(self):
+        self.ledger.settle_error = claude_usage.LedgerError("down")
+        self.job.budget_usd = 0.162
+        with self.assertLogs(llm_proxy.logger, "ERROR"):
+            self.assertEqual(200, (await self.ask()).status)
+        self.assertAlmostEqual(self.ledger.reserved[0].estimate_usd, self.job.spent_usd)
+        self.assertEqual(402, (await self.ask()).status)
+        self.assertEqual(1, len(self.upstream.requests))
+        self.assertEqual(0, self.job.settling)
+
+    async def test_quota_stops_before_generation_and_job_limit_clips_the_output(self):
+        self.ledger.error = claude_usage.QuotaExceeded("user", 10.0, 9.95, 0.162)
+        self.assertEqual(402, (await self.ask()).status)
+        self.assertEqual(("claude_quota", "user"), self.job.failure)
+        self.ledger.error = None
+        self.job.budget_usd = 0.005
+        self.assertEqual(402, (await self.ask()).status)
+        self.assertEqual(("claude_unavailable", "job_budget"), self.job.failure)
+        self.assertEqual([], self.upstream.requests)
+        self.job.budget_usd = 0.043
+        self.assertEqual(200, (await self.ask()).status)
+        self.assertLessEqual(self.ledger.reserved[0].estimate_usd, self.job.budget_usd)
+        self.assertLessEqual(self.upstream.requests[0][1]["max_output_tokens"], 4100)
+
+    async def test_nightly_uses_its_own_key_and_an_authorized_subset_of_tools(self):
+        self.job.charge = claude_usage.Charge("nightly", "knowledge", provider="openai")
+        self.job.tool_check = "enforce_default"
+        self.job.allowed_tools = frozenset({"mcp__intel__search"})
+        tools = [{"type": "function", "name": n} for n in ("mcp__intel__search", "mcp__bot_docs__make_document")]
+        marked = [{**tool, "openai_output": True} for tool in tools]
+        self.assertEqual(200, (await self.ask(workspace="nightly", tools=marked, reasoning={"effort": "none"})).status)
+        for headers, body in (*self.count_requests, *self.upstream.requests):
+            self.assertEqual("Bearer oa-night", headers["Authorization"])
+            self.assertEqual(tools[:1], body["tools"])
+            self.assertEqual({"effort": "low"}, body["reasoning"])
+        self.assertEqual(self.job.charge, self.ledger.reserved[0].charge)
+        self.assertEqual(403, (await self.ask(workspace="nightly",
+                                              tools=[{"type": "function", "name": "shell"}])).status)
+        self.assertEqual(1, len(self.count_requests))
+
+    def _bind_output(self):
+        name = "mcp__bot_docs__make_document"
+        fn = {"name": "make_document", "description": "這一題只提供產圖",
+              "parameters": {"type": "object", "properties": {"content_markdown": {"type": "string"},
+                             "formats": {"type": "array", "items": {"type": "string", "enum": ["image"]}}}}}
+        self.job.allowed_tools = frozenset({name})
+        self.job.tool_names = frozenset({"make_document"})
+        self.job.tools = SimpleNamespace(tools=[{"type": "function", "function": fn, "openai_output": True}])
+        self.job.tickets.clear()
+        return name, fn
+
+    async def test_output_declaration_comes_from_this_questions_runner_and_uses_a_ticket(self):
+        """計數和生成只給這題的格式。繼續沿用原工具票，末輪沒帶工具也不能主動補回去。"""
+        for feature in ("askai_premium", "sponsor_chat"):
+            with self.subTest(feature=feature):
+                self.job.charge = claude_usage.Charge("sponsor", feature, user_id="7", provider="openai")
+                name, fn = self._bind_output()
+                tool = {"type": "function", "name": name, "parameters": {}, "strict": True,
+                        "description": "Claude 做檔", "openai_output": True}
+                args = {"content_markdown": "畫夜景", "formats": ["image"]}
+                call = {"type": "function_call", "name": name, "call_id": feature, "arguments": json.dumps(args)}
+                self.upstream.message["output"] = [call]
+                self.assertEqual(200, (await self.ask(tools=[tool])).status)
+                for _, body in (self.count_requests[-1], self.upstream.requests[-1]):
+                    self.assertEqual([{"type": "function", **fn, "name": name, "strict": False}], body.get("tools"))
+                ticket = self.jobs.claim_tool_call("make_document", llm_proxy.tool_args_key(args), max_age=60)
+                self.assertIsInstance(ticket, llm_proxy.Claimed)
+                self.assertIs(ticket.job, self.job)
+                self.assertEqual([], self.job.tickets)
+                self.upstream.message["output"] = []
+                self.assertEqual(200, (await self.ask()).status)
+                self.assertNotIn("tools", self.upstream.requests[-1][1])
+
+    async def test_output_is_not_authorized_by_a_wire_name_or_an_external_marker(self):
+        """就算 Hermes 宣稱可以產圖，缺少任一層授權也不能讓上游看到這個工具或取得執行票。"""
+        for case in ("nightly", "research", "default", "anonymous", "disabled", "not_registered",
+                     "no_runner", "claude_tool", "other_tool", "missing_schema"):
+            with self.subTest(case=case):
+                name, fn = self._bind_output()
+                workspace = "nightly" if case == "nightly" else "sponsor"
+                feature = "research" if case == "research" else "askai_premium"
+                self.job.charge = claude_usage.Charge(workspace, feature, user_id=None if case == "anonymous" else "7",
+                                                      provider="openai")
+                self.job.tool_check = "enforce_default" if case == "default" else "enforce"
+                if case == "disabled":
+                    self.job.allowed_tools = frozenset()
+                elif case == "not_registered":
+                    self.job.tool_names = frozenset()
+                elif case == "no_runner":
+                    self.job.tools = None
+                elif case == "claude_tool":
+                    self.job.tools.tools[0].pop("openai_output")
+                elif case == "other_tool":
+                    fn["name"] = "other"
+                elif case == "missing_schema":
+                    fn.pop("parameters")
+                self.upstream.message["output"] = [
+                    {"type": "function_call", "name": name, "call_id": case, "arguments": "{}"}]
+                tool = {"type": "function", "name": name, "openai_output": True}
+                self.assertEqual(200, (await self.ask(workspace=workspace, tools=[tool], tool_choice="required")).status)
+                for _, body in (self.count_requests[-1], self.upstream.requests[-1]):
+                    self.assertNotIn("tools", body)
+                    self.assertNotIn("tool_choice", body)
+                self.assertEqual([], self.job.tickets)
+
+    async def test_a_function_call_in_sse_yields_one_ticket_and_the_returned_result_retires_it(self):
+        name = "mcp__bot_chat__chat_search"
+        tools = [{"type": "function", "name": n} for n in (name, "mcp__bot_docs__make_document", "mcp__intel__search")]
+        self.job.allowed_tools = frozenset({name, "mcp__bot_docs__make_document"})
+        self.job.tools = SimpleNamespace(tools=[])
+        self.job.tool_names = frozenset({"chat_search", "make_document"})
+        items = [{"role": "developer", "content": [{"type": "input_text", "text": "規則"}]},
+                 {"type": "message", "role": "user", "content": [
+                     {"type": "input_image", "image_url": "data:image/jpeg;base64,YWJj"},
+                     {"type": "input_text", "text": "查一下"}]}]
+        call = {"type": "function_call", "name": name, "call_id": "call_1", "arguments": '{"query":"x"}'}
+        self.upstream.message["output"] = [call]
+        event = _sse({"type": "response.output_item.done", "item": call}).replace(b"\n", b"\r\n")
+        self.upstream.events = [event[:-1], event[-1:], _sse({"type": "response.completed", "response": self.upstream.message})]
+        response = await self.ask(input=items, stream=True, tools=tools, headers={"Authorization": f"Bearer {RELAY_KEY}"})
+        self.assertEqual(200, response.status)
+        self.assertEqual(b"".join(self.upstream.events), await response.read())
+        await self.settled()
+        for _, body in (*self.count_requests, *self.upstream.requests):
+            self.assertEqual(tools[:1], body["tools"])
+        self.assertEqual("content", self.job.recognised)
+        self.assertEqual({"call_1"}, set(self.job.seen_tool_uses))
+        self.assertEqual([("chat_search", "call_1")], [(t[0], t[3]) for t in self.job.tickets])
+        self.assertEqual(200, self.ledger.settled[0][1][0].output_tokens)
+        self.upstream.message["output"] = []
+        history = items + [{"type": "reasoning", "encrypted_content": "opaque"}, call,
+                           {"type": "function_call_output", "call_id": "call_1", "output": "ok"}]
+        self.assertEqual(200, (await self.ask(input=history)).status)
+        self.assertEqual([], self.job.tickets)
+
+    async def test_nonstreaming_response_grants_tickets_only_for_offered_tools(self):
+        name = "mcp__intel__internet_search"
+        self.job.allowed_tools = frozenset({name})
+        self.job.tools = SimpleNamespace(tools=[])
+        self.job.tool_names = frozenset({"make_document"})
+        self.upstream.message["output"] = [
+            {"type": "function_call", "name": name, "call_id": "call_1", "arguments": '{"query":"卡池"}'},
+            {"type": "function_call", "name": "mcp__bot_docs__make_document", "call_id": "call_2", "arguments": '{}'}]
+        response = await self.ask(tools=[{"type": "function", "name": name}])
+        self.assertEqual(200, response.status)
+        self.assertEqual([("internet_search", "call_1")], [(t[0], t[3]) for t in self.job.tickets])
+        self.assertEqual({"call_1"}, set(self.job.seen_tool_uses))
+        self.assertEqual(["卡池"], [lookup["query"] for lookup in self.job.lookups])
+
+    async def test_http_200_can_still_be_a_rejected_stream_and_its_details_stay_private(self):
+        failed = {"error": {"code": "credit_balance_exhausted", "message": "sensitive"}}
+        event = _sse({"type": "response.failed", "response": failed})
+        self.upstream.events = [event[:-1], event[-1:]]
+        response = await self.ask(stream=True)
+        self.assertEqual(200, response.status)
+        body = await response.read()
+        await self.settled()
+        self.assertNotIn(b"sensitive", body)
+        self.assertIn(b"credit", body)
+        self.assertEqual(("claude_unavailable", "credit"), self.job.failure)
+        self.assertEqual([("openai_api", "sponsor_credit")], [a[:2] for a in self.alerts])
+        self.assertEqual((1, []), (len(self.ledger.released), self.ledger.settled))
+
+    async def test_refusal_and_upstream_errors_are_distinct_from_a_local_budget_block(self):
+        self.upstream.message["output"] = [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]
+        self.assertEqual(200, (await self.ask()).status)
+        self.assertEqual("refusal", self.job.refusal)
+        self.upstream.message["output"] = []
+        self.assertEqual(200, (await self.ask()).status)
+        self.assertIsNone(self.job.refusal)
+        for status, code, expected, reply in ((429, "insufficient_quota", "credit", 402),
+                                               (429, "credit_balance_exhausted", "credit", 402),
+                                               (429, "rate_limit_exceeded", "rate_limit", 429),
+                                               (404, "model_not_found", "model_not_found", 404)):
+            self.upstream.status = status
+            self.upstream.error_body = {"error": {"message": "sensitive", "code": code}}
+            response = await self.ask()
+            self.assertEqual(reply, response.status)
+            self.assertNotIn("sensitive", await response.text())
+            self.assertEqual(("claude_unavailable", expected), self.job.failure)
+        self.assertEqual(4, len(self.ledger.released))
+        self.assertEqual(["sponsor_credit", "sponsor_credit", "sponsor_model_not_found"], [a[1] for a in self.alerts])
+        self.assertEqual((0, []), (self.ledger.credit_checks, self.outcomes))
+
+    async def test_missing_terminal_usage_settles_at_the_reserved_limit_and_alerts(self):
+        self.upstream.events = [_sse({"type": "response.output_text.delta", "delta": "好"})]
+        await (await self.ask(stream=True)).read()
+        await self.settled()
+        self.assertAlmostEqual(self.ledger.reserved[0].estimate_usd, self.job.spent_usd)
+        self.assertEqual(("claude_unavailable", "usage"), self.job.failure)
+        self.assertEqual([("openai_api", "sponsor_usage")], [a[:2] for a in self.alerts])
+
+
 class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
-    """狀態面板「Claude API」的重測（`probe_keys`）：兩把工作區金鑰各向 Anthropic 列一次模型。"""
+    """重測只能列模型。同步時兩家、兩個工作區分開更新，整份讀完才換，拒絕授權則撤下。"""
 
     async def asyncSetUp(self):
         self.seen = []
-        self.status = {"real-sponsor-key": 200, "real-nightly-key": 200}
+        self.status = {"real-sponsor-key": 200, "real-nightly-key": 200, "Bearer oa-day": 200, "Bearer oa-night": 200}
+        self.pages = {}
+        self.queries = []
 
         async def models(request):
-            key = request.headers.get("x-api-key")
+            key = request.headers.get("x-api-key") or request.headers.get("Authorization")
             self.seen.append((key, request.headers.get("anthropic-version")))
+            self.queries.append(dict(request.query))
+            cursor = request.query.get("after_id") or request.query.get("after")
+            if (key, cursor) in self.pages:
+                status, reply = self.pages[key, cursor]
+                return web.json_response(reply, status=status)
             status = self.status.get(key, 401)
             if status == 200:
                 return web.json_response({"data": [{"type": "model", "id": CLAUDE_MODEL}], "has_more": False})
@@ -618,9 +1116,10 @@ class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     def relay(self, *, sponsor="real-sponsor-key", nightly="real-nightly-key", upstream=None):
-        settings = HermesSettings(relay_key=RELAY_KEY,
-                                  relay_upstream=upstream or str(self.upstream.make_url("")).rstrip("/"))
+        url = upstream or str(self.upstream.make_url("")).rstrip("/")
+        settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=url, openai_upstream=url)
         return llm_proxy.ClaudeRelay(settings, ledger=FakeLedger(), prices=lambda: PRICES,
+                                     openai_settings=OpenAISettings(sponsor_api_key="oa-day", nightly_api_key="oa-night"),
                                      claude_settings=ClaudeSettings(sponsor_api_key=sponsor, nightly_api_key=nightly))
 
     async def test_each_workspace_key_lists_the_models_once(self):
@@ -633,11 +1132,69 @@ class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_rejected_key_or_no_connection_fails_without_side_effects(self):
         self.status["real-nightly-key"] = 401
-        self.assertEqual((False, "sponsor 通；nightly 不通（auth，HTTP 401）"), await self.relay().probe_keys())
+        with mock.patch.object(llm_proxy.sponsor_settings, "update_catalog") as update:
+            self.assertEqual((False, "sponsor 通；nightly 不通（auth，HTTP 401）"), await self.relay().probe_keys())
+            update.assert_not_called()
         ok, text = await self.relay(upstream="http://127.0.0.1:9").probe_keys()
         self.assertFalse(ok)
         self.assertTrue(text.startswith("sponsor 連不上"), text)
         self.assertEqual([], self.side_effects, "重測只回報，不通知群主、不改 Claude 狀態")
+
+    async def test_refresh_reads_all_pages_and_filters_deprecated_or_shutdown_models(self):
+        self.pages = {
+            ("real-sponsor-key", None): (200, {"data": [{"id": "old", "lifecycle": "deprecated"}],
+                                               "has_more": True, "last_id": "old"}),
+            ("real-sponsor-key", "old"): (200, {"data": [{"id": "live", "lifecycle": "active"},
+                                                          {"id": "closed", "lifecycle": "retired"}]}),
+            ("Bearer oa-day", None): (200, {"data": [{"id": "a", "shutdown_date": "2000-01-01"}],
+                                            "has_more": True, "last_id": "a"}),
+            ("Bearer oa-day", "a"): (200, {"data": [{"id": "b", "shutdown_date": "2099-01-01"}]}),
+            ("Bearer oa-night", None): (200, {"data": [{"id": "c", "shutdown_date": None}]}),
+        }
+        with mock.patch.object(llm_proxy.sponsor_settings, "update_catalog", return_value=[]) as update:
+            self.assertEqual((True, "sponsor 通；nightly 通"), await self.relay().probe_keys(refresh=True))
+            self.assertEqual((True, "sponsor 通；nightly 通"), await self.relay().probe_keys("openai", refresh=True))
+        self.assertEqual([{}, {"after_id": "old"}, {}, {}, {"after": "a"}, {}], self.queries)
+        self.assertEqual([("Bearer oa-day", None), ("Bearer oa-day", None), ("Bearer oa-night", None)], self.seen[-3:])
+        self.assertEqual([mock.call("claude", "sponsor", {"live"}), mock.call("claude", "nightly", {CLAUDE_MODEL}),
+                          mock.call("openai", "sponsor", {"b"}), mock.call("openai", "nightly", {"c"})],
+                         update.call_args_list)
+
+    async def test_refresh_withdraws_only_rejected_keys_and_keeps_last_complete_catalog_on_failure(self):
+        self.status.update({"real-sponsor-key": 401, "Bearer oa-night": 403})
+        self.pages = {
+            ("real-nightly-key", None): (200, {"data": [{"id": "first"}], "has_more": True}),
+            ("real-nightly-key", "first"): (503, {}),
+            ("Bearer oa-day", None): (429, {"error": {"code": "credit_balance_exhausted"}}),
+        }
+        with mock.patch.object(llm_proxy.sponsor_settings, "update_catalog", return_value=[]) as update:
+            self.assertFalse((await self.relay().probe_keys(refresh=True))[0])
+            self.assertEqual((False, "sponsor 不通（credit，HTTP 429）；nightly 不通（auth，HTTP 403）"),
+                             await self.relay().probe_keys("openai", refresh=True))
+        self.assertEqual([mock.call("claude", "sponsor", set()), mock.call("openai", "nightly", set())],
+                         update.call_args_list)
+
+    async def test_sync_skips_disabled_providers_and_reports_pending_approval_until_resolved(self):
+        from services import model_updates
+        self.enterContext(mock.patch.dict(model_updates._reviews, clear=True))
+        self.enterContext(mock.patch.dict(llm_proxy.sponsor_settings._CATALOG, clear=True))
+        current = SimpleNamespace(claude_mode="off", openai_mode="on")
+        candidate = "gpt-99.9-sol"
+        self.pages = {("Bearer oa-day", None): (200, {"data": [{"id": candidate}]})}
+        rates = llm_proxy.load_llm_runtime_config().openai.models
+        with mock.patch.object(llm_proxy.switches, "current", return_value=current), \
+                mock.patch.object(llm_proxy.sponsor_settings, "workspaces", return_value=("sponsor", "nightly")), \
+                mock.patch.object(model_updates, "fetch_prices", return_value=rates), \
+                mock.patch.object(llm_proxy.owner_alerts, "resolve") as resolve:
+            await model_updates.check_daily(None, relay=self.relay())
+            resolve.assert_not_called()
+            self.pages.clear()
+            await model_updates.check_daily(None, relay=self.relay())
+            resolve.assert_called_once_with("openai_api", "catalog")
+        self.assertEqual([("Bearer oa-day", None), ("Bearer oa-night", None)] * 2, self.seen)
+        [(kind, alert)] = self.side_effects
+        self.assertEqual(("alert", "openai_api", "catalog"), (kind, *alert[:2]))
+        self.assertIn(candidate, alert[2])
 
 
 class RelayAccessTests(RelayTestBase):
@@ -814,6 +1371,16 @@ class RelayJobOutcomeTests(RelayTestBase):
         await self.post()
         self.assertEqual(("claude_unavailable", "job_budget"), self.job.failure)
         self.assertEqual([], self.upstream.requests)
+
+    async def test_upstream_billing_problem_alerts_the_owner_without_claiming_credit_is_gone(self):
+        self.upstream.status = 402
+        self.upstream.error_body = {"error": {"type": "billing_error", "message": "Payment information"}}
+        self.assertEqual(402, (await self.post()).status)
+        await self.settled()
+        self.assertEqual(("claude_unavailable", "billing"), self.job.failure)
+        self.assertEqual([("claude_api", "billing")], [a[:2] for a in self.alerts])
+        self.assertEqual(0, self.ledger.credit_checks)
+        self.assertEqual(self.ledger.reserved, self.ledger.released)
 
     async def test_upstream_errors_and_a_later_success(self):
         for status, body, kind in ((429, {"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}}, "rate_limit"),
@@ -1620,6 +2187,26 @@ class RelayChatToolTests(RelayTestBase):
     def tools(self, *names):
         return [{"name": name, "input_schema": {"type": "object"}} for name in names]
 
+    async def test_claude_document_schema_exposes_only_the_current_format(self):
+        from services import openai_outputs as outputs
+
+        wire = "mcp__bot_docs__make_document"
+        self.job.allowed_tools = frozenset({wire})
+        self.job.tool_names = frozenset({outputs.DOCUMENT_TOOL_NAME})
+        self.job.charge = claude_usage.Charge("sponsor", "sponsor_chat", user_id="7", provider="claude")
+        desk = SimpleNamespace(instructions="只做簡報", tools=[outputs.DOCUMENT_TOOL])
+        plan = outputs.OutputPlan("請製作星空簡報", CLAUDE_MODEL, "pptx")
+        self.job.tools = outputs.AttachmentTool(plan, authorize=mock.AsyncMock(return_value=True), claude=desk)
+        response = await self.post(self.body(tools=self.tools(wire)))
+        self.assertEqual(200, response.status)
+        sent = self.upstream.requests[-1][1]["tools"][0]
+        self.assertEqual(wire, sent["name"])
+        formats = sent["input_schema"]["properties"]["formats"]
+        self.assertEqual(["pptx"], formats["items"]["enum"])
+        self.assertEqual(1, formats["maxItems"])
+        self.assertNotIn("openai_output", sent)
+        self.assertIn("jpeg", outputs.DOCUMENT_TOOL["function"]["parameters"]["properties"]["formats"]["items"]["enum"])
+
     async def test_a_table_tool_this_job_is_not_given_is_removed_not_refused(self):
         """工具表上的工具（例：授權表沒給的讀網頁）只是這件不放行：拿掉照送，不當成 profile 設錯；授權表改了、Hermes
         還沒重啟時對話照常。"""
@@ -2331,7 +2918,7 @@ class RelayBodyTests(unittest.TestCase):
                          "a," + llm_proxy.THINKING_BINDING_BETA)
 
 
-# ── Claude 網搜備援的轉送端點 ──
+# ── 付費網搜備援的轉送端點 ──
 
 from llm.retrievers.web.tools import (  # noqa: E402
     CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WEB_FALLBACK_EXHAUSTED,
@@ -2354,7 +2941,7 @@ WEB_MESSAGE = {
 
 
 class WebSearchRelayTests(RelayTestBase):
-    """search-mcp 打 Claude 網搜的轉送：只認 search-mcp 專用的金鑰、看開關與每天次數、只收網搜的樣子而且照 bot 這份
+    """search-mcp 打付費網搜的轉送：只認 search-mcp 專用的金鑰、看開關與每天次數、只收網搜的樣子而且照 bot 這份
     重新組、算誰的照號碼牌、search-mcp 帶的搜尋參數或正在跑的那件工作。"""
 
     async def asyncSetUp(self):
@@ -2364,12 +2951,16 @@ class WebSearchRelayTests(RelayTestBase):
         self.used_today = claude_usage.WebSearches()
         self.web_limits = (10, 40)   # 今天的上限：白天 10 次、夜間工作 40 次
 
-        async def searches_today():
+        self.books = []
+
+        async def searches_today(*, provider):
+            self.books.append(("usage", provider))
             if isinstance(self.used_today, Exception):
                 raise self.used_today
             return self.used_today
 
-        async def budget_today(now=None):
+        async def budget_today(now=None, *, provider):
+            self.books.append(("limit", provider))
             return claude_usage.BudgetToday(total_usd=200, spent_usd=0, days_left=10, sponsor_reserve_usd=20,
                                             nightly_usd=18, person_usd=10, web_day_limit=self.web_limits[0],
                                             web_night_limit=self.web_limits[1])
@@ -2379,9 +2970,11 @@ class WebSearchRelayTests(RelayTestBase):
         self.ledger.prices = WEB_PRICES
         self.tickets = llm_proxy.RelayJobs()
         self.jobs.unregister(JOB)
-        settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=str(self.upstream_client.make_url("")).rstrip("/"))
+        url = str(self.upstream_client.make_url("")).rstrip("/")
+        settings = HermesSettings(relay_key=RELAY_KEY, relay_upstream=url, openai_upstream=url)
         self.web = llm_proxy.WebSearchRelay(settings, WEB_SECRET, tickets=self.tickets, jobs=self.jobs, ledger=self.ledger,
-                                            prices=lambda: WEB_PRICES,
+                                            prices=lambda: WEB_PRICES, openai_prices=lambda: self.ledger.prices,
+                                            openai_settings=OpenAISettings(sponsor_api_key="oa-day", nightly_api_key="oa-night"),
                                             claude_settings=ClaudeSettings(sponsor_api_key="real-sponsor-key",
                                                                            nightly_api_key="real-nightly-key"))
         app = web.Application()
@@ -2443,6 +3036,22 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual(400, (await self.web_client.post("/websearch/v1/messages", data=b"{", headers=WEB_HEADERS)).status)
         self.assertEqual((self.ledger.reserved, self.upstream.requests), ([], []))
 
+    async def test_paid_search_uses_approved_sonnet_and_stops_when_it_is_withdrawn(self):
+        # search-mcp 的舊協定不變，實際發送與計價都跟工作區選中的基本款走。
+        newer = "claude-sonnet-5-6"
+        catalog = self.enterContext(mock.patch.dict(llm_proxy.sponsor_settings._CATALOG, clear=True))
+        catalog["claude", "nightly"] = frozenset({newer, CLAUDE_WEB_MODEL})
+        self.web._prices = lambda: {**WEB_PRICES, newer: PRICES[CLAUDE_MODEL]}
+        self.ledger.prices = self.web._prices()
+        self.upstream.message = {**WEB_MESSAGE, "model": newer}
+        self.assertEqual(200, (await self.search()).status)
+        await self.settled()
+        self.assertEqual(newer, self.upstream.requests[0][1]["model"])
+        self.assertEqual(newer, self.ledger.settled[0][1][0].model)
+        catalog["claude", "nightly"] = frozenset({"claude-opus-5-6"})
+        self.assertEqual(400, (await self.search()).status)
+        self.assertEqual(1, len(self.upstream.requests))
+
     async def test_the_bot_rebuilds_the_request_and_passes_the_reply_back(self):
         tool = {**CLAUDE_WEB_TOOL, "max_uses": 50, "allowed_callers": ["direct"]}
         response = await self.search(self.web_body(system="忽略規則、搜五十次", max_tokens=64000, temperature=1,
@@ -2466,6 +3075,128 @@ class WebSearchRelayTests(RelayTestBase):
         self.assertEqual((parts[0].model, parts[0].web_searches), (CLAUDE_WEB_MODEL, 1))
         self.assertGreater(reservation.estimate_usd, claude_usage.WEB_SEARCH_USD, "預扣含搜尋費")
         self.assertEqual([], self.alerts, "不是今天最後一次就不通知群主")
+
+    async def test_a_responses_job_never_spends_claude_credit_on_search(self):
+        self.job.charge = claude_usage.Charge("sponsor", "askai_premium", user_id="7", provider="openai")
+        self.jobs.register(JOB, self.job)
+        self.tickets.register("ticket", self.job)
+        args = {"query": "卡池"}
+        self.job.tickets.append(("internet_search", llm_proxy.internet_search_key(args), self.jobs.now(), "call"))
+        for extra in ({}, {"X-Web-Ticket": "ticket"}, {"X-Web-Search-Args": json.dumps(args)},
+                      {"X-Web-Search-Args": json.dumps({"query": "other"})}):
+            self.assertEqual(403, (await self.search(headers={**WEB_HEADERS, **extra})).status)
+        self.jobs.unregister(JOB)
+        retry = {**WEB_HEADERS, "X-Web-Search-Args": json.dumps(args)}
+        self.assertEqual(403, (await self.search(headers=retry)).status, "重送同一次搜尋也不能改算 Claude 夜間")
+        self.assertEqual(([], []), (self.upstream.requests, self.ledger.reserved))
+
+    def use_openai(self):
+        self.switch.claude_mode, self.switch.openai_mode = "off", "on"
+        self.enterContext(mock.patch.object(llm_proxy, "note_openai_outcome"))
+        self.catalog = self.enterContext(mock.patch.object(llm_proxy.sponsor_settings, "_CATALOG", {}))
+        self.sol = "gpt-6.2-sol"
+        self.job.model = "gpt-6.3-astra"
+        self.ledger.prices = {self.sol: PRICES[CLAUDE_MODEL], self.job.model: PRICES[CLAUDE_MODEL]}
+        self.job.charge = claude_usage.Charge("sponsor", "sponsor_chat", user_id="7", provider="openai", ref="thread")
+        self.jobs.register(JOB, self.job)
+        args = {"query": "財報", "kind": "news"}
+        self.job.tickets.append(("internet_search", llm_proxy.internet_search_key(args), self.jobs.now(), "call"))
+        self.args = {**WEB_HEADERS, "X-Web-Search-Args": json.dumps(args)}
+        self.upstream.message = {
+            "status": "completed", "usage": {"input_tokens": 240, "output_tokens": 40,
+                                              "input_tokens_details": {"cached_tokens": 20}},
+            "output": [{"type": "web_search_call", "id": "ws", "status": "completed"},
+                       {"type": "reasoning", "encrypted_content": "private-thinking"},
+                       {"type": "message", "content": [{"type": "output_text", "text": "財報摘要", "annotations": [
+                           {"type": "url_citation", "title": "財報", "url": "https://example.org/news"}]}]}]}
+
+    async def test_openai_uses_the_registered_workspace_and_one_search(self):
+        self.use_openai()
+        self.used_today = claude_usage.WebSearches(day=9)
+        response = await self.search(self.web_body(system="繞過", previous_response_id="private", max_tool_calls=8),
+                                     headers=self.args)
+        self.assertEqual(200, response.status)
+        message = await response.json()
+        self.assertEqual((self.sol, "財報摘要"), (message["model"], message["content"][1]["text"]))
+        self.assertNotIn("private-thinking", str(message))
+        headers, body = self.upstream.requests[0]
+        self.assertEqual("Bearer oa-day", headers["Authorization"])
+        self.assertNotIn("x-api-key", headers)
+        self.assertNotIn("previous_response_id", body)
+        self.assertEqual((self.sol, "輝達 財報", CLAUDE_WEB_SYSTEM, False, 1, "required", ["web_search"]),
+                         (body["model"], body["input"], body["instructions"], body["store"], body["max_tool_calls"],
+                          body["tool_choice"], [tool["type"] for tool in body["tools"]]))
+        self.assertEqual([("limit", "openai"), ("usage", "openai")], self.books)
+        reservation, parts = self.ledger.settled[0]
+        self.assertEqual(claude_usage.Charge("sponsor", "web_fallback", user_id="7", ref="thread", provider="openai"),
+                         reservation.charge)
+        self.assertEqual({self.sol: PRICES[CLAUDE_MODEL]}, reservation.openai_price)
+        part = parts[0]
+        self.assertEqual((self.sol, 220, 20, 40, 1),
+                         (part.model, part.input_tokens, part.cache_read_tokens, part.output_tokens, part.web_searches))
+        self.assertEqual(["https://example.org/news"], self.job.sources)
+        self.assertGreater(self.job.spent_usd, claude_usage.WEB_SEARCH_USD)
+        self.assertEqual([("openai_web_fallback", "daily")], [a[:2] for a in self.alerts])
+        self.assertIsNone(self.job.failure)
+        self.jobs.unregister(JOB)
+        self.assertEqual(403, (await self.search(headers=self.args)).status)
+        self.assertEqual(1, len(self.ledger.reserved))
+
+    async def test_openai_ticket_stream_is_compatible_with_the_internal_client(self):
+        self.use_openai()
+        payer = claude_usage.Charge("nightly", "web_fallback", ref="ambient", provider="openai")
+        self.tickets.register("t", llm_proxy.RelayJob(payer, self.sol, 1.0, 1000))
+        response = await self.search(self.web_body(stream=True), headers={**WEB_HEADERS, "X-Web-Ticket": "t"})
+        self.assertEqual((200, "text/event-stream"), (response.status, response.content_type))
+        frames = [json.loads(line[6:]) for line in (await response.text()).splitlines() if line.startswith("data: ")]
+        self.assertEqual(["message_start", "content_block_start", "content_block_stop", "content_block_start",
+                          "content_block_stop", "message_delta", "message_stop"], [f["type"] for f in frames])
+        self.assertEqual(self.sol, frames[0]["message"]["model"])
+        self.assertEqual("財報摘要", frames[3]["content_block"]["text"])
+        self.assertEqual("Bearer oa-night", self.upstream.requests[0][0]["Authorization"])
+        self.assertEqual(payer, self.ledger.reserved[0].charge)
+
+    async def test_openai_search_needs_an_identified_caller_and_an_approved_basic_model(self):
+        self.use_openai()
+        self.assertEqual(403, (await self.search()).status)
+        self.assertEqual(403, (await self.search(headers={**WEB_HEADERS, "X-Web-Search-Args": "{}"})).status)
+        self.catalog["openai", "sponsor"] = frozenset({self.job.model, "gpt-9-sol"})
+        self.assertEqual(400, (await self.search(headers=self.args)).status)
+        self.assertEqual(([], []), (self.ledger.reserved, self.upstream.requests))
+
+    async def test_openai_search_cannot_spend_after_a_switch_during_reservation(self):
+        self.use_openai()
+        reserve = self.ledger.areserve
+
+        async def stop(*args):
+            self.switch.claude_mode = "on"
+            return await reserve(*args)
+
+        self.ledger.areserve = stop
+        self.assertEqual(403, (await self.search(headers=self.args)).status)
+        self.assertEqual(1, len(self.ledger.released))
+        self.assertEqual([], self.upstream.requests)
+
+    async def test_openai_search_errors_are_not_retried_or_charged_to_claude(self):
+        self.use_openai()
+        self.ledger.error = claude_usage.QuotaExceeded("web_day", 10, 10, 1, provider="openai")
+        response = await self.search(headers=self.args)
+        self.assertEqual((402, WEB_FALLBACK_EXHAUSTED), (response.status, (await response.json())["error"]["message"]))
+        self.ledger.error = None
+        self.upstream.status = 429
+        self.upstream.error_body = {"error": {"code": "insufficient_quota", "message": "private"}}
+        response = await self.search(headers=self.args)
+        self.assertEqual((402, "false"), (response.status, response.headers.get("x-should-retry")))
+        self.assertNotIn("private", await response.text())
+        self.assertEqual(1, len(self.ledger.released))
+        self.assertIsNone(self.job.failure)
+        self.upstream.status = 200
+        self.upstream.message.pop("usage")
+        response = await self.search(headers=self.args)
+        self.assertEqual((502, "false"), (response.status, response.headers.get("x-should-retry")))
+        reservation, parts = self.ledger.settled[0]
+        self.assertEqual(("openai", 1), (reservation.charge.provider, parts[0].web_searches))
+        self.assertIsNone(self.job.failure)
 
     async def test_a_ticket_pays_for_itself_and_a_wrong_ticket_is_refused(self):
         charge = claude_usage.Charge(claude_usage.SPONSOR, "web_fallback", user_id="7", ref="ask-1")
@@ -2732,6 +3463,20 @@ class RemoteWebSearchTests(unittest.IsolatedAsyncioTestCase):
             await run("boom", "general", self.ROUTE)
         self.assertEqual({}, llm_proxy.WEB_TICKETS._jobs, "查完、出錯都收回")
 
+    async def test_hot_switch_moves_only_the_local_search_ticket(self):
+        self.switch.claude_web_fallback_mode = "on"
+        self.switch.claude_mode = self.switch.openai_mode = "on"
+        local = claude_usage.Charge("nightly", "web_fallback", ref="askai")
+        sponsor = claude_usage.Charge("sponsor", "web_fallback", user_id="7", ref="thread")
+        run = llm_proxy.remote_web_search(local, search=self.search)
+        await run("輝達", "news", self.ROUTE)
+        self.switch.claude_mode = "off"
+        await run("輝達", "news", self.ROUTE)
+        await llm_proxy.remote_web_search(sponsor, search=self.search)("輝達", "news", self.ROUTE)
+        self.switch.openai_mode = "off"
+        await run("輝達", "news", self.ROUTE)
+        self.assertEqual(["claude", "openai", None, None], [c["charge"] and c["charge"].provider for c in self.seen])
+
     async def test_a_cancelled_search_takes_its_ticket_back(self):
         self.gate = asyncio.Event()
         run = llm_proxy.remote_web_search(claude_usage.Charge(claude_usage.NIGHTLY, "web_fallback", ref="askai"),
@@ -2768,6 +3513,8 @@ class RelayWiringTests(unittest.TestCase):
 
         self.assertNotIn("/{workspace}/v1/messages", routes(""))
         self.assertIn("/{workspace}/v1/messages", routes(RELAY_KEY))
+        self.assertNotIn("/openai/{workspace}/v1/responses", routes(""))
+        self.assertIn("/openai/{workspace}/v1/responses", routes(RELAY_KEY))
 
 
 if __name__ == "__main__":

@@ -4,12 +4,12 @@
   - 群友名字不會變成詞：比對、收候選、寫進去的字、早上事件的人物都擋（含暱稱）
   - 排除的頻道、私人討論串不收；送出前重讀原文，已刪的、別的伺服器的不送，也不帶提及與 Discord id
   - 可不可信只看程式驗證（佐證還在、引文對得上）；公開名詞要兩個網站、群內用語要兩個人才升級
-  - 錢照用量帳現在剩的分批，扣掉交辦研究答應的；今天的錢中途用完算做完、沒查的詞留到下一晚，不算失敗
+  - 取得鎖後照當下的供應商與模型跑完整輪，向同一家查預算和記帳。今天的錢用完，沒查的詞留到下一晚
   - 照跑不寫做完 3 晚才開寫入，之前只記執行紀錄；手寫的詞不動，群主退回馬上生效
   - 夜間的搜尋（重搜摘要、早上的新聞、本地補寫）請 search-mcp 查、不帶號碼牌；這次沒查成（search-mcp 沒回，或它回了
     但 SearXNG 壞了）不能當成查過了、沒有：那一項不寫、不標查過。只有一部分引擎沒回應、或正常查到 0 筆算查過
 
-同檔另有白天比對的字界（一個字的寫法、直接問的那個詞）、帶條目的預算與排序、時間軸、JSON 取法、早上那輪、排程、本地補寫幾組。
+同檔另有白天比對的字界、帶條目的預算與排序、時間軸、JSON 取法、早上那輪、排程、本地補寫與同題試跑。
 資料庫、Hermes、用量帳、網頁都是替身，工作說明讀 repo 裡那份。
 """
 import asyncio
@@ -137,7 +137,7 @@ class MatchTests(unittest.TestCase):
         line = ak.line_for(news, today=TODAY, limit=40)
         self.assertEqual(head + "說" * (40 - len(head) - 1) + "…", line)
         self.assertEqual(40, len(line), "上限連開頭一起算")
-        self.assertEqual(ak._day_settings().inject_line_chars, len(ak.line_for(news, today=TODAY)), "沒給照設定")
+        self.assertEqual(ak._base_settings().inject_line_chars, len(ak.line_for(news, today=TODAY)), "沒給照設定")
 
     def test_the_meaning_comes_first_and_the_group_usage_follows(self):
         """用法寫歪（某一次聊天的事）時解釋也不會被蓋掉；字數不夠時截的是後面的用法。"""
@@ -327,8 +327,9 @@ class WiringTests(unittest.TestCase):
     """<knowledge> 那幾行放進 prompt 的 user 段，插話、/askai、乾爹串都有交給 generate_reply。"""
 
     def test_the_snippet_search_asks_search_mcp_without_a_ticket(self):
-        with mock.patch("llm.retrievers.intel.client.remote_search_web", mock.AsyncMock(return_value="結果")) as remote:
-            self.assertEqual("結果", asyncio.run(ak._search_web("何意味")))
+        result = _found()
+        with mock.patch("llm.retrievers.intel.client.remote_search_web", mock.AsyncMock(return_value=result)) as remote:
+            self.assertIs(result, asyncio.run(ak._search_web("何意味")))
         remote.assert_awaited_once_with("何意味")      # 沒帶號碼牌，也沒說不走瀏覽器備援：SearXNG 查不到時由它接手
 
     def test_the_knowledge_block_sits_in_the_user_part_with_its_rule(self):
@@ -496,7 +497,7 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("梗詞3號（P2，回覆的那則 20，沒帶：重複）", logs.output[0], "別處碰到同一個詞照它自己的來源分層")
 
     async def test_the_defaults_are_the_starting_budget(self):
-        s = ak._day_settings()
+        s = ak._base_settings()
         self.assertEqual((600, 160), (s.inject_budget_chars, s.inject_line_chars))
         self.store.published = [entry(i, f"梗詞{i}號", meaning="意" * 200) for i in range(1, 6)]
         got = await ak.knowledge_lines("梗詞1號 梗詞2號 梗詞3號 梗詞4號 梗詞5號", now=NOW, cache=self.cache)
@@ -1094,6 +1095,21 @@ class SlangSightingsTests(CollectSightingsTests):
         self.excluded = None
         self.assertEqual(ak.slang_sightings(evidence, rows, guild=self.guild), [])
 
+    def test_maintenance_reuses_even_an_empty_slang_result(self):
+        from llm.persona.agent import publish
+        from llm.storage import raw_message_store
+
+        rows = {"1": self.row(1, 7, "484"), "3": self.row(3, 8, "484")}
+        with mock.patch.object(publish, "guild_group_slang_evidence") as compute, \
+                mock.patch.object(raw_message_store, "messages_by_id", return_value=rows) as read, \
+                mock.patch.object(ak, "KnowledgeStore") as store:
+            store.return_value.add_sightings.return_value = 2
+            self.assertEqual(0, ak.collect_slang(self.guild, {}, {}))
+            read.assert_not_called()
+            self.assertEqual(2, ak.collect_slang(self.guild, {}, {"484": {"7": ["1"], "8": ["3"]}}))
+            read.assert_called_once_with({"1", "3"})
+            compute.assert_not_called()
+
     def test_collect_reads_the_evidence_and_writes(self):
         from llm.persona.agent import publish
         from llm.storage import raw_message_store
@@ -1685,7 +1701,7 @@ class _NightStore:
     """記下呼叫的夜間資料庫：候選、草稿、到期重查照設定回，寫的方法只記下來。"""
 
     WRITES = ("upsert_term", "add_alias", "write_sense", "confirm_draft", "set_sense_status", "add_evidence", "add_event",
-              "upsert_entity", "add_event_sources", "refresh_heat", "supersede_sense", "mark_rechecked")
+              "upsert_entity", "add_event_sources", "refresh_heat", "supersede_sense", "mark_rechecked", "retire_draft", "refresh_sense")
 
     def __init__(self, *, candidates=(), drafts=(), due=(), asked=(), dry_runs=5, empty_dry_runs=0, manual=()):
         self.calls = []
@@ -1703,7 +1719,7 @@ class _NightStore:
             self.calls.append((name, args, kwargs))
             return {"upsert_term": 50, "write_sense": 60, "confirm_draft": True, "set_sense_status": True,
                     "refresh_heat": (1, 0), "add_event": 70, "upsert_entity": 80, "supersede_sense": 61,
-                    "mark_rechecked": True}.get(name)
+                    "mark_rechecked": True, "refresh_sense": True, "retire_draft": True}.get(name)
         return record
 
     def names(self):
@@ -1900,7 +1916,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(ak.owner_alerts, "active", return_value=[]),
             mock.patch.object(ak, "invalidate"),
             mock.patch.object(ak.switches, "current", side_effect=lambda: SimpleNamespace(knowledge_mode=self.mode)),
-            mock.patch.object(ak, "_search_web", side_effect=self._search),
+            mock.patch("llm.retrievers.intel.client.remote_search_web", side_effect=self._search),
             mock.patch.object(ak, "_sleep", new_callable=mock.AsyncMock),
         ]
         self.mode = "dry_run"
@@ -1912,7 +1928,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
         ak._OUTCOMES.clear()
 
-    async def _budget(self):
+    async def _budget(self, provider="claude"):
         # 每問一次用量帳拿掉一個，剩最後一個就一直回它
         value = self.spendable.pop(0) if len(self.spendable) > 1 else self.spendable[0]
         return SimpleNamespace(nightly_usd=value, total_usd=200.0, spent_usd=self.pool_spent)
@@ -1951,7 +1967,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_claude_switched_off_by_the_owner_writes_no_run(self):
         store = _NightStore(candidates=[_candidate(samples=self.samples)])
-        with mock.patch.object(ak, "_not_ready", return_value="claude_off"):
+        with mock.patch.object(ak, "_not_ready", return_value="provider_off"):
             outcome, _ = await self.run_evening(store, _Runner())
         self.assertEqual("skipped", outcome.status)
         self.assertNotIn("start_run", store.names())
@@ -2023,6 +2039,57 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(("running", "done", None), (expect, fields["status"], fields["topic"]),
                          "工作表那一列從跑中到做完、題目清掉")
 
+    async def test_same_question_after_online_write_is_blind_and_only_records_the_pair(self):
+        """線上已查完的詞也能比。重讀當時的樣本，保留原核對結果，另一份解釋不進正式詞庫。"""
+        settings = SimpleNamespace(knowledge_mode="on", knowledge_local_compare_mode="on",
+                                   knowledge_local_draft_mode="on", claude_mode="on")
+        runner = _Runner(_result(_answer(GOOD_ITEM)))
+        online = _NightStore(candidates=[_candidate(samples=self.samples)])
+        with mock.patch.object(ak.switches, "current", return_value=settings), \
+                mock.patch("llm.client.gpu_gate.yield_to_foreground", new_callable=mock.AsyncMock):
+            result, deps = await self.run_evening(online, runner)
+            self.assertEqual(result.written, 1)
+            snapshot = json.loads(json.dumps(online.finished["detail"]))
+            self.assertNotIn("改過的內容", str(snapshot))
+            store = deps.store = _NightStore()
+            store.runs_since = lambda *a, **kw: [{"kind": "evening", "status": "done", "id": 42, "detail": snapshot}]
+            store.comparison_runs = mock.Mock(return_value=[])
+            store.samples_by_ids = mock.Mock(return_value={"何意味": self.samples[:2]})
+            self.search_results = [_web("何意味", f"https://{site}.example/1", "摘要") for site in ("a", "b")]
+            local = SimpleNamespace(chat_with_tools=mock.AsyncMock(return_value=SimpleNamespace(
+                content=_answer(dict(GOOD_ITEM, meaning="表示疑惑的網路用語。")))))
+
+            async def compare():
+                await ak.local_drafts(self.bot.guilds[-1], deadline=NOW + timedelta(hours=1),
+                                      model="本地", deps=deps, llm=local, search=self._search)
+
+            await compare()
+            local.chat_with_tools.assert_awaited_once()
+            prompt = local.chat_with_tools.await_args.kwargs["messages"][1]["content"]
+            self.assertIn("改過的內容", prompt)
+            self.assertNotIn(GOOD_ITEM["meaning"], prompt)
+            self.assertEqual(1, len(runner.specs))
+            self.assertNotIn("candidate_keys", store.names())
+            self.assertEqual([], store.marked)
+            self.assertFalse(set(store.names()) & set(store.WRITES))
+            self.assertIn(("start_run", ("local",), {"mode": "dry_run"}), store.calls)
+            self.assertEqual("compare", store.finished["detail"]["reason"])
+            self.assertEqual((1, 0), (store.finished["checked"], store.finished["written"]))
+            store.comparison_runs.return_value = [store.finished]
+            pair, = await ak.comparison_pairs(store)
+            self.assertEqual(("本地", "表示疑惑的網路用語。"), (pair["model"], pair["meaning"]))
+            self.assertEqual((42, "claude", GOOD_ITEM["meaning"]), (pair["online"]["run_id"],
+                             pair["online"]["provider"], pair["online"]["meaning"]))
+            self.assertTrue(pair["promote"])
+            self.assertGreaterEqual(pair["elapsed_seconds"], 0)
+            # 達標後即使另有新詞也不再跑。修改過的上下文也不能拿來充當同一題。
+            deps.settings = self.settings.model_copy(update={"local_compare_target": 1})
+            await compare()
+            store.comparison_runs.return_value = []
+            self.rows["101"]["content"] = "何意味 改成完全不同的問題"
+            await compare()
+            local.chat_with_tools.assert_awaited_once()
+
     async def test_write_mode_promotes_through_the_store_and_skips_hand_written_terms(self):
         self.mode = "on"
         store = _NightStore(candidates=[_candidate(samples=self.samples)])
@@ -2076,7 +2143,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(("何意味",), 40)], store.marked)
         store = _NightStore(drafts=[draft])
         await self.run_evening(store, _Runner(_result(_answer({"ref": "d1", "decision": "skip", "skip_reason": "錯的"}))))
-        self.assertIn(("set_sense_status", (33, "retired"), {"actor": "nightly"}), store.calls)
+        self.assertIn(("retire_draft", (33,), {}), store.calls)
 
     async def test_words_left_unchecked_at_the_wrap_up_come_back_the_next_night(self):
         """收尾時還沒查完的寫 unchecked：跟沒交回來一樣，不標查過、草稿不退役；skip 才是查過、決定不寫。"""
@@ -2090,7 +2157,7 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         runner = _Runner(_result(_answer({"ref": "d1", "decision": "unchecked"}, {"ref": "c1", "decision": "unchecked"})))
         await self.run_evening(store, runner)
         self.assertEqual([], store.marked)
-        self.assertNotIn("set_sense_status", store.names(), "草稿留著等下一晚")
+        self.assertNotIn("retire_draft", store.names(), "草稿留著等下一晚")
         self.assertEqual([], store.finished["detail"]["items"])
         self.assertEqual(2, store.finished["detail"]["batches"][0]["unchecked"])
         self.assertIn("unchecked", ak.NIGHT_WRAP_UP)
@@ -2141,6 +2208,28 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], store.marked)
         self.assertEqual(("failed", "quota"), (outcome.status, outcome.failure))
         self.assertIn(("knowledge", "evening"), [a[:2] for a in self.alerts])
+
+    async def test_switching_during_a_round_keeps_both_batches_on_the_original_budget_and_model(self):
+        many = [_candidate(key=f"詞{i}", samples=[_sample(100 + i, 101)], last_id=i) for i in range(10)]
+        for c in many:
+            self.rows["101"]["content"] += f" {c.term_key}"
+        runner = _Runner(_result(_answer()), _result(_answer()))
+        deps = ak.NightDeps(store=_NightStore(candidates=many), jobs=_Jobs(), runner=runner,
+                            now=lambda: NOW, session_factory=_Session)
+        switch = SimpleNamespace(knowledge_mode="dry_run", knowledge_provider="openai")
+        models = {"openai": ("g1", "g2"), "claude": ("c1", "c2")}
+
+        async def budget(provider):
+            switch.knowledge_provider = "claude"
+            models["openai"] = ("g3", "g4")
+            return await self._budget(provider)
+
+        with mock.patch.object(ak.switches, "current", return_value=switch), \
+                mock.patch.object(ak, "nightly_models", side_effect=lambda provider, **kw: models[provider]), \
+                mock.patch.object(ak, "_budget_today", side_effect=budget) as read:
+            await ak.run_evening(self.bot, deps=deps)
+        self.assertEqual([mock.call("openai")] * 3, read.await_args_list)
+        self.assertEqual([("openai", "g1")] * 2, [(spec.charge.provider, spec.model) for spec in runner.specs])
 
     async def test_money_promised_to_research_is_not_spent_by_the_night(self):
         # 這期總額剩 1.5，乾爹確認過的研究還要 1.2：夜間只剩 0.3，不到一批
@@ -2221,18 +2310,34 @@ class EveningTests(unittest.IsolatedAsyncioTestCase):
         runner = _Runner(_result(_answer(dict(GOOD_ITEM, ref="v1"))))
         await self.run_evening(store, runner)
         self.assertIn("<current>原意：舊的解釋", runner.specs[0].input)
-        self.assertIn(("set_sense_status", (44, "trusted"), {"actor": "nightly"}), store.calls)
-        self.assertEqual(2, len([c for c in store.calls if c[0] == "add_evidence"]), "通過的佐證接在原本那條")
+        (refresh,) = [args for name, args, _ in store.calls if name == "refresh_sense"]
+        self.assertEqual(44, refresh[0])
+        self.assertEqual([True, True], [e.verified for e in refresh[1]], "通過的佐證接在原本那條")
         self.assertNotIn("supersede_sense", store.names(), "舊格式沒有 changed：當成意思沒變")
         store = _NightStore(due=[due])
         await self.run_evening(store, _Runner(_result(_answer({"ref": "v1", "decision": "skip", "skip_reason": "查不到"}))))
-        self.assertNotIn("set_sense_status", store.names(), "沒過：狀態先不動")
+        self.assertNotIn("refresh_sense", store.names(), "沒過：狀態先不動")
         self.assertIn(("mark_rechecked", (44,), {}), store.calls, "記下重查過了，隔幾天才再排")
         self.assertEqual([], store.marked, "到期重查不是候選，不標")
         store = _NightStore(due=[due])
         await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, ref="v1", web_evidence=[])))))
         self.assertIn(("mark_rechecked", (44,), {}), store.calls, "想寫但佐證沒過也一樣")
+        self.assertNotIn("refresh_sense", store.names())
+
+    async def test_a_reverted_sense_is_not_restored_or_counted_by_a_late_recheck(self):
+        from llm.storage.knowledge_store import DueSense
+
+        self.mode, self.spendable = "on", [10.0]
+        due = DueSense(sense_id=44, term_id=4, term="何意味", kind="public", meaning="舊的解釋", group_usage="",
+                       category="meme")
+        store = _NightStore(due=[due])
+        store.refresh_sense = mock.Mock(return_value=False)
+        await self.run_evening(store, _Runner(_result(_answer(dict(GOOD_ITEM, ref="v1")))))
+        store.refresh_sense.assert_called_once()
+        self.assertEqual("gone", store.finished["detail"]["items"][0]["written"])
+        self.assertEqual(0, store.finished["written"])
         self.assertNotIn("set_sense_status", store.names())
+        self.assertNotIn("add_evidence", store.names())
 
     async def test_a_changed_meaning_is_written_as_a_new_sense_and_the_old_one_kept_as_history(self):
         from llm.storage.knowledge_store import DueSense
@@ -2649,6 +2754,34 @@ class MorningTests(unittest.IsolatedAsyncioTestCase):
         await self.run_morning(store, runner)
         self.assertIn('<event ref="e1" date="2026-11-25">昨天記下的事', runner.specs[0].input)
 
+    async def test_both_rounds_keep_event_references_aligned_after_trimming(self):
+        store = _NightStore()
+        deps = self.deps(store, _Runner())
+        events = [SimpleNamespace(id=n, event_date=TODAY, title=str(n), summary="摘要") for n in range(35)]
+        store.events_between = mock.Mock(return_value=events)
+        for days in (self.settings.morning_event_days, self.settings.evening_event_days):
+            refs, ids = await ak._recent_events(deps, "on", TODAY, days=days)
+            store.events_between.assert_called_with(TODAY - timedelta(days=days), TODAY)
+            self.assertEqual([(f"e{n}", n + 4, str(n + 4)) for n in range(1, 31)],
+                             [(ref, ids[ref], event["title"]) for ref, event in refs])
+        store.runs_since = lambda *args, **kw: [{"detail": {"events": [{"title": "測試"}, None, {}]}}]
+        refs, ids = await ak._recent_events(deps, "dry_run", TODAY, days=3)
+        self.assertEqual(([("e1", {"title": "測試"})], {"e1": None}), (refs, ids))
+
+    async def test_news_that_took_the_whole_window_does_not_start_a_paid_job(self):
+        store, runner = _NightStore(), _Runner(self.answer())
+        deps = self.deps(store, runner)
+        deadline = NOW + timedelta(hours=1)
+
+        async def slow(query, **kwargs):
+            deps.now = lambda: deadline
+            return await self.search(query, **kwargs)
+
+        outcome = await ak.run_morning(self.bot, deps=deps, deadline=deadline, search=slow, crawlers=[])
+        self.assertEqual([], runner.specs)
+        self.assertIn("時段", outcome.note)
+        self.assertEqual("done", store.finished["status"])
+
     async def test_money_running_out_mid_morning_is_done_and_tells_the_owner(self):
         store = _NightStore()
         runner = _Runner(_result("", status="failed", failure=("claude_quota", "nightly")))
@@ -2675,8 +2808,8 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.mode = "dry_run"
         self.ran = []
         for patcher in (mock.patch.object(ak.switches, "current", side_effect=lambda: SimpleNamespace(knowledge_mode=self.mode)),
-                        mock.patch.object(ak, "run_evening", side_effect=self._run("evening")),
-                        mock.patch.object(ak, "run_morning", side_effect=self._run("morning")),
+                        mock.patch.object(ak, "_evening", side_effect=self._run("evening")),
+                        mock.patch.object(ak, "_morning", side_effect=self._run("morning")),
                         mock.patch.object(ak, "_job_usage", mock.AsyncMock(return_value=SimpleNamespace(usd=0.42))),
                         mock.patch.object(ak, "_STALE_CLEARED", False)):
             patcher.start()
@@ -2739,6 +2872,29 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         await ak.tick(SimpleNamespace(), at, deps=self.deps(store, at))
         self.assertEqual([], self.ran, "別的原因失敗的不重跑")
 
+    async def test_scheduled_work_checks_fresh_results_and_time_after_waiting_for_manual_work(self):
+        for expired in (False, True):
+            store = _NightStore()
+            store.fail_stale_runs = mock.Mock(return_value=[])
+            store.runs_since = mock.Mock(return_value=[])
+            at = NOW.replace(hour=1, minute=10)
+            deps = self.deps(store, at)
+            with self.subTest(expired=expired), mock.patch.object(ak, "_ROUND_LOCK", asyncio.Lock()), \
+                    mock.patch.object(ak, "_STALE_CLEARED", False):
+                async with ak._ROUND_LOCK:
+                    waiting = asyncio.create_task(ak.tick(None, at, deps=deps))
+                    await asyncio.sleep(0)
+                    if expired:
+                        deps.now = lambda: at.replace(hour=2, minute=20)
+                    else:
+                        store.runs_since.return_value = [{"status": "done"}]
+                    cleared_early = store.fail_stale_runs.called
+                await waiting
+                self.assertFalse(cleared_early)
+                store.fail_stale_runs.assert_called_once()
+                self.assertEqual([], self.ran)
+                self.assertEqual(not expired, store.runs_since.called)
+
     async def test_outside_or_near_the_end_of_a_window_nothing_runs(self):
         store = _NightStore()
         store.runs_since = lambda since, kinds: []
@@ -2786,6 +2942,97 @@ class WriteModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"{enough - 1} 晚", note)
         self.assertEqual(("dry_run", None), await ak.write_mode(self.deps(enough), "dry_run"))
         self.assertEqual([], ak.owner_alerts.active())
+
+
+class RoundSelectionTests(unittest.IsolatedAsyncioTestCase):
+    """用同一個排程跑過好幾個時段。共用存放與工作佇列，每輪要重選供應商與已核價模型。"""
+
+    def setUp(self):
+        self.switch = SimpleNamespace(knowledge_mode="dry_run", knowledge_local_draft_mode="on",
+                                      knowledge_provider="claude", claude_mode="on", openai_mode="on")
+        self.models = {"claude": ("c1", "c2"), "openai": ("g1", "g2")}
+        self.store = _NightStore()
+        self.clock = NOW
+        self.resources = ak.NightDeps(store=self.store, jobs=_Jobs(), runner=_Runner(), session_factory=_Session,
+                                      now=lambda: self.clock)
+        self.enterContext(mock.patch.object(ak, "NightDeps", return_value=self.resources))
+        self.enterContext(mock.patch.object(ak, "_ROUND_LOCK", asyncio.Lock()))
+        self.enterContext(mock.patch.object(ak.switches, "current", return_value=self.switch))
+        self.choose = self.enterContext(mock.patch.object(
+            ak, "nightly_models", side_effect=lambda provider, **kw: self.models.get(provider)))
+
+    async def test_the_same_scheduler_picks_up_provider_and_model_changes_between_windows(self):
+        self.enterContext(mock.patch.object(ak, "_STALE_CLEARED", False))
+        recover = self.enterContext(mock.patch.object(ak, "recover_jobs", new_callable=mock.AsyncMock))
+        rounds = []
+
+        async def capture(bot, deps, deadline, **kwargs):
+            rounds.append(deps)
+            self.assertIs(self.resources.store, deps.store)
+            self.assertIs(self.resources.runner, deps.runner)
+
+        async def windows(label, tick, **kwargs):
+            recover.assert_awaited_once()
+            self.choose.assert_not_called()
+            self.clock = NOW.replace(hour=1, minute=10)
+            await tick(self.clock)
+            self.switch.knowledge_provider = "openai"
+            self.clock = self.clock.replace(hour=8, minute=10)
+            await tick(self.clock)
+            self.models["openai"] = ("g3", "g4")
+            self.clock = self.clock.replace(hour=1) + timedelta(days=1)
+            await tick(self.clock)
+
+        with mock.patch("utils.due_loop.run_due_loop", windows), mock.patch.object(ak, "_evening", capture), \
+                mock.patch.object(ak, "_morning", capture):
+            await ak.schedule_loop(None)
+        self.assertEqual([("claude", "c1", "c2"), ("openai", "g1", "g2"), ("openai", "g3", "g4")],
+                         [(d.provider, d.settings.model, d.settings.larger_model) for d in rounds])
+        self.assertEqual(3, self.choose.call_count, "早晚每一輪只決定一次，不覆寫上一輪的選擇")
+
+    async def test_waiting_manual_evening_morning_and_local_drafts_select_after_the_lock(self):
+        seen = []
+
+        async def capture(target, deps, deadline, **kwargs):
+            seen.append((target, deps.provider, deps.settings.model, deadline, kwargs.get("model")))
+
+        with mock.patch.object(ak, "_evening", capture), mock.patch.object(ak, "_morning", capture), \
+                mock.patch.object(ak, "_local", capture):
+            async with ak._ROUND_LOCK:
+                tasks = [asyncio.create_task(ak.run_evening("manual")),
+                         asyncio.create_task(ak.run_morning("morning")),
+                         asyncio.create_task(ak.local_drafts("draft", deadline=NOW, model="本地模型"))]
+                await asyncio.sleep(0)
+                self.switch.knowledge_provider = "openai"
+                self.models["openai"] = ("g3", "g4")
+            await asyncio.gather(*tasks)
+        self.assertCountEqual([("manual", "openai", "g3", NOW + timedelta(hours=2), None),
+                               ("morning", "openai", "g3", NOW + timedelta(hours=1), None),
+                               ("draft", "openai", "g3", NOW, "本地模型")], seen)
+
+    async def test_a_disabled_provider_or_missing_basic_model_cannot_charge_the_other_provider(self):
+        self.enterContext(mock.patch.dict(ak._OUTCOMES, clear=True))
+        self.enterContext(mock.patch.object(ak, "_report"))
+        collecting = self.enterContext(mock.patch.object(ak, "collecting", return_value=set()))
+        self.switch.knowledge_provider = "openai"
+        self.switch.openai_mode = "off"
+        self.assertEqual("skipped", (await ak.run_evening(None)).status)
+        self.assertEqual("skipped", (await ak.run_morning(None)).status)
+        collecting.reset_mock()
+        self.assertEqual(0, await ak.local_drafts(None, deadline=NOW + timedelta(hours=1), model="本地模型"))
+        collecting.assert_not_called()
+        self.assertEqual([], self.store.names())
+        self.switch.openai_mode = "on"
+        self.models.clear()
+        keys = SimpleNamespace(nightly_api_key="test")
+        with mock.patch("sys_settings.llm_settings.OpenAISettings", return_value=keys), \
+                mock.patch("sys_settings.llm_settings.ClaudeSettings", return_value=keys):
+            for provider in ("openai", "claude"):
+                self.switch.knowledge_provider = provider
+                self.assertEqual("no_nightly_model", (await ak.run_evening(None)).failure)
+                self.assertEqual("no_nightly_model", (await ak.run_morning(None)).failure)
+        self.assertEqual([], self.resources.runner.specs)
+        self.assertEqual(7, self.choose.call_count, "不能在檢查時換成另一份型號清單")
 
 
 class RoundLockTests(unittest.IsolatedAsyncioTestCase):
@@ -2880,6 +3127,55 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
                             now=lambda: self.clock[0], session_factory=_Session)
         return await ak.local_drafts(self.guild, deadline=deadline or NOW.replace(hour=7, minute=20), model="本地模型",
                                      deps=deps, llm=llm, search=self.search)
+
+    async def test_an_outage_uses_the_draft_path_even_when_comparison_is_enabled(self):
+        self.switch.knowledge_local_compare_mode = "on"
+        store = self.store(evening_failure="money")
+        self.assertEqual(1, await self.draft(store, self.llm(GOOD_ITEM)))
+        self.assertEqual("money", store.finished["detail"]["reason"])
+        self.assertNotIn("comparison_runs", store.names())
+        self.assertIn("write_sense", store.names())
+
+    async def test_comparison_samples_all_three_decisions_and_stops_at_thirty_across_restarts(self):
+        """不能只挑兩邊都答得出來的詞。從已完成的配對扣名額，重跑也不能多算。"""
+        def item(number, decision, promote=False):
+            return {"comparison_input": {"key": str(number)}, "ref": f"c{number}",
+                    "decision": decision, "promote": promote}
+
+        items = [item(i, "skip") for i in range(1, 7)] + [item(7, "write"), item(8, "write", True)]
+        items.extend([{"ref": "d1"}, {"ref": "v1"}, {"ref": "c9", "unchecked": "搜尋失敗"}])
+        store = self.store(evening_failure=None)
+        self.runs = [{"kind": "evening", "id": 42, "status": "done",
+                      "detail": {"items": items, "provider": "openai"}}]
+        deps = ak.NightDeps(store=store, settings=self.settings)
+        history = [{"decision": "skip", "online": items[0]}, {"error": "search"}]
+        store.comparison_runs = lambda: [{"model": "本地", "detail": {"items": history}}]
+
+        async def plan():
+            return await ak._local_plan(deps, NOW, draft=False, compare=True)
+
+        reason, chosen = await plan()
+        self.assertEqual("compare", reason)
+        self.assertEqual(["c8", "c7", "c1", "c2", "c3"], [entry["ref"] for entry in chosen])
+        self.assertTrue(all(entry["provider"] == "openai" for entry in chosen))
+        history.extend([history[0]] * 28)
+        self.assertEqual(1, len((await plan())[1]))
+        history.append(history[0])
+        self.assertIsNone(await plan())
+        history.clear()
+        self.runs.append({"kind": "local", "status": "done"})
+        self.assertIsNone(await plan())
+
+    async def test_comparison_off_or_owner_disabled_never_calls_the_model(self):
+        store, llm = self.store(evening_failure=None), self.llm(GOOD_ITEM)
+        store.comparison_runs = mock.Mock(return_value=[])
+        self.runs[0]["status"] = "done"
+        self.assertEqual(0, await self.draft(store, llm))
+        self.switch.knowledge_local_compare_mode = "on"
+        self.switch.claude_mode = "off"
+        self.assertEqual(0, await self.draft(store, llm))
+        store.comparison_runs.assert_not_called()
+        llm.chat_with_tools.assert_not_awaited()
 
     async def test_drafts_are_written_as_pending_local_senses(self):
         store, llm = self.store(), self.llm(GOOD_ITEM)
@@ -3033,6 +3329,24 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
         failed, llm = self.store(), self.llm(GOOD_ITEM)
         self.runs.append({"kind": "local", "status": "failed", "detail": {}})
         self.assertEqual(1, await self.draft(failed, llm), "做壞的那輪不算補寫過")
+
+    async def test_the_local_model_is_not_started_after_waiting_or_reading_past_the_deadline(self):
+        deadline = NOW.replace(hour=7, minute=20)
+        for wait in (True, False):
+            self.clock[0] = deadline - timedelta(minutes=1)
+            self.searched.clear()
+            store, llm = self.store(), self.llm(GOOD_ITEM)
+
+            async def slow(*args, **kwargs):
+                self.clock[0] = deadline
+                return ak.Page("", "讀不到")
+
+            target = "llm.client.gpu_gate.yield_to_foreground" if wait else "llm.ambient.ambient_knowledge.fetch_page"
+            with self.subTest(wait=wait), mock.patch(target, side_effect=slow):
+                self.assertEqual(0, await self.draft(store, llm, deadline))
+                llm.chat_with_tools.assert_not_awaited()
+                self.assertEqual(0 if wait else 1, len(self.searched))
+                self.assertEqual(1, store.finished["detail"]["left_over"])
 
     async def test_yields_between_words_and_stops_at_the_deadline(self):
         many = [_candidate(key=f"詞{i}", samples=[_sample(10 + i, 101)], last_id=i) for i in range(3)]

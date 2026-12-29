@@ -57,13 +57,14 @@ from typing import Any, Awaitable, Callable, Optional
 from llm.prompt.prompt_builder import today_label
 from llm.retrievers.web import source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError
-from llm.sponsor.thread_chat import REASON_PERSON_DAY_QUOTA, REASON_PERSON_QUOTA
+from llm.sponsor.thread_chat import failure_reason
 from services.claude_usage import SPONSOR, BudgetToday, Charge, LedgerError, get_ledger, notice_lines, relaxed_next
 from services.hermes_jobs import (HermesJob, HermesJobs, HermesJobStore, HermesStoreError, JobSpec, interrupt_running,
                                   run_recorded, unspent_promises)
 from sys_settings import switches, tool_access
+from sys_settings.llm_settings import is_claude_model
 from sys_settings.paths import PROMPTS_DIR
-from sys_settings.sponsor_settings import SponsorSettings
+from sys_settings.sponsor_settings import SponsorSettings, resolve_model
 from sys_settings.time_settings import APP_TZ
 from utils import hot_files
 from utils.discord_members import bot_owner_id
@@ -88,15 +89,8 @@ _UNFINISHED = {
     "start_failed": "Hermes 沒能開始",
     "error": "bot 這邊出了錯",
 }
-#: Hermes 收尾了、但轉送端點記了沒送成的原因時跟乾爹說的（種類, 細節）；細節是 None 的那條是那個種類的預設
-_FAILURE_REASONS = {
-    ("claude_quota", "user"): REASON_PERSON_QUOTA,
-    ("claude_quota", "user_today"): REASON_PERSON_DAY_QUOTA,
-    ("claude_quota", None): "這期的 Claude 額度用完了",
-    ("claude_unavailable", "job_budget"): "這件研究的預算用完了",
-    ("claude_off", None): "線上模型暫停了",
-}
 _FAILURE_DEFAULT = "線上模型那邊出了錯"
+_CLAUDE_ONLY = "交辦研究只支援 Claude，請先在這串第一則選擇可用的 Claude 模型。"
 
 
 def _unfinished_reason(status: str, failure: Optional[tuple[str, Optional[str]]], refusal: Optional[str]) -> str:
@@ -107,8 +101,9 @@ def _unfinished_reason(status: str, failure: Optional[tuple[str, Optional[str]]]
     if refusal is not None:
         return "被 Claude 的安全規則擋下了"
     if failure is not None:
-        kind, detail = failure
-        return _FAILURE_REASONS.get((kind, detail)) or _FAILURE_REASONS.get((kind, None)) or _FAILURE_DEFAULT
+        if failure == ("claude_unavailable", "job_budget"):
+            return "這件研究的預算用完了"
+        return failure_reason(*failure) or _FAILURE_DEFAULT
     return _UNFINISHED["failed"] if status == "failed" else "Hermes 沒交出報告"
 
 Post = Callable[[int, str], Awaitable[Any]]
@@ -173,11 +168,11 @@ class Research:
         from services import llm_service       # 用到才載：只要看 Claude 能不能送、最近連不連得上
         kind = llm_service.claude_ready_kind()
         if kind == "claude_off":
-            return "線上模型暫停中，交辦研究先不收單。"
+            return "Claude 暫停中，交辦研究先不收單。"
         if kind is not None:
-            return "線上模型暫時用不了，交辦研究先不收單。"
+            return "Claude 暫時用不了，交辦研究先不收單。"
         if llm_service.claude_unreachable():
-            return "線上模型暫時連不上，交辦研究先不收單。"
+            return "Claude 暫時連不上，交辦研究先不收單。"
         return None
 
     def _paused_reason(self) -> Optional[str]:
@@ -227,6 +222,9 @@ class Research:
             return "⚠️ 暫時查不到這一串，請稍後再試。"
         if thread is None or thread.owner_id != user_id:
             return "交辦研究要在你自己的乾爹串裡下單。"
+        model = resolve_model(thread.model, current=switches.current())
+        if not model or not is_claude_model(model):
+            return _CLAUDE_ONLY
         uid = str(user_id)
         await self._expire_quotes()
         try:
@@ -247,7 +245,7 @@ class Research:
         budget = min(self.settings.research_budget_usd, available)
         job_id = f"job-{uuid.uuid4()}"
         job = HermesJob(job_id=job_id, kind="research", workspace=SPONSOR, user_id=uid, thread_id=thread_id,
-                        model=thread.model, status="quoted", topic=topic, budget_usd=budget,
+                        model=model, status="quoted", topic=topic, budget_usd=budget,
                         max_seconds=self.settings.research_max_seconds, created_at=self.now())
         try:
             await asyncio.to_thread(self.jobs.add, job)
@@ -255,7 +253,7 @@ class Research:
             logger.warning("交辦研究：工作表寫不進去：%s", exc)
             return "⚠️ 這次沒收到單，請稍後再試。"
         minutes = self.settings.research_max_seconds // 60
-        text = (f"交辦研究：一般花 {self.settings.research_estimate} 美元，這件最多 ${budget:.2f}、{minutes} 分鐘"
+        text = (f"這件研究交給 Claude，一般花 {self.settings.research_estimate} 美元，最多 ${budget:.2f}、{minutes} 分鐘"
                 f"（照實際用量扣）。前面還有 {ahead} 件。按「確認交辦」才開始，{self.settings.research_quote_minutes} 分鐘內有效。")
         return Quote(job_id=job_id, text=text)
 
@@ -366,9 +364,15 @@ class Research:
                                     finished_at=self.now())
             logger.info("交辦研究 %s 的串不在了，取消", job.job_id)
             return
+        model = resolve_model(job.model, current=switches.current())
+        if not model or not is_claude_model(model):
+            if await asyncio.to_thread(self.jobs.update, job.job_id, expect="queued", status="cancelled", topic=None,
+                                       finished_at=self.now()):
+                await self._post(job, "報價時的模型已無法交辦研究，這件已取消，沒有扣額度。")
+            return
         try:
             spec = JobSpec(job_id=job.job_id, charge=Charge(SPONSOR, "research", user_id=job.user_id, ref=job.job_id),
-                           model=job.model, budget_usd=job.budget_usd, max_seconds=job.max_seconds,
+                           model=model, budget_usd=job.budget_usd, max_seconds=job.max_seconds,
                            input=dated_topic(job.topic or "", self.now()),
                            instructions=hot_files.read_text(RULES_PATH, label="交辦研究規則") or None,
                            allowed_tools=research_tools(job.user_id))

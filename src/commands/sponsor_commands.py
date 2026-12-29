@@ -36,13 +36,13 @@
   面板上的按鈕回一則新的（只有本人看得到）；過往對話裡的按鈕改那一則。
 - 開串：開關 `sponsor_chat_mode` 開著、個人額度與這期總額都還有才開（每人上限照今天的額度，這期最後幾天會放寬）；
   私人討論串、關邀請、閒置後 Discord 自動封存；第一則是
-  責任聲明加模型選單（預設 `SPONSOR_MODELS` 的第一個）；登記不進去就把串刪掉；開完封存多開的串。
+  使用說明加模型選單（預設還有額度的第一個）；登記不進去就把串刪掉；開完封存多開的串。
 - 過往對話：只列自己的、最近動過的在前、一頁 `page_size` 串；每串一行（開串日期、串名、這串花了多少、連結）加「刪除」；
   刪除要再按一次確認，刪 Discord 的串和登記那一列（那串還沒開始的研究取消、跑著的叫停、做到一半的檔停下來、照已花的
   結算），花費紀錄留在用量帳。只有開串的人刪得掉。
 - 額度：這期已用與上限、大約還能聊幾則或問幾題（`SponsorSettings` 的平均花費估，總額剩得比個人少時照總額算）、
   哪天重置；放寬的最後幾天講今天的已用與上限、明天怎麼算（`relaxed_next`），不講重置日。不列這期總額（乾爹與夜間共用）。
-- 模型選單只有開串的人能改；之後的回答照新的模型。
+- 模型只有開串的人能換，切換後沿用這串的前文。清單變動時自動更新開著的串，封存或鎖住的等重新開放。
 - 交辦研究：`/research` 先回應（只有本人看得到）再查額度；報價貼在串裡（有按鈕，串裡的 AI 不會把它當成對話），貼不出去
   就取消那張單。按確認或取消後，有結果的那一則換成結果、按鈕拿掉；暫停、出錯、不是下單的人只回按的人、按鈕留著。
   報告由工作者貼回同一串（`utils.discord_content.send_model_text`，不 @ 任何人）。
@@ -51,8 +51,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
+from weakref import WeakValueDictionary
 
 import discord
 from discord import app_commands
@@ -63,21 +65,23 @@ from llm.sponsor.research import Quote, Research
 from llm.sponsor.thread_chat import (
     NEW_THREAD_NAME, PAUSED, ThreadChat, ThreadDocumentDesk, archive_extra_threads, reconcile_locks, sync_owner_locks,
 )
-from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY, SponsorStore, SponsorStoreError, SponsorThread
+from llm.storage.sponsor_store import SPONSOR_CHANNEL_KEY, SponsorStore, SponsorStoreError, SponsorThread, is_sponsor_thread
 from services.claude_documents import DocumentOrders, get_document_orders
-from services.claude_usage import RELAXED_RULE, SPONSOR, LedgerError, Notice, get_ledger, notice_line, relaxed_next
+from services.claude_usage import (RELAXED_RULE, SPONSOR, BudgetToday, LedgerError, Notice, get_ledger, notice_line,
+                                   relaxed_next)
 from services.hermes_jobs import HermesJobs
 from sys_settings import switches
 from sys_settings.paths import runtime_path
-from sys_settings.sponsor_settings import SPONSOR_MODELS, SponsorSettings
+from sys_settings.llm_settings import online_provider
+from sys_settings.sponsor_settings import SponsorSettings, available_models, resolve_model
 from sys_settings.time_settings import APP_TZ
 from utils import panel_bump
 from utils.background_tasks import periodic, spawn, supervise
 from utils.discord_content import (
-    DISCORD_IO_ERRORS, MISSING_PERMISSION, UNRECOGNIZED, Swept, delete_message, merge_read_failures, merge_swept,
-    send_model_text, sweep_bot_messages,
+    DISCORD_IO_ERRORS, MISSING_PERMISSION, UNRECOGNIZED, Swept, delete_message, edit_screen, layout_text,
+    merge_read_failures, merge_swept, message_custom_ids, missing_read_permission, send_model_text, sweep_bot_messages,
 )
-from utils.discord_members import is_sponsor, require_access
+from utils.discord_members import is_sponsor, require_access, served_guilds
 from utils.discord_threads import fetch_thread
 from utils.utils import ChannelConfig
 
@@ -86,14 +90,15 @@ logger = logging.getLogger(__name__)
 SETTINGS = SponsorSettings()
 #: 面板、置頂說明記在哪（`utils.panel_bump` 的 runtime 檔）
 PANEL_PATH = runtime_path("sponsor_panel.json")
-DEFAULT_MODEL = next(iter(SPONSOR_MODELS))
 
 USAGE_NOTE = (
     "**說明**\n"
-    "- 按「我要開啟 AI 對話」開一串私人對話，直接在串裡講話就好；串的第一則可以換模型。\n"
+    "- 按「我要開啟 AI 對話」開私人對話。串的第一則可以換模型，選單會自動更新。\n"
+    "- Claude 和 GPT 共用你的個人額度。換供應商後，最近的對話也會交給新供應商。\n"
     "- 「我的過往對話」看以前開過的串，不要的可以刪掉。\n"
     "- 「我還有多少額度」看還能用多少、大約還能聊幾則。\n"
-    "- 想要 Word、PDF 或簡報檔，直接跟她說；做檔另外算額度，做好會附上這份花了多少。"
+    "- 需要 Word、PDF、簡報或 Excel（靜態值），請在同一則寫清楚格式和內容。產圖請選 GPT。附件另計額度，一次一份。\n"
+    "- 製作文件時，模型可視需要查詢公開資料，最多補查兩輪。資料不足會停止製檔，已使用的查證額度照計。"
 )
 #: 置頂說明那則記在 runtime 檔的欄位；名稱沿用舊的，改了就找不到已經發出去的那則
 NOTE_KEY = "privacy_message_id"
@@ -109,14 +114,50 @@ PIN_NOTICE_SCAN = 5
 OLD_PIN_NOTICE_SCAN = 100
 
 FIRST_MESSAGE = "這是你的私人 AI 對話，直接在這裡講話就好。"
+MENU_CHECK_SECONDS = 30
 
-BUTTON_TEMPLATE = r"sponsor:(?P<action>open|history|quota|delete|confirm)(?::(?P<arg>\d+))?"
+BUTTON_TEMPLATE = r"sponsor:(?P<action>open|history|quota|delete|confirm|models)(?::(?P<arg>\d+))?"
 MODEL_TEMPLATE = r"sponsor:model:(?P<thread>\d+)"
 RESEARCH_TEMPLATE = r"research:(?P<action>confirm|cancel):(?P<job>job-[0-9a-f-]{36})"
 
 
-def _model_label(model: str) -> str:
-    return SPONSOR_MODELS.get(model, (model, ""))[0]
+@dataclass(frozen=True)
+class _Quota:
+    """個人額度共用，供應商分開看。只拿目前有開放的供應商估還能聊幾則。"""
+
+    today: BudgetToday
+    used: float
+    budgets: dict[str, BudgetToday]
+
+    def remaining(self, provider: Optional[str]) -> float:
+        budget = self.budgets.get(provider) if provider else None
+        if budget is None:
+            return 0.0
+        return max(0.0, min(budget.total_usd - budget.spent_usd, budget.person_usd - self.used))
+
+    def status(self) -> str:
+        def describe(key: str) -> str:
+            if key not in self.budgets:
+                return "未開放"
+            if self.used >= self.budgets[key].person_usd:
+                return "個人額度已用完"
+            return "可用" if self.remaining(key) > 0 else "服務額度已用完"
+        note = "共用個人基本額度，放寬部分只限 Claude" if self.today.relaxed else "共用個人基本額度"
+        return f"Claude {describe('claude')} · GPT {describe('openai')}（{note}）"
+
+
+async def _quota(ledger, user_id: int, models: dict[str, tuple[str, str]]) -> _Quota:
+    providers = {online_provider(model) for model in models}
+    budgets = {}
+    if "claude" in providers:
+        budgets["claude"] = await ledger.abudget_today()
+    if "openai" in providers:
+        budgets["openai"] = await ledger.abudget_today(provider="openai")
+    used = await ledger.aspent(SPONSOR, str(user_id))
+    # 放寬的部分只限 Claude。它沒開或已用完時，以另一家可用的上限顯示。
+    active = [budget for budget in budgets.values() if budget.total_usd > budget.spent_usd]
+    today = max(active or budgets.values(), key=lambda budget: budget.person_usd) if budgets else await ledger.abudget_today()
+    return _Quota(today, used, budgets)
 
 
 def _text_view(text: str) -> discord.ui.LayoutView:
@@ -136,16 +177,43 @@ def render_panel() -> discord.ui.LayoutView:
     ])
 
 
-def first_message(thread_id: int) -> discord.ui.LayoutView:
+def first_message(thread_id: int, *, selected: Optional[str] = None,
+                  models: Optional[dict[str, tuple[str, str]]] = None) -> discord.ui.LayoutView:
+    if models is None:
+        models = available_models(current=switches.current())
+    if selected is None:
+        selected = next(iter(models), None)
+    elif selected not in models:
+        selected = resolve_model(selected, models=models)
     box = discord.ui.Container(accent_colour=discord.Color.magenta())
     box.add_item(discord.ui.TextDisplay(FIRST_MESSAGE))
-    box.add_item(discord.ui.TextDisplay("**模型**（之後的回答照這裡選的）"))
+    if selected and selected in models:
+        label = models[selected][0]
+        status = f"**目前使用 {label}**"
+    else:
+        status = "原本的模型暫時不能用，先由本地的琇紫接手。"
+    box.add_item(discord.ui.TextDisplay(
+        f"{status}\n換供應商後，最近 {SETTINGS.history_messages} 則裡的對話與圖片也會交給新供應商。"
+        "不想帶前文請另開對話。做檔請在同一則寫明內容和格式，模型會視需要查詢公開資料，查證會使用額度。"
+        "Excel 僅支援靜態值，產圖請選 GPT，交辦研究只支援 Claude。"))
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(box)
-    row = discord.ui.ActionRow()
-    row.add_item(ModelSelect(thread_id))
-    view.add_item(row)
+    if models:
+        view.add_item(discord.ui.ActionRow(ModelSelect(thread_id, models=models, selected=selected)))
+    view.add_item(discord.ui.ActionRow(SponsorButton("models", thread_id, label="更新模型選單")))
     return view
+
+
+def _menu_content(view: discord.ui.LayoutView) -> tuple:
+    """只比對畫面與可選項目，略過 Discord 自動編的元件編號。"""
+    controls = []
+    for child in view.walk_children():
+        item = child.item if isinstance(child, discord.ui.DynamicItem) else child
+        if isinstance(item, discord.ui.Select):
+            controls.append((item.custom_id, item.disabled, [option.to_dict() for option in item.options]))
+        elif isinstance(item, discord.ui.Button):
+            controls.append((item.custom_id, item.disabled, item.label))
+    return layout_text(view), controls
 
 
 def render_history(threads: list[SponsorThread], names: dict[int, str], costs: dict[str, float], *, page: int,
@@ -175,18 +243,16 @@ def render_confirm(thread_id: int, name: str) -> discord.ui.LayoutView:
     ])
 
 
-def quota_text(*, used: float, limit: float, pool_used: float, pool_limit: float, period_start: datetime,
-               period_end: datetime, settings: SponsorSettings = SETTINGS, relaxed: bool = False, last_day: bool = False,
-               base_usd: float = 0.0) -> str:
-    """額度那則：`limit` 是這位乾爹今天的上限，`pool_used`／`pool_limit` 是這期總額（乾爹與夜間共用）。放寬的最後幾天
-    （`relaxed`）上限每天重算：講「今天的」與 `relaxed_next`（跟提醒、開串同一個說法），不講重置日。"""
-    pool_left = max(0.0, pool_limit - pool_used)
-    left = min(max(0.0, limit - used), pool_left)
+def quota_text(quota: _Quota, *, period_start: datetime, period_end: datetime, settings: SponsorSettings = SETTINGS) -> str:
+    """兩家可以用的錢合計後，再用共同的個人額度封頂，避免把共用部分算兩次。"""
+    today, used = quota.today, quota.used
+    limit = today.person_usd
+    left = min(max(0.0, limit - used), sum(quota.remaining(provider) for provider in quota.budgets))
     room = (f"大約還能聊 {int(left / settings.chat_usd_estimate)} 則，"
             f"或問 {int(left / settings.askai_usd_estimate)} 題 /askai 高階。\n")
-    if relaxed:
+    if today.relaxed:
         return (f"你今天的乾爹額度已用 ${used:.2f}／${limit:.2f}（{RELAXED_RULE}），{room}"
-                f"{relaxed_next(last_day, base_usd)}")
+                f"{relaxed_next(today.last_day, today.base_person_usd)}")
     return (f"這期（{period_start:%m/%d} 起）你用了 ${used:.2f}／${limit:.2f}，{room}"
             f"{period_end:%m/%d} 重置。")
 
@@ -210,26 +276,29 @@ class SponsorButton(discord.ui.DynamicItem[discord.ui.Button], template=BUTTON_T
         cog = interaction.client.get_cog("SponsorCommands")
         if cog is None or not await require_access(interaction, sponsor_only=True):
             return
+        if self.action == "models" and self.arg is not None:
+            await cog.choose_model(interaction, self.arg, None)
+            return
         await cog.press(interaction, self.action, self.arg)
 
 
 class ModelSelect(discord.ui.DynamicItem[discord.ui.Select], template=MODEL_TEMPLATE):
     """串裡第一則的模型選單：只有開串的人能改。"""
 
-    def __init__(self, thread_id: int):
-        options = [discord.SelectOption(label=label, value=model, description=extra, default=(model == DEFAULT_MODEL))
-                   for model, (label, extra) in SPONSOR_MODELS.items()]
+    def __init__(self, thread_id: int, *, models: dict[str, tuple[str, str]], selected: Optional[str]):
+        options = [discord.SelectOption(label=label[:100], value=model, description=extra[:100], default=(model == selected))
+                   for model, (label, extra) in list(models.items())[:25]]
         super().__init__(discord.ui.Select(custom_id=f"sponsor:model:{int(thread_id)}", options=options,
                                            placeholder="選模型"))
         self.thread_id = int(thread_id)
 
     @classmethod
     async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Select, match, /):
-        return cls(int(match["thread"]))
+        return cls(int(match["thread"]), models=available_models(current=switches.current()), selected=None)
 
     async def callback(self, interaction: discord.Interaction):
         cog = interaction.client.get_cog("SponsorCommands")
-        if cog is None:
+        if cog is None or not await require_access(interaction, sponsor_only=True):
             return
         await cog.choose_model(interaction, self.thread_id, self.item.values[0])
 
@@ -434,6 +503,9 @@ class _Engine:
     async def askai_tools(self, **kwargs):
         return await self._cog().askai_tools(**kwargs)
 
+    async def create_output(self, plan, **kwargs):
+        return await self._cog().create_output(plan, **kwargs)
+
     async def tool_reply(self, tools, **kwargs):
         return await self._cog().tool_reply(tools, **kwargs)
 
@@ -449,6 +521,9 @@ class SponsorCommands(commands.Cog):
         self.documents = documents or get_document_orders()
         self.documents.set_desk("sponsor_chat", ThreadDocumentDesk(bot, self.store))
         self._doc_sweep = None
+        self._menu_task = None
+        self._synced_menus: dict[int, dict[str, tuple[str, str]]] = {}
+        self._menu_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.research = Research(runner=HermesJobs(), threads=self.store, post=self._post_to_thread, settings=settings)
         self._research_task = None
         #: 啟動時補做錯過的加成變化只做一次（on_ready 在重新連線時會再觸發）
@@ -491,6 +566,48 @@ class SponsorCommands(commands.Cog):
             spawn(self.documents.recover(), name="Claude 做檔重啟收尾")
             self._doc_sweep = supervise(lambda: periodic(3600, self.documents.sweep, name="Claude 做檔清殘檔"),
                                         name="Claude 做檔清殘檔")
+            self._menu_task = supervise(
+                lambda: periodic(MENU_CHECK_SECONDS, self._sync_menus, name="乾爹模型選單", first_after=0),
+                name="乾爹模型選單")
+
+    def _menu_lock(self, thread_id: int) -> asyncio.Lock:
+        """同一串的背景重畫與手動選擇排隊，免得較晚送達的舊畫面蓋過新選擇。"""
+        return self._menu_locks.setdefault(thread_id, asyncio.Lock())
+
+    async def _sync_menus(self) -> None:
+        """只看快取中開放的串。封存與鎖住的串移出紀錄，重新開放時就會補查。"""
+        active = {thread.id: thread for guild in served_guilds(self.bot) for thread in guild.threads
+                  if not thread.archived and not thread.locked and is_sponsor_thread(thread.id, thread.parent_id)}
+        for tid in self._synced_menus.keys() - active.keys():
+            del self._synced_menus[tid]
+        models = available_models(current=switches.current())
+        for tid, thread in active.items():
+            if self._synced_menus.get(tid) == models or missing_read_permission(thread, self.bot.user):
+                continue
+            try:
+                async with self._menu_lock(tid):
+                    await self._sync_menu(thread)
+            except (*DISCORD_IO_ERRORS, SponsorStoreError) as exc:
+                logger.warning("乾爹串：模型選單更新失敗，下輪重試 thread=%s：%s", tid, exc)
+
+    async def _sync_menu(self, thread: discord.Thread) -> None:
+        tid = thread.id
+        record = await asyncio.to_thread(self.store.get, tid)
+        if record is None or record.guild_id != thread.guild.id:
+            return
+        controls = {f"sponsor:model:{tid}", f"sponsor:models:{tid}"}
+        # 私人串的第一則沒有固定 id，加人通知或本人發言也可能排在選單前面。
+        async for message in thread.history(limit=10, oldest_first=True):
+            if message.author.id != self.bot.user.id or not controls.intersection(message_custom_ids(message)):
+                continue
+            models = available_models(current=switches.current())
+            view = first_message(tid, selected=record.model, models=models)
+            if _menu_content(discord.ui.LayoutView.from_message(message)) != _menu_content(view):
+                await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+            self._synced_menus[tid] = models
+            return
+        # 選單被刪掉不補發，也不每輪重翻對話。
+        self._synced_menus[tid] = available_models(current=switches.current())
 
     async def _reconcile_locks(self) -> None:
         """bot 沒在線時有人取消或重新加成：照現在的狀態補鎖、補解（乾爹頻道沒綁就不做）。"""
@@ -504,6 +621,8 @@ class SponsorCommands(commands.Cog):
             self._research_task.cancel()
         if self._doc_sweep is not None:
             self._doc_sweep.cancel()
+        if self._menu_task is not None:
+            self._menu_task.cancel()
 
     async def _post_to_thread(self, thread_id: int, text: str) -> None:
         thread = await fetch_thread(self.bot, thread_id)
@@ -639,15 +758,19 @@ class SponsorCommands(commands.Cog):
 
     async def open_thread(self, interaction: discord.Interaction) -> str:
         user, channel = interaction.user, interaction.channel
-        if switches.current().sponsor_chat_mode != "on":
+        current = switches.current()
+        if current.sponsor_chat_mode != "on":
             return PAUSED
+        models = available_models(current=current)
+        if not models:
+            return "目前沒有可用的高階模型，請先用本地的 /askai。"
         ledger = get_ledger()
         try:
-            today = await ledger.abudget_today()
-            used = await ledger.aspent(SPONSOR, str(user.id))
+            quota = await _quota(ledger, user.id, models)
         except LedgerError as exc:
             logger.warning("乾爹串：讀不到 %s 用了多少，這次不開串：%s", user.id, exc)
             return "⚠️ 額度暫時查不到，請稍後再試。"
+        today, used = quota.today, quota.used
         if used >= today.person_usd:
             if today.relaxed:
                 # 放寬的最後幾天上限每天照帳重算：跟結算時給本人的提醒同一句（明天重算），不講重置日
@@ -656,20 +779,29 @@ class SponsorCommands(commands.Cog):
                     "今天可以先用本地的 /askai。"
             return (f"你這期的乾爹額度用完了（${used:.2f}／${today.person_usd:.2f}），{ledger.period()[1]:%m/%d} 重置；"
                     "期間可以用本地的 /askai。")
-        if today.spent_usd >= today.total_usd:
-            return f"這期的 Claude 總額度用完了，{ledger.period()[1]:%m/%d} 重置；期間可以用本地的 /askai。"
+        model = next((name for name in models if quota.remaining(online_provider(name)) > 0), None)
+        if model is None:
+            if len(quota.budgets) == 1:
+                provider = next(iter(quota.budgets))
+                label = "GPT" if provider == "openai" else "Claude"
+                if quota.budgets[provider].days_left == 0:
+                    return f"{label} 的總額度用完了，請先用本地的 /askai。"
+                end = ledger.period(provider=provider)[1]
+                return f"這期的 {label} 總額度用完了，{end:%m/%d} 重置。期間可以用本地的 /askai。"
+            return "Claude 和 GPT 的額度都用完了，請先用本地的 /askai。"
         thread = await channel.create_thread(name=NEW_THREAD_NAME, type=discord.ChannelType.private_thread,
                                              invitable=False, auto_archive_duration=self.settings.idle_archive_minutes)
         now = self._now()
         try:
-            await asyncio.to_thread(self.store.add, SponsorThread(thread.id, interaction.guild.id, user.id, DEFAULT_MODEL,
+            await asyncio.to_thread(self.store.add, SponsorThread(thread.id, interaction.guild.id, user.id, model,
                                                                   now, now))
         except SponsorStoreError as exc:
             logger.error("乾爹串：登記不進去，刪掉剛開的串 thread=%s：%s", thread.id, exc)
             await thread.delete()
             return "⚠️ 這次沒開成，請稍後再試。"
         await thread.add_user(user)
-        await thread.send(view=first_message(thread.id))
+        await thread.send(view=first_message(thread.id, selected=model, models=models))
+        self._synced_menus[thread.id] = models
         await archive_extra_threads(self.bot, self.store, user.id, self.settings, now=now)
         logger.info("乾爹串：%s 開了 %s", user.id, thread.id)
         return f"開好了：{thread.mention}"
@@ -677,15 +809,12 @@ class SponsorCommands(commands.Cog):
     async def quota(self, user_id: int) -> str:
         ledger = get_ledger()
         try:
-            today = await ledger.abudget_today()
-            used = await ledger.aspent(SPONSOR, str(user_id))
+            quota = await _quota(ledger, user_id, available_models(current=switches.current()))
         except LedgerError as exc:
             logger.warning("乾爹額度：讀不到用量帳：%s", exc)
             return "⚠️ 額度暫時查不到，請稍後再試。"
         start, end = ledger.period()
-        return quota_text(used=used, limit=today.person_usd, pool_used=today.spent_usd, pool_limit=today.total_usd,
-                          period_start=start, period_end=end, settings=self.settings, relaxed=today.relaxed,
-                          last_day=today.last_day, base_usd=today.base_person_usd)
+        return quota_text(quota, period_start=start, period_end=end, settings=self.settings) + "\n" + quota.status()
 
     async def history(self, user_id: int, page: int, notice: Optional[str] = None) -> discord.ui.LayoutView:
         size = self.settings.page_size
@@ -734,13 +863,34 @@ class SponsorCommands(commands.Cog):
         logger.info("乾爹串：%s 刪了 %s", user_id, thread.thread_id)
         return await self.history(user_id, 0, notice="已刪除（只留花費紀錄）。")
 
-    async def choose_model(self, interaction: discord.Interaction, thread_id: int, model: str) -> None:
+    async def choose_model(self, interaction: discord.Interaction, thread_id: int, model: Optional[str]) -> None:
+        """舊串的選單存在 Discord。每次都查一次可用模型，再把原本那則換成最新的選單。"""
+        lock = self._menu_lock(thread_id)
+        if lock.locked():
+            await interaction.response.defer()
+        async with lock:
+            await self._choose_model(interaction, thread_id, model)
+
+    async def _choose_model(self, interaction: discord.Interaction, thread_id: int, model: Optional[str]) -> None:
         thread = await self._own_thread(interaction.user.id, thread_id)
-        if thread is None or model not in SPONSOR_MODELS:
-            await interaction.response.send_message("只有開這串的人能改模型。", ephemeral=True)
+        if thread is None:
+            reply = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+            await reply("只有開這串的人能改模型。", ephemeral=True)
             return
-        await asyncio.to_thread(self.store.set_model, thread_id, model)
-        await interaction.response.send_message(f"之後用 {_model_label(model)} 回答。", ephemeral=True)
+        models = available_models(current=switches.current())
+        selected = thread.model
+        note = "選單已更新。"
+        if model is not None:
+            if model in models:
+                await asyncio.to_thread(self.store.set_model, thread_id, model)
+                selected = model
+                note = f"之後用 {models[model][0]} 回答。"
+            else:
+                note = "這個模型目前不能用，已更新選單。"
+        self._synced_menus.pop(thread_id, None)
+        await edit_screen(interaction, view=first_message(thread_id, selected=selected, models=models))
+        self._synced_menus[thread_id] = models
+        await interaction.followup.send(note, ephemeral=True)
 
 
 async def setup(bot):

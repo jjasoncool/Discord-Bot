@@ -4,7 +4,7 @@
   - 上層（誰呼叫）：`discord_bot` 在 on_ready 用 `supervise` 掛 `schedule_loop`；手動測試可直接呼叫 `run_once`。
   - 下層（呼叫誰）：`llm.persona.personality_extractor`（① 補表情字典、上次萃取時間）、`llm.persona.signature_tag_extractor`（②）、
     `llm.persona.agent.batch`（③ persona agent）、`llm.persona.agent.publish`（④ 發布精簡版）、
-    `llm.ambient.ambient_knowledge`（⑤ 群內流行語記成夜間資料庫的候選、⑥ 夜間資料庫的本地補寫）、
+    `llm.ambient.ambient_knowledge`（⑤ 群內流行語記成夜間資料庫的候選、⑥ 本地補寫或同題試跑）、
     `llm.persona.member_names`（名字表）、
     `sys_settings`（模型名稱、agent 開關）。
 
@@ -20,7 +20,7 @@
     ⑤ 不掛在 ④ 裡：④ 的發布關掉時候選照樣要收。⑥ 排最後：它也要用本地模型，有截止時間（之後要讓出時間給備份與白天），
     啟動補跑時已經過了截止就不做。
   - 各步驟的模組在第一次跑時才 import：啟動不載入 agent 那一大串，改了程式也會在下一個 04:00 用到新版。
-  - 名字表（顯示名稱＋伺服器暱稱＋全域名稱）③④ 用同一份，agent 的歸因與發布的擋名字規則才會一致。
+  - 名字表（顯示名稱＋伺服器暱稱＋全域名稱）③④⑤ 每輪用同一份，agent 的歸因、發布與收詞的擋名字規則才會一致。
   - 跑在主伺服器（`utils.discord_members.main_guild`：bot 服務的第一個），不是 bot 所在伺服器清單的第一個：別人把 bot 拉進他的
     伺服器時那個可能排前面，表情字典、招牌梗整理就會跑在別人的伺服器上。
 
@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import date, datetime, timedelta
+from functools import cache
 from typing import Optional
 
 from sys_settings.llm_settings import LLMServiceSettings, load_llm_runtime_config
@@ -60,7 +61,7 @@ def _scheduled_model() -> Optional[str]:
 
 async def run_once(guild) -> bool:
     """跑一次六步：① emoji 字典 → ② 招牌梗衰減 → ③ persona agent → ④ 發布精簡版 → ⑤ 群內流行語記成夜間資料庫的候選 →
-    ⑥ 夜間資料庫的本地補寫（晚上那輪連不上線上模型時）。回 True＝這次有跑，False＝沒 guild 或已有一輪在跑。"""
+    ⑥ 夜間資料庫的本地補寫或同題試跑。回 True＝這次有跑，False＝沒 guild 或已有一輪在跑。"""
     global _running
     if guild is None:
         logger.warning("每日維護：無可用 guild")
@@ -95,6 +96,7 @@ async def _run_steps(guild) -> None:
     except Exception as exc:
         logger.warning("招牌梗 sweep 失敗: %s", exc)
 
+    @cache
     def _member_names() -> dict[str, list[str]]:
         from llm.persona.member_names import member_names_from_guild
         return member_names_from_guild(guild)
@@ -111,20 +113,24 @@ async def _run_steps(guild) -> None:
         logger.error("persona agent 批次失敗: %s", exc, exc_info=True)
 
     # ④ 發布精簡版：每個人 agent 最新版本挑出來的（當晚 ③ 沒輪到的人也算）；失敗時大家維持原描述，下一晚再寫
+    slang = None
     try:
-        from llm.persona.agent.publish import effective_publish_mode, run_publish
-        await run_publish(guild_id=guild.id, mode=effective_publish_mode(), member_names=_member_names())
+        from llm.persona.agent.publish import SlangResult, effective_publish_mode, run_publish
+        slang = SlangResult()
+        await run_publish(guild_id=guild.id, mode=effective_publish_mode(), member_names=_member_names(),
+                          slang_result=slang)
     except Exception as exc:
         logger.error("persona 精簡版發布失敗: %s", exc, exc_info=True)
 
-    # ⑤ 夜間資料庫的候選：群內流行語（④ 算出來就丟掉；開關關著或排除清單沒設就不收）
+    # ⑤ 發布沒算出流行語時，收詞開關開著且有排除清單才補算。
     try:
         from llm.ambient.ambient_knowledge import collect_slang
-        await asyncio.get_running_loop().run_in_executor(None, collect_slang, guild, _member_names())
+        await asyncio.get_running_loop().run_in_executor(None, collect_slang, guild, _member_names(),
+                                                        slang.evidence if slang is not None else None)
     except Exception as exc:
         logger.error("夜間候選（群內流行語）收集失敗: %s", exc, exc_info=True)
 
-    # ⑥ 夜間資料庫的本地補寫：開關、觸發條件、截止時間都在 local_drafts 裡判斷（不做就是 0）
+    # ⑥ 本地補寫與同題試跑共用維護時段，是否執行交由 local_drafts 判斷。
     try:
         from llm.ambient.ambient_knowledge import local_drafts
         from sys_settings.llm_settings import KnowledgeJobSettings
@@ -132,7 +138,7 @@ async def _run_steps(guild) -> None:
         deadline = datetime.now(APP_TZ).replace(hour=hour, minute=minute, second=0, microsecond=0)
         await local_drafts(guild, deadline=deadline, model=_scheduled_model())
     except Exception as exc:
-        logger.error("夜間資料庫本地補寫失敗: %s", exc, exc_info=True)
+        logger.error("夜間資料庫本地工作失敗: %s", exc, exc_info=True)
 
 
 def last_scheduled_run(now: datetime) -> datetime:

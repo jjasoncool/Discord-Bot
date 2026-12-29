@@ -13,7 +13,7 @@
   網搜也叫它（`_meta` 帶 `WEB_CALL_META`、上面有用兩邊共用的金鑰算的憑證，見「例外與決策」）：查 SearXNG 的只有這個行程。
 - `read_webpage(url)`（名稱 `READ_WEBPAGE_TOOL`）：讀一個外部網頁的標題、轉址後的網址、純文字內文（截到
   `SEARCH_SETTINGS.webpage_max_chars`）。
-- `relay_web_fallback(settings, ticket=, search_args=, client=)`：給 `WebSearchTools(fallback=)` 的 Claude 網搜備援。
+- `relay_web_fallback(settings, ticket=, search_args=, client=)`：給 `WebSearchTools(fallback=)` 的付費網搜備援。
 - `source_guard(app)`：常駐模式包在最外層，來源是瀏覽器那張網路上的容器的請求一律回 403。
 - `main(argv)`：`--http` 常駐（docker-compose 的 `search-mcp` 服務，聽 8765 port、主機那端只綁 127.0.0.1，順便在背景
   定期同步索引、每天補算向量，見 `services.search.background`）；不帶參數走 stdio（除錯或沒有常駐服務時，
@@ -39,7 +39,7 @@
   search-mcp 掛同一個 `src`、共用這份設定，沒改回的話 bot 下次重啟後，它自己的網搜查詢字也會寫進 `discord_bot.log`。
 
 例外與決策：
-- Claude 網搜備援（`relay_web_fallback`）：SearXNG 壞掉（重查一次也一樣）時，這裡用 Claude 客戶端（anthropic 套件，
+- 付費網搜備援（`relay_web_fallback`）：SearXNG 壞掉（重查一次也一樣）時，這裡用 Claude 客戶端（anthropic 套件，
   多階段建置只裝在 search-mcp 的映像）打 bot 的網搜轉送端點 `NOTIFY_BOT_URL` + `/websearch`，金鑰是 search-mcp 專用的
   `NOTIFY_SEARCH_RELAY_KEY`（不是 scraper 打通知用的共用密鑰）；bot 換上工作區的金鑰、檢查開關與每天次數、記帳。
   `NOTIFY_BOT_URL` 或金鑰沒設就不用備援。兩種來源，都是 SearXNG 壞了才用：
@@ -64,7 +64,7 @@
   後面容易被略過。
 - 常駐模式不用 token：只有本機與同一個 docker 網路連得到，另用 Host 白名單防 DNS rebinding（`http_options`）。
 - 瀏覽器備援（`llm.retrievers.web.browser_search`）：`internet_search` 在 SearXNG 查不到（0 筆）或壞了時先請無頭瀏覽器
-  開搜尋引擎的結果頁，有結果就不叫 Claude 網搜；Hermes 的請求一律可以走，bot 的請求照標記上的 `browser`（狀態面板的
+  開搜尋引擎的結果頁，有結果就不叫付費網搜；Hermes 的請求一律可以走，bot 的請求照標記上的 `browser`（狀態面板的
   重測不走）。開關、停用、每天上限都在那個模組；它這一層的現況（`browser_search.status()`）每次回 bot 的查詢都帶著，
   引擎停用時這邊只記 WARNING、通知群主由 bot 看到現況時發（這個行程沒有接通知，Hermes 觸發的停用也是等 bot 下一次
   查詢帶回去）。
@@ -233,7 +233,7 @@ def _url_name_screen(url: str) -> Optional[str]:
     return url_names_member(url, parts)
 
 
-#: Claude 網搜備援一次最多等幾秒（搜一次加整理約十幾秒到半分鐘）、連不上或上游忙時重試幾次
+#: 付費網搜備援一次最多等幾秒（搜一次加整理約十幾秒到半分鐘）、連不上或上游忙時重試幾次
 _WEB_FALLBACK_SECONDS = 60.0
 _WEB_FALLBACK_RETRIES = 1
 #: 打轉送端點時給 Claude 客戶端的工作區名：真正算哪個工作區由 bot 決定，這裡只是客戶端認金鑰用的名字
@@ -249,15 +249,15 @@ def _relay_client(base_url: str, secret: str) -> ClaudeClient:
 
 def relay_web_fallback(settings: NotifyServerSettings, *, ticket: str = "", search_args: Optional[dict[str, Any]] = None,
                        client: Optional[ClaudeClient] = None) -> Optional[WebFallback]:
-    """SearXNG 壞掉時打 Claude 網搜（給 `WebSearchTools(fallback=)`）：用 Claude 客戶端（anthropic 套件，只裝在 search-mcp
-    的映像）打 bot 的網搜轉送端點（`/websearch`），金鑰、開關、每天次數、記帳都在 bot。`ticket` 是 bot 自己的網搜交來的
+    """SearXNG 壞掉時改用付費網搜。用 Claude 客戶端（anthropic 套件，只裝在 search-mcp
+    的映像）打 bot 的網搜轉送端點（`/websearch`），供應商、金鑰、開關、每天次數、記帳都在 bot。`ticket` 是 bot 自己的網搜交來的
     號碼牌，放進標頭讓 bot 照牌記帳；Hermes 叫的沒有號碼牌，帶這次網路搜尋的原始參數（`search_args`），bot 照它認是
     哪件工作。bot 網址或轉送金鑰（`search_relay_key`）沒設回 None（不用）。
     bot 回 402（今天的次數用完、額度不夠）時那句話是給模型轉告的，放進結果的 error；其他錯誤、映像還沒裝套件
     （`no_sdk`）都回 None，照原本的錯誤處理。`client` 給測試換掉。"""
     if not (settings.bot_url and settings.search_relay_key):
         return None
-    claude = client or _relay_client(settings.bot_url.rstrip("/") + "/websearch", settings.search_relay_key)
+    relay = client or _relay_client(settings.bot_url.rstrip("/") + "/websearch", settings.search_relay_key)
     if ticket:
         headers = {WEB_TICKET_HEADER: ticket}
     elif search_args is not None:
@@ -267,19 +267,21 @@ def relay_web_fallback(settings: NotifyServerSettings, *, ticket: str = "", sear
 
     async def fallback(query: str, kind: str) -> Optional[WebRetrievalOutcome]:
         try:
-            reply = await claude.create(
+            reply = await relay.create(
                 workspace=_WEB_WORKSPACE, model=CLAUDE_WEB_MODEL, system=[{"type": "text", "text": CLAUDE_WEB_SYSTEM}],
                 messages=[{"role": "user", "content": [{"type": "text", "text": claude_web_query(query, kind)}]}],
                 max_tokens=CLAUDE_WEB_MAX_TOKENS, effort="low", tools=[CLAUDE_WEB_TOOL], cache_ttl="5m", fallbacks=False,
                 extra_headers=headers)
         except ClaudeCallError as exc:
             if exc.status == 402:
-                logger.info("Claude 網搜備援沒查：%s", exc)
-                return WebRetrievalOutcome(results=[], meta={"error": str(exc), "source": "claude_exhausted"})
-            logger.warning("Claude 網搜備援沒查成 kind=%s status=%s：%s", exc.kind, exc.status, exc)
+                logger.info("付費網搜備援額度或次數不足")
+                return WebRetrievalOutcome(results=[], meta={"error": str(exc), "source": "web_exhausted"})
+            logger.warning("付費網搜備援沒查成 kind=%s status=%s", exc.kind, exc.status)
             return None
-        outcome = claude_web_outcome(reply.blocks, reply.text)
-        logger.info("Claude 網搜備援 kind=%s 號碼牌=%s 網頁=%d", kind, "有" if ticket else "沒有", len(outcome.results))
+        # 內部請求固定用 Messages 格式。真正搜尋的供應商只有轉送回來時才知道。
+        source = "openai" if isinstance(reply.model, str) and reply.model.startswith("gpt-") else "claude"
+        outcome = claude_web_outcome(reply.blocks, reply.text, source=source)
+        logger.info("付費網搜備援 source=%s kind=%s 號碼牌=%s 網頁=%d", source, kind, "有" if ticket else "沒有", len(outcome.results))
         return outcome
 
     return fallback
@@ -335,7 +337,7 @@ def _bot_call(meta: Mapping[str, Any], query: str, kind: str) -> Optional[dict[s
 
 async def _bot_search(query: str, kind: str, call: dict[str, Any]) -> dict[str, Any]:
     """bot 自己的網搜：照它給的路由查，回完整的結果、備援的經過、這個行程的引擎暫避表與瀏覽器備援的現況。標記上要走
-    瀏覽器備援才給那一層（不花錢，跟號碼牌無關）；有號碼牌而且要備援才接 Claude 網搜、照牌記帳，沒有就不接。
+    瀏覽器備援才給那一層（不花錢，跟號碼牌無關）；有號碼牌而且要備援才接付費網搜、照牌記帳，沒有就不接。
     查詢字的名字檢查 bot 送出前做過。"""
     cleared = reset_blocked() if call["reset_blocked"] else None
     fallback = (relay_web_fallback(NotifyServerSettings(), ticket=call["ticket"])

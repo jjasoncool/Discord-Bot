@@ -63,20 +63,22 @@ class Switches(BaseModel):
     askai_chat_search_mode: Literal["off", "on"] = "off"
     #: Claude（線上模型）總開關：off＝所有送 Claude 的請求在送出前擋下（`claude_off`），各功能退回本地模型；on＝照各功能的開關
     claude_mode: Literal["off", "on"] = "off"
-    #: SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜：off＝不用；record＝只記一行、不花錢（先看一陣子
-    #: 會用幾次）；on＝真的搜（每天的次數白天與夜間工作各一份，照 llm_runtime_config.json 的 claude.budget，要 claude_mode 也開著）
+    #: 乾爹與夜間共用總開關，夜間還須另外選擇供應商
+    openai_mode: Literal["off", "on"] = "off"
+    knowledge_provider: Literal["claude", "openai"] = "claude"
+    #: 兩家共用既有付費網搜開關。免費搜尋故障才備援，每家各自計次。record 只記錄、不發送。
     claude_web_fallback_mode: Literal["off", "record", "on"] = "off"
     #: 一般的網路搜尋在 SearXNG 查不到（0 筆）或壞掉時，改請無頭瀏覽器開搜尋引擎的結果頁（search-mcp 的
-    #: `llm.retrievers.web.browser_search`；不花錢，排在 Claude 網搜備援前面）：off＝不用；on＝用（次數、間隔、停用在
+    #: `llm.retrievers.web.browser_search`；不花錢，排在付費網搜備援前面）：off＝不用；on＝用（次數、間隔、停用在
     #: `BrowserSearchSettings`）
     web_browser_fallback_mode: Literal["off", "on"] = "off"
-    #: /askai 的「高階」選項（線上模型，乾爹專屬）：off＝選了也用本地模型回答、最後說一句暫停中；on＝乾爹選了就用 Claude，
-    #: 花費記在那位乾爹（要 claude_mode 也開著）
+    #: /askai 的「高階」選項（線上模型，乾爹專屬）：off＝選了也用本地模型回答、最後說一句暫停中；on＝乾爹選了就用該線上模型，
+    #: 花費記在那位乾爹（要所選供應商的開關也開著）
     askai_premium_mode: Literal["off", "on"] = "off"
     #: 乾爹串（AI 私聊第一階段，`llm.sponsor.thread_chat`）：off＝串裡講話只回一句暫停中、面板不開新串；on＝照常
-    #: （要 claude_mode 也開著才用 Claude，不然由本地接手）
+    #: （要所選供應商的開關也開著才用線上模型，不然由本地接手）
     sponsor_chat_mode: Literal["off", "on"] = "off"
-    #: Claude 做檔（services.claude_documents；乾爹串與 /askai 高階）：on＝乾爹明講要 Word、PDF、簡報時，她把整理好的內容
+    #: Claude 做檔（services.claude_documents；乾爹串與 /askai 高階）：on＝乾爹明講要 Word、PDF、簡報或 Excel 時，她把整理好的內容
     #: 交給 Claude 做成檔另外貼出來（乾爹串貼在串裡；/askai 回覆在公開的回答底下、花費只給本人看），錢另算、記在那位乾爹；
     #: off＝不給做檔工具。要 claude_mode 也開著；乾爹串要 sponsor_chat_mode，/askai 要 askai_premium_mode 開著、
     #: llm_runtime_config.json 的 claude.documents.askai_premium 有格式
@@ -96,6 +98,8 @@ class Switches(BaseModel):
     #: 替幾個候選寫草稿；off＝不補；on＝補（一律待確認，等線上模型重查、佐證通過才升；knowledge_mode 是 dry_run 時只記在
     #: 執行紀錄）。要 claude_mode 也開著：線上模型是群主關的就不補
     knowledge_local_draft_mode: Literal["off", "on"] = "off"
+    #: 線上完成新詞查證後，本地模型獨立試答同一批樣本。只存比較紀錄，故障補寫優先。
+    knowledge_local_compare_mode: Literal["off", "on"] = "off"
     #: /askai 讀文章裡的圖（llm.retrievers.images）：on＝讀全文時把那篇圖上的字一起交給模型（讀過的會記住）；
     #: 有設讀字模型（llm_runtime_config.json 的 ocr_model）而且它已經載入時由它讀，否則附上讀過的字、沒讀過的
     #: 由主模型決定要不要自己看圖；off＝不讀圖
@@ -170,6 +174,21 @@ def _parse(raw: str) -> Switches:
         except ValidationError:
             logger.warning("功能開關 %s 的值 %r 不合法，用預設 %r：%s", key, value, fields[key].default, SWITCHES_PATH)
     return Switches(**values)
+
+
+def web_fallback_provider(sw: Switches | None = None) -> str | None:
+    """付費網搜跟著總開關切換。帳務錯誤、餘額不足、連線失敗都不能讓請求自動換家。"""
+    sw = sw or current()
+    if getattr(sw, "claude_web_fallback_mode", "off") == "off":
+        return None
+    if getattr(sw, "claude_mode", "off") == "on":
+        return "claude"
+    # 壞值會退回預設 off，不能當成群主明確關掉了 Claude。
+    if isinstance(sw, Switches) and "claude_mode" not in sw.model_fields_set:
+        return None
+    if getattr(sw, "claude_mode", None) == "off" and getattr(sw, "openai_mode", "off") == "on":
+        return "openai"
+    return None
 
 
 def ambient_reasoning_effort(sw: Switches | None = None) -> str | None:

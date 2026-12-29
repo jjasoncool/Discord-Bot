@@ -7,7 +7,7 @@
   - 只有群主按得了；補跑 04:00 維護先確認，已經有一輪在跑就不再開
   - 備份紅了私訊群主一次（還紅著不再送），回到綠解除
 
-同檔另有各項的判準：Discord 權限、爬蟲、Claude API 與預算、轉送與做檔、AI 插話、X 貼文查詢、夜間資料庫、別人的伺服器。
+同檔另有各項的判準：Discord 權限、爬蟲、線上模型 API 與預算、轉送與做檔、AI 插話、X 貼文查詢、夜間資料庫、別人的伺服器。
 bot、各項的現況與給群主的私訊都是假的。
 """
 import json
@@ -935,7 +935,7 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, settings):
                 pass
 
-            async def probe_keys(self):
+            async def probe_keys(self, provider, *, refresh, pending):
                 return legs["api"]
 
         class Jobs:
@@ -997,7 +997,8 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
 
         async def asummary():
             ledger.last_used.update(pool=(20.0, 200.0))
-            return SimpleNamespace(period_start=datetime(2026, 11, 15))
+            return SimpleNamespace(period_start=datetime(2026, 11, 15), period_end=datetime(2026, 12, 15),
+                                   period_known=True)
 
         ledger.asummary = asummary
         billing_set = [True]
@@ -1011,6 +1012,32 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.ok, "結算日還沒設：那則通知不解除")
         self.assertTrue(result.text.startswith(admin_status.NO_BILLING_DAY))
 
+    async def test_budget_retest_shows_each_providers_own_cycle(self):
+        from datetime import datetime
+
+        ledger = self._ledger()
+        ledger.last_used = {"pool": (20, 200), "openai_pool": (9, 200)}
+        ledger.budget_config = lambda **kwargs: SimpleNamespace(notice_ratios=(0.8, 1.0))
+        claude = SimpleNamespace(period_start=datetime(2026, 12, 4), period_end=datetime(2027, 1, 4),
+                                 period_known=True)
+        openai = SimpleNamespace(period_start=datetime(2026, 12, 25), period_end=datetime(2027, 1, 25),
+                                 period_known=True)
+
+        async def asummary(*, provider="claude"):
+            return {"claude": claude, "openai": openai}[provider]
+
+        ledger.asummary = asummary
+        self.enterContext(mock.patch.object(admin_status.claude_usage, "get_ledger", return_value=ledger))
+        self.enterContext(mock.patch.object(admin_status.claude_usage, "billing_day_set", return_value=True))
+        self.enterContext(mock.patch.object(admin_status.llm_service, "openai_status", return_value={"keys": True}))
+        result = await admin_status.claude_budget_retest(None, "")
+        self.assertIn("Claude 12/04 起，01/04 重算", result.text)
+        self.assertIn("OpenAI 12/25 起，01/25 重算", result.text)
+        openai.period_known = False
+        result = await admin_status.claude_budget_retest(None, "")
+        self.assertIn("OpenAI 尚未設定結算日", result.text)
+        self.assertNotIn("01/25", result.text)
+
     def test_an_unset_billing_day_is_yellow_with_where_to_set_it(self):
         ledger = self._ledger()
         ledger.last_used = {"pool": (10.0, 200.0)}
@@ -1019,7 +1046,7 @@ class ClaudeKindTests(unittest.IsolatedAsyncioTestCase):
         status = admin_status.claude_budget_status(None)
         self.assertEqual("watch", status.level)
         self.assertTrue(status.text.startswith("結算日還沒設"))
-        self.assertIn("主控台「Claude 用量」按「設定結算日」", status.text)
+        self.assertIn("主控台「線上模型用量」按「設定結算日（Claude）」", status.text)
         ledger.last_used = {"pool": (200.0, 200.0)}
         self.assertEqual("alert", admin_status.claude_budget_status(None).level, "用完了照樣紅")
 
@@ -1314,7 +1341,7 @@ class TweetLookupStatusTests(unittest.IsolatedAsyncioTestCase):
 
 
 class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
-    """夜間資料庫那一項：狀態不查資料庫，看開關、記憶體裡的發布清單與這個行程裡早晚、本地補寫各自最近一輪；
+    """夜間資料庫那一項：狀態不查資料庫，看開關、記憶體裡的發布清單與這個行程裡早晚、本地各自最近一輪；
     重測才讀資料庫的上一輪與各狀態數量。"""
 
     def setUp(self):
@@ -1418,7 +1445,7 @@ class KnowledgeStatusTests(unittest.IsolatedAsyncioTestCase):
                                 runs_since=lambda *a, **k: week)
         with self.mode("on"), mock.patch.object(admin_status, "KnowledgeStore", return_value=store):
             result = await admin_status.knowledge_retest(None, "")
-        self.assertIn("本地補寫", result.text)
+        self.assertIn("本地補寫／試跑", result.text)
         self.assertIn("1 晚錢用到上限還留下詞", result.text)
         self.assertRegex(result.text, r"近 [23] 晚平均 \$")
 

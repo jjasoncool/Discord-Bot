@@ -47,25 +47,30 @@
     "on：照各功能自己的開關用 Claude，花的是訂閱附送的 API 額度"
   ],
   "claude_mode": "on",
+  "_openai_mode 可以填": [
+    "off：停用 OpenAI，保留 Claude 和本地回答",
+    "on：乾爹串和 /askai 高階可選已核價的 GPT。需要對應工作區的金鑰，走 Hermes，預算和結算日看 llm_runtime_config.json 的 openai"
+  ],
+  "openai_mode": "on",
   "_claude_web_fallback_mode 可以填": [
-    "off：SearXNG 壞掉時就查不到，跟原本一樣",
-    "record：SearXNG 壞掉時只記一行「本來會用 Claude 網搜」，不花錢（先看一陣子會用幾次）",
-    "on：SearXNG 壞掉（連不上、逾時、引擎全擋；查不到不算）時改用 Claude 網搜，每天的次數白天與夜間工作各一份（llm_runtime_config.json 的 claude.budget，錢多時放寬），用到最後一次私訊群主；要 claude_mode 也開著"
+    "off：停用兩家的付費網搜，免費搜尋和瀏覽器備援照常依各自的開關運作",
+    "record：只記錄原本會付費的搜尋，不扣款",
+    "on：SearXNG 故障、免費備援沒結果時才用付費網搜。單純查無資料不付費。claude_mode 開啟時用 Claude，明確設 off 且 openai_mode 開啟時用 OpenAI。乾爹只用所選模型的供應商。每家各自計算白天與夜間工作次數，用到最後一次私訊群主"
   ],
   "claude_web_fallback_mode": "off",
   "_web_browser_fallback_mode 可以填": [
-    "off：一般的網路搜尋在 SearXNG 查不到或壞掉時就照原本的（查不到，或接 Claude 網搜備援）",
-    "on：一般的網路搜尋在 SearXNG 查不到（0 筆）或壞掉時，先請無頭瀏覽器開搜尋引擎的結果頁（DuckDuckGo、Bing 照順序試，不花錢），有結果就不用 Claude 網搜；新聞、天氣、匯率不走。每天有次數上限，引擎要求驗證或改版時會停用一段時間並私訊群主"
+    "off：略過瀏覽器，SearXNG 故障時依 claude_web_fallback_mode 決定是否使用付費備援",
+    "on：一般與新聞搜尋在 SearXNG 查不到或故障時，先請瀏覽器查詢，有結果就不走付費網搜。天氣、匯率不走瀏覽器。每天有次數上限，引擎要求驗證或改版時會停用一段時間並私訊群主"
   ],
   "web_browser_fallback_mode": "on",
   "_askai_premium_mode 可以填": [
     "off：/askai 選了「高階」也用本地模型回答，最後說一句高階暫停中",
-    "on：乾爹選了「高階」就用線上模型（Claude）回答，花費記在那位乾爹的額度；額度用完或連不上就改用本地回答並說明一句。不是乾爹的照常本地回答。要 claude_mode 也開著"
+    "on：乾爹選了「高階」就用所選的線上模型回答，花費記在那位乾爹的額度；額度用完或連不上就改用本地回答並說明一句。不是乾爹的照常本地回答。要所選供應商的開關也開著"
   ],
   "askai_premium_mode": "on",
   "_sponsor_chat_mode 可以填": [
     "off：乾爹串裡講話只回一句「AI 對話暫停中」，面板不開新串",
-    "on：乾爹串照常回（用 Claude，花費記在那位乾爹；額度用完或連不上由本地的琇紫接手並說明一句）。要 claude_mode 也開著才用 Claude"
+    "on：乾爹串照常回（用所選的線上模型，花費記在那位乾爹；額度用完或連不上由本地的琇紫接手並說明一句）。要所選供應商的開關也開著才用線上模型"
   ],
   "sponsor_chat_mode": "on",
   "_claude_document_mode 可以填": [
@@ -89,11 +94,21 @@
     "on：查證通過的解釋自動升成可信，主控台「本週新升的知識」可以退回。照跑不寫要先做完 3 晚（真的核對過詞的才算），不到之前開成 on 也照樣只記不寫"
   ],
   "knowledge_mode": "on",
+  "_knowledge_provider 可以填": [
+    "claude：夜間新詞查證與早上的新聞整理經 Hermes 使用 Claude",
+    "openai：同一套工作改用 GPT，需開 openai_mode 並設定夜間金鑰和結算日，不會自行改扣另一家"
+  ],
+  "knowledge_provider": "claude",
   "_knowledge_local_draft_mode 可以填": [
     "off：晚上那輪連不上線上模型時就等下一晚",
-    "on：晚上那輪連不上線上模型或 Hermes、或今天的錢不夠一批時，04:00 維護最後由本地模型替幾個候選寫草稿（07:20 前、最多 5 個）；草稿一律待確認、不帶給琇紫，等線上模型重查通過才升。要 knowledge_mode 與 claude_mode 也開著"
+    "on：晚上那輪連不上線上模型或 Hermes、或今天的錢不夠一批時，04:00 維護最後由本地模型替幾個候選寫草稿（07:20 前、最多 5 個）；草稿一律待確認、不帶給琇紫，等線上模型重查通過才升。要 knowledge_mode 與所選供應商的開關也開著"
   ],
-  "knowledge_local_draft_mode": "off",
+  "knowledge_local_draft_mode": "on",
+  "_knowledge_local_compare_mode 可以填": [
+    "off：不做同題試跑，不影響故障時的本地補寫",
+    "on：線上完成查證後，04:00 維護尾段用本地模型獨立查同一批新詞，07:20 前每天最多 5 詞，累積 30 組就停。只記比較結果，不改正式知識。故障時優先補寫，手動停用夜間供應商就不跑"
+  ],
+  "knowledge_local_compare_mode": "on",
   "_askai_image_read_mode 可以填": [
     "off：/askai 不讀文章裡的圖",
     "on：/askai 讀官網公告、巴哈文章的全文時，把那篇圖上的字一起交給模型（攻略圖、只有圖的公告）；讀字模型在時由它讀，不在時由主模型決定要不要自己看圖（比較慢、一題最多兩張）。讀過的圖記住、不再讀；第一次讀圖時會在資料庫建一張表 image_texts。要先開 askai_intel_search_mode"

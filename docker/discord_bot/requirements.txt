@@ -65,3 +65,6 @@ opencc>=1.1,<2
 # llm/preprocess：解碼、切圖（找沒有字的列與刀口）。原本是別的套件帶進來的，切圖直接用到所以明列
 pillow
 numpy
+
+# GPT 在 Hermes 提交文字稿，bot 嵌入中文字型輸出 PDF
+reportlab>=4.2,<6
