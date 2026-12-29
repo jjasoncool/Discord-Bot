@@ -4,6 +4,8 @@
 output_intent 只收本人這次的原文；前文、檢索內容及模型回答不能授權付費。
 回 None 時照常聊天。fmt 保留明確指定的格式，由服務核對能否製作。ambiguous 時只問 issue，不能照 fmt 下單；
 use_context 表示欠缺本題資料，不能自動補上前文。needs_reference 交給呼叫端確認同一則訊息有附圖。
+needs_search 表示本題要查資料再做文件。needs_location 時先問地點，用 is_location_reply 篩選補答。
+auto_search 只讓模型決定一般文件是否要查公開資料，不和 needs_search 同時開啟。
 """
 from __future__ import annotations
 
@@ -20,6 +22,28 @@ class OutputIntent:
     issue: str = ""
     unsupported: bool = False
     needs_reference: bool = False
+    needs_search: bool = False
+    needs_location: bool = False
+    auto_search: bool = False
+
+
+# 補答會接回尚未付費的製作要求。只接受常見地名或縣市帶行政區，不用字數猜測地名。
+_LOCATION = re.compile(
+    r"(?:台灣)?(?:基隆|台北|新北|桃園|新竹|苗栗|台中|彰化|南投|雲林|嘉義|台南|高雄|屏東|宜蘭|花蓮|台東|澎湖|金門|連江|馬祖)"
+    r"(?:[縣市]?[\u4e00-\u9fff]{1,4}[區鄉鎮]|縣[\u4e00-\u9fff]{1,4}市|[縣市])?|"
+    r"全台灣?|台灣|香港|澳門|新加坡|北京|上海|廣州|深圳|(?:日本)?(?:東京|大阪|京都|札幌|福岡|沖繩)|"
+    r"首爾|曼谷|巴黎|倫敦|紐約|雪梨|洛杉磯|舊金山|"
+    r"(?:newtaipei|taipei|taoyuan|taichung|tainan|kaohsiung|hsinchu|keelung)(?:city)?|"
+    r"hongkong|singapore|tokyo|osaka|seoul|london|paris|newyork"
+)
+
+
+def is_location_reply(text: str) -> bool:
+    """只認一句獨立地名。是否還能補答，由入口核對本人、對話與時限。"""
+    if len(text) > 32 or re.search(r"[哪什誰嗎我你]", text):
+        return False
+    place = unicodedata.normalize("NFKC", text).casefold().strip().rstrip("。.!").replace(" ", "")
+    return bool(_LOCATION.fullmatch(place.replace("臺", "台")))
 
 
 # 引用可以是標題，但裡頭的動詞、格式與「上文」不能決定這一輪的工作。
@@ -31,7 +55,8 @@ _DISCUSSION = re.compile(
     r"怎[麼樣]|如何|教我|教學|教程|步驟|方法|會不會|你會|你能(?!幫|替)|能不能(?!幫|替)|"
     r"能否(?!幫|替)|有辦法|支援|費用|多少錢|多少額度|會扣|提示[詞語]|prompt|咒語|指令|"
     r"程式碼|範例|範本的|大綱|摘要|腳本|講稿|純文字(?!檔)|只[要用]文字|文字就好|用文字|mermaid|markdown(?!檔|文件|附件|格式)|"
-    r"搜尋|尋找|找圖|讀取|分析|評價|評論|建議|對嗎|會嗎|難嗎|是否|為什麼|意思是|代表什麼|"
+    r"找圖|讀取|分析|評價|評論|建議|對嗎|會嗎|難嗎|是否|為什麼|意思是|代表什麼|"
+    r"(?:不[要准可能]?|別|無需|免)(?:再|先|幫我|自行|去|使用|用)?(?:上網|網路|聯網|連網|查|搜|找|抓|蒐集)|"
     r"(?:不要|別)(?:再|真的|實際|幫我)?(?:畫|做|製|產|生|給|附|轉|出|扣|花|付|輸出|檔|圖|文件|pdf|word|excel|ppt|"
     r"參考|重繪|重畫|改|修圖|修改|換成)|"
     r"不用|不必|不需要|不想|別幫|先別|禁止|請勿|取消|假設|如果|例如|舉例"
@@ -40,11 +65,40 @@ _PREFIX = re.compile(r"^(?:請問|請你?|麻煩你?|拜託你?|可不可以|可
                      r"我想(?=請|要)|幫我|幫忙|協助我?|替我|為我|直接|再|重新|另外|順便|[,!])+")
 _CONTEXT = re.compile(r"上[文面方述]|以上|前[面文述]|先前|之前|剛[剛才]|(?:上|前)一[份則篇段輪次個張版]|上張|"
                       r"你(?:說|寫|整理|回[答覆])的|對話紀錄")
+# 「搜尋」本身沒有付費授權，後面還要跟著明確的製作動作。分開取出查詢主題，免得「再」被當成內容。
+_MAKE_DOCUMENT = (r"製作成?|製成|做成?|寫成|整理[成為]|整理(?=[一1]?份)|轉(?:換)?[成為]|"
+                  r"匯出[成為]?|輸出[成為]?|存成|另存成")
 _ACTION = re.compile(
-    r"^(?:(?:把|將)[^。!?\n]{0,200}?)?"
+    r"^(?:(?:把|將)[^。!?\n]{0,200}?|"
+    r"(?P<lookup>先?(?:上網|到網路上)?(?:查詢|查找|查|搜尋|搜索|搜|尋找|找|抓取?|蒐集|收集)(?:一下)?)"
+    r"(?P<topic>[^!?]{0,200}?)[,。;]?(?:然後|接著|並且?|再|後)?(?:請|幫我|請幫我)?"
+    rf"(?={_MAKE_DOCUMENT}))?"
     r"(?P<action>(?P<draw>繪製|繪圖|畫(?!面|風|質|法|家)|生圖|產圖|出圖)|"
-    r"製作|製成|生成|產生|產出?|做成?|寫成?|整理[成為]|整理(?=[一1]?份)|轉(?:換)?[成為]|"
-    r"匯出[成為]?|輸出[成為]?|存成|另存成|設計|給我|我要|要一|我需要|來)"
+    rf"{_MAKE_DOCUMENT}|生成|產生|產出?|寫|設計|給我|我要|要一|我需要|來)"
+)
+_WEATHER = re.compile(r"天氣|氣象|氣溫|降雨|雨量|下雨|降水")
+_LOOKUP_AFTER = re.compile(r"(?:上網|網路上)(?:查|搜|找|抓|蒐集)|[,。;](?:並|再|先)?(?:請|幫我|請幫我)(?:查詢|搜尋|蒐集)")
+_NEWS_OR_MARKET = re.compile(r"新聞(?!稿)|股價|收盤價|股市|匯率|幣價|行情")
+_RECENT = re.compile(
+    r"[昨今明前後][天日]|[本這上下][週周月]|最[新近]|近期|近日|目前|現在|即時|逐[時日]|每小時|預報|"
+    r"(?:過去|未來|近)[一二三四五六七八九十幾兩\d]+個?[天日週周月年]"
+)
+# 「今天」也能形容自己填的數字。沒有明說要查時，保留原始資料，避免把帳目帶去網搜。
+_SUPPLIED = re.compile(
+    r"以下|如下|下列|我(?:自己)?(?:提供|給|整理|記錄|填)|空白|範本|模板|"
+    r"(?:只|僅)(?:能|要|可|限)?(?:使用|用|依|按|根據|照|參考)|"
+    r"\d+(?:\.\d+)?(?:元|度|°|%|mm)|[:=]\d|\d[、,]\d|"
+    r"(?:股價|匯率|氣溫|降雨量)[為是約]?\d+(?![\d天日小時週月年])"
+)
+# 只讓模型替一般主題判斷要不要查證。引文及網址已換成 □，保留這些記號才能排除原稿。
+_LAYOUT_AND_VERSION = re.compile(
+    r"\d+(?=[頁份])|(?:19|20)\d{2}(?=年)|\d+(?:\.\d+){0,3}(?=版)|(?<=版本)\d+(?:\.\d+){0,3}"
+)
+_NO_AUTO_SEARCH = re.compile(
+    r"[□\d@#:=/|]|www\.|[a-z-]+\.[a-z]{2,}|網址|連結|原文|原稿|逐字稿|文稿|素材|材料|(?:內容|資料)[是為]|"
+    r"離線|排版|轉檔|改寫|我|本[群串]|內部|私[人密有訊]|隱私|機密|保密|個資|個人|名單|名冊|通訊錄|"
+    r"客戶|員工|姓名|電話|手機號|地址|住址|信箱|郵件|聯絡|身[分份]證|病歷|密碼|金鑰|履歷|會議[紀記]錄|"
+    r"帳|賬|明細|收支|支出|收入|開銷|薪資|薪水|餘額|交易|預算|金額|收款|付款|[一二三四五六七八九十百千萬兩]+元"
 )
 # 設定檔的 image 開關管整組靜態圖。沒有指定副檔名時沿用原來的 image 單，交付 PNG。
 IMAGE_FORMATS = {"image": "png", "jpeg": "jpeg", "webp": "webp"}
@@ -179,11 +233,14 @@ def output_intent(question: str) -> OutputIntent | None:
     previous = bool(_CONTEXT.search(text))
     text, reference = _reference_action(text)
     match = _ACTION.match(text)
-    if not match:
+    lookup_after = bool(_LOOKUP_AFTER.search(text))
+    if not match or (not match["lookup"] and not lookup_after and re.search(r"搜尋|尋找", text)):
         return None
     action = match["action"]
     body = (leading[1] + "格式" if leading else "") + text[match.end():]
     formats = dict.fromkeys(m.lastgroup for m in _FORMAT.finditer(body) if m.lastgroup)
+    if (match["lookup"] or lookup_after) and ("image" in formats or _IMAGE_EXT.search(body) or body.endswith("圖")):
+        return None
     if reference and not match["draw"] and "image" not in formats and not re.match(
             r"(?:別|另外?)?[一二三四五六七八九十幾兩多\d]*[張幅]", body):
         return None
@@ -211,7 +268,7 @@ def output_intent(question: str) -> OutputIntent | None:
         return None
 
     # 份數、頁數和檔案類型本身都不是要畫或要寫的內容。
-    source = text[:match.start("action")].lstrip("把將")
+    source = match["topic"] if match["lookup"] else text[:match.start("action")].lstrip("把將")
     if reference:
         body = _EDIT_GENERIC.sub("", re.sub(_SOURCE, "", _REFERENCE.sub("", source + body)))
         source = ""
@@ -233,4 +290,23 @@ def output_intent(question: str) -> OutputIntent | None:
         issue = "請在同一則訊息附上參考圖，並具體說明新圖的內容或想修改的地方。"
     elif bare or context:
         issue = "這次只用當前訊息，請把要製作的主題或資料和格式寫在同一則訊息裡。"
-    return OutputIntent(next(iter(formats), "docx"), context, bool(issue), issue, needs_reference=reference)
+    fmt = next(iter(formats), "docx")
+    needs_search = needs_location = auto_search = False
+    if not issue and fmt not in IMAGE_FORMATS:
+        weather = _WEATHER.search(text)
+        current = _RECENT.search(text) and (weather or _NEWS_OR_MARKET.search(text))
+        supplied = _SUPPLIED.search(re.sub(r"\d{1,2}:\d{2}(?!\d)", "時段", text) if weather else text)
+        needs_search = bool(match["lookup"] or lookup_after or (current and not supplied))
+        # 「把某主題做成簡報」可以查證，純轉檔和自帶的材料則保留在這一輪。
+        converting = (action.startswith(("轉", "匯出", "輸出", "存成", "另存")) or _FORMAT.search(source)
+                      or _OTHER_FORMAT.search(source) or re.search(r"這[些段份篇]|清單|[紀記]錄|文字|稿件|檔案", source))
+        auto_search = not (needs_search or supplied or converting or len(question.strip().splitlines()) > 1
+                           or _NO_AUTO_SEARCH.search(_LAYOUT_AND_VERSION.sub("", source + body)))
+        # 公開主題明確要求最新資訊時，第一輪不給製檔工具，以免模型誤用記憶直接開單。
+        if auto_search and re.search(r"最新|現行|即時", text):
+            needs_search, auto_search = True, False
+        if needs_search and weather and not _LOCATION.search(text.replace("臺", "台")):
+            needs_location = True
+            issue = "要查哪個地點的天氣？"
+    return OutputIntent(fmt, context, bool(issue), issue, needs_reference=reference,
+                        needs_search=needs_search, needs_location=needs_location, auto_search=auto_search)

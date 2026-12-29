@@ -97,7 +97,8 @@ USAGE_NOTE = (
     "- Claude 和 GPT 共用你的個人額度。換供應商後，最近的對話也會交給新供應商。\n"
     "- 「我的過往對話」看以前開過的串，不要的可以刪掉。\n"
     "- 「我還有多少額度」看還能用多少、大約還能聊幾則。\n"
-    "- 需要 Word、PDF、簡報或 Excel（靜態值），請在同一則寫清楚格式和內容。產圖請選 GPT。附件另計額度，一次一份。"
+    "- 需要 Word、PDF、簡報或 Excel（靜態值），請在同一則寫清楚格式和內容。產圖請選 GPT。附件另計額度，一次一份。\n"
+    "- 製作文件時，模型可視需要查詢公開資料，最多補查兩輪。資料不足會停止製檔，已使用的查證額度照計。"
 )
 #: 置頂說明那則記在 runtime 檔的欄位；名稱沿用舊的，改了就找不到已經發出去的那則
 NOTE_KEY = "privacy_message_id"
@@ -193,7 +194,8 @@ def first_message(thread_id: int, *, selected: Optional[str] = None,
         status = "原本的模型暫時不能用，先由本地的琇紫接手。"
     box.add_item(discord.ui.TextDisplay(
         f"{status}\n換供應商後，最近 {SETTINGS.history_messages} 則裡的對話與圖片也會交給新供應商。"
-        "不想帶前文請另開對話。做檔只看這一則，請寫明內容和格式。Excel 僅支援靜態值，產圖請選 GPT，交辦研究只支援 Claude。"))
+        "不想帶前文請另開對話。做檔請在同一則寫明內容和格式，模型會視需要查詢公開資料，查證會使用額度。"
+        "Excel 僅支援靜態值，產圖請選 GPT，交辦研究只支援 Claude。"))
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(box)
     if models:

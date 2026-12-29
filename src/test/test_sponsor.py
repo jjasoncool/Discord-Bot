@@ -1556,7 +1556,7 @@ def _order(thread_id=THREAD, targets=(), formats=("docx",)):
 
 
 class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
-    """乾爹串只用本人的要求與附圖。
+    """乾爹串只用本人的要求與附圖。查天氣做檔缺地點時，追問真的送達後才用下一則地名接續，避免聊天誤扣款。
     Claude 開單後交檔，GPT 同一輪交給本人。"""
 
     _send, _archive, handle = ThreadChatTests._send, ThreadChatTests._archive, ThreadChatTests.handle
@@ -1577,6 +1577,138 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
     def select_gpt(self):
         _enable_gpt(self)
         self.store.set_model(THREAD, "gpt-6.2-sol")
+
+    WEATHER = "抓今天天氣變化做成excel"
+
+    async def ask_location(self):
+        self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="已收到")
+        channel = await self.say(self.WEATHER)
+        self.assertEqual(1, len(channel.sent))
+        self.assertIn("地點", channel.sent[0])
+        self.assertIn("5 分鐘", channel.sent[0])
+        self.assertIn("額度", channel.sent[0])
+        self.engine.create_output.assert_not_awaited()
+        return channel
+
+    async def test_the_next_city_resumes_only_the_weather_document_once(self):
+        self.select_gpt()
+        channel = await self.ask_location()
+        answer = channel.add(OWNER_M, "台北市")
+        await self.handle(answer, channel)
+        await self.handle(answer, channel)
+        self.engine.create_output.assert_awaited_once()
+        call = self.engine.create_output.await_args
+        plan = call.args[0]
+        self.assertEqual((self.WEATHER + "\n地點：台北市", "xlsx", "gpt-6.2-sol"), (plan.question, plan.fmt, plan.model))
+        self.assertTrue(plan.needs_search)
+        self.assertEqual(answer.id, channel.send_kwargs[-1]["reference"].message_id)
+        self.assertEqual(([], [], []), (self.engine.calls, self.engine.tools_asked, self.rag_calls))
+        self.knowledge.assert_not_awaited()
+        await self.handle(channel.add(OWNER_M, "高雄市"), channel)
+        self.engine.create_output.assert_awaited_once()
+        self.assertEqual(["高雄市"], [call["prompt"] for call in self.engine.calls])
+
+    async def test_another_thread_or_member_cannot_answer_the_location_question(self):
+        channel = await self.ask_location()
+        await self.handle(channel.add(OTHER_M, "台中市"), channel)
+        other = self.channel()
+        other.id = THREAD + 1
+        self.store.add(ss.SponsorThread(other.id, 9, OWNER, "claude-opus-5-5", NOW, NOW))
+        await self.handle(other.add(OWNER_M, "新竹市"), other)
+        self.engine.create_output.assert_not_awaited()
+        await self.handle(channel.add(OWNER_M, "台北市"), channel)
+        self.engine.create_output.assert_awaited_once()
+        plan = self.engine.create_output.await_args.args[0]
+        self.assertEqual(("claude-opus-5-5", self.WEATHER + "\n地點：台北市"), (plan.model, plan.question))
+
+    async def test_only_an_immediate_plain_city_on_the_same_model_can_continue(self):
+        ThreadChatTests.pictures(self, {"p://圖": ["圖"]})
+        _enable_gpt(self)
+        for case in ("改問別題", "好的", "謝謝", "另附圖片", "同輪併入其他問題", "過期", "暫停後恢復", "重啟"):
+            with self.subTest(case):
+                self.engine.create_output.reset_mock()
+                self.engine.calls.clear()
+                clock = mock.Mock(return_value=0)
+                self.chat._locations = tc.outputs.LocationQuestions(clock=clock)
+                channel = await self.ask_location()
+                if case in ("改問別題", "好的", "謝謝"):
+                    text = "台北市有什麼景點？" if case == "改問別題" else case
+                    await self.handle(channel.add(OWNER_M, text), channel)
+                    self.assertEqual([text], [call["prompt"] for call in self.engine.calls])
+                elif case == "另附圖片":
+                    await self.handle(channel._append(_msg(OWNER_M, "台北市", 5, attachments=[_pic("圖")])), channel)
+                elif case == "同輪併入其他問題":
+                    channel.add(OWNER_M, "換個話題")
+                elif case == "重啟":
+                    self.chat = tc.ThreadChat(self.engine, client=None, store=self.store, now=lambda: NOW)
+                    self.enterContext(mock.patch.object(self.chat, "_knowledge", return_value=None))
+                elif case == "過期":
+                    clock.return_value = 301
+                else:
+                    with mock.patch.object(self.switch, "sponsor_chat_mode", "off"):
+                        await self.handle(channel.add(OWNER_M, "台北市"), channel)
+                await self.handle(channel.add(OWNER_M, "高雄市"), channel)
+                self.engine.create_output.assert_not_awaited()
+
+    async def test_a_city_is_not_forwarded_if_the_original_model_changed_or_was_disabled(self):
+        _enable_gpt(self)
+        for case in ("換成 GPT", "停用 Claude"):
+            with self.subTest(case):
+                self.engine.create_output.reset_mock()
+                self.engine.calls.clear()
+                self.engine.tools_asked.clear()
+                self.store.set_model(THREAD, "claude-opus-5-5")
+                channel = await self.ask_location()
+                if case == "換成 GPT":
+                    self.store.set_model(THREAD, "gpt-6.2-sol")
+                else:
+                    self.switch.claude_mode = "off"
+                await self.handle(channel.add(OWNER_M, "台北市"), channel)
+                self.engine.create_output.assert_not_awaited()
+                self.assertEqual(([], []), (self.engine.calls, self.engine.tools_asked))
+                self.assertIn("模型", channel.sent[-1])
+
+    async def test_a_question_not_delivered_or_without_a_model_does_not_wait_for_a_city(self):
+        self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="已收到")
+        with mock.patch.object(self.switch, "claude_mode", "off"):
+            channel = await self.say(self.WEATHER)
+            self.assertEqual([tc.outputs.CHOOSE_MODEL], channel.sent)
+        await self.handle(channel.add(OWNER_M, "台北市"), channel)
+        self.engine.create_output.assert_not_awaited()
+        channel = self.channel()
+        channel.fail_send = lambda text: None if text == tc.FAILED else _discord_error(503, 0, "Unavailable")
+        question = channel.add(OWNER_M, self.WEATHER)
+        with self.assertLogs(tc.logger, "ERROR"):
+            await self.handle(question, channel)
+        channel.remove(question)
+        channel.fail_send = None
+        await self.handle(channel.add(OWNER_M, "台北市"), channel)
+        self.engine.create_output.assert_not_awaited()
+
+    async def test_a_city_sent_before_the_prompt_is_visible_is_not_confirmation(self):
+        self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="已收到")
+        channel = self.channel()
+        send = channel.send
+
+        async def during_prompt(*args, **kwargs):
+            channel.send = send
+            await self.handle(channel.add(OWNER_M, "台北市"), channel)
+            return await send(*args, **kwargs)
+
+        channel.send = during_prompt
+        await self.handle(channel.add(OWNER_M, self.WEATHER), channel)
+        self.engine.create_output.assert_not_awaited()
+        self.assertEqual(["台北市"], [call["prompt"] for call in self.engine.calls])
+
+    async def test_a_delayed_event_from_before_the_prompt_cannot_confirm_payment(self):
+        channel = await self.ask_location()
+        prompt = channel.history_msgs[-1]
+        earlier = _msg(OWNER_M, "台北市", 5, mid=prompt.id)
+        prompt.id += 1
+        channel.last_id = prompt.id
+        channel.history_msgs.insert(-1, earlier)
+        await self.handle(earlier, channel)
+        self.engine.create_output.assert_not_awaited()
 
     async def open_order(self, plan, *, docs: DocumentRound, authorize, **kwargs):
         self.assertTrue(await authorize())
@@ -2610,7 +2742,8 @@ class SponsorPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"「{label}」", sc.USAGE_NOTE, f"說明沒講到面板上的按鈕「{label}」")
         self.assertNotIn("重置", sc.USAGE_NOTE, "每期最後幾天額度畫面不講重置日，說明也不能講")
         self.assertNotIn("這期", sc.USAGE_NOTE, "每期最後幾天額度畫面講的是今天的額度，說明不能講「這期用了多少」")
-        for note in ("Claude", "GPT", "產圖", "Word", "PDF", "簡報", "Excel", "同一則", "一次一份", "另計額度"):
+        for note in ("Claude", "GPT", "產圖", "Word", "PDF", "簡報", "Excel", "同一則", "一次一份", "另計額度",
+                     "查詢公開資料", "補查兩輪", "查證額度照計"):
             self.assertIn(note, sc.USAGE_NOTE)
 
     def test_sponsor_threads_hand_their_files_to_the_thread_desk(self):

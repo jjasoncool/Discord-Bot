@@ -487,6 +487,8 @@ class AskaiToolSet:
     documents: Any = None
     hermes: bool = False
     allowed: frozenset[str] = frozenset()
+    # 同一份文件的搜尋規劃、核對及最後開單共用一題的時間與對話預算。
+    deadline: float | None = None
 
 
 @dataclass(frozen=True)
@@ -698,6 +700,16 @@ def _member_name_screen(guild, user_ids):
 
 #: 本地 /askai 的網搜：請 search-mcp 查，付費備援記在夜間工作區（乾爹的高階題記在那位乾爹）
 _LOCAL_WEB_SEARCH = remote_web_search(Charge(NIGHTLY, "web_fallback", ref="askai"))
+
+
+def _web_tools(guild, user_id, mention_ids, model, ref, *, allowed, allow_paid: bool, document: bool = False):
+    """一般問答與查證製檔走同一條 search-mcp 路徑。文件會自動補查，查詢含成員名字直接停止。"""
+    if switches.current().askai_web_search_mode != "tool" or INTERNET_SEARCH_TOOL not in allowed:
+        return None
+    return WebSearchTools(
+        settings=WEB_SETTINGS.model_copy(update={"name_check": "block"}) if document else WEB_SETTINGS,
+        screen=_member_name_screen(guild, [user_id, *mention_ids]),
+        search=_web_search(model, user_id, ref, allow_paid=allow_paid))
 
 
 async def _keyword_web_search(query: str, intent, screen, search=_LOCAL_WEB_SEARCH) -> WebRetrievalOutcome:
@@ -1130,11 +1142,16 @@ class LLMCommands(commands.Cog):
         if is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)):
             await safe_send_interaction_message(interaction, IN_SPONSOR_THREAD, ephemeral=True)
             return
-        plan = openai_outputs.plan_output(question, premium, attachments=(image,) if image is not None else ())
+        if not hasattr(self, "_location_questions"):
+            self._location_questions = openai_outputs.LocationQuestions()
+        scope: dict[str, Any] = dict(feature=askai_documents.FEATURE, channel_id=interaction.channel_id,
+                                     user_id=interaction.user.id)
+        plan = self._location_questions.plan(
+            question, premium, attachments=(image,) if image is not None else (), **scope)
         if plan:
             if not is_sponsor(interaction.user):
                 error = "產圖和做檔是乾爹專屬功能。"
-            elif plan.error:
+            elif plan.error and not plan.needs_location:
                 error = plan.error
             elif not premium:
                 error = openai_outputs.CHOOSE_MODEL
@@ -1142,11 +1159,19 @@ class LLMCommands(commands.Cog):
                 error = "目前無法使用這個模型，請從 premium 重新選擇。"
             elif not askai_documents.files_postable(interaction):
                 error = "你和機器人都需要能在這裡附加檔案，請換個頻道。"
+            elif plan.needs_location:
+                reply = await safe_send_interaction_message(
+                    interaction, plan.error + " 請在 5 分鐘內於同一頻道再次使用 /askai，選相同的 premium，"
+                    "只填地點（例如台北市）。補上後會使用乾爹額度查詢並製檔。", ephemeral=True)
+                if reply is not None:
+                    self._location_questions.remember(plan, **scope)
+                return
             else:
                 error = ""
             if error:
                 await safe_send_interaction_message(interaction, error, ephemeral=True)
                 return
+            question = plan.question
         else:
             logger.info("收到 /askai：user=%s premium=%r question=%s", interaction.user, premium, question[:200])
         # 附圖選項的格式模型看不懂：只對本人回一句就結束，不進隊伍（檢索、網搜一次都不跑）
@@ -1169,6 +1194,8 @@ class LLMCommands(commands.Cog):
         pending = queue.pending_summaries()
         if plan:
             source = "這次文字和一張參考圖會送給 OpenAI" if plan.with_reference else "只用這次文字"
+            if plan.needs_search or plan.auto_search:
+                source = ("先" if plan.needs_search else "需要時會") + "查公開資料，不足時最多補查兩輪。未製檔仍可能產生查詢費用"
             await safe_send_interaction_message(
                 interaction, f"將使用你選的高階模型製作{openai_outputs.LABELS[plan.fmt]}，另計乾爹額度。"
                 f"{source}，成品公開貼在這裡（前面 {len(pending)} 則）。", ephemeral=True)
@@ -1233,7 +1260,7 @@ class LLMCommands(commands.Cog):
                             trace_id: str, ref: str, feature: str, limit: int, authorize,
                             cancel_event: asyncio.Event | None = None, on_dispatch=None,
                             reference: discord.Attachment | None = None) -> openai_outputs.OutputDelivery:
-        """兩個入口共用一輪僅有附件工具的 Hermes 工作。這裡不給聊天、人物卡、檢索或本地接手。"""
+        """同一模型確認單一附件，需要查證時沿用當輪規劃。查詢與製檔都不帶聊天、人物卡或本地接手。"""
         delivery = openai_outputs.OutputDelivery
         model = plan.model
         if plan.error or not model:
@@ -1268,20 +1295,73 @@ class LLMCommands(commands.Cog):
                     return delivery(private=["資格或模型已變更，這次沒有送出。"])
             if plan.fmt == "pdf" and not await asyncio.to_thread(pdf_document.ready):
                 return delivery(private=["PDF 排版套件或中文字型尚未就緒，請通知群主重建 bot。這次未扣款。"])
-        runner = openai_outputs.AttachmentTool(plan, authorize=authorize, claude=doc_tools)
-        tools = AskaiToolSet("off", {}, hermes=True, documents=runner, allowed=allowed)
         charge = Charge(SPONSOR, feature, user_id=str(user.id), ref=ref, provider="openai" if offer else "claude")
         call = ClaudeCall(charge=charge, effort="low")
-        try:
-            result = await self.tool_reply(
-                tools, question=plan.question, claude=call, cancel_event=cancel_event, trace_id=trace_id,
-                log_queries=False, model=model, prompt=plan.question,
-                system="你是附件製作助手。只處理本人這一則明確要求的附件。不得使用先前對話，不要自行宣稱已交付。")
-        finally:
-            # 工具請求由另一個 HTTP 端點執行，這一輪結束後才到的不能再開單。
-            runner.closed = True
+        evidence = openai_outputs.DocumentEvidence()
+        deadline = (time.monotonic() + HERMES_SETTINGS.chat_max_seconds
+                    if plan.needs_search or plan.auto_search else None)
+
+        async def confirm():
+            runner = openai_outputs.AttachmentTool(
+                plan, authorize=authorize, claude=doc_tools, sources=evidence.sources)
+            tools = AskaiToolSet("off", {}, hermes=True, documents=runner, allowed=allowed, deadline=deadline)
+            try:
+                result = await self.tool_reply(
+                    tools, question=plan.question, claude=call, cancel_event=cancel_event, trace_id=trace_id,
+                    log_queries=False, model=model, prompt=evidence.prompt(plan.question),
+                    system="你是附件製作助手。只處理本人這一則明確要求的附件。不得使用先前對話，不要自行宣稱已交付。")
+                return runner, result
+            finally:
+                # 工具請求由另一個 HTTP 端點執行，這一輪結束後才到的不能再開單。
+                runner.closed = True
+
+        def stopped(reason):
+            private = notice_lines(call.notices, user.id)
+            if call.spent_usd:
+                private.append(f"查證使用乾爹額度 US${call.spent_usd:.4f}。")
+            return delivery(private=[*private, reason])
+
+        # 確認製檔時就可要求先查證。只有沒開單且明確要求查詢的那一輪才會接著搜尋。
+        first = None
+        queries = None
+        if plan.auto_search:
+            try:
+                first = await confirm()
+            except openai_outputs.DocumentSearchStopped as exc:
+                return stopped(str(exc))
+            runner, result = first
+            if result is not None and not result.error_kind:
+                queries = runner.search_queries(result.reply)
+
+        if plan.needs_search or queries is not None:
+            web = _web_tools(guild, user.id, extract_mentioned_user_ids(plan.question), model, ref,
+                             allowed=allowed, allow_paid=True, document=True)
+            if web is None:
+                return stopped("這份文件需要查詢公開資料，目前未開放網路搜尋。未製檔。")
+
+            check_owner = authorize
+
+            async def still_allowed():
+                if (cancel_event and cancel_event.is_set()) or not await check_owner():
+                    return False
+                current = tool_access.allowed_tools(feature, _tool_audience(user))
+                if switches.current().askai_web_search_mode != "tool" or INTERNET_SEARCH_TOOL not in current:
+                    return False
+                if offer:
+                    return openai_outputs.offers(audience, model, feature=feature).get(plan.fmt) == offer
+                return _claude_document_tools(docs, feature, current, user.id, ref, fmt=plan.fmt) is not None
+
+            evidence = await self._document_search(
+                plan, web, call, trace_id, cancel_event, deadline, still_allowed, queries=queries)
+            if evidence.error or not await still_allowed():
+                return stopped(evidence.error or "模型或權限已變更，已停止製檔。")
+            authorize = still_allowed
+            first = None
+        runner, result = first or await confirm()
         private = notice_lines(call.notices, user.id)
-        if offer and call.spent_usd:
+        if evidence.excerpts and call.spent_usd:
+            private.append(f"查證與確認製檔使用乾爹額度 US${call.spent_usd:.4f}。")
+        elif offer and call.spent_usd:
             work = "撰稿" if offer.fmt == "pdf" else "確認需求"
             private.append(f"GPT {work}使用乾爹額度 US${call.spent_usd:.4f}。")
         if result is None or (cancel_event and cancel_event.is_set()):
@@ -1302,14 +1382,44 @@ class LLMCommands(commands.Cog):
             return delivery(private=private)
         if on_dispatch is not None:
             await on_dispatch()
-        # 專用端點只收本人原文與當次參考圖，模型不能指定圖片來源、收件人或工作區。
+        # 文件可加本題查證的摘錄，模型不能指定圖片來源、收件人或工作區。
         generated = await openai_outputs.generate(
             offer, audience=audience, premium=model, user_id=user.id, ref=ref, feature=feature,
-            prompt=plan.question, draft=runner.draft, limit=limit, authorize=authorize, reference=prepared)
+            prompt=plan.question, draft=runner.draft, limit=limit, authorize=authorize, reference=prepared,
+            evidence=evidence)
         output = generated.output
         file = DocFile(plan.fmt, output.filename, output.data) if output else None
         return delivery(f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else "",
                         [*private, *generated.private], file)
+
+    async def _document_search(self, plan, web, call, trace_id, cancel_event, deadline, authorize, *, queries=None):
+        """規劃及核對沿用本人選的 Hermes 模型，這幾輪沒有任何模型可呼叫的工具或製檔權限。"""
+        stopped = openai_outputs.DocumentSearchStopped
+
+        async def ask(system: str, prompt: str) -> str:
+            if not await authorize():
+                raise stopped("查詢已取消或權限變更，未製檔。")
+            result = await self.tool_reply(
+                AskaiToolSet("off", {}, hermes=True, deadline=deadline), question=plan.question,
+                claude=call, trace_id=trace_id, cancel_event=cancel_event, log_queries=False,
+                model=plan.model, system=system, prompt=prompt)
+            if result is None:
+                raise stopped("查詢已中止，未製檔。")
+            if result.error_kind:
+                raise stopped((local_reason(result, model=plan.model) or "模型無法完成查證") + "，未製檔。")
+            return result.reply
+
+        async def permitted():
+            if time.monotonic() >= deadline:
+                raise stopped("查證已超過本題時間，未製檔。")
+            if call.spent_usd >= HERMES_SETTINGS.chat_budget_usd:
+                raise stopped("已達本題對話預算，未製檔。")
+            return await authorize()
+
+        try:
+            return await openai_outputs.search_document(plan, web=web, ask=ask, authorize=permitted, queries=queries)
+        except stopped as exc:
+            return openai_outputs.DocumentEvidence(error=str(exc))
 
     async def _serve_output(self, interaction, plan: openai_outputs.OutputPlan, cancel_event, *, trace_id: str,
                             reference: discord.Attachment | None = None):
@@ -1326,7 +1436,10 @@ class LLMCommands(commands.Cog):
             await askai_documents.deliver_output(interaction, "", [why])
             return
         view = _AskaiCancelButton(interaction.user.id, cancel_event) if cancel_event else None
-        thinking = await interaction.followup.send("正在確認這次要製作的內容…", view=view, ephemeral=True, wait=True)
+        status = "正在查詢並核對資料，最多補查兩輪…" if plan.needs_search else "正在確認這次要製作的內容…"
+        if plan.auto_search:
+            status = "正在確認製檔內容，必要時會查詢公開資料，最多補查兩輪…"
+        thinking = await interaction.followup.send(status, view=view, ephemeral=True, wait=True)
 
         async def dispatched():
             if view:
@@ -1762,13 +1875,8 @@ class LLMCommands(commands.Cog):
         image_session = (await self._image_read_session(trace_id, hermes=hermes)
                          if intel_mode == "on" and _READ_IMAGES in allowed else None)
         # 網路搜尋的工具模式：和情報工具合成一組交給模型（輪數兩邊共用 INTEL_SETTINGS 的值）
-        web_mode = switches.current().askai_web_search_mode
-        web_tools = WebSearchTools(
-            settings=WEB_SETTINGS,
-            # 查詢字有群友名字時先只記下來（設定 name_check），跟關鍵字模式同一份名字
-            screen=_member_name_screen(guild, [user.id, *mention_ids]),
-            search=_web_search(model if hermes else None, user.id, ref or trace_id, allow_paid=allow_paid_web),
-        ) if web_mode == "tool" and INTERNET_SEARCH_TOOL in allowed else None
+        web_tools = _web_tools(guild, user.id, mention_ids, model if hermes else None, ref or trace_id,
+                               allowed=allowed, allow_paid=allow_paid_web)
         # 聊天紀錄搜尋（開關 askai_chat_search_mode）：成員名字、頻道名稱由這裡查好交進去（檢索層不認 discord）。
         # 只搜發問者自己看得到的頻道與討論串：bot 看得到全部，但不能替看不到的人轉述
         chat_tools = None
@@ -1864,7 +1972,11 @@ class LLMCommands(commands.Cog):
             return None
         llm_result = llm_task.result()
         if isinstance(llm_result, JobResult):
+            settled = llm_result.cost_complete
             llm_result = self._hermes_result(llm_result, bundle, claude, intel_meta, trace_id)
+            if (tools.deadline is not None and not settled
+                    and (tools.documents is None or tools.documents.can_request_search)):
+                raise openai_outputs.DocumentSearchStopped("上一輪用量尚未確認，已停止查詢，未製檔。")
 
         def shown(query) -> object:
             return query if log_queries else "…"
@@ -1914,9 +2026,16 @@ class LLMCommands(commands.Cog):
             return claude_failure_result(exc.kind or "claude_unavailable", exc.detail, bundle.prompt_record_log,
                                          list(bundle.messages))
         instructions, job_input = hermes_job_input(bundle)
+        budget, seconds = HERMES_SETTINGS.chat_budget_usd, HERMES_SETTINGS.chat_max_seconds
+        if tools.deadline is not None:
+            budget -= claude.spent_usd
+            seconds = tools.deadline - time.monotonic()
+            if budget <= 0 or seconds < 1:
+                return GenerateReplyResult("已達本題查證上限，未製檔。", bundle.prompt_record_log,
+                                           list(bundle.messages), error_kind="document_limit")
         spec = JobSpec(
-            job_id=f"chat-{uuid.uuid4()}", charge=claude.charge, model=model, budget_usd=HERMES_SETTINGS.chat_budget_usd,
-            max_seconds=HERMES_SETTINGS.chat_max_seconds, input=job_input, instructions=instructions,
+            job_id=f"chat-{uuid.uuid4()}", charge=claude.charge, model=model, budget_usd=budget,
+            max_seconds=seconds, input=job_input, instructions=instructions,
             max_output_tokens=claude.max_tokens, wrap_up_at=None, profile=HERMES_SETTINGS.chat_profile,
             model_options={"reasoning_effort": claude.effort}, poll_seconds=HERMES_SETTINGS.chat_poll_seconds,
             tools=plan.runner, tool_names=plan.tool_names, allowed_tools=plan.allowed, log_queries=log_queries)

@@ -72,6 +72,7 @@
   （責任聲明這類擁有者刪不掉的；系統訊息不能回覆），再不行才不帶回覆；後面幾段從前一段指的那則接著找。
 - 回完更新最後活動時間；擁有者開著的串超過上限（照資料庫的最後活動時間算，不看 Discord 的 archived）就封存最久沒動的。
 - 產圖與做檔只看這一輪新收到、還沒回的本人訊息與參考圖，不讀原稿、人物卡或前文，普通對話也不提供做檔工具。
+  查天氣做檔缺地點時，追問送達後只接受同串、同一模型、本人五分鐘內下一則單獨補的地名。重啟後不從歷史還原。
   付費前重查擁有者與選用的模型。附件或做檔單回覆原題，費用在私人串用小字顯示，下一輪不把它當聊天內容。
   非同步做檔仍由交檔處附成品與原稿，回答沒送成功也要放行已開的單。
 
@@ -596,6 +597,10 @@ def _attachment_ids(message) -> tuple[int, ...]:
     return tuple(getattr(a, "id", 0) for a in getattr(message, "attachments", ()))
 
 
+def _location_scope(channel, owner) -> dict[str, Any]:
+    return {"feature": "sponsor_chat", "channel_id": channel.id, "user_id": owner.id}
+
+
 @dataclass
 class _Turn:
     """一串正在跑的那一輪：跑的時候又有新訊息就記一筆，跑完再跑一輪。`sent`：這一輪的回答已經整個送出（之後才出錯
@@ -625,24 +630,35 @@ class ThreadChat:
         self.settings = settings or SponsorSettings()
         self.now = now
         self._turns: dict[int, _Turn] = {}
+        self._locations = outputs.LocationQuestions()
 
     async def handle(self, message) -> None:
         """乾爹串裡的一則訊息（呼叫端已確認是乾爹串）。只理開串的人（bot 自己、別人的話都不是）。"""
+        scope = _location_scope(message.channel, message.author)
+        # 查登記表時可能剛好貼出追問，先記住這則話進來時他還沒看到。
+        running = self._turns.get(message.channel.id)
+        before_reply = running is not None and not running.sent
         try:
             thread = await asyncio.to_thread(self.store.get, message.channel.id)
         except SponsorStoreError as exc:
+            self._locations.discard(**scope)
             logger.warning("乾爹串：查不到 %s 是誰的串，這則不回：%s", message.channel.id, exc)
             return
         if thread is None or message.author.id != thread.owner_id:
+            self._locations.discard(**scope)
             return
         if switches.current().sponsor_chat_mode != "on":
+            self._locations.discard(**scope)
             await message.channel.send(f"-# {PAUSED}")
             return
         if not is_sponsor(message.author):
+            self._locations.discard(**scope)
             await self._lock(message.channel)
             return
         trigger = (message.id, message.content or "", thread.model, _attachment_ids(message))
         turn = self._turns.get(thread.thread_id)
+        if before_reply or (turn is not None and turn.trigger is not None):
+            self._locations.discard(**scope)
         if turn is not None:
             turn.trigger = trigger
             turn.arrived.append(message)
@@ -659,6 +675,7 @@ class ThreadChat:
                     logger.error("乾爹串這一輪出錯 thread=%s：%s: %s", thread.thread_id, type(exc).__name__, exc,
                                  exc_info=True)
                     if not turn.sent:
+                        self._locations.discard(**scope)
                         await self._post_failed(message.channel)
                 if not turn.again:
                     break
@@ -697,16 +714,29 @@ class ThreadChat:
         bot_id = guild.me.id
         last_answer = next((m for m in reversed(history) if _is_answer(m, bot_id)), None)
         plan = None
+        resumed = False
         if trigger:
+            scope = _location_scope(channel, owner)
             message_id, question, selected, original_ids = trigger
             current = next((m for m in reversed(history) if m.author.id == thread.owner_id and m.type in _SPOKEN), None)
             if current and current.id == message_id and current.content == question:
                 changed = original_ids != _attachment_ids(current)
-                plan = outputs.plan_output(question, resolve_model(selected, current=switches.current()),
-                                            attachments=current.attachments)
+                # 事件晚到時，訊息編號仍能辨認他是在追問送出前就講了這句。
+                if (changed or turn.again or current.reference is not None
+                        or (last_answer is not None and message_id < last_answer.id)):
+                    self._locations.discard(**scope)
+                plan = self._locations.plan(question, resolve_model(selected, current=switches.current()),
+                                            attachments=current.attachments, **scope)
+                resumed = plan is not None and plan.question != question
                 if plan and changed:
-                    plan = replace(plan, error="這則訊息的附件已變更，請重新送出。這次沒有扣款。")
+                    plan = replace(plan, error="這則訊息的附件已變更，請重新送出。這次沒有扣款。", needs_location=False)
+            else:
+                self._locations.discard(**scope)
         context, pending = split_history(history, owner_id=thread.owner_id, bot_id=bot_id, include_context=plan is None)
+        # Discord 可能先讓讀串看到插入的問題，之後才送來那一則的事件。合併多則時不把最後一句當付費確認。
+        if resumed and len(pending) > 1:
+            plan = None
+            context, pending = split_history(history, owner_id=thread.owner_id, bot_id=bot_id)
         if not pending:
             return
         # 回覆的對象：這一輪的最後一則；回答途中被刪了從新到舊找還在的，都不在就回覆讀到的最後一則回答，再退回這一輪
@@ -747,11 +777,15 @@ class ThreadChat:
         answered: list[int] = []
         try:
             error = plan.error
-            if not error:
+            ask_location = False
+            if not error or plan.needs_location:
                 if not plan.model:
                     error = outputs.CHOOSE_MODEL
                 elif not message.attachments and image_marker(message):
                     error = outputs.TEXT_ONLY
+                elif plan.needs_location:
+                    ask_location = True
+                    error += "請在 5 分鐘內於本串下一則只回地名，例如「台北市」。收到地名後會使用乾爹額度查資料並做檔。"
             if error:
                 result = outputs.OutputDelivery(public=error)
             else:
@@ -771,6 +805,8 @@ class ThreadChat:
                 posted = await _deliver_files(channel, targets, "附件無法送出，沒有重新製作。" + notes, [])
             answered.extend(sent_ids([posted]))
             turn.sent = True
+            if ask_location and not turn.trigger and answered:
+                self._locations.remember(plan, **_location_scope(channel, owner))
         finally:
             # 即使回答貼不出去也要放行已經交給背景的單，避免它一直等回覆編號。
             docs.finish(answered)

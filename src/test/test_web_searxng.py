@@ -6,6 +6,7 @@
   - 查詢字只進 DEBUG，出錯時只記例外種類（例外常帶含 q= 的網址）：乾爹串、/askai 高階查的字不能進正式 log
   - 直接答案不收 SearXNG 外掛產生的：查詢以 ip 開頭時 self_info 會回主機 IP
   - 天氣第一天不是從 0 點開始就標「剩下時段」，免得被當成整天的高低溫
+  - 逐時預報只列當地首日有溫度的時點，保留原本的每日摘要，不補缺漏或截斷數字
   - 維基摘要（`infoboxes`）收成第一筆結果；別的引擎回同一頁時留下的是摘要那筆
 
 同檔另有 Yahoo 摘要開頭的日期（`YahooDateTests`）、結果頁上標的時間換成日期（`TextDateTests`：中英文的相對時間，
@@ -416,6 +417,7 @@ class DirectAnswerTests(_FakeSearxngTestCase):
 
         self.assertIn("10-09（剩下時段）：9～9°C，fog", line)
         self.assertIn("10-10：10～15°C，clear sky", line)
+        self.assertTrue(line.endswith("；2026-10-09 當地時間逐時氣溫預報（°C，非實測）：23:00=9"))
 
     async def test_weather_answer_becomes_a_short_forecast(self):
         self.fake.extra = {"answers": [WEATHER]}
@@ -427,6 +429,43 @@ class DirectAnswerTests(_FakeSearxngTestCase):
         self.assertIn("10-11：22～22°C，overcast", line)
         self.assertIn("10-12", line)
         self.assertNotIn("10-13", line)                       # 最多 3 天
+        self.assertTrue(line.endswith("；2026-10-10 當地時間逐時氣溫預報（°C，非實測）：00:00=23.5、06:00=27.8、09:00=26"))
+
+    async def test_first_local_day_uses_ordered_forecasts_and_keeps_zero(self):
+        self.fake.extra = {"answers": [{**WEATHER, "forecasts": [
+            forecast("2026-10-11T00:00:00", 8, "clear sky"),
+            forecast("2026-10-10T22:00:00", 0, "cloudy"),
+            forecast("2026-10-10T13:00:00+00:00", -1.5, "fog"),
+        ]}]}
+        (line,) = (await self.fetch(engines="openmeteo")).answers
+
+        self.assertIn("10-10（剩下時段）：-1.5～0°C，fog、cloudy", line)
+        self.assertTrue(line.endswith("；2026-10-10 當地時間逐時氣溫預報（°C，非實測）：21:00=-1.5、22:00=0"))
+
+    async def test_weather_without_timed_temperatures_keeps_only_the_current_reading(self):
+        self.fake.extra = {"answers": [{**WEATHER, "forecasts": [
+            forecast("2026-10-10", 8, "clear sky"), forecast("bad", 4, "fog"),
+            forecast("2026-10-10T01:00:00", None, "cloudy"), forecast("2026-10-10T02:00:00", False, "rain"),
+        ]}]}
+        (line,) = (await self.fetch(engines="openmeteo")).answers
+        self.assertEqual("Taipei 天氣（openmeteo 預報）：現在 23.2°C、partly cloudy、濕度 85%", line)
+
+    async def test_forecast_stops_at_a_complete_temperature_when_space_runs_out(self):
+        self.fake.extra = {"answers": [{**WEATHER, "forecasts": [
+            forecast(f"2026-10-10T{hour:02}:00:00", hour + 0.5, "cloudy") for hour in range(24)
+        ]}]}
+        (whole,) = (await self.fetch(engines="openmeteo")).answers
+        self.assertTrue(whole.endswith("22:00=22.5、23:00=23.5"))
+        self.assertLessEqual(len(whole), searxng._MAX_ANSWER_CHARS)
+
+        # 字數只能放到第二筆的小數點，整筆略過，免得截成另一個溫度。
+        first, _, _ = whole.partition("、01:00=1.5")
+        with mock.patch.object(searxng, "_MAX_ANSWER_CHARS", len(first) + len("、01:00=1.")):
+            (short,) = (await self.fetch(engines="openmeteo")).answers
+        self.assertEqual(first, short)
+        with mock.patch.object(searxng, "_MAX_ANSWER_CHARS", len(first) - 1):
+            (daily,) = (await self.fetch(engines="openmeteo")).answers
+        self.assertTrue(daily.endswith("10-10：0.5～23.5°C，cloudy"))
 
     async def test_plugin_answers_are_left_out(self):
         self.fake.extra = {"answers": [{"engine": "plugin: self_info", "answer": "Your IP is: 1.2.3.4"}]}

@@ -51,6 +51,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -326,7 +327,7 @@ class WebRetrievalOutcome:
     answers: list[str] = field(default_factory=list)
 
 
-#: 一次最多留幾則直接答案、每則最多幾個字（天氣預報整理後約兩三百字）
+#: 一次最多留幾則直接答案、每則最多幾個字（含天氣的逐時預報）
 _MAX_ANSWERS = 3
 _MAX_ANSWER_CHARS = 600
 #: 天氣預報最多整理幾天
@@ -339,7 +340,7 @@ def _value(item: Any) -> Any:
 
 
 def _render_weather(answer: dict[str, Any]) -> str | None:
-    """天氣引擎的答案（現在＋逐時預報）→ 一行：地點（國別）、現在、往後幾天的高低溫與天氣狀況（英文狀況交給模型翻）。
+    """天氣引擎的答案整理成一行，先列地點、現在和每日摘要，後附當地首日的逐時預報。
 
     - 地點帶國別：地名查座標只取同名的第一筆（「Zhongshan」可能是廣東中山），模型才看得出查錯地方
     - 逐時預報的時間是 SearXNG 用它容器的時區產生、沒帶時區（compose 設 TZ=Asia/Taipei），換成當地時間再分天，
@@ -366,28 +367,44 @@ def _render_weather(answer: dict[str, Any]) -> str | None:
         if humidity is not None:
             now += f"、濕度 {humidity}%"
         parts.append(now)
-    days: dict[Any, dict[str, Any]] = {}
+    days: dict[date, list[tuple[datetime, float, str]]] = {}
     for forecast in forecasts:
         temperature = _value(forecast.get("temperature"))
-        try:
-            moment = datetime.fromisoformat(str((forecast.get("datetime") or {}).get("datetime")))
-        except ValueError:
+        stamp = forecast.get("datetime")
+        if not isinstance(stamp, dict) or type(temperature) not in (int, float) or not math.isfinite(temperature):
             continue
-        if not isinstance(temperature, (int, float)):
+        value = stamp.get("datetime")
+        if not isinstance(value, str) or ":" not in value:
+            continue  # 只有日期時不能當作午夜的氣溫
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
             continue
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=APP_TZ)
         local = moment.astimezone(zone)
-        day = days.setdefault(local.date(), {"temps": [], "conditions": [], "first_hour": local.hour})
-        day["temps"].append(temperature)
         condition = forecast.get("condition")
-        if condition and condition not in day["conditions"]:
-            day["conditions"].append(condition)
-    for position, (date, day) in enumerate(list(days.items())[:_WEATHER_DAYS]):
-        label = date.strftime("%m-%d") + ("（剩下時段）" if position == 0 and day["first_hour"] > 0 else "")
-        parts.append(f"{label}：{min(day['temps']):g}～{max(day['temps']):g}°C，{'、'.join(day['conditions'])}")
+        days.setdefault(local.date(), []).append((local, temperature, condition if isinstance(condition, str) else ""))
+    first = min(days, default=None)
+    for day in sorted(days)[:_WEATHER_DAYS]:
+        samples = days[day]
+        samples.sort(key=lambda row: row[0])
+        temperatures = [temp for _, temp, _ in samples]
+        conditions = dict.fromkeys(condition for _, _, condition in samples if condition)
+        label = day.strftime("%m-%d") + ("（剩下時段）" if day == first and samples[0][0].hour > 0 else "")
+        parts.append(f"{label}：{min(temperatures):g}～{max(temperatures):g}°C，{'、'.join(conditions)}")
     engine = answer.get("engine") or "天氣引擎"
-    return f"{location} 天氣（{engine} 預報）：" + "；".join(parts)
+    line = f"{location} 天氣（{engine} 預報）：" + "；".join(parts)
+    if first is not None:
+        # 缺的時段不補值。只放得下半筆時連同分隔符略過，免得溫度被截成另一個數字。
+        prefix = f"；{first.isoformat()} 當地時間逐時氣溫預報（°C，非實測）："
+        for local, temperature, _ in days[first]:
+            point = f"{prefix}{local:%H:%M}={temperature:g}"
+            if len(line) + len(point) > _MAX_ANSWER_CHARS:
+                break
+            line += point
+            prefix = "、"
+    return line
 
 
 def _render_answers(data: dict[str, Any]) -> list[str]:

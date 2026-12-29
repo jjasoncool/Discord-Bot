@@ -3,12 +3,125 @@
 - 明確指定內容和格式才可以繼續，缺資料、得用前文或要多個附件先追問。
 - 指定參考圖或改圖時保留需要附圖的標記，沒說要畫什麼也要追問。
 - 單純詢問做法、引用要求、說不要檔案時，連製作提示都不該出現。
+- 一般主題讓模型決定是否查證。明確要查資料時必查，天氣缺地點先問，私密素材不新增查詢授權。
 - 用本人原文對照解析結果，不叫模型或讀取對話。
 """
 import unittest
 
 import test  # noqa: F401
-from utils.output_intent import OutputIntent, output_intent
+from utils.output_intent import OutputIntent, is_location_reply, output_intent
+
+
+class SearchDocumentTests(unittest.TestCase):
+    """只判斷這則文字是否要求查資料再做檔，實際搜尋和補答期限由入口控管。"""
+
+    def test_weather_search_requires_a_place_before_work_starts(self):
+        for text, fmt in (("抓今天天氣變化做成excel", "xlsx"), ("把今天天氣變化做成 Excel", "xlsx"),
+                          ("查詢明天逐時降雨機率，並做成簡報", "pptx"), ("幫我做一份本週的天氣預報 PDF", "pdf"),
+                          ("請先搜尋今天的氣溫，再整理成 Word", "docx")):
+            with self.subTest(text=text):
+                result = output_intent(text)
+                self.assertEqual(fmt, result.fmt)
+                self.assertTrue(result.needs_search)
+                self.assertFalse(result.auto_search)
+                self.assertTrue(result.needs_location)
+                self.assertTrue(result.ambiguous)
+                self.assertFalse(result.use_context)
+                self.assertIn("地點", result.issue)
+                self.assertEqual(OutputIntent(fmt, needs_search=True), output_intent(text + "\n地點：臺北市"))
+
+    def test_lookup_and_file_request_in_one_message(self):
+        for fmt, prompts in {
+            "xlsx": ("幫我抓台北市今天的逐時天氣變化做成 Excel", "查詢台北市今天天氣，並製作成 Excel",
+                     "幫我把今天台北市 08:00 到 12:00 的氣溫做成 Excel",
+                     "幫我製作 Excel，請上網搜尋台北市氣象資料",
+                     "請先搜尋台北市今天逐時天氣，再整理成 Excel", "做一份台北市今天逐時氣溫變化 Excel",
+                     "請查一下美元兌日圓的匯率並做成試算表", "請做一份近期台積電股價變化 Excel"),
+            "docx": ("請上網查詢阿里山的登山規定，整理成 Word", "請把今天的國際新聞做成 Word",
+                     "做一份阿里山現行入園規定 Word"),
+            "pdf": ("請搜尋博物館開館時間，再幫我製作 PDF", "幫我做一份最新美元匯率 PDF",
+                    "請做一份海生館交通 PDF，請上網查詢班次", "幫我做一份鳴潮最新版本公告 PDF"),
+            "pptx": ("幫我蒐集月球探測的資料，做五頁簡報", "把本週科技新聞整理成簡報",
+                     "幫我做一份鳴潮最新版本簡報", "幫我把鳴潮最新版本做成簡報"),
+        }.items():
+            for text in prompts:
+                with self.subTest(text=text):
+                    self.assertEqual(OutputIntent(fmt, needs_search=True), output_intent(text))
+
+    def test_general_topics_let_the_model_decide_without_requiring_a_search(self):
+        for text, fmt in (
+                ("幫我做一份鳴潮版本更新簡報", "pptx"), ("做一份介紹太陽系的簡報", "pptx"),
+                ("幫我把鳴潮版本更新做成簡報", "pptx"), ("幫我做一份鳴潮 3.1 版本的 8 頁簡報", "pptx"),
+                ("做一份 2026 年世界盃賽程 PDF", "pdf"),
+                ("做一份介紹天氣的簡報", "pptx"), ("做一份今天的活動企劃書，存成 Word", "docx"),
+                ("幫我做一份本週新聞稿 PDF", "pdf"), ("製作候鳥棲地比較 Excel", "xlsx"),
+                ("製作一份關於再生能源的 Word", "docx"), ("做一份冷門樂器 PDF", "pdf")):
+            with self.subTest(text=text):
+                self.assertEqual(OutputIntent(fmt, auto_search=True), output_intent(text))
+
+    def test_supplied_material_and_templates_grant_no_optional_search(self):
+        for text in ("幫我製作 PDF，只用我提供的資料", "製作鳴潮版本簡報，只能依據原文",
+                     "做一份鳴潮最新版本簡報，僅參考我的筆記", "做一份會議紀錄 Word", "製作一份履歷 PDF",
+                     "幫我做一份客戶聯絡名單 PDF", "做一份公司內部規章 Word", "做一份家人病歷 PDF",
+                     "做一份月收支 Excel", "製作餐費與住宿費明細 Excel",
+                     "做一份私人行程表 Word", "幫我做一份含姓名和電話的試算表",
+                     "請把內部簡訊做成 PDF", "幫我把 2026 年薪資明細做成簡報", "把 35 與 42 做成 Excel",
+                     "幫我做一份支出 Excel，早餐五十元", "做一份試算表，甲 45、乙 88",
+                     "製作 PDF，原文是大家午安", "請製作 Word，內容如下：只給朋友看", "製作 PDF，資料是甲和乙",
+                     "製作 Word，照我貼的素材排版", "幫我做機密商務簡報", "幫我做一份僅供離線使用的 PDF",
+                     "做一份 PDF，聯絡人 somebody@example.org", "製作 PDF，網址 https://example.org/",
+                     "做一份 PDF\n第一行文字\n第二行文字", "做一份名片 Word 範本",
+                     "做一份「鳴潮最新版本」簡報", "幫我把清單轉成 PDF", "把材料整理成 Word"):
+            with self.subTest(text=text):
+                intent = output_intent(text)
+                self.assertIsNotNone(intent)
+                self.assertFalse(intent.auto_search)
+                self.assertFalse(intent.needs_search)
+
+    def test_no_automatic_lookup_for_supplied_data_or_images(self):
+        for text, fmt in (
+                ("幫我把早餐 50 元、午餐 100 元做成 Excel", "xlsx"),
+                ("請把今日台北市氣溫 14°C、降雨 30% 做成 Excel", "xlsx"),
+                ("把我提供的數字做成 Excel：今日台積電股價 1200 元", "xlsx"),
+                ("把今天的匯率 1:32.2 做成 Excel", "xlsx"),
+                ("將今天天氣變化 20、24、25 做成 Excel", "xlsx"),
+                ("幫我把今日台積電股價 1234 做成 PDF", "pdf"),
+                ("幫我做一份天氣紀錄空白 Excel 表格", "xlsx"),
+                ("畫一張今天台北下雨的插圖", "image"), ("幫我畫一張最新新聞的海報，輸出 JPG", "jpeg")):
+            with self.subTest(text=text):
+                self.assertEqual(OutputIntent(fmt), output_intent(text))
+
+    def test_no_search_permission_for_discussion_or_ambiguous_orders(self):
+        for text in ("教我怎麼抓今天的氣溫做成 Excel", "請搜尋台北市的天氣", "幫我搜尋 Excel 檔案",
+                     "查詢今天新聞做成 PDF 會扣多少錢？", "請搜尋一張下雨的圖片", "搜尋貓咪，畫一張海報",
+                     "請搜尋天氣，不要做成 Excel", "「查詢台北市天氣，整理成 Excel」",
+                     "幫我做今天的天氣 Excel，不要上網查", "不用搜尋，幫我做一份今天新聞 PDF",
+                     "請做一份今天的新聞 PDF，不聯網", "做一份太陽系簡報，不要上網",
+                     "請製作鳴潮版本簡報，不要去網路上搜尋"):
+            with self.subTest(text=text):
+                self.assertIsNone(output_intent(text))
+        for text in ("把剛剛查到的台北市天氣做成 Excel", "請搜尋上面提到的地點，整理成 Excel",
+                     "查今天天氣做成 Excel 和 PDF", "抓今天天氣做成 Excel，加入公式", "請搜尋資料做成 Word"):
+            with self.subTest(text=text):
+                intent = output_intent(text)
+                self.assertTrue(intent.ambiguous)
+                self.assertFalse(intent.needs_location)
+                self.assertFalse(intent.needs_search)
+                self.assertFalse(intent.auto_search)
+
+    def test_only_short_place_names_can_answer_the_location_question(self):
+        for place in ("台北", "臺北市", "新北市板橋區", "桃園市中壢區", "高雄", "屏東縣恆春鎮", "台中市。",
+                      "香港", "日本東京", "Taipei", "New Taipei City", " Tokyo "):
+            with self.subTest(place=place):
+                self.assertTrue(is_location_reply(place))
+                self.assertEqual(OutputIntent("xlsx", needs_search=True),
+                                 output_intent("抓今天天氣變化做成excel\n地點：" + place))
+        for text in ("", "好的", "好啊", "謝謝", "不要了", "不用", "都可以", "取消", "喔", "明天", "我這裡", "附近",
+                     "我在台北", "要哪個城市", "我想去台北市", "台北嗎？", "台北市可以嗎", "台北市，順便做 PDF",
+                     "台北哪一區", "台北市新北市", "台北市有哪些區",
+                     "天氣", "股市", "測試區", "台北\n幫我查", "台北<script>", "hi", "OK", "hello", "yes", "123"):
+            with self.subTest(text=text):
+                self.assertFalse(is_location_reply(text))
 
 
 class OutputIntentTests(unittest.TestCase):
@@ -86,13 +199,13 @@ class OutputIntentTests(unittest.TestCase):
         for expected, prompts in {
             OutputIntent("image"): ["幫我畫一張星空下的城市", "可以幫我畫一隻貓嗎？", "請生成一張山城夜景圖",
                       "幫我產生一張夕陽照在海上", "請幫我畫鹽田，不要加文字", "幫我做一張春節海報"],
-            OutputIntent("docx"): ["幫我做一份活動企劃書，格式用 Word",
-                      "請將這次活動流程表轉成 .docx"],
-            OutputIntent("pdf"): ["幫我整理一份觀星清單 PDF", "幫我製作一份 ＰＤＦ 檔，介紹太陽系",
-                      "把如下內容整理成 PDF：開場、抽獎、閉幕",
+            OutputIntent("docx", auto_search=True): ["幫我做一份活動企劃書，格式用 Word"],
+            OutputIntent("docx"): ["請將這次活動流程表轉成 .docx"],
+            OutputIntent("pdf", auto_search=True): ["幫我整理一份觀星清單 PDF", "幫我製作一份 ＰＤＦ 檔，介紹太陽系"],
+            OutputIntent("pdf"): ["把如下內容整理成 PDF：開場、抽獎、閉幕",
                     "請製作一頁繁體中文 PDF，標題「海邊觀星清單」，列出三項並用短句解釋：紅光手電筒、保暖外套、星圖。白底深藍字。不要加連結。",
                     "做一份「Excel 入門」的 PDF", "幫我把行程整理成 PDF：早上去台北，下午去基隆"],
-            OutputIntent("pptx"): ["幫我做五頁介紹太陽系的簡報", "製作 PPT 介紹木星", "請做三頁夏季活動投影片"],
+            OutputIntent("pptx", auto_search=True): ["幫我做五頁介紹太陽系的簡報", "製作 PPT 介紹木星", "請做三頁夏季活動投影片"],
             OutputIntent("xlsx"): ["幫我製作月收支 Excel 表格", "請把早餐 50 元、午餐 100 元製成試算表"],
         }.items():
             for text in prompts:
@@ -150,13 +263,13 @@ class OutputIntentTests(unittest.TestCase):
                      "幫我畫一張圖但不要輸出 JPG", "畫一張貓，不要 JPG", "請畫海景，請勿用 WebP"):
             with self.subTest(text=text):
                 self.assertIsNone(output_intent(text))
-        for text, fmt, _ in (("幫我把 CSV 名單轉成 Excel", "xlsx", False),
+        for text, fmt, auto in (("幫我把 CSV 名單轉成 Excel", "xlsx", False),
                                 ("請做一份 PDF 介紹 CSV 格式", "pdf", True), ("請幫我做一份「EPUB 入門」的簡報", "pptx", False),
                                 ("幫我畫一張標題是「JPG」的海報", "image", False), ("請製作一份 PDF，內容是 JPEG 格式", "pdf", False),
                                 ("幫我做一張影片宣傳海報", "image", False), ("幫我畫一張貓，存成 .png", "image", False),
                                 ("幫我製作一份關於 CSV 與 JSON 的 PPT", "pptx", True)):
             with self.subTest(text=text):
-                self.assertEqual(OutputIntent(fmt), output_intent(text))
+                self.assertEqual(OutputIntent(fmt, auto_search=auto), output_intent(text))
 
     def test_converting_an_existing_image_is_not_permission_to_generate_one(self):
         for text, fmt in (("把 .jpg 圖片轉成 PNG", "image"), ("幫我把 WebP 轉換成 .JPEG 檔", "jpeg"),
