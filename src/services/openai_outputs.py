@@ -1,12 +1,12 @@
 """乾爹串和 /askai 共用附件需求判斷、工具授權與交付結果。
 
-服務層由 commands.llm_commands 呼叫，依賴 claude_usage 的共用帳本與兩種專用端點。
+服務層由 commands.llm_commands 呼叫，依賴 claude_usage 的共用帳本與 Responses API。
 
 - offers 查詢可選的輸出格式、模型與價格，送出前要再查一次。
 - plan_output 在排隊前檢查本人這次的文字。LocationQuestions 只接同一筆地點追問。
 - AttachmentTool 在原本確認製檔的工作中接受一次搜尋規劃或一份製檔單。search_document 只查本題公開資料。
 - generate 只接這次的文字和改圖時的一張參考圖，PDF 直接排版本輪 GPT 的稿件。
-- OutputClient 和 trusted_usage 供 openai_images、openai_documents 使用，限制回應大小、核對用量。
+- native_request、OutputClient 和 trusted_usage 供產圖與製檔共用，限制一次工具呼叫、回應大小與用量。
 
 只用乾爹工作區，不讓聊天工具指定網址或觸發付費。付費請求不重送，
 上游可能已執行但用量不明時照預扣估列，避免漏帳。
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -25,8 +26,8 @@ from typing import Any, Awaitable, Callable, Sequence
 
 import aiohttp
 
-from llm.client.tool_calls import ToolArgumentError, parse_arguments
-from llm.prompt.answer_line import json_value
+from llm.client.tool_calls import ToolArgumentError, has_tool_call_text, parse_arguments
+from llm.prompt.answer_line import has_thinking, json_value
 from llm.retrievers.web.searxng import url_key
 from llm.retrievers.web.tools import WEB_SEARCH_TOOL, WebSearchTools
 from services import claude_usage as usage
@@ -421,6 +422,40 @@ class GeneratedOutput:
     filename: str = ""
     error: str = ""
     tool_usd: float = 0.0
+    # Responses 分別回報主模型和圖片工具的用量，兩段使用同一筆預扣。
+    main_part: usage.UsagePart | None = None
+    answer: str = field(default="", repr=False)
+
+
+def public_answer(text: str) -> str:
+    """附件的回答只取簡短說明。費用、來源、工具路徑不由模型貼到頻道。"""
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    if (len(text) > 900 or has_thinking(text.casefold()) or has_tool_call_text(text)
+            or text.startswith(("{", "[", "```"))
+            or any(marker in text.casefold() for marker in (
+                "://", "www.", "sandbox:", "/mnt/", "data:", "base64,", "discord.gg/",
+                "額度", "預扣", "us$", "乾爹餘額", DOCUMENT_TOOL_NAME))):
+        return ""
+    return text
+
+
+def native_answer(output: list[dict], tool: dict) -> str:
+    """只讀工具執行後的最終回答。缺文字時仍可交付已驗過的成品。"""
+    messages = [item for item in output[output.index(tool) + 1:] if item.get("type") == "message"]
+    if not messages:
+        return ""
+    last = messages[-1]
+    parts = last.get("content")
+    if (last.get("role") != "assistant" or last.get("status") != "completed" or not isinstance(parts, list)
+            or not all(isinstance(p, dict) and p.get("type") == "output_text"
+                       and isinstance(p.get("text"), str) for p in parts)):
+        return ""
+    text = "".join(p["text"] for p in parts).strip()
+    for fmt in FORMATS:
+        text = text.removesuffix(f"[下載文件](sandbox:/mnt/data/document.{fmt})").rstrip()
+    return public_answer(text)
 
 
 def trusted_usage(model: str, usage: object) -> usage.UsagePart | None:
@@ -462,7 +497,7 @@ class OutputClient:
         self.safety_id = hashlib.sha256(f"askai:{user_id}".encode()).hexdigest()
 
     async def post_json(self, path: str, body: dict[str, Any], *, cap: int) -> dict[str, Any]:
-        if path not in ("/v1/responses", "/v1/images/generations", "/v1/images/edits"):
+        if path != "/v1/responses":
             raise ValueError("不支援的生成端點")
         async with self.session.post(self.base + path, json=body, allow_redirects=False) as response:
             if response.status >= 300:
@@ -526,25 +561,61 @@ class OutputClient:
         logger.warning("OpenAI 暫存容器未能清除，等待服務端到期回收")
 
 
+def native_request(client: OutputClient, *, model: str, instructions: str, prompt: str, tool: dict,
+                   max_tokens: int, reference: bytes | None = None) -> dict[str, Any]:
+    """由 bot 組裝單一授權工具。聊天歷史、Hermes 和使用者均不能指定其他工具或遠端檔案。"""
+    kind = tool.get("type")
+    if kind not in ("image_generation", "code_interpreter"):
+        raise ValueError("未授權的附件工具")
+    body: dict[str, Any] = {
+        "model": model, "instructions": instructions, "input": prompt,
+        "tools": [tool], "tool_choice": {"type": kind}, "max_tool_calls": 1, "parallel_tool_calls": False,
+        "max_output_tokens": max_tokens, "reasoning": {"effort": "low"}, "safety_identifier": client.safety_id,
+        "store": False, "stream": False, "service_tier": "default", "prompt_cache_options": {"mode": "explicit"},
+    }
+    if reference is not None:
+        if not reference or kind != "image_generation":
+            raise ValueError("參考圖只能用在改圖")
+        body["input"] = [{"role": "user", "content": [
+            {"type": "input_text", "text": prompt},
+            {"type": "input_image", "image_url": "data:image/jpeg;base64," + base64.b64encode(reference).decode("ascii")},
+        ]}]
+    return body
+
+
 @dataclass(frozen=True)
 class Offer:
     fmt: str
     model: str
     price: ClaudeModelPrice
+    main_model: str = ""
+    main_price: ClaudeModelPrice | None = None
+
+    @property
+    def prices(self) -> dict[str, ClaudeModelPrice]:
+        prices = {self.model: self.price}
+        if self.main_price is not None:
+            prices[self.main_model] = self.main_price
+        return prices
 
     def estimate(self, prompt: str, *, with_reference: bool = False) -> float:
         from services import openai_documents as docs, openai_images
 
         if self.fmt == "pdf":
             return 0.0  # 稿件已計入這一輪 Hermes 的用量。
-        # 一個 UTF-8 位元組最多一個輸入 token，文件還包含規則和一次工具往返。
+        # 加上工具宣告、指令和提示改寫的餘裕。實際用量由主模型、工具分開回報。
         image = self.fmt in IMAGE_FORMATS
-        incoming = len(prompt.encode()) + (256 if image else 4096)
+        incoming = len(prompt.encode()) + 4096
         outgoing = openai_images.MAX_OUTPUT_TOKENS if image else docs.MAX_OUTPUT_TOKENS
         image_tokens = openai_images.REFERENCE_TOKENS if with_reference else 0
-        tokens = usage.estimate_usd(self.model, {self.model: self.price}, input_tokens=incoming + image_tokens,
+        tokens = usage.estimate_usd(self.model, self.prices, input_tokens=incoming + image_tokens,
                                     image_input_tokens=image_tokens, max_tokens=outgoing)
-        return round(tokens + (0 if image else docs.CONTAINER_USD), 6)
+        if image:
+            # 主模型也會看這一張參考圖。圖片工具另收改寫後提示與圖像的費用。
+            main = usage.estimate_usd(self.main_model, self.prices, input_tokens=incoming + image_tokens,
+                                      max_tokens=openai_images.MAIN_OUTPUT_TOKENS)
+            return round(tokens + main, 6)
+        return round(tokens + docs.CONTAINER_USD, 6)
 
 
 def offers(audience: str, premium: str | None, *, feature: str = "askai_premium") -> dict[str, Offer]:
@@ -569,7 +640,8 @@ def offers(audience: str, premium: str | None, *, feature: str = "askai_premium"
         if fmt == "image":
             if catalog is None or outputs.image_model in catalog:
                 for image_fmt in IMAGE_FORMATS:
-                    result[image_fmt] = Offer(image_fmt, outputs.image_model, outputs.image_price)
+                    result[image_fmt] = Offer(image_fmt, outputs.image_model, outputs.image_price,
+                                              premium, config.models[premium])
         else:
             result[fmt] = Offer(fmt, premium, config.models[premium])
     return result
@@ -577,25 +649,26 @@ def offers(audience: str, premium: str | None, *, feature: str = "askai_premium"
 
 @dataclass(frozen=True)
 class Result:
-    """公開只送 output 裡的檔案；private 包括用量及失敗原因，只能給本人。"""
+    """公開只送 output 裡的回答與檔案；private 包括用量及失敗原因，只能給本人。"""
 
     private: list[str]
     output: GeneratedOutput | None = None
 
 
 async def _request(offer: Offer, key: str, user_id: int, prompt: str, limit: int,
-                   reference: bytes | None = None) -> GeneratedOutput:
+                   reference: bytes | None = None, *, public_reply: bool = False,
+                   identify: bool = False) -> GeneratedOutput:
     from services import openai_documents, openai_images
 
     timeout = aiohttp.ClientTimeout(total=300, sock_connect=15)
     async with aiohttp.ClientSession(timeout=timeout, headers={"Authorization": f"Bearer {key}"}) as session:
         client = OutputClient(session, HermesSettings().openai_upstream, user_id)
         if offer.fmt in IMAGE_FORMATS:
-            return await openai_images.generate_image(client, model=offer.model, prompt=prompt,
+            return await openai_images.generate_image(client, model=offer.model, premium=offer.main_model, prompt=prompt,
                                                        output_format=IMAGE_FORMATS[offer.fmt], limit=limit,
-                                                       reference=reference)
+                                                       reference=reference, public_reply=public_reply, identify=identify)
         return await openai_documents.generate_document(client, model=offer.model, prompt=prompt, fmt=offer.fmt,
-                                                         limit=limit)
+                                                         limit=limit, public_reply=public_reply)
 
 
 async def _finish(ledger: usage.ClaudeLedger, reservation: usage.Reservation, output: GeneratedOutput) -> Result:
@@ -609,7 +682,8 @@ async def _finish(ledger: usage.ClaudeLedger, reservation: usage.Reservation, ou
                 settled = estimated[0]
         else:
             billed = replace(reservation, openai_tool_usd=output.tool_usd)
-            settled = await ledger.asettle(billed, [output.part])
+            parts = [output.main_part] if output.main_part is not None else []
+            settled = await ledger.asettle(billed, [*parts, output.part])
     except usage.LedgerError:
         logger.error("OpenAI 附件結算失敗，保留預扣 reservation=%s", reservation.id)
     if settled is None:
@@ -623,8 +697,8 @@ async def _finish(ledger: usage.ClaudeLedger, reservation: usage.Reservation, ou
 
 async def generate(offer: Offer, *, audience: str, premium: str | None, user_id: int, ref: str, prompt: str,
                    limit: int, feature: str = "askai_premium", draft: str = "", reference: bytes | None = None,
-                   authorize: Callable[[], Awaitable[bool]] | None = None,
-                   evidence: DocumentEvidence | None = None) -> Result:
+                   authorize: Callable[[], Awaitable[bool]],
+                   evidence: DocumentEvidence | None = None, identify: bool = False) -> Result:
     """輪到這一題才預扣。排隊期間改了授權、價目、模型或開關就停下，不自動換供應商。"""
     if not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS or limit <= 0:
         return Result([f"請填 1 到 {MAX_PROMPT_CHARS} 字的文字描述，並確認這裡可以附加檔案。"])
@@ -633,7 +707,7 @@ async def generate(offer: Offer, *, audience: str, premium: str | None, user_id:
     if reference is not None and (not reference or offer.fmt not in IMAGE_FORMATS or not offer.price.image_input):
         return Result(["無法確認參考圖或圖片輸入單價，這次沒有送出。"])
     if offer.fmt == "pdf":
-        if authorize is not None and not await authorize():
+        if not await authorize():
             return Result(["資格或模型已變更，已停止製作 PDF。"])
         if not draft or draft == prompt.strip():
             return Result(["沒有收到完整的 PDF 稿件，已停止製作。"])
@@ -658,14 +732,19 @@ async def generate(offer: Offer, *, audience: str, premium: str | None, user_id:
         return Result([f"{exc.describe()}，這次需要預扣 US${estimate:.4f}，沒有送出。"])
     except usage.LedgerError:
         return Result(["暫時無法確認乾爹額度，沒有送出。"])
-    reservation = replace(reserved, openai_price={offer.model: offer.price})
+    reservation = replace(reserved, openai_price=offer.prices)
     dispatched = False
     try:
-        if (not key or (authorize is not None and not await authorize())
+        if (not key or not await authorize()
                 or offers(audience, premium, feature=feature).get(offer.fmt) != offer):
             raise _Rejected("OpenAI 輸出設定已變動，請重新選擇。")
         dispatched = True
-        output = await _request(offer, key, user_id, prompt, limit, reference=reference)
+        logger.info("OpenAI 附件送出 reservation=%s feature=%s model=%s fmt=%s reference=%s",
+                    reserved.id, feature, premium, offer.fmt, reference is not None)
+        output = await _request(offer, key, user_id, prompt, limit, reference=reference,
+                                public_reply=feature == "askai_premium", identify=identify)
+        logger.info("OpenAI 附件回應 reservation=%s fmt=%s bytes=%d usage=%s",
+                    reserved.id, offer.fmt, len(output.data), output.part is not None)
         if output.part is None:
             openai_problem("usage", usage.SPONSOR)
         else:

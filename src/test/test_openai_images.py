@@ -1,9 +1,10 @@
 """驗證 `services.openai_images.generate_image` 只交付一張指定格式的完整靜態圖。
 
 守的底線
-  - 一次請求限一張，保留安全審核，尺寸與品質要符合預扣估算。
+  - 指定一次產圖工具，保留安全審核，尺寸與品質要符合預扣估算。
+  - 拒絕、產圖中斷或回傳多張圖時不交付，不重送請求。
   - 不採用外部網址或供應商給的檔名，壞檔與超過上限的圖不交付。
-  - 檔案不能交付仍要回報可信用量，缺用量時留給共用帳本按預扣結算。
+  - 即使無法交付也要保留主模型與圖片用量。缺任一段就交給共用帳本按預扣結算。
 
 模擬 HTTP 回應，圖片在記憶體內用 Pillow 編碼與解碼。
 """
@@ -20,6 +21,9 @@ from services import openai_images
 from services.claude_usage import UsagePart
 
 _MODEL = "gpt-image-test"
+_MAIN = "gpt-test"
+_MAIN_USAGE = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+_MAIN_PART = UsagePart(_MAIN, input_tokens=100, output_tokens=10)
 _USAGE = {"input_tokens": 9, "output_tokens": 1449, "total_tokens": 1458,
           "input_tokens_details": {"text_tokens": 9, "image_tokens": 0}}
 _PART = UsagePart(_MODEL, input_tokens=9, output_tokens=1449)
@@ -32,7 +36,12 @@ def _picture(size=(1024, 1024), fmt="PNG", **kwargs):
 
 
 def _entry(data):
-    return {"b64_json": base64.b64encode(data).decode("ascii"), "filename": "../../任意名稱.png"}
+    return {"type": "image_generation_call", "status": "completed",
+            "result": base64.b64encode(data).decode("ascii"), "filename": "../../任意名稱.png"}
+
+
+def _response(entries, *, usage=_USAGE, main_usage=_MAIN_USAGE, status="completed"):
+    return {"status": status, "output": entries, "usage": main_usage, "tool_usage": {"image_gen": usage}}
 
 
 class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
@@ -40,22 +49,91 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
     def setUpClass(cls):
         cls.png = _picture()
 
-    async def generate(self, entries, *, limit=8_000_000, usage=_USAGE, **kwargs):
-        self.post = AsyncMock(return_value={"data": entries, "usage": usage})
+    async def generate(self, entries, *, limit=8_000_000, usage=_USAGE, main_usage=_MAIN_USAGE,
+                       status="completed", **kwargs):
+        self.post = AsyncMock(return_value=_response(entries, usage=usage, main_usage=main_usage, status=status))
         client = SimpleNamespace(post_json=self.post, safety_id="anonymous")
-        return await openai_images.generate_image(client, model=_MODEL, prompt="畫一朵花", limit=limit, **kwargs)
+        return await openai_images.generate_image(client, model=_MODEL, premium=_MAIN, prompt="畫一朵花",
+                                                   limit=limit, **kwargs)
 
     async def test_single_image_matches_estimate_and_preserves_original_file(self):
         result = await self.generate([_entry(self.png)], limit=len(self.png))
         self.post.assert_awaited_once()
         path, body = self.post.await_args.args
-        self.assertEqual("/v1/images/generations", path)
-        self.assertEqual({"model": _MODEL, "prompt": "畫一朵花", "safety_identifier": "anonymous",
-                          "moderation": "auto", "size": "1024x1024", "n": 1, "quality": "medium",
-                          "output_format": "png"}, body)
+        self.assertEqual("/v1/responses", path)
+        self.assertEqual((_MAIN, "畫一朵花", "anonymous"), (body["model"], body["input"], body["safety_identifier"]))
+        self.assertEqual([{"type": "image_generation", "action": "generate", "model": _MODEL,
+                           "moderation": "auto", "size": "1024x1024", "quality": "medium",
+                           "output_format": "png"}], body["tools"])
+        self.assertEqual({"type": "image_generation"}, body["tool_choice"])
+        self.assertEqual((1, openai_images.MAIN_OUTPUT_TOKENS), (body["max_tool_calls"], body["max_output_tokens"]))
+        self.assertFalse(body["parallel_tool_calls"])
+        self.assertFalse(body["store"])
+        self.assertFalse(body["stream"])
+        self.assertNotIn("previous_response_id", body)
+        self.assertNotIn("conversation", body)
         self.assertLessEqual(self.post.await_args.kwargs["cap"], 12 * 1024 * 1024)
         self.assertGreaterEqual(openai_images.MAX_OUTPUT_TOKENS, _PART.output_tokens)
+        self.assertEqual(_MAIN_PART, result.main_part)
         self.assertEqual((_PART, self.png, "askai.png", ""), (result.part, result.data, result.filename, result.error))
+
+    async def test_only_public_edits_ask_for_and_return_the_identification_with_the_picture(self):
+        text = "可辨識為藍鯨，保留了鯨尾並把背景換成海灘。"
+        message = {"type": "message", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": text}]}
+        usage = {**_USAGE, "input_tokens_details": {"text_tokens": 5, "image_tokens": 4}}
+        for public, identify in ((True, True), (True, False), (False, True)):
+            with self.subTest(public=public, identify=identify):
+                result = await self.generate([_entry(self.png), message], reference=_picture(fmt="JPEG"),
+                                             usage=usage, public_reply=public, identify=identify)
+                self.post.assert_awaited_once()
+                body = self.post.await_args.args[1]
+                self.assertEqual(("edit", 1), (body["tools"][0]["action"], body["max_tool_calls"]))
+                self.assertEqual(public and identify, "先辨識" in body["instructions"])
+                self.assertEqual(not public, "不要另外回傳文字" in body["instructions"])
+                self.assertEqual((text if public else "", self.png), (result.answer, result.data))
+                self.assertEqual((_MAIN_PART, 4), (result.main_part, result.part.image_input_tokens))
+
+    async def test_missing_caption_keeps_a_valid_image_but_a_bad_image_never_releases_a_caption(self):
+        message = {"type": "message", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": "回覆"}]}
+        for data, entries in ((self.png, [message, _entry(self.png)]), (b"", [_entry(b"bad"), message])):
+            with self.subTest(valid=bool(data)):
+                result = await self.generate(entries, public_reply=True)
+                self.post.assert_awaited_once()
+                self.assertEqual((data, "", _MAIN_PART, _PART),
+                                 (result.data, result.answer, result.main_part, result.part))
+
+    async def test_refusal_without_a_tool_call_charges_only_the_main_model(self):
+        refusal = {"type": "message", "role": "assistant", "status": "completed",
+                   "content": [{"type": "refusal", "refusal": "private"}]}
+        result = await self.generate([refusal], usage=None)
+        self.assertEqual((_MAIN_PART, None, b""), (result.part, result.main_part, result.data))
+        self.assertIn("拒絕", result.error)
+        self.assertNotIn("private", result.error)
+        self.post.assert_awaited_once()
+        unused = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        result = await self.generate([refusal], usage=unused)
+        self.assertEqual((_MAIN_PART, None, b""), (result.part, result.main_part, result.data))
+        # 即使工具回應裡已有圖片，最後的拒絕仍要生效。
+        result = await self.generate([_entry(self.png), refusal])
+        self.assertEqual((_PART, _MAIN_PART, b""), (result.part, result.main_part, result.data))
+        self.assertIn("拒絕", result.error)
+        self.post.assert_awaited_once()
+
+    async def test_incomplete_or_extra_tool_result_cannot_release_valid_bytes(self):
+        image = _entry(self.png)
+        for status, entries in (
+            ("incomplete", [image]), ("completed", [dict(image, status="failed")]),
+            ("completed", [dict(image, error={"code": "moderation_blocked"})]),
+            ("completed", [image, {"type": "function_call"}]),
+            ("completed", [image, {"type": "message", "role": "assistant", "status": "incomplete"}]),
+        ):
+            with self.subTest(status=status, types=[e["type"] for e in entries]):
+                result = await self.generate(entries, status=status)
+                self.assertEqual((_PART, _MAIN_PART, b""), (result.part, result.main_part, result.data))
+                self.assertTrue(result.error)
+                self.post.assert_awaited_once()
 
     async def test_bad_file_or_unexpected_response_retains_usage(self):
         animated = _picture(save_all=True, append_images=[Image.new("RGB", (1024, 1024), "blue")])
@@ -64,7 +142,7 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
         wrong_crc = self.png[:crc] + bytes([self.png[crc] ^ 1]) + self.png[crc + 1:]
         cases = {
             "空": [], "非物件": [None], "網址": [{"url": "https://example.invalid/image.png"}],
-            "多張": [_entry(self.png), _entry(self.png)], "不合法編碼": [{"b64_json": "!" + _entry(self.png)["b64_json"]}],
+            "多張": [_entry(self.png), _entry(self.png)], "不合法編碼": [dict(_entry(self.png), result="!!!!")],
             "網頁": [_entry(b"<html>")], "截斷": [_entry(self.png[:-1])], "校驗失敗": [_entry(wrong_crc)],
             "尺寸錯誤": [_entry(_picture((512, 512)))], "格式錯誤": [_entry(_picture(fmt="JPEG"))],
             "動畫": [_entry(animated)],
@@ -73,6 +151,7 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(case=case):
                 result = await self.generate(entries)
                 self.assertEqual((_PART, b"", ""), (result.part, result.data, result.filename))
+                self.assertEqual(_MAIN_PART, result.main_part)
                 self.assertTrue(result.error)
                 self.post.assert_awaited_once()
 
@@ -82,7 +161,7 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
                 data = _picture(fmt=fmt.upper())
                 result = await self.generate([_entry(data)], output_format=fmt, limit=len(data))
                 self.post.assert_awaited_once()
-                self.assertEqual(fmt, self.post.await_args.args[1]["output_format"])
+                self.assertEqual(fmt, self.post.await_args.args[1]["tools"][0]["output_format"])
                 self.assertEqual((_PART, data, f"askai.{ext}", ""),
                                  (result.part, result.data, result.filename, result.error))
                 for bad in (data[:-1], data + b"oops", self.png, _picture((512, 512), fmt.upper())):
@@ -100,6 +179,9 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
     async def test_unapproved_format_never_sent(self):
         with self.assertRaises(ValueError):
             await self.generate([], output_format="svg")
+        self.post.assert_not_awaited()
+        with self.assertRaises(ValueError):
+            await self.generate([], reference=b"")
         self.post.assert_not_awaited()
 
     async def test_static_reference_only_strips_metadata_and_caps_dimensions(self):
@@ -133,6 +215,24 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(result.part)
                 self.assertEqual(self.png, result.data)
 
+    async def test_edit_uses_only_current_image_and_separates_text_and_image_cache(self):
+        reference = _picture(fmt="JPEG")
+        usage = {**_USAGE, "input_tokens_details": {"text_tokens": 5, "image_tokens": 4},
+                 "cached_tokens": 5, "cached_tokens_details": {"cached_text_tokens": 2, "cached_image_tokens": 3}}
+        result = await self.generate([_entry(self.png)], reference=reference, usage=usage)
+        self.post.assert_awaited_once()
+        body = self.post.await_args.args[1]
+        self.assertEqual("edit", body["tools"][0]["action"])
+        self.assertEqual([{"role": "user", "content": [
+            {"type": "input_text", "text": "畫一朵花"},
+            {"type": "input_image", "image_url": "data:image/jpeg;base64," + base64.b64encode(reference).decode()},
+        ]}], body["input"])
+        # 尚未設定快取圖片單價，不能將圖片一起套用文字快取折扣。
+        self.assertEqual(UsagePart(_MODEL, input_tokens=7, image_input_tokens=4, cache_read_tokens=2,
+                                   output_tokens=1449), result.part)
+        self.assertEqual(_MAIN_PART, result.main_part)
+        self.assertEqual(self.png, result.data)
+
     async def test_upload_limit_counts_decoded_bytes(self):
         for limit in (1, len(self.png) - 1):
             with self.subTest(limit=limit):
@@ -144,8 +244,16 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_or_mismatched_usage_is_not_charged_as_text_only(self):
         for usage in (None, {}, {"input_tokens": 9, "output_tokens": 0},
                       {**_USAGE, "input_tokens_details": {"text_tokens": 8, "image_tokens": 1}},
+                      {**_USAGE, "cached_tokens_details": {"cached_text_tokens": 10}},
+                      {**_USAGE, "cached_tokens": True},
+                      {**_USAGE, "input_tokens_details": {"cached_tokens": 1}},
                       {**_USAGE, "input_tokens_details": {"text_tokens": 7}}):
             with self.subTest(usage=usage):
                 result = await self.generate([_entry(self.png)], usage=usage)
+                self.assertIsNone(result.part)
+                self.assertEqual(self.png, result.data)
+        for main_usage in (None, {}, {**_MAIN_USAGE, "total_tokens": 1}):
+            with self.subTest(main_usage=main_usage):
+                result = await self.generate([_entry(self.png)], main_usage=main_usage)
                 self.assertIsNone(result.part)
                 self.assertEqual(self.png, result.data)

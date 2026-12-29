@@ -1391,8 +1391,8 @@ def _find_trade_thread_reads(path: Path) -> list[int]:
     return sorted(found)
 
 
-def _string_mentions(filename: str):
-    """找自己指到某個資料檔的字串（說明文字 docstring 提到檔名不算）。網址或路徑寫在字串裡，
+def _string_mentions(*needles: str):
+    """找指向特定檔案或工具的字串（說明文字 docstring 不算）。網址或路徑寫在字串裡，
     regex 規則看不到（字串會被遮掉），所以走 AST。"""
     def finder(path: Path) -> list[int]:
         tree = _parse(path)
@@ -1404,7 +1404,7 @@ def _string_mentions(filename: str):
         return sorted({
             node.lineno for node in ast.walk(tree)
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings
-            and filename in node.value
+            and any(needle in node.value for needle in needles)
         })
     return finder
 
@@ -1943,10 +1943,10 @@ RULES = [
         allowed={"utils/office_document.py"},
     ),
     Rule(
-        name="OpenAI 產圖與改圖的專用端點",
-        finder=_string_mentions("/v1/images/"),
-        canonical="services.openai_outputs.generate（共用預扣、結算、連線和附件限制）",
-        allowed={"services/openai_outputs.py", "services/openai_images.py"},
+        name="OpenAI 原生產圖與製檔工具",
+        finder=_string_mentions("/v1/images/", "image_generation", "code_interpreter"),
+        canonical="services.openai_outputs.native_request（單一授權工具、共用預扣與結算）",
+        allowed={"services/openai_outputs.py", "services/openai_images.py", "services/openai_documents.py"},
     ),
     Rule(
         name="OpenAI 做檔的容器存取",

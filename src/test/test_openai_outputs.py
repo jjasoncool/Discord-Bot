@@ -79,7 +79,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def generate(self, offer=None):
         return await outputs.generate(offer or self.image, audience="sponsor", premium=SOL, user_id=12000,
-                                      ref="ask-9001", prompt="晴天", limit=500000)
+                                      ref="ask-9001", prompt="晴天", limit=500000, authorize=mock.AsyncMock(return_value=True))
 
     async def server(self, handler):
         app = web.Application()
@@ -563,16 +563,18 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         await self._check_worker_image("請畫一張晴天海景 WebP", "webp", "webp", "webp")
 
     async def test_reference_reaches_only_the_edit_endpoint_after_confirmation(self):
-        from test.test_openai_images import _entry, _picture
+        from test.test_openai_images import _entry, _picture, _response
         calls = []
         image = SimpleNamespace(filename="private.png", url="https://cdn.discordapp.com/attachments/1/2/private.png?ex=secret")
         question = "請參考這張圖，畫一張紅色幾何圖，存成 JPG"
 
         async def handler(request):
             calls.append((request.path, await request.json()))
-            return web.json_response({"data": [_entry(_picture(fmt="JPEG"))], "usage": {
+            reply = {"type": "message", "role": "assistant", "status": "completed",
+                     "content": [{"type": "output_text", "text": "保留原本的短髮，衣服換成紅色。"}]}
+            return web.json_response(_response([_entry(_picture(fmt="JPEG")), reply], usage={
                 "input_tokens": 109, "input_tokens_details": {"image_tokens": 100, "text_tokens": 9},
-                "output_tokens": 1449}})
+                "output_tokens": 1449}))
 
         async def ask(spec):
             self.assertFalse(spec.log_queries)
@@ -592,22 +594,25 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
         self.assertEqual(1, len(calls))
         path, body = calls[0]
-        self.assertEqual(("/v1/images/edits", "jpeg", question, 1, False),
-                         (path, body["output_format"], body["prompt"], body["n"], body["store"]))
+        (tool,) = body["tools"]
+        (message,) = body["input"]
+        prompt, ref = message["content"]
+        self.assertEqual(("/v1/responses", SOL, "edit", "jpeg", question, 1, False),
+                         (path, body["model"], tool["action"], tool["output_format"],
+                          prompt["text"], body["max_tool_calls"], body["store"]))
         self.assertNotIn("private.png", json.dumps(body))
         self.assertNotIn("secret", json.dumps(body))
-        self.assertEqual(1, len(body["images"]))
-        prefix, data = body["images"][0]["image_url"].split(",", 1)
+        prefix, data = ref["image_url"].split(",", 1)
         self.assertEqual("data:image/jpeg;base64", prefix)
         self.assertTrue(base64.b64decode(data, validate=True).startswith(b"\xff\xd8"))
         self.assertFalse(self.cog.llm_service.calls)
         self.ledger.areserve.assert_awaited_once()
         charge, held = self.ledger.areserve.await_args.args
         self.assertEqual("openai_image", charge.feature)
-        self.assertAlmostEqual(self.image.estimate(question) + 4096 * 8 / 1_000_000, held)
+        self.assertAlmostEqual(self.image.estimate(question) + 4096 * (8 + 2) / 1_000_000, held)
         reservation, parts = self.ledger.asettle.await_args.args
-        self.assertEqual(100, parts[0].image_input_tokens)
-        self.assertEqual(0.044315, usage.cost_usd(parts, reservation.openai_price))
+        self.assertEqual(100, parts[1].image_input_tokens)
+        self.assertEqual(0.044615, usage.cost_usd(parts, reservation.openai_price))
         self.assertEqual("askai.jpg", self.interaction.followup.send.await_args_list[1].kwargs["files"][0].filename)
 
     async def test_unreadable_reference_never_starts_chat_or_generation(self):
@@ -639,13 +644,12 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.ledger.areserve.assert_not_awaited()
 
     async def _check_worker_image(self, question, fmt, encoding, extension):
-        from test.test_openai_images import _entry, _picture
+        from test.test_openai_images import _entry, _picture, _response
         calls = []
 
         async def handler(request):
             calls.append((request.path, request.headers["Authorization"], await request.json()))
-            return web.json_response({"data": [_entry(_picture(fmt=encoding.upper()))],
-                                      "usage": {"input_tokens": 9, "output_tokens": 1449}})
+            return web.json_response(_response([_entry(_picture(fmt=encoding.upper()))]))
 
         async def ask(spec):
             self.assertEqual(frozenset({"mcp__bot_docs__make_document"}), spec.allowed_tools)
@@ -666,15 +670,18 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
         self.assertEqual(1, len(calls))
         path, auth, body = calls[0]
-        self.assertEqual(("/v1/images/generations", "Bearer fake", question), (path, auth, body["prompt"]))
-        self.assertEqual(encoding, body["output_format"])
+        self.assertEqual(("/v1/responses", "Bearer fake", question, SOL), (path, auth, body["input"], body["model"]))
+        self.assertEqual({"type": "image_generation"}, body["tool_choice"])
+        self.assertEqual(encoding, body["tools"][0]["output_format"])
+        self.assertEqual("generate", body["tools"][0]["action"])
         self.assertEqual(self.image.estimate(question), self.options[fmt].estimate(question))
         self.assertNotEqual("12000", body["safety_identifier"])
         charge, amount = self.ledger.areserve.await_args.args
         self.assertEqual(usage.Charge("sponsor", "openai_image", "12000", self.jobs.specs[0].charge.ref, "openai"), charge)
         reservation, parts = self.ledger.asettle.await_args.args
-        self.assertEqual(0.043515, usage.cost_usd(parts, reservation.openai_price))
-        self.assertGreater(amount, 0.043515)
+        self.assertEqual([SOL, self.image.model], [p.model for p in parts])
+        self.assertEqual(0.043815, usage.cost_usd(parts, reservation.openai_price))
+        self.assertGreater(amount, 0.043815)
         _, public, private = self.interaction.followup.send.await_args_list
         self.assertFalse(public.kwargs["ephemeral"])
         self.assertNotIn("US$", public.args[0])

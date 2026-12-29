@@ -102,8 +102,9 @@ def _listing():
     }
 
 
-async def _run(client, fmt="pdf", limit=4096):
-    return await docs.generate_document(client, model="gpt-test", prompt="整理成表格", fmt=fmt, limit=limit)
+async def _run(client, fmt="pdf", limit=4096, *, public_reply=False):
+    return await docs.generate_document(client, model="gpt-test", prompt="整理成表格", fmt=fmt, limit=limit,
+                                        public_reply=public_reply)
 
 
 class DocumentTests(unittest.IsolatedAsyncioTestCase):
@@ -124,15 +125,49 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["tools"], [{"type": "code_interpreter",
                                                   "container": {"type": "auto", "memory_limit": "1g"}}])
                 self.assertEqual((body["tool_choice"], body["max_tool_calls"], body["max_output_tokens"]),
-                                 ("required", 1, docs.MAX_OUTPUT_TOKENS))
+                                 ({"type": "code_interpreter"}, 1, docs.MAX_OUTPUT_TOKENS))
+                self.assertFalse(body["parallel_tool_calls"])
+                self.assertEqual(["code_interpreter_call.outputs"], body["include"])
+                self.assertIn("不要讀取其他路徑", body["instructions"])
                 self.assertIn(f"sandbox:/mnt/data/document.{fmt}", body["instructions"])
                 self.assertIn("繁體中文", body["instructions"])
-                self.assertIn("MSung-Light", body["instructions"])
+                self.assertEqual(fmt == "pdf", "MSung-Light" in body["instructions"])
                 client.list_files.assert_not_awaited()
                 client.download.assert_awaited_once_with(f"{_CONTAINER}/files/cfile_1/content", 4096)
                 client.delete.assert_awaited_once_with(_CONTAINER)
                 self.assertEqual((out.part.model, out.part.input_tokens, out.part.cache_read_tokens,
                                   out.part.output_tokens, out.tool_usd), ("gpt-test", 100, 20, 80, 0.03))
+
+    async def test_public_answer_uses_file_contents_without_exposing_the_container_link(self):
+        for fmt in ("xlsx", "docx", "pptx"):
+            data = _office(fmt)
+            link = f"[下載文件](sandbox:/mnt/data/document.{fmt})"
+            summary = "餐費為 200 元。"
+            for public, answer in ((True, summary), (True, ""), (False, summary)):
+                with self.subTest(fmt=fmt, public=public, answer=answer):
+                    client = _client(fmt, data)
+                    msg = client.post_json.return_value["output"][1]
+                    msg["content"][0]["text"] = f"{answer}\n{link}"
+                    out = await _run(client, fmt, public_reply=public)
+                    client.post_json.assert_awaited_once()
+                    instructions = client.post_json.await_args.args[1]["instructions"]
+                    self.assertIn(link, instructions)
+                    self.assertEqual(public, "文件內容" in instructions)
+                    self.assertEqual((answer if public else "", data, docs.CONTAINER_USD),
+                                     (out.answer, out.data, out.tool_usd))
+                    client.list_files.assert_not_awaited()
+                    client.delete.assert_awaited_once_with(_CONTAINER)
+
+    async def test_document_summary_never_released_before_verification(self):
+        client = _client("xlsx", b"bad")
+        msg = client.post_json.return_value["output"][1]
+        msg["content"][0]["text"] = "餐費為 200 元。"
+        out = await _run(client, "xlsx", public_reply=True)
+        self.assertTrue(out.error)
+        self.assertEqual(("", b"", 80, docs.CONTAINER_USD),
+                         (out.answer, out.data, out.part.output_tokens, out.tool_usd))
+        client.post_json.assert_awaited_once()
+        client.delete.assert_awaited_once_with(_CONTAINER)
 
     async def test_untrusted_citations_never_become_urls(self):
         for change in ({"container_id": "cntr_other"}, {"file_id": "cfile_../other"}, {"file_id": "cfile_%2Fother"},
@@ -149,7 +184,7 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
                 client.delete.assert_awaited_once_with(_CONTAINER)
 
     async def test_missing_reference_checks_only_this_container(self):
-        for missing in ("annotations", "filename", "empty"):
+        for missing in ("annotations", "filename", "path", "empty"):
             with self.subTest(missing=missing):
                 client = _client()
                 part = client.post_json.return_value["output"][1]["content"][0]
@@ -157,6 +192,8 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
                     del part["annotations"]
                 elif missing == "filename":
                     del part["annotations"][0]["filename"]
+                elif missing == "path":
+                    part["annotations"][0]["filename"] = "/mnt/data/document.pdf"
                 else:
                     part["annotations"].clear()
                 client.list_files.return_value = _listing()
@@ -167,6 +204,23 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
                 client.list_files.assert_awaited_once_with(f"{_CONTAINER}/files")
                 client.download.assert_awaited_once_with(f"{_CONTAINER}/files/cfile_1/content", 4096)
                 client.delete.assert_awaited_once_with(_CONTAINER)
+
+    async def test_completed_python_without_a_file_never_leaks_logs_or_retries(self):
+        """工具顯示完成仍可能無檔可取，保留用量並僅記錄指定錯誤類別。"""
+        client = _client("xlsx")
+        code, message = client.post_json.return_value["output"]
+        code["outputs"] = [{"type": "logs", "logs": "FileNotFoundError: 私人資料"}]
+        message["content"][0]["annotations"] = []
+        client.list_files.return_value = {"object": "list", "has_more": False, "data": []}
+        with self.assertLogs(docs.logger, "WARNING") as captured:
+            out = await _run(client, "xlsx")
+        self.assertIn("FileNotFoundError", str(captured.output))
+        self.assertNotIn("私人資料", str(captured.output) + out.error)
+        self.assertFalse(out.data)
+        self.assertEqual((80, docs.CONTAINER_USD), (out.part.output_tokens, out.tool_usd))
+        client.post_json.assert_awaited_once()
+        client.download.assert_not_awaited()
+        client.delete.assert_awaited_once_with(_CONTAINER)
 
     async def test_listing_must_identify_one_trusted_file(self):
         page = _listing()
