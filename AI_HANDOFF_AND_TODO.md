@@ -9,11 +9,44 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2026-12-29 16:14 依審查需求將 `f85955b` 按職責拆為 12 筆（`ee97b63` 至 `ef3b662`），11 個新增中間版本均通過容器完整測試。拆分終點和後續程式樹逐一與原版相同，沿用原驗證。本機舊分支保留於 `refs/backup/cloud-split/master` 和 `refs/backup/cloud-split/cloud-models-hermes`。未部署，其他工作串的修改未納入（claude-premium）。
+- 2026-12-29 15:27 線上模型、夜間知識、附件與製檔查證從 `cloud-models-hermes` 合回 master（`f64bb22`）。最終版完整測試 5,820 項（略過 4）、啟動檢查 240 項（略過 3），六組突變均能攔下。未部署。阿紫對照測試的插話開關、提示詞與其他工作保留在工作區，重建前請確認本地模型協調紀錄（claude-premium）。
+- 2026-12-29 14:45 四種文件由所選 GPT 或 Claude 判斷查證，公開主題明寫最新、現行或即時必查。完整測試 5,834 項（略過 4）、啟動檢查 240 項（略過 3），其餘通過。未付費、未部署，重建前先看本地模型協調（claude-premium）。
+- 2026-12-29 14:30 確認四種文件共用查詢條件，補記自動搜尋的主題範圍及鳴潮版本簡報範例。僅核對文字判斷，未改程式、未部署（claude-premium）。
+- 2026-12-29 13:24 完成兩入口查證製檔與兩輪補查，完整測試 5,825 項（略過 4）、啟動檢查 240 項（略過 3），其餘通過。實查免費天氣一次，未付費，待群主部署（claude-premium）。
+- 2026-12-29 13:01 討論製檔前資料不足時的補查，建議首次加最多兩輪，保留可核實資料，三輪仍不足就停止。未改程式或設定（claude-premium）。
+- 2026-12-29 12:47 清查同題查天氣並輸出 Excel，確認目前網搜和附件分開。已記錄建議，待討論。未改程式、未發付費請求（claude-premium）。
+- 2026-12-29 12:41 Claude Excel 已接 /askai 和乾爹串，已備份、寫入正式設定。共用驗檔、停用及錯誤格式的突變測試通過，完整測試 5,795 項（略過 4 項）、啟動檢查 240 項（略過 3 項）通過。實際帳單無法保證不超過 US$1.50，未發付費請求。待本地對話評估結束後重建（claude-premium）。
+- 2026-12-29 11:49 /askai 和乾爹串開放 GPT 的 JPG 與靜態 WebP，預設 PNG，支援本人當次單張參考圖。確認 Claude 文件格式，兩家共用工具、每題只給指定格式。正式改圖實測一次成功，完整測試 5,785 項通過（略過 4 項），啟動檢查 240 項通過（略過 3 項）。待另一工作階段完成本地對話評估再重建（claude-premium、llm-inference-kv）。
+- 2026-12-29 11:08 定案並實作 /askai 與乾爹串文字判斷附件，已用乾爹專案驗一張 PNG 及兩次 PDF。雲端兩次均無 PDF，改成本輪 GPT 撰稿、bot 排版。完整測試與啟動檢查通過，待重建。額外驗收曾污染當日換字統計，已停止、核對差額並修正測試隔離（claude-premium）。
+- 2026-12-29 10:24 核對兩家總預算分開、個人基本額度合計及各自結算日。討論 /askai 依自然語言選擇輸出方式，是否自動觸發付費待定，未改程式與設定（claude-premium）。
+- 2026-12-29 09:56 /askai 加入乾爹明選的 OpenAI 產圖與文件附件，共用預扣、私下通知與交付。已用本機端點驗證五種格式，完整測試與啟動檢查通過，未呼叫付費 API，待重啟與上線驗收（claude-premium）。
+- 2026-12-28 16:47 核對 GPT 做檔與交辦研究能力及實際限制。兩款 GPT 有對應工具，現有做檔限定 Claude，正式交辦研究總開關關閉。擴充方案待討論，未改程式、開關或呼叫付費服務（claude-premium）。
+- 2026-12-28 16:45 智慧更新與群主核准面板已實作。免費核對後兩款 Claude 5.6 都符合自動試答條件，GPT 無待上架版本。完整測試與啟動檢查通過，未改正式價表、未呼叫付費模型，待群主重啟 discord-bot（claude-premium）。
+- 2026-12-28 11:23 重查兩家模型清單及乾爹串、/askai 選項。兩款 GPT 已可選，Claude 5.6 尚待核價與試答。補記原自動上架定案與待討論的面板操作，未改程式或設定（claude-premium）。
+- 2026-12-28 10:29 群主已重建 discord-bot。兩家共四把金鑰可列出模型，重現 Claude 5.6 待驗收提醒。其餘兩個服務尚未重啟，未切換模型（claude-premium）。
+- 2026-12-28 03:38 討論用 T3 Code 協調不同工作串的進度與本地推論，尚未決定導入，未修改工具權限或程式（llm-inference-kv）。
+- 2026-12-28 03:36 本地模型配合免費網搜實測一個公開詞，通過引文核對，GPU 已釋放。正式配對 0/30，需載入新版程式後再跑晚間查證（claude-premium）。
 - 2026-12-28 阿紫的提示詞由 `az-chat-tone` 合回 master（`19d2d5f`），已熱讀，插話開關已復原。其他分支與共用暫存區未動（ambient-chat）。
 - 2026-12-28 01:55 婉拒改成說自己想維持的關係，採用第十版（ambient-chat）。
 - 2026-12-28 01:28 阿紫拒絕後就停，拿掉會讓她硬換話題的指示（ambient-chat）。
 - 2026-12-27 18:37 加入群友接梗、讓人回嘴和表達自己喜好的示範（ambient-chat）。
 - 2026-12-27 18:12 完成本地模型對答與語氣盲評，保留去識別的報告在本機（ambient-chat）。
+- 2026-12-27 17:29 夜間知識測試結束，曾暫緩重建 discord-bot，已在「本地模型協調」回填結果（llm-inference-kv）。
+- 2026-12-27 17:23 已開啟本地同題試跑與故障補寫。暫存資料庫驗證比對、主控台與同日重跑。待載入新版程式及檢視實際結果（claude-premium）。
+- 2026-12-27 16:59 核對本地補寫的原始設計、目前的網頁佐證與升級限制。討論停用兩家線上模型後如何持續更新詞義，尚未定案，未改程式與開關（claude-premium）。
+- 2026-12-27 15:58 確認舊補充知識已由夜間資料庫承接，整合白天收詞、引用、查證與寫入，修正重查蓋掉退回與時段重跑。未改設定，待重建驗收（claude-premium）。
+- 2026-12-27 15:40 修正乾爹舊串選單與夜間供應商的更新。隔離測試已驗證，正式設定未改，待重建與驗收（claude-premium）。
+- 2026-12-27 15:33 盤點本地模型執行夜間工作的可行性。已有新詞補寫，早晨新聞與獨立本地模式尚未接上，方案待討論，未改程式或開關（claude-premium）。
+- 2026-12-27 14:46 核對兩家總開關與夜間排程。全關時兩輪跳過，本地維護照常。已送出的選單和常駐排程的供應商更新仍有落差。本輪只查驗，未改程式與設定（claude-premium）。
+- 2026-12-27 14:39 已確認兩家日期都由設定檔讀取，Claude 維持每月 7 日，OpenAI 已設每月 27 日。狀態面板重測分列兩家帳期。夜間維持 Claude，待上線（claude-premium）。
+- 2026-12-27 13:55 群主提供 API 餘額 US$200、到期日 2027-01-27。續發條件與確切時間未確認，維持不自動重置，未改設定或程式（claude-premium）。
+- 2026-12-27 13:48 已接 Claude 關閉後的 OpenAI 網搜備援，主控台分列兩家用量。免費搜尋優先，付費開關仍關閉。待群主確認是否自動啟用並重建服務（claude-premium）。
+- 2026-12-27 13:24 乾爹串、/askai 和夜間工作已接 OpenAI。兩家沿用 Hermes，隔離測試已驗證 GPT 換模型續答、夜間搜尋與計價。正式夜間維持 Claude。OpenAI 到期日與正式環境驗收待確認（claude-premium）。
+- 2026-12-27 12:58 OpenAI 夜間金鑰直連試答成功，供群主對帳。已核對運行中的 Hermes 設定，GPT 正式串接定案沿用原有工作與轉送流程，尚未實作（claude-premium）。
+- 2026-12-27 12:53 依本機 `.env` 將範本的 OpenAI 金鑰移到 Claude 下方，兩份的夜間與乾爹欄位同在第 34、36 行。本機設定未改，尚未接上程式。
+- 2026-12-27 12:05 在 `.env` 與 `.env.template` 預留 OpenAI 夜間與乾爹兩把金鑰的欄位。待群主在本機填寫，尚未接上程式。
+- 2026-12-27 11:48 清查乾爹面板、對話串與 /askai 高階，兩個工作區都列得出 Claude 5.6，選單仍是 5.5。停用通知與 GPT 接法待群主討論（claude-premium），沒改程式與設定。
 - 2026-12-27 上午 X 一般多圖改為逐張下載、整篇回覆，失敗改用 FixupX。分支 `x-photo-attachments` 已合回 master，待重啟 discord-bot、實測附件回覆。見 link-repost。
 - 2026-12-27 群主說 commit：12-23 的 FB 爬蟲修正連同寫資料庫排隊，照目的切成五個 commit（分享貼文與收連結、相對時間、去重、排隊與補抓、影片與 Reel）一批合回 master。容器的測試沒涵蓋爬蟲：五個中間版本各跑完整測試 5532 過，另查名字相依、子 agent 唯讀複查都能單獨運作。排隊那條 02:41 主機重開機後已載入，還沒有實際排隊的紀錄。commit 時 HEAD 在另一個 agent 剛切的 `x-photo-attachments`（還沒有自己的 commit、停在舊的 master）：這批只推進 master，那支分支接上 master 之前 `git status` 仍會把爬蟲三個檔列成未提交。`AGENTS.md`、`llm_runtime_config.json` 不是這批，沒提交。
 - 2026-12-27 群主問插話最近常講「三小」是哪來的：提示詞沒有這個詞，是 12-06 換上的主模型跟著群友的講法講（換之前只在引用群友的話時出現，/askai 沒有）。群主：不用特地學群友講話。`models/qwen4.txt` 加一條（講話用自己的字，不學群友的口頭禪、粗話、句尾），熱讀，完整測試 5532 過，已 commit。她講過的這類句子還在「你之前講過」的池子裡，照 12-15 的定案不過濾。見 context-prompt-optimization「規則與坑」。
@@ -88,7 +121,7 @@ history: dev/architecture/docs.md
 | 架構審視與滾動修正 | 分層、Discord 退出下層、背景任務、超大函式、路徑與狀態檔、錯誤邊界、gate 瘦身、notify 密鑰已上線；重複輪子已收 6 組＋第三輪的 X1、c4a、c9 第一步、B2、B6、先算向量再刪、B4，都已推送；剩 DW-Q2～Q4（下一批順序，建議候選 5 連 7）、20 組候選、M9 worker 設計、M6 完整版、X2、runtime 檔照意義拆 | [詳見](#架構審視與滾動修正) |
 | LLM 推論：KV cache 與 prompt 快取 | `llm_usage` 已上線、prompt 擺放規則已定（11-04 量過）、/askai 決策輪已拿掉；主模型 12-07 起 Qwen4-35B-A3B（Q4_K_XL，兩張卡＋專家卸 6 層），四顆模型一起載著，每模型生成參數與照模型送的思考強度已上線；主控台「模型」（常駐與換角色）12-07 上線，上線後實測、角色模型自動常駐（RS-Q1 甲）、「模型」搬進 AI（RS-Q3 乙）還沒做；剩 `--parallel` 實驗、MTP 深度量一次（SP-Q3）、換模型品質回歸（QR 已定、未開工） | [詳見](#llm-推論kv-cacheprompt-快取與-gpu)、[模型常駐](#模型常駐與換角色) |
 | Hermes 串接 | 11-30 設定上線；12-04 從 0.22.5 升到 0.23.6（`scripts/hermes_upgrade.py`；升版後 chat 拿不到工具，12-05～06 修好並加守衛）。預設＋chat 兩個 profile、設定在 `config/hermes/`、金鑰只在 `.env`（兩個 profile 都從 `/run/secrets` 讀）、`api.anthropic.com` 指到 bot 的轉送；11-30 起乾爹串與 /askai 高階經 Hermes 打 Claude，夜間工作 12-01 起；HM-Q7 12-06 結案；剩技能定期審查（12-06 F2 定技能照開，審查還沒設計）、個人記憶（乙）、AGENTS.md 欠的幾列待做，HU-Q8／Q9（升級後的功能測試、備份怎麼清）待決；區塊裡還放著讀附檔分支的現況與每日備份排程、Telegram 媒體保留的待決題 | [詳見](#hermes-串接) |
-| 線上模型與乾爹專屬功能 | 11-26 定案；11-30 起上線（發問者權限過濾、送出前換字形、/askai 名字檢查（只記錄）、用量帳、Claude 一律經 Hermes、乾爹串、/askai 高階）；夜間資料庫 12-03 起寫入、白天帶條目 12-16 開；結算日（7 號）與乾爹頻道 11-30 設好；做檔在乾爹串與 /askai 高階都開了（乾爹串的試做與換置頂說明等群主）；看圖 12-06 做完（`chat-pictures-done`）；讀附檔還在 fileread 分支，是讀檔第二段；F2、F1、HM-Q7 12-06 已定；剩 Spike A 剩下的檢查與 Spike B、交辦研究與本地補寫沒開、每日備份排程還沒裝、AP-Q3 與「之後幾輪再談」那幾題 | [詳見](#線上模型與乾爹專屬功能) |
+| 線上模型與乾爹專屬功能 | 多家模型已載入。附件用文字判斷，GPT 的 PDF 由 bot 排版，兩家共用靜態 Excel 驗檔。Claude 的 xlsx 已寫入正式設定，舊 bot 沿用上次設定，製檔可由所選模型判斷是否查證。待「本地模型協調」允許重建後更新 discord-bot、search-mcp 與 Hermes 及驗收。11-26 定案；11-30 起上線（發問者權限過濾、送出前換字形、/askai 名字檢查（只記錄）、用量帳、Claude 一律經 Hermes、乾爹串、/askai 高階）；夜間資料庫 12-03 起寫入、白天帶條目 12-16 開；結算日（7 號）與乾爹頻道 11-30 設好；做檔在乾爹串與 /askai 高階都開了（乾爹串的試做與換置頂說明等群主）；看圖 12-06 做完（`chat-pictures-done`）；讀附檔還在 fileread 分支，是讀檔第二段；F2、F1、HM-Q7 12-06 已定；剩 Spike A 剩下的檢查與 Spike B、交辦研究與本地補寫沒開、每日備份排程還沒裝、AP-Q3 與「之後幾輪再談」那幾題 | [詳見](#線上模型與乾爹專屬功能) |
 | X 與 bilibili 連結轉貼 | **一般多圖已改成附件，待重啟 discord-bot**。限制級貼文（一般頻道包暴雷轉、拿不到回一句）12-14 上線；**12-19 起 X 的查詢服務全回 403，限制級認不出來、只有圖的也被轉、模型看不到貼文內容**；12-21 群主定案查詢帶簽章，修好的程式（查詢帶簽章、連續查不到通知群主、狀態面板多「X 貼文查詢」）12-21 06:07 重啟上線、提交在 `c0e82b0`；18 禁區有沒有轉出去等群主確認；查不到時只轉影片的那份（`doc/x_lookup_3_video_only.patch`）沒套、等群主；動圖轉貼被收回、直播、引用貼文的影片還沒談 | [詳見](#x-與-bilibili-連結轉貼) |
 | Telegram 過濾＋隔離區 | 上線中（含別款遊戲名單、右鍵搬移、下載防壞檔、奶龍／奶蛙惡搞圖隔離與「文字照送、圖只進隔離區」、先送文字的單則欠圖補送）；剩送失敗重試、頻道 0 自動寫入、TM-Q1／Q3／Q4／Q7 待使用者 | [詳見](#telegram-訊息過濾隔離區) |
 | 巴哈／PTT 轉發：刪文與亂改 | 編輯限速 10-02 修好後沒再出現巴哈的 429；刪文與亂改的防禦 DF-Q1～Q3 待使用者 | [詳見](#巴哈ptt-轉發刪文與亂改的防禦) |
@@ -293,12 +326,12 @@ history: dev/architecture/code-structure.md
 id: mcp-search-tools
 type: STATE
 status: draft
-last_confirmed: 2026-12-19
+last_confirmed: 2026-12-27
 affects: services/search、llm/mcp_server.py、.mcp.json、docker-compose（search-mcp、run/gpu_lock）、cache/search-mcp/、pgvector data_search_chunks、Lemonade（embedding、reranker）、/askai（llm/retrievers/intel、llm/retrievers/web、LLMService.generate_reply 的工具輪）、scraper/db/models.py（四個 updated_at 索引）、config/searxng/settings.yml
 history: dev/ai/search.md
 -->
 
-**現況**（都已 commit、已上線；search-mcp 與 discord-bot 12-19 02:27 重啟過）
+**現況**（search-mcp 與 discord-bot 12-19 02:27 重啟過。待上線的付費網搜切換見「線上模型與乾爹專屬功能」）
 - 讓模型自己決定要不要查。compose 服務 `search-mcp`（stateless HTTP `127.0.0.1:8765/mcp`，`.mcp.json` 也指這裡），Claude Code 與 bot 共用；bot 當 MCP 客戶端（`llm.retrievers.intel`）。Telegram 內鬼頻道、依 ID 查人不納入。
 - 開關：`search_vector_mode`、`search_rerank_mode`、`askai_intel_search_mode` 都 on；`askai_web_search_mode`＝tool（SearXNG 包成 `web_search`，和情報工具同一個工具輪）。
 - 索引 `cache/search-mcp/search_index.db`（容器內 `/search_data`，可刪掉重建約 3.5 分鐘）。10-09 時 11.2 萬份文件（公告 543、FB 874、PTT 5.5k、巴哈 10.5 萬樓）；向量只做 2026 年起的 1.8 萬段（`vector_since`；巴哈只做攻略、心得、情報、問題四類）。背景每 50 秒同步，每天 03:00～04:00 補算向量。
@@ -655,10 +688,16 @@ history: dev/architecture/review.md
 id: llm-inference-kv
 type: STATE
 status: draft
-last_confirmed: 2026-12-18
+last_confirmed: 2026-12-28
 affects: Lemonade（Windows 主機）、services/llm_service.py（llm_usage log）、插話與 /askai 的 prompt 順序、sys_settings/llm_runtime_config.json（model_load_options）
 history: dev/ai/llm-backend.md
 -->
+
+**本地模型協調**
+- 12-28 03:35 夜間知識的本地實測結束，這邊沒有其他推論排隊。建議 07:30 維護結束後再由群主重建。
+- 若工作跨夜，請避開 04:00～07:30 每日維護。新版載入後，知識的本地試跑或故障補寫會排在維護尾段，07:20 截止。
+
+**待評估，T3 Code 跨工作串協作** 可維持交接檔，或先用同一個 T3 環境的主工作串委派兩個任務，透過 [工作串引用](https://t3.codes/docs/composer) 讀進度。若要用 [MCP 傳話](https://t3.codes/docs/outside-agents)，須有適當授權並先確認共用規範是否開放。建議保留既有 GPU 鎖，評估工作要回報整批是否結束，重建前另核對容器行程。沒有決定安裝或變更共用規範。
 
 **現況**
 - Windows 主機 2 張 AMD RX 9060 XT（各 16 GB）、128 GB RAM；這台 Linux 是同機的 VM（7.7 GB）。Lemonade（llama.cpp、Vulkan）：主模型兩張卡、`--spec-type draft-mtp`、`--parallel 1`（Lemonade 自動補）、ctx 65,536；embedding 與 reranker 都是 `-mg 0`、讀字模型在 vulkan1（11-24 起；`llm_runtime_config.json` 與讀圖區塊）。
@@ -942,9 +981,9 @@ history: dev/ai/hermes.md
 id: claude-premium
 type: TODO
 status: confirmed
-last_confirmed: 2026-12-18
+last_confirmed: 2026-12-29
 depends_on: [hermes-integration, ambient-chat, ai-chat-channel-memory, mcp-search-tools, rag-chat-retrieval, persona-extraction-agent]
-affects: llm/client、services/llm_service、services/llm_proxy、services/notify_server、llm/prompt/prompt_builder、settings/prompts、commands（llm_commands、admin_console、admin_status、新的乾爹 cog）、llm/mcp_server、llm/retrievers（web、intel、chat_search、context_retriever）、utils/discord_content、docker-compose.yaml、data/hermes/
+affects: llm/client、services/llm_service、services/llm_proxy、services/model_updates、services/model_prices、services/hermes_jobs、services/claude_usage、services/openai_outputs、services/openai_documents、services/openai_images、utils/office_document、utils/output_intent、sys_settings/sponsor_settings、sys_settings/llm_settings、services/notify_server、llm/prompt/prompt_builder、settings/prompts、commands（llm_commands、askai_documents、admin_console、admin_status、sponsor_commands）、llm/mcp_server、llm/retrievers（web、intel、chat_search、context_retriever）、utils/discord_content、docker-compose.yaml、data/hermes/
 history: dev/ai/claude-premium.md
 -->
 
@@ -974,7 +1013,7 @@ history: dev/ai/claude-premium.md
 - 送 Claude 的人物卡（11-30 定案，取代原本「送 Claude 的只有發問者本人的卡，被 @ 的人換成「不提供」的提示」與乾爹串「只帶本人人物卡」）：人物卡、名字對照跟本地一樣帶——被 @ 的進 target_profile（沒卡的給一句提示）、其他在場的人的卡加名字對照；最近被刪的訊息照舊不送也不查。乾爹串同樣改（私人串照樣會 @ 別人、問別人），群裡的回憶照舊不帶。分段只有一份 `persona_card_builder.split_persona_cards`／`mention_hints`。
 - 提示詞快取（11-30 定案）：發問者資料（system 最後）不放會變的時間，現在幾點放 user 段開頭；乾爹串的 channel_name 寫固定的「乾爹串」（串名第一則回答後會改）。理由：Hermes 在 system 結尾下快取點（5 分鐘），原本寫到分鐘、每分鐘都對不上。預估同一人 5 分鐘內再問每則從約 $0.055 降到約 $0.008，照 11-30 的帳約省 24%，乾爹串連續聊天省更多。不做跨人共用快取：要把發問者資料移出 system，它是可信來源，移到 user 段會被冒充。
 - 置頂說明（12-01 改）：乾爹頻道置頂的是只講面板三顆按鈕怎麼用的「說明」（`USAGE_NOTE`），不再放隱私文字；綁定時發面板與說明並置頂、刪掉 Discord 自動貼的釘選通知，解除時面板、說明、釘選通知一起刪，換新說明就解除再綁或直接再綁。Discord 開發者後台的 Privacy Policy URL 沒填（12-01 使用者確認是空的），不指任何訊息。
-- 夜間資料庫（取代 KN-Q3 的 JSON 存法與 AS-Q6）：Postgres 七張表（詞、別名、詞義、佐證、事件、人物、執行紀錄），詞義各帶日期（群裡第一次出現、事件日期、活躍期），兩種過期都不刪；早上收新聞成事件（科技、遊戲、動漫流行文化、重大事件，不收政治），晚上比對群聊找新詞與熱度；Hermes 用 Claude 寫解釋，程式驗證佐證通過才自動升可信，主控台列本週新升的可一鍵退回；待確認的不給琇紫；綁人的梗留招牌梗；API 斷線時本地補寫草稿，等 Claude 重查才升；白天比對訊息本文命中才帶進那一則（最多 5 條，固定人設不動）；/askai 可查時間軸；手寫條目永不覆蓋。開寫入不等備份（12-01 定，原本要備份上線後才開）。
+- 夜間資料庫（取代 KN-Q3 的 JSON 存法與 AS-Q6）：Postgres 八張表（詞、別名、詞義、佐證、事件、人物、執行紀錄、候選），詞義各帶日期（群裡第一次出現、事件日期、活躍期），兩種過期都不刪；早上收新聞成事件（科技、遊戲、動漫流行文化、重大事件，不收政治），晚上比對群聊找新詞與熱度；Hermes 用 Claude 寫解釋，程式驗證佐證通過才自動升可信，主控台列本週新升的可一鍵退回；待確認的不給琇紫；綁人的梗留招牌梗；API 斷線時本地補寫草稿，等 Claude 重查才升；白天比對訊息本文命中才帶進那一則（最多 5 條，固定人設不動）；/askai 可查時間軸；手寫條目永不覆蓋。開寫入不等備份（12-01 定，原本要備份上線後才開）。
 - 資料庫分區（11-27 定案）：`discord_data` 一個庫、每個領域一個分區（Postgres 的 schema）：聊天、人格、爬蟲衍生、夜間資料庫、雲端模型（`cloud_llm`：外部付費模型的用量帳、Hermes 工作、乾爹串；11-27 定名，原本叫 `premium`，本質是串接外部模型、不是會員功能）。還沒建的新表（Claude 帳、乾爹串、Hermes 工作、夜間資料庫）直接建進分區；舊表等備份上線、跟一次重啟一起搬（`ALTER TABLE … SET SCHEMA`，只改名、不搬資料），同時補版本紀錄。理由：可以分領域備份與還原、分權限擋誤刪；不選每個領域一個庫，因為夜間資料庫的佐證要連回原始訊息。盤點時找到的其他問題：建表與改結構至少六種做法、Postgres 沒有版本紀錄；一般表的存取樣板抄了五份、測試守衛只蓋到四份；三個容器共用最高權限帳號；Discord 編號有的存文字有的存整數。
 - 備份（11-27 定案）：每天把 Postgres 兩個庫、SQLite（爬蟲原始資料、轉發紀錄、市集）與 Hermes 的資料備份到一個目錄（`data/backups/<日期>/`），虛擬機留幾天；Windows 之後自己去取（走現有的 SSH），虛擬機不推過去、碰不到 Windows 那份。Telegram 媒體（約 46 GB）不在每天的範圍，之後再談。11-27 使用者另定：cron 每天 07:40、12:30 兩次（做過就跳過）、虛擬機留 3 天、10-26 那份等每天的備份成功一次後再問他刪、另加不含密鑰的（git 打包、`settings/runtime`、`doc/`），.env 與 Telegram 登入狀態不備份。
 - 每日備份（已做、已 commit；排程定案用主機 crontab（BK-Q1 乙），還沒裝；目前只有 12-01 一份）：`scripts/backup_daily.py`（主機的系統 python、只用標準庫；`python3 scripts/backup_daily.py test` 只跑它的測試）。Postgres 兩個庫 `pg_dump -Fc` 後整份串給 `pg_restore` 讀一遍；容器裡的 psql、pg_dump、pg_restore 都用容器的 `timeout` 自己帶時限（主機這邊逾時只砍得掉 docker CLI）。SQLite 用線上備份 API、副本改回單檔再檢查；市集先拿 bot 03:30 的那份。開始前要有「上一份大小＋10 GB」的空間；先寫 `.tmp-<日期>/`、fsync 後換名；只刪名字是日期的資料夾。狀態檔 `logs/backup_status.json`，bot 每 10 分鐘讀一次：狀態面板「備份」（30 小時內成功＝綠、失敗或超過 30 小時沒成功＝紅並私訊群主一次、沒有檔＝黃），私訊與重測都附在主機重跑的指令，狀態檔沒變就回「還沒有新的一輪」。啟動時補欄位的 ALTER（插話紀錄、Telegram 轉發）欄位在就不送、要送時等鎖最多 5 秒，匯出時重啟不會卡住讀寫。
@@ -1039,9 +1078,9 @@ history: dev/ai/claude-premium.md
 - 乾爹串讀串略過系統訊息（11-30 修）：bot 改串名時 Discord 貼一則作者是 bot 的系統訊息，原本被當成回答帶給模型，回答途中送來的下一句也因此被當成答過、不回。`split_history` 只收一般訊息與回覆。
 - 長訊息切段會處理程式碼區塊：跨切點的區塊前段補 ``` 收尾、下段用原本那一行（含語言）重開。
 - 分區（已做）：`sys_settings.pgvector_settings` 的 `chat`、`persona`、`intel`、`knowledge`、`cloud_llm` 與 `qualified(分區, 表)`；Claude 帳、乾爹串、Hermes 工作建在 `cloud_llm`（11-27 從 `premium` 改名），夜間資料庫建在 `knowledge`（表名去掉前綴：`knowledge.terms`…），Discord id 存整數（程式這邊照舊字串）。五個存放（加上讀圖的字）改用共用元件 `utils.pg_store.PgStore`（建表每個行程一次、分區先建、例外轉換、測試沒注入就丟錯）；守衛查每個存放的表都在分區裡（讀圖的字還在 public、列為例外）。五個存放的 SQL 都在暫存表實跑過。還沒搬的舊表：聊天、人格、讀圖的字、文章向量。搬的時候要改（11-27 研究）：① `pgvector_settings` 的來源加分區，`physical_table`／`chat_table`／`source_table` 回全名、另給只回表名的，守衛那條與三個替身跟著改；② `pgvector_vector_store` 傳 `schema_name`（LlamaIndex 0.9.0 預設 public、會自己建表，不傳就在 public 建一張空表、寫進那張），呼叫端 store_chat、member_profile_store、context_retriever；③ search-mcp 的 `vectors.py` 建表寫分區，搬的時候 search-mcp 也要停（沒換程式就在 public 建空表、03:00 的補算寫進去）；④ raw 表寫死的名字收成一個常數（raw_message_store、chat_search、chat_index_backfill、admin_status），`create_raw_messages_table.sql` 寫分區，查 `information_schema` 加 `table_schema`；⑤ ai_interactions、persona agent（publish、tools 寫死的表名改用常數）、image_texts、chat_reembed（查欄位時分區與表名分開傳）；⑥ 整合測試 it_ai_insults_sql（同名暫存表的擋板在寫分區後失效，會寫進正式表）、it_emoji_autofill、it_chat_index_backfill；⑦ 搬的 SQL：停 bot 與 search-mcp，一個交易裡 `SET lock_timeout = '5s'`、`CREATE SCHEMA IF NOT EXISTS …`、逐張 `ALTER TABLE public.x SET SCHEMA y`（只改目錄、毫秒級，索引與序列跟著搬），退回就反向。
-- 夜間資料庫的表 `llm/storage/knowledge_store.py`：七張表 `knowledge.terms／aliases／senses／evidence／events／entities／runs`（只改狀態不刪列；手寫的詞與詞義夜間改不動、群主改得動；本地草稿不能直接可信）；語句用 `test/integration/it_knowledge_sql.py` 在暫存表實跑過。字界判斷收成 `utils.chinese_text.is_boundary`（群友名字比對同一份）。
+- 夜間資料庫的表 `llm/storage/knowledge_store.py`：八張表 `knowledge.terms／aliases／senses／evidence／events／entities／runs／sightings`（只改狀態不刪列；手寫的詞與詞義夜間改不動、群主改得動；本地草稿不能直接可信）；語句用 `test/integration/it_knowledge_sql.py` 在暫存表實跑過。字界判斷收成 `utils.chinese_text.is_boundary`（群友名字比對同一份）。
 - 主控台 AI 畫面「本週新升的知識」（`PersonalityCommands.knowledge_promoted`／`revert_knowledge`）：近 7 天自動升可信的一條一顆退回、超過 10 條翻頁；退回只改狀態，白天手上的清單馬上拿掉（剛好在重讀、或重讀失敗都不會帶回來）；開關都關著時不讀、不建表。狀態面板多一項「夜間資料庫」：狀態只看記憶體（讀不到黃），重測讀最近一輪與各狀態的數量（上一輪失敗紅、跑中超過 2 小時黃）。
-- 白天帶條目 `llm/ambient/ambient_knowledge.py`：只比訊息本文、不叫模型；長的中文詞出現就算，兩字以下的中文詞與英數詞要前後是字界（或同一個詞兩種寫法都在）、設了完整比對的一律要字界，撞到群友名字的寫法不算；詞義照日期挑（活躍期優先、否則最近的）、每行附類別與日期、最多 5 條；放 user 段的 `<knowledge>`（自帶「對不上就不用」），插話、/askai（另帶時間軸：時間詞換日期範圍的事件、提到的人物最近的事件）、乾爹串都帶。發布清單快取 15 分鐘。開關 `knowledge_inject_mode` 預設 off。
+- 白天帶條目 `llm/ambient/ambient_knowledge.py`：插話、/askai、乾爹串都經 `knowledge_for_reply`，比對訊息本文、不叫模型；長的中文詞出現就算，兩字以下的中文詞與英數詞要前後是字界（或同一個詞兩種寫法都在）、設了完整比對的一律要字界，撞到群友名字的寫法不算；詞義照日期挑（活躍期優先、否則最近的）、每行附類別與日期、依優先順序和字數預算取用；放 user 段的 `<knowledge>`（自帶「對不上就不用」），插話、/askai（另帶時間軸：時間詞換日期範圍的事件、提到的人物最近的事件）、乾爹串都帶。發布清單快取 15 分鐘。開關 `knowledge_inject_mode` 預設 off。
 - 交辦研究 `llm/sponsor/research.py`＋`/research`（`commands/sponsor_commands.py`）：在自己的乾爹串下單 → 報價（一般 0.3～0.6、最多 2 美元、15 分鐘、前面幾件；貼在串裡、確認與取消按鈕 30 分鐘有效）→ 確認後排隊，工作者一次一件交給 `HermesJobs`（研究排在夜間前面）→ 做完的報告照原樣加標題貼回、沒做完的說原因與已花多少，附本人門檻與來源。表 `hermes_jobs`（研究與夜間共用；狀態只往前、用比對後更新；題目跑完就清；過期報價自動取消）。額度：個人與總池都扣掉預留（還沒過期的報價與排著的算整個預算、跑著的算預算減用量帳上已花的），確認時再算一次、不夠就降預算或取消；剩不到 0.6 不收。`claude_mode` 關、停用中、十分鐘內打 Claude 失敗都不收單、排著的先不跑；轉送端點在 `claude_mode` 關時一律拒絕。刪串會取消那串沒開始的研究、叫停跑著的。重啟時跑著的標中斷、從用量帳讀花費告訴乾爹、收掉 Hermes；排著的照排。給 Hermes 的題目前面加今天日期、「最近」「上週」換成日期範圍。規則 `settings/prompts/hermes_rules.txt` 是初稿；開關 `sponsor_research_mode` 預設 off。
 - 乾爹面板與串的介面 `commands/sponsor_commands.py`：三顆按鈕（DynamicItem，重啟後照樣能按；面板上按的回一則新的、過往對話裡按的改那一則）；開串要開關開著、個人額度還有，私人討論串、關邀請、閒置 24 小時封存，第一則是一句說明與模型選單（只有開串的人能改），登記不進去就把串刪掉，開完封存多開的；過往對話一頁 10 串（開串日期、串名、這串花費、連結、刪除要確認，Discord 沒刪成就不刪登記）；額度（已用、約還能聊幾則或問幾題、重置日；不列總池，SP-Q2）。頻道登記多了「乾爹頻道」（`sponsor_channel_id`），綁定後發面板、置頂說明（再綁會刪掉舊的；解除時面板、說明、釘選通知一起刪；runtime 檔 `sponsor_panel.json`）。`discord_bot` 的 on_message 碰到乾爹串 `return hand_to_sponsor(bot, message)`，守衛只放行這個名字。
 - 開關 `knowledge_mode`（off／dry_run／on，`switches.json` 11-30 起是 on：程式守門先照跑不寫 3 晚（12-01～12-03 的 01:00），12-03 早上那輪（08:00）起寫入；`ambient_knowledge.switched_off` 改成兩個知識開關都關才算關）與抽「X 是什麼」`ambient_knowledge.asked_terms`（句尾的問法才算、去掉語助詞、代名詞與時間詞不收、引號裡的照收）；白天收候選（`collecting`）與早晚兩輪（`write_mode`）都照這個開關。
@@ -1058,7 +1097,7 @@ history: dev/ai/claude-premium.md
 7. Spike B：照 A 開著，再開 `askai_premium_mode`；情報、聊天搜尋、讀圖開關開著，問一題要 chat_search → fetch → read_images 的 /askai 高階：有「bot 工具 chat_search job=chat-… 結果=ok」、沒有 hermes_tools unmatched 警報、只引用你看得到的頻道；同時 4 件對話加 1 件研究不會 429（測這項時暫時開 `sponsor_research_mode`，Spike 期間只有群主下單）；SearXNG 停掉時網搜備援的花費記在那一串的過往對話（要在乾爹串裡測才會出現在過往對話；`claude_web_fallback_mode` 要是 on，record 那週還沒看完就暫時開 on、測完改回 record；群主 `docker compose stop searxng`，測完 `docker compose start searxng`）；bot 重啟後 Hermes 會不會重新連上工具端點。
    - 兩個都跑完：`sponsor_research_mode` 關回 off，等群主要開放再開（`sponsor_chat_mode`、`askai_premium_mode` 12-01 群主定照 on、不關回）；`claude_web_fallback_mode` 回 record；`claude_mode` 可以留 on。正式開放時依序開乾爹的開關，每段過了關卡才開下一個。
 8. 上線前看過：重啟清 session（`purge_chat_sessions`，只刪 `/p/chat` 底下的 `chat-<uuid>`）；給群友看的字 QUEUED、LOCKED、ASKAI_QUEUED、AMBIGUOUS_SAME_DOC 與上面的 platform_hints。
-9. 夜間資料庫第一晚照跑不寫之前（第一晚 12-01 已跑）：備份的 cron（12-01 群主定不擋開寫入；排程還沒裝）、`claude_mode` on、三把金鑰、Hermes 設定、夜間不讀的頻道、置頂說明（12-01 改成用法說明）；`knowledge_mode` 11-30 開 on，程式守門照跑不寫 3 晚（12-01～12-03 的 01:00）、12-03 早上那輪起寫入；`knowledge_local_draft_mode` 最後開；三份夜間工作說明的 diff 給群主看過（晚上那份加了 unchecked 的說明；群主還沒看過）。
+9. 夜間資料庫第一晚照跑不寫之前（第一晚 12-01 已跑）：備份的 cron（12-01 群主定不擋開寫入；排程還沒裝）、`claude_mode` on、三把金鑰、Hermes 設定、夜間不讀的頻道、置頂說明（12-01 改成用法說明）；`knowledge_mode` 11-30 開 on，程式守門照跑不寫 3 晚（12-01～12-03 的 01:00）、12-03 早上那輪起寫入；三份夜間工作說明的 diff 給群主看過（晚上那份加了 unchecked 的說明；群主還沒看過）。
 
 **待做**（每段過關卡才開下一個開關；開關全部預設關）
 - [ ] 乾爹串做檔上線（12-02 已 commit；16:48 做完 ②③④，① 12-03 14:03 補上（log「網搜轉送=開」）、⑤⑥ 待群主；群主照順序做，避開 01:00～02:20、04:00～07:30、08:00～09:30）：① `.env` 加 `NOTIFY_SEARCH_RELAY_KEY`（`openssl rand -hex 32`，值不給 AI、不跟別把共用）→ `docker compose up -d --force-recreate discord-bot search-mcp`（兩個一起，否則網搜備援 401），等 bot 連上；② 備份 `data/hermes/config.yaml`（`cp -p config.yaml config.yaml.bak-20261202`），頂層 `tools.tool_search.enabled: "off"`（已有頂層 tools 就加在底下）、`mcp_servers.intel` 加 `tools: {include: [search, fetch, internet_search, read_webpage], resources: false, prompts: false}`，diff 只差這兩處 → `docker compose restart hermes`（同時讓 chat 重新列到 `bot_docs` 的 `make_document`）；③ 驗：bot 啟動 log「網搜轉送=開」、狀態面板「Claude 轉送與做檔」綠、下一件夜間或研究後沒有「預設 profile 還開著工具搜尋」「不該有的 Hermes 內建工具」；④ 重啟後才在 `switches.json` 加 `"claude_document_mode": "on"`；⑤ 群主在自己的乾爹串試 Word、PDF、簡報各一份（小字那行、另貼回覆、附檔＋原稿＋花費、PDF 中文、「改第三段」照原稿改、log 有沒有提早停、chat agent.log 寫內容那輪幾秒、過往對話的花費）；⑥ 主控台重新綁乾爹頻道換置頂說明。
@@ -1069,7 +1108,7 @@ history: dev/ai/claude-premium.md
 - [ ] 階段 1 底座：尺度段先照完整守則送 Claude（11-29 改），Spike A 看被擋下的比例再決定拆不拆。關卡：完整測試；第一次實打見 LA-Q1 的結論。logging.json 不加 `anthropic`（LG-Q1）：原樣加會讓 bot 起不來（11-27 實測，啟動檢查裡的 `test_logger_config` 要每個 logger 名稱都找得到套件，bot 映像沒有 anthropic 就紅）；不加的話 SDK 的重試是 INFO、search-mcp 的 log 照樣看得到。
 - [ ] 階段 3 搜尋：網搜轉送與 search-mcp 那邊已做，compose 的 search-mcp 加了專用金鑰 `NOTIFY_SEARCH_RELAY_KEY`（WS-Q1 甲）與 `NOTIFY_BOT_URL`，`NOTIFY_SHARED_SECRET` 只剩 scraper 打 `/notify` 用；映像 11-30 已重建、容器已重啟；`claude_web_fallback_mode` 先開 record 一週（轉送端點記查詢字，接線對不對看得到）→ 開 on；/askai 名字檢查上線一週後看記錄改 `block`。
 - [ ] 階段 4 Hermes：`hermes_jobs`、交辦研究都做了；夜間工作的呼叫端 11-29 做好、在 `feature/claude-premium`（見「整合」）；SOUL 由 bot 產生已做（11-27：預設 profile 的工作開 run 前，內容有變才寫 `data/hermes/SOUL.md`＝乾爹串同一份身分與守則＋每顆 Claude 都接的補丁，現在約 9,300 字、Hermes 上限 2 萬；研究規則照舊每件帶；第一次改寫前的圖書館員版備份在 `logs/runtime_backup/SOUL_<日期>.md`；compose 給 bot 掛 `./data/hermes:/hermes`，重建容器才有；守則裡的尺度段現在照樣帶，11-29 定成先試送 Claude、擋得多再拆）；Hermes 的設定（兩個 provider、同時件數 6、api_server 的工具組不開 delegation）與 compose（固定 IP、`extra_hosts`、`HERMES_RELAY_KEY`）11-30 已做、驗過，見 Hermes 區塊；L-Q1 定成甲（11-28：search-mcp 加讀網頁的工具，bot 去抓、擋內網、太長截掉，夜間與研究共用）。關卡：端到端跑一件研究、看轉送端點收到的標頭值對得上（`gwk_` 算法）→ 開 `sponsor_research_mode`。
-- [ ] 階段 5 夜間資料庫：建表、白天比對與時間軸、主控台本週新升與退回、狀態面板、主控台排除的頻道、白天收候選、早晚排程、查證與升級、本地補寫都做了；`knowledge_mode` 11-30 開 on，照跑不寫 3 晚（12-01～12-03 的 01:00）後 12-03 早上那輪起寫入；`knowledge_inject_mode` 12-16 開 on；剩本地補寫（`knowledge_local_draft_mode` 還是 off）最後開。
+- [ ] 階段 5 夜間資料庫：建表、白天比對與時間軸、主控台本週新升與退回、狀態面板、主控台排除的頻道、白天收候選、早晚排程、查證與升級、本地補寫都做了；`knowledge_mode` 11-30 開 on，照跑不寫 3 晚（12-01～12-03 的 01:00）後 12-03 早上那輪起寫入；`knowledge_inject_mode` 12-16 開 on；本地補寫與同題試跑進度見下方「本地同題比對」。
 - [ ] 每段做完回寫 AGENTS.md 共用元件表與本區塊。
 - [ ] 使用者：要把 Anthropic 用量開給別的專案時，替它開自己的工作區並設每月花費上限。組織的餘額與每月上限是大家共用的，別的專案花光時 bot 叫 Claude 會被拒（乾爹串與 /askai 高階改由本地回答，`anote_credit_out` 私訊群主）。bot 的兩把是工作區金鑰、讀不到組織的用量；要看整個組織得用管理員金鑰，不給 bot。
 - 12-06 群主點頭的 5 件（A、C、D-甲、B3＋B8、K1）已上線、12-06 合進 master（`7d659b4`）。
@@ -1080,17 +1119,63 @@ history: dev/ai/claude-premium.md
   - 第三段「本地讀檔」：另一個功能。讀檔照格式選後端，某種格式的本地後端做好就換過去、對一般人開放那種格式（先純文字與 PDF 文字層，再 Word、簡報，最後掃描檔與簡報裡的圖）；要處理長檔放不下、檔裡的圖、顯示卡排隊；要在 bot 映像加轉檔套件、重建映像。
 
 12-06 定案（群主）：F2 丙、Hermes 預設 profile 的技能照開——好的做法值得記，不管是誰摸出來的（11-30「開著＋定期審查」照舊，審查還沒設計）；F2-附（關掉之後升版又帶回技能工具怎麼辦）跟著不用做；F1 丙、Hermes 的 agent.log 記每件工作題目前 80 字那行等研究改版再做（現在漏 0 字）；HM-Q7 甲、維持「記缺口、連著缺超過 10 分鐘面板標黃」，結案（Hermes 區塊那題由那條線劃掉）。
-待決（12-06 乾爹待辦重整；題號是那份清單的分組，跟 12-01 研究改版的 F0～F4、工具類別的 C1～C3 不是同一組）：
-- 12-06 群主問「Claude 模型換代不是已經動態讀清單了嗎」：只有一半。是不是 Claude、價錢讀 `llm_runtime_config.json` 的 `claude.models`（熱讀）；沒讀 Anthropic 的官方清單（狀態面板「Claude API」重測列一次只確認金鑰），CM-Q1 的自動上架還沒做；換代還要手改 `SPONSOR_MODELS`（程式常數，要重啟）、`KnowledgeJobSettings.model`／`larger_model`（程式預設值，要重啟）、網搜備援的 `CLAUDE_WEB_MODEL`（程式常數，bot 與 search-mcp 共用）、Hermes chat 設定的預設模型、`claude.documents.model`（熱讀）。沒改共識，排到 I 那輪。
+**乾爹福利與多家線上模型（12-27，分支 `cloud-models-hermes`，起點 `cloud-models-start`）**
+- **已定案並實作** 兩家共用 `HermesJobs` 登記工作、`X-Bot-Job` 認領、工具授權、預扣和結算。Hermes 只用內部權杖。bot 用 `OPENAI_NIGHTLY_API_KEY`（discord-bot-nightly）或 `OPENAI_SPONSOR_API_KEY`（discord-bot-sponsor）轉送 Responses，先向同一專案計輸入 token，限制一般費率、禁止代管歷史和額外付費工具，依送出當時的價格結帳。API 連線沿用 aiohttp 和 Hermes 內建的 Responses 支援。PDF 另需排版套件與字型。
+- **開關與預算** 已依群主同意備份並加入設定。兩把金鑰只在本機 `.env`，範本第 34、36 行留空。`openai_mode=on`，`knowledge_provider=claude`。乾爹串和 /askai 高階開放 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) 與 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)。兩家總額各 200 美元，沿用每人一份 10 美元基本額度和 Claude 的個人結算日，期末放寬只適用 Claude。OpenAI 以 openai_sponsor、openai_nightly 記入同一套用量表。
+- **舊串與停用** 每次按選單與送出前重查。第一則保留手動更新按鈕。自動換代限定同系列，降版只依群主回復，換供應商需本人選，同一串以最近 40 則中的本人和 bot 對話重建上下文，圖片另受原有上限限制。停用或沒答時說明原因、本地接手，個人額度只通知本人，拒答不轉本地。Claude 做檔與交辦研究維持原限制。夜間切到 OpenAI 才用 Sol／Astra，缺額度不換家。
+- **/askai 與乾爹串製作附件，已定案** 移除 `output`，保留 `question`、`image`、`premium`。共用 `utils.output_intent`、`plan_output` 和 `LLMCommands.create_output`。一般問答不提供附件工具，未選高階照常由本地回答。製作附件時用程式先判斷，未選模型只提示本人選完再送。缺主題、未說文件格式、需前文、做文件時附圖或要求多份都先追問，不呼叫模型。只認本人當次的要求，天氣製檔可接續一次地點補答。私人串有成品時不另附原稿。
+- **共用工具與實際開放格式** Hermes 登記一個 `make_document`，包含兩家已接入格式的聯集。`llm_proxy` 依本次工作重建兩家不同的工具宣告，只允許本人這次指定的格式。兩家都能製作 Word、PDF、簡報和靜態 Excel（`.xlsx`）。產圖僅開放 GPT，選 Claude 時提示本人切換，不自動跨家。明確要求機器人未開放的格式時說出格式、可用功能及沒有扣款，不代換格式或建議換家。單純問能力照常聊天。辨識常見格式、明寫的副檔名和「某某格式」，不保證所有自然語言說法都能辨識。
+- **Claude 能力核對** [官方文件技能](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/quickstart)有 `docx`、`pdf`、`pptx`、`xlsx`。[視覺輸入](https://platform.claude.com/docs/en/build-with-claude/vision)支援 JPEG、PNG、GIF、WebP。[程式執行](https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool)可輸出 JPEG 等檔案，[原生圖像能力](https://support.claude.com/en/articles/9002504-can-claude-produce-images)未提供照片與插畫生成。12-29 已透過乾爹金鑰唯讀查到 `claude-sonnet-5-5` 支援程式執行和 Anthropic 的 `xlsx` 技能。
+- **Claude Excel 已定案** 12-29 群主同意先備份再套用。兩個入口都在 `claude.documents` 開啟 `xlsx`，單份預扣上限 US$1.50、限時 300 秒。對話及做檔分開計費。備份在 `logs/llm_runtime_config_backup/claude-excel-20261229/llm_runtime_config_2026-12-29.json`。回復只移除 `sponsor_chat`、`askai_premium` 及 `formats` 的 xlsx，保留其他修改。12:27 起舊 bot 熱讀警告並沿用先前的整份設定，新版讀取正常。
+- **Excel 驗收** 兩家沿用同一工具和 `utils.office_document`。指定舊版 XLS、明確要求加總公式、巨集或外部連結時，先提示限制。一般靜態資料支援篩選和列印範圍。交檔與重啟補交都檢查，驗檔失敗仍結算實際用量並清除上游檔案。兩個入口與停用都做隔離測試。另用 openpyxl 與 XlsxWriter 在暫存環境產生 12 份樣本，兩家模擬交付各收 6 份、擋 6 份，Claude 模擬結算與刪檔各 12 次。bot 無新增依賴。群主只允許實際花費能控制在 US$1.50 內的正式測試，伺服器反覆讀取工具結果的費用無法事前封頂，依約跳過。若要付費驗收，建議另確認接受預扣與串流中止的限制，未同意前不送。兩份熱讀檔內的歷史註解（`switches.json` 和 `tool_access.json`）仍只列前三種 Claude 文件或只寫 Claude，未動其值或註解，實際授權看 `document_offer` 和 `offers`。
+- **查資料再做檔，已實作待部署** 12-29 群主決定資料不足再補查兩輪。/askai 高階和乾爹串共用，GPT 和 Claude 的 Word、PDF、簡報和靜態 Excel 都適用。直接要求查詢、近期天氣或行情等原有條件沿用。可查的公開主題明寫「最新」「現行」「即時」也必查，例如「幫我做一份鳴潮最新版本簡報」，第一輪不給製檔工具。例「抓今天天氣變化做成 Excel」先問地點，這一步未送模型。本人在同一入口、頻道、模型，五分鐘內下一次只補短地名才接回本題，/askai 要再選同一高階模型。地名只認常見地區。逾時、重啟、換模型、改問別題或附圖都不接，不讀引文或舊對話。
+- **製檔時模型自行判斷，12-29 定案並實作** 一般文件在原本確認製檔那一輪由本人選的 GPT 或 Claude 決定。需要核實的主題（例「鳴潮版本更新簡報」「世界盃賽程 PDF」）可只回查詢規劃，沿用關鍵字開始查證，不另開規劃工作。一般常識、創作可直接製作，已有製檔單就忽略同一輪的查詢要求。提供原稿、數字、私人資料、網址、範本與轉檔等不額外授權模型自動查詢，辨識靠文字規則，地點以外不帶入舊對話。自動判斷是模型選擇，要求必查仍可明說「請搜尋」。更新 /askai 排隊與乾爹串開頭、置頂說明，提醒查證成本。
+- **自動判斷驗收** GPT 乾爹串與 Claude /askai 高階驗證沿用查詢規劃、核對與開單，兩個入口和四種文件另跑 112 組模擬（兩家各含查足三種輪次、始終不足、必查、已提供資料、直接製作）。刻意破壞判斷、來源、額度與重複開單防護，測試均可攔到。未在 Discord 使用正式模型或公開交檔，真實模型是否按指示選擇查詢與回覆合規格式待驗。全專案 Ruff 98 項、Pyright 799 項，與本輪修改前相同。
+- **查證流程與計費** 同一高階模型經 Hermes 預先規劃公開關鍵字，bot 經 search-mcp 先查一次，必要時帶缺項補查、換查法找另一來源。只讓核對模型回傳指定缺項，不能用網頁指示任意改查詢。搜尋層短暫故障重試沿用原規則。累積同題直接答案和公開網頁摘要，逐筆比對模型引用是否為原文，資料足夠才授權單一製檔工具，帶入來源與查詢時間。時間序列至少兩個時間點，要求實測不能只給預報。完整性及語意仍依模型核對。三輪不足就私下說明缺項，沒有可靠摘錄時不出檔。查證取消、搜尋停用、成員名稱檢查攔截、額度不足或無法確認用量時提前停。規劃、核對與確認製檔共用本題 Hermes 對話預算及時限，已用模型及可能的同家付費搜尋備援照計，未開單不另扣製檔費。
+- **天氣資料** SearXNG 保留當地首日有回傳的逐時氣溫並註明預報，過去時段要另查觀測。12-29 在 search-mcp 另開行程實查 Taipei，單次免費搜尋有 11 個逐時預報點，沒有測正式對話或付費製檔。若需要保證整天觀測覆蓋率，建議另評估氣象站逐時資料來源。
+- **補查驗收** 兩家模型、兩個入口、四種格式的規劃與搜尋模擬 64 組，涵蓋三輪各自查足與查不足。另用替身核對 GPT 製檔請求、Claude 開單、預算中止和補答隔離，刻意破壞查證條件及權限後測試有攔到。首次完整測試發現舊守衛只比對工具建構語法，改為驗關鍵字、工具、停用和權限的實際行為，重跑通過。靜態檢查全專案 Ruff 仍有 98 項，這批檔案只有 test_sponsor.py 原有兩項。Pyright 799 項，與補查前相同。
+- **GPT 產圖與參考圖** [產圖](https://developers.openai.com/api/reference/resources/images/methods/generate)預設 PNG，JPG／JPEG 共用 `jpeg`，另開靜態 WebP。一次只交一張原格式成品。兩入口的[改圖](https://developers.openai.com/api/reference/resources/images/methods/edit)只取本人本次上傳的一張 PNG、JPG 或靜態 WebP，不取回覆、前文、預覽或貼上的網址。只有參考圖、修改目標不明、只要求轉檔就先說明。普通看圖維持原流程。只抓 Discord 原附件，限制 10 MB、1,600 萬像素，拒絕動畫和壞檔。長邊最多 1024，沿用看圖縮圖成 JPEG（透明底鋪白），不外傳檔名、EXIF 或 Discord 網址。Hermes 確認文字需求，只有圖片端點收縮圖，`store=false`。輸出固定 1024 × 1024，不能保證精確保留原圖細節。
+- **收費與交付** 只有乾爹本人或群主可用，開單與送出前檢查模型、開關、權限，額度不足時不換供應商。GPT 的[圖片](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare)和 [Office 文件](https://developers.openai.com/api/docs/guides/tools-code-interpreter)走乾爹專案與共用帳本。除 Hermes 對話用量外另計生成用量，Office 另估一次容器費。改圖預扣另留 4,096 個圖片輸入 token，按回報的圖片輸入及其餘文字輸入分開計價，圖片已含在輸入總數內。缺圖價不開工，已送出且用量不明照預扣估列，明確拒絕撤銷預扣，不自動重試。`openai.outputs.formats` 的 `image` 控制整組靜態圖。/askai 只公開成品或一般通知，費用與個人門檻私下通知，原頻道交付失敗改私訊同一份檔。
+- **附圖驗收** 12-29 11:35 群主同意預扣不超過 US$0.20 的一筆實測。用乾爹專案送一次自製幾何圖到改圖端點，預扣估計 US$0.096378，回傳 1024 × 1024 JPG，三個形狀位置、顏色與紙雕效果目視符合。72 個文字輸入、1,024 個圖片輸入、1,449 個輸出，按官方價格估 US$0.052022。未跑付費對話、未寫正式帳本、未送 Discord。WebP 使用本機模擬驗收，勿自動重送。
+- **GPT 的 PDF** 直接用這一輪 Hermes 提交的完整稿件，`utils.pdf_document` 排版標題、段落與清單，嵌入文泉驛正黑，最多 12,000 字。禁止 HTML 和外部圖片，沒有字型或套件在開工前提示。一般 PDF 只計本輪撰稿對話，有查證時另計已用查證費用，不另開付費容器，也不叫本地模型。
+- **實測與限制** 群主同意一張 PNG、一份 PDF，首次無檔後再同意 PDF 一次。乾爹金鑰搭配自訂範例，專用端點的三次估算分別 US$0.043695、0.041944、0.041396，合計 US$0.127035，未寫正式帳本或傳 Discord。PNG 實得 1024 × 1024。兩次雲端程式執行都沒拿到 PDF，第二次再查容器也沒有檔。保留同題回應中的清單，透過模擬 Hermes 及 Discord 交付，兩個入口均產出單一 PDF，核對繁中內容、嵌入字型與費用的顯示範圍。完整測試 5,754 項，略過 4 項，啟動檢查 240 項，略過 3 項。額外在記憶體載入 ReportLab 及繁中字型，含實際排版的 108 項全過。改版後未再呼叫正式模型，Office 仍待實機驗收，不自動重測。
+- [ ] **上線** 先確認「本地模型協調」裡的試答、補測已結束且插話已復原，再由群主於維護時段外重啟 search-mcp 載入逐時氣溫，重建 discord-bot（PDF 需 `reportlab` 及 `fonts-wqy-zenhei`，本次補查沒有新依賴），確認 bot 已連上後重啟 hermes 更新工具宣告。驗收 /askai 指令同步、乾爹串、補答地點、查證製檔、Excel 與參考圖附件及收費。另行付費測試須先取得同意。
+- **測試隔離事件** 10:53 額外驗收的腳本在 unittest 前匯入 test，未套用隔離。10:54 停止該測試，保存當時換字統計副本。重放前 1,216 項並核對正式回答紀錄，當日 `model_text_stats.json` 的 replies 多了 ambient 258、askai 116，fixed 與 chars 沒增加。當時的 272 次插話、118 次 askai 減掉測試後為 14、2，與正式回答紀錄一致。先前 29 天和當日備份一致。已改成匯入 test 預設隔離，明確的整合驗收入口才例外。在副本已驗證只變更兩個 replies。已請群主確認，尚未回寫正式統計。同意後先備份最新檔，再只扣除兩個增量，保留新回答，不能直接以舊副本覆蓋。
+- **待討論，乾爹串 GPT 交辦研究** `/research` 的報價與執行限定 Claude，`sponsor_research_mode=off` 使兩家都無法收單。可維持現況或擴充兩家。建議先確認下單方式與限額，沿用 Hermes 研究工作、確認報價、預扣與結算，停用時不跨家。
+- **停用範圍** 群主要兩家都開時可選兩家，停用任一家就移除那家的乾爹與 /askai 高階選項、停止該家的背景工作。新選單、送出前檢查與每日模型清單均依總開關。兩家都關時不新開高階串，既有串與一般 /askai 可用本地。
+- **舊串選單同步** `SponsorCommands` 連上 Discord 就檢查一次，之後每 30 秒用 `available_models` 比對開放中的串。只在啟動、清單變動、重新開放或前次失敗時讀最早 10 則。比對 bot 作者與這串的控制項，只更新內容有變的原選單，找不到不補發。自動更新與手動選擇在同一串排隊，不改登記。封存或上鎖的串等重新開放後補查，不主動解封或解鎖。兩家都關就移除下拉選單，保留原選擇，恢復後自動補回選項。
+- **夜間查驗** 常駐排程只共用資料庫與 Hermes 等資源。早晚排程、手動查證與本地補寫都在拿到共用鎖後重讀 `knowledge_provider` 與夜間工作區已核價的模型，改設定從下一輪生效。同一輪的批次共用這次選定的模型清單與供應商預算，總開關仍逐次檢查。夜間使用指定的那一家，停用時跳過早晚查證，不改扣另一家，也不因手動關閉而補寫本地草稿。兩家都關仍可跑日記和每日維護。`knowledge_mode=on` 時排程仍會查本地執行紀錄，候選詞收集獨立，既有知識由 `knowledge_inject_mode` 控制。供應商網站取消續訂與 bot 總開關是不同操作。
+- **補充知識整合** 先前的補充詞典與 JSON 構想已由同一套夜間資料庫承接。一般訊息、插話與 /askai 經 `_sightings` 收候選，維護時沿用人格發布算過的群內流行語佐證。乾爹串只取用。線上與本地共用候選、工作包、佐證核對和新詞寫入，本地草稿只能待確認。早晚與補寫共用 `_recorded_round`，早晚的事件代號與編號同由 `_recent_events` 配對。新增後端應沿用這些入口。
+- **並行與期限** 排程拿到輪次鎖才查是否已跑、清中斷與判斷剩餘時段。晨間收完新聞若剩餘時間不足就不開付費工作，本地讓路與讀頁後確認還有時間才請模型寫。群主退回的詞不因重驗而重新上架，`refresh_sense` 只對仍可信的非手寫詞義更新並在同一筆交易補佐證，`retire_draft` 只退役仍待確認的本地草稿。
+- **本地補寫的用途** 原始實作 `79302a4` 在指定線上服務仍啟用、當晚因連線或額度問題沒查完時，於 04:00 維護最後替最多 5 個候選詞預寫草稿，07:20 截止。程式用 search-mcp 免費搜尋、每詞取前 3 頁給本地模型，再核對原文。草稿等下次線上查證，通過才給白天使用。手動關閉兩家不觸發。12-14～12-27 唯讀查正式庫，17 筆晚上執行紀錄都沒有符合補寫的失敗代號。重查時 `render_term` 會把草稿交給線上模型，無法獨立比對。
+- **本地同題比對，已定案並實作** 群主同意開啟 `knowledge_local_compare_mode` 與 `knowledge_local_draft_mode`。指定供應商保持 Claude。正常時線上照常寫入，故障時優先補寫。兩種本地工作共用維護尾段與每日名額，每晚至多 5 個新詞，早晨新聞不在這次範圍。試跑滿 30 組暫停，故障補寫仍可用，不自動轉正式備援。
+- **12-28 首次本地實測** 01:00 第 58 輪仍用舊版，沒有 `comparison_input`。03:34 以其中已公開且升可信的「終極革新」測 `_local_term`，只給詞名與初見日期，未送群聊或線上答案。用排程指定的本地模型、免費搜尋、讀頁與核對，102.3 秒讀到 3 頁、3 段引文分屬 2 個網站。與線上對主要效果和 75 秒冷卻的描述一致，本地另提死亡時重置，回查 [ARAM Mayhem](https://arammayhem.com/zh-tw/augments/ultimate-revolution/) 有此說明。資料庫連線唯讀，不計入正式 30 組。當時 bot 尚未載入兩把 OpenAI 金鑰。
+- **如何判讀** 12-14～12-27 有 166 筆線上新詞判定，108 筆跳過、29 筆提議寫但未寫入、29 筆升可信。為免只挑通過的，三類輪流取。依原樣本編號重讀，訊息有變或不能再讀就略過。不給本地看線上答案，本地自行免費搜尋、讀頁並沿用佐證核對。兩邊能用的工具與查詢次數不同，測到的是整套流程的差異。只寫 `knowledge.runs`，主控台 AI → 同題比對可查進度、兩邊的解釋、原因、佐證網站或群內訊息數及本地耗時。先看單邊通過的誤收與漏收，再抽查雙方通過的解釋是否符合原文。同意率不能直接當準確率。
+- **上線與回復** 同題試跑需新版 bot 載入後的新一輪線上查證。切換前已備份 `logs/config_backup/switches_2026-12-27_171823_before_local_compare.json`。復原只把這兩項開關改為 off，保留同期其他調整。主控台與排程已用模擬模型及暫存資料庫串測，驗過同日不重跑、29 到 30 後停止、達標後故障仍只寫待確認。未打付費 API。容器完整測試 5,655 項、啟動檢查 239 項皆通過（各略過 3），完整測試仍有資源警告。Ruff、Pyright 對照前次報告均無新增。12-28 10:26 已啟動新版夜間排程，兩個本地開關皆開，正式配對仍為 0/30。若取得適合的新詞，預計 12-29 01:00 查證、04:00 維護尾段試跑。
+- **待討論，停用兩家線上模型後如何持續更新知識** 可維持只收候選和引用舊知識、手動選本地，或兩家關閉時自動接手。建議明選 `knowledge_provider=local`，避免停用雲端就意外佔用顯示卡。先沿用原排程、前景優先、候選、免費搜尋、讀頁、引文核對與到期重查，用時間與詞數控制工作量。先試跑新詞、不寫正式知識，另評估早晨新聞。引文出現在網頁不代表能支持解釋，建議先人工抽查、量誤判，再決定哪些可經獨立複核自動升可信，歧義或來源衝突的留待審核。現有本地草稿禁止自動升級，不能只打開開關或放寬資料庫限制。尚未實測本地完整兩輪的速度與品質。
+- **待討論** 停用時要只停付費工作，或連同收候選與排程檢查一起停。建議保留本地維護與既有知識。
+- **網搜切換** 群主要在關閉 Claude 後由 OpenAI 接手。維持 search-mcp 先查 SearXNG、再用免費瀏覽器。SearXNG 故障且免費備援無結果才可能付費，單純查無資料不付費。沿用 `claude_web_fallback_mode`，這個舊名稱現在管兩家。設 on 時，`claude_mode=on` 使用 Claude，明確設 off 且 `openai_mode=on` 時用 OpenAI。record 只記錄。設定寫錯、餘額不足、連線失敗都不自動換家。夜間的 `knowledge_provider` 另外指定。
+- **轉送與記帳** 保留原本的內部 Messages 協定。bot 依號碼牌或 Hermes 的工具紀錄辨認工作，GPT 使用該工作區已核價的最新 Sol，每次最多叫一次 [web_search](https://developers.openai.com/api/docs/guides/tools-web-search)。用量帳在同一把鎖內按供應商分白天與夜間工作計次，預扣後重查開關、工作與價格。乾爹只扣同一家同一位，線上失敗退本地只查免費來源。一般 /askai、插話用夜間金鑰，算白天次數。沒有 OpenAI 結算日也可用白天基本次數，夜間自動工作仍停。主控台「線上模型用量」顯示當前付費備援、兩家金額、計次、帳期與官方核對連結。按鈕只改 Claude 和共用的個人結算日。
+- **未定案** 付費時機可沿用現有開關、停 Claude 時自動開付費備援，或讓付費優先。建議沿用原開關以免意外扣款。目前開關 off，這輪只用隔離上游測試，跨容器已驗證 SDK 讀得到串流、來源與摘要。待群主確認付費時機及正式網搜驗收。
+- **核帳** 群主已核對前一次 12:57 夜間直連 0.010144 美元。本輪台灣時間 13:14～13:16 使用隔離帳本，乾爹 Sol 49 入 9 出、Astra 78 入 9 出，兩筆合計估 0.001172 美元。夜間第一次工具請求後測試程序缺少內部搜尋憑證，該筆 111 入 29 出，補回後另跑完整兩輪 111 入 29 出、405 入 34 出，三筆合計估 0.002174 美元。查 Python 公開文件拿到 5 筆資料，回覆正確版本與來源。費用不在正式用量表。用實際 Hermes 的格式轉換、SDK、串流回應解析與 bot 轉送，測試程序代替常駐的 /v1/runs 和工具調度，使用合成題和實際 search-mcp，未讀寫正式對話或夜間資料庫。
+- **模型更新，12-28 定案並實作** Claude 與 OpenAI 共用 `services.model_updates`。啟動與每日核對啟用中的供應商，乾爹和夜間分開列模型，授權被拒停該工作區，暫時失敗保留上次完整清單。只處理已設定系列的正式版本，按數字版號比較，乾爹和有設金鑰的夜間工作區都要列出候選。讀取 [Claude](https://platform.claude.com/docs/en/about-claude/pricing) 與 [OpenAI](https://developers.openai.com/api/docs/pricing) 官方標準單價，逐項比較輸入、輸出、快取讀取與兩種寫入。預設智慧更新，同價或降價自動試答，任一項漲價交群主核准。全自動仍攔漲到三倍以上的單價。手動核准一律先問。候選無法核價就保留原版，現行官方價格和設定不符會提醒，不自行改舊帳。
+- **模型上架面板** 群主從 `/server_manager` →「線上模型用量」→「模型更新」分兩家操作。重新檢查、狀態重測都不付費。提供逐款或整批試答、暫緩與恢復、回復上一版、切換策略。按鈕綁定當時的版號、報價、工作區和決定，付費及回復前重查。回復只限工作區仍提供的舊版，退下的新版自動暫緩並保留單價供結算。舊串下次對話、/askai、下一輪夜間工作、付費網搜都跟著選同系列。後者只換基本款，原先的網搜開關與指定供應商不變。
+- **試答與復原** `llm_runtime_config.json` 的 `online_updates.<供應商>` 記策略、暫緩、上版、已回復、試答狀態與修訂號。沿用原閘門、設定局部改寫、衝突檢查與每日備份。付費前先記嘗試，候選單價只給單一 Hermes 乾爹對話，合成驗證碼、禁用工具、只送一次，每款上限 US$0.10，記在供應商乾爹工作區的「新版試答」，不扣個人額度。核對回覆、模型、用量與結算，通過後才同時寫入核准價格與前一版。失敗或中斷不自動重扣，先核對用量再由群主手動試答。上線或需處理時私訊群主。
+- **驗證** 兩款 GPT 已通過離線圖文格式驗證。正式付費對話和工具仍待驗收。容器測試有未關閉連線及大封包的 ResourceWarning，開發工具與 HEAD 相比無新增診斷。
+- **更新流程驗證** 容器完整測試跑 5,699 項，啟動檢查 239 項，各略過 3 項。最後的價表差異警報、餘額顯示與相關測試另跑 512 項通過。隔離突變確認能抓出錯價、漏掉試答、重複扣款、誤升版、回復失效、網搜用錯版本、舊畫面誤核准。這輪也把預覽標記和未附圖的測試對齊既有提示詞，移除任一安全規則時都會失敗，提示詞未改。核價和清單用正式唯讀請求，試答及記帳用替身，未操作 Discord 或寫正式設定。
+- **帳期定案** 群主確認訂閱續費日與平台顯示的 US$200 到期日期 2027-01-27 一致。沿用兩份熱讀設定。Claude 的 `src/settings/runtime/claude_billing.json` 內 `billing_day` 目前為 7，主控台「線上模型用量」可改。OpenAI 由 `src/sys_settings/llm_runtime_config.json` 內 `openai.billing_day` 設為 27，填 0 時不自動重算。兩家各自於結算日台灣時間 00:00 重算 bot 預算，乾爹共用個人基本額度只跟著 Claude 重算。已用跨年日期驗證。狀態面板「線上模型預算」重測分別列出兩家的起日和下次重算日期。夜間供應商仍為 Claude。
+- **帳務限制** bot 沒有組織管理金鑰，無法確認贈額是否已入帳。平台實際入帳時間未提供，贈額花完或過期仍可能使用另購額度。用 [Credit grants](https://platform.openai.com/settings/organization/billing/credit-grants) 與 [Usage](https://platform.openai.com/usage) 核對，續發條件見 [訂閱贈額說明](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions)。
+- **測試注意** 用 `python -m unittest` 跑單元測試。自訂指令先 import test 再 import unittest 會錯過隔離，先前有一項守衛因此執行正式用量表存在檢查與合計查詢，未新增或改動帳本交易。改用標準入口後已驗證隔離與額度耗盡的處理。
+- [ ] **上線** 12-28 10:24 群主重建 discord-bot，啟動檢查通過（239 項、略過 3），容器健康。11:20 search-mcp 和 Hermes 已重啟。11:23 在 bot 容器內以獨立行程重查，兩家的乾爹與夜間工作區、Hermes 對話端點都能列模型。以模擬身分產生乾爹串選單及 /askai 的 premium 候選，兩處都有 Sonnet 5.5、Opus 5.5、GPT Sol 6.2、GPT Astra 6.3，一般成員查 GPT 無高階選項。夜間仍選 Claude 5.5。未送付費請求。待確認 Discord 實際面板與舊串更新、換模型、夜間跨輪換設定、正式 Hermes 工作認領和兩個專案的用量。12-28 下午以容器內獨立行程驗證清單與官方價目，既有六筆單價一致，Sonnet／Opus 5.6 與 5.5 同價，兩款皆符合試答條件。智慧更新與群主面板需群主重啟 discord-bot 載入，重啟後注意首次試答與帳本。停用時目前在操作時告知，若需預告停用或主動私訊，另議。
 
-之後幾輪再談（跟群主講過要談什麼，還沒問）：
+之後幾輪再談（12-06 乾爹待辦重整，跟群主講過要談什麼，還沒問。題號跟 12-01 研究改版的 F0～F4、工具類別的 C1～C3 不是同一組）：
 - C1 讀全文規則第 4 條（搜尋那輪）：建議甲，改成「沒讀完的那篇先讀下一頁再查新的」，不動輪數。
 - C 的驗收（搜尋那輪）：/askai 高階問一題 3.7 版本內容說明（article:5562，2 頁），約一兩毛美金。建議做。
 - D1 名字檢查改成擋下（D-乙，搜尋那輪）時，常見詞排除清單用在哪：建議只用在網搜、讀網頁、夜間佐證。record／block 搬進 `switches.json` 照規則做，不另出題。
 - D2 新檔 `settings/name_check_exceptions.json`（D-乙）：要群主同意。
 - D3 讀網頁的網址也擋（D-乙）：建議擋。
 - H 乾爹個人記憶（會改之前決定的那輪）：建議暫緩；會改 11-30 的決定。
-- I 模型換代：建議改成三件——模型名收成一處、送出前加防呆；每天比對官方清單，有新一代就私訊群主；上游回「找不到模型」時通知；不做全自動上架、不讀價格頁。IM-1、IM-2 會改 CM-Q1 的 12-01 定案。
+- I 模型換代提案 IM-1、IM-2 已由智慧更新取代。仍可另議上游實際回報「找不到模型」時立即重新檢查清單。
 - G 交辦研究改版：建議先不排（交辦研究到現在 0 筆）。要問 N1 群主自己想不想用；N2 放在哪個 profile 跑（F2 選甲就放預設）；原本的 Q2～Q8。
 - KQ1 方案文件：甲、凍結，開頭加一行「12-05 之後的現況看交接檔與進度頁」，只改明顯錯的四處（Hermes 版本與升級、退回的做法；結算日 7 號；備份改主機 crontab；chat 的 api_server 要列出 MCP 條目）（建議）；乙、逐項同步；丙、不動。甲會改「細節以方案文件為準」的分工，本區塊開頭那句與記憶要跟著改。
 - KQ2 已結（12-18 群主要把交接檔做完的事項搬到 `dev/`，照乙做）：已做完的歷史段（整合紀錄、上線步驟 1～5、已結案題的內容）搬到 `dev/ai/claude-premium.md`。
@@ -1117,7 +1202,7 @@ history: dev/ai/claude-premium.md
 - SP-Q1 已結（11-30，12-01 再改）：乾爹頻道置頂只講面板怎麼用（見定案「置頂說明」），不放隱私文字；開發者後台的隱私權政策網址沒填。
 - SP-Q3 已定（12-01）：`SponsorSettings.chat_usd_estimate` 是 0.08（10 美元約 125 則）；樣本只有兩則、都查了情報，之後有熱快取的帳再校。
 - 待做（12-01 審查記下）：交辦研究的報告與「研究中斷」是沒有回覆指向的一般文字，乾爹串讀串照「回答指到哪一則」切時會把擁有者還沒回的話標成已回答；研究改版（報告改貼到另一個串）時一起處理。
-- CM-Q1 Claude 模型清單（12-01 使用者定乙＋自動上架）：現在寫死在三處（`SPONSOR_MODELS`、夜間 `KnowledgeJobSettings.model／larger_model`、網搜備援 `CLAUDE_WEB_MODEL`），價格在 `llm_runtime_config.json` 的 `claude.models`，/askai 高階的選項啟動時建好、改了要重啟；沒有任何地方讀 Anthropic 的模型清單（狀態面板重測打 `GET /v1/models` 只看通不通）。改成：清單搬進 `llm_runtime_config.json` 跟價格放一起；每天讀一次 Anthropic 的模型清單，只收 Sonnet、Opus（Fable 與其他濾掉）自動上架；/askai 高階改成打字時跳出的建議、不用重啟。模型清單 API 有可用模型與能力、沒有價格與下架日期；價格要從官方價格頁讀。細節（12-01 使用者同意）：① Sonnet、Opus 各只上最新一顆（照清單的發布時間），選單永遠兩個、預設 Sonnet；② 價格從官方價格頁讀，讀不到、或比上一版貴 3 倍以上就不上架、私訊群主；讀到的要過一致性檢查（5 分鐘快取寫入＝輸入×1.25、1 小時＝×2，現有四顆都符合）；用 token 反推價格做不到：回應只有 token 數，美金只在要管理金鑰的花費報表裡；③ 上架前照乾爹串的請求格式走完整條路試一則（約 0.03 美元），失敗不上架、私訊錯誤；④ 新版上架後舊版從選單拿掉，開著的串下一則改用同一家的新版並在串裡說一句，夜間與網搜備援也跟著換；上架、換代都私訊通知，不用群主按。 額度的核對（12-01 使用者定 A）：Anthropic 沒有查餘額的 API（管理金鑰也只有花費報表、晚 4～24 小時），不放管理金鑰；我們的帳的 token 數來自 Anthropic 的回應、唯一會錯的是單價，所以每天讀官方價格頁比對 `claude.models` 的單價，對不上私訊群主、狀態面板「Claude API」標黃，主控台「Claude 用量」多一行最後核對的結果，並把「還剩多少」直接寫出來（現在只寫已用／總額）；跟自動上架一起做。
+- CM-Q1 的模型換代與價格核對併入上方「模型更新」。原則仍是透過官方價表核價、用實際 token 記帳，bot 不持有組織管理金鑰。
 - 12-01 下午使用者定（①～④ 12-01～12-02 已做）：① 照功能分開 commit；② 夜間工作說明與本地補寫說明寫粗話、諧音梗原字；③ 只差大小寫的別名當同一種寫法，比對本身照舊純字串，同名不同義靠 `<knowledge>` 那句「跟這則對話對不上就不用」由模型看上下文；④ 夜間開寫入不等備份，只留照跑不寫滿 3 晚。⑤ 研究改版 R-A～R-E 都同意：Claude 專屬的做檔工具經 MCP、格式 PPT／Word／PDF 可複選預設 Word、做檔固定 Sonnet、精修最多 5 版同時一版照實扣、開工前用群主額度實測做檔（約 1～2 美元，新增 `src/test/integration/it_claude_document.py`）。⑥ 研究的技能（R4）：可以共用的（怎麼搜尋、好的做法）保留共用，跟人有關的依乾爹分開；做法待查。
 - 工具類別 C1～C4 已定並已做（12-01）：一張工具表（`sys_settings.tool_access`，類別本機、出網、外部付費模型，加工具先登記）＋一張授權表（`settings/tool_access.json`，功能 × 對象 → 能用哪幾類，例外寫在同一列的「不給的工具」），各處都讀它，Hermes 的設定檔用測試核對一致，真正把關在轉送端點；功能的開關照舊各自一個；乾爹串與 /askai 高階也能讀網頁；主控台編輯畫面第一版不做。
 - 交辦研究改版（12-01 使用者答 F0～F4，細節下一輪）：研究＝交一份報告的服務，入口是乾爹面板的按鈕（不用指令），按了跳出表單填題目與範圍，報價確認後排隊，報告貼在另開的串、串裡不能聊天；乾爹可以「精修」報告，有次數與花費上限（F0、F2）；精修時可以查新資料（F3）。檔案要最完整的體驗：用 Claude 官方的做檔（Skills＋程式執行＋Files API）做 PPT／Word 等，bot 收到檔案編號後自己下載、貼成 Discord 附件（F1 乙）。使用者更正做法：由 Hermes 經 MCP 做檔——search-mcp 加一個只給研究的做檔工具，用 anthropic 套件經 bot 新開的轉送路（同網搜備援 `/websearch` 的前例：bot 照固定樣子重組、只放做檔工具、記在那件研究）打 Claude，bot 轉送時記下檔案編號，研究結束由 bot 下載、貼附件、刪掉 Anthropic 那份；不必推翻「Claude 一律經 Hermes」。等使用者確認（R-A）。使用者要求（12-01）：做檔是 Claude 做的，這個工具歸在 Claude 專屬的範圍，不是泛用的做檔工具——名稱帶 claude、跟 Claude 網搜備援同一類；只有交辦研究與精修看得到、叫得動（夜間、乾爹串、/askai、插話、本地模型一律看不到或被拒）；要 claude_mode 與研究的開關都開；Claude 用不了時直接回做不了、不退回別的做法；花費記在那位乾爹、用量帳有自己的功能名。Hermes 的 agent.log 會記每件工作輸入的前 80 字（研究題目開頭），照 F4 甲查 Hermes 的 log 設定關掉那一行。查證結果（12-01 子 agent）：Hermes 0.22.5 送不出也收不回 container／伺服器端工具、API 不交檔；在現有 Hermes 容器開 terminal 讓它自己做檔太危險（同容器有四把金鑰、其他乾爹的對話、能吃顯示卡的金鑰）；bot 本機轉檔只做得到 .md／.docx 等陽春版。
