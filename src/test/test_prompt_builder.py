@@ -118,6 +118,13 @@ class PromptBundleContractTests(unittest.TestCase):
         self.assertIn("只能用<web_context> 或你查到的資料給的 URL", with_tools)
         self.assertIn("不可編造<web_context> 或你查到的資料以外的數字", with_tools)
 
+    def test_only_supplied_web_results_need_the_keyword_citation_note(self):
+        """只有關鍵字搜尋會預先附結果。工具自己交代來源，兩種情況都不該捏造網址。"""
+        with_results = build(web_context=["搜尋結果"]).messages[1]["content"]
+        self.assertIn("最多 3 個", with_results)
+        self.assertIn("沒有網址", with_results)
+        self.assertNotIn("<web_context_directive>", build(has_tools=True).messages[1]["content"])
+
     def test_system_then_user_message(self):
         bundle = build(**EVERYTHING)
         self.assertEqual([m["role"] for m in bundle.messages], ["system", "user"])
