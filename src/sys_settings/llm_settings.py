@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Sequence, Tuple
 from urllib.parse import quote_plus
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sys_settings.paths import LOGS_DIR, SYS_SETTINGS_DIR, prompt_file
@@ -300,6 +300,15 @@ class ClaudeModelPrice(BaseModel):
     cache_read: float = Field(ge=0)
     cache_write_5m: float = Field(ge=0)
     cache_write_1h: float = Field(ge=0)
+    image_input: float | None = Field(default=None, gt=0)
+
+    @model_serializer(mode="wrap")
+    def _serialize_price(self, serialize) -> dict[str, Any]:
+        """沒有圖片單價的模型維持原來的報價和設定檔格式。"""
+        data = serialize(self)
+        if self.image_input is None:
+            data.pop("image_input", None)
+        return data
 
 
 def _warn_unknown_fields(cls: type[BaseModel], data: Any, where: str) -> Any:
@@ -362,7 +371,7 @@ class ClaudeBudget(BaseModel):
 
 
 #: Claude 做檔能做的格式（官方技能的名字就是格式名）
-DocumentFormat = Literal["docx", "pdf", "pptx"]
+DocumentFormat = Literal["docx", "pdf", "pptx", "xlsx"]
 
 
 class ClaudeDocumentFormat(BaseModel):
@@ -391,7 +400,8 @@ class ClaudeDocumentFormat(BaseModel):
 
 def _default_document_formats() -> dict[str, ClaudeDocumentFormat]:
     return {"docx": ClaudeDocumentFormat(cap_usd=1.5), "pdf": ClaudeDocumentFormat(cap_usd=1.5),
-            "pptx": ClaudeDocumentFormat(cap_usd=3.0, max_seconds=420.0, eta_minutes=2)}
+            "pptx": ClaudeDocumentFormat(cap_usd=3.0, max_seconds=420.0, eta_minutes=2),
+            "xlsx": ClaudeDocumentFormat(cap_usd=1.5)}
 
 
 class ClaudeDocuments(BaseModel):
@@ -413,7 +423,7 @@ class ClaudeDocuments(BaseModel):
     - `later_steps_usd`：每次請求替之後幾步留的錢：伺服器每跑一步都重讀前面的內容，守門照偏高的估計一步步加上去；送出前
       照剩的錢夾輸出上限時先扣掉這筆。開單時剩的錢要夠一次請求（第一步、這筆、`min_output_tokens` 的輸出），不夠就不開單。
     - `max_steps`：每種格式最多讓伺服器跑幾步工具；`max_requests`：每種格式最多送幾次（第一次加上續跑）。
-    - `max_markdown_chars`：交來的內容最多幾字；`draft_max_chars`：下一輪交給模型的原稿最多幾字。
+    - `max_markdown_chars`：交來的內容最多幾字。`draft_max_chars` 保留相容舊設定，製作附件只用本輪文字。
     - `hold_max_seconds`：檔做好後等開單那一輪的回答貼完最多幾秒，過了照樣交。
 
     多寫或拼錯的欄位記一行警告、不採用；數字不合理（上限是 0 或負的）整份設定檔不採用、沿用上次讀到的。
@@ -484,11 +494,23 @@ class ClaudeConfig(BaseModel):
     documents: ClaudeDocuments = Field(default_factory=ClaudeDocuments)
 
 
+class OpenAIOutputs(BaseModel):
+    """乾爹串與 /askai 高階共用的 GPT 附件設定。影像模型獨立於對話與網搜，格式清單為空就停用。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    formats: tuple[Literal["image"] | DocumentFormat, ...] = ("image", "docx", "pptx", "pdf", "xlsx")
+    image_model: Literal["gpt-image-2.6-flare"] = "gpt-image-2.6-flare"
+    # 改圖的原圖和文字輸入單價不同，換影像模型時須一起核對單價與預扣。
+    image_price: ClaudeModelPrice = Field(default_factory=lambda: ClaudeModelPrice(
+        input=5, image_input=8, output=30, cache_read=1.25, cache_write_5m=0, cache_write_1h=0))
+
+
 class OpenAIConfig(BaseModel):
     """OpenAI 的總額和結算日獨立，預設不開放付費請求，需另開啟總開關。"""
 
     model_config = ConfigDict(extra="forbid")
     models: dict[str, ClaudeModelPrice] = Field(default_factory=dict)
+    outputs: OpenAIOutputs = Field(default_factory=OpenAIOutputs)
     # 0 表示還沒確認贈額到期日，跨月不能再發一份。
     billing_day: int = Field(0, ge=0, le=31)
     budget: ClaudeBudget = Field(default_factory=lambda: ClaudeBudget(relax_last_days=0))

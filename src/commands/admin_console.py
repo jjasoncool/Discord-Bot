@@ -446,7 +446,8 @@ def render_comparisons(entries: list[dict] | str, page: int = 0) -> discord.ui.L
 #: 用量帳裡的功能代號 → 主控台上的叫法（沒列到的照代號顯示）
 _CLAUDE_FEATURES = {"sponsor_chat": "乾爹串", "askai_premium": "/askai 高階", "research": "交辦研究",
                     "nightly": "夜間工作", "knowledge_evening": "夜間資料庫（晚上）", "knowledge_morning": "夜間資料庫（早上）",
-                    "web_fallback": "付費網搜備援", "claude_document": "Claude 做檔", claude_usage.FEATURE_MODEL_TRIAL: "新版試答"}
+                    "web_fallback": "付費網搜備援", "claude_document": "Claude 做檔", claude_usage.FEATURE_MODEL_TRIAL: "新版試答",
+                    claude_usage.FEATURE_OPENAI_IMAGE: "OpenAI 產圖", claude_usage.FEATURE_OPENAI_DOCUMENT: "OpenAI 做檔"}
 
 
 def claude_usage_lines(summary: claude_usage.Summary, budget, *, provider: str = "claude") -> str:

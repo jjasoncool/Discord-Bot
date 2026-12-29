@@ -28,14 +28,14 @@
   照 `table_problem()` 標燈：一律不給的紅（一個功能的列都沒有也算），沿用上一次與缺列的黃（缺列可能是故意的，要關掉
   一個功能寫空的 categories）。
 - 加工具：在 `TOOLS` 登記類別（測試擋漏登記），再到授權表給要用的功能。
-- 共同規則跟著類別走：出網（network）的查詢字與網址送出前先過群友名字檢查；外部付費模型（paid_model）要 `claude_mode`
-  開著、花費記在叫它的人、Claude 用不了就直接回做不了（不退回別的做法）。
+- 出網（network）的查詢字與網址送出前先過群友名字檢查。外部付費模型（paid_model）要開啟所選供應商，
+  費用記在發問者名下，無法使用就停止。
 
 例外與決策：
 - Claude 網搜備援不是模型叫的工具，不在工具表：它是網路搜尋（出網）在 SearXNG 壞掉時的內部做法，照舊由開關
   `claude_web_fallback_mode` 管；它會花外部模型的錢，帳記在叫網路搜尋的那一題。
-- Claude 做檔（`make_document`）是模型叫的工具，在工具表（外部付費模型）：模型決定要不要叫、交什麼內容，誰能用要照
-  授權表給；另外有自己的開關 `claude_document_mode`。
+- 附件工具 `make_document` 只開放給這一題明確要求的格式。Claude 另查 `claude_document_mode`，
+  GPT 查 `openai.outputs.formats`。
 - 工具表放程式、授權表放設定檔：工具屬於哪一類跟著程式改（新工具本來就要寫程式），誰能用哪些是群主隨時會調的。
 - Hermes 那邊的工具名照工具表的 `server` 組：bot 的設定（`HermesSettings.search_mcp_server`、`tools_mcp_servers`）與
   Hermes 對話 profile 的設定檔要用同樣的條目名稱（測試核對）。
@@ -56,7 +56,8 @@ logger = logging.getLogger(__name__)
 
 TOOL_ACCESS_PATH = SETTINGS_DIR / "tool_access.json"
 
-#: 本機（只查 bot 自己的資料）、出網（查詢字或網址送到外面）、外部付費模型（花 Claude 的錢）
+DOCUMENT_TOOL_NAME = "make_document"
+#: 本機（只查 bot 自己的資料）、出網（查詢字或網址送到外面）、外部付費模型
 CATEGORIES = ("local", "network", "paid_model")
 #: 群主、乾爹、所有人、沒有發問的人（夜間工作）
 AUDIENCES = ("owner", "sponsor", "everyone", "system")
@@ -92,8 +93,8 @@ TOOLS: Mapping[str, Tool] = MappingProxyType({tool.name: tool for tool in (
     # 宣告給模型的只有 Hermes；本地模型看到的是 bot 宣告的 web_search（輪數、額度、名字檢查在 bot），去查那一步也叫它
     Tool(INTERNET_SEARCH_TOOL, "network", "網路搜尋", "intel", ("web_search",)),
     Tool(READ_WEBPAGE_TOOL, "network", "讀網頁", "intel"),
-    # 收單就回、檔在 bot 背景做（services.claude_documents）；本地模型沒有
-    Tool("make_document", "paid_model", "Claude 做檔", "bot_docs"),
+    # 兩家共用同一個 Hermes 工具，是否能製作附件還要看這題的授權。
+    Tool(DOCUMENT_TOOL_NAME, "paid_model", "製作附件", "bot_docs"),
 )})
 
 

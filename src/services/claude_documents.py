@@ -1,4 +1,4 @@
-"""Claude 做檔：把模型整理好的內容（Markdown）交給 Claude，用程式執行加官方技能做成 Word、PDF 或簡報檔，做好交給功能層貼出去。
+"""Claude 做檔：把模型整理好的內容（Markdown）交給 Claude，用程式執行加官方技能做成 Word、PDF、簡報或 Excel 檔，做好交給功能層貼出去。
 
 架構定位：服務層（`services`），不 import discord。依賴 `services.claude_usage`（預扣、結算、計價）、`services.llm_proxy`
   （上游錯誤的分類與通知，跟轉送端點同一份）、`services.llm_service`（輸入估計、Claude 狀態）、`sys_settings.llm_settings`
@@ -131,18 +131,19 @@ from sys_settings.llm_settings import (
 from sys_settings.paths import prompt_file
 from sys_settings.pgvector_settings import CLOUD_LLM, qualified
 from sys_settings.time_settings import APP_TZ
-from utils import hot_files, owner_alerts
+from sys_settings.tool_access import DOCUMENT_TOOL_NAME as DOCUMENT_TOOL_NAME
+from utils import hot_files, office_document, owner_alerts
 from utils.background_tasks import spawn
+from utils.output_intent import IMAGE_FORMATS
 from utils.pg_store import PgStore, db_errors
+from utils.safe_fetch import read_capped
 
 logger = logging.getLogger(__name__)
 
-#: 工具表、Hermes 的條目 include 用同一個名字
-DOCUMENT_TOOL_NAME = "make_document"
 #: 用量帳的功能代號（主控台標「Claude 做檔」）
 DOCUMENT_FEATURE = "claude_document"
-FORMATS = ("docx", "pdf", "pptx")
-FORMAT_LABELS = {"docx": "Word", "pdf": "PDF", "pptx": "簡報"}
+FORMAT_LABELS = {"docx": "Word", "pdf": "PDF", "pptx": "簡報", "xlsx": "Excel"}
+FORMATS = tuple(FORMAT_LABELS)
 #: 做檔那次請求的 system（熱讀）
 RULES_PATH = prompt_file("claude_document_rules.txt")
 #: 容器裡的檔名固定用英數：標題是模型寫的，不放進指令與路徑
@@ -152,17 +153,16 @@ DOCUMENT_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": DOCUMENT_TOOL_NAME,
-        "description": ("把整理好的完整內容（Markdown）交給 Claude 做成 Word、PDF 或簡報檔。乾爹明講要檔時才用；一份內容叫一次，"
-                        "要幾種格式一次給齊。回「已開始做」就不要再叫，檔做好會另外貼出來；回「做不了」就照原因跟乾爹說、"
-                        "不要再試。"),
+        "description": ("只在本人這一題明確要求附件時使用，依這次授權的格式提交一份完整內容。"
+                        "檔做好會另外貼出來，不要重複呼叫或自行編造下載連結。"),
         "parameters": {
             "type": "object",
             "properties": {
                 "content_markdown": {"type": "string",
                                      "description": "完整的內容，Markdown（標題、段落、清單、表格）。檔案裡就是這些字，不會另外補。"},
                 "title": {"type": "string", "description": "檔名用的短標題（20 字內），不含副檔名。"},
-                "formats": {"type": "array", "items": {"type": "string", "enum": list(FORMATS)},
-                            "description": "要的格式：docx（Word）、pdf、pptx（簡報）；沒講就給 [\"docx\"]。"},
+                "formats": {"type": "array", "items": {"type": "string", "enum": [*FORMATS, *IMAGE_FORMATS]},
+                            "description": "只填本題允許、本人指定的一種格式。"},
             },
             "required": ["content_markdown"],
         },
@@ -271,6 +271,8 @@ def skill_ref(fmt: str) -> dict[str, str]:
 def document_body(fmt: str, markdown: str, *, rules: str, cfg: ClaudeDocuments, max_tokens: int) -> dict[str, Any]:
     """做一種格式第一次送出的請求。只帶那種格式的技能（多帶用不到的會拖慢）；不帶思考、網搜、MCP、官方換手、取樣參數。
     不經轉送端點的整理（`prepare_relay_body` 會刪掉容器與伺服器端工具）。"""
+    if fmt == "xlsx":
+        rules += "\n\n【Excel】\n" + office_document.SPREADSHEET_RULES
     task = (f"請把 <content> 裡的內容做成{FORMAT_LABELS[fmt]}（.{fmt}），檔名 {CONTAINER_NAMES[fmt]}。照規則做，只交這一個檔。"
             f"\n\n<content>\n{markdown}\n</content>")
     body: dict[str, Any] = {
@@ -588,14 +590,7 @@ def input_tokens(body: Mapping[str, Any]) -> int:
 
 async def _read_capped(resp: aiohttp.ClientResponse, cap: int = 1024 * 1024) -> bytes:
     """讀整份回應、最多 `cap` 位元組（`content.read(n)` 只回緩衝裡現有的，可能只拿到一半）。"""
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in resp.content.iter_chunked(64 * 1024):
-        size += len(chunk)
-        if size > cap:
-            break
-        chunks.append(chunk)
-    return b"".join(chunks)
+    return await read_capped(resp, cap, truncate=True) or b""
 
 
 def _error_text(data: bytes) -> str:
@@ -679,7 +674,7 @@ class ClaudeFiles:
 
 @dataclass
 class DocFile:
-    """要貼出去的一個檔：格式（`docx`、`pdf`、`pptx`、原稿是 `md`）、給乾爹看的檔名、內容。"""
+    """要貼出去的一個檔：格式（`docx`、`pdf`、`pptx`、`xlsx`、原稿是 `md`）、給乾爹看的檔名、內容。"""
 
     fmt: str
     name: str
@@ -1612,6 +1607,9 @@ class DocumentOrders:
             except FILE_ERRORS as exc:
                 logger.warning("Claude 做檔 %s：下載 %s 失敗：%s", order.order_id, file_id, type(exc).__name__)
                 failed[fmt] = REASONS["download"]
+                continue
+            if fmt == "xlsx" and not await asyncio.to_thread(office_document.valid, data, fmt):
+                failed[fmt] = "Excel 未通過檢查，請使用有資料的靜態工作表，不含公式、巨集或外部連結"
                 continue
             docs.append(DocFile(fmt, f"{name}.{fmt}", data))
         draft = DocFile("md", f"{name}.md", order.markdown.encode("utf-8")) if order.markdown is not None else None

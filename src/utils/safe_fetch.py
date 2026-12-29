@@ -7,6 +7,7 @@
   夜間資料庫查證網頁佐證（`llm.ambient.ambient_knowledge`）。
 
 介面：
+- `read_capped(resp, max_bytes, truncate=False)`：讀取固定端點的回應也可共用長度限制，過大回 None。
 - `public_only_session()`：給這裡用的連線。主機名稱解析到內部網路的位址就不連；不自動解壓；不記 cookie；不看代理伺服器的
   環境變數；不帶識別字串（User-Agent）。要帶就每次請求自己給 `headers`。
 - `fetch(session, url, *, allowed=public_url, max_bytes, timeout, connect_timeout=, read_timeout=, max_redirects=, headers=,
@@ -202,7 +203,7 @@ async def fetch(session, url: str, *, allowed: Callable[[str], bool] = public_ur
                 if declared and declared > max_bytes and not truncate:
                     return Fetched(None, f"太大（{declared / 1024 / 1024:.1f} MB）", "too_big", resp.status, content_type,
                                    current)
-                data = await _read_capped(resp, max_bytes, truncate)
+                data = await read_capped(resp, max_bytes, truncate)
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             if isinstance(getattr(exc, "os_error", None), InternalAddressError):
                 return Fetched(None, "主機解析到內部網路位址", "refused", final_url=current)
@@ -217,7 +218,7 @@ async def fetch(session, url: str, *, allowed: Callable[[str], bool] = public_ur
     return Fetched(None, "轉址太多次", "refused", final_url=current)
 
 
-async def _read_capped(resp, max_bytes: int, truncate: bool = False) -> Optional[bytes]:
+async def read_capped(resp, max_bytes: int, truncate: bool = False) -> Optional[bytes]:
     """邊讀邊算，超過上限回 None（`truncate` 時回前 `max_bytes` 個位元組）、剩下的不讀：對方沒先講大小時，
     不能把整個回應先讀進記憶體再算。"""
     chunks: list[bytes] = []

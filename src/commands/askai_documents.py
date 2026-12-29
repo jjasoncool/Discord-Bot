@@ -10,6 +10,7 @@
   下層：`services.claude_documents.get_document_orders()`（做檔服務交檔時叫 `deliver`；這裡叫它取消一輪）、discord.py。
 
 介面：
+- `deliver_output`：OpenAI 產圖或文件直接回這個互動，和做檔單共用上傳與私訊規則。
 - `FEATURE`：/askai 高階開單的功能名；`lock_for(user_id)`：一人一次一張的鍵。
 - `files_postable(interaction)`：bot 與發問者在下指令的頻道都貼得了檔（不行就不給做檔工具）。
 - `document_round(interaction)`：這一題的 `DocumentRound`（交檔在下指令的頻道、開單時沒有回覆對象、一人一把鍵、
@@ -210,9 +211,35 @@ async def tell_privately(client, origin, user_id: Any, lines: Sequence[str], *, 
         logger.info("%s：本人那則沒送到", what)
         return
     if files:
-        attachments = [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in files]
+        attachments = _attachments(files)
         if await send_dm(user, files=attachments) is None:
             logger.info("%s：私訊的檔沒送到", what)
+
+
+def _attachments(files: Sequence[DocFile]) -> list[discord.File]:
+    return [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in files]
+
+
+def _dm_files(files: Sequence[DocFile], lines: list[str]) -> list[DocFile]:
+    lines += [DM_TOO_BIG.format(name=doc.name, size=len(doc.data) / _MB, limit=DM_UPLOAD_LIMIT / _MB)
+              for doc in files if len(doc.data) > DM_UPLOAD_LIMIT]
+    return [doc for doc in files if len(doc.data) <= DM_UPLOAD_LIMIT]
+
+
+async def deliver_output(interaction, public: str, private: Sequence[str], file: DocFile | None = None) -> None:
+    """原頻道只貼附件與模型資訊。失敗改私訊現有檔案，不能重叫模型。"""
+    lines = list(private)
+    backup = []
+    if file is not None:
+        try:
+            await interaction.followup.send(public, files=_attachments([file]), ephemeral=False,
+                                            allowed_mentions=discord.AllowedMentions.none())
+        except DISCORD_IO_ERRORS:
+            lines.insert(0, "原頻道無法貼出附件，改用私訊交付。")
+            backup = _dm_files([file], lines)
+    if lines:
+        await tell_privately(interaction.client, interaction, interaction.user.id, lines, what="/askai 生成附件",
+                             files=backup, dm=bool(backup), pointer=channel_pointer(interaction.channel_id))
 
 
 class AskaiDocumentDesk:
@@ -251,9 +278,7 @@ class AskaiDocumentDesk:
         else:
             lines = [SPENT.format(cost=delivery.cost_usd), *withheld_lines(delivery, MONEY_REASONS)]
             dm_files = []
-        fitting = [doc for doc in dm_files if len(doc.data) <= DM_UPLOAD_LIMIT]
-        lines += [DM_TOO_BIG.format(name=doc.name, size=len(doc.data) / _MB, limit=DM_UPLOAD_LIMIT / _MB)
-                  for doc in dm_files if doc not in fitting]
+        fitting = _dm_files(dm_files, lines)
         lines += notice_lines(delivery.notices, order.charge.user_id)
         await self.tell_asker(order, lines, files=fitting, dm=bool(dm_files),
                               posted=posted if not delivery.interrupted else None, guild=guild)
@@ -268,7 +293,7 @@ class AskaiDocumentDesk:
         attached = list(delivery.files)
 
         def files() -> list:
-            return [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in attached]
+            return _attachments(attached)
 
         try:
             channel = self.client.get_partial_messageable(order.thread_id, guild_id=guild.id)

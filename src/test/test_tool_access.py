@@ -396,126 +396,54 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(intel=False, web=True, chat=False, image=False), self.offered(thread))
         self.assertEqual({"mcp__intel__internet_search", "mcp__intel__read_webpage"}, set(lc.hermes_tool_plan(thread).allowed))
 
-    async def test_the_document_tool_only_for_sponsor_threads_handed_to_hermes_with_its_switches_on(self):
+    async def test_ordinary_chat_never_gets_document_tools(self):
+        h = self.harness(on=True)
+        h.switch.claude_document_mode = h.switch.claude_mode = "on"
+        for feature in ("sponsor_chat", "askai_premium"):
+            for model in ("claude-opus-5-5", "gpt-6.2-sol", "主模型"):
+                with self.subTest(feature=feature, model=model):
+                    tools = await self.tools(h, model=model, feature=feature)
+                    self.assertIsNone(tools.documents)
+                    self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
+
+    def test_attachments_use_only_the_requested_format_and_current_message(self):
         h = self.harness(on=True)
         h.switch.claude_document_mode = h.switch.claude_mode = "on"
         orders = object()
-        settings = [ClaudeDocuments()]
-        self.enterContext(mock.patch.object(lc, "get_document_orders", lambda: orders))
-        self.enterContext(mock.patch.object(lc, "document_settings", lambda: settings[0]))
-        docs = DocumentRound(thread_id=501, reply_targets=[1003, 1002])
-        thread = await self.tools(h, model="claude-opus-5-5", feature="sponsor_chat", ref="501", documents=docs)
-        tool = thread.documents
-        self.assertIsNotNone(tool)
-        self.assertEqual(("sponsor", "claude_document", "1111", "501"),
-                         (tool.charge.workspace, tool.charge.feature, tool.charge.user_id, tool.charge.ref),
-                         "記在發問的乾爹、這一串（我的過往對話照 ref 算得到）")
-        self.assertIs(docs, tool.round)
-        self.assertIs(orders, tool.orders)
-        self.assertEqual(("sponsor_chat", ("docx", "pdf", "pptx")), (tool.feature, tool.formats))
-        self.assertEqual(lc.HERMES_SETTINGS.chat_budget_usd, tool.keep_usd,
-                         "預扣替這一輪留一件對話工作的預算：工具回了之後 Hermes 還要送請求寫回答")
-        plan = lc.hermes_tool_plan(thread)
-        self.assertIn("mcp__bot_docs__make_document", plan.allowed)
-        self.assertIn("make_document", plan.tool_names)
-        self.assertIn("【做檔】", plan.rules)
-        self.assertIn("現在能做：Word、PDF、簡報", plan.rules)
-        self.assertIn("make_document＝mcp__bot_docs__make_document", plan.rules.splitlines()[-1])
-        self.assertIn(DOCUMENT_TOOL, plan.runner.tools, "bot 工具端點替這件跑的那組裡有做檔（服務本身在 test_claude_documents）")
-        self.assertIn("對話內容最後有上一份的原稿", tool.instructions, "乾爹串改得了上一份")
-        for label, change, kwargs in (
-                ("做檔關著", lambda: setattr(h.switch, "claude_document_mode", "off"), {}),
-                ("線上模型關著", lambda: setattr(h.switch, "claude_mode", "off"), {}),
-                ("乾爹串關著", lambda: setattr(h.switch, "sponsor_chat_mode", "off"), {}),
-                ("這一輪沒給做檔單", None, {"documents": None}),
-                ("本地模型", None, {"model": "主模型"}),
-                ("沒有開放的格式", lambda: settings.__setitem__(0, ClaudeDocuments(sponsor_chat=())), {})):
-            with self.subTest(label):
-                h.switch.claude_document_mode = h.switch.claude_mode = h.switch.sponsor_chat_mode = "on"
-                settings[0] = ClaudeDocuments()
-                if change is not None:
-                    change()
-                args = dict(model="claude-opus-5-5", feature="sponsor_chat", ref="501", documents=docs)
-                args.update(kwargs)
-                tools = await self.tools(h, **args)
-                self.assertIsNone(tools.documents)
-                self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
+        self.enterContext(mock.patch.object(lc, "get_document_orders", return_value=orders))
+        cfg = ClaudeDocuments(askai_premium=("docx", "pdf"))
+        self.enterContext(mock.patch.object(lc, "document_settings", return_value=cfg))
+        for feature, ref in (("sponsor_chat", "501"), ("askai_premium", "t1")):
+            with self.subTest(feature=feature):
+                docs = DocumentRound(thread_id=501, reply_targets=[1003])
+                allowed = tool_access.allowed_tools(feature, "sponsor")
+                tool = lc._claude_document_tools(docs, feature, allowed, 1111, ref, fmt="pdf")
+                self.assertEqual((feature, ("pdf",)), (tool.feature, tool.formats))
+                self.assertEqual(("sponsor", "claude_document", "1111", ref),
+                                 (tool.charge.workspace, tool.charge.feature, tool.charge.user_id, tool.charge.ref))
+                self.assertIs(docs, tool.round)
+                self.assertIs(orders, tool.orders)
+                self.assertEqual(lc.HERMES_SETTINGS.chat_budget_usd, tool.keep_usd)
+                self.assertIn("不准使用前文", tool.instructions)
+                self.assertEqual(feature == "askai_premium", "這個頻道的人都看得到" in tool.instructions)
+                self.assertIn(DOCUMENT_TOOL, tool.tools)
 
-    async def test_askai_premium_gets_the_document_tool_with_its_own_rules(self):
-        """/askai 高階（沒給 feature、交給 Hermes）照它自己那列與開關給做檔工具：記在發問的乾爹與這一題的 trace_id，
-        規則中間換成 /askai 的（公開回覆在回答底下、不能改上一份）。"""
+    def test_attachment_checks_grant_feature_provider_and_open_formats(self):
         h = self.harness(on=True)
         h.switch.claude_document_mode = h.switch.claude_mode = "on"
-        orders = object()
-        settings: list = [ClaudeDocuments(askai_premium=("docx", "pdf"))]
-
-        def read_settings():
-            if isinstance(settings[0], Exception):
-                raise settings[0]
-            return settings[0]
-
-        self.enterContext(mock.patch.object(lc, "get_document_orders", lambda: orders))
-        self.enterContext(mock.patch.object(lc, "document_settings", read_settings))
-        docs = DocumentRound(thread_id=77, reply_targets=[], lock="askai:1111")
-        premium = await self.tools(h, model="claude-opus-5-5", documents=docs)
-        tool = premium.documents
-        self.assertIsNotNone(tool)
-        self.assertEqual(("askai_premium", ("docx", "pdf")), (tool.feature, tool.formats))
-        self.assertEqual(("sponsor", "claude_document", "1111", "t1"),
-                         (tool.charge.workspace, tool.charge.feature, tool.charge.user_id, tool.charge.ref),
-                         "記在發問的乾爹、這一題的 trace_id（跟那題的對話工作同一個 ref）")
-        self.assertIs(docs, tool.round)
-        self.assertIs(orders, tool.orders)
-        self.assertEqual(lc.HERMES_SETTINGS.chat_budget_usd, tool.keep_usd)
-        self.assertEqual(lc.document_rules(("docx", "pdf"), middle=lc.ASKAI_DOC_RULES), tool.instructions)
-        self.assertIn("這個頻道的人都看得到", tool.instructions)
-        self.assertIn("這裡不能改上一份", tool.instructions)
-        self.assertNotIn("對話內容最後有上一份的原稿", tool.instructions, "改上一份只有乾爹串有")
-        plan = lc.hermes_tool_plan(premium)
-        self.assertIn("mcp__bot_docs__make_document", plan.allowed)
-        self.assertIn("現在能做：Word、PDF", plan.rules)
-        for label, value, change, kwargs in (
-                ("沒有開放的格式", ClaudeDocuments(), None, {}),
-                ("設定檔讀不到", RuntimeError("讀不到設定"), None, {}),
-                ("/askai 高階關著", None, lambda: setattr(h.switch, "askai_premium_mode", "off"), {}),
-                ("本地模型", None, None, {"model": "主模型"})):
-            with self.subTest(label):
-                h.switch.askai_premium_mode = "on"
-                settings[0] = value if value is not None else ClaudeDocuments(askai_premium=("docx",))
-                if change is not None:
-                    change()
-                args = dict(model="claude-opus-5-5", documents=docs)
-                args.update(kwargs)
-                with contextlib.ExitStack() as stack:
-                    if isinstance(value, Exception):
-                        stack.enter_context(self.assertLogs(lc.logger, "WARNING"))
-                    tools = await self.tools(h, **args)
-                self.assertIsNone(tools.documents)
-                self.assertNotIn("mcp__bot_docs__make_document", lc.hermes_tool_plan(tools).allowed)
-
-    def test_the_sponsor_thread_gets_the_same_document_rules_as_before_they_were_split(self):
-        """乾爹串組出來的做檔規則跟期望值那整段一字不差：共用的前兩條與最後一條，中間接乾爹串才有的那條（改上一份）。"""
-        before_the_split = (
-            "【做檔】\n"
-            "1. 乾爹明講要檔（Word、PDF、簡報、文件、檔案）才用 make_document，不要主動做；沒講格式就做 Word。現在能做：Word；"
-            "他要的不在裡面就照實說現在能做哪些。\n"
-            "2. content_markdown 放完整的內容（Markdown：標題、段落、清單、表格），照對話與他的要求寫，不加沒查到的資料；要幾種格式"
-            "一次給齊，一份內容只叫一次。title 是檔名用的短標題。\n"
-            "3. 他要改上一份：對話內容最後有上一份的原稿，照他說的改好、整份重交；那裡寫只附了一部分或沒附上時不能整份重交，"
-            "照那裡寫的跟他說。\n"
-            "4. 收到「已開始做」：回答只講一兩句，說檔案做好會另外貼上來，不要把內容再貼一次。收到「做不了」：照原因跟他說，不要再叫。"
-        )
-        self.assertEqual(before_the_split, lc.document_rules(("docx",)))
-
-    def test_other_middle_rules_sit_between_the_shared_ones_and_are_numbered_in_order(self):
-        lines = lc.document_rules(("docx", "pdf"), middle=("中間一。", "中間二。")).splitlines()
-        self.assertEqual("【做檔】", lines[0])
-        self.assertEqual(["1.", "2.", "3.", "4.", "5."], [line.split(" ", 1)[0] for line in lines[1:]])
-        self.assertIn("現在能做：Word、PDF；", lines[1])
-        self.assertTrue(lines[2].startswith("2. content_markdown 放完整的內容"))
-        self.assertEqual(["3. 中間一。", "4. 中間二。"], lines[3:5])
-        self.assertTrue(lines[5].startswith("5. 收到「已開始做」"))
-        self.assertNotIn("改上一份", "\n".join(lines), "改上一份只有乾爹串有")
+        cfg = ClaudeDocuments(askai_premium=("docx",), sponsor_chat=("docx",))
+        settings = self.enterContext(mock.patch.object(lc, "document_settings", return_value=cfg))
+        docs = DocumentRound(thread_id=501, reply_targets=[])
+        for feature, mode in (("sponsor_chat", "sponsor_chat_mode"), ("askai_premium", "askai_premium_mode")):
+            allowed = tool_access.allowed_tools(feature, "sponsor")
+            self.assertIsNone(lc._claude_document_tools(docs, feature, (), 1111, "t", fmt="docx"))
+            self.assertIsNone(lc._claude_document_tools(docs, feature, allowed, 1111, "t", fmt="pdf"))
+            for key in (mode, "claude_mode", "claude_document_mode"):
+                with self.subTest(feature=feature, off=key), mock.patch.object(h.switch, key, "off"):
+                    self.assertIsNone(lc._claude_document_tools(docs, feature, allowed, 1111, "t", fmt="docx"))
+        settings.side_effect = RuntimeError("讀不到設定")
+        with self.assertLogs(lc.logger, "WARNING"):
+            self.assertIsNone(lc._claude_document_tools(docs, "askai_premium", allowed, 1111, "t", fmt="docx"))
 
     async def test_the_tool_loop_passes_the_table_to_the_intel_client(self):
         h = self.harness(on=True)

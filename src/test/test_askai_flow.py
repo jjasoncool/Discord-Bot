@@ -5,7 +5,7 @@
   - 使用者在模型呼叫前取消就不叫模型，生成途中取消就不送；底層連帶取消另回失敗提示。
   - 高階沒答時可帶原上下文改由本地接手；模型拒絕則原樣回覆，不改用本地。個人額度另外只告知本人，互動過期改私訊，不混進公開回答。
   - 先換字形，才能用成員名單辨認模型照抄的人名尾碼；回答紀錄留原文。沒有被發問者點名的其他人不因模型文字被通知。
-  - 高階做檔等答案送出才放行：只送成一部分就用已貼出的訊息當交檔回覆對象；一段都沒貼出就取消這一輪。
+  - Claude 做檔只用這次明確的需求，一題一份，不轉本地。回覆送出才交檔，送到一半就回覆已貼出的那段，都沒貼出就取消。
     停機時例外：不放行也不取消，留給重啟收尾。
 
 Discord 互動、檢索、網搜、情報及模型服務以替身取代，不連網路或資料庫。
@@ -39,7 +39,7 @@ from llm.retrievers.chat_search import CHAT_SEARCH_TOOL  # noqa: E402
 from llm.retrievers.images.tools import HERMES_READ_TOOL  # noqa: E402
 from services import llm_service  # noqa: E402
 from services.claude_documents import DocOrder, MoneyRefusal, document_note  # noqa: E402
-from services.claude_usage import SPONSOR, Charge, Notice  # noqa: E402
+from services.claude_usage import SPONSOR, Charge, ClaudeLedger, Notice  # noqa: E402
 from services.hermes_jobs import JobResult  # noqa: E402
 from services.llm_service import GenerateReplyResult  # noqa: E402
 from llm.prompt.prompt_builder import build_prompt_bundle  # noqa: E402
@@ -2094,12 +2094,78 @@ class AskaiPostedAnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([500], [m.id for m in sent], "第二段出錯時第一段已經貼出去了")
 
 
+_WORD_REQUEST = "幫我製作介紹配隊的 Word 文件"
+_EXCEL_REQUEST = "幫我做一份鳴潮活動預算 Excel，場租 300 元、餐費 200 元"
+
+
+def _document_harness(case, formats=("docx",), **kwargs):
+    h = _premium_harness(case, **kwargs)
+    h.doc_settings = ClaudeDocuments(askai_premium=formats)
+    case.enterContext(mock.patch.object(lc, "resolve_member", new=mock.AsyncMock(
+        side_effect=lambda guild, uid: guild.get_member(uid))))
+    case.enterContext(mock.patch.object(lc, "is_sponsor", lambda member: getattr(member, "id", None) == 1111))
+    return h
+
+
+def _excel_harness(case, feature, *, enabled):
+    """兩個入口的 Excel 測試共用同一套 Hermes 與做檔替身。另一入口反向設定，讀錯欄位就會測出來。"""
+    h = _document_harness(case)
+    h.switch.openai_mode = "on"
+    case.enterContext(mock.patch.object(sponsor_settings.OpenAISettings, "workspace_key", return_value="fake"))
+    own, other = ("docx", "xlsx"), ("docx",)
+    if not enabled:
+        own, other = other, own
+    h.doc_settings = ClaudeDocuments(
+        askai_premium=own if feature == "askai_premium" else other,
+        sponsor_chat=own if feature == "sponsor_chat" else other,
+        formats={"docx": {"cap_usd": 1.5}, "xlsx": {"cap_usd": 1.5}})
+    case.enterContext(mock.patch.object(tool_access, "allowed_tools", return_value=frozenset({"make_document"})))
+    h.reserve = case.enterContext(mock.patch.object(ClaudeLedger, "areserve"))
+    h.reserve_order = case.enterContext(mock.patch.object(ClaudeLedger, "areserve_up_to"))
+    h.gpt = case.enterContext(mock.patch.object(lc.openai_outputs, "generate"))
+
+    async def during(spec):
+        # Word 在設定也有開，這題卻只授權 Excel。先試偷換格式，再提交本人的那份。
+        for fmt in ("docx", "xlsx"):
+            await spec.tools.execute("make_document", {"formats": [fmt], "content_markdown": "場租 300 元、餐費 200 元"})
+
+    h.jobs.during = during
+    return h
+
+
+def _check_excel(case, h, *, feature, model, enabled, reply):
+    case.assertEqual([], h.llm.calls)
+    h.gpt.assert_not_awaited()
+    if not enabled:
+        case.assertEqual([], h.jobs.specs)
+        case.assertEqual([], h.orders.opened)
+        h.reserve.assert_not_awaited()
+        h.reserve_order.assert_not_awaited()
+        case.assertIn("Claude", reply)
+        case.assertRegex(reply, "無法|不支援|沒開放|未開放|不可用|不能")
+        case.assertNotIn("GPT", reply)
+        return
+    case.assertEqual([model], [spec.model for spec in h.jobs.specs])
+    spec = h.jobs.specs[0]
+    case.assertEqual(("claude", feature), (spec.charge.provider, spec.charge.feature))
+    case.assertEqual({"mcp__bot_docs__make_document"}, spec.allowed_tools)
+    (tool,) = spec.tools.tools
+    formats = tool["function"]["parameters"]["properties"]["formats"]
+    case.assertEqual((["xlsx"], 1, 1), (formats["items"]["enum"], formats["minItems"], formats["maxItems"]))
+    case.assertEqual([("xlsx",)], [order.formats for order in h.orders.opened])
+    order = h.orders.opened[0]
+    case.assertEqual((feature, "claude", "claude_document", "1111", spec.charge.ref),
+                     (order.feature, order.charge.provider, order.charge.feature, order.charge.user_id, order.charge.ref))
+    case.assertEqual(1.5, order.config.formats["xlsx"].cap_usd)
+    case.assertTrue(order.handed_over.is_set())
+    case.assertIn("Excel", reply)
+
+
 class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
     """高階題的做檔單一輪：貼得了檔才給、開了單的回答講一聲、回答貼完放行（回覆最後一段）、沒貼出回答就取消、停機不動。"""
 
     def _harness(self, *, formats=("docx",), **kwargs):
-        h = _premium_harness(self, **kwargs)
-        h.doc_settings = ClaudeDocuments(askai_premium=formats)
+        h = _document_harness(self, formats, **kwargs)
         h.rounds = []
         build = askai_documents.document_round
         self.enterContext(mock.patch.object(askai_documents, "document_round",
@@ -2123,16 +2189,22 @@ class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
 
     async def test_a_premium_question_where_files_can_be_posted_gets_a_round(self):
-        h = self._harness()
+        h = self._harness(web_mode="tool", intel_mode="on", chat_mode="on")
         self.make_document(h)
-        await h.run(question="做成 Word", model=SONNET)
+        await h.run(question=_WORD_REQUEST, model=SONNET)
         (docs,) = h.rounds
         self.assertEqual((77, [], "askai:1111"), (docs.thread_id, docs.reply_targets, docs.lock),
                          "交在下指令的頻道、開單時沒有回覆對象、一人一把鍵")
         self.assertIs(h.interaction, docs.origin)
-        spec = h.jobs.specs[0]
-        self.assertIn("mcp__bot_docs__make_document", spec.allowed_tools)
-        self.assertIn("make_document", spec.tool_names)
+        (spec,) = h.jobs.specs
+        self.assertEqual({"mcp__bot_docs__make_document"}, spec.allowed_tools)
+        self.assertEqual({"make_document"}, spec.tool_names)
+        self.assertEqual(_WORD_REQUEST, spec.input)
+        self.assertFalse(spec.log_queries, "做檔原文不應寫入查詢紀錄")
+        self.assertIsNone(h.discord_kwargs, "不讀取頻道裡其他人的對話")
+        self.assertIsNone(h.rag_call, "不帶人物卡和檢索結果")
+        self.assertEqual([], h.web_calls)
+        self.assertEqual([], h.llm.calls)
         self.assertIn("這個頻道的人都看得到", spec.instructions, "/askai 自己的做檔規則")
         (order,) = h.orders.opened
         self.assertTrue(h.tool_said.startswith("已開始做"))
@@ -2141,6 +2213,39 @@ class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(h.interaction, order.origin)
         self.assertEqual(("claude_document", "1111"), (order.charge.feature, order.charge.user_id))
         self.assertEqual(spec.charge.ref, order.charge.ref, "跟這題的對話工作記在同一個 trace_id")
+
+    async def test_ordinary_questions_never_offer_a_paid_file_even_when_enabled(self):
+        h = self._harness()
+        await h.run(question="教我怎麼製作 Word 文件", model=SONNET)
+        self.assertEqual(1, len(h.jobs.specs))
+        spec = h.jobs.specs[0]
+        self.assertNotIn("make_document", spec.tool_names)
+        self.assertNotIn("mcp__bot_docs__make_document", spec.allowed_tools)
+        self.assertEqual([], h.rounds)
+        self.assertIn("Hermes 的回答", h.sent[0])
+
+    async def test_claude_excel_obeys_the_askai_setting_before_spending(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                h = _excel_harness(self, "askai_premium", enabled=enabled)
+                await h.run(question=_EXCEL_REQUEST, model=SONNET)
+                private = [text for text, kwargs in h.interaction.followup.sent if kwargs.get("ephemeral")]
+                reply = "".join(h.sent if enabled else private)
+                _check_excel(self, h, feature="askai_premium", model=SONNET, enabled=enabled, reply=reply)
+
+    async def test_a_missing_subject_or_multiple_formats_need_clarification_before_a_paid_call(self):
+        for question in ("做成 Word", "做成檔", "做成 Word 跟 PDF", "幫我製作介紹配隊的 Word 跟 PDF"):
+            with self.subTest(question=question):
+                h = self._harness(formats=("docx", "pdf"))
+                await h.run(question=question, model=SONNET)
+                self.assertFalse(h.jobs.specs)
+                self.assertFalse(h.llm.calls)
+                self.assertFalse(h.rounds)
+                self.assertFalse(h.orders.opened)
+                self.assertEqual(1, len(h.interaction.followup.sent), "直接向本人追問，不另叫模型分類")
+                text, options = h.interaction.followup.sent[0]
+                self.assertTrue(text)
+                self.assertTrue(options.get("ephemeral"))
 
     async def test_no_round_where_files_cannot_be_posted_or_for_a_local_question(self):
         def no_bot_attach(i):
@@ -2158,54 +2263,76 @@ class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
                 interaction = _interaction()
                 if change is not None:
                     change(interaction)
-                await h.run(question="做成 Word", model=model, interaction=interaction)
+                await h.run(question=_WORD_REQUEST, model=model, interaction=interaction)
                 self.assertEqual([], h.rounds, "不開這一輪")
                 self.assertEqual([], h.orders.opened)
-                for spec in h.jobs.specs:
-                    self.assertNotIn("mcp__bot_docs__make_document", spec.allowed_tools)
-                self.assertNotIn("另外貼在下面", h.sent[0])
+                self.assertEqual([], h.jobs.specs)
+                self.assertEqual([], h.llm.calls)
+                self.assertNotIn("另外貼在下面", "".join(h.sent))
 
     async def test_an_opened_order_is_noted_and_handed_over_under_the_last_part(self):
         h = self._harness(formats=("docx", "pdf"))
         h.parts = 2
-        self.make_document(h, formats=("docx", "pdf"))
-        await h.run(question="做成 Word 跟 PDF", model=SONNET)
+        self.make_document(h)
+        await h.run(question=_WORD_REQUEST, model=SONNET)
         (order,) = h.orders.opened
-        self.assertIn(f"-# {document_note(order)}", h.sent[0], "回答講一聲哪幾種檔另外貼")
-        self.assertIn("Word、PDF 另外貼在下面", h.sent[0])
+        self.assertIn(f"-# {document_note(order)}", h.sent[0], "回答講一聲檔案另外貼")
+        self.assertIn("Word 另外貼在下面", h.sent[0])
         self.assertTrue(order.handed_over.is_set(), "回答貼完就放行交檔")
         self.assertEqual([902, 901], order.reply_targets, "回覆對象從最後一段往前排：最後一段被刪了就回覆前一段")
         await self.settle()
         self.assertEqual([], h.orders.cancelled_rounds)
 
-    async def test_an_order_the_desk_already_took_is_not_noted(self):
-        """等回答等過了上限、交檔處已經把檔私訊給本人的單，回答不再說「另外貼在下面」；還在等的照講。"""
-        for formats in (("docx",), ("docx", "pdf")):
+    async def test_the_tool_cannot_add_another_format_or_switch_formats(self):
+        for formats in (("docx", "pdf"), ("pdf",)):
             with self.subTest(formats=formats):
-                h = self._harness(formats=formats)
+                h = self._harness(formats=("docx", "pdf"))
+                self.make_document(h, formats=formats)
+                await h.run(question=_WORD_REQUEST, model=SONNET)
+                self.assertTrue(h.tool_said, "應明確拒絕超出本題授權範圍的格式")
+                self.assertEqual([], h.orders.opened)
+                self.assertEqual([], h.llm.calls)
 
-                async def during(spec, h=h, formats=formats):
-                    for fmt in formats:
-                        await spec.tools.execute(
-                            "make_document", {"content_markdown": "# 配隊", "title": "配隊", "formats": [fmt]})
-                    h.orders.opened[0].desk_called = True   # 等過了上限，交檔處已經私訊交了
+    async def test_an_order_the_desk_already_took_is_not_noted_or_repeated(self):
+        """交檔處已私訊的單不再說「另外貼在下面」，模型重複叫工具也不能再開一張。"""
+        h = self._harness()
 
-                h.jobs.during = during
-                await h.run(question="做成檔", model=SONNET)
-                self.assertEqual(len(formats), len(h.orders.opened))
-                taken, *waiting = h.orders.opened
-                self.assertNotIn(document_note(taken), h.sent[0], "已經交了：不說另外貼")
-                if waiting:
-                    self.assertIn(f"-# {document_note(waiting[0])}", h.sent[0], "還在等的照講")
-                else:
-                    self.assertNotIn("另外貼在下面", h.sent[0])
+        async def during(spec):
+            args = {"content_markdown": "# 配隊", "title": "配隊", "formats": ["docx"]}
+            await spec.tools.execute("make_document", args)
+            h.orders.opened[0].desk_called = True
+            await spec.tools.execute("make_document", args)
+
+        h.jobs.during = during
+        await h.run(question=_WORD_REQUEST, model=SONNET)
+        self.assertEqual(1, len(h.orders.opened), "同一題的工具只能開一張單")
+        self.assertNotIn(document_note(h.orders.opened[0]), h.sent[0])
+        self.assertNotIn("另外貼在下面", h.sent[0])
+
+    async def test_the_tool_checks_sponsorship_again_and_expires_with_its_question(self):
+        args = {"content_markdown": "# 配隊", "formats": ["docx"]}
+        for late in (False, True):
+            with self.subTest(late=late):
+                h = self._harness()
+
+                async def revoked(spec):
+                    with mock.patch.object(lc, "is_sponsor", return_value=False):
+                        await spec.tools.execute("make_document", args)
+
+                if not late:
+                    h.jobs.during = revoked
+                await h.run(question=_WORD_REQUEST, model=SONNET)
+                self.assertEqual(1, len(h.jobs.specs))
+                if late:
+                    await h.jobs.specs[0].tools.execute("make_document", args)
+                self.assertEqual([], h.orders.opened)
 
     async def test_cancelling_cancels_the_round_in_the_background(self):
         h = self._harness()
         h.jobs.block = asyncio.Event()
         self.make_document(h)
         cancel = asyncio.Event()
-        run = asyncio.create_task(h.run(question="做成 Word", model=SONNET, cancel_event=cancel))
+        run = asyncio.create_task(h.run(question=_WORD_REQUEST, model=SONNET, cancel_event=cancel))
         for _ in range(200):
             if h.orders.opened or run.done():
                 break
@@ -2217,16 +2344,16 @@ class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.rounds, h.orders.cancelled_rounds, "一段回答都沒貼出去：這一輪在背景取消")
         self.assertFalse(h.orders.opened[0].handed_over.is_set(), "沒放行交檔")
 
-    async def test_the_local_answer_carries_the_note_and_gets_the_files(self):
+    async def test_an_order_remains_deliverable_after_a_failed_chat_without_retrying_locally(self):
         h = self._harness()
         self.make_document(h)
         h.jobs.result = JobResult("j", "completed", output="", failure=("claude_unavailable", "job_budget"))
-        await h.run(question="做成 Word", model=SONNET)
-        self.assertEqual(["主模型"], [c["model"] for c in h.llm.calls], "Claude 沒答：本地接手")
-        self.assertIn("💬 **回答：** 回答在這", h.sent[0])
+        await h.run(question=_WORD_REQUEST, model=SONNET)
+        self.assertEqual([], h.llm.calls, "已開單，不重送或轉本地")
+        self.assertEqual(1, len(h.jobs.specs))
         (order,) = h.orders.opened
-        self.assertIn(f"-# {document_note(order)}", h.sent[0], "Claude 那次開的單照做，本地的回答照樣講一聲")
-        self.assertEqual([901], order.reply_targets, "交在本地的回答底下")
+        self.assertIn(f"-# {document_note(order)}", h.sent[0], "對話最後一輪失敗仍需告知已開單")
+        self.assertEqual([901], order.reply_targets)
 
     async def test_a_send_error_hands_over_what_was_posted_or_cancels_when_nothing_was(self):
         for fail_after, posted in ((1, [901]), (0, [])):
@@ -2235,7 +2362,7 @@ class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
                 self.make_document(h)
                 h.parts, h.fail_after = 2, fail_after
                 with self.assertRaises(RuntimeError):
-                    await h.run(question="做成 Word", model=SONNET)
+                    await h.run(question=_WORD_REQUEST, model=SONNET)
                 await self.settle()
                 (order,) = h.orders.opened
                 if posted:
@@ -2249,7 +2376,7 @@ class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         h = self._harness()
         h.jobs.block = asyncio.Event()
         self.make_document(h)
-        run = asyncio.create_task(h.run(question="做成 Word", model=SONNET))
+        run = asyncio.create_task(h.run(question=_WORD_REQUEST, model=SONNET))
         for _ in range(200):
             if h.orders.opened or run.done():
                 break
@@ -2342,9 +2469,8 @@ class AskaiMoneyRefusalTests(unittest.IsolatedAsyncioTestCase):
     NOTICE = "你這期的乾爹額度已用到 80%（$8.00／$10）。"
 
     def _harness(self, *, failure=None):
-        """模型叫做檔工具被擋下、回答照抄工具回的那句（看得到什麼就講什麼）；`failure` 給了就是 Claude 沒答、本地接手。"""
-        h = _premium_harness(self)
-        h.doc_settings = ClaudeDocuments(askai_premium=("docx",))
+        """模型照抄做檔工具回的那句。末輪沒答時仍要私下交代費用，不轉交本地。"""
+        h = _document_harness(self)
         h.orders.open = mock.AsyncMock(return_value=MoneyRefusal(self.SAID))
 
         async def during(spec):
@@ -2360,10 +2486,11 @@ class AskaiMoneyRefusalTests(unittest.IsolatedAsyncioTestCase):
                 if kwargs.get("ephemeral") and str(content).startswith("-# ")]
 
     async def test_the_public_answer_has_no_amount_and_the_asker_alone_gets_it(self):
-        for label, failure in (("Claude 回答", None), ("本地接手", ("claude_unavailable", "job_budget"))):
+        for label, failure in (("Claude 回答", None), ("末輪沒答", ("claude_unavailable", "job_budget"))):
             with self.subTest(label):
-                h = await self._harness(failure=failure).run(question="做成 Word", model=SONNET)
+                h = await self._harness(failure=failure).run(question=_WORD_REQUEST, model=SONNET)
                 h.orders.open.assert_awaited_once()
+                self.assertFalse(h.llm.calls)
                 self.assertEqual(1, len(h.sent))
                 self.assertNotIn("$", h.sent[0], "公開的回答沒有金額")
                 self.assertNotIn("額度", h.sent[0])
@@ -2371,7 +2498,8 @@ class AskaiMoneyRefusalTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                 told = [(content, kwargs.get("ephemeral")) for content, kwargs in h.interaction.followup.sent
                         if self.SAID in str(content)]
-                self.assertEqual([(f"-# {self.NOTICE}\n-# {self.SAID}", True)], told,
+                error = "-# 線上模型暫時用不了\n" if failure else ""
+                self.assertEqual([(f"-# {self.NOTICE}\n{error}-# {self.SAID}", True)], told,
                                  "剩多少只給本人，跟門檻同一則、只送一次")
 
     async def test_the_private_lines_go_by_dm_once_the_interaction_expired(self):
@@ -2385,7 +2513,7 @@ class AskaiMoneyRefusalTests(unittest.IsolatedAsyncioTestCase):
         interaction = _interaction()
         interaction.is_expired = lambda: True
         with mock.patch.object(askai_documents, "send_dm", send_dm):
-            await h.run(question="做成 Word", model=SONNET, interaction=interaction)
+            await h.run(question=_WORD_REQUEST, model=SONNET, interaction=interaction)
         self.assertEqual([], self.private(h), "互動過期：不用只有本人看得到的那則")
         link = askai_documents.masked_link("問那題的頻道", askai_documents.channel_url(9, 77))
         self.assertEqual([(1111, f"/askai：{link}\n-# {self.NOTICE}\n-# {self.SAID}")], dms)

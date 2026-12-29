@@ -15,7 +15,7 @@
 - `parts_from_usage(model, usage)`：同上，但官方換手時照 `usage.iterations` 每一段實際跑的模型拆開（`message`、
   `fallback_message`；其他種類的不算），網搜次數算在最後一段；沒有 `iterations` 就是一段。
 - `cost_usd(parts, prices)`：照每段實際跑的模型計價；價目表沒有那顆模型丟 `UnknownModelPrice`。
-- `estimate_usd(model, prices, input_tokens=, max_tokens=)`：送出前預扣的估計：輸入全部照沒有快取算，輸出照上限算。
+- `estimate_usd(model, prices, input_tokens=, max_tokens=, image_input_tokens=)`：預扣不計快取折扣，圖片已含在總輸入內。
 - `openai_part_from_usage(model, usage)`：Responses API 的快取讀寫已含在輸入總數裡，拆開才不會重複計價。
 - `Charge(workspace, feature, user_id=, ref=, provider=)`：這筆算誰的。`workspace` 是 `SPONSOR`（乾爹）或 `NIGHTLY`（夜間）。
   `provider` 預設 claude，另一個是 openai。兩家的預付額度、結算日與價格各自獨立，乾爹共用一份基本額度，
@@ -34,7 +34,8 @@
     扣掉 `keep`（做檔照格式的上限合計預扣，乾爹剩得不多時照剩的做；`keep` 留給同一輪接著要送的請求）；扣掉 `keep` 後
     剩不到 `minimum` 丟 `QuotaExceeded`（最緊的那個範圍，`estimate` 是 `minimum + keep`）。
   - `settle(reservation, parts)` → `Settled`：照實際用量結算。OpenAI 轉送在送出前把驗過的單價放進
-    `reservation.openai_price`，串流期間改價或撤下模型不影響這筆。Claude 試答用這筆的 `claude_trial_price`，
+    `reservation.openai_price`，串流期間改價或撤下模型不影響這筆。OpenAI 做檔加上這次的容器費
+    `reservation.openai_tool_usd`，和模型費一起檢查門檻。Claude 試答用這筆的 `claude_trial_price`，
     正式工作只認價目表。回這筆花了多少、這次新跨過的提醒門檻。
   - `release(reservation)`：沒送出去（送出前就失敗）撤銷預扣。
   - `settle_reserved(reservation_id)` → （`Settled`, 這次結的）或 None：bot 重啟後收做到一半的單：那一筆還是預扣中就照
@@ -118,7 +119,7 @@ import json
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable, Mapping, Optional, TypeVar
 
@@ -169,6 +170,8 @@ FEATURE_EVENING = "knowledge_evening"
 FEATURE_MORNING = "knowledge_morning"
 NIGHTLY_JOB_FEATURES = (FEATURE_EVENING, FEATURE_MORNING)
 FEATURE_MODEL_TRIAL = "model_trial"
+FEATURE_OPENAI_DOCUMENT = "openai_document"
+FEATURE_OPENAI_IMAGE = "openai_image"
 #: Hermes 工作編號的開頭：夜間工作區裡 ref 是工作編號的那幾筆是夜間工作叫的（例如它的 Claude 網搜備援，功能是 web_fallback）
 _JOB_REF_PREFIX = "job-"
 #: 網搜備援的次數跟著錢放寬：一次大約花多少美元（一般情況實算約 0.056）、最多放寬到基本次數的幾倍
@@ -351,6 +354,8 @@ class UsagePart:
     cache_write_1h_tokens: int = 0
     output_tokens: int = 0
     web_searches: int = 0
+    #: 改圖的原圖用量已含在 input_tokens 裡，只在計價時拆出。
+    image_input_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -397,6 +402,8 @@ class Reservation:
     web_limit: Optional[int] = None
     #: Claude 新版尚未進價目表，試答結算只接受這筆預扣指定的候選價。
     claude_trial_price: Optional[Mapping[str, ClaudeModelPrice]] = None
+    #: 做檔的容器費算整筆一次。預扣時已包含，結算時才知道有沒有用到。
+    openai_tool_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -543,9 +550,7 @@ def parts_from_usage(model: str, usage: Mapping[str, Any]) -> list[UsagePart]:
     parts = [part_from_usage(str(entry.get("model") or model), entry) for entry in entries]
     searches = part_from_usage(model, usage).web_searches
     if searches:
-        last = parts[-1]
-        parts[-1] = UsagePart(last.model, last.input_tokens, last.cache_read_tokens, last.cache_write_5m_tokens,
-                              last.cache_write_1h_tokens, last.output_tokens, searches)
+        parts[-1] = replace(parts[-1], web_searches=searches)
     return parts
 
 
@@ -556,18 +561,25 @@ def cost_usd(parts: Iterable[UsagePart], prices: Mapping[str, ClaudeModelPrice])
         price = prices.get(part.model)
         if price is None:
             raise UnknownModelPrice(f"價目表沒有 {part.model}")
-        total += (part.input_tokens * price.input + part.cache_read_tokens * price.cache_read
+        images = part.image_input_tokens
+        if type(images) is not int or not 0 <= images <= part.input_tokens:
+            raise LedgerError("圖片輸入 token 數必須是整數，介於零和輸入總數之間")
+        incoming = (part.input_tokens - images) * price.input
+        if images:
+            if price.image_input is None:
+                raise UnknownModelPrice(f"價目表沒有 {part.model} 的圖片輸入單價")
+            incoming += images * price.image_input
+        total += (incoming + part.cache_read_tokens * price.cache_read
                   + part.cache_write_5m_tokens * price.cache_write_5m + part.cache_write_1h_tokens * price.cache_write_1h
                   + part.output_tokens * price.output) / 1_000_000 + part.web_searches * WEB_SEARCH_USD
     return round(total, 6)
 
 
-def estimate_usd(model: str, prices: Mapping[str, ClaudeModelPrice], *, input_tokens: int, max_tokens: int) -> float:
-    """送出前預扣的估計：輸入全部照沒有快取的價格算、輸出照上限算（只會估多，不會估少）。"""
-    price = prices.get(model)
-    if price is None:
-        raise UnknownModelPrice(f"價目表沒有 {model}")
-    return round((input_tokens * price.input + max_tokens * price.output) / 1_000_000, 6)
+def estimate_usd(model: str, prices: Mapping[str, ClaudeModelPrice], *, input_tokens: int, max_tokens: int,
+                 image_input_tokens: int = 0) -> float:
+    """預扣與結算共用單價規則。預扣時輸入不算快取折扣，輸出照上限算。"""
+    estimate = UsagePart(model, input_tokens=input_tokens, image_input_tokens=image_input_tokens, output_tokens=max_tokens)
+    return cost_usd([estimate], prices)
 
 
 def billing_period(now: datetime, billing_day: int) -> tuple[datetime, datetime]:
@@ -876,7 +888,20 @@ class ClaudeLedger(PgStore):
                 prices = {**prices, **reservation.claude_trial_price}
         else:
             prices = reservation.openai_price if reservation.openai_price is not None else _openai_config().models
+        fee = reservation.openai_tool_usd
+        if (isinstance(fee, bool) or not isinstance(fee, (int, float)) or not 0 <= fee <= reservation.estimate_usd
+                or not math.isfinite(fee)):
+            raise LedgerError("OpenAI 做檔的容器費無效或超過這筆預扣")
         cost = cost_usd(parts, prices)
+        details = [asdict(part) for part in parts]
+        for detail in details:
+            if not detail["image_input_tokens"]:
+                del detail["image_input_tokens"]
+        if fee:
+            if reservation.charge.provider != "openai" or reservation.charge.feature != FEATURE_OPENAI_DOCUMENT:
+                raise LedgerError("只有 OpenAI 做檔能計入容器費")
+            cost = round(cost + fee, 6)
+            details[-1]["openai_tool_usd"] = fee
         totals = {name: sum(getattr(part, name) for part in parts)
                   for name in ("input_tokens", "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens",
                                "output_tokens", "web_searches")}
@@ -886,7 +911,7 @@ class ClaudeLedger(PgStore):
             cur.execute(_SQL_SETTLE, (parts[-1].model, totals["input_tokens"], totals["cache_read_tokens"],
                                       totals["cache_write_5m_tokens"], totals["cache_write_1h_tokens"],
                                       totals["output_tokens"], totals["web_searches"], cost,
-                                      json.dumps([asdict(part) for part in parts]), reservation.id))
+                                      json.dumps(details), reservation.id))
             if cur.fetchone() is None:
                 raise LedgerError(f"第 {reservation.id} 筆預扣不在了或已經結算")
             period = (reservation.period_start, reservation.period_end)

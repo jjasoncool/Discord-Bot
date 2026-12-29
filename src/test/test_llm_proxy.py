@@ -839,6 +839,7 @@ class ResponsesRelayTests(RelayTestBase):
 
     async def test_remote_state_paid_tools_and_nonstandard_pricing_never_reach_the_count_endpoint(self):
         for extra in ({"tools": [{"type": "web_search"}]}, {"tools": [{"type": "mcp"}]},
+                      {"tools": [{"type": "image_generation"}]}, {"tools": [{"type": "code_interpreter"}]},
                       {"service_tier": "priority"}, {"reasoning": {"mode": "pro"}},
                       {"tools": [{"type": "function", "name": "shell"}]},
                       {"input": [{"type": "configuration_update", "tools": [{"type": "web_search"}]}]},
@@ -913,7 +914,8 @@ class ResponsesRelayTests(RelayTestBase):
         self.job.tool_check = "enforce_default"
         self.job.allowed_tools = frozenset({"mcp__intel__search"})
         tools = [{"type": "function", "name": n} for n in ("mcp__intel__search", "mcp__bot_docs__make_document")]
-        self.assertEqual(200, (await self.ask(workspace="nightly", tools=tools, reasoning={"effort": "none"})).status)
+        marked = [{**tool, "openai_output": True} for tool in tools]
+        self.assertEqual(200, (await self.ask(workspace="nightly", tools=marked, reasoning={"effort": "none"})).status)
         for headers, body in (*self.count_requests, *self.upstream.requests):
             self.assertEqual("Bearer oa-night", headers["Authorization"])
             self.assertEqual(tools[:1], body["tools"])
@@ -922,6 +924,71 @@ class ResponsesRelayTests(RelayTestBase):
         self.assertEqual(403, (await self.ask(workspace="nightly",
                                               tools=[{"type": "function", "name": "shell"}])).status)
         self.assertEqual(1, len(self.count_requests))
+
+    def _bind_output(self):
+        name = "mcp__bot_docs__make_document"
+        fn = {"name": "make_document", "description": "這一題只提供產圖",
+              "parameters": {"type": "object", "properties": {"content_markdown": {"type": "string"},
+                             "formats": {"type": "array", "items": {"type": "string", "enum": ["image"]}}}}}
+        self.job.allowed_tools = frozenset({name})
+        self.job.tool_names = frozenset({"make_document"})
+        self.job.tools = SimpleNamespace(tools=[{"type": "function", "function": fn, "openai_output": True}])
+        self.job.tickets.clear()
+        return name, fn
+
+    async def test_output_declaration_comes_from_this_questions_runner_and_uses_a_ticket(self):
+        """計數和生成只給這題的格式。繼續沿用原工具票，末輪沒帶工具也不能主動補回去。"""
+        for feature in ("askai_premium", "sponsor_chat"):
+            with self.subTest(feature=feature):
+                self.job.charge = claude_usage.Charge("sponsor", feature, user_id="7", provider="openai")
+                name, fn = self._bind_output()
+                tool = {"type": "function", "name": name, "parameters": {}, "strict": True,
+                        "description": "Claude 做檔", "openai_output": True}
+                args = {"content_markdown": "畫夜景", "formats": ["image"]}
+                call = {"type": "function_call", "name": name, "call_id": feature, "arguments": json.dumps(args)}
+                self.upstream.message["output"] = [call]
+                self.assertEqual(200, (await self.ask(tools=[tool])).status)
+                for _, body in (self.count_requests[-1], self.upstream.requests[-1]):
+                    self.assertEqual([{"type": "function", **fn, "name": name, "strict": False}], body.get("tools"))
+                ticket = self.jobs.claim_tool_call("make_document", llm_proxy.tool_args_key(args), max_age=60)
+                self.assertIsInstance(ticket, llm_proxy.Claimed)
+                self.assertIs(ticket.job, self.job)
+                self.assertEqual([], self.job.tickets)
+                self.upstream.message["output"] = []
+                self.assertEqual(200, (await self.ask()).status)
+                self.assertNotIn("tools", self.upstream.requests[-1][1])
+
+    async def test_output_is_not_authorized_by_a_wire_name_or_an_external_marker(self):
+        """就算 Hermes 宣稱可以產圖，缺少任一層授權也不能讓上游看到這個工具或取得執行票。"""
+        for case in ("nightly", "research", "default", "anonymous", "disabled", "not_registered",
+                     "no_runner", "claude_tool", "other_tool", "missing_schema"):
+            with self.subTest(case=case):
+                name, fn = self._bind_output()
+                workspace = "nightly" if case == "nightly" else "sponsor"
+                feature = "research" if case == "research" else "askai_premium"
+                self.job.charge = claude_usage.Charge(workspace, feature, user_id=None if case == "anonymous" else "7",
+                                                      provider="openai")
+                self.job.tool_check = "enforce_default" if case == "default" else "enforce"
+                if case == "disabled":
+                    self.job.allowed_tools = frozenset()
+                elif case == "not_registered":
+                    self.job.tool_names = frozenset()
+                elif case == "no_runner":
+                    self.job.tools = None
+                elif case == "claude_tool":
+                    self.job.tools.tools[0].pop("openai_output")
+                elif case == "other_tool":
+                    fn["name"] = "other"
+                elif case == "missing_schema":
+                    fn.pop("parameters")
+                self.upstream.message["output"] = [
+                    {"type": "function_call", "name": name, "call_id": case, "arguments": "{}"}]
+                tool = {"type": "function", "name": name, "openai_output": True}
+                self.assertEqual(200, (await self.ask(workspace=workspace, tools=[tool], tool_choice="required")).status)
+                for _, body in (self.count_requests[-1], self.upstream.requests[-1]):
+                    self.assertNotIn("tools", body)
+                    self.assertNotIn("tool_choice", body)
+                self.assertEqual([], self.job.tickets)
 
     async def test_a_function_call_in_sse_yields_one_ticket_and_the_returned_result_retires_it(self):
         name = "mcp__bot_chat__chat_search"
@@ -2119,6 +2186,26 @@ class RelayChatToolTests(RelayTestBase):
 
     def tools(self, *names):
         return [{"name": name, "input_schema": {"type": "object"}} for name in names]
+
+    async def test_claude_document_schema_exposes_only_the_current_format(self):
+        from services import openai_outputs as outputs
+
+        wire = "mcp__bot_docs__make_document"
+        self.job.allowed_tools = frozenset({wire})
+        self.job.tool_names = frozenset({outputs.DOCUMENT_TOOL_NAME})
+        self.job.charge = claude_usage.Charge("sponsor", "sponsor_chat", user_id="7", provider="claude")
+        desk = SimpleNamespace(instructions="只做簡報", tools=[outputs.DOCUMENT_TOOL])
+        plan = outputs.OutputPlan("請製作星空簡報", CLAUDE_MODEL, "pptx")
+        self.job.tools = outputs.AttachmentTool(plan, authorize=mock.AsyncMock(return_value=True), claude=desk)
+        response = await self.post(self.body(tools=self.tools(wire)))
+        self.assertEqual(200, response.status)
+        sent = self.upstream.requests[-1][1]["tools"][0]
+        self.assertEqual(wire, sent["name"])
+        formats = sent["input_schema"]["properties"]["formats"]
+        self.assertEqual(["pptx"], formats["items"]["enum"])
+        self.assertEqual(1, formats["maxItems"])
+        self.assertNotIn("openai_output", sent)
+        self.assertIn("jpeg", outputs.DOCUMENT_TOOL["function"]["parameters"]["properties"]["formats"]["items"]["enum"])
 
     async def test_a_table_tool_this_job_is_not_given_is_removed_not_refused(self):
         """工具表上的工具（例：授權表沒給的讀網頁）只是這件不放行：拿掉照送，不當成 profile 設錯；授權表改了、Hermes

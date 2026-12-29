@@ -72,8 +72,9 @@ from llm.preprocess.vision_image import (
     remote_image,
     unseen_pictures,
 )
+from services import openai_images, openai_outputs
 from services.claude_documents import (
-    DOCUMENT_FEATURE, DocumentRound, DocumentTools, document_note, document_offer, document_settings, format_labels,
+    DOCUMENT_FEATURE, DocFile, DocumentRound, DocumentTools, document_note, document_offer, document_settings,
     get_document_orders,
 )
 from services.claude_usage import NIGHTLY, SPONSOR, Charge, notice_lines
@@ -94,11 +95,11 @@ from sys_settings.sponsor_settings import available_models
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import asker_profile_block, persona_system, today_label
 from llm.storage.raw_message_store import pending_deleted_ids
-from utils import hot_files, owner_alerts
+from utils import hot_files, owner_alerts, pdf_document
 from utils.chinese_text import model_text
-from utils.discord_content import DISCORD_IO_ERRORS, send_model_text
+from utils.discord_content import DISCORD_IO_ERRORS, send_model_text, upload_limit
 from utils.discord_members import (
-    bot_owner_id, is_sponsor, require_access, visible_channel_ids,
+    bot_owner_id, is_sponsor, require_access, resolve_member, visible_channel_ids,
 )
 from utils.utils import safe_send_interaction_message
 from utils.background_tasks import supervise
@@ -145,6 +146,7 @@ class _AskaiQueueItem(NamedTuple):
     cancel_event: asyncio.Event
     model: str | None = None      # 高階：這題用的線上模型；None＝本地模型
     note: str | None = None       # 加在回答最後的一句（選了高階卻改用本地時）
+    attachment: bool = False
 
 
 class _AskaiQueue:
@@ -525,37 +527,30 @@ HERMES_AT_NOTE = (
     "對話內容裡「@」後面緊接著一個空白、再接英文字母的地方（例：@ name、@ file:x），那個空白是傳到你這邊時加上的，"
     "原文沒有。照抄進回答、檔案內容或工具參數時把它拿掉。"
 )
-#: 交給 Hermes 時做檔怎麼用（只有那邊有這個工具）：前兩條與最後一條各功能共用，中間幾條照交檔的地方不同；
-#: `{formats}` 換成這次開放的格式
-_DOC_RULES_HEAD = (
-    "乾爹明講要檔（Word、PDF、簡報、文件、檔案）才用 make_document，不要主動做；沒講格式就做 Word。現在能做：{formats}；"
-    "他要的不在裡面就照實說現在能做哪些。",
-    "content_markdown 放完整的內容（Markdown：標題、段落、清單、表格），照對話與他的要求寫，不加沒查到的資料；要幾種格式"
-    "一次給齊，一份內容只叫一次。title 是檔名用的短標題。",
-)
-#: 乾爹串的下一輪會把最近一份原稿接在前文最後，所以改得了上一份
-_DOC_RULE_REVISE = (
-    "他要改上一份：對話內容最後有上一份的原稿，照他說的改好、整份重交；那裡寫只附了一部分或沒附上時不能整份重交，"
-    "照那裡寫的跟他說。"
-)
-_DOC_RULES_TAIL = (
-    "收到「已開始做」：回答只講一兩句，說檔案做好會另外貼上來，不要把內容再貼一次。收到「做不了」：照原因跟他說，不要再叫。",
-)
-#: 乾爹串的中間那幾條
-SPONSOR_DOC_RULES = (_DOC_RULE_REVISE,)
-#: /askai 高階的中間那幾條：檔公開回覆在回答底下，整個頻道都看得到；/askai 沒有上一份的原稿可以改
-ASKAI_DOC_RULES = (
-    "檔會回覆在這則回答底下，這個頻道的人都看得到：內容只寫回答這題要的，不放群友的私事，也不放只有他看得到的頻道裡的"
-    "聊天內容。",
-    "這裡不能改上一份：他要改就請他重新問一次、把要改的地方講清楚，或到乾爹串請她重做一份。",
-)
 
 
-def document_rules(formats, *, middle: tuple[str, ...] = SPONSOR_DOC_RULES) -> str:
-    """做檔的使用規則，寫上這次開放的格式：共用的前兩條、`middle`（照交檔的地方不同）、共用的最後一條，依序編號。"""
-    rules = (*_DOC_RULES_HEAD, *middle, *_DOC_RULES_TAIL)
-    body = "\n".join(f"{number}. {rule}" for number, rule in enumerate(rules, 1))
-    return "【做檔】\n" + body.format(formats=format_labels(formats))
+def _claude_document_tools(documents, feature, allowed, user_id, ref, *, fmt: str):
+    try:
+        cfg = document_settings()
+    except RuntimeError as exc:
+        logger.warning("做檔設定讀不到 ref=%s：%s", ref, exc)
+        return None
+    offer = document_offer(feature, allowed, cfg=cfg, switch=switches.current())
+    if fmt not in offer.formats:
+        return None
+    public = "這個頻道的人都看得到，請勿寫入私人資料。" if feature == askai_documents.FEATURE else ""
+    rules = (f'只交一份 {fmt}，用 content_markdown 提交完整內容，formats 必須是 ["{fmt}"]。'
+             f"不准使用前文。{public}開單後檔案由機器人另行交付。")
+    return DocumentTools(get_document_orders(), feature=feature,
+                         charge=Charge(SPONSOR, DOCUMENT_FEATURE, user_id=str(user_id), ref=ref),
+                         round=documents, formats=(fmt,), instructions=rules,
+                         keep_usd=HERMES_SETTINGS.chat_budget_usd)
+
+
+async def _tell_askai_privately(interaction, private, trace_id):
+    await askai_documents.tell_privately(interaction.client, interaction, interaction.user.id,
+                                         [f"-# {line}" for line in private], what=f"/askai {trace_id}",
+                                         pointer=askai_documents.channel_pointer(interaction.channel_id, head=_ASKAI_DM_HEAD))
 
 
 def hermes_tool_plan(tools: AskaiToolSet) -> HermesToolPlan:
@@ -1115,9 +1110,9 @@ class LLMCommands(commands.Cog):
 
     @app_commands.command(name="askai", description="向 AI 詢問問題")
     @app_commands.describe(
-        question="想問 AI 的問題",
+        question="直接提問。乾爹可選 premium 後描述要畫的圖，或指定 PDF、Word、簡報、Excel 和內容",
         image="可選的圖片（jpg/png/webp/gif；動畫 gif 會挑幾格關鍵畫面）",
-        premium="加成伺服器乾爹專屬：改用線上的高階模型回答，花費記在你的乾爹額度",
+        premium="乾爹專屬，使用高階模型扣個人額度。產圖請選 GPT，Excel 僅支援靜態值，附件另計費並在本頻道公開",
     )
     @app_commands.autocomplete(premium=_premium_choices)
     @app_commands.checks.dynamic_cooldown(askai_cooldown)
@@ -1128,16 +1123,32 @@ class LLMCommands(commands.Cog):
         image: discord.Attachment | None = None,
         premium: str | None = None,
     ):
-        """斜線命令：向 AI 詢問問題"""
-        logger.info(f"收到 /askai：user={interaction.user} premium={premium!r} "
-                    f"question={question[:200]}")
-
+        """一般問答照原流程，付費附件在排隊前先檢查這則要求。"""
         if not await require_access(interaction):
             return
         # 乾爹串的內容不能進 /askai 的紀錄（本地與高階都擋）
         if is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)):
             await safe_send_interaction_message(interaction, IN_SPONSOR_THREAD, ephemeral=True)
             return
+        plan = openai_outputs.plan_output(question, premium, attachments=(image,) if image is not None else ())
+        if plan:
+            if not is_sponsor(interaction.user):
+                error = "產圖和做檔是乾爹專屬功能。"
+            elif plan.error:
+                error = plan.error
+            elif not premium:
+                error = openai_outputs.CHOOSE_MODEL
+            elif premium not in _premium_menu():
+                error = "目前無法使用這個模型，請從 premium 重新選擇。"
+            elif not askai_documents.files_postable(interaction):
+                error = "你和機器人都需要能在這裡附加檔案，請換個頻道。"
+            else:
+                error = ""
+            if error:
+                await safe_send_interaction_message(interaction, error, ephemeral=True)
+                return
+        else:
+            logger.info("收到 /askai：user=%s premium=%r question=%s", interaction.user, premium, question[:200])
         # 附圖選項的格式模型看不懂：只對本人回一句就結束，不進隊伍（檢索、網搜一次都不跑）
         refusal = _image_refusal(image) if image is not None else None
         if refusal:
@@ -1151,10 +1162,19 @@ class LLMCommands(commands.Cog):
         loop = asyncio.get_running_loop()
         completion = loop.create_future()
         cancel_event = asyncio.Event()
-        queue_item = _AskaiQueueItem(interaction, question, image, completion, cancel_event, model, note)
+        queue_item = _AskaiQueueItem(interaction, question, image, completion, cancel_event, model, note,
+                                     attachment=plan is not None)
 
         # 顯示排隊狀態（put 之前，pending 裡的都是排在前面的）
         pending = queue.pending_summaries()
+        if plan:
+            source = "這次文字和一張參考圖會送給 OpenAI" if plan.with_reference else "只用這次文字"
+            await safe_send_interaction_message(
+                interaction, f"將使用你選的高階模型製作{openai_outputs.LABELS[plan.fmt]}，另計乾爹額度。"
+                f"{source}，成品公開貼在這裡（前面 {len(pending)} 則）。", ephemeral=True)
+            await queue.put(queue_item)
+            await completion
+            return
         await queue.put(queue_item)
 
         if model:
@@ -1166,7 +1186,6 @@ class LLMCommands(commands.Cog):
             # 「機器人壞了」還是「機器人在忙」。
             queue_msg = "🎨 目前正在排程產圖，GPU 被佔用中；你的問題已排進佇列，產圖結束後會立刻處理"
         elif pending:
-            pending_list = "\n".join(f"  • {q}" for q in pending)
             queue_msg = f"🧾 已加入 AI 排隊（前面 {len(pending)} 則）"
         elif model_swap_in_progress():
             # 前面沒人排、AI 卻在載入或換模型（換入審核、主控台換模型）：講清楚在等什麼，不然停在「思考中」看起來像卡住
@@ -1187,6 +1206,12 @@ class LLMCommands(commands.Cog):
                     if not completion.done():
                         completion.set_result("cancelled")
                     continue
+                if item.attachment and item.interaction.is_expired():
+                    await _tell_askai_privately(item.interaction, ["排隊時互動已逾期，沒有製作附件或扣款，請重新送出。"],
+                                                str(item.interaction.id))
+                    if not completion.done():
+                        completion.set_result("expired")
+                    continue
                 await self._handle_askai_request(item.interaction, item.question, item.image, cancel_event,
                                                  model=item.model, note=item.note)
                 if not completion.done():
@@ -1203,6 +1228,141 @@ class LLMCommands(commands.Cog):
                 if item.model is None:
                     note_foreground_activity()
                 queue.task_done()
+
+    async def create_output(self, plan: openai_outputs.OutputPlan, *, user, guild, docs: DocumentRound,
+                            trace_id: str, ref: str, feature: str, limit: int, authorize,
+                            cancel_event: asyncio.Event | None = None, on_dispatch=None,
+                            reference: discord.Attachment | None = None) -> openai_outputs.OutputDelivery:
+        """兩個入口共用一輪僅有附件工具的 Hermes 工作。這裡不給聊天、人物卡、檢索或本地接手。"""
+        delivery = openai_outputs.OutputDelivery
+        model = plan.model
+        if plan.error or not model:
+            return delivery(private=[plan.error or openai_outputs.CHOOSE_MODEL])
+        if not await authorize():
+            return delivery(private=["資格或模型已變更，這次沒有送出。"])
+        if plan.with_reference != (reference is not None):
+            return delivery(private=[openai_images.REFERENCE_RULE])
+        audience = _tool_audience(user)
+        allowed = tool_access.allowed_tools(feature, audience)
+        doc_tools = None
+        offer = None
+        prepared = None
+        if is_claude_model(model):
+            if reference is not None:
+                return delivery(private=["參考圖製作請先選 GPT，再重新送出。"])
+            doc_tools = _claude_document_tools(docs, feature, allowed, user.id, ref, fmt=plan.fmt)
+            if not doc_tools:
+                label = openai_outputs.LABELS.get(plan.fmt, plan.fmt)
+                return delivery(private=[f"Claude 目前無法製作 {label}，這次沒有送出或扣款。"])
+        else:
+            offer = openai_outputs.offers(audience, model, feature=feature).get(plan.fmt)
+            if not offer:
+                return delivery(private=["GPT 的附件功能目前無法使用，請檢查模型、權限和開關。"])
+            if reference is not None:
+                if plan.fmt not in openai_outputs.IMAGE_FORMATS or not offer.price.image_input:
+                    return delivery(private=["無法確認圖片格式或圖片輸入單價，這次沒有扣款。"])
+                prepared = await openai_images.load_reference(reference)
+                if not prepared:
+                    return delivery(private=["無法讀取參考圖，這次沒有扣款。" + openai_images.REFERENCE_RULE])
+                if not await authorize():
+                    return delivery(private=["資格或模型已變更，這次沒有送出。"])
+            if plan.fmt == "pdf" and not await asyncio.to_thread(pdf_document.ready):
+                return delivery(private=["PDF 排版套件或中文字型尚未就緒，請通知群主重建 bot。這次未扣款。"])
+        runner = openai_outputs.AttachmentTool(plan, authorize=authorize, claude=doc_tools)
+        tools = AskaiToolSet("off", {}, hermes=True, documents=runner, allowed=allowed)
+        charge = Charge(SPONSOR, feature, user_id=str(user.id), ref=ref, provider="openai" if offer else "claude")
+        call = ClaudeCall(charge=charge, effort="low")
+        try:
+            result = await self.tool_reply(
+                tools, question=plan.question, claude=call, cancel_event=cancel_event, trace_id=trace_id,
+                log_queries=False, model=model, prompt=plan.question,
+                system="你是附件製作助手。只處理本人這一則明確要求的附件。不得使用先前對話，不要自行宣稱已交付。")
+        finally:
+            # 工具請求由另一個 HTTP 端點執行，這一輪結束後才到的不能再開單。
+            runner.closed = True
+        private = notice_lines(call.notices, user.id)
+        if offer and call.spent_usd:
+            work = "撰稿" if offer.fmt == "pdf" else "確認需求"
+            private.append(f"GPT {work}使用乾爹額度 US${call.spent_usd:.4f}。")
+        if result is None or (cancel_event and cancel_event.is_set()):
+            return delivery(private=private)
+        failure = local_reason(result, model=model)
+        if failure:
+            private.append(failure)
+        if doc_tools:
+            notes = [document_note(order) for order in docs.orders if not order.desk_called]
+            if docs.orders:
+                public = "已收到製作需求。" + "".join(f"\n-# {line}" for line in notes)
+            else:
+                public = "這次沒有製作附件。"
+            return delivery(public, private)
+        if not offer or result.error_kind or not runner.accepted:
+            if not failure:
+                private.append("GPT 沒有確認製作，請在同一則訊息清楚寫明要製作的格式與內容。")
+            return delivery(private=private)
+        if on_dispatch is not None:
+            await on_dispatch()
+        # 專用端點只收本人原文與當次參考圖，模型不能指定圖片來源、收件人或工作區。
+        generated = await openai_outputs.generate(
+            offer, audience=audience, premium=model, user_id=user.id, ref=ref, feature=feature,
+            prompt=plan.question, draft=runner.draft, limit=limit, authorize=authorize, reference=prepared)
+        output = generated.output
+        file = DocFile(plan.fmt, output.filename, output.data) if output else None
+        return delivery(f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else "",
+                        [*private, *generated.private], file)
+
+    async def _serve_output(self, interaction, plan: openai_outputs.OutputPlan, cancel_event, *, trace_id: str,
+                            reference: discord.Attachment | None = None):
+        """先檢查本人與頻道，只有完成的附件或做檔通知公開，預扣和個人訊息另送。"""
+        async def authorize():
+            member = await resolve_member(interaction.guild, interaction.user.id)
+            return (is_sponsor(member) and plan.model in _premium_menu()
+                    and not (cancel_event and cancel_event.is_set())
+                    and askai_documents.files_postable(interaction)
+                    and not is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)))
+
+        if plan.error or not plan.model or not await authorize():
+            why = plan.error or (openai_outputs.CHOOSE_MODEL if not plan.model else "模型、權限或頻道已變更，未送出。")
+            await askai_documents.deliver_output(interaction, "", [why])
+            return
+        view = _AskaiCancelButton(interaction.user.id, cancel_event) if cancel_event else None
+        thinking = await interaction.followup.send("正在確認這次要製作的內容…", view=view, ephemeral=True, wait=True)
+
+        async def dispatched():
+            if view:
+                view.stop()
+            with contextlib.suppress(*DISCORD_IO_ERRORS):
+                await thinking.edit(content="正在製作，完成後會貼在這個頻道。", view=None)
+
+        docs = askai_documents.document_round(interaction)
+        sent, private = [], []
+        stopping = False
+        try:
+            made = await self.create_output(
+                plan, user=interaction.user, guild=interaction.guild, docs=docs, trace_id=trace_id,
+                ref=trace_id, feature=askai_documents.FEATURE, limit=upload_limit(interaction.guild),
+                authorize=authorize, cancel_event=cancel_event, on_dispatch=dispatched, reference=reference)
+            if made.file:
+                await askai_documents.deliver_output(interaction, made.public, made.private, made.file)
+            else:
+                private.extend(made.private)
+                if made.public and not (cancel_event and cancel_event.is_set()):
+                    await send_followup_in_parts(interaction, made.public, sent=sent)
+        except asyncio.CancelledError:
+            stopping = True
+            raise
+        finally:
+            if view:
+                view.stop()
+            if not stopping:
+                private.extend(docs.take_private_notes())
+                if docs.orders or is_claude_model(plan.model):
+                    askai_documents.end_round(interaction, docs, sent)
+                if private:
+                    await _tell_askai_privately(interaction, private, trace_id)
+                if not (cancel_event and cancel_event.is_set()):
+                    with contextlib.suppress(*DISCORD_IO_ERRORS):
+                        await thinking.edit(content="本次要求已處理。", view=None)
 
     async def _handle_askai_request(
         self,
@@ -1224,6 +1384,9 @@ class LLMCommands(commands.Cog):
         # trace_id 串接所有 askai log（discord_bot.log / askai_prompt.txt /
         # askai_response_history.jsonl / llm_anomaly.log）— 出錯時複製此 ID 即可一次定位
         trace_id = f"ask-{str(interaction.user.id)[-4:]}-{int(time.time() * 1000)}"
+        if plan := openai_outputs.plan_output(question, model, attachments=(image,) if image is not None else ()):
+            await self._serve_output(interaction, plan, cancel_event, trace_id=trace_id, reference=image)
+            return
         logger.info("askai 開始 trace=%s user_id=%s q=%r", trace_id, interaction.user.id, question[:30])
         # 夜間資料庫的候選：/askai 問「X 是什麼」（指令不是頻道訊息，on_message 看不到）
         ambient_knowledge.collect_askai(question, interaction)
@@ -1280,14 +1443,10 @@ class LLMCommands(commands.Cog):
         if model and model not in _premium_menu():
             model, note = None, PREMIUM_PAUSED
             use_local()
-        # 做檔只開給 Claude。本地接手會把 inputs.claude 換成 None，已開的單照做。
-        docs = (askai_documents.document_round(interaction)
-                if is_claude_model(model) and askai_documents.files_postable(interaction) else None)
-        sent: list = []            # 貼出去的回答那幾則：檔回覆在最後一段底下
         stopping = False
         private: list[str] = []
         try:
-            generated = await self._askai_generate(inputs, interaction, cancel_event, thinking_msg, documents=docs,
+            generated = await self._askai_generate(inputs, interaction, cancel_event, thinking_msg,
                                                    allow_paid_web=allow_paid_web)
             if generated is None:
                 return  # 使用者取消、或底層連帶取消（已回覆）
@@ -1318,10 +1477,6 @@ class LLMCommands(commands.Cog):
                 _collect_lookups(question, interaction, intel_meta, web_tools)
 
             notes = [note] if note else []
-            # Claude 那次開了單的：回答講一聲哪幾種檔另外貼（改由本地回答時也照講，檔照做）；已經交給交檔處的不講
-            # （等回答等過了上限，沒有回答可以掛，檔已經私訊給本人）
-            if docs is not None:
-                notes += [document_note(order) for order in docs.orders if not order.desk_called]
             # 用到付費網搜的回答要附來源（關鍵字模式記在 web_meta，工具模式記在每次呼叫，交給 Hermes 的記在 claude）
             sources = [] if result.error_kind else fallback_sources(
                 [inputs.web_meta, *(web_tools.calls if web_tools is not None else [])],
@@ -1330,25 +1485,13 @@ class LLMCommands(commands.Cog):
                 notes.append(source_note(sources))
             # 回答紀錄留模型的原文；送出的回答換掉簡體與日文字形（錯誤訊息是 bot 自己的字，不換也不算進統計）
             reply = result.reply if result.error_kind else model_text(result.reply, feature="askai")
-            await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes, sent=sent)
-            if docs is not None:
-                # 開單時跟錢有關的拒絕（剩多少、最少要多少）：模型只知道做不了，原句跟門檻一起只給本人；
-                # 這之後才來的由那一輪自己送
-                private += docs.take_private_notes()
+            await _askai_send(interaction, inputs, reply, image, cancel_view, thinking_msg, notes)
         except asyncio.CancelledError:
-            # 這裡只有 bot 停機會丟它（按取消、連帶取消都是回 None）：這一輪的單留在表上給重啟收尾，不放行也不取消
             stopping = True
             raise
         finally:
-            if docs is not None and not stopping:
-                # 有貼出回答就放行交檔，一段都沒貼出去（按取消、連帶取消、回答前出錯）就在背景取消這一輪
-                askai_documents.end_round(interaction, docs, sent)
             if private and not stopping:
-                # 公開回答送不出去、或本地接手時取消，已產生的個人額度提醒仍要給本人。
-                await askai_documents.tell_privately(interaction.client, interaction, interaction.user.id,
-                                                     [f"-# {line}" for line in private], what=f"/askai {trace_id}",
-                                                     pointer=askai_documents.channel_pointer(
-                                                         interaction.channel_id, head=_ASKAI_DM_HEAD))
+                await _tell_askai_privately(interaction, private, trace_id)
 
     # ── 第 1 段：收集上下文 ────────────────────────────────────────────────
     async def _askai_gather(
@@ -1522,11 +1665,10 @@ class LLMCommands(commands.Cog):
         cancel_event: asyncio.Event | None,
         thinking_msg,
         *,
-        documents: DocumentRound | None = None,
         allow_paid_web: bool = True,
     ):
         """叫模型（含情報與網搜工具輪）。回傳 (結果, intel_meta, web_tools)；使用者取消或底層連帶取消回 None。
-        `documents`：這一題的做檔單一輪（高階題交給 Hermes 時才可能給做檔工具；本地接手那次不給）。"""
+        一般問答沒有附件工具，製作附件一律經過 create_output。"""
         target_model = inputs.model
         target_think = self.llm_service.resolve_request_think()
         inputs.think = target_think
@@ -1537,7 +1679,7 @@ class LLMCommands(commands.Cog):
         ) if is_online_model(target_model) else None
         tools = await self.askai_tools(guild=interaction.guild, user=interaction.user, model=target_model,
                                        trace_id=inputs.trace_id, mention_ids=list(inputs.mention_anchors),
-                                       documents=documents, allow_paid_web=allow_paid_web)
+                                       allow_paid_web=allow_paid_web)
 
         async def lost() -> None:
             if thinking_msg:
@@ -1597,16 +1739,14 @@ class LLMCommands(commands.Cog):
 
     async def askai_tools(self, *, guild, user, model: str | None, trace_id: str, mention_ids=(),
                           ref: str | None = None, hermes: bool | None = None,
-                          feature: str | None = None, documents: DocumentRound | None = None,
+                          feature: str | None = None,
                           allow_paid_web: bool = True) -> "AskaiToolSet":
         """這一題交給模型的工具，照授權表（`sys_settings.tool_access`）與各自的開關（/askai 與乾爹串共用）：遊戲情報、
         網路搜尋（工具模式）、聊天紀錄搜尋、讀文章裡的圖。`user` 是發問的人：授權表的對象、名字檢查、聊天搜尋看得到的頻道、
         付費網搜備援算誰的都照他；`mention_ids` 是他點名的人（名字檢查一起算）；`ref` 是網搜備援記在帳上的那一串
         （沒給用 trace_id）。`hermes`：這題交給 Hermes（讀圖改成一律給讀圖工具；交出去的工具照 `hermes_tool_plan`）；
         沒給就照模型決定（線上模型一律交給 Hermes）。`feature`：授權表的哪個功能（乾爹串給 sponsor_chat）；
-        沒給就是 /askai：交給 Hermes 的算高階（askai_premium），其他算本地（askai）。`documents`：這一輪（乾爹串一輪、
-        /askai 高階一題）的回覆對象與開的單（`DocumentRound`）；給了、交給 Hermes、`document_offer` 照這個功能的授權表、
-        開關與設定有開放的格式，才給做檔工具（記在發問的人、`ref` 那一串或這一題；規則的中間幾條照功能換）。"""
+        沒給就是 /askai：交給 Hermes 的算高階（askai_premium），其他算本地（askai）。"""
         if hermes is None:
             hermes = is_online_model(model)
         # 這一題算授權表的哪個功能：工具、做檔給不給、開哪個功能的單都照它
@@ -1641,27 +1781,8 @@ class LLMCommands(commands.Cog):
                 self_id=str(me.id) if me is not None else None,
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )
-        # 做檔（交給 Hermes 時）：工具收單就回，檔在背景做好另外貼出來；錢另算、記在發問的乾爹與這一串或這一題。
-        # 給不給照 `document_offer`（授權表、開關、設定的格式），狀態面板也照它講
-        doc_tools = None
-        if documents is not None and hermes and is_claude_model(model):
-            try:
-                doc_settings = document_settings()
-            except RuntimeError as exc:   # 設定檔讀不到：這一題不給做檔工具，照常回答
-                logger.warning("askai 做檔設定讀不到 trace=%s：%s", trace_id, exc)
-                doc_settings = None
-            offer = document_offer(name, allowed, cfg=doc_settings, switch=switches.current())
-            if offer.formats:
-                middle = ASKAI_DOC_RULES if name == askai_documents.FEATURE else SPONSOR_DOC_RULES
-                # 預扣替這一輪留一件對話工作的預算：工具回了之後 Hermes 還要再送請求寫回答，跟做檔記在同一位乾爹身上
-                doc_tools = DocumentTools(
-                    get_document_orders(), feature=name,
-                    charge=Charge(SPONSOR, DOCUMENT_FEATURE, user_id=str(user.id), ref=ref or trace_id),
-                    round=documents, formats=offer.formats,
-                    instructions=document_rules(offer.formats, middle=middle),
-                    keep_usd=HERMES_SETTINGS.chat_budget_usd)
         return AskaiToolSet(intel_mode=intel_mode, intel_meta={"mode": intel_mode}, web=web_tools, chat=chat_tools,
-                            image_session=image_session, documents=doc_tools, hermes=hermes, allowed=allowed)
+                            image_session=image_session, hermes=hermes, allowed=allowed)
 
     async def tool_reply(self, tools: "AskaiToolSet", *, question: str, claude: ClaudeCall | None,
                          cancel_event: asyncio.Event | None, trace_id: str, on_lost=None, log_queries: bool = True,
@@ -1742,7 +1863,7 @@ class LLMCommands(commands.Cog):
                 await on_lost()
             return None
         llm_result = llm_task.result()
-        if hermes:
+        if isinstance(llm_result, JobResult):
             llm_result = self._hermes_result(llm_result, bundle, claude, intel_meta, trace_id)
 
         def shown(query) -> object:

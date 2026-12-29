@@ -128,7 +128,8 @@ class _Cursor:
         elif sql == cu._SQL_SETTLE:
             row = next((r for r in db.rows if r["id"] == params[-1] and r["status"] == cu.RESERVED), None)
             if row:
-                row.update(status=cu.SETTLED, model=params[0], web=params[6], cost=params[7], tokens=tuple(params[1:6]))
+                row.update(status=cu.SETTLED, model=params[0], web=params[6], cost=params[7], tokens=tuple(params[1:6]),
+                           parts=json.loads(params[8]))
             self.result = (row["id"],) if row else None
         elif sql == cu._SQL_ROW_FOR_UPDATE:
             row = next((r for r in db.rows if r["id"] == params[0]), None)
@@ -262,6 +263,36 @@ class CostTests(unittest.TestCase):
 
     def test_the_estimate_prices_all_input_uncached_and_the_whole_output_limit(self):
         self.assertAlmostEqual(cu.estimate_usd("m-a", PRICES, input_tokens=12_000, max_tokens=16_000), 0.024 + 0.16)
+
+    def test_image_input_is_a_subset_for_both_estimate_and_settlement(self):
+        # 輸入總數含原圖，只有差額按文字單價計費。
+        price = OpenAIConfig().outputs.image_price
+        self.assertEqual(price.image_input, 8)
+        prices = {"image": price}
+        for images, expected in ((0, 0.08), (8_000, 0.104), (10_000, 0.11)):
+            with self.subTest(images=images):
+                part = cu.UsagePart("image", input_tokens=10_000, image_input_tokens=images, output_tokens=1_000)
+                self.assertEqual(cu.cost_usd([part], prices), expected)
+                self.assertEqual(cu.estimate_usd("image", prices, input_tokens=10_000,
+                                                 image_input_tokens=images, max_tokens=1_000), expected)
+
+    def test_missing_image_rate_and_invalid_counts_cannot_generate_a_quote(self):
+        prices = {"image": OpenAIConfig().outputs.image_price}
+        for images in (-1, 11, 2.5, True):
+            with self.subTest(images=images), self.assertRaises(cu.LedgerError):
+                cu.estimate_usd("image", prices, input_tokens=10, image_input_tokens=images, max_tokens=1)
+        with self.assertRaisesRegex(cu.UnknownModelPrice, "圖片輸入"):
+            cu.estimate_usd("m-a", PRICES, input_tokens=10, image_input_tokens=8, max_tokens=1)
+        with self.assertRaisesRegex(cu.UnknownModelPrice, "圖片輸入"):
+            cu.cost_usd([cu.UsagePart("m-a", input_tokens=10, image_input_tokens=8)], PRICES)
+
+    def test_unused_image_rate_does_not_change_stored_chat_prices(self):
+        self.assertNotIn("image_input", PRICES["m-a"].model_dump())
+        config = OpenAIConfig(models=PRICES).model_dump()
+        self.assertNotIn("image_input", config["models"]["m-b"])
+        self.assertEqual(8, config["outputs"]["image_price"]["image_input"])
+        with self.assertRaises(ValueError):
+            ClaudeModelPrice(**PRICES["m-a"].model_dump(), image_input=0)
 
 
 class BillingPeriodTests(unittest.TestCase):
@@ -957,6 +988,68 @@ class ProviderTests(unittest.TestCase):
         reservation = replace(self.ledger.reserve(self.b, 0.25), openai_price={"m-b": PRICES["m-b"]})
         with self.assertRaises(cu.UnknownModelPrice):
             self.ledger.settle(reservation, [cu.UsagePart("m-a", output_tokens=10_000)])
+
+    def test_image_details_do_not_inflate_the_thread_token_total(self):
+        image = replace(self.b, feature=cu.FEATURE_OPENAI_IMAGE)
+        reserved = replace(self.ledger.reserve(image, 0.2), openai_price={"image": self.openai.outputs.image_price})
+        parts = [cu.UsagePart("image", input_tokens=10_000, image_input_tokens=8_000, output_tokens=1_000),
+                 cu.UsagePart("image", input_tokens=200)]
+        self.assertEqual(self.ledger.settle(reserved, parts).cost_usd, 0.105)
+        self.assertEqual(self.ledger.usage_by_refs(["t"])["t"], cu.RefUsage(0.105, 10_200, 0, 1_000))
+        self.assertEqual(self.ledger.spent(cu.SPONSOR, "111"), 0.105)
+        self.assertEqual(self.ledger.summary(provider="openai").by_feature, [(cu.SPONSOR, "openai_image", 0.105)])
+        billed, text = self.db.rows[0]["parts"]
+        self.assertEqual(billed.get("image_input_tokens"), 8_000)
+        self.assertEqual(billed["input_tokens"], 10_000)
+        self.assertNotIn("image_input_tokens", text)
+
+    def test_one_document_container_counts_once_toward_both_notice_thresholds(self):
+        # 模型費合計 0.77，連同這次做檔的容器費才剛好到兩邊的八成。
+        self.openai.budget = budget(total_usd=1, sponsor_share_usd=1)
+        doc = replace(self.b, feature=cu.FEATURE_OPENAI_DOCUMENT)
+        reservation = replace(self.ledger.reserve(doc, 0.95), openai_tool_usd=0.03)
+        parts = [cu.UsagePart("m-a", output_tokens=n) for n in (20_000, 18_500)]
+        paid = asyncio.run(self.ledger.asettle(reservation, parts))
+        self.assertEqual(0.8, paid.cost_usd)
+        self.assertEqual([("user:111", 0.8), ("openai_pool", 0.8)], [(n.scope, n.ratio) for n in paid.notices])
+        self.emit.assert_called_once()
+        self.assertEqual("openai_pool", self.emit.call_args.args[1])
+        self.assertEqual([None, 0.03], [p.get("openai_tool_usd") for p in self.db.rows[0]["parts"]])
+        self.assertEqual([(cu.SPONSOR, "openai_document", 0.8)], self.ledger.summary(provider="openai").by_feature)
+        self.assertEqual(cu.WebSearches(), self.ledger.web_searches_today(provider="openai"))
+        with self.assertRaises(cu.QuotaExceeded) as personal:
+            self.ledger.reserve(self.a, 0.21)
+        self.assertEqual("user", personal.exception.scope)
+        with self.assertRaises(cu.QuotaExceeded) as pool:
+            self.ledger.reserve(replace(self.b, feature=cu.FEATURE_OPENAI_IMAGE, user_id="222"), 0.21)
+        self.assertEqual("pool", pool.exception.scope)
+
+    def test_invalid_container_fees_leave_the_reservation_untouched(self):
+        doc = replace(self.b, feature=cu.FEATURE_OPENAI_DOCUMENT)
+        invalid = [(doc, fee) for fee in (-0.01, float("inf"), float("nan"), True, 1.01)]
+        invalid += [(replace(doc, provider="claude"), 0.03), (self.b, 0.03),
+                    (replace(self.b, feature=cu.FEATURE_OPENAI_IMAGE), 0.03)]
+        for charge, fee in invalid:
+            with self.subTest(charge=charge, fee=fee), mock.patch.object(self.db, "rows", []):
+                reservation = replace(self.ledger.reserve(charge, 1.0), openai_tool_usd=fee)
+                with self.assertRaises(cu.LedgerError):
+                    self.ledger.settle(reservation, [cu.UsagePart("m-a", output_tokens=100)])
+                row = self.db.rows[-1]
+                self.assertEqual((cu.RESERVED, 1.0), (row["status"], row["cost"]))
+
+    def test_image_price_is_independent_of_the_chat_model_and_an_interruption_never_bills_twice(self):
+        image = replace(self.b, feature=cu.FEATURE_OPENAI_IMAGE)
+        reservation = replace(self.ledger.reserve(image, 0.2), openai_price={"image": PRICES["m-a"]})
+        self.ledger.settle(reservation, [cu.UsagePart("image", output_tokens=10_000)])
+        self.assertEqual([(cu.SPONSOR, "openai_image", 0.1)], self.ledger.summary(provider="openai").by_feature)
+        for charge in (image, replace(self.b, feature=cu.FEATURE_OPENAI_DOCUMENT)):
+            reservation = self.ledger.reserve(charge, 0.15)
+            for first in (True, False):
+                settled, changed = asyncio.run(self.ledger.asettle_reserved(reservation.id))
+                self.assertEqual((0.15, first), (settled.cost_usd, changed))
+        self.assertAlmostEqual(0.4, self.ledger.spent(cu.SPONSOR, "111"))
+        self.assertAlmostEqual(0.4, self.ledger.budget_today(provider="openai").spent_usd)
+        self.assertEqual(0, self.ledger.budget_today().spent_usd)
 
     def test_switching_does_not_refresh_the_sponsors_quota(self):
         self.ledger.reserve(self.a, 0.6)

@@ -19,7 +19,8 @@
 - `probe_keys(provider, refresh=, pending=)` 用各工作區的金鑰列模型，不送對話。面板重測和每日同步都更新清單，
   待驗收的新版記在 `pending`。認證被拒就暫停那個工作區，暫時連不上或清單沒讀完則保留上次的清單。
 - `/openai/{sponsor|nightly}/v1/responses` 只放行登記給 OpenAI 的工作。沿用驗證、工具票與帳務，先用同工作區的
-  `/v1/responses/input_tokens` 算長度再預扣，超過標準費率、另收費的工具或外部歷史一律拒絕。串流在最後才有用量，
+  `/v1/responses/input_tokens` 算長度再預扣，超過標準費率、原生付費工具或外部歷史一律拒絕。只有乾爹的對話可
+  依這一題在 bot 登記的格式提供附件工具，透過 MCP 收單，生成費另算。串流在最後才有用量，
   沒有完整帳單就照預扣結算並通知群主。API 金鑰和錯誤原文都不傳回 Hermes。
 - `RelayJob`／`RelayJobs`／`RELAY_JOBS`：進行中的 Hermes 工作（工作編號 → 算誰的、放行哪顆模型、預算、已花多少）。
   新模型試答把候選單價綁在單一工作，轉送只接受一次原題，驗收檢查回傳型號、用量與結算。其他工作仍查正式價目表。
@@ -875,7 +876,7 @@ class RelayJobs:
 #: bot 共用的那一份
 RELAY_JOBS = RelayJobs()
 
-#: OpenAI 工作不放行可能另扣 Claude 額度的工具。
+#: 跨供應商共用工具名稱時仍預設拒絕，只有本題綁定的 OpenAI 附件工具可以例外。
 _PAID_WIRE_NAMES = tool_access.wire_names(t.name for t in tool_access.TOOLS.values() if t.category == "paid_model")
 #: Hermes 那邊的工具名 → 給人看的名字（狀態面板列少了哪些工具用）
 _WIRE_LABELS = {tool_access.wire_name(name): tool.label for name, tool in tool_access.TOOLS.items()}
@@ -1138,6 +1139,38 @@ def _responses_history(body: Any) -> dict[str, Any]:
     return {"messages": messages, "tools": body.get("tools")}
 
 
+def _attachment_allowed_tools(job: RelayJob, body: dict[str, Any], *, responses: bool) -> frozenset[str]:
+    """Hermes 註冊的是格式聯集；兩家都只拿這份工作授權的附件格式。"""
+    allowed = job.allowed_tools or frozenset()
+    free = allowed - _PAID_WIRE_NAMES
+    name = tool_access.DOCUMENT_TOOL_NAME
+    wire = tool_access.wire_name(name)
+    charge = job.charge
+    if (not wire or wire not in allowed or name not in job.tool_names or job.tools is None
+            or job.tool_check != "enforce" or charge.provider != ("openai" if responses else "claude")
+            or charge.workspace != SPONSOR
+            or not charge.user_id or charge.feature not in ("askai_premium", "sponsor_chat")):
+        return free
+    for declaration in job.tools.tools:
+        if not isinstance(declaration, dict):
+            continue
+        function = declaration.get("function")
+        if (declaration.get("openai_output") is responses and declaration.get("type") == "function"
+                and isinstance(function, dict) and function.get("name") == name
+                and isinstance(function.get("description"), str) and isinstance(function.get("parameters"), dict)):
+            # 只換這一題帶來的工具，不能在要求最後總結時又補上一個。
+            for i, tool in enumerate(body.get("tools", [])):
+                if tool["name"] == wire:
+                    spec = {"name": wire, "description": function["description"]}
+                    if responses:
+                        spec.update(type="function", strict=False, parameters=function["parameters"])
+                    else:
+                        spec["input_schema"] = function["parameters"]
+                    body["tools"][i] = spec
+            return free | {wire}
+    return free
+
+
 def _responses_body(raw: dict[str, Any]) -> dict[str, Any]:
     """只轉需要的欄位。禁止遠端歷史與額外付費工具，避免繞過授權、預扣及標準費率。"""
     if any(raw.get(key) is not None for key in ("conversation", "previous_response_id", "prompt", "background_mode")):
@@ -1155,6 +1188,9 @@ def _responses_body(raw: dict[str, Any]) -> dict[str, Any]:
             or reasoning.get("experimental")):
         raise ValueError("不接受其他推理模式")
     body = {key: raw[key] for key in _COUNT_FIELDS if raw.get(key) is not None}
+    if tools:
+        # 只有 bot 自己宣告的標記有效，不轉送外部傳入的同名欄位。
+        body["tools"] = [{k: v for k, v in tool.items() if k != "openai_output"} for tool in tools]
     # Hermes 只有直連官方網址才會把舊的最低推理強度改成這兩款模型接受的 low。
     if reasoning.get("effort") in ("none", "minimal"):
         body["reasoning"] = {**reasoning, "effort": "low"}
@@ -1191,7 +1227,7 @@ def _openai_error_kind(status: int, error: Any) -> str:
     return "server" if status >= 500 else "bad_request"
 
 
-def _openai_problem(kind: str, workspace: str) -> None:
+def openai_problem(kind: str, workspace: str) -> None:
     # 錯誤本文可能包含 API 金鑰或使用者傳的資料，不轉給 Hermes、不寫入紀錄。
     alert = kind in ("credit", "billing", "auth", "model_not_found", "usage", "no_key")
     note_openai_outcome(kind, alert=alert)
@@ -1199,7 +1235,7 @@ def _openai_problem(kind: str, workspace: str) -> None:
         owner_alerts.emit("openai_api", f"{workspace}_{kind}", f"OpenAI 的 {workspace} 工作區發生錯誤（{kind}），請檢查設定與用量。")
 
 
-def _openai_error_body(status: int, data: bytes) -> str:
+def openai_error_body(status: int, data: bytes) -> str:
     try:
         parsed = json.loads(data)
     except (ValueError, RecursionError):
@@ -1208,8 +1244,8 @@ def _openai_error_body(status: int, data: bytes) -> str:
 
 
 def _openai_rejected(job: RelayJob, status: int, data: bytes, *, job_outcome: bool = True) -> web.Response:
-    kind = _openai_error_body(status, data)
-    _openai_problem(kind, job.charge.workspace)
+    kind = openai_error_body(status, data)
+    openai_problem(kind, job.charge.workspace)
     response = _quota_error("OpenAI 帳務暫時無法使用") if kind in ("credit", "billing") else _error(
         status if status >= 400 else 502, f"OpenAI 無法完成請求（{kind}）", code=kind)
     if job_outcome:
@@ -1603,7 +1639,7 @@ class ClaudeRelay:
             api_key = self._workspace_key(workspace)
         if not api_key:
             if responses and known is not None:
-                _openai_problem("no_key", workspace)
+                openai_problem("no_key", workspace)
             label = "OpenAI" if responses else "Claude"
             return _failed(known, "claude_unavailable", "no_key",
                            _anthropic_error(403, "permission_error", f"{workspace} 工作區沒有設 {label} 金鑰", retry=False))
@@ -1643,11 +1679,12 @@ class ClaudeRelay:
             if job.tool_check not in ("enforce", "enforce_default") or any(
                     name in _BRIDGE_TOOLS for name in _tool_names(body)):
                 return _failed(job, "claude_unavailable", "chat_tools", _error(403, "無法檢查工具", code="invalid_tools"))
-            job.allowed_tools = (job.allowed_tools or frozenset()) - _PAID_WIRE_NAMES
         else:
             body, changed = prepare_relay_body(raw)
             if changed:
                 logger.info("Claude 轉送：拿掉或改了 %s job=%s", "、".join(changed), job_id)
+        if responses or (job.tool_check == "enforce" and job.allowed_tools and job.allowed_tools & _PAID_WIRE_NAMES):
+            job.allowed_tools = _attachment_allowed_tools(job, body, responses=responses)
         self._drop_answered(job, history)
         if job.allowed_tools is not None and job.tool_check == "enforce":
             self._watch_chat_tools(history if responses else body, job, job_id)
@@ -1743,7 +1780,7 @@ class ClaudeRelay:
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):
             count = None
         if type(count) is not int or count <= 0:
-            _openai_problem("input_tokens", job.charge.workspace)
+            openai_problem("input_tokens", job.charge.workspace)
             return _failed(job, "claude_unavailable", "input_tokens", _error(502, "無法核對輸入長度", code="input_tokens"))
         if count > _STANDARD_INPUT_LIMIT:
             return _failed(job, "claude_unavailable", "long_context",
@@ -2030,7 +2067,7 @@ class ClaudeRelay:
             if status != 200:
                 if status in (401, 403) and refresh_workspace is not None:
                     sponsor_settings.update_catalog(provider, refresh_workspace, set())
-                kind = _openai_error_body(status, data) if responses else _classify_upstream(status, data).kind
+                kind = openai_error_body(status, data) if responses else _classify_upstream(status, data).kind
                 return set(), f"不通（{kind}，HTTP {status}）"
             page = json.loads(data)
             if not isinstance(page, dict) or not isinstance(page.get("data"), list):
@@ -2159,7 +2196,7 @@ class ClaudeRelay:
             if responses:
                 if not accepted:
                     outcome = "release"
-                    _openai_problem("connection", job.charge.workspace)
+                    openai_problem("connection", job.charge.workspace)
                     if job_outcome:
                         job.failure = ("claude_unavailable", "connection")
                 if isinstance(meter, _WebResponsesMeter):
@@ -2181,7 +2218,7 @@ class ClaudeRelay:
                 # 只有完整回應才算成功。串流錯誤也會包在 HTTP 200 裡。
                 problem = meter.problem or (None if meter.seen and meter.finished else "usage")
                 if problem:
-                    _openai_problem(problem, job.charge.workspace)
+                    openai_problem(problem, job.charge.workspace)
                     if job_outcome:
                         job.failure = ("claude_unavailable", problem)
                     job_outcome = False

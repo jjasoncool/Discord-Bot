@@ -1925,6 +1925,36 @@ RULES = [
         allowed={"services/claude_documents.py"},
     ),
     Rule(
+        name="付費附件的語意判斷（只讀本人當次的內容）",
+        pattern=r"\boutput_intent\s*\(",
+        canonical="services.openai_outputs.plan_output（兩個入口共用的格式和內容檢查）",
+        allowed={"utils/output_intent.py", "services/openai_outputs.py"},
+    ),
+    Rule(
+        name="將文字稿排成 PDF（嵌入中文字型，不載入外部內容）",
+        pattern=r"\b(?:from|import)\s+reportlab\b",
+        canonical="utils.pdf_document.render（限制字數，交由背景執行緒排版）",
+        allowed={"utils/pdf_document.py"},
+    ),
+    Rule(
+        name="檢查 Office 附件裡的 Excel 工作簿",
+        finder=_string_mentions("xl/workbook.xml"),
+        canonical="utils.office_document.valid（Claude 和 GPT 共用，交檔前檢查工作表和靜態值）",
+        allowed={"utils/office_document.py"},
+    ),
+    Rule(
+        name="OpenAI 產圖與改圖的專用端點",
+        finder=_string_mentions("/v1/images/"),
+        canonical="services.openai_outputs.generate（共用預扣、結算、連線和附件限制）",
+        allowed={"services/openai_outputs.py", "services/openai_images.py"},
+    ),
+    Rule(
+        name="OpenAI 做檔的容器存取",
+        finder=_string_mentions("/v1/containers/"),
+        canonical="services.openai_documents.generate_document（只讀本次工具回應引用的檔案，結束清除）",
+        allowed={"services/openai_documents.py"},
+    ),
+    Rule(
         name="工具名單（誰能用哪些工具；各處各列一份就會跟授權表對不上）",
         finder=_find_tool_name_lists,
         canonical="sys_settings.tool_access（工具表 TOOLS、授權表 settings/tool_access.json 用 allowed_tools 讀；"
@@ -1947,11 +1977,11 @@ RULES = [
         name="抓外人寫的網址：每一跳都檢查、只連公開網路、邊讀邊算大小（aiohttp 自己跟轉址就能被帶進內網）",
         finder=_find_unchecked_outbound_fetches,
         canonical="utils.safe_fetch.fetch(session, url, …)，連線用 utils.safe_fetch.public_only_session()",
-        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉；做檔與 Files API）、SearXNG、
+        # 這幾個連的主機是設定或程式自己組的，不是外人寫的：Hermes、Anthropic（中轉、做檔與 Files API）、OpenAI（產圖與做檔）、SearXNG、
         # 瀏覽器備援的瀏覽器服務（連的是它的控制介面；外面的網頁是瀏覽器在開，不是這個行程）。
         # 爬蟲是另一個容器，本來就是去抓外面的網頁。search-mcp（llm/mcp_server.py）不在這裡：它的讀網頁工具抓的是模型寫的網址
         allowed={"utils/safe_fetch.py", "services/hermes_jobs.py", "services/llm_proxy.py",
-                 "services/claude_documents.py", "llm/retrievers/web/searxng.py",
+                 "services/claude_documents.py", "services/openai_outputs.py", "llm/retrievers/web/searxng.py",
                  "llm/retrievers/web/browser_search.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(
@@ -2591,7 +2621,8 @@ RULES = [
         name="「在問某張圖」的字詞（插話與 /askai 各寫一份時，一邊加了字、另一邊照舊，同一句話一邊收別人的圖一邊不收）",
         finder=_find_picture_question_words,
         canonical="llm.preprocess.chat_line.asks_about_a_picture(text)",
-        allowed={"llm/preprocess/chat_line.py"},
+        # 產圖只判斷是否要求製作新附件，不能據此擷取頻道裡的圖片。
+        allowed={"llm/preprocess/chat_line.py", "utils/output_intent.py"},
     ),
     Rule(
         name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、缺權限、沒有成員快取、刪不掉，各寫一份時總有一份接錯）"

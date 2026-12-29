@@ -1,4 +1,4 @@
-"""Claude 做檔（`services/claude_documents.py`）：乾爹串與 /askai 高階請她做 Word、PDF、簡報。
+"""Claude 做檔（`services/claude_documents.py`）：乾爹串與 /askai 高階請她做 Word、PDF、簡報、Excel。
 
 守的底線：
   - 整張單預扣一筆、只結算一次、記的不超過預扣；串流中估計超過能花的就關上游；剩的不夠就不開、不留預扣
@@ -49,6 +49,7 @@ from sys_settings.llm_settings import (  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 from test.fake_clock import FakeClock  # noqa: E402
 from test.test_claude_usage import FakeDb  # noqa: E402
+from test.test_openai_documents import _OFFICE_REL, _RELS, _office, _worksheet  # noqa: E402
 from utils import owner_alerts  # noqa: E402
 
 MODEL = "m-doc"
@@ -112,9 +113,9 @@ def end(stop_reason="end_turn", usage=None, container=None) -> list[dict]:
             {"type": "message_stop"}]
 
 
-def made(*file_ids: str, usage=None, stop="end_turn", container=None) -> dict:
+def made(*file_ids: str, usage=None, stop="end_turn", container=None, fmt="docx") -> dict:
     """一次做完的回應：一步 bash、結果帶檔案編號、一句說明。"""
-    return {"events": start(container=container) + bash(0, 'cp document.docx "$OUTPUT_DIR/"') + result(1, *file_ids)
+    return {"events": start(container=container) + bash(0, f'cp document.{fmt} "$OUTPUT_DIR/"') + result(1, *file_ids)
             + text(2, "做好了") + end(stop, usage=usage, container=container)}
 
 
@@ -352,9 +353,9 @@ class DocTestBase(unittest.IsolatedAsyncioTestCase):
 # ── 設定與請求本文 ──
 
 class SettingsTests(unittest.TestCase):
-    def test_defaults_cover_three_formats(self):
+    def test_defaults_price_excel_without_enabling_it(self):
         documents = ClaudeConfig().documents
-        self.assertEqual({"docx": 1.5, "pdf": 1.5, "pptx": 3.0},
+        self.assertEqual({"docx": 1.5, "pdf": 1.5, "pptx": 3.0, "xlsx": 1.5},
                          {fmt: spec.cap_usd for fmt, spec in documents.formats.items()})
         self.assertEqual(("docx", "pdf", "pptx"), documents.sponsor_chat)
         self.assertEqual((), documents.askai_premium, "/askai 做檔沒填格式就不開")
@@ -1056,6 +1057,101 @@ class DeliveryTests(DocTestBase):
         self.assertEqual("", order.title)
 
 
+class SpreadsheetTests(DocTestBase):
+    """用記憶體裡的 Excel 樣本走正式交檔流程。重啟補交也要擋掉不安全的檔案，已花的費用只記一次。"""
+
+    async def test_askai_uses_only_the_excel_skill_and_settles_one_reservation(self):
+        self.cfg = doc_config(askai_premium=("xlsx",))
+        self.orders.set_desk("askai_premium", self.desk)
+        data = _office("xlsx")
+        self.upstream.scripts.append(made("file_x", fmt="xlsx"))
+        self.upstream.add_file("file_x", "document.xlsx", data)
+        offer = cd.document_offer("askai_premium", {cd.DOCUMENT_TOOL_NAME}, cfg=self.cfg, switch=self.switch)
+        self.assertEqual(("xlsx",), offer.formats)
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[], lock="askai:5")
+        tools = cd.DocumentTools(self.orders, feature="askai_premium", charge=self.charge, round=round_,
+                                 formats=offer.formats, instructions="")
+        table = "| 項目 | 金額 |\n|---|---|\n| 餐費 | 200 |"
+        args = {"content_markdown": table, "title": "支出", "formats": ["xlsx"]}
+        reply = await tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps(args))
+        self.assertIn("已開始做（Excel）", reply)
+        self.assertEqual([(cu.RESERVED, 1.5)], [(r["status"], r["cost"]) for r in self.document_rows()])
+        round_.finish([22])
+        await self.finish(round_.orders[0])
+        (body, _), = self.upstream.requests
+        self.assertEqual({"skills": [{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}]}, body["container"])
+        self.assertEqual([{"type": self.cfg.tool_version, "name": "code_execution"}], body["tools"])
+        task = body["messages"][0]["content"][0]["text"]
+        self.assertIn("document.xlsx", task)
+        self.assertIn(table, task)
+        self.assertIn("靜態值", body["system"][0]["text"] + task)
+        self.assertEqual([(cu.SETTLED, USUAL_COST)], [(r["status"], r["cost"]) for r in self.document_rows()])
+        (targets, _, delivery), = self.desk.deliveries
+        self.assertEqual([22], targets)
+        self.assertEqual([("xlsx", "支出.xlsx", data)], [(f.fmt, f.name, f.data) for f in delivery.files])
+        self.assertEqual(["file_x"], self.upstream.deletes)
+
+    async def test_invalid_spreadsheets_are_withheld_and_deleted_but_usage_is_settled(self):
+        self.cfg = doc_config(sponsor_chat=("xlsx",))
+        sheet = "xl/worksheets/sheet1.xml"
+        # 公式儲存格也有上次計算的結果，不能只看有沒有值。
+        formula = _worksheet('<c r="A1"><f>1+2</f><v>3</v></c>')
+        cases = {"file_wrong": _office("docx"), "file_formula": _office("xlsx", **{sheet: formula}),
+                 "file_empty": _office("xlsx", **{sheet: _worksheet("")})}
+        for file_id, data in cases.items():
+            with self.subTest(file_id=file_id):
+                self.upstream.scripts.append(made(file_id, fmt="xlsx"))
+                self.upstream.add_file(file_id, "document.xlsx", data)
+                order = await self.make(formats=("xlsx",))
+                self.assertEqual([], self.delivery().files)
+                self.assertIn("xlsx", self.delivery().failed)
+                self.assertEqual(USUAL_COST, self.delivery().cost_usd)
+                self.assertEqual([], self.store.rows[order.order_id]["file_ids"])
+        self.assertEqual(len(cases), len(self.desk.deliveries))
+        self.assertEqual(list(cases), self.upstream.content_gets)
+        self.assertEqual(list(cases), self.upstream.deletes)
+        self.assertEqual([(cu.SETTLED, USUAL_COST)] * len(cases),
+                         [(r["status"], r["cost"]) for r in self.document_rows()])
+
+    async def test_cancelling_before_handover_cleans_up_the_paid_spreadsheet(self):
+        self.cfg = doc_config(sponsor_chat=("xlsx",))
+        waiting = asyncio.Event()
+
+        async def wait_for_handover(seconds):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        self.sleep = wait_for_handover
+        self.upstream.scripts.append(made("file_x", fmt="xlsx"))
+        self.upstream.add_file("file_x", "document.xlsx", _office("xlsx"))
+        order = await self.open(formats=("xlsx",))
+        await asyncio.wait_for(waiting.wait(), 5)
+        self.assertTrue(await asyncio.wait_for(self.orders.cancel_order(order), 5))
+        self.assertEqual(cd.CANCELLED, self.store.rows[order.order_id]["status"])
+        self.assertEqual([], self.desk.deliveries)
+        self.assertEqual([], self.upstream.content_gets)
+        self.assertEqual(["file_x"], self.upstream.deletes)
+        self.assertEqual([(cu.SETTLED, USUAL_COST)], [(r["status"], r["cost"]) for r in self.document_rows()])
+
+    async def test_recovery_rejects_external_links_without_charging_again(self):
+        self.cfg = doc_config(sponsor_chat=("xlsx",))
+        self.store.put(order_id="doc-x", status=cd.READY, formats=("xlsx",), file_ids=["file_x"], spent_usd=USUAL_COST)
+        links = (f'<Relationships xmlns="{_RELS}"><Relationship Id="rId1" Type="{_OFFICE_REL}/hyperlink" '
+                 'TargetMode="External" Target="https://example.invalid/"/></Relationships>').encode()
+        data = _office("xlsx", **{"xl/worksheets/_rels/sheet1.xml.rels": links})
+        self.upstream.add_file("file_x", "document.xlsx", data)
+        await self.orders.recover()
+        await self.orders.recover()
+        self.assertEqual(1, len(self.desk.deliveries))
+        self.assertEqual([], self.delivery().files)
+        self.assertIn("xlsx", self.delivery().failed)
+        self.assertEqual(USUAL_COST, self.delivery().cost_usd)
+        self.assertEqual(["file_x"], self.upstream.content_gets)
+        self.assertEqual(["file_x"], self.upstream.deletes)
+        self.assertEqual([], self.upstream.requests)
+        self.assertEqual([], self.document_rows())
+
+
 class DeliveryTextTests(unittest.TestCase):
     """交檔那則的本文與回答後面那行小字：各功能的交檔處共用，誰看得到的部分（花費、門檻、中斷）由交檔處自己加。"""
 
@@ -1524,7 +1620,9 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_arguments_are_checked_before_opening(self):
         self.assertEqual("做不了：內容太長（上限 1000 字），精簡一點再交", await self.call(content_markdown="字" * 1001))
         self.assertIn("content_markdown 是空的", await self.call(content_markdown="  "))
-        self.assertEqual("做不了：只能做 Word、PDF、簡報", await self.call(content_markdown="x", formats=["xlsx"]))
+        self.assertEqual("做不了：只能做 Word、PDF、簡報、Excel", await self.call(content_markdown="x", formats=["xlsm"]))
+        self.assertEqual("做不了：Excel目前沒開放，現在可以做Word、PDF",
+                         await self.call(content_markdown="x", formats=["xlsx"]))
         self.assertEqual("做不了：簡報目前沒開放，現在可以做Word、PDF",
                          await self.call(content_markdown="x", formats=["pptx"]))
         self.opened.assert_not_awaited()
@@ -1563,6 +1661,8 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         """同一份宣告給乾爹串與 /askai 高階的工作：說明裡不講交到串裡。"""
         self.assertNotIn("串", json.dumps(cd.DOCUMENT_TOOL, ensure_ascii=False))
         self.assertIn("檔做好會另外貼出來", cd.DOCUMENT_TOOL["function"]["description"])
+        formats = cd.DOCUMENT_TOOL["function"]["parameters"]["properties"]["formats"]
+        self.assertEqual(1, formats["items"]["enum"].count("xlsx"))
 
     async def test_an_opened_order_joins_the_round_and_the_answer_is_plain_text(self):
         order = cd.DocOrder(order_id="doc-1", feature="sponsor_chat", charge=self.charge, thread_id=THREAD,
