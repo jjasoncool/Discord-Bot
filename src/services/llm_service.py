@@ -74,7 +74,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import Any, Awaitable, Callable, Iterable, Iterator, List, Optional
+from typing import Any, Awaitable, Callable, Iterable, Iterator, List, Optional, TypedDict
 
 from dataclasses import dataclass, field
 
@@ -536,6 +536,22 @@ class CutThought:
     每次撞到上限都蓋掉前一次，那次沒思考就清成空字串：重答只該帶觸發它的那一次。"""
 
     text: str = ""
+
+
+class _ChatOptions(TypedDict):
+    """工具輪和文字退路共用的參數，不含只給單輪分類的載入限制。"""
+
+    model: str
+    temperature: float | None
+    top_p: float | None
+    num_ctx: int | None
+    timeout: int | None
+    keep_alive: str | None
+    trace_id: str | None
+    max_tokens: int | None
+    reasoning_effort: str | None
+    cut_thought: CutThought | None
+    reasoning_budget: int | None
 
 
 def _thought_excerpt(thought: str) -> str:
@@ -1633,6 +1649,7 @@ class LLMService:
         extra_body_for: Callable[[str], dict[str, Any]],
         trace_label: str,
         self_heal: bool = True,
+        loaded_only: bool = False,
         cut_thought: Optional[CutThought] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """`chat_raw` 與 `chat_with_tools` 共用的送出段，回 `(choice, completion)`：閘門、確認載入、圖的格式轉換、換入、
@@ -1671,7 +1688,7 @@ class LLMService:
         live = model
         extra_body: dict[str, Any] = {}
         try:
-            if self._needs_swap(model):
+            if not loaded_only and self._needs_swap(model):
                 # 換進來的模型出錯時不在這一輪裡重開它：多一次載入，壞了就交給呼叫端改用主模型
                 extra_body = extra_body_for(model)
                 completion = await self._send_swapped(model, lambda: send(model, extra_body, False))
@@ -1682,10 +1699,20 @@ class LLMService:
                 async with stream_exclusive():
                     live = self.gate_model(model)
                     extra_body = extra_body_for(live)
-                    await self._clear_swap_leftovers_once()
-                    await self._ensure_model_loaded(live)
-                    completion = await send(live, extra_body, self_heal)
+                    if loaded_only:
+                        if live != model or await self.model_loaded(live) is not True:
+                            raise ConnectionError("指定的本地模型目前未載入")
+                    else:
+                        await self._clear_swap_leftovers_once()
+                        await self._ensure_model_loaded(live)
+                    completion = await send(live, extra_body, self_heal and not loaded_only)
+        except (ModelRetired, LlmAPIError) as exc:
+            if loaded_only and (isinstance(exc, ModelRetired) or exc.status in (429, 502, 503, 504)):
+                raise ConnectionError("本地模型暫時無法使用") from exc
+            raise
         except (LlmTimeoutError, LlmConnectionError) as exc:
+            if loaded_only:
+                raise ConnectionError("本地模型暫時無法連線") from exc
             # 逾時、連不上：記一行 anomaly 與後端快照，照樣往外丟
             kind = "timeout" if isinstance(exc, LlmTimeoutError) else "connection"
             anomaly_logger.error(
@@ -1749,6 +1776,7 @@ class LLMService:
         reasoning_effort: Optional[str] = None,
         cut_thought: Optional[CutThought] = None,
         reasoning_budget: Optional[int] = None,
+        loaded_only: bool = False,
     ) -> ChatMessageResult:
         """工具呼叫版的一問一答，回完整的 assistant message（`ChatMessageResult`）；工具輪、人格 agent、夜間資料庫的本地補寫用。
 
@@ -1756,7 +1784,7 @@ class LLMService:
         其他丟 `empty_content`。其他錯同 `chat_raw`。
         `tools`、`response_format` 直接放進請求本文頂層；Lemonade（llama.cpp）實測支援工具呼叫往返與 `json_schema` 的 strict 模式。
         `think`、`cut_thought`、`reasoning_budget` 同 `chat_raw`：agent 可以在收集步驟關思考、產出結果時再開。
-        跟 `chat_raw` 共用閘門與重試，所以 agent 不會跟 /askai、插話搶顯示卡。"""
+        跟 `chat_raw` 共用閘門與重試。`loaded_only` 只用已載入的原模型，不換入、不自癒，暫時不可用拋 ConnectionError。"""
         effective_timeout = timeout if timeout is not None else self.timeout
 
         def extra_body_for(live: str) -> dict[str, Any]:
@@ -1786,6 +1814,7 @@ class LLMService:
             timeout=effective_timeout,
             extra_body_for=extra_body_for,
             trace_label=trace_label,
+            loaded_only=loaded_only,
             cut_thought=cut_thought,
         )
 
@@ -1914,9 +1943,10 @@ class LLMService:
         after_limit_left = after_limit_rounds
         answered_once = False
         nudged = False
-        common = dict(model=model, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
-                      keep_alive=keep_alive, trace_id=trace_id, max_tokens=max_tokens,
-                      reasoning_effort=reasoning_effort, cut_thought=cut_thought, reasoning_budget=reasoning_budget)
+        common = _ChatOptions(
+            model=model, temperature=temperature, top_p=top_p, num_ctx=num_ctx, timeout=timeout,
+            keep_alive=keep_alive, trace_id=trace_id, max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort, cut_thought=cut_thought, reasoning_budget=reasoning_budget)
         while True:
             try:
                 result = await self.chat_with_tools(messages=messages, tools=runner.tools, think=think, **common)

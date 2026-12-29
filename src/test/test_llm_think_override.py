@@ -461,6 +461,26 @@ class GateModelTests(unittest.IsolatedAsyncioTestCase):
             data["backends"]["lemonade"].update(backend)
         self.write(data)
 
+    async def test_loaded_only_never_loads_or_replaces_the_model(self):
+        """需求分類不應擠掉其他工作。即使模型剛被換下，也不能改用新模型完成一半的複核。"""
+        async def ask():
+            return await self.svc.chat_with_tools(model="A", messages=[{"role": "user", "content": "話題"}],
+                                                  loaded_only=True)
+
+        with unittest.mock.patch.object(self.client, "chat_completion", wraps=self.client.chat_completion) as send:
+            with unittest.mock.patch.object(self.svc, "model_loaded", return_value=True):
+                await ask()
+            self.assertFalse(send.await_args.kwargs["self_heal"])
+            for loaded in (False, None):
+                with unittest.mock.patch.object(self.svc, "model_loaded", return_value=loaded):
+                    with self.assertRaises(ConnectionError):
+                        await ask()
+            self.changed(model="B", ambient_model="B")
+            with self.assertRaises(ConnectionError):
+                await ask()
+            self.assertEqual(1, send.await_count)
+            self.assertFalse(self.client.ensured)
+
     async def test_a_request_queued_for_the_old_main_goes_to_the_new_one(self):
         self.changed(model="B", ambient_model="B")
         with self.assertLogs("services.llm_service", "INFO") as logs:
