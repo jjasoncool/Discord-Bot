@@ -3,7 +3,7 @@
 架構定位：功能層（`llm/ambient`）。
   - 上層（誰呼叫）：`discord_bot` 的 on_ready（用 `supervise` 掛 `schedule_loop`）、指令 /ai_diary（`run_daily_reflection`）。
   - 下層（呼叫誰）：`llm.ambient.ambient_reply._get_llm`（共用插話的 LLMService）、
-    `llm.prompt.prompt_builder.persona_system`（和插話同一份身分與守則，場合規則換成日記的、不給範例卡）、
+    `llm.prompt.prompt_builder.persona_system`（保留共用身分、守則與模型提醒，略過對話專用的段落和範例）、
     `llm.storage.ai_interactions_store.fetch_recent`、`llm.preprocess.chat_line.fetch_recent_lines`、
     `utils.utils.ChannelConfig`（頻道設定）、`llm.logger_factory`（日記 debug log）。
 
@@ -47,19 +47,19 @@ logger = logging.getLogger(__name__)
 _SETTINGS = DiaryReflectionSettings()
 
 _DEFAULT_DIARY_PROMPT = (
-    "你是 Discord 群裡的琇紫，在自己的頻道寫一段今天的日記——第一人稱、以你自己的"
-    "感受為主，自然帶到今天群裡從早到晚發生的事與大家的反應。開頭別每天都從「夜深了」"
-    "之類的時間天氣起手，換個切入點。一到三小段，口語、不條列、不 markdown，只用繁體中文。"
+    "你是琇紫。從今天的對話挑一個還惦記的小地方，用繁體中文寫下你當時的心情。"
+    "用第一人稱，幾句就好。日記會貼到頻道，保護群友隱私，別替沒說話的人猜心情。"
 )
 
 
 def _load_diary_prompt(model: Optional[str]) -> str:
-    """日記的 system：共用的身分與守則、日記規則，再接這次用的模型的補丁（層次見 `persona_system`）。不給範例卡。"""
+    """日記只取共用段，避免把接梗、回話的要求帶進獨白。"""
     text = persona_system(
         identity=_SETTINGS.identity_path if _SETTINGS.use_shared_identity else None,
         guardrails=_SETTINGS.guardrails_path,
         rules=_SETTINGS.prompt_path,
         model=model,
+        dialogue=False,
     )
     return text or _DEFAULT_DIARY_PROMPT
 
@@ -130,23 +130,14 @@ def _write_diary_debug(*, trace_id: str, prompt_record_log: str, diary: str) -> 
 
 
 def _format_interactions(interactions: list) -> list[str]:
-    """把互動紀錄整理成日記可讀的結構化行：自發/被問 + 當時在聊什麼 + 你說了什麼。"""
+    """補回聊天取樣可能漏掉的對話片段，避免把插話數和表情反應寫成當天的成績。"""
     if not interactions:
         return []
-    spont = sum(1 for it in interactions if not it.get("directed"))
-    asked = len(interactions) - spont
-    pos_total = sum(1 for it in interactions if (it.get("positive_reactions") or 0) > 0)
-    lines = [
-        f"【你今天的插話紀錄：自發 {spont} 次、被問或被回 {asked} 次；"
-        f"其中 {pos_total} 句有人給正向反應】"
-    ]
-    for it in interactions[-30:]:
-        tag = "自發" if not it.get("directed") else "被問"
+    lines = ["【你也聊過的片段，可能和後面的對話重疊】"]
+    for it in interactions:
         ctx = " ".join((it.get("trigger_text") or it.get("context_snippet") or "").split())[:60]
         rep = " ".join((it.get("reply_text") or "").split())[:90]
-        pos = it.get("positive_reactions") or 0
-        react = f"（大家給了 {pos} 個正向反應）" if pos else ""
-        lines.append(f"· [{tag}] 當時在聊「{ctx}」→ 你說：{rep}{react}")
+        lines.append(f"· 當時在聊：{ctx}　你說：{rep}")
     return lines
 
 
@@ -169,14 +160,13 @@ async def run_daily_reflection(bot) -> Optional[str]:
     source_channel = bot.get_channel(source_cid) if source_cid else None
     transcript = await _gather_day_transcript(source_channel) if source_channel else []
 
-    # 互動紀錄（結構化）：今天它自己插了哪幾次、自發還是被問、當時在聊什麼、回了什麼
+    # 頻道是分時抽樣，另外補上她自己說過的話。
     interactions = (
         await asyncio.to_thread(
-            fetch_recent, str(source_cid), hours=_SETTINGS.lookback_hours, limit=80
+            fetch_recent, str(source_cid), hours=_SETTINGS.lookback_hours, limit=30
         )
         if source_cid else []
     )
-    # 組合素材：先「你今天的插話紀錄」（結構化），再「今天群裡的對話」（逐字稿）
     combined_context = _format_interactions(interactions)
     if transcript:
         combined_context.append("【今天群裡的對話】")
@@ -193,7 +183,7 @@ async def run_daily_reflection(bot) -> Optional[str]:
     # 先解析成實際會送的那一顆：日記與插話的模型都沒設時請求會退到主模型，補丁要對的是它，不是「沒有模型」
     model = llm.resolve_request_model(_SETTINGS.model or llm.resolve_ambient_model())
     trace_id = f"diary-{diary_cid}-{int(time.time())}"
-    prompt_text = "（一天到了尾聲，回顧今天群裡從早到晚發生的事，寫一段你自己的日記。）"
+    prompt_text = "（寫今天的日記。現在想起來，你還惦記著什麼？）"
 
     logger.info(
         "日記生成 trace=%s model=%s 來源訊息=%d 互動=%d",
