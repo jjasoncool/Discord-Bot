@@ -73,17 +73,19 @@ class MarkerTests(unittest.TestCase):
             self.assertFalse(ambient_insult.is_marker(text))
             self.assertFalse(ambient_insult.mentions_marker(text))
 
-    def test_prompt_explains_the_mood_block_the_code_adds(self):
+    def _directed_section(self) -> str:
         with open(ambient_reply._SETTINGS.prompt_path, encoding="utf-8") as fh:
             prompt = fh.read()
+        sections = re.split(r"^═+ +被 @ 或被回覆時 +═+$", prompt, flags=re.MULTILINE)
+        self.assertEqual(len(sections), 2, "插話規則應只有一個被點名回覆的段落標題")
+        return sections[1]
+
+    def test_prompt_explains_the_mood_block_the_code_adds(self):
         note = ambient_insult.mood_note(ambient_insult.Grudge(last_at=NOW, times=1), NOW)
-        self.assertIn(note[:note.index("】") + 1], prompt[prompt.index("被 @ 或被回覆時"):])
+        self.assertIn(note[:note.index("】") + 1], self._directed_section())
 
     def test_prompt_tells_the_model_the_marker_the_code_reads(self):
-        with open(ambient_reply._SETTINGS.prompt_path, encoding="utf-8") as fh:
-            prompt = fh.read()
-        directed_section = prompt[prompt.index("被 @ 或被回覆時"):]
-        told = re.search(r"整則只輸出\s*(\S+?)[，,]", directed_section)
+        told = re.search(r"整則只輸出\s*(\S+?)[，,]", self._directed_section())
         self.assertIsNotNone(told)
         self.assertTrue(ambient_insult.is_marker(told.group(1)), told.group(1))
 

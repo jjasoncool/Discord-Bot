@@ -1054,11 +1054,10 @@ class PromptExplainsMarkersTests(unittest.TestCase):
         with open(os.path.join(SRC_DIR, "settings", "prompts", "llm_context_safety_rules.json"), encoding="utf-8") as f:
             prompt = json.load(f)["system_safety_prompt"]
         self.assertIn("[預覽：…]", prompt)
-        self.assertIn("不是發話者打的字", prompt)
+        self.assertRegex(prompt, r"\[預覽：…\].*Discord 自動抓.*(?:不能當作發言原文|不是發話者打的字)")
         self.assertIn("自動轉貼", prompt)
         # (圖) 標記插話、/askai、乾爹串都用：沒講明的話，沒附的那幾則模型會照別人的話猜圖裡有什麼
-        self.assertIn("`(圖)`", prompt)
-        self.assertIn("<image_instruction>", prompt)
+        self.assertRegex(prompt, r"\(圖\).*<image_instruction>.*(?:沒附的圖別猜|不要猜圖裡有什麼)")
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@
   - 人設照固定順序疊：身分 → 守則 → 場合規則 → 範例卡 → 模型補丁；前四層都讀不到回空字串，不單獨送補丁
   - 只給本地模型的守則（紅線），Claude 清單上的模型一個字都拿不到
 
-同檔另有模型補丁照名稱挑檔、三個場合（插話、日記、/askai）交給它的層與模型、發問者資料幾組。
-安全規則是假的標記字串，只驗放在哪裡；模型名稱與補丁檔名都是虛構的。
+同檔另有模型補丁照名稱挑檔、三個場合交給它的層與模型、日記素材和發問者資料幾組。
+組裝測試用假的安全規則與模型名驗順序。日記另讀正式提示詞核對分界，不呼叫模型。
 """
 
 import asyncio
@@ -117,6 +117,13 @@ class PromptBundleContractTests(unittest.TestCase):
         self.assertIn("只能用<web_context>給的 URL", plain)
         self.assertIn("只能用<web_context> 或你查到的資料給的 URL", with_tools)
         self.assertIn("不可編造<web_context> 或你查到的資料以外的數字", with_tools)
+
+    def test_only_supplied_web_results_need_the_keyword_citation_note(self):
+        """只有關鍵字搜尋會預先附結果。工具自己交代來源，兩種情況都不該捏造網址。"""
+        with_results = build(web_context=["搜尋結果"]).messages[1]["content"]
+        self.assertIn("最多 3 個", with_results)
+        self.assertIn("沒有網址", with_results)
+        self.assertNotIn("<web_context_directive>", build(has_tools=True).messages[1]["content"])
 
     def test_system_then_user_message(self):
         bundle = build(**EVERYTHING)
@@ -241,6 +248,26 @@ class PersonaSystemTests(unittest.TestCase):
     def _layers(self):
         return dict(identity=self._file("identity.txt", "【身分】\n"), guardrails=self._file("guardrails.txt", "\n【守則】"),
                     rules=self._file("rules.txt", "【場合規則】"), examples=self._file("examples.txt", "【範例卡】\n\n"))
+
+    def test_diary_keeps_shared_rules_and_each_models_general_notes(self):
+        """同時命中兩個補丁時，各自保留共用段，避免第一個檔案的分界吃掉第二個檔案。"""
+        layers = self._layers()
+        layers["identity"] = self._file("who", "個性\n【對話專用】\n接梗")
+        layers["guardrails"] = self._file("limits", "安全與隱私\n【對話專用】\n問答")
+        self._file("models/abc.txt", "字形\n【對話專用】\n答題")
+        self._file("models/abc3.txt", "用字\n【對話專用】\n遊戲")
+        self._file("local_guardrails.txt", "本地限制")
+        diary = persona_system(**layers, model=MODEL, dialogue=False)
+        self.assertEqual(diary, "個性\n\n安全與隱私\n\n本地限制\n\n【場合規則】\n\n字形\n\n用字")
+        chat = persona_system(**layers, model=MODEL)
+        for word in ("接梗", "問答", "答題", "遊戲", "【範例卡】"):
+            self.assertIn(word, chat)
+
+    def test_diary_keeps_a_file_without_a_separate_dialogue_section(self):
+        layers = self._layers()
+        self._file("models/abc.txt", "【對話專用】\n回覆格式")
+        self.assertEqual(persona_system(**layers, model=MODEL, dialogue=False),
+                         "【身分】\n\n【守則】\n\n【場合規則】")
 
     def test_layers_are_stacked_in_one_fixed_order(self):
         self.assertEqual("【身分】\n\n【守則】\n\n【場合規則】\n\n【範例卡】", persona_system(**self._layers(), model=None))
@@ -469,7 +496,31 @@ class SurfacesUseTheSharedLayersTests(unittest.TestCase):
             self.assertEqual("疊好的 system", ambient_diary._load_diary_prompt("日記的模型"))
         settings = ambient_diary._SETTINGS
         self.assertEqual(dict(identity=settings.identity_path, guardrails=settings.guardrails_path, rules=settings.prompt_path,
-                              model="日記的模型"), self.calls[0])
+                              model="日記的模型", dialogue=False), self.calls[0])
+
+    def test_diary_uses_excerpts_without_reaction_counts_or_reply_labels(self):
+        """同一段談話的評分、點名與否都不該改寫日記素材。"""
+        from llm.ambient.ambient_diary import _format_interactions
+        record = dict(trigger_text="最後一塊蛋糕", reply_text="我有帶叉子啊")
+        lines = _format_interactions([record])
+        rated = dict(record, directed=True, positive_reactions=32, reaction_count=55)
+        self.assertEqual(lines, _format_interactions([rated]))
+        excerpt = "\n".join(lines)
+        self.assertIn(record["trigger_text"], excerpt)
+        self.assertIn(record["reply_text"], excerpt)
+        self.assertNotRegex(excerpt, "正向|自發|被問|反應|插話紀錄")
+        self.assertEqual([], _format_interactions([]))
+
+    def test_diary_files_keep_safety_before_the_dialogue_boundary(self):
+        """正式檔案搬段落時，日記也要有隱私與安全界線，不能帶進跟群友對答的規則。"""
+        from llm.ambient import ambient_diary
+        for model in (None, "qwen4", "qwen3.8"):
+            with self.subTest(model=model):
+                text = ambient_diary._load_diary_prompt(model)
+                for shared in ("琇紫", "隱私", "未成年", "不想活", "繁體中文", "【日記時間】"):
+                    self.assertIn(shared, text)
+                for chat in ("【對話專用】", "【回應示範】", "【被問身份", "【動作描述", "[PASS]", "接哪一則"):
+                    self.assertNotIn(chat, text)
 
     def test_askai_gives_its_four_layers_and_the_request_model(self):
         from commands import llm_commands
