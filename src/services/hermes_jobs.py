@@ -201,6 +201,10 @@ class JobSpec:
     log_queries: bool = True
     #: 新版驗收專用。只交給 bot 自己的轉送工作，Hermes 和其他工作都看不到候選單價。
     trial_price: Optional[ClaudeModelPrice] = None
+    # 只在 bot 行程保留，排隊或工具輪結束時重新查本題授權。
+    authorize: Optional[Callable[[], Awaitable[bool]]] = field(default=None, repr=False)
+    # 不允許 Hermes 為這一輪代判自行重送。下一輪的預算要扣掉本輪預估，而非只扣實付。
+    single_request: bool = False
 
 
 @dataclass
@@ -221,6 +225,7 @@ class JobResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     #: 對話工作在 search-mcp 查了什麼（轉送端點從 Claude 的回應記的 `RelayJob.lookups`）
     lookups: list[dict[str, str]] = field(default_factory=list)
+    estimate_usd: float = 0.0
 
     @property
     def answered(self) -> bool:
@@ -525,7 +530,8 @@ class HermesJobs:
         relay_job = RelayJob(charge=spec.charge, model=spec.model, budget_usd=spec.budget_usd,
                              max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens,
                              tools=spec.tools, tool_names=frozenset(spec.tool_names), allowed_tools=spec.allowed_tools,
-                             log_queries=spec.log_queries, trial_price=spec.trial_price,
+                             log_queries=spec.log_queries, trial_price=spec.trial_price, authorize=spec.authorize,
+                             single_request=spec.single_request,
                              # 預設 profile（交辦研究、夜間）：MCP 工具照授權表在轉送前拿掉、內建工具只放行技能與待辦；
                              # 它還開著 Hermes 的工具搜尋時轉送端點擋不在前面，那件改成只記
                              tool_check="enforce" if spec.profile is not None else "enforce_default",
@@ -576,6 +582,8 @@ class HermesJobs:
             self._runs.pop(spec.job_id, None)
             self.jobs.unregister(spec.job_id)
             result.spent_usd = relay_job.spent_usd
+            if spec.single_request:
+                result.estimate_usd = relay_job.last_estimate_usd
             result.notices = list(relay_job.notices)
             result.sources = list(relay_job.sources)
             result.failure, result.refusal = relay_job.failure, relay_job.refusal

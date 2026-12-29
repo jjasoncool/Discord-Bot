@@ -793,6 +793,20 @@ class ResponsesRelayTests(RelayTestBase):
         return await self.client.post(f"/openai/{workspace}/v1/responses", json=body,
                                       headers=self.headers if headers is None else headers)
 
+    async def test_only_bot_can_supply_native_attachment_tools(self):
+        for kind in ("image_generation", "code_interpreter"):
+            with self.subTest(tool=kind):
+                response = await self.ask(tools=[{"type": kind}])
+                self.assertEqual(400, response.status)
+        self.assertFalse(self.upstream.requests or self.count_requests or self.ledger.reserved)
+
+    async def test_revoked_after_count_never_sends_a_paid_response(self):
+        self.job.authorize = mock.AsyncMock(side_effect=[True, False])
+        self.assertEqual(403, (await self.ask()).status)
+        (held,), (released,) = self.ledger.reserved, self.ledger.released
+        self.assertEqual((held.id, held.charge), (released.id, released.charge))
+        self.assertFalse(self.upstream.requests or self.ledger.settled)
+
     async def test_count_authorized_input_then_cap_output_and_settle_the_actual_usage(self):
         response = await self.ask(max_output_tokens=80_000, store=True, prompt_cache_options={"ttl": "12h"},
                                   reasoning={"effort": "medium"}, prompt_cache_retention="24h",
@@ -1199,6 +1213,17 @@ class RelayProbeTests(unittest.IsolatedAsyncioTestCase):
 
 class RelayAccessTests(RelayTestBase):
     """不送出、不扣錢就擋下的請求：轉送權杖、工作與工作區、總開關、模型、本文、工作區金鑰、預算與額度。"""
+
+    async def test_claude_rechecks_before_reserving_and_after_waiting(self):
+        self.job.authorize = mock.AsyncMock(side_effect=[False, RuntimeError(), True, False])
+        for _ in range(2):
+            self.assertEqual(403, (await self.post()).status)
+            self.assertFalse(self.ledger.reserved)
+        self.assertEqual(403, (await self.post()).status)
+        await asyncio.wait_for(self.ledger.done.wait(), 2)
+        self.assertTrue(self.ledger.reserved)
+        self.assertEqual(self.ledger.reserved, self.ledger.released)
+        self.assertFalse(self.upstream.requests or self.ledger.settled)
 
     async def test_only_the_relay_key_gets_in(self):
         bearer = {key: value for key, value in RELAY_HEADERS.items() if key != "x-api-key"}
@@ -2615,6 +2640,21 @@ class RelayToolClaimTests(unittest.TestCase):
 
 class RelayOutputCapTests(RelayTestBase):
     """Hermes 每次都要 128K：轉送前夾到這件工作的上限，預扣照上限算輸出，一次呼叫就不會超出預算。"""
+
+    async def test_classification_rejects_a_changed_prompt_or_an_automatic_retry(self):
+        """同一個代判工作只送一次原題，假端點收到重送就會多扣一筆。"""
+        self.job.max_output_tokens = 384
+        self.job.single_request = True
+        self.job.allowed_tools = frozenset()
+        self.job.input_mark = llm_proxy.input_mark("查一下")
+        self.job.budget_usd = 0.10
+        self.assertEqual((await self.post(self.body(messages=[{"role": "user", "content": "別題"}]))).status, 403)
+        self.assertFalse(self.upstream.requests)
+        self.assertEqual((await self.post()).status, 200)
+        await self.settled()
+        self.assertAlmostEqual(self.ledger.settled[0][0].estimate_usd, self.job.last_estimate_usd)
+        self.assertEqual((await self.post()).status, 403)
+        self.assertEqual(len(self.upstream.requests), 1)
 
     async def test_the_output_cap_is_the_jobs_and_smaller_asks_are_kept(self):
         self.job.max_output_tokens = 16000
