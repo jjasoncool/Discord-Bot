@@ -2628,7 +2628,7 @@ RULES = [
         name="「在問某張圖」的字詞（插話與 /askai 各寫一份時，一邊加了字、另一邊照舊，同一句話一邊收別人的圖一邊不收）",
         finder=_find_picture_question_words,
         canonical="llm.preprocess.chat_line.asks_about_a_picture(text)",
-        allowed={"llm/preprocess/chat_line.py", "utils/output_intent.py"},
+        allowed={"llm/preprocess/chat_line.py"},
     ),
     Rule(
         name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、缺權限、沒有成員快取、刪不掉，各寫一份時總有一份接錯）"
