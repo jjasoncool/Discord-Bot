@@ -73,6 +73,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(lc, "require_access", new=mock.AsyncMock(return_value=True)))
         self.enterContext(mock.patch.object(lc, "is_sponsor_thread", return_value=False))
         self.reply = self.enterContext(mock.patch.object(lc, "safe_send_interaction_message", new=mock.AsyncMock()))
+        self.history = self.enterContext(mock.patch.object(lc, "append_askai_response_log"))
         self.classify = self.enterContext(mock.patch.object(output_intent, "classify", wraps=output_intent.classify))
         self.enterContext(mock.patch.object(lc, "ASKAI_QUEUE", _RecordedQueue()))
         self.queue = self.enterContext(mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", _RecordedQueue()))
@@ -152,7 +153,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.postable.return_value = False
         self.classify.return_value = _decision("pdf")
         await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "製作貓咪介紹 PDF", premium=SOL)
-        self.assertEqual(8, self.reply.await_count)
+        self.assertEqual(10, self.reply.await_count, "兩題需要追問，各多一則私人按鈕")
         self.cog._ensure_askai_worker.assert_not_called()
         self.ledger.areserve.assert_not_awaited()
         self.assertEqual([], self.jobs.specs)
@@ -245,8 +246,10 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "把這隻貓改成水彩風格", image, SOL)
             fetch.assert_not_awaited()
         self.assertEqual(2, self.local.await_count)
-        self.reply.assert_awaited_once()
-        self.assertNotIn("cat.png", self.reply.await_args.args[1])
+        prompt, controls = self.reply.await_args_list
+        self.assertTrue(prompt.kwargs["ephemeral"])
+        self.assertNotIn("view", prompt.kwargs)
+        self.assertNotIn("cat.png", str([prompt.args[1], controls.args[1]]))
         self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
         self.assertIsInstance(self.reply.await_args.kwargs.get("view"), desk.ReviseRequest)
         self.assertFalse(self.jobs.specs)
@@ -287,9 +290,11 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         question = "抓今天天氣變化做成excel"
         self.classify.side_effect = [_decision("clarify", check="place"), _decision("chat")]
         await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, question, premium=SOL)
-        self.reply.assert_awaited_once()
-        self.assertIn("地點", self.reply.await_args.args[1])
-        self.assertIn("補充需求", self.reply.await_args.args[1])
+        prompt, controls = self.reply.await_args_list
+        self.assertIn("地點", prompt.args[1])
+        self.assertIn(question, prompt.args[1])
+        self.assertIn("補充需求", controls.args[1])
+        self.history.assert_not_called()
         self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
         self.assertIsNotNone(self.reply.await_args.kwargs.get("view"))
         self.cog._ensure_askai_worker.assert_not_called()
@@ -484,6 +489,44 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.request.assert_awaited_once()
         self.assertIn(_OBSERVATION, self.request.await_args.args[3])
 
+    async def test_only_final_weather_supplement_answer_and_workbook_are_published_and_recorded(self):
+        """使用兩次本人表單與模擬搜尋，確認草稿不出現在付費製檔、公開回答與歷史中。"""
+        self._lookup_fakes([WebRetrievalOutcome([], {}, [_OBSERVATION])], [_ENOUGH])
+        self.request.return_value = outputs.GeneratedOutput(
+            usage.UsagePart(SOL, input_tokens=50, output_tokens=40), b"checked", "report.xlsx", answer=_OBSERVATION)
+        question = "幫我把今天的天氣變化做成 Excel"
+        missing = _decision("clarify", check="place")
+        self.classify.side_effect = [missing, missing, _decision("xlsx", search=True)]
+        await self.cog._start_askai(self.interaction, question, None, SOL)
+        for previous, revised in (("", "台灣全島"), ("台灣全島", "我要台北的天氣")):
+            prompt, controls = self.reply.await_args_list[-2:]
+            self.assertTrue(prompt.kwargs["ephemeral"] and controls.kwargs["ephemeral"])
+            self.assertNotIn("view", prompt.kwargs)
+            self.assertIn("地點", prompt.args[1])
+            self.assertIn(previous, prompt.args[1])
+            view = controls.kwargs["view"]
+            modal = desk._Revision(view)
+            self.assertEqual(previous, modal.text.default or "")
+            self.request.assert_not_awaited()
+            self.history.assert_not_called()
+            modal.text._refresh_state(self.interaction, {"value": revised})
+            await modal.on_submit(self.interaction)
+        (item,) = self.queue.items
+        await self.cog._handle_askai_request(item.interaction, item.question, item.image, model=SOL, plan=item.plan)
+        self.request.assert_awaited_once()
+        self.assertTrue(self.request.await_args.kwargs["public_reply"])
+        self.assertNotIn("台灣全島", self.request.await_args.args[3])
+        (public,) = [c for c in self.interaction.followup.send.await_args_list if not c.kwargs.get("ephemeral")]
+        self.assertEqual(["report.xlsx"], [f.filename for f in public.kwargs["files"]])
+        self.assertIn(f"❓ **問題：** {question}\n📝 **補充：** {revised}\n💬 **回答", public.args[0])
+        self.assertIn(_OBSERVATION, public.args[0])
+        self.assertIn("SearXNG", public.args[0])
+        self.assertNotIn("台灣全島", public.args[0])
+        self.assertNotIn("US$", public.args[0])
+        self.history.assert_called_once()
+        self.assertEqual(f"{question}\n補充：{revised}", self.history.call_args.kwargs["question"])
+        self.assertEqual(_OBSERVATION, self.history.call_args.kwargs["reply"])
+
     async def test_third_round_combines_only_verified_quotes_and_shares_one_budget(self):
         page = "https://weather.example.org/station"
         hits = [WebRetrievalOutcome([], {}, [_FORECAST]), WebRetrievalOutcome([], {}),
@@ -667,7 +710,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(outputs.offers("sponsor", SOL, feature="nightly"))
         self.assertFalse(outputs.offers("sponsor", SOL, feature="research"))
 
-    async def test_worker_delivers_only_attachment_publicly_and_bills_sponsor_key(self):
+    async def test_worker_delivers_the_question_answer_and_attachment_and_bills_sponsor_key(self):
         await self._check_worker_image("幫我畫一張晴天海景", "image", "png", "png")
 
     async def test_worker_delivers_jpg_through_image_budget(self):
@@ -687,7 +730,9 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
 
         async def handler(request):
             calls.append((request.path, await request.json()))
-            return web.json_response(_response([_entry(_picture(fmt="JPEG"))], usage={
+            reply = {"type": "message", "role": "assistant", "status": "completed",
+                     "content": [{"type": "output_text", "text": "保留原本的短髮，衣服換成紅色。"}]}
+            return web.json_response(_response([_entry(_picture(fmt="JPEG")), reply], usage={
                 "input_tokens": 109, "input_tokens_details": {"image_tokens": 100, "text_tokens": 9},
                 "output_tokens": 1449}))
 
@@ -731,8 +776,13 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(0.044615, usage.cost_usd(parts, reservation.openai_price))
         _, public, private = self.interaction.followup.send.await_args_list
         self.assertEqual(["askai.jpg"], [file.filename for file in public.kwargs["files"]])
+        self.assertIn(question, public.args[0])
+        self.assertIn("衣服換成紅色", public.args[0])
         self.assertNotIn("private.png", public.args[0])
+        self.assertNotIn("secret", str(self.history.call_args))
         self.assertTrue(private.kwargs["ephemeral"])
+        self.history.assert_called_once()
+        self.assertIn("衣服換成紅色", self.history.call_args.kwargs["reply"])
 
     async def test_unreadable_reference_never_starts_chat_or_generation(self):
         image = SimpleNamespace(filename="bad.png", url="https://cdn.discordapp.com/attachments/1/2/bad.png")
@@ -763,7 +813,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
                 self.classify.return_value = decision
                 await asyncio.wait_for(lc.LLMCommands.askai_cmd.callback(
                     self.cog, self.interaction, text, image=picture, premium=model), 1)
-                self.reply.assert_awaited_once()
+                self.assertEqual(2 if decision.task == "clarify" else 1, self.reply.await_count)
                 self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
         self.cog._ensure_askai_worker.assert_not_called()
         self.ledger.areserve.assert_not_awaited()
@@ -808,7 +858,12 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         _, public, private = self.interaction.followup.send.await_args_list
         self.assertFalse(public.kwargs["ephemeral"])
         self.assertNotIn("US$", public.args[0])
-        self.assertNotIn("晴天", public.args[0])
+        self.assertIn(question, public.args[0])
+        self.assertIn(lc.ASKAI_ANSWER_LINE, public.args[0])
+        self.assertIn("請查看附件", public.args[0])
+        self.assertNotIn("補充", public.args[0])
+        self.history.assert_called_once()
+        self.assertEqual(question, self.history.call_args.kwargs["question"])
         self.assertEqual(f"askai.{extension}", public.kwargs["files"][0].filename)
         self.assertTrue(private.kwargs["ephemeral"])
         self.assertIn("US$0.0400", private.args[0])
@@ -891,8 +946,36 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.interaction.followup.send.side_effect = TimeoutError()
         file = lc.DocFile("pdf", "doc.pdf", b"test")
         with mock.patch.object(desk, "tell_privately") as tell:
-            await desk.deliver_output(self.interaction, "PDF", ["費用"], file)
+            await desk.deliver_output(self.interaction, ["費用"], file,
+                                      publish=lambda f: desk.post_output(self.interaction, "PDF", f))
         self.assertTrue(tell.await_args.kwargs["dm"])
+        self.assertEqual([file], tell.await_args.kwargs["files"])
+
+    async def test_long_question_keeps_one_recognizable_message_and_one_attachment(self):
+        question, supplement = "晴天" * 1100, "加上晚霞" * 400
+        plan = outputs.OutputPlan(f"{question}\n補充：{supplement}", SOL, "image",
+                                  original=question, supplement=supplement)
+        file = lc.DocFile("image", "askai.png", b"image")
+        await lc._publish_output(self.interaction, plan, outputs.OutputDelivery("已畫好。"), file, "test")
+        self.interaction.followup.send.assert_awaited_once()
+        public = self.interaction.followup.send.await_args
+        self.assertIn(lc.ASKAI_QUESTION_LINE, public.args[0])
+        self.assertIn(lc.ASKAI_ANSWER_LINE, public.args[0])
+        self.assertIn(question, public.kwargs["embed"].description)
+        self.assertIn(supplement, public.kwargs["embed"].description)
+        self.assertEqual(1, len(public.kwargs["files"]))
+        self.history.assert_called_once()
+
+    async def test_a_failed_post_does_not_record_a_success_or_retry_generation(self):
+        file = lc.DocFile("image", "askai.png", b"image")
+        generated = outputs.OutputDelivery("已畫好。", ["用量"], file)
+        self.interaction.followup.send.side_effect = [mock.AsyncMock(), TimeoutError()]
+        with (mock.patch.object(self.cog, "create_output", return_value=generated) as generate,
+              mock.patch.object(desk, "tell_privately") as tell):
+            await self.cog._serve_output(self.interaction, outputs.OutputPlan("請畫藍天", SOL, "image"),
+                                         None, trace_id="test")
+        generate.assert_awaited_once()
+        self.history.assert_not_called()
         self.assertEqual([file], tell.await_args.kwargs["files"])
 
     def test_no_tool_instructions_fees_or_paths_in_an_attachment_answer(self):

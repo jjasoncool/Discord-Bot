@@ -608,8 +608,12 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         for previous, revised in (("", "換個畫風"), ("換個畫風", "改成水彩海景，輸出 JPG")):
             view = self.reply.await_args.kwargs["view"]
             self.assertEqual(previous, view.supplement)
-            self.assertIn("修改", self.reply.await_args.args[1])
-            self.assertIn("公開", self.reply.await_args.args[1])
+            prompt, controls = self.reply.await_args_list[-2:]
+            self.assertNotIn("view", prompt.kwargs)
+            self.assertTrue(prompt.kwargs["ephemeral"])
+            self.assertIn("參考這張", prompt.args[1])
+            self.assertIn("修改", prompt.args[1])
+            self.assertIn("公開", controls.args[1])
             self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
             self.assertFalse(items)
             form = await self.form(view, revised)

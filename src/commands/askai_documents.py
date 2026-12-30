@@ -1,17 +1,16 @@
-"""/askai 高階做檔的交檔處：這一題給不給做檔工具、這一題的做檔單怎麼開一輪與收尾，檔做好回覆在公開的回答底下，花費只給本人；
-只給本人的那一則怎麼送。
+"""/askai 附件的私人追問、公開成品與本人通知。製作成功才把問題、最後補充、回答和附件一起公開。
 
 架構定位：介面層（`commands`），可以 import discord。依賴 `services.claude_documents`（一輪的單、交檔的介面、交檔那則
   的字、取消一輪）、`services.claude_usage`（本人新跨過的門檻）、`utils.discord_content`（回覆還在的那則、上傳上限、
   連結）、`utils.dm_notifier`（私訊）、`utils.discord_members`（找人、主伺服器）、`utils.background_tasks`。
   上層：`commands.llm_commands`（/askai 一題：照 `files_postable` 決定要不要建一輪、`document_round` 建、結束時
-  `end_round`；`LLMCommands.__init__` 把 `AskaiDocumentDesk` 登記成 `FEATURE` 交檔的地方；這位乾爹自己額度的門檻、
+  交給 `DocumentRound.finish(on_complete=...)` 或 `end_round`；`LLMCommands.__init__` 登記交檔處。這位乾爹自己額度的門檻、
   開單時跟錢有關的拒絕用 `tell_privately` 只對本人講，私訊開頭照 `channel_pointer`）。
   下層：`services.claude_documents.get_document_orders()`（做檔服務交檔時叫 `deliver`；這裡叫它取消一輪）、discord.py。
 
 介面：
 - `ReviseRequest`：只讓原發問者修改補充欄，每份草稿僅能成功提交一次。
-- `deliver_output`：OpenAI 產圖或文件直接回這個互動，和做檔單共用上傳與私訊規則。
+- `post_output`：兩家共用的單則問答與附件。`deliver_output` 收取 OpenAI 成品，Claude 等背景訂單完成。
 - `FEATURE`：/askai 高階開單的功能名；`lock_for(user_id)`：一人一次一張的鍵。
 - `files_postable(interaction)`：bot 與發問者在下指令的頻道都貼得了檔（不行就不給做檔工具）。
 - `document_round(interaction)`：這一題的 `DocumentRound`（交檔在下指令的頻道、開單時沒有回覆對象、一人一把鍵、
@@ -28,8 +27,7 @@
   給人看的字。
 
 規則：
-- 公開那則回覆回答的最後一段（被刪了往前一段找，都不在就不帶回覆），只寫做好了哪些、沒做成與太大的；跟錢有關的原因
-  （`MONEY_REASONS`）、花費、門檻不寫，不附原稿，不 @ 任何人。重啟時做到一半的只公開一句「檔沒做完」。
+- 新訂單沒有公開回覆對象。取消、重啟、未完成或驗檔失敗只通知本人；留有舊回答編號的訂單沿用原回覆方式。
 - 花費、公開那則拿掉的原因、本人新跨過的門檻只給本人：互動還沒過期用只有本人看得到的一則；過期、送不出去、重啟後
   （沒有互動）改私訊。私訊送不到只記一行、不重試（額度在乾爹面板看得到）。
 - 開單時跟錢有關的拒絕（剩多少、最少要多少）也只給本人：這一輪開 `private_money`，模型只拿到「這次做不了」；那句跟
@@ -37,7 +35,7 @@
   `on_private_note` 送。不論哪條路送，每行都跟回答後面那則一樣用小字（`-# `）。
 - 沒有回答可以回覆（重啟時那題還沒回答）或公開那則貼不出去：做好的檔私訊給本人，先送文字（為什麼沒貼在頻道、做好了
   哪些、花費），再送放得進私訊上限的檔，放不進的寫在文字裡。`deliver` 回的是公開那則貼出去了沒。
-- 一段公開回答都沒貼出去（按取消、連帶取消、回答前出錯）就取消這一輪：已開的單停下、照已花的結算，只對停在交檔之前、
+- 交給背景製檔前取消或出錯就取消這一輪：已開的單停下、照已花的結算，只對停在交檔之前、
   花了錢或跨了門檻的講。bot 停機中（`client.is_closed()`）不動：單留在表上給重啟收尾。
 - 交檔與取消後的告知都是邊界：Discord 的錯接住、記一行，不讓例外回到做檔服務。
 
@@ -62,8 +60,8 @@ from services.claude_documents import (MONEY_REASONS, Delivery, DocFile, DocOrde
                                        get_document_orders, withheld_lines)
 from services.claude_usage import notice_lines
 from utils.background_tasks import spawn
-from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySender, channel_url, masked_link, sent_ids,
-                                   upload_limit as discord_upload_limit)
+from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySender, channel_url, masked_link,
+                                   send_model_text, sent_ids, upload_limit as discord_upload_limit)
 from utils.discord_members import main_guild, resolve_user
 from utils.dm_notifier import send_dm
 
@@ -152,7 +150,7 @@ class _Revision(discord.ui.Modal):
         self.text = discord.ui.TextInput(style=discord.TextStyle.paragraph, default=draft.supplement or None,
                                         max_length=draft.limit)
         self.add_item(discord.ui.Label(text="補充內容", component=self.text,
-                                      description="只需補充或修正，保留原模型和附圖。補齊後使用乾爹額度。成品會公開。"))
+                                      description="只需補充或修正，保留原模型和附圖。補齊後使用乾爹額度。成功時原題、本欄最後版本、回答和成品會公開。"))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         question = self.text.value.strip()
@@ -310,25 +308,39 @@ def _dm_files(files: Sequence[DocFile], lines: list[str]) -> list[DocFile]:
     return [doc for doc in files if len(doc.data) <= DM_UPLOAD_LIMIT]
 
 
-async def deliver_output(interaction, public: str, private: Sequence[str], file: DocFile | None = None) -> None:
-    """原頻道只貼附件與模型資訊。失敗改私訊現有檔案，不能重叫模型。"""
+async def post_output(interaction, public: str, file: DocFile, *, details: str = ""):
+    """問答與成品只送一次。長文接在同一則訊息的內嵌欄，避免先公開問題才發現附件貼不出去。"""
+    if interaction.is_expired():
+        return None
+    extra = {"embed": discord.Embed(description=details)} if details else {}
+
+    async def send(content, **kwargs):
+        return await interaction.followup.send(content, files=_attachments([file]), ephemeral=False, wait=True,
+                                               **kwargs, **extra)
+
+    try:
+        posted = await send_model_text(send, public, mention_users=[interaction.user])
+        return posted[0]
+    except DISCORD_IO_ERRORS:
+        logger.warning("/askai 附件未能貼到原頻道，改交本人")
+        return None
+
+
+async def deliver_output(interaction, private: Sequence[str], file: DocFile | None = None, *,
+                         publish: Callable[[DocFile], Awaitable[Any]] | None = None) -> None:
+    """公開送出失敗時改私訊現有檔案，不能重叫模型。"""
     lines = list(private)
     backup = []
-    if file is not None:
-        try:
-            await interaction.followup.send(public, files=_attachments([file]), ephemeral=False,
-                                            allowed_mentions=discord.AllowedMentions.none())
-        except DISCORD_IO_ERRORS:
-            lines.insert(0, "原頻道無法貼出附件，改用私訊交付。")
-            backup = _dm_files([file], lines)
+    if file is not None and (publish is None or await publish(file) is None):
+        lines.insert(0, "原頻道無法貼出附件，改用私訊交付。")
+        backup = _dm_files([file], lines)
     if lines:
         await tell_privately(interaction.client, interaction, interaction.user.id, lines, what="/askai 生成附件",
                              files=backup, dm=bool(backup), pointer=channel_pointer(interaction.channel_id))
 
 
 class AskaiDocumentDesk:
-    """/askai 高階交檔的地方（`services.claude_documents.DocumentDesk`）：做好的檔回覆在公開的回答底下另貼一則，花費、
-    跟錢有關的原因與門檻只給本人；公開那則貼不出去時檔私訊給本人。"""
+    """Claude 背景交檔。公開那則貼不出去時只交本人，費用與門檻一律私下通知。"""
 
     def __init__(self, client):
         self.client = client
@@ -344,7 +356,11 @@ class AskaiDocumentDesk:
     async def deliver(self, order: DocOrder, delivery: Delivery) -> bool:
         guild = self._guild(order)
         posted, why = None, None
-        if not order.reply_targets:
+        if order.on_complete is not None:
+            posted = await order.post_completed(delivery)
+            if posted is None:
+                why = _POST_FAILED if delivery.files else "未取得完整成品"
+        elif not order.reply_targets:
             why = _NO_ANSWER
         elif guild is None:
             logger.warning("/askai 做檔 %s：找不到伺服器，公開那則不貼", order.order_id)
