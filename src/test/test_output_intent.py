@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import test  # noqa: F401
+from scripts.askai_eval import intent as evaluation
 from utils import output_intent as intent
 from utils.output_intent import OutputIntent, is_location_reply, output_intent
 
@@ -224,6 +225,21 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.decide(asyncio.CancelledError())
         self.fallback.assert_not_awaited()
+
+    async def test_cascade_scoring_keeps_both_predictions_and_old_labels(self):
+        old = dict(task="clarify", identify=False, search=False, encoding="none")
+        case = evaluation.Case(id="weather", group="天氣", question="抓今天天氣變化做成 Excel", attachments=[], expected=old)
+        first = _answer("xlsx", search=True)
+        second = _answer("clarify", check="place")
+        self.local.side_effect = [_reply(first, usage={"total_tokens": 20}), _reply(second, usage={"total_tokens": 30})]
+        row = await evaluation.evaluate(self.llm, "local", case, cascade=True)
+        self.assertEqual(old, row["expected"])
+        self.assertEqual("place", row["check"])
+        self.assertEqual([first, second], [item["decision"] for item in row["rounds"]])
+        self.assertEqual([20, 30], [item["usage"]["total_tokens"] for item in row["rounds"]])
+        self.assertEqual(1, evaluation.metrics([row])["exact"])
+        for label in ({"check": "source"}, {"lookup": "optional"}):
+            self.assertEqual(0, evaluation.metrics([dict(row, expected=dict(old, **label))])["exact"])
 
     def test_reference_extension_is_only_a_format_filter(self):
         for name, fmt in (("參考.JpG", "jpeg"), ("圖.jpeg", "jpeg"), ("圖.webp", "webp"), ("圖.PNG", "png"),
