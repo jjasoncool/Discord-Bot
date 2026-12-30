@@ -3,7 +3,7 @@
 服務層由 commands.llm_commands 呼叫，依賴 claude_usage 的共用帳本與 Responses API。
 
 - offers 查詢可選的輸出格式、模型與價格，送出前要再查一次。
-- plan_output 在排隊前檢查本人這次的文字。LocationQuestions 只接同一筆地點追問。
+- plan_output 在排隊前檢查本人這次的文字。LocationQuestions 只保留私人串同一筆地點追問。
 - AttachmentTool 在原本確認製檔的工作中接受一次搜尋規劃或一份製檔單。search_document 只查本題公開資料。
 - generate 只接這次的文字和改圖時的一張參考圖，PDF 直接排版本輪 GPT 的稿件。
 - native_request、OutputClient 和 trusted_usage 供產圖與製檔共用，限制一次工具呼叫、回應大小與用量。
@@ -41,7 +41,7 @@ from sys_settings.llm_settings import ClaudeModelPrice, OpenAISettings, is_claud
 from sys_settings.time_settings import APP_TZ
 from utils import pdf_document
 from utils.background_tasks import spawn
-from utils.output_intent import ATTACHMENT_KINDS, IMAGE_FORMATS, CheckedDecision, is_location_reply, output_intent
+from utils.output_intent import ATTACHMENT_KINDS, IMAGE_FORMATS, CheckedDecision
 from utils.safe_fetch import public_url, read_capped
 
 logger = logging.getLogger(__name__)
@@ -95,21 +95,12 @@ class LocationQuestions:
     def remember(self, plan: OutputPlan, *, feature: str, channel_id: int, user_id: int) -> None:
         now = self._clock()
         self._pending = {k: v for k, v in self._pending.items() if v[0] > now}
-        if plan.needs_location and plan.needs_search and plan.model:
+        if plan.needs_location and plan.model:
             self._pending[feature, channel_id, user_id] = (now + 300, plan)
 
-    def plan(self, question: str, model: str | None, *, attachments: Sequence[Any], feature: str,
-             channel_id: int, user_id: int) -> OutputPlan | None:
+    def take(self, *, feature: str, channel_id: int, user_id: int) -> OutputPlan | None:
         prior = self._pending.pop((feature, channel_id, user_id), None)
-        if prior and prior[0] > self._clock() and not attachments and is_location_reply(question):
-            if prior[1].model != model:
-                return replace(prior[1], model=model, needs_location=False,
-                               error="原本的模型已變更或停用，請選擇模型後重新送出完整需求。這次沒有扣款。")
-            combined = plan_output(f"{prior[1].question}\n地點：{question.strip()}", model)
-            if combined and combined.fmt == prior[1].fmt and combined.needs_search:
-                return combined
-            return replace(prior[1], error="無法確認地點，請在同一則重新送出完整製檔需求。", needs_location=False)
-        return plan_output(question, model, attachments=attachments)
+        return prior[1] if prior and prior[0] > self._clock() else None
 
 
 @dataclass
@@ -117,6 +108,8 @@ class OutputDelivery:
     public: str = ""
     private: list[str] = field(default_factory=list)
     file: DocFile | None = None
+    sources: str = ""
+    clarify: bool = False
 
 
 _MISSING = {
@@ -137,7 +130,7 @@ def attachment_types(attachments: Sequence[Any]) -> list[str]:
     return result
 
 
-def checked_plan(question: str, model: str | None, decision: CheckedDecision, *,
+def plan_output(question: str, model: str | None, decision: CheckedDecision, *,
                 attachments: Sequence[Any] = ()) -> OutputPlan | None:
     """分類器不授權付費。兩個入口都依本人當次的原文、附件及目前模型檢查是否能交付。"""
     task = decision.task
@@ -174,42 +167,6 @@ def checked_plan(question: str, model: str | None, decision: CheckedDecision, *,
     return OutputPlan(question, model, fmt, needs_search=decision.search, auto_search=decision.auto_search)
 
 
-def plan_output(question: str, model: str | None, *, attachments: Sequence[Any] = ()) -> OutputPlan | None:
-    """兩個入口只接本人這次的文字及一張參考圖。普通聊天沒有付費附件工具。"""
-    intent = output_intent(question)
-    if intent is None:
-        return None
-    if intent.unsupported or intent.fmt not in LABELS:
-        supported = "、".join(LABELS.values())
-        error = (f"目前機器人不支援輸出 {intent.fmt.upper()} 附件，這次沒有扣款。\n"
-                 f"可用的功能有{supported}，實際支援範圍依所選模型而定。")
-        return OutputPlan(question, model, intent.fmt, error)
-    error = intent.issue
-    if not error and (intent.ambiguous or intent.use_context):
-        error = TEXT_ONLY
-    if not error and len(question) > MAX_PROMPT_CHARS:
-        error = f"這次描述太長，請精簡到 {MAX_PROMPT_CHARS} 字以內。"
-    if not error and model and is_claude_model(model) and intent.fmt not in FORMATS:
-        error = "目前機器人使用 Claude 時無法製作這種附件。請換成 GPT 再送出，這次沒有扣款。"
-    if not error and intent.fmt in IMAGE_FORMATS:
-        from services import openai_images
-
-        if (len(attachments) > 1 or (intent.needs_reference and not attachments)
-                or "://" in question or "www." in question.casefold()):
-            error = openai_images.REFERENCE_RULE
-        elif attachments:
-            error = openai_images.reference_problem(attachments[0])
-    elif not error and attachments:
-        error = TEXT_ONLY
-    needs_location = (intent.needs_location and not attachments and len(question) <= MAX_PROMPT_CHARS
-                      and not intent.use_context)
-    if intent.needs_location and not needs_location:
-        error = TEXT_ONLY if attachments or intent.use_context else f"這次描述太長，請精簡到 {MAX_PROMPT_CHARS} 字以內。"
-    return OutputPlan(question, model, intent.fmt, error, bool(attachments) and not error,
-                      intent.needs_search and intent.fmt in FORMATS, needs_location,
-                      auto_search=intent.auto_search and intent.fmt in FORMATS and not error)
-
-
 class DocumentSearchStopped(Exception):
     """額度、資格或模型出錯時不能當成找不到資料而繼續付費。"""
 
@@ -221,6 +178,7 @@ class DocumentEvidence:
     excerpts: str = field(default="", repr=False)
     sources: str = ""
     error: str = ""
+    clarify: bool = False
 
     def prompt(self, question: str) -> str:
         if not self.excerpts:
@@ -351,7 +309,7 @@ async def search_document(plan: OutputPlan, *, web: WebSearchTools, ask: Callabl
     elif not plan.auto_search:
         return blocked
     if not isinstance(queries, list):
-        return DocumentEvidence(error="無法確認公開查詢條件，請補上主題、地點或時間。未製檔。")
+        return DocumentEvidence(error="無法確認公開查詢條件，請補上主題、地點或時間。未製檔。", clarify=True)
     sources: dict[str, tuple[str, str]] = {}
     rounds = 0
     missing: list[str] = []
@@ -382,7 +340,8 @@ async def search_document(plan: OutputPlan, *, web: WebSearchTools, ask: Callabl
     if not rounds:
         return DocumentEvidence(error="沒有可安全送出的查詢，請確認主題和條件。未製檔。")
     absent = "、".join(missing) or "可核對的資料"
-    return DocumentEvidence(error=f"已查詢 {rounds} 輪，仍缺少{absent}，未製作附件。請補充資料或縮小範圍。")
+    return DocumentEvidence(error=f"已查詢 {rounds} 輪，仍缺少{absent}，未製作附件。請補充資料或縮小範圍。",
+                            clarify=True)
 
 
 class AttachmentTool:
@@ -406,8 +365,6 @@ class AttachmentTool:
                      "不要填製作需求、解釋、下載連結、HTML、圖片或程式碼。")
         else:
             rules = "content_markdown 填本次需求原文，formats 填唯一指定的格式。"
-            if plan.with_reference:
-                rules += "本人已附一張參考圖，機器人會另交產圖端點。只確認修改要求，不要猜測畫面或請他重傳。"
         if plan.fmt == "xlsx":
             rules += "只支援靜態值。要求公式、巨集、外部連結時請說明限制，不要呼叫工具。"
         self.instructions = (

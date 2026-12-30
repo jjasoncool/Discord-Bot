@@ -594,6 +594,47 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
             await form.on_submit(self.origin())
         submit.assert_not_awaited()
 
+    async def test_two_revisions_keep_the_same_attachment_and_submit_the_final_text_once(self):
+        from test.test_askai_flow import _RecordedQueue, _decision
+
+        pending = _decision("clarify", check="change")
+        classify = self.enterContext(mock.patch.object(output_intent, "classify", side_effect=[
+            pending, pending, _decision("edit", encoding="jpeg")]))
+        queue = _RecordedQueue()
+        items = queue.items
+        self.enterContext(mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", queue))
+        image = SimpleNamespace(filename="PRIVATE.png")
+        await self.cog._start_askai(self.interaction, "參考這張", image, self.model)
+        for previous, revised in (("", "換個畫風"), ("換個畫風", "改成水彩海景，輸出 JPG")):
+            view = self.reply.await_args.kwargs["view"]
+            self.assertEqual(previous, view.supplement)
+            self.assertIn("修改", self.reply.await_args.args[1])
+            self.assertIn("公開", self.reply.await_args.args[1])
+            self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
+            self.assertFalse(items)
+            form = await self.form(view, revised)
+            await form.on_submit(self.origin())
+        self.assertEqual(classify.await_count, 3)
+        self.assertEqual([call.args[3] for call in classify.await_args_list], [["png"]] * 3)
+        self.assertEqual(len(items), 1)
+        self.assertEqual((items[0].plan.fmt, items[0].model, items[0].question),
+                         ("jpeg", self.model, f"參考這張\n補充：{revised}"))
+        self.assertEqual(("參考這張", revised), (items[0].plan.original, items[0].plan.supplement))
+        self.assertEqual(items[0].question, classify.await_args.args[2])
+        self.assertIs(items[0].image, image)
+        self.run_job.assert_not_awaited()
+
+    async def test_revoked_model_stops_the_revision_before_classification(self):
+        from test.test_askai_flow import _decision
+
+        classify = self.enterContext(mock.patch.object(output_intent, "classify", return_value=_decision("clarify")))
+        await self.cog._start_askai(self.interaction, "做一份文件", None, self.model)
+        form = await self.form(self.reply.await_args.kwargs["view"], "幫我做活動公告 PDF")
+        with mock.patch.object(lc, "_premium_menu", return_value={}):
+            await form.on_submit(self.origin())
+        self.assertEqual(1, classify.await_count)
+        self.cog._ensure_askai_worker.assert_not_called()
+
     async def decide(self, *, budget=None, prior=None, question="幫我製作一份公告 PDF", feature=ad.FEATURE):
         self.notify = mock.AsyncMock()
         return await self.cog.decide_output(

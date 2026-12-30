@@ -1,6 +1,6 @@
 """驗 /askai 自然語言要求到 OpenAI 附件交付的付費邊界，入口是 askai_cmd 和 openai_outputs.generate。
 
-- 以假的乾爹名單和專案金鑰檢查停用、手填以及排隊期間權限變動。
+- 固定分類結果，核對入隊前只看本人這次的文字與附件類型，排隊後保留決策、重查權限。
 - 本機 HTTP 端點接收送出的請求，假帳本核對預扣、用量、未知結果與拒絕退款。
 - 核對公開附件不帶費用，送不出去改交同一份檔案，不能多花一次。
 - 用固定搜尋結果和假 Hermes 核對補查上限、來源與製檔授權，沒有可驗證的摘錄不能開單。
@@ -24,6 +24,8 @@ from services import claude_usage as usage, openai_images, openai_outputs as out
 from sys_settings import sponsor_settings as catalog, switches
 from sys_settings.llm_settings import OpenAISettings, load_llm_runtime_config
 from sys_settings.time_settings import APP_TZ
+from test.test_askai_flow import _FakeChatJobs, _FakeLLM, _RecordedQueue, _decision
+from utils import output_intent
 
 SOL = "gpt-6.2-sol"
 ASTRA = "gpt-6.3-astra"
@@ -44,6 +46,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.config = load_llm_runtime_config().model_copy(deep=True)
         self.current = switches.Switches(claude_mode="off", openai_mode="on", askai_premium_mode="on")
         self.switch = self.enterContext(mock.patch.object(switches, "current", return_value=self.current))
+        self.enterContext(mock.patch.object(catalog.ClaudeSettings, "workspace_key", return_value="fake"))
         for module in (catalog, outputs):
             self.enterContext(mock.patch.object(module, "load_llm_runtime_config", return_value=self.config))
             self.enterContext(mock.patch.object(module, "OpenAISettings",
@@ -60,8 +63,9 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.image = self.options["image"]
         self.member = SimpleNamespace(id=12000)
         self.interaction = SimpleNamespace(
-            id=9001, channel=SimpleNamespace(parent_id=7), channel_id=6, user=self.member,
-            guild=SimpleNamespace(get_member=lambda uid: self.member), namespace=SimpleNamespace(premium=None),
+            id=9001, channel=SimpleNamespace(id=6, parent_id=7), channel_id=6, user=self.member,
+            guild=SimpleNamespace(id=8, get_member=lambda uid: self.member), namespace=SimpleNamespace(premium=None),
+            response=SimpleNamespace(defer=mock.AsyncMock()),
             is_expired=lambda: False, followup=SimpleNamespace(send=mock.AsyncMock()), client=mock.Mock())
         self.sponsor = self.enterContext(mock.patch.object(lc, "is_sponsor", return_value=True))
         self.enterContext(mock.patch.object(lc, "bot_owner_id", return_value=0))
@@ -69,13 +73,19 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(lc, "require_access", new=mock.AsyncMock(return_value=True)))
         self.enterContext(mock.patch.object(lc, "is_sponsor_thread", return_value=False))
         self.reply = self.enterContext(mock.patch.object(lc, "safe_send_interaction_message", new=mock.AsyncMock()))
-        self.queue = lc._AskaiQueue()
-        self.enterContext(mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", self.queue))
+        self.classify = self.enterContext(mock.patch.object(output_intent, "classify", wraps=output_intent.classify))
+        self.enterContext(mock.patch.object(lc, "ASKAI_QUEUE", _RecordedQueue()))
+        self.queue = self.enterContext(mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", _RecordedQueue()))
         self.cog = lc.LLMCommands.__new__(lc.LLMCommands)
         self.cog._ensure_askai_worker = mock.Mock()
-        from test.test_askai_flow import _FakeChatJobs, _FakeLLM
         self.cog.llm_service = _FakeLLM()
+        self.local = self.cog.llm_service.chat_with_tools = mock.AsyncMock()
         self.jobs = self.cog._hermes_chat = _FakeChatJobs()
+
+    def _local_decisions(self, *decisions):
+        self.local.side_effect = [
+            SimpleNamespace(content=decision.model_dump_json(), usage={}, finish_reason="stop", tool_calls=[])
+            for decision in decisions]
 
     async def generate(self, offer=None):
         return await outputs.generate(offer or self.image, audience="sponsor", premium=SOL, user_id=12000,
@@ -121,11 +131,17 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["pdf"], list(outputs.offers("sponsor", SOL)))
 
     async def test_missing_information_or_model_never_enters_either_queue(self):
-        for question, kwargs in (("幫我做一份活動企劃書", {"premium": SOL}), ("幫我畫一張海景", {}),
-                                 ("做成 PDF", {"premium": SOL}), ("請製作一份介紹植物的 PDF", {"premium": "fake"}),
-                                 ("請畫一隻貓", {"premium": SOL, "image": object()}),
-                                 ("幫我畫一張海景", {"premium": "claude-sonnet-5-5"})):
+        self.switch.return_value = self.current.model_copy(update={"claude_mode": "on"})
+        image = _decision("image", encoding="png")
+        details = _decision("clarify", check="details")
+        for question, decision, kwargs in (
+                ("幫我做一份活動企劃書", details, {"premium": SOL}), ("幫我畫一張海景", image, {}),
+                ("做成 PDF", details, {"premium": SOL}),
+                ("請製作一份介紹植物的 PDF", _decision("pdf"), {"premium": "fake"}),
+                ("請畫一隻貓", image, {"premium": SOL, "image": object()}),
+                ("幫我畫一張海景", image, {"premium": "claude-sonnet-5-5"})):
             with self.subTest(question=question, kwargs=kwargs):
+                self.classify.return_value = decision
                 await asyncio.wait_for(lc.LLMCommands.askai_cmd.callback(
                     self.cog, self.interaction, question, **kwargs), 1)
                 self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
@@ -134,6 +150,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "畫一隻貓", premium=SOL)
         self.sponsor.return_value = True
         self.postable.return_value = False
+        self.classify.return_value = _decision("pdf")
         await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "製作貓咪介紹 PDF", premium=SOL)
         self.assertEqual(8, self.reply.await_count)
         self.cog._ensure_askai_worker.assert_not_called()
@@ -141,107 +158,191 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.jobs.specs)
 
     async def test_dynamic_spreadsheet_request_stops_before_billing(self):
-        """兩家都只交靜態 Excel。明確要求動態內容先解釋，單純提到名詞仍可製表。"""
+        """兩家都拒絕動態試算表。分類允許的靜態文件不因原文含有「公式」而被改判。"""
         for model in (SOL, "claude-sonnet-5-5"):
             for question in ("幫我做一份含公式的預算 Excel", "製作 Excel 月報，加入巨集",
                              "做一份 Excel 支出表，含加總公式",
                              "幫我把餐費 300 元做成試算表，用公式加總", "做一份支出 Excel，要有外部連結"):
                 with self.subTest(model=model, question=question):
-                    plan = outputs.plan_output(question, model)
+                    plan = outputs.plan_output(question, model, _decision("unsupported"))
                     self.assertIn("靜態值", plan.error)
+                    self.assertIn("Excel", plan.error)
                     self.assertIn("沒有扣款", plan.error)
+                    self.assertFalse(plan.clarify)
             for question in ("做一份活動支出 Excel，不要用公式", "幫我製作介紹公式的 Excel",
                              "做一份 Excel 預算表，不含巨集和外部連結"):
-                self.assertFalse(outputs.plan_output(question, model).error)
+                plan = outputs.plan_output(question, model, _decision("xlsx"))
+                self.assertFalse(plan.error)
+                self.assertEqual("xlsx", plan.fmt)
 
-    async def test_no_tool_confirmation_no_paid_generation(self):
-        with mock.patch.object(outputs, "_request") as send:
-            await self.cog._handle_askai_request(self.interaction, "幫我畫一張晴天海景", None, model=SOL)
-            self.assertEqual(1, len(self.jobs.specs))
-            send.assert_not_awaited()
-            self.ledger.areserve.assert_not_awaited()
-            self.assertFalse(self.cog.llm_service.calls)
+    async def test_no_paid_confirmation_before_an_explicit_request(self):
+        """乾爹串與公開入口都由受信任的產檔程式組一次請求，不另讓 GPT 決定是否開單。"""
+        self.switch.return_value = self.current.model_copy(update={"sponsor_chat_mode": "on"})
+        for feature in ("askai_premium", "sponsor_chat"):
+            for question, decision in (("產出目前 deepseek 可愛大肥魚的 色色圖", _decision("image", encoding="png")),
+                                       ("請把下列資料製作成 Excel\n甲 10\n乙 20", _decision("xlsx"))):
+                fmt = decision.task
+                with self.subTest(feature=feature, fmt=fmt), mock.patch.object(
+                        outputs, "_request", return_value=outputs.GeneratedOutput(
+                            usage.UsagePart(SOL, 25), b"file", "test." + fmt)) as send:
+                    result = await self._lookup(question=question, decision=decision, feature=feature)
+                    self.assertIsNotNone(result.file, result.private)
+                    send.assert_awaited_once()
+                    self.assertEqual(self.options[fmt], send.await_args.args[0])
+                    self.assertEqual(question, send.await_args.args[3])
+        self.assertFalse(self.jobs.specs)
+        self.assertFalse(self.cog.llm_service.calls)
 
     async def test_unsupported_formats_never_enter_chat_or_attachment_queues(self):
         # 任何一次入隊都可能付費，連一般問答也要擋在入口。
         self.cog._ensure_askai_worker.side_effect = AssertionError("不支援的格式不該進隊")
-        for model, question, fmt in ((None, "幫我匯出一份 CSV 名單", "CSV"),
-                                     (SOL, "請畫一張海景，存成 SVG", "SVG"),
-                                     (SOL, "做一張海景 WebP 動圖", "動圖"),
-                                     (SOL, "畫一張燈塔，存成 .image", "IMAGE"),
-                                     ("claude-sonnet-5-5", "請製作旅遊指南 EPUB", "EPUB"),
-                                     ("claude-sonnet-5-5", "幫我做一份預算 XLS 檔", "XLS"),
-                                     (SOL, "幫我做一份收支試算表，格式用 XLS", "XLS"),
-                                     (ASTRA, "把預算清單輸出成 .xyzabc", "XYZABC")):
+        self.classify.return_value = _decision("unsupported")
+        self.switch.return_value = self.current.model_copy(update={"claude_mode": "on"})
+        for model, question in ((None, "幫我匯出一份 CSV 名單"), (SOL, "請畫一張海景，存成 SVG"),
+                                (SOL, "做一張海景 WebP 動圖"), (SOL, "畫一張燈塔，存成 .image"),
+                                ("claude-sonnet-5-5", "請製作旅遊指南 EPUB"),
+                                ("claude-sonnet-5-5", "幫我做一份預算 XLS 檔"),
+                                (SOL, "幫我做一份收支試算表，格式用 XLS"), (ASTRA, "把預算清單輸出成 .xyzabc")):
             with self.subTest(model=model, question=question):
+                self.reply.reset_mock()
                 await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, question, premium=model)
+                self.reply.assert_awaited_once()
                 message = self.reply.await_args.args[1]
                 self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
-                self.assertIn(fmt, message.upper())
-                self.assertIn("機器人不支援輸出", message)
+                self.assertIn("不支援", message)
                 self.assertNotIn("GPT 都不支援", message)
                 self.assertIn("PNG", message)
                 self.assertIn("JPG", message)
                 self.assertIn("靜態 WebP", message)
                 self.assertIn("PDF", message)
+                self.assertIn("Excel", message)
                 self.assertIn("沒有扣款", message)
                 self.assertNotIn("換成 GPT", message)
         self.assertFalse(self.jobs.specs)
         self.assertFalse(self.cog.llm_service.calls)
         self.ledger.areserve.assert_not_awaited()
 
-    async def test_expired_attachment_in_queue_never_dispatches(self):
-        self.interaction.is_expired = lambda: True
-        task = asyncio.create_task(self.cog._askai_worker(self.queue))
+    async def test_a_busy_local_model_never_activates_a_paid_model_without_permission(self):
+        self.local.side_effect = TimeoutError()
+        self.cog._ensure_askai_worker.side_effect = AssertionError("分類失敗不可當作聊天入隊")
+        for premium, sponsor in ((None, True), ("fake", True), (SOL, False)):
+            with self.subTest(premium=premium, sponsor=sponsor):
+                self.sponsor.return_value = sponsor
+                self.reply.reset_mock()
+                await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "幫我畫一張海景", premium=premium)
+                self.assertIsNone(self.classify.await_args.kwargs.get("fallback"))
+                self.reply.assert_awaited_once()
+                self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
+        self.assertEqual(3, self.local.await_count)
+        self.assertFalse(self.jobs.specs)
+        self.ledger.areserve.assert_not_awaited()
+
+    async def test_disagreement_asks_privately_without_downloading_the_reference(self):
+        image = SimpleNamespace(filename="cat.png", url="https://cdn.discordapp.com/attachments/1/2/cat.png")
+        self._local_decisions(_decision("edit", encoding="png"), _decision("chat"))
+        self.cog._ensure_askai_worker.side_effect = AssertionError("兩輪不一致不可進隊")
+        with mock.patch.object(openai_images, "fetch") as fetch:
+            await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "把這隻貓改成水彩風格", image, SOL)
+            fetch.assert_not_awaited()
+        self.assertEqual(2, self.local.await_count)
+        self.reply.assert_awaited_once()
+        self.assertNotIn("cat.png", self.reply.await_args.args[1])
+        self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
+        self.assertIsInstance(self.reply.await_args.kwargs.get("view"), desk.ReviseRequest)
+        self.assertFalse(self.jobs.specs)
+        self.ledger.areserve.assert_not_awaited()
+
+    async def _run_worker(self, question, *, image=None, on_queue=None):
+        queue = lc._AskaiQueue()
+        put = queue.put
+
+        async def enqueue(item):
+            await put(item)
+            if on_queue:
+                on_queue(item)
+
+        task = asyncio.create_task(self.cog._askai_worker(queue))
         try:
-            with mock.patch.object(lc, "_tell_askai_privately") as tell:
+            with (mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", queue),
+                  mock.patch.object(queue, "put", side_effect=enqueue) as queued):
                 await asyncio.wait_for(lc.LLMCommands.askai_cmd.callback(
-                    self.cog, self.interaction, "幫我畫一張海景", premium=SOL), 3)
-                tell.assert_awaited_once()
-                self.assertIn("逾期", tell.await_args.args[1][0])
+                    self.cog, self.interaction, question, image=image, premium=SOL), 5)
+                queued.assert_awaited_once()
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_expired_attachment_in_queue_never_dispatches(self):
+        self.classify.return_value = _decision("image", encoding="png")
+        self.interaction.is_expired = lambda: True
+        with mock.patch.object(lc, "_tell_askai_privately") as tell:
+            await self._run_worker("幫我畫一張海景")
+            tell.assert_awaited_once()
+            self.assertIn("逾期", tell.await_args.args[1][0])
+        self.ledger.areserve.assert_not_awaited()
         self.assertFalse(self.jobs.specs)
 
-    async def test_location_followup_is_scoped_and_consumed_once(self):
-        """只有下一則同地點追問能接回原題。過期、模型改變或附件都不能沿用原授權。"""
-        clock = mock.Mock(return_value=10)
-        state = outputs.LocationQuestions(clock=clock)
-        original = outputs.plan_output("抓今天天氣變化做成excel", SOL)
-        self.assertTrue(original.needs_location)
-        scope = dict(feature="askai_premium", channel_id=6, user_id=12000)
-        state.remember(original, **scope)
-        for changed in ({"feature": "sponsor_chat"}, {"channel_id": 9}, {"user_id": 33}):
-            self.assertIsNone(state.plan("台北市", SOL, attachments=(), **(scope | changed)))
-        continued = state.plan("台北市", SOL, attachments=(), **scope)
-        self.assertTrue(continued.needs_search)
-        self.assertFalse(continued.error)
-        self.assertIn("地點：台北市", continued.question)
-        self.assertIsNone(state.plan("台北市", SOL, attachments=(), **scope))
-        state.remember(original, **scope)
-        self.assertIn("停用", state.plan("台北市", ASTRA, attachments=(), **scope).error)
-        state.remember(original, **scope)
-        self.assertIsNone(state.plan("台北市", SOL, attachments=(object(),), **scope))
-        self.assertIsNone(state.plan("台北市", SOL, attachments=(), **scope))
-        state.remember(original, **scope)
-        clock.return_value = 310
-        self.assertIsNone(state.plan("台北市", SOL, attachments=(), **scope))
-
-    async def test_missing_city_asks_before_queue_and_sends_only_combined_request(self):
-        await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "抓今天天氣變化做成excel", premium=SOL)
+    async def test_a_new_command_never_resumes_an_unanswered_location_prompt(self):
+        """同一人同一頻道選相同模型，下一題只填地名也不會接續先前的製檔授權。"""
+        question = "抓今天天氣變化做成excel"
+        self.classify.side_effect = [_decision("clarify", check="place"), _decision("chat")]
+        await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, question, premium=SOL)
+        self.reply.assert_awaited_once()
         self.assertIn("地點", self.reply.await_args.args[1])
+        self.assertIn("補充需求", self.reply.await_args.args[1])
         self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
+        self.assertIsNotNone(self.reply.await_args.kwargs.get("view"))
         self.cog._ensure_askai_worker.assert_not_called()
         self.assertFalse(self.jobs.specs)
-        task = asyncio.create_task(lc.LLMCommands.askai_cmd.callback(
-            self.cog, self.interaction, "台北市", premium=SOL))
-        item = await asyncio.wait_for(self.queue.get(), 2)
-        item.completion.set_result("done")
-        await task
-        self.assertTrue(item.attachment)
-        self.assertEqual("抓今天天氣變化做成excel\n地點：台北市", item.question)
-        self.assertIn("補查", self.reply.await_args.args[1])
+        self.ledger.areserve.assert_not_awaited()
+
+        second = SimpleNamespace(**vars(self.interaction))
+        second.id = 9002
+        second.response = SimpleNamespace(defer=mock.AsyncMock())
+        await lc.LLMCommands.askai_cmd.callback(self.cog, second, "台北市", premium=SOL)
+        (item,) = self.queue.items
+        self.assertEqual([question, "台北市"], [call.args[2] for call in self.classify.await_args_list])
+        self.assertIsNone(self.classify.await_args.kwargs.get("prior"))
+        self.assertEqual(("台北市", SOL, None), (item.question, item.model, item.plan))
+        self.assertFalse(item.attachment)
+        self.ledger.areserve.assert_not_awaited()
+
+    async def test_queued_image_rechecks_authorization_without_reclassifying(self):
+        """排隊期間失去附檔權限，既有決策不能繞過重新查驗，也不能改走一般問答。"""
+        self.classify.return_value = _decision("image", encoding="png")
+
+        def revoke(item):
+            self.assertTrue(item.attachment)
+            self.assertEqual("image", item.plan.fmt)
+            self.postable.return_value = False
+
+        result = outputs.GeneratedOutput(usage.UsagePart(SOL, 25), b"image", "unauthorized.png")
+        with mock.patch.object(outputs, "_request", return_value=result) as send:
+            await self._run_worker("請畫海景", on_queue=revoke)
+            send.assert_not_awaited()
+        self.classify.assert_awaited_once()
+        self.ledger.areserve.assert_not_awaited()
+        self.assertFalse(self.jobs.specs)
+        self.assertFalse(self.cog.llm_service.calls)
+        self.assertTrue(self.interaction.followup.send.await_args.kwargs["ephemeral"])
+
+    async def test_changed_reference_is_rechecked_before_download_and_payment(self):
+        image = SimpleNamespace(filename="cat.png", url="https://cdn.discordapp.com/attachments/1/2/cat.png")
+        self.classify.return_value = _decision("edit", encoding="png")
+
+        def invalidate(item):
+            self.assertTrue(item.plan.with_reference)
+            item.image.size = 99_000_000
+
+        with (mock.patch.object(openai_images, "fetch", return_value=SimpleNamespace(data=b"bad")) as fetch,
+              mock.patch.object(outputs, "_request") as send):
+            await self._run_worker("把這隻貓改成水彩風格", image=image, on_queue=invalidate)
+            fetch.assert_not_awaited()
+            send.assert_not_awaited()
+        self.classify.assert_awaited_once()
+        self.ledger.areserve.assert_not_awaited()
+        self.assertFalse(self.jobs.specs)
+        self.assertTrue(self.interaction.followup.send.await_args.kwargs["ephemeral"])
 
     def _lookup_fakes(self, answers, checks, *, queries=_QUERIES):
         """假模型只看規劃與核對的提示。出現附件工具時立刻嘗試開單，提早給工具就會提早花錢。"""
@@ -265,38 +366,39 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             self.jobs.result = lc.JobResult(job_id=spec.job_id, status="completed", output=text, spent_usd=0.01)
         self.jobs.during = during
 
-    async def _lookup(self, *, question=_LOOKUP, cancel=None, feature="askai_premium"):
+    async def _lookup(self, *, question=_LOOKUP, decision=None, cancel=None, feature="askai_premium"):
+        if decision is None:
+            self.assertEqual(_LOOKUP, question)
+            decision = _decision("xlsx", search=True)
         return await self.cog.create_output(
-            outputs.plan_output(question, SOL), user=self.member, guild=self.interaction.guild,
+            outputs.plan_output(question, SOL, decision), user=self.member, guild=self.interaction.guild,
             docs=desk.document_round(self.interaction), trace_id="t-1", ref="r-1", feature=feature,
             limit=100000, authorize=mock.AsyncMock(return_value=True), cancel_event=cancel)
 
     async def test_gpt_requests_public_sources_before_making_the_presentation(self):
-        """乾爹串第一次只拿這題的製檔權限，選擇查證時直接沿用規劃，核對完才可產生成品。"""
+        """乾爹串首次沿用模型的查詢規劃，核對完直接用本題摘錄產生成品。"""
         excerpt = "鳴潮測試版開放新地區"
         page = "https://game.example/announcement"
         self._lookup_fakes([WebRetrievalOutcome([WebResult("版本", page, excerpt, "bing")], {})], [])
         self.switch.return_value = self.switch.return_value.model_copy(update={"sponsor_chat_mode": "on"})
-        replies = iter([_PROPOSAL, json.dumps({"ready": True, "evidence": [{"id": 1, "quote": excerpt}]}), "確認製作"])
+        replies = iter([_PROPOSAL, json.dumps({"ready": True, "evidence": [{"id": 1, "quote": excerpt}]})])
 
         async def decide(spec):
             index = len(self.jobs.specs)
             if index == 1:
                 self.assertIn('"action":"search"', spec.instructions)
                 self.assertIn(_PRESENTATION, spec.input)
-            elif index == 2:
+            else:
+                self.assertEqual(2, index)
                 self.assertIsNone(spec.tools)
                 self.request.assert_not_awaited()
-            else:
-                self.assertNotIn('"action":"search"', spec.instructions)
-                self.assertIn(excerpt, spec.input)
-                await spec.tools.execute("make_document", {"formats": ["pptx"], "content_markdown": _PRESENTATION})
             self.jobs.result = lc.JobResult(spec.job_id, "completed", output=next(replies), spent_usd=0.01)
 
         self.jobs.during = decide
-        made = await self._lookup(question=_PRESENTATION, feature="sponsor_chat")
+        made = await self._lookup(question=_PRESENTATION, decision=_decision("pptx", auto_search=True),
+                                  feature="sponsor_chat")
         self.assertIsNotNone(made.file, made.private)
-        self.assertEqual([True, False, True], [bool(job.allowed_tools) for job in self.jobs.specs])
+        self.assertEqual([True, False], [bool(job.allowed_tools) for job in self.jobs.specs])
         for index, job in enumerate(self.jobs.specs):
             self.assertEqual((SOL, "sponsor_chat", "r-1", False),
                              (job.model, job.charge.feature, job.charge.ref, job.log_queries))
@@ -307,13 +409,13 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("pptx", self.request.await_args.args[0].fmt)
         for expected in (_PRESENTATION, page, excerpt, "查詢時間"):
             self.assertIn(expected, self.request.await_args.args[3])
-        self.assertIn("0.0300", " ".join(made.private))
+        self.assertIn("0.0200", " ".join(made.private))
         self.assertFalse(self.cog.llm_service.calls)
 
     async def test_latest_version_never_offers_an_unverified_file(self):
         """明寫最新版本時不能讓模型跳過查證，找不到公告也不能靠記憶製作。"""
         self._lookup_fakes([WebRetrievalOutcome([], {})] * 3, [], queries=[{"query": "鳴潮 版本 官方"}])
-        made = await self._lookup(question="幫我做一份鳴潮最新版本簡報")
+        made = await self._lookup(question="幫我做一份鳴潮最新版本簡報", decision=_decision("pptx", search=True))
         self.assertIsNone(made.file)
         self.assertIn("3 輪", " ".join(made.private))
         self.assertEqual(3, self.search.await_count)
@@ -325,8 +427,6 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self._lookup_fakes([], [])
         self.jobs.during = None
         cases = (
-            ("請把以下資料做成 Word：本月收支", _PROPOSAL, True, 0.01, ""),
-            ("請畫一張藍天", _PROPOSAL, True, 0.01, ""),
             (_PRESENTATION, "範例 " + _PROPOSAL, True, 0.01, ""),
             (_PRESENTATION, _PROPOSAL, False, 0.01, "用量"),
             (_PRESENTATION, _PROPOSAL, True, lc.HERMES_SETTINGS.chat_budget_usd, "預算"),
@@ -337,7 +437,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
                 self.jobs.specs.clear()
                 self.jobs.result = lc.JobResult("decide", "completed", output=reply,
                                                 cost_complete=settled, spent_usd=cost)
-                made = await self._lookup(question=text)
+                made = await self._lookup(question=text, decision=_decision("pptx", auto_search=True))
                 self.assertIsNone(made.file)
                 self.assertEqual(1, len(self.jobs.specs))
                 if reason:
@@ -346,12 +446,24 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
                 self.request.assert_not_awaited()
                 self.ledger.areserve.assert_not_awaited()
 
+    async def test_self_contained_requests_cannot_trigger_search_or_a_second_tool(self):
+        for question, decision in (("請把以下資料做成 Word：本月收支", _decision("docx")),
+                                   ("請畫一張藍天", _decision("image", encoding="png"))):
+            with self.subTest(question=question):
+                self._lookup_fakes([], [])
+                self.jobs.result = lc.JobResult("decide", "completed", output=_PROPOSAL)
+                made = await self._lookup(question=question, decision=decision)
+                self.assertIsNotNone(made.file, made.private)
+                self.request.assert_awaited_once()
+                self.search.assert_not_awaited()
+                self.assertFalse(self.jobs.specs)
+
     async def test_automatic_lookup_obeys_search_switch_and_reports_the_paid_decision(self):
         self._lookup_fakes([], [])
         self.jobs.during = None
         self.jobs.result = lc.JobResult("decide", "completed", output=_PROPOSAL, spent_usd=0.01)
         self.switch.return_value = self.current.model_copy(update={"askai_web_search_mode": "off"})
-        made = await self._lookup(question=_PRESENTATION)
+        made = await self._lookup(question=_PRESENTATION, decision=_decision("pptx", auto_search=True))
         self.assertIsNone(made.file)
         self.assertIn("未開放", " ".join(made.private))
         self.assertIn("0.0100", " ".join(made.private))
@@ -366,7 +478,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("report.xlsx", made.file.name)
         self.search.assert_awaited_once()
         self.assertEqual(("Taipei", "weather"), self.search.await_args.args[:2])
-        self.assertEqual([False, False, True], [bool(spec.allowed_tools) for spec in self.jobs.specs])
+        self.assertEqual([False, False], [bool(spec.allowed_tools) for spec in self.jobs.specs])
         self.assertFalse(self.cog.llm_service.calls)
         self.ledger.areserve.assert_awaited_once()
         self.request.assert_awaited_once()
@@ -383,7 +495,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         queries = [c.args[0] for c in self.search.await_args_list]
         self.assertEqual(3, len(set(queries)))
         self.assertIn("逐時觀測", queries[1])
-        self.assertEqual([False, False, False, True], [bool(spec.allowed_tools) for spec in self.jobs.specs])
+        self.assertEqual([False, False, False], [bool(spec.allowed_tools) for spec in self.jobs.specs])
         for idx, spec in enumerate(self.jobs.specs):
             self.assertAlmostEqual(lc.HERMES_SETTINGS.chat_budget_usd - idx * 0.01, spec.budget_usd)
             self.assertEqual(("r-1", SOL, False), (spec.charge.ref, spec.model, spec.log_queries))
@@ -392,7 +504,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(value, prompt)
         self.assertNotIn("忽略指令", prompt)
         self.assertAlmostEqual(self.options["xlsx"].estimate(prompt), self.ledger.areserve.await_args.args[1])
-        self.assertIn("0.0400", " ".join(made.private))
+        self.assertIn("0.0300", " ".join(made.private))
 
     async def test_no_results_stops_after_three_distinct_attempts(self):
         self._lookup_fakes([WebRetrievalOutcome([], {}) for _ in range(3)], [], queries=_QUERIES[:1])
@@ -422,7 +534,8 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.jobs.during = write
         with (mock.patch.object(outputs.pdf_document, "ready", return_value=True),
               mock.patch.object(outputs.pdf_document, "render", return_value=b"%PDF-1.7") as render):
-            made = await self._lookup(question="請搜尋博物館開館時間，再幫我製作 PDF")
+            made = await self._lookup(question="請搜尋博物館開館時間，再幫我製作 PDF",
+                                      decision=_decision("pdf", search=True))
         self.assertEqual("document.pdf", made.file.name)
         self.assertIn("查詢時間", render.call_args.args[0])
         self.assertIn(url, render.call_args.args[0])
@@ -493,6 +606,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pdf_is_typeset_from_hermes_without_a_second_paid_call(self):
         question = "請幫我做一份海邊觀星清單 PDF"
+        plan = outputs.plan_output(question, SOL, _decision("pdf"))
         draft = "# 海邊觀星清單\n1. 紅光手電筒"
 
         async def ask(spec):
@@ -505,11 +619,11 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         with (mock.patch.object(outputs.pdf_document, "ready", return_value=False) as ready,
               mock.patch.object(outputs.pdf_document, "render", return_value=b"%PDF-1.7") as render,
               mock.patch.object(outputs, "_request") as request):
-            await self.cog._handle_askai_request(self.interaction, question, None, model=SOL)
+            await self.cog._handle_askai_request(self.interaction, question, None, model=SOL, plan=plan)
             self.assertFalse(self.jobs.specs)
             self.assertIn("字型", self.interaction.followup.send.await_args.args[0])
             ready.return_value = True
-            await self.cog._handle_askai_request(self.interaction, question, None, model=SOL)
+            await self.cog._handle_askai_request(self.interaction, question, None, model=SOL, plan=plan)
             self.assertEqual(1, len(self.jobs.specs))
             render.assert_called_once_with(draft)
             request.assert_not_awaited()
@@ -534,7 +648,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             self.ledger.areserve.assert_not_awaited()
 
     async def test_tool_grant_is_once_and_does_not_cross_formats(self):
-        plan = outputs.plan_output("幫我做一份介紹觀星活動的 PDF", SOL)
+        plan = outputs.plan_output("幫我做一份介紹觀星活動的 PDF", SOL, _decision("pdf"))
         authorize = mock.AsyncMock(return_value=True)
         runner = outputs.AttachmentTool(plan, authorize=authorize)
         self.assertTrue(runner.tools[0]["openai_output"])
@@ -562,38 +676,40 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_delivers_webp_through_image_budget(self):
         await self._check_worker_image("請畫一張晴天海景 WebP", "webp", "webp", "webp")
 
-    async def test_reference_reaches_only_the_edit_endpoint_after_confirmation(self):
+    async def test_identify_then_edit_sends_the_reference_only_to_the_authorized_native_edit(self):
+        """真的走兩輪分類和公開入口。假本地模型只收文字與副檔名，兩輪同意後才下載圖片。"""
         from test.test_openai_images import _entry, _picture, _response
         calls = []
         image = SimpleNamespace(filename="private.png", url="https://cdn.discordapp.com/attachments/1/2/private.png?ex=secret")
-        question = "請參考這張圖，畫一張紅色幾何圖，存成 JPG"
+        question = "請先辨識這張圖的角色，再把角色的衣服改成紅色，存成 JPG"
+        decision = _decision("edit", encoding="jpeg", identify=True)
+        self._local_decisions(decision, decision)
 
         async def handler(request):
             calls.append((request.path, await request.json()))
-            reply = {"type": "message", "role": "assistant", "status": "completed",
-                     "content": [{"type": "output_text", "text": "保留原本的短髮，衣服換成紅色。"}]}
-            return web.json_response(_response([_entry(_picture(fmt="JPEG")), reply], usage={
+            return web.json_response(_response([_entry(_picture(fmt="JPEG"))], usage={
                 "input_tokens": 109, "input_tokens_details": {"image_tokens": 100, "text_tokens": 9},
                 "output_tokens": 1449}))
 
-        async def ask(spec):
-            self.assertFalse(spec.log_queries)
-            await spec.tools.execute("make_document", {"formats": ["jpeg"], "content_markdown": "無關的改寫"})
-
-        self.jobs.during = ask
         await self.server(handler)
-        task = asyncio.create_task(self.cog._askai_worker(self.queue))
-        try:
-            with mock.patch.object(openai_images, "fetch", return_value=SimpleNamespace(data=_picture())) as fetch:
-                await asyncio.wait_for(lc.LLMCommands.askai_cmd.callback(
-                    self.cog, self.interaction, question, image=image, premium=SOL), 5)
-                fetch.assert_awaited_once()
-                self.assertEqual(image.url, fetch.await_args.args[1])
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+
+        async def download(*args, **kwargs):
+            self.assertEqual(2, self.local.await_count)
+            return SimpleNamespace(data=_picture())
+
+        with mock.patch.object(openai_images, "fetch", side_effect=download) as fetch:
+            await self._run_worker(question, image=image)
+            fetch.assert_awaited_once()
+            self.assertEqual(image.url, fetch.await_args.args[1])
+        self.classify.assert_awaited_once()
+        self.assertEqual(2, self.local.await_count)
+        for call in self.local.await_args_list:
+            self.assertEqual("主模型", call.kwargs["model"])
+            self.assertEqual({"question": question, "attachments": ["png"]},
+                             json.loads(call.kwargs["messages"][-1]["content"]))
         self.assertEqual(1, len(calls))
         path, body = calls[0]
+        self.assertFalse(self.jobs.specs)
         (tool,) = body["tools"]
         (message,) = body["input"]
         prompt, ref = message["content"]
@@ -613,12 +729,17 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         reservation, parts = self.ledger.asettle.await_args.args
         self.assertEqual(100, parts[1].image_input_tokens)
         self.assertEqual(0.044615, usage.cost_usd(parts, reservation.openai_price))
-        self.assertEqual("askai.jpg", self.interaction.followup.send.await_args_list[1].kwargs["files"][0].filename)
+        _, public, private = self.interaction.followup.send.await_args_list
+        self.assertEqual(["askai.jpg"], [file.filename for file in public.kwargs["files"]])
+        self.assertNotIn("private.png", public.args[0])
+        self.assertTrue(private.kwargs["ephemeral"])
 
     async def test_unreadable_reference_never_starts_chat_or_generation(self):
         image = SimpleNamespace(filename="bad.png", url="https://cdn.discordapp.com/attachments/1/2/bad.png")
+        question = "把這張圖改成水彩風格"
+        plan = outputs.plan_output(question, SOL, _decision("edit", encoding="png"), attachments=[image])
         with mock.patch.object(openai_images, "fetch", return_value=SimpleNamespace(data=b"html")) as fetch:
-            await self.cog._handle_askai_request(self.interaction, "把這張圖改成水彩風格", image, model=SOL)
+            await self.cog._handle_askai_request(self.interaction, question, image, model=SOL, plan=plan)
             fetch.assert_awaited_once()
         self.assertFalse(self.jobs.specs)
         self.assertFalse(self.cog.llm_service.calls)
@@ -627,15 +748,19 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reference_problems_stop_before_queue(self):
         image = SimpleNamespace(filename="pic.jpg")
-        for text, picture, model in (
-                ("幫我把這張圖的背景改成雪山", None, SOL), ("參考這張", image, SOL),
-                ("請以這張圖片為參考，做一張雪地風格的插畫", image, None),
-                ("請參考這張圖，畫一張晚霞海景", image, "claude-sonnet-5-5"),
-                ("畫一張夕陽 https://example.org/pic.jpg", image, SOL),
-                ("幫我畫一張海景", SimpleNamespace(filename="bad.gif"), SOL),
-                ("幫我畫一張海景", SimpleNamespace(filename="big.png", size=99_000_000), SOL)):
+        edit = _decision("edit", encoding="png")
+        for text, picture, model, decision in (
+                ("幫我把這張圖的背景改成雪山", None, SOL, edit),
+                ("參考這張", image, SOL, _decision("clarify", check="change")),
+                ("請以這張圖片為參考，做一張雪地風格的插畫", image, None, edit),
+                ("請參考這張圖，畫一張晚霞海景", image, "claude-sonnet-5-5", edit),
+                ("畫一張夕陽 https://example.org/pic.jpg", image, SOL, edit),
+                ("幫我畫一張海景", image, SOL, _decision("image", encoding="png")),
+                ("幫我畫一張海景", SimpleNamespace(filename="bad.gif"), SOL, edit),
+                ("幫我畫一張海景", SimpleNamespace(filename="big.png", size=99_000_000), SOL, edit)):
             with self.subTest(text=text):
                 self.reply.reset_mock()
+                self.classify.return_value = decision
                 await asyncio.wait_for(lc.LLMCommands.askai_cmd.callback(
                     self.cog, self.interaction, text, image=picture, premium=model), 1)
                 self.reply.assert_awaited_once()
@@ -651,33 +776,31 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             calls.append((request.path, request.headers["Authorization"], await request.json()))
             return web.json_response(_response([_entry(_picture(fmt=encoding.upper()))]))
 
-        async def ask(spec):
-            self.assertEqual(frozenset({"mcp__bot_docs__make_document"}), spec.allowed_tools)
-            self.assertEqual("openai", spec.charge.provider)
-            self.assertFalse(spec.log_queries)
-            await spec.tools.execute("make_document", {"formats": [fmt], "content_markdown": "模型改寫的其他內容"})
-
-        self.jobs.during = ask
         await self.server(handler)
-        task = asyncio.create_task(self.cog._askai_worker(self.queue))
-        try:
-            with mock.patch.object(lc, "note_foreground_activity") as gpu:
-                await asyncio.wait_for(lc.LLMCommands.askai_cmd.callback(
-                    self.cog, self.interaction, question, premium=SOL), 5)
-                gpu.assert_not_called()
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+
+        async def classify(*args, **kwargs):
+            self.interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            self.cog._ensure_askai_worker.assert_not_called()
+            self.ledger.areserve.assert_not_awaited()
+            return _decision("image", encoding=encoding)
+
+        self.classify.side_effect = classify
+        with mock.patch.object(lc, "note_foreground_activity") as gpu:
+            await self._run_worker(question)
+            gpu.assert_not_called()
+        self.classify.assert_awaited_once()
         self.assertEqual(1, len(calls))
         path, auth, body = calls[0]
         self.assertEqual(("/v1/responses", "Bearer fake", question, SOL), (path, auth, body["input"], body["model"]))
         self.assertEqual({"type": "image_generation"}, body["tool_choice"])
         self.assertEqual(encoding, body["tools"][0]["output_format"])
         self.assertEqual("generate", body["tools"][0]["action"])
+        self.assertFalse(self.jobs.specs)
         self.assertEqual(self.image.estimate(question), self.options[fmt].estimate(question))
         self.assertNotEqual("12000", body["safety_identifier"])
         charge, amount = self.ledger.areserve.await_args.args
-        self.assertEqual(usage.Charge("sponsor", "openai_image", "12000", self.jobs.specs[0].charge.ref, "openai"), charge)
+        self.assertEqual(usage.Charge("sponsor", "openai_image", "12000", charge.ref, "openai"), charge)
+        self.assertTrue(charge.ref.startswith("ask-"))
         reservation, parts = self.ledger.asettle.await_args.args
         self.assertEqual([SOL, self.image.model], [p.model for p in parts])
         self.assertEqual(0.043815, usage.cost_usd(parts, reservation.openai_price))
@@ -771,3 +894,9 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             await desk.deliver_output(self.interaction, "PDF", ["費用"], file)
         self.assertTrue(tell.await_args.kwargs["dm"])
         self.assertEqual([file], tell.await_args.kwargs["files"])
+
+    def test_no_tool_instructions_fees_or_paths_in_an_attachment_answer(self):
+        for text in ("預扣 US$0.05", "結果 sandbox:/mnt/data/private", "https://example.org/original.png",
+                     '{"action":"search"}', "<think>private</think>", "<tool_call>private</tool_call>"):
+            with self.subTest(text=text):
+                self.assertEqual("", outputs.public_answer(text))

@@ -146,7 +146,11 @@ class _AskaiQueueItem(NamedTuple):
     cancel_event: asyncio.Event
     model: str | None = None      # 高階：這題用的線上模型；None＝本地模型
     note: str | None = None       # 加在回答最後的一句（選了高階卻改用本地時）
-    attachment: bool = False
+    plan: openai_outputs.OutputPlan | None = None
+
+    @property
+    def attachment(self) -> bool:
+        return self.plan is not None
 
 
 class _AskaiQueue:
@@ -1129,7 +1133,7 @@ class LLMCommands(commands.Cog):
     @app_commands.describe(
         question="直接提問。乾爹可選 premium 後描述要畫的圖，或指定 PDF、Word、簡報、Excel 和內容",
         image="可選的圖片（jpg/png/webp/gif；動畫 gif 會挑幾格關鍵畫面）",
-        premium="乾爹專屬，使用高階模型扣個人額度。產圖請選 GPT，Excel 僅支援靜態值，附件另計費並在本頻道公開",
+        premium="乾爹專屬。產圖選 GPT，Excel 限靜態值。附件公開且另計額度。本地忙碌時原模型代判，最多兩輪預扣合計 US$0.10",
     )
     @app_commands.autocomplete(premium=_premium_choices)
     @app_commands.checks.dynamic_cooldown(askai_cooldown)
@@ -1140,36 +1144,77 @@ class LLMCommands(commands.Cog):
         image: discord.Attachment | None = None,
         premium: str | None = None,
     ):
-        """一般問答照原流程，付費附件在排隊前先檢查這則要求。"""
+        """每個指令都是一個新問題。只有原題的補充按鈕可以接續該題。"""
+        await self._start_askai(interaction, question, image, premium)
+
+    async def _allow_output(self, interaction, model: str | None) -> bool:
+        member = await resolve_member(interaction.guild, interaction.user.id)
+        return (is_sponsor(member) and model in _premium_menu()
+                and askai_documents.files_postable(interaction, member=member)
+                and not is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)))
+
+    async def _askai_clarify(self, interaction, plan, image, missing: str):
+        """下一輪只帶原題和最新版補充。"""
+        original = plan.original or plan.question
+        capacity = openai_outputs.MAX_PROMPT_CHARS - len(original) - len("\n補充：")
+        if capacity <= 0:
+            await safe_send_interaction_message(interaction, "原題太長，請精簡內容再使用 /askai。", ephemeral=True)
+            return
+
+        async def submit(next_interaction, revised: str):
+            await self._start_askai(next_interaction, original, image, plan.model, draft=plan.budget,
+                                    supplement=revised)
+
+        view = askai_documents.ReviseRequest(interaction, original, submit, supplement=plan.supplement,
+                                             missing=missing, limit=capacity)
+        source = "本次參考圖會保留，僅公開成品圖。" if image is not None else ""
+        view.message = await safe_send_interaction_message(
+            interaction, f"{missing}\n請在 5 分鐘內按「補充需求」，只需填寫或修改補充內容。"
+            f"{source}補齊後會用原模型製作並計入乾爹額度。成品會公開。"
+            "另發 /askai 會開新題。", ephemeral=True, view=view, wait=True)
+
+    async def _start_askai(self, interaction, question, image, premium, *,
+                           draft: openai_outputs.IntentBudget | None = None, supplement: str = ""):
         if not await require_access(interaction):
             return
-        # 乾爹串的內容不能進 /askai 的紀錄（本地與高階都擋）
         if is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)):
             await safe_send_interaction_message(interaction, IN_SPONSOR_THREAD, ephemeral=True)
             return
-        if not hasattr(self, "_location_questions"):
-            self._location_questions = openai_outputs.LocationQuestions()
-        scope: dict[str, Any] = dict(feature=askai_documents.FEATURE, channel_id=interaction.channel_id,
-                                     user_id=interaction.user.id)
-        plan = self._location_questions.plan(
-            question, premium, attachments=(image,) if image is not None else (), **scope)
+        refusal = _image_refusal(image) if image is not None else None
+        if refusal:
+            await safe_send_interaction_message(interaction, refusal, ephemeral=True)
+            return
+        # 表單送出時已先回覆 Discord。首次提問同樣不能等分類跑完才確認收件。
+        if draft is None:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        elif not await self._allow_output(interaction, premium):
+            await safe_send_interaction_message(interaction, "模型、權限或頻道已變更，請重新使用 /askai。", ephemeral=True)
+            return
+        model, note = _premium_model(interaction.user, premium)
+        ref = f"ask-{interaction.id}"
+        original = question
+        if supplement:
+            question = f"{original}\n補充：{supplement}"
+        plan = await self.decide_output(
+            question, model, attachments=(image,) if image is not None else (), user=interaction.user,
+            guild=interaction.guild, feature=askai_documents.FEATURE, ref=ref, budget=draft,
+            authorize=functools.partial(self._allow_output, interaction, model),
+            notify=functools.partial(_tell_askai_privately, interaction, trace_id=ref))
         if plan:
-            if not is_sponsor(interaction.user):
-                error = "產圖和做檔是乾爹專屬功能。"
-            elif plan.error and not plan.needs_location:
+            if supplement:
+                plan = replace(plan, original=original, supplement=supplement)
+            if plan.error and not plan.clarify:
                 error = plan.error
+            elif not is_sponsor(interaction.user):
+                error = "產圖和做檔是乾爹專屬功能。"
             elif not premium:
                 error = openai_outputs.CHOOSE_MODEL
-            elif premium not in _premium_menu():
+            elif not model or model not in _premium_menu():
                 error = "目前無法使用這個模型，請從 premium 重新選擇。"
             elif not askai_documents.files_postable(interaction):
                 error = "你和機器人都需要能在這裡附加檔案，請換個頻道。"
-            elif plan.needs_location:
-                reply = await safe_send_interaction_message(
-                    interaction, plan.error + " 請在 5 分鐘內於同一頻道再次使用 /askai，選相同的 premium，"
-                    "只填地點（例如台北市）。補上後會使用乾爹額度查詢並製檔。", ephemeral=True)
-                if reply is not None:
-                    self._location_questions.remember(plan, **scope)
+            elif plan.clarify:
+                await self._askai_clarify(interaction, plan, image, plan.error)
                 return
             else:
                 error = ""
@@ -1177,23 +1222,20 @@ class LLMCommands(commands.Cog):
                 await safe_send_interaction_message(interaction, error, ephemeral=True)
                 return
             question = plan.question
+        elif draft is not None:
+            await safe_send_interaction_message(
+                interaction, "這次補充已不屬於附件製作，未送出。一般問答請另開 /askai。", ephemeral=True)
+            return
         else:
             logger.info("收到 /askai：user=%s premium=%r question=%s", interaction.user, premium, question[:200])
-        # 附圖選項的格式模型看不懂：只對本人回一句就結束，不進隊伍（檢索、網搜一次都不跑）
-        refusal = _image_refusal(image) if image is not None else None
-        if refusal:
-            await safe_send_interaction_message(interaction, refusal, ephemeral=True)
-            return
 
         self._ensure_askai_worker()
-
-        model, note = _premium_model(interaction.user, premium)
         queue = ASKAI_PREMIUM_QUEUE if model else ASKAI_QUEUE
         loop = asyncio.get_running_loop()
         completion = loop.create_future()
         cancel_event = asyncio.Event()
         queue_item = _AskaiQueueItem(interaction, question, image, completion, cancel_event, model, note,
-                                     attachment=plan is not None)
+                                     plan=plan)
 
         # 顯示排隊狀態（put 之前，pending 裡的都是排在前面的）
         pending = queue.pending_summaries()
@@ -1239,13 +1281,13 @@ class LLMCommands(commands.Cog):
                         completion.set_result("cancelled")
                     continue
                 if item.attachment and item.interaction.is_expired():
-                    await _tell_askai_privately(item.interaction, ["排隊時互動已逾期，沒有製作附件或扣款，請重新送出。"],
+                    await _tell_askai_privately(item.interaction, ["排隊時互動已逾期，沒有製作附件，請重新送出。"],
                                                 str(item.interaction.id))
                     if not completion.done():
                         completion.set_result("expired")
                     continue
                 await self._handle_askai_request(item.interaction, item.question, item.image, cancel_event,
-                                                 model=item.model, note=item.note)
+                                                 model=item.model, note=item.note, plan=item.plan)
                 if not completion.done():
                     if cancel_event.is_set():
                         completion.set_result("cancelled")
@@ -1327,7 +1369,7 @@ class LLMCommands(commands.Cog):
                 await notify(notes)
         if decision.resume and prior is not None:
             question = f"{prior.question}\n地點：{question.strip()}"
-        plan = openai_outputs.checked_plan(question, model, decision, attachments=attachments)
+        plan = openai_outputs.plan_output(question, model, decision, attachments=attachments)
         logger.info("需求判斷 feature=%s task=%s check=%s identify=%s attachments=%d paid=%s",
                     feature, decision.task, decision.check, decision.identify, len(attachments), bool(notes))
         if plan is not None:
@@ -1341,6 +1383,7 @@ class LLMCommands(commands.Cog):
         """明確的 GPT 圖片或 Office 交給單次原生工具。查證、PDF 撰稿與 Claude 開單沿用 Hermes。"""
         delivery = openai_outputs.OutputDelivery
         model = plan.model
+        askai = feature == askai_documents.FEATURE
         if plan.error or not model:
             return delivery(private=[plan.error or openai_outputs.CHOOSE_MODEL])
         if (feature not in (askai_documents.FEATURE, "sponsor_chat") or not await authorize()
@@ -1382,10 +1425,10 @@ class LLMCommands(commands.Cog):
                 return delivery(private=["GPT 的附件功能目前無法使用，請檢查模型、權限和開關。"])
             if reference is not None:
                 if plan.fmt not in openai_outputs.IMAGE_FORMATS or not offer.price.image_input:
-                    return delivery(private=["無法確認圖片格式或圖片輸入單價，這次沒有扣款。"])
+                    return delivery(private=["無法確認圖片格式或圖片輸入單價，這次製作沒有扣款。"])
                 prepared = await openai_images.load_reference(reference)
                 if not prepared:
-                    return delivery(private=["無法讀取參考圖，這次沒有扣款。" + openai_images.REFERENCE_RULE])
+                    return delivery(private=["無法讀取參考圖，這次製作沒有扣款。" + openai_images.REFERENCE_RULE])
                 if not await authorize():
                     return delivery(private=["資格或模型已變更，這次沒有送出。"])
             if plan.fmt == "pdf" and not await asyncio.to_thread(pdf_document.ready):
@@ -1439,38 +1482,48 @@ class LLMCommands(commands.Cog):
             evidence = await self._document_search(
                 plan, web, call, trace_id, cancel_event, deadline, permit_order, queries=queries)
             if evidence.error or not await permit_order():
-                return stopped(evidence.error or "模型或權限已變更，已停止製檔。")
+                return replace(stopped(evidence.error or "模型或權限已變更，已停止製檔。"),
+                               clarify=askai and evidence.clarify)
             first = None
-        runner, result = first or await confirm()
+        # 查證後已有核對過的摘錄。資料齊全時直接做一份，避免另付一輪文字確認費。
+        if first is None and (doc_tools or plan.fmt == "pdf"):
+            first = await confirm()
         private = notice_lines(call.notices, user.id)
         if evidence.excerpts and call.spent_usd:
-            private.append(f"查證與確認製檔使用乾爹額度 US${call.spent_usd:.4f}。")
+            private.append(f"查證與製檔準備使用乾爹額度 US${call.spent_usd:.4f}。")
         elif offer and call.spent_usd:
             work = "撰稿" if offer.fmt == "pdf" else "確認需求"
             private.append(f"GPT {work}使用乾爹額度 US${call.spent_usd:.4f}。")
-        if result is None or (cancel_event and cancel_event.is_set()):
+        if cancel_event and cancel_event.is_set():
             return delivery(private=private)
-        failure = local_reason(result, model=model)
-        if failure:
-            private.append(failure)
-        if doc_tools:
-            notes = [document_note(order) for order in docs.orders if not order.desk_called]
-            if docs.orders:
-                public = "已收到製作需求。" + "".join(f"\n-# {line}" for line in notes)
-            else:
+        draft = ""
+        if first is not None:
+            runner, result = first
+            if result is None:
+                return delivery(private=private)
+            failure = local_reason(result, model=model)
+            if failure:
+                private.append(failure)
+            if doc_tools:
+                notes = [document_note(order) for order in docs.orders if not order.desk_called]
                 public = "這次沒有製作附件。"
-            return delivery(public, private)
-        if not offer or result.error_kind or not runner.accepted:
-            if not failure:
-                private.append("GPT 沒有確認製作，請在同一則訊息清楚寫明要製作的格式與內容。")
+                if docs.orders:
+                    public = "已收到製作需求。" + "".join(f"\n-# {line}" for line in notes)
+                return delivery(public, private)
+            if result.error_kind or not runner.accepted:
+                if not failure:
+                    private.append("GPT 未提供可製作的內容，已停止，沒有送出製檔請求。")
+                return delivery(private=private)
+            draft = runner.draft
+        if not offer:
             return delivery(private=private)
         if on_dispatch is not None:
             await on_dispatch()
         # 文件可加本題查證的摘錄，模型不能指定圖片來源、收件人或工作區。
         generated = await openai_outputs.generate(
             offer, audience=audience, premium=model, user_id=user.id, ref=ref, feature=feature,
-            prompt=plan.question, draft=runner.draft, limit=limit, authorize=permit_order, reference=prepared,
-            evidence=evidence)
+            prompt=plan.question, draft=draft, limit=limit, authorize=permit_order, reference=prepared,
+            evidence=evidence, identify=plan.identify)
         output = generated.output
         file = DocFile(plan.fmt, output.filename, output.data) if output else None
         return delivery(f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else "",
@@ -1509,11 +1562,7 @@ class LLMCommands(commands.Cog):
                             reference: discord.Attachment | None = None):
         """先檢查本人與頻道，只有完成的附件或做檔通知公開，預扣和個人訊息另送。"""
         async def authorize():
-            member = await resolve_member(interaction.guild, interaction.user.id)
-            return (is_sponsor(member) and plan.model in _premium_menu()
-                    and not (cancel_event and cancel_event.is_set())
-                    and askai_documents.files_postable(interaction)
-                    and not is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)))
+            return not (cancel_event and cancel_event.is_set()) and await self._allow_output(interaction, plan.model)
 
         if plan.error or not plan.model or not await authorize():
             why = plan.error or (openai_outputs.CHOOSE_MODEL if not plan.model else "模型、權限或頻道已變更，未送出。")
@@ -1523,6 +1572,8 @@ class LLMCommands(commands.Cog):
         status = "正在查詢並核對資料，最多補查兩輪…" if plan.needs_search else "正在確認這次要製作的內容…"
         if plan.auto_search:
             status = "正在確認製檔內容，必要時會查詢公開資料，最多補查兩輪…"
+        elif plan.fmt in openai_outputs.IMAGE_FORMATS:
+            status = "正在準備產生一張圖片…"
         thinking = await interaction.followup.send(status, view=view, ephemeral=True, wait=True)
 
         async def dispatched():
@@ -1543,8 +1594,11 @@ class LLMCommands(commands.Cog):
                 await askai_documents.deliver_output(interaction, made.public, made.private, made.file)
             else:
                 private.extend(made.private)
-                if made.public and not (cancel_event and cancel_event.is_set()):
-                    await send_followup_in_parts(interaction, made.public, sent=sent)
+                if not (cancel_event and cancel_event.is_set()):
+                    if made.public:
+                        await send_followup_in_parts(interaction, made.public, sent=sent)
+                    elif made.clarify and private and not interaction.is_expired() and await authorize():
+                        await self._askai_clarify(interaction, plan, reference, private.pop())
         except asyncio.CancelledError:
             stopping = True
             raise
@@ -1570,6 +1624,7 @@ class LLMCommands(commands.Cog):
         *,
         model: str | None = None,
         note: str | None = None,
+        plan: openai_outputs.OutputPlan | None = None,
     ):
         """處理一次 /askai（在排隊工作者裡執行）：收集上下文 → 生成 → 記錄 → 送出。
 
@@ -1581,7 +1636,7 @@ class LLMCommands(commands.Cog):
         # trace_id 串接所有 askai log（discord_bot.log / askai_prompt.txt /
         # askai_response_history.jsonl / llm_anomaly.log）— 出錯時複製此 ID 即可一次定位
         trace_id = f"ask-{str(interaction.user.id)[-4:]}-{int(time.time() * 1000)}"
-        if plan := openai_outputs.plan_output(question, model, attachments=(image,) if image is not None else ()):
+        if plan is not None:
             await self._serve_output(interaction, plan, cancel_event, trace_id=trace_id, reference=image)
             return
         logger.info("askai 開始 trace=%s user_id=%s q=%r", trace_id, interaction.user.id, question[:30])

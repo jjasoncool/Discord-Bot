@@ -1925,10 +1925,17 @@ RULES = [
         allowed={"services/claude_documents.py"},
     ),
     Rule(
-        name="付費附件的語意判斷（只讀本人當次的內容）",
-        pattern=r"\boutput_intent\s*\(",
-        canonical="services.openai_outputs.plan_output（兩個入口共用的格式和內容檢查）",
-        allowed={"utils/output_intent.py", "services/openai_outputs.py"},
+        name="製作附件的語意判斷及複核，正式入口共用同一份權限和代判預算",
+        pattern=r"\boutput_intent\.classify\s*\(",
+        canonical="commands.llm_commands.LLMCommands.decide_output",
+        # 本地評估須直接呼叫同一份分類器，不提供代判回呼，也不能建立製作計畫。
+        allowed={"commands/llm_commands.py", "scripts/askai_eval/intent.py"},
+    ),
+    Rule(
+        name="付費附件的製作計畫，兩個入口都要先經過共用判斷",
+        pattern=r"\bplan_output\s*\(",
+        canonical="commands.llm_commands.LLMCommands.decide_output",
+        allowed={"services/openai_outputs.py", "commands/llm_commands.py"},
     ),
     Rule(
         name="將文字稿排成 PDF（嵌入中文字型，不載入外部內容）",
@@ -2621,7 +2628,6 @@ RULES = [
         name="「在問某張圖」的字詞（插話與 /askai 各寫一份時，一邊加了字、另一邊照舊，同一句話一邊收別人的圖一邊不收）",
         finder=_find_picture_question_words,
         canonical="llm.preprocess.chat_line.asks_about_a_picture(text)",
-        # 產圖只判斷是否要求製作新附件，不能據此擷取頻道裡的圖片。
         allowed={"llm/preprocess/chat_line.py", "utils/output_intent.py"},
     ),
     Rule(
