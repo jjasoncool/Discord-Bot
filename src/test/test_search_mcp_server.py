@@ -44,7 +44,7 @@ import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔
 from llm import mcp_server  # noqa: E402
 from services.search import SOURCES, DocumentNotFound  # noqa: E402
 from services.search.text import html_to_text, normalize, page_text  # noqa: E402
-from llm.retrievers.web import WebResult, WebRetrievalOutcome  # noqa: E402
+from llm.retrievers.web import WebResult, WebRetrievalOutcome, WebSearchTools  # noqa: E402
 from llm.retrievers.intel import client as intel_client  # noqa: E402
 from llm.retrievers.web import searxng  # noqa: E402
 from llm.retrievers.web.tools import web_call  # noqa: E402
@@ -221,6 +221,55 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(intel_client, "_clock", lambda: bot_now), \
                 mock.patch.object(mcp_server, "_clock", lambda: mcp_now):
             yield searched, relays
+
+    async def test_only_the_bot_can_request_images_and_never_authorizes_a_fallback(self):
+        reply, queries = await self._internet("海岸", parts=[], kind="images")
+        self.assertIn("error", reply)
+        self.assertFalse(queries)
+        with mock.patch.object(mcp_server, "_bot_search", wraps=mcp_server._bot_search) as receive:
+            outcome, searched, relays = await self._bot_search("海岸", kind="images", ticket="unused", broken=True,
+                                                               engines="yahoo", categories="news")
+        call = receive.await_args.args[2]
+        self.assertEqual((call["browser"], call["ticket"], call["fallback"]), (False, "", False))
+        self.assertEqual(searched, [("海岸", {"categories": "images", "time_range": None, "language": None, "engines": None})])
+        self.assertEqual((relays, self.browsed), ([], []))
+        self.assertEqual(outcome.meta["error"], "timeout")
+
+    async def test_image_links_round_trip_with_a_mark_that_older_servers_reject(self):
+        async def search(query, kind, route, record):
+            return await intel_client.remote_search_web(query, kind=kind, server=mcp_server.server, record=record, **route)
+
+        hit = dict(title="海岸", url="https://page.example/a", image_url="https://photo.example/1.jpg",
+                   thumbnail_url="https://photo.example/s.jpg")
+        result = WebRetrievalOutcome([WebResult(**hit, engine="photos", snippet="")], {})
+        tools = WebSearchTools(settings=AskAIWebSettings(), screen=mock.AsyncMock(return_value=None), search=search)
+        with self._bot_side(), mock.patch("llm.retrievers.web.tools.search_web", return_value=result), \
+                mock.patch.object(mcp_server, "_bot_call", wraps=mcp_server._bot_call) as verify:
+            self.assertEqual(await tools.search_images("海岸"), [hit])
+            raw = verify.call_args.args[0][WEB_CALL_META]
+            # 舊版直接驗外層標記，不能把搜圖的關鍵字當一般搜尋送出去。
+            self.assertTrue(mcp_server._mark_problem(raw, "海岸", "images"))
+            self.assertIsNone(mcp_server._mark_problem(raw["images"], "海岸", "images"))
+
+    async def test_image_titles_are_screened_before_ranking_and_limiting_the_reply(self):
+        # 引擎對不存在的主題仍可回滿一頁。先排除離題的，再讓同一張的不同連結只佔一格。
+        def hit(title, name, site="gallery"):
+            return WebResult(title, f"https://{site}.example/page", "", "photos",
+                             image_url=f"https://images.example/{name}")
+
+        query = "ＡＩ 海邊燈塔"
+        unrelated = [hit("海邊", f"other{i}") for i in range(20)]
+        self.assertEqual(mcp_server._matching_images(query, unrelated), [])
+        self.assertEqual(mcp_server._matching_images("！", unrelated), [])
+        album = [hit("AI 海邊燈塔", str(i)) for i in range(20)]
+        cover = hit("海邊燈塔", "cover", "archive")
+        ranked = mcp_server._matching_images(query, [
+            *unrelated, hit("海邊燈塔", "0?utm_source=copy", "repost"), *album, cover,
+        ])
+        self.assertEqual(ranked, [album[0], cover, *album[1:11]])
+        # 一字角色名會和後面的字切成一組，標題確實含完整名字時仍可選。
+        single = hit("椿立繪", "single")
+        self.assertEqual(mcp_server._matching_images("椿", [single]), [single])
 
     async def test_daily_observations_cross_mcp_without_a_browser_or_paid_ticket(self):
         query = "臺北市 2020-01-01 2020-01-02"

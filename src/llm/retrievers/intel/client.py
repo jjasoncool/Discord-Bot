@@ -75,7 +75,7 @@ from mcp.client.client import Client
 from llm.client.tool_calls import ToolArgumentError, ToolRunner, combine_runners, parse_arguments
 from llm.retrievers.web.browser_search import REASON_BLOCKED, REASON_LAYOUT, kind_of
 from llm.retrievers.web.search import DAILY_TEMPERATURE
-from llm.retrievers.web.searxng import WebRetrievalOutcome, service_broken
+from llm.retrievers.web.searxng import IMAGE_SEARCH, WebRetrievalOutcome, service_broken
 from llm.retrievers.web.tools import outcome_from_payload, web_call
 from utils import hot_files, owner_alerts
 from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings
@@ -360,8 +360,8 @@ async def remote_search_web(query: str, *, settings: Any = None, categories: Opt
     intel = intel_settings or AskAIIntelSettings()
     target = server if server is not None else intel.mcp_url
     route = {"categories": categories, "time_range": time_range, "language": language, "engines": engines}
-    if kind == DAILY_TEMPERATURE:
-        # 即使 search-mcp 尚未重啟、不認得觀測路由，也不授權一般搜尋的付費備援。
+    if kind in (DAILY_TEMPERATURE, IMAGE_SEARCH):
+        # 專用來源查不到時，不授權一般搜尋的備援。
         ticket, browser = "", False
     seconds = _WEB_FALLBACK_SECONDS if ticket else search_seconds(settings or AskAIWebSettings())
     if browser and kind_of(route) is not None and switches.current().web_browser_fallback_mode == "on":
@@ -375,6 +375,9 @@ async def remote_search_web(query: str, *, settings: Any = None, categories: Opt
     kind = kind or ("news" if categories == "news" else "general")
     mark = web_call(query, kind, route, key=key, at=int(_clock()), ticket=ticket, reset_blocked=reset_blocked,
                     browser=browser)
+    if kind == IMAGE_SEARCH:
+        # 舊版看到未知種類仍會送一般網搜。包住標記讓它找不到憑證，在出網前拒收。
+        mark = {IMAGE_SEARCH: mark}
     try:
         result = await _call_tool(target, intel, INTERNET_SEARCH_TOOL, {"query": query, "kind": kind},
                                   timeout=seconds, meta={WEB_CALL_META: mark})

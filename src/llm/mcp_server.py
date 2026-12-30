@@ -97,13 +97,15 @@ from mcp.server.transport_security import TransportSecuritySettings
 from llm.client.anthropic_client import ClaudeCallError, ClaudeClient
 from llm.persona.member_names import exported_name_parts, query_names_member, url_names_member
 from llm.retrievers.web import browser_search
-from llm.retrievers.web.searxng import WebRetrievalOutcome, blocked_engines, reset_blocked
+from llm.retrievers.web.searxng import (
+    IMAGE_SEARCH, MAX_IMAGE_RESULTS, WebResult, WebRetrievalOutcome, blocked_engines, merge_results, reset_blocked, url_key,
+)
 from llm.retrievers.web.tools import (
     CLAUDE_WEB_MAX_TOKENS, CLAUDE_WEB_MODEL, CLAUDE_WEB_SYSTEM, CLAUDE_WEB_TOOL, WebFallback, WebSearchTools,
     call_proof, claude_web_outcome, claude_web_query, read_web_call, search_reply, search_with_fallback,
 )
 from services.search import SOURCES, DocumentNotFound, FetchedDoc, IndexTooNew, SearchIndex, default_index
-from services.search.text import page_excerpt, read_page
+from services.search.text import bigram_tokens, normalize, page_excerpt, read_page
 from sys_settings.llm_settings import AskAIWebSettings
 from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER, NotifyServerSettings
 from sys_settings.search_settings import (
@@ -328,11 +330,38 @@ def _bot_call(meta: Mapping[str, Any], query: str, kind: str) -> Optional[dict[s
     if WEB_CALL_META not in meta:
         return None
     mark = meta[WEB_CALL_META]
+    if kind == IMAGE_SEARCH and isinstance(mark, Mapping):
+        mark = mark.get(IMAGE_SEARCH)
     problem = _mark_problem(mark, query, kind)
     if problem:
         logger.warning("internet_search 帶了 bot 的標記但沒過驗證（%s），不查", problem)
         raise ToolError("bot 的網搜標記沒過驗證，這次不查")
     return read_web_call(mark)
+
+
+def _matching_images(query: str, results: list[WebResult]) -> list[WebResult]:
+    """引擎對不存在的名稱也會回滿一頁。標題至少對上一半詞或完整名稱才列候選，優先顯示不同網站。"""
+    subject = normalize(query).casefold()
+    words = set(bigram_tokens(subject))
+    if not words:
+        return []
+    ranked = []
+    for hit in results:
+        if not hit.image_url:
+            continue
+        title = normalize(hit.title).casefold()
+        matches = len(words.intersection(bigram_tokens(title)))
+        if matches * 2 >= len(words) or subject in title:
+            ranked.append((matches, hit))
+    # 同一原圖有多個來源時，留下標題最符合的那頁。同分時保留搜尋排名。
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    first, more = [], []
+    seen = set()
+    for hit in merge_results(hit for _, hit in ranked):
+        site = url_key(hit.url).partition("/")[0]
+        (more if site in seen else first).append(hit)
+        seen.add(site)
+    return (first + more)[:MAX_IMAGE_RESULTS]
 
 
 async def _bot_search(query: str, kind: str, call: dict[str, Any]) -> dict[str, Any]:
@@ -345,6 +374,9 @@ async def _bot_search(query: str, kind: str, call: dict[str, Any]) -> dict[str, 
     record: dict[str, Any] = {}
     outcome = await search_with_fallback(query, kind, call["route"], settings=AskAIWebSettings(), fallback=fallback,
                                          browser=browser_search.search if call["browser"] else None, record=record)
+    if kind == IMAGE_SEARCH:
+        images = _matching_images(query, outcome.results)
+        outcome = WebRetrievalOutcome(images, {**outcome.meta, "result_count": len(images)})
     logger.info("internet_search（bot）kind=%s 結果=%d 直接答案=%d 測站查詢=%s 備援=%s 錯誤=%s",
                 kind, len(outcome.results), len(outcome.answers), outcome.meta.get("codis_status", "-"),
                 record.get("fallback_source") or ("沒查成" if record.get("fallback_reason") else "-"),

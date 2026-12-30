@@ -51,7 +51,7 @@ import aiohttp
 from sys_settings.time_settings import APP_TZ
 from utils.safe_fetch import fetch, public_only_session, read_capped
 
-from .searxng import WebResult, WebRetrievalOutcome, fetch_web_results, merge_results, service_broken, worth_retry
+from .searxng import IMAGE_SEARCH, WebResult, WebRetrievalOutcome, fetch_web_results, merge_results, service_broken, worth_retry
 
 logger = logging.getLogger(__name__)
 
@@ -349,8 +349,10 @@ async def _search(query: str, *, settings: Any, categories: str | None, time_ran
     # 門檻不是 0：news engines 常「只吐 1 筆」，那種半死不活的結果會擋掉補查 → 安靜降級。
     # 只在「沒出錯」時補查：出錯是 SearXNG 本身的問題，馬上換引擎補查也一樣（要不要過幾秒重查由 search_web 照
     # worth_retry 決定）；本來就是通用、不限時的也不補查。
+    # 搜圖就算只有一張也不換通用引擎補，網頁摘要不能當成參考圖。
     narrow = categories is not None or time_range is not None
-    if not narrow or outcome.meta.get("error") is not None or len(outcome.results) >= settings.fallback_min_results:
+    if (not narrow or categories == IMAGE_SEARCH or outcome.meta.get("error") is not None
+            or len(outcome.results) >= settings.fallback_min_results):
         return outcome
 
     log.info(
