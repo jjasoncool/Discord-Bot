@@ -283,7 +283,26 @@ class WebSearchToolsTests(unittest.TestCase):
         params = tool["function"]["parameters"]
         self.assertEqual(tool["function"]["name"], "web_search")
         self.assertEqual(params["required"], ["query"])
-        self.assertEqual(params["properties"]["kind"]["enum"], ["general", "news", "weather", "currency"])
+        self.assertCountEqual(params["properties"]["kind"]["enum"],
+                              ["general", "news", "weather", "currency", "daily_temperature"])
+
+    def test_daily_observations_skip_forecast_browser_and_paid_fallbacks(self):
+        query = "臺北市 2020-01-01 2020-01-02"
+        fallback = mock.AsyncMock()
+        browser = mock.AsyncMock()
+        runner = WebSearchTools(settings=SETTINGS, instructions="", fallback=fallback, browser=browser)
+        measurements = {"station_id": "466920"}
+        results = [WebRetrievalOutcome([], {"daily_temperature": measurements}, ["臺北站"]),
+                   WebRetrievalOutcome([], {"error": "unavailable"})]
+        with mock.patch("llm.retrievers.web.tools.search_daily_temperature", side_effect=results) as daily:
+            args = {"query": query, "kind": "daily_temperature"}
+            self.assertEqual(self.run_tool(runner, args).get("daily_temperature"), measurements)
+            self.assertIn("error", self.run_tool(runner, args))
+            self.assertIn("error", self.run_tool(runner, dict(args, query="Taipei")))
+            self.assertEqual(daily.await_args_list, [mock.call(query)] * 2)
+        self.assertFalse(self.searches)
+        browser.assert_not_awaited()
+        fallback.assert_not_awaited()
 
     def test_rules_come_from_the_default_rules_file(self):
         with open(RULES_FILE, encoding="utf-8") as f:

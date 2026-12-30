@@ -18,7 +18,7 @@ from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention
 from llm.retrievers.context_retriever import OwnExchanges, retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
 from llm.retrievers.intel import FETCH_TOOL, run_with_intel
-from llm.retrievers.intel.client import intel_rules
+from llm.retrievers.intel.client import intel_rules, remote_read_webpage
 from llm.retrievers.images.document_images import DocumentImages
 from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
@@ -39,7 +39,7 @@ from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
 from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
 from llm.persona.member_names import (member_names_from_guild, name_map_lines, query_names_member,
-                                      strip_reply_anchors)
+                                      strip_reply_anchors, url_names_member)
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
 from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_description
@@ -689,7 +689,7 @@ async def _askai_knowledge(question: str, guild, member_names, *, raw: str | Non
                                                        with_history=True, log=logger)
 
 
-def _member_name_screen(guild, user_ids):
+def _member_name_screen(guild, user_ids, *, webpage=False):
     """網搜查詢字的名字檢查（給 `WebSearchTools` 與關鍵字模式）：查詢字有群友名字或識別碼回原因。名字是全伺服器成員的
     Discord 名字，加上這幾個人（發問者與問題裡點名的人）自介、印象裡的暱稱，跟插話同一份；第一次檢查時才取、取一次。
     不在伺服器裡（沒有成員名單）回 None、不檢查。"""
@@ -702,7 +702,7 @@ def _member_name_screen(guild, user_ids):
         nonlocal parts
         if parts is None:
             parts = list(await name_parts_for(guild, ids))
-        return query_names_member(query, parts)
+        return url_names_member(query, parts) if webpage else query_names_member(query, parts)
 
     return screen
 
@@ -1518,13 +1518,31 @@ class LLMCommands(commands.Cog):
 
         if plan.needs_search or queries is not None:
             needs_web = True
-            web = _web_tools(guild, user.id, extract_mentioned_user_ids(plan.question), model, ref,
+            mentions = extract_mentioned_user_ids(plan.question)
+            web = _web_tools(guild, user.id, mentions, model, ref,
                              allowed=allowed, allow_paid=True, document=True)
             if web is None:
                 return stopped("這份文件需要查詢公開資料，目前未開放網路搜尋。未製檔。")
 
+            screen_url = _member_name_screen(guild, [user.id, *mentions], webpage=True)
+
+            async def read_page(url):
+                if screen_url is None or await screen_url(url):
+                    return None
+                if READ_WEBPAGE_TOOL not in tool_access.allowed_tools(feature, _tool_audience(user)):
+                    return None
+                if not await permit_order():
+                    raise openai_outputs.DocumentSearchStopped("查詢已取消或權限變更，未製檔。")
+                page = await remote_read_webpage(url)
+                if READ_WEBPAGE_TOOL not in tool_access.allowed_tools(feature, _tool_audience(user)):
+                    return None
+                if page and isinstance(page.get("url"), str) and not await screen_url(page["url"]):
+                    return page
+                return None
+
             evidence = await self._document_search(
-                plan, web, call, trace_id, cancel_event, deadline, permit_order, queries=queries)
+                plan, web, call, trace_id, cancel_event, deadline, permit_order, queries=queries,
+                read_page=read_page if READ_WEBPAGE_TOOL in allowed else None)
             if evidence.error or not await permit_order():
                 return replace(stopped(evidence.error or "模型或權限已變更，已停止製檔。"),
                                clarify=askai and evidence.clarify)
@@ -1583,7 +1601,8 @@ class LLMCommands(commands.Cog):
         return delivery(f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else "",
                         [*private, *generated.private], file)
 
-    async def _document_search(self, plan, web, call, trace_id, cancel_event, deadline, authorize, *, queries=None):
+    async def _document_search(self, plan, web, call, trace_id, cancel_event, deadline, authorize, *,
+                               queries=None, read_page=None):
         """規劃及核對沿用本人選的 Hermes 模型，這幾輪沒有任何模型可呼叫的工具或製檔權限。"""
         stopped = openai_outputs.DocumentSearchStopped
 
@@ -1608,7 +1627,11 @@ class LLMCommands(commands.Cog):
             return await authorize()
 
         try:
-            return await openai_outputs.search_document(plan, web=web, ask=ask, authorize=permitted, queries=queries)
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                return await openai_outputs.search_document(
+                    plan, web=web, ask=ask, authorize=permitted, queries=queries, read_page=read_page)
+        except TimeoutError:
+            return openai_outputs.DocumentEvidence(error="查證已超過本題時間，未製檔。")
         except stopped as exc:
             return openai_outputs.DocumentEvidence(error=str(exc))
 

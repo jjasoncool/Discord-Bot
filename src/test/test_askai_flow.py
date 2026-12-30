@@ -2328,6 +2328,20 @@ class AskaiDocumentSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({"make_document"}, spec.tool_names)
         return h
 
+    async def test_claude_hands_only_the_confirmed_station_report_to_the_document_tool(self):
+        query = {"kind": "daily_temperature", "query": "臺北市 2020-01-01 2020-01-02"}
+        report = dict(place="臺北市", station="臺北", station_id="466920", unit="°C",
+                      start="2020-01-01", end="2020-01-02", values={"2020-01-01": 9.5, "2020-01-02": 11.7})
+        ready = dict(ready=True, station_id="466920", start=report["start"], end=report["end"])
+        proposal = json.dumps({"action": "search", "queries": [query]})
+        result = WebRetrievalOutcome([], {"daily_temperature": report})
+        h = await self._run([result], [ready], question="台北市 2020 年 1/1 到 1/2 的日均溫 Excel",
+                            content="臺北站日均溫 1/1 9.5、1/2 11.7", auto_search=True, first_reply=proposal)
+        self.assertEqual(["提出查詢", "搜尋", "核對", "製檔"], h.steps)
+        self.assertIn("2020-01-01 9.5", h.jobs.specs[-1].input)
+        self.assertIn("2020-01-02 11.7", h.jobs.specs[-1].input)
+        self.assertIn("466920", h.orders.opened[0].markdown)
+
     async def test_the_first_file_job_can_request_search_without_a_second_planning_charge(self):
         version = "鳴潮測試版更新公告，新增活動海岸探索"
         url = "https://game.example/version"

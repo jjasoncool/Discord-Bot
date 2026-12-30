@@ -14,6 +14,7 @@
 算不算壞了（`ServiceBrokenTests`，含全文引擎只剩 Yahoo 時）、擋直接呼叫 `fetch_web_results` 與擋 bot 端在自己行程查
 （`search_web`、沒給 `search=` 的 `WebSearchTools`）的兩個守衛。
 `fetch_web_results` 是假的，不打 SearXNG。
+逐日均溫（`search_daily_temperature`）用假的 CODiS 測站清單和報表，核對查詢範圍、站號與缺值，當日不報整日均溫。
 
 瀏覽器備援（`llm/retrievers/web/browser_search.py`）也在這個檔，守的底線：
   - 結果頁的選擇器對得上實際存下的頁面結構；連結還原成真正的網址，還原不了、不是網頁、指回引擎自己的不收
@@ -31,7 +32,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -77,6 +78,100 @@ def hit(n, prefix="a", date=None):
 def outcome(results, error=None, answers=()):
     return WebRetrievalOutcome(results=list(results), meta={"result_count": len(results), "error": error},
                                answers=list(answers))
+
+
+class DailyTemperatureTests(unittest.IsolatedAsyncioTestCase):
+    """同一縣市有多個測站，只有正確那站的完整日平均能進入答案與製檔資料。"""
+
+    def setUp(self):
+        clock = self.enterContext(mock.patch.object(web_search_module, "datetime"))
+        clock.now.return_value = datetime(2026, 12, 30, 11, tzinfo=APP_TZ)
+        self.open = self.enterContext(mock.patch.object(web_search_module, "public_only_session"))
+        self.session = mock.MagicMock(spec=aiohttp.ClientSession)
+        self.open.return_value.__aenter__.return_value = self.session
+        self.station = {"stationName": "臺北", "stationID": "466920", "countryName": "臺北市",
+                        "stationStartDate": "1896-01-01", "stationEndDate": ""}
+        self.stations = [dict(self.station, stationName="鞍部", stationID="466910"), self.station]
+        self.listing = {"code": 200, "data": [{"stationAttribute": "cwb", "item": self.stations}]}
+        self.rows = [{"DataDate": f"2026-12-{day}T00:00:00", "AirTemperature": {"Mean": 17.1, "Maximum": 25}}
+                     for day in (28, 29, 30)]
+        self.report = {"code": 200, "metadata": {"timezone": "+08:00"},
+                       "data": [{"StationID": "466920", "dts": self.rows}]}
+        self.post = self.session.post.return_value
+        self.get = self.session.get.return_value
+        self.get.__aenter__.return_value = self.response(self.listing)
+        self.post.__aenter__.return_value = self.response(self.report)
+
+    @staticmethod
+    def response(payload, status=200):
+        async def chunks(size):
+            yield payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+        return SimpleNamespace(status=status, headers={}, content_type="application/json",
+                               content=SimpleNamespace(iter_chunked=chunks))
+
+    async def test_uses_the_unique_named_station_and_only_completed_days(self):
+        result = await web_search_module.search_daily_temperature("Taipei 2026-12-29 2026-12-30")
+        self.assertEqual(result.meta["daily_temperature"], {
+            "place": "臺北市", "station": "臺北", "station_id": "466920", "start": "2026-12-29",
+            "end": "2026-12-30", "unit": "°C", "values": {"2026-12-29": 17.1},
+        })
+        self.assertIn("臺北站（466920）", result.answers[0])
+        self.assertIn("2026-12-30 尚未結束", result.answers[0])
+        self.assertNotIn("2026-12-28", result.answers[0])
+        self.assertEqual(self.session.get.call_args.args, ("https://codis.cwa.gov.tw/api/station_list",))
+        self.assertIs(self.session.get.call_args.kwargs["allow_redirects"], False)
+        self.session.post.assert_called_once_with("https://codis.cwa.gov.tw/api/station", timeout=mock.ANY,
+                                                 allow_redirects=False, data={
+                                                     "type": "report_month", "stn_type": "cwb", "stn_ID": "466920",
+                                                     "date": "2026-12", "start": "2026-12-29T00:00:00",
+                                                     "end": "2026-12-29T00:00:00"})
+
+    async def test_period_requires_one_place_and_up_to_31_calendar_days(self):
+        for place in ("台北", "臺北市", "台北市", "TAIPEI"):
+            self.assertEqual(web_search_module.daily_period(f"{place} 2026-11-30 2026-12-30"),
+                             ("臺北市", date(2026, 11, 30), date(2026, 12, 30)))
+        for query in ("2026-12-21 2026-12-30", "臺北 2026-11-29 2026-12-30", "台北 2026-12-28 2026-12-31",
+                      "台北 2026-12-29 2026-12-21", "台北 2026-02-29 2026-03-01", "台北 20261221 20261230",
+                      "466920 2026-12-21 2026-12-30", "台北 附言 2026-12-21 2026-12-30", "台北 2026-12-30 2026-12-30"):
+            self.assertFalse((await web_search_module.search_daily_temperature(query)).answers, query)
+        self.open.assert_not_called()
+
+    async def test_city_needs_its_own_station_and_ambiguous_names_are_not_guessed(self):
+        for place in ("台北縣", "新北市", "台中市"):
+            self.assertFalse((await web_search_module.search_daily_temperature(f"{place} 2026-12-28 2026-12-29")).answers)
+        self.stations.append(dict(self.station, stationID="466921"))
+        self.assertFalse((await web_search_module.search_daily_temperature("台北 2026-12-28 2026-12-29")).answers)
+        self.session.post.assert_not_called()
+
+    async def test_missing_and_flagged_values_stay_missing_and_zero_is_valid(self):
+        self.rows.clear()
+        for day, mean, flag in ((21, -99.7, 0), (22, 17.3, 1), (23, None, 0), (24, True, 0),
+                                (25, 0, 0), (26, -3, None)):
+            self.rows.append({"DataDate": f"2026-12-{day}T00:00:00", "AirTemperature": {"Mean": mean, "Meanf": flag}})
+        result = await web_search_module.search_daily_temperature("台北 2026-12-21 2026-12-27")
+        self.assertEqual(result.meta["daily_temperature"]["values"], {"2026-12-25": 0, "2026-12-26": -3})
+        self.assertEqual(result.answers[0].count("缺值"), 5)
+
+    async def test_station_mismatch_wrong_zone_duplicate_rows_and_invalid_responses_fail_closed(self):
+        report = self.report["data"][0]
+        for payload in (dict(self.report, data=[dict(report, StationID="466910")]),
+                        dict(self.report, metadata={"timezone": "+00:00"}),
+                        dict(self.report, data=[dict(report, dts=2 * self.rows)]),
+                        dict(self.report, data=[]), b"bad", b" " * (512 * 1024) + json.dumps(self.report).encode()):
+            self.post.__aenter__.return_value = self.response(payload)
+            result = await web_search_module.search_daily_temperature("台北 2026-12-28 2026-12-29")
+            self.assertNotIn("daily_temperature", result.meta)
+            self.assertFalse(result.answers)
+        self.post.__aenter__.return_value = self.response(self.report, status=302)
+        self.assertFalse((await web_search_module.search_daily_temperature("台北 2026-12-28 2026-12-29")).answers)
+
+    async def test_timeout_is_empty_but_cancellation_propagates(self):
+        self.post.__aenter__.side_effect = TimeoutError
+        self.assertFalse((await web_search_module.search_daily_temperature("台北 2026-12-28 2026-12-29")).answers)
+        self.post.__aenter__.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await web_search_module.search_daily_temperature("台北 2026-12-28 2026-12-29")
 
 
 class SearchWebTests(unittest.IsolatedAsyncioTestCase):

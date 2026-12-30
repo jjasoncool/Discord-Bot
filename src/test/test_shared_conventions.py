@@ -2233,6 +2233,12 @@ RULES = [
         allowed={"telegram_scraper/media_download.py"},
     ),
     Rule(
+        name="中央氣象署測站日報（查詢與製檔共用站名、單位和缺測規則）",
+        finder=_string_mentions("codis.cwa.gov.tw", "report_month"),
+        canonical="llm.retrievers.web.search.search_daily_temperature（經由網路搜尋工具）",
+        allowed={"llm/retrievers/web/search.py"},
+    ),
+    Rule(
         name="讀外人寫的網頁：標頭、大小上限、時限、解碼與抽內文（讀網頁工具與夜間核對網頁佐證各寫一份時，Hermes 讀得到的引文程式對不上）",
         pattern=r"\bpage_text\b|\bPAGE_ACCEPT\b|\bwebpage_(?:max_bytes|timeout_seconds|read_timeout_seconds)\b",
         canonical="services.search.text.read_page(session, url) → WebPage（session 用 utils.safe_fetch.public_only_session()）",

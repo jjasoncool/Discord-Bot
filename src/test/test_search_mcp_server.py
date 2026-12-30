@@ -222,6 +222,19 @@ class McpServerTests(SearchIndexTestBase, unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(mcp_server, "_clock", lambda: mcp_now):
             yield searched, relays
 
+    async def test_daily_observations_cross_mcp_without_a_browser_or_paid_ticket(self):
+        query = "臺北市 2020-01-01 2020-01-02"
+        data = {"station_id": "466920", "values": {"2020-01-01": 13.1}}
+        sample = WebRetrievalOutcome([], {"daily_temperature": data}, ["臺北站"])
+        with mock.patch("llm.retrievers.web.tools.search_daily_temperature", return_value=sample) as daily, \
+                mock.patch.object(mcp_server, "_bot_search", wraps=mcp_server._bot_search) as receive:
+            outcome, searches, relays = await self._bot_search(query, kind="daily_temperature", ticket="unused")
+        self.assertFalse(receive.await_args.args[2]["browser"])
+        self.assertEqual(([], []), (searches, relays))
+        self.assertEqual(outcome.meta["daily_temperature"], data)
+        self.assertEqual(outcome.answers, ["臺北站"])
+        daily.assert_awaited_once_with(query)
+
     async def _bot_search(self, query="輝達 財報", *, broken=False, empty=False, claude=None, bot_key=KEY, mcp_key=KEY,
                           bot_now=NOW, mcp_now=NOW, **kwargs):
         """bot 那一頭（`remote_search_web`）連這個行程裡的 server。回（結果, SearXNG 收到的, 轉送收到的）。"""
@@ -827,7 +840,7 @@ class FakeSession:
 
 
 class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
-    """讀網頁（`read_webpage`）：只走 safe_fetch 與 public_only_session、只讀網頁與純文字、內文截到設定的上限。"""
+    """讀網頁（`read_webpage`）：只走 safe_fetch 與 public_only_session。表格按列保留，不用截斷的數字當佐證。"""
 
     def setUp(self):
         self.fetched = []
@@ -857,7 +870,7 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
             page = await self.read("https://gamer.com.tw/r")   # 會轉址：回的網址要是 setUp 裡的 final_url
         self.assertEqual((page["url"], page["title"], page["truncated"]),
                          ("https://forum.gamer.com.tw/C.php?bsn=74934&snA=1", "鳴潮 3.8 版本 前瞻", False))
-        self.assertEqual(page["text"], "3.8 版本前瞻\n2026-11-20\n新角色 莉莉 登場\n卡池\n11/20")
+        self.assertEqual(page["text"], "3.8 版本前瞻\n2026-11-20\n新角色 莉莉 登場\n|卡池|11/20|")
         ((session, url, kwargs),) = self.fetched
         self.assertIs(session, self.session, "連線用 public_only_session 開的")
         self.assertEqual(url, "https://gamer.com.tw/r")
@@ -919,6 +932,62 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
             page = await self.read()
         self.assertEqual((page["text"], page["truncated"]), ("字" * 10, True))
 
+    async def test_html_table_preserves_columns_and_omits_hidden_controls(self):
+        html = ("<main>逐日觀測<table><tr><th>日期</th><th>均溫<br>°C</th><th>說明</th></tr>"
+                "<tr><td>12/21</td><td>1<b>8</b>.5<script>假資料</script></td><td></td></tr>"
+                "<tr><td>12/22</td><td><button>9</button></td><td>缺值|待補</td></tr></table></main>")
+        self.reply = Fetched(html.encode(), content_type="text/html")
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            page = await self.read()
+        self.assertEqual(page["text"], "逐日觀測\n|日期|均溫 °C|說明|\n|12/21|18.5||\n|12/22||缺值｜待補|")
+
+    async def test_csv_uses_the_same_rows_for_quoted_cells_and_local_encodings(self):
+        data = '日期,均溫,說明\r\n12/21,18.5,"早,晚\r\n有雨"\r\n12/22,,無\r\n'
+        for media, charset in (("text/csv", "utf-8-sig"), ("text/csv", "utf-16"),
+                               ("application/csv; charset=Big5", "big5")):
+            self.reply = Fetched(data.encode(charset), content_type=media)
+            with self.subTest(media=media), self.assertLogs(mcp_server.logger, "INFO"):
+                page = await self.read()
+                self.assertEqual(page["text"], "|日期|均溫|說明|\n|12/21|18.5|早,晚 有雨|\n|12/22||無|")
+                self.assertFalse(page["truncated"])
+
+    async def test_csv_does_not_follow_links_or_guess_bad_records(self):
+        self.reply = Fetched(b'1,"=HYPERLINK(""https://example.org"")"', content_type="text/csv")
+        with self.assertLogs(mcp_server.logger, "INFO"):
+            page = await self.read("https://example.com/test.csv")
+        self.assertEqual(page["text"], '|1|=HYPERLINK("https://example.org")|')
+        self.assertEqual(len(self.fetched), 1, "儲存格的公式只保留文字，不另開網址")
+        for data in (b'1,2\n3,"4', b"1,2\x00,3", b"x" * 200_000):
+            with self.subTest(size=len(data)):
+                self.assertEqual(page_text(data, "text/csv"), ("", ""))
+        self.reply = Fetched(b"1,2", content_type="application/octet-stream")
+        with self.assertRaises(ToolError):
+            await self.read("https://example.com/test.csv")
+
+    def test_html_spans_do_not_duplicate_values_or_alter_article_indexing(self):
+        html = '<table><tr><td colspan="999999999">說明</td><td>12</td></tr></table>'
+        self.assertEqual(page_text(html.encode())[1], "|說明（合併格）|12|")
+        self.assertEqual(html_to_text(html), "說明12")
+
+    async def test_character_limit_never_shortens_a_number_in_the_last_row(self):
+        self.reply = Fetched(b"x,t\n1,10\n2,19.5", content_type="text/csv")
+        complete = "|x|t|\n|1|10|"
+        for limit in (len(complete), len(complete) + 6):
+            with self.subTest(limit=limit), mock.patch.object(mcp_server, "SEARCH_SETTINGS",
+                    SearchSettings(webpage_max_chars=limit)), self.assertLogs(mcp_server.logger, "INFO"):
+                page = await self.read()
+                self.assertEqual((page["text"], page["truncated"]), (complete, True))
+
+    async def test_byte_limit_rejects_partial_rows_even_when_text_is_short(self):
+        # 網頁解析器會自動補齊缺的結尾。CSV 引號內也可以換行，不能只憑換行認定已讀完整列。
+        for media, data in (("text/html", b"<table><tr><td>x</td><td>t</td></tr><tr><td>1</td><td>19."),
+                            ("text/csv", b"x,t\n1,19."), ("text/csv", b'x,t\n1,"19\n.')):
+            self.reply = Fetched(data, content_type=media)
+            with self.subTest(data=data), mock.patch.object(mcp_server, "SEARCH_SETTINGS",
+                    SearchSettings(webpage_max_bytes=len(data))), self.assertLogs(mcp_server.logger, "INFO"):
+                page = await self.read()
+                self.assertEqual((page["text"], page["truncated"]), ("|x|t|", True))
+
     async def test_member_names_in_the_url_are_recorded_or_blocked(self):
         with self.assertLogs(mcp_server.logger, "INFO") as logs:
             await self.read("https://example.com/search?q=%E5%B0%8F%E4%B9%99")     # 小乙，百分比編碼
@@ -956,11 +1025,11 @@ class ReadWebpageTests(unittest.IsolatedAsyncioTestCase):
         assert_only_in_debug(self, logs.records, ["secret.example"], summary="讀不到")
 
 
-#: 維基的 `action=parse` 回的條目 HTML：樣式要拿掉、資訊框的格子各一行
+#: 維基的 `action=parse` 回的條目 HTML：樣式要拿掉、資訊框保留欄位對應
 ARTICLE = ('<div class="mw-content-ltr mw-parser-output" lang="zh-Hant-TW"><style>.infobox{color:red}</style>'
            '<table class="infobox"><tr><th>開發商</th><td>庫洛遊戲</td></tr></table>\n'
            '<p><b>鳴潮</b>是一款開放世界動作遊戲。</p>\n<h2>角色</h2><p>漂泊者是主角。</p></div>')
-ARTICLE_TEXT = "開發商\n庫洛遊戲\n鳴潮是一款開放世界動作遊戲。\n角色\n漂泊者是主角。"
+ARTICLE_TEXT = "|開發商|庫洛遊戲|\n鳴潮是一款開放世界動作遊戲。\n角色\n漂泊者是主角。"
 CONTACT = "https://github.com/jjasoncool/"
 
 

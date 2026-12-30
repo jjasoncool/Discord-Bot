@@ -74,13 +74,15 @@ from mcp.client.client import Client
 
 from llm.client.tool_calls import ToolArgumentError, ToolRunner, combine_runners, parse_arguments
 from llm.retrievers.web.browser_search import REASON_BLOCKED, REASON_LAYOUT, kind_of
+from llm.retrievers.web.search import DAILY_TEMPERATURE
 from llm.retrievers.web.searxng import WebRetrievalOutcome, service_broken
 from llm.retrievers.web.tools import outcome_from_payload, web_call
 from utils import hot_files, owner_alerts
 from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings
 from sys_settings.notify_settings import NotifyServerSettings
 from sys_settings import switches, tool_access
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL, WEB_CALL_META, BrowserSearchSettings
+from sys_settings.search_settings import INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, WEB_CALL_META, BrowserSearchSettings
+from utils.safe_fetch import public_url
 from sys_settings.time_settings import APP_TZ
 
 logger = logging.getLogger(__name__)
@@ -146,8 +148,7 @@ class IntelSearchSession:
             args["limit"] = self._search_limit(args.get("limit"))
             if self.question:
                 args["question"] = self.question
-        async with _connect(self._target, self.settings) as client:
-            result = await client.call_tool(name, args, read_timeout_seconds=self.settings.call_timeout_seconds)
+        result = await _call_tool(self._target, self.settings, name, args)
         if result.is_error:
             text = "".join(getattr(part, "text", "") for part in result.content or [])
             return {"error": text or "工具執行失敗"}
@@ -190,6 +191,32 @@ class IntelSearchSession:
 def _connect(target: Any, settings: AskAIIntelSettings, *, timeout: Optional[float] = None) -> Client:
     """一條短連線（`async with` 用）。`target` 是網址，單元測試換成同一個行程裡的 `MCPServer`。"""
     return Client(target, read_timeout_seconds=timeout or settings.call_timeout_seconds)
+
+
+async def _call_tool(target, settings: AskAIIntelSettings, name: str, args: dict, *, timeout=None, **options):
+    seconds = timeout or settings.call_timeout_seconds
+    try:
+        async with _connect(target, settings, timeout=seconds) as client:
+            return await client.call_tool(name, args, read_timeout_seconds=seconds, **options)
+    except Exception as exc:  # 邊界：MCP 連線和工具呼叫也會拋出例外群組，網址或查詢字不能帶進失敗訊息。
+        raise ConnectionError(type(exc).__name__) from exc
+
+
+async def remote_read_webpage(url: str, *, server=None) -> dict | None:
+    """製檔查證只讀這次搜尋的網址。授權和成員檢查在呼叫端，下載和轉址檢查沿用 search-mcp。"""
+    if not public_url(url):
+        return None
+    settings = AskAIIntelSettings()
+    try:
+        result = await _call_tool(server if server is not None else settings.mcp_url, settings,
+                                  READ_WEBPAGE_TOOL, {"url": url})
+    except ConnectionError as exc:
+        logger.warning("製檔讀網頁失敗 kind=%s", exc)
+        return None
+    data = result.structured_content
+    if result.is_error or not isinstance(data, dict) or not isinstance(data.get("text"), str):
+        return None
+    return data
 
 
 #: 帶號碼牌（SearXNG 壞了會接 Claude 網搜備援）時最多等幾秒：search-mcp 那邊備援一次最多等 60 秒、重試一次
@@ -333,6 +360,9 @@ async def remote_search_web(query: str, *, settings: Any = None, categories: Opt
     intel = intel_settings or AskAIIntelSettings()
     target = server if server is not None else intel.mcp_url
     route = {"categories": categories, "time_range": time_range, "language": language, "engines": engines}
+    if kind == DAILY_TEMPERATURE:
+        # 即使 search-mcp 尚未重啟、不認得觀測路由，也不授權一般搜尋的付費備援。
+        ticket, browser = "", False
     seconds = _WEB_FALLBACK_SECONDS if ticket else search_seconds(settings or AskAIWebSettings())
     if browser and kind_of(route) is not None and switches.current().web_browser_fallback_mode == "on":
         # 瀏覽器備援排在 Claude 網搜前面，整層有自己的時限。開關關著時那一層馬上回沒有，不多等（bot 與 search-mcp
@@ -346,13 +376,12 @@ async def remote_search_web(query: str, *, settings: Any = None, categories: Opt
     mark = web_call(query, kind, route, key=key, at=int(_clock()), ticket=ticket, reset_blocked=reset_blocked,
                     browser=browser)
     try:
-        async with _connect(target, intel, timeout=seconds) as client:
-            result = await client.call_tool(INTERNET_SEARCH_TOOL, {"query": query, "kind": kind},
-                                            read_timeout_seconds=seconds, meta={WEB_CALL_META: mark})
-    except Exception as exc:   # 邊界：search-mcp 連不上或逾時就回「沒查成」，照搜尋失敗交給呼叫端
-        log.warning("請 search-mcp 查網路沒查成：%s", type(exc).__name__)
-        log.debug("請 search-mcp 查網路沒查成：%s", exc)      # 例外的字串可能帶查詢字，只進 DEBUG
-        return _not_searched(f"搜尋服務連不上或逾時（{type(exc).__name__}）")
+        result = await _call_tool(target, intel, INTERNET_SEARCH_TOOL, {"query": query, "kind": kind},
+                                  timeout=seconds, meta={WEB_CALL_META: mark})
+    except ConnectionError as exc:
+        log.warning("請 search-mcp 查網路沒查成：%s", exc)
+        log.debug("請 search-mcp 查網路沒查成：%s", exc.__cause__)  # 例外的字串可能帶查詢字，只進 DEBUG
+        return _not_searched(f"搜尋服務連不上或逾時（{exc}）")
     if result.is_error:
         log.warning("請 search-mcp 查網路，它回錯誤")
         log.debug("search-mcp 回的錯誤：%s", "".join(getattr(part, "text", "") for part in result.content or [])[:200])

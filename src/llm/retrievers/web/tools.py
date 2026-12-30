@@ -79,7 +79,7 @@ from utils import hot_files
 from utils.safe_fetch import public_url
 
 from .intent import clean_query
-from .search import search_web
+from .search import DAILY_TEMPERATURE, daily_period, search_daily_temperature, search_web
 from .searxng import WebResult, WebRetrievalOutcome, merge_results, service_broken, url_key
 
 logger = logging.getLogger(__name__)
@@ -102,6 +102,7 @@ WebSearch = Callable[[str, str, dict[str, Optional[str]], dict[str, Any]], Await
 _KINDS: dict[str, dict[str, Any]] = {
     "general": {},
     "news": {"categories": "news"},
+    DAILY_TEMPERATURE: {},
     "weather": {"engines": "weather_engines", "language": "en", "label": "天氣",
                 "hint": "天氣引擎沒找到這個地點：query 只寫英文地名（例：Taipei、Kaohsiung），不要加其他字"},
     "currency": {"engines": "currency_engines", "label": "匯率",
@@ -145,12 +146,14 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
                 "query": {
                     "type": "string",
                     "description": "空白分隔的主題關鍵字。weather 只寫英文地名（例：Taipei），不寫時間；"
+                                   "daily_temperature 查臺灣測站的逐日實測均溫，填地名、起日、迄日，"
+                                   "例如「臺北市 2026-01-01 2026-01-07」，含首尾最多 31 天。"
                                    "currency 寫成「1 USD to TWD」；news 不用寫時間詞（結果照日期新到舊排）",
                 },
                 "kind": {
                     "type": "string",
                     "enum": list(_KINDS),
-                    "description": "題目類型：news＝新聞時事；weather＝天氣預報；currency＝匯率換算；"
+                    "description": "題目類型：news＝新聞時事；weather＝天氣預報；daily_temperature＝臺灣日均溫；currency＝匯率換算；"
                                    "其他（股價、比分、其他遊戲或軟體、一般資訊）用 general。沒給就是 general",
                 },
             },
@@ -221,7 +224,12 @@ class WebSearchTools:
         route = _KINDS[kind]
         categories, time_range = route.get("categories"), route.get("time_range")
         engines = getattr(self.settings, route["engines"]) if "engines" in route else None
-        query = _engine_query(kind, clean_query(raw_query))
+        if kind == DAILY_TEMPERATURE:
+            if daily_period(raw_query) is None:
+                return {"error": "請提供臺灣地名、起日和迄日（YYYY-MM-DD），含首尾最多 31 天，不含未來。"}
+            query = raw_query
+        else:
+            query = _engine_query(kind, clean_query(raw_query))
         # 語系：天氣引擎只認英文地名；其他類型看查詢字有沒有中文——模型寫英文多半是國際題材，英文來源比較快、比較全
         language = route.get("language") or (None if _CJK.search(query) else "en")
         record.update(query=query, kind=kind,
@@ -248,6 +256,12 @@ class WebSearchTools:
         record["result_count"] = len(results)
         record["result_urls"] = [hit.url for hit in outcome.results[:3]]
         record["answer_count"] = len(outcome.answers)
+        if kind == DAILY_TEMPERATURE:
+            daily = outcome.meta.get(DAILY_TEMPERATURE)
+            record["codis_status"] = outcome.meta.get("codis_status", "unknown")
+            if not isinstance(daily, dict):
+                return {"error": "未取得符合測站與日期的逐日觀測，不能改用預報。"}
+            return {"answers": list(outcome.answers), DAILY_TEMPERATURE: daily, "results": []}
         if outcome.meta.get("fallback"):
             record["fallback"] = outcome.meta["fallback"]
         error = outcome.meta.get("error")
@@ -270,6 +284,9 @@ async def search_with_fallback(query: str, kind: str, route: dict[str, Optional[
                                record: Optional[dict[str, Any]] = None) -> WebRetrievalOutcome:
     """在這個行程查一次：`search_web` 照路由查；查不到（0 筆、沒有直接答案）或壞了、又給了 `browser` 就先問瀏覽器備援，
     它有結果就用它的（經過記進 `record`）。它沒有結果時照舊：SearXNG 壞了又有 `fallback` 才改用備援（`with_fallback`）。"""
+    if kind == DAILY_TEMPERATURE:
+        # 指定測站的歷史觀測只能由原始日報提供，搜尋摘要、預報和付費備援均不能填補缺測。
+        return await search_daily_temperature(query)
     outcome = await search_web(query, settings=settings, logger_override=logger, **route)
     if browser is not None:
         reason = service_broken(outcome) or (None if outcome.results or outcome.answers else NO_RESULTS)

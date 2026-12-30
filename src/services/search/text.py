@@ -7,8 +7,8 @@
 
 介面：
 - `html_to_text(html)`：公告的 HTML → 純文字，每個區塊一行。
-- `page_text(data, content_type, cut=)`：抓回來的網頁（位元組）→（標題, 內文）；去掉腳本、導覽列、側欄、頁首頁尾這類
-  不是內文的部分。
+- `page_text(data, content_type, cut=)`：抓回來的網頁（位元組）→（標題, 內文）；去掉腳本、導覽列等非內文，HTML 表格與 CSV
+  每列一行。`page_excerpt(text, limit)` 取前一段時不切斷表格的列。
 - `read_page(session, url, settings=)` → `WebPage`：讀一頁外人寫的網址（標頭、大小上限、時限、解碼都是這一份）；
   `READABLE_TYPES` 收的內容類型。官網公告、官方 FB、PTT、巴哈的網址先讀 scraper 資料庫存的那份（`settings.articles_db_path`，
   唯讀；回的 `WebPage.stored` 是 True），沒存才上網。維基百科、萌娘百科、Fandom 的條目改讀它們的 MediaWiki API
@@ -44,6 +44,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import re
@@ -53,7 +55,7 @@ import weakref
 from dataclasses import dataclass
 from functools import lru_cache
 from html import escape
-from typing import Any, Collection, Optional
+from typing import Any, Collection, Iterable, Optional
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
@@ -78,7 +80,12 @@ _PAGE_DROP_TAGS = ["script", "style", "noscript", "template", "svg", "iframe", "
 #: 頁首頁尾：不在內文（<article>、<main>）裡的是網站的選單與版權宣告
 _PAGE_FRAME_TAGS = ("header", "footer")
 _CONTENT_TAGS = ("article", "main")
-_CHARSET = re.compile(r"charset=[\"']?([\w.:-]+)", re.IGNORECASE)
+_CSV_TYPES = ("text/csv", "application/csv")
+_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
+
+
+def _media_type(content_type: str) -> str:
+    return (content_type or "").split(";", 1)[0].strip().lower()
 
 
 #: 算內文的字串種類（同 `get_text` 的預設）：註解、腳本、樣式、ruby 的注音這類都不算
@@ -86,7 +93,8 @@ _TEXT_STRING_TYPES = (NavigableString, CData)
 
 
 def _text_lines(root: Tag, block_tags: Collection[str], *, drop: Collection[str] = (),
-                drop_outside: Collection[str] = (), unless_inside: Collection[str] = ()) -> list[str]:
+                drop_outside: Collection[str] = (), unless_inside: Collection[str] = (),
+                table_rows: bool = False) -> list[str]:
     """每個區塊一行、去掉頭尾空白與空行。只在區塊標籤後面換行：行內標籤（<b>、<span>）若也斷行，「深塔<b>海墟</b>」
     會被拆開而搜不到。`drop` 的標籤連內容一起略過；`drop_outside` 的標籤不在 `unless_inside` 裡面（含 `root` 本身）
     才略過。
@@ -110,6 +118,9 @@ def _text_lines(root: Tag, block_tags: Collection[str], *, drop: Collection[str]
         elif isinstance(child, Tag):
             if child.name in dropped or (child.name in outside and not depth_inside):
                 continue
+            if table_rows and child.name == "tr":
+                pieces.extend(("\n", _html_row(child), "\n"))
+                continue
             if child.name in inside:
                 depth_inside += 1
             stack.append((child, iter(child.contents)))
@@ -126,16 +137,79 @@ def html_to_text(html: str | None) -> str:
     return "\n".join(_text_lines(BeautifulSoup(html, "html.parser"), _BLOCK_TAGS, drop=("script", "style")))
 
 
+def _table_row(cells: Iterable[str]) -> str:
+    """一列只佔一行。保留空欄，欄內的分隔符號與換行不能讓後面的數字落到別欄。"""
+    return "|" + "|".join(" ".join(cell.split()).replace("|", "｜") for cell in cells) + "|"
+
+
+def _page_lines(root: Tag, *, table_rows: bool) -> list[str]:
+    return _text_lines(root, _PAGE_BLOCK_TAGS, drop=_PAGE_DROP_TAGS, drop_outside=_PAGE_FRAME_TAGS,
+                       unless_inside=_CONTENT_TAGS, table_rows=table_rows)
+
+
+def _html_row(row: Tag) -> str:
+    # 儲存格內的巢狀表格攤成文字。合併格保留標記，不照網站指定的行列數複製內容。
+    cells = []
+    for cell in row.children:
+        if isinstance(cell, Tag) and cell.name in ("th", "td"):
+            text = " ".join(_page_lines(cell, table_rows=False))
+            if any(cell.get(key, "1") != "1" for key in ("colspan", "rowspan")):
+                text += "（合併格）"
+            cells.append(text)
+    return _table_row(cells) if cells else ""
+
+
+def _csv_text(data: bytes, encodings: list[str], cut: bool) -> str:
+    """CSV 只取文字。下載到上限時略過最後一段，跨行引號沒收齊的列由讀取器擋下。"""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+        if cut:
+            text = text[:max(text.rfind("\n"), text.rfind("\r")) + 1]
+    else:
+        # Big5 在一個字中間截斷也會整份解碼失敗，先退到上一行再判斷編碼。
+        if cut:
+            data = data[:max(data.rfind(b"\n"), data.rfind(b"\r")) + 1]
+        if data.startswith(b"\xef\xbb\xbf"):
+            encodings = ["utf-8-sig"]
+        text = _decode(data, encodings or ["utf-8", "cp950"])
+    if "\x00" in text:
+        return ""
+    rows = io.StringIO()
+    try:
+        for row in csv.reader(io.StringIO(text, newline=""), strict=True):
+            if len(row) > csv.field_size_limit():
+                return ""
+            if row:
+                rows.write(_table_row(row) + "\n")
+    except csv.Error:
+        if not cut:
+            return ""
+    return rows.getvalue().rstrip("\n")
+
+
+def page_excerpt(text: str, limit: int) -> str:
+    """截斷表格的最後一欄可能把 19.5 變成 19，整列留不下就退回上一列。"""
+    if len(text) <= limit:
+        return text
+    last_break = text.rfind("\n", 0, limit)
+    if text.startswith("|", last_break + 1) and text[limit] != "\n":
+        return text[:max(0, last_break)]
+    return text[:limit]
+
+
 def page_text(data: bytes, content_type: str = "", *, cut: bool = False) -> tuple[str, str]:
     """抓回來的網頁 →（標題, 內文）。編碼先看 Content-Type 的 charset、再看網頁自己的 meta，都沒寫時解得開 UTF-8 就當
     UTF-8，再不行才猜；純文字直接解碼。
     有 <main> 只取它（內文都在裡面）；沒有就取整個 <body>，頁首頁尾不在 <article>／<main> 裡的拿掉。每行連續的空白併成一個。
     `cut`：網頁讀到大小上限被截斷了，最後一個字可能只讀到一半，先拿掉那半個字。"""
-    if cut:
-        data = _drop_partial_tail(data)
     declared = _CHARSET.search(content_type or "")
     encodings = [declared.group(1)] if declared else []
-    if (content_type or "").lower().startswith("text/plain"):
+    media_type = _media_type(content_type)
+    if media_type in _CSV_TYPES:
+        return "", _csv_text(data, encodings, cut)
+    if cut:
+        data = _drop_partial_tail(data)
+    if media_type == "text/plain":
         text = _decode(data, encodings)
         return "", "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
     encoding = encodings[0] if encodings else EncodingDetector.find_declared_encoding(data, is_html=True)
@@ -149,8 +223,10 @@ def page_text(data: bytes, content_type: str = "", *, cut: bool = False) -> tupl
         og = soup.find("meta", attrs={"property": "og:title"})
         title = str(og.get("content") or "").strip() if og else ""
     root = next((tag for tag in soup.find_all("main") if _kept(tag)), None) or soup.find("body") or soup
-    lines = (" ".join(line.split()) for line in _text_lines(
-        root, _PAGE_BLOCK_TAGS, drop=_PAGE_DROP_TAGS, drop_outside=_PAGE_FRAME_TAGS, unless_inside=_CONTENT_TAGS))
+    body = _page_lines(root, table_rows=True)
+    if cut and body and body[-1].startswith("|"):
+        body.pop()  # HTML 解析器會自動補齊標籤，無法保證最後一列完整
+    lines = (" ".join(line.split()) for line in body)
     return " ".join(title.split()), "\n".join(line for line in lines if line)
 
 
@@ -164,8 +240,8 @@ def _kept(tag: Tag) -> bool:
     return True
 
 
-#: 讀網頁收的內容類型：網頁與純文字（PDF、圖片、影片不讀）。沒標類型的照網頁讀（不少網站不標）
-READABLE_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+#: 沒標類型的照網頁讀。試算表只收文字 CSV，不依網址副檔名放行二進位檔。
+READABLE_TYPES = ("text/html", "application/xhtml+xml", "text/plain", *_CSV_TYPES)
 
 
 @dataclass(frozen=True)
@@ -179,6 +255,7 @@ class WebPage:
     kind: str = ""
     reason: str = ""
     stored: bool = False
+    truncated: bool = False
 
 
 async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -> WebPage:
@@ -202,12 +279,12 @@ async def read_page(session: Any, url: str, *, settings: Optional[Any] = None) -
     final = got.final_url or url
     if got.data is None:
         return WebPage(final, kind=got.kind or "retry", reason=got.reason)
-    media_type = (got.content_type or "").split(";", 1)[0].strip().lower()
+    media_type = _media_type(got.content_type)
     if media_type and media_type not in READABLE_TYPES:
         return WebPage(final, kind="not_page", reason=media_type)
-    title, text = await asyncio.to_thread(page_text, got.data, got.content_type,
-                                          cut=len(got.data) >= settings.webpage_max_bytes)
-    return WebPage(final, title, text)
+    cut = len(got.data) >= settings.webpage_max_bytes
+    title, text = await asyncio.to_thread(page_text, got.data, got.content_type, cut=cut)
+    return WebPage(final, title, text, truncated=cut)
 
 
 async def _stored_page(url: str, path: Any) -> Optional[tuple[str, str]]:
@@ -377,8 +454,8 @@ def _wiki_page(url: str, data: bytes, field: str, cut: bool) -> WebPage:
         return WebPage(url, kind=kind, reason=reason)
     document = (f"<html><head><title>{escape(heading)}</title></head>"
                 f"<body><main>{content}</main></body></html>")
-    title, text = page_text(document.encode("utf-8", errors="replace"), "text/html; charset=utf-8")
-    return WebPage(url, title, text)
+    title, text = page_text(document.encode("utf-8", errors="replace"), "text/html; charset=utf-8", cut=cut)
+    return WebPage(url, title, text, truncated=cut)
 
 
 def _wiki_content(body: Any, field: str) -> tuple[str, str, str, str]:
@@ -453,7 +530,7 @@ def _decode(data: bytes, encodings: list[str]) -> str:
     for encoding in encodings:
         try:
             return data.decode(encoding)
-        except (LookupError, UnicodeDecodeError):
+        except (LookupError, UnicodeError):
             continue
     return data.decode("utf-8", errors="replace")
 
