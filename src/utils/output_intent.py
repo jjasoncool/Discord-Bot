@@ -192,6 +192,11 @@ async def infer(llm, model: str, question: str, attachments: Sequence[str], sche
         raise IntentUnavailable("invalid_decision", usage=usage) from exc
 
 
+def query_key(value: str) -> str:
+    """搜尋詞核對及去重只忽略大小寫與半形空格，實際送出的關鍵字保留原文。"""
+    return value.casefold().replace(" ", "")
+
+
 def _clarify(check: Check) -> CheckedDecision:
     return CheckedDecision(task="clarify", identify=False, lookup="none", encoding="none",
                            check="details" if check == "ok" else check)
