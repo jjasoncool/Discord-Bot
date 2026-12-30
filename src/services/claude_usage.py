@@ -35,8 +35,8 @@
     剩不到 `minimum` 丟 `QuotaExceeded`（最緊的那個範圍，`estimate` 是 `minimum + keep`）。
   - `settle(reservation, parts)` → `Settled`：照實際用量結算。OpenAI 轉送在送出前把驗過的單價放進
     `reservation.openai_price`，串流期間改價或撤下模型不影響這筆。OpenAI 做檔加上這次的容器費
-    `reservation.openai_tool_usd`，和模型費一起檢查門檻。Claude 試答用這筆的 `claude_trial_price`，
-    正式工作只認價目表。回這筆花了多少、這次新跨過的提醒門檻。
+    `reservation.openai_tool_usd`，和模型費一起檢查門檻。Claude 試答只認這筆的候選價，製檔保留預扣時的
+    `claude_document_price`，其餘工作照價目表。回這筆花了多少、這次新跨過的提醒門檻。
   - `release(reservation)`：沒送出去（送出前就失敗）撤銷預扣。
   - `settle_reserved(reservation_id)` → （`Settled`, 這次結的）或 None：bot 重啟後收做到一半的單：那一筆還是預扣中就照
     預扣額結算（回 True 與新跨過的門檻）；已經結算過回那筆的花費與 False；找不到或已撤銷回 None。
@@ -170,6 +170,7 @@ FEATURE_EVENING = "knowledge_evening"
 FEATURE_MORNING = "knowledge_morning"
 NIGHTLY_JOB_FEATURES = (FEATURE_EVENING, FEATURE_MORNING)
 FEATURE_MODEL_TRIAL = "model_trial"
+FEATURE_CLAUDE_DOCUMENT = "claude_document"
 FEATURE_OPENAI_DOCUMENT = "openai_document"
 FEATURE_OPENAI_IMAGE = "openai_image"
 #: Hermes 工作編號的開頭：夜間工作區裡 ref 是工作編號的那幾筆是夜間工作叫的（例如它的 Claude 網搜備援，功能是 web_fallback）
@@ -404,6 +405,8 @@ class Reservation:
     claude_trial_price: Optional[Mapping[str, ClaudeModelPrice]] = None
     #: 做檔的容器費算整筆一次。預扣時已包含，結算時才知道有沒有用到。
     openai_tool_usd: float = 0.0
+    #: Claude 製檔與續作共用一筆預扣。改價後停止續作，已送出的部分仍按這一單的價格結算。
+    claude_document_price: Optional[Mapping[str, ClaudeModelPrice]] = None
 
 
 @dataclass(frozen=True)
@@ -882,7 +885,10 @@ class ClaudeLedger(PgStore):
     def settle(self, reservation: Reservation, parts: list[UsagePart]) -> Settled:
         if not parts:
             raise LedgerError("結算沒有用量")
-        if reservation.charge.provider == "claude":
+        if (reservation.charge.provider == "claude" and reservation.charge.feature == FEATURE_CLAUDE_DOCUMENT
+                and reservation.claude_document_price is not None):
+            prices = reservation.claude_document_price
+        elif reservation.charge.provider == "claude":
             prices = self._prices()
             if reservation.charge.feature == FEATURE_MODEL_TRIAL and reservation.claude_trial_price:
                 prices = {**prices, **reservation.claude_trial_price}

@@ -191,6 +191,8 @@ def failure_reason(kind: str, detail: Optional[str], *, model: Optional[str] = N
             return "GPT 總額度不夠"
         return _QUOTA_REASONS.get(detail or "", REASON_POOL_QUOTA)
     if kind == "claude_off":
+        if detail == "permission":
+            return "這題的使用資格、模型或工具權限已變更"
         return REASON_PAUSED
     if detail in {"credit", "org_limit", "workspace_limit", "spend_limit", "insufficient_quota"}:
         return f"{provider} 的服務額度不足"

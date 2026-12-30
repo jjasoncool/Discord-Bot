@@ -1022,10 +1022,10 @@ class _FakeOrders:
         return self._settings()
 
     async def open(self, *, feature, charge, thread_id, formats, title, markdown, reply_targets, keep_usd=0.0,
-                   lock=None, origin=None):
+                   lock=None, origin=None, authorize):
         order = DocOrder(order_id=f"doc-{len(self.opened) + 1}", feature=feature, charge=charge, thread_id=thread_id,
                          formats=tuple(formats), reply_targets=list(reply_targets), lock=lock or "", origin=origin,
-                         title=title, markdown=markdown, config=self._settings())
+                         title=title, markdown=markdown, config=self._settings(), authorize=authorize)
         self.opened.append(order)
         return order
 
@@ -1059,6 +1059,21 @@ class AskaiHermesRouteTests(unittest.IsolatedAsyncioTestCase):
 
     def _harness(self, **kwargs):
         return _premium_harness(self, **kwargs)
+
+    async def test_queued_premium_chat_rechecks_current_member_and_model(self):
+        h = await self._harness().run(question="今汐怎麼配隊", model=SONNET)
+        authorize = h.jobs.specs[0].authorize
+        with mock.patch.object(lc, "is_sponsor", return_value=True) as sponsor:
+            self.assertTrue(await authorize())
+            sponsor.return_value = False
+            self.assertFalse(await authorize())
+            sponsor.return_value = True
+            with mock.patch.object(h.switch, "askai_premium_mode", "off"):
+                self.assertFalse(await authorize())
+            with mock.patch.object(lc, "available_models", return_value={}):
+                self.assertFalse(await authorize())
+        result = SimpleNamespace(error_kind="claude_off", error_detail="permission")
+        self.assertIn("使用資格", lc._premium_fallback_note(result, model=SONNET))
 
     async def test_the_question_becomes_one_chat_job(self):
         h = await self._harness(web_mode="tool", intel_mode="on", chat_mode="on").run(question="今汐怎麼配隊", model=SONNET)

@@ -8,7 +8,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, NamedTuple
+from typing import Any, Awaitable, Callable, NamedTuple
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -489,6 +489,7 @@ class AskaiToolSet:
     allowed: frozenset[str] = frozenset()
     # 同一份文件的搜尋規劃、核對及最後開單共用一題的時間與對話預算。
     deadline: float | None = None
+    authorize: Callable[[], Awaitable[bool]] | None = None
 
 
 @dataclass(frozen=True)
@@ -531,14 +532,18 @@ HERMES_AT_NOTE = (
 )
 
 
-def _claude_document_tools(documents, feature, allowed, user_id, ref, *, fmt: str):
+def _claude_format_allowed(feature, allowed, ref, fmt: str) -> bool:
     try:
         cfg = document_settings()
     except RuntimeError as exc:
         logger.warning("做檔設定讀不到 ref=%s：%s", ref, exc)
-        return None
+        return False
     offer = document_offer(feature, allowed, cfg=cfg, switch=switches.current())
-    if fmt not in offer.formats:
+    return fmt in offer.formats
+
+
+def _claude_document_tools(documents, feature, allowed, user_id, ref, *, fmt: str, authorize):
+    if not _claude_format_allowed(feature, allowed, ref, fmt):
         return None
     public = "這個頻道的人都看得到，請勿寫入私人資料。" if feature == askai_documents.FEATURE else ""
     rules = (f'只交一份 {fmt}，用 content_markdown 提交完整內容，formats 必須是 ["{fmt}"]。'
@@ -546,7 +551,7 @@ def _claude_document_tools(documents, feature, allowed, user_id, ref, *, fmt: st
     return DocumentTools(get_document_orders(), feature=feature,
                          charge=Charge(SPONSOR, DOCUMENT_FEATURE, user_id=str(user_id), ref=ref),
                          round=documents, formats=(fmt,), instructions=rules,
-                         keep_usd=HERMES_SETTINGS.chat_budget_usd)
+                         keep_usd=HERMES_SETTINGS.chat_budget_usd, authorize=authorize)
 
 
 async def _tell_askai_privately(interaction, private, trace_id):
@@ -1257,27 +1262,44 @@ class LLMCommands(commands.Cog):
                 queue.task_done()
 
     async def create_output(self, plan: openai_outputs.OutputPlan, *, user, guild, docs: DocumentRound,
-                            trace_id: str, ref: str, feature: str, limit: int, authorize,
+                            trace_id: str, ref: str, feature: str, limit: int, authorize: Callable[[], Awaitable[bool]],
                             cancel_event: asyncio.Event | None = None, on_dispatch=None,
                             reference: discord.Attachment | None = None) -> openai_outputs.OutputDelivery:
-        """同一模型確認單一附件，需要查證時沿用當輪規劃。查詢與製檔都不帶聊天、人物卡或本地接手。"""
+        """明確的 GPT 圖片或 Office 交給單次原生工具。查證、PDF 撰稿與 Claude 開單沿用 Hermes。"""
         delivery = openai_outputs.OutputDelivery
         model = plan.model
         if plan.error or not model:
             return delivery(private=[plan.error or openai_outputs.CHOOSE_MODEL])
-        if not await authorize():
+        if (feature not in (askai_documents.FEATURE, "sponsor_chat") or not await authorize()
+                or (cancel_event and cancel_event.is_set())):
             return delivery(private=["資格或模型已變更，這次沒有送出。"])
         if plan.with_reference != (reference is not None):
             return delivery(private=[openai_images.REFERENCE_RULE])
         audience = _tool_audience(user)
+        if audience not in ("owner", "sponsor"):
+            return delivery(private=["產圖和做檔是乾爹專屬功能。"])
         allowed = tool_access.allowed_tools(feature, audience)
         doc_tools = None
         offer = None
         prepared = None
+        needs_web = plan.needs_search
+
+        async def permit_order() -> bool:
+            # 背景製檔可能在對話結束後續作，仍須重查本人及當時允許的格式。
+            if not await authorize() or (cancel_event and cancel_event.is_set()):
+                return False
+            current = tool_access.allowed_tools(feature, _tool_audience(user))
+            if needs_web and (switches.current().askai_web_search_mode != "tool" or INTERNET_SEARCH_TOOL not in current):
+                return False
+            if offer:
+                return openai_outputs.offers(audience, model, feature=feature).get(plan.fmt) == offer
+            return _claude_format_allowed(feature, current, ref, plan.fmt)
+
         if is_claude_model(model):
             if reference is not None:
                 return delivery(private=["參考圖製作請先選 GPT，再重新送出。"])
-            doc_tools = _claude_document_tools(docs, feature, allowed, user.id, ref, fmt=plan.fmt)
+            doc_tools = _claude_document_tools(docs, feature, allowed, user.id, ref, fmt=plan.fmt,
+                                               authorize=permit_order)
             if not doc_tools:
                 label = openai_outputs.LABELS.get(plan.fmt, plan.fmt)
                 return delivery(private=[f"Claude 目前無法製作 {label}，這次沒有送出或扣款。"])
@@ -1301,10 +1323,11 @@ class LLMCommands(commands.Cog):
         deadline = (time.monotonic() + HERMES_SETTINGS.chat_max_seconds
                     if plan.needs_search or plan.auto_search else None)
 
-        async def confirm():
+        async def confirm() -> tuple[openai_outputs.AttachmentTool, GenerateReplyResult | None]:
             runner = openai_outputs.AttachmentTool(
-                plan, authorize=authorize, claude=doc_tools, sources=evidence.sources)
-            tools = AskaiToolSet("off", {}, hermes=True, documents=runner, allowed=allowed, deadline=deadline)
+                plan, authorize=permit_order, claude=doc_tools, sources=evidence.sources)
+            tools = AskaiToolSet("off", {}, hermes=True, documents=runner, allowed=allowed, deadline=deadline,
+                                 authorize=permit_order)
             try:
                 result = await self.tool_reply(
                     tools, question=plan.question, claude=call, cancel_event=cancel_event, trace_id=trace_id,
@@ -1334,28 +1357,16 @@ class LLMCommands(commands.Cog):
                 queries = runner.search_queries(result.reply)
 
         if plan.needs_search or queries is not None:
+            needs_web = True
             web = _web_tools(guild, user.id, extract_mentioned_user_ids(plan.question), model, ref,
                              allowed=allowed, allow_paid=True, document=True)
             if web is None:
                 return stopped("這份文件需要查詢公開資料，目前未開放網路搜尋。未製檔。")
 
-            check_owner = authorize
-
-            async def still_allowed():
-                if (cancel_event and cancel_event.is_set()) or not await check_owner():
-                    return False
-                current = tool_access.allowed_tools(feature, _tool_audience(user))
-                if switches.current().askai_web_search_mode != "tool" or INTERNET_SEARCH_TOOL not in current:
-                    return False
-                if offer:
-                    return openai_outputs.offers(audience, model, feature=feature).get(plan.fmt) == offer
-                return _claude_document_tools(docs, feature, current, user.id, ref, fmt=plan.fmt) is not None
-
             evidence = await self._document_search(
-                plan, web, call, trace_id, cancel_event, deadline, still_allowed, queries=queries)
-            if evidence.error or not await still_allowed():
+                plan, web, call, trace_id, cancel_event, deadline, permit_order, queries=queries)
+            if evidence.error or not await permit_order():
                 return stopped(evidence.error or "模型或權限已變更，已停止製檔。")
-            authorize = still_allowed
             first = None
         runner, result = first or await confirm()
         private = notice_lines(call.notices, user.id)
@@ -1385,7 +1396,7 @@ class LLMCommands(commands.Cog):
         # 文件可加本題查證的摘錄，模型不能指定圖片來源、收件人或工作區。
         generated = await openai_outputs.generate(
             offer, audience=audience, premium=model, user_id=user.id, ref=ref, feature=feature,
-            prompt=plan.question, draft=runner.draft, limit=limit, authorize=authorize, reference=prepared,
+            prompt=plan.question, draft=runner.draft, limit=limit, authorize=permit_order, reference=prepared,
             evidence=evidence)
         output = generated.output
         file = DocFile(plan.fmt, output.filename, output.data) if output else None
@@ -1400,7 +1411,7 @@ class LLMCommands(commands.Cog):
             if not await authorize():
                 raise stopped("查詢已取消或權限變更，未製檔。")
             result = await self.tool_reply(
-                AskaiToolSet("off", {}, hermes=True, deadline=deadline), question=plan.question,
+                AskaiToolSet("off", {}, hermes=True, deadline=deadline, authorize=authorize), question=plan.question,
                 claude=call, trace_id=trace_id, cancel_event=cancel_event, log_queries=False,
                 model=plan.model, system=system, prompt=prompt)
             if result is None:
@@ -1889,8 +1900,15 @@ class LLMCommands(commands.Cog):
                 self_id=str(me.id) if me is not None else None,
                 pending_deleted=pending_deleted_ids,   # 剛刪、還沒寫進資料庫的也不給模型看
             )
+        async def permit_chat():
+            member = await resolve_member(guild, user.id)
+            current = switches.current()
+            enabled = current.sponsor_chat_mode if name == "sponsor_chat" else current.askai_premium_mode
+            return enabled == "on" and is_sponsor(member) and model in available_models(current=current)
+
         return AskaiToolSet(intel_mode=intel_mode, intel_meta={"mode": intel_mode}, web=web_tools, chat=chat_tools,
-                            image_session=image_session, hermes=hermes, allowed=allowed)
+                            image_session=image_session, hermes=hermes, allowed=allowed,
+                            authorize=permit_chat if hermes else None)
 
     async def tool_reply(self, tools: "AskaiToolSet", *, question: str, claude: ClaudeCall | None,
                          cancel_event: asyncio.Event | None, trace_id: str, on_lost=None, log_queries: bool = True,
@@ -2038,7 +2056,8 @@ class LLMCommands(commands.Cog):
             max_seconds=seconds, input=job_input, instructions=instructions,
             max_output_tokens=claude.max_tokens, wrap_up_at=None, profile=HERMES_SETTINGS.chat_profile,
             model_options={"reasoning_effort": claude.effort}, poll_seconds=HERMES_SETTINGS.chat_poll_seconds,
-            tools=plan.runner, tool_names=plan.tool_names, allowed_tools=plan.allowed, log_queries=log_queries)
+            tools=plan.runner, tool_names=plan.tool_names, allowed_tools=plan.allowed, log_queries=log_queries,
+            authorize=tools.authorize)
         return spec, bundle
 
     @staticmethod

@@ -23,7 +23,7 @@
 - `first_step_usd`、`affordable_output`、`request_floor_usd`：送出前照剩的錢估第一步、夾輸出上限、開單最少要多少（跟串流
   中的守門同一套算法）；`capped_part`：估計的用量縮到不超過能花的。
 - `DocumentOrders`（`get_document_orders()` 是 bot 共用的那一份）：
-  - `open(feature=, charge=, thread_id=, formats=, title=, markdown=, reply_targets=, keep_usd=, lock=, origin=)` →
+  - `open(feature=, charge=, thread_id=, formats=, title=, markdown=, reply_targets=, authorize=, keep_usd=, lock=, origin=)` →
     `DocOrder`，沒開成回給模型的一句話（跟錢有關的是 `MoneyRefusal`）。`thread_id` 是交檔的頻道或串，`lock` 是
     一次一張的鍵（沒給照交檔的串），`origin` 原樣放在單上給交檔處（/askai 是那次互動；不寫表）。
   - `setup_problems(cfg, formats=)`：設定缺了什麼（開單前與狀態面板的重測用；沒給格式查每個功能開放的）。
@@ -35,7 +35,8 @@
     `cancel_thread(thread_id)`：串被刪了，停下這串的單；`cancel_round(round)`：那一輪取消了，停下這一輪的單，回停在交檔之前
     的那幾張。
   - `recover()`：啟動時收上次沒做完、沒交的單；`sweep()`：刪結束一小時還留在 Anthropic 的檔，順便 `recover`。
-- `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象、鍵、`origin`；`finish(answer_ids)` 放行交檔；`add(order)`
+- `DocumentRound`：一輪對話開的做檔單與那一輪的回覆對象、鍵、`origin`；`finish(answer_ids)` 放行交檔，
+  /askai 可改用 `finish(on_complete=...)` 讓交檔處在單一成品齊備時連同回答一起貼出；`add(order)`
   加進開成的單（結束了就馬上放行，取消了回 False）。`private_money`：跟錢有關的開單拒絕只給本人；`note_private(text)`
   記只給本人的一句、`take_private_notes()` 功能層拿走要送的、`on_private_note`：拿走之後或結束之後才來的交給它。
 - `MoneyRefusal`：開單時跟錢有關的拒絕（`str`，額度不夠、剩的不夠做一份）。
@@ -56,7 +57,7 @@
   user_id=乾爹, ref=那一串或那一題)`，「我的過往對話」照 ref 讀得到。對話那件工作（Hermes 轉送端點的 `RelayJob`）的錢、失敗、
   拒絕一概不碰。結算一定不超過預扣：中斷的請求照偏高的估計記，但最多記到那次能花的。
 - 同一把鍵一次一張（乾爹串一串、/askai 一人；沒給鍵＝一串一張）；每個功能同時最多 `claude.documents.slots` 張在做
-  （各算各的，等交檔的不算）。開單前查三個開關：`claude_mode`、`claude_document_mode`、那個功能自己的開關。
+  （各算各的，等交檔的不算）。開單和每次付費前重查本題權限與開關，預扣後改價、換模型或改製檔設定就停止。
 - 一種格式一個請求鏈、只帶那種技能；每次送出前照剩的錢夾輸出上限（先扣第一步與替之後幾步留的），夾到比
   `min_output_tokens` 小就不送。串流中照偏高的估計守錢（超過這次能花的就關連線）、守步數、在把圖讀回來的工具呼叫跑之前
   關連線；`pause_turn` 帶同一個容器續跑。交出檔之後模型又開始改、改到一半停下來的，照樣交那份、講可能沒做完。
@@ -98,12 +99,13 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Collection, Mapping, Optional, Protocol, Sequence, Union
+from typing import Any, Awaitable, Callable, Collection, Mapping, Optional, Protocol, Sequence, Union
 
 import aiohttp
 
 from llm.client.tool_calls import ToolArgumentError, parse_arguments
 from services.claude_usage import (
+    FEATURE_CLAUDE_DOCUMENT,
     SPONSOR,
     Charge,
     ClaudeLedger,
@@ -141,7 +143,8 @@ from utils.safe_fetch import read_capped
 logger = logging.getLogger(__name__)
 
 #: 用量帳的功能代號（主控台標「Claude 做檔」）
-DOCUMENT_FEATURE = "claude_document"
+DOCUMENT_FEATURE = FEATURE_CLAUDE_DOCUMENT
+Authorize = Callable[[], Awaitable[bool]]
 FORMAT_LABELS = {"docx": "Word", "pdf": "PDF", "pptx": "簡報", "xlsx": "Excel"}
 FORMATS = tuple(FORMAT_LABELS)
 #: 做檔那次請求的 system（熱讀）
@@ -180,6 +183,7 @@ REASONS = {
     "connection": "連不上 Claude，晚點再試",
     "refused": "Claude 不肯做這份內容",
     "paused": "線上模型暫停中",
+    "revoked": "無法確認原有的製檔權限或設定，已停止製作",
     "setup": "做檔服務沒設定好，晚點再試",
     "no_file": "沒交出檔案",
     "download": "檔案拿不下來",
@@ -681,6 +685,9 @@ class DocFile:
     data: bytes = field(repr=False)
 
 
+PostCompleted = Callable[[DocFile], Awaitable[Any]]
+
+
 @dataclass
 class Delivery:
     """交給 `DocumentDesk` 的東西。
@@ -746,9 +753,24 @@ class DocOrder:
     started: bool = False
     #: 串被刪了或那一輪取消了：停下來、不交檔
     cancelled_by_owner: bool = False
-    #: 開單時讀的規則與設定：一張單從頭到尾用同一份，做到一半改設定不會兩種格式照不同的規矩做
+    #: 開單時的規則與設定，每次付費前比對。權限檢查只留在記憶體，重啟收尾不再叫模型。
     rules: str = field(default="", repr=False)
     config: Optional[ClaudeDocuments] = field(default=None, repr=False)
+    authorize: Optional[Authorize] = field(default=None, repr=False)
+    #: 回答要跟成品一起送時才有。重啟不還原，交檔處改通知本人。
+    on_complete: Optional[PostCompleted] = field(default=None, repr=False)
+
+    async def post_completed(self, delivery: Delivery) -> Any:
+        """交檔處只在單一成品完整、仍可交付時貼出回答。先取走回呼，避免送出途中重複交件。"""
+        post, self.on_complete = self.on_complete, None
+        if (post is None or not self.handed_over.is_set() or self.cancelled_by_owner
+                or delivery.failed or delivery.too_big or delivery.interrupted or delivery.unfinished
+                or len(delivery.files) != 1):
+            return None
+        file = delivery.files[0]
+        if self.formats != (file.fmt,) or not file.data:
+            return None
+        return await post(file)
 
     def stop_codes(self) -> dict[str, str]:
         """寫表的原因代碼：沒做成的與交了做到一半的（重啟後照它分得出是哪一種）。"""
@@ -970,6 +992,7 @@ class DocumentStore(PgStore):
 
 #: 開單時的回話（給模型看，模型轉告乾爹）
 _PAUSED = "做不了：做檔暫停中"
+_DENIED = "做不了：無法確認本題的製檔權限"
 _BUSY_THREAD = "做不了：正在做另一份，做好再請她做"
 _BUSY_SLOTS = "做不了：現在做檔的人多，等一下再請她做"
 _NOT_READY = "做不了：做檔服務沒設定好，晚點再試"
@@ -1121,13 +1144,16 @@ class DocumentOrders:
         return None
 
     async def open(self, *, feature: str, charge: Charge, thread_id: int, formats: Sequence[str], title: str,
-                   markdown: str, reply_targets: Sequence[int], keep_usd: float = 0.0,
+                   markdown: str, reply_targets: Sequence[int], authorize: Authorize, keep_usd: float = 0.0,
                    lock: Optional[str] = None, origin: Any = None) -> Union[DocOrder, str]:
         """開一張單：成了回 `DocOrder`（已經在背景做），沒開成回給模型的一句話。開成之後不再 await：被取消時不會留下
         開了一半的單。`thread_id` 是交檔的頻道或串；`lock` 是一次一張的鍵，沒給照交檔的串鎖（一串一張）。
         `keep_usd`：預扣時替同一輪接著要送的請求留的錢（開單那一輪的回答也記在同一位乾爹身上）。`origin`：原樣放在單上
         給交檔處用（/askai 是那次互動），不寫表。"""
-        cfg = self.settings()
+        if (charge.workspace != SPONSOR or charge.provider != "claude" or charge.feature != DOCUMENT_FEATURE
+                or not charge.user_id or not await authorize()):
+            return _DENIED
+        cfg = self.settings().model_copy(deep=True)
         formats = tuple(dict.fromkeys(formats))
         if not formats:
             return f"做不了：只能做 {format_labels(FORMATS)}"
@@ -1135,9 +1161,11 @@ class DocumentOrders:
         refusal = self._refusal(feature, lock, formats, cfg)
         if refusal is not None:
             return refusal
+        if any(fmt not in cfg.open_formats(feature) for fmt in formats):
+            return _DENIED
         order = DocOrder(order_id=f"doc-{uuid.uuid4()}", feature=feature, charge=charge, thread_id=thread_id,
                          formats=formats, reply_targets=[int(t) for t in reply_targets], lock=lock, origin=origin,
-                         title=title or "", markdown=markdown, rules=self._rules(), config=cfg)
+                         title=title or "", markdown=markdown, rules=self._rules(), config=cfg, authorize=authorize)
         # 先佔這把鍵與位子：預扣要等資料庫，同一把鍵同時叫兩次時第二張在這裡就被擋下
         self._orders[order.order_id] = order
         self._mine.add(order.order_id)
@@ -1163,11 +1191,8 @@ class DocumentOrders:
                     len(markdown), order.reservation.estimate_usd if order.reservation else 0.0)
         return order
 
-    def _minimum(self, order: DocOrder, cfg: ClaudeDocuments) -> float:
+    def _minimum(self, order: DocOrder, cfg: ClaudeDocuments, price: ClaudeModelPrice) -> float:
         """開單最少要剩多少：`min_start_usd`，或第一種格式第一次請求送得出去要的（`request_floor_usd`），取大的。"""
-        price = self._prices().get(cfg.model)
-        if price is None:
-            return cfg.min_start_usd
         fmt = order.formats[0]
         body = document_body(fmt, order.markdown or "", rules=order.rules, cfg=cfg, max_tokens=cfg.formats[fmt].max_tokens)
         return max(cfg.min_start_usd, request_floor_usd(input_tokens(body), cfg, price))
@@ -1175,9 +1200,14 @@ class DocumentOrders:
     async def _open_steps(self, order: DocOrder, cfg: ClaudeDocuments, keep_usd: float = 0.0) -> Optional[str]:
         """預扣、寫表；成了回 None，沒成回給模型的話（已經撤銷預扣）。"""
         wanted = sum(cfg.formats[fmt].cap_usd for fmt in order.formats)
-        minimum = self._minimum(order, cfg)
+        price = self._prices().get(cfg.model)
+        if price is None:
+            return _NOT_READY
+        prices = {cfg.model: price.model_copy()}
+        minimum = self._minimum(order, cfg, price)
         try:
-            order.reservation = await self.ledger.areserve_up_to(order.charge, wanted, minimum, keep_usd)
+            reserved = await self.ledger.areserve_up_to(order.charge, wanted, minimum, keep_usd)
+            order.reservation = replace(reserved, claude_document_price=prices)
         except QuotaExceeded as exc:
             logger.info("Claude 做檔不開單：%s（最少 $%.2f、留 $%.2f）", exc.describe(), minimum, keep_usd)
             if keep_usd > 0:
@@ -1314,6 +1344,10 @@ class DocumentOrders:
         """做每種格式、結算、挑檔、等那一輪的回答貼完、交檔；回最後的狀態（交了／沒交成）。刪檔與寫表在 `_close_out`。"""
         for fmt in order.formats:
             await self._make_format(session, order, fmt, cfg)
+            if order.reasons.get(fmt) == "revoked":
+                order.reasons = {name: "revoked" for name in order.formats}
+                order.markdown = None  # 乾爹串平常會在沒有成品時附原稿，授權失效也不能交原稿。
+                break
         await self._settle(order)
         chosen = await self._pick(files, order)
         order.status = READY
@@ -1322,6 +1356,17 @@ class DocumentOrders:
         await self._write(order, reply_targets=order.reply_targets)
         delivered = await self._deliver(files, order, chosen)
         return DELIVERED if delivered else UNDELIVERED
+
+    async def _can_send(self, order: DocOrder, cfg: ClaudeDocuments, price: ClaudeModelPrice) -> bool:
+        """預扣與每次續作之間都可能失去資格。先等入口查完身分，再核對此刻的製檔設定。"""
+        try:
+            return (order.authorize is not None and await order.authorize()
+                    and not _switches_closed(order.feature, self._switch())
+                    and self.settings() == cfg and self._prices().get(cfg.model) == price
+                    and bool(self._api_key()) and self._rules() == order.rules)
+        except Exception as exc:  # 邊界：查不到資格就停，已發送的部分仍須結算。
+            logger.warning("Claude 做檔 %s 無法重查授權：%s", order.order_id, type(exc).__name__)
+            return False
 
     async def _make_format(self, session: aiohttp.ClientSession, order: DocOrder, fmt: str,
                            cfg: ClaudeDocuments) -> None:
@@ -1332,9 +1377,11 @@ class DocumentOrders:
         body = document_body(fmt, order.markdown or "", rules=order.rules, cfg=cfg, max_tokens=spec.max_tokens)
         skills = body["container"]["skills"]
         steps = 0
+        prices = (order.reservation.claude_document_price if order.reservation else None) or {}
+        price = prices.get(cfg.model)
         for _ in range(cfg.max_requests):
-            if self._switch().claude_mode != "on":
-                order.reasons[fmt] = "paused"
+            if price is None or not await self._can_send(order, cfg, price):
+                order.reasons[fmt] = "revoked"
                 return
             if steps >= cfg.max_steps:
                 order.reasons[fmt] = "step_cap"
@@ -1342,10 +1389,6 @@ class DocumentOrders:
             seconds_left = deadline - self._clock()
             if seconds_left < _MIN_REQUEST_SECONDS:
                 order.reasons[fmt] = "timeout"
-                return
-            price = self._prices().get(cfg.model)
-            if price is None:
-                order.reasons[fmt] = "setup"
                 return
             reserved = order.reservation.estimate_usd if order.reservation else 0.0
             cap_left = spec.cap_usd - order.spent_by_format.get(fmt, 0.0)
@@ -1361,8 +1404,9 @@ class DocumentOrders:
                 order.reasons[fmt] = money
                 return
             body["max_tokens"] = max_tokens
-            stream, reason = await self._send(session, order, fmt, body, cfg=cfg, seconds_left=seconds_left,
-                                              steps_left=cfg.max_steps - steps, usd_left=left, tokens_in=tokens_in)
+            stream, reason = await self._send(
+                session, order, fmt, body, cfg=cfg, prices=prices, seconds_left=seconds_left,
+                steps_left=cfg.max_steps - steps, usd_left=left, tokens_in=tokens_in)
             steps += stream.server_tools
             if reason is not None:
                 order.reasons[fmt] = money if reason == "usd_cap" else reason
@@ -1386,12 +1430,11 @@ class DocumentOrders:
         order.reasons[fmt] = "step_cap"
 
     async def _send(self, session: aiohttp.ClientSession, order: DocOrder, fmt: str, body: dict[str, Any], *,
-                    cfg: ClaudeDocuments, seconds_left: float, steps_left: int, usd_left: float,
-                    tokens_in: int) -> tuple[StreamedMessage, Optional[str]]:
+                    cfg: ClaudeDocuments, prices: Mapping[str, ClaudeModelPrice], seconds_left: float,
+                    steps_left: int, usd_left: float, tokens_in: int) -> tuple[StreamedMessage, Optional[str]]:
         """送一次請求、讀完串流；回接回來的回應與沒做完的原因（正常結束是 None）。這次的用量（有的話）收進 `order.parts`，
         新出現的檔案編號立刻寫表：被取消、出錯也一樣，不然錢沒記到、檔刪不到。"""
         model = str(body["model"])
-        prices = self._prices()
 
         def cost_so_far(partial: StreamedMessage) -> float:
             # 跟中斷時的結算同一套估法：照請求的模型算（價目表上一定有）
@@ -1430,7 +1473,7 @@ class DocumentOrders:
             broken, reason = True, "connection"
             logger.warning("Claude 做檔 %s（%s）連線斷了：%s", order.order_id, fmt, type(exc).__name__)
         finally:
-            self._collect(order, fmt, stream, body, model, reached=reached, broken=broken, tokens_in=tokens_in,
+            self._collect(order, fmt, stream, body, model, prices, reached=reached, broken=broken, tokens_in=tokens_in,
                           usd_left=usd_left)
             self._track_work(order, fmt, stream)
             new_ids = [fid for fid in file_ids_in(stream.content()) if fid not in order.file_ids]
@@ -1452,26 +1495,27 @@ class DocumentOrders:
                     stream.stop_reason or reason, tool_calls_in(stream.content()), len(file_ids_in(stream.content())))
         return stream, reason
 
-    def _collect(self, order: DocOrder, fmt: str, stream: StreamedMessage, body: Mapping[str, Any], model: str, *,
+    def _collect(self, order: DocOrder, fmt: str, stream: StreamedMessage, body: Mapping[str, Any], model: str,
+                 prices: Mapping[str, ClaudeModelPrice], *,
                  reached: bool, broken: bool, tokens_in: int, usd_left: float) -> None:
         """這次請求的用量收進單上：有最後的用量照它；只有開頭的用量（被守門關掉、中途斷線）照偏高的估計；送到了、回應也
         結束了卻一點用量都沒有，照輸入的估計；沒送到（HTTP 錯誤、連不上）或斷線前什麼都沒收到不算。估計的最多記到這次
         能花的 `usd_left`（`capped_part`）：守門在估計剛超過它時就關了連線，整張單的結算才不會超過預扣。"""
         answered = str(stream.message.get("model") or "")
-        priced = answered if answered in self._prices() else model
+        priced = answered if answered in prices else model
         if stream.usage and stream.final_usage and not stream.aborted:
             part: Optional[UsagePart] = part_from_usage(priced, stream.usage)
         elif stream.start_usage:
-            part = capped_part(interrupted_usage(stream, body, model)[0], usd_left, self._prices())
+            part = capped_part(interrupted_usage(stream, body, model)[0], usd_left, prices)
         elif reached and not broken:
-            part = capped_part(UsagePart(model, input_tokens=tokens_in), usd_left, self._prices())
+            part = capped_part(UsagePart(model, input_tokens=tokens_in), usd_left, prices)
         else:
             part = None
         if part is None:
             return
         order.parts.append(part)
         try:
-            cost = cost_usd([part], self._prices())
+            cost = cost_usd([part], prices)
         except UnknownModelPrice:
             cost = 0.0
         order.spent_usd = round(order.spent_usd + cost, 6)
@@ -1536,6 +1580,8 @@ class DocumentOrders:
         `worked_after_file`）的，原因搬到 `unfinished`，交檔時講這份可能沒做完。想把頁面轉成圖檢查的那次（`render_guard`）
         檔已經交了，算做完；重啟後收的單不知道有沒有在改，表上留著原因的照沒做完講（做完的那時候就拿掉了）。"""
         chosen: dict[str, tuple[str, dict[str, Any]]] = {}
+        if "revoked" in order.reasons.values():
+            return chosen  # 中途已經存好的檔只做清理，重啟補交也一樣。
         for file_id in order.file_ids:
             try:
                 meta = await files.metadata(file_id)
@@ -1641,6 +1687,7 @@ class DocumentOrders:
         order.file_ids = await self._delete_files(files, order.file_ids, order.order_id)
         order.status = status
         order.markdown = None
+        order.authorize = None
         order.title = ""
         final = dict(status=status, reasons=order.stop_codes(), spent_usd=order.spent_usd, file_ids=list(order.file_ids))
         if not await self._write(order, finished=True, **final):
@@ -1848,6 +1895,8 @@ class DocumentRound:
     notes_taken: bool = False
     #: 拿走之後、這一輪結束（含取消）之後才來的那句交給它（功能層送；同步）
     on_private_note: Optional[Callable[[str], Any]] = field(default=None, repr=False)
+    #: 交給這一輪的第一張單，包含結束後才開成的單。
+    _on_complete: Optional[PostCompleted] = field(default=None, init=False, repr=False)
 
     def note_private(self, text: str) -> None:
         """只給本人的一句：功能層還沒拿走、這一輪也還沒結束的放進 `private_notes`；不然交給 `on_private_note`：清單已經
@@ -1865,15 +1914,21 @@ class DocumentRound:
         notes, self.private_notes = self.private_notes, []
         return notes
 
-    def finish(self, answer_ids: Sequence[int] = ()) -> None:
-        """這一輪結束了（回答貼完、沒回成、改由本地接手、出錯都要叫）：每張單把回答那幾則接在回覆對象最後、放行交檔。
+    def finish(self, answer_ids: Sequence[int] = (), *, on_complete: Optional[PostCompleted] = None) -> None:
+        """放行交檔，接上已貼好的回答或把連同答案貼成品的回呼交給第一張單。
         只認第一次（取消過的也不再放行）。同步的，可以在 finally 裡叫。"""
         if self.closed:
             return
         self.closed = True
         self.answer_ids = list(answer_ids)
+        self._on_complete = on_complete
         for order in self.orders:
-            order.hand_over(self.answer_ids)
+            self._hand_over(order)
+
+    def _hand_over(self, order: DocOrder) -> None:
+        if self._on_complete is not None:
+            order.on_complete, self._on_complete = self._on_complete, None
+        order.hand_over(self.answer_ids)
 
     def add(self, order: DocOrder) -> bool:
         """開成的單加進這一輪；這一輪已經結束的馬上放行。已經取消的回 False、不加進來：呼叫端把單撤掉。"""
@@ -1881,7 +1936,7 @@ class DocumentRound:
             return False
         self.orders.append(order)
         if self.closed:
-            order.hand_over(self.answer_ids)
+            self._hand_over(order)
         return True
 
 
@@ -1916,11 +1971,12 @@ class DocumentTools:
     """一輪對話給模型叫的做檔工具（`llm.client.tool_calls.ToolRunner`）：開單就回，檔在背景做、做好另外貼。"""
 
     def __init__(self, orders: DocumentOrders, *, feature: str, charge: Charge, round: DocumentRound,
-                 formats: Sequence[str], instructions: str, keep_usd: float = 0.0) -> None:
+                 formats: Sequence[str], instructions: str, authorize: Authorize, keep_usd: float = 0.0) -> None:
         self.orders = orders
         self.feature = feature
         self.charge = charge
         self.round = round
+        self.authorize = authorize
         #: 預扣時替這一輪接著要送的請求留的錢（工具回了之後模型還要寫回答，記在同一位乾爹身上）
         self.keep_usd = keep_usd
         #: 這一組開放的格式
@@ -1954,7 +2010,9 @@ class DocumentTools:
         cfg = self.orders.settings()
         if len(content) > cfg.max_markdown_chars:
             return f"做不了：內容太長（上限 {cfg.max_markdown_chars} 字），精簡一點再交"
-        title = args.get("title") if isinstance(args.get("title"), str) else ""
+        title = args.get("title")
+        if not isinstance(title, str):
+            title = ""
         formats = _requested_formats(args.get("formats"))
         if formats is None:
             return f"做不了：只能做 {format_labels(FORMATS)}"
@@ -1966,7 +2024,7 @@ class DocumentTools:
         result = await self.orders.open(feature=self.feature, charge=self.charge, thread_id=self.round.thread_id,
                                         formats=formats, title=title, markdown=content,
                                         reply_targets=self.round.reply_targets, keep_usd=self.keep_usd,
-                                        lock=self.round.lock, origin=self.round.origin)
+                                        lock=self.round.lock, origin=self.round.origin, authorize=self.authorize)
         if isinstance(result, str):
             logger.info("Claude 做檔沒開單（%s，%d 字）：%s", ",".join(formats), len(content), result)
             if isinstance(result, MoneyRefusal) and self.round.private_money:
