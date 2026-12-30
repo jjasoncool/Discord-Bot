@@ -2342,6 +2342,24 @@ class AskaiDocumentSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("2020-01-02 11.7", h.jobs.specs[-1].input)
         self.assertIn("466920", h.orders.opened[0].markdown)
 
+    async def test_weekly_report_reaches_claude_even_when_the_draft_omits_the_values(self):
+        """模型只擬表頭，製檔單仍有已核對的逐日數字與今天留空的規則。"""
+        values = {f"2026-10-{day:02}": 10.0 + day for day in range(5, 10)}
+        report = dict(place="臺北市", station="臺北", station_id="466920", unit="°C",
+                      start="2026-10-05", end="2026-10-09", values=values)
+        proposal = json.dumps({"action": "search", "queries": [{"kind": "daily_temperature", "query": "臺北市 這週"}]})
+        ready = dict(ready=True, station_id="466920", start=report["start"], end="2026-10-10")
+        h = await self._run([WebRetrievalOutcome([], {"daily_temperature": report})], [ready],
+                            question="這一週台北市平均氣溫變化，整理成 Excel", content="臺北市氣溫統計",
+                            auto_search=True, first_reply=proposal)
+        self.assertEqual(["提出查詢", "搜尋", "核對", "製檔"], h.steps)
+        self.assertEqual([("臺北市 2026-10-05 2026-10-09", "daily_temperature")], h.web_calls)
+        (order,) = h.orders.opened
+        for day, temp in values.items():
+            self.assertIn(f"{day} {temp}", order.markdown)
+        for note in ("日均溫待公布", "不納入統計", "466920"):
+            self.assertIn(note, order.markdown)
+
     async def test_the_first_file_job_can_request_search_without_a_second_planning_charge(self):
         version = "鳴潮測試版更新公告，新增活動海岸探索"
         url = "https://game.example/version"

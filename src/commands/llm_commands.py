@@ -1481,7 +1481,7 @@ class LLMCommands(commands.Cog):
 
         async def confirm() -> tuple[openai_outputs.AttachmentTool, GenerateReplyResult | None]:
             runner = openai_outputs.AttachmentTool(
-                plan, authorize=permit_order, claude=doc_tools, sources=evidence.sources)
+                plan, authorize=permit_order, claude=doc_tools, evidence=evidence)
             tools = AskaiToolSet("off", {}, hermes=True, documents=runner, allowed=allowed, deadline=deadline,
                                  authorize=permit_order)
             system = "你是附件製作助手。只處理本人這一則明確要求的附件。不得使用先前對話，不要自行宣稱已交付。"

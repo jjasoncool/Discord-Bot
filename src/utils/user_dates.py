@@ -15,7 +15,7 @@
   `2026.10.20`、`2026年10月20日`、`20261020` 都收，月、日、時可以只寫一位數。年份一定要寫四位數（跨年時才不會猜錯）。
 - 讀不懂回 None，錯誤訊息由呼叫端寫（各功能的範例不同）；「不能是未來」「最多幾天」這類規則也留給呼叫端。
 - 時間詞：「去年」「前年」是整個日曆年；一週從週一算起，「這週」到今天為止；「最近」往回幾天由呼叫端給（各功能要的長短不同），「前幾天」是
-  `FEW_DAYS` 天。一句裡有好幾個時間詞時用哪一個、要不要每個都換，由呼叫端決定。
+  `FEW_DAYS` 天。「最近七天」含今天共七天。一句裡有好幾個時間詞時用哪一個、要不要每個都換，由呼叫端決定。
 """
 from __future__ import annotations
 
@@ -72,8 +72,9 @@ def parse_user_datetime(text: str, *, default_time: Optional[time] = None) -> Op
 TIME_WORDS: dict[str, tuple[str, ...]] = {
     "前年": ("前年",),
     "去年": ("去年",),
-    "上週": ("上週", "上周"),
-    "這週": ("這週", "這周", "本週"),
+    "上週": ("上週", "上周", "上一週", "上一周"),
+    "這週": ("這週", "這周", "本週", "本周", "這一週", "這一周"),
+    "最近七天": ("最近七天", "最近7天", "近七天", "近7天"),
     "前幾天": ("前幾天",),
     "最近": ("最近",),
     "昨天": ("昨天",),
@@ -98,6 +99,8 @@ def word_range(word: str, today: date, *, recent_days: int) -> tuple[date, date]
         return monday, monday + timedelta(days=6)
     if word == "這週":
         return today - timedelta(days=today.weekday()), today
+    if word == "最近七天":
+        return today - timedelta(days=6), today
     if word == "前幾天":
         return today - timedelta(days=FEW_DAYS), today
     if word == "最近":

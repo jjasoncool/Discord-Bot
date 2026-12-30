@@ -381,6 +381,62 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             docs=desk.document_round(self.interaction), trace_id="t-1", ref="r-1", feature=feature,
             limit=100000, authorize=mock.AsyncMock(return_value=True), cancel_event=cancel)
 
+    async def test_weekly_means_are_daily_observations_in_both_channels(self):
+        """同一題在兩個入口都用本地日曆展開查詢，只有已結束的日期能交給測站。"""
+        clock = self.enterContext(mock.patch.object(outputs, "datetime"))
+        clock.now.return_value = datetime(2026, 12, 30, 13, 2, tzinfo=APP_TZ)
+        data = dict(place="臺北市", station="臺北", station_id="466920", unit="°C",
+                    start="2026-12-28", end="2026-12-29", values={"2026-12-28": 18.5, "2026-12-29": 19.7})
+        for feature, period in (("askai_premium", "這週"), ("sponsor_chat", "這一週")):
+            with self.subTest(feature=feature):
+                self.jobs.specs.clear()
+                self._lookup_fakes([WebRetrievalOutcome([], {"daily_temperature": data})],
+                                   [dict(ready=True, station_id="466920", start=data["start"], end="2026-12-30")],
+                                   queries=[{"kind": "daily_temperature", "query": f"台北市 {period}"}])
+                self.switch.return_value = self.switch.return_value.model_copy(update={"sponsor_chat_mode": "on"})
+                made = await self._lookup(question=f"請告訴我台北市{period}平均氣溫變化 給我excel",
+                                          decision=_decision("xlsx", search=True), feature=feature)
+                self.assertIsNotNone(made.file, made.private)
+                self.assertEqual([("臺北市 2026-12-28 2026-12-29", "daily_temperature")],
+                                 [c.args[:2] for c in self.search.await_args_list])
+                self.assertEqual(2, len(self.jobs.specs))
+                for spec in self.jobs.specs:
+                    self.assertIn("這週", spec.input)
+                    self.assertIn("2026-12-28", spec.input)
+                prompt = self.request.await_args.args[3]
+                for value in ("2026-12-28 18.5", "2026-12-29 19.7", "2026-12-30 尚未結束", "不納入統計"):
+                    self.assertIn(value, prompt)
+
+    def test_daily_evidence_needs_no_clock_times_but_hourly_evidence_does(self):
+        quote = "日本東京 2026-12-28 日均溫 9.2°C、2026-12-29 日均溫 8.1°C"
+        answer = dict(ready=True, evidence=[dict(id=1, quote=quote)])
+        rows = [("氣象站", quote)]
+        self.assertIsNotNone(outputs._verified_evidence(answer, rows, "2026-12-30", "東京這週平均氣溫變化"))
+        self.assertIsNone(outputs._verified_evidence(answer, rows, "2026-12-30", "東京這週逐時氣溫變化"))
+        self.assertIsNone(outputs._verified_evidence(dict(answer, hourly=True), rows, "2026-12-30", "東京今天的氣溫變化"))
+
+    def test_week_boundaries_do_not_follow_the_calendar_year_or_a_rolling_week(self):
+        ranges = outputs._observation_dates("比較本週、上週、最近七天的平均氣溫", datetime(2026, 1, 1).date())
+        self.assertEqual({"這週": "2025-12-29 2026-01-01", "上週": "2025-12-22 2025-12-28",
+                          "最近七天": "2025-12-26 2026-01-01"}, ranges)
+        self.assertFalse(outputs._observation_dates("最近三天", datetime(2026, 1, 1).date()))
+
+    async def test_a_week_that_just_started_cannot_manufacture_the_first_day(self):
+        self.enterContext(mock.patch.object(outputs, "datetime")).now.return_value = datetime(2026, 12, 28, tzinfo=APP_TZ)
+        self._lookup_fakes([], [], queries=[{"kind": "daily_temperature", "query": "臺北市 這週"}])
+        made = await self._lookup(question="本週臺北市平均氣溫變化 Excel", decision=_decision("xlsx", search=True))
+        self.assertIn("還沒結束", str(made.private))
+        self.search.assert_not_awaited()
+        self.request.assert_not_awaited()
+
+    async def test_a_daily_plan_cannot_replace_hourly_values(self):
+        self._lookup_fakes([], [], queries=[{"kind": "daily_temperature", "query": "臺北市 2020-01-01 2020-01-02"}])
+        made = await self._lookup(question="臺北市上週每小時的平均氣溫變化 Excel", decision=_decision("xlsx", search=True))
+        self.assertIsNone(made.file)
+        self.assertIn("逐時", str(made.private))
+        self.search.assert_not_awaited()
+        self.request.assert_not_awaited()
+
     async def test_historical_means_retry_only_gaps_and_leave_today_blank(self):
         now = datetime(2020, 1, 4, 10, tzinfo=APP_TZ)
         self.enterContext(mock.patch.object(outputs, "datetime")).now.return_value = now
