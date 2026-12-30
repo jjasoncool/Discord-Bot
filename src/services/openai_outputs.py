@@ -41,7 +41,7 @@ from sys_settings.llm_settings import ClaudeModelPrice, OpenAISettings, is_claud
 from sys_settings.time_settings import APP_TZ
 from utils import pdf_document
 from utils.background_tasks import spawn
-from utils.output_intent import IMAGE_FORMATS, is_location_reply, output_intent
+from utils.output_intent import ATTACHMENT_KINDS, IMAGE_FORMATS, CheckedDecision, is_location_reply, output_intent
 from utils.safe_fetch import public_url, read_capped
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,14 @@ CHOOSE_MODEL = "製作附件會使用乾爹額度，請先選擇高階模型再�
 TEXT_ONLY = "製作文件只使用這次的文字。請移除附圖，並在同一則訊息寫下內容和格式。"
 
 
+@dataclass
+class IntentBudget:
+    """本人同一份草稿的兩次線上代判共用預扣上限，補充文字不會重置。"""
+
+    remaining: float = 0.10
+    rounds: int = 2
+
+
 @dataclass(frozen=True)
 class OutputPlan:
     question: str = field(repr=False)
@@ -67,6 +75,11 @@ class OutputPlan:
     needs_search: bool = False
     needs_location: bool = False
     auto_search: bool = False
+    clarify: bool = False
+    budget: IntentBudget = field(default_factory=IntentBudget, compare=False, repr=False)
+    identify: bool = False
+    original: str = field(default="", repr=False)
+    supplement: str = field(default="", repr=False)
 
 
 class LocationQuestions:
@@ -104,6 +117,61 @@ class OutputDelivery:
     public: str = ""
     private: list[str] = field(default_factory=list)
     file: DocFile | None = None
+
+
+_MISSING = {
+    "place": "請補充要查詢的地點，例如台北市。",
+    "multiple": "一次只能製作一個附件。請只選一種格式和一份成品。",
+    "source": "請提供本次要用的原稿或一張參考圖，不能沿用前文或網址。若要新增圖片，請重新附圖送出。",
+    "change": "請說明要修改的地方和希望的畫面，例如把背景換成海灘。",
+    "details": "請明確寫出要做的成品和內容。文件請指定格式，圖片請描述畫面或修改細節。",
+}
+
+
+def attachment_types(attachments: Sequence[Any]) -> list[str]:
+    """只提供附件數量和種類，避免把原檔名、圖片或下載網址交給分類模型。"""
+    result = []
+    for attachment in attachments:
+        _, dot, suffix = (getattr(attachment, "filename", None) or "").casefold().rpartition(".")
+        result.append(suffix if dot and suffix in ATTACHMENT_KINDS else "other")
+    return result
+
+
+def checked_plan(question: str, model: str | None, decision: CheckedDecision, *,
+                attachments: Sequence[Any] = ()) -> OutputPlan | None:
+    """分類器不授權付費。兩個入口都依本人當次的原文、附件及目前模型檢查是否能交付。"""
+    task = decision.task
+    if task in {"chat", "research"}:
+        return None
+    if len(question) > MAX_PROMPT_CHARS:
+        return OutputPlan(question, model, "", f"這次描述太長，請精簡到 {MAX_PROMPT_CHARS} 字以內。")
+    if task == "unsupported":
+        supported = "、".join(LABELS.values())
+        return OutputPlan(question, model, "", f"目前機器人不支援輸出這種附件，這次製作沒有扣款。\n"
+                          f"可用的功能有{supported}。Excel 僅支援靜態值，實際支援範圍依所選模型而定。")
+    if task == "clarify" or decision.check != "ok":
+        issue = _MISSING.get(decision.check, _MISSING["details"])
+        place = decision.check == "place" and not attachments
+        return OutputPlan(question, model, "", issue, needs_location=place, clarify=True)
+    fmt = task
+    if task in ("image", "edit"):
+        from services import openai_images
+
+        fmt = "image" if decision.encoding == "png" else decision.encoding
+        if fmt not in IMAGE_FORMATS or decision.search or decision.auto_search:
+            return OutputPlan(question, model, "", "請直接描述一張靜態圖的畫面，產圖時不會另行搜尋。", clarify=True)
+        if model and is_claude_model(model):
+            return OutputPlan(question, model, fmt, "目前機器人使用 Claude 時無法產圖。請換成 GPT 再送出，這次製作沒有扣款。")
+        if (len(attachments) != int(task == "edit") or "://" in question or "www." in question.casefold()):
+            return OutputPlan(question, model, fmt, openai_images.REFERENCE_RULE)
+        error = openai_images.reference_problem(attachments[0]) if attachments else ""
+        return OutputPlan(question, model, fmt, error, with_reference=bool(attachments) and not error,
+                          identify=decision.identify)
+    if attachments:
+        return OutputPlan(question, model, fmt, TEXT_ONLY)
+    if fmt not in FORMATS or decision.encoding != "none" or decision.search and decision.auto_search:
+        return OutputPlan(question, model, "", _MISSING["details"], clarify=True)
+    return OutputPlan(question, model, fmt, needs_search=decision.search, auto_search=decision.auto_search)
 
 
 def plan_output(question: str, model: str | None, *, attachments: Sequence[Any] = ()) -> OutputPlan | None:

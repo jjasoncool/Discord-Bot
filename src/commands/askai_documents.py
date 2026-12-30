@@ -10,6 +10,7 @@
   下層：`services.claude_documents.get_document_orders()`（做檔服務交檔時叫 `deliver`；這裡叫它取消一輪）、discord.py。
 
 介面：
+- `ReviseRequest`：只讓原發問者修改補充欄，每份草稿僅能成功提交一次。
 - `deliver_output`：OpenAI 產圖或文件直接回這個互動，和做檔單共用上傳與私訊規則。
 - `FEATURE`：/askai 高階開單的功能名；`lock_for(user_id)`：一人一次一張的鍵。
 - `files_postable(interaction)`：bot 與發問者在下指令的頻道都貼得了檔（不行就不給做檔工具）。
@@ -51,8 +52,9 @@
 from __future__ import annotations
 
 import io
+import time
 import logging
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 import discord
 
@@ -92,18 +94,100 @@ _THREAD_TYPES = frozenset({discord.ChannelType.public_thread, discord.ChannelTyp
                            discord.ChannelType.news_thread})
 
 
+class ReviseRequest(discord.ui.View):
+    """每次追問各有一份草稿。另開指令不會取走它，已開的表單也不能越過取消、過期或重送。"""
+
+    def __init__(self, interaction, question: str, submit: Callable[[discord.Interaction, str], Awaitable[None]],
+                 *, supplement: str = "", missing: str = "", limit: int = 4000):
+        super().__init__(timeout=300)
+        self.scope = self._scope(interaction)
+        self.deadline = time.monotonic() + 300
+        self.question = question
+        self.supplement = supplement
+        self.missing = missing
+        self.limit = limit
+        self.submit = submit
+        self.message: discord.WebhookMessage | None = None
+
+    @staticmethod
+    def _scope(interaction):
+        return interaction.guild.id if interaction.guild else None, interaction.channel_id, interaction.user.id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self._scope(interaction) != self.scope:
+            error = "只有原發問者能在原頻道補充這一題。"
+        elif self.is_finished() or time.monotonic() >= self.deadline:
+            error = "這份需求已送出、取消或逾時，請重新使用 /askai。"
+        else:
+            return True
+        await interaction.response.send_message(error, ephemeral=True)
+        return False
+
+    async def _close_message(self, text: str) -> None:
+        if self.message is not None:
+            try:
+                await self.message.edit(content=text, view=None)
+            except DISCORD_IO_ERRORS:
+                logger.debug("/askai 補充按鈕已無法更新")
+
+    async def on_timeout(self) -> None:
+        await self._close_message("補充時間已過，若還要製作請重新使用 /askai。")
+
+    @discord.ui.button(label="補充需求", style=discord.ButtonStyle.primary)
+    async def revise(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(_Revision(self))
+
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="已取消這份需求，未製作附件。", view=None)
+
+
+class _Revision(discord.ui.Modal):
+    def __init__(self, draft: ReviseRequest):
+        super().__init__(title="補充這次的製作需求", timeout=max(1, draft.deadline - time.monotonic()))
+        self.draft = draft
+        preview = draft.question if len(draft.question) <= 900 else draft.question[:899] + "…"
+        self.add_item(discord.ui.TextDisplay(f"**原始問題**\n{preview}\n\n{draft.missing}"))
+        self.text = discord.ui.TextInput(style=discord.TextStyle.paragraph, default=draft.supplement or None,
+                                        max_length=draft.limit)
+        self.add_item(discord.ui.Label(text="補充內容", component=self.text,
+                                      description="只需補充或修正，保留原模型和附圖。補齊後使用乾爹額度。成品會公開。"))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        question = self.text.value.strip()
+        if not await self.draft.interaction_check(interaction):
+            return
+        if not question or question == self.draft.supplement.strip() or len(question) > self.draft.limit:
+            await interaction.response.send_message("請按原按鈕補上新內容再送出。", ephemeral=True)
+            return
+        # 同一按鈕可開出多份表單。驗過身分後先占用，再讓出執行權。
+        self.draft.stop()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.draft._close_message("已收到補充內容。")
+        await self.draft.submit(interaction, question)
+
+
 def lock_for(user_id: Any) -> str:
     """/askai 一人一次一張的鍵：換個頻道問也是同一把；跟乾爹串的鍵（照串）不同，不互相擋。"""
     return f"askai:{user_id}"
 
 
-def files_postable(interaction) -> bool:
-    """bot 在下指令的頻道貼得了帶附件、回覆回答的那則，發問者自己在那裡也能附加檔案。看互動帶的權限，不打 API。
+def files_postable(interaction, *, member=None) -> bool:
+    """排隊前看互動的權限，付費前再用目前的成員和頻道查一次，避免沿用已失效的權限。
 
     bot 要：檢視頻道、附加檔案、讀取訊息歷史（回覆指向要它）、送訊息（討論串看在討論串送訊息）；鎖住的討論串另外要
     管理討論串；私人討論串另外要管理討論串或 bot 在串裡。任一項沒有就不給做檔工具：做好了也貼不出去。"""
     app = interaction.app_permissions
     channel = interaction.channel
+    if member is not None:
+        guild = interaction.guild
+        channel = guild.get_channel_or_thread(interaction.channel_id)
+        if channel is None or guild.me is None or member.id != interaction.user.id:
+            return False
+        if not channel.permissions_for(member).attach_files:
+            return False
+        app = app & channel.permissions_for(guild.me)
     kind = getattr(channel, "type", None)
     in_thread = kind in _THREAD_TYPES
     send = app.send_messages_in_threads if in_thread else app.send_messages

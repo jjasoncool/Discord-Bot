@@ -49,6 +49,7 @@ from llm.prompt.prompt_builder import build_prompt_bundle  # noqa: E402
 from sys_settings import sponsor_settings, tool_access  # noqa: E402
 from sys_settings.llm_settings import ClaudeDocuments, ClaudeSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
+from utils import output_intent  # noqa: E402
 
 
 def setUpModule():
@@ -57,6 +58,12 @@ def setUpModule():
 
 def _gone():
     return discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Message")
+
+
+def _decision(task, *, check="ok", encoding="none", identify=False, search=False, auto_search=False):
+    """固定分類結果，讓流程測試只驗收這次允許交付的內容與費用。"""
+    return output_intent.CheckedDecision(task=task, check=check, encoding=encoding, identify=identify,
+                                         lookup="required" if search else "optional" if auto_search else "none")
 
 
 class _Msg:

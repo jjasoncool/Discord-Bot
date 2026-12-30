@@ -6,7 +6,7 @@ import functools
 import json
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, NamedTuple
 import discord
@@ -95,7 +95,7 @@ from sys_settings.sponsor_settings import available_models
 from sys_settings.time_settings import APP_TZ
 from llm.prompt.prompt_builder import asker_profile_block, persona_system, today_label
 from llm.storage.raw_message_store import pending_deleted_ids
-from utils import hot_files, owner_alerts, pdf_document
+from utils import hot_files, output_intent, owner_alerts, pdf_document
 from utils.chinese_text import model_text
 from utils.discord_content import DISCORD_IO_ERRORS, send_model_text, upload_limit
 from utils.discord_members import (
@@ -1260,6 +1260,79 @@ class LLMCommands(commands.Cog):
                 if item.model is None:
                     note_foreground_activity()
                 queue.task_done()
+
+    async def decide_output(self, question: str, model: str | None, *, attachments, user, guild, feature: str,
+                            ref: str, authorize: Callable[[], Awaitable[bool]],
+                            notify: Callable[[list[str]], Awaitable[None]],
+                            prior: openai_outputs.OutputPlan | None = None,
+                            budget: openai_outputs.IntentBudget | None = None) -> openai_outputs.OutputPlan | None:
+        """兩個入口共用分類。只交付原文和格式，圖片、對話工具及前文都不進分類工作。"""
+        if prior is not None and (feature != "sponsor_chat" or attachments or not prior.needs_location):
+            prior = None
+        if prior is not None and prior.model != model:
+            return openai_outputs.OutputPlan(question, model, "", "原本的模型已變更或停用，請重新送出完整需求。")
+        allowance = prior.budget if prior else budget or openai_outputs.IntentBudget()
+        provider = online_provider(model)
+        notes: list[str] = []
+
+        async def fallback(messages, schema) -> str:
+            if not model or not provider or not is_sponsor(user) or not await authorize():
+                raise output_intent.IntentUnavailable("permission")
+            if allowance.rounds <= 0 or allowance.remaining <= 0:
+                raise output_intent.IntentUnavailable("job_budget")
+            rules = (str(messages[0]["content"]) + "\n僅回一個符合此格式的 JSON 物件，依欄位順序填寫，禁止解說及程式碼圍欄。"
+                     + json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":")))
+            check_claude_request([rules], model)
+            spec = JobSpec(
+                job_id=f"chat-{uuid.uuid4()}", model=model, input=str(messages[1]["content"]), instructions=rules,
+                charge=Charge(SPONSOR, feature, user_id=str(user.id), ref=ref, provider=provider),
+                budget_usd=min(HERMES_SETTINGS.chat_budget_usd, allowance.remaining),
+                max_seconds=min(HERMES_SETTINGS.chat_max_seconds, 45), max_output_tokens=384,
+                profile=HERMES_SETTINGS.chat_profile, poll_seconds=HERMES_SETTINGS.chat_poll_seconds,
+                model_options={"reasoning_effort": "low"}, wrap_up_at=None, log_queries=False,
+                allowed_tools=frozenset(), single_request=True, authorize=authorize)
+            allowance.rounds -= 1
+            result = await self._chat_jobs().run(spec)
+            notes.extend(notice_lines(result.notices, user.id))
+            if not result.cost_complete:
+                notes.append("線上代判費用尚未結算，請稍後查看額度。")
+            elif result.spent_usd > 0:
+                notes.append(f"本地暫時無法判斷，{model} 代判使用乾爹額度 US${result.spent_usd:.6f}。")
+            if result.failure and result.failure[1] == "job_budget":
+                raise output_intent.IntentUnavailable("job_budget")
+            if (not result.answered or not result.cost_complete or result.tool_calls or result.lookups
+                    or not 0 < result.estimate_usd <= spec.budget_usd or not 0 < result.spent_usd <= spec.budget_usd):
+                raise output_intent.IntentUnavailable("online_failed")
+            allowance.remaining -= max(result.estimate_usd, result.spent_usd)
+            return result.output
+
+        llm = self.llm_service
+        local = llm.resolve_request_model()
+        use_backup = (model and provider and feature in (askai_documents.FEATURE, "sponsor_chat")
+                      and guild is not None and is_sponsor(user))
+        try:
+            decision = await output_intent.classify(
+                llm, "" if is_online_model(local) else local, question, openai_outputs.attachment_types(attachments),
+                fallback=fallback if use_backup else None, prior=prior.question if prior else None)
+        except output_intent.IntentUnavailable as exc:
+            logger.info("需求判斷停止 feature=%s reason=%s", feature, exc.reason)
+            error = {
+                "job_budget": "本題線上代判最多兩輪，合計預扣上限 US$0.10，額度或次數不足。",
+                "permission": "資格、頻道權限或所選模型已變更。",
+                "online_failed": "原模型未能完成代判，請確認可用額度。",
+            }.get(exc.reason, "這次無法確認需求。")
+            return openai_outputs.OutputPlan(question, model, "", error + "未製作附件，請稍後重試。")
+        finally:
+            if notes:
+                await notify(notes)
+        if decision.resume and prior is not None:
+            question = f"{prior.question}\n地點：{question.strip()}"
+        plan = openai_outputs.checked_plan(question, model, decision, attachments=attachments)
+        logger.info("需求判斷 feature=%s task=%s check=%s identify=%s attachments=%d paid=%s",
+                    feature, decision.task, decision.check, decision.identify, len(attachments), bool(notes))
+        if plan is not None:
+            return replace(plan, budget=allowance)
+        return plan
 
     async def create_output(self, plan: openai_outputs.OutputPlan, *, user, guild, docs: DocumentRound,
                             trace_id: str, ref: str, feature: str, limit: int, authorize: Callable[[], Awaitable[bool]],
