@@ -1,15 +1,236 @@
-"""測試 utils.output_intent.output_intent 對付費附件的判斷。
+"""用模擬的本地與備援回覆驗證 utils.output_intent.classify 的分流。
 
-- 明確指定內容和格式才可以繼續，缺資料、得用前文或要多個附件先追問。
-- 指定參考圖或改圖時保留需要附圖的標記，沒說要畫什麼也要追問。
-- 單純詢問做法、引用要求、說不要檔案時，連製作提示都不該出現。
-- 一般主題讓模型決定是否查證。明確要查資料時必查，天氣缺地點先問，私密素材不新增查詢授權。
-- 用本人原文對照解析結果，不叫模型或讀取對話。
+- 只送本題原文與附件種類；只有待補地點的原題能接續。
+- 普通聊天、查詢、缺件與未支援的要求不複核。製作時兩輪需逐欄相同。
+- 缺件或判斷不一致時，保留能追問的原因，清除製作與搜尋選項。
+- 只有本地暫時不可用才走已授權的備援。拒答、錯誤格式或取消不能再付費嘗試。
+- 評估要保留單輪誤判，舊題庫只計原本有標答案的欄位。
 """
+import asyncio
+import json
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import test  # noqa: F401
+from utils import output_intent as intent
 from utils.output_intent import OutputIntent, is_location_reply, output_intent
+
+
+def _answer(task, *, search=False, auto_search=False, **fields):
+    return dict({"task": task, "identify": False, "encoding": "none", "check": "ok",
+                 "lookup": "required" if search else "optional" if auto_search else "none"}, **fields)
+
+
+def _reply(data, **fields):
+    if isinstance(data, dict):
+        data = json.dumps(data)
+    return SimpleNamespace(**dict({"content": data, "finish_reason": "stop", "tool_calls": [], "usage": {}}, **fields))
+
+
+class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
+    """文字只當輸入樣本，分類由替身指定。斷言模型收到的訊息、呼叫次數與正式分流結果。"""
+
+    def setUp(self):
+        self.local = mock.AsyncMock()
+        self.llm = SimpleNamespace(chat_with_tools=self.local)
+        self.fallback = mock.AsyncMock()
+
+    async def decide(self, *steps, text="請製作一份觀星清單 PDF", attachments=(), prior=None):
+        self.local.reset_mock()
+        self.local.side_effect = [_reply(step) if isinstance(step, dict) else step for step in steps]
+        return await intent.classify(self.llm, "local", text, list(attachments), prior=prior, fallback=self.fallback)
+
+    def assert_clarify(self, result, check="details"):
+        self.assertEqual(_answer("clarify", check=check), result.model_dump())
+        self.assertFalse(result.resume)
+        self.fallback.assert_not_awaited()
+
+    async def test_only_orders_need_a_second_opinion(self):
+        for text, answer in (
+                ("「幫我畫一張星空」", _answer("chat")), ("教我怎麼製作 PDF", _answer("chat")),
+                ("幫我畫一隻貓，別扣錢", _answer("chat")), ("製作 PDF 多少錢？", _answer("chat")),
+                ("請搜尋天氣，不要做成 Excel", _answer("research", search=True)),
+                ("抓今天天氣變化做成 Excel，加入公式", _answer("unsupported")),
+                ("畫一張星空，格式用「GIF」", _answer("unsupported")),
+                ("抓今天天氣變化做成 Excel", _answer("clarify", check="place")),
+                ("參考上一張圖畫一張雪景", _answer("clarify", check="source")),
+                ("把 .jpg 圖片轉成 PNG", _answer("clarify", check="change")),
+                ("畫一張貓的 PNG 和 JPG", _answer("clarify", check="multiple"))):
+            with self.subTest(text=text):
+                result = await self.decide(answer, text=text)
+                self.assertIsInstance(result, intent.CheckedDecision)
+                self.assertEqual(answer, result.model_dump())
+                self.assertFalse(result.resume)
+                self.local.assert_awaited_once()
+        self.fallback.assert_not_awaited()
+
+    async def test_edit_review_only_sees_the_original_input(self):
+        text = "請先辨認角色，再以我上傳的圖片為基底，畫一張雪地插畫，輸出 .JPEG"
+        answer = _answer("edit", encoding="jpeg", identify=True)
+        result = await self.decide(answer, answer, text=text, attachments=["webp"])
+        self.assertEqual(answer, result.model_dump())
+        self.assertEqual(2, self.local.await_count)
+        for call, schema in zip(self.local.await_args_list, [intent.Decision, intent.CheckedDecision], strict=True):
+            args = call.kwargs
+            self.assertEqual("local", args["model"])
+            self.assertTrue(args["loaded_only"])
+            self.assertEqual(6, args["timeout"])
+            self.assertFalse(args["think"])
+            self.assertIsNone(args.get("tools"))
+            system, user = args["messages"]
+            self.assertEqual("system", system["role"])
+            self.assertEqual("user", user["role"])
+            self.assertEqual({"question": text, "attachments": ["webp"]}, json.loads(user["content"]))
+            response = args["response_format"]["json_schema"]
+            self.assertTrue(response["strict"])
+            self.assertEqual(schema.model_json_schema(), response["schema"])
+            fields = response["schema"]["properties"]
+            self.assertFalse(response["schema"]["additionalProperties"])
+            self.assertEqual(list(fields), response["schema"]["required"])
+            self.assertEqual("check", list(fields)[0 if schema is intent.CheckedDecision else -1])
+            self.assertNotIn("resume", fields)
+            self.assertTrue(all("default" not in value for value in fields.values()))
+        self.assertNotEqual(*(c.kwargs["messages"][0] for c in self.local.await_args_list))
+        self.fallback.assert_not_awaited()
+
+    async def test_agreement_preserves_format_and_search_permissions(self):
+        for text, answer in (
+                ("可以幫我畫一隻貓嗎？", _answer("image", encoding="png")),
+                ("請產生一張貓咪，格式為 WebP", _answer("image", encoding="webp")),
+                ("請把今日台北市氣溫 14°C、降雨 30% 做成 Excel", _answer("xlsx")),
+                ("請將這次活動流程表轉成 .docx", _answer("docx")),
+                ("請把今天的國際新聞做成 Word", _answer("docx", search=True)),
+                ("幫我做一份最新美元匯率 PDF", _answer("pdf", search=True)),
+                ("做一份介紹太陽系的簡報", _answer("pptx", auto_search=True)),
+                ("做一份太陽系簡報，不要上網", _answer("pptx"))):
+            with self.subTest(text=text):
+                result = await self.decide(answer, answer, text=text)
+                self.assertEqual(answer, result.model_dump())
+                self.assertEqual(2, self.local.await_count)
+        self.fallback.assert_not_awaited()
+
+    async def test_disagreement_in_any_field_clears_the_order(self):
+        edit = _answer("edit", encoding="png")
+        document = _answer("xlsx")
+        for first, changes in (
+                (document, {"task": "chat"}), (document, {"task": "docx"}),
+                (document, {"lookup": "required"}), (document, {"lookup": "optional"}),
+                (edit, {"encoding": "jpeg"}), (edit, {"identify": True})):
+            with self.subTest(changes=changes):
+                self.assert_clarify(await self.decide(first, dict(first, **changes)))
+
+    async def test_missing_information_overrides_even_the_same_order(self):
+        order = _answer("pdf", search=True)
+        for check in ("place", "source", "multiple", "change", "details"):
+            for second in (dict(order, check=check), _answer("clarify", check=check)):
+                with self.subTest(check=check, second=second):
+                    self.assert_clarify(await self.decide(order, second), check)
+        self.assert_clarify(await self.decide(dict(order, check="place")), "place")
+        self.assert_clarify(await self.decide(_answer("clarify")))
+
+    async def test_contradictions_cannot_authorize_an_order_or_search(self):
+        for answer in (_answer("edit"), _answer("image", encoding="png", identify=True),
+                       _answer("edit", encoding="png", auto_search=True), _answer("pdf", encoding="webp"),
+                       _answer("image", encoding="png", search=True), _answer("chat", search=True),
+                       _answer("research"), _answer("research", auto_search=True)):
+            with self.subTest(answer=answer):
+                self.assert_clarify(await self.decide(answer, answer))
+                self.local.assert_awaited_once()
+
+    async def test_pending_weather_order_needs_two_votes_to_resume(self):
+        prior = "抓今天天氣變化做成 Excel"
+        answer = _answer("xlsx", search=True, resume=True)
+        result = await self.decide(answer, answer, text="臺北市", prior=prior)
+        self.assertTrue(result.resume)
+        self.assertEqual(answer, result.model_dump())
+        for call in self.local.await_args_list:
+            user = call.kwargs["messages"][1]
+            self.assertEqual({"question": "臺北市", "attachments": [], "pending_place_request": prior},
+                             json.loads(user["content"]))
+            self.assertIn("resume", call.kwargs["response_format"]["json_schema"]["schema"]["required"])
+        self.assert_clarify(await self.decide(answer, dict(answer, resume=False), text="臺北市", prior=prior))
+        self.assert_clarify(await self.decide(dict(answer, lookup="none"), text="臺北市", prior=prior))
+        result = await self.decide(_answer("chat", resume=False), text="取消", prior=prior)
+        self.assertFalse(result.resume)
+        self.assertEqual("chat", result.task)
+        self.local.assert_awaited_once()
+        self.fallback.assert_not_awaited()
+
+    async def test_unavailable_model_only_uses_explicit_fallback(self):
+        for failure in (TimeoutError(), ConnectionError()):
+            self.local.side_effect = failure
+            with self.subTest(failure=failure), self.assertRaises(intent.IntentUnavailable):
+                await intent.classify(self.llm, "local", "畫一張貓", [])
+        self.local.reset_mock()
+        self.fallback.return_value = json.dumps(_answer("chat"))
+        result = await intent.classify(self.llm, "", "請描述這兩張圖", ["png", "私人檔名.jpg"], fallback=self.fallback)
+        self.assertEqual("chat", result.task)
+        self.local.assert_not_awaited()
+        messages, schema = self.fallback.await_args.args
+        self.assertIs(intent.Decision, schema)
+        self.assertEqual({"question": "請描述這兩張圖", "attachments": ["png", "other"]},
+                         json.loads(messages[1]["content"]))
+
+    async def test_queue_wait_is_also_bounded(self):
+        """把等待上限設為零，閘門沒放行就須取消本地請求。"""
+        async def wait_for_gate(**kwargs):
+            await asyncio.sleep(0)
+            return _reply(_answer("chat"))
+
+        self.local.side_effect = wait_for_gate
+        self.fallback.return_value = json.dumps(_answer("chat"))
+        with mock.patch.object(intent, "_LOCAL_SECONDS", 0):
+            result = await intent.classify(self.llm, "local", "你會畫圖嗎？", [], fallback=self.fallback)
+        self.assertEqual("chat", result.task)
+        self.fallback.assert_awaited_once()
+
+    async def test_fallback_receives_the_same_round_and_no_tools(self):
+        answer = _answer("pdf", search=True, resume=True)
+        self.fallback.return_value = json.dumps(answer)
+        result = await self.decide(ConnectionError(), TimeoutError(), text="香港", prior="查明天天氣做成 PDF")
+        self.assertTrue(result.resume)
+        self.assertEqual(2, self.local.await_count)
+        for local, remote, schema in zip(self.local.await_args_list, self.fallback.await_args_list,
+                                         [intent.PlaceDecision, intent.CheckedPlaceDecision], strict=True):
+            self.assertEqual((local.kwargs["messages"], schema), remote.args)
+            self.assertEqual({}, remote.kwargs)
+
+    async def test_refusal_bad_json_and_incomplete_replies_never_retry(self):
+        answer = _answer("edit", encoding="png")
+        for reply in (_reply(answer, finish_reason="length"), _reply(answer, finish_reason="content_filter"),
+                      _reply(answer, refusal="拒答"), _reply(answer, tool_calls=[{"name": "draw"}]),
+                      _reply(None), _reply("{}"), _reply("我不能回答"), _reply('{"task":"chat",' + json.dumps(answer)[1:]),
+                      _reply(dict(answer, resume=False)), _reply(dict(answer, identify="false")),
+                      _reply(dict(answer, search=1)), _reply(dict(answer, task="gif")), ValueError("拒答")):
+            with self.subTest(reply=reply), self.assertRaises(intent.IntentUnavailable):
+                await self.decide(reply)
+            self.local.assert_awaited_once()
+        with self.assertRaises(intent.IntentUnavailable):
+            await self.decide(answer, {k: v for k, v in answer.items() if k != "check"})
+        self.fallback.assert_not_awaited()
+
+    async def test_invalid_or_failed_fallback_does_not_restart(self):
+        for bad in ("{}", ConnectionError(), TimeoutError()):
+            self.fallback.reset_mock()
+            self.fallback.side_effect = [bad]
+            with self.subTest(bad=bad), self.assertRaises(intent.IntentUnavailable):
+                await self.decide(_answer("pdf"), TimeoutError())
+            self.fallback.assert_awaited_once()
+            self.assertIs(intent.CheckedDecision, self.fallback.await_args.args[1])
+            self.assertEqual(2, self.local.await_count)
+
+    async def test_cancel_does_not_start_a_paid_job(self):
+        with self.assertRaises(asyncio.CancelledError):
+            await self.decide(asyncio.CancelledError())
+        self.fallback.assert_not_awaited()
+
+    def test_reference_extension_is_only_a_format_filter(self):
+        for name, fmt in (("參考.JpG", "jpeg"), ("圖.jpeg", "jpeg"), ("圖.webp", "webp"), ("圖.PNG", "png"),
+                          ("圖.gif", None), ("jpg", None), ("圖.jpg.exe", None)):
+            with self.subTest(name=name):
+                self.assertEqual(fmt, intent.reference_encoding(name))
+
 
 
 class SearchDocumentTests(unittest.TestCase):
@@ -124,7 +345,7 @@ class SearchDocumentTests(unittest.TestCase):
                 self.assertFalse(is_location_reply(text))
 
 
-class OutputIntentTests(unittest.TestCase):
+class LegacyIntentTests(unittest.TestCase):
     def test_reference_or_edit_needs_the_image_in_this_message(self):
         for text, fmt in (
                 ("請你參考這張圖，畫一張晚霞海景", "image"),
