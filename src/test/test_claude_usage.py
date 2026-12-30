@@ -969,6 +969,20 @@ class ProviderTests(unittest.TestCase):
         self.a = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t")
         self.b = cu.Charge(cu.SPONSOR, "sponsor_chat", user_id="111", ref="t", provider="openai")
 
+    def test_only_the_authorized_claude_document_uses_its_price_snapshot(self):
+        # 製檔途中模型下架仍可結算，這筆價格不能借給另一顆模型、另一家供應商或一般對話。
+        snapshot = {"m-old": PRICES["m-a"]}
+        doc = replace(self.a, feature=cu.FEATURE_CLAUDE_DOCUMENT)
+        sent = replace(self.ledger.reserve_up_to(doc, 0.25, 0.1), claude_document_price=snapshot)
+        with self.assertRaises(cu.UnknownModelPrice):
+            self.ledger.settle(sent, [cu.UsagePart("m-b", output_tokens=10_000)])
+        parts = [cu.UsagePart("m-old", output_tokens=10_000)]
+        self.assertAlmostEqual(self.ledger.settle(sent, parts).cost_usd, 0.1)
+        for charge in (self.a, replace(doc, provider="openai")):
+            other = replace(self.ledger.reserve(charge, 0.25), claude_document_price=snapshot)
+            with self.subTest(charge=charge), self.assertRaises(cu.UnknownModelPrice):
+                self.ledger.settle(other, parts)
+
     def test_openai_settles_at_the_sent_price_even_if_the_model_is_repriced_or_removed(self):
         # 模擬轉送端點在送出時記下當時的單價。串流還沒結束就換價，下一筆才用新價。
         def sent():

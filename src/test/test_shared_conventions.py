@@ -1391,8 +1391,8 @@ def _find_trade_thread_reads(path: Path) -> list[int]:
     return sorted(found)
 
 
-def _string_mentions(filename: str):
-    """找自己指到某個資料檔的字串（說明文字 docstring 提到檔名不算）。網址或路徑寫在字串裡，
+def _string_mentions(*needles: str):
+    """找指向特定檔案或工具的字串（說明文字 docstring 不算）。網址或路徑寫在字串裡，
     regex 規則看不到（字串會被遮掉），所以走 AST。"""
     def finder(path: Path) -> list[int]:
         tree = _parse(path)
@@ -1404,7 +1404,7 @@ def _string_mentions(filename: str):
         return sorted({
             node.lineno for node in ast.walk(tree)
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings
-            and filename in node.value
+            and any(needle in node.value for needle in needles)
         })
     return finder
 
@@ -1925,10 +1925,17 @@ RULES = [
         allowed={"services/claude_documents.py"},
     ),
     Rule(
-        name="付費附件的語意判斷（只讀本人當次的內容）",
-        pattern=r"\boutput_intent\s*\(",
-        canonical="services.openai_outputs.plan_output（兩個入口共用的格式和內容檢查）",
-        allowed={"utils/output_intent.py", "services/openai_outputs.py"},
+        name="製作附件的語意判斷及複核，正式入口共用同一份權限和代判預算",
+        pattern=r"\boutput_intent\.classify\s*\(",
+        canonical="commands.llm_commands.LLMCommands.decide_output",
+        # 本地評估須直接呼叫同一份分類器，不提供代判回呼，也不能建立製作計畫。
+        allowed={"commands/llm_commands.py", "scripts/askai_eval/intent.py"},
+    ),
+    Rule(
+        name="付費附件的製作計畫，兩個入口都要先經過共用判斷",
+        pattern=r"\bplan_output\s*\(",
+        canonical="commands.llm_commands.LLMCommands.decide_output",
+        allowed={"services/openai_outputs.py", "commands/llm_commands.py"},
     ),
     Rule(
         name="將文字稿排成 PDF（嵌入中文字型，不載入外部內容）",
@@ -1943,10 +1950,10 @@ RULES = [
         allowed={"utils/office_document.py"},
     ),
     Rule(
-        name="OpenAI 產圖與改圖的專用端點",
-        finder=_string_mentions("/v1/images/"),
-        canonical="services.openai_outputs.generate（共用預扣、結算、連線和附件限制）",
-        allowed={"services/openai_outputs.py", "services/openai_images.py"},
+        name="OpenAI 原生產圖與製檔工具",
+        finder=_string_mentions("/v1/images/", "image_generation", "code_interpreter"),
+        canonical="services.openai_outputs.native_request（單一授權工具、共用預扣與結算）",
+        allowed={"services/openai_outputs.py", "services/openai_images.py", "services/openai_documents.py"},
     ),
     Rule(
         name="OpenAI 做檔的容器存取",
@@ -2621,8 +2628,7 @@ RULES = [
         name="「在問某張圖」的字詞（插話與 /askai 各寫一份時，一邊加了字、另一邊照舊，同一句話一邊收別人的圖一邊不收）",
         finder=_find_picture_question_words,
         canonical="llm.preprocess.chat_line.asks_about_a_picture(text)",
-        # 產圖只判斷是否要求製作新附件，不能據此擷取頻道裡的圖片。
-        allowed={"llm/preprocess/chat_line.py", "utils/output_intent.py"},
+        allowed={"llm/preprocess/chat_line.py"},
     ),
     Rule(
         name="翻頻道找 bot 自己的某種訊息再逐則刪（頻道不在、讀不到、缺權限、沒有成員快取、刪不掉，各寫一份時總有一份接錯）"

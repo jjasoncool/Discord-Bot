@@ -1,4 +1,4 @@
-"""/askai 多輪評估腳本的共用函式（`scripts/askai_eval/common.py`）：前文從哪來、不帶思考的對照組、重放最後一步的兩組 messages。
+"""/askai 多輪評估與需求分類（`scripts/askai_eval`），模型和資料庫使用替身。
 
 守的底線：
   - 前文：指定只從某一份拿時，同一份輸出已有的、這次剛跑出來的都不接給後面的輪；那份不存在就停；沒寫進頻道的回答不進前文
@@ -6,6 +6,7 @@
   - 重放：`carry`（正式的做法）與 `plain`（對照組）只差思考，思考照 messages 的順序配（提醒配被擋下的那次）；
     最後一步不是帶工具的那次、帶圖、兩組一樣都拒絕；dry-run 照後端的鍵核對，設定跟紀錄不同時也一樣
   - 路徑：相對路徑不收，重放的輸出跟 harness 的分開；專案模組載入後不准再換 log 位置
+  - 需求分類只送文字與格式，標準答案不送給模型，誤判製作與漏掉製作分開計數
 
 同檔另有設定跟紀錄比、維護時段、讀輸出檔、重放的輸出上限幾組。模型與資料庫都是假的；工具輪是
 `LLMService.generate_reply` 本身，只換掉送給模型的那一步。
@@ -29,7 +30,7 @@ if SRC_DIR not in sys.path:
 
 import test  # noqa: E402,F401  先載入單測隔離設定，避免專案模組先讀到正式路徑
 from llm.prompt.prompt_builder import PromptBundle  # noqa: E402
-from scripts.askai_eval import common  # noqa: E402
+from scripts.askai_eval import common, intent  # noqa: E402
 from services import llm_service  # noqa: E402
 from services.llm_service import ChatMessageResult, LLMService  # noqa: E402
 from sys_settings import paths  # noqa: E402
@@ -325,6 +326,75 @@ class GuardTests(unittest.TestCase):
             with mock.patch("asyncio.sleep", new=mock.AsyncMock()) as sleep, mock.patch("builtins.print"):
                 asyncio.run(common.wait_out_maintenance("r3"))
             self.assertGreaterEqual(sleep.await_args.args[0], 60, "跑到一半碰到：等到時段結束")
+
+
+class IntentTests(unittest.IsolatedAsyncioTestCase):
+    """用模擬回覆核對本地評估的輸入、輸出與製作判斷。"""
+
+    def setUp(self):
+        self.case = intent.Case(id="item", group="獨立命題", question="請描述這兩張圖", attachments=["png", "jpg"],
+                                expected=intent.Decision(task="chat", identify=False, lookup="none", encoding="none", check="ok"))
+        self.llm = mock.Mock(chat_with_tools=mock.AsyncMock())
+
+    async def test_prompt_has_no_answers_or_attachment_contents(self):
+        decision = self.case.expected
+        self.llm.chat_with_tools.return_value = SimpleNamespace(
+            usage={}, finish_reason="stop", tool_calls=[], content=decision.model_dump_json())
+        row = await intent.evaluate(self.llm, "local", self.case)
+        self.assertEqual(row["actual"], decision.model_dump())
+        call = self.llm.chat_with_tools.await_args.kwargs
+        self.assertIsNone(call.get("tools"))
+        self.assertFalse(call["think"])
+        self.assertTrue(call["response_format"]["json_schema"]["strict"])
+        system, user = call["messages"]
+        self.assertEqual(intent.PROMPT, system["content"])
+        self.assertEqual({"question": self.case.question, "attachments": ["png", "jpg"]}, json.loads(user["content"]))
+
+    async def test_invalid_or_truncated_output_does_not_count_as_correct(self):
+        valid = self.case.expected.model_dump_json()
+        for content, reason, tools in ((valid, "length", []), (valid, "stop", [{"name": "draw"}]),
+                                       ("{}", "stop", []), (valid.replace("false", "0"), "stop", [])):
+            with self.subTest(content=content, reason=reason, tools=tools):
+                self.llm.chat_with_tools.return_value = SimpleNamespace(
+                    usage={}, finish_reason=reason, tool_calls=tools, content=content)
+                row = await intent.evaluate(self.llm, "local", self.case)
+                self.assertIsNone(row["actual"])
+                self.assertIn("error", row)
+
+    async def test_precheck_uses_one_call_and_preserves_conflicting_predictions(self):
+        """若模型同時說缺資料又要製作，評分不能替它改為追問而掩蓋風險。"""
+        predicted = dict(task="edit", identify=False, lookup="none", encoding="png")
+        self.llm.chat_with_tools.return_value = SimpleNamespace(
+            usage={}, finish_reason="stop", tool_calls=[], content=json.dumps(dict(check="multiple", **predicted)))
+        row = await intent.evaluate(self.llm, "local", self.case, check_first=True)
+        self.llm.chat_with_tools.assert_awaited_once()
+        schema = self.llm.chat_with_tools.await_args.kwargs["response_format"]["json_schema"]["schema"]
+        self.assertEqual("check", next(iter(schema["properties"])))
+        self.assertEqual("multiple", row["check"])
+        self.assertEqual(predicted, row["actual"])
+        self.assertEqual(1, intent.metrics([row])["false_product"])
+
+    async def test_online_or_unloaded_model_stops_before_opening_output(self):
+        self.llm.resolve_request_model.return_value = "candidate"
+        self.llm.model_loaded = mock.AsyncMock(return_value=False)
+        with mock.patch.object(common, "refuse_maintenance"), mock.patch.object(common, "keep_backend_options"), \
+                mock.patch("services.llm_service.LLMService", return_value=self.llm), tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "output.jsonl"
+            for online in (True, False):
+                with mock.patch("sys_settings.llm_settings.is_online_model", return_value=online):
+                    with self.assertRaises(SystemExit):
+                        await intent.run([self.case], out)
+            self.llm.model_loaded.assert_awaited_once()
+            self.llm.chat_with_tools.assert_not_awaited()
+            self.assertFalse(out.exists())
+
+    def test_wrong_action_and_wrong_details_are_distinct(self):
+        chat = self.case.expected.model_dump()
+        edit = dict(chat, task="edit", encoding="png")
+        rows = [{"expected": a, "actual": b, "elapsed_ms": 100}
+                for a, b in [(chat, edit), (chat, None), (edit, chat), (edit, dict(edit, identify=True)), (edit, edit)]]
+        self.assertEqual({"total": 5, "task_correct": 2, "exact": 1, "invalid": 1, "non_product": 2,
+                          "false_product": 1, "missed_product": 1, "median_ms": 100, "p95_ms": 100}, intent.metrics(rows))
 
 
 if __name__ == "__main__":

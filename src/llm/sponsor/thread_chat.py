@@ -7,7 +7,7 @@
   `llm.retrievers`（人物卡、網搜來源）、`llm.persona`（人物卡分段、名字對照）、`llm.preprocess`（名字錨點、圖、等預覽）、
   `utils.discord_members`（是不是乾爹）、`utils.discord_content`（切段送出、回覆還在的那則、讀他回覆的那則、上傳上限）、
   `utils.chinese_text`（換字形）、`sys_settings`。
-  工具輪與製作附件由上層交進來（`ReplyEngine` 的 `askai_tools`、`tool_reply` 與 `create_output`），這裡不認 commands。
+  工具輪、需求判斷與製作附件由上層交進來（`ReplyEngine`），這裡不認 commands。
   上層：`commands.sponsor_commands`（乾爹串的訊息交給 `ThreadChat.handle`；開串後叫 `archive_extra_threads`；成員更新與
   啟動時叫 `sync_owner_locks`、`reconcile_locks`；把 `ThreadDocumentDesk` 登記成乾爹串交檔的地方）。
 
@@ -72,7 +72,7 @@
   （責任聲明這類擁有者刪不掉的；系統訊息不能回覆），再不行才不帶回覆；後面幾段從前一段指的那則接著找。
 - 回完更新最後活動時間；擁有者開著的串超過上限（照資料庫的最後活動時間算，不看 Discord 的 archived）就封存最久沒動的。
 - 產圖與做檔只看這一輪新收到、還沒回的本人訊息與參考圖，不讀原稿、人物卡或前文，普通對話也不提供做檔工具。
-  查天氣做檔缺地點時，追問送達後只接受同串、同一模型、本人五分鐘內下一則單獨補的地名。重啟後不從歷史還原。
+  追問地點送達後只接受同串、同一模型、本人五分鐘內下一則單獨補的地名。其他缺件請本人重送完整需求。重啟後不從歷史還原。
   付費前重查擁有者與選用的模型。附件或做檔單回覆原題，費用在私人串用小字顯示，下一輪不把它當聊天內容。
   非同步做檔仍由交檔處附成品與原稿，回答沒送成功也要放行已開的單。
 
@@ -91,7 +91,7 @@ import functools
 import io
 import logging
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Optional, Protocol, Sequence
 
@@ -117,7 +117,7 @@ from sys_settings.llm_settings import AskAICommandSettings, is_openai_model
 from sys_settings.sponsor_settings import SponsorSettings, available_models, resolve_model
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
-from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, referenced_message, send_model_text, sent_ids,
+from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, message_by_id, referenced_message, send_model_text, sent_ids,
                                    upload_limit as discord_upload_limit)
 from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
@@ -191,6 +191,8 @@ def failure_reason(kind: str, detail: Optional[str], *, model: Optional[str] = N
             return "GPT 總額度不夠"
         return _QUOTA_REASONS.get(detail or "", REASON_POOL_QUOTA)
     if kind == "claude_off":
+        if detail == "permission":
+            return "這題的使用資格、模型或工具權限已變更"
         return REASON_PAUSED
     if detail in {"credit", "org_limit", "workspace_limit", "spend_limit", "insufficient_quota"}:
         return f"{provider} 的服務額度不足"
@@ -212,6 +214,11 @@ class ReplyEngine(Protocol):
                           ref: Optional[str] = None, feature: Optional[str] = None,
                           hermes: bool = False,
                           allow_paid_web: bool = True) -> Any: ...
+
+    async def decide_output(self, question: str, model: str | None, *, attachments: Sequence[discord.Attachment],
+                            user, guild, feature: str, ref: str, authorize: Callable[[], Awaitable[bool]],
+                            notify: Callable[[list[str]], Awaitable[None]],
+                            prior: outputs.OutputPlan | None) -> outputs.OutputPlan | None: ...
 
     async def create_output(self, plan: outputs.OutputPlan, *, user, guild, docs: DocumentRound, trace_id: str,
                             ref: str, feature: str, limit: int,
@@ -601,6 +608,11 @@ def _location_scope(channel, owner) -> dict[str, Any]:
     return {"feature": "sponsor_chat", "channel_id": channel.id, "user_id": owner.id}
 
 
+def _private_notes(lines: Sequence[str]) -> str:
+    """費用與額度提醒每一行都用小字，避免下一輪當成回答帶給模型。"""
+    return "\n".join(f"-# {line}" for note in lines for line in note.splitlines())
+
+
 @dataclass
 class _Turn:
     """一串正在跑的那一輪：跑的時候又有新訊息就記一筆，跑完再跑一輪。`sent`：這一輪的回答已經整個送出（之後才出錯
@@ -644,7 +656,7 @@ class ThreadChat:
             self._locations.discard(**scope)
             logger.warning("乾爹串：查不到 %s 是誰的串，這則不回：%s", message.channel.id, exc)
             return
-        if thread is None or message.author.id != thread.owner_id:
+        if thread is None or message.author.id != thread.owner_id or message.channel.guild.id != thread.guild_id:
             self._locations.discard(**scope)
             return
         if switches.current().sponsor_chat_mode != "on":
@@ -712,33 +724,52 @@ class ThreadChat:
         history = [m async for m in channel.history(limit=self.settings.history_messages)]
         history.reverse()
         bot_id = guild.me.id
+        # 已答過的事件重送時，連可能付費的代判都不能再跑一次。
+        _, pending = split_history(history, owner_id=thread.owner_id, bot_id=bot_id, include_context=False)
+        if not pending:
+            return
         last_answer = next((m for m in reversed(history) if _is_answer(m, bot_id)), None)
         plan = None
-        resumed = False
         if trigger:
             scope = _location_scope(channel, owner)
             message_id, question, selected, original_ids = trigger
-            current = next((m for m in reversed(history) if m.author.id == thread.owner_id and m.type in _SPOKEN), None)
-            if current and current.id == message_id and current.content == question:
-                changed = original_ids != _attachment_ids(current)
-                # 事件晚到時，訊息編號仍能辨認他是在追問送出前就講了這句。
-                if (changed or turn.again or current.reference is not None
-                        or (last_answer is not None and message_id < last_answer.id)):
+            current = pending[-1]
+            if current.id == message_id and current.content == question:
+                model = resolve_model(selected, current=switches.current())
+                authorize = functools.partial(self._authorize_output, channel, thread, owner, model)
+                if original_ids != _attachment_ids(current):
                     self._locations.discard(**scope)
-                plan = self._locations.plan(question, resolve_model(selected, current=switches.current()),
-                                            attachments=current.attachments, **scope)
-                resumed = plan is not None and plan.question != question
-                if plan and changed:
-                    plan = replace(plan, error="這則訊息的附件已變更，請重新送出。這次沒有扣款。", needs_location=False)
+                    plan = outputs.OutputPlan(question, model, "", "這則訊息的附件已變更，請重新送出。這次沒有製作。")
+                else:
+                    # 事件晚到時照訊息編號判斷先後。併入其他問題、附圖或回覆別人都不能當作補地點。
+                    if (turn.again or len(pending) != 1 or current.attachments or current.reference is not None
+                            or (last_answer is not None and message_id < last_answer.id)):
+                        self._locations.discard(**scope)
+                        prior = None
+                    else:
+                        prior = self._locations.take(**scope)
+
+                    async def notify(lines: list[str]) -> None:
+                        if notes := _private_notes(lines):
+                            await channel.send(notes, allowed_mentions=discord.AllowedMentions.none())
+
+                    plan = await self.engine.decide_output(
+                        question, model, attachments=current.attachments, user=owner, guild=guild,
+                        feature="sponsor_chat", ref=str(thread.thread_id), authorize=authorize, notify=notify, prior=prior)
+                    if plan and plan.with_reference and not plan.error:
+                        # 等待分類時可能已刪改原圖。只重讀本人這一則，不能從前文補圖。
+                        latest = await message_by_id(channel, message_id, what="乾爹串改圖原訊息", log=logger)
+                        if (latest is None or latest.author.id != owner.id or latest.content != question
+                                or _attachment_ids(latest) != original_ids):
+                            plan = outputs.OutputPlan(question, model, "", "原訊息或附圖已變更或讀不到，請重新送出。這次沒有製作。")
+                        else:
+                            pending[-1] = latest
             else:
                 self._locations.discard(**scope)
-        context, pending = split_history(history, owner_id=thread.owner_id, bot_id=bot_id, include_context=plan is None)
-        # Discord 可能先讓讀串看到插入的問題，之後才送來那一則的事件。合併多則時不把最後一句當付費確認。
-        if resumed and len(pending) > 1:
-            plan = None
+        if plan is None:
             context, pending = split_history(history, owner_id=thread.owner_id, bot_id=bot_id)
-        if not pending:
-            return
+            if not pending:
+                return
         # 回覆的對象：這一輪的最後一則；回答途中被刪了從新到舊找還在的，都不在就回覆讀到的最後一則回答，再退回這一輪
         # 讀到的任何一則 bot 講的（責任聲明這類擁有者刪不掉的；系統訊息不能回覆）：都比回答途中新講的舊
         said = [m.id for m in reversed(history)
@@ -749,36 +780,37 @@ class ThreadChat:
         targets = list(dict.fromkeys(candidates + said))
         trace = f"sp-{str(owner.id)[-4:]}-{int(time.time() * 1000)}"
         if plan is not None:
-            await self._output(channel, thread, owner, turn, pending[-1], plan, targets, trace)
+            await self._output(channel, thread, owner, turn, pending[-1], plan, targets, trace, authorize)
             return
         await self._round(channel, thread, owner, turn, history=history, pending=pending, context=context,
                           targets=targets, trace=trace)
 
+    async def _authorize_output(self, channel, thread: SponsorThread, owner, model: str | None) -> bool:
+        """代判及製作都要在付費前重查，避免把這次要求送給剛換上的另一家。"""
+        guild = channel.guild
+        try:
+            latest = await asyncio.to_thread(self.store.get, thread.thread_id)
+        except SponsorStoreError:
+            return False
+        if latest is None or latest.owner_id != owner.id or latest.guild_id != guild.id:
+            return False
+        member = await resolve_member(guild, owner.id)
+        switch = switches.current()
+        if (not member or not is_sponsor(member) or switch.sponsor_chat_mode != "on" or channel.locked
+                or not model or resolve_model(latest.model, current=switch) != model):
+            return False
+        return all(channel.permissions_for(who).attach_files for who in (member, guild.me))
+
     async def _output(self, channel, thread: SponsorThread, owner, turn: _Turn, message, plan: outputs.OutputPlan,
-                      targets: Sequence[int], trace: str) -> None:
+                      targets: Sequence[int], trace: str, authorize: Callable[[], Awaitable[bool]]) -> None:
         """只讓這次的提問產生附件。保留對原題的回覆指向，模型沒答或做檔失敗也不交給本地重做。"""
         guild = channel.guild
-
-        async def authorize() -> bool:
-            try:
-                latest = await asyncio.to_thread(self.store.get, thread.thread_id)
-            except SponsorStoreError:
-                return False
-            if latest is None or latest.owner_id != owner.id or latest.guild_id != guild.id:
-                return False
-            member = await resolve_member(guild, owner.id)
-            switch = switches.current()
-            if (not member or not is_sponsor(member) or switch.sponsor_chat_mode != "on" or channel.locked
-                    or not plan.model or resolve_model(latest.model, current=switch) != plan.model):
-                return False
-            return all(channel.permissions_for(who).attach_files for who in (member, guild.me))
-
         docs = DocumentRound(thread_id=thread.thread_id, reply_targets=list(targets))
         answered: list[int] = []
         try:
             error = plan.error
             ask_location = False
-            if not error or plan.needs_location:
+            if not error or plan.needs_location or plan.clarify:
                 if not plan.model:
                     error = outputs.CHOOSE_MODEL
                 elif not message.attachments and image_marker(message):
@@ -786,6 +818,8 @@ class ThreadChat:
                 elif plan.needs_location:
                     ask_location = True
                     error += "請在 5 分鐘內於本串下一則只回地名，例如「台北市」。收到地名後會使用乾爹額度查資料並做檔。"
+                elif plan.clarify:
+                    error += "請在下一則訊息重送完整需求和需要的附件。"
             if error:
                 result = outputs.OutputDelivery(public=error)
             else:
@@ -794,15 +828,15 @@ class ThreadChat:
                         plan, user=owner, guild=guild, docs=docs, trace_id=trace, ref=str(thread.thread_id),
                         feature="sponsor_chat", limit=discord_upload_limit(guild), authorize=authorize,
                         reference=message.attachments[0] if plan.with_reference else None)
-            notes = "".join(f"\n-# {line}" for note in result.private for line in note.splitlines())
+            notes = _private_notes(result.private)
             files = [result.file] if result.file else []
-            text = (result.public + notes).strip() or "這次沒有製作附件。"
+            text = f"{result.public}\n{notes}".strip() or "這次沒有製作附件。"
             try:
                 posted = await _deliver_files(channel, targets, text, files)
             except DISCORD_IO_ERRORS:
                 if not files:
                     raise
-                posted = await _deliver_files(channel, targets, "附件無法送出，沒有重新製作。" + notes, [])
+                posted = await _deliver_files(channel, targets, f"附件無法送出，沒有重新製作。\n{notes}".strip(), [])
             answered.extend(sent_ids([posted]))
             turn.sent = True
             if ask_location and not turn.trigger and answered:

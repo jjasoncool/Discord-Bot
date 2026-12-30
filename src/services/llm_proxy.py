@@ -600,11 +600,24 @@ class RelayJob:
     response_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     #: 試答只准把這件工作自己的題目送出一次，避免 Hermes 的自動重試產生第二筆費用。
     trial_price: Optional[ClaudeModelPrice] = None
-    trial_started: bool = False
+    single_request: bool = False
+    request_claimed: bool = False
+    authorize: Optional[Callable[[], Awaitable[bool]]] = field(default=None, repr=False)
 
-    def claim_trial(self, history: dict[str, Any]) -> bool:
+    async def permitted(self) -> bool:
+        """只接受登記工作時 bot 留下的檢查。無法確認時不繼續付費。"""
+        if self.authorize is None:
+            return True
+        try:
+            return await self.authorize()
+        except Exception as exc:  # 邊界：上層的 Discord 或資料庫授權回呼失敗，轉送端一律停止付費。
+            logger.warning("線上模型無法重查工作授權 feature=%s kind=%s", self.charge.feature, type(exc).__name__)
+            return False
+
+    def claim_once(self, history: dict[str, Any]) -> bool:
         """即使標頭認得到，也只接受一次完整原題；核對和占用之間不讓出執行權。"""
-        if (self.trial_started or self.charge.feature != FEATURE_MODEL_TRIAL or self.allowed_tools != frozenset()
+        if (self.request_claimed or (self.trial_price is not None and self.charge.feature != FEATURE_MODEL_TRIAL)
+                or self.allowed_tools != frozenset()
                 or self.tool_check != "enforce" or self.input_mark is None or len(history["messages"]) != 1):
             return False
         seen = _first_user_text(history)
@@ -613,7 +626,7 @@ class RelayJob:
         content = history["messages"][0]["content"]
         if isinstance(content, list) and len(content) != 1:
             return False
-        self.trial_started = True
+        self.request_claimed = True
         return True
 
     def saw_tool_use(self, use_id: str) -> None:
@@ -1521,6 +1534,11 @@ def _failed(job: Optional[RelayJob], kind: str, detail: Optional[str], response:
     return response
 
 
+def _permission_denied(job: RelayJob) -> web.Response:
+    return _failed(job, "claude_off", "permission",
+                   _anthropic_error(403, "permission_error", "這題的模型或使用資格已變更", retry=False))
+
+
 #: 狀態面板列一次模型最多等幾秒
 _PROBE_SECONDS = 15
 
@@ -1662,13 +1680,16 @@ class ClaudeRelay:
         if raw.get("model") != job.model:
             return _failed(job, "claude_unavailable", "bad_request", _anthropic_error(
                 400, "invalid_request_error", f"這件工作只放行 {job.model}，收到 {raw.get('model')!r}", retry=False))
+        if not await job.permitted():
+            return _permission_denied(job)
         price = job.trial_price or (self._openai_prices if responses else self._prices)().get(job.model)
         if price is None:
             return _failed(job, "claude_unavailable", "bad_request",
                            _anthropic_error(400, "invalid_request_error", f"價目表沒有 {job.model}", retry=False))
-        if job.trial_price is not None and not job.claim_trial(history):
-            return _failed(job, "claude_unavailable", "trial_request",
-                           _anthropic_error(403, "permission_error", "試答只接受一次原題", retry=False))
+        if (job.trial_price is not None or job.single_request) and not job.claim_once(history):
+            reason = "trial_request" if job.trial_price is not None else "single_request"
+            return _failed(job, "claude_unavailable", reason,
+                           _anthropic_error(403, "permission_error", "這件工作只接受一次原題", retry=False))
 
         if responses:
             try:
@@ -1799,6 +1820,8 @@ class ClaudeRelay:
                            _quota_error(f"這件工作的預算 {job.budget_usd:.2f} 美元用完了"))
         body[limit_name] = min(asked, affordable)
         estimate = estimate_usd(job.model, {job.model: price}, input_tokens=input_tokens, max_tokens=body[limit_name])
+        if job.single_request and not 0 < estimate <= job.budget_usd:
+            return _failed(job, "claude_unavailable", "job_budget", _quota_error("本題預扣估計超出上限"))
         job.last_estimate_usd = estimate
         try:
             return await self.ledger.areserve(job.charge, estimate)
@@ -2143,12 +2166,16 @@ class ClaudeRelay:
         job.settling += 1      # 轉送中也算：工作結束時要等它送完、結算寫完，花費才準
         # 呼叫端給的讀法不接 `saw_tool_use`：備援使用自己的回應，工具編號不算進主模型
         meter = meter or _Meter(job.model, self._ticket_recorder(job, job_id), on_tool_id=job.saw_tool_use)
-        outcome = "keep"   # keep＝沒收到用量（照輸入估計結算）、release＝撤銷（上游沒收）、settle＝照用量結算
+        outcome = "release"   # 送出前撤銷，送出後依實際用量或保留的預估值結算。
         responses = isinstance(meter, _ResponsesMeter)
         url = (self.settings.openai_upstream.rstrip("/") + "/v1/responses" if responses
                else self.settings.relay_upstream.rstrip("/") + "/v1/messages")
         accepted = False
         try:
+            # 排隊或預扣時可能已失去加成。檢查途中取消也應撤銷，不能按已送出估列。
+            if not await job.permitted():
+                return _permission_denied(job)
+            outcome = "keep"
             async with self._session() as session, session.post(url, json=body, headers=headers,
                                                                  allow_redirects=False) as upstream:
                 passed = self._passed_headers(upstream)

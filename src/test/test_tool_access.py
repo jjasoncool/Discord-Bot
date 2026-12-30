@@ -408,6 +408,7 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
 
     def test_attachments_use_only_the_requested_format_and_current_message(self):
         h = self.harness(on=True)
+        check = mock.AsyncMock(return_value=True)
         h.switch.claude_document_mode = h.switch.claude_mode = "on"
         orders = object()
         self.enterContext(mock.patch.object(lc, "get_document_orders", return_value=orders))
@@ -417,10 +418,11 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(feature=feature):
                 docs = DocumentRound(thread_id=501, reply_targets=[1003])
                 allowed = tool_access.allowed_tools(feature, "sponsor")
-                tool = lc._claude_document_tools(docs, feature, allowed, 1111, ref, fmt="pdf")
+                tool = lc._claude_document_tools(docs, feature, allowed, 1111, ref, authorize=check, fmt="pdf")
                 self.assertEqual((feature, ("pdf",)), (tool.feature, tool.formats))
                 self.assertEqual(("sponsor", "claude_document", "1111", ref),
                                  (tool.charge.workspace, tool.charge.feature, tool.charge.user_id, tool.charge.ref))
+                self.assertIs(check, tool.authorize)
                 self.assertIs(docs, tool.round)
                 self.assertIs(orders, tool.orders)
                 self.assertEqual(lc.HERMES_SETTINGS.chat_budget_usd, tool.keep_usd)
@@ -430,20 +432,21 @@ class AskaiSwitchTests(unittest.IsolatedAsyncioTestCase):
 
     def test_attachment_checks_grant_feature_provider_and_open_formats(self):
         h = self.harness(on=True)
+        check = mock.AsyncMock(return_value=True)
         h.switch.claude_document_mode = h.switch.claude_mode = "on"
         cfg = ClaudeDocuments(askai_premium=("docx",), sponsor_chat=("docx",))
         settings = self.enterContext(mock.patch.object(lc, "document_settings", return_value=cfg))
         docs = DocumentRound(thread_id=501, reply_targets=[])
         for feature, mode in (("sponsor_chat", "sponsor_chat_mode"), ("askai_premium", "askai_premium_mode")):
             allowed = tool_access.allowed_tools(feature, "sponsor")
-            self.assertIsNone(lc._claude_document_tools(docs, feature, (), 1111, "t", fmt="docx"))
-            self.assertIsNone(lc._claude_document_tools(docs, feature, allowed, 1111, "t", fmt="pdf"))
+            self.assertIsNone(lc._claude_document_tools(docs, feature, (), 1111, "t", authorize=check, fmt="docx"))
+            self.assertIsNone(lc._claude_document_tools(docs, feature, allowed, 1111, "t", authorize=check, fmt="pdf"))
             for key in (mode, "claude_mode", "claude_document_mode"):
                 with self.subTest(feature=feature, off=key), mock.patch.object(h.switch, key, "off"):
-                    self.assertIsNone(lc._claude_document_tools(docs, feature, allowed, 1111, "t", fmt="docx"))
+                    self.assertIsNone(lc._claude_document_tools(docs, feature, allowed, 1111, "t", authorize=check, fmt="docx"))
         settings.side_effect = RuntimeError("讀不到設定")
         with self.assertLogs(lc.logger, "WARNING"):
-            self.assertIsNone(lc._claude_document_tools(docs, "askai_premium", allowed, 1111, "t", fmt="docx"))
+            self.assertIsNone(lc._claude_document_tools(docs, "askai_premium", allowed, 1111, "t", authorize=check, fmt="docx"))
 
     async def test_the_tool_loop_passes_the_table_to_the_intel_client(self):
         h = self.harness(on=True)

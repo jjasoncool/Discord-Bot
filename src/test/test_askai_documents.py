@@ -8,7 +8,7 @@
   - bot 在這個頻道貼得了附檔與回覆、發問者自己也能附加檔案，才給做檔工具
   - 一題結束：有貼出回答才放行交檔；一段都沒貼出去就在背景取消這一輪；bot 停機中不動，留給重啟收尾
 
-同檔另有上傳上限、取消一輪時講給誰幾組。頻道、互動、私訊與做檔服務都是假的。
+同檔另驗補充表單守住本人和原題、線上代判兩輪共用預扣上限。頻道、互動、私訊與做檔服務都是假的。
 """
 import asyncio
 import logging
@@ -24,7 +24,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
-from commands import askai_documents as ad  # noqa: E402
+from commands import askai_documents as ad, llm_commands as lc  # noqa: E402
+from utils import output_intent  # noqa: E402
 from services.claude_documents import DOCUMENT_FEATURE, REASONS, Delivery, DocFile, DocOrder  # noqa: E402
 from services.claude_usage import SPONSOR, Charge, Notice, notice_line  # noqa: E402
 from utils.discord_content import DM_UPLOAD_LIMIT, channel_url, masked_link  # noqa: E402
@@ -532,6 +533,178 @@ class CancelTests(DeskTestBase):
         link = masked_link("問那題的頻道", channel_url(GUILD, CHANNEL))
         self.assertEqual([f"/askai 做檔：{link}", "這題取消了，檔也不貼了；這份記 $0.40"],
                          self.user.dms[-1].content.splitlines())
+
+
+class RevisionTests(unittest.IsolatedAsyncioTestCase):
+    """用真正的按鈕和表單跑到入隊前。Discord、分類回覆、權限和佇列使用替身。"""
+
+    def setUp(self):
+        self.cog = lc.LLMCommands.__new__(lc.LLMCommands)
+        self.cog.llm_service = SimpleNamespace(resolve_request_model=lambda: "local",
+                                               chat_with_tools=mock.AsyncMock(side_effect=ConnectionError))
+        self.run_job = mock.AsyncMock()
+        self.cog._hermes_chat = SimpleNamespace(run=self.run_job)
+        self.model = "gpt-6.2-sol"
+        self.interaction = self.origin()
+        self.enterContext(mock.patch.object(lc, "is_sponsor", return_value=True))
+        self.enterContext(mock.patch.object(lc, "is_sponsor_thread", return_value=False))
+        self.enterContext(mock.patch.object(lc, "require_access", return_value=True))
+        self.enterContext(mock.patch.object(lc, "_premium_menu", return_value={self.model: ("GPT", "")}))
+        self.enterContext(mock.patch.object(ad, "files_postable", return_value=True))
+        self.reply = self.enterContext(mock.patch.object(lc, "safe_send_interaction_message"))
+        self.cog._ensure_askai_worker = mock.Mock()
+
+    @staticmethod
+    def origin(uid=ASKER, channel_id=CHANNEL, guild_id=GUILD):
+        user = SimpleNamespace(id=uid)
+        return SimpleNamespace(id=111, user=user, channel_id=channel_id, channel=SimpleNamespace(id=channel_id),
+                               guild=SimpleNamespace(id=guild_id, get_member=lambda who: user),
+                               response=mock.AsyncMock())
+
+    async def form(self, draft, revised):
+        owner = self.origin()
+        await draft.revise.callback(owner)
+        form = owner.response.send_modal.await_args.args[0]
+        self.assertIn(draft.question, form.children[0].content)
+        self.assertEqual(form.text.default or "", draft.supplement)
+        form.text._refresh_state(owner, {"value": revised})
+        return form
+
+    async def test_only_the_original_context_can_submit_and_only_once(self):
+        submit = mock.AsyncMock()
+        draft = ad.ReviseRequest(self.interaction, "準備一份文件", submit)
+        first = await self.form(draft, "製作一份台中一日遊 PDF")
+        second = await self.form(draft, "製作一份台南一日遊 PDF")
+        for other in (self.origin(uid=OTHER), self.origin(channel_id=1), self.origin(guild_id=OTHER_GUILD)):
+            await first.on_submit(other)
+            other.response.send_message.assert_awaited_once()
+        submit.assert_not_awaited()
+        await asyncio.gather(first.on_submit(self.interaction), second.on_submit(self.origin()))
+        submit.assert_awaited_once_with(self.interaction, "製作一份台中一日遊 PDF")
+
+    async def test_cancel_and_expiry_also_invalidate_already_open_forms(self):
+        submit = mock.AsyncMock()
+        for cancel in (True, False):
+            draft = ad.ReviseRequest(self.interaction, "請畫圖", submit)
+            form = await self.form(draft, "請畫一隻貓")
+            if cancel:
+                await draft.cancel.callback(self.interaction)
+            else:
+                draft.deadline = 0
+            await form.on_submit(self.origin())
+        submit.assert_not_awaited()
+
+    async def test_two_revisions_keep_the_same_attachment_and_submit_the_final_text_once(self):
+        from test.test_askai_flow import _RecordedQueue, _decision
+
+        pending = _decision("clarify", check="change")
+        classify = self.enterContext(mock.patch.object(output_intent, "classify", side_effect=[
+            pending, pending, _decision("edit", encoding="jpeg")]))
+        queue = _RecordedQueue()
+        items = queue.items
+        self.enterContext(mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", queue))
+        image = SimpleNamespace(filename="PRIVATE.png")
+        await self.cog._start_askai(self.interaction, "參考這張", image, self.model)
+        for previous, revised in (("", "換個畫風"), ("換個畫風", "改成水彩海景，輸出 JPG")):
+            view = self.reply.await_args.kwargs["view"]
+            self.assertEqual(previous, view.supplement)
+            prompt, controls = self.reply.await_args_list[-2:]
+            self.assertNotIn("view", prompt.kwargs)
+            self.assertTrue(prompt.kwargs["ephemeral"])
+            self.assertIn("參考這張", prompt.args[1])
+            self.assertIn("修改", prompt.args[1])
+            self.assertIn("公開", controls.args[1])
+            self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
+            self.assertFalse(items)
+            form = await self.form(view, revised)
+            await form.on_submit(self.origin())
+        self.assertEqual(classify.await_count, 3)
+        self.assertEqual([call.args[3] for call in classify.await_args_list], [["png"]] * 3)
+        self.assertEqual(len(items), 1)
+        self.assertEqual((items[0].plan.fmt, items[0].model, items[0].question),
+                         ("jpeg", self.model, f"參考這張\n補充：{revised}"))
+        self.assertEqual(("參考這張", revised), (items[0].plan.original, items[0].plan.supplement))
+        self.assertEqual(items[0].question, classify.await_args.args[2])
+        self.assertIs(items[0].image, image)
+        self.run_job.assert_not_awaited()
+
+    async def test_revoked_model_stops_the_revision_before_classification(self):
+        from test.test_askai_flow import _decision
+
+        classify = self.enterContext(mock.patch.object(output_intent, "classify", return_value=_decision("clarify")))
+        await self.cog._start_askai(self.interaction, "做一份文件", None, self.model)
+        form = await self.form(self.reply.await_args.kwargs["view"], "幫我做活動公告 PDF")
+        with mock.patch.object(lc, "_premium_menu", return_value={}):
+            await form.on_submit(self.origin())
+        self.assertEqual(1, classify.await_count)
+        self.cog._ensure_askai_worker.assert_not_called()
+
+    async def decide(self, *, budget=None, prior=None, question="幫我製作一份公告 PDF", feature=ad.FEATURE):
+        self.notify = mock.AsyncMock()
+        return await self.cog.decide_output(
+            question, self.model, attachments=(), user=self.interaction.user, guild=self.interaction.guild,
+            feature=feature, ref="request", authorize=mock.AsyncMock(return_value=True), notify=self.notify,
+            prior=prior, budget=budget)
+
+    @staticmethod
+    def answer(task, **changes):
+        from test.test_askai_flow import _decision
+
+        return lc.JobResult("fake", "completed", output=_decision(task, **changes).model_dump_json(),
+                            spent_usd=0.003, estimate_usd=0.043)
+
+    async def test_local_failure_shares_reservations_across_two_online_jobs(self):
+        for model in (self.model, "claude-sonnet-5-5"):
+            self.model = model
+            self.run_job.reset_mock()
+            self.run_job.side_effect = [self.answer("pdf"), self.answer("pdf")]
+            with mock.patch.object(lc, "check_claude_request"):
+                plan = await self.decide()
+            self.assertEqual(plan.fmt, "pdf")
+            first, second = (call.args[0] for call in self.run_job.await_args_list)
+            for job in (first, second):
+                self.assertEqual(job.model, model)
+                self.assertTrue(job.single_request)
+                self.assertEqual(job.allowed_tools, frozenset())
+                self.assertTrue(await job.authorize())
+            self.assertAlmostEqual(0.10, first.budget_usd)
+            self.assertAlmostEqual(0.057, second.budget_usd)
+            self.notify.assert_awaited_once()
+
+    async def test_revisions_do_not_reset_the_backup_allowance(self):
+        self.run_job.side_effect = [self.answer("clarify", check="place"), self.answer("pdf")]
+        with mock.patch.object(lc, "check_claude_request"):
+            first = await self.decide()
+            stopped = await self.decide(budget=first.budget)
+        self.assertTrue(first.clarify)
+        self.assertIn("0.10", stopped.error)
+        self.assertEqual(self.run_job.await_count, 2)
+        self.assertAlmostEqual(self.run_job.await_args.args[0].budget_usd, 0.057)
+
+    async def test_a_paid_refusal_or_an_unsettled_result_stops_here(self):
+        for attr, value in (("refusal", "refusal"), ("cost_complete", False), ("estimate_usd", 0.12),
+                            ("failure", ("claude_unavailable", "job_budget"))):
+            result = self.answer("pdf")
+            setattr(result, attr, value)
+            self.run_job.side_effect = [result]
+            self.run_job.reset_mock()
+            with mock.patch.object(lc, "check_claude_request"):
+                plan = await self.decide()
+            self.assertTrue(plan.error)
+            self.run_job.assert_awaited_once()
+
+    async def test_thread_only_resumes_a_confirmed_place_for_the_original_model(self):
+        prior = lc.openai_outputs.OutputPlan("今天天氣做成 Excel", self.model, "", needs_location=True, clarify=True)
+        decision = output_intent.CheckedPlaceDecision(task="xlsx", check="ok", encoding="none",
+                                                     identify=False, lookup="required", resume=True)
+        with mock.patch.object(output_intent, "classify", return_value=decision) as classify:
+            plan = await self.decide(prior=prior, question="高雄市", feature="sponsor_chat")
+            self.assertEqual(plan.question, "今天天氣做成 Excel\n地點：高雄市")
+            self.assertEqual(classify.await_args.kwargs["prior"], prior.question)
+            self.model = "claude-sonnet-5-5"
+            stopped = await self.decide(prior=prior, question="台南市", feature="sponsor_chat")
+            self.assertTrue(stopped.error)
+            classify.assert_awaited_once()
 
 
 if __name__ == "__main__":

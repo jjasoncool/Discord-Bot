@@ -3,11 +3,11 @@
 守的底線：
   - 整張單預扣一筆、只結算一次、記的不超過預扣；串流中估計超過能花的就關上游；剩的不夠就不開、不留預扣
   - 回答公開的那一輪，跟錢有關的拒絕模型只拿到做不了，原句只給本人
-  - 等那一輪的回答貼完才交檔、回覆在回答底下；等太久照樣交
+  - 乾爹串交檔回覆在回答底下，/askai 要連同回答交付時只公開完整成品
   - 交成沒有都刪 Anthropic 上的檔，刪不掉的每小時再刪；表上不存內容與標題
   - 重啟後做到一半的照預扣額結算、講中斷；不重複交、不重複結算
 
-同檔另有設定、給不給工具（`document_offer`）、請求本文、pause_turn、刪串與取消、群主警報幾組。
+同檔另有設定、給不給工具（`document_offer`）、請求本文、送出與續作前重查授權、刪串與取消、群主警報幾組。
 Anthropic 是本機的假伺服器，帳與單的表在記憶體裡，時間是假時鐘。
 """
 import asyncio
@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -271,6 +272,10 @@ class FakeDesk:
         return self.result
 
 
+async def permit():
+    return True
+
+
 class DocTestBase(unittest.IsolatedAsyncioTestCase):
     """各組共用的場景，做檔用到的開關都開；每位乾爹這期上限 10 美元，`spend` 之後剩多少照它算。"""
 
@@ -295,7 +300,7 @@ class DocTestBase(unittest.IsolatedAsyncioTestCase):
                                             lambda kind=None, **kw: self.outcomes.append(("error", kind))))
         self.wall = datetime(2026, 11, 26, 7, 0, tzinfo=timezone.utc)
         self.store = MemoryStore(lambda: self.wall)
-        self.cfg = doc_config()
+        self.cfg = doc_config(askai_premium=("docx",))
         self.switch = SimpleNamespace(claude_mode="on", claude_document_mode="on", sponsor_chat_mode="on",
                                       askai_premium_mode="on", sponsor_research_mode="off")
         self.rules = "做檔規則"
@@ -324,9 +329,10 @@ class DocTestBase(unittest.IsolatedAsyncioTestCase):
         return [r for r in self.db.rows if r["feature"] == cd.DOCUMENT_FEATURE]
 
     async def open(self, *, formats=("docx",), thread=THREAD, title="報告", markdown="# 報告\n內容", targets=(11,),
-                   feature="sponsor_chat", lock=None, origin=None):
+                   feature="sponsor_chat", lock=None, origin=None, authorize=permit):
         return await self.orders.open(feature=feature, charge=self.charge, thread_id=thread, formats=formats,
-                                      title=title, markdown=markdown, reply_targets=targets, lock=lock, origin=origin)
+                                      title=title, markdown=markdown, reply_targets=targets, lock=lock, origin=origin,
+                                      authorize=authorize)
 
     async def finish(self, order: cd.DocOrder) -> None:
         done, _ = await asyncio.wait({order.task}, timeout=10)
@@ -541,7 +547,7 @@ class OpeningTests(DocTestBase):
 
     async def test_each_feature_has_its_own_slots(self):
         """同時在做的張數照功能各算各的：乾爹串的位子滿了，/askai 高階照樣開得成；它自己的滿了才回「做檔的人多」。"""
-        self.cfg = doc_config(slots=1)
+        self.cfg = doc_config(slots=1, askai_premium=("docx",))
         for _ in range(2):
             self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
         sponsor = await self.open()
@@ -608,7 +614,7 @@ class OpeningTests(DocTestBase):
         self.upstream.scripts.append({"events": start() + bash(0, "ls"), "hang": True})
         self.spend(8.4)
         order = await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=THREAD, formats=("docx",),
-                                       title="", markdown="x", reply_targets=(), keep_usd=1.0)
+                                       title="", markdown="x", reply_targets=(), keep_usd=1.0, authorize=permit)
         self.assertIsInstance(order, cd.DocOrder, order)
         self.assertAlmostEqual(0.6, order.reservation.estimate_usd, places=5,
                                msg="剩 1.6、留 1.0：照 0.6 預扣，不是上限 1.5")
@@ -619,7 +625,7 @@ class OpeningTests(DocTestBase):
         other = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id="333", ref="777")
         self.assertEqual(f"做不了：額度不夠（剩 $1.00；做一份最少要 ${self.floor_usd('y'):.2f}，還要留 $1.00 給這次的回答）",
                          await self.orders.open(feature="sponsor_chat", charge=other, thread_id=777, formats=("docx",),
-                                                title="", markdown="y", reply_targets=(), keep_usd=1.0),
+                                                title="", markdown="y", reply_targets=(), keep_usd=1.0, authorize=permit),
                          "剩 1.0 全都要留給這一輪：開不成")
 
     async def test_refusals_about_money_are_told_apart(self):
@@ -627,7 +633,7 @@ class OpeningTests(DocTestBase):
         self.spend(9.9)
         self.assertIsInstance(await self.open(), cd.MoneyRefusal)
         kept = await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=THREAD, formats=("docx",),
-                                      title="", markdown="x", reply_targets=(), keep_usd=1.0)
+                                      title="", markdown="x", reply_targets=(), keep_usd=1.0, authorize=permit)
         self.assertIsInstance(kept, cd.MoneyRefusal, "替這一輪留的錢不夠也是")
         self.switch.claude_document_mode = "off"
         paused = await self.open()
@@ -652,7 +658,7 @@ class OpeningTests(DocTestBase):
         self.upstream.scripts.append(made("file_3"))
         self.upstream.add_file("file_3", "document.docx")
         second = await self.orders.open(feature="sponsor_chat", charge=other, thread_id=777, formats=("docx",),
-                                        title="", markdown="x", reply_targets=())
+                                        title="", markdown="x", reply_targets=(), authorize=permit)
         self.assertEqual(1.5, second.reservation.estimate_usd, "錢夠時照格式的上限")
         second.hand_over()
         await self.finish(second)
@@ -690,7 +696,8 @@ class OpeningTests(DocTestBase):
 
         async def open_at(thread_id, lock):
             return await self.orders.open(feature="sponsor_chat", charge=self.charge, thread_id=thread_id,
-                                          formats=("docx",), title="", markdown="x", reply_targets=(), lock=lock)
+                                          formats=("docx",), title="", markdown="x", reply_targets=(), lock=lock,
+                                          authorize=permit)
 
         first = await open_at(THREAD, "askai:5")
         self.assertIsInstance(first, cd.DocOrder, first)
@@ -728,6 +735,95 @@ class OpeningTests(DocTestBase):
 
 
 # ── 送出與串流 ──
+
+class AuthorizationTests(DocTestBase):
+    """讓資格或設定在開單途中失效，用假上游收到的請求和帳上的實扣驗證停在哪一步。"""
+
+    async def test_an_invalid_charge_closed_format_or_denied_user_cannot_reserve(self):
+        for charge in (cu.Charge(cu.NIGHTLY, cd.DOCUMENT_FEATURE, user_id=SPONSOR_ID),
+                       cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, provider="openai", user_id=SPONSOR_ID),
+                       cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE),
+                       cu.Charge(cu.SPONSOR, "askai_premium", user_id=SPONSOR_ID)):
+            with self.subTest(charge=charge), mock.patch.object(self, "charge", charge):
+                self.assertEqual(cd._DENIED, await self.open())
+        self.assertEqual(cd._DENIED, await self.open(feature="askai_premium", formats=("pptx",)))
+        self.assertEqual(cd._DENIED, await self.open(authorize=mock.AsyncMock(return_value=False)))
+        self.assertEqual([], self.document_rows())
+        self.assertEqual([], self.upstream.requests)
+
+    async def test_a_tool_order_losing_permission_during_reservation_never_reaches_anthropic(self):
+        async def authorized():
+            return not self.document_rows()
+
+        round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[11])
+        tools = cd.DocumentTools(self.orders, feature="sponsor_chat", charge=self.charge, round=round_,
+                                 formats=("docx",), instructions="", authorize=authorized)
+        await tools.execute(cd.DOCUMENT_TOOL_NAME, {"formats": ["docx"], "content_markdown": "# 週報"})
+        round_.finish([22])
+        order, = round_.orders
+        await self.finish(order)
+        self.assertIsNone(order.authorize)
+        self.assertEqual([], self.upstream.requests)
+        self.assertEqual([cu.RELEASED], [r["status"] for r in self.document_rows()])
+        self.assertEqual({"docx": cd.REASONS["revoked"]}, self.delivery().failed)
+        self.assertIsNone(self.delivery().draft)
+
+    async def test_changed_service_settings_after_reserving_stop_before_first_send(self):
+        # 在預扣完成後才替換設定，確認背景工作沒拿舊設定送出第一筆請求。
+        self.orders.set_desk("askai_premium", self.desk)
+        for obj, key, value in (
+            (self.switch, "claude_mode", "off"),
+            (self.switch, "claude_document_mode", "off"),
+            (self.switch, "askai_premium_mode", "off"),
+            (self.cfg, "model", "other"),
+            (self.cfg, "askai_premium", ()),
+            (self.cfg.formats["docx"], "cap_usd", 0.4),
+            (self.orders, "_api_key", lambda: ""),
+            (self.orders, "_prices", lambda: {}),
+            (self, "rules", ""),
+        ):
+            with self.subTest(field=key), contextlib.ExitStack() as stack:
+                async def authorized():
+                    if self.orders.busy("askai_premium"):
+                        stack.enter_context(mock.patch.object(obj, key, value))
+                    return True
+
+                await self.make(feature="askai_premium", authorize=authorized)
+                self.assertEqual([], self.upstream.requests)
+                self.assertEqual(cu.RELEASED, self.document_rows()[-1]["status"])
+                self.assertEqual({"docx": cd.REASONS["revoked"]}, self.delivery().failed)
+
+    async def test_a_failed_recheck_after_pause_stops_and_settles_only_the_first_call(self):
+        async def authorized():
+            if self.upstream.requests:
+                raise RuntimeError("無法確認")
+            return True
+
+        self.upstream.scripts.extend([made("file_saved", stop="pause_turn", container="cont_1"), made("file_later")])
+        self.upstream.add_file("file_saved", "document.docx")
+        order = await self.make(authorize=authorized)
+        self.assertEqual({"docx": "revoked"}, order.reasons)
+        self.assertEqual(1, len(self.upstream.requests))
+        self.assertEqual([(cu.SETTLED, USUAL_COST)], [(r["status"], r["cost"]) for r in self.document_rows()])
+        self.assertEqual([], self.delivery().files)
+        self.assertIsNone(self.delivery().draft)
+        self.assertEqual([], self.upstream.content_gets)
+        self.assertEqual(["file_saved"], self.upstream.deletes)
+
+    async def test_repricing_before_continuation_stops_and_settles_the_first_call_at_its_original_price(self):
+        prices = {MODEL: PRICES[MODEL].model_copy()}
+        self.orders._prices = self.ledger._prices = lambda: prices
+
+        async def authorized():
+            if self.upstream.requests:
+                prices[MODEL].output = 100
+            return True
+
+        self.upstream.scripts.extend([made(stop="pause_turn", container="cont_1"), made("file_later")])
+        await self.make(authorize=authorized)
+        self.assertEqual(1, len(self.upstream.requests))
+        self.assertEqual([(cu.SETTLED, USUAL_COST)], [(r["status"], r["cost"]) for r in self.document_rows()])
+
 
 class StreamTests(DocTestBase):
     async def test_a_finished_document_is_settled_once_at_the_real_cost(self):
@@ -876,7 +972,7 @@ class StreamTests(DocTestBase):
         self.upstream.scripts.append({"events": start() + text(0, "寫到一半") + end("max_tokens")})
         other = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id="222", ref="777")
         second = await self.orders.open(feature="sponsor_chat", charge=other, thread_id=777, formats=("docx",),
-                                        title="", markdown="x", reply_targets=())
+                                        title="", markdown="x", reply_targets=(), authorize=permit)
         second.hand_over()
         await self.finish(second)
         self.assertEqual(40_000, self.upstream.requests[-1][0]["max_tokens"])
@@ -1070,7 +1166,7 @@ class SpreadsheetTests(DocTestBase):
         self.assertEqual(("xlsx",), offer.formats)
         round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[], lock="askai:5")
         tools = cd.DocumentTools(self.orders, feature="askai_premium", charge=self.charge, round=round_,
-                                 formats=offer.formats, instructions="")
+                                 formats=offer.formats, instructions="", authorize=permit)
         table = "| 項目 | 金額 |\n|---|---|\n| 餐費 | 200 |"
         args = {"content_markdown": table, "title": "支出", "formats": ["xlsx"]}
         reply = await tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps(args))
@@ -1612,7 +1708,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.orders = SimpleNamespace(settings=lambda: doc_config(max_markdown_chars=1000), open=self.opened)
         self.charge = cu.Charge(cu.SPONSOR, cd.DOCUMENT_FEATURE, user_id=SPONSOR_ID, ref=str(THREAD))
         self.tools = cd.DocumentTools(self.orders, feature="sponsor_chat", charge=self.charge, round=self.round,
-                                      formats=("docx", "pdf"), instructions="【做檔】")
+                                      formats=("docx", "pdf"), instructions="【做檔】", authorize=permit)
 
     async def call(self, **args) -> str:
         return await self.tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps(args, ensure_ascii=False))
@@ -1638,7 +1734,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_room_kept_for_the_round_goes_to_the_order(self):
         tools = cd.DocumentTools(self.orders, feature="sponsor_chat", charge=self.charge, round=self.round,
-                                 formats=("docx",), instructions="", keep_usd=1.0)
+                                 formats=("docx",), instructions="", keep_usd=1.0, authorize=permit)
         await tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps({"content_markdown": "x"}))
         self.assertEqual(1.0, self.opened.await_args.kwargs["keep_usd"])
 
@@ -1693,6 +1789,59 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         self.round.finish([33])
         self.assertEqual([[11, 22], [11, 22]], [o.reply_targets for o in orders])
         self.assertTrue(all(o.handed_over.is_set() for o in orders))
+
+    def _askai_order(self):
+        return cd.DocOrder(order_id="doc-ask", feature="askai_premium", charge=self.charge,
+                           thread_id=THREAD, formats=("xlsx",))
+
+    async def test_one_public_answer_waits_for_the_file_whether_opening_finishes_early_or_late(self):
+        file = cd.DocFile("xlsx", "天氣.xlsx", b"table")
+        delivery = cd.Delivery([file], {}, {}, None, 0.0, [])
+        for late in (False, True):
+            with self.subTest(late=late):
+                order = self._askai_order()
+                round_ = cd.DocumentRound(thread_id=THREAD, reply_targets=[])
+                post = mock.AsyncMock(return_value=object())
+                if not late:
+                    self.assertTrue(round_.add(order))
+                    self.assertFalse(order.handed_over.is_set())
+                round_.finish(on_complete=post)
+                round_.finish([22])
+                if late:
+                    self.assertTrue(round_.add(order))
+                self.assertTrue(order.handed_over.is_set())
+                self.assertEqual([], order.reply_targets)
+                post.assert_not_awaited()
+                self.assertIs(post.return_value, await order.post_completed(delivery))
+                self.assertIsNone(await order.post_completed(delivery))
+                extra = self._askai_order()
+                round_.add(extra)
+                self.assertIsNone(await extra.post_completed(delivery))
+                post.assert_awaited_once_with(file)
+
+    async def test_an_incomplete_or_cancelled_file_never_publishes_the_question(self):
+        file = cd.DocFile("xlsx", "天氣.xlsx", b"table")
+        complete = cd.Delivery([file], {}, {}, None, 0.0, [])
+        post = mock.AsyncMock()
+        for delivery in (replace(complete, files=[]), replace(complete, files=[file, file]),
+                         replace(complete, files=[replace(file, data=b"")]),
+                         replace(complete, files=[cd.DocFile("md", "原稿.md", b"draft")]),
+                         replace(complete, failed={"xlsx": "失敗"}), replace(complete, too_big={"xlsx": (5, 4)}),
+                         replace(complete, unfinished={"xlsx": "中斷"}), replace(complete, interrupted=True)):
+            with self.subTest(delivery=delivery):
+                order = self._askai_order()
+                order.on_complete = post
+                order.hand_over()
+                self.assertIsNone(await order.post_completed(delivery))
+        order = self._askai_order()
+        order.on_complete = post
+        self.assertIsNone(await order.post_completed(complete), "尚未放行")
+        order.hand_over()
+        self.assertIsNone(await order.post_completed(complete), "重啟收尾沒有回呼")
+        order.on_complete = post
+        order.cancelled_by_owner = True
+        self.assertIsNone(await order.post_completed(complete), "已取消")
+        post.assert_not_awaited()
 
     def test_a_round_takes_orders_after_it_ends_but_not_after_it_is_cancelled(self):
         def order(i):
@@ -1753,7 +1902,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         ended = cd.DocumentRound(thread_id=THREAD, reply_targets=[11], private_money=True, on_private_note=told.append)
         ended.finish([22])
         tools = cd.DocumentTools(self.orders, feature="askai_premium", charge=self.charge, round=ended,
-                                 formats=("docx",), instructions="")
+                                 formats=("docx",), instructions="", authorize=permit)
         self.assertEqual(cd._MONEY_ELSEWHERE,
                          await tools.execute(cd.DOCUMENT_TOOL_NAME, json.dumps({"content_markdown": "x"})))
         self.assertEqual(([], [said, said]), (ended.private_notes, told), "這一輪結束之後才來的")
@@ -1764,7 +1913,7 @@ class RoundTests(DocTestBase):
 
     def tools_for(self, round_: cd.DocumentRound) -> cd.DocumentTools:
         return cd.DocumentTools(self.orders, feature="sponsor_chat", charge=self.charge, round=round_,
-                                formats=("docx",), instructions="")
+                                formats=("docx",), instructions="", authorize=permit)
 
     async def ask(self, tools: cd.DocumentTools) -> str:
         args = {"content_markdown": "# 報告\n內容", "title": "報告"}

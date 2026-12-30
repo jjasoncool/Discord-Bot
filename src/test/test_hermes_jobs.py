@@ -213,6 +213,20 @@ class HermesJobsTests(HermesTestBase):
         self.assertIsNone(self.jobs.get(JOB_GWK), "結束後別名也取消登記")
         self.assertTrue(result.cost_complete)
 
+    async def test_a_single_request_returns_the_reservation_estimate_separately(self):
+        """代判的第二輪要從預扣估計扣出餘額。假轉送端分別記下預扣與實付，兩者都要傳回。"""
+        self.hermes.statuses = ["completed"]
+
+        def during():
+            job = self.jobs.get(JOB)
+            self.assertTrue(job.single_request)
+            job.last_estimate_usd = 0.045
+            job.spent_usd = 0.007
+
+        self.hermes.on_poll = during
+        result = await self.runner.run(self.spec(single_request=True, allowed_tools=frozenset()))
+        self.assertEqual((result.estimate_usd, result.spent_usd), (0.045, 0.007))
+
     async def test_the_provider_follows_the_workspace(self):
         self.hermes.statuses = ["completed"]
         await self.runner.run(self.spec(job_id="nightly-1", charge=Charge("nightly", "nightly", ref="nightly-1")))
@@ -535,19 +549,22 @@ class HermesProfileTests(HermesTestBase):
     async def test_the_chat_tools_are_registered_on_the_relay_job(self):
         runner = self.chat_runner()
         tools = object()
+        authorize = mock.AsyncMock(return_value=True)
         seen = {}
 
         def during():
             job = self.jobs.get("chat-1")
             if job is not None and not seen:
+                self.assertIs(job.authorize, authorize)
                 seen.update(tools=job.tools, names=job.tool_names, allowed=job.allowed_tools, log=job.log_queries,
                             check=job.tool_check)
                 job.tool_calls.append({"tool": "chat_search"})
 
         self.hermes.statuses = ["running", "completed"]
         self.hermes.on_poll = during
-        result = await runner.run(self.spec(job_id="chat-1", profile="chat", tools=tools, tool_names={"chat_search"},
-                                            allowed_tools=frozenset({"mcp__bot_chat__chat_search"}), log_queries=False))
+        result = await runner.run(self.spec(
+            job_id="chat-1", profile="chat", tools=tools, authorize=authorize, tool_names={"chat_search"},
+            allowed_tools=frozenset({"mcp__bot_chat__chat_search"}), log_queries=False))
         self.assertEqual(dict(tools=tools, names=frozenset({"chat_search"}),
                               allowed=frozenset({"mcp__bot_chat__chat_search"}), log=False, check="enforce"), seen,
                          "對話 profile 的照授權表擋")

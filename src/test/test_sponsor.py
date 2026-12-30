@@ -14,6 +14,7 @@ import collections
 import contextlib
 import copy
 import itertools
+import json
 import os
 import sys
 import tempfile
@@ -51,6 +52,7 @@ from sys_settings.sponsor_settings import SponsorSettings, available_models  # n
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 from llm.preprocess import chat_line, person_anchor, vision_image  # noqa: E402
 from llm.preprocess.vision_image import VisionFetch  # noqa: E402
+from test.test_askai_flow import _FakeChatJobs, _decision  # noqa: E402
 
 NOW = datetime(2026, 11, 26, 16, 0, tzinfo=APP_TZ)
 
@@ -444,6 +446,9 @@ class _Channel:
 
     async def fetch_message(self, message_id):
         self.fetched.append(message_id)
+        for message in self.history_msgs:
+            if message.id == message_id:
+                return message
         if message_id not in self.fetchable:
             raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "Unknown Message")
         return self.fetchable[message_id]
@@ -511,6 +516,7 @@ class _Engine:
         self.calls = []
         self.tools_asked = []
         self.web_calls = []
+        self.decide_output = mock.AsyncMock(return_value=None)
         self.llm_service = SimpleNamespace(resolve_request_model=lambda: "本地模型", resolve_request_think=lambda: True)
         self.block = None
         self.queue = None        # "start"＝排隊後開始；"no_start"＝排隊後沒開成；"late"＝排隊中在背景送、沒開成
@@ -593,8 +599,9 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def say(self, text="今天抽哪個池好", author=OWNER_M, channel=None):
         channel = channel or self.channel(_msg(author, text, 5))
-        event_id = next((m.id for m in reversed(channel.history_msgs) if m.author.id == author.id and m.content == text), -1)
-        message = SimpleNamespace(id=event_id, author=author, channel=channel, content=text)
+        event = next((m for m in reversed(channel.history_msgs) if m.author.id == author.id and m.content == text), None)
+        message = SimpleNamespace(id=event.id if event else -1, author=author, channel=channel, content=text,
+                                  attachments=event.attachments if event else [])
         await asyncio.wait_for(self.chat.handle(message), 2)     # 改壞成停不下來時逾時轉紅，不卡住
         return channel
 
@@ -1119,6 +1126,10 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         stranger = self.channel(_msg(OWNER_M, "嗨", 5))
         stranger.id = 999
         await self.say("嗨", channel=stranger)
+        mismatched = self.channel(_msg(OWNER_M, "嗨", 5))
+        mismatched.guild.id += 1
+        await self.say("嗨", channel=mismatched)
+        self.engine.decide_output.assert_not_awaited()
         self.assertEqual([], self.engine.calls)
 
     async def test_paused_gets_one_line_and_no_model(self):
@@ -1556,17 +1567,48 @@ def _order(thread_id=THREAD, targets=(), formats=("docx",)):
 
 
 class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
-    """乾爹串只用本人的要求與附圖。查天氣做檔缺地點時，追問真的送達後才用下一則地名接續，避免聊天誤扣款。
-    Claude 開單後交檔，GPT 同一輪交給本人。"""
+    """用固定分類結果驗乾爹串只用本人本次的要求和附圖。補地點只接追問送達後的下一則，避免聊天誤扣款。"""
 
     _send, _archive, handle = ThreadChatTests._send, ThreadChatTests._archive, ThreadChatTests.handle
     say = ThreadChatTests.say
 
     async def asyncSetUp(self):
+        from commands import llm_commands as lc
+
         await ThreadChatTests.asyncSetUp(self)
         self.switch.claude_document_mode = "on"
+        self.decisions = {
+            self.WEATHER: _decision("clarify", check="place"),
+            **{f"{self.WEATHER}\n地點：{city}": _decision("xlsx", search=True)
+               for city in ("台北市", "高雄市", "台中市", "新竹市")},
+            "幫我做一份鳴潮社群活動 Word": _decision("docx"),
+            "幫我做一份鳴潮活動 Word": _decision("docx"),
+            "幫我畫一張星空下的城市": _decision("image", encoding="png"),
+            "幫我畫一張星空下的城市，輸出 JPG": _decision("image", encoding="jpeg"),
+            "幫我把這張圖的背景改成雪山": _decision("edit", encoding="png"),
+            "把這張圖改成水彩風格": _decision("edit", encoding="png"),
+            "參考這張": _decision("clarify", check="change"),
+            "幫我做一份社群活動預算 Excel": _decision("xlsx"),
+        }
+        self.local = self.engine.llm_service.chat_with_tools = mock.AsyncMock(side_effect=self.classify)
+        self.jobs = _FakeChatJobs()
+        cog = lc.LLMCommands.__new__(lc.LLMCommands)
+        cog.llm_service = self.engine.llm_service
+        cog._chat_jobs = lambda: self.jobs
+        self.enterContext(mock.patch.object(lc, "is_sponsor", lambda member: self.sponsor and member.id == OWNER))
+        self.engine.decide_output.side_effect = sc._Engine(SimpleNamespace(get_cog=lambda name: cog)).decide_output
         self.engine.create_output = mock.AsyncMock()
         self.knowledge = self.enterContext(mock.patch.object(self.chat, "_knowledge", return_value=None))
+
+    def classify(self, *, messages, **kwargs):
+        payload = json.loads(messages[1]["content"])
+        question = payload["question"]
+        prior = payload.get("pending_place_request")
+        key = f"{prior}\n地點：{question}" if prior else question
+        fields = self.decisions.get(key, _decision("chat")).model_dump()
+        if prior:
+            fields["resume"] = key in self.decisions
+        return SimpleNamespace(content=json.dumps(fields), finish_reason="stop", usage={}, tool_calls=[])
 
     def channel(self, *extra):
         channel = ThreadChatTests.channel(self, *extra)
@@ -1596,6 +1638,10 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         answer = channel.add(OWNER_M, "台北市")
         await self.handle(answer, channel)
         await self.handle(answer, channel)
+        self.assertEqual(2, self.engine.decide_output.await_count)
+        prior = self.engine.decide_output.await_args.kwargs["prior"]
+        self.assertIsNotNone(prior)
+        self.assertEqual((self.WEATHER, "gpt-6.2-sol", True), (prior.question, prior.model, prior.needs_location))
         self.engine.create_output.assert_awaited_once()
         call = self.engine.create_output.await_args
         plan = call.args[0]
@@ -1624,7 +1670,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_an_immediate_plain_city_on_the_same_model_can_continue(self):
         ThreadChatTests.pictures(self, {"p://圖": ["圖"]})
         _enable_gpt(self)
-        for case in ("改問別題", "好的", "謝謝", "另附圖片", "同輪併入其他問題", "過期", "暫停後恢復", "重啟"):
+        for case in ("改問別題", "好的", "謝謝", "另附圖片", "引用訊息", "同輪併入其他問題", "過期", "暫停後恢復", "重啟"):
             with self.subTest(case):
                 self.engine.create_output.reset_mock()
                 self.engine.calls.clear()
@@ -1637,6 +1683,11 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([text], [call["prompt"] for call in self.engine.calls])
                 elif case == "另附圖片":
                     await self.handle(channel._append(_msg(OWNER_M, "台北市", 5, attachments=[_pic("圖")])), channel)
+                    self.assertIsNone(self.engine.decide_output.await_args.kwargs["prior"])
+                elif case == "引用訊息":
+                    answer = _msg(OWNER_M, "台北市", 5, kind=discord.MessageType.reply, reference=_reply_to(1001))
+                    await self.handle(channel._append(answer), channel)
+                    self.assertIsNone(self.engine.decide_output.await_args.kwargs["prior"])
                 elif case == "同輪併入其他問題":
                     channel.add(OWNER_M, "換個話題")
                 elif case == "重啟":
@@ -1648,6 +1699,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
                     with mock.patch.object(self.switch, "sponsor_chat_mode", "off"):
                         await self.handle(channel.add(OWNER_M, "台北市"), channel)
                 await self.handle(channel.add(OWNER_M, "高雄市"), channel)
+                self.assertIsNone(self.engine.decide_output.await_args.kwargs["prior"])
                 self.engine.create_output.assert_not_awaited()
 
     async def test_a_city_is_not_forwarded_if_the_original_model_changed_or_was_disabled(self):
@@ -1663,7 +1715,10 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
                     self.store.set_model(THREAD, "gpt-6.2-sol")
                 else:
                     self.switch.claude_mode = "off"
+                self.local.reset_mock()
                 await self.handle(channel.add(OWNER_M, "台北市"), channel)
+                self.local.assert_not_awaited()
+                self.assertEqual([], self.jobs.specs)
                 self.engine.create_output.assert_not_awaited()
                 self.assertEqual(([], []), (self.engine.calls, self.engine.tools_asked))
                 self.assertIn("模型", channel.sent[-1])
@@ -1708,6 +1763,55 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         channel.last_id = prompt.id
         channel.history_msgs.insert(-1, earlier)
         await self.handle(earlier, channel)
+        self.assertIsNone(self.engine.decide_output.await_args.kwargs["prior"])
+        self.engine.create_output.assert_not_awaited()
+
+    async def test_missing_details_are_not_a_request_to_combine_the_next_message(self):
+        channel = await self.say("參考這張")
+        self.assertIn("完整需求", channel.sent[0])
+        await self.handle(channel.add(OWNER_M, "台北市"), channel)
+        self.assertIsNone(self.engine.decide_output.await_args.kwargs["prior"])
+        self.engine.create_output.assert_not_awaited()
+        self.assertEqual(["台北市"], [call["prompt"] for call in self.engine.calls])
+
+    async def test_online_decision_cost_is_a_notice_and_cannot_settle_the_question(self):
+        """代判和回答分開記。代判只拿到這一則，費用不能算已回答，也不進下一輪的聊天紀錄。"""
+        self.select_gpt()
+        self.local.side_effect = ConnectionError
+        self.jobs.result = JobResult("j", "completed", output=_decision("chat").model_dump_json(),
+                                     estimate_usd=0.01, spent_usd=0.0042)
+        channel = await self.say("今天吃什麼")
+        (spec,) = self.jobs.specs
+        self.assertEqual(("gpt-6.2-sol", "sponsor_chat", str(OWNER), str(THREAD)),
+                         (spec.model, spec.charge.feature, spec.charge.user_id, spec.charge.ref))
+        self.assertEqual({"question": "今天吃什麼", "attachments": []}, json.loads(spec.input))
+        self.assertEqual(frozenset(), spec.allowed_tools)
+        self.assertTrue(spec.single_request)
+        self.assertFalse(spec.log_queries)
+        self.assertTrue(await spec.authorize())
+        with mock.patch.object(self, "sponsor", False):
+            self.assertFalse(await spec.authorize())
+        self.assertEqual(2, len(channel.sent))
+        self.assertIn("0.0042", channel.sent[0])
+        self.assertNotIn("reference", channel.send_kwargs[0])
+        self.assertEqual(discord.AllowedMentions.none().to_dict(), channel.send_kwargs[0]["allowed_mentions"].to_dict())
+        lines, pending = tc.split_history(channel.history_msgs[:-1], owner_id=OWNER, bot_id=BOT)
+        self.assertEqual(["今天吃什麼"], [message.content for message in pending])
+        self.assertNotIn("0.0042", str(lines))
+        self.assertEqual("好喔", channel.sent[-1])
+        self.engine.create_output.assert_not_awaited()
+
+    async def test_model_change_during_local_classification_stops_fallback_and_delivery(self):
+        self.select_gpt()
+
+        def unavailable(**kwargs):
+            self.store.set_model(THREAD, "claude-opus-5-5")
+            raise ConnectionError
+
+        self.local.side_effect = unavailable
+        channel = await self.say("幫我畫一張星空下的城市")
+        self.assertIn("模型", channel.sent[0])
+        self.assertEqual(([], []), (self.jobs.specs, self.engine.calls))
         self.engine.create_output.assert_not_awaited()
 
     async def open_order(self, plan, *, docs: DocumentRound, authorize, **kwargs):
@@ -1744,6 +1848,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
     async def test_claude_excel_obeys_the_sponsor_thread_setting_before_spending(self):
         from test.test_askai_flow import _EXCEL_REQUEST, _check_excel, _excel_harness
 
+        self.decisions[_EXCEL_REQUEST] = _decision("xlsx")
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
                 h = _excel_harness(self, "sponsor_chat", enabled=enabled)
@@ -1770,26 +1875,15 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         draft.read.assert_not_awaited()
 
     async def test_gpt_makes_only_the_latest_question_and_delivers_it_once(self):
-        """走真正的共用入口，只替換 Hermes 與產圖服務。模型改寫的描述不能代替本人要求。"""
+        """走共用入口，確認只送本人最新一句給產圖服務，沒有額外的 Hermes 確認。"""
         from commands import llm_commands as lc
 
         self.select_gpt()
         channel = self.channel(_msg(OWNER_M, "幫我做一份旅遊 PDF", 3, attachments=[_pic("舊圖")]))
         question = channel.add(OWNER_M, "幫我畫一張星空下的城市")
 
-        async def tool_reply(tools, **kwargs):
-            self.assertTrue(tools.hermes)
-            self.assertFalse(kwargs["log_queries"])
-            self.assertNotIn("chat_context", kwargs)
-            self.assertEqual((question.content, question.content), (kwargs["prompt"], kwargs["question"]))
-            charge = kwargs["claude"].charge
-            self.assertEqual(("openai", "sponsor_chat", str(OWNER), str(THREAD)),
-                             (charge.provider, charge.feature, charge.user_id, charge.ref))
-            await tools.documents.execute(tc.outputs.DOCUMENT_TOOL_NAME, {"formats": ["image"], "content_markdown": "模型改寫"})
-            return GenerateReplyResult("好喔", "", [])
-
         cog = lc.LLMCommands.__new__(lc.LLMCommands)
-        cog.tool_reply = mock.AsyncMock(side_effect=tool_reply)
+        cog.tool_reply = mock.AsyncMock()
         self.engine.create_output.side_effect = sc._Engine(SimpleNamespace(get_cog=lambda name: cog)).create_output
         self.enterContext(mock.patch.object(lc, "_tool_audience", return_value="sponsor"))
         self.enterContext(mock.patch.object(tc.outputs, "offers", return_value={"image": SimpleNamespace(model="圖片模型")}))
@@ -1799,11 +1893,17 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
             await self.handle(question, channel)
             await self.handle(question, channel)
             line.assert_not_called()
+        self.engine.decide_output.assert_awaited_once()
+        decision = self.engine.decide_output.await_args
+        self.assertEqual((question.content, "gpt-6.2-sol"), decision.args)
+        self.assertEqual(([], OWNER_M, channel.guild, "sponsor_chat", str(THREAD), None),
+                         tuple(decision.kwargs[k] for k in ("attachments", "user", "guild", "feature", "ref", "prior")))
         self.engine.create_output.assert_awaited_once()
-        cog.tool_reply.assert_awaited_once()
+        cog.tool_reply.assert_not_awaited()
         generate.assert_awaited_once()
-        self.assertEqual(("sponsor_chat", question.content),
-                         (generate.await_args.kwargs["feature"], generate.await_args.kwargs["prompt"]))
+        self.assertEqual(("sponsor_chat", question.content, OWNER, str(THREAD), "gpt-6.2-sol", None),
+                         tuple(generate.await_args.kwargs[k]
+                               for k in ("feature", "prompt", "user_id", "ref", "premium", "reference")))
         call = self.engine.create_output.await_args
         self.assertEqual(tc.outputs.OutputPlan(question.content, "gpt-6.2-sol", "image"), call.args[0])
         self.assertEqual((OWNER_M, channel.guild, "sponsor_chat", str(THREAD), tc.discord_upload_limit(channel.guild)),
@@ -1818,18 +1918,23 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(([], [], [], []), (self.engine.calls, self.engine.tools_asked, self.rag_calls, channel.fetched))
         self.knowledge.assert_not_awaited()
 
-    async def test_incomplete_unsupported_and_disabled_requests_do_not_start_a_model(self):
-        for text, attached, expected in (
-                ("幫我做成 Word", [], "同一則"),
-                ("幫我做一份鳴潮活動文件", [], "Word"),
-                ("把前面的資料做成簡報", [], "同一則"),
-                ("幫我做一份鳴潮活動 Word 和 PDF", [], "一個"),
-                ("幫我畫一張星空下的城市", [], "GPT"),
-                ("幫我做一份鳴潮活動 Word", [_pic("附圖")], tc.outputs.TEXT_ONLY)):
+    async def test_incomplete_unsupported_and_disabled_requests_do_not_start_chat_or_production(self):
+        for text, attached, check, expected in (
+                ("幫我做成 Word", [], "details", "內容"),
+                ("幫我做一份鳴潮活動文件", [], "details", "格式"),
+                ("把前面的資料做成簡報", [], "source", "前文"),
+                ("幫我做一份鳴潮活動 Word 和 PDF", [], "multiple", "一個"),
+                ("幫我畫一張星空下的城市", [], None, "GPT"),
+                ("幫我做一份鳴潮活動 Word", [_pic("附圖")], None, tc.outputs.TEXT_ONLY)):
             with self.subTest(text):
+                if check:
+                    self.decisions[text] = _decision("clarify", check=check)
                 channel = self.channel(_msg(OWNER_M, text, 3, attachments=attached))
                 await self.handle(channel.history_msgs[-1], channel)
                 self.assertIn(expected, channel.sent[0])
+                if check:
+                    self.assertIn("完整需求", channel.sent[0])
+                    self.assertNotIn("view", channel.send_kwargs[0])
                 self.assertEqual(channel.history_msgs[-2].id, channel.send_kwargs[0]["reference"].message_id)
         self.switch.claude_mode = "off"
         channel = await self.say("幫我做一份鳴潮活動 Word")
@@ -1837,26 +1942,28 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.engine.create_output.assert_not_awaited()
         self.assertEqual([], self.engine.calls)
 
-    async def test_unsupported_formats_are_named_even_when_the_selected_model_is_disabled(self):
+    async def test_unsupported_formats_show_available_options_even_when_the_selected_model_is_disabled(self):
         """機器人沒開放的格式直接說明，切換模型也沒有用。"""
         self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="已送出")
 
-        async def rejected(question, fmt):
+        async def rejected(question):
             with self.subTest(question):
+                self.decisions[question] = _decision("unsupported")
                 channel = await self.say(question)
                 self.assertEqual(1, len(channel.sent))
                 reply = channel.sent[0].casefold()
                 self.assertIn("機器人不支援輸出", reply)
-                self.assertIn(fmt.casefold(), reply)
+                self.assertIn("png", reply)
+                self.assertIn("excel", reply)
                 self.assertNotRegex(reply, r"(?:換|選|改用)(?:到|為|成|擇|用)?\s*gpt")
                 self.assertNotIn(tc.outputs.CHOOSE_MODEL.casefold(), reply)
 
-        await rejected("幫我做一份鳴潮活動手冊 EPUB", "EPUB")
+        await rejected("幫我做一份鳴潮活動手冊 EPUB")
         self.select_gpt()
-        await rejected("幫我畫一張星空下的城市，輸出 SVG", "SVG")
-        await rejected("幫我做一份活動海報 PSD", "PSD")
+        await rejected("幫我畫一張星空下的城市，輸出 SVG")
+        await rejected("幫我做一份活動海報 PSD")
         self.switch.openai_mode = "off"
-        await rejected("幫我把鳴潮活動手冊輸出成 .xyzabc", "xyzabc")
+        await rejected("幫我把鳴潮活動手冊輸出成 .xyzabc")
         self.engine.create_output.assert_not_awaited()
         self.assertEqual(([], []), (self.engine.calls, self.engine.tools_asked))
         self.knowledge.assert_not_awaited()
@@ -1868,6 +1975,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(requested):
                 self.engine.create_output.reset_mock()
                 question = f"幫我畫一張星空下的城市，輸出 {requested}"
+                self.decisions[question] = _decision("image", encoding=fmt)
                 await self.say(question)
                 self.engine.create_output.assert_awaited_once()
                 plan = self.engine.create_output.await_args.args[0]
@@ -1894,6 +2002,50 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(current.id, channel.send_kwargs[0]["reference"].message_id)
         self.assertEqual(([], [], []), (self.engine.calls, self.engine.tools_asked, fetched))
         self.knowledge.assert_not_awaited()
+
+    async def test_identify_then_edit_classifies_only_the_current_text_and_type_twice(self):
+        self.select_gpt()
+        self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="已送出")
+        picture = mock.Mock(spec=discord.Attachment, **vars(_pic("本人附圖")), id=43, content_type="image/png",
+                            size=512, flags=SimpleNamespace(animated=False, spoiler=False))
+        question = "先辨識圖片中的人物，再把她的外套改成藍色，做成 WebP"
+        self.decisions[question] = _decision("edit", identify=True, encoding="webp")
+        current = _msg(OWNER_M, question, 5, attachments=[picture])
+        channel = self.channel(_msg(OWNER_M, "另一張圖", 3, attachments=[_pic("舊圖")]), current)
+        await self.handle(current, channel)
+        payloads = [json.loads(call.kwargs["messages"][1]["content"]) for call in self.local.await_args_list]
+        self.assertEqual([{"question": question, "attachments": ["png"]}] * 2, payloads)
+        self.assertEqual([current.id], channel.fetched)
+        self.engine.create_output.assert_awaited_once()
+        call = self.engine.create_output.await_args
+        self.assertEqual((question, "webp", True), (call.args[0].question, call.args[0].fmt, call.args[0].with_reference))
+        self.assertIs(picture, call.kwargs["reference"])
+        self.assertEqual(([], [], []), (self.jobs.specs, self.engine.calls, self.rag_calls))
+        self.knowledge.assert_not_awaited()
+
+    async def test_reference_removed_or_replaced_during_classification_cannot_be_sent(self):
+        self.select_gpt()
+        picture = mock.Mock(spec=discord.Attachment, **vars(_pic("本人附圖")), id=43, content_type="image/png",
+                            size=512, flags=SimpleNamespace(animated=False, spoiler=False))
+        self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="已送出")
+        for change in ("刪除", "更換附件", "修改要求", "其他人"):
+            with self.subTest(change):
+                current = _msg(OWNER_M, "幫我把這張圖的背景改成雪山", 5, attachments=[picture])
+                channel = self.channel(current)
+                latest = copy.copy(current)
+                if change == "刪除":
+                    latest = None
+                elif change == "更換附件":
+                    latest.attachments = [SimpleNamespace(id=44)]
+                elif change == "修改要求":
+                    latest.content = "不用了"
+                else:
+                    latest.author = OTHER_M
+                with mock.patch.object(channel, "fetch_message", return_value=latest):
+                    await self.handle(current, channel)
+                self.assertIn("沒有製作", channel.sent[0])
+                self.engine.create_output.assert_not_awaited()
+        self.assertEqual(([], []), (self.jobs.specs, self.engine.calls))
 
     async def test_edits_need_gpt_one_current_image_and_an_explicit_change(self):
         fetched = ThreadChatTests.pictures(self, {})
@@ -1964,6 +2116,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         deleted = channel.add(OWNER_M, "幫我做一份鳴潮活動 Word")
         channel.remove(deleted)
         await self.handle(deleted, channel)
+        self.engine.decide_output.assert_not_awaited()
         self.engine.create_output.assert_not_awaited()
         self.assertNotIn("documents", self.engine.tools_asked[0])
 
@@ -1974,6 +2127,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         original = copy.copy(latest)
         original.content = "幫我畫一張星空下的城市"
         await self.handle(original, channel)
+        self.engine.decide_output.assert_not_awaited()
         self.engine.create_output.assert_not_awaited()
         self.assertNotIn("documents", self.engine.tools_asked[0])
 
@@ -1987,6 +2141,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         original.attachments = [before]
         self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="已送出")
         await self.handle(original, channel)
+        self.engine.decide_output.assert_not_awaited()
         self.engine.create_output.assert_not_awaited()
         self.assertIn("附件已變更", channel.sent[0])
         self.assertEqual([], self.engine.calls)
