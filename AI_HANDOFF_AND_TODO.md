@@ -9,6 +9,7 @@
 > 【索引】每個主題區塊開頭有 `@meta` 註解：`id`（跨區塊引用）、`type`（STATE／CONTRACT／DECISION／RISK／TODO）、`status`（confirmed／draft／deprecated／blocked）、`depends_on`／`affects`、`last_confirmed`。只讀與任務相關的區塊即可。
 
 最後盤點紀錄（每輪一行、只留最近約 10 筆；更舊的在 `dev/journal/`，一個月一檔）：
+- 2027-01-01 06:21 Bot 啟動與 Hermes 製檔檢查（`72ff70e`）、本機常駐與 Claude 設定（`1f43d49`）已合回本機 master。六個版本的完整測試皆通過，最終版本 6,002 項、啟動檢查 242 項，各略過 3 項。主機 167 項通過，隔離連線確認就緒前不接工作，仍有既有資源警告。未推送或重啟，正式啟動順序待重建容器驗收（hermes-integration、model-residency、claude-premium）。
 - 2026-12-31 18:20 通用查證與參考圖（`b3cff8d`）、顯示卡排程與等候選項（`686ad44`）兩批已合回本機 master。九個程式版本皆已驗證，合併版本 5,987 項，略過 3 項，其餘通過。保留其他工作，未推送或另行重啟。產圖不滿意可手動另送一題，重畫按鈕待討論（claude-premium、llm-inference-kv）。
 - 2026-12-31 16:45 顯示等待按鈕仍保留原順位，輪到直接在本機判斷。實際計時等 70.5 秒、按鈕關閉後仍由原請求先執行。完整測試 6,011 項、啟動檢查 242 項，各略過 3 項，其餘通過，24 組突變均攔下。既有資源警告與 Pyright 27 項仍在，相關檔 Ruff 通過。隔離模擬 Discord 和模型，未使用付費服務。差異與驗證紀錄在 `/tmp/discord-keep-wait.odI5zmEl/`（llm-inference-kv、claude-premium）。
 - 2026-12-31 14:23 隔離重現本機判斷排在下一次插話推論之前，以及顯示等候按鈕時失去排隊位置。討論保留順位，未改程式或重啟（llm-inference-kv）。
@@ -20,6 +21,10 @@
 - 2026-12-30 18:13 已實測搜圖、本地選圖與無關圖對照，隔離模擬選圖及同題上傳，既有相關測試 138 項通過。僅評估，未接正式流程、發送 Discord、產圖或付費（claude-premium、llm-inference-kv）。
 - 2026-12-30 17:50 討論網路搜圖與參考圖選擇。核對本機搜尋設定與產圖入口，選圖及是否自動製作待定。未對外搜圖、改程式或付費（claude-premium）。
 - 2026-12-30 17:17 查明 /askai 產圖與搜尋判斷衝突引發重複追問。本機重放與對照已結束，未付費、未改程式或重啟。容器完整測試 5,920 項，略過 3 項，其餘通過，仍有資源警告（claude-premium）。
+- 2026-12-30 16:23 已提早開放 Hermes 探測並加速啟動檢查。背景驗收完成，容器 5,920 項、啟動檢查 242 項，各略過 3 項其餘通過。主機 204 項通過，34 組突變均攔下，另核對製檔單重放。完整測試仍有檔案、連線及大型資料警告。本輪 Python 檔 Ruff、正式程式 Pyright 通過，全專案另有 98 個 Ruff、756 個 Pyright 問題。未提交或重啟，待群主重建 discord-bot。驗收紀錄在 /tmp/discord-hermes-startup.QXlFhwL7/verify.log（hermes-integration、architecture-review-2026-10）。
+- 2026-12-30 14:04 已重現重連等待，量測啟動檢查並在隔離環境驗證先回應 MCP 探測的方案。尚未改正式啟動順序、重啟或提交（hermes-integration）。
+- 2026-12-30 13:52 核對 bot 啟動檢查與 Hermes 重試時序，補正首次重連和健康確認的時間差。只更新交接，未改程式、設定或重啟（hermes-integration）。
+- 2026-12-30 13:42 查明 Hermes 製檔工具重連延遲，已在轉送前檢查必要工具並修正私人提示。已比較新舊流程，尚未更改開單方式。容器完整測試 5,912 項，略過 3 項，其餘通過。主機 Hermes 升級測試 112 項通過，9 組突變均攔下。Ruff 通過，Pyright 43 個問題在未改行，完整測試仍有檔案、連線及大型資料的資源警告。未提交、未重啟、未另用付費 API（claude-premium、hermes-integration）。
 - 2026-12-30 13:21 修正週內均溫查證與 Claude 製檔單漏列日報。本地 Excel 僅排入計畫。Qwen 以自製問題驗證，實際氣象署兩日資料經測試 MCP 送至模擬製檔端。完整測試 5,905 項、啟動檢查 240 項，各略過 3 項，其餘通過。8 組突變均攔下。Ruff 通過，Pyright 16 個問題在未改行，完整測試仍有檔案、連線及大型資料的資源警告。未使用付費 API（claude-premium）。
 - 2026-12-30 13:06 重現一般查證誤擋週內日均溫，實測本地 Qwen 判讀與隔離環境製作靜態 Excel。僅評估，未改正式流程或重啟（claude-premium）。
 - 2026-12-30 11:59 第二批製檔查證已接上氣象署日均溫及授權讀頁。12:03 容器完整測試共 5,899 項，隔離副本共 5,890 項，各略過 3 項，其餘通過。仍有未關閉檔案和 aiohttp 大型內容的資源警告。實際日報經測試 MCP 送到模擬製檔端，未使用付費模型或發送 Discord（claude-premium）。
@@ -654,13 +659,14 @@ type: TODO
 status: draft
 depends_on: mcp-search-tools
 affects: 全專案的分層、背景任務、設定與持久化、測試 gate、重複的輪子
-last_confirmed: 2026-12-18
+last_confirmed: 2027-01-01
 history: dev/architecture/review.md
 -->
 
 10-12 靜態掃描找出 11 項結構問題，之後逐項修；10-17 第三輪找「同一件事寫好幾份」的地方，10-27 架構總覽頁再找一次。（經過見 [dev/architecture/review.md](dev/architecture/review.md)）
 
 **現況**
+- **啟動檢查** 共用慣例逐檔套用全部規則，重用當前檔案的語法樹、節點、字串與遮罩文字。分層檢查一次收齊相依關係和所有違規。啟動順序與部署見 hermes-integration。
 - 已收並上線（規則都在 AGENTS.md）：分層方向與守衛 `test_layering`；技術層、服務層不 import discord；背景任務走 `utils.background_tasks`；`on_ready`、`_handle_askai_request`、`_run_one_ambient_pass`、`_retrieve_rag_context_impl` 拆段；路徑收進 `sys_settings.paths`、bot 寫的 JSON 收進 `settings/runtime/` 走 `utils.runtime_file`；錯誤邊界守衛 `test_error_boundaries`（BASELINE 只准減）；notify 端點要共用密鑰（沒設只警告）；啟動 gate 只跑 `src/test/gate.py` 的守衛。
 - 沒收完的發現：③單一行程扛全部（M9，只有設計草稿，見未定案）；⑦套件撞名（M6 只做縮小版：bot 與 telegram-scraper 共用的定義放 `src/shared/`；scraper 容器裡的 `services`、`utils` 仍和 bot 同名）；⑧工具鏈（ruff／pyright 設定與 `make lint`／`make typecheck` 在，但主機與容器都沒裝；`.gitlab-ci.yml` 推上 GitLab 後 lint 階段會紅，見 RG-Q19）；⑩`/anonymous` 與 `test_commands`，使用者說先不管（見 `command-consolidation-dashboard`）。
 - 重複的輪子：編號用架構總覽頁（artifact `Sg8HV3t3Po8MhSXzt1p4hC` 第 17 段，26 組，行號對 `f5fd16d`）。10-17 第三輪的 c1～c10 對應：c1＝3、c2＝5、c3＝6、c4＝2、c5＝10、c6＝11、c7＝16、c8＝13、c9＝17、c10＝14。
@@ -825,7 +831,7 @@ history: dev/ai/llm-backend.md
 id: model-residency
 type: STATE
 status: draft
-last_confirmed: 2026-12-18
+last_confirmed: 2027-01-01
 depends_on: llm-inference-kv
 affects: services/model_residency.py（新）、services/llm_service.py（held_backend、gate_model）、sys_settings/llm_settings.py（resident_models、寫設定檔、換下來的模型）、utils/safe_write.py（update_text、edit_json_text）、commands/admin_console.py（「模型」畫面）、commands/owner_alert_commands.py、llm/retrievers/images/reader.py、settings/switches.json（少 ocr_autoload_mode）、settings/runtime/model_residency.json（新）
 history: dev/ai/llm-backend.md
@@ -844,7 +850,7 @@ history: dev/ai/llm-backend.md
 - Cline 那條線 12-07 停用：並存規則照舊，當成「群主手改設定檔、或另外的一次性腳本拿閘門改」。
 
 **現況**
-- 已上線（12-07 合進 master，26 個 commit）；設定檔還沒有 `resident_models`（主控台還沒勾過常駐）；角色模型自動常駐（RS-Q1 甲）與「模型」搬進 AI（RS-Q3 乙）還沒做。
+- 模型常駐已上線。Lemonade 的 `resident_models` 已列入 Qwen3 嵌入與重排模型、GLM OCR 和 Qwen4 主模型。實際載入狀態看主控台。角色模型自動常駐（RS-Q1 甲）與「模型」搬進 AI（RS-Q3 乙）還沒做。
 
 **規則與坑**
 - 會自己載入或卸載模型的地方（照最上位那條核對）：這批的每分鐘檢查（不在滿兩分鐘才載）、收拾（卸這次載的、載回跟著不見的，主模型最後）、主模型的速度重載、盯換下來的（換角色後三分鐘內舊的被叫回來才卸一次、只卸不載），補釘與解釘只動釘選——都照那條。主控台的勾選與換角色是群主按的：載著但參數跟設定檔不同的照設定檔重載（選單與確認畫面先講；MR-Q11）。既有、不完全照字面的三處列在 MR-Q12。
@@ -919,7 +925,7 @@ history: dev/ai/llm-backend.md
 id: hermes-integration
 type: TODO
 status: confirmed
-last_confirmed: 2026-12-30
+last_confirmed: 2027-01-01
 depends_on: [llm-inference-kv, claude-premium]
 affects: docker-compose.yaml（hermes 服務、discord-bot 的網路與健康檢查）、config/hermes/、services/llm_proxy、data/hermes/
 history: dev/ai/hermes.md
@@ -961,7 +967,7 @@ history: dev/ai/hermes.md
 - 多 profile 模式下預設 profile 也讀不到容器的環境變數（11-30 實測：預設 profile 經 bot 的 `/v1` 打本地模型回 401「金鑰不符」；照原始碼看 launch profile 應該讀得到，實際讀不到，確切原因沒查到），所以兩個 profile 的金鑰都靠 `secrets.command` 讀 `/run/secrets`；compose 不再給 hermes `HERMES_RELAY_KEY` 這個環境變數。
 - managed 是強制層：同一個鍵寫在 chat 或預設 profile 都不生效；只屬於一個 profile 的不要放 managed（list 整份取代、dict 逐層合併）。managed 裡的 `${VAR}` 照容器的環境變數展開後套到每個 profile，不拿來帶金鑰。
 - chat 的設定唯讀：Hermes 少數寫回設定的操作（`/model`、看過提示的旗標）在 chat 會失敗，看過的旗標已先寫成看過。Hermes 會自己改 `data/hermes/config.yaml`：切多 profile 時寫 `gateway.multiplex_profiles: true`，11-30 順便整理了幾處空白、把 null 寫成空值（意思不變）。
-- Hermes 連 bot 工具的缺口：Hermes 開機時 bot 的 5100 還沒開（bot 要連上 Discord 才開），初次連線試 3 次就停放、之後每 300 秒試一次；11-30 hermes 先起來，5100 在 10:33:14 才開，10:37:38 才接上。健康檢查加 `depends_on` 只在 compose 起 hermes 時有用（compose 原始碼裡等待只在 `startService`；`--no-deps` 不等，`shouldWaitForDependency` 跳過沒帶進來的服務）；週日自動更新重開機時 docker 照 `restart: always` 重開、不看 `depends_on`，還是會缺最多約 5 分鐘。bot 單獨重啟（照原始碼推算、沒實測）：已連上的斷線重試 5 次、間隔約 1、2、4、8、16 秒，bot 一兩分鐘才回來就停放，再等最多 5 分鐘。缺口期間對話工作沒有聊天搜尋與讀圖（轉送端點只擋名單外的工具，少了不擋）。
+- Hermes 重連時，舊版 Compose 啟動命令會等連上 Discord 才開 5100。初次連線試 3 次，已連上的服務偵測斷線後依序約等 1、2、4、8、16 秒再試，另有 ±20% 浮動。重試都失敗後撤下對應工具，第一次等 300 秒，若仍未恢復會延長。端點為無狀態 HTTP，若斷線期間沒探測或呼叫，舊連線設定仍可用。Compose 的 depends_on 只在連同相依服務一起啟動時等待健康檢查，主機重開時 Docker 自行拉起各容器不會等。
 - 技能（0.22.5，給定期審查用）：每個 profile 一份，預設 profile 在 `data/hermes/skills/<分類>/<名稱>/SKILL.md`（現在 58 個都是映像附的，清單與雜湊在 `skills/.bundled_manifest`，容器啟動時同步）。只有工作中模型叫 `skill_manage` 時寫（背景複查與 curator 都關）；每次新增、修改、刪除都記一行在 `skills/.curator_ledger.jsonl`（誰改的、前後檔案的雜湊，舊內容存在 `data/hermes/.curator_backups/blobs/`，`hermes curator ledger`／`rollback <編號>` 可查可退），還沒有任何一筆所以檔案還沒出現；不在 `.bundled_manifest` 裡的就是 Hermes 自己寫的。另有 `skills.write_approval`（改動先排著、`/skills pending`／`diff`／`approve`，預設關）。技能會進之後每一件預設 profile 工作的系統提示，審查時要看有沒有寫進某位乾爹的內容。
 - Hermes 0.23.6 帶了提示詞快取保溫（warmer）：現在因為查不到 Claude 的價格停著，哪天它查得到價格就會自己多送付費請求到轉送端點，設定裡找不到關掉它的鍵。升版後要看轉送端點有沒有出現不是 bot 工作發的請求。
 - 升級指令做完會印檢查步驟，請群主在 chat profile 的 `agent.log` 找 `tool mcp__` 的 completed 紀錄。之後做 F1（研究改版時關掉 agent.log 記題目開頭那行）時，如果把 Hermes 的 log 等級降到 WARNING，這項檢查會一直查不到東西，要跟著改。
@@ -987,6 +993,9 @@ history: dev/ai/hermes.md
 
 **未定案**
 - HM-Q7 已定（12-06 結案，群主選甲）：Hermes 連 bot 工具的缺口維持「轉送端點記缺口（`CHAT_TOOL_GAPS`）、連著缺超過 10 分鐘狀態面板「Claude API」標黃」，chat 設定的 bot_* 條目不加 `lazy`、不改探測間隔（缺口的成因見「規則與坑（11-30）」）。手動重啟 hermes 要等 bot 的 log 出現「已啟動 Hermes 的 bot 工具端點」再下，不然會缺好幾分鐘（12-02 實測約 8 分鐘）。
+- 12-30 13:23:00 bot 關閉 5100，啟動檢查耗時 91.8 秒。13:24:27 Hermes 的 bot_docs、bot_chat、bot_images 已用完五次重連，13:24:47 端點才開。13:27 查證成功但無製檔工具。依容器內 tools/mcp 的 server_run、transport 和 health，暫停 300 秒後約 13:29:27 應會重連並重新登記工具，沒有逐次連線紀錄。13:32:27 的 revived 是健康確認（預設每 180 秒探測，成功呼叫也能確認），不代表到那一秒才可用。製檔保護範圍見 claude-premium。一般工具缺口、監測門檻及 Hermes 探測設定不變。
+- **啟動期間的 Hermes 探測，已提交，待重建容器** 核對 Hermes 0.23.6 的 API server 沒有單獨喚醒已停放工具的 HTTP 介面。使用者同意讓 bot 提早回應連線探測，同步加速啟動檢查。保留現有 Hermes、重試設定與授權。Compose 以 `python discord_bot.py --startup-gate` 啟動，沒有設工具金鑰仍跑檢查。工具端點先驗金鑰及 Host，可列工具、回應探測，直到 on_ready 服務就緒才 enable_calls，不提前領工作票或開放 /health。子行程執行啟動檢查，沿用 utils.media_probe.run_process（媒體沿用別名 run_media_tool），STARTUP_GATE_TIMEOUT_SECONDS 預設 600 秒。檢查失敗或逾時結束行程，停止訊號也會收掉檢查與端點。
+- [ ] **正式啟動驗收** 目前執行中的 discord-bot 仍用舊版啟動命令。維護時段外由群主執行 `docker compose up -d --no-deps --force-recreate discord-bot` 才會載入新命令，單純重啟仍沿用舊順序。核對 5100 早於啟動檢查完成，登入後才開放 /health 和工具執行。若 Hermes 已停放工具或冷啟動時連線空窗太久，仍須等待自動探測。
 - Hermes 升版（HU-Q1～Q7、Q10～Q14 已定或不用答，12-04 做完並 commit）：方向是升版只要「備份、pull、`up -d` 就能跑」，不釘版、不做 Dockerfile、不改 Hermes 的程式碼。轉送端點的標頭值認不到時照題目內容認工作（第一則 user 訊息去頭尾空白後跟登記的題目完全相等、同工作區剛好一件才認；學到的標頭值不能單獨當憑據；認不到照舊拒絕、不扣錢）；`HermesJobs.run` 在題目裡「前面不是英數底線斜線、後面接英文字母」的 `@` 後面補一個半形空白，擋 Hermes 展開 `@file:`、`@url:` 這類引用；升級指令 `scripts/hermes_upgrade.py`（`check`／`upgrade`／`test`，先跑自己的測試、`--force` 跳不過；備份放 `data/hermes-upgrade/<時間>/`，裡面有 Hermes 的金鑰）。自檢不進 repo（HU-Q7 甲，程式留在 `~/.claude/projects/-home-jason-discord/01b975eb-9de4-421d-a74f-55bc55de8928/saved/hermes_upgrade_work.bundle` 的 `integrated` 分支）。給群主的說明檔（一題怎麼走、升級相容清單、照內容認工作、`@` 展開）在同資料夾的 `hermes_flow.md`，不在 repo，要搬進 `dev/` 前先問。
   - 升版最可能踩到的：新版多了預設開著的內建工具組（轉送端點會整件拒絕，名字加進 chat 設定的 `disabled_toolsets`）；同一行設定在新版意思變了（0.23.6 起 chat 的 `api_server: []` 變成什麼工具都不給，見下面 HF-Q1）；chat 設定檔的 `_config_version` 比新版小時 Hermes 會想改寫唯讀檔（現在寫 56）；`@` 展開多認新寫法；升級會把 `data/hermes/config.yaml` 的格式升上去（0.23.6 從 51 升到 56），退回舊版要連資料一起換回備份。
 - 讀附檔（12-03 群主提；12-06 定為讀檔第二段「乾爹讀檔（線上）」，開工條件、/askai 的附件選項與第三段「本地讀檔」見「線上模型與乾爹專屬功能」的「讀檔的路線」）。這裡留分支的現況與還約束做法的定案：
@@ -1031,7 +1040,7 @@ history: dev/ai/hermes.md
 id: claude-premium
 type: TODO
 status: confirmed
-last_confirmed: 2026-12-31
+last_confirmed: 2027-01-01
 depends_on: [hermes-integration, ambient-chat, ai-chat-channel-memory, mcp-search-tools, rag-chat-retrieval, persona-extraction-agent]
 affects: llm/client、services/llm_service、services/llm_proxy、services/model_updates、services/model_prices、services/hermes_jobs、services/claude_usage、services/openai_outputs、services/openai_documents、services/openai_images、utils/office_document、utils/output_intent、sys_settings/sponsor_settings、sys_settings/llm_settings、services/notify_server、llm/prompt/prompt_builder、settings/prompts、commands（llm_commands、askai_documents、admin_console、admin_status、sponsor_commands）、llm/mcp_server、llm/retrievers（web、intel、chat_search、context_retriever）、utils/discord_content、docker-compose.yaml、data/hermes/
 history: dev/ai/claude-premium.md
@@ -1209,6 +1218,8 @@ history: dev/ai/claude-premium.md
 - [ ] **Discord 操作驗收** 10:54 已重啟，10:59 成品問答已留紀錄，採基本交付說明。11:02 補充後重新查證，缺資料走私人追問。待核對多次補充、取消及私人串直接補地點。正式付費驗收另需授權。
 - **歷史觀測查證** 12-30 臺北市 12/21 到當天的整天均溫，舊天氣引擎只回現在與預報，一般搜尋又只送摘要，三輪缺值停止。兩個入口、兩家文件沿用同一份搜尋規劃。臺灣單站日均溫以 `daily_temperature` 走 search-mcp，從中央氣象署 CODiS 現役署屬站清單找唯一同名站，日期含首尾最多 31 天。核對時區、站號、單位與完整日值，缺過去日期只針對原站補查，總共最多三輪。不用預報、鄰站或付費網搜備援填缺值。一天尚未結束時只列待公布、數值留空，整段都未結束或仍有缺值就私下追問。模型仍須核對站號與日期才交付資料。
 - **週內平均氣溫變化，已載入** 12-30 下午兩次已判為 Excel，舊版查了天氣與一般搜尋，未進製檔。已重現日均溫摘要因「變化」兩字被要求附鐘點。現在跨日均溫預設查逐日實測，明示逐時仍要檢查鐘點。查詢規劃、自動搜尋與日報核對共用 `utils.user_dates` 的日期範圍，這週指台灣時間週一至今天，上週為完整週，最近七天含當天。具體日期與最新補充優先。Claude Excel 開單由程式附上已核對的測站日報，GPT 沿用查證資料直交製檔端。13:25 GPT 已回傳 Excel，13:27 Claude 查齊同一段日報後缺開單工具。
+- **製檔工具連線保護，已提交，待正式驗收** 涉及 Hermes 製檔的工作會把 `requires_document_tool` 從 AskaiToolSet 帶到 JobSpec、RelayJob。連線檢查只看 Hermes 這一輪帶來的工具，不擴大模型授權。已交給工具後的文字收尾不用再帶工具。GPT 原生 Excel 查證和製檔不依賴 bot_docs，GPT PDF 撰稿及自動查詢時實際要用工具的輪次仍檢查。斷線停在本輪預扣前，已發生的費用照常結算，未取到單就只私下通知。付費代判另依原有規則。
+- **製檔架構，尚未定案** 原流程用模型再看是否明確要求交檔、內容是否齊全，並撰寫製檔單或 PDF 稿件。新版查證後 GPT Office 可直接送製檔端，Claude 仍需模型叫工具，優點是有背景訂單和重啟收尾。回到一律請模型確認會增加故障機會，為氣溫 Excel 特製一條捷徑會增加維護分支。建議由 bot 共用開單、授權、預扣、狀態追蹤及交付，依內容是否已備妥決定要不要模型整理，供應商負責實際製作、計價與取檔。先驗收靜態表格的欄位、數值和缺值，再逐步接其他格式。保留本人選擇和不跨供應商規則。這輪未改製檔路徑。
 - **查資料再製作的適用範圍，12-30** 跨題材 Excel 本機分類均能要求先查。現況及預報用 Open-Meteo，臺灣單站逐日實測均溫用 CODiS。新聞用 Yahoo 近期搜尋按日期排序，首筆仍可能是行情頁。其他公開資訊含股票走一般搜尋，無股市專用行情來源。免費工具分開抽查，動物園官網可讀表格，台積電歷史股價雖找到證交所頁面，讀回卻無成交表格。這批關鍵字由測試指定，未驗收高階模型查證和製檔。
 - **開發順序已定** 先讓沒有專用工具的主題也能查資料、核對並製作成品，再依實際需求擴充專用功能。搜圖後製作與查資料做 Excel 共用這個原則。新增行情等專用來源排在通用功能之後。
 - **通用查證首版，12-31 已實作** `search_document` 先按主題安排公開關鍵字，不同主題以 `part` 分組。日均溫與其他主題共用三輪搜尋額度，先核對單站逐日觀測，其他主題各須有對應來源及完整摘錄才製作。資料缺漏先補查，仍不齊就指出缺項，不能只拿其中一組交檔。實際規劃、分組與內容判斷仍受所選模型影響。新增來源不用另建交付流程。
@@ -1239,6 +1250,7 @@ history: dev/ai/claude-premium.md
 - **核帳** 群主已核對前一次 12:57 夜間直連 0.010144 美元。本輪台灣時間 13:14～13:16 使用隔離帳本，乾爹 Sol 49 入 9 出、Astra 78 入 9 出，兩筆合計估 0.001172 美元。夜間第一次工具請求後測試程序缺少內部搜尋憑證，該筆 111 入 29 出，補回後另跑完整兩輪 111 入 29 出、405 入 34 出，三筆合計估 0.002174 美元。查 Python 公開文件拿到 5 筆資料，回覆正確版本與來源。費用不在正式用量表。用實際 Hermes 的格式轉換、SDK、串流回應解析與 bot 轉送，測試程序代替常駐的 /v1/runs 和工具調度，使用合成題和實際 search-mcp，未讀寫正式對話或夜間資料庫。
 - **模型更新，12-28 定案並實作** Claude 與 OpenAI 共用 `services.model_updates`。啟動與每日核對啟用中的供應商，乾爹和夜間分開列模型，授權被拒停該工作區，暫時失敗保留上次完整清單。只處理已設定系列的正式版本，按數字版號比較，乾爹和有設金鑰的夜間工作區都要列出候選。讀取 [Claude](https://platform.claude.com/docs/en/about-claude/pricing) 與 [OpenAI](https://developers.openai.com/api/docs/pricing) 官方標準單價，逐項比較輸入、輸出、快取讀取與兩種寫入。預設智慧更新，同價或降價自動試答，任一項漲價交群主核准。全自動仍攔漲到三倍以上的單價。手動核准一律先問。候選無法核價就保留原版，現行官方價格和設定不符會提醒，不自行改舊帳。
 - **模型上架面板** 群主從 `/server_manager` →「線上模型用量」→「模型更新」分兩家操作。重新檢查、狀態重測都不付費。提供逐款或整批試答、暫緩與恢復、回復上一版、切換策略。按鈕綁定當時的版號、報價、工作區和決定，付費及回復前重查。回復只限工作區仍提供的舊版，退下的新版自動暫緩並保留單價供結算。舊串下次對話、/askai、下一輪夜間工作、付費網搜都跟著選同系列。後者只換基本款，原先的網搜開關與指定供應商不變。
+- **Claude 設定** 已保留 Sonnet 和 Opus 5.6 的單價與試答結果，上一版均為 5.5。供應商實際提供的版本仍依各工作區清單判定。
 - **試答與復原** `llm_runtime_config.json` 的 `online_updates.<供應商>` 記策略、暫緩、上版、已回復、試答狀態與修訂號。沿用原閘門、設定局部改寫、衝突檢查與每日備份。付費前先記嘗試，候選單價只給單一 Hermes 乾爹對話，合成驗證碼、禁用工具、只送一次，每款上限 US$0.10，記在供應商乾爹工作區的「新版試答」，不扣個人額度。核對回覆、模型、用量與結算，通過後才同時寫入核准價格與前一版。失敗或中斷不自動重扣，先核對用量再由群主手動試答。上線或需處理時私訊群主。
 - **驗證** 兩款 GPT 已通過離線圖文格式驗證。正式付費對話和工具仍待驗收。容器測試有未關閉連線及大封包的 ResourceWarning，開發工具與 HEAD 相比無新增診斷。
 - **更新流程驗證** 容器完整測試跑 5,699 項，啟動檢查 239 項，各略過 3 項。最後的價表差異警報、餘額顯示與相關測試另跑 512 項通過。隔離突變確認能抓出錯價、漏掉試答、重複扣款、誤升版、回復失效、網搜用錯版本、舊畫面誤核准。這輪也把預覽標記和未附圖的測試對齊既有提示詞，移除任一安全規則時都會失敗，提示詞未改。核價和清單用正式唯讀請求，試答及記帳用替身，未操作 Discord 或寫正式設定。
