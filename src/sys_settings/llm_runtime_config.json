@@ -61,6 +61,12 @@
       "swap_in_models": [
         "user.Qwen2.5-7B-Instruct-GGUF-Q4_K_M"
       ],
+      "resident_models": [
+        "Qwen3-Embedding-0.6B-GGUF",
+        "Qwen3-Reranker-0.6B-GGUF-llama_cpp-Q8_0",
+        "GLM-OCR-GGUF-F16",
+        "Qwen4-35B-A3B-GGUF-UD-Q4_K_XL"
+      ],
       "ocr_load_options": {
         "GLM-OCR-GGUF-F16": {
           "ctx_size": 8192,
@@ -93,7 +99,21 @@
       "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write_5m": 2.5, "cache_write_1h": 4.0},
       "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write_5m": 5.0, "cache_write_1h": 8.0},
       "claude-sonnet-5": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write_5m": 2.5, "cache_write_1h": 4.0},
-      "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10.0}
+      "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write_5m": 6.25, "cache_write_1h": 10.0},
+      "claude-sonnet-5-6": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.1,
+        "cache_write_5m": 2.5,
+        "cache_write_1h": 4.0
+      },
+      "claude-opus-5-6": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_read": 0.2,
+        "cache_write_5m": 5.0,
+        "cache_write_1h": 8.0
+      }
     },
     "budget": {
       "total_usd": 200.0,
@@ -138,6 +158,22 @@
       "max_markdown_chars": 60000,
       "draft_max_chars": 30000,
       "hold_max_seconds": 900
+    }
+  },
+  "online_updates": {
+    "claude": {
+      "strategy": "smart",
+      "deferred": [],
+      "previous": {
+        "claude-sonnet-5-6": "claude-sonnet-5-5",
+        "claude-opus-5-6": "claude-opus-5-5"
+      },
+      "reverted": [],
+      "attempts": {
+        "claude-sonnet-5-6": "12/30 02:38 試答通過，花費 US$0.002491",
+        "claude-opus-5-6": "12/30 02:39 試答通過，花費 US$0.004946"
+      },
+      "revision": 4
     }
   }
 }
