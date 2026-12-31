@@ -97,6 +97,7 @@ from typing import Any, Awaitable, Callable, Optional, Protocol, Sequence
 import discord
 
 from llm.ambient.ambient_knowledge import knowledge_for_reply
+from llm.client.gpu_gate import Priority, gpu_priority
 from llm.persona.member_names import member_names_from_guild, name_map_lines, strip_reply_anchors
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import (await_link_previews, bot_anchor, image_marker, mentions_to_names, name_with_anchor,
@@ -215,7 +216,7 @@ class ReplyEngine(Protocol):
                           allow_paid_web: bool = True) -> Any: ...
 
     async def decide_output(self, question: str, model: str | None, *, attachments: Sequence[discord.Attachment],
-                            user, guild, feature: str, ref: str, authorize: Callable[[], Awaitable[bool]],
+                            user, guild, wait_channel, feature: str, ref: str, authorize: Callable[[], Awaitable[bool]],
                             notify: Callable[[list[str]], Awaitable[None]],
                             prior: outputs.OutputPlan | None) -> outputs.OutputPlan | None: ...
 
@@ -698,11 +699,12 @@ class ThreadChat:
                 turn.again = False
                 turn.sent = False
                 try:
-                    if first is None:
-                        await self._answer(channel, thread, owner, turn)
-                    else:
-                        action, first = first, None
-                        await action(turn)
+                    with gpu_priority(Priority.DIRECT):
+                        if first is None:
+                            await self._answer(channel, thread, owner, turn)
+                        else:
+                            action, first = first, None
+                            await action(turn)
                 except Exception as exc:  # 邊界：一輪出錯（讀串、送出、工具輪）不讓這串卡住，那題留到下一輪
                     logger.error("乾爹串這一輪出錯 thread=%s：%s: %s", thread.thread_id, type(exc).__name__, exc,
                                  exc_info=True)
@@ -774,9 +776,21 @@ class ThreadChat:
                         if notes := _private_notes(lines):
                             await channel.send(notes, allowed_mentions=discord.AllowedMentions.none())
 
+                    check_access = authorize
+                    waited = False
+
+                    async def original_authorized():
+                        nonlocal waited
+                        waited = True
+                        return (await check_access()
+                                and await _original_message(channel, message_id, owner, question, original_ids) is not None)
+
                     plan = await self.engine.decide_output(
                         question, model, attachments=current.attachments, user=owner, guild=guild,
-                        feature="sponsor_chat", ref=str(thread.thread_id), authorize=authorize, notify=notify, prior=prior)
+                        wait_channel=channel, feature="sponsor_chat", ref=str(thread.thread_id),
+                        authorize=original_authorized, notify=notify, prior=prior)
+                    if waited or (plan and plan.find_images):
+                        authorize = original_authorized
                     if plan and plan.with_reference and not plan.error:
                         # 等待分類時可能已刪改原圖。只重讀本人這一則，不能從前文補圖。
                         latest = await _original_message(channel, message_id, owner, question, original_ids)
@@ -827,10 +841,6 @@ class ThreadChat:
         """只讓這次的提問產生附件。保留對原題的回覆指向，模型沒答或做檔失敗也不交給本地重做。"""
         guild = channel.guild
         if plan.find_images and not plan.error:
-            async def still_current():
-                return (await authorize()
-                        and await _original_message(channel, message.id, owner, plan.question, ()) is not None)
-
             async def resume(event, confirmed, picture):
                 await event.followup.send("已確認，將依序處理並回覆串內原題。", ephemeral=True)
                 # 表單開著時同一串可能已在回下一題。只限制等候，不取消已送出的製作。
@@ -844,13 +854,13 @@ class ThreadChat:
 
                 async def start(active):
                     await self._output(channel, thread, owner, active, message, confirmed, targets, trace,
-                                       still_current, selected=picture)
+                                       authorize, selected=picture)
 
                 await self._run_turns(channel, thread, owner, _Turn(), first=start)
 
             await self.engine.pick_reference(plan, user=owner, guild=guild, channel_id=channel.id,
                                              feature="sponsor_chat", send=ReplySender(channel, targets, log=logger),
-                                             authorize=still_current, resume=resume)
+                                             authorize=authorize, resume=resume)
             turn.sent = True
             await self._after_reply(channel, thread, owner, message, self.now())
             return

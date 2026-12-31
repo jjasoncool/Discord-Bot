@@ -35,7 +35,7 @@ import discord
 
 from llm.client.http_client import is_backend_fault, is_unreachable
 from llm.preprocess.emoji_text_utils import preview_marker, preview_text, replace_custom_emoji_with_description
-from llm.client.gpu_gate import stream_exclusive
+from llm.client.gpu_gate import Priority, gpu_priority, stream_exclusive
 from llm.preprocess.sticker_cache import get_sticker_text
 
 logger = logging.getLogger(__name__)
@@ -281,24 +281,21 @@ async def flush_buffer() -> int:
         # _buffer_lock 已釋放（不卡新訊息入 buffer）；
         # 接下來的 batch embedding 必須等 lemonade 沒人在 stream LLM，否則
         # 會把對方連線 reset 掉（詳見 gpu_gate.py）。
-        loop = asyncio.get_running_loop()
         count = 0
         insert_left: list[dict] = []
         update_left: list[dict] = update_batch
-        async with stream_exclusive():
-            # 從拿到閘門起算：排隊等閘門的時間不算在內
-            deadline = time.monotonic() + FLUSH_GPU_BUDGET_SECONDS
-            if insert_batch:
-                written, insert_left = await loop.run_in_executor(
-                    None, _sync_write_batch, insert_batch, deadline
-                )
-                count += written
-            # 新增那批已經連不上（或時間用完）就不必再試編輯：一樣會失敗，還多佔 GPU 閘門
-            if update_batch and not insert_left:
-                updated, update_left = await loop.run_in_executor(
-                    None, _sync_update_batch, update_batch, deadline
-                )
-                count += updated
+        # 即使是收到訊息時提早觸發，寫入也要排在互動問答後面。
+        with gpu_priority(Priority.BACKGROUND):
+            async with stream_exclusive():
+                # 從拿到閘門起算：排隊等閘門的時間不算在內
+                deadline = time.monotonic() + FLUSH_GPU_BUDGET_SECONDS
+                if insert_batch:
+                    written, insert_left = await asyncio.to_thread(_sync_write_batch, insert_batch, deadline)
+                    count += written
+                # 新增那批已經連不上（或時間用完）就不必再試編輯：一樣會失敗，還多佔 GPU 閘門
+                if update_batch and not insert_left:
+                    updated, update_left = await asyncio.to_thread(_sync_update_batch, update_batch, deadline)
+                    count += updated
 
         if insert_left or update_left:
             async with _buffer_lock:

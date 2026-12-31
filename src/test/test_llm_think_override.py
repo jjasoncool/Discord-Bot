@@ -461,6 +461,99 @@ class GateModelTests(unittest.IsolatedAsyncioTestCase):
             data["backends"]["lemonade"].update(backend)
         self.write(data)
 
+    async def test_wait_limit_only_applies_before_the_model_owns_the_gate(self):
+        """同樣的零秒排隊上限，忙碌時不碰後端，立刻拿到時允許推論讓出執行權。"""
+        import asyncio
+        from llm.client import gpu_gate
+
+        async def ask():
+            return await self.svc.chat_with_tools(
+                model="A", messages=[{"role": "user", "content": "話題"}],
+                loaded_only=True, gate_wait_seconds=0, timeout=6)
+
+        original = self.client.chat_completion
+
+        async def reply(**kwargs):
+            self.assertEqual(6, kwargs["timeout"])
+            await asyncio.sleep(0)
+            return await original(**kwargs)
+
+        with (unittest.mock.patch.object(self.svc, "model_loaded", return_value=True),
+              unittest.mock.patch.object(self.client, "chat_completion", side_effect=reply) as sent,
+              unittest.mock.patch.object(gpu_gate, "_CROSS_PROCESS_YIELD_S", 0)):
+            async with gpu_gate.gpu_exclusive("active"):
+                with self.assertRaises(gpu_gate.GpuBusy):
+                    await ask()
+                self.assertEqual("active", gpu_gate.current_owner())
+                sent.assert_not_awaited()
+            await ask()
+            sent.assert_awaited_once()
+            self.assertFalse(gpu_gate.stream_busy())
+
+    async def test_queued_classification_keeps_its_place_while_the_prompt_is_open(self):
+        """第一題的閘門交棒先於後到的同級請求和插話，收回按鈕慢也不能占住顯示卡。"""
+        import asyncio
+        from llm.client import gpu_gate
+        from utils import output_intent
+
+        shown, close = asyncio.Event(), asyncio.Event()
+        order, tasks, buttons = [], [], []
+        paid = unittest.mock.AsyncMock()
+
+        async def choose(busy, *, pending):
+            self.assertTrue(busy)
+            buttons.append(pending)
+            shown.set()
+            await pending.ready
+            await close.wait()
+            return "local"
+
+        async def loaded(model):
+            # 實際送出前先查模型在不在，這一刻按鈕就必須已經失效。
+            self.assertTrue(buttons[0].ready.done())
+            self.assertFalse(buttons[0].withdraw())
+            await asyncio.sleep(0)
+            return True
+
+        async def reply(**kwargs):
+            order.append("分類")
+            data = dict(task="chat", check="ok", lookup="none", encoding="none", identify=False)
+            return {"choices": [{"message": {"content": json.dumps(data)}, "finish_reason": "stop"}]}
+
+        async def next_turn(label, priority):
+            with gpu_gate.gpu_priority(priority):
+                async with gpu_gate.stream_exclusive():
+                    order.append(label)
+
+        with (unittest.mock.patch.object(output_intent, "GPU_WAIT_SECONDS", 0),
+              unittest.mock.patch.object(self.svc, "model_loaded", side_effect=loaded),
+              unittest.mock.patch.object(self.client, "chat_completion", side_effect=reply) as send,
+              unittest.mock.patch.object(gpu_gate, "_CROSS_PROCESS_YIELD_S", 0)):
+            try:
+                async with gpu_gate.gpu_exclusive("current"):
+                    with gpu_gate.gpu_priority(gpu_gate.Priority.INTERACTIVE):
+                        first = asyncio.create_task(output_intent.classify(
+                            self.svc, "A", "問候", [], choose=choose, fallback=paid))
+                    tasks.append(first)
+                    await asyncio.wait_for(shown.wait(), 2)
+                    tasks.append(asyncio.create_task(next_turn("插話", gpu_gate.Priority.AMBIENT)))
+                    tasks.append(asyncio.create_task(next_turn("第二題", gpu_gate.Priority.INTERACTIVE)))
+                    await asyncio.sleep(0)
+                    self.assertEqual("current", gpu_gate.current_owner())
+                    self.assertFalse(order)
+                await asyncio.wait_for(asyncio.gather(*tasks[1:]), 3)
+                self.assertEqual(["分類", "第二題", "插話"], order)
+                self.assertFalse(gpu_gate.stream_busy())
+                self.assertFalse(first.done())
+                close.set()
+                self.assertEqual("chat", (await asyncio.wait_for(first, 2)).task)
+                send.assert_awaited_once()
+                paid.assert_not_awaited()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
     async def test_loaded_only_never_loads_or_replaces_the_model(self):
         """需求分類不應擠掉其他工作。即使模型剛被換下，也不能改用新模型完成一半的複核。"""
         async def ask():

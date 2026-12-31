@@ -8,7 +8,7 @@
   - bot 在這個頻道貼得了附檔與回覆、發問者自己也能附加檔案，才給做檔工具
   - 一題結束：有貼出回答才放行交檔；一段都沒貼出去就在背景取消這一輪；bot 停機中不動，留給重啟收尾
 
-同檔另驗補充表單、選圖與上傳只接受本人確認，線上代判兩輪共用預扣上限。頻道、互動、私訊與做檔服務都是假的。
+同檔另驗補充、選圖與等候按鈕只接受本人確認，線上代判兩輪共用預扣上限。頻道、互動、私訊與做檔服務都是假的。
 """
 import asyncio
 import logging
@@ -535,10 +535,318 @@ class CancelTests(DeskTestBase):
                          self.user.dms[-1].content.splitlines())
 
 
+class GpuChoiceTests(unittest.IsolatedAsyncioTestCase):
+    """用真正的排隊狀態和按鈕搭配假 Discord，檢查交棒和付費同意不會同時生效。"""
+
+    def choice(self, send, **changes):
+        options = dict(scope=(GUILD, CHANNEL, ASKER), send=send, model="測試模型", remaining=0.057, rounds=1,
+                       private_thread=False, busy=True)
+        return ad.gpu_choice(**{**options, **changes})
+
+    async def show(self, **changes):
+        self.message = mock.AsyncMock()
+        send = mock.AsyncMock(return_value=self.message)
+        self.task = asyncio.create_task(self.choice(send, **changes))
+        self.addAsyncCleanup(self.finish)
+        await asyncio.sleep(0)
+        send.assert_awaited_once()
+        self.text = send.await_args.args[0]
+        self.view = send.await_args.kwargs["view"]
+        self.buttons = {button.label: button for button in self.view.children}
+
+    async def finish(self):
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+    async def result(self):
+        return await asyncio.wait_for(self.task, 2)
+
+    def pending(self):
+        turn = asyncio.Event()
+
+        async def request(*, gate_wait_seconds, gate_acquired):
+            await turn.wait()
+            gate_acquired()
+
+        pending = output_intent.PendingGpu(request)
+
+        async def cleanup():
+            pending.task.cancel()
+            await asyncio.gather(pending.task, return_exceptions=True)
+
+        self.addAsyncCleanup(cleanup)
+        return turn, pending
+
+    async def test_acquiring_before_send_skips_the_buttons(self):
+        turn, pending = self.pending()
+        turn.set()
+        await pending.task
+        send = mock.AsyncMock()
+        self.assertEqual("local", await self.choice(send, pending=pending))
+        send.assert_not_awaited()
+
+    async def test_acquiring_while_sending_a_prompt_closes_it_even_if_edit_fails(self):
+        turn, pending = self.pending()
+        message = mock.AsyncMock()
+        message.edit.side_effect = _reply_gone()
+
+        async def sending(text, *, view):
+            self.assertFalse(view.is_finished())
+            turn.set()
+            await pending.task
+            return message
+
+        result = await asyncio.wait_for(self.choice(sending, pending=pending), 2)
+        self.assertEqual("local", result)
+        message.edit.assert_awaited_once()
+        self.assertIsNone(message.edit.await_args.kwargs["view"])
+        self.assertIn("輪到", message.edit.await_args.kwargs["content"])
+        self.assertFalse(pending.withdrawn)
+
+    async def test_auto_start_retires_a_prompt_and_rejects_late_clicks(self):
+        turn, pending = self.pending()
+        await self.show(pending=pending, private_thread=True)
+        self.assertIn("原順位", self.text)
+        self.assertIn("自動", self.text)
+        self.assertNotIn("逾時會取消", self.text)
+        self.assertFalse(self.task.done())
+        turn.set()
+        self.assertEqual("local", await self.result())
+        self.assertTrue(self.message.edit.await_args.kwargs["content"].startswith("-# "))
+        for label in ("線上代判", "取消"):
+            owner = RevisionTests.origin()
+            await self.buttons[label].callback(owner)
+            owner.response.edit_message.assert_not_awaited()
+            owner.response.send_message.assert_awaited_once()
+            self.assertNotIn("重新提問", owner.response.send_message.await_args.args[0])
+        self.assertFalse(pending.withdrawn)
+
+    async def test_handoff_during_wait_ack_cannot_be_overwritten_by_the_waiting_prompt(self):
+        turn, pending = self.pending()
+        await self.show(pending=pending)
+        owner = RevisionTests.origin()
+
+        async def handoff():
+            turn.set()
+            await pending.task
+            return object()
+
+        owner.response.defer.side_effect = handoff
+        await self.buttons["繼續等待"].callback(owner)
+        owner.response.edit_message.assert_not_awaited()
+        self.assertEqual("local", await self.result())
+        self.message.edit.assert_awaited_once()
+        self.assertIn("輪到", self.message.edit.await_args.kwargs["content"])
+
+    async def test_same_tick_handoff_wins_even_before_the_ready_callback_runs(self):
+        for label in ("線上代判", "取消"):
+            with self.subTest(label=label):
+                _, pending = self.pending()
+                await self.show(pending=pending)
+                pending.ready.set_result(None)
+                owner = RevisionTests.origin()
+                await self.buttons[label].callback(owner)
+                self.assertEqual("local", await self.result())
+                owner.response.edit_message.assert_not_awaited()
+                self.assertFalse(pending.withdrawn)
+
+    async def test_only_a_successful_withdrawal_can_switch_to_online_or_cancel(self):
+        for label, result in (("線上代判", "online"), ("取消", "cancel")):
+            with self.subTest(label=label):
+                _, pending = self.pending()
+                await self.show(pending=pending)
+                other = RevisionTests.origin(uid=OTHER)
+                await self.buttons[label].callback(other)
+                self.assertFalse(pending.withdrawn)
+                owner = RevisionTests.origin()
+
+                async def acknowledge(**kwargs):
+                    self.assertTrue(pending.withdrawn, "等 Discord 確認期間不可再取得本地執行權")
+                    self.assertFalse(self.task.done())
+                    return object()
+
+                owner.response.edit_message.side_effect = acknowledge
+                await self.buttons[label].callback(owner)
+                self.assertEqual(result, await self.result())
+                self.assertFalse(pending.ready.done())
+
+                _, pending = self.pending()
+                await self.show(pending=pending)
+                owner = RevisionTests.origin()
+                with mock.patch.object(pending, "withdraw", return_value=False):
+                    await self.buttons[label].callback(owner)
+                self.assertEqual("local", await self.result())
+                owner.response.edit_message.assert_not_awaited()
+
+    async def test_wait_button_or_no_click_keeps_the_same_request_queued(self):
+        for cause in ("等待", "按鈕逾時", "整體逾時"):
+            with self.subTest(cause=cause):
+                turn, pending = self.pending()
+                with mock.patch.object(ad, "_CHOICE_SECONDS", 0 if cause == "整體逾時" else 60):
+                    await self.show(pending=pending)
+                    if cause == "等待":
+                        await self.buttons["繼續等待"].callback(RevisionTests.origin())
+                    elif cause == "按鈕逾時":
+                        await self.view.on_timeout()
+                    self.assertEqual("wait", await self.result())
+                if cause != "等待":
+                    self.message.edit.assert_awaited_once()
+                    self.assertIn("保留原順位", self.message.edit.await_args.kwargs["content"])
+                self.assertFalse(pending.withdrawn)
+                self.assertFalse(pending.ready.done())
+                turn.set()
+                await pending.task
+                self.assertTrue(pending.ready.done())
+
+    async def test_payment_needs_discord_ack_after_leaving_the_queue(self):
+        _, pending = self.pending()
+        await self.show(pending=pending)
+        owner = RevisionTests.origin()
+        owner.response.edit_message.side_effect = TimeoutError
+        await self.buttons["線上代判"].callback(owner)
+        self.assertEqual("cancel", await self.result())
+        self.assertTrue(pending.withdrawn)
+        self.assertFalse(pending.ready.done())
+
+    async def test_wait_ack_failure_cannot_cancel_the_original_request(self):
+        turn, pending = self.pending()
+        await self.show(pending=pending)
+        owner = RevisionTests.origin()
+        owner.response.defer.side_effect = TimeoutError
+        await self.buttons["繼續等待"].callback(owner)
+        self.assertEqual("wait", await self.result())
+        self.assertFalse(pending.withdrawn)
+        self.assertNotIn("取消", self.message.edit.await_args.kwargs["content"])
+        turn.set()
+        await pending.task
+        self.assertTrue(pending.ready.done())
+
+    async def test_cancellation_withdraws_before_waiting_for_the_discord_edit(self):
+        turn, pending = self.pending()
+        await self.show(pending=pending)
+
+        async def editing(**kwargs):
+            self.assertTrue(pending.withdrawn)
+            turn.set()
+            await asyncio.gather(pending.task, return_exceptions=True)
+            self.assertFalse(pending.ready.done())
+
+        self.message.edit.side_effect = editing
+        self.task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.result()
+        self.message.edit.assert_awaited_once()
+
+    async def test_bad_delivery_cannot_be_mistaken_for_a_pending_prompt_timeout(self):
+        for send in (mock.AsyncMock(return_value=None), mock.AsyncMock(side_effect=TimeoutError)):
+            _, pending = self.pending()
+            self.assertEqual("cancel", await self.choice(send, pending=pending))
+            self.assertFalse(pending.ready.done())
+
+    async def test_only_the_asker_in_the_original_channel_can_choose(self):
+        await self.show()
+        self.assertEqual({"繼續等待", "線上代判", "取消"}, set(self.buttons))
+        self.assertIn(f"{output_intent.GPU_WAIT_SECONDS} 秒", self.text)
+        self.assertIn(f"再排隊 {output_intent.GPU_RETRY_SECONDS} 秒", self.text)
+        self.assertIn("仍未輪到就顯示選項", self.text)
+        self.assertFalse(self.text.startswith("-# "))
+        for other in (RevisionTests.origin(uid=OTHER), RevisionTests.origin(guild_id=OTHER_GUILD),
+                      RevisionTests.origin(channel_id=1)):
+            await self.buttons["線上代判"].callback(other)
+            other.response.send_message.assert_awaited_once()
+            self.assertTrue(other.response.send_message.await_args.kwargs["ephemeral"])
+            other.response.edit_message.assert_not_awaited()
+            self.assertFalse(self.view.is_finished())
+        owner = RevisionTests.origin()
+        await self.buttons["繼續等待"].callback(owner)
+        self.assertEqual("wait", await self.result())
+        self.assertIsNone(owner.response.edit_message.await_args.kwargs["view"])
+
+    async def test_private_thread_shows_the_remaining_allowance_and_keeps_the_choice_out_of_chat(self):
+        await self.show(private_thread=True, busy=False)
+        self.assertTrue(self.text.startswith("-# "))
+        self.assertNotIn("\n", self.text)
+        for word in ("暫時無法", "重試", "原題", "測試模型", "1 輪", "US$0.057", "另計"):
+            self.assertIn(word, self.text)
+        self.assertNotIn("顯示卡忙碌", self.text)
+        owner = RevisionTests.origin()
+        await self.buttons["線上代判"].callback(owner)
+        self.assertEqual("online", await self.result())
+        edited = owner.response.edit_message.await_args.kwargs
+        self.assertTrue(edited["content"].startswith("-# "))
+        self.assertIsNone(edited["view"])
+
+    async def test_no_online_choice_without_an_eligible_model_or_allowance(self):
+        for changes in ({"model": None}, {"remaining": 0.0}, {"rounds": 0}):
+            with self.subTest(**changes):
+                await self.show(**changes)
+                self.assertEqual({"繼續等待", "取消"}, set(self.buttons))
+                self.assertNotIn("線上代判", self.text)
+                await self.buttons["取消"].callback(RevisionTests.origin())
+                self.assertEqual("cancel", await self.result())
+
+    async def test_second_click_cannot_authorize_payment_while_the_first_ack_is_pending(self):
+        await self.show()
+        owner = RevisionTests.origin()
+        late = RevisionTests.origin()
+
+        async def during_ack(**kwargs):
+            await self.buttons["線上代判"].callback(late)
+            self.assertFalse(self.task.done())
+            return object()
+
+        owner.response.edit_message.side_effect = during_ack
+        await self.buttons["取消"].callback(owner)
+        self.assertEqual("cancel", await self.result())
+        late.response.send_message.assert_awaited_once()
+        late.response.edit_message.assert_not_awaited()
+        await self.buttons["線上代判"].callback(late)
+        self.assertEqual(2, late.response.send_message.await_count)
+
+    async def test_expired_prompt_cannot_be_revived(self):
+        await self.show()
+        self.view.deadline = 0
+        owner = RevisionTests.origin()
+        await self.buttons["線上代判"].callback(owner)
+        owner.response.send_message.assert_awaited_once()
+        await self.view.on_timeout()
+        self.assertEqual("cancel", await self.result())
+        self.assertIsNone(self.message.edit.await_args.kwargs["view"])
+
+    async def test_timeout_and_failed_discord_requests_never_choose_online(self):
+        for send in (mock.AsyncMock(return_value=None), mock.AsyncMock(side_effect=TimeoutError)):
+            self.assertEqual("cancel", await self.choice(send))
+            self.assertTrue(send.await_args.kwargs["view"].is_finished())
+        with mock.patch.object(ad, "_CHOICE_SECONDS", 0):
+            await self.show()
+            self.assertEqual("cancel", await self.result())
+            self.assertIsNone(self.message.edit.await_args.kwargs["view"])
+        for failure in (None, _reply_gone(), TimeoutError()):
+            with self.subTest(failure=failure):
+                await self.show()
+                owner = RevisionTests.origin()
+                owner.response.edit_message = mock.AsyncMock(return_value=None, side_effect=failure)
+                await self.buttons["線上代判"].callback(owner)
+                self.assertEqual("cancel", await self.result())
+                self.message.edit.assert_awaited_once()
+
+    async def test_cancelling_the_waiting_task_invalidates_the_buttons(self):
+        await self.show()
+        self.task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.task
+        self.message.edit.assert_awaited_once()
+        owner = RevisionTests.origin()
+        await self.buttons["線上代判"].callback(owner)
+        owner.response.edit_message.assert_not_awaited()
+        owner.response.send_message.assert_awaited_once()
+
+
 class RevisionTests(unittest.IsolatedAsyncioTestCase):
     """用真正的按鈕和表單跑到入隊前。Discord、分類回覆、權限和佇列使用替身。"""
 
     def setUp(self):
+        self.enterContext(mock.patch.object(lc, "note_foreground_activity"))
         self.cog = lc.LLMCommands.__new__(lc.LLMCommands)
         self.cog.llm_service = SimpleNamespace(resolve_request_model=lambda: "local",
                                                chat_with_tools=mock.AsyncMock(side_effect=ConnectionError))
@@ -559,7 +867,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         user = SimpleNamespace(id=uid)
         return SimpleNamespace(id=111, user=user, channel_id=channel_id, channel=SimpleNamespace(id=channel_id),
                                guild=SimpleNamespace(id=guild_id, get_member=lambda who: user),
-                               response=mock.AsyncMock())
+                               response=mock.AsyncMock(), is_expired=lambda: False)
 
     async def form(self, draft, revised):
         owner = self.origin()
@@ -848,7 +1156,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         return await self.cog.decide_output(
             question, self.model, attachments=(), user=self.interaction.user, guild=self.interaction.guild,
             feature=feature, ref="request", authorize=mock.AsyncMock(return_value=True), notify=self.notify,
-            prior=prior, budget=budget)
+            prior=prior, budget=budget, choose=mock.AsyncMock(return_value="online"))
 
     @staticmethod
     def answer(task, **changes):

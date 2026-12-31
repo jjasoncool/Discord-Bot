@@ -2,7 +2,7 @@
 
 守的底線：
   - 長工作（產圖）不續租就取消持有者、放閘門：產圖卡住時閘門不放，/askai、插話、日記會全部停住
-  - 跟別的行程照鎖檔排隊；bot 等到上限照常進（別的行程卡住不能讓 AI 整個停住），同步版給了上限就丟 GpuBusy
+  - 不打斷持有者，前景優先，同一行程同級先到先用。逾時丟 GpuBusy，不能略過跨行程鎖
   - 換入模型全程拿著閘門；換不進來請求不送、主模型照樣載回，暫停一段時間不再換
   - 一般請求的確認載入也在閘門裡：在閘門外推載入，換模型時會把主模型載回來擠格子
   - `held_backend` 被取消時等管理 API 與寫設定檔做完才放閘門；整段拿著閘門不超過總時限
@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -38,18 +39,11 @@ from sys_settings.llm_settings import BackendProfile, LLMRuntimeConfig, ModelSwa
 
 
 class _GateTestCase(unittest.IsolatedAsyncioTestCase):
-    """每個測試換一把新鎖。
-
-    `asyncio.Lock` 在**有競爭**時才會綁定當下的 event loop，而且綁了就不解綁；
-    沿用同一把會讓下一個測試的 loop 撞 "bound to a different event loop"。
-    重建成本是零，比在測試之間玩解綁安全。
-    """
+    """每個測試用獨立鎖檔，清理時核對沒有殘留的持有者或等待者。"""
 
     def setUp(self) -> None:
-        gate._GPU_LOCK = asyncio.Lock()
-        gate._holder = None
-        gate._last_release = 0.0
-        gate._skip_until = 0.0
+        self.enterContext(mock.patch.object(gate, "_last_release", None))
+        self.addCleanup(lambda: self.assertFalse(gate.stream_busy()))
         # 每個測試用自己的鎖檔：不跟同一個容器裡執行中的 bot 搶，也不互相影響
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -146,7 +140,7 @@ class CrossProcessQueueTests(_GateTestCase):
         line = await asyncio.to_thread(poller.stdout.readline)
         order.append(line.strip())
         await follow
-        poller.wait()
+        poller.communicate()
         self.assertEqual(order[0], "got", f"外部行程要在下一件之前插進來：{order}")
 
     async def test_long_wait_is_logged_and_capped(self):
@@ -157,23 +151,53 @@ class CrossProcessQueueTests(_GateTestCase):
                  mock.patch.object(gate, "_CROSS_PROCESS_WARN_S", 0.2), \
                  mock.patch.object(gate, "_CROSS_PROCESS_MAX_WAIT_S", 0.5):
                 with self.assertLogs("llm.client.gpu_gate", "WARNING") as logs:
-                    async with gate.stream_exclusive():
-                        pass
+                    for level in (gate.Priority.BACKGROUND, gate.Priority.INTERACTIVE):
+                        with gate.gpu_priority(level), self.assertRaises(gate.GpuBusy):
+                            async with gate.stream_exclusive():
+                                self.fail("超過上限或改成前景工作都不得和其他行程同時使用")
                 self.assertTrue(any("已等" in line for line in logs.output), logs.output)
-                self.assertTrue(any("不等了" in line for line in logs.output), "別的行程卡住時不能讓 bot 的 AI 整個停住")
-                # 等滿上限放行後，下一個呼叫不能又從頭等（排在後面的會等 N 倍）：虛擬時間只該過讓位的那一小段
-                started = clock.now()
-                async with gate.stream_exclusive():
-                    pass
-                self.assertLess(clock.now() - started, gate._CROSS_PROCESS_MAX_WAIT_S)
+                self.assertEqual(clock.now(), 1.0)
+                self.assertTrue(gate.cross_process_status()["other_process"])
         finally:
             other.communicate("\n")
 
-    async def test_unopenable_lock_file_still_queues_in_process(self):
+    async def test_unopenable_lock_never_allows_uncoordinated_access(self):
         with mock.patch.object(gate, "CROSS_PROCESS_LOCK_PATH", "/proc/nope/gpu.lock"):
-            with self.assertLogs("llm.client.gpu_gate", "WARNING"):
+            with self.assertLogs("llm.client.gpu_gate", "ERROR"):
+                self.assertIsNone(gate.cross_process_status()["other_process"])
+                with gate.gpu_priority(gate.Priority.INTERACTIVE), self.assertRaisesRegex(gate.GpuBusy, "鎖檔"):
+                    async with gate.wait_at_most(gate.stream_exclusive(), 1):
+                        self.fail("主鎖檔無法使用")
+                with self.assertRaises(gate.GpuBusy), gate.gpu_exclusive_sync():
+                    self.fail("同步工作也必須拿到主鎖")
+
+    async def test_invalid_marker_does_not_affect_the_holder(self):
+        os.mkdir(gate._marker_path(gate.Priority.INTERACTIVE))
+        with self.assertLogs("llm.client.gpu_gate", "ERROR"):
+            self.assertIsNone(gate.cross_process_status()["other_process"])
+            with self.assertRaises(gate.GpuBusy), gate.gpu_exclusive_sync():
+                self.fail("批次不能在優先標記損壞時進入")
+            other = self.hold_in_other_process()
+            try:
+                with gate.gpu_priority(gate.Priority.INTERACTIVE), self.assertRaises(gate.GpuBusy):
+                    async with gate.stream_exclusive():
+                        self.fail("前景不能忽略壞掉的等候標記")
+                self.assertTrue(gate.cross_process_status()["other_process"])
+            finally:
+                other.communicate("\n")
+
+    async def test_only_new_files_get_shared_permissions_and_user_io_errors_propagate(self):
+        marker = gate._marker_path(gate.Priority.DIRECT)
+        with gate.gpu_priority(gate.Priority.DIRECT), mock.patch.object(gate.os, "fchmod", wraps=os.fchmod) as chmod:
+            with self.assertRaisesRegex(OSError, "使用者程式出錯"):
                 async with gate.stream_exclusive():
-                    self.assertTrue(gate.stream_busy())
+                    raise OSError("使用者程式出錯")
+            for path in (gate.CROSS_PROCESS_LOCK_PATH, marker):
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+            self.assertEqual(chmod.call_count, 2)
+            chmod.reset_mock()
+            with gate.gpu_exclusive_sync():
+                chmod.assert_not_called()
 
 
 class SyncGateTests(_GateTestCase):
@@ -197,23 +221,25 @@ class SyncGateTests(_GateTestCase):
         self.assertEqual(entered, [True])
         self.hold_in_other_process().communicate("\n")   # 用完有放
 
-    def test_a_wait_limit_above_the_override_cap_still_raises_instead_of_barging_in(self):
-        """批次重算給 30 分鐘上限：等滿 15 分鐘不能「照常打模型」，要等到上限才丟 GpuBusy；放行窗也不適用。"""
-        now = [1000.0]   # 產生器自己 yield 要睡幾秒，這裡用一個手撥的時鐘
+    def test_explicit_wait_replaces_the_default_limit(self):
+        """批次給的上限比預設長，應等到自己的上限才丟 GpuBusy。"""
+        now = [1000.0]
+
+        def advance(delay):
+            now[0] += delay
+
         with mock.patch.object(gate, "_clock", lambda: now[0]), \
              mock.patch.object(gate, "_CROSS_PROCESS_MAX_WAIT_S", 1.0), \
-             mock.patch.object(gate, "_skip_until", now[0] + 100.0), \
+             mock.patch.object(gate, "time", mock.Mock(sleep=advance)), \
              mock.patch.object(gate.fcntl, "flock", mock.Mock(side_effect=BlockingIOError)):
-            steps = gate._acquire_steps(0, max_wait=5.0)
-            with self.assertRaises(gate.GpuBusy):
-                for delay in steps:
-                    now[0] += delay
-            self.assertGreaterEqual(now[0] - 1000.0, 5.0, "要等到自己的上限，不是 15 分鐘的放行上限")
+            with self.assertRaises(gate.GpuBusy), gate.gpu_exclusive_sync(max_wait_seconds=5.0):
+                self.fail("沒有拿到鎖")
+            self.assertEqual(now[0], 1005.0)
 
     @timing_sensitive
     async def test_sync_gate_gives_up_after_max_wait(self):
         """互動式查詢等不起：別的行程佔著超過上限就丟 GpuBusy，而且不會留著鎖。"""
-        # 預設「等滿 15 分鐘照常打模型」縮成 2 秒：等待上限壞掉時測試要很快失敗，不是卡 15 分鐘
+        # 縮短預設上限，呼叫端指定的上限失效時也不會卡住。
         patcher = mock.patch.object(gate, "_CROSS_PROCESS_MAX_WAIT_S", 2.0)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -239,14 +265,155 @@ class SyncGateTests(_GateTestCase):
                 loop.call_soon_threadsafe(held.set)
                 asyncio.run_coroutine_threadsafe(release.wait(), loop).result(5)
 
+        async def use_stream():
+            async with gate.stream_exclusive():
+                self.assertEqual(gate.current_owner(), "llm")
+
         worker = loop.run_in_executor(None, job)
         await asyncio.wait_for(held.wait(), 2)
-        bot = asyncio.create_task(gate.stream_exclusive().__aenter__())
+        bot = asyncio.create_task(use_stream())
         await asyncio.sleep(0.3)
         self.assertFalse(bot.done(), "同步版拿著鎖時，bot 的串流要等")
         release.set()
         await asyncio.wait_for(worker, 2)
         await asyncio.wait_for(bot, 2)
+
+
+class PriorityQueueTests(_GateTestCase):
+    """用真實暫存鎖檔排隊，讓同步與非同步工作都遇到正在執行的持有者。"""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(gate, "_CROSS_PROCESS_POLL_S", 0.005))
+        self.enterContext(mock.patch.object(gate, "_CROSS_PROCESS_YIELD_S", 0.0))
+        self.order = []
+
+    async def queue(self, name, level):
+        async def use():
+            async with gate.gpu_exclusive(name):
+                self.order.append((name, gate.current_priority()))
+
+        with gate.gpu_priority(level):
+            task = asyncio.create_task(use())
+        await asyncio.sleep(0)  # 先登記，才能控制下一件到達的順序。
+        return task
+
+    async def test_priority_is_scoped_including_threads_and_exceptions(self):
+        self.assertIs(gate.current_priority(), gate.Priority.BACKGROUND)
+        before = gate._LAST_FOREGROUND_ACTIVITY_MONO
+        with gate.gpu_priority(gate.Priority.DIRECT):
+            with self.assertRaises(ValueError), gate.gpu_priority(gate.Priority.INTERACTIVE):
+                self.assertIs(await asyncio.to_thread(gate.current_priority), gate.Priority.INTERACTIVE)
+                raise ValueError
+            self.assertIs(gate.current_priority(), gate.Priority.DIRECT)
+        self.assertIs(gate.current_priority(), gate.Priority.BACKGROUND)
+        self.assertEqual(gate._LAST_FOREGROUND_ACTIVITY_MONO, before)
+
+    async def test_priority_then_fifo_without_interrupting_the_holder(self):
+        p = gate.Priority
+        entries = [("a", p.BACKGROUND), ("b", p.AMBIENT), ("c", p.DIRECT), ("d", p.INTERACTIVE),
+                   ("e", p.DIRECT), ("f", p.INTERACTIVE), ("g", p.BACKGROUND)]
+        async with gate.gpu_exclusive("imagegen"):
+            tasks = [await self.queue(name, level) for name, level in entries]
+            self.assertEqual(gate.current_owner(), "imagegen")
+            self.assertEqual([], self.order)
+        await asyncio.wait_for(asyncio.gather(*tasks), 3)
+        self.assertEqual([name for name, _ in self.order], ["d", "f", "c", "e", "b", "a", "g"])
+        self.assertEqual(dict(self.order), dict(entries))
+
+    async def test_sync_and_async_share_one_fifo_per_priority(self):
+        """把同步工作排在同級的兩個非同步工作中間。另一個等級的前景仍應先進。"""
+        loop = asyncio.get_running_loop()
+        sleeping = asyncio.Event()
+
+        def poll(delay):
+            loop.call_soon_threadsafe(sleeping.set)
+            time.sleep(delay)
+
+        def sync():
+            with gate.gpu_exclusive_sync(max_wait_seconds=3):
+                self.order.append(("sync", gate.current_priority()))
+
+        self.enterContext(mock.patch.object(gate, "time", mock.Mock(sleep=poll)))
+        async with gate.stream_exclusive():
+            first = await self.queue("a", gate.Priority.DIRECT)
+            with gate.gpu_priority(gate.Priority.DIRECT):
+                middle = asyncio.create_task(asyncio.to_thread(sync))
+            await asyncio.wait_for(sleeping.wait(), 2)
+            last = await self.queue("b", gate.Priority.DIRECT)
+            user = await self.queue("user", gate.Priority.INTERACTIVE)
+        await asyncio.wait_for(asyncio.gather(first, middle, last, user), 4)
+        self.assertEqual([name for name, _ in self.order], ["user", "a", "sync", "b"])
+
+    async def test_cancel_and_timeout_remove_the_priority_marker(self):
+        """放棄排隊的互動不能擋住後面較低優先的工作。"""
+        async with gate.stream_exclusive():
+            cancelled = await self.queue("cancelled", gate.Priority.INTERACTIVE)
+            cancelled.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled
+            with gate.gpu_priority(gate.Priority.DIRECT), self.assertRaises(gate.GpuBusy):
+                async with gate.wait_at_most(gate.gpu_exclusive("limited"), 0):
+                    self.fail("不能打斷持有者")
+            self.assertEqual(gate.current_owner(), "llm")
+        self.assertFalse(gate.stream_busy())
+        with gate.gpu_exclusive_sync(max_wait_seconds=0):
+            self.assertEqual(gate.current_owner(), "sync")
+        self.assertEqual(self.order, [])
+
+    async def test_a_process_waiting_on_the_main_lock_can_still_yield(self):
+        other = CrossProcessQueueTests.hold_in_other_process(self)
+        try:
+            first = await self.queue("batch", gate.Priority.BACKGROUND)
+            second = await self.queue("user", gate.Priority.INTERACTIVE)
+            self.assertTrue(gate.cross_process_status()["other_process"])
+            self.assertIsNone(gate.current_owner())
+        finally:
+            other.communicate("\n")
+        await asyncio.wait_for(asyncio.gather(first, second), 3)
+        self.assertEqual([name for name, _ in self.order], ["user", "batch"])
+
+    async def test_cross_process_waiters_have_priority_until_exit(self):
+        """子行程排到主鎖前先停在輪詢。前景退出後，留下的空檔案不能讓同步批次一直等。"""
+        script = """
+import os, sys, unittest, test
+assert test._TEST_RUN
+from llm.client import gpu_gate as gate
+gate.CROSS_PROCESS_LOCK_PATH = sys.argv[1]
+def pause(delay):
+    print("waiting", flush=True)
+    sys.stdin.readline()
+    os._exit(0)
+gate.time.sleep = pause
+with gate.gpu_priority(gate.Priority.DIRECT), gate.gpu_exclusive_sync():
+    raise AssertionError("另一行程持有鎖")
+"""
+        async with gate.stream_exclusive():
+            # 子行程模擬突然中止，讓它的暫存目錄由這個測試一起清理。
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-B", "-c", script, gate.CROSS_PROCESS_LOCK_PATH, cwd=SRC_DIR,
+                env={**os.environ, "TMPDIR": os.path.dirname(gate.CROSS_PROCESS_LOCK_PATH)},
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+            try:
+                self.assertEqual(await asyncio.wait_for(proc.stdout.readline(), 10), b"waiting\n")
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+                raise
+        try:
+            with self.assertRaises(gate.GpuBusy), gate.gpu_exclusive_sync(max_wait_seconds=0):
+                self.fail("別的行程已排了更優先的工作")
+            with gate.gpu_priority(gate.Priority.INTERACTIVE):
+                async with gate.wait_at_most(gate.stream_exclusive(), 2):
+                    self.assertEqual(gate.current_owner(), "llm")
+        except gate.GpuBusy:
+            self.fail("跨行程排隊中的一般工作不能擋住更優先的互動")
+        finally:
+            await proc.communicate(b"\n")
+        self.assertEqual(proc.returncode, 0)
+        with gate.gpu_exclusive_sync(max_wait_seconds=0):
+            self.assertEqual(gate.current_owner(), "sync")
 
 
 class UnittestLockPathTests(unittest.TestCase):
@@ -590,6 +757,13 @@ class ModelSwapTests(_GateTestCase):
         self.inform = mock.patch.object(llm_service.owner_alerts, "inform").start()
         self.emit = mock.patch.object(llm_service.owner_alerts, "emit").start()
         self.addCleanup(mock.patch.stopall)
+
+    async def asyncTearDown(self):
+        # 回覆先送到，背景換回主模型後才會放掉閘門。
+        tasks = tuple(llm_service._SWAP_ROUNDS.values())
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=5)
+            self.assertFalse(pending)
 
     async def test_loading_happens_inside_the_gate(self):
         """一般請求的確認載入在閘門裡做：閘門外推載入會在別人換模型時把主模型載回來、擠掉格子。"""

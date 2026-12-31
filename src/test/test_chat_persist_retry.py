@@ -29,6 +29,7 @@ if SRC_DIR not in sys.path:
 from sqlalchemy.exc import OperationalError
 
 from test import timing_sensitive
+from llm.client.gpu_gate import Priority, current_priority, gpu_priority
 from llm.client.http_client import LlmAPIError, LlmConnectionError, LlmTimeoutError
 from llm.storage import store_chat
 
@@ -114,6 +115,17 @@ class ChatPersistRetryTests(unittest.IsolatedAsyncioTestCase):
         return [item["message_id"] for item in store_chat._buffer]
 
     # ---- 1. 連不上：放回、維持順序、恢復後補寫 ----
+
+    async def test_batch_waits_at_background_priority_before_the_worker_starts(self):
+        store_chat.enqueue_message(_msg(1))
+        gate = store_chat.stream_exclusive
+        observed = []
+        self.index.on_insert = lambda node: observed.append(current_priority())
+        with gpu_priority(Priority.DIRECT), patch.object(
+                store_chat, "stream_exclusive", side_effect=lambda: observed.append(current_priority()) or gate()):
+            self.assertEqual(await store_chat.flush_buffer(), 1)
+            self.assertEqual(current_priority(), Priority.DIRECT)
+        self.assertEqual(observed, [Priority.BACKGROUND, Priority.BACKGROUND])
 
     async def test_backend_5xx_keeps_messages_and_logs_an_error(self):
         from llm.client.http_client import LlmAPIError

@@ -34,6 +34,7 @@ import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔
 from llm import mcp_server  # noqa: E402
 from llm.retrievers.intel import FETCH_TOOL, prepare_intel_session, run_with_intel  # noqa: E402
 from llm.retrievers.intel import client as intel_client  # noqa: E402
+from llm.client.gpu_gate import Priority, current_priority, gpu_priority  # noqa: E402
 from llm.retrievers.intel.client import _SEARCH_FIELDS  # noqa: E402
 from services.search.text import normalize  # noqa: E402
 from llm.retrievers.web import WebResult, WebRetrievalOutcome, WebSearchTools  # noqa: E402
@@ -41,7 +42,7 @@ from llm.retrievers.web.tools import web_call  # noqa: E402
 from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings  # noqa: E402
 from sys_settings.notify_settings import NotifyServerSettings  # noqa: E402
 from sys_settings.search_settings import (  # noqa: E402
-    INTERNET_SEARCH_TOOL, SEARCH_SETTINGS, WEB_CALL_META, BrowserSearchSettings,
+    INTERNET_SEARCH_TOOL, SEARCH_PRIORITY_META, SEARCH_SETTINGS, WEB_CALL_META, BrowserSearchSettings,
 )
 from utils import owner_alerts  # noqa: E402
 from test.test_search_index import SearchIndexTestBase  # noqa: E402
@@ -97,6 +98,43 @@ class IntelSessionTests(_IntelServerBase):
         self.assertEqual(session.calls[0]["tool"], "search")
         self.assertEqual(session.calls[0]["result_ids"], ids)
         self.assertEqual(session.calls[0]["query"], "桃園會展中心", "紀錄留模型寫的查詢字（夜間候選看它查了什麼）")
+
+    async def test_only_lower_priorities_cross_mcp_for_both_embedding_and_reranking(self):
+        """連真的 MCP，但送出前重設本機順位，避免同一行程共用環境而誤判標記有帶到。"""
+        seen = []
+        session = await self.prepare()
+        tool = next(t["function"] for t in session.tools if t["function"]["name"] == "search")
+        self.assertFalse({"ctx", "priority", "_meta"} & tool["parameters"]["properties"].keys())
+        index = mcp_server.index_provider()
+        index.vector_enabled = lambda: True
+        index.vector_store = SimpleNamespace(search=lambda *a, **kw: seen.append(("問句", current_priority())) or [])
+        rerank = self.reranker.rerank
+
+        def rank(*args, **kwargs):
+            seen.append(("重排", current_priority()))
+            return rerank(*args, **kwargs)
+
+        call = intel_client._call_tool
+
+        async def relay(*args, **kwargs):
+            with gpu_priority(Priority.INTERACTIVE):
+                return await call(*args, **kwargs)
+
+        query = {"query": "桃園會展中心"}
+        with mock.patch.object(self.reranker, "rerank", rank), mock.patch.object(intel_client, "_call_tool", relay):
+            for priority in Priority:
+                with self.subTest(priority=priority), gpu_priority(priority):
+                    seen.clear()
+                    self.assertIn("results", json.loads(await session.execute("search", query)))
+                    expected = max(priority, Priority.DIRECT)
+                    self.assertEqual(seen, [("問句", expected), ("重排", expected)])
+                    self.assertEqual(current_priority(), priority)
+            # 任意客戶端也能填 _meta，不能藉此搶到比直接提問更高的順位。
+            for mark in (None, "INTERACTIVE", {"priority": "INTERACTIVE"}):
+                seen.clear()
+                async with intel_client._connect(mcp_server.server, session.settings) as client:
+                    await client.call_tool("search", query, meta={SEARCH_PRIORITY_META: mark})
+                self.assertEqual(seen, [("問句", Priority.DIRECT), ("重排", Priority.DIRECT)])
 
     async def test_the_askers_question_replaces_the_models_and_the_limit_is_capped(self):
         """模型會連原句一起改寫（不認得的新角色名換成別的角色）：重新排序讀的原句一律是使用者真正問的那句。"""

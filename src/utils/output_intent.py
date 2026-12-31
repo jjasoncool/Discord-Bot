@@ -5,18 +5,21 @@
 - classify 先分類，若要製作或搜圖再獨立檢查缺件。只送本人原文和附件格式，兩輪互不提供答案。
 - 搜圖複核一併摘錄公開主體，reference_query 核對是否出自原文，出網前仍須由呼叫端檢查群友名字。
 - infer 與 messages 供評估重用單輪推論及提示詞。單輪結果不能授權製作。
+- PendingGpu 在原地等候顯示卡，提示和使用者操作都不改變排隊順序。
 - reference_encoding 只按副檔名篩選，下載後仍要驗證檔案內容。
 
 唯一能續接的原文是入口已核對本人、對話、模型與時限的地點追問。
-只有本地忙碌或無法使用時才嘗試備援。拒絕、回覆損壞或備援失敗拋出 IntentUnavailable，
+互動入口在本地忙碌或無法使用時詢問本人，只有明確選擇才走線上代判。拒絕、回覆損壞或備援失敗拋出 IntentUnavailable，
 由呼叫端提示，不能將失敗當作聊天或改用別的供應商。
 """
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, Literal, TypeVar, get_args
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, TypeVar, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -29,6 +32,8 @@ ATTACHMENT_KINDS = frozenset(get_args(AttachmentKind))
 _DOCUMENTS = frozenset({"pdf", "docx", "pptx", "xlsx"})
 PRODUCTS = _DOCUMENTS | {"image", "edit"}
 REFERENCE_QUERY_LIMIT = 48
+GPU_WAIT_SECONDS = 10
+GPU_RETRY_SECONDS = 60
 _LOCAL_SECONDS = 6
 
 
@@ -163,6 +168,73 @@ _Decision = TypeVar("_Decision", bound=Decision)
 Fallback = Callable[[list[dict[str, object]], type[Decision]], Awaitable[str]]
 
 
+class PendingGpu:
+    """排隊和按鈕在同一個事件迴圈。拿到閘門與撤回等待都先同步決定，再讓出執行權。"""
+
+    def __init__(self, request: Callable[..., Coroutine[Any, Any, Any]]):
+        self.ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.withdrawn = False
+        self.task = asyncio.create_task(request(gate_wait_seconds=None, gate_acquired=self._acquired))
+        self.task.add_done_callback(self._finished)
+
+    def _acquired(self) -> None:
+        if self.withdrawn:
+            raise IntentUnavailable("cancelled")
+        self.ready.set_result(None)
+
+    def _finished(self, task) -> None:
+        # 開不了鎖檔等錯誤也要結束等候畫面，交回呼叫端處理。
+        if not self.withdrawn and not self.ready.done():
+            self.ready.set_result(None)
+
+    def withdraw(self) -> bool:
+        """只撤回尚未獲准執行的請求。按鈕必須在等待平台確認前呼叫。"""
+        if self.withdrawn or self.ready.done() or self.task.done():
+            return False
+        self.withdrawn = True
+        self.task.cancel()
+        return True
+
+
+class Choose(Protocol):
+    def __call__(self, busy: bool, *, pending: PendingGpu | None = None) -> Awaitable[str]: ...
+
+
+@dataclass
+class _Routing:
+    """同一輪提問與複核共用本人選擇。下一次補充只繼承額度，不繼承付費同意。"""
+
+    choose: Choose | None
+    fallback: Fallback | None
+    online: bool = False
+
+    async def local(self, request, delay: float):
+        """提示出現後仍由原請求排隊。任何退出路徑都收回它，付費前必須確認本地已退出。"""
+        if self.choose is None:
+            return await request(gate_wait_seconds=delay)
+        pending = PendingGpu(request)
+        try:
+            done, _ = await asyncio.wait((pending.task, pending.ready), timeout=delay,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if not done and not pending.ready.done() and not pending.task.done():
+                try:
+                    action = await self.choose(True, pending=pending)
+                except (ConnectionError, TimeoutError) as exc:
+                    # 等候畫面斷線不能當成模型故障，否則會再問一次甚至重送。
+                    raise IntentUnavailable("cancelled") from exc
+                if pending.withdrawn:
+                    if action != "online" or self.fallback is None:
+                        raise IntentUnavailable("cancelled")
+                    self.online = True
+                    return None
+                if action not in ("wait", "local") and pending.withdraw():
+                    raise IntentUnavailable("cancelled")
+            return await pending.task
+        finally:
+            pending.withdraw()
+            await asyncio.gather(pending.task, return_exceptions=True)
+
+
 def messages(question: str, attachments: Sequence[str], *, check_first: bool = False,
              prior: str | None = None, extract_subject: bool = False) -> list[dict[str, object]]:
     # 備援也只能知道附件數量與種類，不能把檔名或下載網址當成格式轉送。
@@ -187,8 +259,8 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 async def infer(llm, model: str, question: str, attachments: Sequence[str], schema: type[_Decision], *,
-                trace_id: str, fallback: Fallback | None = None, prior: str | None = None) -> tuple[_Decision, dict]:
-    """單輪只送結構化要求。六秒包含本地閘門排隊，備援的時限與帳交給呼叫端。"""
+                trace_id: str, prior: str | None = None, routing: _Routing | None = None) -> tuple[_Decision, dict]:
+    """長時間排隊時提示本人，拿到閘門就自動執行。本地不可用才需要重試。"""
     extract_subject = issubclass(schema, CheckedImageDecision)
     inputs = messages(question, attachments, check_first=issubclass(schema, CheckedDecision), prior=prior,
                       extract_subject=extract_subject)
@@ -197,22 +269,42 @@ async def infer(llm, model: str, question: str, attachments: Sequence[str], sche
     }}
     usage = {}
     try:
-        try:
-            if not model:
-                raise ConnectionError("沒有本地模型")
-            async with asyncio.timeout(_LOCAL_SECONDS):
-                reply = await llm.chat_with_tools(
-                    model=model, messages=inputs, response_format=response_format, loaded_only=True,
+        wait = GPU_WAIT_SECONDS
+        while True:
+            if routing is not None and routing.online:
+                if routing.fallback is None:
+                    raise IntentUnavailable("permission")
+                content = await routing.fallback(inputs, schema)
+                break
+            try:
+                if not model:
+                    raise ConnectionError("沒有本地模型")
+                request = functools.partial(
+                    llm.chat_with_tools, model=model, messages=inputs, response_format=response_format, loaded_only=True,
                     think=False, temperature=0.0, max_tokens=96, timeout=_LOCAL_SECONDS, trace_id=trace_id)
-        except (ConnectionError, TimeoutError):
-            if fallback is None:
-                raise
-            content = await fallback(inputs, schema)
-        else:
+                reply = (await routing.local(request, wait) if routing is not None
+                         else await request(gate_wait_seconds=wait))
+                if reply is None:
+                    if routing is not None and routing.online:
+                        continue
+                    raise IntentUnavailable("unexpected_reply")
+            except (ConnectionError, TimeoutError) as exc:
+                if routing is None or routing.choose is None:
+                    raise
+                # 鎖檔失效也會拋 TimeoutError。仍在排隊的提示只由 PendingGpu 觸發。
+                action = await routing.choose(False)
+                if action == "wait":
+                    wait = GPU_RETRY_SECONDS
+                    continue
+                if action != "online" or routing.fallback is None:
+                    raise IntentUnavailable("cancelled") from exc
+                routing.online = True
+                continue
             usage = reply.usage
             if reply.tool_calls or reply.finish_reason != "stop" or getattr(reply, "refusal", None):
                 raise IntentUnavailable("unexpected_reply", usage=usage)
             content = reply.content
+            break
     except IntentUnavailable:
         raise
     except Exception as exc:  # 邊界：本地與備援由外部注入，未預期的失敗不能再轉送一次。
@@ -270,13 +362,14 @@ def _for_review(decision: _Decision) -> _Decision:
 
 
 async def classify(llm, model: str, question: str, attachments: list[str], *,
-                   fallback: Fallback | None = None, prior: str | None = None,
+                   fallback: Fallback | None = None, choose: Choose | None = None, prior: str | None = None,
                    rounds: list[tuple[Decision, dict]] | None = None) -> CheckedDecision:
     """製作和搜圖均須複核，缺件或任一欄分歧都先追問，清除所有製作和搜尋選項。"""
     schema = PlaceDecision if prior else Decision
     review = CheckedPlaceDecision if prior else CheckedDecision
+    routing = _Routing(choose, fallback)
     first, usage = await infer(llm, model, question, attachments, schema,
-                               trace_id="intent", fallback=fallback, prior=prior)
+                               trace_id="intent", routing=routing, prior=prior)
     if rounds is not None:
         rounds.append((first, usage))
     # 純文字查詢的地點等資訊，交給原本的對話流程追問。
@@ -291,7 +384,7 @@ async def classify(llm, model: str, question: str, attachments: list[str], *,
     if first.image_search:
         checker = _PlaceImageReview if prior else CheckedImageDecision
     checked, usage = await infer(llm, model, question, attachments, checker,
-                                 trace_id="intent-check", fallback=fallback, prior=prior)
+                                 trace_id="intent-check", routing=routing, prior=prior)
     if rounds is not None:
         rounds.append((review(**checked.model_dump()), usage))
     checked = _for_review(checked)

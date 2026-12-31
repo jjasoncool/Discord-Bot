@@ -174,7 +174,6 @@ class ResidencyTestBase(unittest.IsolatedAsyncioTestCase):
     """每個測試自己的 GPU 鎖檔、暫存設定檔與狀態檔；`self.t`（計時的時鐘）與 `self.now`（判斷維護時段的時刻）由測試直接撥。"""
 
     def setUp(self):
-        gpu_gate._GPU_LOCK = asyncio.Lock()
         gpu_gate._holder = None
         tmp = tempfile.mkdtemp()
         self.tmp = Path(tmp)

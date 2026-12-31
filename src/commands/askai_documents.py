@@ -9,6 +9,7 @@
   下層：`services.claude_documents.get_document_orders()`（做檔服務交檔時叫 `deliver`；這裡叫它取消一輪）、discord.py。
 
 介面：
+- `gpu_choice`：保留原順位，輪到即自動判斷。只有本人可在期限內選擇線上代判或取消。
 - `ReviseRequest`：只讓原發問者修改補充欄，每份草稿僅能成功提交一次。
 - `ReferencePicker`：兩個入口共用選圖、補圖與製作確認，只有本人確認才交回原本的製作流程。
 - `post_output`：兩家共用的單則問答與附件。`deliver_output` 收取 OpenAI 成品，Claude 等背景訂單完成。
@@ -68,7 +69,7 @@ from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySend
                                    send_model_text, sent_ids, upload_limit as discord_upload_limit)
 from utils.discord_members import main_guild, resolve_user
 from utils.dm_notifier import send_dm
-from utils.output_intent import REFERENCE_QUERY_LIMIT
+from utils.output_intent import GPU_RETRY_SECONDS, GPU_WAIT_SECONDS, REFERENCE_QUERY_LIMIT, PendingGpu
 
 logger = logging.getLogger(__name__)
 
@@ -100,11 +101,14 @@ _THREAD_TYPES = frozenset({discord.ChannelType.public_thread, discord.ChannelTyp
 class _ScopedRequest(discord.ui.View):
     """本人、原頻道、固定期限。另開的指令與過期表單不能拿走這份草稿。"""
 
-    def __init__(self, scope, *, private_thread=False):
-        super().__init__(timeout=300)
+    closed_notice = "這份需求已送出、取消或逾時，請重新提問。"
+
+    def __init__(self, scope, *, private_thread=False, timeout=300):
+        super().__init__(timeout=timeout)
         self.scope = scope
         self.private_thread = private_thread
-        self.deadline = time.monotonic() + 300
+        self.deadline = time.monotonic() + timeout
+        self.busy = False
         self.message: discord.Message | None = None
 
     @staticmethod
@@ -115,7 +119,7 @@ class _ScopedRequest(discord.ui.View):
         if self._scope(interaction) != self.scope:
             error = "只有原發問者能在原頻道操作這一題。"
         elif self.is_finished() or time.monotonic() >= self.deadline:
-            error = "這份需求已送出、取消或逾時，請重新提問。"
+            error = self.closed_notice
         else:
             return True
         await interaction.response.send_message(error, ephemeral=True)
@@ -125,16 +129,130 @@ class _ScopedRequest(discord.ui.View):
         # 私人串有回覆指向的小字能標記原題已處理，不把操作說明當模型的回答。
         return "-# " + text if self.private_thread else text
 
+    def _button(self, label, action, *, primary=False):
+        style = discord.ButtonStyle.primary if primary else discord.ButtonStyle.secondary
+        button = discord.ui.Button(label=label, style=style)
+
+        async def handle(interaction):
+            if not await self.interaction_check(interaction):
+                return
+            if button not in self.children or self.busy:
+                await interaction.response.send_message("正在處理或選項已更新，請看最新畫面。", ephemeral=True)
+                return
+            await action(interaction)
+
+        button.callback = handle
+        self.add_item(button)
+
     async def _close_message(self, text: str) -> None:
         if self.message is not None:
             try:
                 await self.message.edit(content=self.notice(text), view=None, attachments=[], embeds=[])
             except DISCORD_IO_ERRORS:
-                logger.debug("/askai 補充按鈕已無法更新")
+                logger.debug("本題操作按鈕已無法更新")
 
     async def on_timeout(self) -> None:
         self.stop()
-        await self._close_message("操作時間已過，若還要製作請重新提問。")
+        await self._close_message("操作時間已過，已取消這次需求。")
+
+
+_CHOICE_SECONDS = 60
+
+
+class _GpuChoiceView(_ScopedRequest):
+    closed_notice = "這些選項已關閉，請看本題的最新狀態。"
+
+    async def on_timeout(self) -> None:
+        # 原本的排隊可能還在繼續。由 gpu_choice 依最終狀態更新同一則提示。
+        self.stop()
+
+
+async def gpu_choice(*, scope: tuple, send: Callable[..., Awaitable[Any]], model: str | None,
+                     remaining: float, rounds: int, private_thread: bool, busy: bool,
+                     pending: PendingGpu | None = None) -> str:
+    """排隊期間輪到就收按鈕。只有本人成功退出本地排隊且 Discord 確認收件，才能改用線上。"""
+    if pending is not None and pending.ready.done():
+        return "local"
+    view = _GpuChoiceView(scope, private_thread=private_thread, timeout=_CHOICE_SECONDS)
+    choice = None
+    local_status = "已輪到這一題，正由本地模型判斷需求。"
+
+    def local_ready(_):
+        view.stop()
+
+    async def select(value, status, interaction):
+        nonlocal choice
+        # 先定下哪一邊取得這題，不能在 Discord 確認按鈕期間同時啟動兩邊。
+        view.busy = True
+        if pending is not None and (pending.ready.done() or (value != "wait" and not pending.withdraw())):
+            choice = "local"
+            view.stop()
+            await interaction.response.send_message(local_status, ephemeral=True)
+            return
+        # 繼續排隊不需要額外授權，回執失敗仍照沒按按鈕的預設行為。
+        keep_waiting = pending is not None and value == "wait"
+        choice = "wait" if keep_waiting else "cancel"
+        try:
+            if keep_waiting:
+                # 回應期間也可能已輪到。由下面同一處更新狀態，避免蓋掉已開始的提示。
+                receipt = await interaction.response.defer()
+            else:
+                receipt = await interaction.response.edit_message(content=view.notice(status), view=None)
+        except (*DISCORD_IO_ERRORS, discord.InteractionResponded):
+            receipt = None
+        if receipt is not None and not view.is_finished() and time.monotonic() < view.deadline:
+            choice = value
+        view.stop()
+        if receipt is None and not keep_waiting and not (pending is not None and pending.ready.done()):
+            await view._close_message("無法確認選擇，已取消。")
+
+    reason = f"顯示卡忙碌，已等候至少 {GPU_WAIT_SECONDS} 秒。" if busy else "本地模型暫時無法判斷需求。"
+    if pending is not None:
+        wait_status = "已保留原順位，輪到會自動由本地模型判斷。"
+        text = f"{reason}{wait_status}不必按「繼續等待」。{_CHOICE_SECONDS} 秒後按鈕會關閉，排隊繼續。"
+    else:
+        wait_status = "繼續等候本地模型。"
+        text = (f"{reason}請在 {_CHOICE_SECONDS} 秒內選擇，逾時會取消。"
+                f"按「繼續等待」會重試本地判斷，再排隊 {GPU_RETRY_SECONDS} 秒仍未輪到就顯示選項，原順位會保留。")
+    view._button("繼續等待", functools.partial(select, "wait", wait_status), primary=True)
+    if model and remaining > 0 and rounds > 0:
+        text += (f" 選「線上代判」會將原題及補充交給 {model} 判斷需求，最多 {rounds} 輪，"
+                 f"預扣估計上限 US${remaining:.6f}，按實際用量計入乾爹額度。回答與製作費用另計。")
+        view._button("線上代判", functools.partial(select, "online", "已選擇線上代判，將重新核對權限及額度。"))
+    view._button("取消", functools.partial(select, "cancel", "已取消這一題。"))
+    if pending is not None:
+        pending.ready.add_done_callback(local_ready)
+    try:
+        # Discord 會在收到點擊時重設 View 的計時器。用固定期限限制整次等待。
+        async with asyncio.timeout(_CHOICE_SECONDS):
+            view.message = await send(view.notice(text), view=view)
+            if view.message is None:
+                choice = "cancel"
+            else:
+                await view.wait()
+    except asyncio.CancelledError:
+        view.stop()
+        if pending is not None:
+            pending.withdraw()
+        await view._close_message("本次需求已取消。")
+        raise
+    except (*DISCORD_IO_ERRORS, discord.InteractionResponded):
+        if view.message is None:
+            choice = "cancel"
+    finally:
+        if pending is not None:
+            pending.ready.remove_done_callback(local_ready)
+        view.stop()
+    if choice == "local" or (pending is not None and pending.ready.done()):
+        await view._close_message(local_status)
+        return "local"
+    if choice is None or (pending is not None and choice == "wait"):
+        await view._close_message(wait_status if pending is not None else "未能在期限內確認，已取消。")
+        if pending is not None and pending.ready.done():
+            await view._close_message(local_status)
+            return "local"
+        return "wait" if pending is not None else "cancel"
+    return choice
 
 
 class ReviseRequest(_ScopedRequest):
@@ -199,7 +317,6 @@ class ReferencePicker(_ScopedRequest):
         self.corrections = 0
         self.authorize = authorize
         self.submit = submit
-        self.busy = False
         self.page: list[tuple[openai_images.Candidate, bytes]] = []
         self.selected: openai_images.SelectedReference | None = None
 
@@ -234,21 +351,6 @@ class ReferencePicker(_ScopedRequest):
                     self.page = [(c, data) for c, data in zip(batch, previews) if data]
         except TimeoutError:
             self.remaining.clear()
-
-    def _button(self, label, action, *, primary=False):
-        style = discord.ButtonStyle.primary if primary else discord.ButtonStyle.secondary
-        button = discord.ui.Button(label=label, style=style)
-
-        async def handle(interaction):
-            if not await self.interaction_check(interaction):
-                return
-            if button not in self.children or self.busy:
-                await interaction.response.send_message("正在處理或選項已更新，請看最新畫面。", ephemeral=True)
-                return
-            await action(interaction)
-
-        button.callback = handle
-        self.add_item(button)
 
     def render(self):
         """回覆對象被刪除時 ReplySender 會重送，附件必須能從頭重建。"""

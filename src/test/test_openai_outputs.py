@@ -42,6 +42,7 @@ _PROPOSAL = json.dumps({"action": "search", "queries": [{"kind": "general", "que
 
 class OutputTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(lc, "note_foreground_activity"))
         self.enterContext(mock.patch.dict(catalog._CATALOG, clear=True))
         self.config = load_llm_runtime_config().model_copy(deep=True)
         self.current = switches.Switches(claude_mode="off", openai_mode="on", askai_premium_mode="on")
@@ -226,15 +227,112 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_busy_local_model_never_activates_a_paid_model_without_permission(self):
         self.local.side_effect = TimeoutError()
         self.cog._ensure_askai_worker.side_effect = AssertionError("分類失敗不可當作聊天入隊")
+        choice = self.enterContext(mock.patch.object(desk, "gpu_choice", return_value="cancel"))
         for premium, sponsor in ((None, True), ("fake", True), (SOL, False)):
             with self.subTest(premium=premium, sponsor=sponsor):
                 self.sponsor.return_value = sponsor
                 self.reply.reset_mock()
                 await lc.LLMCommands.askai_cmd.callback(self.cog, self.interaction, "幫我畫一張海景", premium=premium)
                 self.assertIsNone(self.classify.await_args.kwargs.get("fallback"))
+                self.assertIsNone(choice.await_args.kwargs["model"])
                 self.reply.assert_awaited_once()
                 self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
         self.assertEqual(3, self.local.await_count)
+        self.assertFalse(self.jobs.specs)
+        self.ledger.areserve.assert_not_awaited()
+
+    async def test_busy_premium_asks_privately_before_spending_and_rechecks_permission(self):
+        self.local.side_effect = TimeoutError()
+        choices = []
+
+        async def decline(**options):
+            self.assertFalse(self.jobs.specs)
+            self.assertFalse(options["busy"], "立即失敗不能顯示已經等候十秒")
+            self.assertIsNone(options["pending"])
+            self.assertEqual((8, 6, 12000), options["scope"])
+            self.assertEqual((SOL, 2, 0.10), (options["model"], options["rounds"], options["remaining"]))
+            await options["send"]("等候", view=object())
+            self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
+            self.assertTrue(self.reply.await_args.kwargs["wait"])
+            choices.append(options)
+            if len(choices) == 1:
+                return "cancel"
+            self.postable.return_value = False
+            return "online"
+
+        with mock.patch.object(desk, "gpu_choice", side_effect=decline):
+            for why in ("取消", "權限"):
+                await self.cog._start_askai(self.interaction, "畫一張星空圖", None, SOL)
+                self.assertIn(why, self.reply.await_args.args[1])
+        self.assertEqual(2, len(choices))
+        self.assertFalse(self.jobs.specs)
+        self.assertFalse(self.queue.items)
+        self.ledger.areserve.assert_not_awaited()
+
+    async def test_wait_keeps_the_local_classification_in_front_without_a_paid_job(self):
+        from llm.client.gpu_gate import Priority, current_priority
+
+        decision = _decision("image", encoding="png")
+        release = asyncio.Event()
+        shown = asyncio.Event()
+        seen = []
+
+        async def classify(**kwargs):
+            seen.append((current_priority(), kwargs["gate_wait_seconds"]))
+            await release.wait()
+            kwargs["gate_acquired"]()
+            return SimpleNamespace(content=decision.model_dump_json(), usage={}, finish_reason="stop", tool_calls=[])
+
+        message = mock.AsyncMock()
+
+        async def send(interaction, text, **kwargs):
+            if kwargs.get("view"):
+                shown.set()
+            return message
+
+        self.reply.side_effect = send
+        self.local.side_effect = classify
+        with mock.patch.object(output_intent, "GPU_WAIT_SECONDS", 0):
+            task = asyncio.create_task(self.cog._start_askai(self.interaction, "請畫一張城市", None, SOL))
+            try:
+                await asyncio.wait_for(shown.wait(), 2)
+                view = self.reply.await_args.kwargs["view"]
+                self.assertFalse(view.is_finished())
+                self.assertFalse(self.queue.items)
+                release.set()
+                await asyncio.wait_for(task, 2)
+                self.assertTrue(view.is_finished())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual([(Priority.INTERACTIVE, None)] * 2, seen)
+        self.assertIsNone(message.edit.await_args.kwargs["view"])
+        self.assertEqual(1, len(self.queue.items))
+        self.assertFalse(self.jobs.specs)
+        self.assertEqual(Priority.BACKGROUND, current_priority())
+
+    async def test_original_interaction_expired_while_the_confirmation_was_open(self):
+        self.local.side_effect = TimeoutError
+
+        async def late_click(**options):
+            self.interaction.is_expired = lambda: True
+            return "online"
+
+        with mock.patch.object(desk, "gpu_choice", side_effect=late_click), mock.patch.object(lc, "_tell_askai_privately") as tell:
+            await self.cog._start_askai(self.interaction, "畫星空", None, SOL)
+        tell.assert_awaited_once()
+        self.assertFalse(self.jobs.specs)
+        self.assertFalse(self.queue.items)
+        self.ledger.areserve.assert_not_awaited()
+
+    async def test_no_file_permission_still_allows_waiting_for_a_text_question(self):
+        self.postable.return_value = False
+        self.local.side_effect = [TimeoutError(), SimpleNamespace(
+            content=_decision("chat").model_dump_json(), usage={}, finish_reason="stop", tool_calls=[])]
+        with mock.patch.object(desk, "gpu_choice", return_value="wait") as choose:
+            await self.cog._start_askai(self.interaction, "你好", None, SOL)
+        self.assertIsNone(choose.await_args.kwargs["model"])
+        self.assertIsNone(self.queue.items[0].plan)
         self.assertFalse(self.jobs.specs)
         self.ledger.areserve.assert_not_awaited()
 
@@ -1248,7 +1346,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.classify.side_effect = classify
         with mock.patch.object(lc, "note_foreground_activity") as gpu:
             await self._run_worker(question)
-            gpu.assert_not_called()
+            gpu.assert_called_once_with()  # 高階分類會用到本地，實際製作不再標記
         self.classify.assert_awaited_once()
         self.assertEqual(1, len(calls))
         path, auth, body = calls[0]

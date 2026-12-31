@@ -35,7 +35,7 @@ from llm.retrievers.web import (
 )
 from llm.retrievers.web.tools import WEB_SEARCH_TOOL
 from llm.ambient.ambient_search import name_parts_for
-from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
+from llm.client.gpu_gate import Priority, gpu_priority, imagegen_busy, note_foreground_activity
 from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
 from llm.persona.member_names import (member_names_from_guild, name_map_lines, query_names_member,
@@ -1177,7 +1177,7 @@ class LLMCommands(commands.Cog):
     @app_commands.describe(
         question="直接提問。乾爹可選 premium 後描述要畫的圖，或指定 PDF、Word、簡報、Excel 和內容",
         image="看圖問答會公開原圖連結。直接上傳改圖只公開成品，網路選圖另附參考圖。限一張 PNG、JPG 或靜態 WebP",
-        premium="乾爹專屬。產圖選 GPT，Excel 限靜態值。附件公開且另計額度。本地忙碌時原模型代判，最多兩輪預扣合計 US$0.10",
+        premium="乾爹專屬。產圖選 GPT，Excel 限靜態值。附件公開且另計額度。本地忙碌時可選線上代判，最多兩輪預扣合計 US$0.10",
     )
     @app_commands.autocomplete(premium=_premium_choices)
     @app_commands.checks.dynamic_cooldown(askai_cooldown)
@@ -1191,10 +1191,10 @@ class LLMCommands(commands.Cog):
         """每個指令都是一個新問題。只有原題的補充按鈕可以接續該題。"""
         await self._start_askai(interaction, question, image, premium)
 
-    async def _allow_output(self, interaction, model: str | None) -> bool:
+    async def _allow_output(self, interaction, model: str | None, *, require_files=True) -> bool:
         member = await resolve_member(interaction.guild, interaction.user.id)
         return (is_sponsor(member) and model in _premium_menu()
-                and askai_documents.files_postable(interaction, member=member)
+                and (not require_files or askai_documents.files_postable(interaction, member=member))
                 and not is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None)))
 
     async def _askai_clarify(self, interaction, plan, image, missing: str):
@@ -1244,11 +1244,33 @@ class LLMCommands(commands.Cog):
         original = question
         if supplement:
             question = f"{original}\n補充：{supplement}"
+        waited = False
+
+        async def eligible(*, require_files=True):
+            # 舊指令過期後不能靠新的按鈕互動授權代判。已開單的費用通知仍照原流程走私訊。
+            return not interaction.is_expired() and await self._allow_output(
+                interaction, model, require_files=require_files)
+
+        async def choose(**options):
+            nonlocal waited
+            waited = True
+            if interaction.is_expired():
+                return "cancel"
+            return await askai_documents.gpu_choice(
+                private_thread=False, **options,
+                scope=(interaction.guild.id if interaction.guild else None, interaction.channel_id, interaction.user.id),
+                send=functools.partial(safe_send_interaction_message, interaction, ephemeral=True, wait=True))
+
         plan = await self.decide_output(
             question, model, attachments=(image,) if image is not None else (), user=interaction.user,
             guild=interaction.guild, feature=askai_documents.FEATURE, ref=ref, budget=draft,
-            authorize=functools.partial(self._allow_output, interaction, model),
+            authorize=eligible,
+            choose=choose,
+            may_wait=functools.partial(eligible, require_files=False),
             notify=functools.partial(_tell_askai_privately, interaction, trace_id=ref))
+        if waited and interaction.is_expired():
+            await _tell_askai_privately(interaction, ["原本的互動已過期，已停止處理。請重新使用 /askai。"], ref)
+            return
         if plan:
             if supplement:
                 plan = replace(plan, original=original, supplement=supplement)
@@ -1408,8 +1430,9 @@ class LLMCommands(commands.Cog):
                     if not completion.done():
                         completion.set_result("expired")
                     continue
-                await self._handle_askai_request(item.interaction, item.question, item.image, cancel_event,
-                                                 model=item.model, note=item.note, plan=item.plan)
+                with gpu_priority(Priority.INTERACTIVE):
+                    await self._handle_askai_request(item.interaction, item.question, item.image, cancel_event,
+                                                     model=item.model, note=item.note, plan=item.plan)
                 if not completion.done():
                     if cancel_event.is_set():
                         completion.set_result("cancelled")
@@ -1428,6 +1451,8 @@ class LLMCommands(commands.Cog):
     async def decide_output(self, question: str, model: str | None, *, attachments, user, guild, feature: str,
                             ref: str, authorize: Callable[[], Awaitable[bool]],
                             notify: Callable[[list[str]], Awaitable[None]],
+                            choose: Callable[..., Awaitable[str]] | None = None,
+                            may_wait: Callable[[], Awaitable[bool]] | None = None,
                             prior: openai_outputs.OutputPlan | None = None,
                             budget: openai_outputs.IntentBudget | None = None) -> openai_outputs.OutputPlan | None:
         """兩個入口共用分類。只交付原文和格式，圖片、對話工具及前文都不進分類工作。"""
@@ -1438,9 +1463,33 @@ class LLMCommands(commands.Cog):
         allowance = prior.budget if prior else budget or openai_outputs.IntentBudget()
         provider = online_provider(model)
         notes: list[str] = []
+        use_backup = bool(model and provider and feature in (askai_documents.FEATURE, "sponsor_chat")
+                          and guild is not None and is_sponsor(user))
+        approved = False
+        waited = False
+
+        async def decide_wait(busy: bool, *, pending: output_intent.PendingGpu | None = None) -> str:
+            nonlocal approved, waited
+            if choose is None:
+                raise output_intent.IntentUnavailable()
+            waited = True
+            can_pay = use_backup and await authorize()
+            if use_backup and not can_pay and not (may_wait and await may_wait()):
+                raise output_intent.IntentUnavailable("permission")
+            if pending is not None and pending.ready.done():
+                return "local"
+            action = await choose(model=model if can_pay else None, remaining=allowance.remaining,
+                                  rounds=allowance.rounds, busy=busy, pending=pending)
+            if action == "wait":
+                if use_backup and not await (may_wait or authorize)():
+                    raise output_intent.IntentUnavailable("permission")
+                note_foreground_activity()
+            elif action == "online" and can_pay and (pending is None or pending.withdrawn):
+                approved = True
+            return action
 
         async def fallback(messages, schema) -> str:
-            if not model or not provider or not is_sponsor(user) or not await authorize():
+            if not approved or not model or not provider or not is_sponsor(user) or not await authorize():
                 raise output_intent.IntentUnavailable("permission")
             if allowance.rounds <= 0 or allowance.remaining <= 0:
                 raise output_intent.IntentUnavailable("job_budget")
@@ -1472,14 +1521,20 @@ class LLMCommands(commands.Cog):
 
         llm = self.llm_service
         local = llm.resolve_request_model()
-        use_backup = (model and provider and feature in (askai_documents.FEATURE, "sponsor_chat")
-                      and guild is not None and is_sponsor(user))
         try:
-            decision = await output_intent.classify(
-                llm, "" if is_online_model(local) else local, question, openai_outputs.attachment_types(attachments),
-                fallback=fallback if use_backup else None, prior=prior.question if prior else None)
+            # 高階題的分類也用本機，必須在第一次等候前讓背景工作知道有人正在等。
+            note_foreground_activity()
+            with gpu_priority(Priority.INTERACTIVE):
+                decision = await output_intent.classify(
+                    llm, "" if is_online_model(local) else local, question, openai_outputs.attachment_types(attachments),
+                    fallback=fallback if use_backup else None, choose=decide_wait,
+                    prior=prior.question if prior else None)
+            if waited and use_backup and not await (may_wait or authorize)():
+                raise output_intent.IntentUnavailable("permission")
         except output_intent.IntentUnavailable as exc:
             logger.info("需求判斷停止 feature=%s reason=%s", feature, exc.reason)
+            if exc.reason == "cancelled":
+                return openai_outputs.OutputPlan(question, model, "", "已取消這次需求，未進行線上代判或製作。")
             error = {
                 "job_budget": "本題線上代判最多兩輪，合計預扣上限 US$0.10，額度或次數不足。",
                 "permission": "資格、頻道權限或所選模型已變更。",

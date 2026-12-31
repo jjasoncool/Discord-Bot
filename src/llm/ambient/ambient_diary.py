@@ -31,6 +31,7 @@ import discord
 
 from llm.storage.ai_interactions_store import fetch_recent
 from llm.ambient.ambient_reply import _get_llm
+from llm.client.gpu_gate import Priority, gpu_priority
 from llm.preprocess.chat_line import fetch_recent_lines
 from llm.logger_factory import get_or_create_file_logger
 from llm.persona.member_names import strip_reply_anchors
@@ -247,7 +248,8 @@ async def _tick(bot, now: datetime) -> datetime:
     if now >= target:
         if now < target + DIARY_WINDOW and _ran_on != now.date():
             _ran_on = now.date()
-            await run_daily_reflection(bot)
+            with gpu_priority(Priority.BACKGROUND):
+                await run_daily_reflection(bot)
         target += timedelta(days=1)
     logger.info("AI 日記排程：下次 %s", target.isoformat())
     return target

@@ -30,6 +30,7 @@ import llm.persona.personality_extractor as extractor  # noqa: E402
 import llm.persona.signature_tag_extractor as signature  # noqa: E402
 import sys_settings.llm_settings as llm_settings  # noqa: E402
 from llm.persona import daily_maintenance as dm  # noqa: E402
+from llm.client.gpu_gate import Priority, current_priority, gpu_priority  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 LOGGER = "llm.persona.daily_maintenance"
@@ -108,6 +109,13 @@ class RunOnceTests(unittest.IsolatedAsyncioTestCase):
         for patch in self.steps.patches():
             stack.enter_context(patch)
         self.addCleanup(stack.close)
+
+    async def test_manual_maintenance_stays_in_the_background(self):
+        with gpu_priority(Priority.INTERACTIVE), mock.patch.object(dm, "_run_steps") as steps:
+            steps.side_effect = lambda guild: self.assertEqual(current_priority(), Priority.BACKGROUND)
+            self.assertTrue(await dm.run_once(GUILD))
+            steps.assert_awaited_once()
+            self.assertEqual(current_priority(), Priority.INTERACTIVE)
 
     async def test_runs_six_steps_in_order(self):
         await dm.run_once(GUILD)

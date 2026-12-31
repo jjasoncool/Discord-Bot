@@ -35,11 +35,13 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
         self.local = mock.AsyncMock()
         self.llm = SimpleNamespace(chat_with_tools=self.local)
         self.fallback = mock.AsyncMock()
+        self.choose = mock.AsyncMock(return_value="online")
 
     async def decide(self, *steps, text="請製作一份觀星清單 PDF", attachments=(), prior=None):
         self.local.reset_mock()
         self.local.side_effect = [_reply(step) if isinstance(step, dict) else step for step in steps]
-        return await intent.classify(self.llm, "local", text, list(attachments), prior=prior, fallback=self.fallback)
+        return await intent.classify(self.llm, "local", text, list(attachments), prior=prior,
+                                     fallback=self.fallback, choose=self.choose)
 
     def assert_clarify(self, result, check="details"):
         self.assertEqual(_answer("clarify", check=check), result.model_dump())
@@ -175,7 +177,7 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
         self.fallback.assert_not_awaited()
 
     async def test_image_review_uses_existing_fallback_even_with_an_unrelated_prior(self):
-        """即使本地兩次都忙碌，已授權的代判仍只用兩次，不得將新題拼上舊文件。"""
+        """選了線上代判後直接完成剩餘複核，不再重排本地，也不能把新題拼上舊文件。"""
         text = "請列出雪豹的參考圖"
         first = _answer("images", search=True, resume=False)
         self.fallback.side_effect = [json.dumps(first), json.dumps(dict(first, subject="雪豹"))]
@@ -184,10 +186,10 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("雪豹", result.subject)
         self.assertFalse(result.resume)
         self.assertEqual(first, result.model_dump())
-        for local, remote in zip(self.local.await_args_list, self.fallback.await_args_list, strict=True):
-            inputs, schema = remote.args
-            self.assertEqual(local.kwargs["messages"], inputs)
-            self.assertEqual(local.kwargs["response_format"]["json_schema"]["schema"], schema.model_json_schema())
+        self.choose.assert_awaited_once_with(False)
+        self.local.assert_awaited_once()
+        for remote in self.fallback.await_args_list:
+            self.assertEqual(self.local.await_args.kwargs["messages"][1], remote.args[0][1])
         self.assertEqual("subject", self.fallback.await_args.args[1].model_json_schema()["required"][-1])
 
     async def test_missing_or_untrusted_subject_never_grants_a_search_or_direct_production(self):
@@ -273,10 +275,12 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
         for failure in (TimeoutError(), ConnectionError()):
             self.local.side_effect = failure
             with self.subTest(failure=failure), self.assertRaises(intent.IntentUnavailable):
-                await intent.classify(self.llm, "local", "畫一張貓", [])
+                await intent.classify(self.llm, "local", "畫一張貓", [], fallback=self.fallback)
+        self.fallback.assert_not_awaited()
         self.local.reset_mock()
         self.fallback.return_value = json.dumps(_answer("chat"))
-        result = await intent.classify(self.llm, "", "請描述這兩張圖", ["png", "私人檔名.jpg"], fallback=self.fallback)
+        result = await intent.classify(self.llm, "", "請描述這兩張圖", ["png", "私人檔名.jpg"],
+                                       fallback=self.fallback, choose=self.choose)
         self.assertEqual("chat", result.task)
         self.local.assert_not_awaited()
         messages, schema = self.fallback.await_args.args
@@ -284,28 +288,155 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"question": "請描述這兩張圖", "attachments": ["png", "other"]},
                          json.loads(messages[1]["content"]))
 
-    async def test_queue_wait_is_also_bounded(self):
-        """把等待上限設為零，閘門沒放行就須取消本地請求。"""
-        async def wait_for_gate(**kwargs):
-            await asyncio.sleep(0)
-            return _reply(_answer("chat"))
+    async def test_failed_review_can_retry_locally_without_repeating_the_first_round(self):
+        answer = _answer("pdf")
+        self.choose.return_value = "wait"
+        result = await self.decide(answer, TimeoutError(), answer)
+        self.assertEqual("pdf", result.task)
+        self.choose.assert_awaited_once_with(False)
+        first, review, retry = self.local.await_args_list
+        self.assertTrue(all(c.kwargs["gate_wait_seconds"] is None for c in (first, review, retry)))
+        self.assertEqual([6, 6, 6], [c.kwargs["timeout"] for c in (first, review, retry)])
+        self.assertEqual(review.kwargs["messages"], retry.kwargs["messages"])
+        self.fallback.assert_not_awaited()
 
-        self.local.side_effect = wait_for_gate
-        self.fallback.return_value = json.dumps(_answer("chat"))
-        with mock.patch.object(intent, "_LOCAL_SECONDS", 0):
-            result = await intent.classify(self.llm, "local", "你會畫圖嗎？", [], fallback=self.fallback)
+    async def test_notification_does_not_restart_a_waiting_review(self):
+        """複核仍在排隊時按繼續，原來的那次模型呼叫拿到鎖就完成。"""
+        answer = _answer("pdf")
+        release = asyncio.Event()
+        requested = asyncio.Event()
+        chosen = asyncio.Event()
+        started = []
+
+        async def local(*, trace_id, gate_acquired, **kwargs):
+            started.append(trace_id)
+            if trace_id == "intent-check":
+                requested.set()
+                await release.wait()
+            gate_acquired()
+            return _reply(answer)
+
+        async def choose(busy, *, pending):
+            self.assertTrue(busy)
+            self.assertTrue(requested.is_set())
+            self.assertFalse(pending.ready.done())
+            chosen.set()
+            return "wait"
+
+        self.local.side_effect = local
+        with mock.patch.object(intent, "GPU_WAIT_SECONDS", 0):
+            task = asyncio.create_task(intent.classify(self.llm, "local", "做一份星圖 PDF", [],
+                                                       choose=choose, fallback=self.fallback))
+            try:
+                await asyncio.wait_for(chosen.wait(), 2)
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                release.set()
+                self.assertEqual("pdf", (await asyncio.wait_for(task, 2)).task)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(["intent", "intent-check"], started)
+        self.fallback.assert_not_awaited()
+
+    async def test_withdrawal_finishes_before_any_paid_call(self):
+        stopped = asyncio.Event()
+        ack = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def local(**kwargs):
+            try:
+                await blocked.wait()
+            finally:
+                stopped.set()
+
+        async def choose(busy, *, pending):
+            self.assertTrue(pending.withdraw())
+            self.assertFalse(pending.withdraw())
+            await stopped.wait()
+            self.assertFalse(pending.ready.done())
+            self.fallback.assert_not_awaited()
+            ack.set()
+            return "online"
+
+        async def paid(*args):
+            self.assertTrue(ack.is_set())
+            self.assertTrue(stopped.is_set())
+            return json.dumps(_answer("chat"))
+
+        self.local.side_effect = local
+        self.fallback.side_effect = paid
+        with mock.patch.object(intent, "GPU_WAIT_SECONDS", 0):
+            result = await asyncio.wait_for(intent.classify(self.llm, "local", "你好", [],
+                                                            choose=choose, fallback=self.fallback), 2)
         self.assertEqual("chat", result.task)
+        self.local.assert_awaited_once()
         self.fallback.assert_awaited_once()
+
+    async def test_failed_confirmation_cannot_be_mistaken_for_a_model_timeout(self):
+        async def local(**kwargs):
+            await asyncio.Event().wait()
+
+        async def fail(busy, *, pending):
+            self.assertTrue(pending.withdraw())
+            raise TimeoutError
+
+        self.choose.side_effect = fail
+        self.local.side_effect = local
+        with mock.patch.object(intent, "GPU_WAIT_SECONDS", 0):
+            with self.assertRaisesRegex(intent.IntentUnavailable, "cancelled"):
+                await asyncio.wait_for(intent.classify(self.llm, "local", "你好", [],
+                                                      choose=self.choose, fallback=self.fallback), 2)
+        self.choose.assert_awaited_once()
+        self.fallback.assert_not_awaited()
+
+    async def test_abandoning_the_prompt_removes_the_waiter(self):
+        blocked = asyncio.Event()
+        start = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def local(**kwargs):
+            try:
+                await blocked.wait()
+            finally:
+                cancelled.set()
+
+        async def choose(busy, *, pending):
+            start.set()
+            await blocked.wait()
+            return "online"
+
+        self.local.side_effect = local
+        with mock.patch.object(intent, "GPU_WAIT_SECONDS", 0):
+            task = asyncio.create_task(intent.classify(self.llm, "local", "你好", [],
+                                                       choose=choose, fallback=self.fallback))
+            try:
+                await asyncio.wait_for(start.wait(), 2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+        self.assertTrue(cancelled.is_set())
+        self.fallback.assert_not_awaited()
+
+    async def test_continued_wait_can_be_cancelled_without_fallback(self):
+        self.choose.side_effect = ["wait", "cancel"]
+        with self.assertRaisesRegex(intent.IntentUnavailable, "cancelled"):
+            await self.decide(TimeoutError(), TimeoutError())
+        self.assertEqual(2, self.local.await_count)
+        self.fallback.assert_not_awaited()
 
     async def test_fallback_receives_the_same_round_and_no_tools(self):
         answer = _answer("pdf", search=True, resume=True)
         self.fallback.return_value = json.dumps(answer)
         result = await self.decide(ConnectionError(), TimeoutError(), text="香港", prior="查明天天氣做成 PDF")
         self.assertTrue(result.resume)
-        self.assertEqual(2, self.local.await_count)
-        for local, remote, schema in zip(self.local.await_args_list, self.fallback.await_args_list,
-                                         [intent.PlaceDecision, intent.CheckedPlaceDecision], strict=True):
-            self.assertEqual((local.kwargs["messages"], schema), remote.args)
+        self.local.assert_awaited_once()
+        self.choose.assert_awaited_once_with(False)
+        for remote, schema in zip(self.fallback.await_args_list,
+                                  [intent.PlaceDecision, intent.CheckedPlaceDecision], strict=True):
+            inputs = intent.messages("香港", [], check_first=schema is intent.CheckedPlaceDecision, prior="查明天天氣做成 PDF")
+            self.assertEqual((inputs, schema), remote.args)
             self.assertEqual({}, remote.kwargs)
 
     async def test_refusal_bad_json_and_incomplete_replies_never_retry(self):

@@ -215,6 +215,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from llm.client.gpu_gate import Priority, gpu_priority
 from llm.persona.member_names import (
     exported_name_parts, member_names_from_guild, name_parts, names_member, query_names_member, url_names_member,
 )
@@ -2203,7 +2204,8 @@ async def _recorded_round(kind: str, target, deps: NightDeps, body, detail: dict
             outcome.status, outcome.failure = "failed", blocked
             outcome.note = f"線上模型或 Hermes 用不了（{blocked}）"
             return await _finish(deps, outcome, detail)
-        return await body(target, deps, outcome, detail, **kwargs)
+        with gpu_priority(Priority.BACKGROUND):
+            return await body(target, deps, outcome, detail, **kwargs)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # 邊界：一輪失敗要留下原因、通知群主，後續排程仍可執行
