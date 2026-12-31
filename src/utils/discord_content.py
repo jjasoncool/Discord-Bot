@@ -6,6 +6,7 @@
   - 下層（呼叫誰）：discord.py；aiohttp 只拿來認連線錯誤。
 
 介面：
+  - `attachment_files`：依序將檔名與內容轉成交付用的附件，每次交付都可重建。
   - 發文：`post_to_channel`（論壇／文字頻道自動分流、附件分批、失敗退純文字）、`send_model_text`（模型寫的文字：切段、不 @ 任何人，要 @ 的人由呼叫端指定）。
   - 長文：`split_message`、`DISCORD_MESSAGE_LIMIT`。
   - 回覆：`ReplySender(channel, targets, log=)`（回覆一串回覆對象中第一則還在的，可當 `send_model_text` 的送出函式）、
@@ -56,6 +57,7 @@
 """
 import asyncio
 import hashlib
+import io
 import logging
 import re
 from typing import Any, Awaitable, Callable, Collection, Iterable, List, NamedTuple, Optional, Sequence
@@ -505,6 +507,11 @@ def upload_limit(target) -> int:
     guild = getattr(target, "guild", target)
     limit = getattr(guild, "filesize_limit", None)
     return limit - _UPLOAD_MARGIN if limit else MESSAGE_UPLOAD_LIMIT
+
+
+def attachment_files(items: Iterable[tuple[str, bytes]]) -> list[discord.File]:
+    """每次送出重建串流，避免改回覆對象或改私訊時送出空檔。"""
+    return [discord.File(io.BytesIO(data), filename=name) for name, data in items]
 
 
 def chunk_discord_files(files: List[discord.File], chunk_size: int = FILES_PER_MESSAGE) -> List[List[discord.File]]:

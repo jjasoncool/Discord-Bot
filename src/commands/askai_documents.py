@@ -52,19 +52,19 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import io
-import time
 import logging
+import time
+from dataclasses import replace
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 import discord
 
-from services import openai_images
+from services import openai_images, openai_outputs
 from services.claude_documents import (MONEY_REASONS, Delivery, DocFile, DocOrder, DocumentRound, delivery_lines,
                                        get_document_orders, withheld_lines)
 from services.claude_usage import notice_lines
 from utils.background_tasks import spawn
-from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySender, channel_url, masked_link,
+from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySender, attachment_files, channel_url, masked_link,
                                    send_model_text, sent_ids, upload_limit as discord_upload_limit)
 from utils.discord_members import main_guild, resolve_user
 from utils.dm_notifier import send_dm
@@ -257,11 +257,17 @@ class ReferencePicker(_ScopedRequest):
         pictures: dict[str, bytes] = {}
         if self.selected:
             text = "確認後會將本題文字與這張圖交給原模型製作，計入乾爹額度。"
-            if not self.private_thread:
-                text += "成功後公開問題、最後補充、回答與成品，參考圖不公開。"
+            if self.private_thread:
+                text += "成功後在本串附上成品與參考圖。"
+            else:
+                text += "成功後公開問題、最後補充、回答與成品。"
+                text += ("這張網路參考圖也會一起公開。" if self.selected.from_web
+                         else "按「確認製作」會保留上傳圖片的隱私。要一併公開，請選「製作並公開參考圖」。")
             pictures["selected.jpg"] = self.selected.data
             embeds.append(discord.Embed(title="確認參考圖").set_image(url="attachment://selected.jpg"))
             self._button("確認製作", self._confirm, primary=True)
+            if not self.private_thread and not self.selected.from_web:
+                self._button("製作並公開參考圖", functools.partial(self._confirm, share_upload=True))
             if self.page:
                 self._button("重新選擇", self._back)
         else:
@@ -291,7 +297,7 @@ class ReferencePicker(_ScopedRequest):
             self._button("取消", self._cancel)
 
         def files():
-            return [discord.File(io.BytesIO(data), filename=name) for name, data in pictures.items()]
+            return attachment_files(pictures.items())
 
         return self.notice(text), embeds, files
 
@@ -313,7 +319,7 @@ class ReferencePicker(_ScopedRequest):
         self.stop()
         await interaction.response.edit_message(content=self.notice("已取消，未製作圖片。"), attachments=[], embeds=[], view=None)
 
-    async def _confirm(self, interaction):
+    async def _confirm(self, interaction, *, share_upload=False):
         if self.selected and self.submit:
             self.stop()
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -322,7 +328,8 @@ class ReferencePicker(_ScopedRequest):
                 await self._close_message("這次製作已停止。")
                 return
             await self._close_message("已收到製作確認。")
-            await self.submit(interaction, self.selected)
+            selected = replace(self.selected, share_upload=share_upload or self.private_thread)
+            await self.submit(interaction, selected)
 
     async def _back(self, interaction):
         self.selected = None
@@ -540,7 +547,7 @@ async def tell_privately(client, origin, user_id: Any, lines: Sequence[str], *, 
 
 
 def _attachments(files: Sequence[DocFile]) -> list[discord.File]:
-    return [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in files]
+    return attachment_files((doc.name, doc.data) for doc in files)
 
 
 def _dm_files(files: Sequence[DocFile], lines: list[str]) -> list[DocFile]:
@@ -549,14 +556,15 @@ def _dm_files(files: Sequence[DocFile], lines: list[str]) -> list[DocFile]:
     return [doc for doc in files if len(doc.data) <= DM_UPLOAD_LIMIT]
 
 
-async def post_output(interaction, public: str, file: DocFile, *, details: str = ""):
+async def post_output(interaction, public: str, file: DocFile, *, details: str = "", reference: DocFile | None = None):
     """問答與成品只送一次。長文接在同一則訊息的內嵌欄，避免先公開問題才發現附件貼不出去。"""
     if interaction.is_expired():
         return None
     extra = {"embed": discord.Embed(description=details)} if details else {}
 
     async def send(content, **kwargs):
-        return await interaction.followup.send(content, files=_attachments([file]), ephemeral=False, wait=True,
+        return await interaction.followup.send(content, files=_attachments(openai_outputs.output_files(file, reference)),
+                                               ephemeral=False, wait=True,
                                                **kwargs, **extra)
 
     try:
@@ -568,13 +576,14 @@ async def post_output(interaction, public: str, file: DocFile, *, details: str =
 
 
 async def deliver_output(interaction, private: Sequence[str], file: DocFile | None = None, *,
+                         reference: DocFile | None = None,
                          publish: Callable[[DocFile], Awaitable[Any]] | None = None) -> None:
     """公開送出失敗時改私訊現有檔案，不能重叫模型。"""
     lines = list(private)
     backup = []
     if file is not None and (publish is None or await publish(file) is None):
         lines.insert(0, "原頻道無法貼出附件，改用私訊交付。")
-        backup = _dm_files([file], lines)
+        backup = _dm_files(openai_outputs.output_files(file, reference), lines)
     if lines:
         await tell_privately(interaction.client, interaction, interaction.user.id, lines, what="/askai 生成附件",
                              files=backup, dm=bool(backup), pointer=channel_pointer(interaction.channel_id))

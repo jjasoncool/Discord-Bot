@@ -88,7 +88,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import io
 import logging
 import time
 from dataclasses import dataclass, field
@@ -117,7 +116,7 @@ from sys_settings.llm_settings import AskAICommandSettings, is_openai_model
 from sys_settings.sponsor_settings import SponsorSettings, available_models, resolve_model
 from sys_settings.time_settings import APP_TZ
 from utils.chinese_text import model_text
-from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, message_by_id, referenced_message, send_model_text, sent_ids,
+from utils.discord_content import (DISCORD_IO_ERRORS, ReplySender, attachment_files, message_by_id, referenced_message, send_model_text, sent_ids,
                                    upload_limit as discord_upload_limit)
 from utils.discord_members import is_sponsor, resolve_member
 from utils.background_tasks import spawn
@@ -549,7 +548,7 @@ def _content_failed_line(kind: Optional[str], reason: Optional[str]) -> str:
 async def _deliver_files(channel, targets, text: str, files: Sequence[DocFile]):
     """附件只能回覆原題或這一輪已存在的訊息。遇到原題被刪時，Discord 每試一次都要重建附件。"""
     def attachments() -> list[discord.File]:
-        return [discord.File(io.BytesIO(doc.data), filename=doc.name) for doc in files]
+        return attachment_files((doc.name, doc.data) for doc in files)
 
     return await ReplySender(channel, targets, log=logger)(
         text, files_factory=attachments if files else None, allowed_mentions=discord.AllowedMentions.none())
@@ -879,7 +878,7 @@ class ThreadChat:
                         feature="sponsor_chat", limit=discord_upload_limit(guild), authorize=authorize,
                         reference=selected or (message.attachments[0] if plan.with_reference else None))
             notes = _private_notes(result.private)
-            files = [result.file] if result.file else []
+            files = outputs.output_files(result.file, result.reference)
             text = f"{result.public}\n{notes}".strip() or "這次沒有製作附件。"
             try:
                 posted = await _deliver_files(channel, targets, text, files)

@@ -2,7 +2,7 @@
 
 - 固定分類結果，核對入隊前只看本人這次的文字與附件類型，排隊後保留決策、重查權限。
 - 本機 HTTP 端點接收送出的請求，假帳本核對預扣、用量、未知結果與拒絕退款。
-- 核對公開附件不帶費用，送不出去改交同一份檔案，不能多花一次。
+- 選定的網路參考圖隨成品交付，逐位元組比對送往模型的 JPEG。本人補傳要另行同意公開，費用只給本人。
 - 用固定搜尋結果和假 Hermes 核對同題補查上限、來源與製檔授權，缺任何主題的摘錄都不能開單。
 - 模型可以在確認文件時先要求查證。本人已給的資料和模型引用的查詢範例不能變成出網指令。
 """
@@ -357,6 +357,8 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             self.ledger.areserve.assert_awaited_once()
             send.assert_awaited_once()
             self.assertEqual(prepared.data, send.await_args.kwargs["reference"])
+            self.assertIsNotNone(result.reference)
+            self.assertEqual(("reference.jpg", prepared.data), (result.reference.name, result.reference.data))
             self.assertEqual(prompt, send.await_args.args[3])
             self.assertFalse(self.jobs.specs)
 
@@ -1041,6 +1043,92 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_delivers_webp_through_image_budget(self):
         await self._check_worker_image("請畫一張晴天海景 WebP", "webp", "webp", "webp")
+
+    async def _serve_selection(self, *, from_web=True, share_upload=False, valid=True):
+        """假端點收取實際改圖請求，交付時只能沿用本人確認的那份 JPEG。"""
+        from test.test_openai_images import _entry, _picture, _response
+
+        plan = outputs.OutputPlan("用選定的藍鵲造型畫一張海報", SOL, "image", with_reference=True)
+        chosen = openai_images.SelectedReference(_picture((101, 83), fmt="JPEG", quality=93), from_web,
+                                                 share_upload=share_upload)
+        result = _picture() if valid else b"broken"
+        bodies = []
+
+        async def handler(request):
+            bodies.append(await request.json())
+            reply = {"type": "message", "role": "assistant", "status": "completed",
+                     "content": [{"type": "output_text", "text": "候選 https://photo.example/other.jpg 費用 US$1"}]}
+            return web.json_response(_response([_entry(result), reply], usage={
+                "input_tokens": 109, "input_tokens_details": {"image_tokens": 100, "text_tokens": 9},
+                "output_tokens": 1449}))
+
+        await self.server(handler)
+        self.switch.return_value = self.current.model_copy(update={"askai_web_search_mode": "tool"})
+        with mock.patch.object(openai_images, "fetch") as download:
+            await self.cog._serve_output(self.interaction, plan, None, trace_id="ask-9001", reference=chosen)
+        download.assert_not_awaited()
+        self.ledger.areserve.assert_awaited_once()
+        (body,) = bodies
+        (message,) = body["input"]
+        prompt, ref = message["content"]
+        self.assertEqual((plan.question, "edit"), (prompt["text"], body["tools"][0]["action"]))
+        prefix, encoded = ref["image_url"].split(",", 1)
+        self.assertEqual("data:image/jpeg;base64", prefix)
+        sent = base64.b64decode(encoded, validate=True)
+        self.assertEqual(chosen.data, sent)
+        return result, sent
+
+    def _assert_public_pair(self, result, sent):
+        status, public, private = self.interaction.followup.send.await_args_list
+        self.assertTrue(status.kwargs["ephemeral"])
+        self.assertFalse(public.kwargs["ephemeral"])
+        files = public.kwargs["files"]
+        self.assertEqual(["askai.png", "reference.jpg"], [f.filename for f in files])
+        self.assertEqual(result, files[0].fp.getvalue())
+        self.assertEqual(sent, files[1].fp.getvalue())
+        self.assertIn(outputs.IMAGE_PAIR_NOTE, public.args[0])
+        self.assertNotIn("embed", public.kwargs)
+        self.assertNotIn("embeds", public.kwargs)
+        self.assertTrue(private.kwargs["ephemeral"])
+        self.assertIn("US$0.0400", private.args[0])
+        self.history.assert_called_once()
+        for hidden in ("候選", "https://", "US$", "base64,"):
+            self.assertNotIn(hidden, public.args[0])
+            self.assertNotIn(hidden, str(self.history.call_args))
+
+    async def test_public_web_reference_matches_the_model_input_and_follows_the_finished_picture(self):
+        self._assert_public_pair(*await self._serve_selection())
+
+    async def test_fallback_upload_can_be_shared_by_explicit_choice(self):
+        self._assert_public_pair(*await self._serve_selection(from_web=False, share_upload=True))
+
+    async def test_fallback_upload_is_private_when_only_generation_was_confirmed(self):
+        result, _ = await self._serve_selection(from_web=False)
+        _, public, _ = self.interaction.followup.send.await_args_list
+        self.assertFalse(public.kwargs["ephemeral"])
+        self.assertNotIn(outputs.IMAGE_PAIR_NOTE, public.args[0])
+        self.assertEqual([("askai.png", result)], [(f.filename, f.fp.getvalue()) for f in public.kwargs["files"]])
+
+    async def test_failed_generation_does_not_post_the_web_reference_alone(self):
+        await self._serve_selection(valid=False)
+        self.history.assert_not_called()
+        self.assertIn("US$0.0400", self.interaction.followup.send.await_args.args[0])
+        for call in self.interaction.followup.send.await_args_list:
+            self.assertTrue(call.kwargs["ephemeral"])
+            self.assertFalse(call.kwargs.get("files"))
+
+    async def test_failed_public_post_delivers_the_same_pair_to_the_owner_without_regeneration(self):
+        self.interaction.followup.send.side_effect = [mock.AsyncMock(), TimeoutError()]
+        with mock.patch.object(desk, "tell_privately") as tell:
+            result, sent = await self._serve_selection()
+        self.history.assert_not_called()
+        self.assertEqual(2, self.interaction.followup.send.await_count)
+        tell.assert_awaited_once()
+        self.assertTrue(tell.await_args.kwargs["dm"])
+        files = tell.await_args.kwargs["files"]
+        self.assertEqual(["askai.png", "reference.jpg"], [f.name for f in files])
+        self.assertEqual(result, files[0].data)
+        self.assertEqual(sent, files[1].data)
 
     async def test_identify_then_edit_sends_the_reference_only_to_the_authorized_native_edit(self):
         """真的走兩輪分類和公開入口。假本地模型只收文字與副檔名，兩輪同意後才下載圖片。"""

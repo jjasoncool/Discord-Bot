@@ -2060,6 +2060,9 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_search_and_choose_replies_to_the_original_not_newer_messages(self):
         channel, original, confirm, event = await self._choose_reference()
+        self.engine.create_output.return_value = tc.outputs.OutputDelivery(
+            "完成", file=DocFile("image", "askai.png", b"finished"),
+            reference=DocFile("jpeg", "reference.jpg", b"checked"))
         channel.add(OWNER_M, "另一個問題")
         await confirm.callback(event)
         await confirm.callback(event)
@@ -2067,6 +2070,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         call = self.engine.create_output.await_args
         self.assertEqual("sponsor_chat", call.kwargs["feature"])
         self.assertEqual(b"checked", call.kwargs["reference"].data)
+        self.assertEqual([("askai.png", b"finished"), ("reference.jpg", b"checked")], channel.files_tried[-1])
         self.assertEqual(original.content, call.args[0].question)
         self.assertEqual(original.id, channel.send_kwargs[-1]["reference"].message_id)
         self.assertTrue(await call.kwargs["authorize"]())

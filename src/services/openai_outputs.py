@@ -56,6 +56,7 @@ LABELS = {"image": "產圖（PNG）", "jpeg": "產圖（JPG／JPEG）", "webp": 
 MAX_PROMPT_CHARS = 4000
 MAX_SEARCH_ROUNDS = 3
 MAX_EVIDENCE_CHARS = 6000
+IMAGE_PAIR_NOTE = "附件 1 是成品，附件 2 是參考圖。"
 
 
 CHOOSE_MODEL = "製作附件會使用乾爹額度，請先選擇高階模型再送出。產圖請選 GPT。"
@@ -117,6 +118,14 @@ class OutputDelivery:
     file: DocFile | None = None
     sources: str = ""
     clarify: bool = False
+    reference: DocFile | None = None
+
+
+def output_files(file: DocFile | None, reference: DocFile | None) -> list[DocFile]:
+    """成品固定排第一，製作失敗時不能單獨貼出參考圖。"""
+    if file is None:
+        return []
+    return [file, reference] if reference is not None else [file]
 
 
 _MISSING = {

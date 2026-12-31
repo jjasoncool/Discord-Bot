@@ -645,6 +645,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.queue.items)
         preview = view.message.edit.await_args.kwargs["attachments"][0].fp.read()
         self.assertEqual(b"https://example.org/full/1", preview)
+        self.assertIn("網路參考圖也會一起公開", view.message.edit.await_args.kwargs["content"])
         confirm = self.button(view, "確認製作")
         await asyncio.gather(confirm.callback(self.origin()), confirm.callback(self.origin()))
         self.assertEqual(1, len(self.queue.items), "同一份選圖不能重複入隊扣款")
@@ -654,6 +655,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(item.plan.find_images)
         self.assertEqual(preview, await ad.openai_images.load_reference(item.image))
         self.assertTrue(item.image.from_web)
+        self.assertTrue(item.image.share)
         self.assertEqual(4, self.load.await_count)
 
     async def test_missing_results_allow_one_upload_after_exhausting_search(self):
@@ -674,6 +676,25 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         item, = self.queue.items
         self.assertEqual((self.question, "水彩風"), (item.plan.original, item.plan.supplement))
         self.assertEqual((b"safe", False), (item.image.data, item.image.from_web))
+        self.assertFalse(item.image.share)
+
+    async def test_fallback_upload_sharing_is_only_enabled_by_the_owner_on_the_final_preview(self):
+        view = await self.search(count=0)
+        event = self.origin()
+        await self.button(view, "上傳").callback(event)
+        form = event.response.send_modal.await_args.args[0]
+        form.file._values = [SimpleNamespace(filename="bird.png")]
+        with mock.patch.object(ad.openai_images, "load_reference", return_value=b"confirmed"):
+            await form.on_submit(self.origin())
+        self.assertIn("製作並公開參考圖", view.message.edit.await_args.kwargs["content"])
+        share = self.button(view, "製作並公開參考圖")
+        await share.callback(self.origin(uid=OTHER))
+        self.assertFalse(self.queue.items)
+        await share.callback(self.origin())
+        item, = self.queue.items
+        self.assertTrue(item.image.share)
+        self.assertFalse(item.image.from_web)
+        self.assertEqual(b"confirmed", item.image.data)
 
     async def test_manual_subject_reuses_the_question_without_reclassification(self):
         view = await self.search(query="")

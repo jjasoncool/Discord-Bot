@@ -1945,6 +1945,12 @@ RULES = [
                  "commands/llm_commands.py"},
     ),
     Rule(
+        name="同一批附件重送或改私訊時重建檔案串流",
+        pattern=r"\bdiscord\.File\(\s*(?:io\.)?BytesIO\(\s*doc\.data\s*\)",
+        canonical="utils.discord_content.attachment_files（檔名與內容依交付順序成對傳入）",
+        allowed={"utils/discord_content.py"},
+    ),
+    Rule(
         name="網路參考圖下載與本人確認",
         pattern=r"\b(?:load_candidate|SelectedReference)\s*\(",
         canonical="commands.askai_documents.ReferencePicker（先顯示原圖，再交回原製作入口）",

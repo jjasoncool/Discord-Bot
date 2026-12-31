@@ -128,6 +128,12 @@ class SelectedReference:
 
     data: bytes = field(repr=False)
     from_web: bool
+    share_upload: bool = False
+
+    @property
+    def share(self) -> bool:
+        """選中的網路圖片隨成品交付，私人上傳需本人另外同意。"""
+        return self.from_web or self.share_upload
 
 
 @dataclass(frozen=True)

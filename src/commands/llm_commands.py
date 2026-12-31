@@ -1058,6 +1058,8 @@ async def _publish_output(interaction, plan, made, file, trace_id):
         answer = f"已完成{openai_outputs.LABELS[plan.fmt]}，請查看附件。"
     else:
         answer = model_text(answer, feature="askai")
+    if made.reference:
+        answer += "\n-# " + openai_outputs.IMAGE_PAIR_NOTE
     original = plan.original or plan.question
     public = _askai_text(interaction, original, plan.model, answer, supplement=plan.supplement)
     details = ""
@@ -1072,7 +1074,7 @@ async def _publish_output(interaction, plan, made, file, trace_id):
         note = "\n-# " + made.sources.replace("\n", "\n-# ")
         if len(public) + len(note) <= DISCORD_MESSAGE_LIMIT:
             public += note
-    posted = await askai_documents.post_output(interaction, public, file, details=details)
+    posted = await askai_documents.post_output(interaction, public, file, details=details, reference=made.reference)
     if posted is not None:
         try:
             append_askai_response_log(
@@ -1174,7 +1176,7 @@ class LLMCommands(commands.Cog):
     @app_commands.command(name="askai", description="向 AI 詢問問題")
     @app_commands.describe(
         question="直接提問。乾爹可選 premium 後描述要畫的圖，或指定 PDF、Word、簡報、Excel 和內容",
-        image="看圖問答會公開原圖連結。參考產圖只公開成品，限一張 PNG、JPG 或靜態 WebP",
+        image="看圖問答會公開原圖連結。直接上傳改圖只公開成品，網路選圖另附參考圖。限一張 PNG、JPG 或靜態 WebP",
         premium="乾爹專屬。產圖選 GPT，Excel 限靜態值。附件公開且另計額度。本地忙碌時原模型代判，最多兩輪預扣合計 US$0.10",
     )
     @app_commands.autocomplete(premium=_premium_choices)
@@ -1676,11 +1678,17 @@ class LLMCommands(commands.Cog):
             evidence=evidence, identify=plan.identify)
         output = generated.output
         file = DocFile(plan.fmt, output.filename, output.data) if output else None
+        # 使用已交給模型的 JPEG，避免重抓到不同的圖，或夾帶原始檔名與下載憑證。
+        shared = None
+        if file and prepared and isinstance(reference, openai_images.SelectedReference) and reference.share:
+            shared = DocFile("jpeg", "reference.jpg", prepared)
         if askai:
             return delivery((output.answer or answer) if output else "", [*private, *generated.private], file,
-                            sources=evidence.sources)
-        return delivery(f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else "",
-                        [*private, *generated.private], file)
+                            sources=evidence.sources, reference=shared)
+        public = f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else ""
+        if shared:
+            public += "\n-# " + openai_outputs.IMAGE_PAIR_NOTE
+        return delivery(public, [*private, *generated.private], file, reference=shared)
 
     async def _document_search(self, plan, web, call, trace_id, cancel_event, deadline, authorize, *,
                                queries=None, read_page=None):
@@ -1754,7 +1762,8 @@ class LLMCommands(commands.Cog):
                 return await _publish_output(interaction, plan, made, file, trace_id)
 
             if made.file:
-                await askai_documents.deliver_output(interaction, made.private, made.file, publish=publish)
+                await askai_documents.deliver_output(interaction, made.private, made.file,
+                                                     reference=made.reference, publish=publish)
             else:
                 private.extend(made.private)
                 if not (cancel_event and cancel_event.is_set()):
