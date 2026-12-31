@@ -12,6 +12,7 @@
   `instructions`／`calls`（`llm.client.tool_calls.ToolRunner`）；宣告是 `WEB_SEARCH_TOOL`，查答案（天氣、匯率）的題目
   類型是 `ANSWER_KINDS`。`search`（型別 `WebSearch`）是「去查」那一步，沒給就在這個行程查 SearXNG。
 - `await WebSearchTools.execute_payload(name, arguments)`：同一工具流程，直接回字典供 MCP 使用。
+- `await WebSearchTools.search_images(query)`：只給 bot 搜圖，需通過名字檢查且只走 search-mcp。查不到回空清單。
 - `web_call(query, kind, route, key=, at=, ticket=, fallback=, reset_blocked=, browser=)`／`read_web_call(value)`／
   `call_proof(key, query, kind, call)`、`search_reply(outcome, record=, blocked=, cleared=, browser=)`：bot 請 search-mcp
   查時放在 MCP `_meta` 的標記內容（含送出的時刻、查不到時要不要走瀏覽器備援）、標記上的憑證怎麼算，與 search-mcp
@@ -79,8 +80,10 @@ from utils import hot_files
 from utils.safe_fetch import public_url
 
 from .intent import clean_query
-from .search import search_web
-from .searxng import WebResult, WebRetrievalOutcome, merge_results, service_broken, url_key
+from .search import DAILY_TEMPERATURE, daily_period, search_daily_temperature, search_web
+from .searxng import (
+    IMAGE_SEARCH, MAX_IMAGE_RESULTS, WebResult, WebRetrievalOutcome, image_link, merge_results, service_broken, url_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +105,7 @@ WebSearch = Callable[[str, str, dict[str, Optional[str]], dict[str, Any]], Await
 _KINDS: dict[str, dict[str, Any]] = {
     "general": {},
     "news": {"categories": "news"},
+    DAILY_TEMPERATURE: {},
     "weather": {"engines": "weather_engines", "language": "en", "label": "天氣",
                 "hint": "天氣引擎沒找到這個地點：query 只寫英文地名（例：Taipei、Kaohsiung），不要加其他字"},
     "currency": {"engines": "currency_engines", "label": "匯率",
@@ -145,12 +149,14 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
                 "query": {
                     "type": "string",
                     "description": "空白分隔的主題關鍵字。weather 只寫英文地名（例：Taipei），不寫時間；"
+                                   "daily_temperature 查臺灣測站的逐日實測均溫，填地名、起日、迄日，"
+                                   "例如「臺北市 2026-01-01 2026-01-07」，含首尾最多 31 天。"
                                    "currency 寫成「1 USD to TWD」；news 不用寫時間詞（結果照日期新到舊排）",
                 },
                 "kind": {
                     "type": "string",
                     "enum": list(_KINDS),
-                    "description": "題目類型：news＝新聞時事；weather＝天氣預報；currency＝匯率換算；"
+                    "description": "題目類型：news＝新聞時事；weather＝天氣預報；daily_temperature＝臺灣日均溫；currency＝匯率換算；"
                                    "其他（股價、比分、其他遊戲或軟體、一般資訊）用 general。沒給就是 general",
                 },
             },
@@ -184,6 +190,40 @@ class WebSearchTools:
     @property
     def tools(self) -> list[dict[str, Any]]:
         return [WEB_SEARCH_TOOL]
+
+    async def search_images(self, query: str) -> list[dict[str, str]]:
+        """只有 bot 的選圖流程能要求搜圖，對話與製檔的工具參數不開放這個種類。"""
+        if self._search is None or self._screen is None or not isinstance(query, str) or not query.strip():
+            return []
+        query = clean_query(query)
+        # 搜尋詞不能自己指定引擎，否則可能跳出圖片類別。
+        if any(word.startswith(("!", "?")) for word in query.split()):
+            return []
+        try:
+            outcome = await self._lookup(query, IMAGE_SEARCH, {"categories": IMAGE_SEARCH}, {})
+            if outcome is None or outcome.meta.get("error"):
+                return []
+            return [{"title": hit.title, "url": hit.url, "image_url": hit.image_url,
+                     "thumbnail_url": image_link(hit.thumbnail_url)}
+                    for hit in outcome.results[:MAX_IMAGE_RESULTS]
+                    if isinstance(hit.title, str) and hit.title.strip() and image_link(hit.url) and image_link(hit.image_url)]
+        except Exception as exc:  # 邊界：查不到候選可改由本人上傳，例外可能帶查詢字。
+            logger.warning("圖片搜尋失敗：%s", type(exc).__name__)
+            return []
+
+    async def _lookup(self, query: str, kind: str, route: dict[str, Optional[str]],
+                      record: dict[str, Any]) -> WebRetrievalOutcome | None:
+        record.update(query=query, kind=kind, route=route)
+        reason, block = await screen_query(query, self._screen, self.settings)
+        if reason:
+            record["name_check"] = reason
+        # 選圖可能自動補查，遇到名字時即使聊天只記錄也不往外送。
+        if block or (kind == IMAGE_SEARCH and reason):
+            return None
+        if self._search is not None:
+            return await self._search(query, kind, route, record)
+        return await search_with_fallback(query, kind, route, settings=self.settings,
+                                          fallback=self._fallback, browser=self._browser, record=record)
 
     async def execute(self, name: str, arguments: Any) -> str:
         """執行一個工具呼叫，回傳給模型的 JSON 字串；失敗也回 `{"error": ...}`，不往外丟。"""
@@ -221,23 +261,18 @@ class WebSearchTools:
         route = _KINDS[kind]
         categories, time_range = route.get("categories"), route.get("time_range")
         engines = getattr(self.settings, route["engines"]) if "engines" in route else None
-        query = _engine_query(kind, clean_query(raw_query))
+        if kind == DAILY_TEMPERATURE:
+            if daily_period(raw_query) is None:
+                return {"error": "請提供臺灣地名、起日和迄日（YYYY-MM-DD），含首尾最多 31 天，不含未來。"}
+            query = raw_query
+        else:
+            query = _engine_query(kind, clean_query(raw_query))
         # 語系：天氣引擎只認英文地名；其他類型看查詢字有沒有中文——模型寫英文多半是國際題材，英文來源比較快、比較全
         language = route.get("language") or (None if _CJK.search(query) else "en")
-        record.update(query=query, kind=kind,
-                      route={"categories": categories, "time_range": time_range, "language": language, "engines": engines})
-        reason, block = await screen_query(query, self._screen, self.settings)
-        if reason:
-            record["name_check"] = reason
-        if block:
-            return {"error": f"查詢字裡有群友的名字或帳號（{reason}），這類不上網查；請就手上的資料回答"}
-
         route_args = {"categories": categories, "time_range": time_range, "language": language, "engines": engines}
-        if self._search is not None:
-            outcome = await self._search(query, kind, route_args, record)
-        else:
-            outcome = await search_with_fallback(query, kind, route_args, settings=self.settings,
-                                                 fallback=self._fallback, browser=self._browser, record=record)
+        outcome = await self._lookup(query, kind, route_args, record)
+        if outcome is None:
+            return {"error": f"查詢字裡有群友的名字或帳號（{record['name_check']}），這類不上網查；請就手上的資料回答"}
         results = [
             {key: value for key, value in (
                 ("title", hit.title), ("url", hit.url), ("snippet", hit.snippet),
@@ -248,6 +283,12 @@ class WebSearchTools:
         record["result_count"] = len(results)
         record["result_urls"] = [hit.url for hit in outcome.results[:3]]
         record["answer_count"] = len(outcome.answers)
+        if kind == DAILY_TEMPERATURE:
+            daily = outcome.meta.get(DAILY_TEMPERATURE)
+            record["codis_status"] = outcome.meta.get("codis_status", "unknown")
+            if not isinstance(daily, dict):
+                return {"error": "未取得符合測站與日期的逐日觀測，不能改用預報。"}
+            return {"answers": list(outcome.answers), DAILY_TEMPERATURE: daily, "results": []}
         if outcome.meta.get("fallback"):
             record["fallback"] = outcome.meta["fallback"]
         error = outcome.meta.get("error")
@@ -270,6 +311,12 @@ async def search_with_fallback(query: str, kind: str, route: dict[str, Optional[
                                record: Optional[dict[str, Any]] = None) -> WebRetrievalOutcome:
     """在這個行程查一次：`search_web` 照路由查；查不到（0 筆、沒有直接答案）或壞了、又給了 `browser` 就先問瀏覽器備援，
     它有結果就用它的（經過記進 `record`）。它沒有結果時照舊：SearXNG 壞了又有 `fallback` 才改用備援（`with_fallback`）。"""
+    if kind == DAILY_TEMPERATURE:
+        # 指定測站的歷史觀測只能由原始日報提供，搜尋摘要、預報和付費備援均不能填補缺測。
+        return await search_daily_temperature(query)
+    if kind == IMAGE_SEARCH:
+        # 圖片沒有一般網頁、瀏覽器或付費備援，路由不能覆蓋圖片類別。
+        return await search_web(query, settings=settings, logger_override=logger, categories=IMAGE_SEARCH)
     outcome = await search_web(query, settings=settings, logger_override=logger, **route)
     if browser is not None:
         reason = service_broken(outcome) or (None if outcome.results or outcome.answers else NO_RESULTS)
@@ -425,8 +472,10 @@ def outcome_from_payload(payload: Any) -> Optional[WebRetrievalOutcome]:
     """`outcome_payload` 的反向；格式不對或沒有結果回 None。"""
     if not isinstance(payload, dict) or payload.get("outcome", "") is None or not isinstance(payload.get("meta"), dict):
         return None
-    fields = ("title", "url", "snippet", "engine", "published_date")
-    results = [WebResult(**{key: hit.get(key) for key in fields}) for hit in payload.get("results") or []
+    results = [WebResult(title=hit.get("title", ""), url=hit["url"], snippet=hit.get("snippet", ""),
+                         engine=hit.get("engine", ""), published_date=hit.get("published_date"),
+                         image_url=hit.get("image_url", ""), thumbnail_url=hit.get("thumbnail_url", ""))
+               for hit in payload.get("results") or []
                if isinstance(hit, dict) and isinstance(hit.get("url"), str)]
     return WebRetrievalOutcome(results=results, answers=[str(a) for a in payload.get("answers") or []],
                                meta=dict(payload["meta"]))

@@ -459,6 +459,21 @@ class RemoteWebSearchTests(unittest.IsolatedAsyncioTestCase):
         for name in ("bing", "duckduckgo"):
             owner_alerts.resolve(intel_client.WEB_ALERT_KIND, f"browser_{name}")
 
+    async def test_document_read_uses_the_shared_page_tool_and_rejects_internal_urls(self):
+        read = intel_client.remote_read_webpage
+        self.assertIsNone(await read("http://127.0.0.1/private"))
+        self.assertEqual([], self.sent)
+        url = "https://source.example/observations"
+        self.reply.structured_content = {"url": url, "text": "|日期|均溫|"}
+        self.assertEqual(self.reply.structured_content, await read(url))
+        self.assertEqual(("read_webpage", {"url": url}), (self.sent[0]["name"], self.sent[0]["arguments"]))
+        self.reply.is_error = True
+        self.assertIsNone(await read(url))
+        self.reply = TimeoutError("private")
+        with self.assertLogs(intel_client.logger, level="WARNING") as log:
+            self.assertIsNone(await read(url))
+        self.assertNotIn("private", str(log.output))
+
     async def test_the_route_goes_in_the_mark_and_the_wait_follows_the_caller(self):
         settings = AskAIWebSettings(timeout_seconds=5, retry_delay_seconds=6)
         outcome = await intel_client.remote_search_web("颱風", settings=settings, categories="news", time_range="day")

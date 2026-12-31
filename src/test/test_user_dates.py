@@ -67,6 +67,9 @@ class TimeWordTests(unittest.TestCase):
         self.assertEqual(["去年", "最近"], time_words("最近大家講的跟去年不一樣"), "整年的比最近具體")
         self.assertEqual(["這週"], time_words("本週的活動"))
         self.assertEqual(["這週"], time_words("這周呢"))
+        self.assertEqual(["這週"], time_words("這一週每天的均溫"))
+        self.assertEqual(["上週"], time_words("上一週的氣溫變化"))
+        self.assertEqual(["最近七天"], time_words("近7天的實測"))
         self.assertEqual([], time_words("卡池"))
         self.assertEqual([], time_words(None))
 
@@ -74,6 +77,7 @@ class TimeWordTests(unittest.TestCase):
         today = self.THURSDAY
         self.assertEqual((date(2026, 11, 16), date(2026, 11, 22)), word_range("上週", today, recent_days=14))
         self.assertEqual((date(2026, 11, 23), today), word_range("這週", today, recent_days=14))
+        self.assertEqual((date(2026, 11, 20), today), word_range("最近七天", today, recent_days=14))
         # 前幾天固定 7 天，不看 recent_days
         self.assertEqual((date(2026, 11, 19), today), word_range("前幾天", today, recent_days=14))
         self.assertEqual((date(2026, 11, 12), today), word_range("最近", today, recent_days=14))

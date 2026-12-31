@@ -10,6 +10,7 @@
   `WebRetrievalOutcome`：失敗不丟例外，原因在 `meta["error"]`。
 - `newest_first(results)`／`within(results, time_range, now)`：新聞怎麼排（有日期的新到舊、沒日期的接在後面）、
   怎麼照時間範圍濾。瀏覽器備援的新聞頁（`browser_search`）也用這一份。
+- `search_daily_temperature(query)`：中央氣象署逐日觀測。獨立查同名測站的月報表，缺值保留，不拿預報補。
 
 規則：
 - 兩種用法共用「怎麼查、結果太少怎麼補查、重查、快取」這一份；路由各自一張表：關鍵字模式由 `intent.should_search`
@@ -39,20 +40,153 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, TypeGuard
+
+import aiohttp
 
 from sys_settings.time_settings import APP_TZ
+from utils.safe_fetch import fetch, public_only_session, read_capped
 
-from .searxng import WebResult, WebRetrievalOutcome, fetch_web_results, merge_results, service_broken, worth_retry
+from .searxng import IMAGE_SEARCH, WebResult, WebRetrievalOutcome, fetch_web_results, merge_results, service_broken, worth_retry
 
 logger = logging.getLogger(__name__)
 
 #: (查詢, 路由) → (到期時刻, 結果)。同一個查詢短時間內直接用上次的結果：少打引擎、降低被擋的機會
 _cache: dict[tuple, tuple[float, WebRetrievalOutcome]] = {}
 _CACHE_MAX = 64
+
+DAILY_TEMPERATURE = "daily_temperature"
+_CODIS = "https://codis.cwa.gov.tw"
+CODIS_URL = _CODIS + "/StationData"
+
+
+def daily_period(query: str, *, today: date | None = None) -> tuple[str, date, date] | None:
+    """表單限定一個地名、起訖日，最多 31 個日曆日。送出時只用官方站號與日期。"""
+    parts = query.split() if isinstance(query, str) else []
+    if len(parts) != 3:
+        return None
+    place, first, last = parts
+    place = place.replace("台", "臺")
+    if place == "臺北" or place.lower() == "taipei":
+        place = "臺北市"
+    if not 2 <= len(place) <= 10 or not all("一" <= char <= "鿿" for char in place):
+        return None
+    try:
+        start, end = date.fromisoformat(first), date.fromisoformat(last)
+    except ValueError:
+        return None
+    if first != start.isoformat() or last != end.isoformat():
+        return None
+    if not 0 <= (end - start).days < 31 or end > (today or datetime.now(APP_TZ).date()):
+        return None
+    return place, start, end
+
+
+async def _codis_station(session: aiohttp.ClientSession, place: str, start: date) -> tuple[str, str] | None:
+    """同一縣市可能有多站，只接受站名相符且涵蓋查詢起日的現役署屬站。"""
+    listing = await fetch(session, _CODIS + "/api/station_list", max_redirects=0, max_bytes=1024 * 1024, timeout=4)
+    if not listing.data:
+        raise ValueError("測站清單讀取失敗")
+    payload = json.loads(listing.data)
+    if payload["code"] != 200:
+        raise ValueError("測站清單回應異常")
+    matches = []
+    for group in payload["data"]:
+        if group["stationAttribute"] != "cwb":
+            continue
+        for item in group["item"]:
+            name = item["stationName"].replace("台", "臺")
+            if name != place and not (place in (name + "市", name + "縣") and place == item["countryName"].replace("台", "臺")):
+                continue
+            station_id = item["stationID"]
+            if (not item["stationEndDate"] and date.fromisoformat(item["stationStartDate"]) <= start
+                    and len(station_id) == 6 and station_id.isascii() and station_id.isdigit()):
+                matches.append((name, station_id))
+    return matches[0] if len(matches) == 1 else None
+
+
+def valid_mean(value: Any) -> TypeGuard[float]:
+    """CODiS 的特殊負值與不合理讀數不能參與日均溫統計。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and -90 < value < 60
+
+
+async def _codis_means(session: aiohttp.ClientSession, station_id: str, start: date, end: date) -> dict[str, float]:
+    form = {"type": "report_month", "stn_type": "cwb", "stn_ID": station_id, "date": start.isoformat()[:7],
+            "start": f"{start}T00:00:00", "end": f"{end}T00:00:00"}
+    async with session.post(_CODIS + "/api/station", data=form, timeout=5, allow_redirects=False) as response:
+        if response.status != 200 or response.content_type != "application/json":
+            raise ValueError("測站報表讀取失敗")
+        raw = await read_capped(response, 512 * 1024)
+    if not raw:
+        raise ValueError("測站報表空白或過大")
+    payload = json.loads(raw)
+    if payload["code"] != 200 or payload["metadata"]["timezone"] != "+08:00":
+        raise ValueError("測站報表回應異常")
+    report, = payload["data"]
+    if report["StationID"] != station_id:
+        raise ValueError("測站不符")
+    values: dict[str, float] = {}
+    seen = set()
+    for row in report["dts"]:
+        stamp = row["DataDate"]
+        day = date.fromisoformat(stamp[:10])
+        if stamp != f"{day}T00:00:00" or not start <= day <= end:
+            continue
+        if day in seen:
+            raise ValueError("報表日期重複")
+        seen.add(day)
+        # CODiS 月報表 AirTemperature.Mean 單位為攝氏度。旗標星號與特殊負值都不能當完整觀測。
+        air = row.get("AirTemperature") or {}
+        mean = air.get("Mean")
+        if valid_mean(mean) and air.get("Meanf") in (None, 0):
+            values[day.isoformat()] = float(mean)
+    return values
+
+
+async def search_daily_temperature(query: str) -> WebRetrievalOutcome:
+    """取已結束日的觀測。一般問答可讀 answers，製檔依 meta 的日期與數值逐日核對。"""
+    def empty(status: str) -> WebRetrievalOutcome:
+        return WebRetrievalOutcome(results=[], meta={"engines": "codis", "result_count": 0, "codis_status": status})
+
+    today = datetime.now(APP_TZ).date()
+    period = daily_period(query, today=today)
+    if not period:
+        return empty("invalid_period")
+    place, start, end = period
+    if start == today:
+        return empty("unfinished")
+    try:
+        async with public_only_session() as session:
+            station = await _codis_station(session, place, start)
+            if not station:
+                return empty("no_station")
+            name, station_id = station
+            values = await _codis_means(session, station_id, start, min(end, today - timedelta(days=1)))
+    except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return empty("unavailable")
+    if not values:
+        return empty("no_data")
+    observed = {"place": place, "station": name, "station_id": station_id, "start": str(start), "end": str(end),
+                "unit": "°C", "values": values}
+    answer = daily_report(name, station_id, values, start, end, today)
+    return WebRetrievalOutcome(results=[], answers=[answer], meta={
+        "engines": "codis", "result_count": 0, "answer_count": 1, "codis_status": "ok", DAILY_TEMPERATURE: observed,
+    })
+
+
+def daily_report(station: str, station_id: str, values: dict[str, float], start: date, end: date, today: date) -> str:
+    """一般搜尋和製檔使用相同的日報。當地日尚未結束，任何數值都不能當成全天均溫。"""
+    header = f"中央氣象署 CODiS {station}站（{station_id}）實測日均溫（°C）{CODIS_URL}"
+    rows = [header]
+    for i in range((end - start).days + 1):
+        day = start + timedelta(days=i)
+        value = "尚未結束，日均溫待公布" if day >= today else values.get(str(day), "缺值")
+        rows.append(f"{day} {value}")
+    return "\n".join(rows)
 
 
 def _cached(key: tuple) -> WebRetrievalOutcome | None:
@@ -215,8 +349,10 @@ async def _search(query: str, *, settings: Any, categories: str | None, time_ran
     # 門檻不是 0：news engines 常「只吐 1 筆」，那種半死不活的結果會擋掉補查 → 安靜降級。
     # 只在「沒出錯」時補查：出錯是 SearXNG 本身的問題，馬上換引擎補查也一樣（要不要過幾秒重查由 search_web 照
     # worth_retry 決定）；本來就是通用、不限時的也不補查。
+    # 搜圖就算只有一張也不換通用引擎補，網頁摘要不能當成參考圖。
     narrow = categories is not None or time_range is not None
-    if not narrow or outcome.meta.get("error") is not None or len(outcome.results) >= settings.fallback_min_results:
+    if (not narrow or categories == IMAGE_SEARCH or outcome.meta.get("error") is not None
+            or len(outcome.results) >= settings.fallback_min_results):
         return outcome
 
     log.info(

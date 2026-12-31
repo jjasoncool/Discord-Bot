@@ -1,7 +1,7 @@
 """SearXNG 用戶端（`llm/retrievers/web/searxng.py` 的 `fetch_web_results`）：用本機的假 SearXNG（aiohttp）測。
 
 守的底線：
-  - 每次查詢都帶成人內容過濾（`safesearch`）
+  - 每次查詢都帶成人內容過濾（`safesearch`）。搜圖固定嚴格，只查圖片類別
   - 被擋的引擎（真人驗證、限流、拒絕存取）記 WARNING、暫避一陣子，不然 log 只看到 0 筆；逾時不算被擋
   - 查詢字只進 DEBUG，出錯時只記例外種類（例外常帶含 q= 的網址）：乾爹串、/askai 高階查的字不能進正式 log
   - 直接答案不收 SearXNG 外掛產生的：查詢以 ip 開頭時 self_info 會回主機 IP
@@ -31,8 +31,8 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from test import assert_only_in_debug, timing_sensitive  # noqa: E402
-from llm.retrievers.web import WebResult, fetch_web_results, format_web_context_lines  # noqa: E402
-from llm.retrievers.web import searxng  # noqa: E402
+from llm.retrievers.web import WebResult, fetch_web_results, format_web_context_lines, search_web  # noqa: E402
+from llm.retrievers.web import search, searxng  # noqa: E402
 from sys_settings.llm_settings import AskAIWebSettings  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
@@ -110,6 +110,56 @@ class _FakeSearxngTestCase(unittest.IsolatedAsyncioTestCase):
     async def fetch(self, settings=None, **kwargs):
         return await fetch_web_results("台積電 股價", settings=settings or self.settings, **kwargs)
 
+
+
+class ImageSearchTests(_FakeSearxngTestCase):
+    """用假的 HTTP 端點觀察搜圖參數與來源，連結果不足時的路由也一起驗。"""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        search._cache.clear()
+        self.addCleanup(search._cache.clear)
+
+    async def test_image_search_never_supplements_with_web_pages(self):
+        self.fake.extra = {"answers": [{"answer": "文字"}], "infoboxes": [{"id": "https://article.example/1",
+                                                                       "content": "摘要"}]}
+        outcome = await search_web("海岸", settings=self.settings, categories="images")
+        self.assertEqual(self.fake.requests, [{"q": "海岸", "format": "json", "language": self.settings.language,
+                                               "safesearch": "2", "categories": "images"}])
+        self.assertEqual((outcome.results, outcome.answers), ([], []))
+
+    async def test_keep_multiple_images_per_page_until_titles_are_checked(self):
+        # 在 search-mcp 比對標題前先留一頁，避免前幾筆離題時漏掉後面的圖。
+        first = {"url": "https://gallery.example/page", "title": "海岸 風景", "engine": "gallery",
+                 "img_src": "https://photo.example/a.jpg", "thumbnail_src": "https://photo.example/s.jpg"}
+        self.fake.extra["results"] = [
+            dict(first, title="其他", img_src="https://photo.example/b.jpg", thumbnail_src="",
+                 thumbnail="https://photo.example/t.jpg"),
+            *(dict(first, title="其他", img_src=f"https://photo.example/{i}.jpg") for i in range(20)),
+            first,
+        ]
+        outcome = await search_web("海岸", settings=self.settings, categories="images")
+        self.assertEqual(len(outcome.results), 22)
+        ends = (outcome.results[0], outcome.results[-1])
+        self.assertEqual([(r.title, r.url, r.image_url, r.thumbnail_url) for r in ends], [
+            ("其他", first["url"], "https://photo.example/b.jpg", "https://photo.example/t.jpg"),
+            ("海岸 風景", first["url"], first["img_src"], first["thumbnail_src"]),
+        ])
+
+    async def test_unsafe_links_do_not_reach_the_picker(self):
+        good = {"title": "海岸", "url": "https://gallery.example/page", "img_src": "https://photo.example/ok"}
+        bad = ["https://127.0.0.1/p", "https://[::1]/a", "https://localhost/p", "https://local.test:8443/p",
+               "https://a@b.test/p", "http://plain.example/a", "data:image/png;base64,xxx", "https://site.test/\n1",
+               "https://site.test/1 2", "https://site.test/a\\b", "https://site.test/" + "a" * 2000]
+        self.fake.extra["results"] = [
+            None, {}, "x", dict(good, title=1), dict(good, img_src=1), dict(good, url=None),
+            *({**good, key: value, "title": "不收"} for key in ("url", "img_src") for value in bad),
+            *(dict(good, img_src=f"https://photo.example/{i}", thumbnail_src=value) for i, value in enumerate(bad)),
+            good,
+        ]
+        hits = (await self.fetch(categories="images")).results
+        self.assertEqual([(hit.title, hit.thumbnail_url) for hit in hits], [("海岸", "")] * (len(bad) + 1))
+        self.assertEqual(hits[-1].image_url, good["img_src"])
 
 
 class FetchWebResultsTests(_FakeSearxngTestCase):

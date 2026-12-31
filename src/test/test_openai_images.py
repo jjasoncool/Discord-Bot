@@ -3,7 +3,7 @@
 守的底線
   - 指定一次產圖工具，保留安全審核，尺寸與品質要符合預扣估算。
   - 拒絕、產圖中斷或回傳多張圖時不交付，不重送請求。
-  - 不採用外部網址或供應商給的檔名，壞檔與超過上限的圖不交付。
+  - 只讀本次附件或選圖流程核過的公開網址。壞檔、動畫及超過上限的圖不交付。
   - 即使無法交付也要保留主模型與圖片用量。缺任一段就交給共用帳本按預扣結算。
 
 模擬 HTTP 回應，圖片在記憶體內用 Pillow 編碼與解碼。
@@ -214,6 +214,38 @@ class ImageGenerationTests(unittest.IsolatedAsyncioTestCase):
                                              usage={**_USAGE, "input_tokens_details": details})
                 self.assertIsNone(result.part)
                 self.assertEqual(self.png, result.data)
+
+    async def test_search_checks_every_address_and_deduplicates_originals(self):
+        row = dict(url="https://site.example/page", image_url="https://media.example/1",
+                   thumbnail_url="https://preview.example/2")
+        duplicate = dict(row, image_url=row["image_url"] + "?utm_source=mirror")
+        screen = AsyncMock(side_effect=lambda url: "群友名字" if "member" in url else None)
+        for key in row:
+            for blocked in ("https://127.0.0.1/a", "http://site.example/a", "https://site.example/member"):
+                with self.subTest(key=key, blocked=blocked):
+                    found = await openai_images.reference_candidates([dict(row, **{key: blocked}), row, duplicate], screen)
+                    self.assertEqual([openai_images.Candidate(row["url"], row["image_url"], row["thumbnail_url"])], found)
+
+    async def test_search_reloads_the_selected_original_and_rejects_bad_bytes(self):
+        candidate = openai_images.Candidate("https://site.example/page", "https://img.example/full",
+                                           "https://img.example/thumb")
+        animated = _picture(fmt="WEBP", save_all=True, append_images=[Image.new("RGB", (1024, 1024), "blue")])
+        images = [_picture((128, 128)), self.png, self.png[:-2], animated, b"html", None]
+        with patch.object(openai_images, "fetch", side_effect=[SimpleNamespace(data=b) for b in images]) as fetch:
+            preview = await openai_images.load_candidate(candidate, preview=True)
+            prepared = await openai_images.load_candidate(candidate)
+            self.assertEqual([candidate.thumbnail, candidate.image], [call.args[1] for call in fetch.await_args_list])
+            self.assertIsNotNone(preview)
+            self.assertEqual(openai_images._prepare_reference(self.png, "original.png"), prepared)
+            self.assertNotEqual(preview, prepared)
+            for _ in images[2:]:
+                self.assertIsNone(await openai_images.load_candidate(candidate))
+            for call in fetch.await_args_list:
+                self.assertEqual(0, call.kwargs["max_redirects"])
+                self.assertLessEqual(call.kwargs["max_bytes"], openai_images.MAX_FETCH_BYTES)
+            fetch.reset_mock()
+            self.assertEqual(prepared, await openai_images.load_reference(openai_images.SelectedReference(prepared, True)))
+            fetch.assert_not_awaited()
 
     async def test_edit_uses_only_current_image_and_separates_text_and_image_cache(self):
         reference = _picture(fmt="JPEG")

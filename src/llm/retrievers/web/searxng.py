@@ -8,6 +8,7 @@
 - `await fetch_web_results(question, *, settings, engines=, categories=, limit=, time_range=, language=, logger_override=)`
   → `WebRetrievalOutcome`：查一次。失敗（逾時、HTTP 錯誤、連不上）不丟例外，回空結果、原因在 `meta["error"]`。
 - `WebResult`（一筆結果）、`WebRetrievalOutcome`（結果、直接答案、觀測用的 meta）。
+- `IMAGE_SEARCH` 只用圖片類別與嚴格過濾，保留來源頁、原圖和縮圖網址。網站能否安全連線仍由下載端逐跳核對。
 - `url_key(url)`：比對「是不是同一頁」用的鍵；`merge_results(*groups)`：幾份結果合成一份，同一頁只留一筆
   （一次查詢裡、新聞的兩路、補查合併、Claude 網搜備援的結果都用它；只有網址時用 `url_key`，守衛擋自己比網址字串）。
 - `snippet_date(snippet, now)`：Yahoo 摘要開頭的日期 →（ISO 日期, 拿掉日期的摘要）。
@@ -63,8 +64,12 @@ from zoneinfo import ZoneInfo
 import aiohttp
 
 from sys_settings.time_settings import APP_TZ
+from utils.safe_fetch import public_url
 
 logger = logging.getLogger(__name__)
+
+IMAGE_SEARCH = "images"
+MAX_IMAGE_RESULTS = 12
 
 
 def _now() -> datetime:
@@ -178,6 +183,8 @@ class WebResult:
     snippet: str
     engine: str
     published_date: str | None = None
+    image_url: str = ""
+    thumbnail_url: str = ""
 
 
 def merge_results(*groups: Iterable[WebResult]) -> list[WebResult]:
@@ -186,7 +193,8 @@ def merge_results(*groups: Iterable[WebResult]) -> list[WebResult]:
     merged: dict[str, WebResult] = {}
     for group in groups:
         for result in group:
-            key = url_key(result.url)
+            # 圖庫同一篇能有多張原圖，轉載到其他頁的同一張只佔一個名額。
+            key = url_key(result.image_url or result.url)
             kept = merged.get(key)
             if kept is None:
                 merged[key] = result
@@ -426,6 +434,38 @@ def _render_answers(data: dict[str, Any]) -> list[str]:
     return lines[:_MAX_ANSWERS]
 
 
+def image_link(value: Any) -> str:
+    """搜尋只傳公開 HTTPS 網址，不接內嵌圖片。實際位址要在下載時再檢查。"""
+    if (not isinstance(value, str) or len(value) > 2000 or not value.startswith("https://")
+            or re.search(r"[\s<>\\\x00-\x1f\x7f]", value) or not public_url(value)):
+        return ""
+    try:
+        host = (urlsplit(value).hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+    if "." not in host or host.endswith((".local", ".localhost")) or host.rsplit(".", 1)[-1].isdecimal():
+        return ""
+    return value
+
+
+def _image_results(items: list[Any]) -> list[WebResult]:
+    """暫留一頁候選給 search-mcp 比對標題，避免前幾筆離題就提早放棄。"""
+    hits = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        source, image = image_link(item.get("url")), image_link(item.get("img_src"))
+        title = item.get("title")
+        if not source or not image or not isinstance(title, str) or not title.strip():
+            continue
+        thumb = image_link(item.get("thumbnail_src")) or image_link(item.get("thumbnail"))
+        hits.append(WebResult(title=title.strip()[:_TITLE_CHARS], url=source, snippet="", engine=str(item.get("engine") or ""),
+                              image_url=image, thumbnail_url=thumb))
+        if len(hits) >= MAX_IMAGE_RESULTS * 8:
+            break
+    return hits
+
+
 async def fetch_web_results(
     question: str,
     *,
@@ -444,18 +484,22 @@ async def fetch_web_results(
     """
     log = logger_override or logger
     top_k = limit if limit is not None else settings.top_k
-    effective_engines, skipped_engines = _usable_engines(
-        engines if engines is not None else settings.default_engines
-    )
+    images = categories == IMAGE_SEARCH
+    # 一起指定 engines 和 categories 會取聯集，搜圖不能混入預設的網頁引擎。
+    if images:
+        effective_engines, skipped_engines = "", []
+    else:
+        effective_engines, skipped_engines = _usable_engines(engines if engines is not None else settings.default_engines)
     effective_language = language if language is not None else settings.language
 
     params: dict[str, str] = {
         "q": question,
         "format": "json",
         "language": effective_language,
-        "engines": effective_engines,
-        "safesearch": str(settings.safesearch),
+        "safesearch": "2" if images else str(settings.safesearch),
     }
+    if not images:
+        params["engines"] = effective_engines
     if categories:
         params["categories"] = categories
     if time_range:
@@ -519,9 +563,15 @@ async def fetch_web_results(
     if isinstance(data, dict):
         meta["unresponsive_engines"] = _note_unresponsive(data.get("unresponsive_engines"), settings, log)
 
+    raw_results = data.get("results", []) if isinstance(data, dict) else []
+    if images:
+        found = _image_results(raw_results if isinstance(raw_results, list) else [])
+        meta.update(result_count=len(found), answer_count=0)
+        log.info("SearXNG 圖片搜尋 %d 筆，耗時 %dms", len(found), meta["elapsed_ms"])
+        return WebRetrievalOutcome(results=found, meta=meta)
+
     answers = _render_answers(data) if isinstance(data, dict) else []
     meta["answer_count"] = len(answers)
-    raw_results = data.get("results", []) if isinstance(data, dict) else []
     # 維基摘要排最前面（理由見模組說明）
     candidates: list[WebResult] = _infobox_results(data) if isinstance(data, dict) else []
 

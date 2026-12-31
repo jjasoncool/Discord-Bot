@@ -507,6 +507,9 @@ class _Engine:
     async def decide_output(self, question, model, **kwargs):
         return await self._cog().decide_output(question, model, **kwargs)
 
+    async def pick_reference(self, plan, **kwargs):
+        return await self._cog().pick_reference(plan, **kwargs)
+
     async def create_output(self, plan, **kwargs):
         return await self._cog().create_output(plan, **kwargs)
 

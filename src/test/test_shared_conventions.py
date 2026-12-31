@@ -1938,6 +1938,25 @@ RULES = [
         allowed={"services/openai_outputs.py", "commands/llm_commands.py"},
     ),
     Rule(
+        name="網路參考圖的檢索與候選清單（共用工具授權、姓名及網址檢查）",
+        pattern=r"\b(?:search_images|reference_candidates|reference_query)\s*\(",
+        canonical="commands.llm_commands.LLMCommands.pick_reference",
+        allowed={"utils/output_intent.py", "llm/retrievers/web/tools.py", "services/openai_images.py",
+                 "commands/llm_commands.py"},
+    ),
+    Rule(
+        name="同一批附件重送或改私訊時重建檔案串流",
+        pattern=r"\bdiscord\.File\(\s*(?:io\.)?BytesIO\(\s*doc\.data\s*\)",
+        canonical="utils.discord_content.attachment_files（檔名與內容依交付順序成對傳入）",
+        allowed={"utils/discord_content.py"},
+    ),
+    Rule(
+        name="網路參考圖下載與本人確認",
+        pattern=r"\b(?:load_candidate|SelectedReference)\s*\(",
+        canonical="commands.askai_documents.ReferencePicker（先顯示原圖，再交回原製作入口）",
+        allowed={"services/openai_images.py", "commands/askai_documents.py"},
+    ),
+    Rule(
         name="將文字稿排成 PDF（嵌入中文字型，不載入外部內容）",
         pattern=r"\b(?:from|import)\s+reportlab\b",
         canonical="utils.pdf_document.render（限制字數，交由背景執行緒排版）",
@@ -2231,6 +2250,12 @@ RULES = [
         canonical="telegram_scraper.media_download.fetch_media_file",
         # Telethon 的 download_media 沒有逾時，照片曾卡 1～1.6 小時、整輪補掃跟著停；一律經過卡住偵測
         allowed={"telegram_scraper/media_download.py"},
+    ),
+    Rule(
+        name="中央氣象署測站日報（查詢與製檔共用站名、單位和缺測規則）",
+        finder=_string_mentions("codis.cwa.gov.tw", "report_month"),
+        canonical="llm.retrievers.web.search.search_daily_temperature（經由網路搜尋工具）",
+        allowed={"llm/retrievers/web/search.py"},
     ),
     Rule(
         name="讀外人寫的網頁：標頭、大小上限、時限、解碼與抽內文（讀網頁工具與夜間核對網頁佐證各寫一份時，Hermes 讀得到的引文程式對不上）",

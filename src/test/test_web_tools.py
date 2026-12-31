@@ -6,7 +6,7 @@
   - 題目類型由模型選，不用關鍵字分類（分不準）；查詢字只去掉「幫我查」，新聞剝字會切壞專有名詞
   - 說明與規則不把《鳴潮》排除：情報工具不在時只剩這個工具，遊戲問題也要查得到
   - 任何失敗都回 `{"error": ...}` 給模型、不往外丟；備援次數用完這類原因照實交給模型
-  - 給了 `search`（bot：請 search-mcp 查）就不在這個行程查；名字檢查、整理查詢字、結果格式、呼叫紀錄照舊
+  - 給了 `search`（bot：請 search-mcp 查）就不在這個行程查。搜圖只收 bot 送的關鍵字，遇到群友名字就停
   - 給了瀏覽器備援：SearXNG 查不到（0 筆）或壞了先問它，它有結果就不叫付費網搜，來源分開記
 
 同檔另有兩家網搜的回應換成搜尋結果、bot 與 search-mcp 之間的標記與回覆格式。
@@ -283,7 +283,58 @@ class WebSearchToolsTests(unittest.TestCase):
         params = tool["function"]["parameters"]
         self.assertEqual(tool["function"]["name"], "web_search")
         self.assertEqual(params["required"], ["query"])
-        self.assertEqual(params["properties"]["kind"]["enum"], ["general", "news", "weather", "currency"])
+        self.assertCountEqual(params["properties"]["kind"]["enum"],
+                              ["general", "news", "weather", "currency", "daily_temperature"])
+
+    def test_images_are_private_to_the_bot_and_require_screened_keywords(self):
+        screen = mock.AsyncMock(return_value="名字")
+        remote = mock.AsyncMock(return_value=self.outcome)
+        runner = WebSearchTools(settings=SETTINGS, screen=screen, search=remote)
+        self.assertIn("error", self.run_tool(runner, {"kind": "images", "query": "海岸"}))
+        screen.assert_not_awaited()
+        self.assertEqual(asyncio.run(runner.search_images("請幫我查   海岸")), [])
+        screen.assert_awaited_once_with("海岸")
+        screen.return_value = None
+        for query in (" ", "!general 海岸", "海岸 ?news"):
+            self.assertEqual(asyncio.run(runner.search_images(query)), [])
+        for partial in (WebSearchTools(settings=SETTINGS, search=remote), WebSearchTools(settings=SETTINGS, screen=screen)):
+            self.assertEqual(asyncio.run(partial.search_images("海岸")), [])
+        remote.assert_not_awaited()
+        self.assertEqual(self.searches, [])
+
+    def test_image_search_ignores_legacy_results_and_checks_returned_urls(self):
+        remote = mock.AsyncMock(return_value=self.outcome)
+        runner = WebSearchTools(settings=SETTINGS, screen=mock.AsyncMock(return_value=None), search=remote)
+        self.assertEqual(asyncio.run(runner.search_images("舊版")), [])
+        self.assertEqual(remote.await_args.args[:3], ("舊版", "images", {"categories": "images"}))
+        good = dict(title="雲", url="https://page.example/1", image_url="https://img.example/1.jpg", thumbnail_url="")
+        self.outcome.results[:] = [
+            WebResult(**{**good, key: "https://127.0.0.1/no"}, engine="", snippet="")
+            for key in ("url", "image_url", "thumbnail_url")
+        ]
+        self.assertEqual(asyncio.run(runner.search_images("雲")), [good])
+        remote.side_effect = ConnectionError("不應進入警告的查詢字")
+        with self.assertLogs("llm.retrievers.web.tools", "WARNING") as logs:
+            self.assertEqual(asyncio.run(runner.search_images("雲")), [])
+        self.assertNotIn("不應進入警告的查詢字", str(logs.output))
+
+    def test_daily_observations_skip_forecast_browser_and_paid_fallbacks(self):
+        query = "臺北市 2020-01-01 2020-01-02"
+        fallback = mock.AsyncMock()
+        browser = mock.AsyncMock()
+        runner = WebSearchTools(settings=SETTINGS, instructions="", fallback=fallback, browser=browser)
+        measurements = {"station_id": "466920"}
+        results = [WebRetrievalOutcome([], {"daily_temperature": measurements}, ["臺北站"]),
+                   WebRetrievalOutcome([], {"error": "unavailable"})]
+        with mock.patch("llm.retrievers.web.tools.search_daily_temperature", side_effect=results) as daily:
+            args = {"query": query, "kind": "daily_temperature"}
+            self.assertEqual(self.run_tool(runner, args).get("daily_temperature"), measurements)
+            self.assertIn("error", self.run_tool(runner, args))
+            self.assertIn("error", self.run_tool(runner, dict(args, query="Taipei")))
+            self.assertEqual(daily.await_args_list, [mock.call(query)] * 2)
+        self.assertFalse(self.searches)
+        browser.assert_not_awaited()
+        fallback.assert_not_awaited()
 
     def test_rules_come_from_the_default_rules_file(self):
         with open(RULES_FILE, encoding="utf-8") as f:

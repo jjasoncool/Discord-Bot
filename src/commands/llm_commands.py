@@ -18,7 +18,7 @@ from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention
 from llm.retrievers.context_retriever import OwnExchanges, retrieve_discord_context, retrieve_rag_context_sync
 from services.search.rerank import HttpReranker
 from llm.retrievers.intel import FETCH_TOOL, run_with_intel
-from llm.retrievers.intel.client import intel_rules
+from llm.retrievers.intel.client import intel_rules, remote_read_webpage
 from llm.retrievers.images.document_images import DocumentImages
 from llm.retrievers.images.names import OfficialNames
 from llm.retrievers.images.reader import ALERT_KIND as IMAGE_ALERT_KIND, ImageReader
@@ -39,7 +39,7 @@ from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
 from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
 from llm.persona.member_names import (member_names_from_guild, name_map_lines, query_names_member,
-                                      strip_reply_anchors)
+                                      strip_reply_anchors, url_names_member)
 from llm.preprocess import person_anchor
 from llm.storage import deleted_and_edited
 from llm.preprocess.emoji_text_utils import replace_custom_emoji_with_description
@@ -141,7 +141,7 @@ _ASKAI_DM_HEAD = "/askai：{link}"
 class _AskaiQueueItem(NamedTuple):
     interaction: discord.Interaction
     question: str
-    image: discord.Attachment | None
+    image: discord.Attachment | openai_images.SelectedReference | None
     completion: asyncio.Future
     cancel_event: asyncio.Event
     model: str | None = None      # 高階：這題用的線上模型；None＝本地模型
@@ -689,7 +689,7 @@ async def _askai_knowledge(question: str, guild, member_names, *, raw: str | Non
                                                        with_history=True, log=logger)
 
 
-def _member_name_screen(guild, user_ids):
+def _member_name_screen(guild, user_ids, *, webpage=False):
     """網搜查詢字的名字檢查（給 `WebSearchTools` 與關鍵字模式）：查詢字有群友名字或識別碼回原因。名字是全伺服器成員的
     Discord 名字，加上這幾個人（發問者與問題裡點名的人）自介、印象裡的暱稱，跟插話同一份；第一次檢查時才取、取一次。
     不在伺服器裡（沒有成員名單）回 None、不檢查。"""
@@ -702,7 +702,7 @@ def _member_name_screen(guild, user_ids):
         nonlocal parts
         if parts is None:
             parts = list(await name_parts_for(guild, ids))
-        return query_names_member(query, parts)
+        return url_names_member(query, parts) if webpage else query_names_member(query, parts)
 
     return screen
 
@@ -711,9 +711,13 @@ def _member_name_screen(guild, user_ids):
 _LOCAL_WEB_SEARCH = remote_web_search(Charge(NIGHTLY, "web_fallback", ref="askai"))
 
 
+def _web_allowed(allowed) -> bool:
+    return switches.current().askai_web_search_mode == "tool" and INTERNET_SEARCH_TOOL in allowed
+
+
 def _web_tools(guild, user_id, mention_ids, model, ref, *, allowed, allow_paid: bool, document: bool = False):
     """一般問答與查證製檔走同一條 search-mcp 路徑。文件會自動補查，查詢含成員名字直接停止。"""
-    if switches.current().askai_web_search_mode != "tool" or INTERNET_SEARCH_TOOL not in allowed:
+    if not _web_allowed(allowed):
         return None
     return WebSearchTools(
         settings=WEB_SETTINGS.model_copy(update={"name_check": "block"}) if document else WEB_SETTINGS,
@@ -1054,6 +1058,8 @@ async def _publish_output(interaction, plan, made, file, trace_id):
         answer = f"已完成{openai_outputs.LABELS[plan.fmt]}，請查看附件。"
     else:
         answer = model_text(answer, feature="askai")
+    if made.reference:
+        answer += "\n-# " + openai_outputs.IMAGE_PAIR_NOTE
     original = plan.original or plan.question
     public = _askai_text(interaction, original, plan.model, answer, supplement=plan.supplement)
     details = ""
@@ -1068,7 +1074,7 @@ async def _publish_output(interaction, plan, made, file, trace_id):
         note = "\n-# " + made.sources.replace("\n", "\n-# ")
         if len(public) + len(note) <= DISCORD_MESSAGE_LIMIT:
             public += note
-    posted = await askai_documents.post_output(interaction, public, file, details=details)
+    posted = await askai_documents.post_output(interaction, public, file, details=details, reference=made.reference)
     if posted is not None:
         try:
             append_askai_response_log(
@@ -1170,7 +1176,7 @@ class LLMCommands(commands.Cog):
     @app_commands.command(name="askai", description="向 AI 詢問問題")
     @app_commands.describe(
         question="直接提問。乾爹可選 premium 後描述要畫的圖，或指定 PDF、Word、簡報、Excel 和內容",
-        image="看圖問答會公開原圖連結。參考產圖只公開成品，限一張 PNG、JPG 或靜態 WebP",
+        image="看圖問答會公開原圖連結。直接上傳改圖只公開成品，網路選圖另附參考圖。限一張 PNG、JPG 或靜態 WebP",
         premium="乾爹專屬。產圖選 GPT，Excel 限靜態值。附件公開且另計額度。本地忙碌時原模型代判，最多兩輪預扣合計 US$0.10",
     )
     @app_commands.autocomplete(premium=_premium_choices)
@@ -1205,7 +1211,10 @@ class LLMCommands(commands.Cog):
 
         view = askai_documents.ReviseRequest(interaction, original, submit, supplement=plan.supplement,
                                              missing=missing, limit=capacity)
-        prompt = _askai_text(interaction, original, plan.model, missing, supplement=plan.supplement)
+        prompt = f"❓ **問題：** {original}"
+        if plan.supplement:
+            prompt += f"\n📝 **補充：** {plan.supplement}"
+        prompt += f"\n**系統提示**　{missing}"
         await send_model_text(functools.partial(safe_send_interaction_message, interaction, ephemeral=True), prompt)
         source = "本次參考圖會保留，僅公開成品圖。" if image is not None else ""
         view.message = await safe_send_interaction_message(
@@ -1245,6 +1254,8 @@ class LLMCommands(commands.Cog):
                 plan = replace(plan, original=original, supplement=supplement)
             if plan.error and not plan.clarify:
                 error = plan.error
+            elif plan.find_images and not plan.fmt:
+                error = ""
             elif not is_sponsor(interaction.user):
                 error = "產圖和做檔是乾爹專屬功能。"
             elif not premium:
@@ -1261,6 +1272,9 @@ class LLMCommands(commands.Cog):
             if error:
                 await safe_send_interaction_message(interaction, error, ephemeral=True)
                 return
+            if plan.find_images:
+                await self._askai_references(interaction, plan)
+                return
             question = plan.question
         elif draft is not None:
             await safe_send_interaction_message(
@@ -1269,6 +1283,74 @@ class LLMCommands(commands.Cog):
         else:
             logger.info("收到 /askai：user=%s premium=%r question=%s", interaction.user, premium, question[:200])
 
+        await self._enqueue_askai(interaction, question, image, model, note, plan)
+
+    async def _askai_references(self, interaction, plan):
+        async def send(text, *, files_factory=None, **kwargs):
+            if files_factory:
+                kwargs["files"] = files_factory()
+            return await safe_send_interaction_message(interaction, text, ephemeral=True, wait=True, **kwargs)
+
+        async def authorize():
+            if plan.fmt:
+                return await self._allow_output(interaction, plan.model)
+            return not is_sponsor_thread(interaction.channel_id, getattr(interaction.channel, "parent_id", None))
+
+        async def resume(event, confirmed, selected):
+            if await require_access(event):
+                await self._enqueue_askai(event, confirmed.question, selected, confirmed.model, None, confirmed)
+
+        await self.pick_reference(plan, user=interaction.user, guild=interaction.guild, channel_id=interaction.channel_id,
+                                  feature=askai_documents.FEATURE if plan.model else "askai", send=send,
+                                  authorize=authorize, resume=resume)
+
+    async def pick_reference(self, plan, *, user, guild, channel_id, feature, send, authorize, resume):
+        """只搜本次主體。兩個入口各自重查原題和權限，選圖後仍走原來的製作與計費。"""
+        audience = _tool_audience(user)
+        private_thread = feature == "sponsor_chat"
+        mentions = extract_mentioned_user_ids(plan.question)
+        web = _web_tools(guild, user.id, mentions, plan.model, "", allow_paid=False, document=True,
+                         allowed=tool_access.allowed_tools(feature, audience))
+        screen = _member_name_screen(guild, [user.id, *mentions], webpage=True)
+
+        async def permitted():
+            if not await authorize():
+                return False
+            if not _web_allowed(tool_access.allowed_tools(feature, _tool_audience(user))):
+                return False
+            if not plan.fmt:
+                return True
+            offer = openai_outputs.offers(audience, plan.model, feature=feature).get(plan.fmt)
+            return bool(offer and offer.price.image_input)
+
+        async def submit(event, selected):
+            confirmed = replace(plan, find_images=False, with_reference=True)
+            await resume(event, confirmed, selected)
+
+        stopped = "目前無法搜尋圖片，請確認權限、搜尋開關及原模型。"
+        if web is None or screen is None:
+            return await send(stopped)
+        async def lookup(subject):
+            # 只接受本題原文的一段名稱。自動摘錄與本人更正共用檢查，絕不退回整題。
+            query = openai_outputs.public_query(output_intent.reference_query(plan.question, subject))
+            if not query:
+                return "", []
+            results = await web.search_images(query)
+            return query, await openai_images.reference_candidates(results, screen)
+
+        picker = askai_documents.ReferencePicker(
+            (guild.id, channel_id, user.id), lookup=lookup, authorize=permitted,
+            submit=submit if plan.fmt else None, private_thread=private_thread)
+        if not await picker.search(plan.subject):
+            return await send(stopped)
+        text, embeds, files = picker.render()
+        # Webhook.send 的 view=None 會拋出 TypeError，沒有按鈕就省略參數。
+        controls = {"view": picker} if picker.children else {}
+        deliver = functools.partial(send, files_factory=files if embeds else None, embeds=embeds, **controls)
+        picker.message, = await send_model_text(deliver, text)
+        return picker.message
+
+    async def _enqueue_askai(self, interaction, question, image, model, note, plan):
         self._ensure_askai_worker()
         queue = ASKAI_PREMIUM_QUEUE if model else ASKAI_QUEUE
         loop = asyncio.get_running_loop()
@@ -1419,7 +1501,8 @@ class LLMCommands(commands.Cog):
     async def create_output(self, plan: openai_outputs.OutputPlan, *, user, guild, docs: DocumentRound,
                             trace_id: str, ref: str, feature: str, limit: int, authorize: Callable[[], Awaitable[bool]],
                             cancel_event: asyncio.Event | None = None, on_dispatch=None,
-                            reference: discord.Attachment | None = None) -> openai_outputs.OutputDelivery:
+                            reference: discord.Attachment | openai_images.SelectedReference | None = None,
+                            ) -> openai_outputs.OutputDelivery:
         """明確的 GPT 圖片或 Office 交給單次原生工具。查證、PDF 撰稿與 Claude 開單沿用 Hermes。"""
         delivery = openai_outputs.OutputDelivery
         model = plan.model
@@ -1429,7 +1512,7 @@ class LLMCommands(commands.Cog):
         if (feature not in (askai_documents.FEATURE, "sponsor_chat") or not await authorize()
                 or (cancel_event and cancel_event.is_set())):
             return delivery(private=["資格或模型已變更，這次沒有送出。"])
-        if plan.with_reference != (reference is not None):
+        if plan.find_images or plan.with_reference != (reference is not None):
             return delivery(private=[openai_images.REFERENCE_RULE])
         audience = _tool_audience(user)
         if audience not in ("owner", "sponsor"):
@@ -1438,14 +1521,14 @@ class LLMCommands(commands.Cog):
         doc_tools = None
         offer = None
         prepared = None
-        needs_web = plan.needs_search
+        needs_web = plan.needs_search or (isinstance(reference, openai_images.SelectedReference) and reference.from_web)
 
         async def permit_order() -> bool:
             # 背景製檔可能在對話結束後續作，仍須重查本人及當時允許的格式。
             if not await authorize() or (cancel_event and cancel_event.is_set()):
                 return False
             current = tool_access.allowed_tools(feature, _tool_audience(user))
-            if needs_web and (switches.current().askai_web_search_mode != "tool" or INTERNET_SEARCH_TOOL not in current):
+            if needs_web and not _web_allowed(current):
                 return False
             if offer:
                 return openai_outputs.offers(audience, model, feature=feature).get(plan.fmt) == offer
@@ -1469,8 +1552,8 @@ class LLMCommands(commands.Cog):
                 prepared = await openai_images.load_reference(reference)
                 if not prepared:
                     return delivery(private=["無法讀取參考圖，這次製作沒有扣款。" + openai_images.REFERENCE_RULE])
-                if not await authorize():
-                    return delivery(private=["資格或模型已變更，這次沒有送出。"])
+                if not await permit_order():
+                    return delivery(private=["資格、模型或工具權限已變更，這次沒有送出。"])
             if plan.fmt == "pdf" and not await asyncio.to_thread(pdf_document.ready):
                 return delivery(private=["PDF 排版套件或中文字型尚未就緒，請通知群主重建 bot。這次未扣款。"])
         charge = Charge(SPONSOR, feature, user_id=str(user.id), ref=ref, provider="openai" if offer else "claude")
@@ -1481,7 +1564,7 @@ class LLMCommands(commands.Cog):
 
         async def confirm() -> tuple[openai_outputs.AttachmentTool, GenerateReplyResult | None]:
             runner = openai_outputs.AttachmentTool(
-                plan, authorize=permit_order, claude=doc_tools, sources=evidence.sources)
+                plan, authorize=permit_order, claude=doc_tools, evidence=evidence)
             tools = AskaiToolSet("off", {}, hermes=True, documents=runner, allowed=allowed, deadline=deadline,
                                  authorize=permit_order)
             system = "你是附件製作助手。只處理本人這一則明確要求的附件。不得使用先前對話，不要自行宣稱已交付。"
@@ -1518,13 +1601,31 @@ class LLMCommands(commands.Cog):
 
         if plan.needs_search or queries is not None:
             needs_web = True
-            web = _web_tools(guild, user.id, extract_mentioned_user_ids(plan.question), model, ref,
+            mentions = extract_mentioned_user_ids(plan.question)
+            web = _web_tools(guild, user.id, mentions, model, ref,
                              allowed=allowed, allow_paid=True, document=True)
             if web is None:
                 return stopped("這份文件需要查詢公開資料，目前未開放網路搜尋。未製檔。")
 
+            screen_url = _member_name_screen(guild, [user.id, *mentions], webpage=True)
+
+            async def read_page(url):
+                if screen_url is None or await screen_url(url):
+                    return None
+                if READ_WEBPAGE_TOOL not in tool_access.allowed_tools(feature, _tool_audience(user)):
+                    return None
+                if not await permit_order():
+                    raise openai_outputs.DocumentSearchStopped("查詢已取消或權限變更，未製檔。")
+                page = await remote_read_webpage(url)
+                if READ_WEBPAGE_TOOL not in tool_access.allowed_tools(feature, _tool_audience(user)):
+                    return None
+                if page and isinstance(page.get("url"), str) and not await screen_url(page["url"]):
+                    return page
+                return None
+
             evidence = await self._document_search(
-                plan, web, call, trace_id, cancel_event, deadline, permit_order, queries=queries)
+                plan, web, call, trace_id, cancel_event, deadline, permit_order, queries=queries,
+                read_page=read_page if READ_WEBPAGE_TOOL in allowed else None)
             if evidence.error or not await permit_order():
                 return replace(stopped(evidence.error or "模型或權限已變更，已停止製檔。"),
                                clarify=askai and evidence.clarify)
@@ -1577,13 +1678,20 @@ class LLMCommands(commands.Cog):
             evidence=evidence, identify=plan.identify)
         output = generated.output
         file = DocFile(plan.fmt, output.filename, output.data) if output else None
+        # 使用已交給模型的 JPEG，避免重抓到不同的圖，或夾帶原始檔名與下載憑證。
+        shared = None
+        if file and prepared and isinstance(reference, openai_images.SelectedReference) and reference.share:
+            shared = DocFile("jpeg", "reference.jpg", prepared)
         if askai:
             return delivery((output.answer or answer) if output else "", [*private, *generated.private], file,
-                            sources=evidence.sources)
-        return delivery(f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else "",
-                        [*private, *generated.private], file)
+                            sources=evidence.sources, reference=shared)
+        public = f"{openai_outputs.LABELS[plan.fmt]} · {offer.model}" if file else ""
+        if shared:
+            public += "\n-# " + openai_outputs.IMAGE_PAIR_NOTE
+        return delivery(public, [*private, *generated.private], file, reference=shared)
 
-    async def _document_search(self, plan, web, call, trace_id, cancel_event, deadline, authorize, *, queries=None):
+    async def _document_search(self, plan, web, call, trace_id, cancel_event, deadline, authorize, *,
+                               queries=None, read_page=None):
         """規劃及核對沿用本人選的 Hermes 模型，這幾輪沒有任何模型可呼叫的工具或製檔權限。"""
         stopped = openai_outputs.DocumentSearchStopped
 
@@ -1608,12 +1716,16 @@ class LLMCommands(commands.Cog):
             return await authorize()
 
         try:
-            return await openai_outputs.search_document(plan, web=web, ask=ask, authorize=permitted, queries=queries)
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                return await openai_outputs.search_document(
+                    plan, web=web, ask=ask, authorize=permitted, queries=queries, read_page=read_page)
+        except TimeoutError:
+            return openai_outputs.DocumentEvidence(error="查證已超過本題時間，未製檔。")
         except stopped as exc:
             return openai_outputs.DocumentEvidence(error=str(exc))
 
     async def _serve_output(self, interaction, plan: openai_outputs.OutputPlan, cancel_event, *, trace_id: str,
-                            reference: discord.Attachment | None = None):
+                            reference: discord.Attachment | openai_images.SelectedReference | None = None):
         """完成的附件與問答一起公開，失敗、追問和費用只給本人。"""
         async def authorize():
             return not (cancel_event and cancel_event.is_set()) and await self._allow_output(interaction, plan.model)
@@ -1650,7 +1762,8 @@ class LLMCommands(commands.Cog):
                 return await _publish_output(interaction, plan, made, file, trace_id)
 
             if made.file:
-                await askai_documents.deliver_output(interaction, made.private, made.file, publish=publish)
+                await askai_documents.deliver_output(interaction, made.private, made.file,
+                                                     reference=made.reference, publish=publish)
             else:
                 private.extend(made.private)
                 if not (cancel_event and cancel_event.is_set()):
@@ -1679,7 +1792,7 @@ class LLMCommands(commands.Cog):
         self,
         interaction: discord.Interaction,
         question: str,
-        image: discord.Attachment | None,
+        image: discord.Attachment | openai_images.SelectedReference | None,
         cancel_event: asyncio.Event | None = None,
         *,
         model: str | None = None,
@@ -1699,6 +1812,8 @@ class LLMCommands(commands.Cog):
         if plan is not None:
             await self._serve_output(interaction, plan, cancel_event, trace_id=trace_id, reference=image)
             return
+        if isinstance(image, openai_images.SelectedReference):
+            raise ValueError("已選參考圖不能轉入一般對話")
         logger.info("askai 開始 trace=%s user_id=%s q=%r", trace_id, interaction.user.id, question[:30])
         # 夜間資料庫的候選：/askai 問「X 是什麼」（指令不是頻道訊息，on_message 看不到）
         ambient_knowledge.collect_askai(question, interaction)

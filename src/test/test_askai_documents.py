@@ -8,7 +8,7 @@
   - bot 在這個頻道貼得了附檔與回覆、發問者自己也能附加檔案，才給做檔工具
   - 一題結束：有貼出回答才放行交檔；一段都沒貼出去就在背景取消這一輪；bot 停機中不動，留給重啟收尾
 
-同檔另驗補充表單守住本人和原題、線上代判兩輪共用預扣上限。頻道、互動、私訊與做檔服務都是假的。
+同檔另驗補充表單、選圖與上傳只接受本人確認，線上代判兩輪共用預扣上限。頻道、互動、私訊與做檔服務都是假的。
 """
 import asyncio
 import logging
@@ -569,6 +569,210 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(form.text.default or "", draft.supplement)
         form.text._refresh_state(owner, {"value": revised})
         return form
+
+    async def search(self, *, count=3, produce=True, query="藍鵲"):
+        from test.test_askai_flow import _RecordedQueue, _decision
+
+        self.queue = _RecordedQueue()
+        self.enterContext(mock.patch.object(lc, "ASKAI_PREMIUM_QUEUE", self.queue))
+        self.enterContext(mock.patch.object(lc.switches, "current", return_value=SimpleNamespace(askai_web_search_mode="tool")))
+        decision = _decision("image", encoding="png", search=True) if produce else _decision("images", search=True)
+        decision = output_intent.CheckedImageDecision(**decision.model_dump(), subject=query)
+        self.enterContext(mock.patch.object(output_intent, "classify", return_value=decision))
+        offer = SimpleNamespace(price=SimpleNamespace(image_input=1))
+        self.enterContext(mock.patch.object(lc.openai_outputs, "offers", return_value={"image": offer}))
+        self.enterContext(mock.patch.object(lc, "_member_name_screen", return_value=mock.AsyncMock(return_value=None)))
+        self.web = mock.AsyncMock()
+        self.web.search_images.return_value = [
+            {"title": "臺灣藍鵲", "url": f"https://example.org/page/{i}",
+             "image_url": f"https://example.org/full/{i}", "thumbnail_url": f"https://example.org/thumb/{i}"}
+            for i in range(count)]
+        tools = self.enterContext(mock.patch.object(lc, "_web_tools", return_value=self.web))
+        self.load = self.enterContext(mock.patch.object(ad.openai_images, "load_candidate"))
+        self.load.side_effect = lambda c, preview=False: (c.thumbnail if preview else c.image).encode()
+        self.question = "參考網路上的藍鵲畫一張圖" if produce else "幫我找藍鵲的圖片"
+        self.reply.return_value = mock.AsyncMock()
+        await self.cog._start_askai(self.interaction, self.question, None, self.model if produce else None,
+                                    supplement="水彩風" if produce else "")
+        self.assertFalse(tools.call_args.kwargs["allow_paid"])
+        self.assertTrue(self.reply.await_args.kwargs["ephemeral"])
+        self.assertFalse(self.queue.items)
+        self.run_job.assert_not_awaited()
+        return self.reply.await_args.kwargs.get("view")
+
+    @staticmethod
+    def button(view, label):
+        return next(child for child in view.children if label in child.label)
+
+    async def test_search_only_has_sources_but_no_production_buttons(self):
+        view = await self.search(produce=False)
+        self.web.search_images.assert_awaited_once_with("藍鵲")
+        self.assertIsNone(view)
+        sent = self.reply.await_args.kwargs
+        self.assertNotIn("view", sent)
+        self.assertEqual([f"https://example.org/page/{i}" for i in range(3)], [e.url for e in sent["embeds"]])
+        self.assertEqual([f"https://example.org/thumb/{i}".encode() for i in range(3)],
+                         [f.fp.read() for f in sent["files"]])
+        self.cog._ensure_askai_worker.assert_not_called()
+
+    async def test_search_only_keeps_the_results_when_navigation_ends(self):
+        view = await self.search(count=4, produce=False)
+        await view.on_timeout()
+        view.message.edit.assert_awaited_once_with(view=None)
+        view = await self.search(count=4, produce=False)
+        await self.button(view, "再找一批").callback(self.origin())
+        self.assertTrue(view.is_finished())
+        last = view.message.edit.await_args.kwargs
+        self.assertEqual("https://example.org/page/3", last["embeds"][0].url)
+        self.assertIsNone(last["view"])
+
+    async def test_no_results_for_search_only_omits_view_and_upload(self):
+        self.assertIsNone(await self.search(count=0, produce=False))
+        self.assertNotIn("view", self.reply.await_args.kwargs)
+        self.assertNotIn("files", self.reply.await_args.kwargs)
+        self.assertIn("沒有找到", self.reply.await_args.args[1])
+
+    async def test_only_the_confirmed_pixels_enter_the_queue_once(self):
+        view = await self.search()
+        self.assertIn("搜尋主體「藍鵲」", self.reply.await_args.args[1])
+        self.assertNotIn("水彩風", self.reply.await_args.args[1])
+        select = self.button(view, "選擇 2")
+        for event in (self.origin(uid=OTHER), self.origin(channel_id=2)):
+            await select.callback(event)
+            event.response.send_message.assert_awaited_once()
+        self.assertEqual(3, self.load.await_count)
+        await select.callback(self.origin())
+        self.assertFalse(self.queue.items)
+        preview = view.message.edit.await_args.kwargs["attachments"][0].fp.read()
+        self.assertEqual(b"https://example.org/full/1", preview)
+        self.assertIn("網路參考圖也會一起公開", view.message.edit.await_args.kwargs["content"])
+        confirm = self.button(view, "確認製作")
+        await asyncio.gather(confirm.callback(self.origin()), confirm.callback(self.origin()))
+        self.assertEqual(1, len(self.queue.items), "同一份選圖不能重複入隊扣款")
+        item, = self.queue.items
+        self.assertEqual((self.question, "水彩風", self.model), (item.plan.original, item.plan.supplement, item.model))
+        self.assertTrue(item.plan.with_reference)
+        self.assertFalse(item.plan.find_images)
+        self.assertEqual(preview, await ad.openai_images.load_reference(item.image))
+        self.assertTrue(item.image.from_web)
+        self.assertTrue(item.image.share)
+        self.assertEqual(4, self.load.await_count)
+
+    async def test_missing_results_allow_one_upload_after_exhausting_search(self):
+        view = await self.search(count=0)
+        self.web.search_images.assert_awaited_once()
+        event = self.origin()
+        await self.button(view, "上傳").callback(event)
+        form = event.response.send_modal.await_args.args[0]
+        self.assertEqual((1, 1), (form.file.min_values, form.file.max_values))
+        image = SimpleNamespace(filename="bird.png")
+        form.file._values = [image]
+        with mock.patch.object(ad.openai_images, "load_reference", return_value=b"safe") as prepare:
+            await form.on_submit(self.origin())
+            prepare.assert_awaited_once_with(image)
+            await form.on_submit(self.origin())
+            self.assertFalse(self.queue.items)
+            await self.button(view, "確認製作").callback(self.origin())
+        item, = self.queue.items
+        self.assertEqual((self.question, "水彩風"), (item.plan.original, item.plan.supplement))
+        self.assertEqual((b"safe", False), (item.image.data, item.image.from_web))
+        self.assertFalse(item.image.share)
+
+    async def test_fallback_upload_sharing_is_only_enabled_by_the_owner_on_the_final_preview(self):
+        view = await self.search(count=0)
+        event = self.origin()
+        await self.button(view, "上傳").callback(event)
+        form = event.response.send_modal.await_args.args[0]
+        form.file._values = [SimpleNamespace(filename="bird.png")]
+        with mock.patch.object(ad.openai_images, "load_reference", return_value=b"confirmed"):
+            await form.on_submit(self.origin())
+        self.assertIn("製作並公開參考圖", view.message.edit.await_args.kwargs["content"])
+        share = self.button(view, "製作並公開參考圖")
+        await share.callback(self.origin(uid=OTHER))
+        self.assertFalse(self.queue.items)
+        await share.callback(self.origin())
+        item, = self.queue.items
+        self.assertTrue(item.image.share)
+        self.assertFalse(item.image.from_web)
+        self.assertEqual(b"confirmed", item.image.data)
+
+    async def test_manual_subject_reuses_the_question_without_reclassification(self):
+        view = await self.search(query="")
+        self.web.search_images.assert_not_awaited()
+        self.assertIn("沒有送出", self.reply.await_args.args[1])
+        event = self.origin()
+        await self.button(view, "填寫搜尋名稱").callback(event)
+        form = event.response.send_modal.await_args.args[0]
+        form.name_input._refresh_state(event, {"value": "藍鵲"})
+        await form.on_submit(self.origin(uid=OTHER))
+        self.web.search_images.assert_not_awaited()
+        await form.on_submit(self.origin())
+        self.web.search_images.assert_awaited_once_with("藍鵲")
+        self.assertIn("搜尋主體「藍鵲」", view.message.edit.await_args.kwargs["content"])
+        await self.button(view, "選擇 1").callback(self.origin())
+        await self.button(view, "確認製作").callback(self.origin())
+        item, = self.queue.items
+        self.assertEqual(self.question + "\n補充：水彩風", item.question)
+        self.cog.llm_service.chat_with_tools.assert_not_awaited()
+        self.run_job.assert_not_awaited()
+
+    async def test_manual_subject_cannot_send_the_entire_prompt_or_an_unrelated_target(self):
+        view = await self.search(query="")
+        for text in (self.question + "\n補充：水彩風", "貓頭鷹"):
+            event = self.origin()
+            await self.button(view, "填寫搜尋名稱").callback(event)
+            form = event.response.send_modal.await_args.args[0]
+            form.name_input._refresh_state(event, {"value": text})
+            await form.on_submit(event)
+        self.web.search_images.assert_not_awaited()
+        self.assertFalse(self.queue.items)
+        self.assertFalse(any("搜尋名稱" in button.label for button in view.children))
+
+    async def test_broken_last_image_and_declined_candidates_do_not_auto_order(self):
+        view = await self.search(count=4)
+        first = self.button(view, "選擇 1")
+        await self.button(view, "再找一批").callback(self.origin())
+        await first.callback(self.origin())
+        self.assertIsNone(view.selected)
+        self.load.side_effect = None
+        self.load.return_value = None
+        await self.button(view, "選擇 1").callback(self.origin())
+        event = self.origin()
+        await self.button(view, "上傳").callback(event)
+        form = event.response.send_modal.await_args.args[0]
+        await self.button(view, "取消").callback(self.origin())
+        form.file._values = [SimpleNamespace(filename="bird.png")]
+        with mock.patch.object(ad.openai_images, "load_reference") as prepare:
+            await form.on_submit(self.origin())
+            prepare.assert_not_awaited()
+        self.assertFalse(self.queue.items)
+
+    async def test_reselection_invalidates_the_old_confirmation_and_checks_expiry(self):
+        view = await self.search()
+        await self.button(view, "選擇 1").callback(self.origin())
+        confirm = self.button(view, "確認製作")
+        await self.button(view, "重新選擇").callback(self.origin())
+        await self.button(view, "選擇 2").callback(self.origin())
+        await confirm.callback(self.origin())
+        view.deadline = 0
+        await self.button(view, "確認製作").callback(self.origin())
+        self.assertFalse(self.queue.items)
+
+    async def test_permission_revoked_after_preview_prevents_delivery(self):
+        view = await self.search()
+        await self.button(view, "選擇 1").callback(self.origin())
+        with mock.patch.object(self.cog, "_allow_output", return_value=False):
+            event = self.origin()
+            event.followup = mock.AsyncMock()
+            await self.button(view, "確認製作").callback(event)
+            event.followup.send.assert_awaited_once()
+        self.assertFalse(self.queue.items)
+
+    async def test_unsafe_query_does_not_send_the_original_text(self):
+        view = await self.search(query="https://private.example")
+        self.web.search_images.assert_not_awaited()
+        self.assertIsNotNone(self.button(view, "上傳"))
+        self.load.assert_not_awaited()
 
     async def test_only_the_original_context_can_submit_and_only_once(self):
         submit = mock.AsyncMock()
