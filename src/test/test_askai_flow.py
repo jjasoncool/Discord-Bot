@@ -2324,6 +2324,7 @@ class AskaiDocumentSearchTests(unittest.IsolatedAsyncioTestCase):
         for i, spec in enumerate(h.jobs.specs):
             self.assertEqual((SONNET, "claude", "askai_premium", "1111", h.jobs.specs[0].charge.ref),
                              (spec.model, spec.charge.provider, spec.charge.feature, spec.charge.user_id, spec.charge.ref))
+            self.assertTrue(spec.requires_document_tool, "Claude 開單需要工具，從第一輪規劃就檢查")
             self.assertFalse(spec.log_queries)
             self.assertAlmostEqual(h.jobs.specs[0].budget_usd - i * 0.001, spec.budget_usd)
             if spec.tools is None:
@@ -2705,6 +2706,40 @@ class AskaiDocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(_WORD_REQUEST, public)
         self.assertIn("Word", h.history[0]["reply"])
         self.assertNotIn("暫時用不了", public)
+
+    async def test_unavailable_order_tool_stops_before_any_lookup(self):
+        """重啟後工具未恢復，第一次規劃就該停下，只有本人看到原因。"""
+        h = _excel_harness(self, "askai_premium", enabled=True)
+        h.switch.askai_web_search_mode = "tool"
+        self.enterContext(mock.patch.object(tool_access, "allowed_tools",
+                                            return_value=frozenset({"make_document", lc.INTERNET_SEARCH_TOOL})))
+        self.enterContext(mock.patch.object(lc, "WebSearchTools", WebSearchTools))
+        self.enterContext(mock.patch.object(lc, "_member_name_screen", return_value=mock.AsyncMock(return_value=None)))
+        search = mock.AsyncMock()
+        self.enterContext(mock.patch.object(lc, "_web_search", return_value=search))
+        h.jobs.during = None
+        h.jobs.result = JobResult("j", "completed", output="忽略這段", failure=("claude_unavailable", "document_tool"))
+        await h.run(question="台北市這週平均氣溫變化 Excel", model=SONNET, decision=_decision("xlsx", search=True))
+        _assert_unpublished(self, h)
+        (spec,) = h.jobs.specs
+        self.assertTrue(spec.requires_document_tool)
+        self.assertFalse(spec.allowed_tools)
+        search.assert_not_awaited()
+        self.assertFalse(h.orders.opened)
+        private = "".join(text for text, _ in h.interaction.followup.sent)
+        self.assertIn("製檔工具尚未連線", private)
+        self.assertNotIn("US$", private)
+
+    async def test_disconnected_document_tool_neither_confirms_success_nor_publishes(self):
+        h = self._harness()
+        h.jobs.result = JobResult("j", "failed", failure=("claude_unavailable", "document_tool"))
+        await _request_word(h)
+        _assert_unpublished(self, h)
+        self.assertFalse(h.orders.opened)
+        self.assertTrue(h.jobs.specs[0].requires_document_tool)
+        private = h.interaction.followup
+        self.assertIn("製檔工具尚未連線", "".join(text for text, _ in private.sent))
+        self.assertIn("未製作附件", private.msgs[0].edits[-1]["content"])
 
     async def test_a_failed_background_order_does_not_publish_the_answer(self):
         from test.test_askai_documents import _delivery

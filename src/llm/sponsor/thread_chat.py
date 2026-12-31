@@ -202,6 +202,8 @@ def failure_reason(kind: str, detail: Optional[str], *, model: Optional[str] = N
         return f"{provider} 的授權異常，暫時不能用"
     if detail == "model_not_found":
         return f"{provider} 目前不提供所選的模型"
+    if detail == "document_tool":
+        return "製檔工具尚未連線，請稍後再試"
     return None
 
 

@@ -530,6 +530,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
                                  [c.args[:2] for c in self.search.await_args_list])
                 self.assertEqual(2, len(self.jobs.specs))
                 for spec in self.jobs.specs:
+                    self.assertFalse(spec.requires_document_tool, "原生 Excel 不依賴 Hermes 的製檔工具")
                     self.assertIn("這週", spec.input)
                     self.assertIn("2026-12-28", spec.input)
                 prompt = self.request.await_args.args[3]

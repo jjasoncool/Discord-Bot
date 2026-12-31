@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import time
@@ -11,6 +12,8 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from utils.logger_config import configure_logging  # import 即套用 settings/logging.json
 from sys_settings.paths import LOGS_DIR
+from sys_settings.time_settings import TIME_SETTINGS
+from utils.media_probe import run_process
 from utils.utils import CONFIG_FILE, safe_send_interaction_message
 from utils.discord_members import guild_allowed, interaction_refusal, served_guilds
 from llm.sponsor.thread_chat import hand_to_sponsor
@@ -894,30 +897,72 @@ async def auto_start_notify_server(bot):
         logger.error(f"自動啟動 Notify Server 時發生錯誤: {e}", exc_info=True)
 
 
-async def auto_start_hermes_tools(bot):
-    """啟動給 Hermes 叫的工具端點（聊天搜尋、讀圖、做檔）；沒設 `HERMES_TOOLS_KEY` 就不開。"""
+async def auto_start_hermes_tools(bot, *, probes_only=False):
+    """先讓 Hermes 能重連，等 on_ready 準備好服務後再讓同一個端點接工作。"""
     try:
         if bot._shutdown_started:
             return  # 啟動沒幾秒就停機：收尾已經跳過這裡了，現在才開就沒人停
-        if getattr(bot, "_hermes_tools", None):
-            return  # on_ready 在重新連線時會再觸發
-        from llm.retrievers.chat_search import CHAT_SEARCH_TOOL
-        from llm.retrievers.images.tools import HERMES_READ_TOOL
-        from services.claude_documents import DOCUMENT_TOOL
-        from services.hermes_tools import HermesTools
+        tools = getattr(bot, "_hermes_tools", None)
+        if tools is None:
+            from llm.retrievers.chat_search import CHAT_SEARCH_TOOL
+            from llm.retrievers.images.tools import HERMES_READ_TOOL
+            from services.claude_documents import DOCUMENT_TOOL
+            from services.hermes_tools import HermesTools
 
-        tools = HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL])
-        if not await tools.start():
-            logger.info("沒設 HERMES_TOOLS_KEY，不開 Hermes 的 bot 工具端點")
-            return
-        bot._hermes_tools = tools
-        logger.info("✅ 已啟動 Hermes 的 bot 工具端點 (port %d)", tools.settings.tools_port)
+            tools = HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL])
+            if not await tools.start():
+                logger.info("沒設 HERMES_TOOLS_KEY，不開 Hermes 的 bot 工具端點")
+                return
+            bot._hermes_tools = tools
+            logger.info("Hermes 工具端點開始接受連線探測 (port %d)", tools.settings.tools_port)
+        if not probes_only:
+            tools.enable_calls()
+            logger.info("✅ 已啟動 Hermes 的 bot 工具端點 (port %d)", tools.settings.tools_port)
     except Exception as e:
         logger.error(f"啟動 Hermes 的 bot 工具端點時發生錯誤: {e}", exc_info=True)
 
 
-# 主函數
+async def _run_startup_gate() -> bool:
+    """測試會替換資料庫與金鑰，必須在獨立行程跑，主迴圈同時回應 MCP 探測。"""
+    logger.info("開始執行啟動檢查")
+    result = await run_process(
+        [sys.executable, "-m", "test.gate"], timeout=TIME_SETTINGS.startup_gate_timeout_seconds,
+        env={**os.environ, "APP_STARTUP_GATE": "1"}, capture_output=False,
+    )
+    return result.ok
+
+
+async def _run_bot(client, token, *, startup_gate):
+    """工具端點與 Discord 共用同一個事件迴圈。檢查失敗時只收掉提早開的端點。"""
+    if startup_gate:
+        passed = False
+        try:
+            await auto_start_hermes_tools(client, probes_only=True)
+            passed = await _run_startup_gate()
+        except Exception:
+            logger.exception("無法執行啟動檢查")
+        finally:
+            if not passed and (tools := getattr(client, "_hermes_tools", None)) is not None:
+                await tools.stop()
+        if not passed:
+            logger.error("啟動檢查未通過，停止啟動")
+            raise SystemExit(1)
+
+    async with client:
+        await client.start(token)
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--startup-gate", action="store_true", help="登入前在獨立行程執行啟動檢查")
+    args = parser.parse_args()
+
+    def run(token):
+        try:
+            asyncio.run(_run_bot(bot, token, startup_gate=args.startup_gate))
+        except KeyboardInterrupt:
+            pass  # asyncio.run 已取消主工作並等完收尾
+
     if not TOKEN or TOKEN == 'your_discord_token_here':
         logger.error("錯誤：找不到有效的 DISCORD_TOKEN 環境變數")
         logger.error("請確保您已正確設置 .env 文件中的 DISCORD_TOKEN")
@@ -933,14 +978,14 @@ def main():
             if new_token and new_token != 'your_discord_token_here':
                 logger.info("檢測到新的令牌，嘗試啟動機器人...")
                 try:
-                    bot.run(new_token, log_handler=None)
+                    run(new_token)
                     break  # 如果成功啟動，跳出循環
                 except Exception as e:
                     logger.error(f"啟動失敗: {str(e)}")
     else:
         try:
             logger.info("嘗試啟動 Discord 機器人...")
-            bot.run(TOKEN, log_handler=None)
+            run(TOKEN)
         except discord.errors.LoginFailure as e:
             logger.error(f"登錄失敗: {str(e)}")
             logger.error("請確保您提供了正確的 Discord 令牌")

@@ -1,4 +1,4 @@
-"""停機收尾（discord_bot.MyBot.close：docker stop 送 SIGINT 後由 discord.py 呼叫）。
+"""啟動與停機收尾（discord_bot._run_bot、MyBot.close）。
 
 守的底線：
   1. 順序：先把 raw 備份寫進資料庫 → 停掉爬蟲通知、Hermes 的工具端點、Telegram 轉發 → discord.py 的關閉（卸載 cog、斷語音、關 Discord 連線）
@@ -7,6 +7,7 @@
   2. Docker 只給 10 秒：每一步（包括 discord.py 的關閉）卡住、失敗都不擋後面，兩個資料庫一定會關；
      各步的時限加起來還留得下 asyncio.run 收尾的時間。第一次寫 raw 就逾時的話不再寫第二次（那批還在執行緒裡寫）。
   3. 只收尾一次：discord.py 之後再呼叫 close 時直接交給它，不重做一遍。
+  4. 啟動檢查期間只准探測，失敗或中斷不能登入 Discord，已開的工具端點也要收掉。
 
 不連 Discord：discord.py 的關閉與各個停止函式都換成假的，記錄被呼叫的順序；時限調成幾十毫秒。
 """
@@ -28,6 +29,7 @@ from discord.ext import commands  # noqa: E402
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 import discord_bot  # noqa: E402
 from music import player as music_player  # noqa: E402
+from utils.media_probe import ToolResult  # noqa: E402
 
 FULL_ORDER = ["raw", "notify", "hermes_tools", "relay", "discord", "tasks", "statedb", "marketdb", "raw"]
 
@@ -200,6 +202,70 @@ class HermesToolsStartTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL], made.call_args.args[0])
                 self.assertEqual(has_key, getattr(bot, "_hermes_tools", None) is endpoint)
                 self.assertEqual(1 if has_key else 2, made.call_count, "開了就不再開第二份")
+
+
+class StartupGateTests(unittest.IsolatedAsyncioTestCase):
+    """用假的子行程與 Discord 登入，核對探測、檢查及開放工作的先後。"""
+
+    def setUp(self):
+        self.client = mock.MagicMock(_shutdown_started=False, _hermes_tools=None, start=mock.AsyncMock())
+        self.tools = mock.Mock(start=mock.AsyncMock(return_value=True), stop=mock.AsyncMock())
+        self.tools.settings.tools_port = 5100
+        self.factory = self.enterContext(mock.patch("services.hermes_tools.HermesTools", return_value=self.tools))
+        self.gate = self.enterContext(mock.patch.object(discord_bot, "run_process"))
+
+    async def test_probe_before_gate_and_no_work_until_ready(self):
+        async def check(cmd, *, timeout, env, capture_output):
+            self.assertFalse(capture_output, "啟動檢查的結果要直接留在容器輸出")
+            self.tools.start.assert_awaited_once()
+            self.tools.enable_calls.assert_not_called()
+            self.client.start.assert_not_awaited()
+            self.assertEqual(cmd, [sys.executable, "-m", "test.gate"])
+            self.assertGreater(timeout, 0)
+            self.assertEqual(env["APP_STARTUP_GATE"], "1")
+            self.assertNotIn("APP_STARTUP_GATE", os.environ)
+            return ToolResult(0, b"", b"")
+
+        async def login(token):
+            self.gate.assert_awaited_once()
+            self.tools.enable_calls.assert_not_called()
+            await discord_bot.auto_start_hermes_tools(self.client)
+
+        self.gate.side_effect = check
+        self.client.start.side_effect = login
+        with mock.patch.dict(os.environ):
+            os.environ.pop("APP_STARTUP_GATE", None)
+            await discord_bot._run_bot(self.client, "test", startup_gate=True)
+        self.factory.assert_called_once()
+        self.tools.enable_calls.assert_called_once()
+        self.client.start.assert_awaited_once_with("test")
+
+    async def test_gate_failure_or_cancellation_releases_the_listener_without_login(self):
+        for outcome in (ToolResult(1, b"", b""), ToolResult(None, b"", b"", timed_out=True),
+                        OSError("無法執行檢查"), asyncio.CancelledError()):
+            with self.subTest(outcome=outcome):
+                self.client._hermes_tools = None
+                self.tools.reset_mock()
+                self.gate.side_effect = [outcome]
+                if isinstance(outcome, asyncio.CancelledError):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await discord_bot._run_bot(self.client, "test", startup_gate=True)
+                else:
+                    with self.assertRaises(SystemExit) as failed:
+                        await discord_bot._run_bot(self.client, "test", startup_gate=True)
+                    self.assertEqual(failed.exception.code, 1)
+                self.client.start.assert_not_awaited()
+                self.tools.enable_calls.assert_not_called()
+                self.tools.stop.assert_awaited_once()
+
+    async def test_without_tools_key_the_gate_still_runs(self):
+        self.tools.start.return_value = False
+        self.gate.return_value = ToolResult(0, b"", b"")
+        await discord_bot._run_bot(self.client, "test", startup_gate=True)
+        self.gate.assert_awaited_once()
+        self.client.start.assert_awaited_once_with("test")
+        self.tools.enable_calls.assert_not_called()
+        self.assertIsNone(self.client._hermes_tools)
 
 
 if __name__ == "__main__":

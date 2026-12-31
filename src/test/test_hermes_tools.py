@@ -1,7 +1,7 @@
 """bot 給 Hermes 叫的工具端點（`services/hermes_tools.py`）：聊天搜尋、讀圖、做檔經 MCP 交給 Hermes 的對話工作。
 
 守的底線：
-  - 沒帶或帶錯金鑰回 401；Host 不在名單上的擋掉
+  - 啟動中也驗金鑰與 Host，讓 Hermes 先取得工具清單；bot 就緒才領號碼牌，停機後不再領
   - 照號碼牌認是哪件工作、只跑那件自己的工具；認不到回一句、通知群主；兩件送一樣的呼叫請它換寫法、都不跑
   - 每次都在 Hermes 那邊逾時之前回去，也不跑過那件工作被叫停的時刻
   - 回給 Hermes 的一律是一般文字、不標錯誤：標成錯誤 Hermes 連幾次就停用整個條目
@@ -63,10 +63,12 @@ class HermesToolsBase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.now = [1000.0]
         self.jobs = RelayJobs(clock=lambda: self.now[0])
-        self.settings = HermesSettings(tools_key=KEY, tools_call_caps={"chat_search": 1.0, "read_images": 1.0},
-                                       tools_hermes_timeouts={"chat_search": 30.0, "read_images": 30.0},
+        declarations = [CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL]
+        names = [tool["function"]["name"] for tool in declarations]
+        self.settings = HermesSettings(tools_key=KEY, tools_call_caps=dict.fromkeys(names, 1.0),
+                                       tools_hermes_timeouts=dict.fromkeys(names, 30.0),
                                        tools_reply_margin_seconds=2.0)
-        self.tools = ht.HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL], settings=self.settings, jobs=self.jobs)
+        self.tools = ht.HermesTools(declarations, settings=self.settings, jobs=self.jobs)
         self.alerts = []
         patcher = mock.patch.object(ht.owner_alerts, "emit", lambda *a, **k: self.alerts.append(a))
         patcher.start()
@@ -85,6 +87,10 @@ class HermesToolsBase(unittest.IsolatedAsyncioTestCase):
 
 class CallTests(HermesToolsBase):
     """一次工具呼叫：照號碼牌認是哪件工作、只跑那件自己的工具；認不到、分不出、沒開、沒時間、出錯都回一句一般文字。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tools.enable_calls()
 
     async def test_a_ticketed_call_runs_only_that_jobs_tools(self):
         mine, other = _Runner("甲的結果"), _Runner("乙的結果")
@@ -205,10 +211,7 @@ class DocumentToolTests(HermesToolsBase):
 
     def setUp(self):
         super().setUp()
-        self.settings = HermesSettings(tools_key=KEY, tools_call_caps={"make_document": 1.0},
-                                       tools_hermes_timeouts={"make_document": 30.0}, tools_reply_margin_seconds=2.0)
-        self.tools = ht.HermesTools([CHAT_SEARCH_TOOL, HERMES_READ_TOOL, DOCUMENT_TOOL], settings=self.settings,
-                                    jobs=self.jobs)
+        self.tools.enable_calls()
 
     def doc_job(self, job_id="chat-a", runner=None):
         return self.job(job_id, runner=runner or _DocRunner(), names=("make_document",), log_queries=False)
@@ -318,18 +321,54 @@ class HttpTests(HermesToolsBase):
 
     async def test_the_key_and_the_host_are_checked(self):
         async with self.serving():
-            self.assertEqual(200, (await self.post_initialize()).status_code)
-            self.assertEqual(401, (await self.post_initialize(key=None)).status_code)
-            self.assertEqual(401, (await self.post_initialize(key="x" * 32)).status_code)
-            self.assertNotEqual(200, (await self.post_initialize(host="evil.example:5100")).status_code)
+            for ready in (False, True):
+                with self.subTest(ready=ready):
+                    if ready:
+                        self.tools.enable_calls()
+                    self.assertEqual(200, (await self.post_initialize()).status_code)
+                    self.assertEqual(401, (await self.post_initialize(key=None)).status_code)
+                    self.assertEqual(401, (await self.post_initialize(key="x" * 32)).status_code)
+                    self.assertNotEqual(200, (await self.post_initialize(host="evil.example:5100")).status_code)
 
-    async def test_the_tool_list_is_what_was_handed_in(self):
+    async def test_all_tools_are_visible_before_the_bot_is_ready(self):
         async with self.serving(), self.client() as client:
             listed = await client.list_tools()
-        self.assertEqual(["chat_search", "read_images"], [tool.name for tool in listed.tools])
+        self.assertEqual(["chat_search", "read_images", "make_document"], [tool.name for tool in listed.tools])
         self.assertEqual(CHAT_SEARCH_TOOL["function"]["parameters"], listed.tools[0].input_schema)
 
+    async def test_same_client_can_claim_a_document_only_once_after_startup(self):
+        """啟動時連到的 Hermes 會沿用這個用戶端，不能讓探測期間的呼叫搶走製檔單。"""
+        doc = self.job(runner=_DocRunner(), names=("make_document",), log_queries=False)
+        args = {"content_markdown": "# 表格", "title": "報表", "formats": ["docx"]}
+        self.ticket(doc, "make_document", args)
+        async with self.serving(), self.client() as client:
+            for name, params in (("chat_search", {"query": "活動"}), ("read_images", {"id": "ptt:1"}),
+                                 ("make_document", args)):
+                result = await client.call_tool(name, params)
+                self.assertFalse(result.is_error, name)
+                self.assertEqual(ht.STARTING, result.content[0].text, name)
+            self.assertEqual([], self.alerts)
+            self.assertEqual([], doc.tools.ran)
+            self.tools.enable_calls()
+            hit = await client.call_tool("make_document", args)
+            self.assertEqual(doc.tools.reply, hit.content[0].text)
+            with self.assertLogs(ht.logger, "WARNING"):
+                replay = await client.call_tool("make_document", args)
+            self.assertEqual(ht.NOT_DONE_DOCUMENT, replay.content[0].text)
+            self.assertEqual([("make_document", args)], doc.tools.ran)
+
+    async def test_stopping_disables_calls_even_with_a_valid_ticket(self):
+        job = self.job()
+        self.ticket(job)
+        self.tools.enable_calls()
+        await self.tools.stop()
+        self.tools.enable_calls()  # 停機時還在執行的 on_ready 可能晚一步才回來。
+        self.assertEqual(ht.STARTING, await self.tools.call("chat_search", {"query": "卡池"}))
+        self.assertEqual(1, len(job.tickets))
+        self.assertEqual([], job.tools.ran)
+
     async def test_every_result_is_plain_text(self):
+        self.tools.enable_calls()
         job = self.job(runner=_Runner('{"error": "工具自己回的錯"}'))
         self.ticket(job)
         async with self.serving(), self.client() as client:

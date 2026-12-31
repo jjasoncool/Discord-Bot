@@ -494,6 +494,7 @@ class AskaiToolSet:
     # 同一份文件的搜尋規劃、核對及最後開單共用一題的時間與對話預算。
     deadline: float | None = None
     authorize: Callable[[], Awaitable[bool]] | None = None
+    requires_document_tool: bool = False
 
 
 @dataclass(frozen=True)
@@ -1616,6 +1617,7 @@ class LLMCommands(commands.Cog):
         evidence = openai_outputs.DocumentEvidence()
         deadline = (time.monotonic() + HERMES_SETTINGS.chat_max_seconds
                     if plan.needs_search or plan.auto_search else None)
+        needs_confirmation = doc_tools is not None or plan.fmt == "pdf"
 
         async def confirm() -> tuple[openai_outputs.AttachmentTool, GenerateReplyResult | None]:
             runner = openai_outputs.AttachmentTool(
@@ -1680,13 +1682,14 @@ class LLMCommands(commands.Cog):
 
             evidence = await self._document_search(
                 plan, web, call, trace_id, cancel_event, deadline, permit_order, queries=queries,
+                requires_document_tool=needs_confirmation,
                 read_page=read_page if READ_WEBPAGE_TOOL in allowed else None)
             if evidence.error or not await permit_order():
                 return replace(stopped(evidence.error or "模型或權限已變更，已停止製檔。"),
                                clarify=askai and evidence.clarify)
             first = None
         # 查證後已有核對過的摘錄。資料齊全時直接做一份，避免另付一輪文字確認費。
-        if first is None and (doc_tools or plan.fmt == "pdf"):
+        if first is None and needs_confirmation:
             first = await confirm()
         private = notice_lines(call.notices, user.id)
         if evidence.excerpts and call.spent_usd:
@@ -1746,7 +1749,7 @@ class LLMCommands(commands.Cog):
         return delivery(public, [*private, *generated.private], file, reference=shared)
 
     async def _document_search(self, plan, web, call, trace_id, cancel_event, deadline, authorize, *,
-                               queries=None, read_page=None):
+                               requires_document_tool, queries=None, read_page=None):
         """規劃及核對沿用本人選的 Hermes 模型，這幾輪沒有任何模型可呼叫的工具或製檔權限。"""
         stopped = openai_outputs.DocumentSearchStopped
 
@@ -1754,7 +1757,8 @@ class LLMCommands(commands.Cog):
             if not await authorize():
                 raise stopped("查詢已取消或權限變更，未製檔。")
             result = await self.tool_reply(
-                AskaiToolSet("off", {}, hermes=True, deadline=deadline, authorize=authorize), question=plan.question,
+                AskaiToolSet("off", {}, hermes=True, deadline=deadline, authorize=authorize,
+                             requires_document_tool=requires_document_tool), question=plan.question,
                 claude=call, trace_id=trace_id, cancel_event=cancel_event, log_queries=False,
                 model=plan.model, system=system, prompt=prompt)
             if result is None:
@@ -1806,6 +1810,7 @@ class LLMCommands(commands.Cog):
         docs = askai_documents.document_round(interaction)
         private = []
         stopping = False
+        status = "這次未製作附件，沒有公開問答。"
         try:
             made = await self.create_output(
                 plan, user=interaction.user, guild=interaction.guild, docs=docs, trace_id=trace_id,
@@ -1819,13 +1824,16 @@ class LLMCommands(commands.Cog):
             if made.file:
                 await askai_documents.deliver_output(interaction, made.private, made.file,
                                                      reference=made.reference, publish=publish)
+                status = "附件已製作完成。"
             else:
                 private.extend(made.private)
                 if not (cancel_event and cancel_event.is_set()):
                     if docs.orders:
                         docs.finish(on_complete=publish)
+                        status = "正在製作，成功後會公開問答與成品。"
                     elif made.clarify and private and not interaction.is_expired() and await authorize():
                         await self._askai_clarify(interaction, plan, reference, private.pop())
+                        status = "等待你補充需求，目前尚未製作附件。"
         except asyncio.CancelledError:
             stopping = True
             raise
@@ -1840,8 +1848,7 @@ class LLMCommands(commands.Cog):
                     await _tell_askai_privately(interaction, private, trace_id)
                 if not (cancel_event and cancel_event.is_set()):
                     with contextlib.suppress(*DISCORD_IO_ERRORS):
-                        await thinking.edit(content="正在製作，成功後會公開問答與成品。" if docs.closed and docs.orders
-                                            else "本次要求已處理。", view=None)
+                        await thinking.edit(content=status, view=None)
 
     async def _handle_askai_request(
         self,
@@ -2415,6 +2422,7 @@ class LLMCommands(commands.Cog):
             max_output_tokens=claude.max_tokens, wrap_up_at=None, profile=HERMES_SETTINGS.chat_profile,
             model_options={"reasoning_effort": claude.effort}, poll_seconds=HERMES_SETTINGS.chat_poll_seconds,
             tools=plan.runner, tool_names=plan.tool_names, allowed_tools=plan.allowed, log_queries=log_queries,
+            requires_document_tool=tools.requires_document_tool or tools.documents is not None,
             authorize=tools.authorize)
         return spec, bundle
 

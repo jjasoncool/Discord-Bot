@@ -6,11 +6,12 @@
   （做檔工具的名字）、`sys_settings.hermes_settings`（金鑰、port、逾時）、`utils.owner_alerts`、`utils.background_tasks`、
   MCP 套件的低階 server、uvicorn。工具的宣告由呼叫端交進來（`discord_bot` 給聊天搜尋、讀圖與做檔的宣告）；工具本體是
   每件工作登記時帶的那組（`RelayJob.tools`，介面層照發問者建，見 `commands.llm_commands`）。
-  上層：`discord_bot`（連上 Discord 後 `start`、停機時 `stop`）。下層：MCP 套件、uvicorn。
+  上層：`discord_bot`（啟動檢查前開端點、連上 Discord 後才接工作）。下層：MCP 套件、uvicorn。
 
 介面：
 - `HermesTools(tools, settings=, jobs=)`：`tools` 是 OpenAI 格式的工具宣告，列工具清單時照這份。
   - `await start()` → 有沒有開（沒設 `HermesSettings.tools_key` 不開）；`await stop()`：停掉、放出 port。
+  - `enable_calls()`：bot 就緒後才開放執行。之前可驗證連線及列工具，呼叫不領取工作票。
   - `app()`：ASGI 程式（Bearer 金鑰的門＋MCP），每次叫都是新的一份（MCP 的 session 管理器一份只能跑一次）。
   - `await call(name, arguments)`：一次工具呼叫，回給 Hermes 的文字。
 
@@ -84,6 +85,7 @@ FAILED = "這次查不到。請就手上的資料回答。"
 #: 做檔不是查詢：沒開成（對不上、沒開、排太久、收單太久、出錯）時請它照實跟乾爹說，不是「就手上的資料回答」
 #: （那樣它會把整份內容貼進回答）
 NOT_DONE_DOCUMENT = "做檔服務這次沒回應，跟乾爹說晚點再請你做。"
+STARTING = "機器人啟動中，這次沒有執行工具。請稍後再試。"
 
 
 def _not_done(name: str, text: str) -> str:
@@ -146,6 +148,7 @@ class HermesTools:
         self._served: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
+        self._accepting_calls = False
 
     # ── MCP ──
     def _mcp(self) -> Server:
@@ -165,7 +168,14 @@ class HermesTools:
         return _BearerGate(inner, self.settings.tools_key)
 
     # ── 一次呼叫 ──
+    def enable_calls(self) -> None:
+        """連線可以提早恢復，工作要等 bot 的權限與服務都就緒。"""
+        if not self._stopping:
+            self._accepting_calls = True
+
     async def call(self, name: str, arguments: Any) -> str:
+        if not self._accepting_calls:
+            return STARTING
         args = arguments if isinstance(arguments, dict) else {}
         now = self.jobs.now()
         found = self.jobs.claim_tool_call(name, tool_args_key(args, self._string_params.get(name)),
@@ -248,10 +258,11 @@ class HermesTools:
 
     async def stop(self) -> None:
         """停掉端點、放出 port（最多等 `_STOP_WAIT_SECONDS`）；沒開過就什麼都不做。"""
+        self._accepting_calls = False
+        self._stopping = True
         task, self._task = self._task, None
         if task is None:
             return
-        self._stopping = True
         if self._server is not None:
             self._server.should_exit = True
         if self._served is not None:

@@ -570,6 +570,22 @@ class HermesProfileTests(HermesTestBase):
                          "對話 profile 的照授權表擋")
         self.assertEqual([{"tool": "chat_search"}], result.tool_calls)
 
+    async def test_document_preflight_registers_no_tool_grant(self):
+        """查證前要確認製檔工具在線，但這次模型不能藉此開單。"""
+        seen = []
+
+        def during():
+            job = self.jobs.get("chat-1")
+            if job is not None:
+                seen.append((job.requires_document_tool, job.allowed_tools))
+
+        self.hermes.statuses = ["running", "completed"]
+        self.hermes.on_poll = during
+        await self.chat_runner().run(self.spec(job_id="chat-1", profile="chat", requires_document_tool=True,
+                                              allowed_tools=frozenset()))
+        self.assertTrue(seen)
+        self.assertEqual({(True, frozenset())}, set(seen))
+
     async def test_default_profile_jobs_register_their_tools_to_be_enforced(self):
         """交辦研究、夜間走預設 profile：放行名單照樣登記，轉送端點照預設 profile 的規則擋（MCP 工具照授權表拿掉、
         內建工具只放行技能與待辦）。"""
