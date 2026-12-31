@@ -1,5 +1,4 @@
-"""GPU 獨佔閘門：同一時間只准一種工作佔顯示卡（對話、embedding、重排、產圖）；行程內用 asyncio.Lock、跨行程與跨容器用鎖檔、
-長工作用租約加心跳。
+"""GPU 獨佔閘門：對話、向量、重排與產圖共用優先佇列與跨行程鎖，長工作用租約加心跳。
 
 架構定位：技術層（llm/client），只依賴標準庫；不認得後端是哪家（鎖的是顯示卡，不是某個推論伺服器）。
   上層：LLMService（對話）、SafeLLMEmbedding 與聊天寫入（embedding）、HttpReranker（重排）、LlmProxy、產圖排程，
@@ -7,7 +6,8 @@
   下層：asyncio、fcntl。
 
 介面：
-- `gpu_exclusive(owner, lease_seconds)`／`stream_exclusive()`：async 區段，先拿行程內的鎖再拿鎖檔；`lease_seconds` 給長工作（產圖）開 watchdog。
+- `gpu_priority(level)`／`current_priority()`：設定與讀取這份工作的排隊順序。優先等級只影響等待者，不打斷持有者。
+- `gpu_exclusive(owner, lease_seconds)`／`stream_exclusive()`：async 區段，`lease_seconds` 給長工作（產圖）開 watchdog。
 - `gpu_exclusive_sync(max_wait_seconds)`：沒有 event loop 的同步程式（批次算向量、MCP）用。
 - `wait_at_most(gate, seconds)`：限時進入 async 閘門區段：等超過 `seconds` 丟 `GpuBusy`，進去之後跑多久不限。
 - `stream_busy()`／`current_owner()`／`imagegen_busy()`：有沒有人拿著、誰拿著。
@@ -23,15 +23,10 @@
 - 呼叫端拿著閘門時不可再呼叫會回頭要同一把鎖的東西（例：Hermes 會回打 bot 的 /v1）。
 
 例外與決策：
-- 為什麼要鎖：推論伺服器一次只算一個請求，對話串流中打進一個 embedding 會讓它把進行中的連線 reset、回「200＋network_error」，
-  bot 端誤判成沒有回答。行程內一把鎖、兩端對稱：embedding 一定等串流結束，反之亦然。/askai 內部檢索用的 embedding 在對話前
-  就做完、本來就序列，不掛這把鎖。
-- 為什麼還要鎖檔：asyncio.Lock 只管同一個行程；同一個容器另開的行程（手動抽查腳本、MCP）打模型時不會排隊，會跟插話、/askai
-  直接搶（跑歷史樣本的腳本曾讓插話等了 106 秒）。拿到行程內的鎖之後再拿 `fcntl.flock` 鎖檔：非阻塞嘗試加短暫輪詢，
-  等的途中被取消不會留下拿著鎖沒人放的執行緒；關檔就放鎖，行程當掉作業系統也會放；開不了鎖檔只在本行程排隊（記 warning）。
-  **輪流**：剛放掉鎖的行程下一次先讓一拍（比別人的輪詢間隔長），不然同一行程連續交棒是立刻的，別的行程永遠插不進去。
-  **等太久**：等別的行程超過 `_CROSS_PROCESS_WARN_S` 記 warning（之後每 5 分鐘再記），超過 `_CROSS_PROCESS_MAX_WAIT_S`
-  就不等、記 error 照常打模型——別的行程卡住時，bot 的 AI 不能整個靜默停擺。
+- 推論伺服器一次只算一個請求，對話串流中插進向量請求可能讓連線中斷。等到上限丟 GpuBusy，不能繞過鎖。
+- 同一行程、同一優先等級依到達順序。同步與非同步工作排同一隊，每次試鎖前重看隊首，等別的容器時仍可讓位。
+- 每個優先等級用共享鎖表示有人等。取得獨佔鎖後若還有更優先的等待者就讓出，關檔或行程退出自動解除。
+  同級跨行程靠剛放鎖的行程先讓一拍，避免連續取用。無法檢查鎖檔時停止請求並記錄錯誤。
 - 為什麼用租約、不用固定 timeout 也不用 checker task：短工作持鎖幾秒到幾分鐘不需要保護；長工作（產圖）卡死的話裸 Lock
   永遠不放，bot 的 LLM 功能會全部靜默死掉。固定 timeout 分不出「跑很久」和「卡死」；另開 checker 多一個會自己掛的元件、
   最後還是得去輪詢。所以持有者拿短期租約、每有可觀測的進展就 `renew()`（產圖本來就要輪詢進度，輪詢成功就是心跳）；
@@ -45,14 +40,44 @@ import contextlib
 import fcntl
 import logging
 import os
+import stat
+import threading
 import time
+from collections import deque
+from contextvars import ContextVar
+from enum import IntEnum
 
 
 logger = logging.getLogger(__name__)
 
-_GPU_LOCK = asyncio.Lock()
 
-#: 目前持有者標籤（"llm" / "imagegen"）。None ＝ 沒人持有。
+class Priority(IntEnum):
+    INTERACTIVE = 0
+    DIRECT = 1
+    AMBIENT = 2
+    BACKGROUND = 3
+
+
+_priority = ContextVar("gpu_priority", default=Priority.BACKGROUND)
+
+
+@contextlib.contextmanager
+def gpu_priority(level: Priority):
+    """設定這段工作及其子任務的排隊順序。離開或被取消都還原外層等級。"""
+    token = _priority.set(Priority(level))
+    try:
+        yield
+    finally:
+        _priority.reset(token)
+
+
+def current_priority() -> Priority:
+    return _priority.get()
+
+
+# 同步工作也可能從執行緒排隊。只在檢查隊首及非阻塞試鎖時持有這把鎖。
+_queue_lock = threading.Lock()
+_waiting: dict[Priority, deque[object]] = {level: deque() for level in Priority}
 _holder: str | None = None
 
 #: watchdog 的檢查間隔上限；租約剩餘時間比這短時會提早醒來。
@@ -75,9 +100,7 @@ _CROSS_PROCESS_YIELD_S = 2 * _CROSS_PROCESS_POLL_S
 _CROSS_PROCESS_WARN_S = 30.0
 _CROSS_PROCESS_MAX_WAIT_S = 15 * 60.0
 #: 本行程上次放掉鎖檔的時刻（monotonic）
-_last_release = 0.0
-#: 等滿上限放行後，這個時刻（monotonic）之前不再等鎖檔：不然每個呼叫都從頭等 15 分鐘，排在後面的要等 N 倍
-_skip_until = 0.0
+_last_release: float | None = None
 
 
 class GpuLease:
@@ -126,103 +149,142 @@ async def _watch_lease(lease: GpuLease, holder: asyncio.Task | None) -> None:
         await _async_sleep(min(remaining, _WATCHDOG_TICK_S))
 
 
-def _open_lock_file() -> int | None:
-    try:
-        return os.open(CROSS_PROCESS_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o666)
-    except OSError as exc:
-        logger.warning("開不了跨行程 GPU 鎖檔，只在本行程排隊：%s", exc)
-        return None
-
-
 class GpuBusy(TimeoutError):
-    """等 GPU 閘門超過呼叫端給的上限（`gpu_exclusive_sync(max_wait_seconds=…)`、`wait_at_most`）。
+    """排隊超過上限或無法確認 GPU 鎖可用。
 
     給「等不起」的呼叫用：互動式搜尋算一個問句向量只要零點幾秒，卻可能要等 bot 整段長回答（一兩分鐘）；
     等不到就放棄這一步、退回不用 GPU 的做法，比讓使用者乾等好。"""
 
 
-def _acquire_steps(fd: int, max_wait: float | None = None):
-    """拿鎖檔的等待流程（讓一拍、輪詢、等太久記 warning、超過上限就放行）。
-
-    寫成產生器：每次 yield 要睡幾秒，結束代表拿到鎖或放棄等待。async 版用 `asyncio.sleep`、同步版用
-    `time.sleep` 走同一套流程，規則只有這一份。`max_wait` 給了就是「等這麼久還拿不到就丟 GpuBusy」，
-    不走預設的「等滿上限照常打模型」。
-    """
-    global _skip_until
-    since_release = _clock() - _last_release
-    if since_release < _CROSS_PROCESS_YIELD_S:
-        yield _CROSS_PROCESS_YIELD_S - since_release
-    started = _clock()
-    next_warn = _CROSS_PROCESS_WARN_S
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            _skip_until = 0.0
-            return
-        except BlockingIOError:
-            if max_wait is None and _clock() < _skip_until:
-                return      # 剛等滿上限放行過：別的行程還卡著，這段時間不再等
-            waited = _clock() - started
-            if max_wait is not None:
-                # 給了上限的呼叫端（互動式查詢、批次重算）只會等到上限然後丟 GpuBusy，永遠不硬闖；
-                # 「等滿上限照常打模型」只給 bot 自己（沒給上限）用——它的 AI 不能因為別的行程卡住而整個停擺
-                if waited >= max_wait:
-                    raise GpuBusy(f"GPU 被別的工作佔著，等了 {waited:.0f} 秒還沒輪到") from None   # 鎖檔的 BlockingIOError 不是原因，只是現象
-            elif waited >= _CROSS_PROCESS_MAX_WAIT_S:
-                logger.error("等別的行程放 GPU 鎖檔超過 %d 秒，不等了、照常打模型（接下來 %d 秒都不等）（%s）",
-                             _CROSS_PROCESS_MAX_WAIT_S, _CROSS_PROCESS_MAX_WAIT_S, CROSS_PROCESS_LOCK_PATH)
-                _skip_until = _clock() + _CROSS_PROCESS_MAX_WAIT_S
-                return
-            if waited >= next_warn:
-                logger.warning("別的行程佔著 GPU（鎖檔 %s），已等 %d 秒", CROSS_PROCESS_LOCK_PATH, waited)
-                next_warn += 300
-            yield _CROSS_PROCESS_POLL_S
-
-
-def _release(fd: int) -> None:
-    global _last_release
-    os.close(fd)
-    _last_release = _clock()
-
-
-@contextlib.asynccontextmanager
-async def _cross_process_lock():
-    """拿鎖檔（別的行程拿著就輪詢等）；離開時關檔放鎖。開不了鎖檔就只在本行程排隊。"""
-    fd = _open_lock_file()
-    if fd is None:
-        yield
-        return
+@contextlib.contextmanager
+def _lock_io():
+    """只攔鎖檔操作的錯誤，持有者本身的錯誤照原樣交回。"""
     try:
-        for delay in _acquire_steps(fd):
-            await _async_sleep(delay)
         yield
+    except OSError as exc:
+        logger.error("GPU 鎖檔無法使用，已停止本次請求（%s）：%s", CROSS_PROCESS_LOCK_PATH, exc)
+        raise GpuBusy("無法確認顯示卡是否空閒，請檢查共用鎖檔") from exc
+
+
+@contextlib.contextmanager
+def _lock_file(path: str, *, create: bool = True):
+    """各容器只需讀取。新檔確保其他 UID 可讀，既有檔案的內容及權限都不動。"""
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    created = False
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if not create:
+            raise
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+            created = True
+        except FileExistsError:
+            fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"鎖檔不是一般檔案：{path}")
+        if created:
+            os.fchmod(fd, 0o644)
+        yield fd
     finally:
-        _release(fd)
+        os.close(fd)
+
+
+def _try_lock(fd: int, mode: int) -> bool:
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def _marker_path(level: Priority) -> str:
+    return f"{CROSS_PROCESS_LOCK_PATH}.waiting-{level.name.lower()}"
+
+
+def _try_gpu(fd: int, level: Priority, *, probe: bool = False) -> bool:
+    """先拿主鎖再探測高一級以上的等候者，避免低優先工作趁前景等主鎖的兩次輪詢間插隊。"""
+    if not _try_lock(fd, fcntl.LOCK_EX):
+        return False
+    for higher in Priority:
+        if higher >= level:
+            break
+        try:
+            with _lock_file(_marker_path(higher), create=False) as marker:
+                # 面板只查鎖檔能否讀取，不能把自己的等待者算成其他行程的持有者。
+                if not probe and not _try_lock(marker, fcntl.LOCK_EX):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    return False
+        except FileNotFoundError:
+            continue
+    return True
+
+
+def _acquire_steps(ticket: object, owner: str, level: Priority, fd: int, marker: int | None,
+                   max_wait: float | None):
+    """同步與非同步共用一次試鎖和等待上限，呼叫端只負責依序睡過每次 yield 的秒數。"""
+    global _holder
+    started = _clock()
+    deadline = started + (_CROSS_PROCESS_MAX_WAIT_S if max_wait is None else max_wait)
+    next_warn = started + _CROSS_PROCESS_WARN_S
+    announced = marker is None
+    first = True
+    while True:
+        now = _clock()
+        if not first and now >= deadline:
+            raise GpuBusy(f"GPU 被別的工作佔著，等了 {now - started:.1f} 秒還沒輪到")
+        first = False
+        with _lock_io(), _queue_lock:
+            if not announced and marker is not None:
+                # 另一行程正探測這個檔案時不能卡住 event loop。
+                announced = _try_lock(marker, fcntl.LOCK_SH)
+            if announced and _holder is None and next(q[0] for q in _waiting.values() if q) is ticket:
+                yielding = _last_release is not None and 0 <= now - _last_release < _CROSS_PROCESS_YIELD_S
+                if not yielding and _try_gpu(fd, level):
+                    _waiting[level].popleft()
+                    _holder = owner
+                    return
+        if now >= next_warn:
+            logger.warning("GPU 排隊等候中（%s，%s），已等 %d 秒", owner, level.name, now - started)
+            next_warn += 300
+        yield min(_CROSS_PROCESS_POLL_S, max(0.0, deadline - now))
+
+
+@contextlib.contextmanager
+def _queued(owner: str, max_wait: float | None = None):
+    """從排隊到工作結束持有檔案描述子。取消也會撤回本行程的排隊位置及跨行程的優先標記。"""
+    global _holder, _last_release
+    level = current_priority()
+    ticket = object()
+    with contextlib.ExitStack() as files:
+        with _lock_io():
+            fd = files.enter_context(_lock_file(CROSS_PROCESS_LOCK_PATH))
+            # 沒有更低的等級需要對背景工作讓位。
+            marker = None if level == Priority.BACKGROUND else files.enter_context(_lock_file(_marker_path(level)))
+        with _queue_lock:
+            _waiting[level].append(ticket)
+        try:
+            yield _acquire_steps(ticket, owner, level, fd, marker, max_wait)
+        finally:
+            with _queue_lock:
+                if ticket in _waiting[level]:
+                    _waiting[level].remove(ticket)
+                else:
+                    _holder = None
+                    _last_release = _clock()
 
 
 @contextlib.contextmanager
 def gpu_exclusive_sync(max_wait_seconds: float | None = None):
-    """同步程式用的 GPU 閘門：只拿跨行程鎖檔，和 bot 的 `stream_exclusive` 排同一個隊。
+    """同步批次及搜尋用，與非同步工作排同一隊。可指定排隊上限，逾時丟 GpuBusy。
 
-    `max_wait_seconds`：最多等幾秒，等不到丟 `GpuBusy`（互動式查詢用）；None＝照預設規則一直等（批次工作用）。
-
-    給同一個容器另開、沒有 event loop 的行程用（情報搜尋的批次算向量、MCP 搜尋算問句向量）：
-    那些行程裡沒有別的 GPU 使用者，行程內的 asyncio 鎖用不到，跨行程鎖檔才是重點——
-    10-08 曾在批次 embedding 與 bot 的長回答同時跑時發生顯示卡斷線。
-
-    ⚠️ 不要在 bot 行程裡、`stream_exclusive` 區段內呼叫：同一個行程開兩個檔案描述子搶同一把鎖檔
-    也會互相擋，要等到放行上限才過得去。
+    不在 event loop 執行緒或已拿著閘門的區段內使用，避免擋住持有者釋放閘門。
     """
-    fd = _open_lock_file()
-    if fd is None:
-        yield
-        return
-    try:
-        for delay in _acquire_steps(fd, max_wait_seconds):
+    with _queued("sync", max_wait_seconds) as steps:
+        for delay in steps:
             time.sleep(delay)
         yield
-    finally:
-        _release(fd)
 
 
 @contextlib.asynccontextmanager
@@ -240,9 +302,9 @@ async def gpu_exclusive(owner: str = "llm", lease_seconds: float | None = None):
     ⚠️ **不可重入**：區段內不要再呼叫任何會取用本閘門的東西（例如 `chat_raw`），
     會死鎖。要在區段內打後端就直接用 `LlmHttpClient`。
     """
-    global _holder
-    async with _GPU_LOCK, _cross_process_lock():
-        _holder = owner
+    with _queued(owner) as steps:
+        for delay in steps:
+            await _async_sleep(delay)
         lease = GpuLease(owner, lease_seconds)
         watchdog = (
             asyncio.create_task(_watch_lease(lease, asyncio.current_task()))
@@ -256,7 +318,6 @@ async def gpu_exclusive(owner: str = "llm", lease_seconds: float | None = None):
                 # 只 cancel 不 await：這裡本身可能正在被取消，await 會立刻再拋
                 # CancelledError，反而跳過後面的 _holder 清理。
                 watchdog.cancel()
-            _holder = None
 
 
 @contextlib.asynccontextmanager
@@ -270,6 +331,8 @@ async def wait_at_most(gate: contextlib.AbstractAsyncContextManager, seconds: fl
         try:
             async with asyncio.timeout(seconds):
                 entered = await stack.enter_async_context(gate)
+        except GpuBusy:
+            raise
         except TimeoutError as exc:
             raise GpuBusy(f"等 GPU 閘門超過 {seconds:g} 秒") from exc
         yield entered
@@ -288,22 +351,16 @@ async def stream_exclusive():
 
 
 def cross_process_status() -> dict[str, object]:
-    """閘門現況（狀態面板用）：本行程誰拿著、鎖檔是不是別的行程拿著（本行程拿著時查不出來，回 None）、
-    等滿上限硬闖還剩幾秒。只試拿不等，毫秒級。"""
-    status: dict[str, object] = {"holder": _holder, "locked_here": _GPU_LOCK.locked(),
-                              "other_process": None, "skip_remaining_s": max(0.0, _skip_until - _clock())}
+    """只試拿不等。自己持有或無法開啟鎖檔時，無法判定其他行程的狀態。"""
+    holder = _holder
+    status: dict[str, object] = {"holder": holder, "locked_here": holder is not None, "other_process": None}
     if status["locked_here"]:
         return status      # 自己拿著鎖檔時再開一個 fd 也會被擋，分不出是不是別人
-    fd = _open_lock_file()
-    if fd is None:
-        return status
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        status["other_process"] = False
-    except BlockingIOError:
-        status["other_process"] = True
-    finally:
-        os.close(fd)   # 關檔就放鎖
+        with _lock_io(), _lock_file(CROSS_PROCESS_LOCK_PATH) as fd:
+            status["other_process"] = not _try_gpu(fd, Priority.BACKGROUND, probe=True)
+    except GpuBusy:
+        pass
     return status
 
 
@@ -312,11 +369,12 @@ def stream_busy() -> bool:
 
     供背景插話（功能二）判斷「現在有人在用」→ 讓位、不硬擠。
     """
-    return _GPU_LOCK.locked()
+    with _queue_lock:
+        return _holder is not None or any(_waiting.values())
 
 
 def current_owner() -> str | None:
-    """目前是誰佔著 GPU（"llm" / "imagegen"）；沒人持有回 None。"""
+    """目前是誰佔著 GPU。沒人持有回 None。"""
     return _holder
 
 

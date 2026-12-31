@@ -639,13 +639,13 @@ class KindTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NOTIFY_SEARCH_RELAY_KEY", result.text, "群主看得出是金鑰沒設")
 
     def test_gpu_lock_levels(self):
-        # 沒人拿、bot 自己用＝綠；別的行程拿著、產圖佔著＝黃；別的行程佔滿 15 分鐘、bot 改成不等直接打（skip_remaining_s）＝紅
+        # 能排隊就不用報錯。開不了鎖檔時無法和其他行程互斥，必須提醒群主。
         cases = [
-            ({"holder": None, "locked_here": False, "other_process": False, "skip_remaining_s": 0.0}, "ok"),
-            ({"holder": "llm", "locked_here": True, "other_process": None, "skip_remaining_s": 0.0}, "ok"),
-            ({"holder": None, "locked_here": False, "other_process": True, "skip_remaining_s": 0.0}, "watch"),
-            ({"holder": "imagegen", "locked_here": True, "other_process": None, "skip_remaining_s": 0.0}, "watch"),
-            ({"holder": None, "locked_here": False, "other_process": True, "skip_remaining_s": 500.0}, "alert"),
+            ({"holder": None, "locked_here": False, "other_process": False}, "ok"),
+            ({"holder": "llm", "locked_here": True, "other_process": None}, "ok"),
+            ({"holder": None, "locked_here": False, "other_process": True}, "watch"),
+            ({"holder": "imagegen", "locked_here": True, "other_process": None}, "watch"),
+            ({"holder": None, "locked_here": False, "other_process": None}, "alert"),
         ]
         for state, level in cases:
             with mock.patch.object(admin_status.gpu_gate, "cross_process_status", return_value=state):

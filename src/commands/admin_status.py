@@ -383,9 +383,8 @@ async def web_search_retest(bot, key: str) -> RetestResult:
 
 def gpu_lock_status(bot) -> Status:
     state = gpu_gate.cross_process_status()
-    if state["skip_remaining_s"] > 0:
-        return Status("alert", f"別的行程佔著鎖檔超過 15 分鐘，bot 現在不等、直接打模型（還有 {int(state['skip_remaining_s'] // 60)} 分鐘）；"
-                               "看看 search-mcp 的批次或手動腳本有沒有卡住")
+    if not state["locked_here"] and state["other_process"] is None:
+        return Status("alert", "無法開啟顯示卡鎖檔，請檢查共用目錄與權限。")
     if state["holder"] == "imagegen":
         return Status("watch", "產圖佔著顯示卡（會拿幾十分鐘）")
     if state["other_process"]:

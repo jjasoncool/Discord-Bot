@@ -13,8 +13,8 @@
 
 規則：
 - 送去算的字串就是 `text` 欄原樣：不 strip、不正規化、不加任何前綴，才和寫入端同一個向量空間。
-- 每批拿跨行程 GPU 閘門（`gpu_exclusive_sync(max_wait_seconds=…)`），等不到就睡一陣再試、永遠不硬闖（閘門預設不給
-  上限時等滿一段時間會照常打模型，那會和 bot 同時用顯示卡）；放鎖後讓一拍（`pause`），bot 的 /askai 與插話排在前面。
+- 每批拿跨行程 GPU 閘門（`gpu_exclusive_sync(max_wait_seconds=…)`），等不到就睡一陣再試。
+  放鎖後讓一拍（`pause`），bot 的 /askai 與插話排在前面。
   04:00～07:30 維護時段不跑，等到結束再繼續。
 - keyset 分頁（照 id 由新到舊）、每批 commit；中斷了再跑會接著做（還是 NULL 的列）。
 - 後端連不上（`is_unreachable`）：整批連不上先用一則探一次，探也連不上才停（整批逾時可能只是這批太長）；

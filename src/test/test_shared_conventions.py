@@ -2272,6 +2272,12 @@ RULES = [
         allowed={"utils/safe_fetch.py", "utils/link_fix.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(
+        name="顯示卡排程與跨行程等待標記",
+        finder=_string_mentions("LEMONADE_GPU_LOCK_PATH", "lemonade_gpu.lock", "gpu_priority"),
+        canonical="llm.client.gpu_gate.gpu_priority(Priority) 與 gpu_exclusive",
+        allowed={"llm/client/gpu_gate.py"},
+    ),
+    Rule(
         name="半夜的批次讓路給前景（等到前景沒在用模型；等太久照常進行）",
         finder=_find_hand_rolled_foreground_waits,
         canonical="llm.client.gpu_gate.yield_to_foreground(label, grace_seconds=)",
