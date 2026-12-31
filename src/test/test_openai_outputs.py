@@ -331,6 +331,35 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.cog.llm_service.calls)
         self.assertTrue(self.interaction.followup.send.await_args.kwargs["ephemeral"])
 
+    async def test_image_search_cannot_order_until_confirmed_and_still_authorized(self):
+        from test.test_openai_images import _picture
+
+        prompt = "參考網路上的臺灣藍鵲畫一張插畫"
+        pending = outputs.plan_output(prompt, SOL, _decision("image", encoding="png", search=True))
+        self.assertTrue(pending.find_images)
+        self.assertFalse(pending.needs_search)
+        options = dict(user=self.member, guild=self.interaction.guild, docs=desk.document_round(self.interaction),
+                       trace_id="t", ref="r", feature="askai_premium", limit=100000,
+                       authorize=mock.AsyncMock(return_value=True))
+        prepared = openai_images.SelectedReference(_picture((100, 80), fmt="JPEG"), True)
+        confirmed = outputs.OutputPlan(prompt, SOL, "image", with_reference=True)
+        with mock.patch.object(outputs, "_request", return_value=outputs.GeneratedOutput(
+                usage.UsagePart(SOL, 25), b"image", "done.png")) as send:
+            self.switch.return_value = self.current.model_copy(update={"askai_web_search_mode": "off"})
+            await self.cog.create_output(pending, **options)
+            await self.cog.create_output(confirmed, reference=prepared, **options)
+            self.ledger.areserve.assert_not_awaited()
+            send.assert_not_awaited()
+            self.switch.return_value = self.current.model_copy(update={"askai_web_search_mode": "tool"})
+            result = await self.cog.create_output(confirmed, reference=prepared, **options)
+            self.assertIsNotNone(result.file, result.private)
+            self.assertEqual(self.image.estimate(prompt, with_reference=True), self.ledger.areserve.await_args.args[1])
+            self.ledger.areserve.assert_awaited_once()
+            send.assert_awaited_once()
+            self.assertEqual(prepared.data, send.await_args.kwargs["reference"])
+            self.assertEqual(prompt, send.await_args.args[3])
+            self.assertFalse(self.jobs.specs)
+
     async def test_changed_reference_is_rechecked_before_download_and_payment(self):
         image = SimpleNamespace(filename="cat.png", url="https://cdn.discordapp.com/attachments/1/2/cat.png")
         self.classify.return_value = _decision("edit", encoding="png")

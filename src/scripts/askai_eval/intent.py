@@ -6,7 +6,7 @@
 - 在 /app 執行 python -m scripts.askai_eval.intent --cases 題庫名 --label 報告名
   加 --dry-run 只驗題庫，不呼叫模型。題庫在 private，結果在 reports。
   加 --check-first 先讓模型列出缺件，再於同一輪分類，對照直接分類的誤判。
-  加 --cascade 測正式分流，僅在準備製作時複核。報告保留每輪原始判斷與用量。
+  加 --cascade 測正式分流，製作或搜圖時複核。報告保留每輪原始判斷與用量。
 """
 from __future__ import annotations
 

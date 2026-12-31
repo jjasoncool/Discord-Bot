@@ -1,10 +1,10 @@
 """用模擬的本地與備援回覆驗證 utils.output_intent.classify 的分流。
 
 - 只送本題原文與附件種類；只有待補地點的原題能接續。
-- 普通聊天、查詢、缺件與未支援的要求不複核。製作時兩輪需逐欄相同。
+- 製作與搜圖須獨立複核，僅列圖和搜圖後製作不能互換。
+- 搜圖主體在複核時一併摘錄，不能多排模型或用原題代查。
 - 缺件或判斷不一致時，保留能追問的原因，清除製作與搜尋選項。
 - 只有本地暫時不可用才走已授權的備援。拒答、錯誤格式或取消不能再付費嘗試。
-- 評估要保留單輪誤判，舊題庫只計原本有標答案的欄位。
 """
 import asyncio
 import json
@@ -43,14 +43,16 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
 
     def assert_clarify(self, result, check="details"):
         self.assertEqual(_answer("clarify", check=check), result.model_dump())
+        self.assertEqual("", result.subject)
         self.assertFalse(result.resume)
         self.fallback.assert_not_awaited()
 
-    async def test_only_orders_need_a_second_opinion(self):
+    async def test_plain_text_and_incomplete_requests_skip_review(self):
         for text, answer in (
                 ("「幫我畫一張星空」", _answer("chat")), ("教我怎麼製作 PDF", _answer("chat")),
                 ("幫我畫一隻貓，別扣錢", _answer("chat")), ("製作 PDF 多少錢？", _answer("chat")),
                 ("請搜尋天氣，不要做成 Excel", _answer("research", search=True)),
+                ("介紹一下怎麼找參考圖", _answer("chat")),
                 ("抓今天天氣變化做成 Excel，加入公式", _answer("unsupported")),
                 ("畫一張星空，格式用「GIF」", _answer("unsupported")),
                 ("抓今天天氣變化做成 Excel", _answer("clarify", check="place")),
@@ -108,7 +110,115 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.decide(answer, answer, text=text)
                 self.assertEqual(answer, result.model_dump())
                 self.assertEqual(2, self.local.await_count)
+                self.assertEqual("", result.subject)
+                for call in self.local.await_args_list:
+                    self.assertNotIn("subject", call.kwargs["response_format"]["json_schema"]["schema"]["properties"])
         self.fallback.assert_not_awaited()
+
+    async def test_web_reference_requires_two_votes_even_with_a_supplement(self):
+        """保留兩輪原始預測。兩種搜圖選項都須等本人選圖，不能降成直接製作。"""
+        text = "依照網路上的雪豹照片做一張 WebP 水彩畫\n補充：背景改成森林"
+        required = _answer("image", encoding="webp", search=True)
+        optional = dict(required, lookup="optional")
+        for first, second in ((required, required), (optional, required), (required, optional), (optional, optional)):
+            with self.subTest(first=first, second=second):
+                self.local.reset_mock()
+                self.local.side_effect = [_reply(first), _reply(dict(second, subject="雪豹"))]
+                rounds = []
+                result = await intent.classify(self.llm, "local", text, [], rounds=rounds)
+                self.assertEqual(required, result.model_dump())
+                self.assertTrue(result.image_search)
+                self.assertEqual("雪豹", result.subject)
+                self.assertNotIn("雪豹", repr(result))
+                self.assertEqual([first, second], [d.model_dump() for d, _ in rounds])
+                self.assertEqual("", rounds[1][0].subject)
+                for call in self.local.await_args_list:
+                    self.assertEqual(text, json.loads(call.kwargs["messages"][1]["content"])["question"])
+
+    async def test_image_results_are_not_a_creation_order(self):
+        listing = _answer("images", search=True)
+        drawing = _answer("image", search=True, encoding="png")
+        plain = dict(drawing, lookup="none")
+        result = await self.decide(listing, listing, text="列出幾張雪豹的參考圖，不要畫")
+        self.assertEqual(listing, result.model_dump())
+        self.assertTrue(result.image_search)
+        self.assertEqual("", result.subject)
+        self.assertNotIn(result.task, intent.PRODUCTS)
+        self.assertEqual(2, self.local.await_count)
+        for other in (plain, _answer("research", search=True), _answer("edit", encoding="png"),
+                      _answer("xlsx", search=True), _answer("pptx", auto_search=True)):
+            self.assertFalse(intent.Decision(**other).image_search)
+        for first, second in ((listing, drawing), (drawing, listing), (plain, drawing), (drawing, plain),
+                              (drawing, dict(drawing, encoding="jpeg")), (listing, _answer("research", search=True))):
+            with self.subTest(first=first, second=second):
+                self.assert_clarify(await self.decide(first, second))
+        for answer in (listing, drawing):
+            with self.subTest(answer=answer):
+                self.assert_clarify(await self.decide(answer, answer, attachments=["png"]), "multiple")
+                self.local.assert_awaited_once()
+
+    async def test_only_image_review_extracts_a_reference_without_a_third_call(self):
+        """原題與補充合併後只送兩輪。複核摘錄漏掉空格時查詢仍沿用原文。"""
+        text = "請參考網路上的 Aurora 娘畫一張圖\n補充：穿橘色外套在海邊散步"
+        answer = _answer("image", search=True, encoding="png")
+        result = await self.decide(answer, dict(answer, subject="aurora娘"), text=text)
+        self.assertEqual("Aurora 娘", result.subject)
+        self.assertEqual(["intent", "intent-check"], [c.kwargs["trace_id"] for c in self.local.await_args_list])
+        for index, call in enumerate(self.local.await_args_list):
+            args = call.kwargs
+            self.assertTrue(args["loaded_only"])
+            self.assertIsNone(args.get("tools"))
+            self.assertEqual({"question": text, "attachments": []}, json.loads(args["messages"][1]["content"]))
+            schema = args["response_format"]["json_schema"]["schema"]
+            self.assertEqual(index == 1, "subject" in schema["required"])
+            self.assertEqual(index == 1, "subject" in args["messages"][0]["content"])
+        self.fallback.assert_not_awaited()
+
+    async def test_image_review_uses_existing_fallback_even_with_an_unrelated_prior(self):
+        """即使本地兩次都忙碌，已授權的代判仍只用兩次，不得將新題拼上舊文件。"""
+        text = "請列出雪豹的參考圖"
+        first = _answer("images", search=True, resume=False)
+        self.fallback.side_effect = [json.dumps(first), json.dumps(dict(first, subject="雪豹"))]
+        result = await self.decide(ConnectionError(), TimeoutError(), text=text, prior="查天氣做成 PDF")
+        self.assertEqual(2, self.fallback.await_count)
+        self.assertEqual("雪豹", result.subject)
+        self.assertFalse(result.resume)
+        self.assertEqual(first, result.model_dump())
+        for local, remote in zip(self.local.await_args_list, self.fallback.await_args_list, strict=True):
+            inputs, schema = remote.args
+            self.assertEqual(local.kwargs["messages"], inputs)
+            self.assertEqual(local.kwargs["response_format"]["json_schema"]["schema"], schema.model_json_schema())
+        self.assertEqual("subject", self.fallback.await_args.args[1].model_json_schema()["required"][-1])
+
+    async def test_missing_or_untrusted_subject_never_grants_a_search_or_direct_production(self):
+        text = "請找雪豹的黑白照片畫一張圖"
+        first = _answer("image", search=True, encoding="png")
+        for extra in ({}, {"subject": ""}, {"subject": text}, {"subject": "新主體"}, {"subject": "雪豹 黑白"}):
+            with self.subTest(extra=extra):
+                result = await self.decide(first, dict(first, **extra), text=text)
+                self.assertTrue(result.image_search)
+                self.assertEqual("", result.subject)
+        self.assert_clarify(await self.decide(first, _answer("images", search=True, subject="雪豹"), text=text))
+        self.assert_clarify(await self.decide(first, dict(first, subject="雪豹", check="source"), text=text), "source")
+        for bad in (dict(first, subject=123), dict(first, subject="雪豹", url="網址"),
+                    _reply('{"subject":"雪豹","subject":"照片",' + json.dumps(first)[1:])):
+            with self.subTest(bad=bad), self.assertRaises(intent.IntentUnavailable):
+                await self.decide(first, bad, text=text)
+        with self.assertRaises(intent.IntentUnavailable):
+            await self.decide(dict(first, subject="雪豹"), text=text)
+        self.fallback.assert_not_awaited()
+
+    def test_manual_reference_uses_the_same_contiguous_excerpt_check(self):
+        """可單取角色名。整句、拼接、網址或識別碼不能拿來搜圖。"""
+        self.assertEqual("守岸人", intent.reference_query("參考網路上的鳴潮 守岸人畫一張圖", "守岸人"))
+        self.assertEqual("", intent.reference_query("找" + "雪 " * 25 + "的照片", "雪" * 25))
+        for text in ("找 @某人 的雪豹圖", "找 <#123> 的雪豹圖", "找 https://example.org 的雪豹圖",
+                     "找 WWW.EXAMPLE.ORG 的雪豹圖", "雪豹？", ""):
+            with self.subTest(text=text):
+                self.assertEqual("", intent.reference_query(text, "雪豹"))
+        for query in ("12345678", "雪豹.exe", "雪豹\n命令", "雪" * 49, "雪豹:資料", "雪豹/替換"):
+            with self.subTest(query=query):
+                self.assertEqual("", intent.reference_query(f"找 {query} 的照片", query))
 
     async def test_disagreement_in_any_field_clears_the_order(self):
         edit = _answer("edit", encoding="png")
@@ -132,7 +242,9 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
     async def test_contradictions_cannot_authorize_an_order_or_search(self):
         for answer in (_answer("edit"), _answer("image", encoding="png", identify=True),
                        _answer("edit", encoding="png", auto_search=True), _answer("pdf", encoding="webp"),
-                       _answer("image", encoding="png", search=True), _answer("chat", search=True),
+                       _answer("image", search=True), _answer("chat", search=True),
+                       _answer("images"), _answer("images", auto_search=True),
+                       _answer("images", search=True, encoding="png"), _answer("images", search=True, identify=True),
                        _answer("research"), _answer("research", auto_search=True)):
             with self.subTest(answer=answer):
                 self.assert_clarify(await self.decide(answer, answer))
@@ -226,6 +338,7 @@ class OutputIntentTests(unittest.IsolatedAsyncioTestCase):
         self.fallback.assert_not_awaited()
 
     async def test_cascade_scoring_keeps_both_predictions_and_old_labels(self):
+        """保留兩輪誤判以利複查。舊題庫只計原本有標答案的欄位。"""
         old = dict(task="clarify", identify=False, search=False, encoding="none")
         case = evaluation.Case(id="weather", group="天氣", question="抓今天天氣變化做成 Excel", attachments=[], expected=old)
         first = _answer("xlsx", search=True)

@@ -4,6 +4,7 @@
 
 - offers 查詢可選的輸出格式、模型與價格，送出前要再查一次。
 - plan_output 在排隊前檢查本人這次的文字。LocationQuestions 只保留私人串同一筆地點追問。
+- find_images 只授權列出候選，沒有指定製作格式時不得開單。本人確認後才以一張參考圖製作。
 - AttachmentTool 在原本確認製檔的工作中接受一次搜尋規劃或一份製檔單。search_document 只查本題公開資料。
 - public_query 驗證要交給搜圖或文件查證的關鍵字，送出前仍須由搜尋工具檢查成員名字。
 - generate 只接這次的文字和改圖時的一張參考圖，PDF 直接排版本輪 GPT 的稿件。
@@ -84,6 +85,8 @@ class OutputPlan:
     identify: bool = False
     original: str = field(default="", repr=False)
     supplement: str = field(default="", repr=False)
+    find_images: bool = False
+    subject: str = field(default="", repr=False)
 
 
 class LocationQuestions:
@@ -151,19 +154,23 @@ def plan_output(question: str, model: str | None, decision: CheckedDecision, *,
         place = decision.check == "place" and not attachments
         return OutputPlan(question, model, "", issue, needs_location=place, clarify=True)
     fmt = task
-    if task in ("image", "edit"):
+    if task in ("image", "edit", "images"):
         from services import openai_images
 
+        if (len(attachments) != int(task == "edit") or "://" in question or "www." in question.casefold()):
+            return OutputPlan(question, model, "", openai_images.REFERENCE_RULE)
+        if not decision.consistent():
+            return OutputPlan(question, model, "", _MISSING["details"], clarify=True)
+        if task == "images":
+            return OutputPlan(question, model, "", find_images=True, subject=decision.subject)
         fmt = "image" if decision.encoding == "png" else decision.encoding
-        if fmt not in IMAGE_FORMATS or decision.search or decision.auto_search:
-            return OutputPlan(question, model, "", "請直接描述一張靜態圖的畫面，產圖時不會另行搜尋。", clarify=True)
+        if fmt not in IMAGE_FORMATS:
+            return OutputPlan(question, model, "", _MISSING["details"], clarify=True)
         if model and is_claude_model(model):
             return OutputPlan(question, model, fmt, "目前機器人使用 Claude 時無法產圖。請換成 GPT 再送出，這次製作沒有扣款。")
-        if (len(attachments) != int(task == "edit") or "://" in question or "www." in question.casefold()):
-            return OutputPlan(question, model, fmt, openai_images.REFERENCE_RULE)
         error = openai_images.reference_problem(attachments[0]) if attachments else ""
         return OutputPlan(question, model, fmt, error, with_reference=bool(attachments) and not error,
-                          identify=decision.identify)
+                          identify=decision.identify, find_images=decision.image_search, subject=decision.subject)
     if attachments:
         return OutputPlan(question, model, fmt, TEXT_ONLY)
     if fmt not in FORMATS or decision.encoding != "none" or decision.search and decision.auto_search:

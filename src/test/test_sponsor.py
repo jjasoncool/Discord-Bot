@@ -1596,7 +1596,9 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         cog.llm_service = self.engine.llm_service
         cog._chat_jobs = lambda: self.jobs
         self.enterContext(mock.patch.object(lc, "is_sponsor", lambda member: self.sponsor and member.id == OWNER))
-        self.engine.decide_output.side_effect = sc._Engine(SimpleNamespace(get_cog=lambda name: cog)).decide_output
+        bridge = sc._Engine(SimpleNamespace(get_cog=lambda name: cog))
+        self.engine.decide_output.side_effect = bridge.decide_output
+        self.engine.pick_reference = bridge.pick_reference
         self.engine.create_output = mock.AsyncMock()
         self.knowledge = self.enterContext(mock.patch.object(self.chat, "_knowledge", return_value=None))
 
@@ -1606,6 +1608,8 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         prior = payload.get("pending_place_request")
         key = f"{prior}\n地點：{question}" if prior else question
         fields = self.decisions.get(key, _decision("chat")).model_dump()
+        if "subject" in kwargs["response_format"]["json_schema"]["schema"]["properties"]:
+            fields["subject"] = "藍鵲"
         if prior:
             fields["resume"] = key in self.decisions
         return SimpleNamespace(content=json.dumps(fields), finish_reason="stop", usage={}, tool_calls=[])
@@ -2022,6 +2026,85 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(picture, call.kwargs["reference"])
         self.assertEqual(([], [], []), (self.jobs.specs, self.engine.calls, self.rag_calls))
         self.knowledge.assert_not_awaited()
+
+    async def _choose_reference(self):
+        """私人串的同一題先點圖，確認前不能付費。"""
+        from commands import llm_commands as lc
+
+        self.select_gpt()
+        self.switch.askai_web_search_mode = "tool"
+        self.enterContext(mock.patch.object(lc.switches, "current", return_value=self.switch))
+        self.enterContext(mock.patch.object(lc, "_member_name_screen", return_value=mock.AsyncMock(return_value=None)))
+        offer = SimpleNamespace(price=SimpleNamespace(image_input=1))
+        self.enterContext(mock.patch.object(tc.outputs, "offers", return_value={"image": offer}))
+        web = mock.AsyncMock()
+        web.search_images.return_value = [dict(url="https://site.example/bird", image_url="https://img.example/bird")]
+        self.enterContext(mock.patch.object(lc, "_web_tools", return_value=web))
+        self.enterContext(mock.patch.object(tc.openai_images, "load_candidate", return_value=b"checked"))
+        self.engine.create_output.return_value = tc.outputs.OutputDelivery(public="完成")
+        question = "請搜尋臺灣藍鵲的圖片，再參考牠畫一張水彩"
+        self.decisions[question] = _decision("image", search=True, encoding="png")
+        channel = await self.say(question)
+        web.search_images.assert_awaited_once_with("藍鵲")
+        view = channel.send_kwargs[0]["view"]
+        view.message = mock.AsyncMock()
+        original = channel.history_msgs[-2]
+        await self.handle(original, channel)
+        web.search_images.assert_awaited_once()
+        interaction = SimpleNamespace(user=OWNER_M, guild=channel.guild, channel_id=channel.id,
+                                      response=mock.AsyncMock(), followup=mock.AsyncMock())
+        await next(b for b in view.children if b.label == "選擇 1").callback(interaction)
+        self.engine.create_output.assert_not_awaited()
+        confirm = next(b for b in view.children if b.label == "確認製作")
+        return channel, original, confirm, interaction
+
+    async def test_search_and_choose_replies_to_the_original_not_newer_messages(self):
+        channel, original, confirm, event = await self._choose_reference()
+        channel.add(OWNER_M, "另一個問題")
+        await confirm.callback(event)
+        await confirm.callback(event)
+        self.engine.create_output.assert_awaited_once()
+        call = self.engine.create_output.await_args
+        self.assertEqual("sponsor_chat", call.kwargs["feature"])
+        self.assertEqual(b"checked", call.kwargs["reference"].data)
+        self.assertEqual(original.content, call.args[0].question)
+        self.assertEqual(original.id, channel.send_kwargs[-1]["reference"].message_id)
+        self.assertTrue(await call.kwargs["authorize"]())
+        channel.remove(original)
+        self.assertFalse(await call.kwargs["authorize"]())
+
+    async def test_editing_the_request_cancels_a_pending_reference(self):
+        _, original, confirm, event = await self._choose_reference()
+        original.content = "不要製作了"
+        await confirm.callback(event)
+        self.engine.create_output.assert_not_awaited()
+        self.assertIn("未製作", event.followup.send.await_args.args[0])
+
+    async def test_confirmation_waits_for_the_active_turn_and_queues_new_messages(self):
+        channel, _, confirm, event = await self._choose_reference()
+        previous = self.chat._turns[THREAD] = tc._Turn()
+        waiting = asyncio.Event()
+        event.followup.send.side_effect = lambda *args, **kwargs: waiting.set()
+        async def create(*args, **kwargs):
+            self.assertIn(THREAD, self.chat._turns)
+            await self.handle(channel.add(OWNER_M, "接著聊天"), channel)
+            self.assertFalse(self.engine.calls)
+            return tc.outputs.OutputDelivery(public="已完成")
+
+        self.engine.create_output.side_effect = create
+        pending = asyncio.create_task(confirm.callback(event))
+        try:
+            await asyncio.wait_for(waiting.wait(), 2)
+            self.engine.create_output.assert_not_awaited()
+            self.chat._turns.pop(THREAD)
+            previous.finished.set()
+            await asyncio.wait_for(pending, 2)
+            self.engine.create_output.assert_awaited_once()
+            self.assertEqual(1, len(self.engine.calls))
+            self.assertNotIn(THREAD, self.chat._turns)
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
     async def test_reference_removed_or_replaced_during_classification_cannot_be_sent(self):
         self.select_gpt()

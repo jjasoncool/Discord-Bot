@@ -1938,6 +1938,19 @@ RULES = [
         allowed={"services/openai_outputs.py", "commands/llm_commands.py"},
     ),
     Rule(
+        name="網路參考圖的檢索與候選清單（共用工具授權、姓名及網址檢查）",
+        pattern=r"\b(?:search_images|reference_candidates|reference_query)\s*\(",
+        canonical="commands.llm_commands.LLMCommands.pick_reference",
+        allowed={"utils/output_intent.py", "llm/retrievers/web/tools.py", "services/openai_images.py",
+                 "commands/llm_commands.py"},
+    ),
+    Rule(
+        name="網路參考圖下載與本人確認",
+        pattern=r"\b(?:load_candidate|SelectedReference)\s*\(",
+        canonical="commands.askai_documents.ReferencePicker（先顯示原圖，再交回原製作入口）",
+        allowed={"services/openai_images.py", "commands/askai_documents.py"},
+    ),
+    Rule(
         name="將文字稿排成 PDF（嵌入中文字型，不載入外部內容）",
         pattern=r"\b(?:from|import)\s+reportlab\b",
         canonical="utils.pdf_document.render（限制字數，交由背景執行緒排版）",

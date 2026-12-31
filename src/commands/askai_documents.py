@@ -10,6 +10,7 @@
 
 介面：
 - `ReviseRequest`：只讓原發問者修改補充欄，每份草稿僅能成功提交一次。
+- `ReferencePicker`：兩個入口共用選圖、補圖與製作確認，只有本人確認才交回原本的製作流程。
 - `post_output`：兩家共用的單則問答與附件。`deliver_output` 收取 OpenAI 成品，Claude 等背景訂單完成。
 - `FEATURE`：/askai 高階開單的功能名；`lock_for(user_id)`：一人一次一張的鍵。
 - `files_postable(interaction)`：bot 與發問者在下指令的頻道都貼得了檔（不行就不給做檔工具）。
@@ -49,6 +50,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import functools
 import io
 import time
 import logging
@@ -56,6 +59,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 
 import discord
 
+from services import openai_images
 from services.claude_documents import (MONEY_REASONS, Delivery, DocFile, DocOrder, DocumentRound, delivery_lines,
                                        get_document_orders, withheld_lines)
 from services.claude_usage import notice_lines
@@ -64,6 +68,7 @@ from utils.discord_content import (DISCORD_IO_ERRORS, DM_UPLOAD_LIMIT, ReplySend
                                    send_model_text, sent_ids, upload_limit as discord_upload_limit)
 from utils.discord_members import main_guild, resolve_user
 from utils.dm_notifier import send_dm
+from utils.output_intent import REFERENCE_QUERY_LIMIT
 
 logger = logging.getLogger(__name__)
 
@@ -92,20 +97,15 @@ _THREAD_TYPES = frozenset({discord.ChannelType.public_thread, discord.ChannelTyp
                            discord.ChannelType.news_thread})
 
 
-class ReviseRequest(discord.ui.View):
-    """每次追問各有一份草稿。另開指令不會取走它，已開的表單也不能越過取消、過期或重送。"""
+class _ScopedRequest(discord.ui.View):
+    """本人、原頻道、固定期限。另開的指令與過期表單不能拿走這份草稿。"""
 
-    def __init__(self, interaction, question: str, submit: Callable[[discord.Interaction, str], Awaitable[None]],
-                 *, supplement: str = "", missing: str = "", limit: int = 4000):
+    def __init__(self, scope, *, private_thread=False):
         super().__init__(timeout=300)
-        self.scope = self._scope(interaction)
+        self.scope = scope
+        self.private_thread = private_thread
         self.deadline = time.monotonic() + 300
-        self.question = question
-        self.supplement = supplement
-        self.missing = missing
-        self.limit = limit
-        self.submit = submit
-        self.message: discord.WebhookMessage | None = None
+        self.message: discord.Message | None = None
 
     @staticmethod
     def _scope(interaction):
@@ -113,23 +113,41 @@ class ReviseRequest(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self._scope(interaction) != self.scope:
-            error = "只有原發問者能在原頻道補充這一題。"
+            error = "只有原發問者能在原頻道操作這一題。"
         elif self.is_finished() or time.monotonic() >= self.deadline:
-            error = "這份需求已送出、取消或逾時，請重新使用 /askai。"
+            error = "這份需求已送出、取消或逾時，請重新提問。"
         else:
             return True
         await interaction.response.send_message(error, ephemeral=True)
         return False
 
+    def notice(self, text: str) -> str:
+        # 私人串有回覆指向的小字能標記原題已處理，不把操作說明當模型的回答。
+        return "-# " + text if self.private_thread else text
+
     async def _close_message(self, text: str) -> None:
         if self.message is not None:
             try:
-                await self.message.edit(content=text, view=None)
+                await self.message.edit(content=self.notice(text), view=None, attachments=[], embeds=[])
             except DISCORD_IO_ERRORS:
                 logger.debug("/askai 補充按鈕已無法更新")
 
     async def on_timeout(self) -> None:
-        await self._close_message("補充時間已過，若還要製作請重新使用 /askai。")
+        self.stop()
+        await self._close_message("操作時間已過，若還要製作請重新提問。")
+
+
+class ReviseRequest(_ScopedRequest):
+    """每次追問只替換補充欄，沿用原題及模型。"""
+
+    def __init__(self, interaction, question: str, submit: Callable[[discord.Interaction, str], Awaitable[None]],
+                 *, supplement: str = "", missing: str = "", limit: int = 4000):
+        super().__init__(self._scope(interaction))
+        self.question = question
+        self.supplement = supplement
+        self.missing = missing
+        self.limit = limit
+        self.submit = submit
 
     @discord.ui.button(label="補充需求", style=discord.ButtonStyle.primary)
     async def revise(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -164,6 +182,229 @@ class _Revision(discord.ui.Modal):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.draft._close_message("已收到補充內容。")
         await self.draft.submit(interaction, question)
+
+
+class ReferencePicker(_ScopedRequest):
+    """每次只看一批縮圖。選中後另驗原圖並顯示實際會送出的版本，不因點了預覽就計費。"""
+
+    def __init__(self, scope, *,
+                 lookup: Callable[[str], Awaitable[tuple[str, list[openai_images.Candidate]]]],
+                 authorize: Callable[[], Awaitable[bool]],
+                 submit: Callable[[discord.Interaction, openai_images.SelectedReference], Awaitable[None]] | None,
+                 private_thread: bool = False):
+        super().__init__(scope, private_thread=private_thread)
+        self.lookup = lookup
+        self.subject = ""
+        self.remaining: list[openai_images.Candidate] = []
+        self.corrections = 0
+        self.authorize = authorize
+        self.submit = submit
+        self.busy = False
+        self.page: list[tuple[openai_images.Candidate, bytes]] = []
+        self.selected: openai_images.SelectedReference | None = None
+
+    async def search(self, subject: str) -> bool:
+        if not await self.authorize():
+            return False
+        self.subject, self.remaining = await self.lookup(subject)
+        if self.remaining and not await self.authorize():
+            return False
+        await self.next_page()
+        return not self.page or await self.authorize()
+
+    async def on_timeout(self):
+        if self.submit:
+            await super().on_timeout()
+        elif self.message is not None:
+            # 只找圖時，縮圖與出處本身就是答案。
+            self.stop()
+            try:
+                await self.message.edit(view=None)
+            except DISCORD_IO_ERRORS:
+                logger.debug("選圖按鈕已無法更新")
+
+    async def next_page(self):
+        self.page = []
+        # 有些圖床不接受外部下載。單批失敗仍試下一批，整次等待有上限。
+        try:
+            async with asyncio.timeout(12):
+                while self.remaining and not self.page:
+                    batch, self.remaining = self.remaining[:3], self.remaining[3:]
+                    previews = await asyncio.gather(*(openai_images.load_candidate(c, preview=True) for c in batch))
+                    self.page = [(c, data) for c, data in zip(batch, previews) if data]
+        except TimeoutError:
+            self.remaining.clear()
+
+    def _button(self, label, action, *, primary=False):
+        style = discord.ButtonStyle.primary if primary else discord.ButtonStyle.secondary
+        button = discord.ui.Button(label=label, style=style)
+
+        async def handle(interaction):
+            if not await self.interaction_check(interaction):
+                return
+            if button not in self.children or self.busy:
+                await interaction.response.send_message("正在處理或選項已更新，請看最新畫面。", ephemeral=True)
+                return
+            await action(interaction)
+
+        button.callback = handle
+        self.add_item(button)
+
+    def render(self):
+        """回覆對象被刪除時 ReplySender 會重送，附件必須能從頭重建。"""
+        self.clear_items()
+        embeds: list[discord.Embed] = []
+        pictures: dict[str, bytes] = {}
+        if self.selected:
+            text = "確認後會將本題文字與這張圖交給原模型製作，計入乾爹額度。"
+            if not self.private_thread:
+                text += "成功後公開問題、最後補充、回答與成品，參考圖不公開。"
+            pictures["selected.jpg"] = self.selected.data
+            embeds.append(discord.Embed(title="確認參考圖").set_image(url="attachment://selected.jpg"))
+            self._button("確認製作", self._confirm, primary=True)
+            if self.page:
+                self._button("重新選擇", self._back)
+        else:
+            text = f"搜尋主體「{self.subject}」。"
+            if not self.subject:
+                text = "無法確認要搜尋的主體，沒有送出圖片查詢。"
+            elif not self.page:
+                text += "沒有找到合適或能讀取的參考圖。"
+            else:
+                text += "點圖片標題可看來源。"
+            if self.page and self.submit:
+                text += "請於 5 分鐘內選一張，再確認是否製作。"
+            for index, (candidate, data) in enumerate(self.page, 1):
+                name = f"preview-{index}.jpg"
+                pictures[name] = data
+                embeds.append(discord.Embed(title=f"參考圖 {index} · 來源", url=candidate.source)
+                              .set_image(url=f"attachment://{name}"))
+                if self.submit:
+                    self._button(f"選擇 {index}", functools.partial(self._select, candidate), primary=True)
+            if self.remaining:
+                self._button("再找一批", self._more)
+            if (self.submit or not self.subject) and self.corrections < 2:
+                self._button("更正搜尋名稱" if self.subject else "填寫搜尋名稱", self._rename)
+            if self.submit:
+                self._button("都不合適，改上傳" if self.page else "上傳參考圖", self._upload)
+        if self.submit:
+            self._button("取消", self._cancel)
+
+        def files():
+            return [discord.File(io.BytesIO(data), filename=name) for name, data in pictures.items()]
+
+        return self.notice(text), embeds, files
+
+    async def _update(self, note=""):
+        if self.message is not None and not self.is_finished():
+            text, embeds, files = self.render()
+            await self.message.edit(content=text + note, embeds=embeds, attachments=files(),
+                                    view=self if self.children else None)
+            if not self.children:
+                self.stop()
+
+    async def _upload(self, interaction):
+        await interaction.response.send_modal(_UploadReference(self))
+
+    async def _rename(self, interaction):
+        await interaction.response.send_modal(_ReferenceSubject(self))
+
+    async def _cancel(self, interaction):
+        self.stop()
+        await interaction.response.edit_message(content=self.notice("已取消，未製作圖片。"), attachments=[], embeds=[], view=None)
+
+    async def _confirm(self, interaction):
+        if self.selected and self.submit:
+            self.stop()
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            if not await self.authorize():
+                await interaction.followup.send("原題或權限已變更，未製作圖片。", ephemeral=True)
+                await self._close_message("這次製作已停止。")
+                return
+            await self._close_message("已收到製作確認。")
+            await self.submit(interaction, self.selected)
+
+    async def _back(self, interaction):
+        self.selected = None
+        await interaction.response.defer()
+        await self._update()
+
+    async def _more(self, interaction):
+        await self._select(None, interaction)
+
+    async def _select(self, choice, interaction):
+        self.busy = True
+        try:
+            await interaction.response.defer()
+            if not await self.authorize():
+                self.stop()
+                await self._close_message("原題或權限已變更，請重新提問。")
+                return
+            if choice is None:
+                await self.next_page()
+                await self._update()
+                return
+            online = isinstance(choice, openai_images.Candidate)
+            data = (await openai_images.load_candidate(choice) if online
+                    else await openai_images.load_reference(choice))
+            if data:
+                self.selected = openai_images.SelectedReference(data, online)
+                await self._update()
+                return
+            if online:
+                self.page = [(c, img) for c, img in self.page if c != choice]
+                if not self.page:
+                    await self.next_page()
+            await self._update(" 這張圖無法使用，請換一張 PNG、JPG 或靜態 WebP。")
+        finally:
+            self.busy = False
+
+
+class _ReferenceSubject(discord.ui.Modal):
+    """更正名稱不重判製作需求，不再花費線上代判額度。"""
+
+    def __init__(self, draft: ReferencePicker):
+        super().__init__(title="搜尋參考圖", timeout=max(1, draft.deadline - time.monotonic()))
+        self.draft = draft
+        self.name_input = discord.ui.TextInput(default=draft.subject, max_length=REFERENCE_QUERY_LIMIT)
+        self.add_item(discord.ui.Label(text="原題中的人物或主體名稱", component=self.name_input,
+                                      description="只填原題或補充中連續的名稱，不要填整句、場景或服裝。"))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        draft = self.draft
+        if not await draft.interaction_check(interaction):
+            return
+        if draft.busy or draft.selected or draft.corrections >= 2:
+            await interaction.response.send_message("選項已變動，請看最新畫面。", ephemeral=True)
+            return
+        draft.busy = True
+        draft.corrections += 1
+        try:
+            await interaction.response.defer()
+            if await draft.search(self.name_input.value):
+                await draft._update()
+            else:
+                draft.stop()
+                await draft._close_message("原題或權限已變更，請重新提問。")
+        finally:
+            draft.busy = False
+
+
+class _UploadReference(discord.ui.Modal):
+    def __init__(self, draft: ReferencePicker):
+        super().__init__(title="上傳參考圖", timeout=max(1, draft.deadline - time.monotonic()))
+        self.draft = draft
+        self.file = discord.ui.FileUpload(required=True, min_values=1, max_values=1)
+        self.add_item(discord.ui.Label(text="一張 PNG、JPG 或靜態 WebP", component=self.file,
+                                      description="保留原題與補充。看過預覽並確認後才製作。"))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.draft.interaction_check(interaction):
+            return
+        if self.draft.busy or self.draft.selected or len(self.file.values) != 1:
+            await interaction.response.send_message("選項已變動或缺少圖片，請看最新畫面。", ephemeral=True)
+            return
+        await self.draft._select(self.file.values[0], interaction)
 
 
 def lock_for(user_id: Any) -> str:

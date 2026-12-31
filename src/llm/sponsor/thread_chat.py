@@ -108,7 +108,7 @@ from llm.prompt.prompt_builder import PROMPTS_DIR, asker_profile_block, persona_
 from llm.retrievers.context_retriever import retrieve_rag_context_sync
 from llm.retrievers.web import fallback_sources, source_note
 from llm.storage.sponsor_store import SponsorStore, SponsorStoreError, SponsorThread
-from services import openai_outputs as outputs
+from services import openai_images, openai_outputs as outputs
 from services.claude_documents import Delivery, DocFile, DocOrder, DocumentRound, delivery_lines
 from services.claude_usage import RELAXED_RULE, SPONSOR, Charge, notice_lines
 from services.llm_service import ClaudeCall
@@ -220,10 +220,13 @@ class ReplyEngine(Protocol):
                             notify: Callable[[list[str]], Awaitable[None]],
                             prior: outputs.OutputPlan | None) -> outputs.OutputPlan | None: ...
 
+    async def pick_reference(self, plan: outputs.OutputPlan, **kwargs) -> Any: ...
+
     async def create_output(self, plan: outputs.OutputPlan, *, user, guild, docs: DocumentRound, trace_id: str,
                             ref: str, feature: str, limit: int,
                             authorize: Callable[[], Awaitable[bool]],
-                            reference: discord.Attachment | None = None) -> outputs.OutputDelivery: ...
+                            reference: discord.Attachment | openai_images.SelectedReference | None = None,
+                            ) -> outputs.OutputDelivery: ...
 
     async def tool_reply(self, tools, *, question: str, claude: Optional[ClaudeCall], cancel_event, trace_id: str,
                          on_lost=None, log_queries: bool = True, on_queued=None, on_started=None,
@@ -604,6 +607,15 @@ def _attachment_ids(message) -> tuple[int, ...]:
     return tuple(getattr(a, "id", 0) for a in getattr(message, "attachments", ()))
 
 
+async def _original_message(channel, message_id, owner, question, original_ids):
+    """本人可在分類、選圖與製作之間刪改原題，不能沿用已撤回的內容。"""
+    latest = await message_by_id(channel, message_id, what="乾爹串改圖原訊息", log=logger)
+    if (latest is None or latest.author.id != owner.id or latest.content != question
+            or _attachment_ids(latest) != original_ids):
+        return None
+    return latest
+
+
 def _location_scope(channel, owner) -> dict[str, Any]:
     return {"feature": "sponsor_chat", "channel_id": channel.id, "user_id": owner.id}
 
@@ -623,6 +635,7 @@ class _Turn:
     arrived: list = field(default_factory=list)
     # pending 可能含前幾輪沒回答的題目。只有剛收到的最後一則可以發起這次的付費製作。
     trigger: tuple[int, str, str, tuple[int, ...]] | None = None
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(frozen=True)
@@ -676,23 +689,32 @@ class ThreadChat:
             turn.arrived.append(message)
             turn.again = True     # 正在跑：跑完那一輪會再看一次
             return
-        turn = self._turns[thread.thread_id] = _Turn(arrived=[message], trigger=trigger)
+        await self._run_turns(message.channel, thread, message.author, _Turn(arrived=[message], trigger=trigger))
+
+    async def _run_turns(self, channel, thread, owner, turn: _Turn, *, first=None) -> None:
+        """文字合併成下一輪。確認過的參考圖各自製作，不能和另一題共用原題或圖片。"""
+        self._turns[thread.thread_id] = turn
         try:
             while True:
                 turn.again = False
                 turn.sent = False
                 try:
-                    await self._answer(message.channel, thread, message.author, turn)
+                    if first is None:
+                        await self._answer(channel, thread, owner, turn)
+                    else:
+                        action, first = first, None
+                        await action(turn)
                 except Exception as exc:  # 邊界：一輪出錯（讀串、送出、工具輪）不讓這串卡住，那題留到下一輪
                     logger.error("乾爹串這一輪出錯 thread=%s：%s: %s", thread.thread_id, type(exc).__name__, exc,
                                  exc_info=True)
                     if not turn.sent:
-                        self._locations.discard(**scope)
-                        await self._post_failed(message.channel)
+                        self._locations.discard(**_location_scope(channel, owner))
+                        await self._post_failed(channel)
                 if not turn.again:
                     break
         finally:
             self._turns.pop(thread.thread_id, None)
+            turn.finished.set()
 
     async def _post_failed(self, channel) -> None:
         """一輪出錯時貼沒回成（不帶回覆：那題留到下一輪）。"""
@@ -758,9 +780,8 @@ class ThreadChat:
                         feature="sponsor_chat", ref=str(thread.thread_id), authorize=authorize, notify=notify, prior=prior)
                     if plan and plan.with_reference and not plan.error:
                         # 等待分類時可能已刪改原圖。只重讀本人這一則，不能從前文補圖。
-                        latest = await message_by_id(channel, message_id, what="乾爹串改圖原訊息", log=logger)
-                        if (latest is None or latest.author.id != owner.id or latest.content != question
-                                or _attachment_ids(latest) != original_ids):
+                        latest = await _original_message(channel, message_id, owner, question, original_ids)
+                        if latest is None:
                             plan = outputs.OutputPlan(question, model, "", "原訊息或附圖已變更或讀不到，請重新送出。這次沒有製作。")
                         else:
                             pending[-1] = latest
@@ -802,9 +823,38 @@ class ThreadChat:
         return all(channel.permissions_for(who).attach_files for who in (member, guild.me))
 
     async def _output(self, channel, thread: SponsorThread, owner, turn: _Turn, message, plan: outputs.OutputPlan,
-                      targets: Sequence[int], trace: str, authorize: Callable[[], Awaitable[bool]]) -> None:
+                      targets: Sequence[int], trace: str, authorize: Callable[[], Awaitable[bool]],
+                      selected: openai_images.SelectedReference | None = None) -> None:
         """只讓這次的提問產生附件。保留對原題的回覆指向，模型沒答或做檔失敗也不交給本地重做。"""
         guild = channel.guild
+        if plan.find_images and not plan.error:
+            async def still_current():
+                return (await authorize()
+                        and await _original_message(channel, message.id, owner, plan.question, ()) is not None)
+
+            async def resume(event, confirmed, picture):
+                await event.followup.send("已確認，將依序處理並回覆串內原題。", ephemeral=True)
+                # 表單開著時同一串可能已在回下一題。只限制等候，不取消已送出的製作。
+                try:
+                    async with asyncio.timeout(300):
+                        while current := self._turns.get(thread.thread_id):
+                            await current.finished.wait()
+                except TimeoutError:
+                    await event.followup.send("等候逾時，這次沒有製作圖片。", ephemeral=True)
+                    return
+
+                async def start(active):
+                    await self._output(channel, thread, owner, active, message, confirmed, targets, trace,
+                                       still_current, selected=picture)
+
+                await self._run_turns(channel, thread, owner, _Turn(), first=start)
+
+            await self.engine.pick_reference(plan, user=owner, guild=guild, channel_id=channel.id,
+                                             feature="sponsor_chat", send=ReplySender(channel, targets, log=logger),
+                                             authorize=still_current, resume=resume)
+            turn.sent = True
+            await self._after_reply(channel, thread, owner, message, self.now())
+            return
         docs = DocumentRound(thread_id=thread.thread_id, reply_targets=list(targets))
         answered: list[int] = []
         try:
@@ -827,7 +877,7 @@ class ThreadChat:
                     result = await self.engine.create_output(
                         plan, user=owner, guild=guild, docs=docs, trace_id=trace, ref=str(thread.thread_id),
                         feature="sponsor_chat", limit=discord_upload_limit(guild), authorize=authorize,
-                        reference=message.attachments[0] if plan.with_reference else None)
+                        reference=selected or (message.attachments[0] if plan.with_reference else None))
             notes = _private_notes(result.private)
             files = [result.file] if result.file else []
             text = f"{result.public}\n{notes}".strip() or "這次沒有製作附件。"

@@ -2,7 +2,8 @@
 
 服務層由 `openai_outputs` 呼叫，共用它的請求、記帳與檔案介面，解圖走 `image_slices`。
 `reference_problem` 在下載前攔下格式不符或太大的檔案。
-`load_reference` 只取當次上傳，傳給模型前移除中繼資料並縮圖。
+`reference_candidates` 篩選本題搜尋結果，`load_candidate` 只取已檢查的公開網址。
+`load_reference` 只取當次上傳或本人已確認的圖片，傳給模型前移除中繼資料並縮圖。
 `generate_image` 接受已核價的模型、提示與附件上限，回傳檔案或給使用者的錯誤。公開問答只取同一次產圖的說明。
 主模型和圖片模型各按自己的用量交付帳本，任一缺漏就由上層按預扣估算。
 規則是一次只產一張，尺寸和品質要和預扣的估算一致，不跟隨回應裡的下載網址。
@@ -12,17 +13,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import replace
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 
 from PIL import Image
 
 from llm.preprocess.image_slices import decode
 from llm.preprocess.vision_image import MAX_FETCH_BYTES, fit_for_vision
+from llm.retrievers.web.searxng import MAX_IMAGE_RESULTS, image_link, url_key
 from services.claude_usage import UsagePart
 from services.openai_outputs import GeneratedOutput, OutputClient, native_answer, native_request, trusted_usage
 from utils.output_intent import IMAGE_FORMATS, reference_encoding
-from utils.safe_fetch import fetch, public_only_session
+from utils.safe_fetch import browser_headers, fetch, public_only_session
 
 INSTRUCTIONS = (
     "依本人本次的描述和隨附的參考圖製作一張靜態圖。只使用這次提供的素材，"
@@ -109,16 +112,66 @@ def reference_problem(attachment) -> str:
     return ""
 
 
-def _prepare_reference(data: bytes, filename: str) -> bytes | None:
-    encoding = reference_encoding(filename)
+def _prepare_reference(data: bytes, filename: str | None) -> bytes | None:
+    # 搜尋引擎的圖片連結常沒有副檔名。仍須驗完整檔尾、像素、單幀和實際格式。
+    encoding = (reference_encoding(filename) if filename is not None else
+                next((fmt for fmt in IMAGE_FORMATS.values() if _complete(data, fmt)), None))
     if not encoding or not _verified(data, encoding, reference=True):
         return None
     # 只傳縮圖的像素；原始檔名、EXIF 和 Discord 簽名網址都留在本機。
     return fit_for_vision(data, max_side=_SIDE, formats=(encoding.upper(),))
 
 
+@dataclass(frozen=True)
+class SelectedReference:
+    """確認畫面與送出共用同一份已驗證的像素，避免原圖被換掉。"""
+
+    data: bytes = field(repr=False)
+    from_web: bool
+
+
+@dataclass(frozen=True)
+class Candidate:
+    source: str
+    image: str
+    thumbnail: str
+
+
+async def reference_candidates(results: list[dict[str, str]],
+                               screen: Callable[[str], Awaitable[str | None]]) -> list[Candidate]:
+    """只收搜圖服務篩過的公開結果，呈現或下載前再檢查網址有沒有夾帶群友名字。"""
+    found: dict[str, Candidate] = {}
+    for row in results[:MAX_IMAGE_RESULTS]:
+        source, image = row.get("url", ""), row.get("image_url", "")
+        thumb = row.get("thumbnail_url") or image
+        key = url_key(image)
+        if key in found:
+            continue
+        for url in dict.fromkeys((source, image, thumb)):
+            if not image_link(url) or await screen(url):
+                break
+        else:
+            found[key] = Candidate(source, image, thumb)
+    return list(found.values())
+
+
+async def load_candidate(candidate: Candidate, *, preview: bool = False) -> bytes | None:
+    """搜尋結果不跟轉址，不接受自行輸入的網址。縮圖只供選圖，確認時另取原圖。"""
+    url = candidate.thumbnail if preview else candidate.image
+    if not image_link(url):
+        return None
+    async with public_only_session() as session:
+        result = await fetch(session, url, max_bytes=MAX_FETCH_BYTES, timeout=5 if preview else 10,
+                             max_redirects=0, headers=browser_headers())
+    if not result.data:
+        return None
+    return await asyncio.to_thread(_prepare_reference, result.data, None)
+
+
 async def load_reference(attachment) -> bytes | None:
-    """只讀這則訊息的 Discord 原附件。代理縮圖可能把動畫變成單幀。"""
+    """只讀這則訊息的 Discord 原附件或本人已確認的圖片。代理縮圖可能把動畫變成單幀。"""
+    if isinstance(attachment, SelectedReference):
+        return attachment.data
     if reference_problem(attachment):
         return None
     url = str(getattr(attachment, "url", ""))
