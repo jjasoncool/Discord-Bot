@@ -710,7 +710,7 @@ class BackendSession:
     離開閘門之後，動到後端或設定檔的方法丟 `RuntimeError`；`remaining`、`config`、`options_for`、`options_match` 照樣能用。
     同步的管理 API 一律經 `_run_to_end`，被取消也不會在模型載到一半時放閘門。
 
-    整段有總時限，遠低於別的行程等鎖檔 15 分鐘就硬闖的上限：
+    整段有總時限，避免其他工作長時間等不到閘門。
     - `deadline`：拿到閘門的時刻加 `gate_hold_max_seconds`，收拾用到這裡為止。
     - `forward_deadline`：再扣掉替收拾留的時間，前進的步驟（載入、逾時後的等待、驗證）用到這裡為止。
     每一步的時限取自己的上限與到期剩下的較小的。"""
@@ -1650,6 +1650,8 @@ class LLMService:
         trace_label: str,
         self_heal: bool = True,
         loaded_only: bool = False,
+        gate_wait_seconds: float | None = None,
+        gate_acquired: Callable[[], None] | None = None,
         cut_thought: Optional[CutThought] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """`chat_raw` 與 `chat_with_tools` 共用的送出段，回 `(choice, completion)`：閘門、確認載入、圖的格式轉換、換入、
@@ -1696,7 +1698,11 @@ class LLMService:
                 # 拿著閘門送：串流期間擋住背景的 embedding 寫入，免得後端重設進行中的連線（gpu_gate.py 有詳細說明）。
                 # 確認載入也在閘門裡：閘門外推載入，會在別人換模型或別的模型正在算時把模型載進來、擠掉格子，
                 # 顯示卡放不下時後端還會清空全部模型
-                async with stream_exclusive():
+                gate = stream_exclusive()
+                # 在任何可能讓出執行權的檢查之前，先讓排隊按鈕失效。這裡不能等 Discord。
+                async with (wait_at_most(gate, gate_wait_seconds) if gate_wait_seconds is not None else gate):
+                    if gate_acquired is not None:
+                        gate_acquired()
                     live = self.gate_model(model)
                     extra_body = extra_body_for(live)
                     if loaded_only:
@@ -1777,6 +1783,8 @@ class LLMService:
         cut_thought: Optional[CutThought] = None,
         reasoning_budget: Optional[int] = None,
         loaded_only: bool = False,
+        gate_wait_seconds: float | None = None,
+        gate_acquired: Callable[[], None] | None = None,
     ) -> ChatMessageResult:
         """工具呼叫版的一問一答，回完整的 assistant message（`ChatMessageResult`）；工具輪、人格 agent、夜間資料庫的本地補寫用。
 
@@ -1784,7 +1792,8 @@ class LLMService:
         其他丟 `empty_content`。其他錯同 `chat_raw`。
         `tools`、`response_format` 直接放進請求本文頂層；Lemonade（llama.cpp）實測支援工具呼叫往返與 `json_schema` 的 strict 模式。
         `think`、`cut_thought`、`reasoning_budget` 同 `chat_raw`：agent 可以在收集步驟關思考、產出結果時再開。
-        跟 `chat_raw` 共用閘門與重試。`loaded_only` 只用已載入的原模型，不換入、不自癒，暫時不可用拋 ConnectionError。"""
+        跟 `chat_raw` 共用閘門與重試。`loaded_only` 只用已載入的原模型，不換入、不自癒，暫時不可用拋 ConnectionError。
+        `gate_wait_seconds` 可限制排隊時間。僅用已載入模型時，`gate_acquired` 在拿到閘門時同步通知呼叫端。"""
         effective_timeout = timeout if timeout is not None else self.timeout
 
         def extra_body_for(live: str) -> dict[str, Any]:
@@ -1815,6 +1824,8 @@ class LLMService:
             extra_body_for=extra_body_for,
             trace_label=trace_label,
             loaded_only=loaded_only,
+            gate_wait_seconds=gate_wait_seconds,
+            gate_acquired=gate_acquired,
             cut_thought=cut_thought,
         )
 

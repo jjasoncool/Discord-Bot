@@ -50,6 +50,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -60,6 +61,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from commands import askai_documents
 from commands.admin_console import screen_box, screen_view
 from llm.sponsor.research import Quote, Research
 from llm.sponsor.thread_chat import (
@@ -98,7 +100,7 @@ USAGE_NOTE = (
     "- 「我的過往對話」看以前開過的串，不要的可以刪掉。\n"
     "- 「我還有多少額度」看還能用多少、大約還能聊幾則。\n"
     "- 需要 Word、PDF、簡報或 Excel（靜態值），請在同一則寫清楚格式和內容。產圖請選 GPT。附件另計額度，一次一份。\n"
-    "- 本地忙碌時，原高階模型可代判本次文字及附件種類，最多兩輪，合計預扣上限 US$0.10。\n"
+    "- 本地忙碌時可繼續等、取消或同意原高階模型代判本次文字及附件種類，最多兩輪，合計預扣上限 US$0.10。\n"
     "- 製作文件時，模型可視需要查詢公開資料，最多補查兩輪。資料不足會停止製檔，已使用的查證額度照計。"
 )
 #: 置頂說明那則記在 runtime 檔的欄位；名稱沿用舊的，改了就找不到已經發出去的那則
@@ -504,8 +506,13 @@ class _Engine:
     async def askai_tools(self, **kwargs):
         return await self._cog().askai_tools(**kwargs)
 
-    async def decide_output(self, question, model, **kwargs):
-        return await self._cog().decide_output(question, model, **kwargs)
+    async def decide_output(self, question, model, *, wait_channel, **kwargs):
+        # 等候提示不回覆原訊息，否則讀歷史時這一題會被當作已答過。
+        choose = functools.partial(
+            askai_documents.gpu_choice, private_thread=True,
+            scope=(kwargs["guild"].id, wait_channel.id, kwargs["user"].id),
+            send=functools.partial(wait_channel.send, allowed_mentions=discord.AllowedMentions.none()))
+        return await self._cog().decide_output(question, model, choose=choose, **kwargs)
 
     async def pick_reference(self, plan, **kwargs):
         return await self._cog().pick_reference(plan, **kwargs)

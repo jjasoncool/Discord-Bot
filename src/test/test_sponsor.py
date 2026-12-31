@@ -1581,6 +1581,7 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from commands import llm_commands as lc
 
+        self.enterContext(mock.patch.object(lc, "note_foreground_activity"))
         await ThreadChatTests.asyncSetUp(self)
         self.switch.claude_document_mode = "on"
         self.decisions = {
@@ -1790,7 +1791,12 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         self.local.side_effect = ConnectionError
         self.jobs.result = JobResult("j", "completed", output=_decision("chat").model_dump_json(),
                                      estimate_usd=0.01, spent_usd=0.0042)
-        channel = await self.say("今天吃什麼")
+        with mock.patch.object(sc.askai_documents, "gpu_choice", return_value="online") as choose:
+            channel = await self.say("今天吃什麼")
+        choose.assert_awaited_once()
+        self.assertTrue(choose.await_args.kwargs["private_thread"])
+        self.assertEqual((channel.guild.id, channel.id, OWNER), choose.await_args.kwargs["scope"])
+        self.assertEqual("gpt-6.2-sol", choose.await_args.kwargs["model"])
         (spec,) = self.jobs.specs
         self.assertEqual(("gpt-6.2-sol", "sponsor_chat", str(OWNER), str(THREAD)),
                          (spec.model, spec.charge.feature, spec.charge.user_id, spec.charge.ref))
@@ -1822,6 +1828,45 @@ class DocumentRoundTests(unittest.IsolatedAsyncioTestCase):
         channel = await self.say("幫我畫一張星空下的城市")
         self.assertIn("模型", channel.sent[0])
         self.assertEqual(([], []), (self.jobs.specs, self.engine.calls))
+        self.engine.create_output.assert_not_awaited()
+
+    async def test_deleting_a_message_during_an_extended_wait_stops_both_chat_and_creation(self):
+        self.select_gpt()
+        for text in ("今天吃什麼", "幫我畫一張星空下的城市"):
+            original = _msg(OWNER_M, text, 5)
+            channel = self.channel(original)
+            started = False
+
+            def after_wait(**kwargs):
+                nonlocal started
+                if not started:
+                    started = True
+                    raise TimeoutError
+                if original in channel.history_msgs:
+                    channel.remove(original)
+                return self.classify(**kwargs)
+
+            self.local.side_effect = after_wait
+            with mock.patch.object(sc.askai_documents, "gpu_choice", return_value="wait") as prompt:
+                await self.handle(original, channel)
+            prompt.assert_awaited_once()
+            self.assertIn("變更", channel.sent[-1])
+            self.assertFalse(self.jobs.specs)
+            self.assertFalse(self.engine.calls)
+            self.engine.create_output.assert_not_awaited()
+
+    async def test_thread_cancel_does_not_fall_through_to_chat_or_replay(self):
+        self.select_gpt()
+        self.local.side_effect = TimeoutError()
+        original = _msg(OWNER_M, "幫我畫一張星空下的城市", 5)
+        channel = self.channel(original)
+        with mock.patch.object(sc.askai_documents, "gpu_choice", return_value="cancel") as prompt:
+            await self.handle(original, channel)
+            await self.handle(original, channel)
+        prompt.assert_awaited_once()
+        self.assertIn("取消", channel.sent[-1])
+        self.assertFalse(self.jobs.specs)
+        self.assertFalse(self.engine.calls)
         self.engine.create_output.assert_not_awaited()
 
     async def open_order(self, plan, *, docs: DocumentRound, authorize, **kwargs):
