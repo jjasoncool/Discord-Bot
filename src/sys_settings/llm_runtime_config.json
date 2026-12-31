@@ -61,6 +61,12 @@
       "swap_in_models": [
         "user.Qwen2.5-7B-Instruct-GGUF-Q4_K_M"
       ],
+      "resident_models": [
+        "Qwen3-Embedding-0.6B-GGUF",
+        "Qwen3-Reranker-0.6B-GGUF-llama_cpp-Q8_0",
+        "GLM-OCR-GGUF-F16",
+        "Qwen4-35B-A3B-GGUF-UD-Q4_K_XL"
+      ],
       "ocr_load_options": {
         "GLM-OCR-GGUF-F16": {
           "ctx_size": 8192,
