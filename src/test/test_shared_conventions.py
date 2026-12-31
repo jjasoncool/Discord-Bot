@@ -57,7 +57,7 @@ class Rule:
             f"規則「{name}」只能有一種偵測方式（pattern 或 finder）"
         )
         self.name = name
-        self.pattern = pattern
+        self.pattern = re.compile(pattern) if pattern is not None else None
         self.finder = finder
         self.canonical = canonical
         #: 合法的例外。scraper 是獨立容器（掛載 ./src/scraper → /app），
@@ -87,7 +87,7 @@ def _find_channel_binding_writes(path: Path) -> list[int]:
         return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in keys
 
     hits: list[int] = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, (ast.Assign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(isinstance(t, ast.Subscript) and is_key(t.slice) for t in targets):
@@ -106,7 +106,7 @@ def _find_discarded_create_task(path: Path) -> list[int]:
     `utils.background_tasks.spawn`；有留參照（`task = ...`、放進 list、`await`）的不在此限。
     """
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)):
             continue
         func = node.value.func
@@ -116,22 +116,16 @@ def _find_discarded_create_task(path: Path) -> list[int]:
     return hits
 
 
-@functools.cache
+@functools.lru_cache(maxsize=1)
 def _parse(path: Path) -> ast.Module:
-    """解析一個原始碼檔成 AST；**同一個檔只解析一次**。
+    """同一個檔案的規則一起跑，只需保留當前檔案的語法樹。"""
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
-    為什麼要快取：掃描的巢狀順序是「外層規則、內層檔案」，而 AST 的消費者又不只
-    一個（時區規則在 `NoReinventedWheelsTests`、未定義常數檢查在
-    `UndefinedConstantTests`，是兩個獨立的 test method）。**跨 test method 的重複
-    只有快取搆得到**——把迴圈順序倒過來只能省下同一個 method 內的重複。
 
-    這個檔的規則會持續長（docstring 明說「新增共用元件時順手加一條」），沒有快取
-    的話每加一條 AST 規則就多一趟全檔解析，成本線性成長。
-
-    前提：測試進程是短命的，跑的期間原始碼不會被改。若日後有測試需要「改檔案再
-    重掃」，那條測試得自己繞開這個快取（或呼叫 `_parse.cache_clear()`）。
-    """
-    return ast.parse(path.read_text(encoding="utf-8"))
+@functools.lru_cache(maxsize=1)
+def _nodes(tree: ast.AST) -> tuple[ast.AST, ...]:
+    """整棵樹只走訪一次。每條規則都要從頭讀，不能快取會被耗盡的迭代器。"""
+    return tuple(ast.walk(tree))
 
 
 def _find_hardcoded_utc_offsets_in_source(src: str) -> list[int]:
@@ -162,7 +156,7 @@ def _scan_tz_calls(tree: ast.Module) -> list[int]:
     td_names: set[str] = set()
     dt_modules: set[str] = set()  # import datetime as X → X.timezone(...)
 
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "datetime":
             for a in node.names:
                 if a.name == "timezone":
@@ -188,7 +182,7 @@ def _scan_tz_calls(tree: ast.Module) -> list[int]:
         )
 
     hits: set[int] = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not _is_call_to(node, tz_names, "timezone"):
             continue
         for arg in node.args:
@@ -214,7 +208,7 @@ def _find_hardcoded_app_root(path: Path) -> list[int]:
     根目錄與 log 目錄只有 `sys_settings.paths` 一處知道，其他地方問它。
     """
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             v = node.value
             if v in ("/app", "/logs") or v.startswith("/app/") or v.startswith("/logs/"):
@@ -232,7 +226,7 @@ def _find_backend_branching(path: Path) -> list[int]:
     """照後端分支的地方：字串剛好等於後端名字（`backend == "lemonade"`、以名字當 key 的表；說明文字提到廠商不算），
     或拿各家的 admin、寫法類別做 `isinstance`／`issubclass`。哪家怎麼做只在 `llm.client.backend_admin` 決定。"""
     hits: list[int] = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.lower() in _BACKEND_NAMES:
             hits.append(node.lineno)
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("isinstance", "issubclass")
@@ -252,7 +246,7 @@ def _find_direct_model_load_unload_in_tree(tree: ast.AST) -> list[int]:
     換模型、讓出顯示卡、載回讀字模型只在 LLMService 做，別處自己卸載入會在閘門外動模型、跟換模型搶格子。
     只認名字叫 `admin` 的變數或屬性：取別名（`a = self._client.admin`）、`getattr` 繞得過，審查時要留意。"""
     hits: list[int] = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not (isinstance(node, ast.Attribute) and node.attr in ("load", "unload", "ensure_loaded", "restart", "pin")):
             continue
         owner = node.value
@@ -270,7 +264,7 @@ def _find_hand_rolled_rewrites_in_tree(tree: ast.AST) -> list[int]:
     各寫一套就會有的缺檔照寫、有的 OSError 沒轉、有的沒有鎖；換名前再比一次、照路徑排隊只在 `update_text`。
     看的是參數文字一不一樣：先存成別的名字再寫繞得過，審查時要留意。"""
     hits: set[int] = set()
-    for fn in ast.walk(tree):
+    for fn in _nodes(tree):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         reads: set[str] = set()
@@ -300,7 +294,7 @@ def _find_runtime_config_writes_in_tree(tree: ast.AST) -> list[int]:
     """寫 LLM runtime 設定檔的那幾行：`replace_text(`／`update_text(` 的第一個參數、`X.write_text(` 的 X、`open(X, "w"/"a")`
     的 X 文字裡有設定檔的名字。只看寫入呼叫的目標，不看整個檔有沒有提到設定檔（同一個檔提到它又寫別的檔不算）。"""
     hits: list[int] = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -338,7 +332,7 @@ def _find_gated_sends_without_gate_model_in_tree(tree: ast.AST) -> list[int]:
         return "exclusive" in text or "wait_at_most" in text
 
     hits: list[int] = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not isinstance(node, (ast.With, ast.AsyncWith)):
             continue
         calls = [n for stmt in node.body for n in ast.walk(stmt) if isinstance(n, ast.Call)]
@@ -360,7 +354,7 @@ def _find_model_changes_outside_residency(path: Path) -> list[int]:
 def _find_model_changes_outside_residency_in_tree(tree: ast.AST) -> list[int]:
     """叫 `.held_backend(`（拿著閘門載入、卸載、換角色、寫設定檔的模型欄位）或 `.pin_model(`（釘選、解除釘選）的那幾行：
     各處自己載、自己釘會繞過維護時段、格子、停用、退回，釘了設定檔沒記的模型會讓設定檔要的那顆被拒絕載入。"""
-    return sorted({node.lineno for node in ast.walk(tree)
+    return sorted({node.lineno for node in _nodes(tree)
                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                    and node.func.attr in ("held_backend", "pin_model")})
 
@@ -374,7 +368,7 @@ def _find_raw_runtime_json_io(path: Path) -> list[int]:
     人手改的 `settings/article_relay.json` 走熱讀檔（`hot_files`），不在這條規則的對象裡。
     """
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if not isinstance(node, ast.Call):
             continue
         f = node.func
@@ -401,7 +395,7 @@ def _find_hardcoded_article_urls(path: Path) -> list[int]:
     各寫一份的話，改網址時只會改到其中一邊。
     """
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if (isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and "kurogames.com" in node.value and "news/detail" in node.value):
             hits.append(node.lineno)
@@ -416,7 +410,7 @@ def _find_img_tag_lookups(path: Path) -> list[int]:
     這類規則。
     """
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                 and node.func.attr in ("find_all", "findAll", "find", "select", "select_one") and node.args
                 and isinstance(node.args[0], ast.Constant) and node.args[0].value == "img"):
@@ -427,7 +421,7 @@ def _find_img_tag_lookups(path: Path) -> list[int]:
 def _find_official_media_domain(path: Path) -> list[int]:
     """找寫死的官方媒體站網域（公告圖片的完整網址前綴）。走 AST 的理由同 `_find_hardcoded_article_urls`。"""
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and "hw-media-cdn-mingchao.kurogame.com" in node.value:
             hits.append(node.lineno)
     return hits
@@ -445,7 +439,7 @@ def _find_unchecked_image_downloads(path: Path) -> list[int]:
     if "/llm/retrievers/images/" not in path.as_posix():
         return []
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
         if name in _UNCHECKED_DOWNLOADS:
             hits.append(node.lineno)
@@ -456,7 +450,7 @@ def _inside_functions(tree: ast.AST, rel: str, allowed: set[tuple[str, str]]):
     """回一個判斷 `(節點) -> bool`：節點在不在這個檔放行的那幾個函式裡（`allowed` 是 (檔, 函式名)）。整個檔放行的話，
     同一個檔裡再寫一份也擋不到，所以只放行那個函式。"""
     names = {name for file, name in allowed if file == rel}
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = {child: node for node in _nodes(tree) for child in ast.iter_child_nodes(node)}
 
     def inside(node: ast.AST) -> bool:
         while node in parents:
@@ -483,7 +477,7 @@ def _find_attachment_only_picture_counts(path: Path) -> list[int]:
 
 
 def _find_attachment_only_picture_counts_in_tree(tree: ast.AST, rel: str) -> list[int]:
-    found = [(node, name) for node in ast.walk(tree)
+    found = [(node, name) for node in _nodes(tree)
              if (name := node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None)
              in _ATTACHMENT_ONLY_ALLOWED]
     if not found:
@@ -539,7 +533,7 @@ def _find_picture_embed_checks(path: Path) -> list[int]:
 
 def _find_picture_embed_checks_in_tree(tree: ast.AST) -> list[int]:
     hits, compares, kind_names = set(), [], set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Constant) and node.value == "gifv":
             hits.add(node.lineno)
         elif isinstance(node, ast.Compare):
@@ -593,7 +587,7 @@ def _find_hand_rolled_picture_tables(path: Path) -> list[int]:
 def _find_hand_rolled_picture_tables_in_tree(tree: ast.AST, rel: str) -> list[int]:
     allowed = _inside_functions(tree, rel, _PICTURE_SOURCE_ALLOWED)
     hits = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -615,7 +609,7 @@ def _find_spoiler_mark_checks(path: Path) -> list[int]:
 
 
 def _find_spoiler_mark_checks_in_tree(tree: ast.AST) -> list[int]:
-    return sorted(node.lineno for node in ast.walk(tree)
+    return sorted(node.lineno for node in _nodes(tree)
                   if isinstance(node, ast.Compare) and isinstance(node.left, ast.Constant) and node.left.value == "||"
                   and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops))
 
@@ -661,13 +655,13 @@ def _find_hand_rolled_preview_waits(path: Path) -> list[int]:
 
 
 def _find_hand_rolled_preview_waits_in_tree(tree: ast.AST, rel: str) -> list[int]:
-    edit_waits = [n for n in ast.walk(tree) if _waits_for_message_edit(n)]
-    sleep_loops = [n for n in ast.walk(tree) if _is_sleep_loop(n)]
+    edit_waits = [n for n in _nodes(tree) if _waits_for_message_edit(n)]
+    sleep_loops = [n for n in _nodes(tree) if _is_sleep_loop(n)]
     if not edit_waits and not sleep_loops:
         return []  # 大部分的檔停在這裡：底下的放行判斷每次都要走一遍整棵樹，啟動 gate 每次都跑
     edit_wait_allowed = _inside_functions(tree, rel, _MESSAGE_EDIT_WAIT_ALLOWED)
     poll_allowed = _inside_functions(tree, rel, _PREVIEW_POLL_ALLOWED)
-    embed_readers = {f.name for f in ast.walk(tree)
+    embed_readers = {f.name for f in _nodes(tree)
                      if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and _reads_embeds(f)}
 
     def looks_at_embeds(loop: ast.AST) -> bool:
@@ -691,7 +685,7 @@ def _find_unchecked_outbound_fetches(path: Path) -> list[int]:
 
 
 def _find_unchecked_outbound_fetches_in_tree(tree: ast.AST) -> list[int]:
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = {child: node for node in _nodes(tree) for child in ast.iter_child_nodes(node)}
 
     def enclosing_function(node: ast.AST) -> ast.AST:
         while node in parents:
@@ -705,7 +699,7 @@ def _find_unchecked_outbound_fetches_in_tree(tree: ast.AST) -> list[int]:
                 for n in ast.walk(node) if isinstance(n, (ast.Attribute, ast.Name))}
 
     hits = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -736,12 +730,12 @@ def _find_unrestricted_image_decoding_in_tree(tree: ast.AST) -> list[int]:
         return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
 
     restricted: set[int] = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Call) and any(keyword.arg == "formats" for keyword in node.keywords):
             target = node.args[0] if name_of(node.func) == "partial" and node.args else node.func
             restricted.add(id(target))
     hits = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Attribute) and node.attr == "open" and name_of(node.value) == "Image":
             hits.append(node.lineno)
         elif name_of(node) == "fit_for_vision" and isinstance(getattr(node, "ctx", None), ast.Load) \
@@ -770,7 +764,7 @@ def _find_tool_name_lists(path: Path) -> list[int]:
 def _find_tool_name_lists_in_tree(tree: ast.AST) -> list[int]:
     names = _tool_name_constants()
     hits = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
             continue
         consts = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
@@ -788,7 +782,7 @@ def _find_tool_call_text_checks(path: Path) -> list[int]:
 def _find_tool_call_text_checks_in_tree(tree: ast.AST) -> list[int]:
     markers = ("<tool_call>", "</tool_call>", "<function=")
     hits = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops) \
                 and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) \
                 and any(marker in node.left.value for marker in markers):
@@ -802,7 +796,7 @@ def _find_hardcoded_bahamut_floor_urls(path: Path) -> list[int]:
     社群稽查與情報搜尋都要給樓層連結，各自用 f-string 組就會分岔。
     """
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if (isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and "forum.gamer.com.tw/Co.php" in node.value):
             hits.append(node.lineno)
@@ -835,7 +829,7 @@ def _find_content_keyword_search(path: Path) -> list[int]:
     也會在十萬列的表上全表掃描。
     """
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and _CONTENT_LIKE.search(node.value):
             hits.append(node.lineno)
     return hits
@@ -851,7 +845,7 @@ def _find_named_module_loggers(path: Path) -> list[int]:
     from utils.logger_config import ARTICLE_MONITOR_LOGGER, LLM_ANOMALY_LOGGER
     category_loggers = {ARTICLE_MONITOR_LOGGER, LLM_ANOMALY_LOGGER}
     hits = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if not isinstance(node, ast.Call) or not node.args:
             continue
         func_name = getattr(node.func, "attr", getattr(node.func, "id", None))
@@ -877,7 +871,7 @@ def _find_handwritten_person_anchors(path: Path) -> list[int]:
     很常見（行號、訊息編號），也有不少 `[-4:]` 只是給 log 看的 trace id，誤判會擋住啟動 gate。
     """
     hits: list[int] = []
-    for func in ast.walk(_parse(path)):
+    for func in _nodes(_parse(path)):
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
             continue
         sliced = {
@@ -947,15 +941,15 @@ def _find_hand_rolled_anchor_patterns_in_tree(tree: ast.Module, rel: str) -> lis
             return "".join(v.value if isinstance(v, ast.Constant) else "4" for v in node.values)
         return None
 
-    docstrings = {id(n.body[0].value) for n in ast.walk(tree)
+    docstrings = {id(n.body[0].value) for n in _nodes(tree)
                   if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body
                   and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
-    found = [node for node in ast.walk(tree)
+    found = [node for node in _nodes(tree)
              if id(node) not in docstrings and (text := text_of(node)) is not None and _is_anchor_pattern(text)]
     if not found:
         return []  # 大部分的檔停在這裡：放行判斷要走一遍整棵樹
     names = {name for file, name in _ANCHOR_PATTERN_ALLOWED if file == rel}
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = {child: node for node in _nodes(tree) for child in ast.iter_child_nodes(node)}
 
     def allowed(node: ast.AST) -> bool:
         while node in parents:
@@ -974,7 +968,7 @@ def _find_syndication_urls(path: Path) -> list[int]:
     """找自己寫的 Twitter syndication CDN 網址。查貼文（類型、內文、縮圖）一律走 `utils.link_fix.fetch_tweet`，
     token 演算法與失敗時的 fail-open 規則只有一份。網址寫在字串裡，regex 規則看不到（字串會被遮掉），所以走 AST。"""
     return sorted({
-        node.lineno for node in ast.walk(_parse(path))
+        node.lineno for node in _nodes(_parse(path))
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and "syndication.twimg.com" in node.value
     })
 
@@ -987,17 +981,7 @@ def _find_tweet_media(path: Path) -> list[int]:
 def _find_preview_markers(path: Path) -> list[int]:
     """找自己寫的連結預覽標記 `[預覽：`（說明文字不算）。存進向量庫、給模型看的聊天行、判斷前拿掉都要同一個寫法：
     標記一變，`is_link_only` 認不出只貼網址的訊息、降溫閘會把影片標題當成群友在嫌它吵。字串裡的寫法 regex 看不到，走 AST。"""
-    tree = _parse(path)
-    docstrings = {
-        id(node.body[0].value) for node in ast.walk(tree)
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body
-        and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)
-    }
-    return sorted({
-        node.lineno for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "[預覽：" in node.value
-        and id(node) not in docstrings
-    })
+    return sorted({line for line, text in _code_strings_in_tree(_parse(path)) if "[預覽：" in text})
 
 
 def _find_think_block_parsing(path: Path) -> list[int]:
@@ -1005,7 +989,7 @@ def _find_think_block_parsing(path: Path) -> list[int]:
     模型會在結論前多寫「第二行：」這類前綴，各寫一份就會有一份沒處理（看圖補字典曾把前綴寫進字典）。
     `<think>` 寫在字串裡，regex 規則看不到，所以走 AST。"""
     return sorted({
-        node.lineno for node in ast.walk(_parse(path))
+        node.lineno for node in _nodes(_parse(path))
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and "<think>" in node.value
     })
 
@@ -1020,7 +1004,7 @@ def _find_json_slicing(path: Path) -> list[int]:
     思考區塊、圍欄、前後的說明各寫一份就會有一份沒處理。照固定前綴切的（SSE 的 `data:`）、照 HTML 標籤抓的不算。"""
     tree = _parse(path)
     bracket_regex = any(isinstance(node, ast.Constant) and isinstance(node.value, str) and _BRACKET_SPAN.search(node.value)
-                        for node in ast.walk(tree))
+                        for node in _nodes(tree))
 
     def finds(expr) -> bool:
         return any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
@@ -1028,12 +1012,12 @@ def _find_json_slicing(path: Path) -> list[int]:
 
     # 先存進變數再切的（`start = s.find("[")`、`start, end = s.find("["), s.rfind("]")`）也算：記下這些變數名
     found_names = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Assign) and finds(node.value):
             for target in node.targets:
                 found_names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
     hits = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "loads"
                 and isinstance(node.func.value, ast.Name) and node.func.value.id == "json" and node.args):
             continue
@@ -1053,7 +1037,7 @@ def _find_thread_unarchive(path: Path) -> list[int]:
     """自己呼叫 `edit(archived=False)` 解封 thread。一律走 `utils.discord_threads.reopen_thread`：封存的 thread
     改不了也刪不了訊息，失敗怎麼處理只留一份。"""
     return sorted({
-        node.lineno for node in ast.walk(_parse(path))
+        node.lineno for node in _nodes(_parse(path))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "edit"
         and any(k.arg == "archived" and isinstance(k.value, ast.Constant) and k.value.value is False
                 for k in node.keywords)
@@ -1065,7 +1049,7 @@ def _find_config_json_writes(path: Path) -> list[int]:
     `ChannelConfig.update_config`：寫入前重讀最新內容、只改這次的 key、安全寫入加備份（
     整份寫回快取的話，手改的內容會被蓋掉，檔案壞掉時會被寫成只剩一個 key）。"""
     hits = set()
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -1130,7 +1114,7 @@ def _find_hand_rolled_daily_quotas(path: Path) -> list[int]:
     """`_quota = ["", 0]` 這種自己用（日期, 次數）記每天額度的寫法。每天幾次的計數一律用 `utils.daily_quota.DailyQuota`
     （看圖補字典、插話查詢都用它）。寫法是個 list 字面值，所以走 AST。"""
     hits: list[int] = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.Assign):
             targets = node.targets
         elif isinstance(node, ast.AnnAssign):
@@ -1160,7 +1144,7 @@ def _is_http_startswith(node: ast.AST) -> bool:
 
 def _find_link_only_checks_in_tree(tree: ast.AST) -> list[int]:
     hits = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("all", "any")
                 and node.args and isinstance(node.args[0], ast.GeneratorExp)
                 and any(_is_http_startswith(inner) for inner in ast.walk(node.args[0].elt))):
@@ -1181,23 +1165,23 @@ def _find_ffprobe_calls(path: Path) -> list[int]:
     """找自己組 ffprobe 指令的地方。讀影片長度一律走 `utils.media_probe.probe_duration`（逾時、失敗回 0、
     收掉子行程只有一份）。指令寫在字串裡，所以走 AST。"""
     return sorted({
-        node.lineno for node in ast.walk(_parse(path))
+        node.lineno for node in _nodes(_parse(path))
         if isinstance(node, ast.Constant) and node.value == "ffprobe"
     })
 
 
-def _code_strings_in_tree(tree: ast.Module):
+@functools.lru_cache(maxsize=1)
+def _code_strings_in_tree(tree: ast.AST) -> tuple[tuple[int, str], ...]:
     """程式裡的字串常數（含 f-string 的固定部分）→ (行號, 內容)；docstring 不算。SQL、連線字串寫在字串裡，
     逐行比對會被遮掉，要看字串本身就走這裡。"""
     docstrings: set[int] = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
             first = node.body[0]
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
                 docstrings.add(id(first.value))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
-            yield node.lineno, node.value
+    return tuple((node.lineno, node.value) for node in _nodes(tree)
+                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings)
 
 
 _INVENTORY_ENDPOINT = re.compile(r"/api/v1/(models|system-stats)\b")
@@ -1221,7 +1205,7 @@ def _find_browser_user_agents(path: Path) -> list[int]:
 
 def _find_browser_user_agents_in_tree(tree: ast.Module) -> list[int]:
     hits = {line for line, text in _code_strings_in_tree(tree) if "Mozilla/5.0" in text}
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Import) and any(alias.name.split(".")[0] == "fake_useragent" for alias in node.names):
             hits.add(node.lineno)
         elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "fake_useragent":
@@ -1243,7 +1227,7 @@ def _find_hand_rolled_foreground_waits_in_tree(tree: ast.Module) -> list[int]:
                                                    and n.func.attr == "foreground_recently_active"))
                    for n in ast.walk(node))
 
-    return sorted(node.lineno for node in ast.walk(tree) if isinstance(node, ast.While) and calls_it(node.test))
+    return sorted(node.lineno for node in _nodes(tree) if isinstance(node, ast.While) and calls_it(node.test))
 
 
 def _find_sqlite_openers(path: Path) -> list[int]:
@@ -1286,7 +1270,7 @@ def _find_hand_rolled_shared_resources_in_tree(tree: ast.Module) -> list[int]:
     """自己寫「全程式共用一份」：`get_shared_*`／`close_shared_*` 裡用 `global` 改模組變數。只開一次、
     關了不再開這兩件各自寫，總有一份漏掉「關了不再開」，停機時又開一條沒人關的連線，行程退不出去。"""
     return sorted(
-        node.lineno for node in ast.walk(tree)
+        node.lineno for node in _nodes(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name.startswith(("get_shared_", "close_shared_"))
         and any(isinstance(inner, ast.Global) for inner in ast.walk(node))
@@ -1301,7 +1285,7 @@ def _find_market_db_opens_in_tree(tree: ast.Module) -> list[int]:
     """自己開市集資料庫：用到 `MARKET_DB` 這個名字，或程式裡寫了 `market.db` 這個檔名。商品與交易的正本只能經
     `services.market_db` 讀寫：共用一條連線排隊寫入，自己另開一條的話兩邊的寫入會互相等、讀到寫一半的資料。"""
     found = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Name) and node.id == "MARKET_DB":
             found.add(node.lineno)
         elif isinstance(node, ast.Attribute) and node.attr == "MARKET_DB":
@@ -1324,7 +1308,7 @@ def _find_user_date_parsing(path: Path) -> list[int]:
     if Path(path).relative_to(SRC_DIR).parts[0] != "commands":
         return []
     return sorted({
-        node.lineno for node in ast.walk(_parse(path))
+        node.lineno for node in _nodes(_parse(path))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
         and node.func.attr in ("strptime", "fromisoformat")
     })
@@ -1395,17 +1379,8 @@ def _string_mentions(*needles: str):
     """找指向特定檔案或工具的字串（說明文字 docstring 不算）。網址或路徑寫在字串裡，
     regex 規則看不到（字串會被遮掉），所以走 AST。"""
     def finder(path: Path) -> list[int]:
-        tree = _parse(path)
-        docstrings = {
-            id(node.body[0].value) for node in ast.walk(tree)
-            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)
-        }
-        return sorted({
-            node.lineno for node in ast.walk(tree)
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings
-            and any(needle in node.value for needle in needles)
-        })
+        return sorted({line for line, text in _code_strings_in_tree(_parse(path))
+                       if any(needle in text for needle in needles)})
     return finder
 
 
@@ -1432,7 +1407,7 @@ def _find_sleep_until_in_tree(tree: ast.Module) -> list[int]:
                    and n.func.attr == "total_seconds" for n in ast.walk(node))
 
     hits: set[int] = set()
-    for func in ast.walk(tree):
+    for func in _nodes(tree):
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         timed: set[str] = set()
@@ -1456,7 +1431,7 @@ def _find_tool_call_messages(path: Path) -> list[int]:
     """自己組工具呼叫訊息（`{"role": "tool", ...}` 或帶 `tool_call_id` 的 dict）的地方。格式一律走
     `llm.client.tool_calls`：每個 tool_call_id 都要回、id 要對上，少一則後端就拒絕。"""
     found = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if not isinstance(node, ast.Dict):
             continue
         pairs = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
@@ -1473,7 +1448,7 @@ def _find_message_splitters(path: Path) -> list[int]:
     """自己寫「把長文切成 Discord 放得下的多段」的函式。一律走 `utils.discord_content.split_message`：不丟內容、
     優先在換行與空白切、不把暴雷標記 `||` 切壞。"""
     return sorted(
-        node.lineno for node in ast.walk(_parse(path))
+        node.lineno for node in _nodes(_parse(path))
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _SPLITTER_NAME.match(node.name)
     )
 
@@ -1482,7 +1457,7 @@ def _find_direct_searxng_queries(path: Path) -> list[int]:
     """直接呼叫 `fetch_web_results` 打 SearXNG 的地方。一律走 `llm.retrievers.web.search_web`：哪類題目用哪組引擎、
     結果太少時換通用引擎補查，都是實測出來的規則，只能有一份。"""
     found = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
@@ -1496,7 +1471,7 @@ def _find_direct_browser_opens(path: Path) -> list[int]:
     開哪個網址、多久開一次、每天幾次、哪個引擎停用中都在 `browser_search` 管，繞過去就沒有節流，網址也不再只由
     程式用查詢字組。"""
     found = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
@@ -1511,7 +1486,7 @@ def _find_local_web_searches(path: Path) -> list[int]:
     """在這個行程直接查 SearXNG 的寫法：import 或呼叫 `search_web`，或建沒有給 `search=` 的 `WebSearchTools`（沒給就在
     這個行程查）。查 SearXNG 的只有 search-mcp：bot 的網搜一律請它查，引擎暫避、快取、被擋的紀錄才只有一份。"""
     found = []
-    for node in ast.walk(_parse(path)):
+    for node in _nodes(_parse(path)):
         if isinstance(node, ast.ImportFrom) and any(alias.name == "search_web" for alias in node.names):
             found.append(node.lineno)
         elif isinstance(node, ast.Call):
@@ -1532,7 +1507,7 @@ def _url_name(node: ast.AST) -> bool:
 
 def _find_raw_url_dedup_in_tree(tree: ast.AST) -> list[int]:
     hits = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if (isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
                 and _url_name(node.left)):
             hits.append(node.lineno)                                    # url not in seen
@@ -1578,11 +1553,11 @@ def _find_guardrails_path_uses_in_tree(tree: ast.Module) -> list[int]:
     程式裡直接寫守則檔檔名的字串也算違規；設定欄位的預設值那一份列在規則的 allowed。
     """
     stackers = {"persona_system"} | {
-        alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        alias.asname for node in _nodes(tree) if isinstance(node, ast.ImportFrom)
         for alias in node.names if alias.name == "persona_system" and alias.asname
     }
     fine: set[int] = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
@@ -1600,7 +1575,7 @@ def _find_guardrails_path_uses_in_tree(tree: ast.Module) -> list[int]:
             return node.attr in _GUARDRAILS_PATH_ATTRS
         return isinstance(node, ast.Name) and node.id in _GUARDRAILS_PATH_CONSTANTS and isinstance(node.ctx, ast.Load)
 
-    hits = {node.lineno for node in ast.walk(tree) if uses_the_path(node) and id(node) not in fine}
+    hits = {node.lineno for node in _nodes(tree) if uses_the_path(node) and id(node) not in fine}
     hits |= {lineno for lineno, text in _code_strings_in_tree(tree) if text.endswith(_GUARDRAILS_FILE_NAME)}
     return sorted(hits)
 
@@ -1628,7 +1603,7 @@ def _holds_guilds(node: ast.AST) -> bool:
 
 def _find_guild_lists_in_tree(tree: ast.Module) -> list[int]:
     found = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Attribute) and node.attr == "guilds" and _holds_guilds(node.value):
             found.add(node.lineno)
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
@@ -1663,7 +1638,7 @@ def _own_nodes(scope: ast.AST):
 
 def _scopes(tree: ast.Module):
     yield tree
-    yield from (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
+    yield from (n for n in _nodes(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
 
 
 def _bound_names(target: ast.AST) -> set[str]:
@@ -1775,7 +1750,7 @@ def _reads_resolved(node: ast.AST) -> bool:
 def _find_reply_target_reads_in_tree(tree: ast.Module) -> list[int]:
     """同一個檔又讀 Discord 附上的被回覆那則（`resolved`）、又自己 `fetch_message(`：自己寫了一份「回覆指到的那則：
     附上的優先、沒有才讀」。看整個檔：讀的那段常拆成另一個小函式，只看同一個函式抓不到。回 `fetch_message(` 那幾行。"""
-    nodes = list(ast.walk(tree))
+    nodes = _nodes(tree)
     if not any(_reads_resolved(node) for node in nodes):
         return []
     return sorted(node.lineno for node in nodes if isinstance(node, ast.Call) and _call_name(node) == "fetch_message")
@@ -1789,7 +1764,7 @@ def _find_repost_poster_reads_in_tree(tree: ast.Module) -> list[int]:
     """自己認 bot 的自動轉貼是替誰轉的：`if`／條件式的條件叫 `is_link_repost(`、分支裡讀 `resolved`（原訊息）。
     只看分支：同一個函式先排除轉貼、再讀別的回覆（插話認她掛錯人）是另一件事，不算。"""
     found = []
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if not isinstance(node, (ast.If, ast.IfExp)) or not any(
                 _call_name(n) == "is_link_repost" for n in ast.walk(node.test)):
             continue
@@ -1833,7 +1808,7 @@ def _find_hand_rolled_job_recording_in_tree(tree: ast.Module) -> list[int]:
     """自己寫一件 Hermes 工作的單件收尾：同一個函式（含裡面的小函式）裡又叫 runner 的 `.run(`、又用 `expect="running"`
     改這件的結果。回那個函式的行號。"""
     return sorted({
-        node.lineno for node in ast.walk(tree)
+        node.lineno for node in _nodes(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and any(_runs_a_hermes_job(n) for n in ast.walk(node)) and any(_expects_running(n) for n in ast.walk(node))
     })
@@ -1885,7 +1860,7 @@ def _find_hand_rolled_week_ranges_in_tree(tree: ast.Module) -> list[int]:
     """自己把句子裡的「上週」「這週」換成日期範圍：同一個函式裡有找週的時間詞的字串（docstring 不算）、又叫 `.weekday()`。
     回那個函式的行號。"""
     return sorted({
-        node.lineno for node in ast.walk(tree)
+        node.lineno for node in _nodes(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and any(_call_name(n) == "weekday" for n in ast.walk(node))
         and any(_names_a_week_word(text) for _line, text in _code_strings_in_tree(node))
@@ -2790,7 +2765,6 @@ def _source_files():
         yield rel, path
 
 
-@functools.cache
 def _code_lines(path: Path) -> list[tuple[int, str]]:
     """回傳 (行號, 只剩程式碼的該行)——註解與一般字串遮成空白。f-string 的固定部分照樣看得到：
     Python 3.12 起 f-string 拆成 FSTRING_* token、不算 STRING，「實體表名」那條 pattern 靠這點才比得到。
@@ -2798,9 +2772,6 @@ def _code_lines(path: Path) -> list[tuple[int, str]]:
     用 `tokenize` 而不是「開頭是不是 #」：說明文字裡本來就會提到被禁的樣式
     （例如 docstring 寫「不要自己 psycopg2.connect(...)」），用行首判斷會誤判，
     而**誤判會讓容器啟動 gate 紅掉**，比漏判更難收拾。
-
-    快取理由同 `_parse`：每條 regex 規則都會各掃一遍同一批檔，而 tokenize 是重工。
-    **回傳的 list 不可以被 caller 就地修改**（現在都只讀著跑 regex），否則會污染快取。
     """
     src = path.read_text(encoding="utf-8")
     lines = src.splitlines()
@@ -2825,27 +2796,61 @@ def _code_lines(path: Path) -> list[tuple[int, str]]:
     return list(enumerate(masked, 1))
 
 
+def _scan_rules(files, rules: list[Rule]) -> dict[Rule, list[str]]:
+    """按檔案共用語法樹和遮罩文字，按規則分組回報，留住每一條違規的檔名與行號。"""
+    offenders = {rule: [] for rule in rules}
+    for rel, path in files:
+        lines = None
+        try:
+            for rule in rules:
+                if rule.allows(rel):
+                    continue
+                if rule.finder is not None:
+                    hits = rule.finder(path)
+                else:
+                    if lines is None:
+                        lines = _code_lines(path)
+                    assert rule.pattern is not None
+                    hits = (i for i, line in lines if rule.pattern.search(line))
+                offenders[rule].extend(f"{rel}:{i}" for i in hits)
+        finally:
+            # 下一輪可能在同一路徑驗證修改後的原始碼。
+            _parse.cache_clear()
+            _nodes.cache_clear()
+            _code_strings_in_tree.cache_clear()
+    return offenders
+
+
 class NoReinventedWheelsTests(unittest.TestCase):
     """掃原始碼而非列舉模組——列舉只擋得住今天存在的檔案，掃描連明天新增的也擋。"""
 
     def test_every_shared_component_has_one_source(self):
-        for rule in RULES:
+        for rule, offenders in _scan_rules(_source_files(), RULES).items():
             with self.subTest(rule=rule.name):
-                offenders = []
-                for rel, path in _source_files():
-                    if rule.allows(rel):
-                        continue
-                    if rule.finder is not None:
-                        offenders.extend(f"{rel}:{i}" for i in rule.finder(path))
-                        continue
-                    for i, line in _code_lines(path):
-                        if re.search(rule.pattern, line):
-                            offenders.append(f"{rel}:{i}")
                 self.assertEqual(
                     offenders, [],
                     f"「{rule.name}」只能有一個來源（{rule.canonical}）；"
                     f"以下自己造了一份：{offenders}",
                 )
+
+    def test_shared_scan_preserves_lines_exemptions_and_fresh_reads(self):
+        """兩條規則讀同一批字串也都能報錯，允許的目錄不影響其他規則，重掃要看到已修好的檔案。"""
+        rules = [
+            Rule("字串", "共用", {"allowed/"}, finder=_string_mentions("marker")),
+            Rule("字尾", "共用", set(), finder=_string_mentions("ker")),
+            Rule("變數", "共用", set(), pattern=r"marker"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            first, second = Path(folder) / "a.py", Path(folder) / "b.py"
+            first.write_text('"""marker"""\nvalue = "marker"\nmarker = None\n', encoding="utf-8")
+            second.write_text('value = "marker"\n', encoding="utf-8")
+            files = [("a.py", first), ("allowed/b.py", second)]
+            found = _scan_rules(iter(files), rules)
+            self.assertEqual(found[rules[0]], ["a.py:2"])
+            self.assertEqual(found[rules[1]], ["a.py:2", "allowed/b.py:1"])
+            self.assertEqual(found[rules[2]], ["a.py:3"])
+            second.write_text("value = None\n", encoding="utf-8")
+            self.assertEqual(_scan_rules(files[1:], rules), {rule: [] for rule in rules})
 
 
 class TimezoneGuardTests(unittest.TestCase):
@@ -3995,7 +4000,8 @@ class PromptCacheRuleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "sample.py"
             path.write_text(src, encoding="utf-8")
-            return [i for i, line in _code_lines(path) if re.search(rule.pattern, line)]
+            assert rule.pattern is not None
+            return [i for i, line in _code_lines(path) if rule.pattern.search(line)]
 
     def test_catches_a_module_level_prompt_cache_dict(self):
         self.assertEqual([1], self._hits('_PROMPT_CACHE: dict = {"text": None, "key": None}\n'))
@@ -4169,7 +4175,7 @@ class UndefinedConstantTests(unittest.TestCase):
         for rel, path in _source_files():
             tree = _parse(path)
             defined = set(dir(builtins))
-            for node in ast.walk(tree):
+            for node in _nodes(tree):
                 if isinstance(node, ast.Assign):
                     for t in node.targets:
                         if isinstance(t, ast.Name):
@@ -4192,7 +4198,7 @@ class UndefinedConstantTests(unittest.TestCase):
                     if isinstance(target, ast.Name):
                         defined.add(target.id)
 
-            for node in ast.walk(tree):
+            for node in _nodes(tree):
                 if (
                     isinstance(node, ast.Name)
                     and isinstance(node.ctx, ast.Load)
@@ -4451,7 +4457,7 @@ class SponsorThreadEntryGuardTests(unittest.TestCase):
     def test_every_message_event_entry_asks_about_sponsor_threads_first(self):
         seen, missing = set(), []
         for rel, path in _source_files():
-            for node in ast.walk(_parse(path)):
+            for node in _nodes(_parse(path)):
                 if not _is_event_handler(node):
                     continue
                 seen.add((rel, node.name))
@@ -4465,7 +4471,7 @@ class SponsorThreadEntryGuardTests(unittest.TestCase):
     def test_the_detector_itself(self):
         def first(src):
             tree = ast.parse(textwrap.dedent(src))
-            return next(n for n in ast.walk(tree) if _is_event_handler(n))
+            return next(n for n in _nodes(tree) if _is_event_handler(n))
 
         ok = first("""
             @bot.event

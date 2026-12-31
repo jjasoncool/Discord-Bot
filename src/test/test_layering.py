@@ -11,7 +11,9 @@
 import ast
 import os
 import sys
+import tempfile
 import unittest
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,22 +111,21 @@ def imports_in(tree: ast.Module):
     """(行號, 匯入的模組) ——略過 `if TYPE_CHECKING:` 區塊；相對 import 不會跨層，也略過。"""
     skip = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
-            skip.update(id(sub) for sub in ast.walk(node))
-    for node in ast.walk(tree):
         if id(node) in skip:
             continue
-        if isinstance(node, ast.Import):
+        if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
+            skip.update(id(sub) for sub in ast.walk(node))
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 yield node.lineno, alias.name
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             yield node.lineno, node.module
 
 
-def project_modules():
+def project_modules(root: Path):
     """(模組名, 檔案路徑)：bot 行程會載入的程式。"""
-    for path in sorted(Path(SRC_DIR).rglob("*.py")):
-        rel = path.relative_to(SRC_DIR)
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root)
         if set(rel.parts) & SKIP_DIRS:
             continue
         module = ".".join(rel.with_suffix("").parts)
@@ -133,77 +134,96 @@ def project_modules():
         yield module, path
 
 
-def violations():
-    unclassified, upward, cross, discord_hits = [], [], [], []
-    for module, path in project_modules():
+@dataclass
+class LayerScan:
+    unclassified: list[str] = field(default_factory=list)
+    upward: list[str] = field(default_factory=list)
+    cross: list[str] = field(default_factory=list)
+    discord_hits: list[str] = field(default_factory=list)
+    present: set[tuple[str, str]] = field(default_factory=set)
+
+
+def scan_layers(root: Path) -> LayerScan:
+    """例外清單也要查實際的匯入關係，與違規清單共用同一遍掃描。"""
+    result = LayerScan()
+    for module, path in project_modules(root):
         level = layer_of(module)
         if level is None:
-            unclassified.append(module)
-            continue
+            result.unclassified.append(module)
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for lineno, target in imports_in(tree):
-            where = f"{path.relative_to(SRC_DIR)}:{lineno}"
+            result.present.add((module, target))
+            if level is None:
+                continue
+            where = f"{path.relative_to(root)}:{lineno}"
             if target.split(".")[0] in OTHER_CONTAINERS:
                 if (module, target) not in CROSS_CONTAINER_ALLOWED:
-                    cross.append(f"{where}: {module} → {target}")
+                    result.cross.append(f"{where}: {module} → {target}")
                 continue
             if target.split(".")[0] == "discord":
                 if level in DISCORD_FREE_LAYERS or (level == BASE and module not in DISCORD_HELPERS_IN_BASE):
-                    discord_hits.append(f"{where}: {NAMES[level]}層的 {module} → {target}")
+                    result.discord_hits.append(f"{where}: {NAMES[level]}層的 {module} → {target}")
                 continue
             target_level = layer_of(target)
             if target_level is not None and target_level > level:
-                upward.append(f"{where}: {NAMES[level]}層的 {module} → {NAMES[target_level]}層的 {target}")
-    return unclassified, upward, cross, discord_hits
-
-
-def discord_importers():
-    """有（執行時）import discord 的模組名，給例外清單的殭屍檢查用。"""
-    found = set()
-    for module, path in project_modules():
-        for _, target in imports_in(ast.parse(path.read_text(encoding="utf-8"))):
-            if target.split(".")[0] == "discord":
-                found.add(module)
-    return found
+                result.upward.append(f"{where}: {NAMES[level]}層的 {module} → {NAMES[target_level]}層的 {target}")
+    return result
 
 
 class LayeringTests(unittest.TestCase):
     """掃 bot 行程會載入的每個模組，照分類表檢查真的程式；下一組才是測守衛本身。"""
 
+    @classmethod
+    def setUpClass(cls):
+        cls.scan = scan_layers(Path(SRC_DIR))
+
     def test_every_module_has_a_layer(self):
-        unclassified, _, _, _ = violations()
+        unclassified = self.scan.unclassified
         self.assertEqual(unclassified, [], "新模組要先在 LAYERS 登記屬於哪一層（並寫理由）：\n  " + "\n  ".join(unclassified))
 
     def test_imports_only_point_down_or_sideways(self):
-        _, upward, _, _ = violations()
+        upward = self.scan.upward
         self.assertEqual(upward, [], "往上 import：下層不該認得上層。改成由上層把東西交進來（介面、callback），"
                                      "或把放錯層的模組搬到對的層，或改 LAYERS 的分類並寫理由：\n  " + "\n  ".join(upward))
 
     def test_no_new_cross_container_imports(self):
-        _, _, cross, _ = violations()
+        cross = self.scan.cross
         self.assertEqual(cross, [], "bot 直接 import 另一個容器的程式。共用的東西抽進 utils/，或暫列 CROSS_CONTAINER_ALLOWED 並寫理由：\n  "
                                     + "\n  ".join(cross))
 
     def test_technology_and_service_layers_do_not_import_discord(self):
-        _, _, _, hits = violations()
+        hits = self.scan.discord_hits
         self.assertEqual(hits, [], "技術層、服務層（與基礎層的非 Discord 工具）不認 discord：型別註解放進 `if TYPE_CHECKING:`，"
                                    "要 Discord 物件就由功能層或介面層傳進來，向 Discord 要資料的那段搬去呼叫端：\n  " + "\n  ".join(hits))
 
     def test_allowlist_only_holds_real_edges(self):
         """例外清單裡的邊要真的存在；清掉違規後要把它從清單拿掉，不留殭屍。"""
-        present = set()
-        for module, path in project_modules():
-            for _, target in imports_in(ast.parse(path.read_text(encoding="utf-8"))):
-                present.add((module, target))
+        present = self.scan.present
         stale = sorted(edge for edge in CROSS_CONTAINER_ALLOWED if edge not in present)
         self.assertEqual(stale, [], f"例外清單裡已經不存在的邊，請拿掉：{stale}")
-        importers = discord_importers()
+        importers = {module for module, target in present if target.split(".")[0] == "discord"}
         stale_helpers = sorted(name for name in DISCORD_HELPERS_IN_BASE if name not in importers)
         self.assertEqual(stale_helpers, [], f"這些基礎層模組已經不 import discord，請從 DISCORD_HELPERS_IN_BASE 拿掉：{stale_helpers}")
 
 
 class LayerTableTests(unittest.TestCase):
     """守衛本身：分類表的解讀方式。"""
+
+    def test_scan_keeps_each_kind_of_violation_and_only_runtime_edges(self):
+        """同一個函式同時違反三條規則，下一次掃描還要看得見修正。"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "services" / "sample.py"
+            source.parent.mkdir()
+            source.write_text("if TYPE_CHECKING:\n    import utils\n"
+                              "def load():\n    import commands, discord, scraper\n", encoding="utf-8")
+            scan = scan_layers(root)
+            self.assertEqual(scan.present, {(f"services.{source.stem}", target) for target in ("commands", "discord", "scraper")})
+            for hits in (scan.upward, scan.discord_hits, scan.cross):
+                self.assertEqual(len(hits), 1)
+                self.assertIn("sample.py:4", hits[0])
+            source.write_text("", encoding="utf-8")
+            self.assertEqual(scan_layers(root), LayerScan())
 
     def test_more_specific_prefix_wins(self):
         self.assertEqual(layer_of("llm.persona.agent.batch"), FEATURE)
