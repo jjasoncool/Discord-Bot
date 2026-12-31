@@ -17,6 +17,7 @@ import logging
 from contextlib import AbstractContextManager
 from typing import Callable, Iterable, Optional, Protocol, Sequence
 
+from llm.client.gpu_gate import Priority, gpu_priority
 from sys_settings.search_settings import SEARCH_SETTINGS
 
 logger = logging.getLogger(__name__)
@@ -62,7 +63,8 @@ class Embedder:
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         client = self._client()
-        with self._gate():
+        # 文件批次永遠讓位給問句，查詢與重排則沿用這次 MCP 呼叫的順位。
+        with gpu_priority(Priority.BACKGROUND), self._gate():
             return client.get_text_embedding_batch(list(texts))
 
     def embed_query(self, text: str, *, max_wait_seconds: Optional[float] = None) -> list[float]:

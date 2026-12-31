@@ -72,6 +72,7 @@ from typing import Any, Awaitable, Callable, Collection, Optional, Sequence, Typ
 
 from mcp.client.client import Client
 
+from llm.client.gpu_gate import Priority, current_priority
 from llm.client.tool_calls import ToolArgumentError, ToolRunner, combine_runners, parse_arguments
 from llm.retrievers.web.browser_search import REASON_BLOCKED, REASON_LAYOUT, kind_of
 from llm.retrievers.web.search import DAILY_TEMPERATURE
@@ -81,7 +82,9 @@ from utils import hot_files, owner_alerts
 from sys_settings.llm_settings import AskAIIntelSettings, AskAIWebSettings
 from sys_settings.notify_settings import NotifyServerSettings
 from sys_settings import switches, tool_access
-from sys_settings.search_settings import INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, WEB_CALL_META, BrowserSearchSettings
+from sys_settings.search_settings import (
+    INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_PRIORITY_META, WEB_CALL_META, BrowserSearchSettings,
+)
 from utils.safe_fetch import public_url
 from sys_settings.time_settings import APP_TZ
 
@@ -142,13 +145,18 @@ class IntelSearchSession:
             args = parse_arguments(arguments)
         except ToolArgumentError as exc:
             return {"error": str(exc)}
+        options = {}
         if name == "search":
             # 模型寫的查詢字（下面會換成發問者的原句）：回應紀錄與夜間候選看它查了什麼
             record["query"] = str(args.get("query") or "")[:200]
             args["limit"] = self._search_limit(args.get("limit"))
             if self.question:
                 args["question"] = self.question
-        result = await _call_tool(self._target, self.settings, name, args)
+            # 行程間不會帶過 ContextVar，只有插話與背景工作要請搜尋端降級。
+            priority = current_priority()
+            if priority > Priority.DIRECT:
+                options["meta"] = {SEARCH_PRIORITY_META: priority.name}
+        result = await _call_tool(self._target, self.settings, name, args, **options)
         if result.is_error:
             text = "".join(getattr(part, "text", "") for part in result.content or [])
             return {"error": text or "工具執行失敗"}

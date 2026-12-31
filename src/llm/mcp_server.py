@@ -95,6 +95,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from llm.client.anthropic_client import ClaudeCallError, ClaudeClient
+from llm.client.gpu_gate import Priority, gpu_priority
 from llm.persona.member_names import exported_name_parts, query_names_member, url_names_member
 from llm.retrievers.web import browser_search
 from llm.retrievers.web.searxng import (
@@ -109,7 +110,8 @@ from services.search.text import bigram_tokens, normalize, page_excerpt, read_pa
 from sys_settings.llm_settings import AskAIWebSettings
 from sys_settings.notify_settings import WEB_SEARCH_ARGS_HEADER, WEB_TICKET_HEADER, NotifyServerSettings
 from sys_settings.search_settings import (
-    INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_SETTINGS, WEB_CALL_MAX_AGE_SECONDS, WEB_CALL_META, WEB_TICKET_META,
+    INTERNET_SEARCH_TOOL, READ_WEBPAGE_TOOL, SEARCH_PRIORITY_META, SEARCH_SETTINGS, WEB_CALL_MAX_AGE_SECONDS,
+    WEB_CALL_META, WEB_TICKET_META,
 )
 from utils.safe_fetch import public_only_session, public_url
 
@@ -153,11 +155,16 @@ def search(
     until: Optional[str] = None,
     limit: int = 10,
     question: Optional[str] = None,
+    ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     index: SearchIndex = index_provider()
     started = time.monotonic()
     try:
-        hits = index.search(query, sources=sources, since=since, until=until, limit=limit, question=question)
+        # 問句向量與重排共用同一輪的順位。任何客戶端都能帶標記，所以只允許降級。
+        level = _request_meta(ctx).get(SEARCH_PRIORITY_META)
+        priority = Priority[level] if level in (Priority.AMBIENT.name, Priority.BACKGROUND.name) else Priority.DIRECT
+        with gpu_priority(priority):
+            hits = index.search(query, sources=sources, since=since, until=until, limit=limit, question=question)
     except _READABLE_ERRORS as exc:
         raise ToolError(str(exc)) from exc
     logger.info("search sources=%s since=%s until=%s 原句=%s → %d 筆（%.1f 秒）",

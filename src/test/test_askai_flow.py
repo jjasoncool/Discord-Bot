@@ -52,6 +52,8 @@ from utils import output_intent  # noqa: E402
 
 def setUpModule():
     unittest.enterModuleContext(mock.patch.object(ClaudeSettings, "workspace_key", return_value="fake"))
+    # 假提問不能在其他測試留下前景活動，讓背景任務真的等完整個讓位期。
+    unittest.enterModuleContext(mock.patch.object(lc, "note_foreground_activity"))
 
 
 def _gone():
@@ -1472,10 +1474,13 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([lc.IN_SPONSOR_THREAD], replies)
 
     async def test_worker_preserves_the_model_note_and_attachment_plan(self):
+        from llm.client.gpu_gate import Priority, current_priority
+
         cog = lc.LLMCommands.__new__(lc.LLMCommands)
-        handled, foreground = [], []
+        handled, foreground, priorities = [], [], []
 
         async def handle(interaction, question, image, cancel_event, *, model, note, plan):
+            priorities.append(current_priority())
             handled.append((question, model, note, plan))
 
         cog._handle_askai_request = handle
@@ -1495,6 +1500,7 @@ class AskaiPremiumRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([("高階題", SONNET, None, None), ("本地題", None, "一句話", None),
                           (_WORD_REQUEST, SONNET, None, plan)], handled)
         self.assertIs(plan, handled[2][3])
+        self.assertEqual([Priority.INTERACTIVE] * len(items), priorities)
         self.assertEqual(1, len(foreground), "只有本地題結束時標記前景活動")
 
     def test_two_workers_are_started_one_per_queue(self):

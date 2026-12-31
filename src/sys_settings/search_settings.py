@@ -20,6 +20,8 @@ from sys_settings.paths import ARTICLES_DB
 INTERNET_SEARCH_TOOL = "internet_search"
 #: search-mcp 給 Hermes 的讀網頁工具名稱（交辦研究、夜間工作讀搜到的網頁全文）
 READ_WEBPAGE_TOOL = "read_webpage"
+#: 情報搜尋只用這個 MCP 標記降低排隊順位，不放在模型能填的工具參數裡。
+SEARCH_PRIORITY_META = "discord-bot/search-priority"
 #: bot 呼叫 `internet_search` 時放在 MCP `_meta` 裡的標記：bot 自己的網搜（插話、/askai、夜間、狀態面板）帶它，
 #: search-mcp 驗過上面的憑證才照路由查、不做名字檢查（bot 送出前做過）、回完整的結果。值是字典：`route`
 #: （categories、time_range、language、engines）、`ticket`（SearXNG 壞掉時 Claude 網搜備援記帳用的號碼牌，沒有就

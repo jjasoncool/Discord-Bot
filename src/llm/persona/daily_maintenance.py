@@ -38,6 +38,7 @@ from datetime import date, datetime, timedelta
 from functools import cache
 from typing import Optional
 
+from llm.client.gpu_gate import Priority, gpu_priority
 from sys_settings.llm_settings import LLMServiceSettings, load_llm_runtime_config
 from sys_settings.time_settings import APP_TZ
 from utils.discord_members import main_guild
@@ -71,7 +72,9 @@ async def run_once(guild) -> bool:
         return False
     _running = True
     try:
-        await _run_steps(guild)
+        # 主控台補跑也屬於批次，不繼承操作人的互動順位。
+        with gpu_priority(Priority.BACKGROUND):
+            await _run_steps(guild)
     finally:
         _running = False
     return True

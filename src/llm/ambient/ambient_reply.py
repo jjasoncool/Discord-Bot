@@ -139,7 +139,7 @@ from llm.preprocess.emoji_text_utils import (
     preview_marker,
     strip_preview_markers,
 )
-from llm.client.gpu_gate import foreground_recently_active, stream_busy
+from llm.client.gpu_gate import Priority, foreground_recently_active, gpu_priority, stream_busy
 from llm.client.tool_calls import has_tool_call_text
 from sys_settings import switches
 from sys_settings.time_settings import APP_TZ
@@ -481,20 +481,11 @@ async def _build_persona_context(
 
         loop = asyncio.get_running_loop()
         names = member_names_from_guild(message.guild)
-        rag_context, _meta = await loop.run_in_executor(
-            None,
-            functools.partial(
-                retrieve_rag_context_sync,
-                query,
-                message.guild.id if message.guild else None,
-                message.author.id,
-                participant_ids,
-                logger,
-                _SETTINGS.persona_top_k,
-                # 檢索字串裡的 @ 已經換成名字，被 @ 的人要明說，檢索端才找得到他的卡
-                mentioned_user_ids=mentioned_ids,
-                member_names=names,
-            ),
+        rag_context, _meta = await asyncio.to_thread(
+            retrieve_rag_context_sync, query, message.guild.id if message.guild else None,
+            message.author.id, participant_ids, logger, _SETTINGS.persona_top_k,
+            # 檢索字串裡的 @ 已經換成名字，被 @ 的人要明說，檢索端才找得到他的卡
+            mentioned_user_ids=mentioned_ids, member_names=names,
         )
         persona_context = _rag_to_persona_lines(rag_context)
         # 名字對照：在場的人＋有卡的人，誰還有別的叫法（「一野」就是糯糯）。人物卡最多 3 張、
@@ -687,21 +678,15 @@ async def _build_chat_callback_context(
 
     try:
         loop = asyncio.get_running_loop()
-        candidates = await loop.run_in_executor(
-            None,
-            functools.partial(
-                search_chat,
-                question=query,
-                limit=_SETTINGS.callback_candidate_pool,
-                logger=logger,
-                candidate_ids=None,                   # 全庫
-                channel_id=str(message.channel.id),   # 收斂本頻道（chat 無 guild_id）
-                before_timestamp=before_ts,
-                author_id=target_id,                  # 有 target → 只撈本人原話；None → 全作者
-                return_meta=True,
-                min_chars=_SETTINGS.callback_min_chars,   # SQL 就擋掉太短的，候選池不被反應詞佔掉
-                timeout_seconds=_SETTINGS.callback_search_timeout_seconds,   # 磁碟忙時不等到天荒地老：沒有回憶照樣能回
-            ),
+        candidates = await asyncio.to_thread(
+            search_chat, question=query, limit=_SETTINGS.callback_candidate_pool, logger=logger,
+            candidate_ids=None,                   # 全庫
+            channel_id=str(message.channel.id),   # 收斂本頻道（chat 無 guild_id）
+            before_timestamp=before_ts,
+            author_id=target_id,                  # 有 target → 只撈本人原話；None → 全作者
+            return_meta=True,
+            min_chars=_SETTINGS.callback_min_chars,   # SQL 就擋掉太短的，候選池不被反應詞佔掉
+            timeout_seconds=_SETTINGS.callback_search_timeout_seconds,   # 磁碟忙時不等到天荒地老：沒有回憶照樣能回
         )
     except Exception as exc:
         logger.debug("ambient chat callback 檢索失敗：%s", exc)
@@ -1865,10 +1850,12 @@ async def _run_one_ambient_pass(
     gate = await _pass_gates(bot, message, directed, followup, burst)
     if gate is None:
         return
-    inputs = await _gather_inputs(bot, message, directed, followup, gate, stripped, has_image, ambient_model)
-    if inputs is None:
-        return
-    outcome, line_choice, reply = await _generate(inputs, ambient_model, directed, followup=followup)
+    # 接續借用點名的回覆方式，排隊仍等同自發插話。查詢與回答同一順位，事後記錄不繼承。
+    with gpu_priority(Priority.DIRECT if directed and not followup else Priority.AMBIENT):
+        inputs = await _gather_inputs(bot, message, directed, followup, gate, stripped, has_image, ambient_model)
+        if inputs is None:
+            return
+        outcome, line_choice, reply = await _generate(inputs, ambient_model, directed, followup=followup)
     # 夜間資料庫的候選：這次查過、而且在她看到的訊息裡原樣出現的詞（不管最後有沒有開口：查了就代表群裡在講）
     ambient_knowledge.collect_lookups(ambient_search.looked_up(getattr(inputs.search_tools, "records", None)),
                                       _newest_first(message, inputs.thread_map), guild=message.guild)

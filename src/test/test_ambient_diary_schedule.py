@@ -22,6 +22,7 @@ if SRC_DIR not in sys.path:
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.ambient import ambient_diary as diary  # noqa: E402
+from llm.client.gpu_gate import Priority, current_priority, gpu_priority  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 
 
@@ -58,6 +59,13 @@ class DiaryTickTests(unittest.IsolatedAsyncioTestCase):
     async def test_waking_up_too_late_waits_for_tomorrow(self):
         self.assertEqual(self.at(23, 30, day=15), await diary._tick(self.bot, self.at(23, 50)))
         self.assertEqual(0, self.written, "重啟錯過排定時刻就不補寫")
+
+    async def test_scheduled_diary_does_not_inherit_interactive_priority(self):
+        with gpu_priority(Priority.DIRECT), mock.patch.object(diary, "run_daily_reflection") as write:
+            write.side_effect = lambda bot: self.assertEqual(current_priority(), Priority.BACKGROUND)
+            await diary._tick(self.bot, self.at(23, 30))
+            write.assert_awaited_once()
+            self.assertEqual(current_priority(), Priority.DIRECT)
 
 
 class DiaryTextTests(unittest.IsolatedAsyncioTestCase):

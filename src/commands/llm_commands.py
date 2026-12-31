@@ -35,7 +35,7 @@ from llm.retrievers.web import (
 )
 from llm.retrievers.web.tools import WEB_SEARCH_TOOL
 from llm.ambient.ambient_search import name_parts_for
-from llm.client.gpu_gate import imagegen_busy, note_foreground_activity
+from llm.client.gpu_gate import Priority, gpu_priority, imagegen_busy, note_foreground_activity
 from llm.client.tool_calls import combine_runners
 from llm.ambient import ambient_knowledge
 from llm.persona.member_names import (member_names_from_guild, name_map_lines, query_names_member,
@@ -1408,8 +1408,9 @@ class LLMCommands(commands.Cog):
                     if not completion.done():
                         completion.set_result("expired")
                     continue
-                await self._handle_askai_request(item.interaction, item.question, item.image, cancel_event,
-                                                 model=item.model, note=item.note, plan=item.plan)
+                with gpu_priority(Priority.INTERACTIVE):
+                    await self._handle_askai_request(item.interaction, item.question, item.image, cancel_event,
+                                                     model=item.model, note=item.note, plan=item.plan)
                 if not completion.done():
                     if cancel_event.is_set():
                         completion.set_result("cancelled")

@@ -29,6 +29,7 @@ if SRC_DIR not in sys.path:
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from llm.ambient import ambient_knowledge as ak  # noqa: E402
+from llm.client.gpu_gate import Priority, current_priority, gpu_priority  # noqa: E402
 from llm.storage.knowledge_store import Event, KnowledgeStoreError, Published  # noqa: E402
 from sys_settings.time_settings import APP_TZ  # noqa: E402
 from test import assert_only_in_debug  # noqa: E402
@@ -3179,7 +3180,12 @@ class LocalDraftTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_drafts_are_written_as_pending_local_senses(self):
         store, llm = self.store(), self.llm(GOOD_ITEM)
-        self.assertEqual(1, await self.draft(store, llm))
+        priorities = []
+        llm.chat_with_tools.side_effect = lambda **kwargs: priorities.append(current_priority()) or mock.DEFAULT
+        with gpu_priority(Priority.DIRECT):
+            self.assertEqual(1, await self.draft(store, llm))
+            self.assertEqual(current_priority(), Priority.DIRECT)
+        self.assertEqual(priorities, [Priority.BACKGROUND])
         (write,) = [c for c in store.calls if c[0] == "write_sense"]
         sense, evidence = write[1]
         self.assertEqual(("local", "pending", False), (sense.source, sense.status, write[2]["promote"]))

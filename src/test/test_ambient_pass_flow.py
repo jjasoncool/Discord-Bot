@@ -40,6 +40,7 @@ import psycopg2  # noqa: E402
 
 import test  # noqa: E402,F401  先載入單測隔離設定，避免專案模組先讀到正式路徑
 from llm.ambient import ambient_insult, ambient_reply, ambient_search, ambient_style_lines  # noqa: E402
+from llm.client.gpu_gate import Priority, current_priority, gpu_priority  # noqa: E402
 from llm.storage import ai_interactions_store, deleted_and_edited  # noqa: E402
 from llm.ambient.ambient_hooks import HookDecision  # noqa: E402
 from llm.preprocess import chat_line, vision_image  # noqa: E402
@@ -505,6 +506,24 @@ class PassFlowTests(unittest.TestCase):
         self.llm.generate_reply.assert_not_awaited()
         self._run(_message(), directed=True)
         self.llm.generate_reply.assert_awaited_once()
+
+    def test_only_explicit_mentions_and_replies_get_direct_priority(self):
+        # 接續借用點名的回覆方式，也不能搶點名的順位。回覆完成後記錄互動要恢復原來的順位。
+        observed = []
+
+        async def ask(**kwargs):
+            observed.append((current_priority(), await asyncio.to_thread(current_priority)))
+            return self.llm.generate_reply.return_value
+
+        self.llm.generate_reply.side_effect = ask
+        saved = []
+        self.record_interaction.side_effect = lambda **kwargs: saved.append(current_priority())
+        self._run(_message(), directed=True)
+        self._run(_message(), directed=True, followup=True)
+        self._run(_message())
+        expected = [Priority.DIRECT, Priority.AMBIENT, Priority.AMBIENT]
+        self.assertEqual(observed, [(p, p) for p in expected])
+        self.assertEqual(saved, [Priority.BACKGROUND] * 3)
 
     def test_backoff_words_in_the_window_silence_spontaneous_and_followup(self):
         self._run(_message("你很煩欸"))
@@ -2908,7 +2927,8 @@ class PauseTests(unittest.TestCase):
 
     def test_memory_is_not_extracted_while_paused(self):
         from llm.ambient import ambient_memory
-        observe = mock.AsyncMock(return_value={})
+        priorities = []
+        observe = mock.AsyncMock(side_effect=lambda **kwargs: priorities.append(current_priority()) or {})
         with mock.patch.object(ambient_memory, "_BUFFER", [{"guild_id": 1, "author_id": 2, "alias": "a", "text": "我喜歡貓"}] * 50), \
                 mock.patch.object(ambient_memory, "stream_busy", lambda: False), \
                 mock.patch.object(ambient_memory, "foreground_recently_active", lambda *_a: False), \
@@ -2917,7 +2937,9 @@ class PauseTests(unittest.TestCase):
             self.assertEqual("paused", asyncio.run(ambient_memory.maybe_flush())["reason"])
             observe.assert_not_awaited()
             self.mode = "on"
-            self.assertEqual(50, asyncio.run(ambient_memory.maybe_flush())["flushed"])
+            with gpu_priority(Priority.DIRECT):
+                self.assertEqual(50, asyncio.run(ambient_memory.maybe_flush())["flushed"])
+        self.assertEqual(priorities, [Priority.BACKGROUND])
         observe.assert_awaited()
 
 
@@ -3148,13 +3170,23 @@ class MentionLookupTests(unittest.TestCase):
 
         def fake_retrieve(question, guild_id, requester, participants, logger, top_k, **kwargs):
             seen.update(kwargs)
+            seen["priority"] = current_priority()
             return [], {}
 
         with mock.patch("llm.retrievers.context_retriever.retrieve_rag_context_sync", fake_retrieve), \
                 mock.patch("llm.persona.member_names.member_names_from_guild", return_value={}), \
-                mock.patch("llm.persona.member_names.name_map_lines", return_value=[]):
+                mock.patch("llm.persona.member_names.name_map_lines", return_value=[]), gpu_priority(Priority.DIRECT):
             asyncio.run(ambient_reply._build_persona_context(msg, "某人 你覺得呢", [SPEAKER], [str(EARLIER_AUTHOR)]))
         self.assertEqual([str(EARLIER_AUTHOR)], seen["mentioned_user_ids"])
+        self.assertEqual(seen["priority"], Priority.DIRECT)
+
+    def test_chat_recall_worker_keeps_the_same_priority_as_the_trigger(self):
+        seen = []
+        with (mock.patch.object(ambient_reply, "_resolve_callback_target", return_value=None),
+              mock.patch("llm.retrievers.context_retriever.search_chat", side_effect=lambda **kw: seen.append(current_priority())),
+              gpu_priority(Priority.AMBIENT)):
+            asyncio.run(ambient_reply._build_chat_callback_context(_message(), "上次的海景"))
+        self.assertEqual(seen, [Priority.AMBIENT])
 
     def test_recall_target_comes_from_the_original_message_not_the_renamed_text(self):
         msg = _message(f"<@{EARLIER_AUTHOR}> 上次說的那個")

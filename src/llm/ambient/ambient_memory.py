@@ -27,7 +27,7 @@ import discord
 from llm.preprocess import person_anchor
 from llm.preprocess.chat_line import name_with_anchor
 from llm.storage.member_profile_store import get_member_profile_store
-from llm.client.gpu_gate import foreground_recently_active, stream_busy
+from llm.client.gpu_gate import Priority, foreground_recently_active, gpu_priority, stream_busy
 from services.llm_service import LLMService
 from services.memory_service import get_memory_service
 from sys_settings import switches
@@ -102,7 +102,8 @@ async def maybe_flush(*, force: bool = False) -> dict:
     totals = {"written": 0, "new": 0, "promoted": 0, "skipped_conf": 0}
     for guild_id, messages in by_guild.items():
         try:
-            stats = await svc.observe(guild_id=guild_id, messages=messages, model=model)
+            with gpu_priority(Priority.BACKGROUND):
+                stats = await svc.observe(guild_id=guild_id, messages=messages, model=model)
             for key in totals:
                 totals[key] += int(stats.get(key, 0))
         except Exception as exc:

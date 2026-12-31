@@ -97,6 +97,7 @@ from typing import Any, Awaitable, Callable, Optional, Protocol, Sequence
 import discord
 
 from llm.ambient.ambient_knowledge import knowledge_for_reply
+from llm.client.gpu_gate import Priority, gpu_priority
 from llm.persona.member_names import member_names_from_guild, name_map_lines, strip_reply_anchors
 from llm.persona.persona_card_builder import extract_mentioned_user_ids, mention_hints, split_persona_cards
 from llm.preprocess.chat_line import (await_link_previews, bot_anchor, image_marker, mentions_to_names, name_with_anchor,
@@ -698,11 +699,12 @@ class ThreadChat:
                 turn.again = False
                 turn.sent = False
                 try:
-                    if first is None:
-                        await self._answer(channel, thread, owner, turn)
-                    else:
-                        action, first = first, None
-                        await action(turn)
+                    with gpu_priority(Priority.DIRECT):
+                        if first is None:
+                            await self._answer(channel, thread, owner, turn)
+                        else:
+                            action, first = first, None
+                            await action(turn)
                 except Exception as exc:  # 邊界：一輪出錯（讀串、送出、工具輪）不讓這串卡住，那題留到下一輪
                     logger.error("乾爹串這一輪出錯 thread=%s：%s: %s", thread.thread_id, type(exc).__name__, exc,
                                  exc_info=True)

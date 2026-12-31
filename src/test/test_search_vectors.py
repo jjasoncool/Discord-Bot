@@ -24,6 +24,7 @@ if SRC_DIR not in sys.path:
 
 import test  # noqa: E402,F401  先套上測試隔離（假資料庫、暫存檔、GPU 鎖），用什麼指令跑都一樣
 from services.search.vectors import Embedder, PgVectorStore  # noqa: E402
+from llm.client.gpu_gate import Priority, current_priority, gpu_priority  # noqa: E402
 
 
 class FakeCursor:
@@ -126,6 +127,7 @@ class EmbedderTests(unittest.TestCase):
         class Gate:
             def __init__(self, max_wait_seconds=None):
                 waits.append(max_wait_seconds)
+                priorities.append(current_priority())
 
             def __enter__(self):
                 entered.append("進")
@@ -133,15 +135,17 @@ class EmbedderTests(unittest.TestCase):
             def __exit__(self, *exc):
                 entered.append("出")
 
-        waits = []
+        waits, priorities = [], []
 
         embedder = Embedder(query_instruction="找答案", gate=Gate)
         client = Client()
         embedder._model = client
 
-        embedder.embed_query("深塔多久重置")
-        embedder.embed_documents(["深塔每兩週重置"])
-        embedder.embed_query("深塔多久重置", max_wait_seconds=4)   # 搜尋給的剩餘額度
+        with gpu_priority(Priority.DIRECT):
+            embedder.embed_query("深塔多久重置")
+            embedder.embed_documents(["深塔每兩週重置"])
+            embedder.embed_query("深塔多久重置", max_wait_seconds=4)   # 搜尋給的剩餘額度
+        self.assertEqual(priorities, [Priority.DIRECT, Priority.BACKGROUND, Priority.DIRECT])
 
         self.assertEqual(client.query, "Instruct: 找答案\nQuery:深塔多久重置")
         self.assertEqual(client.docs, ["深塔每兩週重置"])

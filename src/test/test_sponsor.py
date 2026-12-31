@@ -626,7 +626,13 @@ class ThreadChatTests(unittest.IsolatedAsyncioTestCase):
         return reads
 
     async def test_a_message_from_the_owner_is_answered_with_claude_billed_to_this_thread(self):
+        from llm.client.gpu_gate import Priority, current_priority
+
+        priorities = []
+        self.during_call = lambda _: priorities.append(current_priority())
         channel = await self.say("这期抽哪個池好")
+        self.assertEqual([Priority.DIRECT], priorities)
+        self.assertEqual(Priority.BACKGROUND, current_priority())
         asked = self.engine.tools_asked[0]
         self.assertEqual(("claude-opus-5-5", str(THREAD)), (asked["model"], asked["ref"]), "照這串的模型、網搜備援記在這串")
         call = self.engine.calls[0]
