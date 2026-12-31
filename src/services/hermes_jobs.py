@@ -205,6 +205,8 @@ class JobSpec:
     authorize: Optional[Callable[[], Awaitable[bool]]] = field(default=None, repr=False)
     # 不允許 Hermes 為這一輪代判自行重送。下一輪的預算要扣掉本輪預估，而非只扣實付。
     single_request: bool = False
+    # 確認 Hermes 已接回製檔工具，查詢規劃階段仍不授予它。
+    requires_document_tool: bool = False
 
 
 @dataclass
@@ -531,7 +533,7 @@ class HermesJobs:
                              max_output_tokens=spec.max_output_tokens or self.settings.job_max_output_tokens,
                              tools=spec.tools, tool_names=frozenset(spec.tool_names), allowed_tools=spec.allowed_tools,
                              log_queries=spec.log_queries, trial_price=spec.trial_price, authorize=spec.authorize,
-                             single_request=spec.single_request,
+                             single_request=spec.single_request, requires_document_tool=spec.requires_document_tool,
                              # 預設 profile（交辦研究、夜間）：MCP 工具照授權表在轉送前拿掉、內建工具只放行技能與待辦；
                              # 它還開著 Hermes 的工具搜尋時轉送端點擋不在前面，那件改成只記
                              tool_check="enforce" if spec.profile is not None else "enforce_default",

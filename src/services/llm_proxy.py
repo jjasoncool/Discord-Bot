@@ -103,8 +103,8 @@
     整件拒絕、通知群主、記成 `chat_tools` 沒送成；工具表上有、這件不放行的（授權表沒給、這則關掉的功能）轉送前拿掉
     （Hermes 開 run 時不能逐件選工具）。Hermes 替 search-mcp 與 bot 的條目自動加的 resources、prompts 通用工具
     （`_MCP_UTILITY_TOOLS`）也轉送前拿掉，不算工具表以外。反過來這件授權了、請求裡卻沒有的（Hermes 對話設定的 include
-    或 platform_toolsets.api_server 少了、或還沒接上那個工具端點）不擋，記進 `CHAT_TOOL_GAPS`：bot 執行時不讀 Hermes 的
-    設定檔，只能從請求看。
+    或 platform_toolsets.api_server 少了、或還沒接上那個工具端點）記進 `CHAT_TOOL_GAPS`。只有依賴製檔工具的工作
+    在工具未連線時先停，避免收了查證費卻無法開單。規劃階段檢查工具是否在線，不能把開單權限帶上去。
   - 交辦研究、夜間（`tool_check="enforce_default"`，Hermes 預設 profile）：`mcp__` 開頭、這件不放行的（授權表沒給的、
     別的條目的、Hermes 自動加的通用工具）轉送前拿掉；Hermes 內建的只放行 `HermesSettings.default_builtin_tools`（技能、
     待辦），其他的整件拒絕、通知群主、記成 `default_tools` 沒送成（記憶、搜 session 會把一位乾爹的資料帶給別人）。
@@ -603,6 +603,7 @@ class RelayJob:
     single_request: bool = False
     request_claimed: bool = False
     authorize: Optional[Callable[[], Awaitable[bool]]] = field(default=None, repr=False)
+    requires_document_tool: bool = False
 
     async def permitted(self) -> bool:
         """只接受登記工作時 bot 留下的檢查。無法確認時不繼續付費。"""
@@ -1708,7 +1709,9 @@ class ClaudeRelay:
             job.allowed_tools = _attachment_allowed_tools(job, body, responses=responses)
         self._drop_answered(job, history)
         if job.allowed_tools is not None and job.tool_check == "enforce":
-            self._watch_chat_tools(history if responses else body, job, job_id)
+            if not self._check_chat_tools(history if responses else body, job, job_id):
+                return _failed(job, "claude_unavailable", "document_tool", _anthropic_error(
+                    403, "permission_error", "製檔工具尚未連線", retry=False))
             refused = self._limit_chat_tools(body, job, job_id)
             if refused is not None:
                 return refused
@@ -1999,14 +2002,29 @@ class ClaudeRelay:
                         "、".join(off), job_id)
         return None
 
-    def _watch_chat_tools(self, body: Mapping[str, Any], job: RelayJob, job_id: str) -> None:
-        """對話工作：這次請求帶的工具跟這件授權的比，少了的記進 `tool_gaps`。Hermes 對話設定的 include 或
-        platform_toolsets.api_server 少了、或還沒接上某個工具端點，請求裡就沒有那個工具；bot 執行時不讀 Hermes 的設定檔，
-        只能從請求看。不帶工具、對話裡又叫過工具的是輪數用完要它總結的那次，不判斷（`ChatToolGaps`）。"""
+    def _check_chat_tools(self, body: Mapping[str, Any], job: RelayJob, job_id: str) -> bool:
+        """必要工具離線時在預扣前停下。規劃只看 Hermes 有沒有帶工具，不修改給模型的授權。"""
         offered = set(_tool_names(body)) - {""}
-        if offered or not _called_tools(body.get("messages")):
-            self.tool_gaps.observe(allowed=job.allowed_tools, offered=offered,
+        expected = job.allowed_tools or frozenset()
+        required = None
+        if job.requires_document_tool:
+            name = tool_access.DOCUMENT_TOOL_NAME
+            wire = tool_access.wire_name(name)
+            if not wire:
+                return False
+            if any(call.get("tool") == name for call in job.tool_calls):
+                # 已經交給工具的工作允許無工具收尾，避免重開一張單。
+                expected = expected - {wire}
+            else:
+                required = wire
+                expected = expected | {wire}
+        if required or offered or not _called_tools(body.get("messages")):
+            self.tool_gaps.observe(allowed=expected, offered=offered,
                                    bot_servers=tuple(self.settings.tools_mcp_servers), job_id=job_id)
+        if not required:
+            return True
+        return required in offered and (tool_access.DOCUMENT_TOOL_NAME not in job.tool_names
+                                        or required in (job.allowed_tools or ()))
 
     def _limit_chat_tools(self, body: dict[str, Any], job: RelayJob, job_id: str) -> Optional[web.Response]:
         """對話工作的工具：工具表以外的就整個拒絕、通知群主（profile 設錯時，記憶、技能這類工具會把一位發問者的資料帶進

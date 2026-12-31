@@ -950,6 +950,39 @@ class ResponsesRelayTests(RelayTestBase):
         self.job.tickets.clear()
         return name, fn
 
+    async def test_document_planning_checks_availability_without_granting_the_tool(self):
+        """規劃時就攔下做不了檔的請求，工具恢復後，計數和生成仍只收到無工具的規劃題。"""
+        wire = "mcp__bot_docs__make_document"
+        self.job.requires_document_tool = True
+        response = await self.ask(tools=[{"type": "function", "name": "mcp__intel__search"}])
+        self.assertEqual(403, response.status)
+        self.assertEqual(("claude_unavailable", "document_tool"), self.job.failure)
+        self.assertEqual(([], [], []), (self.count_requests, self.ledger.reserved, self.upstream.requests))
+        self.assertEqual([wire], [gap.name for gap in self.gaps.current()])
+
+        self.job.failure = None
+        self.assertEqual(200, (await self.ask(tools=[{"type": "function", "name": wire}])).status)
+        self.assertFalse(self.gaps.current())
+        self.assertEqual(frozenset(), self.job.allowed_tools)
+        for calls in (self.count_requests, self.upstream.requests):
+            self.assertEqual(1, len(calls))
+            self.assertFalse(calls[0][1].get("tools"))
+
+    async def test_an_unrelated_tool_call_cannot_replace_the_required_document_tool(self):
+        """只有製檔工具本身叫過才算收尾，先前查過資料仍須能開單。"""
+        wire, _ = self._bind_output()
+        self.job.requires_document_tool = True
+        self.job.tool_calls.append({"tool": "internet_search"})
+        self.assertEqual(403, (await self.ask()).status)
+        self.assertEqual(("claude_unavailable", "document_tool"), self.job.failure)
+        self.assertEqual(([], [], []), (self.count_requests, self.ledger.reserved, self.upstream.requests))
+        self.assertEqual([wire], [gap.name for gap in self.gaps.current()])
+
+        self.job.failure = None
+        self.assertEqual(200, (await self.ask(tools=[{"type": "function", "name": wire}])).status)
+        self.assertFalse(self.gaps.current())
+        self.assertEqual([wire], [tool["name"] for tool in self.upstream.requests[-1][1]["tools"]])
+
     async def test_output_declaration_comes_from_this_questions_runner_and_uses_a_ticket(self):
         """計數和生成只給這題的格式。繼續沿用原工具票，末輪沒帶工具也不能主動補回去。"""
         for feature in ("askai_premium", "sponsor_chat"):
@@ -2319,9 +2352,10 @@ class RelayChatToolTests(RelayTestBase):
 
 
 class RelayChatToolGapTests(RelayTestBase):
-    """對話工作的請求少了這件授權的工具（Hermes 對話設定的 include 或 api_server 少了、或還沒接上 bot 的工具端點）：照送、
-    不擋；每個工具各自記從什麼時候開始少，新少的記一行 WARNING、還少著不再記，帶回來就解除；交辦研究不看；不帶工具的
-    請求只在對話裡還沒叫過工具時算（一個都沒接上），叫過之後不帶的是輪數用完要它總結的那次、不看。"""
+    """對話少了一般工具照送，缺必要的製檔工具要在預扣前停下。
+
+    缺口逐項記錄。新少的才記警告，帶回來就解除。交辦研究與叫過工具後的無工具總結不判斷一般工具缺口。
+    """
 
     CHAT = ("mcp__intel__search", "mcp__intel__internet_search", "mcp__bot_chat__chat_search")
 
@@ -2330,6 +2364,27 @@ class RelayChatToolGapTests(RelayTestBase):
 
     def missing(self):
         return {gap.name: gap for gap in self.gaps.current()}
+
+    async def test_required_document_tool_missing_stops_before_reservation(self):
+        self.job.charge = claude_usage.Charge("sponsor", "sponsor_chat", user_id="7")
+        self.job.requires_document_tool = True
+        self.job.allowed_tools = frozenset()
+        response = await self.post(self.body())
+        self.assertEqual(403, response.status)
+        self.assertEqual(("claude_unavailable", "document_tool"), self.job.failure)
+        self.assertEqual(([], []), (self.ledger.reserved, self.upstream.requests))
+        self.assertEqual({"mcp__bot_docs__make_document"}, set(self.missing()))
+
+    async def test_document_summary_can_omit_the_tool_after_the_order(self):
+        """同一件已經開單，Hermes 最後一輪只需文字，缺工具不該讓回答或監測出錯。"""
+        self.job.charge = claude_usage.Charge("sponsor", "sponsor_chat", user_id="7")
+        self.job.requires_document_tool = True
+        self.job.allowed_tools = frozenset({"mcp__bot_docs__make_document"})
+        self.job.tool_calls.append({"tool": "make_document"})
+        response = await self.post(self.body())
+        self.assertEqual(200, response.status)
+        self.assertEqual({}, self.missing())
+        self.assertNotIn("tools", self.upstream.requests[0][1])
 
     async def test_a_missing_granted_tool_is_recorded_once_and_cleared_when_it_comes_back(self):
         self.job.allowed_tools = frozenset(self.CHAT)
