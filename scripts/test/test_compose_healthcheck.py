@@ -1,6 +1,6 @@
 """驗證 Hermes 啟動所依賴的 bot 健康探針，不實際啟動容器。
 
-守的底線：bot 不健康就失敗，且不查工具端點；沒設工具金鑰時只查 bot。
+守的底線：啟動檢查交給 bot 執行，讓工具能先回應探測。bot 不健康就失敗，且不查工具端點；沒設工具金鑰時只查 bot。
 工具已啟用時，只接受未帶憑證的請求收到 401，確認端點已上線且要求驗證。
 直接執行 Compose 內嵌的探針，用假的 HTTP 回應核對退出碼與請求。
 
@@ -87,6 +87,12 @@ class BrowserNetworkTests(unittest.TestCase):
 
 
 class ComposeHealthcheckTests(unittest.TestCase):
+    def test_bot_owns_the_startup_gate_and_receives_shutdown(self):
+        """容器先跑完檢查才啟動 bot，會讓 Hermes 在此期間用完重連次數。"""
+        bot = compose_block((ROOT / "docker-compose.yaml").read_text(encoding="utf-8"), "services", "discord-bot")
+        self.assertIn('    command: ["python", "discord_bot.py", "--startup-gate"]', bot.splitlines())
+        self.assertIn("    stop_signal: SIGINT", bot.splitlines())
+
     @classmethod
     def setUpClass(cls):
         compose = Path(__file__).resolve().parents[2] / "docker-compose.yaml"

@@ -21,13 +21,16 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta, timezone
 from typing import Optional
 
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
 class TimeSettings(BaseSettings):
-    """全站時區設定（可用環境變數 `APP_UTC_OFFSET_HOURS` 覆寫）。"""
+    """全站時區與啟動檢查時限。"""
 
     app_utc_offset_hours: int = 8
+    # 多個容器同時冷啟動會搶 CPU，留足檢查時間，也避免卡住時永遠無法重啟。
+    startup_gate_timeout_seconds: int = Field(default=600, gt=0)
 
 
 TIME_SETTINGS = TimeSettings()

@@ -1,6 +1,7 @@
 """啟動 gate：bot 啟動前只跑守衛、import 解析與設定載入這幾組測試，完整測試交給 `make test` 與 CI。
 
-用法（compose 的 command）：`APP_STARTUP_GATE=1 python -m test.gate`；手動：`cd src && python -m test.gate`。
+Compose 以 `discord_bot.py --startup-gate` 在獨立行程執行 `APP_STARTUP_GATE=1 python -m test.gate`，
+讓 bot 同時回應工具探測。手動檢查用 `make gate`。
 
 為什麼不跑全部：完整套件有幾千項，每次重啟都跑一遍太久；而重啟時最該擋的是「起不來」那類問題
 （import 斷了、設定檔壞了、分層或共用元件被繞過），功能邏輯的回歸由收工前的完整測試與 CI 負責。

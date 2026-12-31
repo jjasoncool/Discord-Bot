@@ -12,7 +12,7 @@ check: lint test
 test:
 	docker exec -w /app -e PYTHONDONTWRITEBYTECODE=1 $(CONTAINER) $(UNITTEST)
 
-## 啟動 gate 跑的那一組（守衛、import 解析、設定載入，約 20 秒）
+## 啟動 gate 跑的那一組（守衛、import 解析、設定載入）
 gate:
 	docker exec -w /app -e APP_STARTUP_GATE=1 -e PYTHONDONTWRITEBYTECODE=1 $(CONTAINER) python -m test.gate
 
