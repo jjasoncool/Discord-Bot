@@ -1,4 +1,4 @@
-"""跑媒體子行程只有一份：utils.media_probe.run_media_tool（有逾時、逾時收掉行程）。
+"""媒體與啟動檢查共用 utils.media_probe 的子行程管理。
 
 守的底線：
   1. 逾時就砍掉行程、回 timed_out=True，不丟例外；做完回 returncode 與 stdout／stderr，ok 只在 rc=0 時為真。
@@ -6,6 +6,7 @@
      ffprobe 照內容猜，猜成播放清單就會去讀別的檔），沒指定不加。
   3. Telegram 影片壓縮、影片抽幀、點歌音量量測都有叫 run_media_tool（這裡只看原始碼字串；擋自己開子行程的是
      test_shared_conventions）。
+  4. 啟動檢查只在子行程套用測試環境，輸出留在容器。取消時要一起收掉檢查行程。
 
 不真的開行程：把建行程與等待換成假的。
 """
@@ -43,6 +44,19 @@ class _Proc:
 
 
 class RunMediaToolTests(unittest.TestCase):
+    def test_cancelled_gate_uses_its_own_environment_and_reaps_child(self):
+        proc = _Proc()
+        proc.communicate = mock.AsyncMock(side_effect=asyncio.CancelledError)
+        env = {"APP_STARTUP_GATE": "1"}
+        with mock.patch.object(media_probe, "_create_subprocess", new=mock.AsyncMock(return_value=proc)) as create:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(media_probe.run_process(["python", "-m", "test.gate"], env=env, timeout=10, capture_output=False))
+        self.assertEqual(create.await_args.kwargs["env"], env)
+        self.assertIsNone(create.await_args.kwargs["stdout"])
+        self.assertIsNone(create.await_args.kwargs["stderr"])
+        self.assertTrue(proc.killed)
+        self.assertEqual(proc.returncode, -9)
+
     def _run(self, proc, *, times_out=False, timeout=5):
         async def create(*args, **kwargs):
             self.spawned = (args, kwargs)

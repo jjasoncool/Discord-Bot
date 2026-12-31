@@ -2401,7 +2401,7 @@ RULES = [
     Rule(
         name="跑子行程（ffmpeg 這類）：每一處都要有逾時、逾時要收掉行程（轉發一次只處理一則，卡住整條就停）",
         pattern=r"create_subprocess_exec\(|create_subprocess_shell\(|subprocess\.(?:run|Popen|check_output)\(",
-        canonical="utils.media_probe.run_media_tool(cmd, timeout=…)",
+        canonical="utils.media_probe.run_process(cmd, timeout=…)（媒體用同一個函式 run_media_tool）",
         allowed={"utils/media_probe.py", "scraper/", "telegram_scraper/"},
     ),
     Rule(
